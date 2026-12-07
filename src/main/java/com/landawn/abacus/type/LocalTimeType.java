@@ -24,6 +24,7 @@ import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeParseException;
+import java.util.Objects;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.util.N;
@@ -109,6 +110,7 @@ public class LocalTimeType extends AbstractTemporalType<LocalTime> {
      * Converts an Object to a LocalTime.
      * Supported conversions:
      * <ul>
+     *   <li>{@link LocalTime}: returned unchanged</li>
      *   <li>{@link Number}: treated as milliseconds since the epoch and read in the default zone</li>
      *   <li>{@link java.sql.Timestamp}: its instant, read in the default zone with nanosecond precision</li>
      *   <li>other {@link java.util.Date} values: their epoch-millisecond value, read in the default zone</li>
@@ -120,8 +122,7 @@ public class LocalTimeType extends AbstractTemporalType<LocalTime> {
      *       zone</li>
      *   <li>{@code null}: returns {@code null}</li>
      *   <li>any other type: converted to its string representation with {@link N#stringOf(Object)}, then parsed via
-     *       {@link #valueOf(String)} (a {@code LocalTime} converts this way; the text of a {@code LocalDateTime},
-     *       {@code LocalDate} or {@code OffsetTime} is rejected)</li>
+     *       {@link #valueOf(String)} (the text of a {@code LocalDateTime}, {@code LocalDate} or {@code OffsetTime} is rejected)</li>
      * </ul>
      *
      * <p><b>Usage Examples:</b></p>
@@ -137,12 +138,17 @@ public class LocalTimeType extends AbstractTemporalType<LocalTime> {
      * @param obj The object to convert to LocalTime
      * @return The LocalTime representation of the object, or {@code null} if the input is null
      * @throws IllegalArgumentException if the input is a non-lenient calendar containing invalid field values.
+     * @throws java.time.DateTimeException if the input is a {@code Calendar} whose {@code TimeZone} has an unrepresentable zone ID.
      * @throws DateTimeParseException if the text representation is neither a supported millisecond value nor a valid ISO-8601
      *         LocalTime.
      */
     @Override
     public LocalTime valueOf(final Object obj) throws IllegalArgumentException, DateTimeParseException {
-        if (obj instanceof Number) {
+        if (obj == null) {
+            return null;
+        } else if (obj instanceof LocalTime localTime) {
+            return localTime;
+        } else if (obj instanceof Number) {
             return LocalTime.ofInstant(Instant.ofEpochMilli(((Number) obj).longValue()), DEFAULT_ZONE_ID);
         } else if (obj instanceof java.sql.Timestamp timestamp) {
             return LocalTime.ofInstant(timestamp.toInstant(), DEFAULT_ZONE_ID);
@@ -166,7 +172,7 @@ public class LocalTimeType extends AbstractTemporalType<LocalTime> {
             return zonedDateTime.toLocalTime();
         }
 
-        return obj == null ? null : valueOf(N.stringOf(obj));
+        return valueOf(N.stringOf(obj));
     }
 
     /**
@@ -305,9 +311,68 @@ public class LocalTimeType extends AbstractTemporalType<LocalTime> {
         return high < 0 || high > 9 || low < 0 || low > 9 ? -1 : high * 10 + low;
     }
 
+    // Package-private (review 2026-11-26 nit I3c): LocalDateTimeType's char[] fast path reads its time part with it.
+    @MayReturnNull
+    static LocalTime parseIsoLocalTime(final char[] cbuf, final int from, final int end, final boolean secondsRequired) {
+        final int length = end - from;
+
+        if (!((length == 5 && !secondsRequired) || length == 8 || (length >= 10 && length <= 18)) || cbuf[from + 2] != ':') {
+            return null;
+        }
+
+        final int hour = parseTwoDigits(cbuf, from);
+        final int minute = parseTwoDigits(cbuf, from + 3);
+        int second = 0;
+        int nano = 0;
+
+        if (length > 5) {
+            if (cbuf[from + 5] != ':') {
+                return null;
+            }
+
+            second = parseTwoDigits(cbuf, from + 6);
+
+            if (length > 8) {
+                if (cbuf[from + 8] != '.') {
+                    return null;
+                }
+
+                for (int i = from + 9; i < end; i++) {
+                    final int digit = cbuf[i] - '0';
+
+                    if (digit < 0 || digit > 9) {
+                        return null;
+                    }
+
+                    nano = nano * 10 + digit;
+                }
+
+                for (int digits = length - 9; digits < 9; digits++) {
+                    nano *= 10;
+                }
+            }
+        }
+
+        if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) {
+            return null;
+        }
+
+        return LocalTime.of(hour, minute, second, nano);
+    }
+
+    private static int parseTwoDigits(final char[] cbuf, final int index) {
+        final int high = cbuf[index] - '0';
+        final int low = cbuf[index + 1] - '0';
+
+        return high < 0 || high > 9 || low < 0 || low > 9 ? -1 : high * 10 + low;
+    }
+
     /**
      * Converts a character array to a LocalTime object.
-     * The character array is first converted to a string, then parsed.
+     * A region of more than four characters holding only ASCII decimal digits, optionally preceded by a sign, is read
+     * as milliseconds since the epoch straight from the buffer (no intermediate string) and interpreted in the system
+     * default zone. Canonical {@code HH:mm[:ss[.fraction]]} regions are likewise parsed directly from {@code cbuf};
+     * otherwise, the region is converted to a string and parsed by {@link #valueOf(String)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -328,6 +393,22 @@ public class LocalTimeType extends AbstractTemporalType<LocalTime> {
     public LocalTime valueOf(final char[] cbuf, final int offset, final int length) throws IndexOutOfBoundsException, DateTimeParseException {
         if ((cbuf == null) || (length == 0)) {
             return null; // NOSONAR
+        }
+
+        Objects.checkFromIndexSize(offset, length, cbuf.length);
+
+        final LocalTime time = parseIsoLocalTime(cbuf, offset, offset + length, false);
+
+        if (time != null) {
+            return time;
+        }
+
+        if (isPossibleMillis(cbuf, offset, length)) {
+            try {
+                return LocalTime.ofInstant(Instant.ofEpochMilli(parseLong(cbuf, offset, length)), DEFAULT_ZONE_ID);
+            } catch (final NumberFormatException | ArithmeticException e) {
+                // ignore;
+            }
         }
 
         return valueOf(String.valueOf(cbuf, offset, length));

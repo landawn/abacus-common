@@ -29,15 +29,14 @@ import com.landawn.abacus.logging.LoggerFactory;
 import com.landawn.abacus.util.Charsets;
 import com.landawn.abacus.util.Fn;
 import com.landawn.abacus.util.IOUtil;
-import com.landawn.abacus.util.Maps;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.NamingPolicy;
-import com.landawn.abacus.util.cs;
 import com.landawn.abacus.util.Strings;
 import com.landawn.abacus.util.Tuple;
 import com.landawn.abacus.util.Tuple.Tuple2;
 import com.landawn.abacus.util.Tuple.Tuple3;
 import com.landawn.abacus.util.URLEncodedUtil;
+import com.landawn.abacus.util.cs;
 import com.landawn.abacus.util.u.Optional;
 import com.landawn.abacus.util.stream.Stream;
 
@@ -94,8 +93,7 @@ public final class HARUtil {
 
     private static final BiPredicate<? super String, String> defaultHttpHeaderFilterForHARRequest = HttpUtil::isValidHttpHeader;
 
-    private static final ThreadLocal<BiPredicate<? super String, String>> httpHeaderFilterForHARRequest_TL = ThreadLocal //NOSONAR
-            .withInitial(() -> defaultHttpHeaderFilterForHARRequest);
+    private static final ThreadLocal<BiPredicate<? super String, String>> httpHeaderFilterForHARRequest_TL = new ThreadLocal<>(); //NOSONAR
 
     private static final Consumer<String> defaultCurlLogHandler = curl -> {
         if (logger.isInfoEnabled()) {
@@ -103,8 +101,7 @@ public final class HARUtil {
         }
     };
 
-    private static final ThreadLocal<Tuple3<Boolean, Character, Consumer<? super String>>> logCurl_TL = ThreadLocal //NOSONAR
-            .withInitial(() -> Tuple.of(false, '\'', defaultCurlLogHandler));
+    private static final ThreadLocal<Tuple3<Boolean, Character, Consumer<? super String>>> logCurl_TL = new ThreadLocal<>(); //NOSONAR
 
     /**
      * Sets a custom HTTP header filter for HAR request processing.
@@ -158,7 +155,7 @@ public final class HARUtil {
      * @see #setThreadLocalHeaderFilter(BiPredicate)
      */
     public static void resetThreadLocalHeaderFilter() {
-        httpHeaderFilterForHARRequest_TL.set(defaultHttpHeaderFilterForHARRequest);
+        httpHeaderFilterForHARRequest_TL.remove();
     }
 
     /**
@@ -210,13 +207,18 @@ public final class HARUtil {
      *
      * @param logRequest {@code true} to enable curl logging, {@code false} to disable.
      * @param quoteChar the character to use for quoting in curl commands; must be {@code '} or {@code "}. It is not validated here:
-     *        while logging is enabled, any other character makes each HAR replay on this thread fail with an
-     *        {@link IllegalArgumentException} when the curl command is built.
+     *        while logging is enabled and a curl command is actually built (which for the default log handler requires
+     *        {@code INFO} logging to be enabled on {@code HARUtil}'s logger), any other character makes each HAR replay on
+     *        this thread fail with an {@link IllegalArgumentException}.
      * @see #configureCurlLoggingForCurrentThread(boolean)
      * @see #configureCurlLoggingForCurrentThread(boolean, char, Consumer)
      */
     public static void configureCurlLoggingForCurrentThread(final boolean logRequest, final char quoteChar) {
-        logCurl_TL.set(Tuple.of(logRequest, quoteChar, defaultCurlLogHandler));
+        if (logRequest) {
+            logCurl_TL.set(Tuple.of(true, quoteChar, defaultCurlLogHandler));
+        } else {
+            logCurl_TL.remove();
+        }
     }
 
     /**
@@ -248,8 +250,9 @@ public final class HARUtil {
      *
      * @param logRequest {@code true} to enable curl logging, {@code false} to disable.
      * @param quoteChar the character to use for quoting in curl commands; must be {@code '} or {@code "}. It is not validated here:
-     *        while logging is enabled, any other character makes each HAR replay on this thread fail with an
-     *        {@link IllegalArgumentException} when the curl command is built.
+     *        while logging is enabled and a curl command is actually built (which for the default log handler requires
+     *        {@code INFO} logging to be enabled on {@code HARUtil}'s logger), any other character makes each HAR replay on
+     *        this thread fail with an {@link IllegalArgumentException}.
      * @param logHandler the consumer that will handle the generated curl command strings; must not be {@code null}
      * @throws IllegalArgumentException if {@code logHandler} is {@code null}.
      * @see #configureCurlLoggingForCurrentThread(boolean)
@@ -259,7 +262,12 @@ public final class HARUtil {
             throws IllegalArgumentException {
         N.checkArgNotNull(logHandler, cs.logHandler);
 
-        logCurl_TL.set(Tuple.of(logRequest, quoteChar, logHandler));
+        // Remove the ThreadLocal entry when disabling so a caller-supplied logHandler closure is not pinned on the thread.
+        if (logRequest) {
+            logCurl_TL.set(Tuple.of(true, quoteChar, logHandler));
+        } else {
+            logCurl_TL.remove();
+        }
     }
 
     /**
@@ -307,14 +315,16 @@ public final class HARUtil {
      * }</pre>
      *
      * @param har the HAR file containing captured HTTP requests.
-     * @param targetUrl the exact URL to match in the HAR file.
+     * @param targetUrl the exact URL to match in the HAR file (a {@code null} value matches no valid HAR entry and throws {@link NoSuchElementException}).
      * @return the response body as a string.
      * @throws IllegalArgumentException if {@code har} is {@code null}, the HAR content is not a JSON object or its {@code log.entries} structure is
      *         malformed or contains no entries, or the matching entry cannot be replayed (see {@link #sendRequestByRequestEntry(Map, Class)})
      * @throws UncheckedIOException if the HAR file cannot be read or an I/O error occurs while replaying a matching request, including
      *         (as an {@link com.landawn.abacus.exception.HttpResponseException}) a non-2xx response status
      * @throws ParsingException if the HAR content cannot be parsed as JSON
-     * @throws UnsupportedOperationException if a matching entry's method is {@code PATCH} or {@code CONNECT} (see {@link HttpMethod#PATCH} and {@link HttpMethod#CONNECT})
+     * @throws UnsupportedOperationException if a matching entry's method is {@code PATCH} or {@code CONNECT} (see {@link HttpMethod#PATCH} and {@link HttpMethod#CONNECT}),
+     *         or if a replayed request body specifies Brotli ({@code Content-Encoding: br}), which has no bundled encoder
+     *         (see {@link HttpUtil#wrapOutputStream(java.io.OutputStream, ContentFormat)})
      * @throws NoSuchElementException if no request entry matches {@code targetUrl}
      * @see <a href="http://www.softwareishard.com/har/viewer/">HAR Viewer</a>
      * @see <a href="https://confluence.atlassian.com/kb/generating-har-files-and-analyzing-web-requests-720420612.html">Generating HAR files</a>
@@ -348,7 +358,9 @@ public final class HARUtil {
      * @throws UncheckedIOException if the HAR file cannot be read or an I/O error occurs while replaying a matching request, including
      *         (as an {@link com.landawn.abacus.exception.HttpResponseException}) a non-2xx response status
      * @throws ParsingException if the HAR content cannot be parsed as JSON
-     * @throws UnsupportedOperationException if a matching entry's method is {@code PATCH} or {@code CONNECT} (see {@link HttpMethod#PATCH} and {@link HttpMethod#CONNECT})
+     * @throws UnsupportedOperationException if a matching entry's method is {@code PATCH} or {@code CONNECT} (see {@link HttpMethod#PATCH} and {@link HttpMethod#CONNECT}),
+     *         or if a replayed request body specifies Brotli ({@code Content-Encoding: br}), which has no bundled encoder
+     *         (see {@link HttpUtil#wrapOutputStream(java.io.OutputStream, ContentFormat)})
      * @throws NoSuchElementException if no request entry matches {@code filterForTargetUrl}
      * @see <a href="http://www.softwareishard.com/har/viewer/">HAR Viewer</a>
      * @see <a href="https://confluence.atlassian.com/kb/generating-har-files-and-analyzing-web-requests-720420612.html">Generating HAR files</a>
@@ -373,12 +385,14 @@ public final class HARUtil {
      * }</pre>
      *
      * @param har the HAR content as a JSON string.
-     * @param targetUrl the exact URL to match in the HAR content.
+     * @param targetUrl the exact URL to match in the HAR content (a {@code null} value matches no valid HAR entry and throws {@link NoSuchElementException}).
      * @return the response body as a string.
      * @throws IllegalArgumentException if {@code har} is {@code null}, the HAR content is not a JSON object or its {@code log.entries} structure is
      *         malformed or contains no entries, or the matching entry cannot be replayed (see {@link #sendRequestByRequestEntry(Map, Class)})
      * @throws ParsingException if the HAR content cannot be parsed as JSON
-     * @throws UnsupportedOperationException if a matching entry's method is {@code PATCH} or {@code CONNECT} (see {@link HttpMethod#PATCH} and {@link HttpMethod#CONNECT})
+     * @throws UnsupportedOperationException if a matching entry's method is {@code PATCH} or {@code CONNECT} (see {@link HttpMethod#PATCH} and {@link HttpMethod#CONNECT}),
+     *         or if a replayed request body specifies Brotli ({@code Content-Encoding: br}), which has no bundled encoder
+     *         (see {@link HttpUtil#wrapOutputStream(java.io.OutputStream, ContentFormat)})
      * @throws UncheckedIOException if connecting to the selected HAR request URL, transmitting its body or reading its response fails,
      *         including (as an {@link com.landawn.abacus.exception.HttpResponseException}) a non-2xx response status
      * @throws NoSuchElementException if no request entry matches {@code targetUrl}
@@ -417,7 +431,9 @@ public final class HARUtil {
      *         object or its {@code log.entries} structure is malformed or contains no entries, or the matching entry cannot be replayed
      *         (see {@link #sendRequestByRequestEntry(Map, Class)})
      * @throws ParsingException if the HAR content cannot be parsed as JSON
-     * @throws UnsupportedOperationException if a matching entry's method is {@code PATCH} or {@code CONNECT} (see {@link HttpMethod#PATCH} and {@link HttpMethod#CONNECT})
+     * @throws UnsupportedOperationException if a matching entry's method is {@code PATCH} or {@code CONNECT} (see {@link HttpMethod#PATCH} and {@link HttpMethod#CONNECT}),
+     *         or if a replayed request body specifies Brotli ({@code Content-Encoding: br}), which has no bundled encoder
+     *         (see {@link HttpUtil#wrapOutputStream(java.io.OutputStream, ContentFormat)})
      * @throws UncheckedIOException if connecting to the selected HAR request URL, transmitting its body or reading its response fails,
      *         including (as an {@link com.landawn.abacus.exception.HttpResponseException}) a non-2xx response status
      * @throws NoSuchElementException if no request entry matches {@code filterForTargetUrl}
@@ -472,7 +488,9 @@ public final class HARUtil {
      * @throws UncheckedIOException if the HAR file cannot be read or an I/O error occurs while replaying a matching request, including
      *         (as an {@link com.landawn.abacus.exception.HttpResponseException}) a non-2xx response status
      * @throws ParsingException if the HAR content cannot be parsed as JSON
-     * @throws UnsupportedOperationException if a matching entry's method is {@code PATCH} or {@code CONNECT} (see {@link HttpMethod#PATCH} and {@link HttpMethod#CONNECT})
+     * @throws UnsupportedOperationException if a matching entry's method is {@code PATCH} or {@code CONNECT} (see {@link HttpMethod#PATCH} and {@link HttpMethod#CONNECT}),
+     *         or if a replayed request body specifies Brotli ({@code Content-Encoding: br}), which has no bundled encoder
+     *         (see {@link HttpUtil#wrapOutputStream(java.io.OutputStream, ContentFormat)})
      * @see <a href="http://www.softwareishard.com/har/viewer/">HAR Viewer</a>
      * @see <a href="https://confluence.atlassian.com/kb/generating-har-files-and-analyzing-web-requests-720420612.html">Generating HAR files</a>
      */
@@ -506,7 +524,9 @@ public final class HARUtil {
      *         object or its {@code log.entries} structure is malformed, or a matching entry cannot be replayed
      *         (see {@link #sendRequestByRequestEntry(Map, Class)})
      * @throws ParsingException if the HAR content cannot be parsed as JSON
-     * @throws UnsupportedOperationException if a matching entry's method is {@code PATCH} or {@code CONNECT} (see {@link HttpMethod#PATCH} and {@link HttpMethod#CONNECT})
+     * @throws UnsupportedOperationException if a matching entry's method is {@code PATCH} or {@code CONNECT} (see {@link HttpMethod#PATCH} and {@link HttpMethod#CONNECT}),
+     *         or if a replayed request body specifies Brotli ({@code Content-Encoding: br}), which has no bundled encoder
+     *         (see {@link HttpUtil#wrapOutputStream(java.io.OutputStream, ContentFormat)})
      * @throws UncheckedIOException if connecting to the selected HAR request URL, transmitting its body or reading its response fails,
      *         including (as an {@link com.landawn.abacus.exception.HttpResponseException}) a non-2xx response status
      * @see <a href="http://www.softwareishard.com/har/viewer/">HAR Viewer</a>
@@ -552,7 +572,8 @@ public final class HARUtil {
      * that pulled it, and no later entry is sent.</p>
      *
      * <p>During stream consumption, replay may throw {@link IllegalArgumentException} for an invalid request entry,
-     * {@link UnsupportedOperationException} for a {@code PATCH} or {@code CONNECT} request, or {@link UncheckedIOException} for an I/O error.
+     * {@link UnsupportedOperationException} for a {@code PATCH} or {@code CONNECT} request or a Brotli-encoded request body
+     * (see {@link HttpUtil#wrapOutputStream(java.io.OutputStream, ContentFormat)}), or {@link UncheckedIOException} for an I/O error.
      * These failures propagate from the consuming operation; see {@link #sendRequestByRequestEntry(Map, Class)}.</p>
      *
      * @param har the HAR file containing captured HTTP requests.
@@ -591,7 +612,8 @@ public final class HARUtil {
      * that pulled it, and no later entry is sent.</p>
      *
      * <p>During stream consumption, replay may throw {@link IllegalArgumentException} for an invalid request entry,
-     * {@link UnsupportedOperationException} for a {@code PATCH} or {@code CONNECT} request, or {@link UncheckedIOException} for an I/O error.
+     * {@link UnsupportedOperationException} for a {@code PATCH} or {@code CONNECT} request or a Brotli-encoded request body
+     * (see {@link HttpUtil#wrapOutputStream(java.io.OutputStream, ContentFormat)}), or {@link UncheckedIOException} for an I/O error.
      * These failures propagate from the consuming operation; see {@link #sendRequestByRequestEntry(Map, Class)}.</p>
      *
      * @param har the HAR content as a JSON string.
@@ -657,26 +679,31 @@ public final class HARUtil {
      *
      * @param <T> the type of the response.
      * @param requestEntry the HAR request entry map containing request details.
-     * @param responseClass the class to deserialize the response into.
-     * @return the response deserialized into the specified type.
+     * @param responseClass the class to deserialize the response into; may be {@code Void.class} or {@code null} to discard the response body.
+     * @return the response deserialized into the specified type, or {@code null} if {@code responseClass} is {@code Void.class} or {@code null},
+     *         or if deserializing an empty response body yields {@code null}.
      * @throws IllegalArgumentException if {@code requestEntry} is {@code null}, has no {@code method} field, or its value is not a
      *         recognized {@link HttpMethod}; if its {@code headers} or {@code postData} are malformed, or included repeated headers
      *         cannot be combined without changing their semantics; if the entry carries a non-empty body ({@code postData.text} or
      *         {@code postData.params}) but its method is none of {@code POST}, {@code PUT}, {@code DELETE},
-     *         {@code OPTIONS}, {@code PATCH}; if curl logging is enabled for the current thread with a quote character that is
+     *         {@code OPTIONS}, {@code PATCH}; if curl logging is enabled for the current thread and builds a curl command
+     *         (which requires {@code INFO} logging for the default handler) with a quote character that is
      *         neither a single nor a double quote; if its {@code url} is missing, empty, relative or malformed
      *         (see {@link HttpRequest#url(String)}); or if a body is replayed and the captured {@code Content-Encoding} header differs
      *         from the compression the body's content format applies (for example {@code deflate}, a stacked list such as
      *         {@code gzip, identity}, or {@code gzip} on a form body; see {@link HttpRequest#execute(HttpMethod, Class)}).
      * @throws ClassCastException if the entry's {@code url} field is present but is not a {@code String}
      * @throws UnsupportedOperationException if the entry's method is {@code PATCH} or {@code CONNECT}, which the underlying
-     *         {@code java.net.HttpURLConnection} cannot issue (see {@link HttpMethod#PATCH} and {@link HttpMethod#CONNECT}).
+     *         {@code java.net.HttpURLConnection} cannot issue (see {@link HttpMethod#PATCH} and {@link HttpMethod#CONNECT}),
+     *         or if a replayed request body specifies Brotli ({@code Content-Encoding: br}), which has no bundled encoder
+     *         (see {@link HttpUtil#wrapOutputStream(java.io.OutputStream, ContentFormat)}).
+     * @throws ParsingException if deserializing the response body into {@code responseClass} fails.
      * @throws UncheckedIOException if converting the URL fails or the HTTP request execution fails with an I/O error, including
      *         (as an {@link com.landawn.abacus.exception.HttpResponseException}) a non-2xx response status when {@code responseClass}
      *         is not {@link HttpResponse}.
      */
     public static <T> T sendRequestByRequestEntry(final Map<String, Object> requestEntry, final Class<T> responseClass)
-            throws IllegalArgumentException, ClassCastException, UnsupportedOperationException, UncheckedIOException {
+            throws IllegalArgumentException, ClassCastException, UnsupportedOperationException, ParsingException, UncheckedIOException {
         N.checkArgNotNull(requestEntry, cs.requestEntry);
 
         final String url = getRequestUrl(requestEntry);
@@ -702,9 +729,10 @@ public final class HARUtil {
         // HttpRequest reject the replay, so neither the body nor its Content-Type is applied.
         final boolean attachBody = requestBody != null && bodyMethod;
 
-        final String originalBody = N.stringOf(Maps.<Object> getByPath(requestEntry, "postData.text"));
-
         if (attachBody) {
+            final Object postDataObj = requestEntry.get("postData");
+            final String originalBody = postDataObj instanceof Map<?, ?> postDataMap ? N.stringOf(postDataMap.get("text")) : null;
+
             if (Strings.isEmpty(originalBody) && Strings.isNotEmpty(requestBody)) {
                 // Synthesized params are UTF-8 URL-encoded, regardless of the captured body's headers.
                 httpHeaders.setContentType(HttpHeaders.Values.APPLICATION_URL_ENCODED + "; charset=UTF-8");
@@ -713,16 +741,18 @@ public final class HARUtil {
             }
         }
 
-        final Tuple3<Boolean, Character, Consumer<? super String>> tp = logCurl_TL.get();
-
-        if (tp._1 && (tp._3 != defaultCurlLogHandler || logger.isInfoEnabled())) {
-            tp._3.accept(WebUtil.buildCurl(httpMethod, url, httpHeaders.toMap(), attachBody ? requestBody : null, attachBody ? bodyContentType : null, tp._2));
-        }
-
+        // Validate URL and method support before invoking the cURL logHandler so rejected entries never emit spurious cURL logs.
         final HttpRequest request = HttpRequest.url(url).setHeaders(httpHeaders);
+        HttpRequest.checkSupportedMethod(httpMethod);
 
         if (attachBody) {
             request.body(requestBody);
+        }
+
+        final Tuple3<Boolean, Character, Consumer<? super String>> tp = logCurl_TL.get();
+
+        if (tp != null && tp._1 && (tp._3 != defaultCurlLogHandler || logger.isInfoEnabled())) {
+            tp._3.accept(WebUtil.buildCurl(httpMethod, url, httpHeaders.map, attachBody ? requestBody : null, attachBody ? bodyContentType : null, tp._2));
         }
 
         return request.execute(httpMethod, responseClass);
@@ -891,10 +921,12 @@ public final class HARUtil {
     public static HttpHeaders getHeadersByRequestEntry(final Map<String, Object> requestEntry) throws IllegalArgumentException {
         N.checkArgNotNull(requestEntry, cs.requestEntry);
 
-        final BiPredicate<? super String, String> httpHeaderValidatorForHARRequest = httpHeaderFilterForHARRequest_TL.get();
+        final BiPredicate<? super String, String> configuredFilter = httpHeaderFilterForHARRequest_TL.get();
+        final BiPredicate<? super String, String> httpHeaderValidatorForHARRequest = configuredFilter != null ? configuredFilter
+                : defaultHttpHeaderFilterForHARRequest;
         final HttpHeaders httpHeaders = HttpHeaders.wrap(new java.util.LinkedHashMap<>());
         // Validate every header before invoking the filter; a rejected header must not hide malformed input.
-        final List<?> headers = validatedHeaders(requestEntry, "request");
+        final List<?> headers = validatedHeaders(requestEntry, -1);
 
         for (final Object e : headers) {
             final Map<?, ?> header = (Map<?, ?>) e;
@@ -938,7 +970,7 @@ public final class HARUtil {
      *         {@code postData.params} is present but malformed (the message names the offending HAR path).
      */
     public static Tuple2<String, String> getBodyAndMimeTypeByRequestEntry(final Map<String, Object> requestEntry) throws IllegalArgumentException {
-        return bodyAndMimeType(requestEntry, "request");
+        return bodyAndMimeType(requestEntry, -1);
     }
 
     /**
@@ -946,14 +978,14 @@ public final class HARUtil {
      *
      * @throws IllegalArgumentException if {@code postData} or any of its text, MIME type or params nodes is present but malformed
      */
-    private static Tuple2<String, String> bodyAndMimeType(final Map<String, Object> requestEntry, final String path) throws IllegalArgumentException {
+    private static Tuple2<String, String> bodyAndMimeType(final Map<String, Object> requestEntry, final int entryIndex) throws IllegalArgumentException {
         if (requestEntry == null) {
             return Tuple.of(null, null);
         }
-        final Map<?, ?> postData = optionalHarMap(requestEntry, "postData", path + ".postData");
-        final String requestBody = harText(postData, "text", path + ".postData.text", false);
-        final String mimeType = harText(postData, "mimeType", path + ".postData.mimeType", false);
-        final List<?> params = validatedPostDataParams(postData, path + ".postData.params");
+        final Map<?, ?> postData = optionalHarMap(requestEntry, "postData", entryIndex, ".postData");
+        final String requestBody = harText(postData, "text", entryIndex, ".postData.text", false);
+        final String mimeType = harText(postData, "mimeType", entryIndex, ".postData.mimeType", false);
+        final List<?> params = validatedPostDataParams(postData, entryIndex);
 
         // Validate params even when original text wins, but synthesize a body only when it will be used.
         if (Strings.isEmpty(requestBody) && !params.isEmpty()) {
@@ -971,24 +1003,27 @@ public final class HARUtil {
      * @throws IllegalArgumentException if {@code params} is not an array, or an entry is not an object, lacks a scalar {@code name}
      *         or has a non-scalar {@code value}
      */
-    private static List<?> validatedPostDataParams(final Map<?, ?> postData, final String path) throws IllegalArgumentException {
-        final List<?> params = optionalHarList(postData, "params", path);
-        for (int i = 0; i < params.size(); i++) {
-            final Map<?, ?> param = harMap(params.get(i), path + "[" + i + "]");
-            harScalar(param, "name", path + "[" + i + "].name", true);
-            harScalar(param, "value", path + "[" + i + "].value", false);
+    private static List<?> validatedPostDataParams(final Map<?, ?> postData, final int entryIndex) throws IllegalArgumentException {
+        final List<?> params = optionalHarList(postData, "params", entryIndex, ".postData.params");
+        int i = 0;
+        for (final Object item : params) {
+            final Map<?, ?> param = harIndexedMap(item, entryIndex, ".postData.params", i);
+            harIndexedScalar(param, "name", entryIndex, ".postData.params", i, ".name", true);
+            harIndexedScalar(param, "value", entryIndex, ".postData.params", i, ".value", false);
+            i++;
         }
         return params;
     }
 
     private static String getRequestBodyFromPostDataParams(final List<?> params) {
-        final List<Object> pairs = new ArrayList<>(params.size() * 2);
+        final Object[] pairs = new Object[params.size() * 2];
+        int idx = 0;
         for (final Object value : params) {
             final Map<?, ?> param = (Map<?, ?>) value;
-            pairs.add(N.stringOf(param.get("name")));
-            pairs.add(N.defaultIfNull(N.stringOf(param.get("value")), Strings.EMPTY));
+            pairs[idx++] = N.stringOf(param.get("name"));
+            pairs[idx++] = N.defaultIfNull(N.stringOf(param.get("value")), Strings.EMPTY);
         }
-        return URLEncodedUtil.encode(pairs.toArray(), Charsets.UTF_8, NamingPolicy.NO_CHANGE);
+        return URLEncodedUtil.encode(pairs, Charsets.UTF_8, NamingPolicy.NO_CHANGE);
     }
 
     // Validate the whole archive before returning any replayable entry, including entries after the first match.
@@ -1005,19 +1040,20 @@ public final class HARUtil {
         final List<?> entries = optionalHarList(log, "entries", "log.entries");
         final List<Map<String, Object>> requests = new ArrayList<>(entries.size());
 
-        for (int i = 0; i < entries.size(); i++) {
-            final String path = "log.entries[" + i + "]";
-            final Map<?, ?> entry = harMap(entries.get(i), path);
-            final Map<String, Object> request = (Map<String, Object>) harMap(entry.get("request"), path + ".request");
-            harString(request, "url", path + ".request.url", true);
-            harString(request, "method", path + ".request.method", false);
-            validatedHeaders(request, path + ".request");
+        int i = 0;
+        for (final Object entryObj : entries) {
+            final Map<?, ?> entry = harEntryMap(entryObj, i);
+            final Map<String, Object> request = (Map<String, Object>) harRequestMap(entry.get("request"), i);
+            harString(request, "url", i, ".url", true);
+            harString(request, "method", i, ".method", false);
+            validatedHeaders(request, i);
             // Archive validation must not encode bodies for metadata lookups or entries that will be filtered out.
-            final Map<?, ?> postData = optionalHarMap(request, "postData", path + ".request.postData");
-            harScalar(postData, "text", path + ".request.postData.text", false);
-            harScalar(postData, "mimeType", path + ".request.postData.mimeType", false);
-            validatedPostDataParams(postData, path + ".request.postData.params");
+            final Map<?, ?> postData = optionalHarMap(request, "postData", i, ".postData");
+            harScalar(postData, "text", i, ".postData.text", false);
+            harScalar(postData, "mimeType", i, ".postData.mimeType", false);
+            validatedPostDataParams(postData, i);
             requests.add(request);
+            i++;
         }
 
         return requests;
@@ -1029,15 +1065,47 @@ public final class HARUtil {
      * @throws IllegalArgumentException if {@code headers} is not an array, or an entry is not an object, lacks a scalar {@code name}
      *         or has a non-scalar {@code value}
      */
-    private static List<?> validatedHeaders(final Map<?, ?> request, final String path) throws IllegalArgumentException {
-        final List<?> headers = optionalHarList(request, "headers", path + ".headers");
-        for (int i = 0; i < headers.size(); i++) {
-            final String headerPath = path + ".headers[" + i + "]";
-            final Map<?, ?> header = harMap(headers.get(i), headerPath);
-            harText(header, "name", headerPath + ".name", true);
-            harText(header, "value", headerPath + ".value", false);
+    private static List<?> validatedHeaders(final Map<?, ?> request, final int entryIndex) throws IllegalArgumentException {
+        final List<?> headers = optionalHarList(request, "headers", entryIndex, ".headers");
+        int i = 0;
+        for (final Object item : headers) {
+            final Map<?, ?> header = harIndexedMap(item, entryIndex, ".headers", i);
+            harIndexedScalar(header, "name", entryIndex, ".headers", i, ".name", true);
+            harIndexedScalar(header, "value", entryIndex, ".headers", i, ".value", false);
+            i++;
         }
         return headers;
+    }
+
+    private static String requestPath(final int entryIndex, final String suffix) {
+        return entryIndex >= 0 ? "log.entries[" + entryIndex + "].request" + suffix : "request" + suffix;
+    }
+
+    private static String indexedRequestPath(final int entryIndex, final String listSuffix, final int itemIndex, final String fieldSuffix) {
+        return requestPath(entryIndex, listSuffix) + "[" + itemIndex + "]" + fieldSuffix;
+    }
+
+    private static Map<?, ?> harEntryMap(final Object value, final int entryIndex) throws IllegalArgumentException {
+        if (!(value instanceof Map<?, ?>)) {
+            throw new IllegalArgumentException("Malformed HAR at log.entries[" + entryIndex + "]: expected an object");
+        }
+        return (Map<?, ?>) value;
+    }
+
+    private static Map<?, ?> harRequestMap(final Object value, final int entryIndex) throws IllegalArgumentException {
+        if (!(value instanceof Map<?, ?>)) {
+            throw new IllegalArgumentException("Malformed HAR at " + requestPath(entryIndex, Strings.EMPTY) + ": expected an object");
+        }
+        return (Map<?, ?>) value;
+    }
+
+    private static Map<?, ?> harIndexedMap(final Object value, final int entryIndex, final String listSuffix, final int itemIndex)
+            throws IllegalArgumentException {
+        if (!(value instanceof Map<?, ?>)) {
+            throw new IllegalArgumentException(
+                    "Malformed HAR at " + indexedRequestPath(entryIndex, listSuffix, itemIndex, Strings.EMPTY) + ": expected an object");
+        }
+        return (Map<?, ?>) value;
     }
 
     /**
@@ -1048,6 +1116,18 @@ public final class HARUtil {
     private static Map<?, ?> optionalHarMap(final Map<?, ?> parent, final String key, final String path) throws IllegalArgumentException {
         final Object value = parent.get(key);
         return value == null ? Map.of() : harMap(value, path);
+    }
+
+    private static Map<?, ?> optionalHarMap(final Map<?, ?> parent, final String key, final int entryIndex, final String suffix)
+            throws IllegalArgumentException {
+        final Object value = parent.get(key);
+        if (value == null) {
+            return Map.of();
+        }
+        if (!(value instanceof Map<?, ?>)) {
+            throw new IllegalArgumentException("Malformed HAR at " + requestPath(entryIndex, suffix) + ": expected an object");
+        }
+        return (Map<?, ?>) value;
     }
 
     /**
@@ -1078,14 +1158,27 @@ public final class HARUtil {
         return (List<?>) value;
     }
 
+    private static List<?> optionalHarList(final Map<?, ?> parent, final String key, final int entryIndex, final String suffix)
+            throws IllegalArgumentException {
+        final Object value = parent.get(key);
+        if (value == null) {
+            return List.of();
+        }
+        if (!(value instanceof List<?>)) {
+            throw new IllegalArgumentException("Malformed HAR at " + requestPath(entryIndex, suffix) + ": expected an array");
+        }
+        return (List<?>) value;
+    }
+
     /**
      * Returns the scalar at {@code key} converted to text, or {@code null} if it is absent and not {@code required}.
      *
      * @throws IllegalArgumentException if the value at {@code key} is not a string, number or boolean (a missing value counts only
      *         when {@code required})
      */
-    private static String harText(final Map<?, ?> parent, final String key, final String path, final boolean required) throws IllegalArgumentException {
-        return N.stringOf(harScalar(parent, key, path, required));
+    private static String harText(final Map<?, ?> parent, final String key, final int entryIndex, final String suffix, final boolean required)
+            throws IllegalArgumentException {
+        return N.stringOf(harScalar(parent, key, entryIndex, suffix, required));
     }
 
     /**
@@ -1094,13 +1187,27 @@ public final class HARUtil {
      * @throws IllegalArgumentException if the value at {@code key} is not a string, number or boolean (a missing value counts only
      *         when {@code required})
      */
-    private static Object harScalar(final Map<?, ?> parent, final String key, final String path, final boolean required) throws IllegalArgumentException {
+    private static Object harScalar(final Map<?, ?> parent, final String key, final int entryIndex, final String suffix, final boolean required)
+            throws IllegalArgumentException {
         final Object value = parent.get(key);
         if (value == null && !required) {
             return null;
         }
         if (!(value instanceof String || value instanceof Number || value instanceof Boolean)) {
-            throw new IllegalArgumentException("Malformed HAR at " + path + ": expected a scalar text value");
+            throw new IllegalArgumentException("Malformed HAR at " + requestPath(entryIndex, suffix) + ": expected a scalar text value");
+        }
+        return value;
+    }
+
+    private static Object harIndexedScalar(final Map<?, ?> parent, final String key, final int entryIndex, final String listSuffix, final int itemIndex,
+            final String fieldSuffix, final boolean required) throws IllegalArgumentException {
+        final Object value = parent.get(key);
+        if (value == null && !required) {
+            return null;
+        }
+        if (!(value instanceof String || value instanceof Number || value instanceof Boolean)) {
+            throw new IllegalArgumentException(
+                    "Malformed HAR at " + indexedRequestPath(entryIndex, listSuffix, itemIndex, fieldSuffix) + ": expected a scalar text value");
         }
         return value;
     }
@@ -1110,14 +1217,16 @@ public final class HARUtil {
      *
      * @throws IllegalArgumentException if the value at {@code key} is not a string (a missing value counts only when {@code required})
      */
-    private static String harString(final Map<?, ?> parent, final String key, final String path, final boolean required) throws IllegalArgumentException {
-        if (!required && parent.get(key) == null) {
+    private static String harString(final Map<?, ?> parent, final String key, final int entryIndex, final String suffix, final boolean required)
+            throws IllegalArgumentException {
+        final Object value = parent.get(key);
+        if (value == null && !required) {
             return null;
         }
-        if (!(parent.get(key) instanceof String)) {
-            throw new IllegalArgumentException("Malformed HAR at " + path + ": expected a string");
+        if (!(value instanceof String)) {
+            throw new IllegalArgumentException("Malformed HAR at " + requestPath(entryIndex, suffix) + ": expected a string");
         }
-        return (String) parent.get(key);
+        return (String) value;
     }
 
     private HARUtil() {

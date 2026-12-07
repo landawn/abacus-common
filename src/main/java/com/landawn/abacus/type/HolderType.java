@@ -10,9 +10,11 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.List;
+import java.util.Objects;
 
 import com.landawn.abacus.parser.JsonXmlSerConfig;
 import com.landawn.abacus.util.CharacterWriter;
+import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.SK;
@@ -46,6 +48,23 @@ public class HolderType<T> extends AbstractType<Holder<T>> {
 
     private final Type<T> elementType;
 
+    private final Class<?> boxedElementClass;
+
+    /**
+     * Whether a value that is already an instance of {@link #boxedElementClass} can be returned without conversion.
+     * Bug fix: also {@code false} for a generic-component array such as {@code List<Integer>[]}: its raw class
+     * {@code List[]} matches any {@code List[]}, and array handlers report {@code isParameterizedType() == false}, so a
+     * {@code List<String>[]} passed through unconverted and later failed with {@code ClassCastException}.
+     */
+    private final boolean elementInstancesPassThrough;
+
+    /**
+     * Whether {@link #valueOf(Object)} also opens the wrapper kinds other than this handler's own (see
+     * {@link Utils#unwrapValue(Object)}). It is {@code false} when the element type is itself a wrapper class, so such an
+     * input is converted as the element instead of being opened.
+     */
+    private final boolean unwrapsOtherWrappers;
+
     /**
      * Constructs a new HolderType with the specified parameter type.
      * This constructor is protected to allow subclassing while maintaining controlled instantiation
@@ -55,11 +74,18 @@ public class HolderType<T> extends AbstractType<Holder<T>> {
      * @throws IllegalArgumentException if a supplied type name is {@code null}, blank, or structurally invalid.
      */
     protected HolderType(final String parameterTypeName) throws IllegalArgumentException {
-        super(HOLDER + SK.LESS_THAN + TypeFactory.getType(parameterTypeName).name() + SK.GREATER_THAN);
+        this(TypeFactory.getType(parameterTypeName));
+    }
 
-        declaringName = HOLDER + SK.LESS_THAN + TypeFactory.getType(parameterTypeName).declaringName() + SK.GREATER_THAN;
-        elementType = TypeFactory.getType(parameterTypeName);
+    private HolderType(final Type<T> elementType) {
+        super(HOLDER + SK.LESS_THAN + elementType.name() + SK.GREATER_THAN);
+
+        declaringName = HOLDER + SK.LESS_THAN + elementType.declaringName() + SK.GREATER_THAN;
+        this.elementType = elementType;
         parameterTypes = List.of(elementType);
+        boxedElementClass = elementType.javaType().isPrimitive() ? ClassUtil.wrap(elementType.javaType()) : elementType.javaType();
+        elementInstancesPassThrough = !elementType.isParameterizedType() && elementType.reflectType() instanceof Class;
+        unwrapsOtherWrappers = !Utils.isWrapperClass(boxedElementClass);
     }
 
     /**
@@ -129,6 +155,17 @@ public class HolderType<T> extends AbstractType<Holder<T>> {
     }
 
     /**
+     * Indicates whether values of this holder type require quoting in CSV format,
+     * delegating to the declared {@linkplain #elementType() element type}.
+     *
+     * @return {@code true} if the wrapped element type requires CSV quoting, {@code false} otherwise
+     */
+    @Override
+    public boolean isCsvQuoteRequired() {
+        return elementType.isCsvQuoteRequired();
+    }
+
+    /**
      * Returns the default value for Holder type, which is a new {@link Holder}
      * holding a {@code null} value.
      *
@@ -153,8 +190,8 @@ public class HolderType<T> extends AbstractType<Holder<T>> {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Type<Holder<String>> type = TypeFactory.getType("Holder<String>");
-     * Holder<String> opt = Holder.of("hello");
-     * String str = type.stringOf(opt);   // Returns "hello"
+     * Holder<String> holder = Holder.of("hello");
+     * String str = type.stringOf(holder);   // Returns "hello"
      *
      * Holder<String> nullHolder = Holder.of(null);
      * String str2 = type.stringOf(nullHolder);   // Returns null
@@ -175,7 +212,19 @@ public class HolderType<T> extends AbstractType<Holder<T>> {
      */
     @Override
     public String stringOf(final Holder<T> x) throws RuntimeException {
-        return (x == null || x.isNull()) ? null : elementType.stringOf(x.value());
+        final T value = x == null ? null : x.value();
+
+        if (value == null) {
+            return null;
+        }
+
+        AbstractTupleType.enterMutableContainer(x, null);
+
+        try {
+            return elementType.stringOf(value);
+        } finally {
+            AbstractTupleType.exitMutableContainer(x);
+        }
     }
 
     /**
@@ -188,7 +237,7 @@ public class HolderType<T> extends AbstractType<Holder<T>> {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Type<Holder<Integer>> type = TypeFactory.getType("Holder<Integer>");
-     * Holder<Integer> opt = type.valueOf("42");          // Returns Holder.of(42)
+     * Holder<Integer> holder = type.valueOf("42");          // Returns Holder.of(42)
      *
      * Holder<Integer> nullHolder = type.valueOf(null);   // Returns a new Holder holding null
      * }</pre>
@@ -206,6 +255,50 @@ public class HolderType<T> extends AbstractType<Holder<T>> {
     @Override
     public Holder<T> valueOf(final String str) throws RuntimeException {
         return str == null ? new Holder<>() : Holder.of(elementType.valueOf(str));
+    }
+
+    /**
+     * Converts an arbitrary object to a {@link Holder} instance.
+     *
+     * <p>A {@code u.Optional}, {@code java.util.Optional}, {@code u.Nullable}, {@code Holder}, or primitive optional
+     * ({@code u.OptionalBoolean..u.OptionalDouble}, {@code java.util.OptionalInt/Long/Double}) input is opened and its
+     * value converted by the element type exactly like a bare value; an empty wrapper (or a held {@code null}) gives a {@code Holder} of {@code null}.
+     * A wrapper of another kind than this one is kept as the element instead when the element type is itself one of
+     * these wrapper classes.</p>
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return a {@code Holder} wrapping the converted value, or a new {@code Holder} holding {@code null} if {@code obj} is {@code null} or holds {@code null}
+     * @throws RuntimeException if the declared element type rejects the non-null input during conversion
+     */
+    @SuppressWarnings("unchecked")
+    @Override
+    public Holder<T> valueOf(final Object obj) throws RuntimeException {
+        if (obj == null) {
+            return new Holder<>();
+        }
+
+        // Bug fix: open every wrapper kind (u.Optional, java.util.Optional, Nullable, Holder), not only this handler's
+        // own, so Optional<Object>.valueOf(Nullable.of(42)) holds 42 instead of the Nullable; other kinds stay the element
+        // when the element type is itself a wrapper. A wrapped value is converted like a bare one (elementType.valueOf):
+        // N.convert read a Character as its UTF-16 code unit (Optional.of('7') became 55 for an Integer element).
+        final Object val = (obj instanceof Holder || unwrapsOtherWrappers) ? Utils.unwrapValue(obj) : Utils.NOT_A_WRAPPER;
+        final Object unwrapped;
+
+        if (val == Utils.NOT_A_WRAPPER) {
+            unwrapped = obj;
+        } else if (val == Utils.EMPTY_WRAPPER || val == null) {
+            return new Holder<>();
+        } else {
+            unwrapped = val;
+        }
+
+        if (unwrapped instanceof String str) {
+            return valueOf(str);
+        } else if (boxedElementClass.isInstance(unwrapped) && elementInstancesPassThrough) {
+            return Holder.of((T) unwrapped);
+        }
+
+        return Holder.of(elementType.valueOf(unwrapped));
     }
 
     /**
@@ -238,8 +331,7 @@ public class HolderType<T> extends AbstractType<Holder<T>> {
         // default values for SQL NULL, so inspect wasNull before wrapping that value.
         final T result = elementType.get(rs, columnIndex);
 
-        return result == null || rs.wasNull() ? new Holder<>()
-                : Holder.of(elementType.javaType().isAssignableFrom(result.getClass()) ? result : N.convert(result, elementType));
+        return result == null || rs.wasNull() ? new Holder<>() : Holder.of(boxedElementClass.isInstance(result) ? result : N.convert(result, elementType));
     }
 
     /**
@@ -259,8 +351,7 @@ public class HolderType<T> extends AbstractType<Holder<T>> {
         // default values for SQL NULL, so inspect wasNull before wrapping that value.
         final T result = elementType.get(rs, columnName);
 
-        return result == null || rs.wasNull() ? new Holder<>()
-                : Holder.of(elementType.javaType().isAssignableFrom(result.getClass()) ? result : N.convert(result, elementType));
+        return result == null || rs.wasNull() ? new Holder<>() : Holder.of(boxedElementClass.isInstance(result) ? result : N.convert(result, elementType));
     }
 
     /**
@@ -278,7 +369,7 @@ public class HolderType<T> extends AbstractType<Holder<T>> {
      */
     @Override
     public void set(final PreparedStatement statement, final int columnIndex, final Holder<T> x) throws NullPointerException, SQLException, RuntimeException {
-        elementType.set(statement, columnIndex, (x == null || x.isNull()) ? null : x.value());
+        elementType.set(statement, columnIndex, x == null ? null : x.value());
     }
 
     /**
@@ -297,7 +388,43 @@ public class HolderType<T> extends AbstractType<Holder<T>> {
     @Override
     public void set(final CallableStatement statement, final String parameterName, final Holder<T> x)
             throws NullPointerException, SQLException, RuntimeException {
-        elementType.set(statement, parameterName, (x == null || x.isNull()) ? null : x.value());
+        elementType.set(statement, parameterName, x == null ? null : x.value());
+    }
+
+    /**
+     * Sets a parameter in a PreparedStatement to the value contained in a {@link Holder}, forwarding
+     * {@code sqlTypeOrLength} to the declared element type handler.
+     *
+     * @param statement the PreparedStatement to set the parameter on
+     * @param columnIndex the parameter index (1-based) to set
+     * @param x the Holder value to set
+     * @param sqlTypeOrLength the SQL type code or stream/character length forwarded to the element handler
+     * @throws NullPointerException if {@code statement} is {@code null} and the selected type handler accesses it.
+     * @throws SQLException if the statement is closed, the parameter is invalid, or the JDBC bind fails.
+     * @throws RuntimeException if the declared element type rejects or cannot convert the contained value for JDBC binding.
+     */
+    @Override
+    public void set(final PreparedStatement statement, final int columnIndex, final Holder<T> x, final int sqlTypeOrLength)
+            throws NullPointerException, SQLException, RuntimeException {
+        elementType.set(statement, columnIndex, x == null ? null : x.value(), sqlTypeOrLength);
+    }
+
+    /**
+     * Sets a named parameter in a CallableStatement to the value contained in a {@link Holder}, forwarding
+     * {@code sqlTypeOrLength} to the declared element type handler.
+     *
+     * @param statement the CallableStatement to set the parameter on
+     * @param parameterName the name of the parameter to set
+     * @param x the Holder value to set
+     * @param sqlTypeOrLength the SQL type code or stream/character length forwarded to the element handler
+     * @throws NullPointerException if {@code statement} is {@code null} and the selected type handler accesses it.
+     * @throws SQLException if the statement is closed, the parameter is invalid, or the JDBC bind fails.
+     * @throws RuntimeException if the declared element type rejects or cannot convert the contained value for JDBC binding.
+     */
+    @Override
+    public void set(final CallableStatement statement, final String parameterName, final Holder<T> x, final int sqlTypeOrLength)
+            throws NullPointerException, SQLException, RuntimeException {
+        elementType.set(statement, parameterName, x == null ? null : x.value(), sqlTypeOrLength);
     }
 
     /**
@@ -330,15 +457,25 @@ public class HolderType<T> extends AbstractType<Holder<T>> {
     @SuppressWarnings({ "rawtypes", "unchecked" })
     @Override
     public void appendTo(final Appendable appendable, final Holder<T> x) throws NullPointerException, IOException, RuntimeException {
-        if (x == null || x.isNull()) {
+        Objects.requireNonNull(appendable);
+
+        // Single volatile snapshot prevents a concurrent setValue(null) from causing NPE on value.getClass().
+        final T value = x == null ? null : x.value();
+
+        if (value == null) {
             appendable.append(NULL_STRING);
         } else {
-            final Object value = x.value();
-            // An Object slot has no usable declared handler (ObjectType has no appendTo of its own, so it falls back
-            // to stringOf, i.e. the JSON form); dispatch on the runtime class the way serializeTo does.
-            final Type type = elementType.isObject() ? TypeFactory.getType(value.getClass()) : elementType;
+            AbstractTupleType.enterAppendContainer(x);
 
-            type.appendTo(appendable, value);
+            try {
+                // An Object slot has no usable declared handler (ObjectType has no appendTo of its own, so it falls back
+                // to stringOf, i.e. the JSON form); dispatch on the runtime class the way serializeTo does.
+                final Type type = elementType.isObject() ? TypeFactory.getType(value.getClass()) : elementType;
+
+                type.appendTo(appendable, value);
+            } finally {
+                AbstractTupleType.exitAppendContainer(x);
+            }
         }
     }
 
@@ -355,10 +492,15 @@ public class HolderType<T> extends AbstractType<Holder<T>> {
      * {@code Holder<T>}, not the handler of the value's runtime class. When the declared element type is
      * {@code Object} the handler of the value's runtime class is used instead, so {@code Holder.of(1)} inside a
      * {@code List<Object>} is written as {@code 1}, not {@code "1"}. A value whose handler is not
-     * {@linkplain Type#isSerializable() serializable} - a bean, a map, a {@code List<Object>} - is written as embedded
-     * JSON when {@code config} is a {@code JsonSerConfig}, and as its escaped {@code stringOf} text under any other
-     * config. Any string quotation or character escaping is performed by the delegated handler according to the
-     * supplied serialization config.
+     * {@linkplain Type#isSerializable() serializable} delegates via
+     * {@code AbstractTupleType.serializeSlot(CharacterWriter, Type, Object, JsonXmlSerConfig)}: structured handlers
+     * (beans, maps, {@code List<Object>}, i.e., {@link SerializationType} other than {@link SerializationType#UNKNOWN})
+     * write compact embedded JSON directly to a {@link com.landawn.abacus.util.BufferedJsonWriter} (or character-escaped
+     * to other writers) under {@code JsonSerConfig}, write character-escaped embedded JSON using XML defaults (rejecting
+     * nested present-null {@code Nullable} values with {@link com.landawn.abacus.exception.ParsingException}) under
+     * {@code XmlSerConfig}, and fall back to escaped {@code stringOf} text under other or {@code null} configs;
+     * {@link SerializationType#UNKNOWN} handlers keep their own {@code serializeTo} form. Any string quotation or
+     * character escaping is performed by the delegated handler according to the supplied serialization config.
      * <p>
      * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML using the declared
      * element type's serializer, whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style
@@ -374,6 +516,24 @@ public class HolderType<T> extends AbstractType<Holder<T>> {
     @Override
     public void serializeTo(final CharacterWriter writer, final Holder<T> x, final JsonXmlSerConfig<?> config)
             throws NullPointerException, IOException, RuntimeException {
-        AbstractTupleType.serializeSlot(writer, elementType, x == null ? null : x.value(), config);
+        Objects.requireNonNull(writer);
+
+        final T value = x == null ? null : x.value();
+
+        if (value == null) {
+            AbstractTupleType.serializeSlot(writer, elementType, null, config);
+            return;
+        }
+
+        if (!AbstractTupleType.enterMutableContainer(x, config)) {
+            writer.write(NULL_CHAR_ARRAY);
+            return;
+        }
+
+        try {
+            AbstractTupleType.serializeSlot(writer, elementType, value, config);
+        } finally {
+            AbstractTupleType.exitMutableContainer(x);
+        }
     }
 }

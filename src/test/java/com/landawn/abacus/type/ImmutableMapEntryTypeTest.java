@@ -583,4 +583,80 @@ public class ImmutableMapEntryTypeTest extends TestBase {
         assertNull(type.valueOf("{ }"));
         assertEquals("{null:1}", serialize2(type, new AbstractMap.SimpleImmutableEntry<>(null, 1)));
     }
+
+    // A key whose type is not serializable (map, list) is written as raw structure, like MapEntryType and the JSON map
+    // writer; it used to be quoted as one string only on this path. The library reads the raw form back.
+    @Test
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public void testSerializeTo_structuredKeyIsWrittenRawAndReadsBack() throws IOException {
+        final Type<AbstractMap.SimpleImmutableEntry<Map<String, Integer>, Integer>> mapKeyType = Type.of("Map.ImmutableEntry<Map<String, Integer>, Integer>");
+        final Map<String, Integer> mapKey = new LinkedHashMap<>();
+        mapKey.put("a", 1);
+        final AbstractMap.SimpleImmutableEntry<Map<String, Integer>, Integer> mapEntry = new AbstractMap.SimpleImmutableEntry<>(mapKey, 2);
+
+        final String json = serializeWithConfig(mapKeyType, mapEntry, JsonSerConfig.create());
+        assertEquals("{{\"a\": 1}:2}", json);
+        assertEquals("{{&quot;a&quot;: 1}:2}", serializeWithConfig(mapKeyType, mapEntry, com.landawn.abacus.parser.XmlSerConfig.create()));
+        assertEquals("{{\"a\": 1}: 2}", mapKeyType.stringOf(mapEntry));
+
+        final AbstractMap.SimpleImmutableEntry<Map<String, Integer>, Integer> readBack = mapKeyType.valueOf(json);
+        assertEquals(mapEntry, readBack);
+        assertEquals(mapEntry, mapKeyType.valueOf("{\"{\\\"a\\\": 1}\": 2}")); // the old quoted form still reads back
+
+        final Type<AbstractMap.SimpleImmutableEntry<List<Object>, Integer>> listKeyType = Type.of("Map.ImmutableEntry<List<Object>, Integer>");
+        assertEquals("{[\"x\", 1]:4}", serializeWithConfig(listKeyType, new AbstractMap.SimpleImmutableEntry<>(List.of("x", 1), 4), JsonSerConfig.create()));
+
+        // The same key as a Map key is written the same way by the JSON map writer.
+        final Map<Map<String, Integer>, Integer> map = new LinkedHashMap<>();
+        map.put(mapKey, 2);
+        assertEquals("{{\"a\": 1}: 2}", com.landawn.abacus.util.N.toJson(map));
+    }
+
+    @Test
+    public void testStringOfAndEnumKeyAndXmlQuoteEscaping() throws IOException {
+        // stringOf goes through the map serializer, which dispatches on the runtime key/value classes (r162 behaviour).
+        final Type<AbstractMap.SimpleImmutableEntry<String, Boolean>> boolIntEntryType = Type.of("Map.ImmutableEntry<String, BooleanInt>");
+        assertEquals("{\"flag\": true}", boolIntEntryType.stringOf(new AbstractMap.SimpleImmutableEntry<>("flag", Boolean.TRUE)));
+
+        @SuppressWarnings({ "rawtypes", "unchecked" })
+        final Type<AbstractMap.SimpleImmutableEntry> stringStringEntryType = (Type) Type.of("Map.ImmutableEntry<String, String>");
+        assertEquals("{\"k\": 1}", stringStringEntryType.stringOf(new AbstractMap.SimpleImmutableEntry<>("k", 1)));
+
+        final Type<AbstractMap.SimpleImmutableEntry<java.time.DayOfWeek, Integer>> enumEntryType = Type.of("Map.ImmutableEntry<java.time.DayOfWeek, Integer>");
+        assertEquals("{\"MONDAY\":1}", serializeWithConfig(enumEntryType, new AbstractMap.SimpleImmutableEntry<>(java.time.DayOfWeek.MONDAY, 1), null));
+        assertEquals("{\"MONDAY\":1}", serializeWithConfig(enumEntryType, new AbstractMap.SimpleImmutableEntry<>(java.time.DayOfWeek.MONDAY, 1),
+                com.landawn.abacus.parser.XmlSerConfig.create()));
+
+        final Type<AbstractMap.SimpleImmutableEntry<java.time.DayOfWeek, Integer>> ordinalEnumEntryType = Type
+                .of("Map.ImmutableEntry<java.time.DayOfWeek(ORDINAL), Integer>");
+        assertEquals("{\"0\":5}",
+                serializeWithConfig(ordinalEnumEntryType, new AbstractMap.SimpleImmutableEntry<>(java.time.DayOfWeek.MONDAY, 5), JsonSerConfig.create()));
+        assertEquals("{0:5}", serializeWithConfig(ordinalEnumEntryType, new AbstractMap.SimpleImmutableEntry<>(java.time.DayOfWeek.MONDAY, 5),
+                JsonSerConfig.create().setQuoteMapKey(false)));
+
+        assertEquals("{\"a\\&quot;b\":1}",
+                serializeWithConfig(immutableMapEntryType, new AbstractMap.SimpleImmutableEntry<>("a\"b", 1), com.landawn.abacus.parser.XmlSerConfig.create()));
+    }
+
+    private static String serializeWithConfig(final Type type, final Object entry, final JsonXmlSerConfig<?> config) throws IOException {
+        if (config instanceof com.landawn.abacus.parser.XmlSerConfig) {
+            final com.landawn.abacus.util.BufferedXmlWriter writer = Objectory.createBufferedXmlWriter();
+
+            try {
+                type.serializeTo(writer, entry, config);
+                return writer.toString();
+            } finally {
+                Objectory.recycle(writer);
+            }
+        }
+
+        final BufferedJsonWriter writer = Objectory.createBufferedJsonWriter();
+
+        try {
+            type.serializeTo(writer, entry, config);
+            return writer.toString();
+        } finally {
+            Objectory.recycle(writer);
+        }
+    }
 }

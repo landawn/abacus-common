@@ -728,7 +728,8 @@ public class StreamPerformanceMemoryTest extends TestBase {
             assertEquals(1, iter.nextInt());
             assertEquals("closeA failed", assertThrows(IllegalStateException.class, iter::hasNext).getMessage());
             assertEquals(Arrays.asList("closeA"), log);
-            assertEquals("This stream is already terminated.", assertThrows(IllegalStateException.class, iter::hasNext).getMessage());
+            // deep review 2026-11-30 (round 11, E4): the message was "This stream is already terminated."
+            assertEquals("This stream is already closed.", assertThrows(IllegalStateException.class, iter::hasNext).getMessage());
             assertEquals(Arrays.asList("closeA"), log);
             assertTrue(iter.hasNext());
             assertEquals(3, iter.nextInt());
@@ -739,7 +740,8 @@ public class StreamPerformanceMemoryTest extends TestBase {
 
             final IntStream twice = IntStream.of(1, 2);
             final List<Integer> collected = new ArrayList<>();
-            assertEquals("This stream is already terminated.",
+            // deep review 2026-11-30 (round 11, E4): the message was "This stream is already terminated."
+            assertEquals("This stream is already closed.",
                     assertThrows(IllegalStateException.class, () -> IntStream.concat(twice, twice).forEach(collected::add)).getMessage());
             assertEquals(Arrays.asList(1, 2), collected);
 
@@ -822,7 +824,8 @@ public class StreamPerformanceMemoryTest extends TestBase {
             assertEquals(1L, iter.nextLong());
             assertEquals("closeA failed", assertThrows(IllegalStateException.class, iter::hasNext).getMessage());
             assertEquals(Arrays.asList("closeA"), log);
-            assertEquals("This stream is already terminated.", assertThrows(IllegalStateException.class, iter::hasNext).getMessage());
+            // deep review 2026-11-30 (round 11, E4): the message was "This stream is already terminated."
+            assertEquals("This stream is already closed.", assertThrows(IllegalStateException.class, iter::hasNext).getMessage());
             assertEquals(Arrays.asList("closeA"), log);
             assertTrue(iter.hasNext());
             assertEquals(3L, iter.nextLong());
@@ -833,7 +836,8 @@ public class StreamPerformanceMemoryTest extends TestBase {
 
             final LongStream twice = LongStream.of(1L, 2L);
             final List<Long> collected = new ArrayList<>();
-            assertEquals("This stream is already terminated.",
+            // deep review 2026-11-30 (round 11, E4): the message was "This stream is already terminated."
+            assertEquals("This stream is already closed.",
                     assertThrows(IllegalStateException.class, () -> LongStream.concat(twice, twice).forEach(collected::add)).getMessage());
             assertEquals(Arrays.asList(1L, 2L), collected);
 
@@ -918,7 +922,8 @@ public class StreamPerformanceMemoryTest extends TestBase {
             assertEquals((short) 1, iter.nextShort());
             assertEquals("closeA failed", assertThrows(IllegalStateException.class, iter::hasNext).getMessage());
             assertEquals(Arrays.asList("closeA"), log);
-            assertEquals("This stream is already terminated.", assertThrows(IllegalStateException.class, iter::hasNext).getMessage());
+            // deep review 2026-11-30 (round 11, E4): the message was "This stream is already terminated."
+            assertEquals("This stream is already closed.", assertThrows(IllegalStateException.class, iter::hasNext).getMessage());
             assertEquals(Arrays.asList("closeA"), log);
             assertTrue(iter.hasNext());
             assertEquals((short) 3, iter.nextShort());
@@ -929,7 +934,8 @@ public class StreamPerformanceMemoryTest extends TestBase {
 
             final ShortStream twice = ShortStream.of((short) 1, (short) 2);
             final List<Short> collected = new ArrayList<>();
-            assertEquals("This stream is already terminated.",
+            // deep review 2026-11-30 (round 11, E4): the message was "This stream is already terminated."
+            assertEquals("This stream is already closed.",
                     assertThrows(IllegalStateException.class, () -> ShortStream.concat(twice, twice).forEach(collected::add)).getMessage());
             assertEquals(Arrays.asList((short) 1, (short) 2), collected);
 
@@ -1015,7 +1021,8 @@ public class StreamPerformanceMemoryTest extends TestBase {
             assertEquals("1", iter.next());
             assertEquals("closeA failed", assertThrows(IllegalStateException.class, iter::hasNext).getMessage());
             assertEquals(Arrays.asList("closeA"), log);
-            assertEquals("This stream is already terminated.", assertThrows(IllegalStateException.class, iter::hasNext).getMessage());
+            // deep review 2026-11-30 (round 11, E4): the message was "This stream is already terminated."
+            assertEquals("This stream is already closed.", assertThrows(IllegalStateException.class, iter::hasNext).getMessage());
             assertEquals(Arrays.asList("closeA"), log);
             assertTrue(iter.hasNext());
             assertEquals("3", iter.next());
@@ -1026,7 +1033,8 @@ public class StreamPerformanceMemoryTest extends TestBase {
 
             final Stream<String> twice = Stream.of("1", "2");
             final List<String> collected = new ArrayList<>();
-            assertEquals("This stream is already terminated.",
+            // deep review 2026-11-30 (round 11, E4): the message was "This stream is already terminated."
+            assertEquals("This stream is already closed.",
                     assertThrows(IllegalStateException.class, () -> Stream.concat(twice, twice).forEach(collected::add)).getMessage());
             assertEquals(Arrays.asList("1", "2"), collected);
 

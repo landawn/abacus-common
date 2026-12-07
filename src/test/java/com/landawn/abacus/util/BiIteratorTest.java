@@ -619,4 +619,344 @@ public class BiIteratorTest extends TestBase {
         assertEquals(List.of(2, 1), seen);
         assertExhausted(filtered);
     }
+
+    @Test
+    public void testFilterLatchesExhaustionAndDoesNotLatchOnPredicateThrow() {
+        final AtomicInteger hasNextCalls = new AtomicInteger();
+        final Iterator<Map.Entry<Integer, String>> rawIter = Map.of(1, "a").entrySet().iterator();
+        final BiIterator<Integer, String> source = new BiIterator<>() {
+            @Override
+            public boolean hasNext() {
+                hasNextCalls.incrementAndGet();
+                return rawIter.hasNext();
+            }
+
+            @Override
+            public Pair<Integer, String> next() {
+                final Map.Entry<Integer, String> e = rawIter.next();
+                return Pair.of(e.getKey(), e.getValue());
+            }
+
+            @Override
+            protected <E extends Exception> void next(final Throwables.BiConsumer<? super Integer, ? super String, E> action) throws E {
+                final Map.Entry<Integer, String> e = rawIter.next();
+                action.accept(e.getKey(), e.getValue());
+            }
+        };
+
+        final BiIterator<Integer, String> filtered = source.filter((k, v) -> k > 10);
+        assertFalse(filtered.hasNext());
+        final int callsAtExhaustion = hasNextCalls.get();
+        assertEquals(2, callsAtExhaustion);
+
+        assertFalse(filtered.hasNext());
+        assertThrows(NoSuchElementException.class, filtered::next);
+        filtered.forEachRemaining((k, v) -> {
+        });
+        assertEquals(callsAtExhaustion, hasNextCalls.get());
+
+        final BiIterator<Integer, String> retryable = BiIterator.<Integer, String> generate(0, 3, (i, p) -> p.set(i, "v" + i)).filter((k, v) -> {
+            if (k == 0) {
+                throw new IllegalStateException("boom");
+            }
+            return k == 2;
+        });
+        assertThrows(IllegalStateException.class, retryable::hasNext);
+        assertTrue(retryable.hasNext());
+        assertEquals(Pair.of(2, "v2"), retryable.next());
+        assertExhausted(retryable);
+    }
+
+    @Test
+    public void testZipWithDefaultsLatchesEachIteratorAndProbesOncePerStep() {
+        final AtomicInteger leftHasNextCalls = new AtomicInteger();
+        final AtomicInteger rightHasNextCalls = new AtomicInteger();
+
+        final Iterator<String> left = new Iterator<>() {
+            private int idx = 0;
+
+            @Override
+            public boolean hasNext() {
+                leftHasNextCalls.incrementAndGet();
+                return idx < 1;
+            }
+
+            @Override
+            public String next() {
+                if (idx >= 1) {
+                    throw new NoSuchElementException();
+                }
+                idx++;
+                return "L0";
+            }
+        };
+
+        final Iterator<Integer> right = new Iterator<>() {
+            private int idx = 0;
+
+            @Override
+            public boolean hasNext() {
+                rightHasNextCalls.incrementAndGet();
+                return idx < 3;
+            }
+
+            @Override
+            public Integer next() {
+                if (idx >= 3) {
+                    throw new NoSuchElementException();
+                }
+                return ++idx;
+            }
+        };
+
+        final BiIterator<String, Integer> zipped = BiIterator.zip(left, right, "NONE", -1);
+        assertTrue(zipped.hasNext());
+        assertTrue(zipped.hasNext());
+        assertEquals(Pair.of("L0", 1), zipped.next());
+        assertEquals(1, leftHasNextCalls.get());
+        assertEquals(1, rightHasNextCalls.get());
+
+        assertTrue(zipped.hasNext());
+        assertTrue(zipped.hasNext());
+        assertEquals(Pair.of("NONE", 2), zipped.next());
+        assertEquals(2, leftHasNextCalls.get());
+        assertEquals(2, rightHasNextCalls.get());
+
+        assertEquals(Pair.of("NONE", 3), zipped.next());
+        assertEquals(2, leftHasNextCalls.get());
+        assertEquals(3, rightHasNextCalls.get());
+
+        assertExhausted(zipped);
+        assertFalse(zipped.hasNext());
+        assertEquals(2, leftHasNextCalls.get());
+        assertEquals(4, rightHasNextCalls.get());
+
+        final ObjIterator<String> mapped = BiIterator.zip(List.of("a").iterator(), List.of(10, 20).iterator(), "x", 0).map((s, n) -> s + n);
+        assertEquals(List.of("a10", "x20"), mapped.toList());
+        assertFalse(mapped.hasNext());
+        assertThrows(NoSuchElementException.class, mapped::next);
+    }
+
+    @Test
+    public void testZipIterablesDoesNotAcquireIteratorWhenOtherIsNull() {
+        final AtomicInteger iteratorAcquisitions = new AtomicInteger();
+        final Iterable<String> oneShot = () -> {
+            iteratorAcquisitions.incrementAndGet();
+            return List.of("a", "b").iterator();
+        };
+
+        assertSame(BiIterator.empty(), BiIterator.zip(oneShot, (Iterable<Integer>) null));
+        assertSame(BiIterator.empty(), BiIterator.zip((Iterable<Integer>) null, oneShot));
+        assertEquals(0, iteratorAcquisitions.get());
+        assertSame(BiIterator.empty(), BiIterator.zip((Iterable<String>) null, (Iterable<Integer>) null, "a", 1));
+    }
+
+    @Test
+    public void testZipArraysDirectIndexingLazyReadAndPreSizedToList() throws Exception {
+        assertSame(BiIterator.empty(), BiIterator.zip((String[]) null, new Integer[] { 1 }));
+        assertSame(BiIterator.empty(), BiIterator.zip(new String[0], new Integer[] { 1 }));
+        assertSame(BiIterator.empty(), BiIterator.zip((String[]) null, (Integer[]) null, "a", 1));
+        assertSame(BiIterator.empty(), BiIterator.zip(new String[0], new Integer[0], "a", 1));
+
+        final String[] names = { "Alice", "Bob", "Charlie" };
+        final Integer[] ages = { 20, 30 };
+        final BiIterator<String, Integer> iter = BiIterator.zip(names, ages);
+        names[1] = "Bobby";
+        assertEquals(Pair.of("Alice", 20), iter.next());
+        assertEquals(List.of(Pair.of("Bobby", 30)), iter.toList());
+        assertExhausted(iter);
+        assertTrue(iter.toList().isEmpty());
+
+        final BiIterator<String, Integer> padded = BiIterator.zip(new String[] { "x" }, new Integer[] { 1, 2, 3 }, "def", -1);
+        final List<String> collected = new ArrayList<>();
+        padded.next((s, i) -> collected.add(s + ":" + i));
+        assertEquals(List.of("x:1"), collected);
+        assertEquals(List.of(Pair.of("def", 2), Pair.of("def", 3)), padded.toList());
+        assertExhausted(padded);
+
+        final List<String> checkedOut = new ArrayList<>();
+        BiIterator.zip((String[]) null, new Integer[] { 7, 8 }, "nil", 0).foreachRemaining((s, i) -> checkedOut.add(s + i));
+        assertEquals(List.of("nil7", "nil8"), checkedOut);
+
+        assertEquals(List.of("a=1", "def=2"), BiIterator.zip(new String[] { "a" }, new Integer[] { 1, 2 }, "def", 0).map((s, i) -> s + "=" + i).toList());
+    }
+
+    // generate(hasNext, output) hands the approved slot to output before running it, so a failing output does not leave
+    // hasNext() true for an element whose source has already moved on (unzip depends on this; see the generate Javadoc).
+    @Test
+    public void testGenerateWithBooleanSupplierConsumesSlotWhenOutputThrows() {
+        final AtomicInteger hasNextCalls = new AtomicInteger();
+        final AtomicInteger outputCalls = new AtomicInteger();
+        final BiIterator<Integer, String> iter = BiIterator.generate(() -> hasNextCalls.incrementAndGet() <= 2, pair -> {
+            if (outputCalls.incrementAndGet() == 1) {
+                throw new IllegalStateException("first");
+            }
+
+            pair.set(outputCalls.get(), "ok");
+        });
+
+        assertThrows(IllegalStateException.class, iter::next);
+        assertEquals(1, hasNextCalls.get());
+        assertTrue(iter.hasNext());
+        assertEquals(2, hasNextCalls.get());
+        assertEquals(Pair.of(2, "ok"), iter.next());
+        assertFalse(iter.hasNext());
+        assertEquals(2, outputCalls.get());
+
+        final BiIterator<String, Integer> unzipped = BiIterator.unzip(List.of("a", "bad").iterator(), (str, pair) -> {
+            if ("bad".equals(str)) {
+                throw new IllegalArgumentException(str);
+            }
+
+            pair.set(str, str.length());
+        });
+
+        assertEquals(Pair.of("a", 1), unzipped.next());
+        assertThrows(IllegalArgumentException.class, unzipped::next);
+        assertFalse(unzipped.hasNext());
+        assertThrows(NoSuchElementException.class, unzipped::next);
+    }
+
+    @Test
+    public void testUnzipValidatesSuppliersBeforeAcquiringIteratorAndRejectsAliasing() {
+        final AtomicInteger iteratorAcquisitions = new AtomicInteger();
+        final Iterable<String> oneShot = () -> {
+            iteratorAcquisitions.incrementAndGet();
+            return List.of("a:1").iterator();
+        };
+
+        assertThrows(IllegalArgumentException.class, () -> BiIterator.unzip(oneShot, (s, out) -> out.set(s, 1), null, size -> new ArrayList<>()));
+        assertThrows(NullPointerException.class, () -> BiIterator.unzip(oneShot, (s, out) -> out.set(s, 1), size -> null, size -> new ArrayList<>()));
+        assertThrows(NullPointerException.class, () -> BiIterator.unzip(oneShot, (s, out) -> out.set(s, 1), size -> new ArrayList<>(), size -> null));
+        final List<Object> shared = new ArrayList<>();
+        assertThrows(IllegalArgumentException.class, () -> BiIterator.unzip(oneShot, (s, out) -> out.set(s, s), size -> shared, size -> shared));
+        assertEquals(0, iteratorAcquisitions.get());
+        assertTrue(shared.isEmpty());
+
+        final AtomicInteger sourceCalls = new AtomicInteger();
+        final Iterator<String> source = new Iterator<>() {
+            private final Iterator<String> iter = List.of("a:1", "b:2").iterator();
+
+            @Override
+            public boolean hasNext() {
+                sourceCalls.incrementAndGet();
+                return iter.hasNext();
+            }
+
+            @Override
+            public String next() {
+                sourceCalls.incrementAndGet();
+                return iter.next();
+            }
+        };
+
+        assertThrows(IllegalArgumentException.class, () -> BiIterator.unzip(source, (s, out) -> out.set(s, 1), size -> new ArrayList<>(), null));
+        assertThrows(NullPointerException.class, () -> BiIterator.unzip(source, (s, out) -> out.set(s, 1), size -> null, size -> new ArrayList<>()));
+        assertThrows(IllegalArgumentException.class, () -> BiIterator.unzip(source, (s, out) -> out.set(s, s), size -> shared, size -> shared));
+        assertEquals(0, sourceCalls.get());
+        assertTrue(shared.isEmpty());
+
+        final Pair<List<String>, List<Integer>> fromSource = BiIterator.unzip(source, (s, out) -> out.set(s, s.length()), size -> new ArrayList<>(),
+                size -> new ArrayList<>());
+        assertEquals(List.of("a:1", "b:2"), fromSource.left());
+        assertEquals(List.of(3, 3), fromSource.right());
+
+        final Pair<List<String>, List<Integer>> fromNullIter = BiIterator.unzip((Iterator<String>) null, (s, out) -> out.set(s, 1), size -> new ArrayList<>(),
+                size -> new ArrayList<>());
+        assertTrue(fromNullIter.left().isEmpty());
+        assertTrue(fromNullIter.right().isEmpty());
+    }
+
+    @Test
+    public void testEmptyAndArrayZipFastPathsAndLazyUnzip() {
+        final BiIterator<String, Integer> empty = BiIterator.empty();
+        assertEquals(0L, empty.count());
+        assertEquals(0, empty.toArray().length);
+        final Pair<?, ?>[] nonEmptyTarget = new Pair<?, ?>[] { Pair.of("x", 1) };
+        assertSame(nonEmptyTarget, empty.toArray(nonEmptyTarget));
+        assertNull(nonEmptyTarget[0]);
+        assertTrue(empty.toList().isEmpty());
+        assertSame(empty, empty.skip(5));
+        assertSame(empty, empty.limit(5));
+        assertSame(empty, empty.filter((a, b) -> true));
+
+        final BiIterator<String, Integer> zipped1 = BiIterator.zip(new String[] { "a", "b", "c" }, new Integer[] { 1, 2 });
+        assertEquals(Pair.of("a", 1), zipped1.next());
+        assertEquals(1L, zipped1.count());
+        assertFalse(zipped1.hasNext());
+
+        final BiIterator<String, Integer> zipped2 = BiIterator.zip(new String[] { "a", "b" }, new Integer[] { 1, 2, 3 }, "padA", -1);
+        assertEquals(Pair.of("a", 1), zipped2.next());
+        assertEquals(List.of(Pair.of("b", 2), Pair.of("padA", 3)), zipped2.toList());
+        assertEquals(0, zipped2.toArray().length);
+
+        final AtomicInteger pulled = new AtomicInteger();
+        final Iterator<Integer> infinite = new Iterator<>() {
+            @Override
+            public boolean hasNext() {
+                return true;
+            }
+
+            @Override
+            public Integer next() {
+                return pulled.incrementAndGet();
+            }
+        };
+        final BiIterator<Integer, Integer> unzipped = BiIterator.unzip(infinite, (v, p) -> p.set(v, v * 10));
+        assertEquals(0, pulled.get());
+        assertEquals(Pair.of(1, 10), unzipped.next());
+        assertEquals(1, pulled.get());
+    }
+
+    @Test
+    public void testEmptyStreamReturnsEmptyEntryStream() {
+        try (EntryStream<String, Integer> s = BiIterator.<String, Integer> empty().stream()) {
+            assertEquals(0L, s.count());
+        }
+
+        // Review 2026-11-28: the empty iterator's streams are empty, never call the mapper or the action, and each call
+        // returns a fresh, independently closable stream (the shared EMPTY iterator is not consumed or closed by one).
+        final BiIterator<String, Integer> empty = BiIterator.empty();
+        assertSame(empty, BiIterator.<Long, Long> empty());
+        try (EntryStream<String, Integer> s = empty.stream()) {
+            assertTrue(s.toList().isEmpty());
+        }
+        try (EntryStream<String, Integer> first = empty.stream();
+             EntryStream<String, Integer> second = empty.stream()) {
+            org.junit.jupiter.api.Assertions.assertNotSame(first, second);
+            first.close();
+            assertTrue(second.toMap().isEmpty());
+        }
+
+        final AtomicInteger mapperCalls = new AtomicInteger();
+        try (com.landawn.abacus.util.stream.Stream<String> mapped = empty.stream((k, v) -> {
+            mapperCalls.incrementAndGet();
+            return k + v;
+        })) {
+            assertTrue(mapped.toList().isEmpty());
+        }
+        assertEquals(0, mapperCalls.get());
+        assertThrows(IllegalArgumentException.class, () -> empty.stream(null));
+
+        final AtomicInteger actionCalls = new AtomicInteger();
+        empty.forEachRemaining((k, v) -> actionCalls.incrementAndGet());
+        assertEquals(0, actionCalls.get());
+        assertFalse(empty.hasNext());
+        assertThrows(NoSuchElementException.class, empty::next);
+
+        final ObjIterator<String> exhaustedMapped = BiIterator.of(Map.of("a", 1)).skip(5).map((k, v) -> k + v);
+        assertEquals(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX, assertThrows(NoSuchElementException.class, exhaustedMapped::next).getMessage());
+
+        final ObjIterator<String> exhaustedTriMapped = TriIterator.zip(List.of("a"), List.of(1), List.of(true)).skip(5).map((a, b, c) -> a + b + c);
+        assertEquals(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX, assertThrows(NoSuchElementException.class, exhaustedTriMapped::next).getMessage());
+
+        final BiIterator<CharSequence, Number> covOf = BiIterator.of(Map.of("a", 1));
+        assertEquals(Pair.of("a", 1), covOf.next());
+
+        final BiIterator<Number, Number> covZip = BiIterator.zip(List.of(1), List.of(2L));
+        assertEquals(Pair.of(1, 2L), covZip.next());
+
+        final TriIterator<Number, Number, CharSequence> covTriZip = TriIterator.zip(List.of(1), List.of(2L), List.of("x"));
+        assertEquals(Triple.of(1, 2L, "x"), covTriZip.next());
+    }
 }

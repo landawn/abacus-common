@@ -302,6 +302,45 @@ public class ISO8601UtilTest extends TestBase {
         assertEquals(19, badOffset.getErrorIndex());
     }
 
+    @Test
+    public void testPrefixParse_rejectsDstGapsAndOverlapsSettingErrorIndex() {
+        final ZoneId losAngeles = ZoneId.of("America/Los_Angeles");
+
+        final ParsePosition gapPos = new ParsePosition(0);
+        assertNull(ISO8601Util.parseInstant("2024-03-10T02:30 trailing", gapPos, losAngeles));
+        assertEquals(0, gapPos.getIndex());
+        assertEquals(11, gapPos.getErrorIndex());
+
+        final ParsePosition overlapPos = new ParsePosition(0);
+        assertNull(ISO8601Util.parseInstant("2024-11-03T01:30 trailing", overlapPos, losAngeles));
+        assertEquals(0, overlapPos.getIndex());
+        assertEquals(11, overlapPos.getErrorIndex());
+
+        final ParsePosition midnightGapPos = new ParsePosition(0);
+        assertNull(ISO8601Util.parseInstant("2018-03-11 trailing", midnightGapPos, ZoneId.of("America/Havana")));
+        assertEquals(0, midnightGapPos.getIndex());
+        assertEquals(8, midnightGapPos.getErrorIndex());
+
+        final ParsePosition utcPos = new ParsePosition(0);
+        assertEquals(Instant.parse("2024-03-10T02:30:00Z"), ISO8601Util.parseInstant("2024-03-10T02:30 trailing", utcPos, ZoneOffset.UTC));
+        assertEquals(16, utcPos.getIndex());
+        assertEquals(-1, utcPos.getErrorIndex());
+        assertEquals(Instant.parse("2024-03-10T02:30:00Z"), ISO8601Util.parseInstant("2024-03-10T02:30", ZoneOffset.UTC));
+    }
+
+    @Test
+    public void testParseInstantWithDefaultZoneRejectsTrailingJunkBeforeCallingSupplier() {
+        final java.util.concurrent.atomic.AtomicBoolean supplierCalled = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.function.Supplier<java.time.ZoneId> failingSupplier = () -> {
+            supplierCalled.set(true);
+            throw new AssertionError("defaultZoneSupplier must not be called when trailing characters are present");
+        };
+
+        assertThrows(java.time.format.DateTimeParseException.class, () -> ISO8601Util.parseInstantWithDefaultZone("2023-12-25 junk", failingSupplier));
+        assertThrows(java.time.format.DateTimeParseException.class, () -> ISO8601Util.parseInstantWithDefaultZone("2023-12-25T10:30:00 junk", failingSupplier));
+        org.junit.jupiter.api.Assertions.assertFalse(supplierCalled.get());
+    }
+
     private static void assertPrefix(final String input, final String prefix, final Instant expected) {
         final ParsePosition position = new ParsePosition(0);
 

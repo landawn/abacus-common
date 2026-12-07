@@ -18,6 +18,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
@@ -37,7 +38,7 @@ import com.landawn.abacus.annotation.Internal;
  * to each key and allow the same value to be associated with a key multiple times. The underlying list
  * structure provides efficient random access and iteration while preserving temporal relationships.</p>
  *
- * <p><b>Key Characteristics:</b>
+ * <p><b>Key Characteristics:</b></p>
  * <ul>
  *   <li><b>Duplicate Values:</b> Allows the same value to be added multiple times for the same key</li>
  *   <li><b>Insertion Order:</b> Maintains the order in which values were added to each key</li>
@@ -46,7 +47,7 @@ import com.landawn.abacus.annotation.Internal;
  *   <li><b>Memory Efficient:</b> Only creates lists when values are actually added to keys</li>
  * </ul>
  *
- * <p><b>IMPORTANT - Design Decisions:</b>
+ * <p><b>IMPORTANT - Design Decisions:</b></p>
  * <ul>
  *   <li>This is a <b>final class</b> that cannot be extended for API stability</li>
  *   <li>Extends {@link Multimap} to inherit common multimap operations</li>
@@ -54,7 +55,7 @@ import com.landawn.abacus.annotation.Internal;
  *   <li>Not thread-safe, regardless of the backing Map and List implementations chosen</li>
  * </ul>
  *
- * <p><b>Common Use Cases:</b>
+ * <p><b>Common Use Cases:</b></p>
  * <ul>
  *   <li><b>Event Processing:</b> Maintaining chronological order of events per entity</li>
  *   <li><b>Log Aggregation:</b> Collecting log entries grouped by source with temporal ordering</li>
@@ -101,7 +102,7 @@ import com.landawn.abacus.annotation.Internal;
  * ImmutableMap<String, ImmutableList<Integer>> immutable = scores.toImmutableMap();
  * }</pre>
  *
- * <p><b>Factory Methods:</b>
+ * <p><b>Factory Methods:</b></p>
  * <ul>
  *   <li>{@link #of(Object, Object)} - Single key-value pair</li>
  *   <li>{@link #fromMap(Map)} - From existing Map</li>
@@ -112,7 +113,7 @@ import com.landawn.abacus.annotation.Internal;
  *   <li>{@link N#newListMultimap()} - Empty instance with default backing</li>
  * </ul>
  *
- * <p><b>List-Specific Operations:</b>
+ * <p><b>List-Specific Operations:</b></p>
  * <ul>
  *   <li>{@link #getFirst(Object)} - First value for a key, or {@code null}</li>
  *   <li>{@link #getFirstOrDefault(Object, Object)} - First value for a key, or a supplied default</li>
@@ -120,7 +121,7 @@ import com.landawn.abacus.annotation.Internal;
  *   <li>{@link #toImmutableMap()} - Convert to immutable representation</li>
  * </ul>
  *
- * <p><b>Performance Characteristics:</b>
+ * <p><b>Performance Characteristics:</b></p>
  * <ul>
  *   <li>Key lookup: O(1) average time with HashMap backing</li>
  *   <li>Value addition: O(1) amortized time for ArrayList</li>
@@ -134,14 +135,14 @@ import com.landawn.abacus.annotation.Internal;
  * do not make compound operations such as {@link #put(Object, Object)} atomic; two writers can
  * still create competing lists for the same absent key. If any thread mutates an instance, use
  * external synchronization around all accesses to that instance. Thread-safe list implementations
- * can still be useful when callers intentionally expose and access individual value lists.
+ * can still be useful when callers intentionally expose and access individual value lists.</p>
  * <ul>
  *   <li>Use external synchronization for multimap operations</li>
  *   <li>If value lists escape, apply the list implementation's own synchronization rules as well</li>
  *   <li>Consider using copy-on-write patterns for read-heavy scenarios</li>
  * </ul>
  *
- * <p><b>Comparison with Alternatives:</b>
+ * <p><b>Comparison with Alternatives:</b></p>
  * <ul>
  *   <li><b>vs {@link SetMultimap}:</b> Allows duplicates and preserves order vs. unique values</li>
  *   <li><b>vs {@code Map<K, List<E>>}:</b> Automatic list creation and multimap-specific operations</li>
@@ -149,7 +150,7 @@ import com.landawn.abacus.annotation.Internal;
  *   <li><b>vs {@link Multiset}:</b> Key-value structure vs. counting structure</li>
  * </ul>
  *
- * <p><b>Best Practices:</b>
+ * <p><b>Best Practices:</b></p>
  * <ul>
  *   <li>Use appropriate backing implementations based on access patterns</li>
  *   <li>Consider using {@link #toImmutableMap()} for read-only snapshots</li>
@@ -158,7 +159,7 @@ import com.landawn.abacus.annotation.Internal;
  *   <li>Prefer {@link ArrayList} for append-heavy workloads; choose another list type only when its specific operations justify the trade-off</li>
  * </ul>
  *
- * <p><b>Memory Considerations:</b>
+ * <p><b>Memory Considerations:</b></p>
  * <ul>
  *   <li>Absent keys have no allocated value list; clearing a list obtained from {@link #get(Object)}
  *       leaves its key and empty list in the backing map</li>
@@ -248,7 +249,7 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      * Creates a new instance of ListMultimap with one key-value pair.
      *
      * <p>This is a convenient factory method for creating a ListMultimap with a single entry.
-     * The returned ListMultimap is mutable and backed by a HashMap and ArrayList.
+     * The returned ListMultimap is mutable and backed by a HashMap and ArrayList.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -280,7 +281,7 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      *
      * <p>This is a convenient factory method for creating a ListMultimap with two entries.
      * If both keys are the same, both values will be added to the list associated with that key.
-     * The returned ListMultimap is mutable and backed by a HashMap and ArrayList.
+     * The returned ListMultimap is mutable and backed by a HashMap and ArrayList.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -319,7 +320,7 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      *
      * <p>This is a convenient factory method for creating a ListMultimap with three entries.
      * If multiple keys are the same, all corresponding values will be added to the list associated with that key.
-     * The returned ListMultimap is mutable and backed by a HashMap and ArrayList.
+     * The returned ListMultimap is mutable and backed by a HashMap and ArrayList.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -361,7 +362,7 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      *
      * <p>This is a convenient factory method for creating a ListMultimap with four entries.
      * If multiple keys are the same, all corresponding values will be added to the list associated with that key.
-     * The returned ListMultimap is mutable and backed by a HashMap and ArrayList.
+     * The returned ListMultimap is mutable and backed by a HashMap and ArrayList.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -407,7 +408,7 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      *
      * <p>This is a convenient factory method for creating a ListMultimap with five entries.
      * If multiple keys are the same, all corresponding values will be added to the list associated with that key.
-     * The returned ListMultimap is mutable and backed by a HashMap and ArrayList.
+     * The returned ListMultimap is mutable and backed by a HashMap and ArrayList.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -457,7 +458,7 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      *
      * <p>This is a convenient factory method for creating a ListMultimap with six entries.
      * If multiple keys are the same, all corresponding values will be added to the list associated with that key.
-     * The returned ListMultimap is mutable and backed by a HashMap and ArrayList.
+     * The returned ListMultimap is mutable and backed by a HashMap and ArrayList.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -510,7 +511,7 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      *
      * <p>This is a convenient factory method for creating a ListMultimap with seven entries.
      * If multiple keys are the same, all corresponding values will be added to the list associated with that key.
-     * The returned ListMultimap is mutable and backed by a HashMap and ArrayList.
+     * The returned ListMultimap is mutable and backed by a HashMap and ArrayList.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -568,7 +569,7 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      * (for example, a LinkedHashMap source retains insertion order), sorted-map comparators are preserved, and an
      * uninstantiable runtime type (a wrapper or an anonymous map class, for example) falls back to an IdentityHashMap,
      * WeakHashMap or ConcurrentHashMap for a map of that family, and to a LinkedHashMap otherwise. A {@link BiMap} source also yields a
-     * LinkedHashMap, because a BiMap backing map would require the value lists of different keys to be unequal.
+     * LinkedHashMap, because a BiMap backing map would require the value lists of different keys to be unequal.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -623,7 +624,7 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      * Creates a new instance of ListMultimap from a given collection and a key mapper function.
      *
      * <p>This method groups elements from the collection by keys generated from the keyExtractor function.
-     * Elements sharing the same key are grouped into a list associated with that key.
+     * Elements sharing the same key are grouped into a list associated with that key.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -669,7 +670,7 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      * Creates a new instance of ListMultimap from a given collection, a key mapper function, and a value extractor function.
      *
      * <p>This method transforms elements from the collection into key-value pairs using the provided extractor functions.
-     * Elements that map to the same key are grouped into a list associated with that key.
+     * Elements that map to the same key are grouped into a list associated with that key.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -721,7 +722,7 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      *
      * <p>This method combines entries from two maps into a single ListMultimap. If the same key appears in both maps,
      * both values will be added to the list associated with that key in the order they appear (first from map a, then from map b).
-     * Null maps are treated as empty maps.
+     * Null maps are treated as empty maps.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -764,7 +765,7 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      *
      * <p>This method combines entries from three maps into a single ListMultimap. If the same key appears in multiple maps,
      * all corresponding values will be added to the list associated with that key in the order they appear (first from map a, then b, then c).
-     * Null maps are treated as empty maps.
+     * Null maps are treated as empty maps.</p>
      *
      * <p><b>Note:</b> a bare {@code null} literal cannot be passed for {@code c}: the inherited instance method
      * {@link Multimap#merge(Object, Object, java.util.function.BiFunction)} is also applicable to a
@@ -820,7 +821,7 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      *
      * <p>This method combines entries from all maps in the collection into a single ListMultimap.
      * If the same key appears in multiple maps, all corresponding values will be added to the list
-     * associated with that key in the order they are encountered.
+     * associated with that key in the order they are encountered. Null maps in the collection are treated as empty maps.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -840,10 +841,10 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      *
      * @param <K> the type of the keys
      * @param <E> the type of the values
-     * @param c the collection of maps whose key-value pairs are to be merged; may be {@code null} or empty.
-     *          The first map is copied into a new map of its type (see {@link #fromMap(Map)}); subsequent maps are merged into the new multimap via {@code putAll}.
+     * @param c the collection of maps whose key-value pairs are to be merged; may be {@code null}, empty, or contain {@code null} elements.
+     *          The first non-null map is copied into a new map of its type (see {@link #fromMap(Map)}); subsequent maps are merged into the new multimap via {@code putAll}.
      * @return a new instance of ListMultimap with the key-value pairs from all maps in the collection,
-     *         or an empty ListMultimap if the collection is {@code null} or empty
+     *         or an empty ListMultimap if the collection is {@code null}, empty, or contains only {@code null} maps
      * @see #merge(Map, Map)
      * @see #merge(Map, Map, Map)
      */
@@ -859,13 +860,25 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
         }
 
         final Iterator<? extends Map<? extends K, ? extends E>> iter = c.iterator();
-        final ListMultimap<K, E> res = fromMap(iter.next(), (int) Math.min(total, Integer.MAX_VALUE));
 
+        // Skip leading null maps and take the backing-map kind from the first non-null map. Previously the first
+        // element, null or not, was passed straight to fromMap(..), so with a leading null map the backing-map kind
+        // was derived from that null template instead of from the first real map.
         while (iter.hasNext()) {
-            res.putAll(iter.next());
+            final Map<? extends K, ? extends E> first = iter.next();
+
+            if (first != null) {
+                final ListMultimap<K, E> res = fromMap(first, (int) Math.min(total, Integer.MAX_VALUE));
+
+                while (iter.hasNext()) {
+                    res.putAll(iter.next());
+                }
+
+                return res;
+            }
         }
 
-        return res;
+        return N.newListMultimap();
     }
 
     /**
@@ -894,7 +907,7 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      * original lists and therefore retain those lists' mutation restrictions.
      * The map's declared value type must be {@code List<E>}, since new keys can receive different
      * list implementations. For a map declared with a subtype such as {@code LinkedList<E>}, use
-     * {@link #wrap(Map, Supplier) wrap(map, LinkedList::new)} to preserve its value type.
+     * {@link #wrap(Map, Supplier) wrap(map, LinkedList::new)} to preserve its value type.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -943,16 +956,71 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
         final Class<? extends List> valueType = map.isEmpty() ? ArrayList.class : map.values().iterator().next().getClass();
         Supplier<? extends List<E>> valueSupplier;
 
-        try {
+        if (valueType == ArrayList.class || valueType == LinkedList.class) {
             valueSupplier = valueTypeToSupplier(valueType);
-        } catch (final IllegalArgumentException ex) {
-            // Some legitimate List implementations (Arrays.asList/subList/wrapper views) cannot
-            // create empty instances. They are still valid existing values in a wrapped map; use
-            // ArrayList only for value collections created for subsequently added keys.
+        } else if (valueType.isAnonymousClass()) {
             valueSupplier = ArrayList::new;
+        } else {
+            try {
+                final Supplier<? extends List<E>> candidate = valueTypeToSupplier(valueType);
+                final List<E> probe = candidate.get();
+                // As in SetMultimap.wrap: a probe class that cannot add (e.g. a read-only AbstractList subclass with a
+                // no-arg constructor) would fail on the first put for a new key, so fall back to ArrayList for it too.
+                valueSupplier = probe != null && probe.isEmpty() && supportsAdd(probe) ? candidate : ArrayList::new;
+            } catch (final RuntimeException ex) {
+                // Some legitimate List implementations (Arrays.asList/subList/wrapper views/anonymous or
+                // uninstantiable member classes) cannot create empty instances. They are still valid existing
+                // values in a wrapped map; use ArrayList only for value collections created for new keys.
+                valueSupplier = ArrayList::new;
+            }
         }
 
         return new ListMultimap<>(map, valueSupplier);
+    }
+
+    // probe: a new, empty, throwaway instance of the candidate value class; it may be modified here.
+    @SuppressWarnings("unchecked")
+    private static boolean supportsAdd(final List<?> probe) {
+        final Class<?> listClass = probe.getClass();
+
+        try {
+            final Class<?> addDeclarer = listClass.getMethod("add", Object.class).getDeclaringClass();
+
+            if (addDeclarer != java.util.AbstractCollection.class && addDeclarer != java.util.AbstractList.class) {
+                return true;
+            }
+
+            if (addDeclarer != java.util.AbstractList.class) {
+                return false;
+            }
+
+            // AbstractList.add(E) delegates to add(int, E), which throws UnsupportedOperationException unless overridden.
+            final Class<?> addAtDeclarer = listClass.getMethod("add", int.class, Object.class).getDeclaringClass();
+
+            if (addAtDeclarer == java.util.AbstractList.class) {
+                return false;
+            }
+
+            // Fixes a read-only AbstractSequentialList subclass being kept as the value type: its inherited add(int, E)
+            // adds through listIterator(index).add(e), so whether it can add depends on the subclass's iterator, which
+            // reflection cannot tell. Ask the throwaway probe instead; only UnsupportedOperationException - what the
+            // first put for a new key would throw - means "cannot add". Any other exception (e.g. a null-hostile list
+            // rejecting the null probe element) still counts as add support. Lists that override add(int, E) themselves,
+            // such as LinkedList, are not probed.
+            if (addAtDeclarer == java.util.AbstractSequentialList.class) {
+                try {
+                    ((List<Object>) probe).listIterator(0).add(null);
+                } catch (final UnsupportedOperationException ex) {
+                    return false;
+                } catch (final RuntimeException ex) {
+                    return true;
+                }
+            }
+
+            return true;
+        } catch (final NoSuchMethodException ex) {
+            return false;
+        }
     }
 
     /**
@@ -961,7 +1029,7 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      * <p>This method creates a view of the provided map as a ListMultimap with a custom value supplier.
      * Any modifications made to the returned ListMultimap will be reflected in the underlying map and vice versa.
      * The value supplier is used to create new list instances when adding entries to new keys. Like {@link #wrap(Map)},
-     * the map must not contain {@code null} or empty list values; an empty map (i.e. one with no entries) is allowed.
+     * the map must not contain {@code null} or empty list values; an empty map (i.e. one with no entries) is allowed.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1011,7 +1079,7 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      * <p>This method returns the first element from the list associated with the specified key.
      * It is O(1) for the default {@link ArrayList} value lists; the exact complexity depends on
      * the custom list implementation, if any. If the key is not present or the list is empty,
-     * {@code null} is returned.
+     * {@code null} is returned.</p>
      *
      * <p><b>A {@code null} result is ambiguous:</b> it means the key is absent, <i>or</i> its list is empty,
      * <i>or</i> its first element is itself {@code null}. Use {@link #containsKey(Object)} or
@@ -1034,7 +1102,8 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      *         values or its first value is {@code null}
      * @see #getFirstOrDefault(Object, Object)
      */
-    public E getFirst(final K key) {
+    public E getFirst(final Object key) {
+        //noinspection SuspiciousMethodCalls
         final List<E> values = backingMap.get(key);
 
         return N.isEmpty(values) ? null : values.get(0);
@@ -1046,7 +1115,7 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      * <p>This method returns the first element from the list associated with the specified key.
      * It is O(1) for the default {@link ArrayList} value lists; the exact complexity depends on
      * the custom list implementation, if any. If the key is not present or the list is empty,
-     * the provided default value is returned instead.
+     * the provided default value is returned instead.</p>
      *
      * <p>The default applies only when the key has <i>no</i> values. As with
      * {@link java.util.Map#getOrDefault(Object, Object)}, a key that is present with a {@code null} first
@@ -1070,7 +1139,8 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      *         {@code defaultValue} if the key has no associated values
      * @see #getFirst(Object)
      */
-    public E getFirstOrDefault(final K key, final E defaultValue) {
+    public E getFirstOrDefault(final Object key, final E defaultValue) {
+        //noinspection SuspiciousMethodCalls
         final List<E> values = backingMap.get(key);
 
         return N.isEmpty(values) ? defaultValue : values.get(0);
@@ -1089,7 +1159,7 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      * Values within each original list are processed in list order. Original keys are processed in the backing
      * map's iteration order, which is unspecified for an unordered map such as {@link HashMap}. The inverted value
      * lists are new {@link ArrayList} instances; a custom value-list supplier from this multimap is not reused,
-     * because it may enforce the original value type rather than the inverted value type.
+     * because it may enforce the original value type rather than the inverted value type.</p>
      *
      * <p>The returned multimap's backing map is a {@link HashMap} when this multimap's backing map is exactly a
      * {@code HashMap}, and otherwise a {@link java.util.LinkedHashMap} that preserves this multimap's encounter
@@ -1099,7 +1169,7 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      * {@link java.util.concurrent.ConcurrentHashMap}-backed one does <i>not</i> invert into a concurrent one -
      * unlike {@link #copy()}, which reuses this multimap's map supplier, or the kind of its backing map when it
      * has no map supplier. Nor is a {@link BiMap}, whose
-     * value-uniqueness would reject two inverted keys with equal value lists.
+     * value-uniqueness would reject two inverted keys with equal value lists.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1151,12 +1221,13 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      * The new ListMultimap uses the same value supplier as the original, and the same map supplier when this
      * multimap was created with one. A multimap built over an existing map (by {@link #wrap(Map)},
      * {@link #fromMap(Map)} or {@code of(..)}, for example) has no map supplier; its copy gets a compatible
-     * empty map of the same kind, with the same fallbacks as {@link #fromMap(Map)} for a runtime map type that
-     * cannot be instantiated.
+     * empty map of the same kind, with the same fallbacks as {@link #fromMap(Map)} (including falling back to
+     * {@link java.util.LinkedHashMap} for a wrapped {@link BiMap} or a runtime map type that cannot be
+     * instantiated).</p>
      *
      * <p>Every key of this ListMultimap appears in the copy, including a key whose value list is empty
      * (which normal mutators never leave behind, but a caller can create by emptying a list obtained from
-     * {@link #get(Object)}), so such a key never makes {@code copy().equals(this)} false.
+     * {@link #get(Object)}), so such a key never makes {@code copy().equals(this)} false.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1179,7 +1250,10 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      */
     @Override
     public ListMultimap<K, E> copy() throws IllegalArgumentException, NullPointerException, UnsupportedOperationException {
-        final ListMultimap<K, E> copy = mapSupplier == null ? new ListMultimap<>(Maps.newTargetMap(backingMap), valueSupplier)
+        // Mirror BiMap as LinkedHashMap when no explicit mapSupplier was supplied: BiMap enforces value uniqueness
+        // only on put, so two keys whose value lists later became equal or empty would make a BiMap copy fail.
+        final ListMultimap<K, E> copy = mapSupplier == null
+                ? new ListMultimap<>(backingMap instanceof BiMap ? N.newLinkedHashMap(backingMap.size()) : Maps.newTargetMap(backingMap), valueSupplier)
                 : new ListMultimap<>(mapSupplier, valueSupplier);
 
         copyInto(copy);
@@ -1196,7 +1270,7 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      * If the backing map maintains a defined iteration order (e.g., LinkedHashMap or TreeMap), that
      * order is preserved in the returned map. A {@link BiMap} backing map is not mirrored (the result uses a
      * {@code LinkedHashMap}), because two keys' value lists can become equal after the keys were added, which a
-     * {@code BiMap} would reject.
+     * {@code BiMap} would reject.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1209,16 +1283,20 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      * }</pre>
      *
      * @return an ImmutableMap where each key is associated with an ImmutableList of values from the original ListMultimap
+     * @throws IllegalArgumentException if a stored value list is {@code null}
      * @see #toImmutableMap(IntFunction)
      * @see #copy()
      */
-    public ImmutableMap<K, ImmutableList<E>> toImmutableMap() {
+    public ImmutableMap<K, ImmutableList<E>> toImmutableMap() throws IllegalArgumentException {
         // A BiMap checks value uniqueness only when a key is added: lists later made equal in place (a=[1] and b=[1]
         // after putValues("a", [1, 3]), put("b", 1), removeEntry("a", 3)) would make a BiMap copy throw.
         final Map<K, ImmutableList<E>> map = backingMap instanceof BiMap ? N.newLinkedHashMap(backingMap.size()) : Maps.newTargetMap(backingMap);
 
         for (final Map.Entry<K, List<E>> entry : backingMap.entrySet()) {
-            map.put(entry.getKey(), ImmutableList.copyOf(entry.getValue()));
+            // Bug fix: a null value collection (possible only in a corrupted backing map) used to be copied as an empty
+            // immutable collection, silently dropping the corruption; it is now rejected with IllegalArgumentException.
+            final List<E> source = N.checkArgNotNull(entry.getValue(), "the backing map contains a null value collection");
+            map.put(entry.getKey(), ImmutableList.copyOf(source));
         }
 
         return ImmutableMap.wrap(map);
@@ -1234,7 +1312,7 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      * The supplier must return a non-null map that is dedicated to the returned immutable view. Existing entries
      * in that map are retained unless replaced by a key from this multimap. Because the supplied map becomes the
      * view's backing storage, mutating it through a separately retained reference would be reflected in the
-     * returned object.
+     * returned object.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1254,7 +1332,7 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
      * @param mapSupplier the supplier function that provides a non-null {@link Map} instance; the integer argument passed to it is
      *                    the number of keys in this multimap (i.e., {@code backingMap.size()})
      * @return an ImmutableMap where each key is associated with an ImmutableList of values from the original ListMultimap
-     * @throws IllegalArgumentException if {@code mapSupplier} is {@code null}
+     * @throws IllegalArgumentException if {@code mapSupplier} is {@code null}, or a stored value list is {@code null}
      * @throws NullPointerException if {@code mapSupplier} returns {@code null}, or a stored key is {@code null} and the
      *         supplied map rejects null-key insertion
      * @throws ClassCastException if a stored key cannot be compared or inserted into the supplied map
@@ -1268,7 +1346,10 @@ public final class ListMultimap<K, E> extends Multimap<K, E, List<E>> {
         final Map<K, ImmutableList<E>> map = N.requireNonNull(mapSupplier.apply(backingMap.size()), "mapSupplier returned null");
 
         for (final Map.Entry<K, List<E>> entry : backingMap.entrySet()) {
-            map.put(entry.getKey(), ImmutableList.copyOf(entry.getValue()));
+            // Bug fix: a null value collection (possible only in a corrupted backing map) used to be copied as an empty
+            // immutable collection, silently dropping the corruption; it is now rejected with IllegalArgumentException.
+            final List<E> source = N.checkArgNotNull(entry.getValue(), "the backing map contains a null value collection");
+            map.put(entry.getKey(), ImmutableList.copyOf(source));
         }
 
         return ImmutableMap.wrap(map);

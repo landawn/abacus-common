@@ -276,4 +276,69 @@ public class RateLimiterTest extends TestBase {
 
         assertThrows(IllegalArgumentException.class, () -> RateLimiter.create(5.5e-303).setRate(0.0));
     }
+
+    @Test
+    public void testTryAcquireAndReserveSaturateWithoutOverflowOnExtremeTimestamps() {
+        final FakeSleepingStopwatch stopwatch = new FakeSleepingStopwatch();
+        stopwatch.advanceMicros(-10L);
+
+        final RateLimiter customPastTicketLimiter = new RateLimiter(stopwatch) {
+            private long nextAvailableMicros = -5L;
+
+            @Override
+            void doSetRate(final double permitsPerSecond, final long nowMicros) {
+            }
+
+            @Override
+            double doGetRate() {
+                return 1.0;
+            }
+
+            @Override
+            long queryEarliestAvailable(final long nowMicros) {
+                return nextAvailableMicros;
+            }
+
+            @Override
+            long reserveEarliestAvailable(final int permits, final long nowMicros) {
+                final long prev = nextAvailableMicros;
+                nextAvailableMicros = Long.MAX_VALUE;
+                return prev;
+            }
+        };
+
+        // Without saturated subtraction, (-5L - Long.MAX_VALUE) underflowed to a large positive value > nowMicros (-10L).
+        assertTrue(customPastTicketLimiter.tryAcquire(Long.MAX_VALUE, TimeUnit.SECONDS));
+        assertEquals(-5L, stopwatch.readMicros());
+
+        // Next reservation returns Long.MAX_VALUE while nowMicros == -5L; wait length must saturate to Long.MAX_VALUE, not wrap to 0.
+        assertEquals(Long.MAX_VALUE, customPastTicketLimiter.reserveAndGetWaitLength(1, -5L));
+    }
+
+    @Test
+    public void testCreateWarmupValidationAndInterruptPreservation() {
+        final FakeSleepingStopwatch stopwatch = new FakeSleepingStopwatch();
+
+        assertThrows(IllegalArgumentException.class, () -> RateLimiter.create(10.0, 1, null));
+        assertThrows(IllegalArgumentException.class, () -> RateLimiter.create(10.0, -1, TimeUnit.SECONDS, 3.0, stopwatch));
+        assertThrows(IllegalArgumentException.class, () -> RateLimiter.create(10.0, 1, null, 3.0, stopwatch));
+        assertThrows(IllegalArgumentException.class, () -> RateLimiter.create(10.0, 1, TimeUnit.SECONDS, 0.0, stopwatch));
+        assertThrows(IllegalArgumentException.class, () -> RateLimiter.create(10.0, 1, TimeUnit.SECONDS, -2.0, stopwatch));
+        assertThrows(IllegalArgumentException.class, () -> RateLimiter.create(10.0, 1, TimeUnit.SECONDS, Double.NaN, stopwatch));
+        assertThrows(IllegalArgumentException.class, () -> RateLimiter.create(10.0, 1, TimeUnit.SECONDS, Double.POSITIVE_INFINITY, stopwatch));
+        assertThrows(IllegalArgumentException.class, () -> RateLimiter.create(10.0, 1, TimeUnit.SECONDS, 3.0, null));
+
+        final RateLimiter limiter = RateLimiter.create(10.0, stopwatch);
+        assertThrows(IllegalArgumentException.class, () -> limiter.tryAcquire(1, null));
+        assertThrows(IllegalArgumentException.class, () -> limiter.tryAcquire(1, 1, null));
+
+        final RateLimiter.SleepingStopwatch sysStopwatch = RateLimiter.SleepingStopwatch.createFromSystemTimer();
+        Thread.currentThread().interrupt();
+        try {
+            sysStopwatch.sleepMicrosUninterruptibly(1_000L);
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
 }

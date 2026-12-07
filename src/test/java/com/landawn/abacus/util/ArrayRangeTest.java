@@ -57,6 +57,21 @@ public class ArrayRangeTest extends ArrayTestSupport {
     }
 
     @Test
+    public void testRange_long_ExtremeCrossSignAndOverflow() {
+        assertArrayEquals(new long[] { Long.MIN_VALUE, -1L, Long.MAX_VALUE - 1 }, Array.range(Long.MIN_VALUE, Long.MAX_VALUE, Long.MAX_VALUE));
+        assertArrayEquals(new long[] { Long.MIN_VALUE + 1, 0L }, Array.range(Long.MIN_VALUE + 1, Long.MAX_VALUE, Long.MAX_VALUE));
+        assertArrayEquals(new long[] { Long.MAX_VALUE, -1L }, Array.range(Long.MAX_VALUE, Long.MIN_VALUE, Long.MIN_VALUE));
+        assertArrayEquals(new long[] { 0L }, Array.range(0L, Long.MIN_VALUE, Long.MIN_VALUE));
+        assertArrayEquals(new long[] { 1L, Long.MIN_VALUE + 1 }, Array.range(1L, Long.MIN_VALUE, Long.MIN_VALUE));
+        assertArrayEquals(new long[0], Array.range(Long.MIN_VALUE, Long.MAX_VALUE, Long.MIN_VALUE));
+
+        assertEquals("Overflow. Array size is too large to allocate: 18446744073709551615",
+                assertThrows(IllegalArgumentException.class, () -> Array.range(Long.MIN_VALUE, Long.MAX_VALUE, 1L)).getMessage());
+        assertEquals("Overflow. Array size is too large to allocate: 18446744073709551615",
+                assertThrows(IllegalArgumentException.class, () -> Array.range(Long.MAX_VALUE, Long.MIN_VALUE, -1L)).getMessage());
+    }
+
+    @Test
     public void testRange_short() {
         assertArrayEquals(new short[] { 1, 2, 3, 4 }, Array.range((short) 1, (short) 5));
         assertArrayEquals(new short[0], Array.range((short) 5, (short) 5));
@@ -112,6 +127,23 @@ public class ArrayRangeTest extends ArrayTestSupport {
         assertThrows(IllegalArgumentException.class, () -> Array.rangeClosed(0L, Long.MAX_VALUE, 1L));
         assertThrows(IllegalArgumentException.class, () -> Array.rangeClosed(0L, Long.MIN_VALUE + 1, -1L));
         assertThrows(IllegalArgumentException.class, () -> Array.rangeClosed(0L, Long.MAX_VALUE, 2L));
+    }
+
+    @Test
+    public void testRangeClosed_long_ExtremeCrossSignAndOverflow() {
+        assertArrayEquals(new long[] { Long.MIN_VALUE, -1L, Long.MAX_VALUE - 1 }, Array.rangeClosed(Long.MIN_VALUE, Long.MAX_VALUE, Long.MAX_VALUE));
+        assertArrayEquals(new long[] { Long.MIN_VALUE + 1, 0L, Long.MAX_VALUE }, Array.rangeClosed(Long.MIN_VALUE + 1, Long.MAX_VALUE, Long.MAX_VALUE));
+        assertArrayEquals(new long[] { Long.MAX_VALUE, -1L }, Array.rangeClosed(Long.MAX_VALUE, Long.MIN_VALUE, Long.MIN_VALUE));
+        assertArrayEquals(new long[] { 0L, Long.MIN_VALUE }, Array.rangeClosed(0L, Long.MIN_VALUE, Long.MIN_VALUE));
+        assertArrayEquals(new long[] { 1L, Long.MIN_VALUE + 1 }, Array.rangeClosed(1L, Long.MIN_VALUE, Long.MIN_VALUE));
+        assertArrayEquals(new long[0], Array.rangeClosed(Long.MIN_VALUE, Long.MAX_VALUE, Long.MIN_VALUE));
+
+        assertEquals("Overflow. Array size is too large to allocate: 18446744073709551616",
+                assertThrows(IllegalArgumentException.class, () -> Array.rangeClosed(Long.MIN_VALUE, Long.MAX_VALUE, 1L)).getMessage());
+        assertEquals("Overflow. Array size is too large to allocate: 18446744073709551616",
+                assertThrows(IllegalArgumentException.class, () -> Array.rangeClosed(Long.MAX_VALUE, Long.MIN_VALUE, -1L)).getMessage());
+        assertEquals("Overflow. Array size is too large to allocate: 18446744073709551615",
+                assertThrows(IllegalArgumentException.class, () -> Array.rangeClosed(Long.MIN_VALUE + 1, Long.MAX_VALUE, 1L)).getMessage());
     }
 
     @Test

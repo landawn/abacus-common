@@ -163,6 +163,22 @@ public class URLType extends AbstractType<URL> {
     }
 
     /**
+     * Converts an object to a {@link URL}, returning an existing {@code URL} instance unchanged without
+     * re-parsing its external form through {@link URI}.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return the same {@code URL} if {@code obj} is already a {@code URL}, a parsed {@code URL} otherwise,
+     *         or {@code null} if {@code obj} is {@code null} or converts to an empty string
+     * @throws IllegalArgumentException if the string representation is not a valid absolute URI
+     * @throws UncheckedIOException if the URI cannot be converted to a URL
+     */
+    @MayReturnNull
+    @Override
+    public URL valueOf(final Object obj) throws IllegalArgumentException, UncheckedIOException {
+        return obj instanceof URL url ? url : super.valueOf(obj);
+    }
+
+    /**
      * Retrieves a URL value from a ResultSet at the specified column index.
      * <p>
      * This method uses the ResultSet's {@code getURL} method to directly retrieve

@@ -1431,4 +1431,338 @@ public class HttpRequestTest extends HttpRequestTestSupport {
             assertArrayEquals("ET".getBytes(StandardCharsets.UTF_8), buf);
         }
     }
+
+    @Test
+    public void testBlankUrlAndConnectMethodAndPrimitiveVoidResult() {
+        assertThrows(IllegalArgumentException.class, () -> HttpRequest.url(""));
+        assertThrows(IllegalArgumentException.class, () -> HttpRequest.url("   ").get());
+        assertThrows(IllegalArgumentException.class, () -> HttpRequest.url(baseUrl).execute(com.landawn.abacus.http.HttpMethod.CONNECT));
+        assertNull(HttpRequest.url(baseUrl).get(void.class));
+    }
+
+    @Test
+    public void testJsonBodyAndXmlBodyRejectNullStringWithoutMutatingState() throws Exception {
+        final HttpServer echoServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        echoServer.createContext("/", exchange -> {
+            final String receivedCt = exchange.getRequestHeaders().getFirst("Content-Type");
+            final String receivedBody;
+            try (InputStream in = exchange.getRequestBody()) {
+                receivedBody = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            }
+            final byte[] out = (receivedCt + "|" + receivedBody).getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "text/plain; charset=UTF-8");
+            exchange.sendResponseHeaders(200, out.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(out);
+            }
+        });
+        echoServer.start();
+
+        try {
+            final HttpRequest request = HttpRequest.url(localUrl(echoServer)).header("Content-Type", "text/plain").body(BodyPublishers.ofString("original"));
+            final Object originalPublisher = field(request, "bodyPublisher");
+
+            final IllegalArgumentException jsonEx = assertThrows(IllegalArgumentException.class, () -> request.jsonBody((String) null));
+            assertTrue(jsonEx.getMessage().contains("'json'"), jsonEx.getMessage());
+            assertEquals("text/plain", field(request, "requestContentType"));
+            assertSame(originalPublisher, field(request, "bodyPublisher"));
+
+            final IllegalArgumentException xmlEx = assertThrows(IllegalArgumentException.class, () -> request.xmlBody((String) null));
+            assertTrue(xmlEx.getMessage().contains("'xml'"), xmlEx.getMessage());
+            assertEquals("text/plain", field(request, "requestContentType"));
+            assertSame(originalPublisher, field(request, "bodyPublisher"));
+
+            assertEquals("text/plain|original", request.post().body());
+        } finally {
+            echoServer.stop(0);
+        }
+    }
+
+    @Test
+    public void testResponseContentTypeFallbackToRequestFormatSyncAsyncAndRedirect() throws Exception {
+        final TestBean expected = new TestBean();
+        expected.setName("café");
+        expected.setValue(42);
+        final String xmlPayload = com.landawn.abacus.util.N.toXml(expected);
+
+        final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/xml", exchange -> {
+            try (InputStream in = exchange.getRequestBody()) {
+                in.transferTo(OutputStream.nullOutputStream());
+            }
+            final byte[] bytes = xmlPayload.getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, bytes.length); // intentionally omit Content-Type
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(bytes);
+            }
+        });
+        server.createContext("/form", exchange -> {
+            try (InputStream in = exchange.getRequestBody()) {
+                in.transferTo(OutputStream.nullOutputStream());
+            }
+            final byte[] bytes = "a=1&b=2".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, bytes.length); // intentionally omit Content-Type
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(bytes);
+            }
+        });
+        server.createContext("/redirect", exchange -> {
+            try (InputStream in = exchange.getRequestBody()) {
+                in.transferTo(OutputStream.nullOutputStream());
+            }
+            exchange.getResponseHeaders().add("Location", "/xml");
+            exchange.sendResponseHeaders(303, -1);
+            exchange.close();
+        });
+        server.start();
+
+        try {
+            final String root = localUrl(server);
+
+            // Sync and async XML fallback when response omits Content-Type.
+            final TestBean syncXml = HttpRequest.url(root + "xml").xmlBody(expected).post(TestBean.class);
+            assertEquals("café", syncXml.getName());
+            assertEquals(42, syncXml.getValue());
+
+            final TestBean asyncXml = HttpRequest.url(root + "xml").xmlBody(expected).asyncPost(TestBean.class).get(5, TimeUnit.SECONDS);
+            assertEquals("café", asyncXml.getName());
+            assertEquals(42, asyncXml.getValue());
+
+            // Sync and async form-urlencoded fallback when response omits Content-Type.
+            final Map<?, ?> syncForm = HttpRequest.url(root + "form").formBody(Map.of("k", "v")).post(Map.class);
+            assertEquals("1", syncForm.get("a"));
+            assertEquals("2", syncForm.get("b"));
+
+            final Map<?, ?> asyncForm = HttpRequest.url(root + "form").formBody(Map.of("k", "v")).asyncPost(Map.class).get(5, TimeUnit.SECONDS);
+            assertEquals("1", asyncForm.get("a"));
+            assertEquals("2", asyncForm.get("b"));
+
+            // Redirect: both tracked requestContentType and initialRequest(previousResponse) fallback.
+            final TestBean syncRedirect = HttpRequest.url(root + "redirect").xmlBody(expected).post(TestBean.class);
+            assertEquals("café", syncRedirect.getName());
+            assertEquals(42, syncRedirect.getValue());
+
+            final TestBean asyncRedirect = HttpRequest.url(root + "redirect").xmlBody(expected).asyncPost(TestBean.class).get(5, TimeUnit.SECONDS);
+            assertEquals("café", asyncRedirect.getName());
+            assertEquals(42, asyncRedirect.getValue());
+
+            // Pre-populated requestBuilder bypasses header(), leaving requestContentType null so getBody walks initialRequest().
+            try (HttpClient redirectClient = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NORMAL).build()) {
+                final java.net.http.HttpRequest.Builder builder = java.net.http.HttpRequest.newBuilder().setHeader("Content-Type", "application/xml");
+                final TestBean viaInitialRequest = new HttpRequest(root + "redirect", null, redirectClient, null, builder)
+                        .body(BodyPublishers.ofString(xmlPayload))
+                        .post(TestBean.class);
+                assertEquals("café", viaInitialRequest.getName());
+                assertEquals(42, viaInitialRequest.getValue());
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void testResponseCharsetFallbackToRequestCharsetSyncAsyncAndError() throws Exception {
+        final byte[] latin1Ok = "café".getBytes(StandardCharsets.ISO_8859_1);
+        final byte[] latin1Err = "café-err".getBytes(StandardCharsets.ISO_8859_1);
+
+        final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/no-ct", exchange -> {
+            exchange.sendResponseHeaders(200, latin1Ok.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(latin1Ok);
+            }
+        });
+        server.createContext("/no-charset", exchange -> {
+            exchange.getResponseHeaders().set("Content-Type", "text/plain");
+            exchange.sendResponseHeaders(200, latin1Ok.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(latin1Ok);
+            }
+        });
+        server.createContext("/err-no-ct", exchange -> {
+            exchange.sendResponseHeaders(500, latin1Err.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(latin1Err);
+            }
+        });
+        server.createContext("/err-no-charset", exchange -> {
+            exchange.getResponseHeaders().set("Content-Type", "text/plain");
+            exchange.sendResponseHeaders(500, latin1Err.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(latin1Err);
+            }
+        });
+        server.start();
+
+        try {
+            final String root = localUrl(server);
+
+            for (final String path : new String[] { "no-ct", "no-charset" }) {
+                assertEquals("café", HttpRequest.url(root + path).header("Content-Type", "text/plain; charset=ISO-8859-1").get().body(), path);
+                assertEquals("café",
+                        HttpRequest.url(root + path).header("Content-Type", "text/plain; charset=ISO-8859-1").asyncGet().get(5, TimeUnit.SECONDS).body(), path);
+                assertEquals("café", HttpRequest.url(root + path).header("Content-Type", "text/plain; charset=ISO-8859-1").get(String.class), path);
+                assertEquals("café",
+                        HttpRequest.url(root + path).header("Content-Type", "text/plain; charset=ISO-8859-1").asyncGet(String.class).get(5, TimeUnit.SECONDS),
+                        path);
+            }
+
+            for (final String path : new String[] { "err-no-ct", "err-no-charset" }) {
+                final com.landawn.abacus.exception.HttpResponseException syncErr = assertThrows(com.landawn.abacus.exception.HttpResponseException.class,
+                        () -> HttpRequest.url(root + path).header("Content-Type", "text/plain; charset=ISO-8859-1").get(String.class), path);
+                assertEquals(500, syncErr.statusCode());
+                assertEquals("café-err", syncErr.responseBody());
+
+                final java.util.concurrent.ExecutionException asyncErr = assertThrows(java.util.concurrent.ExecutionException.class,
+                        () -> HttpRequest.url(root + path)
+                                .header("Content-Type", "text/plain; charset=ISO-8859-1")
+                                .asyncGet(String.class)
+                                .get(5, TimeUnit.SECONDS),
+                        path);
+                assertTrue(asyncErr.getCause() instanceof com.landawn.abacus.exception.HttpResponseException, String.valueOf(asyncErr.getCause()));
+                assertEquals("café-err", ((com.landawn.abacus.exception.HttpResponseException) asyncErr.getCause()).responseBody());
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void testFormBodyCompressedResponseWithoutContentTypePreservesDecompression() throws Exception {
+        final String json = "{\"name\":\"alice\",\"value\":7}";
+        final byte[] gzOk = gzip(json);
+        final byte[] gzErr = gzip("boom-error");
+
+        final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/gzip-ok", exchange -> {
+            try (InputStream in = exchange.getRequestBody()) {
+                in.transferTo(OutputStream.nullOutputStream());
+            }
+            exchange.getResponseHeaders().set("Content-Encoding", "gzip"); // intentionally omit Content-Type
+            exchange.sendResponseHeaders(200, gzOk.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(gzOk);
+            }
+        });
+        server.createContext("/gzip-err", exchange -> {
+            try (InputStream in = exchange.getRequestBody()) {
+                in.transferTo(OutputStream.nullOutputStream());
+            }
+            exchange.getResponseHeaders().set("Content-Encoding", "gzip"); // intentionally omit Content-Type
+            exchange.sendResponseHeaders(500, gzErr.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(gzErr);
+            }
+        });
+        server.start();
+
+        try {
+            final String root = localUrl(server);
+
+            assertEquals(json, HttpRequest.url(root + "gzip-ok").formBody(Map.of("k", "v")).post().body());
+            assertEquals(json, HttpRequest.url(root + "gzip-ok").formBody(Map.of("k", "v")).post(String.class));
+            assertEquals(json, HttpRequest.url(root + "gzip-ok").formBody(Map.of("k", "v")).asyncPost(String.class).get(5, TimeUnit.SECONDS));
+            assertArrayEquals(json.getBytes(StandardCharsets.UTF_8), HttpRequest.url(root + "gzip-ok").formBody(Map.of("k", "v")).post(byte[].class));
+
+            try (InputStream stream = HttpRequest.url(root + "gzip-ok").formBody(Map.of("k", "v")).post(InputStream.class)) {
+                assertEquals(json, new String(stream.readAllBytes(), StandardCharsets.UTF_8));
+            }
+
+            final TestBean syncBean = HttpRequest.url(root + "gzip-ok").formBody(Map.of("k", "v")).post(TestBean.class);
+            assertEquals("alice", syncBean.getName());
+            assertEquals(7, syncBean.getValue());
+
+            final TestBean asyncBean = HttpRequest.url(root + "gzip-ok").formBody(Map.of("k", "v")).asyncPost(TestBean.class).get(5, TimeUnit.SECONDS);
+            assertEquals("alice", asyncBean.getName());
+            assertEquals(7, asyncBean.getValue());
+
+            final com.landawn.abacus.exception.HttpResponseException syncErr = assertThrows(com.landawn.abacus.exception.HttpResponseException.class,
+                    () -> HttpRequest.url(root + "gzip-err").formBody(Map.of("k", "v")).post(String.class));
+            assertEquals(500, syncErr.statusCode());
+            assertEquals("boom-error", syncErr.responseBody());
+
+            final java.util.concurrent.ExecutionException asyncErr = assertThrows(java.util.concurrent.ExecutionException.class,
+                    () -> HttpRequest.url(root + "gzip-err").formBody(Map.of("k", "v")).asyncPost(String.class).get(5, TimeUnit.SECONDS));
+            assertTrue(asyncErr.getCause() instanceof com.landawn.abacus.exception.HttpResponseException, String.valueOf(asyncErr.getCause()));
+            assertEquals("boom-error", ((com.landawn.abacus.exception.HttpResponseException) asyncErr.getCause()).responseBody());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    @Test
+    public void testPrimitiveVoidResultShortCircuitsEvenWithNonNullMockedBody() throws Exception {
+        for (final Object body : new Object[] { "ignored".getBytes(StandardCharsets.UTF_8),
+                new java.io.ByteArrayInputStream("ignored".getBytes(StandardCharsets.UTF_8)) }) {
+            final HttpClient mockClient = mock(HttpClient.class);
+            final HttpResponse<Object> response = mock(HttpResponse.class);
+            when(response.statusCode()).thenReturn(200);
+            when(response.headers()).thenReturn(java.net.http.HttpHeaders.of(Map.of(), (a, b) -> true));
+            when(response.previousResponse()).thenReturn(java.util.Optional.empty());
+            when(response.body()).thenReturn(body);
+            when(mockClient.send(any(java.net.http.HttpRequest.class), any(HttpResponse.BodyHandler.class))).thenReturn((HttpResponse) response);
+            when(mockClient.sendAsync(any(java.net.http.HttpRequest.class), any(HttpResponse.BodyHandler.class)))
+                    .thenReturn((java.util.concurrent.CompletableFuture) java.util.concurrent.CompletableFuture.completedFuture(response));
+
+            assertNull(HttpRequest.create(testUrl, mockClient).get(void.class));
+            assertNull(HttpRequest.create(testUrl, mockClient).asyncGet(void.class).get(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    @Test
+    public void testEmptyKryoResponseReturnsDefaultValueInV2() throws Exception {
+        if (!com.landawn.abacus.parser.ParserFactory.isKryoParserAvailable()) {
+            return;
+        }
+        final HttpClient mockClient = mock(HttpClient.class);
+        final HttpResponse<Object> response = mock(HttpResponse.class);
+        when(response.statusCode()).thenReturn(200); // a body-bearing status: 204 would skip the Kryo branch entirely
+        when(response.headers()).thenReturn(java.net.http.HttpHeaders.of(Map.of("Content-Type", java.util.List.of("application/kryo")), (a, b) -> true));
+        when(response.previousResponse()).thenReturn(java.util.Optional.empty());
+        when(response.body()).thenReturn(new byte[0]);
+        when(mockClient.send(any(java.net.http.HttpRequest.class), any(HttpResponse.BodyHandler.class))).thenReturn((HttpResponse) response);
+        when(mockClient.sendAsync(any(java.net.http.HttpRequest.class), any(HttpResponse.BodyHandler.class)))
+                .thenReturn((java.util.concurrent.CompletableFuture) java.util.concurrent.CompletableFuture.completedFuture(response));
+
+        assertNull(HttpRequest.create(testUrl, mockClient).get(java.util.LinkedHashMap.class));
+        assertEquals(0, HttpRequest.create(testUrl, mockClient).get(int.class));
+        assertEquals(0, HttpRequest.create(testUrl, mockClient).asyncGet(int.class).get(5, TimeUnit.SECONDS));
+    }
+
+    @Test
+    public void testHeadersUpfrontNameValidationAndBuiltRequestCharsetFallback() throws Exception {
+        final java.net.http.HttpRequest.Builder rawBuilder = java.net.http.HttpRequest.newBuilder().setHeader("X-Keep", "1");
+        final HttpRequest req = new HttpRequest(testUrl, null, null, null, rawBuilder);
+        assertThrows(IllegalArgumentException.class, () -> req.headers("X-A", "a", null, "b"));
+        assertThrows(IllegalArgumentException.class, () -> req.headers("X-A", "a", "X-B", "b", null, "c"));
+        final java.net.http.HttpRequest builtAfterRejected = rawBuilder.uri(java.net.URI.create(testUrl)).GET().build();
+        assertEquals(java.util.List.of("1"), builtAfterRejected.headers().allValues("X-Keep"));
+        assertTrue(builtAfterRejected.headers().allValues("X-A").isEmpty());
+
+        final byte[] latin1 = "café".getBytes(StandardCharsets.ISO_8859_1);
+        final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/no-ct", exchange -> {
+            exchange.sendResponseHeaders(200, latin1.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(latin1);
+            }
+        });
+        server.start();
+        try {
+            final String target = localUrl(server) + "no-ct";
+            assertEquals("café", new HttpRequest(target, null, null, null,
+                    java.net.http.HttpRequest.newBuilder().setHeader("Content-Type", "text/plain; charset=ISO-8859-1")).get().body());
+            assertEquals("café",
+                    new HttpRequest(target, null, null, null,
+                            java.net.http.HttpRequest.newBuilder().setHeader("Content-Type", "text/plain; charset=ISO-8859-1")).asyncGet()
+                                    .get(5, TimeUnit.SECONDS)
+                                    .body());
+            assertEquals("café", new HttpRequest(target, null, null, null,
+                    java.net.http.HttpRequest.newBuilder().setHeader("Content-Type", "text/plain; charset=ISO-8859-1")).get(String.class));
+        } finally {
+            server.stop(0);
+        }
+    }
 }

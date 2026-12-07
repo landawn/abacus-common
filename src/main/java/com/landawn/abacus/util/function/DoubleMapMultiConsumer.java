@@ -65,7 +65,7 @@ public interface DoubleMapMultiConsumer extends java.util.stream.DoubleStream.Do
      *
      * @param value the source value to expand, transform, or suppress
      * @param consumer the downstream consumer that receives each produced value; implementations
-     *        may invoke it zero or more times for the same input value
+     *        may invoke it zero or more times during this call. Using it after this method returns has undefined behavior.
      */
     @Override
     void accept(double value, java.util.function.DoubleConsumer consumer);

@@ -471,4 +471,46 @@ public class ByteIteratorExTest extends TestBase {
         iter.closeResource();
         assertTrue(src.closed.get());
     }
+
+    @Test
+    public void testOfByteIteratorDelegatesCount() {
+        final int[] countCalls = { 0 };
+        final int[] nextCalls = { 0 };
+        final ByteIterator delegate = new ByteIterator() {
+            private int remaining = 5;
+
+            @Override
+            public boolean hasNext() {
+                return remaining > 0;
+            }
+
+            @Override
+            public byte nextByte() {
+                nextCalls[0]++;
+                remaining--;
+                return (byte) remaining;
+            }
+
+            @Override
+            public long count() {
+                countCalls[0]++;
+                final long r = remaining;
+                remaining = 0;
+                return r;
+            }
+        };
+
+        final ByteIteratorEx wrapped = ByteIteratorEx.of(delegate);
+        assertEquals(5L, wrapped.count());
+        assertEquals(1, countCalls[0]);
+        assertEquals(0, nextCalls[0]);
+        assertFalse(wrapped.hasNext());
+        assertEquals(0L, wrapped.count());
+
+        final ByteIterator arrayIter = ByteIterator.of((byte) 1, (byte) 2, (byte) 3, (byte) 4);
+        final ByteIteratorEx fromWrapped = ByteIteratorEx.from(arrayIter);
+        assertEquals((byte) 1, fromWrapped.nextByte());
+        assertEquals(3L, fromWrapped.count());
+        assertFalse(fromWrapped.hasNext());
+    }
 }

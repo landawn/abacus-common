@@ -109,13 +109,14 @@ public final class IndexedKeyed<K, T> extends Keyed<K, T> {
      */
     @Override
     public int hashCode() {
-        return N.hashCode(index) * 31 + N.hashCode(key);
+        return index * 31 + N.hashCode(key);
     }
 
     /**
      * Returns {@code true} if {@code obj} is an {@code IndexedKeyed} with the same {@code index} and {@code key}.
      *
-     * <p>The {@code val} component is intentionally excluded from equality comparison.</p>
+     * <p>The {@code val} component is intentionally excluded from equality comparison. A plain {@link Keyed}
+     * instance that is not an {@code IndexedKeyed} is never equal to an {@code IndexedKeyed}.</p>
      *
      * @param obj the object to compare with
      * @return {@code true} if equal by index and key; {@code false} otherwise
@@ -127,7 +128,7 @@ public final class IndexedKeyed<K, T> extends Keyed<K, T> {
         }
 
         if (obj instanceof IndexedKeyed<?, ?> another) {
-            return N.equals(another.index, index) && N.equals(another.key, key);
+            return another.index == index && N.equals(another.key, key);
         }
 
         return false;
@@ -136,7 +137,8 @@ public final class IndexedKeyed<K, T> extends Keyed<K, T> {
     /**
      * Returns a string representation in the form {@code "{index=<index>, key=<key>, val=<val>}"}.
      *
-     * <p>For example: {@code {index=0, key=user123, val=John}}</p>
+     * <p>Both {@code key} and {@code val} are formatted via {@link N#toString(Object)} (for example,
+     * {@code {index=0, key=user123, val=John}}).</p>
      *
      * @return a string representation of this object
      */

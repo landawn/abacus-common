@@ -163,6 +163,8 @@ public class AsyncExecutor {
      */
     private final Set<SubmittedTask> activeTasks = ConcurrentHashMap.newKeySet();
 
+    private final Object terminationMonitor = new Object();
+
     private volatile ExecutorService shutdownExecutorService;
 
     private volatile boolean isShutdown = false;
@@ -220,14 +222,6 @@ public class AsyncExecutor {
      */
     public AsyncExecutor(final int coreThreadPoolSize, final int maxThreadPoolSize, final long keepAliveTime, final TimeUnit unit)
             throws IllegalArgumentException {
-        this(coreThreadPoolSize, maxThreadPoolSize, keepAliveTime, unit, true);
-    }
-
-    /**
-     * @throws IllegalArgumentException if either pool size or {@code keepAliveTime} is negative, both pool sizes are zero, or {@code unit} is {@code null}
-     */
-    private AsyncExecutor(final int coreThreadPoolSize, final int maxThreadPoolSize, final long keepAliveTime, final TimeUnit unit, final boolean ownsExecutor)
-            throws IllegalArgumentException {
         N.checkArgNotNegative(coreThreadPoolSize, cs.coreThreadPoolSize);
         N.checkArgNotNegative(maxThreadPoolSize, cs.maxThreadPoolSize);
         N.checkArgNotNegative(keepAliveTime, cs.keepAliveTime);
@@ -241,7 +235,7 @@ public class AsyncExecutor {
         this.maxThreadPoolSize = Math.max(coreThreadPoolSize, maxThreadPoolSize);
         this.keepAliveTime = keepAliveTime;
         this.unit = unit;
-        this.ownsExecutor = ownsExecutor;
+        this.ownsExecutor = true;
     }
 
     /**
@@ -276,31 +270,26 @@ public class AsyncExecutor {
      * @see #shutdown()
      */
     public AsyncExecutor(final Executor executor) throws IllegalArgumentException {
-        this(getCorePoolSize(checkExecutor(executor)), getMaximumPoolSize(executor), getKeepAliveTime(executor), TimeUnit.MILLISECONDS, false);
-
-        this.executor = executor;
-    }
-
-    /**
-     * @throws IllegalArgumentException if {@code executor} is {@code null}
-     */
-    private static Executor checkExecutor(final Executor executor) throws IllegalArgumentException {
         N.checkArgNotNull(executor, cs.executor);
 
-        return executor;
-    }
+        if (executor instanceof ThreadPoolExecutor tpe) {
+            // Bug fix: the sizes read from a supplied pool are only reported (toString()); the pool itself is used
+            // as it is and never rebuilt from them. r141 passed them through the validating constructor, so a
+            // ThreadPoolExecutor subclass reporting 0/0 or a negative size was rejected with
+            // IllegalArgumentException although it could run tasks. They are clamped instead: core to >= 0,
+            // max to >= core, keep-alive to >= 0.
+            this.coreThreadPoolSize = Math.max(0, tpe.getCorePoolSize());
+            this.maxThreadPoolSize = Math.max(this.coreThreadPoolSize, tpe.getMaximumPoolSize());
+            this.keepAliveTime = Math.max(0L, tpe.getKeepAliveTime(TimeUnit.MILLISECONDS));
+        } else {
+            this.coreThreadPoolSize = DEFAULT_CORE_POOL_SIZE;
+            this.maxThreadPoolSize = DEFAULT_MAX_THREAD_POOL_SIZE;
+            this.keepAliveTime = TimeUnit.SECONDS.toMillis(180);
+        }
 
-    private static int getCorePoolSize(final Executor executor) {
-        return executor instanceof ThreadPoolExecutor ? ((ThreadPoolExecutor) executor).getCorePoolSize() : DEFAULT_CORE_POOL_SIZE;
-    }
-
-    private static int getMaximumPoolSize(final Executor executor) {
-        return executor instanceof ThreadPoolExecutor ? ((ThreadPoolExecutor) executor).getMaximumPoolSize() : DEFAULT_MAX_THREAD_POOL_SIZE;
-    }
-
-    private static long getKeepAliveTime(final Executor executor) {
-        return executor instanceof ThreadPoolExecutor ? ((ThreadPoolExecutor) executor).getKeepAliveTime(TimeUnit.MILLISECONDS)
-                : TimeUnit.SECONDS.toMillis(180);
+        this.unit = TimeUnit.MILLISECONDS;
+        this.ownsExecutor = false;
+        this.executor = executor;
     }
 
     /**
@@ -380,7 +369,7 @@ public class AsyncExecutor {
             } finally {
                 try {
                     finallyAction.run();
-                } catch (final RuntimeException | Error cleanupEx) {
+                } catch (final Exception | Error cleanupEx) {
                     if (primary != null && primary != cleanupEx) {
                         primary.addSuppressed(cleanupEx);
                     } else if (primary == null) {
@@ -515,7 +504,7 @@ public class AsyncExecutor {
             } finally {
                 try {
                     finallyAction.run();
-                } catch (final RuntimeException | Error cleanupEx) {
+                } catch (final Exception | Error cleanupEx) {
                     if (primary != null && primary != cleanupEx) {
                         primary.addSuppressed(cleanupEx);
                     } else if (primary == null) {
@@ -718,20 +707,41 @@ public class AsyncExecutor {
                     try {
                         futureTask.run();
                     } finally {
-                        activeTasks.remove(task);
+                        removeActiveTask(task);
                     }
                 }
             });
         } catch (final RuntimeException | Error e) {
             // Inline execution may have already released the reservation before done() throws.
             if (task.claim()) {
-                activeTasks.remove(task);
+                removeActiveTask(task);
             }
             throw e;
         }
 
         return new ContinuableFuture<>(futureTask, null, executor);
     }
+
+    private void removeActiveTask(final SubmittedTask task) {
+        activeTasks.remove(task);
+        if (isShutdown && activeTasks.isEmpty()) {
+            synchronized (terminationMonitor) {
+                terminationMonitor.notifyAll();
+            }
+        }
+    }
+
+    // Whether a runtime class overrides getExecutor(), computed once per class.
+    private static final ClassValue<Boolean> OVERRIDES_GET_EXECUTOR = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(final Class<?> type) {
+            try {
+                return type.getMethod("getExecutor").getDeclaringClass() != AsyncExecutor.class;
+            } catch (final NoSuchMethodException | SecurityException e) {
+                return Boolean.TRUE; // Unknown: keep the conservative full scan.
+            }
+        }
+    };
 
     /**
      * Releases the reservations of tasks that the executor they were handed to can no longer run.
@@ -755,22 +765,35 @@ public class AsyncExecutor {
             return;
         }
 
-        // Every reservation in the set was handed to the same delegate: execute() dispatches to whatever
-        // getExecutor() returns, and that is one executor for the whole life of this wrapper - it is created (or
-        // supplied) once and getExecutor() throws once shutdown() has run, so no second one can ever be admitted.
-        // The delegate's state is therefore worth asking for once, and the walk below is skipped while it is still
-        // running - which is every scan that has nothing to reclaim. Walking it regardless made isTerminated()
-        // cost ~6 ms with 100k reservations outstanding, and awaitActiveTasks() repeats the scan every 10 ms.
-        final Iterator<SubmittedTask> iter = activeTasks.iterator();
+        // The inherited getExecutor() uses one delegate throughout this instance's lifetime. An override can choose
+        // another one per submission, so a live delegate there tells us nothing about the other tasks.
+        // Perf fix: a subclass that merely inherits getExecutor() keeps this single-delegate fast path.
+        if (!OVERRIDES_GET_EXECUTOR.get(getClass())) {
+            final Iterator<SubmittedTask> iter = activeTasks.iterator();
 
-        if (!iter.hasNext() || !iter.next().isDelegateTerminated()) {
-            return;
+            if (!iter.hasNext() || !iter.next().isDelegateTerminated()) {
+                return;
+            }
         }
 
-        for (final SubmittedTask task : activeTasks) {
-            if (task.isDelegateTerminated() && task.claim()) {
-                activeTasks.remove(task);
-                task.cancel();
+        boolean reclaimed = false;
+        try {
+            for (final SubmittedTask task : activeTasks) {
+                if (task.isDelegateTerminated() && task.claim()) {
+                    activeTasks.remove(task);
+                    reclaimed = true;
+                    try {
+                        task.cancel();
+                    } catch (final RuntimeException e) {
+                        logger.warn("Error cancelling abandoned task", e);
+                    }
+                }
+            }
+        } finally {
+            if (reclaimed && isShutdown && activeTasks.isEmpty()) {
+                synchronized (terminationMonitor) {
+                    terminationMonitor.notifyAll();
+                }
             }
         }
     }
@@ -813,8 +836,8 @@ public class AsyncExecutor {
      * <p>If the executor has not yet been initialized, this method creates a new ThreadPoolExecutor
      * with the configured parameters (core pool size, max pool size, keep-alive time) and an
      * unbounded LinkedBlockingQueue. A shutdown hook is registered on a best-effort basis to ensure
-     * graceful termination when the JVM exits; if the JVM is already shutting down no hook can be registered
-     * and the pool is used without one, with a warning logged.</p>
+     * graceful termination when the JVM exits; if the JVM is already shutting down or shutdown hook
+     * registration is restricted, no hook is registered and the pool is used without one, with a warning logged.</p>
      *
      * <p><b>The unbounded queue limits normal pool growth.</b> With a positive core size, the internally
      * created {@link ThreadPoolExecutor} grows to that size and queues further tasks instead of creating
@@ -858,6 +881,13 @@ public class AsyncExecutor {
                     new LinkedBlockingQueue<>(), r -> {
                         final Thread t = new Thread(r, "abacus-async-" + poolIndex + "-" + threadIndex.incrementAndGet());
                         t.setDaemon(true);
+                        // Bug fix: a new Thread inherits the priority of the thread that creates it, i.e. of
+                        // whichever caller's submission made the pool start this worker. r141 left it inherited,
+                        // so a worker first started from a MAX_PRIORITY (or MIN_PRIORITY) thread kept that
+                        // priority for every later task. Workers now always run at NORM_PRIORITY.
+                        if (t.getPriority() != Thread.NORM_PRIORITY) {
+                            t.setPriority(Thread.NORM_PRIORITY);
+                        }
                         return t;
                     });
 
@@ -869,13 +899,13 @@ public class AsyncExecutor {
                 }
             }, "abacus-async-" + poolIndex + "-shutdown-hook");
 
-            // Try to register the hook before publishing the pool. If JVM shutdown has already begun,
-            // the daemon pool remains usable without a hook, as documented above.
+            // Try to register the hook before publishing the pool. If JVM shutdown has already begun or
+            // shutdown hook registration is restricted, the daemon pool remains usable without a hook.
             try {
                 Runtime.getRuntime().addShutdownHook(hook);
                 shutdownHook = hook;
-            } catch (final IllegalStateException e) {
-                logger.warn("JVM is already shutting down; no shutdown hook was registered for the new AsyncExecutor pool."
+            } catch (final IllegalStateException | SecurityException e) {
+                logger.warn("Unable to register shutdown hook for the new AsyncExecutor pool (JVM may be shutting down or hook registration is restricted)."
                         + " Its worker threads are daemon threads, so JVM exit is not blocked.", e);
             }
 
@@ -978,19 +1008,21 @@ public class AsyncExecutor {
             pending = ownsExecutor ? shutdownExecutorService : null;
         }
         // Admissions are sealed; wait outside the lifecycle lock so finishing tasks may call shutdown.
-        if (hook != null) {
-            try {
-                Runtime.getRuntime().removeShutdownHook(hook);
-            } catch (final IllegalStateException ignored) {
-                // The JVM is already shutting down, possibly in this hook itself.
+        try {
+            if (hook != null) {
+                try {
+                    Runtime.getRuntime().removeShutdownHook(hook);
+                } catch (final IllegalStateException | SecurityException ignored) {
+                    // The JVM is already shutting down (possibly in this hook itself) or hook removal is restricted.
+                }
+            }
+        } finally {
+            if (pending != null) {
+                pending.shutdown();
             }
         }
-        if (pending != null) {
-            pending.shutdown();
-        }
-        if (timeout > 0) {
-            awaitActiveTasks(Math.max(0, timeout - (System.nanoTime() - started)));
-            final long remaining = timeout - (System.nanoTime() - started);
+        if (timeout > 0 && awaitActiveTasks(Futures.remainingNanos(started, timeout))) {
+            final long remaining = Futures.remainingNanos(started, timeout);
             if (pending != null && remaining > 0) {
                 try {
                     pending.awaitTermination(remaining, TimeUnit.NANOSECONDS);
@@ -1013,30 +1045,43 @@ public class AsyncExecutor {
      * @param timeoutNanos the maximum time to wait, in nanoseconds; a value that has already elapsed
      *        returns immediately. Returns early, without throwing, if the calling thread is interrupted
      *        (the interrupt flag is restored) or the timeout expires with tasks still running.
+     * @return {@code false} if waiting was interrupted; {@code true} otherwise
      */
-    private void awaitActiveTasks(final long timeoutNanos) {
+    private boolean awaitActiveTasks(final long timeoutNanos) {
         final long deadline = System.nanoTime() + timeoutNanos;
 
         while (true) {
             reclaimAbandonedTasks();
 
             if (activeTasks.isEmpty()) {
-                return;
+                return true;
             }
 
             final long remaining = deadline - System.nanoTime();
 
             if (remaining <= 0) {
-                return;
+                return true;
             }
 
-            try {
-                Thread.sleep(Math.min(10, TimeUnit.NANOSECONDS.toMillis(remaining) + 1));
-            } catch (final InterruptedException e) {
-                Thread.currentThread().interrupt();
-                logger.warn("Not all AsyncExecutor tasks completed successfully before shutdown");
+            synchronized (terminationMonitor) {
+                if (activeTasks.isEmpty()) {
+                    return true;
+                }
 
-                return;
+                final long waitRemaining = deadline - System.nanoTime();
+
+                if (waitRemaining <= 0) {
+                    return true;
+                }
+
+                try {
+                    terminationMonitor.wait(Math.min(10L, TimeUnit.NANOSECONDS.toMillis(waitRemaining) + 1L));
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    logger.warn("Not all AsyncExecutor tasks completed successfully before shutdown");
+
+                    return false;
+                }
             }
         }
     }

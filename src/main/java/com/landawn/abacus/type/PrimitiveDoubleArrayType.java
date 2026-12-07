@@ -64,7 +64,7 @@ public final class PrimitiveDoubleArrayType extends AbstractPrimitiveArrayType<d
     /**
      * Returns the Type object for the double element type.
      *
-     * @return the Type object representing Double/double elements
+     * @return the Type object representing primitive {@code double} elements
      */
     @Override
     public Type<Double> elementType() {
@@ -74,7 +74,7 @@ public final class PrimitiveDoubleArrayType extends AbstractPrimitiveArrayType<d
     /**
      * Returns the parameter types associated with this array type.
      *
-     * @return an immutable list containing the Double Type that describes the elements of this array type
+     * @return an immutable list containing the primitive {@code double} Type that describes the elements of this array type
      * @see #elementType()
      */
     @Override
@@ -127,7 +127,8 @@ public final class PrimitiveDoubleArrayType extends AbstractPrimitiveArrayType<d
      * @param str the string to parse
      * @return the parsed double array; {@code null} if input is {@code null}, empty, or blank;
      *         or an empty array if input is {@code "[]"}
-     * @throws IllegalArgumentException if an unquoted element is empty or whitespace-only.
+     * @throws IllegalArgumentException if an unquoted element is empty or whitespace-only, or a quoted element
+     *         contains a malformed Unicode escape.
      * @throws NumberFormatException if an element, read by its content when quoted, cannot be parsed as a double (an
      *         empty quoted element included)
      * @see #valueOf(Object)
@@ -150,17 +151,38 @@ public final class PrimitiveDoubleArrayType extends AbstractPrimitiveArrayType<d
 
         final String[] strs = split(str);
         final int len = strs.length;
+
+        if (len == 0) {
+            return N.EMPTY_DOUBLE_ARRAY;
+        }
+
         final double[] a = new double[len];
 
-        if (len > 0) {
-            for (int i = 0; i < len; i++) {
-                // Compact JSON text form: quoted numbers, escapes and null defaults come through
-                // jsonElementContent (split preserves quotes), as PrimitiveLongArrayType already did by hand.
-                a[i] = elementType.valueOf(jsonElementContent(strs[i]));
-            }
+        for (int i = 0; i < len; i++) {
+            // Compact JSON text form: quoted numbers, escapes and null defaults come through
+            // jsonElementContent (split preserves quotes), as PrimitiveLongArrayType already did by hand.
+            a[i] = elementType.valueOf(jsonElementContent(strs[i]));
         }
 
         return a;
+    }
+
+    /**
+     * Converts an object to a primitive {@code double[]}, cloning an existing {@code double[]} directly.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return a cloned {@code double[]} if {@code obj} is already a {@code double[]}, the parsed array otherwise, or {@code null} if {@code obj} is {@code null}
+     */
+    @MayReturnNull
+    @Override
+    public double[] valueOf(final Object obj) {
+        if (obj == null) {
+            return null; // NOSONAR
+        } else if (obj instanceof double[] doubles) {
+            return doubles.clone();
+        }
+
+        return super.valueOf(obj);
     }
 
     /**
@@ -168,10 +190,8 @@ public final class PrimitiveDoubleArrayType extends AbstractPrimitiveArrayType<d
      * The format is: [1.5, 2.7, 3.14] with proper element separation.
      * Appends "null" if the array is {@code null}.
      * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} produces the JSON/XML
-     * serialized form (applying string quotation and character escaping per the serialization config) and is used by the
-     * JSON/XML serializers.
+     * <b>appendTo vs. serializeTo:</b> both methods use the same bracket-enclosed scalar-element syntax for
+     * {@code double[]} values; {@code serializeTo} writes to a {@code CharacterWriter} for serializer pipelines.
      *
      * @param appendable the Appendable to write to
      * @param x the double array to append
@@ -191,6 +211,32 @@ public final class PrimitiveDoubleArrayType extends AbstractPrimitiveArrayType<d
     public void appendTo(final Appendable appendable, final double[] x) throws NullPointerException, IOException {
         if (x == null) {
             appendable.append(NULL_STRING);
+        } else if (appendable instanceof StringBuilder sb) {
+            sb.append(SK._BRACKET_L);
+
+            for (int i = 0, len = x.length; i < len; i++) {
+                if (i > 0) {
+                    sb.append(ELEMENT_SEPARATOR);
+                }
+
+                sb.append(x[i]);
+            }
+
+            sb.append(SK._BRACKET_R);
+        } else if (appendable instanceof StringBuffer sb) {
+            sb.append(SK._BRACKET_L);
+
+            for (int i = 0, len = x.length; i < len; i++) {
+                if (i > 0) {
+                    sb.append(ELEMENT_SEPARATOR);
+                }
+
+                sb.append(x[i]);
+            }
+
+            sb.append(SK._BRACKET_R);
+        } else if (appendable instanceof CharacterWriter writer) {
+            serializeTo(writer, x, null);
         } else {
             appendable.append(SK._BRACKET_L);
 
@@ -211,14 +257,11 @@ public final class PrimitiveDoubleArrayType extends AbstractPrimitiveArrayType<d
      * Uses optimized write methods for better performance.
      * Writes "null" if the array is {@code null}.
      * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
-     * {@code CharacterWriter}, applying string quotation and character escaping according to the supplied serialization
-     * config (a {@code null} config means no surrounding quotation). It is the streaming counterpart of {@code stringOf}
-     * and is invoked by the JSON/XML serializers.
+     * This method is specifically designed for JSON/XML serialization: it writes numeric literals directly to the
+     * {@code CharacterWriter}.
      * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and escaped),
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
+     * <b>serializeTo vs. appendTo:</b> both methods use the same bracket-enclosed scalar-element syntax for
+     * {@code double[]} values; {@code serializeTo} writes to a {@code CharacterWriter} for serializer pipelines.
      *
      * @param writer the CharacterWriter to write to
      * @param x the double array to write
@@ -261,6 +304,8 @@ public final class PrimitiveDoubleArrayType extends AbstractPrimitiveArrayType<d
     public double[] collectionToArray(final Collection<?> c) throws ClassCastException, NullPointerException, ArrayIndexOutOfBoundsException {
         if (c == null) {
             return null; // NOSONAR
+        } else if (c.isEmpty()) {
+            return N.EMPTY_DOUBLE_ARRAY;
         }
 
         final double[] a = new double[c.size()];
@@ -303,7 +348,7 @@ public final class PrimitiveDoubleArrayType extends AbstractPrimitiveArrayType<d
      * Uses the standard Arrays.hashCode algorithm for consistency.
      *
      * @param x the double array to hash
-     * @return the hash code of the array
+     * @return the hash code of the array, or 0 if the array is null
      */
     @Override
     public int hashCode(final double[] x) {

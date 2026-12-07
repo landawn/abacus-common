@@ -55,15 +55,24 @@ public class Tuple9Type<T1, T2, T3, T4, T5, T6, T7, T8, T9> extends AbstractTupl
      * @param t9TypeName the name of the ninth element type
      * @throws IllegalArgumentException if a supplied type name is {@code null}, blank, or structurally invalid.
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     Tuple9Type(final String t1TypeName, final String t2TypeName, final String t3TypeName, final String t4TypeName, final String t5TypeName,
             final String t6TypeName, final String t7TypeName, final String t8TypeName, final String t9TypeName) throws IllegalArgumentException {
-        super(getTypeName(t1TypeName, t2TypeName, t3TypeName, t4TypeName, t5TypeName, t6TypeName, t7TypeName, t8TypeName, t9TypeName, false),
-                getTypeName(t1TypeName, t2TypeName, t3TypeName, t4TypeName, t5TypeName, t6TypeName, t7TypeName, t8TypeName, t9TypeName, true),
-                (Class) Tuple9.class,
-                List.of(TypeFactory.getType(t1TypeName), TypeFactory.getType(t2TypeName), TypeFactory.getType(t3TypeName), TypeFactory.getType(t4TypeName),
-                        TypeFactory.getType(t5TypeName), TypeFactory.getType(t6TypeName), TypeFactory.getType(t7TypeName), TypeFactory.getType(t8TypeName),
-                        TypeFactory.getType(t9TypeName)));
+        this(TypeFactory.getType(t1TypeName), TypeFactory.getType(t2TypeName), TypeFactory.getType(t3TypeName), TypeFactory.getType(t4TypeName),
+                TypeFactory.getType(t5TypeName), TypeFactory.getType(t6TypeName), TypeFactory.getType(t7TypeName), TypeFactory.getType(t8TypeName),
+                TypeFactory.getType(t9TypeName));
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private Tuple9Type(final Type<T1> t1Type, final Type<T2> t2Type, final Type<T3> t3Type, final Type<T4> t4Type, final Type<T5> t5Type, final Type<T6> t6Type,
+            final Type<T7> t7Type, final Type<T8> t8Type, final Type<T9> t9Type) {
+        super(ClassUtil.getCanonicalClassName(Tuple9.class) + SK.LESS_THAN + t1Type.name() + SK.COMMA_SPACE + t2Type.name() + SK.COMMA_SPACE + t3Type.name()
+                + SK.COMMA_SPACE + t4Type.name() + SK.COMMA_SPACE + t5Type.name() + SK.COMMA_SPACE + t6Type.name() + SK.COMMA_SPACE + t7Type.name()
+                + SK.COMMA_SPACE + t8Type.name() + SK.COMMA_SPACE + t9Type.name() + SK.GREATER_THAN,
+                ClassUtil.getSimpleClassName(Tuple9.class) + SK.LESS_THAN + t1Type.declaringName() + SK.COMMA_SPACE + t2Type.declaringName() + SK.COMMA_SPACE
+                        + t3Type.declaringName() + SK.COMMA_SPACE + t4Type.declaringName() + SK.COMMA_SPACE + t5Type.declaringName() + SK.COMMA_SPACE
+                        + t6Type.declaringName() + SK.COMMA_SPACE + t7Type.declaringName() + SK.COMMA_SPACE + t8Type.declaringName() + SK.COMMA_SPACE
+                        + t9Type.declaringName() + SK.GREATER_THAN,
+                (Class) Tuple9.class, List.of(t1Type, t2Type, t3Type, t4Type, t5Type, t6Type, t7Type, t8Type, t9Type));
     }
 
     /**
@@ -94,8 +103,8 @@ public class Tuple9Type<T1, T2, T3, T4, T5, T6, T7, T8, T9> extends AbstractTupl
      * @param t7TypeName the type name of the seventh element
      * @param t8TypeName the type name of the eighth element
      * @param t9TypeName the type name of the ninth element
-     * @param isDeclaringName if {@code true}, returns the declaring name (simple class names);
-     *                        if {@code false}, returns the full canonical name
+     * @param isDeclaringName if {@code true}, formats {@code Tuple9<t1Type.declaringName(), ...>};
+     *                        if {@code false}, formats {@code com.landawn.abacus.util.Tuple.Tuple9<t1Type.name(), ...>}
      * @return the formatted type name string
      * @throws IllegalArgumentException if a supplied type name is {@code null}, blank, or structurally invalid.
      */

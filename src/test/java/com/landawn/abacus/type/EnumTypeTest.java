@@ -737,4 +737,90 @@ public class EnumTypeTest extends TestBase {
         type.set(cs, "p", Valued.TWO);
         verify(cs).setString("p", "2");
     }
+
+    public enum StaticCodeTrapEnum {
+        FIRST(101), SECOND(202);
+
+        private final int val;
+
+        StaticCodeTrapEnum(final int val) {
+            this.val = val;
+        }
+
+        public static int code() {
+            return 999;
+        }
+
+        public int intValue() {
+            return val;
+        }
+    }
+
+    public enum AnnotatedSqlEnum {
+        ALPHA("A-1"), BETA("B-2");
+
+        @com.landawn.abacus.annotation.JsonXmlValue
+        private final String wire;
+
+        AnnotatedSqlEnum(final String wire) {
+            this.wire = wire;
+        }
+
+        @com.fasterxml.jackson.annotation.JsonCreator
+        public static AnnotatedSqlEnum fromWire(final String wire) {
+            for (final AnnotatedSqlEnum e : values()) {
+                if (e.wire.equals(wire)) {
+                    return e;
+                }
+            }
+            throw new IllegalArgumentException(wire);
+        }
+    }
+
+    @Test
+    public void testFourArgSqlSetAndStaticCodeIgnored() throws Exception {
+        final EnumType<StaticCodeTrapEnum> codeType = new EnumType<>(StaticCodeTrapEnum.class.getName(), com.landawn.abacus.util.EnumType.CODE);
+        assertEquals(StaticCodeTrapEnum.FIRST, codeType.valueOf(101));
+        assertEquals(StaticCodeTrapEnum.SECOND, codeType.valueOf(202));
+
+        final PreparedStatement ps = mock(PreparedStatement.class);
+        codeType.set(ps, 1, StaticCodeTrapEnum.SECOND, java.sql.Types.INTEGER);
+        verify(ps).setInt(1, 202);
+
+        codeType.set(ps, 2, null, java.sql.Types.INTEGER);
+        verify(ps).setNull(2, java.sql.Types.INTEGER);
+
+        final CallableStatement cs = mock(CallableStatement.class);
+        final EnumType<StaticCodeTrapEnum> ordinalType = new EnumType<>(StaticCodeTrapEnum.class.getName(), com.landawn.abacus.util.EnumType.ORDINAL);
+        ordinalType.set(cs, "p1", StaticCodeTrapEnum.SECOND, java.sql.Types.INTEGER);
+        verify(cs).setInt("p1", 1);
+
+        final EnumType<StaticCodeTrapEnum> nameType = new EnumType<>(StaticCodeTrapEnum.class.getName(), com.landawn.abacus.util.EnumType.NAME);
+        nameType.set(cs, "p2", StaticCodeTrapEnum.FIRST, java.sql.Types.VARCHAR);
+        verify(cs).setString("p2", "FIRST");
+
+        // jsonValueType != null delegates 4-arg set to super.set(..., sqlTypeOrLength)
+        final Type<AnnotatedSqlEnum> annotatedType = Type.of(AnnotatedSqlEnum.class);
+        annotatedType.set(ps, 3, AnnotatedSqlEnum.BETA, 16);
+        verify(ps).setString(3, "B-2");
+        annotatedType.set(cs, "p3", AnnotatedSqlEnum.ALPHA, 16);
+        verify(cs).setString("p3", "A-1");
+    }
+
+    @Test
+    public void testEnumTypeNameNormalizedToCanonicalClassName() {
+        final Type<?> byClass = Type.of(Annotated.class);
+        final Type<?> byBinaryName = Type.of(Annotated.class.getName());
+        final Type<?> byCanonicalName = Type.of(Annotated.class.getCanonicalName());
+
+        assertEquals(byClass.name(), byBinaryName.name());
+        assertEquals(byClass.name(), byCanonicalName.name());
+        assertEquals(byClass, byBinaryName);
+        assertEquals(byClass, byCanonicalName);
+
+        final Type<?> threadStateShort = Type.of("Thread.State");
+        final Type<?> threadStateClass = Type.of(Thread.State.class);
+        assertEquals(threadStateClass.name(), threadStateShort.name());
+        assertEquals(threadStateClass, threadStateShort);
+    }
 }

@@ -18,6 +18,7 @@ package com.landawn.abacus.util;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -42,10 +43,10 @@ import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.exception.UncheckedInterruptedException;
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
+import com.landawn.abacus.util.u.Nullable;
 import com.landawn.abacus.util.function.TriConsumer;
 import com.landawn.abacus.util.function.TriFunction;
 import com.landawn.abacus.util.stream.Stream;
-import com.landawn.abacus.util.u.Nullable;
 
 import lombok.Builder;
 import lombok.Value;
@@ -62,7 +63,7 @@ import lombok.experimental.Accessors;
  * operations. Unlike collection-based utilities, this class focuses specifically on Iterator patterns
  * for memory-efficient, lazy evaluation of large datasets.</p>
  *
- * <p><b>Key Features:</b>
+ * <p><b>Key Features:</b></p>
  * <ul>
  *   <li><b>Iterator-Centric Design:</b> Optimized specifically for Iterator patterns and lazy evaluation</li>
  *   <li><b>Memory Use:</b> Many operations stream elements lazily. Others retain data: distinct operations keep
@@ -86,7 +87,7 @@ import lombok.experimental.Accessors;
  *       {@link java.util.stream.Stream}</li>
  * </ul>
  *
- * <p><b>Core Functional Categories:</b>
+ * <p><b>Core Functional Categories:</b></p>
  * <ul>
  *   <li><b>Access Operations:</b> {@code elementAt} with safe index handling</li>
  *   <li><b>Search Operations:</b> {@code indexOf}, {@code frequency}, {@code count} with predicate support</li>
@@ -97,7 +98,7 @@ import lombok.experimental.Accessors;
  *   <li><b>Combination Operations:</b> {@code concat}, {@code merge}, {@code mergeSorted}, {@code zip}, {@code unzip} for iterator composition</li>
  * </ul>
  *
- * <p><b>Design Philosophy:</b>
+ * <p><b>Design Philosophy:</b></p>
  * <ul>
  *   <li><b>Iterator First:</b> Methods are designed to work with Iterator types as primary input,
  *       promoting memory-efficient streaming operations over collection materialization</li>
@@ -150,7 +151,7 @@ import lombok.experimental.Accessors;
  *     item -> processItem(item));
  * }</pre>
  *
- * <p><b>Iterator Access Patterns:</b>
+ * <p><b>Iterator Access Patterns:</b></p>
  * <ul>
  *   <li><b>Index-Based:</b> {@code elementAt()} with bounds checking and {@code Nullable} returns</li>
  *   <li><b>Position Finding:</b> {@code indexOf()} with optional start index</li>
@@ -158,7 +159,7 @@ import lombok.experimental.Accessors;
  *   <li><b>Comparison:</b> {@code equalsInOrder()} for ordered element equality</li>
  * </ul>
  *
- * <p><b>Functional Transformations:</b>
+ * <p><b>Functional Transformations:</b></p>
  * <ul>
  *   <li><b>Mapping:</b> {@code map()}, {@code flatMap()}, {@code flatmap()}</li>
  *   <li><b>Filtering:</b> {@code filter()}, {@code skipNulls()}, {@code distinct()}, {@code distinctBy()}, {@code limit()}</li>
@@ -166,7 +167,7 @@ import lombok.experimental.Accessors;
  *   <li><b>Composition:</b> {@code concat()}, {@code merge()}, {@code mergeSorted()}, {@code zip()}</li>
  * </ul>
  *
- * <p><b>Parallel Processing Support:</b> configured entirely through {@link IterateOptions}.
+ * <p><b>Parallel Processing Support:</b> configured entirely through {@link IterateOptions}.</p>
  * <ul>
  *   <li><b>{@code readThreads}:</b> reads the supplied iterators concurrently. Only the
  *       {@code Collection<Iterator>} overloads honour it. Single-iterator overloads ignore it; processing workers
@@ -182,7 +183,7 @@ import lombok.experimental.Accessors;
  *       a tuning change never moves an exception out of the {@code catch} clause that was matching it</li>
  * </ul>
  *
- * <p><b>Thread Safety and Resource Ownership:</b>
+ * <p><b>Thread Safety and Resource Ownership:</b></p>
  * <ul>
  *   <li><b>No Shared State:</b> The utility methods retain no caller data between invocations and the class has
  *       no mutable static fields</li>
@@ -196,14 +197,14 @@ import lombok.experimental.Accessors;
  *       so a source bound to the calling thread requires {@code readThreads == 0} and {@code processThreads == 0}</li>
  * </ul>
  *
- * <p><b>Common Patterns:</b>
+ * <p><b>Common Patterns:</b></p>
  * <ul>
  *   <li><b>Safe Access:</b> {@code Nullable<T> result = Iterators.elementAt(iterator, index);}</li>
  *   <li><b>Parallel Processing:</b> {@code Iterators.forEach(iterators, IterateOptions.builder().offset(o).count(c).readThreads(r).processThreads(p).queueSize(q).build(), processor);}</li>
  *   <li><b>Functional Pipeline:</b> {@code ObjIterator<R> result = Iterators.map(Iterators.filter(iter, pred), mapper);}</li>
  * </ul>
  *
- * <p><b>Related Utility Classes:</b>
+ * <p><b>Related Utility Classes:</b></p>
  * <ul>
  *   <li><b>{@link com.landawn.abacus.util.Iterables}:</b> Iterable-focused utility operations</li>
  *   <li><b>{@link com.landawn.abacus.util.ObjIterator}:</b> Enhanced iterator implementations</li>
@@ -257,7 +258,7 @@ import lombok.experimental.Accessors;
  * {@link java.util.Iterator}s; it also hosts a small set of Guava-style <i>eager</i> iterator utilities
  * ({@code elementAt}, {@code frequency}, {@code count}, {@code indexOf}, {@code equalsInOrder}, {@code advance})
  * and the (eager) parallel {@code forEach} family. For other eager results or a chainable pipeline, pick a sibling instead.</p>
- * <table border="1">
+ * <table>
  *   <caption>When to use Iterators versus Iterables, N, and Stream</caption>
  *   <tr>
  *     <th>API</th>
@@ -451,6 +452,10 @@ public final class Iterators {
             return 0;
         }
 
+        if (iterator instanceof ImmutableIterator<?> immIter) {
+            return immIter.count();
+        }
+
         long res = 0;
 
         while (iterator.hasNext()) {
@@ -588,11 +593,11 @@ public final class Iterators {
      * of {@code iterator2}.
      *
      * <p>Note that this will modify the supplied iterators, since they will have been advanced some
-     * number of elements forward.
+     * number of elements forward.</p>
      *
      * <p><b>Comparison:</b> corresponding elements are compared with
      * {@link java.util.Objects#equals(Object, Object)}, so array elements are compared by <i>identity</i>, not by
-     * content: two iterators each yielding an equal-but-distinct {@code int[]} are <b>not</b> equal in order.
+     * content: two iterators each yielding an equal-but-distinct {@code int[]} are <b>not</b> equal in order.</p>
      *
      * <p>Note: It's copied from Google Guava under Apache License 2.0 and may be modified.</p>
      *
@@ -619,15 +624,10 @@ public final class Iterators {
             return true;
         }
 
-        final boolean isIterator1Empty = N.isEmpty(iterator1);
-        final boolean isIterator2Empty = N.isEmpty(iterator2);
-
-        if (isIterator1Empty && isIterator2Empty) {
-            return true;
-        }
-
-        if (isIterator1Empty || isIterator2Empty) {
-            return false;
+        if (iterator1 == null) {
+            return N.isEmpty(iterator2);
+        } else if (iterator2 == null) {
+            return !iterator1.hasNext();
         }
 
         while (iterator1.hasNext()) {
@@ -694,8 +694,14 @@ public final class Iterators {
             return ObjIterator.empty();
         }
 
-        return new ObjIterator<>() {
-            private long cnt = n;
+        final class RepeatIterator extends ObjIterator<T> {
+            private T val;
+            private long cnt;
+
+            RepeatIterator(final T val, final long cnt) {
+                this.val = val;
+                this.cnt = cnt;
+            }
 
             @Override
             public boolean hasNext() {
@@ -712,10 +718,25 @@ public final class Iterators {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                cnt--;
-                return e;
+                final T result = val;
+
+                if (--cnt == 0) {
+                    val = null;
+                }
+
+                return result;
             }
-        };
+
+            @Override
+            public long count() {
+                final long ret = cnt;
+                cnt = 0;
+                val = null;
+                return ret;
+            }
+        }
+
+        return new RepeatIterator(e, n);
     }
 
     /**
@@ -783,9 +804,13 @@ public final class Iterators {
                     cnt = n;
                 }
 
-                cnt--;
+                final T result = next;
 
-                return next;
+                if (--cnt == 0) {
+                    next = null;
+                }
+
+                return result;
             }
         };
     }
@@ -831,28 +856,42 @@ public final class Iterators {
      */
     public static <T> ObjIterator<T> repeatElementsToSize(final Collection<? extends T> c, final long size) throws IllegalArgumentException {
         N.checkArgNotNegative(size, cs.size);
-        N.checkArgument(size == 0 || N.notEmpty(c), "Collection cannot be empty or null when size > 0");
 
         if (size == 0) {
             return ObjIterator.empty();
         }
 
-        return new ObjIterator<>() {
-            private final long n = size / c.size();
-            private long mod = size % c.size();
+        // Snapshot c.size() once so concurrent shrinking cannot divide by zero or compute inconsistent n and mod.
+        final int cSize = c == null ? 0 : c.size();
+        N.checkArgument(cSize > 0, "Collection cannot be empty or null when size > 0");
 
+        final long baseRepeats = size / cSize;
+        final long extraRepeats = size % cSize;
+
+        final class RepeatElementsToSizeIterator extends ObjIterator<T> {
+            private final long n;
+            private long mod;
+            private Collection<? extends T> source;
             private Iterator<? extends T> iter = null;
             private boolean started = false;
             private T next = null;
-            private long cnt = mod-- > 0 ? n + 1 : n;
+            private long cnt;
 
-            // The per-element repeat counts above are fixed from c.size() when this iterator is constructed, but
+            // The per-element repeat counts are fixed from c.size() when this iterator is constructed, but
             // c.iterator() is only taken on the first hasNext()/next(). A source that GREW in between therefore
             // offers more elements than those counts were divided among, and nothing else here bounds the total -
             // the requested size is the one guarantee this method makes, so it is tracked explicitly. A source that
             // SHRANK (or was emptied) simply runs out: hasNext() consults the source iterator before every pull of a
             // new element, so it reports false and next() never has to throw on an element hasNext() promised.
-            private long remaining = size;
+            private long remaining;
+
+            RepeatElementsToSizeIterator(final Collection<? extends T> source, final long n, final long mod, final long size) {
+                this.source = source;
+                this.n = n;
+                this.mod = mod;
+                this.cnt = this.mod-- > 0 ? n + 1 : n;
+                this.remaining = size;
+            }
 
             @Override
             public boolean hasNext() {
@@ -864,7 +903,8 @@ public final class Iterators {
                     // The first element has not been pulled yet: the repeat count (cnt) says one is due, but only
                     // the source can say whether it still has one - it may have been emptied since construction.
                     if (iter == null) {
-                        iter = c.iterator();
+                        iter = source.iterator();
+                        source = null;
                     }
 
                     return iter.hasNext();
@@ -886,19 +926,30 @@ public final class Iterators {
                 }
 
                 if (!started) {
-                    started = true;
                     next = iter.next();
+                    started = true;
                 } else if (cnt <= 0) {
                     next = iter.next();
                     cnt = mod-- > 0 ? n + 1 : n;
                 }
 
+                final T result = next;
                 cnt--;
                 remaining--;
 
-                return next;
+                if (cnt <= 0 || remaining <= 0) {
+                    next = null;
+                }
+
+                if (remaining <= 0) {
+                    iter = null;
+                }
+
+                return result;
             }
-        };
+        }
+
+        return new RepeatElementsToSizeIterator(c, baseRepeats, extraRepeats, size);
     }
 
     /**
@@ -1009,13 +1060,19 @@ public final class Iterators {
                 return ObjIterator.empty();
             }
 
-            return new ObjIterator<>() {
-                private Iterator<? extends T> iter = firstRound;
+            final class CollectionCycleIterator extends ObjIterator<T> {
+                private Collection<? extends T> source;
+                private Iterator<? extends T> iter;
 
                 // Once hasNext() has reported false the iteration is over for good, as in cycle(Iterable, long).
                 // Without this latch a refilled source brought an ended iterator back to life, and every hasNext()
-                // on an empty source allocated a fresh c.iterator().
+                // on an empty source allocated a fresh source.iterator().
                 private boolean done = false;
+
+                CollectionCycleIterator(final Collection<? extends T> source, final Iterator<? extends T> firstRound) {
+                    this.source = source;
+                    this.iter = firstRound;
+                }
 
                 @Override
                 public boolean hasNext() {
@@ -1027,13 +1084,15 @@ public final class Iterators {
                         return true;
                     }
 
-                    iter = c.iterator();
+                    iter = source.iterator();
 
                     // A fresh iterator with no elements means the source has been emptied since this iterator was
                     // created. Report that honestly instead of promising an element next() could not supply: a
                     // constant true here made while (it.hasNext()) it.next() throw NoSuchElementException.
                     if (!iter.hasNext()) {
                         done = true;
+                        iter = null;
+                        source = null;
                         return false;
                     }
 
@@ -1052,7 +1111,9 @@ public final class Iterators {
 
                     return iter.next();
                 }
-            };
+            }
+
+            return new CollectionCycleIterator(c, firstRound);
         }
 
         final Iterator<? extends T> iter = iterable.iterator();
@@ -1061,28 +1122,46 @@ public final class Iterators {
             return ObjIterator.empty();
         }
 
-        return new ObjIterator<>() {
+        final class SnapshotCycleIterator extends ObjIterator<T> {
             // The first round is buffered here and later rounds index it directly: copying it into an array at the
             // round boundary would briefly double the snapshot's memory for no benefit.
             private final List<T> list = new ArrayList<>();
+            private Iterator<? extends T> source;
             private int len = -1; // -1 while the first round is still being read from the source
             private int cursor = 0;
 
-            @Override
-            public boolean hasNext() {
-                return true;
+            SnapshotCycleIterator(final Iterator<? extends T> source) {
+                this.source = source;
             }
 
             @Override
-            public T next() {
+            public boolean hasNext() {
                 if (len < 0) {
-                    if (iter.hasNext()) {
-                        final T e = iter.next();
-                        list.add(e);
-                        return e;
+                    if (source.hasNext()) {
+                        return true;
                     }
 
+                    source = null;
                     len = list.size();
+                }
+
+                return len > 0;
+            }
+
+            /**
+             * {@inheritDoc}
+             * @throws NoSuchElementException if the source was drained before producing any element.
+             */
+            @Override
+            public T next() throws NoSuchElementException {
+                if (!hasNext()) {
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                if (len < 0) {
+                    final T e = source.next();
+                    list.add(e);
+                    return e;
                 }
 
                 if (cursor >= len) {
@@ -1091,7 +1170,9 @@ public final class Iterators {
 
                 return list.get(cursor++);
             }
-        };
+        }
+
+        return new SnapshotCycleIterator(iter);
     }
 
     /**
@@ -1151,14 +1232,23 @@ public final class Iterators {
                 return ObjIterator.of(c.iterator());
             }
 
-            return new ObjIterator<>() {
-                private Iterator<? extends T> iter = c.iterator();
+            final class CollectionRoundsCycleIterator extends ObjIterator<T> {
+                private Collection<? extends T> source;
+                private Iterator<? extends T> iter;
+                private final long maxRounds;
                 private long round = 1;
 
                 // hasNext() has to stay a pure query. Without this latch, every call made while the source is
                 // momentarily empty would consume one of the requested rounds, so the number of elements this
                 // iterator yields would depend on how often hasNext() was called.
                 private boolean done = false;
+                private boolean roundNonEmpty = false;
+
+                CollectionRoundsCycleIterator(final Collection<? extends T> source, final long maxRounds) {
+                    this.source = source;
+                    this.iter = source.iterator();
+                    this.maxRounds = maxRounds;
+                }
 
                 @Override
                 public boolean hasNext() {
@@ -1167,25 +1257,33 @@ public final class Iterators {
                     }
 
                     if (iter.hasNext()) {
+                        roundNonEmpty = true;
                         return true;
                     }
 
-                    if (round >= rounds) {
+                    if (!roundNonEmpty || round >= maxRounds) {
                         done = true;
+                        iter = null;
+                        source = null;
                         return false;
                     }
 
+                    final Iterator<? extends T> nextIter = source.iterator();
                     round++;
-                    iter = c.iterator();
+                    iter = nextIter;
+                    roundNonEmpty = false;
 
                     if (!iter.hasNext()) {
                         // A fresh iterator with no elements means the source has been emptied since this
                         // iterator was created. No later round can produce anything either, so end the
                         // iteration here, as documented, rather than spinning through the remaining rounds.
                         done = true;
+                        iter = null;
+                        source = null;
                         return false;
                     }
 
+                    roundNonEmpty = true;
                     return true;
                 }
 
@@ -1201,7 +1299,9 @@ public final class Iterators {
 
                     return iter.next();
                 }
-            };
+            }
+
+            return new CollectionRoundsCycleIterator(c, rounds);
         }
 
         final Iterator<? extends T> iter = iterable.iterator();
@@ -1212,18 +1312,44 @@ public final class Iterators {
             return ObjIterator.of(iter);
         }
 
-        return new ObjIterator<>() {
+        final class SnapshotRoundsIterator extends ObjIterator<T> {
             // The first round is buffered here and later rounds index it directly: copying it into an array at the
             // round boundary would briefly double the snapshot's memory for no benefit.
-            private final List<T> list = new ArrayList<>();
+            private List<T> list = new ArrayList<>();
+            private final long maxRounds;
+            private Iterator<? extends T> source;
             private boolean snapshotted = false;
             private int len = 0;
             private long m = 1;
             private int cursor = 0;
 
+            SnapshotRoundsIterator(final Iterator<? extends T> source, final long maxRounds) {
+                this.source = source;
+                this.maxRounds = maxRounds;
+            }
+
             @Override
             public boolean hasNext() {
-                return m < rounds || (m == rounds && cursor < len);
+                if (!snapshotted) {
+                    if (source.hasNext()) {
+                        return true;
+                    }
+
+                    source = null;
+                    snapshotted = true;
+                    len = list.size();
+
+                    if (len == 0) {
+                        list = Collections.emptyList();
+                        m = maxRounds;
+                        return false;
+                    }
+
+                    m = 2;
+                    cursor = 0;
+                }
+
+                return m < maxRounds || (m == maxRounds && cursor < len);
             }
 
             /**
@@ -1237,15 +1363,9 @@ public final class Iterators {
                 }
 
                 if (!snapshotted) {
-                    if (iter.hasNext()) {
-                        final T e = iter.next();
-                        list.add(e);
-                        return e;
-                    }
-
-                    m++;
-                    len = list.size();
-                    snapshotted = true;
+                    final T e = source.next();
+                    list.add(e);
+                    return e;
                 }
 
                 if (cursor >= len) {
@@ -1253,9 +1373,17 @@ public final class Iterators {
                     cursor = 0;
                 }
 
-                return list.get(cursor++);
+                final T result = list.get(cursor++);
+
+                if (m == maxRounds && cursor >= len) {
+                    list = Collections.emptyList();
+                }
+
+                return result;
             }
-        };
+        }
+
+        return new SnapshotRoundsIterator(iter, rounds);
     }
 
     /**
@@ -1299,9 +1427,15 @@ public final class Iterators {
             return ObjIterator.empty();
         }
 
-        return new ObjIterator<>() {
+        final class CycleToSizeIterator extends ObjIterator<T> {
+            private Collection<? extends T> source;
             private Iterator<? extends T> iter = null;
-            private long cnt = size;
+            private long cnt;
+
+            CycleToSizeIterator(final Collection<? extends T> source, final long size) {
+                this.source = source;
+                this.cnt = size;
+            }
 
             @Override
             public boolean hasNext() {
@@ -1320,7 +1454,7 @@ public final class Iterators {
                 }
 
                 if (iter == null || !iter.hasNext()) {
-                    iter = c.iterator();
+                    iter = source.iterator();
 
                     if (!iter.hasNext()) {
                         // The source was emptied after this iterator was created - nothing left to cycle.
@@ -1328,11 +1462,18 @@ public final class Iterators {
                     }
                 }
 
-                cnt--;
+                final T result = iter.next();
 
-                return iter.next();
+                if (--cnt == 0) {
+                    iter = null;
+                    source = null;
+                }
+
+                return result;
             }
-        };
+        }
+
+        return new CycleToSizeIterator(c, size);
     }
 
     /**
@@ -1962,24 +2103,24 @@ public final class Iterators {
 
             @Override
             public boolean hasNext() {
-                if (cur == null || !cur.hasNext()) {
-                    nextSource();
-                }
-
-                return cur != null && cur.hasNext();
+                // One poll of the current source per call. Polling it twice made a nested concat cost 2^k leaf calls
+                // for k levels (I5a, review 2026-11-26).
+                return (cur != null && cur.hasNext()) || nextSource();
             }
 
             // Moves on to the next source that has an element, if any. Only reached when the current source is exhausted;
             // keeping it out of hasNext() keeps hasNext() small enough to inline.
-            private void nextSource() {
+            private boolean nextSource() {
                 while (index < sources.length) {
                     cur = sources[index];
                     sources[index++] = null;
 
                     if (cur != null && cur.hasNext()) {
-                        return;
+                        return true;
                     }
                 }
+
+                return false;
             }
 
             /**
@@ -1988,7 +2129,7 @@ public final class Iterators {
              */
             @Override
             public boolean nextBoolean() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
+                if ((cur == null || !cur.hasNext()) && !nextSource()) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
@@ -2032,24 +2173,24 @@ public final class Iterators {
 
             @Override
             public boolean hasNext() {
-                if (cur == null || !cur.hasNext()) {
-                    nextSource();
-                }
-
-                return cur != null && cur.hasNext();
+                // One poll of the current source per call. Polling it twice made a nested concat cost 2^k leaf calls
+                // for k levels (I5a, review 2026-11-26).
+                return (cur != null && cur.hasNext()) || nextSource();
             }
 
             // Moves on to the next source that has an element, if any. Only reached when the current source is exhausted;
             // keeping it out of hasNext() keeps hasNext() small enough to inline.
-            private void nextSource() {
+            private boolean nextSource() {
                 while (index < sources.length) {
                     cur = sources[index];
                     sources[index++] = null;
 
                     if (cur != null && cur.hasNext()) {
-                        return;
+                        return true;
                     }
                 }
+
+                return false;
             }
 
             /**
@@ -2058,7 +2199,7 @@ public final class Iterators {
              */
             @Override
             public char nextChar() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
+                if ((cur == null || !cur.hasNext()) && !nextSource()) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
@@ -2102,24 +2243,24 @@ public final class Iterators {
 
             @Override
             public boolean hasNext() {
-                if (cur == null || !cur.hasNext()) {
-                    nextSource();
-                }
-
-                return cur != null && cur.hasNext();
+                // One poll of the current source per call. Polling it twice made a nested concat cost 2^k leaf calls
+                // for k levels (I5a, review 2026-11-26).
+                return (cur != null && cur.hasNext()) || nextSource();
             }
 
             // Moves on to the next source that has an element, if any. Only reached when the current source is exhausted;
             // keeping it out of hasNext() keeps hasNext() small enough to inline.
-            private void nextSource() {
+            private boolean nextSource() {
                 while (index < sources.length) {
                     cur = sources[index];
                     sources[index++] = null;
 
                     if (cur != null && cur.hasNext()) {
-                        return;
+                        return true;
                     }
                 }
+
+                return false;
             }
 
             /**
@@ -2128,7 +2269,7 @@ public final class Iterators {
              */
             @Override
             public byte nextByte() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
+                if ((cur == null || !cur.hasNext()) && !nextSource()) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
@@ -2172,24 +2313,24 @@ public final class Iterators {
 
             @Override
             public boolean hasNext() {
-                if (cur == null || !cur.hasNext()) {
-                    nextSource();
-                }
-
-                return cur != null && cur.hasNext();
+                // One poll of the current source per call. Polling it twice made a nested concat cost 2^k leaf calls
+                // for k levels (I5a, review 2026-11-26).
+                return (cur != null && cur.hasNext()) || nextSource();
             }
 
             // Moves on to the next source that has an element, if any. Only reached when the current source is exhausted;
             // keeping it out of hasNext() keeps hasNext() small enough to inline.
-            private void nextSource() {
+            private boolean nextSource() {
                 while (index < sources.length) {
                     cur = sources[index];
                     sources[index++] = null;
 
                     if (cur != null && cur.hasNext()) {
-                        return;
+                        return true;
                     }
                 }
+
+                return false;
             }
 
             /**
@@ -2198,7 +2339,7 @@ public final class Iterators {
              */
             @Override
             public short nextShort() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
+                if ((cur == null || !cur.hasNext()) && !nextSource()) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
@@ -2242,24 +2383,24 @@ public final class Iterators {
 
             @Override
             public boolean hasNext() {
-                if (cur == null || !cur.hasNext()) {
-                    nextSource();
-                }
-
-                return cur != null && cur.hasNext();
+                // One poll of the current source per call. Polling it twice made a nested concat cost 2^k leaf calls
+                // for k levels (I5a, review 2026-11-26).
+                return (cur != null && cur.hasNext()) || nextSource();
             }
 
             // Moves on to the next source that has an element, if any. Only reached when the current source is exhausted;
             // keeping it out of hasNext() keeps hasNext() small enough to inline.
-            private void nextSource() {
+            private boolean nextSource() {
                 while (index < sources.length) {
                     cur = sources[index];
                     sources[index++] = null;
 
                     if (cur != null && cur.hasNext()) {
-                        return;
+                        return true;
                     }
                 }
+
+                return false;
             }
 
             /**
@@ -2268,7 +2409,7 @@ public final class Iterators {
              */
             @Override
             public int nextInt() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
+                if ((cur == null || !cur.hasNext()) && !nextSource()) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
@@ -2312,24 +2453,24 @@ public final class Iterators {
 
             @Override
             public boolean hasNext() {
-                if (cur == null || !cur.hasNext()) {
-                    nextSource();
-                }
-
-                return cur != null && cur.hasNext();
+                // One poll of the current source per call. Polling it twice made a nested concat cost 2^k leaf calls
+                // for k levels (I5a, review 2026-11-26).
+                return (cur != null && cur.hasNext()) || nextSource();
             }
 
             // Moves on to the next source that has an element, if any. Only reached when the current source is exhausted;
             // keeping it out of hasNext() keeps hasNext() small enough to inline.
-            private void nextSource() {
+            private boolean nextSource() {
                 while (index < sources.length) {
                     cur = sources[index];
                     sources[index++] = null;
 
                     if (cur != null && cur.hasNext()) {
-                        return;
+                        return true;
                     }
                 }
+
+                return false;
             }
 
             /**
@@ -2338,7 +2479,7 @@ public final class Iterators {
              */
             @Override
             public long nextLong() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
+                if ((cur == null || !cur.hasNext()) && !nextSource()) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
@@ -2382,24 +2523,24 @@ public final class Iterators {
 
             @Override
             public boolean hasNext() {
-                if (cur == null || !cur.hasNext()) {
-                    nextSource();
-                }
-
-                return cur != null && cur.hasNext();
+                // One poll of the current source per call. Polling it twice made a nested concat cost 2^k leaf calls
+                // for k levels (I5a, review 2026-11-26).
+                return (cur != null && cur.hasNext()) || nextSource();
             }
 
             // Moves on to the next source that has an element, if any. Only reached when the current source is exhausted;
             // keeping it out of hasNext() keeps hasNext() small enough to inline.
-            private void nextSource() {
+            private boolean nextSource() {
                 while (index < sources.length) {
                     cur = sources[index];
                     sources[index++] = null;
 
                     if (cur != null && cur.hasNext()) {
-                        return;
+                        return true;
                     }
                 }
+
+                return false;
             }
 
             /**
@@ -2408,7 +2549,7 @@ public final class Iterators {
              */
             @Override
             public float nextFloat() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
+                if ((cur == null || !cur.hasNext()) && !nextSource()) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
@@ -2452,24 +2593,24 @@ public final class Iterators {
 
             @Override
             public boolean hasNext() {
-                if (cur == null || !cur.hasNext()) {
-                    nextSource();
-                }
-
-                return cur != null && cur.hasNext();
+                // One poll of the current source per call. Polling it twice made a nested concat cost 2^k leaf calls
+                // for k levels (I5a, review 2026-11-26).
+                return (cur != null && cur.hasNext()) || nextSource();
             }
 
             // Moves on to the next source that has an element, if any. Only reached when the current source is exhausted;
             // keeping it out of hasNext() keeps hasNext() small enough to inline.
-            private void nextSource() {
+            private boolean nextSource() {
                 while (index < sources.length) {
                     cur = sources[index];
                     sources[index++] = null;
 
                     if (cur != null && cur.hasNext()) {
-                        return;
+                        return true;
                     }
                 }
+
+                return false;
             }
 
             /**
@@ -2478,7 +2619,7 @@ public final class Iterators {
              */
             @Override
             public double nextDouble() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
+                if ((cur == null || !cur.hasNext()) && !nextSource()) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
@@ -2719,11 +2860,22 @@ public final class Iterators {
 
             @Override
             public boolean hasNext() {
-                while ((cur == null || !cur.hasNext()) && iter.hasNext()) {
+                // One poll of the current source per call. Polling it twice made a nested concat cost 2^k leaf calls
+                // for k levels (I5a, review 2026-11-26).
+                return (cur != null && cur.hasNext()) || nextSource();
+            }
+
+            // Moves on to the next source that has an element and reports whether one was found.
+            private boolean nextSource() {
+                while (iter.hasNext()) {
                     cur = iter.next();
+
+                    if (cur != null && cur.hasNext()) {
+                        return true;
+                    }
                 }
 
-                return cur != null && cur.hasNext();
+                return false;
             }
 
             /**
@@ -2732,7 +2884,7 @@ public final class Iterators {
              */
             @Override
             public T next() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
+                if ((cur == null || !cur.hasNext()) && !nextSource()) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
@@ -2786,11 +2938,22 @@ public final class Iterators {
 
             @Override
             public boolean hasNext() {
-                while ((cur == null || !cur.hasNext()) && iter.hasNext()) {
+                // One poll of the current source per call. Polling it twice made a nested concat cost 2^k leaf calls
+                // for k levels (I5a, review 2026-11-26).
+                return (cur != null && cur.hasNext()) || nextSource();
+            }
+
+            // Moves on to the next source that has an element and reports whether one was found.
+            private boolean nextSource() {
+                while (iter.hasNext()) {
                     cur = N.iterate(iter.next());
+
+                    if (cur != null && cur.hasNext()) {
+                        return true;
+                    }
                 }
 
-                return cur != null && cur.hasNext();
+                return false;
             }
 
             /**
@@ -2799,7 +2962,7 @@ public final class Iterators {
              */
             @Override
             public T next() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
+                if ((cur == null || !cur.hasNext()) && !nextSource()) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
@@ -2830,24 +2993,24 @@ public final class Iterators {
 
             @Override
             public boolean hasNext() {
-                if (cur == null || !cur.hasNext()) {
-                    nextSource();
-                }
-
-                return cur != null && cur.hasNext();
+                // One poll of the current source per call. Polling it twice made a nested concat cost 2^k leaf calls
+                // for k levels (I5a, review 2026-11-26).
+                return (cur != null && cur.hasNext()) || nextSource();
             }
 
             // Moves on to the next source that has an element, if any. Only reached when the current source is exhausted;
             // keeping it out of hasNext() keeps hasNext() small enough to inline.
-            private void nextSource() {
+            private boolean nextSource() {
                 while (index < length) {
                     cur = sources[index];
                     sources[index++] = null;
 
                     if (cur != null && cur.hasNext()) {
-                        return;
+                        return true;
                     }
                 }
+
+                return false;
             }
 
             /**
@@ -2856,7 +3019,7 @@ public final class Iterators {
              */
             @Override
             public T next() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
+                if ((cur == null || !cur.hasNext()) && !nextSource()) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
@@ -2887,25 +3050,25 @@ public final class Iterators {
 
             @Override
             public boolean hasNext() {
-                if (cur == null || !cur.hasNext()) {
-                    nextSource();
-                }
-
-                return cur != null && cur.hasNext();
+                // One poll of the current source per call. Polling it twice made a nested concat cost 2^k leaf calls
+                // for k levels (I5a, review 2026-11-26).
+                return (cur != null && cur.hasNext()) || nextSource();
             }
 
             // Moves on to the next source that has an element, if any. Only reached when the current source is exhausted;
             // keeping it out of hasNext() keeps hasNext() small enough to inline.
-            private void nextSource() {
+            private boolean nextSource() {
                 while (index < length) {
                     final Iterable<? extends T> source = sources[index];
                     sources[index++] = null;
                     cur = N.iterate(source);
 
                     if (cur != null && cur.hasNext()) {
-                        return;
+                        return true;
                     }
                 }
+
+                return false;
             }
 
             /**
@@ -2914,7 +3077,7 @@ public final class Iterators {
              */
             @Override
             public T next() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
+                if ((cur == null || !cur.hasNext()) && !nextSource()) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
@@ -2959,24 +3122,24 @@ public final class Iterators {
 
             @Override
             public boolean hasNext() {
-                if (cur == null || !cur.hasNext()) {
-                    nextSource();
-                }
-
-                return cur != null && cur.hasNext();
+                // One poll of the current source per call. Polling it twice made a nested concat cost 2^k leaf calls
+                // for k levels (I5a, review 2026-11-26).
+                return (cur != null && cur.hasNext()) || nextSource();
             }
 
             // Moves on to the next source that has an element, if any. Only reached when the current source is exhausted;
             // keeping it out of hasNext() keeps hasNext() small enough to inline.
-            private void nextSource() {
+            private boolean nextSource() {
                 while (index < sources.length) {
                     cur = sources[index];
                     sources[index++] = null;
 
                     if (cur != null && cur.hasNext()) {
-                        return;
+                        return true;
                     }
                 }
+
+                return false;
             }
 
             /**
@@ -2985,7 +3148,7 @@ public final class Iterators {
              */
             @Override
             public Pair<A, B> next() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
+                if ((cur == null || !cur.hasNext()) && !nextSource()) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
@@ -3003,7 +3166,7 @@ public final class Iterators {
                     throws IllegalArgumentException, NoSuchElementException, E {
                 N.checkArgNotNull(action, cs.action);
 
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
+                if ((cur == null || !cur.hasNext()) && !nextSource()) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
@@ -3019,10 +3182,8 @@ public final class Iterators {
             public void forEachRemaining(final BiConsumer<? super A, ? super B> action) throws IllegalArgumentException {
                 N.checkArgNotNull(action, cs.action);
 
-                final Throwables.BiConsumer<? super A, ? super B, RuntimeException> actionE = Fnn.from(action);
-
                 while (hasNext()) {
-                    cur.foreachRemaining(actionE);
+                    cur.forEachRemaining(action);
                 }
             }
 
@@ -3050,22 +3211,30 @@ public final class Iterators {
             public <R> ObjIterator<R> map(final BiFunction<? super A, ? super B, ? extends R> mapper) throws IllegalArgumentException {
                 N.checkArgNotNull(mapper, cs.mapper);
 
+                final BiIterator<A, B> outer = this;
+
                 return new ObjIterator<>() {
+                    private BiIterator<A, B> mappedSource = null;
                     private ObjIterator<R> mappedIter = null;
 
                     @Override
                     public boolean hasNext() {
-                        if (mappedIter == null || !mappedIter.hasNext()) {
-                            if (cur == null || !cur.hasNext()) {
-                                nextSource();
-                            }
-
-                            if (cur != null) {
-                                mappedIter = cur.map(mapper);
-                            }
+                        if (mappedIter != null && mappedSource == cur && mappedIter.hasNext()) {
+                            return true;
                         }
 
-                        return mappedIter != null && mappedIter.hasNext();
+                        if (!outer.hasNext()) {
+                            mappedSource = null;
+                            mappedIter = null;
+                            return false;
+                        }
+
+                        if (mappedSource != cur || mappedIter == null) {
+                            mappedSource = cur;
+                            mappedIter = cur.map(mapper);
+                        }
+
+                        return mappedIter.hasNext();
                     }
 
                     /**
@@ -3122,24 +3291,24 @@ public final class Iterators {
 
             @Override
             public boolean hasNext() {
-                if (cur == null || !cur.hasNext()) {
-                    nextSource();
-                }
-
-                return cur != null && cur.hasNext();
+                // One poll of the current source per call. Polling it twice made a nested concat cost 2^k leaf calls
+                // for k levels (I5a, review 2026-11-26).
+                return (cur != null && cur.hasNext()) || nextSource();
             }
 
             // Moves on to the next source that has an element, if any. Only reached when the current source is exhausted;
             // keeping it out of hasNext() keeps hasNext() small enough to inline.
-            private void nextSource() {
+            private boolean nextSource() {
                 while (index < sources.length) {
                     cur = sources[index];
                     sources[index++] = null;
 
                     if (cur != null && cur.hasNext()) {
-                        return;
+                        return true;
                     }
                 }
+
+                return false;
             }
 
             /**
@@ -3148,7 +3317,7 @@ public final class Iterators {
              */
             @Override
             public Triple<A, B, C> next() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
+                if ((cur == null || !cur.hasNext()) && !nextSource()) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
@@ -3166,7 +3335,7 @@ public final class Iterators {
                     throws IllegalArgumentException, NoSuchElementException, E {
                 N.checkArgNotNull(action, cs.action);
 
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
+                if ((cur == null || !cur.hasNext()) && !nextSource()) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
@@ -3183,7 +3352,7 @@ public final class Iterators {
                 N.checkArgNotNull(action, cs.action);
 
                 while (hasNext()) {
-                    cur.foreachRemaining(action);
+                    cur.forEachRemaining(action);
                 }
             }
 
@@ -3212,22 +3381,30 @@ public final class Iterators {
             public <R> ObjIterator<R> map(final TriFunction<? super A, ? super B, ? super C, ? extends R> mapper) throws IllegalArgumentException {
                 N.checkArgNotNull(mapper, cs.mapper);
 
+                final TriIterator<A, B, C> outer = this;
+
                 return new ObjIterator<>() {
+                    private TriIterator<A, B, C> mappedSource = null;
                     private ObjIterator<R> mappedIter = null;
 
                     @Override
                     public boolean hasNext() {
-                        if (mappedIter == null || !mappedIter.hasNext()) {
-                            if (cur == null || !cur.hasNext()) {
-                                nextSource();
-                            }
-
-                            if (cur != null) {
-                                mappedIter = cur.map(mapper);
-                            }
+                        if (mappedIter != null && mappedSource == cur && mappedIter.hasNext()) {
+                            return true;
                         }
 
-                        return mappedIter != null && mappedIter.hasNext();
+                        if (!outer.hasNext()) {
+                            mappedSource = null;
+                            mappedIter = null;
+                            return false;
+                        }
+
+                        if (mappedSource != cur || mappedIter == null) {
+                            mappedSource = cur;
+                            mappedIter = cur.map(mapper);
+                        }
+
+                        return mappedIter.hasNext();
                     }
 
                     /**
@@ -3260,12 +3437,13 @@ public final class Iterators {
      * }</pre>
      *
      * @param <T> the type of elements in the iterators.
-     * @param a the first iterator to be merged, or {@code null} which is treated as an empty iterator.
-     * @param b the second iterator to be merged, or {@code null} which is treated as an empty iterator.
+     * @param a the first iterator to be merged, or {@code null} which is treated as an empty iterator; must not be the same non-{@code null} {@code Iterator} instance as {@code b}.
+     * @param b the second iterator to be merged, or {@code null} which is treated as an empty iterator; must not be the same non-{@code null} {@code Iterator} instance as {@code a}.
      * @param nextSelector a {@code BiFunction} that determines the order of elements in the resulting iterator.
      *                     The element from {@code a} (the first parameter) is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the element from {@code b} (the second parameter) is selected.
      * @return an {@code ObjIterator} that will iterate over the elements of the provided iterators in the order determined by {@code nextSelector}.
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see #merge(Collection, BiFunction)
      * @see #mergeSorted(Iterator, Iterator, Comparator)
      * @see N#merge(Iterable, Iterable, BiFunction)
@@ -3334,7 +3512,7 @@ public final class Iterators {
 
             // selectPending, takeA and takeB stay small enough for the JIT to inline them at every call site.
             private T selectPending() {
-                if (nextSelector.apply(nextA, nextB) == MergeResult.TAKE_FIRST) {
+                if (N.requireNonNull(nextSelector.apply(nextA, nextB), "nextSelector returned null") == MergeResult.TAKE_FIRST) {
                     return takeA();
                 }
 
@@ -3400,6 +3578,7 @@ public final class Iterators {
      *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the second parameter is selected.
      * @return an {@code ObjIterator} that will iterate over the elements of the provided iterators in the order determined by {@code nextSelector}, or an empty iterator if {@code c} is {@code null} or empty.
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see N#merge(Collection, BiFunction)
      */
     public static <T> ObjIterator<T> merge(final Collection<? extends Iterator<? extends T>> c,
@@ -3464,10 +3643,15 @@ public final class Iterators {
      * each conceptual merge node in parallel arrays: node {@code j} merges the result of nodes {@code 0..j-1}
      * (or {@code sources[0]} when {@code j == 0}) with {@code sources[j + 1]}.</p>
      *
-     * <p>Each element is produced in two passes. Which nodes have to pull a value from their left side is decided
-     * by node state alone - {@code !hasNextA[j] && leftHasNext[j]} - so the first pass can walk <i>down</i> from
-     * the outermost node to the lowest node that must pull, consuming nothing; the second pass then walks back
-     * <i>up</i>, handing each node the value the node below it produced. Both passes are plain loops.</p>
+     * <p>Each element is produced in two passes, both plain loops. The first pass walks <i>down</i> from the
+     * outermost node, consuming nothing, to the highest node {@code j} that already buffers a left head
+     * ({@code hasNextA[j]}): that node does not pull from its left side, and every node above it, holding no left
+     * head, takes the element the node below it produces. If no node buffers a left head, the second pass starts at
+     * node 0, which pulls its left element from {@code sources[0]}, while that leaf still has elements; once the leaf
+     * is exhausted it starts, with no left side, at the lowest node that still has a buffered right head or a
+     * non-empty right source, and {@code next()} throws {@link NoSuchElementException} if there is none. The second
+     * pass then walks back <i>up</i> from that starting node to the outermost node, handing each node the value the node
+     * below it produced; the outermost node's value is the result.</p>
      *
      * @param <T> the type of elements in the iterators.
      * @param sources the non-{@code null}, pairwise distinct iterators to fold, in order; at least three.
@@ -3477,6 +3661,7 @@ public final class Iterators {
      *         input the two disagree on is the same {@code Iterator} instance listed more than once, where the
      *         nested form tended to throw {@link NoSuchElementException}; both results are unspecified, and
      *         {@link #merge(Collection, BiFunction)} documents the requirement.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      */
     private static <T> ObjIterator<T> mergeLeftFold(final Iterator<? extends T>[] sources, final BiFunction<? super T, ? super T, MergeResult> nextSelector) {
         final int nodeCount = sources.length - 1;
@@ -3488,19 +3673,9 @@ public final class Iterators {
             private final boolean[] hasNextA = new boolean[nodeCount];
             private final boolean[] hasNextB = new boolean[nodeCount];
 
-            /** Scratch, refreshed by {@code refresh()}: does node {@code j}'s left side have a next element? */
-            private final boolean[] leftHasNext = new boolean[nodeCount];
-
-            /** Scratch, refreshed by {@code refresh()}: does node {@code j} itself have a next element? */
-            private final boolean[] nodeHasNext = new boolean[nodeCount];
-
             @Override
             public boolean hasNext() {
-                // Short-circuiting equivalent of refresh()'s nodeHasNext[top]. Expanding
-                //   nodeHasNext[j] = hasNextA[j] || hasNextB[j] || nodeHasNext[j - 1] || sources[j + 1].hasNext()
-                // down to node 0 leaves a plain OR over every node, so the first true answer wins and the nodes
-                // below it are never examined - the same early exit the nested merge iterators had. next() still
-                // needs the full bottom-up pass, because it reads leftHasNext[] for the descent.
+                // Short-circuiting check from top down: any buffered head or non-empty source means a next element exists.
                 for (int j = top; j >= 0; j--) {
                     if (hasNextA[j] || hasNextB[j] || sources[j + 1].hasNext()) {
                         return true;
@@ -3516,45 +3691,42 @@ public final class Iterators {
              */
             @Override
             public T next() throws NoSuchElementException {
-                refresh();
-
-                if (!nodeHasNext[top]) {
-                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
+                // Scan downward for the highest node that already buffers nextA[j]: its left side is not touched,
+                // avoiding both O(K) refresh scans and premature sources[0].hasNext() calls.
                 int j = top;
 
-                while (j > 0 && needsValueFromLeft(j)) {
+                while (j >= 0 && !hasNextA[j]) {
                     j--;
+                }
+
+                final boolean startLeftHasNext;
+
+                if (j >= 0) {
+                    startLeftHasNext = false;
+                } else if (sources[0].hasNext()) {
+                    j = 0;
+                    startLeftHasNext = true;
+                } else {
+                    j = 0;
+
+                    while (j <= top && !hasNextB[j] && !sources[j + 1].hasNext()) {
+                        j++;
+                    }
+
+                    if (j > top) {
+                        throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                    }
+
+                    startLeftHasNext = false;
                 }
 
                 T value = null;
 
                 for (int k = j; k <= top; k++) {
-                    value = produce(k, value, k > j);
+                    value = produce(k, value, k > j, k == j ? startLeftHasNext : true);
                 }
 
                 return value;
-            }
-
-            /**
-             * Recomputes both scratch arrays bottom-up. A node's left side is the node below it, so one upward
-             * pass answers every "does this node have a next element?" question without recursing.
-             */
-            private void refresh() {
-                for (int j = 0; j < nodeCount; j++) {
-                    leftHasNext[j] = j == 0 ? sources[0].hasNext() : nodeHasNext[j - 1];
-                    nodeHasNext[j] = hasNextA[j] || hasNextB[j] || leftHasNext[j] || sources[j + 1].hasNext();
-                }
-            }
-
-            /**
-             * Mirrors the branch structure of {@code merge(A, B).next()}: the buffered-left branch answers from
-             * {@code nextA} without touching the left side, and every other branch pulls from the left exactly
-             * when the left side has an element.
-             */
-            private boolean needsValueFromLeft(final int k) {
-                return !hasNextA[k] && leftHasNext[k];
             }
 
             /**
@@ -3586,12 +3758,12 @@ public final class Iterators {
              * @throws NoSuchElementException if no next element is available from the source iteration.
              */
             @SuppressWarnings("unchecked")
-            private T produce(final int k, final T leftValue, final boolean leftValueSupplied) throws NoSuchElementException {
+            private T produce(final int k, final T leftValue, final boolean leftValueSupplied, final boolean hasLeft) throws NoSuchElementException {
                 final Iterator<? extends T> iterB = sources[k + 1];
 
                 // As in merge(A, B): an element is marked pending at node k as soon as it is pulled from iterB or handed
                 // up by the node below, so a source or selector that throws leaves it pending and the next call compares
-                // the same pair again. needsValueFromLeft() sees hasNextA[k] and does not pull another one.
+                // the same pair again. next() stops at the highest hasNextA[k] and does not pull another one.
                 if (hasNextA[k]) {
                     final T a = (T) nextA[k];
 
@@ -3606,7 +3778,7 @@ public final class Iterators {
                     releaseA(k);
                     return a;
                 } else if (hasNextB[k]) {
-                    if (leftHasNext[k]) {
+                    if (hasLeft) {
                         final T a = leftElement(k, leftValue, leftValueSupplied);
                         pendA(k, a);
                         return select(k, a, (T) nextB[k]);
@@ -3615,7 +3787,7 @@ public final class Iterators {
                     final T b = (T) nextB[k];
                     releaseB(k);
                     return b;
-                } else if (leftHasNext[k]) {
+                } else if (hasLeft) {
                     final T a;
 
                     if (leftValueSupplied) {
@@ -3638,11 +3810,9 @@ public final class Iterators {
                     final T b = iterB.next();
                     pendB(k, b);
                     return select(k, a, b);
-                } else if (iterB.hasNext()) {
+                } else {
                     return iterB.next();
                 }
-
-                throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
             }
 
             /**
@@ -3650,7 +3820,7 @@ public final class Iterators {
              * the chosen one; if the selector throws, both stay pending.
              */
             private T select(final int k, final T a, final T b) {
-                if (nextSelector.apply(a, b) == MergeResult.TAKE_FIRST) {
+                if (N.requireNonNull(nextSelector.apply(a, b), "nextSelector returned null") == MergeResult.TAKE_FIRST) {
                     releaseA(k);
                     return a;
                 }
@@ -3700,6 +3870,7 @@ public final class Iterators {
      *                     The element from {@code a} (the first parameter) is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the element from {@code b} (the second parameter) is selected.
      * @return an {@code ObjIterator} that will iterate over the elements of the provided {@code Iterable} objects in the order determined by {@code nextSelector}.
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see #merge(Iterator, Iterator, BiFunction)
      * @see #mergeIterables(Collection, BiFunction)
      */
@@ -3741,6 +3912,7 @@ public final class Iterators {
      *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the second parameter is selected.
      * @return an {@code ObjIterator} that will iterate over the elements of the provided {@code Iterable} objects in the order determined by {@code nextSelector}, or an empty iterator if {@code iterables} is {@code null} or empty.
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see #merge(Collection, BiFunction)
      */
     public static <T> ObjIterator<T> mergeIterables(final Collection<? extends Iterable<? extends T>> iterables,
@@ -3920,6 +4092,9 @@ public final class Iterators {
      * Zips two iterators into a single {@code ObjIterator}, which will iterate over the elements of each iterator in matching positions on the calling thread.
      * The resulting elements are determined by the provided {@code BiFunction}.
      *
+     * <p>Once an input iterator's {@code hasNext()} returns {@code false}, that input is treated as exhausted and is not
+     * queried again, as in {@code BiIterator.zip} and {@code TriIterator.zip}.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Iterator<String> a = Arrays.asList("a", "b").iterator();
@@ -3946,13 +4121,25 @@ public final class Iterators {
             final BiFunction<? super A, ? super B, ? extends R> zipFunction) throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
+        if (a == null || b == null) {
+            return ObjIterator.empty();
+        }
+
         return new ObjIterator<>() {
-            private final Iterator<? extends A> iterA = a == null ? ObjIterator.<A> empty() : a;
-            private final Iterator<? extends B> iterB = b == null ? ObjIterator.<B> empty() : b;
+            private boolean hasNextFlag = false;
+            private boolean exhausted = false;
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() && iterB.hasNext();
+                if (!hasNextFlag && !exhausted) {
+                    if (a.hasNext() && b.hasNext()) {
+                        hasNextFlag = true;
+                    } else {
+                        exhausted = true;
+                    }
+                }
+
+                return hasNextFlag;
             }
 
             /**
@@ -3961,11 +4148,13 @@ public final class Iterators {
              */
             @Override
             public R next() throws NoSuchElementException {
-                if (!hasNext()) {
+                if (!(hasNextFlag || hasNext())) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return zipFunction.apply(iterA.next(), iterB.next());
+                hasNextFlag = false;
+
+                return zipFunction.apply(a.next(), b.next());
             }
         };
     }
@@ -3998,15 +4187,19 @@ public final class Iterators {
             final BiFunction<? super A, ? super B, ? extends R> zipFunction) throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        final Iterator<? extends A> iterA = N.iterate(a);
-        final Iterator<? extends B> iterB = N.iterate(b);
+        if (a == null || b == null) {
+            return ObjIterator.empty();
+        }
 
-        return zip(iterA, iterB, zipFunction);
+        return zip(a.iterator(), b.iterator(), zipFunction);
     }
 
     /**
      * Zips three iterators into a single {@code ObjIterator}, which will iterate over the elements of each iterator in matching positions on the calling thread.
      * The resulting elements are determined by the provided {@code TriFunction}.
+     *
+     * <p>Once an input iterator's {@code hasNext()} returns {@code false}, that input is treated as exhausted and is not
+     * queried again, as in {@code BiIterator.zip} and {@code TriIterator.zip}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4035,14 +4228,25 @@ public final class Iterators {
             final TriFunction<? super A, ? super B, ? super C, ? extends R> zipFunction) throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
+        if (a == null || b == null || c == null) {
+            return ObjIterator.empty();
+        }
+
         return new ObjIterator<>() {
-            private final Iterator<? extends A> iterA = a == null ? ObjIterator.<A> empty() : a;
-            private final Iterator<? extends B> iterB = b == null ? ObjIterator.<B> empty() : b;
-            private final Iterator<? extends C> iterC = c == null ? ObjIterator.<C> empty() : c;
+            private boolean hasNextFlag = false;
+            private boolean exhausted = false;
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() && iterB.hasNext() && iterC.hasNext();
+                if (!hasNextFlag && !exhausted) {
+                    if (a.hasNext() && b.hasNext() && c.hasNext()) {
+                        hasNextFlag = true;
+                    } else {
+                        exhausted = true;
+                    }
+                }
+
+                return hasNextFlag;
             }
 
             /**
@@ -4051,11 +4255,13 @@ public final class Iterators {
              */
             @Override
             public R next() throws NoSuchElementException {
-                if (!hasNext()) {
+                if (!(hasNextFlag || hasNext())) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return zipFunction.apply(iterA.next(), iterB.next(), iterC.next());
+                hasNextFlag = false;
+
+                return zipFunction.apply(a.next(), b.next(), c.next());
             }
         };
     }
@@ -4091,11 +4297,11 @@ public final class Iterators {
             final TriFunction<? super A, ? super B, ? super C, ? extends R> zipFunction) throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        final Iterator<? extends A> iterA = N.iterate(a);
-        final Iterator<? extends B> iterB = N.iterate(b);
-        final Iterator<? extends C> iterC = N.iterate(c);
+        if (a == null || b == null || c == null) {
+            return ObjIterator.empty();
+        }
 
-        return zip(iterA, iterB, iterC, zipFunction);
+        return zip(a.iterator(), b.iterator(), c.iterator(), zipFunction);
     }
 
     /**
@@ -4103,6 +4309,12 @@ public final class Iterators {
      * This method can be used to combine two Iterators into one, which will iterate over the elements of each Iterator in matching positions on the calling thread.
      * When one iterator is exhausted, the provided default values are used.
      * The resulting elements are determined by the provided BiFunction {@code zipFunction}.
+     *
+     * <p>Once an input iterator's {@code hasNext()} returns {@code false}, that input is treated as exhausted and is not
+     * queried again, as in {@code BiIterator.zip} and {@code TriIterator.zip}.</p>
+     *
+     * <p>Inputs are read from left to right. If an input throws, the exception is propagated. Earlier inputs may
+     * already have advanced, so subsequent reads may pair elements from different positions.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4129,13 +4341,67 @@ public final class Iterators {
             final BiFunction<? super A, ? super B, ? extends R> zipFunction) throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
+        if (a == null && b == null) {
+            return ObjIterator.empty();
+        }
+
+        final Iterator<? extends A> iterA = a == null ? ObjIterator.empty() : a;
+        final Iterator<? extends B> iterB = b == null ? ObjIterator.empty() : b;
+
         return new ObjIterator<>() {
-            private final Iterator<? extends A> iterA = a == null ? ObjIterator.<A> empty() : a;
-            private final Iterator<? extends B> iterB = b == null ? ObjIterator.<B> empty() : b;
+            private boolean hasNextA = false;
+            // Latch each source independently once it runs dry so the shorter iterator is never
+            // re-probed on subsequent elements of the longer iterator, and each source's hasNext()
+            // is called at most once per step.
+            private boolean exhaustedA = a == null;
+            private boolean hasNextB = false;
+            private boolean exhaustedB = b == null;
+
+            private boolean probeA() {
+                if (!hasNextA && !exhaustedA) {
+                    if (iterA.hasNext()) {
+                        hasNextA = true;
+                    } else {
+                        exhaustedA = true;
+                    }
+                }
+
+                return hasNextA;
+            }
+
+            private boolean probeB() {
+                if (!hasNextB && !exhaustedB) {
+                    if (iterB.hasNext()) {
+                        hasNextB = true;
+                    } else {
+                        exhaustedB = true;
+                    }
+                }
+
+                return hasNextB;
+            }
+
+            private A nextA() {
+                if (probeA()) {
+                    hasNextA = false;
+                    return iterA.next();
+                }
+
+                return valueForNoneA;
+            }
+
+            private B nextB() {
+                if (probeB()) {
+                    hasNextB = false;
+                    return iterB.next();
+                }
+
+                return valueForNoneB;
+            }
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() || iterB.hasNext();
+                return probeA() || probeB();
             }
 
             /**
@@ -4148,11 +4414,7 @@ public final class Iterators {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                if (iterA.hasNext()) {
-                    return zipFunction.apply(iterA.next(), iterB.hasNext() ? iterB.next() : valueForNoneB);
-                } else {
-                    return zipFunction.apply(valueForNoneA, iterB.next());
-                }
+                return zipFunction.apply(nextA(), nextB());
             }
         };
     }
@@ -4162,6 +4424,9 @@ public final class Iterators {
      * This method can be used to combine two Iterable objects into one, which will iterate over the elements of each Iterable in matching positions on the calling thread.
      * When one iterator is exhausted, the provided default values are used.
      * The resulting elements are determined by the provided BiFunction {@code zipFunction}.
+     *
+     * <p>Inputs are read from left to right. If an input throws, the exception is propagated. Earlier inputs may
+     * already have advanced, so subsequent reads may pair elements from different positions.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4188,10 +4453,7 @@ public final class Iterators {
             final BiFunction<? super A, ? super B, ? extends R> zipFunction) throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        final Iterator<? extends A> iterA = N.iterate(a);
-        final Iterator<? extends B> iterB = N.iterate(b);
-
-        return zip(iterA, iterB, valueForNoneA, valueForNoneB, zipFunction);
+        return zip(a == null ? null : a.iterator(), b == null ? null : b.iterator(), valueForNoneA, valueForNoneB, zipFunction);
     }
 
     /**
@@ -4199,6 +4461,12 @@ public final class Iterators {
      * This method can be used to combine three Iterators into one, which will iterate over the elements of each Iterator in matching positions on the calling thread.
      * When one iterator is exhausted, the provided default values are used.
      * The resulting elements are determined by the provided TriFunction {@code zipFunction}.
+     *
+     * <p>Once an input iterator's {@code hasNext()} returns {@code false}, that input is treated as exhausted and is not
+     * queried again, as in {@code BiIterator.zip} and {@code TriIterator.zip}.</p>
+     *
+     * <p>Inputs are read from left to right. If an input throws, the exception is propagated. Earlier inputs may
+     * already have advanced, so subsequent reads may pair elements from different positions.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4231,14 +4499,91 @@ public final class Iterators {
             throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
+        if (a == null && b == null && c == null) {
+            return ObjIterator.empty();
+        }
+
+        final Iterator<? extends A> iterA = a == null ? ObjIterator.empty() : a;
+        final Iterator<? extends B> iterB = b == null ? ObjIterator.empty() : b;
+        final Iterator<? extends C> iterC = c == null ? ObjIterator.empty() : c;
+
         return new ObjIterator<>() {
-            private final Iterator<? extends A> iterA = a == null ? ObjIterator.<A> empty() : a;
-            private final Iterator<? extends B> iterB = b == null ? ObjIterator.<B> empty() : b;
-            private final Iterator<? extends C> iterC = c == null ? ObjIterator.<C> empty() : c;
+            private boolean hasNextA = false;
+            // Latch each source independently once it runs dry so shorter iterators are never
+            // re-probed on subsequent elements of longer iterators, and each source's hasNext()
+            // is called at most once per step.
+            private boolean exhaustedA = a == null;
+            private boolean hasNextB = false;
+            private boolean exhaustedB = b == null;
+            private boolean hasNextC = false;
+            private boolean exhaustedC = c == null;
+
+            private boolean probeA() {
+                if (!hasNextA && !exhaustedA) {
+                    if (iterA.hasNext()) {
+                        hasNextA = true;
+                    } else {
+                        exhaustedA = true;
+                    }
+                }
+
+                return hasNextA;
+            }
+
+            private boolean probeB() {
+                if (!hasNextB && !exhaustedB) {
+                    if (iterB.hasNext()) {
+                        hasNextB = true;
+                    } else {
+                        exhaustedB = true;
+                    }
+                }
+
+                return hasNextB;
+            }
+
+            private boolean probeC() {
+                if (!hasNextC && !exhaustedC) {
+                    if (iterC.hasNext()) {
+                        hasNextC = true;
+                    } else {
+                        exhaustedC = true;
+                    }
+                }
+
+                return hasNextC;
+            }
+
+            private A nextA() {
+                if (probeA()) {
+                    hasNextA = false;
+                    return iterA.next();
+                }
+
+                return valueForNoneA;
+            }
+
+            private B nextB() {
+                if (probeB()) {
+                    hasNextB = false;
+                    return iterB.next();
+                }
+
+                return valueForNoneB;
+            }
+
+            private C nextC() {
+                if (probeC()) {
+                    hasNextC = false;
+                    return iterC.next();
+                }
+
+                return valueForNoneC;
+            }
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() || iterB.hasNext() || iterC.hasNext();
+                return probeA() || probeB() || probeC();
             }
 
             /**
@@ -4251,13 +4596,7 @@ public final class Iterators {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                if (iterA.hasNext()) {
-                    return zipFunction.apply(iterA.next(), iterB.hasNext() ? iterB.next() : valueForNoneB, iterC.hasNext() ? iterC.next() : valueForNoneC);
-                } else if (iterB.hasNext()) {
-                    return zipFunction.apply(valueForNoneA, iterB.next(), iterC.hasNext() ? iterC.next() : valueForNoneC);
-                } else {
-                    return zipFunction.apply(valueForNoneA, valueForNoneB, iterC.next());
-                }
+                return zipFunction.apply(nextA(), nextB(), nextC());
             }
         };
     }
@@ -4267,6 +4606,9 @@ public final class Iterators {
      * This method can be used to combine three Iterable objects into one, which will iterate over the elements of each Iterable in matching positions on the calling thread.
      * When one iterator is exhausted, the provided default values are used.
      * The resulting elements are determined by the provided TriFunction <i>zipFunction</i>.
+     *
+     * <p>Inputs are read from left to right. If an input throws, the exception is propagated. Earlier inputs may
+     * already have advanced, so subsequent reads may pair elements from different positions.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4299,11 +4641,8 @@ public final class Iterators {
             throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        final Iterator<? extends A> iterA = N.iterate(a);
-        final Iterator<? extends B> iterB = N.iterate(b);
-        final Iterator<? extends C> iterC = N.iterate(c);
-
-        return zip(iterA, iterB, iterC, valueForNoneA, valueForNoneB, valueForNoneC, zipFunction);
+        return zip(a == null ? null : a.iterator(), b == null ? null : b.iterator(), c == null ? null : c.iterator(), valueForNoneA, valueForNoneB,
+                valueForNoneC, zipFunction);
     }
 
     /**
@@ -4367,15 +4706,15 @@ public final class Iterators {
      * @param unzip a BiConsumer that takes an element from the original Iterable and a Pair to be filled with the resulting elements for the BiIterator.
      * @return a BiIterator that will iterate over the elements created by <i>unzip</i>, or an empty one if {@code c} is {@code null}.
      * @throws IllegalArgumentException if {@code unzip} is {@code null}.
-     * @see BiIterator#unzip(Iterator, BiConsumer)
-     * @see TriIterator#unzip(Iterator, BiConsumer)
+     * @see BiIterator#unzip(Iterable, BiConsumer)
+     * @see TriIterator#unzip(Iterable, BiConsumer)
      * @see N#unzip(Iterable, BiConsumer)
      */
     public static <T, A, B> BiIterator<A, B> unzip(final Iterable<? extends T> c, final BiConsumer<? super T, Pair<A, B>> unzip)
             throws IllegalArgumentException {
         N.checkArgNotNull(unzip, cs.unzip);
 
-        return BiIterator.unzip(N.iterate(c), unzip);
+        return BiIterator.unzip(c, unzip);
     }
 
     /**
@@ -4446,7 +4785,7 @@ public final class Iterators {
             throws IllegalArgumentException {
         N.checkArgNotNull(unzip, cs.unzip);
 
-        return TriIterator.unzip(N.iterate(c), unzip);
+        return TriIterator.unzip(c, unzip);
     }
 
     /**
@@ -4496,7 +4835,7 @@ public final class Iterators {
      * Skips the first {@code n} elements of the provided iterator and returns a new {@code ObjIterator} starting from the (n+1)th element.
      * If {@code n} is greater than the size of the iterator, an empty {@code ObjIterator} will be returned.
      *
-     * <p>This is a lazy evaluation operation. The {@code skip} action is only triggered when {@code Iterator.hasNext()} or {@code Iterator.next()} is called.
+     * <p>This is a lazy evaluation operation. The {@code skip} action is only triggered when {@code Iterator.hasNext()} or {@code Iterator.next()} is called.</p>
      *
      * <p><b>Note:</b> {@link #advance(Iterator, long)} is the eager equivalent; it consumes the iterator
      * immediately and returns the number of elements actually advanced.</p>
@@ -4625,7 +4964,7 @@ public final class Iterators {
      * A zero {@code count} returns an empty iterator without inspecting or consuming the source,
      * regardless of {@code offset}.
      *
-     * <p>This is a lazy evaluation operation. The {@code skip} action is only triggered when {@code Iterator.hasNext()} or {@code Iterator.next()} is called.
+     * <p>This is a lazy evaluation operation. The {@code skip} action is only triggered when {@code Iterator.hasNext()} or {@code Iterator.next()} is called.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4644,7 +4983,9 @@ public final class Iterators {
      * @param count the maximum number of elements to return after skipping. Must be non-negative.
      * @return an {@code ObjIterator} that will iterate over up to {@code count} elements starting from the (offset+1)th element, or an empty iterator if {@code iterator} is {@code null}.
      * @throws IllegalArgumentException if {@code offset} or {@code count} is negative.
-     * @see N#slice(Iterator, int, int)
+     * @see #skip(Iterator, long)
+     * @see #limit(Iterator, long)
+     * @see #skipAndLimit(Iterable, long, long)
      */
     public static <T> ObjIterator<T> skipAndLimit(final Iterator<? extends T> iterator, final long offset, final long count) throws IllegalArgumentException {
         checkOffsetCount(offset, count);
@@ -5003,7 +5344,7 @@ public final class Iterators {
      * @return an {@code ObjIterator} that will iterate over the elements of the original {@code Iterable} that satisfy the provided {@code Predicate}.
      * @throws IllegalArgumentException if {@code predicate} is {@code null}.
      * @see N#filter(Iterable, Predicate)
-     * @see Maps#filter(Map, BiPredicate)
+     * @see Maps#filter(Map, java.util.function.BiPredicate)
      */
     public static <T> ObjIterator<T> filter(final Iterable<? extends T> c, final Predicate<? super T> predicate) throws IllegalArgumentException {
         N.checkArgNotNull(predicate, cs.predicate);
@@ -5035,7 +5376,7 @@ public final class Iterators {
      * @return an {@code ObjIterator} that will iterate over the elements of the original iterator that satisfy the provided {@code Predicate}.
      * @throws IllegalArgumentException if {@code predicate} is {@code null}.
      * @see N#filter(Iterator, Predicate)
-     * @see Maps#filter(Map, BiPredicate)
+     * @see Maps#filter(Map, java.util.function.BiPredicate)
      */
     public static <T> ObjIterator<T> filter(final Iterator<? extends T> iterator, final Predicate<? super T> predicate) throws IllegalArgumentException {
         N.checkArgNotNull(predicate, cs.predicate);
@@ -5262,9 +5603,9 @@ public final class Iterators {
                 if (next == NONE && hasMore && iterator.hasNext()) {
                     final T e = iterator.next();
 
-                    next = e;
-                    // The first non-matching element is still emitted - it is simply the last one.
+                    // Test before storing in 'next': if predicate.test throws, the untested element must not linger.
                     hasMore = predicate.test(e);
+                    next = e;
                 }
 
                 return next != NONE;
@@ -5336,6 +5677,9 @@ public final class Iterators {
      * // Yields: "verylongword", "a" (drops "short", "tiny", starts from "verylongword")
      * }</pre>
      *
+     * <p>Once the source iterator reports no more elements, the returned iterator stays exhausted: it does not query
+     * the source again, so a source that later produces more elements is not resumed.</p>
+     *
      * <p>This is equivalent to {@code skipUntil(iter, predicate.negate())}.</p>
      *
      * @param <T> the type of elements in the original iterator.
@@ -5356,9 +5700,16 @@ public final class Iterators {
             private final T NONE = (T) N.NULL_SENTINEL; //NOSONAR
             private T next = NONE;
             private boolean hasDropped = false;
+            // Bug fix: exhaustion is latched. Before, a source that reported no more elements and later produced some
+            // was resumed (its new elements were even predicate-tested if nothing had been kept yet).
+            private boolean exhausted = false;
 
             @Override
             public boolean hasNext() {
+                if (exhausted) {
+                    return false;
+                }
+
                 if (!hasDropped) {
                     while (iterator.hasNext()) {
                         // Test a local and store it only once it is kept: if predicate.test throws, the untested
@@ -5368,12 +5719,21 @@ public final class Iterators {
                         if (!predicate.test(e)) {
                             next = e;
                             hasDropped = true;
-                            break;
+                            return true;
                         }
                     }
+
+                    hasDropped = true;
+                    exhausted = true;
+                    return false;
                 }
 
-                return next != NONE || iterator.hasNext();
+                if (next != NONE || iterator.hasNext()) {
+                    return true;
+                }
+
+                exhausted = true;
+                return false;
             }
 
             /**
@@ -5446,6 +5806,9 @@ public final class Iterators {
      * // Yields: "elephant", "ant" (skips until finding length > 5)
      * }</pre>
      *
+     * <p>Once the source iterator reports no more elements, the returned iterator stays exhausted: it does not query
+     * the source again, so a source that later produces more elements is not resumed.</p>
+     *
      * <p>This is equivalent to {@code dropWhile(iter, predicate.negate())}.</p>
      *
      * @param <T> the type of elements in the original iterator.
@@ -5466,9 +5829,16 @@ public final class Iterators {
             private final T NONE = (T) N.NULL_SENTINEL; //NOSONAR
             private T next = NONE;
             private boolean hasSkipped = false;
+            // Bug fix: exhaustion is latched. Before, a source that reported no more elements and later produced some
+            // was resumed (its new elements were even predicate-tested if nothing had been kept yet).
+            private boolean exhausted = false;
 
             @Override
             public boolean hasNext() {
+                if (exhausted) {
+                    return false;
+                }
+
                 if (!hasSkipped) {
                     while (iterator.hasNext()) {
                         // Test a local and store it only once it is kept: if predicate.test throws, the untested
@@ -5478,12 +5848,21 @@ public final class Iterators {
                         if (predicate.test(e)) {
                             next = e;
                             hasSkipped = true;
-                            break;
+                            return true;
                         }
                     }
+
+                    hasSkipped = true;
+                    exhausted = true;
+                    return false;
                 }
 
-                return next != NONE || iterator.hasNext();
+                if (next != NONE || iterator.hasNext()) {
+                    return true;
+                }
+
+                exhausted = true;
+                return false;
             }
 
             /**
@@ -5658,24 +6037,27 @@ public final class Iterators {
 
             @Override
             public boolean hasNext() {
-                if (cur == null || !cur.hasNext()) {
-                    while (iterator.hasNext()) {
-                        final Iterable<? extends U> mapped = mapper.apply(iterator.next());
-                        cur = mapped == null ? null : mapped.iterator();
+                if (cur != null && cur.hasNext()) {
+                    return true;
+                }
 
-                        if (cur != null && cur.hasNext()) {
-                            break;
+                // Clear the exhausted inner iterator before advancing so it is never pinned if iterator.next() or mapper throws.
+                cur = null;
+
+                while (iterator.hasNext()) {
+                    final Iterable<? extends U> mapped = mapper.apply(iterator.next());
+
+                    if (mapped != null) {
+                        final Iterator<? extends U> nextCur = mapped.iterator();
+
+                        if (nextCur.hasNext()) {
+                            cur = nextCur;
+                            return true;
                         }
-                    }
-
-                    if (cur != null && !cur.hasNext()) {
-                        // Exhausted: drop the last mapped iterator so that an exhausted iterator which is still
-                        // referenced does not pin it, matching flatmap(Iterator, Function) below.
-                        cur = null;
                     }
                 }
 
-                return cur != null && cur.hasNext();
+                return false;
             }
 
             /**
@@ -5767,26 +6149,26 @@ public final class Iterators {
 
             @Override
             public boolean hasNext() {
-                if (cursor >= len) {
-                    while (iterator.hasNext()) {
-                        a = mapper.apply(iterator.next());
-                        len = N.len(a);
+                if (cursor < len) {
+                    return true;
+                }
+
+                a = null;
+                len = 0;
+
+                while (iterator.hasNext()) {
+                    final U[] mapped = mapper.apply(iterator.next());
+                    final int mappedLen = N.len(mapped);
+
+                    if (mappedLen > 0) {
+                        a = mapped;
+                        len = mappedLen;
                         cursor = 0;
-
-                        if (len > 0) {
-                            break;
-                        }
-                    }
-
-                    if (cursor >= len) {
-                        // Exhausted: drop the last mapped array so that an exhausted iterator which is still
-                        // referenced does not pin it.
-                        a = null;
-                        len = 0;
+                        return true;
                     }
                 }
 
-                return cursor < len;
+                return false;
             }
 
             /**
@@ -5799,7 +6181,15 @@ public final class Iterators {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return a[cursor++];
+                final U result = a[cursor++];
+
+                if (cursor == len) {
+                    a = null;
+                    len = 0;
+                    cursor = 0;
+                }
+
+                return result;
             }
         };
     }
@@ -6344,7 +6734,7 @@ public final class Iterators {
      * @param <T> the type of elements in the original iterators.
      * @param <E> the type of exception that can be thrown by the {@code elementConsumer}.
      * @param <E2> the type of exception that can be thrown by the {@code onComplete} action.
-     * @param iterators the collection of iterators to consume; {@code null} or empty means no elements are processed.
+     * @param iterators the collection of iterators to consume; {@code null} or empty means no elements are processed and {@code onComplete} still runs.
      * @param options the slicing, reading and processing configuration; {@code null} is treated as the default
      *        {@link IterateOptions} (no slicing, caller-thread reading and processing).
      * @param elementConsumer the action to perform for each selected element.
@@ -6402,7 +6792,7 @@ public final class Iterators {
             return iterators;
         }
 
-        final List<Iterator<? extends T>> result = new ArrayList<>(iterators.size());
+        final List<Iterator<? extends T>> result = new ArrayList<>();
 
         for (final Iterator<? extends T> e : iterators) {
             if (e != null) {
@@ -6510,7 +6900,8 @@ public final class Iterators {
         N.checkArgNotNull(elementConsumer, cs.elementConsumer);
         N.checkArgNotNull(onComplete, cs.onComplete);
 
-        if (iterator == null) {
+        if (iterator == null || count == 0) {
+            // Selecting nothing must neither consume the offset nor start a worker pool.
             onComplete.run();
             return;
         }
@@ -6520,14 +6911,6 @@ public final class Iterators {
             // IterateOptions asks for. Delegating to doForEach(Collection, ..) would wrap the source in a
             // concat() view and a skipAndLimit() view - two extra virtual calls plus a few allocations per
             // call - to drive machinery that a single-threaded walk never uses.
-            if (count == 0) {
-                // Match the processThreads > 0 path (skipAndLimit) and the collection overloads: selecting nothing
-                // must not consume the offset either, or a tuning knob would decide how far the caller's
-                // iterator is advanced.
-                onComplete.run();
-                return;
-            }
-
             long idx = 0;
 
             while (idx++ < offset && iterator.hasNext()) {
@@ -6579,19 +6962,38 @@ public final class Iterators {
         N.checkArgNotNull(elementConsumer, cs.elementConsumer);
         N.checkArgNotNull(onComplete, cs.onComplete);
 
-        // Stream.parallelConcatIterators dereferences every element and so throws NPE on a null one, while
-        // concat(Collection) skips it. Normalise up front so that the reading mode - a pure tuning choice -
-        // cannot decide whether a null iterator is an error or a no-op.
-        final Collection<? extends Iterator<? extends T>> iters = iterators == null ? null : withoutNulls(iterators);
-
-        // Emptiness is decided by the iterator, not by Collection.isEmpty() - see concat(Collection). Only
-        // iters.size() below is still a size() read, and it feeds a debug log line.
-        if (iters == null || !iters.iterator().hasNext()) {
-            // onComplete is documented to run after all elements have been processed - vacuously
-            // true here; a collection of empty iterators runs it too, so the empty collection must.
+        if (iterators == null || count == 0) {
             onComplete.run();
-
             return;
+        }
+
+        final Collection<? extends Iterator<? extends T>> iters;
+
+        if (readThreads > 0) {
+            // Materialize into an ArrayList so null members are stripped and Stream.parallelConcatIterators
+            // (which trusts Collection.isEmpty()/size()) sees the true iterator count on any Collection.
+            final List<Iterator<? extends T>> nonNull = new ArrayList<>();
+
+            for (final Iterator<? extends T> e : iterators) {
+                if (e != null) {
+                    nonNull.add(e);
+                }
+            }
+
+            if (nonNull.isEmpty()) {
+                onComplete.run();
+                return;
+            }
+
+            iters = nonNull;
+        } else {
+            iters = withoutNulls(iterators);
+
+            // Emptiness is decided by the iterator, not by Collection.isEmpty() - see concat(Collection).
+            if (!iters.iterator().hasNext()) {
+                onComplete.run();
+                return;
+            }
         }
 
         final long startTime = System.currentTimeMillis();
@@ -6809,18 +7211,36 @@ public final class Iterators {
          */
         public static final IterateOptions DEFAULT = IterateOptions.builder().build();
 
+        /**
+         * The number of leading elements to skip before processing. Must be non-negative; defaults to {@code 0}.
+         */
         @Builder.Default
         private long offset = 0;
 
+        /**
+         * The maximum number of elements to process after skipping {@code offset}. Must be non-negative; defaults to {@link Long#MAX_VALUE}.
+         */
         @Builder.Default
         private long count = Long.MAX_VALUE;
 
+        /**
+         * The number of background threads used to read elements from a collection of iterators (ignored by single-iterator {@code forEach} overloads).
+         * When {@code 0}, no dedicated reader threads are started: reads happen on the caller thread if {@code processThreads == 0},
+         * or serialized across the processing workers if {@code processThreads > 0}. Must not be negative; defaults to {@code 0}.
+         */
         @Builder.Default
         private int readThreads = 0;
 
+        /**
+         * The number of worker threads used to invoke the element consumer. {@code 0} processes on the caller thread; defaults to {@code 0}.
+         */
         @Builder.Default
         private int processThreads = 0;
 
+        /**
+         * The capacity of the bounded hand-off queue between reader and consumer threads (only used by collection-of-iterators {@code forEach} overloads when {@code readThreads > 0}).
+         * {@code 0} selects the default size; must not be negative; defaults to {@code 0}.
+         */
         @Builder.Default
         private int queueSize = 0;
 

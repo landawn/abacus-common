@@ -44,7 +44,7 @@ public final class BinaryOperators {
     /** The Constant THROWING_MERGER. */
     @SuppressWarnings("rawtypes")
     static final BinaryOperator THROWING_MERGER = (t, u) -> {
-        throw new IllegalStateException(String.format("Duplicate key (attempted merging values %s and %s)", t, u));
+        throw new IllegalStateException("Duplicate key (attempted merging values " + t + " and " + u + ")");
     };
 
     /** The Constant IGNORING_MERGER. */
@@ -396,7 +396,7 @@ public final class BinaryOperators {
 
     /**
      * Returns a BinaryOperator that concatenates two strings.
-     * The operator performs string concatenation using the + operator.
+     * The operator performs string concatenation using the {@code +} operator, converting {@code null} operands to {@code "null"}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -411,7 +411,7 @@ public final class BinaryOperators {
 
     /**
      * Returns a BinaryOperator that adds two Integer values.
-     * The operator uses Integer.sum for addition.
+     * The operator uses {@link Integer#sum(int, int)} for addition.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -426,7 +426,7 @@ public final class BinaryOperators {
 
     /**
      * Returns a BinaryOperator that adds two Long values.
-     * The operator uses Long.sum for addition.
+     * The operator uses {@link Long#sum(long, long)} for addition.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -441,7 +441,7 @@ public final class BinaryOperators {
 
     /**
      * Returns a BinaryOperator that adds two Double values.
-     * The operator uses Double.sum for addition.
+     * The operator uses {@link Double#sum(double, double)} for addition.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -456,7 +456,7 @@ public final class BinaryOperators {
 
     /**
      * Returns a BinaryOperator that adds two BigInteger values.
-     * The operator uses BigInteger.add for addition.
+     * The operator uses {@link BigInteger#add(BigInteger)} for addition.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -471,7 +471,7 @@ public final class BinaryOperators {
 
     /**
      * Returns a BinaryOperator that adds two BigDecimal values.
-     * The operator uses BigDecimal.add for addition.
+     * The operator uses {@link BigDecimal#add(BigDecimal)} for addition.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

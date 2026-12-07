@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.AbstractMap;
 import java.util.ArrayList;
@@ -20,6 +21,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
 
@@ -2566,5 +2568,2468 @@ public class BeansTest extends BeansTestSupport {
         final Method m = ThrowingGetterBean.class.getMethod("getBad");
         final RuntimeException e = assertThrows(RuntimeException.class, () -> Beans.getPropValue(new ThrowingGetterBean(), m));
         assertTrue(String.valueOf(e.getMessage()).contains("bad getter") || (e.getCause() != null && e.getCause().getMessage().contains("bad getter")));
+    }
+
+    public record SetPrefixedFlagRecord(boolean flag, boolean setFlag) {
+    }
+
+    @com.landawn.abacus.annotation.Entity
+    public static class BarePrefixEntity {
+        private String name;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public String get() {
+            return "bareGet";
+        }
+
+        public boolean is() {
+            return true;
+        }
+
+        public boolean has() {
+            return true;
+        }
+
+        public void set(final String ignored) {
+        }
+    }
+
+    @Test
+    public void testAccessorDetection_SetPrefixedRecordComponentAndBarePrefixMethods() {
+        assertEquals(List.of("flag", "setFlag"), Beans.getPropNameList(SetPrefixedFlagRecord.class));
+        final SetPrefixedFlagRecord rec = new SetPrefixedFlagRecord(true, false);
+        assertEquals(Map.of("flag", true, "setFlag", false), Beans.beanToMap(rec));
+        final SetPrefixedFlagRecord roundTrip = Beans.mapToBean(Map.of("flag", false, "setFlag", true), SetPrefixedFlagRecord.class);
+        assertFalse(roundTrip.flag());
+        assertTrue(roundTrip.setFlag());
+
+        assertEquals(List.of("name"), Beans.getPropNameList(BarePrefixEntity.class));
+    }
+
+    public static class PublicIntWithIncompatibleAccessorBean {
+        public int value = 7;
+
+        public String getValue() {
+            return "str:" + value;
+        }
+
+        public void setValue(final String text) {
+            this.value = Integer.parseInt(text) * 10;
+        }
+    }
+
+    public static final class MixedPublicFieldImmutableBean {
+        public int id;
+        private final String label;
+
+        public MixedPublicFieldImmutableBean(final int id, final String label) {
+            this.id = id;
+            this.label = label;
+        }
+
+        public String getLabel() {
+            return label;
+        }
+    }
+
+    @Test
+    public void testPublicField_IncompatibleAccessorAndMixedImmutableBean() {
+        final PublicIntWithIncompatibleAccessorBean bean = new PublicIntWithIncompatibleAccessorBean();
+        assertEquals(7, Beans.beanToMap(bean).get("value"));
+        final PublicIntWithIncompatibleAccessorBean fromMap = Beans.mapToBean(Map.of("value", 9), PublicIntWithIncompatibleAccessorBean.class);
+        assertEquals(9, fromMap.value);
+
+        assertEquals(List.of("id", "label"), Beans.getPropNameList(MixedPublicFieldImmutableBean.class));
+        final MixedPublicFieldImmutableBean imm = Beans.mapToBean(Map.of("id", 5, "label", "tag"), MixedPublicFieldImmutableBean.class);
+        assertEquals(5, imm.id);
+        assertEquals("tag", imm.getLabel());
+    }
+
+    public abstract static class AbstractBaseBuilder<T, B extends AbstractBaseBuilder<T, B>> {
+        protected Number count;
+
+        @SuppressWarnings("unchecked")
+        public B count(final Number count) {
+            this.count = count;
+            return (B) this;
+        }
+
+        public abstract T build();
+    }
+
+    public static final class InheritedBridgeBuilderBean {
+        private final Integer count;
+
+        private InheritedBridgeBuilderBean(final Integer count) {
+            this.count = count;
+        }
+
+        public Integer getCount() {
+            return count;
+        }
+
+        public static void builder() {
+            // Unrelated static helper with the name "builder"
+        }
+
+        public static Builder newBuilder() {
+            return new Builder();
+        }
+
+        public static final class Builder extends AbstractBaseBuilder<InheritedBridgeBuilderBean, Builder> {
+            @Override
+            public Builder count(final Number count) {
+                return count(count == null ? null : count.intValue());
+            }
+
+            public Builder count(final Integer count) {
+                this.count = count;
+                return this;
+            }
+
+            @Override
+            public InheritedBridgeBuilderBean build() {
+                return new InheritedBridgeBuilderBean((Integer) count);
+            }
+        }
+    }
+
+    @Test
+    public void testBuilderDiscovery_InheritedBuildBridgeSetterAndFallbackFactory() {
+        assertNotNull(Beans.getBuilderInfo(InheritedBridgeBuilderBean.class));
+        final InheritedBridgeBuilderBean built = Beans.mapToBean(Map.of("count", "42"), InheritedBridgeBuilderBean.class);
+        assertEquals(Integer.valueOf(42), built.getCount());
+    }
+
+    public static class CyclicRootNode {
+        private String title;
+        private CyclicChildNode child;
+
+        public String getTitle() {
+            return title;
+        }
+
+        public void setTitle(final String title) {
+            this.title = title;
+        }
+
+        public CyclicChildNode getChild() {
+            return child;
+        }
+
+        public void setChild(final CyclicChildNode child) {
+            this.child = child;
+        }
+    }
+
+    public static class CyclicChildNode {
+        private CyclicRootNode parent;
+
+        public CyclicRootNode getParent() {
+            return parent;
+        }
+
+        public void setParent(final CyclicRootNode parent) {
+            this.parent = parent;
+        }
+    }
+
+    @Test
+    public void testRootCycleGuard_SelectedDeepFlatAndBeanMapBuilder() {
+        final CyclicRootNode root = new CyclicRootNode();
+        root.setTitle("root");
+        final CyclicChildNode child = new CyclicChildNode();
+        root.setChild(child);
+        child.setParent(root);
+
+        assertThrows(IllegalArgumentException.class, () -> Beans.deepBeanToMap(root, List.of("child")));
+        assertThrows(IllegalArgumentException.class, () -> Beans.deepBeanToMap(root, List.of("child"), new HashMap<>()));
+        assertThrows(IllegalArgumentException.class, () -> Beans.beanToFlatMap(root, List.of("child")));
+        assertThrows(IllegalArgumentException.class, () -> Beans.beanToFlatMap(root, List.of("child"), new HashMap<>()));
+        assertThrows(IllegalArgumentException.class, () -> Beans.mapBuilder(root).skipNulls().deep().toMap());
+        assertThrows(IllegalArgumentException.class, () -> Beans.mapBuilder(root).skipNulls().flat().toMap());
+        assertThrows(IllegalArgumentException.class, () -> Beans.mapBuilder(root).select("child").deep().toMap());
+        assertThrows(IllegalArgumentException.class, () -> Beans.mapBuilder(root).select("child").flat().toMap());
+
+        // Thread-local visited set must be clean after all cycle rejections
+        assertEquals(Map.of("name", "clean", "age", 1), Beans.deepBeanToMap(new SimpleBean("clean", 1)));
+    }
+
+    @Test
+    public void testBeanToMapValidation_BeforeMapSupplierAndOutputMutation() {
+        assertThrows(IllegalArgumentException.class, () -> Beans.beanToMap("notABean", false, null, NamingPolicy.CAMEL_CASE, size -> null));
+        assertThrows(IllegalArgumentException.class, () -> Beans.deepBeanToMap("notABean", false, null, NamingPolicy.CAMEL_CASE, size -> null));
+        assertThrows(IllegalArgumentException.class, () -> Beans.beanToFlatMap("notABean", false, null, NamingPolicy.CAMEL_CASE, size -> null));
+        assertThrows(IllegalArgumentException.class, () -> Beans.mapBuilder("notABean").toMap(size -> null));
+
+        final SimpleBean valid = new SimpleBean("John", 25);
+        final List<String> badSelection = Arrays.asList("name", "noSuchProperty");
+        final AtomicInteger supplierCalls = new AtomicInteger();
+
+        assertThrows(IllegalArgumentException.class, () -> Beans.beanToMap(valid, badSelection, NamingPolicy.CAMEL_CASE, size -> {
+            supplierCalls.incrementAndGet();
+            return new HashMap<>();
+        }));
+        assertThrows(IllegalArgumentException.class, () -> Beans.deepBeanToMap(valid, badSelection, NamingPolicy.CAMEL_CASE, size -> {
+            supplierCalls.incrementAndGet();
+            return new HashMap<>();
+        }));
+        assertThrows(IllegalArgumentException.class, () -> Beans.beanToFlatMap(valid, badSelection, NamingPolicy.CAMEL_CASE, size -> {
+            supplierCalls.incrementAndGet();
+            return new HashMap<>();
+        }));
+        assertThrows(IllegalArgumentException.class, () -> Beans.mapBuilder(valid).select(badSelection).toMap(size -> {
+            supplierCalls.incrementAndGet();
+            return new HashMap<>();
+        }));
+        assertEquals(0, supplierCalls.get());
+
+        final Map<String, Object> existing = new HashMap<>();
+        existing.put("keep", 1);
+        assertThrows(IllegalArgumentException.class, () -> Beans.beanToMap(valid, badSelection, existing));
+        assertThrows(IllegalArgumentException.class, () -> Beans.deepBeanToMap(valid, badSelection, existing));
+        assertThrows(IllegalArgumentException.class, () -> Beans.beanToFlatMap(valid, badSelection, existing));
+        assertThrows(IllegalArgumentException.class, () -> Beans.mapBuilder(valid).select(badSelection).into(existing));
+        assertEquals(Map.of("keep", 1), existing);
+    }
+
+    public static class GenericHolderBean<T> {
+        private T item;
+
+        public T getItem() {
+            return item;
+        }
+
+        public void setItem(final T item) {
+            this.item = item;
+        }
+    }
+
+    @SuppressWarnings("unused")
+    private GenericHolderBean<Integer> parameterizedHolderField;
+
+    @Test
+    public void testGetBeanInfo_ParameterizedTypePreservesGenericArgument() throws Exception {
+        final Field field = BeansTest.class.getDeclaredField("parameterizedHolderField");
+        final com.landawn.abacus.parser.ParserUtil.BeanInfo beanInfo = Beans.getBeanInfo(field.getGenericType());
+        assertEquals(Integer.class, beanInfo.getPropInfo("item").clazz);
+    }
+
+    public abstract static class AbstractAllArgsRandomBean {
+        private final String name;
+
+        public AbstractAllArgsRandomBean(final String name) {
+            this.name = name;
+        }
+
+        public String getName() {
+            return name;
+        }
+    }
+
+    @Test
+    public void testNewRandomBean_AbstractClassWithoutBuilderThrowsUnsupportedOperationException() {
+        assertThrows(UnsupportedOperationException.class, () -> Beans.newRandomBean(AbstractAllArgsRandomBean.class));
+        assertThrows(UnsupportedOperationException.class, () -> Beans.newRandomBean(AbstractAllArgsRandomBean.class, List.of("name")));
+        assertThrows(UnsupportedOperationException.class, () -> Beans.newRandomBeanList(AbstractAllArgsRandomBean.class, 1));
+        assertThrows(UnsupportedOperationException.class, () -> Beans.newRandomBeanList(AbstractAllArgsRandomBean.class, List.of("name"), 1));
+        assertTrue(Beans.newRandomBeanList(AbstractAllArgsRandomBean.class, 0).isEmpty());
+        assertTrue(Beans.newRandomBeanList(AbstractAllArgsRandomBean.class, List.of("name"), 0).isEmpty());
+    }
+
+    public static class InlinePoolProbeBean {
+        private String code;
+
+        public String getCode() {
+            return code;
+        }
+
+        public void setCode(final String code) {
+            this.code = code;
+        }
+    }
+
+    @Test
+    public void testGetPropValue_NonDottedMissSkipsInlineMethodPool() throws Exception {
+        final InlinePoolProbeBean probe = new InlinePoolProbeBean();
+        assertNull(Beans.getPropValue(probe, "missingSimpleProp", true));
+        assertFalse(Beans.getPropValueIfPresent(probe, "missingSimpleProp").isPresent());
+
+        final Field poolField = Beans.class.getDeclaredField("beanInlinePropGetMethodPool");
+        poolField.setAccessible(true);
+        final Object pool = poolField.get(null);
+        final Method containsKey = pool.getClass().getDeclaredMethod("containsKey", Class.class);
+        containsKey.setAccessible(true);
+        assertFalse((Boolean) containsKey.invoke(pool, InlinePoolProbeBean.class));
+    }
+
+    static abstract class PackagePrivateBaseBuilder<T> {
+        protected String name;
+
+        public PackagePrivateBaseBuilder<T> name(final String name) {
+            this.name = name;
+            return this;
+        }
+
+        public T build() {
+            return doBuild();
+        }
+
+        protected abstract T doBuild();
+    }
+
+    public static final class VisibilityBridgeBuilderBean {
+        private final String name;
+
+        VisibilityBridgeBuilderBean(final String name) {
+            this.name = name;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public static Builder builder() {
+            return new Builder();
+        }
+
+        public static final class Builder extends PackagePrivateConcreteBuilder {
+        }
+    }
+
+    static class PackagePrivateConcreteBuilder {
+        private String name;
+
+        public PackagePrivateConcreteBuilder name(final String name) {
+            this.name = name;
+            return this;
+        }
+
+        public VisibilityBridgeBuilderBean build() {
+            return new VisibilityBridgeBuilderBean(name);
+        }
+    }
+
+    public static final class CovariantGenericBuilderBean {
+        private final String name;
+
+        CovariantGenericBuilderBean(final String name) {
+            this.name = name;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public static Builder builder() {
+            return new Builder();
+        }
+
+        public static final class Builder extends PackagePrivateBaseBuilder<CovariantGenericBuilderBean> {
+            @Override
+            public CovariantGenericBuilderBean build() {
+                return doBuild();
+            }
+
+            @Override
+            protected CovariantGenericBuilderBean doBuild() {
+                return new CovariantGenericBuilderBean(name);
+            }
+        }
+    }
+
+    @Test
+    public void testGetBuilderInfo_VisibilityBridgeBuildMethod() throws Exception {
+        // Public Builder inherits public build() from package-private superclass, so javac emits only a visibility bridge.
+        assertTrue(VisibilityBridgeBuilderBean.Builder.class.getMethod("build").isBridge());
+
+        final Beans.BuilderInfo info = Beans.getBuilderInfo(VisibilityBridgeBuilderBean.class);
+        assertNotNull(info);
+        assertEquals(VisibilityBridgeBuilderBean.Builder.class, info.builderClass());
+
+        final VisibilityBridgeBuilderBean built = Beans.mapToBean(Map.of("name", "Alice"), VisibilityBridgeBuilderBean.class);
+        assertEquals("Alice", built.getName());
+
+        // When a non-bridge covariant override coexists with a generic bridge, builder detection still works cleanly.
+        final Beans.BuilderInfo covariantInfo = Beans.getBuilderInfo(CovariantGenericBuilderBean.class);
+        assertNotNull(covariantInfo);
+        final CovariantGenericBuilderBean covariantBuilt = Beans.mapToBean(Map.of("name", "Bob"), CovariantGenericBuilderBean.class);
+        assertEquals("Bob", covariantBuilt.getName());
+    }
+
+    public static class PublicNameBase {
+        public String name;
+    }
+
+    public static class AccessorOverPublicNameSub extends PublicNameBase {
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = "S:" + name;
+        }
+    }
+
+    @com.landawn.abacus.annotation.AccessFieldByMethod
+    public static class AccessorModeOverPublicNameSub extends PublicNameBase {
+        public String getName() {
+            return name == null ? null : "G:" + name;
+        }
+
+        public void setName(final String name) {
+            this.name = "S:" + name;
+        }
+    }
+
+    public static class ShadowingNameSub extends PublicNameBase {
+        private String name;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    public static class IncompatibleAccessorOverPublicIntSub extends PublicIntWithIncompatibleAccessorBean {
+        @Override
+        public String getValue() {
+            return "sub:" + value;
+        }
+    }
+
+    // A bare public field of a superclass must not hide a compatible getter/setter declared by a subclass (regression of the
+    // propFieldMap guard): the subclass accessors stay the property's accessors, in field mode and in @AccessFieldByMethod mode.
+    @Test
+    public void testSuperclassPublicField_doesNotHideCompatibleSubclassAccessors() throws Exception {
+        assertEquals(AccessorOverPublicNameSub.class.getMethod("getName"), Beans.getPropGetter(AccessorOverPublicNameSub.class, "name"));
+        assertEquals(AccessorOverPublicNameSub.class.getMethod("setName", String.class), Beans.getPropSetter(AccessorOverPublicNameSub.class, "name"));
+        assertEquals(List.of("name"), Beans.getPropNameList(AccessorOverPublicNameSub.class));
+
+        final AccessorModeOverPublicNameSub accessorMode = Beans.mapToBean(Map.of("name", "x"), AccessorModeOverPublicNameSub.class);
+        assertEquals("S:x", accessorMode.name);
+        assertEquals("G:S:x", Beans.beanToMap(accessorMode).get("name"));
+        assertEquals("G:S:x", Beans.getPropValue(accessorMode, "name"));
+
+        // A subclass field that shadows the inherited one is the property's backing field, as in Java.
+        final ShadowingNameSub shadow = Beans.mapToBean(Map.of("name", "y"), ShadowingNameSub.class);
+        assertEquals("y", shadow.getName());
+        assertNull(((PublicNameBase) shadow).name);
+        assertEquals(ShadowingNameSub.class.getMethod("getName"), Beans.getPropGetter(ShadowingNameSub.class, "name"));
+
+        // An INCOMPATIBLE subclass accessor is still not fused with the inherited bare field.
+        final IncompatibleAccessorOverPublicIntSub incompatible = new IncompatibleAccessorOverPublicIntSub();
+        assertEquals(7, Beans.beanToMap(incompatible).get("value"));
+        assertEquals(9, Beans.mapToBean(Map.of("value", 9), IncompatibleAccessorOverPublicIntSub.class).value);
+    }
+
+    public static class BareShadowingNameSub extends PublicNameBase {
+        public String name;
+    }
+
+    public static class PublicIntValueBase {
+        public int value = 7;
+    }
+
+    public static class BareShadowingStringValueSub extends PublicIntValueBase {
+        public String value;
+    }
+
+    // A subclass's bare public field that shadows an inherited bare public field of the same name is the property's backing
+    // field (as before the propFieldMap guard): the subclass field is read and written, the hidden superclass field is not.
+    @Test
+    public void testBarePublicField_subclassFieldShadowsInheritedBareField_sameType() throws Exception {
+        assertEquals(BareShadowingNameSub.class.getDeclaredField("name"), Beans.getPropField(BareShadowingNameSub.class, "name"));
+        assertEquals(List.of("name"), Beans.getPropNameList(BareShadowingNameSub.class));
+        assertNull(Beans.getPropGetter(BareShadowingNameSub.class, "name"));
+
+        final BareShadowingNameSub fromMap = Beans.mapToBean(Map.of("name", "y"), BareShadowingNameSub.class);
+        assertEquals("y", fromMap.name);
+        assertNull(((PublicNameBase) fromMap).name);
+
+        final BareShadowingNameSub bean = new BareShadowingNameSub();
+        ((PublicNameBase) bean).name = "base";
+        Beans.setPropValue(bean, "name", "sub");
+        assertEquals("sub", bean.name);
+        assertEquals("base", ((PublicNameBase) bean).name);
+        assertEquals("sub", Beans.getPropValue(bean, "name"));
+        assertEquals(Map.of("name", "sub"), Beans.beanToMap(bean));
+
+        // The superclass itself is unaffected.
+        assertEquals(PublicNameBase.class.getDeclaredField("name"), Beans.getPropField(PublicNameBase.class, "name"));
+    }
+
+    @Test
+    public void testBarePublicField_subclassFieldShadowsInheritedBareField_differentType() throws Exception {
+        assertEquals(BareShadowingStringValueSub.class.getDeclaredField("value"), Beans.getPropField(BareShadowingStringValueSub.class, "value"));
+        assertEquals(List.of("value"), Beans.getPropNameList(BareShadowingStringValueSub.class));
+
+        final BareShadowingStringValueSub fromMap = Beans.mapToBean(Map.of("value", "y"), BareShadowingStringValueSub.class);
+        assertEquals("y", fromMap.value);
+        assertEquals(7, ((PublicIntValueBase) fromMap).value);
+
+        final BareShadowingStringValueSub bean = new BareShadowingStringValueSub();
+        Beans.setPropValue(bean, "value", "sub");
+        assertEquals("sub", bean.value);
+        assertEquals(7, ((PublicIntValueBase) bean).value);
+        assertEquals("sub", Beans.getPropValue(bean, "value"));
+        assertEquals(Map.of("value", "sub"), Beans.beanToMap(bean));
+
+        assertEquals(PublicIntValueBase.class.getDeclaredField("value"), Beans.getPropField(PublicIntValueBase.class, "value"));
+        assertEquals(7, Beans.beanToMap(new PublicIntValueBase()).get("value"));
+    }
+
+    public static final class ImmutableWithUnrelatedPublicFieldBean {
+        private final int x;
+        public String note;
+
+        public ImmutableWithUnrelatedPublicFieldBean(final int x) {
+            this.x = x;
+        }
+
+        public int getX() {
+            return x;
+        }
+    }
+
+    // An immutable bean whose constructor takes only its getter-backed fields stays immutable even when it also has an
+    // unrelated public mutable field: its getter-only property must not disappear.
+    @Test
+    public void testImmutableBeanWithUnrelatedPublicMutableField_keepsGetterOnlyProperty() {
+        assertEquals(List.of("x", "note"), Beans.getPropNameList(ImmutableWithUnrelatedPublicFieldBean.class));
+
+        final ImmutableWithUnrelatedPublicFieldBean bean = new ImmutableWithUnrelatedPublicFieldBean(3);
+        assertEquals(3, Beans.beanToMap(bean).get("x"));
+        assertEquals(3, (Integer) Beans.getPropValue(bean, "x"));
+
+        // The mixed form (constructor over a bare public field plus a getter-backed one) is still recognised.
+        assertEquals(List.of("id", "label"), Beans.getPropNameList(MixedPublicFieldImmutableBean.class));
+    }
+
+    public static class Member {
+        private String name;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    // A bean whose simple class name ("Team") equals, ignoring case, a property ("team") that is a collection of beans.
+    public static class Team {
+        private String name;
+        private List<Member> team;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public List<Member> getTeam() {
+            return team;
+        }
+
+        public void setTeam(final List<Member> team) {
+            this.team = team;
+        }
+    }
+
+    // Control: same shape, but the collection-of-bean property does not share the class's simple name.
+    public static class Squad {
+        private String name;
+        private List<Member> members;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public List<Member> getMembers() {
+            return members;
+        }
+
+        public void setMembers(final List<Member> members) {
+            this.members = members;
+        }
+    }
+
+    // "team.name" / "Team.name" on Team: the head "team" is a List<Member> property and "name" resolves on Member, so the
+    // dotted spelling is a nested path through the collection (as in ParserUtil.BeanInfo), not the class-qualified alias of
+    // Team.name - the single-property lookups return null instead of Team's own accessor (r141 returned getName).
+    @Test
+    public void testGetPropAccessor_dottedNameThroughCollectionOfBeansProperty_isNestedPathNotQualifiedAlias() {
+        assertNull(Beans.getPropGetter(Team.class, "team.name"));
+        assertNull(Beans.getPropGetter(Team.class, "Team.name"));
+        assertNull(Beans.getPropSetter(Team.class, "team.name"));
+        assertNull(Beans.getPropSetter(Team.class, "Team.name"));
+        assertNull(Beans.getPropField(Team.class, "team.name"));
+        assertNull(Beans.getPropField(Team.class, "Team.name"));
+
+        // the plain name and the collection property itself still resolve
+        assertEquals("getName", Beans.getPropGetter(Team.class, "name").getName());
+        assertEquals("getTeam", Beans.getPropGetter(Team.class, "team").getName());
+    }
+
+    @Test
+    public void testGetPropAccessor_classQualifiedAliasWithoutCollidingCollectionProperty_stillResolves() {
+        assertEquals("getName", Beans.getPropGetter(Squad.class, "Squad.name").getName());
+        assertEquals("getName", Beans.getPropGetter(Squad.class, "squad.name").getName());
+        assertEquals("setName", Beans.getPropSetter(Squad.class, "Squad.name").getName());
+        assertEquals("name", Beans.getPropField(Squad.class, "Squad.name").getName());
+    }
+
+    public static class BoxedAccessorOverPublicIntBean {
+        public int value;
+        protected Integer boxed = 7;
+
+        public Integer getValue() {
+            return boxed;
+        }
+
+        public void setValue(final Integer value) {
+            this.boxed = value * 10;
+        }
+    }
+
+    @com.landawn.abacus.annotation.AccessFieldByMethod
+    public static class BoxedAccessorModeOverPublicIntBean {
+        public int value;
+        protected Integer boxed = 7;
+
+        public Integer getValue() {
+            return boxed;
+        }
+
+        public void setValue(final Integer value) {
+            this.boxed = value * 10;
+        }
+    }
+
+    public static class PublicItemsBase {
+        public Collection<String> items = new ArrayList<>();
+    }
+
+    public static class NarrowerAccessorOverPublicItemsSub extends PublicItemsBase {
+        protected List<String> mine = new ArrayList<>(List.of("x"));
+
+        public List<String> getItems() {
+            return mine;
+        }
+
+        public void setItems(final List<String> items) {
+            this.mine = items;
+        }
+    }
+
+    @com.landawn.abacus.annotation.AccessFieldByMethod
+    public static class NarrowerAccessorModeOverPublicItemsSub extends PublicItemsBase {
+        protected List<String> mine = new ArrayList<>(List.of("x"));
+
+        public List<String> getItems() {
+            return mine;
+        }
+
+        public void setItems(final List<String> items) {
+            this.mine = items;
+        }
+    }
+
+    public static class UnrelatedCollectionAccessorOverPublicListBean {
+        public List<String> items = new ArrayList<>(List.of("f"));
+
+        public Set<String> getItems() {
+            return Set.of("g");
+        }
+
+        public void setItems(final Set<String> items) {
+            this.items = new ArrayList<>(List.of("set"));
+        }
+    }
+
+    // Regression of the isClaimedByIncompatibleBareField guard: a boxed getter/setter over a primitive public field is
+    // compatible with it (int vs Integer), so the accessors are still found. In field mode the field stays the storage.
+    @Test
+    public void testPublicPrimitiveField_boxedAccessorsStayPaired_fieldMode() throws Exception {
+        final Class<BoxedAccessorOverPublicIntBean> cls = BoxedAccessorOverPublicIntBean.class;
+        assertEquals(cls.getMethod("getValue"), Beans.getPropGetter(cls, "value"));
+        assertEquals(cls.getMethod("setValue", Integer.class), Beans.getPropSetter(cls, "value"));
+        assertEquals(cls.getDeclaredField("value"), Beans.getPropField(cls, "value"));
+        assertEquals(List.of("value"), Beans.getPropNameList(cls));
+
+        final BoxedAccessorOverPublicIntBean bean = new BoxedAccessorOverPublicIntBean();
+        bean.value = 3;
+        assertEquals(Integer.valueOf(3), Beans.<Integer> getPropValue(bean, "value"));
+        Beans.setPropValue(bean, "value", 5);
+        assertEquals(5, bean.value);
+        assertEquals(Integer.valueOf(7), bean.boxed);
+        assertEquals(Map.of("value", 5), Beans.beanToMap(bean));
+
+        final BoxedAccessorOverPublicIntBean fromMap = Beans.mapToBean(Beans.beanToMap(bean), cls);
+        assertEquals(5, fromMap.value);
+        assertEquals(Integer.valueOf(7), fromMap.boxed);
+    }
+
+    // Same bean shape under @AccessFieldByMethod: the boxed accessors are the property's accessors. Before the fix
+    // getPropValue/beanToMap threw NullPointerException, setPropValue reported a read-only property and mapToBean dropped the value.
+    @Test
+    public void testPublicPrimitiveField_boxedAccessorsStayPaired_accessorMode() throws Exception {
+        final Class<BoxedAccessorModeOverPublicIntBean> cls = BoxedAccessorModeOverPublicIntBean.class;
+        assertEquals(cls.getMethod("getValue"), Beans.getPropGetter(cls, "value"));
+        assertEquals(cls.getMethod("setValue", Integer.class), Beans.getPropSetter(cls, "value"));
+        assertEquals(List.of("value"), Beans.getPropNameList(cls));
+
+        final BoxedAccessorModeOverPublicIntBean bean = new BoxedAccessorModeOverPublicIntBean();
+        bean.value = 3;
+        assertEquals(Integer.valueOf(7), Beans.<Integer> getPropValue(bean, "value"));
+        Beans.setPropValue(bean, "value", 5);
+        assertEquals(3, bean.value);
+        assertEquals(Integer.valueOf(50), bean.boxed);
+        assertEquals(Map.of("value", 50), Beans.beanToMap(bean));
+
+        final BoxedAccessorModeOverPublicIntBean fromMap = Beans.mapToBean(Map.of("value", 4), cls);
+        assertEquals(0, fromMap.value);
+        assertEquals(Integer.valueOf(40), fromMap.boxed);
+        assertEquals(Map.of("value", 40), Beans.beanToMap(fromMap));
+    }
+
+    // Regression of the isClaimedByIncompatibleBareField guard: a subclass accessor of a NARROWER type than the inherited
+    // public field (Collection field, List accessors) is compatible with it. In field mode the field stays the storage.
+    @Test
+    public void testInheritedPublicField_narrowerSubclassAccessorsStayPaired_fieldMode() throws Exception {
+        final Class<NarrowerAccessorOverPublicItemsSub> cls = NarrowerAccessorOverPublicItemsSub.class;
+        assertEquals(cls.getMethod("getItems"), Beans.getPropGetter(cls, "items"));
+        assertEquals(cls.getMethod("setItems", List.class), Beans.getPropSetter(cls, "items"));
+        assertEquals(PublicItemsBase.class.getDeclaredField("items"), Beans.getPropField(cls, "items"));
+        assertEquals(List.of("items"), Beans.getPropNameList(cls));
+
+        final NarrowerAccessorOverPublicItemsSub bean = new NarrowerAccessorOverPublicItemsSub();
+        assertEquals(List.of(), Beans.getPropValue(bean, "items"));
+        Beans.setPropValue(bean, "items", new ArrayList<>(List.of("a")));
+        assertEquals(List.of("a"), bean.items);
+        assertEquals(List.of("x"), bean.mine);
+        assertEquals(Map.of("items", List.of("a")), Beans.beanToMap(bean));
+
+        final NarrowerAccessorOverPublicItemsSub fromMap = Beans.mapToBean(Beans.beanToMap(bean), cls);
+        assertEquals(List.of("a"), fromMap.items);
+        assertEquals(List.of("x"), fromMap.mine);
+    }
+
+    // Same hierarchy under @AccessFieldByMethod: the narrower subclass accessors are the property's accessors.
+    @Test
+    public void testInheritedPublicField_narrowerSubclassAccessorsStayPaired_accessorMode() throws Exception {
+        final Class<NarrowerAccessorModeOverPublicItemsSub> cls = NarrowerAccessorModeOverPublicItemsSub.class;
+        assertEquals(cls.getMethod("getItems"), Beans.getPropGetter(cls, "items"));
+        assertEquals(cls.getMethod("setItems", List.class), Beans.getPropSetter(cls, "items"));
+        assertEquals(List.of("items"), Beans.getPropNameList(cls));
+
+        final NarrowerAccessorModeOverPublicItemsSub bean = new NarrowerAccessorModeOverPublicItemsSub();
+        assertEquals(List.of("x"), Beans.getPropValue(bean, "items"));
+        Beans.setPropValue(bean, "items", new ArrayList<>(List.of("a")));
+        assertEquals(List.of("a"), bean.mine);
+        assertEquals(List.of(), bean.items);
+        assertEquals(Map.of("items", List.of("a")), Beans.beanToMap(bean));
+
+        final NarrowerAccessorModeOverPublicItemsSub fromMap = Beans.mapToBean(Beans.beanToMap(bean), cls);
+        assertEquals(List.of("a"), fromMap.mine);
+        assertEquals(List.of(), fromMap.items);
+
+        // The superclass on its own is still a bare-field property.
+        assertNull(Beans.getPropGetter(PublicItemsBase.class, "items"));
+        assertEquals(PublicItemsBase.class.getDeclaredField("items"), Beans.getPropField(PublicItemsBase.class, "items"));
+    }
+
+    // Accessors of an UNRELATED type (neither assignable from the other once primitives are wrapped) are still not fused
+    // with the bare public field: int vs String (existing beans above) and List vs Set.
+    @Test
+    public void testPublicField_unrelatedAccessorTypeIsStillNotFused() throws Exception {
+        assertNull(Beans.getPropGetter(PublicIntWithIncompatibleAccessorBean.class, "value"));
+        assertNull(Beans.getPropSetter(PublicIntWithIncompatibleAccessorBean.class, "value"));
+        assertNull(Beans.getPropGetter(IncompatibleAccessorOverPublicIntSub.class, "value"));
+
+        final Class<UnrelatedCollectionAccessorOverPublicListBean> cls = UnrelatedCollectionAccessorOverPublicListBean.class;
+        assertNull(Beans.getPropGetter(cls, "items"));
+        assertNull(Beans.getPropSetter(cls, "items"));
+        assertEquals(cls.getDeclaredField("items"), Beans.getPropField(cls, "items"));
+
+        final UnrelatedCollectionAccessorOverPublicListBean bean = new UnrelatedCollectionAccessorOverPublicListBean();
+        assertEquals(Map.of("items", List.of("f")), Beans.beanToMap(bean));
+        Beans.setPropValue(bean, "items", new ArrayList<>(List.of("a")));
+        assertEquals(List.of("a"), bean.items);
+        assertEquals(List.of("b"), Beans.mapToBean(Map.of("items", List.of("b")), cls).items);
+    }
+
+    // ---- isClaimedByIncompatibleBareField: numeric primitive/wrapper pairs and @AccessFieldByMethod ----
+
+    public static class WideningAccessorOverPublicIntBean {
+        public int count = 1;
+
+        public long getCount() {
+            return count * 10L;
+        }
+
+        public void setCount(final long count) {
+            this.count = (int) (count / 10);
+        }
+    }
+
+    @com.landawn.abacus.annotation.AccessFieldByMethod
+    public static class WideningAccessorModeOverPublicIntBean {
+        public int count = 1;
+
+        public long getCount() {
+            return count * 10L;
+        }
+
+        public void setCount(final long count) {
+            this.count = (int) (count / 10);
+        }
+    }
+
+    public static class WideningAccessorOverAnnotatedPublicIntBean {
+        @com.landawn.abacus.annotation.AccessFieldByMethod
+        public int count = 1;
+
+        public long getCount() {
+            return count * 10L;
+        }
+
+        public void setCount(final long count) {
+            this.count = (int) (count / 10);
+        }
+    }
+
+    public static class PrimitiveAccessorOverPublicIntegerBean {
+        public Integer value = 1;
+        protected int seen = 7;
+
+        public int getValue() {
+            return seen;
+        }
+
+        public void setValue(final int value) {
+            this.seen = value * 10;
+        }
+    }
+
+    @com.landawn.abacus.annotation.AccessFieldByMethod
+    public static class PrimitiveAccessorModeOverPublicIntegerBean extends PrimitiveAccessorOverPublicIntegerBean {
+    }
+
+    public static class PublicListBase {
+        public List<String> items = new ArrayList<>(List.of("f"));
+    }
+
+    public static class WiderAccessorOverPublicListSub extends PublicListBase {
+        protected Collection<String> mine = new ArrayList<>(List.of("g"));
+
+        public Collection<String> getItems() {
+            return mine;
+        }
+
+        public void setItems(final Collection<String> items) {
+            this.mine = items;
+        }
+    }
+
+    @com.landawn.abacus.annotation.AccessFieldByMethod
+    public static class WiderAccessorModeOverPublicListSub extends WiderAccessorOverPublicListSub {
+    }
+
+    @com.landawn.abacus.annotation.AccessFieldByMethod
+    public static class UnrelatedAccessorModeOverPublicIntBean {
+        public int value = 1;
+        protected String text = "g";
+
+        public String getValue() {
+            return text;
+        }
+
+        public void setValue(final String value) {
+            this.text = value;
+        }
+    }
+
+    public static class GetterLevelAccessorModeOverPublicIntBean {
+        public int count = 1;
+        protected long seen = -1;
+
+        @com.landawn.abacus.annotation.AccessFieldByMethod
+        public long getCount() {
+            return 20L;
+        }
+
+        public void setCount(final long count) {
+            this.seen = count;
+        }
+    }
+
+    public static class SetterLevelUnrelatedAccessorModeOverPublicIntBean {
+        public int value = 1;
+        protected String text = "g";
+
+        public String getValue() {
+            return text;
+        }
+
+        @com.landawn.abacus.annotation.AccessFieldByMethod
+        public void setValue(final String value) {
+            this.text = value;
+        }
+    }
+
+    // A getter/setter of another numeric primitive type (int field, long accessors) is related to the bare public field
+    // and stays the property's accessor pair, as in r141. In field mode the field is still the storage.
+    @Test
+    public void testPublicIntField_wideningAccessorsStayPaired_fieldMode() throws Exception {
+        final Class<WideningAccessorOverPublicIntBean> cls = WideningAccessorOverPublicIntBean.class;
+        assertEquals(cls.getMethod("getCount"), Beans.getPropGetter(cls, "count"));
+        assertEquals(cls.getMethod("setCount", long.class), Beans.getPropSetter(cls, "count"));
+        assertEquals(cls.getDeclaredField("count"), Beans.getPropField(cls, "count"));
+        assertEquals(List.of("count"), Beans.getPropNameList(cls));
+
+        final WideningAccessorOverPublicIntBean bean = new WideningAccessorOverPublicIntBean();
+        assertEquals(Integer.valueOf(1), Beans.<Object> getPropValue(bean, "count"));
+        Beans.setPropValue(bean, "count", 5);
+        assertEquals(5, bean.count);
+        assertEquals(Map.of("count", 5), Beans.beanToMap(bean));
+        assertEquals(6, Beans.mapToBean(Map.of("count", 6), cls).count);
+        assertEquals("{\"count\": 5}", N.toJson(bean));
+    }
+
+    // Same shape with @AccessFieldByMethod on the class: every operation goes through the long accessors, as in r141.
+    // Without the numeric rule the getter was dropped and getPropValue/beanToMap/mapToBean/N.toJson threw
+    // NullPointerException while setPropValue reported a read-only property.
+    @Test
+    public void testPublicIntField_wideningAccessorsStayPaired_classLevelAccessFieldByMethod() throws Exception {
+        final Class<WideningAccessorModeOverPublicIntBean> cls = WideningAccessorModeOverPublicIntBean.class;
+        assertEquals(cls.getMethod("getCount"), Beans.getPropGetter(cls, "count"));
+        assertEquals(cls.getMethod("setCount", long.class), Beans.getPropSetter(cls, "count"));
+        assertEquals(List.of("count"), Beans.getPropNameList(cls));
+
+        final WideningAccessorModeOverPublicIntBean bean = new WideningAccessorModeOverPublicIntBean();
+        assertEquals(Long.valueOf(10), Beans.<Object> getPropValue(bean, "count"));
+        Beans.setPropValue(bean, "count", 50L);
+        assertEquals(5, bean.count);
+        assertEquals(Map.of("count", 50L), Beans.beanToMap(bean));
+        assertEquals(7, Beans.mapToBean(Map.of("count", 70L), cls).count);
+        assertEquals("{\"count\": 50}", N.toJson(bean));
+    }
+
+    // Same shape with @AccessFieldByMethod on the public field only.
+    @Test
+    public void testPublicIntField_wideningAccessorsStayPaired_fieldLevelAccessFieldByMethod() throws Exception {
+        final Class<WideningAccessorOverAnnotatedPublicIntBean> cls = WideningAccessorOverAnnotatedPublicIntBean.class;
+        assertEquals(cls.getMethod("getCount"), Beans.getPropGetter(cls, "count"));
+        assertEquals(cls.getMethod("setCount", long.class), Beans.getPropSetter(cls, "count"));
+        assertEquals(List.of("count"), Beans.getPropNameList(cls));
+
+        final WideningAccessorOverAnnotatedPublicIntBean bean = new WideningAccessorOverAnnotatedPublicIntBean();
+        assertEquals(Long.valueOf(10), Beans.<Object> getPropValue(bean, "count"));
+        Beans.setPropValue(bean, "count", 50L);
+        assertEquals(5, bean.count);
+        assertEquals(Map.of("count", 50L), Beans.beanToMap(bean));
+        assertEquals(7, Beans.mapToBean(Map.of("count", 70L), cls).count);
+        assertEquals("{\"count\": 50}", N.toJson(bean));
+    }
+
+    // Reverse of the boxed-accessor case: an Integer public field with int accessors, in field mode and under
+    // @AccessFieldByMethod.
+    @Test
+    public void testPublicIntegerField_primitiveAccessorsStayPaired() throws Exception {
+        final Class<PrimitiveAccessorOverPublicIntegerBean> cls = PrimitiveAccessorOverPublicIntegerBean.class;
+        assertEquals(cls.getMethod("getValue"), Beans.getPropGetter(cls, "value"));
+        assertEquals(cls.getMethod("setValue", int.class), Beans.getPropSetter(cls, "value"));
+        assertEquals(cls.getDeclaredField("value"), Beans.getPropField(cls, "value"));
+
+        final PrimitiveAccessorOverPublicIntegerBean bean = new PrimitiveAccessorOverPublicIntegerBean();
+        assertEquals(Integer.valueOf(1), Beans.<Integer> getPropValue(bean, "value"));
+        Beans.setPropValue(bean, "value", 5);
+        assertEquals(Integer.valueOf(5), bean.value);
+        assertEquals(7, bean.seen);
+        assertEquals(Map.of("value", 5), Beans.beanToMap(bean));
+        assertEquals(Integer.valueOf(6), Beans.mapToBean(Map.of("value", 6), cls).value);
+        assertEquals("{\"value\": 5}", N.toJson(bean));
+
+        final Class<PrimitiveAccessorModeOverPublicIntegerBean> modeCls = PrimitiveAccessorModeOverPublicIntegerBean.class;
+        assertEquals(cls.getMethod("getValue"), Beans.getPropGetter(modeCls, "value"));
+        assertEquals(cls.getMethod("setValue", int.class), Beans.getPropSetter(modeCls, "value"));
+
+        final PrimitiveAccessorModeOverPublicIntegerBean modeBean = new PrimitiveAccessorModeOverPublicIntegerBean();
+        assertEquals(Integer.valueOf(7), Beans.<Integer> getPropValue(modeBean, "value"));
+        Beans.setPropValue(modeBean, "value", 5);
+        assertEquals(Integer.valueOf(1), modeBean.value);
+        assertEquals(50, modeBean.seen);
+        assertEquals(Map.of("value", 50), Beans.beanToMap(modeBean));
+        assertEquals(60, Beans.mapToBean(Map.of("value", 6), modeCls).seen);
+        assertEquals("{\"value\": 50}", N.toJson(modeBean));
+    }
+
+    // Reverse of the narrower-accessor case: an inherited List public field with WIDER Collection accessors in the
+    // subclass, in field mode and under @AccessFieldByMethod.
+    @Test
+    public void testInheritedPublicField_widerSubclassAccessorsStayPaired() throws Exception {
+        final Class<WiderAccessorOverPublicListSub> cls = WiderAccessorOverPublicListSub.class;
+        assertEquals(cls.getMethod("getItems"), Beans.getPropGetter(cls, "items"));
+        assertEquals(cls.getMethod("setItems", Collection.class), Beans.getPropSetter(cls, "items"));
+        assertEquals(PublicListBase.class.getDeclaredField("items"), Beans.getPropField(cls, "items"));
+
+        final WiderAccessorOverPublicListSub bean = new WiderAccessorOverPublicListSub();
+        assertEquals(List.of("f"), Beans.getPropValue(bean, "items"));
+        Beans.setPropValue(bean, "items", new ArrayList<>(List.of("a")));
+        assertEquals(List.of("a"), bean.items);
+        assertEquals(List.of("g"), bean.mine);
+        assertEquals(Map.of("items", List.of("a")), Beans.beanToMap(bean));
+        assertEquals(List.of("b"), Beans.mapToBean(Map.of("items", new ArrayList<>(List.of("b"))), cls).items);
+        assertEquals("{\"items\": [\"a\"]}", N.toJson(bean));
+
+        final Class<WiderAccessorModeOverPublicListSub> modeCls = WiderAccessorModeOverPublicListSub.class;
+        assertEquals(cls.getMethod("getItems"), Beans.getPropGetter(modeCls, "items"));
+        assertEquals(cls.getMethod("setItems", Collection.class), Beans.getPropSetter(modeCls, "items"));
+
+        final WiderAccessorModeOverPublicListSub modeBean = new WiderAccessorModeOverPublicListSub();
+        assertEquals(List.of("g"), Beans.getPropValue(modeBean, "items"));
+        Beans.setPropValue(modeBean, "items", new ArrayList<>(List.of("a")));
+        assertEquals(List.of("f"), modeBean.items);
+        assertEquals(List.of("a"), modeBean.mine);
+        assertEquals(Map.of("items", List.of("a")), Beans.beanToMap(modeBean));
+        assertEquals(List.of("b"), Beans.mapToBean(Map.of("items", new ArrayList<>(List.of("b"))), modeCls).mine);
+        assertEquals("{\"items\": [\"a\"]}", N.toJson(modeBean));
+    }
+
+    // Under @AccessFieldByMethod the field may not be accessed directly, so even accessors of an UNRELATED type (int
+    // field, String accessors) stay the property's accessors, exactly as in r141: values are read and written through
+    // them. Dropping the getter left the property listed but unusable (NullPointerException on reads, read-only on writes).
+    @Test
+    public void testPublicField_unrelatedAccessorsAreKeptUnderClassLevelAccessFieldByMethod() throws Exception {
+        final Class<UnrelatedAccessorModeOverPublicIntBean> cls = UnrelatedAccessorModeOverPublicIntBean.class;
+        assertEquals(cls.getMethod("getValue"), Beans.getPropGetter(cls, "value"));
+        assertEquals(cls.getMethod("setValue", String.class), Beans.getPropSetter(cls, "value"));
+        assertEquals(cls.getDeclaredField("value"), Beans.getPropField(cls, "value"));
+        assertEquals(List.of("value"), Beans.getPropNameList(cls));
+
+        final UnrelatedAccessorModeOverPublicIntBean bean = new UnrelatedAccessorModeOverPublicIntBean();
+        assertEquals("g", Beans.getPropValue(bean, "value"));
+        assertEquals(Map.of("value", "g"), Beans.beanToMap(bean));
+        assertEquals(1, bean.value);
+    }
+
+    // @AccessFieldByMethod on the getter (or on the setter) alone restricts the property to its accessors too: reads use
+    // the getter and writes the setter, as in r141, whether the accessor type is numeric (long) or unrelated (String).
+    @Test
+    public void testPublicField_accessorsAreKeptUnderMethodLevelAccessFieldByMethod() throws Exception {
+        final Class<GetterLevelAccessorModeOverPublicIntBean> cls = GetterLevelAccessorModeOverPublicIntBean.class;
+        assertEquals(cls.getMethod("getCount"), Beans.getPropGetter(cls, "count"));
+        assertEquals(cls.getMethod("setCount", long.class), Beans.getPropSetter(cls, "count"));
+
+        final GetterLevelAccessorModeOverPublicIntBean bean = new GetterLevelAccessorModeOverPublicIntBean();
+        assertEquals(Long.valueOf(20), Beans.<Object> getPropValue(bean, "count"));
+        Beans.setPropValue(bean, "count", 50L);
+        assertEquals(1, bean.count);
+        assertEquals(50L, bean.seen);
+        assertEquals(Map.of("count", 20L), Beans.beanToMap(bean));
+        assertEquals(70L, Beans.mapToBean(Map.of("count", 70L), cls).seen);
+        assertEquals("{\"count\": 20}", N.toJson(bean));
+
+        final Class<SetterLevelUnrelatedAccessorModeOverPublicIntBean> setterCls = SetterLevelUnrelatedAccessorModeOverPublicIntBean.class;
+        assertEquals(setterCls.getMethod("getValue"), Beans.getPropGetter(setterCls, "value"));
+        assertEquals(setterCls.getMethod("setValue", String.class), Beans.getPropSetter(setterCls, "value"));
+
+        final SetterLevelUnrelatedAccessorModeOverPublicIntBean setterBean = new SetterLevelUnrelatedAccessorModeOverPublicIntBean();
+        assertEquals("g", Beans.getPropValue(setterBean, "value"));
+        assertEquals(Map.of("value", "g"), Beans.beanToMap(setterBean));
+        assertEquals(1, setterBean.value);
+    }
+
+    public interface GenericValueHolder<T> {
+        T getValue();
+
+        void setValue(T value);
+    }
+
+    public static class IntValueBox implements GenericValueHolder<Integer> {
+        private Integer value;
+
+        @Override
+        public Integer getValue() {
+            return value;
+        }
+
+        @Override
+        public void setValue(final Integer value) {
+            this.value = value;
+        }
+    }
+
+    public static class AcronymAndWidenedBean {
+        private String URL;
+        private ArrayList<String> _items;
+
+        public String getURL() {
+            return URL;
+        }
+
+        public void setURL(final String url) {
+            this.URL = url;
+        }
+
+        public List<String> getItems() {
+            return _items;
+        }
+
+        public void setItems(final ArrayList<String> items) {
+            this._items = items;
+        }
+    }
+
+    public static class NonBeanSubBase {
+        private String inherited;
+
+        public String getInherited() {
+            return inherited;
+        }
+
+        public void setInherited(final String inherited) {
+            this.inherited = inherited;
+        }
+    }
+
+    public static class RegisteredNonBeanSub extends NonBeanSubBase {
+        private String own;
+
+        public String getOwn() {
+            return own;
+        }
+
+        public void setOwn(final String own) {
+            this.own = own;
+        }
+    }
+
+    public static class CyclicNodeBean {
+        private String name;
+        private CyclicNodeBean parent;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public CyclicNodeBean getParent() {
+            return parent;
+        }
+
+        public void setParent(final CyclicNodeBean parent) {
+            this.parent = parent;
+        }
+    }
+
+    public static abstract class SelfExtendingAbstractImmutable {
+        protected String label;
+
+        public String getLabel() {
+            return label;
+        }
+
+        public static Builder builder() {
+            return new Builder();
+        }
+
+        public static final class Impl extends SelfExtendingAbstractImmutable {
+            public Impl(final String label) {
+                this.label = label;
+            }
+        }
+
+        public static final class Builder extends SelfExtendingAbstractImmutable {
+            public Builder label(final String label) {
+                this.label = label;
+                return this;
+            }
+
+            public SelfExtendingAbstractImmutable build() {
+                return new Impl(label);
+            }
+        }
+    }
+
+    public record ImmutableLeafRecord(String tag) {
+    }
+
+    public static class MutableOuterWithImmutableLeaf {
+        private ImmutableLeafRecord leaf;
+
+        public ImmutableLeafRecord getLeaf() {
+            return leaf;
+        }
+
+        public void setLeaf(final ImmutableLeafRecord leaf) {
+            this.leaf = leaf;
+        }
+    }
+
+    @Test
+    public void testWave9Regression_bridgesNonBeanSubAcronymCycleBuilderClearProps() throws Exception {
+        // Synthetic bridge methods must not beat concrete generic getter/setter.
+        assertEquals(Integer.class, Beans.getPropGetter(IntValueBox.class, "value").getReturnType());
+        assertEquals(Integer.class, Beans.getPropSetter(IntValueBox.class, "value").getParameterTypes()[0]);
+        assertNotNull(Beans.getPropField(IntValueBox.class, "value"));
+
+        // Acronym field and widened getter return type resolution.
+        assertEquals("URL", Beans.getPropNameByMethod(AcronymAndWidenedBean.class.getMethod("getURL")));
+        assertEquals("_items", Beans.getPropNameByMethod(AcronymAndWidenedBean.class.getMethod("getItems")));
+
+        // Directly registered non-bean subclass must not leak superclass properties.
+        Beans.registerNonBeanClass(RegisteredNonBeanSub.class);
+        assertFalse(Beans.isBeanClass(RegisteredNonBeanSub.class));
+        assertTrue(Beans.getPropNameList(RegisteredNonBeanSub.class).isEmpty());
+
+        // Cyclic map must throw IllegalArgumentException instead of StackOverflowError.
+        final Map<String, Object> cyclic = new HashMap<>();
+        cyclic.put("name", "root");
+        cyclic.put("parent", cyclic);
+        assertThrows(IllegalArgumentException.class, () -> Beans.mapToBean(cyclic, CyclicNodeBean.class));
+        assertThrows(IllegalArgumentException.class, () -> Beans.mapToBean(cyclic, List.of("parent"), CyclicNodeBean.class));
+
+        // copyAs must succeed when an immutable bean's builder extends the abstract bean class itself.
+        final SelfExtendingAbstractImmutable original = SelfExtendingAbstractImmutable.builder().label("hello").build();
+        final SelfExtendingAbstractImmutable copied = Beans.copyAs(original, SelfExtendingAbstractImmutable.class);
+        assertEquals("hello", copied.getLabel());
+
+        // clearProps must reject a nested path targeting an immutable record property.
+        final MutableOuterWithImmutableLeaf outer = new MutableOuterWithImmutableLeaf();
+        outer.setLeaf(new ImmutableLeafRecord("keep"));
+        assertThrows(UnsupportedOperationException.class, () -> Beans.clearProps(outer, List.of("leaf.tag")));
+        assertEquals("keep", outer.getLeaf().tag());
+    }
+
+    public static class DottedMidBean {
+        private CyclicNodeBean inner;
+
+        public CyclicNodeBean getInner() {
+            return inner;
+        }
+
+        public void setInner(final CyclicNodeBean inner) {
+            this.inner = inner;
+        }
+    }
+
+    public static class DottedRootBean {
+        private DottedMidBean mid;
+
+        public DottedMidBean getMid() {
+            return mid;
+        }
+
+        public void setMid(final DottedMidBean mid) {
+            this.mid = mid;
+        }
+    }
+
+    public static class GenericNestedBox<T> {
+        private T item;
+
+        public T getItem() {
+            return item;
+        }
+
+        public void setItem(final T item) {
+            this.item = item;
+        }
+    }
+
+    public static class OuterWithParameterizedBox {
+        private GenericNestedBox<Integer> box;
+
+        public GenericNestedBox<Integer> getBox() {
+            return box;
+        }
+
+        public void setBox(final GenericNestedBox<Integer> box) {
+            this.box = box;
+        }
+    }
+
+    @SuppressWarnings("serial")
+    public static class CustomDateSubclass extends java.util.Date {
+    }
+
+    @SuppressWarnings("serial")
+    public static class CustomCalendarSubclass extends java.util.GregorianCalendar {
+    }
+
+    public static class CustomTemporalSubBean {
+        private CustomDateSubclass customDate;
+        private CustomCalendarSubclass customCal;
+        private String label;
+
+        public CustomDateSubclass getCustomDate() {
+            return customDate;
+        }
+
+        public void setCustomDate(final CustomDateSubclass customDate) {
+            this.customDate = customDate;
+        }
+
+        public CustomCalendarSubclass getCustomCal() {
+            return customCal;
+        }
+
+        public void setCustomCal(final CustomCalendarSubclass customCal) {
+            this.customCal = customCal;
+        }
+
+        public String getLabel() {
+            return label;
+        }
+
+        public void setLabel(final String label) {
+            this.label = label;
+        }
+    }
+
+    @Test
+    public void testDottedNestedMapConversionCyclicGuardParameterizedRandomBeanAndCustomTemporalSubclasses() {
+        // 1. Dotted key with nested Map value converts to leaf bean, and rejects cyclic nested Map
+        final Map<String, Object> validDotted = new HashMap<>();
+        validDotted.put("mid.inner", Map.of("name", "leafVal"));
+        final DottedRootBean converted = Beans.mapToBean(validDotted, DottedRootBean.class);
+        assertNotNull(converted.getMid());
+        assertNotNull(converted.getMid().getInner());
+        assertEquals("leafVal", converted.getMid().getInner().getName());
+
+        final Map<String, Object> cyclicLeaf = new HashMap<>();
+        cyclicLeaf.put("name", "cycle");
+        cyclicLeaf.put("parent", cyclicLeaf);
+        final Map<String, Object> cyclicDotted = Map.of("mid.inner", cyclicLeaf);
+        assertThrows(IllegalArgumentException.class, () -> Beans.mapToBean(cyclicDotted, DottedRootBean.class));
+        assertThrows(IllegalArgumentException.class, () -> Beans.mapToBean(cyclicDotted, List.of("mid.inner"), DottedRootBean.class));
+
+        // 2. newRandomBean preserves ParameterizedType on nested generic bean
+        final OuterWithParameterizedBox randomOuter = Beans.newRandomBean(OuterWithParameterizedBox.class);
+        assertNotNull(randomOuter.getBox());
+        org.junit.jupiter.api.Assertions.assertInstanceOf(Integer.class, randomOuter.getBox().getItem());
+
+        // 3. randomize does not fail on custom Date / Calendar subclasses
+        final CustomTemporalSubBean temporalBean = new CustomTemporalSubBean();
+        Beans.randomize(temporalBean);
+        assertNotNull(temporalBean.getLabel());
+    }
+
+    public static class OptionalLeafChild {
+        private java.util.Optional<String> apartment;
+
+        public java.util.Optional<String> getApartment() {
+            return apartment;
+        }
+
+        public void setApartment(final java.util.Optional<String> apartment) {
+            this.apartment = apartment;
+        }
+    }
+
+    public static class OptionalLeafOrder {
+        private OptionalLeafChild address;
+
+        public OptionalLeafChild getAddress() {
+            return address;
+        }
+
+        public void setAddress(final OptionalLeafChild address) {
+            this.address = address;
+        }
+    }
+
+    public static class GenericValueBox<T> {
+        private T value;
+
+        public T getValue() {
+            return value;
+        }
+
+        public void setValue(final T value) {
+            this.value = value;
+        }
+    }
+
+    public static class InheritedIntValueBox extends GenericValueBox<Integer> {
+    }
+
+    public static class GenericArrayValueBox<T> {
+        private T[] values;
+
+        public T[] getValues() {
+            return values;
+        }
+
+        public void setValues(final T[] values) {
+            this.values = values;
+        }
+    }
+
+    public static class InheritedIntegerArrayBox extends GenericArrayValueBox<Integer> {
+    }
+
+    @com.landawn.abacus.annotation.AccessFieldByMethod
+    public static class ReentrantSetterNode {
+        private String tag;
+        private ReentrantSetterNode next;
+
+        public String getTag() {
+            return tag;
+        }
+
+        public void setTag(final String tag) {
+            this.tag = tag;
+            // Runs inside the outer newRandomBean (the class-level @AccessFieldByMethod makes randomize call setters).
+            Beans.randomize(new ReentrantSetterNode(), List.of("next"));
+        }
+
+        public ReentrantSetterNode getNext() {
+            return next;
+        }
+
+        public void setNext(final ReentrantSetterNode next) {
+            this.next = next;
+        }
+    }
+
+    public static class BuilderHolderOuter {
+        private BuilderOuterBean holder;
+
+        public BuilderOuterBean getHolder() {
+            return holder;
+        }
+
+        public void setHolder(final BuilderOuterBean holder) {
+            this.holder = holder;
+        }
+    }
+
+    public static class AliasSourceBean {
+        @com.landawn.abacus.annotation.JsonXmlField(aliases = { "fullName" })
+        private String name;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    // @Entity makes the getter-only "name" a registered read-only property (without it, getName() is no property at all and
+    // the alias fallback below would never be needed).
+    @com.landawn.abacus.annotation.Entity
+    public static class AliasTargetBean {
+        private String fullName;
+
+        public String getName() {
+            return "computed";
+        }
+
+        public String getFullName() {
+            return fullName;
+        }
+
+        public void setFullName(final String fullName) {
+            this.fullName = fullName;
+        }
+    }
+
+    public static class MutableChildOuter {
+        private String title;
+        private SimpleBean child;
+
+        public String getTitle() {
+            return title;
+        }
+
+        public void setTitle(final String title) {
+            this.title = title;
+        }
+
+        public SimpleBean getChild() {
+            return child;
+        }
+
+        public void setChild(final SimpleBean child) {
+            this.child = child;
+        }
+    }
+
+    public static class OptionalDetail {
+    }
+
+    public static class OptionalDetailHolder {
+        private List<OptionalDetail> items;
+
+        public List<OptionalDetail> getItems() {
+            return items;
+        }
+
+        public void setItems(final List<OptionalDetail> items) {
+            this.items = items;
+        }
+    }
+
+    public static class ParameterizedSetterBean {
+        private List<String> names;
+
+        public List<String> getNames() {
+            return names;
+        }
+
+        public void setNames(final List<String> names) {
+            this.names = names;
+        }
+    }
+
+    @com.landawn.abacus.annotation.Entity
+    public static final class ImmutableDerivedPoint {
+        private final int x;
+        private final int y;
+
+        public ImmutableDerivedPoint(final int x, final int y) {
+            this.x = x;
+            this.y = y;
+        }
+
+        public int getX() {
+            return x;
+        }
+
+        public int getY() {
+            return y;
+        }
+
+        public int getSum() {
+            return x + y;
+        }
+    }
+
+    @com.landawn.abacus.annotation.Entity
+    public static abstract class AbstractCtorEntity {
+        private final String id;
+
+        protected AbstractCtorEntity(final String id) {
+            this.id = id;
+        }
+
+        public String getId() {
+            return id;
+        }
+    }
+
+    @com.landawn.abacus.annotation.Entity
+    public static class ComputedEntityChild {
+        private String name;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public String getDisplay() {
+            return "display";
+        }
+    }
+
+    public record ImmutableEntityHolder(ComputedEntityChild child) {
+    }
+
+    public static class RecordHolderOuter {
+        private ImmutableEntityHolder holder;
+
+        public ImmutableEntityHolder getHolder() {
+            return holder;
+        }
+
+        public void setHolder(final ImmutableEntityHolder holder) {
+            this.holder = holder;
+        }
+    }
+
+    public static final class BuilderOuterBean {
+        private final SimpleBean child;
+
+        private BuilderOuterBean(final Builder builder) {
+            this.child = builder.child;
+        }
+
+        public SimpleBean getChild() {
+            return child;
+        }
+
+        public String getComputedTag() {
+            return "tag";
+        }
+
+        public static Builder builder() {
+            return new Builder();
+        }
+
+        public static final class Builder {
+            private SimpleBean child;
+
+            public Builder child(final SimpleBean child) {
+                this.child = child;
+                return this;
+            }
+
+            public BuilderOuterBean build() {
+                return new BuilderOuterBean(this);
+            }
+        }
+    }
+
+    public record ComputedUserRecord(String first, String last) {
+        public String getFullName() {
+            return first + " " + last;
+        }
+    }
+
+    public record MiddleLeafRecord(SimpleBean leaf) {
+    }
+
+    public static class ThreeLevelMutableOuter {
+        private String title;
+        private MiddleLeafRecord mid;
+
+        public String getTitle() {
+            return title;
+        }
+
+        public void setTitle(final String title) {
+            this.title = title;
+        }
+
+        public MiddleLeafRecord getMid() {
+            return mid;
+        }
+
+        public void setMid(final MiddleLeafRecord mid) {
+            this.mid = mid;
+        }
+    }
+
+    public static class BaseAmountBean {
+        private int cents;
+
+        public int getCents() {
+            return cents;
+        }
+
+        public void setCents(final int cents) {
+            this.cents = cents;
+        }
+    }
+
+    public static class OpaqueAmountSubclass extends BaseAmountBean {
+    }
+
+    public static class InvoiceWithAmount {
+        private BaseAmountBean amount;
+
+        public BaseAmountBean getAmount() {
+            return amount;
+        }
+
+        public void setAmount(final BaseAmountBean amount) {
+            this.amount = amount;
+        }
+    }
+
+    public static class ReentrantCycleNode {
+        private String tag;
+        private ReentrantCycleNode next;
+
+        public String getTag() {
+            return tag;
+        }
+
+        public void setTag(final String tag) {
+            this.tag = tag;
+            final ReentrantCycleNode scratch = new ReentrantCycleNode();
+            Beans.randomize(scratch, List.of("next"));
+        }
+
+        public ReentrantCycleNode getNext() {
+            return next;
+        }
+
+        public void setNext(final ReentrantCycleNode next) {
+            this.next = next;
+        }
+    }
+
+    @Test
+    public void testOptionalLeafNullGenericSetterConversionImmutableValidationNonBeanSubclassAndReentrantRandomScope() {
+        // 1. An Optional leaf reads as Optional.empty() both when an intermediate is null and when the reachable leaf itself
+        //    holds null (r162 behaviour, owner decision 2026-11-28)
+        final OptionalLeafOrder unreachableOrder = new OptionalLeafOrder();
+        assertEquals(java.util.Optional.empty(), Beans.getPropValue(unreachableOrder, "address.apartment", false));
+
+        final OptionalLeafOrder nullLeafOrder = new OptionalLeafOrder();
+        nullLeafOrder.setAddress(new OptionalLeafChild());
+        assertEquals(java.util.Optional.empty(), Beans.getPropValue(nullLeafOrder, "address.apartment", false));
+
+        // 2. Inherited generic setter converts incompatible subtype argument instead of causing heap pollution
+        final Method genericSetter = Beans.getPropSetter(InheritedIntValueBox.class, "value");
+        final InheritedIntValueBox intBox = new InheritedIntValueBox();
+        final Object converted = Beans.setPropValue(intBox, genericSetter, "42");
+        assertEquals(Integer.valueOf(42), converted);
+        assertEquals(Integer.valueOf(42), intBox.getValue());
+
+        // 3. Abstract @Entity with constructor and dotted paths through separate builders or immutable intermediates
+        assertThrows(UnsupportedOperationException.class, () -> Beans.mapToBean(Map.of("id", "1"), AbstractCtorEntity.class));
+        assertThrows(UnsupportedOperationException.class, () -> Beans.mapToBean(Map.of("id", "1"), List.of("id"), AbstractCtorEntity.class));
+        assertThrows(UnsupportedOperationException.class, () -> Beans.mapsToBeans(List.of(Map.of("id", "1")), AbstractCtorEntity.class));
+        assertThrows(UnsupportedOperationException.class, () -> Beans.mapsToBeans(List.of(Map.of("id", "1")), List.of("id"), AbstractCtorEntity.class));
+
+        assertThrows(UnsupportedOperationException.class, () -> Beans.mapToBean(Map.of("child.name", "NYC"), BuilderOuterBean.class));
+        assertThrows(UnsupportedOperationException.class, () -> Beans.mapToBean(Map.of("child.name", "NYC"), List.of("child.name"), BuilderOuterBean.class));
+
+        assertThrows(UnsupportedOperationException.class, () -> Beans.mapToBean(Map.of("mid.leaf.name", "x"), ThreeLevelMutableOuter.class));
+
+        final ThreeLevelMutableOuter outerNullMid = new ThreeLevelMutableOuter();
+        outerNullMid.setTitle("keep");
+        assertThrows(UnsupportedOperationException.class, () -> Beans.clearProps(outerNullMid, "title", "mid.leaf.name"));
+        assertEquals("keep", outerNullMid.getTitle());
+
+        final ThreeLevelMutableOuter outerNullLeaf = new ThreeLevelMutableOuter();
+        outerNullLeaf.setTitle("keep2");
+        outerNullLeaf.setMid(new MiddleLeafRecord(null));
+        assertThrows(UnsupportedOperationException.class, () -> Beans.clearProps(outerNullLeaf, "title", "mid.leaf.name"));
+        assertEquals("keep2", outerNullLeaf.getTitle());
+
+        final SimpleBean liveLeaf = new SimpleBean("Alice", 20);
+        final ThreeLevelMutableOuter outerLive = new ThreeLevelMutableOuter();
+        outerLive.setTitle("t");
+        outerLive.setMid(new MiddleLeafRecord(liveLeaf));
+        Beans.clearProps(outerLive, "title", "mid.leaf.name");
+        assertNull(outerLive.getTitle());
+        assertNull(liveLeaf.getName());
+
+        // 4. A record's derived getter is not read-only (read-only means PropInfo.isReadOnlyProperty): strict writes accept and
+        //    ignore it, as in r162 (owner decision 2026-11-28); a builder bean's computed property stays read-only.
+        final ComputedUserRecord ada = new ComputedUserRecord("Ada", "Lovelace");
+        assertEquals(ada, Beans.mapToBean(Map.of("first", "Ada", "last", "Lovelace", "fullName", "X"), false, ComputedUserRecord.class));
+        assertEquals(ada, Beans.copyAs(ada, false, null, ComputedUserRecord.class));
+        assertNotNull(Beans.newRandomBean(ComputedUserRecord.class, List.of("fullName")));
+        assertThrows(IllegalArgumentException.class, () -> Beans.mapToBean(Map.of("computedTag", "x"), false, BuilderOuterBean.class));
+
+        // 5. Subclass registered via registerNonBeanClass is emitted as a leaf in deepBeanToMap / beanToFlatMap / mapBuilder
+        Beans.registerNonBeanClass(OpaqueAmountSubclass.class);
+        final OpaqueAmountSubclass opaque = new OpaqueAmountSubclass();
+        opaque.setCents(500);
+        final InvoiceWithAmount invoice = new InvoiceWithAmount();
+        invoice.setAmount(opaque);
+        assertSame(opaque, Beans.deepBeanToMap(invoice).get("amount"));
+        assertSame(opaque, Beans.beanToFlatMap(invoice).get("amount"));
+        assertSame(opaque, Beans.mapBuilder(invoice).deep().toMap().get("amount"));
+        assertSame(opaque, Beans.mapBuilder(invoice).flat().toMap().get("amount"));
+
+        // 6. Re-entrant randomize preserves outer cycle-detection scope
+        final ReentrantCycleNode randomNode = Beans.newRandomBean(ReentrantCycleNode.class);
+        assertNotNull(randomNode.getTag());
+        assertNull(randomNode.getNext());
+    }
+
+    @Test
+    public void testGenericSetterConversionScopeAndImmutableDerivedGetter() {
+        // A generic-array (T[]) setter erases to Object[]: an argument that is not the subtype's resolved array type is
+        // still converted, as for a type-variable (T) setter.
+        final Method arraySetter = Beans.getPropSetter(InheritedIntegerArrayBox.class, "values");
+        final InheritedIntegerArrayBox arrayBox = new InheritedIntegerArrayBox();
+        Beans.setPropValue(arrayBox, arraySetter, new Object[] { 1, 2 });
+        assertEquals(Integer[].class, ((Object) arrayBox.getValues()).getClass());
+        org.junit.jupiter.api.Assertions.assertArrayEquals(new Integer[] { 1, 2 }, arrayBox.getValues());
+
+        // A parameterized (List<String>) setter erases to its own raw class: the value is passed through unchanged.
+        final Method listSetter = Beans.getPropSetter(ParameterizedSetterBean.class, "names");
+        final ParameterizedSetterBean listBean = new ParameterizedSetterBean();
+        final List<String> names = new ArrayList<>(List.of("a", "b"));
+        Beans.setPropValue(listBean, listSetter, names);
+        assertSame(names, listBean.getNames());
+
+        // An immutable all-args class with a derived getter: x/y are written through the constructor and the computed
+        // "sum" key is skipped in tolerant mode, the same on every call.
+        for (int i = 0; i < 3; i++) {
+            final ImmutableDerivedPoint point = Beans.mapToBean(Map.of("x", 1, "y", 2), ImmutableDerivedPoint.class);
+            assertEquals(1, point.getX());
+            assertEquals(2, point.getY());
+            assertEquals(3, point.getSum());
+
+            final ImmutableDerivedPoint tolerant = Beans.mapToBean(Map.of("x", 3, "y", 4, "sum", 99), true, ImmutableDerivedPoint.class);
+            assertEquals(7, tolerant.getSum());
+        }
+    }
+
+    @Test
+    public void testReentrantRandomizeKeepsOuterCycleScope() {
+        // The outer newRandomBean marks ReentrantSetterNode as in progress; setTag re-enters randomize for the same class.
+        // The inner call must not end the outer scope, so the outer "next" (a cycle back to the class) stays null.
+        final ReentrantSetterNode node = Beans.newRandomBean(ReentrantSetterNode.class);
+        assertNotNull(node.getTag());
+        assertNull(node.getNext());
+    }
+
+    @Test
+    public void testDottedPathThroughImmutableIntermediateFailsTheSameWhateverTheKeyOrder() {
+        // holder is a builder-based (immutable) bean whose computedTag is read-only: the path's immutability is reported
+        // (UnsupportedOperationException) before the leaf's read-only state, so the exception does not depend on key order.
+        assertThrows(UnsupportedOperationException.class, () -> Beans.mapToBean(Map.of("holder.computedTag", "x"), false, BuilderHolderOuter.class));
+
+        final Map<String, Object> readOnlyFirst = new java.util.LinkedHashMap<>();
+        readOnlyFirst.put("holder.computedTag", "x");
+        readOnlyFirst.put("holder.child.name", "n");
+        final Map<String, Object> writableFirst = new java.util.LinkedHashMap<>();
+        writableFirst.put("holder.child.name", "n");
+        writableFirst.put("holder.computedTag", "x");
+        assertThrows(UnsupportedOperationException.class, () -> Beans.mapToBean(readOnlyFirst, false, BuilderHolderOuter.class));
+        assertThrows(UnsupportedOperationException.class, () -> Beans.mapToBean(writableFirst, false, BuilderHolderOuter.class));
+
+        // A single in-place write of a getter-only leaf keeps r162's answer: the name has no writable chain, so it is an
+        // unknown property (IllegalArgumentException in strict mode, false in tolerant mode). A writable leaf of the
+        // existing (mutable) child is written in place: nothing inside the immutable holder has to be created or set.
+        final BuilderHolderOuter existing = new BuilderHolderOuter();
+        final SimpleBean child = new SimpleBean("a", 1);
+        existing.setHolder(BuilderOuterBean.builder().child(child).build());
+        assertThrows(IllegalArgumentException.class, () -> Beans.setPropValue(existing, "holder.computedTag", "x", false));
+        assertFalse(Beans.setPropValue(existing, "holder.computedTag", "x", true));
+        assertTrue(Beans.setPropValue(existing, "holder.child.name", "x", false));
+        assertEquals("x", child.getName());
+    }
+
+    @Test
+    public void testDottedPrefixCheckIsStrictOnlyAndWalksEveryUnknownTrailingSegment() {
+        // Tolerant mode ignores an unresolvable dotted key under an immutable holder, as in r162 (no prefix check).
+        assertNotNull(Beans.mapToBean(Map.of("holder.computedTag", "x"), BuilderHolderOuter.class));
+        assertNotNull(Beans.mapToBean(Map.of("holder.unknownMid.unknownLeaf", "x"), true, BuilderHolderOuter.class));
+
+        // Strict mode: two or more unknown trailing segments still find the immutable holder, in either key order.
+        for (final String unknown : List.of("holder.unknownMid.unknownLeaf", "holder.a.b.c")) {
+            final Map<String, Object> unknownFirst = new java.util.LinkedHashMap<>();
+            unknownFirst.put(unknown, "x");
+            unknownFirst.put("holder.child.name", "n");
+            final Map<String, Object> writableFirst = new java.util.LinkedHashMap<>();
+            writableFirst.put("holder.child.name", "n");
+            writableFirst.put(unknown, "x");
+            assertThrows(UnsupportedOperationException.class, () -> Beans.mapToBean(unknownFirst, false, BuilderHolderOuter.class), unknown);
+            assertThrows(UnsupportedOperationException.class, () -> Beans.mapToBean(writableFirst, false, BuilderHolderOuter.class), unknown);
+        }
+
+        // An unknown key whose first segment does not resolve is still a plain unknown property.
+        assertThrows(IllegalArgumentException.class, () -> Beans.mapToBean(Map.of("bogus.child.name", "x"), false, BuilderHolderOuter.class));
+
+        // clearProps: an unknown key under the immutable holder reports UnsupportedOperationException whatever its position,
+        // and nothing is cleared.
+        final BuilderHolderOuter existing = new BuilderHolderOuter();
+        final BuilderOuterBean holder = BuilderOuterBean.builder().child(new SimpleBean("a", 1)).build();
+        existing.setHolder(holder);
+        assertThrows(UnsupportedOperationException.class, () -> Beans.clearProps(existing, List.of("holder.bogus", "holder.child.name")));
+        assertThrows(UnsupportedOperationException.class, () -> Beans.clearProps(existing, List.of("holder.child.name", "holder.bogus")));
+        assertThrows(UnsupportedOperationException.class, () -> Beans.clearProps(existing, List.of("holder.x.y")));
+        assertSame(holder, existing.getHolder());
+        assertEquals("a", holder.getChild().getName());
+        assertThrows(IllegalArgumentException.class, () -> Beans.clearProps(existing, List.of("bogus.x")));
+    }
+
+    @Test
+    public void testReadOnlyLeafBehindImmutableIntermediateReportsTheIntermediateFirst() {
+        // holder is a record (immutable) holding a mutable @Entity whose "display" is a registered read-only property, so
+        // "holder.child.display" has a full (non-empty) chain ending in a read-only leaf.
+        final com.landawn.abacus.parser.ParserUtil.BeanInfo outerInfo = com.landawn.abacus.parser.ParserUtil.getBeanInfo(RecordHolderOuter.class);
+        assertEquals(3, outerInfo.getPropInfoChain("holder.child.display").size());
+
+        // New bean (mapToBean / checkPropExists): the immutable intermediate is reported before the read-only leaf.
+        assertThrows(UnsupportedOperationException.class, () -> Beans.mapToBean(Map.of("holder.child.display", "x"), false, RecordHolderOuter.class));
+        final Map<String, Object> readOnlyFirst = new java.util.LinkedHashMap<>();
+        readOnlyFirst.put("holder.child.display", "x");
+        readOnlyFirst.put("holder.child.name", "n");
+        final Map<String, Object> writableFirst = new java.util.LinkedHashMap<>();
+        writableFirst.put("holder.child.name", "n");
+        writableFirst.put("holder.child.display", "x");
+        assertThrows(UnsupportedOperationException.class, () -> Beans.mapToBean(readOnlyFirst, false, RecordHolderOuter.class));
+        assertThrows(UnsupportedOperationException.class, () -> Beans.mapToBean(writableFirst, false, RecordHolderOuter.class));
+        assertThrows(UnsupportedOperationException.class, () -> Beans.mapToBean(readOnlyFirst, List.of("holder.child.display"), RecordHolderOuter.class));
+
+        // In place, with a null child: the child would have to be created inside the immutable record, so the path is
+        // reported before the read-only leaf (setPropValue and clearProps, either key order).
+        final RecordHolderOuter nullChild = new RecordHolderOuter();
+        nullChild.setHolder(new ImmutableEntityHolder(null));
+        assertThrows(UnsupportedOperationException.class, () -> Beans.setPropValue(nullChild, "holder.child.display", "x", false));
+        assertThrows(UnsupportedOperationException.class, () -> Beans.clearProps(nullChild, List.of("holder.child.display", "holder.child.name")));
+        assertThrows(UnsupportedOperationException.class, () -> Beans.clearProps(nullChild, List.of("holder.child.name", "holder.child.display")));
+
+        // In place, with an existing mutable child: the path is writable, so only the read-only leaf is rejected.
+        final RecordHolderOuter withChild = new RecordHolderOuter();
+        final ComputedEntityChild child = new ComputedEntityChild();
+        child.setName("c");
+        withChild.setHolder(new ImmutableEntityHolder(child));
+        assertThrows(IllegalArgumentException.class, () -> Beans.setPropValue(withChild, "holder.child.display", "x", false));
+        assertFalse(Beans.setPropValue(withChild, "holder.child.display", "x", true));
+        assertThrows(IllegalArgumentException.class, () -> Beans.clearProps(withChild, List.of("holder.child.name", "holder.child.display")));
+        assertEquals("c", child.getName());
+    }
+
+    @Test
+    public void testCopyAsFallsBackToSourceAliasWhenSameNameTargetIsReadOnly() {
+        // The target's "name" is a read-only computed property; the source property's alias "fullName" is writable there.
+        final AliasSourceBean source = new AliasSourceBean();
+        source.setName("Ada");
+        final com.landawn.abacus.parser.ParserUtil.PropInfo targetName = com.landawn.abacus.parser.ParserUtil.getBeanInfo(AliasTargetBean.class)
+                .getPropInfo("name");
+        assertNotNull(targetName);
+        assertThrows(UnsupportedOperationException.class, () -> targetName.setPropValue(new AliasTargetBean(), "x"));
+        // Every copy/merge overload tries the source property's aliases when the same-name target property is read-only
+        // (review 2026-11-28: the select-names, filter and merge-function paths used to skip the value).
+        assertEquals("Ada", Beans.copyAs(source, AliasTargetBean.class).getFullName());
+        assertEquals("Ada", Beans.copyAs(source, List.of("name"), AliasTargetBean.class).getFullName());
+        assertEquals("Ada", Beans.copyAs(source, (n, v) -> true, AliasTargetBean.class).getFullName());
+        assertEquals("Ada", Beans.copyAs(source, false, null, AliasTargetBean.class).getFullName());
+        assertEquals("Ada", Beans.copyAs(source, true, null, AliasTargetBean.class).getFullName());
+
+        final AliasTargetBean target = new AliasTargetBean();
+        Beans.mergeInto(source, target);
+        assertEquals("Ada", target.getFullName());
+
+        final AliasTargetBean merged = new AliasTargetBean();
+        Beans.mergeInto(source, merged, (a, b) -> a);
+        assertEquals("Ada", merged.getFullName());
+    }
+
+    @Test
+    public void testMapsToBeansChecksTheTargetOnceAndOnlyForANonNullMap() {
+        // Only null maps: nothing is instantiated, so the abstract target is never checked (as before).
+        final List<Map<String, Object>> onlyNulls = new ArrayList<>();
+        onlyNulls.add(null);
+        onlyNulls.add(null);
+        assertEquals(Arrays.asList(null, null), Beans.mapsToBeans(onlyNulls, AbstractCtorEntity.class));
+        assertEquals(Arrays.asList(null, null), Beans.mapsToBeans(onlyNulls, List.of("id"), AbstractCtorEntity.class));
+
+        final List<Map<String, Object>> withMap = new ArrayList<>(onlyNulls);
+        withMap.add(Map.of("id", "1"));
+        assertThrows(UnsupportedOperationException.class, () -> Beans.mapsToBeans(withMap, AbstractCtorEntity.class));
+        assertThrows(UnsupportedOperationException.class, () -> Beans.mapsToBeans(withMap, List.of("id"), AbstractCtorEntity.class));
+
+        final List<SimpleBean> beans = Beans.mapsToBeans(List.of(Map.of("name", "a"), Map.of("name", "b")), SimpleBean.class);
+        assertEquals(List.of("a", "b"), beans.stream().map(SimpleBean::getName).toList());
+    }
+
+    @Test
+    public void testSetterWhoseGenericSignatureNamesAnAbsentClassStillAcceptsARawCompatibleValue() throws Exception {
+        // Load OptionalDetailHolder in a loader that cannot see OptionalDetail: its generic signature cannot be resolved
+        // (TypeNotPresentException), but Method.invoke accepts any List - and so must setPropValue.
+        final String holderName = OptionalDetailHolder.class.getName();
+        final String missingName = OptionalDetail.class.getName();
+        final ClassLoader parent = BeansTest.class.getClassLoader();
+        final ClassLoader loader = new ClassLoader(parent) {
+            @Override
+            protected Class<?> loadClass(final String name, final boolean resolve) throws ClassNotFoundException {
+                synchronized (getClassLoadingLock(name)) {
+                    if (name.equals(missingName)) {
+                        throw new ClassNotFoundException(name);
+                    }
+
+                    if (name.equals(holderName)) {
+                        Class<?> c = findLoadedClass(name);
+
+                        if (c == null) {
+                            try (java.io.InputStream in = parent.getResourceAsStream(name.replace('.', '/') + ".class")) {
+                                final byte[] bytes = in.readAllBytes();
+                                c = defineClass(name, bytes, 0, bytes.length);
+                            } catch (final java.io.IOException e) {
+                                throw new ClassNotFoundException(name, e);
+                            }
+                        }
+
+                        return c;
+                    }
+
+                    return super.loadClass(name, resolve);
+                }
+            }
+        };
+
+        final Class<?> holderClass = loader.loadClass(holderName);
+        final java.lang.reflect.Method setter = holderClass.getMethod("setItems", List.class);
+        assertThrows(TypeNotPresentException.class, setter::getGenericParameterTypes);
+
+        final Object holder = holderClass.getConstructor().newInstance();
+        setter.invoke(holder, List.of());
+        Beans.setPropValue(holder, setter, List.of());
+        assertEquals(List.of(), holderClass.getMethod("getItems").invoke(holder));
+    }
+
+    public static class AnnotatedGenericBox<T> {
+        @com.landawn.abacus.annotation.JsonXmlField(type = "String")
+        private T value;
+
+        public T getValue() {
+            return value;
+        }
+
+        public void setValue(final T value) {
+            this.value = value;
+        }
+    }
+
+    public static class AnnotatedInheritedIntBox extends AnnotatedGenericBox<Integer> {
+    }
+
+    private static Object rawAnnotatedBoxValue(final AnnotatedInheritedIntBox box) throws Exception {
+        final java.lang.reflect.Field field = AnnotatedGenericBox.class.getDeclaredField("value");
+        field.setAccessible(true);
+        return field.get(box);
+    }
+
+    // Review 2026-11-28 (owner ruling, ext-review #3): a @JsonXmlField(type = "String") on the inherited generic field makes
+    // the property's metadata String (PropInfo.clazz, type and jsonXmlType), overriding the Box<Integer> binding. Every write
+    // path therefore stores a String whatever the argument's runtime type - Integer and Long are converted too - exactly as
+    // the setPropValue(Object, Method, Object) Javadoc states. (The typed getValue() then fails with ClassCastException at the
+    // caller: that is what the contradicting annotation declares, not a conversion bug.)
+    @Test
+    public void testSetPropValue_annotationTypeOverridesInheritedGenericBindingOnEveryPath() throws Exception {
+        final com.landawn.abacus.parser.ParserUtil.PropInfo propInfo = com.landawn.abacus.parser.ParserUtil.getBeanInfo(AnnotatedInheritedIntBox.class)
+                .getPropInfo("value");
+        assertEquals(String.class, propInfo.clazz);
+        assertEquals(String.class, propInfo.type.javaType());
+        assertEquals(String.class, propInfo.jsonXmlType.javaType());
+
+        final Method setter = AnnotatedGenericBox.class.getMethod("setValue", Object.class);
+        assertEquals(setter, propInfo.setMethod);
+
+        for (final Object input : new Object[] { 42, 42L, "42" }) {
+            final AnnotatedInheritedIntBox viaMethod = new AnnotatedInheritedIntBox();
+            Beans.setPropValue(viaMethod, setter, input);
+            assertEquals("42", rawAnnotatedBoxValue(viaMethod), "setPropValue(Method) " + input.getClass().getSimpleName());
+
+            final AnnotatedInheritedIntBox viaName = new AnnotatedInheritedIntBox();
+            Beans.setPropValue(viaName, "value", input);
+            assertEquals("42", rawAnnotatedBoxValue(viaName), "setPropValue(name) " + input.getClass().getSimpleName());
+
+            final AnnotatedInheritedIntBox viaPropInfo = new AnnotatedInheritedIntBox();
+            propInfo.setPropValue(viaPropInfo, input);
+            assertEquals("42", rawAnnotatedBoxValue(viaPropInfo), "PropInfo.setPropValue " + input.getClass().getSimpleName());
+        }
+
+        assertEquals("42", rawAnnotatedBoxValue(N.fromJson("{\"value\": 42}", AnnotatedInheritedIntBox.class)));
+        assertEquals("42", rawAnnotatedBoxValue(N.fromJson("{\"value\": \"42\"}", AnnotatedInheritedIntBox.class)));
+
+        final AnnotatedInheritedIntBox box = new AnnotatedInheritedIntBox();
+        Beans.setPropValue(box, setter, 42);
+        assertThrows(ClassCastException.class, () -> {
+            final Integer typed = box.getValue();
+            org.junit.jupiter.api.Assertions.fail("expected ClassCastException, got " + typed);
+        });
+    }
+
+    public static class DualAnnotatedGenericBox<T> {
+        @com.landawn.abacus.annotation.Type(name = "Integer")
+        @com.landawn.abacus.annotation.JsonXmlField(type = "String")
+        private T value;
+
+        public T getValue() {
+            return value;
+        }
+
+        public void setValue(final T value) {
+            this.value = value;
+        }
+    }
+
+    public static class DualAnnotatedInheritedIntBox extends DualAnnotatedGenericBox<Integer> {
+    }
+
+    private static Object rawDualBoxValue(final DualAnnotatedInheritedIntBox box) throws Exception {
+        final java.lang.reflect.Field field = DualAnnotatedGenericBox.class.getDeclaredField("value");
+        field.setAccessible(true);
+        return field.get(box);
+    }
+
+    // Review 2026-11-28 (owner decision "use @Type"): when @Type and @JsonXmlField(type) disagree, the inherited generic
+    // setter's conversion targets the @Type (Java) type the guard tests with PropInfo.clazz, so every argument type stores
+    // the same Integer (r163: 42 stayed Integer 42 but 42L and "42" were converted through the JSON/XML type to String "42").
+    @Test
+    public void testSetPropValue_dualAnnotatedInheritedGenericSetterConvertsToTypeAnnotation() throws Exception {
+        final com.landawn.abacus.parser.ParserUtil.PropInfo propInfo = com.landawn.abacus.parser.ParserUtil.getBeanInfo(DualAnnotatedInheritedIntBox.class)
+                .getPropInfo("value");
+        assertEquals(Integer.class, propInfo.clazz);
+        assertEquals(Integer.class, propInfo.type.javaType());
+        assertEquals(String.class, propInfo.jsonXmlType.javaType());
+
+        final Method setter = DualAnnotatedGenericBox.class.getMethod("setValue", Object.class);
+
+        for (final Object input : new Object[] { 42, 42L, "42" }) {
+            final DualAnnotatedInheritedIntBox viaMethod = new DualAnnotatedInheritedIntBox();
+            Beans.setPropValue(viaMethod, setter, input);
+            assertEquals(42, rawDualBoxValue(viaMethod), "setPropValue(Method) " + input.getClass().getSimpleName());
+
+            final DualAnnotatedInheritedIntBox viaName = new DualAnnotatedInheritedIntBox();
+            Beans.setPropValue(viaName, "value", input);
+            assertEquals(42, rawDualBoxValue(viaName), "setPropValue(name) " + input.getClass().getSimpleName());
+
+            final DualAnnotatedInheritedIntBox viaPropInfo = new DualAnnotatedInheritedIntBox();
+            propInfo.setPropValue(viaPropInfo, input);
+            assertEquals(42, rawDualBoxValue(viaPropInfo), "PropInfo.setPropValue " + input.getClass().getSimpleName());
+            assertEquals(Integer.valueOf(42), viaPropInfo.getValue());
+        }
+
+        // JSON reads the text through the @JsonXmlField type, then the write converts it to the @Type type.
+        assertEquals(42, rawDualBoxValue(N.fromJson("{\"value\": 42}", DualAnnotatedInheritedIntBox.class)));
+        assertEquals(42, rawDualBoxValue(N.fromJson("{\"value\": \"42\"}", DualAnnotatedInheritedIntBox.class)));
+        assertThrows(RuntimeException.class, () -> Beans.setPropValue(new DualAnnotatedInheritedIntBox(), setter, "abc"));
+    }
+
+    public static class DualAnnotatedPlainIntBox {
+        @com.landawn.abacus.annotation.Type(name = "Integer")
+        @com.landawn.abacus.annotation.JsonXmlField(type = "String")
+        private Integer value;
+
+        public Integer getValue() {
+            return value;
+        }
+
+        public void setValue(final Integer value) {
+            this.value = value;
+        }
+    }
+
+    public record DualAnnotatedIntRecord(
+            @com.landawn.abacus.annotation.Type(name = "Integer") @com.landawn.abacus.annotation.JsonXmlField(type = "String") Integer value) {
+    }
+
+    // Review 2026-11-28 (owner decision "use @Type", all write paths): a non-generic property whose @Type and
+    // @JsonXmlField(type) disagree converts a mismatched value to the @Type type on every write path - the setter call,
+    // PropInfo.setPropValue's mismatch fallback (reflective and generated accessors), and constructor arguments
+    // (r163: setPropValue(name), PropInfo.setPropValue, JSON and the record constructor converted to the @JsonXmlField type,
+    // which can never fit the Integer slot, and failed with IllegalArgumentException).
+    @Test
+    public void testSetPropValue_dualAnnotatedNonGenericPropertyConvertsToTypeAnnotationOnEveryPath() throws Exception {
+        final com.landawn.abacus.parser.ParserUtil.PropInfo propInfo = com.landawn.abacus.parser.ParserUtil.getBeanInfo(DualAnnotatedPlainIntBox.class)
+                .getPropInfo("value");
+        assertEquals(Integer.class, propInfo.type.javaType());
+        assertEquals(String.class, propInfo.jsonXmlType.javaType());
+
+        final Method setter = DualAnnotatedPlainIntBox.class.getMethod("setValue", Integer.class);
+
+        for (final Object input : new Object[] { 42, 42L, "42" }) {
+            final DualAnnotatedPlainIntBox viaMethod = new DualAnnotatedPlainIntBox();
+            Beans.setPropValue(viaMethod, setter, input);
+            assertEquals(Integer.valueOf(42), viaMethod.getValue(), "setPropValue(Method) " + input.getClass().getSimpleName());
+
+            final DualAnnotatedPlainIntBox viaName = new DualAnnotatedPlainIntBox();
+            Beans.setPropValue(viaName, "value", input);
+            assertEquals(Integer.valueOf(42), viaName.getValue(), "setPropValue(name) " + input.getClass().getSimpleName());
+
+            // Repeated writes also cover the path taken once more than 100 mismatches were seen (convert first).
+            for (int i = 0; i < 120; i++) {
+                final DualAnnotatedPlainIntBox viaPropInfo = new DualAnnotatedPlainIntBox();
+                propInfo.setPropValue(viaPropInfo, input);
+                assertEquals(Integer.valueOf(42), viaPropInfo.getValue(), "PropInfo.setPropValue " + input.getClass().getSimpleName() + " #" + i);
+            }
+        }
+
+        assertEquals(Integer.valueOf(42), N.fromJson("{\"value\": 42}", DualAnnotatedPlainIntBox.class).getValue());
+        assertEquals(Integer.valueOf(42), N.fromJson("{\"value\": \"42\"}", DualAnnotatedPlainIntBox.class).getValue());
+        assertThrows(RuntimeException.class, () -> Beans.setPropValue(new DualAnnotatedPlainIntBox(), "value", "abc"));
+
+        // Constructor arguments (records, all-args constructors) follow the same rule.
+        assertEquals(new DualAnnotatedIntRecord(42), N.fromJson("{\"value\": \"42\"}", DualAnnotatedIntRecord.class));
+        assertEquals(new DualAnnotatedIntRecord(42), N.fromJson("{\"value\": 42}", DualAnnotatedIntRecord.class));
+        assertEquals(new DualAnnotatedIntRecord(42), Beans.mapToBean(java.util.Map.of("value", 42L), DualAnnotatedIntRecord.class));
+    }
+
+    @Test
+    public void testClearPropsChecksEachPathAgainstTheEarlierNamesOfTheSameCall() {
+        // "mid" is cleared first, so "mid.leaf.name" would then have to create the immutable MiddleLeafRecord: rejected up
+        // front, and nothing is cleared (it used to clear title and mid, then fail half-way).
+        final SimpleBean leaf = new SimpleBean("Alice", 20);
+        final MiddleLeafRecord mid = new MiddleLeafRecord(leaf);
+        final ThreeLevelMutableOuter outer = new ThreeLevelMutableOuter();
+        outer.setTitle("t");
+        outer.setMid(mid);
+        assertThrows(UnsupportedOperationException.class, () -> Beans.clearProps(outer, "title", "mid", "mid.leaf.name"));
+        assertEquals("t", outer.getTitle());
+        assertSame(mid, outer.getMid());
+        assertEquals("Alice", leaf.getName());
+
+        // The other order is fine: the leaf's name is cleared in place, then mid.
+        Beans.clearProps(outer, "title", "mid.leaf.name", "mid");
+        assertNull(outer.getTitle());
+        assertNull(outer.getMid());
+        assertNull(leaf.getName());
+
+        // A mutable intermediate cleared first is created again by the later nested write, as before.
+        final MutableChildOuter mutable = new MutableChildOuter();
+        mutable.setTitle("t");
+        mutable.setChild(new SimpleBean("Bob", 30));
+        Beans.clearProps(mutable, "title", "child", "child.name");
+        assertNull(mutable.getTitle());
+        assertNotNull(mutable.getChild());
+        assertNull(mutable.getChild().getName());
+    }
+
+    // Review 2026-11-28: a key whose trailing segments do not resolve ("holder.child.bogus") is also checked against the
+    // intermediates the earlier names of the same call clear, so the call reports UnsupportedOperationException (the
+    // cleared immutable record "holder" would have to be created) whatever the order of the later keys - it used to report
+    // IllegalArgumentException when the unresolvable key came first.
+    @Test
+    public void testClearPropsUnresolvableKeyIsCheckedAgainstEarlierClearedIntermediates() {
+        for (final String[] names : new String[][] { { "holder", "holder.child.bogus", "holder.child.name" },
+                { "holder", "holder.child.name", "holder.child.bogus" }, { "holder", "holder.child.bogus" } }) {
+            final ComputedEntityChild child = new ComputedEntityChild();
+            child.setName("c");
+            final ImmutableEntityHolder holder = new ImmutableEntityHolder(child);
+            final RecordHolderOuter withChild = new RecordHolderOuter();
+            withChild.setHolder(holder);
+
+            assertThrows(UnsupportedOperationException.class, () -> Beans.clearProps(withChild, names), java.util.Arrays.toString(names));
+            assertSame(holder, withChild.getHolder(), "nothing is cleared");
+            assertEquals("c", child.getName());
+        }
+
+        // Without the earlier "holder" the unresolvable key is just unknown, as before.
+        final ComputedEntityChild child = new ComputedEntityChild();
+        final RecordHolderOuter withChild = new RecordHolderOuter();
+        withChild.setHolder(new ImmutableEntityHolder(child));
+        assertThrows(IllegalArgumentException.class, () -> Beans.clearProps(withChild, "holder.child.bogus"));
+    }
+
+    public static final class OverloadedBuilderBeanA {
+        private final List<String> roles;
+        private final java.time.LocalDate birthDate;
+
+        private OverloadedBuilderBeanA(final List<String> roles, final java.time.LocalDate birthDate) {
+            this.roles = roles;
+            this.birthDate = birthDate;
+        }
+
+        public List<String> getRoles() {
+            return roles;
+        }
+
+        public java.time.LocalDate getBirthDate() {
+            return birthDate;
+        }
+
+        public static Builder builder() {
+            return new Builder();
+        }
+
+        public static final class Builder {
+            private List<String> roles;
+            private java.time.LocalDate birthDate;
+
+            public Builder roles(final List<String> roles) {
+                this.roles = roles;
+                return this;
+            }
+
+            public Builder roles(final String... roles) {
+                this.roles = roles == null ? null : Arrays.asList(roles);
+                return this;
+            }
+
+            public Builder birthDate(final java.time.LocalDate birthDate) {
+                this.birthDate = birthDate;
+                return this;
+            }
+
+            public Builder birthDate(final String birthDate) {
+                this.birthDate = birthDate == null ? null : java.time.LocalDate.parse(birthDate);
+                return this;
+            }
+
+            public OverloadedBuilderBeanA build() {
+                return new OverloadedBuilderBeanA(roles, birthDate);
+            }
+        }
+    }
+
+    public static final class OverloadedBuilderBeanB {
+        private final List<String> roles;
+        private final java.time.LocalDate birthDate;
+
+        private OverloadedBuilderBeanB(final List<String> roles, final java.time.LocalDate birthDate) {
+            this.roles = roles;
+            this.birthDate = birthDate;
+        }
+
+        public List<String> getRoles() {
+            return roles;
+        }
+
+        public java.time.LocalDate getBirthDate() {
+            return birthDate;
+        }
+
+        public static Builder builder() {
+            return new Builder();
+        }
+
+        public static final class Builder {
+            private List<String> roles;
+            private java.time.LocalDate birthDate;
+
+            public Builder roles(final String... roles) {
+                this.roles = roles == null ? null : Arrays.asList(roles);
+                return this;
+            }
+
+            public Builder roles(final List<String> roles) {
+                this.roles = roles;
+                return this;
+            }
+
+            public Builder birthDate(final String birthDate) {
+                this.birthDate = birthDate == null ? null : java.time.LocalDate.parse(birthDate);
+                return this;
+            }
+
+            public Builder birthDate(final java.time.LocalDate birthDate) {
+                this.birthDate = birthDate;
+                return this;
+            }
+
+            public OverloadedBuilderBeanB build() {
+                return new OverloadedBuilderBeanB(roles, birthDate);
+            }
+        }
+    }
+
+    public static class StaticUnderscoreFieldBean {
+        private static final String _code = "DEFAULT";
+        private String internalCode;
+
+        public String getCode() {
+            return internalCode != null ? internalCode : _code;
+        }
+
+        public void setCode(final String code) {
+            this.internalCode = code;
+        }
+    }
+
+    public record StaticHelperMethodRecord(String name) {
+        private static final String TAG = "v1";
+
+        public String TAG() {
+            return TAG;
+        }
+    }
+
+    public static class StaticMethodPairBean {
+        private static int count;
+        private String label;
+
+        public int count() {
+            return count;
+        }
+
+        public void count(final int c) {
+            count = c;
+        }
+
+        public String getLabel() {
+            return label;
+        }
+
+        public void setLabel(final String label) {
+            this.label = label;
+        }
+    }
+
+    public static class GenericHolderBase<T> {
+        private T value;
+
+        public T getValue() {
+            return value;
+        }
+
+        public void setValue(final T value) {
+            this.value = value;
+        }
+    }
+
+    public static class JdkOptionalGenericHolder extends GenericHolderBase<java.util.Optional<String>> {
+    }
+
+    public static class NullableGenericHolder extends GenericHolderBase<com.landawn.abacus.util.u.Nullable<String>> {
+    }
+
+    @Test
+    public void testDeepReview20261206BeansFixes() throws Exception {
+        // 1. S42-01: Overloaded builder setters deterministically bind to the property-typed overload
+        final java.time.LocalDate dob = java.time.LocalDate.of(2000, 1, 2);
+        final OverloadedBuilderBeanA srcA = OverloadedBuilderBeanA.builder().roles(List.of("admin", "user")).birthDate(dob).build();
+        final OverloadedBuilderBeanA copiedA = Beans.copy(srcA);
+        assertEquals(List.class, Beans.getPropSetter(OverloadedBuilderBeanA.Builder.class, "roles").getParameterTypes()[0]);
+        assertEquals(java.time.LocalDate.class, Beans.getPropSetter(OverloadedBuilderBeanA.Builder.class, "birthDate").getParameterTypes()[0]);
+        assertEquals(List.of("admin", "user"), copiedA.getRoles());
+        assertEquals(dob, copiedA.getBirthDate());
+
+        final OverloadedBuilderBeanB copiedB = Beans.copyAs(srcA, OverloadedBuilderBeanB.class);
+        assertEquals(List.class, Beans.getPropSetter(OverloadedBuilderBeanB.Builder.class, "roles").getParameterTypes()[0]);
+        assertEquals(java.time.LocalDate.class, Beans.getPropSetter(OverloadedBuilderBeanB.Builder.class, "birthDate").getParameterTypes()[0]);
+        assertEquals(List.of("admin", "user"), copiedB.getRoles());
+        assertEquals(dob, copiedB.getBirthDate());
+
+        final OverloadedBuilderBeanB mappedB = Beans.mapToBean(Map.of("roles", List.of("r1"), "birthDate", dob), OverloadedBuilderBeanB.class);
+        assertEquals(List.of("r1"), mappedB.getRoles());
+        assertEquals(dob, mappedB.getBirthDate());
+
+        final OverloadedBuilderBeanB fromJsonB = N.fromJson(N.toJson(srcA), OverloadedBuilderBeanB.class);
+        assertEquals(List.of("admin", "user"), fromJsonB.getRoles());
+        assertEquals(dob, fromJsonB.getBirthDate());
+
+        // 2. S42-02: Static fields never claim property names or turn field-named helpers into bean properties
+        assertEquals("code", Beans.getPropNameByMethod(StaticUnderscoreFieldBean.class.getMethod("getCode")));
+        assertEquals(List.of("code"), Beans.getPropNameList(StaticUnderscoreFieldBean.class));
+
+        assertEquals(List.of("name"), Beans.getPropNameList(StaticHelperMethodRecord.class));
+        assertThrows(IllegalArgumentException.class, () -> Beans.registerPropertyAccessor("TAG", StaticHelperMethodRecord.class.getMethod("TAG")));
+
+        assertEquals(List.of("label"), Beans.getPropNameList(StaticMethodPairBean.class));
+
+        // 3. S42-03: setPropValue(bean, Method, null) on inherited generic setter uses resolved property default
+        final JdkOptionalGenericHolder optBox = new JdkOptionalGenericHolder();
+        optBox.setValue(java.util.Optional.of("present"));
+        final java.lang.reflect.Method genericSetValue = GenericHolderBase.class.getMethod("setValue", Object.class);
+        assertEquals(java.util.Optional.empty(), Beans.setPropValue(optBox, genericSetValue, null));
+        assertEquals(java.util.Optional.empty(), optBox.getValue());
+
+        final NullableGenericHolder nullableBox = new NullableGenericHolder();
+        nullableBox.setValue(com.landawn.abacus.util.u.Nullable.of("present"));
+        assertEquals(com.landawn.abacus.util.u.Nullable.empty(), Beans.setPropValue(nullableBox, genericSetValue, null));
+        assertEquals(com.landawn.abacus.util.u.Nullable.empty(), nullableBox.getValue());
     }
 }

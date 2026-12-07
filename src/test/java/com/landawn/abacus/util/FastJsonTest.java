@@ -3,6 +3,7 @@ package com.landawn.abacus.util;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -34,6 +35,7 @@ import com.alibaba.fastjson2.JSONReader;
 import com.alibaba.fastjson2.JSONWriter;
 import com.alibaba.fastjson2.TypeReference;
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.exception.UncheckedIOException;
 
 public class FastJsonTest extends TestBase {
 
@@ -428,5 +430,90 @@ public class FastJsonTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> FastJson.fromJson("{}", TestPerson.class, (JSONReader.Context) null));
         assertThrows(IllegalArgumentException.class, () -> FastJson.fromJson(new StringReader("{}"), TestPerson.class, (JSONReader.Feature[]) null));
         assertThrows(IllegalArgumentException.class, () -> FastJson.fromJson((Reader) null, TestPerson.class));
+    }
+
+    @Test
+    public void testToJsonWriterWrapsIOExceptionInUncheckedIOException() {
+        final IOException ioFailure = new IOException("disk full");
+        final Writer failingWriter = new Writer() {
+            @Override
+            public void write(final char[] cbuf, final int off, final int len) throws IOException {
+                throw ioFailure;
+            }
+
+            @Override
+            public void flush() throws IOException {
+            }
+
+            @Override
+            public void close() throws IOException {
+            }
+        };
+
+        final UncheckedIOException ex1 = assertThrows(UncheckedIOException.class, () -> FastJson.toJson(testPerson, failingWriter));
+        assertSame(ioFailure, ex1.getCause());
+
+        final UncheckedIOException ex2 = assertThrows(UncheckedIOException.class,
+                () -> FastJson.toJson(testPerson, failingWriter, JSONWriter.Feature.PrettyFormat));
+        assertSame(ioFailure, ex2.getCause());
+
+        final UncheckedIOException ex3 = assertThrows(UncheckedIOException.class, () -> FastJson.toJson(testPerson, failingWriter, new JSONWriter.Context()));
+        assertSame(ioFailure, ex3.getCause());
+    }
+
+    @Test
+    public void testFromJsonNullAndEmptyInputsReturnNull() {
+        final Type personType = TestPerson.class;
+        final TypeReference<TestPerson> personRef = new TypeReference<>() {
+        };
+        final byte[] nonEmpty = "{\"name\":\"Ada\"}".getBytes(StandardCharsets.UTF_8);
+
+        assertNull(FastJson.fromJson((byte[]) null, TestPerson.class));
+        assertNull(FastJson.fromJson(new byte[0], TestPerson.class));
+        assertNull(FastJson.fromJson(nonEmpty, 2, 0, TestPerson.class));
+        assertNull(FastJson.fromJson((String) null, TestPerson.class));
+        assertNull(FastJson.fromJson((String) null, personType));
+        assertNull(FastJson.fromJson((String) null, personRef));
+        assertNull(FastJson.fromJson("", TestPerson.class));
+        assertNull(FastJson.fromJson("", personType));
+        assertNull(FastJson.fromJson("", personRef));
+        assertNull(FastJson.fromJson(new StringReader(""), TestPerson.class));
+        assertNull(FastJson.fromJson(new StringReader(""), personType));
+    }
+
+    @Test
+    public void testNullFeatureElementsRejectedAndReaderLeftOpen() throws Exception {
+        final java.nio.file.Path tmpDir = java.nio.file.Files.createTempDirectory("fastjson-null-feat-");
+        try {
+            final java.io.File outFile = tmpDir.resolve("shouldNotExist.json").toFile();
+            assertThrows(IllegalArgumentException.class,
+                    () -> FastJson.toJson(Map.of("a", 1), outFile, new com.alibaba.fastjson2.JSONWriter.Feature[] { null }));
+            assertFalse(outFile.exists(), "Target file must not be created when Feature[] contains null");
+            assertThrows(IllegalArgumentException.class, () -> FastJson.toJson(Map.of("a", 1), new com.alibaba.fastjson2.JSONWriter.Feature[] { null }));
+            assertThrows(IllegalArgumentException.class,
+                    () -> FastJson.fromJson("{\"name\":\"Ada\"}", TestPerson.class, new com.alibaba.fastjson2.JSONReader.Feature[] { null }));
+        } finally {
+            IOUtil.deleteRecursivelyIfExists(tmpDir.toFile());
+        }
+
+        final Type personType = TestPerson.class;
+        for (int mode = 0; mode < 4; mode++) {
+            final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean(false);
+            final java.io.Reader trackingReader = new StringReader("{\"name\":\"Ada\"}") {
+                @Override
+                public void close() {
+                    closed.set(true);
+                    super.close();
+                }
+            };
+            final TestPerson parsed = switch (mode) {
+                case 0 -> FastJson.fromJson(trackingReader, TestPerson.class);
+                case 1 -> FastJson.fromJson(trackingReader, TestPerson.class, com.alibaba.fastjson2.JSONReader.Feature.SupportSmartMatch);
+                case 2 -> FastJson.fromJson(trackingReader, personType);
+                default -> FastJson.fromJson(trackingReader, personType, com.alibaba.fastjson2.JSONReader.Feature.SupportSmartMatch);
+            };
+            assertEquals("Ada", parsed.getName());
+            assertFalse(closed.get(), "Caller Reader must remain open for mode=" + mode);
+        }
     }
 }

@@ -73,9 +73,17 @@ import java.lang.annotation.Target;
  *         return name == null ? "" : name.trim();
  *     }
  *
+ *     public void setName(String name) {
+ *         this.name = name;
+ *     }
+ *
  *     public List<Role> getRoles() {
  *         // Defensive copy: callers cannot mutate the internal list.
  *         return roles == null ? Collections.emptyList() : new ArrayList<>(roles);
+ *     }
+ *
+ *     public void setRoles(List<Role> roles) {
+ *         this.roles = roles;
  *     }
  * }
  * }</pre>

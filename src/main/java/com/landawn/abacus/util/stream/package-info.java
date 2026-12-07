@@ -38,8 +38,7 @@
  * names; the canonical glossary &mdash; including the intentional
  * {@code flatMap}/{@code flatmap}/{@code flattMap}/{@code flatMapArray} casing, first/last/find*
  * terminals, and boolean match terminals such as {@code hasMatchCountBetween} &mdash; is the
- * <i>Shared pipeline naming</i> section on {@link Stream}
- * ({@code Stream.html#shared-pipeline-naming}).</p>
+ * <a href="Stream.html#shared-pipeline-naming"><i>Shared pipeline naming</i></a> section on {@link Stream}.</p>
  *
  * <h2>Closing does not release every reference</h2>
  * <p>Closing any stream type in this package (including the primitive specializations and

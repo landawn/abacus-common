@@ -67,7 +67,8 @@ public class TimeType extends AbstractDateType<Time> {
 
     /**
      * Converts an object to a Time.
-     * Supports conversion from Number (as milliseconds), java.util.Date, and String types.
+     * Supports conversion from Number (as milliseconds), java.util.Date, java.util.Calendar (via
+     * {@link java.util.Calendar#getTimeInMillis()}), and String types.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -88,6 +89,16 @@ public class TimeType extends AbstractDateType<Time> {
             return new Time(((Number) obj).longValue());
         } else if (obj instanceof java.util.Date) {
             return new Time(((java.util.Date) obj).getTime());
+        } else if (obj instanceof java.util.Calendar cal) {
+            // Fix (review 2026-11-26): use the calendar's instant directly, as JUDateType does. The string round trip
+            // failed with IllegalArgumentException for a calendar outside the years 0001-9999.
+            return new Time(cal.getTimeInMillis());
+        } else if (obj instanceof java.time.Instant instant) {
+            return new Time(Utils.toEpochMilli(instant, obj));
+        } else if (obj instanceof java.time.OffsetDateTime odt) {
+            return new Time(Utils.toEpochMilli(odt.toInstant(), obj));
+        } else if (obj instanceof java.time.ZonedDateTime zdt) {
+            return new Time(Utils.toEpochMilli(zdt.toInstant(), obj));
         }
 
         return obj == null ? null : valueOf(N.stringOf(obj));

@@ -1,10 +1,13 @@
 package com.landawn.abacus.util.stream;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Field;
@@ -29,6 +32,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.util.ObjIterator;
 
 public class ObjIteratorExTest extends TestBase {
 
@@ -896,5 +900,70 @@ public class ObjIteratorExTest extends TestBase {
         assertEquals(0, empty.max());
         empty.advance(5);
         assertEquals(0, empty.count());
+    }
+
+    @Test
+    public void testWave7Fixes_closeResourceInterruptArrayReleaseCustomIteratorExAndDefer() throws Exception {
+        // closeResource(Object) restores thread interrupt flag when AutoCloseable.close() throws InterruptedException
+        final AutoCloseable interruptingCloseable = () -> {
+            throw new InterruptedException("interrupted on close");
+        };
+        try {
+            assertThrows(com.landawn.abacus.exception.UncheckedInterruptedException.class, () -> ObjIteratorEx.closeResource(interruptingCloseable));
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+
+        // of(T[], int, int) releases backing array upon exhaustion and toArray(A[]) handles undersized output
+        final String[] backing = { "a", "b", "c", "d" };
+        final ObjIteratorEx<String> arrIter = ObjIteratorEx.of(backing, 1, 3);
+        final String[] out = arrIter.toArray(new String[1]);
+        assertArrayEquals(new String[] { "b", "c" }, out);
+        assertArrayEquals(new Object[0], arrIter.toArray());
+        assertTrue(arrIter.toList().isEmpty());
+        final java.lang.reflect.Field arrField = arrIter.getClass().getDeclaredField("arr");
+        arrField.setAccessible(true);
+        assertNull(arrField.get(arrIter));
+
+        // of(Iterator) delegates advance/count for non-ObjIteratorEx IteratorEx and count/toArray/toList for ObjIterator
+        final int[] advanceCount = { 0 };
+        final int[] countCalls = { 0 };
+        final IteratorEx<String> customEx = new IteratorEx<>() {
+            private int idx = 0;
+
+            @Override
+            public boolean hasNext() {
+                return idx < 5;
+            }
+
+            @Override
+            public String next() {
+                return "v" + idx++;
+            }
+
+            @Override
+            public void advance(final long n) {
+                advanceCount[0]++;
+                idx = (int) Math.min(5, idx + Math.max(0, n));
+            }
+
+            @Override
+            public long count() {
+                countCalls[0]++;
+                final int rem = 5 - idx;
+                idx = 5;
+                return rem;
+            }
+        };
+        final ObjIteratorEx<String> wrappedEx = ObjIteratorEx.of(customEx);
+        wrappedEx.advance(2);
+        assertEquals(1, advanceCount[0]);
+        assertEquals(3L, wrappedEx.count());
+        assertEquals(1, countCalls[0]);
+
+        final ObjIteratorEx<String> deferred = ObjIteratorEx.defer(() -> ObjIterator.of("x", "y", "z"));
+        assertArrayEquals(new String[] { "x", "y", "z" }, deferred.toArray(new String[0]));
+        assertEquals(0L, deferred.count());
     }
 }

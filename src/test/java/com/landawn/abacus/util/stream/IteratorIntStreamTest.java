@@ -625,4 +625,272 @@ public class IteratorIntStreamTest extends TestBase {
         assertFalse(it.hasNext());
         assertEquals(1, calls.get());
     }
+
+    @Test
+    public void testKthLargestMinHeapGrowthAndBoundaries() {
+        // Normal non-empty unsorted k == 1 fast path, including Integer.MIN_VALUE and Integer.MAX_VALUE
+        assertEquals(42, iterStream(42).kthLargest(1).get());
+        assertEquals(Integer.MAX_VALUE, iterStream(Integer.MIN_VALUE, 0, Integer.MAX_VALUE, -1, 100).kthLargest(1).get());
+        assertEquals(Integer.MIN_VALUE, iterStream(Integer.MIN_VALUE).kthLargest(1).get());
+
+        // Heap growth past initial capacity 16 (k > 16) with extremes and duplicates
+        final int n = 100;
+        final int[] values = new int[n];
+        values[0] = Integer.MIN_VALUE;
+        values[1] = Integer.MAX_VALUE;
+        values[2] = Integer.MIN_VALUE;
+        values[3] = Integer.MAX_VALUE;
+        for (int i = 4; i < n; i++) {
+            values[i] = ((i * 53) % 97) - 48;
+        }
+        final int[] sorted = values.clone();
+        java.util.Arrays.sort(sorted);
+
+        assertEquals(sorted[n - 1], iterStream(values).kthLargest(1).get());
+        assertEquals(sorted[n - 2], iterStream(values).kthLargest(2).get());
+        assertEquals(sorted[n - 17], iterStream(values).kthLargest(17).get());
+        assertEquals(sorted[n - 25], iterStream(values).kthLargest(25).get());
+        assertEquals(Integer.MIN_VALUE, iterStream(values).kthLargest(n).get());
+
+        // Unsorted size < k (both below and above initial heap capacity 16)
+        assertFalse(iterStream(3, 1, 2).kthLargest(5).isPresent());
+        assertFalse(iterStream(values).kthLargest(n + 1).isPresent());
+    }
+
+    /**
+     * IDENTITY_FINISH collector: finisher() must be skipped. (The null downstream-container part of this test was
+     * removed in round 3: the owner reverted that caching to r144, and its behaviour is deliberately not pinned.)
+     */
+    @Test
+    public void testGroupToIdentityFinishSkipsFinisher() {
+        final AtomicInteger finisherCalls = new AtomicInteger();
+        final java.util.stream.Collector<Integer, List<Integer>, List<Integer>> identityFinishCollector = java.util.stream.Collector
+                .of(java.util.ArrayList::new, List::add, (a, b) -> {
+                    a.addAll(b);
+                    return a;
+                }, list -> {
+                    finisherCalls.incrementAndGet();
+                    throw new AssertionError("finisher must not be invoked when IDENTITY_FINISH is set");
+                }, java.util.stream.Collector.Characteristics.IDENTITY_FINISH);
+
+        final Map<Integer, List<Integer>> groupedIdentity = iterStream(1, 2, 3, 4).groupTo(v -> v % 2, identityFinishCollector, java.util.HashMap::new);
+        assertEquals(0, finisherCalls.get());
+        assertEquals(java.util.Arrays.asList(2, 4), groupedIdentity.get(0));
+        assertEquals(java.util.Arrays.asList(1, 3), groupedIdentity.get(1));
+    }
+
+    @Test
+    public void testFlatMapArrayAndTopCloseResourceAndParallelEarlyClose() {
+        try (final IntStream stream = iterStream(1, 2, 3).flatMapArray(i -> new int[] { i, i * 10 })) {
+            final IntIteratorEx iter = stream.iteratorEx();
+            assertEquals(1, iter.nextInt());
+            stream.close();
+            assertFalse(iter.hasNext());
+            assertThrows(java.util.NoSuchElementException.class, iter::nextInt);
+        }
+
+        try (final IntStream stream = iterStream(5, 1, 4, 2, 3).top(3)) {
+            final IntIteratorEx iter = stream.iteratorEx();
+            assertTrue(iter.hasNext());
+            iter.nextInt();
+            stream.close();
+            assertFalse(iter.hasNext());
+            assertThrows(java.util.NoSuchElementException.class, iter::nextInt);
+            assertEquals(0L, iter.count());
+            assertArrayEquals(new int[0], iter.toArray());
+            assertTrue(iter.toList().isEmpty());
+            iter.advance(1);
+        }
+
+        final int[] data = new int[120];
+        for (int i = 0; i < data.length; i++) {
+            data[i] = i;
+        }
+        // Stress loop: an early close (limit(1)) with parallel workers downstream must neither throw nor hang; the
+        // element returned is whichever a worker delivered first, so only the count is asserted.
+        for (int round = 0; round < 10; round++) {
+            final int[] fmRes = iterStream(data).flatMapArray(i -> new int[] { i, i + 1, i + 2 }).parallel(4).filter(i -> i >= 0).limit(1).toArray();
+            assertEquals(1, fmRes.length);
+
+            final int[] topRes = iterStream(data).top(60).parallel(4).filter(i -> i >= 0).limit(1).toArray();
+            assertEquals(1, topRes.length);
+        }
+    }
+
+    /**
+     * Round 3 (owner-approved revert to r144): on a sorted stream, {@code top(n, Comparator.naturalOrder())} takes the
+     * same heap path as any other non-default comparator, so its element order equals that of an equivalent custom
+     * comparator (the pre-round-3 WC returned the sorted tail instead, e.g. [9, 11, 12, 14, 16]).
+     */
+    @Test
+    public void testTopJdkNaturalOrderOnSortedStreamMatchesEquivalentComparatorOrder() {
+        final int[] sortedValues = { 1, 1, 2, 4, 6, 6, 8, 9, 9, 9, 11, 12, 14, 16 };
+
+        for (int n = 1; n <= sortedValues.length + 1; n++) {
+            final int[] expected = new IteratorIntStream(IntIterator.of(sortedValues), true, null).top(n, (a, b) -> Integer.compare(a, b)).toArray();
+            final int[] actual = new IteratorIntStream(IntIterator.of(sortedValues), true, null).top(n, java.util.Comparator.naturalOrder()).toArray();
+
+            assertArrayEquals(expected, actual, "n=" + n);
+        }
+
+        assertArrayEquals(new int[] { 9, 11, 14, 12, 16 },
+                new IteratorIntStream(IntIterator.of(sortedValues), true, null).top(5, java.util.Comparator.naturalOrder()).toArray());
+    }
+
+    @Test
+    public void testWave7Fixes_dropWhileNoPrefetchFlatMapArrayCloseDistinctCloseIfEmptyLatchAndGroupTo() {
+        // dropWhile must not prefetch next upstream element inside hasNext() once drop phase completes
+        final IntStream a = iterStream(1, 2, 3).map(x -> {
+            if (x == 3) {
+                throw new IllegalStateException("should not pull 3");
+            }
+            return x;
+        }).dropWhile(x -> x == 1);
+        assertArrayEquals(new int[] { 20 }, IntStream.zip(a, IntStream.of(10), (x, y) -> x * y).toArray());
+
+        // flatMapArray re-checks closed after mapper.apply() closes the stream
+        final IntStream[] fmRef = new IntStream[1];
+        fmRef[0] = iterStream(1, 2).flatMapArray(x -> {
+            fmRef[0].close();
+            return new int[] { x };
+        });
+        assertArrayEquals(new int[0], fmRef[0].toArray());
+
+        // distinct() does not emit prefetched element after close()
+        try (IntStream distinctStream = iterStream(1, 2, 3).distinct()) {
+            final IntIteratorEx dIter = distinctStream.iteratorEx();
+            assertTrue(dIter.hasNext());
+            distinctStream.close();
+            assertFalse(dIter.hasNext());
+            assertThrows(java.util.NoSuchElementException.class, dIter::nextInt);
+        }
+
+        // ifEmpty latches empty state so mutable/re-pollable source is not polled again after action
+        final java.util.ArrayDeque<Integer> q = new java.util.ArrayDeque<>();
+        final IntIterator mutableIter = new IntIterator() {
+            @Override
+            public boolean hasNext() {
+                return !q.isEmpty();
+            }
+
+            @Override
+            public int nextInt() {
+                return q.poll();
+            }
+        };
+        final IntStream latched = IntStream.of(mutableIter).ifEmpty(() -> q.add(99));
+        assertArrayEquals(new int[0], latched.toArray());
+
+        // appendIfEmpty self-return throws IllegalStateException
+        final IntStream[] selfRef = new IntStream[1];
+        selfRef[0] = iterStream().appendIfEmpty(() -> selfRef[0]);
+        assertThrows(IllegalStateException.class, () -> selfRef[0].toArray());
+
+        // groupTo resolves downstream.finisher() before traversing elements AND handles null container once per key
+        final java.util.concurrent.atomic.AtomicInteger keyMapperCalls = new java.util.concurrent.atomic.AtomicInteger();
+        assertThrows(IllegalStateException.class, () -> iterStream(1, 2, 3).groupTo(v -> {
+            keyMapperCalls.incrementAndGet();
+            return v;
+        }, new java.util.stream.Collector<Integer, Object, Object>() {
+            @Override
+            public java.util.function.Supplier<Object> supplier() {
+                return Object::new;
+            }
+
+            @Override
+            public java.util.function.BiConsumer<Object, Integer> accumulator() {
+                return (c, v) -> {
+                };
+            }
+
+            @Override
+            public java.util.function.BinaryOperator<Object> combiner() {
+                return (c1, c2) -> c1;
+            }
+
+            @Override
+            public java.util.function.Function<Object, Object> finisher() {
+                throw new IllegalStateException("finisher failed");
+            }
+
+            @Override
+            public java.util.Set<Characteristics> characteristics() {
+                return java.util.Collections.emptySet();
+            }
+        }, java.util.HashMap::new));
+        assertEquals(0, keyMapperCalls.get());
+
+        // kthLargest(1) on sorted iterator stream and sorted CharStream.toSet()
+        assertEquals(9, new IteratorIntStream(IntIterator.of(1, 4, 9), true, null).kthLargest(1).get());
+        assertEquals(java.util.Set.of('a', 'b', 'c'),
+                new IteratorCharStream(com.landawn.abacus.util.CharIterator.of('a', 'a', 'b', 'c', 'c'), true, null).toSet());
+    }
+
+    @Test
+    public void testTopZeroSortedTopPartialSortedToSetAndKthLargestMax() {
+        try (IntStream emptyTop = new IteratorIntStream(IntIterator.of(3, 1, 2), false, null).top(0)) {
+            assertTrue(emptyTop.isSorted());
+            assertEquals(0, emptyTop.count());
+        }
+
+        assertArrayEquals(new int[] { 1, 2, 3, 4 }, new IteratorIntStream(IntIterator.of(1, 2, 3, 4), true, null).top(10).toArray());
+        assertEquals(4L, new IteratorIntStream(IntIterator.of(4, 1, 3, 2), false, null).top(10).count());
+
+        final AtomicInteger closed = new AtomicInteger();
+        final java.util.Set<Integer> set = new IteratorIntStream(IntIterator.of(-1000, -1000, 0, 500, 500, 500, Integer.MAX_VALUE), true, null)
+                .onClose(closed::incrementAndGet)
+                .toSet();
+        assertEquals(java.util.Set.of(-1000, 0, 500, Integer.MAX_VALUE), set);
+        assertEquals(1, closed.get());
+
+        assertFalse(new IteratorIntStream(IntIterator.of(1, 2, 3), true, null).kthLargest(Integer.MAX_VALUE).isPresent());
+        assertFalse(new IteratorIntStream(IntIterator.of(3, 1, 2), false, null).kthLargest(Integer.MAX_VALUE).isPresent());
+    }
+
+    @Test
+    public void testFlatmapStopsWhenMappedIteratorClosesTheStream() {
+        // Same contract as ArrayIntStream.flatmap/flatmapToObj: if querying the mapped collection's iterator closes this
+        // stream, hasNext() reports false instead of true followed by NoSuchElementException.
+        final java.util.concurrent.atomic.AtomicReference<Runnable> closer = new java.util.concurrent.atomic.AtomicReference<>();
+
+        final IntStream arrayBacked = IntStream.of(1, 2).flatmap(v -> closingCollection(closer, v));
+        closer.set(arrayBacked::close);
+        assertFalse(arrayBacked.iterator().hasNext());
+
+        final IntStream iteratorBacked = new IteratorIntStream(IntIterator.of(1, 2), false, null).flatmap(v -> closingCollection(closer, v));
+        closer.set(iteratorBacked::close);
+        assertFalse(iteratorBacked.iterator().hasNext());
+
+        final Stream<Integer> objStream = new IteratorIntStream(IntIterator.of(1, 2), false, null).flatmapToObj(v -> closingCollection(closer, v));
+        closer.set(objStream::close);
+        assertFalse(objStream.iterator().hasNext());
+
+        // Unaffected otherwise.
+        assertArrayEquals(new int[] { 1, 1, 2, 2 }, new IteratorIntStream(IntIterator.of(1, 2), false, null).flatmap(v -> List.of(v, v)).toArray());
+    }
+
+    private static java.util.Collection<Integer> closingCollection(final java.util.concurrent.atomic.AtomicReference<Runnable> closer, final int value) {
+        return new java.util.AbstractCollection<>() {
+            @Override
+            public java.util.Iterator<Integer> iterator() {
+                return new java.util.Iterator<>() {
+                    @Override
+                    public boolean hasNext() {
+                        closer.get().run();
+                        return true;
+                    }
+
+                    @Override
+                    public Integer next() {
+                        return value;
+                    }
+                };
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+        };
+    }
 }

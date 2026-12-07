@@ -14,7 +14,6 @@
 
 package com.landawn.abacus.util;
 
-import java.util.concurrent.RejectedExecutionException;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
@@ -37,7 +36,6 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.ListIterator;
 import java.util.Map;
-import java.util.Map.Entry;
 import java.util.NoSuchElementException;
 import java.util.PriorityQueue;
 import java.util.Queue;
@@ -48,6 +46,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.Executor;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -107,7 +106,24 @@ import com.landawn.abacus.util.stream.Stream;
  *
  * <p>A sequence is a stateful, single-use cursor rather than an immutable value. Traversal and
  * closing change its lifecycle state, and instances are not safe for concurrent use unless an
- * operation explicitly documents otherwise.</p>
+ * operation explicitly documents otherwise. Underlying sources and input collections or iterables
+ * passed to sequence operations (such as {@code symmetricDifference}, {@code intersection}, or
+ * {@code difference}) are not defensively snapshotted against mutation and should not be modified
+ * during sequence construction or traversal; otherwise, unexpected behavior or results may occur.</p>
+ *
+ * <p><b>⚠️ IMPORTANT - one thread, one pipeline:</b></p>
+ * <ol>
+ *   <li><b>A sequence must not be used by more than one thread.</b> {@code Seq} is not thread-safe: create it, call its
+ *       operations and consume it on a single thread. Some operations do work on other threads: {@code buffered(..)}
+ *       reads the source on a background thread, and {@code sps(..)} runs a parallel {@code Stream}. That concurrency
+ *       is internal to the sequence; it does not make the sequence itself safe to be called from several threads. The
+ *       one exception is {@code close()}, which may be called from another thread to stop a traversal under way.</li>
+ *   <li><b>A sequence is a one-off data pipeline.</b> It must not be reused, and it must not be used to create more
+ *       than one downstream branch: call at most one intermediate or terminal operation on a sequence, and continue
+ *       with the sequence that operation returns. (Calling {@code close()} on it afterwards, as try-with-resources
+ *       does, is always allowed.) Two sequences derived from the same sequence share its one source, so what either of
+ *       them sees is undefined; create a new sequence for each pipeline.</li>
+ * </ol>
  *
  * <p><b>Closing a derived sequence closes the one it came from.</b> Every intermediate operation links the new
  * sequence back to its source, so a terminal operation anywhere in a pipeline releases the whole chain and marks
@@ -120,7 +136,8 @@ import com.landawn.abacus.util.stream.Stream;
  * }</pre>
  * <p>{@link #stream()} links the same way: closing the returned {@link Stream} closes this sequence.
  * {@link #onClose(Runnable)} is the one intermediate operation that mutates and returns the receiver instead of
- * deriving a new sequence.</p>
+ * deriving a new sequence; {@code append}/{@code prepend} with nothing to add (no elements, an empty or {@code null}
+ * collection, an empty {@code Optional}) return the receiver unchanged, as {@code Stream}'s do.</p>
  *
  * <p>The check is a lifecycle check, not a fork check: two sequences derived from the same source <i>before</i>
  * either is consumed both look open, and the second one then reads whatever the first left behind - usually
@@ -137,7 +154,7 @@ import com.landawn.abacus.util.stream.Stream;
  * alive and prevent garbage collection even though the underlying resource has already been closed. Do not cache
  * sequences; remove closed instances from long-lived collections and let them become unreachable.</p>
  *
- * <p><b>Key Features:</b>
+ * <p><b>Key Features:</b></p>
  * <ul>
  *   <li>Supports checked exceptions in stream operations</li>
  *   <li>Lazy evaluation - operations are not executed until a terminal operation is called</li>
@@ -165,7 +182,7 @@ import com.landawn.abacus.util.stream.Stream;
  * Stream<String> stream = Seq.of("a", "b", "c").stream();
  * }</pre>
  *
- * <p><b>Operation Types:</b>
+ * <p><b>Operation Types:</b></p>
  * <ul>
  *   <li><b>Intermediate Operations:</b> Transform the sequence and return a new {@code Seq}
  *       (e.g., {@code filter()}, {@code map()}, {@code sorted()})</li>
@@ -176,9 +193,9 @@ import com.landawn.abacus.util.stream.Stream;
  * <p><b>{@code Seq} vs. {@link Stream} &mdash; how they differ:</b>
  * Both are lazy, single-use, auto-closeable pipelines with a nearly identical operation set
  * (filter / map / flatMap / sorted / collect / forEach / ...). The differences are mainly in
- * exception handling and parallelism:
+ * exception handling and parallelism:</p>
  *
- * <table border="1">
+ * <table>
  *   <caption>{@code Seq} compared with {@code Stream}</caption>
  *   <tr><th>Aspect</th><th>{@code Seq<T, E>}</th><th>{@code Stream<T>}</th></tr>
  *   <tr>
@@ -218,7 +235,7 @@ import com.landawn.abacus.util.stream.Stream;
  *   </tr>
  * </table>
  *
- * <p><b>Prefer {@code Seq} when:</b>
+ * <p><b>Prefer {@code Seq} when:</b></p>
  * <ul>
  *   <li>The per-element work can throw <i>checked</i> exceptions &mdash; file/stream I/O, JDBC, parsing,
  *       network or reflection calls &mdash; and you want them to propagate naturally instead of being
@@ -230,7 +247,7 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li>Processing is naturally sequential or order-sensitive, so parallelism is not needed.</li>
  * </ul>
  *
- * <p><b>Prefer {@link Stream} when:</b>
+ * <p><b>Prefer {@link Stream} when:</b></p>
  * <ul>
  *   <li>The operations do not throw checked exceptions (pure in-memory transformations).</li>
  *   <li>The workload can benefit from <i>parallel</i> execution over large in-memory data.</li>
@@ -242,7 +259,7 @@ import com.landawn.abacus.util.stream.Stream;
  * <p>The two interoperate: call {@link #stream()} to turn a {@code Seq} into a {@link Stream}, and build a
  * {@code Seq} from an array, {@code Iterable}, or {@code Iterator} via the {@code Seq.of(...)} factories.
  * A common pattern is to perform the exception-throwing I/O or JDBC stages in a {@code Seq}, then hand the
- * results to a {@link Stream} for parallel, CPU-bound post-processing.
+ * results to a {@link Stream} for parallel, CPU-bound post-processing.</p>
  *
  * <h2 id="shared-pipeline-naming">Shared pipeline naming ({@code Seq} ↔ {@link Stream})</h2>
  * <p>Operation names are deliberately aligned with abacus {@link Stream}. The <b>canonical glossary</b>
@@ -269,6 +286,15 @@ import com.landawn.abacus.util.stream.Stream;
  * {@link IllegalArgumentException} naming the parameter, not the {@link NullPointerException}
  * {@code java.util.stream} would throw, and the sequence is <b>closed</b> before the exception
  * propagates. This holds whether or not the individual method's javadoc repeats it.
+ * A {@code Collector} without {@code IDENTITY_FINISH} whose {@code finisher()} returns {@code null} makes the
+ * operation that finishes with it ({@code collect}, {@code groupTo}/{@code toMap} downstreams, collector-based
+ * {@code split}/{@code sliding}/{@code partitionTo}) throw {@link NullPointerException}, as {@code java.util.stream}
+ * does; the raw accumulation container is never returned in its place.
+ *
+ * <p>Collector-based {@code split} and {@code sliding} stages obtain the collector functions during construction. If
+ * a collector accessor throws at that point, the sequence is closed before the original failure is rethrown, with
+ * distinct close failures suppressed on it. The sequence cannot be reused after such a failure, even if no elements
+ * have been traversed.</p>
  *
  * <p><b>Null elements.</b> A sequence may contain {@code null} elements, and the mapping, filtering and
  * collecting operations pass them through. The terminal operations that return a single element &mdash;
@@ -327,27 +353,6 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
     // private static final int BATCH_SIZE_FOR_FLUSH = 1000;
 
-    private static final Throwables.Function<OptionalInt, Integer, RuntimeException> GET_AS_INT = OptionalInt::get;
-
-    private static final Throwables.Function<OptionalLong, Long, RuntimeException> GET_AS_LONG = OptionalLong::get;
-
-    private static final Throwables.Function<OptionalDouble, Double, RuntimeException> GET_AS_DOUBLE = OptionalDouble::get;
-
-    @SuppressWarnings("rawtypes")
-    private static final Throwables.Function<Optional, Object, RuntimeException> GET_AS_IT = it -> it.orElse(null);
-
-    //    @SuppressWarnings("rawtypes")
-    //    private static final Throwables.Function<java.util.Optional, Object, RuntimeException> GET_AS_IT_JDK = it -> it.orElse(null);
-
-    private static final Throwables.Predicate<OptionalInt, RuntimeException> IS_PRESENT_INT = OptionalInt::isPresent;
-
-    private static final Throwables.Predicate<OptionalLong, RuntimeException> IS_PRESENT_LONG = OptionalLong::isPresent;
-
-    private static final Throwables.Predicate<OptionalDouble, RuntimeException> IS_PRESENT_DOUBLE = OptionalDouble::isPresent;
-
-    @SuppressWarnings("rawtypes")
-    private static final Throwables.Predicate<Optional, RuntimeException> IS_PRESENT_IT = Optional::isPresent;
-
     // private static final Throwables.Function<Map.Entry<Keyed<Object, Object>, Object>, Object, Exception> KK = t -> t.getKey().val();
 
     private static final Object NONE = ClassUtil.newNullSentinel();
@@ -378,9 +383,40 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     /**
      * Largest {@code buffered(int)} bound served by an {@link ArrayBlockingQueue}, which allocates its whole backing
      * array up front. A larger bound uses a {@link LinkedBlockingQueue} with the same capacity, which allocates per
-     * element, so the bound is a limit rather than an eager allocation.
+     * element, so the bound is a limit rather than an eager allocation. Stream uses the same threshold
+     * ({@code StreamBase.MAX_ARRAY_BLOCKING_QUEUE_CAPACITY}, since deep review 2026-11-30 round 12, D7). It is deliberately
+     * above {@code StreamBase.MAX_BUFFERED_SIZE} (10,240), Stream's former threshold: with a {@code LinkedBlockingQueue},
+     * {@code buffered(20_000)} and {@code buffered(60_000)} over 2,000,000 elements took about twice as long (deep review
+     * 2026-11-30, round 11, E8).
      */
     private static final int MAX_ARRAY_BLOCKING_QUEUE_CAPACITY = 1 << 16;
+
+    /** A {@code mapMulti} buffer that held more elements than this is trimmed after use (as {@code StreamBase.MAX_BUFFERED_SIZE}). */
+    private static final int MAX_RETAINED_EXPANSION_SIZE = 10240;
+
+    /**
+     * While {@code slidingMap(..)} skips a gap of more than this many elements between two windows, its volatile closed
+     * flag is read once per this many skipped elements, so that a {@code close()} - also one from another thread - ends
+     * a long skip (as {@code GAP_CLOSED_CHECK_INTERVAL} of the iterator-backed {@code Stream.slidingMap(..)}). A shorter
+     * gap is skipped without a check.
+     */
+    private static final int GAP_CLOSED_CHECK_INTERVAL = 1024;
+
+    /**
+     * While {@code top(..)}, {@code takeLast(..)} or {@code skipLast(..)} reads the source to fill its buffer, emitting
+     * nothing, its volatile closed flag is read once per this many pulled elements, so that a {@code close()} from
+     * another thread stops the fill within that many further pulls (as {@code TOP_CLOSED_CHECK_INTERVAL} of the
+     * iterator-backed {@code Stream.top(..)}). A close made on the reading thread (by the source or an upstream
+     * callback) is seen before the next element is asked for, through a plain copy of the flag.
+     *
+     * <p>{@code distinct()} skipping duplicates and {@code split(..)} reading a chunk or group read their volatile
+     * {@code closeRequested} flag once per this many source elements too (deep review 2026-11-30, round 11; and
+     * {@code distinctBy(keyMapper)} skipping elements with a key seen before since round 12), and {@code filter},
+     * {@code dropWhile}/{@code skipUntil}, the {@code mapPartial*} and {@code symmetricDifference} skipping elements
+     * read this sequence's own closed state as often (round 19), and so do {@code skip(n)} and {@code step(n)} reading
+     * the elements they skip (round 21, at their 1024-element re-check point). Must be a power of 2.
+     */
+    private static final int FILL_CLOSED_CHECK_INTERVAL = 1024;
 
     /** Bound for the cause-chain search of {@code toSeqException} (a cyclic cause chain must not loop forever). */
     private static final int MAX_CAUSE_DEPTH_FOR_ORIGIN_SEARCH = 64;
@@ -391,33 +427,6 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     @SuppressWarnings("rawtypes")
     private static final Comparator REVERSED_COMPARATOR = Comparators.reverseOrder();
 
-    private static final Comparator<Character> CHAR_COMPARATOR = Character::compare;
-
-    private static final Comparator<Byte> BYTE_COMPARATOR = Byte::compare;
-
-    private static final Comparator<Short> SHORT_COMPARATOR = Short::compare;
-
-    private static final Comparator<Integer> INT_COMPARATOR = Integer::compare;
-
-    private static final Comparator<Long> LONG_COMPARATOR = Long::compare;
-
-    private static final Comparator<Float> FLOAT_COMPARATOR = Float::compare;
-
-    private static final Comparator<Double> DOUBLE_COMPARATOR = Double::compare;
-
-    private static final BiMap<Class<?>, Comparator<?>> DEFAULT_COMPARATOR_MAP = new BiMap<>();
-
-    static {
-        DEFAULT_COMPARATOR_MAP.put(char.class, CHAR_COMPARATOR);
-        DEFAULT_COMPARATOR_MAP.put(byte.class, BYTE_COMPARATOR);
-        DEFAULT_COMPARATOR_MAP.put(short.class, SHORT_COMPARATOR);
-        DEFAULT_COMPARATOR_MAP.put(int.class, INT_COMPARATOR);
-        DEFAULT_COMPARATOR_MAP.put(long.class, LONG_COMPARATOR);
-        DEFAULT_COMPARATOR_MAP.put(float.class, FLOAT_COMPARATOR);
-        DEFAULT_COMPARATOR_MAP.put(double.class, DOUBLE_COMPARATOR);
-        DEFAULT_COMPARATOR_MAP.put(Object.class, NATURAL_COMPARATOR);
-    }
-
     private static final LocalRunnable EMPTY_CLOSE_HANDLER = () -> {
         // do nothing.
     };
@@ -426,7 +435,10 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     private final boolean sorted;
     private final Comparator<? super T> cmp;
     private Deque<LocalRunnable> closeHandlers;
-    private boolean isClosed = false;
+    // deep review 2026-11-30 (round 5, Q-3): the close-ownership state (as StreamBase.closeState) instead of a boolean
+    // flag that was set while close() held the sequence's monitor. null: open; a Thread: that thread has claimed the
+    // close and is running the handlers; HANDLERS_DONE: closed, the handlers have finished. See close().
+    private volatile Object closeState;
 
     /**
      * Creates a sequence backed by the given iterator, with no close handlers and no known sort order.
@@ -498,16 +510,26 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * <p><b>A successfully initialized source is reused.</b> The supplier is not invoked at all if the returned sequence is
      * closed without ever being traversed, so a supplier that opens a resource (a file, a JDBC cursor, &hellip;)
      * opens nothing in that case. The sequence the supplier returned &mdash; and only that instance &mdash; is
-     * closed when the returned sequence is closed. If the supplier throws, the failure is final for the returned
+     * closed when the returned sequence is closed (not earlier: reaching its end does not close it, as with
+     * {@code Stream.defer}). If the supplier throws, the failure is final for the returned
      * sequence: the exception propagates from the terminal operation (which closes the sequence), and the supplier is
-     * never invoked again &mdash; an iterator that outlives the failure reports no further elements. To retry, create
-     * a new sequence with another call to {@code defer}.</p>
-     * <p>If the supplier returns an already closed sequence, traversal throws {@link IllegalStateException}.</p>
+     * never invoked again &mdash; the failure is remembered, and a traversal that is retried on the still open
+     * sequence (through an iterator that outlives the failure) throws the same exception again instead of reporting an
+     * empty sequence, as {@code Stream.defer} does. Once the sequence is closed, such an iterator reports no further
+     * elements. To retry, create a new sequence with another call to {@code defer}.</p>
+     * <p>If the supplier returns an already closed sequence, traversal throws {@link IllegalStateException}; that
+     * failure is remembered in the same way.</p>
      *
      * <p><b>Implementation Note:</b>
-     * This is equivalent to: {@code Seq.just(supplier).flatMap(Supplier::get)}, except that a supplier returning the deferred
-     * sequence itself fails with {@link IllegalStateException} instead of {@code StackOverflowError}. A sequence derived from
-     * the deferred sequence (for example {@code self.map(f)}) is not detected.</p>
+     * The result is the same as that of {@code Seq.just(supplier).flatMap(Supplier::get)}, except that a supplier
+     * returning the deferred sequence itself fails with {@link IllegalStateException} instead of
+     * {@code StackOverflowError}, and that the supplied sequence is read through its own iterator: {@code count()},
+     * {@code skip(n)}, {@code toList()} and {@code toArray()} of the deferred sequence cost what they cost on the supplied
+     * sequence instead of walking it element by element. A sequence derived from the deferred sequence (for example
+     * {@code self.map(f)}) is not detected.</p>
+     *
+     * <p>A supplier that traverses the deferred sequence itself (re-entrant initialization) is not detected: the inner
+     * traversal finds the deferred sequence empty, and no error is raised.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -529,27 +551,215 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     public static <T, E extends Exception> Seq<T, E> defer(final Supplier<? extends Seq<? extends T, ? extends E>> supplier) throws IllegalArgumentException {
         N.checkArgNotNull(supplier, cs.supplier);
 
-        // No extra close handler is registered for the supplied sequence: flatMap already keeps the sequence it
-        // last created and closes it from its own closeResource(). Asking the supplier for a *second* sequence at
-        // close time (the previous behaviour) invoked a possibly non-idempotent, possibly resource-opening factory
-        // twice, and blew up outright whenever the supplier read state that the terminal operation had just closed
-        // (see transformViaStream(..., true), whose supplier bridges this sequence to a Stream).
-        // The returned sequence: a supplier returning it made the sequence flat-map into itself forever.
-        final Holder<Seq<T, E>> deferred = new Holder<>();
+        // No extra close handler is registered for the supplied sequence: the deferred iterator keeps the sequence the
+        // supplier returned and closes it from its own closeResource() (which create(..) registers). Asking the
+        // supplier for a *second* sequence at close time (the previous behaviour) invoked a possibly non-idempotent,
+        // possibly resource-opening factory twice, and blew up outright whenever the supplier read state that the
+        // terminal operation had just closed (see transformViaStream(..., true), whose supplier bridges this sequence
+        // to a Stream).
+        return create(new DeferredSeqIterator<>(supplier::get));
+    }
 
-        final Seq<T, E> result = Seq.<Supplier<? extends Seq<? extends T, ? extends E>>, E> just(supplier).flatMap(it -> {
-            final Seq<? extends T, ? extends E> source = it.get();
+    /**
+     * The iterator of {@link #defer(Supplier)}.
+     *
+     * <p>deep review 2026-11-30 (round 5, Q-13): {@code defer} used to be {@code just(supplier).flatMap(Supplier::get)}.
+     * That forgot a failure of the supplier (the one-element source was consumed by then, so a retried
+     * {@code hasNext()} answered {@code false}: a failed sequence looked like an empty one), and it counted and skipped
+     * the supplied sequence element by element. This iterator has the semantics of {@code Stream.defer} /
+     * {@code ObjIteratorEx.defer}: the supplier is called at most once, by the first traversal call; a failure of
+     * that call is kept and rethrown by every later traversal call; {@code count()}, {@code advance(n)},
+     * {@code toArray()} and {@code toList()} go to the supplied sequence's own iterator. What {@code Seq.defer}
+     * already did is kept: closing before any traversal never calls the supplier, the supplied sequence (and only that
+     * one) is closed with the deferred sequence, also when the close arrives from another thread while the supplier
+     * runs (buffered()), an iterator obtained before the close reports no further elements after it, and a supplier
+     * that traverses the deferred sequence itself finds it empty. One side effect of flatMap is gone: it closed the
+     * supplied sequence as soon as traversal had reached its end; now that sequence is closed when the deferred one is
+     * (which every terminal operation does), as documented and as in {@code Stream.defer}.</p>
+     *
+     * <p>Static, with the supplier in a field that the first traversal call or the close clears (as the other lifecycle
+     * wrappers): a held iterator does not keep the supplier and what it captured.</p>
+     *
+     * @param <T> the element type
+     * @param <E> the traversal exception type
+     */
+    private static final class DeferredSeqIterator<T, E extends Exception> extends Throwables.Iterator<T, E> {
+        private final LateSeqOwner supplied = new LateSeqOwner();
+        // Cleared by the traversing thread once called, and by closeResourceInternal() (possibly from another thread,
+        // after it has set `closed`): init() therefore reads it once into a local.
+        private Throwables.Supplier<? extends Seq<? extends T, ? extends E>, ? extends E> supplier;
+        // The supplied sequence's iterator once the supplier has returned; cleared again by a hasNext() after close.
+        private Throwables.Iterator<T, E> iter;
+        // The failure of the supplier call (or of obtaining the supplied sequence's elements); rethrown by every later
+        // traversal call until the sequence is closed.
+        private Throwable initFailure;
+        private boolean initializing;
+        // volatile, as the closed flag of flatMap's iterator that hasNext() read before: the consumer of a buffered()
+        // pipeline closes from its own thread. Read by hasNext() and the bulk calls only; next() does not check it.
+        private volatile boolean closed;
 
-            if (source != null && source == deferred.value()) {
-                throw new IllegalStateException("Sequence supplier returned the deferred sequence itself");
+        DeferredSeqIterator(final Throwables.Supplier<? extends Seq<? extends T, ? extends E>, ? extends E> supplier) {
+            this.supplier = supplier;
+        }
+
+        @Override
+        public boolean hasNext() throws E {
+            if (closed) {
+                iter = null;
+                return false;
             }
 
-            return source;
-        });
+            return (iter != null || init()) && iter.hasNext();
+        }
 
-        deferred.setValue(result);
+        /**
+         * {@inheritDoc}
+         * @throws NoSuchElementException if this iterator has no remaining element
+         * @throws E if the supplied sequence's iterator fails; a failure of the supplier is thrown as it is
+         */
+        @Override
+        public T next() throws NoSuchElementException, E {
+            if (iter == null && !init()) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
 
-        return result;
+            return iter.next();
+        }
+
+        @Override
+        boolean supportsFailureAtomicAdvance() throws E {
+            return !closed && (iter != null || init()) && iter.supportsFailureAtomicAdvance();
+        }
+
+        @Override
+        public void advance(final long n) throws E {
+            if (n <= 0 || closed || (iter == null && !init())) {
+                return;
+            }
+
+            iter.advance(n);
+        }
+
+        // deep review 2026-11-30 (round 15): as advance(n), telling whether the supplied sequence's iterator reported its end
+        // inside the skip (see skipReportingEnd). iterKind: 0 until looked up.
+        private int iterKind = 0;
+
+        @Override
+        boolean advanceReportingEnd(final long n) throws E {
+            if (n <= 0 || closed || (iter == null && !init())) {
+                return false;
+            }
+
+            if (iterKind == 0) {
+                iterKind = reportKind(iter);
+            }
+
+            return skipReportingEnd(iter, n, iterKind);
+        }
+
+        @Override
+        public long count() throws E {
+            return closed || (iter == null && !init()) ? 0 : iter.count();
+        }
+
+        @Override
+        public Object[] toArray() throws E {
+            return closed || (iter == null && !init()) ? N.EMPTY_OBJECT_ARRAY : iter.toArray();
+        }
+
+        @Override
+        public <A> A[] toArray(final A[] a) throws IllegalArgumentException, E, ArrayStoreException {
+            N.checkArgNotNull(a, cs.a);
+
+            if (closed || (iter == null && !init())) {
+                // As Collection.toArray(A[]) for no elements.
+                if (a.length > 0) {
+                    a[0] = null;
+                }
+
+                return a;
+            }
+
+            return iter.toArray(a);
+        }
+
+        @Override
+        public List<T> toList() throws E {
+            return closed || (iter == null && !init()) ? new ArrayList<>() : iter.toList();
+        }
+
+        @Override
+        protected void closeResourceInternal() {
+            closed = true;
+            supplier = null;
+
+            // Closes the supplied sequence, or seals the owner: a sequence that the supplier returns after this (it
+            // was still running on another thread, or it closed the deferred sequence itself) is closed by init().
+            supplied.close();
+        }
+
+        /**
+         * Calls the supplier on the first traversal call and obtains the supplied sequence's iterator.
+         *
+         * @return {@code true} if {@code iter} is set; {@code false} if there is nothing to traverse: the sequence was
+         *         closed before the supplier returned, or this is a call from inside the supplier
+         * @throws E never by itself; declared for a checked exception that the supplier threw without declaring it
+         */
+        @SuppressWarnings("unchecked")
+        private boolean init() throws E {
+            // Closed first: after the close there are no further elements and no failure either (next() comes here too
+            // once a hasNext() after the close has cleared iter).
+            if (closed) {
+                return false;
+            }
+
+            if (initFailure != null) {
+                if (initFailure instanceof RuntimeException re) {
+                    throw re;
+                } else if (initFailure instanceof Error err) {
+                    throw err;
+                }
+
+                throw (E) initFailure; // a sneaky-thrown checked exception of the supplier
+            }
+
+            final Throwables.Supplier<? extends Seq<? extends T, ? extends E>, ? extends E> seqSupplier = supplier;
+
+            // initializing: the supplier traverses the deferred sequence itself. It finds it empty, as it did when the
+            // one-element source of the former flatMap had been consumed by then. A null supplier: closed concurrently.
+            if (initializing || seqSupplier == null) {
+                return false;
+            }
+
+            Throwables.Iterator<T, E> ret = null;
+            initializing = true;
+
+            try {
+                final Seq<T, E> source = (Seq<T, E>) seqSupplier.get();
+
+                // The returned sequence itself: reading it would recurse until StackOverflowError.
+                if (source != null && source.elements == this) {
+                    throw new IllegalStateException("Sequence supplier returned the deferred sequence itself");
+                }
+
+                // Owned before iterate(source), which rejects an already-closed sequence, so that one is closed (again)
+                // with the deferred sequence, as before. After a close that arrived while the supplier ran, the owner
+                // closes the late sequence and nothing is traversed.
+                if (supplied.adoptOrClose(source)) {
+                    ret = iterate(source);
+                }
+            } catch (final Throwable e) { // NOSONAR: precise rethrow
+                initFailure = e;
+                throw e;
+            } finally {
+                initializing = false;
+                supplier = null;
+            }
+
+            iter = ret;
+
+            return ret != null;
+        }
     }
 
     /**
@@ -656,6 +866,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * Returns a {@code Seq} containing the specified elements.
      * If the array is {@code null} or empty, an empty sequence is returned.
      *
+     * <p>The backing array is not copied. Changes to its elements before they are read can be observed.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Seq<String, Exception> seq = Seq.of("a", "b", "c");
@@ -678,55 +890,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             return empty();
         }
 
-        final int len = N.len(a);
-
-        return create(new Throwables.Iterator<>() {
-            private int position = 0;
-
-            @Override
-            boolean supportsFailureAtomicAdvance() {
-                return true;
-            }
-
-            @Override
-            public boolean hasNext() throws E {
-                return position < len;
-            }
-
-            /**
-             * {@inheritDoc}
-             * @throws E if advancing the source iterator or evaluating an intermediate operation throws an exception
-             * @throws NoSuchElementException if this iterator has no remaining element
-             */
-            @Override
-            public T next() throws E, NoSuchElementException {
-                if (position >= len) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                return a[position++];
-            }
-
-            @Override
-            public long count() throws E {
-                final long result = len - position; //NOSONAR
-                position = len;
-                return result;
-            }
-
-            @Override
-            public void advance(final long n) throws E {
-                if (n <= 0) {
-                    return;
-                }
-
-                if (n > len - position) {
-                    position = len;
-                } else {
-                    position += (int) n;
-                }
-            }
-        });
+        return new Seq<>(Throwables.Iterator.of(a));
     }
 
     /**
@@ -753,7 +917,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         final int len = N.len(a);
 
-        return create(new Throwables.Iterator<>() {
+        return new Seq<>(new CallbackFreeSource<>() {
             private int position = 0;
 
             @Override
@@ -778,6 +942,37 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 }
 
                 return a[position++];
+            }
+
+            // deep review 2026-11-30 (round 10, P4): as Stream.of(boolean[]), the list is sized from the known remaining
+            // length and filled straight from the array instead of growing an unsized list through hasNext()/next();
+            // toArray() fills an exact Object[] the same way. Only the array is read, as by next().
+            @Override
+            public List<Boolean> toList() throws E {
+                final List<Boolean> list = new ArrayList<>(len - position);
+
+                while (position < len) {
+                    list.add(a[position++]);
+                }
+
+                return list;
+            }
+
+            @Override
+            public Object[] toArray() throws E {
+                final int size = len - position;
+
+                if (size <= 0) {
+                    return N.EMPTY_OBJECT_ARRAY; // as the former toList().toArray(N.EMPTY_OBJECT_ARRAY)
+                }
+
+                final Object[] result = new Object[size];
+
+                for (int i = 0; i < size; i++) {
+                    result[i] = a[position++];
+                }
+
+                return result;
             }
 
             @Override
@@ -826,7 +1021,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         final int len = N.len(a);
 
-        return create(new Throwables.Iterator<>() {
+        return new Seq<>(new CallbackFreeSource<>() {
             private int position = 0;
 
             @Override
@@ -851,6 +1046,37 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 }
 
                 return a[position++];
+            }
+
+            // deep review 2026-11-30 (round 10, P4): as Stream.of(char[]), the list is sized from the known remaining
+            // length and filled straight from the array instead of growing an unsized list through hasNext()/next();
+            // toArray() fills an exact Object[] the same way. Only the array is read, as by next().
+            @Override
+            public List<Character> toList() throws E {
+                final List<Character> list = new ArrayList<>(len - position);
+
+                while (position < len) {
+                    list.add(a[position++]);
+                }
+
+                return list;
+            }
+
+            @Override
+            public Object[] toArray() throws E {
+                final int size = len - position;
+
+                if (size <= 0) {
+                    return N.EMPTY_OBJECT_ARRAY; // as the former toList().toArray(N.EMPTY_OBJECT_ARRAY)
+                }
+
+                final Object[] result = new Object[size];
+
+                for (int i = 0; i < size; i++) {
+                    result[i] = a[position++];
+                }
+
+                return result;
             }
 
             @Override
@@ -899,7 +1125,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         final int len = N.len(a);
 
-        return create(new Throwables.Iterator<>() {
+        return new Seq<>(new CallbackFreeSource<>() {
             private int position = 0;
 
             @Override
@@ -924,6 +1150,37 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 }
 
                 return a[position++];
+            }
+
+            // deep review 2026-11-30 (round 10, P4): as Stream.of(byte[]), the list is sized from the known remaining
+            // length and filled straight from the array instead of growing an unsized list through hasNext()/next();
+            // toArray() fills an exact Object[] the same way. Only the array is read, as by next().
+            @Override
+            public List<Byte> toList() throws E {
+                final List<Byte> list = new ArrayList<>(len - position);
+
+                while (position < len) {
+                    list.add(a[position++]);
+                }
+
+                return list;
+            }
+
+            @Override
+            public Object[] toArray() throws E {
+                final int size = len - position;
+
+                if (size <= 0) {
+                    return N.EMPTY_OBJECT_ARRAY; // as the former toList().toArray(N.EMPTY_OBJECT_ARRAY)
+                }
+
+                final Object[] result = new Object[size];
+
+                for (int i = 0; i < size; i++) {
+                    result[i] = a[position++];
+                }
+
+                return result;
             }
 
             @Override
@@ -972,7 +1229,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         final int len = N.len(a);
 
-        return create(new Throwables.Iterator<>() {
+        return new Seq<>(new CallbackFreeSource<>() {
             private int position = 0;
 
             @Override
@@ -997,6 +1254,37 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 }
 
                 return a[position++];
+            }
+
+            // deep review 2026-11-30 (round 10, P4): as Stream.of(short[]), the list is sized from the known remaining
+            // length and filled straight from the array instead of growing an unsized list through hasNext()/next();
+            // toArray() fills an exact Object[] the same way. Only the array is read, as by next().
+            @Override
+            public List<Short> toList() throws E {
+                final List<Short> list = new ArrayList<>(len - position);
+
+                while (position < len) {
+                    list.add(a[position++]);
+                }
+
+                return list;
+            }
+
+            @Override
+            public Object[] toArray() throws E {
+                final int size = len - position;
+
+                if (size <= 0) {
+                    return N.EMPTY_OBJECT_ARRAY; // as the former toList().toArray(N.EMPTY_OBJECT_ARRAY)
+                }
+
+                final Object[] result = new Object[size];
+
+                for (int i = 0; i < size; i++) {
+                    result[i] = a[position++];
+                }
+
+                return result;
             }
 
             @Override
@@ -1045,7 +1333,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         final int len = N.len(a);
 
-        return create(new Throwables.Iterator<>() {
+        return new Seq<>(new CallbackFreeSource<>() {
             private int position = 0;
 
             @Override
@@ -1070,6 +1358,37 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 }
 
                 return a[position++];
+            }
+
+            // deep review 2026-11-30 (round 10, P4): as Stream.of(int[]), the list is sized from the known remaining
+            // length and filled straight from the array instead of growing an unsized list through hasNext()/next();
+            // toArray() fills an exact Object[] the same way. Only the array is read, as by next().
+            @Override
+            public List<Integer> toList() throws E {
+                final List<Integer> list = new ArrayList<>(len - position);
+
+                while (position < len) {
+                    list.add(a[position++]);
+                }
+
+                return list;
+            }
+
+            @Override
+            public Object[] toArray() throws E {
+                final int size = len - position;
+
+                if (size <= 0) {
+                    return N.EMPTY_OBJECT_ARRAY; // as the former toList().toArray(N.EMPTY_OBJECT_ARRAY)
+                }
+
+                final Object[] result = new Object[size];
+
+                for (int i = 0; i < size; i++) {
+                    result[i] = a[position++];
+                }
+
+                return result;
             }
 
             @Override
@@ -1118,7 +1437,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         final int len = N.len(a);
 
-        return create(new Throwables.Iterator<>() {
+        return new Seq<>(new CallbackFreeSource<>() {
             private int position = 0;
 
             @Override
@@ -1143,6 +1462,37 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 }
 
                 return a[position++];
+            }
+
+            // deep review 2026-11-30 (round 10, P4): as Stream.of(long[]), the list is sized from the known remaining
+            // length and filled straight from the array instead of growing an unsized list through hasNext()/next();
+            // toArray() fills an exact Object[] the same way. Only the array is read, as by next().
+            @Override
+            public List<Long> toList() throws E {
+                final List<Long> list = new ArrayList<>(len - position);
+
+                while (position < len) {
+                    list.add(a[position++]);
+                }
+
+                return list;
+            }
+
+            @Override
+            public Object[] toArray() throws E {
+                final int size = len - position;
+
+                if (size <= 0) {
+                    return N.EMPTY_OBJECT_ARRAY; // as the former toList().toArray(N.EMPTY_OBJECT_ARRAY)
+                }
+
+                final Object[] result = new Object[size];
+
+                for (int i = 0; i < size; i++) {
+                    result[i] = a[position++];
+                }
+
+                return result;
             }
 
             @Override
@@ -1191,7 +1541,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         final int len = N.len(a);
 
-        return create(new Throwables.Iterator<>() {
+        return new Seq<>(new CallbackFreeSource<>() {
             private int position = 0;
 
             @Override
@@ -1216,6 +1566,37 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 }
 
                 return a[position++];
+            }
+
+            // deep review 2026-11-30 (round 10, P4): as Stream.of(float[]), the list is sized from the known remaining
+            // length and filled straight from the array instead of growing an unsized list through hasNext()/next();
+            // toArray() fills an exact Object[] the same way. Only the array is read, as by next().
+            @Override
+            public List<Float> toList() throws E {
+                final List<Float> list = new ArrayList<>(len - position);
+
+                while (position < len) {
+                    list.add(a[position++]);
+                }
+
+                return list;
+            }
+
+            @Override
+            public Object[] toArray() throws E {
+                final int size = len - position;
+
+                if (size <= 0) {
+                    return N.EMPTY_OBJECT_ARRAY; // as the former toList().toArray(N.EMPTY_OBJECT_ARRAY)
+                }
+
+                final Object[] result = new Object[size];
+
+                for (int i = 0; i < size; i++) {
+                    result[i] = a[position++];
+                }
+
+                return result;
             }
 
             @Override
@@ -1264,7 +1645,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         final int len = N.len(a);
 
-        return create(new Throwables.Iterator<>() {
+        return new Seq<>(new CallbackFreeSource<>() {
             private int position = 0;
 
             @Override
@@ -1289,6 +1670,37 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 }
 
                 return a[position++];
+            }
+
+            // deep review 2026-11-30 (round 10, P4): as Stream.of(double[]), the list is sized from the known remaining
+            // length and filled straight from the array instead of growing an unsized list through hasNext()/next();
+            // toArray() fills an exact Object[] the same way. Only the array is read, as by next().
+            @Override
+            public List<Double> toList() throws E {
+                final List<Double> list = new ArrayList<>(len - position);
+
+                while (position < len) {
+                    list.add(a[position++]);
+                }
+
+                return list;
+            }
+
+            @Override
+            public Object[] toArray() throws E {
+                final int size = len - position;
+
+                if (size <= 0) {
+                    return N.EMPTY_OBJECT_ARRAY; // as the former toList().toArray(N.EMPTY_OBJECT_ARRAY)
+                }
+
+                final Object[] result = new Object[size];
+
+                for (int i = 0; i < size; i++) {
+                    result[i] = a[position++];
+                }
+
+                return result;
             }
 
             @Override
@@ -1352,13 +1764,13 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * @param <T> the type of the value in the Optional.
      * @param <E> the type of exception that the sequence operations can throw.
-     * @param operator the java.util.Optional to create the sequence from.
+     * @param optional the java.util.Optional to create the sequence from.
      * @return a {@code Seq} containing the Optional value if present, otherwise an empty sequence.
      * @see #of(Optional)
      * @see #ofNullable(Object)
      */
-    public static <T, E extends Exception> Seq<T, E> of(final java.util.Optional<T> operator) {
-        return operator == null || operator.isEmpty() ? Seq.empty() : Seq.of(operator.get()); //NOSONAR
+    public static <T, E extends Exception> Seq<T, E> of(final java.util.Optional<T> optional) {
+        return optional == null || optional.isEmpty() ? Seq.empty() : Seq.of(optional.get()); //NOSONAR
     }
 
     /**
@@ -1382,6 +1794,20 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     public static <T, E extends Exception> Seq<T, E> of(final Iterable<? extends T> iterable) {
         if (iterable == null) {
             return empty();
+        }
+
+        // deep review 2026-11-30 (round 10, P1): a collection's size is kept as a capacity hint for toList()/toArray()
+        // (see CollectionSource), asked only by such a bulk call, never here. The iterator is created now, also for an
+        // empty collection, and read exactly as before. Of a java.util.ArrayList (that class exactly) its listIterator()
+        // is taken: the same JDK iterator (ArrayList.ListItr extends ArrayList.Itr: the same hasNext()/next(), the same
+        // fail-fast check against the modCount taken now), whose nextIndex() tells a bulk call how many elements are
+        // left, so the hint is exact without counting the elements taken one by one (a counter in next() measured
+        // +12-25% for Seq.of(arrayList).map(..).count() / forEach(..)).
+        if (iterable instanceof Collection) {
+            final Iterator<? extends T> iter = iterable.getClass() == ArrayList.class ? ((ArrayList<? extends T>) iterable).listIterator()
+                    : iterable.iterator();
+
+            return iter == null ? empty() : new Seq<>(new CollectionSource<T, E>((Collection<? extends T>) iterable, iter));
         }
 
         return of(iterable.iterator());
@@ -1434,13 +1860,249 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             return empty();
         }
 
-        return create(Throwables.Iterator.<T, E> of(iterator));
+        return new Seq<>(new IteratorSource<T, E>(iterator));
+    }
+
+    /**
+     * The iterator of {@link #of(Iterator)}, and of {@link #of(Iterable)} for an {@code Iterable} that is not a
+     * {@code Collection}.
+     *
+     * <p>deep review 2026-11-30 (round 10, P1): as {@code ObjIteratorEx.of(Iterator)} behind {@code Stream.of(Iterator)},
+     * some bulk methods of an abacus iterator are kept instead of being replaced by a {@code hasNext()}/{@code next()}
+     * walk. {@code toArray()}/{@code toList()} go to the own methods of an {@code ObjIterator} or {@code ObjListIterator}
+     * (for {@code ObjIterator.of(array)} one copy of its range): they produce every element either way. {@code count()}
+     * and {@code advance(n)} are handed over only for the array iterators of {@code ObjIterator.of(T[])},
+     * {@code ObjListIterator.of(T[])} and {@code ObjIteratorEx.of(T[])} (see {@link #isArrayIterator(Iterator)}), whose
+     * count and skip are index arithmetic over the array and run no callback. Any other iterator - a stream's iterator
+     * whose {@code count()} or {@code advance(n)} skips its stages' callbacks (a JDK stream's {@code count()} skips its
+     * {@code peek}), a user subclass - is counted and advanced through {@code hasNext()}/{@code next()} exactly as by the
+     * former {@code Throwables.Iterator.of(Iterator)} wrapper, so the same elements are read and the same callbacks run.
+     * {@code hasNext()}/{@code next()} are unchanged. As before, the wrapper is not failure-atomic and does not close the
+     * wrapped iterator.</p>
+     *
+     * @param <T> the element type
+     * @param <E> the traversal exception type
+     */
+    /**
+     * Skips up to {@code n} elements of {@code upstream} exactly as {@code upstream.advance(n)} does, and tells whether
+     * the upstream reported its end inside the skip: an upstream whose {@code advance(n)} is the inherited
+     * {@code hasNext()}/{@code next()} loop by {@code walkReportingEnd(n)}, the same calls counted, any other by its
+     * {@code advanceReportingEnd(n)}. For the stages that pass a skip on to their upstream.
+     *
+     * @param upstream the iterator to skip
+     * @param n the number of elements to skip
+     * @param upstreamKind {@link #reportKind(Throwables.Iterator)} of the upstream, looked up once by the caller
+     * @return {@code true} if the upstream reported its end inside the skip
+     * @throws E if the upstream fails
+     */
+    // deep review 2026-11-30 (round 15)
+    private static <E extends Exception> boolean skipReportingEnd(final Throwables.Iterator<?, ? extends E> upstream, final long n, final int upstreamKind)
+            throws E {
+        return upstreamKind == 1 ? upstream.walkReportingEnd(n) : upstream.advanceReportingEnd(n);
+    }
+
+    /**
+     * The kind of skip of {@code iterator} for {@link #skipReportingEnd(Throwables.Iterator, long, int)}: 1 if its
+     * {@code advance(n)} is the inherited {@code hasNext()}/{@code next()} loop, 2 otherwise (0 stays "not looked up").
+     */
+    // deep review 2026-11-30 (round 15)
+    private static int reportKind(final Throwables.Iterator<?, ?> iterator) {
+        return Throwables.Iterator.advancesByNext(iterator) ? 1 : 2;
+    }
+
+    private static class IteratorSource<T, E extends Exception> extends Throwables.Iterator<T, E> {
+        // The classes of the array iterators behind ObjIterator.of(T[]), ObjListIterator.of(T[]) and ObjIteratorEx.of(T[])
+        // (local classes of those factories), each taken from a non-empty instance: an empty factory call returns a
+        // shared empty iterator of another class.
+        private static final Class<?> OBJ_ITERATOR_ARRAY_CLASS = ObjIterator.of(new Object[] { null }).getClass();
+        private static final Class<?> OBJ_LIST_ITERATOR_ARRAY_CLASS = ObjListIterator.of(new Object[] { null }).getClass();
+        private static final Class<?> OBJ_ITERATOR_EX_ARRAY_CLASS = ObjIteratorEx.of(new Object[] { null }).getClass();
+
+        final Iterator<? extends T> iter;
+
+        IteratorSource(final Iterator<? extends T> iter) {
+            this.iter = iter;
+        }
+
+        /**
+         * Whether {@code count()} (and, for an {@code ObjIteratorEx}, {@code advance(n)}) of the given iterator may be used
+         * instead of a {@code hasNext()}/{@code next()} walk: true only for the array iterators of
+         * {@code ObjIterator.of(T[])}, {@code ObjListIterator.of(T[])} and {@code ObjIteratorEx.of(T[])}, whose count and
+         * skip are index arithmetic over the array and run no callback.
+         *
+         * @param it the iterator
+         * @return {@code true} for those array iterators
+         */
+        static boolean isArrayIterator(final Iterator<?> it) {
+            final Class<?> cls = it.getClass();
+
+            return cls == OBJ_ITERATOR_ARRAY_CLASS || cls == OBJ_ITERATOR_EX_ARRAY_CLASS || cls == OBJ_LIST_ITERATOR_ARRAY_CLASS;
+        }
+
+        @Override
+        public boolean hasNext() {
+            return iter.hasNext();
+        }
+
+        @Override
+        public T next() {
+            return iter.next();
+        }
+
+        @Override
+        public void advance(final long n) throws E {
+            final Iterator<? extends T> it = iter;
+
+            if (n > 0 && it.getClass() == OBJ_ITERATOR_EX_ARRAY_CLASS) {
+                ((ObjIteratorEx<? extends T>) it).advance(n); // a cursor move over the array
+            } else {
+                super.advance(n); // through hasNext()/next(), as before
+            }
+        }
+
+        // deep review 2026-11-30 (round 15): as advance(n), telling whether the iterator reported its end inside the skip:
+        // through hasNext()/next(), counted, unless it is an array iterator (a cursor move; it ends where it says).
+        @Override
+        boolean advanceReportingEnd(final long n) throws E {
+            final Iterator<? extends T> it = iter;
+
+            if (n > 0 && it.getClass() == OBJ_ITERATOR_EX_ARRAY_CLASS) {
+                ((ObjIteratorEx<? extends T>) it).advance(n);
+                return false;
+            }
+
+            return walkReportingEnd(n);
+        }
+
+        @Override
+        public long count() throws E {
+            final Iterator<? extends T> it = iter;
+            final Class<?> cls = it.getClass();
+
+            if (cls == OBJ_ITERATOR_ARRAY_CLASS || cls == OBJ_ITERATOR_EX_ARRAY_CLASS) {
+                return ((ObjIterator<? extends T>) it).count(); // the remaining length of the array range
+            } else if (cls == OBJ_LIST_ITERATOR_ARRAY_CLASS) {
+                return ((ObjListIterator<? extends T>) it).count();
+            }
+
+            return super.count(); // through hasNext()/next(), as before
+        }
+
+        @Override
+        public Object[] toArray() throws E {
+            final Iterator<? extends T> it = iter;
+
+            if (it instanceof final ObjIterator<? extends T> objIter) {
+                return objIter.toArray();
+            } else if (it instanceof final ObjListIterator<? extends T> objListIter) {
+                return objListIter.toArray();
+            }
+
+            return super.toArray();
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public List<T> toList() throws E {
+            final Iterator<? extends T> it = iter;
+
+            if (it instanceof final ObjIterator<? extends T> objIter) {
+                return (List<T>) objIter.toList();
+            } else if (it instanceof final ObjListIterator<? extends T> objListIter) {
+                return (List<T>) objListIter.toList();
+            }
+
+            return super.toList();
+        }
+    }
+
+    /**
+     * The iterator of {@link #of(Iterable)} for a {@code Collection}.
+     *
+     * <p>deep review 2026-11-30 (round 10, P1): as {@code ObjIteratorEx.of(Collection)} behind
+     * {@code Stream.of(Collection)}, with its lazy size hint (deep review 2026-11-30 G19): the collection's
+     * {@code size()} sizes the list that {@code toList()}/{@code toArray()} fill, and is asked when such a bulk call first
+     * needs it, never when the sequence is created ({@code size()} is O(n) for {@code ConcurrentLinkedQueue},
+     * {@code ConcurrentSkipListSet}, the sub-views of a {@code TreeSet}/{@code TreeMap} and filtered views). The hint is
+     * exact for a {@code java.util.ArrayList}, whose list iterator tells how many elements are left; for any other
+     * collection, whose iterator does not, the initial capacity is at most 1024 (a collection whose iterator is an abacus
+     * iterator, such as an {@code ImmutableCollection}, is collected by that iterator's own bulk methods, as in
+     * {@code Stream}). Unlike {@code Stream}, this iterator does not count the elements taken one by one, so that
+     * {@code next()} costs what it did. The elements are still read one by one through the collection's own iterator,
+     * with its fail-fast checks, unless that iterator is an abacus iterator with bulk methods (see
+     * {@link IteratorSource}).</p>
+     *
+     * @param <T> the element type
+     * @param <E> the traversal exception type
+     */
+    private static final class CollectionSource<T, E extends Exception> extends IteratorSource<T, E> {
+        private final Collection<? extends T> source;
+        // The list iterator of a java.util.ArrayList (see of(Iterable)), whose position makes the hint exact; else null.
+        private final ListIterator<? extends T> positioned;
+
+        CollectionSource(final Collection<? extends T> source, final Iterator<? extends T> iter) {
+            super(iter);
+            this.source = source;
+            this.positioned = source.getClass() == ArrayList.class && iter instanceof ListIterator ? (ListIterator<? extends T>) iter : null;
+        }
+
+        @Override
+        public long count() throws E {
+            final Iterator<? extends T> it = iter;
+
+            if (isArrayIterator(it)) {
+                return super.count();
+            }
+
+            // The hasNext()/next() calls of the inherited count(), on the collection's iterator directly.
+            long result = 0;
+
+            while (it.hasNext()) {
+                it.next();
+                result++;
+            }
+
+            return result;
+        }
+
+        @Override
+        public Object[] toArray() throws E {
+            final Iterator<? extends T> it = iter;
+
+            if (it instanceof ObjIterator || it instanceof ObjListIterator) {
+                return super.toArray();
+            }
+
+            // toArray(N.EMPTY_OBJECT_ARRAY), as the former toList().toArray(N.EMPTY_OBJECT_ARRAY): an Object[], and that
+            // same empty array when nothing remains.
+            return drainToList(it).toArray(N.EMPTY_OBJECT_ARRAY);
+        }
+
+        @Override
+        public List<T> toList() throws E {
+            final Iterator<? extends T> it = iter;
+
+            return it instanceof ObjIterator || it instanceof ObjListIterator ? super.toList() : drainToList(it);
+        }
+
+        private List<T> drainToList(final Iterator<? extends T> it) {
+            final int size = Math.max(0, source.size());
+            final List<T> list = new ArrayList<>(positioned != null ? Math.max(0, size - positioned.nextIndex()) : Math.min(size, 1024));
+
+            while (it.hasNext()) {
+                list.add(it.next());
+            }
+
+            return list;
+        }
     }
 
     /**
      * Returns a {@code Seq} containing all elements from the specified Throwables.Iterator.
      * If the Iterator is {@code null}, an empty sequence is returned.
-     * Note: The iterator will be consumed as the sequence is iterated.
+     * Note: The iterator will be consumed as the sequence is iterated. Closing the returned sequence
+     * (including upon completion of any terminal operation) invokes {@link Throwables.Iterator#closeResource()}
+     * on the provided iterator.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1803,7 +2465,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         }
 
         // Walks the array backwards directly (no boxed index sequence plus mapping stage), and supports O(1) skip/count.
-        return create(new Throwables.Iterator<>() {
+        return new Seq<>(new CallbackFreeSource<>() {
             private int cursor = len;
 
             @Override
@@ -1840,6 +2502,35 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
                 cursor = n >= cursor ? 0 : cursor - (int) n;
             }
+
+            // deep review 2026-11-30 (round 10, P3): as Stream.ofReversed(T[]), the remaining elements are copied in one
+            // pass into an exactly sized result instead of growing an unsized list through hasNext()/next() (toArray()
+            // used to copy that list once more). Only the array is read, as by next().
+            @Override
+            public Object[] toArray() throws E {
+                if (cursor <= 0) {
+                    return N.EMPTY_OBJECT_ARRAY; // as the former toList().toArray(N.EMPTY_OBJECT_ARRAY)
+                }
+
+                final Object[] result = new Object[cursor];
+
+                for (int i = 0; i < result.length; i++) {
+                    result[i] = array[--cursor];
+                }
+
+                return result;
+            }
+
+            @Override
+            public List<T> toList() throws E {
+                final List<T> list = new ArrayList<>(cursor);
+
+                while (cursor > 0) {
+                    list.add(array[--cursor]);
+                }
+
+                return list;
+            }
         });
     }
 
@@ -1853,9 +2544,18 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * structural modification of the list after this method returns (or during traversal) is handled exactly as by
      * that list iterator, as with {@link #of(Iterable) Seq.of(list)}: a fail-fast list such as {@code ArrayList} or
      * {@code LinkedList} throws {@link java.util.ConcurrentModificationException} on the next element read, and a
-     * snapshot list such as {@code CopyOnWriteArrayList} keeps returning its snapshot. Traversal takes O(n) time for
-     * any list; skipping or counting reads the skipped elements through the same iterator, so both stay fail-fast and
-     * a snapshot is never replaced by the current list content.
+     * snapshot list such as {@code CopyOnWriteArrayList} keeps returning its snapshot - also across {@code skip} and
+     * {@code count}. Traversal takes O(n) time for any list. {@code skip}/{@code count} take O(1) on supported
+     * {@link java.util.RandomAccess} lists with JDK list-iterator implementations: {@code ArrayList} (including its
+     * sub-lists), {@code Vector}, {@code Arrays.asList(..)} itself, {@code Collections.nCopies(..)} (including its
+     * sub-lists), and known unmodifiable {@code List.of(..)} lists. Subclasses that inherit the supported iterator
+     * implementations also use this optimization; the skipped elements are then not read (an inherited
+     * {@code AbstractList} iterator does not call {@code get(int)} for them). A jump stays fail-fast: a structural change
+     * of a fail-fast list still throws {@link java.util.ConcurrentModificationException}.</p>
+     *
+     * <p>Other lists, including {@code Arrays.asList(..).subList(..)}, use the original iterator element by element, as
+     * before: skipping k elements reads them and takes O(k), and counting n remaining elements takes O(n). Custom
+     * iterator overrides use the same fallback, so a snapshot is never replaced by the current list content.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1880,12 +2580,25 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         // index, or with an iterator created on first access) returned silently wrong elements, or an
         // IndexOutOfBoundsException, after a structural change. The list iterator binds size and content together and
         // is fail-fast exactly like the iterator behind Seq.of(list); previous() is O(1) for any List, so a linked list
-        // does not pay the O(n^2) get(i) walk. No O(1) skip is offered on purpose: re-creating the iterator at a new
-        // index would re-read the CURRENT list, which breaks a snapshot list (CopyOnWriteArrayList) and turns the CME
-        // of a shrunk fail-fast list into an IndexOutOfBoundsException.
-        final ListIterator<? extends T> iter = list.listIterator(list.size());
+        // does not pay the O(n^2) get(i) walk.
+        // deep review 2026-11-30 (round 10, P3): an O(1) skip/count, as Stream.ofReversed(List). It repositions by creating
+        // a new list iterator. That is only equivalent to stepping the original one when list iterators read the list
+        // itself: re-creating the iterator of a snapshot list (CopyOnWriteArrayList, or a wrapper around one) would
+        // re-read the CURRENT list. So it jumps only for lists known to iterate live (canJump, Stream's rule) and steps
+        // the original iterator otherwise, exactly as before. A jump first takes one previous() on the current iterator,
+        // which runs the list's own concurrent-modification check before anything moves: a fail-fast list that shrank
+        // still reports ConcurrentModificationException, not IndexOutOfBoundsException, and the jump is failure-atomic.
+        final ListIterator<? extends T> initialIter = list.listIterator(list.size());
+        final boolean canJump = list instanceof java.util.RandomAccess
+                && ((list instanceof java.util.AbstractList && JDK_LIST_ITERATOR_IMPLEMENTATION.get(list.getClass())) || isJdkImmutableList(list));
 
-        return create(new Throwables.Iterator<T, E>() {
+        return new Seq<>(new Throwables.Iterator<T, E>() {
+            // The original list iterator; after a jump the repositioned one; after a failed jump the original one
+            // wrapped in a CursorRestoringListIterator (Stream's needsCursorRestore state, kept out of the per-element
+            // path: hasNext()/next() make the calls of the former iterator, a flag read in next() measured +7% for
+            // ofReversed(arrayList).map(..).count()).
+            private ListIterator<? extends T> iter = initialIter;
+
             @Override
             public boolean hasNext() {
                 return iter.hasPrevious();
@@ -1903,8 +2616,207 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
                 return iter.previous();
             }
+
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return canJump;
+            }
+
+            @Override
+            public void advance(final long n) throws E {
+                if (n <= 0) {
+                    return;
+                }
+
+                if (!canJump) {
+                    super.advance(n); // element by element through hasNext()/next(), as before
+                    return;
+                }
+
+                final int remaining = iter.nextIndex(); // the elements before the cursor are the ones still to come
+
+                if (remaining == 0) {
+                    return;
+                }
+
+                iter.previous(); // the fail-fast check, before anything moves
+
+                if (n > 1) {
+                    try {
+                        iter = list.listIterator(n >= remaining ? 0 : remaining - (int) n);
+                    } catch (final Throwable e) {
+                        // An inherited AbstractList iterator can still call an overridden size(). Restore its cursor
+                        // before the next read so a failed reposition consumes no logical elements.
+                        iter = new CursorRestoringListIterator<>(iter);
+                        throw e;
+                    }
+                }
+            }
+
+            @Override
+            public long count() throws E {
+                if (!canJump) {
+                    return super.count(); // element by element through hasNext()/next(), as before
+                }
+
+                final int remaining = iter.nextIndex();
+
+                advance(remaining);
+
+                return remaining;
+            }
+
+            // As Stream.ofReversed(List) (deep review 2026-11-30 G04), for a list that jumps: its JDK list iterator knows
+            // how many elements are left (nextIndex()), so the result is sized once instead of grown (toArray() and
+            // toArray(IntFunction) use this too), and its hasPrevious() has no side effect, so it is asked once per
+            // element. Only a capacity hint: the elements are still read one by one, with the list's own fail-fast
+            // checks. Any other list (LinkedList, CopyOnWriteArrayList, a custom list iterator) is collected exactly as
+            // before, through hasNext()/next() into an unsized list: sizing it measured slower for a LinkedList here.
+            @Override
+            public List<T> toList() throws E {
+                if (!canJump) {
+                    return super.toList();
+                }
+
+                final ListIterator<? extends T> it = iter;
+                final List<T> result = new ArrayList<>(it.nextIndex());
+
+                while (it.hasPrevious()) {
+                    result.add(it.previous());
+                }
+
+                return result;
+            }
         });
     }
+
+    private static final Class<?> JDK_ARRAY_LIST_SUBLIST_CLASS = new ArrayList<>().subList(0, 0).getClass();
+
+    /**
+     * deep review 2026-11-30 (round 10, P3): as in {@code Stream.ofReversed(List)}. Custom overrides may return
+     * snapshots; even AbstractList's own sub-list iterator delegates to its root's listIterator. That opaque
+     * implementation is shared by Arrays.asList sub-lists and custom snapshot roots: accepting its class would silently
+     * replace snapshots after a skip. Only the implementations below are known to read the live list without that
+     * indirection; the conservative fallback can therefore be linear.
+     */
+    private static final ClassValue<Boolean> JDK_LIST_ITERATOR_IMPLEMENTATION = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(final Class<?> type) {
+            try {
+                final Class<?> implementation = type.getMethod("listIterator", int.class).getDeclaringClass();
+                return implementation == java.util.AbstractList.class || implementation == ArrayList.class || implementation == java.util.Vector.class
+                        || implementation == JDK_ARRAY_LIST_SUBLIST_CLASS;
+            } catch (final NoSuchMethodException | SecurityException e) {
+                return false;
+            }
+        }
+    };
+
+    /**
+     * The classes of the JDK's unmodifiable lists ({@code List.of(..)}, {@code List.copyOf(..)}, their sub-lists and
+     * {@code java.util.stream.Stream.toList()}). They cannot change, so any list iterator over one reads the same data
+     * (deep review 2026-11-30, round 10, P3: as in {@code Stream}).
+     */
+    private static final Set<Class<?>> JDK_IMMUTABLE_LIST_CLASSES = new HashSet<>(
+            Arrays.asList(List.of().getClass(), List.of(1).getClass(), List.of(1, 2, 3).getClass(), List.of(1, 2, 3).subList(0, 2).getClass()));
+
+    private static boolean isJdkImmutableList(final List<?> list) {
+        return JDK_IMMUTABLE_LIST_CLASSES.contains(list.getClass());
+    }
+
+    /**
+     * The list iterator of {@code ofReversed(List)} after a jump failed between its first {@code previous()} and the
+     * creation of the repositioned iterator (deep review 2026-11-30, round 10, P3; Stream's {@code needsCursorRestore}
+     * state). The wrapped original iterator stands one element before the logical position; the first call that reads
+     * moves it back with {@code next()} (re-read through the original iterator, to keep live updates and its fail-fast
+     * checks), so the failed jump consumed nothing. {@code hasPrevious()} and {@code nextIndex()} answer for the logical
+     * position without reading. Only {@code ofReversed(List)} uses it, and only the reading methods it calls.
+     *
+     * @param <T> the element type
+     */
+    private static final class CursorRestoringListIterator<T> implements ListIterator<T> {
+        private final ListIterator<T> iter;
+        private boolean pending = true;
+
+        CursorRestoringListIterator(final ListIterator<T> iter) {
+            this.iter = iter;
+        }
+
+        private void restore() {
+            if (pending) {
+                iter.next();
+                pending = false; // after next() returned: a failing restore is retried by the next read
+            }
+        }
+
+        @Override
+        public boolean hasPrevious() {
+            return pending || iter.hasPrevious();
+        }
+
+        @Override
+        public T previous() {
+            restore();
+            return iter.previous();
+        }
+
+        @Override
+        public int nextIndex() {
+            return pending ? iter.nextIndex() + 1 : iter.nextIndex();
+        }
+
+        @Override
+        public int previousIndex() {
+            return nextIndex() - 1;
+        }
+
+        @Override
+        public boolean hasNext() {
+            restore(); // not called by ofReversed(List)
+            return iter.hasNext();
+        }
+
+        @Override
+        public T next() {
+            restore();
+            return iter.next();
+        }
+
+        @Override
+        public void remove() {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void set(final T e) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void add(final T e) {
+            throw new UnsupportedOperationException();
+        }
+    }
+
+    /**
+     * deep review 2026-11-30 (round 10, P2): marks the iterators of the sources whose {@code count()}, {@code advance(n)},
+     * {@code toList()} and {@code toArray()} read nothing but memory (an array, or the repeated element) and run no
+     * callback: the primitive-array factories {@code of(int[])} etc., {@code ofReversed(T[])} and {@code repeat(..)}.
+     * {@code concat(..)} (and so {@code append}/{@code prepend}) takes the rest of such an input in one bulk step, as it
+     * does for {@code of(T...)} (see {@link #ARRAY_ITERATOR_CLASS}). It declares nothing: the subclasses keep their own
+     * methods, so their per-element calls are bound as before.
+     *
+     * @param <T> the element type
+     * @param <E> the traversal exception type
+     */
+    private abstract static class CallbackFreeSource<T, E extends Exception> extends Throwables.Iterator<T, E> {
+    }
+
+    /**
+     * The class of the array iterator behind {@link #of(Object...)} ({@code Throwables.Iterator.of(T[])}, a private
+     * class of {@code Throwables}): its count()/toList() read only the array (deep review 2026-11-30, round 10, P2).
+     */
+    private static final Class<?> ARRAY_ITERATOR_CLASS = Throwables.Iterator.of(new Object[] { null }).getClass();
 
     /**
      * Returns a {@code Seq} that repeats the given element for the specified number of times.
@@ -1935,7 +2847,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             return empty();
         }
 
-        return create(new Throwables.Iterator<>() {
+        return new Seq<>(new CallbackFreeSource<>() {
             private long cnt = n;
 
             @Override
@@ -1975,6 +2887,43 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             @Override
             public long count() {
                 final long result = cnt;
+                cnt = 0;
+                return result;
+            }
+
+            // deep review 2026-11-30 (round 10, P4): as Stream.repeat(..), the list is sized once and filled with the
+            // element (toArray() fills an exact Object[]) instead of growing an unsized list through hasNext()/next().
+            // More than MAX_ARRAY_SIZE (Integer.MAX_VALUE - 8) remaining repetitions throw IllegalStateException at once,
+            // as in Stream.repeat(..), instead of filling the heap until OutOfMemoryError.
+            @Override
+            public List<T> toList() throws IllegalStateException {
+                if (cnt > Integer.MAX_VALUE - 8) {
+                    throw new IllegalStateException("Cannot create list larger than MAX_ARRAY_SIZE: " + cnt);
+                }
+
+                final int len = (int) cnt;
+                final List<T> list = new ArrayList<>(len);
+
+                for (int i = 0; i < len; i++) {
+                    list.add(element);
+                }
+
+                cnt = 0;
+                return list;
+            }
+
+            @Override
+            public Object[] toArray() throws IllegalStateException {
+                if (cnt > Integer.MAX_VALUE - 8) {
+                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + cnt);
+                }
+
+                if (cnt <= 0) {
+                    return N.EMPTY_OBJECT_ARRAY; // as the former toList().toArray(N.EMPTY_OBJECT_ARRAY)
+                }
+
+                final Object[] result = new Object[(int) cnt];
+                Arrays.fill(result, element);
                 cnt = 0;
                 return result;
             }
@@ -2127,7 +3076,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             return empty();
         }
 
-        return create(new Throwables.Iterator<>() {
+        return new Seq<>(new CallbackFreeSource<Integer, E>() {
             private long cursor = 0;
 
             @Override
@@ -2170,7 +3119,49 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 cursor = count;
                 return result;
             }
-        });
+
+            @Override
+            public List<Integer> toList() throws IllegalStateException {
+                final long rem = count - cursor;
+                if (rem > Integer.MAX_VALUE - 8) {
+                    throw new IllegalStateException("Cannot create list larger than MAX_ARRAY_SIZE: " + rem);
+                }
+
+                final int len = (int) rem;
+                final List<Integer> list = new ArrayList<>(len);
+                long cur = cursor;
+
+                for (int i = 0; i < len; i++) {
+                    list.add((int) (startInclusive + cur++ * by));
+                }
+
+                cursor = count;
+                return list;
+            }
+
+            @Override
+            public Object[] toArray() throws IllegalStateException {
+                final long rem = count - cursor;
+                if (rem > Integer.MAX_VALUE - 8) {
+                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + rem);
+                }
+
+                if (rem <= 0) {
+                    return N.EMPTY_OBJECT_ARRAY;
+                }
+
+                final int len = (int) rem;
+                final Object[] result = new Object[len];
+                long cur = cursor;
+
+                for (int i = 0; i < len; i++) {
+                    result[i] = (int) (startInclusive + cur++ * by);
+                }
+
+                cursor = count;
+                return result;
+            }
+        }, by > 0, by > 0 ? NATURAL_COMPARATOR : null, null); // ascending: sorted in natural order, as Stream.range(..)
     }
 
     /**
@@ -2343,9 +3334,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
     /**
      * Splits the total size into chunks based on the specified maximum chunk count.
-     * <br />
+     * <br>
      * The size of the chunks is larger first.
-     * <br />
+     * <br>
      * The length of returned sequence may be less than the specified {@code maxChunkCount} if the input {@code totalSize} is less than {@code maxChunkCount}.
      *
      * <p>The mapper is invoked lazily, once for each chunk that is actually read. Chunks passed over by a
@@ -2379,9 +3370,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
     /**
      * Splits the total size into chunks based on the specified maximum chunk count.
-     * <br />
+     * <br>
      * The size of the chunks can be either smaller or larger first based on the flag.
-     * <br />
+     * <br>
      * The length of returned sequence may be less than the specified {@code maxChunkCount} if the input {@code totalSize} is less than {@code maxChunkCount}.
      *
      * <p>The mapper is invoked lazily, once for each chunk that is actually read. Chunks passed over by a
@@ -2534,14 +3525,14 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             };
         }
 
-        return Seq.of(iter);
+        return new Seq<>(iter);
     }
 
     /**
-     * Creates a {@code Seq} that reads lines from the specified file using the default charset.
+     * Creates a {@code Seq} that reads lines from the specified file decoded as UTF-8.
      * The file is read lazily as the sequence is consumed.
-     * The file is closed when the sequence is closed, which every terminal operation does; reaching the end of the file
-     * does not close it by itself (an iterator obtained from the sequence keeps it open until the sequence is closed).
+     * The file is closed when the sequence is closed, which every terminal operation does, and already when a traversal
+     * reaches the end of the file (as by {@code Stream.ofLines}). A failure of that close is logged and not thrown.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2569,8 +3560,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     /**
      * Creates a {@code Seq} that reads lines from the specified file using the given charset.
      * The file is read lazily as the sequence is consumed.
-     * The file is closed when the sequence is closed, which every terminal operation does; reaching the end of the file
-     * does not close it by itself (an iterator obtained from the sequence keeps it open until the sequence is closed).
+     * The file is closed when the sequence is closed, which every terminal operation does, and already when a traversal
+     * reaches the end of the file (as by {@code Stream.ofLines}). A failure of that close is logged and not thrown.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2585,7 +3576,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * with an {@link IllegalArgumentException}, not an {@code IOException}.</p>
      *
      * @param file the file to read lines from.
-     * @param charset the charset to use for decoding the file; if {@code null}, the default charset is used.
+     * @param charset the charset to use for decoding the file; if {@code null}, UTF-8 is used.
      * @return a {@code Seq<String, IOException>} containing the lines of the file.
      * @throws IllegalArgumentException if {@code file} is {@code null}.
      * @see #ofLines(File)
@@ -2600,10 +3591,10 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     }
 
     /**
-     * Creates a {@code Seq} that reads lines from the specified path using the default charset.
+     * Creates a {@code Seq} that reads lines from the specified path decoded as UTF-8.
      * The file is read lazily as the sequence is consumed.
-     * The file is closed when the sequence is closed, which every terminal operation does; reaching the end of the file
-     * does not close it by itself (an iterator obtained from the sequence keeps it open until the sequence is closed).
+     * The file is closed when the sequence is closed, which every terminal operation does, and already when a traversal
+     * reaches the end of the file (as by {@code Stream.ofLines}). A failure of that close is logged and not thrown.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2630,8 +3621,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     /**
      * Creates a {@code Seq} that reads lines from the specified path using the given charset.
      * The file is read lazily as the sequence is consumed.
-     * The file is closed when the sequence is closed, which every terminal operation does; reaching the end of the file
-     * does not close it by itself (an iterator obtained from the sequence keeps it open until the sequence is closed).
+     * The file is closed when the sequence is closed, which every terminal operation does, and already when a traversal
+     * reaches the end of the file (as by {@code Stream.ofLines}). A failure of that close is logged and not thrown.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2646,7 +3637,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * with an {@link IllegalArgumentException}, not an {@code IOException}.</p>
      *
      * @param path the path to read lines from.
-     * @param charset the charset to use for decoding the file; if {@code null}, the default charset is used.
+     * @param charset the charset to use for decoding the file; if {@code null}, UTF-8 is used.
      * @return a {@code Seq<String, IOException>} containing the lines of the file.
      * @throws IllegalArgumentException if {@code path} is {@code null}.
      * @see #ofLines(Path)
@@ -2663,9 +3654,12 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     /**
      * Creates a {@code Seq} that reads lines from the given Reader.
      * The reader is read lazily as the sequence is consumed.
-     * <br />
+     * <br>
      * It's user's responsibility to close the input {@code reader} after the sequence is completed,
      * unless {@code closeReaderWhenStreamIsClosed} is set to {@code true} in the overloaded method.
+     *
+     * <p>Unless it already is a {@link java.io.BufferedReader}, the Reader is wrapped in one, which reads ahead: after
+     * a partial traversal the Reader may have been read past the last line the sequence delivered.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2688,6 +3682,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * Creates a {@code Seq} that reads lines from the given Reader.
      * The reader is read lazily as the sequence is consumed.
      *
+     * <p>Unless it already is a {@link java.io.BufferedReader}, the Reader is wrapped in one, which reads ahead: after
+     * a partial traversal the Reader may have been read past the last line the sequence delivered.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Reader will be automatically closed
@@ -2704,7 +3701,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * @param reader the Reader to read lines from.
      * @param closeReaderWhenStreamIsClosed if {@code true}, the input {@code Reader} will be closed when the sequence
-     *        is closed, whether or not the sequence was ever traversed.
+     *        is closed, whether or not the sequence was ever traversed. A failure of that {@code Reader.close()} is
+     *        logged and not thrown (as by {@code Stream.ofLines(Reader, boolean)}), so it cannot replace the result of
+     *        the terminal operation that closes the sequence.
      * @return a {@code Seq<String, IOException>} containing the lines read from the Reader.
      * @throws IllegalArgumentException if {@code reader} is {@code null}.
      * @see #ofLines(Reader)
@@ -2726,7 +3725,10 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 try {
                     iter.closeResource();
                 } finally {
-                    IOUtil.close(reader);
+                    // deep review 2026-11-30 (round 5, Q-6): quietly (logged), as Stream.ofLines. IOUtil.close(..) turned
+                    // a failing Reader.close() into an UncheckedIOException out of a Seq<String, IOException>, and a
+                    // terminal operation that had read every line lost its result to it.
+                    IOUtil.closeQuietly(reader);
                 }
             });
         } else {
@@ -2739,10 +3741,11 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * If the directory doesn't exist, an empty sequence is returned.
      * This method only lists the directory's immediate children (not recursive).
      *
-     * <p>The directory is listed eagerly, when this method is called (not when the sequence is traversed), with
-     * {@link File#listFiles()}. Although the sequence is typed {@code Seq<File, IOException>}, it never throws
-     * {@code IOException}: a directory that cannot be read (permission denied, or an I/O error) yields an empty
-     * sequence, exactly like a path that does not exist or is not a directory.
+     * <p>The directory is listed with {@link File#listFiles()} when the sequence is first traversed, not by this method,
+     * so an entry created between building the sequence and consuming it is seen (as by {@code Stream.listFiles(File)}
+     * and {@link IOUtil#walk(File, boolean, boolean)}). Although the sequence is typed {@code Seq<File, IOException>}, it
+     * never throws {@code IOException}: a directory that cannot be read (permission denied, or an I/O error) yields an
+     * empty sequence, exactly like a path that does not exist or is not a directory.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2759,14 +3762,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * @see File#listFiles()
      */
     public static Seq<File, IOException> listFiles(final File parentPath) throws IllegalArgumentException {
-        N.checkArgNotNull(parentPath, cs.parentPath);
-
-        if (!parentPath.exists()) {
-            return empty();
-        }
-
-        final File[] files = parentPath.listFiles();
-        return files == null ? empty() : of(files);
+        return listFiles(parentPath, false);
     }
 
     /**
@@ -2780,10 +3776,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * {@link IOUtil#listFiles(File, boolean, boolean)} and {@link Stream#listFiles(File, boolean)}. A link is
      * therefore never followed out of the tree, and a cyclic link cannot make the traversal run forever.
      *
-     * <p>When {@code recursively} is {@code false} the directory is listed eagerly, when this method is called, as by
-     * {@link #listFiles(File)}. When it is {@code true} only the existence of {@code parentPath} is checked at the
-     * call; every directory, the parent included, is listed lazily with {@link File#listFiles()} when the traversal
-     * reaches it. Although the sequence is typed {@code Seq<File, IOException>}, it never throws {@code IOException}:
+     * <p>Each directory, the parent included, is listed with {@link File#listFiles()} when the traversal reaches it, not
+     * by this method (as by {@code Stream.listFiles(File, boolean)}), so a parent created between building the sequence
+     * and consuming it is listed. Although the sequence is typed {@code Seq<File, IOException>}, it never throws {@code IOException}:
      * a directory that cannot be read (permission denied, or an I/O error) contributes no entries - an unreadable
      * parent yields an empty sequence, and an unreadable subdirectory is still reported as an element but is
      * silently not descended into.
@@ -2814,17 +3809,21 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     public static Seq<File, IOException> listFiles(final File parentPath, final boolean recursively) throws IllegalArgumentException {
         N.checkArgNotNull(parentPath, cs.parentPath);
 
-        if (!parentPath.exists()) {
-            return empty();
-        } else if (!recursively) {
-            final File[] files = parentPath.listFiles();
-            return files == null ? empty() : of(files);
+        if (!recursively) {
+            // As Stream.listFiles (deep review 2026-11-27 G05): list on first traversal, like the recursive branch below;
+            // the listing used to be taken here, at construction. of((File[]) null) - not a directory, or an I/O error -
+            // is empty. No call-time exists() check either (Stream r166): a parent created before traversal is listed.
+            return of(Throwables.Iterator.<File, IOException> defer(() -> Throwables.Iterator.of(parentPath.listFiles())));
         }
 
         final Throwables.Iterator<File, IOException> iter = new Throwables.Iterator<>() {
-            private final Queue<File> paths = N.toLinkedList(parentPath);
+            private final Queue<File> paths = new ArrayDeque<>();
             private File[] subFiles = null;
             private int cursor = 0;
+
+            {
+                paths.add(parentPath);
+            }
 
             /**
              * Returns whether another file is available from the current traversal state.
@@ -2839,11 +3838,11 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
              * @return {@code true} if another file is available
              */
             public boolean hasNext() {
-                if ((subFiles == null || cursor >= subFiles.length) && paths.size() > 0) {
+                if ((subFiles == null || cursor >= subFiles.length) && !paths.isEmpty()) {
                     cursor = 0;
                     subFiles = null;
 
-                    while (paths.size() > 0) {
+                    while (!paths.isEmpty()) {
                         subFiles = paths.poll().listFiles();
 
                         if (N.notEmpty(subFiles)) {
@@ -2852,7 +3851,12 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     }
                 }
 
-                return subFiles != null && cursor < subFiles.length;
+                if (subFiles != null && cursor < subFiles.length) {
+                    return true;
+                }
+
+                subFiles = null; // release the last listing once the traversal is done (as Stream.listFiles)
+                return false;
             }
 
             /**
@@ -2873,21 +3877,23 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
+                final File file = subFiles[cursor++];
+
                 // A symlinked directory is emitted but NOT queued for traversal. isDirectory() follows the link, so
                 // queueing it would walk the link's target - escaping the tree, and looping forever on a link that
                 // points at one of its own ancestors. Stream.listFiles(..) and IOUtil.listFiles(..) exclude it too.
                 // isSymbolicLink() is false for a Windows directory junction (MOUNT_POINT reparse tag),
                 // so this used to descend through one - looping on a self-junction and, with no cycle at
                 // all, walking out of the tree entirely. IOUtil.listFiles uses the same predicate.
-                if (subFiles[cursor].isDirectory() && !IOUtil.isSymbolicLinkOrJunction(subFiles[cursor])) {
-                    paths.offer(subFiles[cursor]);
+                if (file.isDirectory() && !IOUtil.isSymbolicLinkOrJunction(file)) {
+                    paths.offer(file);
                 }
 
-                return subFiles[cursor++];
+                return file;
             }
         };
 
-        return create(iter);
+        return new Seq<>(iter);
     }
 
     /**
@@ -2895,120 +3901,172 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * This is an internal helper method used by various line reading methods.
      * The iterator lazily reads lines from the source as they are requested.
      * The BufferedReader is opened on the first {@code hasNext()}/{@code next()} call and is properly closed when
-     * the iterator is closed. Failing to open the source surfaces as an {@link IOException} (never as an
+     * the iterator is closed; with {@code closeReader} ({@code File}/{@code Path} sources) it is already closed when the
+     * end of the input is reached. Failing to open the source surfaces as an {@link IOException} (never as an
      * {@link UncheckedIOException}), so it matches the {@code Seq<String, IOException>} the callers hand out.
+     * Failing to close the opened reader is logged and not thrown (as in {@code Stream.ofLines}).
      *
      * @param file the file to read lines from, can be {@code null} if path or reader is provided
      * @param path the path to read lines from, can be {@code null} if file or reader is provided
-     * @param charset the charset to use for decoding the file or path. If {@code null}, uses the default charset
+     * @param charset the charset to use for decoding the file or path. If {@code null}, uses UTF-8
      * @param reader the reader to read lines from, can be {@code null} if file or path is provided
-     * @param closeReader whether to close the reader when the sequence is closed. Only applicable when reader is provided
+     * @param closeReader whether {@code closeResourceInternal()} closes the internally opened {@code BufferedReader}
+     *        ({@code true} for {@code File}/{@code Path} sources; {@code false} for caller-supplied {@code Reader}
+     *        sources whose closing is managed by {@link #ofLines(Reader, boolean)})
      * @return a lazy iterator for reading lines that properly handles resource cleanup; callers must
      *         supply at least one of {@code file}, {@code path} or {@code reader} (nothing validates this here)
      */
     private static Throwables.Iterator<String, IOException> createLazyLineIterator(final File file, final Path path, final Charset charset, final Reader reader,
             final boolean closeReader) {
-        return Throwables.Iterator.defer(new Supplier<>() {
-            private Throwables.Iterator<String, IOException> lazyIter = null;
+        return new Throwables.Iterator<>() {
+            // Opened from openReader() rather than from an instance initializer: an initializer cannot throw a
+            // checked exception, so the reader had to be created through IOUtil's UncheckedIOException-throwing
+            // factories, and a missing/unreadable file escaped a Seq<String, IOException> as an *unchecked*
+            // exception that `catch (IOException)` around the pipeline could not see.
+            // Guarded by readerLock + volatile closed/bufferedReader so a concurrent close (e.g. via buffered())
+            // cannot miss a late-opened BufferedReader and leak its file descriptor.
+            private final Object readerLock = new Object();
+            private volatile BufferedReader bufferedReader;
+            private volatile boolean closed = false;
 
-            @Override
-            public synchronized Throwables.Iterator<String, IOException> get() {
-                if (lazyIter == null) {
-                    lazyIter = new Throwables.Iterator<>() {
-                        // Opened from openReader() rather than from an instance initializer: an initializer cannot throw a
-                        // checked exception, so the reader had to be created through IOUtil's UncheckedIOException-throwing
-                        // factories, and a missing/unreadable file escaped a Seq<String, IOException> as an *unchecked*
-                        // exception that `catch (IOException)` around the pipeline could not see.
-                        private BufferedReader bufferedReader;
+            private String cachedLine;
+            private boolean finished = false;
 
-                        private String cachedLine;
-                        private boolean finished = false;
+            private BufferedReader openReader() throws IOException {
+                final BufferedReader br = bufferedReader;
 
-                        private void openReader() throws IOException {
-                            if (bufferedReader != null) {
-                                return;
-                            }
-
-                            try {
-                                if (reader != null) {
-                                    bufferedReader = reader instanceof BufferedReader ? ((BufferedReader) reader) : new BufferedReader(reader);
-                                } else if (file != null) {
-                                    bufferedReader = IOUtil.newBufferedReader(file, charset == null ? IOUtil.DEFAULT_CHARSET : charset);
-                                } else {
-                                    bufferedReader = IOUtil.newBufferedReader(path, charset == null ? IOUtil.DEFAULT_CHARSET : charset);
-                                }
-                            } catch (final UncheckedIOException e) {
-                                throw e.getCause() != null ? (IOException) e.getCause() : new IOException(e);
-                            }
-                        }
-
-                        /**
-                         * Returns whether another line can be read from the buffered reader.
-                         *
-                         * <p><b>Usage Examples:</b></p>
-                         * <pre>{@code
-                         * while (lineIter.hasNext()) {
-                         *     String line = lineIter.next();
-                         * }
-                         * }</pre>
-                         *
-                         * @return {@code true} if another line is available
-                         * @throws IOException if opening the source or reading the next line fails
-                         */
-                        public boolean hasNext() throws IOException {
-                            if (cachedLine != null) {
-                                return true;
-                            } else if (finished) {
-                                return false;
-                            } else {
-                                openReader();
-
-                                cachedLine = bufferedReader.readLine();
-                                if (cachedLine == null) {
-                                    finished = true;
-                                    return false;
-                                } else {
-                                    return true;
-                                }
-                            }
-                        }
-
-                        /**
-                         * Returns the next line from the buffered reader.
-                         *
-                         * <p><b>Usage Examples:</b></p>
-                         * <pre>{@code
-                         * if (lineIter.hasNext()) {
-                         *     String line = lineIter.next();
-                         * }
-                         * }</pre>
-                         *
-                         * @return the next line
-                         * @throws NoSuchElementException if no more lines are available
-                         * @throws IOException if opening the source or reading the next line fails
-                         */
-                        public String next() throws NoSuchElementException, IOException {
-                            if (!hasNext()) {
-                                throw new NoSuchElementException("No more lines");
-                            } else {
-                                final String res = cachedLine;
-                                cachedLine = null;
-                                return res;
-                            }
-                        }
-
-                        @Override
-                        protected void closeResourceInternal() {
-                            if (closeReader) {
-                                IOUtil.close(bufferedReader); // null-safe: the reader may never have been opened.
-                            }
-                        }
-                    };
+                if (br != null) {
+                    return br;
                 }
 
-                return lazyIter;
+                if (closed) {
+                    return null;
+                }
+
+                final BufferedReader opened;
+
+                try {
+                    if (reader != null) {
+                        opened = reader instanceof BufferedReader ? ((BufferedReader) reader) : new BufferedReader(reader);
+                    } else if (file != null) {
+                        opened = IOUtil.newBufferedReader(file, charset == null ? IOUtil.DEFAULT_CHARSET : charset);
+                    } else {
+                        opened = IOUtil.newBufferedReader(path, charset == null ? IOUtil.DEFAULT_CHARSET : charset);
+                    }
+                } catch (final UncheckedIOException e) {
+                    throw e.getCause() != null ? (IOException) e.getCause() : new IOException(e);
+                }
+
+                synchronized (readerLock) {
+                    if (!closed) {
+                        bufferedReader = opened;
+                        return opened;
+                    }
+                }
+
+                if (closeReader) {
+                    IOUtil.closeQuietly(opened); // deep review 2026-11-30 (round 5, Q-6): see closeResourceInternal()
+                }
+
+                return null;
             }
-        });
+
+            /**
+             * Returns whether another line can be read from the buffered reader.
+             *
+             * <p><b>Usage Examples:</b></p>
+             * <pre>{@code
+             * while (lineIter.hasNext()) {
+             *     String line = lineIter.next();
+             * }
+             * }</pre>
+             *
+             * @return {@code true} if another line is available
+             * @throws IOException if opening the source or reading the next line fails
+             */
+            @Override
+            public boolean hasNext() throws IOException {
+                if (closed) {
+                    cachedLine = null;
+                    return false;
+                }
+
+                if (cachedLine != null) {
+                    return true;
+                } else if (finished) {
+                    return false;
+                } else {
+                    final BufferedReader br = openReader();
+
+                    if (br == null) {
+                        finished = true;
+                        return false;
+                    }
+
+                    cachedLine = br.readLine();
+
+                    if (closed || cachedLine == null) {
+                        if (closeReader && cachedLine == null) {
+                            // deep review 2026-11-30 (round 12, D4b): release at end, as Stream.ofLines(File | Path): the
+                            // reader this iterator opened is closed as soon as a traversal reaches the end of the file, not
+                            // only when the sequence is closed. Quietly, as in closeResourceInternal(): a failing close is
+                            // logged and the traversal ends normally. closeResourceInternal() closes it again later, which
+                            // is a no-op for a closed BufferedReader.
+                            IOUtil.closeQuietly(br);
+                        }
+
+                        cachedLine = null;
+                        finished = true;
+                        return false;
+                    } else {
+                        return true;
+                    }
+                }
+            }
+
+            /**
+             * Returns the next line from the buffered reader.
+             *
+             * <p><b>Usage Examples:</b></p>
+             * <pre>{@code
+             * if (lineIter.hasNext()) {
+             *     String line = lineIter.next();
+             * }
+             * }</pre>
+             *
+             * @return the next line
+             * @throws NoSuchElementException if no more lines are available
+             * @throws IOException if opening the source or reading the next line fails
+             */
+            @Override
+            public String next() throws NoSuchElementException, IOException {
+                if (!hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX); // deep review 2026-11-30 (round 11, E7): as Stream.ofLines
+                } else {
+                    final String res = cachedLine;
+                    cachedLine = null;
+                    return res;
+                }
+            }
+
+            @Override
+            protected void closeResourceInternal() {
+                final BufferedReader toClose;
+
+                synchronized (readerLock) {
+                    closed = true;
+                    toClose = bufferedReader;
+                    bufferedReader = null;
+                }
+
+                if (closeReader) {
+                    // deep review 2026-11-30 (round 5, Q-6): quietly (logged), as Stream.ofLines(File/Path) closes the
+                    // reader it opened: a failing close no longer replaces the result of a terminal operation with an
+                    // UncheckedIOException. Null-safe: the reader may never have been opened.
+                    IOUtil.closeQuietly(toClose);
+                }
+            }
+        };
     }
 
     /**
@@ -3139,6 +4197,11 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * This is a lazy operation - sequences are not accessed until the returned sequence is consumed.
      * The close handlers of all input sequences are combined into the returned sequence.
      *
+     * <p>As each input sequence is exhausted during iteration, it is closed immediately, before moving to the next one
+     * (the last one included). A failure thrown while closing an exhausted input is thrown by the returned sequence's
+     * iteration, so a terminal operation ends there; a manual traversal that catches it and continues goes on with the
+     * next input.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Seq<String, Exception> seq1 = Seq.of("a", "b");
@@ -3183,6 +4246,11 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * so later structural changes to the caller's collection neither change traversal nor prevent
      * the original sequences from being closed.
      *
+     * <p>As each input sequence is exhausted during iteration, it is closed immediately, before moving to the next one
+     * (the last one included). A failure thrown while closing an exhausted input is thrown by the returned sequence's
+     * iteration, so a terminal operation ends there; a manual traversal that catches it and continues goes on with the
+     * next input.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * List<Seq<String, Exception>> seqs = List.of(Seq.of("a"), Seq.of("b", "c"));
@@ -3211,30 +4279,69 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         final List<? extends Seq<? extends T, E>> sequences = new ArrayList<>(c);
 
-        return create(new Throwables.Iterator<>() {
+        final Throwables.Iterator<T, E> concatIter = new Throwables.Iterator<>() {
             private final ListIterator<? extends Seq<? extends T, E>> iterators = sequences.listIterator();
             private Seq<? extends T, E> cur;
             private Throwables.Iterator<? extends T, E> iter;
+            private boolean hasNext = false;
+            // Set by closeResourceInternal(), first among the close handlers: once the combined sequence is closed - also
+            // from a callback of one of its inputs - report no further elements instead of activating the next, already
+            // closed, input (previously IllegalStateException; review 2026-11-26, as Stream.concat). Plain field: a close()
+            // from another thread is seen on a best-effort basis.
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() throws E {
-                while ((iter == null || !iter.hasNext()) && iterators.hasNext()) {
-                    if (cur != null) {
-                        // The slot is taken before close(): a close handler that re-enters this iterator moves it on.
-                        final int index = iterators.previousIndex();
-                        cur.close();
-                        // Drop the closed source from the snapshot (the close handler skips a closed sequence anyway):
-                        // otherwise it keeps whatever its exhausted iterator still references, such as the buffer of a
-                        // sorted() input, reachable until this sequence itself is unreachable.
-                        sequences.set(index, null);
-                    }
-
-                    cur = iterators.next();
-                    // iterate(..) rather than cur.elements: each source is lifecycle-checked as it is activated.
-                    iter = cur == null ? null : iterate(cur);
+                // Checked before the cached answer too (as Stream.concat, review 2026-11-26 #15): a hasNext() that already
+                // returned true must not keep answering true once the combined sequence is closed, since next() then
+                // throws NoSuchElementException.
+                if (closed) {
+                    return false;
                 }
 
-                return iter != null && iter.hasNext();
+                while (!hasNext) {
+                    if (closed) {
+                        return false;
+                    }
+
+                    if (iter != null) {
+                        if (iter.hasNext()) {
+                            if (closed) {
+                                return false; // closed by the callback that produced this element
+                            }
+
+                            hasNext = true;
+                            return true;
+                        }
+
+                        if (closed) {
+                            return false; // closed by a callback of the input just polled
+                        }
+
+                        // Clear active fields and snapshot slot before closing so a re-entrant close handler
+                        // sees a clean state and cannot cause the next input sequence to be skipped or cleared.
+                        final Seq<? extends T, E> toClose = cur;
+                        final int index = iterators.previousIndex();
+                        cur = null;
+                        iter = null;
+                        sequences.set(index, null);
+                        toClose.close();
+                        continue;
+                    }
+
+                    if (!iterators.hasNext()) {
+                        return false;
+                    }
+
+                    final Seq<? extends T, E> nextSeq = iterators.next();
+                    if (nextSeq != null) {
+                        // iterate(..) rather than nextSeq.elements: each source is lifecycle-checked as it is activated.
+                        iter = iterate(nextSeq);
+                        cur = nextSeq;
+                    }
+                }
+
+                return true;
             }
 
             /**
@@ -3244,13 +4351,100 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
              */
             @Override
             public T next() throws E, NoSuchElementException {
-                if ((iter == null || !iter.hasNext()) && !hasNext()) {
+                if (closed || (!hasNext && !hasNext())) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
+                hasNext = false;
                 return iter.next();
             }
-        }, newCloseHandler(sequences));
+
+            // deep review 2026-11-30 (round 10, P2): as Stream.concat (round 1, G05), count() and toList() (which the
+            // inherited toArray() uses) take the rest of a bulk input in one step - an O(1) count or one array copy -
+            // instead of one hasNext()/next() pair per element. Only two kinds of input are taken that way, because for
+            // them the result is exactly the element-wise one: a source whose count()/toList() read nothing but memory and
+            // run no callback (Seq.of(T...), the primitive-array factories, ofReversed(T[]), repeat), so nothing can
+            // close this sequence in the middle of the step, and a nested concat without further stages (iterator of
+            // this same class), whose own count()/toList() follow this same rule and which is closed, and so stopped,
+            // together with this sequence. Every other input is still read element by element, with the same
+            // hasNext()/next() calls as the inherited implementations, so an input whose callback closes this sequence
+            // still ends it at that element. Exhausted inputs are closed by hasNext() in the same order as before. The
+            // kind of an input is looked up once, when hasNext() has activated it (a test per element measured up to
+            // +7% for the element-wise count() of mapped inputs).
+            private boolean isBulkInput(final Throwables.Iterator<? extends T, E> input) {
+                return input instanceof CallbackFreeSource || input.getClass() == ARRAY_ITERATOR_CLASS || input.getClass() == getClass();
+            }
+
+            @Override
+            public long count() throws E {
+                long result = 0;
+
+                while (hasNext()) {
+                    final Throwables.Iterator<? extends T, E> input = iter;
+
+                    if (isBulkInput(input)) {
+                        hasNext = false;
+                        result = Math.addExact(result, input.count());
+                    } else {
+                        // The calls of the inherited count() until hasNext() has moved on to the next input.
+                        do {
+                            next();
+                            result = Math.incrementExact(result);
+                        } while (hasNext() && iter == input);
+                    }
+                }
+
+                return result;
+            }
+
+            @Override
+            @SuppressWarnings("unchecked")
+            public List<T> toList() throws E {
+                List<T> result = null;
+
+                while (hasNext()) {
+                    final Throwables.Iterator<? extends T, E> input = iter;
+
+                    if (isBulkInput(input)) {
+                        hasNext = false;
+                        // A new, mutable list that nothing else references (the array sources copy their range).
+                        final List<T> part = (List<T>) input.toList();
+
+                        if (result == null) {
+                            result = part;
+                        } else {
+                            result.addAll(part);
+                        }
+                    } else {
+                        if (result == null) {
+                            result = new ArrayList<>();
+                        }
+
+                        // The calls of the inherited toList() until hasNext() has moved on to the next input.
+                        do {
+                            result.add(next());
+                        } while (hasNext() && iter == input);
+                    }
+                }
+
+                return result == null ? new ArrayList<>() : result;
+            }
+
+            @Override
+            protected void closeResourceInternal() {
+                closed = true;
+            }
+        };
+
+        final LocalRunnable closeSources = newCloseHandler(sequences);
+        final Deque<LocalRunnable> closeHandlers = new LocalArrayDeque<>(2);
+        closeHandlers.add(newCloseHandler(concatIter::closeResource));
+
+        if (!isEmptyCloseHandler(closeSources)) {
+            closeHandlers.add(closeSources);
+        }
+
+        return create(concatIter, closeHandlers);
     }
 
     /**
@@ -3286,7 +4480,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             final Throwables.BiFunction<? super A, ? super B, ? extends T, ? extends E> zipFunction) throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        return create(new Throwables.Iterator<>() {
+        return new Seq<>(new Throwables.Iterator<>() {
             private final int len = N.min(N.len(a), N.len(b));
             private int cursor = 0;
 
@@ -3306,12 +4500,12 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                // Advance only after a successful apply, so the cursor never points past a pair the
-                // zipper rejected. This matches the padding zip overloads; note that a Seq closes itself
-                // on failure (closeAfterFailure), so the un-advanced cursor is an invariant, not a retry.
-                final T ret = zipFunction.apply(a[cursor], b[cursor]);
-                cursor++;
-                return ret;
+                // deep review 2026-11-30 (round 12, D5): advance before applying, so a pair the zip function failed on is
+                // dropped and a retried next() continues with the next pair, as the Iterator/Iterable/Seq zips, every
+                // Stream zip and map() after a mapper failure do. It used to advance only after a successful apply, so
+                // a retry applied the function to the same pair again.
+                final int idx = cursor++;
+                return zipFunction.apply(a[idx], b[idx]);
             }
         });
     }
@@ -3351,7 +4545,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             final Throwables.TriFunction<? super A, ? super B, ? super C, ? extends T, ? extends E> zipFunction) throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        return create(new Throwables.Iterator<>() {
+        return new Seq<>(new Throwables.Iterator<>() {
             private final int len = N.min(N.len(a), N.len(b), N.len(c));
             private int cursor = 0;
 
@@ -3371,9 +4565,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final T ret = zipFunction.apply(a[cursor], b[cursor], c[cursor]);
-                cursor++;
-                return ret;
+                // deep review 2026-11-30 (round 12, D5): advance before applying; see zip(A[], B[], zipFunction).
+                final int idx = cursor++;
+                return zipFunction.apply(a[idx], b[idx], c[idx]);
             }
         });
     }
@@ -3482,18 +4676,33 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             final Throwables.BiFunction<? super A, ? super B, ? extends T, ? extends E> zipFunction) throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        return create(new Throwables.Iterator<>() {
-            private final Iterator<? extends A> iterA = a == null ? ObjIterator.<A> empty() : a;
-            private final Iterator<? extends B> iterB = b == null ? ObjIterator.<B> empty() : b;
+        if (a == null || b == null || a == ObjIterator.empty() || b == ObjIterator.empty()) {
+            return empty();
+        }
+
+        return new Seq<>(new Throwables.Iterator<>() {
+            // Caches a positive hasNext() so next() can verify that every input still has an element before reading any.
+            // Previously next() called iterA.next()/iterB.next() unconditionally, so calling it after the shorter input
+            // was exhausted consumed (and lost) an element of the longer input before failing; it now throws NoSuchElementException.
+            private boolean hasNext = false;
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() && iterB.hasNext();
+                if (!hasNext) {
+                    hasNext = a.hasNext() && b.hasNext();
+                }
+
+                return hasNext;
             }
 
             @Override
-            public T next() throws E {
-                return zipFunction.apply(iterA.next(), iterB.next());
+            public T next() throws E, NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
+                return zipFunction.apply(a.next(), b.next());
             }
         });
     }
@@ -3533,19 +4742,33 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             final Throwables.TriFunction<? super A, ? super B, ? super C, ? extends T, ? extends E> zipFunction) throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        return create(new Throwables.Iterator<>() {
-            private final Iterator<? extends A> iterA = a == null ? ObjIterator.<A> empty() : a;
-            private final Iterator<? extends B> iterB = b == null ? ObjIterator.<B> empty() : b;
-            private final Iterator<? extends C> iterC = c == null ? ObjIterator.<C> empty() : c;
+        if (a == null || b == null || c == null || a == ObjIterator.empty() || b == ObjIterator.empty() || c == ObjIterator.empty()) {
+            return empty();
+        }
+
+        return new Seq<>(new Throwables.Iterator<>() {
+            // Caches a positive hasNext() so next() can verify that every input still has an element before reading any.
+            // Previously next() called next() on all three inputs unconditionally, so calling it after the shortest input
+            // was exhausted consumed (and lost) elements of the longer inputs before failing; it now throws NoSuchElementException.
+            private boolean hasNext = false;
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() && iterB.hasNext() && iterC.hasNext();
+                if (!hasNext) {
+                    hasNext = a.hasNext() && b.hasNext() && c.hasNext();
+                }
+
+                return hasNext;
             }
 
             @Override
-            public T next() throws E {
-                return zipFunction.apply(iterA.next(), iterB.next(), iterC.next());
+            public T next() throws E, NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
+                return zipFunction.apply(a.next(), b.next(), c.next());
             }
         });
     }
@@ -3589,17 +4812,36 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         try {
             N.checkArgNotNull(zipFunction, cs.zipFunction);
 
+            final Throwables.Iterator<? extends A, E> iterA = iterate(a);
+            final Throwables.Iterator<? extends B, E> iterB = iterate(b);
+            final Object emptyIter = Throwables.Iterator.empty();
+
+            if (iterA == emptyIter || iterB == emptyIter) {
+                return create(Throwables.Iterator.empty(), closeAll);
+            }
+
             return create(new Throwables.Iterator<>() {
-                private final Throwables.Iterator<? extends A, E> iterA = iterate(a);
-                private final Throwables.Iterator<? extends B, E> iterB = iterate(b);
+                // Caches a positive hasNext() so next() can verify that every input still has an element before reading any.
+                // Previously next() called iterA.next()/iterB.next() unconditionally, so calling it after the shorter input
+                // was exhausted consumed (and lost) an element of the longer input before failing; it now throws NoSuchElementException.
+                private boolean hasNext = false;
 
                 @Override
                 public boolean hasNext() throws E {
-                    return iterA.hasNext() && iterB.hasNext();
+                    if (!hasNext) {
+                        hasNext = iterA.hasNext() && iterB.hasNext();
+                    }
+
+                    return hasNext;
                 }
 
                 @Override
-                public T next() throws E {
+                public T next() throws E, NoSuchElementException {
+                    if (!hasNext && !hasNext()) {
+                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                    }
+
+                    hasNext = false;
                     return zipFunction.apply(iterA.next(), iterB.next());
                 }
             }, closeAll);
@@ -3651,18 +4893,37 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         try {
             N.checkArgNotNull(zipFunction, cs.zipFunction);
 
+            final Throwables.Iterator<? extends A, E> iterA = iterate(a);
+            final Throwables.Iterator<? extends B, E> iterB = iterate(b);
+            final Throwables.Iterator<? extends C, E> iterC = iterate(c);
+            final Object emptyIter = Throwables.Iterator.empty();
+
+            if (iterA == emptyIter || iterB == emptyIter || iterC == emptyIter) {
+                return create(Throwables.Iterator.empty(), closeAll);
+            }
+
             return create(new Throwables.Iterator<>() {
-                private final Throwables.Iterator<? extends A, E> iterA = iterate(a);
-                private final Throwables.Iterator<? extends B, E> iterB = iterate(b);
-                private final Throwables.Iterator<? extends C, E> iterC = iterate(c);
+                // Caches a positive hasNext() so next() can verify that every input still has an element before reading any.
+                // Previously next() called next() on all three inputs unconditionally, so calling it after the shortest input
+                // was exhausted consumed (and lost) elements of the longer inputs before failing; it now throws NoSuchElementException.
+                private boolean hasNext = false;
 
                 @Override
                 public boolean hasNext() throws E {
-                    return iterA.hasNext() && iterB.hasNext() && iterC.hasNext();
+                    if (!hasNext) {
+                        hasNext = iterA.hasNext() && iterB.hasNext() && iterC.hasNext();
+                    }
+
+                    return hasNext;
                 }
 
                 @Override
-                public T next() throws E {
+                public T next() throws E, NoSuchElementException {
+                    if (!hasNext && !hasNext()) {
+                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                    }
+
+                    hasNext = false;
                     return zipFunction.apply(iterA.next(), iterB.next(), iterC.next());
                 }
             }, closeAll);
@@ -3705,7 +4966,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             final Throwables.BiFunction<? super A, ? super B, ? extends T, ? extends E> zipFunction) throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        return create(new Throwables.Iterator<>() {
+        return new Seq<>(new Throwables.Iterator<>() {
             private final int lenA = N.len(a);
             private final int lenB = N.len(b);
             private final int len = N.max(lenA, lenB);
@@ -3727,11 +4988,10 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final T ret = zipFunction.apply(cursor < lenA ? a[cursor] : valueForNoneA, cursor < lenB ? b[cursor] : valueForNoneB);
+                // deep review 2026-11-30 (round 12, D5): advance before applying; see zip(A[], B[], zipFunction).
+                final int idx = cursor++;
 
-                cursor++;
-
-                return ret;
+                return zipFunction.apply(idx < lenA ? a[idx] : valueForNoneA, idx < lenB ? b[idx] : valueForNoneB);
             }
         });
     }
@@ -3774,7 +5034,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        return create(new Throwables.Iterator<>() {
+        return new Seq<>(new Throwables.Iterator<>() {
             private final int lenA = N.len(a);
             private final int lenB = N.len(b);
             private final int lenC = N.len(c);
@@ -3797,12 +5057,10 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final T ret = zipFunction.apply(cursor < lenA ? a[cursor] : valueForNoneA, cursor < lenB ? b[cursor] : valueForNoneB,
-                        cursor < lenC ? c[cursor] : valueForNoneC);
+                // deep review 2026-11-30 (round 12, D5): advance before applying; see zip(A[], B[], zipFunction).
+                final int idx = cursor++;
 
-                cursor++;
-
-                return ret;
+                return zipFunction.apply(idx < lenA ? a[idx] : valueForNoneA, idx < lenB ? b[idx] : valueForNoneB, idx < lenC ? c[idx] : valueForNoneC);
             }
         });
     }
@@ -3817,6 +5075,10 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * <pre>{@code
      * Seq.zip(List.of(1, 2), List.of("a", "b", "c"), 0, "X", (i, s) -> i + s).toList();   // returns ["1a", "2b", "0c"] (0 used for missing first element)
      * }</pre>
+     *
+     * <p>If an input fails (its iterator's {@code hasNext()} or {@code next()} throws), the exception is passed on and
+     * the element already read for the current pair is kept: the next call completes that pair from the failed input on,
+     * so no element is lost and the later pairs are not shifted.</p>
      *
      * @param <A> the type of elements in the first iterable
      * @param <B> the type of elements in the second iterable
@@ -3851,6 +5113,10 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * // longest is the second iterable (length 3); defaults fill the missing first/third elements
      * Seq.zip(List.of(1, 2), List.of("a", "b", "c"), List.of(true), 0, "X", false, (i, s, b) -> i + s + b).toList();   // returns ["1atrue", "2bfalse", "0cfalse"]
      * }</pre>
+     *
+     * <p>If an input fails (its iterator's {@code hasNext()} or {@code next()} throws), the exception is passed on and
+     * the elements already read for the current triple are kept: the next call completes that triple from the failed
+     * input on, so no element is lost and the later triples are not shifted.</p>
      *
      * @param <A> the type of elements in the first iterable
      * @param <B> the type of elements in the second iterable
@@ -3892,6 +5158,14 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * Seq.zip(a, b, 0, "X", (i, s) -> i + s).toList();   // returns ["1a", "2b", "0c"] (0 used for missing first element)
      * }</pre>
      *
+     * <p>The inputs must be independent of each other. Passing the same iterator (or iterators that share one source) for
+     * more than one argument is not supported: every input is asked for a next element before any of them is read, so a
+     * shared source is over-read and a {@code NoSuchElementException} can be thrown.</p>
+     *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the element
+     * already read for the current pair is kept: the next call completes that pair from the failed input on (an input
+     * whose element is kept is not asked again for it), so no element is lost and the later pairs are not shifted.</p>
+     *
      * @param <A> the type of elements in the first iterator
      * @param <B> the type of elements in the second iterator
      * @param <T> the type of elements in the resulting sequence
@@ -3911,8 +5185,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             final B valueForNoneB, final Throwables.BiFunction<? super A, ? super B, ? extends T, ? extends E> zipFunction) throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        return create(new Throwables.Iterator<>() {
-            private final Iterator<? extends A> iterA = a == null ? ObjIterator.<A> empty() : a;
+        return new Seq<>(new Throwables.Iterator<>() {
+            private Iterator<? extends A> iterA = a == null ? ObjIterator.<A> empty() : a; // not final: see pushBackA
             private final Iterator<? extends B> iterB = b == null ? ObjIterator.<B> empty() : b;
 
             @Override
@@ -3927,11 +5201,52 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
              */
             @Override
             public T next() throws E, NoSuchElementException {
-                if (!hasNext()) {
+                // Probe every input before advancing any. Previously the probes were interleaved with the reads
+                // (iterA.hasNext() ? iterA.next() : ..., iterB.hasNext() ? ...), so a failing iterB.hasNext() threw
+                // after iterA had already been advanced and that element was lost on retry.
+                // Inputs that share one source (the same input passed twice) are deliberately not handled: the
+                // answers probed here go stale once the first input is read. See the method Javadoc.
+                final boolean hasA = iterA.hasNext();
+                final boolean hasB = iterB.hasNext();
+
+                if (!hasA && !hasB) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return zipFunction.apply(iterA.hasNext() ? iterA.next() : valueForNoneA, iterB.hasNext() ? iterB.next() : valueForNoneB);
+                // If B throws, prepend the value already read from A so a retry can reuse it.
+                final A nextA = hasA ? iterA.next() : valueForNoneA;
+                final B nextB;
+
+                try {
+                    nextB = hasB ? iterB.next() : valueForNoneB;
+                } catch (final Throwable e) { // NOSONAR
+                    if (hasA) {
+                        pushBackA(nextA);
+                    }
+
+                    throw e;
+                }
+
+                return zipFunction.apply(nextA, nextB);
+            }
+
+            // Puts the element read from iterA for a pair that a failure of iterB interrupted back in front of iterA: the
+            // next call takes it without asking iterA.
+            private void pushBackA(final A element) {
+                final Iterator<? extends A> input = iterA;
+
+                iterA = new ObjIterator<>() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public A next() {
+                        iterA = input;
+                        return element;
+                    }
+                };
             }
         });
     }
@@ -3950,6 +5265,15 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * Iterator<Boolean> c = List.of(true).iterator();
      * Seq.zip(a, b, c, 0, "X", false, (i, s, x) -> i + s + x).toList();   // returns ["1atrue", "2bfalse", "0cfalse"] (defaults fill missing elements)
      * }</pre>
+     *
+     * <p>The inputs must be independent of each other. Passing the same iterator (or iterators that share one source) for
+     * more than one argument is not supported: every input is asked for a next element before any of them is read, so a
+     * shared source is over-read and a {@code NoSuchElementException} can be thrown.</p>
+     *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the elements
+     * already read for the current triple are kept: the next call completes that triple from the failed input on (an
+     * input whose element is kept is not asked again for it), so no element is lost and the later triples are not
+     * shifted.</p>
      *
      * @param <A> the type of elements in the first iterator
      * @param <B> the type of elements in the second iterator
@@ -3974,9 +5298,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             final Throwables.TriFunction<? super A, ? super B, ? super C, ? extends T, ? extends E> zipFunction) throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        return create(new Throwables.Iterator<>() {
-            private final Iterator<? extends A> iterA = a == null ? ObjIterator.<A> empty() : a;
-            private final Iterator<? extends B> iterB = b == null ? ObjIterator.<B> empty() : b;
+        return new Seq<>(new Throwables.Iterator<>() {
+            private Iterator<? extends A> iterA = a == null ? ObjIterator.<A> empty() : a; // not final: see pushBackA
+            private Iterator<? extends B> iterB = b == null ? ObjIterator.<B> empty() : b; // not final: see pushBackB
             private final Iterator<? extends C> iterC = c == null ? ObjIterator.<C> empty() : c;
 
             @Override
@@ -3991,12 +5315,86 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
              */
             @Override
             public T next() throws E, NoSuchElementException {
-                if (!hasNext()) {
+                // Probe every input before advancing any. Previously the probes were interleaved with the reads
+                // (iterA.hasNext() ? iterA.next() : ..., iterB.hasNext() ? ...), so a failing later hasNext() threw
+                // after the earlier inputs had already been advanced and those elements were lost on retry.
+                // Inputs that share one source (the same input passed twice) are deliberately not handled: the
+                // answers probed here go stale once the first input is read. See the method Javadoc.
+                final boolean hasA = iterA.hasNext();
+                final boolean hasB = iterB.hasNext();
+                final boolean hasC = iterC.hasNext();
+
+                if (!hasA && !hasB && !hasC) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return zipFunction.apply(iterA.hasNext() ? iterA.next() : valueForNoneA, iterB.hasNext() ? iterB.next() : valueForNoneB,
-                        iterC.hasNext() ? iterC.next() : valueForNoneC);
+                // If a later input throws, prepend the values already read from earlier inputs so a retry can reuse them.
+                final A nextA = hasA ? iterA.next() : valueForNoneA;
+                final B nextB;
+
+                try {
+                    nextB = hasB ? iterB.next() : valueForNoneB;
+                } catch (final Throwable e) { // NOSONAR
+                    if (hasA) {
+                        pushBackA(nextA);
+                    }
+
+                    throw e;
+                }
+
+                final C nextC;
+
+                try {
+                    nextC = hasC ? iterC.next() : valueForNoneC;
+                } catch (final Throwable e) { // NOSONAR
+                    if (hasA) {
+                        pushBackA(nextA);
+                    }
+
+                    if (hasB) {
+                        pushBackB(nextB);
+                    }
+
+                    throw e;
+                }
+
+                return zipFunction.apply(nextA, nextB, nextC);
+            }
+
+            // Puts the element read from iterA for a triple that a later input's failure interrupted back in front of iterA.
+            private void pushBackA(final A element) {
+                final Iterator<? extends A> input = iterA;
+
+                iterA = new ObjIterator<>() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public A next() {
+                        iterA = input;
+                        return element;
+                    }
+                };
+            }
+
+            // Puts the element read from iterB for a triple that a failure of iterC interrupted back in front of iterB.
+            private void pushBackB(final B element) {
+                final Iterator<? extends B> input = iterB;
+
+                iterB = new ObjIterator<>() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public B next() {
+                        iterB = input;
+                        return element;
+                    }
+                };
             }
         });
     }
@@ -4014,6 +5412,14 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * Seq<String, Exception> b = Seq.of("a", "b", "c");
      * Seq.zip(a, b, 0, "X", (i, s) -> i + s).toList();   // returns ["1a", "2b", "0c"] (0 used for the missing element of the first sequence)
      * }</pre>
+     *
+     * <p>The inputs must be independent of each other. Passing the same sequence (or sequences that share one source) for
+     * more than one argument is not supported: every input is asked for a next element before any of them is read, so a
+     * shared source is over-read and a {@code NoSuchElementException} can be thrown.</p>
+     *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the element
+     * already read for the current pair is kept: the next call completes that pair from the failed input on (an input
+     * whose element is kept is not asked again for it), so no element is lost and the later pairs are not shifted.</p>
      *
      * @param <A> the type of elements in the first sequence
      * @param <B> the type of elements in the second sequence
@@ -4042,7 +5448,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             N.checkArgNotNull(zipFunction, cs.zipFunction);
 
             return create(new Throwables.Iterator<>() {
-                private final Throwables.Iterator<? extends A, E> iterA = iterate(a);
+                private Throwables.Iterator<? extends A, E> iterA = iterate(a); // not final: see pushBackA
                 private final Throwables.Iterator<? extends B, E> iterB = iterate(b);
 
                 @Override
@@ -4057,11 +5463,54 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                  */
                 @Override
                 public T next() throws E, NoSuchElementException {
-                    if (!hasNext()) {
+                    // Probe every input before advancing any. Previously the probes were interleaved with the reads
+                    // (iterA.hasNext() ? iterA.next() : ..., iterB.hasNext() ? ...), so a failing iterB.hasNext() threw
+                    // after iterA had already been advanced and that element was lost on retry.
+                    // Inputs that share one source (the same input passed twice) are deliberately not handled: the
+                    // answers probed here go stale once the first input is read. See the method Javadoc.
+                    final boolean hasA = iterA.hasNext();
+                    final boolean hasB = iterB.hasNext();
+
+                    if (!hasA && !hasB) {
                         throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                     }
 
-                    return zipFunction.apply(iterA.hasNext() ? iterA.next() : valueForNoneA, iterB.hasNext() ? iterB.next() : valueForNoneB);
+                    // deep review 2026-11-30 (round 14, H1): a failure of iterB.next() after iterA was read pushes that
+                    // element back in front of iterA; the next call completes the pair. See zip(Iterator, Iterator, A, B,
+                    // zipFunction).
+                    final A nextA = hasA ? iterA.next() : valueForNoneA;
+                    final B nextB;
+
+                    try {
+                        nextB = hasB ? iterB.next() : valueForNoneB;
+                    } catch (final Throwable e) { // NOSONAR
+                        if (hasA) {
+                            pushBackA(nextA);
+                        }
+
+                        throw e;
+                    }
+
+                    return zipFunction.apply(nextA, nextB);
+                }
+
+                // Puts the element read from iterA for a pair that a failure of iterB interrupted back in front of iterA:
+                // the next call takes it without asking iterA.
+                private void pushBackA(final A element) {
+                    final Throwables.Iterator<? extends A, E> input = iterA;
+
+                    iterA = new Throwables.Iterator<>() {
+                        @Override
+                        public boolean hasNext() {
+                            return true;
+                        }
+
+                        @Override
+                        public A next() {
+                            iterA = input;
+                            return element;
+                        }
+                    };
                 }
             }, closeAll);
         } catch (final RuntimeException | Error e) {
@@ -4084,6 +5533,15 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * Seq<Boolean, Exception> c = Seq.of(true);
      * Seq.zip(a, b, c, 0, "X", false, (i, s, x) -> i + s + x).toList();   // returns ["1atrue", "2bfalse", "0cfalse"] (defaults fill missing elements)
      * }</pre>
+     *
+     * <p>The inputs must be independent of each other. Passing the same sequence (or sequences that share one source) for
+     * more than one argument is not supported: every input is asked for a next element before any of them is read, so a
+     * shared source is over-read and a {@code NoSuchElementException} can be thrown.</p>
+     *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the elements
+     * already read for the current triple are kept: the next call completes that triple from the failed input on (an
+     * input whose element is kept is not asked again for it), so no element is lost and the later triples are not
+     * shifted.</p>
      *
      * @param <A> the type of elements in the first sequence
      * @param <B> the type of elements in the second sequence
@@ -4116,8 +5574,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             N.checkArgNotNull(zipFunction, cs.zipFunction);
 
             return create(new Throwables.Iterator<>() {
-                private final Throwables.Iterator<? extends A, E> iterA = iterate(a);
-                private final Throwables.Iterator<? extends B, E> iterB = iterate(b);
+                private Throwables.Iterator<? extends A, E> iterA = iterate(a); // not final: see pushBackA
+                private Throwables.Iterator<? extends B, E> iterB = iterate(b); // not final: see pushBackB
                 private final Throwables.Iterator<? extends C, E> iterC = iterate(c);
 
                 @Override
@@ -4132,12 +5590,89 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                  */
                 @Override
                 public T next() throws E, NoSuchElementException {
-                    if (!hasNext()) {
+                    // Probe every input before advancing any. Previously the probes were interleaved with the reads
+                    // (iterA.hasNext() ? iterA.next() : ..., iterB.hasNext() ? ...), so a failing later hasNext() threw
+                    // after the earlier inputs had already been advanced and those elements were lost on retry.
+                    // Inputs that share one source (the same input passed twice) are deliberately not handled: the
+                    // answers probed here go stale once the first input is read. See the method Javadoc.
+                    final boolean hasA = iterA.hasNext();
+                    final boolean hasB = iterB.hasNext();
+                    final boolean hasC = iterC.hasNext();
+
+                    if (!hasA && !hasB && !hasC) {
                         throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                     }
 
-                    return zipFunction.apply(iterA.hasNext() ? iterA.next() : valueForNoneA, iterB.hasNext() ? iterB.next() : valueForNoneB,
-                            iterC.hasNext() ? iterC.next() : valueForNoneC);
+                    // deep review 2026-11-30 (round 14, H1): a failure of a later input's next() after earlier inputs were
+                    // read pushes their elements back in front of their inputs; the next call completes the triple. See
+                    // zip(Iterator, Iterator, Iterator, A, B, C, zipFunction).
+                    final A nextA = hasA ? iterA.next() : valueForNoneA;
+                    final B nextB;
+
+                    try {
+                        nextB = hasB ? iterB.next() : valueForNoneB;
+                    } catch (final Throwable e) { // NOSONAR
+                        if (hasA) {
+                            pushBackA(nextA);
+                        }
+
+                        throw e;
+                    }
+
+                    final C nextC;
+
+                    try {
+                        nextC = hasC ? iterC.next() : valueForNoneC;
+                    } catch (final Throwable e) { // NOSONAR
+                        if (hasA) {
+                            pushBackA(nextA);
+                        }
+
+                        if (hasB) {
+                            pushBackB(nextB);
+                        }
+
+                        throw e;
+                    }
+
+                    return zipFunction.apply(nextA, nextB, nextC);
+                }
+
+                // Puts the element read from iterA for a triple that a later input's failure interrupted back in front of
+                // iterA.
+                private void pushBackA(final A element) {
+                    final Throwables.Iterator<? extends A, E> input = iterA;
+
+                    iterA = new Throwables.Iterator<>() {
+                        @Override
+                        public boolean hasNext() {
+                            return true;
+                        }
+
+                        @Override
+                        public A next() {
+                            iterA = input;
+                            return element;
+                        }
+                    };
+                }
+
+                // Puts the element read from iterB for a triple that a failure of iterC interrupted back in front of iterB.
+                private void pushBackB(final B element) {
+                    final Throwables.Iterator<? extends B, E> input = iterB;
+
+                    iterB = new Throwables.Iterator<>() {
+                        @Override
+                        public boolean hasNext() {
+                            return true;
+                        }
+
+                        @Override
+                        public B next() {
+                            iterB = input;
+                            return element;
+                        }
+                    };
                 }
             }, closeAll);
         } catch (final RuntimeException | Error e) {
@@ -4171,13 +5706,14 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * @param <T> the type of elements in the arrays and the resulting sequence
      * @param <E> the type of exception that might be thrown
-     * @param a the first array to merge
-     * @param b the second array to merge
+     * @param a the first array to merge. Can be {@code null} or empty.
+     * @param b the second array to merge. Can be {@code null} or empty.
      * @param nextSelector a function that takes two elements (one from each array) and returns MergeResult.TAKE_FIRST
      *                     to select the first element, or MergeResult.TAKE_SECOND to select the second element
      * @return a sequence containing all elements from both arrays in the order determined by the next selector.
      *         If either array is {@code null} or empty, returns a sequence containing the other array's elements
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see N#merge(Object[], Object[], java.util.function.BiFunction)
      */
     public static <T, E extends Exception> Seq<T, E> merge(final T[] a, final T[] b,
@@ -4190,7 +5726,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             return of(a);
         }
 
-        return create(new Throwables.Iterator<>() {
+        return new Seq<>(new Throwables.Iterator<>() {
             private final int lenA = N.len(a);
             private final int lenB = N.len(b);
             private int cursorA = 0;
@@ -4209,7 +5745,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             @Override
             public T next() throws E, NoSuchElementException {
                 if (cursorA < lenA) {
-                    if ((cursorB >= lenB) || (nextSelector.apply(a[cursorA], b[cursorB]) == MergeResult.TAKE_FIRST)) {
+                    if ((cursorB >= lenB)
+                            || (N.requireNonNull(nextSelector.apply(a[cursorA], b[cursorB]), "nextSelector returned null") == MergeResult.TAKE_FIRST)) {
                         return a[cursorA++];
                     } else {
                         return b[cursorB++];
@@ -4219,6 +5756,26 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 } else {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+            }
+
+            // As Stream.merge(T[], T[]) (deep review 2026-11-27 G06): the remaining size is known, so presize the list
+            // instead of growing it element by element; toList() and toArray() use this. The same hasNext()/next() calls
+            // are made.
+            @Override
+            public List<T> toList() throws E {
+                final long remaining = (long) (lenA - cursorA) + (lenB - cursorB);
+
+                if (remaining <= 0 || remaining > Integer.MAX_VALUE - 8) {
+                    return super.toList();
+                }
+
+                final List<T> result = new ArrayList<>((int) remaining);
+
+                while (hasNext()) {
+                    result.add(next());
+                }
+
+                return result;
             }
         });
     }
@@ -4246,13 +5803,14 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * @param <T> the type of elements in the arrays and the resulting sequence
      * @param <E> the type of exception that might be thrown
-     * @param a the first array to merge
-     * @param b the second array to merge
-     * @param c the third array to merge
+     * @param a the first array to merge. Can be {@code null} or empty.
+     * @param b the second array to merge. Can be {@code null} or empty.
+     * @param c the third array to merge. Can be {@code null} or empty.
      * @param nextSelector a function that takes two elements and returns MergeResult.TAKE_FIRST
      *                     to select the first element, or MergeResult.TAKE_SECOND to select the second element
      * @return a sequence containing all elements from all three arrays in the order determined by the next selector
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see N#merge(Object[], Object[], java.util.function.BiFunction)
      */
     public static <T, E extends Exception> Seq<T, E> merge(final T[] a, final T[] b, final T[] c,
@@ -4260,7 +5818,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         N.checkArgNotNull(nextSelector, cs.nextSelector);
 
         //noinspection resource
-        return mergeIterators(Seq.<T, E> merge(a, b, nextSelector).iteratorEx(), Throwables.Iterator.<T, E> of(N.iterate(c)), nextSelector);
+        return mergeIterators(Seq.<T, E> merge(a, b, nextSelector).iteratorEx(), Throwables.Iterator.<T, E> of(c), nextSelector);
     }
 
     /**
@@ -4281,12 +5839,13 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * @param <T> the type of elements in the iterables and the resulting sequence
      * @param <E> the type of exception that might be thrown
-     * @param a the first iterable to merge
-     * @param b the second iterable to merge
+     * @param a the first iterable to merge. Can be {@code null} or empty.
+     * @param b the second iterable to merge. Can be {@code null} or empty.
      * @param nextSelector a function that takes two elements (one from each iterable) and returns MergeResult.TAKE_FIRST
      *                     to select the first element, or MergeResult.TAKE_SECOND to select the second element
      * @return a sequence containing all elements from both iterables in the order determined by the next selector
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see N#merge(Iterable, Iterable, java.util.function.BiFunction)
      */
     public static <T, E extends Exception> Seq<T, E> merge(final Iterable<? extends T> a, final Iterable<? extends T> b,
@@ -4311,13 +5870,14 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * @param <T> the type of elements in the iterables and the resulting sequence
      * @param <E> the type of exception that might be thrown
-     * @param a the first iterable to merge
-     * @param b the second iterable to merge
-     * @param c the third iterable to merge
+     * @param a the first iterable to merge. Can be {@code null} or empty.
+     * @param b the second iterable to merge. Can be {@code null} or empty.
+     * @param c the third iterable to merge. Can be {@code null} or empty.
      * @param nextSelector a function that takes two elements and returns MergeResult.TAKE_FIRST
      *                     to select the first element, or MergeResult.TAKE_SECOND to select the second element
      * @return a sequence containing all elements from all three iterables in the order determined by the next selector
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see N#merge(Iterable, Iterable, java.util.function.BiFunction)
      */
     public static <T, E extends Exception> Seq<T, E> merge(final Iterable<? extends T> a, final Iterable<? extends T> b, final Iterable<? extends T> c,
@@ -4343,12 +5903,13 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * @param <T> the type of elements in the iterators and the resulting sequence
      * @param <E> the type of exception that might be thrown
-     * @param a the first iterator to merge
-     * @param b the second iterator to merge
+     * @param a the first iterator to merge. Can be {@code null} (treated as empty).
+     * @param b the second iterator to merge. Can be {@code null} (treated as empty).
      * @param nextSelector a function that takes two elements (one from each iterator) and returns MergeResult.TAKE_FIRST
      *                     to select the first element, or MergeResult.TAKE_SECOND to select the second element
      * @return a sequence containing all elements from both iterators in the order determined by the next selector
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see N#merge(Iterable, Iterable, java.util.function.BiFunction)
      */
     public static <T, E extends Exception> Seq<T, E> merge(final Iterator<? extends T> a, final Iterator<? extends T> b,
@@ -4375,13 +5936,14 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * @param <T> the type of elements in the iterators and the resulting sequence
      * @param <E> the type of exception that might be thrown
-     * @param a the first iterator to merge
-     * @param b the second iterator to merge
-     * @param c the third iterator to merge
+     * @param a the first iterator to merge. Can be {@code null} (treated as empty).
+     * @param b the second iterator to merge. Can be {@code null} (treated as empty).
+     * @param c the third iterator to merge. Can be {@code null} (treated as empty).
      * @param nextSelector a function that takes two elements and returns MergeResult.TAKE_FIRST
      *                     to select the first element, or MergeResult.TAKE_SECOND to select the second element
      * @return a sequence containing all elements from all three iterators in the order determined by the next selector
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see N#merge(Iterable, Iterable, java.util.function.BiFunction)
      */
     public static <T, E extends Exception> Seq<T, E> merge(final Iterator<? extends T> a, final Iterator<? extends T> b, final Iterator<? extends T> c,
@@ -4411,13 +5973,14 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * @param <T> the type of elements in the sequences and the resulting sequence
      * @param <E> the type of exception that might be thrown
-     * @param a the first sequence to merge
-     * @param b the second sequence to merge
+     * @param a the first sequence to merge. Can be {@code null} (treated as empty).
+     * @param b the second sequence to merge. Can be {@code null} (treated as empty).
      * @param nextSelector a function that takes two elements (one from each sequence) and returns MergeResult.TAKE_FIRST
      *                     to select the first element, or MergeResult.TAKE_SECOND to select the second element
      * @return a sequence containing all elements from both sequences in the order determined by the next selector
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see N#merge(Iterable, Iterable, java.util.function.BiFunction)
      */
     public static <T, E extends Exception> Seq<T, E> merge(final Seq<? extends T, E> a, final Seq<? extends T, E> b,
@@ -4453,14 +6016,15 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * @param <T> the type of elements in the sequences and the resulting sequence
      * @param <E> the type of exception that might be thrown
-     * @param a the first sequence to merge
-     * @param b the second sequence to merge
-     * @param c the third sequence to merge
+     * @param a the first sequence to merge. Can be {@code null} (treated as empty).
+     * @param b the second sequence to merge. Can be {@code null} (treated as empty).
+     * @param c the third sequence to merge. Can be {@code null} (treated as empty).
      * @param nextSelector a function that takes two elements and returns MergeResult.TAKE_FIRST
      *                     to select the first element, or MergeResult.TAKE_SECOND to select the second element
      * @return a sequence containing all elements from all three sequences in the order determined by the next selector
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
      * @throws IllegalStateException if any of {@code a}, {@code b}, {@code c} is already closed
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see N#merge(Iterable, Iterable, java.util.function.BiFunction)
      */
     public static <T, E extends Exception> Seq<T, E> merge(final Seq<? extends T, E> a, final Seq<? extends T, E> b, final Seq<? extends T, E> c,
@@ -4495,21 +6059,54 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *                     {@link MergeResult#TAKE_FIRST} to emit the first element, or
      *                     {@link MergeResult#TAKE_SECOND} to emit the second
      * @return a sequence containing all elements from both iterators in the order determined by the next selector
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      */
     static <T, E extends Exception> Seq<T, E> mergeIterators(final Throwables.Iterator<? extends T, E> a, final Throwables.Iterator<? extends T, E> b,
             final Throwables.BiFunction<? super T, ? super T, MergeResult, ? extends E> nextSelector) {
-        return create(new Throwables.Iterator<>() {
-            private final Throwables.Iterator<T, E> iterA = a == null ? Throwables.Iterator.empty() : (Throwables.Iterator<T, E>) a;
-            private final Throwables.Iterator<T, E> iterB = b == null ? Throwables.Iterator.empty() : (Throwables.Iterator<T, E>) b;
+        // A local class (as in Stream.merge) instead of an anonymous one capturing a/b in synthetic final fields: an
+        // exhausted input is latched to null, never asked again, and becomes collectable, so a chain of merges (mergeWith,
+        // the 3-way cascades) prunes a finished subtree in O(1) instead of re-probing it on every later element.
+        final class MergeIterator extends Throwables.Iterator<T, E> {
+            private Throwables.Iterator<T, E> iterA;
+            private Throwables.Iterator<T, E> iterB;
 
             private T nextA = null;
             private T nextB = null;
             private boolean hasNextA = false;
             private boolean hasNextB = false;
 
+            MergeIterator(final Throwables.Iterator<T, E> iterA, final Throwables.Iterator<T, E> iterB) {
+                this.iterA = iterA;
+                this.iterB = iterB;
+            }
+
+            private boolean aHasNext() throws E {
+                if (iterA != null) {
+                    if (iterA.hasNext()) {
+                        return true;
+                    }
+
+                    iterA = null;
+                }
+
+                return false;
+            }
+
+            private boolean bHasNext() throws E {
+                if (iterB != null) {
+                    if (iterB.hasNext()) {
+                        return true;
+                    }
+
+                    iterB = null;
+                }
+
+                return false;
+            }
+
             @Override
             public boolean hasNext() throws E {
-                return hasNextA || hasNextB || iterA.hasNext() || iterB.hasNext();
+                return hasNextA || hasNextB || aHasNext() || bHasNext();
             }
 
             /**
@@ -4526,7 +6123,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 if (hasNextA) {
                     if (hasNextB) {
                         return selectPending();
-                    } else if (iterB.hasNext()) {
+                    } else if (bHasNext()) {
                         nextB = iterB.next();
                         hasNextB = true;
                         return selectPending();
@@ -4534,15 +6131,15 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                         return takeA();
                     }
                 } else if (hasNextB) {
-                    if (iterA.hasNext()) {
+                    if (aHasNext()) {
                         nextA = iterA.next();
                         hasNextA = true;
                         return selectPending();
                     } else {
                         return takeB();
                     }
-                } else if (iterA.hasNext()) {
-                    if (iterB.hasNext()) {
+                } else if (aHasNext()) {
+                    if (bHasNext()) {
                         nextA = iterA.next();
                         hasNextA = true;
                         nextB = iterB.next();
@@ -4551,7 +6148,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     } else {
                         return iterA.next();
                     }
-                } else if (iterB.hasNext()) {
+                } else if (bHasNext()) {
                     return iterB.next();
                 } else {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
@@ -4560,7 +6157,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
             // selectPending, takeA and takeB stay small enough for the JIT to inline them at every call site.
             private T selectPending() throws E {
-                if (nextSelector.apply(nextA, nextB) == MergeResult.TAKE_FIRST) {
+                if (N.requireNonNull(nextSelector.apply(nextA, nextB), "nextSelector returned null") == MergeResult.TAKE_FIRST) {
                     return takeA();
                 }
 
@@ -4580,7 +6177,10 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 nextB = null;
                 return result;
             }
-        });
+        }
+
+        return new Seq<>(new MergeIterator(a == null ? Throwables.Iterator.empty() : (Throwables.Iterator<T, E>) a,
+                b == null ? Throwables.Iterator.empty() : (Throwables.Iterator<T, E>) b));
     }
 
     /**
@@ -4612,22 +6212,48 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         return create(new Throwables.Iterator<>() {
             private boolean hasNext = false;
+            private boolean stopped = false;
             private T next = null;
 
             @Override
             public boolean hasNext() throws E {
-                if (!hasNext) {
-                    while (elements.hasNext()) {
-                        next = elements.next();
+                if (!hasNext && !stopped && elements.hasNext()) {
+                    final T candidate = elements.next();
 
-                        if (predicate.test(next)) {
-                            hasNext = true;
-                            break;
-                        }
+                    if (predicate.test(candidate)) {
+                        next = candidate;
+                        hasNext = true;
+                    } else {
+                        return scan();
                     }
                 }
 
                 return hasNext;
+            }
+
+            // The rest of a run of rejected elements. Deep review 2026-11-30 (round 19): stop once the sequence is
+            // closed - a reader thread of a downstream buffered() or parallel stage runs this scan, where nothing else
+            // stops it. The first element is tested in hasNext() itself, without the counter, so that a filter that
+            // passes most elements pays nothing for it.
+            private boolean scan() throws E {
+                int fruitless = 1;
+
+                while (elements.hasNext()) {
+                    final T candidate = elements.next();
+
+                    if (predicate.test(candidate)) {
+                        next = candidate;
+                        hasNext = true;
+                        return true;
+                    }
+
+                    if ((++fruitless & (FILL_CLOSED_CHECK_INTERVAL - 1)) == 0 && Seq.this.isClosed()) {
+                        stopped = true;
+                        return false;
+                    }
+                }
+
+                return false;
             }
 
             /**
@@ -4641,9 +6267,11 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
+                final T result = next;
+                next = null;
                 hasNext = false;
 
-                return next;
+                return result;
             }
         }, sorted, cmp, closeHandlersForNewSeq());
     }
@@ -4734,9 +6362,10 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             @Override
             public boolean hasNext() throws E {
                 if (!hasNext && hasMore && elements.hasNext()) {
-                    next = elements.next();
+                    final T candidate = elements.next();
 
-                    if (predicate.test(next)) {
+                    if (predicate.test(candidate)) {
+                        next = candidate;
                         hasNext = true;
                     } else {
                         hasMore = false;
@@ -4757,9 +6386,11 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
+                final T result = next;
+                next = null;
                 hasNext = false;
 
-                return next;
+                return result;
             }
         }, sorted, cmp, closeHandlersForNewSeq());
     }
@@ -4797,17 +6428,29 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             private boolean hasNext = false;
             private T next = null;
             private boolean dropped = false;
+            private boolean stopped = false;
 
             @Override
             public boolean hasNext() throws E {
-                if (!hasNext) {
+                if (!hasNext && !stopped) {
                     if (!dropped) {
-                        while (elements.hasNext()) {
-                            next = elements.next();
+                        int fruitless = 0;
 
-                            if (!predicate.test(next)) {
+                        while (elements.hasNext()) {
+                            final T candidate = elements.next();
+
+                            if (!predicate.test(candidate)) {
+                                next = candidate;
                                 hasNext = true;
                                 break;
+                            }
+
+                            // Nothing to emit yet. Deep review 2026-11-30 (round 19): stop once the sequence is closed
+                            // - a reader thread of a downstream buffered() or parallel stage runs this scan, where
+                            // nothing else stops it.
+                            if ((++fruitless & (FILL_CLOSED_CHECK_INTERVAL - 1)) == 0 && Seq.this.isClosed()) {
+                                stopped = true;
+                                return false;
                             }
                         }
                         dropped = true;
@@ -4831,9 +6474,11 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
+                final T result = next;
+                next = null;
                 hasNext = false;
 
-                return next;
+                return result;
             }
 
         }, sorted, cmp, closeHandlersForNewSeq());
@@ -4945,9 +6590,106 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     public Seq<T, E> distinct() throws IllegalStateException {
         assertNotClosed();
 
-        final Set<Object> set = N.newHashSet();
+        // As Stream.distinct: the seen-set is created on the first element, released at the end of the source and on
+        // close (an eager set stayed reachable for the rest of the pipeline, e.g. distinct().append(tail)).
+        final SelfClosingIterator<T, E> iter = new SelfClosingIterator<>() {
+            private Set<Object> seen;
+            private Object next = NONE;
+            // Latched at the end of the source or by closeResource(): later calls never poll the source again.
+            // deep review 2026-11-30 (round 11, E9): a plain field, as in Stream.distinct and as the closed flags of
+            // flatmap/mapMulti since round 10: as a volatile one it cost every element about five volatile reads. A
+            // close() made on the traversing thread (by an upstream callback, or by hashCode()/equals() of an element) is
+            // seen at once; one from another thread (the consumer of a buffered() pipeline) on a best-effort basis while
+            // elements are emitted - buffered() stops its own pull loop - and for sure through closeRequested while
+            // hasNext() skips duplicates without emitting (an endless source of equal elements), a loop that never leaves
+            // this iterator.
+            private boolean exhausted = false;
+            // deep review 2026-11-30 (round 11, E9): also set by closeResource(), last. Read by hasNext() once per
+            // FILL_CLOSED_CHECK_INTERVAL duplicates it skips in one call, so a close() from another thread stops that scan
+            // within that many further source elements; never read while distinct elements are emitted.
+            private volatile boolean closeRequested = false;
 
-        return filter(value -> set.add(hashKey(value)));
+            @Override
+            public boolean hasNext() throws E {
+                if (exhausted) {
+                    return false;
+                }
+
+                if (next != NONE) {
+                    return true;
+                }
+
+                int skipped = 0;
+
+                // exhausted is re-checked after elements.hasNext(): an upstream callback may close this sequence there,
+                // and no element is then read (or upstream action run) after the close.
+                while (!exhausted && elements.hasNext() && !exhausted) {
+                    Set<Object> s = seen;
+
+                    if (s == null) {
+                        seen = s = N.newHashSet();
+                    }
+
+                    final T candidate = elements.next();
+
+                    // An upstream callback (or the consumer of a buffered() pipeline) may have closed this sequence while
+                    // the element was read, and closeResource() released the set: stop, as Stream.distinct does.
+                    if (exhausted) {
+                        break;
+                    }
+
+                    final boolean added = s.add(hashKey(candidate));
+
+                    // hashCode()/equals() of the element are user code too, and may close this sequence (as Stream.distinct).
+                    if (exhausted) {
+                        break;
+                    }
+
+                    if (added) {
+                        next = candidate;
+                        return true;
+                    }
+
+                    // A duplicate, nothing to emit: see a close() from another thread (round 11, E9). The latch below
+                    // makes it visible to the plain reads of this thread. FILL_CLOSED_CHECK_INTERVAL is a power of 2.
+                    if ((++skipped & (FILL_CLOSED_CHECK_INTERVAL - 1)) == 0 && closeRequested) {
+                        break;
+                    }
+                }
+
+                exhausted = true;
+                seen = null;
+                next = NONE;
+                return false;
+            }
+
+            @Override
+            @SuppressWarnings("unchecked")
+            public T next() throws E, NoSuchElementException {
+                if (!hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                final Object result = next;
+
+                if (result == NONE) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX); // closed in between
+                }
+
+                next = NONE;
+                return (T) result;
+            }
+
+            @Override
+            protected void closeResourceInternal() {
+                exhausted = true;
+                seen = null;
+                next = NONE;
+                closeRequested = true; // last: a reader that sees it also sees the writes above
+            }
+        };
+
+        return create(iter, sorted, cmp, closeHandlersForNewSeq(iter));
     }
 
     /**
@@ -5036,9 +6778,103 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         checkArgNotNull(keyMapper, cs.keyMapper);
 
-        final Set<Object> set = N.newHashSet();
+        // deep review 2026-11-30 (round 12, D8): an iterator of its own instead of filter(..), which read on after close(),
+        // with the close handling and flag policy of distinct() (round 11, E9): after close() it reports no further
+        // element, and while it skips elements whose key was seen before - reading the source without emitting - it reads
+        // its volatile closeRequested once per FILL_CLOSED_CHECK_INTERVAL skipped elements, so a close() from another
+        // thread (the consumer of a buffered() pipeline) ends that scan too. The elements read, the keyMapper calls and
+        // the result are those of the filter(..) form; the key set is created on the first element and released at the
+        // end of the source and on close, as in distinct(). The pending element is kept as in the filter(..) form (a flag
+        // and the element), not as distinct()'s NONE sentinel, so that emitting an element costs what it cost there.
+        final SelfClosingIterator<T, E> iter = new SelfClosingIterator<>() {
+            private Set<Object> seen;
+            // Whether next holds an element hasNext() has taken and next() has not handed out yet.
+            private boolean hasNext = false;
+            private T next = null;
+            // Latched at the end of the source or by closeResource(): later calls never poll the source again. A plain
+            // field, as in distinct(): a close() made on the traversing thread (by an upstream callback, the keyMapper or
+            // hashCode()/equals() of a key) is seen at once; one from another thread on a best-effort basis while elements
+            // are emitted, and for sure through closeRequested while hasNext() skips elements without emitting.
+            private boolean exhausted = false;
+            // Also set by closeResource(), last. Read by hasNext() once per FILL_CLOSED_CHECK_INTERVAL elements it skips in
+            // one call; never read while elements are emitted.
+            private volatile boolean closeRequested = false;
 
-        return filter(value -> set.add(hashKey(keyMapper.apply(value))));
+            @Override
+            public boolean hasNext() throws E {
+                if (hasNext) {
+                    return true;
+                }
+
+                if (exhausted) {
+                    return false;
+                }
+
+                // exhausted is checked once after each call that can run user code: source.hasNext() (an upstream callback
+                // that closes this sequence there is seen before an element is read), source.next() and the keyMapper with
+                // hashCode()/equals() of the key.
+                final Throwables.Iterator<T, E> source = elements;
+                Set<Object> s = seen;
+                int skipped = 0;
+
+                while (source.hasNext() && !exhausted) {
+                    if (s == null) {
+                        seen = s = N.newHashSet();
+                    }
+
+                    final T candidate = source.next();
+
+                    if (exhausted) {
+                        break;
+                    }
+
+                    final boolean added = s.add(hashKey(keyMapper.apply(candidate)));
+
+                    if (exhausted) {
+                        break;
+                    }
+
+                    if (added) {
+                        next = candidate;
+                        hasNext = true;
+                        return true;
+                    }
+
+                    // A key seen before, nothing to emit: see a close() from another thread. The latch below makes it
+                    // visible to the plain reads of this thread. FILL_CLOSED_CHECK_INTERVAL is a power of 2.
+                    if ((++skipped & (FILL_CLOSED_CHECK_INTERVAL - 1)) == 0 && closeRequested) {
+                        break;
+                    }
+                }
+
+                exhausted = true;
+                seen = null;
+                next = null;
+                return false;
+            }
+
+            @Override
+            public T next() throws E, NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
+                return next;
+            }
+
+            @Override
+            protected void closeResourceInternal() {
+                exhausted = true;
+                hasNext = false; // an element hasNext() had taken is not handed out after close(), as in distinct()
+                seen = null;
+                // next is left as it is (one element, as the filter(..) form kept it): a next() racing a close() from
+                // another thread then hands out the element hasNext() reported, never a null that was not in the source.
+                closeRequested = true; // last: a reader that sees it also sees the writes above
+            }
+        };
+
+        return create(iter, sorted, cmp, closeHandlersForNewSeq(iter));
     }
 
     /**
@@ -5163,6 +6999,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * // Result: [5, 3, 7] (nulls are skipped)
      * }</pre>
      *
+     * <p>{@code null} elements are dropped without calling {@code mapper}, and a {@code null} returned by
+     * {@code mapper} is kept in the result.</p>
+     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; does not buffer elements in memory.
      *
      * @param <R> the type of the elements in the new sequence
@@ -5201,6 +7040,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * // Result: [100, 2, 3, 4]
      * }</pre>
      *
+     * <p>The first mapper is selected only after a source element has been obtained successfully. If that mapper
+     * throws, the source element has already been consumed.</p>
+     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; does not buffer elements in memory.
      *
      * @param mapperForFirst a non-interfering, stateless function to apply to the first element of this sequence
@@ -5232,6 +7074,67 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 } else {
                     return elements.next();
                 }
+            }
+
+            // As Stream.mapFirst/onFirst: only the first element goes through next() (so the callback still runs exactly
+            // once, and its failure surfaces); the rest is skipped or counted by the upstream's own advance/count.
+            // Once the first element is done, advance(..) is the upstream's, so it is failure-atomic exactly when that is:
+            // skip/limit/step (which re-check periodically) then use it instead of walking.
+            @Override
+            boolean supportsFailureAtomicAdvance() throws E {
+                return !isFirst && elements.supportsFailureAtomicAdvance();
+            }
+
+            @Override
+            public void advance(final long n) throws E {
+                if (n <= 0) {
+                    return;
+                }
+
+                if (isFirst) {
+                    if (hasNext()) {
+                        next();
+                        elements.advance(n - 1);
+                    }
+                } else {
+                    elements.advance(n);
+                }
+            }
+
+            // deep review 2026-11-30 (round 15): as advance(n), telling whether the upstream reported its end inside the
+            // skip (see skipReportingEnd), so that forEachPair/forEachTriple end there without asking it again (they asked
+            // once more, and a source that reports its end once and then delivers more went on after the gap). Before the
+            // first element (never the case for those, which read a window before any gap): exactly advance(n), which
+            // does not tell. upstreamKind: 0 until looked up.
+            private int upstreamKind = 0;
+
+            @Override
+            boolean advanceReportingEnd(final long n) throws E {
+                if (isFirst || n <= 0) {
+                    advance(n);
+                    return false;
+                }
+
+                if (upstreamKind == 0) {
+                    upstreamKind = reportKind(elements);
+                }
+
+                return skipReportingEnd(elements, n, upstreamKind);
+            }
+
+            @Override
+            public long count() throws E {
+                if (isFirst) {
+                    if (hasNext()) {
+                        next();
+                        // addExact: a remaining count of Long.MAX_VALUE (cycled(..)) must not wrap to a negative total.
+                        return Math.addExact(elements.count(), 1);
+                    }
+
+                    return 0;
+                }
+
+                return elements.count();
             }
         }, closeHandlersForNewSeq());
     }
@@ -5326,22 +7229,57 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         checkArgNotNull(mapperForLast, cs.mapperForLast);
 
         return create(new Throwables.Iterator<>() {
+            @SuppressWarnings("unchecked")
+            private final T none = (T) NONE;
+            private T pending = none;
             private boolean hasNext = false;
-            private T next = null;
+            private boolean exhausted = false;
 
             @Override
             public boolean hasNext() throws E {
-                return hasNext || elements.hasNext();
+                if (pending != none) {
+                    return true;
+                }
+
+                if (exhausted) {
+                    return false;
+                }
+
+                if (!hasNext) {
+                    if (elements.hasNext()) {
+                        hasNext = true;
+                    } else {
+                        exhausted = true;
+                    }
+                }
+
+                return hasNext;
             }
 
             @Override
             public T next() throws E {
-                next = elements.next();
+                if (pending == none) {
+                    if (!hasNext && !hasNext()) {
+                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                    }
 
-                if (hasNext = elements.hasNext()) {
-                    return next;
+                    // Clear the lookahead flag before reading the source and hold the pulled element in pending
+                    // until the lookahead elements.hasNext() succeeds, so a transient failure on manual-iteration
+                    // retry neither leaves a stale hasNext nor drops the already-pulled element.
+                    hasNext = false;
+                    pending = elements.next();
+                }
+
+                final boolean more = elements.hasNext();
+                final T cur = pending;
+                pending = none;
+
+                if (more) {
+                    hasNext = true;
+                    return cur;
                 } else {
-                    return mapperForLast.apply(next);
+                    exhausted = true;
+                    return mapperForLast.apply(cur);
                 }
             }
         }, closeHandlersForNewSeq());
@@ -5382,21 +7320,56 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         checkArgNotNull(mapperForElse, cs.mapperForElse);
 
         return create(new Throwables.Iterator<>() {
-            private T next = null;
+            @SuppressWarnings("unchecked")
+            private final T none = (T) NONE;
+            private T pending = none;
+            private boolean hasNext = false;
+            private boolean exhausted = false;
 
             @Override
             public boolean hasNext() throws E {
-                return elements.hasNext();
+                if (pending != none) {
+                    return true;
+                }
+
+                if (exhausted) {
+                    return false;
+                }
+
+                if (!hasNext) {
+                    if (elements.hasNext()) {
+                        hasNext = true;
+                    } else {
+                        exhausted = true;
+                    }
+                }
+
+                return hasNext;
             }
 
             @Override
             public R next() throws E {
-                next = elements.next();
+                if (pending == none) {
+                    if (!hasNext && !hasNext()) {
+                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                    }
 
-                if (elements.hasNext()) {
-                    return mapperForElse.apply(next);
+                    // Keep the already-pulled element in pending until the lookahead completes so a transient failure
+                    // in elements.hasNext() does not lose it on manual-iteration retry.
+                    hasNext = false;
+                    pending = elements.next();
+                }
+
+                final boolean more = elements.hasNext();
+                final T cur = pending;
+                pending = none;
+
+                if (more) {
+                    hasNext = true;
+                    return mapperForElse.apply(cur);
                 } else {
-                    return mapperForLast.apply(next);
+                    exhausted = true;
+                    return mapperForLast.apply(cur);
                 }
             }
         }, closeHandlersForNewSeq());
@@ -5442,7 +7415,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * @param <R> the type of the elements in the new sequence
      * @param mapper the function to apply to each element, which returns a new sequence
      * @return a new sequence containing the flattened elements
-     * @throws IllegalStateException if the sequence is already closed
+     * @throws IllegalStateException if the sequence is already closed. Also thrown lazily, by the traversal of the
+     *         returned sequence, when {@code mapper} returns this sequence or the returned sequence itself.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}.
      */
     @IntermediateOp
@@ -5452,7 +7426,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        final Throwables.Iterator<R, E> iter = new FlatMappedIterator<>() {
+        final FlatMappedIterator<R, E> iter = new FlatMappedIterator<>() {
             private boolean hasMapped;
             private Throwables.Iterator<? extends R, ? extends E> cur = null;
 
@@ -5470,6 +7444,14 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
              * @throws E if the source iterator or mapper fails
              */
             public boolean hasNext() throws E {
+                // As Stream.flatMap (deep review 2026-11-27 G14): stop after close() instead of emitting the rest of the
+                // current (already closed) mapped sequence. next() deliberately does not check it: an element that
+                // hasNext() already reported before close() is still returned.
+                if (isClosed()) {
+                    cur = null;
+                    return false;
+                }
+
                 if (cur == null || !cur.hasNext()) {
                     return advanceMapped();
                 }
@@ -5490,6 +7472,10 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     if (elements.hasNext()) {
                         // The source or mapper may cancel after the check; adoption closes any late child.
                         final Seq<? extends R, ? extends E> child = mapper.apply(elements.next());
+
+                        if (child == Seq.this || (child != null && child.elements == this)) {
+                            throw new IllegalStateException("Cannot flatMap a sequence into itself");
+                        }
 
                         if (!adoptOrClose(child)) {
                             cur = null;
@@ -5522,7 +7508,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
              * @throws E if the source iterator fails
              */
             public R next() throws NoSuchElementException, E {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
+                if ((cur == null || !cur.hasNext()) && !advanceMapped()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
@@ -5540,7 +7526,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             }
         };
 
-        return create(iter, mergeCloseHandlers(iter::closeResource, closeHandlersForNewSeq()));
+        // Child first (review 2026-11-26): close the current mapped stream before the upstream onClose handlers, as java.util.stream does.
+        return create(iter, closeHandlersForNewSeq(iter));
     }
 
     /**
@@ -5569,6 +7556,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * // Result: ['H', 'e', 'l', 'l', 'o', 'W', 'o', 'r', 'l', 'd']
      * }</pre>
      *
+     * <p>A {@code null} mapped collection is treated as empty.</p>
+     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; does not buffer elements in memory.
      *
      * @param <R> the type of the elements in the new sequence
@@ -5584,17 +7573,97 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        return create(new Throwables.Iterator<>() {
+        final SelfClosingIterator<R, E> iter = new SelfClosingIterator<>() {
             private Iterator<? extends R> cur = null;
+            private boolean hasNext = false;
+            // Set by closeResource(), as in Stream.flatmap: an iterator traversed after close() reports no further
+            // elements, and the current collection is released.
+            // deep review 2026-11-30 (round 10, P9): a plain field, as in Stream.flatmap: as a volatile one it cost every
+            // element several volatile reads. A close() from another thread (the consumer of a buffered() pipeline) is
+            // seen on a best-effort basis while elements are emitted - buffered() stops its own pull loop - and for sure
+            // through closeRequested where the producer may be scanning the source inside hasNext() without emitting (an
+            // endless source the mapper maps to nothing), a loop that never leaves this iterator.
+            private boolean closed = false;
+            // deep review 2026-11-30 (round 10, P9): also set by closeResource(); read after every mapped element that
+            // gave no collection to emit (the round-1 stop-flag standard).
+            private volatile boolean closeRequested = false;
 
             @Override
             public boolean hasNext() throws E {
-                while ((cur == null || !cur.hasNext()) && elements.hasNext()) {
-                    final Collection<? extends R> c = mapper.apply(elements.next());
-                    cur = N.isEmpty(c) ? null : c.iterator();
+                if (closed) {
+                    cur = null;
+                    hasNext = false;
+                    return false;
                 }
 
-                return cur != null && cur.hasNext();
+                // cur is read into a local once per check: closeResource() (from a callback, or from the consumer of a
+                // buffered() pipeline) may clear it at any time.
+                Iterator<? extends R> it = cur;
+
+                while (!hasNext) {
+                    if (it != null) {
+                        final boolean more = it.hasNext();
+
+                        // The mapped iterator's hasNext() may itself close this sequence.
+                        if (closed) {
+                            cur = null;
+                            return false;
+                        }
+
+                        if (more) {
+                            hasNext = true;
+                            return true;
+                        }
+
+                        cur = it = null;
+                    }
+
+                    // Checked before the pull too: the mapped collection's isEmpty()/size() (or its iterator) may have
+                    // closed this sequence.
+                    if (closed || !elements.hasNext() || closed) {
+                        cur = null;
+                        return false;
+                    }
+
+                    final T element = elements.next();
+
+                    // An upstream callback may close this sequence while the element is read: the mapper is not called then.
+                    if (closed) {
+                        cur = null;
+                        return false;
+                    }
+
+                    final Collection<? extends R> c = mapper.apply(element);
+
+                    if (closed) {
+                        cur = null;
+                        return false;
+                    }
+
+                    final boolean nonEmpty = N.notEmpty(c);
+
+                    // The mapped collection's isEmpty()/size() is user code too and may close this sequence: then its
+                    // iterator is neither obtained nor polled.
+                    if (closed) {
+                        cur = null;
+                        return false;
+                    }
+
+                    if (nonEmpty) {
+                        cur = it = c.iterator();
+
+                        if (closed) { // ... nor polled when iterator() itself closed it
+                            cur = null;
+                            return false;
+                        }
+                    } else if (closeRequested) { // nothing to emit: see a close() from another thread (round 10, P9)
+                        closed = true;
+                        cur = null;
+                        return false;
+                    }
+                }
+
+                return true;
             }
 
             /**
@@ -5604,13 +7673,31 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
              */
             @Override
             public R next() throws E, NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
+                if (closed || (!hasNext && !hasNext())) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return cur.next();
+                final Iterator<? extends R> it = cur;
+
+                if (it == null) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX); // closed in between
+                }
+
+                hasNext = false;
+                return it.next();
             }
-        }, closeHandlersForNewSeq());
+
+            @Override
+            protected void closeResourceInternal() {
+                closeRequested = true;
+                closed = true;
+                cur = null;
+                hasNext = false;
+            }
+        };
+
+        // Child first, as Stream.flatmap: the iterator is released before the upstream close handlers run.
+        return create(iter, closeHandlersForNewSeq(iter));
     }
 
     /**
@@ -5637,6 +7724,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * // Result: ['H', 'e', 'l', 'l', 'o', 'W', 'o', 'r', 'l', 'd']
      * }</pre>
      *
+     * <p>A {@code null} mapped array is treated as empty.</p>
+     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; does not buffer elements in memory.
      *
      * @param <R> the type of the elements in the new sequence
@@ -5651,21 +7740,69 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        return create(new Throwables.Iterator<>() {
+        final SelfClosingIterator<R, E> iter = new SelfClosingIterator<>() {
             // The current mapped array is walked by index (its length read once, when it becomes current) instead of
             // through an ObjIterator.of(array) wrapper: same elements and calls, one allocation fewer per mapped array.
             private R[] cur = null;
             private int cursor = 0;
             private int len = 0;
+            // Set by closeResource(), as in Stream.flatMapArray: an iterator traversed after close() reports no further
+            // elements, and the current array is released.
+            // deep review 2026-11-30 (round 10, P9): a plain field, as in Stream.flatMapArray: as a volatile one it cost
+            // every element several volatile reads. A close() from another thread (the consumer of a buffered() pipeline)
+            // is seen on a best-effort basis while elements are emitted - buffered() stops its own pull loop - and for sure
+            // through closeRequested where the producer may be scanning the source inside hasNext() without emitting (an
+            // endless source the mapper maps to nothing), a loop that never leaves this iterator.
+            private boolean closed = false;
+            // deep review 2026-11-30 (round 10, P9): also set by closeResource(); read after every mapped element that
+            // gave no array to emit (the round-1 stop-flag standard).
+            private volatile boolean closeRequested = false;
 
             @Override
             public boolean hasNext() throws E {
+                if (closed) {
+                    cur = null;
+                    return false;
+                }
+
+                // closed is re-checked after elements.hasNext(): an upstream callback may close this sequence there, and
+                // no element is then read (or upstream action run) after the close.
                 while (cursor >= len && elements.hasNext()) {
-                    final R[] a = mapper.apply(elements.next());
+                    if (closed) {
+                        cur = null;
+                        len = 0;
+                        cursor = 0;
+                        return false;
+                    }
+
+                    final T element = elements.next();
+
+                    // An upstream callback may close this sequence while the element is read: the mapper is not called then.
+                    if (closed) {
+                        cur = null;
+                        len = 0;
+                        cursor = 0;
+                        return false;
+                    }
+
+                    final R[] a = mapper.apply(element);
+
+                    if (closed) {
+                        cur = null;
+                        len = 0;
+                        cursor = 0;
+                        return false;
+                    }
 
                     if (N.isEmpty(a)) {
                         cur = null;
                         len = 0;
+
+                        if (closeRequested) { // nothing to emit: see a close() from another thread (round 10, P9)
+                            closed = true;
+                            cursor = 0;
+                            return false;
+                        }
                     } else {
                         cur = a;
                         len = a.length;
@@ -5674,7 +7811,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     cursor = 0;
                 }
 
-                return cursor < len;
+                return !closed && cursor < len;
             }
 
             /**
@@ -5684,13 +7821,38 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
              */
             @Override
             public R next() throws E, NoSuchElementException {
-                if (cursor >= len && !hasNext()) {
+                if (closed || (cursor >= len && !hasNext())) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return cur[cursor++];
+                // Read once: closeResource() (e.g. from the consumer of a buffered() pipeline) may clear the array.
+                final R[] a = cur;
+                final int i = cursor;
+
+                if (a == null || i >= a.length) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                cursor = i + 1;
+
+                if (i + 1 >= a.length) {
+                    cur = null; // release the drained array (as Stream.flatMapArray, r166)
+                }
+
+                return a[i];
             }
-        }, closeHandlersForNewSeq());
+
+            @Override
+            protected void closeResourceInternal() {
+                closeRequested = true;
+                closed = true;
+                cur = null;
+                len = 0;
+            }
+        };
+
+        // Child first, as Stream.flatMapArray: the iterator is released before the upstream close handlers run.
+        return create(iter, closeHandlersForNewSeq(iter));
     }
 
     /**
@@ -5782,7 +7944,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
     /**
      * Transforms the elements of this sequence using the provided mapper function,
-     * which returns an Optional of new elements for each element. Only present
+     * which returns a {@link Optional u.Optional} of new elements for each element. Only present
      * values are included in the resulting sequence.
      * This is an intermediate operation that does not consume the sequence.
      *
@@ -5809,13 +7971,12 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; does not buffer elements in memory.
      *
      * @param <R> the type of the elements in the new sequence
-     * @param mapper the function to apply to each element, which returns an Optional of new elements. It must return an
-     *               empty Optional, never {@code null}, for an element with no result
+     * @param mapper the function to apply to each element, which returns a {@link Optional u.Optional} of new elements. It must return
+     *               {@code u.Optional.empty()}, never {@code null}, for an element with no result
      * @return a new sequence containing the transformed elements that are present
      * @throws IllegalStateException if the sequence is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}.
      */
-    @SuppressWarnings("rawtypes")
     @Beta
     @IntermediateOp
     public <R> Seq<R, E> mapPartial(final Throwables.Function<? super T, Optional<R>, ? extends E> mapper)
@@ -5824,13 +7985,55 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        //noinspection resource
-        return map(mapper).filter((Throwables.Predicate) IS_PRESENT_IT).map(GET_AS_IT);
+        return create(new Throwables.Iterator<>() {
+            private R next = null;
+            private boolean hasNext = false;
+            private boolean stopped = false;
+
+            @Override
+            public boolean hasNext() throws E {
+                if (!hasNext && !stopped) {
+                    int fruitless = 0;
+
+                    while (elements.hasNext()) {
+                        final Optional<R> opt = requireNonNullOptional(mapper.apply(elements.next()), "Optional");
+
+                        if (opt.isPresent()) {
+                            next = opt.get();
+                            hasNext = true;
+                            break;
+                        }
+
+                        // Nothing to emit yet. Deep review 2026-11-30 (round 19): stop once the sequence is closed - a
+                        // reader thread of a downstream buffered() or parallel stage runs this scan, where nothing else
+                        // stops it.
+                        if ((++fruitless & (FILL_CLOSED_CHECK_INTERVAL - 1)) == 0 && Seq.this.isClosed()) {
+                            stopped = true;
+                            return false;
+                        }
+                    }
+                }
+
+                return hasNext;
+            }
+
+            @Override
+            public R next() throws E, NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                final R result = next;
+                next = null;
+                hasNext = false;
+                return result;
+            }
+        }, closeHandlersForNewSeq());
     }
 
     /**
      * Transforms the elements of this sequence using the provided mapper function,
-     * which returns an OptionalInt of new elements for each element. Only present
+     * which returns a {@link OptionalInt u.OptionalInt} of new elements for each element. Only present
      * values are included in the resulting sequence.
      * This is an intermediate operation that does not consume the sequence.
      *
@@ -5854,13 +8057,12 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; does not buffer elements in memory.
      *
-     * @param mapper the function to apply to each element, which returns an OptionalInt of new elements. It must return an
-     *               empty OptionalInt, never {@code null}, for an element with no result
+     * @param mapper the function to apply to each element, which returns a {@link OptionalInt u.OptionalInt} of new elements. It must return
+     *               {@code u.OptionalInt.empty()}, never {@code null}, for an element with no result
      * @return a new sequence containing the transformed elements that are present
      * @throws IllegalStateException if the sequence is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}.
      */
-    @SuppressWarnings("rawtypes")
     @Beta
     @IntermediateOp
     public Seq<Integer, E> mapPartialToInt(final Throwables.Function<? super T, OptionalInt, ? extends E> mapper)
@@ -5869,13 +8071,53 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        //noinspection resource
-        return map(mapper).filter((Throwables.Predicate) IS_PRESENT_INT).map(GET_AS_INT);
+        return create(new Throwables.Iterator<>() {
+            private int next;
+            private boolean hasNext = false;
+            private boolean stopped = false;
+
+            @Override
+            public boolean hasNext() throws E {
+                if (!hasNext && !stopped) {
+                    int fruitless = 0;
+
+                    while (elements.hasNext()) {
+                        final OptionalInt opt = requireNonNullOptional(mapper.apply(elements.next()), "OptionalInt");
+
+                        if (opt.isPresent()) {
+                            next = opt.get();
+                            hasNext = true;
+                            break;
+                        }
+
+                        // Nothing to emit yet. Deep review 2026-11-30 (round 19): stop once the sequence is closed - a
+                        // reader thread of a downstream buffered() or parallel stage runs this scan, where nothing else
+                        // stops it.
+                        if ((++fruitless & (FILL_CLOSED_CHECK_INTERVAL - 1)) == 0 && Seq.this.isClosed()) {
+                            stopped = true;
+                            return false;
+                        }
+                    }
+                }
+
+                return hasNext;
+            }
+
+            @Override
+            public Integer next() throws E, NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
+                return next;
+            }
+        }, closeHandlersForNewSeq());
     }
 
     /**
      * Transforms the elements of this sequence using the provided mapper function,
-     * which returns an OptionalLong for each element. Only elements that map to a present OptionalLong
+     * which returns a {@link OptionalLong u.OptionalLong} for each element. Only elements that map to a present OptionalLong
      * (i.e., non-empty OptionalLong values) are included in the resulting sequence.
      * Elements that map to empty OptionalLong are filtered out.
      *
@@ -5903,14 +8145,13 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; does not buffer elements in memory.
      *
-     * @param mapper the function to apply to each element, which returns an OptionalLong. It must return
-     *               {@code OptionalLong.empty()}, never {@code null}, for an element that should be filtered out.
+     * @param mapper the function to apply to each element, which returns a {@link OptionalLong u.OptionalLong}. It must return
+     *               {@code u.OptionalLong.empty()}, never {@code null}, for an element that should be filtered out.
      * @return a new sequence containing Long values extracted from the present OptionalLong results
      * @throws IllegalStateException if the sequence is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}.
      * @see #mapPartialToDouble(Throwables.Function)
      */
-    @SuppressWarnings("rawtypes")
     @Beta
     @IntermediateOp
     public Seq<Long, E> mapPartialToLong(final Throwables.Function<? super T, OptionalLong, ? extends E> mapper)
@@ -5919,13 +8160,53 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        //noinspection resource
-        return map(mapper).filter((Throwables.Predicate) IS_PRESENT_LONG).map(GET_AS_LONG);
+        return create(new Throwables.Iterator<>() {
+            private long next;
+            private boolean hasNext = false;
+            private boolean stopped = false;
+
+            @Override
+            public boolean hasNext() throws E {
+                if (!hasNext && !stopped) {
+                    int fruitless = 0;
+
+                    while (elements.hasNext()) {
+                        final OptionalLong opt = requireNonNullOptional(mapper.apply(elements.next()), "OptionalLong");
+
+                        if (opt.isPresent()) {
+                            next = opt.get();
+                            hasNext = true;
+                            break;
+                        }
+
+                        // Nothing to emit yet. Deep review 2026-11-30 (round 19): stop once the sequence is closed - a
+                        // reader thread of a downstream buffered() or parallel stage runs this scan, where nothing else
+                        // stops it.
+                        if ((++fruitless & (FILL_CLOSED_CHECK_INTERVAL - 1)) == 0 && Seq.this.isClosed()) {
+                            stopped = true;
+                            return false;
+                        }
+                    }
+                }
+
+                return hasNext;
+            }
+
+            @Override
+            public Long next() throws E, NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
+                return next;
+            }
+        }, closeHandlersForNewSeq());
     }
 
     /**
      * Transforms the elements of this sequence using the provided mapper function,
-     * which returns an OptionalDouble for each element. Only elements that map to a present OptionalDouble
+     * which returns a {@link OptionalDouble u.OptionalDouble} for each element. Only elements that map to a present OptionalDouble
      * (i.e., non-empty OptionalDouble values) are included in the resulting sequence.
      * Elements that map to empty OptionalDouble are filtered out.
      *
@@ -5953,14 +8234,13 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; does not buffer elements in memory.
      *
-     * @param mapper the function to apply to each element, which returns an OptionalDouble. It must return
-     *               {@code OptionalDouble.empty()}, never {@code null}, for an element that should be filtered out.
+     * @param mapper the function to apply to each element, which returns a {@link OptionalDouble u.OptionalDouble}. It must return
+     *               {@code u.OptionalDouble.empty()}, never {@code null}, for an element that should be filtered out.
      * @return a new sequence containing Double values extracted from the present OptionalDouble results
      * @throws IllegalStateException if the sequence is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}.
      * @see #mapPartialToLong(Throwables.Function)
      */
-    @SuppressWarnings("rawtypes")
     @Beta
     @IntermediateOp
     public Seq<Double, E> mapPartialToDouble(final Throwables.Function<? super T, OptionalDouble, ? extends E> mapper)
@@ -5969,8 +8249,48 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        //noinspection resource
-        return map(mapper).filter((Throwables.Predicate) IS_PRESENT_DOUBLE).map(GET_AS_DOUBLE);
+        return create(new Throwables.Iterator<>() {
+            private double next;
+            private boolean hasNext = false;
+            private boolean stopped = false;
+
+            @Override
+            public boolean hasNext() throws E {
+                if (!hasNext && !stopped) {
+                    int fruitless = 0;
+
+                    while (elements.hasNext()) {
+                        final OptionalDouble opt = requireNonNullOptional(mapper.apply(elements.next()), "OptionalDouble");
+
+                        if (opt.isPresent()) {
+                            next = opt.get();
+                            hasNext = true;
+                            break;
+                        }
+
+                        // Nothing to emit yet. Deep review 2026-11-30 (round 19): stop once the sequence is closed - a
+                        // reader thread of a downstream buffered() or parallel stage runs this scan, where nothing else
+                        // stops it.
+                        if ((++fruitless & (FILL_CLOSED_CHECK_INTERVAL - 1)) == 0 && Seq.this.isClosed()) {
+                            stopped = true;
+                            return false;
+                        }
+                    }
+                }
+
+                return hasNext;
+            }
+
+            @Override
+            public Double next() throws E, NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
+                return next;
+            }
+        }, closeHandlersForNewSeq());
     }
 
     /**
@@ -5999,6 +8319,11 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * });
      * }</pre>
      *
+     * <p>The consumer handed to {@code mapper} is valid only during that call; keeping it and calling it later is not
+     * supported. If {@code mapper} throws, the values it emitted during that call are discarded: a traversal that
+     * continues after the failure does not see them (reading this sequence re-entrantly from inside {@code mapper} is not
+     * supported).</p>
+     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; buffers the elements emitted for one source element at a time.
      *
      * @param <R> the type of elements in the resulting sequence
@@ -6015,35 +8340,75 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        // A FIFO buffer read through a cursor: an ArrayList (not ArrayDeque) so the mapper may emit null elements,
-        // consistent with flatmap/flatMapArray and JDK Stream.mapMulti, and not a LinkedList, which allocated a node
-        // for every emitted element. The pending elements are buffer[cursor, size); a delivered slot is cleared at
-        // once, and the drained buffer is reset before the next source element is mapped.
-        final List<R> buffer = new ArrayList<>();
-
-        final Consumer<R> consumer = buffer::add;
-
         @SuppressWarnings("resource")
         final Throwables.Iterator<T, E> iter = iteratorEx();
 
-        return create(new Throwables.Iterator<>() {
+        // A FIFO buffer read through a cursor: an ArrayList (not ArrayDeque) so the mapper may emit null elements,
+        // consistent with flatmap/flatMapArray and JDK Stream.mapMulti, and not a LinkedList, which allocated a node
+        // for every emitted element. The pending elements are buffer[cursor, size); a delivered slot is cleared at
+        // once, and the drained buffer is reset before the next source element is mapped. As in Stream.mapMulti, an
+        // exceptionally large expansion is not kept for the rest of the pipeline, and closing releases the buffer.
+        final SelfClosingIterator<R, E> mappedIter = new SelfClosingIterator<>() {
+            // deep review 2026-11-30 (round 10, P9): the design of Stream.mapMulti. The buffer used to be a volatile
+            // reference that close() detached, read for every emitted element and in every hasNext()/next(): about 30%
+            // for an emitting-heavy mapper (Stream's comment; measured again here). Now one final list for the pipeline's
+            // lifetime and a plain closed flag, set by closeResource(): a close() made on the traversing thread (by the
+            // mapper or an upstream callback) is seen at once, one from another thread (the consumer of a buffered()
+            // pipeline) on a best-effort basis while elements are emitted - buffered() stops its own pull loop.
+            private boolean closed = false;
+            // Also set by closeResource(). Volatile, and read only where hasNext() goes on scanning after a mapper call
+            // that emitted nothing: that loop never leaves this iterator, so the producer thread of a buffered() pipeline
+            // might never see the plain flag set by the closing thread (the round-1 stop-flag standard).
+            private volatile boolean closeRequested = false;
+            private final ArrayList<R> buffer = new ArrayList<>();
+            // An element emitted after the close (by the mapper that closed this sequence, say) is dropped.
+            private final Consumer<R> consumer = e -> {
+                if (!closed) {
+                    buffer.add(e);
+                }
+            };
             private int cursor = 0;
 
             @Override
             public boolean hasNext() throws E {
-                if (cursor >= buffer.size()) {
-                    if (cursor > 0) {
-                        buffer.clear();
-                        cursor = 0;
-                    }
+                // The scan is kept in this method, as before: in a separate fillBuffer() method (as Stream.mapMulti has
+                // it) a scan that emits nothing measured about 9% slower than the base.
+                if (!closed && cursor >= buffer.size()) {
+                    resetBuffer();
 
-                    while (iter.hasNext()) {
-                        mapper.accept(iter.next(), consumer);
+                    // closed is re-checked after iter.hasNext(): an upstream callback may close this sequence there, and
+                    // no element is then read (or upstream action run) after the close.
+                    while (!closed && iter.hasNext() && !closed) {
+                        try {
+                            final T element = iter.next();
 
-                        if (buffer.size() > 0) {
+                            // An upstream callback may close this sequence while the element is read: the mapper is not
+                            // called then.
+                            if (closed) {
+                                break;
+                            }
+
+                            // Complete the mapper before exposing any of its output, as Stream.mapMulti does.
+                            mapper.accept(element, consumer);
+                        } catch (final Throwable e) { // NOSONAR: precise rethrow
+                            resetBuffer(); // a failed mapper must not expose its partially emitted elements on retry
+                            throw e;
+                        }
+
+                        if (!buffer.isEmpty()) {
+                            break;
+                        }
+
+                        if (closeRequested) {
+                            closed = true; // as closeResource(): makes the close visible to the plain reads of this thread
                             break;
                         }
                     }
+                }
+
+                if (closed) {
+                    clearBuffer();
+                    return false;
                 }
 
                 return cursor < buffer.size();
@@ -6056,13 +8421,68 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
              */
             @Override
             public R next() throws E, NoSuchElementException {
-                if (cursor >= buffer.size() && !hasNext()) {
+                if ((closed || cursor >= buffer.size()) && !hasNext()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return buffer.set(cursor++, null);
+                final R result;
+
+                try {
+                    result = buffer.set(cursor++, null);
+                } catch (final IndexOutOfBoundsException e) {
+                    // As Stream.mapMulti: closeResource() on another thread cleared the buffer between the check above
+                    // and this read. Report the end instead of the list's IndexOutOfBoundsException.
+                    if (closeRequested) {
+                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                    }
+
+                    throw e;
+                }
+
+                // A null read from a slot that such a concurrent clear() emptied is not an element (a null the mapper
+                // emitted is, unless the sequence has been closed meanwhile): the volatile flag is read for nulls only.
+                if (result == null && closeRequested) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                return result;
             }
-        }, closeHandlersForNewSeq());
+
+            private void resetBuffer() {
+                // Reuse ordinary fan-out buffers without retaining an exceptionally large expansion for the whole pipeline.
+                if (!buffer.isEmpty()) {
+                    final boolean large = buffer.size() > MAX_RETAINED_EXPANSION_SIZE;
+                    buffer.clear();
+
+                    if (large) {
+                        buffer.trimToSize();
+                    }
+                }
+
+                cursor = 0;
+            }
+
+            private void clearBuffer() {
+                buffer.clear();
+                buffer.trimToSize();
+                cursor = 0;
+            }
+
+            @Override
+            protected void closeResourceInternal() {
+                closeRequested = true;
+                closed = true;
+                // As Stream.mapMulti: the undelivered elements are released at once, but only with clear() (no trimToSize()
+                // and no cursor reset here): the close may come from the consumer of a buffered() pipeline while the
+                // producer thread is still inside the mapper. clear() only nulls slots and resets the size, which a
+                // concurrent add tolerates; the traversing thread trims the list and resets its cursor in hasNext() once
+                // it sees the flag.
+                buffer.clear();
+            }
+        };
+
+        // Child first, as Stream.mapMulti: the buffer is released before the upstream close handlers run.
+        return create(mappedIter, closeHandlersForNewSeq(mappedIter));
     }
 
     /**
@@ -6115,10 +8535,15 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * seq.slidingMap(2, (a, b) -> a + "," + b);   // Results: ["1,2", "3,4", "5,null"]
      * }</pre>
      *
+     * <p>This is {@link #slidingMap(int, boolean, Throwables.BiFunction) slidingMap(increment, false, mapper)}: after the
+     * first pair, a partial pair is emitted only if it introduces an element that the preceding pair did not contain.
+     * So with increment=1, [a, b, c] gives [f(a,b), f(b,c)], without a trailing f(c,null).</p>
+     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; buffers at most one source element.
      *
      * <p>During manual iteration, if {@code hasNext()} or {@code next()} encounters a
-     * source failure while skipping the gap between windows, the next such call resumes the unfinished gap.</p>
+     * source failure while skipping the gap between windows, the next such call resumes the unfinished gap. Closing
+     * the sequence stops that traversal: it then reports no further window and releases the buffered elements.</p>
      *
      * @param <R> the element type of the new sequence
      * @param increment the distance between the first elements of each pair (must be positive)
@@ -6156,7 +8581,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; buffers at most one source element.
      *
      * <p>During manual iteration, if {@code hasNext()} or {@code next()} encounters a
-     * source failure while skipping the gap between windows, the next such call resumes the unfinished gap.</p>
+     * source failure while skipping the gap between windows, the next such call resumes the unfinished gap. Closing
+     * the sequence stops that traversal: it then reports no further window and releases the buffered elements.</p>
      *
      * @param <R> the element type of the new sequence
      * @param increment the distance between the first elements of each pair (must be positive)
@@ -6181,29 +8607,158 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         final int windowSize = 2;
 
-        return create(new Throwables.Iterator<>() {
+        final SelfClosingIterator<R, E> iter = new SelfClosingIterator<>() {
             @SuppressWarnings("unchecked")
             private final T none = (T) NONE;
             private T prev = none;
-            private R ret = null;
+            // bufA holds the first element of a window already pulled from the source (non-ignoreNotPaired mode) when the
+            // read of the second one failed, for the retry (round 10, P10: stored only then); exhausted records that the
+            // source has reported its end. Previously next() read the window inline in the mapper.apply(...) arguments, so
+            // a source failure on the second element dropped the first one (the retry produced a shifted window), and
+            // hasNext() probed the source again after EOF.
+            private T bufA = none;
             private int remainingGap = 0;
+            private boolean exhausted = false;
+            // deep review 2026-11-30 (round 3, after close): set by closeResource(), as in sliding(..) and split(int, ..).
+            // An iterator obtained before close() reports no further window instead of reading the closed source on,
+            // also when a window is pending (the element a failed next() kept for its retry). closeResourceInternal()
+            // only sets the flags: the kept elements are released by hasNext(), on the pulling thread, because a next()
+            // that is reading a window when the sequence is closed still completes that window with them.
+            // Two flags: hasNext() runs once per source element for increment 1, and reading the volatile flag there
+            // cost 10-15% of such a traversal (measured 2026-11-30). So hasNext() reads the plain mirror (3-4%), which
+            // sees every close made on the pulling thread (by a callback of the source or of an upstream stage) and a
+            // close() from another thread on a best-effort basis, as concat(..). The gap skip has no check per skipped
+            // element (a plain one cost 8-20% of a gap-heavy traversal, the volatile one 3x): a gap that is being
+            // skipped when the sequence is closed is finished, except that a long gap, which can run long inside one
+            // call, reads the volatile flag once per GAP_CLOSED_CHECK_INTERVAL elements, as Stream.slidingMap does.
+            // (Tried instead of the flag reads: asking the source through a field that close replaces with an empty
+            // iterator. Free for increment 1, but slidingMap(4, ..) became 2.2 times slower, so it is not used.)
+            private volatile boolean closed = false;
+            private boolean closedMirror = false;
+            // deep review 2026-11-30 (round 10, P10): as the slow flag of Stream.slidingMap (round 3 follow-up). True at
+            // least while the sequence is closed, a failed next() has kept an element for its retry (bufA), the source
+            // has reported its end (exhausted) or remainingGap > 0, i.e. whenever hasNext() has more to do than to ask
+            // the source. Set where those are set, cleared by hasNext() only. The common path of hasNext() so tests one
+            // plain field before it asks the source and the same one after; it tested closedMirror, bufA, exhausted and
+            // remainingGap before and closedMirror after, which cost slidingMap(1, ..) about 3-4% since round 3. For the
+            // same reason bufA is now stored only when a read of the window fails (as in Stream), not for every window.
+            private boolean slow = false;
 
             @Override
             public boolean hasNext() throws E {
-                if (remainingGap > 0) {
-                    while (remainingGap > 0 && elements.hasNext()) {
+                if (slow) {
+                    // The sequence has been closed, a failed next() has kept an element for its retry, the source has
+                    // ended, or the gap after the last window has not been skipped yet.
+                    if (closedMirror) {
+                        return endAfterClose();
+                    }
+
+                    if (bufA != none) {
+                        return true;
+                    }
+
+                    if (exhausted) {
+                        return false;
+                    }
+
+                    // The gap skip and the read of a window's first element are kept out of this method, so that it
+                    // stays small for increment 1, where neither runs (measured: with both inline and the closed checks
+                    // added, slidingMap(1, true, ..) was 7% slower than before; this way it is not).
+                    if (remainingGap > 0 && !skipGap()) {
+                        return false;
+                    }
+
+                    // Nothing is pending any more. closedMirror is read after the write, so that a close() from another
+                    // thread between the test above and this write is not lost.
+                    slow = false;
+
+                    if (closedMirror) {
+                        slow = true;
+                        return endAfterClose();
+                    }
+                }
+
+                if (ignoreNotPaired && prev == none && !readFirstOfWindow()) {
+                    return false;
+                }
+
+                // Re-checked after elements.hasNext(): the source or an upstream callback may close this sequence there,
+                // and on this path nothing but a close can have set slow.
+                if (elements.hasNext()) {
+                    return !slow || !closedMirror || endAfterClose();
+                }
+
+                exhausted = true;
+                prev = none;
+                slow = true;
+                return false;
+            }
+
+            // Skips the gap between two windows. Returns false if the source ended or the sequence was closed
+            // meanwhile. A source failure leaves the unfinished rest of the gap for the next call.
+            private boolean skipGap() throws E {
+                // A long gap in chunks, reading the volatile flag once per chunk.
+                while (remainingGap > GAP_CLOSED_CHECK_INTERVAL) {
+                    final int stop = remainingGap - GAP_CLOSED_CHECK_INTERVAL;
+
+                    while (remainingGap > stop) {
+                        if (!elements.hasNext()) {
+                            remainingGap = 0;
+                            prev = none;
+                            exhausted = true;
+                            return false;
+                        }
+
                         elements.next();
                         remainingGap--;
                     }
 
-                    remainingGap = 0;
+                    if (closed) {
+                        return endAfterClose();
+                    }
                 }
 
-                if (ignoreNotPaired && prev == none && elements.hasNext()) {
-                    prev = elements.next();
+                while (remainingGap > 0) {
+                    if (!elements.hasNext()) {
+                        remainingGap = 0;
+                        prev = none;
+                        exhausted = true;
+                        return false;
+                    }
+
+                    elements.next();
+                    remainingGap--;
                 }
 
-                return elements.hasNext(); // || (!ignoreNotPaired && prev != none);
+                // Closed while the gap was skipped: the source is not asked again.
+                return !closedMirror || endAfterClose();
+            }
+
+            // ignoreNotPaired: reads the first element of the next window. Returns false if the source ended or the
+            // sequence was closed meanwhile (the flag is re-checked after every call of the source).
+            private boolean readFirstOfWindow() throws E {
+                if (!elements.hasNext()) {
+                    prev = none;
+                    exhausted = true;
+                    slow = true;
+                    return false;
+                }
+
+                if (closedMirror) {
+                    return endAfterClose();
+                }
+
+                prev = elements.next();
+
+                return !closedMirror || endAfterClose();
+            }
+
+            // Releases the elements kept for the next window and reports the end of the iteration.
+            private boolean endAfterClose() {
+                prev = none;
+                bufA = none;
+                remainingGap = 0;
+                return false;
             }
 
             /**
@@ -6217,23 +8772,66 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                remainingGap = Math.max(0, increment - windowSize);
+                final T a;
+                final T b;
 
                 if (ignoreNotPaired) {
-                    if (increment == 1) {
-                        return mapper.apply(prev, ((prev = (elements.hasNext() ? elements.next() : none)) == none) ? null : prev);
-                    } else {
-                        ret = mapper.apply(prev, elements.next());
-                        prev = none;
-                        return ret;
-                    }
-                } else if (increment == 1) {
-                    return mapper.apply(prev == none ? elements.next() : prev, ((prev = (elements.hasNext() ? elements.next() : none)) == none) ? null : prev);
+                    a = prev;
+                    final T second = elements.next();
+                    b = second;
+                    prev = increment == 1 ? second : none;
                 } else {
-                    return mapper.apply(elements.next(), elements.hasNext() ? elements.next() : null);
+                    // round 10, P10: the first element of the window is kept in bufA only when the read of the second one
+                    // fails (it used to be stored there for every window); a retry takes it from there.
+                    final boolean retry = bufA != none;
+                    final T first = retry ? bufA : (increment == 1 && prev != none) ? prev : elements.next();
+                    final T secondElem;
+
+                    try {
+                        if (elements.hasNext()) {
+                            secondElem = elements.next();
+                        } else {
+                            exhausted = true;
+                            slow = true;
+                            secondElem = none;
+                        }
+                    } catch (final Throwable e) { // NOSONAR: precise rethrow
+                        bufA = first;
+                        slow = true;
+                        throw e;
+                    }
+
+                    if (retry) {
+                        bufA = none;
+                    }
+
+                    a = first;
+                    b = secondElem == none ? null : secondElem;
+
+                    if (increment == 1 && !exhausted) {
+                        prev = secondElem;
+                    } else {
+                        prev = none;
+                    }
                 }
+
+                if (increment > windowSize) {
+                    remainingGap = increment - windowSize;
+                    slow = true;
+                }
+
+                return mapper.apply(a, b);
             }
-        }, closeHandlersForNewSeq());
+
+            @Override
+            protected void closeResourceInternal() {
+                closedMirror = true;
+                slow = true;
+                closed = true;
+            }
+        };
+
+        return create(iter, closeHandlersForNewSeq(iter));
     }
 
     /**
@@ -6286,10 +8884,15 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * seq.slidingMap(3, (a, b, c) -> String.format("%s+%s+%s", a, b, c));   // Results: ["1+2+3", "4+5+6", "7+8+null"]
      * }</pre>
      *
+     * <p>This is {@link #slidingMap(int, boolean, Throwables.TriFunction) slidingMap(increment, false, mapper)}: after
+     * the first triple, a partial triple is emitted only if it introduces an element that the preceding triple did not
+     * contain. So with increment=2, [a, b, c, d, e] gives [f(a,b,c), f(c,d,e)], without a trailing f(e,null,null).</p>
+     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; buffers at most two source elements.
      *
      * <p>During manual iteration, if {@code hasNext()} or {@code next()} encounters a
-     * source failure while skipping the gap between windows, the next such call resumes the unfinished gap.</p>
+     * source failure while skipping the gap between windows, the next such call resumes the unfinished gap. Closing
+     * the sequence stops that traversal: it then reports no further window and releases the buffered elements.</p>
      *
      * @param <R> the element type of the new sequence
      * @param increment the distance between the first elements of each triple (must be positive)
@@ -6329,7 +8932,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; buffers at most two source elements.
      *
      * <p>During manual iteration, if {@code hasNext()} or {@code next()} encounters a
-     * source failure while skipping the gap between windows, the next such call resumes the unfinished gap.</p>
+     * source failure while skipping the gap between windows, the next such call resumes the unfinished gap. Closing
+     * the sequence stops that traversal: it then reports no further window and releases the buffered elements.</p>
      *
      * @param <R> the element type of the new sequence
      * @param increment the distance between the first elements of each triple (must be positive)
@@ -6354,36 +8958,155 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         final int windowSize = 3;
 
-        return create(new Throwables.Iterator<>() {
+        final SelfClosingIterator<R, E> iter = new SelfClosingIterator<>() {
             @SuppressWarnings("unchecked")
             private final T none = (T) NONE;
             private T prev = none;
             private T prevPrev = none;
-            private R ret = null;
+            // bufA/bufB hold the first/second element of a window already pulled from the source (non-ignoreNotPaired
+            // mode) until the whole window has been read; exhausted records that the source has reported its end.
+            // Previously next() read the window inline in the mapper.apply(...) arguments, so a source failure part-way
+            // dropped the elements already read (the retry produced a shifted window), and hasNext() probed the source again after EOF.
+            private T bufA = none;
+            private T bufB = none;
             private int remainingGap = 0;
+            private boolean exhausted = false;
+            // deep review 2026-11-30 (round 3, after close): set by closeResource(); see slidingMap(int, boolean,
+            // BiFunction), also for the two flags (the plain mirror for the per-window checks, the volatile flag for a
+            // long gap skip). The kept elements are released by hasNext(), on the pulling thread.
+            // deep review 2026-11-30 (round 10, P10): the single slow flag of the pair form is not used here. Five shapes
+            // of it were measured; each made slidingMap(6, false, TriFunction) 5-18% slower than this code (the pair form
+            // gained up to 35%).
+            private volatile boolean closed = false;
+            private boolean closedMirror = false;
 
             @Override
             public boolean hasNext() throws E {
-                if (remainingGap > 0) {
-                    while (remainingGap > 0 && elements.hasNext()) {
+                if (closedMirror) {
+                    return endAfterClose();
+                }
+
+                if (bufA != none) {
+                    return true;
+                }
+
+                if (exhausted) {
+                    return false;
+                }
+
+                // As in slidingMap(int, boolean, BiFunction): the gap skip and the read of a window's first elements are
+                // kept out of this method.
+                if (remainingGap > 0 && !skipGap()) {
+                    return false;
+                }
+
+                if (ignoreNotPaired && (prevPrev == none || prev == none) && !readFirstOfWindow()) {
+                    return false;
+                }
+
+                // Re-checked after elements.hasNext(): the source or an upstream callback may close this sequence there.
+                if (elements.hasNext()) {
+                    return !closedMirror || endAfterClose();
+                }
+
+                prev = none;
+                prevPrev = none;
+                exhausted = true;
+                return false;
+            }
+
+            // See slidingMap(int, boolean, BiFunction): a long gap is skipped in chunks, reading the volatile flag once
+            // per chunk. Returns false if the source ended or the sequence was closed meanwhile.
+            private boolean skipGap() throws E {
+                while (remainingGap > GAP_CLOSED_CHECK_INTERVAL) {
+                    final int stop = remainingGap - GAP_CLOSED_CHECK_INTERVAL;
+
+                    while (remainingGap > stop) {
+                        if (!elements.hasNext()) {
+                            remainingGap = 0;
+                            prev = none;
+                            prevPrev = none;
+                            exhausted = true;
+                            return false;
+                        }
+
                         elements.next();
                         remainingGap--;
                     }
 
-                    remainingGap = 0;
-                }
-
-                if (ignoreNotPaired) {
-                    if (prevPrev == none && elements.hasNext()) {
-                        prevPrev = elements.next();
-                    }
-
-                    if (prev == none && elements.hasNext()) {
-                        prev = elements.next();
+                    if (closed) {
+                        return endAfterClose();
                     }
                 }
 
-                return elements.hasNext(); // || (!ignoreNotPaired && (prev != none));
+                while (remainingGap > 0) {
+                    if (!elements.hasNext()) {
+                        remainingGap = 0;
+                        prev = none;
+                        prevPrev = none;
+                        exhausted = true;
+                        return false;
+                    }
+
+                    elements.next();
+                    remainingGap--;
+                }
+
+                // Closed while the gap was skipped: the source is not asked again.
+                return !closedMirror || endAfterClose();
+            }
+
+            // ignoreNotPaired: reads the first two elements of the next window as far as they are missing. Returns false
+            // if the source ended or the sequence was closed meanwhile (the flag is re-checked after every call of
+            // the source).
+            private boolean readFirstOfWindow() throws E {
+                if (prevPrev == none) {
+                    if (!elements.hasNext()) {
+                        prev = none;
+                        exhausted = true;
+                        return false;
+                    }
+
+                    if (closedMirror) {
+                        return endAfterClose();
+                    }
+
+                    prevPrev = elements.next();
+
+                    if (closedMirror) {
+                        return endAfterClose();
+                    }
+                }
+
+                if (prev == none) {
+                    if (!elements.hasNext()) {
+                        prevPrev = none;
+                        exhausted = true;
+                        return false;
+                    }
+
+                    if (closedMirror) {
+                        return endAfterClose();
+                    }
+
+                    prev = elements.next();
+
+                    if (closedMirror) {
+                        return endAfterClose();
+                    }
+                }
+
+                return true;
+            }
+
+            // Releases the elements kept for the next window and reports the end of the iteration.
+            private boolean endAfterClose() {
+                prev = none;
+                prevPrev = none;
+                bufA = none;
+                bufB = none;
+                remainingGap = 0;
+                return false;
             }
 
             /**
@@ -6397,36 +9120,96 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                remainingGap = Math.max(0, increment - windowSize);
+                final T a;
+                final T b;
+                final T c;
 
                 if (ignoreNotPaired) {
+                    final T third = elements.next();
+                    a = prevPrev;
+                    b = prev;
+                    c = third;
+
                     if (increment == 1) {
-                        return mapper.apply(prevPrev, (prevPrev = prev), prev = elements.next());
+                        prevPrev = prev;
+                        prev = third;
                     } else if (increment == 2) {
-                        ret = mapper.apply(prevPrev, prev, prevPrev = elements.next());
+                        prevPrev = third;
                         prev = none;
-                        return ret;
                     } else {
-                        ret = mapper.apply(prevPrev, prev, elements.next());
                         prevPrev = none;
                         prev = none;
-                        return ret;
                     }
-                } else if (increment == 1) {
-                    return mapper.apply(prevPrev == none ? elements.next() : prevPrev,
-                            (prevPrev = (prev == none ? (elements.hasNext() ? elements.next() : none) : prev)) == none ? null : prevPrev,
-                            ((prev = (elements.hasNext() ? elements.next() : none)) == none) ? null : prev);
-                } else if (increment == 2) {
-                    return mapper.apply(prev == none ? elements.next() : prev, elements.hasNext() ? elements.next() : null,
-                            ((prev = (elements.hasNext() ? elements.next() : none)) == none) ? null : prev);
                 } else {
-                    ret = mapper.apply(elements.next(), elements.hasNext() ? elements.next() : null, elements.hasNext() ? elements.next() : null);
-                    prevPrev = none;
-                    prev = none;
-                    return ret;
+                    if (bufA == none) {
+                        if (increment == 1 && prevPrev != none) {
+                            bufA = prevPrev;
+                            if (prev != none) {
+                                bufB = prev;
+                            }
+                        } else if (increment == 2 && prev != none) {
+                            bufA = prev;
+                        } else {
+                            bufA = elements.next();
+                        }
+                    }
+
+                    if (bufB == none) {
+                        if (elements.hasNext()) {
+                            bufB = elements.next();
+                        } else {
+                            exhausted = true;
+                        }
+                    }
+
+                    final T thirdElem;
+
+                    if (bufB != none && !exhausted) {
+                        if (elements.hasNext()) {
+                            thirdElem = elements.next();
+                        } else {
+                            exhausted = true;
+                            thirdElem = none;
+                        }
+                    } else {
+                        thirdElem = none;
+                    }
+
+                    a = bufA;
+                    final T rawB = bufB;
+                    bufA = none;
+                    bufB = none;
+                    b = rawB == none ? null : rawB;
+                    c = thirdElem == none ? null : thirdElem;
+
+                    if (exhausted) {
+                        prevPrev = none;
+                        prev = none;
+                    } else if (increment == 1) {
+                        prevPrev = rawB;
+                        prev = thirdElem;
+                    } else if (increment == 2) {
+                        prevPrev = none;
+                        prev = thirdElem;
+                    } else {
+                        prevPrev = none;
+                        prev = none;
+                    }
                 }
+
+                remainingGap = Math.max(0, increment - windowSize);
+
+                return mapper.apply(a, b, c);
             }
-        }, closeHandlersForNewSeq());
+
+            @Override
+            protected void closeResourceInternal() {
+                closedMirror = true;
+                closed = true;
+            }
+        };
+
+        return create(iter, closeHandlersForNewSeq(iter));
     }
 
     /**
@@ -6447,6 +9230,12 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * seq.groupBy(String::length)
      *    .forEach(entry -> System.out.println("Length " + entry.getKey() + ": " + entry.getValue()));
      * }</pre>
+     *
+     * <p>The result is built on the first traversal call of the returned sequence. Building it does not run this
+     * sequence's close handlers: they run when the returned sequence is closed - which any terminal operation on it
+     * does - so close a manually traversed result to release the source. (An upstream stage that closes its own source
+     * once exhausted, such as {@link #buffered()}, still does so while the result is built.) If building the result
+     * fails, every later traversal call rethrows that failure.</p>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation that {@link TerminalOpTriggered materializes the upstream before emitting results, possibly on first traversal}; buffers all elements in memory.
      *
@@ -6486,6 +9275,12 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * {@code TreeMap::new} leaves this overload and {@link #groupBy(Throwables.Function, Throwables.Function)}
      * equally applicable.</p>
      *
+     * <p>The result is built on the first traversal call of the returned sequence. Building it does not run this
+     * sequence's close handlers: they run when the returned sequence is closed - which any terminal operation on it
+     * does - so close a manually traversed result to release the source. (An upstream stage that closes its own source
+     * once exhausted, such as {@link #buffered()}, still does so while the result is built.) If building the result
+     * fails, every later traversal call rethrows that failure.</p>
+     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation that {@link TerminalOpTriggered materializes the upstream before emitting results, possibly on first traversal}; buffers all elements in memory.
      *
      * @param <K> the type of the keys
@@ -6522,6 +9317,12 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * seq.groupBy(Person::getAge, Person::getName)
      *    .forEach(entry -> System.out.println("Age " + entry.getKey() + ": " + entry.getValue()));
      * }</pre>
+     *
+     * <p>The result is built on the first traversal call of the returned sequence. Building it does not run this
+     * sequence's close handlers: they run when the returned sequence is closed - which any terminal operation on it
+     * does - so close a manually traversed result to release the source. (An upstream stage that closes its own source
+     * once exhausted, such as {@link #buffered()}, still does so while the result is built.) If building the result
+     * fails, every later traversal call rethrows that failure.</p>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation that {@link TerminalOpTriggered materializes the upstream before emitting results, possibly on first traversal}; retains the mapped keys and values in memory.
      *
@@ -6561,6 +9362,12 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *                                         " salaries: " + entry.getValue()));
      * }</pre>
      *
+     * <p>The result is built on the first traversal call of the returned sequence. Building it does not run this
+     * sequence's close handlers: they run when the returned sequence is closed - which any terminal operation on it
+     * does - so close a manually traversed result to release the source. (An upstream stage that closes its own source
+     * once exhausted, such as {@link #buffered()}, still does so while the result is built.) If building the result
+     * fails, every later traversal call rethrows that failure.</p>
+     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation that {@link TerminalOpTriggered materializes the upstream before emitting results, possibly on first traversal}; retains the mapped keys and values in memory.
      *
      * @param <K> the type of the keys
@@ -6586,27 +9393,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         checkArgNotNull(valueMapper, cs.valueMapper);
         checkArgNotNull(mapFactory, cs.mapFactory);
 
-        return create(new Throwables.Iterator<>() {
-            private Iterator<Map.Entry<K, List<V>>> iter = null;
-
-            @Override
-            public boolean hasNext() throws E {
-                init();
-                return iter.hasNext();
-            }
-
-            @Override
-            public Map.Entry<K, List<V>> next() throws E {
-                init();
-                return iter.next();
-            }
-
-            private void init() throws E {
-                if (iter == null) {
-                    iter = Seq.this.groupTo(keyMapper, valueMapper, mapFactory).entrySet().iterator();
-                }
-            }
-        }, closeHandlersForNewSeq());
+        // As Stream.groupBy/partitionBy: materialized on first traversal over a view without this sequence's close
+        // handlers, which run when the returned sequence is closed (see deferredEntrySeq).
+        return deferredEntrySeq(s -> s.groupTo(keyMapper, valueMapper, mapFactory).entrySet().iterator());
 
     }
 
@@ -6625,6 +9414,17 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *    .forEach(entry -> System.out.println("Remainder " + entry.getKey() +
      *                                         " sum: " + entry.getValue()));
      * }</pre>
+     *
+     * <p>This overload follows the {@link #toMap(Throwables.Function, Throwables.Function, Throwables.BinaryOperator) toMap}
+     * rules: a {@code null} key is accepted (if the map allows it) and forms its own group; {@code mergeFunction} is
+     * called whenever the key is already present, even if its current value is {@code null}; and a {@code null} merge
+     * result removes the key, so a later element with that key starts a new group.</p>
+     *
+     * <p>The result is built on the first traversal call of the returned sequence. Building it does not run this
+     * sequence's close handlers: they run when the returned sequence is closed - which any terminal operation on it
+     * does - so close a manually traversed result to release the source. (An upstream stage that closes its own source
+     * once exhausted, such as {@link #buffered()}, still does so while the result is built.) If building the result
+     * fails, every later traversal call rethrows that failure.</p>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation that {@link TerminalOpTriggered traverses the upstream before emitting results, possibly on first traversal}; retains one merged value per key; memory usage depends on those values.
      *
@@ -6674,6 +9474,17 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * {@code java.util.function.BinaryOperator} such as {@code BinaryOperator.maxBy(...)} is a
      * disjoint type and will not compile here.</p>
      *
+     * <p>This overload follows the {@link #toMap(Throwables.Function, Throwables.Function, Throwables.BinaryOperator) toMap}
+     * rules: a {@code null} key is accepted (if the map allows it) and forms its own group; {@code mergeFunction} is
+     * called whenever the key is already present, even if its current value is {@code null}; and a {@code null} merge
+     * result removes the key, so a later element with that key starts a new group.</p>
+     *
+     * <p>The result is built on the first traversal call of the returned sequence. Building it does not run this
+     * sequence's close handlers: they run when the returned sequence is closed - which any terminal operation on it
+     * does - so close a manually traversed result to release the source. (An upstream stage that closes its own source
+     * once exhausted, such as {@link #buffered()}, still does so while the result is built.) If building the result
+     * fails, every later traversal call rethrows that failure.</p>
+     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation that {@link TerminalOpTriggered traverses the upstream before emitting results, possibly on first traversal}; retains one merged value per key; memory usage depends on those values.
      *
      * @param <K> the type of the keys
@@ -6704,27 +9515,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         checkArgNotNull(mergeFunction, cs.mergeFunction);
         checkArgNotNull(mapFactory, cs.mapFactory);
 
-        return create(new Throwables.Iterator<>() {
-            private Iterator<Map.Entry<K, V>> iter = null;
-
-            @Override
-            public boolean hasNext() throws E {
-                init();
-                return iter.hasNext();
-            }
-
-            @Override
-            public Map.Entry<K, V> next() throws E {
-                init();
-                return iter.next();
-            }
-
-            private void init() throws E {
-                if (iter == null) {
-                    iter = Seq.this.toMap(keyMapper, valueMapper, mergeFunction, mapFactory).entrySet().iterator();
-                }
-            }
-        }, closeHandlersForNewSeq());
+        // As Stream.groupBy/partitionBy: materialized on first traversal over a view without this sequence's close
+        // handlers, which run when the returned sequence is closed (see deferredEntrySeq).
+        return deferredEntrySeq(s -> s.toMap(keyMapper, valueMapper, mergeFunction, mapFactory).entrySet().iterator());
     }
 
     /**
@@ -6748,6 +9541,12 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *    .forEach(entry -> System.out.println("Dept " + entry.getKey() +
      *                                         " avg salary: " + entry.getValue()));
      * }</pre>
+     *
+     * <p>The result is built on the first traversal call of the returned sequence. Building it does not run this
+     * sequence's close handlers: they run when the returned sequence is closed - which any terminal operation on it
+     * does - so close a manually traversed result to release the source. (An upstream stage that closes its own source
+     * once exhausted, such as {@link #buffered()}, still does so while the result is built.) If building the result
+     * fails, every later traversal call rethrows that failure.</p>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation that {@link TerminalOpTriggered traverses the upstream before emitting results, possibly on first traversal}; retains downstream accumulator state per group; memory usage depends on the collector.
      *
@@ -6787,6 +9586,12 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *    .forEach(entry -> System.out.println("Length " + entry.getKey() +
      *                                         ": " + entry.getValue()));
      * }</pre>
+     *
+     * <p>The result is built on the first traversal call of the returned sequence. Building it does not run this
+     * sequence's close handlers: they run when the returned sequence is closed - which any terminal operation on it
+     * does - so close a manually traversed result to release the source. (An upstream stage that closes its own source
+     * once exhausted, such as {@link #buffered()}, still does so while the result is built.) If building the result
+     * fails, every later traversal call rethrows that failure.</p>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation that {@link TerminalOpTriggered traverses the upstream before emitting results, possibly on first traversal}; retains downstream accumulator state per group; memory usage depends on the collector.
      *
@@ -6832,6 +9637,12 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *    .forEach(entry -> System.out.println("Age group " + entry.getKey() +
      *                                         ": " + entry.getValue()));
      * }</pre>
+     *
+     * <p>The result is built on the first traversal call of the returned sequence. Building it does not run this
+     * sequence's close handlers: they run when the returned sequence is closed - which any terminal operation on it
+     * does - so close a manually traversed result to release the source. (An upstream stage that closes its own source
+     * once exhausted, such as {@link #buffered()}, still does so while the result is built.) If building the result
+     * fails, every later traversal call rethrows that failure.</p>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation that {@link TerminalOpTriggered traverses the upstream before emitting results, possibly on first traversal}; retains downstream accumulator state per group; memory usage depends on the collector.
      *
@@ -6879,6 +9690,12 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *                                         " total: " + entry.getValue()));
      * }</pre>
      *
+     * <p>The result is built on the first traversal call of the returned sequence. Building it does not run this
+     * sequence's close handlers: they run when the returned sequence is closed - which any terminal operation on it
+     * does - so close a manually traversed result to release the source. (An upstream stage that closes its own source
+     * once exhausted, such as {@link #buffered()}, still does so while the result is built.) If building the result
+     * fails, every later traversal call rethrows that failure.</p>
+     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation that {@link TerminalOpTriggered traverses the upstream before emitting results, possibly on first traversal}; retains downstream accumulator state per group; memory usage depends on the collector.
      *
      * @param <K> the type of the keys
@@ -6906,27 +9723,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         checkArgNotNull(downstream, cs.downstream);
         checkArgNotNull(mapFactory, cs.mapFactory);
 
-        return create(new Throwables.Iterator<>() {
-            private Iterator<Map.Entry<K, D>> iter = null;
-
-            @Override
-            public boolean hasNext() throws E {
-                init();
-                return iter.hasNext();
-            }
-
-            @Override
-            public Map.Entry<K, D> next() throws E {
-                init();
-                return iter.next();
-            }
-
-            private void init() throws E {
-                if (iter == null) {
-                    iter = Seq.this.groupTo(keyMapper, valueMapper, downstream, mapFactory).entrySet().iterator();
-                }
-            }
-        }, closeHandlersForNewSeq());
+        // As Stream.groupBy/partitionBy: materialized on first traversal over a view without this sequence's close
+        // handlers, which run when the returned sequence is closed (see deferredEntrySeq).
+        return deferredEntrySeq(s -> s.groupTo(keyMapper, valueMapper, downstream, mapFactory).entrySet().iterator());
     }
 
     /**
@@ -6947,6 +9746,12 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *    .forEach(entry -> System.out.println(
      *        (entry.getKey() ? "Even" : "Odd") + ": " + entry.getValue()));
      * }</pre>
+     *
+     * <p>The result is built on the first traversal call of the returned sequence. Building it does not run this
+     * sequence's close handlers: they run when the returned sequence is closed - which any terminal operation on it
+     * does - so close a manually traversed result to release the source. (An upstream stage that closes its own source
+     * once exhausted, such as {@link #buffered()}, still does so while the result is built.) If building the result
+     * fails, every later traversal call rethrows that failure.</p>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation that {@link TerminalOpTriggered materializes the upstream before emitting results, possibly on first traversal}; buffers all elements in memory.
      *
@@ -6993,6 +9798,12 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *        (entry.getKey() ? "Empty" : "Non-empty") + ": " + entry.getValue()));
      * }</pre>
      *
+     * <p>The result is built on the first traversal call of the returned sequence. Building it does not run this
+     * sequence's close handlers: they run when the returned sequence is closed - which any terminal operation on it
+     * does - so close a manually traversed result to release the source. (An upstream stage that closes its own source
+     * once exhausted, such as {@link #buffered()}, still does so while the result is built.) If building the result
+     * fails, every later traversal call rethrows that failure.</p>
+     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation that {@link TerminalOpTriggered traverses the upstream before emitting results, possibly on first traversal}; retains downstream accumulator state per group; memory usage depends on the collector.
      *
      * @param <D> the type of the downstream result
@@ -7013,27 +9824,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         checkArgNotNull(predicate, cs.predicate);
         checkArgNotNull(downstream, cs.downstream);
 
-        return create(new Throwables.Iterator<>() {
-            private Iterator<Entry<Boolean, D>> iter = null;
-
-            @Override
-            public boolean hasNext() throws E {
-                init();
-                return iter.hasNext();
-            }
-
-            @Override
-            public Entry<Boolean, D> next() throws E {
-                init();
-                return iter.next();
-            }
-
-            private void init() throws E {
-                if (iter == null) {
-                    iter = Seq.this.partitionTo(predicate, downstream).entrySet().iterator();
-                }
-            }
-        }, closeHandlersForNewSeq());
+        // As Stream.groupBy/partitionBy: materialized on first traversal over a view without this sequence's close
+        // handlers, which run when the returned sequence is closed (see deferredEntrySeq).
+        return deferredEntrySeq(s -> s.partitionTo(predicate, downstream).entrySet().iterator());
     }
 
     /**
@@ -7055,6 +9848,16 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *    .forEach(entry -> System.out.println("Department " + entry.getKey() +
      *                                         " has " + entry.getValue() + " employees"));
      * }</pre>
+     *
+     * <p>Each count is an {@code int}, as {@link Collectors#countingToInt()} computes it, so it wraps around for a group
+     * of more than {@code Integer.MAX_VALUE} elements. A {@code null} key is allowed when the map permits it (as in
+     * {@code Stream.countBy}).</p>
+     *
+     * <p>The result is built on the first traversal call of the returned sequence. Building it does not run this
+     * sequence's close handlers: they run when the returned sequence is closed - which any terminal operation on it
+     * does - so close a manually traversed result to release the source. (An upstream stage that closes its own source
+     * once exhausted, such as {@link #buffered()}, still does so while the result is built.) If building the result
+     * fails, every later traversal call rethrows that failure.</p>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation that {@link TerminalOpTriggered traverses the upstream before emitting results, possibly on first traversal}; retains one count per distinct key or element.
      *
@@ -7089,6 +9892,16 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *    .forEach(entry -> System.out.println("'" + entry.getKey() +
      *                                         "' appears " + entry.getValue() + " times"));
      * }</pre>
+     *
+     * <p>Each count is an {@code int}, as {@link Collectors#countingToInt()} computes it, so it wraps around for a group
+     * of more than {@code Integer.MAX_VALUE} elements. A {@code null} key is allowed when the map permits it (as in
+     * {@code Stream.countBy}).</p>
+     *
+     * <p>The result is built on the first traversal call of the returned sequence. Building it does not run this
+     * sequence's close handlers: they run when the returned sequence is closed - which any terminal operation on it
+     * does - so close a manually traversed result to release the source. (An upstream stage that closes its own source
+     * once exhausted, such as {@link #buffered()}, still does so while the result is built.) If building the result
+     * fails, every later traversal call rethrows that failure.</p>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation that {@link TerminalOpTriggered traverses the upstream before emitting results, possibly on first traversal}; retains one count per distinct key or element.
      *
@@ -7135,6 +9948,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * // One occurrence of 'a' (min of 2 in seq and 1 in set)
      * }</pre>
      *
+     * <p>Array elements are compared by identity, not by content as {@link #distinct()} does.</p>
+     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation; the frequency table for the specified collection is built eagerly by this call, the upstream is then consumed lazily and never buffered.
      *
      * @param c the collection to find common elements with this sequence; a {@code null} collection is treated as empty
@@ -7150,9 +9965,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     public Seq<T, E> intersection(final Collection<?> c) throws IllegalStateException {
         assertNotClosed();
 
-        final Multiset<?> multiset = Multiset.create(c);
+        final Multiset<?> multiset = createMultiset(c);
 
-        return filter(multiset::remove);
+        return filter(value -> !multiset.isEmpty() && multiset.remove(value));
     }
 
     /**
@@ -7182,6 +9997,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * // Only products with IDs in the set are included
      * }</pre>
      *
+     * <p>{@code mapper} is applied to every element of this sequence, including the elements that follow the point where
+     * the frequency table has been exhausted, matching {@link #difference(Throwables.Function, Collection)}.</p>
+     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation; the frequency table for the specified collection is built eagerly by this call, the upstream is then consumed lazily and never buffered.
      *
      * @param <U> the type of the elements after mapping
@@ -7203,7 +10021,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        final Multiset<?> multiset = Multiset.create(c);
+        final Multiset<?> multiset = createMultiset(c);
 
         return filter(value -> multiset.remove(mapper.apply(value)));
     }
@@ -7230,6 +10048,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * // No elements remain because list2 has at least as many occurrences of each value as seq2
      * }</pre>
      *
+     * <p>Array elements are compared by identity, not by content as {@link #distinct()} does.</p>
+     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation; the frequency table for the specified collection is built eagerly by this call, the upstream is then consumed lazily and never buffered.
      *
      * @param c the collection to compare against this sequence; a {@code null} collection is treated as empty
@@ -7244,9 +10064,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     public Seq<T, E> difference(final Collection<?> c) throws IllegalStateException {
         assertNotClosed();
 
-        final Multiset<?> multiset = Multiset.create(c);
+        final Multiset<?> multiset = createMultiset(c);
 
-        return filter(value -> !multiset.remove(value));
+        return filter(value -> multiset.isEmpty() || !multiset.remove(value));
     }
 
     /**
@@ -7295,9 +10115,18 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        final Multiset<?> multiset = Multiset.create(c);
+        final Multiset<?> multiset = createMultiset(c);
 
         return filter(value -> !multiset.remove(mapper.apply(value)));
+    }
+
+    private Multiset<?> createMultiset(final Collection<?> c) {
+        try {
+            return Multiset.create(c);
+        } catch (final Throwable e) { // NOSONAR: close this sequence on any setup failure before rethrowing
+            closeAfterFailure(e);
+            throw e;
+        }
     }
 
     /**
@@ -7323,6 +10152,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * // - 4 appears only in list, so it remains
      * }</pre>
      *
+     * <p>Array elements are compared by identity, not by content as {@link #distinct()} does.</p>
+     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation; the frequency table for the specified collection is built eagerly by this call, the upstream is then consumed lazily and never buffered.
      *
      * @param c the collection to find symmetric difference with this sequence; a {@code null} collection is treated as empty
@@ -7339,10 +10170,88 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     public Seq<T, E> symmetricDifference(final Collection<? extends T> c) throws IllegalStateException {
         assertNotClosed();
 
-        final Multiset<?> multiset = Multiset.create(c);
+        final Multiset<T> multiset;
 
-        //noinspection resource
-        return filter(value -> !multiset.remove(value)).append(Seq.<T, E> of(c).filter(multiset::remove));
+        try {
+            multiset = N.isEmpty(c) ? null : new Multiset<>(c);
+        } catch (final Throwable e) { // NOSONAR: close this sequence on any setup failure before rethrowing
+            closeAfterFailure(e);
+            throw e;
+        }
+
+        if (multiset == null || multiset.isEmpty()) {
+            return create(elements, sorted, cmp, closeHandlersForNewSeq());
+        }
+
+        // Inline two-phase iterator avoids .append()/concat, which would close this sequence before emitting elements from c.
+        return create(new Throwables.Iterator<>() {
+            private Iterator<? extends T> rightIter = null;
+            private boolean drainingLeft = true;
+            private T next;
+            private boolean hasNext = false;
+
+            @Override
+            public boolean hasNext() throws E {
+                if (hasNext) {
+                    return true;
+                }
+
+                if (drainingLeft) {
+                    int fruitless = 0;
+
+                    while (elements.hasNext()) {
+                        final T value = elements.next();
+
+                        if (multiset.isEmpty() || !multiset.remove(value)) {
+                            next = value;
+                            hasNext = true;
+                            return true;
+                        }
+
+                        // Nothing to emit yet. Deep review 2026-11-30 (round 19): stop once the sequence is closed - a
+                        // reader thread of a downstream buffered() or parallel stage runs this scan, where nothing else
+                        // stops it.
+                        if ((++fruitless & (FILL_CLOSED_CHECK_INTERVAL - 1)) == 0 && Seq.this.isClosed()) {
+                            return false;
+                        }
+                    }
+
+                    drainingLeft = false;
+
+                    if (!multiset.isEmpty()) {
+                        rightIter = c.iterator();
+                    }
+                }
+
+                if (rightIter != null) {
+                    while (!multiset.isEmpty() && rightIter.hasNext()) {
+                        final T value = rightIter.next();
+
+                        if (multiset.remove(value)) {
+                            next = value;
+                            hasNext = true;
+                            return true;
+                        }
+                    }
+
+                    rightIter = null;
+                }
+
+                return false;
+            }
+
+            @Override
+            public T next() throws E, NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                final T ret = next;
+                next = null;
+                hasNext = false;
+                return ret;
+            }
+        }, closeHandlersForNewSeq());
     }
 
     /**
@@ -7360,14 +10269,21 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; does not buffer elements in memory.
      *
-     * @param a the elements to be prepended to this sequence
-     * @return a new Seq with the specified elements prepended
+     * @param a the elements to be prepended to this sequence; {@code null} or empty prepends nothing
+     * @return a new Seq with the specified elements prepended, or this sequence itself if {@code a} is {@code null} or
+     *         empty
      * @throws IllegalStateException if the sequence is already closed
      */
     @IntermediateOp
     @SafeVarargs
     public final Seq<T, E> prepend(final T... a) throws IllegalStateException {
         assertNotClosed();
+
+        if (N.isEmpty(a)) {
+            // deep review 2026-11-30 (round 12, D2): nothing to prepend - this sequence itself (elements and sort order
+            // unchanged), as Stream.prepend(T...).
+            return this;
+        }
 
         return prepend(Seq.of(a));
     }
@@ -7390,14 +10306,29 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; does not buffer elements in memory.
      *
      * @param c the collection of elements to be prepended to this sequence; {@code null} is treated as empty
-     * @return a new Seq with the specified collection of elements prepended
+     * @return a new Seq with the specified collection of elements prepended, or this sequence itself if {@code c} is
+     *         {@code null} or empty
      * @throws IllegalStateException if the sequence is already closed
      */
     @IntermediateOp
     public Seq<T, E> prepend(final Collection<? extends T> c) throws IllegalStateException {
         assertNotClosed();
 
-        return prepend(Seq.of(c));
+        final Seq<T, E> s;
+
+        try {
+            if (N.isEmpty(c)) {
+                // deep review 2026-11-30 (round 12, D2): nothing to prepend - this sequence itself, as Stream.prepend(Collection).
+                return this;
+            }
+
+            s = Seq.of(c);
+        } catch (final RuntimeException | Error e) {
+            closeAfterFailure(e);
+            throw e;
+        }
+
+        return prepend(s);
     }
 
     /**
@@ -7440,7 +10371,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
     /**
      * Prepends the specified optional element to the beginning of this sequence if it's not empty.
-     * If the Optional is empty, the sequence remains unchanged. If the Optional contains a value,
+     * If the {@link Optional u.Optional} is empty, the sequence remains unchanged. If it contains a value,
      * that value is prepended to the beginning of the sequence.
      *
      * <p>This is an intermediate operation.</p>
@@ -7460,8 +10391,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; does not buffer elements in memory.
      *
      * @param optional the optional element to be prepended to this sequence
-     * @return a new Seq with the specified optional element prepended if present, otherwise a new Seq with the same
-     *         elements as this one
+     * @return a new Seq with the specified optional element prepended if present, or this sequence itself if
+     *         {@code optional} is empty
      * @throws IllegalStateException if the sequence is already closed
      * @throws IllegalArgumentException if {@code optional} is {@code null}.
      */
@@ -7471,8 +10402,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         checkArgNotNull(optional, cs.optional);
 
-        // Prepending nothing preserves both the elements and any known sort order.
-        return optional.isEmpty() ? create(elements, sorted, cmp, closeHandlersForNewSeq()) : prepend(optional.orElseThrow());
+        // deep review 2026-11-30 (round 12, D2): prepending nothing returns this sequence itself (elements and sort order
+        // unchanged), as Stream.prepend(Optional).
+        return optional.isEmpty() ? this : prepend(optional.orElseThrow());
     }
 
     /**
@@ -7490,14 +10422,21 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; does not buffer elements in memory.
      *
-     * @param a the elements to be appended to this sequence
-     * @return a new Seq with the specified elements appended
+     * @param a the elements to be appended to this sequence; {@code null} or empty appends nothing
+     * @return a new Seq with the specified elements appended, or this sequence itself if {@code a} is {@code null} or
+     *         empty
      * @throws IllegalStateException if the sequence is already closed
      */
     @IntermediateOp
     @SafeVarargs
     public final Seq<T, E> append(final T... a) throws IllegalStateException {
         assertNotClosed();
+
+        if (N.isEmpty(a)) {
+            // deep review 2026-11-30 (round 12, D2): nothing to append - this sequence itself (elements and sort order
+            // unchanged), as Stream.append(T...).
+            return this;
+        }
 
         return append(Seq.of(a));
     }
@@ -7520,14 +10459,29 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; does not buffer elements in memory.
      *
      * @param c the collection of elements to be appended to this sequence; {@code null} is treated as empty
-     * @return a new Seq with the specified collection of elements appended
+     * @return a new Seq with the specified collection of elements appended, or this sequence itself if {@code c} is
+     *         {@code null} or empty
      * @throws IllegalStateException if the sequence is already closed
      */
     @IntermediateOp
     public Seq<T, E> append(final Collection<? extends T> c) throws IllegalStateException {
         assertNotClosed();
 
-        return append(Seq.of(c));
+        final Seq<T, E> s;
+
+        try {
+            if (N.isEmpty(c)) {
+                // deep review 2026-11-30 (round 12, D2): nothing to append - this sequence itself, as Stream.append(Collection).
+                return this;
+            }
+
+            s = Seq.of(c);
+        } catch (final RuntimeException | Error e) {
+            closeAfterFailure(e);
+            throw e;
+        }
+
+        return append(s);
     }
 
     /**
@@ -7570,7 +10524,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
     /**
      * Appends the specified optional element to the end of this sequence if it's not empty.
-     * If the Optional is empty, the sequence remains unchanged. If the Optional contains a value,
+     * If the {@link Optional u.Optional} is empty, the sequence remains unchanged. If it contains a value,
      * that value is appended to the end of the sequence.
      *
      * <p>This is an intermediate operation.</p>
@@ -7590,8 +10544,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; does not buffer elements in memory.
      *
      * @param optional the optional element to be appended to this sequence
-     * @return a new Seq with the specified optional element appended if present, otherwise a new Seq with the same
-     *         elements as this one
+     * @return a new Seq with the specified optional element appended if present, or this sequence itself if
+     *         {@code optional} is empty
      * @throws IllegalStateException if the sequence is already closed
      * @throws IllegalArgumentException if {@code optional} is {@code null}.
      */
@@ -7601,8 +10555,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         checkArgNotNull(optional, cs.optional);
 
-        // Appending nothing preserves both the elements and any known sort order.
-        return optional.isEmpty() ? create(elements, sorted, cmp, closeHandlersForNewSeq()) : append(optional.orElseThrow());
+        // deep review 2026-11-30 (round 12, D2): appending nothing returns this sequence itself (elements and sort order
+        // unchanged), as Stream.append(Optional).
+        return optional.isEmpty() ? this : append(optional.orElseThrow());
     }
 
     /**
@@ -7614,7 +10569,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * {@link #defaultIfEmpty(Object)} / {@link #defaultIfEmpty(Supplier)} under another name; the name is kept in
      * step with {@code Stream.appendIfEmpty(..)}.</p>
      *
-     * <p>This is an intermediate operation.</p>
+     * <p>This is an intermediate operation. If {@code a} is not empty, the returned sequence delivers no further element
+     * once it is closed, neither of this sequence nor of {@code a}, also when its traversal was under way (see
+     * {@link #appendIfEmpty(Collection)}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7651,7 +10608,11 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * {@link #defaultIfEmpty(Object)} / {@link #defaultIfEmpty(Supplier)} under another name; the name is kept in
      * step with {@code Stream.appendIfEmpty(..)}.</p>
      *
-     * <p>This is an intermediate operation.</p>
+     * <p>This is an intermediate operation. If {@code c} is not empty, a traversal that first looks at this sequence after
+     * the returned sequence was closed delivers no element, neither of this sequence nor of {@code c}, and a traversal
+     * under way stops at the close: an iterator obtained before {@code close()} reports no further element after it (as
+     * {@code Stream.appendIfEmpty}). An empty {@code c} returns a sequence over this sequence's elements, which a close
+     * does not stop.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7675,13 +10636,26 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     public Seq<T, E> appendIfEmpty(final Collection<? extends T> c) throws IllegalStateException {
         assertNotClosed();
 
-        if (N.isEmpty(c)) {
+        final boolean emptyCollection;
+
+        try {
+            emptyCollection = N.isEmpty(c);
+        } catch (final Throwable e) { // NOSONAR: precise rethrow; as prepend/append(Collection) and Stream.appendIfEmpty
+            closeAfterFailure(e);
+            throw e;
+        }
+
+        if (emptyCollection) {
             // Appending nothing preserves both the elements and any known sort order.
             return create(elements, sorted, cmp, closeHandlersForNewSeq());
         }
 
-        return create(new Throwables.Iterator<>() {
+        // deep review 2026-11-30 (round 13, F4): a local class that is itself the close handler which stops it (run()
+        // below), registered without the wrapper of LocalRunnable.wrap(..): see ifEmpty(..).
+        final class AppendIfEmptyIterator extends Throwables.Iterator<T, E> implements LocalRunnable {
             private Throwables.Iterator<T, E> iter;
+            // deep review 2026-11-30 (round 9, B2): the returned sequence, set right after it was created. See init().
+            private Seq<T, E> owner;
 
             @Override
             public boolean hasNext() throws E {
@@ -7702,6 +10676,15 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             }
 
             @Override
+            boolean supportsFailureAtomicAdvance() throws E {
+                if (iter == null) {
+                    init();
+                }
+
+                return iter.supportsFailureAtomicAdvance();
+            }
+
+            @Override
             public void advance(final long n) throws E {
                 if (n <= 0) {
                     return;
@@ -7714,6 +10697,27 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 iter.advance(n);
             }
 
+            // deep review 2026-11-30 (round 15): as advance(n), telling whether the iterator read reported its end inside
+            // the skip (see mapFirst). iterKind: 0 until looked up; iter does not change once it is set.
+            private int iterKind = 0;
+
+            @Override
+            boolean advanceReportingEnd(final long n) throws E {
+                if (n <= 0) {
+                    return false;
+                }
+
+                if (iter == null) {
+                    init();
+                }
+
+                if (iterKind == 0) {
+                    iterKind = reportKind(iter);
+                }
+
+                return skipReportingEnd(iter, n, iterKind);
+            }
+
             @Override
             public long count() throws E {
                 if (iter == null) {
@@ -7723,16 +10727,71 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 return iter.count();
             }
 
+            // deep review 2026-11-30 (round 10, P6): as Stream.appendIfEmpty and count() above, the chosen iterator's own
+            // bulk toArray()/toList() (an array-backed source copies its array) instead of the inherited loop over
+            // hasNext()/next(). The same elements are read: this iterator delegates each element to `iter` anyway.
+            @Override
+            public Object[] toArray() throws E {
+                if (iter == null) {
+                    init();
+                }
+
+                return iter.toArray();
+            }
+
+            @Override
+            public List<T> toList() throws E {
+                if (iter == null) {
+                    init();
+                }
+
+                return iter.toList();
+            }
+
             private void init() throws E {
                 if (iter == null) {
-                    if (elements.hasNext()) {
+                    // deep review 2026-11-30 (round 9, B2): as Stream.appendIfEmpty, a traversal that first looks at the
+                    // source after the returned sequence was closed neither asks the closed source nor delivers the
+                    // fallback; the state is read again after asking the source, where an upstream callback may close
+                    // the pipeline. Read once per traversal, on the returned sequence: see ifEmpty(..).
+                    if (owner.isClosed()) {
+                        iter = Throwables.Iterator.empty();
+                        return;
+                    }
+
+                    final boolean nonEmpty = elements.hasNext();
+
+                    if (owner.isClosed()) {
+                        iter = Throwables.Iterator.empty();
+                    } else if (nonEmpty) {
                         iter = elements;
                     } else {
                         iter = Throwables.Iterator.of(c.iterator());
                     }
                 }
             }
-        }, closeHandlersForNewSeq());
+
+            // deep review 2026-11-30 (round 13, F4): as Stream.appendIfEmpty(Collection), a traversal under way stops at
+            // close(): the chosen iterator (this sequence's elements or those of c) is replaced with an empty one, as
+            // appendIfEmpty(Supplier) does, so an iterator obtained before close() reports no further element. The
+            // per-element path is unchanged: hasNext()/next() read `iter` anyway, and that field is the stop flag. A bulk
+            // call already running (count(), toList() ...) has read `iter` and is not cut short, as in Stream.
+            @Override
+            protected void closeResourceInternal() {
+                iter = Throwables.Iterator.empty();
+            }
+
+            // The close handler of the returned sequence (round 13, F4); closeResource() runs closeResourceInternal() once.
+            @Override
+            public void run() {
+                closeResource();
+            }
+        }
+
+        final AppendIfEmptyIterator resultIter = new AppendIfEmptyIterator();
+        final Seq<T, E> result = create(resultIter, closeHandlersForNewSeq(resultIter));
+        resultIter.owner = result;
+        return result;
     }
 
     /**
@@ -7745,10 +10804,14 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * {@link #defaultIfEmpty(Object)} / {@link #defaultIfEmpty(Supplier)} under another name; the name is kept in
      * step with {@code Stream.appendIfEmpty(..)}.</p>
      *
-     * <p>The supplier is invoked lazily, only when traversal finds this sequence empty; if it throws, the next
-     * traversal call invokes it again. The supplied sequence is closed when the returned sequence is closed. A
-     * sequence supplied after the returned one was closed - a buffered reader finishing the supplier after a
-     * short-circuiting consumer stopped - is closed at once and contributes no elements.</p>
+     * <p>The supplier is invoked at most once, lazily, only when traversal finds this sequence empty (as
+     * {@code Stream.appendIfEmpty}). If the supplier (or obtaining the supplied sequence's elements) fails, that same
+     * exception is thrown again by every later attempt to traverse the returned sequence before it is closed; a
+     * supplier that re-enters the returned sequence sees it empty. A {@code null} result from {@code supplier} is
+     * treated as an empty sequence. The supplied sequence is closed when the returned sequence is closed. Once the
+     * returned sequence is closed, the supplier is not invoked and no further element is delivered; a sequence
+     * supplied after the returned one was closed - a buffered reader finishing the supplier after a short-circuiting
+     * consumer stopped - is closed at once and contributes no elements.</p>
      *
      * <p>This is an intermediate operation.</p>
      *
@@ -7766,9 +10829,11 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; does not buffer elements in memory.
      *
-     * @param supplier the supplier that provides a Seq of elements to append if the Seq is empty
+     * @param supplier the supplier that provides a Seq of elements to append if the Seq is empty; a {@code null} result is treated as empty
      * @return a new Seq with the elements from the Seq provided by the supplier appended if the Seq is empty, otherwise a new sequence over the same elements (the receiver is not returned)
-     * @throws IllegalStateException if the sequence is already closed
+     * @throws IllegalStateException if the sequence is already closed. Also thrown lazily, by the traversal of the
+     *         returned sequence, when this sequence is empty and {@code supplier} returns this sequence, the returned
+     *         sequence itself, or an already-closed sequence.
      * @throws IllegalArgumentException if {@code supplier} is {@code null}.
      */
     @IntermediateOp
@@ -7779,8 +10844,16 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         final LateSeqOwner fallback = new LateSeqOwner();
 
-        return create(new Throwables.Iterator<T, E>() {
+        final SelfClosingIterator<T, E> resultIter = new SelfClosingIterator<>() {
             private Throwables.Iterator<T, E> iter;
+            // Set when the supplier (or obtaining the supplied sequence's elements) failed; rethrown by every later call.
+            private Throwable initFailure;
+            // deep review 2026-11-30 (round 9, B2): set by closeResourceInternal(), as in Stream.appendIfEmpty. An
+            // iterator obtained before close() neither asks the closed source nor invokes the supplier (nor rethrows a
+            // cached supplier failure): init() reads the flag before and after asking the source (an upstream callback
+            // may close this sequence there). close() also replaces the chosen iterator with an empty one, so a traversal
+            // in progress reports no further element without reading the flag per element.
+            private volatile boolean closed = false;
 
             @Override
             public boolean hasNext() throws E {
@@ -7800,6 +10873,17 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 return iter.next();
             }
 
+            // As Stream's ifEmpty/appendIfEmpty: delegate, so skip/limit/step over this stage can use an O(1) advance of the
+            // chosen iterator. Every caller is on a read path, so the action/supplier timing does not change.
+            @Override
+            boolean supportsFailureAtomicAdvance() throws E {
+                if (iter == null) {
+                    init();
+                }
+
+                return iter.supportsFailureAtomicAdvance();
+            }
+
             @Override
             public void advance(final long n) throws E {
                 if (n <= 0) {
@@ -7813,6 +10897,27 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 iter.advance(n);
             }
 
+            // deep review 2026-11-30 (round 15): as advance(n), telling whether the iterator read reported its end inside
+            // the skip (see mapFirst). iterKind: 0 until looked up; iter does not change once it is set.
+            private int iterKind = 0;
+
+            @Override
+            boolean advanceReportingEnd(final long n) throws E {
+                if (n <= 0) {
+                    return false;
+                }
+
+                if (iter == null) {
+                    init();
+                }
+
+                if (iterKind == 0) {
+                    iterKind = reportKind(iter);
+                }
+
+                return skipReportingEnd(iter, n, iterKind);
+            }
+
             @Override
             public long count() throws E {
                 if (iter == null) {
@@ -7822,22 +10927,117 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 return iter.count();
             }
 
+            // deep review 2026-11-30 (round 10, P6): as Stream.appendIfEmpty and count() above, the chosen iterator's own
+            // bulk toArray()/toList() instead of the inherited loop over hasNext()/next(); the same elements are read.
+            // Like count(), a bulk call that is under way is not stopped by a close() during it (the element loop re-read
+            // `iter`, which close() replaces with an empty iterator); a call that starts after close() delivers nothing.
+            @Override
+            public Object[] toArray() throws E {
+                if (iter == null) {
+                    init();
+                }
+
+                return iter.toArray();
+            }
+
+            @Override
+            public List<T> toList() throws E {
+                if (iter == null) {
+                    init();
+                }
+
+                return iter.toList();
+            }
+
+            @SuppressWarnings("unchecked")
+            private void rethrowInitFailure() throws E {
+                if (initFailure instanceof RuntimeException re) {
+                    throw re;
+                } else if (initFailure instanceof Error err) {
+                    throw err;
+                }
+
+                throw (E) initFailure; // a sneaky-thrown checked exception of the supplier
+            }
+
             private void init() throws E {
                 if (iter == null) {
-                    if (elements.hasNext()) {
+                    if (closed) { // closed before the first look at the source, or after a failed supplier (round 9, B2)
+                        iter = Throwables.Iterator.empty();
+                        return;
+                    }
+
+                    if (initFailure != null) {
+                        rethrowInitFailure();
+                    }
+
+                    final boolean nonEmpty = elements.hasNext();
+
+                    // An upstream callback (an ifEmpty action, say) may have re-entered this iterator during that call and
+                    // initialized it already: keep that result, so the supplier is still invoked at most once and the
+                    // fallback it supplied is not replaced (and leaked) by a second one. A close() during that call has
+                    // set iter too (to an empty iterator): no element, and the supplier is not invoked.
+                    if (iter != null) {
+                        return;
+                    } else if (closed) {
+                        iter = Throwables.Iterator.empty();
+                        return;
+                    } else if (initFailure != null) {
+                        rethrowInitFailure();
+                    }
+
+                    if (nonEmpty) {
                         iter = elements;
                     } else {
-                        // A supplier failure leaves iter unset, so a later traversal call asks the supplier again.
-                        final Seq<T, E> s = supplier.get();
+                        // As Stream.appendIfEmpty: pre-assigned so a supplier that re-enters this iterator sees it empty
+                        // (it used to recurse into a StackOverflowError); the supplier is invoked at most once.
+                        iter = Throwables.Iterator.empty();
+                        final Throwables.Iterator<T, E> supplied;
 
-                        // Owned before iterate(s), which rejects an already-closed fallback, so a rejected one is
-                        // closed too. A buffered reader can return here after a short-circuiting consumer closed the
-                        // pipeline: the owner then closes the late fallback and this traversal appends nothing.
-                        iter = fallback.adoptOrClose(s) ? iterate(s) : Throwables.Iterator.empty();
+                        try {
+                            final Seq<T, E> s = supplier.get();
+
+                            if (s == Seq.this || (s != null && s.elements == this)) {
+                                throw new IllegalStateException("Cannot use a sequence as its own fallback");
+                            }
+
+                            // Owned before iterate(s), which rejects an already-closed fallback, so a rejected one is
+                            // closed too. A buffered reader can return here after a short-circuiting consumer closed the
+                            // pipeline: the owner then closes the late fallback and this traversal appends nothing.
+                            supplied = fallback.adoptOrClose(s) ? iterate(s) : Throwables.Iterator.empty();
+                        } catch (final Throwable e) { // NOSONAR: precise rethrow
+                            // Cache the failure and rethrow it on every later call (as Stream and defer do): keeping the
+                            // pre-assigned empty iterator would make a failed append indistinguishable from an empty one.
+                            iter = null;
+                            initFailure = e;
+                            throw e;
+                        }
+
+                        // A close() during the supplier call (from another thread, say) has closed the fallback too.
+                        iter = closed ? Throwables.Iterator.empty() : supplied;
                     }
                 }
             }
-        }, closeHandlersForNewSeq()).onClose(fallback::close);
+
+            @Override
+            protected void closeResourceInternal() {
+                closed = true;
+                iter = Throwables.Iterator.empty();
+            }
+
+            // deep review 2026-11-30 (round 14, H6): the close handler of the returned sequence (see SelfClosingIterator),
+            // in place of the wrapped lambda that ran these two calls: closeResource() runs closeResourceInternal() once,
+            // and a later run() finds the fallback owner already closed (LateSeqOwner.close() closes the fallback once).
+            @Override
+            public void run() {
+                closeResource();
+                fallback.close();
+            }
+        };
+
+        // Child first (as Stream.appendIfEmpty and Seq.flatMap): the supplied fallback is closed before the upstream
+        // close handlers (by resultIter.run()); the iterator is stopped before that.
+        return create(resultIter, closeHandlersForNewSeq(resultIter));
     }
 
     /**
@@ -7857,6 +11057,11 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * // result2 contains: "value" (unchanged)
      * }</pre>
      *
+     * <p>A {@code null} default value is allowed, but do not pass a bare {@code defaultIfEmpty(null)}: for an element
+     * type other than {@code Object} it does not compile (ambiguous with {@link #defaultIfEmpty(Supplier)}), and for a
+     * {@code Seq<Object, E>} it binds to the {@code Supplier} overload and throws {@code IllegalArgumentException}.
+     * Cast it in either case, as in {@code defaultIfEmpty((String) null)}.</p>
+     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; does not buffer elements in memory.
      *
      * @param defaultValue the default value to return if this Seq is empty
@@ -7875,6 +11080,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * Returns a new Seq that contains the elements from the Seq provided by the supplier if this Seq is empty.
      * This is a convenience method equivalent to {@code appendIfEmpty(supplier)}.
      * The supplier is only invoked if this sequence is empty, providing lazy evaluation.
+     * A {@code null} result from {@code supplier} is treated as an empty sequence.
      *
      * <p>This is an intermediate operation.</p>
      *
@@ -7892,9 +11098,11 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; does not buffer elements in memory.
      *
-     * @param supplier the supplier that provides a Seq of elements to return if this Seq is empty
+     * @param supplier the supplier that provides a Seq of elements to return if this Seq is empty; a {@code null} result is treated as empty
      * @return a new Seq with the elements from the Seq provided by the supplier if this Seq is empty, otherwise a new sequence over the same elements (the receiver is not returned)
-     * @throws IllegalStateException if the sequence is already closed
+     * @throws IllegalStateException if the sequence is already closed. Also thrown lazily, by the traversal of the
+     *         returned sequence, when this sequence is empty and {@code supplier} returns this sequence, the returned
+     *         sequence itself, or an already-closed sequence.
      * @throws IllegalArgumentException if {@code supplier} is {@code null}.
      * @see #appendIfEmpty(Supplier)
      */
@@ -7920,6 +11128,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * Integer first = seq.throwIfEmpty().first().orElseThrow();
      * // Throws NoSuchElementException if seq was empty
      * }</pre>
+     *
+     * <p>The exception is thrown only once: a caller that catches it and polls the same sequence again sees an
+     * ordinary empty sequence.</p>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; does not buffer elements in memory.
      *
@@ -7947,6 +11158,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *                    .join(", ");
      * // Throws IllegalStateException if seq was empty
      * }</pre>
+     *
+     * <p>The exception is thrown only once: a caller that catches it and polls the same sequence again sees an
+     * ordinary empty sequence.</p>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; does not buffer elements in memory.
      *
@@ -7990,7 +11204,11 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; does not buffer elements in memory.
      *
      * <p>A failed source emptiness check is retried on the next manual iterator access. Once emptiness
-     * is established, the action is invoked at most once, even if the action itself throws.</p>
+     * is established, the action is invoked at most once, even if the action itself throws, and the source is not
+     * asked again: the returned sequence stays empty even if the action (or anything else) makes the source deliver
+     * elements afterwards, as in {@code Stream.ifEmpty}. A traversal that first looks at this sequence after the returned
+     * sequence was closed does not run the action and delivers no element, and a traversal under way stops at the close:
+     * an iterator obtained before {@code close()} reports no further element after it (as {@code Stream.ifEmpty}).</p>
      *
      * @param action the action to be executed if the sequence is empty
      * @return a new {@code Seq} that executes the action if the sequence is empty
@@ -8004,8 +11222,14 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         checkArgNotNull(action, cs.action);
 
-        return create(new Throwables.Iterator<>() {
+        // deep review 2026-11-30 (round 13, F4): a local class, not an anonymous one, so that the iterator is itself the
+        // close handler that stops it (run() below): a LocalRunnable is registered as it is, without the method reference,
+        // AtomicReference and run-once lambda of LocalRunnable.wrap(..). 200,000 pipelines Seq.of(3 elements).ifEmpty(..)
+        // .toList(): 19.5 ms without a stage handler, 23.5 ms with a wrapped iter::closeResource, 21.3 ms in this form.
+        final class IfEmptyIterator extends Throwables.Iterator<T, E> implements LocalRunnable {
             private Throwables.Iterator<T, E> iter;
+            // deep review 2026-11-30 (round 9, B2): the returned sequence, set right after it was created. See init().
+            private Seq<T, E> owner;
 
             @Override
             public boolean hasNext() throws E {
@@ -8025,6 +11249,17 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 return iter.next();
             }
 
+            // As Stream's ifEmpty/appendIfEmpty: delegate, so skip/limit/step over this stage can use an O(1) advance of the
+            // chosen iterator. Every caller is on a read path, so the action/supplier timing does not change.
+            @Override
+            boolean supportsFailureAtomicAdvance() throws E {
+                if (iter == null) {
+                    init();
+                }
+
+                return iter.supportsFailureAtomicAdvance();
+            }
+
             @Override
             public void advance(final long n) throws E {
                 if (n <= 0) {
@@ -8038,6 +11273,27 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 iter.advance(n);
             }
 
+            // deep review 2026-11-30 (round 15): as advance(n), telling whether the iterator read reported its end inside
+            // the skip (see mapFirst). iterKind: 0 until looked up; iter does not change once it is set.
+            private int iterKind = 0;
+
+            @Override
+            boolean advanceReportingEnd(final long n) throws E {
+                if (n <= 0) {
+                    return false;
+                }
+
+                if (iter == null) {
+                    init();
+                }
+
+                if (iterKind == 0) {
+                    iterKind = reportKind(iter);
+                }
+
+                return skipReportingEnd(iter, n, iterKind);
+            }
+
             @Override
             public long count() throws E {
                 if (iter == null) {
@@ -8047,17 +11303,80 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 return iter.count();
             }
 
+            // deep review 2026-11-30 (round 10, P6): as Stream.ifEmpty and count() above, the chosen iterator's own bulk
+            // toArray()/toList() (an array-backed source copies its array) instead of the inherited loop over
+            // hasNext()/next(). The same elements are read: this iterator delegates each element to `iter` anyway.
+            @Override
+            public Object[] toArray() throws E {
+                if (iter == null) {
+                    init();
+                }
+
+                return iter.toArray();
+            }
+
+            @Override
+            public List<T> toList() throws E {
+                if (iter == null) {
+                    init();
+                }
+
+                return iter.toList();
+            }
+
             private void init() throws E {
                 if (iter == null) {
+                    // deep review 2026-11-30 (round 9, B2): as Stream.ifEmpty, a traversal that first looks at the
+                    // source after the returned sequence was closed neither asks the closed source nor runs the action;
+                    // the state is read again after asking the source, where an upstream callback may close the
+                    // pipeline. It is the state of the returned sequence (owner): a close of this sequence behind it
+                    // does not suppress the action (throwIfEmpty, SeqReview20260924Test Q2-09). Read once per
+                    // traversal; a traversal already under way is stopped by closeResourceInternal() below (round 13,
+                    // F4).
+                    if (owner.isClosed()) {
+                        iter = Throwables.Iterator.empty();
+                        return;
+                    }
+
                     final boolean empty = !elements.hasNext();
-                    iter = elements;
+
+                    if (owner.isClosed()) {
+                        iter = Throwables.Iterator.empty();
+                        return;
+                    }
+
+                    // deep review 2026-11-30 (round 5, Q-10): as Stream.ifEmpty, a source that reported its end is not
+                    // asked again. With `iter = elements` its hasNext() ran a second time after the action, so an
+                    // action that refilled a queue-backed source made the "empty" sequence deliver elements.
+                    iter = empty ? Throwables.Iterator.empty() : elements;
 
                     if (empty) {
                         action.run();
                     }
                 }
             }
-        }, sorted, cmp, closeHandlersForNewSeq());
+
+            // deep review 2026-11-30 (round 13, F4): as Stream.ifEmpty, a traversal under way stops at close(): the chosen
+            // iterator is replaced with an empty one, as appendIfEmpty(Supplier) does, so an iterator obtained before
+            // close() reports no further element. The per-element path is unchanged: hasNext()/next() read `iter` anyway,
+            // and that field is the stop flag. A bulk call already running (count(), toList() ...) has read `iter` and is
+            // not cut short, as in Stream. A close of this sequence behind the returned one does not run this handler.
+            @Override
+            protected void closeResourceInternal() {
+                iter = Throwables.Iterator.empty();
+            }
+
+            // The close handler of the returned sequence (round 13, F4); closeResource() runs closeResourceInternal() once.
+            @Override
+            public void run() {
+                closeResource();
+            }
+        }
+
+        final IfEmptyIterator resultIter = new IfEmptyIterator();
+        final Seq<T, E> result = create(resultIter, sorted, cmp, closeHandlersForNewSeq(resultIter));
+        resultIter.owner = result;
+        return result;
     }
 
     /**
@@ -8130,6 +11449,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * // third
      * }</pre>
      *
+     * <p>The action is performed only once, on the first element encountered. If the sequence is empty, the action is
+     * not performed.</p>
+     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; does not buffer elements in memory.
      *
      * @param action the action to be performed for the first element
@@ -8162,6 +11484,67 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     return elements.next();
                 }
             }
+
+            // As Stream.mapFirst/onFirst: only the first element goes through next() (so the callback still runs exactly
+            // once, and its failure surfaces); the rest is skipped or counted by the upstream's own advance/count.
+            // Once the first element is done, advance(..) is the upstream's, so it is failure-atomic exactly when that is:
+            // skip/limit/step (which re-check periodically) then use it instead of walking.
+            @Override
+            boolean supportsFailureAtomicAdvance() throws E {
+                return !isFirst && elements.supportsFailureAtomicAdvance();
+            }
+
+            @Override
+            public void advance(final long n) throws E {
+                if (n <= 0) {
+                    return;
+                }
+
+                if (isFirst) {
+                    if (hasNext()) {
+                        next();
+                        elements.advance(n - 1);
+                    }
+                } else {
+                    elements.advance(n);
+                }
+            }
+
+            // deep review 2026-11-30 (round 15): as advance(n), telling whether the upstream reported its end inside the
+            // skip (see skipReportingEnd), so that forEachPair/forEachTriple end there without asking it again (they asked
+            // once more, and a source that reports its end once and then delivers more went on after the gap). Before the
+            // first element (never the case for those, which read a window before any gap): exactly advance(n), which
+            // does not tell. upstreamKind: 0 until looked up.
+            private int upstreamKind = 0;
+
+            @Override
+            boolean advanceReportingEnd(final long n) throws E {
+                if (isFirst || n <= 0) {
+                    advance(n);
+                    return false;
+                }
+
+                if (upstreamKind == 0) {
+                    upstreamKind = reportKind(elements);
+                }
+
+                return skipReportingEnd(elements, n, upstreamKind);
+            }
+
+            @Override
+            public long count() throws E {
+                if (isFirst) {
+                    if (hasNext()) {
+                        next();
+                        // addExact: a remaining count of Long.MAX_VALUE (cycled(..)) must not wrap to a negative total.
+                        return Math.addExact(elements.count(), 1);
+                    }
+
+                    return 0;
+                }
+
+                return elements.count();
+            }
         }, sorted, cmp, closeHandlersForNewSeq());
     }
 
@@ -8184,6 +11567,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * // last
      * }</pre>
      *
+     * <p>The action is performed only once, on the last element encountered. If the sequence is empty, the action is
+     * not performed.</p>
+     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; does not buffer elements in memory.
      *
      * @param action the action to be performed for the last element
@@ -8198,23 +11584,59 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         checkArgNotNull(action, cs.action);
 
         return create(new Throwables.Iterator<>() {
+            @SuppressWarnings("unchecked")
+            private final T none = (T) NONE;
+            private T pending = none;
             private boolean hasNext = false;
-            private T next = null;
+            private boolean exhausted = false;
 
             @Override
             public boolean hasNext() throws E {
-                return hasNext || elements.hasNext();
+                if (pending != none) {
+                    return true;
+                }
+
+                if (exhausted) {
+                    return false;
+                }
+
+                if (!hasNext) {
+                    if (elements.hasNext()) {
+                        hasNext = true;
+                    } else {
+                        exhausted = true;
+                    }
+                }
+
+                return hasNext;
             }
 
             @Override
             public T next() throws E {
-                next = elements.next();
+                if (pending == none) {
+                    if (!hasNext && !hasNext()) {
+                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                    }
 
-                if (!(hasNext = elements.hasNext())) {
-                    action.accept(next);
+                    // As mapLast: clear the lookahead flag before reading the source and hold the pulled element in
+                    // pending until the lookahead elements.hasNext() succeeds, so a transient failure on a
+                    // manual-iteration retry neither leaves a stale hasNext nor drops the already-pulled element.
+                    hasNext = false;
+                    pending = elements.next();
                 }
 
-                return next;
+                final boolean more = elements.hasNext();
+                final T cur = pending;
+                pending = none;
+
+                if (more) {
+                    hasNext = true;
+                } else {
+                    exhausted = true;
+                    action.accept(cur);
+                }
+
+                return cur;
             }
         }, sorted, cmp, closeHandlersForNewSeq());
     }
@@ -8426,6 +11848,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; buffers one chunk at a time.
      *
+     * <p>Closing the sequence stops a traversal in progress: it then reports no further chunk and releases the
+     * elements it holds.</p>
+     *
      * @param chunkSize the desired size of each chunk (the last chunk may be smaller)
      * @return a sequence of Lists, each containing a chunk of elements from the original sequence
      * @throws IllegalStateException if the sequence is already closed
@@ -8452,6 +11877,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; buffers one chunk at a time.
+     *
+     * <p>Closing the sequence stops a traversal in progress: it then reports no further chunk and releases the
+     * elements it holds.</p>
      *
      * @param <C> the type of the collection to hold the sub-sequences
      * @param chunkSize the desired size of each subsequence (the last subsequence may be smaller)
@@ -8481,12 +11909,35 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         // element is added, so its chunk is staged in one reused buffer (the unavoidable second copy is a bulk addAll).
         final boolean isDefaultListFactory = collectionSupplier == IntFunctions.ofList();
 
-        return create(new Throwables.Iterator<>() {
+        final SelfClosingIterator<C, E> iter = new SelfClosingIterator<>() {
             private ArrayList<T> reusableBuffer = null;
+            // Set by closeResource(): a stage traversed after close() reports no further chunks/windows, so its storage can
+            // be released then without producing a wrong (overlap-less) window. A buffered consumer can close it on a different thread.
+            // deep review 2026-11-30 (round 11, E9): a plain field, as in Stream.split(int, ..): hasNext() reads it per
+            // chunk, i.e. per element for split(1). A close() made on the traversing thread is seen at once; one from
+            // another thread (the consumer of a buffered() pipeline) on a best-effort basis between chunks - buffered()
+            // stops its own pull loop - and for sure through closeRequested while a long chunk is being read.
+            private boolean closed = false;
+            // deep review 2026-11-30 (round 11, E9): also set by closeResource(). Read by next() only, once per
+            // FILL_CLOSED_CHECK_INTERVAL elements of the chunk it reads (a fill emits nothing, and on an endless source
+            // split(Integer.MAX_VALUE) never ends it).
+            private volatile boolean closeRequested = false;
 
             @Override
             public boolean hasNext() throws E {
-                return elements.hasNext();
+                if (closed) {
+                    reusableBuffer = null;
+                    return false;
+                }
+
+                // closed is re-checked after elements.hasNext(): an upstream callback may close this sequence there.
+                final boolean more = elements.hasNext() && !closed;
+
+                if (!more) {
+                    reusableBuffer = null; // reused between chunks; released once the source is exhausted
+                }
+
+                return more;
             }
 
             /**
@@ -8500,16 +11951,21 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
+                // Read once: close() may null the field.
+                final ArrayList<T> scratch = reusableBuffer;
                 final ArrayList<T> chunk;
 
-                if (isDefaultListFactory || reusableBuffer == null) {
+                if (isDefaultListFactory || scratch == null) {
                     chunk = new ArrayList<>(Math.min(chunkSize, MAX_INITIAL_CHUNK_CAPACITY));
 
                     if (!isDefaultListFactory) {
                         reusableBuffer = chunk;
+                        if (closed) {
+                            reusableBuffer = null;
+                        }
                     }
                 } else {
-                    chunk = reusableBuffer;
+                    chunk = scratch;
                     // Cleared BEFORE filling: if the source failed while the previous chunk was being read, the
                     // elements read so far are still here and must not leak into this chunk.
                     chunk.clear();
@@ -8517,9 +11973,26 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
                 int cnt = 0;
 
+                // deep review 2026-11-30 (round 11, E9): the volatile closeRequested is read once per
+                // FILL_CLOSED_CHECK_INTERVAL (a power of 2) elements of the chunk, so that a close() - also one from another
+                // thread - ends a longer chunk within that many further source elements; the elements read for it so far
+                // are returned as the last chunk. A shorter chunk is completed, as before. One loop for every chunk size, as
+                // before: a separate method for long chunks made split(100) up to 40% slower once a long chunk had been read
+                // in the same JVM, and a loop nested in steps 15-50% slower (measured).
                 while (cnt < chunkSize && elements.hasNext()) {
                     chunk.add(elements.next());
-                    cnt++;
+
+                    if ((++cnt & (FILL_CLOSED_CHECK_INTERVAL - 1)) == 0 && closeRequested) {
+                        closed = true; // as closeResource(): makes the close visible to the plain reads of this thread
+                        break;
+                    }
+                }
+
+                // deep review 2026-11-30 (round 21): a chunk cut short by the end of the source is the last one: closed is
+                // set as by a close, so that hasNext()/count()/advance(n) do not ask the source again (hasNext() asked it
+                // once more, so a source that reports its end once and then delivers more went on after the short chunk).
+                if (cnt < chunkSize) {
+                    closed = true;
                 }
 
                 if (isDefaultListFactory) {
@@ -8536,25 +12009,61 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     result.addAll(chunk);
                     return result;
                 } finally {
+                    // Kept for the next chunk, which needs the same capacity (dropping a large one after every chunk made
+                    // each chunk regrow it); hasNext() releases it at the end of the source, close() when closed.
                     chunk.clear();
+
+                    if (closed) {
+                        reusableBuffer = null; // closed while the chunk was read (by a callback, say): keep nothing
+                    }
                 }
             }
 
             @Override
             public long count() throws E {
+                if (closed) {
+                    reusableBuffer = null;
+                    return 0;
+                }
+
                 final long len = elements.count();
+                closed = true;
+                reusableBuffer = null;
                 return len % chunkSize == 0 ? len / chunkSize : len / chunkSize + 1;
             }
 
             @Override
             public void advance(final long n) throws E {
-                if (n <= 0) {
-                    return;
+                advanceReportingEnd(n);
+            }
+
+            @Override
+            boolean advanceReportingEnd(final long n) throws E {
+                if (closed || n <= 0) {
+                    return false;
                 }
 
-                advanceSource(elements, n, chunkSize, 0);
+                if (advanceSource(elements, n, chunkSize, 0, () -> closeRequested)) {
+                    closed = true;
+                    reusableBuffer = null;
+                    return true;
+                }
+
+                return false;
             }
-        }, closeHandlersForNewSeq());
+
+            // The staging buffer is reused between chunks/windows and released at the end of the source; release it
+            // on close too, so a stage retained after a short-circuiting terminal (first(), count() after one chunk)
+            // does not keep a large backing array alive.
+            @Override
+            protected void closeResourceInternal() {
+                closed = true;
+                reusableBuffer = null;
+                closeRequested = true;
+            }
+        };
+
+        return create(iter, closeHandlersForNewSeq(iter));
     }
 
     /**
@@ -8570,7 +12079,15 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * // joined contains: ["1,2", "3,4", "5,6"]
      * }</pre>
      *
+     * <p>The collector's {@code supplier()}, {@code accumulator()} and {@code characteristics()} accessors, and its
+     * {@code finisher()} unless it declares {@code IDENTITY_FINISH}, are read when this stage is created. If an
+     * accessor throws, this sequence is closed before the original failure is rethrown; distinct close failures are
+     * suppressed on it. Element processing remains lazy.</p>
+     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; buffers one chunk at a time.
+     *
+     * <p>Closing the sequence stops a traversal in progress: it then reports no further chunk and releases the
+     * elements it holds.</p>
      *
      * @param <R> the type of the result
      * @param chunkSize the desired size of each subsequence (the last may be smaller)
@@ -8589,12 +12106,20 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         final CollectorParts<T, R> parts = collectorParts(collector);
         final Supplier<Object> supplier = parts.supplier();
         final BiConsumer<Object, ? super T> accumulator = parts.accumulator();
-        final Function<Object, R> finisher = parts.finisher();
 
-        return create(new Throwables.Iterator<>() {
+        final SelfClosingIterator<R, E> iter = new SelfClosingIterator<>() {
+            // code review 2026-11-30: set by closeResource(), as in split(int, IntFunction) above and in
+            // Stream.split(int, Collector). This overload was the only chunking stage left whose iterator, obtained
+            // before close(), kept reading the closed source and emitting chunks.
+            // deep review 2026-11-30 (round 11, E9): a plain field with a volatile closeRequested for the read of a long
+            // chunk, as in split(int, IntFunction) above.
+            private boolean closed = false;
+            private volatile boolean closeRequested = false;
+
             @Override
             public boolean hasNext() throws E {
-                return elements.hasNext();
+                // closed is re-checked after elements.hasNext(): an upstream callback may close this sequence there.
+                return !closed && elements.hasNext() && !closed;
             }
 
             /**
@@ -8611,35 +12136,72 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 final Object container = supplier.get();
                 int cnt = 0;
 
+                // deep review 2026-11-30 (round 11, E9): as in split(int, IntFunction) above; once a close() is seen, the
+                // elements accumulated so far are finished and returned as the last chunk.
                 while (cnt < chunkSize && elements.hasNext()) {
                     accumulator.accept(container, elements.next());
-                    cnt++;
+
+                    if ((++cnt & (FILL_CLOSED_CHECK_INTERVAL - 1)) == 0 && closeRequested) {
+                        closed = true; // as closeResource(): makes the close visible to the plain reads of this thread
+                        break;
+                    }
                 }
 
-                return finisher.apply(container);
+                // deep review 2026-11-30 (round 21): a chunk cut short by the end of the source is the last one: closed is
+                // set as by a close, so that hasNext()/count()/advance(n) do not ask the source again (hasNext() asked it
+                // once more, so a source that reports its end once and then delivers more went on after the short chunk).
+                if (cnt < chunkSize) {
+                    closed = true;
+                }
+
+                return parts.finish(container);
             }
 
             @Override
             public long count() throws E {
+                if (closed) {
+                    return 0;
+                }
+
                 final long len = elements.count();
+                closed = true;
                 return len % chunkSize == 0 ? len / chunkSize : len / chunkSize + 1;
             }
 
             @Override
             public void advance(final long n) throws E {
-                if (n <= 0) {
-                    return;
+                advanceReportingEnd(n);
+            }
+
+            @Override
+            boolean advanceReportingEnd(final long n) throws E {
+                if (closed || n <= 0) {
+                    return false;
                 }
 
-                advanceSource(elements, n, chunkSize, 0);
+                if (advanceSource(elements, n, chunkSize, 0, () -> closeRequested)) {
+                    closed = true;
+                    return true;
+                }
+
+                return false;
             }
-        }, closeHandlersForNewSeq());
+
+            @Override
+            protected void closeResourceInternal() {
+                closed = true;
+                closeRequested = true;
+            }
+        };
+
+        return create(iter, closeHandlersForNewSeq(iter));
     }
 
     /**
      * Splits the sequence into subsequences based on the given predicate.
      * Each subsequence contains consecutive elements that all satisfy or all don't satisfy the predicate.
-     * The predicate is evaluated exactly once per element, in encounter order.
+     * The predicate is evaluated exactly once per element, in encounter order; only a predicate call that throws is
+     * made again, by a retried {@code next()}.
      * Each subsequence is collected into a List.
      *
      * <p>This is an intermediate operation and will not close the sequence.</p>
@@ -8652,6 +12214,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; buffers one consecutive group at a time.
+     *
+     * <p>Closing the sequence stops a traversal in progress: it then reports no further group and releases the
+     * elements it holds.</p>
      *
      * @param predicate the predicate to determine the boundaries of the subsequences
      * @return a new Seq where each element is a List of consecutive elements having the same predicate result
@@ -8670,7 +12235,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     /**
      * Splits the sequence into subsequences based on the given predicate.
      * Each subsequence contains consecutive elements that all satisfy or all don't satisfy the predicate.
-     * The predicate is evaluated exactly once per element, in encounter order.
+     * The predicate is evaluated exactly once per element, in encounter order; only a predicate call that throws is
+     * made again, by a retried {@code next()}.
      * Each subsequence is collected into a Collection of the specified type.
      *
      * <p>This is an intermediate operation and will not close the sequence.</p>
@@ -8683,6 +12249,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; buffers one consecutive group at a time.
+     *
+     * <p>Closing the sequence stops a traversal in progress: it then reports no further group and releases the
+     * elements it holds.</p>
      *
      * @param <C> the type of the Collection to collect the subsequences
      * @param predicate the predicate to determine the boundaries of the subsequences
@@ -8700,16 +12269,53 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         checkArgNotNull(predicate, cs.predicate);
         checkArgNotNull(collectionSupplier, cs.collectionSupplier);
 
-        return create(new Throwables.Iterator<>() {
+        final SelfClosingIterator<C, E> iter = new SelfClosingIterator<>() {
+            // Bug fix: the group being built is kept in fields and released only when it is returned, so a failure of
+            // the source (hasNext()/next()), the predicate or the accumulation in the middle of a group no longer loses
+            // anything: the next call of next() continues the same group. Previously (r141) the group lived in a local
+            // of next() and such a failure dropped every element already read for it except the last one, which was
+            // still held in `next`: the retry returned a truncated group and tested that element a second time.
+            //
+            // `next` is an element already read from the source whose handling is not complete (NONE when there is
+            // none): a group-boundary element waiting for the following group, or an element whose test/accumulation
+            // failed. `nextTested` is true when the predicate has completed for `next` (`preCondition` then already
+            // holds the result for a group's first element), so it is never tested a second time. `nextAdded` is true
+            // when `next` is already in the group in progress: an untested element that starts a group (in practice the
+            // first element of the sequence) is added before it is tested, the call order r141 used, so that element
+            // must not be added again when its test failed and next() is retried.
             private T next = (T) NONE;
-            private boolean preCondition = false;
-            // True when `next` is a group-boundary element whose predicate result is already known to be
-            // `preCondition` (flipped at the boundary), so it is not tested a second time.
             private boolean nextTested = false;
+            private boolean nextAdded = false;
+            private boolean preCondition = false;
+            private C group = null;
+            // True once the group in progress holds at least one element (preCondition is then that group's condition).
+            private boolean groupOpen = false;
+            // deep review 2026-11-30 (round 3, after close): set by closeResource(), as in split(int, ..) above. An
+            // iterator obtained before close() reports no further group instead of reading the closed source on, also
+            // when a boundary element or a group in progress (after a failed next()) is pending. closeResourceInternal()
+            // only sets the flag: the pending state is released by hasNext(), on the pulling thread, because a next()
+            // that is reading a group when the sequence is closed still completes and returns that group.
+            // deep review 2026-11-30 (round 11, E9): a plain field, as in Stream.split(Predicate, ..), with a volatile
+            // closeRequested for the read of a long group, as in split(int, IntFunction) above: next() reads it once per
+            // FILL_CLOSED_CHECK_INTERVAL elements of the group it reads, so a close() - also one from another thread -
+            // ends a longer group within that many further source elements, and the elements read for it so far are
+            // returned as the last group. A group of at most that many elements is completed, as before.
+            private boolean closed = false;
+            private volatile boolean closeRequested = false;
 
             @Override
             public boolean hasNext() throws E {
-                return next != NONE || elements.hasNext();
+                if (closed) {
+                    next = (T) NONE;
+                    nextTested = false;
+                    nextAdded = false;
+                    group = null;
+                    groupOpen = false;
+                    return false;
+                }
+
+                // closed is re-checked after elements.hasNext(): an upstream callback may close this sequence there.
+                return next != NONE || groupOpen || (elements.hasNext() && !closed);
             }
 
             /**
@@ -8723,45 +12329,79 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final C result = N.requireNonNull(collectionSupplier.get(), "collectionSupplier returned null");
-                boolean isFirst = true;
-
-                if (next == NONE) {
-                    next = elements.next();
+                if (group == null) {
+                    group = N.requireNonNull(collectionSupplier.get(), "collectionSupplier returned null");
                 }
 
-                while (next != NONE) {
-                    if (isFirst) {
-                        result.add(next);
+                int added = 0;
 
-                        if (nextTested) {
-                            nextTested = false;
-                        } else {
-                            preCondition = predicate.test(next);
+                while (true) {
+                    if (next == NONE) {
+                        if (groupOpen && !elements.hasNext()) {
+                            break;
                         }
 
-                        next = elements.hasNext() ? elements.next() : (T) NONE;
-                        isFirst = false;
-                    } else if (predicate.test(next) == preCondition) {
-                        result.add(next);
-                        next = elements.hasNext() ? elements.next() : (T) NONE;
-                    } else {
-                        preCondition = !preCondition;
+                        next = elements.next();
+                    }
+
+                    if (!nextTested) {
+                        if (!groupOpen && !nextAdded) {
+                            // An untested element that starts a group is added first and tested afterwards.
+                            group.add(next);
+                            nextAdded = true;
+                        }
+
+                        final boolean condition = predicate.test(next);
                         nextTested = true;
+
+                        if (!groupOpen) {
+                            preCondition = condition;
+                        } else if (condition != preCondition) {
+                            // Boundary: `next` (already tested) becomes the first element of the following group.
+                            preCondition = condition;
+                            break;
+                        }
+                    }
+
+                    if (nextAdded) {
+                        nextAdded = false;
+                    } else {
+                        group.add(next);
+                    }
+
+                    next = (T) NONE;
+                    nextTested = false;
+                    groupOpen = true;
+
+                    // round 11, E9: see closeRequested (FILL_CLOSED_CHECK_INTERVAL is a power of 2).
+                    if ((++added & (FILL_CLOSED_CHECK_INTERVAL - 1)) == 0 && closeRequested) {
+                        closed = true; // as closeResource(): makes the close visible to the plain reads of this thread
                         break;
                     }
                 }
 
+                final C result = group;
+                group = null;
+                groupOpen = false;
+
                 return result;
             }
 
-        }, closeHandlersForNewSeq());
+            @Override
+            protected void closeResourceInternal() {
+                closed = true;
+                closeRequested = true;
+            }
+        };
+
+        return create(iter, closeHandlersForNewSeq(iter));
     }
 
     /**
      * Splits the sequence into subsequences based on the given predicate and collects them using the provided collector.
      * Each subsequence contains consecutive elements that all satisfy or all don't satisfy the predicate.
-     * The predicate is evaluated exactly once per element, in encounter order.
+     * The predicate is evaluated exactly once per element, in encounter order; only a predicate call that throws is
+     * made again, by a retried {@code next()}.
      *
      * <p>This is an intermediate operation and will not close the sequence.</p>
      *
@@ -8772,7 +12412,15 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * // joined contains: ["1,3,5", "2,4,6", "7,9"]
      * }</pre>
      *
+     * <p>The collector's {@code supplier()}, {@code accumulator()} and {@code characteristics()} accessors, and its
+     * {@code finisher()} unless it declares {@code IDENTITY_FINISH}, are read when this stage is created. If an
+     * accessor throws, this sequence is closed before the original failure is rethrown; distinct close failures are
+     * suppressed on it. Element processing remains lazy.</p>
+     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; buffers one consecutive group at a time.
+     *
+     * <p>Closing the sequence stops a traversal in progress: it then reports no further group and releases the
+     * elements it holds.</p>
      *
      * @param <R> the type of the result
      * @param predicate the predicate to determine the boundaries of the subsequences
@@ -8793,18 +12441,54 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         final CollectorParts<T, R> parts = collectorParts(collector);
         final Supplier<Object> supplier = parts.supplier();
         final BiConsumer<Object, ? super T> accumulator = parts.accumulator();
-        final Function<Object, R> finisher = parts.finisher();
 
-        return create(new Throwables.Iterator<>() {
+        final SelfClosingIterator<R, E> iter = new SelfClosingIterator<>() {
+            // Bug fix: the group being built is kept in fields and released only when it is returned, so a failure of
+            // the source (hasNext()/next()), the predicate or the accumulation in the middle of a group no longer loses
+            // anything: the next call of next() continues the same group. Previously (r141) the group lived in a local
+            // of next() and such a failure dropped every element already read for it except the last one, which was
+            // still held in `next`: the retry returned a truncated group and tested that element a second time.
+            // A group whose finisher throws is dropped, as in r141: the group is released before the finisher runs, so
+            // the next call starts the following group (with the pending boundary element, if any) and never adds to
+            // the container of the failed one.
+            //
+            // `next` is an element already read from the source whose handling is not complete (NONE when there is
+            // none): a group-boundary element waiting for the following group, or an element whose test/accumulation
+            // failed. `nextTested` is true when the predicate has completed for `next` (`preCondition` then already
+            // holds the result for a group's first element), so it is never tested a second time. `nextAdded` is true
+            // when `next` is already in the group in progress: an untested element that starts a group (in practice the
+            // first element of the sequence) is added before it is tested, the call order r141 used, so that element
+            // must not be added again when its test failed and next() is retried.
             private T next = (T) NONE;
-            private boolean preCondition = false;
-            // True when `next` is a group-boundary element whose predicate result is already known to be
-            // `preCondition` (flipped at the boundary), so it is not tested a second time.
             private boolean nextTested = false;
+            private boolean nextAdded = false;
+            private boolean preCondition = false;
+            // The collector container of the group in progress; a collector may supply null, hence the separate flag.
+            private Object container = null;
+            private boolean hasContainer = false;
+            // True once the group in progress holds at least one element (preCondition is then that group's condition).
+            private boolean groupOpen = false;
+            // deep review 2026-11-30 (round 3, after close): set by closeResource(); see split(Predicate, Supplier).
+            // The pending state is released by hasNext(), on the pulling thread.
+            // deep review 2026-11-30 (round 11, E9): a plain field with a volatile closeRequested for the read of a long
+            // group, as in split(Predicate, Supplier) above.
+            private boolean closed = false;
+            private volatile boolean closeRequested = false;
 
             @Override
             public boolean hasNext() throws E {
-                return next != NONE || elements.hasNext();
+                if (closed) {
+                    next = (T) NONE;
+                    nextTested = false;
+                    nextAdded = false;
+                    container = null;
+                    hasContainer = false;
+                    groupOpen = false;
+                    return false;
+                }
+
+                // closed is re-checked after elements.hasNext(): an upstream callback may close this sequence there.
+                return next != NONE || groupOpen || (elements.hasNext() && !closed);
             }
 
             /**
@@ -8818,39 +12502,76 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final Object container = supplier.get();
-                boolean isFirst = true;
-
-                if (next == NONE) {
-                    next = elements.next();
+                if (!hasContainer) {
+                    container = supplier.get();
+                    hasContainer = true;
                 }
 
-                while (next != NONE) {
-                    if (isFirst) {
-                        accumulator.accept(container, next);
+                int added = 0;
 
-                        if (nextTested) {
-                            nextTested = false;
-                        } else {
-                            preCondition = predicate.test(next);
+                while (true) {
+                    if (next == NONE) {
+                        if (groupOpen && !elements.hasNext()) {
+                            break;
                         }
 
-                        next = elements.hasNext() ? elements.next() : (T) NONE;
-                        isFirst = false;
-                    } else if (predicate.test(next) == preCondition) {
-                        accumulator.accept(container, next);
-                        next = elements.hasNext() ? elements.next() : (T) NONE;
-                    } else {
-                        preCondition = !preCondition;
+                        next = elements.next();
+                    }
+
+                    if (!nextTested) {
+                        if (!groupOpen && !nextAdded) {
+                            // An untested element that starts a group is added first and tested afterwards.
+                            accumulator.accept(container, next);
+                            nextAdded = true;
+                        }
+
+                        final boolean condition = predicate.test(next);
                         nextTested = true;
+
+                        if (!groupOpen) {
+                            preCondition = condition;
+                        } else if (condition != preCondition) {
+                            // Boundary: `next` (already tested) becomes the first element of the following group.
+                            preCondition = condition;
+                            break;
+                        }
+                    }
+
+                    if (nextAdded) {
+                        nextAdded = false;
+                    } else {
+                        accumulator.accept(container, next);
+                    }
+
+                    next = (T) NONE;
+                    nextTested = false;
+                    groupOpen = true;
+
+                    // round 11, E9: see closeRequested (FILL_CLOSED_CHECK_INTERVAL is a power of 2).
+                    if ((++added & (FILL_CLOSED_CHECK_INTERVAL - 1)) == 0 && closeRequested) {
+                        closed = true; // as closeResource(): makes the close visible to the plain reads of this thread
                         break;
                     }
                 }
 
-                return finisher.apply(container);
+                // Release the group before finishing it: if the finisher throws, a retried next() must start the following
+                // group instead of adding the pending boundary element to this group's container.
+                final Object finished = container;
+                container = null;
+                hasContainer = false;
+                groupOpen = false;
+
+                return parts.finish(finished);
             }
 
-        }, closeHandlersForNewSeq());
+            @Override
+            protected void closeResourceInternal() {
+                closed = true;
+                closeRequested = true;
+            }
+        };
+
+        return create(iter, closeHandlersForNewSeq(iter));
     }
 
     /**
@@ -8858,17 +12579,23 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * The first subsequence contains elements from the start up to the specified position (exclusive),
      * and the second subsequence contains elements from the specified position to the end.
      *
-     * <p><b>The second sub-sequence is a live view of this sequence's source, not a copy.</b> Only the first
-     * sub-sequence is materialized (into a list); the second one keeps reading from the underlying source. It must
-     * therefore be consumed <i>before</i> the terminal operation on the returned outer sequence completes, because
-     * that terminal operation closes the source. The second subsequence does not keep the source open. Traversing
-     * it afterwards may report exhaustion or fail, depending on the source; for example,
-     * {@code Seq.ofLines(file).splitAt(2).toList().get(1).toList()} returns an empty list because the file iterator
-     * is already closed. Consume the remainder in place instead, e.g.
-     * {@code seq.splitAt(2).forEach(part -> process(part.toList()))}.</p>
+     * <p>Only the first sub-sequence is materialized (into a list); the second one is not a copy, it reads the rest of
+     * the source lazily. When the second sub-sequence is pulled from the returned sequence, it takes over this
+     * sequence's close handlers (those that release the source, such as the file of {@code Seq.ofLines(file)}): close
+     * it (any terminal operation on it does) to release the source. Closing the returned sequence - which its own
+     * terminal operation does - then leaves the source open for the second sub-sequence, so
+     * {@code Seq.ofLines(file).splitAt(2).toList().get(1).toList()} returns the lines after the first two. As long as
+     * the second sub-sequence has not been pulled (it never is when the returned sequence is counted or skipped past
+     * it), closing the returned sequence releases the source. {@code Stream.splitAt(int)} hands the source on in the
+     * same way.</p>
+     *
+     * <p>Closing the returned sequence stops its own traversal (a second part that has not been emitted yet is then
+     * not emitted), but not the second part itself: it is the rest of the source and goes on as far as the source
+     * does.</p>
      *
      * <p>Exactly two sub-sequences are always emitted, whatever the source holds: an empty source yields two empty
-     * sub-sequences, and a {@code position} at or past the end yields the whole source followed by an empty one.</p>
+     * sub-sequences, and a {@code position} at or past the end yields the whole source followed by an empty one. The
+     * second sub-sequence takes over the close handlers even when it is empty.</p>
      *
      * <p>This is an intermediate operation and will not close the sequence.</p>
      *
@@ -8880,6 +12607,10 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * // First sequence: [1, 2, 3]
      * // Second sequence: [4, 5]
      * }</pre>
+     *
+     * <p>{@code count()} or skipping the second part on the returned sequence reads and discards the rest of the
+     * source (it does not return for an infinite source), and skipping only the first part reads and discards the
+     * elements of that part.</p>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; buffers the first subsequence (at most {@code position} elements).
      *
@@ -8895,13 +12626,34 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         checkArgNotNegative(position, cs.position);
 
         final Throwables.Iterator<T, E> iter = elements;
+        // deep review 2026-11-30 (round 20, owner: "make Seq.splitAt work the same as Stream.splitAt"): as
+        // AbstractStream.splitAt(int), the second part takes over the close of this sequence - and with it the source's
+        // close handlers - when it is pulled, and runs it when it is closed itself; from then on the close of the
+        // returned sequence leaves the source open for that part. (The returned sequence closed this sequence in any
+        // case before, so a second part read after the outer terminal operation found its source closed:
+        // Seq.ofLines(file).splitAt(2).toList().get(1).toList() was empty.) Until the second part is pulled, the close
+        // of the returned sequence closes this sequence, as before.
+        final ParentCloseHandler closeSource = new ParentCloseHandler(this);
 
-        return create(new Throwables.Iterator<>() {
+        final SelfClosingIterator<Seq<T, E>, E> splitIter = new SelfClosingIterator<>() {
             private int cursor = 0;
+            // Set when the second part has been pulled: it owns closeSource from then on.
+            private boolean sourceHandedOver = false;
+            // deep review 2026-11-30 (round 3, after close): set by closeResource(), as in split(int, ..). It stops this
+            // iterator only: obtained before close(), it reports no further part and reads nothing more from the
+            // source. The parts themselves are not stopped (owner decision): the first is a materialized copy, and the
+            // second stays the source iterator itself, "the rest of the source as a sequence", whose behaviour after
+            // the close depends on the source alone, as before (a view that ends on close would also have cost every
+            // element of that part: 3.4 -> 5.0 ns in a bare forEach over an array-backed source, measured).
+            // A plain field, unlike in split(int, ..): the JIT inlines this hasNext() into the same compiled terminal
+            // loop (Seq.forEach, say) that also traverses the second part, and a volatile read there made a bare
+            // forEach over the second part 12% slower (measured 2026-11-30). A close() from another thread is
+            // therefore seen on a best-effort basis, as in concat(..); this iterator has two elements and no loop.
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() throws E {
-                return cursor < 2;
+                return cursor < 2 && !closed;
             }
 
             /**
@@ -8918,7 +12670,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 Seq<T, E> result = null;
 
                 if (cursor == 0) {
-                    final List<T> list = new ArrayList<>();
+                    final List<T> list = new ArrayList<>(Math.min(position, 1024)); // as Stream.splitAt: position is only a bound
                     int cnt = 0;
 
                     while (cnt < position && iter.hasNext()) {
@@ -8926,9 +12678,12 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                         cnt++;
                     }
 
-                    result = new Seq<>(Throwables.Iterator.of(list.iterator()), sorted, cmp, null);
+                    result = new Seq<>(Throwables.Iterator.of((T[]) list.toArray()), sorted, cmp, null);
                 } else {
-                    result = new Seq<>(iter, sorted, cmp, null);
+                    final Deque<LocalRunnable> sourceCloseHandlers = new LocalArrayDeque<>(1);
+                    sourceCloseHandlers.add(closeSource);
+                    result = new Seq<>(iter, sorted, cmp, sourceCloseHandlers);
+                    sourceHandedOver = true;
                 }
 
                 cursor++;
@@ -8938,7 +12693,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
             @Override
             public long count() throws E {
-                if (cursor >= 2) {
+                if (cursor >= 2 || closed) {
                     return 0;
                 }
 
@@ -8951,17 +12706,40 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
             @Override
             public void advance(final long n) throws E {
-                if (n <= 0 || cursor >= 2) {
+                if (n <= 0 || cursor >= 2 || closed) {
                     return;
                 } else if ((n == 1) && (cursor == 0)) {
                     iter.advance(position);
                 } else {
-                    iter.advance(Long.MAX_VALUE);
+                    // Loop until the source is drained. Previously a single iter.advance(Long.MAX_VALUE) was issued,
+                    // which leaves elements behind when the source holds more than Long.MAX_VALUE of them.
+                    // (An endless source can never be drained: this loop does not terminate for one.)
+                    while (iter.hasNext()) {
+                        iter.advance(Long.MAX_VALUE);
+                    }
                 }
 
                 cursor = n >= 2 ? 2 : cursor + (int) n;
             }
-        }, closeHandlersForNewSeq());
+
+            @Override
+            protected void closeResourceInternal() {
+                closed = true;
+            }
+
+            // The only close handler of the returned sequence (round 20): stops this iterator, then closes this
+            // sequence unless the second part has taken that over.
+            @Override
+            public void run() {
+                closeResource();
+
+                if (!sourceHandedOver) {
+                    closeSource.run();
+                }
+            }
+        };
+
+        return create(splitIter, splitIter);
     }
 
     /**
@@ -8969,14 +12747,20 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * The first subsequence contains elements from the start up to the position where the predicate returns {@code true} (exclusive),
      * and the second subsequence contains elements from the position where the predicate returns {@code true} to the end.
      *
-     * <p><b>The second sub-sequence is a live view of this sequence's source, not a copy.</b> Only the first
-     * sub-sequence is materialized (into a list); the second one keeps reading from the underlying source. It must
-     * therefore be consumed <i>before</i> the terminal operation on the returned outer sequence completes, because
-     * that terminal operation closes the source. The second subsequence does not keep the source open. Traversing
-     * it afterwards may report exhaustion or fail, depending on the source. The matching boundary element has
-     * already been buffered and may still be returned even when the rest of the source is no longer available.
-     * Consume the complete remainder in place instead, e.g.
-     * {@code seq.splitAt(where).forEach(part -> process(part.toList()))}.</p>
+     * <p>Only the first sub-sequence is materialized (into a list); the second one is not a copy, it starts with the
+     * matching element and reads the rest of the source lazily. When the second sub-sequence is pulled from the
+     * returned sequence and {@code where} has matched, it takes over this sequence's close handlers (those that release
+     * the source, such as the file of {@code Seq.ofLines(file)}): close it (any terminal operation on it does) to
+     * release the source. Closing the returned sequence - which its own terminal operation does - then leaves the
+     * source open for the second sub-sequence, so {@code Seq.ofLines(file).splitAt(where).toList().get(1).toList()}
+     * returns the lines from the first matching one on. If {@code where} never matched, the second sub-sequence is
+     * empty and the close handlers stay with the returned sequence; they also stay with it as long as the second
+     * sub-sequence has not been pulled. Closing the returned sequence then releases the source.
+     * {@code Stream.splitAt(Predicate)} hands the source on in the same way.</p>
+     *
+     * <p>Closing the returned sequence stops its own traversal (a second part that has not been emitted yet is then
+     * not emitted), but not the second part itself: it is the rest of the source and goes on as far as the source
+     * does.</p>
      *
      * <p>Exactly two sub-sequences are always emitted, whatever the source holds: an empty source, or one in which
      * {@code where} never matches, yields the whole source followed by an empty second sub-sequence.</p>
@@ -8992,6 +12776,10 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * // Second sequence: [4, 5]
      * }</pre>
      *
+     * <p>{@code count()} or skipping the second part on the returned sequence reads and discards the rest of the
+     * source (it does not return for an infinite source), and skipping only the first part reads and discards the
+     * elements of that part.</p>
+     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; buffers the first subsequence up to the split point.
      *
      * @param where the predicate to determine the position at which to split the sequence
@@ -9006,14 +12794,35 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         checkArgNotNull(where, cs.where);
 
         final Throwables.Iterator<T, E> iter = elements;
+        // deep review 2026-11-30 (round 20): as AbstractStream.splitAt(Predicate), the second part takes over the close
+        // of this sequence when it is pulled and where has matched (an empty second part leaves it with the returned
+        // sequence); see splitAt(int).
+        final ParentCloseHandler closeSource = new ParentCloseHandler(this);
 
-        return create(new Throwables.Iterator<>() {
+        final SelfClosingIterator<Seq<T, E>, E> splitIter = new SelfClosingIterator<>() {
             private int cursor = 0;
             private T next = null;
             private boolean hasNext = false;
+            // Set when a non-empty second part has been pulled: it owns closeSource from then on.
+            private boolean sourceHandedOver = false;
+            // deep review 2026-11-30 (round 3, after close): set by closeResource(); see splitAt(int), also for why it
+            // is a plain field. It stops this iterator only; the second part is not stopped (owner decision) and is
+            // built as before.
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() throws E {
+                if (closed) {
+                    if (cursor < 2) {
+                        // The buffered boundary element has not been handed to the second part (which reads this
+                        // field when it delivers its first element) and never will be: released.
+                        next = null;
+                        hasNext = false;
+                    }
+
+                    return false;
+                }
+
                 return cursor < 2;
             }
 
@@ -9034,22 +12843,34 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     final List<T> list = new ArrayList<>();
 
                     while (iter.hasNext()) {
-                        next = iter.next();
+                        final T candidate = iter.next();
 
-                        if (!where.test(next)) {
-                            list.add(next);
+                        if (!where.test(candidate)) {
+                            list.add(candidate);
                         } else {
+                            next = candidate;
                             hasNext = true;
                             break;
                         }
                     }
 
-                    result = new Seq<>(Throwables.Iterator.of(list.iterator()), sorted, cmp, null);
+                    result = new Seq<>(Throwables.Iterator.of((T[]) list.toArray()), sorted, cmp, null);
                 } else {
-                    Throwables.Iterator<T, E> iterEx = iter;
+                    // deep review 2026-11-30 (round 16): when the scan of the first part ran into the end of the source, the
+                    // second part is empty and does not ask the source again, as in Stream.splitAt(Predicate) (it was the
+                    // source itself, so a source that reports its end once and then delivers more went on in it).
+                    Throwables.Iterator<T, E> iterEx = hasNext ? iter : Throwables.Iterator.empty();
 
                     if (hasNext) {
+                        // Handed over through a holder the iterator empties, not a captured local: javac keeps every
+                        // captured local in a final synthetic field (val$boundary) for the iterator's whole life, so the
+                        // consumed boundary element stayed reachable after first was cleared.
+                        final Holder<T> boundary = Holder.of(next);
+                        next = null;
+                        hasNext = false;
+
                         iterEx = new Throwables.Iterator<>() {
+                            private T first = boundary.getAndSet(null);
                             private boolean isFirst = true;
 
                             /**
@@ -9089,16 +12910,84 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                                 }
 
                                 if (isFirst) {
+                                    final T v = first;
+                                    first = null;
                                     isFirst = false;
-                                    return next;
+                                    return v;
                                 } else {
                                     return iter.next();
                                 }
                             }
-                        };
-                    }
 
-                    result = new Seq<>(iterEx, sorted, cmp, null);
+                            // deep review 2026-11-30 (round 10, P8): as the second part of Stream.splitAt(Predicate), the
+                            // source first: if its advance throws, the buffered element is kept (it was dropped before the
+                            // source was asked).
+                            @Override
+                            public void advance(final long n) throws E {
+                                if (n <= 0) {
+                                    return;
+                                }
+
+                                if (isFirst) {
+                                    if (n > 1) {
+                                        iter.advance(n - 1);
+                                    }
+
+                                    first = null;
+                                    isFirst = false;
+                                } else {
+                                    iter.advance(n);
+                                }
+                            }
+
+                            // deep review 2026-11-30 (round 15): as advance(n), telling whether the source reported its end
+                            // inside the skip (see mapFirst). Before the buffered first element is delivered: exactly
+                            // advance(n), which does not tell. sourceKind: 0 until looked up.
+                            private int sourceKind = 0;
+
+                            @Override
+                            boolean advanceReportingEnd(final long n) throws E {
+                                if (isFirst || n <= 0) {
+                                    advance(n);
+                                    return false;
+                                }
+
+                                if (sourceKind == 0) {
+                                    sourceKind = reportKind(iter);
+                                }
+
+                                return skipReportingEnd(iter, n, sourceKind);
+                            }
+
+                            // deep review 2026-11-30 (round 10, P8): as Stream.splitAt(Predicate): advance(n) is failure-atomic
+                            // whenever the source's is (the buffered element is dropped only after the source has
+                            // advanced), so skip(n)/limit/step over this part advance the source in one step instead of
+                            // reading it element by element.
+                            @Override
+                            boolean supportsFailureAtomicAdvance() throws E {
+                                return iter.supportsFailureAtomicAdvance();
+                            }
+
+                            @Override
+                            public long count() throws E {
+                                if (isFirst) {
+                                    final long tailCount = iter.count();
+                                    first = null;
+                                    isFirst = false;
+                                    return Math.addExact(tailCount, 1L);
+                                }
+
+                                return iter.count();
+                            }
+                        };
+
+                        final Deque<LocalRunnable> sourceCloseHandlers = new LocalArrayDeque<>(1);
+                        sourceCloseHandlers.add(closeSource);
+                        result = new Seq<>(iterEx, sorted, cmp, sourceCloseHandlers);
+                        sourceHandedOver = true;
+                    } else {
+                        result = new Seq<>(iterEx, sorted, cmp, null);
+                    }
                 }
 
                 cursor++;
@@ -9108,38 +12997,64 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
             @Override
             public long count() throws E {
-                if (cursor >= 2) {
+                if (cursor >= 2 || closed) {
                     return 0;
                 }
 
                 iter.count();
 
                 final long ret = 2 - cursor; //NOSONAR
+                next = null;
+                hasNext = false;
                 cursor = 2;
                 return ret;
             }
 
             @Override
             public void advance(final long n) throws E {
-                if (n <= 0 || cursor >= 2) {
+                if (n <= 0 || cursor >= 2 || closed) {
                     return;
                 } else if ((n == 1) && (cursor == 0)) {
                     while (iter.hasNext()) {
-                        next = iter.next();
+                        final T candidate = iter.next();
 
-                        if (where.test(next)) {
+                        if (where.test(candidate)) {
+                            next = candidate;
                             hasNext = true;
                             break;
                         }
                     }
                 } else {
-                    iter.advance(Long.MAX_VALUE);
+                    next = null;
+                    hasNext = false;
+                    // Loop until the source is drained. Previously a single iter.advance(Long.MAX_VALUE) was issued,
+                    // which leaves elements behind when the source holds more than Long.MAX_VALUE of them.
+                    // (An endless source can never be drained: this loop does not terminate for one.)
+                    while (iter.hasNext()) {
+                        iter.advance(Long.MAX_VALUE);
+                    }
                 }
 
                 cursor = n >= 2 ? 2 : cursor + (int) n;
             }
 
-        }, closeHandlersForNewSeq());
+            @Override
+            protected void closeResourceInternal() {
+                closed = true;
+            }
+
+            // The only close handler of the returned sequence (round 20), as in splitAt(int).
+            @Override
+            public void run() {
+                closeResource();
+
+                if (!sourceHandedOver) {
+                    closeSource.run();
+                }
+            }
+        };
+
+        return create(splitIter, splitIter);
     }
 
     /**
@@ -9244,6 +13159,11 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * // windows contains: ["1,2,3", "2,3,4", "3,4,5"]
      * }</pre>
      *
+     * <p>The collector's {@code supplier()}, {@code accumulator()} and {@code characteristics()} accessors, and its
+     * {@code finisher()} unless it declares {@code IDENTITY_FINISH}, are read when this stage is created. If an
+     * accessor throws, this sequence is closed before the original failure is rethrown; distinct close failures are
+     * suppressed on it. Element processing remains lazy.</p>
+     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; buffers one window at a time.
      *
      * @param <R> the type of the resulting elements
@@ -9297,7 +13217,11 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; buffers one window at a time.
      *
      * <p>During manual iteration, if {@code hasNext()} or {@code next()} encounters a
-     * source failure while skipping the gap between windows, the next such call resumes the unfinished gap.</p>
+     * source failure while skipping the gap between windows, the next such call resumes the unfinished gap. Closing
+     * the window sequence stops that traversal: it then reports no further window and releases the buffered overlap.</p>
+     *
+     * <p>A gap between two windows ({@code increment > windowSize}) that runs into the end of the source ends the
+     * sequence: the source is not asked again, and the iterator of the sequence stays ended.</p>
      *
      * @param windowSize the size of the sliding window, must be greater than 0
      * @param increment the increment by which the window moves forward, must be greater than 0
@@ -9339,7 +13263,11 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; buffers one window at a time.
      *
      * <p>During manual iteration, if {@code hasNext()} or {@code next()} encounters a
-     * source failure while skipping the gap between windows, the next such call resumes the unfinished gap.</p>
+     * source failure while skipping the gap between windows, the next such call resumes the unfinished gap. Closing
+     * the window sequence stops that traversal: it then reports no further window and releases the buffered overlap.</p>
+     *
+     * <p>A gap between two windows ({@code increment > windowSize}) that runs into the end of the source ends the
+     * sequence: the source is not asked again, and the iterator of the sequence stays ended.</p>
      *
      * @param <C> the type of the collection to be returned for each window
      * @param windowSize the size of the sliding window, must be greater than 0
@@ -9366,7 +13294,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         final boolean isDefaultListFactory = collectionSupplier == IntFunctions.ofList();
 
-        return create(new Throwables.Iterator<>() {
+        final SelfClosingIterator<C, E> iter = new SelfClosingIterator<>() {
             /**
              * The overlap carried into the next window. An ArrayDeque rather than a LinkedList: no node is allocated per
              * element passing through. ArrayDeque rejects null, so a null element is stored as the private NONE sentinel
@@ -9374,17 +13302,71 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
              */
             private Deque<Object> queue = null;
             private ArrayList<T> reusableBuffer = null;
+            // deep review 2026-11-30 (round 14, H5): -1 once a gap skip has run into the end of the source: the iteration
+            // has ended, and hasNext()/count()/advance(n) do not ask the source again (hasNext() asked it once more, so a
+            // source that reports its end once and then delivers more went on after the gap). A value rather than a flag,
+            // so that the window path tests nothing new (remainingGap != 0 instead of > 0).
             private int remainingGap = 0;
+            // Set by closeResource(): a stage traversed after close() reports no further chunks/windows, so its storage can
+            // be released then without producing a wrong (overlap-less) window. A buffered consumer can close it on a different thread.
+            private volatile boolean closed = false;
 
-            @Override
-            public boolean hasNext() throws E {
-                if (remainingGap > 0) {
-                    while (remainingGap > 0 && elements.hasNext()) {
+            // deep review 2026-11-30 (round 4): a plain copy of closed for the gap skip, set by closeResourceInternal().
+            private boolean closedMirror = false;
+
+            // deep review 2026-11-30 (round 4): the gap between two windows used to read the volatile flag twice per
+            // skipped element, which made sliding(2, 64) twice as slow as the skip itself. The skip now reads the plain
+            // mirror per element - so a close made on this thread (by the source or an upstream callback) still stops it
+            // at once, before the next element is asked for - and the volatile flag once per GAP_CLOSED_CHECK_INTERVAL
+            // skipped elements, so a close from another thread is seen within that many further elements. A source
+            // failure still leaves the unfinished rest of the gap for the next call. Kept out of hasNext() so that the
+            // gap-less case pays nothing for it (a larger hasNext() measured slower for sliding(4, 1, Collector)).
+            // Returns false if the source has ended inside the gap, now or before (round 14, H5: remainingGap is then -1).
+            private boolean skipGap() throws E {
+                if (remainingGap < 0) {
+                    return false;
+                }
+
+                while (remainingGap > 0) {
+                    final int stop = Math.max(0, remainingGap - GAP_CLOSED_CHECK_INTERVAL);
+
+                    while (remainingGap > stop && !closedMirror && elements.hasNext() && !closedMirror) {
                         elements.next();
                         remainingGap--;
                     }
 
-                    remainingGap = 0;
+                    if (remainingGap > stop && !closedMirror) { // the source has ended: it is not asked again
+                        remainingGap = -1;
+                        return false;
+                    }
+
+                    if (remainingGap > stop || closed) { // the sequence was closed meanwhile
+                        break;
+                    }
+                }
+
+                remainingGap = 0;
+                return true;
+            }
+
+            private void endInGap() {
+                remainingGap = -1;
+                queue = null;
+                reusableBuffer = null;
+            }
+
+            @Override
+            public boolean hasNext() throws E {
+                if (closed) {
+                    queue = null;
+                    reusableBuffer = null;
+                    return false;
+                }
+
+                if (remainingGap != 0 && !skipGap()) {
+                    queue = null;
+                    reusableBuffer = null;
+                    return false;
                 }
 
                 // Seq.of(1, 2, 3).sliding(2, 1) will return [[1, 2], [2, 3]], not [[1, 2], [2, 3], [3]]
@@ -9393,7 +13375,17 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 // Not really, because elements.hasNext() is used to check if there are more elements to process.
                 // In first case, elements.hasNext() will return false after processing [2, 3], so hasNext will return false.
                 // In second case, elements.hasNext() will return true before processing the first element, so the partial window [1] is emitted.
-                return elements.hasNext(); // || (queue != null && !queue.isEmpty());
+                // As Stream.sliding (r166): release the overlap deque at the end of the source. count()/advance()
+                // already handle queue == null, and next() throws NoSuchElementException before touching it.
+                // closed is re-checked after elements.hasNext(): an upstream callback may close this sequence there.
+                final boolean more = !closed && elements.hasNext() && !closed; // || (queue != null && !queue.isEmpty());
+
+                if (!more) {
+                    queue = null;
+                    reusableBuffer = null;
+                }
+
+                return more;
             }
 
             /**
@@ -9408,39 +13400,50 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                if (queue == null) {
-                    queue = new ArrayDeque<>();
+                // Read once: close() may null the field (it releases the overlap).
+                Deque<Object> q = queue;
+
+                if (increment < windowSize && q == null) {
+                    queue = q = new ArrayDeque<>();
+                    if (closed) {
+                        queue = null;
+                    }
                 }
 
                 // See split(int, IntFunction): fill a growable buffer, then hand the supplier the exact window length.
                 final ArrayList<T> result;
 
-                if (isDefaultListFactory || reusableBuffer == null) {
+                final ArrayList<T> scratch = reusableBuffer; // read once: close() may null the field
+
+                if (isDefaultListFactory || scratch == null) {
                     result = new ArrayList<>(Math.min(windowSize, MAX_INITIAL_CHUNK_CAPACITY));
 
                     if (!isDefaultListFactory) {
                         reusableBuffer = result;
+                        if (closed) {
+                            reusableBuffer = null;
+                        }
                     }
                 } else {
-                    result = reusableBuffer;
+                    result = scratch;
                     // Cleared BEFORE filling, so a window left half-filled by a source failure cannot leak into this one.
                     result.clear();
                 }
 
                 int cnt = 0;
 
-                if (queue.size() > 0 && increment < windowSize) {
-                    cnt = queue.size();
+                if (increment < windowSize && q.size() > 0) {
+                    cnt = q.size();
 
-                    for (final Object e : queue) {
+                    for (final Object e : q) {
                         result.add(e == NONE ? null : (T) e);
                     }
 
-                    if (queue.size() <= increment) {
-                        queue.clear();
+                    if (q.size() <= increment) {
+                        q.clear();
                     } else {
                         for (int i = 0; i < increment; i++) {
-                            queue.removeFirst();
+                            q.removeFirst();
                         }
                     }
                 }
@@ -9453,11 +13456,24 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     cnt++;
 
                     if (cnt > increment) {
-                        queue.add(next == null ? NONE : next);
+                        q.add(next == null ? NONE : next);
+                    }
+
+                    if ((cnt & (FILL_CLOSED_CHECK_INTERVAL - 1)) == 0 && closed) {
+                        endInGap();
+                        break;
                     }
                 }
 
-                remainingGap = Math.max(0, increment - windowSize);
+                // deep review 2026-11-30 (round 21): a window cut short by the end of the source is the last one: the end
+                // is latched as for a gap (round 14, H5: remainingGap = -1), so that hasNext()/count()/advance(n) do not
+                // ask the source again (hasNext() asked it once more, so a source that reports its end once and then
+                // delivers more went on after the short window).
+                if (cnt < windowSize) {
+                    endInGap();
+                } else {
+                    remainingGap = Math.max(0, increment - windowSize);
+                }
 
                 if (isDefaultListFactory) {
                     // Same as split(int, IntFunction): drop the spare capacity of a short or grown window (no-op when full).
@@ -9471,70 +13487,117 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     window.addAll(result);
                     return window;
                 } finally {
+                    // See split(int, IntFunction): reused for the next window, released by hasNext() at the end of the source
+                    // and by close().
                     result.clear();
+
+                    if (closed) {
+                        reusableBuffer = null;
+                        queue = null;
+                    }
                 }
             }
 
             @Override
             public long count() throws E {
-                final int prevSize = increment >= windowSize ? 0 : (queue == null ? 0 : queue.size());
-                long len = elements.count();
-
-                if (remainingGap > 0) {
-                    // Gap elements between windows must not be counted as starting an extra window.
-                    len = Math.max(0, len - remainingGap);
+                if (closed || remainingGap < 0) { // round 14 (H5): or a gap has run into the end of the source
+                    endInGap();
+                    return 0;
                 }
 
-                final long result = countSlidingWindows(len, windowSize, increment, prevSize);
-
-                if (queue != null) {
-                    queue.clear();
+                if (remainingGap != 0 && !hasNext()) {
+                    return 0;
                 }
 
-                remainingGap = 0;
-                return result;
+                final Deque<Object> q = queue;
+                final int prevSize = increment >= windowSize ? 0 : (q == null ? 0 : q.size());
+                final long len = elements.count();
+                endInGap();
+
+                if (len == 0) {
+                    return 0;
+                }
+
+                return countSlidingWindows(len, windowSize, increment, prevSize);
             }
 
             @Override
             public void advance(final long n) throws E {
-                if (n <= 0) {
+                if (closed || n <= 0 || remainingGap < 0) { // round 14 (H5): see count()
+                    return;
+                }
+
+                if (remainingGap != 0 && !hasNext()) {
                     return;
                 }
 
                 if (increment >= windowSize) {
                     //noinspection DuplicateExpressions
-                    advanceSource(elements, n, increment, 0);
+                    if (advanceSource(elements, n, increment, 0, () -> closed)) {
+                        endInGap();
+                    }
                 } else {
-                    final int prevSize = queue == null ? 0 : queue.size(); //NOSONAR
+                    Deque<Object> q = queue;
+                    final int prevSize = q == null ? 0 : q.size();
 
                     if (n <= Long.MAX_VALUE / increment && n * increment < prevSize) {
                         final long m = n * increment;
                         for (int i = 0; i < m; i++) {
-                            queue.removeFirst();
+                            q.removeFirst();
                         }
                     } else {
-                        if (N.notEmpty(queue)) {
-                            queue.clear();
+                        if (q != null) {
+                            q.clear();
                         }
 
-                        advanceSource(elements, n, increment, prevSize);
+                        if (advanceSource(elements, n, increment, prevSize, () -> closed)) {
+                            endInGap();
+                            return;
+                        }
+                    }
+
+                    // An upstream advance or read can close this stage and detach its overlap.
+                    if (closed) {
+                        endInGap();
+                        return;
+                    }
+
+                    if (q == null) {
+                        queue = q = new ArrayDeque<>();
+                        if (closed) {
+                            queue = null;
+                            return;
+                        }
+                    }
+
+                    final int countToKeepInQueue = windowSize - increment;
+                    int cnt = q.size();
+
+                    while (cnt < countToKeepInQueue && !closed && elements.hasNext() && !closed) {
+                        final T next = elements.next();
+                        q.add(next == null ? NONE : next);
+                        cnt++;
+                    }
+
+                    if (cnt < countToKeepInQueue || closed) {
+                        endInGap();
                     }
                 }
-
-                if (queue == null) {
-                    queue = new ArrayDeque<>();
-                }
-
-                final int countToKeepInQueue = windowSize - increment;
-                int cnt = queue.size();
-
-                while (cnt < countToKeepInQueue && elements.hasNext()) {
-                    final T next = elements.next();
-                    queue.add(next == null ? NONE : next);
-                    cnt++;
-                }
             }
-        }, closeHandlersForNewSeq());
+
+            // The staging buffer is reused between chunks/windows and released at the end of the source; release it
+            // on close too, so a stage retained after a short-circuiting terminal (first(), count() after one chunk)
+            // does not keep a large backing array alive.
+            @Override
+            protected void closeResourceInternal() {
+                closedMirror = true;
+                closed = true;
+                reusableBuffer = null;
+                queue = null;
+            }
+        };
+
+        return create(iter, closeHandlersForNewSeq(iter));
     }
 
     /**
@@ -9559,10 +13622,19 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * Seq.of(1, 2, 3, 4, 5).sliding(3, 2, Collectors.summingInt(i -> i)).toList();  // returns [6, 12] (sum of [1,2,3] and [3,4,5])
      * }</pre>
      *
+     * <p>The collector's {@code supplier()}, {@code accumulator()} and {@code characteristics()} accessors, and its
+     * {@code finisher()} unless it declares {@code IDENTITY_FINISH}, are read when this stage is created. If an
+     * accessor throws, this sequence is closed before the original failure is rethrown; distinct close failures are
+     * suppressed on it. Element processing remains lazy.</p>
+     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; buffers one window at a time.
      *
      * <p>During manual iteration, if {@code hasNext()} or {@code next()} encounters a
-     * source failure while skipping the gap between windows, the next such call resumes the unfinished gap.</p>
+     * source failure while skipping the gap between windows, the next such call resumes the unfinished gap. Closing
+     * the window sequence stops that traversal: it then reports no further window and releases the buffered overlap.</p>
+     *
+     * <p>A gap between two windows ({@code increment > windowSize}) that runs into the end of the source ends the
+     * sequence: the source is not asked again, and the iterator of the sequence stays ended.</p>
      *
      * @param <R> the type of the result produced by the collector
      * @param windowSize the size of the sliding window, must be greater than 0
@@ -9586,26 +13658,74 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         final CollectorParts<T, R> parts = collectorParts(collector);
         final Supplier<Object> supplier = parts.supplier();
         final BiConsumer<Object, ? super T> accumulator = parts.accumulator();
-        final Function<Object, R> finisher = parts.finisher();
 
-        return create(new Throwables.Iterator<>() {
+        final SelfClosingIterator<R, E> iter = new SelfClosingIterator<>() {
             /**
              * The overlap carried into the next window. An ArrayDeque rather than a LinkedList: no node is allocated per
              * element passing through. ArrayDeque rejects null, so a null element is stored as the private NONE sentinel
              * and restored on the way out.
              */
             private Deque<Object> queue = null;
+            // deep review 2026-11-30 (round 14, H5): -1 once a gap skip has run into the end of the source; see
+            // sliding(int, int, IntFunction).
             private int remainingGap = 0;
+            // Set by closeResource(): a stage traversed after close() reports no further chunks/windows, so its storage can
+            // be released then without producing a wrong (overlap-less) window. A buffered consumer can close it on a different thread.
+            private volatile boolean closed = false;
 
-            @Override
-            public boolean hasNext() throws E {
-                if (remainingGap > 0) {
-                    while (remainingGap > 0 && elements.hasNext()) {
+            // deep review 2026-11-30 (round 4): a plain copy of closed for the gap skip, set by closeResourceInternal().
+            private boolean closedMirror = false;
+
+            // deep review 2026-11-30 (round 4): the gap between two windows used to read the volatile flag twice per
+            // skipped element, which made sliding(2, 64) twice as slow as the skip itself. The skip now reads the plain
+            // mirror per element - so a close made on this thread (by the source or an upstream callback) still stops it
+            // at once, before the next element is asked for - and the volatile flag once per GAP_CLOSED_CHECK_INTERVAL
+            // skipped elements, so a close from another thread is seen within that many further elements. A source
+            // failure still leaves the unfinished rest of the gap for the next call. Kept out of hasNext() so that the
+            // gap-less case pays nothing for it (a larger hasNext() measured slower for sliding(4, 1, Collector)).
+            // Returns false if the source has ended inside the gap, now or before (round 14, H5: remainingGap is then -1).
+            private boolean skipGap() throws E {
+                if (remainingGap < 0) {
+                    return false;
+                }
+
+                while (remainingGap > 0) {
+                    final int stop = Math.max(0, remainingGap - GAP_CLOSED_CHECK_INTERVAL);
+
+                    while (remainingGap > stop && !closedMirror && elements.hasNext() && !closedMirror) {
                         elements.next();
                         remainingGap--;
                     }
 
-                    remainingGap = 0;
+                    if (remainingGap > stop && !closedMirror) { // the source has ended: it is not asked again
+                        remainingGap = -1;
+                        return false;
+                    }
+
+                    if (remainingGap > stop || closed) { // the sequence was closed meanwhile
+                        break;
+                    }
+                }
+
+                remainingGap = 0;
+                return true;
+            }
+
+            private void endInGap() {
+                remainingGap = -1;
+                queue = null;
+            }
+
+            @Override
+            public boolean hasNext() throws E {
+                if (closed) {
+                    queue = null;
+                    return false;
+                }
+
+                if (remainingGap != 0 && !skipGap()) {
+                    queue = null;
+                    return false;
                 }
 
                 // Seq.of(1, 2, 3).sliding(2, 1) will return [[1, 2], [2, 3]], not [[1, 2], [2, 3], [3]]
@@ -9614,7 +13734,16 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 // Not really, because elements.hasNext() is used to check if there are more elements to process.
                 // In first case, elements.hasNext() will return false after processing [2, 3], so hasNext will return false.
                 // In second case, elements.hasNext() will return true before processing the first element, so the partial window [1] is emitted.
-                return elements.hasNext(); // || (queue != null && !queue.isEmpty());
+                // As Stream.sliding (r166): release the overlap deque at the end of the source. count()/advance()
+                // already handle queue == null, and next() throws NoSuchElementException before touching it.
+                // closed is re-checked after elements.hasNext(): an upstream callback may close this sequence there.
+                final boolean more = !closed && elements.hasNext() && !closed; // || (queue != null && !queue.isEmpty());
+
+                if (!more) {
+                    queue = null;
+                }
+
+                return more;
             }
 
             /**
@@ -9629,25 +13758,36 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                if (increment < windowSize && queue == null) {
-                    queue = new ArrayDeque<>();
+                // Read once: close() may null the field (it releases the overlap).
+                Deque<Object> q = queue;
+
+                if (increment < windowSize && q == null) {
+                    queue = q = new ArrayDeque<>();
+                    if (closed) {
+                        queue = null;
+                    }
                 }
 
                 final Object container = supplier.get();
                 int cnt = 0;
 
-                if (increment < windowSize && queue.size() > 0) {
-                    cnt = queue.size();
+                if (increment < windowSize && q.size() > 0) {
+                    cnt = q.size();
+                    int copied = 0;
 
-                    for (final Object e : queue) {
+                    for (final Object e : q) {
                         accumulator.accept(container, e == NONE ? null : (T) e);
+                        if ((++copied & (FILL_CLOSED_CHECK_INTERVAL - 1)) == 0 && closed) {
+                            endInGap();
+                            return parts.finish(container);
+                        }
                     }
 
-                    if (queue.size() <= increment) {
-                        queue.clear();
+                    if (q.size() <= increment) {
+                        q.clear();
                     } else {
                         for (int i = 0; i < increment; i++) {
-                            queue.removeFirst();
+                            q.removeFirst();
                         }
                     }
                 }
@@ -9660,75 +13800,125 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     cnt++;
 
                     if (cnt > increment) {
-                        queue.add(next == null ? NONE : next);
+                        q.add(next == null ? NONE : next);
+                    }
+
+                    if ((cnt & (FILL_CLOSED_CHECK_INTERVAL - 1)) == 0 && closed) {
+                        endInGap();
+                        break;
                     }
                 }
 
-                remainingGap = Math.max(0, increment - windowSize);
+                // deep review 2026-11-30 (round 21): a window cut short by the end of the source is the last one: the end
+                // is latched as for a gap (round 14, H5: remainingGap = -1), so that hasNext()/count()/advance(n) do not
+                // ask the source again (hasNext() asked it once more, so a source that reports its end once and then
+                // delivers more went on after the short window).
+                if (cnt < windowSize) {
+                    endInGap();
+                } else {
+                    remainingGap = Math.max(0, increment - windowSize);
+                }
 
-                return finisher.apply(container);
+                return parts.finish(container);
             }
 
             @Override
             public long count() throws E {
-                final int prevSize = increment >= windowSize ? 0 : (queue == null ? 0 : queue.size());
-                long len = elements.count();
-
-                if (remainingGap > 0) {
-                    // Gap elements between windows must not be counted as starting an extra window.
-                    len = Math.max(0, len - remainingGap);
+                if (closed || remainingGap < 0) { // round 14 (H5): or a gap has run into the end of the source
+                    endInGap();
+                    return 0;
                 }
 
-                final long result = countSlidingWindows(len, windowSize, increment, prevSize);
-
-                if (queue != null) {
-                    queue.clear();
+                if (remainingGap != 0 && !hasNext()) {
+                    return 0;
                 }
 
-                remainingGap = 0;
-                return result;
+                final Deque<Object> q = queue;
+                final int prevSize = increment >= windowSize ? 0 : (q == null ? 0 : q.size());
+                final long len = elements.count();
+                endInGap();
+
+                if (len == 0) {
+                    return 0;
+                }
+
+                return countSlidingWindows(len, windowSize, increment, prevSize);
             }
 
             @Override
             public void advance(final long n) throws E {
-                if (n <= 0) {
+                if (closed || n <= 0 || remainingGap < 0) { // round 14 (H5): see count()
+                    return;
+                }
+
+                if (remainingGap != 0 && !hasNext()) {
                     return;
                 }
 
                 if (increment >= windowSize) {
                     //noinspection DuplicateExpressions
-                    advanceSource(elements, n, increment, 0);
+                    if (advanceSource(elements, n, increment, 0, () -> closed)) {
+                        endInGap();
+                    }
                 } else {
-                    final int prevSize = queue == null ? 0 : queue.size(); //NOSONAR
+                    Deque<Object> q = queue;
+                    final int prevSize = q == null ? 0 : q.size();
 
                     if (n <= Long.MAX_VALUE / increment && n * increment < prevSize) {
                         final long m = n * increment;
                         for (int i = 0; i < m; i++) {
-                            queue.removeFirst();
+                            q.removeFirst();
                         }
                     } else {
-                        if (N.notEmpty(queue)) {
-                            queue.clear();
+                        if (q != null) {
+                            q.clear();
                         }
 
-                        advanceSource(elements, n, increment, prevSize);
+                        if (advanceSource(elements, n, increment, prevSize, () -> closed)) {
+                            endInGap();
+                            return;
+                        }
+                    }
+
+                    // An upstream advance or read can close this stage and detach its overlap.
+                    if (closed) {
+                        endInGap();
+                        return;
+                    }
+
+                    if (q == null) {
+                        queue = q = new ArrayDeque<>();
+                        if (closed) {
+                            queue = null;
+                            return;
+                        }
+                    }
+
+                    final int countToKeepInQueue = windowSize - increment;
+                    int cnt = q.size();
+
+                    while (cnt < countToKeepInQueue && !closed && elements.hasNext() && !closed) {
+                        final T next = elements.next();
+                        q.add(next == null ? NONE : next);
+                        cnt++;
+                    }
+
+                    if (cnt < countToKeepInQueue || closed) {
+                        endInGap();
                     }
                 }
-
-                if (queue == null) {
-                    queue = new ArrayDeque<>();
-                }
-
-                final int countToKeepInQueue = windowSize - increment;
-                int cnt = queue.size();
-
-                while (cnt < countToKeepInQueue && elements.hasNext()) {
-                    final T next = elements.next();
-                    queue.add(next == null ? NONE : next);
-                    cnt++;
-                }
             }
-        }, closeHandlersForNewSeq());
+
+            // As in sliding(int, int, IntFunction): the overlap is released on close too.
+            @Override
+            protected void closeResourceInternal() {
+                closedMirror = true;
+                closed = true;
+                queue = null;
+            }
+        };
+
+        return create(iter, closeHandlersForNewSeq(iter));
     }
 
     /**
@@ -9772,9 +13962,15 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             return create(elements, sorted, cmp, closeHandlersForNewSeq());
         }
 
-        return create(new Throwables.Iterator<>() {
+        return create(new TerminalCountIterator<T, E>() {
             private long remaining = n;
 
+            // deep review 2026-11-30 (round 16): -1 once the walk over the skipped elements has run into the end of the
+            // source: the sequence has ended, and the source is not asked again (as Stream.skip). A bulk advance of a
+            // failure-atomic source does not tell where it stopped: the source is asked as before after it.
+            // Deep review 2026-11-30 (round 21): also -1 once this sequence has been closed while the walk was under
+            // way, checked at the re-check point below (as Stream.skip): a reader thread of a downstream buffered()
+            // runs the walk, where nothing else stops it.
             private void skipElements() throws E {
                 if (remaining > 0) {
                     if (elements.supportsFailureAtomicAdvance()) {
@@ -9783,6 +13979,27 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                         while (remaining > 0 && elements.hasNext()) {
                             elements.next();
                             remaining--;
+
+                            // Re-check every 1024 elements, as Stream.skip does: a source can become failure-atomic
+                            // part-way (cycled() once its first round is cached), and the rest is then skipped by one
+                            // advance() instead of element by element.
+                            if ((remaining & 1023) == 0 && remaining > 0) {
+                                if (elements.supportsFailureAtomicAdvance()) {
+                                    elements.advance(remaining);
+                                    remaining = 0;
+                                    break;
+                                }
+
+                                if (Seq.this.isClosed()) { // round 21
+                                    remaining = -1;
+                                    return;
+                                }
+                            }
+                        }
+
+                        if (remaining > 0) {
+                            remaining = -1; // the source has ended inside the skip
+                            return;
                         }
                     }
                     remaining = 0;
@@ -9792,18 +14009,73 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             @Override
             public long count() throws E {
                 skipElements();
-                return elements.count();
+                return remaining < 0 ? 0 : elements.count();
+            }
+
+            // deep review 2026-11-30 (round 10, P7): as Stream.skip's countForTerminal, the terminal count() folds the
+            // prefix into the upstream's own count(), which counts the rest anyway, instead of reading the prefix
+            // through next(): split(100).skip(19000).count() no longer builds 19000 chunks. The prefix is then subject to
+            // that count's callback contract like the rest. Only for the terminal count(), which closes the sequence
+            // afterwards: count() above keeps the skip progress of a failed read for a retry, which a failed fold
+            // cannot know.
+            @Override
+            long countForTerminal() throws E {
+                if (remaining < 0) { // round 16: the source has ended inside the skip
+                    return 0;
+                }
+
+                if (remaining > 0 && !elements.supportsFailureAtomicAdvance()) {
+                    final long skipped = remaining;
+                    remaining = 0;
+                    // The upstream is counted from a call site of this stage (an adjacent skip folds its own prefix),
+                    // not from a helper shared by every Seq.count(): the JIT then inlines the upstream's count() as
+                    // before (through a shared helper, map(..).skip(1000).count() measured up to 40% slower in a JVM
+                    // that runs several pipelines).
+                    final long total = elements instanceof TerminalCountIterator<T, E> upstream ? upstream.countForTerminal() : elements.count();
+                    return total > skipped ? total - skipped : 0;
+                }
+
+                skipElements();
+                return remaining < 0 ? 0 : elements.count();
+            }
+
+            // deep review 2026-11-30 (round 10, P7): as Stream.skip, the upstream's own bulk toArray()/toList() once the
+            // prefix is skipped, instead of the inherited loop over hasNext()/next(): the same elements are read.
+            @Override
+            public Object[] toArray() throws E {
+                skipElements();
+                return remaining < 0 ? N.EMPTY_OBJECT_ARRAY : elements.toArray();
+            }
+
+            @Override
+            public List<T> toList() throws E {
+                skipElements();
+                return remaining < 0 ? new ArrayList<>() : elements.toList();
             }
 
             @Override
             public boolean hasNext() throws E {
-                skipElements();
+                if (remaining != 0) {
+                    skipElements();
+
+                    if (remaining < 0) {
+                        return false;
+                    }
+                }
+
                 return elements.hasNext();
             }
 
             @Override
             public T next() throws E {
-                skipElements();
+                if (remaining != 0) {
+                    skipElements();
+
+                    if (remaining < 0) {
+                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                    }
+                }
+
                 return elements.next();
             }
 
@@ -9818,13 +14090,57 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     return;
                 }
                 skipElements();
+                if (remaining < 0) { // round 16: the source has ended inside the skip
+                    return;
+                }
                 if (elements.supportsFailureAtomicAdvance()) {
                     elements.advance(count);
                 } else {
                     super.advance(count);
                 }
             }
+
+            // deep review 2026-11-30 (round 15): as advance(count), telling whether the upstream reported its end inside
+            // the skip (see mapFirst): the upstream's own report over a failure-atomic upstream, this iterator's own walk
+            // (the calls of super.advance(count), counted) over any other.
+            @Override
+            boolean advanceReportingEnd(final long count) throws E {
+                if (count <= 0) {
+                    return false;
+                }
+
+                skipElements();
+
+                if (remaining < 0) { // round 16: the source has ended inside the skip
+                    return true;
+                }
+
+                return elements.supportsFailureAtomicAdvance() ? elements.advanceReportingEnd(count) : walkReportingEnd(count);
+            }
         }, sorted, cmp, closeHandlersForNewSeq());
+    }
+
+    /**
+     * An iterator whose terminal {@link Seq#count()} can be cheaper than its {@link #count()}, as the
+     * {@code countForTerminal()} of Stream's iterators: {@link Seq#skip(long)}'s, which then folds its prefix into the
+     * upstream's own count.
+     *
+     * <p>deep review 2026-11-30 (round 10, P7). {@code count()} keeps its contract for every other caller (a downstream
+     * stage, or a retry through the iterator after a failure); {@code countForTerminal()} is called only by the terminal
+     * {@code count()}, which closes the sequence afterwards, also when it fails.</p>
+     *
+     * @param <T> the element type
+     * @param <E> the exception type
+     */
+    private abstract static class TerminalCountIterator<T, E extends Exception> extends Throwables.Iterator<T, E> {
+
+        /**
+         * Counts the remaining elements for the terminal {@code count()}.
+         *
+         * @return the number of remaining elements
+         * @throws E if the upstream fails
+         */
+        abstract long countForTerminal() throws E;
     }
 
     /**
@@ -9928,8 +14244,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * If source traversal fails while the buffer is being filled during manual iteration,
      * successfully buffered elements are retained and filling resumes on the next access.
      *
-     * <br />
-     * This is an intermediate operation and will not close the sequence.
+     * <p>This is an intermediate operation and will not close the sequence.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9963,25 +14278,64 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             return create(elements, sorted, cmp, closeHandlersForNewSeq());
         }
 
-        return create(new Throwables.Iterator<>() {
+        final SelfClosingIterator<T, E> iter = new SelfClosingIterator<>() {
             /**
              * An ArrayDeque rather than a LinkedList: no node is allocated per element passing through. ArrayDeque
              * rejects null, so a null element is stored as the private NONE sentinel and restored on the way out.
+             * Created by the first hasNext(); released by close().
              */
             private Deque<Object> deque = null;
+            // deep review 2026-11-30 (round 9, B1): set by closeResourceInternal(), as in split(int, IntFunction) and
+            // sliding(..), which also releases the buffered tail. An iterator obtained before close() reports no further
+            // element: hasNext() finds the deque released, and reads the plain mirror once after asking the source (an
+            // upstream callback may close this sequence there). The fill of the first n elements, which emits nothing,
+            // reads the mirror per pulled element and the volatile flag once per FILL_CLOSED_CHECK_INTERVAL pulls.
+            private volatile boolean closed = false;
+            private boolean closedMirror = false;
 
             @Override
             public boolean hasNext() throws E {
-                if (deque == null) {
-                    deque = new ArrayDeque<>();
+                Deque<Object> q = deque;
+
+                if (q == null) {
+                    if (closed) {
+                        return false;
+                    }
+
+                    deque = q = new ArrayDeque<>();
                 }
 
-                while (deque.size() < n && elements.hasNext()) {
+                if (q.size() < n && !fill(q)) {
+                    return false;
+                }
+
+                // closedMirror is re-checked after elements.hasNext(): an upstream callback may close this sequence there.
+                return elements.hasNext() && !closedMirror;
+            }
+
+            // Reads until q holds n elements. Returns false if the source has ended - a short source leaves a partial
+            // tail (kept, never emitted); each later hasNext() polls it once - or the sequence was closed meanwhile.
+            private boolean fill(final Deque<Object> q) throws E {
+                int pulls = 0;
+
+                while (q.size() < n) {
+                    if (closedMirror || !elements.hasNext()) {
+                        return false;
+                    }
+
                     final T next = elements.next();
-                    deque.offerLast(next == null ? NONE : next);
+                    q.offerLast(next == null ? NONE : next);
+
+                    if (++pulls == FILL_CLOSED_CHECK_INTERVAL) {
+                        if (closed) {
+                            return false;
+                        }
+
+                        pulls = 0;
+                    }
                 }
 
-                return elements.hasNext();
+                return !closedMirror; // the last element read may have closed this sequence
             }
 
             /**
@@ -9996,14 +14350,47 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final T next = elements.next();
-                deque.offerLast(next == null ? NONE : next);
+                // Read once, before the source: close() releases it (round 9, B1). Null only after a close() from
+                // another thread; a close() during elements.next() still completes this call.
+                final Deque<Object> q = deque;
 
-                final Object first = deque.pollFirst();
+                if (q == null) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                final T next = elements.next();
+                final Object first = q.pollFirst();
+                q.offerLast(next == null ? NONE : next);
                 return first == NONE ? null : (T) first;
             }
 
-        }, sorted, cmp, closeHandlersForNewSeq());
+            @Override
+            public long count() throws E {
+                if (closed) {
+                    return 0;
+                }
+
+                final Deque<Object> q = deque;
+                final int buffered = q == null ? 0 : q.size();
+                final long remaining = elements.count();
+
+                if (q != null) {
+                    q.clear();
+                }
+
+                final long needToSkip = (long) n - buffered;
+                return closed || remaining <= needToSkip ? 0 : remaining - needToSkip;
+            }
+
+            @Override
+            protected void closeResourceInternal() {
+                closedMirror = true;
+                closed = true;
+                deque = null;
+            }
+        };
+
+        return create(iter, sorted, cmp, closeHandlersForNewSeq(iter));
     }
 
     /**
@@ -10012,10 +14399,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * This is a short-circuiting stateful intermediate operation.
      *
      * <p>During manual iteration, only successful source reads use up the limit. If traversal fails,
-     * successfully consumed elements still count toward the limit when iteration is retried.
+     * successfully consumed elements still count toward the limit when iteration is retried.</p>
      *
-     * <br />
-     * This is an intermediate operation and will not close the sequence.
+     * <p>This is an intermediate operation and will not close the sequence.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -10044,6 +14430,10 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         assertNotClosed();
 
         checkArgNotNegative(maxSize, cs.maxSize);
+
+        if (maxSize == 0) {
+            return create(Throwables.Iterator.empty(), sorted, cmp, closeHandlersForNewSeq());
+        }
 
         return create(new Throwables.Iterator<>() {
             private long cnt = 0;
@@ -10090,6 +14480,26 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 cnt = n >= maxSize - cnt ? maxSize : cnt + n;
             }
 
+            // deep review 2026-11-30 (round 15): as advance(n), telling whether the upstream reported its end inside the
+            // skip (see mapFirst): this iterator's own walk over an upstream that is not failure-atomic (the calls of
+            // super.advance(n), counted), the upstream's own report over one that is.
+            @Override
+            boolean advanceReportingEnd(final long n) throws E {
+                if (n <= 0 || cnt >= maxSize) {
+                    return false;
+                }
+
+                if (!elements.supportsFailureAtomicAdvance()) {
+                    return walkReportingEnd(n);
+                }
+
+                final boolean ended = elements.advanceReportingEnd(N.min(n, maxSize - cnt));
+
+                cnt = n >= maxSize - cnt ? maxSize : cnt + n;
+
+                return ended;
+            }
+
         }, sorted, cmp, closeHandlersForNewSeq());
     }
 
@@ -10124,8 +14534,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *    .toList();   // returns [4, 5]
      * }</pre>
      *
-     * <br />
-     * This is an intermediate operation and will not close the sequence.
+     * <p>This is an intermediate operation and will not close the sequence.</p>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; does not buffer elements in memory.
      *
@@ -10142,6 +14551,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     @IntermediateOp
     public Seq<T, E> skipAndLimit(final long offset, final long maxSize) throws IllegalStateException, IllegalArgumentException {
         assertNotClosed();
+        checkArgNotNegative(offset, cs.offset);
+        checkArgNotNegative(maxSize, cs.maxSize);
 
         // Long.MAX_VALUE is a finite quota; an unbounded source must still stop after that many elements.
         return offset == 0 ? limit(maxSize) : skip(offset).limit(maxSize);
@@ -10152,8 +14563,11 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * A queue with size up to {@code n} will be maintained to collect the last {@code n} elements.
      * It may cause {@code OutOfMemoryError} if {@code n} is big enough.
      *
-     * <br />
-     * Unless {@code n} is {@code 0}, all elements are consumed to determine the last {@code n}; at most {@code n} are retained. The sequence is closed after that if a terminal operation is triggered.
+     * <p>Unless {@code n} is {@code 0}, all elements are consumed to determine the last {@code n}; at most {@code n} are retained. The sequence is closed after that if a terminal operation is triggered.</p>
+     *
+     * <p>If reading this sequence fails during manual iteration, the elements already retained are kept, this sequence
+     * stays open, and the next access resumes reading. As in {@code Stream.takeLast}, a read that fails when {@code n}
+     * elements are already retained has evicted the oldest of them.</p>
      *
      * <p>When {@code n} is {@code 0} the upstream is not traversed at all: the returned sequence is empty, no upstream
      * side effect (an {@code onEach}/{@code peek} stage, say) runs, and the upstream is released only when the returned
@@ -10195,8 +14609,11 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * A queue with size up to {@code n} will be maintained to collect the last {@code n} elements.
      * It may cause {@code OutOfMemoryError} if {@code n} is big enough.
      *
-     * <br />
-     * Unless {@code n} is {@code 0}, all elements are consumed to determine the last {@code n}; at most {@code n} are retained. The sequence is closed after that if a terminal operation is triggered.
+     * <p>Unless {@code n} is {@code 0}, all elements are consumed to determine the last {@code n}; at most {@code n} are retained. The sequence is closed after that if a terminal operation is triggered.</p>
+     *
+     * <p>If reading this sequence fails during manual iteration, the elements already retained are kept, this sequence
+     * stays open, and the next access resumes reading. As in {@code Stream.takeLast}, a read that fails when {@code n}
+     * elements are already retained has evicted the oldest of them.</p>
      *
      * <p>When {@code n} is {@code 0} the upstream is not traversed at all: the returned sequence is empty, no upstream
      * side effect (an {@code onEach}/{@code peek} stage, say) runs, and the upstream is released only when the returned
@@ -10238,13 +14655,30 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             return limit(0);
         }
 
-        return create(new Throwables.Iterator<>() {
-            // Pre-initialised: init() flags itself before draining, so a hasNext() retried after a failed drain has to
-            // degrade to "empty" - as top does - instead of dereferencing a null iter. (reversed/rotated/lazyLoad flag
-            // after a successful read instead: their toArrayAndClose() re-checks the closed state, so a retry fails
-            // again; re-draining `elements` here would silently return the remainder of a partially read source.)
+        final SelfClosingIterator<T, E> resultIter = new SelfClosingIterator<>() {
+            // The loaded window, oldest first; replaced with an empty iterator once drained and by close().
             private Iterator<T> iter = N.emptyIterator();
             private boolean initialized = false;
+            /*
+             * A ring buffer (as in top(..)) instead of a LinkedList: once full, each further element overwrites the
+             * oldest slot, so nothing is allocated per element. Once full, head identifies the oldest value.
+             *
+             * deep review 2026-11-30 (round 9, B4): kept across a failed fill, and init() flags itself only once the
+             * fill has completed, as in Stream.takeLast: a hasNext() retried after a source failure resumes the fill. It
+             * used to flag itself first and report an empty result on the retry. headDropped marks the oldest slot of a
+             * full window as evicted before the next source read, exactly as Stream.takeLast does: a read that fails when
+             * the window is full has evicted it, so if the source then ends, the window holds one element less.
+             */
+            private ArrayList<T> window;
+            private int head;
+            private boolean headDropped;
+            // deep review 2026-11-30 (round 9, B1): set by closeResourceInternal(), as in split(int, IntFunction) and
+            // sliding(..), which also releases the window. An iterator obtained before close() reports no further
+            // element, and a fill in progress stops: it reads the plain mirror per pulled element and the volatile flag
+            // once per FILL_CLOSED_CHECK_INTERVAL pulls. A traversal of the loaded window reads neither: close()
+            // replaces iter with an empty iterator.
+            private volatile boolean closed = false;
+            private boolean closedMirror = false;
 
             @Override
             public boolean hasNext() throws E {
@@ -10261,48 +14695,134 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     init();
                 }
 
-                return iter.next();
+                final T ret = iter.next();
+
+                if (!iter.hasNext()) {
+                    iter = N.emptyIterator(); // release the drained window (as Stream.takeLast)
+                }
+
+                return ret;
             }
 
-            private void init() throws E {
-                if (!initialized) {
+            @Override
+            public long count() throws E {
+                // Only an untouched iterator counts the source directly: after a failed fill the elements already read
+                // are in the window (round 9, B4), and after close() nothing is counted (round 9, B1).
+                if (!initialized && window == null && !closed) {
                     initialized = true;
 
-                    /*
-                     * A ring buffer (as in top(..)) instead of a LinkedList: once full, each further element overwrites
-                     * the oldest slot, so nothing is allocated per element. Once full, head identifies the oldest value.
-                     */
-                    final ArrayList<T> window = new ArrayList<>(Math.min(n, 16));
-                    int head = 0;
-
                     try {
-                        while (elements.hasNext()) {
-                            final T next = elements.next();
+                        final long total = elements.count();
 
-                            if (window.size() < n) {
-                                window.add(next);
-                            } else {
-                                window.set(head, next);
-
-                                if (++head == n) {
-                                    head = 0;
-                                }
-                            }
-                        }
+                        return closed ? 0 : Math.min(n, total);
                     } catch (final Throwable t) { // NOSONAR: precise rethrow; close now so that a failing close handler is suppressed into t
                         Seq.this.closeAfterFailure(t);
                         throw t;
                     } finally {
                         Seq.this.close();
                     }
-
-                    // In place, oldest first: moves the element at head to index 0.
-                    java.util.Collections.rotate(window, -head);
-
-                    iter = window.iterator();
                 }
+
+                return super.count();
             }
-        }, sorted, cmp, closeHandlersForNewSeq());
+
+            private void init() throws E {
+                if (initialized) {
+                    return;
+                }
+
+                // Closed before the first traversal, or between a failed fill and its retry: nothing is read. A source
+                // failure propagates with the window kept and the upstream left open, so that a retry can resume
+                // (round 9, B4); a terminal operation still closes the pipeline on such a failure.
+                if (!closed) {
+                    ArrayList<T> w = window;
+
+                    if (w == null) {
+                        window = w = new ArrayList<>(Math.min(n, 16));
+                    }
+
+                    int h = head;
+                    boolean dropped = headDropped;
+
+                    try {
+                        // In chunks of FILL_CLOSED_CHECK_INTERVAL pulls, reading the volatile flag once per chunk (round 9, B1).
+                        for (;;) {
+                            int pulls = 0;
+
+                            while (pulls < FILL_CLOSED_CHECK_INTERVAL && !closedMirror && elements.hasNext()) {
+                                if (w.size() >= n) {
+                                    dropped = true;
+                                }
+
+                                final T next = elements.next();
+
+                                if (dropped) {
+                                    w.set(h, next);
+                                    dropped = false;
+
+                                    if (++h == n) {
+                                        h = 0;
+                                    }
+                                } else {
+                                    w.add(next);
+                                }
+
+                                pulls++;
+                            }
+
+                            if (pulls < FILL_CLOSED_CHECK_INTERVAL || closed) { // the source has ended, or the sequence was closed
+                                break;
+                            }
+                        }
+                    } finally {
+                        head = h;
+                        headDropped = dropped;
+                    }
+
+                    if (!closedMirror && !closed) {
+                        // In place, oldest first: moves the element at head to index 0.
+                        java.util.Collections.rotate(w, -h);
+
+                        if (dropped) {
+                            w.remove(0); // evicted by the read that failed when the window was full
+                        }
+
+                        window = null;
+                        head = 0;
+                        headDropped = false;
+                        iter = w.iterator();
+                        initialized = true;
+
+                        if (closed) { // a close() from another thread that the fill did not see
+                            iter = N.emptyIterator();
+                            return;
+                        }
+
+                        // The upstream is drained here, so release it right away (as top(..) and reversed()).
+                        Seq.this.close();
+                        return;
+                    }
+                }
+
+                // Closed before or during the fill: nothing is emitted, and the close() has released the upstream.
+                window = null;
+                head = 0;
+                headDropped = false;
+                iter = N.emptyIterator();
+                initialized = true;
+            }
+
+            // next() and hasNext() read iter, which is never null; a fill in progress works on a local reference.
+            @Override
+            protected void closeResourceInternal() {
+                closedMirror = true;
+                closed = true;
+                iter = N.emptyIterator();
+                window = null;
+            }
+        };
+
+        return create(resultIter, sorted, cmp, closeHandlersForNewSeq(resultIter));
     }
 
     /**
@@ -10312,14 +14832,18 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * {@code null} elements are allowed and are treated as smaller than any non-null element, so they are selected
      * only when fewer than {@code n} non-null elements exist.
      *
-     * <br />
-     * This is an intermediate operation; the returned sequence is not closed by it. Unless {@code n} is {@code 0}, all
+     * <p>This is an intermediate operation; the returned sequence is not closed by it. Unless {@code n} is {@code 0}, all
      * elements are consumed to determine the top {@code n}; at most {@code n} are retained. This sequence is closed at
-     * that point, before the returned sequence emits its first element.
+     * that point, before the returned sequence emits its first element. If reading this sequence fails during manual
+     * iteration, the candidates already read are retained, this sequence stays open, and the next access resumes
+     * reading.</p>
      *
      * <p>When {@code n} is {@code 0} the upstream is not traversed at all: the returned sequence is empty, no upstream
      * side effect (an {@code onEach}/{@code peek} stage, say) runs, and the upstream is released only when the returned
      * sequence is closed or a terminal operation completes.</p>
+     *
+     * <p>If elements that compare as equal compete for the last selected places, which of them are selected is
+     * unspecified.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -10362,14 +14886,18 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * If this {@code Seq} contains fewer elements than {@code n}, all elements are returned.
      * There is no guarantee on the order of the returned elements.
      *
-     * <br />
-     * This is an intermediate operation; the returned sequence is not closed by it. Unless {@code n} is {@code 0}, all
+     * <p>This is an intermediate operation; the returned sequence is not closed by it. Unless {@code n} is {@code 0}, all
      * elements are consumed to determine the top {@code n}; at most {@code n} are retained. This sequence is closed at
-     * that point, before the returned sequence emits its first element.
+     * that point, before the returned sequence emits its first element. If reading this sequence fails during manual
+     * iteration, the candidates already read are retained, this sequence stays open, and the next access resumes
+     * reading.</p>
      *
      * <p>When {@code n} is {@code 0} the upstream is not traversed at all: the returned sequence is empty, no upstream
      * side effect (an {@code onEach}/{@code peek} stage, say) runs, and the upstream is released only when the returned
      * sequence is closed or a terminal operation completes.</p>
+     *
+     * <p>If elements that compare as equal compete for the last selected places, which of them are selected is
+     * unspecified.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -10409,12 +14937,29 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         }
 
         final Comparator<? super T> comparatorToUse = comparator;
+        // As Stream.top (deep review 2026-11-27 G14): the sorted-tail path emits the n largest elements in encounter
+        // order, so its output keeps the sorted state and comparator.
+        final boolean sortedTail = sorted && isSameComparator(comparatorToUse, cmp);
 
-        return create(new Throwables.Iterator<>() {
+        final SelfClosingIterator<T, E> iter = new SelfClosingIterator<>() {
             private boolean initialized = false;
             private T[] aar = null;
             private int cursor = 0;
             private int to;
+            // deep review 2026-11-30 (round 9, B4): the candidates read so far - the window of the sorted-tail path (with
+            // its head, the index of the oldest value once full) or the heap - are kept across a failed fill, and init()
+            // flags itself only once the fill has completed, as in Stream.top: a hasNext() retried after a source failure
+            // resumes the fill. It used to flag itself first and report an empty result on the retry.
+            private ArrayList<T> window;
+            private int head;
+            private Queue<Holder<T>> heap;
+            // deep review 2026-11-30 (round 9, B1): set by closeResourceInternal(), as in split(int, IntFunction) and
+            // sliding(..), which also releases the candidates. An iterator obtained before close() reports no further
+            // element, and a fill in progress stops: it reads the plain mirror per pulled element and the volatile flag
+            // once per FILL_CLOSED_CHECK_INTERVAL pulls. A traversal of the loaded candidates reads neither: close() sets
+            // `to` to 0, and next() reads aar once.
+            private volatile boolean closed = false;
+            private boolean closedMirror = false;
 
             @Override
             public boolean hasNext() throws E {
@@ -10436,11 +14981,19 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     init();
                 }
 
-                if (cursor >= to) {
+                final T[] a = aar; // read once: close() releases it (round 9, B1)
+
+                if (a == null || cursor >= to) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return aar[cursor++];
+                final T ret = a[cursor++];
+
+                if (cursor == to) {
+                    aar = null; // release the up-to-n buffered candidates on exhaustion (as Stream.top)
+                }
+
+                return ret;
             }
 
             @Override
@@ -10451,7 +15004,13 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
                 final long ret = to - cursor;
                 cursor = to; // consume all elements
+                aar = null;
                 return ret;
+            }
+
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return initialized;
             }
 
             @Override
@@ -10465,80 +15024,212 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 }
 
                 cursor = n < to - cursor ? cursor + (int) n : to;
+
+                if (cursor == to) {
+                    aar = null;
+                }
+            }
+
+            // deep review 2026-11-30 (round 10, P7): as Stream.top's bulk toArray, the remaining candidates are copied in
+            // one step instead of the inherited loop over hasNext()/next(), which also built an unsized list first. The
+            // fill runs (or not) exactly as by hasNext(); aar is read once, as in next() (close() releases it).
+            @Override
+            public Object[] toArray() throws E {
+                if (!initialized) {
+                    init();
+                }
+
+                final T[] a = aar;
+
+                if (a == null || cursor >= to) {
+                    cursor = to;
+                    aar = null;
+                    return N.EMPTY_OBJECT_ARRAY;
+                }
+
+                final Object[] result = Arrays.copyOfRange(a, cursor, to, Object[].class);
+                cursor = to;
+                aar = null;
+                return result;
+            }
+
+            @Override
+            public List<T> toList() throws E {
+                if (!initialized) {
+                    init();
+                }
+
+                final T[] a = aar;
+
+                if (a == null || cursor >= to) {
+                    cursor = to;
+                    aar = null;
+                    return new ArrayList<>();
+                }
+
+                final List<T> result = N.toList(a, cursor, to);
+                cursor = to;
+                aar = null;
+                return result;
             }
 
             private void init() throws E {
-                if (!initialized) {
-                    initialized = true;
+                if (initialized) {
+                    return;
+                }
 
-                    // The upstream is drained here, so release it right away rather than holding a file/JDBC handle
-                    // until the outer terminal operation finishes - the same contract takeLast(..)/reversed(..) keep.
-                    try {
-                        if (sorted && isSameComparator(comparatorToUse, cmp)) {
-                            final ArrayList<T> window = new ArrayList<>(Math.min(n, 16));
-                            // Once full, head identifies the oldest value in the retained suffix.
-                            int head = 0;
-                            while (elements.hasNext()) {
-                                final T next = elements.next();
-                                if (window.size() < n) {
-                                    window.add(next);
-                                } else {
-                                    window.set(head, next);
-                                    if (++head == n) {
-                                        head = 0;
-                                    }
+                // Closed before the first traversal, or between a failed fill and its retry: nothing is read. A source
+                // failure propagates from the fill with the candidates kept and the upstream left open, so that a retry
+                // can resume (round 9, B4); a terminal operation still closes the pipeline on such a failure.
+                final T[] loaded = closed ? null : sortedTail ? fillWindow() : fillHeap();
+
+                window = null;
+                heap = null;
+                head = 0;
+                initialized = true;
+
+                if (loaded == null) { // closed before or during the fill: the close() has released the upstream
+                    return;
+                }
+
+                aar = loaded;
+                to = loaded.length;
+
+                if (closed) { // a close() from another thread that the fill did not see
+                    aar = null;
+                    to = 0;
+                    return;
+                }
+
+                // The upstream is drained here, so release it right away rather than holding a file/JDBC handle
+                // until the outer terminal operation finishes - the same contract takeLast(..)/reversed(..) keep.
+                Seq.this.close();
+            }
+
+            // The sorted-tail path: keeps the last n elements, which are the n largest, in a ring buffer. Returns them in
+            // encounter order, or null if the sequence was closed meanwhile.
+            private T[] fillWindow() throws E {
+                ArrayList<T> w = window;
+
+                if (w == null) {
+                    window = w = new ArrayList<>(Math.min(n, 16));
+                }
+
+                // Once full, h identifies the oldest value in the retained suffix.
+                int h = head;
+
+                try {
+                    // In chunks of FILL_CLOSED_CHECK_INTERVAL pulls, reading the volatile flag once per chunk (round 9, B1).
+                    for (;;) {
+                        int pulls = 0;
+
+                        while (pulls < FILL_CLOSED_CHECK_INTERVAL && !closedMirror && elements.hasNext()) {
+                            final T next = elements.next();
+
+                            if (w.size() < n) {
+                                w.add(next);
+                            } else {
+                                w.set(h, next);
+
+                                if (++h == n) {
+                                    h = 0;
                                 }
                             }
 
-                            aar = (T[]) new Object[window.size()];
-                            int outputIndex = 0;
-                            for (int i = head; i < window.size(); i++) {
-                                aar[outputIndex++] = window.get(i);
-                            }
-                            for (int i = 0; i < head; i++) {
-                                aar[outputIndex++] = window.get(i);
+                            pulls++;
+                        }
+
+                        if (pulls < FILL_CLOSED_CHECK_INTERVAL || closed) { // the source has ended, or the sequence was closed
+                            break;
+                        }
+                    }
+                } finally {
+                    head = h; // kept for a retry after a source failure (round 9, B4)
+                }
+
+                if (closedMirror || closed) {
+                    return null;
+                }
+
+                final T[] a = (T[]) new Object[w.size()];
+                int outputIndex = 0;
+
+                for (int i = h; i < w.size(); i++) {
+                    a[outputIndex++] = w.get(i);
+                }
+
+                for (int i = 0; i < h; i++) {
+                    a[outputIndex++] = w.get(i);
+                }
+
+                return a;
+            }
+
+            // Keeps the n largest elements in a min-heap. Returns them, or null if the sequence was closed meanwhile.
+            private T[] fillHeap() throws E {
+                Queue<Holder<T>> hp = heap;
+
+                if (hp == null) {
+                    // The requested limit can be much larger than the actual sequence.
+                    // Grow with encountered elements instead of allocating n slots eagerly.
+                    // Wrap values because PriorityQueue rejects null elements even when its
+                    // comparator supports them.
+                    heap = hp = new PriorityQueue<>((a, b) -> comparatorToUse.compare(a.value(), b.value()));
+                }
+
+                // In chunks of FILL_CLOSED_CHECK_INTERVAL pulls, reading the volatile flag once per chunk (round 9, B1).
+                for (;;) {
+                    int pulls = 0;
+
+                    while (pulls < FILL_CLOSED_CHECK_INTERVAL && !closedMirror && elements.hasNext()) {
+                        final T next = elements.next();
+
+                        if (hp.size() >= n) {
+                            if (comparatorToUse.compare(next, hp.peek().value()) > 0) {
+                                final Holder<T> holder = hp.poll();
+                                holder.setValue(next);
+                                hp.offer(holder);
                             }
                         } else {
-                            // The requested limit can be much larger than the actual sequence.
-                            // Grow with encountered elements instead of allocating n slots eagerly.
-                            // Wrap values because PriorityQueue rejects null elements even when its
-                            // comparator supports them.
-                            final Queue<Holder<T>> heap = new PriorityQueue<>((a, b) -> comparatorToUse.compare(a.value(), b.value()));
-                            Holder<T> holder = null;
-                            T next = null;
-
-                            while (elements.hasNext()) {
-                                next = elements.next();
-
-                                if (heap.size() >= n) {
-                                    if (comparatorToUse.compare(next, heap.peek().value()) > 0) {
-                                        holder = heap.poll();
-                                        holder.setValue(next);
-                                        heap.offer(holder);
-                                    }
-                                } else {
-                                    heap.offer(Holder.of(next));
-                                }
-                            }
-
-                            aar = (T[]) new Object[heap.size()];
-                            int i = 0;
-
-                            for (final Holder<T> e : heap) {
-                                aar[i++] = e.value();
-                            }
+                            hp.offer(Holder.of(next));
                         }
-                    } catch (final Throwable t) { // NOSONAR: precise rethrow; close now so that a failing close handler is suppressed into t
-                        Seq.this.closeAfterFailure(t);
-                        throw t;
-                    } finally {
-                        Seq.this.close();
+
+                        pulls++;
                     }
 
-                    to = aar.length;
+                    if (pulls < FILL_CLOSED_CHECK_INTERVAL || closed) { // the source has ended, or the sequence was closed
+                        break;
+                    }
                 }
+
+                if (closedMirror || closed) {
+                    return null;
+                }
+
+                final T[] a = (T[]) new Object[hp.size()];
+                int i = 0;
+
+                for (final Holder<T> e : hp) {
+                    a[i++] = e.value();
+                }
+
+                return a;
             }
-        }, false, null, closeHandlersForNewSeq());
+
+            // Releases the candidates: next() reads aar once, and a fill in progress works on local references.
+            @Override
+            protected void closeResourceInternal() {
+                closedMirror = true;
+                closed = true;
+                aar = null;
+                cursor = 0;
+                to = 0;
+                window = null;
+                heap = null;
+            }
+        };
+
+        return create(iter, sortedTail, sortedTail ? cmp : null, closeHandlersForNewSeq(iter));
     }
 
     /**
@@ -10573,7 +15264,15 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     public Seq<T, E> reversed() throws IllegalStateException {
         assertNotClosed();
 
-        return create(new Throwables.Iterator<>() {
+        return create(reversedIterator(this), false, null, closeHandlersForNewSeq());
+    }
+
+    // Review 2026-11-26 nit I4g: static, with the source set through bind(..) and cleared once read, and the loaded
+    // array cleared on exhaustion, as in AbstractIntStream.reversedIterator. The anonymous iterator used to be created
+    // in this instance method, so a held, exhausted iterator still reached Seq.this (and the upstream) and the array.
+    private static <T, E extends Exception> Throwables.Iterator<T, E> reversedIterator(final Seq<T, E> source) {
+        return new Throwables.Iterator<T, E>() {
+            private Seq<T, E> src; // set by bind(..)
             private boolean initialized = false;
             private T[] aar;
             private int cursor;
@@ -10602,18 +15301,37 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return aar[--cursor];
+                final T ret = aar[--cursor];
+
+                if (cursor == 0) {
+                    aar = null;
+                }
+
+                return ret;
             }
 
             @Override
             public long count() throws E {
                 if (!initialized) {
-                    init();
+                    final long result = src.count();
+                    aar = null;
+                    cursor = 0;
+                    initialized = true;
+                    src = null;
+                    return result;
                 }
 
                 final long result = cursor;
                 cursor = 0;
+                aar = null;
                 return result;
+            }
+
+            // advance(..) is index arithmetic over the materialized array (before that, a failed load consumes no output
+            // and a retry fails again), so skip/limit/step can use it, as the Stream counterpart allows.
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
             }
 
             @Override
@@ -10627,6 +15345,60 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 }
 
                 cursor = n < cursor ? cursor - (int) n : 0;
+
+                if (cursor == 0) {
+                    aar = null;
+                }
+            }
+
+            // deep review 2026-11-30 (round 10, P7): as Stream.reversed's bulk toArray, the remaining elements are copied
+            // from the loaded array in one pass instead of the inherited loop over hasNext()/next(), which also built an
+            // unsized list first. The upstream is loaded (or not) exactly as by hasNext().
+            @Override
+            public Object[] toArray() throws E {
+                if (!initialized) {
+                    init();
+                }
+
+                final int len = cursor;
+
+                if (len == 0) {
+                    return N.EMPTY_OBJECT_ARRAY;
+                }
+
+                final T[] a = aar;
+                final Object[] result = new Object[len];
+
+                for (int i = 0; i < len; i++) {
+                    result[i] = a[len - 1 - i];
+                }
+
+                cursor = 0;
+                aar = null;
+                return result;
+            }
+
+            @Override
+            public List<T> toList() throws E {
+                if (!initialized) {
+                    init();
+                }
+
+                final int len = cursor;
+                final List<T> result = new ArrayList<>(len);
+
+                if (len > 0) {
+                    final T[] a = aar;
+
+                    for (int i = len - 1; i >= 0; i--) {
+                        result.add(a[i]);
+                    }
+
+                    cursor = 0;
+                    aar = null;
+                }
+
+                return result;
             }
 
             private void init() throws E {
@@ -10634,12 +15406,21 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     // Flagged only after the upstream was read: toArrayAndClose() closes this sequence on failure, so a
                     // hasNext() retried after a failed read fails again (IllegalStateException) instead of reporting a
                     // clean, empty exhaustion.
-                    aar = (T[]) Seq.this.toArrayAndClose();
-                    cursor = aar.length;
+                    final T[] loaded = (T[]) src.toArrayAndClose();
+                    cursor = loaded.length;
+                    aar = cursor > 0 ? loaded : null;
                     initialized = true;
+                    src = null;
                 }
             }
-        }, false, null, closeHandlersForNewSeq());
+
+            // Sets src here, not in a field initializer: an initializer reading the captured parameter makes javac keep it
+            // in a synthetic val$source field, which "src = null" does not release (review 2026-11-26 nit I4g).
+            Throwables.Iterator<T, E> bind(final Seq<T, E> s) {
+                src = s;
+                return this;
+            }
+        }.bind(source);
     }
 
     /**
@@ -10666,10 +15447,12 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * // zero contains: [1, 2, 3, 4, 5] (no change)
      * }</pre>
      *
-     * <p>This is an intermediate operation that triggers terminal evaluation. All elements will be
-     * loaded into memory to perform the rotation.</p>
+     * <p>Unless {@code distance} is {@code 0}, this is an intermediate operation that triggers terminal evaluation,
+     * loading all elements into memory and closing the upstream before emitting. When {@code distance} is {@code 0},
+     * elements are passed through lazily without buffering in memory or eagerly closing the upstream, and any known
+     * sort order is preserved.</p>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation that {@link TerminalOpTriggered materializes the upstream before emitting results, possibly on first traversal}; buffers all elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation that {@link TerminalOpTriggered materializes the upstream before emitting results, possibly on first traversal}; buffers all elements in memory unless {@code distance} is {@code 0} (in which case it is a lazy pass-through).
      *
      * @param distance the distance to rotate the elements. Positive values rotate to the
      *                 right, negative values rotate to the left
@@ -10687,7 +15470,14 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             return create(elements, sorted, cmp, closeHandlersForNewSeq());
         }
 
-        return create(new Throwables.Iterator<>() {
+        return create(rotatedIterator(this, distance), false, null, closeHandlersForNewSeq());
+    }
+
+    // Review 2026-11-26 nit I4g: static with bind(..), as reversedIterator above and AbstractIntStream.rotatedIterator, so
+    // a held, exhausted iterator no longer reaches Seq.this (and the upstream) or the loaded array.
+    private static <T, E extends Exception> Throwables.Iterator<T, E> rotatedIterator(final Seq<T, E> source, final int distance) {
+        return new Throwables.Iterator<T, E>() {
+            private Seq<T, E> src; // set by bind(..)
             private boolean initialized = false;
             private T[] aar;
             private int len;
@@ -10715,18 +15505,38 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 }
 
                 // (long) before the modulo: start can be len and cnt len-1, so the int sum overflows once len >= 2^30+1.
-                return aar[(int) (((long) start + cnt++) % len)];
+                final T ret = aar[(int) (((long) start + cnt++) % len)];
+
+                if (cnt >= len) {
+                    aar = null;
+                }
+
+                return ret;
             }
 
             @Override
             public long count() throws E {
                 if (!initialized) {
-                    init();
+                    final long result = src.count();
+                    aar = null;
+                    len = 0;
+                    cnt = 0;
+                    initialized = true;
+                    src = null;
+                    return result;
                 }
 
                 final long result = len - cnt; //NOSONAR
                 cnt = len;
+                aar = null;
                 return result;
+            }
+
+            // advance(..) is index arithmetic over the materialized array (before that, a failed load consumes no output
+            // and a retry fails again), so skip/limit/step can use it, as the Stream counterpart allows.
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
             }
 
             @Override
@@ -10740,13 +15550,77 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 }
 
                 cnt = n < len - cnt ? cnt + (int) n : len;
+
+                if (cnt >= len) {
+                    aar = null;
+                }
+            }
+
+            // deep review 2026-11-30 (round 10, P7): as Stream.rotated's bulk toArray, the remaining elements are copied
+            // from the loaded array as the at most two contiguous runs [head, len) and [0, ..) instead of the inherited
+            // loop over hasNext()/next(). The upstream is loaded (or not) exactly as by hasNext().
+            @Override
+            public Object[] toArray() throws E {
+                if (!initialized) {
+                    init();
+                }
+
+                final int remaining = len - cnt;
+
+                if (remaining <= 0) {
+                    return N.EMPTY_OBJECT_ARRAY;
+                }
+
+                // (long): start can be len and cnt len - 1, as in next()
+                final long first = (long) start + cnt;
+                final int head = (int) (first < len ? first : first - len);
+                final int headLength = Math.min(len - head, remaining);
+                final Object[] result = new Object[remaining];
+
+                System.arraycopy(aar, head, result, 0, headLength);
+                System.arraycopy(aar, 0, result, headLength, remaining - headLength);
+
+                cnt = len;
+                aar = null;
+                return result;
+            }
+
+            @Override
+            public List<T> toList() throws E {
+                if (!initialized) {
+                    init();
+                }
+
+                final int remaining = len - cnt;
+                final List<T> result = new ArrayList<>(Math.max(remaining, 0));
+
+                if (remaining > 0) {
+                    final T[] a = aar;
+                    final long first = (long) start + cnt;
+                    final int head = (int) (first < len ? first : first - len);
+                    final int headEnd = head + Math.min(len - head, remaining);
+
+                    for (int i = head; i < headEnd; i++) {
+                        result.add(a[i]);
+                    }
+
+                    for (int i = 0, tailEnd = remaining - (headEnd - head); i < tailEnd; i++) {
+                        result.add(a[i]);
+                    }
+
+                    cnt = len;
+                    aar = null;
+                }
+
+                return result;
             }
 
             private void init() throws E {
                 if (!initialized) {
                     // See reversed(): flagged only after the upstream was read, so a retry after a failure fails again.
-                    aar = (T[]) Seq.this.toArrayAndClose();
-                    len = aar.length;
+                    final T[] loaded = (T[]) src.toArrayAndClose();
+                    len = loaded.length;
+                    aar = len > 0 ? loaded : null;
 
                     if (len > 0) {
                         start = distance % len;
@@ -10759,9 +15633,17 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     }
 
                     initialized = true;
+                    src = null;
                 }
             }
-        }, false, null, closeHandlersForNewSeq());
+
+            // Sets src here, not in a field initializer: an initializer reading the captured parameter makes javac keep it
+            // in a synthetic val$source field, which "src = null" does not release (review 2026-11-26 nit I4g).
+            Throwables.Iterator<T, E> bind(final Seq<T, E> s) {
+                src = s;
+                return this;
+            }
+        }.bind(source);
     }
 
     /**
@@ -11309,8 +16191,146 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         return sorted(cmpToUse);
     }
 
+    /**
+     * Returns a view of this sequence's remaining elements with the same sorted state and no close handlers, so the
+     * terminal-backed intermediate stages ({@code groupBy}, {@code partitionBy}) can materialize their map on first
+     * traversal while deferring this sequence's {@code onClose} handlers until the derived sequence itself is closed
+     * (as {@code AbstractStream.viewWithoutCloseHandlers}).
+     *
+     * @return a handler-less view over {@link #elements}
+     * @throws IllegalStateException if this sequence is already closed
+     */
+    private Seq<T, E> viewWithoutCloseHandlers() throws IllegalStateException {
+        assertNotClosed();
+
+        return new Seq<>(elements, sorted, cmp, null);
+    }
+
+    /**
+     * Returns a sequence over the entries produced by {@code materializer}, which is applied to
+     * {@link #viewWithoutCloseHandlers()} on the first traversal call, as {@code AbstractStream.deferredEntryStream}
+     * does. This sequence's close handlers run when the returned sequence is closed (child first), not when the
+     * entries are materialized. A failed materialization is cached and rethrown by every later traversal call (a retry
+     * would otherwise re-drain the partly consumed source into a partial map). An iterator traversed after the
+     * returned sequence was closed reports no further elements.
+     *
+     * @param <R> the entry type
+     * @param materializer the terminal operation that drains the view into a map and returns its entry iterator
+     * @return the derived sequence
+     */
+    private <R> Seq<R, E> deferredEntrySeq(final Throwables.Function<? super Seq<T, E>, ? extends Iterator<R>, ? extends E> materializer) {
+        final SelfClosingIterator<R, E> iter = new SelfClosingIterator<>() {
+            private Iterator<R> delegate = null;
+            private Throwable initFailure = null;
+            private boolean closed = false;
+
+            @Override
+            public boolean hasNext() throws E {
+                if (closed) {
+                    return false;
+                }
+
+                if (delegate == null) {
+                    init();
+                }
+
+                // Read once: closeResource() (e.g. from the consumer of a buffered() pipeline) may clear it at any time.
+                // closed is checked again after d.hasNext(): the map's entry iterator is user code and may close this
+                // sequence, and true must not be reported for an element that next() would then refuse.
+                final Iterator<R> d = delegate;
+                return !closed && d != null && d.hasNext() && !closed;
+            }
+
+            @Override
+            public R next() throws E, NoSuchElementException {
+                if (closed) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                if (delegate == null) {
+                    init();
+                }
+
+                final Iterator<R> d = delegate;
+
+                if (closed || d == null) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                return d.next();
+            }
+
+            @Override
+            protected void closeResourceInternal() {
+                closed = true;
+                delegate = null;
+            }
+
+            @SuppressWarnings("unchecked")
+            private void init() throws E {
+                if (delegate == null) {
+                    if (initFailure != null) {
+                        if (initFailure instanceof RuntimeException re) {
+                            throw re;
+                        } else if (initFailure instanceof Error err) {
+                            throw err;
+                        }
+
+                        throw (E) initFailure;
+                    }
+
+                    if (closed) {
+                        delegate = N.emptyIterator();
+                        return;
+                    }
+
+                    try {
+                        final Iterator<R> initialized = materializer.apply(viewWithoutCloseHandlers());
+                        delegate = closed ? N.emptyIterator() : initialized;
+                    } catch (final Throwable e) { // NOSONAR: precise rethrow
+                        initFailure = e;
+                        throw e;
+                    }
+                }
+            }
+        };
+
+        return create(iter, closeHandlersForNewSeq(iter));
+    }
+
+    /**
+     * An iterator that knows its remaining size and can fill a generated array with its remaining elements directly
+     * (a materialized cycle), so {@link #toArray(IntFunction)} needs neither an intermediate list nor an intermediate
+     * {@code Object[]}.
+     *
+     * @param <E> the exception type of the iterator
+     */
+    private interface ExactArraySource<E extends Exception> {
+        /**
+         * Consumes the remaining elements into the array returned by {@code generator}, which is invoked once with their
+         * number. A shorter array is replaced by one of the exact length with the same runtime component type; a longer
+         * one keeps its tail untouched.
+         *
+         * @param <A> the component type of the array
+         * @param generator supplies the array
+         * @return the filled array
+         * @throws E if reading the remaining elements fails
+         */
+        <A> A[] fillArray(IntFunction<A[]> generator) throws E;
+    }
+
     private Seq<T, E> lazyLoad(final UnaryOperator<Object[]> operator, final boolean sorted, final Comparator<? super T> comparator) {
-        return create(new Throwables.Iterator<>() {
+        return create(lazyLoadIterator(this, operator), sorted, comparator, closeHandlersForNewSeq());
+    }
+
+    // Review 2026-11-26 nit I4g: static, with the source and the operator set through bind(..) and cleared once loaded,
+    // and the loaded array cleared on exhaustion (AbstractStream.lazyLoad gets the same from ObjIteratorEx.defer and
+    // the array iterator). The anonymous iterator used to be created in this instance method, so a held, exhausted
+    // iterator still reached Seq.this (and the upstream), the operator and the array.
+    private static <T, E extends Exception> Throwables.Iterator<T, E> lazyLoadIterator(final Seq<T, E> source, final UnaryOperator<Object[]> operator) {
+        return new Throwables.Iterator<T, E>() {
+            private Seq<T, E> src; // set by bind(..)
+            private UnaryOperator<Object[]> op; // set by bind(..)
             private boolean initialized = false;
             private T[] aar;
             private int cursor = 0;
@@ -11340,7 +16360,13 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return aar[cursor++];
+                final T ret = aar[cursor++];
+
+                if (cursor >= len) {
+                    aar = null;
+                }
+
+                return ret;
             }
 
             @Override
@@ -11351,7 +16377,15 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
                 final long result = len - cursor; //NOSONAR
                 cursor = len;
+                aar = null;
                 return result;
+            }
+
+            // advance(..) is index arithmetic over the materialized array (before that, a failed load consumes no output
+            // and a retry fails again), so skip/limit/step can use it, as the Stream counterpart allows.
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
             }
 
             @Override
@@ -11365,18 +16399,33 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 }
 
                 cursor = n > len - cursor ? len : cursor + (int) n;
+
+                if (cursor >= len) {
+                    aar = null;
+                }
             }
 
             private void init() throws E {
                 if (!initialized) {
                     // See reversed(): flagged only after the upstream was read (and op succeeded), so a retry after a
                     // failure fails again - the upstream is closed by then - instead of reporting an empty result.
-                    aar = (T[]) operator.apply(Seq.this.toArrayAndClose());
-                    len = aar.length;
+                    final T[] loaded = (T[]) op.apply(src.toArrayAndClose());
+                    len = loaded.length;
+                    aar = len > 0 ? loaded : null;
                     initialized = true;
+                    src = null;
+                    op = null;
                 }
             }
-        }, sorted, comparator, closeHandlersForNewSeq());
+
+            // Sets src and op here, not in field initializers: an initializer reading a captured parameter makes javac
+            // keep it in a synthetic val$ field, which "src = null" does not release (review 2026-11-26 nit I4g).
+            Throwables.Iterator<T, E> bind(final Seq<T, E> s, final UnaryOperator<Object[]> o) {
+                src = s;
+                op = o;
+                return this;
+            }
+        }.bind(source, operator);
     }
 
     /**
@@ -11384,8 +16433,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * When the end of the sequence is reached, it starts again from the beginning.
      * The original elements are cached after the first iteration.
      *
-     * <br />
-     * This is an intermediate operation and will not close the sequence.
+     * <p>This is an intermediate operation and will not close the sequence.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -11400,6 +16448,12 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * // single.limit(3).toList() returns [1, 1, 1]
      * }</pre>
      *
+     * <p>Once the first round is cached, skipping elements ({@code skip}, {@code limit}/{@code step} over it) is
+     * index arithmetic instead of an element-by-element walk.</p>
+     *
+     * <p>Closing the returned sequence runs its close handlers. Cached elements can remain reachable through a
+     * retained sequence or iterator after close; closing does not guarantee that the replay cache is cleared.</p>
+     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; buffers all elements in memory.
      *
      * @return a new {@code Seq} that cycles through the elements indefinitely
@@ -11410,13 +16464,21 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     public Seq<T, E> cycled() throws IllegalStateException {
         assertNotClosed();
 
-        return create(new Throwables.Iterator<>() {
+        return create(cycledIterator(this), false, null, closeHandlersForNewSeq());
+    }
+
+    // Review 2026-11-26 nit I4g: static with bind(..), as AbstractIntStream.cycledIterator: the source is cleared once
+    // its iterator is obtained and that iterator once the first round is cached, so a held iterator no longer reaches
+    // Seq.this (and the upstream). The cached cycle itself stays, as it must. The last element read is a local now
+    // (it was a field that only the next read overwrote).
+    private static <T, E extends Exception> Throwables.Iterator<T, E> cycledIterator(final Seq<T, E> source) {
+        return new Throwables.Iterator<T, E>() {
+            private Seq<T, E> src; // set by bind(..)
             private Throwables.Iterator<T, E> iter = null;
             private List<T> list = null;
             private T[] a = null;
             private int len = 0;
             private int cursor = -1;
-            private T e = null;
 
             private boolean initialized = false;
 
@@ -11433,6 +16495,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 } else {
                     a = (T[]) list.toArray();
                     list = null; // Release the accumulation buffer after freezing the cycle.
+                    iter = null; // Never read again once a is set (review 2026-11-26 nit I4g).
                     len = a.length;
                     cursor = 0;
 
@@ -11458,21 +16521,69 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
                     return a[cursor++];
                 } else {
-                    e = iter.next();
+                    final T e = iter.next();
                     list.add(e);
 
                     return e;
                 }
             }
 
-            private void init() {
+            // As Stream.cycled() (r166): once the first round is cached, skipping is index arithmetic, so skip(n) /
+            // limit(..).advance(..) over a cycled sequence cost O(1) instead of O(n).
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return a != null;
+            }
+
+            @Override
+            public void advance(long n) throws E {
+                if (n <= 0) {
+                    return;
+                }
+
                 if (!initialized) {
-                    initialized = true;
-                    iter = Seq.this.iteratorEx();
-                    list = new ArrayList<>();
+                    init();
+                }
+
+                while (a == null && n > 0) {
+                    if (iter.hasNext()) {
+                        list.add(iter.next());
+                        n--;
+                    } else {
+                        a = (T[]) list.toArray();
+                        list = null;
+                        iter = null;
+                        len = a.length;
+                        cursor = 0;
+                        break;
+                    }
+                }
+
+                if (len > 0 && n > 0) {
+                    cursor = (int) ((cursor + (n % len)) % len);
                 }
             }
-        }, false, null, closeHandlersForNewSeq());
+
+            private void init() {
+                if (!initialized) {
+                    // deep review 2026-11-30 (round 5, Q-8): iterate(..) rejects a closed source with
+                    // IllegalStateException, as src.iteratorEx() does in Stream. Seq.iteratorEx() has no such check, so
+                    // a cycled iterator that was first pulled after close() read the closed source and emitted its rounds.
+                    iter = iterate(src);
+                    list = new ArrayList<>();
+                    // Mark initialized only after iteratorEx() succeeds so retries keep failing cleanly (as Stream).
+                    initialized = true;
+                    src = null;
+                }
+            }
+
+            // Sets src here, not in a field initializer: an initializer reading the captured parameter makes javac keep it
+            // in a synthetic val$source field, which "src = null" does not release (review 2026-11-26 nit I4g).
+            Throwables.Iterator<T, E> bind(final Seq<T, E> s) {
+                src = s;
+                return this;
+            }
+        }.bind(source);
     }
 
     /**
@@ -11480,8 +16591,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * Each round consists of iterating through all elements once.
      * If rounds is 0, an empty sequence is returned.
      *
-     * <br />
-     * This is an intermediate operation and will not close the sequence.
+     * <p>This is an intermediate operation and will not close the sequence.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -11499,6 +16609,15 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; for two or
      * more rounds it buffers all elements of the first round in memory. {@code cycled(0)} reads nothing and
      * {@code cycled(1)} passes the elements through without buffering them (and keeps this sequence's sort order).
+     *
+     * <p>For two or more rounds, only the first round reads the upstream; {@code count()} of the returned sequence is
+     * then computed in O(1) rather than iterated, and skipping is index arithmetic. If the total exceeds
+     * {@code Long.MAX_VALUE}, {@code count()} throws {@code ArithmeticException}, and {@code toArray()}/{@code toList()}
+     * throw {@code IllegalStateException} before allocating when the total cannot fit in an array; the sequence is
+     * closed as with any failed terminal operation.</p>
+     *
+     * <p>Closing the returned sequence runs its close handlers. Cached elements can remain reachable through a
+     * retained sequence or iterator after close; closing does not guarantee that the replay cache is cleared.</p>
      *
      * @param rounds the number of times to cycle through the elements, must not be negative
      * @return a new {@code Seq} that cycles through the elements for the specified number of rounds
@@ -11520,13 +16639,22 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             return skip(0);
         }
 
-        return create(new Throwables.Iterator<>() {
+        return create(cycledIterator(this, rounds), false, null, closeHandlersForNewSeq());
+    }
+
+    // Review 2026-11-26 nit I4g: static with bind(..), as AbstractIntStream.cycledIterator(source, rounds): the source is
+    // cleared once its iterator is obtained, that iterator once the first round is cached, and the cached round once the
+    // last round is exhausted, so a held, exhausted iterator no longer reaches Seq.this (and the upstream) or the
+    // elements. The last element read is a local now (it was a field that only the next read overwrote).
+    private static <T, E extends Exception> Throwables.Iterator<T, E> cycledIterator(final Seq<T, E> source, final long rounds) {
+        // A named local class (not anonymous) so it can implement ExactArraySource.
+        final class CycledRoundsIterator extends Throwables.Iterator<T, E> implements ExactArraySource<E> {
+            private Seq<T, E> src; // set by bind(..)
             private Throwables.Iterator<T, E> iter = null;
             private List<T> list = null;
             private T[] a = null;
             private int len = 0;
             private int cursor = -1;
-            private T e = null;
             private long m = 0;
 
             private boolean initialized = false;
@@ -11544,17 +16672,33 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 if (a != null) {
                     // An empty source has nothing to replay: without the len check, rounds >= 3 answered true here
                     // after exhaustion while next() fell through to the exhausted upstream iterator.
-                    return len > 0 && (cursor < len || rounds - m > 1);
+                    if (len > 0 && (cursor < len || rounds - m > 1)) {
+                        return true;
+                    }
+
+                    // Exhausted: release the cached round; m == rounds keeps answering false.
+                    a = null;
+                    len = 0;
+                    m = rounds;
+                    return false;
                 } else if (iter.hasNext()) {
                     return true;
                 } else {
-                    a = (T[]) list.toArray();
+                    final T[] snapshot = (T[]) list.toArray();
                     list = null; // Release the accumulation buffer after freezing the cycle.
-                    len = a.length;
-                    cursor = 0;
+                    iter = null; // Never read again once the first round is cached (review 2026-11-26 nit I4g).
                     m++;
 
-                    return m < rounds && len > 0;
+                    if (m < rounds && snapshot.length > 0) {
+                        a = snapshot;
+                        len = snapshot.length;
+                        cursor = 0;
+                        return true;
+                    }
+
+                    // Nothing to replay (empty source): m == rounds keeps answering false.
+                    m = rounds;
+                    return false;
                 }
             }
 
@@ -11575,23 +16719,345 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                         m++;
                     }
 
-                    return a[cursor++];
+                    final T ret = a[cursor++];
+
+                    // Release the cached round on the final element of the last round (hasNext() would answer false
+                    // from here on).
+                    if (cursor >= len && rounds - m <= 1) {
+                        a = null;
+                        len = 0;
+                        m = rounds;
+                    }
+
+                    return ret;
                 } else {
-                    e = iter.next();
+                    final T e = iter.next();
                     list.add(e);
 
                     return e;
                 }
             }
 
-            private void init() {
+            // ensureFirstRoundCached/advance/count/toArray/toList: ported from Stream.cycled(long) (r166). Only the first
+            // round touches the upstream (exactly as element-by-element traversal does); the rest is arithmetic over
+            // the cached round, so count() is O(1) and throws ArithmeticException instead of practically never
+            // returning when the total exceeds Long.MAX_VALUE, and toArray()/toList() fail before allocating.
+            private boolean ensureFirstRoundCached() throws E {
                 if (!initialized) {
-                    initialized = true;
-                    iter = Seq.this.iteratorEx();
-                    list = new ArrayList<>();
+                    init();
+                }
+
+                if (m >= rounds) {
+                    return false;
+                }
+
+                if (a == null) {
+                    final int alreadyEmitted = list.size();
+
+                    try {
+                        while (iter.hasNext()) {
+                            list.add(iter.next());
+                        }
+                    } catch (final Throwable e) { // NOSONAR: precise rethrow
+                        // deep review 2026-11-30 (round 8, Q-3): as Stream.cycled(rounds) (G13), this bulk drain cached
+                        // elements that were never handed out. Without this, a retry (or a later next()/hasNext()) took
+                        // list.size() as the emitted count and dropped them from the first round only (cycled(2) over
+                        // 1..5, one next(), the source failing once before 4 inside count(), then toList(): [4, 5, 1, 2,
+                        // 3, 4, 5] instead of [2, 3, 4, 5, 1, 2, 3, 4, 5]). Put them back in front of the source and out
+                        // of the cache, which is the state element-by-element traversal would have reached; no cost on
+                        // the per-element path.
+                        final int cached = list.size();
+
+                        if (cached > alreadyEmitted) {
+                            final List<T> unemitted = list.subList(alreadyEmitted, cached);
+                            iter = pendingThenSource(unemitted.toArray(), iter);
+                            unemitted.clear();
+                        }
+
+                        throw e;
+                    }
+
+                    final T[] snapshot = (T[]) list.toArray();
+                    list = null;
+                    iter = null;
+
+                    if (snapshot.length == 0) {
+                        m = rounds;
+                        return false;
+                    }
+
+                    if (alreadyEmitted < snapshot.length) {
+                        a = snapshot;
+                        len = snapshot.length;
+                        cursor = alreadyEmitted;
+                    } else {
+                        m++;
+
+                        if (m >= rounds) {
+                            return false;
+                        }
+
+                        a = snapshot;
+                        len = snapshot.length;
+                        cursor = 0;
+                    }
+                } else if (cursor >= len) {
+                    cursor = 0;
+                    m++;
+
+                    if (m >= rounds) {
+                        a = null;
+                        len = 0;
+                        return false;
+                    }
+                }
+
+                return true;
+            }
+
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return m >= rounds || a != null;
+            }
+
+            @Override
+            public void advance(long n) throws E {
+                if (n <= 0) {
+                    return;
+                }
+
+                if (!initialized) {
+                    init();
+                }
+
+                if (m >= rounds) {
+                    return;
+                }
+
+                while (a == null && n > 0) {
+                    if (iter.hasNext()) {
+                        list.add(iter.next());
+                        n--;
+                    } else {
+                        ensureFirstRoundCached();
+                        break;
+                    }
+                }
+
+                if (m >= rounds || n <= 0 || len == 0) {
+                    return;
+                }
+
+                if (cursor >= len) {
+                    cursor = 0;
+                    m++;
+
+                    if (m >= rounds) {
+                        a = null;
+                        len = 0;
+                        return;
+                    }
+                }
+
+                final int remInCurRound = len - cursor;
+
+                if (n < remInCurRound) {
+                    cursor += (int) n;
+                    return;
+                }
+
+                final long afterCurRound = n - remInCurRound;
+                final long remainingFullRounds = rounds - m - 1;
+                final long fullRoundsSkipped = afterCurRound / len;
+
+                if (fullRoundsSkipped >= remainingFullRounds) {
+                    a = null;
+                    len = 0;
+                    m = rounds;
+                } else {
+                    m += 1 + fullRoundsSkipped;
+                    cursor = (int) (afterCurRound % len);
                 }
             }
-        }, false, null, closeHandlersForNewSeq());
+
+            @Override
+            public long count() throws E {
+                if (!ensureFirstRoundCached()) {
+                    return 0L;
+                }
+
+                final long remInCurRound = len - cursor;
+                final long remainingFullRounds = rounds - m - 1;
+                final long total = Math.addExact(remInCurRound, Math.multiplyExact(remainingFullRounds, (long) len));
+                a = null;
+                len = 0;
+                m = rounds;
+                return total;
+            }
+
+            // The number of remaining elements, if it fits in an array (checked before anything is allocated).
+            private int remainingArraySize(final int remInCurRound) {
+                final long fullRoundsRemaining = rounds - m - 1;
+                final long totalLong;
+
+                try {
+                    totalLong = Math.addExact(remInCurRound, Math.multiplyExact(fullRoundsRemaining, (long) len));
+                } catch (final ArithmeticException e) {
+                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: the element count exceeds Long.MAX_VALUE", e);
+                }
+
+                if (totalLong > Integer.MAX_VALUE - 8) {
+                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + totalLong);
+                }
+
+                return (int) totalLong;
+            }
+
+            @Override
+            public Object[] toArray() throws E {
+                if (!ensureFirstRoundCached()) {
+                    return N.EMPTY_OBJECT_ARRAY;
+                }
+
+                return copyRemainingRound(Object[]::new);
+            }
+
+            @Override
+            public <A> A[] fillArray(final IntFunction<A[]> generator) throws E {
+                if (!ensureFirstRoundCached()) {
+                    return N.requireNonNull(generator.apply(0), "generator returned null");
+                }
+
+                return copyRemainingRound(generator);
+            }
+
+            private <A> A[] copyRemainingRound(final IntFunction<A[]> generator) {
+                final T[] round = a;
+                final int start = cursor;
+                final int roundSize = len;
+                final int remInCurRound = roundSize - start;
+                final int total;
+
+                // Consume and detach the round before calling user code. The generator sees an exhausted iterator,
+                // and neither a failing allocation nor an incompatible destination keeps the round reachable.
+                try {
+                    total = remainingArraySize(remInCurRound);
+                } finally {
+                    a = null;
+                    len = 0;
+                    m = rounds;
+                }
+
+                A[] dest = N.requireNonNull(generator.apply(total), "generator returned null");
+
+                if (dest.length < total) {
+                    dest = Arrays.copyOf(dest, total);
+                }
+
+                // Copy the suffix, then double the repeated prefix in place; leave any unused tail untouched.
+                int pos = 0;
+
+                if (remInCurRound > 0) {
+                    //noinspection SuspiciousSystemArraycopy
+                    System.arraycopy(round, start, dest, 0, remInCurRound);
+                    pos = remInCurRound;
+                }
+
+                if (pos < total) {
+                    //noinspection SuspiciousSystemArraycopy
+                    System.arraycopy(round, 0, dest, pos, roundSize);
+                    final int patternStart = pos;
+                    int copied = roundSize;
+                    pos += roundSize;
+
+                    while (pos < total) {
+                        final int chunk = Math.min(copied, total - pos);
+                        System.arraycopy(dest, patternStart, dest, pos, chunk);
+                        pos += chunk;
+                        copied += chunk;
+                    }
+                }
+
+                return dest;
+            }
+
+            @Override
+            public <A> A[] toArray(final A[] target) throws E {
+                N.checkArgNotNull(target, cs.a);
+                final Object[] srcArr = toArray();
+                final int total = srcArr.length;
+                final A[] out = target.length >= total ? target : (A[]) N.newArray(target.getClass().getComponentType(), total);
+
+                if (total > 0) {
+                    System.arraycopy(srcArr, 0, out, 0, total);
+                }
+
+                if (out.length > total) {
+                    out[total] = null;
+                }
+
+                return out;
+            }
+
+            @Override
+            public List<T> toList() throws E {
+                // Two bulk copies (the cycle's array, then the list): filling the list element by element instead was several
+                // times slower for short cycles. toArray(IntFunction) of the sequence does not go through here: it calls
+                // fillArray(..) (see ExactArraySource), which copies straight into the generated array.
+                final Object[] arr = toArray();
+                return arr.length == 0 ? new ArrayList<>(0) : (List<T>) N.toList(arr);
+            }
+
+            private void init() {
+                if (!initialized) {
+                    // deep review 2026-11-30 (round 5, Q-8): iterate(..) rejects a closed source with
+                    // IllegalStateException, as src.iteratorEx() does in Stream. Seq.iteratorEx() has no such check, so
+                    // a cycled iterator that was first pulled after close() read the closed source and emitted its rounds.
+                    iter = iterate(src);
+                    list = new ArrayList<>();
+                    // Mark initialized only after iteratorEx() succeeds so retries keep failing cleanly (as Stream).
+                    initialized = true;
+                    src = null;
+                }
+            }
+
+            // Sets src here, not in a field initializer: an initializer reading the captured parameter makes javac keep it
+            // in a synthetic val$source field, which "src = null" does not release (review 2026-11-26 nit I4g).
+            Throwables.Iterator<T, E> bind(final Seq<T, E> s) {
+                src = s;
+                return this;
+            }
+        }
+
+        return new CycledRoundsIterator().bind(source);
+    }
+
+    /**
+     * Returns an iterator over {@code pending} followed by the rest of {@code source}. Used by the
+     * {@code cycled(rounds)} iterator after a failed bulk drain of its first round, to hand back the elements
+     * that the drain had read from {@code source} but not yet emitted (as {@code Stream.cycled(rounds)}).
+     *
+     * @param <T> the element type
+     * @param <E> the exception type of {@code source}
+     * @param pending the elements already read from {@code source} that have not been emitted
+     * @param source the source iterator, positioned after {@code pending}
+     * @return an iterator over {@code pending} and then the remaining elements of {@code source}
+     */
+    private static <T, E extends Exception> Throwables.Iterator<T, E> pendingThenSource(final Object[] pending, final Throwables.Iterator<T, E> source) {
+        return new Throwables.Iterator<>() {
+            private int idx = 0;
+
+            @Override
+            public boolean hasNext() throws E {
+                return idx < pending.length || source.hasNext();
+            }
+
+            @SuppressWarnings("unchecked")
+            @Override
+            public T next() throws E, NoSuchElementException {
+                return idx < pending.length ? (T) pending[idx++] : source.next();
+            }
+        };
     }
 
     /**
@@ -11599,8 +17065,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * Each element emission will be throttled according to the rate limit.
      * Uses a token bucket algorithm for rate limiting.
      *
-     * <br />
-     * This is an intermediate operation and will not close the sequence.
+     * <p>This is an intermediate operation and will not close the sequence.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -11620,7 +17085,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * it with {@code limit}).</p>
      *
      * <p><b>How it compares to the other time-based intermediate operators:</b></p>
-     * <table border="1">
+     * <table>
      *   <caption>{@code delay} vs. {@code rateLimited} vs. {@code debounce}</caption>
      *   <tr><th>Operator</th><th>Effect</th><th>Emits every element?</th><th>Drops elements?</th><th>Typical use</th></tr>
      *   <tr>
@@ -11661,7 +17126,11 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     public Seq<T, E> rateLimited(final double permitsPerSecond) throws IllegalStateException, IllegalArgumentException {
         assertNotClosed();
 
-        checkArgPositive(permitsPerSecond, cs.permitsPerSecond);
+        if (!(permitsPerSecond > 0.0)) {
+            // deep review 2026-11-30 (round 11, E6): one check with the condition and message of StreamBase.rateLimited
+            // and RateLimiter.create ("> 0.0" is false for NaN as well); checkArgument closes this sequence on failure.
+            checkArgument(false, "rate must be positive: " + permitsPerSecond);
+        }
 
         return rateLimited(RateLimiter.create(permitsPerSecond));
     }
@@ -11671,8 +17140,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * Each element emission will acquire a permit from the rate limiter before proceeding.
      * This method is useful for controlling the rate of processing in the sequence pipeline.
      *
-     * <br />
-     * This is an intermediate operation and will not close the sequence.
+     * <p>This is an intermediate operation and will not close the sequence.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -11692,7 +17160,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * it with {@code limit}).</p>
      *
      * <p><b>How it compares to the other time-based intermediate operators:</b></p>
-     * <table border="1">
+     * <table>
      *   <caption>{@code delay} vs. {@code rateLimited} vs. {@code debounce}</caption>
      *   <tr><th>Operator</th><th>Effect</th><th>Emits every element?</th><th>Drops elements?</th><th>Typical use</th></tr>
      *   <tr>
@@ -11744,8 +17212,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * The delay is applied before emitting each element after the first one.
      * This method is useful for simulating time-based processing or avoiding overwhelming downstream systems.
      *
-     * <br />
-     * This is an intermediate operation and will not close the sequence.
+     * <p>This is an intermediate operation and will not close the sequence.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -11765,7 +17232,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * interrupt (or bound it with {@code limit}).</p>
      *
      * <p><b>How it compares to the other time-based intermediate operators:</b></p>
-     * <table border="1">
+     * <table>
      *   <caption>{@code delay} vs. {@code rateLimited} vs. {@code debounce}</caption>
      *   <tr><th>Operator</th><th>Effect</th><th>Emits every element?</th><th>Drops elements?</th><th>Typical use</th></tr>
      *   <tr>
@@ -11793,9 +17260,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; does not buffer elements in memory.
      *
-     * @param duration the duration to delay each element; must not be {@code null} or negative. A duration below
-     *                 one millisecond rounds down to zero and delays nothing. (Unlike {@code Stream.delay(Duration)},
-     *                 which silently treats a negative duration as no delay, a negative duration is rejected here.)
+     * @param duration the duration to delay each element; must not be {@code null} or negative. A zero duration delays
+     *                 nothing.
      * @return a new {@code Seq} with each element delayed by the specified duration
      * @throws IllegalStateException if the sequence is already closed
      * @throws IllegalArgumentException if {@code duration} is {@code null} or negative.
@@ -11811,6 +17277,11 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         checkArgNotNegative(duration.toMillis(), cs.duration);
 
         final long millis = duration.toMillis();
+
+        if (millis == 0) {
+            return create(elements, sorted, cmp, closeHandlersForNewSeq());
+        }
+
         final Throwables.Consumer<T, E> action = new Throwables.Consumer<>() {
             private boolean isFirst = true;
 
@@ -11836,8 +17307,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * {@link java.time.Duration#toMillis()}); any sub-millisecond precision is silently truncated.
      * Negative durations are rejected before conversion, including values between minus one millisecond and zero.</p>
      *
-     * <br />
-     * This is an intermediate operation and will not close the sequence.
+     * <p>This is an intermediate operation and will not close the sequence.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -11854,7 +17324,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * interrupt (or bound it with {@code limit}).</p>
      *
      * <p><b>How it compares to the other time-based intermediate operators:</b></p>
-     * <table border="1">
+     * <table>
      *   <caption>{@code delay} vs. {@code rateLimited} vs. {@code debounce}</caption>
      *   <tr><th>Operator</th><th>Effect</th><th>Emits every element?</th><th>Drops elements?</th><th>Typical use</th></tr>
      *   <tr>
@@ -11883,8 +17353,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; does not buffer elements in memory.
      *
      * @param duration the duration to delay each element; must not be {@code null} or negative. A duration below
-     *                 one millisecond rounds down to zero and delays nothing. (Unlike {@code Stream.delay(Duration)},
-     *                 which silently treats a negative duration as no delay, a negative duration is rejected here.)
+     *                 one millisecond rounds down to zero and delays nothing.
      * @return a new {@code Seq} with each element delayed by the specified duration
      * @throws IllegalStateException if the sequence is already closed
      * @throws IllegalArgumentException if {@code duration} is {@code null} or negative.
@@ -11899,7 +17368,13 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         assertNotClosed();
 
         checkArgNotNull(duration, cs.duration);
-        checkArgument(!duration.isNegative(), "duration must not be negative");
+
+        if (duration.isNegative()) {
+            // deep review 2026-11-30 (round 11, E5): the N.checkArgNotNegative wording of delay(Duration). The same
+            // inputs are rejected (isNegative(), before any conversion), so the value is the Duration's own text:
+            // toMillis() turns a value between -1 ms and 0 into 0 and overflows for a huge one.
+            checkArgument(false, "'" + cs.duration + "' cannot be negative: " + duration);
+        }
 
         final long millis;
 
@@ -11924,20 +17399,19 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * {@code duration} after the previous one &mdash; all but the most recent element of the burst are
      * discarded; the most recent element survives. It is emitted when a later pull observes a gap of at least
      * {@code duration}, or when the upstream is exhausted. The final element of the sequence is always emitted
-     * without waiting for an additional timer. Arrival time is measured with {@link System#currentTimeMillis()}
-     * at the moment each element is pulled from the upstream - the same clock
-     * {@link com.landawn.abacus.util.stream.Stream#debounce(Duration)} uses - so an adjustment to the system
-     * clock can stretch or collapse a quiet window; this operator is only meaningful for sequences
+     * without waiting for an additional timer. Arrival time is measured with the monotonic {@link System#nanoTime()}
+     * clock at the moment each element is pulled from the upstream &mdash; matching
+     * {@link com.landawn.abacus.util.stream.Stream#debounce(Duration)} &mdash; so wall-clock adjustments do not
+     * stretch or collapse a quiet window; this operator is only meaningful for sequences
      * whose upstream produces elements over time. For a sequence that produces all of its elements immediately
      * (e.g. one over an in-memory collection), every gap is effectively zero, so only the single last element
      * is emitted.
      *
      * <p>This differs from {@link #rateLimited(double)}, which regulates permit acquisition over time and can allow bursts. It is also
      * not a scheduler-based debounce: it does not start a background timer, and pending elements are emitted
-     * only while downstream iteration pulls from this sequence.
+     * only while downstream iteration pulls from this sequence.</p>
      *
-     * <br />
-     * This is an intermediate operation and will not close the sequence.
+     * <p>This is an intermediate operation and will not close the sequence.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -11954,11 +17428,11 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *   <li>Within a burst (consecutive elements less than {@code duration} apart), only the most recent
      *       element survives; the earlier ones are silently discarded.</li>
      *   <li>The relative order of the surviving elements is preserved.</li>
-     *   <li>Arrival time is tracked with {@link System#currentTimeMillis()} at pull time.</li>
+     *   <li>Arrival time is tracked with monotonic {@link System#nanoTime()} at pull time.</li>
      * </ul>
      *
      * <p><b>How it compares to the other time-based intermediate operators:</b></p>
-     * <table border="1">
+     * <table>
      *   <caption>{@code delay} vs. {@code rateLimited} vs. {@code debounce}</caption>
      *   <tr><th>Operator</th><th>Effect</th><th>Emits every element?</th><th>Drops elements?</th><th>Typical use</th></tr>
      *   <tr>
@@ -12006,15 +17480,15 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         return create(new Throwables.Iterator<>() {
             private final Throwables.Iterator<T, E> iter = iteratorEx();
-            // Milliseconds from currentTimeMillis(), matching Stream.debounce(..) exactly - the two implementations
-            // of this operator must agree. Note the consequence: because this is a wall clock rather than a
-            // monotonic one, a clock step (NTP, DST, a manual change) can stretch or collapse a quiet window.
-            private final long durationMillis = duration.toMillis();
+            // Monotonic nanoseconds from System.nanoTime(), matching Stream.debounce(Duration) so wall-clock
+            // adjustments (NTP, DST, manual changes) cannot stretch or collapse a quiet window.
+            private final long durationNanos = TimeUnit.MILLISECONDS.toNanos(duration.toMillis());
             private T prev = null; // the most recent element of the current burst, awaiting a quiet gap
             private boolean hasPrev = false;
             private long prevTime = 0;
             private T next = null;
             private boolean hasNext = false;
+            private boolean ended = false;
 
             @Override
             public boolean hasNext() throws E {
@@ -12022,15 +17496,21 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     return true;
                 }
 
+                if (ended) {
+                    return false;
+                }
+
+                int superseded = 0;
+
                 while (iter.hasNext()) {
                     final T val = iter.next();
-                    final long now = System.currentTimeMillis();
+                    final long now = System.nanoTime();
 
                     if (!hasPrev) {
                         prev = val;
                         prevTime = now;
                         hasPrev = true;
-                    } else if (now - prevTime >= durationMillis) {
+                    } else if (now - prevTime >= durationNanos) {
                         // prev was followed by a quiet gap >= duration -> emit it; val starts the next burst.
                         next = prev;
                         hasNext = true;
@@ -12041,8 +17521,17 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                         // val arrived within the quiet window -> it supersedes prev.
                         prev = val;
                         prevTime = now;
+
+                        if ((++superseded & (FILL_CLOSED_CHECK_INTERVAL - 1)) == 0 && Seq.this.isClosed()) {
+                            ended = true;
+                            prev = null;
+                            hasPrev = false;
+                            return false;
+                        }
                     }
                 }
+
+                ended = true;
 
                 // Source exhausted: the most recent pending element is always emitted.
                 if (hasPrev) {
@@ -12072,7 +17561,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 next = null;
                 return res;
             }
-        }, closeHandlersForNewSeq());
+        }, sorted, cmp, closeHandlersForNewSeq());
     }
 
     /**
@@ -12094,8 +17583,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * // empty.count() returns 0
      * }</pre>
      *
-     * <br />
-     * This is an intermediate operation and will not close the sequence.
+     * <p>This is an intermediate operation and will not close the sequence.</p>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; does not buffer elements in memory.
      *
@@ -12155,8 +17643,16 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; does not buffer elements in memory.
      *
+     * <p>The {@code step - 1} skipped elements after a selected element are pulled from upstream only when the next
+     * element is requested, so {@code step(1000).limit(2)} reads 1,001 elements, not 2,000, and a short-circuiting
+     * terminal never reads the gap after the last element it takes.</p>
+     *
      * <p>During manual iteration, if {@code hasNext()} or {@code next()} encounters a
      * source failure while skipping the gap between selected elements, the next such call resumes the unfinished gap.</p>
+     *
+     * <p>A gap that runs into the end of the source ends the sequence: the source is not asked again, and
+     * {@code next()} then throws {@code NoSuchElementException}. A source that skips the gap in one step (an array or a
+     * collection, which ends where it says) is asked once more, as before.</p>
      *
      * @param step the step size to use when iterating through the elements. Must be greater than 0.
      * @return a new {@code Seq} that steps through the elements with the specified step size
@@ -12181,6 +17677,10 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             // The gap is skipped on the way *in* to the next element, not on the way out of the previous one.
             // Skipping eagerly inside next() made step(n).first() pull n elements from the source, which is
             // observable through an upstream peek(..)/onEach(..) and wasteful for a resource-backed source.
+            // deep review 2026-11-30 (round 14, H5): -1 once the walk over a gap has run into the end of the source: the
+            // iteration has ended, and hasNext()/next()/count() do not ask the source again (hasNext() asked it once more,
+            // so a source that reports its end once and then delivers more went on after the gap). A bulk advance(n) of a
+            // failure-atomic source does not tell where it stopped: the source is asked as before after it.
             private long remainingGap = 0;
 
             /**
@@ -12197,7 +17697,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
              * @throws E if the underlying iterator fails
              */
             public boolean hasNext() throws E {
-                skipGapIfNeeded();
+                if (!skipGapIfNeeded()) {
+                    return false;
+                }
 
                 return iter.hasNext();
             }
@@ -12217,14 +17719,33 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
              * @throws E if the underlying iterator fails
              */
             public T next() throws NoSuchElementException, E {
-                skipGapIfNeeded();
+                if (!skipGapIfNeeded()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
 
                 final T next = iter.next();
                 remainingGap = skip;
                 return next;
             }
 
-            private void skipGapIfNeeded() throws E {
+            @Override
+            public long count() throws E {
+                if (remainingGap < 0) { // round 14 (H5): a gap has run into the end of the source
+                    return 0;
+                }
+
+                long len = iter.count();
+
+                if (remainingGap > 0) {
+                    len = len > remainingGap ? len - remainingGap : 0;
+                    remainingGap = 0;
+                }
+
+                return len == 0 ? 0 : (len - 1) / step + 1;
+            }
+
+            // Returns false if the source has ended inside a gap, now or before (round 14, H5: remainingGap is then -1).
+            private boolean skipGapIfNeeded() throws E {
                 if (remainingGap > 0) {
                     if (iter.supportsFailureAtomicAdvance()) {
                         iter.advance(remainingGap);
@@ -12232,10 +17753,36 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                         while (remainingGap > 0 && iter.hasNext()) {
                             iter.next();
                             remainingGap--;
+
+                            // Re-check every 1024 elements, as skip(..) does: a source can become failure-atomic part-way
+                            // (cycled() once its first round is cached). A failed advance leaves remainingGap intact.
+                            // Deep review 2026-11-30 (round 21): and whether this sequence has been closed - a reader
+                            // thread of a downstream buffered() runs the walk, where nothing else stops it (step(n)
+                            // with a huge n over an endless source read on for ever after close()); the iteration has
+                            // then ended.
+                            if ((remainingGap & 1023) == 0 && remainingGap > 0) {
+                                if (iter.supportsFailureAtomicAdvance()) {
+                                    iter.advance(remainingGap);
+                                    remainingGap = 0;
+                                    break;
+                                }
+
+                                if (Seq.this.isClosed()) {
+                                    remainingGap = -1;
+                                    return false;
+                                }
+                            }
+                        }
+
+                        if (remainingGap > 0) {
+                            remainingGap = -1; // the source has ended inside the gap: it is not asked again
+                            return false;
                         }
                     }
                     remainingGap = 0;
                 }
+
+                return remainingGap == 0;
             }
         };
 
@@ -12287,6 +17834,12 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * therefore tolerate being closed while a read is in progress (waiting for the read instead would deadlock a
      * source whose blocked read is released only by its own close handler).</p>
      *
+     * <p>Built-in scanning and draining intermediate stages (such as {@code filter}, {@code dropWhile}, {@code skip},
+     * {@code step}, {@code distinct}, {@code flatMap}/{@code flatmap}/{@code flatMapArray}, {@code mapMulti},
+     * {@code mapPartial}, {@code debounce}, {@code split} and {@code sliding}) periodically check for closure while
+     * scanning, whereas a producer blocked inside a single source read or uninterruptible wait (such as {@code delay}
+     * or {@code rateLimited}) runs until that call returns.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Buffer elements for smoother processing
@@ -12316,16 +17869,22 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * <p>Failures raised by the producer are relayed to the consuming thread unchanged, so the returned sequence throws
      * exactly what the unbuffered pipeline would: a checked exception of type {@code E} or an unchecked exception, as
      * thrown (an {@code UncheckedIOException} is not unwrapped, and an {@code E} that is itself a wrapper type such as
-     * {@code ExecutionException} is not replaced by its cause). Two cases differ: an {@code InterruptedException} of the
-     * producer thread is reported as an {@link com.landawn.abacus.exception.UncheckedInterruptedException} without
-     * touching the consumer's interrupt status, and an {@code Error} raised by the producer is reported wrapped in a
-     * {@code RuntimeException} whose cause is that error.</p>
+     * {@code ExecutionException} is not replaced by its cause), and an {@code Error} raised by the producer propagates as
+     * that {@code Error}. One case differs: an {@code InterruptedException} of the producer thread is reported as an
+     * {@link com.landawn.abacus.exception.UncheckedInterruptedException} without touching the consumer's interrupt
+     * status.</p>
      * <p><b>Closing does not wait for the producer thread.</b> Closing the returned sequence (which every terminal
      * operation does, including short-circuiting ones such as {@code first()}) stops the producer and runs this
      * sequence's close handlers immediately; a read the producer already started may still be in progress on the
      * producer thread and completes afterwards - at most one such element is read and discarded. The source must
      * therefore tolerate being closed while a read is in progress (waiting for the read instead would deadlock a
      * source whose blocked read is released only by its own close handler).</p>
+     *
+     * <p>Built-in scanning and draining intermediate stages (such as {@code filter}, {@code dropWhile}, {@code skip},
+     * {@code step}, {@code distinct}, {@code flatMap}/{@code flatmap}/{@code flatMapArray}, {@code mapMulti},
+     * {@code mapPartial}, {@code debounce}, {@code split} and {@code sliding}) periodically check for closure while
+     * scanning, whereas a producer blocked inside a single source read or uninterruptible wait (such as {@code delay}
+     * or {@code rateLimited}) runs until that call returns.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -12376,9 +17935,14 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * @param queueToBuffer the queue used to hand elements from the producer thread to the consumer.
      *                      Must not be {@code null} and must be empty.
      * @return a new {@code Seq} with elements read asynchronously into {@code queueToBuffer}
+     * @throws IllegalStateException if the sequence is already closed
      * @throws IllegalArgumentException if {@code queueToBuffer} is {@code null} or not empty.
      */
-    Seq<T, E> buffered(final BlockingQueue<T> queueToBuffer) throws IllegalArgumentException {
+    Seq<T, E> buffered(final BlockingQueue<T> queueToBuffer) throws IllegalStateException, IllegalArgumentException {
+        // Fail fast on a closed sequence, like every other intermediate operation. Previously this overload had no
+        // closed-state check, so a closed sequence was accepted and a new lazy Seq was returned instead of IllegalStateException.
+        assertNotClosed();
+
         return buffered(queueToBuffer, false);
     }
 
@@ -12386,13 +17950,77 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         checkArgNotNull(queueToBuffer, cs.queueToBuffer);
         checkArgument(queueToBuffer.isEmpty(), "'queueToBuffer' must be empty");
 
-        final Supplier<Throwables.Iterator<T, E>> supplier = () -> buffered(iteratorEx(), queueToBuffer, null, ownsQueue);
+        // Start the background producer lazily on first pull without going through flatMap, so sorted/cmp metadata
+        // is preserved. As in r148 (flatMap closed its inner sequence once drained), the source is closed when the
+        // buffered elements are exhausted, so a caller that only iterates and never calls close() does not leak it.
+        final SelfClosingIterator<T, E> lazyIter = new SelfClosingIterator<>() {
+            private volatile Throwables.Iterator<T, E> delegate;
+            private volatile boolean closed;
 
-        //noinspection resource
-        return Seq.<Supplier<Throwables.Iterator<T, E>>, E> just(supplier) //
-                .map(Supplier::get)
-                .flatMap(iter -> create(iter, sorted, cmp, mergeCloseHandlers(iter::closeResource, closeHandlers, true)))
-                .onClose(this::close); // the source's close handlers must also run when the result is closed before any element is pulled
+            private Throwables.Iterator<T, E> getDelegate() {
+                Throwables.Iterator<T, E> iter = delegate;
+
+                if (iter != null) {
+                    return iter;
+                }
+
+                if (closed) {
+                    return Throwables.Iterator.empty();
+                }
+
+                // Not flagged before the start (as Stream's buffered init()): a producer that failed to start (a rejected
+                // task, OutOfMemoryError) leaves delegate null, so a retry tries again instead of reporting a clean,
+                // empty end of a source that was never read.
+                iter = buffered(iteratorEx(), queueToBuffer, null, ownsQueue);
+                // Dekker handshake with closeResourceInternal(): publish delegate before reading closed.
+                delegate = iter;
+
+                if (closed) {
+                    iter.closeResource();
+                    return Throwables.Iterator.empty();
+                }
+
+                return iter;
+            }
+
+            @Override
+            public boolean hasNext() throws E {
+                if (closed) {
+                    return false;
+                }
+
+                if (getDelegate().hasNext()) {
+                    return true;
+                }
+
+                // Exhausted: release the buffer and close the source now; closing again later is a no-op.
+                closeResource();
+                Seq.this.close();
+                return false;
+            }
+
+            @Override
+            public T next() throws E, NoSuchElementException {
+                if (!hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                return getDelegate().next();
+            }
+
+            @Override
+            protected void closeResourceInternal() {
+                closed = true;
+
+                final Throwables.Iterator<T, E> iter = delegate;
+
+                if (iter != null) {
+                    iter.closeResource();
+                }
+            }
+        };
+
+        return create(lazyIter, sorted, cmp, closeHandlersForNewSeq(lazyIter));
     }
 
     /**
@@ -12418,6 +18046,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * @return a new {@code Seq} resulting from merging this sequence with the given collection
      * @throws IllegalStateException if the sequence is already closed
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      */
     @IntermediateOp
     public Seq<T, E> mergeWith(final Collection<? extends T> b, final Throwables.BiFunction<? super T, ? super T, MergeResult, ? extends E> nextSelector)
@@ -12426,7 +18055,17 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         checkArgNotNull(nextSelector, cs.nextSelector);
 
-        return mergeWith(Seq.of(b), nextSelector);
+        // As Stream: b/c.iterator() runs here, eagerly; if it throws, close this sequence before the failure propagates.
+        final Seq<T, E> seqB;
+
+        try {
+            seqB = Seq.of(b);
+        } catch (final Throwable e) { // NOSONAR: precise rethrow
+            closeAfterFailure(e);
+            throw e;
+        }
+
+        return mergeWith(seqB, nextSelector);
     }
 
     /**
@@ -12458,6 +18097,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * @return a new {@code Seq} resulting from merging this sequence with the given sequence
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
      * @throws IllegalStateException if this sequence or {@code b} is already closed
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      */
     @IntermediateOp
     public Seq<T, E> mergeWith(final Seq<? extends T, E> b, final Throwables.BiFunction<? super T, ? super T, MergeResult, ? extends E> nextSelector)
@@ -12501,7 +18141,17 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         checkArgNotNull(zipFunction, cs.zipFunction);
 
-        return zip(this, Seq.of(b), zipFunction);
+        // As Stream: b/c.iterator() runs here, eagerly; if it throws, close this sequence before the failure propagates.
+        final Seq<T2, E> seqB;
+
+        try {
+            seqB = Seq.of(b);
+        } catch (final Throwable e) { // NOSONAR: precise rethrow
+            closeAfterFailure(e);
+            throw e;
+        }
+
+        return zip(this, seqB, zipFunction);
     }
 
     /**
@@ -12540,7 +18190,17 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         checkArgNotNull(zipFunction, cs.zipFunction);
 
-        return zip(this, Seq.of(b), valueForNoneA, valueForNoneB, zipFunction);
+        // As Stream: b/c.iterator() runs here, eagerly; if it throws, close this sequence before the failure propagates.
+        final Seq<T2, E> seqB;
+
+        try {
+            seqB = Seq.of(b);
+        } catch (final Throwable e) { // NOSONAR: precise rethrow
+            closeAfterFailure(e);
+            throw e;
+        }
+
+        return zip(this, seqB, valueForNoneA, valueForNoneB, zipFunction);
     }
 
     /**
@@ -12580,7 +18240,19 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         checkArgNotNull(zipFunction, cs.zipFunction);
 
-        return zip(this, Seq.of(b), Seq.of(c), zipFunction);
+        // As Stream: b/c.iterator() runs here, eagerly; if it throws, close this sequence before the failure propagates.
+        final Seq<T2, E> seqB;
+        final Seq<T3, E> seqC;
+
+        try {
+            seqB = Seq.of(b);
+            seqC = Seq.of(c);
+        } catch (final Throwable e) { // NOSONAR: precise rethrow
+            closeAfterFailure(e);
+            throw e;
+        }
+
+        return zip(this, seqB, seqC, zipFunction);
     }
 
     /**
@@ -12624,7 +18296,19 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         checkArgNotNull(zipFunction, cs.zipFunction);
 
-        return zip(this, Seq.of(b), Seq.of(c), valueForNoneA, valueForNoneB, valueForNoneC, zipFunction);
+        // As Stream: b/c.iterator() runs here, eagerly; if it throws, close this sequence before the failure propagates.
+        final Seq<T2, E> seqB;
+        final Seq<T3, E> seqC;
+
+        try {
+            seqB = Seq.of(b);
+            seqC = Seq.of(c);
+        } catch (final Throwable e) { // NOSONAR: precise rethrow
+            closeAfterFailure(e);
+            throw e;
+        }
+
+        return zip(this, seqB, seqC, valueForNoneA, valueForNoneB, valueForNoneC, zipFunction);
     }
 
     /**
@@ -12645,10 +18329,11 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * @param <T2> the type of elements in the given Seq
      * @param <R> the type of elements in the resulting Seq
-     * @param b the Seq to be combined with the current Seq; {@code null} is treated as empty. A non-null Seq is closed along with this Seq.
+     * @param b the Seq to be combined with the current Seq; must not be {@code null} (unlike {@link #mergeWith(Seq, Throwables.BiFunction)},
+     *          which treats {@code null} as empty). It is closed along with this Seq.
      * @param zipFunction a BiFunction that determines the combination of elements in the combined Seq.
      * @return a new Seq that is the result of combining the current Seq with the given Seq
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @throws IllegalArgumentException if {@code b} or {@code zipFunction} is {@code null}; every non-null input is closed.
      * @throws IllegalStateException if this sequence or {@code b} is already closed
      * @see #zipWith(Seq, Object, Object, Throwables.BiFunction)
      * @see N#zip(Iterable, Iterable, BiFunction)
@@ -12656,7 +18341,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     @IntermediateOp
     public <T2, R> Seq<R, E> zipWith(final Seq<T2, E> b, final Throwables.BiFunction<? super T, ? super T2, ? extends R, ? extends E> zipFunction)
             throws IllegalArgumentException, IllegalStateException {
-        // See mergeWith(Seq, ..): the checks live in zip(..), which closes both sequences on failure.
+        // As Stream.zipWith(Stream ..): a null b is rejected (mergeWith still treats null as empty); see checkZipWithArgs.
+        checkZipWithArgs(this, b, null, false);
+        // See mergeWith(Seq, ..): the other checks live in zip(..), which closes both sequences on failure.
         return zip(this, b, zipFunction);
     }
 
@@ -12678,19 +18365,22 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * @param <T2> the type of elements in the given Seq
      * @param <R> the type of elements in the resulting Seq
-     * @param b the Seq to be combined with the current Seq; {@code null} is treated as empty. A non-null Seq is closed along with this Seq.
+     * @param b the Seq to be combined with the current Seq; must not be {@code null} (unlike {@link #mergeWith(Seq, Throwables.BiFunction)},
+     *          which treats {@code null} as empty). It is closed along with this Seq.
      * @param valueForNoneA the default value to use for the current Seq when it runs out of elements
      * @param valueForNoneB the default value to use for the given Seq when it runs out of elements
      * @param zipFunction a BiFunction that determines the combination of elements in the combined Seq.
      * @return a new Seq that is the result of combining the current Seq with the given Seq
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @throws IllegalArgumentException if {@code b} or {@code zipFunction} is {@code null}; every non-null input is closed.
      * @throws IllegalStateException if this sequence or {@code b} is already closed
      * @see N#zip(Iterable, Iterable, Object, Object, BiFunction)
      */
     @IntermediateOp
     public <T2, R> Seq<R, E> zipWith(final Seq<T2, E> b, final T valueForNoneA, final T2 valueForNoneB,
             final Throwables.BiFunction<? super T, ? super T2, ? extends R, ? extends E> zipFunction) throws IllegalArgumentException, IllegalStateException {
-        // See mergeWith(Seq, ..): the checks live in zip(..), which closes both sequences on failure.
+        // As Stream.zipWith(Stream ..): a null b is rejected (mergeWith still treats null as empty); see checkZipWithArgs.
+        checkZipWithArgs(this, b, null, false);
+        // See mergeWith(Seq, ..): the other checks live in zip(..), which closes both sequences on failure.
         return zip(this, b, valueForNoneA, valueForNoneB, zipFunction);
     }
 
@@ -12714,11 +18404,12 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * @param <T2> the type of elements in the second Seq
      * @param <T3> the type of elements in the third Seq
      * @param <R> the type of elements in the resulting Seq
-     * @param b the second Seq to be combined with the current Seq; {@code null} is treated as empty. A non-null Seq is closed along with this Seq.
-     * @param c the third Seq to be combined with the current Seq; {@code null} is treated as empty. A non-null Seq is closed along with this Seq.
+     * @param b the second Seq to be combined with the current Seq; must not be {@code null}. It is closed along with this Seq.
+     * @param c the third Seq to be combined with the current Seq; must not be {@code null}. It is closed along with this Seq.
      * @param zipFunction a TriFunction that determines the combination of elements in the combined Seq.
      * @return a new Seq that is the result of combining the current Seq with the given Seqs
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @throws IllegalArgumentException if any of {@code b}, {@code c}, {@code zipFunction} is {@code null}; every non-null
+     *         input is closed.
      * @throws IllegalStateException if any of this sequence, {@code b}, {@code c} is already closed
      * @see #zipWith(Seq, Seq, Object, Object, Object, Throwables.TriFunction)
      * @see N#zip(Iterable, Iterable, Iterable, TriFunction)
@@ -12727,7 +18418,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     public <T2, T3, R> Seq<R, E> zipWith(final Seq<T2, E> b, final Seq<T3, E> c,
             final Throwables.TriFunction<? super T, ? super T2, ? super T3, ? extends R, ? extends E> zipFunction)
             throws IllegalArgumentException, IllegalStateException {
-        // See mergeWith(Seq, ..): the checks live in zip(..), which closes all three sequences on failure.
+        // As Stream.zipWith(Stream ..): a null b or c is rejected (mergeWith still treats null as empty); see checkZipWithArgs.
+        checkZipWithArgs(this, b, c, true);
+        // See mergeWith(Seq, ..): the other checks live in zip(..), which closes all three sequences on failure.
         return zip(this, b, c, zipFunction);
     }
 
@@ -12752,14 +18445,15 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * @param <T2> the type of elements in the second Seq
      * @param <T3> the type of elements in the third Seq
      * @param <R> the type of elements in the resulting Seq
-     * @param b the second Seq to be combined with the current Seq; {@code null} is treated as empty. A non-null Seq is closed along with this Seq.
-     * @param c the third Seq to be combined with the current Seq; {@code null} is treated as empty. A non-null Seq is closed along with this Seq.
+     * @param b the second Seq to be combined with the current Seq; must not be {@code null}. It is closed along with this Seq.
+     * @param c the third Seq to be combined with the current Seq; must not be {@code null}. It is closed along with this Seq.
      * @param valueForNoneA the default value to use for the current Seq when it runs out of elements
      * @param valueForNoneB the default value to use for the second Seq when it runs out of elements
      * @param valueForNoneC the default value to use for the third Seq when it runs out of elements
      * @param zipFunction a TriFunction that determines the combination of elements in the combined Seq.
      * @return a new Seq that is the result of combining the current Seq with the given Seqs
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
+     * @throws IllegalArgumentException if any of {@code b}, {@code c}, {@code zipFunction} is {@code null}; every non-null
+     *         input is closed.
      * @throws IllegalStateException if any of this sequence, {@code b}, {@code c} is already closed
      * @see N#zip(Iterable, Iterable, Iterable, Object, Object, Object, TriFunction)
      */
@@ -12767,7 +18461,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     public <T2, T3, R> Seq<R, E> zipWith(final Seq<T2, E> b, final Seq<T3, E> c, final T valueForNoneA, final T2 valueForNoneB, final T3 valueForNoneC,
             final Throwables.TriFunction<? super T, ? super T2, ? super T3, ? extends R, ? extends E> zipFunction)
             throws IllegalArgumentException, IllegalStateException {
-        // See mergeWith(Seq, ..): the checks live in zip(..), which closes all three sequences on failure.
+        // As Stream.zipWith(Stream ..): a null b or c is rejected (mergeWith still treats null as empty); see checkZipWithArgs.
+        checkZipWithArgs(this, b, c, true);
+        // See mergeWith(Seq, ..): the other checks live in zip(..), which closes all three sequences on failure.
         return zip(this, b, c, valueForNoneA, valueForNoneB, valueForNoneC, zipFunction);
     }
 
@@ -13170,8 +18866,10 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     /**
      * Iterates and executes the action until the flag is set to {@code true}.
      * <p>The flag is re-read before every element, so it may equally be set by the action itself or by another
-     * thread. Only the elements actually passed to {@code action} are consumed from the source; nothing is read
-     * past the point where the flag is observed to be {@code true}.</p>
+     * thread. The terminal loop stops requesting elements once it observes the flag as {@code true}; a flag that is
+     * already {@code true} iterates nothing. Upstream operations and buffered sources (for example
+     * {@link #buffered()}, a pending {@link #debounce(Duration) debounce} element, or elements a
+     * {@link #filter(Throwables.Predicate) filter} rejected) may already have read ahead.</p>
      *
      * <p>This is a terminal operation. This sequence will be automatically closed after this operation completes, whether normally or exceptionally.</p>
      *
@@ -13238,7 +18936,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * // 10 - 6 = 4
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; holds at most two elements (the current pair), so it does not buffer the sequence in memory.
      *
      * @param <E2> type of exception that might be thrown from the action
      * @param action a non-interfering action to perform on each adjacent pair of elements
@@ -13284,7 +18982,12 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * // Output: (1,2), (3,4), (5,6)
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; holds at most two elements (the current pair), so it does not buffer the sequence in memory.
+     *
+     * <p>A pair padded with {@code null} is the last one, and once the source has reported its end - within a pair,
+     * or in the gap skipped between two pairs ({@code increment > 2}), also through an upstream stage that passes
+     * that skip on, such as {@code mapFirst}, {@code limit} or {@code skip} - it is not asked for further elements.
+     * (An upstream stage whose own skip cannot tell where the source ended may still ask it once more.)</p>
      *
      * @param <E2> type of exception that might be thrown from the action
      * @param increment the distance between the first elements of each pair (must be positive)
@@ -13308,24 +19011,47 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         try {
             boolean isFirst = true;
             T prev = null;
+            // deep review 2026-11-30 (round 14, H5): a gap skip that runs into the end of the source ends the loop: the
+            // source is not asked again (it was asked once more, so a source that reports its end once and then delivers
+            // more went on after the gap: [0..4] with the end reported at 3 gave (0,1)(3,4) for increment 4). The skip has
+            // to tell that it stopped short: a source of of(Iterator) over anything but an array iterator, and an upstream
+            // whose advance(n) is the inherited hasNext()/next() loop (map, filter ...; looked up once), are skipped by
+            // walkReportingEnd(n), the same calls, counted; any other upstream (an array, a skip stage ...) by its own
+            // advance(n), through advanceReportingEnd(n): a stage that passes the skip on to its upstream (mapFirst,
+            // onFirst, skip, limit, appendIfEmpty, ifEmpty, the tail of splitAt(Predicate), defer) tells what its
+            // upstream tells (round 15); any other does not tell and is asked hasNext() after it, as before.
+            final boolean walkGap = increment > windowSize
+                    && (elements instanceof final IteratorSource<?, ?> src ? src.iter.getClass() != IteratorSource.OBJ_ITERATOR_EX_ARRAY_CLASS
+                            : Throwables.Iterator.advancesByNext(elements));
 
             while (elements.hasNext()) {
                 if (increment > windowSize && !isFirst) {
-                    int skipNum = increment - windowSize;
-
-                    while (skipNum-- > 0 && elements.hasNext()) {
-                        elements.next();
-                    }
-
-                    if (!elements.hasNext()) {
+                    if (walkGap) {
+                        if (elements.walkReportingEnd(increment - windowSize) || !elements.hasNext()) {
+                            break;
+                        }
+                    } else if (elements.advanceReportingEnd(increment - windowSize) || !elements.hasNext()) {
                         break;
                     }
                 }
 
                 if (increment == 1) {
-                    action.accept(isFirst ? elements.next() : prev, (prev = (elements.hasNext() ? elements.next() : null)));
+                    final T a = isFirst ? elements.next() : prev;
+                    final boolean hasB = elements.hasNext();
+                    prev = hasB ? elements.next() : null;
+                    action.accept(a, prev);
+
+                    if (!hasB) {
+                        break;
+                    }
                 } else {
-                    action.accept(elements.next(), elements.hasNext() ? elements.next() : null);
+                    final T a = elements.next();
+                    final boolean hasB = elements.hasNext();
+                    action.accept(a, hasB ? elements.next() : null);
+
+                    if (!hasB) {
+                        break;
+                    }
                 }
 
                 isFirst = false;
@@ -13356,7 +19082,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * // (3,4,5) -> avg = 4.0
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; holds at most three elements (the current triple), so it does not buffer the sequence in memory.
      *
      * @param <E2> type of exception that might be thrown from the action
      * @param action a non-interfering action to perform on each adjacent triple of elements
@@ -13402,7 +19128,12 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * // Output: (1,2,3), (4,5,6), (7,8,9)
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; holds at most three elements (the current triple), so it does not buffer the sequence in memory.
+     *
+     * <p>A triple padded with {@code null} is the last one, and once the source has reported its end - within a
+     * triple, or in the gap skipped between two triples ({@code increment > 3}), also through an upstream stage that
+     * passes that skip on, such as {@code mapFirst}, {@code limit} or {@code skip} - it is not asked for further
+     * elements. (An upstream stage whose own skip cannot tell where the source ended may still ask it once more.)</p>
      *
      * @param <E2> type of exception that might be thrown from the action
      * @param increment the distance between the first elements of each triple (must be positive)
@@ -13427,29 +19158,56 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             boolean isFirst = true;
             T prev = null;
             T prev2 = null;
+            // deep review 2026-11-30 (round 14, H5): a gap skip that runs into the end of the source ends the loop; see
+            // forEachPair(int, ..).
+            final boolean walkGap = increment > windowSize
+                    && (elements instanceof final IteratorSource<?, ?> src ? src.iter.getClass() != IteratorSource.OBJ_ITERATOR_EX_ARRAY_CLASS
+                            : Throwables.Iterator.advancesByNext(elements));
 
             while (elements.hasNext()) {
                 if (increment > windowSize && !isFirst) {
-                    int skipNum = increment - windowSize;
-
-                    while (skipNum-- > 0 && elements.hasNext()) {
-                        elements.next();
-                    }
-
-                    if (!elements.hasNext()) {
+                    if (walkGap) {
+                        if (elements.walkReportingEnd(increment - windowSize) || !elements.hasNext()) {
+                            break;
+                        }
+                    } else if (elements.advanceReportingEnd(increment - windowSize) || !elements.hasNext()) {
                         break;
                     }
                 }
 
                 if (increment == 1) {
-                    action.accept(isFirst ? elements.next() : prev2, (prev2 = (isFirst ? (elements.hasNext() ? elements.next() : null) : prev)),
-                            (prev = (elements.hasNext() ? elements.next() : null)));
+                    final T a = isFirst ? elements.next() : prev2;
+                    final boolean hasB = !isFirst || elements.hasNext();
+                    prev2 = isFirst ? (hasB ? elements.next() : null) : prev;
+                    final boolean hasC = hasB && elements.hasNext();
+                    prev = hasC ? elements.next() : null;
+                    action.accept(a, prev2, prev);
 
+                    if (!hasC) {
+                        break;
+                    }
                 } else if (increment == 2) {
-                    action.accept(isFirst ? elements.next() : prev, elements.hasNext() ? elements.next() : null,
-                            (prev = (elements.hasNext() ? elements.next() : null)));
+                    final T a = isFirst ? elements.next() : prev;
+                    final boolean hasB = elements.hasNext();
+                    final T b = hasB ? elements.next() : null;
+                    final boolean hasC = hasB && elements.hasNext();
+                    prev = hasC ? elements.next() : null;
+                    action.accept(a, b, prev);
+
+                    if (!hasC) {
+                        break;
+                    }
                 } else {
-                    action.accept(elements.next(), elements.hasNext() ? elements.next() : null, elements.hasNext() ? elements.next() : null);
+                    final T a = elements.next();
+                    final boolean hasB = elements.hasNext();
+                    final T b = hasB ? elements.next() : null;
+                    final boolean hasC = hasB && elements.hasNext();
+                    final T c = hasC ? elements.next() : null;
+                    action.accept(a, b, c);
+
+                    if (!hasC) {
+                        break;
+                    }
                 }
 
                 isFirst = false;
@@ -13475,6 +19233,10 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * and a {@code null} minimum is returned as a present {@link Nullable} holding {@code null} (see
      * {@link Nullable#isNull()}); an empty {@code Nullable} means only that the sequence is empty. Use a
      * {@code null}-aware comparator (e.g. {@link Comparators#nullsLast()}) or {@link #skipNulls()} to exclude null elements.</p>
+     *
+     * <p>If several elements are minimal (the comparator returns zero between them), the first of them in encounter
+     * order is returned, as {@link #minBy(Function)} does (and as the JDK's {@code Stream.min} implementation does).
+     * This holds even when this sequence is already sorted by {@code comparator}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -13533,7 +19295,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * <p>This is a terminal operation. This sequence will be automatically closed after this operation completes, whether normally or exceptionally.</p>
      *
-     * <p>This is a convenience method equivalent to calling {@code min(Comparators.nullsLastBy(keyMapper))}.</p>
+     * <p>This returns the same element as {@code min(Comparators.nullsLastBy(keyMapper))}, but extracts each element's
+     * key once (that comparator form extracts two keys per comparison).</p>
      *
      * <p><b>{@code null} elements:</b> "nulls last" orders a {@code null} <i>key</i>, not a {@code null}
      * <i>element</i>: {@code keyMapper} is applied to a {@code null} element like any other value, so a key
@@ -13565,15 +19328,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     @SuppressWarnings("rawtypes")
     public Nullable<T> minBy(final Function<? super T, ? extends Comparable> keyMapper)
             throws IllegalStateException, IllegalArgumentException, E, NullPointerException {
-        assertNotClosed();
-
-        checkArgNotNull(keyMapper, cs.keyMapper);
-
-        // Typed local: passing the raw-Comparable call straight to min(..) would be an unchecked invocation whose
-        // erased throws clause is Exception rather than E. min(..) itself closes this sequence on every path.
-        final Comparator<? super T> comparator = Comparators.nullsLastBy(keyMapper);
-
-        return min(comparator);
+        return minOrMaxBy(keyMapper, false);
     }
 
     /**
@@ -13680,15 +19435,65 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     @SuppressWarnings("rawtypes")
     public Nullable<T> maxBy(final Function<? super T, ? extends Comparable> keyMapper)
             throws IllegalStateException, IllegalArgumentException, E, NullPointerException {
+        return minOrMaxBy(keyMapper, true);
+    }
+
+    /** The key order of {@link #maxBy(Function)}: natural, {@code null} keys first (so a {@code null} key is never the maximum). */
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private static final Comparator<Comparable> MAX_BY_KEY_ORDER = Comparators.<Comparable> nullsFirst();
+
+    /** The key order of {@link #minBy(Function)}: natural, {@code null} keys last (so a {@code null} key is never the minimum). */
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private static final Comparator<Comparable> MIN_BY_KEY_ORDER = Comparators.<Comparable> nullsLast();
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private Nullable<T> minOrMaxBy(final Function<? super T, ? extends Comparable> keyMapper, final boolean isMax)
+            throws IllegalStateException, IllegalArgumentException, E, NullPointerException {
         assertNotClosed();
 
         checkArgNotNull(keyMapper, cs.keyMapper);
 
-        // Typed local: passing the raw-Comparable call straight to max(..) would be an unchecked invocation whose
-        // erased throws clause is Exception rather than E. max(..) itself closes this sequence on every path.
-        final Comparator<? super T> comparator = Comparators.nullsFirstBy(keyMapper);
+        try {
+            if (!elements.hasNext()) {
+                return Nullable.empty();
+            }
 
-        return max(comparator);
+            T candidate = elements.next();
+
+            if (!elements.hasNext()) {
+                return Nullable.of(candidate);
+            }
+
+            // Static key orders instead of `isMax ? Comparators.nullsFirst() : Comparators.nullsLast()`: ECJ reported an
+            // "Internal inconsistency: Inappropriate operand stack size" warning for Seq with that conditional.
+            final Comparator<Comparable> keyCmp = isMax ? MAX_BY_KEY_ORDER : MIN_BY_KEY_ORDER;
+            Comparable candidateKey = null;
+            boolean candidateKeyExtracted = false;
+
+            do {
+                final T next = elements.next();
+                final Comparable nextKey = keyMapper.apply(next);
+
+                if (!candidateKeyExtracted) {
+                    candidateKey = keyMapper.apply(candidate);
+                    candidateKeyExtracted = true;
+                }
+
+                final int cmp = keyCmp.compare(nextKey, candidateKey);
+
+                if (isMax ? cmp > 0 : cmp < 0) {
+                    candidate = next;
+                    candidateKey = nextKey;
+                }
+            } while (elements.hasNext());
+
+            return Nullable.of(candidate);
+        } catch (final Throwable t) { // NOSONAR: precise rethrow; close now so that a failing close handler is suppressed into t
+            closeAfterFailure(t);
+            throw t;
+        } finally {
+            close();
+        }
     }
 
     /**
@@ -13879,17 +19684,22 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             throws IllegalStateException, IllegalArgumentException, E, E2 {
         assertNotClosed();
 
+        // Same check order and message as Stream.hasMatchCountBetween (every stream mode), so (0, -1) reports the bounds.
         checkArgNotNegative(atLeast, cs.atLeast);
+        checkArgument(atLeast <= atMost, "'atLeast' (%s) must be <= 'atMost' (%s)", atLeast, atMost);
         checkArgNotNegative(atMost, cs.atMost);
-        checkArgument(atLeast <= atMost, "'atLeast' must be <= 'atMost'. atLeast=%s, atMost=%s", atLeast, atMost);
         checkArgNotNull(predicate, cs.predicate);
 
         long cnt = 0;
 
         try {
             while (elements.hasNext()) {
-                if (predicate.test(elements.next()) && (++cnt > atMost)) {
-                    return false;
+                if (predicate.test(elements.next())) {
+                    if (cnt == atMost) {
+                        return false;
+                    }
+
+                    cnt++;
                 }
             }
         } catch (final Throwable t) { // NOSONAR: precise rethrow; close now so that a failing close handler is suppressed into t
@@ -14500,9 +20310,12 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; buffers all elements in memory.
      *
+     * <p>Elements are ordered by their natural order with {@code null} elements first.</p>
+     *
      * @return an {@code Optional} containing a map where keys are {@code Percentage} values and values are the
      *         corresponding elements at those percentiles, or an empty {@code Optional} if the sequence is empty
      * @throws IllegalStateException if the sequence is already closed
+     * @throws ClassCastException if the elements are not mutually {@code Comparable}; raised on the first comparison
      * @throws E if advancing the source iterator or evaluating an intermediate operation throws an exception
      * @see N#percentilesOfSorted(Object[])
      */
@@ -14588,6 +20401,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     @SuppressWarnings({ "resource", "unchecked" })
     private Object[] toSortedArrayAndClose(final Comparator<? super T> comparator) throws E {
         if (sorted && isSameComparator(comparator, cmp)) {
+            // Drain a derived Seq, exactly as sorted(comparator) does: its close handlers run this Seq's handlers while
+            // it is still open (pinned by SeqPerformanceMemoryTest G122; toArrayAndClose() closed this Seq first).
             return create(elements, true, comparator, closeHandlersForNewSeq()).toArray();
         }
 
@@ -14894,7 +20709,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         assertNotClosed();
 
         try {
-            return elements.count();
+            // deep review 2026-11-30 (round 10, P7): the terminal count of skip(n), see TerminalCountIterator.
+            return elements instanceof TerminalCountIterator<T, E> terminalCountIter ? terminalCountIter.countForTerminal() : elements.count();
         } catch (final Throwable t) { // NOSONAR: precise rethrow; close now so that a failing close handler is suppressed into t
             closeAfterFailure(t);
             throw t;
@@ -14939,23 +20755,30 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * @throws E if advancing the source iterator or evaluating an intermediate operation throws an exception
      */
     Object[] toArrayAndClose() throws IllegalStateException, E {
-        // toList() already closes this sequence, so there is no "leave it open" variant to offer.
-        return toList().toArray();
+        assertNotClosed();
+
+        try {
+            return elements.toArray();
+        } catch (final Throwable t) { // NOSONAR: precise rethrow; close now so that a failing close handler is suppressed into t
+            closeAfterFailure(t);
+            throw t;
+        } finally {
+            close();
+        }
     }
 
     /**
      * Returns an array containing all the elements of this sequence in encounter order, using the provided
      * generator to supply an array of the desired runtime component type. Null elements are preserved.
      *
-     * <p>This is a <b>terminal operation</b>. All elements are collected and this sequence is closed before
-     * the generator is invoked or elements are copied into an array. If traversal or closing fails,
-     * the generator is not invoked. Otherwise, it is invoked exactly once with the number of collected
-     * elements, including zero for an empty sequence. Exceptions thrown by the generator are propagated.</p>
+     * <p>This is a <b>terminal operation</b>. All elements are collected, then the generator is invoked exactly once
+     * with the number of collected elements (including zero for an empty sequence) and the elements are copied, and
+     * then this sequence is closed. If traversal fails, the generator is not invoked. A failure of the generator or of
+     * the copy is thrown with a failing close handler suppressed into it, as for any failed terminal operation.</p>
      *
-     * <p>If the generated array is large enough, it is filled and returned. Otherwise, a new array of the
-     * same runtime component type and the exact required length is allocated and returned. If the generated
-     * array is larger than required, the element immediately following the collected elements is set to
-     * {@code null}; any remaining positions are left unchanged.</p>
+     * <p>As in {@code Stream.toArray(IntFunction)}, a generator that ignores its length argument is tolerated: a shorter
+     * array is replaced by one of the exact length with the same runtime component type, and a longer one is filled
+     * from index 0 and returned with its tail untouched.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -14985,9 +20808,35 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         assertNotClosed();
         checkArgNotNull(generator, cs.generator);
 
-        final List<T> list = toList();
+        try {
+            if (elements instanceof ExactArraySource) {
+                // A materialized cycle (cycled(rounds)) knows its remaining size: it fills the generated array directly.
+                @SuppressWarnings("unchecked")
+                final ExactArraySource<E> exact = (ExactArraySource<E>) elements;
+                return exact.fillArray(generator);
+            }
 
-        return list.toArray(N.requireNonNull(generator.apply(list.size()), "generator returned null"));
+            // Copied straight from the collected list into the generated array, without an intermediate Object[] copy.
+            final List<T> list = elements.toList();
+            final int size = list.size();
+            final A[] dest = N.requireNonNull(generator.apply(size), "generator returned null");
+
+            if (dest.length > size) {
+                // List.toArray(dest) writes null at index size; the caller's tail stays untouched, as in Stream.
+                final A atSize = dest[size];
+                list.toArray(dest);
+                dest[size] = atSize;
+                return dest;
+            }
+
+            // Exact length: filled in place. Shorter: a new array of the same runtime component type and exact length.
+            return list.toArray(dest);
+        } catch (final Throwable t) { // NOSONAR: precise rethrow; close now so that a failing close handler is suppressed into t
+            closeAfterFailure(t);
+            throw t;
+        } finally {
+            close();
+        }
     }
 
     /**
@@ -15004,7 +20853,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; buffers all elements in memory.
      *
-     * @return a {@code List} containing all the elements of this sequence
+     * @return a modifiable {@code List} containing all the elements of this sequence
      * @throws IllegalStateException if the sequence is already closed
      * @throws E if advancing the source iterator or evaluating an intermediate operation throws an exception
      * @see #toSet()
@@ -15015,13 +20864,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         assertNotClosed();
 
         try {
-            final List<T> result = new ArrayList<>();
-
-            while (elements.hasNext()) {
-                result.add(elements.next());
-            }
-
-            return result;
+            return elements.toList();
         } catch (final Throwable t) { // NOSONAR: precise rethrow; close now so that a failing close handler is suppressed into t
             closeAfterFailure(t);
             throw t;
@@ -15045,7 +20888,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; retains the distinct elements in memory.
      *
-     * @return a {@code Set} containing all the distinct elements of this sequence
+     * @return a modifiable {@code Set} containing all the distinct elements of this sequence
      * @throws IllegalStateException if the sequence is already closed
      * @throws E if advancing the source iterator or evaluating an intermediate operation throws an exception
      * @see #toList()
@@ -15091,7 +20934,10 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * @return a collection containing all the elements of this sequence
      * @throws IllegalStateException if the sequence is already closed
      * @throws IllegalArgumentException if {@code supplier} is {@code null}.
-     * @throws NullPointerException if {@code supplier} returns {@code null}.
+     * @throws NullPointerException if {@code supplier} returns {@code null}, or if the supplied collection rejects a
+     *         {@code null} element
+     * @throws ClassCastException if an element has a type that the supplied collection cannot accept or compare
+     * @throws UnsupportedOperationException if the supplied collection rejects an attempted insertion
      * @throws E if advancing the source iterator or evaluating an intermediate operation throws an exception
      * @see #toList()
      * @see #toSet()
@@ -15449,6 +21295,12 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * <p>This is a terminal operation. This sequence will be automatically closed after this operation completes, whether normally or exceptionally.</p>
      *
+     * <p><b>Note:</b> supply {@code mapFactory} as a lambda, not as a constructor reference. A constructor reference
+     * such as {@code LinkedHashMap::new} or {@code HashMap::new} is <i>inexact</i>, so the compiler cannot choose between
+     * this overload and {@link #toMap(Throwables.Function, Throwables.Function, Throwables.BinaryOperator)} and reports
+     * {@code reference to toMap is ambiguous}. ({@code TreeMap::new} happens to compile, because {@code TreeMap} has no
+     * two-argument constructor, but a lambda is the reliable form.)</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * LinkedHashMap<String, Integer> map = seq.toMap(
@@ -15748,7 +21600,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * @param <K> the type of keys in the resulting map
      * @param <E2> the type of exception that may be thrown by the key extractor
-     * @param keyMapper the function to extract keys from the elements.
+     * @param keyMapper the function to extract keys from the elements; {@code null} keys are permitted
      * @return a Map where each key is associated with a list of elements that share that key
      * @throws IllegalStateException if the sequence is already closed
      * @throws IllegalArgumentException if {@code keyMapper} is {@code null}.
@@ -15787,7 +21639,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * @param <K> the type of keys in the resulting map
      * @param <M> the type of the resulting map
      * @param <E2> the type of exception that may be thrown by the key extractor
-     * @param keyMapper the function to extract keys from the elements.
+     * @param keyMapper the function to extract keys from the elements; a {@code null} key is allowed when the map
+     *                  created by {@code mapFactory} permits it
      * @param mapFactory the supplier to create the resulting map.
      * @return a Map where each key is associated with a list of elements that share that key
      * @throws IllegalStateException if the sequence is already closed
@@ -15832,7 +21685,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * @param <V> the type of values in the resulting map
      * @param <E2> the type of exception that may be thrown by the key extractor
      * @param <E3> the type of exception that may be thrown by the value extractor
-     * @param keyMapper the function to extract keys from the elements.
+     * @param keyMapper the function to extract keys from the elements; {@code null} keys are permitted
      * @param valueMapper the function to extract values from the elements.
      * @return a Map where each key is associated with a list of values that share that key
      * @throws IllegalStateException if the sequence is already closed
@@ -15879,8 +21732,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * @param <E2> the type of exception that may be thrown by the key extractor
      * @param <E3> the type of exception that may be thrown by the value extractor
      * @param keyMapper the function to extract keys from the elements; a {@code null} key is allowed when the map
-     *                  created by {@code mapFactory} permits it (unlike {@code Stream.groupTo} and
-     *                  {@code Collectors.groupingBy}, which reject it)
+     *                  created by {@code mapFactory} permits it (as {@code Stream.groupTo}; unlike
+     *                  {@code Collectors.groupingBy}, which rejects it)
      * @param valueMapper the function to extract values from the elements.
      * @param mapFactory the supplier to create the resulting map.
      * @return a Map where each key is associated with a list of values that share that key
@@ -15913,18 +21766,16 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             while (elements.hasNext()) {
                 next = elements.next();
                 key = keyMapper.apply(next);
-                // One lookup for a key that already has its list (the common case) instead of containsKey + get.
+                // One lookup for a key that already has its list (the common case) instead of containsKey + get;
+                // keep !containsKey so a pre-populated key -> null entry fails on values.add rather than overwriting.
                 values = result.get(key);
 
-                if (values != null) {
-                    values.add(valueMapper.apply(next));
-                } else {
-                    if (!result.containsKey(key)) {
-                        result.put(key, new ArrayList<>());
-                    }
-
-                    result.get(key).add(valueMapper.apply(next));
+                if (values == null && !result.containsKey(key)) {
+                    values = new ArrayList<>();
+                    result.put(key, values);
                 }
+
+                values.add(valueMapper.apply(next));
             }
 
             return result;
@@ -15957,7 +21808,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * @param <K> the type of keys in the resulting map
      * @param <D> the type of values in the resulting map after applying the downstream collector
      * @param <E2> the type of exception that may be thrown by the key extractor
-     * @param keyMapper the function to extract keys from the elements.
+     * @param keyMapper the function to extract keys from the elements; {@code null} keys are permitted
      * @param downstream the collector to collect the grouped elements.
      * @return a Map where each key is associated with the result of the downstream collector
      * @throws IllegalStateException if the sequence is already closed
@@ -15999,7 +21850,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * @param <D> the type of values in the resulting map after applying the downstream collector
      * @param <M> the type of the resulting map
      * @param <E2> the type of exception that may be thrown by the key extractor
-     * @param keyMapper the function to extract keys from the elements.
+     * @param keyMapper the function to extract keys from the elements; a {@code null} key is allowed when the map
+     *                  created by {@code mapFactory} permits it
      * @param downstream the collector to collect the grouped elements.
      * @param mapFactory the supplier to create the resulting map.
      * @return a Map where each key is associated with the result of the downstream collector
@@ -16046,7 +21898,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * @param <D> the type of values in the resulting map after applying the downstream collector
      * @param <E2> the type of exception that may be thrown by the key extractor
      * @param <E3> the type of exception that may be thrown by the value extractor
-     * @param keyMapper the function to extract keys from the elements.
+     * @param keyMapper the function to extract keys from the elements; {@code null} keys are permitted
      * @param valueMapper the function to extract values from the elements.
      * @param downstream the collector to collect the grouped values.
      * @return a Map where each key is associated with the result of the downstream collector
@@ -16099,8 +21951,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * @param <E2> the type of exception that may be thrown by the key extractor
      * @param <E3> the type of exception that may be thrown by the value extractor
      * @param keyMapper the function to extract keys from the elements; a {@code null} key is allowed when the map
-     *                  created by {@code mapFactory} permits it (unlike {@code Stream.groupTo} and
-     *                  {@code Collectors.groupingBy}, which reject it)
+     *                  created by {@code mapFactory} permits it (as {@code Stream.groupTo}; unlike
+     *                  {@code Collectors.groupingBy}, which rejects it)
      * @param valueMapper the function to extract values from the elements.
      * @param downstream the collector to collect the grouped values.
      * @param mapFactory the supplier to create the resulting map.
@@ -16127,7 +21979,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         try {
             final Supplier<Object> downstreamSupplier = (Supplier<Object>) downstream.supplier();
             final BiConsumer<Object, ? super V> downstreamAccumulator = (BiConsumer<Object, ? super V>) downstream.accumulator();
-            final Function<Object, D> downstreamFinisher = (Function<Object, D>) downstream.finisher();
+            final Set<Collector.Characteristics> characteristics = downstream.characteristics();
+            final boolean identityFinish = characteristics != null && characteristics.contains(Collector.Characteristics.IDENTITY_FINISH);
+            final Function<Object, D> downstreamFinisher = identityFinish ? null : (Function<Object, D>) downstream.finisher();
 
             final M result = N.requireNonNull(mapFactory.get(), "mapFactory returned null");
             final Map<K, Object> tmp = (Map<K, Object>) result;
@@ -16140,7 +21994,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 key = keyMapper.apply(next);
                 container = tmp.get(key);
 
-                if (container == null) {
+                if (container == null && !tmp.containsKey(key)) {
                     container = downstreamSupplier.get();
                     tmp.put(key, container);
                 }
@@ -16149,9 +22003,13 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             }
 
             // replaceAll, not entry.setValue: a map with immutable entry views (ConcurrentSkipListMap) rejects
-            // setValue. Skipped when empty so an empty immutable map from mapFactory is still accepted.
-            if (!tmp.isEmpty()) {
-                tmp.replaceAll((k, v) -> downstreamFinisher.apply(v));
+            // setValue. Skipped when empty so an empty immutable map from mapFactory is still accepted, and skipped
+            // when IDENTITY_FINISH is declared so an identity-finish collector's finisher() need not be called.
+            // review 2026-11-26: a non-identity collector whose finisher() returned null must fail when applied (NPE, as
+            // in the Stream groupTo and java.util.stream), not silently return the raw containers: test the characteristic.
+            // replaceAllValues falls back to put(..) for a mutable map whose entries reject setValue, as Stream.groupTo.
+            if (!identityFinish && !tmp.isEmpty()) {
+                replaceAllValues(tmp, (k, v) -> downstreamFinisher.apply(v));
             }
 
             return result;
@@ -16167,6 +22025,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * Partitions the elements in this sequence into a map of two lists based on the provided predicate.
      * The map will always contain exactly two entries: one with key {@code true} containing elements
      * that match the predicate, and one with key {@code false} containing elements that do not match.
+     * It is a modifiable {@link java.util.LinkedHashMap} that iterates {@code false} first, then {@code true}, whatever
+     * the encounter order of the elements; each list is in encounter order.
      *
      * <p>This is a terminal operation. This sequence will be automatically closed after this operation completes, whether normally or exceptionally.</p>
      *
@@ -16245,19 +22105,36 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         checkArgNotNull(predicate, cs.predicate);
         checkArgNotNull(downstream, cs.downstream);
 
-        final Throwables.Function<T, Boolean, E2> keyMapper = predicate::test;
-        final Map<Boolean, D> grouped = groupTo(keyMapper, downstream, Suppliers.ofMap());
-
-        // Copied into a LinkedHashMap rather than just filling the gaps in `grouped`: a HashMap left the two-entry
-        // iteration order to Boolean's hash codes, so callers could not rely on the false-then-true order that
-        // Collectors.partitioningBy(..) guarantees.
         final CollectorParts<T, D> parts = collectorParts(downstream);
-        final Map<Boolean, D> result = N.newLinkedHashMap(2);
+        final Supplier<Object> supplier = parts.supplier();
+        final BiConsumer<Object, ? super T> accumulator = parts.accumulator();
 
-        result.put(Boolean.FALSE, grouped.containsKey(Boolean.FALSE) ? grouped.get(Boolean.FALSE) : parts.finisher().apply(parts.supplier().get()));
-        result.put(Boolean.TRUE, grouped.containsKey(Boolean.TRUE) ? grouped.get(Boolean.TRUE) : parts.finisher().apply(parts.supplier().get()));
+        try {
+            final Object falseContainer = supplier.get();
+            final Object trueContainer = supplier.get();
 
-        return result;
+            while (elements.hasNext()) {
+                final T next = elements.next();
+
+                if (predicate.test(next)) {
+                    accumulator.accept(trueContainer, next);
+                } else {
+                    accumulator.accept(falseContainer, next);
+                }
+            }
+
+            // LinkedHashMap preserves the false-then-true entry iteration order guaranteed by Collectors.partitioningBy.
+            final Map<Boolean, D> result = N.newLinkedHashMap(2);
+            result.put(Boolean.FALSE, parts.finish(falseContainer));
+            result.put(Boolean.TRUE, parts.finish(trueContainer));
+
+            return result;
+        } catch (final Throwable t) { // NOSONAR: precise rethrow; close now so that a failing close handler is suppressed into t
+            closeAfterFailure(t);
+            throw t;
+        } finally {
+            close();
+        }
     }
 
     /**
@@ -16495,8 +22372,10 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * @param supplier the supplier to create the resulting multiset.
      * @return a Multiset containing all the elements from this sequence with their occurrence counts
      * @throws IllegalStateException if the sequence is already closed
-     * @throws IllegalArgumentException if {@code supplier} is {@code null}.
-     * @throws NullPointerException if {@code supplier} returns {@code null}.
+     * @throws IllegalArgumentException if {@code supplier} is {@code null}, or adding an element would overflow its
+     *         existing count in the supplied multiset; the sequence is closed
+     * @throws NullPointerException if {@code supplier} returns {@code null}, or if the supplied multiset rejects a
+     *         {@code null} element.
      * @throws E if advancing the source iterator or evaluating an intermediate operation throws an exception
      */
     @TerminalOp
@@ -16540,8 +22419,10 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * @return a Dataset containing the elements from this sequence
      * @throws IllegalStateException if the sequence is already closed
      * @throws IllegalArgumentException if this sequence is not empty and the column names cannot be derived from it:
-     *         its first element is {@code null}, or the element type is neither a {@code Map} nor a bean. The sequence
-     *         has already been consumed and closed by then.
+     *         its first element is {@code null} or is neither a {@code Map} nor a bean, or it is a {@code Map} with no
+     *         keys or with a {@code null} or empty key; or if a later element cannot be read against the column names
+     *         derived from the first element. The sequence has already been consumed by then; it is closed after the
+     *         {@code Dataset} has been built (or has failed to build).
      * @throws E if advancing the source iterator or evaluating an intermediate operation throws an exception
      * @see N#newDataset(Collection)
      */
@@ -16550,7 +22431,16 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     public Dataset toDataset() throws IllegalStateException, IllegalArgumentException, E {
         assertNotClosed();
 
-        return N.newDataset(toList());
+        // As Stream.toDataset: build the Dataset before closing, so an invalid row stays the primary failure and a failing
+        // close handler is suppressed into it (closing first made the close failure win and skipped the validation).
+        try {
+            return N.newDataset(elements.toList());
+        } catch (final Throwable t) { // NOSONAR: precise rethrow; close now so that a failing close handler is suppressed into t
+            closeAfterFailure(t);
+            throw t;
+        } finally {
+            close();
+        }
     }
 
     /**
@@ -16571,19 +22461,28 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * @param columnNames the list of column names to be used in the Dataset; must not be {@code null} or empty.
      * @return a Dataset containing the elements from this sequence with the specified column names
      * @throws IllegalStateException if the sequence is already closed
-     * @throws IllegalArgumentException if {@code columnNames} is {@code null} or empty or contains a {@code null},
-     *         empty or duplicate name, or if an element cannot be read as a row against {@code columnNames} (an
-     *         array/collection whose size differs from the column count, or - with more than one column - an element
-     *         that is neither an array, a collection, a {@code Map} nor a bean). The sequence has already been
-     *         consumed and closed by then, because its elements are collected before the column names are validated.
+     * @throws IllegalArgumentException if {@code columnNames} is {@code null} or empty (checked before any element is
+     *         read; this sequence is closed), or contains a {@code null}, empty or duplicate name, or if an element
+     *         cannot be read as a row against {@code columnNames} (an array/collection whose size differs from the
+     *         column count, or - with more than one column - an element that is neither an array, a collection, a
+     *         {@code Map} nor a bean). In the last two cases the sequence has already been consumed by then, because
+     *         its elements are collected before the names are validated.
      * @throws E if advancing the source iterator or evaluating an intermediate operation throws an exception
      * @see N#newDataset(Collection, Collection)
      */
     @TerminalOp
     public Dataset toDataset(final List<String> columnNames) throws IllegalStateException, IllegalArgumentException, E {
         assertNotClosed();
+        checkArgNotEmpty(columnNames, cs.columnNames);
 
-        return N.newDataset(columnNames, toList());
+        try {
+            return N.newDataset(columnNames, elements.toList());
+        } catch (final Throwable t) { // NOSONAR: precise rethrow; close now so that a failing close handler is suppressed into t
+            closeAfterFailure(t);
+            throw t;
+        } finally {
+            close();
+        }
     }
 
     /**
@@ -16607,27 +22506,27 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; does not buffer elements in memory.
      *
      * @param <E2> the type of exception that the function may throw
-     * @param function the function to extract integer values from the elements
+     * @param mapper the function to extract integer values from the elements
      * @return the sum of the integer values as a {@code long}. Returns 0 if this sequence is empty
      * @throws IllegalStateException if the sequence is already closed
-     * @throws IllegalArgumentException if {@code function} is {@code null}.
+     * @throws IllegalArgumentException if {@code mapper} is {@code null}.
      * @throws E if advancing the source iterator or evaluating an intermediate operation throws an exception
      * @throws E2 if the provided function throws an exception
      * @see N#sumInt(Iterable, ToIntFunction)
      * @see Stream#sumInt(ToIntFunction)
      */
     @TerminalOp
-    public <E2 extends Exception> long sumInt(final Throwables.ToIntFunction<? super T, E2> function)
+    public <E2 extends Exception> long sumInt(final Throwables.ToIntFunction<? super T, E2> mapper)
             throws IllegalStateException, IllegalArgumentException, E, E2 {
         assertNotClosed();
 
-        checkArgNotNull(function, cs.function);
+        checkArgNotNull(mapper, cs.mapper);
 
         try {
             long sum = 0;
 
             while (elements.hasNext()) {
-                sum += function.applyAsInt(elements.next());
+                sum += mapper.applyAsInt(elements.next());
             }
 
             return sum;
@@ -16658,27 +22557,27 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; does not buffer elements in memory.
      *
      * @param <E2> the type of exception that the function may throw
-     * @param function the function to extract long values from the elements
+     * @param mapper the function to extract long values from the elements
      * @return the sum of the long values. Returns 0 if this sequence is empty
      * @throws IllegalStateException if the sequence is already closed
-     * @throws IllegalArgumentException if {@code function} is {@code null}.
+     * @throws IllegalArgumentException if {@code mapper} is {@code null}.
      * @throws E if advancing the source iterator or evaluating an intermediate operation throws an exception
      * @throws E2 if the provided function throws an exception
      * @see N#sumLong(Iterable, ToLongFunction)
      * @see Stream#sumLong(ToLongFunction)
      */
     @TerminalOp
-    public <E2 extends Exception> long sumLong(final Throwables.ToLongFunction<? super T, E2> function)
+    public <E2 extends Exception> long sumLong(final Throwables.ToLongFunction<? super T, E2> mapper)
             throws IllegalStateException, IllegalArgumentException, E, E2 {
         assertNotClosed();
 
-        checkArgNotNull(function, cs.function);
+        checkArgNotNull(mapper, cs.mapper);
 
         try {
             long sum = 0;
 
             while (elements.hasNext()) {
-                sum += function.applyAsLong(elements.next());
+                sum += mapper.applyAsLong(elements.next());
             }
 
             return sum;
@@ -16710,27 +22609,27 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; does not buffer elements in memory.
      *
      * @param <E2> the type of exception that the function may throw
-     * @param function the function to extract double values from the elements
+     * @param mapper the function to extract double values from the elements
      * @return the sum of the double values. Returns 0.0 if this sequence is empty
      * @throws IllegalStateException if the sequence is already closed
-     * @throws IllegalArgumentException if {@code function} is {@code null}.
+     * @throws IllegalArgumentException if {@code mapper} is {@code null}.
      * @throws E if advancing the source iterator or evaluating an intermediate operation throws an exception
      * @throws E2 if the provided function throws an exception
      * @see N#sumDouble(Iterable, ToDoubleFunction)
      * @see Stream#sumDouble(ToDoubleFunction)
      */
     @TerminalOp
-    public <E2 extends Exception> double sumDouble(final Throwables.ToDoubleFunction<? super T, E2> function)
+    public <E2 extends Exception> double sumDouble(final Throwables.ToDoubleFunction<? super T, E2> mapper)
             throws IllegalStateException, IllegalArgumentException, E, E2 {
         assertNotClosed();
 
-        checkArgNotNull(function, cs.function);
+        checkArgNotNull(mapper, cs.mapper);
 
         try {
             final KahanSummation summation = new KahanSummation();
 
             while (elements.hasNext()) {
-                summation.add(function.applyAsDouble(elements.next()));
+                summation.add(mapper.applyAsDouble(elements.next()));
             }
 
             return summation.sum();
@@ -16763,21 +22662,21 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; does not buffer elements in memory.
      *
      * @param <E2> the type of exception that the function may throw
-     * @param function the function to extract integer values from the elements
+     * @param mapper the function to extract integer values from the elements
      * @return an OptionalDouble containing the average, or empty if the sequence is empty
      * @throws IllegalStateException if the sequence is already closed
-     * @throws IllegalArgumentException if {@code function} is {@code null}.
+     * @throws IllegalArgumentException if {@code mapper} is {@code null}.
      * @throws E if advancing the source iterator or evaluating an intermediate operation throws an exception
      * @throws E2 if the provided function throws an exception
      * @see N#averageInt(Iterable, ToIntFunction)
      * @see Stream#averageInt(ToIntFunction)
      */
     @TerminalOp
-    public <E2 extends Exception> OptionalDouble averageInt(final Throwables.ToIntFunction<? super T, E2> function)
+    public <E2 extends Exception> OptionalDouble averageInt(final Throwables.ToIntFunction<? super T, E2> mapper)
             throws IllegalStateException, IllegalArgumentException, E, E2 {
         assertNotClosed();
 
-        checkArgNotNull(function, cs.function);
+        checkArgNotNull(mapper, cs.mapper);
 
         try {
             if (!elements.hasNext()) {
@@ -16787,7 +22686,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             final N.LongAverageAccumulator accumulator = new N.LongAverageAccumulator();
 
             do {
-                accumulator.add(function.applyAsInt(elements.next()));
+                accumulator.add(mapper.applyAsInt(elements.next()));
             } while (elements.hasNext());
 
             return OptionalDouble.of(accumulator.average());
@@ -16817,21 +22716,21 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; does not buffer elements in memory.
      *
      * @param <E2> the type of exception that the function may throw
-     * @param function the function to extract long values from the elements
+     * @param mapper the function to extract long values from the elements
      * @return an OptionalDouble containing the average, or empty if the sequence is empty
      * @throws IllegalStateException if the sequence is already closed
-     * @throws IllegalArgumentException if {@code function} is {@code null}.
+     * @throws IllegalArgumentException if {@code mapper} is {@code null}.
      * @throws E if advancing the source iterator or evaluating an intermediate operation throws an exception
      * @throws E2 if the provided function throws an exception
      * @see N#averageLong(Iterable, ToLongFunction)
      * @see Stream#averageLong(ToLongFunction)
      */
     @TerminalOp
-    public <E2 extends Exception> OptionalDouble averageLong(final Throwables.ToLongFunction<? super T, E2> function)
+    public <E2 extends Exception> OptionalDouble averageLong(final Throwables.ToLongFunction<? super T, E2> mapper)
             throws IllegalStateException, IllegalArgumentException, E, E2 {
         assertNotClosed();
 
-        checkArgNotNull(function, cs.function);
+        checkArgNotNull(mapper, cs.mapper);
 
         try {
             if (!elements.hasNext()) {
@@ -16841,7 +22740,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             final N.LongAverageAccumulator accumulator = new N.LongAverageAccumulator();
 
             do {
-                accumulator.add(function.applyAsLong(elements.next()));
+                accumulator.add(mapper.applyAsLong(elements.next()));
             } while (elements.hasNext());
 
             return OptionalDouble.of(accumulator.average());
@@ -16874,21 +22773,21 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; does not buffer elements in memory.
      *
      * @param <E2> the type of exception that the function may throw
-     * @param function the function to extract double values from the elements
+     * @param mapper the function to extract double values from the elements
      * @return an OptionalDouble containing the average, or empty if the sequence is empty
      * @throws IllegalStateException if the sequence is already closed
-     * @throws IllegalArgumentException if {@code function} is {@code null}.
+     * @throws IllegalArgumentException if {@code mapper} is {@code null}.
      * @throws E if advancing the source iterator or evaluating an intermediate operation throws an exception
      * @throws E2 if the provided function throws an exception
      * @see N#averageDouble(Iterable, ToDoubleFunction)
      * @see Stream#averageDouble(ToDoubleFunction)
      */
     @TerminalOp
-    public <E2 extends Exception> OptionalDouble averageDouble(final Throwables.ToDoubleFunction<? super T, E2> function)
+    public <E2 extends Exception> OptionalDouble averageDouble(final Throwables.ToDoubleFunction<? super T, E2> mapper)
             throws IllegalStateException, IllegalArgumentException, E, E2 {
         assertNotClosed();
 
-        checkArgNotNull(function, cs.function);
+        checkArgNotNull(mapper, cs.mapper);
 
         try {
             if (!elements.hasNext()) {
@@ -16897,9 +22796,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
             final KahanSummation summation = new KahanSummation();
 
-            while (elements.hasNext()) {
-                summation.add(function.applyAsDouble(elements.next()));
-            }
+            do {
+                summation.add(mapper.applyAsDouble(elements.next()));
+            } while (elements.hasNext());
 
             return summation.average();
         } catch (final Throwable t) { // NOSONAR: precise rethrow; close now so that a failing close handler is suppressed into t
@@ -17156,8 +23055,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     }
 
     /**
-     * Collects the elements of this sequence using the provided Collector.
-     * A Collector encapsulates the functions used as arguments to collect(Supplier, BiConsumer, Function),
+     * Collects the elements of this sequence using the provided {@link Collector}.
+     * A {@code Collector} encapsulates the functions used as arguments to
+     * {@link #collect(Throwables.Supplier, Throwables.BiConsumer, Throwables.Function)},
      * allowing for reuse of collection strategies and composition of collect operations.
      *
      * <p>This is a terminal operation. This sequence will be automatically closed after this operation completes, whether normally or exceptionally.</p>
@@ -17198,7 +23098,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 parts.accumulator().accept(container, elements.next());
             }
 
-            return parts.finisher().apply(container);
+            return parts.finish(container);
         } catch (final Throwable t) { // NOSONAR: precise rethrow; close now so that a failing close handler is suppressed into t
             closeAfterFailure(t);
             throw t;
@@ -17208,7 +23108,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     }
 
     /**
-     * Collects the elements of this sequence using the provided Collector and then applies
+     * Collects the elements of this sequence using the provided {@link Collector} and then applies
      * the given function to the collected result.
      *
      * <p>This is a terminal operation. This sequence will be automatically closed after this operation completes, whether normally or exceptionally.</p>
@@ -17251,7 +23151,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     }
 
     /**
-     * Collects the elements of this sequence using the provided Collector and then passes
+     * Collects the elements of this sequence using the provided {@link Collector} and then passes
      * the collected result to the given consumer.
      *
      * <p>This is a terminal operation. This sequence will be automatically closed after this operation completes, whether normally or exceptionally.</p>
@@ -17450,7 +23350,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
         if (list.size() > N.MAX_SIZE_FOR_PRINTLN) {
             list.remove(N.MAX_SIZE_FOR_PRINTLN);
-            N.println(Strings.join(list.subList(0, N.MAX_SIZE_FOR_PRINTLN), ", ", "[", ", ...]"));
+            N.println(Strings.join(list, ", ", "[", ", ...]"));
         } else {
             N.println(Strings.join(list, ", ", "[", "]"));
         }
@@ -17461,9 +23361,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * This is useful when you need to pass the sequence to a method that expects a more general exception type.
      * The operation does not modify the sequence's elements or behavior.
      *
-     * <br />
-     * This is an intermediate operation and will not close the sequence. Like every other intermediate operation it
-     * returns a <i>new</i> sequence; consuming or closing that one also consumes this one.
+     * <p>This is an intermediate operation and will not close the sequence. Like every other intermediate operation it
+     * returns a <i>new</i> sequence; consuming or closing that one also consumes this one.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -17494,8 +23393,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * Closing the returned stream closes this sequence, so any close handlers registered here are invoked and this
      * sequence cannot be traversed again afterwards.
      *
-     * <br />
-     * This is an intermediate operation and will not close the sequence.
+     * <p>This is an intermediate operation and will not close the sequence.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -17535,14 +23433,12 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * The function receives this sequence as input and returns a new sequence of potentially different element type.
      * This method enables custom sequence transformations and composition of sequence operations.
      *
-     * <br />
-     * <br />
-     * To avoid eager loading by terminal operations invoked within the transfer function,
-     * use {@code Seq.defer(Supplier)} to create a lazily-evaluated sequence.
+     * <p>To avoid eager loading by terminal operations invoked within the transfer function,
+     * use {@code Seq.defer(Supplier)} to create a lazily-evaluated sequence.</p>
      *
      * <p>Closing the returned sequence always closes this one, even when {@code transfer} ignores its input and
-     * returns a sequence built from something else. A {@code null} result is treated as an empty sequence, which
-     * still closes this one.</p>
+     * returns a sequence built from something else. A {@code null} result is rejected with
+     * {@code NullPointerException}, and this sequence is closed before it propagates.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -17560,6 +23456,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * @throws IllegalStateException if the sequence is already closed, or if {@code transfer} returns a sequence that
      *         is already closed (this sequence is closed before the exception propagates)
      * @throws IllegalArgumentException if {@code transfer} is {@code null}.
+     * @throws NullPointerException if {@code transfer} returns {@code null} (this sequence is closed before the
+     *         exception propagates)
      * @see #transformViaStream(Function)
      * @see #transformViaStream(Function, boolean)
      * @see #sps(Function)
@@ -17567,7 +23465,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      */
     @Beta
     @IntermediateOp
-    public <U> Seq<U, E> transform(final Function<? super Seq<T, E>, Seq<U, E>> transfer) throws IllegalStateException, IllegalArgumentException {
+    public <U> Seq<U, E> transform(final Function<? super Seq<T, E>, Seq<U, E>> transfer)
+            throws IllegalStateException, IllegalArgumentException, NullPointerException {
         assertNotClosed();
 
         checkArgNotNull(transfer, cs.transfer);
@@ -17579,8 +23478,10 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         final Seq<U, E> result;
 
         try {
-            result = transfer.apply(this);
-        } catch (final RuntimeException | Error e) {
+            // deep review 2026-11-30 (round 12, D3): a null result is a NullPointerException, thrown after this sequence
+            // is closed (as on any failure of transfer), as in Stream.transform. It used to be an empty sequence.
+            result = N.requireNonNull(transfer.apply(this), "transfer returned null");
+        } catch (final Throwable e) { // NOSONAR: precise rethrow; also closes on a sneaky-thrown checked exception, as Stream
             // Eager callback: close first, the way collectorParts(..) and every checkArg* in this class do.
             closeAfterFailure(e);
             throw e;
@@ -17590,13 +23491,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         // result from another source - would otherwise leave this sequence, and any file/JDBC handle behind it,
         // open forever. The handler is registered once-only, so the ordinary case (a transfer deriving from
         // `this`, which already carries this::close among its close handlers) still closes exactly once.
-        if (result == null) {
-            return Seq.<U, E> empty().onClose(this::close);
-        }
-
         try {
             return result.onClose(this::close);
-        } catch (final RuntimeException | Error e) {
+        } catch (final Throwable e) { // NOSONAR: precise rethrow; also closes on a sneaky-thrown checked exception, as Stream
             // A result that is already closed rejects the link (IllegalStateException); nothing will ever close
             // this sequence afterwards, so close it here before the failure propagates.
             closeAfterFailure(e);
@@ -17610,7 +23507,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * This method is useful for leveraging Stream operations that are not directly available on Seq.
      *
      * <p>Closing the returned sequence always closes this one. A {@code null} stream returned by {@code transfer} is
-     * treated as an empty sequence, which still closes this one.</p>
+     * rejected with {@code NullPointerException}, and this sequence is closed before it propagates.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -17634,6 +23531,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * @return a new Seq containing the elements from the transformed Stream
      * @throws IllegalStateException if the sequence is already closed
      * @throws IllegalArgumentException if {@code transfer} is {@code null}.
+     * @throws NullPointerException if {@code transfer} returns {@code null} (this sequence is closed before the
+     *         exception propagates)
      * @see #transform(Function)
      * @see #transformViaStream(Function, boolean)
      * @see #sps(Function)
@@ -17642,7 +23541,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     @Beta
     @IntermediateOp
     public <U> Seq<U, E> transformViaStream(final Function<? super Stream<T>, ? extends Stream<? extends U>> transfer)
-            throws IllegalStateException, IllegalArgumentException {
+            throws IllegalStateException, IllegalArgumentException, NullPointerException {
         assertNotClosed();
 
         checkArgNotNull(transfer, cs.transfer);
@@ -17657,7 +23556,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * when the returned sequence is actually consumed.
      *
      * <p>Closing the returned sequence always closes this one. A {@code null} stream returned by {@code transfer} is
-     * treated as an empty sequence, which still closes this one.</p>
+     * rejected with {@code NullPointerException}, and this sequence is closed before it propagates: by this call when
+     * {@code deferred == false}, by the first traversal of the returned sequence when {@code deferred == true}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -17670,7 +23570,10 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * wrapper type such as {@code ExecutionException}), however the stream stage wrapped it. A failure raised inside the
      * stream stage itself is rethrown as its original checked exception where one can be recovered (an
      * {@code Unchecked...Exception} wrapper, {@code ExecutionException} or {@code InvocationTargetException} is
-     * stripped), even when that type is not {@code E}.</p>
+     * stripped), even when that type is not {@code E}. That unwrapping applies to failures raised while the returned
+     * sequence is traversed. With {@code deferred == false} a callback that fails (for example by consuming the stream
+     * eagerly) fails inside this method, which does not declare {@code E}: its unchecked exception (such as an
+     * {@code UncheckedIOException}) propagates unchanged.</p>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation; with {@code deferred == false},
      * the callback is invoked immediately and this sequence is closed if it throws. With {@code deferred == true}, it
@@ -17685,6 +23588,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * @return a new Seq containing the elements from the transformed Stream
      * @throws IllegalStateException if the sequence is already closed
      * @throws IllegalArgumentException if {@code transfer} is {@code null}.
+     * @throws NullPointerException if {@code transfer} returns {@code null} (this sequence is closed before the
+     *         exception propagates; with {@code deferred == true} it is thrown by the first traversal of the returned
+     *         sequence)
      * @see #transform(Function)
      * @see #transformViaStream(Function)
      * @see #sps(Function)
@@ -17693,7 +23599,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     @Beta
     @IntermediateOp
     public <U> Seq<U, E> transformViaStream(final Function<? super Stream<T>, ? extends Stream<? extends U>> transfer, final boolean deferred)
-            throws IllegalStateException, IllegalArgumentException {
+            throws IllegalStateException, IllegalArgumentException, NullPointerException {
         assertNotClosed();
 
         checkArgNotNull(transfer, cs.transfer);
@@ -17702,17 +23608,41 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         // from the returned stream then closes that stream only, so a transfer such as `st -> Stream.of(1, 2)`
         // would otherwise leave this sequence - and its file/JDBC handle - open forever.
         if (deferred) {
-            final Supplier<Seq<U, E>> delayInitializer = () -> {
+            return create(new DeferredSeqIterator<>(() -> {
                 final AtomicReference<Throwable[]> origin = new AtomicReference<>();
-                return create(transfer.apply(this.streamForTransfer(origin)), origin);
-            };
-            return Seq.<U, E> defer(delayInitializer).onClose(this::close);
+                final Stream<T> in = this.streamForTransfer(origin);
+
+                try {
+                    // deep review 2026-11-30 (round 12, D3): a null stream is a NullPointerException, handled as any other
+                    // failure of transfer (the input stream, and with it this sequence, is closed).
+                    return Seq.<U, E> create(N.requireNonNull(transfer.apply(in), "transfer returned null"), origin);
+                } catch (final Exception e) {
+                    // Unwrap source/stream checked exceptions and close the input Stream if transfer failed before returning.
+                    final Exception mapped = toSeqException(e, origin);
+                    closeStreamAfterFailure(in, mapped);
+
+                    if (mapped instanceof RuntimeException re) {
+                        throw re;
+                    }
+
+                    throw (E) mapped;
+                } catch (final Throwable t) {
+                    closeStreamAfterFailure(in, t);
+                    throw t;
+                }
+            })).onClose(this::close);
         } else {
+            Stream<T> in = null;
+
             try {
                 final AtomicReference<Throwable[]> origin = new AtomicReference<>();
-                return Seq.<U, E> create(transfer.apply(this.streamForTransfer(origin)), origin).onClose(this::close);
-            } catch (final RuntimeException | Error e) {
+                in = this.streamForTransfer(origin);
+                // deep review 2026-11-30 (round 12, D3): a null stream is a NullPointerException, closing this sequence
+                // first (catch below), as transform(..) and Stream.transformViaJdkStream. It used to be an empty sequence.
+                return Seq.<U, E> create(N.requireNonNull(transfer.apply(in), "transfer returned null"), origin).onClose(this::close);
+            } catch (final Throwable e) { // NOSONAR: precise rethrow; also closes on a sneaky-thrown checked exception, as Stream
                 // Eager callback: close first, the way collectorParts(..) and every checkArg* in this class do.
+                closeStreamAfterFailure(in, e);
                 closeAfterFailure(e);
                 throw e;
             }
@@ -17729,7 +23659,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * back to a Seq for continued sequential processing.</p>
      *
      * <p>Closing the returned sequence always closes this one. A {@code null} stream returned by {@code operation} is
-     * treated as an empty sequence, which still closes this one.</p>
+     * rejected with {@code NullPointerException}, and this sequence is closed before it propagates.</p>
      *
      * <p>This is particularly useful when you have a computationally intensive operation that can
      * benefit from parallel processing, but you want to maintain sequential processing for the
@@ -17760,6 +23690,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * @return a new sequence containing the elements resulting from the parallel stream operations
      * @throws IllegalStateException if the sequence is already closed
      * @throws IllegalArgumentException if {@code operation} is {@code null}.
+     * @throws NullPointerException if {@code operation} returns {@code null} (this sequence is closed before the
+     *         exception propagates)
      * @see #sps(int, Function)
      * @see #transform(Function)
      * @see #transformViaStream(Function)
@@ -17769,17 +23701,23 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     @Beta
     @IntermediateOp
     public <R> Seq<R, E> sps(final Function<? super Stream<T>, ? extends Stream<? extends R>> operation)
-            throws IllegalStateException, IllegalArgumentException {
+            throws IllegalStateException, IllegalArgumentException, NullPointerException {
         assertNotClosed();
 
         checkArgNotNull(operation, cs.operation);
 
+        Stream<T> in = null;
+
         try {
             // See transformViaStream(..): link back so an `ops` that discards its input cannot strand this sequence.
             final AtomicReference<Throwable[]> origin = new AtomicReference<>();
-            return Seq.<R, E> create(operation.apply(this.streamForTransfer(origin).parallel()), origin).onClose(this::close);
-        } catch (final RuntimeException | Error e) {
+            in = this.streamForTransfer(origin).parallel();
+            // deep review 2026-11-30 (round 12, D3): a null stream is a NullPointerException, closing this sequence first
+            // (catch below), as transform(..) and Stream.sps. It used to be an empty sequence.
+            return Seq.<R, E> create(N.requireNonNull(operation.apply(in), "operation returned null"), origin).onClose(this::close);
+        } catch (final Throwable e) { // NOSONAR: precise rethrow; also closes on a sneaky-thrown checked exception, as Stream
             // Eager callback: close first, the way collectorParts(..) and every checkArg* in this class do.
+            closeStreamAfterFailure(in, e);
             closeAfterFailure(e);
             throw e;
         }
@@ -17799,7 +23737,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * resulting stream is then converted back to a Seq for continued sequential processing.</p>
      *
      * <p>Closing the returned sequence always closes this one. A {@code null} stream returned by {@code operation} is
-     * treated as an empty sequence, which still closes this one.</p>
+     * rejected with {@code NullPointerException}, and this sequence is closed before it propagates.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -17821,16 +23759,17 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * Source traversal and buffering depend on the callback and the sequence or stream it returns.
      *
      * @param <R> the type of the elements in the resulting sequence
-     * @param maxThreadNum the maximum number of threads to use for parallel processing. Must be
-     *                     a positive integer greater than 0
+     * @param maxThreadNum the maximum number of threads to use for parallel processing; must be non-negative. A value
+     *                     of {@code 0} uses the default thread count.
      * @param operation the function defining the operations to be performed on the parallel stream.
      *            This function takes the current sequence converted to a parallel stream with
      *            the specified thread limit and returns a stream with elements of type R
      * @return a sequence containing the elements resulting from applying the operations defined
      *         by {@code operation} with the specified parallelism level
      * @throws IllegalStateException if the sequence is already closed
-     * @throws IllegalArgumentException if {@code maxThreadNum} is not positive (less than or equal to 0), or if
-     *         {@code operation} is {@code null}.
+     * @throws IllegalArgumentException if {@code maxThreadNum} is negative, or if {@code operation} is {@code null}.
+     * @throws NullPointerException if {@code operation} returns {@code null} (this sequence is closed before the
+     *         exception propagates)
      * @see #sps(Function)
      * @see #sps(int, Executor, Function)
      * @see #transform(Function)
@@ -17841,18 +23780,23 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     @Beta
     @IntermediateOp
     public <R> Seq<R, E> sps(final int maxThreadNum, final Function<? super Stream<T>, ? extends Stream<? extends R>> operation)
-            throws IllegalStateException, IllegalArgumentException {
+            throws IllegalStateException, IllegalArgumentException, NullPointerException {
         assertNotClosed();
 
-        checkArgPositive(maxThreadNum, cs.maxThreadNum);
+        checkArgNotNegative(maxThreadNum, cs.maxThreadNum);
         checkArgNotNull(operation, cs.operation);
+
+        Stream<T> in = null;
 
         try {
             // See transformViaStream(..): link back so an `ops` that discards its input cannot strand this sequence.
             final AtomicReference<Throwable[]> origin = new AtomicReference<>();
-            return Seq.<R, E> create(operation.apply(this.streamForTransfer(origin).parallel(maxThreadNum)), origin).onClose(this::close);
-        } catch (final RuntimeException | Error e) {
+            in = this.streamForTransfer(origin).parallel(maxThreadNum);
+            // deep review 2026-11-30 (round 12, D3): a null stream is a NullPointerException; see sps(Function).
+            return Seq.<R, E> create(N.requireNonNull(operation.apply(in), "operation returned null"), origin).onClose(this::close);
+        } catch (final Throwable e) { // NOSONAR: precise rethrow; also closes on a sneaky-thrown checked exception, as Stream
             // Eager callback: close first, the way collectorParts(..) and every checkArg* in this class do.
+            closeStreamAfterFailure(in, e);
             closeAfterFailure(e);
             throw e;
         }
@@ -17874,7 +23818,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * The resulting stream is then converted back to a Seq for continued sequential processing.</p>
      *
      * <p>Closing the returned sequence always closes this one. A {@code null} stream returned by {@code operation} is
-     * treated as an empty sequence, which still closes this one.</p>
+     * rejected with {@code NullPointerException}, and this sequence is closed before it propagates.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -17902,8 +23846,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * Source traversal and buffering depend on the callback and the sequence or stream it returns.
      *
      * @param <R> the type of the elements in the resulting sequence
-     * @param maxThreadNum the maximum number of threads to use for parallel processing. Must be
-     *                     a positive integer greater than 0
+     * @param maxThreadNum the maximum number of threads to use for parallel processing; must be non-negative. A value
+     *                     of {@code 0} uses the default thread count.
      * @param executor the custom executor to use for parallel processing.
      *                 This can be any implementation of {@link Executor}, including thread pools,
      *                 custom schedulers, or specialized execution contexts
@@ -17913,8 +23857,10 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * @return a sequence containing the elements resulting from applying the operations defined
      *         by {@code operation} with the specified parallelism level and executor
      * @throws IllegalStateException if the sequence is already closed
-     * @throws IllegalArgumentException if {@code maxThreadNum} is not positive (less than or equal to 0), or if any
-     *         of {@code executor}, {@code operation} is {@code null}.
+     * @throws IllegalArgumentException if {@code maxThreadNum} is negative, or if any of {@code executor},
+     *         {@code operation} is {@code null}.
+     * @throws NullPointerException if {@code operation} returns {@code null} (this sequence is closed before the
+     *         exception propagates)
      * @see #sps(Function)
      * @see #sps(int, Function)
      * @see #transform(Function)
@@ -17925,19 +23871,24 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     @Beta
     @IntermediateOp
     public <R> Seq<R, E> sps(final int maxThreadNum, final Executor executor, final Function<? super Stream<T>, ? extends Stream<? extends R>> operation)
-            throws IllegalStateException, IllegalArgumentException {
+            throws IllegalStateException, IllegalArgumentException, NullPointerException {
         assertNotClosed();
 
-        checkArgPositive(maxThreadNum, cs.maxThreadNum);
+        checkArgNotNegative(maxThreadNum, cs.maxThreadNum);
         checkArgNotNull(executor, cs.executor);
         checkArgNotNull(operation, cs.operation);
+
+        Stream<T> in = null;
 
         try {
             // See transformViaStream(..): link back so an `ops` that discards its input cannot strand this sequence.
             final AtomicReference<Throwable[]> origin = new AtomicReference<>();
-            return Seq.<R, E> create(operation.apply(this.streamForTransfer(origin).parallel(maxThreadNum, executor)), origin).onClose(this::close);
-        } catch (final RuntimeException | Error e) {
+            in = this.streamForTransfer(origin).parallel(maxThreadNum, executor);
+            // deep review 2026-11-30 (round 12, D3): a null stream is a NullPointerException; see sps(Function).
+            return Seq.<R, E> create(N.requireNonNull(operation.apply(in), "operation returned null"), origin).onClose(this::close);
+        } catch (final Throwable e) { // NOSONAR: precise rethrow; also closes on a sneaky-thrown checked exception, as Stream
             // Eager callback: close first, the way collectorParts(..) and every checkArg* in this class do.
+            closeStreamAfterFailure(in, e);
             closeAfterFailure(e);
             throw e;
         }
@@ -17969,7 +23920,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * executor starts the task - by that cancellation, on the cancelling thread, without running the action (a close
      * handler failure there - even an {@code Error} - is logged, since {@code cancel} has already succeeded). A task the executor silently
      * discards without running or cancelling it cannot close the sequence. Until then, further operations on it
-     * may still be accepted rather than rejected. A custom executor may execute the task inline. Starting a second operation on it - or on any sequence derived from it -
+     * may still be accepted rather than rejected. Starting a second operation on it - or on any sequence derived from it -
      * races with the background traversal of a {@link SequentialOnly}, non-thread-safe cursor. Hand the sequence
      * to exactly one of the two.</p>
      *
@@ -17980,7 +23931,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * @return a ContinuableFuture representing the asynchronous computation. The future completes
      *         with {@code null} when the operation finishes successfully, or completes exceptionally
      *         if the operation throws an exception
-     * @throws IllegalStateException if the sequence is already closed
+     * @throws IllegalStateException if the sequence is already closed, or the shared default executor has already been shut
+     *         down (this sequence is then still closed)
      * @throws IllegalArgumentException if {@code terminalAction} is {@code null}.
      * @throws RejectedExecutionException if the default executor rejects the task; this sequence is still closed
      */
@@ -18107,7 +24059,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * executor starts the task - by that cancellation, on the cancelling thread, without running the action (a close
      * handler failure there - even an {@code Error} - is logged, since {@code cancel} has already succeeded). A task the executor silently
      * discards without running or cancelling it cannot close the sequence. Until then, further operations on it
-     * may still be accepted rather than rejected. A custom executor may execute the task inline. Starting a second operation on it - or on any sequence derived from it -
+     * may still be accepted rather than rejected. Starting a second operation on it - or on any sequence derived from it -
      * races with the background traversal of a {@link SequentialOnly}, non-thread-safe cursor. Hand the sequence
      * to exactly one of the two.</p>
      *
@@ -18120,7 +24072,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * @return a ContinuableFuture representing the asynchronous computation. The future completes
      *         with the result of the terminal operation when it finishes successfully, or completes
      *         exceptionally if the operation throws an exception
-     * @throws IllegalStateException if the sequence is already closed
+     * @throws IllegalStateException if the sequence is already closed, or the shared default executor has already been shut
+     *         down (this sequence is then still closed)
      * @throws IllegalArgumentException if {@code terminalAction} is {@code null}.
      * @throws RejectedExecutionException if the default executor rejects the task; this sequence is still closed
      */
@@ -18284,6 +24237,18 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         }
     }
 
+    private static void closeStreamAfterFailure(final Stream<?> in, final Throwable primaryFailure) {
+        if (in != null) {
+            try {
+                in.close();
+            } catch (final Throwable closeFailure) { // NOSONAR: retain an Error from close without replacing the primary failure.
+                if (primaryFailure != closeFailure) {
+                    primaryFailure.addSuppressed(closeFailure);
+                }
+            }
+        }
+    }
+
     /**
      * Applies the provided function to this sequence if it contains at least one element and returns
      * the result wrapped in an Optional. If the sequence is empty, returns an empty Optional without
@@ -18312,7 +24277,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * );
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; does not buffer elements itself (buffering depends on {@code function}).
      *
      * @param <R> the type of the result produced by the function
      * @param <E2> the type of the exception the function may throw
@@ -18373,7 +24338,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * }).orElse(() -> logger.info("No items to save"));
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; does not buffer elements itself (buffering depends on {@code action}).
      *
      * @param <E2> the type of the exception the action may throw
      * @param action the action to be executed on this sequence if it's not empty. The consumer
@@ -18414,6 +24379,10 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * This method can be called multiple times to register multiple handlers.
      * Handlers are invoked in the order they were added (first-added, first-invoked).
      *
+     * <p>That order holds for handlers registered in pipeline order. Registering a handler on a sequence after
+     * another sequence has been derived from it is discouraged: the handler still runs when the derived sequence is
+     * closed, but its position relative to handlers registered on the derived sequence is unspecified.</p>
+     *
      * <p>Close handlers are typically used to release resources, close connections, or perform cleanup
      * operations that should happen when the sequence processing is complete. This is particularly
      * useful when working with sequences that wrap external resources like files, network connections,
@@ -18428,8 +24397,9 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * }
      * }</pre>
      *
-     * <p><b>Note:</b> Close handlers are executed in a synchronized manner to prevent concurrent
-     * execution. If a close handler throws an exception, subsequent handlers will still be executed,
+     * <p><b>Note:</b> Close handlers are executed by the one thread that closes the sequence first, never
+     * concurrently; a {@link #close()} from another thread waits for them (see {@link #close()} for close cycles).
+     * If a close handler throws an exception, subsequent handlers will still be executed,
      * and all exceptions will be aggregated: the first one propagates with the others attached as suppressed
      * exceptions. When the sequence is being closed because a terminal operation (or an argument check) already
      * failed, that primary failure propagates and the close-handler failure is attached to it as a suppressed
@@ -18454,7 +24424,13 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             return this;
         }
 
-        this.closeHandlers = mergeCloseHandlers(closeHandler, closeHandlers);
+        // Re-check the closed state under the same monitor close() holds while it claims the close. Previously the
+        // handler list was replaced without the lock, so a close() running between the check at the top and this
+        // assignment could finish first and the newly registered handler would silently never be run.
+        synchronized (this) {
+            assertNotClosed();
+            this.closeHandlers = mergeCloseHandlers(closeHandler, closeHandlers);
+        }
 
         return this;
     }
@@ -18474,6 +24450,16 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * are suppressed into the first failure; repeated throws of the same exception instance are not
      * self-suppressed because Java forbids self-suppression. Handler references are released even when
      * closing fails.</p>
+     *
+     * <p>A concurrent {@code close()} from another thread waits until the handlers have finished (it does not see
+     * their failure, which is thrown to the thread that runs them). A reentrant {@code close()} - one called by a
+     * close handler of this sequence - returns immediately. If concurrent closes form a cycle (a close handler of
+     * one sequence closes a second sequence while a close handler of the second, run by another thread, closes the
+     * first), one of these nested {@code close()} calls returns without waiting, so that both threads can finish. This
+     * also holds for a cycle through streams of {@code com.landawn.abacus.util.stream} (a close handler of a sequence
+     * closes a stream whose close handler, run by another thread, closes the sequence): sequences and streams record
+     * their waiting closers in one place. When an in-flight JDBC row of a stream is part of such a cycle, the nested
+     * close of the row's owner is the one that returns, as among streams, so that the row finishes first.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -18501,38 +24487,191 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; does not buffer elements in memory.
      *
+     * @throws RuntimeException if a registered close handler fails; later failures, an {@link Error} included, are
+     *         suppressed on the first failure. If the first failure is an {@code Error}, it propagates as that
+     *         {@code Error}, after the remaining handlers have run.
      * @see #onClose(Runnable)
      * @see AutoCloseable#close()
      */
     @TerminalOp
     @Override
-    public synchronized void close() {
-        if (isClosed) {
+    public void close() {
+        // deep review 2026-11-30 (round 5, Q-3): the close-ownership protocol of StreamBase.close() (CHANGES 70). This
+        // used to be a synchronized method: the monitor was held while the handlers ran, so two threads closing two
+        // sequences whose handlers close each other blocked each other for ever. Now the monitor is held only to
+        // claim the close, and the one thread that claimed it runs the handlers without holding any lock. A later
+        // closer waits for that thread, unless it is that thread (reentrant close) or that thread waits - directly or
+        // through other closers - for a close the later closer owns (see CloseWaits.registerWait; deep review
+        // 2026-11-30 (round 13, F1): the closers that wait for a stream's close are recorded there too).
+        Object state = closeState;
+
+        if (state == HANDLERS_DONE) {
             return;
         }
 
-        if (isEmptyCloseHandlers(closeHandlers)) {
-            if (N.notEmpty(closeHandlers)) {
-                closeHandlers.clear();
+        final Thread me = Thread.currentThread();
+
+        if (state == null) {
+            // The claim is made under the monitor, under which onClose(..) replaces the handlers, and not by a
+            // compare-and-set as in StreamBase: see awaitCloseOwner for the reason.
+            synchronized (this) {
+                state = closeState;
+
+                if (state == null) {
+                    if (isEmptyCloseHandlers(closeHandlers)) {
+                        // nothing to run, so nobody can have to wait: closed at once
+                        if (N.notEmpty(closeHandlers)) {
+                            closeHandlers.clear();
+                        }
+
+                        closeState = HANDLERS_DONE;
+                        return;
+                    }
+
+                    closeState = me;
+                }
             }
 
-            isClosed = true;
-            return;
+            if (state == null) {
+                logger.debug("Closing Seq");
+
+                try {
+                    close(closeHandlers);
+                } finally {
+                    // Publish first, then look for waiters: a closer announces itself in CONTENDED_CLOSES before it
+                    // looks at closeState again (awaitCloseOwner), so either it sees HANDLERS_DONE and does not
+                    // wait, or its announcement is seen here. An uncontended close takes no lock for this.
+                    closeState = HANDLERS_DONE;
+
+                    try {
+                        if (CONTENDED_CLOSES.get() != 0) {
+                            releaseCloseWaiters();
+                        }
+                    } finally {
+                        if (N.notEmpty(closeHandlers)) {
+                            closeHandlers.clear();
+                        }
+                    }
+                }
+
+                return;
+            }
         }
 
-        isClosed = true;
+        // state == me: a reentrant close from one of the handlers this thread is running
+        if (state != HANDLERS_DONE && state != me) {
+            awaitCloseOwner(me);
+        }
+    }
 
-        logger.debug("Closing Seq");
+    /**
+     * {@code closeState} of a closed sequence whose handlers have finished.
+     */
+    private static final Object HANDLERS_DONE = new Object();
 
-        try {
-            close(closeHandlers);
-        } finally {
-            if (N.notEmpty(closeHandlers)) {
-                closeHandlers.clear();
+    // deep review 2026-11-30 (round 13, F1): the waiting closers are recorded in CloseWaits, shared with the streams of
+    // com.landawn.abacus.util.stream, instead of in a wait-for graph of Seq's own: a close cycle through a sequence and
+    // a stream deadlocked because neither graph saw the waits in the other. Its monitor (CloseWaits.WAITING_FOR) guards
+    // the two fields below as well. An uncontended close never takes it.
+
+    /**
+     * The sequences whose handlers are being run while another thread has closed them too, from the moment that
+     * thread arrived until the owner of the close has finished. Guarded by {@link CloseWaits#WAITING_FOR}.
+     */
+    private static final Map<Seq<?, ?>, CloseWaits.Wait> CONTENDED = new java.util.IdentityHashMap<>();
+
+    /**
+     * The size of {@link #CONTENDED} plus the closers that have announced themselves and are looking at
+     * {@code closeState} again. Changed under {@link CloseWaits#WAITING_FOR}; read without a lock by the owner of a
+     * close after it has published {@link #HANDLERS_DONE}: zero then means that nobody waits for this close.
+     */
+    private static final AtomicInteger CONTENDED_CLOSES = new AtomicInteger();
+
+    /**
+     * Returns whether {@link #close()} has been called on this sequence: its close handlers have run or are being
+     * run. Once closed, operations that require an open sequence fail with an {@code IllegalStateException}.
+     *
+     * @return {@code true} if this sequence has been closed
+     */
+    private boolean isClosed() {
+        return closeState != null;
+    }
+
+    /**
+     * Wakes up the closers that wait for this sequence's close, whose handlers the current thread has just finished.
+     */
+    private void releaseCloseWaiters() {
+        synchronized (CloseWaits.WAITING_FOR) {
+            final CloseWaits.Wait target = CONTENDED.remove(this);
+
+            if (target != null) {
+                CONTENDED_CLOSES.decrementAndGet();
+                CloseWaits.finish(target);
             }
         }
     }
 
+    /**
+     * Waits until the thread that owns the close of this sequence has run the handlers, unless waiting would complete
+     * a cycle of closers that wait for each other - also one through streams, whose waiting closers are recorded in
+     * the same place ({@link CloseWaits}) - then it returns at once and the owners finish their handlers. In a cycle
+     * that contains an in-flight JDBC row of a stream, the wait of the row's owner is the one given up, as for
+     * streams: if the current thread owns that row, it returns without waiting, or is released from its wait. The
+     * wait is not interruptible, as entering the monitor of the former synchronized {@code close()} was not and as
+     * {@code StreamBase.close()} is not; an interrupt is kept for the caller.
+     *
+     * <p>Differences from {@code StreamBase.awaitCloseOwner}: the {@code CloseWaits.Wait} is kept in
+     * {@link #CONTENDED}, not in {@code closeState}, and the owner learns of it through {@link #CONTENDED_CLOSES}.
+     * {@code StreamBase} claims the close and exchanges the {@code CloseWaits.Wait} with compare-and-set operations
+     * on {@code closeState}. A compare-and-set on a sequence, however, keeps the JIT compiler from removing the
+     * allocation of a short-lived sequence and of its handler objects, which it does for short pipelines: with it,
+     * {@code Seq.of(..).map(..).count()} allocated 312 instead of 256 bytes and took a third longer, and
+     * {@code Seq.of(..).onClose(..).count()} 256 instead of 144 bytes. The monitor of {@link #close()} and plain
+     * accesses to {@code closeState} are removed together with the sequence.</p>
+     *
+     * @param me the current thread
+     */
+    private void awaitCloseOwner(final Thread me) {
+        synchronized (CloseWaits.WAITING_FOR) {
+            CloseWaits.Wait target = CONTENDED.get(this);
+
+            if (target == null) {
+                // Announce first, then look again: the owner publishes HANDLERS_DONE and then reads the count.
+                CONTENDED_CLOSES.incrementAndGet();
+
+                try {
+                    if (closeState instanceof Thread owner) {
+                        final CloseWaits.Wait contended = new CloseWaits.Wait(owner, false);
+                        CONTENDED.put(this, contended);
+                        target = contended;
+                    }
+                } finally {
+                    if (target == null) {
+                        CONTENDED_CLOSES.decrementAndGet();
+                    }
+                }
+
+                if (target == null) {
+                    return; // the handlers have finished
+                }
+            }
+
+            CloseWaits.await(me, target);
+        }
+    }
+
+    /**
+     * Returns the iterator of this sequence's elements itself. It does not check whether this sequence is closed, and
+     * it does not close this sequence when it is exhausted.
+     *
+     * <p><b>Do not iterate the returned iterator after this sequence is closed.</b> Closing this sequence may not stop
+     * the iteration on the returned iterator (some stages stop after {@link #close()}; the iterator of a source such as
+     * an array or a collection does not), but once the sequence has been closed, the iterator SHOULD NOT be iterated
+     * any further: call neither {@code hasNext()} nor {@code next()} on it again. The elements it may still return are
+     * not part of the sequence's contract, and the resources behind them may already have been released.</p>
+     *
+     * @return the iterator of this sequence's elements
+     */
     Throwables.Iterator<T, E> iteratorEx() {
         return elements;
     }
@@ -18665,8 +24804,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     if (iter == null) {
                         s = s.skip(n);
                     } else {
-                        while (n-- > 0 && hasNext()) {
-                            next();
+                        while (n-- > 0 && iter.hasNext()) {
+                            iter.next();
                         }
                     }
                 } catch (final Exception e) {
@@ -18678,12 +24817,15 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             public long count() throws E {
                 try {
                     if (iter == null) {
-                        return s.count();
+                        final long result = s.count();
+                        iter = ObjIterator.empty();
+                        isInitialized = true;
+                        return result;
                     } else {
                         long result = 0;
 
-                        while (hasNext()) {
-                            next();
+                        while (iter.hasNext()) {
+                            iter.next();
                             result++;
                         }
 
@@ -18823,6 +24965,28 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 }
             }
 
+            // deep review 2026-11-30 (round 16): as advance(n), telling whether the sequence's iterator reported its end
+            // inside the skip (see skipReportingEnd), so that Stream.forEachPair/forEachTriple over Seq.stream() end
+            // there, as over the sequence itself (they asked the source once more). elementsKind: 0 until looked up.
+            private int elementsKind = 0;
+
+            @Override
+            protected boolean advanceReportingEnd(final long n) {
+                if (n <= 0) {
+                    return false;
+                }
+
+                try {
+                    if (elementsKind == 0) {
+                        elementsKind = reportKind(elements);
+                    }
+
+                    return skipReportingEnd(elements, n, elementsKind);
+                } catch (final Exception e) {
+                    throw toRuntimeExceptionForStream(e, origin);
+                }
+            }
+
             @Override
             public long count() {
                 try {
@@ -18845,40 +25009,69 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * @throws IllegalStateException if this sequence has already been closed
      */
     private void assertNotClosed() throws IllegalStateException {
-        if (isClosed) {
+        if (isClosed()) {
             throw new IllegalStateException("This sequence is already closed.");
         }
     }
 
     /**
-     * The three functions of a {@link Collector}, read exactly once.
+     * The functions of a {@link Collector}, each read exactly once by {@link #collectorParts(Collector)}.
+     *
+     * <p>For a collector reporting {@link Collector.Characteristics#IDENTITY_FINISH}, {@code finisher()} is never
+     * called and {@code finisher} is {@code null}: {@link #finish(Object)} then returns the container itself, cast to
+     * {@code R}. Callers must therefore finish a container through {@link #finish(Object)}, never through
+     * {@code finisher()} directly. For any other collector a {@code null} {@code finisher} (one whose
+     * {@code finisher()} returned {@code null}) makes {@link #finish(Object)} throw {@link NullPointerException}.</p>
      *
      * @param <A> the type of the values fed to the accumulator
      * @param <R> the type of the finished result
      * @param supplier creates a fresh accumulation container
      * @param accumulator folds one value into a container
-     * @param finisher turns a container into the published result
+     * @param finisher turns a container into the published result, or {@code null} for an
+     *        {@link Collector.Characteristics#IDENTITY_FINISH IDENTITY_FINISH} collector (the container is the result)
+     * @param identityFinish whether the collector reports {@code IDENTITY_FINISH}
      */
-    private record CollectorParts<A, R>(Supplier<Object> supplier, BiConsumer<Object, ? super A> accumulator, Function<Object, R> finisher) {
+    private record CollectorParts<A, R>(Supplier<Object> supplier, BiConsumer<Object, ? super A> accumulator, Function<Object, R> finisher,
+            boolean identityFinish) {
+        /**
+         * Turns an accumulation container into the published result.
+         *
+         * @param container a container created by {@code supplier} and filled by {@code accumulator}
+         * @return {@code finisher.apply(container)}, or {@code container} itself (unchecked cast) when the collector
+         *         is {@code IDENTITY_FINISH}
+         * @throws NullPointerException if the collector is not {@code IDENTITY_FINISH} and its {@code finisher()}
+         *         returned {@code null}
+         */
+        @SuppressWarnings("unchecked")
+        R finish(final Object container) {
+            // review 2026-11-26: a non-identity collector whose finisher() returned null must fail when applied (NPE, as
+            // in the Stream groupTo and java.util.stream), not silently return the raw container: test the characteristic.
+            return identityFinish ? (R) container : finisher.apply(container);
+        }
     }
 
     /**
-     * Reads {@code collector}'s three functions, closing this sequence if any of the three accessors fails.
+     * Reads {@code collector}'s functions, closing this sequence if any accessor fails.
      *
-     * <p>Without this, a collector whose {@code supplier()}/{@code accumulator()}/{@code finisher()} threw left the
-     * sequence - and any file or JDBC handle behind it - open, while every other argument rejection in this class
-     * closes first. The functions are also read once here rather than per element.</p>
+     * <p>Without this, a collector whose {@code supplier()}/{@code accumulator()}/{@code characteristics()}/{@code finisher()}
+     * threw left the sequence - and any file or JDBC handle behind it - open, while every other argument rejection in
+     * this class closes first. When {@link Collector.Characteristics#IDENTITY_FINISH} is present, {@code finisher()}
+     * is not called and the container is cast directly.</p>
      *
      * @param <A> the type of the values fed to the accumulator
      * @param <R> the type of the finished result
      * @param collector the collector to read; must not be {@code null}
-     * @return the collector's three functions
+     * @return the collector's functions
      */
     private <A, R> CollectorParts<A, R> collectorParts(final Collector<? super A, ?, R> collector) {
         try {
-            return new CollectorParts<>((Supplier<Object>) collector.supplier(), (BiConsumer<Object, ? super A>) collector.accumulator(),
-                    (Function<Object, R>) collector.finisher());
-        } catch (final RuntimeException | Error e) {
+            final Supplier<Object> supplier = (Supplier<Object>) collector.supplier();
+            final BiConsumer<Object, ? super A> accumulator = (BiConsumer<Object, ? super A>) collector.accumulator();
+            final Set<Collector.Characteristics> characteristics = collector.characteristics();
+            final boolean identityFinish = characteristics != null && characteristics.contains(Collector.Characteristics.IDENTITY_FINISH);
+            final Function<Object, R> finisher = identityFinish ? null : (Function<Object, R>) collector.finisher();
+            return new CollectorParts<>(supplier, accumulator, finisher, identityFinish);
+        } catch (final Throwable e) { // NOSONAR: precise rethrow; also closes on a sneaky-thrown checked exception, as Stream
             closeAfterFailure(e);
             throw e;
         }
@@ -18886,7 +25079,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
     /**
      * Returns a set with {@code equals}/{@code hashCode} membership semantics holding the elements of {@code c},
-     * for the {@code containsAll}/{@code containsAny} membership tests.
+     * for the {@code containsAny(Collection)} membership test ({@code containsAll(Collection)} always copies into a
+     * new {@code HashSet}, because it removes the elements it finds).
      *
      * <p>The caller's collection is reused only when it is already a plain {@link HashSet} or {@link LinkedHashSet}.
      * Passing an arbitrary {@code Set} straight through was wrong twice over: a null-hostile one
@@ -18948,27 +25142,6 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * @param arg the value to validate
      * @param argNameOrErrorMsg the argument name or validation message
-     * @throws IllegalArgumentException if {@code arg} is non-positive or NaN
-     */
-    private void checkArgPositive(final double arg, final String argNameOrErrorMsg) throws IllegalArgumentException {
-        if (Double.isNaN(arg) || arg <= 0) {
-            try {
-                N.checkArgPositive(arg, argNameOrErrorMsg);
-            } catch (final Throwable t) { // NOSONAR: precise rethrow; close now so that a failing close handler is suppressed into t
-                closeAfterFailure(t);
-                throw t;
-            } finally {
-                close();
-            }
-        }
-
-    }
-
-    /**
-     * Validates the argument and closes this sequence if validation fails.
-     *
-     * @param arg the value to validate
-     * @param argNameOrErrorMsg the argument name or validation message
      * @throws IllegalArgumentException if {@code arg} is negative
      */
     private void checkArgNotNegative(final int arg, final String argNameOrErrorMsg) throws IllegalArgumentException {
@@ -19023,6 +25196,26 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             } finally {
                 close();
             }
+        }
+    }
+
+    /**
+     * Validates the argument and closes this sequence if validation fails.
+     *
+     * @param c the collection to validate
+     * @param errorMessage the argument name or validation message
+     * @throws IllegalArgumentException if {@code c} is {@code null} or empty
+     */
+    private void checkArgNotEmpty(final Collection<?> c, final String errorMessage) throws IllegalArgumentException {
+        // isEmpty() is inside the guard: a broken collection (an invalidated subList, say) can throw from it, and that
+        // failure must close this sequence as well.
+        try {
+            if (N.isEmpty(c)) {
+                N.checkArgNotEmpty(c, errorMessage);
+            }
+        } catch (final Throwable t) { // NOSONAR: precise rethrow; close now so that a failing close handler is suppressed into t
+            closeAfterFailure(t);
+            throw t;
         }
     }
 
@@ -19126,9 +25319,16 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                             }
                         }
 
-                        if (ownsQueue && closed.get()) {
+                        if (closed.get()) {
                             // A pending offer can complete after close has cleared the queue.
-                            queueToBuffer.clear();
+                            if (ownsQueue) {
+                                queueToBuffer.clear();
+                            }
+
+                            // deep review 2026-11-30 (round 17): and stop here. close() sets closed before it clears
+                            // onGoing, so onGoing may still read true; a producer that went on cleared the queue it
+                            // fills and so read its source on without bound, until close() got to onGoing.
+                            break;
                         }
                     }
                 } catch (final Throwable e) {
@@ -19204,8 +25404,11 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     // This is the CALLER's thread being interrupted while waiting for the producer. Casting it to
                     // `E` delivered an InterruptedException out of, say, a Seq<String, IOException>, where
                     // `catch (IOException)` could not see it and the interrupt status had already been cleared by
-                    // the throw. Surface it as an unchecked interruption, restoring the caller's status.
-                    onGoing.setFalse();
+                    // the throw. Surface it as an unchecked interruption, restoring the caller's status. The interruption
+                    // is also recorded (as Stream's buffered consumer does), so a caller that catches it and keeps
+                    // iterating gets the elements already queued and then the failure again, never a normal end of a
+                    // source whose producer was stopped part-way.
+                    setError(eHolder, e, onGoing);
 
                     throw toRuntimeException(e, false);
                 } catch (final Exception e) {
@@ -19269,6 +25472,42 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
     private static <K, V, E extends Exception> void merge(final Map<K, V> map, final K key, final V value,
             final Throwables.BinaryOperator<V, E> remappingFunction) throws E {
+        final Class<?> mapClass = map.getClass();
+
+        if (mapClass == java.util.HashMap.class || mapClass == java.util.LinkedHashMap.class || mapClass == java.util.TreeMap.class) {
+            // As Collectors.merge (deep review 2026-11-27 G08): one hash lookup instead of three for a new key, the common
+            // case of every toMap call. Only the exact JDK classes: their putIfAbsent stores value for an absent key (size
+            // grows) or for a key mapped to null (size unchanged), and leaves a non-null mapping alone.
+            // deep review 2026-11-30 (round 10, P5): TreeMap.putIfAbsent has the same contract (as Collectors.merge since
+            // round 1, G09), so a new key costs one tree descent instead of three (get + containsKey + put) - and so one
+            // round of comparator / compareTo calls instead of three. A null key in a natural-order TreeMap still fails
+            // with NullPointerException; for the first key the JDK's message is then the one of compare(), not of get().
+            final int sizeBefore = map.size();
+            final V existing = map.putIfAbsent(key, value);
+
+            if (existing != null) {
+                if (remappingFunction == Fnn.<V, E> throwingMerger()) {
+                    throw new IllegalStateException(String.format("Duplicate key %s (attempted merging values %s and %s)", key, existing, value));
+                }
+
+                final V newValue = remappingFunction.apply(existing, value);
+
+                if (newValue == null) {
+                    map.remove(key);
+                } else {
+                    map.put(key, newValue);
+                }
+
+                return;
+            } else if (map.size() != sizeBefore) {
+                return;
+            }
+
+            // The key was mapped to null and putIfAbsent overwrote that null: restore it so the general path below sees
+            // (and, if the merge function throws, leaves) the map exactly as it was.
+            map.put(key, null);
+        }
+
         final V oldValue = map.get(key);
 
         if (oldValue == null && !map.containsKey(key)) {
@@ -19337,7 +25576,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      * Keeps a flat-map child's ownership separate from the producer's traversal state. The producer and a
      * short-circuiting buffered consumer can both release a child, but only the thread that detaches it may close it.
      */
-    private abstract static class FlatMappedIterator<T, E extends Exception> extends Throwables.Iterator<T, E> {
+    private abstract static class FlatMappedIterator<T, E extends Exception> extends SelfClosingIterator<T, E> {
         private static final VarHandle CURRENT;
 
         static {
@@ -19456,6 +25695,33 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     }
 
     /**
+     * Rejects a {@code null} {@code b} (or, when {@code hasC}, {@code c}) of a {@code zipWith(Seq ..)} call with
+     * {@code IllegalArgumentException}, as {@code Stream.zipWith(Stream ..)} does. As with the other argument checks of
+     * {@code zip(..)}, the failure closes every sequence that was handed over (here: {@code self} and any non-null
+     * other input).
+     *
+     * @param self the receiver of {@code zipWith}
+     * @param b the second input
+     * @param c the third input, or {@code null} when {@code hasC} is {@code false}
+     * @param hasC whether {@code c} is an input of the call
+     * @throws IllegalArgumentException if {@code b}, or {@code c} when {@code hasC}, is {@code null}
+     */
+    @SuppressWarnings("rawtypes")
+    private static void checkZipWithArgs(final Seq self, final Seq b, final Seq c, final boolean hasC) throws IllegalArgumentException {
+        if (b == null || (hasC && c == null)) {
+            final LocalRunnable closeAll = newCloseHandler(Array.asList(self, b, c));
+
+            try {
+                N.checkArgNotNull(b, cs.b);
+                N.checkArgNotNull(c, cs.c);
+            } catch (final RuntimeException | Error e) {
+                closeAllSuppressingFailure(closeAll, e);
+                throw e;
+            }
+        }
+    }
+
+    /**
      * Runs {@code closeAll}, suppressing any distinct cleanup failure onto the construction failure.
      *
      * <p>The zip/merge factories build their composite close handler <i>before</i> touching their inputs and run
@@ -19481,35 +25747,73 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     /**
      * Advances by {@code groups * groupSize - buffered} source elements without truncating a
      * product larger than {@link Long#MAX_VALUE}. Oversized requests use representable batches
-     * and stop when the source is exhausted. A failure may follow completed batches, so the
-     * grouped iterator must not advertise failure-atomic advancement on the strength of its source.
+     * and stop when the source is exhausted or {@code isClosed} reports closure. A failure may
+     * follow completed batches, so the grouped iterator must not advertise failure-atomic
+     * advancement on the strength of its source.
      *
      * @param <E> the source exception type
      * @param source the source iterator
      * @param groups the positive number of groups to skip
      * @param groupSize the positive number of source elements per group
      * @param buffered the non-negative prefix already removed from the source; must not exceed the product
+     * @param isClosed reports whether the enclosing stage has been closed
+     * @return {@code true} if the source reported its end or {@code isClosed} became {@code true}
      * @throws E if advancing the source or checking for exhaustion fails
      */
-    private static <E extends Exception> void advanceSource(final Throwables.Iterator<?, E> source, long groups, final int groupSize, int buffered) throws E {
+    private static <E extends Exception> boolean advanceSource(final Throwables.Iterator<?, E> source, long groups, final int groupSize, int buffered,
+            final java.util.function.BooleanSupplier isClosed) throws E {
         final long groupsPerAdvance = Long.MAX_VALUE / groupSize;
+        final int sourceKind = reportKind(source);
+        boolean atomic = source.supportsFailureAtomicAdvance();
 
         while (groups > 0) {
             final long batch = Math.min(groups, groupsPerAdvance);
             final long distance = batch * groupSize;
             final int bufferedInBatch = (int) Math.min(distance, buffered);
+            long rem = distance - bufferedInBatch;
 
-            if (distance > bufferedInBatch) {
-                source.advance(distance - bufferedInBatch);
+            if (rem > 0) {
+                if (atomic) {
+                    if (skipReportingEnd(source, rem, sourceKind) || isClosed.getAsBoolean()) {
+                        return true;
+                    }
+                } else {
+                    while (rem > 0) {
+                        final long step = Math.min(rem, FILL_CLOSED_CHECK_INTERVAL);
+
+                        if (skipReportingEnd(source, step, sourceKind) || isClosed.getAsBoolean()) {
+                            return true;
+                        }
+
+                        rem -= step;
+
+                        // A source whose advanceReportingEnd(n) is the inherited advance(n) (a custom iterator that
+                        // overrides advance) never reports its end, so ask it: otherwise the rest of a huge gap was
+                        // skipped 1,024 elements at a time over an exhausted source (r177 made one advance call).
+                        if (rem > 0 && sourceKind == 2 && !source.hasNext()) {
+                            return true;
+                        }
+
+                        if (rem > 0 && source.supportsFailureAtomicAdvance()) {
+                            atomic = true;
+                            if (skipReportingEnd(source, rem, sourceKind) || isClosed.getAsBoolean()) {
+                                return true;
+                            }
+                            break;
+                        }
+                    }
+                }
             }
 
             buffered -= bufferedInBatch;
             groups -= batch;
 
             if (groups > 0 && !source.hasNext()) {
-                return;
+                return true;
             }
         }
+
+        return isClosed.getAsBoolean();
     }
 
     /**
@@ -19556,7 +25860,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
         boolean allClosed = true;
 
         for (final Seq s : c) {
-            if (s != null && !s.isClosed) {
+            if (s != null && !s.isClosed()) {
                 allClosed = false;
                 break;
             }
@@ -19571,7 +25875,7 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
 
             for (final Seq s : c) {
                 // Closing also ends the sequence lifecycle when it has no resource handlers.
-                if (s == null || s.isClosed) {
+                if (s == null || s.isClosed()) {
                     continue;
                 }
 
@@ -19593,8 +25897,8 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
     }
 
     // Removed: newCloseHandler(Supplier<? extends Seq>). Its only caller was defer(Supplier), where invoking the
-    // supplier a second time just to close its result re-ran a possibly non-idempotent factory. flatMap already
-    // closes the sequence it created, so no supplier-driven close handler is needed.
+    // supplier a second time just to close its result re-ran a possibly non-idempotent factory. The deferred iterator
+    // (DeferredSeqIterator) closes the sequence the supplier returned, so no supplier-driven close handler is needed.
 
     /**
      * Returns the close handlers a sequence derived from this one must carry: this sequence's own handlers,
@@ -19602,18 +25906,58 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
      *
      * <p>Appending {@code this::close} is what makes the single-use contract hold across a pipeline. Sharing the
      * parent's handler deque alone released the parent's <i>resources</i> when the derived sequence was closed, but
-     * left the parent's {@code isClosed} flag {@code false}, so a second terminal operation on the parent passed
+     * left the parent's {@code closeState} open, so a second terminal operation on the parent passed
      * {@link #assertNotClosed()} and silently returned an empty result over the exhausted iterator instead of
      * throwing. {@code StreamBase.closeHandlersForNewStream()} solves it the same way.</p>
      *
      * <p>Operations that deliberately hand the source on to a sequence they emit - {@link #splitAt(int)} and
      * {@link #buffered(BlockingQueue)} - stay correct under this: the emitted inner sequences hold the source
-     * <i>iterator</i> and their own lifecycle flag, not this sequence.</p>
+     * <i>iterator</i> and their own lifecycle flag, not this sequence. (Since deep review 2026-11-30, round 20, the
+     * second part of {@code splitAt} also takes over the close of this sequence, as in {@code Stream.splitAt}, and the
+     * sequence that {@code splitAt} returns no longer uses this deque.)</p>
      *
      * @return a new handler deque for a derived sequence
      */
     private Deque<LocalRunnable> closeHandlersForNewSeq() {
-        return mergeCloseHandlers(this::close, closeHandlers);
+        // deep review 2026-11-30 (round 10, P11): a ParentCloseHandler instead of newCloseHandler(this::close), as
+        // StreamBase.closeHandlersForNewStream() (G18): one object instead of three, the same run-once close.
+        return mergeCloseHandlers(new ParentCloseHandler(this), closeHandlers);
+    }
+
+    /**
+     * Returns the close handlers of a derived sequence whose stage holds state that its close has to stop or release:
+     * {@code stageCloseHandler} first, then this sequence's own handlers, then {@code this::close} - the handlers, and
+     * the order, of {@code mergeCloseHandlers(stageCloseHandler, closeHandlersForNewSeq(), true)}, in one flat deque.
+     *
+     * <p>deep review 2026-11-30 (round 9, B1): the nested form wraps {@link #closeHandlersForNewSeq()} in a further
+     * deque and group. On a short pipeline the JIT then no longer removes the sequence's handler objects: 200,000
+     * pipelines {@code Seq.of(3 elements).top(2).toList()} took 52 ms with it, 41 ms with this form and 32 ms without
+     * the stage handler.</p>
+     *
+     * <p>deep review 2026-11-30 (round 10, P11): every stage with a handler of its own uses this form now (distinct,
+     * flatMap, flatmap, flatMapArray, mapMulti, slidingMap, split, sliding, appendIfEmpty(Supplier), the deferred and
+     * buffered stages; splitAt until round 20, whose returned sequence now has its iterator as its only handler), not
+     * only top/takeLast/skipLast.</p>
+     *
+     * <p>deep review 2026-11-30 (round 14, H6): those stages pass their iterator itself, a {@link SelfClosingIterator}
+     * (ifEmpty and appendIfEmpty(Collection) a local class of the same form), which is registered unwrapped.</p>
+     *
+     * @param stageCloseHandler the handler of the derived stage, typically its iterator (a {@link SelfClosingIterator})
+     * @return a new handler deque for a derived sequence
+     */
+    private Deque<LocalRunnable> closeHandlersForNewSeq(final Runnable stageCloseHandler) {
+        // deep review 2026-11-30 (round 10, P11): sized exactly and with a ParentCloseHandler, as mergeCloseHandlers(..) and
+        // closeHandlersForNewSeq() now are.
+        final boolean hasInheritedHandlers = !isEmptyCloseHandlers(closeHandlers);
+        final Deque<LocalRunnable> newCloseHandlers = new LocalArrayDeque<>(hasInheritedHandlers ? 3 : 2);
+        newCloseHandlers.add(newCloseHandler(stageCloseHandler));
+
+        if (hasInheritedHandlers) {
+            newCloseHandlers.add(new CloseHandlerGroup(closeHandlers));
+        }
+
+        newCloseHandlers.add(new ParentCloseHandler(this));
+        return newCloseHandlers;
     }
 
     private static Deque<LocalRunnable> mergeCloseHandlers(final Runnable newCloseHandlerToAdd, final Deque<LocalRunnable> closeHandlers) {
@@ -19626,13 +25970,16 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
             return closeHandlers;
         }
 
-        final Deque<LocalRunnable> newCloseHandlers = new LocalArrayDeque<>(2);
+        // deep review 2026-11-30 (round 10, P11): sized exactly, as StreamBase.mergeCloseHandlers (G18): the first stage
+        // derived from a source without close handlers holds the new handler only.
+        final boolean hasInheritedHandlers = !isEmptyCloseHandlers(closeHandlers);
+        final Deque<LocalRunnable> newCloseHandlers = new LocalArrayDeque<>(hasInheritedHandlers ? 2 : 1);
 
         if (closeNewHandlerFirst) {
             newCloseHandlers.add(newCloseHandler(newCloseHandlerToAdd));
         }
 
-        if (!isEmptyCloseHandlers(closeHandlers)) {
+        if (hasInheritedHandlers) {
             newCloseHandlers.add(new CloseHandlerGroup(closeHandlers));
         }
 
@@ -19686,29 +26033,198 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                     throw (E) cause;
                 }
 
-                throw toRuntimeException(cause, false);
+                // An Error (AssertionError, OutOfMemoryError, ...) reaches the caller AS an Error, as in Stream's buffered():
+                // wrapping it in a RuntimeException let an ordinary catch (Exception) swallow it, and the unbuffered
+                // pipeline would have thrown it unwrapped.
+                throw toRuntimeException(cause, true);
             }
         }
     }
 
     private static RuntimeException toRuntimeException(final Throwable e, final boolean throwIfItIsError) {
-        return ExceptionUtil.toRuntimeException(e, true, throwIfItIsError);
+        // As StreamBase.toRuntimeException: collect the suppressed exceptions attached to an ExecutionException /
+        // InvocationTargetException / UndeclaredThrowableException wrapper before ExceptionUtil unwraps and discards it,
+        // so a later close-handler failure that close(..) suppressed into such a wrapper still reaches the caller.
+        List<Throwable> wrapperSuppressed = null;
+        Throwable cursor = e;
+
+        // 100 = ExceptionUtil's unwrap limit (MAX_DEPTH_FOR_LOOP_CAUSE).
+        for (int depth = 0; depth < 100 && (cursor instanceof java.util.concurrent.ExecutionException
+                || cursor instanceof java.lang.reflect.InvocationTargetException || cursor instanceof java.lang.reflect.UndeclaredThrowableException)
+                && cursor.getCause() != null; depth++) {
+            final Throwable[] suppressed = cursor.getSuppressed();
+
+            if (suppressed.length > 0) {
+                if (wrapperSuppressed == null) {
+                    wrapperSuppressed = new ArrayList<>(suppressed.length);
+                }
+
+                wrapperSuppressed.addAll(Arrays.asList(suppressed));
+            }
+
+            cursor = cursor.getCause();
+        }
+
+        try {
+            final RuntimeException runtimeException = ExceptionUtil.toRuntimeException(e, true, throwIfItIsError);
+
+            if (wrapperSuppressed != null) {
+                for (final Throwable suppressed : wrapperSuppressed) {
+                    addSuppressedIfAbsent(runtimeException, suppressed);
+                }
+            }
+
+            return runtimeException;
+        } catch (final Error error) {
+            if (wrapperSuppressed != null) {
+                for (final Throwable suppressed : wrapperSuppressed) {
+                    addSuppressedIfAbsent(error, suppressed);
+                }
+            }
+
+            throw error;
+        }
+    }
+
+    // The converted exception is often the caller's own cause object: converting the same wrapper again must not attach
+    // the same suppressed exception to it once more each time (as StreamBase.addSuppressedIfAbsent).
+    private static void addSuppressedIfAbsent(final Throwable primary, final Throwable suppressed) {
+        if (suppressed == null || primary == suppressed) {
+            return;
+        }
+
+        for (final Throwable existing : primary.getSuppressed()) {
+            if (existing == suppressed) {
+                return;
+            }
+        }
+
+        primary.addSuppressed(suppressed);
+    }
+
+    /**
+     * Rejects a {@code null} optional returned by a {@code mapPartial*} mapper with the same message as Stream's
+     * {@code requireNonNullOptional}.
+     *
+     * @param <O> the optional type
+     * @param opt the optional returned by the mapper
+     * @param optionalTypeName the simple name of the optional type, used in the message
+     * @return {@code opt}
+     * @throws NullPointerException if {@code opt} is {@code null}
+     */
+    private static <O> O requireNonNullOptional(final O opt, final String optionalTypeName) throws NullPointerException {
+        if (opt == null) {
+            throw new NullPointerException("mapper returned a null " + optionalTypeName + "; return " + optionalTypeName + ".empty() for no result");
+        }
+
+        return opt;
     }
 
     private static boolean isSameComparator(final Comparator<?> a, final Comparator<?> b) {
-        if (a == b) { // NOSONAR
-            return true;
-        } else if (a == null) {
-            return DEFAULT_COMPARATOR_MAP.containsValue(b);
-        } else if (b == null) {
-            return DEFAULT_COMPARATOR_MAP.containsValue(a);
-        } else {
-            return (a == NATURAL_COMPARATOR && DEFAULT_COMPARATOR_MAP.containsValue(b)) || (b == NATURAL_COMPARATOR && DEFAULT_COMPARATOR_MAP.containsValue(a)); // NOSONAR
-        }
+        return a == b || (a == null && b == NATURAL_COMPARATOR) || (b == null && a == NATURAL_COMPARATOR); // NOSONAR
     }
 
     private static Object hashKey(final Object obj) {
         return obj == null ? NONE : (obj.getClass().isArray() ? Wrapper.of(obj) : obj);
+    }
+
+    /**
+     * Replaces each value of {@code map} in place with the result of applying {@code function} to that entry's key and
+     * value, using the map's replacement operation so maps with immutable entry views are supported. If that operation
+     * rejects writing back the first result with {@link UnsupportedOperationException} (an entry set without
+     * {@code Entry.setValue}), the values are replaced with {@code put} instead, reusing that first result; any other
+     * {@code UnsupportedOperationException} is rethrown. Exceptions from {@code function} are propagated unchanged.
+     * A copy of the package-private {@code Collectors.replaceAll} that {@code Stream.groupTo} uses.
+     *
+     * @param <K> the key type of the map
+     * @param <V> the value type of the map
+     * @param map the map whose values are replaced
+     * @param function applied to each key and value to produce the replacement value
+     */
+    private static <K, V> void replaceAllValues(final Map<K, V> map, final BiFunction<? super K, ? super V, ? extends V> function) {
+        if (map.isEmpty()) {
+            return;
+        }
+
+        final ReplaceAllProgress<K, V> progress = new ReplaceAllProgress<>();
+
+        try {
+            map.replaceAll((k, v) -> {
+                progress.inProgress = true;
+                final V newValue = function.apply(k, v);
+                progress.inProgress = false;
+                progress.lastKey = k;
+                progress.lastValue = newValue;
+
+                if (progress.completedCalls < 2) {
+                    progress.completedCalls++;
+                }
+
+                return newValue;
+            });
+        } catch (final UnsupportedOperationException e) {
+            // Fall back only when exactly one call completed and nothing else ran: the map rejected writing back the first
+            // result (an entrySet() without Entry.setValue). With more completed calls the map may already hold finished
+            // values (it commits entry by entry) or would get every function call twice (it computes all values first),
+            // so the failure is rethrown instead of applying the function again.
+            if (progress.inProgress || progress.completedCalls != 1) {
+                throw e;
+            }
+
+            final K firstKey = progress.lastKey;
+            final V firstVal = progress.lastValue;
+            final List<Map.Entry<K, V>> entries = new ArrayList<>(map.entrySet());
+            // The entry whose value was already computed: the same key instance if the map still holds it (a map with
+            // identity or custom key equivalence may hold several keys that are equal() to it), else the equal() one.
+            int firstIndex = -1;
+
+            for (int i = 0, size = entries.size(); i < size; i++) {
+                if (entries.get(i).getKey() == firstKey) {
+                    firstIndex = i;
+                    break;
+                }
+            }
+
+            if (firstIndex < 0) {
+                for (int i = 0, size = entries.size(); i < size; i++) {
+                    if (java.util.Objects.equals(entries.get(i).getKey(), firstKey)) {
+                        firstIndex = i;
+                        break;
+                    }
+                }
+            }
+
+            try {
+                for (int i = 0, size = entries.size(); i < size; i++) {
+                    final Map.Entry<K, V> entry = entries.get(i);
+                    final K k = entry.getKey();
+
+                    if (i == firstIndex) {
+                        map.put(k, firstVal);
+                    } else {
+                        map.put(k, function.apply(k, entry.getValue()));
+                    }
+                }
+            } catch (final Throwable fallbackFailure) { // NOSONAR
+                if (fallbackFailure != e) {
+                    fallbackFailure.addSuppressed(e);
+                }
+
+                throw fallbackFailure;
+            }
+        }
+    }
+
+    /** Progress of the function calls made by {@link #replaceAllValues(Map, BiFunction)}, read by its fallback path. */
+    private static final class ReplaceAllProgress<K, V> {
+        /** Key of the last completed call. */
+        K lastKey;
+        /** Result of the last completed call. */
+        V lastValue;
+        /** {@code true} while a call is running (so a failure came from the function itself). */
+        boolean inProgress;
+        /** Number of completed calls, saturating at 2. */
+        int completedCalls;
     }
 
     /** A shared inherited-handler snapshot; its completed contents are released after closing. */
@@ -19764,19 +26280,77 @@ public final class Seq<T, E extends Exception> implements AutoCloseable {
                 return (LocalRunnable) closeHandler;
             }
 
-            return new LocalRunnable() {
-                private volatile boolean isClosed = false;
+            final AtomicReference<Runnable> ref = new AtomicReference<>(closeHandler);
 
-                @Override
-                public void run() {
-                    if (isClosed) {
-                        return;
-                    }
+            return () -> {
+                final Runnable handler = ref.getAndSet(null);
 
-                    isClosed = true;
-                    closeHandler.run();
+                if (handler != null) {
+                    handler.run();
                 }
             };
+        }
+    }
+
+    /**
+     * The run-once handler a derived sequence registers to close the sequence it was derived from: what
+     * {@link LocalRunnable#wrap(Runnable)} makes of {@code parent::close}, without the method-reference object. The first
+     * {@code run()} atomically claims the parent, releases the reference to it and closes it; every later call, from any
+     * thread, does nothing.
+     */
+    // deep review 2026-11-30 (round 10, P11): as StreamBase.ParentCloseHandler (G18): one object per derived stage instead
+    // of the this::close method reference, an AtomicReference and a wrapper lambda (32 bytes less per stage). StreamBase's
+    // RunOnceHandler for LocalRunnable.wrap(..) and its close(Collection) without a frame for the handlers passed in were
+    // not taken over: they saved 16 bytes per wrapped handler and 32 bytes per close(), but made 200,000 pipelines
+    // Seq.of(..).onClose(..).map(..).count() about 3% and 7% slower (measured one at a time).
+    private static final class ParentCloseHandler implements LocalRunnable {
+        private static final VarHandle PARENT;
+
+        static {
+            try {
+                PARENT = MethodHandles.lookup().findVarHandle(ParentCloseHandler.class, "parent", Seq.class);
+            } catch (final ReflectiveOperationException e) {
+                throw new ExceptionInInitializerError(e);
+            }
+        }
+
+        @SuppressWarnings("unused") // read and cleared through PARENT
+        private volatile Seq<?, ?> parent;
+
+        ParentCloseHandler(final Seq<?, ?> parent) {
+            this.parent = parent;
+        }
+
+        @SuppressWarnings("resource") // closed right below
+        @Override
+        public void run() {
+            final Seq<?, ?> s = (Seq<?, ?>) PARENT.getAndSet(this, null);
+
+            if (s != null) {
+                s.close();
+            }
+        }
+    }
+
+    /**
+     * The iterator of a derived stage that is also the stage's close handler: {@code run()} calls
+     * {@link Throwables.Iterator#closeResource()}, which runs {@code closeResourceInternal()} at most once, so every later
+     * {@code run()} (a close of the stage after that of a sequence derived from it, say) does nothing. It is registered as
+     * it is ({@link LocalRunnable#wrap(Runnable)} returns a {@code LocalRunnable} unchanged), in the place
+     * {@code iter::closeResource} had among the handlers of the derived sequence. A stage whose close releases more than
+     * its iterator overrides {@code run()}.
+     */
+    // deep review 2026-11-30 (round 14, H6): the form round 13 (F4) gave ifEmpty/appendIfEmpty(Collection) as local classes,
+    // as a base class, so that a stage's anonymous iterator takes it with a changed declaration line only. It saves the
+    // method reference iter::closeResource, the AtomicReference and the run-once lambda of LocalRunnable.wrap(..): 48 bytes
+    // per stage. Run once through closeResource()'s own (plain) flag instead of the AtomicReference: the
+    // closeResourceInternal() of every stage built on it only sets flags and drops references, or closes through an owner
+    // that closes once (FlatMappedIterator.release(), LateSeqOwner, the compare-and-set of the buffered reader), so even a
+    // second run that races the first (two threads closing two sequences of one pipeline at once) changes nothing.
+    private abstract static class SelfClosingIterator<T, E extends Exception> extends Throwables.Iterator<T, E> implements LocalRunnable {
+        @Override
+        public void run() {
+            closeResource();
         }
     }
 

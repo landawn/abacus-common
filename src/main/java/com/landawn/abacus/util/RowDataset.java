@@ -27,6 +27,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.AbstractList;
+import java.util.AbstractQueue;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
@@ -34,7 +35,8 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.ConcurrentModificationException;
-import java.util.HashMap;
+import java.util.EnumMap;
+import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
@@ -43,13 +45,19 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.ListIterator;
 import java.util.Map;
+import java.util.NavigableMap;
+import java.util.NavigableSet;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.PriorityQueue;
 import java.util.Queue;
 import java.util.RandomAccess;
 import java.util.Set;
+import java.util.SortedMap;
+import java.util.SortedSet;
 import java.util.Spliterator;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.BiPredicate;
@@ -63,16 +71,15 @@ import java.util.stream.Collector;
 import org.w3c.dom.DOMException;
 import org.w3c.dom.Document;
 
+import com.esotericsoftware.kryo.Kryo;
+import com.esotericsoftware.kryo.Serializer;
+import com.esotericsoftware.kryo.io.Input;
+import com.esotericsoftware.kryo.io.Output;
 import com.landawn.abacus.annotation.Internal;
 import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.parser.JsonParser;
 import com.landawn.abacus.parser.JsonSerConfig;
-import com.esotericsoftware.kryo.Kryo;
-import com.esotericsoftware.kryo.Serializer;
-import com.esotericsoftware.kryo.io.Input;
-import com.esotericsoftware.kryo.io.Output;
-
 import com.landawn.abacus.parser.KryoParser;
 import com.landawn.abacus.parser.ParserFactory;
 import com.landawn.abacus.parser.ParserUtil;
@@ -93,7 +100,6 @@ import com.landawn.abacus.util.function.IntObjFunction;
 import com.landawn.abacus.util.function.TriFunction;
 import com.landawn.abacus.util.function.TriPredicate;
 import com.landawn.abacus.util.stream.Collectors;
-import com.landawn.abacus.util.stream.IntStream;
 import com.landawn.abacus.util.stream.ObjIteratorEx;
 import com.landawn.abacus.util.stream.Stream;
 
@@ -108,12 +114,23 @@ import com.landawn.abacus.util.stream.Stream;
  * storage. This implementation is cloneable and provides methods for filtering, sorting, grouping,
  * joining, and aggregating data.</p>
  *
- * <p>This mutable class is not thread-safe. Its public constructors shallowly copy column names
- * and column storage into independent growable lists. Cell objects remain shared with the inputs.
- * {@link #freeze()} prevents mutation through the Dataset API but does not deep-freeze cell values.
- * In addition, {@link #slice(int, int)} and pages returned by {@link #paginate(int)} are frozen,
- * backed views: non-structural source updates are visible through them, while structural source
- * changes can invalidate them.</p>
+ * <p>This mutable class is not thread-safe. A {@code RowDataset} instance must not be modified while one of its
+ * instance methods is executing on it - neither concurrently by another thread nor re-entrantly from a callback passed
+ * to that method - nor structurally modified while a lazy stream, iterator, row accessor or {@code Paginated} view
+ * obtained from it is still in use. Input collections, iterables, or maps passed to its methods are not defensively
+ * snapshotted and must not be modified during the call or while a returned lazy stream/view is traversed. None of this
+ * is checked: otherwise, unexpected behavior or results may happen (such as corrupted state, skipped or duplicated rows,
+ * or runtime exceptions). Only a slice invalidated by a structural row change in its parent, and a column added,
+ * removed or moved while {@link #columnNames()} is traversed, are detected, with
+ * {@link ConcurrentModificationException}. Writing cell values from a callback is allowed; see
+ * {@link Dataset}.</p>
+ *
+ * <p>Its public constructors shallowly copy column names and column storage into independent
+ * growable lists. Cell objects remain shared with the inputs. {@link #freeze()} prevents mutation
+ * through the Dataset API but does not deep-freeze cell values. In addition,
+ * {@link #slice(int, int)} and pages returned by {@link #paginate(int)} are frozen, backed views:
+ * non-structural source updates are visible through them, while structural source changes can
+ * invalidate them.</p>
  *
  * <p>The cursor used by the one-coordinate accessors is positional. Row-removal operations clamp it
  * to the last remaining row, or reset it to {@code 0} when the dataset becomes empty; they do not
@@ -140,7 +157,7 @@ public final class RowDataset implements Dataset, Cloneable {
      * The shared, frozen, zero-column/zero-row instance returned by {@link Dataset#empty()}.
      * It is immutable, so it can safely be handed out to any number of callers.
      */
-    static final Dataset EMPTY_DATASET = new RowDataset(N.emptyList(), N.emptyList(), null, true);
+    static final Dataset EMPTY_DATASET = new RowDataset(new ArrayList<>(0), new ArrayList<>(0), null, true);
 
     static {
         EMPTY_DATASET.freeze();
@@ -212,13 +229,17 @@ public final class RowDataset implements Dataset, Cloneable {
             kryo.reference(result);
             result._columnNameList = new ArrayList<>(original._columnNameList);
             result._columnList = new ArrayList<>(original._columnList.size());
-            kryo.getOriginalToCopyMap().put(original._columnNameList, result._columnNameList);
-            kryo.getOriginalToCopyMap().put(original._columnList, result._columnList);
+            // Each per-column storage list IS registered in Kryo's original-to-copy map, so a cell or property that
+            // references a column list resolves to the copied column instead of an independent deep copy. Not registered:
+            // _columnNameList, the outer _columnList, and the shared Collections.EMPTY_LIST placeholder (mapping that
+            // JVM-wide singleton would redirect every unrelated empty list in the graph to this mutable copy).
             for (final List<Object> column : original._columnList) {
                 final List<Object> copy = new ArrayList<>(rowCount);
                 N.fill(copy, 0, rowCount, null);
                 result._columnList.add(copy);
-                kryo.getOriginalToCopyMap().put(column, copy);
+                if (column != Collections.EMPTY_LIST) {
+                    kryo.getOriginalToCopyMap().put(column, copy);
+                }
             }
             result._currentRowIndex = original._currentRowIndex;
             result._isFrozen = original._isFrozen;
@@ -254,13 +275,14 @@ public final class RowDataset implements Dataset, Cloneable {
 
     private static final Type<Object> strType = Type.of(String.class);
 
-    private static char[] toQuotedJsonNameChars(final ExportScratch exportScratch, final String name) throws UncheckedIOException {
+    private static char[] toQuotedJsonNameWithColonChars(final ExportScratch exportScratch, final String name) throws UncheckedIOException {
         final CharacterWriter bw = exportScratch.emptyWriter();
 
         try {
             bw.write(SK._DOUBLE_QUOTE);
             bw.writeCharacter(name);
             bw.write(SK._DOUBLE_QUOTE);
+            bw.write(SK._COLON);
 
             return bw.toString().toCharArray();
         } catch (final IOException e) {
@@ -391,17 +413,59 @@ public final class RowDataset implements Dataset, Cloneable {
     }
 
     /**
-     * @throws IllegalArgumentException if {@code rowType} is null or is not an object-array, collection, map, or bean type
+     * @throws IllegalArgumentException if {@code rowType} is null or is not a supported object-array, collection, map, or bean type
      */
     private static void checkSupportedRowType(final Class<?> rowType, final String parameterName) throws IllegalArgumentException {
         N.checkArgNotNull(rowType, parameterName);
 
         final Type<?> type = Type.of(rowType);
 
-        if (!(type.isObjectArray() || type.isCollection() || type.isMap() || type.isBean())) {
+        if (!(type.isObjectArray() || type.isCollection() || type.isMap() || type.isBean())
+                || (parameterName != cs.rowSupplier && isUnsupportedContainerRowClass(rowType))) {
             throw new IllegalArgumentException("Unsupported row type: " + ClassUtil.getCanonicalClassName(rowType)
                     + ". Only Object array, Collection, Map and bean classes are supported");
         }
+    }
+
+    private static boolean isSupportedImmutableRowClass(final Class<?> rowClass) {
+        return rowClass == ImmutableList.class || rowClass == ImmutableSet.class || rowClass == ImmutableSortedSet.class
+                || rowClass == ImmutableNavigableSet.class || rowClass == ImmutableMap.class || rowClass == ImmutableSortedMap.class
+                || rowClass == ImmutableNavigableMap.class || rowClass == ImmutableBiMap.class;
+    }
+
+    private static boolean isUnsupportedContainerRowClass(final Class<?> rowClass) {
+        if (isSupportedImmutableRowClass(rowClass)) {
+            return false;
+        }
+
+        // IntFunctions cannot produce an instance assignable to AbstractQueue, EnumMap, EnumSet, or non-standard Immutable* types.
+        return rowClass == AbstractQueue.class || rowClass == EnumMap.class || rowClass == EnumSet.class || ImmutableCollection.class.isAssignableFrom(rowClass)
+                || ImmutableMap.class.isAssignableFrom(rowClass);
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private static Function<Object, Object> createRowFinisher(final Class<?> rowClass) {
+        // An Immutable* row type is filled into a mutable container and then wrapped here, so the caller receives a
+        // real instance of the requested Immutable* class, never the mutable container (ClassCastException at the caller).
+        if (rowClass == ImmutableList.class) {
+            return row -> ImmutableList.wrap((List) row);
+        } else if (rowClass == ImmutableSet.class) {
+            return row -> ImmutableSet.wrap((Set) row);
+        } else if (rowClass == ImmutableSortedSet.class) {
+            return row -> ImmutableSortedSet.wrap((SortedSet) row);
+        } else if (rowClass == ImmutableNavigableSet.class) {
+            return row -> ImmutableNavigableSet.wrap((NavigableSet) row);
+        } else if (rowClass == ImmutableMap.class) {
+            return row -> ImmutableMap.wrap((Map) row);
+        } else if (rowClass == ImmutableSortedMap.class) {
+            return row -> ImmutableSortedMap.wrap((SortedMap) row);
+        } else if (rowClass == ImmutableNavigableMap.class) {
+            return row -> ImmutableNavigableMap.wrap((NavigableMap) row);
+        } else if (rowClass == ImmutableBiMap.class) {
+            return row -> ImmutableBiMap.wrap((BiMap) row);
+        }
+
+        return null;
     }
 
     private static <T> IntFunction<? extends T> reuseFirstSuppliedRow(final T firstRow, final IntFunction<? extends T> rowSupplier) {
@@ -570,7 +634,8 @@ public final class RowDataset implements Dataset, Cloneable {
 
         @Override
         public List<String> subList(final int fromIndex, final int toIndex) {
-            return readOnlyTarget.subList(fromIndex, toIndex);
+            // Re-wrap in ColumnNameListView so subList iterators, spliterators, and forEach retain fail-fast size checks.
+            return new ColumnNameListView(target.subList(fromIndex, toIndex));
         }
     }
 
@@ -600,27 +665,12 @@ public final class RowDataset implements Dataset, Cloneable {
         }
     }
 
-    /**
-     * Verifies the slice and the structural version captured by an iterator.
-     *
-     * @param expectedModCount the captured structural version
-     * @throws ConcurrentModificationException if the slice's parent has changed, or {@code modCount != expectedModCount}
-     */
-    private void checkModification(final int expectedModCount) throws ConcurrentModificationException {
-        // A parent can invalidate a slice without changing the slice's own modCount. Check even
-        // iterator control paths that can return a cached count without reading a backing cell.
-        checkSliceValidity();
-        if (modCount != expectedModCount) {
-            throw new ConcurrentModificationException();
-        }
-    }
-
     private void rowsChanged() {
         modCount++;
         rowVersion++;
     }
 
-    private final class SliceColumn extends AbstractList<Object> {
+    private class SliceColumn extends AbstractList<Object> {
         private final List<Object> column;
         private final int offset;
         private final int length;
@@ -642,7 +692,7 @@ public final class RowDataset implements Dataset, Cloneable {
          */
         SliceColumn slice(final int from, final int length) throws ConcurrentModificationException {
             checkVersion();
-            return new SliceColumn(column, offset + from, length);
+            return createSliceColumn(column, offset + from, length);
         }
 
         /**
@@ -694,6 +744,35 @@ public final class RowDataset implements Dataset, Cloneable {
             checkVersion();
             return column.subList(offset, offset + length).toArray();
         }
+
+        /**
+         * {@inheritDoc}
+         * @throws ConcurrentModificationException if the dataset backing this column view has changed its row layout
+         */
+        @Override
+        public <T> T[] toArray(final T[] a) throws ConcurrentModificationException {
+            checkVersion();
+            return column.subList(offset, offset + length).toArray(a);
+        }
+
+        @Override
+        public List<Object> subList(final int fromIndex, final int toIndex)
+                throws ConcurrentModificationException, IndexOutOfBoundsException, IllegalArgumentException {
+            // Delegate to slice(...) so sub-views retain rowVersion invalidation and bulk toArray() fast paths.
+            checkVersion();
+            ImmutableList.checkSubListRange(fromIndex, toIndex, length);
+            return slice(fromIndex, toIndex - fromIndex);
+        }
+    }
+
+    private final class RandomAccessSliceColumn extends SliceColumn implements RandomAccess {
+        RandomAccessSliceColumn(final List<Object> column, final int offset, final int length) {
+            super(column, offset, length);
+        }
+    }
+
+    private SliceColumn createSliceColumn(final List<Object> column, final int offset, final int length) {
+        return column instanceof RandomAccess ? new RandomAccessSliceColumn(column, offset, length) : new SliceColumn(column, offset, length);
     }
 
     /**
@@ -920,7 +999,7 @@ public final class RowDataset implements Dataset, Cloneable {
      */
     private Map<String, Integer> columnIndexMap() {
         if (_columnIndexMap == null) {
-            _columnIndexMap = new HashMap<>();
+            _columnIndexMap = N.newHashMap(_columnNameList.size());
 
             int i = 0;
             for (final String e : _columnNameList) {
@@ -1033,6 +1112,8 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      */
     int[] checkColumnNames(final Collection<String> columnNames) throws IllegalArgumentException, ConcurrentModificationException {
+        checkSliceValidity();
+
         // A null selection is always invalid for the strict column-selection methods. Previously the guard only
         // fired when _columnNameList was non-empty, so on a zero-column Dataset a null selection slipped through
         // and NPE'd in getColumnIndexes (e.g. copy(null)); it now fails with the documented IllegalArgumentException.
@@ -1059,6 +1140,40 @@ public final class RowDataset implements Dataset, Cloneable {
         checkNoDuplicateSelection(columnNames, columnIndexes);
 
         return columnIndexes;
+    }
+
+    /**
+     * Resolves the columns of {@code other} that correspond, position by position, to this dataset's key columns.
+     *
+     * <p>The caller has already checked that {@code other} contains every key column. Looking the names up again
+     * through the original selection could yield a different order for a collection whose iteration order varies.</p>
+     *
+     * @param other the dataset to resolve the key columns in
+     * @param keyColumnIndexes this dataset's key column indexes, in key order
+     * @return the matching column indexes in {@code other}, in the same key order
+     */
+    private int[] keyColumnIndexesIn(final Dataset other, final int[] keyColumnIndexes) {
+        final int[] indexesInOther = new int[keyColumnIndexes.length];
+
+        for (int i = 0; i < keyColumnIndexes.length; i++) {
+            indexesInOther[i] = other.getColumnIndex(_columnNameList.get(keyColumnIndexes[i]));
+        }
+
+        return indexesInOther;
+    }
+
+    private List<String> selectedColumnNames(final Collection<String> selection, final int[] indexes, final int capacity) {
+        if (selection instanceof List && capacity == indexes.length) {
+            return new ArrayList<>(selection);
+        }
+
+        // An unordered selection can encounter the same names in a different order on its next traversal.
+        // Use the indexes that selected the data so each result column keeps its own name.
+        final List<String> names = new ArrayList<>(capacity);
+        for (final int index : indexes) {
+            names.add(_columnNameList.get(index));
+        }
+        return names;
     }
 
     /**
@@ -1121,8 +1236,10 @@ public final class RowDataset implements Dataset, Cloneable {
      * @return {@code true} if {@code columnNames} is this dataset's own column-name list or a view of it
      */
     boolean isColumnNameList(final Collection<String> columnNames) {
+        // Keep !isReorderedView(): a reversed ImmutableList view shares the same backing list, but it is NOT the
+        // columns in declaration order, so it must not take the cached-column-index fast paths.
         return columnNames == _columnNameList || (columnNames instanceof ImmutableList<String> immutableList // NOSONAR
-                && immutableList.list instanceof ColumnNameListView view && view.target == _columnNameList);
+                && !immutableList.isReorderedView() && immutableList.list instanceof ColumnNameListView view && view.target == _columnNameList);
     }
 
     /**
@@ -1177,7 +1294,7 @@ public final class RowDataset implements Dataset, Cloneable {
             throw new IllegalArgumentException("The new column name cannot be null or empty");
         }
 
-        if (_columnNameList.contains(newColumnName)) {
+        if (containsColumn(newColumnName)) {
             throw new IllegalArgumentException("The new column name: " + newColumnName + " is already included in this Dataset: " + _columnNameList);
         }
 
@@ -1200,6 +1317,10 @@ public final class RowDataset implements Dataset, Cloneable {
         checkFrozen();
 
         N.checkArgNotNull(oldNewNames, cs.oldNewNames);
+
+        if (oldNewNames.isEmpty()) {
+            return;
+        }
 
         if (N.containsDuplicates(oldNewNames.values())) {
             throw new IllegalArgumentException("Duplicated new column names: " + oldNewNames.values());
@@ -1265,13 +1386,34 @@ public final class RowDataset implements Dataset, Cloneable {
             return;
         }
 
-        final Map<String, String> map = N.newHashMap(columnNames.size());
+        final List<String> newColumnNameList = new ArrayList<>(_columnNameList);
 
-        for (final String columnName : columnNames) {
-            map.put(columnName, function.apply(columnName));
+        for (final int idx : columnIndexes) {
+            final String columnName = _columnNameList.get(idx);
+            final String newName = function.apply(columnName);
+            checkFrozen();
+
+            if (Strings.isEmpty(newName)) {
+                throw new IllegalArgumentException("The new column name for '" + columnName + "' cannot be null or empty");
+            }
+
+            newColumnNameList.set(idx, newName);
         }
 
-        renameColumns(map);
+        if (N.containsDuplicates(newColumnNameList)) {
+            throw new IllegalArgumentException("Duplicated column names in the renamed Dataset: " + newColumnNameList);
+        }
+
+        if (newColumnNameList.equals(_columnNameList)) {
+            return;
+        }
+
+        for (int i = 0, len = newColumnNameList.size(); i < len; i++) {
+            _columnNameList.set(i, newColumnNameList.get(i));
+        }
+
+        _columnIndexMap = null;
+        modCount++;
     }
 
     /**
@@ -1351,8 +1493,6 @@ public final class RowDataset implements Dataset, Cloneable {
             return;
         }
 
-        final Set<Integer> positionSet = N.toSet(currentPositions);
-
         if (N.isSorted(currentPositions) && currentPositions[columnSizeToMove - 1] - currentPositions[0] + 1 == columnSizeToMove) {
             if (currentPositions[0] == newPosition) {
                 return;
@@ -1369,13 +1509,19 @@ public final class RowDataset implements Dataset, Cloneable {
             _columnNameList.addAll(newPosition, tmpColumnNameList);
             _columnList.addAll(newPosition, tmpColumnList);
         } else {
+            final boolean[] selected = new boolean[columnCount];
+
+            for (final int pos : currentPositions) {
+                selected[pos] = true;
+            }
+
             final List<String> firstHalfColumnNames = new ArrayList<>(columnCount - columnSizeToMove);
             final List<String> secondHalfColumnNames = new ArrayList<>(columnSizeToMove);
             final List<List<Object>> firstHalfColumns = new ArrayList<>(columnCount - columnSizeToMove);
             final List<List<Object>> secondHalfColumns = new ArrayList<>(columnSizeToMove);
 
             for (int i = 0; i < columnCount; i++) {
-                if (!positionSet.contains(i)) {
+                if (!selected[i]) {
                     firstHalfColumnNames.add(_columnNameList.get(i));
                     firstHalfColumns.add(_columnList.get(i));
                 }
@@ -1541,23 +1687,6 @@ public final class RowDataset implements Dataset, Cloneable {
         return (T) _columnList.get(columnIndex).get(rowIndex);
     }
 
-    /**
-     * Reads an already-validated position without bounds checks.
-     *
-     * <p>Callers must pass coordinates known to be in range - a loop index over this dataset's own dimensions,
-     * or an index returned by {@link #checkColumnName(String)}. The public {@link #get(int, int)} runs two
-     * {@code size()} calls per access, which is wasted work in the join and cartesian-product inner loops
-     * where the coordinates were established by the loop bounds themselves.</p>
-     *
-     * @param <T> the expected value type
-     * @param rowIndex a valid zero-based row index
-     * @param columnIndex a valid zero-based column index
-     * @return the value at that position
-     */
-    private <T> T getValue(final int rowIndex, final int columnIndex) {
-        return (T) _columnList.get(columnIndex).get(rowIndex);
-    }
-
     //    @Override
     //    public <T> T get(final Class<? extends T> targetType, final int rowIndex, final int columnIndex) {
     //        T rt = (T) _columnList.get(columnIndex).get(rowIndex);
@@ -1578,8 +1707,8 @@ public final class RowDataset implements Dataset, Cloneable {
 
         _columnList.get(columnIndex).set(rowIndex, value);
 
-        // Deliberately no modCount bump: writing a value changes no row, column or ordering, so every
-        // live iterator and stream stays valid. modCount tracks structural modification only.
+        // Deliberately no modCount/rowVersion bump: writing a value changes no row, column or ordering.
+        // modCount tracks structural modification only.
     }
 
     /**
@@ -1901,11 +2030,13 @@ public final class RowDataset implements Dataset, Cloneable {
 
     /**
      * {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      * @throws IndexOutOfBoundsException {@inheritDoc}
      */
     @SuppressWarnings("rawtypes")
     @Override
-    public <T> ImmutableList<T> getColumn(final int columnIndex) throws IndexOutOfBoundsException {
+    public <T> ImmutableList<T> getColumn(final int columnIndex) throws ConcurrentModificationException, IndexOutOfBoundsException {
+        checkSliceValidity();
         checkColumnIndex(columnIndex);
 
         return ImmutableList.wrap((List) _columnList.get(columnIndex));
@@ -1913,20 +2044,22 @@ public final class RowDataset implements Dataset, Cloneable {
 
     /**
      * {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      * @throws IllegalArgumentException {@inheritDoc}
      */
     @Override
-    public <T> ImmutableList<T> getColumn(final String columnName) throws IllegalArgumentException {
+    public <T> ImmutableList<T> getColumn(final String columnName) throws ConcurrentModificationException, IllegalArgumentException {
         return getColumn(checkColumnName(columnName));
     }
 
     /**
      * {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      * @throws IllegalArgumentException {@inheritDoc}
      */
     @SuppressWarnings("rawtypes")
     @Override
-    public <T> List<T> copyColumn(final String columnName) throws IllegalArgumentException {
+    public <T> List<T> copyColumn(final String columnName) throws ConcurrentModificationException, IllegalArgumentException {
         return new ArrayList<>((List) _columnList.get(checkColumnName(columnName)));
     }
 
@@ -1967,31 +2100,38 @@ public final class RowDataset implements Dataset, Cloneable {
         // impossible to populate a Dataset column by column starting from N.newEmptyDataset(). The first
         // column of a column-less Dataset therefore *establishes* the row count, exactly as
         // Dataset.columns(Collection, Object[][]) does.
-        if (columnCount() > 0 && N.notEmpty(column) && column.size() != size()) {
+        final boolean hadNoColumns = columnCount() == 0;
+
+        if (!hadNoColumns && N.notEmpty(column) && column.size() != size()) {
             throw new IllegalArgumentException("The specified column size[" + column.size() + "] must be the same as this Dataset size[" + size() + "]. ");
         }
 
-        // Snapshot before changing names: the input may be a live row/name view of this Dataset,
-        // or its iterator may fail. Neither case may leave a name without matching column storage.
+        // Copy into an owned mutable list for internal storage before changing names,
+        // so an iterator failure cannot leave a name without matching column storage.
         final List<Object> newColumn = N.isEmpty(column) ? N.repeat(null, size()) : new ArrayList<>(column);
         _columnNameList.add(newColumnPosition, newColumnName);
         _columnList.add(newColumnPosition, newColumn);
 
         updateColumnIndex(newColumnPosition, newColumnName);
 
-        modCount++;
+        // The first non-empty column changes the row count from 0, so bump rowVersion too: slices taken from
+        // the empty Dataset must be invalidated, not just see a plain modCount change.
+        if (hadNoColumns && !newColumn.isEmpty()) {
+            rowsChanged();
+        } else {
+            modCount++;
+        }
     }
 
     /**
      * {@inheritDoc}
      * @throws IllegalStateException if this dataset is frozen
      * @throws IllegalArgumentException {@inheritDoc}
-     * @throws ConcurrentModificationException {@inheritDoc}
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public void addColumn(final String newColumnName, final String fromColumnName, final Function<?, ?> function)
-            throws IllegalStateException, IllegalArgumentException, ConcurrentModificationException, RuntimeException {
+            throws IllegalStateException, IllegalArgumentException, RuntimeException {
         addColumn(_columnList.size(), newColumnName, fromColumnName, function);
     }
 
@@ -2000,12 +2140,11 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws IllegalStateException if this dataset is frozen
      * @throws IndexOutOfBoundsException {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
-     * @throws ConcurrentModificationException {@inheritDoc}
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public void addColumn(final int newColumnPosition, final String newColumnName, final String fromColumnName, final Function<?, ?> function)
-            throws IllegalStateException, IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, RuntimeException {
+            throws IllegalStateException, IndexOutOfBoundsException, IllegalArgumentException, RuntimeException {
         checkFrozen();
 
         final int columnCount = columnCount();
@@ -2023,13 +2162,10 @@ public final class RowDataset implements Dataset, Cloneable {
         N.checkArgNotNull(function, cs.function);
         final List<Object> newColumn = new ArrayList<>(size());
         final Function<Object, Object> mapperToUse = (Function<Object, Object>) function;
-        // Fail fast if func structurally modifies this Dataset (see forEach): a row added or removed by the callback
-        // otherwise left the new column a different length from every other column - a corrupt Dataset.
-        final int expectedModCount = modCount;
 
         for (int rowIndex = 0, size = size(); rowIndex < size; rowIndex++) {
             newColumn.add(mapperToUse.apply(column.get(rowIndex)));
-            checkModification(expectedModCount);
+            checkFrozen();
         }
 
         _columnNameList.add(newColumnPosition, newColumnName);
@@ -2044,12 +2180,11 @@ public final class RowDataset implements Dataset, Cloneable {
      * {@inheritDoc}
      * @throws IllegalStateException if this dataset is frozen
      * @throws IllegalArgumentException {@inheritDoc}
-     * @throws ConcurrentModificationException {@inheritDoc}
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public void addColumn(final String newColumnName, final Collection<String> fromColumnNames, final Function<? super DisposableObjArray, ?> function)
-            throws IllegalStateException, IllegalArgumentException, ConcurrentModificationException, RuntimeException {
+            throws IllegalStateException, IllegalArgumentException, RuntimeException {
         addColumn(_columnList.size(), newColumnName, fromColumnNames, function);
     }
 
@@ -2058,13 +2193,12 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws IllegalStateException if this dataset is frozen
      * @throws IndexOutOfBoundsException {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
-     * @throws ConcurrentModificationException {@inheritDoc}
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public void addColumn(final int newColumnPosition, final String newColumnName, final Collection<String> fromColumnNames,
             final Function<? super DisposableObjArray, ?> function)
-            throws IllegalStateException, IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, RuntimeException {
+            throws IllegalStateException, IndexOutOfBoundsException, IllegalArgumentException, RuntimeException {
         checkFrozen();
 
         final int columnCount = columnCount();
@@ -2083,19 +2217,21 @@ public final class RowDataset implements Dataset, Cloneable {
         final int size = size();
         final Function<? super DisposableObjArray, Object> mapperToUse = (Function<? super DisposableObjArray, Object>) function;
         final List<Object> newColumn = new ArrayList<>(size);
-        final Object[] row = new Object[fromColumnIndexes.length];
+        final int selectedColumnCount = fromColumnIndexes.length;
+        final List<Object>[] selectedColumns = new List[selectedColumnCount];
+        for (int i = 0; i < selectedColumnCount; i++) {
+            selectedColumns[i] = _columnList.get(fromColumnIndexes[i]);
+        }
+        final Object[] row = new Object[selectedColumnCount];
         final DisposableObjArray disposableArray = DisposableObjArray.wrap(row);
-        // Fail fast if func structurally modifies this Dataset (see forEach): a row added or removed by the callback
-        // otherwise left the new column a different length from every other column - a corrupt Dataset.
-        final int expectedModCount = modCount;
 
         for (int rowIndex = 0; rowIndex < size; rowIndex++) {
-            for (int i = 0, len = fromColumnIndexes.length; i < len; i++) {
-                row[i] = _columnList.get(fromColumnIndexes[i]).get(rowIndex);
+            for (int i = 0; i < selectedColumnCount; i++) {
+                row[i] = selectedColumns[i].get(rowIndex);
             }
 
             newColumn.add(mapperToUse.apply(disposableArray));
-            checkModification(expectedModCount);
+            checkFrozen();
         }
 
         _columnNameList.add(newColumnPosition, newColumnName);
@@ -2125,12 +2261,11 @@ public final class RowDataset implements Dataset, Cloneable {
      * {@inheritDoc}
      * @throws IllegalStateException if this dataset is frozen
      * @throws IllegalArgumentException {@inheritDoc}
-     * @throws ConcurrentModificationException {@inheritDoc}
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public void addColumn(final String newColumnName, final Tuple2<String, String> fromColumnNames, final BiFunction<?, ?, ?> function)
-            throws IllegalStateException, IllegalArgumentException, ConcurrentModificationException, RuntimeException {
+            throws IllegalStateException, IllegalArgumentException, RuntimeException {
         addColumn(_columnList.size(), newColumnName, fromColumnNames, function);
     }
 
@@ -2139,13 +2274,11 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws IllegalStateException if this dataset is frozen
      * @throws IndexOutOfBoundsException {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
-     * @throws ConcurrentModificationException {@inheritDoc}
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public void addColumn(final int newColumnPosition, final String newColumnName, final Tuple2<String, String> fromColumnNames,
-            final BiFunction<?, ?, ?> function)
-            throws IllegalStateException, IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, RuntimeException {
+            final BiFunction<?, ?, ?> function) throws IllegalStateException, IndexOutOfBoundsException, IllegalArgumentException, RuntimeException {
         checkFrozen();
 
         final int columnCount = columnCount();
@@ -2168,11 +2301,9 @@ public final class RowDataset implements Dataset, Cloneable {
         final BiFunction<Object, Object, Object> mapperToUse = (BiFunction<Object, Object, Object>) function;
         final List<Object> newColumn = new ArrayList<>(size());
 
-        final int expectedModCount = modCount; // see addColumn(int, String, String, Function)
-
         for (int rowIndex = 0; rowIndex < size; rowIndex++) {
             newColumn.add(mapperToUse.apply(column1.get(rowIndex), column2.get(rowIndex)));
-            checkModification(expectedModCount);
+            checkFrozen();
         }
 
         _columnNameList.add(newColumnPosition, newColumnName);
@@ -2187,12 +2318,11 @@ public final class RowDataset implements Dataset, Cloneable {
      * {@inheritDoc}
      * @throws IllegalStateException if this dataset is frozen
      * @throws IllegalArgumentException {@inheritDoc}
-     * @throws ConcurrentModificationException {@inheritDoc}
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public void addColumn(final String newColumnName, final Tuple3<String, String, String> fromColumnNames, final TriFunction<?, ?, ?, ?> function)
-            throws IllegalStateException, IllegalArgumentException, ConcurrentModificationException, RuntimeException {
+            throws IllegalStateException, IllegalArgumentException, RuntimeException {
         addColumn(_columnList.size(), newColumnName, fromColumnNames, function);
     }
 
@@ -2201,13 +2331,11 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws IllegalStateException if this dataset is frozen
      * @throws IndexOutOfBoundsException {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
-     * @throws ConcurrentModificationException {@inheritDoc}
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public void addColumn(final int newColumnPosition, final String newColumnName, final Tuple3<String, String, String> fromColumnNames,
-            final TriFunction<?, ?, ?, ?> function)
-            throws IllegalStateException, IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, RuntimeException {
+            final TriFunction<?, ?, ?, ?> function) throws IllegalStateException, IndexOutOfBoundsException, IllegalArgumentException, RuntimeException {
         checkFrozen();
 
         final int columnCount = columnCount();
@@ -2231,11 +2359,9 @@ public final class RowDataset implements Dataset, Cloneable {
         final TriFunction<Object, Object, Object, Object> mapperToUse = (TriFunction<Object, Object, Object, Object>) function;
         final List<Object> newColumn = new ArrayList<>(size());
 
-        final int expectedModCount = modCount; // see addColumn(int, String, String, Function)
-
         for (int rowIndex = 0; rowIndex < size; rowIndex++) {
             newColumn.add(mapperToUse.apply(column1.get(rowIndex), column2.get(rowIndex), column3.get(rowIndex)));
-            checkModification(expectedModCount);
+            checkFrozen();
         }
 
         _columnNameList.add(newColumnPosition, newColumnName);
@@ -2293,9 +2419,10 @@ public final class RowDataset implements Dataset, Cloneable {
 
         // On a zero-column Dataset the incoming columns establish the row count - see
         // addColumn(int, String, Collection). They must still all agree with each other.
+        final boolean hadNoColumns = columnCount() == 0;
         int size = size();
 
-        if (columnCount() == 0) {
+        if (hadNoColumns) {
             for (final Collection<?> column : newColumns) {
                 if (N.notEmpty(column)) {
                     size = column.size();
@@ -2326,7 +2453,12 @@ public final class RowDataset implements Dataset, Cloneable {
         _columnIndexMap = null;
         _columnIndexes = null;
 
-        modCount++;
+        // Row count changed from 0: bump rowVersion as well (see addColumn(int, String, Collection)).
+        if (hadNoColumns && size > 0) {
+            rowsChanged();
+        } else {
+            modCount++;
+        }
     }
 
     /**
@@ -2408,7 +2540,7 @@ public final class RowDataset implements Dataset, Cloneable {
 
         N.checkArgNotNull(filter, cs.filter);
 
-        final List<String> columnNames = filterColumnNames(_columnNameList, filter);
+        final List<String> columnNames = filterColumnNames(filter);
 
         if (N.notEmpty(columnNames)) {
             removeColumns(columnNames);
@@ -2448,20 +2580,45 @@ public final class RowDataset implements Dataset, Cloneable {
             return;
         }
 
-        checkColumnNames(columnTargetTypes.keySet());
+        final List<String> entryNames = new ArrayList<>(columnTargetTypes.size());
+        final List<Class<?>> entryTargetTypes = new ArrayList<>(columnTargetTypes.size());
+
+        // Snapshot (key, value) pairs in one pass over entrySet() rather than pairing keySet() positionally
+        // with entrySet(): unordered/custom maps may iterate the two views differently.
+        for (final Map.Entry<String, Class<?>> entry : columnTargetTypes.entrySet()) {
+            entryNames.add(entry.getKey());
+            entryTargetTypes.add(entry.getValue());
+        }
+
+        if (entryNames.isEmpty()) {
+            return;
+        }
+
+        checkFrozen();
+
+        final int[] columnIndexes = checkColumnNames(entryNames);
 
         // Convert every selected column before writing any of them back. Converting them one at a time left
         // the Dataset partly converted - the first two columns in the target type, the rest still in the
         // source type - when N.convert threw on the third, with no way for the caller to tell how far it got.
         final int size = size();
-        final int selectedColumnCount = columnTargetTypes.size();
+        final int selectedColumnCount = columnIndexes.length;
         final List<List<Object>> columnsToUpdate = new ArrayList<>(selectedColumnCount);
         final List<Object[]> convertedColumns = new ArrayList<>(selectedColumnCount);
 
-        for (final Map.Entry<String, Class<?>> entry : columnTargetTypes.entrySet()) {
-            final List<Object> column = _columnList.get(checkColumnName(entry.getKey()));
+        for (int i = 0; i < selectedColumnCount; i++) {
+            final List<Object> column = _columnList.get(columnIndexes[i]);
+            final Class<?> targetType = entryTargetTypes.get(i);
+            final Object[] converted = new Object[size];
+
+            for (int rowIndex = 0; rowIndex < size; rowIndex++) {
+                converted[rowIndex] = N.convert(column.get(rowIndex), targetType);
+                // Guard against re-entrant freeze() per cell.
+                checkFrozen();
+            }
+
             columnsToUpdate.add(column);
-            convertedColumns.add(convertColumnValues(column, size, entry.getValue()));
+            convertedColumns.add(converted);
         }
 
         for (int i = 0; i < selectedColumnCount; i++) {
@@ -2474,8 +2631,6 @@ public final class RowDataset implements Dataset, Cloneable {
      * {@inheritDoc}
      * @throws IllegalStateException if this dataset is frozen
      * @throws IllegalArgumentException {@inheritDoc}
-     * @throws ConcurrentModificationException if {@code function} structurally modifies this dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column); cells updated before the modification keep their new values
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
@@ -2486,26 +2641,21 @@ public final class RowDataset implements Dataset, Cloneable {
         N.checkArgNotNull(function, cs.function);
 
         final Function<Object, Object> funcToUse = (Function<Object, Object>) function;
-        // Fail fast, like List.replaceAll (see "In-place updates" in Dataset), if func structurally modifies this
-        // Dataset: a row added or removed by the callback otherwise shifted the column under the loop, so the result
-        // was written into a different row and the remaining rows were never updated.
-        final int expectedModCount = modCount;
 
         for (int i = 0, len = size(); i < len; i++) {
             final Object newValue = funcToUse.apply(column.get(i));
-            checkModification(expectedModCount);
+            // A callback may freeze this dataset without changing modCount; refuse to write after freeze().
+            checkFrozen();
             column.set(i, newValue);
         }
         // No modCount bump: this rewrites cell values in place without changing the row count, the column
-        // set or any ordering, so live iterators and streams remain valid. See set(int, int, Object).
+        // set or any ordering. See set(int, int, Object).
     }
 
     /**
      * {@inheritDoc}
      * @throws IllegalStateException if this dataset is frozen
      * @throws IllegalArgumentException {@inheritDoc}
-     * @throws ConcurrentModificationException if {@code function} structurally modifies this dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column); cells updated before the modification keep their new values
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
@@ -2514,30 +2664,28 @@ public final class RowDataset implements Dataset, Cloneable {
         checkFrozen();
 
         N.checkArgNotNull(columnNames, cs.columnNames);
-        if (!columnNames.isEmpty()) {
-            checkColumnNames(columnNames);
-        }
+        final int[] columnIndexes = columnNames.isEmpty() ? N.EMPTY_INT_ARRAY : checkColumnNames(columnNames);
         N.checkArgNotNull(function, cs.function);
 
-        if (columnNames.isEmpty()) {
+        if (columnIndexes.length == 0) {
             return;
         }
 
         final IntBiObjFunction<String, Object, Object> funcToUse = (IntBiObjFunction<String, Object, Object>) function;
         final int size = size();
-        final int expectedModCount = modCount; // see updateColumn(String, Function)
 
-        for (final String columnName : columnNames) {
-            final List<Object> column = _columnList.get(checkColumnName(columnName));
+        for (final int colIdx : columnIndexes) {
+            final String columnName = _columnNameList.get(colIdx);
+            final List<Object> column = _columnList.get(colIdx);
 
             for (int i = 0; i < size; i++) {
                 final Object newValue = funcToUse.apply(i, columnName, column.get(i));
-                checkModification(expectedModCount);
+                checkFrozen();
                 column.set(i, newValue);
             }
         }
         // No modCount bump: this rewrites cell values in place without changing the row count, the column
-        // set or any ordering, so live iterators and streams remain valid. See set(int, int, Object).
+        // set or any ordering. See set(int, int, Object).
     }
 
     private void convertColumnType(final int columnIndex, final Class<?> targetType) {
@@ -2547,9 +2695,12 @@ public final class RowDataset implements Dataset, Cloneable {
         // successfully. Converting in place left the column holding a mix of source-type and target-type
         // values when N.convert threw part way through - e.g. ["1", "x", "3"] -> Integer became
         // [1, "x", "3"], a state no caller can recover from or even detect.
+        // Deliberately no frozen/modification re-check between converting and writing back for convertColumn: a
+        // converter or a value's toString() must not freeze or structurally modify this dataset. That is documented
+        // as unsupported, not detected (convertColumns, by contrast, re-checks frozen state after converting each cell).
         writeBackColumnValues(column, convertColumnValues(column, size(), targetType));
         // No modCount bump: this rewrites cell values in place without changing the row count, the column
-        // set or any ordering, so live iterators and streams remain valid. See set(int, int, Object).
+        // set or any ordering. See set(int, int, Object).
     }
 
     /**
@@ -2606,58 +2757,56 @@ public final class RowDataset implements Dataset, Cloneable {
             throw new IllegalArgumentException("Column names to be combined cannot be null or empty");
         }
 
-        // Snapshot: columnNames may be the live column-name view, which addColumn mutates;
-        // re-reading it in removeColumns would then also remove the just-added combined column.
-        final List<String> columnNamesToCombine = new ArrayList<>(columnNames);
-
-        final int positionToAdd = checkColumnNamesForCombination(columnNamesToCombine, newColumnName);
+        final int positionToAdd = checkColumnNamesForCombination(columnNames, newColumnName);
         N.checkArgNotNull(newColumnType, cs.newColumnType);
 
-        final List<Object> newColumn = toList(0, size(), columnNamesToCombine, newColumnType);
+        // Deliberately no frozen/modification re-check after this call: code that runs while the rows are built
+        // (a newColumnType constructor, a collection's add, a bean setter) must not freeze or structurally modify
+        // this dataset. That is documented as unsupported, not detected.
+        final List<Object> newColumn = toList(0, size(), columnNames, newColumnType);
 
-        addColumn(positionToAdd, newColumnName, newColumn);
+        if (N.notEmpty(_columnNameList) || N.notEmpty(newColumn)) {
+            _columnNameList.add(positionToAdd, newColumnName);
+            _columnList.add(positionToAdd, newColumn);
+            updateColumnIndex(positionToAdd, newColumnName);
+            modCount++;
+        }
 
-        removeColumns(columnNamesToCombine);
+        removeColumns(columnNames);
     }
 
     /**
      * {@inheritDoc}
      * @throws IllegalStateException if this dataset is frozen
      * @throws IllegalArgumentException {@inheritDoc}
-     * @throws ConcurrentModificationException {@inheritDoc}
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public void combineColumns(final Collection<String> columnNames, final String newColumnName, final Function<? super DisposableObjArray, ?> combineFunction)
-            throws IllegalStateException, IllegalArgumentException, ConcurrentModificationException, RuntimeException {
+            throws IllegalStateException, IllegalArgumentException, RuntimeException {
         checkFrozen();
 
         if (N.isEmpty(columnNames)) {
             throw new IllegalArgumentException("Column names to be combined cannot be null or empty");
         }
 
-        // Snapshot: columnNames may be the live column-name view, which addColumn mutates;
-        // re-reading it in removeColumns would then also remove the just-added combined column.
-        final List<String> columnNamesToCombine = new ArrayList<>(columnNames);
-
-        final int positionToAdd = checkColumnNamesForCombination(columnNamesToCombine, newColumnName);
+        final int positionToAdd = checkColumnNamesForCombination(columnNames, newColumnName);
 
         N.checkArgNotNull(combineFunction, cs.combineFunction);
-        addColumn(positionToAdd, newColumnName, columnNamesToCombine, combineFunction);
+        addColumn(positionToAdd, newColumnName, columnNames, combineFunction);
 
-        removeColumns(columnNamesToCombine);
+        removeColumns(columnNames);
     }
 
     /**
      * {@inheritDoc}
      * @throws IllegalStateException if this dataset is frozen
      * @throws IllegalArgumentException {@inheritDoc}
-     * @throws ConcurrentModificationException {@inheritDoc}
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public void combineColumns(final Tuple2<String, String> columnNames, final String newColumnName, final BiFunction<?, ?, ?> combineFunction)
-            throws IllegalStateException, IllegalArgumentException, ConcurrentModificationException, RuntimeException {
+            throws IllegalStateException, IllegalArgumentException, RuntimeException {
         checkFrozen();
 
         N.checkArgNotNull(columnNames, cs.columnNames);
@@ -2675,12 +2824,11 @@ public final class RowDataset implements Dataset, Cloneable {
      * {@inheritDoc}
      * @throws IllegalStateException if this dataset is frozen
      * @throws IllegalArgumentException {@inheritDoc}
-     * @throws ConcurrentModificationException {@inheritDoc}
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public void combineColumns(final Tuple3<String, String, String> columnNames, final String newColumnName, final TriFunction<?, ?, ?, ?> combineFunction)
-            throws IllegalStateException, IllegalArgumentException, ConcurrentModificationException, RuntimeException {
+            throws IllegalStateException, IllegalArgumentException, RuntimeException {
         checkFrozen();
 
         N.checkArgNotNull(columnNames, cs.columnNames);
@@ -2720,39 +2868,36 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws IllegalStateException if this dataset is frozen
      * @throws IllegalArgumentException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
-     * @throws ConcurrentModificationException {@inheritDoc}
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public void divideColumn(final String columnName, final Collection<String> newColumnNames, final Function<?, ? extends List<?>> divideFunction)
-            throws IllegalStateException, IllegalArgumentException, NullPointerException, ConcurrentModificationException, RuntimeException {
+            throws IllegalStateException, IllegalArgumentException, NullPointerException, RuntimeException {
         checkFrozen();
 
         final int columnIndex = checkColumnName(columnName);
 
-        // Own the schema before callbacks or publication: reading caller names can fail or change them.
-        final List<String> replacementNames = newColumnNames == null ? N.emptyList() : new ArrayList<>(newColumnNames);
-
-        if (N.isEmpty(replacementNames)) {
+        // Owner decision 2026-11-28 (do not change): newColumnNames is not copied; a callback that modifies it is unsupported
+        // caller misuse (inputs are not defensively snapshotted; see the Dataset class Javadoc). A copy was added and rolled back.
+        if (N.isEmpty(newColumnNames)) {
             throw new IllegalArgumentException("New column names cannot be null or empty");
         }
 
-        if (N.anyEmpty(replacementNames)) {
-            throw new IllegalArgumentException("New column names cannot contain null or empty names: " + replacementNames);
+        if (N.anyEmpty(newColumnNames)) {
+            throw new IllegalArgumentException("New column names cannot contain null or empty names: " + newColumnNames);
         }
 
-        if (!N.disjoint(_columnNameList, replacementNames)) {
-            throw new IllegalArgumentException(
-                    "Column names: " + N.intersection(_columnNameList, replacementNames) + " are already included in this data set.");
+        if (!N.disjoint(_columnNameList, newColumnNames)) {
+            throw new IllegalArgumentException("Column names: " + N.intersection(_columnNameList, newColumnNames) + " are already included in this data set.");
         }
 
-        if (N.containsDuplicates(replacementNames)) {
-            throw new IllegalArgumentException("Duplicated new column names found in: " + replacementNames);
+        if (N.containsDuplicates(newColumnNames)) {
+            throw new IllegalArgumentException("Duplicated new column names found in: " + newColumnNames);
         }
 
         N.checkArgNotNull(divideFunction, cs.divideFunction);
         final Function<Object, List<Object>> divideFuncToUse = (Function<Object, List<Object>>) divideFunction;
-        final int newColumnsLen = replacementNames.size();
+        final int newColumnsLen = newColumnNames.size();
         final List<List<Object>> newColumns = new ArrayList<>(newColumnsLen);
 
         for (int i = 0; i < newColumnsLen; i++) {
@@ -2761,14 +2906,10 @@ public final class RowDataset implements Dataset, Cloneable {
 
         final List<Object> column = _columnList.get(columnIndex);
 
-        // Fail fast if the callback structurally modifies this Dataset (see addColumn(int, String, String, Function)):
-        // the column position and row count captured above would otherwise replace the wrong column or shift rows.
-        final int expectedModCount = modCount;
-
         for (int rowIndex = 0, columnSize = column.size(); rowIndex < columnSize; rowIndex++) {
             final Object val = column.get(rowIndex);
             final List<Object> newVals = divideFuncToUse.apply(val);
-            checkModification(expectedModCount);
+            checkFrozen();
 
             N.requireNonNull(newVals, "divideFunction returned null");
 
@@ -2781,8 +2922,8 @@ public final class RowDataset implements Dataset, Cloneable {
             }
         }
 
+        _columnNameList.addAll(columnIndex + 1, newColumnNames);
         _columnNameList.remove(columnIndex);
-        _columnNameList.addAll(columnIndex, replacementNames);
 
         _columnList.remove(columnIndex);
         _columnList.addAll(columnIndex, newColumns);
@@ -2797,39 +2938,36 @@ public final class RowDataset implements Dataset, Cloneable {
      * {@inheritDoc}
      * @throws IllegalStateException if this dataset is frozen
      * @throws IllegalArgumentException {@inheritDoc}
-     * @throws ConcurrentModificationException {@inheritDoc}
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public void divideColumn(final String columnName, final Collection<String> newColumnNames, final BiConsumer<?, Object[]> output)
-            throws IllegalStateException, IllegalArgumentException, ConcurrentModificationException, RuntimeException {
+            throws IllegalStateException, IllegalArgumentException, RuntimeException {
         checkFrozen();
 
         final int columnIndex = checkColumnName(columnName);
 
-        // Own the schema before callbacks or publication: reading caller names can fail or change them.
-        final List<String> replacementNames = newColumnNames == null ? N.emptyList() : new ArrayList<>(newColumnNames);
-
-        if (N.isEmpty(replacementNames)) {
+        // Owner decision 2026-11-28 (do not change): newColumnNames is not copied; a callback that modifies it is unsupported
+        // caller misuse (inputs are not defensively snapshotted; see the Dataset class Javadoc). A copy was added and rolled back.
+        if (N.isEmpty(newColumnNames)) {
             throw new IllegalArgumentException("New column names cannot be null or empty");
         }
 
-        if (N.anyEmpty(replacementNames)) {
-            throw new IllegalArgumentException("New column names cannot contain null or empty names: " + replacementNames);
+        if (N.anyEmpty(newColumnNames)) {
+            throw new IllegalArgumentException("New column names cannot contain null or empty names: " + newColumnNames);
         }
 
-        if (!N.disjoint(_columnNameList, replacementNames)) {
-            throw new IllegalArgumentException(
-                    "Column names: " + N.intersection(_columnNameList, replacementNames) + " are already included in this data set.");
+        if (!N.disjoint(_columnNameList, newColumnNames)) {
+            throw new IllegalArgumentException("Column names: " + N.intersection(_columnNameList, newColumnNames) + " are already included in this data set.");
         }
 
-        if (N.containsDuplicates(replacementNames)) {
-            throw new IllegalArgumentException("Duplicated new column names found in: " + replacementNames);
+        if (N.containsDuplicates(newColumnNames)) {
+            throw new IllegalArgumentException("Duplicated new column names found in: " + newColumnNames);
         }
 
         N.checkArgNotNull(output, cs.output);
         final BiConsumer<Object, Object[]> outputToUse = (BiConsumer<Object, Object[]>) output;
-        final int newColumnsLen = replacementNames.size();
+        final int newColumnsLen = newColumnNames.size();
         final List<List<Object>> newColumns = new ArrayList<>(newColumnsLen);
 
         for (int i = 0; i < newColumnsLen; i++) {
@@ -2839,8 +2977,6 @@ public final class RowDataset implements Dataset, Cloneable {
         final List<Object> column = _columnList.get(columnIndex);
         final Object[] tmp = new Object[newColumnsLen];
 
-        final int expectedModCount = modCount; // see divideColumn(String, Collection, Function)
-
         for (int rowIndex = 0, columnSize = column.size(); rowIndex < columnSize; rowIndex++) {
             final Object val = column.get(rowIndex);
             // Clear the reusable output buffer each row so slots left unwritten by the consumer
@@ -2848,15 +2984,15 @@ public final class RowDataset implements Dataset, Cloneable {
             N.fill(tmp, null);
 
             outputToUse.accept(val, tmp);
-            checkModification(expectedModCount);
+            checkFrozen();
 
             for (int i = 0; i < newColumnsLen; i++) {
                 newColumns.get(i).add(tmp[i]);
             }
         }
 
+        _columnNameList.addAll(columnIndex + 1, newColumnNames);
         _columnNameList.remove(columnIndex);
-        _columnNameList.addAll(columnIndex, replacementNames);
 
         _columnList.remove(columnIndex);
         _columnList.addAll(columnIndex, newColumns);
@@ -2871,12 +3007,11 @@ public final class RowDataset implements Dataset, Cloneable {
      * {@inheritDoc}
      * @throws IllegalStateException if this dataset is frozen
      * @throws IllegalArgumentException {@inheritDoc}
-     * @throws ConcurrentModificationException {@inheritDoc}
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public void divideColumn(final String columnName, final Tuple2<String, String> newColumnNames, final BiConsumer<?, Pair<Object, Object>> output)
-            throws IllegalStateException, IllegalArgumentException, ConcurrentModificationException, RuntimeException {
+            throws IllegalStateException, IllegalArgumentException, RuntimeException {
         checkFrozen();
 
         final int columnIndex = checkColumnName(columnName);
@@ -2897,8 +3032,6 @@ public final class RowDataset implements Dataset, Cloneable {
         final List<Object> column = _columnList.get(columnIndex);
         final Pair<Object, Object> tmp = new Pair<>();
 
-        final int expectedModCount = modCount; // see divideColumn(String, Collection, Function)
-
         for (int rowIndex = 0, columnSize = column.size(); rowIndex < columnSize; rowIndex++) {
             final Object val = column.get(rowIndex);
             // Clear the reusable pair each row, exactly as the Object[] overload clears its buffer: a slot the
@@ -2906,7 +3039,7 @@ public final class RowDataset implements Dataset, Cloneable {
             tmp.set(null, null);
 
             outputToUse.accept(val, tmp);
-            checkModification(expectedModCount);
+            checkFrozen();
 
             newColumn1.add(tmp.left());
             newColumn2.add(tmp.right());
@@ -2928,13 +3061,11 @@ public final class RowDataset implements Dataset, Cloneable {
      * {@inheritDoc}
      * @throws IllegalStateException if this dataset is frozen
      * @throws IllegalArgumentException {@inheritDoc}
-     * @throws ConcurrentModificationException {@inheritDoc}
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public void divideColumn(final String columnName, final Tuple3<String, String, String> newColumnNames,
-            final BiConsumer<?, Triple<Object, Object, Object>> output)
-            throws IllegalStateException, IllegalArgumentException, ConcurrentModificationException, RuntimeException {
+            final BiConsumer<?, Triple<Object, Object, Object>> output) throws IllegalStateException, IllegalArgumentException, RuntimeException {
         checkFrozen();
 
         final int columnIndex = checkColumnName(columnName);
@@ -2958,15 +3089,13 @@ public final class RowDataset implements Dataset, Cloneable {
         final List<Object> column = _columnList.get(columnIndex);
         final Triple<Object, Object, Object> tmp = new Triple<>();
 
-        final int expectedModCount = modCount; // see divideColumn(String, Collection, Function)
-
         for (int rowIndex = 0, columnSize = column.size(); rowIndex < columnSize; rowIndex++) {
             final Object val = column.get(rowIndex);
             // Clear the reusable triple each row - see divideColumn(String, Tuple2, BiConsumer).
             tmp.set(null, null, null);
 
             outputToUse.accept(val, tmp);
-            checkModification(expectedModCount);
+            checkFrozen();
 
             newColumn1.add(tmp.left());
             newColumn2.add(tmp.middle());
@@ -2987,25 +3116,55 @@ public final class RowDataset implements Dataset, Cloneable {
 
     @Override
     public Stream<ImmutableList<Object>> columns() {
-        // Check modCount per element like every other lazy source. Without it a column removed after this call
-        // surfaced as a bare IndexOutOfBoundsException from getColumn(int) instead of the documented
-        // ConcurrentModificationException.
-        final int expectedModCount = modCount;
+        final int columnCount = columnCount();
 
-        //noinspection resource
-        return IntStream.range(0, columnCount()).mapToObj(columnIndex -> {
-            checkModification(expectedModCount);
+        return Stream.of(new ObjIteratorEx<>() {
+            private int columnIndex = 0;
 
-            return getColumn(columnIndex);
+            @Override
+            public boolean hasNext() {
+                checkSliceValidity();
+                return columnIndex < columnCount;
+            }
+
+            @Override
+            public ImmutableList<Object> next() {
+                if (!hasNext()) {
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                return getColumn(columnIndex++);
+            }
+
+            @Override
+            public void advance(final long n) {
+                if (n <= 0) {
+                    return;
+                }
+                checkSliceValidity();
+                columnIndex = n >= columnCount - columnIndex ? columnCount : columnIndex + (int) n;
+            }
+
+            @Override
+            public long count() {
+                checkSliceValidity();
+                final int remaining = columnCount - columnIndex;
+                columnIndex = columnCount;
+                return remaining;
+            }
         });
     }
 
+    @SuppressWarnings("rawtypes")
     @Override
     public Map<String, ImmutableList<Object>> columnMap() {
-        final Map<String, ImmutableList<Object>> result = N.newLinkedHashMap(_columnNameList.size());
+        checkSliceValidity();
 
-        for (final String columnName : _columnNameList) {
-            result.put(columnName, getColumn(columnName));
+        final int columnCount = _columnNameList.size();
+        final Map<String, ImmutableList<Object>> result = N.newLinkedHashMap(columnCount);
+
+        for (int i = 0; i < columnCount; i++) {
+            result.put(_columnNameList.get(i), ImmutableList.wrap((List) _columnList.get(i)));
         }
 
         return result;
@@ -3015,11 +3174,10 @@ public final class RowDataset implements Dataset, Cloneable {
      * {@inheritDoc}
      * @throws IllegalStateException if this dataset is frozen
      * @throws IllegalArgumentException {@inheritDoc}
-     * @throws ConcurrentModificationException {@inheritDoc}
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
-    public void addRow(final Object row) throws IllegalStateException, IllegalArgumentException, ConcurrentModificationException, RuntimeException {
+    public void addRow(final Object row) throws IllegalStateException, IllegalArgumentException, RuntimeException {
         addRow(size(), row);
     }
 
@@ -3028,19 +3186,21 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws IllegalStateException if this dataset is frozen
      * @throws IllegalArgumentException {@inheritDoc}
      * @throws IndexOutOfBoundsException {@inheritDoc}
-     * @throws ConcurrentModificationException {@inheritDoc}
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public void addRow(final int newRowPosition, final Object row)
-            throws IllegalStateException, IllegalArgumentException, IndexOutOfBoundsException, ConcurrentModificationException, RuntimeException {
+            throws IllegalStateException, IllegalArgumentException, IndexOutOfBoundsException, RuntimeException {
         checkFrozen();
         N.checkArgument(columnCount() > 0, "Cannot add a row to a Dataset without columns");
 
         final int size = size();
         N.checkPositionIndex(newRowPosition, size);
 
-        final Object[] values = normalizeRow(row, null, null, null);
+        final Object[] values = normalizeRow(row, null, null);
+        // Reading the input row (a bean getter) runs user code that may freeze this Dataset. Reading it must not
+        // structurally modify this Dataset; that is not checked (see the class Javadoc).
+        checkFrozen();
 
         if (newRowPosition == size) {
             for (int columnIndex = 0, len = values.length; columnIndex < len; columnIndex++) {
@@ -3059,11 +3219,10 @@ public final class RowDataset implements Dataset, Cloneable {
      * {@inheritDoc}
      * @throws IllegalStateException if this dataset is frozen
      * @throws IllegalArgumentException {@inheritDoc}
-     * @throws ConcurrentModificationException {@inheritDoc}
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
-    public void addRows(final Collection<?> rows) throws IllegalStateException, IllegalArgumentException, ConcurrentModificationException, RuntimeException {
+    public void addRows(final Collection<?> rows) throws IllegalStateException, IllegalArgumentException, RuntimeException {
         addRows(size(), rows);
     }
 
@@ -3072,12 +3231,11 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws IllegalStateException if this dataset is frozen
      * @throws IndexOutOfBoundsException {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
-     * @throws ConcurrentModificationException {@inheritDoc}
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public void addRows(final int newRowPosition, final Collection<?> rows)
-            throws IllegalStateException, IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, RuntimeException {
+            throws IllegalStateException, IndexOutOfBoundsException, IllegalArgumentException, RuntimeException {
         checkFrozen();
 
         final int size = size();
@@ -3087,12 +3245,7 @@ public final class RowDataset implements Dataset, Cloneable {
             return;
         }
 
-        // The columns every row of the batch is read against: the values of the rows read so far stay aligned to these
-        // positions, so each row (and the commit below) is checked against this layout, not just against its count. It is
-        // taken before rows.size(), whose code may change the columns too (a change made by isEmpty() above only means the
-        // batch is read against the new layout), and the column count is derived from it, so the two cannot disagree.
-        final Object[] columnLayout = _columnList.toArray();
-        final int columnCount = columnLayout.length;
+        final int columnCount = columnCount();
         final int rowCountToAdd = rows.size();
         final List<List<Object>> columnsToAdd = new ArrayList<>(columnCount);
 
@@ -3109,19 +3262,15 @@ public final class RowDataset implements Dataset, Cloneable {
         final BeanRowAccessors beanRowAccessors = new BeanRowAccessors();
 
         for (final Object row : rows) {
-            // rows.size() and the rows collection's own iterator may have run code too; the buffer must still fit the columns.
-            checkColumnLayoutUnchanged(columnLayout);
-
-            final Object[] values = normalizeRow(row, buffer, beanRowAccessors, columnLayout);
+            final Object[] values = normalizeRow(row, buffer, beanRowAccessors);
 
             for (int columnIndex = 0; columnIndex < columnCount; columnIndex++) {
                 columnsToAdd.get(columnIndex).add(values[columnIndex]);
             }
         }
 
-        // The iterator's final hasNext() runs after the last row's checks: without this, a column it added, removed or
-        // moved left the rows committed under shifted columns, or the columns at different lengths.
-        checkColumnLayoutUnchanged(columnLayout);
+        // Reading the input rows may have frozen this Dataset (see addRow(int, Object)).
+        checkFrozen();
 
         for (int columnIndex = 0; columnIndex < columnCount; columnIndex++) {
             _columnList.get(columnIndex).addAll(newRowPosition, columnsToAdd.get(columnIndex));
@@ -3146,21 +3295,16 @@ public final class RowDataset implements Dataset, Cloneable {
      *            and is returned, overwriting every element, or {@code null} to use a new array. An object-array row is
      *            returned itself, uncopied, and leaves the buffer untouched.
      * @param beanRowAccessors the property accessors resolved for earlier bean rows of the same batch, or {@code null}
-     * @param columnLayout the batch's column layout (see {@link #checkColumnLayoutUnchanged(Object[])}), or {@code null} to
-     *            take it from the current columns
      * @return the row's values, in column order
      * @throws IllegalArgumentException if this dataset has no columns, {@code row} is null or has an unsupported type, its array or collection size differs from the column count, or a required column is absent from its map or bean
-     * @throws ConcurrentModificationException if reading the row (for example a bean getter) added, removed, moved or replaced a column of this dataset
      */
-    private Object[] normalizeRow(final Object row, final Object[] buffer, final BeanRowAccessors beanRowAccessors, final Object[] columnLayout)
-            throws IllegalArgumentException, ConcurrentModificationException {
+    private Object[] normalizeRow(final Object row, final Object[] buffer, final BeanRowAccessors beanRowAccessors) throws IllegalArgumentException {
         N.checkArgument(columnCount() > 0, "Cannot add a row to a Dataset without columns");
         N.checkArgNotNull(row, ROW);
 
         final Class<?> rowClass = row.getClass();
         final Type<?> rowType = Type.of(rowClass);
         final int columnCount = columnCount();
-        final int startModCount = modCount;
 
         if (rowType.isObjectArray()) {
             final Object[] array = (Object[]) row;
@@ -3176,8 +3320,6 @@ public final class RowDataset implements Dataset, Cloneable {
             return array;
         }
 
-        // Taken before any code of the row runs (an array row above runs none, so it needs no snapshot).
-        final Object[] layout = columnLayout == null ? _columnList.toArray() : columnLayout;
         final Object[] values = buffer == null ? new Object[columnCount] : buffer;
 
         if (rowType.isCollection()) {
@@ -3197,12 +3339,6 @@ public final class RowDataset implements Dataset, Cloneable {
             final Map<?, ?> map = (Map<?, ?>) row;
 
             for (int columnIndex = 0; columnIndex < columnCount; columnIndex++) {
-                // The map's own get/containsKey may have added, removed or moved a column: fail before the column name list
-                // is read at a shifted (or no longer existing) position, as the bean branch does.
-                if (modCount != startModCount) {
-                    checkColumnLayoutUnchanged(layout);
-                }
-
                 final String columnName = _columnNameList.get(columnIndex);
                 values[columnIndex] = map.get(columnName);
 
@@ -3235,20 +3371,6 @@ public final class RowDataset implements Dataset, Cloneable {
             }
 
             for (int columnIndex = 0; columnIndex < columnCount; columnIndex++) {
-                // The cached accessors always belong to startModCount here (they are rebuilt above otherwise).
-                if (modCount != startModCount) {
-                    // A getter of this row changed the dataset. An added, removed or moved column fails at once: the values
-                    // read so far no longer line up with the columns. Otherwise (e.g. a renamed column) the cached accessors
-                    // no longer match the columns: drop the cache for the batch and resolve the rest of this row by the
-                    // current column names.
-                    checkColumnLayoutUnchanged(layout);
-
-                    if (accessors != null) {
-                        beanRowAccessors.beanClass = null;
-                        accessors = null;
-                    }
-                }
-
                 final Object accessor = accessors == null ? null : accessors[columnIndex];
 
                 if (accessor instanceof PropInfo propInfo) {
@@ -3292,42 +3414,7 @@ public final class RowDataset implements Dataset, Cloneable {
                     "Unsupported row type: " + ClassUtil.getCanonicalClassName(rowClass) + ". Only Array, List/Set, Map and bean class are supported");
         }
 
-        // A column added, removed or moved while the last value was read (or by a collection or map row's own code) is
-        // caught here, before the caller adds anything.
-        if (modCount != startModCount) {
-            checkColumnLayoutUnchanged(layout);
-        }
-
         return values;
-    }
-
-    /**
-     * addRow/addRows read every value of the new rows before changing any column. Code that runs meanwhile - a bean
-     * getter, or a row collection's or map's own methods - and adds, removes, moves or replaces a column of this dataset
-     * would leave those values misaligned with the columns (or overflow the batch's scratch row), so it fails before
-     * anything is added.
-     *
-     * <p>The columns are compared by their storage lists, not just counted: removing a column and adding one back keeps
-     * the count but shifts the positions, which committed values under the wrong columns. A renamed column keeps its
-     * storage list and passes; the readers then use its current name.</p>
-     *
-     * @param columnLayout the column storage lists ({@code _columnList.toArray()}) taken before the rows were read
-     * @throws ConcurrentModificationException if a column was added, removed, moved or replaced since {@code columnLayout} was taken
-     */
-    private void checkColumnLayoutUnchanged(final Object[] columnLayout) throws ConcurrentModificationException {
-        final int columnCount = _columnList.size();
-
-        if (columnCount != columnLayout.length) {
-            throw new ConcurrentModificationException("The number of columns changed from " + columnLayout.length + " to " + columnCount
-                    + " while the rows to add were being read (for example by a bean getter); no row was added");
-        }
-
-        for (int columnIndex = 0; columnIndex < columnCount; columnIndex++) {
-            if (_columnList.get(columnIndex) != columnLayout[columnIndex]) {
-                throw new ConcurrentModificationException("The columns were removed and re-added, moved or replaced while the rows to add were being read"
-                        + " (for example by a bean getter); no row was added");
-            }
-        }
     }
 
     /**
@@ -3392,8 +3479,8 @@ public final class RowDataset implements Dataset, Cloneable {
             checkRowIndex(rowIndex);
         }
 
-        // Removing nothing is not a structural modification, so it must not bump modCount: doing so
-        // invalidated every outstanding stream/split/paginate for an operation that changed no row.
+        // Removing nothing is not a structural modification, so it must not bump modCount/rowVersion: doing so
+        // invalidated every outstanding slice for an operation that changed no row.
         if (N.isEmpty(rowIndexesToRemove)) {
             return;
         }
@@ -3486,12 +3573,11 @@ public final class RowDataset implements Dataset, Cloneable {
      * {@inheritDoc}
      * @throws IllegalStateException if this dataset is frozen
      * @throws IllegalArgumentException {@inheritDoc}
-     * @throws ConcurrentModificationException {@inheritDoc}
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public void removeDuplicateRowsBy(final String keyColumnName, final Function<?, ?> keyExtractor)
-            throws IllegalStateException, IllegalArgumentException, ConcurrentModificationException, RuntimeException {
+            throws IllegalStateException, IllegalArgumentException, RuntimeException {
         checkFrozen();
         final int columnIndex = checkColumnName(keyColumnName);
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
@@ -3520,26 +3606,27 @@ public final class RowDataset implements Dataset, Cloneable {
         final Function<Object, ?> keyExtractorToUse = (Function<Object, ?>) keyExtractor;
         final Set<Object> rowSet = N.newHashSet();
         final List<Object> keyColumn = _columnList.get(columnIndex);
-        // Fail fast if keyExtractor structurally modifies this Dataset (see addColumn(int, String, String, Function)):
-        // the column count and row count captured above would otherwise rebuild the columns inconsistently.
-        final int expectedModCount = modCount;
         Object key = null;
         Object value = null;
+        boolean isNewKey = false;
 
         for (int rowIndex = 0; rowIndex < size; rowIndex++) {
             value = keyColumn.get(rowIndex);
             key = hashKey(isIdentityKeyExtractor ? value : keyExtractorToUse.apply(value));
-            checkModification(expectedModCount);
+            // The key's own hashCode()/equals() are user code too and run inside rowSet.add(key), so the frozen check
+            // follows it: every row's keyExtractor call and key callbacks are covered, the last row's included.
+            isNewKey = rowSet.add(key);
+            checkFrozen();
 
-            if (rowSet.add(key)) {
+            if (isNewKey) {
                 for (int i = 0; i < columnCount; i++) {
                     newColumnList.get(i).add(_columnList.get(i).get(rowIndex));
                 }
             }
         }
 
-        // Removing nothing is not a structural modification, so it must not bump modCount: doing so
-        // invalidated every outstanding stream/split/paginate for a call that dropped no row.
+        // Removing nothing is not a structural modification, so it must not bump modCount/rowVersion: doing so
+        // invalidated every outstanding slice for a call that dropped no row.
         if (rowSet.size() == size) {
             return;
         }
@@ -3568,12 +3655,11 @@ public final class RowDataset implements Dataset, Cloneable {
      * {@inheritDoc}
      * @throws IllegalStateException if this dataset is frozen
      * @throws IllegalArgumentException {@inheritDoc}
-     * @throws ConcurrentModificationException {@inheritDoc}
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public void removeDuplicateRowsBy(final Collection<String> keyColumnNames, final Function<? super DisposableObjArray, ?> keyExtractor)
-            throws IllegalStateException, IllegalArgumentException, ConcurrentModificationException, RuntimeException {
+            throws IllegalStateException, IllegalArgumentException, RuntimeException {
         checkFrozen();
         N.checkArgNotEmpty(keyColumnNames, cs.keyColumnNames);
         final int[] keyColumnIndexes = checkColumnNames(keyColumnNames);
@@ -3607,37 +3693,37 @@ public final class RowDataset implements Dataset, Cloneable {
 
         final Set<Object> rowSet = N.newHashSet();
         final int keyColumnCount = keyColumnIndexes.length;
-        Object[] row = Objectory.createObjectArray(keyColumnCount);
+        final List<Object>[] keyColumns = new List[keyColumnCount];
+        for (int i = 0; i < keyColumnCount; i++) {
+            keyColumns[i] = _columnList.get(keyColumnIndexes[i]);
+        }
+        Object[] row = new Object[keyColumnCount];
         Wrapper<Object[]> rowWrapper = isIdentityKeyExtractor ? Wrapper.of(row) : null;
         final DisposableObjArray disposableArray = isIdentityKeyExtractor ? null : DisposableObjArray.wrap(row);
-        final int expectedModCount = modCount;
         Object key = null;
+        boolean isNewKey = false;
 
         for (int rowIndex = 0; rowIndex < size; rowIndex++) {
-            for (int i = 0, len = keyColumnIndexes.length; i < len; i++) {
-                row[i] = _columnList.get(keyColumnIndexes[i]).get(rowIndex);
+            for (int i = 0; i < keyColumnCount; i++) {
+                row[i] = keyColumns[i].get(rowIndex);
             }
 
             key = isIdentityKeyExtractor ? rowWrapper : extractedRowKey(keyExtractor.apply(disposableArray), disposableArray, row);
-            checkModification(expectedModCount); // see removeDuplicateRowsBy(String, Function)
+            isNewKey = rowSet.add(key);
+            // See removeDuplicateRowsBy(String, Function): re-check frozen state after rowSet.add(key) so a
+            // keyExtractor or key hashCode()/equals() that freezes this Dataset throws IllegalStateException.
+            checkFrozen();
 
-            if (rowSet.add(key)) {
+            if (isNewKey) {
                 for (int columnIndex = 0; columnIndex < columnCount; columnIndex++) {
                     newColumnList.get(columnIndex).add(_columnList.get(columnIndex).get(rowIndex));
                 }
 
                 if (isIdentityKeyExtractor) {
-                    // A plain array rather than a pooled one: it is kept as a set key. Taking every key from Objectory
-                    // and recycling each one afterwards cost two global pool-lock round trips per distinct key.
                     row = new Object[keyColumnCount];
                     rowWrapper = Wrapper.of(row);
                 }
             }
-        }
-
-        if (row != null) {
-            Objectory.recycle(row);
-            row = null;
         }
 
         final boolean anyRemoved = rowSet.size() < size;
@@ -3675,29 +3761,32 @@ public final class RowDataset implements Dataset, Cloneable {
 
     private void removeDuplicateRowsByIndexes(final int[] columnIndexes) {
         final int size = size();
-        final int expectedModCount = modCount;
         final Set<Object> seen = N.newHashSet();
         final BitSet retained = new BitSet();
+        final int keyColCount = columnIndexes.length;
+        final List<Object>[] keyColumns = new List[keyColCount];
+        for (int i = 0; i < keyColCount; i++) {
+            keyColumns[i] = _columnList.get(columnIndexes[i]);
+        }
         // Reuse the candidate for duplicate compound keys. Allocating a key array for every
         // row would turn a constant-cardinality input into linear allocation churn.
-        Object[] keyValues = columnIndexes.length > 1 ? new Object[columnIndexes.length] : null;
+        Object[] keyValues = keyColCount > 1 ? new Object[keyColCount] : null;
         Wrapper<Object[]> keyWrapper = keyValues == null ? null : Wrapper.of(keyValues);
         for (int rowIndex = 0; rowIndex < size; rowIndex++) {
             final Object key;
             if (keyValues == null) {
-                key = hashKey(_columnList.get(columnIndexes[0]).get(rowIndex));
+                key = hashKey(keyColumns[0].get(rowIndex));
             } else {
-                for (int i = 0; i < columnIndexes.length; i++) {
-                    keyValues[i] = _columnList.get(columnIndexes[i]).get(rowIndex);
+                for (int i = 0; i < keyColCount; i++) {
+                    keyValues[i] = keyColumns[i].get(rowIndex);
                 }
                 key = keyWrapper;
             }
-            checkModification(expectedModCount);
             if (seen.add(key)) {
                 retained.set(rowIndex);
                 if (keyValues != null) {
                     // The set owns this candidate now; only an unretained candidate may be overwritten.
-                    keyValues = new Object[columnIndexes.length];
+                    keyValues = new Object[keyColCount];
                     keyWrapper = Wrapper.of(keyValues);
                 }
             }
@@ -3731,8 +3820,6 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws IllegalStateException if this dataset is frozen
      * @throws IndexOutOfBoundsException {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
-     * @throws ConcurrentModificationException if {@code function} structurally modifies this dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column); cells updated before the modification keep their new values
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
@@ -3744,15 +3831,17 @@ public final class RowDataset implements Dataset, Cloneable {
         N.checkArgNotNull(function, cs.function);
 
         final Function<Object, Object> funcToUse = (Function<Object, Object>) function;
-        final int expectedModCount = modCount; // see updateColumn(String, Function)
 
         for (final List<Object> column : _columnList) {
             final Object newValue = funcToUse.apply(column.get(rowIndex));
-            checkModification(expectedModCount);
+            // Bug fix: a function that froze this Dataset was allowed to finish and its results were written into the
+            // frozen Dataset. Re-check after every call, as updateColumn(String, Function) does: IllegalStateException
+            // is thrown before the value computed by the freezing call is written.
+            checkFrozen();
             column.set(rowIndex, newValue);
         }
         // No modCount bump: this rewrites cell values in place without changing the row count, the column
-        // set or any ordering, so live iterators and streams remain valid. See set(int, int, Object).
+        // set or any ordering. See set(int, int, Object).
     }
 
     /**
@@ -3760,8 +3849,6 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws IllegalStateException if this dataset is frozen
      * @throws IllegalArgumentException {@inheritDoc}
      * @throws IndexOutOfBoundsException {@inheritDoc}
-     * @throws ConcurrentModificationException if {@code function} structurally modifies this dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column); cells updated before the modification keep their new values
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
@@ -3778,7 +3865,6 @@ public final class RowDataset implements Dataset, Cloneable {
         N.checkArgNotNull(function, cs.function);
         final IntBiObjFunction<String, Object, Object> funcToUse = (IntBiObjFunction<String, Object, Object>) function;
         final int columnCount = columnCount();
-        final int expectedModCount = modCount; // see updateColumn(String, Function)
 
         for (int columnIndex = 0; columnIndex < columnCount; columnIndex++) {
             final String columnName = _columnNameList.get(columnIndex);
@@ -3786,20 +3872,21 @@ public final class RowDataset implements Dataset, Cloneable {
 
             for (final int rowIndex : rowIndexesToUpdate) {
                 final Object newValue = funcToUse.apply(rowIndex, columnName, column.get(rowIndex));
-                checkModification(expectedModCount);
+                // Bug fix: a function that froze this Dataset was allowed to finish and its results were written into
+                // the frozen Dataset. Now IllegalStateException is thrown before the value computed by the freezing
+                // call is written. See updateRow(int, Function).
+                checkFrozen();
                 column.set(rowIndex, newValue);
             }
         }
         // No modCount bump: this rewrites cell values in place without changing the row count, the column
-        // set or any ordering, so live iterators and streams remain valid. See set(int, int, Object).
+        // set or any ordering. See set(int, int, Object).
     }
 
     /**
      * {@inheritDoc}
      * @throws IllegalStateException if this dataset is frozen
      * @throws IllegalArgumentException {@inheritDoc}
-     * @throws ConcurrentModificationException if {@code function} structurally modifies this dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column); cells updated before the modification keep their new values
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
@@ -3810,25 +3897,22 @@ public final class RowDataset implements Dataset, Cloneable {
 
         final Function<Object, Object> funcToUse = (Function<Object, Object>) function;
         final int size = size();
-        final int expectedModCount = modCount; // see updateColumn(String, Function)
 
         for (final List<Object> column : _columnList) {
             for (int i = 0; i < size; i++) {
                 final Object newValue = funcToUse.apply(column.get(i));
-                checkModification(expectedModCount);
+                checkFrozen();
                 column.set(i, newValue);
             }
         }
         // No modCount bump: this rewrites cell values in place without changing the row count, the column
-        // set or any ordering, so live iterators and streams remain valid. See set(int, int, Object).
+        // set or any ordering. See set(int, int, Object).
     }
 
     /**
      * {@inheritDoc}
      * @throws IllegalStateException if this dataset is frozen
      * @throws IllegalArgumentException {@inheritDoc}
-     * @throws ConcurrentModificationException if {@code function} structurally modifies this dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column); cells updated before the modification keep their new values
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
@@ -3840,7 +3924,6 @@ public final class RowDataset implements Dataset, Cloneable {
         final IntBiObjFunction<String, Object, Object> funcToUse = (IntBiObjFunction<String, Object, Object>) function;
         final int columnCount = columnCount();
         final int size = size();
-        final int expectedModCount = modCount; // see updateColumn(String, Function)
 
         for (int columnIndex = 0; columnIndex < columnCount; columnIndex++) {
             final String columnName = _columnNameList.get(columnIndex);
@@ -3848,20 +3931,18 @@ public final class RowDataset implements Dataset, Cloneable {
 
             for (int rowIndex = 0; rowIndex < size; rowIndex++) {
                 final Object newValue = funcToUse.apply(rowIndex, columnName, column.get(rowIndex));
-                checkModification(expectedModCount);
+                checkFrozen();
                 column.set(rowIndex, newValue);
             }
         }
         // No modCount bump: this rewrites cell values in place without changing the row count, the column
-        // set or any ordering, so live iterators and streams remain valid. See set(int, int, Object).
+        // set or any ordering. See set(int, int, Object).
     }
 
     /**
      * {@inheritDoc}
      * @throws IllegalStateException if this dataset is frozen
      * @throws IllegalArgumentException {@inheritDoc}
-     * @throws ConcurrentModificationException if {@code predicate} structurally modifies this dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column); cells replaced before the modification keep the new value
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
@@ -3872,12 +3953,11 @@ public final class RowDataset implements Dataset, Cloneable {
 
         final Predicate<Object> predicateToUse = (Predicate<Object>) predicate;
         final int size = size();
-        final int expectedModCount = modCount; // see updateColumn(String, Function)
 
         for (final List<Object> column : _columnList) {
             for (int i = 0; i < size; i++) {
                 final boolean matched = predicateToUse.test(column.get(i));
-                checkModification(expectedModCount);
+                checkFrozen();
 
                 if (matched) {
                     column.set(i, newValue);
@@ -3885,15 +3965,13 @@ public final class RowDataset implements Dataset, Cloneable {
             }
         }
         // No modCount bump: this rewrites cell values in place without changing the row count, the column
-        // set or any ordering, so live iterators and streams remain valid. See set(int, int, Object).
+        // set or any ordering. See set(int, int, Object).
     }
 
     /**
      * {@inheritDoc}
      * @throws IllegalStateException if this dataset is frozen
      * @throws IllegalArgumentException {@inheritDoc}
-     * @throws ConcurrentModificationException if {@code predicate} structurally modifies this dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column); cells replaced before the modification keep the new value
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
@@ -3906,7 +3984,6 @@ public final class RowDataset implements Dataset, Cloneable {
         final IntBiObjPredicate<String, Object> predicateToUse = (IntBiObjPredicate<String, Object>) predicate;
         final int columnCount = columnCount();
         final int size = size();
-        final int expectedModCount = modCount; // see updateColumn(String, Function)
 
         for (int columnIndex = 0; columnIndex < columnCount; columnIndex++) {
             final String columnName = _columnNameList.get(columnIndex);
@@ -3914,7 +3991,7 @@ public final class RowDataset implements Dataset, Cloneable {
 
             for (int rowIndex = 0; rowIndex < size; rowIndex++) {
                 final boolean matched = predicateToUse.test(rowIndex, columnName, column.get(rowIndex));
-                checkModification(expectedModCount);
+                checkFrozen();
 
                 if (matched) {
                     column.set(rowIndex, newValue);
@@ -3922,7 +3999,7 @@ public final class RowDataset implements Dataset, Cloneable {
             }
         }
         // No modCount bump: this rewrites cell values in place without changing the row count, the column
-        // set or any ordering, so live iterators and streams remain valid. See set(int, int, Object).
+        // set or any ordering. See set(int, int, Object).
     }
 
     /**
@@ -3953,7 +4030,7 @@ public final class RowDataset implements Dataset, Cloneable {
         final int addedRows = other.size();
         final int[] columnIndexes = getColumnIndexes(other.columnNames());
         final List<List<Object>> incoming = new ArrayList<>(columnIndexes.length);
-        final Map<String, Object> properties = copyProperties(other.getProperties());
+        final Map<String, Object> properties = copyPropertiesOf(other);
 
         // A source slice can share every destination column. Snapshot all columns before the first
         // write, and never query the source after a write has invalidated that slice. The toArray() copy
@@ -4050,17 +4127,16 @@ public final class RowDataset implements Dataset, Cloneable {
             final Collection<String> selectColumnNamesFromOtherToMerge) {
         result.checkFrozen();
         final int addedRows = toRowIndexFromOther - fromRowIndexFromOther;
-        final List<String> selectedNames = new ArrayList<>(selectColumnNamesFromOtherToMerge);
-        final Map<String, List<Object>> incoming = new LinkedHashMap<>();
-        final Map<String, Object> properties = copyProperties(other.getProperties());
+        final Map<String, List<Object>> incoming = N.newLinkedHashMap(selectColumnNamesFromOtherToMerge.size());
+        final Map<String, Object> properties = copyPropertiesOf(other);
 
         // Source and destination may overlap, including through a slice. Finish reading the source
         // before adding columns or rows; otherwise a failure can leave columns at different lengths.
         // One toArray() copy per column is the snapshot (see appendRows).
-        for (final String name : selectedNames) {
+        for (final String name : selectColumnNamesFromOtherToMerge) {
             incoming.put(name, Arrays.asList(other.getColumn(name).subList(fromRowIndexFromOther, toRowIndexFromOther).toArray()));
         }
-        for (final String name : selectedNames) {
+        for (final String name : selectColumnNamesFromOtherToMerge) {
             if (!result.containsColumn(name)) {
                 result.addColumn(name, N.emptyList());
             }
@@ -4078,11 +4154,11 @@ public final class RowDataset implements Dataset, Cloneable {
     private void mergeProperties(final Map<String, Object> properties) {
         if (N.notEmpty(properties)) {
             if (_properties == EMPTY_PROPERTIES) {
-                // newTargetMap, not newOrderingMap - see copyProperties(Map).
-                _properties = Maps.newTargetMap(properties);
+                // Callers always pass a fresh copy from copyPropertiesOf(Dataset); adopt it directly to preserve map type/comparator.
+                _properties = properties;
+            } else {
+                _properties.putAll(properties);
             }
-
-            _properties.putAll(properties);
         }
     }
 
@@ -4125,21 +4201,21 @@ public final class RowDataset implements Dataset, Cloneable {
 
     /**
      * Cursor-free accessor for one row, bound to a row index. Holds no values of its own, so reads and writes
-     * go straight to the enclosing dataset. Structural row/column changes invalidate the view; see {@link Dataset#row(int)}.
+     * go straight to the enclosing dataset. It must not be used after a structural row/column change (not checked,
+     * except for an invalidated slice); see {@link Dataset#row(int)}.
      */
     private final class RowView implements Dataset.Row {
 
         private final int rowIndex;
-        private final int expectedModCount = modCount;
 
         private RowView(final int rowIndex) {
             this.rowIndex = rowIndex;
         }
 
         private void checkValidity() {
-            // modCount covers column layout as well as rows; cell edits and cursor movement do not bump it.
-            // Row's default accessors delegate here before resolving names or converting stale cell values.
-            checkModification(expectedModCount);
+            // Only an invalidated slice is detected; Row's default accessors delegate here before resolving names
+            // or converting cell values.
+            checkSliceValidity();
         }
 
         @Override
@@ -4150,7 +4226,7 @@ public final class RowDataset implements Dataset, Cloneable {
 
         /**
          * {@inheritDoc}
-         * @throws ConcurrentModificationException if a structural row/column change or parent-slice invalidation made this view stale
+         * @throws ConcurrentModificationException if this view's dataset is a slice invalidated by a structural row change in its parent
          */
         @Override
         public int columnCount() throws ConcurrentModificationException {
@@ -4171,7 +4247,7 @@ public final class RowDataset implements Dataset, Cloneable {
 
         /**
          * {@inheritDoc}
-         * @throws ConcurrentModificationException if a structural row/column change or parent-slice invalidation made this view stale
+         * @throws ConcurrentModificationException if this view's dataset is a slice invalidated by a structural row change in its parent
          * @throws IndexOutOfBoundsException if {@code columnIndex} is negative or not less than {@code columnCount()}
          */
         @Override
@@ -4182,7 +4258,7 @@ public final class RowDataset implements Dataset, Cloneable {
 
         /**
          * {@inheritDoc}
-         * @throws ConcurrentModificationException if a structural row/column change or parent-slice invalidation made this view stale
+         * @throws ConcurrentModificationException if this view's dataset is a slice invalidated by a structural row change in its parent
          * @throws IllegalStateException if this dataset is frozen
          * @throws IndexOutOfBoundsException {@inheritDoc}
          */
@@ -4193,14 +4269,112 @@ public final class RowDataset implements Dataset, Cloneable {
         }
 
         @Override
+        public void set(final String columnName, final Object value) throws ConcurrentModificationException, IllegalStateException, IllegalArgumentException {
+            checkValidity();
+            RowDataset.this.checkFrozen();
+            RowDataset.this.set(rowIndex, checkColumnName(columnName), value);
+        }
+
+        @Override
         public String toString() {
             try {
                 checkValidity();
             } catch (final ConcurrentModificationException e) {
-                // Logging an invalidated accessor must not read a different row or throw.
+                // Logging an accessor of an invalidated slice must not throw.
                 return "Row[" + rowIndex + "]=<invalidated>";
             }
             return "Row[" + rowIndex + "]=" + N.toString(toArray());
+        }
+    }
+
+    private class RowListView extends AbstractList<Object> {
+        private final int rowIndex;
+        private final int colOffset;
+        private final int colLength;
+        private final int expectedColumnCount;
+        // The columns this sub-list covered when it was created, by identity: the count alone missed a removed column
+        // followed by an added one (columns [a, b, c] minus a plus d), after which index 0 silently read b. Weak, so a
+        // retained sub-list does not keep a removed column's values alive; a cleared reference no longer matches any
+        // current column, which is the answer wanted. null for a whole-row view, which follows the current columns.
+        private final java.lang.ref.WeakReference<?>[] expectedColumns;
+
+        RowListView(final int rowIndex) {
+            this(rowIndex, 0, -1, -1);
+        }
+
+        RowListView(final int rowIndex, final int colOffset, final int colLength, final int expectedColumnCount) {
+            this.rowIndex = rowIndex;
+            this.colOffset = colOffset;
+            this.colLength = colLength;
+            this.expectedColumnCount = expectedColumnCount;
+            if (expectedColumnCount >= 0) {
+                expectedColumns = new java.lang.ref.WeakReference<?>[colLength];
+
+                for (int i = 0; i < colLength; i++) {
+                    expectedColumns[i] = new java.lang.ref.WeakReference<>(_columnList.get(colOffset + i));
+                }
+            } else {
+                expectedColumns = null;
+            }
+        }
+
+        private void checkSubListValidity() {
+            checkSliceValidity();
+            // AbstractList.SubList relies on modCount, which RowListView does not maintain; detect column-schema changes explicitly.
+            if (expectedColumnCount >= 0 && _columnList.size() != expectedColumnCount) {
+                throw new ConcurrentModificationException();
+            }
+        }
+
+        @Override
+        public Object get(final int columnIndex) {
+            checkSubListValidity();
+            if (expectedColumnCount >= 0) {
+                N.checkElementIndex(columnIndex, colLength);
+                final List<Object> column = _columnList.get(colOffset + columnIndex);
+                // A column moved, swapped, or removed and replaced since this sub-list was created.
+                if (column != expectedColumns[columnIndex].get()) {
+                    throw new ConcurrentModificationException();
+                }
+                return column.get(rowIndex);
+            }
+            checkColumnIndex(columnIndex);
+            return _columnList.get(columnIndex).get(rowIndex);
+        }
+
+        @Override
+        public int size() {
+            checkSubListValidity();
+            return expectedColumnCount >= 0 ? colLength : _columnList.size();
+        }
+
+        @Override
+        public List<Object> subList(final int fromIndex, final int toIndex) {
+            final int currentSize = size();
+            ImmutableList.checkSubListRange(fromIndex, toIndex, currentSize);
+            if (expectedColumns != null) {
+                // The new sub-list snapshots the current columns, so a stale range must not be carried over into it.
+                for (int i = fromIndex; i < toIndex; i++) {
+                    if (_columnList.get(colOffset + i) != expectedColumns[i].get()) {
+                        throw new ConcurrentModificationException();
+                    }
+                }
+            }
+            final int currentColCount = _columnList.size();
+            final int newOffset = colOffset + fromIndex;
+            final int newLen = toIndex - fromIndex;
+            return _columnList instanceof RandomAccess ? new RandomAccessRowListView(rowIndex, newOffset, newLen, currentColCount)
+                    : new RowListView(rowIndex, newOffset, newLen, currentColCount);
+        }
+    }
+
+    private final class RandomAccessRowListView extends RowListView implements RandomAccess {
+        RandomAccessRowListView(final int rowIndex) {
+            super(rowIndex);
+        }
+
+        RandomAccessRowListView(final int rowIndex, final int colOffset, final int colLength, final int expectedColumnCount) {
+            super(rowIndex, colOffset, colLength, expectedColumnCount);
         }
     }
 
@@ -4213,17 +4387,8 @@ public final class RowDataset implements Dataset, Cloneable {
     public ImmutableList<Object> getRow(final int rowIndex) throws ConcurrentModificationException, IndexOutOfBoundsException {
         checkRowIndex(rowIndex);
 
-        return new ImmutableList<>(new AbstractList<>() {
-            @Override
-            public Object get(final int columnIndex) {
-                return _columnList.get(columnIndex).get(rowIndex);
-            }
-
-            @Override
-            public int size() {
-                return _columnList.size();
-            }
-        }, true);
+        final List<Object> view = _columnList instanceof RandomAccess ? new RandomAccessRowListView(rowIndex) : new RowListView(rowIndex);
+        return ImmutableList.create(view, true, false);
     }
 
     /**
@@ -4271,7 +4436,7 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws ArrayStoreException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or record, a selected read-only property cannot accept its value,
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
      * @throws RuntimeException {@inheritDoc}
      */
@@ -4289,7 +4454,7 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws ArrayStoreException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or record, a selected read-only property cannot accept its value,
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
      * @throws RuntimeException {@inheritDoc}
      */
@@ -4334,6 +4499,7 @@ public final class RowDataset implements Dataset, Cloneable {
         if (rowClass == null && rowSupplier != null) {
             rowOutput = checkSupplierResult(rowSupplier.apply(columnCount), "rowSupplier");
             rowClass = (Class<T>) rowOutput.getClass();
+            checkSupportedRowType(rowClass, cs.rowSupplier);
             rowType = Type.of(rowClass);
         }
 
@@ -4373,6 +4539,14 @@ public final class RowDataset implements Dataset, Cloneable {
                 result.add(_columnList.get(columnIndex).get(rowIndex));
             }
 
+            if (rowClass != null && !rowClass.isInstance(result)) {
+                final Function<Object, Object> finisher = createRowFinisher(rowClass);
+
+                if (finisher != null) {
+                    return (T) finisher.apply(result);
+                }
+            }
+
             return (T) result;
         } else if (rowType.isMap()) {
             final Map<String, Object> result = (Map<String, Object>) rowOutput;
@@ -4381,10 +4555,23 @@ public final class RowDataset implements Dataset, Cloneable {
                 result.put(_columnNameList.get(columnIndex), _columnList.get(columnIndex).get(rowIndex));
             }
 
+            if (rowClass != null && !rowClass.isInstance(result)) {
+                final Function<Object, Object> finisher = createRowFinisher(rowClass);
+
+                if (finisher != null) {
+                    return (T) finisher.apply(result);
+                }
+            }
+
             return (T) result;
         } else if (rowType.isBean()) {
+            if (rowSupplier != null && beanInfo.isImmutable) {
+                // Immutable beans and records cannot be populated in place via rowSupplier.
+                throw new UnsupportedOperationException("Immutable bean or record cannot be populated via rowSupplier: " + rowClass);
+            }
+
             final boolean ignoreUnmatchedProperty = missingPropertyPolicy == MissingPropertyPolicy.IGNORE;
-            Object result = rowOutput == null ? beanInfo.createBeanResult() : rowOutput;
+            Object result = rowOutput == null ? beanInfo.createBeanResult() : rowClass.cast(rowOutput);
 
             Set<String> mergedPropNames = null;
             String propName = null;
@@ -4404,7 +4591,15 @@ public final class RowDataset implements Dataset, Cloneable {
                 } else {
                     final int idx = propName.indexOf(PROP_NAME_SEPARATOR);
 
-                    if (idx <= 0) {
+                    // Bug fix: a trailing separator ("addr.") names no nested property. Previously (r141) only idx <= 0 was
+                    // rejected, so "addr." went on to the prefix lookup and failed whatever the missing-property policy: when
+                    // "addr" is a bean-typed (or bean-collection) property the nested scan gave the nested Dataset a column
+                    // named "" -> IllegalArgumentException "Empty column name found in: [...]"; when "addr" is a property of
+                    // any other type -> UnsupportedOperationException "Property: addr in class: ... is not a bean type". (A
+                    // prefix naming no property at all was already handled as unmatched.) Now it is an unmatched property like
+                    // any other unknown name in all three cases: the column is ignored under MissingPropertyPolicy.IGNORE, and
+                    // IllegalArgumentException "Property addr. is not found in class: ..." is thrown under ERROR.
+                    if (idx <= 0 || idx == propName.length() - 1) {
                         if (ignoreUnmatchedProperty) {
                             continue;
                         }
@@ -4449,7 +4644,11 @@ public final class RowDataset implements Dataset, Cloneable {
                             continue;
                         }
 
-                        if (columnName.length() > idx && columnName.charAt(idx) == PROP_NAME_SEPARATOR && columnName.startsWith(realPropName)) {
+                        // "> idx + 1" (previously "> idx"): a sibling column that is just the prefix plus a trailing
+                        // separator ("addr.") has no nested name; accepting it added a column named "" to the nested Dataset,
+                        // whose construction then failed with IllegalArgumentException "Empty column name found in: [...]".
+                        // It is now left for the unmatched-property handling above (ignored, or IAE under ERROR).
+                        if (columnName.length() > idx + 1 && columnName.charAt(idx) == PROP_NAME_SEPARATOR && columnName.startsWith(realPropName)) {
                             newColumnName = columnName.substring(idx + 1);
                             newTmpColumnNameList.add(newColumnName);
                             newTmpColumnList.add(_columnList.get(columnIndexes[j]));
@@ -4526,10 +4725,10 @@ public final class RowDataset implements Dataset, Cloneable {
     @Override
     public <T> Optional<T> firstRow(final Collection<String> columnNames, final Class<? extends T> rowType) throws IllegalArgumentException,
             ConcurrentModificationException, ArrayStoreException, NullPointerException, ClassCastException, UnsupportedOperationException, RuntimeException {
-        checkColumnNames(columnNames);
+        final int[] columnIndexes = checkColumnNames(columnNames);
         checkSupportedRowType(rowType, cs.rowType);
 
-        return size() == 0 ? (Optional<T>) Optional.empty() : Optional.of(getRow(0, columnNames, rowType));
+        return size() == 0 ? (Optional<T>) Optional.empty() : Optional.of(getRow(0, columnIndexes, columnIndexes.length, null, null, rowType, null, null));
     }
 
     /**
@@ -4539,7 +4738,7 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws ArrayStoreException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or record, a selected read-only property cannot accept its value,
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
      * @throws RuntimeException {@inheritDoc}
      */
@@ -4556,23 +4755,21 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws ArrayStoreException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or record, a selected read-only property cannot accept its value,
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public <T> Optional<T> firstRow(final Collection<String> columnNames, final IntFunction<? extends T> rowSupplier) throws IllegalArgumentException,
             ConcurrentModificationException, ArrayStoreException, NullPointerException, ClassCastException, UnsupportedOperationException, RuntimeException {
-        checkColumnNames(columnNames);
+        final int[] columnIndexes = checkColumnNames(columnNames);
         N.checkArgNotNull(rowSupplier, cs.rowSupplier);
 
         if (size() == 0) {
             return Optional.empty();
         }
 
-        final T row = getRow(0, columnNames, rowSupplier);
-
-        return Optional.of(row);
+        return Optional.of(getRow(0, columnIndexes, columnIndexes.length, null, null, null, null, rowSupplier));
     }
 
     /**
@@ -4615,10 +4812,11 @@ public final class RowDataset implements Dataset, Cloneable {
     @Override
     public <T> Optional<T> lastRow(final Collection<String> columnNames, final Class<? extends T> rowType) throws IllegalArgumentException,
             ConcurrentModificationException, ArrayStoreException, NullPointerException, ClassCastException, UnsupportedOperationException, RuntimeException {
-        checkColumnNames(columnNames);
+        final int[] columnIndexes = checkColumnNames(columnNames);
         checkSupportedRowType(rowType, cs.rowType);
+        final int size = size();
 
-        return size() == 0 ? (Optional<T>) Optional.empty() : Optional.of(getRow(size() - 1, columnNames, rowType));
+        return size == 0 ? (Optional<T>) Optional.empty() : Optional.of(getRow(size - 1, columnIndexes, columnIndexes.length, null, null, rowType, null, null));
     }
 
     /**
@@ -4628,7 +4826,7 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws ArrayStoreException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or record, a selected read-only property cannot accept its value,
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
      * @throws RuntimeException {@inheritDoc}
      */
@@ -4645,60 +4843,61 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws ArrayStoreException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or record, a selected read-only property cannot accept its value,
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public <T> Optional<T> lastRow(final Collection<String> columnNames, final IntFunction<? extends T> rowSupplier) throws IllegalArgumentException,
             ConcurrentModificationException, ArrayStoreException, NullPointerException, ClassCastException, UnsupportedOperationException, RuntimeException {
-        checkColumnNames(columnNames);
+        final int[] columnIndexes = checkColumnNames(columnNames);
         N.checkArgNotNull(rowSupplier, cs.rowSupplier);
+        final int size = size();
 
-        if (size() == 0) {
+        if (size == 0) {
             return Optional.empty();
         }
 
-        final T row = getRow(size() - 1, columnNames, rowSupplier);
-
-        return Optional.of(row);
+        return Optional.of(getRow(size - 1, columnIndexes, columnIndexes.length, null, null, null, null, rowSupplier));
     }
 
     /**
      * {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      * @throws IllegalArgumentException {@inheritDoc}
      */
     @Override
-    public <A, B> BiIterator<A, B> iterator(final String columnNameA, final String columnNameB) throws IllegalArgumentException {
+    public <A, B> BiIterator<A, B> iterator(final String columnNameA, final String columnNameB)
+            throws ConcurrentModificationException, IllegalArgumentException {
         return iterator(0, size(), columnNameA, columnNameB);
     }
 
     /**
      * {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      * @throws IndexOutOfBoundsException {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
      */
     @Override
     public <A, B> BiIterator<A, B> iterator(final int fromRowIndex, final int toRowIndex, final String columnNameA, final String columnNameB)
-            throws IndexOutOfBoundsException, IllegalArgumentException {
+            throws ConcurrentModificationException, IndexOutOfBoundsException, IllegalArgumentException {
         checkRowIndex(fromRowIndex, toRowIndex);
 
         final List<Object> columnA = _columnList.get(checkColumnName(columnNameA));
         final List<Object> columnB = _columnList.get(checkColumnName(columnNameB));
 
         return new BiIterator<>() {
-            private final int expectedModCount = modCount;
             private int cursor = fromRowIndex;
 
             @Override
             public boolean hasNext() {
-                checkModification(expectedModCount);
+                checkSliceValidity();
                 return cursor < toRowIndex;
             }
 
             /**
              * {@inheritDoc}
-             * @throws ConcurrentModificationException if the dataset or an ancestor slice has been structurally modified
+             * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent
              * @throws NoSuchElementException if this iterator has no remaining element
              */
             @Override
@@ -4714,7 +4913,7 @@ public final class RowDataset implements Dataset, Cloneable {
 
             /**
              * @throws IllegalArgumentException if {@code action} is {@code null}
-             * @throws ConcurrentModificationException if the dataset or an ancestor slice has been structurally modified
+             * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent
              * @throws NoSuchElementException if no row remains
              * @throws E if {@code action} throws while consuming the next row
              */
@@ -4735,22 +4934,24 @@ public final class RowDataset implements Dataset, Cloneable {
 
     /**
      * {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      * @throws IllegalArgumentException {@inheritDoc}
      */
     @Override
     public <A, B, C> TriIterator<A, B, C> iterator(final String columnNameA, final String columnNameB, final String columnNameC)
-            throws IllegalArgumentException {
+            throws ConcurrentModificationException, IllegalArgumentException {
         return iterator(0, size(), columnNameA, columnNameB, columnNameC);
     }
 
     /**
      * {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      * @throws IndexOutOfBoundsException {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
      */
     @Override
     public <A, B, C> TriIterator<A, B, C> iterator(final int fromRowIndex, final int toRowIndex, final String columnNameA, final String columnNameB,
-            final String columnNameC) throws IndexOutOfBoundsException, IllegalArgumentException {
+            final String columnNameC) throws ConcurrentModificationException, IndexOutOfBoundsException, IllegalArgumentException {
         checkRowIndex(fromRowIndex, toRowIndex);
 
         final List<Object> columnA = _columnList.get(checkColumnName(columnNameA));
@@ -4758,18 +4959,17 @@ public final class RowDataset implements Dataset, Cloneable {
         final List<Object> columnC = _columnList.get(checkColumnName(columnNameC));
 
         return new TriIterator<>() {
-            private final int expectedModCount = modCount;
             private int cursor = fromRowIndex;
 
             @Override
             public boolean hasNext() {
-                checkModification(expectedModCount);
+                checkSliceValidity();
                 return cursor < toRowIndex;
             }
 
             /**
              * {@inheritDoc}
-             * @throws ConcurrentModificationException if the dataset or an ancestor slice has been structurally modified
+             * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent
              * @throws NoSuchElementException if this iterator has no remaining element
              */
             @Override
@@ -4786,7 +4986,7 @@ public final class RowDataset implements Dataset, Cloneable {
 
             /**
              * @throws IllegalArgumentException if {@code action} is {@code null}
-             * @throws ConcurrentModificationException if the dataset or an ancestor slice has been structurally modified
+             * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent
              * @throws NoSuchElementException if no row remains
              * @throws E if {@code action} throws while consuming the next row
              */
@@ -4863,30 +5063,28 @@ public final class RowDataset implements Dataset, Cloneable {
         }
 
         final int columnCount = columnIndexes.length;
+        final List<Object>[] selectedColumns = new List[columnCount];
+        for (int i = 0; i < columnCount; i++) {
+            selectedColumns[i] = _columnList.get(columnIndexes[i]);
+        }
         final Object[] row = new Object[columnCount];
         final DisposableObjArray disposableArray = DisposableObjArray.wrap(row);
-        // Fail fast, like iterator()/stream(), if the action structurally modifies this Dataset: an added or
-        // removed row otherwise shifted the remaining rows under the loop (visiting one twice or skipping one,
-        // or ending in a raw IndexOutOfBoundsException). Cell writes do not bump modCount and stay legal.
-        final int expectedModCount = modCount;
 
         if (fromRowIndex <= toRowIndex) {
             for (int rowIndex = fromRowIndex; rowIndex < toRowIndex; rowIndex++) {
                 for (int i = 0; i < columnCount; i++) {
-                    row[i] = _columnList.get(columnIndexes[i]).get(rowIndex);
+                    row[i] = selectedColumns[i].get(rowIndex);
                 }
 
                 action.accept(disposableArray);
-                checkModification(expectedModCount);
             }
         } else {
             for (int rowIndex = N.min(size() - 1, fromRowIndex); rowIndex > toRowIndex; rowIndex--) {
                 for (int i = 0; i < columnCount; i++) {
-                    row[i] = _columnList.get(columnIndexes[i]).get(rowIndex);
+                    row[i] = selectedColumns[i].get(rowIndex);
                 }
 
                 action.accept(disposableArray);
-                checkModification(expectedModCount);
             }
         }
     }
@@ -4925,17 +5123,14 @@ public final class RowDataset implements Dataset, Cloneable {
         }
 
         final Throwables.BiConsumer<Object, Object, E> actionToUse = (Throwables.BiConsumer<Object, Object, E>) action;
-        final int expectedModCount = modCount; // see forEach(int, int, Collection, Consumer)
 
         if (fromRowIndex <= toRowIndex) {
             for (int rowIndex = fromRowIndex; rowIndex < toRowIndex; rowIndex++) {
                 actionToUse.accept(column1.get(rowIndex), column2.get(rowIndex));
-                checkModification(expectedModCount);
             }
         } else {
             for (int rowIndex = N.min(size() - 1, fromRowIndex); rowIndex > toRowIndex; rowIndex--) {
                 actionToUse.accept(column1.get(rowIndex), column2.get(rowIndex));
-                checkModification(expectedModCount);
             }
         }
     }
@@ -4975,17 +5170,14 @@ public final class RowDataset implements Dataset, Cloneable {
         }
 
         final Throwables.TriConsumer<Object, Object, Object, E> actionToUse = (Throwables.TriConsumer<Object, Object, Object, E>) action;
-        final int expectedModCount = modCount; // see forEach(int, int, Collection, Consumer)
 
         if (fromRowIndex <= toRowIndex) {
             for (int rowIndex = fromRowIndex; rowIndex < toRowIndex; rowIndex++) {
                 actionToUse.accept(column1.get(rowIndex), column2.get(rowIndex), column3.get(rowIndex));
-                checkModification(expectedModCount);
             }
         } else {
             for (int rowIndex = N.min(size() - 1, fromRowIndex); rowIndex > toRowIndex; rowIndex--) {
                 actionToUse.accept(column1.get(rowIndex), column2.get(rowIndex), column3.get(rowIndex));
-                checkModification(expectedModCount);
             }
         }
     }
@@ -5081,7 +5273,7 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws ArrayStoreException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or record, a selected read-only property cannot accept its value,
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
      * @throws RuntimeException {@inheritDoc}
      */
@@ -5098,7 +5290,7 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws ArrayStoreException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or record, a selected read-only property cannot accept its value,
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
      * @throws RuntimeException {@inheritDoc}
      */
@@ -5114,7 +5306,7 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws ArrayStoreException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or record, a selected read-only property cannot accept its value,
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
      * @throws RuntimeException {@inheritDoc}
      */
@@ -5131,7 +5323,7 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws ArrayStoreException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or record, a selected read-only property cannot accept its value,
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
      * @throws RuntimeException {@inheritDoc}
      */
@@ -5157,24 +5349,40 @@ public final class RowDataset implements Dataset, Cloneable {
             checkSupportedRowType(rowClass, cs.rowType);
         }
 
+        T firstSuppliedRow = null;
+
         if (rowClass == null && rowSupplier != null) {
-            final T temp = checkSupplierResult(rowSupplier.apply(columnCount), "rowSupplier");
-            rowClass = (Class<T>) temp.getClass();
-            rowSupplier = reuseFirstSuppliedRow(temp, rowSupplier);
+            firstSuppliedRow = checkSupplierResult(rowSupplier.apply(columnCount), "rowSupplier");
+            rowClass = (Class<T>) firstSuppliedRow.getClass();
+            checkSupportedRowType(rowClass, cs.rowSupplier);
+            rowSupplier = reuseFirstSuppliedRow(firstSuppliedRow, rowSupplier);
         }
         final Type<?> rowType = Type.of(rowClass);
 
+        // Validate undersized supplied Object[] up front so empty ranges fail consistently with toMap/toMultimap/stream.
+        if (firstSuppliedRow != null && rowType.isObjectArray()) {
+            checkObjectArrayCapacity((Object[]) firstSuppliedRow, columnCount, "rowSupplier");
+        }
+
         if (rowType.isBean()) {
-            return toEntities(ParserUtil.getBeanInfo(rowClass), fromRowIndex, toRowIndex, null, columnNames, prefixAndFieldNameMap, false, true, rowClass,
-                    rowSupplier);
+            final BeanInfo beanInfo = ParserUtil.getBeanInfo(rowClass);
+            if (rowSupplier != null && beanInfo.isImmutable) {
+                throw new UnsupportedOperationException("Immutable bean or record cannot be populated via rowSupplier: " + rowClass);
+            }
+            return toEntities(beanInfo, fromRowIndex, toRowIndex, null, columnNames, prefixAndFieldNameMap, false, true, rowClass, rowSupplier);
         }
 
         // rowType.isBean() is always false here: the bean case already returned above.
+        final Function<Object, Object> rowFinisher = rowSupplier == null ? createRowFinisher(rowClass) : null;
         rowSupplier = rowSupplier == null ? this.createRowSupplier(rowClass, rowType) : rowSupplier;
 
         final int rowCount = toRowIndex - fromRowIndex;
 
         final List<Object> rowList = new ArrayList<>(rowCount);
+        final List<Object>[] selectedColumns = new List[columnCount];
+        for (int i = 0; i < columnCount; i++) {
+            selectedColumns[i] = _columnList.get(columnIndexes[i]);
+        }
 
         if (rowType.isObjectArray()) {
             Object[] row = null;
@@ -5184,7 +5392,7 @@ public final class RowDataset implements Dataset, Cloneable {
                 row = checkObjectArrayCapacity((Object[]) checkSupplierResult(rowSupplier.apply(columnCount), "rowSupplier"), columnCount, "rowSupplier");
 
                 for (int i = 0; i < columnCount; i++) {
-                    row[i] = _columnList.get(columnIndexes[i]).get(rowIndex);
+                    row[i] = selectedColumns[i].get(rowIndex);
                 }
 
                 rowList.add(row);
@@ -5196,11 +5404,11 @@ public final class RowDataset implements Dataset, Cloneable {
                 //noinspection DataFlowIssue
                 row = (Collection<Object>) checkSupplierResult(rowSupplier.apply(columnCount), "rowSupplier");
 
-                for (final int columnIndex : columnIndexes) {
-                    row.add(_columnList.get(columnIndex).get(rowIndex));
+                for (int i = 0; i < columnCount; i++) {
+                    row.add(selectedColumns[i].get(rowIndex));
                 }
 
-                rowList.add(row);
+                rowList.add(rowFinisher == null ? row : rowFinisher.apply(row));
             }
         } else if (rowType.isMap()) {
             final String[] mapKeyNames = new String[columnCount];
@@ -5216,10 +5424,10 @@ public final class RowDataset implements Dataset, Cloneable {
                 row = (Map<String, Object>) checkSupplierResult(rowSupplier.apply(columnCount), "rowSupplier");
 
                 for (int i = 0; i < columnCount; i++) {
-                    row.put(mapKeyNames[i], _columnList.get(columnIndexes[i]).get(rowIndex));
+                    row.put(mapKeyNames[i], selectedColumns[i].get(rowIndex));
                 }
 
-                rowList.add(row);
+                rowList.add(rowFinisher == null ? row : rowFinisher.apply(row));
             }
         } else {
             throw new IllegalArgumentException(
@@ -5235,9 +5443,30 @@ public final class RowDataset implements Dataset, Cloneable {
             final Class<?> componentType = rowClass.getComponentType();
             return cc -> N.newArray(componentType, cc);
         } else if (rowType.isCollection()) {
-            return (IntFunction<T>) IntFunctions.ofCollection((Class<Collection>) rowClass);
+            if (isUnsupportedContainerRowClass(rowClass)) {
+                throw new IllegalArgumentException(
+                        "Unsupported row type: " + ClassUtil.getCanonicalClassName(rowClass) + ". Only Array, List/Set, Map and bean class are supported");
+            } else if (rowClass == ImmutableList.class) {
+                return cc -> (T) new ArrayList<>(cc);
+            } else if (rowClass == ImmutableSet.class) {
+                return cc -> (T) N.newLinkedHashSet(cc);
+            } else if (rowClass == ImmutableSortedSet.class || rowClass == ImmutableNavigableSet.class) {
+                return cc -> (T) new TreeSet<>();
+            }
 
+            return (IntFunction<T>) IntFunctions.ofCollection((Class<Collection>) rowClass);
         } else if (rowType.isMap()) {
+            if (isUnsupportedContainerRowClass(rowClass)) {
+                throw new IllegalArgumentException(
+                        "Unsupported row type: " + ClassUtil.getCanonicalClassName(rowClass) + ". Only Array, List/Set, Map and bean class are supported");
+            } else if (rowClass == ImmutableMap.class) {
+                return cc -> (T) N.newLinkedHashMap(cc);
+            } else if (rowClass == ImmutableSortedMap.class || rowClass == ImmutableNavigableMap.class) {
+                return cc -> (T) new TreeMap<>();
+            } else if (rowClass == ImmutableBiMap.class) {
+                return cc -> (T) N.newBiMap(cc);
+            }
+
             return (IntFunction<T>) IntFunctions.ofMap((Class<Map>) rowClass);
         } else {
             throw new IllegalArgumentException(
@@ -5248,6 +5477,7 @@ public final class RowDataset implements Dataset, Cloneable {
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws ArrayStoreException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
@@ -5257,8 +5487,8 @@ public final class RowDataset implements Dataset, Cloneable {
      */
     @Override
     public <T> List<T> toList(final Predicate<? super String> columnNameFilter, final Function<? super String, String> columnNameConverter,
-            final Class<? extends T> rowType)
-            throws IllegalArgumentException, ArrayStoreException, NullPointerException, ClassCastException, UnsupportedOperationException, RuntimeException {
+            final Class<? extends T> rowType) throws IllegalArgumentException, ConcurrentModificationException, ArrayStoreException, NullPointerException,
+            ClassCastException, UnsupportedOperationException, RuntimeException {
         N.checkArgNotNull(columnNameFilter, cs.columnNameFilter);
         N.checkArgNotNull(columnNameConverter, cs.columnNameConverter);
 
@@ -5269,6 +5499,7 @@ public final class RowDataset implements Dataset, Cloneable {
      * {@inheritDoc}
      * @throws IndexOutOfBoundsException {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws ArrayStoreException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
@@ -5278,8 +5509,9 @@ public final class RowDataset implements Dataset, Cloneable {
      */
     @Override
     public <T> List<T> toList(final int fromRowIndex, final int toRowIndex, final Predicate<? super String> columnNameFilter,
-            final Function<? super String, String> columnNameConverter, final Class<? extends T> rowType) throws IndexOutOfBoundsException,
-            IllegalArgumentException, ArrayStoreException, NullPointerException, ClassCastException, UnsupportedOperationException, RuntimeException {
+            final Function<? super String, String> columnNameConverter, final Class<? extends T> rowType)
+            throws IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, ArrayStoreException, NullPointerException,
+            ClassCastException, UnsupportedOperationException, RuntimeException {
         checkRowIndex(fromRowIndex, toRowIndex);
         N.checkArgNotNull(columnNameFilter, cs.columnNameFilter);
         N.checkArgNotNull(columnNameConverter, cs.columnNameConverter);
@@ -5291,10 +5523,10 @@ public final class RowDataset implements Dataset, Cloneable {
 
         final List<String> newColumnNameList = new ArrayList<>();
         final List<List<Object>> newColumnList = new ArrayList<>();
-        String columnName = null;
+        final int columnCount = columnCount();
 
-        for (int i = 0, columnCount = columnCount(); i < columnCount; i++) {
-            columnName = _columnNameList.get(i);
+        for (int i = 0; i < columnCount; i++) {
+            final String columnName = _columnNameList.get(i);
 
             if (columnNameFilter.test(columnName)) {
                 newColumnNameList.add(columnNameConverter.apply(columnName));
@@ -5305,7 +5537,7 @@ public final class RowDataset implements Dataset, Cloneable {
         // A derived selection that came out empty is the same mistake as passing an explicit empty selection,
         // which checkColumnNames rejects. Without this the zero-column scratch Dataset below re-validated the
         // (valid) row range against its own size and reported it as out of bounds for length 0.
-        if (newColumnNameList.isEmpty() && columnCount() > 0) {
+        if (newColumnNameList.isEmpty() && columnCount > 0) {
             throw new IllegalArgumentException("columnNameFilter matched none of the columns: " + _columnNameList);
         }
 
@@ -5318,17 +5550,18 @@ public final class RowDataset implements Dataset, Cloneable {
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws ArrayStoreException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or record, a selected read-only property cannot accept its value,
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public <T> List<T> toList(final Predicate<? super String> columnNameFilter, final Function<? super String, String> columnNameConverter,
-            final IntFunction<? extends T> rowSupplier)
-            throws IllegalArgumentException, ArrayStoreException, NullPointerException, ClassCastException, UnsupportedOperationException, RuntimeException {
+            final IntFunction<? extends T> rowSupplier) throws IllegalArgumentException, ConcurrentModificationException, ArrayStoreException,
+            NullPointerException, ClassCastException, UnsupportedOperationException, RuntimeException {
         N.checkArgNotNull(columnNameFilter, cs.columnNameFilter);
         N.checkArgNotNull(columnNameConverter, cs.columnNameConverter);
         N.checkArgNotNull(rowSupplier, cs.rowSupplier);
@@ -5340,17 +5573,19 @@ public final class RowDataset implements Dataset, Cloneable {
      * {@inheritDoc}
      * @throws IndexOutOfBoundsException {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws ArrayStoreException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or record, a selected read-only property cannot accept its value,
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public <T> List<T> toList(final int fromRowIndex, final int toRowIndex, final Predicate<? super String> columnNameFilter,
-            final Function<? super String, String> columnNameConverter, final IntFunction<? extends T> rowSupplier) throws IndexOutOfBoundsException,
-            IllegalArgumentException, ArrayStoreException, NullPointerException, ClassCastException, UnsupportedOperationException, RuntimeException {
+            final Function<? super String, String> columnNameConverter, final IntFunction<? extends T> rowSupplier)
+            throws IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, ArrayStoreException, NullPointerException,
+            ClassCastException, UnsupportedOperationException, RuntimeException {
         checkRowIndex(fromRowIndex, toRowIndex);
         N.checkArgNotNull(columnNameFilter, cs.columnNameFilter);
         N.checkArgNotNull(columnNameConverter, cs.columnNameConverter);
@@ -5362,10 +5597,10 @@ public final class RowDataset implements Dataset, Cloneable {
 
         final List<String> newColumnNameList = new ArrayList<>();
         final List<List<Object>> newColumnList = new ArrayList<>();
-        String columnName = null;
+        final int columnCount = columnCount();
 
-        for (int i = 0, columnCount = columnCount(); i < columnCount; i++) {
-            columnName = _columnNameList.get(i);
+        for (int i = 0; i < columnCount; i++) {
+            final String columnName = _columnNameList.get(i);
 
             if (columnNameFilter.test(columnName)) {
                 newColumnNameList.add(columnNameConverter.apply(columnName));
@@ -5376,7 +5611,7 @@ public final class RowDataset implements Dataset, Cloneable {
         // A derived selection that came out empty is the same mistake as passing an explicit empty selection,
         // which checkColumnNames rejects. Without this the zero-column scratch Dataset below re-validated the
         // (valid) row range against its own size and reported it as out of bounds for length 0.
-        if (newColumnNameList.isEmpty() && columnCount() > 0) {
+        if (newColumnNameList.isEmpty() && columnCount > 0) {
             throw new IllegalArgumentException("columnNameFilter matched none of the columns: " + _columnNameList);
         }
 
@@ -5453,6 +5688,7 @@ public final class RowDataset implements Dataset, Cloneable {
     @Override
     public <T> List<T> toMergedEntities(final Collection<String> selectPropNames, final Class<? extends T> rowType)
             throws IllegalArgumentException, UnsupportedOperationException, RuntimeException {
+        checkSliceValidity();
         N.checkArgument(Beans.isBeanClass(rowType), "{} is not a bean class", rowType);
 
         return toMergedEntities(ParserUtil.getBeanInfo(rowType).idPropNameList, selectPropNames, rowType);
@@ -5461,6 +5697,7 @@ public final class RowDataset implements Dataset, Cloneable {
     @Override
     public <T> List<T> toMergedEntities(final Map<String, String> prefixAndFieldNameMap, final Class<? extends T> rowType)
             throws IllegalArgumentException, UnsupportedOperationException, RuntimeException {
+        checkSliceValidity();
         N.checkArgument(Beans.isBeanClass(rowType), "{} is not a bean class", rowType);
 
         return toMergedEntities(ParserUtil.getBeanInfo(rowType).idPropNameList, _columnNameList, prefixAndFieldNameMap, rowType);
@@ -5469,6 +5706,7 @@ public final class RowDataset implements Dataset, Cloneable {
     @Override
     public <T> List<T> toMergedEntities(final String idPropName, final Class<? extends T> rowType)
             throws IllegalArgumentException, UnsupportedOperationException, RuntimeException {
+        checkSliceValidity();
         N.checkArgNotNull(idPropName, cs.idPropName);
 
         return toMergedEntities(idPropName, _columnNameList, rowType);
@@ -5477,6 +5715,7 @@ public final class RowDataset implements Dataset, Cloneable {
     @Override
     public <T> List<T> toMergedEntities(final String idPropName, final Collection<String> selectPropNames, final Class<? extends T> rowType)
             throws IllegalArgumentException, UnsupportedOperationException, RuntimeException {
+        checkSliceValidity();
         N.checkArgNotNull(idPropName, cs.idPropName);
 
         return toMergedEntities(N.asList(idPropName), selectPropNames, rowType);
@@ -5485,6 +5724,7 @@ public final class RowDataset implements Dataset, Cloneable {
     @Override
     public <T> List<T> toMergedEntities(final String idPropName, final Map<String, String> prefixAndFieldNameMap, final Class<? extends T> rowType)
             throws IllegalArgumentException, UnsupportedOperationException, RuntimeException {
+        checkSliceValidity();
         N.checkArgNotNull(idPropName, cs.idPropName);
 
         return toMergedEntities(N.asList(idPropName), _columnNameList, prefixAndFieldNameMap, rowType);
@@ -5506,61 +5746,65 @@ public final class RowDataset implements Dataset, Cloneable {
     public <T> List<T> toMergedEntities(final Collection<String> idPropNames, final Collection<String> selectPropNames,
             final Map<String, String> prefixAndFieldNameMap, final Class<? extends T> rowType)
             throws IllegalArgumentException, UnsupportedOperationException, RuntimeException {
+        checkSliceValidity();
         N.checkArgument(Beans.isBeanClass(rowType), "{} is not a bean class", rowType);
         N.checkArgNotEmpty(idPropNames, "idPropNames cannot be null or empty. No id property defined in bean class: " + rowType);
 
         final BeanInfo beanInfo = ParserUtil.getBeanInfo(rowType);
-        Collection<String> idPropNamesToUse = idPropNames;
-
-        //noinspection SlowListContainsAll
-        if (!_columnNameList.containsAll(idPropNamesToUse)) {
-            final List<String> tmp = new ArrayList<>(idPropNamesToUse.size());
-            PropInfo propInfo = null;
-
-            outer: for (final String idPropName : idPropNamesToUse) { //NOSONAR
-                if (_columnNameList.contains(idPropName)) {
-                    tmp.add(idPropName);
-                } else {
-                    propInfo = beanInfo.getPropInfo(idPropName);
-
-                    if (propInfo != null && propInfo.columnName.isPresent() && _columnNameList.contains(propInfo.columnName.get())) {
-                        tmp.add(propInfo.columnName.get());
-                    } else {
-                        for (final String columnName : _columnNameList) {
-                            if (columnName.equalsIgnoreCase(idPropName)) {
-                                tmp.add(columnName);
-
-                                continue outer;
-                            }
-                        }
-
-                        if (propInfo != null) {
-                            for (final String columnName : _columnNameList) {
-                                if (propInfo.equals(beanInfo.getPropInfo(columnName))) {
-                                    tmp.add(columnName);
-
-                                    continue outer;
-                                }
-                            }
-                        }
-
-                        tmp.add(idPropName);
-                        break;
-                    }
-                }
-            }
-
-            //noinspection SlowListContainsAll
-            if (_columnNameList.containsAll(tmp)) {
-                idPropNamesToUse = tmp;
-            }
-        }
+        final Collection<String> idPropNamesToUse = resolveIdColumnNames(beanInfo, idPropNames, _columnNameList);
 
         //noinspection SlowListContainsAll
         N.checkArgument(_columnNameList.containsAll(idPropNamesToUse), "Some id properties {} are not found in Dataset: {} for bean {}", idPropNamesToUse,
                 _columnNameList, ClassUtil.getSimpleClassName(rowType));
 
         return toEntities(beanInfo, 0, size(), idPropNamesToUse, selectPropNames, prefixAndFieldNameMap, true, false, rowType, null);
+    }
+
+    private static Collection<String> resolveIdColumnNames(final BeanInfo beanInfo, final Collection<String> idPropNames,
+            final List<String> availableColumnNames) {
+        //noinspection SlowListContainsAll
+        if (availableColumnNames.containsAll(idPropNames)) {
+            return idPropNames;
+        }
+
+        final List<String> tmp = new ArrayList<>(idPropNames.size());
+        PropInfo propInfo = null;
+
+        outer: for (final String idPropName : idPropNames) { //NOSONAR
+            if (availableColumnNames.contains(idPropName)) {
+                tmp.add(idPropName);
+            } else {
+                propInfo = beanInfo.getPropInfo(idPropName);
+
+                if (propInfo != null && propInfo.columnName.isPresent() && availableColumnNames.contains(propInfo.columnName.get())) {
+                    tmp.add(propInfo.columnName.get());
+                } else {
+                    for (final String columnName : availableColumnNames) {
+                        if (columnName.equalsIgnoreCase(idPropName)) {
+                            tmp.add(columnName);
+
+                            continue outer;
+                        }
+                    }
+
+                    if (propInfo != null) {
+                        for (final String columnName : availableColumnNames) {
+                            if (propInfo.equals(beanInfo.getPropInfo(columnName))) {
+                                tmp.add(columnName);
+
+                                continue outer;
+                            }
+                        }
+                    }
+
+                    tmp.add(idPropName);
+                    break;
+                }
+            }
+        }
+
+        //noinspection SlowListContainsAll
+        return availableColumnNames.containsAll(tmp) ? tmp : idPropNames;
     }
 
     /**
@@ -5602,11 +5846,11 @@ public final class RowDataset implements Dataset, Cloneable {
 
         final int[] idColumnIndexes = N.isEmpty(idPropNames) ? N.EMPTY_INT_ARRAY : checkColumnNames(idPropNames);
         // An empty selection is valid only when this Dataset has no columns.
-        checkColumnNames(columnNames);
+        final int[] columnIndexes = checkColumnNames(columnNames);
         N.checkArgNotNull(rowType, cs.rowType);
 
         final int rowCount = toRowIndex - fromRowIndex;
-        final int columnCount = columnNames.size();
+        final int columnCount = columnIndexes.length;
         final boolean ignoreUnmatchedProperty = missingPropertyPolicy == MissingPropertyPolicy.IGNORE;
 
         final Object[] resultEntities = new Object[rowCount];
@@ -5621,7 +5865,8 @@ public final class RowDataset implements Dataset, Cloneable {
                 continue;
             }
             if (idColumnIndexes.length == 0) {
-                resultEntities[i] = rowSupplier == null ? beanInfo.createBeanResult() : checkSupplierResult(rowSupplier.apply(columnCount), "rowSupplier");
+                resultEntities[i] = rowSupplier == null ? beanInfo.createBeanResult()
+                        : rowType.cast(checkSupplierResult(rowSupplier.apply(columnCount), "rowSupplier"));
                 continue;
             }
             Object key;
@@ -5649,7 +5894,7 @@ public final class RowDataset implements Dataset, Cloneable {
                     : beansByParent.computeIfAbsent(parentEntities[i], unused -> new LinkedHashMap<>());
             Object bean = identities.get(key);
             if (bean == null) {
-                bean = rowSupplier == null ? beanInfo.createBeanResult() : checkSupplierResult(rowSupplier.apply(columnCount), "rowSupplier");
+                bean = rowSupplier == null ? beanInfo.createBeanResult() : rowType.cast(checkSupplierResult(rowSupplier.apply(columnCount), "rowSupplier"));
                 identities.put(key, bean);
             }
             resultEntities[i] = bean;
@@ -5662,12 +5907,13 @@ public final class RowDataset implements Dataset, Cloneable {
         int curColumnIndex = 0;
         PropInfo propInfo = null;
 
-        for (final String propName : columnNames) {
+        for (int colPos = 0; colPos < columnCount; colPos++) {
+            curColumnIndex = columnIndexes[colPos];
+            final String propName = _columnNameList.get(curColumnIndex);
             if (mergedPropNames.contains(propName)) {
                 continue;
             }
 
-            curColumnIndex = checkColumnName(propName);
             curColumn = _columnList.get(curColumnIndex);
 
             propInfo = beanInfo.getPropInfo(propName);
@@ -5683,7 +5929,15 @@ public final class RowDataset implements Dataset, Cloneable {
             } else {
                 final int idx = propName.indexOf(PROP_NAME_SEPARATOR);
 
-                if (idx <= 0) {
+                // Bug fix: a trailing separator ("addr.") names no nested property. Previously (r141) only idx <= 0 was
+                // rejected, so "addr." went on to the prefix lookup and failed whatever the missing-property policy: when
+                // "addr" is a bean-typed (or bean-collection) property the nested scan gave the nested Dataset a column
+                // named "" -> IllegalArgumentException "Empty column name found in: [...]"; when "addr" is a property of
+                // any other type -> UnsupportedOperationException "Property: addr in class: ... is not a bean type". (A
+                // prefix naming no property at all was already handled as unmatched.) Now it is an unmatched property like
+                // any other unknown name in all three cases: the column is ignored under MissingPropertyPolicy.IGNORE, and
+                // IllegalArgumentException "Property addr. is not found in class: ..." is thrown under ERROR.
+                if (idx <= 0 || idx == propName.length() - 1) {
                     if (ignoreUnmatchedProperty) {
                         continue;
                     }
@@ -5719,14 +5973,18 @@ public final class RowDataset implements Dataset, Cloneable {
                 String newColumnName = null;
                 int columnIndex = 0;
 
-                for (final String columnName : columnNames) {
+                for (int nestedPos = colPos; nestedPos < columnCount; nestedPos++) {
+                    columnIndex = columnIndexes[nestedPos];
+                    final String columnName = _columnNameList.get(columnIndex);
                     if (mergedPropNames.contains(columnName)) {
                         continue;
                     }
 
-                    columnIndex = checkColumnName(columnName);
-
-                    if (columnName.length() > idx && columnName.charAt(idx) == PROP_NAME_SEPARATOR && columnName.startsWith(prefix)) {
+                    // "> idx + 1" (previously "> idx"): a sibling column that is just the prefix plus a trailing
+                    // separator ("addr.") has no nested name; accepting it added a column named "" to the nested Dataset,
+                    // whose construction then failed with IllegalArgumentException "Empty column name found in: [...]".
+                    // It is now left for the unmatched-property handling above (ignored, or IAE under ERROR).
+                    if (columnName.length() > idx + 1 && columnName.charAt(idx) == PROP_NAME_SEPARATOR && columnName.startsWith(prefix)) {
                         newColumnName = columnName.substring(idx + 1);
                         newTmpColumnNameList.add(newColumnName);
                         newTmpColumnList.add(_columnList.get(columnIndex));
@@ -5742,10 +6000,35 @@ public final class RowDataset implements Dataset, Cloneable {
                 final RowDataset tmp = new RowDataset(newTmpColumnNameList, newTmpColumnList, null, true);
                 tmp.missingPropertyPolicy = missingPropertyPolicy;
 
-                final boolean isToMerge = mergeResult && N.notEmpty(newPropEntityIdNames) && tmp._columnNameList.containsAll(newPropEntityIdNames);
-                final boolean[] allNullNestedRow = mergeResult ? allNullRows(newTmpColumnList, fromRowIndex, toRowIndex) : null;
-                final List<?> propValueList = tmp.toEntities(propBeanInfo, fromRowIndex, toRowIndex, isToMerge ? newPropEntityIdNames : null,
-                        tmp._columnNameList, prefixAndFieldNameMap, isToMerge, true, propBeanClass, null, mergeResult ? resultEntities : null);
+                final Collection<String> resolvedNestedIdNames = mergeResult && N.notEmpty(newPropEntityIdNames)
+                        ? resolveIdColumnNames(propBeanInfo, newPropEntityIdNames, tmp._columnNameList)
+                        : null;
+                //noinspection SlowListContainsAll
+                final boolean isToMerge = mergeResult && N.notEmpty(resolvedNestedIdNames) && tmp._columnNameList.containsAll(resolvedNestedIdNames)
+                        && !N.containsDuplicates(resolvedNestedIdNames);
+                // Fix (review 2026-11-26): mask all-null nested rows at every depth of a merging conversion. The recursive call
+                // below gets isToMerge as its mergeResult, so keying the masking on mergeResult alone lost it under a child
+                // that is not itself merged (no id columns): toMergedEntities built Gc(null) for an all-null grandchild where
+                // an all-null child is left null. parentEntities is non-null exactly when the conversion is a merging one.
+                final boolean maskAllNullNestedRows = mergeResult || parentEntities != null;
+                final boolean[] allNullNestedRow = maskAllNullNestedRows ? allNullRows(newTmpColumnList, fromRowIndex, toRowIndex) : null;
+                Object[] nestedParentEntities = maskAllNullNestedRows ? resultEntities : null;
+
+                if (allNullNestedRow != null) {
+                    // Mask out all-null LEFT-JOIN nested rows so child/grandchild beans are never constructed or finished for them.
+                    for (int i = 0, len = allNullNestedRow.length; i < len; i++) {
+                        if (allNullNestedRow[i] && resultEntities[i] != null) {
+                            if (nestedParentEntities == resultEntities) {
+                                nestedParentEntities = resultEntities.clone();
+                            }
+
+                            nestedParentEntities[i] = null;
+                        }
+                    }
+                }
+
+                final List<?> propValueList = tmp.toEntities(propBeanInfo, fromRowIndex, toRowIndex, isToMerge ? resolvedNestedIdNames : null,
+                        tmp._columnNameList, prefixAndFieldNameMap, isToMerge, true, propBeanClass, null, nestedParentEntities);
 
                 if (propInfo.type.isCollection()) {
                     Collection<Object> c = null;
@@ -5866,6 +6149,21 @@ public final class RowDataset implements Dataset, Cloneable {
     }
 
     private PropInfo getPropInfoByPrefix(final BeanInfo beanInfo, final String prefix, final Map<String, String> prefixAndFieldNameMap) {
+        return getPropInfoByPrefix(beanInfo, prefix, prefixAndFieldNameMap, _columnNameList);
+    }
+
+    /**
+     * Resolves the bean property that a column-name prefix refers to.
+     *
+     * @param beanInfo the bean whose property is resolved
+     * @param prefix the column-name part before the first separator
+     * @param prefixAndFieldNameMap the caller's explicit prefix-to-property mapping, may be {@code null}
+     * @param levelColumnNames the column names of the current nesting level (the plural fallback {@code prefix + "s"} /
+     *        {@code prefix + "es"} is rejected when one of them already uses that plural as its own prefix)
+     * @return the matching property, or {@code null} if none matches
+     */
+    private static PropInfo getPropInfoByPrefix(final BeanInfo beanInfo, final String prefix, final Map<String, String> prefixAndFieldNameMap,
+            final List<String> levelColumnNames) {
         // The caller's explicit prefix mapping wins over a property that merely has the prefix's name: consulting it
         // only after that lookup silently ignored {address -> addressInfo} whenever the bean also had an "address"
         // property (a String one then failed with "not a bean type"; a bean one silently received the data).
@@ -5889,14 +6187,14 @@ public final class RowDataset implements Dataset, Cloneable {
             final int len = prefix.length() + 1;
 
             if (propInfo != null && (propInfo.type.isBean() || (propInfo.type.isCollection() && propInfo.type.elementType().isBean()))
-                    && N.noneMatch(_columnNameList, it -> it.length() > len && it.charAt(len) == '.' && Strings.startsWithIgnoreCase(it, prefix + "s."))) {
+                    && N.noneMatch(levelColumnNames, it -> it.length() > len && it.charAt(len) == '.' && Strings.startsWithIgnoreCase(it, prefix + "s."))) {
                 // good
             } else {
                 propInfo = beanInfo.getPropInfo(prefix + "es"); // Trying to do something smart?
                 final int len2 = prefix.length() + 2;
 
                 if (propInfo != null && (propInfo.type.isBean() || (propInfo.type.isCollection() && propInfo.type.elementType().isBean())) && N
-                        .noneMatch(_columnNameList, it -> it.length() > len2 && it.charAt(len2) == '.' && Strings.startsWithIgnoreCase(it, prefix + "es."))) {
+                        .noneMatch(levelColumnNames, it -> it.length() > len2 && it.charAt(len2) == '.' && Strings.startsWithIgnoreCase(it, prefix + "es."))) {
                     // good
                 } else {
                     // Sorry, have done all I can do.
@@ -5960,10 +6258,12 @@ public final class RowDataset implements Dataset, Cloneable {
         final int valueColumnIndex = checkColumnName(valueColumnName);
         N.checkArgNotNull(supplier, cs.supplier);
 
+        final List<Object> keyColumn = _columnList.get(keyColumnIndex);
+        final List<Object> valueColumn = _columnList.get(valueColumnIndex);
         final M resultMap = checkSupplierResult(supplier.apply(toRowIndex - fromRowIndex), "supplier");
 
         for (int rowIndex = fromRowIndex; rowIndex < toRowIndex; rowIndex++) {
-            resultMap.put((K) _columnList.get(keyColumnIndex).get(rowIndex), (V) _columnList.get(valueColumnIndex).get(rowIndex));
+            resultMap.put((K) keyColumn.get(rowIndex), (V) valueColumn.get(rowIndex));
         }
 
         return resultMap;
@@ -6031,7 +6331,6 @@ public final class RowDataset implements Dataset, Cloneable {
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
      * @throws RuntimeException {@inheritDoc}
      */
-    @SuppressWarnings("rawtypes")
     @Override
     public <K, V, M extends Map<K, V>> M toMap(final int fromRowIndex, final int toRowIndex, final String keyColumnName,
             final Collection<String> valueColumnNames, final Class<? extends V> rowType, final IntFunction<? extends M> supplier)
@@ -6045,54 +6344,67 @@ public final class RowDataset implements Dataset, Cloneable {
 
         final Type<?> valueType = Type.of(rowType);
         final int valueColumnCount = valueColumnIndexes.length;
+        final List<Object> keyColumn = _columnList.get(keyColumnIndex);
+        final List<Object>[] valueColumns = new List[valueColumnCount];
+        for (int i = 0; i < valueColumnCount; i++) {
+            valueColumns[i] = _columnList.get(valueColumnIndexes[i]);
+        }
         final Map<Object, Object> resultMap = (Map<Object, Object>) checkSupplierResult(supplier.apply(toRowIndex - fromRowIndex), "supplier");
 
         if (valueType.isObjectArray()) {
+            final Class<?> componentType = rowType.getComponentType();
             Object[] value = null;
 
             for (int rowIndex = fromRowIndex; rowIndex < toRowIndex; rowIndex++) {
-                value = N.newArray(rowType.getComponentType(), valueColumnCount);
+                value = N.newArray(componentType, valueColumnCount);
 
                 for (int i = 0; i < valueColumnCount; i++) {
-                    value[i] = _columnList.get(valueColumnIndexes[i]).get(rowIndex);
+                    value[i] = valueColumns[i].get(rowIndex);
                 }
 
-                resultMap.put(_columnList.get(keyColumnIndex).get(rowIndex), value);
+                resultMap.put(keyColumn.get(rowIndex), value);
             }
         } else if (valueType.isCollection()) {
-            final IntFunction<? extends Collection<Object>> valueSupplier = (IntFunction<? extends Collection<Object>>) (IntFunction<?>) IntFunctions
-                    .ofCollection((Class<? extends Collection>) rowType);
+            final Function<Object, Object> rowFinisher = createRowFinisher(rowType);
+            final IntFunction<? extends Collection<Object>> valueSupplier = (IntFunction<? extends Collection<Object>>) createRowSupplier(rowType, valueType);
             Collection<Object> value = null;
 
             for (int rowIndex = fromRowIndex; rowIndex < toRowIndex; rowIndex++) {
                 value = checkSupplierResult(valueSupplier.apply(valueColumnCount), "rowSupplier");
 
-                for (final int columnIndex : valueColumnIndexes) {
-                    value.add(_columnList.get(columnIndex).get(rowIndex));
+                for (int i = 0; i < valueColumnCount; i++) {
+                    value.add(valueColumns[i].get(rowIndex));
                 }
 
-                resultMap.put(_columnList.get(keyColumnIndex).get(rowIndex), value);
+                resultMap.put(keyColumn.get(rowIndex), rowFinisher == null ? value : rowFinisher.apply(value));
             }
         } else if (valueType.isMap()) {
-            final IntFunction<? extends Map<String, Object>> valueSupplier = (IntFunction<? extends Map<String, Object>>) (IntFunction<?>) IntFunctions
-                    .ofMap((Class<? extends Map>) rowType);
+            final Function<Object, Object> rowFinisher = createRowFinisher(rowType);
+            final IntFunction<? extends Map<String, Object>> valueSupplier = (IntFunction<? extends Map<String, Object>>) createRowSupplier(rowType, valueType);
+            final String[] mapKeyNames = new String[valueColumnCount];
+            for (int i = 0; i < valueColumnCount; i++) {
+                mapKeyNames[i] = _columnNameList.get(valueColumnIndexes[i]);
+            }
             Map<String, Object> value = null;
 
             for (int rowIndex = fromRowIndex; rowIndex < toRowIndex; rowIndex++) {
                 value = checkSupplierResult(valueSupplier.apply(valueColumnCount), "rowSupplier");
 
-                for (final int columnIndex : valueColumnIndexes) {
-                    value.put(_columnNameList.get(columnIndex), _columnList.get(columnIndex).get(rowIndex));
+                for (int i = 0; i < valueColumnCount; i++) {
+                    value.put(mapKeyNames[i], valueColumns[i].get(rowIndex));
                 }
 
-                resultMap.put(_columnList.get(keyColumnIndex).get(rowIndex), value);
+                resultMap.put(keyColumn.get(rowIndex), rowFinisher == null ? value : rowFinisher.apply(value));
             }
         } else if (valueType.isBean()) {
+            // Fix (review 2026-11-26): the BeanInfo and the row plan are built even for an empty range, so an invalid bean
+            // class or an unmappable selection is rejected on an empty range too, as r148 and toList(0, 0, rowType) do
+            // (it returned an empty map instead).
             final BeanInfo beanInfo = ParserUtil.getBeanInfo(rowType);
+            final BeanRowPlan beanRowPlan = compileBeanRowPlan(beanInfo, rowType, valueColumnIndexes, valueColumns, null);
 
             for (int rowIndex = fromRowIndex; rowIndex < toRowIndex; rowIndex++) {
-                final Object value = getRow(rowIndex, valueColumnIndexes, valueColumnCount, null, beanInfo, rowType, (Type) valueType, null);
-                resultMap.put(_columnList.get(keyColumnIndex).get(rowIndex), value);
+                resultMap.put(keyColumn.get(rowIndex), beanRowPlan.readRow(rowIndex, null, valueColumnCount));
             }
         } else {
             throw new IllegalArgumentException(
@@ -6108,7 +6420,7 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws ArrayStoreException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or record, a selected read-only property cannot accept its value,
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
      * @throws RuntimeException {@inheritDoc}
      */
@@ -6124,7 +6436,7 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws ArrayStoreException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or record, a selected read-only property cannot accept its value,
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
      * @throws RuntimeException {@inheritDoc}
      */
@@ -6142,7 +6454,7 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws ArrayStoreException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or record, a selected read-only property cannot accept its value,
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
      * @throws RuntimeException {@inheritDoc}
      */
@@ -6160,7 +6472,7 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws ArrayStoreException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or record, a selected read-only property cannot accept its value,
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
      * @throws RuntimeException {@inheritDoc}
      */
@@ -6179,9 +6491,23 @@ public final class RowDataset implements Dataset, Cloneable {
         final V firstRow = checkSupplierResult(rowSupplier.apply(valueColumnCount), "rowSupplier");
 
         final Class<V> rowClass = (Class<V>) firstRow.getClass();
+        checkSupportedRowType(rowClass, cs.rowSupplier);
         final Type<?> valueType = Type.of(rowClass);
+        if (valueType.isObjectArray()) {
+            checkObjectArrayCapacity((Object[]) firstRow, valueColumnCount, "rowSupplier");
+        }
+        final BeanInfo beanInfo = valueType.isBean() ? ParserUtil.getBeanInfo(rowClass) : null;
+        if (beanInfo != null && beanInfo.isImmutable) {
+            throw new UnsupportedOperationException("Immutable bean or record cannot be populated via rowSupplier: " + rowClass);
+        }
+
         final IntFunction<? extends V> rowSupplierToUse = reuseFirstSuppliedRow(firstRow, rowSupplier);
         final Map<Object, Object> resultMap = (Map<Object, Object>) checkSupplierResult(supplier.apply(toRowIndex - fromRowIndex), "supplier");
+        final List<Object> keyColumn = _columnList.get(keyColumnIndex);
+        final List<Object>[] valueColumns = new List[valueColumnCount];
+        for (int i = 0; i < valueColumnCount; i++) {
+            valueColumns[i] = _columnList.get(valueColumnIndexes[i]);
+        }
 
         if (valueType.isObjectArray()) {
             Object[] value = null;
@@ -6190,10 +6516,10 @@ public final class RowDataset implements Dataset, Cloneable {
                 value = checkObjectArrayCapacity((Object[]) rowSupplierToUse.apply(valueColumnCount), valueColumnCount, "rowSupplier");
 
                 for (int i = 0; i < valueColumnCount; i++) {
-                    value[i] = _columnList.get(valueColumnIndexes[i]).get(rowIndex);
+                    value[i] = valueColumns[i].get(rowIndex);
                 }
 
-                resultMap.put(_columnList.get(keyColumnIndex).get(rowIndex), value);
+                resultMap.put(keyColumn.get(rowIndex), value);
             }
         } else if (valueType.isCollection()) {
             Collection<Object> value = null;
@@ -6201,31 +6527,34 @@ public final class RowDataset implements Dataset, Cloneable {
             for (int rowIndex = fromRowIndex; rowIndex < toRowIndex; rowIndex++) {
                 value = (Collection<Object>) rowSupplierToUse.apply(valueColumnCount);
 
-                for (final int columnIndex : valueColumnIndexes) {
-                    value.add(_columnList.get(columnIndex).get(rowIndex));
+                for (int i = 0; i < valueColumnCount; i++) {
+                    value.add(valueColumns[i].get(rowIndex));
                 }
 
-                resultMap.put(_columnList.get(keyColumnIndex).get(rowIndex), value);
+                resultMap.put(keyColumn.get(rowIndex), value);
             }
         } else if (valueType.isMap()) {
+            final String[] mapKeyNames = new String[valueColumnCount];
+            for (int i = 0; i < valueColumnCount; i++) {
+                mapKeyNames[i] = _columnNameList.get(valueColumnIndexes[i]);
+            }
             Map<String, Object> value = null;
 
             for (int rowIndex = fromRowIndex; rowIndex < toRowIndex; rowIndex++) {
                 value = (Map<String, Object>) rowSupplierToUse.apply(valueColumnCount);
 
-                for (final int columnIndex : valueColumnIndexes) {
-                    value.put(_columnNameList.get(columnIndex), _columnList.get(columnIndex).get(rowIndex));
+                for (int i = 0; i < valueColumnCount; i++) {
+                    value.put(mapKeyNames[i], valueColumns[i].get(rowIndex));
                 }
 
-                resultMap.put(_columnList.get(keyColumnIndex).get(rowIndex), value);
+                resultMap.put(keyColumn.get(rowIndex), value);
             }
         } else if (valueType.isBean()) {
-            final BeanInfo beanInfo = ParserUtil.getBeanInfo(rowClass);
+            final BeanRowPlan beanRowPlan = compileBeanRowPlan(beanInfo, rowClass, valueColumnIndexes, valueColumns, null);
 
             for (int rowIndex = fromRowIndex; rowIndex < toRowIndex; rowIndex++) {
-                // Use the row conversion path so nested records are constructed and nested collections replace defaults.
-                final Object value = getRow(rowIndex, valueColumnIndexes, valueColumnCount, null, beanInfo, rowClass, (Type<V>) valueType, rowSupplierToUse);
-                resultMap.put(_columnList.get(keyColumnIndex).get(rowIndex), value);
+                // Use the compiled row plan so nested records are constructed and nested collections replace defaults without per-row schema lookups.
+                resultMap.put(keyColumn.get(rowIndex), beanRowPlan.readRow(rowIndex, rowSupplierToUse, valueColumnCount));
             }
         } else {
             throw new IllegalArgumentException(
@@ -6267,7 +6596,11 @@ public final class RowDataset implements Dataset, Cloneable {
     @Override
     public <K, T> ListMultimap<K, T> toMultimap(final int fromRowIndex, final int toRowIndex, final String keyColumnName, final String valueColumnName)
             throws IndexOutOfBoundsException, IllegalArgumentException {
-        return toMultimap(fromRowIndex, toRowIndex, keyColumnName, valueColumnName, len -> N.newLinkedListMultimap());
+        // len is the ROW count, not the (unknown, usually far smaller) key count, so the key table is presized from it
+        // only up to 64 entries, like the other unknown-cardinality group maps here. (r141 ignored len and used
+        // N.newLinkedListMultimap(), i.e. a default-capacity LinkedHashMap key table.)
+        return toMultimap(fromRowIndex, toRowIndex, keyColumnName, valueColumnName,
+                len -> new ListMultimap<>(N.newLinkedHashMap(N.min(64, len)), ArrayList.class));
     }
 
     /**
@@ -6288,10 +6621,12 @@ public final class RowDataset implements Dataset, Cloneable {
         final int valueColumnIndex = checkColumnName(valueColumnName);
         N.checkArgNotNull(supplier, cs.supplier);
 
+        final List<Object> keyColumn = _columnList.get(keyColumnIndex);
+        final List<Object> valueColumn = _columnList.get(valueColumnIndex);
         final M resultMap = checkSupplierResult(supplier.apply(toRowIndex - fromRowIndex), "supplier");
 
         for (int rowIndex = fromRowIndex; rowIndex < toRowIndex; rowIndex++) {
-            resultMap.put((K) _columnList.get(keyColumnIndex).get(rowIndex), (T) _columnList.get(valueColumnIndex).get(rowIndex));
+            resultMap.put((K) keyColumn.get(rowIndex), (T) valueColumn.get(rowIndex));
         }
 
         return resultMap;
@@ -6345,7 +6680,10 @@ public final class RowDataset implements Dataset, Cloneable {
     public <K, T> ListMultimap<K, T> toMultimap(final int fromRowIndex, final int toRowIndex, final String keyColumnName,
             final Collection<String> valueColumnNames, final Class<? extends T> rowType) throws IndexOutOfBoundsException, IllegalArgumentException,
             ArrayStoreException, NullPointerException, ClassCastException, UnsupportedOperationException, RuntimeException {
-        return toMultimap(fromRowIndex, toRowIndex, keyColumnName, valueColumnNames, rowType, len -> N.newLinkedListMultimap());
+        // len is the row count, not the key count: presize the key table from it only up to 64 entries
+        // (see toMultimap(int, int, String, String); r141 ignored len and used N.newLinkedListMultimap()).
+        return toMultimap(fromRowIndex, toRowIndex, keyColumnName, valueColumnNames, rowType,
+                len -> new ListMultimap<>(N.newLinkedHashMap(N.min(64, len)), ArrayList.class));
     }
 
     /**
@@ -6359,7 +6697,6 @@ public final class RowDataset implements Dataset, Cloneable {
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
      * @throws RuntimeException {@inheritDoc}
      */
-    @SuppressWarnings("rawtypes")
     @Override
     public <K, T, V extends Collection<T>, M extends Multimap<K, T, V>> M toMultimap(final int fromRowIndex, final int toRowIndex, final String keyColumnName,
             final Collection<String> valueColumnNames, final Class<? extends T> rowType, final IntFunction<? extends M> supplier)
@@ -6373,55 +6710,68 @@ public final class RowDataset implements Dataset, Cloneable {
 
         final Type<?> valueType = Type.of(rowType);
         final int valueColumnCount = valueColumnIndexes.length;
+        final List<Object> keyColumn = _columnList.get(keyColumnIndex);
+        final List<Object>[] valueColumns = new List[valueColumnCount];
+        for (int i = 0; i < valueColumnCount; i++) {
+            valueColumns[i] = _columnList.get(valueColumnIndexes[i]);
+        }
 
         final M resultMap = checkSupplierResult(supplier.apply(toRowIndex - fromRowIndex), "supplier");
 
         if (valueType.isObjectArray()) {
+            final Class<?> componentType = rowType.getComponentType();
             Object[] value = null;
 
             for (int rowIndex = fromRowIndex; rowIndex < toRowIndex; rowIndex++) {
-                value = N.newArray(rowType.getComponentType(), valueColumnCount);
+                value = N.newArray(componentType, valueColumnCount);
 
                 for (int i = 0; i < valueColumnCount; i++) {
-                    value[i] = _columnList.get(valueColumnIndexes[i]).get(rowIndex);
+                    value[i] = valueColumns[i].get(rowIndex);
                 }
 
-                resultMap.put((K) _columnList.get(keyColumnIndex).get(rowIndex), (T) value);
+                resultMap.put((K) keyColumn.get(rowIndex), (T) value);
             }
         } else if (valueType.isCollection()) {
-            final IntFunction<? extends Collection<Object>> valueSupplier = (IntFunction<? extends Collection<Object>>) (IntFunction<?>) IntFunctions
-                    .ofCollection((Class<? extends Collection>) rowType);
+            final Function<Object, Object> rowFinisher = createRowFinisher(rowType);
+            final IntFunction<? extends Collection<Object>> valueSupplier = (IntFunction<? extends Collection<Object>>) createRowSupplier(rowType, valueType);
             Collection<Object> value = null;
 
             for (int rowIndex = fromRowIndex; rowIndex < toRowIndex; rowIndex++) {
                 value = checkSupplierResult(valueSupplier.apply(valueColumnCount), "rowSupplier");
 
-                for (final int columnIndex : valueColumnIndexes) {
-                    value.add(_columnList.get(columnIndex).get(rowIndex));
+                for (int i = 0; i < valueColumnCount; i++) {
+                    value.add(valueColumns[i].get(rowIndex));
                 }
 
-                resultMap.put((K) _columnList.get(keyColumnIndex).get(rowIndex), (T) value);
+                resultMap.put((K) keyColumn.get(rowIndex), (T) (rowFinisher == null ? value : rowFinisher.apply(value)));
             }
         } else if (valueType.isMap()) {
-            final IntFunction<? extends Map<String, Object>> valueSupplier = (IntFunction<? extends Map<String, Object>>) (IntFunction<?>) IntFunctions
-                    .ofMap((Class<? extends Map>) rowType);
+            final Function<Object, Object> rowFinisher = createRowFinisher(rowType);
+            final IntFunction<? extends Map<String, Object>> valueSupplier = (IntFunction<? extends Map<String, Object>>) createRowSupplier(rowType, valueType);
+            final String[] mapKeyNames = new String[valueColumnCount];
+            for (int i = 0; i < valueColumnCount; i++) {
+                mapKeyNames[i] = _columnNameList.get(valueColumnIndexes[i]);
+            }
             Map<String, Object> value = null;
 
             for (int rowIndex = fromRowIndex; rowIndex < toRowIndex; rowIndex++) {
                 value = checkSupplierResult(valueSupplier.apply(valueColumnCount), "rowSupplier");
 
-                for (final int columnIndex : valueColumnIndexes) {
-                    value.put(_columnNameList.get(columnIndex), _columnList.get(columnIndex).get(rowIndex));
+                for (int i = 0; i < valueColumnCount; i++) {
+                    value.put(mapKeyNames[i], valueColumns[i].get(rowIndex));
                 }
 
-                resultMap.put((K) _columnList.get(keyColumnIndex).get(rowIndex), (T) value);
+                resultMap.put((K) keyColumn.get(rowIndex), (T) (rowFinisher == null ? value : rowFinisher.apply(value)));
             }
         } else if (valueType.isBean()) {
+            // Fix (review 2026-11-26): the BeanInfo and the row plan are built even for an empty range, so an invalid bean
+            // class or an unmappable selection is rejected on an empty range too, as r148 and toList(0, 0, rowType) do
+            // (it returned an empty multimap instead).
             final BeanInfo beanInfo = ParserUtil.getBeanInfo(rowType);
+            final BeanRowPlan beanRowPlan = compileBeanRowPlan(beanInfo, rowType, valueColumnIndexes, valueColumns, null);
 
             for (int rowIndex = fromRowIndex; rowIndex < toRowIndex; rowIndex++) {
-                final Object value = getRow(rowIndex, valueColumnIndexes, valueColumnCount, null, beanInfo, rowType, (Type) valueType, null);
-                resultMap.put((K) _columnList.get(keyColumnIndex).get(rowIndex), (T) value);
+                resultMap.put((K) keyColumn.get(rowIndex), (T) beanRowPlan.readRow(rowIndex, null, valueColumnCount));
             }
         } else {
             throw new IllegalArgumentException(
@@ -6437,7 +6787,7 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws ArrayStoreException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or record, a selected read-only property cannot accept its value,
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
      * @throws RuntimeException {@inheritDoc}
      */
@@ -6454,7 +6804,7 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws ArrayStoreException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or record, a selected read-only property cannot accept its value,
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
      * @throws RuntimeException {@inheritDoc}
      */
@@ -6472,7 +6822,7 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws ArrayStoreException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or record, a selected read-only property cannot accept its value,
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
      * @throws RuntimeException {@inheritDoc}
      */
@@ -6480,7 +6830,10 @@ public final class RowDataset implements Dataset, Cloneable {
     public <K, T> ListMultimap<K, T> toMultimap(final int fromRowIndex, final int toRowIndex, final String keyColumnName,
             final Collection<String> valueColumnNames, final IntFunction<? extends T> rowSupplier) throws IndexOutOfBoundsException, IllegalArgumentException,
             ArrayStoreException, NullPointerException, ClassCastException, UnsupportedOperationException, RuntimeException {
-        return toMultimap(fromRowIndex, toRowIndex, keyColumnName, valueColumnNames, rowSupplier, len -> N.newLinkedListMultimap());
+        // len is the row count, not the key count: presize the key table from it only up to 64 entries
+        // (see toMultimap(int, int, String, String); r141 ignored len and used N.newLinkedListMultimap()).
+        return toMultimap(fromRowIndex, toRowIndex, keyColumnName, valueColumnNames, rowSupplier,
+                len -> new ListMultimap<>(N.newLinkedHashMap(N.min(64, len)), ArrayList.class));
     }
 
     /**
@@ -6490,7 +6843,7 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws ArrayStoreException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or record, a selected read-only property cannot accept its value,
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
      * @throws RuntimeException {@inheritDoc}
      */
@@ -6509,10 +6862,24 @@ public final class RowDataset implements Dataset, Cloneable {
         final T firstRow = checkSupplierResult(rowSupplier.apply(valueColumnCount), "rowSupplier");
 
         final Class<?> rowClass = firstRow.getClass();
+        checkSupportedRowType(rowClass, cs.rowSupplier);
         final Type<?> valueType = Type.of(rowClass);
+        if (valueType.isObjectArray()) {
+            checkObjectArrayCapacity((Object[]) firstRow, valueColumnCount, "rowSupplier");
+        }
+        final BeanInfo beanInfo = valueType.isBean() ? ParserUtil.getBeanInfo(rowClass) : null;
+        if (beanInfo != null && beanInfo.isImmutable) {
+            throw new UnsupportedOperationException("Immutable bean or record cannot be populated via rowSupplier: " + rowClass);
+        }
+
         final IntFunction<? extends T> rowSupplierToUse = reuseFirstSuppliedRow(firstRow, rowSupplier);
 
         final M resultMap = checkSupplierResult(supplier.apply(toRowIndex - fromRowIndex), "supplier");
+        final List<Object> keyColumn = _columnList.get(keyColumnIndex);
+        final List<Object>[] valueColumns = new List[valueColumnCount];
+        for (int i = 0; i < valueColumnCount; i++) {
+            valueColumns[i] = _columnList.get(valueColumnIndexes[i]);
+        }
 
         if (valueType.isObjectArray()) {
             Object[] value = null;
@@ -6521,10 +6888,10 @@ public final class RowDataset implements Dataset, Cloneable {
                 value = checkObjectArrayCapacity((Object[]) rowSupplierToUse.apply(valueColumnCount), valueColumnCount, "rowSupplier");
 
                 for (int i = 0; i < valueColumnCount; i++) {
-                    value[i] = _columnList.get(valueColumnIndexes[i]).get(rowIndex);
+                    value[i] = valueColumns[i].get(rowIndex);
                 }
 
-                resultMap.put((K) _columnList.get(keyColumnIndex).get(rowIndex), (T) value);
+                resultMap.put((K) keyColumn.get(rowIndex), (T) value);
             }
         } else if (valueType.isCollection()) {
             Collection<Object> value = null;
@@ -6532,32 +6899,34 @@ public final class RowDataset implements Dataset, Cloneable {
             for (int rowIndex = fromRowIndex; rowIndex < toRowIndex; rowIndex++) {
                 value = (Collection<Object>) rowSupplierToUse.apply(valueColumnCount);
 
-                for (final int columnIndex : valueColumnIndexes) {
-                    value.add(_columnList.get(columnIndex).get(rowIndex));
+                for (int i = 0; i < valueColumnCount; i++) {
+                    value.add(valueColumns[i].get(rowIndex));
                 }
 
-                resultMap.put((K) _columnList.get(keyColumnIndex).get(rowIndex), (T) value);
+                resultMap.put((K) keyColumn.get(rowIndex), (T) value);
             }
         } else if (valueType.isMap()) {
+            final String[] mapKeyNames = new String[valueColumnCount];
+            for (int i = 0; i < valueColumnCount; i++) {
+                mapKeyNames[i] = _columnNameList.get(valueColumnIndexes[i]);
+            }
             Map<String, Object> value = null;
 
             for (int rowIndex = fromRowIndex; rowIndex < toRowIndex; rowIndex++) {
                 value = (Map<String, Object>) rowSupplierToUse.apply(valueColumnCount);
 
-                for (final int columnIndex : valueColumnIndexes) {
-                    value.put(_columnNameList.get(columnIndex), _columnList.get(columnIndex).get(rowIndex));
+                for (int i = 0; i < valueColumnCount; i++) {
+                    value.put(mapKeyNames[i], valueColumns[i].get(rowIndex));
                 }
 
-                resultMap.put((K) _columnList.get(keyColumnIndex).get(rowIndex), (T) value);
+                resultMap.put((K) keyColumn.get(rowIndex), (T) value);
             }
         } else if (valueType.isBean()) {
-            final BeanInfo beanInfo = ParserUtil.getBeanInfo(rowClass);
+            final BeanRowPlan beanRowPlan = compileBeanRowPlan(beanInfo, rowClass, valueColumnIndexes, valueColumns, null);
 
             for (int rowIndex = fromRowIndex; rowIndex < toRowIndex; rowIndex++) {
                 // Keep supplied roots while sharing the nested bean construction and collection replacement rules.
-                final T value = getRow(rowIndex, valueColumnIndexes, valueColumnCount, null, beanInfo, (Class<T>) rowClass, (Type<T>) valueType,
-                        rowSupplierToUse);
-                resultMap.put((K) _columnList.get(keyColumnIndex).get(rowIndex), value);
+                resultMap.put((K) keyColumn.get(rowIndex), (T) beanRowPlan.readRow(rowIndex, rowSupplierToUse, valueColumnCount));
             }
         } else {
             throw new IllegalArgumentException(
@@ -6565,6 +6934,178 @@ public final class RowDataset implements Dataset, Cloneable {
         }
 
         return resultMap;
+    }
+
+    private BeanRowPlan compileBeanRowPlan(final BeanInfo beanInfo, final Class<?> rowClass, final int[] columnIndexes, final List<Object>[] columns,
+            final Map<String, String> prefixAndFieldNameMap) {
+        final int columnCount = columnIndexes.length;
+        final String[] columnNames = new String[columnCount];
+
+        for (int i = 0; i < columnCount; i++) {
+            columnNames[i] = _columnNameList.get(columnIndexes[i]);
+        }
+
+        return compileBeanRowPlan(beanInfo, rowClass, columnNames, columns, prefixAndFieldNameMap, _columnNameList);
+    }
+
+    /**
+     * @param levelColumnNames the column names of this nesting level, consulted by the plural prefix fallback: this dataset's
+     *        column names at the top level, the stripped nested column names below it (as getRow/toList see them)
+     */
+    @SuppressWarnings("unchecked")
+    private BeanRowPlan compileBeanRowPlan(final BeanInfo beanInfo, final Class<?> rowClass, final String[] columnNames, final List<Object>[] columns,
+            final Map<String, String> prefixAndFieldNameMap, final List<String> levelColumnNames) {
+        final int columnCount = columnNames.length;
+        final boolean ignoreUnmatchedProperty = missingPropertyPolicy == MissingPropertyPolicy.IGNORE;
+        final List<PropInfo> props = new ArrayList<>(columnCount);
+        final List<List<Object>> cols = new ArrayList<>(columnCount);
+        final List<NestedBeanPlan> nested = new ArrayList<>(columnCount);
+        boolean hasNested = false;
+        Set<String> mergedPropNames = null;
+
+        for (int i = 0; i < columnCount; i++) {
+            final String propName = columnNames[i];
+
+            if (mergedPropNames != null && mergedPropNames.contains(propName)) {
+                continue;
+            }
+
+            PropInfo propInfo = beanInfo.getPropInfo(propName);
+
+            if (propInfo != null) {
+                props.add(propInfo);
+                cols.add(columns[i]);
+                nested.add(null);
+            } else {
+                final int idx = propName.indexOf(PROP_NAME_SEPARATOR);
+
+                if (idx <= 0 || idx == propName.length() - 1) {
+                    if (ignoreUnmatchedProperty) {
+                        continue;
+                    }
+
+                    throw new IllegalArgumentException("Property " + propName + " is not found in class: " + rowClass);
+                }
+
+                final String realPropName = propName.substring(0, idx);
+                // Fix (review 2026-11-26): resolve the plural prefix fallback against this level's column names. The plan
+                // used to consult this dataset's top-level column names at every depth, so "b.item.name" with a top-level
+                // "items.name" column rejected BB.items and toMap/toMultimap gave BB(null) where getRow/toList/stream
+                // (which resolve each level on a nested Dataset of the stripped names) give BB([Item(y)]).
+                propInfo = getPropInfoByPrefix(beanInfo, realPropName, prefixAndFieldNameMap, levelColumnNames);
+
+                if (propInfo == null) {
+                    if (ignoreUnmatchedProperty) {
+                        continue;
+                    } else {
+                        throw new IllegalArgumentException("Property " + propName + " is not found in class: " + rowClass);
+                    }
+                }
+
+                final Type<Object> propBeanType = propInfo.type.isCollection() ? (Type<Object>) propInfo.type.elementType() : propInfo.type;
+
+                if (!propBeanType.isBean()) {
+                    throw new UnsupportedOperationException("Property: " + propInfo.name + " in class: " + rowClass + " is not a bean type");
+                }
+
+                final Class<Object> propBeanClass = propBeanType.javaType();
+                final BeanInfo propBeanInfo = ParserUtil.getBeanInfo(propBeanType.reflectType());
+                final List<String> nestedColNames = new ArrayList<>();
+                final List<List<Object>> nestedCols = new ArrayList<>();
+
+                if (mergedPropNames == null) {
+                    mergedPropNames = new HashSet<>();
+                }
+
+                for (int j = i; j < columnCount; j++) {
+                    final String columnName = columnNames[j];
+
+                    if (mergedPropNames.contains(columnName)) {
+                        continue;
+                    }
+
+                    if (columnName.length() > idx + 1 && columnName.charAt(idx) == PROP_NAME_SEPARATOR && columnName.startsWith(realPropName)) {
+                        nestedColNames.add(columnName.substring(idx + 1));
+                        nestedCols.add(columns[j]);
+                        mergedPropNames.add(columnName);
+                    }
+                }
+
+                final BeanRowPlan nestedPlan = compileBeanRowPlan(propBeanInfo, propBeanClass, nestedColNames.toArray(new String[0]),
+                        nestedCols.toArray(new List[0]), prefixAndFieldNameMap, nestedColNames);
+                props.add(propInfo);
+                cols.add(null);
+                nested.add(new NestedBeanPlan(propInfo, propInfo.type.isCollection(), nestedPlan));
+                hasNested = true;
+            }
+        }
+
+        return new BeanRowPlan(beanInfo, rowClass, props.toArray(new PropInfo[0]), cols.toArray(new List[0]),
+                hasNested ? nested.toArray(new NestedBeanPlan[0]) : null);
+    }
+
+    private static final class BeanRowPlan {
+        private final BeanInfo beanInfo;
+        private final Class<?> rowClass;
+        private final PropInfo[] props;
+        private final List<Object>[] columns;
+        private final NestedBeanPlan[] nestedPlans;
+
+        BeanRowPlan(final BeanInfo beanInfo, final Class<?> rowClass, final PropInfo[] props, final List<Object>[] columns,
+                final NestedBeanPlan[] nestedPlans) {
+            this.beanInfo = beanInfo;
+            this.rowClass = rowClass;
+            this.props = props;
+            this.columns = columns;
+            this.nestedPlans = nestedPlans;
+        }
+
+        @SuppressWarnings("rawtypes")
+        Object readRow(final int rowIndex, final IntFunction<?> rowSupplier, final int columnCount) {
+            Object result = rowSupplier == null ? beanInfo.createBeanResult() : rowClass.cast(rowSupplier.apply(columnCount));
+
+            if (nestedPlans == null) {
+                for (int i = 0, len = props.length; i < len; i++) {
+                    setConvertedPropValue(props[i], result, columns[i].get(rowIndex));
+                }
+            } else {
+                for (int i = 0, len = props.length; i < len; i++) {
+                    final NestedBeanPlan nested = nestedPlans[i];
+
+                    if (nested == null) {
+                        setConvertedPropValue(props[i], result, columns[i].get(rowIndex));
+                    } else {
+                        final Object propValue = nested.plan.readRow(rowIndex, null, 0);
+
+                        if (nested.isCollection) {
+                            final Collection<Object> c = N.newCollection((Class) nested.propInfo.clazz);
+                            c.add(propValue);
+                            nested.propInfo.setPropValue(result, c);
+                        } else {
+                            nested.propInfo.setPropValue(result, propValue);
+                        }
+                    }
+                }
+            }
+
+            if (rowSupplier == null) {
+                result = beanInfo.finishBeanResult(result);
+            }
+
+            return result;
+        }
+    }
+
+    private static final class NestedBeanPlan {
+        private final PropInfo propInfo;
+        private final boolean isCollection;
+        private final BeanRowPlan plan;
+
+        NestedBeanPlan(final PropInfo propInfo, final boolean isCollection, final BeanRowPlan plan) {
+            this.propInfo = propInfo;
+            this.isCollection = isCollection;
+            this.plan = plan;
+        }
     }
 
     /**
@@ -6689,46 +7230,157 @@ public final class RowDataset implements Dataset, Cloneable {
         return new IllegalArgumentException("Cannot export " + (json ? "JSON" : "XML") + ": invalid value at row " + row + ", column '" + column + "'");
     }
 
+    private static boolean startsWith(final char[] buf, final int len, final int offset, final String prefix) {
+        final int prefixLen = prefix.length();
+
+        if (offset + prefixLen > len) {
+            return false;
+        }
+
+        for (int i = 0; i < prefixLen; i++) {
+            if (buf[offset + i] != prefix.charAt(i)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static int indexOfChar(final char[] buf, final int len, final char target, final int fromIndex) {
+        for (int i = fromIndex; i < len; i++) {
+            if (buf[i] == target) {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
     private static void checkXmlCharacters(final String text, final boolean serialized, final int row, final String column) {
-        boolean literal = false;
-        for (int i = 0; i < text.length();) {
-            final int cp = text.codePointAt(i);
+        if (!serialized) {
+            for (int i = 0, len = text.length(); i < len;) {
+                final int cp = text.codePointAt(i);
+                if (!isXmlCharacter(cp)) {
+                    throw invalidExportValue(false, row, column);
+                }
+                i += Character.charCount(cp);
+            }
+            return;
+        }
+
+        final char[] buf = text.toCharArray();
+        checkXmlCharacters(buf, buf.length, true, row, column);
+    }
+
+    private static void checkXmlCharacters(final char[] buf, final int len, final boolean serialized, final int row, final String column) {
+        boolean inCdata = false;
+        boolean inComment = false;
+        boolean inPi = false;
+        for (int i = 0; i < len;) {
+            final int cp = Character.codePointAt(buf, i, len);
             if (!isXmlCharacter(cp)) {
                 throw invalidExportValue(false, row, column);
             }
-            // Every marker tested below starts with one of these four characters: skip the prefix tests for other text.
-            if (serialized && (cp == '<' || cp == ']' || cp == '-' || cp == '&')) {
-                if (text.startsWith("<![CDATA[", i) || text.startsWith("<!--", i)) {
-                    literal = true;
-                } else if (text.startsWith("]]>", i) || text.startsWith("-->", i)) {
-                    literal = false;
-                }
-                if (!literal && text.startsWith("&#", i)) {
-                    final int end = text.indexOf(';', i + 2);
-                    final boolean hex = i + 2 < text.length() && text.charAt(i + 2) == 'x';
-                    try {
-                        if (end < 0 || !isXmlCharacter(Integer.parseInt(text.substring(i + (hex ? 3 : 2), end), hex ? 16 : 10))) {
+            // Track CDATA, comment, and processing instruction sections separately so delimiters or
+            // character-reference syntax inside one section stay literal and cannot mask invalid text after it.
+            if (serialized && (cp == '<' || cp == ']' || cp == '-' || cp == '?' || cp == '&')) {
+                if (!inCdata && !inComment && !inPi) {
+                    if (startsWith(buf, len, i, "<![CDATA[")) {
+                        inCdata = true;
+                        i += 9;
+                        continue;
+                    } else if (startsWith(buf, len, i, "<!--")) {
+                        inComment = true;
+                        i += 4;
+                        continue;
+                    } else if (startsWith(buf, len, i, "<?")) {
+                        inPi = true;
+                        i += 2;
+                        continue;
+                    } else if (cp == '&' && startsWith(buf, len, i, "&#")) {
+                        final int end = indexOfChar(buf, len, ';', i + 2);
+                        final boolean hex = i + 2 < len && buf[i + 2] == 'x';
+                        final int refCp = parseXmlCharRef(buf, i + (hex ? 3 : 2), end, hex);
+                        if (refCp < 0 || !isXmlCharacter(refCp)) {
                             throw invalidExportValue(false, row, column);
                         }
-                    } catch (final NumberFormatException e) {
-                        throw invalidExportValue(false, row, column);
                     }
+                } else if (inCdata && startsWith(buf, len, i, "]]>")) {
+                    inCdata = false;
+                    i += 3;
+                    continue;
+                } else if (inComment && startsWith(buf, len, i, "-->")) {
+                    inComment = false;
+                    i += 3;
+                    continue;
+                } else if (inPi && startsWith(buf, len, i, "?>")) {
+                    inPi = false;
+                    i += 2;
+                    continue;
                 }
             }
             i += Character.charCount(cp);
         }
     }
 
+    /**
+     * Parses an XML 1.0 numeric character reference strictly per production [66]
+     * ({@code [0-9]+} for decimal or {@code [0-9a-fA-F]+} for hex), rejecting signs,
+     * non-ASCII digits, empty payloads, and values above {@code 0x10FFFF}.
+     *
+     * @return the decoded code point, or {@code -1} if malformed or out of Unicode range
+     */
+    private static int parseXmlCharRef(final char[] buf, final int start, final int end, final boolean hex) {
+        if (end < 0 || start >= end) {
+            return -1;
+        }
+        final int radix = hex ? 16 : 10;
+        int value = 0;
+        for (int i = start; i < end; i++) {
+            final char ch = buf[i];
+            final int digit;
+            if (ch >= '0' && ch <= '9') {
+                digit = ch - '0';
+            } else if (hex && ch >= 'a' && ch <= 'f') {
+                digit = ch - 'a' + 10;
+            } else if (hex && ch >= 'A' && ch <= 'F') {
+                digit = ch - 'A' + 10;
+            } else {
+                return -1;
+            }
+            value = value * radix + digit;
+            if (value > 0x10FFFF) {
+                return -1;
+            }
+        }
+        return value;
+    }
+
     private static void checkJsonNumbers(final String text, final int row, final String column) {
         boolean quoted = false;
         // Both markers start with 'N' or 'I': the prefix tests are skipped for every other unquoted character.
-        for (int i = 0; i < text.length(); i++) {
+        for (int i = 0, len = text.length(); i < len; i++) {
             final char ch = text.charAt(i);
             if (quoted && ch == '\\') {
                 i++;
             } else if (ch == '"') {
                 quoted = !quoted;
             } else if (!quoted && (ch == 'N' || ch == 'I') && (text.startsWith("NaN", i) || text.startsWith("Infinity", i))) {
+                throw invalidExportValue(true, row, column);
+            }
+        }
+    }
+
+    private static void checkJsonNumbers(final char[] buf, final int len, final int row, final String column) {
+        boolean quoted = false;
+        // Both markers start with 'N' or 'I': the prefix tests are skipped for every other unquoted character.
+        for (int i = 0; i < len; i++) {
+            final char ch = buf[i];
+            if (quoted && ch == '\\') {
+                i++;
+            } else if (ch == '"') {
+                quoted = !quoted;
+            } else if (!quoted && (ch == 'N' || ch == 'I') && (startsWith(buf, len, i, "NaN") || startsWith(buf, len, i, "Infinity"))) {
                 throw invalidExportValue(true, row, column);
             }
         }
@@ -6806,7 +7458,7 @@ public final class RowDataset implements Dataset, Cloneable {
 
         if (type.isSerializable()) {
             type.serializeTo(scratch, value, json ? jsc : xsc);
-        } else {
+        } else if (json || xmlParser != null) {
             try {
                 if (json) {
                     jsonParser.serialize(value, jsc, scratch);
@@ -6817,16 +7469,33 @@ public final class RowDataset implements Dataset, Cloneable {
                 scratch = exportScratch.newWriter();
                 strType.serializeTo(scratch, N.toString(value), json ? jsc : xsc);
             }
+        } else {
+            strType.serializeTo(scratch, N.toString(value), xsc);
         }
         // Check completed output, including nested arrays/beans and XML numeric references. Validation
         // stays outside the fallback catch: malformed values must fail, not silently become strings.
-        final String text = scratch.toString();
-        if (json) {
-            checkJsonNumbers(text, row, column);
+        if (scratch.value != null) {
+            final char[] buf = scratch.value;
+            final int len = scratch.count;
+
+            if (json) {
+                checkJsonNumbers(buf, len, row, column);
+            } else {
+                checkXmlCharacters(buf, len, true, row, column);
+            }
+
+            output.write(buf, 0, len);
         } else {
-            checkXmlCharacters(text, true, row, column);
+            final String text = scratch.toString();
+
+            if (json) {
+                checkJsonNumbers(text, row, column);
+            } else {
+                checkXmlCharacters(text, true, row, column);
+            }
+
+            output.write(text);
         }
-        output.write(text);
     }
 
     private static void recycleExportWriter(final CharacterWriter writer) {
@@ -6963,14 +7632,20 @@ public final class RowDataset implements Dataset, Cloneable {
 
         N.checkArgNotNull(output, cs.output);
         final BufferedJsonWriter writer = Objectory.createBufferedJsonWriter(output);
+        boolean completed = false;
 
         try {
             toJson(fromRowIndex, toRowIndex, columnNames, writer);
 
             writer.flush();
+            completed = true;
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         } finally {
+            if (!completed) {
+                // Discard buffered data so Objectory.recycle does not re-flush a failed stream and mask the root cause.
+                writer._reset();
+            }
             Objectory.recycle(writer);
         }
     }
@@ -7029,12 +7704,20 @@ public final class RowDataset implements Dataset, Cloneable {
         final boolean isBufferedWriter = output instanceof BufferedJsonWriter;
         final BufferedJsonWriter bw = isBufferedWriter ? (BufferedJsonWriter) output : Objectory.createBufferedJsonWriter(output);
         final ExportScratch exportScratch = new ExportScratch(true);
+        boolean completed = false;
 
         try {
-            final char[][] charArrayOfColumnNames = new char[columnCount][];
+            final String[] selectedColumnNames = new String[columnCount];
+            final List<Object>[] selectedColumns = new List[columnCount];
+            final char[][] charArrayOfColumnNamesWithColon = new char[columnCount][];
+            final Class<?>[] lastClasses = new Class<?>[columnCount];
+            final Type<Object>[] lastTypes = new Type[columnCount];
 
             for (int i = 0; i < columnCount; i++) {
-                charArrayOfColumnNames[i] = toQuotedJsonNameChars(exportScratch, _columnNameList.get(columnIndexes[i]));
+                final String colName = _columnNameList.get(columnIndexes[i]);
+                selectedColumnNames[i] = colName;
+                selectedColumns[i] = _columnList.get(columnIndexes[i]);
+                charArrayOfColumnNamesWithColon[i] = toQuotedJsonNameWithColonChars(exportScratch, colName);
             }
 
             bw.write(SK._BRACKET_L);
@@ -7050,18 +7733,29 @@ public final class RowDataset implements Dataset, Cloneable {
                 bw.write(SK._BRACE_L);
 
                 for (int i = 0; i < columnCount; i++) {
-                    element = _columnList.get(columnIndexes[i]).get(rowIndex);
+                    element = selectedColumns[i].get(rowIndex);
 
-                    type = element == null ? null : Type.of(element.getClass());
+                    if (element == null) {
+                        type = null;
+                    } else {
+                        final Class<?> cls = element.getClass();
+
+                        if (cls == lastClasses[i]) {
+                            type = lastTypes[i];
+                        } else {
+                            type = Type.of(cls);
+                            lastClasses[i] = cls;
+                            lastTypes[i] = type;
+                        }
+                    }
 
                     if (i > 0) {
                         bw.write(Strings.ELEMENT_SEPARATOR_CHAR_ARRAY);
                     }
 
-                    bw.write(charArrayOfColumnNames[i]);
-                    bw.write(SK._COLON);
+                    bw.write(charArrayOfColumnNamesWithColon[i]);
 
-                    writeExportValue(bw, exportScratch, element, type, true, rowIndex, _columnNameList.get(columnIndexes[i]));
+                    writeExportValue(bw, exportScratch, element, type, true, rowIndex, selectedColumnNames[i]);
                 }
 
                 bw.write(SK._BRACE_R);
@@ -7070,12 +7764,16 @@ public final class RowDataset implements Dataset, Cloneable {
             bw.write(SK._BRACKET_R);
 
             bw.flush();
+            completed = true;
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         } finally {
             exportScratch.recycle();
 
             if (!isBufferedWriter) {
+                if (!completed) {
+                    bw._reset();
+                }
                 Objectory.recycle(bw);
             }
         }
@@ -7160,7 +7858,7 @@ public final class RowDataset implements Dataset, Cloneable {
         final BufferedXmlWriter writer = Objectory.createBufferedXmlWriter();
 
         try {
-            toXml(fromRowIndex, toRowIndex, columnNames, N.checkArgNotEmpty(rowElementName, cs.rowElementName), writer);
+            toXml(fromRowIndex, toRowIndex, columnNames, rowElementName, writer);
 
             return writer.toString();
         } finally {
@@ -7338,14 +8036,19 @@ public final class RowDataset implements Dataset, Cloneable {
 
         N.checkArgNotNull(output, cs.output);
         final BufferedXmlWriter writer = Objectory.createBufferedXmlWriter(output);
+        boolean completed = false;
 
         try {
             toXml(fromRowIndex, toRowIndex, columnNames, N.checkArgNotEmpty(rowElementName, cs.rowElementName), writer);
 
             writer.flush();
+            completed = true;
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         } finally {
+            if (!completed) {
+                writer._reset();
+            }
             Objectory.recycle(writer);
         }
     }
@@ -7447,23 +8150,32 @@ public final class RowDataset implements Dataset, Cloneable {
         final char[] rowElementNameHead = ("<" + rowElementName + ">").toCharArray();
         final char[] rowElementNameTail = ("</" + rowElementName + ">").toCharArray();
 
-        final char[][] charArrayOfColumnNames = new char[columnCount][];
+        final String[] selectedColumnNames = new String[columnCount];
+        final List<Object>[] selectedColumns = new List[columnCount];
+        final char[][] colOpenTags = new char[columnCount][];
+        final char[][] colCloseTags = new char[columnCount][];
 
         for (int i = 0; i < columnCount; i++) {
             final String columnName = _columnNameList.get(columnIndexes[i]);
             document = checkXmlElementName(document, columnName, cs.columnName);
 
-            charArrayOfColumnNames[i] = columnName.toCharArray();
+            selectedColumnNames[i] = columnName;
+            selectedColumns[i] = _columnList.get(columnIndexes[i]);
+            colOpenTags[i] = ("<" + columnName + ">").toCharArray();
+            colCloseTags[i] = ("</" + columnName + ">").toCharArray();
         }
 
         N.checkArgNotNull(output, cs.output);
         final boolean isBufferedWriter = output instanceof BufferedXmlWriter;
         final BufferedXmlWriter bw = isBufferedWriter ? (BufferedXmlWriter) output : Objectory.createBufferedXmlWriter(output);
         final ExportScratch exportScratch = new ExportScratch(false);
+        boolean completed = false;
 
         try {
             bw.write(XmlConstants.DATASET_ELE_START);
 
+            final Class<?>[] lastClasses = new Class<?>[columnCount];
+            final Type<Object>[] lastTypes = new Type[columnCount];
             Type<Object> type = null;
             Object element = null;
 
@@ -7471,20 +8183,27 @@ public final class RowDataset implements Dataset, Cloneable {
                 bw.write(rowElementNameHead);
 
                 for (int i = 0; i < columnCount; i++) {
-                    element = _columnList.get(columnIndexes[i]).get(rowIndex);
+                    element = selectedColumns[i].get(rowIndex);
 
-                    type = element == null ? null : Type.of(element.getClass());
+                    if (element == null) {
+                        type = null;
+                    } else {
+                        final Class<?> cls = element.getClass();
 
-                    bw.write(SK._LESS_THAN);
-                    bw.write(charArrayOfColumnNames[i]);
-                    bw.write(SK._GREATER_THAN);
+                        if (cls == lastClasses[i]) {
+                            type = lastTypes[i];
+                        } else {
+                            type = Type.of(cls);
+                            lastClasses[i] = cls;
+                            lastTypes[i] = type;
+                        }
+                    }
 
-                    writeExportValue(bw, exportScratch, element, type, false, rowIndex, _columnNameList.get(columnIndexes[i]));
+                    bw.write(colOpenTags[i]);
 
-                    bw.write(SK._LESS_THAN);
-                    bw.write(SK._SLASH);
-                    bw.write(charArrayOfColumnNames[i]);
-                    bw.write(SK._GREATER_THAN);
+                    writeExportValue(bw, exportScratch, element, type, false, rowIndex, selectedColumnNames[i]);
+
+                    bw.write(colCloseTags[i]);
                 }
 
                 bw.write(rowElementNameTail);
@@ -7493,12 +8212,16 @@ public final class RowDataset implements Dataset, Cloneable {
             bw.write(XmlConstants.DATASET_ELE_END);
 
             bw.flush();
+            completed = true;
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         } finally {
             exportScratch.recycle();
 
             if (!isBufferedWriter) {
+                if (!completed) {
+                    bw._reset();
+                }
                 Objectory.recycle(bw);
             }
         }
@@ -7632,15 +8355,19 @@ public final class RowDataset implements Dataset, Cloneable {
             return;
         }
 
-        final Type<Object> strType = Type.of(String.class);
         final int[] columnIndexes = checkColumnNames(columnNames);
         N.checkArgNotNull(output, cs.output);
         final int columnCount = columnIndexes.length;
+        final List<Object>[] selectedColumns = new List[columnCount];
+        for (int i = 0; i < columnCount; i++) {
+            selectedColumns[i] = _columnList.get(columnIndexes[i]);
+        }
 
         final boolean isBufferedWriter = output instanceof BufferedCsvWriter;
         final BufferedCsvWriter bw = isBufferedWriter ? (BufferedCsvWriter) output : Objectory.createBufferedCsvWriter(output);
 
         final char separator = SK._COMMA;
+        boolean completed = false;
 
         try {
             for (int i = 0; i < columnCount; i++) {
@@ -7648,11 +8375,12 @@ public final class RowDataset implements Dataset, Cloneable {
                     bw.write(separator);
                 }
 
-                // bw.write(getColumnName(columnIndexes[i]));
-
-                CsvUtil.writeField(bw, strType, getColumnName(columnIndexes[i]));
+                CsvUtil.writeField(bw, strType, _columnNameList.get(columnIndexes[i]));
             }
 
+            final Class<?>[] lastClasses = new Class<?>[columnCount];
+            final Type<Object>[] lastTypes = new Type[columnCount];
+            Type<Object> type = null;
             Object element = null;
 
             for (int rowIndex = fromRowIndex; rowIndex < toRowIndex; rowIndex++) {
@@ -7663,17 +8391,35 @@ public final class RowDataset implements Dataset, Cloneable {
                         bw.write(separator);
                     }
 
-                    element = _columnList.get(columnIndexes[i]).get(rowIndex);
+                    element = selectedColumns[i].get(rowIndex);
 
-                    CsvUtil.writeField(bw, null, element);
+                    if (element == null) {
+                        type = null;
+                    } else {
+                        final Class<?> cls = element.getClass();
+
+                        if (cls == lastClasses[i]) {
+                            type = lastTypes[i];
+                        } else {
+                            type = Type.of(cls);
+                            lastClasses[i] = cls;
+                            lastTypes[i] = type;
+                        }
+                    }
+
+                    CsvUtil.writeField(bw, type, element);
                 }
             }
 
             bw.flush();
+            completed = true;
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         } finally {
             if (!isBufferedWriter) {
+                if (!completed) {
+                    bw._reset();
+                }
                 Objectory.recycle(bw);
             }
         }
@@ -7682,17 +8428,19 @@ public final class RowDataset implements Dataset, Cloneable {
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset groupBy(final String keyColumnName, final String aggregateOnColumnName, final String aggregateResultColumnName,
-            final Collector<?, ?, ?> collector) throws IllegalArgumentException, RuntimeException {
+            final Collector<?, ?, ?> collector) throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         return groupBy(keyColumnName, Fn.identity(), aggregateOnColumnName, aggregateResultColumnName, collector);
     }
 
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      * @throws ArrayStoreException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
@@ -7701,9 +8449,9 @@ public final class RowDataset implements Dataset, Cloneable {
      */
     @Override
     public Dataset groupBy(final String keyColumnName, final Collection<String> aggregateOnColumnNames, final String aggregateResultColumnName,
-            final Class<?> rowType)
-            throws IllegalArgumentException, ArrayStoreException, NullPointerException, ClassCastException, UnsupportedOperationException, RuntimeException {
-        checkColumnName(keyColumnName);
+            final Class<?> rowType) throws IllegalArgumentException, ConcurrentModificationException, ArrayStoreException, NullPointerException,
+            ClassCastException, UnsupportedOperationException, RuntimeException {
+        final int keyColumnIndex = checkColumnName(keyColumnName);
         checkColumnNames(aggregateOnColumnNames);
 
         N.checkArgNotEmpty(aggregateResultColumnName, cs.aggregateResultColumnName);
@@ -7713,23 +8461,26 @@ public final class RowDataset implements Dataset, Cloneable {
         }
 
         checkSupportedRowType(rowType, cs.rowType);
-        final List<Object> keyColumn = getColumn(keyColumnName);
+        final int size = size();
+        final List<Object> keyColumn = _columnList.get(keyColumnIndex);
         final List<Object> valueColumn = toList(aggregateOnColumnNames, rowType);
 
-        final Map<Object, List<Object>> map = N.newLinkedHashMap(N.min(9, size()));
-        final List<Object> keyList = new ArrayList<>(N.min(9, size()));
+        final int initialCap = N.min(64, size);
+        final Map<Object, List<Object>> map = N.newLinkedHashMap(initialCap);
+        final List<Object> keyList = new ArrayList<>(initialCap);
         Object key = null;
         List<Object> val = null;
 
-        for (int i = 0, size = keyColumn.size(); i < size; i++) {
-            key = hashKey(keyColumn.get(i));
+        for (int i = 0; i < size; i++) {
+            final Object k = keyColumn.get(i);
+            key = hashKey(k);
             val = map.get(key);
 
             if (val == null) {
                 val = new ArrayList<>();
                 map.put(key, val);
 
-                keyList.add(keyColumn.get(i));
+                keyList.add(k);
             }
 
             val.add(valueColumn.get(i));
@@ -7744,23 +8495,25 @@ public final class RowDataset implements Dataset, Cloneable {
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset groupBy(final String keyColumnName, final Collection<String> aggregateOnColumnNames, final String aggregateResultColumnName,
-            final Collector<? super Object[], ?, ?> collector) throws IllegalArgumentException, RuntimeException {
+            final Collector<? super Object[], ?, ?> collector) throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         return groupBy(keyColumnName, aggregateOnColumnNames, aggregateResultColumnName, CLONE, collector);
     }
 
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public <T> Dataset groupBy(final String keyColumnName, final Collection<String> aggregateOnColumnNames, final String aggregateResultColumnName,
             final Function<? super DisposableObjArray, ? extends T> rowMapper, final Collector<? super T, ?, ?> collector)
-            throws IllegalArgumentException, RuntimeException {
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         return groupBy(keyColumnName, Fn.identity(), aggregateOnColumnNames, aggregateResultColumnName, rowMapper, collector);
     }
 
@@ -7785,7 +8538,7 @@ public final class RowDataset implements Dataset, Cloneable {
         final Function<Object, ?> keyExtractorToUse = (Function<Object, ?>) keyExtractor;
         final List<Object> keyColumn = newColumnList.get(0);
 
-        final Set<Object> keySet = N.newHashSet();
+        final Set<Object> keySet = N.newHashSet(N.min(64, size));
         final List<Object> groupByColumn = _columnList.get(columnIndex);
         Object value = null;
 
@@ -7803,11 +8556,13 @@ public final class RowDataset implements Dataset, Cloneable {
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset groupBy(final String keyColumnName, final Function<?, ?> keyExtractor, final String aggregateOnColumnName,
-            final String aggregateResultColumnName, final Collector<?, ?, ?> collector) throws IllegalArgumentException, RuntimeException {
+            final String aggregateResultColumnName, final Collector<?, ?, ?> collector)
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         final int columnIndex = checkColumnName(keyColumnName);
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
 
@@ -7845,7 +8600,7 @@ public final class RowDataset implements Dataset, Cloneable {
         final BiConsumer<Object, Object> accumulator = (BiConsumer<Object, Object>) collector.accumulator();
         final Function<Object, Object> finisher = (Function<Object, Object>) collector.finisher();
 
-        final Map<Object, Integer> keyRowIndexMap = new HashMap<>();
+        final Map<Object, Integer> keyRowIndexMap = N.newHashMap(N.min(64, size));
         final List<Object> groupByColumn = _columnList.get(columnIndex);
         final List<Object> aggOnColumn = _columnList.get(aggOnColumnIndex);
         Object key = null;
@@ -7878,6 +8633,7 @@ public final class RowDataset implements Dataset, Cloneable {
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws ArrayStoreException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
@@ -7886,9 +8642,9 @@ public final class RowDataset implements Dataset, Cloneable {
      */
     @Override
     public Dataset groupBy(final String keyColumnName, final Function<?, ?> keyExtractor, final Collection<String> aggregateOnColumnNames,
-            final String aggregateResultColumnName, final Class<?> rowType)
-            throws IllegalArgumentException, ArrayStoreException, NullPointerException, ClassCastException, UnsupportedOperationException, RuntimeException {
-        checkColumnName(keyColumnName);
+            final String aggregateResultColumnName, final Class<?> rowType) throws IllegalArgumentException, ConcurrentModificationException,
+            ArrayStoreException, NullPointerException, ClassCastException, UnsupportedOperationException, RuntimeException {
+        final int keyColumnIndex = checkColumnName(keyColumnName);
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
 
         checkColumnNames(aggregateOnColumnNames);
@@ -7901,23 +8657,26 @@ public final class RowDataset implements Dataset, Cloneable {
         checkSupportedRowType(rowType, cs.rowType);
         final Function<Object, ?> keyExtractorToUse = (Function<Object, ?>) keyExtractor;
 
-        final List<Object> keyColumn = getColumn(keyColumnName);
         final List<Object> valueColumn = toList(aggregateOnColumnNames, rowType);
+        final int size = size();
+        final List<Object> keyColumn = _columnList.get(keyColumnIndex);
 
-        final Map<Object, List<Object>> map = N.newLinkedHashMap(N.min(9, size()));
-        final List<Object> keyList = new ArrayList<>(N.min(9, size()));
+        final int initialCap = N.min(64, size);
+        final Map<Object, List<Object>> map = N.newLinkedHashMap(initialCap);
+        final List<Object> keyList = new ArrayList<>(initialCap);
         Object key = null;
         List<Object> val = null;
 
-        for (int i = 0, size = keyColumn.size(); i < size; i++) {
-            key = hashKey(keyExtractorToUse.apply(keyColumn.get(i)));
+        for (int i = 0; i < size; i++) {
+            final Object k = keyColumn.get(i);
+            key = hashKey(keyExtractorToUse.apply(k));
             val = map.get(key);
 
             if (val == null) {
                 val = new ArrayList<>();
                 map.put(key, val);
 
-                keyList.add(keyColumn.get(i));
+                keyList.add(k);
             }
 
             val.add(valueColumn.get(i));
@@ -7934,23 +8693,26 @@ public final class RowDataset implements Dataset, Cloneable {
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset groupBy(final String keyColumnName, final Function<?, ?> keyExtractor, final Collection<String> aggregateOnColumnNames,
-            final String aggregateResultColumnName, final Collector<? super Object[], ?, ?> collector) throws IllegalArgumentException, RuntimeException {
+            final String aggregateResultColumnName, final Collector<? super Object[], ?, ?> collector)
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         return groupBy(keyColumnName, keyExtractor, aggregateOnColumnNames, aggregateResultColumnName, CLONE, collector);
     }
 
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public <T> Dataset groupBy(final String keyColumnName, final Function<?, ?> keyExtractor, final Collection<String> aggregateOnColumnNames,
             final String aggregateResultColumnName, final Function<? super DisposableObjArray, ? extends T> rowMapper,
-            final Collector<? super T, ?, ?> collector) throws IllegalArgumentException, RuntimeException {
+            final Collector<? super T, ?, ?> collector) throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         final int columnIndex = checkColumnName(keyColumnName);
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
 
@@ -7990,8 +8752,12 @@ public final class RowDataset implements Dataset, Cloneable {
         final BiConsumer<Object, T> accumulator = (BiConsumer<Object, T>) collector.accumulator();
         final Function<Object, Object> finisher = (Function<Object, Object>) collector.finisher();
 
-        final Map<Object, Integer> keyRowIndexMap = new HashMap<>();
+        final Map<Object, Integer> keyRowIndexMap = N.newHashMap(N.min(64, size));
         final List<Object> groupByColumn = _columnList.get(columnIndex);
+        final List<Object>[] aggOnColumns = new List[aggOnColumnCount];
+        for (int i = 0; i < aggOnColumnCount; i++) {
+            aggOnColumns[i] = _columnList.get(aggOnColumnIndexes[i]);
+        }
         final Object[] aggRow = new Object[aggOnColumnCount];
         final DisposableObjArray disposableArray = DisposableObjArray.wrap(aggRow);
         Object key = null;
@@ -8012,7 +8778,7 @@ public final class RowDataset implements Dataset, Cloneable {
             }
 
             for (int i = 0; i < aggOnColumnCount; i++) {
-                aggRow[i] = _columnList.get(aggOnColumnIndexes[i]).get(rowIndex);
+                aggRow[i] = aggOnColumns[i].get(rowIndex);
             }
 
             accumulator.accept(aggResultColumn.get(collectorRowIndex), rowMapper.apply(disposableArray));
@@ -8028,26 +8794,29 @@ public final class RowDataset implements Dataset, Cloneable {
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      */
     @Override
-    public Dataset groupBy(final Collection<String> keyColumnNames) throws IllegalArgumentException {
+    public Dataset groupBy(final Collection<String> keyColumnNames) throws IllegalArgumentException, ConcurrentModificationException {
         return groupBy(keyColumnNames, Fn.identity());
     }
 
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset groupBy(final Collection<String> keyColumnNames, final String aggregateOnColumnName, final String aggregateResultColumnName,
-            final Collector<?, ?, ?> collector) throws IllegalArgumentException, RuntimeException {
+            final Collector<?, ?, ?> collector) throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         return groupBy(keyColumnNames, Fn.identity(), aggregateOnColumnName, aggregateResultColumnName, collector);
     }
 
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      * @throws ArrayStoreException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
@@ -8056,8 +8825,8 @@ public final class RowDataset implements Dataset, Cloneable {
      */
     @Override
     public Dataset groupBy(final Collection<String> keyColumnNames, final Collection<String> aggregateOnColumnNames, final String aggregateResultColumnName,
-            final Class<?> rowType)
-            throws IllegalArgumentException, ArrayStoreException, NullPointerException, ClassCastException, UnsupportedOperationException, RuntimeException {
+            final Class<?> rowType) throws IllegalArgumentException, ConcurrentModificationException, ArrayStoreException, NullPointerException,
+            ClassCastException, UnsupportedOperationException, RuntimeException {
         N.checkArgNotEmpty(keyColumnNames, cs.keyColumnNames);
         final int[] keyColumnIndexes = checkColumnNames(keyColumnNames);
         N.checkArgNotEmpty(aggregateOnColumnNames, cs.aggregateOnColumnNames);
@@ -8078,8 +8847,7 @@ public final class RowDataset implements Dataset, Cloneable {
 
         final int keyColumnCount = keyColumnIndexes.length;
         final int newColumnCount = keyColumnIndexes.length + 1;
-        final List<String> newColumnNameList = N.newArrayList(newColumnCount);
-        newColumnNameList.addAll(keyColumnNames);
+        final List<String> newColumnNameList = selectedColumnNames(keyColumnNames, keyColumnIndexes, newColumnCount);
         newColumnNameList.add(aggregateResultColumnName);
 
         final List<List<Object>> newColumnList = new ArrayList<>(newColumnCount);
@@ -8088,23 +8856,27 @@ public final class RowDataset implements Dataset, Cloneable {
             newColumnList.add(new ArrayList<>());
         }
 
+        final List<Object> valueColumnList = toList(aggregateOnColumnNames, rowType);
+
         if (size == 0) {
             newColumnList.add(new ArrayList<>());
 
             return new RowDataset(newColumnNameList, newColumnList, null, true);
         }
 
-        final List<Object> valueColumnList = toList(aggregateOnColumnNames, rowType);
+        final Map<Wrapper<Object[]>, List<Object>> keyRowMap = N.newLinkedHashMap(N.min(64, size));
+        final List<Object>[] keyColumns = new List[keyColumnCount];
+        for (int i = 0; i < keyColumnCount; i++) {
+            keyColumns[i] = _columnList.get(keyColumnIndexes[i]);
+        }
 
-        final Map<Wrapper<Object[]>, List<Object>> keyRowMap = N.newLinkedHashMap(N.min(9, size()));
-
-        Object[] keyRow = Objectory.createObjectArray(keyColumnCount);
+        Object[] keyRow = new Object[keyColumnCount];
         Wrapper<Object[]> keyRowWrapper = Wrapper.of(keyRow);
         List<Object> val = null;
 
         for (int rowIndex = 0; rowIndex < size; rowIndex++) {
             for (int i = 0; i < keyColumnCount; i++) {
-                keyRow[i] = _columnList.get(keyColumnIndexes[i]).get(rowIndex);
+                keyRow[i] = keyColumns[i].get(rowIndex);
             }
 
             val = keyRowMap.get(keyRowWrapper);
@@ -8117,18 +8889,11 @@ public final class RowDataset implements Dataset, Cloneable {
                     newColumnList.get(i).add(keyRow[i]);
                 }
 
-                // A plain array rather than a pooled one: it is kept as this group's map key. Taking every key from
-                // Objectory and recycling each one afterwards cost two global pool-lock round trips per distinct key.
                 keyRow = new Object[keyColumnCount];
                 keyRowWrapper = Wrapper.of(keyRow);
             }
 
             val.add(valueColumnList.get(rowIndex));
-        }
-
-        if (keyRow != null) {
-            Objectory.recycle(keyRow);
-            keyRow = null;
         }
 
         newColumnList.add(new ArrayList<>(keyRowMap.values()));
@@ -8139,34 +8904,37 @@ public final class RowDataset implements Dataset, Cloneable {
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset groupBy(final Collection<String> keyColumnNames, final Collection<String> aggregateOnColumnNames, final String aggregateResultColumnName,
-            final Collector<? super Object[], ?, ?> collector) throws IllegalArgumentException, RuntimeException {
+            final Collector<? super Object[], ?, ?> collector) throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         return groupBy(keyColumnNames, aggregateOnColumnNames, aggregateResultColumnName, CLONE, collector);
     }
 
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public <T> Dataset groupBy(final Collection<String> keyColumnNames, final Collection<String> aggregateOnColumnNames, final String aggregateResultColumnName,
             final Function<? super DisposableObjArray, ? extends T> rowMapper, final Collector<? super T, ?, ?> collector)
-            throws IllegalArgumentException, RuntimeException {
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         return groupBy(keyColumnNames, Fn.identity(), aggregateOnColumnNames, aggregateResultColumnName, rowMapper, collector);
     }
 
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset groupBy(final Collection<String> keyColumnNames, final Function<? super DisposableObjArray, ?> keyExtractor)
-            throws IllegalArgumentException, RuntimeException {
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         N.checkArgNotEmpty(keyColumnNames, cs.keyColumnNames);
         final int[] keyColumnIndexes = checkColumnNames(keyColumnNames);
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
@@ -8180,7 +8948,7 @@ public final class RowDataset implements Dataset, Cloneable {
         final int size = size();
         final int keyColumnCount = keyColumnIndexes.length;
         final int newColumnCount = keyColumnIndexes.length;
-        final List<String> newColumnNameList = N.newArrayList(keyColumnNames);
+        final List<String> newColumnNameList = selectedColumnNames(keyColumnNames, keyColumnIndexes, newColumnCount);
         final List<List<Object>> newColumnList = new ArrayList<>(newColumnCount);
 
         for (int i = 0; i < newColumnCount; i++) {
@@ -8191,18 +8959,26 @@ public final class RowDataset implements Dataset, Cloneable {
             return new RowDataset(newColumnNameList, newColumnList, null, true);
         }
 
-        final Set<Object> keyRowSet = N.newHashSet();
-        Object[] keyRow = Objectory.createObjectArray(keyColumnCount);
+        final Set<Object> keyRowSet = N.newHashSet(N.min(64, size));
+        final List<Object>[] keyColumns = new List[keyColumnCount];
+        for (int i = 0; i < keyColumnCount; i++) {
+            keyColumns[i] = _columnList.get(keyColumnIndexes[i]);
+        }
+        Object[] keyRow = new Object[keyColumnCount];
         Wrapper<Object[]> keyRowWrapper = isIdentityKeyExtractor ? Wrapper.of(keyRow) : null;
         final DisposableObjArray disposableArray = isIdentityKeyExtractor ? null : DisposableObjArray.wrap(keyRow);
         Object key = null;
 
         for (int rowIndex = 0; rowIndex < size; rowIndex++) {
             for (int i = 0; i < keyColumnCount; i++) {
-                keyRow[i] = _columnList.get(keyColumnIndexes[i]).get(rowIndex);
+                keyRow[i] = keyColumns[i].get(rowIndex);
             }
 
-            key = isIdentityKeyExtractor ? keyRowWrapper : extractedRowKey(keyExtractor.apply(disposableArray), disposableArray, keyRow);
+            if (isIdentityKeyExtractor) {
+                key = keyRowWrapper;
+            } else {
+                key = extractedRowKey(keyExtractor.apply(disposableArray), disposableArray, keyRow);
+            }
 
             if (keyRowSet.add(key)) {
                 for (int i = 0; i < keyColumnCount; i++) {
@@ -8216,23 +8992,19 @@ public final class RowDataset implements Dataset, Cloneable {
             }
         }
 
-        if (keyRow != null) {
-            Objectory.recycle(keyRow);
-            keyRow = null;
-        }
-
         return new RowDataset(newColumnNameList, newColumnList, null, true);
     }
 
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset groupBy(final Collection<String> keyColumnNames, final Function<? super DisposableObjArray, ?> keyExtractor,
             final String aggregateOnColumnName, final String aggregateResultColumnName, final Collector<?, ?, ?> collector)
-            throws IllegalArgumentException, RuntimeException {
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         N.checkArgNotEmpty(keyColumnNames, cs.keyColumnNames);
         final int[] keyColumnIndexes = checkColumnNames(keyColumnNames);
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
@@ -8255,7 +9027,7 @@ public final class RowDataset implements Dataset, Cloneable {
         final int size = size();
         final int keyColumnCount = keyColumnIndexes.length;
         final int newColumnCount = keyColumnIndexes.length + 1;
-        final List<String> newColumnNameList = new ArrayList<>(keyColumnNames);
+        final List<String> newColumnNameList = selectedColumnNames(keyColumnNames, keyColumnIndexes, newColumnCount);
         newColumnNameList.add(aggregateResultColumnName);
         final List<List<Object>> newColumnList = new ArrayList<>(newColumnCount);
 
@@ -8273,8 +9045,12 @@ public final class RowDataset implements Dataset, Cloneable {
 
         final List<Object> aggResultColumn = newColumnList.get(newColumnList.size() - 1);
         final List<Object> aggOnColumn = _columnList.get(aggOnColumnIndex);
-        final Map<Object, Integer> keyRowIndexMap = new HashMap<>();
-        Object[] keyRow = Objectory.createObjectArray(keyColumnCount);
+        final List<Object>[] keyColumns = new List[keyColumnCount];
+        for (int i = 0; i < keyColumnCount; i++) {
+            keyColumns[i] = _columnList.get(keyColumnIndexes[i]);
+        }
+        final Map<Object, Integer> keyRowIndexMap = N.newHashMap(N.min(64, size));
+        Object[] keyRow = new Object[keyColumnCount];
         Wrapper<Object[]> keyRowWrapper = isIdentityKeyExtractor ? Wrapper.of(keyRow) : null;
         final DisposableObjArray disposableArray = isIdentityKeyExtractor ? null : DisposableObjArray.wrap(keyRow);
         Object key = null;
@@ -8282,10 +9058,14 @@ public final class RowDataset implements Dataset, Cloneable {
 
         for (int rowIndex = 0; rowIndex < size; rowIndex++) {
             for (int i = 0; i < keyColumnCount; i++) {
-                keyRow[i] = _columnList.get(keyColumnIndexes[i]).get(rowIndex);
+                keyRow[i] = keyColumns[i].get(rowIndex);
             }
 
-            key = isIdentityKeyExtractor ? keyRowWrapper : extractedRowKey(keyExtractor.apply(disposableArray), disposableArray, keyRow);
+            if (isIdentityKeyExtractor) {
+                key = keyRowWrapper;
+            } else {
+                key = extractedRowKey(keyExtractor.apply(disposableArray), disposableArray, keyRow);
+            }
             collectorRowIndex = keyRowIndexMap.get(key);
 
             if (collectorRowIndex == null) {
@@ -8310,17 +9090,13 @@ public final class RowDataset implements Dataset, Cloneable {
             aggResultColumn.set(i, finisher.apply(aggResultColumn.get(i)));
         }
 
-        if (keyRow != null) {
-            Objectory.recycle(keyRow);
-            keyRow = null;
-        }
-
         return new RowDataset(newColumnNameList, newColumnList, null, true);
     }
 
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws ArrayStoreException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
@@ -8329,8 +9105,8 @@ public final class RowDataset implements Dataset, Cloneable {
      */
     @Override
     public Dataset groupBy(final Collection<String> keyColumnNames, final Function<? super DisposableObjArray, ?> keyExtractor,
-            final Collection<String> aggregateOnColumnNames, final String aggregateResultColumnName, final Class<?> rowType)
-            throws IllegalArgumentException, ArrayStoreException, NullPointerException, ClassCastException, UnsupportedOperationException, RuntimeException {
+            final Collection<String> aggregateOnColumnNames, final String aggregateResultColumnName, final Class<?> rowType) throws IllegalArgumentException,
+            ConcurrentModificationException, ArrayStoreException, NullPointerException, ClassCastException, UnsupportedOperationException, RuntimeException {
         N.checkArgNotEmpty(keyColumnNames, cs.keyColumnNames);
         final int[] keyColumnIndexes = checkColumnNames(keyColumnNames);
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
@@ -8358,8 +9134,7 @@ public final class RowDataset implements Dataset, Cloneable {
 
         final int keyColumnCount = keyColumnIndexes.length;
         final int newColumnCount = keyColumnIndexes.length + 1;
-        final List<String> newColumnNameList = N.newArrayList(newColumnCount);
-        newColumnNameList.addAll(keyColumnNames);
+        final List<String> newColumnNameList = selectedColumnNames(keyColumnNames, keyColumnIndexes, newColumnCount);
         newColumnNameList.add(aggregateResultColumnName);
 
         final List<List<Object>> newColumnList = new ArrayList<>(newColumnCount);
@@ -8368,16 +9143,20 @@ public final class RowDataset implements Dataset, Cloneable {
             newColumnList.add(new ArrayList<>());
         }
 
+        final List<Object> valueColumnList = toList(aggregateOnColumnNames, rowType);
+
         if (size == 0) {
             newColumnList.add(new ArrayList<>());
 
             return new RowDataset(newColumnNameList, newColumnList, null, true);
         }
 
-        final List<Object> valueColumnList = toList(aggregateOnColumnNames, rowType);
-
-        final Map<Object, List<Object>> keyRowMap = N.newLinkedHashMap();
-        final Object[] keyRow = Objectory.createObjectArray(keyColumnCount);
+        final Map<Object, List<Object>> keyRowMap = N.newLinkedHashMap(N.min(64, size));
+        final List<Object>[] keyColumns = new List[keyColumnCount];
+        for (int i = 0; i < keyColumnCount; i++) {
+            keyColumns[i] = _columnList.get(keyColumnIndexes[i]);
+        }
+        final Object[] keyRow = new Object[keyColumnCount];
         final DisposableObjArray keyDisposableArray = DisposableObjArray.wrap(keyRow);
 
         Object key = null;
@@ -8385,7 +9164,7 @@ public final class RowDataset implements Dataset, Cloneable {
 
         for (int rowIndex = 0; rowIndex < size; rowIndex++) {
             for (int i = 0; i < keyColumnCount; i++) {
-                keyRow[i] = _columnList.get(keyColumnIndexes[i]).get(rowIndex);
+                keyRow[i] = keyColumns[i].get(rowIndex);
             }
 
             key = extractedRowKey(keyExtractor.apply(keyDisposableArray), keyDisposableArray, keyRow);
@@ -8403,10 +9182,6 @@ public final class RowDataset implements Dataset, Cloneable {
             val.add(valueColumnList.get(rowIndex));
         }
 
-        if (keyRow != null) {
-            Objectory.recycle(keyRow);
-        }
-
         newColumnList.add(new ArrayList<>(keyRowMap.values()));
 
         return new RowDataset(newColumnNameList, newColumnList, null, true);
@@ -8415,25 +9190,27 @@ public final class RowDataset implements Dataset, Cloneable {
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset groupBy(final Collection<String> keyColumnNames, final Function<? super DisposableObjArray, ?> keyExtractor,
             final Collection<String> aggregateOnColumnNames, final String aggregateResultColumnName, final Collector<? super Object[], ?, ?> collector)
-            throws IllegalArgumentException, RuntimeException {
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         return groupBy(keyColumnNames, keyExtractor, aggregateOnColumnNames, aggregateResultColumnName, CLONE, collector);
     }
 
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public <T> Dataset groupBy(final Collection<String> keyColumnNames, final Function<? super DisposableObjArray, ?> keyExtractor,
             final Collection<String> aggregateOnColumnNames, final String aggregateResultColumnName,
             final Function<? super DisposableObjArray, ? extends T> rowMapper, final Collector<? super T, ?, ?> collector)
-            throws IllegalArgumentException, RuntimeException {
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         N.checkArgNotEmpty(keyColumnNames, cs.keyColumnNames);
         final int[] keyColumnIndexes = checkColumnNames(keyColumnNames);
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
@@ -8457,7 +9234,7 @@ public final class RowDataset implements Dataset, Cloneable {
         final int size = size();
         final int keyColumnCount = keyColumnIndexes.length;
         final int newColumnCount = keyColumnIndexes.length + 1;
-        final List<String> newColumnNameList = new ArrayList<>(keyColumnNames);
+        final List<String> newColumnNameList = selectedColumnNames(keyColumnNames, keyColumnIndexes, newColumnCount);
         newColumnNameList.add(aggregateResultColumnName);
 
         final List<List<Object>> newColumnList = new ArrayList<>(newColumnCount);
@@ -8476,8 +9253,16 @@ public final class RowDataset implements Dataset, Cloneable {
 
         final int aggOnColumnCount = aggOnColumnIndexes.length;
         final List<Object> aggResultColumn = newColumnList.get(newColumnList.size() - 1);
-        final Map<Object, Integer> keyRowIndexMap = new HashMap<>();
-        Object[] keyRow = Objectory.createObjectArray(keyColumnCount);
+        final List<Object>[] keyColumns = new List[keyColumnCount];
+        for (int i = 0; i < keyColumnCount; i++) {
+            keyColumns[i] = _columnList.get(keyColumnIndexes[i]);
+        }
+        final List<Object>[] aggOnColumns = new List[aggOnColumnCount];
+        for (int i = 0; i < aggOnColumnCount; i++) {
+            aggOnColumns[i] = _columnList.get(aggOnColumnIndexes[i]);
+        }
+        final Map<Object, Integer> keyRowIndexMap = N.newHashMap(N.min(64, size));
+        Object[] keyRow = new Object[keyColumnCount];
         Wrapper<Object[]> keyRowWrapper = isIdentityKeyExtractor ? Wrapper.of(keyRow) : null;
         final DisposableObjArray keyDisposableArray = isIdentityKeyExtractor ? null : DisposableObjArray.wrap(keyRow);
         final Object[] aggOnRow = new Object[aggOnColumnCount];
@@ -8487,10 +9272,14 @@ public final class RowDataset implements Dataset, Cloneable {
 
         for (int rowIndex = 0; rowIndex < size; rowIndex++) {
             for (int i = 0; i < keyColumnCount; i++) {
-                keyRow[i] = _columnList.get(keyColumnIndexes[i]).get(rowIndex);
+                keyRow[i] = keyColumns[i].get(rowIndex);
             }
 
-            key = isIdentityKeyExtractor ? keyRowWrapper : extractedRowKey(keyExtractor.apply(keyDisposableArray), keyDisposableArray, keyRow);
+            if (isIdentityKeyExtractor) {
+                key = keyRowWrapper;
+            } else {
+                key = extractedRowKey(keyExtractor.apply(keyDisposableArray), keyDisposableArray, keyRow);
+            }
             collectorRowIndex = keyRowIndexMap.get(key);
 
             if (collectorRowIndex == null) {
@@ -8509,7 +9298,7 @@ public final class RowDataset implements Dataset, Cloneable {
             }
 
             for (int i = 0; i < aggOnColumnCount; i++) {
-                aggOnRow[i] = _columnList.get(aggOnColumnIndexes[i]).get(rowIndex);
+                aggOnRow[i] = aggOnColumns[i].get(rowIndex);
             }
 
             accumulator.accept(aggResultColumn.get(collectorRowIndex), rowMapper.apply(aggOnRowDisposableArray));
@@ -8517,11 +9306,6 @@ public final class RowDataset implements Dataset, Cloneable {
 
         for (int i = 0, len = aggResultColumn.size(); i < len; i++) {
             aggResultColumn.set(i, finisher.apply(aggResultColumn.get(i)));
-        }
-
-        if (keyRow != null) {
-            Objectory.recycle(keyRow);
-            keyRow = null;
         }
 
         return new RowDataset(newColumnNameList, newColumnList, null, true);
@@ -8609,10 +9393,12 @@ public final class RowDataset implements Dataset, Cloneable {
      * grand-total level's {@code groupBy}.
      *
      * @param keyColumnNames the grouping key columns
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      * @throws IllegalArgumentException if {@code keyColumnNames} is {@code null} or empty, or names a column this
      *         Dataset does not have
      */
-    private void checkKeyColumnNamesForRollup(final Collection<String> keyColumnNames) throws IllegalArgumentException {
+    private void checkKeyColumnNamesForRollup(final Collection<String> keyColumnNames) throws ConcurrentModificationException, IllegalArgumentException {
+        checkSliceValidity();
         N.checkArgNotEmpty(keyColumnNames, cs.keyColumnNames);
         checkColumnNames(keyColumnNames);
     }
@@ -8670,39 +9456,35 @@ public final class RowDataset implements Dataset, Cloneable {
 
     /**
      * {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      * @throws IllegalArgumentException {@inheritDoc}
      */
     @Override
-    public Stream<Dataset> rollup(final Collection<String> keyColumnNames) throws IllegalArgumentException {
+    public Stream<Dataset> rollup(final Collection<String> keyColumnNames) throws ConcurrentModificationException, IllegalArgumentException {
         return rollup(keyColumnNames, N.firstOrNullIfEmpty(keyColumnNames), countColumnName(keyColumnNames), Collectors.countingToInt());
     }
 
     /**
      * {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      * @throws IllegalArgumentException {@inheritDoc}
      */
     @Override
     public Stream<Dataset> rollup(final Collection<String> keyColumnNames, final String aggregateOnColumnName, final String aggregateResultColumnName,
-            final Collector<?, ?, ?> collector) throws IllegalArgumentException {
+            final Collector<?, ?, ?> collector) throws ConcurrentModificationException, IllegalArgumentException {
         checkKeyColumnNamesForRollup(keyColumnNames);
         checkColumnName(aggregateOnColumnName);
         checkAggregateResultColumnNameForRollup(keyColumnNames, aggregateResultColumnName);
         N.checkArgNotNull(collector, cs.collector);
 
-        // Snapshot selections now; aggregation is deferred until the stream is consumed. The modCount is
-        // snapshotted for the same reason every other lazy source in this class snapshots it (split(..),
-        // stream(..), iterator(..), columns(), paginate(..)): each level re-reads the LIVE Dataset when it is
-        // pulled, so a structural change between this call and the consumption used to produce levels computed
-        // from different data - the grand total not reconciling with the detail rows, silently - or to report a
-        // since-removed key column as a bad argument, contradicting the documented "arguments are validated
-        // when this method is called".
-        final int expectedModCount = modCount;
+        // Aggregation is deferred until the stream is consumed and each level re-reads the LIVE Dataset: this Dataset
+        // must not be structurally modified until the stream is consumed (not checked, see the class Javadoc).
         final String firstKeyColumnName = keyColumnNames.iterator().next();
 
         return Stream.of(Iterables.rollup(keyColumnNames)) //
                 .reversed()
                 .map(columnNames -> {
-                    checkModification(expectedModCount);
+                    checkSliceValidity();
 
                     if (columnNames.isEmpty()) {
                         final Dataset ds = groupBy(firstKeyColumnName, k -> firstKeyColumnName, aggregateOnColumnName, aggregateResultColumnName, collector);
@@ -8715,60 +9497,58 @@ public final class RowDataset implements Dataset, Cloneable {
 
     /**
      * {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      * @throws IllegalArgumentException {@inheritDoc}
      */
     @Override
     public Stream<Dataset> rollup(final Collection<String> keyColumnNames, final Collection<String> aggregateOnColumnNames,
-            final String aggregateResultColumnName, final Class<?> rowType) throws IllegalArgumentException {
+            final String aggregateResultColumnName, final Class<?> rowType) throws ConcurrentModificationException, IllegalArgumentException {
         checkKeyColumnNamesForRollup(keyColumnNames);
         N.checkArgNotEmpty(aggregateOnColumnNames, cs.aggregateOnColumnNames);
         checkColumnNames(aggregateOnColumnNames);
         checkAggregateResultColumnNameForRollup(keyColumnNames, aggregateResultColumnName);
         checkSupportedRowType(rowType, cs.rowType);
 
-        // Snapshot selections now; aggregation is deferred until the stream is consumed. The modCount is
-        // snapshotted for the same reason every other lazy source in this class snapshots it (split(..),
-        // stream(..), iterator(..), columns(), paginate(..)): each level re-reads the LIVE Dataset when it is
-        // pulled, so a structural change between this call and the consumption used to produce levels computed
-        // from different data - the grand total not reconciling with the detail rows, silently - or to report a
-        // since-removed key column as a bad argument, contradicting the documented "arguments are validated
-        // when this method is called".
-        final int expectedModCount = modCount;
+        // Owner decision 2026-11-28 (do not change): aggregateOnColumnNames is used as given by the lazy stream, not copied.
+        // Inputs must not be modified while the returned stream is in use (inputs are not defensively snapshotted; see the
+        // Dataset class Javadoc). A defensive copy was added in review and rolled back.
         final String firstKeyColumnName = keyColumnNames.iterator().next();
-        final List<String> aggregateNames = new ArrayList<>(aggregateOnColumnNames);
 
         return Stream.of(Iterables.rollup(keyColumnNames)) //
                 .reversed()
                 .map(columnNames -> {
-                    checkModification(expectedModCount);
+                    checkSliceValidity();
 
                     if (columnNames.isEmpty()) {
-                        final Dataset ds = groupBy(firstKeyColumnName, k -> firstKeyColumnName, aggregateNames, aggregateResultColumnName, rowType);
+                        final Dataset ds = groupBy(firstKeyColumnName, k -> firstKeyColumnName, aggregateOnColumnNames, aggregateResultColumnName, rowType);
                         return grandTotal(ds, firstKeyColumnName, ArrayList::new);
                     } else {
-                        return groupBy(columnNames, aggregateNames, aggregateResultColumnName, rowType);
+                        return groupBy(columnNames, aggregateOnColumnNames, aggregateResultColumnName, rowType);
                     }
                 });
     }
 
     /**
      * {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      * @throws IllegalArgumentException {@inheritDoc}
      */
     @Override
     public Stream<Dataset> rollup(final Collection<String> keyColumnNames, final Collection<String> aggregateOnColumnNames,
-            final String aggregateResultColumnName, final Collector<? super Object[], ?, ?> collector) throws IllegalArgumentException {
+            final String aggregateResultColumnName, final Collector<? super Object[], ?, ?> collector)
+            throws ConcurrentModificationException, IllegalArgumentException {
         return rollup(keyColumnNames, aggregateOnColumnNames, aggregateResultColumnName, CLONE, collector);
     }
 
     /**
      * {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      * @throws IllegalArgumentException {@inheritDoc}
      */
     @Override
     public <T> Stream<Dataset> rollup(final Collection<String> keyColumnNames, final Collection<String> aggregateOnColumnNames,
             final String aggregateResultColumnName, final Function<? super DisposableObjArray, ? extends T> rowMapper,
-            final Collector<? super T, ?, ?> collector) throws IllegalArgumentException {
+            final Collector<? super T, ?, ?> collector) throws ConcurrentModificationException, IllegalArgumentException {
         checkKeyColumnNamesForRollup(keyColumnNames);
         N.checkArgNotEmpty(aggregateOnColumnNames, cs.aggregateOnColumnNames);
         checkColumnNames(aggregateOnColumnNames);
@@ -8776,39 +9556,34 @@ public final class RowDataset implements Dataset, Cloneable {
         N.checkArgNotNull(rowMapper, cs.rowMapper);
         N.checkArgNotNull(collector, cs.collector);
 
-        // Snapshot selections now; aggregation is deferred until the stream is consumed. The modCount is
-        // snapshotted for the same reason every other lazy source in this class snapshots it (split(..),
-        // stream(..), iterator(..), columns(), paginate(..)): each level re-reads the LIVE Dataset when it is
-        // pulled, so a structural change between this call and the consumption used to produce levels computed
-        // from different data - the grand total not reconciling with the detail rows, silently - or to report a
-        // since-removed key column as a bad argument, contradicting the documented "arguments are validated
-        // when this method is called".
-        final int expectedModCount = modCount;
+        // Owner decision 2026-11-28 (do not change): aggregateOnColumnNames is used as given by the lazy stream, not copied.
+        // Inputs must not be modified while the returned stream is in use (inputs are not defensively snapshotted; see the
+        // Dataset class Javadoc). A defensive copy was added in review and rolled back.
         final String firstKeyColumnName = keyColumnNames.iterator().next();
-        final List<String> aggregateNames = new ArrayList<>(aggregateOnColumnNames);
 
         return Stream.of(Iterables.rollup(keyColumnNames)) //
                 .reversed()
                 .map(columnNames -> {
-                    checkModification(expectedModCount);
+                    checkSliceValidity();
 
                     if (columnNames.isEmpty()) {
-                        final Dataset ds = groupBy(firstKeyColumnName, k -> firstKeyColumnName, aggregateNames, aggregateResultColumnName, rowMapper,
+                        final Dataset ds = groupBy(firstKeyColumnName, k -> firstKeyColumnName, aggregateOnColumnNames, aggregateResultColumnName, rowMapper,
                                 collector);
                         return grandTotal(ds, firstKeyColumnName, () -> emptyCollectorResult(collector));
                     } else {
-                        return groupBy(columnNames, aggregateNames, aggregateResultColumnName, rowMapper, collector);
+                        return groupBy(columnNames, aggregateOnColumnNames, aggregateResultColumnName, rowMapper, collector);
                     }
                 });
     }
 
     /**
      * {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      * @throws IllegalArgumentException {@inheritDoc}
      */
     @Override
     public Stream<Dataset> rollup(final Collection<String> keyColumnNames, final Function<? super DisposableObjArray, ?> keyExtractor)
-            throws IllegalArgumentException {
+            throws ConcurrentModificationException, IllegalArgumentException {
         checkKeyColumnNamesForRollup(keyColumnNames);
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
 
@@ -8817,31 +9592,25 @@ public final class RowDataset implements Dataset, Cloneable {
 
     /**
      * {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      * @throws IllegalArgumentException {@inheritDoc}
      */
     @Override
     public Stream<Dataset> rollup(final Collection<String> keyColumnNames, final Function<? super DisposableObjArray, ?> keyExtractor,
-            final String aggregateOnColumnName, final String aggregateResultColumnName, final Collector<?, ?, ?> collector) throws IllegalArgumentException {
+            final String aggregateOnColumnName, final String aggregateResultColumnName, final Collector<?, ?, ?> collector)
+            throws ConcurrentModificationException, IllegalArgumentException {
         checkKeyColumnNamesForRollup(keyColumnNames);
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
         checkColumnName(aggregateOnColumnName);
         checkAggregateResultColumnNameForRollup(keyColumnNames, aggregateResultColumnName);
         N.checkArgNotNull(collector, cs.collector);
 
-        // Snapshot selections now; aggregation is deferred until the stream is consumed. The modCount is
-        // snapshotted for the same reason every other lazy source in this class snapshots it (split(..),
-        // stream(..), iterator(..), columns(), paginate(..)): each level re-reads the LIVE Dataset when it is
-        // pulled, so a structural change between this call and the consumption used to produce levels computed
-        // from different data - the grand total not reconciling with the detail rows, silently - or to report a
-        // since-removed key column as a bad argument, contradicting the documented "arguments are validated
-        // when this method is called".
-        final int expectedModCount = modCount;
         final String firstKeyColumnName = keyColumnNames.iterator().next();
 
         return Stream.of(Iterables.rollup(keyColumnNames)) //
                 .reversed()
                 .map(columnNames -> {
-                    checkModification(expectedModCount);
+                    checkSliceValidity();
 
                     if (columnNames.isEmpty()) {
                         final Dataset ds = groupBy(firstKeyColumnName, k -> firstKeyColumnName, aggregateOnColumnName, aggregateResultColumnName, collector);
@@ -8854,11 +9623,13 @@ public final class RowDataset implements Dataset, Cloneable {
 
     /**
      * {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      * @throws IllegalArgumentException {@inheritDoc}
      */
     @Override
     public Stream<Dataset> rollup(final Collection<String> keyColumnNames, final Function<? super DisposableObjArray, ?> keyExtractor,
-            final Collection<String> aggregateOnColumnNames, final String aggregateResultColumnName, final Class<?> rowType) throws IllegalArgumentException {
+            final Collection<String> aggregateOnColumnNames, final String aggregateResultColumnName, final Class<?> rowType)
+            throws ConcurrentModificationException, IllegalArgumentException {
         checkKeyColumnNamesForRollup(keyColumnNames);
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
         N.checkArgNotEmpty(aggregateOnColumnNames, cs.aggregateOnColumnNames);
@@ -8866,50 +9637,47 @@ public final class RowDataset implements Dataset, Cloneable {
         checkAggregateResultColumnNameForRollup(keyColumnNames, aggregateResultColumnName);
         checkSupportedRowType(rowType, cs.rowType);
 
-        // Snapshot selections now; aggregation is deferred until the stream is consumed. The modCount is
-        // snapshotted for the same reason every other lazy source in this class snapshots it (split(..),
-        // stream(..), iterator(..), columns(), paginate(..)): each level re-reads the LIVE Dataset when it is
-        // pulled, so a structural change between this call and the consumption used to produce levels computed
-        // from different data - the grand total not reconciling with the detail rows, silently - or to report a
-        // since-removed key column as a bad argument, contradicting the documented "arguments are validated
-        // when this method is called".
-        final int expectedModCount = modCount;
+        // Owner decision 2026-11-28 (do not change): aggregateOnColumnNames is used as given by the lazy stream, not copied.
+        // Inputs must not be modified while the returned stream is in use (inputs are not defensively snapshotted; see the
+        // Dataset class Javadoc). A defensive copy was added in review and rolled back.
         final String firstKeyColumnName = keyColumnNames.iterator().next();
-        final List<String> aggregateNames = new ArrayList<>(aggregateOnColumnNames);
 
         return Stream.of(Iterables.rollup(keyColumnNames)) //
                 .reversed()
                 .map(columnNames -> {
-                    checkModification(expectedModCount);
+                    checkSliceValidity();
 
                     if (columnNames.isEmpty()) {
-                        final Dataset ds = groupBy(firstKeyColumnName, k -> firstKeyColumnName, aggregateNames, aggregateResultColumnName, rowType);
+                        final Dataset ds = groupBy(firstKeyColumnName, k -> firstKeyColumnName, aggregateOnColumnNames, aggregateResultColumnName, rowType);
                         return grandTotal(ds, firstKeyColumnName, ArrayList::new);
                     } else {
-                        return groupBy(columnNames, keyExtractor, aggregateNames, aggregateResultColumnName, rowType);
+                        return groupBy(columnNames, keyExtractor, aggregateOnColumnNames, aggregateResultColumnName, rowType);
                     }
                 });
     }
 
     /**
      * {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      * @throws IllegalArgumentException {@inheritDoc}
      */
     @Override
     public Stream<Dataset> rollup(final Collection<String> keyColumnNames, final Function<? super DisposableObjArray, ?> keyExtractor,
             final Collection<String> aggregateOnColumnNames, final String aggregateResultColumnName, final Collector<? super Object[], ?, ?> collector)
-            throws IllegalArgumentException {
+            throws ConcurrentModificationException, IllegalArgumentException {
         return rollup(keyColumnNames, keyExtractor, aggregateOnColumnNames, aggregateResultColumnName, CLONE, collector);
     }
 
     /**
      * {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      * @throws IllegalArgumentException {@inheritDoc}
      */
     @Override
     public <T> Stream<Dataset> rollup(final Collection<String> keyColumnNames, final Function<? super DisposableObjArray, ?> keyExtractor,
             final Collection<String> aggregateOnColumnNames, final String aggregateResultColumnName,
-            final Function<? super DisposableObjArray, ? extends T> rowMapper, final Collector<? super T, ?, ?> collector) throws IllegalArgumentException {
+            final Function<? super DisposableObjArray, ? extends T> rowMapper, final Collector<? super T, ?, ?> collector)
+            throws ConcurrentModificationException, IllegalArgumentException {
         checkKeyColumnNamesForRollup(keyColumnNames);
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
         N.checkArgNotEmpty(aggregateOnColumnNames, cs.aggregateOnColumnNames);
@@ -8918,66 +9686,54 @@ public final class RowDataset implements Dataset, Cloneable {
         N.checkArgNotNull(rowMapper, cs.rowMapper);
         N.checkArgNotNull(collector, cs.collector);
 
-        // Snapshot selections now; aggregation is deferred until the stream is consumed. The modCount is
-        // snapshotted for the same reason every other lazy source in this class snapshots it (split(..),
-        // stream(..), iterator(..), columns(), paginate(..)): each level re-reads the LIVE Dataset when it is
-        // pulled, so a structural change between this call and the consumption used to produce levels computed
-        // from different data - the grand total not reconciling with the detail rows, silently - or to report a
-        // since-removed key column as a bad argument, contradicting the documented "arguments are validated
-        // when this method is called".
-        final int expectedModCount = modCount;
+        // Owner decision 2026-11-28 (do not change): aggregateOnColumnNames is used as given by the lazy stream, not copied.
+        // Inputs must not be modified while the returned stream is in use (inputs are not defensively snapshotted; see the
+        // Dataset class Javadoc). A defensive copy was added in review and rolled back.
         final String firstKeyColumnName = keyColumnNames.iterator().next();
-        final List<String> aggregateNames = new ArrayList<>(aggregateOnColumnNames);
 
         return Stream.of(Iterables.rollup(keyColumnNames)) //
                 .reversed()
                 .map(columnNames -> {
-                    checkModification(expectedModCount);
+                    checkSliceValidity();
 
                     if (columnNames.isEmpty()) {
-                        final Dataset ds = groupBy(firstKeyColumnName, k -> firstKeyColumnName, aggregateNames, aggregateResultColumnName, rowMapper,
+                        final Dataset ds = groupBy(firstKeyColumnName, k -> firstKeyColumnName, aggregateOnColumnNames, aggregateResultColumnName, rowMapper,
                                 collector);
                         return grandTotal(ds, firstKeyColumnName, () -> emptyCollectorResult(collector));
                     } else {
-                        return groupBy(columnNames, keyExtractor, aggregateNames, aggregateResultColumnName, rowMapper, collector);
+                        return groupBy(columnNames, keyExtractor, aggregateOnColumnNames, aggregateResultColumnName, rowMapper, collector);
                     }
                 });
     }
 
     /**
      * {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      * @throws IllegalArgumentException {@inheritDoc}
      */
     @Override
-    public Stream<Dataset> cube(final Collection<String> keyColumnNames) throws IllegalArgumentException {
+    public Stream<Dataset> cube(final Collection<String> keyColumnNames) throws ConcurrentModificationException, IllegalArgumentException {
         return cube(keyColumnNames, N.firstOrNullIfEmpty(keyColumnNames), countColumnName(keyColumnNames), Collectors.countingToInt());
     }
 
     /**
      * {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      * @throws IllegalArgumentException {@inheritDoc}
      */
     @Override
     public Stream<Dataset> cube(final Collection<String> keyColumnNames, final String aggregateOnColumnName, final String aggregateResultColumnName,
-            final Collector<?, ?, ?> collector) throws IllegalArgumentException {
+            final Collector<?, ?, ?> collector) throws ConcurrentModificationException, IllegalArgumentException {
         checkKeyColumnNamesForRollup(keyColumnNames);
         checkColumnName(aggregateOnColumnName);
         checkAggregateResultColumnNameForRollup(keyColumnNames, aggregateResultColumnName);
         N.checkArgNotNull(collector, cs.collector);
 
-        // Snapshot selections now; aggregation is deferred until the stream is consumed. The modCount is
-        // snapshotted for the same reason every other lazy source in this class snapshots it (split(..),
-        // stream(..), iterator(..), columns(), paginate(..)): each level re-reads the LIVE Dataset when it is
-        // pulled, so a structural change between this call and the consumption used to produce levels computed
-        // from different data - the grand total not reconciling with the detail rows, silently - or to report a
-        // since-removed key column as a bad argument, contradicting the documented "arguments are validated
-        // when this method is called".
-        final int expectedModCount = modCount;
         final String firstKeyColumnName = keyColumnNames.iterator().next();
 
         return cubeSet(keyColumnNames) //
                 .map(columnNames -> {
-                    checkModification(expectedModCount);
+                    checkSliceValidity();
 
                     if (columnNames.isEmpty()) {
                         final Dataset ds = groupBy(firstKeyColumnName, k -> firstKeyColumnName, aggregateOnColumnName, aggregateResultColumnName, collector);
@@ -8990,59 +9746,57 @@ public final class RowDataset implements Dataset, Cloneable {
 
     /**
      * {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      * @throws IllegalArgumentException {@inheritDoc}
      */
     @Override
     public Stream<Dataset> cube(final Collection<String> keyColumnNames, final Collection<String> aggregateOnColumnNames,
-            final String aggregateResultColumnName, final Class<?> rowType) throws IllegalArgumentException {
+            final String aggregateResultColumnName, final Class<?> rowType) throws ConcurrentModificationException, IllegalArgumentException {
         checkKeyColumnNamesForRollup(keyColumnNames);
         N.checkArgNotEmpty(aggregateOnColumnNames, cs.aggregateOnColumnNames);
         checkColumnNames(aggregateOnColumnNames);
         checkAggregateResultColumnNameForRollup(keyColumnNames, aggregateResultColumnName);
         checkSupportedRowType(rowType, cs.rowType);
 
-        // Snapshot selections now; aggregation is deferred until the stream is consumed. The modCount is
-        // snapshotted for the same reason every other lazy source in this class snapshots it (split(..),
-        // stream(..), iterator(..), columns(), paginate(..)): each level re-reads the LIVE Dataset when it is
-        // pulled, so a structural change between this call and the consumption used to produce levels computed
-        // from different data - the grand total not reconciling with the detail rows, silently - or to report a
-        // since-removed key column as a bad argument, contradicting the documented "arguments are validated
-        // when this method is called".
-        final int expectedModCount = modCount;
+        // Owner decision 2026-11-28 (do not change): aggregateOnColumnNames is used as given by the lazy stream, not copied.
+        // Inputs must not be modified while the returned stream is in use (inputs are not defensively snapshotted; see the
+        // Dataset class Javadoc). A defensive copy was added in review and rolled back.
         final String firstKeyColumnName = keyColumnNames.iterator().next();
-        final List<String> aggregateNames = new ArrayList<>(aggregateOnColumnNames);
 
         return cubeSet(keyColumnNames) //
                 .map(columnNames -> {
-                    checkModification(expectedModCount);
+                    checkSliceValidity();
 
                     if (columnNames.isEmpty()) {
-                        final Dataset ds = groupBy(firstKeyColumnName, k -> firstKeyColumnName, aggregateNames, aggregateResultColumnName, rowType);
+                        final Dataset ds = groupBy(firstKeyColumnName, k -> firstKeyColumnName, aggregateOnColumnNames, aggregateResultColumnName, rowType);
                         return grandTotal(ds, firstKeyColumnName, ArrayList::new);
                     } else {
-                        return groupBy(columnNames, aggregateNames, aggregateResultColumnName, rowType);
+                        return groupBy(columnNames, aggregateOnColumnNames, aggregateResultColumnName, rowType);
                     }
                 });
     }
 
     /**
      * {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      * @throws IllegalArgumentException {@inheritDoc}
      */
     @Override
     public Stream<Dataset> cube(final Collection<String> keyColumnNames, final Collection<String> aggregateOnColumnNames,
-            final String aggregateResultColumnName, final Collector<? super Object[], ?, ?> collector) throws IllegalArgumentException {
+            final String aggregateResultColumnName, final Collector<? super Object[], ?, ?> collector)
+            throws ConcurrentModificationException, IllegalArgumentException {
         return cube(keyColumnNames, aggregateOnColumnNames, aggregateResultColumnName, CLONE, collector);
     }
 
     /**
      * {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      * @throws IllegalArgumentException {@inheritDoc}
      */
     @Override
     public <T> Stream<Dataset> cube(final Collection<String> keyColumnNames, final Collection<String> aggregateOnColumnNames,
             final String aggregateResultColumnName, final Function<? super DisposableObjArray, ? extends T> rowMapper,
-            final Collector<? super T, ?, ?> collector) throws IllegalArgumentException {
+            final Collector<? super T, ?, ?> collector) throws ConcurrentModificationException, IllegalArgumentException {
         checkKeyColumnNamesForRollup(keyColumnNames);
         N.checkArgNotEmpty(aggregateOnColumnNames, cs.aggregateOnColumnNames);
         checkColumnNames(aggregateOnColumnNames);
@@ -9050,38 +9804,33 @@ public final class RowDataset implements Dataset, Cloneable {
         N.checkArgNotNull(rowMapper, cs.rowMapper);
         N.checkArgNotNull(collector, cs.collector);
 
-        // Snapshot selections now; aggregation is deferred until the stream is consumed. The modCount is
-        // snapshotted for the same reason every other lazy source in this class snapshots it (split(..),
-        // stream(..), iterator(..), columns(), paginate(..)): each level re-reads the LIVE Dataset when it is
-        // pulled, so a structural change between this call and the consumption used to produce levels computed
-        // from different data - the grand total not reconciling with the detail rows, silently - or to report a
-        // since-removed key column as a bad argument, contradicting the documented "arguments are validated
-        // when this method is called".
-        final int expectedModCount = modCount;
+        // Owner decision 2026-11-28 (do not change): aggregateOnColumnNames is used as given by the lazy stream, not copied.
+        // Inputs must not be modified while the returned stream is in use (inputs are not defensively snapshotted; see the
+        // Dataset class Javadoc). A defensive copy was added in review and rolled back.
         final String firstKeyColumnName = keyColumnNames.iterator().next();
-        final List<String> aggregateNames = new ArrayList<>(aggregateOnColumnNames);
 
         return cubeSet(keyColumnNames) //
                 .map(columnNames -> {
-                    checkModification(expectedModCount);
+                    checkSliceValidity();
 
                     if (columnNames.isEmpty()) {
-                        final Dataset ds = groupBy(firstKeyColumnName, k -> firstKeyColumnName, aggregateNames, aggregateResultColumnName, rowMapper,
+                        final Dataset ds = groupBy(firstKeyColumnName, k -> firstKeyColumnName, aggregateOnColumnNames, aggregateResultColumnName, rowMapper,
                                 collector);
                         return grandTotal(ds, firstKeyColumnName, () -> emptyCollectorResult(collector));
                     } else {
-                        return groupBy(columnNames, aggregateNames, aggregateResultColumnName, rowMapper, collector);
+                        return groupBy(columnNames, aggregateOnColumnNames, aggregateResultColumnName, rowMapper, collector);
                     }
                 });
     }
 
     /**
      * {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      * @throws IllegalArgumentException {@inheritDoc}
      */
     @Override
     public Stream<Dataset> cube(final Collection<String> keyColumnNames, final Function<? super DisposableObjArray, ?> keyExtractor)
-            throws IllegalArgumentException {
+            throws ConcurrentModificationException, IllegalArgumentException {
         checkKeyColumnNamesForRollup(keyColumnNames);
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
 
@@ -9090,30 +9839,24 @@ public final class RowDataset implements Dataset, Cloneable {
 
     /**
      * {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      * @throws IllegalArgumentException {@inheritDoc}
      */
     @Override
     public Stream<Dataset> cube(final Collection<String> keyColumnNames, final Function<? super DisposableObjArray, ?> keyExtractor,
-            final String aggregateOnColumnName, final String aggregateResultColumnName, final Collector<?, ?, ?> collector) throws IllegalArgumentException {
+            final String aggregateOnColumnName, final String aggregateResultColumnName, final Collector<?, ?, ?> collector)
+            throws ConcurrentModificationException, IllegalArgumentException {
         checkKeyColumnNamesForRollup(keyColumnNames);
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
         checkColumnName(aggregateOnColumnName);
         checkAggregateResultColumnNameForRollup(keyColumnNames, aggregateResultColumnName);
         N.checkArgNotNull(collector, cs.collector);
 
-        // Snapshot selections now; aggregation is deferred until the stream is consumed. The modCount is
-        // snapshotted for the same reason every other lazy source in this class snapshots it (split(..),
-        // stream(..), iterator(..), columns(), paginate(..)): each level re-reads the LIVE Dataset when it is
-        // pulled, so a structural change between this call and the consumption used to produce levels computed
-        // from different data - the grand total not reconciling with the detail rows, silently - or to report a
-        // since-removed key column as a bad argument, contradicting the documented "arguments are validated
-        // when this method is called".
-        final int expectedModCount = modCount;
         final String firstKeyColumnName = keyColumnNames.iterator().next();
 
         return cubeSet(keyColumnNames) //
                 .map(columnNames -> {
-                    checkModification(expectedModCount);
+                    checkSliceValidity();
 
                     if (columnNames.isEmpty()) {
                         final Dataset ds = groupBy(firstKeyColumnName, k -> firstKeyColumnName, aggregateOnColumnName, aggregateResultColumnName, collector);
@@ -9126,11 +9869,13 @@ public final class RowDataset implements Dataset, Cloneable {
 
     /**
      * {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      * @throws IllegalArgumentException {@inheritDoc}
      */
     @Override
     public Stream<Dataset> cube(final Collection<String> keyColumnNames, final Function<? super DisposableObjArray, ?> keyExtractor,
-            final Collection<String> aggregateOnColumnNames, final String aggregateResultColumnName, final Class<?> rowType) throws IllegalArgumentException {
+            final Collection<String> aggregateOnColumnNames, final String aggregateResultColumnName, final Class<?> rowType)
+            throws ConcurrentModificationException, IllegalArgumentException {
         checkKeyColumnNamesForRollup(keyColumnNames);
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
         N.checkArgNotEmpty(aggregateOnColumnNames, cs.aggregateOnColumnNames);
@@ -9138,49 +9883,46 @@ public final class RowDataset implements Dataset, Cloneable {
         checkAggregateResultColumnNameForRollup(keyColumnNames, aggregateResultColumnName);
         checkSupportedRowType(rowType, cs.rowType);
 
-        // Snapshot selections now; aggregation is deferred until the stream is consumed. The modCount is
-        // snapshotted for the same reason every other lazy source in this class snapshots it (split(..),
-        // stream(..), iterator(..), columns(), paginate(..)): each level re-reads the LIVE Dataset when it is
-        // pulled, so a structural change between this call and the consumption used to produce levels computed
-        // from different data - the grand total not reconciling with the detail rows, silently - or to report a
-        // since-removed key column as a bad argument, contradicting the documented "arguments are validated
-        // when this method is called".
-        final int expectedModCount = modCount;
+        // Owner decision 2026-11-28 (do not change): aggregateOnColumnNames is used as given by the lazy stream, not copied.
+        // Inputs must not be modified while the returned stream is in use (inputs are not defensively snapshotted; see the
+        // Dataset class Javadoc). A defensive copy was added in review and rolled back.
         final String firstKeyColumnName = keyColumnNames.iterator().next();
-        final List<String> aggregateNames = new ArrayList<>(aggregateOnColumnNames);
 
         return cubeSet(keyColumnNames) //
                 .map(columnNames -> {
-                    checkModification(expectedModCount);
+                    checkSliceValidity();
 
                     if (columnNames.isEmpty()) {
-                        final Dataset ds = groupBy(firstKeyColumnName, k -> firstKeyColumnName, aggregateNames, aggregateResultColumnName, rowType);
+                        final Dataset ds = groupBy(firstKeyColumnName, k -> firstKeyColumnName, aggregateOnColumnNames, aggregateResultColumnName, rowType);
                         return grandTotal(ds, firstKeyColumnName, ArrayList::new);
                     } else {
-                        return groupBy(columnNames, keyExtractor, aggregateNames, aggregateResultColumnName, rowType);
+                        return groupBy(columnNames, keyExtractor, aggregateOnColumnNames, aggregateResultColumnName, rowType);
                     }
                 });
     }
 
     /**
      * {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      * @throws IllegalArgumentException {@inheritDoc}
      */
     @Override
     public Stream<Dataset> cube(final Collection<String> keyColumnNames, final Function<? super DisposableObjArray, ?> keyExtractor,
             final Collection<String> aggregateOnColumnNames, final String aggregateResultColumnName, final Collector<? super Object[], ?, ?> collector)
-            throws IllegalArgumentException {
+            throws ConcurrentModificationException, IllegalArgumentException {
         return cube(keyColumnNames, keyExtractor, aggregateOnColumnNames, aggregateResultColumnName, CLONE, collector);
     }
 
     /**
      * {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      * @throws IllegalArgumentException {@inheritDoc}
      */
     @Override
     public <T> Stream<Dataset> cube(final Collection<String> keyColumnNames, final Function<? super DisposableObjArray, ?> keyExtractor,
             final Collection<String> aggregateOnColumnNames, final String aggregateResultColumnName,
-            final Function<? super DisposableObjArray, ? extends T> rowMapper, final Collector<? super T, ?, ?> collector) throws IllegalArgumentException {
+            final Function<? super DisposableObjArray, ? extends T> rowMapper, final Collector<? super T, ?, ?> collector)
+            throws ConcurrentModificationException, IllegalArgumentException {
         checkKeyColumnNamesForRollup(keyColumnNames);
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
         N.checkArgNotEmpty(aggregateOnColumnNames, cs.aggregateOnColumnNames);
@@ -9189,27 +9931,21 @@ public final class RowDataset implements Dataset, Cloneable {
         N.checkArgNotNull(rowMapper, cs.rowMapper);
         N.checkArgNotNull(collector, cs.collector);
 
-        // Snapshot selections now; aggregation is deferred until the stream is consumed. The modCount is
-        // snapshotted for the same reason every other lazy source in this class snapshots it (split(..),
-        // stream(..), iterator(..), columns(), paginate(..)): each level re-reads the LIVE Dataset when it is
-        // pulled, so a structural change between this call and the consumption used to produce levels computed
-        // from different data - the grand total not reconciling with the detail rows, silently - or to report a
-        // since-removed key column as a bad argument, contradicting the documented "arguments are validated
-        // when this method is called".
-        final int expectedModCount = modCount;
+        // Owner decision 2026-11-28 (do not change): aggregateOnColumnNames is used as given by the lazy stream, not copied.
+        // Inputs must not be modified while the returned stream is in use (inputs are not defensively snapshotted; see the
+        // Dataset class Javadoc). A defensive copy was added in review and rolled back.
         final String firstKeyColumnName = keyColumnNames.iterator().next();
-        final List<String> aggregateNames = new ArrayList<>(aggregateOnColumnNames);
 
         return cubeSet(keyColumnNames) //
                 .map(columnNames -> {
-                    checkModification(expectedModCount);
+                    checkSliceValidity();
 
                     if (columnNames.isEmpty()) {
-                        final Dataset ds = groupBy(firstKeyColumnName, k -> firstKeyColumnName, aggregateNames, aggregateResultColumnName, rowMapper,
+                        final Dataset ds = groupBy(firstKeyColumnName, k -> firstKeyColumnName, aggregateOnColumnNames, aggregateResultColumnName, rowMapper,
                                 collector);
                         return grandTotal(ds, firstKeyColumnName, () -> emptyCollectorResult(collector));
                     } else {
-                        return groupBy(columnNames, keyExtractor, aggregateNames, aggregateResultColumnName, rowMapper, collector);
+                        return groupBy(columnNames, keyExtractor, aggregateOnColumnNames, aggregateResultColumnName, rowMapper, collector);
                     }
                 });
     }
@@ -9241,7 +9977,7 @@ public final class RowDataset implements Dataset, Cloneable {
                 if (!hasNext()) {
                     throw new NoSuchElementException();
                 }
-                final Set<String> result = new LinkedHashSet<>(cardinality);
+                final Set<String> result = N.newLinkedHashSet(cardinality);
                 for (int i = 0; i < names.size(); i++) {
                     if ((mask & (1L << i)) != 0) {
                         result.add(names.get(i));
@@ -9265,11 +10001,12 @@ public final class RowDataset implements Dataset, Cloneable {
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public <R, C, T> Sheet<R, C, T> pivot(final String keyColumnName, final String pivotColumnName, final String aggregateOnColumnName,
-            final Collector<?, ?, ? extends T> collector) throws IllegalArgumentException, RuntimeException {
+            final Collector<?, ?, ? extends T> collector) throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         final Dataset groupedDataset = groupBy(N.asList(keyColumnName, pivotColumnName), aggregateOnColumnName,
                 pivotResultColumnName(keyColumnName, pivotColumnName), collector);
 
@@ -9279,11 +10016,12 @@ public final class RowDataset implements Dataset, Cloneable {
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public <R, C, T> Sheet<R, C, T> pivot(final String keyColumnName, final String pivotColumnName, final Collection<String> aggregateOnColumnNames,
-            final Collector<? super Object[], ?, ? extends T> collector) throws IllegalArgumentException, RuntimeException {
+            final Collector<? super Object[], ?, ? extends T> collector) throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         final String aggregateResultColumnName = pivotResultColumnName(keyColumnName, pivotColumnName);
 
         final Dataset groupedDataset = groupBy(N.asList(keyColumnName, pivotColumnName), aggregateOnColumnNames, aggregateResultColumnName, collector);
@@ -9294,12 +10032,13 @@ public final class RowDataset implements Dataset, Cloneable {
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public <R, C, U, T> Sheet<R, C, T> pivot(final String keyColumnName, final String pivotColumnName, final Collection<String> aggregateOnColumnNames,
             final Function<? super DisposableObjArray, ? extends U> rowMapper, final Collector<? super U, ?, ? extends T> collector)
-            throws IllegalArgumentException, RuntimeException {
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         final String aggregateResultColumnName = pivotResultColumnName(keyColumnName, pivotColumnName);
 
         final Dataset groupedDataset = groupBy(N.asList(keyColumnName, pivotColumnName), aggregateOnColumnNames, aggregateResultColumnName, rowMapper,
@@ -9325,8 +10064,6 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws IllegalArgumentException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
-     * @throws ConcurrentModificationException if {@code comparator} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column)
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
@@ -9354,8 +10091,6 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws IllegalArgumentException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
-     * @throws ConcurrentModificationException if {@code comparator} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column)
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
@@ -9371,8 +10106,6 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws IllegalStateException if this dataset is frozen
      * @throws IllegalArgumentException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
-     * @throws ConcurrentModificationException if {@code keyExtractor} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column)
      * @throws RuntimeException {@inheritDoc}
      */
     @SuppressWarnings("rawtypes")
@@ -9401,8 +10134,6 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws IllegalArgumentException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
-     * @throws ConcurrentModificationException if {@code comparator} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column)
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
@@ -9430,8 +10161,6 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws IllegalArgumentException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
-     * @throws ConcurrentModificationException if {@code comparator} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column)
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
@@ -9447,8 +10176,6 @@ public final class RowDataset implements Dataset, Cloneable {
      * @throws IllegalStateException if this dataset is frozen
      * @throws IllegalArgumentException {@inheritDoc}
      * @throws ClassCastException {@inheritDoc}
-     * @throws ConcurrentModificationException if {@code keyExtractor} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column)
      * @throws RuntimeException {@inheritDoc}
      */
     @SuppressWarnings("rawtypes")
@@ -9481,7 +10208,7 @@ public final class RowDataset implements Dataset, Cloneable {
 
         final Comparator<Indexed<Object>> pairCmp = createComparatorForIndexedObject(comparator);
 
-        sort(arrayOfPair, pairCmp, modCount, isParallelSort);
+        sort(arrayOfPair, pairCmp, isParallelSort);
     }
 
     /**
@@ -9534,7 +10261,7 @@ public final class RowDataset implements Dataset, Cloneable {
 
         final Comparator<Indexed<Object[]>> pairCmp = createComparatorForIndexedObjectArray(comparator);
 
-        sort(arrayOfPair, pairCmp, modCount, isParallelSort);
+        sort(arrayOfPair, pairCmp, isParallelSort);
     }
 
     @SuppressWarnings("rawtypes")
@@ -9555,7 +10282,6 @@ public final class RowDataset implements Dataset, Cloneable {
 
         final Object[] sortByRow = new Object[sortByColumnCount];
         final DisposableObjArray disposableArray = DisposableObjArray.wrap(sortByRow);
-        final int expectedModCount = modCount;
 
         for (int rowIndex = 0; rowIndex < size; rowIndex++) {
             for (int i = 0; i < sortByColumnCount; i++) {
@@ -9563,30 +10289,30 @@ public final class RowDataset implements Dataset, Cloneable {
             }
 
             arrayOfPair[rowIndex] = Indexed.of(keyExtractor.apply(disposableArray), rowIndex);
-            checkModification(expectedModCount); // see sort(Indexed[], Comparator, int, boolean)
+            // Bug fix: a keyExtractor that froze this Dataset was allowed to finish and the frozen Dataset was then
+            // reordered. Now IllegalStateException is thrown and the row order is left as it was.
+            checkFrozen();
         }
 
         final Comparator<Indexed<Comparable>> pairCmp = Comparators.comparingBy(Indexed::value);
 
-        sort(arrayOfPair, pairCmp, expectedModCount, isParallelSort);
+        sort(arrayOfPair, pairCmp, isParallelSort);
     }
 
-    private <T> void sort(final Indexed<T>[] arrayOfPair, final Comparator<Indexed<T>> pairCmp, final int expectedModCount, final boolean isParallelSort) {
+    private <T> void sort(final Indexed<T>[] arrayOfPair, final Comparator<Indexed<T>> pairCmp, final boolean isParallelSort) {
         if (isParallelSort) {
             N.parallelSort(arrayOfPair, pairCmp);
         } else {
             N.sort(arrayOfPair, pairCmp);
         }
 
-        // Fail fast if the comparator structurally modified this Dataset (see forEach). The pairs describe the rows
-        // as they were before the sort, so applying their permutation to changed rows either failed part way with an
-        // index exception - after it had already moved some rows, losing one - or, for a same-size change such as a
-        // nested sortBy, silently left the rows in the wrong order.
-        checkModification(expectedModCount);
+        // Bug fix: a comparator (or key's compareTo) that froze this Dataset was allowed to finish and the frozen
+        // Dataset was then reordered. Now IllegalStateException is thrown and the row order is left as it was.
+        checkFrozen();
 
         // permuteRows reports whether the sort actually moved anything. Sorting already-ordered rows leaves
-        // the row order untouched, so it is not a structural modification and must not bump modCount:
-        // doing so invalidated every outstanding stream/split/paginate for a no-op.
+        // the row order untouched, so it is not a structural modification and must not bump modCount/rowVersion:
+        // doing so invalidated every outstanding slice for a no-op.
         if (permuteRows(arrayOfPair, size())) {
             rowsChanged();
         }
@@ -9660,23 +10386,25 @@ public final class RowDataset implements Dataset, Cloneable {
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws ClassCastException {@inheritDoc}
      */
     @Override
-    public Dataset topBy(final String columnName, final int n) throws IllegalArgumentException, ClassCastException {
+    public Dataset topBy(final String columnName, final int n) throws IllegalArgumentException, ConcurrentModificationException, ClassCastException {
         return topBy(columnName, n, Comparators.nullsFirst());
     }
 
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws ClassCastException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset topBy(final String columnName, final int n, final Comparator<?> comparator)
-            throws IllegalArgumentException, ClassCastException, NullPointerException, RuntimeException {
+            throws IllegalArgumentException, ConcurrentModificationException, ClassCastException, NullPointerException, RuntimeException {
 
         final int columnIndex = checkColumnName(columnName);
         if (n < 1) {
@@ -9700,23 +10428,26 @@ public final class RowDataset implements Dataset, Cloneable {
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws ClassCastException {@inheritDoc}
      */
     @Override
-    public Dataset topBy(final Collection<String> columnNames, final int n) throws IllegalArgumentException, ClassCastException {
+    public Dataset topBy(final Collection<String> columnNames, final int n)
+            throws IllegalArgumentException, ConcurrentModificationException, ClassCastException {
         return topBy(columnNames, n, Comparators.OBJECT_ARRAY_COMPARATOR);
     }
 
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws ClassCastException {@inheritDoc}
      * @throws NullPointerException {@inheritDoc}
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset topBy(final Collection<String> columnNames, final int n, final Comparator<? super Object[]> comparator)
-            throws IllegalArgumentException, ClassCastException, NullPointerException, RuntimeException {
+            throws IllegalArgumentException, ConcurrentModificationException, ClassCastException, NullPointerException, RuntimeException {
 
         final int[] sortByColumnIndexes = checkColumnNames(columnNames);
         if (n < 1) {
@@ -9733,6 +10464,10 @@ public final class RowDataset implements Dataset, Cloneable {
         final Comparator<Indexed<Object[]>> pairCmp = createComparatorForIndexedObjectArray(comparator);
 
         final int sortByColumnCount = sortByColumnIndexes.length;
+        final List<Object>[] sortByColumns = new List[sortByColumnCount];
+        for (int i = 0; i < sortByColumnCount; i++) {
+            sortByColumns[i] = _columnList.get(sortByColumnIndexes[i]);
+        }
 
         // Plain arrays, not pooled ones - see sort(Collection, Comparator, boolean): the caller's comparator
         // receives these and may legitimately keep a reference to them.
@@ -9740,7 +10475,7 @@ public final class RowDataset implements Dataset, Cloneable {
             final Object[] keyRow = new Object[sortByColumnCount];
 
             for (int i = 0; i < sortByColumnCount; i++) {
-                keyRow[i] = _columnList.get(sortByColumnIndexes[i]).get(rowIndex);
+                keyRow[i] = sortByColumns[i].get(rowIndex);
             }
 
             return keyRow;
@@ -9750,13 +10485,14 @@ public final class RowDataset implements Dataset, Cloneable {
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws ClassCastException {@inheritDoc}
      * @throws RuntimeException {@inheritDoc}
      */
     @SuppressWarnings("rawtypes")
     @Override
     public Dataset topBy(final Collection<String> columnNames, final int n, final Function<? super DisposableObjArray, ? extends Comparable> keyExtractor)
-            throws IllegalArgumentException, ClassCastException, RuntimeException {
+            throws IllegalArgumentException, ConcurrentModificationException, ClassCastException, RuntimeException {
 
         final int[] columnIndexes = checkColumnNames(columnNames);
         if (n < 1) {
@@ -9773,13 +10509,17 @@ public final class RowDataset implements Dataset, Cloneable {
         final Comparator<Indexed<Comparable>> pairCmp = Comparators.comparingBy(Indexed::value);
 
         final int sortByColumnCount = columnIndexes.length;
+        final List<Object>[] sortByColumns = new List[sortByColumnCount];
+        for (int i = 0; i < sortByColumnCount; i++) {
+            sortByColumns[i] = _columnList.get(columnIndexes[i]);
+        }
         final Object[] keyRow = new Object[sortByColumnCount];
         final DisposableObjArray disposableObjArray = DisposableObjArray.wrap(keyRow);
 
         return top(n, pairCmp, rowIndex -> {
 
             for (int i = 0; i < sortByColumnCount; i++) {
-                keyRow[i] = _columnList.get(columnIndexes[i]).get(rowIndex);
+                keyRow[i] = sortByColumns[i].get(rowIndex);
             }
 
             return keyExtractor.apply(disposableObjArray);
@@ -9859,17 +10599,22 @@ public final class RowDataset implements Dataset, Cloneable {
         return new RowDataset(newColumnNameList, newColumnList, _properties, true);
     }
 
+    /**
+     * {@inheritDoc}
+     * @throws ConcurrentModificationException {@inheritDoc}
+     */
     @Override
-    public Dataset distinct() {
+    public Dataset distinct() throws ConcurrentModificationException {
         return distinctBy(_columnNameList);
     }
 
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException {@inheritDoc}
      */
     @Override
-    public Dataset distinctBy(final String columnName) throws IllegalArgumentException {
+    public Dataset distinctBy(final String columnName) throws IllegalArgumentException, ConcurrentModificationException {
         return distinctBy(columnName, Fn.identity());
     }
 
@@ -9900,15 +10645,14 @@ public final class RowDataset implements Dataset, Cloneable {
 
         final boolean isIdentityKeyExtractor = keyExtractor == Fn.identity();
         final Function<Object, ?> keyExtractorToUse = (Function<Object, ?>) keyExtractor;
-        final Set<Object> rowSet = N.newHashSet();
-        final int expectedModCount = modCount; // see removeDuplicateRowsBy(String, Function)
+        final List<Object> distinctColumn = _columnList.get(columnIndex);
+        final Set<Object> rowSet = N.newHashSet(N.min(64, size));
         Object key = null;
         Object value = null;
 
         for (int rowIndex = 0; rowIndex < size; rowIndex++) {
-            value = _columnList.get(columnIndex).get(rowIndex);
+            value = distinctColumn.get(rowIndex);
             key = hashKey(isIdentityKeyExtractor ? value : keyExtractorToUse.apply(value));
-            checkModification(expectedModCount);
 
             if (rowSet.add(key)) {
                 for (int i = 0; i < columnCount; i++) {
@@ -9923,9 +10667,10 @@ public final class RowDataset implements Dataset, Cloneable {
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException {@inheritDoc}
      */
     @Override
-    public Dataset distinctBy(final Collection<String> columnNames) throws IllegalArgumentException {
+    public Dataset distinctBy(final Collection<String> columnNames) throws IllegalArgumentException, ConcurrentModificationException {
         return distinctBy(columnNames, Fn.identity());
     }
 
@@ -9961,20 +10706,23 @@ public final class RowDataset implements Dataset, Cloneable {
             newColumnList.add(new ArrayList<>());
         }
 
-        final Set<Object> rowSet = N.newHashSet();
-        Object[] row = Objectory.createObjectArray(columnIndexes.length);
+        final int selectedColCount = columnIndexes.length;
+        final List<Object>[] selectedColumns = new List[selectedColCount];
+        for (int i = 0; i < selectedColCount; i++) {
+            selectedColumns[i] = _columnList.get(columnIndexes[i]);
+        }
+        final Set<Object> rowSet = N.newHashSet(N.min(64, size));
+        Object[] row = new Object[selectedColCount];
         Wrapper<Object[]> rowWrapper = isIdentityKeyExtractor ? Wrapper.of(row) : null;
         final DisposableObjArray disposableArray = isIdentityKeyExtractor ? null : DisposableObjArray.wrap(row);
-        final int expectedModCount = modCount;
         Object key = null;
 
         for (int rowIndex = 0; rowIndex < size; rowIndex++) {
-            for (int i = 0, len = columnIndexes.length; i < len; i++) {
-                row[i] = _columnList.get(columnIndexes[i]).get(rowIndex);
+            for (int i = 0; i < selectedColCount; i++) {
+                row[i] = selectedColumns[i].get(rowIndex);
             }
 
             key = isIdentityKeyExtractor ? rowWrapper : extractedRowKey(keyExtractor.apply(disposableArray), disposableArray, row);
-            checkModification(expectedModCount); // see removeDuplicateRowsBy(String, Function)
 
             if (rowSet.add(key)) {
                 for (int columnIndex = 0; columnIndex < columnCount; columnIndex++) {
@@ -9982,16 +10730,10 @@ public final class RowDataset implements Dataset, Cloneable {
                 }
 
                 if (isIdentityKeyExtractor) {
-                    // A plain array: it is kept as a set key (see groupBy(Collection, Collection, String, Class)).
-                    row = new Object[columnIndexes.length];
+                    row = new Object[selectedColCount];
                     rowWrapper = Wrapper.of(row);
                 }
             }
-        }
-
-        if (row != null) {
-            Objectory.recycle(row);
-            row = null;
         }
 
         return new RowDataset(newColumnNameList, newColumnList, _properties, true);
@@ -10000,20 +10742,24 @@ public final class RowDataset implements Dataset, Cloneable {
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
-    public Dataset filter(final Predicate<? super DisposableObjArray> filter) throws IllegalArgumentException, RuntimeException {
+    public Dataset filter(final Predicate<? super DisposableObjArray> filter)
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         return filter(filter, size());
     }
 
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
-    public Dataset filter(final Predicate<? super DisposableObjArray> filter, final int max) throws IllegalArgumentException, RuntimeException {
+    public Dataset filter(final Predicate<? super DisposableObjArray> filter, final int max)
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         return filter(0, size(), filter, max);
     }
 
@@ -10021,11 +10767,12 @@ public final class RowDataset implements Dataset, Cloneable {
      * {@inheritDoc}
      * @throws IndexOutOfBoundsException {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset filter(final int fromRowIndex, final int toRowIndex, final Predicate<? super DisposableObjArray> filter)
-            throws IndexOutOfBoundsException, IllegalArgumentException, RuntimeException {
+            throws IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         return filter(fromRowIndex, toRowIndex, filter, size());
     }
 
@@ -10033,32 +10780,36 @@ public final class RowDataset implements Dataset, Cloneable {
      * {@inheritDoc}
      * @throws IndexOutOfBoundsException {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset filter(final int fromRowIndex, final int toRowIndex, final Predicate<? super DisposableObjArray> filter, final int max)
-            throws IndexOutOfBoundsException, IllegalArgumentException, RuntimeException {
+            throws IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         return filter(fromRowIndex, toRowIndex, _columnNameList, filter, max);
     }
 
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
-    public Dataset filter(final Tuple2<String, String> columnNames, final BiPredicate<?, ?> filter) throws IllegalArgumentException, RuntimeException {
+    public Dataset filter(final Tuple2<String, String> columnNames, final BiPredicate<?, ?> filter)
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         return filter(columnNames, filter, size());
     }
 
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset filter(final Tuple2<String, String> columnNames, final BiPredicate<?, ?> filter, final int max)
-            throws IllegalArgumentException, RuntimeException {
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         return filter(0, size(), columnNames, filter, max);
     }
 
@@ -10066,11 +10817,12 @@ public final class RowDataset implements Dataset, Cloneable {
      * {@inheritDoc}
      * @throws IndexOutOfBoundsException {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset filter(final int fromRowIndex, final int toRowIndex, final Tuple2<String, String> columnNames, final BiPredicate<?, ?> filter)
-            throws IndexOutOfBoundsException, IllegalArgumentException, RuntimeException {
+            throws IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         return filter(fromRowIndex, toRowIndex, columnNames, filter, size());
     }
 
@@ -10078,11 +10830,12 @@ public final class RowDataset implements Dataset, Cloneable {
      * {@inheritDoc}
      * @throws IndexOutOfBoundsException {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset filter(final int fromRowIndex, final int toRowIndex, final Tuple2<String, String> columnNames, final BiPredicate<?, ?> filter, final int max)
-            throws IndexOutOfBoundsException, IllegalArgumentException, RuntimeException {
+            throws IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         checkRowIndex(fromRowIndex, toRowIndex);
         N.checkArgNotNull(columnNames, cs.columnNames);
 
@@ -10126,22 +10879,24 @@ public final class RowDataset implements Dataset, Cloneable {
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset filter(final Tuple3<String, String, String> columnNames, final TriPredicate<?, ?, ?> filter)
-            throws IllegalArgumentException, RuntimeException {
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         return filter(columnNames, filter, size());
     }
 
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset filter(final Tuple3<String, String, String> columnNames, final TriPredicate<?, ?, ?> filter, final int max)
-            throws IllegalArgumentException, RuntimeException {
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         return filter(0, size(), columnNames, filter, max);
     }
 
@@ -10149,11 +10904,12 @@ public final class RowDataset implements Dataset, Cloneable {
      * {@inheritDoc}
      * @throws IndexOutOfBoundsException {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset filter(final int fromRowIndex, final int toRowIndex, final Tuple3<String, String, String> columnNames, final TriPredicate<?, ?, ?> filter)
-            throws IndexOutOfBoundsException, IllegalArgumentException, RuntimeException {
+            throws IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         return filter(fromRowIndex, toRowIndex, columnNames, filter, size());
     }
 
@@ -10161,11 +10917,12 @@ public final class RowDataset implements Dataset, Cloneable {
      * {@inheritDoc}
      * @throws IndexOutOfBoundsException {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset filter(final int fromRowIndex, final int toRowIndex, final Tuple3<String, String, String> columnNames, final TriPredicate<?, ?, ?> filter,
-            final int max) throws IndexOutOfBoundsException, IllegalArgumentException, RuntimeException {
+            final int max) throws IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         checkRowIndex(fromRowIndex, toRowIndex);
         N.checkArgNotNull(columnNames, cs.columnNames);
 
@@ -10211,20 +10968,24 @@ public final class RowDataset implements Dataset, Cloneable {
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
-    public Dataset filter(final String columnName, final Predicate<?> filter) throws IllegalArgumentException, RuntimeException {
+    public Dataset filter(final String columnName, final Predicate<?> filter)
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         return filter(columnName, filter, size());
     }
 
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
-    public Dataset filter(final String columnName, final Predicate<?> filter, final int max) throws IllegalArgumentException, RuntimeException {
+    public Dataset filter(final String columnName, final Predicate<?> filter, final int max)
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         return filter(0, size(), columnName, filter, max);
     }
 
@@ -10232,11 +10993,12 @@ public final class RowDataset implements Dataset, Cloneable {
      * {@inheritDoc}
      * @throws IndexOutOfBoundsException {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset filter(final int fromRowIndex, final int toRowIndex, final String columnName, final Predicate<?> filter)
-            throws IndexOutOfBoundsException, IllegalArgumentException, RuntimeException {
+            throws IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         return filter(fromRowIndex, toRowIndex, columnName, filter, size());
     }
 
@@ -10244,11 +11006,12 @@ public final class RowDataset implements Dataset, Cloneable {
      * {@inheritDoc}
      * @throws IndexOutOfBoundsException {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset filter(final int fromRowIndex, final int toRowIndex, final String columnName, final Predicate<?> filter, int max)
-            throws IndexOutOfBoundsException, IllegalArgumentException, RuntimeException {
+            throws IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         checkRowIndex(fromRowIndex, toRowIndex);
         final int filterColumnIndex = checkColumnName(columnName);
         N.checkArgNotNull(filter, cs.filter);
@@ -10271,8 +11034,10 @@ public final class RowDataset implements Dataset, Cloneable {
             return new RowDataset(newColumnNameList, newColumnList, _properties, true);
         }
 
+        final List<Object> filterColumn = _columnList.get(filterColumnIndex);
+
         for (int rowIndex = fromRowIndex; rowIndex < toRowIndex; rowIndex++) {
-            if (filterToUse.test(_columnList.get(filterColumnIndex).get(rowIndex))) {
+            if (filterToUse.test(filterColumn.get(rowIndex))) {
                 for (int columnIndex = 0; columnIndex < columnCount; columnIndex++) {
                     newColumnList.get(columnIndex).add(_columnList.get(columnIndex).get(rowIndex));
                 }
@@ -10289,22 +11054,24 @@ public final class RowDataset implements Dataset, Cloneable {
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset filter(final Collection<String> columnNames, final Predicate<? super DisposableObjArray> filter)
-            throws IllegalArgumentException, RuntimeException {
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         return filter(columnNames, filter, size());
     }
 
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset filter(final Collection<String> columnNames, final Predicate<? super DisposableObjArray> filter, final int max)
-            throws IllegalArgumentException, RuntimeException {
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         return filter(0, size(), columnNames, filter, max);
     }
 
@@ -10312,11 +11079,13 @@ public final class RowDataset implements Dataset, Cloneable {
      * {@inheritDoc}
      * @throws IndexOutOfBoundsException {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset filter(final int fromRowIndex, final int toRowIndex, final Collection<String> columnNames,
-            final Predicate<? super DisposableObjArray> filter) throws IndexOutOfBoundsException, IllegalArgumentException, RuntimeException {
+            final Predicate<? super DisposableObjArray> filter)
+            throws IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         return filter(fromRowIndex, toRowIndex, columnNames, filter, size());
     }
 
@@ -10324,11 +11093,13 @@ public final class RowDataset implements Dataset, Cloneable {
      * {@inheritDoc}
      * @throws IndexOutOfBoundsException {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset filter(final int fromRowIndex, final int toRowIndex, final Collection<String> columnNames,
-            final Predicate<? super DisposableObjArray> filter, int max) throws IndexOutOfBoundsException, IllegalArgumentException, RuntimeException {
+            final Predicate<? super DisposableObjArray> filter, int max)
+            throws IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         checkRowIndex(fromRowIndex, toRowIndex);
         final int[] filterColumnIndexes = checkColumnNames(columnNames);
         N.checkArgNotNull(filter, cs.filter);
@@ -10352,12 +11123,16 @@ public final class RowDataset implements Dataset, Cloneable {
         }
 
         final int filterColumnCount = filterColumnIndexes.length;
+        final List<Object>[] filterColumns = new List[filterColumnCount];
+        for (int i = 0; i < filterColumnCount; i++) {
+            filterColumns[i] = _columnList.get(filterColumnIndexes[i]);
+        }
         final Object[] values = new Object[filterColumnCount];
         final DisposableObjArray disposableArray = DisposableObjArray.wrap(values);
 
         for (int rowIndex = fromRowIndex; rowIndex < toRowIndex; rowIndex++) {
             for (int i = 0; i < filterColumnCount; i++) {
-                values[i] = _columnList.get(filterColumnIndexes[i]).get(rowIndex);
+                values[i] = filterColumns[i].get(rowIndex);
             }
 
             if (filter.test(disposableArray)) {
@@ -10377,22 +11152,24 @@ public final class RowDataset implements Dataset, Cloneable {
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset mapColumn(final String fromColumnName, final String newColumnName, final String copyingColumnName, final Function<?, ?> mapper)
-            throws IllegalArgumentException, RuntimeException {
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         return mapColumn(fromColumnName, newColumnName, Array.asList(copyingColumnName), mapper);
     }
 
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset mapColumn(final String fromColumnName, final String newColumnName, final Collection<String> copyingColumnNames, final Function<?, ?> mapper)
-            throws IllegalArgumentException, RuntimeException {
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         // Keep copied labels aligned with their resolved columns even if a mapper changes the input selection.
         final int fromColumnIndex = checkColumnName(fromColumnName);
         final List<String> copiedNames = copyingColumnNames == null ? N.emptyList() : new ArrayList<>(copyingColumnNames);
@@ -10406,9 +11183,10 @@ public final class RowDataset implements Dataset, Cloneable {
         final int copyingColumnCount = copyingColumnIndices.length;
 
         final List<Object> mappedColumn = new ArrayList<>(size);
+        final List<Object> fromColumn = _columnList.get(fromColumnIndex);
 
-        for (final Object val : _columnList.get(fromColumnIndex)) {
-            mappedColumn.add(mapperToUse.apply(val));
+        for (int rowIndex = 0; rowIndex < size; rowIndex++) {
+            mappedColumn.add(mapperToUse.apply(fromColumn.get(rowIndex)));
         }
 
         final List<String> newColumnNameList = new ArrayList<>(copyingColumnCount + 1);
@@ -10431,11 +11209,12 @@ public final class RowDataset implements Dataset, Cloneable {
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset mapColumns(final Tuple2<String, String> fromColumnNames, final String newColumnName, final Collection<String> copyingColumnNames,
-            final BiFunction<?, ?, ?> mapper) throws IllegalArgumentException, RuntimeException {
+            final BiFunction<?, ?, ?> mapper) throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         N.checkArgNotNull(fromColumnNames, cs.fromColumnNames);
         // Keep copied labels aligned with their resolved columns even if a mapper changes the input selection.
         final List<Object> fromColumn1 = _columnList.get(checkColumnName(fromColumnNames._1));
@@ -10476,11 +11255,12 @@ public final class RowDataset implements Dataset, Cloneable {
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset mapColumns(final Tuple3<String, String, String> fromColumnNames, final String newColumnName, final Collection<String> copyingColumnNames,
-            final TriFunction<?, ?, ?, ?> mapper) throws IllegalArgumentException, RuntimeException {
+            final TriFunction<?, ?, ?, ?> mapper) throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         N.checkArgNotNull(fromColumnNames, cs.fromColumnNames);
         // Keep copied labels aligned with their resolved columns even if a mapper changes the input selection.
         final List<Object> fromColumn1 = _columnList.get(checkColumnName(fromColumnNames._1));
@@ -10522,11 +11302,12 @@ public final class RowDataset implements Dataset, Cloneable {
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset mapColumns(final Collection<String> fromColumnNames, final String newColumnName, final Collection<String> copyingColumnNames,
-            final Function<? super DisposableObjArray, ?> mapper) throws IllegalArgumentException, RuntimeException {
+            final Function<? super DisposableObjArray, ?> mapper) throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         // Keep copied labels aligned with their resolved columns even if a mapper changes the input selection.
         final int[] fromColumnIndices = checkColumnNames(fromColumnNames);
         final List<String> copiedNames = copyingColumnNames == null ? N.emptyList() : new ArrayList<>(copyingColumnNames);
@@ -10541,12 +11322,16 @@ public final class RowDataset implements Dataset, Cloneable {
         final int copyingColumnCount = copyingColumnIndices.length;
 
         final List<Object> mappedColumn = new ArrayList<>(size);
+        final List<Object>[] fromColumns = new List[fromColumnCount];
+        for (int i = 0; i < fromColumnCount; i++) {
+            fromColumns[i] = _columnList.get(fromColumnIndices[i]);
+        }
         final Object[] tmpRow = new Object[fromColumnCount];
         final DisposableObjArray disposableArray = DisposableObjArray.wrap(tmpRow);
 
         for (int rowIndex = 0; rowIndex < size; rowIndex++) {
             for (int i = 0; i < fromColumnCount; i++) {
-                tmpRow[i] = _columnList.get(fromColumnIndices[i]).get(rowIndex);
+                tmpRow[i] = fromColumns[i].get(rowIndex);
             }
 
             mappedColumn.add(mapperToUse.apply(disposableArray));
@@ -10572,26 +11357,29 @@ public final class RowDataset implements Dataset, Cloneable {
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset flatMapColumn(final String fromColumnName, final String newColumnName, final String copyingColumnName,
-            final Function<?, ? extends Collection<?>> mapper) throws IllegalArgumentException, RuntimeException {
+            final Function<?, ? extends Collection<?>> mapper) throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         return flatMapColumn(fromColumnName, newColumnName, Array.asList(copyingColumnName), mapper);
     }
 
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset flatMapColumn(final String fromColumnName, final String newColumnName, final Collection<String> copyingColumnNames,
-            final Function<?, ? extends Collection<?>> mapper) throws IllegalArgumentException, RuntimeException {
+            final Function<?, ? extends Collection<?>> mapper) throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         final int fromColumnIndex = checkColumnName(fromColumnName);
-        checkMappedColumnName(newColumnName, copyingColumnNames);
+        final List<String> copiedNames = copyingColumnNames == null ? N.emptyList() : new ArrayList<>(copyingColumnNames);
+        checkMappedColumnName(newColumnName, copiedNames);
 
-        final int[] copyingColumnIndices = N.isEmpty(copyingColumnNames) ? N.EMPTY_INT_ARRAY : checkColumnNames(copyingColumnNames);
+        final int[] copyingColumnIndices = N.isEmpty(copiedNames) ? N.EMPTY_INT_ARRAY : checkColumnNames(copiedNames);
 
         N.checkArgNotNull(mapper, cs.mapper);
         final Function<Object, Collection<Object>> mapperToUse = (Function<Object, Collection<Object>>) mapper;
@@ -10602,25 +11390,27 @@ public final class RowDataset implements Dataset, Cloneable {
 
         final List<String> newColumnNameList = new ArrayList<>(copyingColumnCount + 1);
         final List<List<Object>> newColumnList = new ArrayList<>(copyingColumnCount + 1);
+        final List<Object> fromColumn = _columnList.get(fromColumnIndex);
 
-        if (N.isEmpty(copyingColumnNames)) {
+        if (N.isEmpty(copiedNames)) {
             Collection<Object> c = null;
 
-            for (final Object val : _columnList.get(fromColumnIndex)) {
-                c = mapperToUse.apply(val);
+            for (int rowIndex = 0; rowIndex < size; rowIndex++) {
+                c = mapperToUse.apply(fromColumn.get(rowIndex));
 
                 if (N.notEmpty(c)) {
                     mappedColumn.addAll(c);
                 }
             }
         } else {
-            newColumnNameList.addAll(copyingColumnNames);
+            newColumnNameList.addAll(copiedNames);
 
+            final List<Object>[] sourceCopyingColumns = new List[copyingColumnCount];
             for (int i = 0; i < copyingColumnCount; i++) {
+                sourceCopyingColumns[i] = _columnList.get(copyingColumnIndices[i]);
                 newColumnList.add(new ArrayList<>());
             }
 
-            final List<Object> fromColumn = _columnList.get(fromColumnIndex);
             Collection<Object> c = null;
             List<Object> copyingColumn = null;
             Object val = null;
@@ -10629,13 +11419,15 @@ public final class RowDataset implements Dataset, Cloneable {
                 c = mapperToUse.apply(fromColumn.get(rowIndex));
 
                 if (N.notEmpty(c)) {
+                    final int prevSize = mappedColumn.size();
                     mappedColumn.addAll(c);
+                    final int addedCount = mappedColumn.size() - prevSize;
 
                     for (int i = 0; i < copyingColumnCount; i++) {
-                        val = _columnList.get(copyingColumnIndices[i]).get(rowIndex);
+                        val = sourceCopyingColumns[i].get(rowIndex);
                         copyingColumn = newColumnList.get(i);
 
-                        for (int j = 0, len = c.size(); j < len; j++) {
+                        for (int j = 0; j < addedCount; j++) {
                             copyingColumn.add(val);
                         }
                     }
@@ -10652,17 +11444,19 @@ public final class RowDataset implements Dataset, Cloneable {
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset flatMapColumns(final Tuple2<String, String> fromColumnNames, final String newColumnName, final Collection<String> copyingColumnNames,
-            final BiFunction<?, ?, ? extends Collection<?>> mapper) throws IllegalArgumentException, RuntimeException {
+            final BiFunction<?, ?, ? extends Collection<?>> mapper) throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         N.checkArgNotNull(fromColumnNames, cs.fromColumnNames);
         final List<Object> fromColumn1 = _columnList.get(checkColumnName(fromColumnNames._1));
         final List<Object> fromColumn2 = _columnList.get(checkColumnName(fromColumnNames._2));
-        checkMappedColumnName(newColumnName, copyingColumnNames);
+        final List<String> copiedNames = copyingColumnNames == null ? N.emptyList() : new ArrayList<>(copyingColumnNames);
+        checkMappedColumnName(newColumnName, copiedNames);
 
-        final int[] copyingColumnIndices = N.isEmpty(copyingColumnNames) ? N.EMPTY_INT_ARRAY : checkColumnNames(copyingColumnNames);
+        final int[] copyingColumnIndices = N.isEmpty(copiedNames) ? N.EMPTY_INT_ARRAY : checkColumnNames(copiedNames);
 
         N.checkArgNotNull(mapper, cs.mapper);
         final BiFunction<Object, Object, Collection<Object>> mapperToUse = (BiFunction<Object, Object, Collection<Object>>) mapper;
@@ -10674,7 +11468,7 @@ public final class RowDataset implements Dataset, Cloneable {
         final List<String> newColumnNameList = new ArrayList<>(copyingColumnCount + 1);
         final List<List<Object>> newColumnList = new ArrayList<>(copyingColumnCount + 1);
 
-        if (N.isEmpty(copyingColumnNames)) {
+        if (N.isEmpty(copiedNames)) {
             Collection<Object> c = null;
 
             for (int rowIndex = 0; rowIndex < size; rowIndex++) {
@@ -10685,9 +11479,11 @@ public final class RowDataset implements Dataset, Cloneable {
                 }
             }
         } else {
-            newColumnNameList.addAll(copyingColumnNames);
+            newColumnNameList.addAll(copiedNames);
 
+            final List<Object>[] sourceCopyingColumns = new List[copyingColumnCount];
             for (int i = 0; i < copyingColumnCount; i++) {
+                sourceCopyingColumns[i] = _columnList.get(copyingColumnIndices[i]);
                 newColumnList.add(new ArrayList<>());
             }
 
@@ -10699,13 +11495,15 @@ public final class RowDataset implements Dataset, Cloneable {
                 c = mapperToUse.apply(fromColumn1.get(rowIndex), fromColumn2.get(rowIndex));
 
                 if (N.notEmpty(c)) {
+                    final int prevSize = mappedColumn.size();
                     mappedColumn.addAll(c);
+                    final int addedCount = mappedColumn.size() - prevSize;
 
                     for (int i = 0; i < copyingColumnCount; i++) {
-                        val = _columnList.get(copyingColumnIndices[i]).get(rowIndex);
+                        val = sourceCopyingColumns[i].get(rowIndex);
                         copyingColumn = newColumnList.get(i);
 
-                        for (int j = 0, len = c.size(); j < len; j++) {
+                        for (int j = 0; j < addedCount; j++) {
                             copyingColumn.add(val);
                         }
                     }
@@ -10722,18 +11520,20 @@ public final class RowDataset implements Dataset, Cloneable {
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset flatMapColumns(final Tuple3<String, String, String> fromColumnNames, final String newColumnName, final Collection<String> copyingColumnNames,
-            final TriFunction<?, ?, ?, ? extends Collection<?>> mapper) throws IllegalArgumentException, RuntimeException {
+            final TriFunction<?, ?, ?, ? extends Collection<?>> mapper) throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         N.checkArgNotNull(fromColumnNames, cs.fromColumnNames);
         final List<Object> fromColumn1 = _columnList.get(checkColumnName(fromColumnNames._1));
         final List<Object> fromColumn2 = _columnList.get(checkColumnName(fromColumnNames._2));
         final List<Object> fromColumn3 = _columnList.get(checkColumnName(fromColumnNames._3));
-        checkMappedColumnName(newColumnName, copyingColumnNames);
+        final List<String> copiedNames = copyingColumnNames == null ? N.emptyList() : new ArrayList<>(copyingColumnNames);
+        checkMappedColumnName(newColumnName, copiedNames);
 
-        final int[] copyingColumnIndices = N.isEmpty(copyingColumnNames) ? N.EMPTY_INT_ARRAY : checkColumnNames(copyingColumnNames);
+        final int[] copyingColumnIndices = N.isEmpty(copiedNames) ? N.EMPTY_INT_ARRAY : checkColumnNames(copiedNames);
 
         N.checkArgNotNull(mapper, cs.mapper);
         final TriFunction<Object, Object, Object, Collection<Object>> mapperToUse = (TriFunction<Object, Object, Object, Collection<Object>>) mapper;
@@ -10745,7 +11545,7 @@ public final class RowDataset implements Dataset, Cloneable {
         final List<String> newColumnNameList = new ArrayList<>(copyingColumnCount + 1);
         final List<List<Object>> newColumnList = new ArrayList<>(copyingColumnCount + 1);
 
-        if (N.isEmpty(copyingColumnNames)) {
+        if (N.isEmpty(copiedNames)) {
             Collection<Object> c = null;
 
             for (int rowIndex = 0; rowIndex < size; rowIndex++) {
@@ -10756,9 +11556,11 @@ public final class RowDataset implements Dataset, Cloneable {
                 }
             }
         } else {
-            newColumnNameList.addAll(copyingColumnNames);
+            newColumnNameList.addAll(copiedNames);
 
+            final List<Object>[] sourceCopyingColumns = new List[copyingColumnCount];
             for (int i = 0; i < copyingColumnCount; i++) {
+                sourceCopyingColumns[i] = _columnList.get(copyingColumnIndices[i]);
                 newColumnList.add(new ArrayList<>());
             }
 
@@ -10770,13 +11572,15 @@ public final class RowDataset implements Dataset, Cloneable {
                 c = mapperToUse.apply(fromColumn1.get(rowIndex), fromColumn2.get(rowIndex), fromColumn3.get(rowIndex));
 
                 if (N.notEmpty(c)) {
+                    final int prevSize = mappedColumn.size();
                     mappedColumn.addAll(c);
+                    final int addedCount = mappedColumn.size() - prevSize;
 
                     for (int i = 0; i < copyingColumnCount; i++) {
-                        val = _columnList.get(copyingColumnIndices[i]).get(rowIndex);
+                        val = sourceCopyingColumns[i].get(rowIndex);
                         copyingColumn = newColumnList.get(i);
 
-                        for (int j = 0, len = c.size(); j < len; j++) {
+                        for (int j = 0; j < addedCount; j++) {
                             copyingColumn.add(val);
                         }
                     }
@@ -10793,15 +11597,18 @@ public final class RowDataset implements Dataset, Cloneable {
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException if this dataset is an invalidated slice
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public Dataset flatMapColumns(final Collection<String> fromColumnNames, final String newColumnName, final Collection<String> copyingColumnNames,
-            final Function<? super DisposableObjArray, ? extends Collection<?>> mapper) throws IllegalArgumentException, RuntimeException {
+            final Function<? super DisposableObjArray, ? extends Collection<?>> mapper)
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException {
         final int[] fromColumnIndices = checkColumnNames(fromColumnNames);
-        checkMappedColumnName(newColumnName, copyingColumnNames);
+        final List<String> copiedNames = copyingColumnNames == null ? N.emptyList() : new ArrayList<>(copyingColumnNames);
+        checkMappedColumnName(newColumnName, copiedNames);
 
-        final int[] copyingColumnIndices = N.isEmpty(copyingColumnNames) ? N.EMPTY_INT_ARRAY : checkColumnNames(copyingColumnNames);
+        final int[] copyingColumnIndices = N.isEmpty(copiedNames) ? N.EMPTY_INT_ARRAY : checkColumnNames(copiedNames);
 
         N.checkArgNotNull(mapper, cs.mapper);
         final Function<? super DisposableObjArray, Collection<Object>> mapperToUse = (Function<? super DisposableObjArray, Collection<Object>>) mapper;
@@ -10814,15 +11621,19 @@ public final class RowDataset implements Dataset, Cloneable {
         final List<String> newColumnNameList = new ArrayList<>(copyingColumnCount + 1);
         final List<List<Object>> newColumnList = new ArrayList<>(copyingColumnCount + 1);
 
+        final List<Object>[] fromColumns = new List[fromColumnCount];
+        for (int i = 0; i < fromColumnCount; i++) {
+            fromColumns[i] = _columnList.get(fromColumnIndices[i]);
+        }
         final Object[] tmpRow = new Object[fromColumnCount];
         final DisposableObjArray disposableArray = DisposableObjArray.wrap(tmpRow);
 
-        if (N.isEmpty(copyingColumnNames)) {
+        if (N.isEmpty(copiedNames)) {
             Collection<Object> c = null;
 
             for (int rowIndex = 0; rowIndex < size; rowIndex++) {
                 for (int j = 0; j < fromColumnCount; j++) {
-                    tmpRow[j] = _columnList.get(fromColumnIndices[j]).get(rowIndex);
+                    tmpRow[j] = fromColumns[j].get(rowIndex);
                 }
 
                 c = mapperToUse.apply(disposableArray);
@@ -10832,9 +11643,11 @@ public final class RowDataset implements Dataset, Cloneable {
                 }
             }
         } else {
-            newColumnNameList.addAll(copyingColumnNames);
+            newColumnNameList.addAll(copiedNames);
 
+            final List<Object>[] sourceCopyingColumns = new List[copyingColumnCount];
             for (int i = 0; i < copyingColumnCount; i++) {
+                sourceCopyingColumns[i] = _columnList.get(copyingColumnIndices[i]);
                 newColumnList.add(new ArrayList<>());
             }
 
@@ -10844,19 +11657,21 @@ public final class RowDataset implements Dataset, Cloneable {
 
             for (int rowIndex = 0; rowIndex < size; rowIndex++) {
                 for (int j = 0; j < fromColumnCount; j++) {
-                    tmpRow[j] = _columnList.get(fromColumnIndices[j]).get(rowIndex);
+                    tmpRow[j] = fromColumns[j].get(rowIndex);
                 }
 
                 c = mapperToUse.apply(disposableArray);
 
                 if (N.notEmpty(c)) {
+                    final int prevSize = mappedColumn.size();
                     mappedColumn.addAll(c);
+                    final int addedCount = mappedColumn.size() - prevSize;
 
                     for (int i = 0; i < copyingColumnCount; i++) {
-                        val = _columnList.get(copyingColumnIndices[i]).get(rowIndex);
+                        val = sourceCopyingColumns[i].get(rowIndex);
                         copyingColumn = newColumnList.get(i);
 
-                        for (int j = 0, len = c.size(); j < len; j++) {
+                        for (int j = 0; j < addedCount; j++) {
                             copyingColumn.add(val);
                         }
                     }
@@ -10911,7 +11726,7 @@ public final class RowDataset implements Dataset, Cloneable {
             final boolean copyProperties) {
         checkRowIndex(fromRowIndex, toRowIndex);
 
-        final List<String> newColumnNameList = new ArrayList<>(columnNames);
+        final List<String> newColumnNameList = selectedColumnNames(columnNames, columnIndexes, columnIndexes.length);
         final List<List<Object>> newColumnList = new ArrayList<>(newColumnNameList.size());
 
         if (fromRowIndex == 0 && toRowIndex == size()) {
@@ -11031,102 +11846,121 @@ public final class RowDataset implements Dataset, Cloneable {
             final Map.Entry<String, String> onColumnEntry = onColumnNames.entrySet().iterator().next();
             final int leftJoinColumnIndex = checkColumnName(onColumnEntry.getKey());
             final int rightJoinColumnIndex = checkRightJoinColumnName(right, onColumnEntry.getValue());
-            final List<String> rightColumnNames = new ArrayList<>(right.columnNames());
-            final int newColumnSize = columnCount() + rightColumnNames.size();
+            final List<String> rightColumnNames = right.columnNames();
+            final int rightColumnCount = rightColumnNames.size();
+            final int newColumnSize = columnCount() + rightColumnCount;
             final List<String> newColumnNameList = new ArrayList<>(newColumnSize);
             final List<List<Object>> newColumnList = new ArrayList<>(newColumnSize);
 
             initNewColumnList(newColumnNameList, newColumnList, _columnNameList, rightColumnNames);
 
-            if (isEmpty()) {
+            // Query both sizes before short-circuiting so an invalidated slice on either side fails fast.
+            final int leftDatasetSize = size();
+            final int rightDatasetSize = right.size();
+
+            if (leftDatasetSize == 0 || (!isLeftJoin && rightDatasetSize == 0)) {
                 return new RowDataset(newColumnNameList, newColumnList, null, true);
             }
 
-            final List<Object> leftJoinColumn = this.getColumn(leftJoinColumnIndex);
+            final List<Object> leftJoinColumn = _columnList.get(leftJoinColumnIndex);
             final List<Object> rightJoinColumn = right.getColumn(rightJoinColumnIndex);
-            final Map<Object, List<Integer>> joinColumnRightRowIndexMap = new HashMap<>();
+            final Map<Object, IntList> joinColumnRightRowIndexMap = N.newHashMap(N.min(64, rightDatasetSize));
             Object hashKey = null;
 
-            for (int rightRowIndex = 0, rightDatasetSize = right.size(); rightRowIndex < rightDatasetSize; rightRowIndex++) {
+            for (int rightRowIndex = 0; rightRowIndex < rightDatasetSize; rightRowIndex++) {
                 hashKey = hashKey(rightJoinColumn.get(rightRowIndex));
                 putRowIndex(joinColumnRightRowIndexMap, hashKey, rightRowIndex);
             }
 
-            final int[] rightColumnIndexes = right.getColumnIndexes(rightColumnNames);
-            final List<Object>[] rightColumns = resolveColumns(right, rightColumnIndexes);
-            List<Integer> rightRowIndexList = null;
+            final List<Object>[] rightColumns = resolveAllColumns(right, rightColumnCount);
+            IntList rightRowIndexList = null;
 
-            for (int leftRowIndex = 0, size = size(); leftRowIndex < size; leftRowIndex++) {
+            for (int leftRowIndex = 0; leftRowIndex < leftDatasetSize; leftRowIndex++) {
                 hashKey = hashKey(leftJoinColumn.get(leftRowIndex));
                 rightRowIndexList = joinColumnRightRowIndexMap.get(hashKey);
 
-                join(newColumnList, isLeftJoin, leftRowIndex, rightRowIndexList, rightColumnIndexes, rightColumns);
+                join(newColumnList, isLeftJoin, leftRowIndex, rightRowIndexList, rightColumns);
             }
 
             return new RowDataset(newColumnNameList, newColumnList, null, true);
         } else {
             final int[] leftJoinColumnIndexes = new int[onColumnNames.size()];
             final int[] rightJoinColumnIndexes = new int[onColumnNames.size()];
-            final List<String> rightColumnNames = new ArrayList<>(right.columnNames());
+            final List<String> rightColumnNames = right.columnNames();
+            final int rightColumnCount = rightColumnNames.size();
 
             initColumnIndexes(leftJoinColumnIndexes, rightJoinColumnIndexes, right, onColumnNames);
 
-            final List<String> newColumnNameList = new ArrayList<>(columnCount() + rightColumnNames.size());
-            final List<List<Object>> newColumnList = new ArrayList<>(columnCount() + rightColumnNames.size());
+            final List<String> newColumnNameList = new ArrayList<>(columnCount() + rightColumnCount);
+            final List<List<Object>> newColumnList = new ArrayList<>(columnCount() + rightColumnCount);
 
             initNewColumnList(newColumnNameList, newColumnList, _columnNameList, rightColumnNames);
 
-            if (isEmpty()) {
+            final int leftDatasetSize = size();
+            final int rightDatasetSize = right.size();
+
+            if (leftDatasetSize == 0 || (!isLeftJoin && rightDatasetSize == 0)) {
                 return new RowDataset(newColumnNameList, newColumnList, null, true);
             }
 
-            final Map<Wrapper<Object[]>, List<Integer>> joinColumnRightRowIndexMap = new HashMap<>();
+            final List<Object>[] rightColumns = resolveAllColumns(right, rightColumnCount);
+            final int joinKeyLen = rightJoinColumnIndexes.length;
+            final List<Object>[] rightJoinColumns = new List[joinKeyLen];
+            final List<Object>[] leftJoinColumns = new List[joinKeyLen];
+
+            for (int i = 0; i < joinKeyLen; i++) {
+                rightJoinColumns[i] = rightColumns[rightJoinColumnIndexes[i]];
+                leftJoinColumns[i] = _columnList.get(leftJoinColumnIndexes[i]);
+            }
+
+            final Map<Wrapper<Object[]>, IntList> joinColumnRightRowIndexMap = N.newHashMap(N.min(64, rightDatasetSize));
 
             Object[] row = null;
             Wrapper<Object[]> rowWrapper = null;
 
-            for (int rightRowIndex = 0, rightDatasetSize = right.size(); rightRowIndex < rightDatasetSize; rightRowIndex++) {
+            for (int rightRowIndex = 0; rightRowIndex < rightDatasetSize; rightRowIndex++) {
                 if (row == null) {
                     // A plain array: it is kept as a map key (see groupBy(Collection, Collection, String, Class)).
-                    row = new Object[rightJoinColumnIndexes.length];
+                    row = new Object[joinKeyLen];
                     rowWrapper = Wrapper.of(row);
                 }
 
-                for (int i = 0, len = rightJoinColumnIndexes.length; i < len; i++) {
-                    row[i] = right.get(rightRowIndex, rightJoinColumnIndexes[i]);
+                for (int i = 0; i < joinKeyLen; i++) {
+                    row[i] = rightJoinColumns[i].get(rightRowIndex);
                 }
 
                 row = putRowIndex(joinColumnRightRowIndexMap, rowWrapper, row, rightRowIndex);
             }
 
-            if (row != null) {
-                Objectory.recycle(row);
-                row = null;
+            if (row == null) {
+                row = new Object[joinKeyLen];
+                rowWrapper = Wrapper.of(row);
             }
+            IntList rightRowIndexList = null;
 
-            final int[] rightColumnIndexes = right.getColumnIndexes(rightColumnNames);
-            final List<Object>[] rightColumns = resolveColumns(right, rightColumnIndexes);
-            row = Objectory.createObjectArray(leftJoinColumnIndexes.length);
-            rowWrapper = Wrapper.of(row);
-            List<Integer> rightRowIndexList = null;
-
-            for (int leftRowIndex = 0, size = size(); leftRowIndex < size; leftRowIndex++) {
-                for (int i = 0, len = leftJoinColumnIndexes.length; i < len; i++) {
-                    row[i] = this.getValue(leftRowIndex, leftJoinColumnIndexes[i]);
+            for (int leftRowIndex = 0; leftRowIndex < leftDatasetSize; leftRowIndex++) {
+                for (int i = 0; i < joinKeyLen; i++) {
+                    row[i] = leftJoinColumns[i].get(leftRowIndex);
                 }
 
                 rightRowIndexList = joinColumnRightRowIndexMap.get(rowWrapper);
 
-                join(newColumnList, isLeftJoin, leftRowIndex, rightRowIndexList, rightColumnIndexes, rightColumns);
-            }
-
-            if (row != null) {
-                Objectory.recycle(row);
-                row = null;
+                join(newColumnList, isLeftJoin, leftRowIndex, rightRowIndexList, rightColumns);
             }
 
             return new RowDataset(newColumnNameList, newColumnList, null, true);
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<Object>[] resolveAllColumns(final Dataset dataset, final int columnCount) {
+        final List<Object>[] columns = new List[columnCount];
+
+        for (int i = 0; i < columnCount; i++) {
+            columns[i] = dataset.getColumn(i);
+        }
+
+        return columns;
     }
 
     /**
@@ -11151,11 +11985,12 @@ public final class RowDataset implements Dataset, Cloneable {
         return columns;
     }
 
-    private void join(final List<List<Object>> newColumnList, final boolean isLeftJoin, final int leftRowIndex, final List<Integer> rightRowIndexList,
-            final int[] rightColumnIndexes, final List<Object>[] rightColumns) {
+    private void join(final List<List<Object>> newColumnList, final boolean isLeftJoin, final int leftRowIndex, final IntList rightRowIndexList,
+            final List<Object>[] rightColumns) {
         final int leftColumnLength = columnCount();
+        final int rightColumnLength = rightColumns.length;
 
-        if (N.notEmpty(rightRowIndexList)) {
+        if (rightRowIndexList != null && !rightRowIndexList.isEmpty()) {
             final int rightRowSize = rightRowIndexList.size();
             List<Object> newColumn = null;
             Object val = null;
@@ -11169,12 +12004,12 @@ public final class RowDataset implements Dataset, Cloneable {
                 }
             }
 
-            for (int i = 0, rightColumnLength = rightColumnIndexes.length; i < rightColumnLength; i++) {
+            for (int i = 0; i < rightColumnLength; i++) {
                 newColumn = newColumnList.get(leftColumnLength + i);
                 final List<Object> column = rightColumns[i];
 
-                for (final int rightRowIndex : rightRowIndexList) {
-                    newColumn.add(column.get(rightRowIndex));
+                for (int j = 0; j < rightRowSize; j++) {
+                    newColumn.add(column.get(rightRowIndexList.get(j)));
                 }
             }
         } else if (isLeftJoin) {
@@ -11182,7 +12017,7 @@ public final class RowDataset implements Dataset, Cloneable {
                 newColumnList.get(i).add(_columnList.get(i).get(leftRowIndex));
             }
 
-            for (int i = 0, rightColumnLength = rightColumnIndexes.length; i < rightColumnLength; i++) {
+            for (int i = 0; i < rightColumnLength; i++) {
                 newColumnList.get(leftColumnLength + i).add(null);
             }
         }
@@ -11203,24 +12038,27 @@ public final class RowDataset implements Dataset, Cloneable {
 
             initNewColumnList(newColumnNameList, newColumnList, newColumnName);
 
-            if (isEmpty()) {
+            final int leftDatasetSize = size();
+            final int rightDatasetSize = right.size();
+
+            if (leftDatasetSize == 0 || (!isLeftJoin && rightDatasetSize == 0)) {
                 return new RowDataset(newColumnNameList, newColumnList, null, true);
             }
 
-            final List<Object> leftJoinColumn = this.getColumn(leftJoinColumnIndex);
+            final List<Object> leftJoinColumn = _columnList.get(leftJoinColumnIndex);
             final List<Object> rightJoinColumn = right.getColumn(rightJoinColumnIndex);
-            final Map<Object, List<Integer>> joinColumnRightRowIndexMap = new HashMap<>();
+            final Map<Object, IntList> joinColumnRightRowIndexMap = N.newHashMap(N.min(64, rightDatasetSize));
             Object hashKey = null;
 
-            for (int rightRowIndex = 0, rightDatasetSize = right.size(); rightRowIndex < rightDatasetSize; rightRowIndex++) {
+            for (int rightRowIndex = 0; rightRowIndex < rightDatasetSize; rightRowIndex++) {
                 hashKey = hashKey(rightJoinColumn.get(rightRowIndex));
                 putRowIndex(joinColumnRightRowIndexMap, hashKey, rightRowIndex);
             }
 
             final int newColumnIndex = newColumnList.size() - 1;
-            List<Integer> rightRowIndexList = null;
+            IntList rightRowIndexList = null;
 
-            for (int leftRowIndex = 0, size = size(); leftRowIndex < size; leftRowIndex++) {
+            for (int leftRowIndex = 0; leftRowIndex < leftDatasetSize; leftRowIndex++) {
                 hashKey = hashKey(leftJoinColumn.get(leftRowIndex));
                 rightRowIndexList = joinColumnRightRowIndexMap.get(hashKey);
 
@@ -11239,40 +12077,48 @@ public final class RowDataset implements Dataset, Cloneable {
 
             initNewColumnList(newColumnNameList, newColumnList, newColumnName);
 
-            if (isEmpty()) {
+            final int leftDatasetSize = size();
+            final int rightDatasetSize = right.size();
+
+            if (leftDatasetSize == 0 || (!isLeftJoin && rightDatasetSize == 0)) {
                 return new RowDataset(newColumnNameList, newColumnList, null, true);
             }
 
-            final Map<Wrapper<Object[]>, List<Integer>> joinColumnRightRowIndexMap = new HashMap<>();
+            final int joinKeyLen = rightJoinColumnIndexes.length;
+            final List<Object>[] rightJoinColumns = resolveColumns(right, rightJoinColumnIndexes);
+            final List<Object>[] leftJoinColumns = new List[joinKeyLen];
+
+            for (int i = 0; i < joinKeyLen; i++) {
+                leftJoinColumns[i] = _columnList.get(leftJoinColumnIndexes[i]);
+            }
+
+            final Map<Wrapper<Object[]>, IntList> joinColumnRightRowIndexMap = N.newHashMap(N.min(64, rightDatasetSize));
             Object[] row = null;
             Wrapper<Object[]> rowWrapper = null;
 
-            for (int rightRowIndex = 0, rightDatasetSize = right.size(); rightRowIndex < rightDatasetSize; rightRowIndex++) {
+            for (int rightRowIndex = 0; rightRowIndex < rightDatasetSize; rightRowIndex++) {
                 if (row == null) {
-                    row = new Object[rightJoinColumnIndexes.length];
+                    row = new Object[joinKeyLen];
                     rowWrapper = Wrapper.of(row);
                 }
 
-                for (int i = 0, len = rightJoinColumnIndexes.length; i < len; i++) {
-                    row[i] = right.get(rightRowIndex, rightJoinColumnIndexes[i]);
+                for (int i = 0; i < joinKeyLen; i++) {
+                    row[i] = rightJoinColumns[i].get(rightRowIndex);
                 }
 
                 row = putRowIndex(joinColumnRightRowIndexMap, rowWrapper, row, rightRowIndex);
             }
 
-            if (row != null) {
-                Objectory.recycle(row);
-                row = null;
+            final int newColumnIndex = newColumnList.size() - 1;
+            IntList rightRowIndexList = null;
+            if (row == null) {
+                row = new Object[joinKeyLen];
+                rowWrapper = Wrapper.of(row);
             }
 
-            final int newColumnIndex = newColumnList.size() - 1;
-            List<Integer> rightRowIndexList = null;
-            row = Objectory.createObjectArray(leftJoinColumnIndexes.length);
-            rowWrapper = Wrapper.of(row);
-
-            for (int leftRowIndex = 0, size = size(); leftRowIndex < size; leftRowIndex++) {
-                for (int i = 0, len = leftJoinColumnIndexes.length; i < len; i++) {
-                    row[i] = this.getValue(leftRowIndex, leftJoinColumnIndexes[i]);
+            for (int leftRowIndex = 0; leftRowIndex < leftDatasetSize; leftRowIndex++) {
+                for (int i = 0; i < joinKeyLen; i++) {
+                    row[i] = leftJoinColumns[i].get(leftRowIndex);
                 }
 
                 rightRowIndexList = joinColumnRightRowIndexMap.get(rowWrapper);
@@ -11280,18 +12126,13 @@ public final class RowDataset implements Dataset, Cloneable {
                 join(newColumnList, right, isLeftJoin, newColumnType, newColumnIndex, leftRowIndex, rightRowIndexList);
             }
 
-            if (row != null) {
-                Objectory.recycle(row);
-                row = null;
-            }
-
             return new RowDataset(newColumnNameList, newColumnList, null, true);
         }
     }
 
     private void join(final List<List<Object>> newColumnList, final Dataset right, final boolean isLeftJoin, final Class<?> newColumnType,
-            final int newColumnIndex, final int leftRowIndex, final List<Integer> rightRowIndexList) {
-        if (N.notEmpty(rightRowIndexList)) {
+            final int newColumnIndex, final int leftRowIndex, final IntList rightRowIndexList) {
+        if (rightRowIndexList != null && !rightRowIndexList.isEmpty()) {
             final int rightRowSize = rightRowIndexList.size();
             final int leftColumnLength = columnCount();
             List<Object> column = null;
@@ -11306,8 +12147,8 @@ public final class RowDataset implements Dataset, Cloneable {
                 }
             }
 
-            for (final int rightRowIndex : rightRowIndexList) {
-                newColumnList.get(newColumnIndex).add(right.getRow(rightRowIndex, newColumnType));
+            for (int j = 0; j < rightRowSize; j++) {
+                newColumnList.get(newColumnIndex).add(right.getRow(rightRowIndexList.get(j), newColumnType));
             }
         } else if (isLeftJoin) {
             for (int i = 0, leftColumnLength = columnCount(); i < leftColumnLength; i++) {
@@ -11380,7 +12221,7 @@ public final class RowDataset implements Dataset, Cloneable {
 
         final Type<?> rowType = Type.of(newColumnType);
 
-        if (!(rowType.isObjectArray() || rowType.isCollection() || rowType.isMap() || rowType.isBean())) {
+        if (!(rowType.isObjectArray() || rowType.isCollection() || rowType.isMap() || rowType.isBean()) || isUnsupportedContainerRowClass(newColumnType)) {
             throw new IllegalArgumentException("Unsupported new column type: " + ClassUtil.getCanonicalClassName(newColumnType)
                     + ". Only Object array, Collection, Map and bean classes are supported");
         }
@@ -11443,22 +12284,22 @@ public final class RowDataset implements Dataset, Cloneable {
         }
     }
 
-    private void putRowIndex(final Map<Object, List<Integer>> joinColumnRightRowIndexMap, final Object hashKey, final int rightRowIndex) {
-        final List<Integer> rightRowIndexList = joinColumnRightRowIndexMap.get(hashKey);
+    private void putRowIndex(final Map<Object, IntList> joinColumnRightRowIndexMap, final Object hashKey, final int rightRowIndex) {
+        final IntList rightRowIndexList = joinColumnRightRowIndexMap.get(hashKey);
 
         if (rightRowIndexList == null) {
-            joinColumnRightRowIndexMap.put(hashKey, N.toList(rightRowIndex));
+            joinColumnRightRowIndexMap.put(hashKey, IntList.of(rightRowIndex));
         } else {
             rightRowIndexList.add(rightRowIndex);
         }
     }
 
-    private Object[] putRowIndex(final Map<Wrapper<Object[]>, List<Integer>> joinColumnRightRowIndexMap, final Wrapper<Object[]> rowWrapper, Object[] row,
+    private Object[] putRowIndex(final Map<Wrapper<Object[]>, IntList> joinColumnRightRowIndexMap, final Wrapper<Object[]> rowWrapper, Object[] row,
             final int rightRowIndex) {
-        final List<Integer> rightRowIndexList = joinColumnRightRowIndexMap.get(rowWrapper);
+        final IntList rightRowIndexList = joinColumnRightRowIndexMap.get(rowWrapper);
 
         if (rightRowIndexList == null) {
-            joinColumnRightRowIndexMap.put(rowWrapper, N.toList(rightRowIndex));
+            joinColumnRightRowIndexMap.put(rowWrapper, IntList.of(rightRowIndex));
             row = null;
         } else {
             rightRowIndexList.add(rightRowIndex);
@@ -11503,24 +12344,27 @@ public final class RowDataset implements Dataset, Cloneable {
 
             initNewColumnList(newColumnNameList, newColumnList, newColumnName);
 
-            if (isEmpty()) {
+            final int leftDatasetSize = size();
+            final int rightDatasetSize = right.size();
+
+            if (leftDatasetSize == 0 || (!isLeftJoin && rightDatasetSize == 0)) {
                 return new RowDataset(newColumnNameList, newColumnList, null, true);
             }
 
-            final List<Object> leftJoinColumn = this.getColumn(leftJoinColumnIndex);
+            final List<Object> leftJoinColumn = _columnList.get(leftJoinColumnIndex);
             final List<Object> rightJoinColumn = right.getColumn(rightJoinColumnIndex);
-            final Map<Object, List<Integer>> joinColumnRightRowIndexMap = new HashMap<>();
-            List<Integer> rightRowIndexList = null;
+            final Map<Object, IntList> joinColumnRightRowIndexMap = N.newHashMap(N.min(64, rightDatasetSize));
+            IntList rightRowIndexList = null;
             Object hashKey = null;
 
-            for (int rightRowIndex = 0, rightDatasetSize = right.size(); rightRowIndex < rightDatasetSize; rightRowIndex++) {
+            for (int rightRowIndex = 0; rightRowIndex < rightDatasetSize; rightRowIndex++) {
                 hashKey = hashKey(rightJoinColumn.get(rightRowIndex));
                 putRowIndex(joinColumnRightRowIndexMap, hashKey, rightRowIndex);
             }
 
             final int newColumnIndex = newColumnList.size() - 1;
 
-            for (int leftRowIndex = 0, size = size(); leftRowIndex < size; leftRowIndex++) {
+            for (int leftRowIndex = 0; leftRowIndex < leftDatasetSize; leftRowIndex++) {
                 hashKey = hashKey(leftJoinColumn.get(leftRowIndex));
                 rightRowIndexList = joinColumnRightRowIndexMap.get(hashKey);
 
@@ -11539,50 +12383,53 @@ public final class RowDataset implements Dataset, Cloneable {
 
             initNewColumnList(newColumnNameList, newColumnList, newColumnName);
 
-            if (isEmpty()) {
+            final int leftDatasetSize = size();
+            final int rightDatasetSize = right.size();
+
+            if (leftDatasetSize == 0 || (!isLeftJoin && rightDatasetSize == 0)) {
                 return new RowDataset(newColumnNameList, newColumnList, null, true);
             }
 
-            final Map<Wrapper<Object[]>, List<Integer>> joinColumnRightRowIndexMap = new HashMap<>();
-            List<Integer> rightRowIndexList = null;
+            final int joinKeyLen = rightJoinColumnIndexes.length;
+            final List<Object>[] rightJoinColumns = resolveColumns(right, rightJoinColumnIndexes);
+            final List<Object>[] leftJoinColumns = new List[joinKeyLen];
+
+            for (int i = 0; i < joinKeyLen; i++) {
+                leftJoinColumns[i] = _columnList.get(leftJoinColumnIndexes[i]);
+            }
+
+            final Map<Wrapper<Object[]>, IntList> joinColumnRightRowIndexMap = N.newHashMap(N.min(64, rightDatasetSize));
+            IntList rightRowIndexList = null;
             Object[] row = null;
             Wrapper<Object[]> rowWrapper = null;
 
-            for (int rightRowIndex = 0, rightDatasetSize = right.size(); rightRowIndex < rightDatasetSize; rightRowIndex++) {
+            for (int rightRowIndex = 0; rightRowIndex < rightDatasetSize; rightRowIndex++) {
                 if (row == null) {
-                    row = new Object[rightJoinColumnIndexes.length];
+                    row = new Object[joinKeyLen];
                     rowWrapper = Wrapper.of(row);
                 }
 
-                for (int i = 0, len = rightJoinColumnIndexes.length; i < len; i++) {
-                    row[i] = right.get(rightRowIndex, rightJoinColumnIndexes[i]);
+                for (int i = 0; i < joinKeyLen; i++) {
+                    row[i] = rightJoinColumns[i].get(rightRowIndex);
                 }
 
                 row = putRowIndex(joinColumnRightRowIndexMap, rowWrapper, row, rightRowIndex);
             }
 
-            if (row != null) {
-                Objectory.recycle(row);
-                row = null;
+            final int newColumnIndex = newColumnList.size() - 1;
+            if (row == null) {
+                row = new Object[joinKeyLen];
+                rowWrapper = Wrapper.of(row);
             }
 
-            final int newColumnIndex = newColumnList.size() - 1;
-            row = Objectory.createObjectArray(leftJoinColumnIndexes.length);
-            rowWrapper = Wrapper.of(row);
-
-            for (int leftRowIndex = 0, size = size(); leftRowIndex < size; leftRowIndex++) {
-                for (int i = 0, len = leftJoinColumnIndexes.length; i < len; i++) {
-                    row[i] = get(leftRowIndex, leftJoinColumnIndexes[i]);
+            for (int leftRowIndex = 0; leftRowIndex < leftDatasetSize; leftRowIndex++) {
+                for (int i = 0; i < joinKeyLen; i++) {
+                    row[i] = leftJoinColumns[i].get(leftRowIndex);
                 }
 
                 rightRowIndexList = joinColumnRightRowIndexMap.get(rowWrapper);
 
                 join(newColumnList, right, isLeftJoin, newColumnType, collectionSupplier, newColumnIndex, leftRowIndex, rightRowIndexList);
-            }
-
-            if (row != null) {
-                Objectory.recycle(row);
-                row = null;
             }
 
             return new RowDataset(newColumnNameList, newColumnList, null, true);
@@ -11591,19 +12438,21 @@ public final class RowDataset implements Dataset, Cloneable {
 
     @SuppressWarnings("rawtypes")
     private void join(final List<List<Object>> newColumnList, final Dataset right, final boolean isLeftJoin, final Class<?> newColumnType,
-            final IntFunction<? extends Collection> collectionSupplier, final int newColumnIndex, final int leftRowIndex,
-            final List<Integer> rightRowIndexList) {
-        if (N.notEmpty(rightRowIndexList) || isLeftJoin) {
+            final IntFunction<? extends Collection> collectionSupplier, final int newColumnIndex, final int leftRowIndex, final IntList rightRowIndexList) {
+        final boolean hasMatches = rightRowIndexList != null && !rightRowIndexList.isEmpty();
+
+        if (hasMatches || isLeftJoin) {
             for (int i = 0, leftColumnLength = columnCount(); i < leftColumnLength; i++) {
                 newColumnList.get(i).add(_columnList.get(i).get(leftRowIndex));
             }
         }
 
-        if (N.notEmpty(rightRowIndexList)) {
-            final Collection<Object> coll = checkSupplierResult(collectionSupplier.apply(rightRowIndexList.size()), "collectionSupplier");
+        if (hasMatches) {
+            final int rightRowSize = rightRowIndexList.size();
+            final Collection<Object> coll = checkSupplierResult(collectionSupplier.apply(rightRowSize), "collectionSupplier");
 
-            for (final int rightRowIndex : rightRowIndexList) {
-                coll.add(right.getRow(rightRowIndex, newColumnType));
+            for (int j = 0; j < rightRowSize; j++) {
+                coll.add(right.getRow(rightRowIndexList.get(j), newColumnType));
             }
 
             newColumnList.get(newColumnIndex).add(coll);
@@ -11635,124 +12484,159 @@ public final class RowDataset implements Dataset, Cloneable {
             final Map.Entry<String, String> onColumnEntry = onColumnNames.entrySet().iterator().next();
             final int leftJoinColumnIndex = checkColumnName(onColumnEntry.getKey());
             final int rightJoinColumnIndex = checkRightJoinColumnName(right, onColumnEntry.getValue());
-            final List<String> leftColumnNames = new ArrayList<>(_columnNameList);
             final List<String> rightColumnNames = right.columnNames();
 
-            final List<String> newColumnNameList = new ArrayList<>(leftColumnNames.size() + rightColumnNames.size());
-            final List<List<Object>> newColumnList = new ArrayList<>(leftColumnNames.size() + rightColumnNames.size());
+            final List<String> newColumnNameList = new ArrayList<>(columnCount() + rightColumnNames.size());
+            final List<List<Object>> newColumnList = new ArrayList<>(columnCount() + rightColumnNames.size());
 
-            initNewColumnList(newColumnNameList, newColumnList, leftColumnNames, rightColumnNames);
+            initNewColumnList(newColumnNameList, newColumnList, _columnNameList, rightColumnNames);
 
-            if (right.isEmpty()) {
+            // Query both sizes before short-circuiting so an invalidated left slice fails fast even when right is empty.
+            final int leftDatasetSize = size();
+            final int rightDatasetSize = right.size();
+
+            if (rightDatasetSize == 0) {
                 return new RowDataset(newColumnNameList, newColumnList, null, true);
             }
 
-            final List<Object> leftJoinColumn = this.getColumn(leftJoinColumnIndex);
-            final List<Object> rightJoinColumn = right.getColumn(rightJoinColumnIndex);
-            final Map<Object, List<Integer>> joinColumnLeftRowIndexMap = new HashMap<>();
-            List<Integer> leftRowIndexList = null;
+            final List<Object>[] rightColumns = resolveAllColumns(right, rightColumnNames.size());
+
+            if (leftDatasetSize == 0) {
+                final int leftColumnLength = columnCount();
+
+                for (int i = 0; i < leftColumnLength; i++) {
+                    appendNulls(newColumnList.get(i), rightDatasetSize);
+                }
+
+                for (int i = 0, len = rightColumns.length; i < len; i++) {
+                    newColumnList.get(leftColumnLength + i).addAll(rightColumns[i]);
+                }
+
+                return new RowDataset(newColumnNameList, newColumnList, null, true);
+            }
+
+            final List<Object> leftJoinColumn = _columnList.get(leftJoinColumnIndex);
+            final List<Object> rightJoinColumn = rightColumns[rightJoinColumnIndex];
+            final Map<Object, IntList> joinColumnLeftRowIndexMap = N.newHashMap(N.min(64, leftDatasetSize));
+            IntList leftRowIndexList = null;
             Object hashKey = null;
 
-            for (int leftRowIndex = 0, leftDatasetSize = size(); leftRowIndex < leftDatasetSize; leftRowIndex++) {
+            for (int leftRowIndex = 0; leftRowIndex < leftDatasetSize; leftRowIndex++) {
                 hashKey = hashKey(leftJoinColumn.get(leftRowIndex));
                 putRowIndex(joinColumnLeftRowIndexMap, hashKey, leftRowIndex);
             }
 
-            final int[] leftColumnIndexes = getColumnIndexes(leftColumnNames);
-            final int[] rightColumnIndexes = right.getColumnIndexes(rightColumnNames);
-            final List<Object>[] rightColumns = resolveColumns(right, rightColumnIndexes);
-
-            for (int rightRowIndex = 0, rightDatasetSize = right.size(); rightRowIndex < rightDatasetSize; rightRowIndex++) {
+            for (int rightRowIndex = 0; rightRowIndex < rightDatasetSize; rightRowIndex++) {
                 hashKey = hashKey(rightJoinColumn.get(rightRowIndex));
                 leftRowIndexList = joinColumnLeftRowIndexMap.get(hashKey);
 
-                rightJoin(newColumnList, rightRowIndex, rightColumns, leftColumnIndexes, leftRowIndexList);
+                rightJoin(newColumnList, rightRowIndex, rightColumns, leftRowIndexList);
             }
 
             return new RowDataset(newColumnNameList, newColumnList, null, true);
         } else {
-            final List<String> leftColumnNames = new ArrayList<>(_columnNameList);
             final List<String> rightColumnNames = right.columnNames();
             final int[] leftJoinColumnIndexes = new int[onColumnNames.size()];
             final int[] rightJoinColumnIndexes = new int[onColumnNames.size()];
 
             initColumnIndexes(leftJoinColumnIndexes, rightJoinColumnIndexes, right, onColumnNames);
 
-            final List<String> newColumnNameList = new ArrayList<>(leftColumnNames.size() + rightColumnNames.size());
-            final List<List<Object>> newColumnList = new ArrayList<>(leftColumnNames.size() + rightColumnNames.size());
+            final List<String> newColumnNameList = new ArrayList<>(columnCount() + rightColumnNames.size());
+            final List<List<Object>> newColumnList = new ArrayList<>(columnCount() + rightColumnNames.size());
 
-            initNewColumnList(newColumnNameList, newColumnList, leftColumnNames, rightColumnNames);
+            initNewColumnList(newColumnNameList, newColumnList, _columnNameList, rightColumnNames);
 
-            if (right.isEmpty()) {
+            final int leftDatasetSize = size();
+            final int rightDatasetSize = right.size();
+
+            if (rightDatasetSize == 0) {
                 return new RowDataset(newColumnNameList, newColumnList, null, true);
             }
 
-            final Map<Wrapper<Object[]>, List<Integer>> joinColumnLeftRowIndexMap = new HashMap<>();
+            final List<Object>[] rightColumns = resolveAllColumns(right, rightColumnNames.size());
+
+            if (leftDatasetSize == 0) {
+                final int leftColumnLength = columnCount();
+
+                for (int i = 0; i < leftColumnLength; i++) {
+                    appendNulls(newColumnList.get(i), rightDatasetSize);
+                }
+
+                for (int i = 0, len = rightColumns.length; i < len; i++) {
+                    newColumnList.get(leftColumnLength + i).addAll(rightColumns[i]);
+                }
+
+                return new RowDataset(newColumnNameList, newColumnList, null, true);
+            }
+
+            final int joinKeyLen = leftJoinColumnIndexes.length;
+            final List<Object>[] leftJoinColumns = new List[joinKeyLen];
+            final List<Object>[] rightJoinColumns = new List[joinKeyLen];
+
+            for (int i = 0; i < joinKeyLen; i++) {
+                leftJoinColumns[i] = _columnList.get(leftJoinColumnIndexes[i]);
+                rightJoinColumns[i] = rightColumns[rightJoinColumnIndexes[i]];
+            }
+
+            final Map<Wrapper<Object[]>, IntList> joinColumnLeftRowIndexMap = N.newHashMap(N.min(64, leftDatasetSize));
             Object[] row = null;
             Wrapper<Object[]> rowWrapper = null;
 
-            for (int leftRowIndex = 0, leftDatasetSize = size(); leftRowIndex < leftDatasetSize; leftRowIndex++) {
+            for (int leftRowIndex = 0; leftRowIndex < leftDatasetSize; leftRowIndex++) {
                 if (row == null) {
-                    row = new Object[leftJoinColumnIndexes.length];
+                    row = new Object[joinKeyLen];
                     rowWrapper = Wrapper.of(row);
                 }
 
-                for (int i = 0, len = leftJoinColumnIndexes.length; i < len; i++) {
-                    row[i] = this.getValue(leftRowIndex, leftJoinColumnIndexes[i]);
+                for (int i = 0; i < joinKeyLen; i++) {
+                    row[i] = leftJoinColumns[i].get(leftRowIndex);
                 }
 
                 row = putRowIndex(joinColumnLeftRowIndexMap, rowWrapper, row, leftRowIndex);
             }
 
-            if (row != null) {
-                Objectory.recycle(row);
-                row = null;
+            if (row == null) {
+                row = new Object[joinKeyLen];
+                rowWrapper = Wrapper.of(row);
             }
+            IntList leftRowIndexList = null;
 
-            final int[] leftColumnIndexes = getColumnIndexes(leftColumnNames);
-            final int[] rightColumnIndexes = right.getColumnIndexes(rightColumnNames);
-            final List<Object>[] rightColumns = resolveColumns(right, rightColumnIndexes);
-            row = Objectory.createObjectArray(rightJoinColumnIndexes.length);
-            rowWrapper = Wrapper.of(row);
-            List<Integer> leftRowIndexList = null;
-
-            for (int rightRowIndex = 0, rightDatasetSize = right.size(); rightRowIndex < rightDatasetSize; rightRowIndex++) {
-                for (int i = 0, len = rightJoinColumnIndexes.length; i < len; i++) {
-                    row[i] = right.get(rightRowIndex, rightJoinColumnIndexes[i]);
+            for (int rightRowIndex = 0; rightRowIndex < rightDatasetSize; rightRowIndex++) {
+                for (int i = 0; i < joinKeyLen; i++) {
+                    row[i] = rightJoinColumns[i].get(rightRowIndex);
                 }
 
                 leftRowIndexList = joinColumnLeftRowIndexMap.get(rowWrapper);
 
-                rightJoin(newColumnList, rightRowIndex, rightColumns, leftColumnIndexes, leftRowIndexList);
-            }
-
-            if (row != null) {
-                Objectory.recycle(row);
-                row = null;
+                rightJoin(newColumnList, rightRowIndex, rightColumns, leftRowIndexList);
             }
 
             return new RowDataset(newColumnNameList, newColumnList, null, true);
         }
     }
 
-    private void rightJoin(final List<List<Object>> newColumnList, final int rightRowIndex, final List<Object>[] rightColumns, final int[] leftColumnIndexes,
-            final List<Integer> leftRowIndexList) {
-        if (N.notEmpty(leftRowIndexList)) {
-            for (final int leftRowIndex : leftRowIndexList) {
-                for (int i = 0, leftColumnLength = leftColumnIndexes.length; i < leftColumnLength; i++) {
-                    newColumnList.get(i).add(this.getValue(leftRowIndex, leftColumnIndexes[i]));
+    private void rightJoin(final List<List<Object>> newColumnList, final int rightRowIndex, final List<Object>[] rightColumns, final IntList leftRowIndexList) {
+        final int leftColumnLength = columnCount();
+        final int rightColumnLength = rightColumns.length;
+
+        if (leftRowIndexList != null && !leftRowIndexList.isEmpty()) {
+            for (int j = 0, leftMatchCount = leftRowIndexList.size(); j < leftMatchCount; j++) {
+                final int leftRowIndex = leftRowIndexList.get(j);
+
+                for (int i = 0; i < leftColumnLength; i++) {
+                    newColumnList.get(i).add(_columnList.get(i).get(leftRowIndex));
                 }
 
-                for (int i = 0, leftColumnLength = leftColumnIndexes.length, rightColumnLength = rightColumns.length; i < rightColumnLength; i++) {
+                for (int i = 0; i < rightColumnLength; i++) {
                     newColumnList.get(i + leftColumnLength).add(rightColumns[i].get(rightRowIndex));
                 }
             }
         } else {
-            for (int i = 0, leftColumnLength = leftColumnIndexes.length; i < leftColumnLength; i++) {
+            for (int i = 0; i < leftColumnLength; i++) {
                 newColumnList.get(i).add(null);
             }
 
-            for (int i = 0, leftColumnLength = leftColumnIndexes.length, rightColumnLength = rightColumns.length; i < rightColumnLength; i++) {
+            for (int i = 0; i < rightColumnLength; i++) {
                 newColumnList.get(i + leftColumnLength).add(rightColumns[i].get(rightRowIndex));
             }
         }
@@ -11775,95 +12659,129 @@ public final class RowDataset implements Dataset, Cloneable {
             final int leftJoinColumnIndex = checkColumnName(onColumnEntry.getKey());
             final int rightJoinColumnIndex = checkRightJoinColumnName(right, onColumnEntry.getValue());
 
-            final List<String> leftColumnNames = new ArrayList<>(_columnNameList);
-            final List<String> newColumnNameList = new ArrayList<>(leftColumnNames.size() + 1);
-            final List<List<Object>> newColumnList = new ArrayList<>(leftColumnNames.size() + 1);
+            final List<String> newColumnNameList = new ArrayList<>(columnCount() + 1);
+            final List<List<Object>> newColumnList = new ArrayList<>(columnCount() + 1);
 
-            initNewColumnListForRightJoin(newColumnNameList, newColumnList, leftColumnNames, newColumnName);
+            initNewColumnList(newColumnNameList, newColumnList, newColumnName);
 
-            if (right.isEmpty()) {
+            final int leftDatasetSize = size();
+            final int rightDatasetSize = right.size();
+
+            if (rightDatasetSize == 0) {
                 return new RowDataset(newColumnNameList, newColumnList, null, true);
             }
 
-            final List<Object> leftJoinColumn = this.getColumn(leftJoinColumnIndex);
+            final int newColumnIndex = newColumnList.size() - 1;
+
+            if (leftDatasetSize == 0) {
+                final int leftColumnLength = columnCount();
+
+                for (int i = 0; i < leftColumnLength; i++) {
+                    appendNulls(newColumnList.get(i), rightDatasetSize);
+                }
+
+                final List<Object> newCol = newColumnList.get(newColumnIndex);
+                for (int rightRowIndex = 0; rightRowIndex < rightDatasetSize; rightRowIndex++) {
+                    newCol.add(right.getRow(rightRowIndex, newColumnType));
+                }
+
+                return new RowDataset(newColumnNameList, newColumnList, null, true);
+            }
+
+            final List<Object> leftJoinColumn = _columnList.get(leftJoinColumnIndex);
             final List<Object> rightJoinColumn = right.getColumn(rightJoinColumnIndex);
-            final Map<Object, List<Integer>> joinColumnLeftRowIndexMap = new HashMap<>();
+            final Map<Object, IntList> joinColumnLeftRowIndexMap = N.newHashMap(N.min(64, leftDatasetSize));
             Object hashKey = null;
 
-            for (int leftRowIndex = 0, leftDatasetSize = size(); leftRowIndex < leftDatasetSize; leftRowIndex++) {
+            for (int leftRowIndex = 0; leftRowIndex < leftDatasetSize; leftRowIndex++) {
                 hashKey = hashKey(leftJoinColumn.get(leftRowIndex));
                 putRowIndex(joinColumnLeftRowIndexMap, hashKey, leftRowIndex);
             }
 
-            final int newColumnIndex = newColumnList.size() - 1;
-            final int[] leftColumnIndexes = getColumnIndexes(leftColumnNames);
-            List<Integer> leftRowIndexList = null;
+            IntList leftRowIndexList = null;
 
-            for (int rightRowIndex = 0, rightDatasetSize = right.size(); rightRowIndex < rightDatasetSize; rightRowIndex++) {
+            for (int rightRowIndex = 0; rightRowIndex < rightDatasetSize; rightRowIndex++) {
                 hashKey = hashKey(rightJoinColumn.get(rightRowIndex));
                 leftRowIndexList = joinColumnLeftRowIndexMap.get(hashKey);
 
-                rightJoin(newColumnList, right, newColumnType, newColumnIndex, rightRowIndex, leftRowIndexList, leftColumnIndexes);
+                rightJoin(newColumnList, right, newColumnType, newColumnIndex, rightRowIndex, leftRowIndexList);
             }
 
             return new RowDataset(newColumnNameList, newColumnList, null, true);
         } else {
-            final List<String> leftColumnNames = new ArrayList<>(_columnNameList);
             final int[] leftJoinColumnIndexes = new int[onColumnNames.size()];
             final int[] rightJoinColumnIndexes = new int[onColumnNames.size()];
 
             initColumnIndexes(leftJoinColumnIndexes, rightJoinColumnIndexes, right, onColumnNames);
 
-            final List<String> newColumnNameList = new ArrayList<>(leftColumnNames.size() + 1);
-            final List<List<Object>> newColumnList = new ArrayList<>(leftColumnNames.size() + 1);
+            final List<String> newColumnNameList = new ArrayList<>(columnCount() + 1);
+            final List<List<Object>> newColumnList = new ArrayList<>(columnCount() + 1);
 
-            initNewColumnListForRightJoin(newColumnNameList, newColumnList, leftColumnNames, newColumnName);
+            initNewColumnList(newColumnNameList, newColumnList, newColumnName);
 
-            if (right.isEmpty()) {
+            final int leftDatasetSize = size();
+            final int rightDatasetSize = right.size();
+
+            if (rightDatasetSize == 0) {
                 return new RowDataset(newColumnNameList, newColumnList, null, true);
             }
 
-            final Map<Wrapper<Object[]>, List<Integer>> joinColumnLeftRowIndexMap = new HashMap<>();
+            final int newColumnIndex = newColumnList.size() - 1;
+
+            if (leftDatasetSize == 0) {
+                final int leftColumnLength = columnCount();
+
+                for (int i = 0; i < leftColumnLength; i++) {
+                    appendNulls(newColumnList.get(i), rightDatasetSize);
+                }
+
+                final List<Object> newCol = newColumnList.get(newColumnIndex);
+                for (int rightRowIndex = 0; rightRowIndex < rightDatasetSize; rightRowIndex++) {
+                    newCol.add(right.getRow(rightRowIndex, newColumnType));
+                }
+
+                return new RowDataset(newColumnNameList, newColumnList, null, true);
+            }
+
+            final int joinKeyLen = leftJoinColumnIndexes.length;
+            final List<Object>[] leftJoinColumns = new List[joinKeyLen];
+            final List<Object>[] rightJoinColumns = resolveColumns(right, rightJoinColumnIndexes);
+
+            for (int i = 0; i < joinKeyLen; i++) {
+                leftJoinColumns[i] = _columnList.get(leftJoinColumnIndexes[i]);
+            }
+
+            final Map<Wrapper<Object[]>, IntList> joinColumnLeftRowIndexMap = N.newHashMap(N.min(64, leftDatasetSize));
             Object[] row = null;
             Wrapper<Object[]> rowWrapper = null;
 
-            for (int leftRowIndex = 0, leftDatasetSize = size(); leftRowIndex < leftDatasetSize; leftRowIndex++) {
+            for (int leftRowIndex = 0; leftRowIndex < leftDatasetSize; leftRowIndex++) {
                 if (row == null) {
-                    row = new Object[leftJoinColumnIndexes.length];
+                    row = new Object[joinKeyLen];
                     rowWrapper = Wrapper.of(row);
                 }
 
-                for (int i = 0, len = leftJoinColumnIndexes.length; i < len; i++) {
-                    row[i] = this.getValue(leftRowIndex, leftJoinColumnIndexes[i]);
+                for (int i = 0; i < joinKeyLen; i++) {
+                    row[i] = leftJoinColumns[i].get(leftRowIndex);
                 }
 
                 row = putRowIndex(joinColumnLeftRowIndexMap, rowWrapper, row, leftRowIndex);
             }
 
-            if (row != null) {
-                Objectory.recycle(row);
-                row = null;
+            if (row == null) {
+                row = new Object[joinKeyLen];
+                rowWrapper = Wrapper.of(row);
             }
+            IntList leftRowIndexList = null;
 
-            final int newColumnIndex = newColumnList.size() - 1;
-            final int[] leftColumnIndexes = getColumnIndexes(leftColumnNames);
-            row = Objectory.createObjectArray(rightJoinColumnIndexes.length);
-            rowWrapper = Wrapper.of(row);
-            List<Integer> leftRowIndexList = null;
-
-            for (int rightRowIndex = 0, rightDatasetSize = right.size(); rightRowIndex < rightDatasetSize; rightRowIndex++) {
-                for (int i = 0, len = rightJoinColumnIndexes.length; i < len; i++) {
-                    row[i] = right.get(rightRowIndex, rightJoinColumnIndexes[i]);
+            for (int rightRowIndex = 0; rightRowIndex < rightDatasetSize; rightRowIndex++) {
+                for (int i = 0; i < joinKeyLen; i++) {
+                    row[i] = rightJoinColumns[i].get(rightRowIndex);
                 }
 
                 leftRowIndexList = joinColumnLeftRowIndexMap.get(rowWrapper);
 
-                rightJoin(newColumnList, right, newColumnType, newColumnIndex, rightRowIndex, leftRowIndexList, leftColumnIndexes);
-            }
-
-            if (row != null) {
-                Objectory.recycle(row);
-                row = null;
+                rightJoin(newColumnList, right, newColumnType, newColumnIndex, rightRowIndex, leftRowIndexList);
             }
 
             return new RowDataset(newColumnNameList, newColumnList, null, true);
@@ -11871,33 +12789,26 @@ public final class RowDataset implements Dataset, Cloneable {
     }
 
     private void rightJoin(final List<List<Object>> newColumnList, final Dataset right, final Class<?> newColumnType, final int newColumnIndex,
-            final int rightRowIndex, final List<Integer> leftRowIndexList, final int[] leftColumnIndexes) {
-        if (N.notEmpty(leftRowIndexList)) {
-            for (final int leftRowIndex : leftRowIndexList) {
-                for (int i = 0, leftColumnLength = leftColumnIndexes.length; i < leftColumnLength; i++) {
-                    newColumnList.get(i).add(this.getValue(leftRowIndex, leftColumnIndexes[i]));
+            final int rightRowIndex, final IntList leftRowIndexList) {
+        final int leftColumnLength = columnCount();
+
+        if (leftRowIndexList != null && !leftRowIndexList.isEmpty()) {
+            for (int j = 0, leftMatchCount = leftRowIndexList.size(); j < leftMatchCount; j++) {
+                final int leftRowIndex = leftRowIndexList.get(j);
+
+                for (int i = 0; i < leftColumnLength; i++) {
+                    newColumnList.get(i).add(_columnList.get(i).get(leftRowIndex));
                 }
 
                 newColumnList.get(newColumnIndex).add(right.getRow(rightRowIndex, newColumnType));
             }
         } else {
-            for (int i = 0, leftColumnLength = leftColumnIndexes.length; i < leftColumnLength; i++) {
+            for (int i = 0; i < leftColumnLength; i++) {
                 newColumnList.get(i).add(null);
             }
 
             newColumnList.get(newColumnIndex).add(right.getRow(rightRowIndex, newColumnType));
         }
-    }
-
-    private void initNewColumnListForRightJoin(final List<String> newColumnNameList, final List<List<Object>> newColumnList, final List<String> leftColumnNames,
-            final String newColumnName) {
-        for (final String leftColumnName : leftColumnNames) {
-            newColumnNameList.add(leftColumnName);
-            newColumnList.add(new ArrayList<>());
-        }
-
-        newColumnNameList.add(newColumnName);
-        newColumnList.add(new ArrayList<>());
     }
 
     /**
@@ -11920,114 +12831,119 @@ public final class RowDataset implements Dataset, Cloneable {
             final int leftJoinColumnIndex = checkColumnName(onColumnEntry.getKey());
             final int rightJoinColumnIndex = checkRightJoinColumnName(right, onColumnEntry.getValue());
 
-            final List<String> leftColumnNames = new ArrayList<>(_columnNameList);
-            final List<String> newColumnNameList = new ArrayList<>(leftColumnNames.size() + 1);
-            final List<List<Object>> newColumnList = new ArrayList<>(leftColumnNames.size() + 1);
+            final List<String> newColumnNameList = new ArrayList<>(columnCount() + 1);
+            final List<List<Object>> newColumnList = new ArrayList<>(columnCount() + 1);
 
-            initNewColumnListForRightJoin(newColumnNameList, newColumnList, leftColumnNames, newColumnName);
+            initNewColumnList(newColumnNameList, newColumnList, newColumnName);
 
-            if (right.isEmpty()) {
+            final int leftDatasetSize = size();
+            final int rightDatasetSize = right.size();
+
+            if (rightDatasetSize == 0) {
                 return new RowDataset(newColumnNameList, newColumnList, null, true);
             }
 
-            final List<Object> leftJoinColumn = this.getColumn(leftJoinColumnIndex);
             final List<Object> rightJoinColumn = right.getColumn(rightJoinColumnIndex);
-            final Map<Object, List<Integer>> joinColumnLeftRowIndexMap = new HashMap<>();
+            final Map<Object, IntList> joinColumnLeftRowIndexMap = leftDatasetSize == 0 ? null : N.newHashMap(N.min(64, leftDatasetSize));
             Object hashKey = null;
 
-            for (int leftRowIndex = 0, leftDatasetSize = size(); leftRowIndex < leftDatasetSize; leftRowIndex++) {
-                hashKey = hashKey(leftJoinColumn.get(leftRowIndex));
-                putRowIndex(joinColumnLeftRowIndexMap, hashKey, leftRowIndex);
+            if (leftDatasetSize > 0) {
+                final List<Object> leftJoinColumn = _columnList.get(leftJoinColumnIndex);
+
+                for (int leftRowIndex = 0; leftRowIndex < leftDatasetSize; leftRowIndex++) {
+                    hashKey = hashKey(leftJoinColumn.get(leftRowIndex));
+                    putRowIndex(joinColumnLeftRowIndexMap, hashKey, leftRowIndex);
+                }
             }
 
-            final Map<Object, List<Integer>> joinColumnRightRowIndexMap = new LinkedHashMap<>();
+            final Map<Object, IntList> joinColumnRightRowIndexMap = N.newLinkedHashMap(N.min(64, rightDatasetSize));
 
-            for (int rightRowIndex = 0, rightDatasetSize = right.size(); rightRowIndex < rightDatasetSize; rightRowIndex++) {
+            for (int rightRowIndex = 0; rightRowIndex < rightDatasetSize; rightRowIndex++) {
                 hashKey = hashKey(rightJoinColumn.get(rightRowIndex));
                 putRowIndex(joinColumnRightRowIndexMap, hashKey, rightRowIndex);
             }
 
             final int newColumnIndex = newColumnList.size() - 1;
-            final int[] leftColumnIndexes = getColumnIndexes(leftColumnNames);
-            List<Integer> leftRowIndexList = null;
-            List<Integer> rightRowIndexList = null;
+            IntList leftRowIndexList = null;
+            IntList rightRowIndexList = null;
 
-            for (final Map.Entry<Object, List<Integer>> rightRowIndexEntry : joinColumnRightRowIndexMap.entrySet()) {
-                leftRowIndexList = joinColumnLeftRowIndexMap.get(rightRowIndexEntry.getKey());
+            for (final Map.Entry<Object, IntList> rightRowIndexEntry : joinColumnRightRowIndexMap.entrySet()) {
+                leftRowIndexList = joinColumnLeftRowIndexMap == null ? null : joinColumnLeftRowIndexMap.get(rightRowIndexEntry.getKey());
                 rightRowIndexList = rightRowIndexEntry.getValue();
 
-                rightJoin(newColumnList, right, newColumnType, collectionSupplier, newColumnIndex, leftColumnIndexes, leftRowIndexList, rightRowIndexList);
+                rightJoin(newColumnList, right, newColumnType, collectionSupplier, newColumnIndex, leftRowIndexList, rightRowIndexList);
             }
 
             return new RowDataset(newColumnNameList, newColumnList, null, true);
         } else {
-            final List<String> leftColumnNames = new ArrayList<>(_columnNameList);
             final int[] leftJoinColumnIndexes = new int[onColumnNames.size()];
             final int[] rightJoinColumnIndexes = new int[onColumnNames.size()];
 
             initColumnIndexes(leftJoinColumnIndexes, rightJoinColumnIndexes, right, onColumnNames);
 
-            final List<String> newColumnNameList = new ArrayList<>(leftColumnNames.size() + 1);
-            final List<List<Object>> newColumnList = new ArrayList<>(leftColumnNames.size() + 1);
+            final List<String> newColumnNameList = new ArrayList<>(columnCount() + 1);
+            final List<List<Object>> newColumnList = new ArrayList<>(columnCount() + 1);
 
-            initNewColumnListForRightJoin(newColumnNameList, newColumnList, leftColumnNames, newColumnName);
+            initNewColumnList(newColumnNameList, newColumnList, newColumnName);
 
-            if (right.isEmpty()) {
+            final int leftDatasetSize = size();
+            final int rightDatasetSize = right.size();
+
+            if (rightDatasetSize == 0) {
                 return new RowDataset(newColumnNameList, newColumnList, null, true);
             }
 
-            final Map<Wrapper<Object[]>, List<Integer>> joinColumnLeftRowIndexMap = new HashMap<>();
+            final int joinKeyLen = leftJoinColumnIndexes.length;
+            final List<Object>[] rightJoinColumns = resolveColumns(right, rightJoinColumnIndexes);
+            final Map<Wrapper<Object[]>, IntList> joinColumnLeftRowIndexMap = leftDatasetSize == 0 ? null : N.newHashMap(N.min(64, leftDatasetSize));
             Object[] row = null;
             Wrapper<Object[]> rowWrapper = null;
 
-            for (int leftRowIndex = 0, leftDatasetSize = size(); leftRowIndex < leftDatasetSize; leftRowIndex++) {
+            if (leftDatasetSize > 0) {
+                final List<Object>[] leftJoinColumns = new List[joinKeyLen];
+
+                for (int i = 0; i < joinKeyLen; i++) {
+                    leftJoinColumns[i] = _columnList.get(leftJoinColumnIndexes[i]);
+                }
+
+                for (int leftRowIndex = 0; leftRowIndex < leftDatasetSize; leftRowIndex++) {
+                    if (row == null) {
+                        row = new Object[joinKeyLen];
+                        rowWrapper = Wrapper.of(row);
+                    }
+
+                    for (int i = 0; i < joinKeyLen; i++) {
+                        row[i] = leftJoinColumns[i].get(leftRowIndex);
+                    }
+
+                    row = putRowIndex(joinColumnLeftRowIndexMap, rowWrapper, row, leftRowIndex);
+                }
+            }
+
+            final Map<Wrapper<Object[]>, IntList> joinColumnRightRowIndexMap = N.newLinkedHashMap(N.min(64, rightDatasetSize));
+
+            for (int rightRowIndex = 0; rightRowIndex < rightDatasetSize; rightRowIndex++) {
                 if (row == null) {
-                    row = new Object[leftJoinColumnIndexes.length];
+                    row = new Object[joinKeyLen];
                     rowWrapper = Wrapper.of(row);
                 }
 
-                for (int i = 0, len = leftJoinColumnIndexes.length; i < len; i++) {
-                    row[i] = this.getValue(leftRowIndex, leftJoinColumnIndexes[i]);
-                }
-
-                row = putRowIndex(joinColumnLeftRowIndexMap, rowWrapper, row, leftRowIndex);
-            }
-
-            if (row != null) {
-                Objectory.recycle(row);
-                row = null;
-            }
-
-            final Map<Wrapper<Object[]>, List<Integer>> joinColumnRightRowIndexMap = new LinkedHashMap<>();
-
-            for (int rightRowIndex = 0, rightDatasetSize = right.size(); rightRowIndex < rightDatasetSize; rightRowIndex++) {
-                if (row == null) {
-                    row = new Object[rightJoinColumnIndexes.length];
-                    rowWrapper = Wrapper.of(row);
-                }
-
-                for (int i = 0, len = rightJoinColumnIndexes.length; i < len; i++) {
-                    row[i] = right.get(rightRowIndex, rightJoinColumnIndexes[i]);
+                for (int i = 0; i < joinKeyLen; i++) {
+                    row[i] = rightJoinColumns[i].get(rightRowIndex);
                 }
 
                 row = putRowIndex(joinColumnRightRowIndexMap, rowWrapper, row, rightRowIndex);
             }
 
-            if (row != null) {
-                Objectory.recycle(row);
-                row = null;
-            }
-
             final int newColumnIndex = newColumnList.size() - 1;
-            final int[] leftColumnIndexes = getColumnIndexes(leftColumnNames);
-            List<Integer> leftRowIndexList = null;
-            List<Integer> rightRowIndexList = null;
+            IntList leftRowIndexList = null;
+            IntList rightRowIndexList = null;
 
-            for (final Map.Entry<Wrapper<Object[]>, List<Integer>> rightRowIndexEntry : joinColumnRightRowIndexMap.entrySet()) {
-                leftRowIndexList = joinColumnLeftRowIndexMap.get(rightRowIndexEntry.getKey());
+            for (final Map.Entry<Wrapper<Object[]>, IntList> rightRowIndexEntry : joinColumnRightRowIndexMap.entrySet()) {
+                leftRowIndexList = joinColumnLeftRowIndexMap == null ? null : joinColumnLeftRowIndexMap.get(rightRowIndexEntry.getKey());
                 rightRowIndexList = rightRowIndexEntry.getValue();
 
-                rightJoin(newColumnList, right, newColumnType, collectionSupplier, newColumnIndex, leftColumnIndexes, leftRowIndexList, rightRowIndexList);
+                rightJoin(newColumnList, right, newColumnType, collectionSupplier, newColumnIndex, leftRowIndexList, rightRowIndexList);
             }
 
             return new RowDataset(newColumnNameList, newColumnList, null, true);
@@ -12036,31 +12952,36 @@ public final class RowDataset implements Dataset, Cloneable {
 
     @SuppressWarnings("rawtypes")
     private void rightJoin(final List<List<Object>> newColumnList, final Dataset right, final Class<?> newColumnType,
-            final IntFunction<? extends Collection> collectionSupplier, final int newColumnIndex, final int[] leftColumnIndexes,
-            final List<Integer> leftRowIndexList, final List<Integer> rightRowIndexList) {
-        if (N.notEmpty(leftRowIndexList)) {
-            for (final int leftRowIndex : leftRowIndexList) {
-                for (int i = 0, leftColumnLength = leftColumnIndexes.length; i < leftColumnLength; i++) {
-                    newColumnList.get(i).add(this.getValue(leftRowIndex, leftColumnIndexes[i]));
+            final IntFunction<? extends Collection> collectionSupplier, final int newColumnIndex, final IntList leftRowIndexList,
+            final IntList rightRowIndexList) {
+        final int leftColumnLength = columnCount();
+        final int rightRowSize = rightRowIndexList.size();
+
+        if (leftRowIndexList != null && !leftRowIndexList.isEmpty()) {
+            for (int l = 0, leftMatchCount = leftRowIndexList.size(); l < leftMatchCount; l++) {
+                final int leftRowIndex = leftRowIndexList.get(l);
+
+                for (int i = 0; i < leftColumnLength; i++) {
+                    newColumnList.get(i).add(_columnList.get(i).get(leftRowIndex));
                 }
 
-                final Collection<Object> coll = checkSupplierResult(collectionSupplier.apply(rightRowIndexList.size()), "collectionSupplier");
+                final Collection<Object> coll = checkSupplierResult(collectionSupplier.apply(rightRowSize), "collectionSupplier");
 
-                for (final int rightRowIndex : rightRowIndexList) {
-                    coll.add(right.getRow(rightRowIndex, newColumnType));
+                for (int j = 0; j < rightRowSize; j++) {
+                    coll.add(right.getRow(rightRowIndexList.get(j), newColumnType));
                 }
 
                 newColumnList.get(newColumnIndex).add(coll);
             }
         } else {
-            for (int i = 0, leftColumnLength = leftColumnIndexes.length; i < leftColumnLength; i++) {
+            for (int i = 0; i < leftColumnLength; i++) {
                 newColumnList.get(i).add(null);
             }
 
-            final Collection<Object> coll = checkSupplierResult(collectionSupplier.apply(rightRowIndexList.size()), "collectionSupplier");
+            final Collection<Object> coll = checkSupplierResult(collectionSupplier.apply(rightRowSize), "collectionSupplier");
 
-            for (final int rightRowIndex : rightRowIndexList) {
-                coll.add(right.getRow(rightRowIndex, newColumnType));
+            for (int j = 0; j < rightRowSize; j++) {
+                coll.add(right.getRow(rightRowIndexList.get(j), newColumnType));
             }
 
             newColumnList.get(newColumnIndex).add(coll);
@@ -12090,32 +13011,31 @@ public final class RowDataset implements Dataset, Cloneable {
             final Map.Entry<String, String> onColumnEntry = onColumnNames.entrySet().iterator().next();
             final int leftJoinColumnIndex = checkColumnName(onColumnEntry.getKey());
             final int rightJoinColumnIndex = checkRightJoinColumnName(right, onColumnEntry.getValue());
-            final List<String> rightColumnNames = new ArrayList<>(right.columnNames());
+            final List<String> rightColumnNames = right.columnNames();
+            final int rightColumnCount = rightColumnNames.size();
 
-            final List<String> newColumnNameList = new ArrayList<>(columnCount() + rightColumnNames.size());
-            final List<List<Object>> newColumnList = new ArrayList<>(columnCount() + rightColumnNames.size());
+            final List<String> newColumnNameList = new ArrayList<>(columnCount() + rightColumnCount);
+            final List<List<Object>> newColumnList = new ArrayList<>(columnCount() + rightColumnCount);
 
             initNewColumnList(newColumnNameList, newColumnList, _columnNameList, rightColumnNames);
 
-            final List<Object> leftJoinColumn = this.getColumn(leftJoinColumnIndex);
-            final List<Object> rightJoinColumn = right.getColumn(rightJoinColumnIndex);
-            // LinkedHashMap only for symmetry with the sibling join branches: the unmatched tail below is
-            // sorted by right row index, so nothing in this branch observes this map's iteration order.
-            final Map<Object, List<Integer>> joinColumnRightRowIndexMap = new LinkedHashMap<>();
-            List<Integer> rightRowIndexList = null;
+            final List<Object> leftJoinColumn = _columnList.get(leftJoinColumnIndex);
+            final List<Object>[] rightColumns = resolveAllColumns(right, rightColumnCount);
+            final List<Object> rightJoinColumn = rightColumns[rightJoinColumnIndex];
+            final int rightDatasetSize = right.size();
+            final Map<Object, IntList> joinColumnRightRowIndexMap = N.newHashMap(N.min(64, rightDatasetSize));
+            IntList rightRowIndexList = null;
             Object hashKey = null;
 
-            for (int rightRowIndex = 0, rightDatasetSize = right.size(); rightRowIndex < rightDatasetSize; rightRowIndex++) {
+            for (int rightRowIndex = 0; rightRowIndex < rightDatasetSize; rightRowIndex++) {
                 hashKey = hashKey(rightJoinColumn.get(rightRowIndex));
                 putRowIndex(joinColumnRightRowIndexMap, hashKey, rightRowIndex);
             }
 
-            final int[] rightColumnIndexes = right.getColumnIndexes(rightColumnNames);
-            final List<Object>[] rightColumns = resolveColumns(right, rightColumnIndexes);
             // A right key matched by some left row is marked at the first right row index of its list, which the
             // lookup just returned: a set of every left key cost a second hash per left row and a node per key.
             // One bit per right row (a boolean[] took a byte each, eight times as much for a large right side).
-            final BitSet matchedRightKeys = new BitSet(right.size());
+            final BitSet matchedRightKeys = new BitSet(rightDatasetSize);
 
             for (int leftRowIndex = 0, size = size(); leftRowIndex < size; leftRowIndex++) {
                 hashKey = hashKey(leftJoinColumn.get(leftRowIndex));
@@ -12132,15 +13052,15 @@ public final class RowDataset implements Dataset, Cloneable {
             // index lists are ascending and disjoint, so collecting and sorting them restores that order.
             // The match bits above cost O(right.size() / 8) bytes and their initialization. Walk the distinct right-key
             // groups, not every bit, and sort only unmatched row indexes to restore right-row order.
-            final List<Integer> unmatchedRightRowIndexes = new ArrayList<>();
+            final IntList unmatchedRightRowIndexes = new IntList();
 
-            for (final List<Integer> rightRowIndexes : joinColumnRightRowIndexMap.values()) {
+            for (final IntList rightRowIndexes : joinColumnRightRowIndexMap.values()) {
                 if (!matchedRightKeys.get(rightRowIndexes.get(0))) {
                     unmatchedRightRowIndexes.addAll(rightRowIndexes);
                 }
             }
 
-            N.sort(unmatchedRightRowIndexes);
+            unmatchedRightRowIndexes.sort();
 
             fullJoin(newColumnList, unmatchedRightRowIndexes, rightColumns);
 
@@ -12148,52 +13068,57 @@ public final class RowDataset implements Dataset, Cloneable {
         } else {
             final int[] leftJoinColumnIndexes = new int[onColumnNames.size()];
             final int[] rightJoinColumnIndexes = new int[onColumnNames.size()];
-            final List<String> rightColumnNames = new ArrayList<>(right.columnNames());
+            final List<String> rightColumnNames = right.columnNames();
+            final int rightColumnCount = rightColumnNames.size();
 
             initColumnIndexes(leftJoinColumnIndexes, rightJoinColumnIndexes, right, onColumnNames);
 
-            final List<String> newColumnNameList = new ArrayList<>(columnCount() + rightColumnNames.size());
-            final List<List<Object>> newColumnList = new ArrayList<>(columnCount() + rightColumnNames.size());
+            final List<String> newColumnNameList = new ArrayList<>(columnCount() + rightColumnCount);
+            final List<List<Object>> newColumnList = new ArrayList<>(columnCount() + rightColumnCount);
 
             initNewColumnList(newColumnNameList, newColumnList, _columnNameList, rightColumnNames);
 
-            final Map<Wrapper<Object[]>, List<Integer>> joinColumnRightRowIndexMap = new LinkedHashMap<>();
-            List<Integer> rightRowIndexList = null;
+            final int rightDatasetSize = right.size();
+            final List<Object>[] rightColumns = resolveAllColumns(right, rightColumnCount);
+            final int joinKeyLen = rightJoinColumnIndexes.length;
+            final List<Object>[] rightJoinColumns = new List[joinKeyLen];
+            final List<Object>[] leftJoinColumns = new List[joinKeyLen];
+
+            for (int i = 0; i < joinKeyLen; i++) {
+                rightJoinColumns[i] = rightColumns[rightJoinColumnIndexes[i]];
+                leftJoinColumns[i] = _columnList.get(leftJoinColumnIndexes[i]);
+            }
+
+            final Map<Wrapper<Object[]>, IntList> joinColumnRightRowIndexMap = N.newHashMap(N.min(64, rightDatasetSize));
+            IntList rightRowIndexList = null;
             Object[] row = null;
             Wrapper<Object[]> rowWrapper = null;
 
-            for (int rightRowIndex = 0, rightDatasetSize = right.size(); rightRowIndex < rightDatasetSize; rightRowIndex++) {
+            for (int rightRowIndex = 0; rightRowIndex < rightDatasetSize; rightRowIndex++) {
                 if (row == null) {
-                    row = new Object[rightJoinColumnIndexes.length];
+                    row = new Object[joinKeyLen];
                     rowWrapper = Wrapper.of(row);
                 }
 
-                for (int i = 0, len = rightJoinColumnIndexes.length; i < len; i++) {
-                    row[i] = right.get(rightRowIndex, rightJoinColumnIndexes[i]);
+                for (int i = 0; i < joinKeyLen; i++) {
+                    row[i] = rightJoinColumns[i].get(rightRowIndex);
                 }
 
                 row = putRowIndex(joinColumnRightRowIndexMap, rowWrapper, row, rightRowIndex);
             }
 
-            if (row != null) {
-                Objectory.recycle(row);
-                row = null;
-            }
-
-            final int[] rightColumnIndexes = right.getColumnIndexes(rightColumnNames);
-            final List<Object>[] rightColumns = resolveColumns(right, rightColumnIndexes);
             // Matched right keys are marked in bits as in the single-key branch, so no left key is stored: one key array
             // serves every left row, and each left key is hashed once (by the lookup) instead of twice.
-            final BitSet matchedRightKeys = new BitSet(right.size());
+            final BitSet matchedRightKeys = new BitSet(rightDatasetSize);
 
             for (int leftRowIndex = 0, size = size(); leftRowIndex < size; leftRowIndex++) {
                 if (row == null) {
-                    row = new Object[leftJoinColumnIndexes.length];
+                    row = new Object[joinKeyLen];
                     rowWrapper = Wrapper.of(row);
                 }
 
-                for (int i = 0, len = leftJoinColumnIndexes.length; i < len; i++) {
-                    row[i] = this.getValue(leftRowIndex, leftJoinColumnIndexes[i]);
+                for (int i = 0; i < joinKeyLen; i++) {
+                    row[i] = leftJoinColumns[i].get(leftRowIndex);
                 }
 
                 rightRowIndexList = joinColumnRightRowIndexMap.get(rowWrapper);
@@ -12205,24 +13130,19 @@ public final class RowDataset implements Dataset, Cloneable {
                 }
             }
 
-            if (row != null) {
-                Objectory.recycle(row);
-                row = null;
-            }
-
             // The unmatched right rows are appended in right-row order, as rightJoin emits them. The per-key
             // index lists are ascending and disjoint, so collecting and sorting them restores that order.
             // The match bits above cost O(right.size() / 8) bytes and their initialization. Walk the distinct right-key
             // groups, not every bit, and sort only unmatched row indexes to restore right-row order.
-            final List<Integer> unmatchedRightRowIndexes = new ArrayList<>();
+            final IntList unmatchedRightRowIndexes = new IntList();
 
-            for (final List<Integer> rightRowIndexes : joinColumnRightRowIndexMap.values()) {
+            for (final IntList rightRowIndexes : joinColumnRightRowIndexMap.values()) {
                 if (!matchedRightKeys.get(rightRowIndexes.get(0))) {
                     unmatchedRightRowIndexes.addAll(rightRowIndexes);
                 }
             }
 
-            N.sort(unmatchedRightRowIndexes);
+            unmatchedRightRowIndexes.sort();
 
             fullJoin(newColumnList, unmatchedRightRowIndexes, rightColumns);
 
@@ -12230,36 +13150,45 @@ public final class RowDataset implements Dataset, Cloneable {
         }
     }
 
-    private void fullJoin(final List<List<Object>> newColumnList, final List<Integer> rightRowIndexList, final List<Object>[] rightColumns) {
-        for (final int rightRowIndex : rightRowIndexList) {
-            for (int i = 0, leftColumnLength = columnCount(); i < leftColumnLength; i++) {
+    private void fullJoin(final List<List<Object>> newColumnList, final IntList rightRowIndexList, final List<Object>[] rightColumns) {
+        final int leftColumnLength = columnCount();
+        final int rightColumnLength = rightColumns.length;
+
+        for (int j = 0, rightMatchCount = rightRowIndexList.size(); j < rightMatchCount; j++) {
+            final int rightRowIndex = rightRowIndexList.get(j);
+
+            for (int i = 0; i < leftColumnLength; i++) {
                 newColumnList.get(i).add(null);
             }
 
-            for (int i = 0, leftColumnLength = columnCount(), rightColumnLength = rightColumns.length; i < rightColumnLength; i++) {
+            for (int i = 0; i < rightColumnLength; i++) {
                 newColumnList.get(leftColumnLength + i).add(rightColumns[i].get(rightRowIndex));
             }
         }
     }
 
-    private void fullJoin(final List<List<Object>> newColumnList, final int leftRowIndex, final List<Integer> rightRowIndexList,
-            final List<Object>[] rightColumns) {
-        if (N.notEmpty(rightRowIndexList)) {
-            for (final int rightRowIndex : rightRowIndexList) {
-                for (int i = 0, leftColumnLength = columnCount(); i < leftColumnLength; i++) {
+    private void fullJoin(final List<List<Object>> newColumnList, final int leftRowIndex, final IntList rightRowIndexList, final List<Object>[] rightColumns) {
+        final int leftColumnLength = columnCount();
+        final int rightColumnLength = rightColumns.length;
+
+        if (rightRowIndexList != null && !rightRowIndexList.isEmpty()) {
+            for (int j = 0, rightMatchCount = rightRowIndexList.size(); j < rightMatchCount; j++) {
+                final int rightRowIndex = rightRowIndexList.get(j);
+
+                for (int i = 0; i < leftColumnLength; i++) {
                     newColumnList.get(i).add(_columnList.get(i).get(leftRowIndex));
                 }
 
-                for (int i = 0, leftColumnLength = columnCount(), rightColumnLength = rightColumns.length; i < rightColumnLength; i++) {
+                for (int i = 0; i < rightColumnLength; i++) {
                     newColumnList.get(leftColumnLength + i).add(rightColumns[i].get(rightRowIndex));
                 }
             }
         } else {
-            for (int i = 0, leftColumnLength = columnCount(); i < leftColumnLength; i++) {
+            for (int i = 0; i < leftColumnLength; i++) {
                 newColumnList.get(i).add(_columnList.get(i).get(leftRowIndex));
             }
 
-            for (int i = 0, leftColumnLength = columnCount(), rightColumnLength = rightColumns.length; i < rightColumnLength; i++) {
+            for (int i = 0; i < rightColumnLength; i++) {
                 newColumnList.get(leftColumnLength + i).add(null);
             }
         }
@@ -12287,22 +13216,21 @@ public final class RowDataset implements Dataset, Cloneable {
 
             initNewColumnList(newColumnNameList, newColumnList, newColumnName);
 
-            final List<Object> leftJoinColumn = this.getColumn(leftJoinColumnIndex);
+            final List<Object> leftJoinColumn = _columnList.get(leftJoinColumnIndex);
             final List<Object> rightJoinColumn = right.getColumn(rightJoinColumnIndex);
-            // LinkedHashMap only for symmetry with the sibling join branches: the unmatched tail below is
-            // sorted by right row index, so nothing in this branch observes this map's iteration order.
-            final Map<Object, List<Integer>> joinColumnRightRowIndexMap = new LinkedHashMap<>();
-            List<Integer> rightRowIndexList = null;
+            final int rightDatasetSize = right.size();
+            final Map<Object, IntList> joinColumnRightRowIndexMap = N.newHashMap(N.min(64, rightDatasetSize));
+            IntList rightRowIndexList = null;
             Object hashKey = null;
 
-            for (int rightRowIndex = 0, rightDatasetSize = right.size(); rightRowIndex < rightDatasetSize; rightRowIndex++) {
+            for (int rightRowIndex = 0; rightRowIndex < rightDatasetSize; rightRowIndex++) {
                 hashKey = hashKey(rightJoinColumn.get(rightRowIndex));
                 putRowIndex(joinColumnRightRowIndexMap, hashKey, rightRowIndex);
             }
 
             final int newColumnIndex = newColumnList.size() - 1;
             // Matched right keys are marked, not left keys stored (see fullJoin(Dataset, Map)).
-            final BitSet matchedRightKeys = new BitSet(right.size());
+            final BitSet matchedRightKeys = new BitSet(rightDatasetSize);
 
             for (int leftRowIndex = 0, size = size(); leftRowIndex < size; leftRowIndex++) {
                 hashKey = hashKey(leftJoinColumn.get(leftRowIndex));
@@ -12319,15 +13247,15 @@ public final class RowDataset implements Dataset, Cloneable {
             // index lists are ascending and disjoint, so collecting and sorting them restores that order.
             // The match bits above cost O(right.size() / 8) bytes and their initialization. Walk the distinct right-key
             // groups, not every bit, and sort only unmatched row indexes to restore right-row order.
-            final List<Integer> unmatchedRightRowIndexes = new ArrayList<>();
+            final IntList unmatchedRightRowIndexes = new IntList();
 
-            for (final List<Integer> rightRowIndexes : joinColumnRightRowIndexMap.values()) {
+            for (final IntList rightRowIndexes : joinColumnRightRowIndexMap.values()) {
                 if (!matchedRightKeys.get(rightRowIndexes.get(0))) {
                     unmatchedRightRowIndexes.addAll(rightRowIndexes);
                 }
             }
 
-            N.sort(unmatchedRightRowIndexes);
+            unmatchedRightRowIndexes.sort();
 
             fullJoin(newColumnList, right, newColumnType, newColumnIndex, unmatchedRightRowIndexes);
 
@@ -12343,41 +13271,45 @@ public final class RowDataset implements Dataset, Cloneable {
 
             initNewColumnList(newColumnNameList, newColumnList, newColumnName);
 
-            final Map<Wrapper<Object[]>, List<Integer>> joinColumnRightRowIndexMap = new LinkedHashMap<>();
-            List<Integer> rightRowIndexList = null;
+            final int rightDatasetSize = right.size();
+            final int joinKeyLen = rightJoinColumnIndexes.length;
+            final List<Object>[] rightJoinColumns = resolveColumns(right, rightJoinColumnIndexes);
+            final List<Object>[] leftJoinColumns = new List[joinKeyLen];
+
+            for (int i = 0; i < joinKeyLen; i++) {
+                leftJoinColumns[i] = _columnList.get(leftJoinColumnIndexes[i]);
+            }
+
+            final Map<Wrapper<Object[]>, IntList> joinColumnRightRowIndexMap = N.newHashMap(N.min(64, rightDatasetSize));
+            IntList rightRowIndexList = null;
             Object[] row = null;
             Wrapper<Object[]> rowWrapper = null;
 
-            for (int rightRowIndex = 0, rightDatasetSize = right.size(); rightRowIndex < rightDatasetSize; rightRowIndex++) {
+            for (int rightRowIndex = 0; rightRowIndex < rightDatasetSize; rightRowIndex++) {
                 if (row == null) {
-                    row = new Object[rightJoinColumnIndexes.length];
+                    row = new Object[joinKeyLen];
                     rowWrapper = Wrapper.of(row);
                 }
 
-                for (int i = 0, len = rightJoinColumnIndexes.length; i < len; i++) {
-                    row[i] = right.get(rightRowIndex, rightJoinColumnIndexes[i]);
+                for (int i = 0; i < joinKeyLen; i++) {
+                    row[i] = rightJoinColumns[i].get(rightRowIndex);
                 }
 
                 row = putRowIndex(joinColumnRightRowIndexMap, rowWrapper, row, rightRowIndex);
             }
 
-            if (row != null) {
-                Objectory.recycle(row);
-                row = null;
-            }
-
             final int newColumnIndex = newColumnList.size() - 1;
             // Matched right keys are marked, not left keys stored (see fullJoin(Dataset, Map)).
-            final BitSet matchedRightKeys = new BitSet(right.size());
+            final BitSet matchedRightKeys = new BitSet(rightDatasetSize);
 
             for (int leftRowIndex = 0, size = size(); leftRowIndex < size; leftRowIndex++) {
                 if (row == null) {
-                    row = new Object[leftJoinColumnIndexes.length];
+                    row = new Object[joinKeyLen];
                     rowWrapper = Wrapper.of(row);
                 }
 
-                for (int i = 0, len = leftJoinColumnIndexes.length; i < len; i++) {
-                    row[i] = this.getValue(leftRowIndex, leftJoinColumnIndexes[i]);
+                for (int i = 0; i < joinKeyLen; i++) {
+                    row[i] = leftJoinColumns[i].get(leftRowIndex);
                 }
 
                 rightRowIndexList = joinColumnRightRowIndexMap.get(rowWrapper);
@@ -12389,24 +13321,19 @@ public final class RowDataset implements Dataset, Cloneable {
                 }
             }
 
-            if (row != null) {
-                Objectory.recycle(row);
-                row = null;
-            }
-
             // The unmatched right rows are appended in right-row order, as rightJoin emits them. The per-key
             // index lists are ascending and disjoint, so collecting and sorting them restores that order.
             // The match bits above cost O(right.size() / 8) bytes and their initialization. Walk the distinct right-key
             // groups, not every bit, and sort only unmatched row indexes to restore right-row order.
-            final List<Integer> unmatchedRightRowIndexes = new ArrayList<>();
+            final IntList unmatchedRightRowIndexes = new IntList();
 
-            for (final List<Integer> rightRowIndexes : joinColumnRightRowIndexMap.values()) {
+            for (final IntList rightRowIndexes : joinColumnRightRowIndexMap.values()) {
                 if (!matchedRightKeys.get(rightRowIndexes.get(0))) {
                     unmatchedRightRowIndexes.addAll(rightRowIndexes);
                 }
             }
 
-            N.sort(unmatchedRightRowIndexes);
+            unmatchedRightRowIndexes.sort();
 
             fullJoin(newColumnList, right, newColumnType, newColumnIndex, unmatchedRightRowIndexes);
 
@@ -12415,28 +13342,32 @@ public final class RowDataset implements Dataset, Cloneable {
     }
 
     private void fullJoin(final List<List<Object>> newColumnList, final Dataset right, final Class<?> newColumnType, final int newColumnIndex,
-            final List<Integer> rightRowIndexList) {
-        for (final int rightRowIndex : rightRowIndexList) {
-            for (int i = 0, leftColumnLength = columnCount(); i < leftColumnLength; i++) {
+            final IntList rightRowIndexList) {
+        final int leftColumnLength = columnCount();
+
+        for (int j = 0, rightMatchCount = rightRowIndexList.size(); j < rightMatchCount; j++) {
+            for (int i = 0; i < leftColumnLength; i++) {
                 newColumnList.get(i).add(null);
             }
 
-            newColumnList.get(newColumnIndex).add(right.getRow(rightRowIndex, newColumnType));
+            newColumnList.get(newColumnIndex).add(right.getRow(rightRowIndexList.get(j), newColumnType));
         }
     }
 
     private void fullJoin(final List<List<Object>> newColumnList, final Dataset right, final Class<?> newColumnType, final int newColumnIndex,
-            final int leftRowIndex, final List<Integer> rightRowIndexList) {
-        if (N.notEmpty(rightRowIndexList)) {
-            for (final int rightRowIndex : rightRowIndexList) {
-                for (int i = 0, leftColumnLength = columnCount(); i < leftColumnLength; i++) {
+            final int leftRowIndex, final IntList rightRowIndexList) {
+        final int leftColumnLength = columnCount();
+
+        if (rightRowIndexList != null && !rightRowIndexList.isEmpty()) {
+            for (int j = 0, rightMatchCount = rightRowIndexList.size(); j < rightMatchCount; j++) {
+                for (int i = 0; i < leftColumnLength; i++) {
                     newColumnList.get(i).add(_columnList.get(i).get(leftRowIndex));
                 }
 
-                newColumnList.get(newColumnIndex).add(right.getRow(rightRowIndex, newColumnType));
+                newColumnList.get(newColumnIndex).add(right.getRow(rightRowIndexList.get(j), newColumnType));
             }
         } else {
-            for (int i = 0, leftColumnLength = columnCount(); i < leftColumnLength; i++) {
+            for (int i = 0; i < leftColumnLength; i++) {
                 newColumnList.get(i).add(_columnList.get(i).get(leftRowIndex));
             }
 
@@ -12469,20 +13400,21 @@ public final class RowDataset implements Dataset, Cloneable {
 
             initNewColumnList(newColumnNameList, newColumnList, newColumnName);
 
-            final List<Object> leftJoinColumn = this.getColumn(leftJoinColumnIndex);
+            final List<Object> leftJoinColumn = _columnList.get(leftJoinColumnIndex);
             final List<Object> rightJoinColumn = right.getColumn(rightJoinColumnIndex);
-            final Map<Object, List<Integer>> joinColumnRightRowIndexMap = new LinkedHashMap<>(); // insertion order: unmatched right rows are appended by iterating this map
+            final int rightDatasetSize = right.size();
+            final Map<Object, IntList> joinColumnRightRowIndexMap = N.newLinkedHashMap(N.min(64, rightDatasetSize)); // insertion order: unmatched right rows are appended by iterating this map
             Object hashKey = null;
 
-            for (int rightRowIndex = 0, rightDatasetSize = right.size(); rightRowIndex < rightDatasetSize; rightRowIndex++) {
+            for (int rightRowIndex = 0; rightRowIndex < rightDatasetSize; rightRowIndex++) {
                 hashKey = hashKey(rightJoinColumn.get(rightRowIndex));
                 putRowIndex(joinColumnRightRowIndexMap, hashKey, rightRowIndex);
             }
 
             final int newColumnIndex = newColumnList.size() - 1;
             // Matched right keys are marked, not left keys stored (see fullJoin(Dataset, Map)).
-            final BitSet matchedRightKeys = new BitSet(right.size());
-            List<Integer> rightRowIndexList = null;
+            final BitSet matchedRightKeys = new BitSet(rightDatasetSize);
+            IntList rightRowIndexList = null;
 
             for (int leftRowIndex = 0, size = size(); leftRowIndex < size; leftRowIndex++) {
                 hashKey = hashKey(leftJoinColumn.get(leftRowIndex));
@@ -12495,7 +13427,7 @@ public final class RowDataset implements Dataset, Cloneable {
                 }
             }
 
-            for (final List<Integer> rightRowIndexes : joinColumnRightRowIndexMap.values()) {
+            for (final IntList rightRowIndexes : joinColumnRightRowIndexMap.values()) {
                 if (!matchedRightKeys.get(rightRowIndexes.get(0))) {
                     fullJoin(newColumnList, right, newColumnType, collectionSupplier, newColumnIndex, rightRowIndexes);
                 }
@@ -12512,41 +13444,45 @@ public final class RowDataset implements Dataset, Cloneable {
             final List<List<Object>> newColumnList = new ArrayList<>(columnCount() + 1);
             initNewColumnList(newColumnNameList, newColumnList, newColumnName);
 
-            final Map<Wrapper<Object[]>, List<Integer>> joinColumnRightRowIndexMap = new LinkedHashMap<>();
-            List<Integer> rightRowIndexList = null;
+            final int rightDatasetSize = right.size();
+            final int joinKeyLen = rightJoinColumnIndexes.length;
+            final List<Object>[] rightJoinColumns = resolveColumns(right, rightJoinColumnIndexes);
+            final List<Object>[] leftJoinColumns = new List[joinKeyLen];
+
+            for (int i = 0; i < joinKeyLen; i++) {
+                leftJoinColumns[i] = _columnList.get(leftJoinColumnIndexes[i]);
+            }
+
+            final Map<Wrapper<Object[]>, IntList> joinColumnRightRowIndexMap = N.newLinkedHashMap(N.min(64, rightDatasetSize));
+            IntList rightRowIndexList = null;
             Object[] row = null;
             Wrapper<Object[]> rowWrapper = null;
 
-            for (int rightRowIndex = 0, rightDatasetSize = right.size(); rightRowIndex < rightDatasetSize; rightRowIndex++) {
+            for (int rightRowIndex = 0; rightRowIndex < rightDatasetSize; rightRowIndex++) {
                 if (row == null) {
-                    row = new Object[rightJoinColumnIndexes.length];
+                    row = new Object[joinKeyLen];
                     rowWrapper = Wrapper.of(row);
                 }
 
-                for (int i = 0, len = rightJoinColumnIndexes.length; i < len; i++) {
-                    row[i] = right.get(rightRowIndex, rightJoinColumnIndexes[i]);
+                for (int i = 0; i < joinKeyLen; i++) {
+                    row[i] = rightJoinColumns[i].get(rightRowIndex);
                 }
 
                 row = putRowIndex(joinColumnRightRowIndexMap, rowWrapper, row, rightRowIndex);
             }
 
-            if (row != null) {
-                Objectory.recycle(row);
-                row = null;
-            }
-
             final int newColumnIndex = newColumnList.size() - 1;
             // Matched right keys are marked, not left keys stored (see fullJoin(Dataset, Map)).
-            final BitSet matchedRightKeys = new BitSet(right.size());
+            final BitSet matchedRightKeys = new BitSet(rightDatasetSize);
 
             for (int leftRowIndex = 0, size = size(); leftRowIndex < size; leftRowIndex++) {
                 if (row == null) {
-                    row = new Object[leftJoinColumnIndexes.length];
+                    row = new Object[joinKeyLen];
                     rowWrapper = Wrapper.of(row);
                 }
 
-                for (int i = 0, len = leftJoinColumnIndexes.length; i < len; i++) {
-                    row[i] = this.getValue(leftRowIndex, leftJoinColumnIndexes[i]);
+                for (int i = 0; i < joinKeyLen; i++) {
+                    row[i] = leftJoinColumns[i].get(leftRowIndex);
                 }
 
                 rightRowIndexList = joinColumnRightRowIndexMap.get(rowWrapper);
@@ -12558,12 +13494,7 @@ public final class RowDataset implements Dataset, Cloneable {
                 }
             }
 
-            if (row != null) {
-                Objectory.recycle(row);
-                row = null;
-            }
-
-            for (final List<Integer> rightRowIndexes : joinColumnRightRowIndexMap.values()) {
+            for (final IntList rightRowIndexes : joinColumnRightRowIndexMap.values()) {
                 if (!matchedRightKeys.get(rightRowIndexes.get(0))) {
                     fullJoin(newColumnList, right, newColumnType, collectionSupplier, newColumnIndex, rightRowIndexes);
                 }
@@ -12575,15 +13506,18 @@ public final class RowDataset implements Dataset, Cloneable {
 
     @SuppressWarnings("rawtypes")
     private void fullJoin(final List<List<Object>> newColumnList, final Dataset right, final Class<?> newColumnType,
-            final IntFunction<? extends Collection> collectionSupplier, final int newColumnIndex, final List<Integer> rightRowIndexList) {
-        for (int i = 0, leftColumnLength = columnCount(); i < leftColumnLength; i++) {
+            final IntFunction<? extends Collection> collectionSupplier, final int newColumnIndex, final IntList rightRowIndexList) {
+        final int leftColumnLength = columnCount();
+
+        for (int i = 0; i < leftColumnLength; i++) {
             newColumnList.get(i).add(null);
         }
 
-        final Collection<Object> coll = checkSupplierResult(collectionSupplier.apply(rightRowIndexList.size()), "collectionSupplier");
+        final int rightRowSize = rightRowIndexList.size();
+        final Collection<Object> coll = checkSupplierResult(collectionSupplier.apply(rightRowSize), "collectionSupplier");
 
-        for (final int rightRowIndex : rightRowIndexList) {
-            coll.add(right.getRow(rightRowIndex, newColumnType));
+        for (int j = 0; j < rightRowSize; j++) {
+            coll.add(right.getRow(rightRowIndexList.get(j), newColumnType));
         }
 
         newColumnList.get(newColumnIndex).add(coll);
@@ -12591,22 +13525,24 @@ public final class RowDataset implements Dataset, Cloneable {
 
     @SuppressWarnings("rawtypes")
     private void fullJoin(final List<List<Object>> newColumnList, final Dataset right, final Class<?> newColumnType,
-            final IntFunction<? extends Collection> collectionSupplier, final int newColumnIndex, final int leftRowIndex,
-            final List<Integer> rightRowIndexList) {
-        if (N.notEmpty(rightRowIndexList)) {
-            for (int i = 0, leftColumnLength = columnCount(); i < leftColumnLength; i++) {
+            final IntFunction<? extends Collection> collectionSupplier, final int newColumnIndex, final int leftRowIndex, final IntList rightRowIndexList) {
+        final int leftColumnLength = columnCount();
+
+        if (rightRowIndexList != null && !rightRowIndexList.isEmpty()) {
+            for (int i = 0; i < leftColumnLength; i++) {
                 newColumnList.get(i).add(_columnList.get(i).get(leftRowIndex));
             }
 
-            final Collection<Object> coll = checkSupplierResult(collectionSupplier.apply(rightRowIndexList.size()), "collectionSupplier");
+            final int rightRowSize = rightRowIndexList.size();
+            final Collection<Object> coll = checkSupplierResult(collectionSupplier.apply(rightRowSize), "collectionSupplier");
 
-            for (final int rightRowIndex : rightRowIndexList) {
-                coll.add(right.getRow(rightRowIndex, newColumnType));
+            for (int j = 0; j < rightRowSize; j++) {
+                coll.add(right.getRow(rightRowIndexList.get(j), newColumnType));
             }
 
             newColumnList.get(newColumnIndex).add(coll);
         } else {
-            for (int i = 0, leftColumnLength = columnCount(); i < leftColumnLength; i++) {
+            for (int i = 0; i < leftColumnLength; i++) {
                 newColumnList.get(i).add(_columnList.get(i).get(leftRowIndex));
             }
 
@@ -12671,7 +13607,8 @@ public final class RowDataset implements Dataset, Cloneable {
      */
     @Override
     public Dataset unionBy(final Dataset other, final Collection<String> keyColumnNames, final boolean requiresSameColumns) throws IllegalArgumentException {
-        checkColumnNames(other, keyColumnNames, requiresSameColumns);
+        // Bug fix: resolve the key selection once. A second traversal may yield another order, pairing different key columns.
+        final int[] keyColumnIndexes = checkColumnNames(other, keyColumnNames, requiresSameColumns);
 
         final Set<String> newColumnNameSet = new LinkedHashSet<>(_columnNameList);
         newColumnNameSet.addAll(other.columnNames());
@@ -12695,15 +13632,14 @@ public final class RowDataset implements Dataset, Cloneable {
 
         final int thisColumnCount = columnCount();
         final int otherColumnCount = other.columnCount();
-        final int keyColumnCount = keyColumnNames.size();
+        final int keyColumnCount = keyColumnIndexes.length;
 
         if (keyColumnCount == 1) {
-            final String keyColumnName = N.firstOrNullIfEmpty(keyColumnNames);
+            final String keyColumnName = _columnNameList.get(keyColumnIndexes[0]);
             final Set<Object> addedRowKeys = new HashSet<>();
 
             if (size() > 0) {
-                final int keyColumnIndex = getColumnIndex(keyColumnName);
-                final List<Object> keyColumn = _columnList.get(keyColumnIndex);
+                final List<Object> keyColumn = _columnList.get(keyColumnIndexes[0]);
 
                 for (int rowIndex = 0, rowCount = size(); rowIndex < rowCount; rowIndex++) {
                     if (addedRowKeys.add(hashKey(keyColumn.get(rowIndex)))) {
@@ -12714,10 +13650,10 @@ public final class RowDataset implements Dataset, Cloneable {
                 }
 
                 if (newColumnCount > thisColumnCount && newColumnList.get(0).size() > 0) {
-                    final List<Object> column = N.repeat(null, newColumnList.get(0).size());
+                    final int padCount = newColumnList.get(0).size();
 
                     for (int i = thisColumnCount; i < newColumnCount; i++) {
-                        newColumnList.get(i).addAll(column);
+                        appendNulls(newColumnList.get(i), padCount);
                     }
                 }
             }
@@ -12746,11 +13682,9 @@ public final class RowDataset implements Dataset, Cloneable {
                 }
 
                 if (newColumnCount > otherColumnCount && cnt > 0) {
-                    final List<Object> column = N.repeat(null, cnt);
-
                     for (int i = 0; i < thisColumnCount; i++) {
                         if (!other.containsColumn(_columnNameList.get(i))) {
-                            newColumnList.get(i).addAll(column);
+                            appendNulls(newColumnList.get(i), cnt);
                         }
                     }
                 }
@@ -12761,7 +13695,6 @@ public final class RowDataset implements Dataset, Cloneable {
             Wrapper<Object[]> keyRowWrapper = null;
 
             if (size() > 0) {
-                final int[] keyColumnIndexes = getColumnIndexes(keyColumnNames);
                 final List<Object>[] keyColumns = new List[keyColumnCount];
 
                 for (int i = 0; i < keyColumnCount; i++) {
@@ -12788,16 +13721,11 @@ public final class RowDataset implements Dataset, Cloneable {
                     }
                 }
 
-                if (keyRow != null) {
-                    Objectory.recycle(keyRow);
-                    keyRow = null;
-                }
-
                 if (newColumnCount > thisColumnCount && newColumnList.get(0).size() > 0) {
-                    final List<Object> column = N.repeat(null, newColumnList.get(0).size());
+                    final int padCount = newColumnList.get(0).size();
 
                     for (int i = thisColumnCount; i < newColumnCount; i++) {
-                        newColumnList.get(i).addAll(column);
+                        appendNulls(newColumnList.get(i), padCount);
                     }
                 }
             }
@@ -12810,7 +13738,7 @@ public final class RowDataset implements Dataset, Cloneable {
                     columnsInOther[i] = other.getColumn(i);
                 }
 
-                final int[] keyColumnIndexesInOther = other.getColumnIndexes(keyColumnNames);
+                final int[] keyColumnIndexesInOther = keyColumnIndexesIn(other, keyColumnIndexes);
                 final List<Object>[] keyColumnsInOther = new List[keyColumnCount];
 
                 for (int i = 0; i < keyColumnCount; i++) {
@@ -12840,17 +13768,10 @@ public final class RowDataset implements Dataset, Cloneable {
                     }
                 }
 
-                if (keyRow != null) {
-                    Objectory.recycle(keyRow);
-                    keyRow = null;
-                }
-
                 if (newColumnCount > otherColumnCount && cnt > 0) {
-                    final List<Object> column = N.repeat(null, cnt);
-
                     for (int i = 0; i < thisColumnCount; i++) {
                         if (!other.containsColumn(_columnNameList.get(i))) {
-                            newColumnList.get(i).addAll(column);
+                            appendNulls(newColumnList.get(i), cnt);
                         }
                     }
                 }
@@ -12858,6 +13779,20 @@ public final class RowDataset implements Dataset, Cloneable {
         }
 
         return result;
+    }
+
+    private static void appendNulls(final List<Object> column, final int count) {
+        if (count <= 0) {
+            return;
+        }
+
+        if (column instanceof ArrayList<Object> list) {
+            list.ensureCapacity(list.size() + count);
+        }
+
+        for (int i = 0; i < count; i++) {
+            column.add(null);
+        }
     }
 
     /**
@@ -12875,20 +13810,46 @@ public final class RowDataset implements Dataset, Cloneable {
      */
     @Override
     public Dataset unionAll(final Dataset other, final boolean requiresSameColumns) throws IllegalArgumentException {
-        // Reject a null `other` before paying for a full copy of this Dataset (merge would reject it only afterwards).
+        // Validate schema and slice validity on both datasets before copying any columns.
         N.checkArgNotNull(other, cs.other);
+        checkIfColumnNamesAreSame(other, requiresSameColumns);
 
-        // Like every other binary operation this result carries no properties, so start the copy without
-        // them (copyProperties = false) rather than copying this dataset's only to discard them below. The
-        // final reset is still required: merge() folds `other`'s properties into the result.
-        final RowDataset result = copy(0, size(), _columnNameList, checkColumnNames(_columnNameList), false);
-        // A binary operation's result is not a copy of the receiver, so it carries neither the receiver's
-        // properties (reset below, as every other set operation does) nor its missing-property policy - which
-        // the private copy(..) does carry, and which is the only way unionAll differed from union here.
-        result.missingPropertyPolicy = MissingPropertyPolicy.IGNORE;
-        result.merge(other, requiresSameColumns);
-        result._properties = EMPTY_PROPERTIES;
-        return result;
+        final int thisSize = size();
+        final int otherSize = other.size();
+        final int thisColumnCount = columnCount();
+        final List<String> otherColumnNames = other.columnNames();
+        final Set<String> newColumnNameSet = new LinkedHashSet<>(_columnNameList);
+        newColumnNameSet.addAll(otherColumnNames);
+
+        final List<String> newColumnNameList = new ArrayList<>(newColumnNameSet);
+        final int newColumnCount = newColumnNameList.size();
+        final List<List<Object>> newColumnList = new ArrayList<>(newColumnCount);
+        final long combinedSize = (long) thisSize + otherSize;
+        final int initialCapacity = combinedSize > N.MAX_ARRAY_SIZE ? thisSize : (int) combinedSize;
+
+        for (int i = 0; i < thisColumnCount; i++) {
+            final String colName = _columnNameList.get(i);
+            final List<Object> col = new ArrayList<>(initialCapacity);
+            col.addAll(_columnList.get(i));
+
+            if (other.containsColumn(colName)) {
+                col.addAll(other.getColumn(colName));
+            } else {
+                appendNulls(col, otherSize);
+            }
+
+            newColumnList.add(col);
+        }
+
+        for (int i = thisColumnCount; i < newColumnCount; i++) {
+            final String colName = newColumnNameList.get(i);
+            final List<Object> col = new ArrayList<>(initialCapacity);
+            appendNulls(col, thisSize);
+            col.addAll(other.getColumn(colName));
+            newColumnList.add(col);
+        }
+
+        return new RowDataset(newColumnNameList, newColumnList, null, true);
     }
 
     /**
@@ -13007,62 +13968,179 @@ public final class RowDataset implements Dataset, Cloneable {
         INTERSECT, EXCEPT, INTERSECT_ALL, EXCEPT_ALL, SEMI_JOIN, ANTI_JOIN
     }
 
-    private static Object rowSetKey(final Dataset data, final int row, final int[] indexes) {
-        if (indexes.length == 1) {
-            return hashKey(data.get(row, indexes[0]));
-        }
-        final Object[] values = new Object[indexes.length];
-        for (int i = 0; i < indexes.length; i++) {
-            values[i] = data.get(row, indexes[i]);
-        }
-        return Wrapper.of(values);
-    }
-
     private Dataset removeAll(final Dataset other, final Collection<String> keyColumnNames, final boolean requiresSameColumns,
             final RowSetOperation operation) {
-        checkColumnNames(other, keyColumnNames, requiresSameColumns);
-        final int[] leftIndexes = getColumnIndexes(keyColumnNames);
-        final int[] rightIndexes = other.getColumnIndexes(keyColumnNames);
+        final int[] leftIndexes = checkColumnNames(other, keyColumnNames, requiresSameColumns);
+        // Bug fix: pair each right key column with the left one by name instead of traversing the selection again.
+        final int[] rightIndexes = keyColumnIndexesIn(other, leftIndexes);
+        final int leftSize = size();
+        final int otherSize = other.size();
+        final int colCount = columnCount();
+
         // Validate both schemas first, but do not hash right-hand rows when no left row can survive.
-        if (size() == 0) {
-            final List<List<Object>> columns = new ArrayList<>(columnCount());
-            for (int i = 0; i < columnCount(); i++) {
+        if (leftSize == 0) {
+            final List<List<Object>> columns = new ArrayList<>(colCount);
+            for (int i = 0; i < colCount; i++) {
                 columns.add(new ArrayList<>());
             }
             return new RowDataset(new ArrayList<>(_columnNameList), columns, null, true);
         }
+
         final boolean distinct = operation == RowSetOperation.INTERSECT || operation == RowSetOperation.EXCEPT;
         final boolean consume = operation == RowSetOperation.INTERSECT_ALL || operation == RowSetOperation.EXCEPT_ALL;
         final boolean retainMatches = operation == RowSetOperation.INTERSECT || operation == RowSetOperation.INTERSECT_ALL
                 || operation == RowSetOperation.SEMI_JOIN;
-        final Map<Object, Integer> remaining = new HashMap<>();
-        for (int row = 0, count = other.size(); row < count; row++) {
-            final Object key = rowSetKey(other, row, rightIndexes);
-            if (consume) {
-                remaining.merge(key, 1, Integer::sum);
+
+        if (otherSize == 0) {
+            final List<List<Object>> columns = new ArrayList<>(colCount);
+
+            if (retainMatches) {
+                for (int i = 0; i < colCount; i++) {
+                    columns.add(new ArrayList<>());
+                }
+                return new RowDataset(new ArrayList<>(_columnNameList), columns, null, true);
+            } else if (!distinct) {
+                for (int i = 0; i < colCount; i++) {
+                    columns.add(new ArrayList<>(_columnList.get(i)));
+                }
+                return new RowDataset(new ArrayList<>(_columnNameList), columns, null, true);
+            }
+        }
+
+        final int keyCount = leftIndexes.length;
+        final List<Object>[] leftKeyColumns = new List[keyCount];
+        for (int i = 0; i < keyCount; i++) {
+            leftKeyColumns[i] = _columnList.get(leftIndexes[i]);
+        }
+
+        final Set<Object> remainingSet = !consume && otherSize > 0 ? N.newHashSet(N.min(64, otherSize)) : null;
+        final Map<Object, MutableInt> remainingCounts = consume && otherSize > 0 ? N.newHashMap(N.min(64, otherSize)) : null;
+
+        if (otherSize > 0) {
+            final List<Object>[] rightKeyColumns = resolveColumns(other, rightIndexes);
+
+            if (keyCount == 1) {
+                final List<Object> rightKeyCol = rightKeyColumns[0];
+
+                for (int row = 0; row < otherSize; row++) {
+                    final Object key = hashKey(rightKeyCol.get(row));
+
+                    if (consume) {
+                        final MutableInt count = remainingCounts.get(key);
+
+                        if (count == null) {
+                            remainingCounts.put(key, MutableInt.of(1));
+                        } else {
+                            count.increment();
+                        }
+                    } else {
+                        remainingSet.add(key);
+                    }
+                }
             } else {
-                remaining.put(key, 1);
-            }
-        }
-        final List<List<Object>> columns = new ArrayList<>(columnCount());
-        for (int i = 0; i < columnCount(); i++) {
-            columns.add(new ArrayList<>());
-        }
-        final Set<Object> emitted = distinct ? new HashSet<>() : null;
-        for (int row = 0, count = size(); row < count; row++) {
-            final Object key = rowSetKey(this, row, leftIndexes);
-            final int matches = remaining.getOrDefault(key, 0);
-            // Consume occurrences even for EXCEPT ALL rows that are discarded. A membership set
-            // cannot distinguish bag subtraction/intersection from anti/semi joins.
-            if (consume && matches > 0) {
-                remaining.put(key, matches - 1);
-            }
-            if ((matches > 0) == retainMatches && (!distinct || emitted.add(key))) {
-                for (int i = 0; i < columns.size(); i++) {
-                    columns.get(i).add(_columnList.get(i).get(row));
+                Object[] keyRow = null;
+                Wrapper<Object[]> keyWrapper = null;
+
+                for (int row = 0; row < otherSize; row++) {
+                    if (keyRow == null) {
+                        keyRow = new Object[keyCount];
+                        keyWrapper = Wrapper.of(keyRow);
+                    }
+
+                    for (int i = 0; i < keyCount; i++) {
+                        keyRow[i] = rightKeyColumns[i].get(row);
+                    }
+
+                    if (consume) {
+                        final MutableInt count = remainingCounts.get(keyWrapper);
+
+                        if (count == null) {
+                            remainingCounts.put(keyWrapper, MutableInt.of(1));
+                            keyRow = null;
+                        } else {
+                            count.increment();
+                        }
+                    } else if (remainingSet.add(keyWrapper)) {
+                        keyRow = null;
+                    }
                 }
             }
         }
+
+        final List<List<Object>> columns = new ArrayList<>(colCount);
+        for (int i = 0; i < colCount; i++) {
+            columns.add(new ArrayList<>());
+        }
+        final Set<Object> emitted = distinct ? N.newHashSet(N.min(64, leftSize)) : null;
+
+        if (keyCount == 1) {
+            final List<Object> leftKeyCol = leftKeyColumns[0];
+
+            for (int row = 0; row < leftSize; row++) {
+                final Object key = hashKey(leftKeyCol.get(row));
+                final boolean matched;
+
+                if (consume) {
+                    final MutableInt count = remainingCounts == null ? null : remainingCounts.get(key);
+                    if (count != null && count.value() > 0) {
+                        count.decrement();
+                        matched = true;
+                    } else {
+                        matched = false;
+                    }
+                } else {
+                    matched = remainingSet != null && remainingSet.contains(key);
+                }
+
+                if (matched == retainMatches && (!distinct || emitted.add(key))) {
+                    for (int i = 0; i < colCount; i++) {
+                        columns.get(i).add(_columnList.get(i).get(row));
+                    }
+                }
+            }
+        } else {
+            Object[] keyRow = null;
+            Wrapper<Object[]> keyWrapper = null;
+
+            for (int row = 0; row < leftSize; row++) {
+                if (keyRow == null) {
+                    keyRow = new Object[keyCount];
+                    keyWrapper = Wrapper.of(keyRow);
+                }
+
+                for (int i = 0; i < keyCount; i++) {
+                    keyRow[i] = leftKeyColumns[i].get(row);
+                }
+
+                final boolean matched;
+
+                if (consume) {
+                    final MutableInt count = remainingCounts == null ? null : remainingCounts.get(keyWrapper);
+                    if (count != null && count.value() > 0) {
+                        count.decrement();
+                        matched = true;
+                    } else {
+                        matched = false;
+                    }
+                } else {
+                    matched = remainingSet != null && remainingSet.contains(keyWrapper);
+                }
+
+                if (matched == retainMatches) {
+                    if (!distinct) {
+                        for (int i = 0; i < colCount; i++) {
+                            columns.get(i).add(_columnList.get(i).get(row));
+                        }
+                    } else if (emitted.add(keyWrapper)) {
+                        for (int i = 0; i < colCount; i++) {
+                            columns.get(i).add(_columnList.get(i).get(row));
+                        }
+                        keyRow = null;
+                    }
+                }
+            }
+        }
+
         return new RowDataset(new ArrayList<>(_columnNameList), columns, null, true);
     }
 
@@ -13101,7 +14179,7 @@ public final class RowDataset implements Dataset, Cloneable {
      *         while either dataset has columns, a selected column is repeated or absent from either dataset,
      *         or {@code requiresSameColumns} is true and the datasets have different column names
      */
-    private void checkColumnNames(final Dataset other, final Collection<String> keyColumnNames, final boolean requiresSameColumns)
+    private int[] checkColumnNames(final Dataset other, final Collection<String> keyColumnNames, final boolean requiresSameColumns)
             throws IllegalArgumentException {
         N.checkArgNotNull(other, cs.other);
         N.checkArgNotNull(keyColumnNames, cs.keyColumnNames);
@@ -13113,9 +14191,12 @@ public final class RowDataset implements Dataset, Cloneable {
                 keyColumnNames);
 
         // Same rule as every other column selection: a key column named twice is rejected, not silently ignored.
-        checkNoDuplicateSelection(keyColumnNames, getColumnIndexes(keyColumnNames));
+        final int[] leftIndexes = getColumnIndexes(keyColumnNames);
+        checkNoDuplicateSelection(keyColumnNames, leftIndexes);
 
         checkIfColumnNamesAreSame(other, requiresSameColumns);
+
+        return leftIndexes;
     }
 
     /**
@@ -13126,6 +14207,8 @@ public final class RowDataset implements Dataset, Cloneable {
     @Override
     public Dataset cartesianProduct(final Dataset other) throws IllegalArgumentException, ArithmeticException {
         N.checkArgNotNull(other, cs.other);
+        // Up front: an invalidated slice must fail even when no cell is read below (e.g. other is empty, so the early return is taken).
+        checkSliceValidity();
 
         final Collection<String> tmp = N.intersection(_columnNameList, other.columnNames());
         if (N.notEmpty(tmp)) {
@@ -13150,7 +14233,7 @@ public final class RowDataset implements Dataset, Cloneable {
         newColumnNameList.addAll(_columnNameList);
         newColumnNameList.addAll(other.columnNames());
 
-        final List<List<Object>> newColumnList = new ArrayList<>();
+        final List<List<Object>> newColumnList = new ArrayList<>(newColumnCount);
 
         for (int i = 0; i < newColumnCount; i++) {
             newColumnList.add(new ArrayList<>(newRowCount));
@@ -13160,29 +14243,29 @@ public final class RowDataset implements Dataset, Cloneable {
             return new RowDataset(newColumnNameList, newColumnList, null, true);
         }
 
-        // Resolve the right-hand columns once: other.getColumn(i) allocates a fresh ImmutableList wrapper per
-        // call, and the loop below used to call it once per (left row x right column).
-        final List<Object>[] otherColumns = new List[bColumnCount];
+        // Fill column by column: left columns repeat each value bSize times, and each right column is snapshotted
+        // once into an Object[] so no per-row temporary arrays are allocated.
+        for (int columnIndex = 0; columnIndex < aColumnCount; columnIndex++) {
+            final List<Object> srcColumn = _columnList.get(columnIndex);
+            final List<Object> newColumn = newColumnList.get(columnIndex);
 
-        for (int columnIndex = 0; columnIndex < bColumnCount; columnIndex++) {
-            otherColumns[columnIndex] = other.getColumn(columnIndex);
-        }
-
-        for (int rowIndex = 0; rowIndex < aSize; rowIndex++) {
-            for (int columnIndex = 0; columnIndex < aColumnCount; columnIndex++) {
-                // Append the left value bSize times directly. Filling a scratch array and calling
-                // addAll(Arrays.asList(array)) made ArrayList.addAll clone that array on every
-                // (left row x left column), doubling the copying for the left-hand side.
-                final Object value = this.getValue(rowIndex, columnIndex);
-                final List<Object> newColumn = newColumnList.get(columnIndex);
+            for (int rowIndex = 0; rowIndex < aSize; rowIndex++) {
+                final Object value = srcColumn.get(rowIndex);
 
                 for (int i = 0; i < bSize; i++) {
                     newColumn.add(value);
                 }
             }
+        }
 
-            for (int columnIndex = 0; columnIndex < bColumnCount; columnIndex++) {
-                newColumnList.get(columnIndex + aColumnCount).addAll(otherColumns[columnIndex]);
+        for (int columnIndex = 0; columnIndex < bColumnCount; columnIndex++) {
+            final Object[] otherCol = other.getColumn(columnIndex).toArray();
+            final List<Object> newColumn = newColumnList.get(columnIndex + aColumnCount);
+
+            for (int rowIndex = 0; rowIndex < aSize; rowIndex++) {
+                for (int i = 0; i < bSize; i++) {
+                    newColumn.add(otherCol[i]);
+                }
             }
         }
 
@@ -13206,14 +14289,10 @@ public final class RowDataset implements Dataset, Cloneable {
     public Stream<Dataset> split(final int chunkSize, final Collection<String> columnNames) throws IllegalArgumentException {
         N.checkArgPositive(chunkSize, cs.chunkSize);
         final int[] columnIndexes = checkColumnNames(columnNames);
+        // Owner decision 2026-11-28 (do not change): columnNames is used as given by the lazy stream, not copied (inputs are not
+        // defensively snapshotted; see the Dataset class Javadoc). Only this dataset's own _columnIndexes array is cloned.
+        final int[] selectedColumnIndexes = columnIndexes == _columnIndexes ? columnIndexes.clone() : columnIndexes;
 
-        // Snapshot columnNames now: the returned Stream is lazy and copy(...) below only re-reads its
-        // columnNames argument when each chunk is actually consumed. Capturing the caller-owned collection
-        // as-is would let it be mutated between this call and stream consumption, pairing it with the
-        // columnIndexes already computed here and producing mismatched/incorrect chunks.
-        final List<String> columnNamesSnapshot = new ArrayList<>(columnNames);
-
-        final int expectedModCount = modCount;
         final int totalSize = size();
 
         return Stream.of(new ObjIteratorEx<>() {
@@ -13221,13 +14300,13 @@ public final class RowDataset implements Dataset, Cloneable {
 
             @Override
             public boolean hasNext() {
-                checkModification(expectedModCount);
+                checkSliceValidity();
                 return cursor < totalSize;
             }
 
             /**
              * {@inheritDoc}
-             * @throws ConcurrentModificationException if the dataset or an ancestor slice has been structurally modified
+             * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent
              * @throws NoSuchElementException if this iterator has no remaining element
              */
             @Override
@@ -13236,14 +14315,14 @@ public final class RowDataset implements Dataset, Cloneable {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
                 final int end = cursor + Math.min(chunkSize, totalSize - cursor);
-                final Dataset result = RowDataset.this.copy(cursor, end, columnNamesSnapshot, columnIndexes, true);
+                final Dataset result = RowDataset.this.copy(cursor, end, columnNames, selectedColumnIndexes, true);
                 cursor = end;
                 return result;
             }
 
             @Override
             public long count() {
-                checkModification(expectedModCount);
+                checkSliceValidity();
                 final long remaining = (totalSize - cursor + (long) chunkSize - 1) / chunkSize;
                 cursor = totalSize;
                 return remaining;
@@ -13254,7 +14333,7 @@ public final class RowDataset implements Dataset, Cloneable {
                 if (n <= 0) {
                     return;
                 }
-                checkModification(expectedModCount);
+                checkSliceValidity();
                 final long remaining = (totalSize - cursor + (long) chunkSize - 1) / chunkSize;
                 // Only multiply when the resulting row offset is bounded by the remaining rows.
                 cursor = n >= remaining ? totalSize : cursor + (int) (n * chunkSize);
@@ -13280,8 +14359,8 @@ public final class RowDataset implements Dataset, Cloneable {
         N.checkArgPositive(chunkSize, cs.chunkSize);
         final int[] columnIndexes = checkColumnNames(columnNames);
 
-        final List<Dataset> res = new ArrayList<>();
         final int totalSize = size();
+        final List<Dataset> res = new ArrayList<>((int) ((totalSize + (long) chunkSize - 1) / chunkSize));
 
         // Bound the increment before adding it so the final chunk cannot overflow an int.
         for (int start = 0; start < totalSize;) {
@@ -13321,39 +14400,45 @@ public final class RowDataset implements Dataset, Cloneable {
             throws IndexOutOfBoundsException, IllegalArgumentException {
         N.checkFromToIndex(fromRowIndex, toRowIndex, size());
 
-        Dataset ds = null;
-
         if (N.isEmpty(columnNames)) {
             N.checkArgument(fromRowIndex == toRowIndex, "Cannot project rows onto an empty column selection");
+            return slice(fromRowIndex, toRowIndex, N.emptyList(), N.EMPTY_INT_ARRAY);
+        }
+
+        return slice(fromRowIndex, toRowIndex, columnNames, checkColumnNames(columnNames));
+    }
+
+    private Dataset slice(final int fromRowIndex, final int toRowIndex, final Collection<String> columnNames, final int[] columnIndexes) {
+        final RowDataset view;
+
+        if (columnIndexes.length == 0) {
             // Keep the dataset properties, matching the non-empty selection path below.
-            ds = new RowDataset(new ArrayList<>(), new ArrayList<>(), _properties, true);
+            view = new RowDataset(new ArrayList<>(), new ArrayList<>(), _properties, true);
         } else {
-            final int[] columnIndexes = checkColumnNames(columnNames);
-            final List<String> newColumnNames = new ArrayList<>(columnNames);
-            final List<List<Object>> newColumnList = new ArrayList<>(newColumnNames.size());
+            final List<String> newColumnNames = selectedColumnNames(columnNames, columnIndexes, columnIndexes.length);
+            final List<List<Object>> newColumnList = new ArrayList<>(columnIndexes.length);
 
             // A logical row version invalidates both full and partial slices on reordering, while
             // allocation-only changes (trimToSize) remain invisible. A nested slice delegates through
             // its source column, retaining all ancestor checks without depending on ArrayList.subList.
             for (final int columnIndex : columnIndexes) {
                 final List<Object> column = _columnList.get(columnIndex);
-                newColumnList.add(column instanceof SliceColumn view ? view.slice(fromRowIndex, toRowIndex - fromRowIndex)
-                        : new SliceColumn(column, fromRowIndex, toRowIndex - fromRowIndex));
+                newColumnList.add(column instanceof SliceColumn colView ? colView.slice(fromRowIndex, toRowIndex - fromRowIndex)
+                        : createSliceColumn(column, fromRowIndex, toRowIndex - fromRowIndex));
             }
 
-            ds = new RowDataset(newColumnNames, newColumnList, _properties, true);
+            view = new RowDataset(newColumnNames, newColumnList, _properties, true);
         }
 
-        final RowDataset view = (RowDataset) ds;
         // Empty slices have no column through which to validate; retain the same logical parent check.
         // Flatten nested views so access does not build an increasingly expensive chain of list wrappers.
         view.sliceParent = sliceParent == null ? this : sliceParent;
         view.sliceParentVersion = view.sliceParent.rowVersion;
         view.sliceParentSize = view.sliceParent.size();
         view.missingPropertyPolicy = missingPropertyPolicy;
-        ds.freeze();
+        view.freeze();
 
-        return ds;
+        return view;
     }
 
     /**
@@ -13371,9 +14456,9 @@ public final class RowDataset implements Dataset, Cloneable {
      */
     @Override
     public Paginated<Dataset> paginate(final Collection<String> columnNames, final int pageSize) throws IllegalArgumentException {
-        checkColumnNames(columnNames);
+        final int[] columnIndexes = checkColumnNames(columnNames);
 
-        return new PaginatedDataset(columnNames, pageSize);
+        return new PaginatedDataset(columnNames, columnIndexes == _columnIndexes ? columnIndexes.clone() : columnIndexes, pageSize);
     }
 
     /**
@@ -13397,11 +14482,9 @@ public final class RowDataset implements Dataset, Cloneable {
 
         final int columnIndex = checkColumnName(columnName);
 
-        // Wrap in a fail-fast iterator rather than handing back Stream.of(list, from, to): this overload was
-        // the one lazy source in the class that ignored modCount, so a structural change between creating and
-        // consuming the stream silently produced shifted or short results instead of a ConcurrentModificationException.
+        // Wrapped in an iterator rather than handing back Stream.of(list, from, to) so that a slice invalidated by its
+        // parent is still detected while the stream is consumed.
         return (Stream<T>) Stream.of(new ObjIteratorEx<>() {
-            private final int expectedModCount = modCount;
 
             private int cursor = fromRowIndex;
 
@@ -13414,7 +14497,7 @@ public final class RowDataset implements Dataset, Cloneable {
 
             /**
              * {@inheritDoc}
-             * @throws ConcurrentModificationException if the dataset or an ancestor slice has been structurally modified
+             * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent
              * @throws NoSuchElementException if this iterator has no remaining element
              */
             @Override
@@ -13454,12 +14537,12 @@ public final class RowDataset implements Dataset, Cloneable {
             // one shot. Without them, wrapping the column in an iterator would have turned what used to be a
             // single List copy (Stream.of(list, from, to)) into element-by-element accumulation.
             @Override
-            public <A> A[] toArray(A[] output) {
+            public <A> A[] toArray(final A[] output) {
+                N.requireNonNull(output, cs.output);
                 checkConcurrentModification();
 
-                final List<Object> remaining = _columnList.get(columnIndex).subList(cursor, toRowIndex);
-
-                output = output.length >= remaining.size() ? output : (A[]) N.newArray(output.getClass().getComponentType(), remaining.size());
+                final List<Object> col = _columnList.get(columnIndex);
+                final List<Object> remaining = col instanceof SliceColumn view ? view.slice(cursor, toRowIndex - cursor) : col.subList(cursor, toRowIndex);
 
                 cursor = toRowIndex;
 
@@ -13470,7 +14553,9 @@ public final class RowDataset implements Dataset, Cloneable {
             public List<Object> toList() {
                 checkConcurrentModification();
 
-                final List<Object> remaining = new ArrayList<>(_columnList.get(columnIndex).subList(cursor, toRowIndex));
+                final List<Object> col = _columnList.get(columnIndex);
+                final List<Object> remaining = new ArrayList<>(
+                        col instanceof SliceColumn view ? view.slice(cursor, toRowIndex - cursor) : col.subList(cursor, toRowIndex));
 
                 cursor = toRowIndex;
 
@@ -13478,7 +14563,7 @@ public final class RowDataset implements Dataset, Cloneable {
             }
 
             private void checkConcurrentModification() {
-                checkModification(expectedModCount);
+                checkSliceValidity();
             }
         });
     }
@@ -13520,60 +14605,74 @@ public final class RowDataset implements Dataset, Cloneable {
     @Override
     public <T> Stream<T> stream(final int fromRowIndex, final int toRowIndex, final Collection<String> columnNames, final Class<? extends T> rowType)
             throws IndexOutOfBoundsException, IllegalArgumentException {
-        return stream(fromRowIndex, toRowIndex, columnNames, null, rowType, null);
+        checkRowIndex(fromRowIndex, toRowIndex);
+        final int[] columnIndexes = checkColumnNames(columnNames);
+
+        return stream(fromRowIndex, toRowIndex, columnNames, columnIndexes, null, rowType, null);
     }
 
     /**
      * {@inheritDoc}
-     * @throws IllegalArgumentException {@inheritDoc}
+     * @throws IllegalArgumentException if {@code rowSupplier} is {@code null}, its initial result has an unsupported row type,
+     *         or its initial result is an object array shorter than the selected column count
      * @throws NullPointerException {@inheritDoc}
+     * @throws UnsupportedOperationException if the initial invocation of {@code rowSupplier} returns an immutable bean or record
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
-    public <T> Stream<T> stream(final IntFunction<? extends T> rowSupplier) throws IllegalArgumentException, NullPointerException, RuntimeException {
+    public <T> Stream<T> stream(final IntFunction<? extends T> rowSupplier)
+            throws IllegalArgumentException, NullPointerException, UnsupportedOperationException, RuntimeException {
         return stream(0, size(), rowSupplier);
     }
 
     /**
      * {@inheritDoc}
      * @throws IndexOutOfBoundsException {@inheritDoc}
-     * @throws IllegalArgumentException {@inheritDoc}
+     * @throws IllegalArgumentException if {@code rowSupplier} is {@code null}, its initial result has an unsupported row type,
+     *         or its initial result is an object array shorter than the selected column count
      * @throws NullPointerException {@inheritDoc}
+     * @throws UnsupportedOperationException if the initial invocation of {@code rowSupplier} returns an immutable bean or record
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public <T> Stream<T> stream(final int fromRowIndex, final int toRowIndex, final IntFunction<? extends T> rowSupplier)
-            throws IndexOutOfBoundsException, IllegalArgumentException, NullPointerException, RuntimeException {
+            throws IndexOutOfBoundsException, IllegalArgumentException, NullPointerException, UnsupportedOperationException, RuntimeException {
         return stream(fromRowIndex, toRowIndex, _columnNameList, rowSupplier);
     }
 
     /**
      * {@inheritDoc}
-     * @throws IllegalArgumentException {@inheritDoc}
+     * @throws IllegalArgumentException if {@code rowSupplier} is {@code null}, its initial result has an unsupported row type,
+     *         its initial result is an object array shorter than the selected column count, or {@code columnNames} is {@code null},
+     *         is empty while this Dataset has columns, contains an unknown column name, or selects the same column more than once
      * @throws NullPointerException {@inheritDoc}
+     * @throws UnsupportedOperationException if the initial invocation of {@code rowSupplier} returns an immutable bean or record
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public <T> Stream<T> stream(final Collection<String> columnNames, final IntFunction<? extends T> rowSupplier)
-            throws IllegalArgumentException, NullPointerException, RuntimeException {
+            throws IllegalArgumentException, NullPointerException, UnsupportedOperationException, RuntimeException {
         return stream(0, size(), columnNames, rowSupplier);
     }
 
     /**
      * {@inheritDoc}
      * @throws IndexOutOfBoundsException {@inheritDoc}
-     * @throws IllegalArgumentException {@inheritDoc}
+     * @throws IllegalArgumentException if {@code rowSupplier} is {@code null}, its initial result has an unsupported row type,
+     *         its initial result is an object array shorter than the selected column count, or {@code columnNames} is {@code null},
+     *         is empty while this Dataset has columns, contains an unknown column name, or selects the same column more than once
      * @throws NullPointerException {@inheritDoc}
+     * @throws UnsupportedOperationException if the initial invocation of {@code rowSupplier} returns an immutable bean or record
      * @throws RuntimeException {@inheritDoc}
      */
     @Override
     public <T> Stream<T> stream(final int fromRowIndex, final int toRowIndex, final Collection<String> columnNames, final IntFunction<? extends T> rowSupplier)
-            throws IndexOutOfBoundsException, IllegalArgumentException, NullPointerException, RuntimeException {
+            throws IndexOutOfBoundsException, IllegalArgumentException, NullPointerException, UnsupportedOperationException, RuntimeException {
         checkRowIndex(fromRowIndex, toRowIndex);
-        checkColumnNames(columnNames);
+        final int[] columnIndexes = checkColumnNames(columnNames);
         N.checkArgNotNull(rowSupplier, cs.rowSupplier);
 
-        return stream(fromRowIndex, toRowIndex, columnNames, null, null, rowSupplier);
+        return stream(fromRowIndex, toRowIndex, columnNames, columnIndexes, null, null, rowSupplier);
     }
 
     /**
@@ -13616,39 +14715,43 @@ public final class RowDataset implements Dataset, Cloneable {
     public <T> Stream<T> stream(final int fromRowIndex, final int toRowIndex, final Collection<String> columnNames,
             final Map<String, String> prefixAndFieldNameMap, final Class<? extends T> rowType) throws IndexOutOfBoundsException, IllegalArgumentException {
         checkRowIndex(fromRowIndex, toRowIndex);
-        checkColumnNames(columnNames);
+        final int[] columnIndexes = checkColumnNames(columnNames);
 
         N.checkArgument(Beans.isBeanClass(rowType), "{} is not a bean class", rowType);
 
-        return stream(fromRowIndex, toRowIndex, columnNames, prefixAndFieldNameMap, rowType, null);
+        return stream(fromRowIndex, toRowIndex, columnNames, columnIndexes, prefixAndFieldNameMap, rowType, null);
     }
 
-    private <T> Stream<T> stream(final int fromRowIndex, final int toRowIndex, final Collection<String> columnNames,
+    private <T> Stream<T> stream(final int fromRowIndex, final int toRowIndex, final Collection<String> columnNames, final int[] resolvedColumnIndexes,
             final Map<String, String> prefixAndFieldNameMap, final Class<? extends T> inputRowClass, final IntFunction<? extends T> inputRowSupplier) {
-        checkRowIndex(fromRowIndex, toRowIndex);
-        checkColumnNames(columnNames);
-        // Every terminal path uses the same immutable selection and mapping, even if caller inputs change.
-        final List<String> selectedColumnNames = new ArrayList<>(columnNames);
-        final Map<String, String> selectedPrefixes = prefixAndFieldNameMap == null ? null : new HashMap<>(prefixAndFieldNameMap);
+        // Owner decision 2026-11-28 (do not change): prefixAndFieldNameMap and columnNames are used as given, not copied. Copying
+        // the map into a HashMap/TreeMap broke maps with their own key matching (case-insensitive, identity) and made stream()
+        // disagree with toEntities; inputs are not defensively snapshotted (Dataset class Javadoc). Rolled back in review.
+        final Map<String, String> selectedPrefixes = N.isEmpty(prefixAndFieldNameMap) ? null : prefixAndFieldNameMap;
 
-        final int[] columnIndexes = checkColumnNames(selectedColumnNames);
-
+        final int[] columnIndexes = resolvedColumnIndexes == _columnIndexes ? resolvedColumnIndexes.clone() : resolvedColumnIndexes;
         final int columnCount = columnIndexes.length;
 
         // The rowSupplier overloads reject a null supplier before getting here, so both being null means the caller of a
         // Class-typed overload passed a null rowType: name that parameter, not this helper's internal ones.
         if (inputRowSupplier == null) {
-            N.checkArgNotNull(inputRowClass, cs.rowType);
+            checkSupportedRowType(inputRowClass, cs.rowType);
         }
 
         final T firstRow = inputRowSupplier == null ? null : checkSupplierResult(inputRowSupplier.apply(columnCount), "rowSupplier");
 
         final Class<? extends T> rowClass = inputRowClass == null ? (Class<T>) firstRow.getClass() : inputRowClass;
+        if (inputRowSupplier != null) {
+            checkSupportedRowType(rowClass, cs.rowSupplier);
+        }
         final Type<T> rowType = Type.of(rowClass);
         final BeanInfo beanInfo = rowType.isBean() ? ParserUtil.getBeanInfo(rowClass) : null;
 
         if (firstRow != null && rowType.isObjectArray()) {
             checkObjectArrayCapacity((Object[]) firstRow, columnCount, "rowSupplier");
+        }
+        if (inputRowSupplier != null && beanInfo != null && beanInfo.isImmutable) {
+            throw new UnsupportedOperationException("Immutable bean or record cannot be populated via rowSupplier: " + rowClass);
         }
 
         final IntFunction<? extends T> rowSupplier;
@@ -13659,8 +14762,9 @@ public final class RowDataset implements Dataset, Cloneable {
             rowSupplier = reuseFirstSuppliedRow(firstRow, inputRowSupplier);
         }
 
+        final IntFunction<? extends T> bulkRowSupplier = inputRowSupplier == null ? null : rowSupplier;
+
         return Stream.of(new ObjIteratorEx<T>() {
-            private final int expectedModCount = modCount;
             private int cursor = fromRowIndex;
 
             @Override
@@ -13672,7 +14776,7 @@ public final class RowDataset implements Dataset, Cloneable {
 
             /**
              * {@inheritDoc}
-             * @throws ConcurrentModificationException if the dataset or an ancestor slice has been structurally modified
+             * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent
              * @throws NoSuchElementException if this iterator has no remaining element
              */
             @Override
@@ -13707,7 +14811,7 @@ public final class RowDataset implements Dataset, Cloneable {
             }
 
             @Override
-            public <A> A[] toArray(A[] a) {
+            public List<T> toList() {
                 checkConcurrentModification();
 
                 // A bulk shortcut must answer like the element-wise path: with no row left to materialize there is
@@ -13715,17 +14819,22 @@ public final class RowDataset implements Dataset, Cloneable {
                 // to fail here (e.g. MissingPropertyPolicy.ERROR with an unmapped column) while this same stream's
                 // count(), forEach(..) and toList() reported no rows and no error.
                 final List<T> rows = cursor >= toRowIndex ? new ArrayList<>(0)
-                        : RowDataset.this.toList(cursor, toRowIndex, selectedColumnNames, selectedPrefixes, rowClass, rowSupplier);
-
-                a = a.length >= rows.size() ? a : (A[]) N.newArray(a.getClass().getComponentType(), rows.size());
+                        : RowDataset.this.toList(cursor, toRowIndex, columnNames, selectedPrefixes, rowClass, bulkRowSupplier);
 
                 cursor = toRowIndex;
 
-                return rows.toArray(a);
+                return rows;
+            }
+
+            @Override
+            public <A> A[] toArray(final A[] a) {
+                N.requireNonNull(a, cs.a);
+
+                return toList().toArray(a);
             }
 
             void checkConcurrentModification() {
-                checkModification(expectedModCount);
+                checkSliceValidity();
             }
         });
     }
@@ -13773,9 +14882,12 @@ public final class RowDataset implements Dataset, Cloneable {
         N.checkArgNotNull(rowMapper, cs.rowMapper);
 
         final int columnCount = columnIndexes.length;
+        final List<Object>[] selectedColumns = new List[columnCount];
+        for (int i = 0; i < columnCount; i++) {
+            selectedColumns[i] = _columnList.get(columnIndexes[i]);
+        }
 
         return Stream.of(new ObjIteratorEx<T>() {
-            private final int expectedModCount = modCount;
             private final Object[] row = new Object[columnCount];
             private final DisposableObjArray disposableArray = DisposableObjArray.wrap(row);
             private int cursor = fromRowIndex;
@@ -13789,7 +14901,7 @@ public final class RowDataset implements Dataset, Cloneable {
 
             /**
              * {@inheritDoc}
-             * @throws ConcurrentModificationException if the dataset or an ancestor slice has been structurally modified
+             * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent
              * @throws NoSuchElementException if this iterator has no remaining element
              */
             @Override
@@ -13801,7 +14913,7 @@ public final class RowDataset implements Dataset, Cloneable {
                 }
 
                 for (int i = 0; i < columnCount; i++) {
-                    row[i] = _columnList.get(columnIndexes[i]).get(cursor);
+                    row[i] = selectedColumns[i].get(cursor);
                 }
 
                 return rowMapper.apply(cursor++, disposableArray);
@@ -13828,7 +14940,7 @@ public final class RowDataset implements Dataset, Cloneable {
             }
 
             void checkConcurrentModification() {
-                checkModification(expectedModCount);
+                checkSliceValidity();
             }
         });
     }
@@ -13859,7 +14971,6 @@ public final class RowDataset implements Dataset, Cloneable {
         final BiFunction<Object, Object, ? extends T> rowMapperToUse = (BiFunction<Object, Object, ? extends T>) rowMapper;
 
         return Stream.of(new ObjIteratorEx<T>() {
-            private final int expectedModCount = modCount;
             private int cursor = fromRowIndex;
 
             @Override
@@ -13871,7 +14982,7 @@ public final class RowDataset implements Dataset, Cloneable {
 
             /**
              * {@inheritDoc}
-             * @throws ConcurrentModificationException if the dataset or an ancestor slice has been structurally modified
+             * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent
              * @throws NoSuchElementException if this iterator has no remaining element
              */
             @Override
@@ -13908,7 +15019,7 @@ public final class RowDataset implements Dataset, Cloneable {
             }
 
             void checkConcurrentModification() {
-                checkModification(expectedModCount);
+                checkSliceValidity();
             }
         });
     }
@@ -13941,7 +15052,6 @@ public final class RowDataset implements Dataset, Cloneable {
         final TriFunction<Object, Object, Object, ? extends T> rowMapperToUse = (TriFunction<Object, Object, Object, ? extends T>) rowMapper;
 
         return Stream.of(new ObjIteratorEx<T>() {
-            private final int expectedModCount = modCount;
             private int cursor = fromRowIndex;
 
             @Override
@@ -13953,7 +15063,7 @@ public final class RowDataset implements Dataset, Cloneable {
 
             /**
              * {@inheritDoc}
-             * @throws ConcurrentModificationException if the dataset or an ancestor slice has been structurally modified
+             * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent
              * @throws NoSuchElementException if this iterator has no remaining element
              */
             @Override
@@ -13990,7 +15100,7 @@ public final class RowDataset implements Dataset, Cloneable {
             }
 
             void checkConcurrentModification() {
-                checkModification(expectedModCount);
+                checkSliceValidity();
             }
         });
     }
@@ -14010,12 +15120,13 @@ public final class RowDataset implements Dataset, Cloneable {
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException {@inheritDoc}
      * @throws E if the provided function throws an exception.
      * @throws NullPointerException if the function returns {@code null}
      */
     @Override
     public <R, E extends Exception> Optional<R> applyIfNotEmpty(final Throwables.Function<? super Dataset, ? extends R, E> function)
-            throws IllegalArgumentException, E, NullPointerException {
+            throws IllegalArgumentException, ConcurrentModificationException, E, NullPointerException {
         N.checkArgNotNull(function, cs.function);
 
         if (size() > 0) {
@@ -14040,10 +15151,12 @@ public final class RowDataset implements Dataset, Cloneable {
     /**
      * {@inheritDoc}
      * @throws IllegalArgumentException {@inheritDoc}
+     * @throws ConcurrentModificationException {@inheritDoc}
      * @throws E if the provided action throws an exception.
      */
     @Override
-    public <E extends Exception> OrElse acceptIfNotEmpty(final Throwables.Consumer<? super Dataset, E> action) throws IllegalArgumentException, E {
+    public <E extends Exception> OrElse acceptIfNotEmpty(final Throwables.Consumer<? super Dataset, E> action)
+            throws IllegalArgumentException, ConcurrentModificationException, E {
         N.checkArgNotNull(action, cs.action);
 
         if (size() > 0) {
@@ -14102,7 +15215,7 @@ public final class RowDataset implements Dataset, Cloneable {
         checkFrozen();
 
         // Clearing a Dataset that already has no rows changes nothing, so it is not a structural
-        // modification and must not invalidate outstanding streams/iterators - see removeRowsAt(int...).
+        // modification and must not invalidate outstanding slices - see removeRowsAt(int...).
         if (size() == 0) {
             return;
         }
@@ -14134,6 +15247,21 @@ public final class RowDataset implements Dataset, Cloneable {
         checkFrozen();
 
         this._properties = copyProperties(properties);
+    }
+
+    /**
+     * Returns a new, modifiable copy of the specified dataset's properties that keeps the kind (and, for a
+     * {@code SortedMap}, the comparator) of the stored map, or {@code null} if the dataset has no properties.
+     * {@link #getProperties()} only exposes a read-only view that hides the stored map's kind, so
+     * {@code N.merge} uses this to build the merged properties without downgrading them to a {@code LinkedHashMap}.
+     *
+     * @param dataset the dataset whose properties are copied
+     * @return a modifiable copy of the properties, or {@code null} if there are none
+     */
+    static Map<String, Object> copyPropertiesOf(final Dataset dataset) {
+        final Map<String, Object> properties = dataset instanceof RowDataset rowDataset ? rowDataset._properties : dataset.getProperties();
+
+        return N.isEmpty(properties) ? null : copyProperties(properties);
     }
 
     private static Map<String, Object> copyProperties(final Map<String, ?> properties) {
@@ -14232,12 +15360,41 @@ public final class RowDataset implements Dataset, Cloneable {
         final int[] columnIndexes = N.isEmpty(columnNames) ? N.EMPTY_INT_ARRAY : checkColumnNames(columnNames);
         N.checkArgNotNull(output, cs.output);
 
+        final int rowLen = toRowIndex - fromRowIndex;
+        final int columnLen = columnIndexes.length;
+        final List<List<String>> strColumnList;
+        final int[] maxColumnLens;
+
+        // Materialize cell text and display widths before writing any prefix or borrowing a pooled writer.
+        if (columnLen == 0) {
+            strColumnList = null;
+            maxColumnLens = null;
+        } else {
+            strColumnList = new ArrayList<>(columnLen);
+            maxColumnLens = new int[columnLen];
+
+            for (int i = 0; i < columnLen; i++) {
+                final List<Object> column = _columnList.get(columnIndexes[i]);
+                final List<String> strColumn = new ArrayList<>(rowLen);
+                int maxLen = Strings.displayWidth(_columnNameList.get(columnIndexes[i]));
+                String str = null;
+
+                for (int rowIndex = fromRowIndex; rowIndex < toRowIndex; rowIndex++) {
+                    str = N.toString(column.get(rowIndex));
+                    maxLen = N.max(maxLen, Strings.displayWidth(str));
+                    strColumn.add(str);
+                }
+
+                maxColumnLens[i] = maxLen;
+                strColumnList.add(strColumn);
+            }
+        }
+
         final boolean isBufferedWriter = output instanceof Writer writer && IOUtil.isBufferedWriter(writer);
         final Writer bw = isBufferedWriter ? (Writer) output : (output instanceof Writer writer ? Objectory.createBufferedWriter((writer)) : null);
         final Appendable appendable = bw != null ? bw : output;
-        final int rowLen = toRowIndex - fromRowIndex;
-        final int columnLen = columnIndexes.length;
         final String lineSeparator = Strings.isEmpty(prefix) ? IOUtil.LINE_SEPARATOR_UNIX : (IOUtil.LINE_SEPARATOR_UNIX + prefix);
+        boolean completed = false;
 
         try {
             if (N.notEmpty(prefix)) {
@@ -14253,26 +15410,6 @@ public final class RowDataset implements Dataset, Cloneable {
 
                 appendable.append("+---+");
             } else {
-                final List<String> columnNameList = new ArrayList<>(columnNames);
-                final List<List<String>> strColumnList = new ArrayList<>(columnLen);
-                final int[] maxColumnLens = new int[columnLen];
-
-                for (int i = 0; i < columnLen; i++) {
-                    final List<Object> column = _columnList.get(columnIndexes[i]);
-                    final List<String> strColumn = new ArrayList<>(rowLen);
-                    int maxLen = Strings.displayWidth(columnNameList.get(i));
-                    String str = null;
-
-                    for (int rowIndex = fromRowIndex; rowIndex < toRowIndex; rowIndex++) {
-                        str = N.toString(column.get(rowIndex));
-                        maxLen = N.max(maxLen, Strings.displayWidth(str));
-                        strColumn.add(str);
-                    }
-
-                    maxColumnLens[i] = maxLen;
-                    strColumnList.add(strColumn);
-                }
-
                 final char hch = '-';
                 final char hchDelta = 2;
 
@@ -14292,7 +15429,7 @@ public final class RowDataset implements Dataset, Cloneable {
                         appendable.append(" | ");
                     }
 
-                    appendable.append(Strings.padEndToDisplayWidth(columnNameList.get(i), maxColumnLens[i]));
+                    appendable.append(Strings.padEndToDisplayWidth(_columnNameList.get(columnIndexes[i]), maxColumnLens[i]));
                 }
 
                 appendable.append(" |");
@@ -14357,10 +15494,15 @@ public final class RowDataset implements Dataset, Cloneable {
             if (bw != null) {
                 bw.flush();
             }
+            completed = true;
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         } finally {
             if (bw != null && !isBufferedWriter) {
+                if (!completed && bw instanceof com.landawn.abacus.util.BufferedWriter abacusBw) {
+                    // Discard buffered data so Objectory.recycle does not re-flush a broken writer and mask the root cause.
+                    abacusBw._reset();
+                }
                 Objectory.recycle((BufferedWriter) bw);
             }
         }
@@ -14374,9 +15516,12 @@ public final class RowDataset implements Dataset, Cloneable {
      * contributes a content-based hash, not an identity one.</p>
      *
      * @return a hash code value for this dataset
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      */
     @Override
-    public int hashCode() {
+    public int hashCode() throws ConcurrentModificationException {
+        checkSliceValidity();
+
         int h = 17;
         h = (h * 31) + _columnNameList.hashCode();
 
@@ -14413,6 +15558,8 @@ public final class RowDataset implements Dataset, Cloneable {
      * @param obj the object to compare with
      * @return {@code true} if {@code obj} is a {@code RowDataset} with the same structure
      *         and cell values; {@code false} otherwise
+     * @throws ConcurrentModificationException if this dataset or {@code obj} (when a distinct {@code RowDataset}) is a slice invalidated by a structural
+     *         row change in its parent or an ancestor
      */
     @SuppressFBWarnings
     @Override
@@ -14460,9 +15607,12 @@ public final class RowDataset implements Dataset, Cloneable {
      * each column's values. It is not intended as a stable serialization format.</p>
      *
      * @return a string describing column names, properties (when present), frozen state, and column data
+     * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
      */
     @Override
-    public String toString() {
+    public String toString() throws ConcurrentModificationException {
+        checkSliceValidity();
+
         final StringBuilder sb = Objectory.createStringBuilder();
 
         try {
@@ -14495,14 +15645,16 @@ public final class RowDataset implements Dataset, Cloneable {
         }
     }
 
-    private List<String> filterColumnNames(final Collection<String> columnNames, final Predicate<? super String> columnNameFilter) {
-        if (N.isEmpty(columnNames)) {
-            return new ArrayList<>();
+    private List<String> filterColumnNames(final Predicate<? super String> columnNameFilter) {
+        final int len = _columnNameList.size();
+        if (len == 0) {
+            return new ArrayList<>(0);
         }
 
-        final List<String> ret = new ArrayList<>(columnNames.size() / 2);
+        final List<String> ret = new ArrayList<>(len / 2);
 
-        for (final String columnName : columnNames) {
+        for (int i = 0; i < len; i++) {
+            final String columnName = _columnNameList.get(i);
             if (columnNameFilter.test(columnName)) {
                 ret.add(columnName);
             }
@@ -14698,11 +15850,10 @@ public final class RowDataset implements Dataset, Cloneable {
      *
      * <p>Pages are lazily computed as slices of the outer dataset. Only the most recently returned page is
      * cached, so repeatedly reading the same page is cheap while a full traversal does not accumulate every
-     * page in memory. The view detects concurrent structural modifications to the outer dataset, including invalidation of a slice, and throws {@link ConcurrentModificationException} if one is detected.</p>
+     * page in memory. The outer dataset must not be structurally modified while this view is in use (not checked);
+     * only the invalidation of a slice is detected, with {@link ConcurrentModificationException}.</p>
      */
     private class PaginatedDataset implements Paginated<Dataset> {
-        /** The mod-count snapshot taken when this view was created; used to detect concurrent modifications. */
-        private final int expectedModCount = modCount;
 
         /**
          * The most recently computed page, so that the common {@code getPage(n)} / {@code pageSize()} /
@@ -14718,6 +15869,9 @@ public final class RowDataset implements Dataset, Cloneable {
         /** The column names included in each page. */
         private final Collection<String> columnNames;
 
+        /** The pre-validated column indexes included in each page. */
+        private final int[] columnIndexes;
+
         /** The maximum number of rows per page. */
         private final int pageSize;
 
@@ -14731,17 +15885,20 @@ public final class RowDataset implements Dataset, Cloneable {
          * Creates a paginated view of the enclosing {@code RowDataset}.
          *
          * @param columnNames the column names to include in each page; must not be {@code null}
+         * @param columnIndexes the validated column indexes matching {@code columnNames}
          * @param pageSize the maximum number of rows per page; must be positive
          * @throws IllegalArgumentException if {@code pageSize} is not positive.
          * @throws ConcurrentModificationException if this dataset is a slice invalidated by a structural row change in its parent or an ancestor
          */
-        private PaginatedDataset(final Collection<String> columnNames, final int pageSize) throws IllegalArgumentException, ConcurrentModificationException {
+        private PaginatedDataset(final Collection<String> columnNames, final int[] columnIndexes, final int pageSize)
+                throws IllegalArgumentException, ConcurrentModificationException {
             // N.checkArgNotEmpty(columnNames, "columnNames");   // empty Dataset.
             N.checkArgPositive(pageSize, cs.pageSize);
 
             // Defensive copy: this view is long-lived and re-reads columnNames on every getPage() call,
             // so a caller mutating the collection they passed in would silently change already-created pages.
-            this.columnNames = new ArrayList<>(columnNames);
+            this.columnNames = selectedColumnNames(columnNames, columnIndexes, columnIndexes.length);
+            this.columnIndexes = columnIndexes;
             this.pageSize = pageSize;
 
             totalPages = ((size() % pageSize) == 0) ? (size() / pageSize) : ((size() / pageSize) + 1);
@@ -14750,8 +15907,8 @@ public final class RowDataset implements Dataset, Cloneable {
         }
 
         @Override
-        public Iterator<Dataset> iterator() {
-            return new ObjIterator<>() {
+        public ObjIteratorEx<Dataset> iterator() {
+            return new ObjIteratorEx<>() {
                 private int cursor = 0;
 
                 @Override
@@ -14763,7 +15920,7 @@ public final class RowDataset implements Dataset, Cloneable {
 
                 /**
                  * {@inheritDoc}
-                 * @throws ConcurrentModificationException if the outer dataset was structurally modified since this view was created
+                 * @throws ConcurrentModificationException if the outer dataset is a slice invalidated by a structural row change in its parent
                  * @throws NoSuchElementException if this iterator has no remaining element
                  */
                 @Override
@@ -14777,6 +15934,26 @@ public final class RowDataset implements Dataset, Cloneable {
                     cursor++;
                     return ret;
                 }
+
+                @Override
+                public void advance(final long n) {
+                    if (n <= 0) {
+                        return;
+                    }
+
+                    checkConcurrentModification();
+
+                    cursor = n > totalPages - cursor ? totalPages : cursor + (int) n;
+                }
+
+                @Override
+                public long count() {
+                    checkConcurrentModification();
+
+                    final long ret = totalPages - cursor; //NOSONAR
+                    cursor = totalPages;
+                    return ret;
+                }
             };
         }
 
@@ -14784,8 +15961,7 @@ public final class RowDataset implements Dataset, Cloneable {
          * Returns the first page, or an empty {@link Optional} if there are no pages.
          *
          * @return an {@link Optional} containing the first page, or empty if the dataset is empty
-         * @throws ConcurrentModificationException if the outer dataset was structurally
-         *         modified since this {@code PaginatedDataset} was created
+         * @throws ConcurrentModificationException if the outer dataset is a slice invalidated by a structural row change in its parent or an ancestor
          */
         @Override
         public Optional<Dataset> firstPage() throws ConcurrentModificationException {
@@ -14797,8 +15973,7 @@ public final class RowDataset implements Dataset, Cloneable {
          * Returns the last page, or an empty {@link Optional} if there are no pages.
          *
          * @return an {@link Optional} containing the last page, or empty if the dataset is empty
-         * @throws ConcurrentModificationException if the outer dataset was structurally
-         *         modified since this {@code PaginatedDataset} was created
+         * @throws ConcurrentModificationException if the outer dataset is a slice invalidated by a structural row change in its parent or an ancestor
          */
         @Override
         public Optional<Dataset> lastPage() throws ConcurrentModificationException {
@@ -14814,8 +15989,7 @@ public final class RowDataset implements Dataset, Cloneable {
          *
          * @param pageNum the zero-based page number; must be {@code >= 0} and {@code < totalPages()}
          * @return a frozen {@link Dataset} slice representing the requested page
-         * @throws ConcurrentModificationException if the outer dataset was structurally
-         *         modified since this {@code PaginatedDataset} was created
+         * @throws ConcurrentModificationException if the outer dataset is a slice invalidated by a structural row change in its parent or an ancestor
          * @throws IllegalArgumentException if {@code pageNum} is out of range.
          */
         @Override
@@ -14828,7 +16002,7 @@ public final class RowDataset implements Dataset, Cloneable {
             }
 
             final int offset = pageNum * pageSize;
-            final Dataset page = RowDataset.this.slice(offset, offset + Math.min(pageSize, size() - offset), columnNames);
+            final Dataset page = RowDataset.this.slice(offset, offset + Math.min(pageSize, size() - offset), columnNames, columnIndexes);
 
             cachedPage = page;
             cachedPageNum = pageNum;
@@ -14850,8 +16024,7 @@ public final class RowDataset implements Dataset, Cloneable {
          * Returns the total number of pages.
          *
          * @return total number of pages
-         * @throws ConcurrentModificationException if the outer dataset was structurally
-         *         modified since this {@code PaginatedDataset} was created
+         * @throws ConcurrentModificationException if the outer dataset is a slice invalidated by a structural row change in its parent or an ancestor
          * @deprecated Use {@link #totalPages()} instead.
          */
         @Deprecated
@@ -14864,8 +16037,7 @@ public final class RowDataset implements Dataset, Cloneable {
          * Returns the total number of pages.
          *
          * @return total number of pages
-         * @throws ConcurrentModificationException if the outer dataset was structurally
-         *         modified since this {@code PaginatedDataset} was created
+         * @throws ConcurrentModificationException if the outer dataset is a slice invalidated by a structural row change in its parent or an ancestor
          */
         @Override
         public int totalPages() throws ConcurrentModificationException {
@@ -14884,13 +16056,12 @@ public final class RowDataset implements Dataset, Cloneable {
         }
 
         /**
-         * Verifies that the outer dataset has not been structurally modified since this
-         * paginated view was created.
+         * Verifies that the outer dataset is not a slice invalidated by its parent.
          *
-         * @throws ConcurrentModificationException if the outer dataset was structurally modified
+         * @throws ConcurrentModificationException if the outer dataset is a slice invalidated by a structural row change in its parent
          */
         final void checkConcurrentModification() throws ConcurrentModificationException {
-            checkModification(expectedModCount);
+            checkSliceValidity();
         }
 
         /**

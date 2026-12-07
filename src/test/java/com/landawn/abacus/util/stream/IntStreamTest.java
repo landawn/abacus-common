@@ -13,6 +13,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Random;
@@ -2967,7 +2968,8 @@ public class IntStreamTest extends IntStreamTestSupport {
     }
 
     // G121-01: a failing zipFunction or nextSelector inside toArray()/toList() leaves the iterator exactly where element-by-element
-    // traversal leaves it (zip(a, b)/zip(a, b, c) advance before the call, the padded zips and merge do not) (pin)
+    // traversal leaves it (zip(a, b)/zip(a, b, c) and, since deep review 2026-12-04, the padded zips advance before the
+    // call, so the failed tuple is dropped; merge does not) (pin)
     @org.junit.jupiter.api.Test
     public void testZipAndMergeArrays_failingCallbackKeepsIteratorState() {
         final int[] a = g121Of(1, 2, 3, 4, 5);
@@ -3014,8 +3016,8 @@ public class IntStreamTest extends IntStreamTestSupport {
             }).iterator();
             org.junit.jupiter.api.Assertions.assertEquals("pad2",
                     org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, () -> g121Bulk(pad2, useList)).getMessage());
-            org.junit.jupiter.api.Assertions.assertArrayEquals(g121Of(33, 44, 55, 59), g121Drain(pad2));
-            org.junit.jupiter.api.Assertions.assertEquals(7, calls[0]);
+            org.junit.jupiter.api.Assertions.assertArrayEquals(g121Of(44, 55, 59), g121Drain(pad2));
+            org.junit.jupiter.api.Assertions.assertEquals(6, calls[0]);
 
             calls[0] = 0;
             final com.landawn.abacus.util.IntIterator pad3 = IntStream.zip(a, b, c, (int) -1, (int) -2, (int) -3, (x, y, z) -> {
@@ -3027,8 +3029,8 @@ public class IntStreamTest extends IntStreamTestSupport {
             }).iterator();
             org.junit.jupiter.api.Assertions.assertEquals("pad3",
                     org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, () -> g121Bulk(pad3, useList)).getMessage());
-            org.junit.jupiter.api.Assertions.assertArrayEquals(g121Of(659, 697), g121Drain(pad3));
-            org.junit.jupiter.api.Assertions.assertEquals(8, calls[0]);
+            org.junit.jupiter.api.Assertions.assertArrayEquals(g121Of(697), g121Drain(pad3));
+            org.junit.jupiter.api.Assertions.assertEquals(7, calls[0]);
 
             calls[0] = 0;
             final com.landawn.abacus.util.IntIterator merge = IntStream.merge(g121Of(1, 3, 5), g121Of(2, 4, 6), (x, y) -> {
@@ -3615,5 +3617,303 @@ public class IntStreamTest extends IntStreamTestSupport {
         assertThrows(NoSuchElementException.class, it::nextInt);
         assertArrayEquals(new int[] { 1, 2, 3 },
                 IntStream.merge(IntIterator.of(1, 3), IntIterator.of(2), (a, b) -> a <= b ? MergeResult.TAKE_FIRST : MergeResult.TAKE_SECOND).toArray());
+    }
+
+    @Test
+    public void testConcatListFailureRecoveryOnSkip() {
+        final List<int[]> flaky = new ArrayList<int[]>() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public Iterator<int[]> iterator() {
+                return new Iterator<int[]>() {
+                    private int step = 0;
+                    private boolean failedOnce = false;
+
+                    @Override
+                    public boolean hasNext() {
+                        if (step == 1 && !failedOnce) {
+                            failedOnce = true;
+                            throw new IllegalStateException("chunk 2 unavailable");
+                        }
+                        return step < 2;
+                    }
+
+                    @Override
+                    public int[] next() {
+                        if (!hasNext()) {
+                            throw new NoSuchElementException();
+                        }
+                        return step++ == 0 ? new int[] { 1, 2 } : new int[] { 3, 4, 5 };
+                    }
+                };
+            }
+        };
+        flaky.add(new int[] { 1, 2 });
+        flaky.add(new int[] { 3, 4, 5 });
+
+        final IntIterator iter = IntStream.concat(flaky).skip(3).iterator();
+        assertThrows(IllegalStateException.class, iter::hasNext);
+        assertTrue(iter.hasNext());
+        assertEquals(4, iter.nextInt());
+        assertEquals(5, iter.nextInt());
+        assertFalse(iter.hasNext());
+
+        final IntIteratorEx direct = IntStream.concat(Arrays.asList(new int[] { 1, 2 }, new int[] { 3, 4, 5 })).iteratorEx();
+        assertFalse(direct.supportsFailureAtomicAdvance());
+        direct.advance(3);
+        assertArrayEquals(new int[] { 4, 5 }, direct.toArray());
+
+        // advance() itself (used by step() and by direct callers, not by skip()) consumes whole chunks: when fetching
+        // the next chunk fails, the position stays after the chunks already consumed and the next pull resumes there.
+        final IntIteratorEx flakyAdvance = IntStream.concat(flaky).iteratorEx();
+        assertThrows(IllegalStateException.class, () -> flakyAdvance.advance(3));
+        assertEquals(3, flakyAdvance.nextInt());
+    }
+
+    // Tagged "slow-test": this is a complexity check on a timer (an element-by-element advance would need minutes
+    // and, being a CPU loop, cannot be interrupted by the timeout), so it stays out of the regular suite
+    // (AbacusCoreTestSuite excludes "slow-test"). Run it directly when changing concat(List).
+    @org.junit.jupiter.api.Tag("slow-test")
+    @Test
+    public void testConcatListBulkAdvanceSkipsWholeChunks() {
+        // advance() skips the rest of a chunk in one step instead of pulling it element by element: 10^11 elements
+        // (one shared row repeated 10^6 times) are skipped in milliseconds, while an element-by-element advance (the
+        // r144 behaviour) needs minutes. step() reaches the same advance() for its gap.
+        final int[] row = new int[100_000];
+        for (int i = 0; i < row.length; i++) {
+            row[i] = i;
+        }
+        final List<int[]> rows = java.util.Collections.nCopies(1_000_000, row);
+        final long total = (long) row.length * rows.size();
+        org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(10), () -> {
+            final IntIteratorEx bulk = IntStream.concat(rows).iteratorEx();
+            bulk.advance(total - 2);
+            assertArrayEquals(new int[] { row[row.length - 2], row[row.length - 1] }, bulk.toArray());
+            assertArrayEquals(new int[] { row[0], row[row.length - 1] }, IntStream.concat(rows).step(total - 1).toArray());
+        });
+    }
+
+    @Test
+    public void testConcatCollectionReentrantCloseWithThreeStreams() {
+        final IntIterator[] iterHolder = new IntIterator[1];
+        final AtomicInteger s1CloseCount = new AtomicInteger();
+        final AtomicInteger s2CloseCount = new AtomicInteger();
+        final AtomicInteger s3CloseCount = new AtomicInteger();
+
+        final IntStream s1 = IntStream.of(1).onClose(() -> {
+            s1CloseCount.incrementAndGet();
+            iterHolder[0].hasNext();
+        });
+        final IntStream s2 = IntStream.of(2, 3).onClose(s2CloseCount::incrementAndGet);
+        final IntStream s3 = IntStream.of(4, 5).onClose(s3CloseCount::incrementAndGet);
+
+        try (IntStream concat = IntStream.concat(Arrays.asList(s1, s2, s3))) {
+            final IntIterator iter = concat.iterator();
+            iterHolder[0] = iter;
+
+            assertEquals(1, iter.nextInt());
+            assertTrue(iter.hasNext());
+            assertEquals(1, s1CloseCount.get());
+            assertEquals(0, s2CloseCount.get());
+            assertEquals(2, iter.nextInt());
+            assertEquals(3, iter.nextInt());
+            assertTrue(iter.hasNext());
+            assertEquals(1, s2CloseCount.get());
+            assertEquals(4, iter.nextInt());
+            assertEquals(5, iter.nextInt());
+            assertFalse(iter.hasNext());
+        }
+        assertEquals(1, s1CloseCount.get());
+        assertEquals(1, s2CloseCount.get());
+        assertEquals(1, s3CloseCount.get());
+
+        final IntIterator[] iterHolder2 = new IntIterator[1];
+        final int[] reentrantVal = new int[1];
+        final AtomicInteger s2CloseCount2 = new AtomicInteger();
+        final IntStream a1 = IntStream.of(10).onClose(() -> reentrantVal[0] = iterHolder2[0].nextInt());
+        final IntStream a2 = IntStream.of(20).onClose(s2CloseCount2::incrementAndGet);
+        final IntStream a3 = IntStream.of(30);
+
+        try (IntStream concat2 = IntStream.concat(Arrays.asList(a1, a2, a3))) {
+            final IntIterator iter2 = concat2.iterator();
+            iterHolder2[0] = iter2;
+
+            assertEquals(10, iter2.nextInt());
+            assertTrue(iter2.hasNext());
+            assertEquals(20, reentrantVal[0]);
+            assertEquals(1, s2CloseCount2.get());
+            assertEquals(30, iter2.nextInt());
+            assertFalse(iter2.hasNext());
+        }
+    }
+
+    @Test
+    public void testConcatIteratorsSnapshotAndNullEntries() {
+        final List<IntIterator> mutable = new ArrayList<>();
+        mutable.add(null);
+        mutable.add(IntIterator.of(1, 2));
+        mutable.add(null);
+        mutable.add(IntIterator.of(3));
+        mutable.add(null);
+
+        final IntStream stream = IntStream.concatIterators(mutable);
+        // Mutating/clearing the source collection after stream creation must not affect traversal
+        mutable.clear();
+        mutable.add(IntIterator.of(99));
+
+        assertArrayEquals(new int[] { 1, 2, 3 }, stream.toArray());
+
+        // A collection containing only null iterators yields an empty stream
+        assertArrayEquals(new int[0], IntStream.concatIterators(Arrays.<IntIterator> asList(null, null)).toArray());
+    }
+
+    @Test
+    public void testRepeatSortedAndMaxArraySize() {
+        assertTrue(IntStream.repeat(5, 0).isSorted());
+        assertTrue(IntStream.repeat(5, 3).isSorted());
+        assertTrue(IntStream.repeat(5, 15).isSorted());
+
+        final int[] fifteen = IntStream.repeat(7, 15).toIntList().toArray();
+        assertEquals(15, fifteen.length);
+        for (final int e : fifteen) {
+            assertEquals(7, e);
+        }
+
+        // Exact Integer.MAX_VALUE - 8 boundary: Integer.MAX_VALUE - 7 remaining elements must fail without allocating
+        final IntIteratorEx tooBig = IntStream.repeat(1, Integer.MAX_VALUE - 7L).iteratorEx();
+        assertThrows(IllegalStateException.class, tooBig::toArray);
+
+        // Advancing down to a small count allows toArray() to succeed
+        tooBig.advance(Integer.MAX_VALUE - 10L);
+        assertArrayEquals(new int[] { 1, 1, 1 }, tooBig.toArray());
+    }
+
+    @Test
+    public void testWave7Fixes_deferBulkAdvanceBufferCodePointsFlattenFailFastConcatO2dAndMergePrune() {
+        // defer preserves supportsFailureAtomicAdvance() for O(1) skip
+        assertArrayEquals(new int[] { 42 }, IntStream.defer(() -> IntStream.repeat(42, 10_000_000_000L)).skip(9_999_999_999L).toArray());
+
+        // Direct IntBuffer bulk toArray()/toList() and empty direct buffer
+        final java.nio.IntBuffer direct = java.nio.ByteBuffer.allocateDirect(4 * 4).asIntBuffer();
+        direct.put(new int[] { 10, 20, 30, 40 }).flip().position(1);
+        assertArrayEquals(new int[] { 20, 30, 40 }, IntStream.of(direct).toArray());
+        assertArrayEquals(new int[] { 20, 30, 40 }, IntStream.of(direct).toIntList().toArray());
+        final java.nio.IntBuffer emptyDirect = java.nio.ByteBuffer.allocateDirect(16).asIntBuffer();
+        emptyDirect.limit(0);
+        assertArrayEquals(new int[0], IntStream.of(emptyDirect).toArray());
+
+        // ofCodePoints bulk advance/count/toArray/toList with surrogate pairs & lone surrogate
+        final String mixed = "A\uD83D\uDE00\uD83DB";
+        final IntIteratorEx cpIter = IntStream.ofCodePoints(mixed).iteratorEx();
+        assertTrue(cpIter.supportsFailureAtomicAdvance());
+        assertEquals(4L, IntStream.ofCodePoints(mixed).count());
+        assertArrayEquals(new int[] { 'A', 0x1F600, 0xD83D, 'B' }, IntStream.ofCodePoints(mixed).toArray());
+        cpIter.advance(1);
+        assertArrayEquals(new int[] { 0x1F600, 0xD83D, 'B' }, cpIter.toList().toArray());
+
+        // Oversized repeat().toIntList(), range().toIntList(), LongStream.range().toLongList(), and sparse flatten().toList() fail fast in O(1)
+        assertThrows(IllegalStateException.class, () -> IntStream.repeat(1, Integer.MAX_VALUE - 7L).toIntList());
+        assertThrows(IllegalStateException.class, () -> IntStream.range(Integer.MIN_VALUE, Integer.MAX_VALUE).toIntList());
+        assertThrows(IllegalStateException.class, () -> LongStream.range(0L, 3_000_000_000L).toLongList());
+        final int[][] hugeSparse = new int[1_000_000][];
+        hugeSparse[0] = new int[3_000];
+        assertThrows(IllegalStateException.class, () -> IntStream.flatten(hugeSparse, 0, false).toArray());
+
+        // Horizontal aligned flatten bulk toList() fresh & after partial advance (plus -0.0 preservation on DoubleStream)
+        final int[][] mat = { { 1, 2 }, null, { 3, 4, 5 } };
+        assertArrayEquals(new int[] { 1, 2, 9, 9, 9, 9, 3, 4, 5 }, IntStream.flatten(mat, 9, false).toArray());
+        assertArrayEquals(new int[] { 2, 9, 9, 9, 9, 3, 4, 5 }, IntStream.flatten(mat, 9, false).skip(1).toIntList().toArray());
+        final double[] dFlat = DoubleStream.flatten(new double[][] { { 1.0 }, { 2.0, 3.0 } }, -0.0, false).toArray();
+        assertEquals(Double.doubleToRawLongBits(-0.0), Double.doubleToRawLongBits(dFlat[1]));
+
+        // Jagged vertical flatten single non-empty row fast path
+        final int[][] oneRow = new int[100][];
+        oneRow[57] = new int[] { 7, 8, 9 };
+        assertArrayEquals(new int[] { 7, 8, 9 }, IntStream.flatten(oneRow, true).toArray());
+
+        // concat(int[]...) single array & O(chunks) supportsFailureAtomicAdvance
+        final IntIteratorEx arrConcat = IntStream.concat(new int[] { 1, 2 }, null, new int[0], new int[] { 3, 4, 5 }).iteratorEx();
+        assertTrue(arrConcat.supportsFailureAtomicAdvance());
+        arrConcat.advance(3);
+        assertArrayEquals(new int[] { 4, 5 }, arrConcat.toArray());
+
+        // concat(List<int[]>).count() failure recovery never corrupts cur/cursor to return negative count
+        final List<int[]> flakyCount = new ArrayList<int[]>() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public Iterator<int[]> iterator() {
+                return new Iterator<int[]>() {
+                    private int step = 0;
+                    private boolean threw = false;
+
+                    @Override
+                    public boolean hasNext() {
+                        if (step == 2 && !threw) {
+                            threw = true;
+                            throw new IllegalStateException("flaky");
+                        }
+                        return step < 3;
+                    }
+
+                    @Override
+                    public int[] next() {
+                        if (step == 0) {
+                            step++;
+                            return new int[] { 1, 2, 3, 4, 5 };
+                        } else if (step == 1) {
+                            step++;
+                            return new int[] { 10 };
+                        } else {
+                            step++;
+                            return new int[] { 20, 30 };
+                        }
+                    }
+                };
+            }
+        };
+        flakyCount.add(new int[] { 1 });
+        final IntIteratorEx flakyIt = IntStream.concat(flakyCount).iteratorEx();
+        for (int i = 0; i < 4; i++) {
+            flakyIt.nextInt();
+        }
+        assertThrows(IllegalStateException.class, flakyIt::count);
+        assertEquals(2L, flakyIt.count());
+
+        // Nested concat(Collection) 40 levels deep runs in O(d), not O(2^d)
+        IntStream nested = IntStream.of(0);
+        for (int i = 1; i <= 40; i++) {
+            nested = IntStream.concat(nested, IntStream.of(i));
+        }
+        assertEquals(41L, nested.count());
+
+        // k-way merge(Collection) prunes exhausted subtrees (O(N log k) instead of O(N * k))
+        final AtomicInteger emptyHasNextCalls = new AtomicInteger();
+        final List<IntStream> mergeInputs = new ArrayList<>();
+        for (int i = 0; i < 64; i++) {
+            mergeInputs.add(IntStream.of(new IntIterator() {
+                @Override
+                public boolean hasNext() {
+                    emptyHasNextCalls.incrementAndGet();
+                    return false;
+                }
+
+                @Override
+                public int nextInt() {
+                    throw new NoSuchElementException();
+                }
+            }));
+        }
+        mergeInputs.add(IntStream.range(0, 1000));
+        assertEquals(1000L, IntStream.merge(mergeInputs, (x, y) -> x <= y ? MergeResult.TAKE_FIRST : MergeResult.TAKE_SECOND).count());
+        assertTrue(emptyHasNextCalls.get() < 500, "Exhausted subtrees should be pruned once, got " + emptyHasNextCalls.get());
+
+        // ByteStream.of(InputStream) single-chunk toArray/toList and CharStream.of(CharSequence, k, k) empty range
+        final byte[] singleChunk = { 1, 2, 3, 4, 5 };
+        assertArrayEquals(singleChunk, ByteStream.of(new java.io.ByteArrayInputStream(singleChunk)).toArray());
+        assertArrayEquals(singleChunk, ByteStream.of(new java.io.ByteArrayInputStream(singleChunk)).toByteList().toArray());
+        assertFalse(CharStream.of("hello", 2, 2).isSorted());
+        assertEquals(0L, CharStream.of("hello", 2, 2).count());
     }
 }

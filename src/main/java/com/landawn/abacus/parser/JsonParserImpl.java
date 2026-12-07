@@ -82,9 +82,9 @@ import com.landawn.abacus.util.DoubleList;
 import com.landawn.abacus.util.EntityId;
 import com.landawn.abacus.util.EscapeUtil;
 import com.landawn.abacus.util.FloatList;
+import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.IOUtil;
 import com.landawn.abacus.util.IdentityHashSet;
-import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.ImmutableEntry;
 import com.landawn.abacus.util.Indexed;
 import com.landawn.abacus.util.IntList;
@@ -117,9 +117,9 @@ import com.landawn.abacus.util.Tuple.Tuple7;
 import com.landawn.abacus.util.Tuple.Tuple8;
 import com.landawn.abacus.util.Tuple.Tuple9;
 import com.landawn.abacus.util.cs;
-import com.landawn.abacus.util.stream.Stream;
 import com.landawn.abacus.util.u.Nullable;
 import com.landawn.abacus.util.u.Optional;
+import com.landawn.abacus.util.stream.Stream;
 
 /**
  * Internal implementation of JSON parser for serialization and deserialization operations.
@@ -278,7 +278,7 @@ class JsonParserImpl extends AbstractJsonParser {
         final JsonDeserConfig configToUse = check(config);
 
         if ((Strings.isEmpty(source) && configToUse.isReadNullToEmpty()) || (source != null && source.isEmpty())) {
-            return emptyOrDefault(targetType);
+            return emptyOrDefault(targetType, configToUse);
         } else if (source == null) {
             return targetType.defaultValue();
         }
@@ -480,7 +480,7 @@ class JsonParserImpl extends AbstractJsonParser {
         try {
             final JsonReader jr = JsonStringReader.parse(source, cbuf);
 
-            parse(source, jr, configToUse, Type.of(output.getClass()), output);
+            parse(source, jr, configToUse, mapType, output);
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         } finally {
@@ -566,7 +566,7 @@ class JsonParserImpl extends AbstractJsonParser {
                 } else if (targetType.isPrimitiveList()) {
                     return readPrimitiveList(jr, true, targetType);
                 } else {
-                    return (T) readNullToEmpty(targetType, rootScalarValue(targetType, source), config.isReadNullToEmpty());
+                    return (T) readNullToEmpty(targetType, rootScalarValue(targetType, source), config.isReadNullToEmpty(), config);
                 }
 
             case ENTITY:
@@ -681,11 +681,19 @@ class JsonParserImpl extends AbstractJsonParser {
         final Type<Object> type = Type.of(cls);
 
         if (isWrittenAsRawText(type)) {
-            return type.stringOf(obj);
+            return Strings.nullToEmpty(type.stringOf(obj));
         }
 
         final BufferedJsonWriter bw = Objectory.createBufferedJsonWriter();
+        final BufferedJsonWriter prevWriter = ACTIVE_WRITER.get();
+        final IdentityHashSet<Object> prevSerializedObjects = ACTIVE_SERIALIZED_OBJECTS.get();
         final IdentityHashSet<Object> serializedObjects = !configToUse.isCircularReferenceSupported() ? null : new IdentityHashSet<>();
+        ACTIVE_WRITER.set(bw);
+        if (serializedObjects != null) {
+            ACTIVE_SERIALIZED_OBJECTS.set(serializedObjects);
+        } else if (prevSerializedObjects != null) {
+            ACTIVE_SERIALIZED_OBJECTS.remove();
+        }
 
         try {
             write(obj, configToUse, serializedObjects, type, bw, false);
@@ -694,6 +702,18 @@ class JsonParserImpl extends AbstractJsonParser {
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         } finally {
+            if (prevWriter == null) {
+                ACTIVE_WRITER.remove();
+            } else {
+                ACTIVE_WRITER.set(prevWriter);
+            }
+            if (serializedObjects != null || prevSerializedObjects != null) {
+                if (prevSerializedObjects == null) {
+                    ACTIVE_SERIALIZED_OBJECTS.remove();
+                } else {
+                    ACTIVE_SERIALIZED_OBJECTS.set(prevSerializedObjects);
+                }
+            }
             Objectory.recycle(bw);
         }
     }
@@ -745,7 +765,7 @@ class JsonParserImpl extends AbstractJsonParser {
 
         if (isWrittenAsRawText(type)) {
             try {
-                IOUtil.write(type.stringOf(obj), output);
+                IOUtil.write(Strings.nullToEmpty(type.stringOf(obj)), output);
             } catch (final IOException e) {
                 throw new UncheckedIOException(e);
             }
@@ -800,7 +820,7 @@ class JsonParserImpl extends AbstractJsonParser {
 
         if (obj == null) {
             try {
-                IOUtil.write(Strings.EMPTY, output);
+                IOUtil.write(Strings.EMPTY, output, true);
             } catch (final IOException e) {
                 throw new UncheckedIOException(e);
             }
@@ -813,7 +833,7 @@ class JsonParserImpl extends AbstractJsonParser {
 
         if (isWrittenAsRawText(type)) {
             try {
-                IOUtil.write(type.stringOf(obj), output, true);
+                IOUtil.write(Strings.nullToEmpty(type.stringOf(obj)), output, true);
             } catch (final IOException e) {
                 throw new UncheckedIOException(e);
             }
@@ -822,14 +842,54 @@ class JsonParserImpl extends AbstractJsonParser {
         }
 
         final BufferedJsonWriter bw = Objectory.createBufferedJsonWriter(output);
+        final BufferedJsonWriter prevWriter = ACTIVE_WRITER.get();
+        final IdentityHashSet<Object> prevSerializedObjects = ACTIVE_SERIALIZED_OBJECTS.get();
         final IdentityHashSet<Object> serializedObjects = !configToUse.isCircularReferenceSupported() ? null : new IdentityHashSet<>();
+        ACTIVE_WRITER.set(bw);
+        if (serializedObjects != null) {
+            ACTIVE_SERIALIZED_OBJECTS.set(serializedObjects);
+        } else if (prevSerializedObjects != null) {
+            ACTIVE_SERIALIZED_OBJECTS.remove();
+        }
+
+        Throwable primaryFailure = null;
 
         try {
             write(obj, configToUse, serializedObjects, type, bw, true);
         } catch (final IOException e) {
-            throw new UncheckedIOException(e);
+            final UncheckedIOException unchecked = new UncheckedIOException(e);
+            primaryFailure = unchecked;
+            throw unchecked;
+        } catch (final Throwable t) {
+            primaryFailure = t;
+            throw t;
         } finally {
-            Objectory.recycle(bw);
+            if (prevWriter == null) {
+                ACTIVE_WRITER.remove();
+            } else {
+                ACTIVE_WRITER.set(prevWriter);
+            }
+            if (serializedObjects != null || prevSerializedObjects != null) {
+                if (prevSerializedObjects == null) {
+                    ACTIVE_SERIALIZED_OBJECTS.remove();
+                } else {
+                    ACTIVE_SERIALIZED_OBJECTS.set(prevSerializedObjects);
+                }
+            }
+            try {
+                // Keep Objectory.recycle(bw) in finally: moving it out of finally leaks the pooled writer/buffers
+                // on failure without preventing partial output (large payloads already flush once the buffer fills).
+                // Its flush must not mask the primary failure (as in the XML parsers' serialize(..., OutputStream)).
+                Objectory.recycle(bw);
+            } catch (final Throwable recycleFailure) {
+                if (primaryFailure != null) {
+                    if (recycleFailure != primaryFailure) {
+                        primaryFailure.addSuppressed(recycleFailure);
+                    }
+                } else {
+                    throw recycleFailure;
+                }
+            }
         }
     }
 
@@ -868,7 +928,7 @@ class JsonParserImpl extends AbstractJsonParser {
 
         if (obj == null) {
             try {
-                IOUtil.write(Strings.EMPTY, output);
+                IOUtil.write(Strings.EMPTY, output, true);
             } catch (final IOException e) {
                 throw new UncheckedIOException(e);
             }
@@ -881,7 +941,7 @@ class JsonParserImpl extends AbstractJsonParser {
 
         if (isWrittenAsRawText(type)) {
             try {
-                IOUtil.write(type.stringOf(obj), output, true);
+                IOUtil.write(Strings.nullToEmpty(type.stringOf(obj)), output, true);
             } catch (final IOException e) {
                 throw new UncheckedIOException(e);
             }
@@ -891,15 +951,69 @@ class JsonParserImpl extends AbstractJsonParser {
 
         final boolean isBufferedWriter = output instanceof BufferedJsonWriter;
         final BufferedJsonWriter bw = isBufferedWriter ? (BufferedJsonWriter) output : Objectory.createBufferedJsonWriter(output);
-        final IdentityHashSet<Object> serializedObjects = !configToUse.isCircularReferenceSupported() ? null : new IdentityHashSet<>();
+        final BufferedJsonWriter prevWriter = ACTIVE_WRITER.get();
+        final boolean isNestedIntoActiveWriter = isBufferedWriter && output == prevWriter;
+        final IdentityHashSet<Object> prevSerializedObjects = ACTIVE_SERIALIZED_OBJECTS.get();
+        final IdentityHashSet<Object> serializedObjects = !configToUse.isCircularReferenceSupported() ? null
+                : (isNestedIntoActiveWriter && prevSerializedObjects != null ? prevSerializedObjects : new IdentityHashSet<>());
+        final boolean updateSerializedObjects = !isNestedIntoActiveWriter ? (serializedObjects != null || prevSerializedObjects != null)
+                : (serializedObjects != null && serializedObjects != prevSerializedObjects);
+        if (!isNestedIntoActiveWriter) {
+            ACTIVE_WRITER.set(bw);
+        }
+        if (updateSerializedObjects) {
+            if (serializedObjects != null) {
+                ACTIVE_SERIALIZED_OBJECTS.set(serializedObjects);
+            } else {
+                ACTIVE_SERIALIZED_OBJECTS.remove();
+            }
+        }
+
+        Throwable primaryFailure = null;
 
         try {
-            write(obj, configToUse, serializedObjects, type, bw, true);
+            if (isNestedIntoActiveWriter) {
+                write(obj, configToUse, false, null, serializedObjects, bw);
+            } else {
+                write(obj, configToUse, serializedObjects, type, bw, true);
+            }
         } catch (final IOException e) {
-            throw new UncheckedIOException(e);
+            final UncheckedIOException unchecked = new UncheckedIOException(e);
+            primaryFailure = unchecked;
+            throw unchecked;
+        } catch (final Throwable t) {
+            primaryFailure = t;
+            throw t;
         } finally {
+            if (!isNestedIntoActiveWriter) {
+                if (prevWriter == null) {
+                    ACTIVE_WRITER.remove();
+                } else {
+                    ACTIVE_WRITER.set(prevWriter);
+                }
+            }
+            if (updateSerializedObjects) {
+                if (prevSerializedObjects == null) {
+                    ACTIVE_SERIALIZED_OBJECTS.remove();
+                } else {
+                    ACTIVE_SERIALIZED_OBJECTS.set(prevSerializedObjects);
+                }
+            }
             if (!isBufferedWriter) {
-                Objectory.recycle(bw);
+                try {
+                    // Keep Objectory.recycle(bw) in finally: moving it out of finally leaks the pooled writer/buffers
+                    // on failure without preventing partial output (large payloads already flush once the buffer fills).
+                    // Its flush must not mask the primary failure (as in the XML parsers' serialize(..., Writer)).
+                    Objectory.recycle(bw);
+                } catch (final Throwable recycleFailure) {
+                    if (primaryFailure != null) {
+                        if (recycleFailure != primaryFailure) {
+                            primaryFailure.addSuppressed(recycleFailure);
+                        }
+                    } else {
+                        throw recycleFailure;
+                    }
+                }
             }
         }
     }
@@ -923,7 +1037,9 @@ class JsonParserImpl extends AbstractJsonParser {
     @SuppressWarnings("rawtypes")
     protected void write(final Object obj, final JsonSerConfig config, final boolean isFirstCall, final String indentation,
             final IdentityHashSet<Object> serializedObjects, final BufferedJsonWriter bw) throws ParsingException, IOException {
-        if (serializedObjects != null && hasCircularReference(obj, serializedObjects, config, bw)) {
+        final Type<Object> type = Type.of(obj.getClass());
+
+        if (serializedObjects != null && hasCircularReference(obj, type, serializedObjects, config)) {
             // Write a null placeholder: the caller has already emitted the name/comma for this
             // value position, so returning silently would produce malformed JSON ("name": }).
             bw.write(NULL_CHAR_ARRAY);
@@ -931,7 +1047,6 @@ class JsonParserImpl extends AbstractJsonParser {
             return;
         }
 
-        final Type<Object> type = Type.of(obj.getClass());
         final SerializationType serializationType = type.serializationType();
 
         // Bounded-depth guard for structured values (same shape as NESTING_DEPTH on the deserialization
@@ -947,10 +1062,15 @@ class JsonParserImpl extends AbstractJsonParser {
             // Undo this level's increment: the finally block below is not reached from here, while the
             // outer levels unwind through theirs and restore the counter to zero at the root.
             depth[0]--;
+            if (serializedObjects != null) {
+                serializedObjects.remove(obj);
+            }
 
-            throw new ParsingException("Serialization nesting depth exceeded " + MAX_SERIALIZATION_DEPTH + " while writing "
-                    + ClassUtil.getClassName(obj.getClass()) + ": the object graph is probably circular (self reference). "
-                    + "Enable JsonSerConfig.setCircularReferenceSupported(true) to write repeated objects as null");
+            throw new ParsingException(
+                    "Serialization nesting depth exceeded " + MAX_SERIALIZATION_DEPTH + " while writing " + ClassUtil.getClassName(obj.getClass())
+                            + (config != null && config.isCircularReferenceSupported() ? " (exceeds maximum supported nesting depth)"
+                                    : ": the object graph is probably circular (self reference). "
+                                            + "Enable JsonSerConfig.setCircularReferenceSupported(true) to write repeated objects as null"));
         }
 
         try {
@@ -1040,6 +1160,15 @@ class JsonParserImpl extends AbstractJsonParser {
     /** Per-thread serialization nesting depth counter (used as a single-element mutable int). */
     private static final ThreadLocal<int[]> SERIALIZATION_DEPTH = ThreadLocal.withInitial(() -> new int[1]);
 
+    /** Per-thread active object-identity set so nested serializeTo/serialize calls share circular-reference tracking. */
+    private static final ThreadLocal<IdentityHashSet<Object>> ACTIVE_SERIALIZED_OBJECTS = new ThreadLocal<>();
+
+    private static final ThreadLocal<BufferedJsonWriter> ACTIVE_WRITER = new ThreadLocal<>();
+
+    // Propagates JsonDeserConfig across subclass overrides of protected readValue(...) without changing its signature
+    // or adding overhead to the standard JsonParserImpl path.
+    private static final ThreadLocal<JsonDeserConfig> SUBCLASS_READ_VALUE_CONFIG = new ThreadLocal<>();
+
     /**
      * Writes a root-level object to JSON, optionally omitting the enclosing brackets for serializable
      * array/collection/primitive-list root values when {@code config.isBracketRootValue()} is {@code false}.
@@ -1060,10 +1189,35 @@ class JsonParserImpl extends AbstractJsonParser {
         if (config.isBracketRootValue() || !type.isSerializable()) {
             write(obj, config, true, null, serializedObjects, type, bw, flush);
         } else {
-            if (type.isObjectArray()) {
-                writeArray(obj, config, true, null, serializedObjects, type, bw);
-            } else if (type.isCollection()) {
-                writeCollection((Collection<?>) obj, config, true, null, serializedObjects, type, bw);
+            if (type.isObjectArray() || type.isCollection()) {
+                if (serializedObjects != null && hasCircularReference(obj, type, serializedObjects, config)) {
+                    bw.write(NULL_CHAR_ARRAY);
+                    if (flush) {
+                        bw.flush();
+                    }
+                    return;
+                }
+                final int[] depth = SERIALIZATION_DEPTH.get();
+                if (++depth[0] > MAX_SERIALIZATION_DEPTH) {
+                    depth[0]--;
+                    if (serializedObjects != null) {
+                        serializedObjects.remove(obj);
+                    }
+                    throw new ParsingException(
+                            "Serialization nesting depth exceeded " + MAX_SERIALIZATION_DEPTH + " while writing " + ClassUtil.getClassName(obj.getClass()));
+                }
+                try {
+                    if (type.isObjectArray()) {
+                        writeArray(obj, config, true, null, serializedObjects, type, bw);
+                    } else {
+                        writeCollection((Collection<?>) obj, config, true, null, serializedObjects, type, bw);
+                    }
+                } finally {
+                    --depth[0];
+                    if (serializedObjects != null) {
+                        serializedObjects.remove(obj);
+                    }
+                }
             } else if (type.isPrimitiveArray()) {
                 writeArray(obj, config, true, null, serializedObjects, type, bw);
             } else if (type.isPrimitiveList()) {
@@ -1204,7 +1358,9 @@ class JsonParserImpl extends AbstractJsonParser {
             bw.write(COLON_SPACE_CHAR_ARRAY);
             bw.write(_BRACE_L);
 
-            nextIndentation += config.getIndentation();
+            if (isPrettyFormat) {
+                nextIndentation += config.getIndentation();
+            }
         }
 
         int cnt = 0;
@@ -1241,14 +1397,15 @@ class JsonParserImpl extends AbstractJsonParser {
             if (propValue == null) {
                 // writeNullToEmpty wins for the types that have an empty form ("" / [] / {}); a null
                 // number/boolean has none, so it falls through to the flag branch (0 / false) below.
-                if (writeNullToEmpty && (propInfo.type.isCharSequence() || propInfo.type.isCollection() || propInfo.type.isArray() || propInfo.type.isMap())) {
+                if (writeNullToEmpty && (propInfo.jsonXmlType.isCharSequence() || propInfo.jsonXmlType.isCollection() || propInfo.jsonXmlType.isArray()
+                        || propInfo.jsonXmlType.isMap())) {
                     if (quotePropName) {
                         bw.write(propInfo.jsonNameTags[nameTagIdx].quotedNameWithColon);
                     } else {
                         bw.write(propInfo.jsonNameTags[nameTagIdx].nameWithColon);
                     }
 
-                    writeNullToEmpty(bw, propInfo.type);
+                    writeNullToEmpty(bw, propInfo.jsonXmlType);
 
                 } else if (hasNullFlag) {
                     // writeNullStringAsEmpty / writeNullNumberAsZero / writeNullBooleanAsFalse: let the
@@ -1486,8 +1643,35 @@ class JsonParserImpl extends AbstractJsonParser {
     private static boolean isConfigSensitiveKeyType(final Type<?> keyType, final JsonSerConfig config) {
         return (config.isWriteLongAsString() && isWriteLongAsStringKeyType(keyType)) //
                 || (config.isWriteBigDecimalAsPlain() && BigDecimal.class.equals(keyType.javaType())) //
-                || (config.getDateTimeFormat() != DateTimeFormat.LONG
-                        && (keyType.isDate() || keyType.isCalendar() || keyType.isTemporal() || keyType.isJodaDateTime()));
+                || (config.getDateTimeFormat() != DateTimeFormat.LONG && isDateTimeKeyType(keyType));
+    }
+
+    private static boolean isDateTimeKeyType(final Type<?> keyType) {
+        return keyType.isDate() || keyType.isCalendar() || keyType.isTemporal() || keyType.isJodaDateTime()
+                || javax.xml.datatype.XMLGregorianCalendar.class.isAssignableFrom(keyType.javaType());
+    }
+
+    private static boolean isShortSignedDecimalInteger(final String str) {
+        if (Strings.isEmpty(str) || str.length() > 4) {
+            return false;
+        }
+
+        final int len = str.length();
+        final char first = str.charAt(0);
+        final int start = (first == '+' || first == '-') ? 1 : 0;
+
+        if (start == len) {
+            return false;
+        }
+
+        for (int i = start; i < len; i++) {
+            final char ch = str.charAt(i);
+            if (ch < '0' || ch > '9') {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**
@@ -2697,7 +2881,7 @@ class JsonParserImpl extends AbstractJsonParser {
         }
 
         final Type<Object> keyType = Type.of(key.getClass());
-        if (config.getDateTimeFormat() != null && (keyType.isDate() || keyType.isCalendar() || keyType.isTemporal() || keyType.isJodaDateTime())) {
+        if (config.getDateTimeFormat() != null && isDateTimeKeyType(keyType)) {
             final BufferedJsonWriter keyWriter = Objectory.createBufferedJsonWriter();
             try {
                 keyType.serializeTo(keyWriter, key, config);
@@ -2724,7 +2908,7 @@ class JsonParserImpl extends AbstractJsonParser {
 
         for (final Object e : c) {
             if (e != null) {
-                eleClass = e.getClass();
+                eleClass = e instanceof Enum<?> en ? en.getDeclaringClass() : e.getClass();
 
                 if ((cls == null) || eleClass.isAssignableFrom(cls)) {
                     cls = eleClass;
@@ -2785,7 +2969,7 @@ class JsonParserImpl extends AbstractJsonParser {
         final JsonDeserConfig configToUse = check(config);
 
         if ((Strings.isEmpty(source) && configToUse.isReadNullToEmpty()) || (source != null && source.isEmpty())) {
-            return emptyOrDefault(targetType);
+            return emptyOrDefault(targetType, configToUse);
         } else if (source == null) {
             return targetType.defaultValue();
         }
@@ -2890,7 +3074,7 @@ class JsonParserImpl extends AbstractJsonParser {
         final JsonDeserConfig configToUse = check(config);
 
         if ((Strings.isEmpty(source) && configToUse.isReadNullToEmpty()) || (source != null && fromIndex == toIndex)) {
-            return emptyOrDefault(targetType);
+            return emptyOrDefault(targetType, configToUse);
         } else if (source == null) {
             return targetType.defaultValue();
         }
@@ -2903,8 +3087,10 @@ class JsonParserImpl extends AbstractJsonParser {
 
         try {
             final JsonReader jr = JsonStringReader.parse(source, fromIndex, toIndex, cbuf);
-
-            Object sourceToUse = fromIndex == 0 && toIndex == N.len(source) ? source : CharBuffer.wrap(source, fromIndex, toIndex);
+            final boolean needsScalarSource = targetType.serializationType() == SerializationType.SERIALIZABLE && !targetType.isArray()
+                    && !targetType.isCollection() && !targetType.isPrimitiveList();
+            final Object sourceToUse = !needsScalarSource || (fromIndex == 0 && toIndex == N.len(source)) ? source
+                    : CharBuffer.wrap(source, fromIndex, toIndex);
             return read(sourceToUse, jr, configToUse, targetType.javaType(), targetType);
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
@@ -3231,7 +3417,7 @@ class JsonParserImpl extends AbstractJsonParser {
             final String text = readRootText(source);
 
             // An empty source reads like the empty String in deserialize(String, JsonDeserConfig, Type).
-            return text.isEmpty() ? emptyOrDefault(targetType) : readRootScalar(text, configToUse, targetType);
+            return text.isEmpty() ? emptyOrDefault(targetType, configToUse) : readRootScalar(text, configToUse, targetType);
         }
 
         final char[] rbuf = Objectory.createCharArrayBuffer();
@@ -3257,7 +3443,7 @@ class JsonParserImpl extends AbstractJsonParser {
                 }
 
                 if (n < 0) {
-                    return emptyOrDefault(targetType);
+                    return emptyOrDefault(targetType, configToUse);
                 } else if (n == 0) {
                     // Two 0-char reads in a row without end of input: the Reader violates its contract (a read of a
                     // non-empty buffer blocks or returns -1). Reject it instead of reading it as empty input.
@@ -3321,6 +3507,15 @@ class JsonParserImpl extends AbstractJsonParser {
         }
     }
 
+    private static final JsonDeserConfig VALIDATE_CONFIG = new JsonDeserConfig();
+
+    /**
+     * {@inheritDoc}
+     *
+     * @param source the JSON text to validate (may be {@code null} or empty, both treated as valid empty input)
+     * @throws ParsingException if {@code source} is not valid JSON
+     * @throws UncheckedIOException if an unexpected I/O failure occurs while reading {@code source}
+     */
     @Override
     public void validate(final String source) throws ParsingException, UncheckedIOException {
         if (Strings.isEmpty(source)) {
@@ -3332,14 +3527,13 @@ class JsonParserImpl extends AbstractJsonParser {
             final JsonReader jr = JsonStringReader.parse(source, cbuf);
             final int token = jr.nextToken();
             checkNoTextBeforeRoot(jr, token);
-            final JsonDeserConfig config = new JsonDeserConfig();
             if (token == START_BRACE) {
-                readMap(jr, config, null, false, Map.class, null, null, true);
+                readMap(jr, VALIDATE_CONFIG, null, false, Map.class, null, null, true);
             } else if (token == START_BRACKET) {
-                readCollection(jr, config, null, null, false, List.class, null, null, true);
+                readCollection(jr, VALIDATE_CONFIG, null, null, false, List.class, null, null, true);
             } else {
                 // Retain the generic root's conversion and error behavior outside structured input.
-                deserialize(source, config, Object.class);
+                deserialize(source, VALIDATE_CONFIG, Object.class);
                 return;
             }
             verifyEndOfInput(jr);
@@ -3386,42 +3580,46 @@ class JsonParserImpl extends AbstractJsonParser {
         }
 
         final boolean bracketed = firstToken == START_BRACKET;
-        final StringBuilder text = new StringBuilder();
-        if (bracketed) {
-            text.append('[');
-        }
-
-        boolean quotedValueComplete = false;
-        for (int token = bracketed ? jr.nextToken(strType) : firstToken;; token = jr.nextToken(strType)) {
-            switch (token) {
-                case START_DOUBLE_QUOTE, START_SINGLE_QUOTE:
-                    if (quotedValueComplete || jr.hasText()) {
-                        throw new ParsingException("A comma is required between primitive-list elements", token);
-                    }
-                    break;
-                case END_DOUBLE_QUOTE, END_SINGLE_QUOTE:
-                    quotedValueComplete = true;
-                    break;
-                case COMMA:
-                    if (quotedValueComplete && jr.hasText()) {
-                        throw new ParsingException("A comma is required between primitive-list elements", token);
-                    }
-                    quotedValueComplete = false;
-                    break;
-                case END_BRACKET, EOF:
-                    if (bracketed != (token == END_BRACKET)) {
-                        throw new ParsingException("Mismatched primitive-list brackets", token);
-                    }
-                    if (quotedValueComplete && jr.hasText()) {
-                        throw new ParsingException("A comma is required between primitive-list elements", token);
-                    }
-                    appendJsonRawToken(text, jr, token);
-                    return targetType.valueOf(text.toString());
-                default:
-                    throw new ParsingException("Unexpected structure in primitive list", token);
+        final StringBuilder text = Objectory.createStringBuilder();
+        try {
+            if (bracketed) {
+                text.append('[');
             }
-            // Preserve numeric spellings and quotation for the list type's own valueOf: CharList keeps single digits, for example.
-            appendJsonRawToken(text, jr, token);
+
+            boolean quotedValueComplete = false;
+            for (int token = bracketed ? jr.nextToken(strType) : firstToken;; token = jr.nextToken(strType)) {
+                switch (token) {
+                    case START_DOUBLE_QUOTE, START_SINGLE_QUOTE:
+                        if (quotedValueComplete || jr.hasText()) {
+                            throw new ParsingException("A comma is required between primitive-list elements", token);
+                        }
+                        break;
+                    case END_DOUBLE_QUOTE, END_SINGLE_QUOTE:
+                        quotedValueComplete = true;
+                        break;
+                    case COMMA:
+                        if (quotedValueComplete && jr.hasText()) {
+                            throw new ParsingException("A comma is required between primitive-list elements", token);
+                        }
+                        quotedValueComplete = false;
+                        break;
+                    case END_BRACKET, EOF:
+                        if (bracketed != (token == END_BRACKET)) {
+                            throw new ParsingException("Mismatched primitive-list brackets", token);
+                        }
+                        if (quotedValueComplete && jr.hasText()) {
+                            throw new ParsingException("A comma is required between primitive-list elements", token);
+                        }
+                        appendJsonRawToken(text, jr, token);
+                        return targetType.valueOf(text.toString());
+                    default:
+                        throw new ParsingException("Unexpected structure in primitive list", token);
+                }
+                // Preserve numeric spellings and quotation for the list type's own valueOf: CharList keeps single digits, for example.
+                appendJsonRawToken(text, jr, token);
+            }
+        } finally {
+            Objectory.recycle(text);
         }
     }
 
@@ -3573,9 +3771,11 @@ class JsonParserImpl extends AbstractJsonParser {
                 } else if (targetType.isPrimitiveList()) {
                     return readPrimitiveList(jr, isFirstCall, targetType);
                 } else {
-                    return (T) readNullToEmpty(targetType, rootScalarValue(targetType,
-                            source instanceof String ? (String) source : (source instanceof Reader ? readRootText((Reader) source) : source.toString())),
-                            config.isReadNullToEmpty());
+                    return (T) readNullToEmpty(targetType,
+                            rootScalarValue(targetType,
+                                    source instanceof String ? (String) source
+                                            : (source instanceof Reader ? readRootText((Reader) source) : source.toString())),
+                            config.isReadNullToEmpty(), config);
                 }
 
             case ENTITY:
@@ -3652,18 +3852,6 @@ class JsonParserImpl extends AbstractJsonParser {
         // dynamically, so only the concrete built-in configuration can prove wire names unnecessary.
         final boolean needsWireName = hasValueTypes || ignoredClassPropNames != null || config.getClass() != JsonDeserConfig.class || config.hasPropHandlers();
         final BeanInfo beanInfo = ParserUtil.getBeanInfo(targetType.reflectType());
-        final Object result = beanInfo.createBeanResult();
-
-        PropInfo propInfo = null;
-        String propName = null;
-        Object propValue = null;
-        boolean isPropName = true;
-        boolean propNameComplete = false;
-        boolean valueComplete = false;
-        boolean commaJustRead = false;
-        Type<Object> propType = null;
-        // Whether the current property is in ignoredPropNames, by its JSON name or by the bean property it resolved to.
-        boolean isIgnoredProp = false;
 
         final int firstToken = isFirstCall ? jr.nextToken() : START_BRACE;
 
@@ -3678,6 +3866,19 @@ class JsonParserImpl extends AbstractJsonParser {
 
             return null; // result;
         }
+
+        final Object result = beanInfo.createBeanResult();
+
+        PropInfo propInfo = null;
+        String propName = null;
+        Object propValue = null;
+        boolean isPropName = true;
+        boolean propNameComplete = false;
+        boolean valueComplete = false;
+        boolean commaJustRead = false;
+        Type<Object> propType = null;
+        // Whether the current property is in ignoredPropNames, by its JSON name or by the bean property it resolved to.
+        boolean isIgnoredProp = false;
 
         // for (int token = firstToken == START_BRACE ? jr.nextToken() :
         // firstToken;; token = isPropName ? jr.nextNameToken() :
@@ -3737,7 +3938,7 @@ class JsonParserImpl extends AbstractJsonParser {
                         if (propInfo == null || propInfo.jsonXmlExpose == JsonXmlField.Direction.SERIALIZE_ONLY || isIgnoredProp) {
                             // ignore.
                         } else {
-                            propValue = readValue(jr, readNullToEmpty, propInfo, propType == null ? propInfo.jsonXmlType : propType);
+                            propValue = readValue(jr, readNullToEmpty, propInfo, propType == null ? propInfo.jsonXmlType : propType, config);
                             setPropValue(propInfo, propValue, result, ignoreNullOrEmpty);
                         }
                     }
@@ -3816,7 +4017,7 @@ class JsonParserImpl extends AbstractJsonParser {
                             if (propInfo == null || propInfo.jsonXmlExpose == JsonXmlField.Direction.SERIALIZE_ONLY || isIgnoredProp) {
                                 // ignore.
                             } else {
-                                propValue = readValue(jr, readNullToEmpty, propInfo, propType == null ? propInfo.jsonXmlType : propType);
+                                propValue = readValue(jr, readNullToEmpty, propInfo, propType == null ? propInfo.jsonXmlType : propType, config);
                                 setPropValue(propInfo, propValue, result, ignoreNullOrEmpty);
                             }
                         }
@@ -3835,7 +4036,7 @@ class JsonParserImpl extends AbstractJsonParser {
                     }
 
                     if (propInfo == null || propInfo.jsonXmlExpose == JsonXmlField.Direction.SERIALIZE_ONLY || isIgnoredProp) {
-                        readMap(jr, defaultJsonDeserConfig, null, false, Map.class, null, null, true);
+                        readDiscardedNestedValue(jr, defaultJsonDeserConfig, null, null, START_BRACE);
                     } else {
                         if (propInfo.isJsonRawValue && propInfo.jsonXmlType.isCharSequence()) {
                             propValue = readRawJsonValue(jr, START_BRACE, propInfo.name);
@@ -3862,8 +4063,8 @@ class JsonParserImpl extends AbstractJsonParser {
 
                     if (propInfo == null || propInfo.jsonXmlExpose == JsonXmlField.Direction.SERIALIZE_ONLY || isIgnoredProp) {
                         // A known but discarded property resolves its handler like a matched one: JSON key first, then Java name.
-                        readCollection(jr, defaultJsonDeserConfig, null, propInfo != null ? beanPropHandler(config, propName, propInfo)
-                                : Strings.isEmpty(propName) ? null : config.getPropHandler(propName), false, List.class, null, null, true);
+                        readDiscardedNestedValue(jr, defaultJsonDeserConfig, propInfo != null ? beanPropHandler(config, propName, propInfo)
+                                : Strings.isEmpty(propName) ? null : config.getPropHandler(propName), null, START_BRACKET);
                     } else {
                         if (propInfo.isJsonRawValue && propInfo.jsonXmlType.isCharSequence()) {
                             propValue = readRawJsonValue(jr, START_BRACKET, propInfo.name);
@@ -3893,7 +4094,7 @@ class JsonParserImpl extends AbstractJsonParser {
                             if (propInfo == null || propInfo.jsonXmlExpose == JsonXmlField.Direction.SERIALIZE_ONLY || isIgnoredProp) {
                                 // ignore.
                             } else {
-                                propValue = readValue(jr, readNullToEmpty, propInfo, propType == null ? propInfo.jsonXmlType : propType);
+                                propValue = readValue(jr, readNullToEmpty, propInfo, propType == null ? propInfo.jsonXmlType : propType, config);
                                 setPropValue(propInfo, propValue, result, ignoreNullOrEmpty);
                             }
                         }
@@ -4000,7 +4201,7 @@ class JsonParserImpl extends AbstractJsonParser {
 
     @SuppressWarnings("unchecked")
     private <T> T readRootScalar(final String source, final JsonDeserConfig config, final Type<? extends T> targetType) {
-        return (T) readNullToEmpty(targetType, rootScalarValue(targetType, source), config.isReadNullToEmpty());
+        return (T) readNullToEmpty(targetType, rootScalarValue(targetType, source), config.isReadNullToEmpty(), config);
     }
 
     /**
@@ -4131,7 +4332,7 @@ class JsonParserImpl extends AbstractJsonParser {
     // Materialized typed values still undergo null/empty filtering: their size/isEmpty methods may be application code.
     private Object readDiscardedNestedValue(final JsonReader jr, final JsonDeserConfig config, final BiConsumer<? super Collection<Object>, ?> handler,
             final Type<?> type, final int token) throws IOException {
-        if (!type.isObject()) {
+        if (type != null && !type.isObject()) {
             return token == START_BRACE ? readBracedValue(jr, config, type) : readBracketedValue(jr, config, handler, type);
         }
 
@@ -4323,7 +4524,7 @@ class JsonParserImpl extends AbstractJsonParser {
                 throw new ParsingException("Can't parse: " + jr.getText(), firstToken);
             }
 
-            return discard ? null : (T) creatorAndConverter._2.apply(result);
+            return discard ? null : output != null ? (T) result : (T) creatorAndConverter._2.apply(result);
         }
 
         for (int token = firstToken == START_BRACE ? jr.nextToken() : firstToken;; token = jr.nextToken()) {
@@ -4343,18 +4544,18 @@ class JsonParserImpl extends AbstractJsonParser {
                 case END_DOUBLE_QUOTE, END_SINGLE_QUOTE:
 
                     if (isKey) {
-                        key = isStringKey && !jr.hasText() ? "" : readValue(jr, readNullToEmpty, keyType);
-                        propName = isStringKey ? (String) key : needsKeyName ? (key == null ? "null" : key.toString()) : null;
+                        key = isStringKey && !jr.hasText() ? "" : readValue(jr, readNullToEmpty, keyType, config);
+                        propName = isStringKey ? (String) key : (needsKeyName && key != null ? key.toString() : null);
                         propType = hasValueTypes ? config.getValueType(propName, valueType) : valueType;
                         keyComplete = true;
                         commaJustRead = false;
                     } else {
-                        if (key != null && ignoredClassPropNames != null && ignoredClassPropNames.contains(key.toString())) {
+                        if (propName != null && ignoredClassPropNames != null && ignoredClassPropNames.contains(propName)) {
                             // ignore.
                         } else if (canSkipDiscardedQuotedValue(jr, config, propType, discard)) {
                             value = null;
                         } else {
-                            value = readValue(jr, readNullToEmpty, propType);
+                            value = readValue(jr, readNullToEmpty, propType, config);
 
                             if ((!ignoreNullOrEmpty || !isNullOrEmptyValue(propType, value)) && !discard) {
                                 result.put(key, value);
@@ -4378,8 +4579,8 @@ class JsonParserImpl extends AbstractJsonParser {
                                 throw new ParsingException("A colon is required immediately after a JSON object key", token);
                             }
                         } else if (jr.hasText()) {
-                            key = readValue(jr, readNullToEmpty, keyType);
-                            propName = isStringKey ? (String) key : needsKeyName ? (key == null ? "null" : key.toString()) : null;
+                            key = readValue(jr, readNullToEmpty, keyType, config);
+                            propName = isStringKey ? (String) key : (needsKeyName && key != null ? key.toString() : null);
                             propType = hasValueTypes ? config.getValueType(propName, valueType) : valueType;
                         } else {
                             throw new ParsingException("A JSON object key is required before a colon", token);
@@ -4413,10 +4614,10 @@ class JsonParserImpl extends AbstractJsonParser {
 
                             valueComplete = false;
                         } else if (jr.hasText()) {
-                            if (key != null && ignoredClassPropNames != null && ignoredClassPropNames.contains(key.toString())) {
+                            if (propName != null && ignoredClassPropNames != null && ignoredClassPropNames.contains(propName)) {
                                 // ignore.
                             } else {
-                                value = readValue(jr, readNullToEmpty, propType);
+                                value = readValue(jr, readNullToEmpty, propType, config);
 
                                 if ((!ignoreNullOrEmpty || !isNullOrEmptyValue(propType, value)) && !discard) {
                                     result.put(key, value);
@@ -4435,7 +4636,7 @@ class JsonParserImpl extends AbstractJsonParser {
                         }
 
                         key = readBracedValue(jr, config, keyType);
-                        propName = isStringKey ? (String) key : needsKeyName ? (key == null ? "null" : key.toString()) : null;
+                        propName = isStringKey ? (String) key : (needsKeyName && key != null ? key.toString() : null);
                         propType = hasValueTypes ? config.getValueType(propName, valueType) : valueType;
                         keyComplete = true;
                         commaJustRead = false;
@@ -4445,7 +4646,7 @@ class JsonParserImpl extends AbstractJsonParser {
                         }
 
                         if (propName != null && ignoredClassPropNames != null && ignoredClassPropNames.contains(propName)) {
-                            readMap(jr, defaultJsonDeserConfig, null, false, Map.class, null, null, true);
+                            readDiscardedNestedValue(jr, defaultJsonDeserConfig, null, null, START_BRACE);
                         } else {
                             //noinspection DataFlowIssue
                             value = discard ? readDiscardedNestedValue(jr, config, null, propType, START_BRACE) : readBracedValue(jr, config, propType);
@@ -4468,7 +4669,7 @@ class JsonParserImpl extends AbstractJsonParser {
                         }
 
                         key = readBracketedValue(jr, config, null, keyType);
-                        propName = isStringKey ? (String) key : needsKeyName ? (key == null ? "null" : key.toString()) : null;
+                        propName = isStringKey ? (String) key : (needsKeyName && key != null ? key.toString() : null);
                         propType = hasValueTypes ? config.getValueType(propName, valueType) : valueType;
                         keyComplete = true;
                         commaJustRead = false;
@@ -4477,14 +4678,12 @@ class JsonParserImpl extends AbstractJsonParser {
                             throw new ParsingException("A comma is required between JSON object properties", token);
                         }
 
+                        final BiConsumer<? super Collection<Object>, ?> handler = key instanceof String && Strings.isNotEmpty((String) key)
+                                ? config.getPropHandler((String) key)
+                                : null;
                         if (propName != null && ignoredClassPropNames != null && ignoredClassPropNames.contains(propName)) {
-                            readCollection(jr, defaultJsonDeserConfig, null, Strings.isEmpty(propName) ? null : config.getPropHandler(propName), false,
-                                    List.class, null, null, true);
+                            readDiscardedNestedValue(jr, defaultJsonDeserConfig, handler, null, START_BRACKET);
                         } else {
-                            //noinspection DataFlowIssue
-                            final BiConsumer<? super Collection<Object>, ?> handler = key instanceof String && Strings.isNotEmpty((String) key)
-                                    ? config.getPropHandler((String) key)
-                                    : null;
                             // XML checks whether a per-key override may change this array's element type. Ordinary
                             // JSON keeps the type already resolved above, without calling custom configuration getters again.
                             final Type<?> bracketedType = hasValueTypes ? bracketedValueType(propType, valueType, config, propName) : propType;
@@ -4513,10 +4712,10 @@ class JsonParserImpl extends AbstractJsonParser {
                         throw new ParsingException("A comma is required between JSON object properties", token);
                     } else {
                         if (!valueComplete && jr.hasText()) {
-                            if (key != null && ignoredClassPropNames != null && ignoredClassPropNames.contains(key.toString())) {
+                            if (propName != null && ignoredClassPropNames != null && ignoredClassPropNames.contains(propName)) {
                                 // ignore.
                             } else {
-                                value = readValue(jr, readNullToEmpty, propType);
+                                value = readValue(jr, readNullToEmpty, propType, config);
 
                                 if ((!ignoreNullOrEmpty || !isNullOrEmptyValue(propType, value)) && !discard) {
                                     result.put(key, value);
@@ -4525,7 +4724,7 @@ class JsonParserImpl extends AbstractJsonParser {
                         }
                     }
 
-                    return discard ? null : (T) creatorAndConverter._2.apply(result);
+                    return discard ? null : output != null ? (T) result : (T) creatorAndConverter._2.apply(result);
 
                 default:
                     throw new ParsingException(getErrorMsg(jr, token), token);
@@ -4605,7 +4804,7 @@ class JsonParserImpl extends AbstractJsonParser {
 
         if (firstToken == EOF) {
             if (!jr.hasText()) {
-                return emptyOrDefault(targetType);
+                return output != null ? (T) output : emptyOrDefault(targetType, config);
             }
 
             //    if (isFirstCall && N.notEmpty(jr.getText())) {
@@ -4614,7 +4813,7 @@ class JsonParserImpl extends AbstractJsonParser {
             //
             //    return null; // (T) (a == null ? N.newArray(targetClass.getComponentType(), 0) : a);
 
-            final Object value = readValue(jr, readNullToEmpty, eleType);
+            final Object value = readValue(jr, readNullToEmpty, eleType, config);
             final boolean keepValue = !ignoreNullOrEmpty || !isNullOrEmptyValue(eleType, value);
 
             if (output == null) {
@@ -4636,7 +4835,7 @@ class JsonParserImpl extends AbstractJsonParser {
             if (keepValue) {
                 // The caller owns this array. Replacing it would silently discard the value in parseInto.
                 // Use the same capacity check supplied by array assignment in the bracketed-input path.
-                output[0] = value;
+                storeArrayElement(output, 0, value, targetType);
             }
 
             return (T) output;
@@ -4662,7 +4861,7 @@ class JsonParserImpl extends AbstractJsonParser {
 
                         case END_DOUBLE_QUOTE, END_SINGLE_QUOTE:
 
-                            value = readValue(jr, readNullToEmpty, eleType);
+                            value = readValue(jr, readNullToEmpty, eleType, config);
 
                             if (!ignoreNullOrEmpty || !isNullOrEmptyValue(eleType, value)) {
                                 c = addArrayElement(c, value, targetType, eleType);
@@ -4681,7 +4880,7 @@ class JsonParserImpl extends AbstractJsonParser {
 
                                 valueComplete = false;
                             } else if (jr.hasText() || preToken == COMMA || (preToken == START_BRACKET && c.size() == 0)) {
-                                value = readValue(jr, readNullToEmpty, eleType);
+                                value = readValue(jr, readNullToEmpty, eleType, config);
 
                                 if (!ignoreNullOrEmpty || !isNullOrEmptyValue(eleType, value)) {
                                     c = addArrayElement(c, value, targetType, eleType);
@@ -4729,7 +4928,7 @@ class JsonParserImpl extends AbstractJsonParser {
                             } else if (valueComplete && jr.hasText()) {
                                 throw new ParsingException("A comma is required between JSON array elements", token);
                             } else if (!valueComplete && (jr.hasText() || preToken == COMMA)) {
-                                value = readValue(jr, readNullToEmpty, eleType);
+                                value = readValue(jr, readNullToEmpty, eleType, config);
 
                                 if (!ignoreNullOrEmpty || !isNullOrEmptyValue(eleType, value)) {
                                     c = addArrayElement(c, value, targetType, eleType);
@@ -4765,10 +4964,10 @@ class JsonParserImpl extends AbstractJsonParser {
 
                     case END_DOUBLE_QUOTE, END_SINGLE_QUOTE:
 
-                        value = readValue(jr, readNullToEmpty, eleType);
+                        value = readValue(jr, readNullToEmpty, eleType, config);
 
                         if (!ignoreNullOrEmpty || !isNullOrEmptyValue(eleType, value)) {
-                            output[idx++] = value;
+                            storeArrayElement(output, idx++, value, targetType);
                         }
 
                         valueComplete = true;
@@ -4784,10 +4983,10 @@ class JsonParserImpl extends AbstractJsonParser {
 
                             valueComplete = false;
                         } else if (jr.hasText() || preToken == COMMA || (preToken == START_BRACKET && idx == 0)) {
-                            value = readValue(jr, readNullToEmpty, eleType);
+                            value = readValue(jr, readNullToEmpty, eleType, config);
 
                             if (!ignoreNullOrEmpty || !isNullOrEmptyValue(eleType, value)) {
-                                output[idx++] = value;
+                                storeArrayElement(output, idx++, value, targetType);
                             }
                         }
 
@@ -4802,7 +5001,7 @@ class JsonParserImpl extends AbstractJsonParser {
                         value = readBracedValue(jr, config, eleType);
 
                         if (!ignoreNullOrEmpty || !isNullOrEmptyValue(eleType, value)) {
-                            output[idx++] = value;
+                            storeArrayElement(output, idx++, value, targetType);
                         }
 
                         valueComplete = true;
@@ -4818,7 +5017,7 @@ class JsonParserImpl extends AbstractJsonParser {
                         value = readBracketedValue(jr, config, null, eleType);
 
                         if (!ignoreNullOrEmpty || !isNullOrEmptyValue(eleType, value)) {
-                            output[idx++] = value;
+                            storeArrayElement(output, idx++, value, targetType);
                         }
 
                         valueComplete = true;
@@ -4832,10 +5031,10 @@ class JsonParserImpl extends AbstractJsonParser {
                         } else if (valueComplete && jr.hasText()) {
                             throw new ParsingException("A comma is required between JSON array elements", token);
                         } else if (!valueComplete && (jr.hasText() || preToken == COMMA)) {
-                            value = readValue(jr, readNullToEmpty, eleType);
+                            value = readValue(jr, readNullToEmpty, eleType, config);
 
                             if (!ignoreNullOrEmpty || !isNullOrEmptyValue(eleType, value)) {
-                                output[idx++] = value;
+                                storeArrayElement(output, idx++, value, targetType);
                             }
                         }
 
@@ -4845,6 +5044,15 @@ class JsonParserImpl extends AbstractJsonParser {
                         throw new ParsingException(getErrorMsg(jr, token), token);
                 }
             }
+        }
+    }
+
+    private static void storeArrayElement(final Object[] output, final int index, final Object value, final Type<?> targetType) {
+        try {
+            output[index] = value;
+        } catch (final ArrayStoreException e) {
+            throw new ParsingException("Cannot store " + (value == null ? "null" : ClassUtil.getCanonicalClassName(value.getClass())) + " into "
+                    + (targetType == null ? ClassUtil.getCanonicalClassName(output.getClass()) : targetType.name()), e);
         }
     }
 
@@ -4869,7 +5077,7 @@ class JsonParserImpl extends AbstractJsonParser {
      */
     private static List<Object> addArrayElement(final List<Object> c, final Object value, final Type<?> arrayType, final Type<?> eleType) {
         if (c.size() == PRIMITIVE_ARRAY_BUFFER_THRESHOLD && !(c instanceof PrimitiveJsonBuffer)) {
-            final PrimitiveJsonBuffer primitive = PrimitiveJsonBuffer.create(arrayType, eleType);
+            final PrimitiveJsonBuffer primitive = PrimitiveJsonBuffer.create(arrayType, eleType, PRIMITIVE_ARRAY_BUFFER_THRESHOLD * 2);
 
             if (primitive != null) {
                 for (int i = 0, size = c.size(); i < size; i++) {
@@ -4962,7 +5170,7 @@ class JsonParserImpl extends AbstractJsonParser {
 
         if (firstToken == EOF) {
             if (!jr.hasText()) {
-                return emptyOrDefault(targetType);
+                return discard ? null : output != null ? (T) result : (T) creatorAndConverter._2.apply(result);
             }
 
             //    if (isFirstCall && N.notEmpty(jr.getText())) {
@@ -4971,14 +5179,14 @@ class JsonParserImpl extends AbstractJsonParser {
             //
             //    return null; // (T) result;
 
-            value = readValue(jr, readNullToEmpty, eleType);
+            value = readValue(jr, readNullToEmpty, eleType, config);
 
             if ((!ignoreNullOrEmpty || !isNullOrEmptyValue(eleType, value)) && !discard) {
                 // result.add(propValue);
                 propHandlerToUse.accept(result, value);
             }
 
-            return discard ? null : (T) creatorAndConverter._2.apply(result);
+            return discard ? null : output != null ? (T) result : (T) creatorAndConverter._2.apply(result);
         }
 
         for (int preToken = firstToken, token = firstToken == START_BRACKET ? jr.nextToken() : firstToken;; preToken = token, token = jr.nextToken(eleType)) {
@@ -4993,7 +5201,7 @@ class JsonParserImpl extends AbstractJsonParser {
 
                 case END_DOUBLE_QUOTE, END_SINGLE_QUOTE:
 
-                    value = skipQuotedValues ? null : readValue(jr, readNullToEmpty, eleType);
+                    value = skipQuotedValues ? null : readValue(jr, readNullToEmpty, eleType, config);
 
                     if ((!ignoreNullOrEmpty || !isNullOrEmptyValue(eleType, value)) && !discard) {
                         // result.add(propValue);
@@ -5016,7 +5224,7 @@ class JsonParserImpl extends AbstractJsonParser {
                         // preToken == START_BRACKET without a complete value only on the first element: a leading
                         // empty element. Not gated on result.size(), which counts a parseInto output's existing
                         // elements and dropped the leading empty element for a non-empty target (readArray uses idx).
-                        value = readValue(jr, readNullToEmpty, eleType);
+                        value = readValue(jr, readNullToEmpty, eleType, config);
 
                         if ((!ignoreNullOrEmpty || !isNullOrEmptyValue(eleType, value)) && !discard) {
                             // result.add(propValue);
@@ -5067,7 +5275,7 @@ class JsonParserImpl extends AbstractJsonParser {
                     } else if (valueComplete && jr.hasText()) {
                         throw new ParsingException("A comma is required between JSON array elements", token);
                     } else if (!valueComplete && (jr.hasText() || preToken == COMMA)) {
-                        value = readValue(jr, readNullToEmpty, eleType);
+                        value = readValue(jr, readNullToEmpty, eleType, config);
 
                         if ((!ignoreNullOrEmpty || !isNullOrEmptyValue(eleType, value)) && !discard) {
                             // result.add(propValue);
@@ -5075,7 +5283,7 @@ class JsonParserImpl extends AbstractJsonParser {
                         }
                     }
 
-                    return discard ? null : (T) creatorAndConverter._2.apply(result);
+                    return discard ? null : output != null ? (T) result : (T) creatorAndConverter._2.apply(result);
 
                 default:
                     throw new ParsingException(getErrorMsg(jr, token), token);
@@ -5168,7 +5376,7 @@ class JsonParserImpl extends AbstractJsonParser {
                         throw new ParsingException(getErrorMsg(jr, token), token);
                     }
 
-                    final Map<String, Object> props = readMap(jr, config, null, false, Map.class, null, null);
+                    final Map<String, Object> props = readMap(jr, entityPropsConfig(config), propsMapType, false, Map.class, propsMapType, null);
 
                     mapEntity.set(props);
                     valueRead = true;
@@ -5277,7 +5485,7 @@ class JsonParserImpl extends AbstractJsonParser {
                         throw new ParsingException(getErrorMsg(jr, token), token);
                     }
 
-                    final Map<String, Object> props = readMap(jr, config, null, false, Map.class, null, null);
+                    final Map<String, Object> props = readMap(jr, entityPropsConfig(config), propsMapType, false, Map.class, propsMapType, null);
 
                     entityId.set(props);
                     valueRead = true;
@@ -5299,6 +5507,19 @@ class JsonParserImpl extends AbstractJsonParser {
                     throw new ParsingException(getErrorMsg(jr, token), token);
             }
         }
+    }
+
+    private JsonDeserConfig entityPropsConfig(final JsonDeserConfig config) {
+        if (config == null || !config.hasSynthesizedMapTypes) {
+            return config;
+        }
+        final JsonDeserConfig copy = config.copy();
+        copy.hasSynthesizedMapTypes = false;
+        copy.userMapKeyType = null;
+        copy.userMapValueType = null;
+        copy.setMapKeyType(config.userMapKeyType);
+        copy.setMapValueType(config.userMapValueType);
+        return copy.setMapKeyType(nestedMapType(strType, copy, true)).setMapValueType(nestedMapType(objType, copy, false));
     }
 
     /**
@@ -5390,14 +5611,14 @@ class JsonParserImpl extends AbstractJsonParser {
 
                         case END_DOUBLE_QUOTE, END_SINGLE_QUOTE:
                             if (isKey) {
-                                key = (String) readValue(jr, readNullToEmpty, keyType);
+                                key = (String) readValue(jr, readNullToEmpty, keyType, config);
                                 valueType = hasValueTypes ? config.getValueType(key, objType) : objType;
                                 keyComplete = true;
                             } else {
                                 if (key != null && ignoredClassPropNames != null && ignoredClassPropNames.contains(key)) {
                                     // ignore.
                                 } else {
-                                    value = readValue(jr, readNullToEmpty, valueType);
+                                    value = readValue(jr, readNullToEmpty, valueType, config);
 
                                     addDatasetColumnValue(key, value, valueCount, result);
                                 }
@@ -5417,7 +5638,7 @@ class JsonParserImpl extends AbstractJsonParser {
                                         throw new ParsingException("A colon is required immediately after a JSON object key", token);
                                     }
                                 } else if (jr.hasText()) {
-                                    key = (String) readValue(jr, readNullToEmpty, keyType);
+                                    key = (String) readValue(jr, readNullToEmpty, keyType, config);
                                     valueType = hasValueTypes ? config.getValueType(key, objType) : objType;
                                 } else {
                                     // {:1} or {"a":1,:2} -- without a key the value was stored under the previous row key
@@ -5447,7 +5668,7 @@ class JsonParserImpl extends AbstractJsonParser {
                                     if (key != null && ignoredClassPropNames != null && ignoredClassPropNames.contains(key)) {
                                         // ignore.
                                     } else {
-                                        value = readValue(jr, readNullToEmpty, valueType);
+                                        value = readValue(jr, readNullToEmpty, valueType, config);
 
                                         addDatasetColumnValue(key, value, valueCount, result);
                                     }
@@ -5463,7 +5684,7 @@ class JsonParserImpl extends AbstractJsonParser {
                                 throw new ParsingException("A comma is required between JSON object properties", token);
                             } else {
                                 if (key != null && ignoredClassPropNames != null && ignoredClassPropNames.contains(key)) {
-                                    readMap(jr, defaultJsonDeserConfig, null, false, Map.class, null, null, true);
+                                    readDiscardedNestedValue(jr, defaultJsonDeserConfig, null, null, START_BRACE);
                                 } else {
                                     value = readBracedValue(jr, config, valueType);
 
@@ -5482,8 +5703,8 @@ class JsonParserImpl extends AbstractJsonParser {
                                 throw new ParsingException("A comma is required between JSON object properties", token);
                             } else {
                                 if (key != null && ignoredClassPropNames != null && ignoredClassPropNames.contains(key)) {
-                                    readCollection(jr, defaultJsonDeserConfig, null, Strings.isEmpty(key) ? null : config.getPropHandler(key), false,
-                                            List.class, null, null, true);
+                                    readDiscardedNestedValue(jr, defaultJsonDeserConfig, Strings.isEmpty(key) ? null : config.getPropHandler(key), null,
+                                            START_BRACKET);
                                 } else {
                                     value = readBracketedValue(jr, config, Strings.isEmpty(key) ? null : config.getPropHandler(key), valueType);
 
@@ -5510,7 +5731,7 @@ class JsonParserImpl extends AbstractJsonParser {
                                     if (key != null && ignoredClassPropNames != null && ignoredClassPropNames.contains(key)) {
                                         // ignore.
                                     } else {
-                                        value = readValue(jr, readNullToEmpty, valueType);
+                                        value = readValue(jr, readNullToEmpty, valueType, config);
 
                                         addDatasetColumnValue(key, value, valueCount, result);
                                     }
@@ -5582,7 +5803,8 @@ class JsonParserImpl extends AbstractJsonParser {
             }
 
             try {
-                rs = new RowDataset(new ArrayList<>(result.keySet()), new ArrayList<>(result.values()));
+                // Every column list in result is freshly created by addDatasetColumnValue and exclusively owned here.
+                rs = RowDataset.fromOwnedColumns(new ArrayList<>(result.keySet()), new ArrayList<>(result.values()));
             } catch (final IllegalArgumentException e) {
                 throw new ParsingException("Invalid Dataset JSON: " + e.getMessage(), e);
             }
@@ -5596,6 +5818,7 @@ class JsonParserImpl extends AbstractJsonParser {
             List<List<Object>> columnList = null;
             Map<String, Object> properties = null;
             boolean isFrozen = false;
+            boolean propHandlerUsed = false;
 
             List<Type<?>> columnTypeList = null;
 
@@ -5626,7 +5849,9 @@ class JsonParserImpl extends AbstractJsonParser {
                             }
 
                             if (order == 6) {
-                                isFrozen = jr.readValue(boolType);
+                                // Bug fix: "isFrozen":null reads as a null Boolean; assigning it to the primitive
+                                // flag unboxed it (NullPointerException). A null flag now means not frozen.
+                                isFrozen = Boolean.TRUE.equals(jr.readValue(boolType));
                             } else {
                                 throw new ParsingException(getErrorMsg(jr, token), token);
                             }
@@ -5661,7 +5886,8 @@ class JsonParserImpl extends AbstractJsonParser {
                                 }
 
                                 if (order == 6) {
-                                    isFrozen = jr.readValue(boolType);
+                                    // Bug fix: a null "isFrozen" was unboxed (NullPointerException); null = not frozen.
+                                    isFrozen = Boolean.TRUE.equals(jr.readValue(boolType));
                                 } else {
                                     throw new ParsingException(getErrorMsg(jr, token), token);
                                 }
@@ -5777,8 +6003,14 @@ class JsonParserImpl extends AbstractJsonParser {
                                             valueType = defaultValueType;
                                         }
 
-                                        final List<Object> column = readCollection(jr, JsonDeserConfig.create().setElementType(valueType), null,
-                                                Strings.isEmpty(columnName) ? null : config.getPropHandler(columnName), false, List.class, null, null);
+                                        final JsonDeserConfig colConfig = valueType == defaultValueType ? VALIDATE_CONFIG
+                                                : (valueType == strType ? jdcForStringElement : JsonDeserConfig.create().setElementType(valueType));
+                                        final BiConsumer<? super Collection<Object>, ?> columnPropHandler = Strings.isEmpty(columnName) ? null
+                                                : config.getPropHandler(columnName);
+                                        if (columnPropHandler != null) {
+                                            propHandlerUsed = true;
+                                        }
+                                        final List<Object> column = readCollection(jr, colConfig, null, columnPropHandler, false, List.class, null, null);
 
                                         if (columnList == null) {
                                             //noinspection DataFlowIssue
@@ -5826,7 +6058,8 @@ class JsonParserImpl extends AbstractJsonParser {
                                 throw new ParsingException(getErrorMsg(jr, token), token);
                             }
 
-                            isFrozen = jr.readValue(boolType);
+                            // Bug fix: a trailing "isFrozen":null was unboxed (NullPointerException); null = not frozen.
+                            isFrozen = Boolean.TRUE.equals(jr.readValue(boolType));
                         }
 
                         if (columnNameList == null) {
@@ -5839,7 +6072,9 @@ class JsonParserImpl extends AbstractJsonParser {
 
                         // rs = new RowDataset(beanName, beanClass, columnNameList, columnList, properties);
                         try {
-                            rs = new RowDataset(columnNameList, columnList, properties);
+                            // Adopt exclusively owned columns without deep-copying unless a custom propHandler saw a column list.
+                            rs = propHandlerUsed ? new RowDataset(columnNameList, columnList, properties)
+                                    : RowDataset.fromOwnedColumns(columnNameList, columnList, properties);
                         } catch (final IllegalArgumentException e) {
                             // a structurally inconsistent document (column count / length / duplicate names)
                             throw new ParsingException("Invalid Dataset JSON: " + e.getMessage(), e);
@@ -5875,7 +6110,7 @@ class JsonParserImpl extends AbstractJsonParser {
         List<Object> values = output.get(key);
 
         if (values == null) {
-            values = new ArrayList<>();
+            values = valueCount > 0 ? new ArrayList<>(valueCount == Integer.MAX_VALUE ? valueCount : Math.max(10, valueCount + 1)) : new ArrayList<>();
 
             if (valueCount > 0) {
                 N.fill(values, 0, valueCount, null);
@@ -5987,7 +6222,9 @@ class JsonParserImpl extends AbstractJsonParser {
 
                         switch (order) { //NOSONAR
                             case 6:
-                                isFrozen = jr.readValue(boolType);
+                                // Bug fix: "isFrozen":null reads as a null Boolean; assigning it to the primitive
+                                // flag unboxed it (NullPointerException). A null flag now means not frozen.
+                                isFrozen = Boolean.TRUE.equals(jr.readValue(boolType));
                                 break;
 
                             case 10:
@@ -6051,7 +6288,8 @@ class JsonParserImpl extends AbstractJsonParser {
 
                             switch (order) { //NOSONAR
                                 case 6:
-                                    isFrozen = jr.readValue(boolType);
+                                    // Bug fix: a null "isFrozen" was unboxed (NullPointerException); null = not frozen.
+                                    isFrozen = Boolean.TRUE.equals(jr.readValue(boolType));
                                     break;
 
                                 case 10:
@@ -6105,8 +6343,9 @@ class JsonParserImpl extends AbstractJsonParser {
                             break;
 
                         case 8:
-                            rowKeyList = readCollection(jr, JsonDeserConfig.create().setElementType(rowKeyValueType), null, null, false, List.class, null,
-                                    null);
+                            rowKeyList = readCollection(jr, rowKeyValueType == strType ? jdcForStringElement
+                                    : (rowKeyValueType == defaultValueType ? VALIDATE_CONFIG : JsonDeserConfig.create().setElementType(rowKeyValueType)), null,
+                                    null, false, List.class, null, null);
                             break;
 
                         case 9:
@@ -6115,8 +6354,9 @@ class JsonParserImpl extends AbstractJsonParser {
                                 throw new ParsingException("'columnKeySet' must appear before 'columns' in Sheet JSON", token);
                             }
 
-                            columnKeyList = readCollection(jr, JsonDeserConfig.create().setElementType(columnKeyValueType), null, null, false, List.class, null,
-                                    null);
+                            columnKeyList = readCollection(jr, columnKeyValueType == strType ? jdcForStringElement
+                                    : (columnKeyValueType == defaultValueType ? VALIDATE_CONFIG : JsonDeserConfig.create().setElementType(columnKeyValueType)),
+                                    null, null, false, List.class, null, null);
                             columnIndexes = null;
                             break;
 
@@ -6186,11 +6426,26 @@ class JsonParserImpl extends AbstractJsonParser {
 
                                     final Object parsedColumnKey;
 
+                                {
+                                    Object tmpColumnKey;
                                     try {
-                                        parsedColumnKey = columnKeyValueType.valueOf(columnName);
+                                        tmpColumnKey = columnKeyValueType.valueOf(columnName);
                                     } catch (final Exception e) {
-                                        throw new ParsingException("Column: " + columnName + " can't be parsed as type: " + columnKeyValueType.name(), e);
+                                        // Built-in temporal/date handlers reject 1..4-char numeric strings as ambiguous ISO dates,
+                                        // whereas columnKeySet serialized epoch millis in [-999, 9999] as unquoted JSON numbers.
+                                        if (isDateTimeKeyType(columnKeyValueType) && isShortSignedDecimalInteger(columnName)) {
+                                            try {
+                                                tmpColumnKey = columnKeyValueType.valueOf(Long.valueOf(columnName));
+                                            } catch (final Exception e2) {
+                                                throw new ParsingException("Column: " + columnName + " can't be parsed as type: " + columnKeyValueType.name(),
+                                                        e2);
+                                            }
+                                        } else {
+                                            throw new ParsingException("Column: " + columnName + " can't be parsed as type: " + columnKeyValueType.name(), e);
+                                        }
                                     }
+                                    parsedColumnKey = tmpColumnKey;
+                                }
 
                                     int index = N.INDEX_NOT_FOUND;
 
@@ -6234,7 +6489,9 @@ class JsonParserImpl extends AbstractJsonParser {
                                         valueType = defaultColumnValueType;
                                     }
 
-                                    final List<Object> column = readCollection(jr, JsonDeserConfig.create().setElementType(valueType), null,
+                                    final JsonDeserConfig colConfig = valueType == defaultValueType ? VALIDATE_CONFIG
+                                            : (valueType == strType ? jdcForStringElement : JsonDeserConfig.create().setElementType(valueType));
+                                    final List<Object> column = readCollection(jr, colConfig, null,
                                             Strings.isEmpty(columnName) ? null : config.getPropHandler(columnName), false, List.class, null, null);
 
                                     if (columnList == null) {
@@ -6285,7 +6542,8 @@ class JsonParserImpl extends AbstractJsonParser {
 
                         switch (lastOrder) { //NOSONAR
                             case 6:
-                                isFrozen = jr.readValue(boolType);
+                                // Bug fix: a trailing "isFrozen":null was unboxed (NullPointerException); null = not frozen.
+                                isFrozen = Boolean.TRUE.equals(jr.readValue(boolType));
                                 break;
 
                             case 10:
@@ -6294,6 +6552,11 @@ class JsonParserImpl extends AbstractJsonParser {
                                 }
 
                                 rowKeyType = jr.readValue(strType);
+                                // Validate a trailing unquoted "rowKeyType" name just as the in-loop case 10 does
+                                // (rowKeyList is guaranteed null here, so no keys remain to convert).
+                                if (Strings.isNotEmpty(rowKeyType)) {
+                                    Type.of(rowKeyType);
+                                }
                                 break;
 
                             case 11:
@@ -6302,11 +6565,20 @@ class JsonParserImpl extends AbstractJsonParser {
                                 }
 
                                 columnKeyType = jr.readValue(strType);
+                                // Validate a trailing unquoted "columnKeyType" name just as the in-loop case 11 does
+                                // (columnKeyList is guaranteed null here, so no keys remain to convert).
+                                if (Strings.isNotEmpty(columnKeyType)) {
+                                    Type.of(columnKeyType);
+                                }
                                 break;
 
                             default:
                                 throw new ParsingException(getErrorMsg(jr, token), token);
                         }
+                    }
+
+                    if (columnsRead && N.notEmpty(columnKeyList) && columnList == null) {
+                        throw new ParsingException("Invalid Sheet JSON: 'columns' is empty while 'columnKeySet' has " + columnKeyList.size() + " keys");
                     }
 
                     if (rowKeyList == null) {
@@ -6451,8 +6723,9 @@ class JsonParserImpl extends AbstractJsonParser {
             }
 
             if (type.parameterTypes().size() == 1) {
+                final Type<?> resolvedEleType = nestedElementType(type.parameterTypes().get(0), config);
                 config = config.copy();
-                config.setElementType(nestedElementType(type.parameterTypes().get(0), config));
+                config.setElementType(resolvedEleType);
             }
 
             if (type.isArray()) {
@@ -6494,43 +6767,70 @@ class JsonParserImpl extends AbstractJsonParser {
         return type.isBean() || type.isMap() || type.isMapEntity() || type.isEntityId() || Sheet.class.isAssignableFrom(type.javaType());
     }
 
-    /** Hands a detected value handler its original numeric tokens instead of an inferred List/Map.
+    /**
+     * Hands a detected value handler its original numeric tokens instead of an inferred List/Map.
+     *
+     * @param jr the JSON reader positioned after the opening delimiter
+     * @param opening the opening delimiter token
+     * @param type the target value type
+     * @return the converted value
      * @throws UncheckedIOException if reading from the character source underlying {@code jr} fails
      * @throws ParsingException if the value is unterminated, has mismatched delimiters, or exceeds the maximum JSON nesting depth
      */
     private Object readSingleValueObject(final JsonReader jr, final int opening, final Type<?> type) throws UncheckedIOException, ParsingException {
-        final StringBuilder text = new StringBuilder().append(eventChars[opening]);
-        final ArrayDeque<Integer> closingTokens = new ArrayDeque<>();
-        closingTokens.push(opening == START_BRACKET ? END_BRACKET : END_BRACE);
+        final StringBuilder text = Objectory.createStringBuilder();
+        try {
+            text.append(eventChars[opening]);
+            final ArrayDeque<Integer> closingTokens = new ArrayDeque<>();
+            closingTokens.push(opening == START_BRACKET ? END_BRACKET : END_BRACE);
 
-        while (!closingTokens.isEmpty()) {
-            final int token = jr.nextToken(strType);
-            if (token == EOF) {
-                throw new ParsingException("Unterminated value for " + type.name(), token);
-            } else if (token == START_BRACKET || token == START_BRACE) {
-                // The caller already counted the outer container. Include its enclosing depth when
-                // bounding this iterative capture, and retain that depth during the typed reparse.
-                if (NESTING_DEPTH.get()[0] + closingTokens.size() > MAX_NESTING_DEPTH) {
-                    throw new ParsingException("JSON nesting depth exceeded " + MAX_NESTING_DEPTH, token);
+            while (!closingTokens.isEmpty()) {
+                final int token = jr.nextToken(strType);
+                if (token == EOF) {
+                    throw new ParsingException("Unterminated value for " + type.name(), token);
+                } else if (token == START_BRACKET || token == START_BRACE) {
+                    // The caller already counted the outer container. Include its enclosing depth when
+                    // bounding this iterative capture, and retain that depth during the typed reparse.
+                    if (NESTING_DEPTH.get()[0] + closingTokens.size() > MAX_NESTING_DEPTH) {
+                        throw new ParsingException("JSON nesting depth exceeded " + MAX_NESTING_DEPTH, token);
+                    }
+                    closingTokens.push(token == START_BRACKET ? END_BRACKET : END_BRACE);
+                } else if (token == END_BRACKET || token == END_BRACE) {
+                    if (closingTokens.pop() != token) {
+                        throw new ParsingException("Mismatched delimiters in value for " + type.name(), token);
+                    }
                 }
-                closingTokens.push(token == START_BRACKET ? END_BRACKET : END_BRACE);
-            } else if (token == END_BRACKET || token == END_BRACE) {
-                if (closingTokens.pop() != token) {
-                    throw new ParsingException("Mismatched delimiters in value for " + type.name(), token);
-                }
+                // Preserve every bare token and delimiter; re-escape decoded quoted text. The value
+                // handler then validates the grammar while parsing with its resolved member metadata.
+                appendJsonRawToken(text, jr, token);
             }
-            // Preserve every bare token and delimiter; re-escape decoded quoted text. The value
-            // handler then validates the grammar while parsing with its resolved member metadata.
-            appendJsonRawToken(text, jr, token);
-        }
 
-        // Number has no String factory (see abstractNumberValue), so its valueOf would report an
-        // UnsupportedOperationException instead of the NumberFormatException every other numeric slot gives.
-        return type.javaType() == Number.class ? abstractNumberValue(text.toString()) : type.valueOf(text.toString());
+            // Number has no String factory (see abstractNumberValue), so its valueOf would report an
+            // UnsupportedOperationException instead of the NumberFormatException every other numeric slot gives.
+            final String raw = text.toString();
+            return type.javaType() == Number.class ? abstractNumberValue(raw) : type.valueOf(raw);
+        } finally {
+            Objectory.recycle(text);
+        }
+    }
+
+    /** A copy of {@code config} with the user's global map types restored in place of an enclosing map's synthesized ones. */
+    private static JsonDeserConfig userMapTypesConfig(final JsonDeserConfig config) {
+        final JsonDeserConfig restored = config.copy();
+        restored.setMapKeyType(config.userMapKeyType);
+        restored.setMapValueType(config.userMapValueType);
+        restored.hasSynthesizedMapTypes = false;
+        restored.userMapKeyType = null;
+        restored.userMapValueType = null;
+        return restored;
     }
 
     private static JsonDeserConfig tupleSlotConfig(final JsonDeserConfig config) {
-        return config.copy().setElementType((Type<?>) null).setMapKeyType((Type<?>) null).setMapValueType((Type<?>) null);
+        final JsonDeserConfig copy = config.copy().setElementType((Type<?>) null).setMapKeyType((Type<?>) null).setMapValueType((Type<?>) null);
+        copy.hasSynthesizedMapTypes = false;
+        copy.userMapKeyType = null;
+        copy.userMapValueType = null;
+        return copy;
     }
 
     /** Wraps an already typed structural value without a lossy serialization/conversion pass. */
@@ -6734,10 +7034,36 @@ class JsonParserImpl extends AbstractJsonParser {
             return wrapValue(type, readBracedValue(jr, tupleSlotConfig(config), type.parameterTypes().get(0)));
         }
 
-        if (type.parameterTypes().size() == 2) {
-            config = config.copy();
-            config.setMapKeyType(nestedMapType(type.parameterTypes().get(0), config, true));
-            config.setMapValueType(nestedMapType(type.parameterTypes().get(1), config, false));
+        if (!type.isBean() && type.parameterTypes().size() == 2) {
+            final Type<?> origKeyType = config.hasSynthesizedMapTypes ? config.userMapKeyType : config.mapKeyType;
+            final Type<?> origValType = config.hasSynthesizedMapTypes ? config.userMapValueType : config.mapValueType;
+            final JsonDeserConfig baseConfig = config.copy();
+            if (config.hasSynthesizedMapTypes) {
+                // Restore original user map types before consulting nestedMapType so an enclosing map's
+                // synthesized arguments never bleed into a nested map's open key/value slots.
+                baseConfig.setMapKeyType(origKeyType);
+                baseConfig.setMapValueType(origValType);
+                baseConfig.hasSynthesizedMapTypes = false;
+                baseConfig.userMapKeyType = null;
+                baseConfig.userMapValueType = null;
+            }
+            final Type<?> resolvedKeyType = nestedMapType(type.parameterTypes().get(0), baseConfig, true);
+            final Type<?> resolvedValType = nestedMapType(type.parameterTypes().get(1), baseConfig, false);
+            baseConfig.setMapKeyType(resolvedKeyType);
+            baseConfig.setMapValueType(resolvedValType);
+            baseConfig.hasSynthesizedMapTypes = true;
+            baseConfig.userMapKeyType = origKeyType;
+            baseConfig.userMapValueType = origValType;
+            config = baseConfig;
+        } else if (config.hasSynthesizedMapTypes) {
+            // Descending into a bean, open Object, or non-2-parameter braced type: clear enclosing synthesized map types.
+            final JsonDeserConfig restored = config.copy();
+            restored.setMapKeyType(config.userMapKeyType);
+            restored.setMapValueType(config.userMapValueType);
+            restored.hasSynthesizedMapTypes = false;
+            restored.userMapKeyType = null;
+            restored.userMapValueType = null;
+            config = restored;
         }
 
         if (type.isBean()) {
@@ -6752,6 +7078,9 @@ class JsonParserImpl extends AbstractJsonParser {
             return readMapEntity(jr, config, false, type.javaType(), type);
         } else if (type.isEntityId()) {
             return readEntityId(jr, config, false, type.javaType(), type);
+        } else if (type.isCollection() || type.isArray()) {
+            // The generic getErrorMsg(jr, START_BRACE) text ends with the (empty) current token text here.
+            throw new ParsingException("A JSON object ('{') cannot be read as " + type.name() + ": a JSON array ('[') is expected", START_BRACE);
         } else if (type.isSerializable() && !type.isObject() && (!Map.Entry.class.isAssignableFrom(type.javaType()) || type.javaType() == Pair.class)
                 && !map2TargetTypeConverterMap.containsKey(type.javaType())) {
             // A scalar slot fed a JSON object: same treatment as readBracketedValue (raw text -> type.valueOf).
@@ -6822,8 +7151,29 @@ class JsonParserImpl extends AbstractJsonParser {
      * @return the converted value
      */
     protected Object readValue(final JsonReader jr, final boolean nullToEmpty, final Type<?> valueType) {
+        return readValueBody(jr, nullToEmpty, valueType, getClass() == JsonParserImpl.class ? null : SUBCLASS_READ_VALUE_CONFIG.get());
+    }
+
+    private Object readValue(final JsonReader jr, final boolean nullToEmpty, final Type<?> valueType, final JsonDeserConfig config) {
+        if (getClass() != JsonParserImpl.class) {
+            final JsonDeserConfig prev = SUBCLASS_READ_VALUE_CONFIG.get();
+            SUBCLASS_READ_VALUE_CONFIG.set(config);
+            try {
+                return readValue(jr, nullToEmpty, valueType);
+            } finally {
+                if (prev == null) {
+                    SUBCLASS_READ_VALUE_CONFIG.remove();
+                } else {
+                    SUBCLASS_READ_VALUE_CONFIG.set(prev);
+                }
+            }
+        }
+        return readValueBody(jr, nullToEmpty, valueType, config);
+    }
+
+    private Object readValueBody(final JsonReader jr, final boolean nullToEmpty, final Type<?> valueType, final JsonDeserConfig config) {
         if (valueType.javaType() == Number.class) {
-            return readNullToEmpty(valueType, abstractNumberValue(jr.getText()), nullToEmpty);
+            return readNullToEmpty(valueType, abstractNumberValue(jr.getText()), nullToEmpty, config);
         }
 
         if (isSingleValueObjectType(valueType)) {
@@ -6831,16 +7181,16 @@ class JsonParserImpl extends AbstractJsonParser {
 
             if (!("null".equals(token) && jr.readValue(objType) == null)) {
                 // A cached Double cannot preserve a custom BigDecimal value's scale or precision.
-                return readNullToEmpty(valueType, valueType.valueOf(token), nullToEmpty);
+                return readNullToEmpty(valueType, valueType.valueOf(token), nullToEmpty, config);
             }
         }
         if (isGenericWrapper(valueType) && !("null".equals(jr.getText()) && jr.readValue(objType) == null)) {
             // Read the contained type from the original token before wrapping. Converting a
             // cached untyped Number into Optional<BigDecimal>, for example, has already lost scale.
-            return readNullToEmpty(valueType, wrapValue(valueType, readValue(jr, false, valueType.parameterTypes().get(0))), nullToEmpty);
+            return readNullToEmpty(valueType, wrapValue(valueType, readValue(jr, false, valueType.parameterTypes().get(0), config)), nullToEmpty, config);
         }
 
-        return readNullToEmpty(valueType, jr.readValue(valueType), nullToEmpty);
+        return readNullToEmpty(valueType, jr.readValue(valueType), nullToEmpty, config);
     }
 
     /**
@@ -6854,8 +7204,40 @@ class JsonParserImpl extends AbstractJsonParser {
      * @return the converted value
      */
     protected Object readValue(final JsonReader jr, final boolean nullToEmpty, final PropInfo propInfo, final Type<?> valueType) {
-        return propInfo != null && propInfo.hasFormat ? readNullToEmpty(valueType, propInfo.readPropValue(jr.readValue(strType)), nullToEmpty)
-                : readValue(jr, nullToEmpty, valueType);
+        return readValueBody(jr, nullToEmpty, propInfo, valueType, getClass() == JsonParserImpl.class ? null : SUBCLASS_READ_VALUE_CONFIG.get());
+    }
+
+    private Object readValue(final JsonReader jr, final boolean nullToEmpty, final PropInfo propInfo, final Type<?> valueType, final JsonDeserConfig config) {
+        if (getClass() != JsonParserImpl.class) {
+            final JsonDeserConfig prev = SUBCLASS_READ_VALUE_CONFIG.get();
+            SUBCLASS_READ_VALUE_CONFIG.set(config);
+            try {
+                return readValue(jr, nullToEmpty, propInfo, valueType);
+            } finally {
+                if (prev == null) {
+                    SUBCLASS_READ_VALUE_CONFIG.remove();
+                } else {
+                    SUBCLASS_READ_VALUE_CONFIG.set(prev);
+                }
+            }
+        }
+        return readValueBody(jr, nullToEmpty, propInfo, valueType, config);
+    }
+
+    private Object readValueBody(final JsonReader jr, final boolean nullToEmpty, final PropInfo propInfo, final Type<?> valueType,
+            final JsonDeserConfig config) {
+        if (propInfo != null && propInfo.hasFormat) {
+            final String str = jr.readValue(strType);
+            // Only dateFormat treats empty/"null" text as absent (matching PropInfo.isNullDateText);
+            // for primitive long dateFormat properties overridden to a non-primitive target, avoid
+            // coercing absent date text to 0L while still honoring nullToEmpty.
+            if (propInfo.dateFormat != null && !valueType.isPrimitive() && long.class.equals(propInfo.clazz)
+                    && (str == null || str.isEmpty() || "null".equalsIgnoreCase(str))) {
+                return readNullToEmpty(valueType, null, nullToEmpty, config);
+            }
+            return readNullToEmpty(valueType, propInfo.readPropValue(str), nullToEmpty, config);
+        }
+        return readValue(jr, nullToEmpty, valueType, config);
     }
 
     /**
@@ -6962,6 +7344,8 @@ class JsonParserImpl extends AbstractJsonParser {
     public <T> Stream<T> stream(final File source, final JsonDeserConfig config, final Type<? extends T> elementType)
             throws IllegalArgumentException, UncheckedIOException, ParsingException, UnsupportedOperationException {
         N.checkArgNotNull(source, cs.source);
+        N.checkArgument(!source.isDirectory(), "source must not be a directory: %s", source);
+        checkStreamSupportedType(elementType);
 
         Stream<T> result = null;
         Reader reader = null;
@@ -7138,6 +7522,7 @@ class JsonParserImpl extends AbstractJsonParser {
         final boolean ignoreNullOrEmpty = configToUse.isIgnoreNullOrEmpty();
         final boolean readNullToEmpty = configToUse.isReadNullToEmpty();
         final MutableBoolean hasNextFlag = MutableBoolean.of(false);
+        final MutableBoolean afterComma = MutableBoolean.of(false);
         // START_BRACKET: positioned at the array start. COMMA: an unquoted scalar/null element is pending (its
         // text travels with the comma token). END_BRACKET: the closing bracket carried a trailing unquoted
         // scalar/null that is still to be read, or has just been read. UNDEFINED: a structured or quoted element was read.
@@ -7157,6 +7542,7 @@ class JsonParserImpl extends AbstractJsonParser {
             if (tokenHolder.value() == START_BRACKET || tokenHolder.value() == COMMA) {
                 // At the array start, or right after an empty/scalar element whose separator comma has
                 // already been consumed: the next token starts the next element.
+                afterComma.setValue(tokenHolder.value() == COMMA);
                 tokenHolder.setAndGet(jr.nextToken());
             } else {
                 tokenHolder.setAndGet(jr.nextToken());
@@ -7167,6 +7553,7 @@ class JsonParserImpl extends AbstractJsonParser {
                         throw new ParsingException("A comma is required between JSON array elements", COMMA);
                     }
 
+                    afterComma.setTrue();
                     tokenHolder.setAndGet(jr.nextToken());
                 } else if (tokenHolder.value() == END_BRACKET) {
                     if (jr.hasText()) {
@@ -7183,23 +7570,28 @@ class JsonParserImpl extends AbstractJsonParser {
                 }
             }
 
-            if (tokenHolder.value() == END_BRACKET) {
-                if (jr.hasText()) {
-                    // A trailing unquoted scalar/null ([null], [{"a":1},null]): the bracket token carries
-                    // its text, so it is read by next(); the array is closed on the following call.
+            final int currentToken = tokenHolder.value();
+            if (currentToken == END_BRACKET) {
+                if (jr.hasText() || afterComma.isTrue()) {
+                    // A trailing unquoted scalar/null ([null], [{"a":1},null]) or trailing empty slot ([{"a":1}, ]):
+                    // the bracket token carries its text, so it is read by next(); the array is closed on the following call.
+                    afterComma.setFalse();
                     return true;
                 }
 
                 verifyEndOfInput(jr);
                 return false;
-            } else if (tokenHolder.value() == EOF) {
+            } else if (currentToken == EOF) {
                 throw new ParsingException("The JSON array is missing its closing bracket", EOF);
-            } else if (tokenHolder.value() != COMMA && jr.hasText()) {
+            } else if (currentToken == COLON || currentToken == END_BRACE) {
+                throw new ParsingException(getErrorMsg(jr, currentToken), currentToken);
+            } else if (currentToken != COMMA && jr.hasText()) {
                 // [1 {"a":1}]: unquoted text directly before a structured element, as deserialize rejects it.
                 // Only a COMMA token legitimately carries an element's text; readElement would drop it here.
-                throw new ParsingException("A comma is required between JSON array elements", tokenHolder.value());
+                throw new ParsingException("A comma is required between JSON array elements", currentToken);
             }
 
+            afterComma.setFalse();
             return true;
         };
 
@@ -7223,8 +7615,33 @@ class JsonParserImpl extends AbstractJsonParser {
                 }
 
                 @SuppressWarnings("unchecked")
-                final T result = scalar || quoted ? (T) readValue(jr, readNullToEmpty, elementType)
-                        : read(source, jr, token, configToUse, false, elementClass, elementType);
+                final T result;
+                if (scalar || quoted) {
+                    result = (T) readValue(jr, readNullToEmpty, elementType, configToUse);
+                } else if (token == START_BRACE) {
+                    if (elementType.isCollection() || elementType.isArray()) {
+                        throw new ParsingException(getErrorMsg(jr, token), token);
+                    }
+                    if (elementType.isMap()) {
+                        result = (T) readMap(jr, configToUse, null, false, elementClass, elementType, null);
+                    } else if (Object.class.equals(elementClass)) {
+                        result = (T) readMap(jr, configToUse, null, false, Map.class, null, null);
+                    } else {
+                        result = (T) readBracedValue(jr, configToUse, elementType);
+                    }
+                } else if (token == START_BRACKET) {
+                    if (elementType.isCollection()) {
+                        result = (T) readCollection(jr, configToUse, null, null, false, elementClass, elementType, null);
+                    } else if (elementType.isArray()) {
+                        result = (T) readArray(jr, configToUse, null, false, elementClass, elementType, null);
+                    } else if (Object.class.equals(elementClass)) {
+                        result = (T) readCollection(jr, configToUse, null, null, false, List.class, null, null);
+                    } else {
+                        result = (T) readBracketedValue(jr, configToUse, null, elementType);
+                    }
+                } else {
+                    result = read(source, jr, token, configToUse, false, elementClass, elementType);
+                }
 
                 // Neutral value, NOT jr.lastToken(): after an element whose parse consumed exactly
                 // one token (e.g. inner "[1]" or "[]"), lastToken() is the inner START_BRACKET,
@@ -7282,7 +7699,7 @@ class JsonParserImpl extends AbstractJsonParser {
      *
      * @param elementType the element type requested by the caller
      * @throws IllegalArgumentException if {@code elementType} is {@code null} or is not a
-     *         Bean/Map/MapEntity/Collection/object-array/Dataset/Sheet/EntityId type.
+     *         Bean/Map/MapEntity/Collection/array/Dataset/Sheet/EntityId type.
      */
     private void checkStreamSupportedType(final Type<?> elementType) throws IllegalArgumentException {
         N.checkArgNotNull(elementType, cs.elementType);
@@ -7294,7 +7711,7 @@ class JsonParserImpl extends AbstractJsonParser {
             default:
                 if (!(elementType.isBean() || elementType.isMap() || elementType.isCollection() || elementType.isArray())) {
                     throw new IllegalArgumentException(
-                            "Only Bean/Map/MapEntity/Collection/Object Array/Dataset/Sheet/EntityId element types are supported by stream methods at present");
+                            "Only Bean/Map/MapEntity/Collection/Array/Dataset/Sheet/EntityId element types are supported by stream methods at present");
                 }
         }
     }
@@ -7308,9 +7725,43 @@ class JsonParserImpl extends AbstractJsonParser {
      * @return the empty value, or {@link Type#defaultValue()} when the type has no empty form
      */
     <T> T emptyOrDefault(final Type<? extends T> type) {
-        if (type.isCollection() || type.isArray()) {
+        return emptyOrDefault(type, null);
+    }
+
+    @SuppressWarnings({ "unchecked" })
+    <T> T emptyOrDefault(final Type<? extends T> type, final JsonDeserConfig config) {
+        if (type.isArray()) {
+            return type.valueOf("[]");
+        } else if (type.isCollection()) {
+            final Class<?> targetClass = type.javaType();
+            final Tuple2<Function<Class<?>, Object>, Function<Object, Object>> collectionCreator = collectionCreatorAndConverter(targetClass, true);
+            if (collectionCreator != null) {
+                return (T) collectionCreator._2.apply(collectionCreator._1.apply(targetClass));
+            }
             return type.valueOf("[]");
         } else if (type.isMap()) {
+            final Class<?> targetClass = type.javaType();
+            if (Map.class.equals(targetClass)) {
+                return (T) newReaderMap(config != null ? config.getMapInstanceType() : HashMap.class);
+            } else if (EnumMap.class.isAssignableFrom(targetClass)) {
+                final Type<?> declaredKeyType = type.parameterTypes().isEmpty() ? objType : type.parameterTypes().get(0);
+                // Fix (review 2026-11-26): a null EnumMap value nested in a map is read with the enclosing map's
+                // synthesized config, whose map key type is that enclosing map's key (e.g. TimeUnit), not the user's.
+                // Resolve the open key as readBracedValueBody does for a non-null value: from the user's global key
+                // type through nestedMapType, so the empty map gets the same key type (or the same "EnumMap requires
+                // an enum key type" failure) as a non-null value in that slot.
+                final Type<?> configuredKeyType = config == null ? null
+                        : config.hasSynthesizedMapTypes ? nestedMapType(declaredKeyType, userMapTypesConfig(config), true) : config.getMapKeyType();
+                final Type<?> keyType = !declaredKeyType.isObject() ? declaredKeyType
+                        : (configuredKeyType != null && !configuredKeyType.isObject() ? configuredKeyType : defaultKeyType);
+                return (T) newEnumMap(targetClass, keyType, JsonDeserConfig.class);
+            } else if (com.landawn.abacus.util.ImmutableBiMap.class.isAssignableFrom(targetClass)) {
+                return (T) com.landawn.abacus.util.ImmutableBiMap.empty();
+            }
+            final Tuple2<Function<Class<?>, Object>, Function<Object, Object>> creatorAndConverter = mapCreatorAndConverter(targetClass, config);
+            if (creatorAndConverter != null && Map.class.isAssignableFrom(targetClass)) {
+                return (T) creatorAndConverter._2.apply(creatorAndConverter._1.apply(targetClass));
+            }
             return type.valueOf("{}");
         } else if (type.isCharSequence()) {
             return type.valueOf("");
@@ -7341,21 +7792,19 @@ class JsonParserImpl extends AbstractJsonParser {
 
     /**
      * Replaces a {@code null} value with the empty form of the given type when the {@code readNullToEmpty}
-     * setting is enabled. Types with no empty form (and non-null values) are returned unchanged.
+     * setting is enabled, honoring {@code config}'s {@code mapInstanceType} when {@code type} is {@code Map}.
+     * Types with no empty form (and non-null values) are returned unchanged.
      *
      * @param type the declared type of the value
      * @param value the deserialized value, may be {@code null}
      * @param readNullToEmpty whether {@code null} should be replaced with an empty value
+     * @param config the active deserialization configuration, or {@code null} for defaults
      * @return the value, or its empty replacement
      */
-    Object readNullToEmpty(final Type<?> type, final Object value, final boolean readNullToEmpty) {
+    Object readNullToEmpty(final Type<?> type, final Object value, final boolean readNullToEmpty, final JsonDeserConfig config) {
         if (value == null && readNullToEmpty) {
-            if (type.isCollection() || type.isArray()) {
-                return type.valueOf("[]");
-            } else if (type.isMap()) {
-                return type.valueOf("{}");
-            } else if (type.isCharSequence()) {
-                return type.valueOf("");
+            if (type.isCollection() || type.isArray() || type.isMap() || type.isCharSequence()) {
+                return emptyOrDefault(type, config);
             }
         }
 
@@ -7531,6 +7980,9 @@ class JsonParserImpl extends AbstractJsonParser {
                 if (nextToken == EOF) {
                     throw new ParsingException("Unterminated raw JSON value for property: " + propName, nextToken);
                 } else if (nextToken == START_BRACKET || nextToken == START_BRACE) {
+                    if (NESTING_DEPTH.get()[0] + closingTokens.size() > MAX_NESTING_DEPTH) {
+                        throw new ParsingException("JSON nesting depth exceeded " + MAX_NESTING_DEPTH, nextToken);
+                    }
                     closingTokens.push(nextToken == START_BRACKET ? END_BRACKET : END_BRACE);
                 } else if ((nextToken == END_BRACKET || nextToken == END_BRACE) && closingTokens.pop() != nextToken) {
                     throw new ParsingException("Mismatched delimiters in raw JSON value for property: " + propName, nextToken);

@@ -15,6 +15,10 @@ import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.Serializable;
 import java.lang.reflect.Field;
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.IdentityHashMap;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
@@ -381,4 +385,45 @@ public class PoolMemoryAccountingTest extends TestBase {
         }
     }
     // ---- perf review 2026-09-26 G011 end ----
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void deserializationRejectsPerIdentityChargeMismatchAndNullCharges() throws Exception {
+        // 1. Per-identity occurrence mismatch (total size 2 == pool.size() 2, but charges split 2+0 instead of 1+1)
+        try (GenericObjectPool<Value> pool = objects(EvictionPolicy.FIFO, 100)) {
+            final Value a = new Value("a", 10);
+            final Value b = new Value("b", 20);
+            assertTrue(pool.add(a));
+            assertTrue(pool.add(b));
+
+            final Field chargesField = GenericObjectPool.class.getDeclaredField("memoryCharges");
+            chargesField.setAccessible(true);
+            final IdentityHashMap<Value, Deque<Long>> tampered = new IdentityHashMap<>();
+            final Deque<Long> twoCharges = new ArrayDeque<>();
+            twoCharges.add(10L);
+            twoCharges.add(20L);
+            tampered.put(a, twoCharges);
+            final Object saved = chargesField.get(pool);
+            chargesField.set(pool, tampered);
+            try {
+                assertThrows(InvalidObjectException.class, () -> copy(pool));
+            } finally {
+                chargesField.set(pool, saved);
+            }
+        }
+
+        // 2. Null boxed charge in GenericKeyedObjectPool
+        try (GenericKeyedObjectPool<String, Value> keyedPool = keyed(100)) {
+            assertTrue(keyedPool.put("k", new Value("v", 10)));
+            final Field chargesField = GenericKeyedObjectPool.class.getDeclaredField("memoryCharges");
+            chargesField.setAccessible(true);
+            final Map<String, Long> map = (Map<String, Long>) chargesField.get(keyedPool);
+            map.put("k", null);
+            try {
+                assertThrows(InvalidObjectException.class, () -> copy(keyedPool));
+            } finally {
+                map.put("k", 10L);
+            }
+        }
+    }
 }

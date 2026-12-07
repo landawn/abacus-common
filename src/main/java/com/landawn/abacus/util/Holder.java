@@ -24,7 +24,7 @@ import com.landawn.abacus.util.u.Optional;
 
 /**
  * This class represents a Holder that can hold a value of type {@code T}.
- * It implements the Mutable interface, indicating that the value it holds can be changed.
+ * It implements the {@link Mutable} interface, indicating that the value it holds can be changed.
  * The class provides methods to set and get the value, as well as other utility methods for operations like checking if the value is {@code null},
  * updating the value, and performing actions if the value is not {@code null}.
  *
@@ -46,10 +46,10 @@ import com.landawn.abacus.util.u.Optional;
  * <em>present-with-{@code null}</em> from <em>present-with-non-null</em>, and exposes a
  * functional API for safe, non-mutating access.</p>
  *
- * <table border="1">
+ * <table>
  *   <caption>Holder vs Nullable</caption>
  *   <tr>
- *     <th></th>
+ *     <th>Aspect</th>
  *     <th>{@code Holder<T>}</th>
  *     <th>{@code Nullable<T>}</th>
  *   </tr>
@@ -121,14 +121,13 @@ public final class Holder<T> implements Mutable {
      * Constructs a new Holder with a {@code null} value.
      *
      * <p>The created Holder can later be populated with a value using
-     * {@link #setValue(Object)} or other setter methods.
+     * {@link #setValue(Object)} or other setter methods.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Holder<String> holder = new Holder<>();
      * holder.setValue("Hello");
      * }</pre>
-     *
      */
     public Holder() {
         this(null);
@@ -149,7 +148,7 @@ public final class Holder<T> implements Mutable {
      * Creates a new Holder instance containing the specified value.
      *
      * <p>This is a static factory method that provides a convenient and type-safe way to create
-     * a Holder instance. The method allows for type inference, making the code more concise.
+     * a Holder instance. The method allows for type inference, making the code more concise.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -169,7 +168,7 @@ public final class Holder<T> implements Mutable {
      * Returns the value held by this Holder.
      *
      * <p>This method provides direct access to the held value without any {@code null} checks or
-     * validation. The caller is responsible for handling potential {@code null} values.
+     * validation. The caller is responsible for handling potential {@code null} values.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -205,7 +204,7 @@ public final class Holder<T> implements Mutable {
      *
      * <p>This method replaces any existing value with the new value. The new value can be
      * {@code null}, which effectively clears the Holder. No value is returned; use
-     * {@link #setAndGet(Object)} if you need the value returned.
+     * {@link #setAndGet(Object)} if you need the value returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -224,9 +223,9 @@ public final class Holder<T> implements Mutable {
      *
      * <p>This method performs a swap operation: it sets the new value and returns what was
      * previously held. This is particularly useful in scenarios where you need to track state
-     * changes or implement swap-based algorithms.
+     * changes or implement swap-based algorithms.</p>
      *
-     * <p><b>Note:</b> This operation is <b>not</b> atomic or thread-safe.
+     * <p><b>Note:</b> This operation is <b>not</b> atomic or thread-safe.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -248,10 +247,10 @@ public final class Holder<T> implements Mutable {
      *
      * <p>This method sets a new value and returns that same value, allowing for method chaining
      * or immediate usage of the newly set value. While the return value is the same as the
-     * parameter, this pattern is useful in functional programming contexts.
+     * parameter, this pattern is useful in functional programming contexts.</p>
      *
-     * <p><b>Note:</b> despite its {@code AtomicReference}-style name, this operation is <b>not</b>
-     * atomic or thread-safe.
+     * <p><b>Note:</b> Despite its {@code AtomicReference}-style name, this operation is <b>not</b>
+     * atomic or thread-safe.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -273,9 +272,9 @@ public final class Holder<T> implements Mutable {
      *
      * <p>The function is applied to the current value to compute a new value, which then replaces
      * the current value. This method returns the original value before the update. This is useful
-     * when you need to perform transformations while keeping track of the old state.
+     * when you need to perform transformations while keeping track of the old state.</p>
      *
-     * <p><b>Note:</b> This operation is <b>not</b> atomic or thread-safe.
+     * <p><b>Note:</b> This operation is <b>not</b> atomic or thread-safe.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -303,9 +302,9 @@ public final class Holder<T> implements Mutable {
      *
      * <p>The function is applied to the current value to compute a new value, which then replaces
      * the current value. Unlike {@link #getAndUpdate(Throwables.UnaryOperator)}, this method
-     * returns the new value after the update rather than the old value.
+     * returns the new value after the update rather than the old value.</p>
      *
-     * <p><b>Note:</b> This operation is <b>not</b> atomic or thread-safe.
+     * <p><b>Note:</b> This operation is <b>not</b> atomic or thread-safe.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -334,11 +333,11 @@ public final class Holder<T> implements Mutable {
      * <p>This method provides conditional update functionality. The predicate is evaluated
      * against the current value, and only if it returns {@code true} will the new value be set.
      * This is useful for implementing compare-and-set semantics or conditional updates based
-     * on the current state.
+     * on the current state.</p>
      *
      * <p><b>Note:</b> This operation is <b>not</b> atomic and does not provide true
      * compare-and-set semantics; the predicate test and the subsequent assignment are
-     * performed in two separate steps without synchronization.
+     * performed in two separate steps without synchronization.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -369,7 +368,7 @@ public final class Holder<T> implements Mutable {
      * Checks whether the value held by this Holder is {@code null}.
      *
      * <p>This is a convenience method for null-checking the held value without directly
-     * accessing it. It's particularly useful in conditional logic and stream operations.
+     * accessing it. It's particularly useful in conditional logic and stream operations.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -389,7 +388,7 @@ public final class Holder<T> implements Mutable {
      * Checks whether the value held by this Holder is not {@code null}.
      *
      * <p>This is the inverse of {@link #isNull()}. It provides a convenient way to check
-     * if the Holder contains a {@code non-null} value before performing operations on it.
+     * if the Holder contains a {@code non-null} value before performing operations on it.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -410,7 +409,7 @@ public final class Holder<T> implements Mutable {
      *
      * <p>This method enables conditional execution based on the presence of a value. The action
      * is only executed if the value is not {@code null}, making it similar to {@code Optional.ifPresent()}.
-     * This is particularly useful for side-effect operations in functional-style code.
+     * This is particularly useful for side-effect operations in functional-style code.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -439,7 +438,7 @@ public final class Holder<T> implements Mutable {
      *
      * <p>This method provides an if-else pattern for handling both the presence and absence of
      * a value. Exactly one of the two actions will be performed. This is similar to
-     * {@code Optional.ifPresentOrElse()} and is useful when you need to handle both cases.
+     * {@code Optional.ifPresentOrElse()} and is useful when you need to handle both cases.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -528,7 +527,7 @@ public final class Holder<T> implements Mutable {
      *
      * <p>This method unconditionally applies the mapper function to the current value, even if
      * it is {@code null}. The mapper is responsible for handling {@code null} inputs if necessary.
-     * For null-safe mapping, use {@link #mapIfNotNull(Throwables.Function)}.
+     * For null-safe mapping, use {@link #mapIfNotNull(Throwables.Function)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -557,7 +556,7 @@ public final class Holder<T> implements Mutable {
      * value is not {@code null}, eliminating the need for {@code null} checks within the mapper.
      * The result is wrapped in a {@code Nullable}, which can itself contain {@code null}.
      * If the held value is {@code null}, an empty {@code Nullable} is returned without invoking
-     * the mapper.
+     * the mapper.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -596,7 +595,7 @@ public final class Holder<T> implements Mutable {
      * {@code Optional} instead of a {@code Nullable}. Because {@code Optional} cannot hold
      * {@code null}, the mapper must return a non-{@code null} result; if it returns {@code null},
      * a {@code NullPointerException} is thrown. If the original held value is {@code null},
-     * an empty {@code Optional} is returned without invoking the mapper.
+     * an empty {@code Optional} is returned without invoking the mapper.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -624,7 +623,7 @@ public final class Holder<T> implements Mutable {
         final T currentValue = value;
 
         if (currentValue != null) {
-            return Optional.of(mapper.apply(currentValue));
+            return Optional.of(N.requireNonNull(mapper.apply(currentValue), "The mapping function must not return null"));
         } else {
             return Optional.empty();
         }
@@ -636,7 +635,7 @@ public final class Holder<T> implements Mutable {
      *
      * <p>This method applies the predicate unconditionally to the current value, even if it is
      * {@code null}. The predicate must handle {@code null} inputs appropriately. For null-safe
-     * filtering that skips {@code null} values entirely, use {@link #filterIfNotNull(Throwables.Predicate)}.
+     * filtering that skips {@code null} values entirely, use {@link #filterIfNotNull(Throwables.Predicate)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -670,7 +669,7 @@ public final class Holder<T> implements Mutable {
      * <p>This method provides safe, null-aware filtering. The predicate is only invoked when the
      * value is not {@code null}, eliminating the need for {@code null} checks within the predicate.
      * If the value is {@code null} or the predicate returns {@code false}, an empty {@code Optional}
-     * is returned.
+     * is returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -705,7 +704,7 @@ public final class Holder<T> implements Mutable {
      *
      * <p>This method provides a simple way to supply a default value when the Holder contains
      * {@code null}. The default value is evaluated eagerly (always computed before this method
-     * is called). For lazy evaluation of the default, use {@link #orElseGetIfNull(Supplier)}.
+     * is called). For lazy evaluation of the default, use {@link #orElseGetIfNull(Supplier)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -729,7 +728,7 @@ public final class Holder<T> implements Mutable {
      *
      * <p>This method provides lazy evaluation of the default value. The supplier is only invoked
      * when the value is {@code null}, which is useful when computing the default value is expensive
-     * or has side effects. For a simple eager default, use {@link #orElseIfNull(Object)}.
+     * or has side effects. For a simple eager default, use {@link #orElseIfNull(Object)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -758,7 +757,7 @@ public final class Holder<T> implements Mutable {
      * Returns the value if it is not {@code null}, otherwise throws {@code NoSuchElementException}.
      *
      * <p>This method is useful when the absence of a value should be treated as an error condition.
-     * It enforces that a non-{@code null} value must be present or an exception will be thrown.
+     * It enforces that a non-{@code null} value must be present or an exception will be thrown.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -784,7 +783,7 @@ public final class Holder<T> implements Mutable {
      * with the specified error message.
      *
      * <p>This method allows you to provide a custom error message that will be included in the
-     * exception when the value is {@code null}, helping provide more context about what went wrong.
+     * exception when the value is {@code null}, helping provide more context about what went wrong.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -847,7 +846,7 @@ public final class Holder<T> implements Mutable {
      * with a formatted error message using the specified message template and two parameters.
      *
      * <p>This overload allows formatting an error message with two parameters, useful for more
-     * detailed error reporting.
+     * detailed error reporting.</p>
      *
      * <p>Placeholders follow the {@code N.format} rules described on
      * {@link #orElseThrowIfNull(String, Object)}: {@code {}} first, {@code %s} only when no
@@ -856,7 +855,7 @@ public final class Holder<T> implements Mutable {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Holder<Item> holder = Holder.of(null);
-     * Item item = holder.orElseThrowIfNull("Item %s in category %s not found", itemId, categoryId);
+     * Item item = holder.orElseThrowIfNull("Item {} in category {} not found", itemId, categoryId);
      * }</pre>
      *
      * @param errorMessage the error message template, which may contain {@code {}} (or, failing that, {@code %s}) placeholders.
@@ -880,7 +879,7 @@ public final class Holder<T> implements Mutable {
      * Returns the value if it is not {@code null}, otherwise throws {@code NoSuchElementException}
      * with a formatted error message using the specified message template and three parameters.
      *
-     * <p>This overload allows formatting an error message with three parameters.
+     * <p>This overload allows formatting an error message with three parameters.</p>
      *
      * <p>Placeholders follow the {@code N.format} rules described on
      * {@link #orElseThrowIfNull(String, Object)}: {@code {}} first, {@code %s} only when no
@@ -889,7 +888,7 @@ public final class Holder<T> implements Mutable {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Holder<Record> holder = Holder.of(null);
-     * Record rec = holder.orElseThrowIfNull("Record %s-%s in table %s not found", id1, id2, tableName);
+     * Record rec = holder.orElseThrowIfNull("Record {}-{} in table {} not found", id1, id2, tableName);
      * }</pre>
      *
      * @param errorMessage the error message template, which may contain {@code {}} (or, failing that, {@code %s}) placeholders.
@@ -916,16 +915,17 @@ public final class Holder<T> implements Mutable {
      *
      * <p>This is the varargs overload that accepts any number of parameters. Prefer this overload
      * when four or more substitution parameters are needed; use the fixed-arity overloads for
-     * one, two, or three parameters to avoid varargs array allocation.
+     * one, two, or three parameters to avoid varargs array allocation.</p>
      *
      * <p>Placeholders follow the {@code N.format} rules described on
      * {@link #orElseThrowIfNull(String, Object)}: {@code {}} first, {@code %s} only when no
-     * {@code {}} occurs, and surplus arguments appended in square brackets.</p>
+     * {@code {}} occurs, and surplus arguments appended in square brackets (separated by a single
+     * space {@code " [...]"} on this varargs overload rather than {@code ": [...]"}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Holder<Data> holder = Holder.of(null);
-     * Data data = holder.orElseThrowIfNull("Data not found: %s, %s, %s, %s", p1, p2, p3, p4);
+     * Data data = holder.orElseThrowIfNull("Data not found: {}, {}, {}, {}", p1, p2, p3, p4);
      * }</pre>
      *
      * @param errorMessage the error message template, which may contain {@code {}} (or, failing that, {@code %s}) placeholders.
@@ -949,7 +949,7 @@ public final class Holder<T> implements Mutable {
      *
      * <p>This method provides maximum flexibility for exception handling: any type of exception
      * (checked or unchecked) may be supplied with custom construction logic. The supplier is
-     * only invoked when the value is {@code null}.
+     * only invoked when the value is {@code null}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -982,7 +982,7 @@ public final class Holder<T> implements Mutable {
      *
      * <p>The hash code is computed based on the held value. If the value is {@code null}, this
      * method returns 0. This implementation ensures that equal Holders (as determined by
-     * {@link #equals(Object)}) have the same hash code.
+     * {@link #equals(Object)}) have the same hash code.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1000,13 +1000,13 @@ public final class Holder<T> implements Mutable {
     /**
      * Compares this Holder to the specified object for equality.
      *
-     * <p>Two Holders are considered equal if and only if:
+     * <p>Two Holders are considered equal if and only if:</p>
      * <ul>
      * <li>They are the same instance (identity equality), OR</li>
      * <li>The other object is also a Holder AND both Holders contain equal values (as determined by {@code N.equals()})</li>
      * </ul>
      *
-     * <p>Note that two Holders containing {@code null} are considered equal.
+     * <p>Note that two Holders containing {@code null} are considered equal.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1018,10 +1018,9 @@ public final class Holder<T> implements Mutable {
      * @param obj the object to compare with this Holder for equality.
      * @return {@code true} if the specified object is equal to this Holder, {@code false} otherwise.
      */
-    @SuppressWarnings("rawtypes")
     @Override
     public boolean equals(final Object obj) {
-        return this == obj || (obj instanceof Holder && N.equals(((Holder) obj).value, value));
+        return this == obj || (obj instanceof Holder<?> other && N.equals(other.value, value));
     }
 
     /**
@@ -1029,7 +1028,7 @@ public final class Holder<T> implements Mutable {
      *
      * <p>The string representation consists of "Holder[" followed by the string representation
      * of the value and "]". The value's string representation is obtained using {@code N.toString()},
-     * which handles the conversion appropriately. If the value is {@code null}, returns "Holder[null]".
+     * which handles the conversion appropriately. If the value is {@code null}, returns "Holder[null]".</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

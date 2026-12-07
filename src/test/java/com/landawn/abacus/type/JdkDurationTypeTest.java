@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -12,11 +13,13 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.sql.CallableStatement;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.time.format.DateTimeParseException;
 
 import org.junit.jupiter.api.Test;
 
@@ -239,6 +242,65 @@ public class JdkDurationTypeTest extends TestBase {
 
         assertNull(type.valueOf((String) null));
         assertNull(type.valueOf(""));
+    }
+
+    @Test
+    public void testValueOfObject_allBranches() {
+        // null
+        assertNull(durationType.valueOf((Object) null));
+
+        // java.time.Duration identity return (preserving nanoseconds and sign)
+        final Duration nanoDuration = Duration.ofSeconds(1, 123_456_789);
+        assertSame(nanoDuration, durationType.valueOf((Object) nanoDuration));
+        final Duration negativeDuration = Duration.ofMillis(-2500);
+        assertSame(negativeDuration, durationType.valueOf((Object) negativeDuration));
+
+        // Number -> milliseconds via longValue()
+        assertEquals(Duration.ofSeconds(1), durationType.valueOf((Object) Integer.valueOf(1000)));
+        assertEquals(Duration.ofMillis(-2500), durationType.valueOf((Object) Long.valueOf(-2500L)));
+        assertEquals(Duration.ofMillis(1500), durationType.valueOf((Object) Double.valueOf(1500.9d)));
+        assertEquals(Duration.ofMillis(500), durationType.valueOf((Object) new BigDecimal("500")));
+
+        // A Number outside the long range throws instead of wrapping silently via longValue().
+        assertThrows(ArithmeticException.class, () -> durationType.valueOf((Object) java.math.BigInteger.ONE.shiftLeft(63)));
+        assertThrows(ArithmeticException.class, () -> durationType.valueOf((Object) java.math.BigInteger.ONE.shiftLeft(70)));
+        assertThrows(ArithmeticException.class, () -> durationType.valueOf((Object) new BigDecimal("1e30")));
+        assertThrows(ArithmeticException.class, () -> durationType.valueOf((Object) Double.valueOf(Double.NaN)));
+        assertEquals(Duration.ofMillis(Long.MAX_VALUE), durationType.valueOf((Object) java.math.BigInteger.valueOf(Long.MAX_VALUE)));
+        final java.util.concurrent.atomic.DoubleAdder nanAdder = new java.util.concurrent.atomic.DoubleAdder();
+        nanAdder.add(Double.NaN);
+        assertThrows(ArithmeticException.class, () -> durationType.valueOf((Object) nanAdder));
+        assertEquals(Duration.ZERO, durationType.valueOf((Object) new BigDecimal("1E-2147483647")));
+        final java.util.concurrent.atomic.DoubleAdder nextUpAdder = new java.util.concurrent.atomic.DoubleAdder();
+        nextUpAdder.add(Math.nextUp(1e18));
+        assertEquals(Duration.ofMillis(1_000_000_000_000_000_128L), durationType.valueOf((Object) nextUpAdder));
+        final java.util.concurrent.atomic.DoubleAdder minAdder = new java.util.concurrent.atomic.DoubleAdder();
+        minAdder.add(-0x1p63);
+        assertEquals(Duration.ofMillis(Long.MIN_VALUE), durationType.valueOf((Object) minAdder));
+        final java.util.concurrent.atomic.LongAdder maxLongAdder = new java.util.concurrent.atomic.LongAdder();
+        maxLongAdder.add(Long.MAX_VALUE);
+        assertEquals(Duration.ofMillis(Long.MAX_VALUE), durationType.valueOf((Object) maxLongAdder));
+        assertEquals(Duration.ofMillis(1_000_000_000_000_000_128L), durationType.valueOf((Object) com.landawn.abacus.util.MutableDouble.of(Math.nextUp(1e18))));
+        assertEquals(Duration.ofMillis(Long.MIN_VALUE), durationType.valueOf((Object) com.landawn.abacus.util.MutableDouble.of(-0x1p63)));
+        assertEquals(Duration.ofMillis(Long.MIN_VALUE), durationType.valueOf((Object) com.landawn.abacus.util.MutableFloat.of(-0x1p63f)));
+        assertThrows(ArithmeticException.class, () -> durationType.valueOf((Object) com.landawn.abacus.util.MutableDouble.of(Double.NaN)));
+        assertEquals(Duration.ofMillis(Long.MAX_VALUE), durationType.valueOf((Object) com.landawn.abacus.util.MutableLong.of(Long.MAX_VALUE)));
+
+        // com.landawn.abacus.util.Duration -> milliseconds
+        assertEquals(Duration.ofSeconds(3), durationType.valueOf((Object) com.landawn.abacus.util.Duration.ofSeconds(3)));
+        assertEquals(Duration.ZERO, durationType.valueOf((Object) com.landawn.abacus.util.Duration.ZERO));
+        assertEquals(Duration.ofMillis(-750), durationType.valueOf((Object) com.landawn.abacus.util.Duration.ofMillis(-750)));
+
+        // super.valueOf(obj) fallback (String and CharSequence/non-String)
+        assertEquals(Duration.ofSeconds(1, 1), durationType.valueOf((Object) "PT1.000000001S"));
+        assertEquals(Duration.ofMillis(2500), durationType.valueOf((Object) "2500"));
+        assertNull(durationType.valueOf((Object) ""));
+        assertEquals(Duration.ofSeconds(5), durationType.valueOf((Object) new StringBuilder("PT5S")));
+
+        // Error paths via fallback
+        assertThrows(DateTimeParseException.class, () -> durationType.valueOf((Object) "PTinvalid"));
+        assertThrows(NumberFormatException.class, () -> durationType.valueOf((Object) "not-a-duration"));
+        assertThrows(ArithmeticException.class, () -> durationType.valueOf((Object) "9223372036854775808"));
     }
 
 }

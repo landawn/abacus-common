@@ -27,7 +27,11 @@ import com.landawn.abacus.util.N;
 /**
  * Type handler for {@link java.sql.Date} values.
  * This class provides serialization, deserialization, and database operations for SQL Date objects.
- * SQL {@link java.sql.Date} represents a date without a time component (year, month, and day only).
+ * SQL {@link java.sql.Date} conceptually models a calendar date (year, month, and day); note that instances created from
+ * epoch milliseconds or {@code "sysTime"} retain their underlying millisecond value, and {@link #stringOf(java.util.Date)}
+ * (via {@link Dates#format(java.util.Date)}) formats them as UTC ISO-8601 timestamps ({@code "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'"})
+ * preserving millisecond precision (unlike {@link java.sql.Date#toString()}, which formats only {@code "yyyy-MM-dd"} in the
+ * default time zone).
  *
  * <p>Supported conversions include:
  * <ul>
@@ -82,6 +86,7 @@ public class DateType extends AbstractDateType<Date> {
      * <ul>
      *   <li>{@link Number}: treated as milliseconds since the Unix epoch</li>
      *   <li>{@link java.util.Date}: the time instant is used to construct a new {@link java.sql.Date}</li>
+     *   <li>{@link java.util.Calendar}: creates a new {@link java.sql.Date} from {@link java.util.Calendar#getTimeInMillis()}</li>
      *   <li>{@code null}: returns {@code null}</li>
      *   <li>Any other type: converted to its string representation, then parsed via {@link #valueOf(String)}</li>
      * </ul>
@@ -96,6 +101,16 @@ public class DateType extends AbstractDateType<Date> {
             return new Date(((Number) obj).longValue());
         } else if (obj instanceof java.util.Date) {
             return new Date(((java.util.Date) obj).getTime());
+        } else if (obj instanceof java.util.Calendar cal) {
+            // Fix (review 2026-11-26): use the calendar's instant directly, as JUDateType does. The string round trip
+            // failed with IllegalArgumentException for a calendar outside the years 0001-9999.
+            return new Date(cal.getTimeInMillis());
+        } else if (obj instanceof java.time.Instant instant) {
+            return new Date(Utils.toEpochMilli(instant, obj));
+        } else if (obj instanceof java.time.OffsetDateTime odt) {
+            return new Date(Utils.toEpochMilli(odt.toInstant(), obj));
+        } else if (obj instanceof java.time.ZonedDateTime zdt) {
+            return new Date(Utils.toEpochMilli(zdt.toInstant(), obj));
         }
 
         return obj == null ? null : valueOf(N.stringOf(obj));

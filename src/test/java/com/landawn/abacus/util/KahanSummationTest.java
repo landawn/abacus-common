@@ -615,4 +615,22 @@ public class KahanSummationTest extends TestBase {
         assertEquals(N.sum(values), summation.sum());
         assertEquals(N.average(values), summation.average().getAsDouble());
     }
+
+    @Test
+    public void testCombineZeroCountZeroSimpleSumWithNonZeroResidualInvalidatesOverflowSafeSum() {
+        final KahanSummation other = new KahanSummation();
+        other.combine(0, 1e100);
+        other.combine(0, 1.0);
+        other.combine(0, -1e100);
+        assertEquals(0L, other.count());
+        assertEquals(1.0, other.sum());
+
+        final KahanSummation target = KahanSummation.of(Double.MAX_VALUE, -Double.MAX_VALUE);
+        assertEquals(0.0, target.sum());
+
+        target.combine(other);
+        assertEquals(2L, target.count());
+        assertEquals(1.0, target.sum());
+        assertEquals(0.5, target.average().orElseThrow());
+    }
 }

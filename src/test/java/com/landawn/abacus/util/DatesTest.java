@@ -10,9 +10,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.io.Writer;
+import java.math.BigDecimal;
 import java.sql.Time;
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
@@ -20,10 +22,12 @@ import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.Calendar;
 import java.util.GregorianCalendar;
+import java.util.Locale;
 import java.util.SimpleTimeZone;
 import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
 
+import javax.xml.datatype.DatatypeFactory;
 import javax.xml.datatype.XMLGregorianCalendar;
 
 import org.junit.jupiter.api.Test;
@@ -1439,5 +1443,655 @@ public class DatesTest extends TestBase {
         assertFalse(DTF.ISO_LOCAL_DATE_TIME.equals("x"));
         assertTrue(DTF.ISO_LOCAL_DATE_TIME.equals(DTF.ISO_LOCAL_DATE_TIME));
         assertEquals(LocalDateTime.of(2024, 1, 2, 3, 4, 5), DTF.ISO_LOCAL_DATE_TIME.parseToLocalDateTime("2024-01-02T03:04:05"));
+    }
+
+    @Test
+    public void testParseToCalendar_secondsPrecisionAndUtcPrefixedOffsets() {
+        final OffsetDateTime subMinuteOdt = OffsetDateTime.of(2025, 1, 15, 10, 30, 45, 0, ZoneOffset.ofHoursMinutesSeconds(5, 30, 30));
+        final long expectedMillis = subMinuteOdt.toInstant().toEpochMilli();
+        final int expectedOffsetMillis = (5 * 3600 + 30 * 60 + 30) * 1000;
+
+        for (final Calendar cal : new Calendar[] { Dates.parseToCalendar("2025-01-15T10:30:45+05:30:30"),
+                Dates.parseToGregorianCalendar("2025-01-15T10:30:45+05:30:30"), DTF.ISO_OFFSET_DATE_TIME.parseToCalendar("2025-01-15T10:30:45+05:30:30") }) {
+            assertEquals(expectedMillis, cal.getTimeInMillis());
+            assertEquals(expectedOffsetMillis, cal.getTimeZone().getOffset(expectedMillis));
+            assertEquals("2025-01-15T10:30:45+05:30:30[GMT+05:30:30]", Dates.format(cal));
+        }
+
+        for (final Calendar cal : new Calendar[] { Dates.parseToCalendar("2025-01-15T10:30:45+05:30:30[UTC+05:30:30]"),
+                DTF.ISO_ZONED_DATE_TIME.parseToCalendar("2025-01-15T10:30:45+05:30:30[UTC+05:30:30]") }) {
+            assertEquals(expectedMillis, cal.getTimeInMillis());
+            assertEquals(expectedOffsetMillis, cal.getTimeZone().getOffset(expectedMillis));
+            assertEquals("UTC+05:30:30", cal.getTimeZone().getID());
+            assertEquals("2025-01-15T10:30:45+05:30:30[UTC+05:30:30]", Dates.format(cal));
+        }
+
+        final long utcPlus2Millis = OffsetDateTime.of(2025, 1, 15, 12, 0, 0, 0, ZoneOffset.ofHours(2)).toInstant().toEpochMilli();
+        for (final Calendar cal : new Calendar[] { Dates.parseToCalendar("2025-01-15T12:00:00+02:00[UTC+02:00]"),
+                DTF.ISO_ZONED_DATE_TIME.parseToCalendar("2025-01-15T12:00:00+02:00[UTC+02:00]") }) {
+            assertEquals(utcPlus2Millis, cal.getTimeInMillis());
+            assertEquals(2 * 3_600_000, cal.getTimeZone().getOffset(utcPlus2Millis));
+            assertEquals("UTC+02:00", cal.getTimeZone().getID());
+            assertEquals("2025-01-15T12:00:00+02:00[UTC+02:00]", Dates.format(cal));
+        }
+
+        final TimeZone unverifiedSubclass = new TimeZone() {
+            {
+                setID("UTC+02:00");
+            }
+
+            @Override
+            public int getOffset(final int era, final int year, final int month, final int day, final int dayOfWeek, final int milliseconds) {
+                return 2 * 3_600_000;
+            }
+
+            @Override
+            public void setRawOffset(final int offsetMillis) {
+            }
+
+            @Override
+            public int getRawOffset() {
+                return 2 * 3_600_000;
+            }
+
+            @Override
+            public boolean useDaylightTime() {
+                return false;
+            }
+
+            @Override
+            public boolean inDaylightTime(final java.util.Date date) {
+                return false;
+            }
+        };
+        assertThrows(IllegalArgumentException.class, () -> Dates.isSameDay(new java.util.Date(0L), new java.util.Date(0L), unverifiedSubclass));
+    }
+
+    @Test
+    public void testCreateXMLGregorianCalendar_preservesTimestampNanoseconds() {
+        final TimeZone previous = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(UTC2);
+
+            final Timestamp tsPos = new Timestamp(1736937045000L);
+            tsPos.setNanos(123_456_789);
+            final XMLGregorianCalendar xmlPos = Dates.createXMLGregorianCalendar(tsPos);
+            assertEquals(new BigDecimal("0.123456789"), xmlPos.getFractionalSecond());
+            assertEquals("2025-01-15T10:30:45.123456789Z", Dates.format(xmlPos));
+
+            final Timestamp tsTrailing = new Timestamp(1736937045000L);
+            tsTrailing.setNanos(123_450_000);
+            assertEquals(new BigDecimal("0.12345"), Dates.createXMLGregorianCalendar(tsTrailing).getFractionalSecond());
+
+            final Timestamp tsNeg = new Timestamp(-2000L);
+            tsNeg.setNanos(987_654_321);
+            final XMLGregorianCalendar xmlNeg = Dates.createXMLGregorianCalendar(tsNeg);
+            assertEquals(new BigDecimal("0.987654321"), xmlNeg.getFractionalSecond());
+            assertEquals("1969-12-31T23:59:58.987654321Z", Dates.format(xmlNeg));
+
+            final Timestamp tsWholeMillis = new Timestamp(1736937045123L);
+            assertEquals(new BigDecimal("0.123"), Dates.createXMLGregorianCalendar(tsWholeMillis).getFractionalSecond());
+        } finally {
+            TimeZone.setDefault(previous);
+        }
+    }
+
+    @Test
+    public void testSetYearsAndMonths_epochBoundaryZoneTransition() {
+        final TimeZone previous = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("America/New_York"));
+            // 2025-01-17T03:00:00-05:00 in January (EST -05:00) moved to August 292278994 (EDT -04:00):
+            // 03:00-04:00 is 07:00:00Z, which fits inside Long.MAX_VALUE (292278994-08-17T07:12:55.807Z),
+            // whereas pinning to the January -05:00 offset produced 08:00:00Z and falsely overflowed.
+            final java.util.Date nyJan = new java.util.Date(
+                    ZonedDateTime.of(2025, 1, 17, 3, 0, 0, 0, ZoneId.of("America/New_York")).toInstant().toEpochMilli());
+            final java.util.Date nyAug = Dates.setMonths(nyJan, Calendar.AUGUST);
+            final java.util.Date nyMaxYearAug = Dates.setYears(nyAug, 292278994);
+            final long expectedMaxAug = ZonedDateTime.of(292278994, 8, 17, 3, 0, 0, 0, ZoneId.of("America/New_York")).toInstant().toEpochMilli();
+            assertEquals(expectedMaxAug, nyMaxYearAug.getTime());
+
+            final java.util.Date nyMaxYearJan = new java.util.Date(
+                    ZonedDateTime.of(292278994, 1, 17, 3, 0, 0, 0, ZoneId.of("America/New_York")).toInstant().toEpochMilli());
+            assertEquals(expectedMaxAug, Dates.setMonths(nyMaxYearJan, Calendar.AUGUST).getTime());
+
+            TimeZone.setDefault(TimeZone.getTimeZone("Pacific/Auckland"));
+            // 292278994-01-17T19:30:00+13:00 is 06:30:00Z (valid), but August in Auckland is +12:00 -> 07:30:00Z > Long.MAX_VALUE.
+            final java.util.Date aucklandMaxYearJan = new java.util.Date(
+                    ZonedDateTime.of(292278994, 1, 17, 19, 30, 0, 0, ZoneId.of("Pacific/Auckland")).toInstant().toEpochMilli());
+            final ArithmeticException ex = assertThrows(ArithmeticException.class, () -> Dates.setMonths(aucklandMaxYearJan, Calendar.AUGUST));
+            assertTrue(ex.getMessage().contains("Dates.setMonths"), ex.getMessage());
+        } finally {
+            TimeZone.setDefault(previous);
+        }
+    }
+
+    @Test
+    public void testFormatXMLGregorianCalendar_subSecondDefaultZoneAndOneSecondFraction() throws Exception {
+        final TimeZone previous = TimeZone.getDefault();
+        final DatatypeFactory factory = DatatypeFactory.newInstance();
+        try {
+            TimeZone.setDefault(new SimpleTimeZone(500, "Custom/HalfSecond"));
+            final XMLGregorianCalendar xmlUndefinedZone = factory.newXMLGregorianCalendar("2025-01-15T10:00:00.250");
+            final String formattedInUtc = Dates.format(xmlUndefinedZone, null, UTC2);
+            assertEquals(Instant.parse("2025-01-15T09:59:59.750Z"), Instant.parse(formattedInUtc));
+
+            final XMLGregorianCalendar xmlOneSecFraction = factory.newXMLGregorianCalendar(java.math.BigInteger.valueOf(2025), 1, 15, 10, 0, 0, BigDecimal.ONE,
+                    0);
+            assertEquals("2025-01-15T10:00:01Z", Dates.format(xmlOneSecFraction, null, UTC2));
+        } finally {
+            TimeZone.setDefault(previous);
+        }
+    }
+
+    @Test
+    public void testParseToCalendar_paddedWeekPatternPreservesRegionZone() {
+        final TimeZone ny = TimeZone.getTimeZone("America/New_York");
+        final long winterMillis = ZonedDateTime.of(2025, 1, 15, 10, 30, 0, 0, ZoneId.of("America/New_York")).toInstant().toEpochMilli();
+
+        final String patternW = "yyyy-MM-WW EEE HH:mm z";
+        final String textW = Dates.format(new java.util.Date(winterMillis), patternW, ny, Locale.US);
+        final Calendar parsedW = Dates.parseToCalendar(textW, patternW, UTC2, Locale.US);
+        assertEquals(winterMillis, parsedW.getTimeInMillis());
+        assertEquals("America/New_York", parsedW.getTimeZone().getID());
+
+        final String patternY = "YYYY-www-EEE HH:mm z";
+        final String textY = Dates.format(new java.util.Date(winterMillis), patternY, ny, Locale.US);
+        final Calendar parsedY = Dates.parseToCalendar(textY, patternY, UTC2, Locale.US);
+        assertEquals(winterMillis, parsedY.getTimeInMillis());
+        assertEquals("America/New_York", parsedY.getTimeZone().getID());
+    }
+
+    @Test
+    public void testFormatCurrentLocalDateAndDateTime() {
+        final TimeZone previous = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(UTC2);
+            final LocalDate beforeDate = LocalDate.now(ZoneOffset.UTC);
+            final String formattedDate = Dates.formatCurrentLocalDate();
+            final LocalDate afterDate = LocalDate.now(ZoneOffset.UTC);
+            final LocalDate parsedDate = DTF.LOCAL_DATE.parseToLocalDate(formattedDate);
+            assertTrue(!parsedDate.isBefore(beforeDate) && !parsedDate.isAfter(afterDate));
+
+            final LocalDateTime beforeDt = LocalDateTime.now(ZoneOffset.UTC).withNano(0);
+            final String formattedDt = Dates.formatCurrentLocalDateTime();
+            final LocalDateTime afterDt = LocalDateTime.now(ZoneOffset.UTC).withNano(0);
+            final LocalDateTime parsedDt = DTF.LOCAL_DATE_TIME.parseToLocalDateTime(formattedDt);
+            assertTrue(!parsedDt.isBefore(beforeDt) && !parsedDt.isAfter(afterDt));
+
+            final TimeZone customUtc = new TimeZone() {
+                {
+                    setID("Custom/UTC");
+                }
+
+                @Override
+                public int getOffset(final int era, final int year, final int month, final int day, final int dayOfWeek, final int milliseconds) {
+                    return 0;
+                }
+
+                @Override
+                public void setRawOffset(final int offsetMillis) {
+                }
+
+                @Override
+                public int getRawOffset() {
+                    return 0;
+                }
+
+                @Override
+                public boolean useDaylightTime() {
+                    return false;
+                }
+
+                @Override
+                public boolean inDaylightTime(final java.util.Date date) {
+                    return false;
+                }
+            };
+            TimeZone.setDefault(customUtc);
+            assertTrue(Dates.formatCurrentLocalDate().matches("\\d{4}-\\d{2}-\\d{2}"));
+            assertTrue(Dates.formatCurrentLocalDateTime().matches("\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}"));
+        } finally {
+            TimeZone.setDefault(previous);
+        }
+    }
+
+    @Test
+    public void testCeiling_timestampUnsupportedFieldAndYearGuardBoundary() {
+        final TimeZone previous = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(UTC2);
+            final Timestamp extreme = new Timestamp(Long.MAX_VALUE);
+            assertThrows(IllegalArgumentException.class, () -> Dates.ceiling(extreme, Calendar.WEEK_OF_YEAR));
+
+            final long firstRejected = LocalDate.of(280_000_001, 1, 1).toEpochDay() * 86_400_000L;
+            final Timestamp lastAcceptedWithSubMillis = new Timestamp(firstRejected - 1L);
+            lastAcceptedWithSubMillis.setNanos(lastAcceptedWithSubMillis.getNanos() + 500);
+
+            final Timestamp ceiledSecond = Dates.ceiling(lastAcceptedWithSubMillis, Calendar.SECOND);
+            assertEquals(firstRejected, ceiledSecond.getTime());
+            assertEquals(0, ceiledSecond.getNanos());
+
+            assertThrows(ArithmeticException.class, () -> Dates.ceiling(lastAcceptedWithSubMillis, Calendar.MILLISECOND));
+        } finally {
+            TimeZone.setDefault(previous);
+        }
+    }
+
+    @Test
+    public void testModifyAndTruncatedCompare_millisecondNeedsNoZoneWhileCivilFieldsRejectUnverifiedZone() {
+        final TimeZone previous = TimeZone.getDefault();
+        final TimeZone subSecond = new SimpleTimeZone(500, "Custom/SubSecond");
+        final java.util.Date d = new java.util.Date(1000L);
+        try {
+            TimeZone.setDefault(subSecond);
+            assertEquals(d, Dates.round(d, Calendar.MILLISECOND));
+            assertEquals(d, Dates.truncate(d, Calendar.MILLISECOND));
+            assertEquals(d, Dates.ceiling(d, Calendar.MILLISECOND));
+            assertTrue(Dates.truncatedEquals(d, d, Calendar.MILLISECOND));
+            assertEquals(0, Dates.truncatedCompareTo(d, d, Calendar.MILLISECOND));
+
+            assertThrows(IllegalArgumentException.class, () -> Dates.round(d, Calendar.SECOND));
+            assertThrows(IllegalArgumentException.class, () -> Dates.truncate(d, Calendar.SECOND));
+            assertThrows(IllegalArgumentException.class, () -> Dates.ceiling(d, Calendar.SECOND));
+            assertThrows(IllegalArgumentException.class, () -> Dates.truncatedEquals(d, d, Calendar.SECOND));
+            assertThrows(IllegalArgumentException.class, () -> Dates.truncatedCompareTo(d, d, Calendar.SECOND));
+
+            final Calendar cal = new GregorianCalendar(subSecond);
+            cal.setTimeInMillis(1000L);
+            assertEquals(1000L, Dates.round(cal, Calendar.MILLISECOND).getTimeInMillis());
+            assertEquals(1000L, Dates.truncate(cal, Calendar.MILLISECOND).getTimeInMillis());
+            assertEquals(1000L, Dates.ceiling(cal, Calendar.MILLISECOND).getTimeInMillis());
+            assertTrue(Dates.truncatedEquals(cal, cal, Calendar.MILLISECOND));
+            assertEquals(0, Dates.truncatedCompareTo(cal, cal, Calendar.MILLISECOND));
+
+            assertThrows(IllegalArgumentException.class, () -> Dates.round(cal, Calendar.SECOND));
+            assertThrows(IllegalArgumentException.class, () -> Dates.truncate(cal, Calendar.SECOND));
+            assertThrows(IllegalArgumentException.class, () -> Dates.ceiling(cal, Calendar.SECOND));
+            assertThrows(IllegalArgumentException.class, () -> Dates.truncatedEquals(cal, cal, Calendar.SECOND));
+            assertThrows(IllegalArgumentException.class, () -> Dates.truncatedCompareTo(cal, cal, Calendar.SECOND));
+        } finally {
+            TimeZone.setDefault(previous);
+        }
+    }
+
+    @Test
+    public void testAddMonths_nearEpochBoundsAcrossDstOffsetShift() {
+        final TimeZone previous = TimeZone.getDefault();
+        final TimeZone ny = TimeZone.getTimeZone("America/New_York");
+        try {
+            TimeZone.setDefault(ny);
+            final long janMillis = ZonedDateTime.of(292278994, 1, 17, 3, 0, 0, 0, ZoneId.of("America/New_York")).toInstant().toEpochMilli();
+            final long expectedAugMillis = ZonedDateTime.of(292278994, 8, 17, 3, 0, 0, 0, ZoneId.of("America/New_York")).toInstant().toEpochMilli();
+
+            assertEquals(expectedAugMillis, Dates.addMonths(new java.util.Date(janMillis), 7).getTime());
+            assertEquals(expectedAugMillis, Dates.addMonths(Dates.createCalendar(janMillis, ny), 7).getTimeInMillis());
+
+            final long janTooLateMillis = ZonedDateTime.of(292278994, 1, 17, 3, 30, 0, 0, ZoneId.of("America/New_York")).toInstant().toEpochMilli();
+            final ArithmeticException ex = assertThrows(ArithmeticException.class, () -> Dates.addMonths(new java.util.Date(janTooLateMillis), 7));
+            assertTrue(ex.getMessage().contains("addMonths"), ex.getMessage());
+        } finally {
+            TimeZone.setDefault(previous);
+        }
+    }
+
+    @Test
+    public void testGetFragment_nonLenientInvalidCalendarWithMillisecond() {
+        final GregorianCalendar invalid = new GregorianCalendar(UTC2);
+        invalid.setLenient(false);
+        invalid.clear();
+        invalid.set(2023, Calendar.FEBRUARY, 30, 10, 20, 30);
+
+        assertThrows(IllegalArgumentException.class, () -> Dates.getFragmentInMilliseconds(invalid, CalendarField.MILLISECOND));
+        assertThrows(IllegalArgumentException.class, () -> Dates.getFragmentInSeconds(invalid, CalendarField.SECOND));
+        assertThrows(IllegalArgumentException.class, () -> Dates.getFragmentInMinutes(invalid, CalendarField.MINUTE));
+        assertThrows(IllegalArgumentException.class, () -> Dates.getFragmentInHours(invalid, CalendarField.HOUR_OF_DAY));
+        assertThrows(IllegalArgumentException.class, () -> Dates.getFragmentInDays(invalid, CalendarField.DAY_OF_MONTH));
+
+        assertThrows(IllegalArgumentException.class, () -> Dates.getFragmentInSeconds(new java.util.Date(1000L), CalendarField.WEEK_OF_YEAR));
+        assertEquals(0L, Dates.getFragmentInSeconds(new java.util.Date(123_456L), CalendarField.SECOND));
+        assertEquals(0L, Dates.getFragmentInDays(new java.util.Date(123_456L), CalendarField.DAY_OF_MONTH));
+    }
+
+    @Test
+    public void testIsSameDayMonthYear_timeZoneOverloadNullCheckOrderAndNonLenientSecondCalendar() {
+        final java.util.Date d = new java.util.Date(1000L);
+        assertEquals("'date1' cannot be null",
+                assertThrows(IllegalArgumentException.class, () -> Dates.isSameDay((java.util.Date) null, d, UTC2)).getMessage());
+        assertEquals("'date2' cannot be null", assertThrows(IllegalArgumentException.class, () -> Dates.isSameDay(d, null, (TimeZone) null)).getMessage());
+        assertEquals("'date1' cannot be null",
+                assertThrows(IllegalArgumentException.class, () -> Dates.isSameMonth((java.util.Date) null, d, UTC2)).getMessage());
+        assertEquals("'date2' cannot be null", assertThrows(IllegalArgumentException.class, () -> Dates.isSameMonth(d, null, (TimeZone) null)).getMessage());
+        assertEquals("'date1' cannot be null",
+                assertThrows(IllegalArgumentException.class, () -> Dates.isSameYear((java.util.Date) null, d, UTC2)).getMessage());
+        assertEquals("'date2' cannot be null", assertThrows(IllegalArgumentException.class, () -> Dates.isSameYear(d, null, (TimeZone) null)).getMessage());
+
+        final Calendar c = Dates.createCalendar(1000L, UTC2);
+        assertEquals("'calendar1' cannot be null", assertThrows(IllegalArgumentException.class, () -> Dates.isSameDay((Calendar) null, c, UTC2)).getMessage());
+        assertEquals("'calendar2' cannot be null", assertThrows(IllegalArgumentException.class, () -> Dates.isSameDay(c, null, (TimeZone) null)).getMessage());
+        assertEquals("'calendar1' cannot be null",
+                assertThrows(IllegalArgumentException.class, () -> Dates.isSameMonth((Calendar) null, c, UTC2)).getMessage());
+        assertEquals("'calendar2' cannot be null",
+                assertThrows(IllegalArgumentException.class, () -> Dates.isSameMonth(c, null, (TimeZone) null)).getMessage());
+        assertEquals("'calendar1' cannot be null", assertThrows(IllegalArgumentException.class, () -> Dates.isSameYear((Calendar) null, c, UTC2)).getMessage());
+        assertEquals("'calendar2' cannot be null", assertThrows(IllegalArgumentException.class, () -> Dates.isSameYear(c, null, (TimeZone) null)).getMessage());
+
+        final GregorianCalendar invalidSecond = new GregorianCalendar(UTC2);
+        invalidSecond.setLenient(false);
+        invalidSecond.clear();
+        invalidSecond.set(2023, Calendar.FEBRUARY, 30, 10, 0, 0);
+        assertThrows(IllegalArgumentException.class, () -> Dates.isSameDay(c, invalidSecond, ZoneOffset.UTC));
+        assertThrows(IllegalArgumentException.class, () -> Dates.isSameMonth(c, invalidSecond, ZoneOffset.UTC));
+        assertThrows(IllegalArgumentException.class, () -> Dates.isSameYear(c, invalidSecond, ZoneOffset.UTC));
+    }
+
+    @Test
+    public void testParseLegacy_rejectsWeekYearMixedWithMonthWeekFields() {
+        assertThrows(IllegalArgumentException.class, () -> Dates.parseToJUDate("2025-01-2-Wed", "YYYY-MM-W-EEE"));
+        assertThrows(IllegalArgumentException.class, () -> Dates.parseToJUDate("2025-01-2-Wed", "YYYY-MM-F-EEE"));
+        assertThrows(IllegalArgumentException.class, () -> Dates.parseToTime("2025-01-2-Wed 10:00", "YYYY-MM-W-EEE HH:mm"));
+        assertThrows(IllegalArgumentException.class, () -> Dates.parseToTime("2025-01-2-Wed 10:00", "YYYY-MM-F-EEE HH:mm"));
+
+        // The inputs above were unparseable for SimpleDateFormat on r141 as well, so they do not guard the rule by
+        // themselves. This one is: r141 accepted it and returned 2003-12-31T06:00 (the week-year resolution silently
+        // discarded the month and the week of month), where the mixed pattern is now rejected.
+        assertThrows(IllegalArgumentException.class, () -> Dates.parseToJUDate("2004-06-5-Wed 06", "YYYY-MM-W-E HH"));
+        assertThrows(IllegalArgumentException.class, () -> Dates.parseToJUDate("2004-06-5-Wed 06", "YYYY-MM-W-E HH", UTC2, Locale.US));
+        assertEquals(java.time.Instant.parse("2004-06-30T06:00:00Z"), Dates.parseToJUDate("2004-06-5-Wed 06", "yyyy-MM-W-E HH", UTC2, Locale.US).toInstant());
+
+        assertNotNull(Dates.parseToJUDate("2025-01-2-Wed", "yyyy-MM-W-EEE", UTC2, Locale.US));
+        assertNotNull(Dates.parseToJUDate("2025-01-2-Wed", "yyyy-MM-F-EEE", UTC2, Locale.US));
+    }
+
+    @Test
+    public void testIsSameLocalTime_calendarCutoverDifferenceAndDateFastPath() {
+        final GregorianCalendar defaultCutover = new GregorianCalendar(UTC2);
+        defaultCutover.clear();
+        defaultCutover.set(1500, Calendar.FEBRUARY, 29, 12, 0, 0); // Julian leap day, DAY_OF_YEAR = 60
+
+        final GregorianCalendar proleptic = new GregorianCalendar(UTC2);
+        proleptic.setGregorianChange(new java.util.Date(Long.MIN_VALUE));
+        proleptic.clear();
+        proleptic.set(1500, Calendar.MARCH, 1, 12, 0, 0); // Proleptic Gregorian non-leap year, DAY_OF_YEAR = 60
+
+        assertEquals(60, defaultCutover.get(Calendar.DAY_OF_YEAR));
+        assertEquals(60, proleptic.get(Calendar.DAY_OF_YEAR));
+        assertFalse(Dates.isSameLocalTime(defaultCutover, proleptic));
+
+        final TimeZone previous = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("America/Los_Angeles"));
+            final java.util.Date fallBackFirst = new java.util.Date(Instant.parse("2025-11-02T08:30:00.123Z").toEpochMilli());
+            final java.util.Date fallBackSecond = new java.util.Date(Instant.parse("2025-11-02T09:30:00.123Z").toEpochMilli());
+            final java.util.Date fallBackDiffMs = new java.util.Date(Instant.parse("2025-11-02T09:30:00.124Z").toEpochMilli());
+            assertTrue(Dates.isSameLocalTime(fallBackFirst, fallBackSecond));
+            assertFalse(Dates.isSameLocalTime(fallBackFirst, fallBackDiffMs));
+
+            TimeZone.setDefault(new SimpleTimeZone(500, "Custom/HalfSecond"));
+            assertTrue(Dates.isSameLocalTime(new java.util.Date(1000L), new java.util.Date(1000L)));
+            assertFalse(Dates.isSameLocalTime(new java.util.Date(1000L), new java.util.Date(2000L)));
+        } finally {
+            TimeZone.setDefault(previous);
+        }
+    }
+
+    @Test
+    public void testInstantComparisons_mixedDateAndSubMillisTimestamp() {
+        for (final long millis : new long[] { 1000L, -1500L, Long.MIN_VALUE }) {
+            final java.util.Date plain = new java.util.Date(millis);
+            final Timestamp exactTs = Dates.createTimestamp(millis);
+            final Timestamp plusSubMillis = Dates.createTimestamp(millis);
+            plusSubMillis.setNanos(plusSubMillis.getNanos() + 500);
+            final Timestamp plusMoreSubMillis = Dates.createTimestamp(millis);
+            plusMoreSubMillis.setNanos(plusMoreSubMillis.getNanos() + 900);
+
+            assertTrue(Dates.isSameInstant(plain, exactTs));
+            assertFalse(Dates.isSameInstant(plain, plusSubMillis));
+            assertTrue(Dates.isBetween(plusSubMillis, plain, plusMoreSubMillis));
+            assertFalse(Dates.isBetween(plain, plusSubMillis, plusMoreSubMillis));
+            assertTrue(Dates.isOverlapping(plain, plusMoreSubMillis, plusSubMillis, plusMoreSubMillis));
+            assertFalse(Dates.isOverlapping(plain, plusSubMillis, plusSubMillis, plusMoreSubMillis));
+        }
+    }
+
+    @Test
+    public void testLegacyTimeZoneConversion_UtcUtAndMutatedSecondsPrecisionZoneInfo() {
+        // C144: ZoneOffset.UTC must keep ZoneInfo("UTC", 0) instead of degrading to SimpleTimeZone(0, "GMT").
+        for (final Calendar cal : new Calendar[] { DTF.ISO_OFFSET_DATE_TIME.parseToCalendar("2025-01-15T10:30:45Z"),
+                Dates.parseToCalendar("2025-01-15T10:30:45+00:00"), Dates.parseToCalendar("2025-01-15T10:30:45Z", Dates.ISO_OFFSET_DATE_TIME_FORMAT),
+                Dates.parseToCalendar("2025-01-15T10:30:45Z") }) {
+            assertEquals("UTC", cal.getTimeZone().getID());
+            assertFalse(cal.getTimeZone() instanceof SimpleTimeZone);
+            assertEquals("2025-01-15T10:30:45Z[UTC]", Dates.format(cal));
+        }
+
+        // C146: SimpleTimeZone(0, "UT") produced by toLegacyTimeZone(ZoneId.of("UT")) must round-trip with [UT].
+        final Calendar utCal = Dates.parseToCalendar("2025-01-15T10:30:45Z[UT]");
+        assertEquals("UT", utCal.getTimeZone().getID());
+        assertEquals("2025-01-15T10:30:45Z[UT]", Dates.format(utCal));
+
+        final Calendar utNonZeroOffset = Calendar.getInstance(new SimpleTimeZone(3_600_000, "UT"));
+        utNonZeroOffset.setTimeInMillis(Instant.parse("2025-01-15T10:30:45Z").toEpochMilli());
+        assertEquals("2025-01-15T11:30:45+01:00", Dates.format(utNonZeroOffset));
+
+        // C145: Mutated ZoneInfo with historical DST transitions (Asia/Tokyo) and seconds-precision fixed offset
+        // must be rejected because hasSameRules cannot verify its transition history.
+        final int secOffsetMillis = (1 * 3600 + 2 * 60 + 3) * 1000;
+        for (final String mutatedId : new String[] { "+01:02:03", "UTC+01:02:03" }) {
+            final TimeZone mutatedTokyo = TimeZone.getTimeZone("Asia/Tokyo");
+            mutatedTokyo.setID(mutatedId);
+            mutatedTokyo.setRawOffset(secOffsetMillis);
+            final Calendar mutatedCal = Calendar.getInstance(mutatedTokyo);
+            mutatedCal.setTimeInMillis(Instant.parse("2025-01-15T10:30:45Z").toEpochMilli());
+
+            assertThrows(IllegalArgumentException.class, () -> Dates.format(mutatedCal));
+        }
+
+        // Plain fixed-offset SimpleTimeZone with seconds precision continues to work.
+        final Calendar plainSecCal = Calendar.getInstance(new SimpleTimeZone(secOffsetMillis, "+01:02:03"));
+        plainSecCal.setTimeInMillis(Instant.parse("2025-01-15T10:30:45Z").toEpochMilli());
+        assertEquals("2025-01-15T11:32:48+01:02:03", Dates.format(plainSecCal));
+    }
+
+    // A plain SimpleTimeZone whose ID is a prefixed fixed offset ("GMT+01:00") keeps that region ID instead of
+    // degrading to the bare ZoneOffset "+01:00", so it renders exactly like the registered TimeZone of the same ID.
+    @Test
+    public void testFormatIsoZoned_plainSimpleTimeZoneWithGmtOffsetId_matchesRegisteredZone() {
+        final java.util.Date date = new java.util.Date(Instant.parse("2025-01-15T10:30:45Z").toEpochMilli());
+        final String fromSimple = Dates.format(date, Dates.ISO_ZONED_DATE_TIME_FORMAT, new SimpleTimeZone(3_600_000, "GMT+01:00"));
+        final String fromRegistered = Dates.format(date, Dates.ISO_ZONED_DATE_TIME_FORMAT, TimeZone.getTimeZone("GMT+01:00"));
+
+        assertEquals(fromRegistered, fromSimple);
+        assertEquals("2025-01-15T11:30:45+01:00[GMT+01:00]", fromSimple);
+    }
+
+    @Test
+    public void testWave9Regression_compactIsoNanosBoundaryAndHttpDateInstantMinMax() {
+        final Timestamp parsed = Dates.parseToTimestamp("20250115T103045.123456789Z");
+        assertEquals(123_456_789, parsed.getNanos());
+
+        // Out-of-range year -280,000,001 must still throw ArithmeticException even if +1ms lands on minAccepted.
+        final long minAccepted = LocalDate.of(-280_000_000, 1, 1).toEpochDay() * 86_400_000L;
+        final Timestamp belowMin = new Timestamp(minAccepted - 1L);
+        belowMin.setNanos(belowMin.getNanos() + 600_000);
+        assertThrows(ArithmeticException.class, () -> Dates.round(belowMin, Calendar.MILLISECOND));
+        assertThrows(ArithmeticException.class, () -> Dates.ceiling(belowMin, Calendar.MILLISECOND));
+
+        // Instant.MIN / Instant.MAX must throw documented IllegalArgumentException in HTTP-date formatting.
+        assertThrows(IllegalArgumentException.class, () -> Dates.DTF.HTTP_DATE.format(Instant.MIN));
+        assertThrows(IllegalArgumentException.class, () -> Dates.DTF.HTTP_DATE.format(Instant.MAX));
+    }
+
+    @Test
+    public void testParseToCalendarCoincidentalFallbackOffsetAndMetacharacterPatterns() {
+        // America/Chicago in July is CDT (-05:00), coincidentally matching EST's -05:00 offset without matching "EST" display name
+        final Calendar cal = Dates.parseToCalendar("2025-07-15 10:30:00 EST", "yyyy-MM-dd HH:mm:ss z", TimeZone.getTimeZone("America/Chicago"));
+        org.junit.jupiter.api.Assertions.assertNotEquals("America/Chicago", cal.getTimeZone().getID());
+        assertEquals(-5 * 3600 * 1000, cal.getTimeZone().getOffset(cal.getTimeInMillis()));
+
+        final TimeZone la = TimeZone.getTimeZone("America/Los_Angeles");
+        for (final String pattern : new String[] { "yyyy-MM-dd HH:mm:ss [z]", "yyyy-MM-dd HH:mm:ss {z}", "yyyy-MM-dd HH:mm:ss #z", "yyyy-MM-dd''HH:mm:ss z" }) {
+            final Calendar base = Calendar.getInstance(la);
+            base.set(2025, Calendar.JANUARY, 15, 10, 30, 0);
+            base.set(Calendar.MILLISECOND, 0);
+            final String formatted = Dates.format(base, pattern, la);
+            final Calendar reparsed = Dates.parseToCalendar(formatted, pattern, la);
+            assertEquals("America/Los_Angeles", reparsed.getTimeZone().getID(), pattern);
+            assertEquals(base.getTimeInMillis(), reparsed.getTimeInMillis(), pattern);
+        }
+    }
+
+    @Test
+    public void testParseToCalendarDoesNotMatchFallbackZoneSubstringInsideWord() {
+        final String text = "Requested: 2025-01-15 10:30:45 Cuba Standard Time";
+        final String format = "'Requested:' yyyy-MM-dd HH:mm:ss zzzz";
+        final TimeZone ny = TimeZone.getTimeZone("America/New_York");
+
+        final Calendar cal = Dates.parseToCalendar(text, format, ny, Locale.US);
+        assertEquals("America/Havana", cal.getTimeZone().getID());
+
+        final Calendar calDefaultLocale = Dates.parseToCalendar(text, format, ny);
+        assertEquals("America/Havana", calDefaultLocale.getTimeZone().getID());
+    }
+
+    @Test
+    public void testParseToCalendarMatchesZoneNameAfterNonAsciiLetter() {
+        // A CJK unit immediately before the zone field leaves CST unambiguous for the supplied Shanghai zone.
+        final TimeZone shanghai = TimeZone.getTimeZone("Asia/Shanghai");
+        final Calendar cjk = Dates.parseToCalendar("2025-01-15 10:30:45秒CST", "yyyy-MM-dd HH:mm:ss秒z", shanghai, Locale.US);
+        assertEquals("Asia/Shanghai", cjk.getTimeZone().getID());
+
+        final Calendar spaced = Dates.parseToCalendar("2025-01-15 10:30:45 CST", "yyyy-MM-dd HH:mm:ss z", shanghai, Locale.US);
+        assertEquals("Asia/Shanghai", spaced.getTimeZone().getID());
+        assertEquals(spaced.getTimeInMillis(), cjk.getTimeInMillis());
+    }
+
+    @Test
+    public void testAlternateMonthNameWidthPreservesParsedZone() {
+        final TimeZone shanghai = TimeZone.getTimeZone("Asia/Shanghai");
+        final Calendar shortMonth = Dates.parseToCalendar("2025 Mar 15 10:30:45 MCST", "yyyy MMMM dd HH:mm:ss 'M'z", shanghai, Locale.US);
+        final Calendar longMonth = Dates.parseToCalendar("2025 March 15 10:30:45 MCST", "yyyy MMM dd HH:mm:ss 'M'z", shanghai, Locale.US);
+
+        for (final Calendar parsed : new Calendar[] { shortMonth, longMonth }) {
+            assertEquals("Asia/Shanghai", parsed.getTimeZone().getID());
+            assertEquals(Instant.parse("2025-03-15T02:30:45Z"), parsed.toInstant());
+        }
+    }
+
+    @Test
+    public void testZoneNameNextToOrInsideAQuotedLiteralKeepsTheRightZone() {
+        // A letter literal right before the zone name ('X'z): SimpleDateFormat reads CST as the fallback zone's own name,
+        // so the fallback zone is kept (a text search for the name used to miss it and fall back to a bare GMT+08:00).
+        final java.util.TimeZone shanghai = java.util.TimeZone.getTimeZone("Asia/Shanghai");
+        final Calendar cst = Dates.parseToCalendar("2026-01-15 10:00:00XCST", "yyyy-MM-dd HH:mm:ss'X'z", shanghai, java.util.Locale.US);
+        assertEquals("Asia/Shanghai", cst.getTimeZone().getID());
+        assertEquals(10, cst.get(Calendar.HOUR_OF_DAY));
+
+        // A literal that spells the fallback zone's name ('EST:') does not count as the text naming it: the zone field says
+        // Cuba Standard Time, so the result does not claim America/New_York (same January offset, other region).
+        final java.util.TimeZone newYork = java.util.TimeZone.getTimeZone("America/New_York");
+        final Calendar cuba = Dates.parseToCalendar("EST: 2026-01-15 10:00:00 Cuba Standard Time", "'EST:' yyyy-MM-dd HH:mm:ss zzzz", newYork,
+                java.util.Locale.US);
+        assertFalse("America/New_York".equals(cuba.getTimeZone().getID()), cuba.getTimeZone().getID());
+        assertEquals(10, cuba.get(Calendar.HOUR_OF_DAY));
+
+        // The trailing literal repeats the first letter of the zone name.
+        final Calendar trailing = Dates.parseToCalendar("2026-01-15 10:00:00 CST C", "yyyy-MM-dd HH:mm:ss z 'C'", shanghai, java.util.Locale.US);
+        assertEquals("Asia/Shanghai", trailing.getTimeZone().getID());
+        assertEquals(10, trailing.get(Calendar.HOUR_OF_DAY));
+
+        // The literal next to CST also occurs in the month name.
+        final Calendar march = Dates.parseToCalendar("2025 March 15 10:30:45 MCST", "yyyy MMMM dd HH:mm:ss 'M'z", shanghai, java.util.Locale.US);
+        assertEquals("Asia/Shanghai", march.getTimeZone().getID());
+        assertEquals(10, march.get(Calendar.HOUR_OF_DAY));
+
+        // The parser accepts an unpadded month and day.
+        final Calendar lenient = Dates.parseToCalendar("2025-3-5 10:30:45 CST", "yyyy-MM-dd HH:mm:ss z", shanghai, java.util.Locale.US);
+        assertEquals("Asia/Shanghai", lenient.getTimeZone().getID());
+        assertEquals(10, lenient.get(Calendar.HOUR_OF_DAY));
+
+        // Both at once: an unpadded day (the formatter writes 05) and a literal letter that also occurs in the month name.
+        final Calendar marchUnpadded = Dates.parseToCalendar("2025 March 5 10:30:45 MCST", "yyyy MMMM dd HH:mm:ss 'M'z", shanghai, java.util.Locale.US);
+        assertEquals("Asia/Shanghai", marchUnpadded.getTimeZone().getID());
+        assertEquals(5, marchUnpadded.get(Calendar.DAY_OF_MONTH));
+        assertEquals(10, marchUnpadded.get(Calendar.HOUR_OF_DAY));
+
+        // The reverse padding: the text pads a field the pattern does not (05 for d).
+        final Calendar padded = Dates.parseToCalendar("2025 March 05 10:30:45 MCST", "yyyy MMMM d HH:mm:ss 'M'z", shanghai, java.util.Locale.US);
+        assertEquals("Asia/Shanghai", padded.getTimeZone().getID());
+        assertEquals(5, padded.get(Calendar.DAY_OF_MONTH));
+
+        // Literals on both sides of the zone.
+        final Calendar both = Dates.parseToCalendar("at 2026-01-15 10:00:00XCSTC.", "'at' yyyy-MM-dd HH:mm:ss'X'z'C.'", shanghai, java.util.Locale.US);
+        assertEquals("Asia/Shanghai", both.getTimeZone().getID());
+        assertEquals(10, both.get(Calendar.HOUR_OF_DAY));
+    }
+
+    @Test
+    public void testDeepReview20261206DatesFixes() {
+        // S35-01: parseToXMLGregorianCalendar with custom SimpleDateFormat pattern preserves legacy TimeZone rules
+        final javax.xml.datatype.XMLGregorianCalendar casablanca = Dates.parseToXMLGregorianCalendar("15/06/2105 12:00:00", "dd/MM/yyyy HH:mm:ss",
+                TimeZone.getTimeZone("Africa/Casablanca"));
+        assertEquals(12, casablanca.getHour());
+
+        final javax.xml.datatype.XMLGregorianCalendar brussels = Dates.parseToXMLGregorianCalendar("15/06/1895 12:00:00", "dd/MM/yyyy HH:mm:ss",
+                TimeZone.getTimeZone("Europe/Brussels"));
+        assertEquals(12, brussels.getHour());
+
+        final javax.xml.datatype.XMLGregorianCalendar kolkata = Dates.parseToXMLGregorianCalendar("15/06/1895 12:00:00", "dd/MM/yyyy HH:mm:ss",
+                TimeZone.getTimeZone("Asia/Kolkata"));
+        assertEquals("1895-06-15T12:00:00.000+05:30", kolkata.toXMLFormat());
+
+        // S35-02: setFieldMillisLegacy evaluates target offset across DST boundaries near Long.MAX_VALUE
+        final TimeZone savedDefault = TimeZone.getDefault();
+        try {
+            final SimpleTimeZone aug17End = new SimpleTimeZone(8 * 3_600_000, "Custom/Aug17End", Calendar.JANUARY, 1, 0, 0, Calendar.AUGUST, 17, 0, 0,
+                    3_600_000);
+            TimeZone.setDefault(aug17End);
+            // 292278994-08-16T15:30:00+09:00 = 292278994-08-16T06:30:00Z
+            final java.util.Date aug16 = new java.util.Date(Long.MAX_VALUE - (24 * 3_600_000L + 2_575_807L));
+            assertThrows(ArithmeticException.class, () -> Dates.setDays(aug16, 17));
+
+            // 292278994-01-17T15:30:00+09:00 -> setting August (+08:00) overflows Long.MAX_VALUE
+            final GregorianCalendar janCal = new GregorianCalendar(aug17End, Locale.US);
+            janCal.setGregorianChange(new java.util.Date(Long.MIN_VALUE));
+            janCal.clear();
+            janCal.set(292278994, Calendar.JANUARY, 17, 15, 30, 0);
+            final java.util.Date jan17 = new java.util.Date(janCal.getTimeInMillis());
+            assertThrows(ArithmeticException.class, () -> Dates.setMonths(jan17, Calendar.AUGUST));
+
+            // US-Eastern-like (-05:00 in Jan -> -04:00 in Aug): 292278994-08-17T03:00:00-04:00 = 07:00:00Z <= Long.MAX_VALUE
+            final SimpleTimeZone usLike = new SimpleTimeZone(-5 * 3_600_000, "Custom/USLike", Calendar.MARCH, 1, 0, 0, Calendar.NOVEMBER, 1, 0, 0, 3_600_000);
+            TimeZone.setDefault(usLike);
+            final GregorianCalendar janUsCal = new GregorianCalendar(usLike, Locale.US);
+            janUsCal.setGregorianChange(new java.util.Date(Long.MIN_VALUE));
+            janUsCal.clear();
+            janUsCal.set(292278994, Calendar.JANUARY, 17, 3, 0, 0);
+            final java.util.Date aug17Us = Dates.setMonths(new java.util.Date(janUsCal.getTimeInMillis()), Calendar.AUGUST);
+            assertEquals(Instant.parse("+292278994-08-17T07:00:00Z").toEpochMilli(), aug17Us.getTime());
+        } finally {
+            TimeZone.setDefault(savedDefault);
+        }
+
+        // S35-03: Mixed extended-date / compact-time ISO-8601 with 1-digit fraction
+        final Timestamp tsZ = Dates.parseToTimestamp("2025-01-15T103045.1Z");
+        assertEquals(Instant.parse("2025-01-15T10:30:45.100Z"), tsZ.toInstant());
+        assertEquals(100_000_000, tsZ.getNanos());
+        assertEquals(Instant.parse("2025-01-15T05:30:45.100Z"), Dates.parseToTimestamp("2025-01-15T103045.1+0500").toInstant());
+        assertEquals(Instant.parse("2025-01-15T05:30:45.100Z"), Dates.parseToTimestamp("2025-01-15T103045.1+05:00").toInstant());
+        assertEquals(100_000_000, Dates.parseToTimestamp("2025-01-15T103045.1").getNanos());
+
+        // S36-01: DTF.parseToTime supports optional complete-date sections while still rejecting partial dates
+        final TimeZone utc = TimeZone.getTimeZone("UTC");
+        final Dates.DTF optIso = Dates.DTF.of("[uuuu-MM-dd'T']HH:mm:ss");
+        assertEquals(52_245_000L, optIso.parseToTime("14:30:45", utc).getTime());
+        assertEquals(Instant.parse("2025-01-15T14:30:45Z").toEpochMilli(), optIso.parseToTime("2025-01-15T14:30:45", utc).getTime());
+
+        final Dates.DTF optYmd = Dates.DTF.of("[yyyy-MM-dd ]HH:mm:ss");
+        assertEquals(52_245_000L, optYmd.parseToTime("14:30:45", utc).getTime());
+        assertEquals(Instant.parse("2025-01-15T14:30:45Z").toEpochMilli(), optYmd.parseToTime("2025-01-15 14:30:45", utc).getTime());
+
+        assertThrows(IllegalArgumentException.class, () -> Dates.DTF.of("[MM-dd ]HH:mm:ss").parseToTime("01-15 14:30:45", utc));
+        assertThrows(IllegalArgumentException.class, () -> Dates.DTF.of("[G ]HH:mm:ss").parseToTime("AD 14:30:45", utc));
     }
 }

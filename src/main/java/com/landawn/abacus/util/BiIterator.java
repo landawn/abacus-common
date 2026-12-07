@@ -15,6 +15,7 @@
  */
 package com.landawn.abacus.util;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
@@ -29,6 +30,7 @@ import java.util.function.Consumer;
 import java.util.function.IntFunction;
 import java.util.function.Supplier;
 
+import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.util.function.IntObjConsumer;
 import com.landawn.abacus.util.stream.EntryStream;
 import com.landawn.abacus.util.stream.Stream;
@@ -45,7 +47,7 @@ import com.landawn.abacus.util.stream.Stream;
  *
  * <p>Static factory methods support creation from maps, arrays, iterables, and
  * generator functions. Transformation methods such as {@link #skip(long)},
- * {@link #limit(long)}, and {@link #map(BiFunction)} are provided for common
+ * {@link #limit(long)}, {@link #filter(BiPredicate)}, and {@link #map(BiFunction)} are provided for common
  * pipeline operations. Materialization methods such as {@link #unzipToLists(Supplier)},
  * {@link #unzipToSets(Supplier)}, and {@link #unzipToCollections(Supplier, Supplier)}
  * consume the remaining pairs and split the two components into separate result collections.</p>
@@ -149,12 +151,46 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
 
             return ObjIterator.empty();
         }
+
+        @Override
+        public long count() {
+            return 0;
+        }
+
+        @Override
+        public EntryStream stream() {
+            return EntryStream.empty();
+        }
+
+        @Override
+        public Pair[] toArray() {
+            return EMPTY_PAIR_ARRAY;
+        }
+
+        @Deprecated
+        @Override
+        public Object[] toArray(final Object[] a) {
+            N.requireNonNull(a, cs.a);
+
+            if (a.length > 0) {
+                a[0] = null;
+            }
+
+            return a;
+        }
+
+        @Override
+        public List toList() {
+            return new ArrayList<>(0);
+        }
+    };
+
+    private static final Throwables.BiConsumer<Object, Object, RuntimeException> DO_NOTHING = (a, b) -> {
+        // do nothing;
     };
 
     @SuppressWarnings("rawtypes")
-    private static final Throwables.BiConsumer DO_NOTHING = (a, b) -> {
-        // do nothing;
-    };
+    private static final Pair[] EMPTY_PAIR_ARRAY = new Pair[0];
 
     /**
      * Returns an empty {@code BiIterator} instance.
@@ -173,6 +209,7 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
      * @param <B> the second type of elements returned by this iterator
      * @return an empty BiIterator instance that contains no elements
      */
+    @SuppressWarnings("unchecked")
     public static <A, B> BiIterator<A, B> empty() {
         return EMPTY;
     }
@@ -198,7 +235,7 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
      * @param map the map to create the BiIterator from, may be {@code null}
      * @return a BiIterator over the entries of the map, or an empty BiIterator if the map is {@code null} or empty
      */
-    public static <K, V> BiIterator<K, V> of(final Map<K, V> map) {
+    public static <K, V> BiIterator<K, V> of(final Map<? extends K, ? extends V> map) {
         if (N.isEmpty(map)) {
             return empty();
         }
@@ -226,7 +263,7 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
      * @param iterator the iterator of map entries to create the BiIterator from, may be {@code null}
      * @return a BiIterator over the entries of the iterator, or an empty BiIterator if the iterator is {@code null}
      */
-    public static <K, V> BiIterator<K, V> of(final Iterator<Map.Entry<K, V>> iterator) {
+    public static <K, V> BiIterator<K, V> of(final Iterator<? extends Map.Entry<? extends K, ? extends V>> iterator) {
         if (iterator == null) {
             return empty();
         }
@@ -247,7 +284,7 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
             public Pair<K, V> next() throws NoSuchElementException, NullPointerException {
                 // Not Pair.from(entry): it rejects a null entry with IllegalArgumentException, while a null
                 // entry from the source is not an argument and every other traversal path here throws NPE.
-                final Map.Entry<K, V> entry = nextEntry();
+                final Map.Entry<? extends K, ? extends V> entry = nextEntry();
 
                 return Pair.of(entry.getKey(), entry.getValue());
             }
@@ -264,7 +301,7 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
                     throws IllegalArgumentException, NoSuchElementException, NullPointerException, E {
                 N.checkArgNotNull(action, cs.action);
 
-                final Map.Entry<K, V> entry = nextEntry();
+                final Map.Entry<? extends K, ? extends V> entry = nextEntry();
 
                 action.accept(entry.getKey(), entry.getValue());
             }
@@ -276,7 +313,7 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
              * {@code ConcurrentModificationException} from another source - reaches the caller unchanged.
              * @throws NoSuchElementException if no pair or source entry remains
              */
-            private Map.Entry<K, V> nextEntry() throws NoSuchElementException {
+            private Map.Entry<? extends K, ? extends V> nextEntry() throws NoSuchElementException {
                 return iterator.next();
             }
 
@@ -288,7 +325,7 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
             public void forEachRemaining(final BiConsumer<? super K, ? super V> action) throws IllegalArgumentException, NullPointerException {
                 N.checkArgNotNull(action, cs.action);
 
-                Map.Entry<K, V> entry = null;
+                Map.Entry<? extends K, ? extends V> entry = null;
 
                 while (iterator.hasNext()) {
                     entry = iterator.next();
@@ -306,7 +343,7 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
                     throws IllegalArgumentException, NullPointerException, E {
                 N.checkArgNotNull(action, cs.action);
 
-                Map.Entry<K, V> entry = null;
+                Map.Entry<? extends K, ? extends V> entry = null;
 
                 while (iterator.hasNext()) {
                     entry = iterator.next();
@@ -334,7 +371,7 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
                      */
                     @Override
                     public R next() throws NoSuchElementException, NullPointerException {
-                        final Map.Entry<K, V> entry = nextEntry();
+                        final Map.Entry<? extends K, ? extends V> entry = nextEntry();
 
                         return mapper.apply(entry.getKey(), entry.getValue());
                     }
@@ -392,6 +429,13 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
      * omitted component is {@code null}, never a value left by the previous iteration. The holder
      * must not be retained by the consumer. Once {@code hasNext} returns {@code false}, the iterator
      * is permanently exhausted.</p>
+     *
+     * <p>Invoking {@code output} consumes the cached positive availability result even if the
+     * consumer throws, so the next call asks {@code hasNext} again. Unlike
+     * {@link #generate(int, int, IntObjConsumer)}, which retries a failed index, the failed slot is not
+     * re-run: {@code output} typically advances a source of its own, as {@link #unzip(Iterator, BiConsumer)}
+     * does, so running it again would not reproduce the failed element. External state changes and partial
+     * source consumption performed by a failing consumer cannot be rolled back.</p>
      *
      * <p>The output consumer receives a mutable {@code Pair} object that should be populated
      * with the next pair of values using {@code pair.set(a, b)} or {@code pair.setLeft(a)} and {@code pair.setRight(b)}.</p>
@@ -610,6 +654,10 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
 
         N.checkArgNotNull(output, cs.output);
 
+        if (fromIndex == toIndex) {
+            return empty();
+        }
+
         return new BiIterator<>() {
             private int cursor = fromIndex;
             private final Pair<A, B> tmp = new Pair<>();
@@ -733,7 +781,8 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
      * Zips two arrays into a {@code BiIterator} by pairing elements at corresponding indices.
      * The resulting iterator will produce pairs from matching positions in both arrays.
      * If the arrays have different lengths, iteration stops when the shorter array is exhausted.
-     * If either array is {@code null}, returns an empty {@code BiIterator}.
+     * If either array is {@code null} or empty, returns an empty {@code BiIterator}.
+     * Array elements are read lazily as the iterator advances.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -751,16 +800,210 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
      * @param <B> the type of elements in the second array
      * @param a the first array, may be {@code null}
      * @param b the second array, may be {@code null}
-     * @return a BiIterator that produces pairs of elements at matching indices from both arrays
+     * @return a BiIterator that produces pairs of elements at matching indices from both arrays, or an empty BiIterator if either array is {@code null} or empty
      */
     public static <A, B> BiIterator<A, B> zip(final A[] a, final B[] b) {
-        return zip(Array.asList(a), Array.asList(b));
+        if (N.isEmpty(a) || N.isEmpty(b)) {
+            return empty();
+        }
+
+        final int len = Math.min(a.length, b.length);
+
+        final class ArrayZipBiIterator extends BiIterator<A, B> {
+            private A[] arrA;
+            private B[] arrB;
+            private final int length;
+            private int cursor = 0;
+
+            ArrayZipBiIterator(final A[] arrA, final B[] arrB, final int length) {
+                this.arrA = arrA;
+                this.arrB = arrB;
+                this.length = length;
+            }
+
+            private void releaseIfExhausted() {
+                if (cursor >= length) {
+                    arrA = null;
+                    arrB = null;
+                }
+            }
+
+            @Override
+            public boolean hasNext() {
+                return cursor < length;
+            }
+
+            /**
+             * {@inheritDoc}
+             * @throws NoSuchElementException if no pair or source entry remains
+             */
+            @Override
+            public Pair<A, B> next() throws NoSuchElementException {
+                if (cursor >= length) {
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                final int idx = cursor++;
+                final A left = arrA[idx];
+                final B right = arrB[idx];
+                releaseIfExhausted();
+                return Pair.of(left, right);
+            }
+
+            /**
+             * {@inheritDoc}
+             * @throws IllegalArgumentException if {@code action} is {@code null}
+             * @throws NoSuchElementException if no pair or source entry remains
+             * @throws E if {@code action} throws while processing the next pair
+             */
+            @Override
+            protected <E extends Exception> void next(final Throwables.BiConsumer<? super A, ? super B, E> action)
+                    throws IllegalArgumentException, NoSuchElementException, E {
+                N.checkArgNotNull(action, cs.action);
+
+                if (cursor >= length) {
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                final int idx = cursor++;
+                final A left = arrA[idx];
+                final B right = arrB[idx];
+                releaseIfExhausted();
+                action.accept(left, right);
+            }
+
+            /**
+             * @throws IllegalArgumentException if {@code action} is {@code null}.
+             */
+            @Override
+            public void forEachRemaining(final BiConsumer<? super A, ? super B> action) throws IllegalArgumentException {
+                N.checkArgNotNull(action, cs.action);
+
+                try {
+                    while (cursor < length) {
+                        final int idx = cursor++;
+                        action.accept(arrA[idx], arrB[idx]);
+                    }
+                } finally {
+                    releaseIfExhausted();
+                }
+            }
+
+            /**
+             * @throws IllegalArgumentException if {@code action} is {@code null}.
+             * @throws E if {@code action} throws while processing a remaining pair
+             */
+            @Override
+            public <E extends Exception> void foreachRemaining(final Throwables.BiConsumer<? super A, ? super B, E> action) throws IllegalArgumentException, E {
+                N.checkArgNotNull(action, cs.action);
+
+                try {
+                    while (cursor < length) {
+                        final int idx = cursor++;
+                        action.accept(arrA[idx], arrB[idx]);
+                    }
+                } finally {
+                    releaseIfExhausted();
+                }
+            }
+
+            /**
+             * @throws IllegalArgumentException if {@code mapper} is {@code null}.
+             */
+            @Override
+            public <R> ObjIterator<R> map(final BiFunction<? super A, ? super B, ? extends R> mapper) throws IllegalArgumentException {
+                N.checkArgNotNull(mapper, cs.mapper);
+
+                return new ObjIterator<>() {
+                    @Override
+                    public boolean hasNext() {
+                        return cursor < length;
+                    }
+
+                    /**
+                     * {@inheritDoc}
+                     * @throws NoSuchElementException if no pair or source entry remains
+                     */
+                    @Override
+                    public R next() throws NoSuchElementException {
+                        if (cursor >= length) {
+                            throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                        }
+
+                        final int idx = cursor++;
+                        final A left = arrA[idx];
+                        final B right = arrB[idx];
+                        releaseIfExhausted();
+                        return mapper.apply(left, right);
+                    }
+                };
+            }
+
+            @Override
+            public long count() {
+                final int remaining = length - cursor;
+
+                if (remaining <= 0) {
+                    return 0;
+                }
+
+                cursor = length;
+                arrA = null;
+                arrB = null;
+                return remaining;
+            }
+
+            @SuppressWarnings("unchecked")
+            @Override
+            public Pair<A, B>[] toArray() {
+                final int remaining = length - cursor;
+
+                if (remaining <= 0) {
+                    return EMPTY_PAIR_ARRAY;
+                }
+
+                final Pair<A, B>[] result = new Pair[remaining];
+
+                for (int i = 0; i < remaining; i++) {
+                    final int idx = cursor++;
+                    result[i] = Pair.of(arrA[idx], arrB[idx]);
+                }
+
+                arrA = null;
+                arrB = null;
+                return result;
+            }
+
+            @Override
+            public List<Pair<A, B>> toList() {
+                final int remaining = length - cursor;
+
+                if (remaining <= 0) {
+                    return new ArrayList<>(0);
+                }
+
+                final List<Pair<A, B>> result = new ArrayList<>(remaining);
+
+                while (cursor < length) {
+                    final int idx = cursor++;
+                    result.add(Pair.of(arrA[idx], arrB[idx]));
+                }
+
+                arrA = null;
+                arrB = null;
+                return result;
+            }
+        }
+
+        return new ArrayZipBiIterator(a, b, len);
     }
 
     /**
      * Zips two arrays into a {@code BiIterator} with default values for missing elements.
      * The resulting iterator continues until both arrays are exhausted, using default values
-     * when one array is shorter than the other.
+     * when one array is shorter than the other. A {@code null} array is treated as empty; if both
+     * arrays are {@code null} or empty, returns an empty {@code BiIterator}.
+     * Array elements are read lazily as the iterator advances.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -779,12 +1022,230 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
      * @return a BiIterator that produces pairs until both arrays are exhausted
      */
     public static <A, B> BiIterator<A, B> zip(final A[] a, final B[] b, final A valueForNoneA, final B valueForNoneB) {
-        return zip(Array.asList(a), Array.asList(b), valueForNoneA, valueForNoneB);
+        if (N.isEmpty(a) && N.isEmpty(b)) {
+            return empty();
+        }
+
+        final int lenA = a == null ? 0 : a.length;
+        final int lenB = b == null ? 0 : b.length;
+        final int len = Math.max(lenA, lenB);
+
+        final class PaddedArrayZipBiIterator extends BiIterator<A, B> {
+            private A[] arrA;
+            private B[] arrB;
+            private A defaultA;
+            private B defaultB;
+            private final int lengthA;
+            private final int lengthB;
+            private final int length;
+            private int cursor = 0;
+
+            PaddedArrayZipBiIterator(final A[] arrA, final B[] arrB, final A defaultA, final B defaultB, final int lengthA, final int lengthB,
+                    final int length) {
+                this.arrA = lengthA > 0 ? arrA : null;
+                this.arrB = lengthB > 0 ? arrB : null;
+                this.defaultA = defaultA;
+                this.defaultB = defaultB;
+                this.lengthA = lengthA;
+                this.lengthB = lengthB;
+                this.length = length;
+            }
+
+            private void releaseIfExhausted() {
+                if (cursor >= lengthA) {
+                    arrA = null;
+                }
+
+                if (cursor >= lengthB) {
+                    arrB = null;
+                }
+
+                if (cursor >= length) {
+                    defaultA = null;
+                    defaultB = null;
+                }
+            }
+
+            @Override
+            public boolean hasNext() {
+                return cursor < length;
+            }
+
+            /**
+             * {@inheritDoc}
+             * @throws NoSuchElementException if no pair or source entry remains
+             */
+            @Override
+            public Pair<A, B> next() throws NoSuchElementException {
+                if (cursor >= length) {
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                final int idx = cursor++;
+                final A left = idx < lengthA ? arrA[idx] : defaultA;
+                final B right = idx < lengthB ? arrB[idx] : defaultB;
+                releaseIfExhausted();
+                return Pair.of(left, right);
+            }
+
+            /**
+             * {@inheritDoc}
+             * @throws IllegalArgumentException if {@code action} is {@code null}
+             * @throws NoSuchElementException if no pair or source entry remains
+             * @throws E if {@code action} throws while processing the next pair
+             */
+            @Override
+            protected <E extends Exception> void next(final Throwables.BiConsumer<? super A, ? super B, E> action)
+                    throws IllegalArgumentException, NoSuchElementException, E {
+                N.checkArgNotNull(action, cs.action);
+
+                if (cursor >= length) {
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                final int idx = cursor++;
+                final A left = idx < lengthA ? arrA[idx] : defaultA;
+                final B right = idx < lengthB ? arrB[idx] : defaultB;
+                releaseIfExhausted();
+                action.accept(left, right);
+            }
+
+            /**
+             * @throws IllegalArgumentException if {@code action} is {@code null}.
+             */
+            @Override
+            public void forEachRemaining(final BiConsumer<? super A, ? super B> action) throws IllegalArgumentException {
+                N.checkArgNotNull(action, cs.action);
+
+                try {
+                    while (cursor < length) {
+                        final int idx = cursor++;
+                        action.accept(idx < lengthA ? arrA[idx] : defaultA, idx < lengthB ? arrB[idx] : defaultB);
+                    }
+                } finally {
+                    releaseIfExhausted();
+                }
+            }
+
+            /**
+             * @throws IllegalArgumentException if {@code action} is {@code null}.
+             * @throws E if {@code action} throws while processing a remaining pair
+             */
+            @Override
+            public <E extends Exception> void foreachRemaining(final Throwables.BiConsumer<? super A, ? super B, E> action) throws IllegalArgumentException, E {
+                N.checkArgNotNull(action, cs.action);
+
+                try {
+                    while (cursor < length) {
+                        final int idx = cursor++;
+                        action.accept(idx < lengthA ? arrA[idx] : defaultA, idx < lengthB ? arrB[idx] : defaultB);
+                    }
+                } finally {
+                    releaseIfExhausted();
+                }
+            }
+
+            /**
+             * @throws IllegalArgumentException if {@code mapper} is {@code null}.
+             */
+            @Override
+            public <R> ObjIterator<R> map(final BiFunction<? super A, ? super B, ? extends R> mapper) throws IllegalArgumentException {
+                N.checkArgNotNull(mapper, cs.mapper);
+
+                return new ObjIterator<>() {
+                    @Override
+                    public boolean hasNext() {
+                        return cursor < length;
+                    }
+
+                    /**
+                     * {@inheritDoc}
+                     * @throws NoSuchElementException if no pair or source entry remains
+                     */
+                    @Override
+                    public R next() throws NoSuchElementException {
+                        if (cursor >= length) {
+                            throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                        }
+
+                        final int idx = cursor++;
+                        final A left = idx < lengthA ? arrA[idx] : defaultA;
+                        final B right = idx < lengthB ? arrB[idx] : defaultB;
+                        releaseIfExhausted();
+                        return mapper.apply(left, right);
+                    }
+                };
+            }
+
+            @Override
+            public long count() {
+                final int remaining = length - cursor;
+
+                if (remaining <= 0) {
+                    return 0;
+                }
+
+                cursor = length;
+                arrA = null;
+                arrB = null;
+                defaultA = null;
+                defaultB = null;
+                return remaining;
+            }
+
+            @SuppressWarnings("unchecked")
+            @Override
+            public Pair<A, B>[] toArray() {
+                final int remaining = length - cursor;
+
+                if (remaining <= 0) {
+                    return EMPTY_PAIR_ARRAY;
+                }
+
+                final Pair<A, B>[] result = new Pair[remaining];
+
+                for (int i = 0; i < remaining; i++) {
+                    final int idx = cursor++;
+                    result[i] = Pair.of(idx < lengthA ? arrA[idx] : defaultA, idx < lengthB ? arrB[idx] : defaultB);
+                }
+
+                arrA = null;
+                arrB = null;
+                defaultA = null;
+                defaultB = null;
+                return result;
+            }
+
+            @Override
+            public List<Pair<A, B>> toList() {
+                final int remaining = length - cursor;
+
+                if (remaining <= 0) {
+                    return new ArrayList<>(0);
+                }
+
+                final List<Pair<A, B>> result = new ArrayList<>(remaining);
+
+                while (cursor < length) {
+                    final int idx = cursor++;
+                    result.add(Pair.of(idx < lengthA ? arrA[idx] : defaultA, idx < lengthB ? arrB[idx] : defaultB));
+                }
+
+                arrA = null;
+                arrB = null;
+                defaultA = null;
+                defaultB = null;
+                return result;
+            }
+        }
+
+        return new PaddedArrayZipBiIterator(a, b, valueForNoneA, valueForNoneB, lenA, lenB, len);
     }
 
     /**
      * Zips two iterables into a {@code BiIterator} by pairing elements at corresponding positions.
-     * Iteration stops when the shorter iterable is exhausted.
+     * Iteration stops when the shorter iterable is exhausted. If either iterable is {@code null},
+     * returns an empty {@code BiIterator} without acquiring an iterator from the other.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -804,13 +1265,18 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
      * @param b the second iterable, may be {@code null}
      * @return a BiIterator over pairs of elements, or empty if either iterable is {@code null}
      */
-    public static <A, B> BiIterator<A, B> zip(final Iterable<A> a, final Iterable<B> b) {
-        return zip(a == null ? null : a.iterator(), b == null ? null : b.iterator());
+    public static <A, B> BiIterator<A, B> zip(final Iterable<? extends A> a, final Iterable<? extends B> b) {
+        if (a == null || b == null) {
+            return empty();
+        }
+
+        return zip(a.iterator(), b.iterator());
     }
 
     /**
      * Zips two iterables into a {@code BiIterator} with default values for missing elements.
      * Iteration continues until both iterables are exhausted, using defaults for the shorter one.
+     * A {@code null} iterable is treated as empty; if both iterables are {@code null}, returns an empty {@code BiIterator}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -825,6 +1291,9 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
      * // Unknown: 40
      * }</pre>
      *
+     * <p>Inputs are read from left to right. If an input throws, the exception is propagated. Earlier inputs may
+     * already have advanced, so subsequent reads may pair elements from different positions.</p>
+     *
      * @param <A> the type of elements in the first iterable
      * @param <B> the type of elements in the second iterable
      * @param a the first iterable, may be {@code null}
@@ -833,7 +1302,11 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
      * @param valueForNoneB the default value when the second iterable is shorter
      * @return a BiIterator that produces pairs until both iterables are exhausted
      */
-    public static <A, B> BiIterator<A, B> zip(final Iterable<A> a, final Iterable<B> b, final A valueForNoneA, final B valueForNoneB) {
+    public static <A, B> BiIterator<A, B> zip(final Iterable<? extends A> a, final Iterable<? extends B> b, final A valueForNoneA, final B valueForNoneB) {
+        if (a == null && b == null) {
+            return empty();
+        }
+
         return zip(a == null ? null : a.iterator(), b == null ? null : b.iterator(), valueForNoneA, valueForNoneB);
     }
 
@@ -860,7 +1333,7 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
      * @param iterB the second iterator, may be {@code null}
      * @return a BiIterator over pairs of elements, or empty if either iterator is {@code null}
      */
-    public static <A, B> BiIterator<A, B> zip(final Iterator<A> iterA, final Iterator<B> iterB) {
+    public static <A, B> BiIterator<A, B> zip(final Iterator<? extends A> iterA, final Iterator<? extends B> iterB) {
         if (iterA == null || iterB == null) {
             return empty();
         }
@@ -1004,9 +1477,8 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
      * // Produces: (Alice,25), (Bob,30), (Unknown,35)
      * }</pre>
      *
-     * <p><b>API Note:</b> the two sources are pulled left-to-right within one step. If pulling the second
-     * source throws, the element already taken from the first source is lost - the iterators are left
-     * out of step and cannot be resynchronised.</p>
+     * <p>Inputs are read from left to right. If an input throws, the exception is propagated. Earlier inputs may
+     * already have advanced, so subsequent reads may pair elements from different positions.</p>
      *
      * @param <A> the type of elements in the first iterator
      * @param <B> the type of elements in the second iterator
@@ -1016,27 +1488,69 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
      * @param valueForNoneB the default value used when the second iterator is exhausted
      * @return a BiIterator that produces pairs until both iterators are exhausted
      */
-    public static <A, B> BiIterator<A, B> zip(final Iterator<A> iterA, final Iterator<B> iterB, final A valueForNoneA, final B valueForNoneB) {
-        final Iterator<A> iter1 = iterA == null ? ObjIterator.empty() : iterA;
-        final Iterator<B> iter2 = iterB == null ? ObjIterator.empty() : iterB;
+    public static <A, B> BiIterator<A, B> zip(final Iterator<? extends A> iterA, final Iterator<? extends B> iterB, final A valueForNoneA,
+            final B valueForNoneB) {
+        if (iterA == null && iterB == null) {
+            return empty();
+        }
+
+        final Iterator<? extends A> iter1 = iterA == null ? ObjIterator.empty() : iterA;
+        final Iterator<? extends B> iter2 = iterB == null ? ObjIterator.empty() : iterB;
 
         return new BiIterator<>() {
-            private boolean hasNextFlag = false;
-            // See the latch note on zip(Iterator, Iterator): once both sources are dry this iterator is
-            // permanently exhausted, so stop re-probing them on every hasNext().
-            private boolean exhausted = false;
+            private boolean hasNext1 = false;
+            // Latch each source independently once it runs dry so the shorter iterator is never
+            // re-probed on subsequent elements of the longer iterator, and each source's hasNext()
+            // is called at most once per step.
+            private boolean exhausted1 = iterA == null;
+            private boolean hasNext2 = false;
+            private boolean exhausted2 = iterB == null;
 
-            @Override
-            public boolean hasNext() {
-                if (!hasNextFlag && !exhausted) {
-                    if (iter1.hasNext() || iter2.hasNext()) {
-                        hasNextFlag = true;
+            private boolean probe1() {
+                if (!hasNext1 && !exhausted1) {
+                    if (iter1.hasNext()) {
+                        hasNext1 = true;
                     } else {
-                        exhausted = true;
+                        exhausted1 = true;
                     }
                 }
 
-                return hasNextFlag;
+                return hasNext1;
+            }
+
+            private boolean probe2() {
+                if (!hasNext2 && !exhausted2) {
+                    if (iter2.hasNext()) {
+                        hasNext2 = true;
+                    } else {
+                        exhausted2 = true;
+                    }
+                }
+
+                return hasNext2;
+            }
+
+            private A next1() {
+                if (probe1()) {
+                    hasNext1 = false;
+                    return iter1.next();
+                }
+
+                return valueForNoneA;
+            }
+
+            private B next2() {
+                if (probe2()) {
+                    hasNext2 = false;
+                    return iter2.next();
+                }
+
+                return valueForNoneB;
+            }
+
+            @Override
+            public boolean hasNext() {
+                return probe1() || probe2();
             }
 
             /**
@@ -1045,13 +1559,11 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
              */
             @Override
             public Pair<A, B> next() throws NoSuchElementException {
-                if (!(hasNextFlag || hasNext())) {
+                if (!hasNext()) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                hasNextFlag = false; // Reset for the next call
-
-                return Pair.of(iter1.hasNext() ? iter1.next() : valueForNoneA, iter2.hasNext() ? iter2.next() : valueForNoneB);
+                return Pair.of(next1(), next2());
             }
 
             /**
@@ -1065,13 +1577,11 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
                     throws IllegalArgumentException, NoSuchElementException, E {
                 N.checkArgNotNull(action, cs.action);
 
-                if (!(hasNextFlag || hasNext())) {
+                if (!hasNext()) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                hasNextFlag = false; // Reset for the next call
-
-                action.accept(iter1.hasNext() ? iter1.next() : valueForNoneA, iter2.hasNext() ? iter2.next() : valueForNoneB);
+                action.accept(next1(), next2());
             }
 
             /**
@@ -1082,9 +1592,7 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
                 N.checkArgNotNull(action, cs.action);
 
                 while (hasNext()) {
-                    hasNextFlag = false; // Reset for the next call
-
-                    action.accept(iter1.hasNext() ? iter1.next() : valueForNoneA, iter2.hasNext() ? iter2.next() : valueForNoneB);
+                    action.accept(next1(), next2());
                 }
             }
 
@@ -1097,9 +1605,7 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
                 N.checkArgNotNull(action, cs.action);
 
                 while (hasNext()) {
-                    hasNextFlag = false; // Reset for the next call
-
-                    action.accept(iter1.hasNext() ? iter1.next() : valueForNoneA, iter2.hasNext() ? iter2.next() : valueForNoneB);
+                    action.accept(next1(), next2());
                 }
             }
 
@@ -1113,15 +1619,7 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
                 return new ObjIterator<>() {
                     @Override
                     public boolean hasNext() {
-                        if (!hasNextFlag && !exhausted) {
-                            if (iter1.hasNext() || iter2.hasNext()) {
-                                hasNextFlag = true;
-                            } else {
-                                exhausted = true;
-                            }
-                        }
-
-                        return hasNextFlag;
+                        return probe1() || probe2();
                     }
 
                     /**
@@ -1130,13 +1628,11 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
                      */
                     @Override
                     public R next() throws NoSuchElementException {
-                        if (!(hasNextFlag || hasNext())) {
+                        if (!hasNext()) {
                             throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                         }
 
-                        hasNextFlag = false; // Reset for the next call
-
-                        return mapper.apply(iter1.hasNext() ? iter1.next() : valueForNoneA, iter2.hasNext() ? iter2.next() : valueForNoneB);
+                        return mapper.apply(next1(), next2());
                     }
                 };
             }
@@ -1253,11 +1749,7 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
     public static <T, A, B, LC extends Collection<A>, RC extends Collection<B>> Pair<LC, RC> unzip(final Iterator<? extends T> iterator,
             final BiConsumer<? super T, Pair<A, B>> unzipFunction, final IntFunction<? extends LC> leftSupplier, final IntFunction<? extends RC> rightSupplier)
             throws IllegalArgumentException, NullPointerException, UnsupportedOperationException {
-        N.checkArgNotNull(unzipFunction, cs.unzipFunction);
-        N.checkArgNotNull(leftSupplier, cs.leftSupplier);
-        N.checkArgNotNull(rightSupplier, cs.rightSupplier);
-
-        return unzip(iterator, unzipFunction).unzipToCollections(() -> leftSupplier.apply(0), () -> rightSupplier.apply(0));
+        return unzipToCollections(iterator, unzipFunction, leftSupplier, rightSupplier, 0);
     }
 
     /**
@@ -1295,8 +1787,47 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
         N.checkArgNotNull(rightSupplier, cs.rightSupplier);
 
         final int len = iterable instanceof Collection ? ((Collection<?>) iterable).size() : 0;
+        final LC collectionA = N.requireNonNull(leftSupplier.apply(len), "leftSupplier.apply(...)");
+        final RC collectionB = N.requireNonNull(rightSupplier.apply(len), "rightSupplier.apply(...)");
+        N.checkArgument(collectionA != collectionB, "Output collections must be distinct instances");
 
-        return unzip(iterable, unzipFunction).unzipToCollections(() -> leftSupplier.apply(len), () -> rightSupplier.apply(len));
+        if (iterable != null) {
+            drainUnzipped(iterable.iterator(), unzipFunction, collectionA, collectionB);
+        }
+
+        return Pair.of(collectionA, collectionB);
+    }
+
+    private static <T, A, B, LC extends Collection<A>, RC extends Collection<B>> Pair<LC, RC> unzipToCollections(final Iterator<? extends T> iterator,
+            final BiConsumer<? super T, Pair<A, B>> unzipFunction, final IntFunction<? extends LC> leftSupplier, final IntFunction<? extends RC> rightSupplier,
+            final int sizeHint) throws IllegalArgumentException, NullPointerException, UnsupportedOperationException {
+        N.checkArgNotNull(unzipFunction, cs.unzipFunction);
+        N.checkArgNotNull(leftSupplier, cs.leftSupplier);
+        N.checkArgNotNull(rightSupplier, cs.rightSupplier);
+
+        final LC collectionA = N.requireNonNull(leftSupplier.apply(sizeHint), "leftSupplier.apply(...)");
+        final RC collectionB = N.requireNonNull(rightSupplier.apply(sizeHint), "rightSupplier.apply(...)");
+        N.checkArgument(collectionA != collectionB, "Output collections must be distinct instances");
+
+        if (iterator != null) {
+            drainUnzipped(iterator, unzipFunction, collectionA, collectionB);
+        }
+
+        return Pair.of(collectionA, collectionB);
+    }
+
+    private static <T, A, B> void drainUnzipped(final Iterator<? extends T> iterator, final BiConsumer<? super T, Pair<A, B>> unzipFunction,
+            final Collection<A> collectionA, final Collection<B> collectionB) {
+        if (iterator != null && iterator.hasNext()) {
+            final Pair<A, B> tmp = new Pair<>();
+
+            do {
+                clearOutput(tmp);
+                unzipFunction.accept(iterator.next(), tmp);
+                collectionA.add(tmp.left());
+                collectionB.add(tmp.right());
+            } while (iterator.hasNext());
+        }
     }
 
     /**
@@ -1408,7 +1939,7 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
     public BiIterator<A, B> skip(final long n) throws IllegalArgumentException {
         N.checkArgNotNegative(n, cs.n);
 
-        if (n <= 0) {
+        if (n <= 0 || this == EMPTY) {
             return this;
         }
 
@@ -1451,8 +1982,8 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
                     throws IllegalArgumentException, NoSuchElementException, E {
                 N.checkArgNotNull(action, cs.action);
 
-                if (!skipped) {
-                    skip();
+                if (!hasNext()) {
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
                 iter.next(action);
@@ -1487,16 +2018,43 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
                 iter.foreachRemaining(action);
             }
 
+            // review 2026-11-26 nit I5e: as in TriIterator.skip, the bulk terminals perform the pending skip and then
+            // delegate to the source's own (possibly O(1) or array-copying) count/toArray/toList, instead of the
+            // inherited element-by-element defaults routed through this wrapper. Same pairs, same order.
+            @Override
+            public long count() {
+                if (!skipped) {
+                    skip();
+                }
+
+                return iter.count();
+            }
+
+            @Override
+            public Pair<A, B>[] toArray() {
+                if (!skipped) {
+                    skip();
+                }
+
+                return iter.toArray();
+            }
+
+            @Override
+            public List<Pair<A, B>> toList() {
+                if (!skipped) {
+                    skip();
+                }
+
+                return iter.toList();
+            }
+
             // No map(..) override: the inherited default routes through this iterator's next(action)
             // and hasNext(), which keeps the pending skip lazy instead of performing it when map() is
             // called. (An override that skipped here would consume `n` source pairs at composition time.)
 
             private void skip() {
-                @SuppressWarnings("UnnecessaryLocalVariable")
-                final Throwables.BiConsumer<A, B, RuntimeException> action = DO_NOTHING;
-
                 while (remaining > 0 && iter.hasNext()) {
-                    iter.next(action);
+                    iter.next(DO_NOTHING);
                     remaining--;
                 }
 
@@ -1529,7 +2087,7 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
     public BiIterator<A, B> limit(final long count) throws IllegalArgumentException {
         N.checkArgNotNegative(count, cs.count);
 
-        if (count == 0) {
+        if (count == 0 || this == EMPTY) {
             return BiIterator.empty();
         }
 
@@ -1634,12 +2192,19 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
      * // Produces only pairs where value > 1: (b,2), (c,3) (order may vary; Map.of iteration order is unspecified)
      * }</pre>
      *
+     * <p><b>API Note:</b> each candidate pair is pulled from the source iterator before {@code predicate}
+     * is evaluated; if {@code predicate} throws an exception, that candidate pair has already been consumed.</p>
+     *
      * @param predicate the predicate to test each pair
      * @return a new BiIterator containing only pairs that satisfy the predicate
      * @throws IllegalArgumentException if {@code predicate} is {@code null}.
      */
     public BiIterator<A, B> filter(final BiPredicate<? super A, ? super B> predicate) throws IllegalArgumentException {
         N.checkArgNotNull(predicate, cs.predicate);
+
+        if (this == EMPTY) {
+            return empty();
+        }
 
         final BiIterator<A, B> iter = this;
 
@@ -1648,10 +2213,11 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
             private final Throwables.BiConsumer<A, B, RuntimeException> setNext = next::set;
 
             private boolean hasNextFlag = false;
+            private boolean exhausted = false;
 
             @Override
             public boolean hasNext() {
-                if (!hasNextFlag) {
+                if (!hasNextFlag && !exhausted) {
                     while (iter.hasNext()) {
                         iter.next(setNext);
 
@@ -1659,6 +2225,10 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
                             hasNextFlag = true;
                             break;
                         }
+                    }
+
+                    if (!hasNextFlag) {
+                        exhausted = true;
                     }
                 }
 
@@ -1705,7 +2275,7 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
             public void forEachRemaining(final BiConsumer<? super A, ? super B> action) throws IllegalArgumentException {
                 N.checkArgNotNull(action, cs.action);
 
-                while (hasNextFlag || hasNext()) {
+                while (hasNext()) {
                     hasNextFlag = false;
                     action.accept(next.left(), next.right());
                 }
@@ -1719,7 +2289,7 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
             public <E extends Exception> void foreachRemaining(final Throwables.BiConsumer<? super A, ? super B, E> action) throws IllegalArgumentException, E {
                 N.checkArgNotNull(action, cs.action);
 
-                while (hasNextFlag || hasNext()) {
+                while (hasNext()) {
                     hasNextFlag = false;
                     action.accept(next.left(), next.right());
                 }
@@ -1783,7 +2353,8 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
 
     /**
      * Converts this {@code BiIterator} into an {@code EntryStream} for further stream processing.
-     * The resulting stream will contain all remaining pairs from this iterator.
+     * The resulting stream is backed by this iterator and shares its consumption cursor; consuming elements
+     * from either advances the other.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1801,7 +2372,8 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
 
     /**
      * Converts this {@code BiIterator} into a {@link Stream} by applying the mapper function to each pair.
-     * The resulting stream will contain the mapped values.
+     * The resulting stream is backed by this iterator and shares its consumption cursor; consuming elements
+     * from either advances the other.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1837,12 +2409,14 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
      * }</pre>
      *
      * <p><b>API Note:</b> one supplier produces both lists, so its element type cannot be checked
-     * against {@code A} and {@code B} - the parameter is deliberately raw. Passing, say,
-     * {@code () -> new ArrayList<Double>()} compiles without a warning and hands back a list that is
-     * declared {@code List<Double>} but holds {@code A} values, so the failure surfaces later as a
-     * {@link ClassCastException} somewhere else. Use {@link #unzipToCollections(Supplier, Supplier)},
-     * whose per-component suppliers are fully type-checked, whenever the supplier is anything other
-     * than a plain constructor reference such as {@code ArrayList::new}.</p>
+     * against {@code A} and {@code B} - the parameter is deliberately raw. The returned lists are
+     * declared {@code List<A>} and {@code List<B>}, so passing a supplier that returns a pre-populated
+     * list of incompatible elements (e.g. {@code () -> new ArrayList<>(List.of(1.5))}), a list already
+     * retained elsewhere under another generic type such as {@code List<Double>}, or a runtime-checked
+     * list like {@code Collections.checkedList(new ArrayList<>(), Double.class)} compiles without warning
+     * and causes heap pollution or a {@link ClassCastException}. Use
+     * {@link #unzipToCollections(Supplier, Supplier)}, whose per-component suppliers are fully type-checked,
+     * whenever the supplier is anything other than a plain constructor reference such as {@code ArrayList::new}.</p>
      *
      * <p>Output collections must be distinct instances; aliasing is rejected with IllegalArgumentException before consumption.
      * Callers must also avoid distinct wrappers that share mutable backing storage.</p>
@@ -1855,7 +2429,8 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
      * @see #unzipToSets(Supplier)
      * @see #unzipToCollections(Supplier, Supplier)
      */
-    public Pair<List<A>, List<B>> unzipToLists(@SuppressWarnings("rawtypes") final Supplier<? extends List> supplier)
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public Pair<List<A>, List<B>> unzipToLists(final Supplier<? extends List> supplier)
             throws IllegalArgumentException, NullPointerException, UnsupportedOperationException {
         N.checkArgNotNull(supplier, cs.supplier);
 
@@ -1947,7 +2522,8 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
      * @see #unzipToLists(Supplier)
      * @see #unzipToCollections(Supplier, Supplier)
      */
-    public Pair<Set<A>, Set<B>> unzipToSets(@SuppressWarnings("rawtypes") final Supplier<? extends Set> supplier)
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public Pair<Set<A>, Set<B>> unzipToSets(final Supplier<? extends Set> supplier)
             throws IllegalArgumentException, NullPointerException, UnsupportedOperationException {
         N.checkArgNotNull(supplier, cs.supplier);
 
@@ -1976,9 +2552,9 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
      *
      * @return an array containing all remaining pairs from this BiIterator
      */
-    @SuppressWarnings("deprecation")
+    @SuppressWarnings({ "deprecation", "unchecked" })
     public Pair<A, B>[] toArray() {
-        return toArray(new Pair[0]);
+        return toArray(EMPTY_PAIR_ARRAY);
     }
 
     /**
@@ -2006,6 +2582,31 @@ public abstract class BiIterator<A, B> extends ImmutableIterator<Pair<A, B>> {
     public <T> T[] toArray(final T[] a) throws NullPointerException, ArrayStoreException {
         N.requireNonNull(a, cs.a);
         return toList().toArray(a);
+    }
+
+    /**
+     * Returns the number of remaining element pairs in this iterator.
+     * This method consumes all remaining pairs without allocating intermediate {@link Pair} objects.
+     *
+     * <p><b>Warning:</b> This method consumes the iterator. After calling this method,
+     * the iterator will be exhausted and {@link #hasNext()} will return {@code false}.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * BiIterator<String, Integer> iter = BiIterator.zip(new String[] {"a", "b", "c"}, new Integer[] {1, 2, 3});
+     * iter.next();   // skips first pair
+     * long remaining = iter.count();       // 2
+     * boolean more = iter.hasNext();       // false
+     * }</pre>
+     *
+     * @return the number of remaining pairs; {@code 0} if the iterator is already exhausted
+     */
+    @Beta
+    @Override
+    public long count() {
+        final long[] count = { 0 };
+        forEachRemaining((a, b) -> count[0]++);
+        return count[0];
     }
 
     /**

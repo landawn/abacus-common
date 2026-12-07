@@ -1788,7 +1788,8 @@ public class AbacusXmlParserImplTest extends TestBase {
 
         final XmlSerConfig circular = XmlSerConfig.create().setCircularReferenceSupported(true);
         final XmlParser parser = parserOf(XmlParserType.StAX);
-        assertEquals("<circularRefBean><name>c</name><reference></reference></circularRefBean>", parser.serialize(cycle, circular));
+        // A circular bean property is written as the null property element (review 2026-11-26), so it reads back as null.
+        assertEquals("<circularRefBean><name>c</name><reference isNull=\"true\" /></circularRefBean>", parser.serialize(cycle, circular));
 
         final CircularRefBean leaf = new CircularRefBean();
         leaf.setName("leaf");
@@ -3906,10 +3907,11 @@ public class AbacusXmlParserImplTest extends TestBase {
         }
     }
 
-    // G006-03: with circularReferenceSupported a repeated object is written as an empty element, but pretty format put the
-    // closing line break + indentation into it, so an Object-typed value read back as that whitespace (compact reads "").
+    // G006-03: with circularReferenceSupported a repeated object is written as a null element (an empty element before
+    // the 2026-11-26 review fix, into which pretty format put the closing line break + indentation, so an Object-typed
+    // value read back as that whitespace).
     @Test
-    public void testSerialize_prettyCircularReferenceWritesEmptyElement() {
+    public void testSerialize_prettyCircularReferenceWritesNullElement() {
         final G006Loop bean = new G006Loop();
         bean.setName("n");
         bean.setSelf(bean);
@@ -3930,7 +3932,7 @@ public class AbacusXmlParserImplTest extends TestBase {
         for (final XmlParserType parserType : XmlParserType.values()) {
             final AbacusXmlParserImpl parser = new AbacusXmlParserImpl(parserType);
             final String prettyXml = parser.serialize(bean, pretty);
-            assertTrue(prettyXml.contains("<self></self>"), prettyXml);
+            assertTrue(prettyXml.contains("<self isNull=\"true\" />"), prettyXml);
 
             final G006Loop fromCompact = parser.deserialize(parser.serialize(bean, compact), G006Loop.class);
             final G006Loop fromPretty = parser.deserialize(prettyXml, G006Loop.class);
@@ -4236,17 +4238,18 @@ public class AbacusXmlParserImplTest extends TestBase {
                         "                    </itemBean>", "                </e>", "            </array>", "        </value>", "    </entry>", "</map>"),
                 parser.serialize(N.asMap("k", inContainer), pretty));
 
-        // Self reference: an empty element with circular-reference support, the nesting-depth failure without it;
+        // Self reference: a null element with circular-reference support, the nesting-depth failure without it;
         // a shared (non-circular) element is written twice either way.
+        // 2026-11-25: the circular element was <e></e> (read back as ""); it is now the null element, as in XmlParserImpl.
         final XmlSerConfig circular = new XmlSerConfig().setCircularReferenceSupported(true);
         final Object[] self = new Object[3];
         self[0] = "x";
         self[1] = self;
         self[2] = new Object[] { self, "y" };
-        assertEquals("<array><e>x</e><e></e><e><array><e></e><e>y</e></array></e></array>", parser.serialize(self, circular));
+        assertEquals("<array><e>x</e><e isNull=\"true\" /><e><array><e isNull=\"true\" /><e>y</e></array></e></array>", parser.serialize(self, circular));
         assertEquals(
-                g04Lines("<array>", "    <e>x</e>", "    <e></e>", "    <e>", "        <array>", "            <e></e>", "            <e>y</e>",
-                        "        </array>", "    </e>", "</array>"),
+                g04Lines("<array>", "    <e>x</e>", "    <e isNull=\"true\" />", "    <e>", "        <array>", "            <e isNull=\"true\" />",
+                        "            <e>y</e>", "        </array>", "    </e>", "</array>"),
                 parser.serialize(self, new XmlSerConfig().setCircularReferenceSupported(true).setPrettyFormat(true)));
         final ParsingException cycle = assertThrows(ParsingException.class, () -> parser.serialize(self));
         assertTrue(cycle.getMessage().startsWith("Serialization nesting depth exceeded 256 while writing [Ljava.lang.Object;"), cycle.getMessage());
@@ -4418,7 +4421,8 @@ public class AbacusXmlParserImplTest extends TestBase {
         assertEquals(g04Lines("<array>", "    <e>", g04Indent(scalarsPretty, "        "), "    </e>", "    <e>", g04Indent(laterPretty, "        "), "    </e>",
                 "</array>"), parser.serialize(new OuterBean[] { scalarsOnly, structuredLater }, pretty));
 
-        // Empty nested containers and a repeated (circular) list element keep their empty-element form.
+        // Empty nested containers keep their empty-element form; a repeated (circular) list element is the null element
+        // (2026-11-25: it was <e></e>, which read back as "").
         final OuterBean selfRef = new OuterBean();
         selfRef.setFirst("self");
         selfRef.setBeans(new java.util.ArrayList<>());
@@ -4429,7 +4433,7 @@ public class AbacusXmlParserImplTest extends TestBase {
         assertEquals(
                 g04Lines("<list>", "    <e>", "        <outerBean>", "            <first>self</first>", "            <beans>", "                <list>",
                         "                </list>", "            </beans>", "            <beanMap>", "                <map>", "                </map>",
-                        "            </beanMap>", "        </outerBean>", "    </e>", "    <e></e>", "</list>"),
+                        "            </beanMap>", "        </outerBean>", "    </e>", "    <e isNull=\"true\" />", "</list>"),
                 parser.serialize(cyclic, new XmlSerConfig().setPrettyFormat(true).setCircularReferenceSupported(true)));
     }
 
@@ -6458,6 +6462,694 @@ public class AbacusXmlParserImplTest extends TestBase {
             final String xml = parserOf2(type).serialize(deque);
             assertTrue(xml.startsWith("<collection>"), type.name() + ": " + xml);
             assertEquals(Arrays.asList("a", "b"), parserOf2(type).deserialize(xml, List.class), type.name());
+        }
+    }
+
+    public interface DiscoveryPet {
+        String getName();
+    }
+
+    public static abstract class DiscoveryAbstractMarker {
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class DiscoveryCat implements DiscoveryPet {
+        private String name;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class DiscoveryDog extends DiscoveryAbstractMarker {
+        private String name;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class DiscoveryTruck {
+        private String model;
+    }
+
+    @Data
+    public static class DiscoveryHolder {
+        private Object openSlot;
+        private DiscoveryPet petSlot;
+        private DiscoveryAbstractMarker markerSlot;
+        private List<String> listSlot;
+    }
+
+    @Test
+    public void testNodeNameDiscoveryAllowlistAndAssignabilityAcrossBackends() {
+        final String catArrayXml = "<array><e><discoveryCat><name>Mittens</name></discoveryCat></e></array>";
+        final String dogArrayXml = "<array><e><discoveryDog><name>Rex</name></discoveryDog></e></array>";
+        final String truckArrayXml = "<array><e><discoveryTruck><model>T1</model></discoveryTruck></e></array>";
+
+        for (final XmlParserType parserType : XmlParserType.values()) {
+            final String backend = parserType.name();
+            final XmlParser unrestricted = new AbacusXmlParserImpl(parserType, null, null);
+            final XmlParser allowCatAndDog = new AbacusXmlParserImpl(parserType, null, null,
+                    Set.of(DiscoveryHolder.class, DiscoveryCat.class, DiscoveryDog.class));
+            final XmlParser allowTruckOnly = new AbacusXmlParserImpl(parserType, null, null, Set.of(DiscoveryHolder.class, DiscoveryTruck.class));
+            final XmlParser allowHolderOnly = new AbacusXmlParserImpl(parserType, null, null, Set.of(DiscoveryHolder.class));
+
+            // 1. Interface array slot: matching DiscoveryCat succeeds when unrestricted or allowlisted, fails when unapproved.
+            final DiscoveryPet[] unrestrictedCats = unrestricted.deserialize(catArrayXml, DiscoveryPet[].class);
+            assertEquals(1, unrestrictedCats.length, backend);
+            assertInstanceOf(DiscoveryCat.class, unrestrictedCats[0], backend);
+            assertEquals("Mittens", unrestrictedCats[0].getName(), backend);
+
+            final DiscoveryPet[] allowedCats = allowCatAndDog.deserialize(catArrayXml, DiscoveryPet[].class);
+            assertEquals(1, allowedCats.length, backend);
+            assertInstanceOf(DiscoveryCat.class, allowedCats[0], backend);
+            assertEquals("Mittens", allowedCats[0].getName(), backend);
+
+            assertThrows(ParsingException.class, () -> allowHolderOnly.deserialize(catArrayXml, DiscoveryPet[].class),
+                    backend + ": unapproved DiscoveryCat must be rejected");
+            assertThrows(ParsingException.class, () -> unrestricted.deserialize(truckArrayXml, DiscoveryPet[].class),
+                    backend + ": unrelated DiscoveryTruck must not populate interface slot");
+            assertThrows(ParsingException.class, () -> allowTruckOnly.deserialize(truckArrayXml, DiscoveryPet[].class),
+                    backend + ": allowlisted DiscoveryTruck must still fail interface assignability");
+
+            // 2. Non-interface abstract base class array slot: DiscoveryDog succeeds, unrelated DiscoveryTruck is rejected.
+            final DiscoveryAbstractMarker[] allowedDogs = allowCatAndDog.deserialize(dogArrayXml, DiscoveryAbstractMarker[].class);
+            assertEquals(1, allowedDogs.length, backend);
+            assertInstanceOf(DiscoveryDog.class, allowedDogs[0], backend);
+            assertEquals("Rex", ((DiscoveryDog) allowedDogs[0]).getName(), backend);
+
+            assertThrows(ParsingException.class, () -> allowHolderOnly.deserialize(dogArrayXml, DiscoveryAbstractMarker[].class),
+                    backend + ": unapproved DiscoveryDog must be rejected");
+            assertThrows(ParsingException.class, () -> unrestricted.deserialize(truckArrayXml, DiscoveryAbstractMarker[].class),
+                    backend + ": unrelated DiscoveryTruck must not populate abstract base class slot");
+            assertThrows(ParsingException.class, () -> allowTruckOnly.deserialize(truckArrayXml, DiscoveryAbstractMarker[].class),
+                    backend + ": allowlisted DiscoveryTruck must still fail abstract class assignability");
+
+            // 3. Container (List) property slot inside a bean must also enforce assignability and reject unrelated beans.
+            final String truckInListPropXml = "<discoveryHolder><listSlot><discoveryTruck><model>T1</model></discoveryTruck></listSlot></discoveryHolder>";
+            assertThrows(ParsingException.class, () -> unrestricted.deserialize(truckInListPropXml, DiscoveryHolder.class),
+                    backend + ": unrelated DiscoveryTruck must not populate List slot");
+            assertThrows(ParsingException.class, () -> allowTruckOnly.deserialize(truckInListPropXml, DiscoveryHolder.class),
+                    backend + ": allowlisted DiscoveryTruck must not populate List slot");
+
+            // 4. Open Object slot respects allowsDiscoveredBeanClass and falls back to a Map (isOpenBeanSlot) when unapproved.
+            final String catInOpenSlotXml = "<discoveryHolder><openSlot><discoveryCat><name>Mittens</name></discoveryCat></openSlot></discoveryHolder>";
+            final DiscoveryHolder allowedOpen = allowCatAndDog.deserialize(catInOpenSlotXml, DiscoveryHolder.class);
+            assertInstanceOf(DiscoveryCat.class, allowedOpen.getOpenSlot(), backend);
+            assertEquals("Mittens", ((DiscoveryCat) allowedOpen.getOpenSlot()).getName(), backend);
+
+            final DiscoveryHolder unapprovedOpen = allowHolderOnly.deserialize(catInOpenSlotXml, DiscoveryHolder.class);
+            assertInstanceOf(Map.class, unapprovedOpen.getOpenSlot(), backend);
+            assertEquals("Mittens", ((Map<?, ?>) unapprovedOpen.getOpenSlot()).get("name"), backend);
+
+            // 5. Typed bean property slots (interface & abstract class) must NOT fall back to BeanShapedMap when unapproved.
+            final String catInPetSlotXml = "<discoveryHolder><petSlot><discoveryCat><name>Mittens</name></discoveryCat></petSlot></discoveryHolder>";
+            final DiscoveryHolder allowedPetHolder = allowCatAndDog.deserialize(catInPetSlotXml, DiscoveryHolder.class);
+            assertInstanceOf(DiscoveryCat.class, allowedPetHolder.getPetSlot(), backend);
+            assertThrows(ParsingException.class, () -> allowHolderOnly.deserialize(catInPetSlotXml, DiscoveryHolder.class),
+                    backend + ": unapproved bean in interface property slot must throw ParsingException");
+
+            final String truckInMarkerSlotXml = "<discoveryHolder><markerSlot><discoveryTruck><model>T1</model></discoveryTruck></markerSlot></discoveryHolder>";
+            assertThrows(ParsingException.class, () -> allowTruckOnly.deserialize(truckInMarkerSlotXml, DiscoveryHolder.class),
+                    backend + ": unrelated bean in abstract class property slot must throw ParsingException");
+
+            // 6. Root interface slot accepts assignable approved bean and rejects unrelated bean.
+            final DiscoveryPet rootPet = allowCatAndDog.deserialize("<discoveryCat><name>Luna</name></discoveryCat>", DiscoveryPet.class);
+            assertInstanceOf(DiscoveryCat.class, rootPet, backend);
+            assertEquals("Luna", rootPet.getName(), backend);
+            assertThrows(ParsingException.class, () -> allowTruckOnly.deserialize("<discoveryTruck><model>T1</model></discoveryTruck>", DiscoveryPet.class),
+                    backend + ": unrelated root bean must fail interface target");
+        }
+    }
+
+    @Data
+    public static class DiscoveryCollectionHolder {
+        private List<Object> rawListSlot;
+        @com.landawn.abacus.annotation.JsonXmlField(direction = com.landawn.abacus.annotation.JsonXmlField.Direction.SERIALIZE_ONLY)
+        private List<DiscoveryPet> serializeOnlyPets;
+        private String after;
+    }
+
+    @Test
+    public void testNodeNameDiscoveryCollectionSlotAssignabilityAcrossBackends() {
+        final Type<List<DiscoveryCat>> rootCatListType = Type.of("List<" + DiscoveryCat.class.getCanonicalName() + ">");
+        final String rootCatXml = "<discoveryCat><name>Mittens</name></discoveryCat>";
+        final String truckInRawListXml = "<discoveryCollectionHolder><rawListSlot><discoveryTruck><model>T1</model></discoveryTruck></rawListSlot></discoveryCollectionHolder>";
+        final String catInSerializeOnlyPetsXml = "<discoveryCollectionHolder><serializeOnlyPets><discoveryCat><name>Mittens</name></discoveryCat></serializeOnlyPets><after>ok</after></discoveryCollectionHolder>";
+        final String truckInSerializeOnlyPetsXml = "<discoveryCollectionHolder><serializeOnlyPets><discoveryTruck><model>T1</model></discoveryTruck></serializeOnlyPets><after>ok</after></discoveryCollectionHolder>";
+
+        for (final XmlParserType parserType : XmlParserType.values()) {
+            final String backend = parserType.name();
+            final XmlParser unrestricted = new AbacusXmlParserImpl(parserType, null, null);
+            final XmlParser allowHolderAndCat = new AbacusXmlParserImpl(parserType, null, null, Set.of(DiscoveryCollectionHolder.class, DiscoveryCat.class));
+            final XmlParser allowHolderAndTruck = new AbacusXmlParserImpl(parserType, null, null,
+                    Set.of(DiscoveryCollectionHolder.class, DiscoveryTruck.class));
+            final XmlParser allowHolderOnly = new AbacusXmlParserImpl(parserType, null, null, Set.of(DiscoveryCollectionHolder.class));
+
+            // 1. Root Collection target must NOT accept an element bean even when elementType matches.
+            assertThrows(ParsingException.class, () -> unrestricted.deserialize(rootCatXml, rootCatListType),
+                    backend + ": root List<DiscoveryCat> must reject bare <discoveryCat>");
+            assertThrows(ParsingException.class, () -> allowHolderAndCat.deserialize(rootCatXml, rootCatListType),
+                    backend + ": allowlisted root List<DiscoveryCat> must reject bare <discoveryCat>");
+
+            // 2. Raw List<Object> property slot must reject unrelated discovered beans.
+            assertThrows(ParsingException.class, () -> unrestricted.deserialize(truckInRawListXml, DiscoveryCollectionHolder.class),
+                    backend + ": raw List<Object> slot must reject <discoveryTruck>");
+            assertThrows(ParsingException.class, () -> allowHolderAndTruck.deserialize(truckInRawListXml, DiscoveryCollectionHolder.class),
+                    backend + ": allowlisted raw List<Object> slot must reject <discoveryTruck>");
+
+            // 3. Non-root SERIALIZE_ONLY typed List<DiscoveryPet> property slot accepts allowlisted assignable
+            // element bean (read and dropped), while rejecting unapproved or unrelated beans.
+            final DiscoveryCollectionHolder okUnrestricted = unrestricted.deserialize(catInSerializeOnlyPetsXml, DiscoveryCollectionHolder.class);
+            assertEquals("ok", okUnrestricted.getAfter(), backend);
+            assertNull(okUnrestricted.getSerializeOnlyPets(), backend);
+
+            final DiscoveryCollectionHolder okAllowlisted = allowHolderAndCat.deserialize(catInSerializeOnlyPetsXml, DiscoveryCollectionHolder.class);
+            assertEquals("ok", okAllowlisted.getAfter(), backend);
+            assertNull(okAllowlisted.getSerializeOnlyPets(), backend);
+
+            assertThrows(ParsingException.class, () -> allowHolderOnly.deserialize(catInSerializeOnlyPetsXml, DiscoveryCollectionHolder.class),
+                    backend + ": unapproved <discoveryCat> in typed List<DiscoveryPet> must be rejected");
+            assertThrows(ParsingException.class, () -> unrestricted.deserialize(truckInSerializeOnlyPetsXml, DiscoveryCollectionHolder.class),
+                    backend + ": unrelated <discoveryTruck> in typed List<DiscoveryPet> must be rejected");
+            assertThrows(ParsingException.class, () -> allowHolderAndTruck.deserialize(truckInSerializeOnlyPetsXml, DiscoveryCollectionHolder.class),
+                    backend + ": allowlisted unrelated <discoveryTruck> in typed List<DiscoveryPet> must be rejected");
+        }
+    }
+
+    @Data
+    public static class MapAssignableSlotHolder {
+        private java.io.Serializable serSlot;
+        private Cloneable cloneSlot;
+        private DiscoveryPet petSlot;
+    }
+
+    // A bean-shaped element with no discoverable class in a Serializable/Cloneable-typed property is read as a map, as it was
+    // before isOpenBeanSlot was narrowed to Object-only slots; interface slots a map cannot fill still reject it.
+    @Test
+    public void testUnknownBeanShapedElementInMapAssignableSlotIsReadAsMapAcrossBackends() {
+        for (final XmlParserType parserType : XmlParserType.values()) {
+            final String backend = parserType.name();
+            final XmlParser parser = new AbacusXmlParserImpl(parserType, null, null);
+
+            final MapAssignableSlotHolder ser = parser.deserialize(
+                    "<mapAssignableSlotHolder><serSlot><unknownThingZq><a>1</a></unknownThingZq></serSlot></mapAssignableSlotHolder>",
+                    MapAssignableSlotHolder.class);
+            assertInstanceOf(Map.class, ser.getSerSlot(), backend);
+            assertEquals("1", String.valueOf(((Map<?, ?>) ser.getSerSlot()).get("a")), backend);
+
+            final MapAssignableSlotHolder cloneable = parser.deserialize(
+                    "<mapAssignableSlotHolder><cloneSlot><unknownThingZq><a>2</a></unknownThingZq></cloneSlot></mapAssignableSlotHolder>",
+                    MapAssignableSlotHolder.class);
+            assertInstanceOf(Map.class, cloneable.getCloneSlot(), backend);
+            assertEquals("2", String.valueOf(((Map<?, ?>) cloneable.getCloneSlot()).get("a")), backend);
+
+            assertThrows(ParsingException.class,
+                    () -> parser.deserialize("<mapAssignableSlotHolder><petSlot><unknownThingZq><a>3</a></unknownThingZq></petSlot></mapAssignableSlotHolder>",
+                            MapAssignableSlotHolder.class),
+                    backend + ": an interface slot a map cannot fill must still reject an unknown element");
+        }
+    }
+
+    // getClassByNodeName derives the caller package from the call stack for JDK-typed anchors (Object/Map/List slots).
+    // It used to capture the whole stack for every element; the package is now memoized, but only for the duration of
+    // one top-level read on one thread, so a class resolved for one caller package can never reach another caller.
+
+    private static String[] wpj2CallerPackageMemo() throws Exception {
+        final java.lang.reflect.Field field = AbacusXmlParserImpl.class.getDeclaredField("CALLER_ROOT_PACKAGE");
+        field.setAccessible(true);
+        return ((ThreadLocal<String[]>) field.get(null)).get();
+    }
+
+    private static int[] wpj2NestingDepth() throws Exception {
+        final java.lang.reflect.Field field = AbacusXmlParserImpl.class.getDeclaredField("XML_NESTING_DEPTH");
+        field.setAccessible(true);
+        return ((ThreadLocal<int[]>) field.get(null)).get();
+    }
+
+    private static java.lang.reflect.Method wpj2Resolver() throws Exception {
+        final java.lang.reflect.Method method = AbacusXmlParserImpl.class.getDeclaredMethod("getClassByNodeName", String.class, Class.class);
+        method.setAccessible(true);
+        return method;
+    }
+
+    @Test
+    public void testCallerPackageMemoIsNotUsedOrFilledOutsideARead() throws Exception {
+        final java.lang.reflect.Method resolve = wpj2Resolver();
+        final String[] memo = wpj2CallerPackageMemo();
+        assertEquals(0, wpj2NestingDepth()[0]);
+        assertNull(memo[0]);
+
+        // No read is in progress: nothing bounds the memo's lifetime, so the stack is walked and nothing is stored.
+        final Object first = resolve.invoke(null, "wpj2NoSuchBeanName", Object.class);
+        assertNull(memo[0]);
+        assertEquals(first, resolve.invoke(null, "wpj2NoSuchBeanName", Object.class));
+        assertEquals(first, resolve.invoke(null, "wpj2NoSuchBeanName", Map[].class));
+        assertNull(memo[0]);
+
+        // A stale memo must be ignored when no read is in progress.
+        memo[0] = "com.landawn.abacus.exception";
+        try {
+            assertNull(resolve.invoke(null, "UncheckedSQLException", Object.class));
+        } finally {
+            memo[0] = null;
+        }
+    }
+
+    @Test
+    public void testCallerPackageMemoIsFilledOnceDuringAReadAndScopedToIt() throws Exception {
+        final java.lang.reflect.Method resolve = wpj2Resolver();
+        final String[] memo = wpj2CallerPackageMemo();
+        final int[] depth = wpj2NestingDepth();
+        assertEquals(0, depth[0]);
+        assertNull(memo[0]);
+
+        final Object outside = resolve.invoke(null, "wpj2AnotherMissingBean", Object.class);
+
+        depth[0] = 1; // as inside readByStreamParser/readByDOMParser
+        try {
+            // The deciding frame (the test launcher) is below every parser frame, so the first lookup stores the package.
+            assertEquals(outside, resolve.invoke(null, "wpj2AnotherMissingBean", Object.class));
+            final String memoized = memo[0];
+            assertNotNull(memoized);
+            assertEquals(outside, resolve.invoke(null, "wpj2AnotherMissingBean", List.class));
+            assertEquals(memoized, memo[0]);
+
+            // The memo is what a later lookup of the same read uses instead of walking the stack again.
+            memo[0] = "com.landawn.abacus.exception";
+            assertEquals(com.landawn.abacus.exception.UncheckedSQLException.class, resolve.invoke(null, "uncheckedsqlexception", Object.class));
+        } finally {
+            depth[0] = 0;
+            memo[0] = null;
+        }
+
+        // The class found for that other package stays in that package's cache: this caller still gets its own answer.
+        assertNull(resolve.invoke(null, "uncheckedsqlexception", Object.class));
+        assertNull(memo[0]);
+    }
+
+    @Test
+    public void testCallerPackageMemoIsClearedWhenTheTopLevelReadReturns() throws Exception {
+        final String[] memo = wpj2CallerPackageMemo();
+        final int[] depth = wpj2NestingDepth();
+        final String xml = "<map><a><wpj2Unknown><x>1</x></wpj2Unknown></a><b><wpj2Unknown><x>2</x></wpj2Unknown></b></map>";
+        final Type<Map<String, Object>> mapType = Type.of("Map<String, Object>");
+
+        for (final XmlParserType parserType : XmlParserType.values()) {
+            final AbacusXmlParserImpl parser = new AbacusXmlParserImpl(parserType, null, null, approvedTypes());
+            String firstOutcome = null;
+
+            for (int i = 0; i < 3; i++) {
+                String outcome;
+                try {
+                    outcome = String.valueOf(parser.<Map<String, Object>> deserialize(xml, mapType));
+                } catch (final ParsingException e) {
+                    outcome = e.getClass().getName() + ": " + e.getMessage();
+                }
+
+                // Repeated reads answer the same, and nothing survives the read on this thread.
+                if (i == 0) {
+                    firstOutcome = outcome;
+                } else {
+                    assertEquals(firstOutcome, outcome, parserType.name());
+                }
+                assertEquals(0, depth[0], parserType.name());
+                assertNull(memo[0], parserType.name());
+            }
+        }
+    }
+
+    public static final class AbacusScoresBean {
+        private Map<String, Integer> scores;
+        private Map<String, Object> openMap;
+
+        public Map<String, Integer> getScores() {
+            return scores;
+        }
+
+        public void setScores(final Map<String, Integer> scores) {
+            this.scores = scores;
+        }
+
+        public Map<String, Object> getOpenMap() {
+            return openMap;
+        }
+
+        public void setOpenMap(final Map<String, Object> openMap) {
+            this.openMap = openMap;
+        }
+    }
+
+    @Test
+    public void testAbacusXmlSetValueTypeOverridesMapPropertyAndCompactMapRefinesMetadata() {
+        final String beanXml = "<abacusScoresBean><scores><map><entry><key>a</key><value>10</value></entry></map></scores>"
+                + "<openMap type=\"HashMap&lt;String, Long&gt;\">{\"x\":42}</openMap></abacusScoresBean>";
+        final String compactMapXml = "<map type=\"HashMap&lt;String, Long&gt;\">{\"x\":42}</map>";
+        final XmlDeserConfig cfg = XmlDeserConfig.create().setValueType("scores", Type.of("Map<String, Long>"));
+
+        for (final XmlParserType parserType : new XmlParserType[] { XmlParserType.StAX, XmlParserType.DOM, XmlParserType.SAX }) {
+            final AbacusXmlParserImpl p = new AbacusXmlParserImpl(parserType);
+            final AbacusScoresBean bean = p.deserialize(beanXml, cfg, AbacusScoresBean.class);
+            assertEquals(Long.valueOf(10L), bean.getScores().get("a"), parserType.name());
+            assertEquals(Long.valueOf(42L), bean.getOpenMap().get("x"), parserType.name());
+
+            final Map<?, ?> compactMap = p.deserialize(compactMapXml, Map.class);
+            assertEquals(Long.valueOf(42L), compactMap.get("x"), parserType.name());
+        }
+    }
+
+    @Test
+    public void testAbacusXmlEmptyConfiguredUntypedArrayParityAcrossBackends() {
+        final String emptyXml = "<array></array>";
+        final String nonEmptyXml = "<array><e>7</e></array>";
+        final XmlDeserConfig cfg = XmlDeserConfig.create().setElementType(Long.class);
+
+        for (final XmlParserType parserType : new XmlParserType[] { XmlParserType.StAX, XmlParserType.DOM, XmlParserType.SAX }) {
+            final AbacusXmlParserImpl p = new AbacusXmlParserImpl(parserType);
+
+            final Object untypedEmpty = p.deserialize(emptyXml, cfg, Object.class);
+            assertNotNull(untypedEmpty, parserType.name());
+            assertEquals(String[].class, untypedEmpty.getClass(), parserType.name());
+            assertEquals(0, ((String[]) untypedEmpty).length, parserType.name());
+
+            final Object untypedNonEmpty = p.deserialize(nonEmptyXml, cfg, Object.class);
+            assertNotNull(untypedNonEmpty, parserType.name());
+            assertEquals(Long[].class, untypedNonEmpty.getClass(), parserType.name());
+            assertArrayEquals(new Long[] { 7L }, (Long[]) untypedNonEmpty, parserType.name());
+
+            final Object[] typedObjArr = p.deserialize(emptyXml, cfg, Object[].class);
+            assertNotNull(typedObjArr, parserType.name());
+            assertEquals(Object[].class, typedObjArr.getClass(), parserType.name());
+            assertEquals(0, typedObjArr.length, parserType.name());
+        }
+    }
+
+    @Test
+    public void testAbacusXmlNestedOptionalsSerializeAndRoundTrip() {
+        final AbacusXmlParserImpl stax = new AbacusXmlParserImpl(XmlParserType.StAX);
+        final XmlSerConfig serCfg = XmlSerConfig.create().setWriteTypeInfo(true);
+
+        final Map<String, Object> input = new LinkedHashMap<>();
+        input.put("a", java.util.Optional.of(com.landawn.abacus.util.u.Nullable.of("hi")));
+        input.put("b", java.util.Optional.of(java.util.Optional.empty()));
+
+        final String xml = stax.serialize(input, serCfg);
+        for (final XmlParserType parserType : new XmlParserType[] { XmlParserType.StAX, XmlParserType.DOM, XmlParserType.SAX }) {
+            final AbacusXmlParserImpl p = new AbacusXmlParserImpl(parserType);
+            @SuppressWarnings("unchecked")
+            final Map<String, Object> restored = p.deserialize(xml, Map.class);
+            assertEquals("hi", restored.get("a"), parserType.name());
+            assertNull(restored.get("b"), parserType.name());
+        }
+    }
+
+    public static class AbstractComponentHolder {
+        private Number[] nums;
+        private List<Number> numList;
+
+        public Number[] getNums() {
+            return nums;
+        }
+
+        public void setNums(final Number[] nums) {
+            this.nums = nums;
+        }
+
+        public List<Number> getNumList() {
+            return numList;
+        }
+
+        public void setNumList(final List<Number> numList) {
+            this.numList = numList;
+        }
+    }
+
+    // Review 2026-11-28: under an untyped root (type information ignored) a type attribute on the container element INSIDE an
+    // abstract-component property (Number[], List<Number>) is honoured by StAX as by DOM and SAX (StAX used to ignore it and
+    // fail with UnsupportedOperationException: no way to create a Number from text).
+    @Test
+    public void testAbstractComponentTypeAttributeOnNestedContainerElementOnAllBackends() {
+        final String holderXml = "<abstractComponentHolder><nums><array type=\"Long[]\"><e>1</e><e>2</e></array></nums>"
+                + "<numList><list type=\"ArrayList&lt;Long&gt;\"><e>3</e></list></numList></abstractComponentHolder>";
+
+        for (final XmlParserType parserType : new XmlParserType[] { XmlParserType.StAX, XmlParserType.DOM, XmlParserType.SAX }) {
+            final AbstractComponentHolder holder = new AbacusXmlParserImpl(parserType).deserialize(holderXml, AbstractComponentHolder.class);
+            assertArrayEquals(new Number[] { 1L, 2L }, holder.getNums(), parserType.name());
+            assertEquals(Number[].class, holder.getNums().getClass(), parserType.name());
+            assertEquals(List.<Number> of(3L), holder.getNumList(), parserType.name());
+        }
+    }
+
+    public static class TypeAndJsonXmlTypeDisagreeContainerBox {
+        @com.landawn.abacus.annotation.Type("String")
+        @com.landawn.abacus.annotation.JsonXmlField(type = "List<Long>")
+        private Object items;
+        @com.landawn.abacus.annotation.Type("String")
+        @com.landawn.abacus.annotation.JsonXmlField(type = "Map<String, Long>")
+        private Object scores;
+        @com.landawn.abacus.annotation.Type("String")
+        @com.landawn.abacus.annotation.JsonXmlField(type = "List<Number>")
+        private Object nums;
+
+        public Object getItems() {
+            return items;
+        }
+
+        public void setItems(final Object items) {
+            this.items = items;
+        }
+
+        public Object getScores() {
+            return scores;
+        }
+
+        public void setScores(final Object scores) {
+            this.scores = scores;
+        }
+
+        public Object getNums() {
+            return nums;
+        }
+
+        public void setNums(final Object nums) {
+            this.nums = nums;
+        }
+    }
+
+    // Review 2026-11-28: when @Type and @JsonXmlField(type) disagree, a property element is read with the @JsonXmlField
+    // (JSON/XML) type on every backend. SAX used the @Type class (String) and read a typed root's <items><list> elements as
+    // Strings and the <scores> map values as Strings, where DOM and StAX read Longs.
+    @Test
+    public void testTypeAndJsonXmlTypeDisagreeContainerPropertyReadsWithJsonXmlTypeOnAllBackends() {
+        final String root = com.landawn.abacus.util.ClassUtil.getCanonicalClassName(TypeAndJsonXmlTypeDisagreeContainerBox.class);
+        final java.util.Set<Class<?>> approved = java.util.Set.of(TypeAndJsonXmlTypeDisagreeContainerBox.class);
+
+        for (final String rootAttr : new String[] { " type=\"" + root + "\"", "" }) {
+            final String xml = "<box" + rootAttr + "><items><list><e>1</e><e>2</e></list></items>"
+                    + "<scores><map><entry><key>a</key><value>3</value></entry></map></scores>"
+                    + "<nums type=\"LinkedList&lt;Long&gt;\"><list><e>4</e></list></nums></box>";
+
+            for (final XmlParserType parserType : new XmlParserType[] { XmlParserType.StAX, XmlParserType.DOM, XmlParserType.SAX }) {
+                final String msg = parserType + (rootAttr.isEmpty() ? " untyped root" : " typed root");
+                final TypeAndJsonXmlTypeDisagreeContainerBox box = new AbacusXmlParserImpl(parserType, null, null, approved).deserialize(xml,
+                        TypeAndJsonXmlTypeDisagreeContainerBox.class);
+
+                assertEquals(List.of(1L, 2L), box.getItems(), msg);
+                assertEquals(Map.of("a", 3L), box.getScores(), msg);
+                // Under an untyped root the abstract-component attribute only refines the element type: the slot's own
+                // collection class is kept (ArrayList); a typed root adopts the attribute's LinkedList.
+                assertEquals(rootAttr.isEmpty() ? java.util.ArrayList.class : java.util.LinkedList.class, box.getNums().getClass(), msg);
+                assertEquals(List.of(4L), box.getNums(), msg);
+            }
+        }
+    }
+
+    @Test
+    public void testConfiguredUntypedCompactArrayAbstractComponentAndIoContracts() {
+        final String holderXml = "<abstractComponentHolder><nums type=\"Long[]\"><array><e>1</e><e>2</e></array></nums>"
+                + "<numList type=\"ArrayList&lt;Long&gt;\"><list><e>3</e></list></numList></abstractComponentHolder>";
+        final Map<String, Type<?>> nodeTypes = Map.of("person", Type.of(Person.class));
+
+        for (final XmlParserType parserType : new XmlParserType[] { XmlParserType.StAX, XmlParserType.DOM, XmlParserType.SAX }) {
+            final AbacusXmlParserImpl p = new AbacusXmlParserImpl(parserType);
+
+            // 1. Abstract scalar component refinement under ignoreTypeInfo=true
+            final AbstractComponentHolder holder = p.deserialize(holderXml, AbstractComponentHolder.class);
+            assertArrayEquals(new Number[] { 1L, 2L }, holder.getNums(), parserType.name());
+            assertEquals(List.<Number> of(3L), holder.getNumList(), parserType.name());
+
+            // 2. Null Reader/InputStream with nodeTypes throws IllegalArgumentException across all backends
+            assertThrows(IllegalArgumentException.class, () -> p.deserialize((Reader) null, null, nodeTypes), parserType.name());
+            assertThrows(IllegalArgumentException.class, () -> p.deserialize((InputStream) null, null, nodeTypes), parserType.name());
+
+            // 3. Mid-stream IOException surfaces as UncheckedIOException across all backends (including StAX)
+            final Reader failingReader = new Reader() {
+                private boolean headerSent;
+                private final char[] prefix = ("<person><name>" + "a".repeat(9000)).toCharArray();
+                private int pos;
+
+                @Override
+                public int read(final char[] cbuf, final int off, final int len) throws IOException {
+                    if (!headerSent) {
+                        final int n = Math.min(len, prefix.length - pos);
+                        System.arraycopy(prefix, pos, cbuf, off, n);
+                        pos += n;
+                        if (pos == prefix.length) {
+                            headerSent = true;
+                        }
+                        return n;
+                    }
+                    throw new IOException("mid-stream failure");
+                }
+
+                @Override
+                public void close() {
+                }
+            };
+            assertThrows(com.landawn.abacus.exception.UncheckedIOException.class, () -> p.deserialize(failingReader, Person.class), parserType.name());
+        }
+
+        // 4. Primary ParsingException is not masked by recycle flush failure on failing Writer
+        final AbacusXmlParserImpl stax = new AbacusXmlParserImpl(XmlParserType.StAX);
+        final java.io.Writer failingWriter = new java.io.Writer() {
+            @Override
+            public void write(final char[] cbuf, final int off, final int len) throws IOException {
+                throw new IOException("writer closed");
+            }
+
+            @Override
+            public void flush() throws IOException {
+                throw new IOException("writer closed");
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        final ParsingException primary = assertThrows(ParsingException.class, () -> stax.serialize(Map.of("ok", "1", "bad", "\u0000"), null, failingWriter));
+        assertEquals(1, primary.getSuppressed().length);
+        org.junit.jupiter.api.Assertions.assertInstanceOf(com.landawn.abacus.exception.UncheckedIOException.class, primary.getSuppressed()[0]);
+    }
+
+    @Test
+    public void testMalformedUtf8AndMidStreamIoFailureParityAcrossReaders() {
+        // Malformed bytes anywhere (declaration, prolog, root start tag, content) are a ParsingException, and an I/O failure
+        // in the middle of the input an UncheckedIOException, on StAX, DOM and SAX alike.
+        final byte[][] docs = malformedUtf8Placements("X<person/>", "<?xml version=\"1.0X\" encoding=\"UTF-8\"?><person/>",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!-- X --><person/>", "<person name=\"X\"/>", "<perXson/>", "<person><name>X</name></person>");
+
+        for (final XmlParserType type : ALL_TYPES) {
+            final XmlParser p = parserOf(type);
+
+            for (final byte[] doc : docs) {
+                assertThrows(ParsingException.class, () -> p.deserialize(new ByteArrayInputStream(doc), Person.class),
+                        type + ": " + new String(doc, StandardCharsets.ISO_8859_1));
+            }
+
+            final java.io.InputStream failing = new java.io.InputStream() {
+                private final byte[] prefix = ("<person><name>" + "a".repeat(9000)).getBytes(StandardCharsets.UTF_8);
+                private int pos;
+
+                @Override
+                public int read() throws IOException {
+                    if (pos < prefix.length) {
+                        return prefix[pos++] & 0xFF;
+                    }
+
+                    throw new IOException("mid-stream failure");
+                }
+            };
+
+            assertThrows(com.landawn.abacus.exception.UncheckedIOException.class, () -> p.deserialize(failing, Person.class), type.name());
+        }
+    }
+
+    /** Each template with its 'X' replaced by the malformed UTF-8 pair C3 28. */
+    private static byte[][] malformedUtf8Placements(final String... templates) {
+        final byte[][] result = new byte[templates.length][];
+
+        for (int t = 0; t < templates.length; t++) {
+            final byte[] tmpl = templates[t].getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            final java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+
+            for (final byte b : tmpl) {
+                if (b == 'X') {
+                    out.write(0xC3);
+                    out.write(0x28);
+                } else {
+                    out.write(b);
+                }
+            }
+
+            result[t] = out.toByteArray();
+        }
+
+        return result;
+    }
+
+    public static class SaxGenericBox<T> {
+        private T value;
+
+        public T getValue() {
+            return value;
+        }
+
+        public void setValue(final T value) {
+            this.value = value;
+        }
+    }
+
+    public static class OpenMapHolder {
+        private Map<Object, Object> values;
+
+        public Map<Object, Object> getValues() {
+            return values;
+        }
+
+        public void setValues(final Map<Object, Object> values) {
+            this.values = values;
+        }
+    }
+
+    @Test
+    public void testSaxGenericBeanTypeAttributesAndNodeTypesError() {
+        final String boxTypeAttr = SaxGenericBox.class.getName() + "&lt;Integer&gt;";
+        final String rootBoxXml = "<saxGenericBox type=\"" + boxTypeAttr + "\"><value>42</value></saxGenericBox>";
+        final String listBoxXml = "<list><e><saxGenericBox type=\"" + boxTypeAttr + "\"><value>42</value></saxGenericBox></e></list>";
+        final String wrappedBoxXml = "<openMapHolder type=\"" + OpenMapHolder.class.getName() + "\"><values><map><entry><key>k</key><value type=\""
+                + boxTypeAttr + "\"><saxGenericBox><value>42</value></saxGenericBox></value></entry></map></values></openMapHolder>";
+
+        for (final XmlParserType type : ALL_TYPES) {
+            final XmlParser p = parserOf(type);
+
+            // S10-01: Parameterized bean type attribute preserved at root, in Object list item, and on map value wrapper.
+            final SaxGenericBox<?> rootBox = (SaxGenericBox<?>) p.deserialize(rootBoxXml, Object.class);
+            assertEquals(Integer.valueOf(42), rootBox.getValue(), type.name());
+
+            final List<?> listBox = p.deserialize(listBoxXml, List.class);
+            assertEquals(Integer.valueOf(42), ((SaxGenericBox<?>) listBox.get(0)).getValue(), type.name());
+
+            final OpenMapHolder boxHolder = p.deserialize(wrappedBoxXml, OpenMapHolder.class);
+            assertEquals(Integer.valueOf(42), ((SaxGenericBox<?>) boxHolder.getValues().get("k")).getValue(), type.name());
+
+            // S10-05: Missing nodeTypes entry names the looked-up key across all three backends.
+            final ParsingException missingNodeEx = assertThrows(ParsingException.class,
+                    () -> p.deserialize(new java.io.StringReader("<bean name=\"order\"><id>1</id></bean>"), null, Map.of("other", Type.of(Person.class))),
+                    type.name());
+            assertTrue(missingNodeEx.getMessage().contains("order") && missingNodeEx.getMessage().contains("<bean>"), type + ": " + missingNodeEx.getMessage());
+        }
+
+        // S09-01: Circular Optional<Bean> on AbacusXmlParser emits isNull="true" instead of duplicating ancestor.
+        final XmlParserImplTest.CircularOptionalNode cNode = new XmlParserImplTest.CircularOptionalNode();
+        cNode.label = "abacusRoot";
+        cNode.self = java.util.Optional.of(cNode);
+        for (final XmlParserType type : ALL_TYPES) {
+            final XmlParser p = parserOf(type);
+            final String cXml = p.serialize(cNode, XmlSerConfig.create().setCircularReferenceSupported(true));
+            final XmlParserImplTest.CircularOptionalNode cRestored = p.deserialize(cXml, XmlParserImplTest.CircularOptionalNode.class);
+            assertEquals("abacusRoot", cRestored.label, type.name());
+            assertTrue(cRestored.self.isEmpty(), type + ": " + cXml);
         }
     }
 }

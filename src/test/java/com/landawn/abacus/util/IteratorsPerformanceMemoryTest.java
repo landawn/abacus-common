@@ -171,7 +171,8 @@ public class IteratorsPerformanceMemoryTest extends TestBase {
             final String outCollection = drive(Iterators.concat(Arrays.asList(recScenario(logCollection))));
 
             assertEquals(outCollection + " | " + logCollection, outVarargs + " | " + logVarargs);
-            assertEquals("ex=hasNext1;v=1;v=2;ex=next3;v=3;v=null;v=4;END;NSEE", outVarargs);
+            // Source 1 throws on its 3rd hasNext() call; with one poll per call (I5a, review 2026-11-26) that call now comes after v=1.
+            assertEquals("v=1;ex=hasNext1;v=2;ex=next3;v=3;v=null;v=4;END;NSEE", outVarargs);
         }
 
         // G019-01: concat(Iterable...) must call iterator()/hasNext()/next() exactly as concatIterables(Collection) does.
@@ -271,7 +272,8 @@ public class IteratorsPerformanceMemoryTest extends TestBase {
             }
 
             assertEquals(IntList.of(10, 11), got);
-            assertEquals("hhhnhhhnhh", log.toString());
+            // One hasNext() per concat.hasNext() and one per nextInt() (I5a, review 2026-11-26; was "hhhnhhhnhh").
+            assertEquals("hhnhhnh", log.toString());
             assertSame(s1, sources[2]);
         }
 
@@ -589,8 +591,8 @@ public class IteratorsPerformanceMemoryTest extends TestBase {
             assertEquals(Arrays.asList(4, 5), Iterators.concat(new Integer[] { 1, 2 }, new Integer[] { 3, 4, 5 }).skip(3).toList());
         }
 
-        // G023-01: the iterator-backed overloads still poll their last source on every hasNext() after exhaustion,
-        // exactly as before (which is why they keep referencing it).
+        // G023-01: the iterator-backed overloads still poll their last source on every hasNext() after exhaustion
+        // (which is why they keep referencing it) - once per call since I5a (review 2026-11-26), not twice.
         @Test
         public void testConcatIterators_lastSourceStillPolledAfterExhaustion() {
             final AtomicInteger hasNextCalls = new AtomicInteger();
@@ -617,7 +619,7 @@ public class IteratorsPerformanceMemoryTest extends TestBase {
             final int before = hasNextCalls.get();
             assertFalse(it.hasNext());
             assertFalse(it.hasNext());
-            assertEquals(before + 4, hasNextCalls.get());
+            assertEquals(before + 2, hasNextCalls.get());
         }
     }
     // ---- perf review 2026-10-19 G023 end ----

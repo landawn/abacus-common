@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -841,6 +842,30 @@ public class FloatListTest extends FloatListTestSupport {
         DoubleList doubleList = list.toDoubleList();
         assertEquals(3, doubleList.size());
         assertEquals(1.5, doubleList.get(0), 0.0001);
+    }
+
+    @Test
+    public void testDoubleList_EmptyReturnsFreshListOnSharedEmptyArray() {
+        // The empty early return hands out a new DoubleList backed by the shared empty array, like the sibling
+        // conversions; r141 allocated a zero-length array for it.
+        final DoubleList fromEmpty = new FloatList().toDoubleList();
+        assertEquals(0, fromEmpty.size());
+        assertSame(N.EMPTY_DOUBLE_ARRAY, fromEmpty.internalArray());
+
+        final FloatList withSpareCapacity = new FloatList(16);
+        final DoubleList fromSpare = withSpareCapacity.toDoubleList();
+        assertEquals(0, fromSpare.size());
+        assertSame(N.EMPTY_DOUBLE_ARRAY, fromSpare.internalArray());
+
+        // each call returns its own list, and growing one leaves the shared array and the other list alone
+        assertNotSame(fromEmpty, fromSpare);
+        fromEmpty.add(7.5);
+        fromEmpty.add(8.5);
+        assertEquals(DoubleList.of(7.5, 8.5), fromEmpty);
+        assertEquals(0, fromSpare.size());
+        assertEquals(0, N.EMPTY_DOUBLE_ARRAY.length);
+        assertEquals(0, withSpareCapacity.size());
+        assertEquals(0, new FloatList().toDoubleList().size());
     }
 
     @Test
@@ -2707,5 +2732,257 @@ public class FloatListTest extends FloatListTestSupport {
         try (ObjectInputStream is = new ObjectInputStream(new ByteArrayInputStream(bos.toByteArray()))) {
             assertEquals(list, is.readObject());
         }
+    }
+
+    @Test
+    public void testReplaceAllSignedZeroAndNaNBitPatterns() {
+        final FloatList negZeros = FloatList.of(-0.0f, 0.0f, -0.0f);
+        assertEquals(2, negZeros.replaceAll(-0.0f, 0.0f));
+        for (int i = 0; i < negZeros.size(); i++) {
+            assertEquals(Float.floatToRawIntBits(0.0f), Float.floatToRawIntBits(negZeros.get(i)));
+        }
+
+        final FloatList sameZero = FloatList.of(-0.0f, 0.0f, 1.0f);
+        assertEquals(1, sameZero.replaceAll(0.0f, 0.0f));
+        assertEquals(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(sameZero.get(0)));
+        assertEquals(Float.floatToRawIntBits(0.0f), Float.floatToRawIntBits(sameZero.get(1)));
+
+        final int customNaNBits = 0x7fc00001;
+        final float customNaN = Float.intBitsToFloat(customNaNBits);
+        final FloatList nanList = FloatList.of(1.0f, customNaN);
+        assertEquals(1, nanList.replaceAll(Float.NaN, Float.NaN));
+        assertEquals(Float.floatToRawIntBits(Float.NaN), Float.floatToRawIntBits(nanList.get(1)));
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testRandomZeroAndTrimAndDeserializeReuseEmptyArray() throws Exception {
+        final FloatList randomEmpty = FloatList.random(0);
+        assertTrue(randomEmpty.isEmpty());
+        assertSame(N.EMPTY_FLOAT_ARRAY, randomEmpty.internalArray());
+        assertThrows(NegativeArraySizeException.class, () -> FloatList.random(-1));
+
+        final FloatList trimmedEmpty = new FloatList(8).trimToSize();
+        assertTrue(trimmedEmpty.isEmpty());
+        assertSame(N.EMPTY_FLOAT_ARRAY, trimmedEmpty.internalArray());
+
+        final ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        try (ObjectOutputStream os = new ObjectOutputStream(bos)) {
+            os.writeObject(new FloatList(8));
+        }
+        try (ObjectInputStream is = new ObjectInputStream(new ByteArrayInputStream(bos.toByteArray()))) {
+            final FloatList restored = (FloatList) is.readObject();
+            assertTrue(restored.isEmpty());
+            assertSame(N.EMPTY_FLOAT_ARRAY, restored.internalArray());
+        }
+    }
+
+    @Test
+    public void testSwapSameAndDistinctIndices() {
+        final FloatList list = FloatList.of(1.0f, -0.0f, 3.0f);
+        list.swap(1, 1);
+        assertEquals(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(list.get(1)));
+
+        list.swap(0, 2);
+        assertArrayEquals(new float[] { 3.0f, -0.0f, 1.0f }, list.toArray());
+
+        assertThrows(IndexOutOfBoundsException.class, () -> list.swap(-1, 0));
+        assertThrows(IndexOutOfBoundsException.class, () -> list.swap(0, 3));
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testRemoveLastClearsVacatedSlot() {
+        final FloatList list = FloatList.of(1.5f, 2.5f, 3.5f);
+        assertEquals(3.5f, list.removeLast());
+        assertEquals(2, list.size());
+        assertEquals(0, Float.floatToRawIntBits(list.internalArray()[2]));
+
+        assertEquals(2.5f, list.removeLast());
+        assertEquals(1.5f, list.removeLast());
+        assertTrue(list.isEmpty());
+        assertThrows(NoSuchElementException.class, list::removeLast);
+    }
+
+    @Test
+    public void testDisjointSymmetryAcrossSizeThresholds() {
+        final FloatList small = FloatList.of(-0.0f, 19.0f);
+        final FloatList largeLinear = new FloatList(20);
+        for (int i = 0; i < 20; i++) {
+            largeLinear.add(i);
+        }
+        assertFalse(small.disjoint(largeLinear));
+        assertFalse(largeLinear.disjoint(small));
+
+        final FloatList smallDisjoint = FloatList.of(-0.0f, 99.0f);
+        assertTrue(smallDisjoint.disjoint(largeLinear));
+        assertTrue(largeLinear.disjoint(smallDisjoint));
+
+        final FloatList medium = FloatList.of(100f, 101f, 102f, 103f, Float.NaN);
+        final FloatList largeWithNaN = new FloatList(20);
+        for (int i = 0; i < 19; i++) {
+            largeWithNaN.add(i);
+        }
+        largeWithNaN.add(Float.NaN);
+        assertFalse(medium.disjoint(largeWithNaN));
+        assertFalse(largeWithNaN.disjoint(medium));
+        assertTrue(medium.disjoint((FloatList) null));
+    }
+
+    @Test
+    public void testRemoveAllOccurrences_EarlyExitEdgeCases() {
+        final FloatList absent = FloatList.of(1.5f, 1.5f, 1.5f);
+        assertFalse(absent.removeAllOccurrences(2.5f));
+        assertArrayEquals(new float[] { 1.5f, 1.5f, 1.5f }, absent.toArray());
+
+        final FloatList prefixKept = FloatList.of(1.5f, 1.5f, 2.5f, 3.5f, 2.5f);
+        assertTrue(prefixKept.removeAllOccurrences(2.5f));
+        assertArrayEquals(new float[] { 1.5f, 1.5f, 3.5f }, prefixKept.toArray());
+
+        final FloatList allRemoved = FloatList.of(2.5f, 2.5f);
+        assertTrue(allRemoved.removeAllOccurrences(2.5f));
+        assertTrue(allRemoved.isEmpty());
+
+        assertFalse(new FloatList().removeAllOccurrences(2.5f));
+    }
+
+    @Test
+    public void testRemoveAllOccurrences_NaNAndSignedZeroUseExistingEquality() {
+        final FloatList nan = FloatList.of(1.5f, Float.NaN, 2.5f, Float.NaN);
+        assertTrue(nan.removeAllOccurrences(Float.NaN));
+        assertArrayEquals(new float[] { 1.5f, 2.5f }, nan.toArray());
+
+        final FloatList zeros = FloatList.of(-0.0f, 0.0f, -0.0f);
+        assertFalse(zeros.removeAllOccurrences(1.5f));
+        assertTrue(zeros.removeAllOccurrences(0.0f));
+        assertEquals(2, zeros.size());
+        assertEquals(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(zeros.get(0)));
+        assertEquals(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(zeros.get(1)));
+    }
+
+    @Test
+    public void testRemoveAllAndRetainAll_EmptyReceiverOrArgumentEarlyExit() {
+        // Empty receiver with a non-empty argument: batchRemove returns 0 before looking at the argument.
+        final FloatList empty = new FloatList();
+        assertFalse(empty.removeAll(FloatList.of(1f, 2f)));
+        assertFalse(empty.retainAll(FloatList.of(1f, 2f)));
+        assertFalse(empty.removeAll(new float[] { 1f, 2f }));
+        assertFalse(empty.retainAll(new float[] { 1f, 2f }));
+        assertFalse(empty.removeAll(empty));
+        assertFalse(empty.retainAll(empty));
+        assertFalse(empty.removeAll((FloatList) null));
+        assertFalse(empty.retainAll((FloatList) null));
+        assertFalse(empty.removeAll((float[]) null));
+        assertFalse(empty.retainAll((float[]) null));
+        assertTrue(empty.isEmpty());
+        empty.add(1f);
+        assertArrayEquals(new float[] { 1f }, empty.toArray());
+
+        // Empty or null argument: removeAll leaves the list unchanged; retainAll removes every element.
+        final FloatList list = FloatList.of(1f, 2f, 2f);
+        assertFalse(list.removeAll(new FloatList()));
+        assertFalse(list.removeAll((FloatList) null));
+        assertFalse(list.removeAll(new float[0]));
+        assertFalse(list.removeAll((float[]) null));
+        assertArrayEquals(new float[] { 1f, 2f, 2f }, list.toArray());
+
+        assertTrue(list.retainAll(new FloatList()));
+        assertTrue(list.isEmpty());
+        assertFalse(list.retainAll(new FloatList()));
+
+        assertTrue(FloatList.of(1f, 2f).retainAll((FloatList) null));
+        assertTrue(FloatList.of(1f, 2f).retainAll(new float[0]));
+        assertTrue(FloatList.of(1f, 2f).retainAll((float[]) null));
+
+        final FloatList cleared = FloatList.of(1f, 2f);
+        assertTrue(cleared.retainAll(new float[0]));
+        assertEquals(0, cleared.size());
+        cleared.add(2f);
+        assertArrayEquals(new float[] { 2f }, cleared.toArray());
+    }
+
+    @Test
+    public void testSmallReceiverAgainstLargerArgumentSetOps() {
+        final float nanAlt = Float.intBitsToFloat(0x7fc00123);
+        final FloatList large = FloatList.of(10f, 20f, 30f, 40f, 50f, 60f, 70f, 80f, +0.0f, Float.NaN, 20f, 40f);
+
+        final FloatList disjointRem = FloatList.of(1f, 2f, 3f, -0.0f);
+        assertFalse(disjointRem.removeAll(large));
+        assertEquals(4, disjointRem.size());
+
+        final FloatList allRem = FloatList.of(20f, +0.0f, nanAlt, 20f);
+        assertTrue(allRem.removeAll(large));
+        assertTrue(allRem.isEmpty());
+
+        final FloatList partRet = FloatList.of(-0.0f, +0.0f, nanAlt, 20f, 99f);
+        assertTrue(partRet.retainAll(large));
+        assertEquals(3, partRet.size());
+        assertEquals(Float.floatToRawIntBits(+0.0f), Float.floatToRawIntBits(partRet.get(0)));
+        assertTrue(Float.isNaN(partRet.get(1)));
+        assertEquals(20f, partRet.get(2));
+
+        assertArrayEquals(new float[0], FloatList.of(1f, 2f, 3f, -0.0f).intersection(large).toArray());
+        assertEquals(4, FloatList.of(20f, 20f, +0.0f, nanAlt).intersection(large).size());
+        assertArrayEquals(new float[] { 20f, 20f, 10f }, FloatList.of(20f, 20f, 20f, -0.0f, 10f).intersection(large).toArray());
+
+        assertEquals(4, FloatList.of(1f, 2f, 3f, -0.0f).difference(large).size());
+        assertEquals(0, FloatList.of(20f, 20f, +0.0f, nanAlt).difference(large).size());
+        final FloatList diff = FloatList.of(20f, 20f, 20f, -0.0f, nanAlt).difference(large);
+        assertEquals(2, diff.size());
+        assertEquals(20f, diff.get(0));
+        assertEquals(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(diff.get(1)));
+    }
+
+    @Test
+    public void testPrimitiveCountMapSymmetricDifferenceAndSinglePassSplit() {
+        final float nanAlt = Float.intBitsToFloat(0x7fc00123);
+
+        // size < b.size: preserves -0.0f vs +0.0f, canonicalizes NaN payloads, and emits surviving b items in earliest-position order
+        final FloatList symSmall = FloatList.of(+0.0f, Float.NaN, 9f).symmetricDifference(FloatList.of(-0.0f, +0.0f, 2f, nanAlt, +0.0f));
+        assertEquals(4, symSmall.size());
+        assertEquals(9f, symSmall.get(0));
+        assertEquals(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(symSmall.get(1)));
+        assertEquals(Float.floatToRawIntBits(+0.0f), Float.floatToRawIntBits(symSmall.get(2)));
+        assertEquals(2f, symSmall.get(3));
+
+        assertArrayEquals(new float[] { 2f, 1f, 5f }, FloatList.of(2f).symmetricDifference(FloatList.of(2f, 1f, 2f, 5f)).toArray());
+        assertArrayEquals(new float[] { 1f, 2f, 3f, 4f, 5f }, FloatList.of(1f, 2f).symmetricDifference(FloatList.of(3f, 4f, 5f)).toArray());
+
+        // size >= b.size with -0.0f/+0.0f and NaN
+        final FloatList symLarge = FloatList.of(-0.0f, +0.0f, Float.NaN, Float.NaN, 5f).symmetricDifference(FloatList.of(+0.0f, nanAlt, 8f));
+        assertEquals(4, symLarge.size());
+        assertEquals(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(symLarge.get(0)));
+        assertTrue(Float.isNaN(symLarge.get(1)));
+        assertEquals(5f, symLarge.get(2));
+        assertEquals(8f, symLarge.get(3));
+
+        final FloatList toSplit = FloatList.of(1f, 2f, 3f, 4f, 5f, 6f, 7f);
+        assertThrows(IllegalArgumentException.class, () -> toSplit.split(0, 5, 0));
+        assertTrue(toSplit.split(2, 2, 2).isEmpty());
+        final List<FloatList> chunks = toSplit.split(1, 6, 2);
+        assertEquals(3, chunks.size());
+        assertArrayEquals(new float[] { 2f, 3f }, chunks.get(0).toArray());
+        assertArrayEquals(new float[] { 4f, 5f }, chunks.get(1).toArray());
+        assertArrayEquals(new float[] { 6f }, chunks.get(2).toArray());
+    }
+
+    @Test
+    public void testAddAllAtIndexGrowsInOnePassAndHandlesSelf() {
+        // Growth path (array full) and in-place path (spare capacity) give the same result, including inserting the list itself.
+        final FloatList full = FloatList.of(1f, 2f, 3f);
+        full.addAll(1, full);
+        assertEquals(FloatList.of(1f, 1f, 2f, 3f, 2f, 3f), full);
+
+        final FloatList roomy = new FloatList(32);
+        roomy.addAll(FloatList.of(1f, 2f, 3f));
+        roomy.addAll(1, roomy);
+        assertEquals(FloatList.of(1f, 1f, 2f, 3f, 2f, 3f), roomy);
+
+        final FloatList arr = FloatList.of(1f, 2f);
+        arr.addAll(0, new float[] { 3f, 3f, 3f });
+        assertEquals(FloatList.of(3f, 3f, 3f, 1f, 2f), arr);
+        arr.addAll(arr.size(), new float[] { 1f });
+        assertEquals(FloatList.of(3f, 3f, 3f, 1f, 2f, 1f), arr);
+        assertThrows(IndexOutOfBoundsException.class, () -> arr.addAll(arr.size() + 1, new float[] { 1f }));
     }
 }

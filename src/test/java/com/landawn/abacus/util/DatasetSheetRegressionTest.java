@@ -428,24 +428,6 @@ public class DatasetSheetRegressionTest extends TestBase {
 
             assertEquals(CommonUtil.asList(1, 2, 3), stream.toList());
         }
-
-        @Test
-        public void aRealRemovalStillInvalidatesStreams() {
-            final Dataset ds = dataset3Rows();
-            final com.landawn.abacus.util.stream.Stream<Object> byIndex = ds.stream("a");
-            ds.removeRowsAt(0);
-            assertThrows(ConcurrentModificationException.class, byIndex::toList);
-
-            final Dataset ds2 = dataset3Rows();
-            final com.landawn.abacus.util.stream.Stream<Object> byRange = ds2.stream("a");
-            ds2.removeRows(0, 1);
-            assertThrows(ConcurrentModificationException.class, byRange::toList);
-
-            final Dataset ds3 = Dataset.rows(CommonUtil.asList("a"), new Object[][] { { 3 }, { 1 }, { 2 } });
-            final com.landawn.abacus.util.stream.Stream<Object> bySort = ds3.stream("a");
-            ds3.sortBy("a");
-            assertThrows(ConcurrentModificationException.class, bySort::toList);
-        }
     }
 
     // ------------------------------------------------------------------------------------------------

@@ -240,7 +240,9 @@ class CollectionsPerformance20261004Test extends TestBase {
         Countable source = new Countable();
         AtomicInteger closes = new AtomicInteger();
         assertEquals(95, Seq.of(source).skip(2).skip(3).onClose(closes::incrementAndGet).count());
-        assertEquals(5, source.nextCalls);
+        // deep review 2026-11-30 (round 10, P7): a terminal skip(n).count() folds the skipped prefix into the source's
+        // own count(), as Stream.skip(n).count() does. Was 5 (the prefix read through next()).
+        assertEquals(0, source.nextCalls);
         assertEquals(1, source.countCalls);
         assertEquals(1, closes.get());
         assertEquals(Integer.MAX_VALUE - 1L, Seq.range(0, Integer.MAX_VALUE).skip(1).count());
@@ -251,7 +253,9 @@ class CollectionsPerformance20261004Test extends TestBase {
         partial.failNext = true;
         assertThrows(Exception.class, () -> seq.iteratorEx().hasNext());
         assertEquals(97, seq.count());
-        assertEquals(3, partial.nextCalls);
+        // deep review 2026-11-30 (round 10, P7): the two elements still to be skipped after the failure are counted
+        // by the source's own count() with the rest (the progress is kept: 97). Was 3 (both read through next()).
+        assertEquals(1, partial.nextCalls);
         Countable failing = new Countable();
         failing.failCount = true;
         AtomicInteger failedClose = new AtomicInteger();

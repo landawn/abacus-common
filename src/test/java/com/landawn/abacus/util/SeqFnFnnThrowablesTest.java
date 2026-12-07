@@ -165,9 +165,12 @@ public class SeqFnFnnThrowablesTest extends TestBase {
     public void test_B1_transform_nullResultIsEmptyAndStillCloses() throws Exception {
         final AtomicInteger closed = new AtomicInteger();
 
-        final List<String> result = Seq.<String, Exception> of("a").onClose(closed::incrementAndGet).<String> transform(s -> null).toList();
+        // deep review 2026-11-30 (round 12, D3): a null result is a NullPointerException, the source still closed (first).
+        // It used to be an empty sequence.
+        final NullPointerException e = assertThrows(NullPointerException.class,
+                () -> Seq.<String, Exception> of("a").onClose(closed::incrementAndGet).<String> transform(s -> null));
 
-        assertEquals(CommonUtil.emptyList(), result);
+        assertEquals("transfer returned null", e.getMessage());
         assertEquals(1, closed.get());
     }
 

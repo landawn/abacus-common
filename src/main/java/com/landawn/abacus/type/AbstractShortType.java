@@ -124,6 +124,27 @@ public abstract class AbstractShortType extends NumberType<Number> {
     }
 
     /**
+     * Converts an object to a {@code Short} value, returning an existing {@link Short} or widened {@link Byte} directly.
+     *
+     * @param obj the object to convert, may be {@code null}
+     * @return the {@code Short} value, or the default value if {@code obj} is {@code null} or converts to an empty string
+     * @throws NumberFormatException if the string representation of {@code obj} cannot be parsed as a valid {@code short}
+     * @throws ArithmeticException if the numeric value represented by {@code obj} is outside the {@code short} range
+     */
+    @Override
+    public Short valueOf(final Object obj) throws NumberFormatException, ArithmeticException {
+        if (obj instanceof Short s) {
+            return s;
+        }
+
+        if (obj instanceof Byte b) {
+            return b.shortValue();
+        }
+
+        return (Short) super.valueOf(obj);
+    }
+
+    /**
      * Parses text that {@link Numbers#parseIntOrElse(String, int)} did not accept as a {@code short}, with the
      * single-suffix recovery and the failures documented on {@link #valueOf(String)}.
      *
@@ -180,7 +201,8 @@ public abstract class AbstractShortType extends NumberType<Number> {
             return (Short) defaultValue();
         }
 
-        // See AbstractIntegerType.valueOf(char[]): the shared fast path cannot parse a hex token.
+        // See AbstractIntegerType.valueOf(char[]): a radix-prefixed (hex) token goes to Numbers.toShort, which also reports
+        // a value outside this type's range.
         if (AbstractIntegerType.hasRadixPrefix(cbuf, offset, length)) {
             return Numbers.toShort(new String(cbuf, offset, length));
         }

@@ -903,4 +903,41 @@ public class ImmutableSortedSetTest extends TestBase {
         // a non-sorted empty source has no comparator to keep, so it does collapse to natural ordering
         assertNull(ImmutableSortedSet.copyOf(new ArrayList<>()).comparator());
     }
+
+    @Test
+    public void testOfAllAritiesAndCopyOfArrayDirectTreeSetPopulation() {
+        assertEquals(Arrays.asList(1), new ArrayList<>(ImmutableSortedSet.of(1)));
+        assertEquals(Arrays.asList(1, 2), new ArrayList<>(ImmutableSortedSet.of(2, 1)));
+        assertEquals(Arrays.asList(1), new ArrayList<>(ImmutableSortedSet.of(1, 1)));
+        assertEquals(Arrays.asList(1, 2, 3), new ArrayList<>(ImmutableSortedSet.of(3, 1, 2)));
+        assertEquals(Arrays.asList(1, 2, 3, 4), new ArrayList<>(ImmutableSortedSet.of(4, 2, 3, 1)));
+        assertEquals(Arrays.asList(1, 2, 3, 4, 5), new ArrayList<>(ImmutableSortedSet.of(5, 3, 1, 4, 2)));
+        assertEquals(Arrays.asList(1, 2, 3, 4, 5, 6), new ArrayList<>(ImmutableSortedSet.of(6, 4, 2, 5, 3, 1)));
+        assertEquals(Arrays.asList(1, 2, 3, 4, 5, 6, 7), new ArrayList<>(ImmutableSortedSet.of(7, 5, 3, 1, 6, 4, 2)));
+        assertEquals(Arrays.asList(1, 2, 3, 4, 5, 6, 7, 8), new ArrayList<>(ImmutableSortedSet.of(8, 6, 4, 2, 7, 5, 3, 1)));
+        assertEquals(Arrays.asList(1, 2, 3, 4, 5, 6, 7, 8, 9), new ArrayList<>(ImmutableSortedSet.of(9, 7, 5, 3, 1, 8, 6, 4, 2)));
+        assertEquals(Arrays.asList(1, 2, 3, 4, 5, 6, 7, 8, 9, 10), new ArrayList<>(ImmutableSortedSet.of(10, 8, 6, 4, 2, 9, 7, 5, 3, 1)));
+        assertEquals(Arrays.asList(1, 2), new ArrayList<>(ImmutableSortedSet.of(2, 1, 2, 1, 2, 1, 2, 1, 2, 1)));
+
+        assertThrows(NullPointerException.class, () -> ImmutableSortedSet.of((Integer) null));
+        assertThrows(NullPointerException.class, () -> ImmutableSortedSet.of(1, null));
+
+        assertSame(ImmutableSortedSet.empty(), ImmutableSortedSet.copyOf((Integer[]) null));
+        assertSame(ImmutableSortedSet.empty(), ImmutableSortedSet.copyOf(new Integer[0]));
+        assertEquals(Arrays.asList(1, 2, 3), new ArrayList<>(ImmutableSortedSet.copyOf(new Integer[] { 3, 1, 2, 1, 3 })));
+        assertThrows(NullPointerException.class, () -> ImmutableSortedSet.copyOf(new Integer[] { 1, null, 2 }));
+    }
+
+    @Test
+    public void testAddFirstAndAddLastAlwaysThrowUnsupportedOperation() {
+        final ImmutableSortedSet<Integer> empty = ImmutableSortedSet.empty();
+        assertThrows(UnsupportedOperationException.class, () -> empty.addFirst(1));
+        assertThrows(UnsupportedOperationException.class, () -> empty.addLast(1));
+
+        final ImmutableSortedSet<Integer> filled = ImmutableSortedSet.of(1, 2, 3);
+        assertThrows(UnsupportedOperationException.class, () -> filled.addFirst(0));
+        assertThrows(UnsupportedOperationException.class, () -> filled.addLast(4));
+        assertThrows(UnsupportedOperationException.class, () -> filled.reversed().addFirst(4));
+        assertThrows(UnsupportedOperationException.class, () -> filled.reversed().addLast(0));
+    }
 }

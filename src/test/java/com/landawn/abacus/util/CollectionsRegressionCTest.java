@@ -336,16 +336,15 @@ public class CollectionsRegressionCTest extends TestBase {
         }
 
         @Test
-        public void b3_isEagerBindingSoTheSizeGoesStale() {
-            // The documented trade-off for the exact size: unlike Collection's late-binding default, this
-            // spliterator captures the total when spliterator() is called.
+        public void b3_firstSizeQueryBindsToTheCurrentTotal() {
             final Multiset<String> ms = Multiset.of("a");
             final Spliterator<String> sp = ms.spliterator();
 
+            assertTrue(sp.hasCharacteristics(Spliterator.SIZED | Spliterator.SUBSIZED));
             ms.add("b");
-
-            assertEquals(1L, sp.estimateSize());
-            assertEquals(2, ms.size());
+            assertEquals(2L, sp.estimateSize());
+            ms.add("c");
+            assertEquals(2L, sp.estimateSize());
         }
 
         @Test
@@ -353,6 +352,7 @@ public class CollectionsRegressionCTest extends TestBase {
             // A change to the set of DISTINCT elements is structural for the backing map -> fail-fast.
             final Multiset<String> ms = Multiset.of("a", "b", "c");
             final Spliterator<String> sp = ms.spliterator();
+            assertEquals(3, sp.estimateSize());
             ms.add("d");
             assertThrows(java.util.ConcurrentModificationException.class, () -> sp.forEachRemaining(x -> {
             }));
@@ -360,6 +360,7 @@ public class CollectionsRegressionCTest extends TestBase {
             // A change to an existing element's COUNT is not structural, so it does not throw.
             final Multiset<String> counts = Multiset.of("a", "b");
             final Spliterator<String> countSp = counts.spliterator();
+            assertEquals(2, countSp.estimateSize());
             counts.add("a");
             countSp.forEachRemaining(x -> {
             });
@@ -369,6 +370,7 @@ public class CollectionsRegressionCTest extends TestBase {
             weak.add("a");
             weak.add("b");
             final Spliterator<String> weakSp = weak.spliterator();
+            assertEquals(2, weakSp.estimateSize());
             weak.add("c");
             weakSp.forEachRemaining(x -> {
             });

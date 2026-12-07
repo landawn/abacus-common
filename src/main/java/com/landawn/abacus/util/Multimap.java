@@ -40,6 +40,7 @@ import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.BiPredicate;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.IntFunction;
 import java.util.function.Predicate;
@@ -91,7 +92,13 @@ import com.landawn.abacus.util.stream.Stream;
  * stay mapped to an empty collection; and a bulk removal may throw {@link UnsupportedOperationException} when it
  * reaches an unmodifiable view of a collection that another key already emptied.</p>
  *
- * <p><b>Key Features:</b>
+ * <p><b>Input mutability:</b> this class is not thread-safe and does not defensively snapshot input
+ * collections, maps, or multimaps passed to its methods (such as {@code putValues}, {@code removeValues},
+ * or {@code replaceValues}). Neither this multimap nor any input collection/iterable/map (including live
+ * views of this multimap, other than direct self-references where supported) should be modified while a
+ * method call on this multimap is in progress; otherwise, unexpected behavior or results may occur.</p>
+ *
+ * <p><b>Key Features:</b></p>
  * <ul>
  *   <li><b>Flexible Value Storage:</b> Supports any Collection type for storing values</li>
  *   <li><b>Type Safety:</b> Strongly typed with separate key and element type parameters</li>
@@ -102,7 +109,7 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li><b>Thread Safety:</b> Not thread-safe; external synchronization is required when an instance is shared and mutated</li>
  * </ul>
  *
- * <p><b>IMPORTANT - Sealed Class:</b>
+ * <p><b>IMPORTANT - Sealed Class:</b></p>
  * <ul>
  *   <li>This is a <b>sealed class</b> that only permits {@link ListMultimap} and {@link SetMultimap}</li>
  *   <li>Use factory methods in {@link N} class to create instances</li>
@@ -110,7 +117,7 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li>Provides controlled inheritance for type safety and API consistency</li>
  * </ul>
  *
- * <p><b>Common Use Cases:</b>
+ * <p><b>Common Use Cases:</b></p>
  * <ul>
  *   <li><b>Grouping Data:</b> Grouping objects by categories, types, or attributes</li>
  *   <li><b>Index Structures:</b> Creating indexes where keys map to multiple related items</li>
@@ -150,14 +157,14 @@ import com.landawn.abacus.util.stream.Stream;
  * boolean hasData = !listMultimap.isEmpty();
  * }</pre>
  *
- * <p><b>Specialized Implementations:</b>
+ * <p><b>Specialized Implementations:</b></p>
  * <ul>
  *   <li><b>{@link ListMultimap}:</b> Values stored in List collections, preserving order and allowing duplicates</li>
  *   <li><b>{@link SetMultimap}:</b> Values stored in Set collections, ensuring uniqueness per key</li>
  * </ul>
  *
  * <p><b>Factory Methods:</b>
- * Use the {@link N} utility class for creating Multimap instances:
+ * Use the {@link N} utility class for creating Multimap instances:</p>
  * <ul>
  *   <li>{@code N.newListMultimap()} - Creates ListMultimap with HashMap+ArrayList</li>
  *   <li>{@code N.newSetMultimap()} - Creates SetMultimap with HashMap+HashSet</li>
@@ -166,7 +173,7 @@ import com.landawn.abacus.util.stream.Stream;
  * </ul>
  *
  * <p><b>Collection Types:</b>
- * The value collection type V determines behavior:
+ * The value collection type V determines behavior:</p>
  * <ul>
  *   <li><b>List:</b> Preserves insertion order, allows duplicates</li>
  *   <li><b>Set:</b> No duplicates, no guaranteed order (unless specialized Set)</li>
@@ -174,7 +181,7 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li><b>SortedSet:</b> Maintains sorted order of values</li>
  * </ul>
  *
- * <p><b>Performance Characteristics:</b>
+ * <p><b>Performance Characteristics:</b></p>
  * <ul>
  *   <li>Backed by Map for key storage - performance depends on Map implementation</li>
  *   <li>Value collection performance depends on Collection implementation</li>
@@ -187,9 +194,9 @@ import com.landawn.abacus.util.stream.Stream;
  * This class is not thread-safe, regardless of the backing implementations. A concurrent map and
  * thread-safe value collections do not make compound operations atomic: for example, two writers
  * can both observe an absent key, create separate value collections, and overwrite one another.
- * If any thread mutates an instance, synchronize all accesses externally.
+ * If any thread mutates an instance, synchronize all accesses externally.</p>
  *
- * <p><b>Comparison with Alternatives:</b>
+ * <p><b>Comparison with Alternatives:</b></p>
  * <ul>
  *   <li><b>vs Map&lt;K,Collection&lt;E&gt;&gt;:</b> Automatic collection creation, specialized operations</li>
  *   <li><b>vs Google Guava Multimap:</b> Similar API with additional utility methods. Two traps when migrating:
@@ -201,7 +208,7 @@ import com.landawn.abacus.util.stream.Stream;
  *
  * <p><b>{@code Map} vs. {@code BiMap} vs. {@code Multimap} vs. {@code Multiset}:</b> these model different
  * key/value relationships — pick by how many (and what kind of) values a key holds:</p>
- * <table border="1">
+ * <table>
  *   <caption>Choosing between Map, BiMap, Multimap, and Multiset</caption>
  *   <tr>
  *     <th>Type</th>
@@ -238,7 +245,7 @@ import com.landawn.abacus.util.stream.Stream;
  * <p><b>Attribution:</b>
  * This class may include code adapted from Apache Commons Lang, Google Guava, and other
  * open source projects under the Apache License 2.0. Methods from these libraries may have been
- * modified for consistency, performance optimization, and null-safety enhancement.
+ * modified for consistency, performance optimization, and null-safety enhancement.</p>
  *
  * @param <K> the type of keys maintained by this multimap
  * @param <E> the type of individual elements stored in the value collections
@@ -317,8 +324,8 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
      * and a collection provided by the specified supplier for the value collection.</p>
      *
      * @param mapSupplier the supplier of the map to be used as the backing map; invoked once during
-     *                    construction, and again by {@link #copy()}, so it must return a new empty map
-     *                    on every call
+     *                    construction, and again by {@link #copy()} and {@link #toMultiset()}, so it must
+     *                    return a new empty map on every call
      * @param valueSupplier the supplier that creates a new value collection for each key; it must return a
      *                      new empty, non-{@code null} collection on every call (a {@code null} result is
      *                      reported as {@link NullPointerException} by the operation that needed it)
@@ -350,9 +357,9 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
      * @param valueMap the map to be used directly as the backing map (not copied)
      * @param valueSupplier the supplier that creates a new value collection for each key
      * @implNote Copy-producing operations create a compatible empty map from {@code valueMap} (a sorted map keeps its
-     *           comparator); if its runtime type cannot be instantiated (a wrapper or an anonymous map class, for
-     *           example), they fall back to an IdentityHashMap, WeakHashMap or ConcurrentHashMap for a map of that
-     *           family, and to a LinkedHashMap otherwise.
+     *           comparator, while a {@link BiMap} falls back to a {@code LinkedHashMap}); if its runtime type cannot be
+     *           instantiated (a wrapper or an anonymous map class, for example), they fall back to an IdentityHashMap,
+     *           WeakHashMap or ConcurrentHashMap for a map of that family, and to a LinkedHashMap otherwise.
      */
     @Internal
     @SuppressWarnings("unchecked")
@@ -418,8 +425,7 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
      * // never = null
      * }</pre>
      *
-     * <br />
-     * The returned collection is backed by the Multimap, so changes to the returned collection are reflected in the Multimap.
+     * <p>The returned collection is backed by the Multimap, so changes to the returned collection are reflected in the Multimap.</p>
      *
      * <p><b>Mutating the returned collection bypasses this class's key lifecycle.</b> The mapping is not
      * removed when the collection becomes empty, so the key stays present with an empty collection: after
@@ -580,13 +586,39 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
             return false;
         }
 
-        final boolean added = val.addAll(c);
+        final boolean added = val.addAll(c == val ? new ArrayList<>(c) : c);
 
         if (!added && val.isEmpty()) {
             backingMap.remove(key);
         }
 
         return added;
+    }
+
+    /**
+     * Like {@link #addMany(Object, Collection)}, but returns the stored non-empty value collection (or {@code null}
+     * if every element of {@code c} was rejected and no values remain), avoiding a trailing {@code get(key)} probe.
+     */
+    private V addManyAndGet(final K key, final Collection<? extends E> c) {
+        final V val = backingMap.get(key);
+
+        if (val == null) {
+            final V newVal = newValueCollection();
+
+            if (newVal.addAll(c)) {
+                backingMap.put(key, newVal);
+                return newVal;
+            }
+
+            return null;
+        }
+
+        if (!val.addAll(c == val ? new ArrayList<>(c) : c) && val.isEmpty()) {
+            backingMap.remove(key);
+            return null;
+        }
+
+        return val;
     }
 
     /**
@@ -822,6 +854,20 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
 
         boolean wasModified = false;
 
+        if (m == backingMap) {
+            // Iterate backingMap directly to avoid backingMap.get(...) inside addMany, which would structurally
+            // modify an access-ordered LinkedHashMap and throw ConcurrentModificationException.
+            for (final Map.Entry<K, V> e : backingMap.entrySet()) {
+                final V val = e.getValue();
+
+                if (N.notEmpty(val)) {
+                    wasModified |= val.addAll(new ArrayList<>(val));
+                }
+            }
+
+            return wasModified;
+        }
+
         for (final Map.Entry<? extends K, ? extends Collection<? extends E>> e : m.entrySet()) {
             if (N.isEmpty(e.getValue())) {
                 continue;
@@ -869,19 +915,7 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
             return false;
         }
 
-        boolean wasModified = false;
-
-        // Iterate the source's entries rather than keySet() + get(key): the latter costs a second lookup
-        // per key, which is O(log n) rather than free for a sorted backing map.
-        for (final Map.Entry<? extends K, ? extends Collection<? extends E>> e : m.backingMap.entrySet()) {
-            if (N.isEmpty(e.getValue())) {
-                continue;
-            }
-
-            wasModified |= addMany(e.getKey(), e.getValue());
-        }
-
-        return wasModified;
+        return putValues(m.backingMap);
     }
 
     /**
@@ -950,7 +984,7 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
      * @see #removeEntry(Object, Object)
      * @see #removeValues(Object, Collection)
      */
-    public boolean removeEntries(final Map<? extends K, ? extends E> m) {
+    public boolean removeEntries(final Map<?, ?> m) {
         if (N.isEmpty(m)) {
             return false;
         }
@@ -959,7 +993,7 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
         Object key = null;
         V val = null;
 
-        for (final Map.Entry<? extends K, ? extends E> e : m.entrySet()) {
+        for (final Map.Entry<?, ?> e : m.entrySet()) {
             key = e.getKey();
             //noinspection SuspiciousMethodCalls
             val = backingMap.get(key);
@@ -1024,9 +1058,8 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
      * // multimap now contains: {numbers=[1, 4]}
      * }</pre>
      *
-     * <p>Membership is determined by {@code valuesToRemove.contains(value)} before any values are removed.
-     * The argument may therefore be a live value collection or a sublist backed by this Multimap;
-     * its comparator or identity-based membership rules are preserved. A stored value that
+     * <p>Membership is determined by {@code valuesToRemove.contains(value)}, preserving {@code valuesToRemove}'s
+     * comparator or identity-based membership rules. A stored value that
      * {@code valuesToRemove} is not allowed to be asked about - a {@code null} in a null-hostile collection such
      * as {@code List.of(...)}, or a foreign type in a {@link java.util.TreeSet} - counts as not a member rather
      * than propagating the {@link NullPointerException} or {@link ClassCastException} that
@@ -1060,26 +1093,44 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
         final V val = backingMap.get(key);
 
         if (N.notEmpty(val)) {
-            // Ask the ARGUMENT what it contains, then remove those very objects by identity - the same staging
-            // removeValues(Map) and removeValuesFromKeys use. For a Set value collection, Collection.removeAll
-            // would instead pick between the argument's and the target's equivalence according to their relative
-            // sizes (AbstractSet.removeAll's heuristic), answering the same removal question two different ways.
-            // A List value collection already consulted the argument, but ArrayList.removeAll compacts in place
-            // while an argument that is a sublist view of that same list keeps reading it, so values the argument
-            // never matched were silently dropped.
-            final Set<E> matchingValues = new IdentityHashSet<>();
+            wasModified = removeMatchingValues(val, valuesToRemove);
 
-            for (final E value : val) {
-                if (containsSafely(valuesToRemove, value)) {
-                    matchingValues.add(value);
-                }
-            }
-
-            wasModified = !matchingValues.isEmpty() && val.removeIf(matchingValues::contains);
-
-            if (val.isEmpty()) {
+            if (wasModified && val.isEmpty()) {
                 //noinspection SuspiciousMethodCalls
                 backingMap.remove(key);
+            }
+        }
+
+        return wasModified;
+    }
+
+    private boolean removeMatchingValues(final V val, final Collection<?> valuesToRemove) {
+        // Ask the ARGUMENT what it contains (never Collection.removeAll, which on AbstractSet switches
+        // equivalence by relative size). Use removeIf on concrete mutable array-backed lists for O(n)
+        // compaction, and Iterator.remove otherwise so unmatched unmodifiable value collections stay no-ops.
+        if (val instanceof ArrayList || val instanceof java.util.concurrent.CopyOnWriteArrayList) {
+            return val.removeIf(value -> containsSafely(valuesToRemove, value));
+        }
+
+        boolean modified = false;
+
+        for (final Iterator<E> it = val.iterator(); it.hasNext();) {
+            if (containsSafely(valuesToRemove, it.next())) {
+                it.remove();
+                modified = true;
+            }
+        }
+
+        return modified;
+    }
+
+    private boolean removeAllNonEmptyEntries() {
+        boolean wasModified = false;
+
+        for (final Iterator<Map.Entry<K, V>> it = backingMap.entrySet().iterator(); it.hasNext();) {
+            if (!it.next().getValue().isEmpty()) {
+                it.remove();
+                wasModified = true;
             }
         }
 
@@ -1118,17 +1169,12 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
      * // listMultimap now contains: {"a": [1], "b": [2]}
      * }</pre>
      *
-     * <p>{@code m} may be this multimap's own backing map, or a view of it - such as the map handed to a
-     * {@code wrap} factory and still held by the caller. Removing every value of every key that way empties
-     * this multimap rather than throwing {@link java.util.ConcurrentModificationException}.</p>
-     * <p>Removal collections may also be live value collections or sublists shared across keys. Membership
-     * is evaluated with each supplied collection's {@code contains} method before any target collection changes.</p>
+     * <p>{@code m} may be this multimap's own backing map (such as the map handed to a {@code wrap} factory);
+     * removing every value of every non-empty key that way empties this multimap rather than throwing
+     * {@link java.util.ConcurrentModificationException}.</p>
      *
      * @param m the map whose keys and collections of elements are to be removed from this Multimap
      * @return {@code true} if at least one element was successfully removed from the collections of values associated with the specified keys, {@code false} otherwise
-     * @implNote Keys and matching target objects are staged before mutation. Identity sets record the objects
-     *           selected by each removal collection's membership rules, preserving comparator and identity semantics
-     *           even when removal collections are backed by a target collection that changes earlier in the operation.
      * @see #removeValues(Object, Collection)
      * @see #removeValues(Multimap)
      */
@@ -1137,60 +1183,20 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
             return false;
         }
 
-        // A removal collection may be a live bucket or subList shared by several keys. Stage every
-        // membership decision before changing a bucket, retaining each collection's contains semantics.
-        final List<Object> keys = new ArrayList<>(m.size());
-        // Holds each entry's removal collection until the loop below replaces it with that key's matching values.
-        final List<Object> removals = new ArrayList<>(m.size());
-
-        // Copy m's entries out before the first backingMap.get: m may be the backing map itself or a view of it,
-        // and get() on an access-ordered LinkedHashMap is a structural modification that breaks iterating m.
-        for (final Map.Entry<?, ? extends Collection<?>> e : m.entrySet()) {
-            keys.add(e.getKey());
-            removals.add(e.getValue());
-        }
-
-        for (int i = 0, size = keys.size(); i < size; i++) {
-            // Allocated on the first match only: a key with nothing to remove stages null instead of an empty set.
-            Set<E> matchingValues = null;
-            final Collection<?> elements = (Collection<?>) removals.get(i);
-            final V values = backingMap.get(keys.get(i));
-
-            if (N.notEmpty(values) && N.notEmpty(elements)) {
-                for (final E value : values) {
-                    // containsSafely, not contains - see removeValues(Object, Collection).
-                    if (containsSafely(elements, value)) {
-                        if (matchingValues == null) {
-                            matchingValues = new IdentityHashSet<>();
-                        }
-
-                        matchingValues.add(value);
-                    }
-                }
-            }
-
-            removals.set(i, matchingValues);
+        if (m == backingMap) {
+            return removeAllNonEmptyEntries();
         }
 
         boolean wasModified = false;
-        Object key = null;
-        V val = null;
 
-        for (int i = 0, size = keys.size(); i < size; i++) {
-            key = keys.get(i);
-            @SuppressWarnings("unchecked")
-            final Set<E> matchingValues = (Set<E>) removals.get(i);
-            //noinspection SuspiciousMethodCalls
-            val = backingMap.get(key);
+        for (final Map.Entry<?, ? extends Collection<?>> e : m.entrySet()) {
+            final Collection<?> elements = e.getValue();
 
-            if (val != null && matchingValues != null) {
-                wasModified |= val.removeIf(matchingValues::contains);
-
-                if (val.isEmpty()) {
-                    //noinspection SuspiciousMethodCalls
-                    backingMap.remove(key);
-                }
+            if (N.isEmpty(elements)) {
+                continue;
             }
+
+            wasModified |= removeValues(e.getKey(), elements);
         }
 
         return wasModified;
@@ -1216,20 +1222,18 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
      * // multimap1 now contains: {key1=[1], key2=[4, 5]}
      * }</pre>
      *
-     * <p>{@code m} may be a distinct multimap wrapping this multimap's backing map; that case empties this
-     * multimap rather than throwing {@link java.util.ConcurrentModificationException}. Passing this very
-     * instance is also accepted: every value is removed, which empties this multimap except for a key already
-     * mapped to an empty value collection - such a key has nothing to remove, so it is kept and does not
-     * contribute to the returned {@code boolean}. For that self case the value collections are dropped rather
-     * than emptied, so a caller still holding one of them - through the map handed to a {@code wrap} factory, say
-     * - sees its contents unchanged.</p>
+     * <p>{@code m} may be this very instance or a distinct multimap wrapping this multimap's backing map:
+     * every value is removed, which empties this multimap except for a key already mapped to an empty value
+     * collection - such a key has nothing to remove, so it is kept and does not contribute to the returned
+     * {@code boolean}. For that self/aliased case the value collections are dropped rather than emptied, so a
+     * caller still holding one of them - through the map handed to a {@code wrap} factory, say - sees its
+     * contents unchanged.</p>
      *
      * @param m the Multimap whose keys and collections of elements are to be removed from this Multimap
      * @return {@code true} if at least one element was successfully removed from the collections of values associated with the specified keys, {@code false} otherwise
-     * @implNote Delegates to {@link #removeValues(Map)}, which stages keys and matching target objects before
-     *           any mutation. This also supports live removal collections and sublists shared across keys.
-     *           Passing this very instance is handled directly instead, in a single pass over the entry set, in
-     *           time proportional to the number of keys.
+     * @implNote Delegates to {@link #removeValues(Map)}. Passing this very instance or another multimap wrapping
+     *           the same backing map is handled in a single pass over the entry set, in time proportional to the
+     *           number of keys.
      * @see #removeValues(Object, Collection)
      * @see #removeValues(Map)
      */
@@ -1239,23 +1243,7 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
         }
 
         if (m == this) {
-            // Self-removal is answered per key, not per value: every stored value matches, so routing this case
-            // through removeValues(Map) would consult the value collection's own contains once per stored value -
-            // quadratic in the values held by a key. Drop each non-empty value collection instead, without
-            // emptying it, so a fixed-size or immutable collection from a wrap factory is never asked to remove
-            // anything. clear() is not the shortcut either: it would report true even when nothing was removed,
-            // and would drop a key whose value collection is already empty - such a key has nothing to remove, so
-            // it is kept and does not set the flag, which is the answer removeValues(Map) gives for it.
-            boolean wasModified = false;
-
-            for (final Iterator<Map.Entry<K, V>> it = backingMap.entrySet().iterator(); it.hasNext();) {
-                if (!it.next().getValue().isEmpty()) {
-                    it.remove();
-                    wasModified = true;
-                }
-            }
-
-            return wasModified;
+            return removeAllNonEmptyEntries();
         }
 
         return removeValues(m.backingMap);
@@ -1293,7 +1281,7 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
      * @see #removeEntry(Object, Object)
      * @see #removeValuesIf(Predicate, Collection)
      */
-    public boolean removeEntriesIf(final Predicate<? super K> keyPredicate, final E value) throws IllegalArgumentException {
+    public boolean removeEntriesIf(final Predicate<? super K> keyPredicate, final Object value) throws IllegalArgumentException {
         N.checkArgNotNull(keyPredicate, cs.keyPredicate);
 
         // Stage in a List, never a Set: the backing map may key by identity (IdentityHashMap) or by a
@@ -1351,7 +1339,7 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
      * @see #removeEntry(Object, Object)
      * @see Collection#remove(Object)
      */
-    public boolean removeEntriesIf(final BiPredicate<? super K, ? super V> entryPredicate, final E value) throws IllegalArgumentException {
+    public boolean removeEntriesIf(final BiPredicate<? super K, ? super V> entryPredicate, final Object value) throws IllegalArgumentException {
         N.checkArgNotNull(entryPredicate, cs.entryPredicate);
 
         // See the sibling keyPredicate overload: a List, not a Set, so backing maps whose key equivalence
@@ -1405,9 +1393,8 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
      * <p><b>Note:</b> This method mutates this Multimap in place. If all values are removed
      * from a key's collection, the key is removed from the Multimap.</p>
      *
-     * <p>Membership is determined by {@code valuesToRemove.contains(value)} before any values are removed.
-     * The argument may therefore be a live value collection or a sublist backed by this Multimap;
-     * its comparator or identity-based membership rules are preserved.</p>
+     * <p>Membership is determined by {@code valuesToRemove.contains(value)}, preserving {@code valuesToRemove}'s
+     * comparator or identity-based membership rules.</p>
      * <p>If selected keys share a value collection, every selected key whose matching values were removed
      * and whose collection is now empty is removed. Keys outside the predicate and collections that were
      * already empty before this operation are left in place.</p>
@@ -1433,13 +1420,13 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
         // unique, so a List needs no de-duplication.
         List<K> matchingKeys = null;
 
-        for (final K key : backingMap.keySet()) {
-            if (keyPredicate.test(key)) {
+        for (final Map.Entry<K, V> entry : backingMap.entrySet()) {
+            if (keyPredicate.test(entry.getKey()) && N.notEmpty(entry.getValue())) {
                 if (matchingKeys == null) {
                     matchingKeys = new ArrayList<>();
                 }
 
-                matchingKeys.add(key);
+                matchingKeys.add(entry.getKey());
             }
         }
 
@@ -1457,10 +1444,9 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
      * it retrieves the collection of values associated with the key and attempts to remove all occurrences of the elements from it.
      * If the elements are successfully removed and the collection becomes empty as a result, the key is also removed from the Multimap.</p>
      *
-     * <p>As with {@link #removeValuesIf(Predicate, Collection)}, membership is evaluated before mutation
-     * using the argument collection's {@code contains} method, so live backed views are supported. Selected
-     * keys sharing a collection are also removed when an earlier selected key empties that collection;
-     * unselected keys and collections that were already empty are left in place.</p>
+     * <p>As with {@link #removeValuesIf(Predicate, Collection)}, membership is determined using
+     * {@code valuesToRemove.contains(value)}. Selected keys sharing a collection are also removed when an earlier
+     * selected key empties that collection; unselected keys and collections that were already empty are left in place.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1493,7 +1479,7 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
         List<K> matchingKeys = null;
 
         for (final Map.Entry<K, V> entry : backingMap.entrySet()) {
-            if (entryPredicate.test(entry.getKey(), entry.getValue())) {
+            if (entryPredicate.test(entry.getKey(), entry.getValue()) && N.notEmpty(entry.getValue())) {
                 if (matchingKeys == null) {
                     matchingKeys = new ArrayList<>();
                 }
@@ -1510,55 +1496,21 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
     }
 
     private boolean removeValuesFromKeys(final List<K> keys, final Collection<?> valuesToRemove) {
-        final List<Set<E>> removals = new ArrayList<>(keys.size());
+        boolean wasModified = false;
 
-        // The argument may be a live value collection or subList. Evaluate its membership
-        // before any mutation, preserving its comparator/identity contains semantics.
         for (final K key : keys) {
-            // Allocated on the first match only: a key with nothing to remove stages null instead of an empty set.
-            Set<E> matchingValues = null;
             final V values = backingMap.get(key);
 
             if (values != null) {
-                for (final E value : values) {
-                    // containsSafely, not contains: a stored null probed against a null-hostile removal
-                    // collection must count as "not a member", the same rule removeValues(Object, Collection)
-                    // applies and this class's javadoc states is shared by every bulk removal form.
-                    if (containsSafely(valuesToRemove, value)) {
-                        if (matchingValues == null) {
-                            matchingValues = new IdentityHashSet<>();
-                        }
-
-                        matchingValues.add(value);
-                    }
-                }
-            }
-
-            removals.add(matchingValues);
-        }
-
-        boolean wasModified = false;
-
-        for (int i = 0; i < keys.size(); i++) {
-            final K key = keys.get(i);
-            final V values = backingMap.get(key);
-            final Set<E> matchingValues = removals.get(i);
-
-            // The match set must be non-null (i.e. non-empty) too: Collection.removeIf on an unmodifiable value
-            // collection throws UnsupportedOperationException unconditionally, without first checking whether
-            // anything would actually be removed. Both sibling removals guard the same way (see removeValues(Object,
-            // Collection) and removeValues(Map)), so a no-op bulk removal must not throw where they do not.
-            if (values != null && matchingValues != null) {
-                // A prior selected key may have emptied this same collection (or a backed view).
-                // Its key still needs removal, but an empty unmodifiable view must not receive removeIf.
-                if (!values.isEmpty()) {
-                    // Identity records exactly which target objects matched the original argument;
-                    // equals-based removal could also remove equal objects that did not match it.
-                    wasModified |= values.removeIf(matchingValues::contains);
-                }
-
                 if (values.isEmpty()) {
+                    // A prior selected key emptied this shared collection (or its backing collection).
                     backingMap.remove(key);
+                } else if (removeMatchingValues(values, valuesToRemove)) {
+                    wasModified = true;
+
+                    if (values.isEmpty()) {
+                        backingMap.remove(key);
+                    }
                 }
             }
         }
@@ -1747,7 +1699,14 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
     }
 
     /**
-     * @throws IllegalStateException if a non-List {@code value} rejects {@code newValue}.
+     * Replaces the first occurrence of {@code oldValue} with {@code newValue} in the known-present {@code value} collection.
+     *
+     * @param key the key mapped to {@code value}
+     * @param value the live value collection currently mapped to {@code key}; must not be {@code null}
+     * @param oldValue the value to replace
+     * @param newValue the replacement value
+     * @return {@code true} if {@code oldValue} was found and replaced
+     * @throws IllegalStateException if a non-List {@code value} rejects {@code newValue}
      */
     private boolean replaceEntry(final K key, final V value, final E oldValue, final E newValue) throws IllegalStateException {
         if (value instanceof List) {
@@ -2109,8 +2068,12 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
      * // multimap now contains: {key1=[100, 200], key2=[100, 200]}
      * }</pre>
      *
-     * <p>This method is not atomic: keys are processed in the backing map's iteration order and each is
-     * updated in place, so if a later key fails the updates already made to earlier keys remain.</p>
+     * <p>This method is not atomic. When {@code newValues} is not empty, keys are processed in the backing map's
+     * iteration order and each matching key is updated in place as it is reached, so if a later key fails the
+     * updates already made to earlier keys remain. When {@code newValues} is {@code null} or empty, the predicate
+     * is first applied to every key and the matching keys are removed only afterwards, so if the predicate throws,
+     * no key is removed. In both cases the predicate must not structurally modify this Multimap (add or remove
+     * keys); doing so typically fails with a {@link java.util.ConcurrentModificationException}.</p>
      *
      * @param keyPredicate the predicate to be applied to each key in the Multimap
      * @param newValues the replacement values; if {@code null} or empty, matching keys are removed
@@ -2123,16 +2086,31 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
             throws IllegalArgumentException, IllegalStateException {
         N.checkArgNotNull(keyPredicate, cs.keyPredicate);
 
+        if (backingMap.isEmpty()) {
+            return false;
+        }
+
         boolean wasModified = false;
 
         if (N.isEmpty(newValues)) {
-            final List<K> keys = new ArrayList<>(backingMap.keySet());
+            List<K> keysToRemove = null;
 
-            for (K key : keys) {
+            for (final K key : backingMap.keySet()) {
                 if (keyPredicate.test(key)) {
-                    backingMap.remove(key);
-                    wasModified = true;
+                    if (keysToRemove == null) {
+                        keysToRemove = new ArrayList<>();
+                    }
+
+                    keysToRemove.add(key);
                 }
+            }
+
+            if (keysToRemove != null) {
+                for (final K key : keysToRemove) {
+                    backingMap.remove(key);
+                }
+
+                wasModified = true;
             }
         } else {
             // Defensive copy like replaceValues(K, Collection): newValues may be (or view) one of the
@@ -2169,8 +2147,12 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
      * // multimap now contains: {small=[1, 2, 3], large=[100]}
      * }</pre>
      *
-     * <p>This method is not atomic: keys are processed in the backing map's iteration order and each is
-     * updated in place, so if a later key fails the updates already made to earlier keys remain.</p>
+     * <p>This method is not atomic. When {@code newValues} is not empty, keys are processed in the backing map's
+     * iteration order and each matching key is updated in place as it is reached, so if a later key fails the
+     * updates already made to earlier keys remain. When {@code newValues} is {@code null} or empty, the predicate
+     * is first applied to every key and the matching keys are removed only afterwards, so if the predicate throws,
+     * no key is removed. In both cases the predicate must not structurally modify this Multimap (add or remove
+     * keys); doing so typically fails with a {@link java.util.ConcurrentModificationException}.</p>
      *
      * @param entryPredicate the predicate to be applied to each key and its value collection in the Multimap
      * @param newValues the replacement values; if {@code null} or empty, matching keys are removed
@@ -2183,19 +2165,27 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
             throws IllegalArgumentException, IllegalStateException {
         N.checkArgNotNull(entryPredicate, cs.entryPredicate);
 
+        if (backingMap.isEmpty()) {
+            return false;
+        }
+
         boolean wasModified = false;
 
         if (N.isEmpty(newValues)) {
-            final List<K> keysToRemove = new ArrayList<>();
+            List<K> keysToRemove = null;
 
             for (final Map.Entry<K, V> entry : backingMap.entrySet()) {
                 if (entryPredicate.test(entry.getKey(), entry.getValue())) {
+                    if (keysToRemove == null) {
+                        keysToRemove = new ArrayList<>();
+                    }
+
                     keysToRemove.add(entry.getKey());
                 }
             }
 
-            if (!keysToRemove.isEmpty()) {
-                for (K key : keysToRemove) {
+            if (keysToRemove != null) {
+                for (final K key : keysToRemove) {
                     backingMap.remove(key);
                 }
 
@@ -2357,10 +2347,12 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
         final V newValue = mappingFunction.apply(key);
 
         if (N.notEmpty(newValue)) {
-            putValues(key, newValue);
+            return addManyAndGet(key, newValue);
         }
 
-        return get(key);
+        // Deliberate result change relative to r141: when the mapping function itself inserts the key and then returns
+        // null/empty, null is returned as the @return clause says (r141 returned get(key), the re-entrantly added values).
+        return null;
     }
 
     /**
@@ -2494,8 +2486,7 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
         } else if (newValue == oldValue) {
             ret = oldValue;
         } else if (oldValue == null) {
-            putValues(key, newValue);
-            ret = get(key);
+            ret = addManyAndGet(key, newValue);
         } else {
             final List<E> copiedValues = new ArrayList<>(newValue);
             replaceCollectionContents(key, oldValue, copiedValues);
@@ -2575,8 +2566,18 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
         final V oldValue = get(key);
 
         if (oldValue == null) {
-            putValues(key, elements);
-            return get(key);
+            if (N.isEmpty(elements)) {
+                return null;
+            }
+
+            final V newVal = newValueCollection();
+
+            if (newVal.addAll(elements)) {
+                backingMap.put(key, newVal);
+                return newVal;
+            }
+
+            return null;
         }
 
         V ret = null;
@@ -2665,8 +2666,14 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
         final V oldValue = get(key);
 
         if (oldValue == null) {
-            put(key, e);
-            return get(key);
+            final V newVal = newValueCollection();
+
+            if (newVal.add(e)) {
+                backingMap.put(key, newVal);
+                return newVal;
+            }
+
+            return null;
         }
 
         V ret = null;
@@ -2801,7 +2808,10 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
      * @see #invert(IntFunction)
      */
     public Multimap<K, E, V> copy() throws IllegalArgumentException, NullPointerException, UnsupportedOperationException {
-        final Multimap<K, E, V> copy = mapSupplier == null ? new Multimap<>(Maps.newTargetMap(backingMap), valueSupplier)
+        // Mirror BiMap as LinkedHashMap when no explicit mapSupplier was supplied: BiMap enforces value uniqueness
+        // only on put, so two keys whose value collections later became equal or empty would make a BiMap copy fail.
+        final Multimap<K, E, V> copy = mapSupplier == null
+                ? new Multimap<>(backingMap instanceof BiMap ? N.newLinkedHashMap(backingMap.size()) : Maps.newTargetMap(backingMap), valueSupplier)
                 : new Multimap<>(mapSupplier, valueSupplier);
 
         copyInto(copy);
@@ -2855,6 +2865,10 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
      * @throws NullPointerException if the value supplier returns {@code null}
      */
     void copyEntriesInto(final Map<K, V> target) throws IllegalArgumentException, NullPointerException {
+        if (backingMap.isEmpty()) {
+            return;
+        }
+
         // Index every source collection before the value supplier is first called: even a later, empty sibling
         // is not reusable output, and filling a collection this Multimap still holds would corrupt the source.
         // Sized for every source collection plus one copy per key, so the table never has to grow while copying.
@@ -2897,7 +2911,7 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
 
         CopyIndex(final int sourceCount) {
             this.sourceCount = sourceCount;
-            pending = new Object[sourceCount];
+            pending = new Object[(int) Math.min(2L * sourceCount, Integer.MAX_VALUE - 8)];
         }
 
         @SuppressWarnings("unchecked")
@@ -3230,6 +3244,7 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
      * {@code size()} saturates at {@link Integer#MAX_VALUE} as required by {@link Collection#size()}.
      *
      * <p>The returned collection is backed by this multimap and reflects subsequent changes.
+     * Its JDK streams observe the values present when the terminal operation starts.
      * It is unmodifiable; use {@code put/remove} operations on the multimap to mutate.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -3331,7 +3346,7 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
      * @see #forEachKeyValue(BiConsumer)
      */
     public EntryStream<K, E> entryStream() {
-        return stream().mapToEntry(Fn.identity()).flatmapValue(Fn.identity());
+        return EntryStream.of(backingMap).flatmapValue(Fn.identity());
     }
 
     /**
@@ -3535,21 +3550,34 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
      * }</pre>
      *
      * @return a new Multiset where each key's count equals its value collection size
-     * @throws IllegalArgumentException if this Multimap's map supplier returns a non-empty map or a
-     *         {@link BiMap} - a Multiset cannot use a BiMap as its backing map, because it stores each key's count
-     *         as a map value and a BiMap requires its values to be unique
+     * @throws IllegalArgumentException if this Multimap's map supplier returns a non-empty map, this Multimap's
+     *         own backing map, or a {@link BiMap} - a Multiset cannot use a BiMap as its backing map, because it
+     *         stores each key's count as a map value and a BiMap requires its values to be unique - or if a
+     *         fallback target map merges keys whose combined counts exceed {@link Integer#MAX_VALUE}
      * @throws NullPointerException if this Multimap's map supplier returns {@code null}
      * @see #toMap()
      * @see Multiset
      */
+    @SuppressWarnings("unchecked")
     public Multiset<K> toMultiset() throws IllegalArgumentException, NullPointerException {
-        // Use the map supplier, not backingMap.getClass(): a Class round-trip cannot carry a custom
-        // comparator, so a TreeMap-backed multimap with non-Comparable keys would throw CCE.
-        // Multiset consumes the supplier during construction and retains only the resulting empty map.
-        final Multiset<K> multiset = new Multiset<>(mapSupplier == null ? () -> Maps.newTargetMap(backingMap) : mapSupplier);
+        // Use the map supplier when present so custom comparators are preserved and an explicit BiMap supplier is rejected.
+        // Without a map supplier (e.g. wrap(biMap)), mirror toMap() by falling back to LinkedHashMap for a BiMap backing.
+        final Multiset<K> multiset;
+
+        if (mapSupplier == null) {
+            multiset = new Multiset<>(backingMap instanceof BiMap ? N.newLinkedHashMap(backingMap.size()) : Maps.newTargetMap(backingMap));
+        } else {
+            final Map<?, ?> suppliedMap = N.requireNonNull(mapSupplier.get(), "mapSupplier.get()");
+
+            if (suppliedMap == backingMap) {
+                throw new IllegalArgumentException("The map supplier returned this Multimap's own backing map; it must return a new empty map on every call");
+            }
+
+            multiset = new Multiset<>(() -> (Map<K, MutableInt>) suppliedMap);
+        }
 
         for (final Map.Entry<K, V> entry : backingMap.entrySet()) {
-            multiset.setCount(entry.getKey(), entry.getValue().size());
+            multiset.add(entry.getKey(), entry.getValue().size());
         }
 
         return multiset;
@@ -4157,12 +4185,32 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
         }
 
         @Override
+        public void forEach(final Consumer<? super E> action) {
+            N.requireNonNull(action);
+
+            for (final V v : backingMap.values()) {
+                v.forEach(action);
+            }
+        }
+
+        @Override
         public int size() {
             return Multimap.this.saturatedTotalValueCount();
         }
 
         @Override
-        public boolean contains(Object obj) {
+        public boolean isEmpty() {
+            for (final V v : backingMap.values()) {
+                if (!v.isEmpty()) {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        @Override
+        public boolean contains(final Object obj) {
             return Multimap.this.containsValue(obj);
         }
     }
@@ -4182,12 +4230,12 @@ public sealed class Multimap<K, E, V extends Collection<E>> implements Iterable<
      * value count - which may exceed {@link Integer#MAX_VALUE}, and so may exceed what
      * {@link #allValues()}{@code .size()} can report.
      *
-     * <p>No characteristics are requested; {@link Spliterators#spliterator(Iterator, long, int)} nonetheless
-     * reports {@link Spliterator#SIZED} and {@link Spliterator#SUBSIZED}, which it adds unconditionally.</p>
+     * <p>The spliterator binds on its first size estimate, split, or traversal. It reports
+     * {@link Spliterator#SIZED} and {@link Spliterator#SUBSIZED}.</p>
      *
      * @return a spliterator over all individual values in this Multimap
      */
     Spliterator<E> valueSpliterator() {
-        return Spliterators.spliterator(valueIterator(), totalValueCountAsLong(), 0);
+        return new LateBindingSizedSpliterator<>(() -> Spliterators.spliterator(valueIterator(), totalValueCountAsLong(), 0));
     }
 }

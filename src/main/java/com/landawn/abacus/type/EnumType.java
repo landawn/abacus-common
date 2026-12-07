@@ -17,6 +17,7 @@ package com.landawn.abacus.type;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.sql.CallableStatement;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -116,11 +117,19 @@ public final class EnumType<T extends Enum<T>> extends SingleValueType<T> {
      */
     @SuppressFBWarnings("RCN_REDUNDANT_NULLCHECK_OF_NONNULL_VALUE")
     EnumType(final String className, final com.landawn.abacus.util.EnumType enumRepresentation) throws IllegalArgumentException, RuntimeException {
-        super(enumTypeName(className, enumRepresentation), (Class<T>) getEnumClass(ClassUtil.forName(className)));
+        this(ClassUtil.forName(className), enumRepresentation);
+    }
+
+    @SuppressWarnings("unchecked")
+    private EnumType(final Class<?> requestedClass, final com.landawn.abacus.util.EnumType enumRepresentation)
+            throws IllegalArgumentException, RuntimeException {
+        super(enumTypeName(requestedClass, enumRepresentation), (Class<T>) getEnumClass(requestedClass));
 
         enumJsonXmlNameMap = new EnumMap<>(typeClass);
         jsonXmlNameEnumMap = new HashMap<>();
         jsonValueEnumMap = jsonValueType != null && jsonCreatorMethod == null ? new HashMap<>() : null;
+
+        final T[] enumConstants = typeClass.getEnumConstants();
 
         if (enumRepresentation == com.landawn.abacus.util.EnumType.CODE) {
             // Prefer a public int code() accessor. Fall back to public int intValue(): the numeric enums in
@@ -143,7 +152,7 @@ public final class EnumType<T extends Enum<T>> extends SingleValueType<T> {
             // from this library, so open it (as SingleValueType/NumberType do for their detected members).
             ClassUtil.setAccessibleQuietly(getCodeMethod, true);
 
-            for (final T enumConstant : typeClass.getEnumConstants()) {
+            for (final T enumConstant : enumConstants) {
                 int code = ClassUtil.invokeMethod(enumConstant, getCodeMethod);
                 final T previous = numberEnum.get(code);
 
@@ -154,12 +163,20 @@ public final class EnumType<T extends Enum<T>> extends SingleValueType<T> {
 
                 numberEnum.put(code, enumConstant);
 
+                if (NULL.equals(enumConstant.name())) {
+                    hasNull = true;
+                }
+
                 final String jsonXmlName = getJsonXmlName(enumConstant);
                 registerJsonXmlNames(enumConstant, jsonXmlName);
             }
         } else {
-            for (final T enumConstant : typeClass.getEnumConstants()) {
+            for (final T enumConstant : enumConstants) {
                 numberEnum.put(enumConstant.ordinal(), enumConstant);
+
+                if (NULL.equals(enumConstant.name())) {
+                    hasNull = true;
+                }
 
                 final String jsonXmlName = getJsonXmlName(enumConstant);
                 registerJsonXmlNames(enumConstant, jsonXmlName);
@@ -169,9 +186,9 @@ public final class EnumType<T extends Enum<T>> extends SingleValueType<T> {
         if (jsonValueType != null) {
             // The annotated value accessor is read once per constant here. It also answers whether some
             // constant claims the literal "null" as its value: 'null' is a reserved word and can never be a
-            // constant NAME, so hasNull below cannot cover that case, and without this flag the literal-null
+            // constant NAME, so hasNull cannot cover that case, and without this flag the literal-null
             // shortcut in valueOf(String) would hide such a constant from the creator.
-            for (final T enumConstant : typeClass.getEnumConstants()) {
+            for (final T enumConstant : enumConstants) {
                 final String valueStr = super.stringOf(enumConstant);
 
                 if (NULL.equals(valueStr)) {
@@ -188,13 +205,6 @@ public final class EnumType<T extends Enum<T>> extends SingleValueType<T> {
                     }
                 }
             }
-        }
-
-        try {
-            //noinspection ConstantValue
-            hasNull = Enum.valueOf(typeClass, NULL) != null;
-        } catch (final Exception e) {
-            // ignore;
         }
 
         this.enumRepresentation = enumRepresentation == null ? com.landawn.abacus.util.EnumType.NAME : enumRepresentation;
@@ -297,8 +307,9 @@ public final class EnumType<T extends Enum<T>> extends SingleValueType<T> {
      * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the string to convert; may be {@code null} or empty
-     * @return the enum value corresponding to the string, or {@code null} for null input or an empty name-based token
-     * @throws IllegalArgumentException if the string matches no constant (name, JSON/XML name, ordinal/code or
+     * @return the enum value corresponding to the string, or {@code null} for {@code null} input, an empty name-based token,
+     *         an unclaimed {@code "null"} literal, or numeric {@code "0"} when no constant maps to {@code 0}
+     * @throws IllegalArgumentException if the string matches no constant (name, JSON/XML name, non-zero ordinal/code or
      *         annotated value); for an enum with an annotated creator, whatever that creator throws is propagated
      *         unwrapped instead
      * @see #valueOf(Object)
@@ -390,6 +401,24 @@ public final class EnumType<T extends Enum<T>> extends SingleValueType<T> {
     }
 
     /**
+     * Converts an arbitrary object to an enum constant of this type.
+     * If {@code obj} is already an instance of {@link #javaType()}, it is returned directly;
+     * otherwise conversion delegates to {@code SingleValueType.valueOf(Object)}.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return the corresponding enum constant, or {@code null} if {@code obj} converts to {@code null}
+     * @throws IllegalArgumentException if the non-null object matches no constant of this enum type
+     */
+    @Override
+    public T valueOf(final Object obj) throws IllegalArgumentException {
+        if (typeClass.isInstance(obj)) {
+            return typeClass.cast(obj);
+        }
+
+        return super.valueOf(obj);
+    }
+
+    /**
      * Retrieves an enum value from a {@link ResultSet} at the specified column index.
      * The retrieval method depends on the {@code enumRepresentation} setting:
      * <ul>
@@ -408,14 +437,16 @@ public final class EnumType<T extends Enum<T>> extends SingleValueType<T> {
      *
      * @param rs          the {@link ResultSet} containing the data
      * @param columnIndex the 1-based column index of the enum value
-     * @return the enum value at the specified column, or {@code null} if the column value is SQL {@code NULL}
+     * @return the enum value at the specified column, or {@code null} if the column value is SQL {@code NULL}, an empty
+     *         {@code ""} string in {@code NAME} mode, an unclaimed {@code "null"} string in {@code NAME} or creator-less
+     *         {@code @JsonValue} mode, or {@code 0} when no constant maps to {@code 0}
      * @throws NullPointerException if {@code rs} is null when this method or the selected value type accesses the JDBC resource
      * @throws SQLException if a database access error occurs or the column index is invalid
      * @throws NumberFormatException if an ORDINAL or CODE column value cannot be parsed as an integer
      * @throws ArithmeticException if an ORDINAL or CODE column value is {@code NaN}, infinite, or has an integer part outside the
      *         {@code int} range; a fractional numeric value (for example a {@code DECIMAL} {@code 1.5}) is truncated toward zero
      *         rather than rejected
-     * @throws IllegalArgumentException if the stored name, ordinal, code or annotated value has no matching enum constant
+     * @throws IllegalArgumentException if the stored name, non-zero ordinal/code or annotated value has no matching enum constant
      * @throws RuntimeException if the annotated creator throws (propagated unwrapped), or the column value cannot be converted
      *         to the target type
      */
@@ -459,14 +490,16 @@ public final class EnumType<T extends Enum<T>> extends SingleValueType<T> {
      *
      * @param rs         the {@link ResultSet} containing the data
      * @param columnName the label of the column containing the enum value
-     * @return the enum value in the specified column, or {@code null} if the column value is SQL {@code NULL}
+     * @return the enum value in the specified column, or {@code null} if the column value is SQL {@code NULL}, an empty
+     *         {@code ""} string in {@code NAME} mode, an unclaimed {@code "null"} string in {@code NAME} or creator-less
+     *         {@code @JsonValue} mode, or {@code 0} when no constant maps to {@code 0}
      * @throws NullPointerException if {@code rs} is null when this method or the selected value type accesses the JDBC resource
      * @throws SQLException if a database access error occurs or the column label is not found
      * @throws NumberFormatException if an ORDINAL or CODE column value cannot be parsed as an integer
      * @throws ArithmeticException if an ORDINAL or CODE column value is {@code NaN}, infinite, or has an integer part outside the
      *         {@code int} range; a fractional numeric value (for example a {@code DECIMAL} {@code 1.5}) is truncated toward zero
      *         rather than rejected
-     * @throws IllegalArgumentException if the stored name, ordinal, code or annotated value has no matching enum constant
+     * @throws IllegalArgumentException if the stored name, non-zero ordinal/code or annotated value has no matching enum constant
      * @throws RuntimeException if the annotated creator throws (propagated unwrapped), or the column value cannot be converted
      *         to the target type
      */
@@ -555,6 +588,54 @@ public final class EnumType<T extends Enum<T>> extends SingleValueType<T> {
     }
 
     /**
+     * Sets an enum value as a parameter in a {@link PreparedStatement} with an explicit SQL type or length hint.
+     * When no annotated value member is present, delegates to {@link #set(PreparedStatement, int, Enum)} so
+     * {@code ORDINAL}, {@code CODE}, and {@code NAME} bindings are preserved instead of passing the raw enum
+     * through {@code SingleValueType}.
+     *
+     * @param statement the {@link PreparedStatement} in which to set the parameter
+     * @param columnIndex the 1-based parameter index
+     * @param x the enum value to set; may be {@code null}
+     * @param sqlTypeOrLength the SQL type code or length hint (forwarded when an annotated value member is present)
+     * @throws NullPointerException if {@code statement} is null when this method or the selected value type accesses the JDBC resource
+     * @throws SQLException if a database access error occurs or the parameter index is invalid
+     * @throws RuntimeException if the annotated or auto-detected value accessor throws, propagated unwrapped
+     */
+    @Override
+    public void set(final PreparedStatement statement, final int columnIndex, final T x, final int sqlTypeOrLength)
+            throws NullPointerException, SQLException, RuntimeException {
+        if (jsonValueType == null) {
+            set(statement, columnIndex, x);
+        } else {
+            super.set(statement, columnIndex, x, sqlTypeOrLength);
+        }
+    }
+
+    /**
+     * Sets an enum value as a named parameter in a {@link CallableStatement} with an explicit SQL type or length hint.
+     * When no annotated value member is present, delegates to {@link #set(CallableStatement, String, Enum)} so
+     * {@code ORDINAL}, {@code CODE}, and {@code NAME} bindings are preserved instead of passing the raw enum
+     * through {@code SingleValueType}.
+     *
+     * @param statement the {@link CallableStatement} in which to set the parameter
+     * @param parameterName the name of the parameter to set
+     * @param x the enum value to set; may be {@code null}
+     * @param sqlTypeOrLength the SQL type code or length hint (forwarded when an annotated value member is present)
+     * @throws NullPointerException if {@code statement} is null when this method or the selected value type accesses the JDBC resource
+     * @throws SQLException if a database access error occurs or the parameter name is not found
+     * @throws RuntimeException if the annotated or auto-detected value accessor throws, propagated unwrapped
+     */
+    @Override
+    public void set(final CallableStatement statement, final String parameterName, final T x, final int sqlTypeOrLength)
+            throws NullPointerException, SQLException, RuntimeException {
+        if (jsonValueType == null) {
+            set(statement, parameterName, x);
+        } else {
+            super.set(statement, parameterName, x, sqlTypeOrLength);
+        }
+    }
+
+    /**
      * Writes an enum value to a {@link CharacterWriter} with the specified serialization configuration.
      * The output format depends on the {@code enumRepresentation} setting:
      * <ul>
@@ -608,22 +689,21 @@ public final class EnumType<T extends Enum<T>> extends SingleValueType<T> {
     }
 
     /**
-     * Builds the handler name from the RESOLVED enum class: a constant body class ({@code E$1}) must not leak its
-     * synthetic binary name into the type name, or two handlers for the same enum compare unequal.
-     * @throws IllegalArgumentException if {@code className} resolves to neither an enum class nor an enum constant's body class
+     * Builds the canonical handler name from the RESOLVED enum class so binary {@code $} names, unqualified
+     * {@code java.lang} aliases, and constant body classes ({@code E$1}) all normalize to the same type name.
+     * @throws IllegalArgumentException if {@code requested} is neither an enum class nor an enum constant's body class
      */
-    private static String enumTypeName(final String className, final com.landawn.abacus.util.EnumType enumRepresentation) throws IllegalArgumentException {
-        final Class<?> requested = ClassUtil.forName(className);
+    private static String enumTypeName(final Class<?> requested, final com.landawn.abacus.util.EnumType enumRepresentation) throws IllegalArgumentException {
         final Class<?> enumClass = getEnumClass(requested);
-        final String baseName = enumClass == requested ? className : ClassUtil.getCanonicalClassName(enumClass);
 
-        return baseName + "(" + (enumRepresentation == null ? com.landawn.abacus.util.EnumType.NAME : enumRepresentation).name() + ")";
+        return ClassUtil.getCanonicalClassName(enumClass) + "("
+                + (enumRepresentation == null ? com.landawn.abacus.util.EnumType.NAME : enumRepresentation).name() + ")";
     }
 
     private static Method getPublicIntMethod(final Class<?> enumClass, final String methodName) {
         try {
             final Method method = enumClass.getMethod(methodName);
-            return int.class.equals(method.getReturnType()) ? method : null;
+            return !Modifier.isStatic(method.getModifiers()) && int.class.equals(method.getReturnType()) ? method : null;
         } catch (final NoSuchMethodException e) {
             return null;
         }
@@ -641,25 +721,28 @@ public final class EnumType<T extends Enum<T>> extends SingleValueType<T> {
      */
     private String getJsonXmlName(final T enumConstant) {
         try {
-            final Field field = enumConstant.getClass().getField(enumConstant.name());
+            final Field field = typeClass.getField(enumConstant.name());
+            final JsonXmlField jsonXmlField = field.getAnnotation(JsonXmlField.class);
 
-            if (field.isAnnotationPresent(JsonXmlField.class) && Strings.isNotEmpty(field.getAnnotation(JsonXmlField.class).name())) {
-                return field.getAnnotation(JsonXmlField.class).name();
+            if (jsonXmlField != null && Strings.isNotEmpty(jsonXmlField.name())) {
+                return jsonXmlField.name();
             }
 
             try { //NOSONAR
-                if (field.isAnnotationPresent(com.alibaba.fastjson2.annotation.JSONField.class)
-                        && Strings.isNotEmpty(field.getAnnotation(com.alibaba.fastjson2.annotation.JSONField.class).name())) {
-                    return field.getAnnotation(com.alibaba.fastjson2.annotation.JSONField.class).name();
+                final com.alibaba.fastjson2.annotation.JSONField jsonField = field.getAnnotation(com.alibaba.fastjson2.annotation.JSONField.class);
+
+                if (jsonField != null && Strings.isNotEmpty(jsonField.name())) {
+                    return jsonField.name();
                 }
             } catch (final Throwable e) {
                 // ignore
             }
 
             try { //NOSONAR
-                if (field.isAnnotationPresent(com.fasterxml.jackson.annotation.JsonProperty.class)
-                        && Strings.isNotEmpty(field.getAnnotation(com.fasterxml.jackson.annotation.JsonProperty.class).value())) {
-                    return field.getAnnotation(com.fasterxml.jackson.annotation.JsonProperty.class).value();
+                final com.fasterxml.jackson.annotation.JsonProperty jsonProperty = field.getAnnotation(com.fasterxml.jackson.annotation.JsonProperty.class);
+
+                if (jsonProperty != null && Strings.isNotEmpty(jsonProperty.value())) {
+                    return jsonProperty.value();
                 }
             } catch (final Throwable e) {
                 // ignore

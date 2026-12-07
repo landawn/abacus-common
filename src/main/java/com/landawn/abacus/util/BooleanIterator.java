@@ -14,6 +14,7 @@
 
 package com.landawn.abacus.util;
 
+import java.util.Arrays;
 import java.util.NoSuchElementException;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
@@ -80,6 +81,16 @@ public abstract class BooleanIterator extends ImmutableIterator<Boolean> {
         @Override
         public boolean nextBoolean() throws NoSuchElementException {
             throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+        }
+
+        @Override
+        public boolean[] toArray() {
+            return N.EMPTY_BOOLEAN_ARRAY;
+        }
+
+        @Override
+        public long count() {
+            return 0;
         }
     };
 
@@ -155,12 +166,21 @@ public abstract class BooleanIterator extends ImmutableIterator<Boolean> {
             return EMPTY;
         }
 
-        return new BooleanIterator() {
-            private int cursor = fromIndex;
+        // Named local class with explicit constructor parameters avoids synthetic val$ capture fields, allowing cleared fields to be GC'd.
+        final class ArrayIterator extends BooleanIterator {
+            private boolean[] arr;
+            private int cursor;
+            private final int endIndex;
+
+            ArrayIterator(final boolean[] arr, final int startIndex, final int endIndex) {
+                this.arr = arr;
+                this.cursor = startIndex;
+                this.endIndex = endIndex;
+            }
 
             @Override
             public boolean hasNext() {
-                return cursor < toIndex;
+                return cursor < endIndex;
             }
 
             /**
@@ -169,27 +189,127 @@ public abstract class BooleanIterator extends ImmutableIterator<Boolean> {
              */
             @Override
             public boolean nextBoolean() throws NoSuchElementException {
-                if (cursor >= toIndex) {
+                if (cursor >= endIndex) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return a[cursor++];
+                final boolean result = arr[cursor++];
+                if (cursor >= endIndex) {
+                    arr = null;
+                }
+                return result;
+            }
+
+            @Override
+            public BooleanIterator skip(final long n) throws IllegalArgumentException {
+                N.checkArgNotNegative(n, cs.n);
+
+                if (n == 0) {
+                    return this;
+                }
+
+                final ArrayIterator parent = this;
+
+                return new BooleanIterator() {
+                    private long remaining = n;
+
+                    private void skipRemaining() {
+                        if (remaining > 0) {
+                            final int avail = parent.endIndex - parent.cursor;
+
+                            if (avail > 0) {
+                                final int toSkip = (int) Math.min(remaining, avail);
+                                parent.cursor += toSkip;
+                                remaining -= toSkip;
+
+                                if (parent.cursor >= parent.endIndex) {
+                                    parent.arr = null;
+                                }
+                            }
+                        }
+                    }
+
+                    @Override
+                    public boolean hasNext() {
+                        skipRemaining();
+                        return parent.hasNext();
+                    }
+
+                    @Override
+                    public boolean nextBoolean() throws NoSuchElementException {
+                        skipRemaining();
+                        return parent.nextBoolean();
+                    }
+
+                    @Override
+                    public boolean[] toArray() {
+                        skipRemaining();
+                        return parent.toArray();
+                    }
+
+                    @Override
+                    public BooleanList toList() {
+                        skipRemaining();
+                        return parent.toList();
+                    }
+
+                    @Override
+                    public long count() {
+                        skipRemaining();
+                        return parent.count();
+                    }
+
+                    @Override
+                    public <E extends Exception> void foreachRemaining(final Throwables.BooleanConsumer<E> action) throws IllegalArgumentException, E {
+                        N.checkArgNotNull(action, cs.action);
+                        skipRemaining();
+                        parent.foreachRemaining(action);
+                    }
+
+                    @Override
+                    public <E extends Exception> void foreachIndexed(final Throwables.IntBooleanConsumer<E> action)
+                            throws IllegalArgumentException, IllegalStateException, E {
+                        N.checkArgNotNull(action, cs.action);
+                        skipRemaining();
+                        parent.foreachIndexed(action);
+                    }
+                };
             }
 
             @Override
             public boolean[] toArray() {
-                final boolean[] ret = N.copyOfRange(a, cursor, toIndex);
-                cursor = toIndex; // Mark as exhausted
+                if (cursor >= endIndex) {
+                    return N.EMPTY_BOOLEAN_ARRAY;
+                }
+
+                final boolean[] ret = N.copyOfRange(arr, cursor, endIndex);
+                cursor = endIndex;
+                arr = null;
                 return ret;
             }
 
             @Override
             public BooleanList toList() {
-                final BooleanList ret = BooleanList.of(N.copyOfRange(a, cursor, toIndex));
-                cursor = toIndex; // Mark as exhausted
+                if (cursor >= endIndex) {
+                    return new BooleanList();
+                }
+
+                final BooleanList ret = BooleanList.of(N.copyOfRange(arr, cursor, endIndex));
+                cursor = endIndex;
+                arr = null;
                 return ret;
             }
-        };
+
+            @Override
+            public long count() {
+                final int ret = endIndex - cursor;
+                cursor = endIndex;
+                arr = null;
+                return ret;
+            }
+        }
+
+        return new ArrayIterator(a, fromIndex, toIndex);
     }
 
     /**
@@ -205,14 +325,15 @@ public abstract class BooleanIterator extends ImmutableIterator<Boolean> {
      * <p>The returned iterator initializes its source on its first traversal operation. Its access methods
      * throw {@link IllegalStateException} if the supplier returns {@code null} or recursively accesses this
      * iterator during initialization. The supplier is invoked at most once. Initialization exceptions and
-     * errors are cached and rethrown on later access, even if the supplier catches a recursive-access failure.</p>
+     * errors, including a checked exception the supplier throws without declaring it, are cached and rethrown as
+     * they are on every later access, even if the supplier catches a recursive-access failure.</p>
      *
      * <p>The supplier must return a valid source distinct from this deferred iterator and must not create
      * a cycle through other delegating iterators. Returning this iterator directly throws a cached
      * {@link IllegalStateException}; indirect delegation cycles are not detected.</p>
      *
      * @param iteratorSupplier a Supplier that provides the {@code BooleanIterator} when needed
-     * @return a {@code BooleanIterator} that is initialized on the first call to {@code hasNext()} or {@code nextBoolean()}
+     * @return a {@code BooleanIterator} that is initialized on its first traversal operation
      * @throws IllegalArgumentException if {@code iteratorSupplier} is {@code null}.
      */
     public static BooleanIterator defer(final Supplier<? extends BooleanIterator> iteratorSupplier) throws IllegalArgumentException {
@@ -241,9 +362,46 @@ public abstract class BooleanIterator extends ImmutableIterator<Boolean> {
                 return iter.nextBoolean();
             }
 
+            @Override
+            public boolean[] toArray() {
+                init();
+
+                return iter.toArray();
+            }
+
+            @Override
+            public BooleanList toList() {
+                init();
+
+                return iter.toList();
+            }
+
+            @Override
+            public long count() {
+                init();
+
+                return iter.count();
+            }
+
+            @Override
+            public <E extends Exception> void foreachRemaining(final Throwables.BooleanConsumer<E> action) throws IllegalArgumentException, E {
+                N.checkArgNotNull(action, cs.action);
+                init();
+                iter.foreachRemaining(action);
+            }
+
+            @Override
+            public <E extends Exception> void foreachIndexed(final Throwables.IntBooleanConsumer<E> action)
+                    throws IllegalArgumentException, IllegalStateException, E {
+                N.checkArgNotNull(action, cs.action);
+                init();
+                iter.foreachIndexed(action);
+            }
+
             /**
              * @throws IllegalStateException if initialization of the deferred iterator returns {@code null} or recursively accesses this iterator
              */
+            @SuppressWarnings("removal") // ThreadDeath: a fatal error, as VirtualMachineError
             private void init() throws IllegalStateException {
                 if (!isInitialized) {
                     synchronized (this) {
@@ -268,9 +426,25 @@ public abstract class BooleanIterator extends ImmutableIterator<Boolean> {
                                 if (iter == null) {
                                     throw new IllegalStateException("Iterator supplier returned null");
                                 }
-                            } catch (RuntimeException | Error e) {
+                            } catch (final Throwable e) { // review 2026-11-26: also cache a sneaky checked exception; catching only RuntimeException|Error left iter == null with no cached failure, so a 2nd call threw NPE
                                 if (initializationFailure == null) {
                                     initializationFailure = e;
+                                } else if (e != initializationFailure) {
+                                    // The supplier caught the recursive-access failure and then failed otherwise (review
+                                    // 2026-11-27): the first failure stays the cached one, with the later one suppressed on
+                                    // it - except a fatal error, which is never buried: it is cached and thrown instead, with
+                                    // the earlier failure suppressed on it.
+                                    if (e instanceof VirtualMachineError || e instanceof ThreadDeath) {
+                                        try {
+                                            e.addSuppressed(initializationFailure);
+                                        } catch (final Throwable ignored) { //NOSONAR
+                                            // Recording context must not replace the fatal error, even if it runs out of memory.
+                                        }
+
+                                        initializationFailure = e;
+                                    } else if (!Arrays.asList(initializationFailure.getSuppressed()).contains(e)) {
+                                        initializationFailure.addSuppressed(e);
+                                    }
                                 }
                             } finally {
                                 // A supplier can catch recursive-access failure and return a source.
@@ -287,13 +461,30 @@ public abstract class BooleanIterator extends ImmutableIterator<Boolean> {
                     }
                 }
 
-                if (initializationFailure instanceof RuntimeException) {
-                    throw (RuntimeException) initializationFailure;
-                } else if (initializationFailure != null) {
-                    throw (Error) initializationFailure;
+                if (initializationFailure != null) {
+                    // review 2026-11-26: rethrow the cached failure as it is, including a sneaky checked exception.
+                    throw BooleanIterator.<RuntimeException> rethrowDeferredFailure(initializationFailure);
                 }
             }
         };
+    }
+
+    /**
+     * Rethrows a failure cached by a {@link #defer(Supplier)} iterator as it is: the same {@code RuntimeException},
+     * {@code Error} or checked exception (one the supplier threw without declaring it) instance.
+     *
+     * <p>The declared {@code RuntimeException} return only lets call sites write {@code throw rethrowDeferredFailure(t);};
+     * this method never returns normally.</p>
+     *
+     * @param <X> the type the caller pretends {@code failure} has; erased, so nothing is checked at run time
+     * @param failure the cached failure; must not be {@code null}
+     * @return never returns
+     * @throws X always - {@code failure} itself
+     */
+    @SuppressWarnings("unchecked")
+    private static <X extends Throwable> RuntimeException rethrowDeferredFailure(final Throwable failure) throws X {
+        // review 2026-11-26: same as StreamBase.rethrowCachedFailure (package-private in util.stream, so not reachable here).
+        throw (X) failure;
     }
 
     /**
@@ -329,9 +520,19 @@ public abstract class BooleanIterator extends ImmutableIterator<Boolean> {
     /**
      * Returns a {@code BooleanIterator} that generates values while a condition is {@code true}.
      * The {@code hasNext} supplier is called at most once per element; its result is cached
-     * until the next call to {@code nextBoolean()}. Once {@code hasNext} has returned {@code false} the
+     * until {@code nextBoolean()} produces an element. Once {@code hasNext} has returned {@code false} the
      * iterator is permanently exhausted: the condition is never re-evaluated, so the iterator does not
      * resume even if the state it inspects changes later.
+     *
+     * <p><b>When {@code supplier} throws:</b> the answer of {@code hasNext} is cached until {@code nextBoolean()} has
+     * produced an element, so the next call asks {@code supplier} again for the same slot without consulting
+     * {@code hasNext} again. That suits a stateful {@code hasNext} combined with a supplier that fails transiently.
+     * It also means that a supplier which advances a source of its own and then throws leaves {@code hasNext()}
+     * reporting {@code true} although that source may be exhausted, and a caller that swallows the exception and
+     * loops on {@code hasNext()} may never terminate: the failure of such a supplier should not be retried. This
+     * differs from {@link BiIterator#generate(java.util.function.BooleanSupplier, java.util.function.Consumer)} and
+     * {@link TriIterator#generate(java.util.function.BooleanSupplier, java.util.function.Consumer)}, where a failing
+     * call consumes the slot and {@code hasNext} is asked again.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -359,15 +560,28 @@ public abstract class BooleanIterator extends ImmutableIterator<Boolean> {
         N.checkArgNotNull(hasNext, cs.hasNext);
         N.checkArgNotNull(supplier, cs.supplier);
 
-        return new BooleanIterator() {
+        // Named local class with explicit constructor parameters avoids synthetic val$ capture fields, allowing cleared fields to be GC'd.
+        final class ConditionalGeneratorIterator extends BooleanIterator {
+            private BooleanSupplier hasNextSupplier;
+            private BooleanSupplier valueSupplier;
             private boolean hasNextCached = false;
             private boolean hasNextValue = false;
+
+            ConditionalGeneratorIterator(final BooleanSupplier hasNextSupplier, final BooleanSupplier valueSupplier) {
+                this.hasNextSupplier = hasNextSupplier;
+                this.valueSupplier = valueSupplier;
+            }
 
             @Override
             public boolean hasNext() {
                 if (!hasNextCached) {
-                    hasNextValue = hasNext.getAsBoolean();
+                    hasNextValue = hasNextSupplier.getAsBoolean();
                     hasNextCached = true;
+
+                    if (!hasNextValue) {
+                        hasNextSupplier = null;
+                        valueSupplier = null;
+                    }
                 }
                 return hasNextValue;
             }
@@ -382,10 +596,15 @@ public abstract class BooleanIterator extends ImmutableIterator<Boolean> {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
+                // Clear the cached condition only after the value supplier succeeds so a transient failure
+                // does not discard an already-approved element slot or re-invoke a stateful hasNext supplier.
+                final boolean val = valueSupplier.getAsBoolean();
                 hasNextCached = false;
-                return supplier.getAsBoolean();
+                return val;
             }
-        };
+        }
+
+        return new ConditionalGeneratorIterator(hasNext, supplier);
     }
 
     /**
@@ -425,6 +644,7 @@ public abstract class BooleanIterator extends ImmutableIterator<Boolean> {
 
     /**
      * Returns a new {@code BooleanIterator} that skips the first {@code n} elements.
+     * Skipping is performed lazily on the first traversal operation of the returned iterator.
      * If {@code n} is greater than the number of remaining elements, all elements are skipped.
      *
      * <p><b>Usage Examples:</b></p>
@@ -435,30 +655,41 @@ public abstract class BooleanIterator extends ImmutableIterator<Boolean> {
      * }</pre>
      *
      * @param n the number of elements to skip; must be non-negative
-     * @return this iterator unchanged if {@code n == 0}, otherwise a new {@code BooleanIterator}
+     * @return this iterator unchanged if {@code n == 0} or this iterator is {@link #EMPTY}, otherwise a new {@code BooleanIterator}
      *         with the first {@code n} elements skipped
      * @throws IllegalArgumentException if {@code n} is negative.
      */
     public BooleanIterator skip(final long n) throws IllegalArgumentException {
         N.checkArgNotNegative(n, cs.n);
 
-        if (n == 0) {
+        if (n == 0 || this == EMPTY) {
             return this;
         }
 
         final BooleanIterator iter = this;
 
         return new BooleanIterator() {
-            private boolean skipped = false;
             private long remaining = n;
+
+            private boolean skipRemaining() {
+                while (remaining > 0) {
+                    if (!iter.hasNext()) {
+                        // Latch the skip once the source runs out (as r148 did): a source that reports more
+                        // elements later is not skipped again. Progress made before a throwing next() is kept.
+                        remaining = 0;
+                        return false;
+                    }
+
+                    iter.nextBoolean();
+                    remaining--;
+                }
+
+                return true;
+            }
 
             @Override
             public boolean hasNext() {
-                if (!skipped) {
-                    skip();
-                }
-
-                return iter.hasNext();
+                return skipRemaining() && iter.hasNext();
             }
 
             /**
@@ -474,13 +705,50 @@ public abstract class BooleanIterator extends ImmutableIterator<Boolean> {
                 return iter.nextBoolean();
             }
 
-            private void skip() {
-                while (remaining > 0 && iter.hasNext()) {
-                    iter.nextBoolean();
-                    remaining--;
+            @Override
+            public boolean[] toArray() {
+                if (!skipRemaining()) {
+                    return N.EMPTY_BOOLEAN_ARRAY;
                 }
 
-                skipped = true;
+                return iter.toArray();
+            }
+
+            @Override
+            public BooleanList toList() {
+                if (!skipRemaining()) {
+                    return new BooleanList();
+                }
+
+                return iter.toList();
+            }
+
+            @Override
+            public long count() {
+                if (!skipRemaining()) {
+                    return 0;
+                }
+
+                return iter.count();
+            }
+
+            @Override
+            public <E extends Exception> void foreachRemaining(final Throwables.BooleanConsumer<E> action) throws IllegalArgumentException, E {
+                N.checkArgNotNull(action, cs.action);
+
+                if (skipRemaining()) {
+                    iter.foreachRemaining(action);
+                }
+            }
+
+            @Override
+            public <E extends Exception> void foreachIndexed(final Throwables.IntBooleanConsumer<E> action)
+                    throws IllegalArgumentException, IllegalStateException, E {
+                N.checkArgNotNull(action, cs.action);
+
+                if (skipRemaining()) {
+                    iter.foreachIndexed(action);
+                }
             }
         };
     }
@@ -498,21 +766,26 @@ public abstract class BooleanIterator extends ImmutableIterator<Boolean> {
      * }</pre>
      *
      * @param count the maximum number of elements to return; must be non-negative
-     * @return an empty iterator if {@code count == 0}, otherwise a new {@code BooleanIterator}
+     * @return {@link #EMPTY} if {@code count == 0} or this iterator is {@link #EMPTY}, otherwise a new {@code BooleanIterator}
      *         limited to at most {@code count} elements
      * @throws IllegalArgumentException if {@code count} is negative.
      */
     public BooleanIterator limit(final long count) throws IllegalArgumentException {
         N.checkArgNotNegative(count, cs.count);
 
-        if (count == 0) {
+        if (count == 0 || this == EMPTY) {
             return BooleanIterator.EMPTY;
         }
 
-        final BooleanIterator iter = this;
+        // Named local class with explicit constructor parameters avoids synthetic val$ capture fields, allowing cleared fields to be GC'd.
+        final class LimitIterator extends BooleanIterator {
+            private BooleanIterator iter;
+            private long cnt;
 
-        return new BooleanIterator() {
-            private long cnt = count;
+            LimitIterator(final BooleanIterator iter, final long cnt) {
+                this.iter = iter;
+                this.cnt = cnt;
+            }
 
             @Override
             public boolean hasNext() {
@@ -530,15 +803,23 @@ public abstract class BooleanIterator extends ImmutableIterator<Boolean> {
                 }
 
                 final boolean result = iter.nextBoolean();
-                cnt--;
+                if (--cnt == 0) {
+                    iter = null;
+                }
                 return result;
             }
-        };
+        }
+
+        return new LimitIterator(this, count);
     }
 
     /**
      * Returns a new {@code BooleanIterator} containing only elements that satisfy the given predicate.
      * Elements that do not match the predicate are skipped.
+     *
+     * <p>Exhaustion is latched: once {@code hasNext()} of the returned iterator has returned {@code false},
+     * it stays exhausted and this iterator is not polled again, even if this iterator would later yield
+     * more elements (for example a wrapped queue-backed iterator that is refilled after it ran dry).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -548,28 +829,46 @@ public abstract class BooleanIterator extends ImmutableIterator<Boolean> {
      * }</pre>
      *
      * @param predicate the predicate to test each element
-     * @return a new {@code BooleanIterator} containing only elements that satisfy the predicate
+     * @return {@link #EMPTY} if this iterator is {@link #EMPTY}, otherwise a new {@code BooleanIterator} containing only elements that satisfy the predicate
      * @throws IllegalArgumentException if {@code predicate} is {@code null}.
      */
     public BooleanIterator filter(final BooleanPredicate predicate) throws IllegalArgumentException {
         N.checkArgNotNull(predicate, cs.predicate);
 
-        final BooleanIterator iter = this;
+        if (this == EMPTY) {
+            return EMPTY;
+        }
 
-        return new BooleanIterator() {
+        // Named local class with explicit constructor parameters avoids synthetic val$ capture fields, allowing cleared fields to be GC'd.
+        final class FilterIterator extends BooleanIterator {
+            private BooleanIterator iter;
+            private BooleanPredicate pred;
             private boolean hasNext = false;
+            private boolean exhausted = false;
             private boolean next = false;
+
+            FilterIterator(final BooleanIterator iter, final BooleanPredicate pred) {
+                this.iter = iter;
+                this.pred = pred;
+            }
 
             @Override
             public boolean hasNext() {
-                if (!hasNext) {
+                if (!hasNext && !exhausted) {
                     while (iter.hasNext()) {
                         next = iter.nextBoolean();
 
-                        if (predicate.test(next)) {
+                        if (pred.test(next)) {
                             hasNext = true;
                             break;
                         }
+                    }
+
+                    // Latch exhaustion and release upstream references once the source runs dry.
+                    if (!hasNext) {
+                        exhausted = true;
+                        iter = null;
+                        pred = null;
                     }
                 }
 
@@ -590,14 +889,16 @@ public abstract class BooleanIterator extends ImmutableIterator<Boolean> {
 
                 return next;
             }
-        };
+        }
+
+        return new FilterIterator(this, predicate);
     }
 
     /**
      * Converts the remaining elements to a boolean array.
      *
      * <p>This method consumes the iterator. After calling this method, the iterator
-     * will be empty (hasNext() returns false). If the iterator is already empty,
+     * will be empty ({@code hasNext()} returns {@code false}). If the iterator is already empty,
      * returns an empty array.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -617,11 +918,11 @@ public abstract class BooleanIterator extends ImmutableIterator<Boolean> {
     }
 
     /**
-     * Converts the remaining elements to a BooleanList.
+     * Converts the remaining elements to a {@link BooleanList}.
      *
      * <p>This method consumes the iterator. After calling this method, the iterator
-     * will be empty (hasNext() returns false). If the iterator is already empty,
-     * returns an empty BooleanList.</p>
+     * will be empty ({@code hasNext()} returns {@code false}). If the iterator is already empty,
+     * returns an empty {@link BooleanList}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -642,6 +943,35 @@ public abstract class BooleanIterator extends ImmutableIterator<Boolean> {
         }
 
         return list;
+    }
+
+    /**
+     * Returns the number of remaining elements in this iterator.
+     * This method consumes all remaining elements without boxing overhead.
+     *
+     * <p><b>Warning:</b> This method consumes the iterator. After calling this method,
+     * the iterator will be exhausted and {@link #hasNext()} will return {@code false}.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * BooleanIterator iter = BooleanIterator.of(true, false, true);
+     * iter.nextBoolean();              // skips first element
+     * long remaining = iter.count();   // 2
+     * }</pre>
+     *
+     * @return the number of remaining elements; {@code 0} if the iterator is already exhausted
+     */
+    @Beta
+    @Override
+    public long count() {
+        long count = 0;
+
+        while (hasNext()) {
+            nextBoolean();
+            count++;
+        }
+
+        return count;
     }
 
     /**
@@ -696,7 +1026,7 @@ public abstract class BooleanIterator extends ImmutableIterator<Boolean> {
      * // Produces: [10]=true, [11]=false
      * }</pre>
      *
-     * <p>The returned iterator throws ArithmeticException when traversal would assign an index greater than Long.MAX_VALUE.</p>
+     * <p>The returned iterator throws {@link ArithmeticException} when traversal would assign an index greater than {@link Long#MAX_VALUE}.</p>
      *
      * @param startIndex the starting index value; must be non-negative
      * @return an {@link ObjIterator} of {@link IndexedBoolean} elements with indices starting at {@code startIndex}
@@ -705,6 +1035,10 @@ public abstract class BooleanIterator extends ImmutableIterator<Boolean> {
     @Beta
     public ObjIterator<IndexedBoolean> indexed(final long startIndex) throws IllegalArgumentException {
         N.checkArgNotNegative(startIndex, cs.startIndex);
+
+        if (this == EMPTY) {
+            return ObjIterator.empty();
+        }
 
         final BooleanIterator iter = this;
 

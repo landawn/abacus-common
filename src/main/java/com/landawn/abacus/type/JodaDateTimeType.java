@@ -80,8 +80,9 @@ public class JodaDateTimeType extends AbstractJodaDateTimeType<DateTime> {
      *   <li>{@link java.util.Date}: converted using the date's time in milliseconds</li>
      *   <li>{@link ReadableDateTime} ({@code DateTime}, {@code MutableDateTime}): copied at the same instant with the
      *       argument's own time zone and chronology preserved, so a {@code DateTime} argument comes back {@code equals}
-     *       to itself (a Joda {@code Instant}, which carries no zone, is not covered by this bullet and yields a
-     *       default-zone result like the other branches)</li>
+     *       to itself</li>
+     *   <li>Other {@link org.joda.time.ReadableInstant} (such as Joda {@code Instant}) and {@link java.util.Calendar}:
+     *       converted from their epoch-millisecond value in the default time zone</li>
      *   <li>{@code null}: returns {@code null}</li>
      *   <li>Any other type: converted to string via {@link N#stringOf(Object)} and then parsed via {@link #valueOf(String)}</li>
      * </ul>
@@ -97,10 +98,20 @@ public class JodaDateTimeType extends AbstractJodaDateTimeType<DateTime> {
         } else if (obj instanceof java.util.Date) {
             return new DateTime(((java.util.Date) obj).getTime());
         } else if (obj instanceof ReadableDateTime) {
-            // Copy zone + chronology instead of round-tripping through ISO text, which re-zones to the default
-            // zone. A bare Joda Instant deliberately stays on the string path: it has no zone, and new DateTime(instant)
-            // would answer in UTC while every other branch of this method answers in the default zone.
+            // Copy zone + chronology instead of round-tripping through ISO text, which re-zones to the default zone.
             return new DateTime(obj);
+        } else if (obj instanceof org.joda.time.ReadableInstant readableInstant) {
+            // A bare Joda Instant carries no zone: construct in the default zone from epoch millis (new DateTime(instant)
+            // would answer in UTC, whereas string round-tripping fails outside years 0000..9999).
+            return new DateTime(readableInstant.getMillis());
+        } else if (obj instanceof java.util.Calendar cal) {
+            return new DateTime(cal.getTimeInMillis());
+        } else if (obj instanceof java.time.Instant instant) {
+            return new DateTime(Utils.toEpochMilli(instant, obj));
+        } else if (obj instanceof java.time.OffsetDateTime odt) {
+            return new DateTime(Utils.toEpochMilli(odt.toInstant(), obj));
+        } else if (obj instanceof java.time.ZonedDateTime zdt) {
+            return new DateTime(Utils.toEpochMilli(zdt.toInstant(), obj));
         }
 
         return obj == null ? null : valueOf(N.stringOf(obj));

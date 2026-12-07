@@ -14,18 +14,18 @@
 package com.landawn.abacus.util.function;
 
 import com.landawn.abacus.util.Throwables;
-import com.landawn.abacus.util.Throwables.TernaryOperator;
 
 /**
  * Represents an operation upon three {@code boolean} operands and producing a {@code boolean} result.
- * This is the primitive type specialization of {@link TernaryOperator} for {@code boolean}.
+ * This is the three-arity primitive type specialization analogous to {@link BooleanBinaryOperator}.
  *
  * <p>This is a functional interface whose functional method is {@link #applyAsBoolean(boolean, boolean, boolean)}.
  *
  * <p>Refer to JDK API documentation at: <a href="https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/function/package-summary.html">https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/function/package-summary.html</a></p>
  *
- * @see TernaryOperator
  * @see BooleanBinaryOperator
+ * @see BooleanUnaryOperator
+ * @see Throwables.BooleanTernaryOperator
  */
 @FunctionalInterface
 public interface BooleanTernaryOperator extends Throwables.BooleanTernaryOperator<RuntimeException> { //NOSONAR

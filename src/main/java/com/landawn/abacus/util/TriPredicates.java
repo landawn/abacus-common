@@ -26,6 +26,7 @@ import com.landawn.abacus.util.function.TriPredicate;
  * declare checked exceptions. For one- and two-argument predicates see {@link Predicates} and
  * {@link BiPredicates}.</p>
  *
+ * @see TriPredicate
  * @see Fn
  * @see Fnn
  * @see Predicates
@@ -59,8 +60,9 @@ public final class TriPredicates {
      * @param <A> the type of the first argument to the predicate
      * @param <B> the type of the second argument to the predicate
      * @param <C> the type of the third argument to the predicate
-     * @return a TriPredicate that always returns true
+     * @return a TriPredicate that always returns {@code true}
      */
+    @SuppressWarnings("unchecked")
     public static <A, B, C> TriPredicate<A, B, C> alwaysTrue() {
         return ALWAYS_TRUE;
     }
@@ -78,8 +80,9 @@ public final class TriPredicates {
      * @param <A> the type of the first argument to the predicate
      * @param <B> the type of the second argument to the predicate
      * @param <C> the type of the third argument to the predicate
-     * @return a TriPredicate that always returns false
+     * @return a TriPredicate that always returns {@code false}
      */
+    @SuppressWarnings("unchecked")
     public static <A, B, C> TriPredicate<A, B, C> alwaysFalse() {
         return ALWAYS_FALSE;
     }

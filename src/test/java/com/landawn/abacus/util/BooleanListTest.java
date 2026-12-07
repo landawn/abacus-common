@@ -2032,4 +2032,264 @@ public class BooleanListTest extends BooleanListTestSupport {
         list.forEach(2, -1, seen::add);
         assertEquals(List.of(false, false, true), seen);
     }
+
+    @Test
+    public void testToSetAndToMultiset_AllBranchesAndOrdering() {
+        assertTrue(new BooleanList().toSet().isEmpty());
+        assertEquals(java.util.Set.of(true), BooleanList.repeat(true, 20).toSet());
+        assertEquals(java.util.Set.of(false), BooleanList.repeat(false, 20).toSet());
+        assertEquals(java.util.Set.of(true, false), BooleanList.of(true, true, false, true).toSet());
+        assertEquals(java.util.Set.of(false, true), BooleanList.of(false, false, true, false).toSet(1, 4));
+        assertEquals(java.util.Set.of(false), BooleanList.of(true, false, false, true).toSet(1, 3));
+        assertThrows(IndexOutOfBoundsException.class, () -> BooleanList.of(true, false).toSet(0, 3));
+
+        final BooleanList trueFirst = BooleanList.of(true, true, false, true);
+        final Multiset<Boolean> orderedTrueFirst = trueFirst.toMultiset(0, 4, ignored -> new Multiset<>(() -> new java.util.LinkedHashMap<>()));
+        assertEquals(List.of(Boolean.TRUE, Boolean.FALSE), new ArrayList<>(orderedTrueFirst.elementSet()));
+        assertEquals(3, orderedTrueFirst.getCount(Boolean.TRUE));
+        assertEquals(1, orderedTrueFirst.getCount(Boolean.FALSE));
+
+        final BooleanList falseFirst = BooleanList.of(false, true, false, false);
+        final Multiset<Boolean> orderedFalseFirst = falseFirst.toMultiset(0, 4, ignored -> new Multiset<>(() -> new java.util.LinkedHashMap<>()));
+        assertEquals(List.of(Boolean.FALSE, Boolean.TRUE), new ArrayList<>(orderedFalseFirst.elementSet()));
+        assertEquals(3, orderedFalseFirst.getCount(Boolean.FALSE));
+        assertEquals(1, orderedFalseFirst.getCount(Boolean.TRUE));
+
+        final Multiset<Boolean> prefilled = new Multiset<>();
+        prefilled.add(Boolean.TRUE, Integer.MAX_VALUE);
+        assertThrows(IllegalArgumentException.class, () -> BooleanList.of(true).toMultiset(ignored -> prefilled));
+    }
+
+    @Test
+    public void testSortAndReverseSort_UniformAndMixed() {
+        final BooleanList allTrue = BooleanList.of(true, true, true, true);
+        allTrue.sort();
+        assertArrayEquals(new boolean[] { true, true, true, true }, allTrue.toArray());
+        allTrue.reverseSort();
+        assertArrayEquals(new boolean[] { true, true, true, true }, allTrue.toArray());
+
+        final BooleanList allFalse = BooleanList.of(false, false, false, false);
+        allFalse.sort();
+        assertArrayEquals(new boolean[] { false, false, false, false }, allFalse.toArray());
+        allFalse.reverseSort();
+        assertArrayEquals(new boolean[] { false, false, false, false }, allFalse.toArray());
+
+        final BooleanList single = BooleanList.of(false);
+        single.reverseSort();
+        assertArrayEquals(new boolean[] { false }, single.toArray());
+    }
+
+    @Test
+    public void testRemoveAllOccurrencesAndReplaceAll_EdgeCases() throws Exception {
+        final BooleanList absent = BooleanList.of(true, true, true);
+        assertFalse(absent.removeAllOccurrences(false));
+        assertArrayEquals(new boolean[] { true, true, true }, absent.toArray());
+
+        final BooleanList prefixKept = BooleanList.of(false, false, true, false, true);
+        assertTrue(prefixKept.removeAllOccurrences(true));
+        assertArrayEquals(new boolean[] { false, false, false }, prefixKept.toArray());
+
+        final BooleanList allRemoved = BooleanList.of(true, true);
+        assertTrue(allRemoved.removeAllOccurrences(true));
+        assertTrue(allRemoved.isEmpty());
+
+        final BooleanList sameReplace = BooleanList.of(true, false, true, true);
+        assertEquals(3, sameReplace.replaceAll(true, true));
+        assertEquals(1, sameReplace.replaceAll(false, false));
+        assertArrayEquals(new boolean[] { true, false, true, true }, sameReplace.toArray());
+
+        final BooleanList emptyRandom = BooleanList.random(0);
+        assertTrue(emptyRandom.isEmpty());
+        assertSame(N.EMPTY_BOOLEAN_ARRAY, emptyRandom.internalArray());
+
+        final java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+        try (java.io.ObjectOutputStream oos = new java.io.ObjectOutputStream(baos)) {
+            oos.writeObject(new BooleanList(16));
+        }
+        final BooleanList deserialized;
+        try (java.io.ObjectInputStream ois = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(baos.toByteArray()))) {
+            deserialized = (BooleanList) ois.readObject();
+        }
+        assertTrue(deserialized.isEmpty());
+        assertSame(N.EMPTY_BOOLEAN_ARRAY, deserialized.internalArray());
+    }
+
+    @Test
+    public void testSymmetricDifferenceLengthOverflowThrowsOutOfMemoryError() {
+        // Two MAX_ARRAY_SIZE-scale counts whose sum exceeds Integer.MAX_VALUE must throw OutOfMemoryError,
+        // not wrap negative and throw NegativeArraySizeException.
+        assertThrows(OutOfMemoryError.class, () -> BooleanList.checkSymmetricDifferenceLength(0, 1_500_000_000, 1_500_000_000, 0));
+        assertThrows(OutOfMemoryError.class, () -> BooleanList.checkSymmetricDifferenceLength(BooleanList.MAX_ARRAY_SIZE, 0, 0, 1));
+        assertEquals(BooleanList.MAX_ARRAY_SIZE, BooleanList.checkSymmetricDifferenceLength(BooleanList.MAX_ARRAY_SIZE, 0, 0, 0));
+        assertEquals(0, BooleanList.checkSymmetricDifferenceLength(5, 7, 5, 7));
+        assertEquals(4, BooleanList.checkSymmetricDifferenceLength(1, 3, 4, 2));
+
+        // Verify symmetricDifference functional behavior remains intact.
+        assertArrayEquals(new boolean[] { true, false }, BooleanList.of(true, true, false).symmetricDifference(BooleanList.of(true, false, false)).toArray());
+        assertTrue(BooleanList.of(true, false).symmetricDifference(BooleanList.of(false, true)).isEmpty());
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testTrimToSizeEmptyReusesSharedEmptyArray() {
+        final BooleanList trimmedEmpty = new BooleanList(8);
+        assertSame(trimmedEmpty, trimmedEmpty.trimToSize());
+        assertTrue(trimmedEmpty.isEmpty());
+        assertSame(N.EMPTY_BOOLEAN_ARRAY, trimmedEmpty.internalArray());
+
+        // Still usable after trimming to the shared empty array, which must stay untouched.
+        trimmedEmpty.add(true);
+        assertArrayEquals(new boolean[] { true }, trimmedEmpty.toArray());
+        assertEquals(0, N.EMPTY_BOOLEAN_ARRAY.length);
+
+        final BooleanList cleared = BooleanList.of(true, false, true);
+        cleared.clear();
+        cleared.trimToSize();
+        assertSame(N.EMPTY_BOOLEAN_ARRAY, cleared.internalArray());
+
+        final BooleanList nonEmpty = new BooleanList(16);
+        nonEmpty.add(true);
+        nonEmpty.add(false);
+        nonEmpty.trimToSize();
+        assertEquals(2, nonEmpty.internalArray().length);
+        assertArrayEquals(new boolean[] { true, false }, nonEmpty.toArray());
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testRemoveLastClearsVacatedSlot() {
+        final BooleanList list = BooleanList.of(false, true, true);
+        final boolean[] raw = list.internalArray();
+        assertTrue(list.removeLast());
+        assertEquals(2, list.size());
+        assertFalse(raw[2]);
+        assertSame(raw, list.internalArray());
+
+        assertTrue(list.removeLast());
+        assertFalse(raw[1]);
+        assertFalse(list.removeLast());
+        assertTrue(list.isEmpty());
+        assertThrows(NoSuchElementException.class, list::removeLast);
+    }
+
+    @Test
+    public void testSwapSameAndDistinctIndices() {
+        final BooleanList list = BooleanList.of(true, false, false);
+        list.swap(0, 0);
+        list.swap(1, 1);
+        assertArrayEquals(new boolean[] { true, false, false }, list.toArray());
+
+        list.swap(0, 2);
+        assertArrayEquals(new boolean[] { false, false, true }, list.toArray());
+
+        assertThrows(IndexOutOfBoundsException.class, () -> list.swap(-1, -1));
+        assertThrows(IndexOutOfBoundsException.class, () -> list.swap(3, 3));
+        assertThrows(IndexOutOfBoundsException.class, () -> list.swap(-1, 0));
+        assertThrows(IndexOutOfBoundsException.class, () -> list.swap(0, 3));
+        assertArrayEquals(new boolean[] { false, false, true }, list.toArray());
+    }
+
+    @Test
+    public void testRemoveAllAndRetainAll_EmptyReceiverOrArgumentEarlyExit() {
+        // Empty receiver with a non-empty argument: batchRemove returns 0 before looking at the argument.
+        final BooleanList empty = new BooleanList();
+        assertFalse(empty.removeAll(BooleanList.of(true, false)));
+        assertFalse(empty.retainAll(BooleanList.of(true, false)));
+        assertFalse(empty.removeAll(new boolean[] { true, false }));
+        assertFalse(empty.retainAll(new boolean[] { true, false }));
+        assertFalse(empty.removeAll(empty));
+        assertFalse(empty.retainAll(empty));
+        assertFalse(empty.removeAll((BooleanList) null));
+        assertFalse(empty.retainAll((BooleanList) null));
+        assertFalse(empty.removeAll((boolean[]) null));
+        assertFalse(empty.retainAll((boolean[]) null));
+        assertTrue(empty.isEmpty());
+        empty.add(true);
+        assertArrayEquals(new boolean[] { true }, empty.toArray());
+
+        // Empty or null argument: removeAll leaves the list unchanged; retainAll removes every element.
+        final BooleanList list = BooleanList.of(true, false, false);
+        assertFalse(list.removeAll(new BooleanList()));
+        assertFalse(list.removeAll((BooleanList) null));
+        assertFalse(list.removeAll(new boolean[0]));
+        assertFalse(list.removeAll((boolean[]) null));
+        assertArrayEquals(new boolean[] { true, false, false }, list.toArray());
+
+        assertTrue(list.retainAll(new BooleanList()));
+        assertTrue(list.isEmpty());
+        assertFalse(list.retainAll(new BooleanList()));
+
+        assertTrue(BooleanList.of(true, false).retainAll((BooleanList) null));
+        assertTrue(BooleanList.of(true, false).retainAll(new boolean[0]));
+        assertTrue(BooleanList.of(true, false).retainAll((boolean[]) null));
+
+        final BooleanList cleared = BooleanList.of(true, false);
+        assertTrue(cleared.retainAll(new boolean[0]));
+        assertEquals(0, cleared.size());
+        cleared.add(false);
+        assertArrayEquals(new boolean[] { false }, cleared.toArray());
+    }
+
+    @Test
+    public void testSelfReferenceSetAndBatchOperations() {
+        final BooleanList nonEmpty = BooleanList.of(true, false, true, false);
+        assertTrue(nonEmpty.containsAll(nonEmpty));
+        assertFalse(nonEmpty.retainAll(nonEmpty));
+        assertArrayEquals(new boolean[] { true, false, true, false }, nonEmpty.toArray());
+
+        final BooleanList inter = nonEmpty.intersection(nonEmpty);
+        assertNotSame(nonEmpty, inter);
+        assertArrayEquals(new boolean[] { true, false, true, false }, inter.toArray());
+        assertTrue(nonEmpty.difference(nonEmpty).isEmpty());
+        assertTrue(nonEmpty.symmetricDifference(nonEmpty).isEmpty());
+
+        assertTrue(nonEmpty.removeAll(nonEmpty));
+        assertTrue(nonEmpty.isEmpty());
+        assertFalse(nonEmpty.removeAll(nonEmpty));
+        assertFalse(nonEmpty.retainAll(nonEmpty));
+        assertTrue(nonEmpty.containsAll(nonEmpty));
+        assertTrue(nonEmpty.intersection(nonEmpty).isEmpty());
+        assertTrue(nonEmpty.difference(nonEmpty).isEmpty());
+        assertTrue(nonEmpty.symmetricDifference(nonEmpty).isEmpty());
+    }
+
+    @Test
+    public void testAddAllReplaceRangeGrowthAndSinglePassSplit() {
+        final BooleanList grownViaList = new BooleanList(2);
+        grownViaList.add(true);
+        grownViaList.add(false);
+        assertTrue(grownViaList.addAll(1, BooleanList.of(false, true, true, false)));
+        assertArrayEquals(new boolean[] { true, false, true, true, false, false }, grownViaList.toArray());
+
+        final BooleanList grownViaArray = new BooleanList(2);
+        grownViaArray.add(false);
+        grownViaArray.add(true);
+        assertTrue(grownViaArray.addAll(1, new boolean[] { true, true, false, true }));
+        assertArrayEquals(new boolean[] { false, true, true, false, true, true }, grownViaArray.toArray());
+
+        final BooleanList replacedList = new BooleanList(3);
+        replacedList.add(true);
+        replacedList.add(false);
+        replacedList.add(true);
+        replacedList.replaceRange(1, 2, BooleanList.of(false, false, true, true, false));
+        assertArrayEquals(new boolean[] { true, false, false, true, true, false, true }, replacedList.toArray());
+
+        final BooleanList replacedArray = new BooleanList(3);
+        replacedArray.add(false);
+        replacedArray.add(true);
+        replacedArray.add(false);
+        replacedArray.replaceRange(0, 1, new boolean[] { true, false, true, true, false });
+        assertArrayEquals(new boolean[] { true, false, true, true, false, true, false }, replacedArray.toArray());
+
+        final BooleanList toSplit = BooleanList.of(true, false, true, true, false, false, true);
+        assertThrows(IllegalArgumentException.class, () -> toSplit.split(0, 4, 0));
+        assertThrows(IllegalArgumentException.class, () -> toSplit.split(0, 4, -2));
+        assertTrue(toSplit.split(3, 3, 2).isEmpty());
+
+        final List<BooleanList> chunks = toSplit.split(1, 6, 2);
+        assertEquals(3, chunks.size());
+        assertArrayEquals(new boolean[] { false, true }, chunks.get(0).toArray());
+        assertArrayEquals(new boolean[] { true, false }, chunks.get(1).toArray());
+        assertArrayEquals(new boolean[] { false }, chunks.get(2).toArray());
+    }
 }

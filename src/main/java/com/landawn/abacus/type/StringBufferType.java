@@ -14,6 +14,9 @@
 
 package com.landawn.abacus.type;
 
+import java.io.IOException;
+import java.util.Objects;
+
 /**
  * Type handler for {@link StringBuffer} objects, providing conversion between StringBuffer and its string representation.
  */
@@ -86,8 +89,8 @@ public class StringBufferType extends AbstractCharSequenceType<StringBuffer> {
      * }</pre>
      *
      * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
+     * a value of this type ({@code null} yields {@code null}, while {@code ""} yields an empty {@code StringBuffer}).
+     * Strings produced by {@link Object#toString()} on arbitrary types are not guaranteed to be parseable in this way.</p>
      *
      * @param str the string to convert to a StringBuffer
      * @return a new StringBuffer containing the string content, or {@code null} if str is null
@@ -97,6 +100,32 @@ public class StringBufferType extends AbstractCharSequenceType<StringBuffer> {
     @Override
     public StringBuffer valueOf(final String str) {
         return str == null ? null : new StringBuffer(str);
+    }
+
+    @Override
+    public StringBuffer valueOf(final char[] cbuf, final int offset, final int length) throws IndexOutOfBoundsException {
+        if (cbuf == null) {
+            return null;
+        }
+
+        Objects.checkFromIndexSize(offset, length, cbuf.length);
+        return new StringBuffer(length).append(cbuf, offset, length);
+    }
+
+    @Override
+    public StringBuffer valueOf(final Object obj) {
+        if (obj == null) {
+            return null;
+        } else if (obj instanceof CharSequence cs) {
+            return new StringBuffer(cs);
+        }
+
+        return super.valueOf(obj);
+    }
+
+    @Override
+    public void appendTo(final Appendable appendable, final StringBuffer x) throws NullPointerException, IOException {
+        appendable.append(x == null ? NULL_STRING : x);
     }
 
     /**

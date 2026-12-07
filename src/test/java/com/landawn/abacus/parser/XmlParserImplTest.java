@@ -1,5 +1,6 @@
 package com.landawn.abacus.parser;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -2446,10 +2447,11 @@ public class XmlParserImplTest extends TestBase {
         }
     }
 
-    // G010-01: with circularReferenceSupported a repeated object is written as an empty element, but pretty format put
-    // the closing line break + indentation into it, so an Object-typed value read back as that whitespace.
+    // G010-01: with circularReferenceSupported a repeated object is written as a null element (an empty element before
+    // the 2026-11-26 review fix, into which pretty format put the closing line break + indentation, so an Object-typed
+    // value read back as that whitespace).
     @Test
-    public void testSerialize_prettyCircularReferenceWritesEmptyElement() {
+    public void testSerialize_prettyCircularReferenceWritesNullElement() {
         final G010CircularObjectBean bean = new G010CircularObjectBean();
         bean.setName("n");
         bean.setSelf(bean);
@@ -2461,8 +2463,10 @@ public class XmlParserImplTest extends TestBase {
         final XmlSerConfig pretty = new XmlSerConfig().setCircularReferenceSupported(true).setPrettyFormat(true);
 
         final String prettyXml = staxParser.serialize(bean, pretty);
-        Assertions.assertEquals("<g010CircularObjectBean>\n    <name>n</name>\n    <self></self>\n    <attrs>\n        <map>\n            <loop></loop>\n"
-                + "            <k>v</k>\n        </map>\n    </attrs>\n</g010CircularObjectBean>", prettyXml);
+        Assertions.assertEquals(
+                "<g010CircularObjectBean>\n    <name>n</name>\n    <self isNull=\"true\" />\n    <attrs>\n        <map>\n            <loop isNull=\"true\" />\n"
+                        + "            <k>v</k>\n        </map>\n    </attrs>\n</g010CircularObjectBean>",
+                prettyXml);
 
         final String compactXml = staxParser.serialize(bean, compact);
 
@@ -4238,7 +4242,7 @@ public class XmlParserImplTest extends TestBase {
         sb.append("</chain>");
         final String xml = sb.toString();
 
-        // Cold (interpreted) frames of the recursive reader can overflow a default-size stack before the 1000-level
+        // Cold (interpreted) frames of the recursive reader can overflow a default-size stack before the depth
         // limit trips, so run on a thread whose stack is big enough for the depth limit to be what stops the parse.
         final Throwable[] failure = new Throwable[1];
         final Thread worker = new Thread(null, () -> {
@@ -4529,5 +4533,739 @@ public class XmlParserImplTest extends TestBase {
     @Test
     public void testMalformedTypeAttributeRejected() {
         assertNull(parser2.resolveTypeAttribute("List<String"));
+    }
+
+    public static class EmptySerializeFailBean {
+    }
+
+    @Data
+    public static class AtomicFailSerializeBean {
+        private String payload;
+        private EmptySerializeFailBean failing;
+    }
+
+    @Data
+    public static class OptionalContainerItemsBean {
+        private List<java.util.Optional<Integer>> jdkOptInts;
+        private List<Optional<TestBean>> abacusOptBeans;
+        private java.util.Optional<Integer>[] jdkOptIntArray;
+        private List<Nullable<Integer>> nullableInts;
+    }
+
+    @Data
+    public static class UntypedSingleListSlotBean {
+        private Object slot;
+        private java.util.Optional<Object> wrappedSlot;
+    }
+
+    @Test
+    public void testSerializeFailureStillRecyclesPooledWriterInFinally() {
+        final AtomicFailSerializeBean failingBean = new AtomicFailSerializeBean();
+        failingBean.setPayload("bufferedPrefix".repeat(100));
+        failingBean.setFailing(new EmptySerializeFailBean());
+        final XmlSerConfig failConfig = new XmlSerConfig().setFailOnEmptyBean(true);
+
+        // Drain the entire FIFO BufferedXmlWriter pool (capacity 64) so it is deterministically empty
+        // regardless of how many writers prior tests left pooled, then seed exactly one known instance.
+        final List<BufferedXmlWriter> drained = new ArrayList<>(72);
+        try {
+            for (int i = 0; i < 72; i++) {
+                drained.add(Objectory.createBufferedXmlWriter());
+            }
+            // Release one writer back into the empty pool and verify both Writer and OutputStream overloads return it in finally.
+            final BufferedXmlWriter expected = drained.remove(drained.size() - 1);
+            Objectory.recycle(expected);
+
+            final StringWriter sw = new StringWriter();
+            assertThrows(ParsingException.class, () -> staxParser.serialize(failingBean, failConfig, sw));
+            final BufferedXmlWriter afterWriterFailure = Objectory.createBufferedXmlWriter();
+            assertSame(expected, afterWriterFailure);
+            Objectory.recycle(afterWriterFailure);
+
+            final ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            assertThrows(ParsingException.class, () -> staxParser.serialize(failingBean, failConfig, baos));
+            final BufferedXmlWriter afterStreamFailure = Objectory.createBufferedXmlWriter();
+            assertSame(expected, afterStreamFailure);
+            Objectory.recycle(afterStreamFailure);
+        } finally {
+            for (final BufferedXmlWriter w : drained) {
+                Objectory.recycle(w);
+            }
+        }
+    }
+
+    @Test
+    public void testOptionalAndNullableContainerItemEdgeCasesStaxAndDom() {
+        final Type<List<java.util.Optional<Integer>>> jdkOptIntListType = new TypeReference<List<java.util.Optional<Integer>>>() {
+        }.type();
+        final Type<List<java.util.Optional<Object>>> jdkOptObjListType = new TypeReference<List<java.util.Optional<Object>>>() {
+        }.type();
+        final Type<List<Optional<Integer>>> abacusOptIntListType = new TypeReference<List<Optional<Integer>>>() {
+        }.type();
+        final Type<List<Nullable<Integer>>> nullableIntListType = new TypeReference<List<Nullable<Integer>>>() {
+        }.type();
+        final Type<List<java.util.Optional<TestBean>>> jdkOptBeanListType = new TypeReference<List<java.util.Optional<TestBean>>>() {
+        }.type();
+
+        for (final XmlParserImpl parser : Arrays.asList(staxParser, domParser)) {
+            // Empty scalar <e></e> and <e/> must become Optional.empty() on BOTH StAX and DOM, while isNull="true" stays null.
+            final List<java.util.Optional<Integer>> optInts = parser.deserialize("<list><e>5</e><e></e><e/><e isNull=\"true\"/></list>", jdkOptIntListType);
+            assertEquals(Arrays.asList(java.util.Optional.of(5), java.util.Optional.empty(), java.util.Optional.empty(), null), optInts);
+
+            // Typed empty scalar <e type="Integer"></e> into List<Optional<Object>>.
+            final List<java.util.Optional<Object>> optObjs = parser.deserialize("<list><e type=\"Integer\">5</e><e type=\"Integer\"></e></list>",
+                    jdkOptObjListType);
+            assertEquals(Arrays.asList(java.util.Optional.of(5), java.util.Optional.empty()), optObjs);
+
+            // u.Optional and u.Nullable empty scalar elements.
+            final List<Optional<Integer>> abacusOptInts = parser.deserialize("<list><e>7</e><e></e></list>", abacusOptIntListType);
+            assertEquals(Arrays.asList(Optional.of(7), Optional.empty()), abacusOptInts);
+
+            final List<Nullable<Integer>> nullableInts = parser.deserialize("<list><e>9</e><e></e></list>", nullableIntListType);
+            assertEquals(Arrays.asList(Nullable.of(9), Nullable.empty()), nullableInts);
+
+            // Structured Optional<Bean> items.
+            final List<java.util.Optional<TestBean>> optBeans = parser
+                    .deserialize("<list><testBean><name>alice</name><age>30</age></testBean><testBean isNull=\"true\"/></list>", jdkOptBeanListType);
+            assertEquals(2, optBeans.size());
+            assertTrue(optBeans.get(0).isPresent());
+            assertEquals("alice", optBeans.get(0).get().getName());
+            assertEquals(30, optBeans.get(0).get().getAge());
+            assertNull(optBeans.get(1));
+
+            // Element-by-element bean properties (List<Optional<Integer>>, List<u.Optional<TestBean>>, Optional<Integer>[], List<Nullable<Integer>>).
+            final String propsXml = "<optionalContainerItemsBean>" + "<jdkOptInts><e>1</e><e></e><e isNull=\"true\"/></jdkOptInts>"
+                    + "<abacusOptBeans><testBean><name>bob</name><age>42</age></testBean><testBean isNull=\"true\"/></abacusOptBeans>"
+                    + "<jdkOptIntArray><e>11</e><e></e></jdkOptIntArray>" + "<nullableInts><e>3</e><e></e></nullableInts>" + "</optionalContainerItemsBean>";
+            final OptionalContainerItemsBean props = parser.deserialize(propsXml, OptionalContainerItemsBean.class);
+            assertEquals(Arrays.asList(java.util.Optional.of(1), java.util.Optional.empty(), null), props.getJdkOptInts());
+            assertEquals(2, props.getAbacusOptBeans().size());
+            assertEquals("bob", props.getAbacusOptBeans().get(0).get().getName());
+            assertNull(props.getAbacusOptBeans().get(1));
+            assertEquals(2, props.getJdkOptIntArray().length);
+            assertEquals(java.util.Optional.of(11), props.getJdkOptIntArray()[0]);
+            assertEquals(java.util.Optional.empty(), props.getJdkOptIntArray()[1]);
+            assertEquals(Arrays.asList(Nullable.of(3), Nullable.empty()), props.getNullableInts());
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test
+    public void testSingleUntypedContainerChildReturnsMutableList() {
+        final String slotXml = "<untypedSingleListSlotBean><slot><list><e>a</e></list></slot></untypedSingleListSlotBean>";
+        final String wrappedXml = "<untypedSingleListSlotBean><wrappedSlot><list><e>a</e></list></wrappedSlot></untypedSingleListSlotBean>";
+
+        for (final XmlParserImpl parser : Arrays.asList(staxParser, domParser)) {
+            final UntypedSingleListSlotBean fromSlot = parser.deserialize(slotXml, UntypedSingleListSlotBean.class);
+            assertTrue(fromSlot.getSlot() instanceof List);
+            final List<Object> slotList = (List<Object>) fromSlot.getSlot();
+            assertEquals(1, slotList.size());
+            assertEquals(Arrays.asList("a"), slotList.get(0));
+            // Must be mutable (ArrayList), not ImmutableList from N.asList(first).
+            slotList.add("mutated");
+            assertEquals(2, slotList.size());
+
+            final UntypedSingleListSlotBean fromWrapped = parser.deserialize(wrappedXml, UntypedSingleListSlotBean.class);
+            assertTrue(fromWrapped.getWrappedSlot().isPresent());
+            assertTrue(fromWrapped.getWrappedSlot().get() instanceof List);
+            final List<Object> wrappedList = (List<Object>) fromWrapped.getWrappedSlot().get();
+            assertEquals(1, wrappedList.size());
+            assertEquals(Arrays.asList("a"), wrappedList.get(0));
+            // Must be mutable (ArrayList), not ImmutableList from N.asList(first).
+            wrappedList.add("mutated");
+            assertEquals(2, wrappedList.size());
+        }
+    }
+
+    @Test
+    public void testDeepNestingDepthLimitWithCircularReferenceSupportedAndCleanup() {
+        // Build an acyclic nested list chain deeper than MAX_SERIALIZATION_DEPTH.
+        final List<Object> root = new ArrayList<>();
+        List<Object> current = root;
+        for (int i = 0; i <= XmlParserImpl.MAX_SERIALIZATION_DEPTH + 2; i++) {
+            final List<Object> next = new ArrayList<>();
+            current.add(next);
+            current = next;
+        }
+
+        final XmlSerConfig circularCfg = new XmlSerConfig().setCircularReferenceSupported(true);
+        final ParsingException ex = assertThrows(ParsingException.class, () -> staxParser.serialize(root, circularCfg));
+        assertTrue(ex.getMessage().contains("nesting is too deep"), ex.getMessage());
+        assertFalse(ex.getMessage().contains("probably circular"), ex.getMessage());
+
+        // Serialization depth ThreadLocal must be cleaned up after failure so subsequent serializations succeed.
+        final String okXml = staxParser.serialize(new TestBean("recovered", 1), circularCfg);
+        assertTrue(okXml.contains("recovered"), okXml);
+    }
+
+    @Test
+    public void testReadByDOMParserBodyReturnsDefaultValueForNonElementNode() throws Exception {
+        final Document doc = DocumentBuilderFactory.newInstance().newDocumentBuilder().newDocument();
+        final Node commentNode = doc.createComment("not-an-element");
+
+        assertEquals(Integer.valueOf(0), domParser.deserialize(commentNode, null, int.class));
+        assertEquals(Boolean.FALSE, domParser.deserialize(commentNode, null, boolean.class));
+        assertNull(domParser.deserialize(commentNode, null, String.class));
+        assertNull(domParser.readByDOMParserBody(commentNode, null, null, false, false, false, true, null));
+    }
+
+    public static final class Wave3XmlHolder {
+        private java.util.Optional<String> optStr;
+        private java.util.Optional<Object> optObj;
+        private java.util.Optional<Number[]> optNums;
+        private java.util.Optional<List<Object[]>> optNestedArr;
+        private java.util.Optional<List<Object>> optNestedList;
+        private List<Map<String, Integer>> mapList;
+        private Map<String, Integer> scores;
+        private Map<String, Object> openMap;
+        private List<Object> items;
+        private Object data;
+
+        public java.util.Optional<String> getOptStr() {
+            return optStr;
+        }
+
+        public void setOptStr(final java.util.Optional<String> optStr) {
+            this.optStr = optStr;
+        }
+
+        public java.util.Optional<Object> getOptObj() {
+            return optObj;
+        }
+
+        public void setOptObj(final java.util.Optional<Object> optObj) {
+            this.optObj = optObj;
+        }
+
+        public java.util.Optional<Number[]> getOptNums() {
+            return optNums;
+        }
+
+        public void setOptNums(final java.util.Optional<Number[]> optNums) {
+            this.optNums = optNums;
+        }
+
+        public java.util.Optional<List<Object[]>> getOptNestedArr() {
+            return optNestedArr;
+        }
+
+        public void setOptNestedArr(final java.util.Optional<List<Object[]>> optNestedArr) {
+            this.optNestedArr = optNestedArr;
+        }
+
+        public java.util.Optional<List<Object>> getOptNestedList() {
+            return optNestedList;
+        }
+
+        public void setOptNestedList(final java.util.Optional<List<Object>> optNestedList) {
+            this.optNestedList = optNestedList;
+        }
+
+        public List<Map<String, Integer>> getMapList() {
+            return mapList;
+        }
+
+        public void setMapList(final List<Map<String, Integer>> mapList) {
+            this.mapList = mapList;
+        }
+
+        public Map<String, Integer> getScores() {
+            return scores;
+        }
+
+        public void setScores(final Map<String, Integer> scores) {
+            this.scores = scores;
+        }
+
+        public Map<String, Object> getOpenMap() {
+            return openMap;
+        }
+
+        public void setOpenMap(final Map<String, Object> openMap) {
+            this.openMap = openMap;
+        }
+
+        public List<Object> getItems() {
+            return items;
+        }
+
+        public void setItems(final List<Object> items) {
+            this.items = items;
+        }
+
+        public Object getData() {
+            return data;
+        }
+
+        public void setData(final Object data) {
+            this.data = data;
+        }
+    }
+
+    @Test
+    public void testWave3XmlOptionalWhitespaceAndAdoptedTextConversion() {
+        final String xml = "<wave3XmlHolder><optStr type=\"String\">  hello  </optStr></wave3XmlHolder>";
+        assertEquals(java.util.Optional.of("  hello  "), staxParser.deserialize(xml, Wave3XmlHolder.class).getOptStr());
+        assertEquals(java.util.Optional.of("  hello  "), domParser.deserialize(xml, Wave3XmlHolder.class).getOptStr());
+
+        final String abstractNumXml = "<wave3XmlHolder><optObj type=\"Number\">123</optObj></wave3XmlHolder>";
+        assertThrows(ParsingException.class, () -> staxParser.deserialize(abstractNumXml, Wave3XmlHolder.class));
+        assertThrows(ParsingException.class, () -> domParser.deserialize(abstractNumXml, Wave3XmlHolder.class));
+    }
+
+    @Test
+    public void testWave3XmlMapListAndSetValueTypeParity() {
+        final String mapListXml = "<wave3XmlHolder><mapList><map><a>1</a></map></mapList></wave3XmlHolder>";
+        final XmlDeserConfig longMapValCfg = XmlDeserConfig.create().setMapValueType(Long.class);
+        assertEquals(Integer.valueOf(1), staxParser.deserialize(mapListXml, longMapValCfg, Wave3XmlHolder.class).getMapList().get(0).get("a"));
+        assertEquals(Integer.valueOf(1), domParser.deserialize(mapListXml, longMapValCfg, Wave3XmlHolder.class).getMapList().get(0).get("a"));
+
+        final String scoresXml = "<wave3XmlHolder><scores><map><a>10</a></map></scores></wave3XmlHolder>";
+        final XmlDeserConfig overrideCfg = XmlDeserConfig.create().setValueType("scores", Type.of("Map<String, Long>"));
+        assertEquals(Long.valueOf(10L), staxParser.deserialize(scoresXml, overrideCfg, Wave3XmlHolder.class).getScores().get("a"));
+        assertEquals(Long.valueOf(10L), domParser.deserialize(scoresXml, overrideCfg, Wave3XmlHolder.class).getScores().get("a"));
+    }
+
+    @Test
+    public void testWave3XmlOptionalNestedContainersAndContainerElementType() {
+        final String nestedArrXml = "<wave3XmlHolder><optNestedArr><array><e>1</e><e>2</e></array></optNestedArr></wave3XmlHolder>";
+        final XmlDeserConfig longEleCfg = XmlDeserConfig.create().setElementType(Long.class);
+        for (final XmlParserImpl p : new XmlParserImpl[] { staxParser, domParser }) {
+            final Wave3XmlHolder h = p.deserialize(nestedArrXml, longEleCfg, Wave3XmlHolder.class);
+            assertTrue(h.getOptNestedArr().isPresent());
+            assertArrayEquals(new Object[] { 1L, 2L }, h.getOptNestedArr().get().get(0));
+        }
+
+        final String nestedListXml = "<wave3XmlHolder><optNestedList><list><e>1</e><e>2</e></list></optNestedList></wave3XmlHolder>";
+        final XmlDeserConfig listEleCfg = XmlDeserConfig.create().setElementType(Type.of("List<Object>"));
+        for (final XmlParserImpl p : new XmlParserImpl[] { staxParser, domParser }) {
+            final Wave3XmlHolder h = p.deserialize(nestedListXml, listEleCfg, Wave3XmlHolder.class);
+            assertTrue(h.getOptNestedList().isPresent());
+            assertEquals(List.of(List.of("1", "2")), h.getOptNestedList().get());
+        }
+
+        final String domBeanListXml = "<wave3XmlHolder><items><list>[1, 2]</list></items></wave3XmlHolder>";
+        assertEquals(List.of(List.of(1, 2)), domParser.deserialize(domBeanListXml, listEleCfg, Wave3XmlHolder.class).getItems());
+
+        final String domRootListXml = "<list type=\"ArrayList\"><list type=\"ArrayList\">[1, 2]</list></list>";
+        assertEquals(List.of(List.of(1, 2)), domParser.deserialize(domRootListXml, listEleCfg, List.class));
+    }
+
+    @Test
+    public void testWave3XmlCircularCollectionAndObjectPropertyTupleValidation() {
+        final List<Object> cyclicList = new ArrayList<>();
+        cyclicList.add("x");
+        cyclicList.add(cyclicList);
+        final Wave3XmlHolder h = new Wave3XmlHolder();
+        h.setItems(cyclicList);
+
+        final XmlSerConfig circCfg = XmlSerConfig.create().setCircularReferenceSupported(true);
+        final String xml = staxParser.serialize(h, circCfg);
+        assertEquals(1, xml.split("<e>x</e>", -1).length - 1, xml);
+
+        final Wave3XmlHolder tupleHolder = new Wave3XmlHolder();
+        tupleHolder.setData(com.landawn.abacus.util.Pair.of("a,b", "c,d"));
+        final String tupleXml = staxParser.serialize(tupleHolder);
+        assertTrue(tupleXml.contains("&quot;a,b&quot;"), tupleXml);
+        assertEquals(com.landawn.abacus.util.Pair.of("a,b", "c,d"),
+                com.landawn.abacus.type.Type.of("Pair<String, String>").valueOf(staxParser.deserialize(tupleXml, Wave3XmlHolder.class).getData().toString()));
+
+        final Wave3XmlHolder ctrlTupleHolder = new Wave3XmlHolder();
+        ctrlTupleHolder.setData(com.landawn.abacus.util.Pair.of("a\u0001b", "ok"));
+        final String ctrlTupleXml = staxParser.serialize(ctrlTupleHolder);
+        assertEquals(com.landawn.abacus.util.Pair.of("a\u0001b", "ok"), com.landawn.abacus.type.Type.of("Pair<String, String>")
+                .valueOf(staxParser.deserialize(ctrlTupleXml, Wave3XmlHolder.class).getData().toString()));
+
+        final Wave3XmlHolder illegalTupleHolder = new Wave3XmlHolder();
+        illegalTupleHolder.setData(com.landawn.abacus.util.Pair.of(com.landawn.abacus.util.u.Nullable.of(null), "ok"));
+        assertThrows(ParsingException.class, () -> staxParser.serialize(illegalTupleHolder));
+    }
+
+    @Test
+    public void testWave3XmlOpenArraySetElementTypeAndNestedOptionals() {
+        final String openArrXml = "<array type=\"Integer[]\"><e>1</e><e>2</e></array>";
+        final XmlDeserConfig longEleCfg = XmlDeserConfig.create().setElementType(Long.class);
+        assertArrayEquals(new Object[] { 1L, 2L }, staxParser.deserialize(openArrXml, longEleCfg, Object[].class));
+        assertArrayEquals(new Object[] { 1L, 2L }, domParser.deserialize(openArrXml, longEleCfg, Object[].class));
+
+        final Map<String, Object> nestedOptMap = new LinkedHashMap<>();
+        nestedOptMap.put("k", java.util.Optional.of(com.landawn.abacus.util.u.Nullable.of("v")));
+        nestedOptMap.put("e", java.util.Optional.of(java.util.Optional.empty()));
+        final String nestedOptXml = staxParser.serialize(nestedOptMap, XmlSerConfig.create().setWriteTypeInfo(true));
+        for (final XmlParserImpl p : new XmlParserImpl[] { staxParser, domParser }) {
+            @SuppressWarnings("unchecked")
+            final Map<String, Object> restored = p.deserialize(nestedOptXml, Map.class);
+            assertEquals("v", restored.get("k"));
+            assertNull(restored.get("e"));
+        }
+    }
+
+    @Test
+    public void testWave3DomOptionalNoRecursionNoDoubleWrapAndNumberArrayRefinement() {
+        // Must not StackOverflowError on type="Optional" / type="JdkOptional" with child elements.
+        @SuppressWarnings("unchecked")
+        final Map<String, Object> m = domParser.deserialize("<map><k type=\"Optional\"><a/></k><j type=\"JdkOptional\"><a/></j></map>", Map.class);
+        assertTrue(m.get("k") instanceof com.landawn.abacus.util.u.Optional);
+        assertTrue(m.get("j") instanceof java.util.Optional);
+
+        // Must not double-wrap List<Optional<Object>> with type="Optional<String>".
+        final List<java.util.Optional<Object>> list = domParser.deserialize(
+                "<list type=\"ArrayList\"><item type=\"Optional&lt;String&gt;\">hello</item></list>",
+                new com.landawn.abacus.util.TypeReference<List<java.util.Optional<Object>>>() {
+                }.type());
+        assertEquals(List.of(java.util.Optional.of("hello")), list);
+
+        // Must preserve SlotSchema.refined() (Long[]) on Optional<Number[]> when ignoreTypeInfo=true.
+        final Wave3XmlHolder numsHolder = domParser
+                .deserialize("<wave3XmlHolder><optNums type=\"Long[]\"><e>1</e><null isNull=\"true\"/></optNums></wave3XmlHolder>", Wave3XmlHolder.class);
+        assertTrue(numsHolder.getOptNums().isPresent());
+        assertArrayEquals(new Number[] { 1L, null }, numsHolder.getOptNums().get());
+    }
+
+    @Test
+    public void testWave3DomNestingDepthOpenObjectRootAndScalarUntypedChildren() throws Exception {
+        // Build an in-memory 1100-deep DOM tree (the guard allows MAX_SERIALIZATION_DEPTH = 256 levels) to bypass JAXP's depth cap and
+        // test readByDOMParser's guard directly.
+        final Document deepDoc = javax.xml.parsers.DocumentBuilderFactory.newInstance().newDocumentBuilder().newDocument();
+        org.w3c.dom.Element root = deepDoc.createElement("list");
+        deepDoc.appendChild(root);
+        org.w3c.dom.Element cur = root;
+        for (int i = 0; i < 1100; i++) {
+            final org.w3c.dom.Element child = deepDoc.createElement("list");
+            cur.appendChild(child);
+            cur = child;
+        }
+        final ParsingException ex = assertThrows(ParsingException.class, () -> domParser.deserialize(deepDoc.getDocumentElement(), List.class));
+        assertTrue(ex.getMessage().contains("nesting depth"), ex.getMessage());
+
+        // DOM open Object root adopts bean type attribute matching StAX.
+        final String beanXml = staxParser.serialize(new TestBean("rex", 3), XmlSerConfig.create().setWriteTypeInfo(true));
+        final Object domObj = domParser.deserialize(beanXml, Object.class);
+        assertTrue(domObj instanceof TestBean, String.valueOf(domObj));
+
+        // DOM compact JSON map inside open Map<String, Object> preserves metadata-refined Long value type.
+        final String compactMapXml = "<wave3XmlHolder type=\"" + Wave3XmlHolder.class.getName()
+                + "\"><openMap><map type=\"HashMap&lt;String, Long&gt;\">{\"a\": 1}</map></openMap></wave3XmlHolder>";
+        assertEquals(Long.valueOf(1L), domParser.deserialize(compactMapXml, Wave3XmlHolder.class).getOpenMap().get("a"));
+
+        // <e type="Integer"> inside open Object slot honors scalar type attribute on both StAX and DOM.
+        final String scalarUntypedXml = "<wave3XmlHolder><data><e type=\"Integer\">42</e><e type=\"Boolean\">true</e></data></wave3XmlHolder>";
+        assertEquals(List.of(42, true), staxParser.deserialize(scalarUntypedXml, Wave3XmlHolder.class).getData());
+        assertEquals(List.of(42, true), domParser.deserialize(scalarUntypedXml, Wave3XmlHolder.class).getData());
+
+        // MapEntity inside List<Object> keeps MapEntity type and entity name on both StAX and DOM.
+        final com.landawn.abacus.util.MapEntity user = new com.landawn.abacus.util.MapEntity("user").set("name", "Alice");
+        final String meListXml = staxParser.serialize(List.of(user), XmlSerConfig.create().setWriteTypeInfo(true));
+        for (final XmlParserImpl p : new XmlParserImpl[] { staxParser, domParser }) {
+            final List<?> restored = p.deserialize(meListXml, List.class);
+            assertTrue(restored.get(0) instanceof com.landawn.abacus.util.MapEntity);
+            assertEquals("user", ((com.landawn.abacus.util.MapEntity) restored.get(0)).entityName());
+        }
+    }
+
+    public static class UntypedAbstractComponentBean {
+        private Number[] nums;
+        private List<Number> numList;
+
+        public Number[] getNums() {
+            return nums;
+        }
+
+        public void setNums(final Number[] nums) {
+            this.nums = nums;
+        }
+
+        public List<Number> getNumList() {
+            return numList;
+        }
+
+        public void setNumList(final List<Number> numList) {
+            this.numList = numList;
+        }
+    }
+
+    @Test
+    public void testAbstractComponentRefinementUnderIgnoreTypeInfoAndIoContracts() {
+        final String childFormXml = "<untypedAbstractComponentBean><nums type=\"Long[]\"><e>1</e><e>2</e></nums>"
+                + "<numList type=\"ArrayList&lt;Long&gt;\"><e>3</e></numList></untypedAbstractComponentBean>";
+        final String compactFormXml = "<untypedAbstractComponentBean><nums type=\"Long[]\">[1, 2]</nums>"
+                + "<numList type=\"ArrayList&lt;Long&gt;\">[3]</numList></untypedAbstractComponentBean>";
+        final Map<String, Type<?>> nodeTypes = Map.of("testBean", Type.of(TestBean.class));
+
+        for (final XmlParserImpl p : new XmlParserImpl[] { staxParser, domParser }) {
+            final UntypedAbstractComponentBean fromChild = p.deserialize(childFormXml, UntypedAbstractComponentBean.class);
+            assertArrayEquals(new Number[] { 1L, 2L }, fromChild.getNums());
+            assertEquals(List.<Number> of(3L), fromChild.getNumList());
+
+            final UntypedAbstractComponentBean fromCompact = p.deserialize(compactFormXml, UntypedAbstractComponentBean.class);
+            assertArrayEquals(new Number[] { 1L, 2L }, fromCompact.getNums());
+            assertEquals(List.<Number> of(3L), fromCompact.getNumList());
+
+            assertThrows(IllegalArgumentException.class, () -> p.deserialize((java.io.Reader) null, null, nodeTypes));
+            assertThrows(IllegalArgumentException.class, () -> p.deserialize((java.io.InputStream) null, null, nodeTypes));
+
+            final java.io.Reader failingReader = new java.io.Reader() {
+                private boolean headerSent;
+                private final char[] prefix = ("<testBean><name>" + "a".repeat(9000)).toCharArray();
+                private int pos;
+
+                @Override
+                public int read(final char[] cbuf, final int off, final int len) throws IOException {
+                    if (!headerSent) {
+                        final int n = Math.min(len, prefix.length - pos);
+                        System.arraycopy(prefix, pos, cbuf, off, n);
+                        pos += n;
+                        if (pos == prefix.length) {
+                            headerSent = true;
+                        }
+                        return n;
+                    }
+                    throw new IOException("mid-stream failure");
+                }
+
+                @Override
+                public void close() {
+                }
+            };
+            assertThrows(com.landawn.abacus.exception.UncheckedIOException.class, () -> p.deserialize(failingReader, TestBean.class));
+        }
+
+        final Writer failingWriter = new Writer() {
+            @Override
+            public void write(final char[] cbuf, final int off, final int len) throws IOException {
+                throw new IOException("writer closed");
+            }
+
+            @Override
+            public void flush() throws IOException {
+                throw new IOException("writer closed");
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        final ParsingException primary = assertThrows(ParsingException.class,
+                () -> staxParser.serialize(Map.of("ok", "1", "bad", "\u0000"), null, failingWriter));
+        assertEquals(1, primary.getSuppressed().length);
+        Assertions.assertInstanceOf(com.landawn.abacus.exception.UncheckedIOException.class, primary.getSuppressed()[0]);
+    }
+
+    public static class MapValueAbstractComponentBean {
+        private Map<String, List<Number>> mapNums;
+
+        public Map<String, List<Number>> getMapNums() {
+            return mapNums;
+        }
+
+        public void setMapNums(final Map<String, List<Number>> mapNums) {
+            this.mapNums = mapNums;
+        }
+    }
+
+    @Test
+    public void testMapValueAbstractComponentAndStreamFileFailureContracts() throws IOException {
+        // A Map<String, List<Number>> slot honours a compatible type attribute even though the untyped root ignores type
+        // information, on DOM as on StAX (DOM used to read the value list as Integers).
+        final String mapXml = "<mapValueAbstractComponentBean><mapNums type=\"HashMap&lt;String, ArrayList&lt;Long&gt;&gt;\">{\"a\": [1]}"
+                + "</mapNums></mapValueAbstractComponentBean>";
+        final Map<String, Type<?>> nodeTypes = Map.of("testBean", Type.of(TestBean.class));
+        final byte[] malformedUtf8 = concat("<testBean><name>".getBytes(java.nio.charset.StandardCharsets.UTF_8), new byte[] { (byte) 0xC3, (byte) 0x28 },
+                "</name></testBean>".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+
+        for (final XmlParserImpl p : new XmlParserImpl[] { staxParser, domParser }) {
+            assertEquals(List.<Number> of(1L), p.deserialize(mapXml, MapValueAbstractComponentBean.class).getMapNums().get("a"));
+
+            // An I/O failure in the middle of an InputStream surfaces as UncheckedIOException, not ParsingException.
+            final java.io.InputStream failingStream = new java.io.InputStream() {
+                private final byte[] prefix = ("<testBean><name>" + "a".repeat(9000)).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                private int pos;
+
+                @Override
+                public int read() throws IOException {
+                    if (pos < prefix.length) {
+                        return prefix[pos++] & 0xFF;
+                    }
+
+                    throw new IOException("mid-stream failure");
+                }
+            };
+            assertThrows(com.landawn.abacus.exception.UncheckedIOException.class, () -> p.deserialize(failingStream, TestBean.class));
+
+            // Malformed bytes are a parsing failure, not an I/O failure.
+            assertThrows(ParsingException.class, () -> p.deserialize(new java.io.ByteArrayInputStream(malformedUtf8), TestBean.class));
+
+            assertThrows(IllegalArgumentException.class, () -> p.deserialize(tempDir.toFile(), null, nodeTypes));
+        }
+
+        // A write failure on an OutputStream target: the primary failure propagates and the flush failure is suppressed.
+        final java.io.OutputStream failingOut = new java.io.OutputStream() {
+            @Override
+            public void write(final int b) throws IOException {
+                throw new IOException("stream closed");
+            }
+        };
+        final ParsingException primary = assertThrows(ParsingException.class, () -> staxParser.serialize(Map.of("ok", "1", "bad", "\u0000"), null, failingOut));
+        assertEquals(1, primary.getSuppressed().length);
+        Assertions.assertInstanceOf(com.landawn.abacus.exception.UncheckedIOException.class, primary.getSuppressed()[0]);
+    }
+
+    private static byte[] concat(final byte[]... parts) {
+        final java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+
+        for (final byte[] part : parts) {
+            out.writeBytes(part);
+        }
+
+        return out.toByteArray();
+    }
+
+    public static class MapKeyAbstractComponentBean {
+        private Map<Number, String> keyed;
+
+        public Map<Number, String> getKeyed() {
+            return keyed;
+        }
+
+        public void setKeyed(final Map<Number, String> keyed) {
+            this.keyed = keyed;
+        }
+    }
+
+    public static class ListKeyAbstractComponentBean {
+        private Map<List<Number>, String> keyed;
+
+        public Map<List<Number>, String> getKeyed() {
+            return keyed;
+        }
+
+        public void setKeyed(final Map<List<Number>, String> keyed) {
+            this.keyed = keyed;
+        }
+    }
+
+    @Test
+    public void testNestedMapKeyAbstractComponentHonoursTypeAttributeOnEveryReader() {
+        // Map<List<Number>, String>: the key's own component is abstract, so DOM reads [1] as a List<Long> too (it used to
+        // read a List<Integer>, and map.get(List.of(1L)) missed).
+        final String xml = "<listKeyAbstractComponentBean><keyed type=\"HashMap&lt;List&lt;Long&gt;, String&gt;\">{\"[1]\": \"a\"}</keyed>"
+                + "</listKeyAbstractComponentBean>";
+
+        for (final XmlParserImpl p : new XmlParserImpl[] { staxParser, domParser }) {
+            final Map<List<Number>, String> keyed = p.deserialize(xml, ListKeyAbstractComponentBean.class).getKeyed();
+            assertEquals("a", keyed.get(List.of(1L)));
+            Assertions.assertInstanceOf(Long.class, keyed.keySet().iterator().next().get(0));
+        }
+    }
+
+    @Test
+    public void testMapKeyAbstractComponentHonoursTypeAttributeOnEveryReader() {
+        // An abstract map key (Number) is read from text too, so with type information otherwise ignored (untyped root) a
+        // compatible type attribute is honoured by DOM as by StAX (DOM used to read the key as an Integer).
+        final String xml = "<mapKeyAbstractComponentBean><keyed type=\"HashMap&lt;Long, String&gt;\">{\"1\": \"a\"}</keyed>" + "</mapKeyAbstractComponentBean>";
+
+        for (final XmlParserImpl p : new XmlParserImpl[] { staxParser, domParser }) {
+            final Map<Number, String> keyed = p.deserialize(xml, MapKeyAbstractComponentBean.class).getKeyed();
+            assertEquals(Map.<Number, String> of(1L, "a"), keyed);
+            Assertions.assertInstanceOf(Long.class, keyed.keySet().iterator().next());
+        }
+    }
+
+    @Test
+    public void testMalformedUtf8AnywhereBeforeOrInsideTheRootIsAParsingFailureOnEveryReader() {
+        // In the XML declaration, the prolog, the root start tag or the content: always ParsingException, never an
+        // UncheckedIOException (already so in r162; pinned for all readers).
+        final byte[][] docs = malformedUtf8Placements("X<testBean/>", "<?xml version=\"1.0X\" encoding=\"UTF-8\"?><testBean/>",
+                "<?xml version=\"1.0\" encoding=\"UTF-8X\"?><testBean/>", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!-- X --><testBean/>",
+                "<testBean name=\"X\"/>", "<testXBean/>", "<testBean><name>X</name></testBean>");
+
+        for (final XmlParserImpl p : new XmlParserImpl[] { staxParser, domParser }) {
+            for (final byte[] doc : docs) {
+                assertThrows(ParsingException.class, () -> p.deserialize(new java.io.ByteArrayInputStream(doc), TestBean.class),
+                        new String(doc, java.nio.charset.StandardCharsets.ISO_8859_1));
+            }
+        }
+    }
+
+    /** Each template with its 'X' replaced by the malformed UTF-8 pair C3 28. */
+    private static byte[][] malformedUtf8Placements(final String... templates) {
+        final byte[][] result = new byte[templates.length][];
+
+        for (int t = 0; t < templates.length; t++) {
+            final byte[] tmpl = templates[t].getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            final java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+
+            for (final byte b : tmpl) {
+                if (b == 'X') {
+                    out.write(0xC3);
+                    out.write(0x28);
+                } else {
+                    out.write(b);
+                }
+            }
+
+            result[t] = out.toByteArray();
+        }
+
+        return result;
+    }
+
+    public static class CircularOptionalNode {
+        public String label;
+        public java.util.Optional<CircularOptionalNode> self = java.util.Optional.empty();
+        public Object anySelf;
+    }
+
+    public static class AllowlistBuiltInWrappersBean {
+        public Map<String, com.landawn.abacus.util.u.Nullable<String>> nullableMap;
+        public Map<String, com.landawn.abacus.util.u.OptionalBoolean> optBoolMap;
+        public Map<String, com.landawn.abacus.util.u.OptionalChar> optCharMap;
+        public Map<String, com.landawn.abacus.util.u.OptionalByte> optByteMap;
+        public Map<String, com.landawn.abacus.util.u.OptionalShort> optShortMap;
+        public Map<String, com.landawn.abacus.util.u.OptionalFloat> optFloatMap;
+        public List<com.landawn.abacus.util.Holder<String>> holders;
+    }
+
+    @Test
+    public void testCircularOptionalPropertyAllowlistBuiltInWrappersAndNewPropInstance() {
+        // S09-01: Circular Optional<Bean> and undeclared Optional<Bean> in Object property emit isNull="true" instead of recursing/duplicating.
+        final CircularOptionalNode node = new CircularOptionalNode();
+        node.label = "root";
+        node.self = java.util.Optional.of(node);
+        node.anySelf = java.util.Optional.of(node);
+
+        for (final XmlParserImpl p : new XmlParserImpl[] { staxParser, domParser }) {
+            final String xml = p.serialize(node, XmlSerConfig.create().setCircularReferenceSupported(true));
+            final CircularOptionalNode restored = p.deserialize(xml, CircularOptionalNode.class);
+            assertEquals("root", restored.label);
+            assertTrue(restored.self.isEmpty(), xml);
+            assertNull(restored.anySelf, xml);
+        }
+
+        // S09-02: Allowlist-configured XML parser round-trips Nullable, OptionalBoolean..OptionalFloat, and Holder type attributes.
+        final XmlParser restricted = ParserFactory.createXmlParser(null, null, Set.of(AllowlistBuiltInWrappersBean.class));
+        final AllowlistBuiltInWrappersBean wBean = new AllowlistBuiltInWrappersBean();
+        wBean.nullableMap = Map.of("a", com.landawn.abacus.util.u.Nullable.of("x"));
+        wBean.optBoolMap = Map.of("b", com.landawn.abacus.util.u.OptionalBoolean.of(true));
+        wBean.optCharMap = Map.of("c", com.landawn.abacus.util.u.OptionalChar.of('Q'));
+        wBean.optByteMap = Map.of("d", com.landawn.abacus.util.u.OptionalByte.of((byte) 7));
+        wBean.optShortMap = Map.of("e", com.landawn.abacus.util.u.OptionalShort.of((short) 8));
+        wBean.optFloatMap = Map.of("f", com.landawn.abacus.util.u.OptionalFloat.of(1.5f));
+        wBean.holders = List.of(com.landawn.abacus.util.Holder.of("held"));
+
+        final String typedXml = restricted.serialize(wBean, XmlSerConfig.create().setWriteTypeInfo(true));
+        final AllowlistBuiltInWrappersBean wRestored = restricted.deserialize(typedXml, AllowlistBuiltInWrappersBean.class);
+        assertEquals(com.landawn.abacus.util.u.Nullable.of("x"), wRestored.nullableMap.get("a"));
+        assertEquals(com.landawn.abacus.util.u.OptionalBoolean.of(true), wRestored.optBoolMap.get("b"));
+        assertEquals("held", wRestored.holders.get(0).value());
+
+        // S09-04: newPropInstance checks and prefers approved subtype attribute and rejects disallowed type attribute even for concrete propClass.
+        final org.xml.sax.helpers.AttributesImpl linkedAttrs = new org.xml.sax.helpers.AttributesImpl();
+        linkedAttrs.addAttribute("", "type", "type", "CDATA", "LinkedHashMap");
+        Assertions.assertInstanceOf(java.util.LinkedHashMap.class, staxParser.newPropInstance(java.util.HashMap.class, linkedAttrs));
+
+        final org.xml.sax.helpers.AttributesImpl badAttrs = new org.xml.sax.helpers.AttributesImpl();
+        badAttrs.addAttribute("", "type", "type", "CDATA", "com.untrusted.NotApproved");
+        assertThrows(ParsingException.class, () -> ((XmlParserImpl) restricted).newPropInstance(java.util.ArrayList.class, badAttrs));
     }
 }

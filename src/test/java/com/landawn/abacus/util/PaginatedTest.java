@@ -49,7 +49,7 @@ public class PaginatedTest extends TestBase {
                 throw new IllegalArgumentException("pageNum out of range: " + pageNum);
             }
             final int from = pageNum * pageSize;
-            final int to = Math.min(from + pageSize, data.size());
+            final int to = (int) Math.min((long) from + pageSize, data.size());
             return new ArrayList<>(data.subList(from, to));
         }
 
@@ -69,7 +69,7 @@ public class PaginatedTest extends TestBase {
             if (data.isEmpty()) {
                 return 0;
             }
-            return (data.size() + pageSize - 1) / pageSize;
+            return ((data.size() - 1) / pageSize) + 1;
         }
 
         @Override
@@ -186,5 +186,64 @@ public class PaginatedTest extends TestBase {
     public void testPageCount_DeprecatedDelegatesToTotalPages() {
         Paginated<List<Integer>> p = new ListPaginated<>(java.util.Arrays.asList(1, 2, 3, 4), 2);
         Assertions.assertEquals(p.totalPages(), p.pageCount());
+    }
+
+    @Test
+    public void testLargePageSize_NoOverflowAndValidation() {
+        Paginated<List<Integer>> maxPage = new ListPaginated<>(java.util.Arrays.asList(1, 2, 3), Integer.MAX_VALUE);
+        Assertions.assertEquals(1, maxPage.totalPages());
+        Assertions.assertEquals(java.util.Arrays.asList(1, 2, 3), maxPage.getPage(0));
+        Assertions.assertEquals(java.util.Arrays.asList(1, 2, 3), maxPage.firstPage().get());
+        Assertions.assertEquals(java.util.Arrays.asList(1, 2, 3), maxPage.lastPage().get());
+
+        Paginated<List<Integer>> halfMaxPage = new ListPaginated<>(java.util.Arrays.asList(1, 2, 3), (Integer.MAX_VALUE / 2) + 2);
+        Assertions.assertEquals(1, halfMaxPage.totalPages());
+        Assertions.assertEquals(java.util.Arrays.asList(1, 2, 3), halfMaxPage.getPage(0));
+
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new ListPaginated<>(java.util.Arrays.asList(1), 0));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new ListPaginated<>(java.util.Arrays.asList(1), -5));
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testDefaultPageCountMethodWithoutOverride() {
+        final Paginated<List<Integer>> custom = new Paginated<>() {
+            @Override
+            public Optional<List<Integer>> firstPage() {
+                return Optional.of(List.of(1));
+            }
+
+            @Override
+            public Optional<List<Integer>> lastPage() {
+                return Optional.of(List.of(4));
+            }
+
+            @Override
+            public List<Integer> getPage(final int pageNum) {
+                return List.of(pageNum + 1);
+            }
+
+            @Override
+            public int pageSize() {
+                return 1;
+            }
+
+            @Override
+            public int totalPages() {
+                return 4;
+            }
+
+            @Override
+            public Stream<List<Integer>> stream() {
+                return Stream.empty();
+            }
+
+            @Override
+            public Iterator<List<Integer>> iterator() {
+                return ObjIterator.empty();
+            }
+        };
+
+        Assertions.assertEquals(4, custom.pageCount());
     }
 }

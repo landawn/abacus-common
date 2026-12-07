@@ -2134,4 +2134,51 @@ public class KryoParserTest extends TestBase {
             KryoParser.recycle(in);
         }
     }
+
+    @Test
+    public void testCreateOutputDoesNotCloseUnderlyingStreamAndRecycleResetsMaxArraySize() {
+        final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final ByteArrayOutputStream baos = new ByteArrayOutputStream() {
+            @Override
+            public void close() throws IOException {
+                closed.set(true);
+                super.close();
+            }
+        };
+
+        final Output out = KryoParser.createOutput();
+        out.setOutputStream(baos);
+        out.writeInt(123);
+        out.close();
+        assertFalse(closed.get(), "Pooled Output.close() must not close caller's OutputStream");
+
+        final Input in = KryoParser.createInput();
+        in.setMaxArraySize(7);
+        KryoParser.recycle(in);
+
+        final Input reused = KryoParser.createInput();
+        try {
+            // The pool is LIFO, so the next borrow returns the instance just recycled; recycle must have
+            // restored its maxArraySize instead of leaking the previous caller's limit of 7.
+            assertSame(in, reused);
+            assertEquals(Integer.MAX_VALUE, reused.getMaxArraySize());
+
+            // Even if pooled instance is reused, maxArraySize must be restored so normal payloads succeed.
+            final KryoParser kp = ParserFactory.createKryoParser();
+            final int[] payload = new int[32];
+            Arrays.fill(payload, 9);
+            final ByteArrayOutputStream encoded = new ByteArrayOutputStream();
+            kp.serialize(payload, encoded);
+            assertArrayEquals(payload, kp.deserialize(new ByteArrayInputStream(encoded.toByteArray()), int[].class));
+        } finally {
+            KryoParser.recycle(reused);
+        }
+    }
+
+    @Test
+    public void testSerializeToFile_validatesDirectoryBeforeOpening(@TempDir final Path dir) {
+        final KryoParser kp = ParserFactory.createKryoParser();
+        assertThrows(IllegalArgumentException.class, () -> kp.serialize("hello", (KryoSerConfig) null, (File) null));
+        assertThrows(IllegalArgumentException.class, () -> kp.serialize("hello", (KryoSerConfig) null, dir.toFile()));
+    }
 }

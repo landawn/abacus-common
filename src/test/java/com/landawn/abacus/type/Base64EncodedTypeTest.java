@@ -75,4 +75,18 @@ public class Base64EncodedTypeTest extends TestBase {
     }
 
     // ---- bug review 2026-10-02 G114 end ----
+
+    @Test
+    public void testEqualsAndHashCodeContentBased() {
+        final byte[] a = { 1, 2, 3 };
+        final byte[] b = { 1, 2, 3 };
+        final byte[] c = { 1, 2, 4 };
+
+        org.junit.jupiter.api.Assertions.assertTrue(type.equals(a, b));
+        org.junit.jupiter.api.Assertions.assertFalse(type.equals(a, c));
+        org.junit.jupiter.api.Assertions.assertTrue(type.equals(null, null));
+        org.junit.jupiter.api.Assertions.assertFalse(type.equals(a, null));
+        org.junit.jupiter.api.Assertions.assertEquals(type.hashCode(a), type.hashCode(b));
+        org.junit.jupiter.api.Assertions.assertEquals(0, type.hashCode(null));
+    }
 }

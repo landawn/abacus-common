@@ -1010,4 +1010,50 @@ public class JaxbParserTest extends TestBase {
     }
 
     // ---- perf review 2026-10-07 round 2 R2C end ----
+
+    @Test
+    public void testSerializeToWriter_flushesConsistently() {
+        final java.util.concurrent.atomic.AtomicInteger flushCount = new java.util.concurrent.atomic.AtomicInteger();
+        final StringWriter delegate = new StringWriter();
+        final Writer trackingWriter = new Writer() {
+            @Override
+            public void write(final char[] cbuf, final int off, final int len) {
+                delegate.write(cbuf, off, len);
+            }
+
+            @Override
+            public void flush() {
+                flushCount.incrementAndGet();
+                delegate.flush();
+            }
+
+            @Override
+            public void close() {
+                // no-op
+            }
+        };
+
+        parser.serialize(g14Doc(2, -1), null, trackingWriter);
+        assertTrue(flushCount.get() >= 1);
+        assertTrue(delegate.toString().contains("g14Doc") || !delegate.toString().isEmpty());
+    }
+
+    @Test
+    public void testEmptyOrNullIgnoredPropEntriesDoNotFailJaxbConfigCheck() {
+        final Person p = new Person();
+        p.setName("Alice");
+        p.setAge(30);
+
+        final XmlSerConfig clearedGlobalSer = new XmlSerConfig().setIgnoredPropNames((Set<String>) null);
+        final XmlSerConfig emptyClassSer = new XmlSerConfig().setIgnoredPropNames(Person.class, Set.of());
+        final String xml1 = parser.serialize(p, clearedGlobalSer);
+        final String xml2 = parser.serialize(p, emptyClassSer);
+        assertTrue(xml1.contains("Alice"));
+        assertTrue(xml2.contains("Alice"));
+
+        final XmlDeserConfig clearedGlobalDeser = new XmlDeserConfig().setIgnoredPropNames((Set<String>) null);
+        final XmlDeserConfig emptyClassDeser = new XmlDeserConfig().setIgnoredPropNames(Person.class, Set.of());
+        assertEquals("Alice", parser.deserialize(xml1, clearedGlobalDeser, Person.class).getName());
+        assertEquals("Alice", parser.deserialize(xml2, emptyClassDeser, Person.class).getName());
+    }
 }

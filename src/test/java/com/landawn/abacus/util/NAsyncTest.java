@@ -6,6 +6,12 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -18,6 +24,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -369,6 +376,109 @@ public class NAsyncTest extends NTestSupport {
             Thread.interrupted();
             executor.shutdown();
             assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    // review 2026-11-24: asyncExecute(command, delayInMillis) on a shut-down executor. Both overloads document
+    // IllegalStateException "if the shared executor has already been shut down", and resolve that executor BEFORE
+    // scheduling so the rejected command is not left behind on SCHEDULED_EXECUTOR. The shared executors are
+    // JVM-global and must not be shut down by a test, so this runs against a private copy of the library classes
+    // (IsolatedAbacusClassLoader): its own N, ASYNC_EXECUTOR and SCHEDULED_EXECUTOR, created and shut down here.
+    // Residue: the copy's SCHEDULED_EXECUTOR registered a JVM shutdown hook (MoreExecutors), which only
+    // re-shuts the already-terminated pool at JVM exit.
+
+    @Test
+    public void testAsyncExecuteWithDelay_onShutDownExecutor_throwsAndSchedulesNothing() throws Exception {
+        final IsolatedAbacusClassLoader isolated = new IsolatedAbacusClassLoader(NAsyncTest.class.getClassLoader());
+        final Class<?> isolatedN = Class.forName(N.class.getName(), true, isolated);
+        assertTrue(isolatedN != N.class);
+
+        final Field asyncExecutorField = isolatedN.getDeclaredField("ASYNC_EXECUTOR");
+        asyncExecutorField.setAccessible(true);
+        final Object isolatedAsyncExecutor = asyncExecutorField.get(null);
+        final Field scheduledExecutorField = isolatedN.getDeclaredField("SCHEDULED_EXECUTOR");
+        scheduledExecutorField.setAccessible(true);
+        final ScheduledExecutorService isolatedScheduledExecutor = (ScheduledExecutorService) scheduledExecutorField.get(null);
+
+        final AtomicBoolean callableRan = new AtomicBoolean();
+        final AtomicBoolean runnableRan = new AtomicBoolean();
+
+        try {
+            isolatedAsyncExecutor.getClass().getMethod("shutdown").invoke(isolatedAsyncExecutor);
+
+            final Method callableOverload = isolatedN.getMethod("asyncExecute", Callable.class, long.class);
+            final Callable<String> callable = () -> {
+                callableRan.set(true);
+                return "ran";
+            };
+            final InvocationTargetException callableFailure = assertThrows(InvocationTargetException.class, () -> callableOverload.invoke(null, callable, 1L));
+            assertTrue(callableFailure.getCause() instanceof IllegalStateException, String.valueOf(callableFailure.getCause()));
+
+            final Class<?> isolatedRunnable = Class.forName(Throwables.Runnable.class.getName(), true, isolated);
+            final Method runnableOverload = isolatedN.getMethod("asyncExecute", isolatedRunnable, long.class);
+            final Object runnable = Proxy.newProxyInstance(isolated, new Class<?>[] { isolatedRunnable }, (proxy, method, args) -> {
+                switch (method.getName()) {
+                    case "run":
+                        runnableRan.set(true);
+                        return null;
+                    case "hashCode":
+                        return System.identityHashCode(proxy);
+                    case "equals":
+                        return proxy == args[0];
+                    default:
+                        return "runnable";
+                }
+            });
+            final InvocationTargetException runnableFailure = assertThrows(InvocationTargetException.class, () -> runnableOverload.invoke(null, runnable, 1L));
+            assertTrue(runnableFailure.getCause() instanceof IllegalStateException, String.valueOf(runnableFailure.getCause()));
+        } finally {
+            // A ScheduledThreadPoolExecutor still runs already-queued delayed tasks after shutdown() by default, so a
+            // command leaked onto the scheduler would run (1 ms delay) before the pool terminates.
+            isolatedScheduledExecutor.shutdown();
+            assertTrue(isolatedScheduledExecutor.awaitTermination(5, TimeUnit.SECONDS));
+        }
+
+        assertFalse(callableRan.get());
+        assertFalse(runnableRan.get());
+    }
+
+    /**
+     * Child-first loader for {@code com.landawn.abacus.*} classes, defined from the parent's class files, so that the
+     * test gets fresh static state (N's shared executors) without touching the JVM-wide copies.
+     */
+    private static final class IsolatedAbacusClassLoader extends ClassLoader {
+        IsolatedAbacusClassLoader(final ClassLoader parent) {
+            super(parent);
+        }
+
+        @Override
+        protected Class<?> loadClass(final String name, final boolean resolve) throws ClassNotFoundException {
+            if (!name.startsWith("com.landawn.abacus.")) {
+                return super.loadClass(name, resolve);
+            }
+
+            synchronized (getClassLoadingLock(name)) {
+                Class<?> result = findLoadedClass(name);
+
+                if (result == null) {
+                    try (InputStream in = getParent().getResourceAsStream(name.replace('.', '/') + ".class")) {
+                        if (in == null) {
+                            throw new ClassNotFoundException(name);
+                        }
+
+                        final byte[] bytes = in.readAllBytes();
+                        result = defineClass(name, bytes, 0, bytes.length);
+                    } catch (final IOException e) {
+                        throw new ClassNotFoundException(name, e);
+                    }
+                }
+
+                if (resolve) {
+                    resolveClass(result);
+                }
+
+                return result;
+            }
         }
     }
 

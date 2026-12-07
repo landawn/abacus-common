@@ -182,49 +182,52 @@ class PerformancePrimitiveListSerializationRegressionTest extends TestBase {
         }
     }
 
+    // Rewritten 2026-11-27: these two tests used to change the list from inside the callback and expected the previous
+    // contents to be written. Under the standing input-stability ruling (2026-11-26: the inputs of a call must not change
+    // during the call - documented, not guarded) r155 removed the defensive copies they depended on, so they now check that
+    // application destinations and configuration callbacks are consulted and receive the list contents.
     @Test
-    void applicationDestinationsKeepThePreviousSnapshotWhenTheyMutateTheList() throws Exception {
+    void applicationDestinationsReceiveTheListContents() throws Exception {
         IntList small = IntList.of(1, 2, 3);
         StringBuilder appended = new StringBuilder();
+        AtomicInteger appendCalls = new AtomicInteger();
         Appendable destination = new Appendable() {
-            private void mutate() {
-                small.set(2, 99);
-            }
-
             @Override
             public Appendable append(char value) {
-                mutate();
+                appendCalls.incrementAndGet();
                 appended.append(value);
                 return this;
             }
 
             @Override
             public Appendable append(CharSequence value) {
-                mutate();
+                appendCalls.incrementAndGet();
                 appended.append(value);
                 return this;
             }
 
             @Override
             public Appendable append(CharSequence value, int start, int end) {
-                mutate();
+                appendCalls.incrementAndGet();
                 appended.append(value, start, end);
                 return this;
             }
         };
         Type.<IntList> of(IntList.class).appendTo(destination, small);
         assertEquals("[1, 2, 3]", appended.toString());
-        assertEquals(99, small.get(2));
+        assertTrue(appendCalls.get() > 0);
+        assertEquals(IntList.of(1, 2, 3), small);
 
         int[] values = new int[100_000];
         Arrays.fill(values, 1);
         IntList large = IntList.of(values);
         String expected = Type.<int[]> of(int[].class).stringOf(values);
         StringBuilder output = new StringBuilder();
+        AtomicInteger writeCalls = new AtomicInteger();
         Writer callback = new Writer() {
             @Override
             public void write(char[] buffer, int offset, int length) {
-                large.set(large.size() - 1, 99);
+                writeCalls.incrementAndGet();
                 output.append(buffer, offset, length);
             }
 
@@ -239,7 +242,7 @@ class PerformancePrimitiveListSerializationRegressionTest extends TestBase {
         BufferedJsonWriter writer = Objectory.createBufferedJsonWriter(callback);
         try {
             Type.<IntList> of(IntList.class).serializeTo(writer, large, null);
-            assertEquals(99, large.get(large.size() - 1), "Destination must be invoked before serialization finishes");
+            assertTrue(writeCalls.get() > 0, "Destination must be invoked before serialization finishes");
             writer.flush();
             assertEquals(expected, output.toString());
         } finally {
@@ -248,16 +251,18 @@ class PerformancePrimitiveListSerializationRegressionTest extends TestBase {
     }
 
     @Test
-    void customConfigurationCallbacksKeepThePreviousSnapshot() throws Exception {
+    void customConfigurationCallbacksAreConsulted() throws Exception {
         LongList values = LongList.of(1, 2, 3);
+        AtomicInteger configCalls = new AtomicInteger();
         JsonSerConfig config = new JsonSerConfig() {
             @Override
             public boolean isWriteLongAsString() {
-                values.set(2, 99);
+                configCalls.incrementAndGet();
                 return false;
             }
         };
         assertEquals("[1, 2, 3]", render(Type.of(LongList.class), values, config, false));
-        assertEquals(99, values.get(2));
+        assertTrue(configCalls.get() > 0);
+        assertEquals(LongList.of(1, 2, 3), values);
     }
 }

@@ -1212,4 +1212,201 @@ public class AbstractIntStreamTest extends TestBase {
         assertEquals(0L, sp.left().getCount());
         assertFalse(sp.right().isPresent());
     }
+
+    @Test
+    public void testCycledRoundsEndsOnFinalElement() {
+        final IntIterator iter = IntStream.of(IntIterator.of(10, 20)).cycled(2).iterator();
+
+        assertEquals(10, iter.nextInt());
+        assertEquals(20, iter.nextInt());
+        assertEquals(10, iter.nextInt());
+        assertEquals(20, iter.nextInt());
+
+        assertFalse(iter.hasNext());
+        assertThrows(NoSuchElementException.class, iter::nextInt);
+
+        final IntIterator emptyIter = IntStream.of(IntIterator.of(new int[0])).cycled(3).iterator();
+        assertFalse(emptyIter.hasNext());
+    }
+
+    @Test
+    public void testSetOpsCloseStreamOnFailingCollection() {
+        final RuntimeException boom = new RuntimeException("collection boom");
+        final java.util.Collection<Integer> failing = new java.util.AbstractCollection<>() {
+            @Override
+            public java.util.Iterator<Integer> iterator() {
+                throw boom;
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+        };
+
+        final AtomicBoolean closed1 = new AtomicBoolean();
+        final IntStream s1 = createIntStream(1, 2).onClose(() -> closed1.set(true));
+        Assertions.assertSame(boom, assertThrows(RuntimeException.class, () -> s1.intersection(failing)));
+        assertTrue(closed1.get());
+        assertTrue(s1.isClosed());
+
+        final AtomicBoolean closed2 = new AtomicBoolean();
+        final IntStream s2 = createIntStream(1, 2).onClose(() -> closed2.set(true));
+        Assertions.assertSame(boom, assertThrows(RuntimeException.class, () -> s2.difference(failing)));
+        assertTrue(closed2.get());
+        assertTrue(s2.isClosed());
+
+        final AtomicBoolean closed3 = new AtomicBoolean();
+        final IntStream s3 = createIntStream(1, 2).onClose(() -> closed3.set(true));
+        Assertions.assertSame(boom, assertThrows(RuntimeException.class, () -> s3.symmetricDifference(failing)));
+        assertTrue(closed3.get());
+        assertTrue(s3.isClosed());
+    }
+
+    @Test
+    public void testWave6DelayRotatedMapMultiFlatMapArrayAndSetOps() {
+        final IntStream base = createIntStream(1, 2, 3);
+        Assertions.assertSame(base, base.delay(Duration.ZERO));
+        Assertions.assertSame(base, base.rotated(0));
+        assertArrayEquals(new int[] { 1, 2, 3 }, base.toArray());
+
+        for (int i = 0; i < 40; i++) {
+            final List<Integer> first = createIntStream(1, 2, 3, 4).mapMulti((v, c) -> {
+                c.accept(v);
+                c.accept(v * 10);
+            }).boxed().buffered(2).limit(1).toList();
+            assertEquals(Arrays.asList(1), first);
+        }
+
+        try (IntStream s = createIntStream(1, 2).flatMapArray(v -> new int[] { v, v * 10 })) {
+            final IntIteratorEx it = s.iteratorEx();
+            assertEquals(1, it.nextInt());
+            s.close();
+            assertFalse(it.hasNext());
+            assertThrows(NoSuchElementException.class, it::nextInt);
+        }
+
+        final List<Integer> right = Arrays.asList(2, null, 4);
+        final AtomicBoolean parentClosed = new AtomicBoolean(false);
+        try (IntStream sym = createIntStream(1, 2, 0).onClose(() -> parentClosed.set(true)).symmetricDifference(right)) {
+            final IntIteratorEx it = sym.iteratorEx();
+            assertEquals(1, it.nextInt());
+            assertEquals(0, it.nextInt());
+            assertFalse(parentClosed.get());
+            assertEquals(0, it.nextInt());
+            assertEquals(4, it.nextInt());
+            assertFalse(it.hasNext());
+        }
+        assertTrue(parentClosed.get());
+
+        assertArrayEquals(new int[] { 3, 2, 1 }, createIntStream(2, 1, 3).reverseSorted().toArray());
+        try (IntStream rs = createIntStream(2, 1, 3).reverseSorted()) {
+            final IntIteratorEx it = rs.iteratorEx();
+            assertEquals(3, it.nextInt());
+            assertArrayEquals(new int[] { 2, 1 }, it.toArray());
+        }
+    }
+
+    @Test
+    public void testMapMultiMidIterationCloseDiscardsBufferAndStopsUpstreamPulls() {
+        final java.util.concurrent.atomic.AtomicInteger upstreamPulls = new java.util.concurrent.atomic.AtomicInteger();
+        final AtomicBoolean parentClosed = new AtomicBoolean(false);
+        final IntStream upstream = IntStream.of(new com.landawn.abacus.util.IntIterator() {
+            @Override
+            public boolean hasNext() {
+                return upstreamPulls.get() < 5;
+            }
+
+            @Override
+            public int nextInt() {
+                return upstreamPulls.incrementAndGet();
+            }
+        }).onClose(() -> parentClosed.set(true));
+
+        final IntStream mapped = upstream.mapMulti((v, c) -> {
+            c.accept(v);
+            c.accept(v + 10);
+            c.accept(v + 20);
+        });
+        final IntIteratorEx it = mapped.iteratorEx();
+        assertTrue(it.hasNext());
+        assertEquals(1, it.nextInt());
+        assertEquals(1, upstreamPulls.get());
+
+        mapped.close();
+        assertTrue(parentClosed.get());
+        assertFalse(it.hasNext());
+        assertThrows(java.util.NoSuchElementException.class, it::nextInt);
+        assertEquals(1, upstreamPulls.get());
+    }
+
+    @Test
+    public void testEmptyVarargsPrependAppendAndIntCountMapSetOps() {
+        final IntStream sorted = createIntStream(1, 2, 3).sorted();
+        Assertions.assertSame(sorted, sorted.prepend());
+        Assertions.assertSame(sorted, sorted.prepend((int[]) null));
+        Assertions.assertSame(sorted, sorted.append());
+        Assertions.assertSame(sorted, sorted.append((int[]) null));
+        Assertions.assertSame(sorted, sorted.appendIfEmpty());
+        Assertions.assertSame(sorted, sorted.appendIfEmpty((int[]) null));
+        Assertions.assertSame(sorted, sorted.sorted());
+        assertArrayEquals(new int[] { 1, 2, 3 }, sorted.toArray());
+
+        try (IntStream par = createIntStream(1, 2).parallel(2)) {
+            Assertions.assertSame(par, par.prepend());
+            Assertions.assertSame(par, par.append());
+            Assertions.assertSame(par, par.appendIfEmpty());
+            assertTrue(par.isParallel());
+        }
+
+        final IntStream closed = createIntStream(1);
+        closed.close();
+        assertThrows(IllegalStateException.class, () -> closed.prepend());
+        assertThrows(IllegalStateException.class, () -> closed.append());
+        assertThrows(IllegalStateException.class, () -> closed.appendIfEmpty());
+
+        final IntStream diffSorted = createIntStream(1, 2, 3).sorted().difference(Arrays.asList(null, "str", (short) 1, 1L));
+        Assertions.assertSame(diffSorted, diffSorted.sorted());
+        assertArrayEquals(new int[] { 1, 2, 3 }, diffSorted.toArray());
+
+        final java.util.concurrent.atomic.AtomicInteger drained = new java.util.concurrent.atomic.AtomicInteger();
+        assertEquals(0, createIntStream(1, 2).peek(v -> drained.incrementAndGet()).intersection(Arrays.asList(null, "str", (short) 1, 1L)).toArray().length);
+        assertEquals(2, drained.get());
+
+        final com.landawn.abacus.util.Multiset<Integer> ms = new com.landawn.abacus.util.Multiset<>(LinkedHashMap.class);
+        ms.add(0, 2);
+        ms.add(Integer.MIN_VALUE, 1);
+        ms.add(null, 1);
+        for (int i = 1; i <= 400; i++) {
+            ms.add(i * 10, 1);
+        }
+
+        assertArrayEquals(new int[] { 0, Integer.MIN_VALUE, 0, 2000 }, createIntStream(0, 7, Integer.MIN_VALUE, 0, 0, 2000).intersection(ms).toArray());
+        assertArrayEquals(new int[] { 7, 0 }, createIntStream(0, 7, Integer.MIN_VALUE, 0, 0, 2000).difference(ms).toArray());
+
+        final com.landawn.abacus.util.Multiset<Integer> symMs = new com.landawn.abacus.util.Multiset<>(LinkedHashMap.class);
+        symMs.add(0, 2);
+        symMs.add(null, 1);
+        symMs.add(Integer.MAX_VALUE, 1);
+        assertArrayEquals(new int[] { -5, 0, 0, Integer.MAX_VALUE }, createIntStream(0, -5).symmetricDifference(symMs).toArray());
+    }
+
+    @Test
+    public void testSetOperationsOnParallelStreamMatchSequential() {
+        final int[] src = { 5, 1, 3, 1, 2, 5, 5, 4, 0, -1, Integer.MIN_VALUE, Integer.MAX_VALUE, 3 };
+        final java.util.List<Object> other = java.util.Arrays.asList(1, 5, 5, 9, null, "x", 3L, Integer.MIN_VALUE, 0);
+        final com.landawn.abacus.util.Multiset<Integer> multiset = com.landawn.abacus.util.Multiset.of(5, 5, 5, 1, 7);
+
+        for (final java.util.Collection<?> c : java.util.List.of(other, multiset)) {
+            org.junit.jupiter.api.Assertions.assertArrayEquals(IntStream.of(src).intersection(c).toArray(),
+                    IntStream.of(src).parallel(3).intersection(c).toArray());
+            org.junit.jupiter.api.Assertions.assertArrayEquals(IntStream.of(src).difference(c).toArray(),
+                    IntStream.of(src).parallel(3).difference(c).toArray());
+        }
+
+        final java.util.List<Integer> ints = java.util.Arrays.asList(1, 5, 5, 9, 0, null);
+        org.junit.jupiter.api.Assertions.assertArrayEquals(IntStream.of(src).symmetricDifference(ints).toArray(),
+                IntStream.of(src).parallel(3).symmetricDifference(ints).toArray());
+        org.junit.jupiter.api.Assertions.assertTrue(IntStream.of(src).parallel(3).intersection(other).isParallel());
+    }
 }

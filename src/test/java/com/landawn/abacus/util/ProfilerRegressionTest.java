@@ -3,12 +3,14 @@ package com.landawn.abacus.util;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.StringWriter;
+import java.lang.reflect.Method;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -526,5 +528,494 @@ public class ProfilerRegressionTest extends TestBase {
         assertTrue(header.endsWith("|99.99% >=|"), header);
         assertTrue(row.endsWith(","), row);
         assertEquals(header.split(",", -1).length + 1, row.split(",", -1).length, header + " || " + row);
+    }
+
+    //
+    // ==================== review 2026-11-23: moved from ProfilerTest ====================
+    // ProfilerTest is @Tag("slow-test"), which AbacusCoreTestSuite excludes, so these tests for the WC Profiler fixes
+    // (private lifecycle methods, inherited target method, min of Double.MAX_VALUE, long failure-rate total) never ran.
+    //
+
+    private static Profiler.MethodStatistics makeMethodStats(final String name, final long elapsedMs, final boolean failed) {
+        final long now = System.currentTimeMillis();
+        final long startNano = System.nanoTime();
+        final Object result = failed ? new RuntimeException("failed") : null;
+        return new Profiler.MethodStatistics(name, now - elapsedMs, now, startNano - elapsedMs * 1_000_000L, startNano, result);
+    }
+
+    private static class PrivateLifecycleFixture {
+        int methodSetUpCount;
+        int methodTearDownCount;
+        int loopSetUpCount;
+        int loopTearDownCount;
+        int targetCount;
+
+        private void beforeMethod() {
+            methodSetUpCount++;
+        }
+
+        private void afterMethod() {
+            methodTearDownCount++;
+        }
+
+        private void beforeLoop() {
+            loopSetUpCount++;
+        }
+
+        private void afterLoop() {
+            loopTearDownCount++;
+        }
+
+        private void target() {
+            targetCount++;
+        }
+    }
+
+    private static class BaseTarget {
+        int calls;
+
+        void inheritedAction() {
+            calls++;
+        }
+    }
+
+    private static final class SubTarget extends BaseTarget {
+    }
+
+    @Test
+    public void testRunWithPrivateSetupAndTeardownMethods() throws Exception {
+        Profiler.suspend();
+        final PrivateLifecycleFixture fixture = new PrivateLifecycleFixture();
+        final Method target = PrivateLifecycleFixture.class.getDeclaredMethod("target");
+        final Method beforeMethod = PrivateLifecycleFixture.class.getDeclaredMethod("beforeMethod");
+        final Method afterMethod = PrivateLifecycleFixture.class.getDeclaredMethod("afterMethod");
+        final Method beforeLoop = PrivateLifecycleFixture.class.getDeclaredMethod("beforeLoop");
+        final Method afterLoop = PrivateLifecycleFixture.class.getDeclaredMethod("afterLoop");
+
+        final Profiler.MultiLoopsStatistics stats = Profiler.run(fixture, null, target, null, beforeMethod, afterMethod, beforeLoop, afterLoop, 1, 0, 1, 0, 1);
+
+        assertEquals(1, fixture.loopSetUpCount);
+        assertEquals(1, fixture.methodSetUpCount);
+        assertEquals(1, fixture.targetCount);
+        assertEquals(1, fixture.methodTearDownCount);
+        assertEquals(1, fixture.loopTearDownCount);
+        assertEquals(List.of("null"), stats.getMethodNameList());
+    }
+
+    @Test
+    public void testRunWithInheritedMethodName() {
+        Profiler.suspend();
+        final SubTarget sub = new SubTarget();
+        final Profiler.MultiLoopsStatistics stats = Profiler.run(sub, "inheritedAction", 1, 1, 1);
+
+        assertEquals(1, sub.calls);
+        assertEquals(1, stats.getMethodInvocationCount("inheritedAction"));
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // By-name lookup resolves the method a normal call on the instance would run
+    // ---------------------------------------------------------------------------------------------
+
+    /** {@code bench()} exists only as an interface default method. */
+    interface DefaultBench {
+        List<String> calls();
+
+        default void bench() {
+            calls().add("default");
+        }
+    }
+
+    private static class DefaultOnlyTarget implements DefaultBench {
+        final List<String> calls = new ArrayList<>();
+
+        @Override
+        public List<String> calls() {
+            return calls;
+        }
+    }
+
+    private static class PrivateBenchBase {
+        final List<String> calls = new ArrayList<>();
+
+        @SuppressWarnings("unused")
+        private void bench() {
+            calls.add("privateSuper");
+        }
+    }
+
+    /** A virtual {@code bench()} call runs the interface default method, not the superclass's private method. */
+    private static final class PrivateSuperDefaultTarget extends PrivateBenchBase implements DefaultBench {
+        @Override
+        public List<String> calls() {
+            return calls;
+        }
+    }
+
+    private static class OverridingTarget extends DefaultOnlyTarget {
+        @Override
+        public void bench() {
+            calls.add("override");
+        }
+    }
+
+    /** Inherits the override; the interface default method must not be picked over it. */
+    private static final class InheritsOverrideTarget extends OverridingTarget {
+    }
+
+    private static class PrivateOnlyBase {
+        final List<String> calls = new ArrayList<>();
+
+        @SuppressWarnings("unused")
+        private void hidden() {
+            calls.add("private");
+        }
+    }
+
+    private static final class PrivateOnlyTarget extends PrivateOnlyBase {
+    }
+
+    @Test
+    public void testRunByNameFindsAnInterfaceDefaultMethod() {
+        Profiler.suspend();
+        final DefaultOnlyTarget target = new DefaultOnlyTarget();
+
+        // Pre-fix: IllegalArgumentException("No method found by name: bench").
+        final Profiler.MultiLoopsStatistics stats = Profiler.run(target, "bench", 1, 1, 1);
+
+        assertEquals(List.of("default"), target.calls);
+        assertEquals(1, stats.getMethodInvocationCount("bench"));
+        assertTrue(stats.getAllFailedMethodStatisticsList().isEmpty());
+    }
+
+    @Test
+    public void testRunByNamePrefersInterfaceDefaultOverSuperclassPrivateMethod() {
+        Profiler.suspend();
+        final PrivateSuperDefaultTarget target = new PrivateSuperDefaultTarget();
+        // What any caller without access to the private method runs. (Inside this top-level class a plain
+        // target.bench() would bind to the private method at compile time, hence the interface-typed call.)
+        ((DefaultBench) target).bench();
+        assertEquals(List.of("default"), target.calls);
+        target.calls.clear();
+
+        // Pre-fix: the superclass's private bench() was invoked.
+        final Profiler.MultiLoopsStatistics stats = Profiler.run(target, "bench", 1, 1, 1);
+
+        assertEquals(List.of("default"), target.calls);
+        assertEquals(1, stats.getMethodInvocationCount("bench"));
+        assertTrue(stats.getAllFailedMethodStatisticsList().isEmpty());
+    }
+
+    @Test
+    public void testRunByNameStillRunsThePublicOverride() {
+        Profiler.suspend();
+        final OverridingTarget declares = new OverridingTarget();
+        final InheritsOverrideTarget inherits = new InheritsOverrideTarget();
+
+        assertTrue(Profiler.run(declares, "bench", 1, 1, 1).getAllFailedMethodStatisticsList().isEmpty());
+        assertTrue(Profiler.run(inherits, "bench", 1, 1, 1).getAllFailedMethodStatisticsList().isEmpty());
+
+        assertEquals(List.of("override"), declares.calls);
+        assertEquals(List.of("override"), inherits.calls);
+    }
+
+    @Test
+    public void testRunByNameStillFindsANonPublicInheritedMethod() {
+        Profiler.suspend();
+        final PrivateOnlyTarget target = new PrivateOnlyTarget();
+
+        final Profiler.MultiLoopsStatistics stats = Profiler.run(target, "hidden", 1, 1, 1);
+
+        assertEquals(List.of("private"), target.calls);
+        assertEquals(1, stats.getMethodInvocationCount("hidden"));
+        assertTrue(stats.getAllFailedMethodStatisticsList().isEmpty());
+    }
+
+    @Test
+    public void testRunByNameFindsAnInterfaceDefaultMethodIgnoringCase() {
+        Profiler.suspend();
+        final DefaultOnlyTarget target = new DefaultOnlyTarget();
+
+        // Same case-insensitive fallback the declared-method lookup has always applied.
+        Profiler.run(target, "BENCH", 1, 1, 1);
+
+        assertEquals(List.of("default"), target.calls);
+    }
+
+    @Test
+    public void testMinElapsedTimeWithDoubleMaxValue() {
+        final Profiler.MethodStatistics maxDoubleStats = new Profiler.MethodStatistics("extreme") {
+            @Override
+            public double getElapsedTimeInMillis() {
+                return Double.MAX_VALUE;
+            }
+        };
+
+        final Profiler.SingleLoopStatistics loop = new Profiler.SingleLoopStatistics();
+        loop.addMethodStatistics(maxDoubleStats);
+        assertEquals(Double.MAX_VALUE, loop.getMethodMinElapsedTimeInMillis("extreme"));
+
+        final Profiler.MultiLoopsStatistics multi = new Profiler.MultiLoopsStatistics(0, 1, 0, 1_000_000L, 1, List.of(loop));
+        assertEquals(Double.MAX_VALUE, multi.getMethodMinElapsedTimeInMillis("extreme"));
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // review 2026-11-24: a NaN elapsed time never wins a min/max - it is ignored as if absent. Before, the first
+    // entry won unconditionally, so [NaN, 5] -> NaN but [5, NaN] -> 5 (and r141's max getters behaved the same).
+    // ---------------------------------------------------------------------------------------------
+
+    private static Profiler.MethodStatistics fixedElapsed(final double elapsedTimeInMillis) {
+        return new Profiler.MethodStatistics("m") {
+            @Override
+            public double getElapsedTimeInMillis() {
+                return elapsedTimeInMillis;
+            }
+        };
+    }
+
+    private static Profiler.SingleLoopStatistics loopOf(final Profiler.MethodStatistics... methodStatistics) {
+        final Profiler.SingleLoopStatistics loop = new Profiler.SingleLoopStatistics();
+        for (final Profiler.MethodStatistics ms : methodStatistics) {
+            loop.addMethodStatistics(ms);
+        }
+        return loop;
+    }
+
+    private static Profiler.MultiLoopsStatistics multiOf(final Profiler.LoopStatistics... loops) {
+        return new Profiler.MultiLoopsStatistics(0, 1, 0, 1_000_000L, 1, List.of(loops));
+    }
+
+    @Test
+    public void testSingleLoopMinMaxIgnoreNaNInEitherOrder() {
+        final Profiler.MethodStatistics nan = fixedElapsed(Double.NaN);
+        final Profiler.MethodStatistics five = fixedElapsed(5.0);
+
+        for (final Profiler.SingleLoopStatistics loop : List.of(loopOf(nan, five), loopOf(five, nan))) {
+            // Pre-fix [NaN, 5]: min NaN, max NaN, both entry getters returned the NaN entry.
+            assertEquals(5.0, loop.getMethodMinElapsedTimeInMillis("m"));
+            assertEquals(5.0, loop.getMethodMaxElapsedTimeInMillis("m"));
+            assertSame(five, loop.getMinElapsedTimeMethod());
+            assertSame(five, loop.getMaxElapsedTimeMethod());
+        }
+
+        final Profiler.MethodStatistics three = fixedElapsed(3.0);
+        final Profiler.SingleLoopStatistics mixed = loopOf(nan, five, nan, three, nan);
+        assertEquals(3.0, mixed.getMethodMinElapsedTimeInMillis("m"));
+        assertEquals(5.0, mixed.getMethodMaxElapsedTimeInMillis("m"));
+        assertSame(three, mixed.getMinElapsedTimeMethod());
+        assertSame(five, mixed.getMaxElapsedTimeMethod());
+    }
+
+    @Test
+    public void testSingleLoopNaNAloneCountsAsNeverExecuted() {
+        final Profiler.SingleLoopStatistics loop = loopOf(fixedElapsed(Double.NaN), fixedElapsed(Double.NaN));
+
+        assertEquals(0.0, loop.getMethodMinElapsedTimeInMillis("m"));
+        assertEquals(0.0, loop.getMethodMaxElapsedTimeInMillis("m")); // pre-fix: NaN
+        assertNull(loop.getMinElapsedTimeMethod()); // pre-fix: the first NaN entry
+        assertNull(loop.getMaxElapsedTimeMethod());
+        assertEquals(2, loop.getMethodInvocationCount("m"));
+    }
+
+    @Test
+    public void testSingleLoopExtremeValuesStillWin() {
+        final Profiler.SingleLoopStatistics max = loopOf(fixedElapsed(Double.MAX_VALUE));
+        assertEquals(Double.MAX_VALUE, max.getMethodMinElapsedTimeInMillis("m"));
+        assertEquals(Double.MAX_VALUE, max.getMethodMaxElapsedTimeInMillis("m"));
+
+        final Profiler.SingleLoopStatistics infinite = loopOf(fixedElapsed(Double.NaN), fixedElapsed(Double.POSITIVE_INFINITY));
+        assertEquals(Double.POSITIVE_INFINITY, infinite.getMethodMinElapsedTimeInMillis("m"));
+        assertEquals(Double.POSITIVE_INFINITY, infinite.getMethodMaxElapsedTimeInMillis("m"));
+
+        final Profiler.SingleLoopStatistics negative = loopOf(fixedElapsed(-Double.MAX_VALUE), fixedElapsed(Double.NaN));
+        assertEquals(-Double.MAX_VALUE, negative.getMethodMinElapsedTimeInMillis("m"));
+        assertEquals(-Double.MAX_VALUE, negative.getMethodMaxElapsedTimeInMillis("m"));
+    }
+
+    @Test
+    public void testMultiLoopsMinMaxIgnoreNaNInEitherOrder() {
+        final Profiler.MethodStatistics nan = fixedElapsed(Double.NaN);
+        final Profiler.MethodStatistics five = fixedElapsed(5.0);
+
+        // A loop that recorded only NaN counts as absent instead of contributing its public "never executed" 0.
+        for (final Profiler.MultiLoopsStatistics multi : List.of(multiOf(loopOf(nan), loopOf(five)), multiOf(loopOf(five), loopOf(nan)),
+                multiOf(loopOf(nan, five)), multiOf(loopOf(five, nan)))) {
+            assertEquals(5.0, multi.getMethodMinElapsedTimeInMillis("m"));
+            assertEquals(5.0, multi.getMethodMaxElapsedTimeInMillis("m"));
+            assertSame(five, multi.getMinElapsedTimeMethod());
+            assertSame(five, multi.getMaxElapsedTimeMethod());
+        }
+
+        final Profiler.MultiLoopsStatistics nanOnly = multiOf(loopOf(nan), loopOf(nan));
+        assertEquals(0.0, nanOnly.getMethodMinElapsedTimeInMillis("m"));
+        assertEquals(0.0, nanOnly.getMethodMaxElapsedTimeInMillis("m"));
+        assertNull(nanOnly.getMinElapsedTimeMethod());
+        assertNull(nanOnly.getMaxElapsedTimeMethod());
+
+        final Profiler.MultiLoopsStatistics max = multiOf(loopOf(nan), loopOf(fixedElapsed(Double.MAX_VALUE)));
+        assertEquals(Double.MAX_VALUE, max.getMethodMinElapsedTimeInMillis("m"));
+        assertEquals(Double.MAX_VALUE, max.getMethodMaxElapsedTimeInMillis("m"));
+    }
+
+    @Test
+    public void testMultiLoopsIgnoreANaNReportedByACustomLoop() {
+        // A LoopStatistics other than the built-in SingleLoopStatistics is asked through its public getters.
+        final Profiler.MethodStatistics nan = fixedElapsed(Double.NaN);
+        final Profiler.SingleLoopStatistics nanReporting = new Profiler.SingleLoopStatistics() {
+            @Override
+            public int getMethodInvocationCount(final String methodName) {
+                return 1;
+            }
+
+            @Override
+            public double getMethodMinElapsedTimeInMillis(final String methodName) {
+                return Double.NaN;
+            }
+
+            @Override
+            public double getMethodMaxElapsedTimeInMillis(final String methodName) {
+                return Double.NaN;
+            }
+
+            @Override
+            public Profiler.MethodStatistics getMinElapsedTimeMethod() {
+                return nan;
+            }
+
+            @Override
+            public Profiler.MethodStatistics getMaxElapsedTimeMethod() {
+                return nan;
+            }
+        };
+        final Profiler.MethodStatistics five = fixedElapsed(5.0);
+
+        for (final Profiler.MultiLoopsStatistics multi : List.of(multiOf(nanReporting, loopOf(five)), multiOf(loopOf(five), nanReporting))) {
+            assertEquals(5.0, multi.getMethodMinElapsedTimeInMillis("m"));
+            assertEquals(5.0, multi.getMethodMaxElapsedTimeInMillis("m"));
+            assertSame(five, multi.getMinElapsedTimeMethod());
+            assertSame(five, multi.getMaxElapsedTimeMethod());
+        }
+
+        final Profiler.MultiLoopsStatistics alone = multiOf(nanReporting);
+        assertEquals(0.0, alone.getMethodMinElapsedTimeInMillis("m"));
+        assertEquals(0.0, alone.getMethodMaxElapsedTimeInMillis("m"));
+        assertNull(alone.getMinElapsedTimeMethod());
+        assertNull(alone.getMaxElapsedTimeMethod());
+    }
+
+    @Test
+    public void testFailureRateDoesNotOverflowWhenTotalCallsExceedIntMax() {
+        final Profiler.MethodStatistics failed = makeMethodStats("op", 1, true);
+        final Profiler.LoopStatistics hugeLoop1 = new Profiler.SingleLoopStatistics() {
+            @Override
+            public List<String> getMethodNameList() {
+                return List.of("op");
+            }
+
+            @Override
+            public int getMethodInvocationCount(final String methodName) {
+                return 1_500_000_000;
+            }
+
+            @Override
+            public List<Profiler.MethodStatistics> getMethodStatisticsList(final String methodName) {
+                return List.of(failed);
+            }
+
+            @Override
+            public List<Profiler.MethodStatistics> getAllFailedMethodStatisticsList() {
+                return List.of(failed);
+            }
+        };
+        final Profiler.LoopStatistics hugeLoop2 = new Profiler.SingleLoopStatistics() {
+            @Override
+            public List<String> getMethodNameList() {
+                return List.of("op");
+            }
+
+            @Override
+            public int getMethodInvocationCount(final String methodName) {
+                return 1_500_000_000;
+            }
+
+            @Override
+            public List<Profiler.MethodStatistics> getMethodStatisticsList(final String methodName) {
+                return List.of();
+            }
+
+            @Override
+            public List<Profiler.MethodStatistics> getAllFailedMethodStatisticsList() {
+                return List.of();
+            }
+        };
+
+        final Profiler.MultiLoopsStatistics stats = new Profiler.MultiLoopsStatistics(0, 1, 0, 1_000_000L, 1, List.of(hugeLoop1, hugeLoop2));
+        final StringWriter writer = new StringWriter();
+        stats.writeResult(writer);
+        assertTrue(writer.toString().contains("Errors:1 (0.00%)"), writer.toString());
+    }
+
+    private static double xmlValue(final String xml, final String tag) {
+        final java.util.regex.Matcher m = java.util.regex.Pattern.compile("<" + tag + ">([^<]*)</" + tag + ">").matcher(xml);
+        assertTrue(m.find(), tag + " missing in " + xml);
+        return Double.parseDouble(m.group(1));
+    }
+
+    @Test
+    public void testTotalsAveragesAndReportColumnsIgnoreNaN() {
+        final Profiler.MethodStatistics nan = fixedElapsed(Double.NaN);
+        final Profiler.SingleLoopStatistics loop = loopOf(nan, fixedElapsed(5.0), nan, fixedElapsed(3.0));
+        final Profiler.MultiLoopsStatistics multi = multiOf(loop, loopOf(nan));
+
+        // Pre-fix: every total and average was NaN, and the report's max time column showed NaN.
+        assertEquals(8.0, loop.getMethodTotalElapsedTimeInMillis("m"));
+        assertEquals(8.0, loop.getTotalElapsedTimeInMillis());
+        assertEquals(4.0, loop.getMethodAverageElapsedTimeInMillis("m"));
+        assertEquals(4, loop.getMethodInvocationCount("m"), "NaN executions still count as invocations");
+        assertEquals(8.0, multi.getMethodTotalElapsedTimeInMillis("m"));
+        assertEquals(8.0, multi.getTotalElapsedTimeInMillis());
+        assertEquals(4.0, multi.getMethodAverageElapsedTimeInMillis("m"));
+
+        final StringWriter writer = new StringWriter();
+        multi.writeXmlResult(writer);
+        final String xml = writer.toString();
+        assertEquals(multi.getMethodAverageElapsedTimeInMillis("m"), xmlValue(xml, "avgTime"), 0.0005);
+        assertEquals(multi.getMethodMinElapsedTimeInMillis("m"), xmlValue(xml, "minTime"), 0.0005);
+        assertEquals(multi.getMethodMaxElapsedTimeInMillis("m"), xmlValue(xml, "maxTime"), 0.0005);
+        assertFalse(xml.contains("NaN"), xml);
+
+        // Only NaN recorded: the getters and the report row are all zero.
+        final Profiler.MultiLoopsStatistics onlyNaN = multiOf(loopOf(nan, nan));
+        assertEquals(0.0, onlyNaN.getMethodAverageElapsedTimeInMillis("m"));
+        assertEquals(0.0, onlyNaN.getMethodTotalElapsedTimeInMillis("m"));
+        final StringWriter onlyNaNWriter = new StringWriter();
+        onlyNaN.writeXmlResult(onlyNaNWriter);
+        assertEquals(0.0, xmlValue(onlyNaNWriter.toString(), "maxTime"));
+        assertFalse(onlyNaNWriter.toString().contains("NaN"), onlyNaNWriter.toString());
+    }
+
+    @Test
+    public void testMultiLoopsGrandTotalIgnoresANaNTotalReportedByACustomLoop() {
+        // The built-in SingleLoopStatistics never reports a NaN total; a custom LoopStatistics still can.
+        final Profiler.SingleLoopStatistics nanTotal = new Profiler.SingleLoopStatistics() {
+            @Override
+            public double getTotalElapsedTimeInMillis() {
+                return Double.NaN;
+            }
+        };
+        nanTotal.addMethodStatistics(fixedElapsed(7.0));
+
+        // r141: NaN in either order.
+        assertEquals(8.0, multiOf(nanTotal, loopOf(fixedElapsed(5.0), fixedElapsed(3.0))).getTotalElapsedTimeInMillis());
+        assertEquals(8.0, multiOf(loopOf(fixedElapsed(5.0), fixedElapsed(3.0)), nanTotal).getTotalElapsedTimeInMillis());
+        assertEquals(0.0, multiOf(nanTotal).getTotalElapsedTimeInMillis());
+
+        // Other non-finite totals are not NaN and still propagate.
+        final Profiler.SingleLoopStatistics infiniteTotal = new Profiler.SingleLoopStatistics() {
+            @Override
+            public double getTotalElapsedTimeInMillis() {
+                return Double.POSITIVE_INFINITY;
+            }
+        };
+        assertEquals(Double.POSITIVE_INFINITY, multiOf(nanTotal, infiniteTotal, loopOf(fixedElapsed(5.0))).getTotalElapsedTimeInMillis());
     }
 }

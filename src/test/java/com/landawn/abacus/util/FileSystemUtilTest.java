@@ -9,8 +9,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
@@ -139,6 +142,9 @@ public class FileSystemUtilTest extends TestBase {
     @Test
     public void testFreeSpaceWindowsRejectsQuotedPathBeforeProcessExecution() {
         assertThrows(IllegalArgumentException.class, () -> newFileSystemUtil().freeSpaceWindows("C:\\tmp\"bad", 0));
+        assertThrows(IllegalArgumentException.class, () -> newFileSystemUtil().freeSpaceWindows("C:\\tmp\rbad", 0));
+        assertThrows(IllegalArgumentException.class, () -> newFileSystemUtil().freeSpaceWindows("C:\\tmp\nbad", 0));
+        assertThrows(IllegalArgumentException.class, () -> newFileSystemUtil().freeSpaceWindows("C:\\tmp\r\nbad", 0));
     }
 
     @Test
@@ -237,5 +243,55 @@ public class FileSystemUtilTest extends TestBase {
         }
 
         assertTrue(new File(dir).isDirectory());
+    }
+
+    public static final class MultiLineProcess {
+
+        public static void main(final String[] args) {
+            if (args.length > 0 && "blank".equals(args[0])) {
+                System.out.println("   ");
+                System.out.println("\t  ");
+                return;
+            }
+            System.out.println("  First Line  ");
+            System.out.println("   ");
+            System.out.println("  12,345 BYTES FREE  ");
+            System.out.println("\t  ");
+        }
+    }
+
+    @Test
+    public void testParseDirSeparatorsAndEdges() throws IOException {
+        final FileSystemUtil fs = newFileSystemUtil();
+        assertEquals(12345678L, fs.parseDir("  2 Dir(s)  12.345.678 octets libres", "."));
+        assertEquals(1234L, fs.parseDir(",1.234,", "."));
+        assertEquals(0L, fs.parseDir("0 bytes free", "."));
+        assertEquals(Long.MAX_VALUE, fs.parseDir("9,223,372,036,854,775,807 bytes free", "."));
+        assertThrows(IOException.class, () -> fs.parseDir("99,999,999,999,999,999,999 bytes free", "."));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testPerformCommandMaxLimitAndTailMode() throws Exception {
+        final String executable = System.getProperty("java.home") + File.separator + "bin" + File.separator
+                + (System.getProperty("os.name").toLowerCase().contains("windows") ? "java.exe" : "java");
+        final String testClasses = new File(FileSystemUtilTest.class.getProtectionDomain().getCodeSource().getLocation().toURI()).getPath();
+        final String[] multiCmd = { executable, "-cp", testClasses, MultiLineProcess.class.getName() };
+        final String[] blankCmd = { executable, "-cp", testClasses, MultiLineProcess.class.getName(), "blank" };
+
+        final FileSystemUtil fs = newFileSystemUtil();
+        final List<String> allLines = fs.performCommand(multiCmd, Integer.MAX_VALUE, 5000);
+        assertEquals(List.of("first line", "", "12,345 bytes free", ""), allLines);
+
+        assertThrows(IOException.class, () -> fs.performCommand(multiCmd, 0, 5000));
+
+        final Method tailPerform = FileSystemUtil.class.getDeclaredMethod("performCommand", String[].class, int.class, long.class, Map.class, boolean.class);
+        tailPerform.setAccessible(true);
+
+        final List<String> tailLines = (List<String>) tailPerform.invoke(fs, multiCmd, 1, 5000L, null, true);
+        assertEquals(List.of("12,345 bytes free"), tailLines);
+
+        final List<String> allBlankTail = (List<String>) tailPerform.invoke(fs, blankCmd, 1, 5000L, null, true);
+        assertEquals(List.of(""), allBlankTail);
     }
 }

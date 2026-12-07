@@ -193,4 +193,57 @@ public class ShortSummaryStatisticsTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> new BigDecimalSummaryStatistics(2, BigDecimal.TEN, BigDecimal.ONE, BigDecimal.TEN));
         assertEquals(0, new BigDecimalSummaryStatistics(0, null, null, null).getCount());
     }
+
+    @Test
+    public void testCombineEmptyAndBoundaryAndOverflow() {
+        final ShortSummaryStatistics empty1 = new ShortSummaryStatistics();
+        final ShortSummaryStatistics empty2 = new ShortSummaryStatistics();
+        empty1.combine(empty2);
+        assertEquals(0L, empty1.getCount());
+        assertEquals(0L, empty1.getSum());
+        assertEquals(Short.MAX_VALUE, empty1.getMin());
+        assertEquals(Short.MIN_VALUE, empty1.getMax());
+        assertEquals(0.0d, empty1.getAverage());
+
+        final ShortSummaryStatistics nonEmpty = new ShortSummaryStatistics();
+        nonEmpty.accept(Short.MIN_VALUE);
+        nonEmpty.accept(Short.MAX_VALUE);
+        nonEmpty.combine(new ShortSummaryStatistics());
+        assertEquals(2L, nonEmpty.getCount());
+        assertEquals(-1L, nonEmpty.getSum());
+        assertEquals(Short.MIN_VALUE, nonEmpty.getMin());
+        assertEquals(Short.MAX_VALUE, nonEmpty.getMax());
+        assertEquals(-0.5d, nonEmpty.getAverage());
+
+        final ShortSummaryStatistics intoEmpty = new ShortSummaryStatistics();
+        intoEmpty.combine(nonEmpty);
+        assertEquals(2L, intoEmpty.getCount());
+        assertEquals(-1L, intoEmpty.getSum());
+        assertEquals(Short.MIN_VALUE, intoEmpty.getMin());
+        assertEquals(Short.MAX_VALUE, intoEmpty.getMax());
+
+        // Self-combination snapshots totals safely
+        intoEmpty.combine(intoEmpty);
+        assertEquals(4L, intoEmpty.getCount());
+        assertEquals(-2L, intoEmpty.getSum());
+        assertEquals(Short.MIN_VALUE, intoEmpty.getMin());
+        assertEquals(Short.MAX_VALUE, intoEmpty.getMax());
+
+        assertThrows(IllegalArgumentException.class, () -> intoEmpty.combine(null));
+
+        // Overflow leaves receiver unchanged
+        final ShortSummaryStatistics maxCount = new ShortSummaryStatistics(Long.MAX_VALUE, (short) 1, (short) 2, 100L);
+        assertThrows(ArithmeticException.class, () -> maxCount.accept((short) 0));
+        assertEquals(Long.MAX_VALUE, maxCount.getCount());
+        assertEquals((short) 1, maxCount.getMin());
+
+        final ShortSummaryStatistics maxSum = new ShortSummaryStatistics(1L, (short) 1, (short) 10, Long.MAX_VALUE);
+        assertThrows(ArithmeticException.class, () -> maxSum.accept((short) 1));
+        assertEquals(1L, maxSum.getCount());
+        assertEquals(Long.MAX_VALUE, maxSum.getSum());
+
+        assertThrows(ArithmeticException.class, () -> maxSum.combine(new ShortSummaryStatistics(1L, (short) 0, (short) 0, 1L)));
+        assertEquals(1L, maxSum.getCount());
+        assertEquals((short) 1, maxSum.getMin());
+    }
 }

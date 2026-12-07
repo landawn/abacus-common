@@ -205,7 +205,9 @@ public interface Paginated<T> extends Iterable<T> {
      * @deprecated replaced by {@code totalPages()} for better naming consistency
      */
     @Deprecated
-    int pageCount();
+    default int pageCount() {
+        return totalPages();
+    }
 
     /**
      * Returns the total number of pages in the paginated data.

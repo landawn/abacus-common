@@ -38,8 +38,9 @@ import java.lang.annotation.Target;
  * </ul>
  *
  * <p><b>For composite primary keys:</b></p>
- * <p>When applied to a type, or when the value array contains multiple property names,
- * it defines a composite primary key consisting of multiple fields.</p>
+ * <p>When applied to a type with property names in {@link #value()},
+ * it defines an explicit or composite primary key consisting of one or more properties
+ * (at the field level, {@link #value()} is not consulted).</p>
  *
  * <p>Type-level declarations are resolved through the framework's superclass and interface
  * hierarchy. A declaration on a subclass overrides an ancestor's {@code @Id}; {@link ReadOnlyId}

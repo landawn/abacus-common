@@ -16,8 +16,8 @@ package com.landawn.abacus.util;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.MathContext;
-import java.util.Locale;
 
+import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.util.function.Consumer;
 
 /**
@@ -119,7 +119,7 @@ public class BigIntegerSummaryStatistics implements Consumer<BigInteger> {
         }
 
         this.count = count;
-        this.sum = normalizedSum;
+        this.sum = count == 0 ? BigInteger.ZERO : normalizedSum;
         this.min = min;
         this.max = max;
     }
@@ -147,13 +147,24 @@ public class BigIntegerSummaryStatistics implements Consumer<BigInteger> {
     public void accept(final BigInteger value) throws IllegalArgumentException, ArithmeticException {
         N.checkArgNotNull(value, cs.value);
 
+        if (count == 0L) {
+            count = 1L;
+            sum = value;
+            min = value;
+            max = value;
+            return;
+        }
+
         // Check the count and calculate the sum before publishing either total.
         final long newCount = Math.addExact(count, 1L);
         final BigInteger newSum = sum.add(value);
         count = newCount;
         sum = newSum;
-        min = min == null ? value : min.compareTo(value) > 0 ? value : min;
-        max = max == null ? value : max.compareTo(value) < 0 ? value : max;
+        if (value.compareTo(min) < 0) {
+            min = value;
+        } else if (value.compareTo(max) > 0) {
+            max = value;
+        }
     }
 
     /**
@@ -185,13 +196,29 @@ public class BigIntegerSummaryStatistics implements Consumer<BigInteger> {
     public void combine(final BigIntegerSummaryStatistics other) throws IllegalArgumentException, ArithmeticException {
         N.checkArgNotNull(other, cs.other);
 
+        if (other.count == 0L) {
+            return;
+        }
+
+        if (count == 0L) {
+            count = other.count;
+            sum = other.sum;
+            min = other.min;
+            max = other.max;
+            return;
+        }
+
         // Read both source totals before assignment so self-combination is also safe.
         final long newCount = Math.addExact(count, other.count);
         final BigInteger newSum = sum.add(other.sum);
         count = newCount;
         sum = newSum;
-        min = N.min(min, other.min);
-        max = N.max(max, other.max);
+        if (other.min.compareTo(min) < 0) {
+            min = other.min;
+        }
+        if (other.max.compareTo(max) > 0) {
+            max = other.max;
+        }
     }
 
     /**
@@ -207,6 +234,7 @@ public class BigIntegerSummaryStatistics implements Consumer<BigInteger> {
      *
      * @return the minimum value, or {@code null} if none
      */
+    @MayReturnNull
     public final BigInteger getMin() {
         return min;
     }
@@ -224,6 +252,7 @@ public class BigIntegerSummaryStatistics implements Consumer<BigInteger> {
      *
      * @return the maximum value, or {@code null} if none
      */
+    @MayReturnNull
     public final BigInteger getMax() {
         return max;
     }
@@ -300,13 +329,13 @@ public class BigIntegerSummaryStatistics implements Consumer<BigInteger> {
      * {min=10, max=30, count=3, sum=60, average=20}
      * }</pre>
      *
-     * <p>The text is rendered with {@link java.util.Locale#ROOT}, so the count's digits are the same on every
-     * machine regardless of the default locale.</p>
+     * <p>The digits and decimal separator are locale-independent (equivalent to {@link java.util.Locale#ROOT}),
+     * so the output is the same on every machine regardless of the default locale.</p>
      *
      * @return a string representation of this summary statistics
      */
     @Override
     public String toString() {
-        return String.format(Locale.ROOT, "{min=%s, max=%s, count=%d, sum=%s, average=%s}", getMin(), getMax(), getCount(), getSum(), getAverage());
+        return "{min=" + getMin() + ", max=" + getMax() + ", count=" + getCount() + ", sum=" + getSum() + ", average=" + getAverage() + "}";
     }
 }

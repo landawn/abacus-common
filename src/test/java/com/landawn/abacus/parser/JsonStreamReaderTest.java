@@ -699,4 +699,75 @@ public class JsonStreamReaderTest extends TestBase {
     }
 
     // ---- perf review 2026-10-07 G15 end ----
+
+    private static final class CustomStringBackedIntegerType extends com.landawn.abacus.type.AbstractType<Integer> {
+        CustomStringBackedIntegerType() {
+            super("CustomStringBackedInteger");
+        }
+
+        @Override
+        public Class<Integer> javaType() {
+            return Integer.class;
+        }
+
+        @Override
+        public boolean isString() {
+            return true;
+        }
+
+        @Override
+        public String stringOf(final Integer x) {
+            return x == null ? null : x.toString();
+        }
+
+        @Override
+        public Integer valueOf(final String str) {
+            return str == null ? null : Integer.valueOf(str.trim());
+        }
+    }
+
+    @Test
+    public void testReadNumber_matchesJsonStringReaderCachingForNumberHints() {
+        final CustomStringBackedIntegerType custom = new CustomStringBackedIntegerType();
+
+        for (final int rbufSize : new int[] { 1, 2, 4, 64 }) {
+            final String tag = "rbuf=" + rbufSize;
+
+            // Integer hint + Object target must match JsonStringReader (cached as Long)
+            final JsonReader stringReader = JsonStringReader.parse("42", new char[64]);
+            stringReader.nextToken(N.typeOf(Integer.class));
+            final Object stringObjResult = stringReader.readValue(N.typeOf(Object.class));
+            final Object streamObjResult = g15_streamRead("42", rbufSize, N.typeOf(Integer.class), N.typeOf(Object.class));
+            assertEquals(Long.valueOf(42L), stringObjResult, tag);
+            assertEquals(stringObjResult, streamObjResult, tag);
+
+            // int hint + custom Type with javaType == Integer.class and isString == true must keep its own route
+            final JsonReader stringCustomReader = JsonStringReader.parse("7", new char[64]);
+            stringCustomReader.nextToken(N.typeOf(int.class));
+            final Object stringCustomResult = stringCustomReader.readValue(custom);
+            final Object streamCustomResult = g15_streamRead("7", rbufSize, N.typeOf(int.class), custom);
+            assertEquals("7", stringCustomResult, tag);
+            assertEquals(stringCustomResult, streamCustomResult, tag);
+
+            // Untyped Object hint still caches small integers as Integer on both readers
+            assertEquals(Integer.valueOf(42), g15_streamRead("42", rbufSize, N.typeOf(Object.class), N.typeOf(Object.class)), tag);
+        }
+    }
+
+    @Test
+    public void testReadValue_integralZeroFastPathAndNullTokenValueType() {
+        for (final int rbufSize : new int[] { 1, 4, 64 }) {
+            assertEquals(Integer.valueOf(0), g15_streamRead("0", rbufSize, N.typeOf(Object.class), N.typeOf(Object.class)));
+            assertEquals(Long.valueOf(0L), g15_streamRead("0L", rbufSize, N.typeOf(Object.class), N.typeOf(Object.class)));
+            assertEquals(Float.valueOf(0.0f), g15_streamRead("0f", rbufSize, N.typeOf(Object.class), N.typeOf(Object.class)));
+            assertEquals(Double.valueOf(0.0d), g15_streamRead("0d", rbufSize, N.typeOf(Object.class), N.typeOf(Object.class)));
+
+            for (final String token : new String[] { "0L", "42L", "1.5f", "2.5d" }) {
+                final JsonStreamReader reader = new JsonStreamReader(new StringReader(token), new char[rbufSize], new char[64]);
+                reader.nextToken(null);
+                final Object val = reader.readValue(N.typeOf(Object.class));
+                assertNotNull(val, token + " rbuf=" + rbufSize);
+            }
+        }
+    }
 }

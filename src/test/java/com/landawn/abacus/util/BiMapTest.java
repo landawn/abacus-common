@@ -2400,4 +2400,110 @@ public class BiMapTest extends AbstractTest {
         final List<Integer> keys = new ArrayList<>(copy.keySet());
         assertEquals(Integer.valueOf(100), keys.get(keys.size() - 1));
     }
+
+    @Test
+    public void testCopyOfEnumMapPreservesEnumMapAcrossCopiesAndReplaceAll() {
+        final java.util.EnumMap<java.time.DayOfWeek, String> source = new java.util.EnumMap<>(java.time.DayOfWeek.class);
+        source.put(java.time.DayOfWeek.FRIDAY, "Fri");
+        source.put(java.time.DayOfWeek.MONDAY, "Mon");
+        source.put(java.time.DayOfWeek.WEDNESDAY, "Wed");
+
+        final BiMap<java.time.DayOfWeek, String> biMap = BiMap.copyOf(source);
+        final List<java.time.DayOfWeek> expectedOrder = List.of(java.time.DayOfWeek.MONDAY, java.time.DayOfWeek.WEDNESDAY, java.time.DayOfWeek.FRIDAY);
+        assertEquals(expectedOrder, new ArrayList<>(biMap.keySet()));
+
+        final BiMap<java.time.DayOfWeek, String> copy = biMap.copy();
+        assertEquals(expectedOrder, new ArrayList<>(copy.keySet()));
+        copy.put(java.time.DayOfWeek.TUESDAY, "Tue");
+        assertEquals(List.of(java.time.DayOfWeek.MONDAY, java.time.DayOfWeek.TUESDAY, java.time.DayOfWeek.WEDNESDAY, java.time.DayOfWeek.FRIDAY),
+                new ArrayList<>(copy.keySet()));
+
+        final BiMap<String, java.time.DayOfWeek> inverseCopy = biMap.inverse().copy();
+        inverseCopy.put("Tue", java.time.DayOfWeek.TUESDAY);
+        assertEquals(List.of(java.time.DayOfWeek.MONDAY, java.time.DayOfWeek.TUESDAY, java.time.DayOfWeek.WEDNESDAY, java.time.DayOfWeek.FRIDAY),
+                new ArrayList<>(inverseCopy.inverse().keySet()));
+
+        biMap.replaceAll((k, v) -> v.toUpperCase());
+        assertEquals(expectedOrder, new ArrayList<>(biMap.keySet()));
+        assertEquals(java.time.DayOfWeek.WEDNESDAY, biMap.getByValue("WED"));
+
+        final java.util.EnumMap<java.time.DayOfWeek, String> emptySource = new java.util.EnumMap<>(java.time.DayOfWeek.class);
+        final BiMap<java.time.DayOfWeek, String> emptyCopied = BiMap.copyOf(emptySource).copy();
+        emptyCopied.put(java.time.DayOfWeek.SUNDAY, "Sun");
+        emptyCopied.put(java.time.DayOfWeek.MONDAY, "Mon");
+        assertEquals(List.of(java.time.DayOfWeek.MONDAY, java.time.DayOfWeek.SUNDAY), new ArrayList<>(emptyCopied.keySet()));
+    }
+
+    @Test
+    public void testRemoveByKeyAndValuePair() {
+        final BiMap<String, Integer> map = BiMap.of("one", 1, "two", 2);
+        assertFalse(map.remove("one", 2));
+        assertFalse(map.remove("one", null));
+        assertFalse(map.remove("missing", null));
+        assertFalse(map.remove(null, 1));
+        assertEquals(2, map.size());
+        assertEquals("one", map.getByValue(1));
+
+        assertTrue(map.remove("one", 1));
+        assertEquals(1, map.size());
+        assertFalse(map.containsKey("one"));
+        assertFalse(map.containsValue(1));
+        assertNull(map.getByValue(1));
+        assertNull(map.inverse().get(1));
+
+        final BiMap<String, Integer> treeBacked = new BiMap<>(TreeMap::new, HashMap::new);
+        treeBacked.put("a", 1);
+        assertThrows(NullPointerException.class, () -> treeBacked.remove(null, null));
+    }
+
+    @Test
+    public void testReplaceAllWithIdentityHashMapBacking() {
+        final String k1 = new String("k");
+        final String k2 = new String("k");
+        final BiMap<String, Integer> map = new BiMap<>(java.util.IdentityHashMap::new, HashMap::new);
+        map.put(k1, 1);
+        map.put(k2, 2);
+
+        map.replaceAll((k, v) -> v == 1 ? 2 : 1);
+        assertEquals(2, map.size());
+        assertEquals(Integer.valueOf(2), map.get(k1));
+        assertEquals(Integer.valueOf(1), map.get(k2));
+        assertSame(k1, map.getByValue(2));
+        assertSame(k2, map.getByValue(1));
+    }
+
+    @Test
+    public void testToStringEmptyAndSelfReferentialIdentityBiMap() {
+        assertEquals("{}", new BiMap<>().toString());
+
+        final BiMap<Object, Object> selfMap = new BiMap<>(java.util.IdentityHashMap::new, java.util.IdentityHashMap::new);
+        selfMap.put(selfMap, "val");
+        assertEquals("{(this Map)=val}", selfMap.toString());
+
+        selfMap.clear();
+        selfMap.put("key", selfMap);
+        assertEquals("{key=(this Map)}", selfMap.toString());
+    }
+
+    @Test
+    public void testCopyOfImmutableBiMapPreservesIdentityComparatorAndEnumSuppliers() {
+        final BiMap<String, String> idSrc = new BiMap<>(java.util.IdentityHashMap::new, java.util.IdentityHashMap::new);
+        final String k1 = new String("dupK");
+        final String k2 = new String("dupK");
+        final String v1 = new String("dupV");
+        final String v2 = new String("dupV");
+        idSrc.put(k1, v1);
+        idSrc.put(k2, v2);
+
+        final ImmutableBiMap<String, String> immId = ImmutableBiMap.wrap(idSrc);
+        final BiMap<String, String> copiedId = BiMap.copyOf(immId);
+        assertEquals(2, copiedId.size());
+        assertSame(v1, copiedId.get(k1));
+        assertSame(v2, copiedId.get(k2));
+        assertSame(k1, copiedId.getByValue(v1));
+        assertSame(k2, copiedId.getByValue(v2));
+
+        final BiMap<Thread.State, String> copiedEnum = BiMap.copyOf(N.enumNameMap(Thread.State.class));
+        assertEquals(java.util.Arrays.asList(Thread.State.values()), new ArrayList<>(copiedEnum.copy().keySet()));
+    }
 }

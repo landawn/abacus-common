@@ -448,4 +448,143 @@ public class NumbersTest extends NumbersTestSupport {
         assertTrue(Numbers.isPrime(188533673L));
         assertFalse(Numbers.isPrime(188533673L * 3));
     }
+
+    @Test
+    public void testRoundToIntOutOfRangeMessageForDeferredTruncationModes() {
+        assertEquals("not in range: 2.1474836485E9 rounded to 2.147483648E9 with rounding mode DOWN",
+                assertThrows(ArithmeticException.class, () -> Numbers.roundToInt(2147483648.5, RoundingMode.DOWN)).getMessage());
+        assertEquals("not in range: 2.1474836487E9 rounded to 2.147483648E9 with rounding mode FLOOR",
+                assertThrows(ArithmeticException.class, () -> Numbers.roundToInt(2147483648.7, RoundingMode.FLOOR)).getMessage());
+        assertEquals("not in range: 2.1474836485E9 rounded to 2.147483648E9 with rounding mode HALF_DOWN",
+                assertThrows(ArithmeticException.class, () -> Numbers.roundToInt(2147483648.5, RoundingMode.HALF_DOWN)).getMessage());
+        assertEquals("not in range: -2.1474836497E9 rounded to -2.147483649E9 with rounding mode CEILING",
+                assertThrows(ArithmeticException.class, () -> Numbers.roundToInt(-2147483649.7, RoundingMode.CEILING)).getMessage());
+    }
+
+    @Test
+    public void testExtractFirstDoubleScannerBacktrackingAndBoundaries() {
+        assertEquals(5.0, Numbers.extractFirstDouble("-+5", false).get());
+        assertEquals(-5.0, Numbers.extractFirstDouble("+-5", false).get());
+        assertEquals(-0.5, Numbers.extractFirstDouble("-.5", false).get());
+        assertEquals(0.5, Numbers.extractFirstDouble("-..5", false).get());
+        assertEquals(5.0, Numbers.extractFirstDouble("-.a5", false).get());
+        assertEquals(100.0, Numbers.extractFirstDouble("100.", false).get());
+        assertEquals(100.0, Numbers.extractFirstDouble("100..5", false).get());
+        assertEquals(1.23, Numbers.extractFirstDouble("1.23e", true).get());
+        assertEquals(1.23, Numbers.extractFirstDouble("1.23e+", true).get());
+        assertEquals(1.23, Numbers.extractFirstDouble("1.23e+abc", true).get());
+        assertEquals(0.5, Numbers.extractFirstDouble(".5E-2", false).get());
+        assertEquals(0.005, Numbers.extractFirstDouble(".5E-2", true).get());
+        assertEquals(-0.5, Numbers.extractFirstDoubleOrElse("x=-.5e2", 9.0, false));
+        assertEquals(-50.0, Numbers.extractFirstDoubleOrElse("x=-.5e2", 9.0, true));
+        assertFalse(Numbers.extractFirstDouble("١٢.٣", true).isPresent());
+        assertEquals(7.5, Numbers.extractFirstDoubleOrElse("١٢.٣", 7.5, true));
+        assertThrows(NumberFormatException.class, () -> Numbers.extractFirstDouble("a" + "1".repeat(4097) + "b", false));
+        assertThrows(NumberFormatException.class, () -> Numbers.extractFirstDoubleOrElse("a" + "1".repeat(4097) + "b", 0.0, false));
+    }
+
+    @Test
+    public void testToLongWideningAndNarrowingSubtypes() {
+        assertEquals(Integer.MIN_VALUE, Numbers.toLong((Object) Integer.MIN_VALUE, 0L));
+        assertEquals(Integer.MAX_VALUE, Numbers.toLong((Object) Integer.MAX_VALUE, 0L));
+        assertEquals(Short.MIN_VALUE, Numbers.toLong((Object) Short.MIN_VALUE, 0L));
+        assertEquals(Byte.MIN_VALUE, Numbers.toLong((Object) Byte.MIN_VALUE, 0L));
+        assertEquals(127L, Numbers.toLong((Object) Double.valueOf(127.9), 0L));
+        assertEquals(Long.MAX_VALUE, Numbers.toLong((Object) BigInteger.valueOf(Long.MAX_VALUE), 0L));
+        assertEquals(Long.MIN_VALUE, Numbers.toLong((Object) BigDecimal.valueOf(Long.MIN_VALUE), 0L));
+        assertThrows(ArithmeticException.class, () -> Numbers.toLong((Object) BigInteger.valueOf(Long.MAX_VALUE).add(BigInteger.ONE), 0L));
+    }
+
+    @Test
+    public void testIsCreatableAndCreateNumberScaleAndEscalationBoundaries() {
+        assertTrue(Numbers.isCreatable("1e2147483648"));
+        assertEquals(new BigDecimal("1e2147483648"), Numbers.createNumber("1e2147483648"));
+        assertFalse(Numbers.isCreatable("1e2147483649"));
+        assertThrows(NumberFormatException.class, () -> Numbers.createNumber("1e2147483649"));
+
+        assertTrue(Numbers.isCreatable("1.5e2147483649"));
+        assertEquals(new BigDecimal("1.5e2147483649"), Numbers.createNumber("1.5e2147483649"));
+        assertFalse(Numbers.isCreatable("1.5e2147483650"));
+
+        assertTrue(Numbers.isCreatable("0e999999999999999999999"));
+        assertEquals(0.0d, Numbers.createNumber("0e999999999999999999999"));
+        assertTrue(Numbers.isCreatable("0.000e999999999999999999999d"));
+        assertEquals(new BigDecimal("1e500"), Numbers.createNumber("1e500"));
+        assertEquals(new BigDecimal("-1e-500"), Numbers.createNumber("-1e-500"));
+    }
+
+    @Test
+    public void testIsPerfectSquareNearLongMaxAndBigIntegerTransitions() {
+        assertFalse(Numbers.isPerfectSquare(9_223_372_036_854_775_801L));
+        assertFalse(Numbers.isPerfectSquare((1L << 62) - 3));
+        assertTrue(Numbers.isPerfectSquare(1L << 62));
+
+        assertFalse(Numbers.isPerfectSquare(BigInteger.valueOf(Long.MAX_VALUE)));
+        assertFalse(Numbers.isPerfectSquare(BigInteger.ONE.shiftLeft(63)));
+        assertTrue(Numbers.isPerfectSquare(BigInteger.ONE.shiftLeft(64)));
+        // Same low 32 bits (0) and integer sqrt (2^32) as 2^64, but non-square (2^64 + 2^33).
+        assertFalse(Numbers.isPerfectSquare(BigInteger.ONE.shiftLeft(64).add(BigInteger.ONE.shiftLeft(33))));
+    }
+
+    @Test
+    public void testLog2AndLog10BigIntegerFastPaths() {
+        for (final RoundingMode mode : RoundingMode.values()) {
+            if (mode == RoundingMode.UNNECESSARY) {
+                assertEquals(Numbers.log2(8L, mode), Numbers.log2(BigInteger.valueOf(8L), mode));
+                assertEquals(63, Numbers.log2(BigInteger.ONE.shiftLeft(63), mode));
+                continue;
+            }
+            for (final long v : new long[] { 1L, 2L, 3L, 10L, Long.MAX_VALUE }) {
+                assertEquals(Numbers.log2(v, mode), Numbers.log2(BigInteger.valueOf(v), mode), v + " " + mode);
+            }
+        }
+        assertEquals(63, Numbers.log2(BigInteger.ONE.shiftLeft(63).add(BigInteger.ONE), RoundingMode.FLOOR));
+        assertEquals(64, Numbers.log2(BigInteger.ONE.shiftLeft(63).add(BigInteger.ONE), RoundingMode.CEILING));
+
+        final BigInteger pow30 = BigInteger.TEN.pow(30);
+        assertEquals(30, Numbers.log10(pow30, RoundingMode.CEILING));
+        assertEquals(30, Numbers.log10(pow30, RoundingMode.UP));
+        assertEquals(30, Numbers.log10(pow30, RoundingMode.UNNECESSARY));
+        assertEquals(30, Numbers.log10(pow30.subtract(BigInteger.ONE), RoundingMode.CEILING));
+        assertEquals(31, Numbers.log10(pow30.add(BigInteger.ONE), RoundingMode.UP));
+    }
+
+    @Test
+    public void testFactorialToBigIntegerPowerOfTwoBoundariesAndMeanDoubleFastPath() {
+        BigInteger expected = BigInteger.valueOf(Numbers.factorialExactToLong(20));
+        for (int n = 21; n <= 66; n++) {
+            expected = expected.multiply(BigInteger.valueOf(n));
+            assertEquals(expected, Numbers.factorialToBigInteger(n), "n=" + n);
+        }
+
+        assertEquals(0.0, Numbers.mean(1e100, 1e40, 5.0, -1e100, -1e40));
+        assertEquals(1.0, Numbers.mean(1e100, -1e100, 1e40, -1e40, 5.0));
+        assertEquals(1.0, Numbers.mean(3.0, 1e300, -1e300));
+        assertEquals(1.0, Numbers.mean(0x1p959, -0x1p959, 3.0));
+        assertEquals(1.0, Numbers.mean(0x1p960, -0x1p960, 3.0));
+        assertThrows(IllegalArgumentException.class, () -> Numbers.mean(1.0, 2.0, Double.NaN));
+        assertThrows(IllegalArgumentException.class, () -> Numbers.mean(1.0, Double.POSITIVE_INFINITY));
+    }
+
+    @Test
+    public void testLog10BigIntegerExactPowersOfTen() {
+        final java.math.BigInteger tenPow500 = java.math.BigInteger.TEN.pow(500);
+        assertEquals(500, Numbers.log10(tenPow500, java.math.RoundingMode.UNNECESSARY));
+        assertEquals(500, Numbers.log10(tenPow500, java.math.RoundingMode.FLOOR));
+        assertEquals(500, Numbers.log10(tenPow500, java.math.RoundingMode.CEILING));
+        assertEquals(500, Numbers.log10(tenPow500.add(java.math.BigInteger.ONE), java.math.RoundingMode.FLOOR));
+        assertEquals(501, Numbers.log10(tenPow500.add(java.math.BigInteger.ONE), java.math.RoundingMode.CEILING));
+    }
+
+    @Test
+    public void testDeepReview20261206NumbersFixes() {
+        assertEquals("min (0.2) must not be greater than max (0.1)",
+                assertThrows(IllegalArgumentException.class, () -> Numbers.clamp(0.5f, 0.2f, 0.1f)).getMessage());
+        assertEquals("min (0.0) must not be greater than max (-0.0)",
+                assertThrows(IllegalArgumentException.class, () -> Numbers.clamp(0.0f, +0.0f, -0.0f)).getMessage());
+
+        org.junit.jupiter.api.Assertions.assertNull(Numbers.convert((Number) null, Integer.class, null));
+        org.junit.jupiter.api.Assertions.assertNull(Numbers.convert((Number) null, com.landawn.abacus.type.Type.of(Integer.class), null));
+        assertThrows(ArithmeticException.class, () -> Numbers.convert(Long.MAX_VALUE, java.util.concurrent.atomic.AtomicInteger.class));
+    }
 }

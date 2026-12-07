@@ -159,6 +159,39 @@ public class OptionalFloatType extends AbstractOptionalType<OptionalFloat> {
     }
 
     /**
+     * Converts an object to an {@link OptionalFloat}.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return an {@code OptionalFloat} containing the converted value, or {@link OptionalFloat#empty()} if {@code obj} is
+     *         {@code null}, an empty optional/nullable, a wrapper holding {@code null}, or converts to an empty string
+     * @throws NumberFormatException if the string representation of {@code obj} cannot be parsed as a {@code float}
+     */
+    @Override
+    public OptionalFloat valueOf(final Object obj) throws NumberFormatException {
+        if (obj == null) {
+            return OptionalFloat.empty();
+        } else if (obj instanceof OptionalFloat opt) {
+            return opt;
+        }
+
+        final Object val = Utils.unwrapValue(obj);
+
+        if (val == Utils.EMPTY_WRAPPER || val == null) {
+            return OptionalFloat.empty();
+        }
+
+        final Object unwrapped = val == Utils.NOT_A_WRAPPER ? obj : val;
+
+        if (unwrapped instanceof Float || unwrapped instanceof Short || unwrapped instanceof Byte) {
+            return OptionalFloat.of(((Number) unwrapped).floatValue());
+        } else if (unwrapped instanceof String str) {
+            return valueOf(str);
+        }
+
+        return super.valueOf(unwrapped);
+    }
+
+    /**
      * Retrieves a float value from a ResultSet at the specified column index and wraps it in an {@link OptionalFloat}.
      * Handles type conversion if the database column is not a float type.
      *

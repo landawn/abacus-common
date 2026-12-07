@@ -200,7 +200,9 @@ public final class Traverser<T> {
      *
      * <p><b>Examples of valid and invalid tree structures:</b>
      *
-     * <p>This is a valid input graph (all edges are directed facing downwards):
+     * <p>This is a valid input graph for any single start node (or start nodes {@code {a, f, c}}),
+     * though not if both {@code a} and {@code b} are passed together as start nodes because {@code e}
+     * and {@code h} would then be reachable by two paths (all edges are directed facing downwards):
      * <pre>{@code
      *    a     b      c
      *   / \   / \     |
@@ -267,7 +269,7 @@ public final class Traverser<T> {
      * @throws IllegalArgumentException if {@code tree} is {@code null}.
      * @see #forGraph(Function)
      */
-    public static <T> Traverser<T> forTree(final Function<? super T, ? extends Iterable<T>> tree) throws IllegalArgumentException {
+    public static <T> Traverser<T> forTree(final Function<? super T, ? extends Iterable<? extends T>> tree) throws IllegalArgumentException {
         N.checkArgNotNull(tree, cs.tree);
 
         return new Traverser<>(com.google.common.graph.Traverser.forTree(tree::apply));
@@ -326,7 +328,7 @@ public final class Traverser<T> {
      * @throws IllegalArgumentException if {@code graph} is {@code null}.
      * @see #forTree(Function)
      */
-    public static <T> Traverser<T> forGraph(final Function<? super T, ? extends Iterable<T>> graph) throws IllegalArgumentException {
+    public static <T> Traverser<T> forGraph(final Function<? super T, ? extends Iterable<? extends T>> graph) throws IllegalArgumentException {
         N.checkArgNotNull(graph, cs.graph);
 
         return new Traverser<>(com.google.common.graph.Traverser.forGraph(graph::apply));
@@ -535,12 +537,12 @@ public final class Traverser<T> {
      *
      * <pre>{@code
      * // Calculate sizes of all subtrees
-     * // Assuming: TreeNode root; List<TreeNode> getChildren(TreeNode node);
+     * // Assuming: TreeNode root; (with List<TreeNode> getChildren() on TreeNode)
      * Traverser<TreeNode> traverser = Traverser.forTree(TreeNode::getChildren);
      * Map<TreeNode, Integer> sizes = new HashMap<>();
      * traverser.depthFirstPostOrder(root)
      *     .forEach(node -> {
-     *         int size = 1 + getChildren(node).stream()
+     *         int size = 1 + node.getChildren().stream()
      *             .mapToInt(sizes::get)
      *             .sum();
      *         sizes.put(node, size);

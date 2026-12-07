@@ -332,4 +332,17 @@ public class OptionalLongTypeTest extends TestBase {
         assertThrows(NumberFormatException.class, () -> optionalLongType.valueOf(" "));
         assertEquals(Long.MAX_VALUE, optionalLongType.valueOf("9223372036854775807").get());
     }
+
+    @Test
+    public void testValueOfObjectDirectConversions() {
+        assertTrue(optionalLongType.valueOf((Object) null).isEmpty());
+        final OptionalLong existing = OptionalLong.of(88L);
+        org.junit.jupiter.api.Assertions.assertSame(existing, optionalLongType.valueOf((Object) existing));
+        assertEquals(55L, optionalLongType.valueOf((Object) java.util.OptionalLong.of(55L)).get());
+        assertTrue(optionalLongType.valueOf((Object) java.util.OptionalLong.empty()).isEmpty());
+        assertEquals(123L, optionalLongType.valueOf((Object) 123L).get());
+        assertEquals(45L, optionalLongType.valueOf((Object) 45).get());
+        assertEquals(-9L, optionalLongType.valueOf((Object) (short) -9).get());
+        assertEquals(4L, optionalLongType.valueOf((Object) (byte) 4).get());
+    }
 }

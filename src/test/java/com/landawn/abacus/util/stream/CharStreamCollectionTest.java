@@ -252,7 +252,8 @@ public class CharStreamCollectionTest extends CharStreamTestSupport {
                     }
                 }
 
-                final Set<Character> expected = com.landawn.abacus.util.N.newHashSet(Math.min(size, 65536));
+                // presized like ArrayCharStream.toSet() (initial capacity capped at 1024 since the 2026-11-27 deep review)
+                final Set<Character> expected = com.landawn.abacus.util.N.newHashSet(Math.min(size, 1024));
 
                 for (int i = 2; i < size + 2; i++) {
                     expected.add(a[i]);

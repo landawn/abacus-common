@@ -1353,4 +1353,207 @@ public class AbstractDoubleStreamTest extends TestBase {
         assertEquals(0, e.left().getCount());
         assertFalse(e.right().isPresent());
     }
+
+    @Test
+    public void testCycledRoundsEndsOnFinalElement() {
+        final DoubleIterator iter = DoubleStream.of(DoubleIterator.of(10.0, 20.0)).cycled(2).iterator();
+
+        assertEquals(10.0, iter.nextDouble(), 0.0);
+        assertEquals(20.0, iter.nextDouble(), 0.0);
+        assertEquals(10.0, iter.nextDouble(), 0.0);
+        assertEquals(20.0, iter.nextDouble(), 0.0);
+
+        assertFalse(iter.hasNext());
+        assertThrows(NoSuchElementException.class, iter::nextDouble);
+
+        final DoubleIterator emptyIter = DoubleStream.of(DoubleIterator.of(new double[0])).cycled(3).iterator();
+        assertFalse(emptyIter.hasNext());
+    }
+
+    @Test
+    public void testSetOpsCloseStreamOnFailingCollection() {
+        final RuntimeException boom = new RuntimeException("collection boom");
+        final java.util.Collection<Double> failing = new java.util.AbstractCollection<>() {
+            @Override
+            public java.util.Iterator<Double> iterator() {
+                throw boom;
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+        };
+
+        final java.util.concurrent.atomic.AtomicBoolean closed1 = new java.util.concurrent.atomic.AtomicBoolean();
+        final DoubleStream s1 = createDoubleStream(10.0, 20.0).onClose(() -> closed1.set(true));
+        org.junit.jupiter.api.Assertions.assertSame(boom, assertThrows(RuntimeException.class, () -> s1.intersection(failing)));
+        assertTrue(closed1.get());
+        assertTrue(s1.isClosed());
+
+        final java.util.concurrent.atomic.AtomicBoolean closed2 = new java.util.concurrent.atomic.AtomicBoolean();
+        final DoubleStream s2 = createDoubleStream(10.0, 20.0).onClose(() -> closed2.set(true));
+        org.junit.jupiter.api.Assertions.assertSame(boom, assertThrows(RuntimeException.class, () -> s2.difference(failing)));
+        assertTrue(closed2.get());
+        assertTrue(s2.isClosed());
+
+        final java.util.concurrent.atomic.AtomicBoolean closed3 = new java.util.concurrent.atomic.AtomicBoolean();
+        final DoubleStream s3 = createDoubleStream(10.0, 20.0).onClose(() -> closed3.set(true));
+        org.junit.jupiter.api.Assertions.assertSame(boom, assertThrows(RuntimeException.class, () -> s3.symmetricDifference(failing)));
+        assertTrue(closed3.get());
+        assertTrue(s3.isClosed());
+    }
+
+    @Test
+    public void testWave6SummaryStatisticsEncounterOrderMapMultiAndSetOps() {
+        final DoubleStream base = createDoubleStream(1.0, 2.0, 3.0);
+        Assertions.assertSame(base, base.delay(Duration.ZERO));
+        Assertions.assertSame(base, base.rotated(0));
+        assertArrayEquals(new double[] { 1.0, 2.0, 3.0 }, base.toArray());
+
+        // summaryStatisticsAndPercentiles must accumulate in encounter order (matching summaryStatistics)
+        final double[] cancellation = new double[] { 1e16, -1e16, 1.0 };
+        final DoubleSummaryStatistics expectedStats = createDoubleStream(cancellation).summaryStatistics();
+        final Pair<DoubleSummaryStatistics, Optional<Map<Percentage, Double>>> pair = createDoubleStream(cancellation).summaryStatisticsAndPercentiles();
+        assertEquals(expectedStats.getSum(), pair.left().getSum());
+        assertEquals(1.0, pair.left().getSum());
+        assertTrue(pair.right().isPresent());
+
+        // mapMulti short-circuiting with buffered() must not race on close
+        for (int i = 0; i < 30; i++) {
+            final List<Double> first = createDoubleStream(1.0, 2.0, 3.0, 4.0).mapMulti((v, c) -> {
+                c.accept(v);
+                c.accept(v + 10.0);
+            }).boxed().buffered(2).limit(1).toList();
+            assertEquals(Arrays.asList(1.0), first);
+        }
+
+        // symmetricDifference preserves parent open during iteration and unboxes unmatched null via UNBOX
+        final List<Double> right = Arrays.asList(2.0, null, 4.0);
+        final java.util.concurrent.atomic.AtomicBoolean parentClosed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        try (DoubleStream sym = createDoubleStream(1.0, 2.0, 0.0).onClose(() -> parentClosed.set(true)).symmetricDifference(right)) {
+            final DoubleIteratorEx it = sym.iteratorEx();
+            assertEquals(1.0, it.nextDouble());
+            assertEquals(0.0, it.nextDouble());
+            assertFalse(parentClosed.get());
+            assertEquals(0.0, it.nextDouble());
+            assertEquals(4.0, it.nextDouble());
+            assertFalse(it.hasNext());
+        }
+        assertTrue(parentClosed.get());
+
+        assertArrayEquals(new double[] { 3.0, 2.0, 1.0 }, createDoubleStream(2.0, 1.0, 3.0).reverseSorted().toArray());
+    }
+
+    @Test
+    public void testMapMultiMidIterationCloseDiscardsBufferAndStopsUpstreamPulls() {
+        final java.util.concurrent.atomic.AtomicInteger upstreamPulls = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicBoolean parentClosed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final DoubleStream upstream = DoubleStream.of(new com.landawn.abacus.util.DoubleIterator() {
+            @Override
+            public boolean hasNext() {
+                return upstreamPulls.get() < 5;
+            }
+
+            @Override
+            public double nextDouble() {
+                return upstreamPulls.incrementAndGet();
+            }
+        }).onClose(() -> parentClosed.set(true));
+
+        final DoubleStream mapped = upstream.mapMulti((v, c) -> {
+            c.accept(v);
+            c.accept(v + 10.0);
+            c.accept(v + 20.0);
+        });
+        final DoubleIteratorEx it = mapped.iteratorEx();
+        assertTrue(it.hasNext());
+        assertEquals(1.0, it.nextDouble());
+        assertEquals(1, upstreamPulls.get());
+
+        mapped.close();
+        assertTrue(parentClosed.get());
+        assertFalse(it.hasNext());
+        assertThrows(java.util.NoSuchElementException.class, it::nextDouble);
+        assertEquals(1, upstreamPulls.get());
+    }
+
+    @Test
+    public void testEmptyVarargsPrependAppendAndDoubleBitSetOps() {
+        final DoubleStream sorted = createDoubleStream(1.0, 2.0, 3.0).sorted();
+        Assertions.assertSame(sorted, sorted.prepend());
+        Assertions.assertSame(sorted, sorted.prepend((double[]) null));
+        Assertions.assertSame(sorted, sorted.append());
+        Assertions.assertSame(sorted, sorted.append((double[]) null));
+        Assertions.assertSame(sorted, sorted.appendIfEmpty());
+        Assertions.assertSame(sorted, sorted.appendIfEmpty((double[]) null));
+        Assertions.assertSame(sorted, sorted.sorted());
+        assertArrayEquals(new double[] { 1.0, 2.0, 3.0 }, sorted.toArray());
+
+        try (DoubleStream par = createDoubleStream(1.0, 2.0).parallel(2)) {
+            Assertions.assertSame(par, par.prepend());
+            Assertions.assertSame(par, par.append());
+            Assertions.assertSame(par, par.appendIfEmpty());
+            assertTrue(par.isParallel());
+        }
+
+        final DoubleStream closed = createDoubleStream(1.0);
+        closed.close();
+        assertThrows(IllegalStateException.class, () -> closed.prepend());
+        assertThrows(IllegalStateException.class, () -> closed.append());
+        assertThrows(IllegalStateException.class, () -> closed.appendIfEmpty());
+
+        final DoubleStream diffSorted = createDoubleStream(1.0, 2.0, 3.0).sorted().difference(Arrays.asList(null, "str", 1.0f, 1L));
+        Assertions.assertSame(diffSorted, diffSorted.sorted());
+        assertArrayEquals(new double[] { 1.0, 2.0, 3.0 }, diffSorted.toArray());
+
+        final java.util.concurrent.atomic.AtomicInteger drained = new java.util.concurrent.atomic.AtomicInteger();
+        assertEquals(0, createDoubleStream(1.0, 2.0).peek(v -> drained.incrementAndGet()).intersection(Arrays.asList(null, "str", 1.0f, 1L)).toArray().length);
+        assertEquals(2, drained.get());
+
+        final double nonCanonNaN = Double.longBitsToDouble(0x7ff8000000000012L);
+        final double[] inter = DoubleStream.of(-0.0, +0.0, nonCanonNaN, 1.5).filter(v -> true).intersection(Arrays.asList(+0.0, Double.NaN)).toArray();
+        assertEquals(2, inter.length);
+        assertEquals(Double.doubleToRawLongBits(+0.0), Double.doubleToRawLongBits(inter[0]));
+        assertTrue(Double.isNaN(inter[1]));
+
+        final double[] diff = DoubleStream.of(-0.0, +0.0, nonCanonNaN, 1.5).filter(v -> true).difference(Arrays.asList(+0.0, Double.NaN)).toArray();
+        assertEquals(2, diff.length);
+        assertEquals(Double.doubleToRawLongBits(-0.0), Double.doubleToRawLongBits(diff[0]));
+        assertEquals(1.5, diff[1]);
+
+        final double[] sym = DoubleStream.of(-0.0, +0.0, nonCanonNaN, 1.5)
+                .filter(v -> true)
+                .symmetricDifference(Arrays.asList(+0.0, Double.NaN, -0.0, -0.0, null, 2.5))
+                .toArray();
+        assertEquals(4, sym.length);
+        assertEquals(1.5, sym[0]);
+        assertEquals(Double.doubleToRawLongBits(-0.0), Double.doubleToRawLongBits(sym[1]));
+        assertEquals(Double.doubleToRawLongBits(+0.0), Double.doubleToRawLongBits(sym[2]));
+        assertEquals(2.5, sym[3]);
+
+        final com.landawn.abacus.util.Multiset<Double> largeMs = new com.landawn.abacus.util.Multiset<>(java.util.LinkedHashMap.class);
+        for (int i = 1; i <= 400; i++) {
+            largeMs.add(i * 0.5, 1);
+        }
+        assertArrayEquals(new double[] { 10.0, 100.0 }, createDoubleStream(-1.0, 10.0, 100.0).intersection(largeMs).toArray());
+    }
+
+    @Test
+    public void testSetOperationsOnParallelStreamMatchSequential() {
+        final double[] src = { 0.0, -0.0, Double.NaN, 1.5, 1.5, 2.0, Double.NEGATIVE_INFINITY, -0.0, 3.0 };
+        final java.util.List<Object> other = java.util.Arrays.asList(-0.0, Double.NaN, 1.5, 7.0, null, 1.5f, "s");
+        final com.landawn.abacus.util.Multiset<Double> multiset = com.landawn.abacus.util.Multiset.of(-0.0, -0.0, 2.0, Double.NaN);
+
+        for (final java.util.Collection<?> c : java.util.List.of(other, multiset)) {
+            org.junit.jupiter.api.Assertions.assertArrayEquals(DoubleStream.of(src).intersection(c).toArray(),
+                    DoubleStream.of(src).parallel(3).intersection(c).toArray());
+            org.junit.jupiter.api.Assertions.assertArrayEquals(DoubleStream.of(src).difference(c).toArray(),
+                    DoubleStream.of(src).parallel(3).difference(c).toArray());
+        }
+
+        final java.util.List<Double> doubles = java.util.Arrays.asList(-0.0, 1.5, 9.0, null, Double.NaN);
+        org.junit.jupiter.api.Assertions.assertArrayEquals(DoubleStream.of(src).symmetricDifference(doubles).toArray(),
+                DoubleStream.of(src).parallel(3).symmetricDifference(doubles).toArray());
+    }
 }

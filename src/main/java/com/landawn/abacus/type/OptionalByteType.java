@@ -162,6 +162,40 @@ public class OptionalByteType extends AbstractOptionalType<OptionalByte> {
     }
 
     /**
+     * Converts an object to an {@link OptionalByte}.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return an {@code OptionalByte} containing the converted value, or {@link OptionalByte#empty()} if {@code obj} is
+     *         {@code null}, an empty optional/nullable, a wrapper holding {@code null}, or converts to an empty string
+     * @throws NumberFormatException if the string representation of {@code obj} is not a valid integer token
+     * @throws ArithmeticException if the string representation of {@code obj} is outside the {@code byte} range
+     */
+    @Override
+    public OptionalByte valueOf(final Object obj) throws NumberFormatException, ArithmeticException {
+        if (obj == null) {
+            return OptionalByte.empty();
+        } else if (obj instanceof OptionalByte opt) {
+            return opt;
+        }
+
+        final Object val = Utils.unwrapValue(obj);
+
+        if (val == Utils.EMPTY_WRAPPER || val == null) {
+            return OptionalByte.empty();
+        }
+
+        final Object unwrapped = val == Utils.NOT_A_WRAPPER ? obj : val;
+
+        if (unwrapped instanceof Byte b) {
+            return OptionalByte.of(b);
+        } else if (unwrapped instanceof String str) {
+            return valueOf(str);
+        }
+
+        return super.valueOf(unwrapped);
+    }
+
+    /**
      * Retrieves a byte value from a ResultSet at the specified column index and wraps it in an {@link OptionalByte}.
      * Handles type conversion if the database column is not a byte type.
      *

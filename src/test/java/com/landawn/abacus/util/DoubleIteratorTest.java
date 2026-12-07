@@ -369,4 +369,136 @@ public class DoubleIteratorTest extends TestBase {
         assertFalse(it.hasNext());
         assertThrows(NoSuchElementException.class, it::nextDouble);
     }
+
+    @Test
+    public void testEmptyToArrayAndCount() {
+        assertSame(N.EMPTY_DOUBLE_ARRAY, DoubleIterator.EMPTY.toArray());
+        assertSame(N.EMPTY_DOUBLE_ARRAY, DoubleIterator.empty().toArray());
+        assertEquals(0L, DoubleIterator.EMPTY.count());
+        assertEquals(0L, DoubleIterator.empty().count());
+    }
+
+    @Test
+    public void testOfRangeCountFastPath() {
+        final double[] arr = { 10.0, 20.0, 30.0, 40.0, 50.0 };
+        final DoubleIterator iter = DoubleIterator.of(arr, 1, 4);
+        assertEquals(20.0, iter.nextDouble());
+        assertEquals(2L, iter.count());
+        assertFalse(iter.hasNext());
+        assertEquals(0L, iter.count());
+        assertThrows(NoSuchElementException.class, iter::nextDouble);
+    }
+
+    @Test
+    public void testCountAvoidsBoxing() {
+        final DoubleIterator unboxedOnly = new DoubleIterator() {
+            private int remaining = 3;
+
+            @Override
+            public boolean hasNext() {
+                return remaining > 0;
+            }
+
+            @Override
+            public double nextDouble() {
+                if (remaining <= 0) {
+                    throw new NoSuchElementException();
+                }
+                return remaining--;
+            }
+
+            @Override
+            @Deprecated
+            public Double next() {
+                throw new AssertionError("count() must not box via next()");
+            }
+        };
+
+        assertEquals(3L, unboxedOnly.count());
+        assertFalse(unboxedOnly.hasNext());
+        assertEquals(0L, unboxedOnly.count());
+    }
+
+    @Test
+    public void testDeferDelegatesToArrayToListAndCount() {
+        final AtomicInteger arrayInitCount = new AtomicInteger();
+        final DoubleIterator deferredToArray = DoubleIterator.defer(() -> {
+            arrayInitCount.incrementAndGet();
+            return DoubleIterator.of(1.5, 2.5, 3.5);
+        });
+        assertEquals(0, arrayInitCount.get());
+        assertArrayEquals(new double[] { 1.5, 2.5, 3.5 }, deferredToArray.toArray());
+        assertEquals(1, arrayInitCount.get());
+        assertFalse(deferredToArray.hasNext());
+
+        final AtomicInteger listInitCount = new AtomicInteger();
+        final DoubleIterator deferredToList = DoubleIterator.defer(() -> {
+            listInitCount.incrementAndGet();
+            return DoubleIterator.of(4.5, 5.5);
+        });
+        assertEquals(0, listInitCount.get());
+        assertEquals(DoubleList.of(4.5, 5.5), deferredToList.toList());
+        assertEquals(1, listInitCount.get());
+        assertFalse(deferredToList.hasNext());
+
+        final AtomicInteger countInitCount = new AtomicInteger();
+        final DoubleIterator deferredCount = DoubleIterator.defer(() -> {
+            countInitCount.incrementAndGet();
+            return DoubleIterator.of(new double[] { 1.0, 2.0, 3.0, 4.0 }, 1, 4);
+        });
+        assertEquals(0, countInitCount.get());
+        assertEquals(3L, deferredCount.count());
+        assertEquals(1, countInitCount.get());
+        assertFalse(deferredCount.hasNext());
+    }
+
+    @Test
+    public void testGenerateConditionalSupplierFailurePreservesHasNext() {
+        // A supplier failure must neither discard the approved slot nor re-run the stateful hasNext supplier.
+        final AtomicInteger hasNextCalls = new AtomicInteger();
+        final boolean[] failOnce = { true };
+        final DoubleIterator iter = DoubleIterator.generate(() -> hasNextCalls.incrementAndGet() <= 2, () -> {
+            if (failOnce[0]) {
+                failOnce[0] = false;
+                throw new IllegalStateException("transient supplier failure");
+            }
+            return hasNextCalls.get() * 10d;
+        });
+
+        assertThrows(IllegalStateException.class, iter::nextDouble);
+        assertEquals(1, hasNextCalls.get());
+        assertTrue(iter.hasNext());
+        assertEquals(1, hasNextCalls.get());
+        assertEquals(10d, iter.nextDouble());
+        assertEquals(20d, iter.nextDouble());
+        assertFalse(iter.hasNext());
+        assertEquals(3, hasNextCalls.get());
+        assertThrows(NoSuchElementException.class, iter::nextDouble);
+    }
+
+    @Test
+    public void testFilterLatchesExhaustion() {
+        // A revivable source: its second hasNext() reports exhaustion, later calls would report more elements.
+        // Once the filtered iterator has reported exhaustion it must stay exhausted and not poll the source again.
+        final int[] polls = { 0 };
+        final DoubleIterator revivable = new DoubleIterator() {
+            @Override
+            public boolean hasNext() {
+                return ++polls[0] != 2;
+            }
+
+            @Override
+            public double nextDouble() {
+                return polls[0];
+            }
+        };
+
+        final DoubleIterator filtered = revivable.filter(x -> true);
+        assertTrue(filtered.hasNext());
+        assertEquals(1d, filtered.nextDouble());
+        assertFalse(filtered.hasNext());
+        assertFalse(filtered.hasNext());
+        assertThrows(NoSuchElementException.class, filtered::nextDouble);
+        assertEquals(2, polls[0], "the source must not be polled again after it reported exhaustion");
+    }
 }

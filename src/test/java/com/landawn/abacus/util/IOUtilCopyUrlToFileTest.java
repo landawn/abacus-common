@@ -164,10 +164,10 @@ public class IOUtilCopyUrlToFileTest extends TestBase {
         // an error.
         Assumptions.assumeTrue(IOUtil.IS_OS_WINDOWS, "the 'C|' drive spelling is a Windows form");
 
-        final File d = dir("c1f");
+        final File d = dir("c1f #1");
         final File src = file(d, "src.txt", "0123456789");
         final File dst = new File(d, "dst.txt");
-        final URL pipeUrl = new URL("file:/" + src.getAbsolutePath().replace('\\', '/').replace(":", "|"));
+        final URL pipeUrl = new URL("file:" + src.toURI().getRawPath().replace(':', '|'));
 
         IOUtil.copyURLToFile(pipeUrl, dst);
         assertEquals("0123456789", IOUtil.readAllToString(dst));

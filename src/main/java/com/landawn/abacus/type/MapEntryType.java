@@ -19,6 +19,7 @@ import java.io.IOException;
 import java.io.Writer;
 import java.math.BigDecimal;
 import java.util.AbstractMap;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
@@ -35,7 +36,6 @@ import com.landawn.abacus.util.Clazz;
 import com.landawn.abacus.util.DateTimeFormat;
 import com.landawn.abacus.util.IOUtil;
 import com.landawn.abacus.util.MutableLong;
-import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Objectory;
 import com.landawn.abacus.util.SK;
 import com.landawn.abacus.util.Strings;
@@ -147,7 +147,7 @@ public class MapEntryType<K, V> extends AbstractType<Map.Entry<K, V>> {
      */
     @Override
     public String stringOf(final Map.Entry<K, V> x) throws RuntimeException {
-        return (x == null) ? null : Utils.jsonParser.serialize(N.asMap(x.getKey(), x.getValue()), Utils.jsc);
+        return (x == null) ? null : Utils.jsonParser.serialize(Collections.singletonMap(x.getKey(), x.getValue()), Utils.jsc);
     }
 
     /**
@@ -177,7 +177,7 @@ public class MapEntryType<K, V> extends AbstractType<Map.Entry<K, V>> {
     @MayReturnNull
     @Override
     public Map.Entry<K, V> valueOf(final String str) throws IllegalArgumentException, ParsingException, RuntimeException {
-        if (Strings.isEmpty(str) || Strings.isBlank(str) || "{}".equals(str)) {
+        if (Strings.isBlank(str) || "{}".equals(str)) {
             return null; // NOSONAR
         }
 
@@ -202,12 +202,11 @@ public class MapEntryType<K, V> extends AbstractType<Map.Entry<K, V>> {
      * for better I/O performance.
      * If the entry is {@code null}, the literal string {@code "null"} is appended.
      * <p>
-     * The value is appended by its declared value type handler. When that declared type is {@code Object} the
-     * handler of the value's runtime class is used instead, exactly as
-     * {@link #serializeTo(CharacterWriter, Map.Entry, JsonXmlSerConfig)} does, so a map, collection or bean value
-     * keeps the {@code toString()}-style form rather than falling back to {@code ObjectType}'s JSON
-     * {@code stringOf}. The key keeps its declared handler, as it does in {@code serializeTo} for every declared key
-     * type other than {@code Object} and the other types served by the generic object handler (e.g. {@code Serializable}).
+     * Both the key and the value are appended by their declared type handlers. When a declared type is {@code Object}
+     * the handler of that entry half's runtime class is used instead via {@link AbstractTupleType#appendElement},
+     * matching {@link MapType#appendTo} and {@link #serializeTo(CharacterWriter, Map.Entry, JsonXmlSerConfig)}, so a
+     * map, collection or bean key or value keeps the {@code toString()}-style form rather than falling back to
+     * {@code ObjectType}'s JSON {@code stringOf}.
      * <p>
      * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
      * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} produces the JSON/XML
@@ -231,6 +230,11 @@ public class MapEntryType<K, V> extends AbstractType<Map.Entry<K, V>> {
      */
     @Override
     public void appendTo(final Appendable appendable, final Map.Entry<K, V> x) throws NullPointerException, IOException, RuntimeException {
+        appendEntry(appendable, x, keyType, valueType);
+    }
+
+    static <K, V> void appendEntry(final Appendable appendable, final Map.Entry<K, V> x, final Type<K> keyType, final Type<V> valueType)
+            throws NullPointerException, IOException, RuntimeException {
         if (x == null) {
             appendable.append(NULL_STRING);
         } else {
@@ -242,7 +246,7 @@ public class MapEntryType<K, V> extends AbstractType<Map.Entry<K, V>> {
                 try {
                     bw.write(SK._BRACE_L);
 
-                    keyType.appendTo(bw, x.getKey());
+                    AbstractTupleType.appendElement(bw, keyType, x.getKey());
                     bw.write(SK._COLON);
                     AbstractTupleType.appendElement(bw, valueType, x.getValue());
 
@@ -262,7 +266,7 @@ public class MapEntryType<K, V> extends AbstractType<Map.Entry<K, V>> {
             } else {
                 appendable.append(SK._BRACE_L);
 
-                keyType.appendTo(appendable, x.getKey());
+                AbstractTupleType.appendElement(appendable, keyType, x.getKey());
                 appendable.append(SK._COLON);
                 AbstractTupleType.appendElement(appendable, valueType, x.getValue());
 
@@ -283,6 +287,10 @@ public class MapEntryType<K, V> extends AbstractType<Map.Entry<K, V>> {
      * A key whose declared type is {@code Object} (a raw {@code Map.Entry}) or another type served by the generic object
      * handler (e.g. {@code Serializable}) is quoted by the rule of its runtime class, as the JSON map writer quotes every
      * key of a {@code Map}.
+     * A key whose type is not serializable (a map, bean or collection key, e.g. {@code Map.Entry<Map<String, Integer>, Integer>})
+     * is written as raw structure, like a value: the entry {@code ({a=1}, 2)} becomes {@code {{"a": 1}:2}}, as the JSON
+     * map writer writes the same key of a {@code Map}. This library reads it back, but it is not strict JSON (an object
+     * key must be a string), so a strict JSON reader rejects it.
      * Under a {@code JsonSerConfig}, a key whose text depends on {@code writeLongAsString} (a long key),
      * {@code writeBigDecimalAsPlain} (a {@code BigDecimal} key) or a {@code dateTimeFormat} other than
      * {@code LONG} (a date/time key) is written with that configured text, exactly as the JSON map writer writes the
@@ -299,6 +307,11 @@ public class MapEntryType<K, V> extends AbstractType<Map.Entry<K, V>> {
      * config). The output therefore agrees with {@link #stringOf(Map.Entry)}, which goes through the map serializer,
      * and with a {@code Map<K, Object>} property holding the same value.
      * <p>
+     * Map-key quoting: an enum key is always written as a quoted JSON string (its name, or its ordinal for an
+     * {@code ORDINAL} enum type) unless the config is a {@code JsonSerConfig} with {@code quoteMapKey == false}. On a
+     * non-JSON writer (an XML config), a string key is first JSON-escaped and then XML-escaped, so the XML-decoded text
+     * is valid JSON; the value slot is written by its own handler and is not JSON-escaped the same way.
+     * <p>
      * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and escaped),
      * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
      * quoting or escaping.
@@ -313,12 +326,17 @@ public class MapEntryType<K, V> extends AbstractType<Map.Entry<K, V>> {
     @Override
     public void serializeTo(final CharacterWriter writer, final Map.Entry<K, V> x, final JsonXmlSerConfig<?> config)
             throws NullPointerException, IOException, RuntimeException {
+        serializeEntry(writer, x, keyType, valueType, config);
+    }
+
+    static <K, V> void serializeEntry(final CharacterWriter writer, final Map.Entry<K, V> x, final Type<K> keyType, final Type<V> valueType,
+            final JsonXmlSerConfig<?> config) throws NullPointerException, IOException, RuntimeException {
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
         } else {
             writer.write(SK._BRACE_L);
 
-            serializeKey(writer, x.getKey(), config);
+            serializeKey(writer, x.getKey(), keyType, config);
             writer.write(SK._COLON);
             // The same slot writer the Pair/Triple/Tuple/optional handlers use: a declared handler that is not
             // serializable (a map, bean or collection value type) would quote its whole JSON rendering as one string,
@@ -333,7 +351,7 @@ public class MapEntryType<K, V> extends AbstractType<Map.Entry<K, V>> {
      * @throws IOException if writing the serialized key to the JSON writer fails
      */
     @SuppressWarnings("unchecked")
-    private void serializeKey(final CharacterWriter writer, final K key, final JsonXmlSerConfig<?> config) throws IOException {
+    static <K> void serializeKey(final CharacterWriter writer, final K key, final Type<K> keyType, final JsonXmlSerConfig<?> config) throws IOException {
         final boolean isQuoteMapKey = config instanceof JsonSerConfig jsonConfig ? jsonConfig.isQuoteMapKey() : config != null;
 
         if (key == null) {
@@ -352,21 +370,28 @@ public class MapEntryType<K, V> extends AbstractType<Map.Entry<K, V>> {
         // (an unquoted 5, a bare string under a null config) and the map-key quoting rule would never apply.
         final Type<Object> effectiveKeyType = keyType.isObject() ? Type.of(key.getClass()) : (Type<Object>) keyType;
 
-        if (effectiveKeyType.isSerializable() && !(effectiveKeyType.isArray() || effectiveKeyType.isCollection() || effectiveKeyType.javaType().isEnum())) {
+        if (effectiveKeyType.javaType().isEnum()) {
+            // Review 2026-11-28: a null config quotes an enum key too ({"0":5} for an ORDINAL enum, as documented); only a
+            // JsonSerConfig with quoteMapKey(false) writes a numeric ordinal unquoted.
+            serializeEnumKey(writer, key, effectiveKeyType, config instanceof JsonSerConfig jsonConfig ? jsonConfig : Utils.jsc,
+                    config == null || isQuoteMapKey);
+        } else if (effectiveKeyType.isSerializable() && !(effectiveKeyType.isArray() || effectiveKeyType.isCollection())) {
             if (config instanceof JsonSerConfig jsonConfig && isConfigSensitiveKey(effectiveKeyType, jsonConfig)) {
                 // Same rule as the JSON map writer: a key whose text depends on writeLongAsString, writeBigDecimalAsPlain
                 // or a textual dateTimeFormat is written with its value-side text, so a Map.Entry key agrees with the
                 // same key in a Map (stringOf would, for example, drop the milliseconds of a java.util.Date key).
                 serializeKeyWithConfig(writer, key, effectiveKeyType, jsonConfig, isQuoteMapKey);
             } else if (isQuoteMapKey || !(effectiveKeyType.isNumber() || effectiveKeyType.isBoolean())) {
-                writer.write(SK._DOUBLE_QUOTE);
-                writer.writeCharacter(effectiveKeyType.stringOf(key));
-                writer.write(SK._DOUBLE_QUOTE);
+                writeDoubleQuotedKey(writer, effectiveKeyType.stringOf(key));
             } else {
                 writer.writeCharacter(effectiveKeyType.stringOf(key));
             }
         } else {
-            keyType.serializeTo(writer, key, config);
+            // Behaviour change: a key whose type is not serializable (a map, bean or collection key) is written as raw
+            // structure ({{"a": 1}:2}) by the same slot writer as the value. It used to be quoted as one JSON string, but
+            // only here: the JSON map writer, stringOf and an entry inside a List already wrote such a key raw. The
+            // library reads both forms back; neither is strict JSON for structured keys, which have no JSON form.
+            AbstractTupleType.serializeSlot(writer, keyType, key, config);
         }
     }
 
@@ -376,7 +401,10 @@ public class MapEntryType<K, V> extends AbstractType<Map.Entry<K, V>> {
         return (config.isWriteLongAsString() && (keyType.isLong() || AtomicLong.class.equals(keyClass) || MutableLong.class.equals(keyClass))) //
                 || (config.isWriteBigDecimalAsPlain() && BigDecimal.class.equals(keyClass)) //
                 || (config.getDateTimeFormat() != DateTimeFormat.LONG
-                        && (keyType.isDate() || keyType.isCalendar() || keyType.isTemporal() || keyType.isJodaDateTime()));
+                        && (keyType.isDate() || keyType.isCalendar() || keyType.isTemporal() || keyType.isJodaDateTime()
+                        // As JsonParserImpl.isDateTimeKeyType: an XMLGregorianCalendar key of a Map honours a
+                        // textual dateTimeFormat, so the same key of a Map.Entry must too.
+                                || javax.xml.datatype.XMLGregorianCalendar.class.isAssignableFrom(keyClass)));
     }
 
     /**
@@ -384,26 +412,138 @@ public class MapEntryType<K, V> extends AbstractType<Map.Entry<K, V>> {
      */
     private static void serializeKeyWithConfig(final CharacterWriter writer, final Object key, final Type<Object> keyType, final JsonSerConfig config,
             final boolean isQuoteMapKey) throws IOException {
-        final BufferedJsonWriter keyWriter = Objectory.createBufferedJsonWriter();
-        String keyText = null;
-
-        try {
-            keyType.serializeTo(keyWriter, key, config);
-            keyText = keyWriter.toString();
-        } finally {
-            Objectory.recycle(keyWriter);
-        }
+        final String keyText = renderJsonKeyText(key, keyType, config);
 
         if (ParserUtil.isQuoted(keyText, config)) {
-            // Already quoted and escaped by the key's type handler.
-            writer.write(keyText);
+            writePreQuotedKey(writer, keyText);
         } else if (isQuoteMapKey || !(keyType.isNumber() || keyType.isBoolean())) {
-            writer.write(SK._DOUBLE_QUOTE);
-            writer.writeCharacter(keyText);
-            writer.write(SK._DOUBLE_QUOTE);
+            writeQuotedJsonEscapedKey(writer, keyText);
         } else {
             writer.writeCharacter(keyText);
         }
+    }
+
+    private static void serializeEnumKey(final CharacterWriter writer, final Object key, final Type<Object> keyType, final JsonSerConfig config,
+            final boolean isQuoteMapKey) throws IOException {
+        final String keyText = renderJsonKeyText(key, keyType, config);
+
+        if (ParserUtil.isQuoted(keyText, config)) {
+            writePreQuotedKey(writer, keyText);
+        } else if (isQuoteMapKey || !isJsonScalarLiteral(keyText)) {
+            writeQuotedJsonEscapedKey(writer, keyText);
+        } else {
+            writer.writeCharacter(keyText);
+        }
+    }
+
+    private static String renderJsonKeyText(final Object key, final Type<Object> keyType, final JsonSerConfig config) throws IOException {
+        final BufferedJsonWriter keyWriter = Objectory.createBufferedJsonWriter();
+        Throwable failure = null;
+
+        try {
+            keyType.serializeTo(keyWriter, key, config);
+            return keyWriter.toString();
+        } catch (final IOException | RuntimeException | Error e) {
+            failure = e;
+            throw e;
+        } finally {
+            Utils.recycle(keyWriter, failure);
+        }
+    }
+
+    /**
+     * Writes {@code jsonEscapedKeyText} - key text that {@code renderJsonKeyText} already JSON-escaped but did not quote
+     * (a {@code noStringQuotation()} config) - in double quotes, without JSON-escaping it a second time (review
+     * 2026-11-28: a backslash in an enum alias was doubled and the key no longer read back).
+     */
+    private static void writeQuotedJsonEscapedKey(final CharacterWriter writer, final String jsonEscapedKeyText) throws IOException {
+        writePreQuotedKey(writer, SK.DOUBLE_QUOTE + jsonEscapedKeyText + SK.DOUBLE_QUOTE);
+    }
+
+    private static void writePreQuotedKey(final CharacterWriter writer, final String quotedKeyText) throws IOException {
+        if (writer instanceof BufferedJsonWriter) {
+            writer.write(quotedKeyText);
+        } else {
+            final char quote = quotedKeyText.charAt(0);
+            writer.write(quote);
+            writer.writeCharacter(quotedKeyText.substring(1, quotedKeyText.length() - 1));
+            writer.write(quote);
+        }
+    }
+
+    private static void writeDoubleQuotedKey(final CharacterWriter writer, final String rawKeyText) throws IOException {
+        writer.write(SK._DOUBLE_QUOTE);
+        if (writer instanceof BufferedJsonWriter || rawKeyText == null) {
+            writer.writeCharacter(rawKeyText);
+        } else {
+            // JSON-escape interior quotes/backslashes before delegating to non-JSON CharacterWriters (e.g. XML/CSV),
+            // so XML entity decoding restores valid JSON string syntax instead of unescaped interior quotes.
+            final BufferedJsonWriter jsonEscaper = Objectory.createBufferedJsonWriter();
+            Throwable failure = null;
+            String jsonEscaped;
+            try {
+                jsonEscaper.writeCharacter(rawKeyText);
+                jsonEscaped = jsonEscaper.toString();
+            } catch (final IOException | RuntimeException | Error e) {
+                failure = e;
+                throw e;
+            } finally {
+                Utils.recycle(jsonEscaper, failure);
+            }
+            writer.writeCharacter(jsonEscaped);
+        }
+        writer.write(SK._DOUBLE_QUOTE);
+    }
+
+    static boolean isJsonScalarLiteral(final String s) {
+        if (Strings.isEmpty(s)) {
+            return false;
+        }
+        if ("true".equals(s) || "false".equals(s)) {
+            return true;
+        }
+        int i = 0;
+        final int len = s.length();
+        if (s.charAt(0) == '-') {
+            if (len == 1) {
+                return false;
+            }
+            i = 1;
+        }
+        if (s.charAt(i) == '0') {
+            i++;
+            if (i < len && s.charAt(i) >= '0' && s.charAt(i) <= '9') {
+                return false;
+            }
+        } else if (s.charAt(i) >= '1' && s.charAt(i) <= '9') {
+            while (i < len && s.charAt(i) >= '0' && s.charAt(i) <= '9') {
+                i++;
+            }
+        } else {
+            return false;
+        }
+        if (i < len && s.charAt(i) == '.') {
+            i++;
+            if (i == len || s.charAt(i) < '0' || s.charAt(i) > '9') {
+                return false;
+            }
+            while (i < len && s.charAt(i) >= '0' && s.charAt(i) <= '9') {
+                i++;
+            }
+        }
+        if (i < len && (s.charAt(i) == 'e' || s.charAt(i) == 'E')) {
+            i++;
+            if (i < len && (s.charAt(i) == '+' || s.charAt(i) == '-')) {
+                i++;
+            }
+            if (i == len || s.charAt(i) < '0' || s.charAt(i) > '9') {
+                return false;
+            }
+            while (i < len && s.charAt(i) >= '0' && s.charAt(i) <= '9') {
+                i++;
+            }
+        }
+        return i == len;
     }
 
     /**

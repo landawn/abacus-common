@@ -27,15 +27,15 @@ package com.landawn.abacus.util;
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- *       long timeoutInMillis = 1000;
- *       Thread monitor = ThreadMonitor.start(timeoutInMillis);
- *       try {
- *           Thread.sleep(2_000); // representative interruptible work
- *       } catch (InterruptedException e) {
- *           // timeout was reached
- *       } finally {
- *           ThreadMonitor.stop(monitor);
- *       }
+ * long timeoutInMillis = 1000;
+ * Thread monitor = ThreadMonitor.start(timeoutInMillis);
+ * try {
+ *     Thread.sleep(2_000); // representative interruptible work
+ * } catch (InterruptedException e) {
+ *     // timeout was reached
+ * } finally {
+ *     ThreadMonitor.stop(monitor);
+ * }
  * }</pre>
  *
  * @version $Id: ThreadMonitor.java 1563227 2014-01-31 19:45:30Z ggregory $
@@ -194,7 +194,7 @@ final class ThreadMonitor implements Runnable {
                 }
             }
         } catch (final InterruptedException e) {
-            // timeout isn't reached
+            Thread.currentThread().interrupt();
         }
     }
 

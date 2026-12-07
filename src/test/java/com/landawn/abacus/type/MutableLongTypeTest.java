@@ -179,4 +179,17 @@ public class MutableLongTypeTest extends TestBase {
         assertEquals(Long.MAX_VALUE, mutableLongType.valueOf("9223372036854775807").value());
         Assertions.assertNull(mutableLongType.valueOf(""));
     }
+
+    @Test
+    public void testValueOfObjectDirectConversions() {
+        Assertions.assertNull(mutableLongType.valueOf((Object) null));
+        final MutableLong src = MutableLong.of(77L);
+        final MutableLong copy = mutableLongType.valueOf((Object) src);
+        Assertions.assertNotSame(src, copy);
+        assertEquals(77L, copy.value());
+        assertEquals(42L, mutableLongType.valueOf((Object) 42L).value());
+        assertEquals(19L, mutableLongType.valueOf((Object) 19).value());
+        assertEquals(-5L, mutableLongType.valueOf((Object) (short) -5).value());
+        assertEquals(3L, mutableLongType.valueOf((Object) (byte) 3).value());
+    }
 }

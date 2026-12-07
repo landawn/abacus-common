@@ -827,20 +827,14 @@ public class ImmutableFamilyRegressionTest extends TestBase {
         }
 
         @Test
-        public void emptyImmutableBiMapAndImmutableCollectionStillFailThroughTheGenericHandlers() {
-            // C-003, a SEPARATE pre-existing defect this suite pins rather than hides. ImmutableBiMap and
-            // ImmutableCollection are the only two family members with no dedicated *Type: they fall through to
-            // the generic MapType/CollectionType, whose empty-value path constructs the target class reflectively
-            // and neither has an accessible no-arg constructor. Non-empty values work (they go through the
-            // parser's registered creator/converter), and so does the bean path, so this is reachable only via
-            // the direct Type API. Verified identical before and after the C-001 registration change.
-            final Type<?> biMapType = TypeFactory.getType("ImmutableBiMap<String, Integer>");
-            assertThrows(IllegalArgumentException.class, () -> biMapType.valueOf("{}"));
+        public void emptyImmutableBiMapAndImmutableCollectionRoundTripThroughTheGenericHandlers() {
+            // C-003 fixed: MapType.valueOf("{}") and CollectionType.valueOf("[]") now delegate ImmutableBiMap and
+            // ImmutableCollection to jsonParser (rather than N.newMap/N.newCollection) so empty values round-trip
+            // cleanly just like non-empty values and the dedicated Immutable*Type handlers.
+            assertRoundTrip("ImmutableBiMap<String, Integer>", ImmutableBiMap.<String, Integer> empty(), ImmutableBiMap.class);
+            assertRoundTrip("ImmutableCollection<String>", ImmutableList.<String> empty(), ImmutableCollection.class);
 
-            final Type<?> collType = TypeFactory.getType("ImmutableCollection<String>");
-            assertThrows(IllegalArgumentException.class, () -> collType.valueOf("[]"));
-
-            // ... while a non-empty value of the very same type round-trips.
+            // ... and non-empty values of the very same types round-trip as before.
             assertRoundTrip("ImmutableBiMap<String, Integer>", ImmutableBiMap.of("b", 2), ImmutableBiMap.class);
             assertRoundTrip("ImmutableCollection<String>", ImmutableList.of("x"), ImmutableCollection.class);
         }

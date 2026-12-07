@@ -14,6 +14,9 @@
 
 package com.landawn.abacus.exception;
 
+import java.io.IOException;
+import java.io.InvalidObjectException;
+import java.io.ObjectInputStream;
 import java.io.Serial;
 
 /**
@@ -130,5 +133,21 @@ public class UncheckedParseException extends UncheckedException {
     @Override
     public synchronized java.text.ParseException getCause() {
         return (java.text.ParseException) super.getCause();
+    }
+
+    /**
+     * Deserializes this exception and validates that its wrapped cause is a {@link java.text.ParseException}.
+     *
+     * @param in the stream from which to read this exception
+     * @throws IOException if an I/O error occurs or the deserialized cause is not a {@link java.text.ParseException}
+     * @throws ClassNotFoundException if the class of a serialized object cannot be found
+     */
+    @Serial
+    private void readObject(final ObjectInputStream in) throws IOException, ClassNotFoundException {
+        in.defaultReadObject();
+
+        if (!(super.getCause() instanceof java.text.ParseException)) {
+            throw new InvalidObjectException("Cause must be a ParseException");
+        }
     }
 }

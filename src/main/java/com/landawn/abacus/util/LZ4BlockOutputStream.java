@@ -142,7 +142,7 @@ public final class LZ4BlockOutputStream extends OutputStream {
     }
 
     /**
-     * Writes len bytes from the specified byte array starting at offset off
+     * Writes {@code length} bytes from the specified byte array starting at offset {@code off}
      * to this output stream. The bytes are buffered internally and will be
      * compressed as needed.
      *
@@ -168,6 +168,10 @@ public final class LZ4BlockOutputStream extends OutputStream {
     @Override
     public void write(final byte[] b, final int off, final int length)
             throws NullPointerException, IndexOutOfBoundsException, IllegalStateException, IOException {
+        if (b == null) {
+            throw new NullPointerException("b");
+        }
+
         // Enforce OutputStream.write(byte[], int, int) contract: net.jpountz.lz4.LZ4BlockOutputStream reports a
         // negative length as IllegalArgumentException and skips the range check entirely when len == 0, so we
         // validate here. Subtraction, not off + len, so a length near Integer.MAX_VALUE cannot overflow into a

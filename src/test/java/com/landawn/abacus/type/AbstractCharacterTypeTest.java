@@ -8,11 +8,15 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.sql.CallableStatement;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Types;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -285,5 +289,240 @@ public class AbstractCharacterTypeTest extends TestBase {
         assertEquals('A', ParserFactory.createXmlParser().deserialize("<charBean><c>٦٥</c></charBean>", CharBean.class).getC());
         assertEquals('A', ParserFactory.createJsonParser().deserialize("{\"c\": \"65\"}", CharBean.class).getC());
         assertEquals('A', ParserFactory.createJsonParser().deserialize("{\"c\": \"A\"}", CharBean.class).getC());
+    }
+
+    @Test
+    public void testValueOf_Object_NullCharacterStringAndOther() {
+        final Type<Character> primitiveCharType = createType(char.class);
+
+        assertNull(type.valueOf((Object) null));
+        assertEquals(Character.valueOf((char) 0), primitiveCharType.valueOf((Object) null));
+
+        assertEquals(Character.valueOf('Z'), type.valueOf((Object) Character.valueOf('Z')));
+        assertEquals(Character.valueOf('A'), type.valueOf((Object) "A"));
+        assertEquals(Character.valueOf('A'), type.valueOf((Object) "65"));
+        assertNull(type.valueOf((Object) ""));
+        assertEquals(Character.valueOf((char) 0), primitiveCharType.valueOf((Object) ""));
+        assertThrows(NumberFormatException.class, () -> type.valueOf((Object) "abc"));
+
+        // Non-Number objects fall through to super.valueOf(obj) via their string form
+        assertEquals(Character.valueOf('X'), type.valueOf((Object) new StringBuilder("X")));
+        assertEquals(Character.valueOf('A'), type.valueOf((Object) new StringBuilder("65")));
+        assertThrows(NumberFormatException.class, () -> type.valueOf((Object) new StringBuilder("not-a-char")));
+    }
+
+    @Test
+    public void testValueOf_Object_IntegralNumbers() {
+        assertEquals(Character.valueOf((char) 0), type.valueOf((Object) Byte.valueOf((byte) 0)));
+        assertEquals(Character.valueOf('A'), type.valueOf((Object) Byte.valueOf((byte) 65)));
+        assertEquals(Character.valueOf('A'), type.valueOf((Object) Short.valueOf((short) 65)));
+        assertEquals(Character.valueOf('A'), type.valueOf((Object) Integer.valueOf(65)));
+        assertEquals(Character.valueOf(Character.MAX_VALUE), type.valueOf((Object) Integer.valueOf(65535)));
+        assertEquals(Character.valueOf('A'), type.valueOf((Object) Long.valueOf(65L)));
+        assertEquals(Character.valueOf(Character.MAX_VALUE), type.valueOf((Object) Long.valueOf(65535L)));
+        assertEquals(Character.valueOf('A'), type.valueOf((Object) new AtomicInteger(65)));
+        assertEquals(Character.valueOf(Character.MAX_VALUE), type.valueOf((Object) new AtomicInteger(65535)));
+        assertEquals(Character.valueOf('A'), type.valueOf((Object) new AtomicLong(65L)));
+        assertEquals(Character.valueOf((char) 0), type.valueOf((Object) new AtomicLong(0L)));
+
+        // Out-of-range integral numbers (< 0 or > 65535)
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) Byte.valueOf((byte) -1)));
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) Short.valueOf((short) -1)));
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) Integer.valueOf(-1)));
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) Integer.valueOf(65536)));
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) Long.valueOf(-1L)));
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) Long.valueOf(65536L)));
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) new AtomicInteger(-1)));
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) new AtomicInteger(65536)));
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) new AtomicLong(-1L)));
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) new AtomicLong(65536L)));
+    }
+
+    @Test
+    public void testValueOf_Object_BigInteger() {
+        assertEquals(Character.valueOf((char) 0), type.valueOf((Object) BigInteger.ZERO));
+        assertEquals(Character.valueOf('A'), type.valueOf((Object) BigInteger.valueOf(65)));
+        assertEquals(Character.valueOf(Character.MAX_VALUE), type.valueOf((Object) BigInteger.valueOf(65535)));
+
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) BigInteger.valueOf(-1)));
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) BigInteger.valueOf(65536)));
+        // bitLength() >= 64 guard
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) BigInteger.ONE.shiftLeft(64)));
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) BigInteger.ONE.shiftLeft(100)));
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) BigInteger.ONE.shiftLeft(64).negate()));
+    }
+
+    @Test
+    public void testValueOf_Object_BigDecimal() {
+        assertEquals(Character.valueOf((char) 0), type.valueOf((Object) BigDecimal.ZERO));
+        assertEquals(Character.valueOf((char) 0), type.valueOf((Object) new BigDecimal("0.000")));
+        assertEquals(Character.valueOf('A'), type.valueOf((Object) new BigDecimal("65")));
+        assertEquals(Character.valueOf('A'), type.valueOf((Object) new BigDecimal("65.000")));
+        assertEquals(Character.valueOf('A'), type.valueOf((Object) new BigDecimal("6.5E+1")));
+        assertEquals(Character.valueOf(Character.MAX_VALUE), type.valueOf((Object) new BigDecimal("65535.0")));
+
+        // Out of char range and longValueExact overflow
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) new BigDecimal("-1")));
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) new BigDecimal("65536")));
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) new BigDecimal("1E100")));
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) new BigDecimal("-1E100")));
+
+        // Non-integral fractional BigDecimal falls through to string parsing -> NumberFormatException
+        assertThrows(NumberFormatException.class, () -> type.valueOf((Object) new BigDecimal("65.5")));
+    }
+
+    @Test
+    public void testValueOf_Object_FloatDoubleAndCustomNumber() {
+        // Integral Float/Double in range
+        assertEquals(Character.valueOf((char) 0), type.valueOf((Object) Float.valueOf(0.0f)));
+        assertEquals(Character.valueOf('A'), type.valueOf((Object) Float.valueOf(65.0f)));
+        assertEquals(Character.valueOf(Character.MAX_VALUE), type.valueOf((Object) Float.valueOf(65535.0f)));
+        assertEquals(Character.valueOf((char) 0), type.valueOf((Object) Double.valueOf(0.0d)));
+        assertEquals(Character.valueOf((char) 0), type.valueOf((Object) Double.valueOf(-0.0d)));
+        assertEquals(Character.valueOf('A'), type.valueOf((Object) Double.valueOf(65.0d)));
+        assertEquals(Character.valueOf(Character.MAX_VALUE), type.valueOf((Object) Double.valueOf(65535.0d)));
+
+        // Integral Float/Double out of char range
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) Float.valueOf(-1.0f)));
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) Float.valueOf(65536.0f)));
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) Double.valueOf(-1.0d)));
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) Double.valueOf(65536.0d)));
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) Double.valueOf(1e30d)));
+
+        // Non-integral, NaN, Infinity -> falls through to super.valueOf(obj) -> NumberFormatException
+        assertThrows(NumberFormatException.class, () -> type.valueOf((Object) Float.valueOf(65.5f)));
+        assertThrows(NumberFormatException.class, () -> type.valueOf((Object) Double.valueOf(65.5d)));
+        assertThrows(NumberFormatException.class, () -> type.valueOf((Object) Float.NaN));
+        assertThrows(NumberFormatException.class, () -> type.valueOf((Object) Float.POSITIVE_INFINITY));
+        assertThrows(NumberFormatException.class, () -> type.valueOf((Object) Float.NEGATIVE_INFINITY));
+        assertThrows(NumberFormatException.class, () -> type.valueOf((Object) Double.NaN));
+        assertThrows(NumberFormatException.class, () -> type.valueOf((Object) Double.POSITIVE_INFINITY));
+        assertThrows(NumberFormatException.class, () -> type.valueOf((Object) Double.NEGATIVE_INFINITY));
+
+        // Custom Number subclass (integral in-range, integral out-of-range, non-integral)
+        final Number customIntegral = new Number() {
+            @Override
+            public int intValue() {
+                return 66;
+            }
+
+            @Override
+            public long longValue() {
+                return 66L;
+            }
+
+            @Override
+            public float floatValue() {
+                return 66.0f;
+            }
+
+            @Override
+            public double doubleValue() {
+                return 66.0d;
+            }
+        };
+        assertEquals(Character.valueOf('B'), type.valueOf((Object) customIntegral));
+
+        final Number customOutOfRange = new Number() {
+            @Override
+            public int intValue() {
+                return 70000;
+            }
+
+            @Override
+            public long longValue() {
+                return 70000L;
+            }
+
+            @Override
+            public float floatValue() {
+                return 70000.0f;
+            }
+
+            @Override
+            public double doubleValue() {
+                return 70000.0d;
+            }
+        };
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) customOutOfRange));
+
+        final Number customFractional = new Number() {
+            @Override
+            public int intValue() {
+                return 66;
+            }
+
+            @Override
+            public long longValue() {
+                return 66L;
+            }
+
+            @Override
+            public float floatValue() {
+                return 66.5f;
+            }
+
+            @Override
+            public double doubleValue() {
+                return 66.5d;
+            }
+
+            @Override
+            public String toString() {
+                return "66.5";
+            }
+        };
+        assertThrows(NumberFormatException.class, () -> type.valueOf((Object) customFractional));
+    }
+
+    @Test
+    public void testValueOf_Object_LongRangeBoundaries() {
+        // In-range integral values convert to char.
+        assertEquals(Character.valueOf('A'), type.valueOf((Object) BigInteger.valueOf(65)));
+        assertEquals(Character.valueOf('A'), type.valueOf((Object) new BigDecimal("65.00")));
+        assertEquals(Character.valueOf('A'), type.valueOf((Object) Double.valueOf(65.0d)));
+        assertEquals(Character.valueOf('A'), type.valueOf((Object) Float.valueOf(65.0f)));
+
+        // Integral values within long range but outside [0, 65535] throw IllegalArgumentException.
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) BigInteger.valueOf(Long.MIN_VALUE)));
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) BigInteger.valueOf(Long.MAX_VALUE)));
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) BigDecimal.valueOf(Long.MIN_VALUE)));
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) BigDecimal.valueOf(Long.MAX_VALUE)));
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) Double.valueOf(-0x1p63)));
+        assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) Float.valueOf(-0x1p63f)));
+
+        // Integral values outside long range fall through to textual parsing -> NumberFormatException.
+        assertThrows(NumberFormatException.class, () -> type.valueOf((Object) BigInteger.valueOf(Long.MAX_VALUE).add(BigInteger.ONE)));
+        assertThrows(NumberFormatException.class, () -> type.valueOf((Object) BigInteger.valueOf(Long.MIN_VALUE).subtract(BigInteger.ONE)));
+        assertThrows(NumberFormatException.class, () -> type.valueOf((Object) new BigDecimal("9223372036854775808")));
+        assertThrows(NumberFormatException.class, () -> type.valueOf((Object) new BigDecimal("-9223372036854775809")));
+        assertThrows(NumberFormatException.class, () -> type.valueOf((Object) Double.valueOf(0x1p63)));
+        assertThrows(NumberFormatException.class, () -> type.valueOf((Object) Double.valueOf(-0x1p64)));
+        assertThrows(NumberFormatException.class, () -> type.valueOf((Object) Float.valueOf(0x1p63f)));
+        assertThrows(NumberFormatException.class, () -> type.valueOf((Object) Float.valueOf(-0x1p64f)));
+
+        // Non-finite and fractional floating/decimal values also fall through -> NumberFormatException.
+        assertThrows(NumberFormatException.class, () -> type.valueOf((Object) Double.NaN));
+        assertThrows(NumberFormatException.class, () -> type.valueOf((Object) Double.POSITIVE_INFINITY));
+        assertThrows(NumberFormatException.class, () -> type.valueOf((Object) Float.NEGATIVE_INFINITY));
+        assertThrows(NumberFormatException.class, () -> type.valueOf((Object) new BigDecimal("65.5")));
+
+        // Mutable integral wrappers and concurrent accumulators
+        assertEquals(Character.valueOf('A'), type.valueOf((Object) com.landawn.abacus.util.MutableByte.of((byte) 65)));
+        assertEquals(Character.valueOf('B'), type.valueOf((Object) com.landawn.abacus.util.MutableShort.of((short) 66)));
+        assertEquals(Character.valueOf('C'), type.valueOf((Object) com.landawn.abacus.util.MutableInt.of(67)));
+        assertEquals(Character.valueOf('D'), type.valueOf((Object) com.landawn.abacus.util.MutableLong.of(68L)));
+        final java.util.concurrent.atomic.LongAdder adder = new java.util.concurrent.atomic.LongAdder();
+        adder.add(69L);
+        assertEquals(Character.valueOf('E'), type.valueOf((Object) adder));
+        final java.util.concurrent.atomic.LongAccumulator acc = new java.util.concurrent.atomic.LongAccumulator(Long::sum, 70L);
+        assertEquals(Character.valueOf('F'), type.valueOf((Object) acc));
+
+        // Out-of-long-range MutableDouble / MutableFloat and wide BigInteger (> 192 bits) bounded message
+        assertThrows(NumberFormatException.class, () -> type.valueOf((Object) com.landawn.abacus.util.MutableDouble.of(0x1p63)));
+        assertThrows(NumberFormatException.class, () -> type.valueOf((Object) com.landawn.abacus.util.MutableFloat.of(0x1p63f)));
+        final BigInteger wideBigInt = BigInteger.ONE.shiftLeft(500);
+        final NumberFormatException wideEx = assertThrows(NumberFormatException.class, () -> type.valueOf((Object) wideBigInt));
+        org.junit.jupiter.api.Assertions.assertTrue(wideEx.getMessage() != null && wideEx.getMessage().length() < 200);
     }
 }

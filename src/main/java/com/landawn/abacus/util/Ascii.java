@@ -57,7 +57,7 @@ public final class Ascii {
      * Normally used as a C string terminator.
      *
      * <p>Although RFC 20 names this as "Null", note that it is distinct from the C/C++ "NULL"
-     * pointer.
+     * pointer.</p>
      */
     public static final byte NUL = 0;
 
@@ -182,7 +182,7 @@ public final class Ascii {
      * single "stop" control is required to interrupt or turn off ancillary devices, DC4 is the
      * preferred assignment.)
      *
-     * <p>Also known as {@link #XON} in the context of software flow control.
+     * <p>Also known as {@link #XON} in the context of software flow control.</p>
      *
      * @see #XON
      */
@@ -213,7 +213,7 @@ public final class Ascii {
      * single "stop" control is required to interrupt or turn off ancillary devices, DC4 is the
      * preferred assignment.)
      *
-     * <p>Also known as {@link #XOFF} in the context of software flow control.
+     * <p>Also known as {@link #XOFF} in the context of software flow control.</p>
      *
      * @see #XOFF
      */
@@ -319,6 +319,8 @@ public final class Ascii {
      * Space: A normally non-printing graphic character used to separate words. It is also a format
      * effector that controls the movement of the printing position, one printing position forward.
      * (Applicable also to display devices.)
+     *
+     * @see #SPACE
      */
     public static final byte SP = 32;
 

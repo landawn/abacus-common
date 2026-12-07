@@ -29,7 +29,7 @@ import com.landawn.abacus.annotation.Beta;
  * supplied backing map remain visible. Wrapping does not add synchronization, so concurrent access has
  * the same safety requirements as the backing map. Use {@link #copyOf(Map)} for independent storage.</p>
  *
- * <p>This class provides several static factory methods for creating instances:
+ * <p>This class provides several static factory methods for creating instances:</p>
  * <ul>
  * <li>{@link #empty()} - returns an empty immutable map</li>
  * <li>{@link #of(Object, Object)} (and arity-overloads up to ten key-value pairs) - creates maps with specific key-value pairs</li>
@@ -96,6 +96,7 @@ public class ImmutableMap<K, V> extends AbstractImmutableMap<K, V> {
     /**
      * Constructs an immutable view over the supplied backing map.
      *
+     * @param map the backing map
      * @throws NullPointerException if {@code map} is {@code null}
      */
     ImmutableMap(final Map<? extends K, ? extends V> map) throws NullPointerException {
@@ -105,6 +106,9 @@ public class ImmutableMap<K, V> extends AbstractImmutableMap<K, V> {
     /**
      * Constructs an immutable view over the supplied backing map.
      *
+     * @param map the backing map
+     * @param isUnmodifiable {@code true} if {@code map} is already an unmodifiable view
+     * @param ownsBacking {@code true} only if no other modifiable reference to {@code map} survives this call
      * @throws NullPointerException if {@code map} is {@code null} and {@code isUnmodifiable} is false
      */
     ImmutableMap(final Map<? extends K, ? extends V> map, final boolean isUnmodifiable, final boolean ownsBacking) throws NullPointerException {

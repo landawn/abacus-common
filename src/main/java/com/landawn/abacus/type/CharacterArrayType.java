@@ -18,7 +18,7 @@ import java.io.IOException;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
-import com.landawn.abacus.util.BufferedXmlWriter;
+import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.EscapeUtil;
 import com.landawn.abacus.util.N;
@@ -152,7 +152,7 @@ public final class CharacterArrayType extends ObjectArrayType<Character> {
      * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the string to parse; may be {@code null}
-     * @return the parsed {@code Character[]}, or {@code null} if {@code str} is {@code null} or blank
+     * @return the parsed {@code Character[]}, or {@code null} if {@code str} is {@code null}, empty, or blank
      * @throws IllegalArgumentException if an unquoted element is empty or whitespace-only, or a numeric character code is outside the char range; or
      *         a quoted element contains a malformed Unicode escape.
      * @throws NumberFormatException if an element has multiple characters after removing quotes and escapes and is not an integer character code.
@@ -170,6 +170,11 @@ public final class CharacterArrayType extends ObjectArrayType<Character> {
 
         final String[] elements = split(str);
         final int len = elements.length;
+
+        if (len == 0) {
+            return N.EMPTY_CHAR_OBJ_ARRAY;
+        }
+
         final Character[] array = new Character[len];
 
         for (int i = 0; i < len; i++) {
@@ -180,22 +185,40 @@ public final class CharacterArrayType extends ObjectArrayType<Character> {
                 continue;
             }
 
-            if (element.length() >= 2) {
-                final char quoteChar = element.charAt(0);
-
-                if ((quoteChar == SK._SINGLE_QUOTE || quoteChar == SK._DOUBLE_QUOTE) && element.charAt(element.length() - 1) == quoteChar) {
+            if (isQuotedElement(element)) {
+                if (element.length() == 3 && element.charAt(1) != '\\') {
+                    array[i] = element.charAt(1);
+                } else {
                     final String content = element.substring(1, element.length() - 1);
 
                     // Unescaping only rewrites backslash sequences, so content without a backslash is already its own unescaped form.
                     array[i] = elementType.valueOf(content.indexOf('\\') < 0 ? content : EscapeUtil.unescapeEcmaScript(content));
-                    continue;
                 }
+                continue;
             }
 
             array[i] = elementType.valueOf(element);
         }
 
         return array;
+    }
+
+    /**
+     * Converts an object to a {@code Character[]}, cloning an existing {@code Character[]} directly.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return a cloned {@code Character[]} if {@code obj} is already a {@code Character[]}, the parsed array otherwise, or {@code null} if {@code obj} is {@code null}
+     */
+    @MayReturnNull
+    @Override
+    public Character[] valueOf(final Object obj) {
+        if (obj == null) {
+            return null; // NOSONAR
+        } else if (obj instanceof Character[] array) {
+            return array.clone();
+        }
+
+        return super.valueOf(obj);
     }
 
     /**
@@ -256,16 +279,18 @@ public final class CharacterArrayType extends ObjectArrayType<Character> {
      *   <li>Null elements are always written as {@code null}, without quotes.</li>
      *   <li>If {@code x} is {@code null}, the literal {@code null} is written.</li>
      * </ul>
-     * <p>XML writers always use the quoted, escaped array text from {@link #stringOf(Character[])},
-     * independently of {@code charQuotation}, so delimiters and XML control characters round-trip.</p>
+     * <p>Non-JSON writers (such as XML and CSV writers, i.e., any {@link CharacterWriter} other than
+     * {@link BufferedJsonWriter}) always use the quoted, escaped array text from {@link #stringOf(Character[])},
+     * independently of {@code charQuotation}, so array delimiters and control characters round-trip.</p>
      * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
-     * {@code CharacterWriter}, applying string quotation and character escaping according to the supplied serialization
-     * config (a {@code null} config means no surrounding quotation for non-XML writers). It is the streaming counterpart of {@code stringOf}
-     * and is invoked by the JSON/XML serializers.
+     * This method is specifically designed for JSON/XML/CSV serialization: it writes the serialized form of {@code x} to the
+     * {@code CharacterWriter}, applying character quotation and escaping according to the supplied serialization
+     * config for {@link BufferedJsonWriter} (a {@code null} config means no surrounding quotation for JSON writers)
+     * and emitting escaped {@link #stringOf(Character[])} text for non-JSON writers. It is the streaming counterpart
+     * of {@code stringOf} and is invoked by the serializers.
      * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and escaped),
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
+     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON, XML or CSV text (quoted and
+     * escaped), whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without
      * quoting or escaping.
      *
      * @param writer the {@link CharacterWriter} to write to
@@ -278,8 +303,8 @@ public final class CharacterArrayType extends ObjectArrayType<Character> {
     public void serializeTo(final CharacterWriter writer, final Character[] x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
-        } else if (writer instanceof BufferedXmlWriter) {
-            // XML text must preserve array delimiters and controls until valueOf decodes them.
+        } else if (!(writer instanceof BufferedJsonWriter)) {
+            // Non-JSON writers (XML, CSV) must preserve array delimiters and controls until valueOf decodes them.
             writer.writeCharacter(stringOf(x));
         } else {
             writer.write(SK._BRACKET_L);

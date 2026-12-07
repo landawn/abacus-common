@@ -255,4 +255,126 @@ public class RangeTest extends TestBase {
             }
         }
     }
+
+    @Test
+    public void testEndpointIncludesNullReturnsFalse() {
+        assertFalse(new Range.LowerEndpoint<>(5, true).includes(null));
+        assertFalse(new Range.LowerEndpoint<>(5, false).includes(null));
+        assertFalse(new Range.UpperEndpoint<>(5, true).includes(null));
+        assertFalse(new Range.UpperEndpoint<>(5, false).includes(null));
+    }
+
+    @Test
+    public void testSpanKeepsReceiverEndpointsOnEqualOpenBoundsAndReusesEnclosingRange() {
+        final java.math.BigDecimal lo1 = new java.math.BigDecimal("5.0");
+        final java.math.BigDecimal hi1 = new java.math.BigDecimal("6.0");
+        final java.math.BigDecimal lo2 = new java.math.BigDecimal("5.00");
+        final java.math.BigDecimal hi2 = new java.math.BigDecimal("6.00");
+
+        final Range<java.math.BigDecimal> open1 = Range.open(lo1, hi1);
+        final Range<java.math.BigDecimal> open2 = Range.open(lo2, hi2);
+
+        final Range<java.math.BigDecimal> spanned = open1.span(open2);
+        org.junit.jupiter.api.Assertions.assertSame(open1, spanned);
+        org.junit.jupiter.api.Assertions.assertSame(lo1, spanned.lowerEndpoint());
+        org.junit.jupiter.api.Assertions.assertSame(hi1, spanned.upperEndpoint());
+
+        final Range<Integer> outer = Range.closed(1, 10);
+        final Range<Integer> inner = Range.open(2, 8);
+        org.junit.jupiter.api.Assertions.assertSame(outer, outer.span(inner));
+        org.junit.jupiter.api.Assertions.assertSame(outer, inner.span(outer));
+        org.junit.jupiter.api.Assertions.assertSame(inner, outer.intersection(inner).get());
+        org.junit.jupiter.api.Assertions.assertSame(inner, inner.intersection(outer).get());
+    }
+
+    // Pins the "Tie rule" examples in the span Javadoc: on compareTo-equal endpoints the receiver's endpoint is
+    // kept unless the other range's endpoint is strictly more inclusive (closed vs. open).
+    @Test
+    public void testSpanJavadocTieRuleExamples() {
+        final Range<java.math.BigDecimal> a = Range.open(new java.math.BigDecimal("1.0"), new java.math.BigDecimal("5.0"));
+        final Range<java.math.BigDecimal> b = Range.open(new java.math.BigDecimal("1.00"), new java.math.BigDecimal("5.00"));
+
+        org.junit.jupiter.api.Assertions.assertSame(a, a.span(b));
+        assertEquals("(1.0, 5.0)", a.span(b).toString());
+        org.junit.jupiter.api.Assertions.assertSame(b, b.span(a));
+        assertEquals("(1.00, 5.00)", b.span(a).toString());
+
+        final Range<java.math.BigDecimal> c = Range.openClosed(new java.math.BigDecimal("1.00"), new java.math.BigDecimal("5.00"));
+        final Range<java.math.BigDecimal> spanned = a.span(c);
+        assertEquals("(1.0, 5.00]", spanned.toString());
+        org.junit.jupiter.api.Assertions.assertSame(a.lowerEndpoint(), spanned.lowerEndpoint());
+        org.junit.jupiter.api.Assertions.assertSame(c.upperEndpoint(), spanned.upperEndpoint());
+
+        // The receiver's closed endpoint is kept against an equal open or closed one.
+        final Range<java.math.BigDecimal> closed = Range.closed(new java.math.BigDecimal("1.000"), new java.math.BigDecimal("5.000"));
+        org.junit.jupiter.api.Assertions.assertSame(closed, closed.span(a));
+        org.junit.jupiter.api.Assertions.assertSame(closed, a.span(closed));
+        final Range<java.math.BigDecimal> closed2 = Range.closed(new java.math.BigDecimal("1.0"), new java.math.BigDecimal("5.0"));
+        org.junit.jupiter.api.Assertions.assertSame(closed, closed.span(closed2));
+        org.junit.jupiter.api.Assertions.assertSame(closed2, closed2.span(closed));
+    }
+
+    @Test
+    public void testTouchingRangesBoundaryInclusivityAndSerialization() throws Exception {
+        final Range<Integer> leftClosed = Range.closed(1, 5);
+        final Range<Integer> leftOpen = Range.closedOpen(1, 5);
+        final Range<Integer> rightClosed = Range.closed(5, 10);
+        final Range<Integer> rightOpen = Range.openClosed(5, 10);
+
+        assertTrue(leftClosed.overlaps(rightClosed));
+        assertEquals(Range.just(5), leftClosed.intersection(rightClosed).get());
+        assertFalse(leftClosed.isBeforeRange(rightClosed));
+        assertFalse(rightClosed.isAfterRange(leftClosed));
+
+        assertFalse(leftClosed.overlaps(rightOpen));
+        assertFalse(leftClosed.intersection(rightOpen).isPresent());
+        assertTrue(leftClosed.isBeforeRange(rightOpen));
+        assertTrue(rightOpen.isAfterRange(leftClosed));
+
+        assertFalse(leftOpen.overlaps(rightClosed));
+        assertFalse(leftOpen.intersection(rightClosed).isPresent());
+        assertTrue(leftOpen.isBeforeRange(rightClosed));
+        assertTrue(rightClosed.isAfterRange(leftOpen));
+
+        assertFalse(leftOpen.overlaps(rightOpen));
+        assertFalse(leftOpen.intersection(rightOpen).isPresent());
+        assertTrue(leftOpen.isBeforeRange(rightOpen));
+        assertTrue(rightOpen.isAfterRange(leftOpen));
+
+        assertEquals(Range.closed(1, 10), leftOpen.span(rightClosed));
+        assertEquals(Range.closed(1, 10), leftClosed.span(rightOpen));
+
+        final java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+        try (java.io.ObjectOutputStream oos = new java.io.ObjectOutputStream(baos)) {
+            oos.writeObject(Range.closedOpen(1, 5));
+        }
+        try (java.io.ObjectInputStream ois = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(baos.toByteArray()))) {
+            @SuppressWarnings("unchecked")
+            final Range<Integer> deserialized = (Range<Integer>) ois.readObject();
+            assertEquals(Range.closedOpen(1, 5), deserialized);
+            assertEquals(Range.BoundType.CLOSED_OPEN, deserialized.boundType());
+        }
+    }
+
+    @Test
+    public void testIntersectionEndpointTieBreakingAndInstanceReuse() {
+        final Range<java.math.BigDecimal> closedA = Range.closed(new java.math.BigDecimal("5.0"), new java.math.BigDecimal("6.0"));
+        final Range<java.math.BigDecimal> closedB = Range.closed(new java.math.BigDecimal("5.00"), new java.math.BigDecimal("6.00"));
+        org.junit.jupiter.api.Assertions.assertSame(closedA, closedA.intersection(closedB).get());
+
+        final Range<java.math.BigDecimal> halfOpenA = Range.closedOpen(new java.math.BigDecimal("1.0"), new java.math.BigDecimal("5.0"));
+        final Range<java.math.BigDecimal> halfOpenB = Range.closedOpen(new java.math.BigDecimal("1.00"), new java.math.BigDecimal("5.00"));
+        org.junit.jupiter.api.Assertions.assertSame(halfOpenA, halfOpenA.intersection(halfOpenB).get());
+
+        final Range<Integer> inner = Range.closed(1, 8);
+        final Range<Integer> outer = Range.closed(1, 10);
+        org.junit.jupiter.api.Assertions.assertSame(inner, inner.intersection(outer).get());
+
+        final Range<java.math.BigDecimal> c1 = Range.closed(new java.math.BigDecimal("1.0"), new java.math.BigDecimal("5.0"));
+        final Range<java.math.BigDecimal> oc2 = Range.openClosed(new java.math.BigDecimal("1.00"), new java.math.BigDecimal("5.00"));
+        final Range<java.math.BigDecimal> inter = c1.intersection(oc2).get();
+        assertEquals(Range.BoundType.OPEN_CLOSED, inter.boundType());
+        assertEquals(new java.math.BigDecimal("1.00"), inter.lowerEndpoint());
+        assertEquals(new java.math.BigDecimal("5.0"), inter.upperEndpoint());
+    }
 }

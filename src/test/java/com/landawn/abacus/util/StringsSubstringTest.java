@@ -267,6 +267,28 @@ public class StringsSubstringTest extends StringsTestSupport {
     }
 
     @Test
+    public void testLongestCommonSubstringRejectsOversizeVirtualSequencesBeforeReadingThem() {
+        class HugeSequence implements CharSequence {
+            @Override
+            public int length() {
+                return Integer.MAX_VALUE;
+            }
+
+            @Override
+            public char charAt(final int index) {
+                throw new AssertionError("Lengths alone rule out both algorithms");
+            }
+
+            @Override
+            public CharSequence subSequence(final int start, final int end) {
+                throw new AssertionError("No match should be materialized");
+            }
+        }
+
+        assertThrows(IllegalArgumentException.class, () -> Strings.longestCommonSubstring(new HugeSequence(), new HugeSequence()));
+    }
+
+    @Test
     public void testReplaceAfter() {
         assertEquals("abc:REPLACED", Strings.replaceAfter("abc:old", ":", "REPLACED"));
         assertNull(Strings.replaceAfter(null, ":", "X"));

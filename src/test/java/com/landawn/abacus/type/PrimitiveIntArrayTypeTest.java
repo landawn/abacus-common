@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -284,5 +285,48 @@ public class PrimitiveIntArrayTypeTest extends TestBase {
         assertThrows(NumberFormatException.class, () -> type.valueOf("[\"null\"]"));
         assertThrows(NumberFormatException.class, () -> type.valueOf("[\"\\\\u0031\"]"));
         assertEquals(IllegalArgumentException.class, assertThrows(IllegalArgumentException.class, () -> type.valueOf("[1,,2]")).getClass());
+    }
+
+    @Test
+    public void testValueOfObjectClonesPrimitiveArraysAndHandlesNullAndFallback() {
+        assertNull(type.valueOf((Object) null));
+        final int[] intSource = new int[] { 1, 2, 3 };
+        final int[] intClone = type.valueOf((Object) intSource);
+        assertArrayEquals(intSource, intClone);
+        assertNotSame(intSource, intClone);
+        intSource[0] = 99;
+        assertEquals(1, intClone[0]);
+        assertArrayEquals(new int[] { 4, 5 }, type.valueOf((Object) "[4, 5]"));
+        assertArrayEquals(new int[] { 6, 7 }, type.valueOf((Object) new Integer[] { 6, 7 }));
+
+        final Type<double[]> doubleType = Type.of(double[].class);
+        assertNull(doubleType.valueOf((Object) null));
+        final double[] doubleSource = new double[] { 1.5, 2.5 };
+        final double[] doubleClone = doubleType.valueOf((Object) doubleSource);
+        assertArrayEquals(doubleSource, doubleClone);
+        assertNotSame(doubleSource, doubleClone);
+        doubleSource[0] = 9.5;
+        assertEquals(1.5, doubleClone[0]);
+        assertArrayEquals(new double[] { 3.5, 4.5 }, doubleType.valueOf((Object) "[3.5, 4.5]"));
+
+        final Type<float[]> floatType = Type.of(float[].class);
+        assertNull(floatType.valueOf((Object) null));
+        final float[] floatSource = new float[] { 1.25f, 2.25f };
+        final float[] floatClone = floatType.valueOf((Object) floatSource);
+        assertArrayEquals(floatSource, floatClone);
+        assertNotSame(floatSource, floatClone);
+        floatSource[0] = 9.25f;
+        assertEquals(1.25f, floatClone[0]);
+        assertArrayEquals(new float[] { 3.25f, 4.25f }, floatType.valueOf((Object) "[3.25, 4.25]"));
+
+        final Type<short[]> shortType = Type.of(short[].class);
+        assertNull(shortType.valueOf((Object) null));
+        final short[] shortSource = new short[] { 10, 20 };
+        final short[] shortClone = shortType.valueOf((Object) shortSource);
+        assertArrayEquals(shortSource, shortClone);
+        assertNotSame(shortSource, shortClone);
+        shortSource[0] = 99;
+        assertEquals((short) 10, shortClone[0]);
+        assertArrayEquals(new short[] { 30, 40 }, shortType.valueOf((Object) "[30, 40]"));
     }
 }

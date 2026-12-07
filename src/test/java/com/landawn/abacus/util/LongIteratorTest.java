@@ -348,4 +348,166 @@ public class LongIteratorTest extends TestBase {
         assertFalse(iter.hasNext());
         assertThrows(NoSuchElementException.class, iter::nextLong);
     }
+
+    @Test
+    public void testEmptyToArrayAndCount() {
+        assertSame(N.EMPTY_LONG_ARRAY, LongIterator.EMPTY.toArray());
+        assertEquals(0L, LongIterator.EMPTY.count());
+        assertFalse(LongIterator.EMPTY.hasNext());
+    }
+
+    @Test
+    public void testArraySubrangeCount() {
+        final long[] array = { 10L, 20L, 30L, 40L, 50L };
+        final LongIterator iter = LongIterator.of(array, 1, 4);
+        assertEquals(20L, iter.nextLong());
+        assertEquals(2L, iter.count());
+        assertFalse(iter.hasNext());
+        assertEquals(0L, iter.count());
+    }
+
+    @Test
+    public void testCountDoesNotBoxViaNext() {
+        final LongIterator iter = new LongIterator() {
+            private int remaining = 3;
+
+            @Override
+            public boolean hasNext() {
+                return remaining > 0;
+            }
+
+            @Override
+            public long nextLong() {
+                if (remaining <= 0) {
+                    throw new NoSuchElementException();
+                }
+                return remaining--;
+            }
+
+            @Override
+            @SuppressWarnings("deprecation")
+            public Long next() {
+                throw new AssertionError("count() must not box elements via next()");
+            }
+        };
+
+        assertEquals(3L, iter.count());
+        assertFalse(iter.hasNext());
+        assertEquals(0L, iter.count());
+    }
+
+    @Test
+    public void testDeferDelegatesToArrayToListAndCount() {
+        final AtomicInteger toArrayCalls = new AtomicInteger();
+        final LongIterator customArrayIter = new LongIterator() {
+            @Override
+            public boolean hasNext() {
+                return true;
+            }
+
+            @Override
+            public long nextLong() {
+                throw new AssertionError("toArray() should delegate directly");
+            }
+
+            @Override
+            public long[] toArray() {
+                toArrayCalls.incrementAndGet();
+                return new long[] { 7L, 8L };
+            }
+        };
+        assertArrayEquals(new long[] { 7L, 8L }, LongIterator.defer(() -> customArrayIter).toArray());
+        assertEquals(1, toArrayCalls.get());
+
+        final AtomicInteger toListCalls = new AtomicInteger();
+        final LongIterator customListIter = new LongIterator() {
+            @Override
+            public boolean hasNext() {
+                return true;
+            }
+
+            @Override
+            public long nextLong() {
+                throw new AssertionError("toList() should delegate directly");
+            }
+
+            @Override
+            public LongList toList() {
+                toListCalls.incrementAndGet();
+                return LongList.of(9L, 10L);
+            }
+        };
+        assertEquals(LongList.of(9L, 10L), LongIterator.defer(() -> customListIter).toList());
+        assertEquals(1, toListCalls.get());
+
+        final AtomicInteger countCalls = new AtomicInteger();
+        final LongIterator customCountIter = new LongIterator() {
+            @Override
+            public boolean hasNext() {
+                return true;
+            }
+
+            @Override
+            public long nextLong() {
+                throw new AssertionError("count() should delegate directly");
+            }
+
+            @Override
+            public long count() {
+                countCalls.incrementAndGet();
+                return 42L;
+            }
+        };
+        assertEquals(42L, LongIterator.defer(() -> customCountIter).count());
+        assertEquals(1, countCalls.get());
+    }
+
+    @Test
+    public void testGenerateConditionalSupplierFailurePreservesHasNext() {
+        // A supplier failure must neither discard the approved slot nor re-run the stateful hasNext supplier.
+        final AtomicInteger hasNextCalls = new AtomicInteger();
+        final boolean[] failOnce = { true };
+        final LongIterator iter = LongIterator.generate(() -> hasNextCalls.incrementAndGet() <= 2, () -> {
+            if (failOnce[0]) {
+                failOnce[0] = false;
+                throw new IllegalStateException("transient supplier failure");
+            }
+            return hasNextCalls.get() * 10L;
+        });
+
+        assertThrows(IllegalStateException.class, iter::nextLong);
+        assertEquals(1, hasNextCalls.get());
+        assertTrue(iter.hasNext());
+        assertEquals(1, hasNextCalls.get());
+        assertEquals(10L, iter.nextLong());
+        assertEquals(20L, iter.nextLong());
+        assertFalse(iter.hasNext());
+        assertEquals(3, hasNextCalls.get());
+    }
+
+    @Test
+    public void testFilterLatchesExhaustion() {
+        // A revivable source: its second hasNext() reports exhaustion, later calls would report more elements.
+        // Once the filtered iterator has reported exhaustion it must stay exhausted and not poll the source again.
+        final int[] polls = { 0 };
+        final LongIterator revivable = new LongIterator() {
+            @Override
+            public boolean hasNext() {
+                return ++polls[0] != 2;
+            }
+
+            @Override
+            public long nextLong() {
+                return polls[0];
+            }
+        };
+
+        final LongIterator filtered = revivable.filter(x -> true);
+        assertTrue(filtered.hasNext());
+        assertEquals(1L, filtered.nextLong());
+        assertFalse(filtered.hasNext());
+        assertFalse(filtered.hasNext());
+        assertThrows(NoSuchElementException.class, filtered::nextLong);
+        assertEquals(2, polls[0], "the source must not be polled again after it reported exhaustion");
+    }
 }

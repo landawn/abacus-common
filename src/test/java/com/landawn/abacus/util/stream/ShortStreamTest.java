@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.fail;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -23,6 +24,7 @@ import com.landawn.abacus.util.MergeResult;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.RateLimiter;
 import com.landawn.abacus.util.ShortIterator;
+import com.landawn.abacus.util.ShortList;
 import com.landawn.abacus.util.u.OptionalShort;
 
 /** ShortStream general contracts. */
@@ -1299,7 +1301,8 @@ public class ShortStreamTest extends ShortStreamTestSupport {
     }
 
     // G121-01: a failing zipFunction or nextSelector inside toArray()/toList() leaves the iterator exactly where element-by-element
-    // traversal leaves it (zip(a, b)/zip(a, b, c) advance before the call, the padded zips and merge do not) (pin)
+    // traversal leaves it (zip(a, b)/zip(a, b, c) and, since deep review 2026-12-04, the padded zips advance before the
+    // call, so the failed tuple is dropped; merge does not) (pin)
     @org.junit.jupiter.api.Test
     public void testZipAndMergeArrays_failingCallbackKeepsIteratorState() {
         final short[] a = g121Of(1, 2, 3, 4, 5);
@@ -1346,8 +1349,8 @@ public class ShortStreamTest extends ShortStreamTestSupport {
             }).iterator();
             org.junit.jupiter.api.Assertions.assertEquals("pad2",
                     org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, () -> g121Bulk(pad2, useList)).getMessage());
-            org.junit.jupiter.api.Assertions.assertArrayEquals(g121Of(33, 44, 55, 59), g121Drain(pad2));
-            org.junit.jupiter.api.Assertions.assertEquals(7, calls[0]);
+            org.junit.jupiter.api.Assertions.assertArrayEquals(g121Of(44, 55, 59), g121Drain(pad2));
+            org.junit.jupiter.api.Assertions.assertEquals(6, calls[0]);
 
             calls[0] = 0;
             final com.landawn.abacus.util.ShortIterator pad3 = ShortStream.zip(a, b, c, (short) -1, (short) -2, (short) -3, (x, y, z) -> {
@@ -1359,8 +1362,8 @@ public class ShortStreamTest extends ShortStreamTestSupport {
             }).iterator();
             org.junit.jupiter.api.Assertions.assertEquals("pad3",
                     org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, () -> g121Bulk(pad3, useList)).getMessage());
-            org.junit.jupiter.api.Assertions.assertArrayEquals(g121Of(659, 697), g121Drain(pad3));
-            org.junit.jupiter.api.Assertions.assertEquals(8, calls[0]);
+            org.junit.jupiter.api.Assertions.assertArrayEquals(g121Of(697), g121Drain(pad3));
+            org.junit.jupiter.api.Assertions.assertEquals(7, calls[0]);
 
             calls[0] = 0;
             final com.landawn.abacus.util.ShortIterator merge = ShortStream.merge(g121Of(1, 3, 5), g121Of(2, 4, 6), (x, y) -> {
@@ -1964,5 +1967,175 @@ public class ShortStreamTest extends ShortStreamTestSupport {
     @Test
     public void testCycledOneRound() {
         assertArrayEquals(new short[] { 1, 2 }, ShortStream.of((short) 1, (short) 2).cycled(1).toArray());
+    }
+
+    @Test
+    public void testRepeatSortedToShortListAndMaxArraySize() {
+        assertTrue(ShortStream.repeat((short) 5, 0).isSorted());
+        assertTrue(ShortStream.repeat((short) 5, 3).isSorted());
+        assertTrue(ShortStream.repeat((short) 5, 15).isSorted());
+
+        final ShortList list = ShortStream.repeat((short) 7, 15).toShortList();
+        assertEquals(15, list.size());
+        for (int i = 0; i < 15; i++) {
+            assertEquals((short) 7, list.get(i));
+        }
+
+        // Exact Integer.MAX_VALUE - 8 boundary: Integer.MAX_VALUE - 7 must fail
+        final ShortIteratorEx tooBig = ShortStream.repeat((short) 1, Integer.MAX_VALUE - 7L).iteratorEx();
+        assertThrows(IllegalStateException.class, tooBig::toArray);
+
+        // Advancing down to a small count allows toArray() and toList() to succeed
+        tooBig.advance(Integer.MAX_VALUE - 10L);
+        assertArrayEquals(new short[] { 1, 1, 1 }, tooBig.toArray());
+    }
+
+    @Test
+    public void testConcatIteratorsSnapshotAndNullEntries() {
+        final List<ShortIterator> mutable = new ArrayList<>();
+        mutable.add(null);
+        mutable.add(ShortIterator.of((short) 1, (short) 2));
+        mutable.add(null);
+        mutable.add(ShortIterator.of((short) 3));
+        mutable.add(null);
+
+        final ShortStream stream = ShortStream.concatIterators(mutable);
+        // Mutating/clearing the source collection after stream creation must not affect traversal
+        mutable.clear();
+        mutable.add(ShortIterator.of((short) 99));
+
+        assertArrayEquals(new short[] { 1, 2, 3 }, stream.toArray());
+
+        // Collection containing only null iterators yields empty stream
+        assertArrayEquals(new short[0], ShortStream.concatIterators(Arrays.<ShortIterator> asList(null, null)).toArray());
+    }
+
+    @Test
+    public void testConcatListFailureRecoveryOnSkip() {
+        final List<short[]> flaky = new ArrayList<short[]>() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public Iterator<short[]> iterator() {
+                return new Iterator<short[]>() {
+                    private int step = 0;
+                    private boolean failedOnce = false;
+
+                    @Override
+                    public boolean hasNext() {
+                        if (step == 1 && !failedOnce) {
+                            failedOnce = true;
+                            throw new IllegalStateException("chunk 2 unavailable");
+                        }
+                        return step < 2;
+                    }
+
+                    @Override
+                    public short[] next() {
+                        if (!hasNext()) {
+                            throw new NoSuchElementException();
+                        }
+                        return step++ == 0 ? new short[] { 1, 2 } : new short[] { 3, 4, 5 };
+                    }
+                };
+            }
+        };
+        flaky.add(new short[] { 1, 2 });
+        flaky.add(new short[] { 3, 4, 5 });
+
+        final ShortIterator iter = ShortStream.concat(flaky).skip(3).iterator();
+        assertThrows(IllegalStateException.class, iter::hasNext);
+        assertTrue(iter.hasNext());
+        assertEquals((short) 4, iter.nextShort());
+        assertEquals((short) 5, iter.nextShort());
+        assertFalse(iter.hasNext());
+
+        final ShortIteratorEx direct = ShortStream.concat(Arrays.asList(new short[] { 1, 2 }, new short[] { 3, 4, 5 })).iteratorEx();
+        assertFalse(direct.supportsFailureAtomicAdvance());
+        direct.advance(3);
+        assertArrayEquals(new short[] { 4, 5 }, direct.toArray());
+
+        // advance() itself (used by step() and by direct callers, not by skip()) consumes whole chunks: when fetching
+        // the next chunk fails, the position stays after the chunks already consumed and the next pull resumes there.
+        final ShortIteratorEx flakyAdvance = ShortStream.concat(flaky).iteratorEx();
+        assertThrows(IllegalStateException.class, () -> flakyAdvance.advance(3));
+        assertEquals((short) 3, flakyAdvance.nextShort());
+    }
+
+    // Tagged "slow-test": this is a complexity check on a timer (an element-by-element advance would need minutes
+    // and, being a CPU loop, cannot be interrupted by the timeout), so it stays out of the regular suite
+    // (AbacusCoreTestSuite excludes "slow-test"). Run it directly when changing concat(List).
+    @org.junit.jupiter.api.Tag("slow-test")
+    @Test
+    public void testConcatListBulkAdvanceSkipsWholeChunks() {
+        // advance() skips the rest of a chunk in one step instead of pulling it element by element: 10^11 elements
+        // (one shared row repeated 10^6 times) are skipped in milliseconds, while an element-by-element advance (the
+        // r144 behaviour) needs minutes. step() reaches the same advance() for its gap.
+        final short[] row = new short[100_000];
+        for (int i = 0; i < row.length; i++) {
+            row[i] = (short) i;
+        }
+        final List<short[]> rows = java.util.Collections.nCopies(1_000_000, row);
+        final long total = (long) row.length * rows.size();
+        org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(10), () -> {
+            final ShortIteratorEx bulk = ShortStream.concat(rows).iteratorEx();
+            bulk.advance(total - 2);
+            assertArrayEquals(new short[] { row[row.length - 2], row[row.length - 1] }, bulk.toArray());
+            assertArrayEquals(new short[] { row[0], row[row.length - 1] }, ShortStream.concat(rows).step(total - 1).toArray());
+        });
+    }
+
+    @Test
+    public void testConcatCollectionReentrantCloseWithThreeStreams() {
+        final ShortIterator[] iterHolder = new ShortIterator[1];
+        final AtomicInteger s1CloseCount = new AtomicInteger();
+        final AtomicInteger s2CloseCount = new AtomicInteger();
+        final AtomicInteger s3CloseCount = new AtomicInteger();
+
+        final ShortStream s1 = ShortStream.of((short) 1).onClose(() -> {
+            s1CloseCount.incrementAndGet();
+            iterHolder[0].hasNext();
+        });
+        final ShortStream s2 = ShortStream.of((short) 2, (short) 3).onClose(s2CloseCount::incrementAndGet);
+        final ShortStream s3 = ShortStream.of((short) 4, (short) 5).onClose(s3CloseCount::incrementAndGet);
+
+        try (ShortStream concat = ShortStream.concat(Arrays.asList(s1, s2, s3))) {
+            final ShortIterator iter = concat.iterator();
+            iterHolder[0] = iter;
+
+            assertEquals((short) 1, iter.nextShort());
+            assertTrue(iter.hasNext());
+            assertEquals(1, s1CloseCount.get());
+            assertEquals(0, s2CloseCount.get());
+            assertEquals((short) 2, iter.nextShort());
+            assertEquals((short) 3, iter.nextShort());
+            assertTrue(iter.hasNext());
+            assertEquals(1, s2CloseCount.get());
+            assertEquals((short) 4, iter.nextShort());
+            assertEquals((short) 5, iter.nextShort());
+            assertFalse(iter.hasNext());
+        }
+        assertEquals(1, s1CloseCount.get());
+        assertEquals(1, s2CloseCount.get());
+        assertEquals(1, s3CloseCount.get());
+
+        final ShortIterator[] iterHolder2 = new ShortIterator[1];
+        final short[] reentrantVal = new short[1];
+        final AtomicInteger s2CloseCount2 = new AtomicInteger();
+        final ShortStream a1 = ShortStream.of((short) 10).onClose(() -> reentrantVal[0] = iterHolder2[0].nextShort());
+        final ShortStream a2 = ShortStream.of((short) 20).onClose(s2CloseCount2::incrementAndGet);
+        final ShortStream a3 = ShortStream.of((short) 30);
+
+        try (ShortStream concat2 = ShortStream.concat(Arrays.asList(a1, a2, a3))) {
+            final ShortIterator iter2 = concat2.iterator();
+            iterHolder2[0] = iter2;
+
+            assertEquals((short) 10, iter2.nextShort());
+            assertTrue(iter2.hasNext());
+            assertEquals((short) 20, reentrantVal[0]);
+            assertEquals(1, s2CloseCount2.get());
+            assertEquals((short) 30, iter2.nextShort());
+            assertFalse(iter2.hasNext());
+        }
     }
 }

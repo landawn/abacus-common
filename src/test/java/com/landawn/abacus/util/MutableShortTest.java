@@ -3,6 +3,7 @@ package com.landawn.abacus.util;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.Test;
@@ -139,5 +140,20 @@ public class MutableShortTest extends TestBase {
     public void testMutableNoArgConstructors() {
         assertEquals(0, new MutableShort().value());
         assertEquals(0, new MutableInt().value());
+    }
+
+    @Test
+    public void testSetIfNullExceptionAndByteValueNarrowing() {
+        assertEquals((byte) 200, MutableShort.of((short) 200).byteValue());
+        assertEquals((byte) -1, MutableShort.of((short) 255).byteValue());
+
+        final MutableShort ms = MutableShort.of((short) 10);
+        assertThrows(IllegalArgumentException.class, () -> ms.setIf(null, (short) 20));
+        assertEquals((short) 10, ms.value());
+        assertThrows(IllegalStateException.class, () -> ms.setIf(v -> {
+            throw new IllegalStateException("boom");
+        }, (short) 20));
+        assertEquals((short) 10, ms.value());
+        assertThrows(NullPointerException.class, () -> ms.compareTo(null));
     }
 }

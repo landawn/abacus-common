@@ -55,7 +55,8 @@ public class SeqTransformTest extends SeqTestSupport {
         assertEquals(Arrays.asList(1, 10, 2, 20, 3, 30),
                 Seq.of(1, 2, 3).transformViaStream(stream -> stream.flatMap(n -> Stream.of(n, n * 10)), false).toList());
         assertTrue(Seq.of(1, 2, 3).transformViaStream(stream -> Stream.empty(), false).toList().isEmpty());
-        assertTrue(Seq.of(1, 2, 3).transformViaStream(stream -> null, false).toList().isEmpty());
+        // deep review 2026-11-30 (round 12, D3): a null stream is a NullPointerException (it used to be an empty sequence).
+        assertThrows(NullPointerException.class, () -> Seq.of(1, 2, 3).transformViaStream(stream -> null, false));
         assertEquals(Arrays.asList('h', 'e', 'l', 'l', 'o', 'w', 'o', 'r', 'l', 'd'),
                 Seq.of("hello", "world", "java")
                         .transformViaStream(stream -> stream.filter(s -> s.length() > 4).flatMapArrayToChar(s -> s.toCharArray()).mapToObj(c -> c), false)

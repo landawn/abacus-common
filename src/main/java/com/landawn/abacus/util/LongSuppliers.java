@@ -41,17 +41,17 @@ public final class LongSuppliers {
     private static final LongSupplier CURRENT_TIME = System::currentTimeMillis;
 
     /**
-     * Returns a LongSupplier that supplies the current time in milliseconds.
+     * Returns a {@link LongSupplier} that supplies the current time in milliseconds.
      *
      * <p>This supplier returns the current time in milliseconds since the Unix epoch
      * (January 1, 1970, 00:00:00 GMT) each time it is called.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * LongSuppliers.ofCurrentTimeMillis().getAsLong();        // returns current time millis
+     * long now = LongSuppliers.ofCurrentTimeMillis().getAsLong();   // returns current time millis
      * }</pre>
      *
-     * @return a LongSupplier that returns System.currentTimeMillis()
+     * @return a {@link LongSupplier} that returns {@link System#currentTimeMillis()}
      */
     public static LongSupplier ofCurrentTimeMillis() {
         return CURRENT_TIME;

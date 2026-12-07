@@ -43,11 +43,11 @@ import com.landawn.abacus.annotation.SequentialOnly;
 import com.landawn.abacus.annotation.TerminalOp;
 import com.landawn.abacus.util.Array;
 import com.landawn.abacus.util.BiConsumers;
+import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.FloatIterator;
 import com.landawn.abacus.util.FloatList;
 import com.landawn.abacus.util.FloatSummaryStatistics;
 import com.landawn.abacus.util.Fn.FF;
-import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.IndexedFloat;
 import com.landawn.abacus.util.MergeResult;
 import com.landawn.abacus.util.N;
@@ -114,6 +114,12 @@ import com.landawn.abacus.util.function.TriFunction;
  * {@code reduce} need commutative functions, and the {@code mergeFunction} of {@code toMap} and the downstream collector of
  * {@code groupTo} receive the values of a key in an unspecified order. Sort the result or stay sequential when order matters.
  *
+ * <p><b>Argument and callback validation:</b> a {@code null} function argument (mapper, predicate, comparator,
+ * collector, supplier or action) of a stream operation is rejected with {@link IllegalArgumentException}, and the
+ * stream is closed before the exception propagates, whether or not the individual method's Javadoc repeats it.
+ * A callback that returns {@code null} where a value is required (for example a {@code mapPartial} mapper, a
+ * {@code mapFactory} or a {@code collect} supplier) fails with {@link NullPointerException}.
+ *
  * <p><b>Key Features:</b>
  * <ul>
  *   <li><b>Type Safety:</b> Strongly typed for float operations, preventing ClassCastException</li>
@@ -123,12 +129,27 @@ import com.landawn.abacus.util.function.TriFunction;
  *   <li><b>Resource Management:</b> Automatic resource cleanup and proper stream lifecycle management</li>
  * </ul>
  *
+ * <p><b>⚠️ IMPORTANT - one thread, one pipeline:</b></p>
+ * <ol>
+ *   <li><b>A stream must not be used by more than one thread.</b> {@code FloatStream} is not thread-safe: create it,
+ *       call its operations and consume it on a single thread. A parallel {@code FloatStream} ({@code parallel(..)})
+ *       runs its stages on worker threads. That concurrency is internal to the stream; it does not make the stream
+ *       itself safe to be called from several threads. The one exception is {@code close()}, which may be called from
+ *       another thread to stop a traversal under way.</li>
+ *   <li><b>A stream is a one-off data pipeline.</b> It must not be reused, and it must not be used to create more than
+ *       one downstream branch: call at most one intermediate or terminal operation on a stream, and continue with the
+ *       stream that operation returns. (Calling {@code close()} on it afterwards, as try-with-resources does, is always
+ *       allowed.) Two streams derived from the same stream share its one source, so what either of them sees is
+ *       undefined; create a new stream for each pipeline.</li>
+ * </ol>
+ *
  * <p><b>⚠️ IMPORTANT - Stream Lifecycle:</b>
  * <ul>
  *   <li>A stream can only be consumed <b>ONCE</b> - after a terminal operation, the stream is closed</li>
  *   <li>Attempting to reuse a closed stream throws {@code IllegalStateException}</li>
  *   <li>Streams are automatically closed after terminal operations complete</li>
  *   <li>Use try-with-resources for streams created from I/O sources</li>
+ *   <li>Underlying sources and input collections or arrays passed to stream operations should not be modified during stream construction or traversal; otherwise, unexpected behavior or results may occur</li>
  * </ul>
  *
  * <p><b>Common Use Cases:</b>
@@ -321,8 +342,8 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * operation that preserves encounter order in sequential streams.
      *
      * <p><b>Notes on parallel streams:</b> The initial matching prefix is determined in the order this
-     * operation's <i>immediate upstream</i> hands it elements: the predicate checks are serialized under
-     * the source iterator's lock, so exactly the leading run of that arrival order is dropped. That is
+     * operation's <i>immediate upstream</i> hands it elements: the predicate checks are serialized (made one
+     * at a time, in the order the elements are taken), so exactly the leading run of that arrival order is dropped. That is
      * source encounter order only when no parallel stage precedes this one. An upstream parallel stage
      * merges its workers' output in completion order, so the prefix dropped here can differ from the
      * source-order prefix, and elements that follow the source-order boundary can be dropped with it.
@@ -577,7 +598,8 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *
      * @param mapper a non-interfering, stateless function that transforms each element from float to FloatStream
      * @return a new {@link FloatStream} consisting of the flattened contents of the mapped streams
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns this stream or the returned stream itself.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see Stream#flatMap(Function)
      */
@@ -640,6 +662,7 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
     /**
      * Returns a stream consisting of the results of replacing each element of this stream with the contents
      * of the array produced by applying the provided mapping function to each element.
+     * A {@code null} array returned by the mapper is treated as empty.
      *
      * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
      * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
@@ -700,7 +723,8 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *
      * @param mapper a non-interfering, stateless function that transforms each element from float to IntStream
      * @return a new {@link IntStream} consisting of the flattened contents of the mapped streams
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns the returned stream itself.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      */
     @ParallelSupported
@@ -733,7 +757,8 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *
      * @param mapper a non-interfering, stateless function that transforms each element from float to LongStream
      * @return a new {@link LongStream} consisting of the flattened contents of the mapped streams
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns the returned stream itself.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      */
     @ParallelSupported
@@ -766,7 +791,8 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *
      * @param mapper a non-interfering, stateless function that transforms each element from float to DoubleStream
      * @return a new {@link DoubleStream} consisting of the flattened contents of the mapped streams
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns the returned stream itself.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      */
     @ParallelSupported
@@ -800,7 +826,8 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * @param <T> the element type of the new stream
      * @param mapper a non-interfering, stateless function that transforms each element from float to Stream
      * @return a new object-valued {@link Stream} consisting of the flattened contents of the mapped streams
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns the returned stream itself.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      */
     @ParallelSupported
@@ -810,7 +837,7 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
     /**
      * Returns an object-valued Stream consisting of the results of replacing each element of
      * this stream with the contents of a mapped collection produced by applying
-     * the provided mapping function to each element.
+     * the provided mapping function to each element. A {@code null} collection returned by the mapper is treated as empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -842,7 +869,7 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
     /**
      * Returns an object-valued Stream consisting of the results of replacing each element of
      * this stream with the contents of a mapped array produced by applying
-     * the provided mapping function to each element.
+     * the provided mapping function to each element. A {@code null} array returned by the mapper is treated as empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -933,7 +960,7 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * the grouping predicate throws.</p>
      *
      * @param sameRange a predicate that determines if the next element belongs to the same range as the first element of the current range.
-     *              The first argument tested by sameRange is the first(not the last) element of the current range, and the second argument is the next element to check.
+     *              The first argument tested by sameRange is the first (not the last) element of the current range, and the second argument is the next element to check.
      *              If {@code true} is returned, the next element belongs to the same range as the first element.
      * @param mapper a function that maps a range (defined by its first and last element) to an output element
      * @return a new stream consisting of the results of applying the mapper function to each range of elements
@@ -978,7 +1005,7 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *
      * @param <T> the element type of the new stream
      * @param sameRange a predicate that determines if the next element belongs to the same range as the first element of the current range.
-     *              The first argument tested by sameRange is the first(not the last) element of the current range, and the second argument is the next element to check.
+     *              The first argument tested by sameRange is the first (not the last) element of the current range, and the second argument is the next element to check.
      *              If {@code true} is returned, the next element belongs to the same range as the first element.
      * @param mapper a function that maps a range (defined by its first and last element) to an output object of type T
      * @return a new stream consisting of the results of applying the mapper function to each range of elements
@@ -1094,8 +1121,8 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * replay elements already incorporated into the unfinished group; a successfully read candidate remains cached if
      * the grouping predicate throws.</p>
      *
-     * @param collapsible a predicate that determines if the next element from this stream should be collapsed with the first and last elements of current group
-     *          The collapsible predicate takes three elements: the first and last elements of current group, and the next element to check.
+     * @param collapsible a predicate that determines if the next element from this stream should be collapsed with the first and last elements of the current group.
+     *          The collapsible predicate takes three elements: the first and last elements of the current group, and the next element to check.
      * @param mergeFunction a function to merge two collapsible elements into one
      * @return a stream of merged elements
      * @throws IllegalStateException if the stream is already closed
@@ -1240,10 +1267,10 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *     .toArray();   // returns [0.0, 10.0, 20.0]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly sequential} source pull (preserves parallel mode for downstream stages); does not buffer elements in memory.
      *
      * @param a the elements to prepend to this stream
-     * @return a new stream with the specified elements prepended
+     * @return a stream with the specified elements prepended, or this stream itself if {@code a} is {@code null} or empty
      * @throws IllegalStateException if the stream is already closed
      */
     @SequentialOnly
@@ -1266,10 +1293,10 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *     .toArray();   // returns [10.0, 20.0, 99.0]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly sequential} source pull (preserves parallel mode for downstream stages); does not buffer elements in memory.
      *
      * @param a the elements to append to this stream
-     * @return a new stream with the specified elements appended
+     * @return a stream with the specified elements appended, or this stream itself if {@code a} is {@code null} or empty
      * @throws IllegalStateException if the stream is already closed
      */
     @SequentialOnly
@@ -1300,7 +1327,8 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
      * @param a the elements to append if this stream is empty
-     * @return a stream containing this stream's elements if it is non-empty, otherwise the specified elements
+     * @return a stream containing this stream's elements if it is non-empty, otherwise the specified elements;
+     *         this stream itself if {@code a} is {@code null} or empty
      * @throws IllegalStateException if the stream is already closed
      */
     @SequentialOnly
@@ -1313,6 +1341,11 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * There is no guarantee on the order of the returned elements.
      *
      * <p>This method only runs sequentially, even in a parallel stream.
+     *
+     * <p>For positive {@code n}, an iterator-backed stream reads all its elements when the returned stream is first
+     * traversed and is closed at that point, before the returned stream returns its first element, as by
+     * {@link #sorted()}. If that read fails, this stream is not closed then: a retried traversal resumes the read, and
+     * closing the returned stream closes this stream.
      *
      * <p>This is an intermediate operation.
      *
@@ -1349,6 +1382,11 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *
      * <p>This method only runs sequentially, even in a parallel stream.
      *
+     * <p>For positive {@code n}, an iterator-backed stream reads all its elements when the returned stream is first
+     * traversed and is closed at that point, before the returned stream returns its first element, as by
+     * {@link #sorted()}. If that read fails, this stream is not closed then: a retried traversal resumes the read, and
+     * closing the returned stream closes this stream.
+     *
      * <p>This is an intermediate operation.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1366,7 +1404,9 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *     .toArray();   // returns [9.0, 8.0, -5.0] (top 3 by absolute value, order not guaranteed)
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; buffers up to {@code n} elements.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; buffers up to {@code n} elements,
+     * except that an unsorted array-backed stream may select the result in a copy of all its elements (for
+     * {@code Comparators.naturalOrder()} and {@code n > 64}).
      *
      * @param n the number of elements to return
      * @param comparator a comparator to order the elements
@@ -1446,6 +1486,12 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * <p>If the mapped keys contain duplicates (according to the result map's key-equivalence rules), an
      * {@code IllegalStateException} is thrown. Use
      * {@link #toMap(Throwables.FloatFunction, Throwables.FloatFunction, BinaryOperator, Supplier)} when duplicate keys are possible.
+     *
+     * <p><b>Note:</b> supply {@code mapFactory} as a lambda (or a method call such as {@code Suppliers.ofTreeMap()}),
+     * not as a constructor reference. A constructor reference such as {@code LinkedHashMap::new} is <i>inexact</i>, so
+     * the compiler cannot choose between this overload and
+     * {@link #toMap(Throwables.FloatFunction, Throwables.FloatFunction, BinaryOperator)} and reports
+     * {@code reference to toMap is ambiguous}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1584,19 +1630,18 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * @param <K> the type of the keys
      * @param <D> the result type of the downstream reduction
      * @param <E> the type of exception that the keyMapper may throw
-     * @param keyMapper a classifier function mapping input elements to keys
+     * @param keyMapper a classifier function mapping input elements to keys; {@code null} keys are permitted
      * @param downstream a Collector implementing the downstream reduction
      * @return a Map containing the results of the group-by operation
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code keyMapper} or {@code downstream} is {@code null}
-     * @throws NullPointerException if {@code keyMapper} returns a {@code null} key
      * @throws E if the keyMapper throws an exception
      * @see Collectors#groupingBy(Function, Collector)
      */
     @ParallelSupported
     @TerminalOp
     public abstract <K, D, E extends Exception> Map<K, D> groupTo(Throwables.FloatFunction<? extends K, E> keyMapper,
-            final Collector<? super Float, ?, D> downstream) throws IllegalStateException, IllegalArgumentException, NullPointerException, E;
+            final Collector<? super Float, ?, D> downstream) throws IllegalStateException, IllegalArgumentException, E;
 
     /**
      * Groups the elements of this stream by a classifier function and collects them using the specified downstream collector and map factory.
@@ -1615,7 +1660,7 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *     .groupTo(f -> f < 2 ? "small" : "large",
      *              Collectors.mapping(Float::valueOf, Collectors.toSet()),
      *              () -> new LinkedHashMap<String, Set<Float>>());
-     *     // returns LinkedHashMap {"small"=[1.1, 1.5], "large"=[2.2, 2.8]}
+     *     // returns LinkedHashMap {"small"=[1.1, 1.5], "large"=[2.2, 2.8]} (keys in encounter order; the order within each Set is unspecified)
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported};
@@ -1625,13 +1670,14 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * @param <D> the result type of the downstream reduction
      * @param <M> the type of the resulting Map
      * @param <E> the type of exception that the keyMapper may throw
-     * @param keyMapper a classifier function mapping input elements to keys
+     * @param keyMapper a classifier function mapping input elements to keys; a {@code null} key is allowed
+     *        when the map created by {@code mapFactory} permits it
      * @param downstream a Collector implementing the downstream reduction
      * @param mapFactory a supplier providing a new Map into which the results will be inserted
      * @return a Map containing the results of the group-by operation
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code keyMapper}, {@code downstream}, or {@code mapFactory} is {@code null}
-     * @throws NullPointerException if {@code mapFactory} returns {@code null} or {@code keyMapper} returns a {@code null} key
+     * @throws NullPointerException if {@code mapFactory} returns {@code null}
      * @throws E if the keyMapper throws an exception
      * @see Collectors#groupingBy(Function, Collector, Supplier)
      */
@@ -1649,7 +1695,9 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *
      * <p>If the stream is empty, {@code identity} is returned. The {@code identity} value must be
      * an identity for the accumulator function, i.e., for all {@code t},
-     * {@code accumulator.applyAsFloat(identity, t) == t}.
+     * {@code accumulator.applyAsFloat(identity, t) == t} (and {@code accumulator.applyAsFloat(t, identity) == t}
+     * for parallel streams), because parallel execution seeds each active worker with {@code identity}.
+     * The {@code accumulator} function must be associative (and commutative on parallel streams).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1666,13 +1714,13 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *     .reduce(Float.NEGATIVE_INFINITY, Float::max);   // returns 5.5f
      *
      * // NaN propagation: any NaN operand produces NaN
-     * FloatStream.of(1.0f, Float.NaN, 3.0f).reduce(0f, Float::max);   // returns NaN
+     * FloatStream.of(1.0f, Float.NaN, 3.0f).reduce(Float.NEGATIVE_INFINITY, Float::max);   // returns NaN
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
      * @param identity the identity value for the accumulator function, and the value returned when the stream is empty
-     * @param accumulator the function for combining the current accumulated value and the current stream element
+     * @param accumulator an associative (and, for parallel streams, commutative) function for combining the current accumulated value and the current stream element
      * @return the result of the reduction
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code accumulator} is {@code null}
@@ -1754,8 +1802,7 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
     /**
      * Performs a mutable reduction operation on the elements of this stream using a supplier and accumulator.
      *
-     * <br />
-     * Only call this method when the returned type {@code R} is one of these types: {@code Collection/Map/StringBuilder/Multiset/Multimap/BooleanList/IntList/.../DoubleList}.
+     * <p>Only call this method when the returned type {@code R} is one of these types: {@code Collection/Map/StringBuilder/Multiset/Multimap/BooleanList/IntList/.../DoubleList}.
      * Otherwise, please call {@link #collect(Supplier, ObjFloatConsumer, BiConsumer)}.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1858,14 +1905,17 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * @param action a non-interfering action to perform on the elements, taking both index and value
      *        &#9888;&#65039; On a parallel stream that index is an invocation counter shared by the
      *        workers, not the element's position; only sequential execution pairs an element with its
-     *        true index. It is an {@code int} and wraps past {@code Integer.MAX_VALUE}.
+     *        true index. It is an {@code int}; if the stream contains more than {@code Integer.MAX_VALUE + 1}
+     *        elements, an {@link ArithmeticException} is thrown.
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code action} is {@code null}
+     * @throws ArithmeticException if the element index overflows an {@code int}
      * @throws E if the action throws an exception
      */
     @ParallelSupported
     @TerminalOp
-    public abstract <E extends Exception> void forEachIndexed(Throwables.IntFloatConsumer<E> action) throws IllegalStateException, IllegalArgumentException, E;
+    public abstract <E extends Exception> void forEachIndexed(Throwables.IntFloatConsumer<E> action)
+            throws IllegalStateException, IllegalArgumentException, ArithmeticException, E;
 
     /**
      * Returns whether any elements of this stream match the provided predicate.
@@ -1996,7 +2046,7 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * OptionalFloat none = FloatStream.empty().findFirst();          // returns OptionalFloat.empty()
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential} (an alias of {@link #first()}); does not buffer elements in memory.
      *
      * @return an {@code OptionalFloat} containing the first element of the stream, or an empty {@code OptionalFloat} if the stream is empty
      * @throws IllegalStateException if the stream is already closed
@@ -2006,7 +2056,7 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * @see #findAny(Throwables.FloatPredicate)
      * @see #last()
      */
-    @ParallelSupported
+    @SequentialOnly
     @TerminalOp
     public OptionalFloat findFirst() throws IllegalStateException {
         assertNotClosed();
@@ -2021,7 +2071,8 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *
      * <p>This method is an alias of {@link #first()} even in parallel: it reads the first element
      * from the current pipeline iterator. Sequential streams preserve encounter order; parallel
-     * intermediate operations may already have reordered the original source. The {@code findAny} name is kept to align with the standard Stream API naming conventions.</p>
+     * intermediate operations may already have reordered the original source. Use {@link #findAny(Throwables.FloatPredicate)} for an
+     * unordered parallel search. The {@code findAny} name is kept to align with the standard Stream API naming conventions.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2029,7 +2080,7 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * OptionalFloat none = FloatStream.empty().findAny();        // returns OptionalFloat.empty()
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential} (an alias of {@link #first()}); does not buffer elements in memory.
      *
      * @return an {@code OptionalFloat} containing the first element of the stream, or an empty {@code OptionalFloat} if the stream is empty
      * @throws IllegalStateException if the stream is already closed
@@ -2039,7 +2090,7 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * @see #findAny(Throwables.FloatPredicate)
      * @see #last()
      */
-    @ParallelSupported
+    @SequentialOnly
     @TerminalOp
     public OptionalFloat findAny() throws IllegalStateException {
         assertNotClosed();
@@ -2059,7 +2110,7 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * OptionalFloat firstEven = FloatStream.of(1.5f, 3.0f, 4.5f, 6.0f)
+     * OptionalFloat firstMatch = FloatStream.of(1.5f, 3.0f, 4.5f, 6.0f)
      *     .findFirst(x -> x > 4);   // returns OptionalFloat.of(4.5f)
      * OptionalFloat none = FloatStream.of(1.0f, 2.0f, 3.0f)
      *     .findFirst(x -> x > 4);   // returns OptionalFloat.empty()
@@ -2095,7 +2146,7 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * OptionalFloat anyEven = FloatStream.of(1.5f, 3.0f, 4.5f, 6.0f)
+     * OptionalFloat anyMatch = FloatStream.of(1.5f, 3.0f, 4.5f, 6.0f)
      *     .findAny(x -> x > 4);   // returns a matching element, e.g. OptionalFloat.of(4.5f)
      * OptionalFloat none = FloatStream.of(1.0f, 2.0f, 3.0f)
      *     .findAny(x -> x > 4);   // returns OptionalFloat.empty()
@@ -2130,7 +2181,7 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * OptionalFloat lastEven = FloatStream.of(1.5f, 3.0f, 4.5f, 6.0f)
+     * OptionalFloat lastMatch = FloatStream.of(1.5f, 3.0f, 4.5f, 6.0f)
      *     .findLast(x -> x > 4);   // returns OptionalFloat.of(6.0f)
      * OptionalFloat none = FloatStream.of(1.0f, 2.0f, 3.0f)
      *     .findLast(x -> x > 4);   // returns OptionalFloat.empty()
@@ -2361,9 +2412,8 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
     /**
      * Returns a pair consisting of FloatSummaryStatistics for the elements of this stream,
      * and an Optional containing a map of percentiles if the stream is not empty.
-     * To calculate the percentiles of the elements in the stream, all elements will be loaded into memory and sorted if not already sorted.
-     *
-     * <p>This is a terminal operation and can only be processed sequentially.
+     * To calculate the percentiles of the elements in the stream, all elements will be loaded into memory and sorted
+     * (using parallel sort when this stream is parallel) if not already sorted.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2383,19 +2433,19 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * }
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; buffers all elements in memory.
+     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; buffers all elements in memory.
      *
      * @return a Pair where the first element is FloatSummaryStatistics and the second is an Optional containing a map of percentiles
      * @throws IllegalStateException if the stream is already closed
      */
-    @SequentialOnly
+    @ParallelSupported
     @TerminalOp
     public abstract Pair<FloatSummaryStatistics, Optional<Map<Percentage, Float>>> summaryStatisticsAndPercentiles() throws IllegalStateException;
 
     /**
      * Merges this stream with another FloatStream based on the provided selector function.
-     * <br />
-     * This method only runs sequentially, even in a parallel stream.
+     *
+     * <p>The merge step runs sequentially, while preserving parallel mode if this stream is parallel.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2410,14 +2460,15 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *     .toArray();   // returns [10.0, 20.0, 30.0, 1.0, 2.0]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly sequential merge} (preserves parallel mode for downstream stages); does not buffer elements in memory.
      *
-     * @param b the other FloatStream to merge with
+     * @param b the other FloatStream to merge with ({@code null} is treated as an empty stream); closed when the returned stream is closed
      * @param nextSelector a function to determine which element should be selected as the next element.
      *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the second parameter is selected.
      * @return a new FloatStream containing the merged elements
      * @throws IllegalStateException if this stream or {@code b} is already closed
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      */
     @SequentialOnly
     @IntermediateOp
@@ -2546,8 +2597,8 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
 
     /**
      * Converts this FloatStream to a DoubleStream.
-     * <br />
-     * This method only runs sequentially, even in a parallel stream.
+     *
+     * <p>This method only runs sequentially, even in a parallel stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2602,6 +2653,55 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
     public abstract Stream<Float> boxed() throws IllegalStateException;
 
     /**
+     * Returns an iterator over the elements of this stream.
+     *
+     * <p><b>Warning:</b> this method does not close the stream. Close it once the iteration is done - with
+     * try-with-resources, as below - or the resources behind it may leak; a warning is logged when the stream has
+     * close handlers. Prefer an eager terminal operation such as {@link #toArray()} when lazy pulling is not needed.
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * try (FloatStream stream = FloatStream.of(1f, 2f, 3f)) {
+     *     FloatIterator iter = stream.iterator();
+     *
+     *     while (iter.hasNext()) {
+     *         float value = iter.nextFloat();
+     *         // process value
+     *     }
+     * } // closes the stream
+     * }</pre>
+     *
+     * <p><b>Do not iterate the returned iterator after this stream is closed.</b> Closing this stream may not stop the
+     * iteration on the returned iterator, but once the stream has been closed, the iterator SHOULD NOT be iterated any
+     * further. See {@link BaseStream#iterator()} for how an iterator obtained before {@link #close()} behaves
+     * afterwards, including the known limitation behind a {@code flatMap} stage.</p>
+     *
+     * <p><b>Operation characteristics:</b> {@link SequentialOnly always sequential}; does not buffer elements in memory.
+     *
+     * @return an iterator over the elements of this stream
+     * @throws IllegalStateException if the stream is already closed
+     * @deprecated advisory only and by design, as {@link BaseStream#iterator()} - this method is fully supported and is
+     *             NOT slated for removal. The returned iterator does not auto-close the stream, so it may leak resources
+     *             if you forget to close it. Use the try-with-resources form shown above, or prefer an eager terminal
+     *             such as {@link #toArray()} when lazy pull semantics are not required. It is intentionally kept
+     *             {@code @Deprecated} to nudge callers toward auto-closing usage.
+     * @see BaseStream#iterator()
+     * @see #toArray()
+     */
+    @Deprecated
+    @SequentialOnly
+    @Override
+    public FloatIterator iterator() throws IllegalStateException {
+        assertNotClosed();
+
+        if (!isEmptyCloseHandlers(closeHandlers()) && logger.isWarnEnabled()) {
+            logger.warn("Remember to close {} after iteration because it has close handlers", ClassUtil.getSimpleClassName(getClass()));
+        }
+
+        return iteratorEx();
+    }
+
+    /**
      * @throws IllegalStateException if the stream is already closed.
      */
     abstract FloatIteratorEx iteratorEx() throws IllegalStateException;
@@ -2633,11 +2733,12 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
     /**
      * Creates a new FloatStream that is supplied by the given supplier.
      * The supplier is invoked at most once, and its outcome is memoized: a successful result is reused, and a failure
-     * is final - a later traversal rethrows it, and closing the returned stream (as a terminal operation does, even when
-     * it fails) does not invoke the supplier again. Closing the returned stream closes the stream the supplier returned,
-     * if any; a {@code null} result is treated as an empty stream. Closing the returned stream before any traversal
-     * invokes the supplier once so that the stream it supplies can be closed; a failure of that call propagates from
-     * {@code close()}.
+     * is final - a later traversal rethrows it. Closing the returned stream never invokes the supplier: it closes the
+     * stream the supplier returned, if any, and if the returned stream is closed without ever being traversed (by
+     * {@code close()}, or by a terminal operation that needs no element, such as {@code limit(0).toArray()}), the
+     * supplier is not invoked at all, so a supplier that opens a resource (a file, a JDBC cursor, &hellip;) opens nothing
+     * in that case. Once the returned stream is closed, an iterator obtained from it before reports no further
+     * elements, whether or not it had been traversed. A {@code null} result is treated as an empty stream.
      *
      * <p><b>Implementation Note:</b> a supplier that returns the deferred stream itself fails with {@code IllegalStateException}
      * instead of {@code StackOverflowError}; a stream derived from the deferred stream (for example {@code self.map(f)}) is
@@ -2645,9 +2746,9 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Lazy evaluation - supplier is called when the stream is consumed or closed
+     * // Lazy evaluation - supplier is called when the stream is consumed, not when it is only closed
      * FloatStream deferred = FloatStream.defer(() -> {
-     *     System.out.println("Creating stream...");   // prints when stream is consumed or closed
+     *     System.out.println("Creating stream...");   // prints when stream is consumed
      *     return FloatStream.of(1.0f, 2.0f, 3.0f);
      * });
      *
@@ -2664,24 +2765,31 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * @throws IllegalArgumentException if {@code supplier} is {@code null}.
      * @see Stream#defer(Supplier)
      */
-    public static FloatStream defer(final Supplier<FloatStream> supplier) throws IllegalArgumentException {
+    public static FloatStream defer(final Supplier<? extends FloatStream> supplier) throws IllegalArgumentException {
         N.checkArgNotNull(supplier, cs.supplier);
 
-        final Supplier<FloatStream> s = deferredSupplier(supplier);
-        // The returned stream: a supplier returning it would make the traversal delegate to itself forever.
-        final Holder<FloatStream> deferred = new Holder<>();
+        // deep review 2026-11-30 (round 6, primitive defer): as Stream.defer (round 5, S-11) - the close handler never
+        // invokes the supplier. Closing an untraversed deferred stream (close(), or an ordinary limit(0).toArray()) used
+        // to call the supplier only to close what it returned, and a failing supplier made close() throw.
+        final DeferredSupplier<FloatStream> deferred = deferredSupplier(supplier);
 
-        final FloatStream result = FloatStream.of(FloatIterator.defer(() -> {
-            final FloatStream source = s.get();
+        final FloatIteratorEx.DeferredIterator iter = FloatIteratorEx.deferEx(() -> {
+            final FloatStream source = deferred.get(); // null also when the deferred stream is already closed
 
-            if (source != null && source == deferred.value()) {
-                throw new IllegalStateException("Stream supplier returned the deferred stream itself");
-            }
+            return source == null ? FloatIteratorEx.empty() : source.iteratorEx();
+        });
 
-            return source == null ? FloatIterator.empty() : source.iteratorEx();
-        })).onClose(newCloseHandler(s));
+        // deep review 2026-11-30 (round 6, primitive defer): as Stream.defer (round 5, S-12) - the handler also stops the
+        // iterator, first, so that it is stopped even if closing the supplied stream fails. An iterator obtained before
+        // close() went on delivering the elements of the closed supplied stream (or, first asked after the close, failed
+        // with IllegalStateException); it now reports no further elements. Run-once: a derived stage reaches the handler
+        // both through its inherited handlers and through the deferred stream's own close().
+        final FloatStream result = FloatStream.of(iter).onClose(newCloseHandler((Runnable) () -> {
+            iter.stop();
+            deferred.closeSupplied();
+        }));
 
-        deferred.setValue(result);
+        deferred.setDeferredStream(result);
 
         return result;
     }
@@ -2731,8 +2839,9 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * FloatStream empty = FloatStream.of(new float[]{});   // returns empty stream
      * }</pre>
      *
-     * @param a the elements to be contained in the stream
-     * @return a FloatStream containing the specified elements
+     * @param a the elements to be contained in the stream ({@code null} is treated as empty). The array is not copied:
+     *        the stream reads it when it is traversed
+     * @return a FloatStream containing the specified elements, or an empty stream if {@code a} is {@code null} or empty
      */
     public static FloatStream of(final float... a) {
         return N.isEmpty(a) ? empty() : new ArrayFloatStream(a);
@@ -2751,7 +2860,8 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * double sum = FloatStream.of(array, 0, 3).sum();   // returns 6.0 (1.0 + 2.0 + 3.0)
      * }</pre>
      *
-     * @param a the array from which to create the stream
+     * @param a the array from which to create the stream ({@code null} is treated as an array of length 0). The array
+     *        is not copied: the stream reads it when it is traversed
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
      * @return a FloatStream containing the specified range of elements
@@ -2775,11 +2885,11 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * double sum = FloatStream.of(numbers).sum();   // returns 61.599998474121094, not exactly 61.6
      * }</pre>
      *
-     * @param a the Float array to create a stream from
+     * @param a the Float array to create a stream from ({@code null} is treated as empty)
      * @return a FloatStream containing the unboxed elements ({@code null} elements are unboxed to {@code 0f})
      */
     public static FloatStream of(final Float[] a) {
-        return Stream.of(a).mapToFloat(FF.unbox());
+        return N.isEmpty(a) ? empty() : Stream.of(a).mapToFloat(FF.unbox());
     }
 
     /**
@@ -2795,15 +2905,15 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * double avg = FloatStream.of(boxedArray, 0, 3).average().orElse(0.0);   // returns 2.5
      * }</pre>
      *
-     * @param a the Float array from which to create the stream
+     * @param a the Float array from which to create the stream ({@code null} is treated as an array of length 0)
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
-     * @return a FloatStream containing the specified range of unboxed elements
+     * @return a FloatStream containing the specified range of unboxed elements ({@code null} elements are unboxed to {@code 0f})
      * @throws IndexOutOfBoundsException if {@code fromIndex} is negative, {@code toIndex} is greater than
      *         the array length, or {@code fromIndex} is greater than {@code toIndex}
      */
     public static FloatStream of(final Float[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
-        return Stream.of(a, fromIndex, toIndex).mapToFloat(FF.unbox());
+        return isEmptyRange(N.len(a), fromIndex, toIndex) ? empty() : Stream.of(a, fromIndex, toIndex).mapToFloat(FF.unbox());
     }
 
     /**
@@ -2819,11 +2929,11 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * float max = FloatStream.of(set).max().orElse(0f);   // returns 7.5f
      * }</pre>
      *
-     * @param c the collection of Float values
+     * @param c the collection of Float values ({@code null} is treated as empty)
      * @return a FloatStream containing the unboxed elements from the collection ({@code null} elements are unboxed to {@code 0f})
      */
-    public static FloatStream of(final Collection<Float> c) {
-        return Stream.of(c).mapToFloat(FF.unbox());
+    public static FloatStream of(final Collection<? extends Float> c) {
+        return N.isEmpty(c) ? empty() : Stream.of(c).mapToFloat(FF.unbox());
     }
 
     /**
@@ -2844,7 +2954,7 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * FloatStream.of(custom).toArray();   // returns [1.5f, 3.0f, 4.5f]
      * }</pre>
      *
-     * @param iterator the FloatIterator to create a stream from
+     * @param iterator the FloatIterator to create a stream from (may be {@code null})
      * @return a FloatStream containing elements from the iterator, or an empty stream if iterator is null
      */
     public static FloatStream of(final FloatIterator iterator) {
@@ -2893,33 +3003,34 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
             return of(buf.array(), offset + buf.position(), offset + buf.limit());
         }
 
+        if (!buf.hasRemaining()) {
+            // An empty window keeps the original empty stream (its toArray() returns a new empty array) without pinning buf.
+            //noinspection resource
+            return IntStream.empty().mapToFloat(i -> 0f);
+        }
+
         // Read through a duplicate taken now: it shares the content (so the stream stays a live view) but has its own
         // position and limit, so a later limit(n)/flip()/clear() on the caller's buffer cannot shrink the window under
         // the stream - get(int) checks the CURRENT limit and would throw mid-traversal. The array path above is immune.
         final FloatBuffer view = buf.duplicate();
 
-        if (!view.hasRemaining()) {
-            // An empty window keeps the original empty stream (its toArray() returns a new empty array).
-            //noinspection resource
-            return IntStream.range(view.position(), view.limit()).mapToFloat(view::get);
-        }
-
-        // Every element it returns is read by the same get(i), in the same order, as IntStream.range(position, limit).mapToFloat(view::get).
-        // count() and advance() move the cursor without reading the skipped elements (an absolute get(i) inside the fixed
-        // window has no side effect and cannot fail), and toArray()/toList() fill an exactly sized array instead of
-        // growing a list one element at a time through two iterator layers.
-        final int toIndex = view.limit();
-
-        // IntStream.range(..).mapToFloat(view::get) gave its stream exactly one close handler: the run-once link to its
-        // internal range stream, whose close() releases nothing. Keep that shape (one run-once no-op handler, not
-        // EMPTY_CLOSE_HANDLER, which counts as none) so that iterator()'s close warning and the onClose()/close()
-        // behaviour stay as they were.
+        // Keep one run-once no-op close handler (not EMPTY_CLOSE_HANDLER, which counts as none) so iterator()'s close
+        // warning and onClose()/close() behaviour stay consistent with the original range().map*(view::get) shape.
         final Collection<LocalRunnable> closeHandlers = mergeCloseHandlers(() -> {
             // the internal range stream's close(): nothing to release
         }, null);
 
-        return new IteratorFloatStream(new FloatIteratorEx() {
-            private int cursor = view.position();
+        // Local class avoids capturing view/buf in synthetic final fields so the buffer is released on exhaustion.
+        final class BufferIterator extends FloatIteratorEx {
+            private FloatBuffer buffer;
+            private int cursor;
+            private final int toIndex;
+
+            BufferIterator(final FloatBuffer buffer) {
+                this.buffer = buffer;
+                this.cursor = buffer.position();
+                this.toIndex = buffer.limit();
+            }
 
             @Override
             public boolean hasNext() {
@@ -2932,7 +3043,13 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return view.get(cursor++);
+                final float ret = buffer.get(cursor++);
+
+                if (cursor == toIndex) {
+                    buffer = null;
+                }
+
+                return ret;
             }
 
             @Override
@@ -2947,12 +3064,17 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
                 }
 
                 cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
+
+                if (cursor == toIndex) {
+                    buffer = null;
+                }
             }
 
             @Override
             public long count() {
                 final long ret = toIndex - cursor;
                 cursor = toIndex;
+                buffer = null;
                 return ret;
             }
 
@@ -2963,11 +3085,9 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
                 }
 
                 final float[] result = new float[toIndex - cursor];
-
-                for (int i = 0; i < result.length; i++) {
-                    result[i] = view.get(cursor++);
-                }
-
+                buffer.get(cursor, result);
+                cursor = toIndex;
+                buffer = null;
                 return result;
             }
 
@@ -2975,10 +3095,10 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
             public FloatList toList() {
                 return FloatList.of(toArray());
             }
-        }, closeHandlers);
-    }
+        }
 
-    private static final Function<float[], FloatStream> flatMapper = FloatStream::of;
+        return new IteratorFloatStream(new BufferIterator(view), closeHandlers);
+    }
 
     private static final Function<float[][], FloatStream> flattMapper = FloatStream::flatten;
 
@@ -2996,11 +3116,11 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *     .sum();   // returns 21.0
      * }</pre>
      *
-     * @param a the two-dimensional array to flatten
+     * @param a the two-dimensional array to flatten; a {@code null} array and {@code null} rows are treated as empty
      * @return a FloatStream containing all elements from the array
      */
     public static FloatStream flatten(final float[][] a) {
-        return N.isEmpty(a) ? empty() : Stream.of(a).flatMapToFloat(flatMapper);
+        return N.isEmpty(a) ? empty() : concat(a);
     }
 
     /**
@@ -3016,28 +3136,36 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *     .toArray();   // returns [1.0, 4.0, 7.0, 2.0, 5.0, 8.0, 3.0, 6.0, 9.0] (column by column)
      * }</pre>
      *
-     * @param a the two-dimensional array to flatten
+     * @param a the two-dimensional array to flatten; a {@code null} array and {@code null} rows are treated as empty.
+     *        Rows may have different lengths: a row that has no element in a column is skipped for that column
      * @param vertically if {@code true}, flattens column by column; if {@code false}, flattens row by row
      * @return a FloatStream containing all elements from the array
      */
     public static FloatStream flatten(final float[][] a, final boolean vertically) {
         if (N.isEmpty(a)) {
             return empty();
-        } else if (a.length == 1) {
-            return of(a[0]);
         } else if (!vertically) {
-            return Stream.of(a).flatMapToFloat(flatMapper);
+            return concat(a);
+        } else if (a.length == 1) {
+            // The vertical walk below sizes itself from the rows at this call, so a single row is taken here too: a row
+            // replaced before traversal could otherwise disagree with that size (wrong output, or a walk that never ends).
+            return of(a[0]);
         }
 
         long n = 0;
         int maxLen = 0;
+        int nonEmptyRows = 0;
 
         for (final float[] e : a) {
             final int len = N.len(e);
-            n += len;
 
-            if (len > maxLen) {
-                maxLen = len;
+            if (len > 0) {
+                n += len;
+                nonEmptyRows++;
+
+                if (len > maxLen) {
+                    maxLen = len;
+                }
             }
         }
 
@@ -3045,14 +3173,17 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
             return empty();
         }
 
+        // No of(row) shortcut for a single non-empty row (review 2026-11-26): the walks below read the rows when they
+        // are traversed, as in r148, so a row replaced in the outer array before traversal is the one returned.
+
         final int rows = N.len(a);
         final long count = n;
 
         // The walk below checks about rows * maxLen positions, rescanning null or too short rows in every later column.
         // It is the fastest per element, so it is kept unless most of those positions are empty (jagged input such as
         // one long row among many short ones), where it would be up to 'rows' times slower than the elements it returns.
-        if ((long) rows * maxLen > 4 * n) {
-            return of(flattenJaggedVertically(a, count));
+        if (((long) rows * maxLen) >>> 2 > n) {
+            return of(flattenJaggedVertically(a, count, nonEmptyRows));
         }
 
         final FloatIterator iter = new FloatIteratorEx() {
@@ -3067,9 +3198,11 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
 
             @Override
             public float nextFloat() throws NoSuchElementException {
-                if (cnt++ >= count) {
+                if (cnt >= count) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+
+                cnt++;
 
                 if (rowNum == rows) {
                     rowNum = 0;
@@ -3088,14 +3221,25 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
                 return a[rowNum++][colNum];
             }
 
+            @Override
+            public long count() {
+                final long ret = count - cnt;
+                cnt = count;
+                return ret;
+            }
+
             // The remaining size is known: fill an exactly sized list with the same nextFloat() calls instead of growing
             // one element by element. The inherited toArray() uses this, and its trimToSize() then copies nothing.
             @Override
             public FloatList toList() {
                 final long remaining = count - cnt;
 
-                if (remaining <= 0 || remaining > Integer.MAX_VALUE - 8) {
-                    return super.toList();
+                if (remaining <= 0) {
+                    return new FloatList();
+                }
+
+                if (remaining > Integer.MAX_VALUE - 8) {
+                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + remaining);
                 }
 
                 final float[] result = new float[(int) remaining];
@@ -3117,7 +3261,7 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * current column. A row that is too short for one column is too short for every later one, so it is dropped once
      * instead of being rescanned for every column: O(count + rows) in total instead of O(rows * longest row).
      */
-    private static FloatIterator flattenJaggedVertically(final float[][] a, final long count) {
+    private static FloatIterator flattenJaggedVertically(final float[][] a, final long count, final int nonEmptyRows) {
         return new FloatIteratorEx() {
             private int[] activeRows = null;
             private int activeCount = 0;
@@ -3132,24 +3276,36 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
 
             @Override
             public float nextFloat() throws NoSuchElementException {
-                if (cnt++ >= count) {
+                if (cnt >= count) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+
+                cnt++;
 
                 if (activeIndex == activeCount) {
                     nextColumn();
                 }
 
-                return a[activeRows[activeIndex++]][colNum];
+                final float val = a[activeRows[activeIndex++]][colNum];
+
+                if (cnt == count) {
+                    activeRows = null;
+                }
+
+                return val;
             }
 
             // Moves to the next column (the first one on the first call), keeping only the rows that have an element in it.
             private void nextColumn() {
                 if (activeRows == null) {
-                    activeRows = new int[a.length];
+                    activeRows = new int[nonEmptyRows];
 
                     for (int rowNum = 0; rowNum < a.length; rowNum++) {
                         if (a[rowNum] != null && a[rowNum].length > 0) {
+                            if (activeCount == activeRows.length) {
+                                activeRows = Arrays.copyOf(activeRows, Math.max(activeRows.length * 2, 16));
+                            }
+
                             activeRows[activeCount++] = rowNum;
                         }
                     }
@@ -3170,14 +3326,26 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
                 activeIndex = 0;
             }
 
+            @Override
+            public long count() {
+                final long ret = count - cnt;
+                cnt = count;
+                activeRows = null;
+                return ret;
+            }
+
             // The remaining size is known: fill an exactly sized list with the same nextFloat() calls instead of growing
             // one element by element. The inherited toArray() uses this, and its trimToSize() then copies nothing.
             @Override
             public FloatList toList() {
                 final long remaining = count - cnt;
 
-                if (remaining <= 0 || remaining > Integer.MAX_VALUE - 8) {
-                    return super.toList();
+                if (remaining <= 0) {
+                    return new FloatList();
+                }
+
+                if (remaining > Integer.MAX_VALUE - 8) {
+                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + remaining);
                 }
 
                 final float[] result = new float[(int) remaining];
@@ -3195,6 +3363,10 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * Returns a FloatStream containing all elements from the two-dimensional array, flattened with alignment.
      * If rows have different lengths, the valueForAlignment is used to pad shorter rows.
      *
+     * <p>Every row, a {@code null} row included, is padded to the length of the longest row, so the stream has
+     * {@code a.length * longestRowLength} elements. Nothing is padded when there is nothing to align: a single row is
+     * returned as it is, and the stream is empty when {@code a} is {@code null} or no row has an element.
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Jagged array flattened horizontally with 0 padding
@@ -3207,7 +3379,8 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *     .toArray();   // returns [1.0, 3.0, 6.0, 2.0, 4.0, -1.0, -1.0, 5.0, -1.0]
      * }</pre>
      *
-     * @param a the two-dimensional array to flatten
+     * @param a the two-dimensional array to flatten; a {@code null} array is treated as empty, and a {@code null} row is
+     *        padded like an empty one
      * @param valueForAlignment the element to append so each row/column has the same number of elements
      * @param vertically if {@code true}, flattens column by column; if {@code false}, flattens row by row
      * @return a FloatStream containing all elements from the array with alignment
@@ -3216,6 +3389,7 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
         if (N.isEmpty(a)) {
             return empty();
         } else if (a.length == 1) {
+            // Sized from the rows at this call, like the vertical walk: a single row is taken here, as is.
             return of(a[0]);
         }
 
@@ -3249,9 +3423,11 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
 
                 @Override
                 public float nextFloat() throws NoSuchElementException {
-                    if (cnt++ >= count) {
+                    if (cnt >= count) {
                         throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                     }
+
+                    cnt++;
 
                     if (rowNum == rows) {
                         rowNum = 0;
@@ -3266,14 +3442,46 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
                     }
                 }
 
+                @Override
+                boolean supportsFailureAtomicAdvance() {
+                    return true;
+                }
+
+                @Override
+                public void advance(final long n) {
+                    if (n <= 0) {
+                        return;
+                    }
+
+                    if (n >= count - cnt) {
+                        cnt = count;
+                        return;
+                    }
+
+                    cnt += n;
+                    colNum = (int) (cnt / rows);
+                    rowNum = (int) (cnt % rows);
+                }
+
+                @Override
+                public long count() {
+                    final long ret = count - cnt;
+                    cnt = count;
+                    return ret;
+                }
+
                 // The remaining size is known: fill an exactly sized list with the same nextFloat() calls instead of
                 // growing one element by element. The inherited toArray() uses this, and its trimToSize() then copies nothing.
                 @Override
                 public FloatList toList() {
                     final long remaining = count - cnt;
 
-                    if (remaining <= 0 || remaining > Integer.MAX_VALUE - 8) {
-                        return super.toList();
+                    if (remaining <= 0) {
+                        return new FloatList();
+                    }
+
+                    if (remaining > Integer.MAX_VALUE - 8) {
+                        throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + remaining);
                     }
 
                     final float[] result = new float[(int) remaining];
@@ -3299,9 +3507,11 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
 
                 @Override
                 public float nextFloat() throws NoSuchElementException {
-                    if (cnt++ >= count) {
+                    if (cnt >= count) {
                         throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                     }
+
+                    cnt++;
 
                     if (colNum >= cols) {
                         colNum = 0;
@@ -3316,21 +3526,86 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
                     }
                 }
 
-                // The remaining size is known: fill an exactly sized list with the same nextFloat() calls instead of
+                @Override
+                boolean supportsFailureAtomicAdvance() {
+                    return true;
+                }
+
+                @Override
+                public void advance(final long n) {
+                    if (n <= 0) {
+                        return;
+                    }
+
+                    if (n >= count - cnt) {
+                        cnt = count;
+                        return;
+                    }
+
+                    cnt += n;
+                    rowNum = (int) (cnt / cols);
+                    colNum = (int) (cnt % cols);
+                }
+
+                @Override
+                public long count() {
+                    final long ret = count - cnt;
+                    cnt = count;
+                    return ret;
+                }
+
+                // The remaining size is known: fill row-by-row with System.arraycopy and Arrays.fill instead of
                 // growing one element by element. The inherited toArray() uses this, and its trimToSize() then copies nothing.
                 @Override
                 public FloatList toList() {
                     final long remaining = count - cnt;
 
-                    if (remaining <= 0 || remaining > Integer.MAX_VALUE - 8) {
-                        return super.toList();
+                    if (remaining <= 0) {
+                        return new FloatList();
+                    }
+
+                    if (remaining > Integer.MAX_VALUE - 8) {
+                        throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + remaining);
                     }
 
                     final float[] result = new float[(int) remaining];
+                    final boolean fillPadding = Float.floatToRawIntBits(valueForAlignment) != 0;
 
-                    for (int i = 0; i < result.length; i++) {
-                        result[i] = nextFloat();
+                    if (colNum >= cols) {
+                        colNum = 0;
+                        rowNum++;
                     }
+
+                    int pos = 0;
+                    int r = rowNum;
+                    int startCol = colNum;
+
+                    while (r < rows) {
+                        final float[] row = a[r++];
+                        final int rowLen = N.len(row);
+                        final int copyLen = rowLen > startCol ? Math.min(rowLen, cols) - startCol : 0;
+
+                        if (copyLen > 0) {
+                            System.arraycopy(row, startCol, result, pos, copyLen);
+                            pos += copyLen;
+                        }
+
+                        final int padLen = cols - startCol - copyLen;
+
+                        if (padLen > 0) {
+                            if (fillPadding) {
+                                Arrays.fill(result, pos, pos + padLen, valueForAlignment);
+                            }
+
+                            pos += padLen;
+                        }
+
+                        startCol = 0;
+                    }
+
+                    cnt = count;
+                    rowNum = rows;
+                    colNum = 0;
 
                     return FloatList.of(result);
                 }
@@ -3356,7 +3631,8 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * double sum = FloatStream.flatten(cube).sum();   // returns 36.0
      * }</pre>
      *
-     * @param a the three-dimensional array to flatten
+     * @param a the three-dimensional array to flatten; a {@code null} array, {@code null} two-dimensional arrays and
+     *        {@code null} rows are treated as empty
      * @return a FloatStream containing all elements from the array
      */
     public static FloatStream flatten(final float[][][] a) {
@@ -3389,7 +3665,7 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
         if (n == 0) {
             return empty();
         } else if (n < 10) {
-            return of(Array.repeat(element, (int) n));
+            return new ArrayFloatStream(Array.repeat(element, (int) n), !Float.isNaN(element), null);
         }
 
         return new IteratorFloatStream(new FloatIteratorEx() {
@@ -3432,23 +3708,38 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
             }
 
             /**
-             * @throws IllegalStateException if the number of remaining elements exceeds {@link Integer#MAX_VALUE}.
+             * @throws IllegalStateException if the number of remaining elements exceeds the maximum supported array length ({@code Integer.MAX_VALUE - 8}).
              */
             @Override
             public float[] toArray() throws IllegalStateException {
-                if (cnt > Integer.MAX_VALUE) {
-                    throw new IllegalStateException("Cannot create array larger than Integer.MAX_VALUE: " + cnt);
+                if (cnt == 0) {
+                    return N.EMPTY_FLOAT_ARRAY;
+                }
+
+                if (cnt > Integer.MAX_VALUE - 8) {
+                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + cnt);
                 }
 
                 final float[] result = new float[(int) cnt];
 
-                Arrays.fill(result, element);
+                if (Float.floatToRawIntBits(element) != 0) {
+                    Arrays.fill(result, element);
+                }
 
                 cnt = 0;
 
                 return result;
             }
-        });
+
+            @Override
+            public FloatList toList() throws IllegalStateException {
+                if (cnt <= 0) {
+                    return new FloatList();
+                }
+
+                return FloatList.of(toArray());
+            }
+        }, !Float.isNaN(element), null);
     }
 
     /**
@@ -3617,6 +3908,9 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
     /**
      * Creates a stream that iterates from an initial value, applying a function to generate subsequent values,
      * and continues as long as a predicate is satisfied.
+     * The next value is computed when it is requested ({@code hasNext()}), not when the previous one is returned.
+     * After the predicate first returns {@code false}, the stream remains exhausted and neither {@code f} nor
+     * the predicate is invoked again.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3628,7 +3922,7 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * }</pre>
      *
      * @param init the initial value
-     * @param hasNext a predicate that determines if the returned stream has a next element; tested against {@code init} for the first element and {@code f.apply(previous)} for subsequent elements.
+     * @param hasNext a predicate that determines if the returned stream has a next element; tested against {@code init} for the first element and {@code f.applyAsFloat(previous)} for subsequent elements.
      * @param f a function to apply to the previous element to generate the next element
      * @return a FloatStream of elements generated by the iteration
      * @throws IllegalArgumentException if {@code hasNext} or {@code f} is {@code null}.
@@ -3745,8 +4039,9 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
     }
 
     /**
-     * Generates a FloatStream using the provided FloatSupplier.
-     * The supplier is used to generate each element of the stream.
+     * Generates an infinite sequential unordered FloatStream using the provided FloatSupplier.
+     * The supplier is invoked independently for each element; use {@link #limit(long)} or a
+     * short-circuiting terminal operation to bound the stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3801,17 +4096,125 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *     .sum();   // returns 15.0
      * }</pre>
      *
-     * @param a the arrays of floats to concatenate
+     * @param a the arrays of floats to concatenate; {@code null} arrays are treated as empty
      * @return a FloatStream containing all the floats from the input arrays
      * @see Stream#concat(Object[][])
      */
     @SafeVarargs
     public static FloatStream concat(final float[]... a) {
+        // No of(a[0]) shortcut for a single row (review 2026-11-26): rows are read when they are traversed, as in
+        // r148, so a row replaced in the outer array before traversal is the one returned.
         if (N.isEmpty(a)) {
             return empty();
         }
 
-        return concat(Arrays.asList(a));
+        return of(new FloatIteratorEx() {
+            private int rowIndex = 0;
+            private float[] cur = null;
+            private int cursor = 0;
+
+            @Override
+            public boolean hasNext() {
+                while (cur == null || cursor >= cur.length) {
+                    if (rowIndex >= a.length) {
+                        cur = null;
+                        cursor = 0;
+                        return false;
+                    }
+
+                    cur = a[rowIndex++];
+                    cursor = 0;
+                }
+
+                return true;
+            }
+
+            @Override
+            public float nextFloat() throws NoSuchElementException {
+                if ((cur == null || cursor >= cur.length) && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                return cur[cursor++];
+            }
+
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
+            }
+
+            @Override
+            public void advance(final long n) {
+                long remaining = n;
+
+                while (remaining > 0 && hasNext()) {
+                    final int step = (int) Math.min(remaining, cur.length - cursor);
+                    cursor += step;
+                    remaining -= step;
+                }
+            }
+
+            @Override
+            public long count() {
+                long result = cur == null ? 0 : cur.length - cursor;
+                cur = null;
+                cursor = 0;
+
+                while (rowIndex < a.length) {
+                    result += N.len(a[rowIndex++]);
+                }
+
+                return result;
+            }
+
+            @Override
+            public float[] toArray() {
+                long total = cur == null ? 0 : cur.length - cursor;
+
+                for (int i = rowIndex; i < a.length; i++) {
+                    total += N.len(a[i]);
+                }
+
+                if (total == 0) {
+                    cur = null;
+                    cursor = 0;
+                    rowIndex = a.length;
+                    return N.EMPTY_FLOAT_ARRAY;
+                }
+
+                if (total > Integer.MAX_VALUE - 8) {
+                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + total);
+                }
+
+                final float[] result = new float[(int) total];
+                int pos = 0;
+
+                if (cur != null && cursor < cur.length) {
+                    final int len = cur.length - cursor;
+                    System.arraycopy(cur, cursor, result, 0, len);
+                    pos = len;
+                }
+
+                while (rowIndex < a.length) {
+                    final float[] row = a[rowIndex++];
+                    final int len = N.len(row);
+
+                    if (len > 0) {
+                        System.arraycopy(row, 0, result, pos, len);
+                        pos += len;
+                    }
+                }
+
+                cur = null;
+                cursor = 0;
+                return result;
+            }
+
+            @Override
+            public FloatList toList() {
+                return FloatList.of(toArray());
+            }
+        });
     }
 
     /**
@@ -3831,7 +4234,7 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *     FloatIterator.of(4.0f, 5.0f)).sum();   // returns 15.0
      * }</pre>
      *
-     * @param a the FloatIterators to concatenate
+     * @param a the FloatIterators to concatenate; {@code null} iterators are treated as empty
      * @return a FloatStream containing all the floats from the input FloatIterators in order
      * @see Stream#concat(Iterator[])
      */
@@ -3849,9 +4252,12 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *
      * <p>The resulting stream will automatically close all input streams when it is closed.
      * As each input stream is exhausted during iteration, it is immediately closed before moving to the next stream
-     * (the last one is closed when the resulting stream is closed). A failure thrown while closing an exhausted input
-     * therefore ends the traversal: it is thrown by the resulting stream's iteration, and the elements of the remaining
-     * inputs are not delivered.
+     * (the last one included). A failure thrown while closing an exhausted input
+     * is thrown by the resulting stream's iteration, so a terminal operation ends there; a manual traversal that
+     * catches it and continues goes on with the next input.
+     *
+     * <p>The inputs are opened lazily, one after another. An input that is already closed is therefore not rejected by
+     * this method: the {@code IllegalStateException} is thrown when the traversal reaches that input.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3867,7 +4273,7 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * FloatStream.concat(positive, negatives).toArray();   // returns [2.0, -4.0]
      * }</pre>
      *
-     * @param a the FloatStreams to concatenate
+     * @param a the FloatStreams to concatenate; {@code null} streams are treated as empty
      * @return a FloatStream containing all the floats from the input FloatStreams in order
      * @see Stream#concat(Stream[])
      */
@@ -3882,6 +4288,11 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
 
     /**
      * Concatenates a list of float arrays into a single FloatStream.
+     *
+     * <p>The list is not copied: it is read, while the stream is traversed, through an iterator obtained when this
+     * method is called. It must therefore not be structurally modified between this call and the end of the traversal
+     * (a change in between may fail the traversal with {@code ConcurrentModificationException}, or be seen by it: an
+     * {@code ArrayList} cleared before the traversal gives an empty stream).
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3898,7 +4309,9 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * double average = FloatStream.concat(measurements).average().orElse(0.0);
      * }</pre>
      *
-     * @param c the list of float arrays to concatenate
+     * @param c the list of float arrays to concatenate; a {@code null} list and {@code null} arrays are treated as empty.
+     *        Unlike {@link #concat(Collection)} and {@link #concatIterators(Collection)}, the list is not snapshotted
+     *        (see above)
      * @return a FloatStream containing all the floats from the input arrays in order
      * @see Stream#concat(Object[][])
      */
@@ -3915,12 +4328,18 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
 
             @Override
             public boolean hasNext() {
-                while ((N.isEmpty(cur) || cursor >= cur.length) && iter.hasNext()) {
-                    cur = iter.next();
+                while (N.isEmpty(cur) || cursor >= cur.length) {
+                    cur = null;
                     cursor = 0;
+
+                    if (!iter.hasNext()) {
+                        return false;
+                    }
+
+                    cur = iter.next();
                 }
 
-                return cur != null && cursor < cur.length;
+                return true;
             }
 
             @Override
@@ -3932,55 +4351,71 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
                 return cur[cursor++];
             }
 
-            /*
-             * count() and toList() (which the inherited toArray() uses) read the remaining array segments directly
-             * instead of pulling every element through hasNext()/nextFloat(). The list iterator is consumed in the
-             * same order and no caller-supplied code runs per element, so the results are identical. Short segments,
-             * and any segment that would push the list past the maximum array size, are still added element by element
-             * (bulk copying does not pay off for a few elements; the size limit keeps the same OutOfMemoryError).
-             */
+            // Do not override supportsFailureAtomicAdvance(): c.iterator() is caller-supplied and may throw
+            // on a later chunk after earlier chunks have already been consumed.
+            @Override
+            public void advance(final long n) {
+                long remaining = n;
+
+                while (remaining > 0 && hasNext()) {
+                    final int step = (int) Math.min(remaining, cur.length - cursor);
+                    cursor += step;
+                    remaining -= step;
+                }
+            }
+
             @Override
             public long count() {
                 long result = cur == null ? 0 : cur.length - cursor;
+                cur = null;
+                cursor = 0;
 
                 while (iter.hasNext()) {
-                    cur = iter.next();
-                    result += N.len(cur);
+                    result += N.len(iter.next());
                 }
-
-                cursor = N.len(cur);
 
                 return result;
             }
 
             @Override
             public FloatList toList() {
-                final FloatList result = new FloatList();
+                FloatList result = null;
 
                 while (true) {
                     final int len = N.len(cur);
 
                     if (cursor < len) {
-                        if (len - cursor < 16 || len - cursor > Integer.MAX_VALUE - 8 - result.size()) {
-                            for (int i = cursor; i < len; i++) {
-                                result.add(cur[i]);
-                            }
+                        if (result == null && cursor > 0 && len - cursor >= 16 && len - cursor <= Integer.MAX_VALUE - 8) {
+                            result = FloatList.of(N.copyOfRange(cur, cursor, len));
                         } else {
-                            result.addAll(cursor == 0 ? cur : N.copyOfRange(cur, cursor, len));
+                            if (result == null) {
+                                result = new FloatList();
+                            }
+
+                            if (len - cursor < 16 || len - cursor > Integer.MAX_VALUE - 8 - result.size()) {
+                                for (int i = cursor; i < len; i++) {
+                                    result.add(cur[i]);
+                                }
+                            } else {
+                                result.addAll(cur);
+                            }
                         }
 
                         cursor = len;
                     }
 
                     if (!iter.hasNext()) {
+                        cur = null;
+                        cursor = 0;
                         break;
                     }
 
-                    cur = iter.next();
+                    cur = null;
                     cursor = 0;
+                    cur = iter.next();
                 }
 
-                return result;
+                return result == null ? new FloatList() : result;
             }
         });
     }
@@ -3991,9 +4426,12 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * Closing the returned stream closes every snapshotted input stream.
      *
      * <p>As each input stream is exhausted during iteration, it is immediately closed before moving to the next stream
-     * (the last one is closed when the resulting stream is closed). A failure thrown while closing an exhausted input
-     * therefore ends the traversal: it is thrown by the resulting stream's iteration, and the elements of the remaining
-     * inputs are not delivered.
+     * (the last one included). A failure thrown while closing an exhausted input
+     * is thrown by the resulting stream's iteration, so a terminal operation ends there; a manual traversal that
+     * catches it and continues goes on with the next input.
+     *
+     * <p>The inputs are opened lazily, one after another. An input that is already closed is therefore not rejected by
+     * this method: the {@code IllegalStateException} is thrown when the traversal reaches that input.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4021,44 +4459,148 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
 
         final List<? extends FloatStream> sources = new ArrayList<>(streams);
 
-        return new IteratorFloatStream(new FloatIteratorEx() { //NOSONAR
+        // deep review 2026-11-30 G34: a named local class instead of an anonymous one, so that count()/toList() below can
+        // recognize the iterator of a nested concat (a.append(b).append(c) is concat(concat(a, b), c)).
+        final class ConcatIterator extends FloatIteratorEx {
             private final ListIterator<? extends FloatStream> iterators = sources.listIterator();
             private FloatStream cur;
             private FloatIterator iter;
+            private boolean hasNextVal = false;
+            // Set by closeResource(), first among the close handlers: once the combined stream is closed - also from a callback
+            // of one of its inputs - this iterator reports no further elements instead of opening the next, already closed,
+            // input (previously IllegalStateException "already terminated"; review 2026-11-26 #15). A plain field, as in the
+            // other closed flags: a close() from another thread is seen on a best-effort basis.
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() {
-                while ((iter == null || !iter.hasNext()) && iterators.hasNext()) {
+                if (closed) {
+                    return false;
+                }
+
+                // Cache availability so nested concat/append chains probe each child once (O(d), not O(2^d)).
+                while (!hasNextVal && (iter == null || !iter.hasNext())) {
+                    if (closed) {
+                        return false; // closed by a callback of the input just polled
+                    }
+
                     if (cur != null) {
-                        // The slot is taken before close(): a close handler that re-enters this iterator moves it on.
+                        // deep review 2026-11-30 (round 12, D4a): the last input is closed when it is exhausted too, as the
+                        // earlier ones are (and as Seq.concat does), not only when this stream is closed; the loop then
+                        // finds no further input and returns false.
+
+                        // Clear cur/iter and snapshot slot before close(): a close handler that re-enters this
+                        // iterator may advance iterators onto a later stream, which the loop must re-check.
                         final int index = iterators.previousIndex();
-                        cur.close();
+                        final FloatStream toClose = cur;
+                        cur = null;
+                        iter = null;
                         // Drop the closed input from the private snapshot (the close handler skips a closed stream anyway):
                         // otherwise it keeps whatever the exhausted input still references, such as the array of a
                         // sorted() input, reachable until this stream itself is unreachable.
                         sources.set(index, null);
+                        toClose.close();
+                        continue;
+                    }
+
+                    if (!iterators.hasNext()) {
+                        return false;
                     }
 
                     cur = iterators.next();
                     iter = cur == null ? null : cur.iteratorEx();
                 }
 
-                return iter != null && iter.hasNext();
+                if (closed) {
+                    return false; // closed by the callback that produced this element
+                }
+
+                hasNextVal = true;
+                return true;
             }
 
             @Override
             public float nextFloat() throws NoSuchElementException {
-                if ((iter == null || !iter.hasNext()) && !hasNext()) {
+                if (closed || (!hasNextVal && !hasNext())) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
+                hasNextVal = false;
                 return iter.nextFloat();
             }
-        }).onClose(newCloseHandler(sources));
+
+            // deep review 2026-11-30 G34: count() and toList() (which the inherited toArray() uses) take the rest of an
+            // array-backed input in one step - an O(1) count or one array copy - instead of one hasNext()/nextFloat() pair
+            // per element (measured about 10x faster for of(a).append(b).toArray() with two arrays of 1M elements). Only
+            // two kinds of input are taken that way, because for them the result is exactly the element-wise one: an
+            // array-backed stream, whose iterator runs no callback (so nothing can close this stream in the middle of the
+            // step), and a nested concat without further stages, whose own count()/toList() follow this same rule and
+            // which is closed, and so stopped, together with this stream. Every other input is still read element by
+            // element, with the same hasNext()/nextFloat() calls as the inherited implementations.
+            private boolean isBulkInput() {
+                return cur instanceof ArrayFloatStream || iter instanceof ConcatIterator;
+            }
+
+            @Override
+            public long count() {
+                long result = 0;
+
+                while (hasNext()) {
+                    if (isBulkInput()) {
+                        hasNextVal = false;
+                        result += iter.count();
+                    } else {
+                        nextFloat();
+                        result++;
+                    }
+                }
+
+                return result;
+            }
+
+            @Override
+            public FloatList toList() {
+                FloatList result = null;
+
+                while (hasNext()) {
+                    if (isBulkInput()) {
+                        hasNextVal = false;
+                        final float[] part = iter.toArray();
+
+                        if (result == null) {
+                            result = FloatList.of(part);
+                        } else {
+                            result.addAll(part);
+                        }
+                    } else {
+                        if (result == null) {
+                            result = new FloatList();
+                        }
+
+                        result.add(nextFloat());
+                    }
+                }
+
+                return result == null ? new FloatList() : result;
+            }
+
+            @Override
+            public void closeResource() {
+                closed = true;
+            }
+        }
+
+        final ConcatIterator concatIter = new ConcatIterator();
+
+        return new IteratorFloatStream(concatIter).onClose(concatIter::closeResource).onClose(newCloseHandler(sources));
     }
 
     /**
      * Concatenates a collection of FloatIterator into a single FloatStream.
+     *
+     * <p>The collection's membership and encounter order are snapshotted when this method is called, so later
+     * changes to the collection are not seen by the returned stream. Snapshotting does not traverse the supplied
+     * iterators or modify the supplied collection.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4076,7 +4618,7 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * double sum = FloatStream.concatIterators(iterators).sum();   // returns 15.0
      * }</pre>
      *
-     * @param floatIterators the collection of FloatIterator to concatenate
+     * @param floatIterators the collection of FloatIterator to concatenate; {@code null} iterators are treated as empty
      * @return a FloatStream containing all the floats from the input collection of FloatIterator
      * @see Stream#concatIterators(Collection)
      */
@@ -4086,25 +4628,46 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
             return empty();
         }
 
+        // Snapshot the collection now: it used to be iterated lazily, so a later change by the caller either
+        // leaked into the stream or raised ConcurrentModificationException during traversal.
+        final List<FloatIterator> sources = new ArrayList<>(floatIterators);
+
+        if (sources.isEmpty()) {
+            return empty();
+        }
+
         return new IteratorFloatStream(new FloatIteratorEx() {
-            private final Iterator<? extends FloatIterator> iter = floatIterators.iterator();
+            private final ListIterator<FloatIterator> iter = sources.listIterator();
             private FloatIterator cur;
+            private boolean hasNext;
 
             @Override
             public boolean hasNext() {
-                while ((cur == null || !cur.hasNext()) && iter.hasNext()) {
-                    cur = iter.next();
+                if (hasNext) {
+                    return true;
                 }
 
-                return cur != null && cur.hasNext();
+                while (cur == null || !cur.hasNext()) {
+                    if (!iter.hasNext()) {
+                        cur = null;
+                        return false;
+                    }
+
+                    cur = iter.next();
+                    iter.set(null);
+                }
+
+                hasNext = true;
+                return true;
             }
 
             @Override
             public float nextFloat() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
+                if (!hasNext && !hasNext()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
+                hasNext = false;
                 return cur.nextFloat();
             }
         });
@@ -4123,8 +4686,8 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *         .toFloatList();   // returns [5.0f, 7.0f, 9.0f]
      * }</pre>
      *
-     * @param a the first float array
-     * @param b the second float array
+     * @param a the first float array ({@code null} is treated as empty)
+     * @param b the second float array ({@code null} is treated as empty)
      * @param zipFunction the function to combine elements from both arrays.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
@@ -4195,9 +4758,9 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *         .toFloatList();   // returns [12.0f, 15.0f, 18.0f]
      * }</pre>
      *
-     * @param a the first float array
-     * @param b the second float array
-     * @param c the third float array
+     * @param a the first float array ({@code null} is treated as empty)
+     * @param b the second float array ({@code null} is treated as empty)
+     * @param c the third float array ({@code null} is treated as empty)
      * @param zipFunction the function to combine elements from all three arrays.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
@@ -4267,8 +4830,8 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *         .toFloatList();   // returns [5.0f, 7.0f, 9.0f]
      * }</pre>
      *
-     * @param a the first float iterator
-     * @param b the second float iterator
+     * @param a the first float iterator ({@code null} is treated as empty)
+     * @param b the second float iterator ({@code null} is treated as empty)
      * @param zipFunction the function to combine elements from both iterators.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
@@ -4280,14 +4843,26 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
         return new IteratorFloatStream(new FloatIteratorEx() {
             private final FloatIterator iterA = a == null ? FloatIterator.empty() : a;
             private final FloatIterator iterB = b == null ? FloatIterator.empty() : b;
+            // Cache the hasNext() result and guard nextFloat() with it: without the guard, nextFloat() on an exhausted
+            // zip consumed an element of the longer iterator before the shorter one threw NoSuchElementException.
+            private boolean hasNext = false;
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() && iterB.hasNext();
+                if (!hasNext) {
+                    hasNext = iterA.hasNext() && iterB.hasNext();
+                }
+
+                return hasNext;
             }
 
             @Override
             public float nextFloat() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 return zipFunction.applyAsFloat(iterA.nextFloat(), iterB.nextFloat());
             }
         });
@@ -4307,9 +4882,9 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *         .toFloatList();   // returns [12.0f, 15.0f, 18.0f]
      * }</pre>
      *
-     * @param a the first float iterator
-     * @param b the second float iterator
-     * @param c the third float iterator
+     * @param a the first float iterator ({@code null} is treated as empty)
+     * @param b the second float iterator ({@code null} is treated as empty)
+     * @param c the third float iterator ({@code null} is treated as empty)
      * @param zipFunction the function to combine elements from all three iterators.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
@@ -4323,14 +4898,26 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
             private final FloatIterator iterA = a == null ? FloatIterator.empty() : a;
             private final FloatIterator iterB = b == null ? FloatIterator.empty() : b;
             private final FloatIterator iterC = c == null ? FloatIterator.empty() : c;
+            // Cache the hasNext() result and guard nextFloat() with it: without the guard, nextFloat() on an exhausted
+            // zip consumed an element of the longer iterator before the shorter one threw NoSuchElementException.
+            private boolean hasNext = false;
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() && iterB.hasNext() && iterC.hasNext();
+                if (!hasNext) {
+                    hasNext = iterA.hasNext() && iterB.hasNext() && iterC.hasNext();
+                }
+
+                return hasNext;
             }
 
             @Override
             public float nextFloat() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 return zipFunction.applyAsFloat(iterA.nextFloat(), iterB.nextFloat(), iterC.nextFloat());
             }
         });
@@ -4349,8 +4936,8 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *         .toFloatList();   // returns [5.0f, 7.0f, 9.0f]
      * }</pre>
      *
-     * @param a the first float stream
-     * @param b the second float stream
+     * @param a the first float stream ({@code null} is treated as an empty stream); closed when the returned stream is closed
+     * @param b the second float stream ({@code null} is treated as an empty stream); closed when the returned stream is closed
      * @param zipFunction the function to combine elements from both streams.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
@@ -4378,13 +4965,14 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *         .toFloatList();   // returns [12.0f, 15.0f, 18.0f]
      * }</pre>
      *
-     * @param a the first float stream
-     * @param b the second float stream
-     * @param c the third float stream
+     * @param a the first float stream ({@code null} is treated as an empty stream); closed when the returned stream is closed
+     * @param b the second float stream ({@code null} is treated as an empty stream); closed when the returned stream is closed
+     * @param c the third float stream ({@code null} is treated as an empty stream); closed when the returned stream is closed
      * @param zipFunction the function to combine elements from all three streams.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
+     *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      * @see Stream#zip(Stream, Stream, Stream, TriFunction)
      */
     public static FloatStream zip(final FloatStream a, final FloatStream b, final FloatStream c, final FloatTernaryOperator zipFunction)
@@ -4399,6 +4987,10 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * Zips multiple float streams into a single stream until any of them run out of values.
      * This is a static factory method that combines elements from all streams into a single stream using the provided
      * zip function. The stream ends when any of the input streams runs out of values.
+     *
+     * <p><b>Note:</b> this overload allocates a {@code float[]} for every combined element and boxes each result:
+     * {@code zipFunction} returns a {@link Float}, which is then unboxed back to {@code float}. Prefer the two-stream /
+     * three-stream overloads, which take a {@link FloatBinaryOperator} / {@link FloatTernaryOperator}, on hot paths.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4415,7 +5007,8 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws NullPointerException if {@code zipFunction} returns {@code null} (thrown lazily, when that element is reached).
      * @throws IllegalStateException if any stream in {@code streams} is already closed
-     * @see Stream#zip(Collection, Function)
+     *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
+     * @see Stream#zip(Collection, FloatNFunction)
      */
     public static FloatStream zip(final Collection<? extends FloatStream> streams, final FloatNFunction<Float> zipFunction)
             throws IllegalArgumentException, NullPointerException, IllegalStateException {
@@ -4439,8 +5032,10 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *         .toFloatList();   // returns [5.0f, 7.0f, 6.0f]
      * }</pre>
      *
-     * @param a the first float array
-     * @param b the second float array
+     * <p>A pair on which {@code zipFunction} throws is consumed: a retried {@code next()} returns the following pair.
+     *
+     * @param a the first float array ({@code null} is treated as empty)
+     * @param b the second float array ({@code null} is treated as empty)
      * @param valueForNoneA the default value to use if the first array is shorter
      * @param valueForNoneB the default value to use if the second array is shorter
      * @param zipFunction the function to combine elements from both arrays.
@@ -4459,7 +5054,6 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
         return new IteratorFloatStream(new FloatIteratorEx() {
             private final int aLen = N.len(a), bLen = N.len(b), len = N.max(aLen, bLen);
             private int cursor = 0;
-            private float ret = 0;
 
             @Override
             public boolean hasNext() {
@@ -4472,9 +5066,11 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                ret = zipFunction.applyAsFloat(cursor < aLen ? a[cursor] : valueForNoneA, cursor < bLen ? b[cursor] : valueForNoneB);
-                cursor++;
-                return ret;
+                // deep review 2026-12-04 coordinator (from G21): the cursor moves first, so a pair on which zipFunction
+                // throws is dropped, as in every other zip of Stream and Seq (it used to be retried by the next call).
+                final int idx = cursor++;
+
+                return zipFunction.applyAsFloat(idx < aLen ? a[idx] : valueForNoneA, idx < bLen ? b[idx] : valueForNoneB);
             }
 
             // The remaining size is known: fill an exactly sized list with the same hasNext()/nextFloat() calls instead of
@@ -4518,9 +5114,11 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *         .toFloatList();   // returns [10.0f, 13.0f, 5.0f]
      * }</pre>
      *
-     * @param a the first float array
-     * @param b the second float array
-     * @param c the third float array
+     * <p>A triple on which {@code zipFunction} throws is consumed: a retried {@code next()} returns the following triple.
+     *
+     * @param a the first float array ({@code null} is treated as empty)
+     * @param b the second float array ({@code null} is treated as empty)
+     * @param c the third float array ({@code null} is treated as empty)
      * @param valueForNoneA the default value to use if the first array is shorter
      * @param valueForNoneB the default value to use if the second array is shorter
      * @param valueForNoneC the default value to use if the third array is shorter
@@ -4540,7 +5138,6 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
         return new IteratorFloatStream(new FloatIteratorEx() {
             private final int aLen = N.len(a), bLen = N.len(b), cLen = N.len(c), len = N.max(aLen, bLen, cLen);
             private int cursor = 0;
-            private float ret = 0;
 
             @Override
             public boolean hasNext() {
@@ -4553,10 +5150,11 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                ret = zipFunction.applyAsFloat(cursor < aLen ? a[cursor] : valueForNoneA, cursor < bLen ? b[cursor] : valueForNoneB,
-                        cursor < cLen ? c[cursor] : valueForNoneC);
-                cursor++;
-                return ret;
+                // deep review 2026-12-04 coordinator (from G21): the cursor moves first, so a triple on which zipFunction
+                // throws is dropped, as in every other zip of Stream and Seq (it used to be retried by the next call).
+                final int idx = cursor++;
+
+                return zipFunction.applyAsFloat(idx < aLen ? a[idx] : valueForNoneA, idx < bLen ? b[idx] : valueForNoneB, idx < cLen ? c[idx] : valueForNoneC);
             }
 
             // The remaining size is known: fill an exactly sized list with the same hasNext()/nextFloat() calls instead of
@@ -4599,8 +5197,12 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *         .toFloatList();   // returns [5.0f, 7.0f, 6.0f]
      * }</pre>
      *
-     * @param a the first float iterator
-     * @param b the second float iterator
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current pair are kept: the next call completes that pair from the failed input on,
+     * so no element is lost and the later pairs are not shifted.</p>
+     *
+     * @param a the first float iterator ({@code null} is treated as empty)
+     * @param b the second float iterator ({@code null} is treated as empty)
      * @param valueForNoneA the default value to use if the first iterator is shorter
      * @param valueForNoneB the default value to use if the second iterator is shorter
      * @param zipFunction the function to combine elements from both iterators.
@@ -4613,7 +5215,7 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
         return new IteratorFloatStream(new FloatIteratorEx() {
-            private final FloatIterator iterA = a == null ? FloatIterator.empty() : a;
+            private FloatIterator iterA = a == null ? FloatIterator.empty() : a; // not final: see pushBackA
             private final FloatIterator iterB = b == null ? FloatIterator.empty() : b;
 
             @Override
@@ -4623,11 +5225,52 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
 
             @Override
             public float nextFloat() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order (iterA, then
+                // iterB). If iterB fails after iterA was read, that element is pushed back in front of iterA
+                // (pushBackA) and the exception is passed on: the next call reads it again, asks iterB again and so
+                // completes the interrupted pair, so no element is lost and the later pairs are not shifted (the result
+                // after a retry is that of Seq.zip). The normal path is the r169 code: a try/catch costs nothing until
+                // something throws, whereas a per-tuple test of an "interrupted" field measured up to +20% per tuple in
+                // the N-ary zip. An element whose next() failed counts as not read, and the number of hasNext() calls
+                // is unchanged.
                 if (iterA.hasNext()) {
-                    return zipFunction.applyAsFloat(iterA.nextFloat(), iterB.hasNext() ? iterB.nextFloat() : valueForNoneB);
-                } else {
+                    final float nextA = iterA.nextFloat();
+                    final float nextB;
+
+                    try {
+                        nextB = iterB.hasNext() ? iterB.nextFloat() : valueForNoneB;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        throw e;
+                    }
+
+                    return zipFunction.applyAsFloat(nextA, nextB);
+                } else if (iterB.hasNext()) {
                     return zipFunction.applyAsFloat(valueForNoneA, iterB.nextFloat());
+                } else {
+                    // All inputs exhausted: this branch used to delegate to the last iterator's nextFloat(), so the
+                    // outcome depended on that iterator instead of always being NoSuchElementException.
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+            }
+
+            // Puts the element read from iterA for a pair that a failure of iterB interrupted back in front of iterA:
+            // the next call reads it again.
+            private void pushBackA(final float element) {
+                final FloatIterator input = iterA;
+
+                iterA = new FloatIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public float nextFloat() {
+                        iterA = input;
+                        return element;
+                    }
+                };
             }
         });
     }
@@ -4647,9 +5290,13 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *         .toFloatList();   // returns [10.0f, 13.0f, 5.0f]
      * }</pre>
      *
-     * @param a the first float iterator
-     * @param b the second float iterator
-     * @param c the third float iterator
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current triple are kept: the next call completes that triple from the failed input
+     * on, so no element is lost and the later triples are not shifted.</p>
+     *
+     * @param a the first float iterator ({@code null} is treated as empty)
+     * @param b the second float iterator ({@code null} is treated as empty)
+     * @param c the third float iterator ({@code null} is treated as empty)
      * @param valueForNoneA the default value to use if the first iterator is shorter
      * @param valueForNoneB the default value to use if the second iterator is shorter
      * @param valueForNoneC the default value to use if the third iterator is shorter
@@ -4663,8 +5310,8 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
         return new IteratorFloatStream(new FloatIteratorEx() {
-            private final FloatIterator iterA = a == null ? FloatIterator.empty() : a;
-            private final FloatIterator iterB = b == null ? FloatIterator.empty() : b;
+            private FloatIterator iterA = a == null ? FloatIterator.empty() : a; // not final: see pushBackA
+            private FloatIterator iterB = b == null ? FloatIterator.empty() : b; // not final: see pushBackB
             private final FloatIterator iterC = c == null ? FloatIterator.empty() : c;
 
             @Override
@@ -4674,14 +5321,93 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
 
             @Override
             public float nextFloat() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order (iterA, iterB,
+                // iterC). If a later input fails after earlier ones were read, their elements are pushed back in front
+                // of their inputs (pushBackA, pushBackB) and the exception is passed on: the next call reads them
+                // again, asks the failed input again and so completes the interrupted triple, so no element is lost and
+                // the later triples are not shifted (the result after a retry is that of Seq.zip). The normal path is
+                // the r169 code: a try/catch costs nothing until something throws, whereas a per-tuple test of an
+                // "interrupted" field measured up to +20% per tuple in the N-ary zip. An element whose next() failed
+                // counts as not read, and the number of hasNext() calls is unchanged.
                 if (iterA.hasNext()) {
-                    return zipFunction.applyAsFloat(iterA.nextFloat(), iterB.hasNext() ? iterB.nextFloat() : valueForNoneB,
-                            iterC.hasNext() ? iterC.nextFloat() : valueForNoneC);
+                    final float nextA = iterA.nextFloat();
+                    final float nextB;
+
+                    try {
+                        nextB = iterB.hasNext() ? iterB.nextFloat() : valueForNoneB;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        throw e;
+                    }
+
+                    final float nextC;
+
+                    try {
+                        nextC = iterC.hasNext() ? iterC.nextFloat() : valueForNoneC;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        pushBackB(nextB);
+                        throw e;
+                    }
+
+                    return zipFunction.applyAsFloat(nextA, nextB, nextC);
                 } else if (iterB.hasNext()) {
-                    return zipFunction.applyAsFloat(valueForNoneA, iterB.nextFloat(), iterC.hasNext() ? iterC.nextFloat() : valueForNoneC);
-                } else {
+                    final float nextB = iterB.nextFloat();
+                    final float nextC;
+
+                    try {
+                        nextC = iterC.hasNext() ? iterC.nextFloat() : valueForNoneC;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackB(nextB);
+                        throw e;
+                    }
+
+                    return zipFunction.applyAsFloat(valueForNoneA, nextB, nextC);
+                } else if (iterC.hasNext()) {
                     return zipFunction.applyAsFloat(valueForNoneA, valueForNoneB, iterC.nextFloat());
+                } else {
+                    // All inputs exhausted: this branch used to delegate to the last iterator's nextFloat(), so the
+                    // outcome depended on that iterator instead of always being NoSuchElementException.
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+            }
+
+            // Puts the element read from iterA for a triple that a failure of iterB or iterC interrupted back in front of iterA:
+            // the next call reads it again.
+            private void pushBackA(final float element) {
+                final FloatIterator input = iterA;
+
+                iterA = new FloatIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public float nextFloat() {
+                        iterA = input;
+                        return element;
+                    }
+                };
+            }
+
+            // Puts the element read from iterB for a triple that a failure of iterC interrupted back in front of iterB:
+            // the next call reads it again.
+            private void pushBackB(final float element) {
+                final FloatIterator input = iterB;
+
+                iterB = new FloatIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public float nextFloat() {
+                        iterB = input;
+                        return element;
+                    }
+                };
             }
         });
     }
@@ -4700,8 +5426,12 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *         .toFloatList();   // returns [5.0f, 7.0f, 6.0f]
      * }</pre>
      *
-     * @param a the first float stream
-     * @param b the second float stream
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current pair are kept: the next call completes that pair from the failed input on,
+     * so no element is lost and the later pairs are not shifted.</p>
+     *
+     * @param a the first float stream ({@code null} is treated as an empty stream); closed when the returned stream is closed
+     * @param b the second float stream ({@code null} is treated as an empty stream); closed when the returned stream is closed
      * @param valueForNoneA the default value to use if the first stream is shorter
      * @param valueForNoneB the default value to use if the second stream is shorter
      * @param zipFunction the function to combine elements from both streams.
@@ -4733,9 +5463,13 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *         .toFloatList();   // returns [10.0f, 13.0f, 5.0f]
      * }</pre>
      *
-     * @param a the first float stream
-     * @param b the second float stream
-     * @param c the third float stream
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current triple are kept: the next call completes that triple from the failed input
+     * on, so no element is lost and the later triples are not shifted.</p>
+     *
+     * @param a the first float stream ({@code null} is treated as an empty stream); closed when the returned stream is closed
+     * @param b the second float stream ({@code null} is treated as an empty stream); closed when the returned stream is closed
+     * @param c the third float stream ({@code null} is treated as an empty stream); closed when the returned stream is closed
      * @param valueForNoneA the default value to use if the first stream is shorter
      * @param valueForNoneB the default value to use if the second stream is shorter
      * @param valueForNoneC the default value to use if the third stream is shorter
@@ -4743,6 +5477,7 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
+     *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      * @see Stream#zip(Stream, Stream, Stream, Object, Object, Object, TriFunction)
      */
     public static FloatStream zip(final FloatStream a, final FloatStream b, final FloatStream c, final float valueForNoneA, final float valueForNoneB,
@@ -4759,6 +5494,10 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * zip function. The stream ends when all input streams run out of values. If one stream runs out of values before the others,
      * the specified default value is used for the shorter stream.
      *
+     * <p><b>Note:</b> this overload allocates a {@code float[]} for every combined element and boxes each result:
+     * {@code zipFunction} returns a {@link Float}, which is then unboxed back to {@code float}. Prefer the two-stream /
+     * three-stream overloads, which take a {@link FloatBinaryOperator} / {@link FloatTernaryOperator}, on hot paths.
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * FloatStream a = FloatStream.of(1.0f, 2.0f);
@@ -4769,15 +5508,21 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *         .toFloatList();   // returns [10.0f, 13.0f, 5.0f]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current tuple are kept: the next call completes that tuple from the failed input
+     * on, so no element is lost and the later tuples are not shifted.</p>
+     *
      * @param streams the collection of float streams to zip; its contents are snapshotted, and {@code null} streams are treated as empty
-     * @param valuesForNone the default values to use if the corresponding stream is shorter
+     * @param valuesForNone the default values to use if the corresponding stream is shorter; the array is copied when
+     *        this method is called
      * @param zipFunction the function to combine elements from all the streams; must not return {@code null}
      * @return a stream of combined values
      * @throws IllegalArgumentException if the size of {@code valuesForNone} doesn't match the size of the streams
      *         collection, or if {@code zipFunction} is {@code null}.
      * @throws NullPointerException if {@code zipFunction} returns {@code null} (thrown lazily, when that element is reached).
      * @throws IllegalStateException if any stream in {@code streams} is already closed
-     * @see Stream#zip(Collection, List, Function)
+     *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
+     * @see Stream#zip(Collection, float[], FloatNFunction)
      */
     public static FloatStream zip(final Collection<? extends FloatStream> streams, final float[] valuesForNone, final FloatNFunction<Float> zipFunction)
             throws IllegalArgumentException, NullPointerException, IllegalStateException {
@@ -4802,12 +5547,13 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *     .toArray();   // returns [1.0, 3.0, 5.0, 2.0, 4.0, 6.0]
      * }</pre>
      *
-     * @param a the first float array
-     * @param b the second float array
+     * @param a the first float array ({@code null} is treated as empty)
+     * @param b the second float array ({@code null} is treated as empty)
      * @param nextSelector a function to determine which element should be selected as the next element.
      *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the second parameter is selected.
      * @return a FloatStream containing the merged elements from the two input arrays
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Object[], Object[], BiFunction)
      */
     public static FloatStream merge(final float[] a, final float[] b, final FloatBiFunction<MergeResult> nextSelector) throws IllegalArgumentException {
@@ -4833,10 +5579,18 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
             @Override
             public float nextFloat() throws NoSuchElementException {
                 if (cursorA < lenA) {
-                    if ((cursorB >= lenB) || (nextSelector.apply(a[cursorA], b[cursorB]) == MergeResult.TAKE_FIRST)) {
+                    if (cursorB >= lenB) {
                         return a[cursorA++];
+                    }
+
+                    final float aVal = a[cursorA];
+                    final float bVal = b[cursorB];
+
+                    // Re-check bounds after nextSelector.apply(...), which may re-entrantly advance or drain this iterator.
+                    if (N.requireNonNull(nextSelector.apply(aVal, bVal), "nextSelector returned null") == MergeResult.TAKE_FIRST) {
+                        return cursorA < lenA ? a[cursorA++] : aVal;
                     } else {
-                        return b[cursorB++];
+                        return cursorB < lenB ? b[cursorB++] : bVal;
                     }
                 } else if (cursorB < lenB) {
                     return b[cursorB++];
@@ -4885,13 +5639,14 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *     .toArray();   // returns [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]
      * }</pre>
      *
-     * @param a the first float array
-     * @param b the second float array
-     * @param c the third float array
+     * @param a the first float array ({@code null} is treated as empty)
+     * @param b the second float array ({@code null} is treated as empty)
+     * @param c the third float array ({@code null} is treated as empty)
      * @param nextSelector a function to determine which element should be selected as the next element.
      *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the second parameter is selected.
      * @return a FloatStream containing the merged elements from the three input arrays
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Object[], Object[], Object[], BiFunction)
      */
     public static FloatStream merge(final float[] a, final float[] b, final float[] c, final FloatBiFunction<MergeResult> nextSelector)
@@ -4899,7 +5654,7 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
         N.checkArgNotNull(nextSelector, cs.nextSelector);
 
         //noinspection resource
-        return merge(merge(a, b, nextSelector).iteratorEx(), FloatStream.of(c).iteratorEx(), nextSelector);
+        return merge(merge(a, b, nextSelector).iteratorEx(), FloatIteratorEx.of(c), nextSelector);
     }
 
     /**
@@ -4921,45 +5676,82 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *     .toArray();   // returns [10.0, 15.0, 20.0, 25.0, 30.0, 35.0]
      * }</pre>
      *
-     * @param a the first FloatIterator
-     * @param b the second FloatIterator
+     * @param a the first FloatIterator ({@code null} is treated as empty)
+     * @param b the second FloatIterator ({@code null} is treated as empty)
      * @param nextSelector a function to determine which element should be selected as the next element.
      *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the second parameter is selected.
      * @return a FloatStream containing the merged elements from the two input iterators
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Iterator, Iterator, BiFunction)
      */
     public static FloatStream merge(final FloatIterator a, final FloatIterator b, final FloatBiFunction<MergeResult> nextSelector)
             throws IllegalArgumentException {
         N.checkArgNotNull(nextSelector, cs.nextSelector);
 
-        return new IteratorFloatStream(new FloatIteratorEx() {
-            private final FloatIterator iterA = a == null ? FloatIterator.empty() : a;
-            private final FloatIterator iterB = b == null ? FloatIterator.empty() : b;
+        // Local class avoids capturing a/b in synthetic final fields so exhausted subtrees can be collected and pruned in O(1).
+        final class MergeIterator extends FloatIteratorEx {
+            private FloatIterator iterA;
+            private FloatIterator iterB;
             private float nextA = 0;
             private float nextB = 0;
             private boolean hasNextA = false;
             private boolean hasNextB = false;
 
+            MergeIterator(final FloatIterator iterA, final FloatIterator iterB) {
+                this.iterA = iterA;
+                this.iterB = iterB;
+            }
+
             @Override
             public boolean hasNext() {
-                // A buffered head already proves availability; probing its source can evaluate an unneeded tail.
-                return hasNextA || hasNextB || iterA.hasNext() || iterB.hasNext();
+                // A buffered head already proves availability; latch exhausted inputs to prune subtrees in k-way merge.
+                if (hasNextA || hasNextB) {
+                    return true;
+                }
+
+                if (iterA != null) {
+                    if (iterA.hasNext()) {
+                        return true;
+                    }
+
+                    iterA = null;
+                }
+
+                if (iterB != null) {
+                    if (iterB.hasNext()) {
+                        return true;
+                    }
+
+                    iterB = null;
+                }
+
+                return false;
             }
 
             @Override
             public float nextFloat() throws NoSuchElementException {
-                if (!hasNextA && iterA.hasNext()) {
-                    nextA = iterA.nextFloat();
-                    hasNextA = true;
+                // Peek both heads before calling the selector so a throwing selector retries the same values.
+                if (!hasNextA && iterA != null) {
+                    if (iterA.hasNext()) {
+                        nextA = iterA.nextFloat();
+                        hasNextA = true;
+                    } else {
+                        iterA = null;
+                    }
                 }
-                if (!hasNextB && iterB.hasNext()) {
-                    nextB = iterB.nextFloat();
-                    hasNextB = true;
+
+                if (!hasNextB && iterB != null) {
+                    if (iterB.hasNext()) {
+                        nextB = iterB.nextFloat();
+                        hasNextB = true;
+                    } else {
+                        iterB = null;
+                    }
                 }
 
                 if (hasNextA && hasNextB) {
-                    if (nextSelector.apply(nextA, nextB) == MergeResult.TAKE_FIRST) {
+                    if (N.requireNonNull(nextSelector.apply(nextA, nextB), "nextSelector returned null") == MergeResult.TAKE_FIRST) {
                         hasNextA = false;
                         return nextA;
                     } else {
@@ -4976,7 +5768,9 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
             }
-        });
+        }
+
+        return new IteratorFloatStream(new MergeIterator(a, b));
     }
 
     /**
@@ -4993,13 +5787,14 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *     .toArray();   // returns [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]
      * }</pre>
      *
-     * @param a the first FloatIterator
-     * @param b the second FloatIterator
-     * @param c the third FloatIterator
+     * @param a the first FloatIterator ({@code null} is treated as empty)
+     * @param b the second FloatIterator ({@code null} is treated as empty)
+     * @param c the third FloatIterator ({@code null} is treated as empty)
      * @param nextSelector a function to determine which element should be selected as the next element.
      *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the second parameter is selected.
      * @return a FloatStream containing the merged elements from the three input iterators
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Iterator, Iterator, Iterator, BiFunction)
      */
     public static FloatStream merge(final FloatIterator a, final FloatIterator b, final FloatIterator c, final FloatBiFunction<MergeResult> nextSelector)
@@ -5029,13 +5824,14 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *     .toArray();   // returns [-4.0, -2.0, 0.0, -5.0, -3.0, -1.0]
      * }</pre>
      *
-     * @param a the first FloatStream
-     * @param b the second FloatStream
+     * @param a the first FloatStream ({@code null} is treated as an empty stream); closed when the returned stream is closed
+     * @param b the second FloatStream ({@code null} is treated as an empty stream); closed when the returned stream is closed
      * @param nextSelector a function to determine which element should be selected as the next element.
      *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the second parameter is selected.
      * @return a FloatStream containing the merged elements from the two input streams
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Stream, Stream, BiFunction)
      */
     public static FloatStream merge(final FloatStream a, final FloatStream b, final FloatBiFunction<MergeResult> nextSelector)
@@ -5059,14 +5855,16 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      *     .toArray();   // returns [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]
      * }</pre>
      *
-     * @param a the first FloatStream
-     * @param b the second FloatStream
-     * @param c the third FloatStream
+     * @param a the first FloatStream ({@code null} is treated as an empty stream); closed when the returned stream is closed
+     * @param b the second FloatStream ({@code null} is treated as an empty stream); closed when the returned stream is closed
+     * @param c the third FloatStream ({@code null} is treated as an empty stream); closed when the returned stream is closed
      * @param nextSelector a function to determine which element should be selected as the next element.
      *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the second parameter is selected.
      * @return a FloatStream containing the merged elements from the three input streams
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
+     *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Stream, Stream, Stream, BiFunction)
      */
     public static FloatStream merge(final FloatStream a, final FloatStream b, final FloatStream c, final FloatBiFunction<MergeResult> nextSelector)
@@ -5081,8 +5879,9 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * The nextSelector function determines which element to take next from the multiple streams.
      *
      * <p>The streams are merged lazily as a balanced tree of pairwise merges of <i>adjacent</i> streams, so each
-     * element passes through about {@code log2(k)} selector calls for {@code k} streams (the tree is built, and every
-     * stream is opened, when this method is called). All streams should provide elements in pre-sorted order
+     * element passes through about {@code log2(k)} selector calls for {@code k} streams (for two or more streams, the tree
+     * is built and every stream is opened when this method is called; a single non-null stream is returned directly).
+     * All streams should provide elements in pre-sorted order
      * according to the same ordering that the nextSelector function expects; for a {@code nextSelector} that returns
      * {@code TAKE_FIRST} on ties, elements it treats as equal keep their source order, and the result is the same as
      * merging the streams one after another from left to right.
@@ -5112,6 +5911,7 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
      * @return a FloatStream containing the merged elements from the input FloatStreams
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
      * @throws IllegalStateException if {@code streams} contains more than one stream and any of them is already closed
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Collection, BiFunction)
      */
     public static FloatStream merge(final Collection<? extends FloatStream> streams, final FloatBiFunction<MergeResult> nextSelector)
@@ -5120,12 +5920,28 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
 
         if (N.isEmpty(streams)) {
             return empty();
-        } else if (streams.size() == 1) {
-            final FloatStream stream = streams.iterator().next();
+        }
+
+        // The pairs are taken straight from the collection's iterator - no up-front copy: the collection must not
+        // change during this call.
+        Iterator<? extends FloatStream> iter = streams.iterator();
+        int size = streams.size();
+
+        if (size == 1) {
+            final FloatStream stream = iter.next();
             return stream == null ? empty() : stream;
-        } else if (streams.size() == 2) {
-            final Iterator<? extends FloatStream> iter = streams.iterator();
-            return merge(iter.next(), iter.next(), nextSelector);
+        } else if (size == 2) {
+            final FloatStream a = iter.next();
+            final FloatStream b;
+
+            try {
+                b = iter.next();
+            } catch (final RuntimeException | Error e) {
+                closeOpenedSource(a, e);
+                throw e;
+            }
+
+            return merge(a, b, nextSelector);
         }
 
         // Merge adjacent pairs level by level - a balanced tree, as Stream.merge(Collection) does (C-104) - instead of
@@ -5134,25 +5950,34 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
         // recursed through all levels (StackOverflowError, with sources left open, at about 2,000 sources). The tree is
         // ceil(log2(k)) deep. Merging adjacent runs keeps elements that a TAKE_FIRST-on-ties selector treats as equal in
         // source order, so for such a selector the result is exactly the left fold's.
-        List<FloatStream> level = new ArrayList<>(streams);
-        final List<FloatStream> created = new ArrayList<>(level.size() - 1);
+        final List<FloatStream> created = new ArrayList<>(size - 1);
 
         try {
-            while (level.size() > 1) {
-                final int size = level.size();
+            while (size > 1) {
                 final List<FloatStream> nextLevel = new ArrayList<>((size + 1) / 2);
 
                 for (int i = 0; i + 1 < size; i += 2) {
-                    final FloatStream merged = merge(level.get(i), level.get(i + 1), nextSelector);
+                    final FloatStream a = iter.next();
+                    final FloatStream b;
+
+                    try {
+                        b = iter.next();
+                    } catch (final RuntimeException | Error e) {
+                        closeOpenedSource(a, e);
+                        throw e;
+                    }
+
+                    final FloatStream merged = merge(a, b, nextSelector);
                     created.add(merged);
                     nextLevel.add(merged);
                 }
 
                 if (size % 2 == 1) {
-                    nextLevel.add(level.get(size - 1));
+                    nextLevel.add(iter.next());
                 }
 
-                level = nextLevel;
+                iter = nextLevel.iterator();
+                size = nextLevel.size();
             }
         } catch (final RuntimeException | Error e) {
             // As in each pairwise merge, close only what has been opened: every merge created so far (which closes
@@ -5164,21 +5989,19 @@ public abstract class FloatStream extends StreamBase<Float, float[], FloatPredic
             throw e;
         }
 
-        return level.get(0);
+        return iter.next();
     }
 
     /**
-     * Extended abstract class for FloatStream implementations.
+     * Abstract extension of {@code FloatStream}, reserved for internal use by the stream framework.
+     *
+     * <p>Its only constructor is private, so it cannot be subclassed outside {@code FloatStream}; it currently has no
+     * subclasses (the internal implementations extend {@code FloatStream} through {@code AbstractFloatStream}).
      */
     public abstract static class FloatStreamEx extends FloatStream {
-        /**
-         * Constructor for FloatStreamEx.
-         *
-         * @param sorted whether the stream is sorted
-         * @param closeHandlers collection of close handlers
-         */
         private FloatStreamEx(final boolean sorted, final Collection<LocalRunnable> closeHandlers) { //NOSONAR
             super(sorted, closeHandlers);
+            // Factory class.
         }
     }
 }

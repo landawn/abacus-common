@@ -22,6 +22,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -43,7 +44,7 @@ import com.landawn.abacus.util.function.TriPredicate;
  * This sealed class provides a comprehensive framework for analyzing data structure differences with
  * strongly-typed results and flexible comparison capabilities.
  *
- * <p>The {@code Difference} class provides methods to find:
+ * <p>The {@code Difference} class provides methods to find:</p>
  * <ul>
  *   <li><b>Common elements:</b> Elements present in both structures</li>
  *   <li><b>Left-only elements:</b> Elements only present in the first structure</li>
@@ -54,7 +55,7 @@ import com.landawn.abacus.util.function.TriPredicate;
  * appears multiple times in either collection, each occurrence is considered separately, providing accurate
  * frequency-based difference analysis.</p>
  *
- * <p><b>IMPORTANT - Sealed Class:</b>
+ * <p><b>IMPORTANT - Sealed Class:</b></p>
  * <ul>
  *   <li>This is a <b>sealed class</b> that only permits {@link KeyValueDifference} as a direct subclass</li>
  *   <li>Specialized implementations include {@link MapDifference} and {@link BeanDifference} (both extend {@link KeyValueDifference})</li>
@@ -62,7 +63,7 @@ import com.landawn.abacus.util.function.TriPredicate;
  *   <li>Provides controlled inheritance for type safety and specialized comparison logic</li>
  * </ul>
  *
- * <p><b>Key Features:</b>
+ * <p><b>Key Features:</b></p>
  * <ul>
  *   <li><b>Type Safety:</b> Strongly typed with separate left and right collection types</li>
  *   <li><b>Flexible Comparison:</b> Supports arrays, collections, maps, and Java beans</li>
@@ -72,7 +73,7 @@ import com.landawn.abacus.util.function.TriPredicate;
  *   <li><b>Rich Factory Methods:</b> Multiple factory methods for different data structure types</li>
  * </ul>
  *
- * <p><b>Common Use Cases:</b>
+ * <p><b>Common Use Cases:</b></p>
  * <ul>
  *   <li><b>Data Synchronization:</b> Identifying changes between data sets for sync operations</li>
  *   <li><b>Configuration Management:</b> Comparing configuration states and identifying changes</li>
@@ -82,7 +83,7 @@ import com.landawn.abacus.util.function.TriPredicate;
  *   <li><b>Audit Trails:</b> Tracking changes and modifications to data structures</li>
  * </ul>
  *
- * <p><b>Usage Examples:</b>
+ * <p><b>Usage Examples:</b></p>
  * <pre>{@code
  * // Basic collection comparison
  * List<String> list1 = Arrays.asList("a", "b", "c", "b");
@@ -111,7 +112,7 @@ import com.landawn.abacus.util.function.TriPredicate;
  * BeanDifference<?, ?, ?> beanDiff = BeanDifference.of(person1, person2);
  * }</pre>
  *
- * <p><b>Supported Data Types:</b>
+ * <p><b>Supported Data Types:</b></p>
  * <ul>
  *   <li><b>Primitive Arrays:</b> boolean[], char[], byte[], short[], int[], long[], float[], double[]</li>
  *   <li><b>Object Arrays:</b> T[] with automatic List conversion</li>
@@ -121,7 +122,7 @@ import com.landawn.abacus.util.function.TriPredicate;
  *   <li><b>Java Beans:</b> Through specialized {@link BeanDifference} subclass</li>
  * </ul>
  *
- * <p><b>Factory Methods:</b>
+ * <p><b>Factory Methods:</b></p>
  * <ul>
  *   <li>{@link #of(boolean[], boolean[])} - Boolean array comparison</li>
  *   <li>{@link #of(Object[], Object[])} - Generic object array comparison</li>
@@ -131,7 +132,7 @@ import com.landawn.abacus.util.function.TriPredicate;
  *   <li>{@link BeanDifference#of(Object, Object)} - Bean property comparison</li>
  * </ul>
  *
- * <p><b>Comparison Algorithm:</b>
+ * <p><b>Comparison Algorithm:</b></p>
  * <ul>
  *   <li>Counts occurrences in the right-hand structure</li>
  *   <li>Consumes one right-hand occurrence for each matching left-hand element</li>
@@ -142,7 +143,7 @@ import com.landawn.abacus.util.function.TriPredicate;
  *   <li>Uses {@code ArrayList} results for object arrays and collections, and the corresponding primitive-list type for primitive inputs</li>
  * </ul>
  *
- * <p><b>Performance Characteristics:</b>
+ * <p><b>Performance Characteristics:</b></p>
  * <ul>
  *   <li>Time complexity: O(n + m) where n and m are the sizes of input structures. A key selection that is
  *       not already a {@link Set} is copied into a {@code HashSet} first, so supplying a {@code List} does
@@ -152,15 +153,14 @@ import com.landawn.abacus.util.function.TriPredicate;
  *   <li>Primitive overloads store their results in the corresponding primitive-list type. The {@code boolean}
  *       and {@code byte} overloads count occurrences in a small fixed-size array; the {@code char} and
  *       {@code short} overloads do the same with an array indexed by value when the second list's values
- *       span a range of at most {@code max(256, size)} values. Otherwise - and always for {@code int},
- *       {@code long}, {@code float} and {@code double} - each element is boxed into a {@code Multiset} of
- *       the wrapper type, so a large primitive comparison allocates accordingly (measured: ~114 MB for a
- *       single 1,000,000-element {@code IntList} pair)</li>
+ *       span a range of at most {@code max(256, size)} values. Otherwise - and for {@code int}, {@code long},
+ *       {@code float} and {@code double} - occurrences are tracked in compact unboxed open-addressing
+ *       primitive frequency tables sized to the distinct value count rather than boxing into a {@code Multiset}</li>
  * </ul>
  *
  * <p><b>Mutability and Thread Use:</b>
  * A {@code Difference} owns independent result containers, but those containers are mutable and are
- * returned directly by the accessors:
+ * returned directly by the accessors:</p>
  * <ul>
  *   <li>All fields are final and set during construction</li>
  *   <li>Result collections are independent copies of the input data, not views</li>
@@ -169,14 +169,14 @@ import com.landawn.abacus.util.function.TriPredicate;
  *   <li>Factory methods can be called concurrently</li>
  * </ul>
  *
- * <p><b>Specialized Subclasses:</b>
+ * <p><b>Specialized Subclasses:</b></p>
  * <ul>
  *   <li><b>{@link MapDifference}:</b> Extends functionality for Map comparison with value difference detection</li>
  *   <li><b>{@link BeanDifference}:</b> Extends functionality for Java bean property comparison</li>
  *   <li><b>{@link KeyValueDifference}:</b> Abstract base for key-value structure comparisons</li>
  * </ul>
  *
- * <p><b>Integration Points:</b>
+ * <p><b>Integration Points:</b></p>
  * <ul>
  *   <li><b>{@link N}:</b> Utility methods for set operations and collection differences</li>
  *   <li><b>{@link Maps}:</b> Map-specific difference and comparison utilities</li>
@@ -184,7 +184,7 @@ import com.landawn.abacus.util.function.TriPredicate;
  *   <li><b>Stream API:</b> Results can be processed with streams for further analysis</li>
  * </ul>
  *
- * <p><b>Best Practices:</b>
+ * <p><b>Best Practices:</b></p>
  * <ul>
  *   <li>Use appropriate factory methods based on your data structure type</li>
  *   <li>Check {@link #areEqual()} for quick equality testing before accessing difference details</li>
@@ -192,7 +192,7 @@ import com.landawn.abacus.util.function.TriPredicate;
  *   <li>Consider element ordering requirements when interpreting results</li>
  * </ul>
  *
- * <p><b>Null Handling:</b>
+ * <p><b>Null Handling:</b></p>
  * <ul>
  *   <li>Null inputs are treated as empty collections</li>
  *   <li>Null elements within collections are handled according to element type</li>
@@ -243,8 +243,8 @@ public sealed class Difference<L, R> permits KeyValueDifference {
 
     /**
      * Compares two boolean arrays and identifies the differences between them.
-     * <p>
-     * This method creates a {@code Difference} object that contains:
+     *
+     * <p>This method creates a {@code Difference} object that contains:</p>
      * <ul>
      *   <li>Common elements: boolean values that appear in both arrays (considering occurrences)</li>
      *   <li>Left only: boolean values that appear only in the first array</li>
@@ -253,9 +253,9 @@ public sealed class Difference<L, R> permits KeyValueDifference {
      *
      * <p>The comparison takes into account the number of occurrences of each value. For example,
      * if {@code true} appears twice in the first array and once in the second array, the result will
-     * have one {@code true} in common and one {@code true} in left only.
+     * have one {@code true} in common and one {@code true} in left only.</p>
      *
-     * <p><b>Usage Examples:</b>
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * boolean[] a = {true, false, true};
      * boolean[] b = {true, true, true};
@@ -278,8 +278,8 @@ public sealed class Difference<L, R> permits KeyValueDifference {
 
     /**
      * Compares two char arrays and identifies the differences between them.
-     * <p>
-     * This method creates a {@code Difference} object that contains:
+     *
+     * <p>This method creates a {@code Difference} object that contains:</p>
      * <ul>
      *   <li>Common elements: characters that appear in both arrays (considering occurrences)</li>
      *   <li>Left only: characters that appear only in the first array</li>
@@ -288,9 +288,9 @@ public sealed class Difference<L, R> permits KeyValueDifference {
      *
      * <p>The comparison takes into account the number of occurrences of each value. For example,
      * if {@code 'a'} appears twice in the first array and once in the second array, the result will
-     * have one {@code 'a'} in common and one {@code 'a'} in left only.
+     * have one {@code 'a'} in common and one {@code 'a'} in left only.</p>
      *
-     * <p><b>Usage Examples:</b>
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * char[] a = {'a', 'b', 'c', 'a'};
      * char[] b = {'a', 'b', 'd'};
@@ -313,8 +313,8 @@ public sealed class Difference<L, R> permits KeyValueDifference {
 
     /**
      * Compares two byte arrays and identifies the differences between them.
-     * <p>
-     * This method creates a {@code Difference} object that contains:
+     *
+     * <p>This method creates a {@code Difference} object that contains:</p>
      * <ul>
      *   <li>Common elements: byte values that appear in both arrays (considering occurrences)</li>
      *   <li>Left only: byte values that appear only in the first array</li>
@@ -323,9 +323,9 @@ public sealed class Difference<L, R> permits KeyValueDifference {
      *
      * <p>The comparison takes into account the number of occurrences of each value. For example,
      * if {@code 1} appears twice in the first array and once in the second array, the result will
-     * have one {@code 1} in common and one {@code 1} in left only.
+     * have one {@code 1} in common and one {@code 1} in left only.</p>
      *
-     * <p><b>Usage Examples:</b>
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * byte[] a = {1, 2, 3, 2};
      * byte[] b = {2, 3, 4, 3};
@@ -348,8 +348,8 @@ public sealed class Difference<L, R> permits KeyValueDifference {
 
     /**
      * Compares two short arrays and identifies the differences between them.
-     * <p>
-     * This method creates a {@code Difference} object that contains:
+     *
+     * <p>This method creates a {@code Difference} object that contains:</p>
      * <ul>
      *   <li>Common elements: short values that appear in both arrays (considering occurrences)</li>
      *   <li>Left only: short values that appear only in the first array</li>
@@ -358,9 +358,9 @@ public sealed class Difference<L, R> permits KeyValueDifference {
      *
      * <p>The comparison takes into account the number of occurrences of each value. For example,
      * if {@code 1} appears twice in the first array and once in the second array, the result will
-     * have one {@code 1} in common and one {@code 1} in left only.
+     * have one {@code 1} in common and one {@code 1} in left only.</p>
      *
-     * <p><b>Usage Examples:</b>
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * short[] a = {1, 2, 3, 2};
      * short[] b = {2, 3, 4, 3};
@@ -383,8 +383,8 @@ public sealed class Difference<L, R> permits KeyValueDifference {
 
     /**
      * Compares two int arrays and identifies the differences between them.
-     * <p>
-     * This method creates a {@code Difference} object that contains:
+     *
+     * <p>This method creates a {@code Difference} object that contains:</p>
      * <ul>
      *   <li>Common elements: integer values that appear in both arrays (considering occurrences)</li>
      *   <li>Left only: integer values that appear only in the first array</li>
@@ -393,9 +393,9 @@ public sealed class Difference<L, R> permits KeyValueDifference {
      *
      * <p>The comparison takes into account the number of occurrences of each value. For example,
      * if {@code 1} appears twice in the first array and once in the second array, the result will
-     * have one {@code 1} in common and one {@code 1} in left only.
+     * have one {@code 1} in common and one {@code 1} in left only.</p>
      *
-     * <p><b>Usage Examples:</b>
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * int[] a = {1, 2, 3, 2};
      * int[] b = {2, 3, 4, 3};
@@ -418,8 +418,8 @@ public sealed class Difference<L, R> permits KeyValueDifference {
 
     /**
      * Compares two long arrays and identifies the differences between them.
-     * <p>
-     * This method creates a {@code Difference} object that contains:
+     *
+     * <p>This method creates a {@code Difference} object that contains:</p>
      * <ul>
      *   <li>Common elements: long values that appear in both arrays (considering occurrences)</li>
      *   <li>Left only: long values that appear only in the first array</li>
@@ -428,9 +428,9 @@ public sealed class Difference<L, R> permits KeyValueDifference {
      *
      * <p>The comparison takes into account the number of occurrences of each value. For example,
      * if {@code 1} appears twice in the first array and once in the second array, the result will
-     * have one {@code 1} in common and one {@code 1} in left only.
+     * have one {@code 1} in common and one {@code 1} in left only.</p>
      *
-     * <p><b>Usage Examples:</b>
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * long[] a = {1L, 2L, 3L, 2L};
      * long[] b = {2L, 3L, 4L, 3L};
@@ -456,10 +456,9 @@ public sealed class Difference<L, R> permits KeyValueDifference {
      *
      * <p>Float comparison uses {@link Float#equals(Object)} semantics (equivalent to {@link Float#compare(float, float)}).
      * As a result, {@code NaN} is considered equal to {@code NaN}, and {@code -0.0f} is not considered equal to {@code +0.0f}.
-     * The comparison accounts for the number of times each value appears.
+     * The comparison accounts for the number of times each value appears.</p>
      *
-     * <p>
-     * This method creates a {@code Difference} object that contains:
+     * <p>This method creates a {@code Difference} object that contains:</p>
      * <ul>
      *   <li>Common elements: float values that appear in both arrays (considering occurrences)</li>
      *   <li>Left only: float values that appear only in the first array</li>
@@ -468,13 +467,13 @@ public sealed class Difference<L, R> permits KeyValueDifference {
      *
      * <p>The comparison takes into account the number of occurrences of each value. For example,
      * if {@code 1} appears twice in the first array and once in the second array, the result will
-     * have one {@code 1} in common and one {@code 1} in left only.
+     * have one {@code 1} in common and one {@code 1} in left only.</p>
      *
-     * <p><b>{@code NaN} and signed zero.</b> Occurrences are counted after boxing, so a match follows
+     * <p><b>{@code NaN} and signed zero.</b> Occurrences are keyed by {@link Float#floatToIntBits(float)}, so a match follows
      * {@link Float#equals(Object)} rather than {@code ==}: two {@code NaN}s <i>do</i> match each other, and
-     * {@code +0.0} and {@code -0.0} do <i>not</i> match. Same rule as {@link FloatList#difference(FloatList)}.
+     * {@code +0.0} and {@code -0.0} do <i>not</i> match. Same rule as {@link FloatList#difference(FloatList)}.</p>
      *
-     * <p><b>Usage Examples:</b>
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * float[] a = {1.0f, 2.0f, 3.0f, 2.0f};
      * float[] b = {2.0f, 3.0f, 4.0f, 3.0f};
@@ -500,10 +499,9 @@ public sealed class Difference<L, R> permits KeyValueDifference {
      *
      * <p>Double comparison uses {@link Double#equals(Object)} semantics (equivalent to {@link Double#compare(double, double)}).
      * As a result, {@code NaN} is considered equal to {@code NaN}, and {@code -0.0d} is not considered equal to {@code +0.0d}.
-     * Multiple occurrences of the same value are tracked separately.
+     * Multiple occurrences of the same value are tracked separately.</p>
      *
-     * <p>
-     * This method creates a {@code Difference} object that contains:
+     * <p>This method creates a {@code Difference} object that contains:</p>
      * <ul>
      *   <li>Common elements: double values that appear in both arrays (considering occurrences)</li>
      *   <li>Left only: double values that appear only in the first array</li>
@@ -512,13 +510,13 @@ public sealed class Difference<L, R> permits KeyValueDifference {
      *
      * <p>The comparison takes into account the number of occurrences of each value. For example,
      * if {@code 1} appears twice in the first array and once in the second array, the result will
-     * have one {@code 1} in common and one {@code 1} in left only.
+     * have one {@code 1} in common and one {@code 1} in left only.</p>
      *
-     * <p><b>{@code NaN} and signed zero.</b> Occurrences are counted after boxing, so a match follows
+     * <p><b>{@code NaN} and signed zero.</b> Occurrences are keyed by {@link Double#doubleToLongBits(double)}, so a match follows
      * {@link Double#equals(Object)} rather than {@code ==}: two {@code NaN}s <i>do</i> match each other, and
-     * {@code +0.0} and {@code -0.0} do <i>not</i> match. Same rule as {@link DoubleList#difference(DoubleList)}.
+     * {@code +0.0} and {@code -0.0} do <i>not</i> match. Same rule as {@link DoubleList#difference(DoubleList)}.</p>
      *
-     * <p><b>Usage Examples:</b>
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * double[] a = {1.0, 2.0, 3.0, 2.0};
      * double[] b = {2.0, 3.0, 4.0, 3.0};
@@ -544,10 +542,9 @@ public sealed class Difference<L, R> permits KeyValueDifference {
      *
      * <p>The arrays can contain different types (T1 and T2), allowing for comparison of arrays
      * with related but different element types. Elements are compared using their {@code equals}
-     * method. The comparison respects the number of occurrences of each element.
+     * method. The comparison respects the number of occurrences of each element.</p>
      *
-     * <p>
-     * This method creates a {@code Difference} object that contains:
+     * <p>This method creates a {@code Difference} object that contains:</p>
      * <ul>
      *   <li>Common elements: elements that appear in both arrays (considering occurrences)</li>
      *   <li>Left only: elements that appear only in the first array</li>
@@ -556,11 +553,11 @@ public sealed class Difference<L, R> permits KeyValueDifference {
      *
      * <p>The comparison takes into account the number of occurrences of each value. For example,
      * if {@code "apple"} appears twice in the first array and once in the second array, the result will
-     * have one {@code "apple"} in common and one {@code "apple"} in left only.
+     * have one {@code "apple"} in common and one {@code "apple"} in left only.</p>
      *
-     * <p>The returned lists maintain the order of elements as they appear in the original arrays.
+     * <p>The returned lists maintain the order of elements as they appear in the original arrays.</p>
      *
-     * <p><b>Usage Examples:</b>
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * String[] a = {"apple", "banana", "cherry", "banana"};
      * String[] b = {"banana", "cherry", "date", "date"};
@@ -590,8 +587,7 @@ public sealed class Difference<L, R> permits KeyValueDifference {
     /**
      * Compares two collections and identifies the differences between them.
      *
-     * <p>
-     * This method creates a {@code Difference} object that contains:
+     * <p>This method creates a {@code Difference} object that contains:</p>
      * <ul>
      *   <li>Common elements: elements that appear in both collections (considering occurrences)</li>
      *   <li>Left only: elements that appear only in the first collection</li>
@@ -611,7 +607,7 @@ public sealed class Difference<L, R> permits KeyValueDifference {
      *
      * <p>The comparison takes into account the number of occurrences of each value. For example,
      * if {@code "apple"} appears twice in the first collection and once in the second collection, the result will
-     * have one {@code "apple"} in common and one {@code "apple"} in left only.
+     * have one {@code "apple"} in common and one {@code "apple"} in left only.</p>
      *
      * @param <T1> the element type of the first collection
      * @param <T2> the element type of the second collection
@@ -628,37 +624,38 @@ public sealed class Difference<L, R> permits KeyValueDifference {
      */
     @SuppressWarnings("unlikely-arg-type")
     public static <T1, T2> Difference<List<T1>, List<T2>> of(final Collection<? extends T1> a, final Collection<? extends T2> b) {
+        if (N.isEmpty(a)) {
+            if (N.isEmpty(b)) {
+                return new Difference<>(new ArrayList<>(), new ArrayList<>(), new ArrayList<>());
+            } else {
+                return new Difference<>(new ArrayList<>(), new ArrayList<>(), new ArrayList<>(b));
+            }
+        } else if (N.isEmpty(b)) {
+            return new Difference<>(new ArrayList<>(), new ArrayList<>(a), new ArrayList<>());
+        }
+
         final List<T1> common = new ArrayList<>();
         final List<T1> onlyOnLeft = new ArrayList<>();
         final List<T2> onlyOnRight = new ArrayList<>();
+        final Multiset<T2> bOccurrences = Multiset.create(b);
 
-        if (N.isEmpty(a)) {
-            if (N.isEmpty(b)) {
-                // Do nothing. All empty.
+        for (final T1 e : a) {
+            //noinspection SuspiciousMethodCalls
+            if (bOccurrences.remove(e)) {
+                common.add(e);
             } else {
-                onlyOnRight.addAll(b);
+                onlyOnLeft.add(e);
             }
-        } else if (N.isEmpty(b)) {
-            onlyOnLeft.addAll(a);
-        } else {
-            final Multiset<T2> bOccurrences = Multiset.create(b);
+        }
 
-            for (final T1 e : a) {
-                //noinspection SuspiciousMethodCalls
-                if (bOccurrences.remove(e)) {
-                    common.add(e);
-                } else {
-                    onlyOnLeft.add(e);
-                }
-            }
-
+        if (!bOccurrences.isEmpty()) {
             for (final T2 e : b) {
                 if (bOccurrences.remove(e)) {
                     onlyOnRight.add(e);
-                }
 
-                if (bOccurrences.isEmpty()) {
-                    break;
+                    if (bOccurrences.isEmpty()) {
+                        break;
+                    }
                 }
             }
         }
@@ -668,8 +665,8 @@ public sealed class Difference<L, R> permits KeyValueDifference {
 
     /**
      * Compares two BooleanLists and identifies the differences between them.
-     * <p>
-     * This method creates a {@code Difference} object that contains:
+     *
+     * <p>This method creates a {@code Difference} object that contains:</p>
      * <ul>
      *   <li>Common elements: boolean values that appear in both lists (considering occurrences)</li>
      *   <li>Left only: boolean values that appear only in the first list</li>
@@ -678,9 +675,9 @@ public sealed class Difference<L, R> permits KeyValueDifference {
      *
      * <p>The comparison takes into account the number of occurrences of each value. For example,
      * if {@code true} appears twice in the first list and once in the second list, the result will
-     * have one {@code true} in common and one {@code true} in left only.
+     * have one {@code true} in common and one {@code true} in left only.</p>
      *
-     * <p><b>Usage Examples:</b>
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BooleanList a = BooleanList.of(true, false, true);
      * BooleanList b = BooleanList.of(true, true, true);
@@ -736,18 +733,19 @@ public sealed class Difference<L, R> permits KeyValueDifference {
                 }
             }
 
-            for (int i = 0; i < bSize; i++) {
-                e = b.get(i);
-                index = e ? 1 : 0;
+            if (remaining > 0) {
+                for (int i = 0; i < bSize; i++) {
+                    e = b.get(i);
+                    index = e ? 1 : 0;
 
-                if (bOccurrences[index] > 0) {
-                    bOccurrences[index]--;
-                    remaining--;
-                    onlyOnRight.add(e);
-                }
+                    if (bOccurrences[index] > 0) {
+                        bOccurrences[index]--;
+                        onlyOnRight.add(e);
 
-                if (remaining == 0) {
-                    break;
+                        if (--remaining == 0) {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -757,8 +755,8 @@ public sealed class Difference<L, R> permits KeyValueDifference {
 
     /**
      * Compares two CharLists and identifies the differences between them.
-     * <p>
-     * This method creates a {@code Difference} object that contains:
+     *
+     * <p>This method creates a {@code Difference} object that contains:</p>
      * <ul>
      *   <li>Common elements: characters that appear in both lists (considering occurrences)</li>
      *   <li>Left only: characters that appear only in the first list</li>
@@ -767,9 +765,9 @@ public sealed class Difference<L, R> permits KeyValueDifference {
      *
      * <p>The comparison takes into account the number of occurrences of each value. For example,
      * if {@code 'a'} appears twice in the first list and once in the second list, the result will
-     * have one {@code 'a'} in common and one {@code 'a'} in left only.
+     * have one {@code 'a'} in common and one {@code 'a'} in left only.</p>
      *
-     * <p><b>Usage Examples:</b>
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * CharList a = CharList.of('a', 'b', 'c', 'a');
      * CharList b = CharList.of('a', 'b', 'd');
@@ -840,26 +838,30 @@ public sealed class Difference<L, R> permits KeyValueDifference {
                     }
                 }
 
-                for (int i = 0; i < bSize; i++) {
-                    e = b.get(i);
-                    index = e - min;
+                if (remaining > 0) {
+                    for (int i = 0; i < bSize; i++) {
+                        e = b.get(i);
+                        index = e - min;
 
-                    if (bOccurrences[index] > 0) {
-                        bOccurrences[index]--;
-                        remaining--;
-                        onlyOnRight.add(e);
-                    }
+                        if (bOccurrences[index] > 0) {
+                            bOccurrences[index]--;
+                            onlyOnRight.add(e);
 
-                    if (remaining == 0) {
-                        break;
+                            if (--remaining == 0) {
+                                break;
+                            }
+                        }
                     }
                 }
             } else {
-                final Multiset<Character> bOccurrences = b.toMultiset();
+                final IntCounter bOccurrences = new IntCounter(Math.min(64, bSize));
 
-                char e = 0;
+                for (int i = 0; i < bSize; i++) {
+                    bOccurrences.add(b.get(i));
+                }
+
                 for (int i = 0, len = a.size(); i < len; i++) {
-                    e = a.get(i);
+                    final char e = a.get(i);
 
                     if (bOccurrences.remove(e)) {
                         common.add(e);
@@ -868,15 +870,17 @@ public sealed class Difference<L, R> permits KeyValueDifference {
                     }
                 }
 
-                for (int i = 0, len = b.size(); i < len; i++) {
-                    e = b.get(i);
+                if (bOccurrences.hasRemaining()) {
+                    for (int i = 0; i < bSize; i++) {
+                        final char e = b.get(i);
 
-                    if (bOccurrences.remove(e)) {
-                        onlyOnRight.add(e);
-                    }
+                        if (bOccurrences.remove(e)) {
+                            onlyOnRight.add(e);
 
-                    if (bOccurrences.isEmpty()) {
-                        break;
+                            if (!bOccurrences.hasRemaining()) {
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -887,8 +891,8 @@ public sealed class Difference<L, R> permits KeyValueDifference {
 
     /**
      * Compares two ByteLists and identifies the differences between them.
-     * <p>
-     * This method creates a {@code Difference} object that contains:
+     *
+     * <p>This method creates a {@code Difference} object that contains:</p>
      * <ul>
      *   <li>Common elements: byte values that appear in both lists (considering occurrences)</li>
      *   <li>Left only: byte values that appear only in the first list</li>
@@ -897,9 +901,9 @@ public sealed class Difference<L, R> permits KeyValueDifference {
      *
      * <p>The comparison takes into account the number of occurrences of each value. For example,
      * if {@code 1} appears twice in the first list and once in the second list, the result will
-     * have one {@code 1} in common and one {@code 1} in left only.
+     * have one {@code 1} in common and one {@code 1} in left only.</p>
      *
-     * <p><b>Usage Examples:</b>
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ByteList a = ByteList.of((byte) 1, (byte) 2, (byte) 3, (byte) 2);
      * ByteList b = ByteList.of((byte) 2, (byte) 3, (byte) 4, (byte) 3);
@@ -955,18 +959,19 @@ public sealed class Difference<L, R> permits KeyValueDifference {
                 }
             }
 
-            for (int i = 0; i < bSize; i++) {
-                e = b.get(i);
-                index = e & 0xFF;
+            if (remaining > 0) {
+                for (int i = 0; i < bSize; i++) {
+                    e = b.get(i);
+                    index = e & 0xFF;
 
-                if (bOccurrences[index] > 0) {
-                    bOccurrences[index]--;
-                    remaining--;
-                    onlyOnRight.add(e);
-                }
+                    if (bOccurrences[index] > 0) {
+                        bOccurrences[index]--;
+                        onlyOnRight.add(e);
 
-                if (remaining == 0) {
-                    break;
+                        if (--remaining == 0) {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -976,8 +981,8 @@ public sealed class Difference<L, R> permits KeyValueDifference {
 
     /**
      * Compares two ShortLists and identifies the differences between them.
-     * <p>
-     * This method creates a {@code Difference} object that contains:
+     *
+     * <p>This method creates a {@code Difference} object that contains:</p>
      * <ul>
      *   <li>Common elements: short values that appear in both lists (considering occurrences)</li>
      *   <li>Left only: short values that appear only in the first list</li>
@@ -986,9 +991,9 @@ public sealed class Difference<L, R> permits KeyValueDifference {
      *
      * <p>The comparison takes into account the number of occurrences of each value. For example,
      * if {@code 1} appears twice in the first list and once in the second list, the result will
-     * have one {@code 1} in common and one {@code 1} in left only.
+     * have one {@code 1} in common and one {@code 1} in left only.</p>
      *
-     * <p><b>Usage Examples:</b>
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ShortList a = ShortList.of((short) 1, (short) 2, (short) 3, (short) 2);
      * ShortList b = ShortList.of((short) 2, (short) 3, (short) 4, (short) 3);
@@ -1059,26 +1064,30 @@ public sealed class Difference<L, R> permits KeyValueDifference {
                     }
                 }
 
-                for (int i = 0; i < bSize; i++) {
-                    e = b.get(i);
-                    index = e - min;
+                if (remaining > 0) {
+                    for (int i = 0; i < bSize; i++) {
+                        e = b.get(i);
+                        index = e - min;
 
-                    if (bOccurrences[index] > 0) {
-                        bOccurrences[index]--;
-                        remaining--;
-                        onlyOnRight.add(e);
-                    }
+                        if (bOccurrences[index] > 0) {
+                            bOccurrences[index]--;
+                            onlyOnRight.add(e);
 
-                    if (remaining == 0) {
-                        break;
+                            if (--remaining == 0) {
+                                break;
+                            }
+                        }
                     }
                 }
             } else {
-                final Multiset<Short> bOccurrences = b.toMultiset();
+                final IntCounter bOccurrences = new IntCounter(Math.min(64, bSize));
 
-                short e = 0;
+                for (int i = 0; i < bSize; i++) {
+                    bOccurrences.add(b.get(i));
+                }
+
                 for (int i = 0, len = a.size(); i < len; i++) {
-                    e = a.get(i);
+                    final short e = a.get(i);
 
                     if (bOccurrences.remove(e)) {
                         common.add(e);
@@ -1087,15 +1096,17 @@ public sealed class Difference<L, R> permits KeyValueDifference {
                     }
                 }
 
-                for (int i = 0, len = b.size(); i < len; i++) {
-                    e = b.get(i);
+                if (bOccurrences.hasRemaining()) {
+                    for (int i = 0; i < bSize; i++) {
+                        final short e = b.get(i);
 
-                    if (bOccurrences.remove(e)) {
-                        onlyOnRight.add(e);
-                    }
+                        if (bOccurrences.remove(e)) {
+                            onlyOnRight.add(e);
 
-                    if (bOccurrences.isEmpty()) {
-                        break;
+                            if (!bOccurrences.hasRemaining()) {
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -1106,8 +1117,8 @@ public sealed class Difference<L, R> permits KeyValueDifference {
 
     /**
      * Compares two IntLists and identifies the differences between them.
-     * <p>
-     * This method creates a {@code Difference} object that contains:
+     *
+     * <p>This method creates a {@code Difference} object that contains:</p>
      * <ul>
      *   <li>Common elements: integer values that appear in both lists (considering occurrences)</li>
      *   <li>Left only: integer values that appear only in the first list</li>
@@ -1116,9 +1127,9 @@ public sealed class Difference<L, R> permits KeyValueDifference {
      *
      * <p>The comparison takes into account the number of occurrences of each value. For example,
      * if {@code 1} appears twice in the first list and once in the second list, the result will
-     * have one {@code 1} in common and one {@code 1} in left only.
+     * have one {@code 1} in common and one {@code 1} in left only.</p>
      *
-     * <p><b>Usage Examples:</b>
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * IntList a = IntList.of(1, 2, 3, 2);
      * IntList b = IntList.of(2, 3, 4, 3);
@@ -1149,11 +1160,15 @@ public sealed class Difference<L, R> permits KeyValueDifference {
         } else if (N.isEmpty(b)) {
             onlyOnLeft = a.copy();
         } else {
-            final Multiset<Integer> bOccurrences = b.toMultiset();
+            final int bSize = b.size();
+            final IntCounter bOccurrences = new IntCounter(Math.min(64, bSize));
 
-            int e = 0;
+            for (int i = 0; i < bSize; i++) {
+                bOccurrences.add(b.get(i));
+            }
+
             for (int i = 0, len = a.size(); i < len; i++) {
-                e = a.get(i);
+                final int e = a.get(i);
 
                 if (bOccurrences.remove(e)) {
                     common.add(e);
@@ -1162,15 +1177,17 @@ public sealed class Difference<L, R> permits KeyValueDifference {
                 }
             }
 
-            for (int i = 0, len = b.size(); i < len; i++) {
-                e = b.get(i);
+            if (bOccurrences.hasRemaining()) {
+                for (int i = 0; i < bSize; i++) {
+                    final int e = b.get(i);
 
-                if (bOccurrences.remove(e)) {
-                    onlyOnRight.add(e);
-                }
+                    if (bOccurrences.remove(e)) {
+                        onlyOnRight.add(e);
 
-                if (bOccurrences.isEmpty()) {
-                    break;
+                        if (!bOccurrences.hasRemaining()) {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -1180,8 +1197,8 @@ public sealed class Difference<L, R> permits KeyValueDifference {
 
     /**
      * Compares two LongLists and identifies the differences between them.
-     * <p>
-     * This method creates a {@code Difference} object that contains:
+     *
+     * <p>This method creates a {@code Difference} object that contains:</p>
      * <ul>
      *   <li>Common elements: long values that appear in both lists (considering occurrences)</li>
      *   <li>Left only: long values that appear only in the first list</li>
@@ -1190,9 +1207,9 @@ public sealed class Difference<L, R> permits KeyValueDifference {
      *
      * <p>The comparison takes into account the number of occurrences of each value. For example,
      * if {@code 1} appears twice in the first list and once in the second list, the result will
-     * have one {@code 1} in common and one {@code 1} in left only.
+     * have one {@code 1} in common and one {@code 1} in left only.</p>
      *
-     * <p><b>Usage Examples:</b>
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * LongList a = LongList.of(1L, 2L, 3L, 2L);
      * LongList b = LongList.of(2L, 3L, 4L, 3L);
@@ -1223,11 +1240,15 @@ public sealed class Difference<L, R> permits KeyValueDifference {
         } else if (N.isEmpty(b)) {
             onlyOnLeft = a.copy();
         } else {
-            final Multiset<Long> bOccurrences = b.toMultiset();
+            final int bSize = b.size();
+            final LongCounter bOccurrences = new LongCounter(Math.min(64, bSize));
 
-            long e = 0;
+            for (int i = 0; i < bSize; i++) {
+                bOccurrences.add(b.get(i));
+            }
+
             for (int i = 0, len = a.size(); i < len; i++) {
-                e = a.get(i);
+                final long e = a.get(i);
 
                 if (bOccurrences.remove(e)) {
                     common.add(e);
@@ -1236,15 +1257,17 @@ public sealed class Difference<L, R> permits KeyValueDifference {
                 }
             }
 
-            for (int i = 0, len = b.size(); i < len; i++) {
-                e = b.get(i);
+            if (bOccurrences.hasRemaining()) {
+                for (int i = 0; i < bSize; i++) {
+                    final long e = b.get(i);
 
-                if (bOccurrences.remove(e)) {
-                    onlyOnRight.add(e);
-                }
+                    if (bOccurrences.remove(e)) {
+                        onlyOnRight.add(e);
 
-                if (bOccurrences.isEmpty()) {
-                    break;
+                        if (!bOccurrences.hasRemaining()) {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -1258,10 +1281,9 @@ public sealed class Difference<L, R> permits KeyValueDifference {
      * <p>Float values are compared using {@link Float#equals(Object)} semantics (equivalent to
      * {@link Float#compare(float, float)}). As a result, {@code NaN} is considered equal to {@code NaN},
      * and {@code -0.0f} is not considered equal to {@code +0.0f}. Each occurrence of a value
-     * is tracked separately for accurate difference calculation.
+     * is tracked separately for accurate difference calculation.</p>
      *
-     * <p>
-     * This method creates a {@code Difference} object that contains:
+     * <p>This method creates a {@code Difference} object that contains:</p>
      * <ul>
      *   <li>Common elements: float values that appear in both lists (considering occurrences)</li>
      *   <li>Left only: float values that appear only in the first list</li>
@@ -1270,13 +1292,13 @@ public sealed class Difference<L, R> permits KeyValueDifference {
      *
      * <p>The comparison takes into account the number of occurrences of each value. For example,
      * if {@code 1} appears twice in the first list and once in the second list, the result will
-     * have one {@code 1} in common and one {@code 1} in left only.
+     * have one {@code 1} in common and one {@code 1} in left only.</p>
      *
-     * <p><b>{@code NaN} and signed zero.</b> Occurrences are counted after boxing, so a match follows
+     * <p><b>{@code NaN} and signed zero.</b> Occurrences are keyed by {@link Float#floatToIntBits(float)}, so a match follows
      * {@link Float#equals(Object)} rather than {@code ==}: two {@code NaN}s <i>do</i> match each other, and
-     * {@code +0.0} and {@code -0.0} do <i>not</i> match. Same rule as {@link FloatList#difference(FloatList)}.
+     * {@code +0.0} and {@code -0.0} do <i>not</i> match. Same rule as {@link FloatList#difference(FloatList)}.</p>
      *
-     * <p><b>Usage Examples:</b>
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * FloatList a = FloatList.of(1.0f, 2.0f, 3.0f, 2.0f);
      * FloatList b = FloatList.of(2.0f, 3.0f, 4.0f, 3.0f);
@@ -1307,28 +1329,34 @@ public sealed class Difference<L, R> permits KeyValueDifference {
         } else if (N.isEmpty(b)) {
             onlyOnLeft = a.copy();
         } else {
-            final Multiset<Float> bOccurrences = b.toMultiset();
+            final int bSize = b.size();
+            final IntCounter bOccurrences = new IntCounter(Math.min(64, bSize));
 
-            float e = 0;
+            for (int i = 0; i < bSize; i++) {
+                bOccurrences.add(Float.floatToIntBits(b.get(i)));
+            }
+
             for (int i = 0, len = a.size(); i < len; i++) {
-                e = a.get(i);
+                final float e = a.get(i);
 
-                if (bOccurrences.remove(e)) {
+                if (bOccurrences.remove(Float.floatToIntBits(e))) {
                     common.add(e);
                 } else {
                     onlyOnLeft.add(e);
                 }
             }
 
-            for (int i = 0, len = b.size(); i < len; i++) {
-                e = b.get(i);
+            if (bOccurrences.hasRemaining()) {
+                for (int i = 0; i < bSize; i++) {
+                    final float e = b.get(i);
 
-                if (bOccurrences.remove(e)) {
-                    onlyOnRight.add(e);
-                }
+                    if (bOccurrences.remove(Float.floatToIntBits(e))) {
+                        onlyOnRight.add(e);
 
-                if (bOccurrences.isEmpty()) {
-                    break;
+                        if (!bOccurrences.hasRemaining()) {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -1342,10 +1370,9 @@ public sealed class Difference<L, R> permits KeyValueDifference {
      * <p>Double values are compared using {@link Double#equals(Object)} semantics (equivalent to
      * {@link Double#compare(double, double)}). As a result, {@code NaN} is considered equal to {@code NaN},
      * and {@code -0.0d} is not considered equal to {@code +0.0d}. The method efficiently
-     * processes both lists while maintaining the original order of elements.
+     * processes both lists while maintaining the original order of elements.</p>
      *
-     * <p>
-     * This method creates a {@code Difference} object that contains:
+     * <p>This method creates a {@code Difference} object that contains:</p>
      * <ul>
      *   <li>Common elements: double values that appear in both lists (considering occurrences)</li>
      *   <li>Left only: double values that appear only in the first list</li>
@@ -1354,13 +1381,13 @@ public sealed class Difference<L, R> permits KeyValueDifference {
      *
      * <p>The comparison takes into account the number of occurrences of each value. For example,
      * if {@code 1} appears twice in the first list and once in the second list, the result will
-     * have one {@code 1} in common and one {@code 1} in left only.
+     * have one {@code 1} in common and one {@code 1} in left only.</p>
      *
-     * <p><b>{@code NaN} and signed zero.</b> Occurrences are counted after boxing, so a match follows
+     * <p><b>{@code NaN} and signed zero.</b> Occurrences are keyed by {@link Double#doubleToLongBits(double)}, so a match follows
      * {@link Double#equals(Object)} rather than {@code ==}: two {@code NaN}s <i>do</i> match each other, and
-     * {@code +0.0} and {@code -0.0} do <i>not</i> match. Same rule as {@link DoubleList#difference(DoubleList)}.
+     * {@code +0.0} and {@code -0.0} do <i>not</i> match. Same rule as {@link DoubleList#difference(DoubleList)}.</p>
      *
-     * <p><b>Usage Examples:</b>
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList a = DoubleList.of(1.0, 2.0, 3.0, 2.0);
      * DoubleList b = DoubleList.of(2.0, 3.0, 4.0, 3.0);
@@ -1391,28 +1418,34 @@ public sealed class Difference<L, R> permits KeyValueDifference {
         } else if (N.isEmpty(b)) {
             onlyOnLeft = a.copy();
         } else {
-            final Multiset<Double> bOccurrences = b.toMultiset();
+            final int bSize = b.size();
+            final LongCounter bOccurrences = new LongCounter(Math.min(64, bSize));
 
-            double e = 0;
+            for (int i = 0; i < bSize; i++) {
+                bOccurrences.add(Double.doubleToLongBits(b.get(i)));
+            }
+
             for (int i = 0, len = a.size(); i < len; i++) {
-                e = a.get(i);
+                final double e = a.get(i);
 
-                if (bOccurrences.remove(e)) {
+                if (bOccurrences.remove(Double.doubleToLongBits(e))) {
                     common.add(e);
                 } else {
                     onlyOnLeft.add(e);
                 }
             }
 
-            for (int i = 0, len = b.size(); i < len; i++) {
-                e = b.get(i);
+            if (bOccurrences.hasRemaining()) {
+                for (int i = 0; i < bSize; i++) {
+                    final double e = b.get(i);
 
-                if (bOccurrences.remove(e)) {
-                    onlyOnRight.add(e);
-                }
+                    if (bOccurrences.remove(Double.doubleToLongBits(e))) {
+                        onlyOnRight.add(e);
 
-                if (bOccurrences.isEmpty()) {
-                    break;
+                        if (!bOccurrences.hasRemaining()) {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -1421,20 +1454,303 @@ public sealed class Difference<L, R> permits KeyValueDifference {
     }
 
     /**
+     * Compact two-phase open-addressing primitive {@code int} frequency table (add all, then remove)
+     * used by primitive {@code Difference.of} overloads to avoid boxing and upfront over-allocation.
+     */
+    private static final class IntCounter {
+        private int[] keys;
+        private int[] counts;
+        private int mask;
+        private int size;
+        private int threshold;
+        private int zeroCount;
+        private int remaining;
+
+        IntCounter(final int expectedDistinct) {
+            final int cap = tableSizeFor(expectedDistinct);
+            keys = new int[cap];
+            counts = new int[cap];
+            mask = cap - 1;
+            threshold = cap >>> 1;
+        }
+
+        void add(final int key) {
+            remaining++;
+
+            if (key == 0) {
+                zeroCount++;
+                return;
+            }
+
+            int slot = mix(key) & mask;
+
+            while (true) {
+                final int k = keys[slot];
+
+                if (k == 0) {
+                    keys[slot] = key;
+                    counts[slot] = 1;
+
+                    if (++size >= threshold) {
+                        rehash();
+                    }
+
+                    return;
+                }
+
+                if (k == key) {
+                    counts[slot]++;
+                    return;
+                }
+
+                slot = (slot + 1) & mask;
+            }
+        }
+
+        boolean remove(final int key) {
+            if (remaining == 0) {
+                return false;
+            }
+
+            if (key == 0) {
+                if (zeroCount > 0) {
+                    zeroCount--;
+                    remaining--;
+                    return true;
+                }
+
+                return false;
+            }
+
+            int slot = mix(key) & mask;
+
+            while (true) {
+                final int k = keys[slot];
+
+                if (k == 0) {
+                    return false;
+                }
+
+                if (k == key) {
+                    if (counts[slot] > 0) {
+                        counts[slot]--;
+                        remaining--;
+                        return true;
+                    }
+
+                    return false;
+                }
+
+                slot = (slot + 1) & mask;
+            }
+        }
+
+        boolean hasRemaining() {
+            return remaining > 0;
+        }
+
+        private void rehash() {
+            final int oldCap = keys.length;
+
+            if (oldCap >= (1 << 30)) {
+                threshold = Integer.MAX_VALUE;
+                return;
+            }
+
+            final int newCap = oldCap << 1;
+            final int newMask = newCap - 1;
+            final int[] oldKeys = keys;
+            final int[] oldCounts = counts;
+            final int[] newKeys = new int[newCap];
+            final int[] newCounts = new int[newCap];
+
+            for (int i = 0; i < oldCap; i++) {
+                final int k = oldKeys[i];
+
+                if (k != 0) {
+                    int slot = mix(k) & newMask;
+
+                    while (newKeys[slot] != 0) {
+                        slot = (slot + 1) & newMask;
+                    }
+
+                    newKeys[slot] = k;
+                    newCounts[slot] = oldCounts[i];
+                }
+            }
+
+            keys = newKeys;
+            counts = newCounts;
+            mask = newMask;
+            threshold = newCap >>> 1;
+        }
+
+        private static int mix(final int k) {
+            final int h = k * 0x9E3779B9;
+            return h ^ (h >>> 16);
+        }
+
+        private static int tableSizeFor(final int expectedDistinct) {
+            final int target = Math.max(16, expectedDistinct);
+            final int shift = 32 - Integer.numberOfLeadingZeros(target - 1);
+            return shift >= 29 ? (1 << 30) : (1 << (shift + 1));
+        }
+    }
+
+    /**
+     * Compact two-phase open-addressing primitive {@code long} frequency table (add all, then remove)
+     * used by primitive {@code Difference.of} overloads to avoid boxing and upfront over-allocation.
+     */
+    private static final class LongCounter {
+        private long[] keys;
+        private int[] counts;
+        private int mask;
+        private int size;
+        private int threshold;
+        private int zeroCount;
+        private int remaining;
+
+        LongCounter(final int expectedDistinct) {
+            final int cap = IntCounter.tableSizeFor(expectedDistinct);
+            keys = new long[cap];
+            counts = new int[cap];
+            mask = cap - 1;
+            threshold = cap >>> 1;
+        }
+
+        void add(final long key) {
+            remaining++;
+
+            if (key == 0L) {
+                zeroCount++;
+                return;
+            }
+
+            int slot = mix(key) & mask;
+
+            while (true) {
+                final long k = keys[slot];
+
+                if (k == 0L) {
+                    keys[slot] = key;
+                    counts[slot] = 1;
+
+                    if (++size >= threshold) {
+                        rehash();
+                    }
+
+                    return;
+                }
+
+                if (k == key) {
+                    counts[slot]++;
+                    return;
+                }
+
+                slot = (slot + 1) & mask;
+            }
+        }
+
+        boolean remove(final long key) {
+            if (remaining == 0) {
+                return false;
+            }
+
+            if (key == 0L) {
+                if (zeroCount > 0) {
+                    zeroCount--;
+                    remaining--;
+                    return true;
+                }
+
+                return false;
+            }
+
+            int slot = mix(key) & mask;
+
+            while (true) {
+                final long k = keys[slot];
+
+                if (k == 0L) {
+                    return false;
+                }
+
+                if (k == key) {
+                    if (counts[slot] > 0) {
+                        counts[slot]--;
+                        remaining--;
+                        return true;
+                    }
+
+                    return false;
+                }
+
+                slot = (slot + 1) & mask;
+            }
+        }
+
+        boolean hasRemaining() {
+            return remaining > 0;
+        }
+
+        private void rehash() {
+            final int oldCap = keys.length;
+
+            if (oldCap >= (1 << 30)) {
+                threshold = Integer.MAX_VALUE;
+                return;
+            }
+
+            final int newCap = oldCap << 1;
+            final int newMask = newCap - 1;
+            final long[] oldKeys = keys;
+            final int[] oldCounts = counts;
+            final long[] newKeys = new long[newCap];
+            final int[] newCounts = new int[newCap];
+
+            for (int i = 0; i < oldCap; i++) {
+                final long k = oldKeys[i];
+
+                if (k != 0L) {
+                    int slot = mix(k) & newMask;
+
+                    while (newKeys[slot] != 0L) {
+                        slot = (slot + 1) & newMask;
+                    }
+
+                    newKeys[slot] = k;
+                    newCounts[slot] = oldCounts[i];
+                }
+            }
+
+            keys = newKeys;
+            counts = newCounts;
+            mask = newMask;
+            threshold = newCap >>> 1;
+        }
+
+        private static int mix(final long k) {
+            long h = k * 0x9E3779B97F4A7C15L;
+            h ^= h >>> 32;
+            return (int) (h ^ (h >>> 16));
+        }
+    }
+
+    /**
      * Returns the elements that are common to both collections/arrays.
-     * <p>
-     * These are elements that appear in both the left (first) and right (second) collections.
+     *
+     * <p>These are elements that appear in both the left (first) and right (second) collections.
      * The number of occurrences in the result corresponds to the minimum number of occurrences
      * in either collection. For example, if an element appears 3 times in the first collection
-     * and 2 times in the second, it will appear 2 times in the common elements.
+     * and 2 times in the second, it will appear 2 times in the common elements.</p>
      *
      * <p>For collection/array comparisons the returned collection maintains the order of elements
      * as they appear in the first collection. For the single-map / single-bean {@link MapDifference}
      * and {@link BeanDifference} comparisons the returned value is instead a map of the common
      * entries/properties; for their collection-based comparisons it is a {@code List} of the
-     * maps/beans matched on both sides.
+     * maps/beans matched on both sides.</p>
      *
-     * <p><b>Usage Examples:</b>
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * List<String> list1 = Arrays.asList("a", "b", "c", "b");
      * List<String> list2 = Arrays.asList("b", "c", "d", "c");
@@ -1453,19 +1769,19 @@ public sealed class Difference<L, R> permits KeyValueDifference {
 
     /**
      * Returns the elements that exist only in the left (first) collection/array.
-     * <p>
-     * These are elements that appear in the first collection but not in the second collection,
+     *
+     * <p>These are elements that appear in the first collection but not in the second collection,
      * or elements that appear more frequently in the first collection than in the second.
      * For example, if an element appears 5 times in the first collection and 2 times in the
-     * second collection, it will appear 3 times in the left-only elements.
+     * second collection, it will appear 3 times in the left-only elements.</p>
      *
      * <p>For collection/array comparisons the returned collection maintains the order of elements
      * as they appear in the first collection. For the single-map / single-bean {@link MapDifference}
      * and {@link BeanDifference} comparisons the returned value is instead a map of the
      * entries/properties present only on the left; for their collection-based comparisons it is a
-     * {@code List} of the maps/beans matched only on the left.
+     * {@code List} of the maps/beans matched only on the left.</p>
      *
-     * <p><b>Usage Examples:</b>
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * List<String> list1 = Arrays.asList("a", "b", "c", "b");
      * List<String> list2 = Arrays.asList("b", "c", "d", "c");
@@ -1484,23 +1800,23 @@ public sealed class Difference<L, R> permits KeyValueDifference {
 
     /**
      * Returns the elements that exist only in the right (second) collection/array.
-     * <p>
-     * These are elements that appear in the second collection but not in the first collection,
+     *
+     * <p>These are elements that appear in the second collection but not in the first collection,
      * or elements that appear more frequently in the second collection than in the first.
      * For example, if an element appears 2 times in the first collection and 5 times in the
-     * second collection, it will appear 3 times in the right-only elements.
+     * second collection, it will appear 3 times in the right-only elements.</p>
      *
      * <p>For collection/array comparisons the returned collection maintains the order of elements
      * as they appear in the second collection. For the single-map / single-bean {@link MapDifference}
      * and {@link BeanDifference} comparisons the returned value is instead a map of the
      * entries/properties present only on the right; for their collection-based comparisons it is a
-     * {@code List} of the maps/beans matched only on the right.
+     * {@code List} of the maps/beans matched only on the right.</p>
      *
      * <p>When several right-hand elements compare equal, the count is exact but the identities are not:
      * the instances reported are the earliest equal occurrences in the second collection, not specifically
-     * the ones left over after matching. This is only observable for equal-but-distinct instances.
+     * the ones left over after matching. This is only observable for equal-but-distinct instances.</p>
      *
-     * <p><b>Usage Examples:</b>
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * List<String> list1 = Arrays.asList("a", "b", "c", "b");
      * List<String> list2 = Arrays.asList("b", "c", "d", "c");
@@ -1519,8 +1835,8 @@ public sealed class Difference<L, R> permits KeyValueDifference {
 
     /**
      * Checks whether the two compared collections/arrays contain exactly the same elements with the same occurrences.
-     * <p>
-     * This method returns {@code true} if and only if:
+     *
+     * <p>This method returns {@code true} if and only if:</p>
      * <ul>
      *   <li>Both onlyOnLeft and onlyOnRight collections are empty</li>
      *   <li>All elements from both input collections are in the common elements</li>
@@ -1528,9 +1844,9 @@ public sealed class Difference<L, R> permits KeyValueDifference {
      *
      * <p>Note that element order is not considered - only the presence and count of each element matters.
      * For example, [1, 2, 3] and [3, 2, 1] would be considered equal, but [1, 2, 2] and [1, 2, 3]
-     * would not be equal.
+     * would not be equal.</p>
      *
-     * <p><b>Usage Examples:</b>
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * List<String> list1 = Arrays.asList("a", "b", "c");
      * List<String> list2 = Arrays.asList("c", "b", "a");
@@ -1591,8 +1907,8 @@ public sealed class Difference<L, R> permits KeyValueDifference {
 
     /**
      * Compares this {@code Difference} object with another object for equality.
-     * <p>
-     * Two {@code Difference} objects are considered equal if they have the same:
+     *
+     * <p>Two {@code Difference} objects are considered equal if they have the same:</p>
      * <ul>
      *   <li>Common elements (compared using equals)</li>
      *   <li>Left-only elements (compared using equals)</li>
@@ -1602,9 +1918,9 @@ public sealed class Difference<L, R> permits KeyValueDifference {
      * <p>This method properly handles {@code null} values and ensures type safety by checking
      * that the compared object is also a {@code Difference} instance. A {@link KeyValueDifference}
      * ({@link MapDifference} or {@link BeanDifference}) is never equal to a plain {@code Difference},
-     * even when all three containers are equal, because it also carries {@link KeyValueDifference#differentValues()}.
+     * even when all three containers are equal, because it also carries {@link KeyValueDifference#differentValues()}.</p>
      *
-     * <p><b>Usage Examples:</b>
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Difference<List<String>, List<String>> diff1 = Difference.of(Arrays.asList("a", "b"), Arrays.asList("a", "c"));
      * Difference<List<String>, List<String>> diff2 = Difference.of(Arrays.asList("a", "b"), Arrays.asList("a", "c"));
@@ -1634,16 +1950,16 @@ public sealed class Difference<L, R> permits KeyValueDifference {
 
     /**
      * Returns a hash code value for this {@code Difference} object.
-     * <p>
-     * The hash code is computed based on the hash codes of the common elements,
+     *
+     * <p>The hash code is computed based on the hash codes of the common elements,
      * left-only elements, and right-only elements. This ensures that two {@code Difference}
      * objects that are equal according to the {@link #equals(Object)} method will have
-     * the same hash code.
+     * the same hash code.</p>
      *
      * <p>The implementation uses a standard hash code calculation pattern with a prime
-     * number (31) to combine the hash codes of the three components.
+     * number (31) to combine the hash codes of the three components.</p>
      *
-     * <p><b>Usage Examples:</b>
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Difference<List<String>, List<String>> diff = Difference.of(Arrays.asList("a", "b"), Arrays.asList("a", "c"));
      * int hash = diff.hashCode();  // returns consistent with equals()
@@ -1662,8 +1978,8 @@ public sealed class Difference<L, R> permits KeyValueDifference {
 
     /**
      * Returns a string representation of this {@code Difference} object.
-     * <p>
-     * The string representation includes:
+     *
+     * <p>The string representation includes:</p>
      * <ul>
      *   <li>The result of {@link #areEqual()}</li>
      *   <li>The common elements</li>
@@ -1671,11 +1987,11 @@ public sealed class Difference<L, R> permits KeyValueDifference {
      *   <li>The right-only elements</li>
      * </ul>
      *
-     * <p>Format: {@code {areEqual=<boolean>, common=<common>, onlyOnLeft=<onlyOnLeft>, onlyOnRight=<onlyOnRight>}}
+     * <p>Format: {@code {areEqual=<boolean>, common=<common>, onlyOnLeft=<onlyOnLeft>, onlyOnRight=<onlyOnRight>}}</p>
      *
-     * <p>This method is useful for debugging and logging purposes.
+     * <p>This method is useful for debugging and logging purposes.</p>
      *
-     * <p><b>Usage Examples:</b>
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Difference<List<String>, List<String>> diff = Difference.of(Arrays.asList("a", "b"), Arrays.asList("a", "c"));
      * String str = diff.toString();  // returns "{areEqual=false, common=[a], onlyOnLeft=[b], onlyOnRight=[c]}"
@@ -1691,11 +2007,11 @@ public sealed class Difference<L, R> permits KeyValueDifference {
     /**
      * Abstract base class for comparing key-value structures (maps or beans) that provides additional
      * functionality beyond basic difference comparison.
-     * <p>
-     * In addition to the standard difference operations (common, left-only, right-only), this class
-     * identifies entries/properties that exist in both structures but have different values.
      *
-     * <p>This class serves as the base for:
+     * <p>In addition to the standard difference operations (common, left-only, right-only), this class
+     * identifies entries/properties that exist in both structures but have different values.</p>
+     *
+     * <p>This class serves as the base for:</p>
      * <ul>
      *   <li>{@link MapDifference} - for comparing maps</li>
      *   <li>{@link BeanDifference} - for comparing Java beans</li>
@@ -1739,14 +2055,14 @@ public sealed class Difference<L, R> permits KeyValueDifference {
 
         /**
          * Returns the entries/properties that exist in both structures but have different values.
-         * <p>
-         * For maps, this returns a map where:
+         *
+         * <p>For maps, this returns a map where:</p>
          * <ul>
          *   <li>Keys are the keys present in both maps whose values are not equivalent</li>
          *   <li>Values are {@link Pair} objects containing the values from the left and right maps</li>
          * </ul>
          *
-         * <p>For beans, this returns a map where:
+         * <p>For beans, this returns a map where:</p>
          * <ul>
          *   <li>Keys are the property names that exist in both beans but whose values are not equivalent</li>
          *   <li>Values are {@link Pair} objects containing the property values from the left and right beans</li>
@@ -1774,17 +2090,17 @@ public sealed class Difference<L, R> permits KeyValueDifference {
 
         /**
          * Checks whether the two compared structures have exactly the same entries/properties with the same values.
-         * <p>
-         * This method returns {@code true} if and only if:
+         *
+         * <p>This method returns {@code true} if and only if:</p>
          * <ul>
          *   <li>Both structures have no entries/properties that exist only in one structure (onlyOnLeft and onlyOnRight are empty)</li>
          *   <li>There are no entries/properties with different values (differentValues is empty)</li>
          * </ul>
          *
          * <p>This is a stricter equality check than the parent class's {@link Difference#areEqual()} method,
-         * as it also considers whether any entries/properties have different values.
+         * as it also considers whether any entries/properties have different values.</p>
          *
-         * <p><b>Usage Examples:</b>
+         * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * Map<String, Integer> map1 = Map.of("a", 1, "b", 2);
          * Map<String, Integer> map2 = Map.of("a", 1, "b", 3);
@@ -1804,8 +2120,8 @@ public sealed class Difference<L, R> permits KeyValueDifference {
 
         /**
          * Compares this {@code KeyValueDifference} object with another object for equality.
-         * <p>
-         * Two {@code KeyValueDifference} objects are considered equal if they have the same:
+         *
+         * <p>Two {@code KeyValueDifference} objects are considered equal if they have the same:</p>
          * <ul>
          *   <li>Common entries/properties</li>
          *   <li>Left-only entries/properties</li>
@@ -1813,7 +2129,7 @@ public sealed class Difference<L, R> permits KeyValueDifference {
          *   <li>Entries/properties with different values</li>
          * </ul>
          *
-         * <p><b>Usage Examples:</b>
+         * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * Map<String, Integer> map1 = Map.of("a", 1);
          * Map<String, Integer> map2 = Map.of("a", 2);
@@ -1849,8 +2165,8 @@ public sealed class Difference<L, R> permits KeyValueDifference {
 
         /**
          * Returns a hash code value for this {@code KeyValueDifference} object.
-         * <p>
-         * The hash code is computed based on the hash codes of:
+         *
+         * <p>The hash code is computed based on the hash codes of:</p>
          * <ul>
          *   <li>Common entries/properties</li>
          *   <li>Left-only entries/properties</li>
@@ -1858,7 +2174,7 @@ public sealed class Difference<L, R> permits KeyValueDifference {
          *   <li>Entries/properties with different values</li>
          * </ul>
          *
-         * <p><b>Usage Examples:</b>
+         * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * Map<String, Integer> map1 = Map.of("a", 1);
          * Map<String, Integer> map2 = Map.of("a", 2);
@@ -1880,8 +2196,8 @@ public sealed class Difference<L, R> permits KeyValueDifference {
 
         /**
          * Returns a string representation of this {@code KeyValueDifference} object.
-         * <p>
-         * The string representation includes:
+         *
+         * <p>The string representation includes:</p>
          * <ul>
          *   <li>The result of {@link #areEqual()}</li>
          *   <li>The common entries/properties</li>
@@ -1890,9 +2206,9 @@ public sealed class Difference<L, R> permits KeyValueDifference {
          *   <li>The entries/properties with different values</li>
          * </ul>
          *
-         * <p>Format: {@code {areEqual=<boolean>, common=<common>, onlyOnLeft=<onlyOnLeft>, onlyOnRight=<onlyOnRight>, differentValues=<diffValues>}}
+         * <p>Format: {@code {areEqual=<boolean>, common=<common>, onlyOnLeft=<onlyOnLeft>, onlyOnRight=<onlyOnRight>, differentValues=<diffValues>}}</p>
          *
-         * <p><b>Usage Examples:</b>
+         * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * Map<String, Integer> map1 = Map.of("a", 1, "b", 2);
          * Map<String, Integer> map2 = Map.of("a", 1, "b", 3);
@@ -1912,12 +2228,12 @@ public sealed class Difference<L, R> permits KeyValueDifference {
     /**
      * Represents the difference between two maps, providing detailed comparison results including
      * common entries, entries unique to each map, and entries with different values.
-     * <p>
-     * This class extends {@link KeyValueDifference} to provide map-specific comparison functionality.
-     * It can compare maps with different key and value types, and supports custom value equivalence
-     * predicates for flexible comparison logic.
      *
-     * <p>The comparison results include:
+     * <p>This class extends {@link KeyValueDifference} to provide map-specific comparison functionality.
+     * It can compare maps with different key and value types, and supports custom value equivalence
+     * predicates for flexible comparison logic.</p>
+     *
+     * <p>The comparison results include:</p>
      * <ul>
      *   <li>Common entries: Key-value pairs that exist in both maps with equal values</li>
      *   <li>Left-only entries: Key-value pairs that exist only in the first map</li>
@@ -1977,18 +2293,18 @@ public sealed class Difference<L, R> permits KeyValueDifference {
          * {@code hashCode}: whenever map2's key equality is <i>coarser</i> than {@code equals} the two
          * disagree and the same entry is filed twice - once in {@code common} (or {@code differentValues})
          * and again in {@code onlyOnRight}. A plain natural-ordering {@code TreeMap<BigDecimal>} is enough to
-         * trigger it, since {@code 2.0} and {@code 2.00} compare equal but are not {@code equals}.
+         * trigger it, since {@code 2.0} and {@code 2.00} compare equal but are not {@code equals}.</p>
          *
          * <p>The tracker therefore mirrors map2: a {@code SortedMap}'s comparator (a {@code null} comparator
          * means natural ordering, which {@code TreeSet} accepts) and identity for an {@code IdentityHashMap}.
          * Only keys that map2 has already accepted are added, so its comparator is never handed a key it
-         * rejected.
+         * rejected.</p>
          *
          * <p>Every other conforming {@link Map} defines {@code containsKey} through {@code equals}/
          * {@code hashCode} - the same relation the result maps use - so for those this returns {@code null}
          * and the callers fall back to probing {@code common}/{@code differentValues} directly. That keeps
          * the overwhelmingly common case allocation-free: measured on two 200k-entry {@code HashMap}s, always
-         * allocating a tracker raised the per-call allocation from 11.6 MB to 18.2 MB.
+         * allocating a tracker raised the per-call allocation from 11.6 MB to 18.2 MB.</p>
          *
          * <p>A map that hides a coarser relation behind a class this method cannot recognise gets no tracker:
          * {@code Collections.unmodifiableMap(someTreeMap)} and {@code ImmutableMap.wrap(someTreeMap)} both
@@ -1996,7 +2312,7 @@ public sealed class Difference<L, R> permits KeyValueDifference {
          * type whose backing map can be reached portably. Those are not repaired here; they are caught after
          * the fact by {@link #checkConsumedRightEntries(int, int, Map)}, and the fix for a caller is to use
          * the sorted view ({@link Collections#unmodifiableSortedMap(SortedMap)},
-         * {@link ImmutableSortedMap#wrap(SortedMap)}), which this method does recognise.
+         * {@link ImmutableSortedMap#wrap(SortedMap)}), which this method does recognise.</p>
          *
          * @param map2 the right-hand map whose key equality is to be mirrored
          * @return an empty set that answers membership the way {@code map2} does, or {@code null} when
@@ -2076,9 +2392,9 @@ public sealed class Difference<L, R> permits KeyValueDifference {
          * because nothing was consumed - both entries were headed for the same bucket.</p>
          *
          * @param considered the number of entries of that input the comparison looked at
-         * @param buckets the result containers those entries were distributed into
          * @param which {@code "first"} or {@code "second"}, for the message
          * @param source the input map, named in the message
+         * @param buckets the result containers those entries were distributed into
          * @throws IllegalArgumentException if the buckets hold fewer entries than were considered
          */
         private static void checkNoEntriesCollapsed(final int considered, final String which, final Map<?, ?> source, final Map<?, ?>... buckets)
@@ -2100,8 +2416,8 @@ public sealed class Difference<L, R> permits KeyValueDifference {
 
         /**
          * Compares two maps and identifies the differences between them using default equality comparison for values.
-         * <p>
-         * This method creates a {@code MapDifference} object that contains:
+         *
+         * <p>This method creates a {@code MapDifference} object that contains:</p>
          * <ul>
          *   <li>Common entries: Key-value pairs present in both maps with equal values</li>
          *   <li>Left-only entries: Key-value pairs present only in the first map</li>
@@ -2112,14 +2428,14 @@ public sealed class Difference<L, R> permits KeyValueDifference {
          * <p>Values are compared with {@link N#deepEquals(Object, Object)}, so array-valued entries are matched
          * by content (including nested arrays) rather than by reference; use
          * {@link #ofByValues(Map, Map, BiPredicate)} to supply a different value equivalence. Null values are
-         * handled correctly - if both maps have a {@code null} value for the same key, it's considered a common entry.
+         * handled correctly - if both maps have a {@code null} value for the same key, it's considered a common entry.</p>
          *
          * <p>Which keys count as "the same key" is decided by {@code map2}: every key of {@code map1} is
          * looked up in {@code map2}, so a {@code SortedMap} whose comparator is inconsistent with
          * {@code equals} matches by that comparator. A plain {@code TreeMap<BigDecimal>}, for instance,
          * treats {@code 2.0} and {@code 2.00} as one key. The result maps are hash-based and keyed by
          * {@code equals}/{@code hashCode}, so they report whichever key object {@code map1} (or, for
-         * {@code onlyOnRight}, {@code map2}) actually stores.
+         * {@code onlyOnRight}, {@code map2}) actually stores.</p>
          *
          * <p><b>Both maps must agree on what "the same key" means, and a {@code SortedMap}/
          * {@code IdentityHashMap} must expose that through its type.</b> When they do not, no consistent
@@ -2146,7 +2462,7 @@ public sealed class Difference<L, R> permits KeyValueDifference {
          *       maps are keyed by {@code equals}/{@code hashCode}, the same key then appears in two of them.</li>
          * </ul>
          *
-         * <p>The order of entries in the result maps depends on the input map types:
+         * <p>The order of entries in the result maps depends on the input map types:</p>
          * <ul>
          *   <li>If either input map is a {@link LinkedHashMap} or {@link SortedMap}, results use {@link LinkedHashMap}</li>
          *   <li>Otherwise, results use {@link HashMap}</li>
@@ -2168,7 +2484,7 @@ public sealed class Difference<L, R> permits KeyValueDifference {
          * factories declared on {@link Difference}, so a call written with bare {@code null} literals -
          * {@code MapDifference.of(null, null)} - is ambiguous between them and does not compile. Give the
          * arguments a type ({@code MapDifference.of((Map<K, V>) null, (Map<K, V>) null)}) or pass typed
-         * variables; both maps may be {@code null} at run time.
+         * variables; both maps may be {@code null} at run time.</p>
          *
          * @param <CK> the common key type shared by both maps
          * @param <K1> the key type of the first map (must extend CK)
@@ -2201,8 +2517,8 @@ public sealed class Difference<L, R> permits KeyValueDifference {
 
         /**
          * Compares two maps and identifies the differences between them, considering only specified keys.
-         * <p>
-         * This method creates a {@code MapDifference} object that contains:
+         *
+         * <p>This method creates a {@code MapDifference} object that contains:</p>
          * <ul>
          *   <li>Common entries: Key-value pairs for the specified keys that exist in both maps with equal values</li>
          *   <li>Left-only entries: Key-value pairs for the specified keys that exist only in the first map</li>
@@ -2211,13 +2527,13 @@ public sealed class Difference<L, R> permits KeyValueDifference {
          * </ul>
          *
          * <p>Only the keys present in the {@code keysToCompare} collection are considered for comparison.
-         * Keys not in this collection are ignored, even if they exist in either or both maps.
+         * Keys not in this collection are ignored, even if they exist in either or both maps.</p>
          *
          * <p>If {@code keysToCompare} is {@code null} or empty, all keys from both maps are compared (equivalent
-         * to calling {@link #of(Map, Map)}).
+         * to calling {@link #of(Map, Map)}).</p>
          *
          * <p>Values are compared with {@link N#deepEquals(Object, Object)}, so array-valued entries are matched
-         * by content (including nested arrays) rather than by reference.
+         * by content (including nested arrays) rather than by reference.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -2275,8 +2591,8 @@ public sealed class Difference<L, R> permits KeyValueDifference {
          * <p>The name is not {@code of} because three-argument {@code of} overloads taking a key/property
          * selection and taking a value equivalence would be mutually ambiguous for a {@code null}
          * argument, which the selection overload documents as "compare everything".</p>
-         * <p>
-         * This method creates a {@code MapDifference} object that contains:
+         *
+         * <p>This method creates a {@code MapDifference} object that contains:</p>
          * <ul>
          *   <li>Common entries: Key-value pairs present in both maps with equivalent values (according to the predicate)</li>
          *   <li>Left-only entries: Key-value pairs present only in the first map</li>
@@ -2284,7 +2600,7 @@ public sealed class Difference<L, R> permits KeyValueDifference {
          *   <li>Different values: Keys present in both maps but with non-equivalent values</li>
          * </ul>
          *
-         * <p>The {@code valueEquivalence} predicate allows for custom comparison logic. This is useful when:
+         * <p>The {@code valueEquivalence} predicate allows for custom comparison logic. This is useful when:</p>
          * <ul>
          *   <li>Values need fuzzy matching (e.g., floating-point comparison with tolerance)</li>
          *   <li>Only certain fields of complex objects should be compared</li>
@@ -2345,8 +2661,8 @@ public sealed class Difference<L, R> permits KeyValueDifference {
          * <p>The name is not {@code of} because three-argument {@code of} overloads taking a key/property
          * selection and taking a value equivalence would be mutually ambiguous for a {@code null}
          * argument, which the selection overload documents as "compare everything".</p>
-         * <p>
-         * This method creates a {@code MapDifference} object that contains:
+         *
+         * <p>This method creates a {@code MapDifference} object that contains:</p>
          * <ul>
          *   <li>Common entries: Key-value pairs present in both maps with equivalent values (according to the predicate)</li>
          *   <li>Left-only entries: Key-value pairs present only in the first map</li>
@@ -2354,14 +2670,14 @@ public sealed class Difference<L, R> permits KeyValueDifference {
          *   <li>Different values: Keys present in both maps but with non-equivalent values</li>
          * </ul>
          *
-         * <p>The {@code valueEquivalence} TriPredicate receives three parameters:
+         * <p>The {@code valueEquivalence} TriPredicate receives three parameters:</p>
          * <ol>
          *   <li>The key from the first map</li>
          *   <li>The value from the first map</li>
          *   <li>The value from the second map</li>
          * </ol>
          *
-         * <p>This allows for key-dependent comparison logic. For example:
+         * <p>This allows for key-dependent comparison logic. For example:</p>
          * <ul>
          *   <li>Different tolerance levels for different numeric keys</li>
          *   <li>Case-sensitive comparison for some keys, case-insensitive for others</li>
@@ -2426,9 +2742,9 @@ public sealed class Difference<L, R> permits KeyValueDifference {
          * <p>The name is not {@code of} because three-argument {@code of} overloads taking a key/property
          * selection and taking a value equivalence would be mutually ambiguous for a {@code null}
          * argument, which the selection overload documents as "compare everything".</p>
-         * <p>
-         * This method combines the functionality of key filtering and custom value comparison.
-         * It creates a {@code MapDifference} object that contains:
+         *
+         * <p>This method combines the functionality of key filtering and custom value comparison.
+         * It creates a {@code MapDifference} object that contains:</p>
          * <ul>
          *   <li>Common entries: Key-value pairs for specified keys with equivalent values</li>
          *   <li>Left-only entries: Key-value pairs for specified keys that exist only in the first map</li>
@@ -2436,9 +2752,9 @@ public sealed class Difference<L, R> permits KeyValueDifference {
          *   <li>Different values: Specified keys that exist in both maps but with non-equivalent values</li>
          * </ul>
          *
-         * <p>The comparison process:
+         * <p>The comparison process:</p>
          * <ol>
-         *   <li>Only keys in {@code keysToCompare} are considered (if {@code null}, all keys are compared)</li>
+         *   <li>Only keys in {@code keysToCompare} are considered (if {@code null} or empty, all keys are compared)</li>
          *   <li>For each key, values are compared using the {@code valueEquivalence} predicate</li>
          *   <li>The predicate receives the key and both values, allowing key-dependent comparison</li>
          * </ol>
@@ -2698,12 +3014,12 @@ public sealed class Difference<L, R> permits KeyValueDifference {
         /**
          * Compares two collections of maps with the same key and value types, identifying common maps,
          * maps unique to each collection, and maps with different values.
-         * <p>
-         * This method is designed for comparing collections of maps where each map represents an entity
-         * or record. Maps are matched between collections using the provided {@code idExtractor} function,
-         * which extracts a unique identifier from each map.
          *
-         * <p>The comparison results include:
+         * <p>This method is designed for comparing collections of maps where each map represents an entity
+         * or record. Maps are matched between collections using the provided {@code idExtractor} function,
+         * which extracts a unique identifier from each map.</p>
+         *
+         * <p>The comparison results include:</p>
          * <ul>
          *   <li>Common: Maps that exist in both collections with identical key-value pairs</li>
          *   <li>Left-only: Maps that exist only in the first collection</li>
@@ -2752,12 +3068,12 @@ public sealed class Difference<L, R> permits KeyValueDifference {
         /**
          * Compares two collections of maps with the same key and value types, considering only specified keys
          * when comparing individual maps.
-         * <p>
-         * This method extends the functionality of {@link #of(Collection, Collection, Function)} by allowing
-         * you to specify which keys should be compared when determining if two maps with the same ID have
-         * different values.
          *
-         * <p>The comparison process:
+         * <p>This method extends the functionality of {@link #of(Collection, Collection, Function)} by allowing
+         * you to specify which keys should be compared when determining if two maps with the same ID have
+         * different values.</p>
+         *
+         * <p>The comparison process:</p>
          * <ol>
          *   <li>Maps are matched between collections using the {@code idExtractor}</li>
          *   <li>When comparing matched maps, only the keys in {@code keysToCompare} are considered</li>
@@ -2809,13 +3125,13 @@ public sealed class Difference<L, R> permits KeyValueDifference {
         /**
          * Compares two collections of maps with potentially different key and value types, using separate
          * ID extractors for each collection.
-         * <p>
-         * This method is useful when comparing collections of maps that represent similar entities but
+         *
+         * <p>This method is useful when comparing collections of maps that represent similar entities but
          * may have different structures. For example, comparing API responses from different versions
-         * or comparing data from different sources.
+         * or comparing data from different sources.</p>
          *
          * <p>The comparison matches maps between collections based on the IDs extracted by the respective
-         * ID extractors. Maps with the same ID are compared to identify differences in their key-value pairs.
+         * ID extractors. Maps with the same ID are compared to identify differences in their key-value pairs.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -2871,15 +3187,15 @@ public sealed class Difference<L, R> permits KeyValueDifference {
         /**
          * Compares two collections of maps with potentially different types, using separate ID extractors
          * and considering only specified keys during comparison.
-         * <p>
-         * This is the most flexible comparison method, combining:
+         *
+         * <p>This is the most flexible comparison method, combining:</p>
          * <ul>
          *   <li>Support for different map structures via separate ID extractors</li>
          *   <li>Selective key comparison via {@code keysToCompare}</li>
          *   <li>Type flexibility with different key/value types for each collection</li>
          * </ul>
          *
-         * <p>The comparison process:
+         * <p>The comparison process:</p>
          * <ol>
          *   <li>Maps from collection A are matched with maps from collection B using their extracted IDs</li>
          *   <li>For matched maps, only the keys specified in {@code keysToCompare} are compared</li>
@@ -2977,11 +3293,11 @@ public sealed class Difference<L, R> permits KeyValueDifference {
                 Collection<CK> keySelection = null;
 
                 for (final Map.Entry<K, Map<? extends K1, ? extends V1>> entry : beanMapA.entrySet()) {
+                    final K key = entry.getKey();
                     mapA = (Map<K1, V1>) entry.getValue();
+                    mapB = (Map<K2, V2>) beanMapB.get(key);
 
-                    if (beanMapB.containsKey(entry.getKey())) {
-                        mapB = (Map<K2, V2>) beanMapB.get(entry.getKey());
-
+                    if (mapB != null || beanMapB.containsKey(key)) {
                         if (keySelection == null) {
                             keySelection = N.isEmpty(keysToCompare) || keysToCompare instanceof Set ? keysToCompare : new HashSet<>(keysToCompare);
                         }
@@ -2995,7 +3311,7 @@ public sealed class Difference<L, R> permits KeyValueDifference {
                         if (mapDiff.areEqual()) {
                             common.add(mapA);
                         } else {
-                            differentValues.put(entry.getKey(), mapDiff);
+                            differentValues.put(key, mapDiff);
                         }
                     } else {
                         onlyOnLeft.add(mapA);
@@ -3016,18 +3332,18 @@ public sealed class Difference<L, R> permits KeyValueDifference {
     /**
      * Represents the difference between two Java beans, providing detailed comparison results including
      * common properties, properties unique to each bean, and properties with different values.
-     * <p>
-     * This class extends {@link KeyValueDifference} to provide bean-specific comparison functionality.
+     *
+     * <p>This class extends {@link KeyValueDifference} to provide bean-specific comparison functionality.
      * It uses reflection to compare bean properties and supports various comparison options including
-     * custom value equivalence predicates and selective property comparison.
+     * custom value equivalence predicates and selective property comparison.</p>
      *
      * <p>When comparing all properties, fuzzy name matching must map distinct, non-ignored properties of the
      * first bean to distinct properties of the second bean. Exact canonical names take precedence over fuzzy matches;
      * a fuzzy property whose target has an exact match is reported as left-only. Remaining ambiguous many-to-one correspondence is rejected
      * with {@link IllegalArgumentException}, even when the values are equal or {@code null}. Explicit property
-     * selections may use multiple aliases for the same property and are compared under each requested name.
+     * selections may use multiple aliases for the same property and are compared under each requested name.</p>
      *
-     * <p>The comparison results include:
+     * <p>The comparison results include:</p>
      * <ul>
      *   <li>Common properties: Properties that exist in both beans with equal values</li>
      *   <li>Left-only properties: Properties that exist only in the first bean</li>
@@ -3035,7 +3351,7 @@ public sealed class Difference<L, R> permits KeyValueDifference {
      *   <li>Different values: Properties that exist in both beans but with different values</li>
      * </ul>
      *
-     * <p>Special handling:
+     * <p>Special handling:</p>
      * <ul>
      *   <li>Properties annotated with {@code @DiffIgnore} are excluded from comparison</li>
      *   <li>When comparing all properties, a property whose value is {@code null} on both sides is omitted
@@ -3071,6 +3387,12 @@ public sealed class Difference<L, R> permits KeyValueDifference {
      * @see N#difference(Collection, Collection)
      */
     public static final class BeanDifference<L, R, D> extends KeyValueDifference<L, R, D> {
+        // The JDK's immutable Set.of(..) implementations (one class for one or two elements, one for the rest).
+        private static final Class<?> SET_OF_0_CLASS = Set.of().getClass();
+        private static final Class<?> SET_OF_1_CLASS = Set.of(0).getClass();
+        private static final Class<?> SET_OF_2_CLASS = Set.of(0, 1).getClass();
+        private static final Class<?> SET_OF_3_CLASS = Set.of(0, 1, 2).getClass();
+
         /**
          * Creates a {@code BeanDifference} from four already-computed result containers.
          * The containers are stored by reference; they are neither copied nor wrapped.
@@ -3086,8 +3408,8 @@ public sealed class Difference<L, R> permits KeyValueDifference {
 
         /**
          * Compares two beans and identifies the differences between them using default equality comparison.
-         * <p>
-         * This method creates a {@code BeanDifference} object that contains:
+         *
+         * <p>This method creates a {@code BeanDifference} object that contains:</p>
          * <ul>
          *   <li>Common properties: Properties present in both beans with equal values, compared with
          *       {@link N#deepEquals(Object, Object)} so array-valued properties are matched by content
@@ -3097,7 +3419,7 @@ public sealed class Difference<L, R> permits KeyValueDifference {
          *   <li>Different values: Properties present in both beans but with different values</li>
          * </ul>
          *
-         * <p>Special behavior:
+         * <p>Special behavior:</p>
          * <ul>
          *   <li>Properties annotated with {@code @DiffIgnore} on <i>either</i> bean class are excluded from comparison</li>
          *   <li>Properties where both beans have {@code null} values are not included in the results</li>
@@ -3126,7 +3448,7 @@ public sealed class Difference<L, R> permits KeyValueDifference {
          * factories declared on {@link Difference}, so a call written with bare {@code null} literals -
          * {@code BeanDifference.of(null, null)} - is ambiguous between them and does not compile. Cast the
          * arguments ({@code BeanDifference.of((Object) null, (Object) null)}) or pass typed variables; both
-         * beans may be {@code null} at run time.
+         * beans may be {@code null} at run time.</p>
          *
          * @param bean1 the first bean to compare. May be {@code null}, in which case every property of
          *        {@code bean2} that is not {@code @DiffIgnore}-annotated is reported as right-only, including
@@ -3159,12 +3481,12 @@ public sealed class Difference<L, R> permits KeyValueDifference {
 
         /**
          * Compares two beans considering only the specified properties.
-         * <p>
-         * This method creates a {@code BeanDifference} object that contains comparison results
-         * only for the properties specified in {@code propNamesToCompare}. Properties not in this
-         * collection are completely ignored, even if they exist in one or both beans.
          *
-         * <p>Key differences from {@link #of(Object, Object)}:
+         * <p>This method creates a {@code BeanDifference} object that contains comparison results
+         * only for the properties specified in {@code propNamesToCompare}. Properties not in this
+         * collection are completely ignored, even if they exist in one or both beans.</p>
+         *
+         * <p>Key differences from {@link #of(Object, Object)}:</p>
          * <ul>
          *   <li>Only properties in {@code propNamesToCompare} are examined</li>
          *   <li>Properties with {@code null} values in both beans ARE included in the common properties</li>
@@ -3175,7 +3497,7 @@ public sealed class Difference<L, R> permits KeyValueDifference {
          * </ul>
          *
          * <p>Property values are compared with {@link N#deepEquals(Object, Object)}, so array-valued properties
-         * are matched by content (including nested arrays) rather than by reference.
+         * are matched by content (including nested arrays) rather than by reference.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -3200,9 +3522,11 @@ public sealed class Difference<L, R> permits KeyValueDifference {
          * @param bean2 the second bean to compare. May be {@code null}, in which case the requested properties of
          *        {@code bean1} are reported as left-only, including those whose value is {@code null}.
          * @param propNamesToCompare the property names to compare. If {@code null} or empty, all properties are compared.
+         *        A name that occurs more than once is compared only once.
          * @return a {@code BeanDifference} object containing the comparison results for the specified properties
-         * @throws IllegalArgumentException if a non-{@code null} bean argument is not a valid bean class, or all properties are compared
-         *         and distinct non-ignored properties of the first bean resolve to the same property of the second bean without an exact-name match to disambiguate them.
+         * @throws IllegalArgumentException if a non-{@code null} bean argument is not a valid bean class, if {@code propNamesToCompare}
+         *         contains a {@code null} element, or all properties are compared and distinct non-ignored properties of the first bean
+         *         resolve to the same property of the second bean without an exact-name match to disambiguate them.
          * @throws RuntimeException if bean metadata cannot be resolved or a selected property cannot be read; a getter or reflection failure is propagated as an unchecked exception
          * @see MapDifference#of(Map, Map)
          * @see BeanDifference#of(Object, Object)
@@ -3228,12 +3552,12 @@ public sealed class Difference<L, R> permits KeyValueDifference {
          * <p>The name is not {@code of} because three-argument {@code of} overloads taking a key/property
          * selection and taking a value equivalence would be mutually ambiguous for a {@code null}
          * argument, which the selection overload documents as "compare everything".</p>
-         * <p>
-         * This method allows for custom comparison logic when determining if property values
-         * are equal. The predicate receives both property values and should return {@code true}
-         * if they are considered equivalent.
          *
-         * <p>Use cases for custom equivalence:
+         * <p>This method allows for custom comparison logic when determining if property values
+         * are equal. The predicate receives both property values and should return {@code true}
+         * if they are considered equivalent.</p>
+         *
+         * <p>Use cases for custom equivalence:</p>
          * <ul>
          *   <li>Comparing floating-point numbers with tolerance</li>
          *   <li>Case-insensitive string comparison</li>
@@ -3299,12 +3623,12 @@ public sealed class Difference<L, R> permits KeyValueDifference {
          * <p>The name is not {@code of} because three-argument {@code of} overloads taking a key/property
          * selection and taking a value equivalence would be mutually ambiguous for a {@code null}
          * argument, which the selection overload documents as "compare everything".</p>
-         * <p>
-         * This method provides the most flexible bean comparison, allowing the equivalence logic
-         * to vary based on the property name. The TriPredicate receives the property name and
-         * both values, enabling property-specific comparison rules.
          *
-         * <p>Use cases:
+         * <p>This method provides the most flexible bean comparison, allowing the equivalence logic
+         * to vary based on the property name. The TriPredicate receives the property name and
+         * both values, enabling property-specific comparison rules.</p>
+         *
+         * <p>Use cases:</p>
          * <ul>
          *   <li>Different comparison rules for different property types</li>
          *   <li>Ignoring certain properties dynamically</li>
@@ -3376,11 +3700,11 @@ public sealed class Difference<L, R> permits KeyValueDifference {
          * <p>The name is not {@code of} because three-argument {@code of} overloads taking a key/property
          * selection and taking a value equivalence would be mutually ambiguous for a {@code null}
          * argument, which the selection overload documents as "compare everything".</p>
-         * <p>
-         * This method combines selective property comparison with custom equivalence logic that can
-         * vary by property name. It provides maximum control over the comparison process.
          *
-         * <p>Behavior:
+         * <p>This method combines selective property comparison with custom equivalence logic that can
+         * vary by property name. It provides maximum control over the comparison process.</p>
+         *
+         * <p>Behavior:</p>
          * <ul>
          *   <li>Only properties in {@code propNamesToCompare} are examined</li>
          *   <li>The {@code valueEquivalence} predicate determines equality for each property, and is consulted
@@ -3422,12 +3746,14 @@ public sealed class Difference<L, R> permits KeyValueDifference {
          * @param bean1 the first bean to compare. May be {@code null}.
          * @param bean2 the second bean to compare. May be {@code null}.
          * @param propNamesToCompare the property names to compare. If {@code null} or empty, all properties are compared.
+         *        A name that occurs more than once is compared only once.
          * @param valueEquivalence the predicate to determine if values are equivalent for a given property. It is
          *        invoked for every requested property present on both beans, so either value may be {@code null}.
          * @return a {@code BeanDifference} object containing the comparison results
-         * @throws IllegalArgumentException if a non-{@code null} bean argument is not a valid bean class, or if
-         *         {@code valueEquivalence} is {@code null}, or all properties are compared and distinct non-ignored properties
-         *         of the first bean resolve to the same property of the second bean without an exact-name match to disambiguate them.
+         * @throws IllegalArgumentException if a non-{@code null} bean argument is not a valid bean class, if
+         *         {@code valueEquivalence} is {@code null}, if {@code propNamesToCompare} contains a {@code null} element, or all
+         *         properties are compared and distinct non-ignored properties of the first bean resolve to the same property of the
+         *         second bean without an exact-name match to disambiguate them.
          * @throws RuntimeException if bean metadata cannot be resolved, a selected property cannot be read, or {@code valueEquivalence} throws during processing.
          * @see MapDifference#of(Map, Map)
          * @see BeanDifference#of(Object, Object, Collection)
@@ -3449,11 +3775,11 @@ public sealed class Difference<L, R> permits KeyValueDifference {
             N.checkArgNotNull(valueEquivalence, cs.valueEquivalence);
 
             if (bean1 != null && !Beans.isBeanClass(bean1.getClass())) {
-                throw new IllegalArgumentException(bean1.getClass().getCanonicalName() + " is not a bean class"); // NOSONAR
+                throw new IllegalArgumentException(ClassUtil.getCanonicalClassName(bean1.getClass()) + " is not a bean class"); // NOSONAR
             }
 
             if (bean2 != null && !Beans.isBeanClass(bean2.getClass())) {
-                throw new IllegalArgumentException(bean2.getClass().getCanonicalName() + " is not a bean class"); // NOSONAR
+                throw new IllegalArgumentException(ClassUtil.getCanonicalClassName(bean2.getClass()) + " is not a bean class"); // NOSONAR
             }
 
             final Map<String, Object> common = new LinkedHashMap<>();
@@ -3476,117 +3802,147 @@ public sealed class Difference<L, R> permits KeyValueDifference {
                 } else {
                     final Class<?> bean1Class = bean1.getClass();
                     final Class<?> bean2Class = bean2.getClass();
-                    final Set<String> ignoredPropNamesForNullValues = new HashSet<>();
-                    final ImmutableSet<String> diffIgnoredPropNamesForBean1 = Beans.getIgnoredPropNamesForDiff(bean1Class);
-                    final ImmutableSet<String> diffIgnoredPropNamesForBean2 = Beans.getIgnoredPropNamesForDiff(bean2Class);
-                    final BeanInfo beanInfo1 = ParserUtil.getBeanInfo(bean1Class);
-                    final BeanInfo beanInfo2 = ParserUtil.getBeanInfo(bean2Class);
-                    // BeanInfo.getPropInfo resolves a name FUZZILY (Beans.isPropName matches case-insensitively
-                    // and across naming styles), so bean1's "userName" legitimately resolves to bean2's
-                    // "username". Reconciling the second pass by exact name therefore filed one logical property
-                    // in both `common` and `onlyOnRight`, and let a @DiffIgnore property spelled differently on
-                    // the two classes leak into `onlyOnRight`. Track what the first pass actually consumed, by
-                    // PropInfo identity - the same shape MapDifference uses for its consumed-key tracker.
-                    // Ignored aliases consume right-side properties without comparing them, so active matches are
-                    // told apart by the value: TRUE once an active left property matched the key, FALSE while only
-                    // ignored ones consumed it (one map rather than a consumed set plus a matched set: one table
-                    // and one update per compared property). Reusing one right property for distinct left
-                    // properties would hide a structural difference, even when the predicate accepts both values
-                    // (including nulls).
-                    final Map<PropInfo, Boolean> consumedPropInfosOfBean2 = new IdentityHashMap<>();
-                    // Reserve exact canonical names before considering fuzzy matches, independently of
-                    // metadata iteration order. Ignored left properties do not reserve an active match.
-                    // The set is only consulted for a fuzzy match (a right property spelled differently from
-                    // the left one), so it is built on the first such match: two beans of one class, or of
-                    // classes sharing their property names, never need it.
-                    Set<String> activeLeftNames = null;
-                    Object val1 = null;
-                    Object val2 = null;
 
-                    {
-                        PropInfo propInfo2 = null;
+                    if (bean1Class == bean2Class) {
+                        final ImmutableSet<String> diffIgnoredPropNames = Beans.getIgnoredPropNamesForDiff(bean1Class);
+                        final BeanInfo beanInfo = ParserUtil.getBeanInfo(bean1Class);
 
-                        for (final PropInfo propInfo1 : beanInfo1.propInfoList) {
-                            propInfo2 = beanInfo2.getPropInfo(propInfo1.name);
-                            // A property annotated @DiffIgnore on EITHER bean class is excluded from the diff,
-                            // including a fuzzy match whose canonical name on the right differs from the left.
-                            if ((!diffIgnoredPropNamesForBean1.isEmpty() && diffIgnoredPropNamesForBean1.contains(propInfo1.name))
-                                    || (!diffIgnoredPropNamesForBean2.isEmpty() && (diffIgnoredPropNamesForBean2.contains(propInfo1.name)
-                                            || (propInfo2 != null && diffIgnoredPropNamesForBean2.contains(propInfo2.name))))) {
-                                if (propInfo2 != null) {
-                                    consumedPropInfosOfBean2.putIfAbsent(propInfo2, Boolean.FALSE);
-                                }
-
+                        for (final PropInfo propInfo : beanInfo.propInfoList) {
+                            if (!diffIgnoredPropNames.isEmpty() && diffIgnoredPropNames.contains(propInfo.name)) {
                                 continue;
                             }
 
-                            if (propInfo2 != null && !propInfo1.name.equals(propInfo2.name)) {
-                                if (activeLeftNames == null) {
-                                    activeLeftNames = new HashSet<>();
+                            final Object val1 = propInfo.getPropValue(bean1);
+                            final Object val2 = propInfo.getPropValue(bean2);
 
-                                    for (final PropInfo propInfo : beanInfo1.propInfoList) {
-                                        if (!diffIgnoredPropNamesForBean1.contains(propInfo.name)) {
-                                            activeLeftNames.add(propInfo.name);
+                            if (valueEquivalence.test(propInfo.name, val1, val2)) {
+                                if (val1 != null || val2 != null) {
+                                    common.put(propInfo.name, val1);
+                                }
+                            } else {
+                                differentValues.put(propInfo.name, Pair.of(val1, val2));
+                            }
+                        }
+                    } else {
+                        final ImmutableSet<String> diffIgnoredPropNamesForBean1 = Beans.getIgnoredPropNamesForDiff(bean1Class);
+                        final ImmutableSet<String> diffIgnoredPropNamesForBean2 = Beans.getIgnoredPropNamesForDiff(bean2Class);
+                        final BeanInfo beanInfo1 = ParserUtil.getBeanInfo(bean1Class);
+                        final BeanInfo beanInfo2 = ParserUtil.getBeanInfo(bean2Class);
+                        // BeanInfo.getPropInfo resolves a name FUZZILY (Beans.isPropName matches case-insensitively
+                        // and across naming styles), so bean1's "userName" legitimately resolves to bean2's
+                        // "username". Reconciling the second pass by exact name therefore filed one logical property
+                        // in both `common` and `onlyOnRight`, and let a @DiffIgnore property spelled differently on
+                        // the two classes leak into `onlyOnRight`. Track what the first pass actually consumed, by
+                        // PropInfo identity - the same shape MapDifference uses for its consumed-key tracker.
+                        // Ignored aliases consume right-side properties without comparing them, so active matches are
+                        // told apart by the value: TRUE once an active left property matched the key, FALSE while only
+                        // ignored ones consumed it (one map rather than a consumed set plus a matched set: one table
+                        // and one update per compared property). Reusing one right property for distinct left
+                        // properties would hide a structural difference, even when the predicate accepts both values
+                        // (including nulls).
+                        final Map<PropInfo, Boolean> consumedPropInfosOfBean2 = new IdentityHashMap<>(beanInfo2.propInfoList.size());
+                        // Reserve exact canonical names before considering fuzzy matches, independently of
+                        // metadata iteration order. Ignored left properties do not reserve an active match.
+                        // The set is only consulted for a fuzzy match (a right property spelled differently from
+                        // the left one), so it is built on the first such match: two beans of one class, or of
+                        // classes sharing their property names, never need it.
+                        Set<String> activeLeftNames = null;
+                        Object val1 = null;
+                        Object val2 = null;
+
+                        {
+                            PropInfo propInfo2 = null;
+
+                            for (final PropInfo propInfo1 : beanInfo1.propInfoList) {
+                                propInfo2 = beanInfo2.getPropInfo(propInfo1.name);
+                                // A property annotated @DiffIgnore on EITHER bean class is excluded from the diff,
+                                // including a fuzzy match whose canonical name on the right differs from the left.
+                                if ((!diffIgnoredPropNamesForBean1.isEmpty() && diffIgnoredPropNamesForBean1.contains(propInfo1.name))
+                                        || (!diffIgnoredPropNamesForBean2.isEmpty() && (diffIgnoredPropNamesForBean2.contains(propInfo1.name)
+                                                || (propInfo2 != null && diffIgnoredPropNamesForBean2.contains(propInfo2.name))))) {
+                                    if (propInfo2 != null) {
+                                        consumedPropInfosOfBean2.putIfAbsent(propInfo2, Boolean.FALSE);
+                                    }
+
+                                    continue;
+                                }
+
+                                if (propInfo2 != null && !propInfo1.name.equals(propInfo2.name)) {
+                                    if (activeLeftNames == null) {
+                                        activeLeftNames = new HashSet<>();
+
+                                        for (final PropInfo propInfo : beanInfo1.propInfoList) {
+                                            if (!diffIgnoredPropNamesForBean1.contains(propInfo.name)) {
+                                                activeLeftNames.add(propInfo.name);
+                                            }
                                         }
                                     }
-                                }
 
-                                if (activeLeftNames.contains(propInfo2.name)) {
-                                    propInfo2 = null;
-                                }
-                            }
-
-                            val1 = propInfo1.getPropValue(bean1);
-
-                            if (propInfo2 == null) {
-                                onlyOnLeft.put(propInfo1.name, val1);
-                            } else {
-                                if (Boolean.TRUE.equals(consumedPropInfosOfBean2.put(propInfo2, Boolean.TRUE))) {
-                                    // getName(), not getCanonicalName(): the latter is null for local and anonymous bean classes.
-                                    throw new IllegalArgumentException("Multiple properties of " + bean1Class.getName() + " resolve to property '"
-                                            + propInfo2.name + "' of " + bean2Class.getName());
-                                }
-
-                                val2 = propInfo2.getPropValue(bean2);
-
-                                // The equivalence predicate decides first, even when both values are null: a
-                                // caller-supplied predicate may well consider two nulls different, and skipping
-                                // the call would silently override it. Only once the predicate has agreed the
-                                // two sides match is a null/null property dropped from the results, which is the
-                                // long-standing behaviour of this all-properties overload.
-                                if (valueEquivalence.test(propInfo1.name, val1, val2)) {
-                                    if (val1 == null && val2 == null) {
-                                        ignoredPropNamesForNullValues.add(propInfo1.name);
-                                    } else {
-                                        common.put(propInfo1.name, val1);
+                                    if (activeLeftNames.contains(propInfo2.name)) {
+                                        propInfo2 = null;
                                     }
+                                }
+
+                                val1 = propInfo1.getPropValue(bean1);
+
+                                if (propInfo2 == null) {
+                                    onlyOnLeft.put(propInfo1.name, val1);
                                 } else {
-                                    differentValues.put(propInfo1.name, Pair.of(val1, val2));
+                                    if (Boolean.TRUE.equals(consumedPropInfosOfBean2.put(propInfo2, Boolean.TRUE))) {
+                                        // getName(), not getCanonicalName(): the latter is null for local and anonymous bean classes.
+                                        throw new IllegalArgumentException("Multiple properties of " + bean1Class.getName() + " resolve to property '"
+                                                + propInfo2.name + "' of " + bean2Class.getName());
+                                    }
+
+                                    val2 = propInfo2.getPropValue(bean2);
+
+                                    // The equivalence predicate decides first, even when both values are null: a
+                                    // caller-supplied predicate may well consider two nulls different, and skipping
+                                    // the call would silently override it. Only once the predicate has agreed the
+                                    // two sides match is a null/null property dropped from the results, which is the
+                                    // long-standing behaviour of this all-properties overload.
+                                    if (valueEquivalence.test(propInfo1.name, val1, val2)) {
+                                        if (val1 != null || val2 != null) {
+                                            common.put(propInfo1.name, val1);
+                                        }
+                                    } else {
+                                        differentValues.put(propInfo1.name, Pair.of(val1, val2));
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    for (final PropInfo propInfo : beanInfo2.propInfoList) {
-                        if (consumedPropInfosOfBean2.containsKey(propInfo)
-                                || (!diffIgnoredPropNamesForBean2.isEmpty() && diffIgnoredPropNamesForBean2.contains(propInfo.name))) {
-                            continue;
+                        for (final PropInfo propInfo : beanInfo2.propInfoList) {
+                            if (consumedPropInfosOfBean2.containsKey(propInfo)
+                                    || (!diffIgnoredPropNamesForBean2.isEmpty() && diffIgnoredPropNamesForBean2.contains(propInfo.name))) {
+                                continue;
+                            }
+
+                            onlyOnRight.put(propInfo.name, propInfo.getPropValue(bean2));
                         }
-
-                        if ((!diffIgnoredPropNamesForBean1.isEmpty() && diffIgnoredPropNamesForBean1.contains(propInfo.name))
-                                || ignoredPropNamesForNullValues.contains(propInfo.name) || common.containsKey(propInfo.name)
-                                || differentValues.containsKey(propInfo.name) || onlyOnLeft.containsKey(propInfo.name)) {
-                            continue;
-                        }
-
-                        onlyOnRight.put(propInfo.name, propInfo.getPropValue(bean2));
                     }
                 }
 
             } else {
+                // Only skip deduplication for the exact Set classes known to be equals-based: an identity-backed or
+                // custom Set can contain distinct String instances with equal characters and would otherwise run
+                // getters and valueEquivalence twice for the same property name, reporting it as both common and
+                // different. A wrapper says nothing about the Set it wraps (ImmutableSet.wrap(..) or
+                // Collections.unmodifiableSet(..) around an identity set is still identity-based), so wrappers,
+                // ImmutableSet included, are deduplicated like every other collection.
+                final Class<?> propNamesClass = propNamesToCompare.getClass();
+                final boolean isStandardEqualsSet = propNamesClass == HashSet.class || propNamesClass == LinkedHashSet.class || propNamesClass == SET_OF_1_CLASS
+                        || propNamesClass == SET_OF_2_CLASS || propNamesClass == SET_OF_0_CLASS || propNamesClass == SET_OF_3_CLASS;
+                final Set<String> seenPropNames = (bean1 == null && bean2 == null) || isStandardEqualsSet || propNamesToCompare.size() <= 1 ? null
+                        : N.newHashSet(propNamesToCompare.size());
+
                 if (bean1 == null) {
                     if (bean2 == null) {
-                        // Do nothing. All empty.
+                        // Deliberately eager, here and in the loops below: a null name is rejected even when both beans
+                        // are null and there is nothing to compare (r141 returned an empty difference for that input).
+                        for (final String propName : propNamesToCompare) {
+                            N.checkArgNotNull(propName, cs.propName);
+                        }
                     } else {
                         // Skip names not defined on the class, matching the two-bean path below
                         // (the strict Beans.beanToMap would throw IllegalArgumentException for them).
@@ -3594,6 +3950,12 @@ public sealed class Difference<L, R> permits KeyValueDifference {
                         PropInfo propInfo = null;
 
                         for (final String propName : propNamesToCompare) {
+                            N.checkArgNotNull(propName, cs.propName);
+
+                            if (seenPropNames != null && !seenPropNames.add(propName)) {
+                                continue;
+                            }
+
                             propInfo = beanInfo2.getPropInfo(propName);
 
                             if (propInfo != null) {
@@ -3607,6 +3969,12 @@ public sealed class Difference<L, R> permits KeyValueDifference {
                     PropInfo propInfo = null;
 
                     for (final String propName : propNamesToCompare) {
+                        N.checkArgNotNull(propName, cs.propName);
+
+                        if (seenPropNames != null && !seenPropNames.add(propName)) {
+                            continue;
+                        }
+
                         propInfo = beanInfo1.getPropInfo(propName);
 
                         if (propInfo != null) {
@@ -3614,47 +3982,46 @@ public sealed class Difference<L, R> permits KeyValueDifference {
                         }
                     }
                 } else {
-                    final BeanInfo beanInfo1 = ParserUtil.getBeanInfo(bean1.getClass());
-                    final BeanInfo beanInfo2 = ParserUtil.getBeanInfo(bean2.getClass());
+                    final Class<?> bean1Class = bean1.getClass();
+                    final Class<?> bean2Class = bean2.getClass();
+                    final BeanInfo beanInfo1 = ParserUtil.getBeanInfo(bean1Class);
+                    final BeanInfo beanInfo2 = bean1Class == bean2Class ? beanInfo1 : ParserUtil.getBeanInfo(bean2Class);
                     PropInfo propInfo1 = null;
                     PropInfo propInfo2 = null;
                     Object val1 = null;
                     Object val2 = null;
 
-                    for (String propName : propNamesToCompare) {
+                    for (final String propName : propNamesToCompare) {
+                        N.checkArgNotNull(propName, cs.propName);
+
+                        if (seenPropNames != null && !seenPropNames.add(propName)) {
+                            continue;
+                        }
+
                         propInfo1 = beanInfo1.getPropInfo(propName);
+                        propInfo2 = beanInfo1 == beanInfo2 ? propInfo1 : beanInfo2.getPropInfo(propName);
 
                         if (propInfo1 == null) {
-                            continue;
-                        }
-
-                        val1 = propInfo1.getPropValue(bean1);
-
-                        propInfo2 = beanInfo2.getPropInfo(propName);
-
-                        if (propInfo2 == null) {
-                            onlyOnLeft.put(propName, val1);
+                            if (propInfo2 != null) {
+                                onlyOnRight.put(propName, propInfo2.getPropValue(bean2));
+                            }
                         } else {
-                            val2 = propInfo2.getPropValue(bean2);
+                            val1 = propInfo1.getPropValue(bean1);
 
-                            // Every explicitly requested property is compared, including one that is null on both
-                            // sides; the predicate is consulted for that case too rather than being short-circuited.
-                            if (valueEquivalence.test(propName, val1, val2)) {
-                                common.put(propName, val1);
+                            if (propInfo2 == null) {
+                                onlyOnLeft.put(propName, val1);
                             } else {
-                                differentValues.put(propName, Pair.of(val1, val2));
+                                val2 = propInfo2.getPropValue(bean2);
+
+                                // Every explicitly requested property is compared, including one that is null on both
+                                // sides; the predicate is consulted for that case too rather than being short-circuited.
+                                if (valueEquivalence.test(propName, val1, val2)) {
+                                    common.put(propName, val1);
+                                } else {
+                                    differentValues.put(propName, Pair.of(val1, val2));
+                                }
                             }
                         }
-                    }
-
-                    for (String propName : propNamesToCompare) {
-                        propInfo2 = beanInfo2.getPropInfo(propName);
-
-                        if (propInfo2 == null || common.containsKey(propName) || differentValues.containsKey(propName)) {
-                            continue;
-                        }
-
-                        onlyOnRight.put(propName, propInfo2.getPropValue(bean2));
                     }
                 }
 
@@ -3666,12 +4033,12 @@ public sealed class Difference<L, R> permits KeyValueDifference {
         /**
          * Compares two collections of beans, identifying common beans, beans unique to each collection,
          * and beans that exist in both collections but have different property values.
-         * <p>
-         * This method uses the provided {@code idExtractor} function to identify matching beans between
-         * the two collections. Beans with the same identifier are compared property by property to find
-         * differences.
          *
-         * <p>The comparison process:
+         * <p>This method uses the provided {@code idExtractor} function to identify matching beans between
+         * the two collections. Beans with the same identifier are compared property by property to find
+         * differences.</p>
+         *
+         * <p>The comparison process:</p>
          * <ol>
          *   <li>Each bean is identified using the {@code idExtractor} function</li>
          *   <li>Beans with matching identifiers are always compared property by property via
@@ -3724,12 +4091,12 @@ public sealed class Difference<L, R> permits KeyValueDifference {
 
         /**
          * Compares two collections of beans considering only specified properties.
-         * <p>
-         * This method combines collection-level comparison with selective property comparison.
-         * Only the properties listed in {@code propNamesToCompare} are examined when comparing
-         * matched beans.
          *
-         * <p>Use cases:
+         * <p>This method combines collection-level comparison with selective property comparison.
+         * Only the properties listed in {@code propNamesToCompare} are examined when comparing
+         * matched beans.</p>
+         *
+         * <p>Use cases:</p>
          * <ul>
          *   <li>Comparing only business-critical properties while ignoring metadata</li>
          *   <li>Performance optimization by comparing only necessary fields</li>
@@ -3763,11 +4130,13 @@ public sealed class Difference<L, R> permits KeyValueDifference {
          * @param a the first collection of beans to compare. Can be {@code null} or empty.
          * @param b the second collection of beans to compare. Can be {@code null} or empty.
          * @param propNamesToCompare the property names to compare. If {@code null} or empty, all properties are compared.
+         *        A name that occurs more than once is compared only once.
          * @param idExtractor the function to extract a unique identifier from each bean.
          * @return a non-{@code null} {@code BeanDifference} object containing the comparison results
          * @throws IllegalArgumentException if a non-{@code null} element of either collection is not a valid bean
-         *         instance, if {@code idExtractor} is {@code null}, or all properties are compared and a matched bean pair
-         *         has an ambiguous many-to-one property correspondence not disambiguated by exact names.
+         *         instance, if {@code idExtractor} is {@code null}, if {@code propNamesToCompare} contains a {@code null}
+         *         element, or all properties are compared and a matched bean pair has an ambiguous many-to-one property
+         *         correspondence not disambiguated by exact names.
          * @throws IllegalStateException if duplicate identifiers are found within a single collection
          * @throws RuntimeException if bean metadata cannot be resolved, a selected property cannot be read, or {@code idExtractor} throws during processing.
          */
@@ -3781,8 +4150,8 @@ public sealed class Difference<L, R> permits KeyValueDifference {
 
         /**
          * Compares two collections of potentially different bean types using separate identifier extractors.
-         * <p>
-         * This method is useful when comparing beans from different systems or versions where:
+         *
+         * <p>This method is useful when comparing beans from different systems or versions where:</p>
          * <ul>
          *   <li>The bean classes may be different but represent the same concept</li>
          *   <li>The identifier extraction logic differs between the collections</li>
@@ -3790,7 +4159,7 @@ public sealed class Difference<L, R> permits KeyValueDifference {
          * </ul>
          *
          * <p>Only properties with matching names between the bean types are compared. Properties
-         * unique to either bean type are reported as left-only or right-only properties.
+         * unique to either bean type are reported as left-only or right-only properties.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -3844,15 +4213,15 @@ public sealed class Difference<L, R> permits KeyValueDifference {
         /**
          * Compares two collections of potentially different bean types with separate identifier extractors
          * and selective property comparison.
-         * <p>
-         * This method provides the most comprehensive bean collection comparison, combining:
+         *
+         * <p>This method provides the most comprehensive bean collection comparison, combining:</p>
          * <ul>
          *   <li>Support for different bean types in each collection</li>
          *   <li>Custom identifier extraction for each collection</li>
          *   <li>Selective property comparison</li>
          * </ul>
          *
-         * <p>This is particularly useful for:
+         * <p>This is particularly useful for:</p>
          * <ul>
          *   <li>Data migration scenarios between different versions</li>
          *   <li>System integration comparisons</li>
@@ -3895,12 +4264,14 @@ public sealed class Difference<L, R> permits KeyValueDifference {
          * @param a the first collection of beans to compare. Can be {@code null} or empty.
          * @param b the second collection of beans to compare. Can be {@code null} or empty.
          * @param propNamesToCompare the property names to compare. If {@code null} or empty, all matching properties are compared.
+         *        A name that occurs more than once is compared only once.
          * @param idExtractor1 the function to extract identifiers from beans in the first collection.
          * @param idExtractor2 the function to extract identifiers from beans in the second collection.
          * @return a non-{@code null} {@code BeanDifference} object containing the comparison results
          * @throws IllegalArgumentException if a non-{@code null} element of either collection is not a valid bean
-         *         instance, if any of {@code idExtractor1}, {@code idExtractor2} is {@code null}, or all properties are compared
-         *         and a matched bean pair has an ambiguous many-to-one property correspondence not disambiguated by exact names.
+         *         instance, if any of {@code idExtractor1}, {@code idExtractor2} is {@code null}, if {@code propNamesToCompare}
+         *         contains a {@code null} element, or all properties are compared and a matched bean pair has an ambiguous
+         *         many-to-one property correspondence not disambiguated by exact names.
          * @throws IllegalStateException if duplicate identifiers are found within a single collection
          * @throws RuntimeException if bean metadata cannot be resolved, a selected property cannot be read, or {@code idExtractor1} or {@code idExtractor2} throws during processing.
          */
@@ -3911,6 +4282,19 @@ public sealed class Difference<L, R> permits KeyValueDifference {
 
             N.checkArgNotNull(idExtractor1, cs.idExtractor1);
             N.checkArgNotNull(idExtractor2, cs.idExtractor2);
+
+            final Set<String> propSelection;
+
+            if (N.notEmpty(propNamesToCompare)) {
+                propSelection = N.newLinkedHashSet(propNamesToCompare.size());
+
+                for (final String propName : propNamesToCompare) {
+                    N.checkArgNotNull(propName, cs.propName);
+                    propSelection.add(propName);
+                }
+            } else {
+                propSelection = null;
+            }
 
             // Validate every (non-null) element in both collections, not just the first: a collection whose
             // leading element is a bean (or null) can still hold a non-bean element later, which would
@@ -3946,20 +4330,21 @@ public sealed class Difference<L, R> permits KeyValueDifference {
                 T2 beanB = null;
 
                 for (final Map.Entry<K, T1> entry : beanMapA.entrySet()) {
+                    final K key = entry.getKey();
                     beanA = entry.getValue();
+                    beanB = beanMapB.get(key);
 
-                    if (beanMapB.containsKey(entry.getKey())) {
-                        beanB = beanMapB.get(entry.getKey());
+                    if (beanB != null || beanMapB.containsKey(key)) {
                         // Compute the per-bean difference once and decide equality from it. Its areEqual()
                         // honors @DiffIgnore (and the requested property subset), unlike a raw N.equals/
                         // N.equalsByProps pre-check which would compare @DiffIgnore-annotated properties too.
                         final BeanDifference<Map<String, Object>, Map<String, Object>, Map<String, Pair<Object, Object>>> beanDiff = BeanDifference.of(beanA,
-                                beanB, propNamesToCompare);
+                                beanB, propSelection);
 
                         if (beanDiff.areEqual()) {
                             common.add(beanA);
                         } else {
-                            differentValues.put(entry.getKey(), beanDiff);
+                            differentValues.put(key, beanDiff);
                         }
                     } else {
                         onlyOnLeft.add(beanA);
@@ -3985,9 +4370,19 @@ public sealed class Difference<L, R> permits KeyValueDifference {
                 return;
             }
 
+            Class<?> lastValidClass = null;
+
             for (final Object e : c) {
-                if (e != null && !Beans.isBeanClass(e.getClass())) {
-                    throw new IllegalArgumentException(e.getClass().getCanonicalName() + " is not a bean class"); // NOSONAR
+                if (e != null) {
+                    final Class<?> cls = e.getClass();
+
+                    if (cls != lastValidClass) {
+                        if (!Beans.isBeanClass(cls)) {
+                            throw new IllegalArgumentException(ClassUtil.getCanonicalClassName(cls) + " is not a bean class"); // NOSONAR
+                        }
+
+                        lastValidClass = cls;
+                    }
                 }
             }
         }

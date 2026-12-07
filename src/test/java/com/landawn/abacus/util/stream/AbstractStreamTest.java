@@ -700,4 +700,472 @@ public class AbstractStreamTest extends AbstractStreamTestSupport {
         when(conn3.prepareStatement(anyString())).thenReturn(stmt);
         assertThrows(RuntimeException.class, () -> Stream.of(1).onEachSave(ds, "insert", 2, 0, (t, ps) -> ps.setInt(1, t)).count());
     }
+
+    public static class ExtendedTestBean extends TestBean {
+        private String extra;
+
+        public ExtendedTestBean() {
+        }
+
+        public ExtendedTestBean(final String name, final int age, final String extra) {
+            super(name, age);
+            this.extra = extra;
+        }
+
+        public String getExtra() {
+            return extra;
+        }
+
+        public void setExtra(final String extra) {
+            this.extra = extra;
+        }
+    }
+
+    @Test
+    public void testCombinationsWithRepeatDefersCloseUntilReturnedStreamCloses() {
+        final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean();
+        final Stream<String> source = Stream.of("a", "b").onClose(() -> closed.set(true));
+        final Stream<List<String>> combs = source.combinations(2, true);
+
+        assertFalse(closed.get());
+
+        final ObjIterator<List<String>> iter = combs.iterator();
+        assertTrue(iter.hasNext());
+        // Source close handlers must NOT have run yet during lazy init() on first traversal.
+        assertFalse(closed.get());
+        assertEquals(Arrays.asList("a", "a"), iter.next());
+        assertFalse(closed.get());
+
+        combs.close();
+        assertTrue(closed.get());
+
+        // Parallel source keeps encounter order and closes on terminal completion.
+        final java.util.concurrent.atomic.AtomicBoolean parallelClosed = new java.util.concurrent.atomic.AtomicBoolean();
+        final List<List<String>> parallelCombs = Stream.of("x", "y").parallel(2).onClose(() -> parallelClosed.set(true)).combinations(2, true).toList();
+        assertEquals(Arrays.asList(Arrays.asList("x", "x"), Arrays.asList("x", "y"), Arrays.asList("y", "x"), Arrays.asList("y", "y")), parallelCombs);
+        assertTrue(parallelClosed.get());
+
+        // Source failure during materialization closes source stream and preserves primary exception.
+        final RuntimeException boom = new RuntimeException("source boom");
+        final java.util.concurrent.atomic.AtomicBoolean failClosed = new java.util.concurrent.atomic.AtomicBoolean();
+        final Stream<String> failing = Stream.of(new Iterator<String>() {
+            @Override
+            public boolean hasNext() {
+                throw boom;
+            }
+
+            @Override
+            public String next() {
+                throw new NoSuchElementException();
+            }
+        }).onClose(() -> failClosed.set(true));
+        final Stream<List<String>> failingCombs = failing.combinations(2, true);
+        org.junit.jupiter.api.Assertions.assertSame(boom, assertThrows(RuntimeException.class, () -> failingCombs.iterator().hasNext()));
+        assertTrue(failClosed.get());
+    }
+
+    @Test
+    public void testCycledAndCycledRoundsRetryAfterClosedAndFinalRoundProtocol() throws Exception {
+        // cycled(): if source is closed before first traversal, retries must keep throwing IllegalStateException (never NPE).
+        final Stream<Integer> src1 = Stream.of(Arrays.asList(1, 2).iterator());
+        final ObjIterator<Integer> cycledIter = src1.cycled().iterator();
+        src1.close();
+        assertThrows(IllegalStateException.class, cycledIter::hasNext);
+        assertThrows(IllegalStateException.class, cycledIter::hasNext);
+        assertThrows(IllegalStateException.class, cycledIter::next);
+
+        // cycled(rounds): same retry safety when source is closed before first traversal.
+        final Stream<Integer> src2 = Stream.of(Arrays.asList(1, 2).iterator());
+        final ObjIterator<Integer> cycledRoundsIter = src2.cycled(3).iterator();
+        src2.close();
+        assertThrows(IllegalStateException.class, cycledRoundsIter::hasNext);
+        assertThrows(IllegalStateException.class, cycledRoundsIter::hasNext);
+        assertThrows(IllegalStateException.class, cycledRoundsIter::next);
+
+        // cycled(rounds): the final element of the last round ends the iteration (without needing another hasNext()).
+        final ObjIterator<String> iter = Stream.of(Arrays.asList("a", "b").iterator()).cycled(2).iterator();
+        assertEquals("a", iter.next());
+        assertEquals("b", iter.next());
+        assertEquals("a", iter.next());
+        assertEquals("b", iter.next());
+        assertFalse(iter.hasNext());
+        assertFalse(iter.hasNext());
+        assertThrows(NoSuchElementException.class, iter::next);
+
+        // Empty iterator-backed stream: every round is empty.
+        final ObjIterator<String> emptyIter = Stream.of(java.util.Collections.<String> emptyIterator()).cycled(3).iterator();
+        assertFalse(emptyIter.hasNext());
+        assertFalse(emptyIter.hasNext());
+        assertThrows(NoSuchElementException.class, emptyIter::next);
+    }
+
+    @Test
+    public void testPersistToCsvNullHeaderOnBeanRowsThrowsIAE() throws Exception {
+        final java.util.concurrent.atomic.AtomicBoolean closed1 = new java.util.concurrent.atomic.AtomicBoolean();
+        final Stream<TestBean> s1 = Stream.of(new TestBean("alice", 30)).onClose(() -> closed1.set(true));
+        assertThrows(IllegalArgumentException.class, () -> s1.persistToCsv(Arrays.asList("name", null), new StringWriter()));
+        assertTrue(closed1.get());
+        assertTrue(s1.isClosed());
+
+        final java.util.concurrent.atomic.AtomicBoolean closed2 = new java.util.concurrent.atomic.AtomicBoolean();
+        final Stream<TestBean> s2 = Stream.of(new TestBean("alice", 30)).onClose(() -> closed2.set(true));
+        assertThrows(IllegalArgumentException.class, () -> s2.persistToCsv(java.util.Collections.singletonList((String) null), new StringWriter()));
+        assertTrue(closed2.get());
+        assertTrue(s2.isClosed());
+
+        // Heterogeneous bean rows where a subsequent row class lacks a header property.
+        final java.util.concurrent.atomic.AtomicBoolean closed3 = new java.util.concurrent.atomic.AtomicBoolean();
+        final Stream<TestBean> s3 = Stream.of(new ExtendedTestBean("alice", 30, "vip"), new TestBean("bob", 25)).onClose(() -> closed3.set(true));
+        assertThrows(IllegalArgumentException.class, () -> s3.persistToCsv(Arrays.asList("name", "extra"), new StringWriter()));
+        assertTrue(closed3.get());
+        assertTrue(s3.isClosed());
+
+        // Direct guard verification on getCsvBeanRowPropInfos with a null header element.
+        final java.lang.reflect.Method method = AbstractStream.class.getDeclaredMethod("getCsvBeanRowPropInfos", Class.class, List.class, Class.class,
+                long.class);
+        method.setAccessible(true);
+        final java.lang.reflect.InvocationTargetException ite = assertThrows(java.lang.reflect.InvocationTargetException.class,
+                () -> method.invoke(null, ExtendedTestBean.class, Arrays.asList("name", null), TestBean.class, 2L));
+        assertTrue(ite.getCause() instanceof IllegalArgumentException);
+    }
+
+    @Test
+    public void testFailingCollectionClosesThisStream() {
+        final RuntimeException boom = new RuntimeException("collection boom");
+        final java.util.Collection<Integer> failingCol = new java.util.AbstractCollection<>() {
+            @Override
+            public Iterator<Integer> iterator() {
+                throw boom;
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+        };
+
+        final java.util.concurrent.atomic.AtomicBoolean c1 = new java.util.concurrent.atomic.AtomicBoolean();
+        final Stream<Integer> s1 = Stream.of(1, 2).onClose(() -> c1.set(true));
+        org.junit.jupiter.api.Assertions.assertSame(boom,
+                assertThrows(RuntimeException.class, () -> s1.mergeWith(failingCol, (a, b) -> com.landawn.abacus.util.MergeResult.TAKE_FIRST)));
+        assertTrue(c1.get());
+        assertTrue(s1.isClosed());
+
+        final java.util.concurrent.atomic.AtomicBoolean c2 = new java.util.concurrent.atomic.AtomicBoolean();
+        final Stream<Integer> s2 = Stream.of(1, 2).onClose(() -> c2.set(true));
+        org.junit.jupiter.api.Assertions.assertSame(boom, assertThrows(RuntimeException.class, () -> s2.zipWith(failingCol, Integer::sum)));
+        assertTrue(c2.get());
+        assertTrue(s2.isClosed());
+
+        final java.util.concurrent.atomic.AtomicBoolean c3 = new java.util.concurrent.atomic.AtomicBoolean();
+        final Stream<Integer> s3 = Stream.of(1, 2).onClose(() -> c3.set(true));
+        org.junit.jupiter.api.Assertions.assertSame(boom, assertThrows(RuntimeException.class, () -> s3.zipWith(failingCol, 0, 0, Integer::sum)));
+        assertTrue(c3.get());
+        assertTrue(s3.isClosed());
+
+        final java.util.concurrent.atomic.AtomicBoolean c4 = new java.util.concurrent.atomic.AtomicBoolean();
+        final Stream<Integer> s4 = Stream.of(1, 2).onClose(() -> c4.set(true));
+        org.junit.jupiter.api.Assertions.assertSame(boom,
+                assertThrows(RuntimeException.class, () -> s4.zipWith(Arrays.asList(3, 4), failingCol, (a, b, c) -> a + b + c)));
+        assertTrue(c4.get());
+        assertTrue(s4.isClosed());
+
+        final java.util.concurrent.atomic.AtomicBoolean c5 = new java.util.concurrent.atomic.AtomicBoolean();
+        final Stream<Integer> s5 = Stream.of(1, 2).onClose(() -> c5.set(true));
+        org.junit.jupiter.api.Assertions.assertSame(boom,
+                assertThrows(RuntimeException.class, () -> s5.zipWith(Arrays.asList(3, 4), failingCol, 0, 0, 0, (a, b, c) -> a + b + c)));
+        assertTrue(c5.get());
+        assertTrue(s5.isClosed());
+
+        final java.util.concurrent.atomic.AtomicBoolean c6 = new java.util.concurrent.atomic.AtomicBoolean();
+        final Stream<Integer> s6 = Stream.of(1, 2).onClose(() -> c6.set(true));
+        org.junit.jupiter.api.Assertions.assertSame(boom, assertThrows(RuntimeException.class, () -> s6.intersection(failingCol)));
+        assertTrue(c6.get());
+        assertTrue(s6.isClosed());
+
+        final java.util.concurrent.atomic.AtomicBoolean c7 = new java.util.concurrent.atomic.AtomicBoolean();
+        final Stream<Integer> s7 = Stream.of(1, 2).onClose(() -> c7.set(true));
+        org.junit.jupiter.api.Assertions.assertSame(boom, assertThrows(RuntimeException.class, () -> s7.intersection(x -> x, failingCol)));
+        assertTrue(c7.get());
+        assertTrue(s7.isClosed());
+
+        final java.util.concurrent.atomic.AtomicBoolean c8 = new java.util.concurrent.atomic.AtomicBoolean();
+        final Stream<Integer> s8 = Stream.of(1, 2).onClose(() -> c8.set(true));
+        org.junit.jupiter.api.Assertions.assertSame(boom, assertThrows(RuntimeException.class, () -> s8.difference(failingCol)));
+        assertTrue(c8.get());
+        assertTrue(s8.isClosed());
+
+        final java.util.concurrent.atomic.AtomicBoolean c9 = new java.util.concurrent.atomic.AtomicBoolean();
+        final Stream<Integer> s9 = Stream.of(1, 2).onClose(() -> c9.set(true));
+        org.junit.jupiter.api.Assertions.assertSame(boom, assertThrows(RuntimeException.class, () -> s9.difference(x -> x, failingCol)));
+        assertTrue(c9.get());
+        assertTrue(s9.isClosed());
+
+        final java.util.concurrent.atomic.AtomicBoolean c10 = new java.util.concurrent.atomic.AtomicBoolean();
+        final Stream<Integer> s10 = Stream.of(1, 2).onClose(() -> c10.set(true));
+        org.junit.jupiter.api.Assertions.assertSame(boom, assertThrows(RuntimeException.class, () -> s10.symmetricDifference(failingCol)));
+        assertTrue(c10.get());
+        assertTrue(s10.isClosed());
+
+        final java.util.Collection<java.util.Collection<Integer>> failingNested = new java.util.AbstractCollection<>() {
+            @Override
+            public Iterator<java.util.Collection<Integer>> iterator() {
+                throw boom;
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+        };
+        final java.util.concurrent.atomic.AtomicBoolean c11 = new java.util.concurrent.atomic.AtomicBoolean();
+        final Stream<Integer> s11 = Stream.of(1, 2).onClose(() -> c11.set(true));
+        org.junit.jupiter.api.Assertions.assertSame(boom, assertThrows(RuntimeException.class, () -> s11.cartesianProduct(failingNested)));
+        assertTrue(c11.get());
+        assertTrue(s11.isClosed());
+    }
+
+    @Test
+    public void testGroupingAndGroupJoinNullableContainerAndIdentityFinish() {
+        // Collector whose supplier returns a null container. As in r144 (and JDK groupingBy) a null container is never
+        // cached, so the supplier is invoked again for every element of its key (and once per empty fallback).
+        final java.util.concurrent.atomic.AtomicInteger nullSupplierCalls = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.stream.Collector<String, Object, String> nullableCollector = java.util.stream.Collector.of(() -> {
+            nullSupplierCalls.incrementAndGet();
+            return null;
+        }, (acc, v) -> {
+            org.junit.jupiter.api.Assertions.assertNull(acc);
+        }, (a, b) -> a, acc -> "finished");
+
+        // IDENTITY_FINISH collector whose finisher() must never be invoked.
+        final java.util.stream.Collector<String, List<String>, List<String>> identityCollector = new java.util.stream.Collector<>() {
+            @Override
+            public java.util.function.Supplier<List<String>> supplier() {
+                return ArrayList::new;
+            }
+
+            @Override
+            public java.util.function.BiConsumer<List<String>, String> accumulator() {
+                return List::add;
+            }
+
+            @Override
+            public java.util.function.BinaryOperator<List<String>> combiner() {
+                return (a, b) -> {
+                    a.addAll(b);
+                    return a;
+                };
+            }
+
+            @Override
+            public java.util.function.Function<List<String>, List<String>> finisher() {
+                throw new AssertionError("IDENTITY_FINISH collector must not invoke finisher()");
+            }
+
+            @Override
+            public java.util.Set<Characteristics> characteristics() {
+                return java.util.EnumSet.of(Characteristics.IDENTITY_FINISH);
+            }
+        };
+
+        // groupTo
+        nullSupplierCalls.set(0);
+        final Map<String, String> groupedNull = Stream.of("a1", "a2", "a3").groupTo(s -> s.substring(0, 1), s -> s, nullableCollector, java.util.HashMap::new);
+        assertEquals("finished", groupedNull.get("a"));
+        assertEquals(3, nullSupplierCalls.get());
+
+        final Map<String, List<String>> groupedId = Stream.of("a1", "a2").groupTo(s -> s.substring(0, 1), s -> s, identityCollector, java.util.HashMap::new);
+        assertEquals(Arrays.asList("a1", "a2"), groupedId.get("a"));
+
+        // flatGroupTo
+        nullSupplierCalls.set(0);
+        final Map<String, String> flatNull = Stream.of("x", "y")
+                .flatGroupTo(s -> Arrays.asList("k", "k"), (k, v) -> v, nullableCollector, java.util.HashMap::new);
+        assertEquals("finished", flatNull.get("k"));
+        assertEquals(4, nullSupplierCalls.get());
+
+        final Map<String, List<String>> flatId = Stream.of("x", "y")
+                .flatGroupTo(s -> Arrays.asList("k"), (k, v) -> v, identityCollector, java.util.HashMap::new);
+        assertEquals(Arrays.asList("x", "y"), flatId.get("k"));
+
+        // partitionTo (only TRUE partition populated, FALSE partition hits empty-container fallback)
+        nullSupplierCalls.set(0);
+        final Map<Boolean, String> partNull = Stream.of("a", "b").partitionTo(s -> true, nullableCollector);
+        assertEquals("finished", partNull.get(Boolean.TRUE));
+        assertEquals("finished", partNull.get(Boolean.FALSE));
+        assertEquals(3, nullSupplierCalls.get());
+
+        final Map<Boolean, List<String>> partId = Stream.of("a", "b").partitionTo(s -> true, identityCollector);
+        assertEquals(Arrays.asList("a", "b"), partId.get(Boolean.TRUE));
+        assertTrue(partId.get(Boolean.FALSE).isEmpty());
+
+        // groupJoin(Collection, ...) - both matched (with null container) and unmatched keys
+        nullSupplierCalls.set(0);
+        final List<Pair<String, String>> joinColNull = Stream.of("a", "b")
+                .groupJoin(Arrays.asList("a1", "a2"), k -> k, s -> s.substring(0, 1), nullableCollector, Pair::of)
+                .toList();
+        assertEquals(Arrays.asList(Pair.of("a", "finished"), Pair.of("b", "finished")), joinColNull);
+        assertEquals(3, nullSupplierCalls.get());
+
+        final List<Pair<String, List<String>>> joinColId = Stream.of("a", "b")
+                .groupJoin(Arrays.asList("a1", "a2"), k -> k, s -> s.substring(0, 1), identityCollector, Pair::of)
+                .toList();
+        assertEquals(Arrays.asList(Pair.of("a", Arrays.asList("a1", "a2")), Pair.of("b", java.util.Collections.emptyList())), joinColId);
+
+        // groupJoin(Stream, ...) - both matched and unmatched keys
+        nullSupplierCalls.set(0);
+        final List<Pair<String, String>> joinStreamNull = Stream.of("a", "b")
+                .groupJoin(Stream.of("a1", "a2"), k -> k, s -> s.substring(0, 1), nullableCollector, Pair::of)
+                .toList();
+        assertEquals(Arrays.asList(Pair.of("a", "finished"), Pair.of("b", "finished")), joinStreamNull);
+        assertEquals(3, nullSupplierCalls.get());
+
+        final List<Pair<String, List<String>>> joinStreamId = Stream.of("a", "b")
+                .groupJoin(Stream.of("a1", "a2"), k -> k, s -> s.substring(0, 1), identityCollector, Pair::of)
+                .toList();
+        assertEquals(Arrays.asList(Pair.of("a", Arrays.asList("a1", "a2")), Pair.of("b", java.util.Collections.emptyList())), joinStreamId);
+
+        // groupRightSide direct verification (including null key support)
+        nullSupplierCalls.set(0);
+        final Map<String, String> rightNull = AbstractStream.groupRightSide(Arrays.asList("a1", "a2").iterator(), s -> null, nullableCollector);
+        assertEquals("finished", rightNull.get(null));
+        assertEquals(2, nullSupplierCalls.get());
+
+        final Map<String, List<String>> rightId = AbstractStream.groupRightSide(Arrays.asList("a1", "a2").iterator(), s -> null, identityCollector);
+        assertEquals(Arrays.asList("a1", "a2"), rightId.get(null));
+    }
+
+    @Test
+    public void testWave6MapMultiCollapseGroupByCombinationsDatasetBufferedAndPersistence() throws Exception {
+        // Lock-free mapMulti* close safety under buffered().limit(1) short-circuiting
+        for (int i = 0; i < 25; i++) {
+            assertEquals(Arrays.asList(1), Stream.of(1, 2, 3, 4).<Integer> mapMulti((v, c) -> {
+                c.accept(v);
+                c.accept(v * 10);
+            }).buffered(2).limit(1).toList());
+            assertEquals(Arrays.asList(1), Stream.of(1, 2, 3, 4).mapMultiToInt((v, c) -> {
+                c.accept(v);
+                c.accept(v * 10);
+            }).boxed().buffered(2).limit(1).toList());
+            assertEquals(Arrays.asList(1L), Stream.of(1L, 2L, 3L).mapMultiToLong((v, c) -> {
+                c.accept(v);
+                c.accept(v * 10L);
+            }).boxed().buffered(2).limit(1).toList());
+            assertEquals(Arrays.asList(1.0), Stream.of(1.0, 2.0, 3.0).mapMultiToDouble((v, c) -> {
+                c.accept(v);
+                c.accept(v * 10.0);
+            }).boxed().buffered(2).limit(1).toList());
+        }
+
+        // collapse(collapsible, init, operator) replays first element if operator throws on group 1
+        final java.util.concurrent.atomic.AtomicInteger collapseCalls = new java.util.concurrent.atomic.AtomicInteger(0);
+        try (Stream<Integer> collapsed = Stream.of(1, 2, 3).collapse((a, b) -> true, 0, (acc, v) -> {
+            if (collapseCalls.getAndIncrement() == 0) {
+                throw new IllegalStateException("collapse boom");
+            }
+            return acc + v;
+        })) {
+            final Iterator<Integer> it = collapsed.iterator();
+            assertThrows(IllegalStateException.class, it::next);
+            assertEquals(Integer.valueOf(6), it.next());
+            assertFalse(it.hasNext());
+        }
+
+        // groupBy(keyMapper, collector, mapFactory) does not set initialized=true when mapFactory throws (retry throws ISE, not NPE)
+        final java.util.concurrent.atomic.AtomicInteger mapFactoryCalls = new java.util.concurrent.atomic.AtomicInteger(0);
+        try (Stream<Map.Entry<String, List<String>>> grouped = Stream.of("a", "b")
+                .groupBy(com.landawn.abacus.util.Fn.identity(), java.util.stream.Collectors.toList(), () -> {
+                    if (mapFactoryCalls.getAndIncrement() == 0) {
+                        throw new IllegalStateException("mapFactory boom");
+                    }
+                    return new LinkedHashMap<>();
+                })) {
+            final Iterator<Map.Entry<String, List<String>>> it = grouped.iterator();
+            assertEquals("mapFactory boom", assertThrows(IllegalStateException.class, it::hasNext).getMessage());
+            assertThrows(IllegalStateException.class, it::hasNext);
+        }
+
+        // combinations(0) returns a mutable empty list
+        final List<List<Integer>> c0 = Stream.of(1, 2).combinations(0).toList();
+        assertEquals(1, c0.size());
+        assertTrue(c0.get(0).isEmpty());
+        c0.get(0).add(99);
+        assertEquals(Arrays.asList(99), c0.get(0));
+
+        // toDataset validates columnNames up front and closes stream; preserves upstream failure over close failure
+        final java.util.concurrent.atomic.AtomicBoolean dsClosed1 = new java.util.concurrent.atomic.AtomicBoolean(false);
+        assertThrows(IllegalArgumentException.class,
+                () -> Stream.of(Arrays.asList(1, 2)).onClose(() -> dsClosed1.set(true)).toDataset(java.util.Collections.emptyList()));
+        assertTrue(dsClosed1.get());
+
+        final IllegalStateException upstreamErr = new IllegalStateException("upstream boom");
+        final IllegalArgumentException closeErr = new IllegalArgumentException("close boom");
+        final IllegalStateException caught = assertThrows(IllegalStateException.class, () -> Stream.of(1).onClose(() -> {
+            throw closeErr;
+        }).map(x -> {
+            throw upstreamErr;
+        }).toDataset());
+        org.junit.jupiter.api.Assertions.assertSame(upstreamErr, caught);
+        assertEquals(1, caught.getSuppressed().length);
+        org.junit.jupiter.api.Assertions.assertSame(closeErr, caught.getSuppressed()[0]);
+
+        // buffered() preserves sortedness and comparator
+        final Comparator<String> rev = Comparator.reverseOrder();
+        try (Stream<String> sortedBuffered = Stream.of("a", "c", "b").sorted(rev).buffered(4)) {
+            assertTrue(sortedBuffered.isSorted());
+            org.junit.jupiter.api.Assertions.assertSame(rev, sortedBuffered.comparator());
+            assertEquals(Arrays.asList("c", "b", "a"), sortedBuffered.toList());
+        }
+
+        // onEachSave / persist normalize null line to "null" for JDK BufferedWriter
+        final StringWriter sw1 = new StringWriter();
+        final java.io.BufferedWriter bw1 = new java.io.BufferedWriter(sw1);
+        assertEquals(Arrays.asList("x"), Stream.of("x").onEachSave(s -> null, bw1).toList());
+        bw1.flush();
+        assertTrue(sw1.toString().startsWith("null"));
+
+        final StringWriter sw2 = new StringWriter();
+        final java.io.BufferedWriter bw2 = new java.io.BufferedWriter(sw2);
+        assertEquals(1L, Stream.of("x").persist(s -> null, bw2));
+        bw2.flush();
+        assertTrue(sw2.toString().startsWith("null"));
+
+        // JDBC onEachSave guards post-close calls and executes batch once
+        final PreparedStatement ps = mock(PreparedStatement.class);
+        try (Stream<String> jdbcStream = Stream.of("a", "b").onEachSave(ps, 10, 0L, (v, stmt) -> stmt.setString(1, v))) {
+            assertEquals(Arrays.asList("a", "b"), jdbcStream.toList());
+            jdbcStream.close();
+        }
+        verify(ps, times(1)).executeBatch();
+
+        // persistToCsv validates first row size before writing CSV header
+        final StringWriter csvSw1 = new StringWriter();
+        assertThrows(IllegalArgumentException.class, () -> Stream.of(Arrays.asList(1, 2, 3)).persistToCsv(Arrays.asList("c1", "c2"), csvSw1));
+        assertEquals("", csvSw1.toString());
+
+        final StringWriter csvSw2 = new StringWriter();
+        assertThrows(IllegalArgumentException.class, () -> Stream.of(new Object[][] { { 1, 2, 3 } }).persistToCsv(Arrays.asList("c1", "c2"), csvSw2));
+        assertEquals("", csvSw2.toString());
+
+        // persistToJson unwraps UncheckedIOException with IOException cause on structured elements
+        final java.io.IOException ioBoom = new java.io.IOException("writer boom");
+        final java.io.Writer failingWriter = new java.io.Writer() {
+            @Override
+            public void write(final char[] cbuf, final int off, final int len) throws java.io.IOException {
+                throw ioBoom;
+            }
+
+            @Override
+            public void flush() throws java.io.IOException {
+                throw ioBoom;
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        final java.io.IOException thrownIo = assertThrows(java.io.IOException.class,
+                () -> Stream.of(java.util.Collections.singletonMap("k", "a".repeat(16384))).persistToJson(failingWriter));
+        org.junit.jupiter.api.Assertions.assertSame(ioBoom, thrownIo);
+    }
 }

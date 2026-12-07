@@ -26,6 +26,7 @@ import java.time.OffsetDateTime;
 import java.time.Year;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeParseException;
+import java.util.Objects;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.util.N;
@@ -107,6 +108,7 @@ public class LocalDateType extends AbstractTemporalType<LocalDate> {
      * Converts an Object to a LocalDate.
      * Supported conversions:
      * <ul>
+     *   <li>{@link LocalDate}: returned unchanged</li>
      *   <li>{@link Number}: treated as milliseconds since the epoch and read in the default zone</li>
      *   <li>{@link java.util.Date} (including its SQL subclasses): its epoch-millisecond value, read in the default zone</li>
      *   <li>{@link java.util.Calendar}: read in the zone attached to the calendar, so the result carries the calendar's
@@ -117,8 +119,7 @@ public class LocalDateType extends AbstractTemporalType<LocalDate> {
      *       zone</li>
      *   <li>{@code null}: returns {@code null}</li>
      *   <li>any other type: converted to its string representation with {@link N#stringOf(Object)}, then parsed via
-     *       {@link #valueOf(String)} (a {@code LocalDate} converts this way; the text of a {@code LocalDateTime} or
-     *       {@code LocalTime} is rejected)</li>
+     *       {@link #valueOf(String)} (the text of a {@code LocalDateTime} or {@code LocalTime} is rejected)</li>
      * </ul>
      *
      * <p><b>Usage Examples:</b></p>
@@ -135,13 +136,17 @@ public class LocalDateType extends AbstractTemporalType<LocalDate> {
      * @return The LocalDate representation of the object, or {@code null} if the input is null
      * @throws IllegalArgumentException if the input is a non-lenient calendar containing invalid field values.
      * @throws java.time.DateTimeException if the input is an {@code Instant} outside the {@code LocalDate} range
-     *         (for example {@link Instant#MAX}).
+     *         (for example {@link Instant#MAX}), or a {@code Calendar} whose {@code TimeZone} has an unrepresentable zone ID.
      * @throws DateTimeParseException if the text representation is neither a supported millisecond value nor a valid ISO-8601
      *         LocalDate.
      */
     @Override
     public LocalDate valueOf(final Object obj) throws IllegalArgumentException, DateTimeParseException {
-        if (obj instanceof Number) {
+        if (obj == null) {
+            return null;
+        } else if (obj instanceof LocalDate localDate) {
+            return localDate;
+        } else if (obj instanceof Number) {
             return LocalDate.ofInstant(Instant.ofEpochMilli(((Number) obj).longValue()), DEFAULT_ZONE_ID);
         } else if (obj instanceof java.util.Date) {
             return LocalDate.ofInstant(Instant.ofEpochMilli(((java.util.Date) obj).getTime()), DEFAULT_ZONE_ID);
@@ -163,7 +168,7 @@ public class LocalDateType extends AbstractTemporalType<LocalDate> {
             return zonedDateTime.toLocalDate();
         }
 
-        return obj == null ? null : valueOf(N.stringOf(obj));
+        return valueOf(N.stringOf(obj));
     }
 
     /**
@@ -282,9 +287,48 @@ public class LocalDateType extends AbstractTemporalType<LocalDate> {
         return high < 0 || high > 9 || low < 0 || low > 9 ? -1 : high * 10 + low;
     }
 
+    // Package-private (review 2026-11-26 nit I3c): LocalDateTimeType's char[] fast path reads its date part with it.
+    @MayReturnNull
+    static LocalDate parseIsoLocalDate(final char[] cbuf, final int offset) {
+        if (cbuf[offset + 4] != '-' || cbuf[offset + 7] != '-') {
+            return null;
+        }
+
+        int year = 0;
+
+        for (int i = 0; i < 4; i++) {
+            final int digit = cbuf[offset + i] - '0';
+
+            if (digit < 0 || digit > 9) {
+                return null;
+            }
+
+            year = year * 10 + digit;
+        }
+
+        final int month = parseTwoDigits(cbuf, offset + 5);
+        final int day = parseTwoDigits(cbuf, offset + 8);
+
+        if (month < 1 || month > 12 || day < 1 || day > Month.of(month).length(Year.isLeap(year))) {
+            return null;
+        }
+
+        return LocalDate.of(year, month, day);
+    }
+
+    private static int parseTwoDigits(final char[] cbuf, final int index) {
+        final int high = cbuf[index] - '0';
+        final int low = cbuf[index + 1] - '0';
+
+        return high < 0 || high > 9 || low < 0 || low > 9 ? -1 : high * 10 + low;
+    }
+
     /**
      * Converts a character array to a LocalDate object.
-     * The character array is first converted to a string, then parsed.
+     * A region of more than four characters holding only ASCII decimal digits, optionally preceded by a sign, is read
+     * as milliseconds since the epoch straight from the buffer (no intermediate string) and interpreted in the system
+     * default zone. Canonical {@code yyyy-MM-dd} regions are likewise parsed directly from {@code cbuf}; otherwise,
+     * the region is converted to a string and parsed by {@link #valueOf(String)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -305,6 +349,24 @@ public class LocalDateType extends AbstractTemporalType<LocalDate> {
     public LocalDate valueOf(final char[] cbuf, final int offset, final int length) throws IndexOutOfBoundsException, DateTimeParseException {
         if ((cbuf == null) || (length == 0)) {
             return null; // NOSONAR
+        }
+
+        Objects.checkFromIndexSize(offset, length, cbuf.length);
+
+        if (length == 10) {
+            final LocalDate date = parseIsoLocalDate(cbuf, offset);
+
+            if (date != null) {
+                return date;
+            }
+        }
+
+        if (isPossibleMillis(cbuf, offset, length)) {
+            try {
+                return LocalDate.ofInstant(Instant.ofEpochMilli(parseLong(cbuf, offset, length)), DEFAULT_ZONE_ID);
+            } catch (final NumberFormatException | ArithmeticException e) {
+                // ignore;
+            }
         }
 
         return valueOf(String.valueOf(cbuf, offset, length));

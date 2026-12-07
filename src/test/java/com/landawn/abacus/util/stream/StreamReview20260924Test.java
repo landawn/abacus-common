@@ -109,9 +109,10 @@ public class StreamReview20260924Test extends TestBase {
         assertEquals(List.of(4, 16), Stream.of(1, 2, 3, 4).onClose(closed::incrementAndGet).sjps(js -> js.filter(x -> x % 2 == 0).map(x -> x * x)).toList());
         assertEquals(3, closed.get());
 
-        // Empty source and a null result (treated as empty, unchanged).
+        // Empty source (unchanged) and a null result: deep review 2026-11-30 (round 12, D3), a NullPointerException, the source closed first
+        // (it used to be treated as empty).
         assertEquals(List.of(), Stream.<Integer> empty().transformViaJdkStream(js -> js.map(x -> x)).toList());
-        assertEquals(List.of(), Stream.of(1).onClose(closed::incrementAndGet).transformViaJdkStream(js -> null).toList());
+        assertThrows(NullPointerException.class, () -> Stream.of(1).onClose(closed::incrementAndGet).transformViaJdkStream(js -> null));
         assertEquals(4, closed.get());
     }
 
@@ -127,10 +128,11 @@ public class StreamReview20260924Test extends TestBase {
         // distinctBy: a key that occurs three times survives with its last element, in that position.
         assertEquals(List.of("b1", "a3"), Stream.of("a1", "b1", "a2", "a3").distinctBy(s -> s.charAt(0), (x, y) -> null).toList());
 
-        // Arrays keep identity equality in the merge overloads (documented).
+        // deep review 2026-11-30 (round 2, owner decision): the merge overloads compare arrays by content, as
+        // distinct() does (they kept identity equality before, and this assertion expected 2).
         final int[] a1 = { 1 };
         final int[] a2 = { 1 };
-        assertEquals(2, Stream.of(a1, a2).distinct((x, y) -> x).count());
+        assertEquals(1, Stream.of(a1, a2).distinct((x, y) -> x).count());
     }
 
     @Test
@@ -156,10 +158,12 @@ public class StreamReview20260924Test extends TestBase {
 
         assertEquals(List.of("b"), Stream.of("a", "a", "b").groupBy(s -> s, s -> 1, (x, y) -> null).map(Map.Entry::getKey).toList());
 
-        assertThrows(NullPointerException.class, () -> Stream.of("a", null).groupBy(s -> s).toList());
-        assertThrows(NullPointerException.class, () -> Stream.of("a", null).groupTo(s -> s));
-        assertThrows(NullPointerException.class, () -> Stream.of("a", null).countBy(s -> s).toList());
-        assertThrows(NullPointerException.class, () -> Stream.of("a").flatGroupTo(s -> Arrays.asList(s, null)));
+        // (round 12, D1): groupBy / groupTo / countBy accept a null key now, as in Seq (they threw NullPointerException).
+        assertEquals(2, Stream.of("a", null).groupBy(s -> s).toList().size());
+        assertEquals(Collections.singletonList(null), Stream.of("a", null).groupTo(s -> s).get(null));
+        assertTrue(Stream.of("a", null).countBy(s -> s).toList().stream().anyMatch(e -> e.getKey() == null && e.getValue() == 1));
+        // (round 13, F6): flatGroupTo accepts a null key too, as groupTo (it threw NullPointerException).
+        assertEquals(Arrays.asList("a"), Stream.of("a").flatGroupTo(s -> Arrays.asList(s, null)).get(null));
         // A null key collection is treated as empty.
         assertEquals(Map.of(), Stream.of("a").flatGroupTo(s -> (List<String>) null));
     }

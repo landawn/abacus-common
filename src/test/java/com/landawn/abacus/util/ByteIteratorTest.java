@@ -354,4 +354,117 @@ public class ByteIteratorTest extends TestBase {
         assertFalse(iter.hasNext());
         assertThrows(NoSuchElementException.class, iter::nextByte);
     }
+
+    @Test
+    public void testGenerateConditionalSupplierFailurePreservesHasNext() {
+        final int[] hasNextCalls = { 0 };
+        final boolean[] failOnce = { true };
+        final ByteIterator iter = ByteIterator.generate(() -> ++hasNextCalls[0] <= 2, () -> {
+            if (failOnce[0]) {
+                failOnce[0] = false;
+                throw new IllegalStateException("transient supplier failure");
+            }
+            return (byte) (hasNextCalls[0] * 10);
+        });
+
+        assertThrows(IllegalStateException.class, iter::nextByte);
+        assertEquals(1, hasNextCalls[0]);
+        assertTrue(iter.hasNext());
+        assertEquals(1, hasNextCalls[0]);
+        assertEquals((byte) 10, iter.nextByte());
+        assertEquals((byte) 20, iter.nextByte());
+        assertFalse(iter.hasNext());
+        assertEquals(3, hasNextCalls[0]);
+    }
+
+    @Test
+    public void testCountAndFastPaths() {
+        assertSame(N.EMPTY_BYTE_ARRAY, ByteIterator.empty().toArray());
+        assertEquals(0L, ByteIterator.empty().count());
+
+        final ByteIterator rangeIter = ByteIterator.of(new byte[] { 10, 20, 30, 40, 50 }, 1, 4);
+        assertEquals((byte) 20, rangeIter.nextByte());
+        assertEquals(2L, rangeIter.count());
+        assertFalse(rangeIter.hasNext());
+        assertEquals(0L, rangeIter.count());
+
+        final ByteIterator unboxedOnly = new ByteIterator() {
+            private int remaining = 3;
+
+            @Override
+            public boolean hasNext() {
+                return remaining > 0;
+            }
+
+            @Override
+            public byte nextByte() {
+                if (remaining <= 0) {
+                    throw new NoSuchElementException();
+                }
+                return (byte) remaining--;
+            }
+
+            @SuppressWarnings("deprecation")
+            @Override
+            public Byte next() {
+                throw new AssertionError("count() must not box elements via next()");
+            }
+        };
+        assertEquals(3L, unboxedOnly.count());
+        assertFalse(unboxedOnly.hasNext());
+
+        final int[] created = { 0 };
+        final ByteIterator deferredToArray = ByteIterator.defer(() -> {
+            created[0]++;
+            return ByteIterator.of((byte) 1, (byte) 2, (byte) 3);
+        });
+        assertEquals(0, created[0]);
+        assertArrayEquals(new byte[] { 1, 2, 3 }, deferredToArray.toArray());
+        assertEquals(1, created[0]);
+        assertFalse(deferredToArray.hasNext());
+
+        final ByteIterator deferredToList = ByteIterator.defer(() -> {
+            created[0]++;
+            return ByteIterator.of((byte) 4, (byte) 5);
+        });
+        assertEquals(1, created[0]);
+        assertEquals(ByteList.of((byte) 4, (byte) 5), deferredToList.toList());
+        assertEquals(2, created[0]);
+        assertFalse(deferredToList.hasNext());
+
+        final ByteIterator deferredCount = ByteIterator.defer(() -> {
+            created[0]++;
+            return ByteIterator.of(new byte[] { 7, 8, 9, 10 }, 1, 4);
+        });
+        assertEquals(2, created[0]);
+        assertEquals(3L, deferredCount.count());
+        assertEquals(3, created[0]);
+        assertFalse(deferredCount.hasNext());
+    }
+
+    @Test
+    public void testFilterLatchesExhaustion() {
+        // A revivable source: its second hasNext() reports exhaustion, later calls would report more elements.
+        // Once the filtered iterator has reported exhaustion it must stay exhausted and not poll the source again.
+        final int[] polls = { 0 };
+        final ByteIterator revivable = new ByteIterator() {
+            @Override
+            public boolean hasNext() {
+                return ++polls[0] != 2;
+            }
+
+            @Override
+            public byte nextByte() {
+                return (byte) polls[0];
+            }
+        };
+
+        final ByteIterator filtered = revivable.filter(x -> true);
+        assertTrue(filtered.hasNext());
+        assertEquals((byte) 1, filtered.nextByte());
+        assertFalse(filtered.hasNext());
+        assertFalse(filtered.hasNext());
+        assertThrows(NoSuchElementException.class, filtered::nextByte);
+        assertEquals(2, polls[0], "the source must not be polled again after it reported exhaustion");
+    }
 }

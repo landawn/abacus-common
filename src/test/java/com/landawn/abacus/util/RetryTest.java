@@ -289,4 +289,43 @@ public class RetryTest extends TestBase {
                 })).getMessage());
         assertEquals(3, lastWins.get());
     }
+
+    @Test
+    public void testInterruptedWithoutPriorExceptionAndPredicateSuppression() {
+        try {
+            AtomicInteger attempts = new AtomicInteger();
+            Retry<String> retry = Retry.withFixedDelay(2, 1000, (result, ex) -> "retry".equals(result));
+            Thread.currentThread().interrupt();
+
+            assertThrows(InterruptedException.class, () -> retry.call(() -> {
+                attempts.incrementAndGet();
+                return "retry";
+            }));
+            assertEquals(1, attempts.get());
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+
+        IOException opEx = new IOException("op failure");
+        IllegalStateException predEx = new IllegalStateException("predicate boom");
+        Retry<Void> failingPredicateRun = Retry.withFixedDelay(2, 0, e -> {
+            throw predEx;
+        });
+        IllegalStateException thrownFromRun = assertThrows(IllegalStateException.class, () -> failingPredicateRun.run(() -> {
+            throw opEx;
+        }));
+        assertSame(predEx, thrownFromRun);
+        assertArrayEquals(new Throwable[] { opEx }, thrownFromRun.getSuppressed());
+
+        RuntimeException rethrownOpEx = new RuntimeException("self rethrow");
+        Retry<Void> selfRethrowRetry = Retry.withFixedDelay(2, 0, e -> {
+            throw (RuntimeException) e;
+        });
+        RuntimeException selfThrown = assertThrows(RuntimeException.class, () -> selfRethrowRetry.run(() -> {
+            throw rethrownOpEx;
+        }));
+        assertSame(rethrownOpEx, selfThrown);
+        assertEquals(0, selfThrown.getSuppressed().length);
+    }
 }

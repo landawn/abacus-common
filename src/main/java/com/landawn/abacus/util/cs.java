@@ -769,5 +769,6 @@ public final class cs { // NOSONAR
     public static final String intList = "intList";
     public static final String multiset = "multiset";
     public static final String multimap = "multimap";
+    public static final String resolvedType = "resolvedType";
 
 }

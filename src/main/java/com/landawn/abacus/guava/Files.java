@@ -77,8 +77,11 @@ import com.landawn.abacus.util.ImmutableList;
  * <ul>
  *   <li><b>Guava Integration:</b> Seamless wrapper around Google Guava's proven file utilities</li>
  *   <li><b>Performance Focus:</b> Optimized operations with minimal overhead and efficient algorithms</li>
- *   <li><b>Null handling:</b> no method accepts a {@code null} argument; all methods reject one with a
- *       {@link NullPointerException} (the delegated Guava/JDK checks). The related
+ *   <li><b>Null handling:</b> required reference arguments reject {@code null} with a
+ *       {@link NullPointerException} (the delegated Guava/JDK checks); optional varargs arrays
+ *       (such as {@code attrs} in {@link #createParentDirectories(Path, FileAttribute[])} or
+ *       {@code options} in {@link #deleteRecursively(Path, RecursiveDeleteOption[])}) and elements of
+ *       {@code Path} option varargs are only checked by Guava/JDK when actually inspected (see individual methods). The related
  *       {@link Traverser#forTree(java.util.function.Function)} / {@link Traverser#forGraph(java.util.function.Function)}
  *       factories throw {@link IllegalArgumentException} for a {@code null} function instead.</li>
  *   <li><b>Modern Standards:</b> Support for both legacy File and modern Path APIs</li>
@@ -474,7 +477,6 @@ public abstract class Files { //NOSONAR
      * @return a ByteSource that reads from the given path
      * @throws NullPointerException if a reference argument is {@code null}.
      */
-    @SafeVarargs
     public static ByteSource asByteSource(final Path path, final OpenOption... options) throws NullPointerException {
         return com.google.common.io.MoreFiles.asByteSource(path, options);
     }
@@ -504,7 +506,6 @@ public abstract class Files { //NOSONAR
      * @return a ByteSink that writes to the given file
      * @throws NullPointerException if a reference argument or an element of {@code modes} is {@code null}.
      */
-    @SafeVarargs
     public static ByteSink asByteSink(final File file, final FileWriteMode... modes) throws NullPointerException {
         return com.google.common.io.Files.asByteSink(file, modes);
     }
@@ -533,7 +534,6 @@ public abstract class Files { //NOSONAR
      * @return a ByteSink that writes to the given path.
      * @throws NullPointerException if a reference argument is {@code null}.
      */
-    @SafeVarargs
     public static ByteSink asByteSink(final Path path, final OpenOption... options) throws NullPointerException {
         return com.google.common.io.MoreFiles.asByteSink(path, options);
     }
@@ -593,7 +593,6 @@ public abstract class Files { //NOSONAR
      * @return a CharSource that reads from the given path using the specified charset.
      * @throws NullPointerException if a reference argument is {@code null}.
      */
-    @SafeVarargs
     public static CharSource asCharSource(final Path path, final Charset charset, final OpenOption... options) throws NullPointerException {
         return com.google.common.io.MoreFiles.asCharSource(path, charset, options);
     }
@@ -624,7 +623,6 @@ public abstract class Files { //NOSONAR
      * @return a CharSink that writes to the given file using the specified charset.
      * @throws NullPointerException if a reference argument or an element of {@code modes} is {@code null}.
      */
-    @SafeVarargs
     public static CharSink asCharSink(final File file, final Charset charset, final FileWriteMode... modes) throws NullPointerException {
         return com.google.common.io.Files.asCharSink(file, charset, modes);
     }
@@ -654,7 +652,6 @@ public abstract class Files { //NOSONAR
      * @return a CharSink that writes to the given path using the specified charset.
      * @throws NullPointerException if a reference argument is {@code null}.
      */
-    @SafeVarargs
     public static CharSink asCharSink(final Path path, final Charset charset, final OpenOption... options) throws NullPointerException {
         return com.google.common.io.MoreFiles.asCharSink(path, charset, options);
     }
@@ -913,7 +910,6 @@ public abstract class Files { //NOSONAR
      * @throws IOException if a missing parent directory cannot be created with the supplied attributes
      * @see #createParentDirs(File)
      */
-    @SafeVarargs
     public static void createParentDirectories(final Path path, final FileAttribute<?>... attrs) throws NullPointerException, IOException {
         com.google.common.io.MoreFiles.createParentDirectories(path, attrs);
     }
@@ -982,6 +978,9 @@ public abstract class Files { //NOSONAR
      *         destination or closing either file stream fails
      */
     public static void copy(final File from, final File to) throws NullPointerException, IllegalArgumentException, IOException {
+        Objects.requireNonNull(from);
+        Objects.requireNonNull(to);
+
         // Guava only rejects from.equals(to), a textual comparison: another spelling of the same existing file
         // ("./a.txt", relative vs absolute, a hard link) passes that check and the file is truncated to 0 bytes.
         if (!from.equals(to) && from.isFile() && to.exists() && isSameFile(from, to)) {
@@ -1042,6 +1041,9 @@ public abstract class Files { //NOSONAR
      *         in that case {@code to} may have been overwritten or deleted, while {@code from} is left in place.
      */
     public static void move(final File from, final File to) throws NullPointerException, IllegalArgumentException, IOException {
+        Objects.requireNonNull(from);
+        Objects.requireNonNull(to);
+
         // Guava falls back to copy + delete when renameTo fails. When to is another name of the same existing file that
         // renameTo cannot move onto (a UNC or mapped-drive alias on Windows, a bind mount on Linux), that copy truncates
         // the file to 0 bytes and the delete then removes it, without any exception. Only the rename is tried for it.
@@ -1356,10 +1358,12 @@ public abstract class Files { //NOSONAR
      * // Returns: ""
      * }</pre>
      *
-     * <p><b>Differs from {@link IOUtil#getFileExtension(String)}:</b> the name is taken from {@link File#getName()},
-     * so a trailing separator is ignored ({@code "a/b.c/"} gives {@code "c"} here but {@code ""} from IOUtil's
-     * twin) and the platform's separator rules apply (on Windows {@code "a.b\\c"} has no extension); IOUtil's
-     * twin also returns {@code null} for {@code null} instead of throwing.
+     * <p><b>Differs from {@link IOUtil#getFileExtension(String)}:</b> both methods ignore trailing separators,
+     * but this method uses {@link File#getName()} with platform-specific separator rules (so on Unix/Linux
+     * {@code "a.b\\c"} yields {@code "b\\c"} here whereas IOUtil's twin always treats both {@code '/'} and
+     * {@code '\\'} as separators and returns {@code ""}). This method also throws {@link NullPointerException}
+     * on {@code null} (IOUtil returns {@code null}) and does not reject NUL bytes (IOUtil throws
+     * {@link IllegalArgumentException}).
      *
      * @param fullName the file name to extract the extension from.
      * @return the file extension (without the dot), or empty string if none.
@@ -1566,7 +1570,6 @@ public abstract class Files { //NOSONAR
      *         {@link RecursiveDeleteOption#ALLOW_INSECURE} is given.
      * @throws IOException if {@code path} or any file in the subtree rooted at it can't be deleted for any reason.
      */
-    @SafeVarargs
     public static void deleteRecursively(final Path path, final RecursiveDeleteOption... options)
             throws NullPointerException, InsecureRecursiveDeleteException, NoSuchFileException, IOException {
         com.google.common.io.MoreFiles.deleteRecursively(path, options);
@@ -1620,7 +1623,6 @@ public abstract class Files { //NOSONAR
      *         RecursiveDeleteOption#ALLOW_INSECURE} was not specified.
      * @throws IOException if one or more files can't be deleted for any reason.
      */
-    @SafeVarargs
     public static void deleteDirectoryContents(final Path path, final RecursiveDeleteOption... options)
             throws NullPointerException, NoSuchFileException, NotDirectoryException, InsecureRecursiveDeleteException, IOException {
         com.google.common.io.MoreFiles.deleteDirectoryContents(path, options);
@@ -1645,7 +1647,6 @@ public abstract class Files { //NOSONAR
      * @return a predicate that tests if a path is a directory.
      * @throws NullPointerException if a reference argument is {@code null}.
      */
-    @SafeVarargs
     public static Predicate<Path> isDirectory(final LinkOption... options) throws NullPointerException {
         return com.google.common.io.MoreFiles.isDirectory(options);
     }
@@ -1669,7 +1670,6 @@ public abstract class Files { //NOSONAR
      * @return a predicate that tests if a path is a regular file.
      * @throws NullPointerException if a reference argument is {@code null}.
      */
-    @SafeVarargs
     public static Predicate<Path> isRegularFile(final LinkOption... options) throws NullPointerException {
         return com.google.common.io.MoreFiles.isRegularFile(options);
     }
@@ -1794,6 +1794,9 @@ public abstract class Files { //NOSONAR
      */
     public static String readString(final File file, final Charset charset)
             throws NullPointerException, MalformedInputException, FileNotFoundException, IOException, SecurityException, OutOfMemoryError {
+        Objects.requireNonNull(file);
+        Objects.requireNonNull(charset);
+
         return java.nio.file.Files.readString(toPath(file), charset);
     }
 
@@ -1959,6 +1962,9 @@ public abstract class Files { //NOSONAR
      */
     public static List<String> readAllLines(final File file, final Charset charset)
             throws NullPointerException, MalformedInputException, FileNotFoundException, IOException, SecurityException {
+        Objects.requireNonNull(file);
+        Objects.requireNonNull(charset);
+
         return java.nio.file.Files.readAllLines(toPath(file), charset);
     }
 

@@ -18,6 +18,7 @@ import java.io.IOException;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
+import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.SK;
@@ -98,7 +99,7 @@ public final class LongArrayType extends ObjectArrayType<Long> {
      * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the string to parse; may be {@code null}
-     * @return the parsed {@code Long[]}, or {@code null} if {@code str} is {@code null} or blank
+     * @return the parsed {@code Long[]}, or {@code null} if {@code str} is {@code null}, empty, or blank
      * @throws IllegalArgumentException if an unquoted element is empty or whitespace-only, or a quoted element
      *         contains a malformed Unicode escape
      * @throws NumberFormatException if a quoted element is empty, or a non-{@code null} element (after removing
@@ -124,21 +125,42 @@ public final class LongArrayType extends ObjectArrayType<Long> {
 
         final String[] elements = split(str);
         final int len = elements.length;
+
+        if (len == 0) {
+            return N.EMPTY_LONG_OBJ_ARRAY;
+        }
+
         final Long[] array = new Long[len];
 
-        if (len > 0) {
-            for (int i = 0; i < len; i++) {
-                if (elements[i].length() == 4 && elements[i].equals(NULL_STRING)) {
-                    array[i] = null;
-                } else {
-                    // Quoted long values can contain JSON escapes, just like primitive long[] elements.
-                    // The helper leaves empty quoted tokens intact so they still fail instead of becoming null.
-                    array[i] = elementType.valueOf(jsonElementContent(elements[i]));
-                }
+        for (int i = 0; i < len; i++) {
+            if (elements[i].length() == 4 && elements[i].equals(NULL_STRING)) {
+                array[i] = null;
+            } else {
+                // Quoted long values can contain JSON escapes, just like primitive long[] elements.
+                // The helper leaves empty quoted tokens intact so they still fail instead of becoming null.
+                array[i] = elementType.valueOf(jsonElementContent(elements[i]));
             }
         }
 
         return array;
+    }
+
+    /**
+     * Converts an object to a {@code Long[]}, cloning an existing {@code Long[]} directly.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return a cloned {@code Long[]} if {@code obj} is already a {@code Long[]}, the parsed array otherwise, or {@code null} if {@code obj} is {@code null}
+     */
+    @MayReturnNull
+    @Override
+    public Long[] valueOf(final Object obj) {
+        if (obj == null) {
+            return null; // NOSONAR
+        } else if (obj instanceof Long[] array) {
+            return array.clone();
+        }
+
+        return super.valueOf(obj);
     }
 
     /**
@@ -168,6 +190,54 @@ public final class LongArrayType extends ObjectArrayType<Long> {
     public void appendTo(final Appendable appendable, final Long[] x) throws NullPointerException, IOException {
         if (x == null) {
             appendable.append(NULL_STRING);
+        } else if (appendable instanceof StringBuilder sb) {
+            sb.append(SK._BRACKET_L);
+
+            for (int i = 0, len = x.length; i < len; i++) {
+                if (i > 0) {
+                    sb.append(ELEMENT_SEPARATOR);
+                }
+
+                if (x[i] == null) {
+                    sb.append(NULL_STRING);
+                } else {
+                    sb.append(x[i].longValue());
+                }
+            }
+
+            sb.append(SK._BRACKET_R);
+        } else if (appendable instanceof StringBuffer sb) {
+            sb.append(SK._BRACKET_L);
+
+            for (int i = 0, len = x.length; i < len; i++) {
+                if (i > 0) {
+                    sb.append(ELEMENT_SEPARATOR);
+                }
+
+                if (x[i] == null) {
+                    sb.append(NULL_STRING);
+                } else {
+                    sb.append(x[i].longValue());
+                }
+            }
+
+            sb.append(SK._BRACKET_R);
+        } else if (appendable instanceof CharacterWriter writer) {
+            writer.write(SK._BRACKET_L);
+
+            for (int i = 0, len = x.length; i < len; i++) {
+                if (i > 0) {
+                    writer.write(ELEMENT_SEPARATOR);
+                }
+
+                if (x[i] == null) {
+                    writer.write(NULL_CHAR_ARRAY);
+                } else {
+                    writer.write(x[i].longValue());
+                }
+            }
+
+            writer.write(SK._BRACKET_R);
         } else {
             appendable.append(SK._BRACKET_L);
 
@@ -213,13 +283,32 @@ public final class LongArrayType extends ObjectArrayType<Long> {
             writer.write(NULL_CHAR_ARRAY);
         } else {
             writer.write(SK._BRACKET_L);
+            // AbstractLongType.serializeTo writes raw quotation characters via writer.write(ch), which
+            // must be escaped via writer.writeCharacter(quotation) on non-JSON writers (e.g., XML/CSV)
+            // when a non-zero stringQuotation is configured.
+            final boolean escapeQuotation = !(writer instanceof BufferedJsonWriter) && config != null && config.isWriteLongAsString()
+                    && config.getStringQuotation() != 0;
 
             for (int i = 0, len = x.length; i < len; i++) {
                 if (i > 0) {
                     writer.write(ELEMENT_SEPARATOR);
                 }
 
-                elementType.serializeTo(writer, x[i], config);
+                if (escapeQuotation) {
+                    // Use Long.valueOf(0L) to avoid ternary unboxing of x[i] when x[i] is null.
+                    final Long elem = x[i] == null && config.isWriteNullNumberAsZero() ? Long.valueOf(0L) : x[i];
+
+                    if (elem == null) {
+                        writer.write(NULL_CHAR_ARRAY);
+                    } else {
+                        final char quotation = config.getStringQuotation();
+                        writer.writeCharacter(quotation);
+                        writer.write(elem.longValue());
+                        writer.writeCharacter(quotation);
+                    }
+                } else {
+                    elementType.serializeTo(writer, x[i], config);
+                }
             }
 
             writer.write(SK._BRACKET_R);

@@ -51,9 +51,9 @@ import com.landawn.abacus.util.stream.ByteStream;
  * and cryptographic operations. The implementation uses a compact byte array as the underlying
  * storage mechanism, providing direct primitive access without wrapper object allocation.</p>
  *
- * <p><b>Key Features:</b>
+ * <p><b>Key Features:</b></p>
  * <ul>
- *   <li><b>Zero-Boxing Overhead:</b> Direct byte primitive storage without Byte wrapper allocation</li>
+ *   <li><b>Primitive Storage:</b> Direct byte storage; operations returning or backed by {@link java.util.Set Set}, {@link Multiset}, or {@link java.util.Collection Collection} may box values</li>
  *   <li><b>Memory Efficiency:</b> Compact byte array storage with minimal memory overhead</li>
  *   <li><b>High Performance:</b> Optimized algorithms for byte-specific operations</li>
  *   <li><b>Rich Byte API:</b> Specialized methods for byte manipulation and binary operations</li>
@@ -63,7 +63,7 @@ import com.landawn.abacus.util.stream.ByteStream;
  *   <li><b>Dynamic Sizing:</b> Automatic capacity management with intelligent growth</li>
  * </ul>
  *
- * <p><b>Common Use Cases:</b>
+ * <p><b>Common Use Cases:</b></p>
  * <ul>
  *   <li><b>Binary Data Processing:</b> Handling raw binary data and byte streams</li>
  *   <li><b>Network Programming:</b> Protocol implementation and packet processing</li>
@@ -109,17 +109,17 @@ import com.landawn.abacus.util.stream.ByteStream;
  * List<Byte> boxedList = data.boxed();     // To boxed collection
  * }</pre>
  *
- * <p><b>Performance Characteristics:</b>
+ * <p><b>Performance Characteristics:</b></p>
  * <ul>
  *   <li><b>Element Access:</b> O(1) for get/set operations by index</li>
  *   <li><b>Insertion:</b> O(1) amortized for append, O(n) for middle insertion</li>
  *   <li><b>Deletion:</b> O(1) for last element, O(n) for arbitrary position</li>
  *   <li><b>Search:</b> O(n) for contains/indexOf, O(log n) for binary search on sorted data</li>
  *   <li><b>Sorting:</b> O(n log n) using optimized primitive sorting algorithms</li>
- *   <li><b>Set Operations:</b> O(n) to O(n²) depending on algorithm selection</li>
+ *   <li><b>Set Operations:</b> O(n + m) using 256-entry direct lookup tables (bounded linear scans for tiny operands)</li>
  * </ul>
  *
- * <p><b>Memory Efficiency:</b>
+ * <p><b>Memory Efficiency:</b></p>
  * <ul>
  *   <li><b>Storage:</b> Each occupied array slot stores one 8-bit value; the list object and array still
  *       have normal JVM overhead, and spare capacity is not counted by {@code size()}</li>
@@ -128,7 +128,7 @@ import com.landawn.abacus.util.stream.ByteStream;
  *   <li><b>Maximum Size:</b> Limited by {@code MAX_ARRAY_SIZE} (typically Integer.MAX_VALUE - 8)</li>
  * </ul>
  *
- * <p><b>Byte-Specific Operations:</b>
+ * <p><b>Byte-Specific Operations:</b></p>
  * <ul>
  *   <li><b>Range Generation:</b> {@code range()} and {@code rangeClosed()} for byte sequences</li>
  *   <li><b>Value Conversion:</b> {@code toIntList()} for promotion to int values</li>
@@ -136,7 +136,7 @@ import com.landawn.abacus.util.stream.ByteStream;
  *   <li><b>Statistical Analysis:</b> Min, max, median operations for numeric analysis</li>
  * </ul>
  *
- * <p><b>Factory Methods:</b>
+ * <p><b>Factory Methods:</b></p>
  * <ul>
  *   <li><b>{@code of(byte...)}:</b> Create from varargs array</li>
  *   <li><b>{@code copyOf(byte[])}:</b> Create defensive copy of array</li>
@@ -145,7 +145,7 @@ import com.landawn.abacus.util.stream.ByteStream;
  *   <li><b>{@code random(int)}:</b> Create with random byte values</li>
  * </ul>
  *
- * <p><b>Conversion Methods:</b>
+ * <p><b>Conversion Methods:</b></p>
  * <ul>
  *   <li><b>{@code toArray()}:</b> Convert to primitive byte array</li>
  *   <li><b>{@code toIntList()}:</b> Convert to IntList with promoted values</li>
@@ -153,7 +153,7 @@ import com.landawn.abacus.util.stream.ByteStream;
  *   <li><b>{@code stream()}:</b> Convert to ByteStream for functional processing</li>
  * </ul>
  *
- * <p><b>Deque-like Operations:</b>
+ * <p><b>Deque-like Operations:</b></p>
  * <ul>
  *   <li><b>{@code addFirst(byte)}:</b> Insert at beginning (O(n) operation)</li>
  *   <li><b>{@code addLast(byte)}:</b> Insert at end (O(1) amortized)</li>
@@ -161,7 +161,7 @@ import com.landawn.abacus.util.stream.ByteStream;
  *   <li><b>{@code removeLast()}:</b> Remove from end (O(1) operation)</li>
  * </ul>
  *
- * <p><b>Thread Safety:</b>
+ * <p><b>Thread Safety:</b></p>
  * <ul>
  *   <li><b>Not Thread-Safe:</b> This implementation is not synchronized</li>
  *   <li><b>External Synchronization:</b> Required for concurrent access</li>
@@ -169,7 +169,7 @@ import com.landawn.abacus.util.stream.ByteStream;
  *   <li><b>Read-Only Access:</b> Concurrent reads require safe publication and no concurrent mutation</li>
  * </ul>
  *
- * <p><b>Capacity Management:</b>
+ * <p><b>Capacity Management:</b></p>
  * <ul>
  *   <li><b>Initial Capacity:</b> The no-argument constructor starts with shared zero-length storage;
  *       first growth allocates at least 10 elements</li>
@@ -178,7 +178,7 @@ import com.landawn.abacus.util.stream.ByteStream;
  *   <li><b>Trimming:</b> {@code trimToSize()} to reduce memory footprint</li>
  * </ul>
  *
- * <p><b>Error Handling:</b>
+ * <p><b>Error Handling:</b></p>
  * <ul>
  *   <li><b>IndexOutOfBoundsException:</b> For invalid index access</li>
  *   <li><b>NoSuchElementException:</b> For operations on empty lists</li>
@@ -186,7 +186,7 @@ import com.landawn.abacus.util.stream.ByteStream;
  *   <li><b>OutOfMemoryError:</b> When capacity exceeds available memory</li>
  * </ul>
  *
- * <p><b>Serialization Support:</b>
+ * <p><b>Serialization Support:</b></p>
  * <ul>
  *   <li><b>Serializable:</b> Implements {@link java.io.Serializable}</li>
  *   <li><b>Version Compatibility:</b> Stable serialVersionUID for version compatibility</li>
@@ -196,7 +196,7 @@ import com.landawn.abacus.util.stream.ByteStream;
  *   <li><b>Cross-Platform:</b> Platform-independent serialized format</li>
  * </ul>
  *
- * <p><b>Integration with Collections Framework:</b>
+ * <p><b>Integration with Collections Framework:</b></p>
  * <ul>
  *   <li><b>RandomAccess:</b> Indicates efficient random access capabilities</li>
  *   <li><b>Collection Compatibility:</b> Seamless conversion to standard collections</li>
@@ -204,7 +204,7 @@ import com.landawn.abacus.util.stream.ByteStream;
  *   <li><b>Stream API:</b> Full integration with ByteStream for functional processing</li>
  * </ul>
  *
- * <p><b>Comparison with Alternatives:</b>
+ * <p><b>Comparison with Alternatives:</b></p>
  * <ul>
  *   <li><b>vs List&lt;Byte&gt;:</b> Lower memory use and no boxing in primitive operations</li>
  *   <li><b>vs byte[]:</b> Dynamic sizing, rich API, set operations, statistical functions</li>
@@ -212,7 +212,7 @@ import com.landawn.abacus.util.stream.ByteStream;
  *   <li><b>vs ByteArrayOutputStream:</b> Random access, better for non-sequential operations</li>
  * </ul>
  *
- * <p><b>Best Practices:</b>
+ * <p><b>Best Practices:</b></p>
  * <ul>
  *   <li>Use {@code ByteList} when working primarily with byte primitives</li>
  *   <li>Specify initial capacity for known data sizes to avoid resizing</li>
@@ -221,7 +221,7 @@ import com.landawn.abacus.util.stream.ByteStream;
  *   <li>Consider {@code ByteBuffer} for sequential I/O operations</li>
  * </ul>
  *
- * <p><b>Performance Tips:</b>
+ * <p><b>Performance Tips:</b></p>
  * <ul>
  *   <li>Pre-size lists with known capacity using the {@code ByteList(int)} constructor</li>
  *   <li>Use {@code toArray()} for bulk operations requiring primitive arrays</li>
@@ -229,7 +229,7 @@ import com.landawn.abacus.util.stream.ByteStream;
  *   <li>Use binary search on sorted data for O(log n) lookups</li>
  * </ul>
  *
- * <p><b>Common Patterns:</b>
+ * <p><b>Common Patterns:</b></p>
  * <ul>
  *   <li><b>Network Buffer:</b> {@code ByteList buffer = new ByteList(packetSize);}</li>
  *   <li><b>Binary Protocol:</b> {@code buffer.addAll(header); buffer.addAll(payload);}</li>
@@ -238,7 +238,7 @@ import com.landawn.abacus.util.stream.ByteStream;
  *       fill an array from {@link java.security.SecureRandom} for keys)</li>
  * </ul>
  *
- * <p><b>Related Classes:</b>
+ * <p><b>Related Classes:</b></p>
  * <ul>
  *   <li><b>{@link PrimitiveList}:</b> Abstract base class for all primitive list types</li>
  *   <li><b>{@link IntList}:</b> Similar implementation for int primitives</li>
@@ -286,7 +286,7 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
     @Serial
     private static final long serialVersionUID = 6361439693114081075L;
 
-    /** The number of distinct byte values; used to map a non-negative random int to the full byte range. */
+    /** The number of distinct byte values (256); used to size value-indexed lookup and occurrence tables. */
     static final int BOUND = Byte.MAX_VALUE - Byte.MIN_VALUE + 1;
 
     /**
@@ -630,7 +630,7 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
     /**
      * Creates a ByteList containing the specified element repeated a given number of times.
      * This method is useful for initializing lists with a default value.
-     * If len is zero, an empty list is returned.
+     * If {@code length} is zero, an empty list is returned.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -679,14 +679,12 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
      * @throws NegativeArraySizeException if {@code length} is negative
      */
     public static ByteList random(final int length) throws NegativeArraySizeException {
-        final byte[] a = new byte[length];
-        final ThreadLocalRandom random = ThreadLocalRandom.current();
-
-        // Keep consistent with ByteStream/ShortList/ShortStream/CharList/CharStream.
-        // random.nextBytes(a);
-        for (int i = 0; i < length; i++) {
-            a[i] = (byte) (random.nextInt(BOUND) + Byte.MIN_VALUE);
+        if (length == 0) {
+            return new ByteList();
         }
+
+        final byte[] a = new byte[length];
+        ThreadLocalRandom.current().nextBytes(a);
 
         return of(a);
     }
@@ -697,9 +695,9 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
      *
      * <p><b>Warning:</b> The returned array is the actual internal storage of this list.
      * Modifications to the returned array affect this list until its backing array is replaced.
-     * The array may be larger than the list size; only indices from 0 to size()-1 contain valid elements.
+     * The array may be larger than the list size; only indices from 0 to size()-1 contain valid elements.</p>
      *
-     * <p>This method is marked as {@code @Beta} and should be used with caution.
+     * <p>This method is marked as {@code @Beta} and should be used with caution.</p>
      *
      * @return the internal byte array backing this list
      * @deprecated This method is deprecated because it exposes internal state and can lead to bugs.
@@ -849,9 +847,16 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
 
         final int numNew = c.size();
 
-        ensureCapacity(size + numNew);
+        // Same overflow report as addAll(index, ...): the int sum would wrap negative.
+        final long newSizeLong = (long) size + numNew;
 
-        N.copy(c.internalArray(), 0, elementData, size, numNew);
+        if (newSizeLong > MAX_ARRAY_SIZE) {
+            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
+        }
+
+        ensureCapacity((int) newSizeLong);
+
+        N.copy(c.elementData, 0, elementData, size, numNew);
 
         size += numNew;
 
@@ -880,18 +885,38 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
         }
 
         final int numNew = c.size();
+        final long newSizeLong = (long) size + numNew;
 
-        ensureCapacity(size + numNew);
-
-        final int numMoved = size - index;
-
-        if (numMoved > 0) {
-            N.copy(elementData, index, elementData, index + numNew, numMoved);
+        if (newSizeLong > MAX_ARRAY_SIZE) {
+            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
         }
 
-        N.copy(c.internalArray(), 0, elementData, index, numNew);
+        final int newSize = (int) newSizeLong;
+        final int numMoved = size - index;
 
-        size += numNew;
+        if (elementData.length < newSize) {
+            final byte[] newData = new byte[calNewCapacity(newSize, elementData.length)];
+
+            if (index > 0) {
+                N.copy(elementData, 0, newData, 0, index);
+            }
+
+            N.copy(c.elementData, 0, newData, index, numNew);
+
+            if (numMoved > 0) {
+                N.copy(elementData, index, newData, index + numNew, numMoved);
+            }
+
+            elementData = newData;
+        } else {
+            if (numMoved > 0) {
+                N.copy(elementData, index, elementData, index + numNew, numMoved);
+            }
+
+            N.copy(c.elementData, 0, elementData, index, numNew);
+        }
+
+        size = newSize;
 
         return true;
     }
@@ -932,18 +957,38 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
         }
 
         final int numNew = a.length;
+        final long newSizeLong = (long) size + numNew;
 
-        ensureCapacity(size + numNew);
-
-        final int numMoved = size - index;
-
-        if (numMoved > 0) {
-            N.copy(elementData, index, elementData, index + numNew, numMoved);
+        if (newSizeLong > MAX_ARRAY_SIZE) {
+            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
         }
 
-        N.copy(a, 0, elementData, index, numNew);
+        final int newSize = (int) newSizeLong;
+        final int numMoved = size - index;
 
-        size += numNew;
+        if (elementData.length < newSize) {
+            final byte[] newData = new byte[calNewCapacity(newSize, elementData.length)];
+
+            if (index > 0) {
+                N.copy(elementData, 0, newData, 0, index);
+            }
+
+            N.copy(a, 0, newData, index, numNew);
+
+            if (numMoved > 0) {
+                N.copy(elementData, index, newData, index + numNew, numMoved);
+            }
+
+            elementData = newData;
+        } else {
+            if (numMoved > 0) {
+                N.copy(elementData, index, elementData, index + numNew, numMoved);
+            }
+
+            N.copy(a, 0, elementData, index, numNew);
+        }
+
+        size = newSize;
 
         return true;
     }
@@ -1013,23 +1058,22 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
      * @return {@code true} if at least one occurrence of the specified element was removed
      */
     public boolean removeAllOccurrences(final byte e) {
-        int w = 0;
+        int w = indexOf(e);
 
-        for (int i = 0; i < size; i++) {
+        if (w < 0) {
+            return false;
+        }
+
+        for (int i = w + 1; i < size; i++) {
             if (elementData[i] != e) {
                 elementData[w++] = elementData[i];
             }
         }
 
-        final int numRemoved = size - w;
+        N.fill(elementData, w, size, (byte) 0);
+        size = w;
 
-        if (numRemoved > 0) {
-            N.fill(elementData, w, size, (byte) 0);
-
-            size = w;
-        }
-
-        return numRemoved > 0;
+        return true;
     }
 
     /**
@@ -1089,7 +1133,7 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
      * returns {@code true} are removed. The order of the remaining elements is preserved.
      *
      * <p>This is a functional programming approach to element removal, allowing complex
-     * removal logic to be expressed concisely using lambda expressions or method references.
+     * removal logic to be expressed concisely using lambda expressions or method references.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1179,6 +1223,10 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
                 if (!seen[key]) {
                     seen[key] = true;
                     elementData[++idx] = elementData[i];
+
+                    if (idx == BOUND - 1) {
+                        break;
+                    }
                 }
             }
         }
@@ -1252,6 +1300,20 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
      * @return the number of elements removed
      */
     private int batchRemove(final ByteList c, final boolean complement) {
+        if (size == 0) {
+            return 0;
+        }
+
+        if (this == c) {
+            if (complement) {
+                return 0;
+            }
+
+            final int removed = size;
+            clear();
+            return removed;
+        }
+
         final byte[] elementData = this.elementData;//NOSONAR
 
         int w = 0;
@@ -1323,7 +1385,7 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
      * The implementation handles the removal efficiently by processing indices in sorted order.
      *
      * <p>This method is useful for batch removal operations when you have multiple
-     * indices to remove. It's more efficient than removing elements one by one.
+     * indices to remove. It's more efficient than removing elements one by one.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1446,21 +1508,33 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
         }
 
         final int newSize = (int) newSizeLong;
+        final int repLen = replacement.size();
 
         if (elementData.length < newSize) {
-            // Grow with the same amortized policy ensureCapacity uses. Sizing the array to exactly
-            // newSize would make a loop of growing replaceRange calls reallocate and copy every time.
-            elementData = N.copyOf(elementData, calNewCapacity(newSize, elementData.length));
-        }
+            // Grow with the same amortized policy ensureCapacity uses, copying prefix, replacement, and tail once.
+            final byte[] newData = new byte[calNewCapacity(newSize, elementData.length)];
 
-        if (toIndex - fromIndex != replacement.size() && toIndex != size) {
-            N.copy(elementData, toIndex, elementData, fromIndex + replacement.size(), size - toIndex);
-        }
+            if (fromIndex > 0) {
+                N.copy(elementData, 0, newData, 0, fromIndex);
+            }
 
-        N.copy(replacement.elementData, 0, elementData, fromIndex, replacement.size());
+            N.copy(replacement.elementData, 0, newData, fromIndex, repLen);
 
-        if (newSize < size) {
-            N.fill(elementData, newSize, size, (byte) 0);
+            if (toIndex < size) {
+                N.copy(elementData, toIndex, newData, fromIndex + repLen, size - toIndex);
+            }
+
+            elementData = newData;
+        } else {
+            if (toIndex - fromIndex != repLen && toIndex != size) {
+                N.copy(elementData, toIndex, elementData, fromIndex + repLen, size - toIndex);
+            }
+
+            N.copy(replacement.elementData, 0, elementData, fromIndex, repLen);
+
+            if (newSize < size) {
+                N.fill(elementData, newSize, size, (byte) 0);
+            }
         }
 
         this.size = newSize;
@@ -1497,21 +1571,33 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
         }
 
         final int newSize = (int) newSizeLong;
+        final int repLen = replacement.length;
 
         if (elementData.length < newSize) {
-            // Grow with the same amortized policy ensureCapacity uses. Sizing the array to exactly
-            // newSize would make a loop of growing replaceRange calls reallocate and copy every time.
-            elementData = N.copyOf(elementData, calNewCapacity(newSize, elementData.length));
-        }
+            // Grow with the same amortized policy ensureCapacity uses, copying prefix, replacement, and tail once.
+            final byte[] newData = new byte[calNewCapacity(newSize, elementData.length)];
 
-        if (toIndex - fromIndex != replacement.length && toIndex != size) {
-            N.copy(elementData, toIndex, elementData, fromIndex + replacement.length, size - toIndex);
-        }
+            if (fromIndex > 0) {
+                N.copy(elementData, 0, newData, 0, fromIndex);
+            }
 
-        N.copy(replacement, 0, elementData, fromIndex, replacement.length);
+            N.copy(replacement, 0, newData, fromIndex, repLen);
 
-        if (newSize < size) {
-            N.fill(elementData, newSize, size, (byte) 0);
+            if (toIndex < size) {
+                N.copy(elementData, toIndex, newData, fromIndex + repLen, size - toIndex);
+            }
+
+            elementData = newData;
+        } else {
+            if (toIndex - fromIndex != repLen && toIndex != size) {
+                N.copy(elementData, toIndex, elementData, fromIndex + repLen, size - toIndex);
+            }
+
+            N.copy(replacement, 0, elementData, fromIndex, repLen);
+
+            if (newSize < size) {
+                N.fill(elementData, newSize, size, (byte) 0);
+            }
         }
 
         this.size = newSize;
@@ -1539,6 +1625,10 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
             return 0;
         }
 
+        if (oldVal == newVal) {
+            return frequency(oldVal);
+        }
+
         int result = 0;
 
         for (int i = 0, len = size(); i < len; i++) {
@@ -1557,7 +1647,7 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
      * The operator is applied to each element in order from index 0 to size-1.
      *
      * <p>This method provides a functional way to transform all elements in place, useful for
-     * operations like scaling, negation, or mathematical transformations.
+     * operations like scaling, negation, or mathematical transformations.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1583,7 +1673,7 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
      * and those for which the predicate returns {@code true} are replaced with {@code newValue}.
      *
      * <p>This method provides a convenient way to conditionally replace values without
-     * manually iterating through the list.
+     * manually iterating through the list.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1662,7 +1752,7 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
      * More formally, returns {@code true} if and only if this list contains
      * at least one element {@code e} such that {@code e == valueToFind}.
      *
-     * <p>This method performs a linear search through the list.
+     * <p>This method performs a linear search through the list.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1730,7 +1820,7 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
      */
     @Override
     public boolean containsAll(final ByteList c) {
-        if (N.isEmpty(c)) {
+        if (N.isEmpty(c) || c == this) {
             return true;
         } else if (isEmpty()) {
             return false;
@@ -1793,17 +1883,27 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
             return true;
         }
 
-        if (needToSet(size(), c.size())) {
-            final boolean[] set = presenceTable(this);
+        if (c == this) {
+            return false;
+        }
 
-            for (int i = 0, len = c.size(); i < len; i++) {
-                if (set[c.elementData[i] - Byte.MIN_VALUE]) {
+        final ByteList small = size() <= c.size() ? this : c;
+        final ByteList large = size() <= c.size() ? c : this;
+
+        if (needToSet(small.size, large.size)) {
+            final boolean[] set = presenceTable(small);
+            final byte[] largeData = large.elementData;
+
+            for (int i = 0, len = large.size; i < len; i++) {
+                if (set[largeData[i] - Byte.MIN_VALUE]) {
                     return false;
                 }
             }
         } else {
-            for (int i = 0, len = c.size(); i < len; i++) {
-                if (contains(c.elementData[i])) {
+            final byte[] largeData = large.elementData;
+
+            for (int i = 0, len = large.size; i < len; i++) {
+                if (small.contains(largeData[i])) {
                     return false;
                 }
             }
@@ -1859,7 +1959,15 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
             return new ByteList();
         }
 
+        // review 2026-11-26 nit I5e: as in IntList, a list intersected with itself keeps every element in order, so
+        // copy it without building the occurrence table.
+        if (b == this) {
+            return copy();
+        }
+
         final int[] bOccurrences = occurrenceTable(b);
+        // review 2026-11-26 nit I5e: once all of b's occurrences are matched nothing more can be kept; stop scanning.
+        int remainingOccurrences = b.size();
 
         final ByteList c = new ByteList(N.min(9, size(), b.size()));
 
@@ -1869,6 +1977,10 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
             if (bOccurrences[key] > 0) {
                 bOccurrences[key]--;
                 c.add(elementData[i]);
+
+                if (--remainingOccurrences == 0) {
+                    break;
+                }
             }
         }
 
@@ -1936,7 +2048,13 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
             return of(N.copyOfRange(elementData, 0, size()));
         }
 
+        // review 2026-11-26 nit I5e: as in IntList, a list minus itself is empty; skip the occurrence table and the scan.
+        if (b == this) {
+            return new ByteList();
+        }
+
         final int[] bOccurrences = occurrenceTable(b);
+        int remainingOccurrences = b.size();
 
         final ByteList c = new ByteList(N.min(size(), N.max(9, size() - b.size())));
 
@@ -1945,12 +2063,35 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
 
             if (bOccurrences[key] > 0) {
                 bOccurrences[key]--;
+
+                // review 2026-11-26 nit I5e: once all of b's occurrences are cancelled the rest of this list is kept
+                // unchanged, so copy it in one block, as IntList does.
+                if (--remainingOccurrences == 0) {
+                    appendTail(c, i + 1);
+                    break;
+                }
             } else {
                 c.add(elementData[i]);
             }
         }
 
         return c;
+    }
+
+    /**
+     * Appends {@code elementData[from, size)} to {@code c} in one block.
+     *
+     * @param c the list to append to
+     * @param from the index of the first element to append
+     */
+    private void appendTail(final ByteList c, final int from) {
+        final int tailLen = size - from;
+
+        if (tailLen > 0) {
+            c.ensureCapacity(c.size + tailLen);
+            N.copy(elementData, from, c.elementData, c.size, tailLen);
+            c.size += tailLen;
+        }
     }
 
     /**
@@ -2014,6 +2155,7 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
      * @return a new ByteList containing elements that are in either list but not in both.
      *         Returns a copy of this list if the specified list is {@code null} or empty,
      *         or a copy of the specified list if this list is empty.
+     * @throws OutOfMemoryError if the resulting list length exceeds the maximum supported array size
      * @see #difference(ByteList)
      * @see #intersection(ByteList)
      */
@@ -2023,6 +2165,9 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
             return this.copy();
         } else if (isEmpty()) {
             return b.copy();
+        } else if (b == this) {
+            // review 2026-11-26 nit I5e: as in IntList, every occurrence cancels against itself; the result is empty.
+            return new ByteList();
         }
 
         final int[] bOccurrences = occurrenceTable(b);
@@ -2034,7 +2179,13 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
 
             if (bOccurrences[key] > 0) {
                 bOccurrences[key]--;
-                remainingOccurrences--;
+
+                // review 2026-11-26 nit I5e: once all of b's occurrences are cancelled the rest of this list is kept
+                // unchanged and b contributes nothing, so copy the tail in one block and skip the scan of b (IntList).
+                if (--remainingOccurrences == 0) {
+                    appendTail(c, i + 1);
+                    return c;
+                }
             } else {
                 c.add(elementData[i]);
             }
@@ -2077,8 +2228,8 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
      * that value's <i>earliest</i> positions in the second operand and emitted in index order. The portion emitted
      * from the second operand is therefore a subsequence of it by value, but the complete result is not necessarily equal to
      * {@code difference(b)}
-     * followed by {@code b.difference(this)} when the second operand holds duplicates of a partially
-     * cancelled value. For example {@code ByteList.of((byte) 2).symmetricDifference(ByteList.of((byte) 2, (byte) 1, (byte) 2))}
+     * followed by {@code ByteList.of(b).difference(this)} when the second operand holds duplicates of a partially
+     * cancelled value. For example {@code ByteList.of((byte) 2).symmetricDifference(new byte[] {(byte) 2, (byte) 1, (byte) 2})}
      * returns {@code [2, 1]}, whereas concatenating the two differences would give {@code [1, 2]};
      * both contain the same elements.</p>
      *
@@ -2086,15 +2237,16 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
      * @return a new ByteList containing elements that are in either this list or the array but not in both.
      *         Returns a copy of this list if the array is {@code null} or empty,
      *         or a new list containing the array elements if this list is empty.
+     * @throws OutOfMemoryError if the resulting list length exceeds the maximum supported array size
      * @see #difference(byte[])
      * @see #intersection(byte[])
      */
     @Override
     public ByteList symmetricDifference(final byte[] b) {
         if (N.isEmpty(b)) {
-            return of(N.copyOfRange(elementData, 0, size()));
+            return copy();
         } else if (isEmpty()) {
-            return of(N.copyOfRange(b, 0, b.length));
+            return copyOf(b);
         }
 
         return symmetricDifference(of(b));
@@ -2340,7 +2492,7 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
      * @return an OptionalByte containing the median value if the list is non-empty, or an empty OptionalByte if the list is empty
      */
     public OptionalByte lowerMedian() {
-        return size() == 0 ? OptionalByte.empty() : OptionalByte.of(N.lowerMedian(elementData, 0, size));
+        return lowerMedian(0, size);
     }
 
     /**
@@ -2364,7 +2516,33 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
     public OptionalByte lowerMedian(final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         checkFromToIndex(fromIndex, toIndex);
 
-        return fromIndex == toIndex ? OptionalByte.empty() : OptionalByte.of(N.lowerMedian(elementData, fromIndex, toIndex));
+        final int len = toIndex - fromIndex;
+
+        if (len == 0) {
+            return OptionalByte.empty();
+        } else if (len < 64) {
+            return OptionalByte.of(N.lowerMedian(elementData, fromIndex, toIndex));
+        }
+
+        // Fixed 256-bucket counting avoids copying and sorting the entire range (O(1) extra space).
+        final int[] counts = new int[BOUND];
+
+        for (int i = fromIndex; i < toIndex; i++) {
+            counts[elementData[i] - Byte.MIN_VALUE]++;
+        }
+
+        final int target = (len - 1) >>> 1;
+        int seen = 0;
+
+        for (int k = 0; k < BOUND; k++) {
+            seen += counts[k];
+
+            if (seen > target) {
+                return OptionalByte.of((byte) (k + Byte.MIN_VALUE));
+            }
+        }
+
+        throw new AssertionError();
     }
 
     /**
@@ -2480,7 +2658,7 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
      *
      * <p>For example, if the range contains [1, 2, 2, 3, 1, 4], the returned list will contain [1, 2, 3, 4].</p>
      *
-     * <p>This method uses an efficient hash-based algorithm to identify distinct elements
+     * <p>This method uses a 256-entry direct lookup table to identify distinct elements
      * without modifying the original list.</p>
      *
      * @param fromIndex the starting index (inclusive) of the range to process
@@ -2832,7 +3010,11 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
         rangeCheck(i);
         rangeCheck(j);
 
-        set(i, set(j, elementData[i]));
+        if (i != j) {
+            final byte tmp = elementData[i];
+            elementData[i] = elementData[j];
+            elementData[j] = tmp;
+        }
     }
 
     /**
@@ -2891,9 +3073,9 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
      *   <li>Step magnitude &gt; 1: skips elements</li>
      * </ul>
      *
-     * <p>Special handling for reverse iteration: if {@code fromIndex > toIndex}, the indices are
-     * automatically adjusted, and if {@code toIndex == -1}, it's treated as reverse iteration to
-     * the start of the list.</p>
+     * <p>For reverse iteration (when {@code step < 0} and {@code fromIndex > toIndex}), passing
+     * {@code toIndex == -1} includes element {@code 0}, and {@code fromIndex == size()} starts at
+     * the last logical element ({@code size() - 1}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2955,12 +3137,20 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
     @Override
     public List<ByteList> split(final int fromIndex, final int toIndex, final int chunkSize) throws IndexOutOfBoundsException, IllegalArgumentException {
         checkFromToIndex(fromIndex, toIndex);
+        N.checkArgPositive(chunkSize, cs.chunkSize);
 
-        final List<byte[]> arrays = N.split(elementData, fromIndex, toIndex, chunkSize);
-        final List<ByteList> result = new ArrayList<>(arrays.size());
+        final int len = toIndex - fromIndex;
 
-        for (final byte[] array : arrays) {
-            result.add(of(array));
+        if (len == 0) {
+            return new ArrayList<>();
+        }
+
+        final List<ByteList> result = new ArrayList<>((len - 1) / chunkSize + 1);
+
+        for (int i = fromIndex; i < toIndex;) {
+            final int end = (toIndex - i) <= chunkSize ? toIndex : i + chunkSize;
+            result.add(of(N.copyOfRange(elementData, i, end)));
+            i = end;
         }
 
         return result;
@@ -2984,7 +3174,7 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
     @Override
     public ByteList trimToSize() {
         if (elementData.length > size) {
-            elementData = N.copyOfRange(elementData, 0, size);
+            elementData = size == 0 ? N.EMPTY_BYTE_ARRAY : N.copyOfRange(elementData, 0, size);
         }
 
         return this;
@@ -3111,6 +3301,10 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
      * @return a new IntList containing all elements from this list converted to int values
      */
     public IntList toIntList() {
+        if (size == 0) {
+            return new IntList();
+        }
+
         final int[] a = new int[size];
 
         for (int i = 0; i < size; i++) {
@@ -3151,6 +3345,57 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
     }
 
     /**
+     * Returns a Set containing all distinct elements from the specified range converted to their boxed {@code Byte} type.
+     *
+     * @param fromIndex the starting index (inclusive) of elements to include
+     * @param toIndex the ending index (exclusive) of elements to include
+     * @return a new Set containing the distinct elements from the specified range
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
+     */
+    @Override
+    public Set<Byte> toSet(final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
+        checkFromToIndex(fromIndex, toIndex);
+
+        final int len = toIndex - fromIndex;
+
+        if (len <= 32) {
+            final Set<Byte> set = N.newHashSet(len);
+
+            for (int i = fromIndex; i < toIndex; i++) {
+                set.add(elementData[i]);
+            }
+
+            return set;
+        }
+
+        final boolean[] seen = new boolean[BOUND];
+        final byte[] values = new byte[BOUND];
+        int distinct = 0;
+
+        for (int i = fromIndex; i < toIndex; i++) {
+            final byte v = elementData[i];
+            final int idx = v - Byte.MIN_VALUE;
+
+            if (!seen[idx]) {
+                seen[idx] = true;
+                values[distinct++] = v;
+
+                if (distinct == BOUND) {
+                    break;
+                }
+            }
+        }
+
+        final Set<Byte> set = N.newHashSet(distinct);
+
+        for (int i = 0; i < distinct; i++) {
+            set.add(values[i]);
+        }
+
+        return set;
+    }
+
+    /**
      * Returns a Multiset containing all elements from specified range converted to their boxed type.
      * The type of Multiset returned is determined by the provided supplier function.
      * A Multiset is a collection that allows duplicate elements and provides occurrence counting.
@@ -3169,10 +3414,32 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
         checkFromToIndex(fromIndex, toIndex);
         N.checkArgNotNull(supplier, cs.supplier);
 
-        final Multiset<Byte> multiset = N.requireNonNull(supplier.apply(toIndex - fromIndex), "supplier returned null");
+        final int len = toIndex - fromIndex;
+        final Multiset<Byte> multiset = N.requireNonNull(supplier.apply(len), "supplier returned null");
 
-        for (int i = fromIndex; i < toIndex; i++) {
-            multiset.add(elementData[i]);
+        if (len <= 64) {
+            for (int i = fromIndex; i < toIndex; i++) {
+                multiset.add(elementData[i]);
+            }
+        } else {
+            // Batch counts across the 256-value byte domain while preserving first-seen insertion order.
+            final int[] counts = new int[BOUND];
+            final byte[] order = new byte[BOUND];
+            int distinct = 0;
+
+            for (int i = fromIndex; i < toIndex; i++) {
+                final byte v = elementData[i];
+                final int idx = v - Byte.MIN_VALUE;
+
+                if (counts[idx]++ == 0) {
+                    order[distinct++] = v;
+                }
+            }
+
+            for (int i = 0; i < distinct; i++) {
+                final byte v = order[i];
+                multiset.add(v, counts[v - Byte.MIN_VALUE]);
+            }
         }
 
         return multiset;
@@ -3424,7 +3691,9 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
     public byte removeLast() throws NoSuchElementException {
         throwNoSuchElementExceptionIfEmpty();
 
-        return removeAt(size - 1);
+        final byte oldValue = elementData[--size];
+        elementData[size] = 0;
+        return oldValue;
     }
 
     /**
@@ -3503,9 +3772,26 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
     private static boolean[] presenceTable(final ByteList list) {
         final boolean[] table = new boolean[BOUND];
         final byte[] a = list.elementData;
+        final int len = list.size;
 
-        for (int i = 0, len = list.size; i < len; i++) {
-            table[a[i] - Byte.MIN_VALUE] = true;
+        if (len <= BOUND) {
+            for (int i = 0; i < len; i++) {
+                table[a[i] - Byte.MIN_VALUE] = true;
+            }
+        } else {
+            int distinct = 0;
+
+            for (int i = 0; i < len; i++) {
+                final int idx = a[i] - Byte.MIN_VALUE;
+
+                if (!table[idx]) {
+                    table[idx] = true;
+
+                    if (++distinct == BOUND) {
+                        break;
+                    }
+                }
+            }
         }
 
         return table;
@@ -3591,18 +3877,8 @@ public final class ByteList extends PrimitiveList<Byte, byte[], ByteList> {
                     "Invalid serialized ByteList: size=" + sz + ", elementData=" + (a == null ? "null" : a.getClass().getSimpleName()));
         }
 
-        elementData = array;
+        elementData = array.length == 0 ? N.EMPTY_BYTE_ARRAY : array;
         size = sz;
-    }
-
-    /**
-     * {@inheritDoc}
-     *
-     * <p>Caps the expected set size at the 256 distinct values representable by this primitive type.</p>
-     */
-    @Override
-    protected <T> IntFunction<Set<T>> createSetSupplier() {
-        return size -> N.newHashSet(Math.min(size, 256));
     }
 
     /**

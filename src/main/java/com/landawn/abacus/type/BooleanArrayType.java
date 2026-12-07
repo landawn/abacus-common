@@ -108,19 +108,40 @@ public final class BooleanArrayType extends ObjectArrayType<Boolean> {
 
         final String[] elements = split(str);
         final int len = elements.length;
+
+        if (len == 0) {
+            return N.EMPTY_BOOLEAN_OBJ_ARRAY;
+        }
+
         final Boolean[] array = new Boolean[len];
 
-        if (len > 0) {
-            for (int i = 0; i < len; i++) {
-                // split preserves an element's surrounding quotes: a JSON string token is read by its unescaped content, as
-                // boolean[] (PrimitiveBooleanArrayType) and the JSON parser read it. The shared jsonElementContent does the
-                // decoding (code review 2026-10-05): the unquoted literal null becomes null and an empty quoted element its
-                // empty content, both of which the element type reads as its default, a null element.
-                array[i] = elementType.valueOf(jsonElementContent(elements[i], true));
-            }
+        for (int i = 0; i < len; i++) {
+            // split preserves an element's surrounding quotes: a JSON string token is read by its unescaped content, as
+            // boolean[] (PrimitiveBooleanArrayType) and the JSON parser read it. The shared jsonElementContent does the
+            // decoding (code review 2026-10-05): the unquoted literal null becomes null and an empty quoted element its
+            // empty content, both of which the element type reads as its default, a null element.
+            array[i] = elementType.valueOf(jsonElementContent(elements[i], true));
         }
 
         return array;
+    }
+
+    /**
+     * Converts an object to a {@code Boolean[]}, cloning an existing {@code Boolean[]} directly.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return a cloned {@code Boolean[]} if {@code obj} is already a {@code Boolean[]}, the parsed array otherwise, or {@code null} if {@code obj} is {@code null}
+     */
+    @MayReturnNull
+    @Override
+    public Boolean[] valueOf(final Object obj) {
+        if (obj == null) {
+            return null; // NOSONAR
+        } else if (obj instanceof Boolean[] array) {
+            return array.clone();
+        }
+
+        return super.valueOf(obj);
     }
 
     /**

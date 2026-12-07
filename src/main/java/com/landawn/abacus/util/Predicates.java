@@ -48,12 +48,16 @@ public final class Predicates {
 
     /**
      * Returns a stateful Predicate that tests elements based on their index position.
-     * The predicate maintains an internal counter that increments with each test.
-     * This method is marked as Beta, SequentialOnly, and Stateful, indicating it should not be saved, cached for reuse, or used in parallel streams.
+     * The predicate maintains an internal counter that increments with each test, starting from 0.
+     * This method is marked as {@code @Beta}, {@code @SequentialOnly}, and {@code @Stateful}, indicating it should not be saved, cached for reuse, or used in parallel streams.
+     * Each invocation creates a new instance with its own independent counter starting at 0.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Predicates.indexed((i, s) -> i < 5).test("hello");     // returns true (index 0 < 5)
+     * Predicate<String> firstTwo = Predicates.indexed((i, s) -> i < 2);
+     * firstTwo.test("a");  // returns true (index 0 < 2)
+     * firstTwo.test("b");  // returns true (index 1 < 2)
+     * firstTwo.test("c");  // returns false (index 2 is not < 2)
      * }</pre>
      *
      * <p>The returned callback uses indices from zero through {@link Integer#MAX_VALUE}. Later calls
@@ -68,7 +72,7 @@ public final class Predicates {
     @Beta
     @SequentialOnly
     @Stateful
-    public static <T> Predicate<T> indexed(final IntObjPredicate<T> predicate) throws IllegalArgumentException {
+    public static <T> Predicate<T> indexed(final IntObjPredicate<? super T> predicate) throws IllegalArgumentException {
         N.checkArgNotNull(predicate, cs.predicate);
 
         return new Predicate<>() {
@@ -93,7 +97,7 @@ public final class Predicates {
     /**
      * Returns a stateful Predicate that maintains a set of seen elements and returns {@code true} only for distinct elements.
      * The predicate uses a HashSet internally to track previously seen elements.
-     * This method is marked as Beta, SequentialOnly, and Stateful, indicating it should not be saved, cached for reuse, or used in parallel streams.
+     * This method is marked as {@code @Beta}, {@code @SequentialOnly}, and {@code @Stateful}, indicating it should not be saved, cached for reuse, or used in parallel streams.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -123,7 +127,7 @@ public final class Predicates {
     /**
      * Returns a stateful Predicate that maintains distinct elements based on a key extracted by the mapper function.
      * The predicate returns {@code true} only for elements whose mapped keys haven't been seen before.
-     * This method is marked as Beta, SequentialOnly, and Stateful, indicating it should not be saved, cached for reuse, or used in parallel streams.
+     * This method is marked as {@code @Beta}, {@code @SequentialOnly}, and {@code @Stateful}, indicating it should not be saved, cached for reuse, or used in parallel streams.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -156,7 +160,7 @@ public final class Predicates {
     /**
      * Returns a stateful Predicate that maintains a concurrent set of seen elements and returns {@code true} only for distinct elements.
      * This predicate is thread-safe and can be used in parallel streams.
-     * This method is marked as Beta and Stateful, indicating it should not be saved or cached for reuse.
+     * This method is marked as {@code @Beta} and {@code @Stateful}, indicating it should not be saved or cached for reuse.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -185,11 +189,13 @@ public final class Predicates {
     /**
      * Returns a stateful Predicate that maintains distinct elements based on a key extracted by the mapper function.
      * This predicate is thread-safe and can be used in parallel streams.
-     * This method is marked as Beta and Stateful, indicating it should not be saved or cached for reuse.
+     * This method is marked as {@code @Beta} and {@code @Stateful}, indicating it should not be saved or cached for reuse.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Predicates.concurrentDistinctBy(Person::getName).test(person);   // returns true (thread-safe)
+     * Predicate<Person> p = Predicates.concurrentDistinctBy(Person::getName);
+     * p.test(new Person("Alice"));  // returns true (thread-safe)
+     * p.test(new Person("Alice"));  // returns false
      * }</pre>
      *
      * @param <T> the type of the input to the predicate
@@ -216,7 +222,7 @@ public final class Predicates {
     /**
      * Returns a stateful Predicate that removes continuous repeat elements.
      * The predicate returns {@code false} for elements that are equal to the immediately preceding element.
-     * This method is marked as Beta, SequentialOnly, and Stateful, indicating it should not be saved, cached for reuse, or used in parallel streams.
+     * This method is marked as {@code @Beta}, {@code @SequentialOnly}, and {@code @Stateful}, indicating it should not be saved, cached for reuse, or used in parallel streams.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -234,7 +240,7 @@ public final class Predicates {
     @Stateful
     public static <T> Predicate<T> skipRepeats() {
         return new Predicate<>() {
-            private T pre = (T) Fn.NONE;
+            private Object pre = Fn.NONE;
 
             @Override
             public boolean test(final T value) {

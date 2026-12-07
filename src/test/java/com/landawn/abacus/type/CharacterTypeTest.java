@@ -301,4 +301,46 @@ public class CharacterTypeTest extends TestBase {
         assertNull(type.valueOf((char[]) null, 0, 0));
     }
 
+    @Test
+    public void testValueOfObject_CustomWideNumberAndMutableNumbers() {
+        final java.util.concurrent.atomic.LongAdder adder = new java.util.concurrent.atomic.LongAdder();
+        adder.add(65L);
+        assertEquals(Character.valueOf('A'), type.valueOf((Object) adder));
+        assertEquals(Character.valueOf('B'), type.valueOf((Object) com.landawn.abacus.util.MutableInt.of(66)));
+
+        // Custom wide Number whose longValue() wraps to 65 must not silently become 'A'
+        final Number wideWrapping = new Number() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public int intValue() {
+                return 65;
+            }
+
+            @Override
+            public long longValue() {
+                return 65L;
+            }
+
+            @Override
+            public float floatValue() {
+                return (float) 0x1p64;
+            }
+
+            @Override
+            public double doubleValue() {
+                return 0x1p64;
+            }
+        };
+        Assertions.assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) wideWrapping));
+
+        // MutableDouble at 2^63 must not saturate to Long.MAX_VALUE -> IAE without checking exactness, or must throw IAE
+        Assertions.assertThrows(IllegalArgumentException.class, () -> type.valueOf((Object) com.landawn.abacus.util.MutableDouble.of(0x1p63)));
+
+        // Huge BigInteger must throw a bounded NumberFormatException (not OOM building a 300k-digit string)
+        final java.math.BigInteger huge = java.math.BigInteger.ONE.shiftLeft(1_000_000);
+        final NumberFormatException nfe = Assertions.assertThrows(NumberFormatException.class, () -> type.valueOf((Object) huge));
+        Assertions.assertTrue(nfe.getMessage().length() < 256, "Exception message should be bounded: " + nfe.getMessage().length());
+    }
+
 }

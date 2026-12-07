@@ -15,6 +15,7 @@
 package com.landawn.abacus.parser;
 
 import java.util.AbstractList;
+
 import com.landawn.abacus.type.AbstractPrimitiveListType;
 import com.landawn.abacus.type.PrimitiveBooleanArrayType;
 import com.landawn.abacus.type.PrimitiveBooleanListType;
@@ -57,22 +58,30 @@ abstract class PrimitiveJsonBuffer extends AbstractList<Object> {
     abstract Object primitiveList();
 
     static PrimitiveJsonBuffer createList(final Type<?> type) {
+        if (type == null) {
+            return null;
+        }
         final Class<?> cls = type.getClass();
         if (cls != PrimitiveBooleanListType.class && cls != PrimitiveCharListType.class && cls != PrimitiveByteListType.class
                 && cls != PrimitiveShortListType.class && cls != PrimitiveIntListType.class && cls != PrimitiveLongListType.class
                 && cls != PrimitiveFloatListType.class && cls != PrimitiveDoubleListType.class) {
             return null;
         }
-        return create(((AbstractPrimitiveListType<?>) type).arrayType(), type.elementType());
+        return create(((AbstractPrimitiveListType<?>) type).arrayType(), type.elementType(), 0);
     }
 
     static PrimitiveJsonBuffer create(final Type<?> arrayType, final Type<?> elementType) {
+        return create(arrayType, elementType, 0);
+    }
+
+    @SuppressWarnings("deprecation")
+    static PrimitiveJsonBuffer create(final Type<?> arrayType, final Type<?> elementType, final int initialCapacity) {
         if (arrayType == null || elementType == null || arrayType.elementType() != elementType) {
             return null;
         }
         if (arrayType.getClass() == PrimitiveBooleanArrayType.class && elementType.getClass() == PrimitiveBooleanType.class) {
             return new PrimitiveJsonBuffer() {
-                private final BooleanList values = new BooleanList();
+                private final BooleanList values = initialCapacity > 0 ? new BooleanList(initialCapacity) : new BooleanList();
 
                 @Override
                 public int size() {
@@ -92,7 +101,7 @@ abstract class PrimitiveJsonBuffer extends AbstractList<Object> {
 
                 @Override
                 Object array() {
-                    return values.toArray();
+                    return values.trimToSize().internalArray();
                 }
 
                 @Override
@@ -103,7 +112,7 @@ abstract class PrimitiveJsonBuffer extends AbstractList<Object> {
         }
         if (arrayType.getClass() == PrimitiveCharArrayType.class && elementType.getClass() == PrimitiveCharType.class) {
             return new PrimitiveJsonBuffer() {
-                private final CharList values = new CharList();
+                private final CharList values = initialCapacity > 0 ? new CharList(initialCapacity) : new CharList();
 
                 @Override
                 public int size() {
@@ -123,7 +132,7 @@ abstract class PrimitiveJsonBuffer extends AbstractList<Object> {
 
                 @Override
                 Object array() {
-                    return values.toArray();
+                    return values.trimToSize().internalArray();
                 }
 
                 @Override
@@ -134,7 +143,7 @@ abstract class PrimitiveJsonBuffer extends AbstractList<Object> {
         }
         if (arrayType.getClass() == PrimitiveByteArrayType.class && elementType.getClass() == PrimitiveByteType.class) {
             return new PrimitiveJsonBuffer() {
-                private final ByteList values = new ByteList();
+                private final ByteList values = initialCapacity > 0 ? new ByteList(initialCapacity) : new ByteList();
 
                 @Override
                 public int size() {
@@ -154,7 +163,7 @@ abstract class PrimitiveJsonBuffer extends AbstractList<Object> {
 
                 @Override
                 Object array() {
-                    return values.toArray();
+                    return values.trimToSize().internalArray();
                 }
 
                 @Override
@@ -165,7 +174,7 @@ abstract class PrimitiveJsonBuffer extends AbstractList<Object> {
         }
         if (arrayType.getClass() == PrimitiveShortArrayType.class && elementType.getClass() == PrimitiveShortType.class) {
             return new PrimitiveJsonBuffer() {
-                private final ShortList values = new ShortList();
+                private final ShortList values = initialCapacity > 0 ? new ShortList(initialCapacity) : new ShortList();
 
                 @Override
                 public int size() {
@@ -185,7 +194,7 @@ abstract class PrimitiveJsonBuffer extends AbstractList<Object> {
 
                 @Override
                 Object array() {
-                    return values.toArray();
+                    return values.trimToSize().internalArray();
                 }
 
                 @Override
@@ -196,7 +205,7 @@ abstract class PrimitiveJsonBuffer extends AbstractList<Object> {
         }
         if (arrayType.getClass() == PrimitiveIntArrayType.class && elementType.getClass() == PrimitiveIntType.class) {
             return new PrimitiveJsonBuffer() {
-                private final IntList values = new IntList();
+                private final IntList values = initialCapacity > 0 ? new IntList(initialCapacity) : new IntList();
 
                 @Override
                 public int size() {
@@ -216,7 +225,7 @@ abstract class PrimitiveJsonBuffer extends AbstractList<Object> {
 
                 @Override
                 Object array() {
-                    return values.toArray();
+                    return values.trimToSize().internalArray();
                 }
 
                 @Override
@@ -227,7 +236,7 @@ abstract class PrimitiveJsonBuffer extends AbstractList<Object> {
         }
         if (arrayType.getClass() == PrimitiveLongArrayType.class && elementType.getClass() == PrimitiveLongType.class) {
             return new PrimitiveJsonBuffer() {
-                private final LongList values = new LongList();
+                private final LongList values = initialCapacity > 0 ? new LongList(initialCapacity) : new LongList();
 
                 @Override
                 public int size() {
@@ -247,7 +256,7 @@ abstract class PrimitiveJsonBuffer extends AbstractList<Object> {
 
                 @Override
                 Object array() {
-                    return values.toArray();
+                    return values.trimToSize().internalArray();
                 }
 
                 @Override
@@ -258,7 +267,7 @@ abstract class PrimitiveJsonBuffer extends AbstractList<Object> {
         }
         if (arrayType.getClass() == PrimitiveFloatArrayType.class && elementType.getClass() == PrimitiveFloatType.class) {
             return new PrimitiveJsonBuffer() {
-                private final FloatList values = new FloatList();
+                private final FloatList values = initialCapacity > 0 ? new FloatList(initialCapacity) : new FloatList();
 
                 @Override
                 public int size() {
@@ -278,7 +287,7 @@ abstract class PrimitiveJsonBuffer extends AbstractList<Object> {
 
                 @Override
                 Object array() {
-                    return values.toArray();
+                    return values.trimToSize().internalArray();
                 }
 
                 @Override
@@ -289,7 +298,7 @@ abstract class PrimitiveJsonBuffer extends AbstractList<Object> {
         }
         if (arrayType.getClass() == PrimitiveDoubleArrayType.class && elementType.getClass() == PrimitiveDoubleType.class) {
             return new PrimitiveJsonBuffer() {
-                private final DoubleList values = new DoubleList();
+                private final DoubleList values = initialCapacity > 0 ? new DoubleList(initialCapacity) : new DoubleList();
 
                 @Override
                 public int size() {
@@ -309,7 +318,7 @@ abstract class PrimitiveJsonBuffer extends AbstractList<Object> {
 
                 @Override
                 Object array() {
-                    return values.toArray();
+                    return values.trimToSize().internalArray();
                 }
 
                 @Override

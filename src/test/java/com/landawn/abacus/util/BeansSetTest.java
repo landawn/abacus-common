@@ -178,4 +178,16 @@ public class BeansSetTest extends BeansTestSupport {
         // The first attempt never reaches the setter (the reflective call rejects the Integer), the retry does.
         assertEquals(1, BeansSetTest.ThrowingSetterBean.calls);
     }
+
+    @Test
+    public void testSetPropValue_NullOrWrongReceiverPropagatesWithoutTypeConversion() throws Exception {
+        final Method setAge = SimpleBean.class.getMethod("setAge", int.class);
+
+        assertThrows(NullPointerException.class, () -> Beans.setPropValue(null, setAge, "notAnInt"));
+        assertThrows(NullPointerException.class, () -> Beans.setPropValue(null, setAge, 42));
+
+        final IllegalArgumentException wrongReceiverEx = assertThrows(IllegalArgumentException.class,
+                () -> Beans.setPropValue("wrongReceiver", setAge, "notAnInt"));
+        assertFalse(wrongReceiverEx instanceof NumberFormatException);
+    }
 }

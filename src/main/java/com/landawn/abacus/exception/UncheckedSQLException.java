@@ -14,6 +14,9 @@
 
 package com.landawn.abacus.exception;
 
+import java.io.IOException;
+import java.io.InvalidObjectException;
+import java.io.ObjectInputStream;
 import java.io.Serial;
 import java.sql.SQLException;
 
@@ -213,5 +216,21 @@ public class UncheckedSQLException extends UncheckedException {
     @Override
     public synchronized SQLException getCause() {
         return (SQLException) super.getCause();
+    }
+
+    /**
+     * Deserializes this exception and validates that its wrapped cause is a {@link SQLException}.
+     *
+     * @param in the stream from which to read this exception
+     * @throws IOException if an I/O error occurs or the deserialized cause is not a {@link SQLException}
+     * @throws ClassNotFoundException if the class of a serialized object cannot be found
+     */
+    @Serial
+    private void readObject(final ObjectInputStream in) throws IOException, ClassNotFoundException {
+        in.defaultReadObject();
+
+        if (!(super.getCause() instanceof SQLException)) {
+            throw new InvalidObjectException("Cause must be an SQLException");
+        }
     }
 }

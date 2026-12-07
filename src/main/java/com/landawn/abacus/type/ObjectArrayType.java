@@ -17,8 +17,13 @@ package com.landawn.abacus.type;
 import java.io.BufferedWriter;
 import java.io.IOException;
 import java.io.Writer;
+import java.lang.reflect.ParameterizedType;
+import java.lang.reflect.WildcardType;
+import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.ParsingException;
@@ -88,17 +93,20 @@ public class ObjectArrayType<T> extends AbstractArrayType<T[]> { //NOSONAR
     /** JSON deserialization configuration preconfigured with {@code elementType} as the element type. */
     protected final JsonDeserConfig jdc;
 
+    private final java.lang.reflect.Type reflectType;
+
     /**
      * Constructs an ObjectArrayType for the specified array class.
      * This constructor initializes the type handler by extracting the element type from the array class.
      *
      * @param arrayClass the array class to create a type handler for (e.g., String[].class)
-     * @throws IllegalArgumentException if {@code arrayClass} is {@code null} or is not an array class, so it has no component type.
+     * @throws IllegalArgumentException if {@code arrayClass} is {@code null}, is not an array class, or has a primitive component type.
      */
     ObjectArrayType(final Class<T[]> arrayClass) throws IllegalArgumentException {
-        super(ClassUtil.getCanonicalClassName(arrayClass));
+        super(ClassUtil.getCanonicalClassName(validateObjectArrayClass(arrayClass)));
 
         typeClass = arrayClass;
+        reflectType = arrayClass;
         elementType = TypeFactory.getType(arrayClass.getComponentType());
         this.parameterTypes = List.of(elementType);
 
@@ -110,16 +118,230 @@ public class ObjectArrayType<T> extends AbstractArrayType<T[]> { //NOSONAR
      * This constructor initializes the type handler by creating an array type from the element type.
      *
      * @param elementType the Type handler for the array's element type
-     * @throws IllegalArgumentException if {@code elementType} is {@code null} or represents {@code void}, which cannot be an array component.
+     * @throws IllegalArgumentException if {@code elementType} is {@code null} or represents a primitive type (including {@code void}).
      */
     ObjectArrayType(final Type<T> elementType) throws IllegalArgumentException {
-        super(N.checkArgNotNull(elementType, cs.elementType).name() + "[]");
+        super(validateObjectElementType(elementType).name() + "[]");
 
         typeClass = (Class<T[]>) N.newArray(elementType.javaType(), 0).getClass();
+        // Most non-bean parameterized handlers (CollectionType, MapType, OptionalType, Pair/Triple/Tuple, etc.)
+        // inherit AbstractType.reflectType(), which returns only the raw Class. Reconstruct the component's
+        // ParameterizedType/GenericArrayType so GenericArrayType metadata is preserved for those arrays too.
+        final java.lang.reflect.Type compReflectType = resolveReflectType(elementType, false);
+        reflectType = compReflectType.equals(elementType.javaType()) ? typeClass : new TypeFactory.NamedGenericArrayType(compReflectType);
         this.elementType = elementType;
         this.parameterTypes = List.of(elementType);
 
         jdc = JsonDeserConfig.create().setElementType(elementType);
+    }
+
+    private static <T> Class<T[]> validateObjectArrayClass(final Class<T[]> arrayClass) {
+        if (arrayClass == null || !arrayClass.isArray() || arrayClass.getComponentType().isPrimitive()) {
+            throw new IllegalArgumentException("Expected an object array class, got: " + arrayClass);
+        }
+
+        return arrayClass;
+    }
+
+    private static <T> Type<T> validateObjectElementType(final Type<T> elementType) {
+        N.checkArgNotNull(elementType, cs.elementType);
+
+        if (elementType.javaType().isPrimitive()) {
+            throw new IllegalArgumentException("ObjectArrayType does not support primitive component type: " + elementType.name());
+        }
+
+        return elementType;
+    }
+
+    private static java.lang.reflect.Type resolveReflectType(final Type<?> type, final boolean allowWildcard) {
+        final String name = type.name();
+
+        if ("?".equals(name)) {
+            return allowWildcard ? new ComponentWildcardType(new java.lang.reflect.Type[] { Object.class }, new java.lang.reflect.Type[0]) : Object.class;
+        } else if (name.startsWith("? extends ")) {
+            final java.lang.reflect.Type bound = resolveReflectType(TypeFactory.getType(name.substring(10)), false);
+            if (bound instanceof Class<?> cls && cls.isPrimitive()) {
+                return allowWildcard ? new ComponentWildcardType(new java.lang.reflect.Type[] { Object.class }, new java.lang.reflect.Type[0]) : Object.class;
+            }
+            return allowWildcard ? new ComponentWildcardType(new java.lang.reflect.Type[] { bound }, new java.lang.reflect.Type[0]) : bound;
+        } else if (name.startsWith("? super ")) {
+            final java.lang.reflect.Type bound = resolveReflectType(TypeFactory.getType(name.substring(8)), false);
+            if (!allowWildcard || (bound instanceof Class<?> cls && cls.isPrimitive())) {
+                return allowWildcard ? new ComponentWildcardType(new java.lang.reflect.Type[] { Object.class }, new java.lang.reflect.Type[0]) : Object.class;
+            }
+            return new ComponentWildcardType(new java.lang.reflect.Type[] { Object.class }, new java.lang.reflect.Type[] { bound });
+        }
+
+        if ((type instanceof JSONType || type instanceof XMLType) && !type.parameterTypes().isEmpty()) {
+            return resolveReflectType(type.parameterTypes().get(0), allowWildcard);
+        }
+
+        final Class<?> rawClass = type.javaType();
+
+        if (type instanceof ClazzType) {
+            return rawClass;
+        }
+
+        final java.lang.reflect.Type existingReflectType = type.reflectType();
+
+        if (existingReflectType != null && !existingReflectType.equals(rawClass)) {
+            return existingReflectType;
+        }
+
+        if (type.isArray() || type.isPrimitiveList() || !type.isParameterizedType()) {
+            return rawClass;
+        }
+
+        final List<Type<?>> parameters = type.parameterTypes();
+
+        if (parameters.isEmpty()) {
+            return rawClass;
+        }
+
+        final java.lang.reflect.Type[] typeArguments;
+
+        if (type instanceof MultimapType && parameters.size() == 2 && rawClass.getTypeParameters().length == 3 && parameters.get(1).elementType() != null) {
+            // Multimap<K, E, V> declares 3 type variables while MultimapType's 2-argument shorthand stores [K, V].
+            typeArguments = new java.lang.reflect.Type[] { resolveReflectType(parameters.get(0), true),
+                    resolveReflectType(parameters.get(1).elementType(), true), resolveReflectType(parameters.get(1), true) };
+        } else if (type instanceof MapType<?, ?, ?> mapType && mapType.isSpringMultiValueMap() && parameters.size() == 2
+                && rawClass.getTypeParameters().length == 2 && parameters.get(1).elementType() != null) {
+            // Bug fix: MapType stores a Spring MultiValueMap<K, V>'s value type as List<V>, so using it directly as the
+            // second type argument described MultiValueMap<K, List<V>>[]. The declared type argument is V.
+            typeArguments = new java.lang.reflect.Type[] { resolveReflectType(parameters.get(0), true),
+                    resolveReflectType(parameters.get(1).elementType(), true) };
+        } else if (parameters.size() == rawClass.getTypeParameters().length) {
+            typeArguments = new java.lang.reflect.Type[parameters.size()];
+
+            for (int i = 0; i < parameters.size(); i++) {
+                typeArguments[i] = resolveReflectType(parameters.get(i), true);
+            }
+        } else {
+            return rawClass;
+        }
+
+        for (final java.lang.reflect.Type arg : typeArguments) {
+            if (arg instanceof Class<?> cls && cls.isPrimitive()) {
+                return rawClass;
+            }
+        }
+
+        return new ComponentParameterizedType(rawClass.getDeclaringClass(), rawClass, typeArguments);
+    }
+
+    private static final class ComponentParameterizedType implements ParameterizedType {
+        private final java.lang.reflect.Type ownerType;
+        private final java.lang.reflect.Type rawType;
+        private final java.lang.reflect.Type[] typeArguments;
+
+        ComponentParameterizedType(final java.lang.reflect.Type ownerType, final java.lang.reflect.Type rawType, final java.lang.reflect.Type[] typeArguments) {
+            this.ownerType = ownerType;
+            this.rawType = rawType;
+            this.typeArguments = typeArguments;
+        }
+
+        @Override
+        public java.lang.reflect.Type[] getActualTypeArguments() {
+            return typeArguments.clone();
+        }
+
+        @Override
+        public java.lang.reflect.Type getRawType() {
+            return rawType;
+        }
+
+        @Override
+        public java.lang.reflect.Type getOwnerType() {
+            return ownerType;
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            return obj instanceof ParameterizedType other && Objects.equals(ownerType, other.getOwnerType()) && Objects.equals(rawType, other.getRawType())
+                    && Arrays.equals(typeArguments, other.getActualTypeArguments());
+        }
+
+        @Override
+        public int hashCode() {
+            return Arrays.hashCode(typeArguments) ^ Objects.hashCode(ownerType) ^ Objects.hashCode(rawType);
+        }
+
+        @Override
+        public String getTypeName() {
+            final StringBuilder result;
+
+            if (ownerType != null && rawType instanceof Class<?> rawClass) {
+                result = new StringBuilder(ownerType.getTypeName()).append('$').append(rawClass.getSimpleName());
+            } else {
+                result = new StringBuilder(rawType.getTypeName());
+            }
+
+            if (typeArguments.length == 0) {
+                return result.toString();
+            }
+
+            result.append('<');
+
+            for (int i = 0; i < typeArguments.length; i++) {
+                if (i > 0) {
+                    result.append(", ");
+                }
+
+                result.append(typeArguments[i].getTypeName());
+            }
+
+            return result.append('>').toString();
+        }
+
+        @Override
+        public String toString() {
+            return getTypeName();
+        }
+    }
+
+    private static final class ComponentWildcardType implements WildcardType {
+        private final java.lang.reflect.Type[] upperBounds;
+        private final java.lang.reflect.Type[] lowerBounds;
+
+        ComponentWildcardType(final java.lang.reflect.Type[] upperBounds, final java.lang.reflect.Type[] lowerBounds) {
+            this.upperBounds = upperBounds;
+            this.lowerBounds = lowerBounds;
+        }
+
+        @Override
+        public java.lang.reflect.Type[] getUpperBounds() {
+            return upperBounds.clone();
+        }
+
+        @Override
+        public java.lang.reflect.Type[] getLowerBounds() {
+            return lowerBounds.clone();
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            return obj instanceof WildcardType other && Arrays.equals(upperBounds, other.getUpperBounds())
+                    && Arrays.equals(lowerBounds, other.getLowerBounds());
+        }
+
+        @Override
+        public int hashCode() {
+            return Arrays.hashCode(upperBounds) ^ Arrays.hashCode(lowerBounds);
+        }
+
+        @Override
+        public String getTypeName() {
+            if (lowerBounds.length > 0) {
+                return "? super " + lowerBounds[0].getTypeName();
+            }
+
+            return upperBounds.length == 0 || upperBounds[0] == Object.class ? "?" : "? extends " + upperBounds[0].getTypeName();
+        }
+
+        @Override
+        public String toString() {
+            return getTypeName();
+        }
     }
 
     /**
@@ -133,6 +355,17 @@ public class ObjectArrayType<T> extends AbstractArrayType<T[]> { //NOSONAR
     }
 
     /**
+     * Returns the reflection {@link java.lang.reflect.Type} for this array, preserving
+     * a {@link java.lang.reflect.GenericArrayType} when the component type is parameterized.
+     *
+     * @return the {@code Class} or {@code GenericArrayType} representing this array type
+     */
+    @Override
+    public java.lang.reflect.Type reflectType() {
+        return reflectType;
+    }
+
+    /**
      * Gets the type handler for the array's element type.
      *
      * @return the Type handler for array elements
@@ -143,7 +376,7 @@ public class ObjectArrayType<T> extends AbstractArrayType<T[]> { //NOSONAR
     }
 
     /**
-     * Gets the immutable list of parameter types for this generic array type.
+     * Gets the immutable list of parameter types for this object array type.
      * For object arrays, this returns a single-element list containing the element type.
      *
      * @return an immutable list containing the element type
@@ -413,6 +646,8 @@ public class ObjectArrayType<T> extends AbstractArrayType<T[]> { //NOSONAR
     @Override
     public void serializeTo(final CharacterWriter writer, final T[] x, final JsonXmlSerConfig<?> config)
             throws NullPointerException, IOException, RuntimeException {
+        Objects.requireNonNull(writer);
+
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
         } else if (x.length > 0 && config != null && !isSerializable()) {
@@ -495,7 +730,7 @@ public class ObjectArrayType<T> extends AbstractArrayType<T[]> { //NOSONAR
         if (N.notEmpty(x)) {
             final Collection<Object> c = (Collection<Object>) output;
 
-            c.addAll(Array.asList(x));
+            Collections.addAll(c, x);
         }
     }
 
@@ -505,7 +740,7 @@ public class ObjectArrayType<T> extends AbstractArrayType<T[]> { //NOSONAR
      * {@link java.util.Objects#hashCode(Object)} (shallow), consistent with {@link #equals(Object[], Object[])}.
      *
      * @param x the array to hash
-     * @return the computed hash code
+     * @return the computed hash code, or {@code 0} if {@code x} is {@code null}
      */
     @Override
     public int hashCode(final Object[] x) {
@@ -517,7 +752,7 @@ public class ObjectArrayType<T> extends AbstractArrayType<T[]> { //NOSONAR
      * This method recursively hashes nested arrays; non-array elements use their own {@code hashCode()}.
      *
      * @param x the array to hash
-     * @return the computed deep hash code
+     * @return the computed deep hash code, or {@code 0} if {@code x} is {@code null}
      */
     @Override
     public int deepHashCode(final Object[] x) {
@@ -553,13 +788,13 @@ public class ObjectArrayType<T> extends AbstractArrayType<T[]> { //NOSONAR
 
     /**
      * Creates a string representation of the array.
-     * Each element is rendered by {@link N#toString(Object)}, so a nested array element is rendered by its content
-     * ({@code [[1, 2], x]}, not {@code [[I@1b6d3586, x]}). Unlike {@link #deepToString(Object[])}, no visited set is
-     * kept: an array that contains itself, directly or indirectly, throws {@link StackOverflowError}.
+     * Nested array elements are rendered by content ({@code [[1, 2], x]}), and self-referential {@code Object[]}
+     * cycles are rendered as {@code "[...]"} instead of throwing {@link StackOverflowError}.
      *
      * @param x the array to convert to string
      * @return string representation of the array, {@code null} if input is {@code null}, or {@code "[]"} for empty arrays
      */
+    @SuppressWarnings("unchecked")
     @MayReturnNull
     @Override
     public String toString(final Object[] x) {
@@ -569,7 +804,7 @@ public class ObjectArrayType<T> extends AbstractArrayType<T[]> { //NOSONAR
             return STR_FOR_EMPTY_ARRAY;
         }
 
-        return N.toString(x);
+        return super.toString((T[]) x);
     }
 
     /**

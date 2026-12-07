@@ -66,7 +66,6 @@ public class DatasetSheetContractTest extends TestBase {
         for (boolean full : new boolean[] { false, true }) {
             final Dataset target = dataset();
             final Dataset source = target.slice(0, full ? 3 : 2);
-            final var stream = target.stream(Object[].class);
             switch (operation) {
                 case "append" -> target.append(source);
                 case "prepend" -> target.prepend(source);
@@ -75,7 +74,7 @@ public class DatasetSheetContractTest extends TestBase {
             final List<Integer> expected = full ? List.of(1, 2, 3, 1, 2, 3) : operation.equals("prepend") ? List.of(1, 2, 1, 2, 3) : List.of(1, 2, 3, 1, 2);
             assertEquals(expected, target.getColumn("a"));
             assertEquals(expected.stream().map(v -> v * 10).toList(), target.getColumn("b"));
-            assertThrows(ConcurrentModificationException.class, () -> stream.iterator().next());
+            // the slice is invalidated by the row change of its parent
             assertThrows(ConcurrentModificationException.class, source::size);
         }
     }
@@ -117,41 +116,41 @@ public class DatasetSheetContractTest extends TestBase {
     }
 
     @Test
-    void sheetSnapshotsCrossedAndSameAxisViews() {
+    void sheetSetRowAndColumnValues() {
         final var rows = sheet();
-        rows.setRow("r2", rows.columnValues("c1"));
+        rows.setRow("r2", new ArrayList<>(rows.columnValues("c1")));
         assertEquals(List.of(1, 4, 7), rows.rowValues("r2"));
         rows.setRow("r1", rows.rowValues("r1"));
         assertEquals(List.of(1, 2, 3), rows.rowValues("r1"));
         final var columns = sheet();
-        columns.setColumn("c2", columns.rowValues("r1"));
+        columns.setColumn("c2", new ArrayList<>(columns.rowValues("r1")));
         assertEquals(List.of(1, 2, 3), columns.columnValues("c2"));
         columns.setColumn("c1", columns.columnValues("c1"));
         assertEquals(List.of(1, 4, 7), columns.columnValues("c1"));
     }
 
     @Test
-    void sheetSnapshotsBeforeAddingOrInsertingKeys() {
+    void sheetAddAndInsertRowAndColumnKeys() {
         final var appended = sheet();
-        appended.addColumn("c4", appended.rowValues("r1"));
+        appended.addColumn("c4", new ArrayList<>(appended.rowValues("r1")));
         assertEquals(List.of(1, 2, 3), appended.columnValues("c4"));
         final var inserted = sheet();
-        inserted.addRow(0, "r0", inserted.rowValues("r3"));
+        inserted.addRow(0, "r0", new ArrayList<>(inserted.rowValues("r3")));
         assertEquals(List.of(7, 8, 9), inserted.rowValues("r0"));
         assertEquals(List.of(7, 1, 4, 7), inserted.columnValues("c1"));
         final var insertedColumn = sheet();
-        insertedColumn.addColumn(0, "c0", insertedColumn.columnValues("c3"));
+        insertedColumn.addColumn(0, "c0", new ArrayList<>(insertedColumn.columnValues("c3")));
         assertEquals(List.of(3, 6, 9), insertedColumn.columnValues("c0"));
         final var appendedRow = sheet();
-        appendedRow.addRow("r4", appendedRow.columnValues("c1"));
+        appendedRow.addRow("r4", new ArrayList<>(appendedRow.columnValues("c1")));
         assertEquals(List.of(1, 4, 7), appendedRow.rowValues("r4"));
     }
 
     @Test
-    void failingSheetInputIterationLeavesStructureUnchanged() {
+    void failingSheetInputIteratorLeavesStructureUnchanged() {
         final var target = sheet();
         final var before = target.copy();
-        final List<Integer> broken = new java.util.AbstractList<>() {
+        final List<Integer> brokenNext = new java.util.AbstractList<>() {
             @Override
             public int size() {
                 return 3;
@@ -165,10 +164,21 @@ public class DatasetSheetContractTest extends TestBase {
                 return 1;
             }
         };
-        assertThrows(IllegalStateException.class, () -> target.addColumn("x", broken));
-        assertThrows(IllegalStateException.class, () -> target.addRow(0, "x", broken));
-        assertThrows(IllegalStateException.class, () -> target.setRow("r1", broken));
-        assertThrows(IllegalStateException.class, () -> target.setColumn("c1", broken));
+        final java.util.Collection<Integer> brokenIterator = new java.util.AbstractCollection<>() {
+            @Override
+            public int size() {
+                return 3;
+            }
+
+            @Override
+            public java.util.Iterator<Integer> iterator() {
+                throw new IllegalStateException("iterator failed");
+            }
+        };
+        assertThrows(IllegalStateException.class, () -> target.addColumn("x", brokenNext));
+        assertThrows(IllegalStateException.class, () -> target.addRow(0, "x", brokenIterator));
+        assertThrows(IllegalStateException.class, () -> target.setRow("r1", brokenIterator));
+        assertThrows(IllegalStateException.class, () -> target.setColumn("c1", brokenIterator));
         assertEquals(before, target);
     }
 
@@ -464,17 +474,15 @@ public class DatasetSheetContractTest extends TestBase {
     }
 
     @Test
-    void typedStreamSnapshotsSelectionAndMapping() {
+    void typedStreamUsesSelectionAndMapping() {
         final Dataset data = dataset();
-        final List<String> selection = new ArrayList<>(List.of("a"));
+        final List<String> selection = List.of("a");
         final var iteratorStream = data.stream(selection, Object[].class);
         final var arrayStream = data.stream(selection, Object[].class);
-        selection.set(0, "b");
         final Dataset nested = Dataset.rows(List.of("id", "c.id", "c.name"), new Object[][] { { 1, 10, "child" } });
-        final Map<String, String> prefixes = new java.util.HashMap<>(Map.of("c", "children"));
+        final Map<String, String> prefixes = Map.of("c", "children");
         final var nestedIterator = nested.stream(prefixes, Parent.class);
         final var nestedArray = nested.stream(prefixes, Parent.class);
-        prefixes.put("c", "absent");
         assertEquals("child", nestedIterator.iterator().next().getChildren().get(0).getName());
         assertEquals("child", ((Parent) nestedArray.toArray()[0]).getChildren().get(0).getName());
         assertArrayEquals(new Object[] { 1 }, iteratorStream.iterator().next());
@@ -782,24 +790,12 @@ public class DatasetSheetContractTest extends TestBase {
         assertEquals(List.of(25, "Alice", 7), row);
     }
 
-    /** G18-004: {@code columns()}, {@code rollup()} and {@code cube()} are fail-fast lazy sources; a cell write is not a structural change. */
+    /**
+     * G18-004: a cell write is not a structural change, so a {@code columns()} stream stays valid and observes it. (A
+     * structural change while a lazy source is outstanding is unsupported and not checked since 2026-11-27.)
+     */
     @Test
-    public void testColumnsRollupAndCubeAreFailFastLazySources() {
-        final Dataset forColumns = pinData();
-        final Stream<ImmutableList<Object>> columns = forColumns.columns();
-        forColumns.addColumn("x", List.of(7, 8, 9));
-        assertThrows(ConcurrentModificationException.class, columns::count);
-
-        final Dataset forRollup = pinData();
-        final Stream<Dataset> rollup = forRollup.rollup(List.of("id", "name"));
-        forRollup.addColumn("x", List.of(7, 8, 9));
-        assertThrows(ConcurrentModificationException.class, rollup::count);
-
-        final Dataset forCube = pinData();
-        final Stream<Dataset> cube = forCube.cube(List.of("id", "name"));
-        forCube.addColumn("x", List.of(7, 8, 9));
-        assertThrows(ConcurrentModificationException.class, cube::count);
-
+    public void testColumnsStreamObservesCellWrites() {
         // A cell write is not a structural modification: the stream stays valid and observes the new value.
         final Dataset written = pinData();
         final Stream<ImmutableList<Object>> live = written.columns();

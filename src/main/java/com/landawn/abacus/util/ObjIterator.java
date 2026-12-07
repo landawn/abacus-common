@@ -17,6 +17,7 @@
 package com.landawn.abacus.util;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -90,8 +91,7 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
     protected ObjIterator() {
     }
 
-    @SuppressWarnings("rawtypes")
-    private static final ObjIterator EMPTY = new ObjIterator() {
+    private static final ObjIterator<?> EMPTY = new ObjIterator<>() {
         @Override
         public boolean hasNext() {
             return false;
@@ -107,8 +107,34 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
         }
 
         @Override
-        public ObjIterator skipNulls() {
+        public ObjIterator<Object> skipNulls() {
             return this;
+        }
+
+        @Override
+        public Object[] toArray() {
+            return N.EMPTY_OBJECT_ARRAY;
+        }
+
+        @Override
+        public <A> A[] toArray(final A[] a) throws NullPointerException {
+            N.requireNonNull(a, cs.a);
+
+            if (a.length > 0) {
+                a[0] = null;
+            }
+
+            return a;
+        }
+
+        @Override
+        public List<Object> toList() {
+            return new ArrayList<>(0);
+        }
+
+        @Override
+        public long count() {
+            return 0;
         }
     };
 
@@ -128,8 +154,9 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
      * @param <T> the type of elements (not) returned by the iterator
      * @return an empty {@code ObjIterator}
      */
+    @SuppressWarnings("unchecked")
     public static <T> ObjIterator<T> empty() {
-        return EMPTY;
+        return (ObjIterator<T>) EMPTY;
     }
 
     /**
@@ -149,8 +176,16 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
      * @return an {@code ObjIterator} containing exactly one element
      */
     public static <T> ObjIterator<T> just(final T value) {
-        return new ObjIterator<>() {
+        // A local class with an explicit constructor, not an anonymous class: an anonymous class whose field
+        // initializer reads 'value' also keeps it in a synthetic final field (val$value), so nulling 'val'
+        // on exhaustion released nothing. Here 'val' is the only reference; the body must not name 'value'.
+        final class SingletonIterator extends ObjIterator<T> {
+            private T val;
             private boolean done = false;
+
+            SingletonIterator(final T element) {
+                this.val = element;
+            }
 
             @Override
             public boolean hasNext() {
@@ -168,10 +203,24 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
                 }
 
                 done = true;
-
-                return value;
+                final T ret = val;
+                val = null;
+                return ret;
             }
-        };
+
+            @Override
+            public long count() {
+                if (done) {
+                    return 0;
+                }
+
+                done = true;
+                val = null;
+                return 1;
+            }
+        }
+
+        return new SingletonIterator(value);
     }
 
     /**
@@ -199,7 +248,7 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
      */
     @SafeVarargs
     public static <T> ObjIterator<T> of(final T... a) {
-        return N.isEmpty(a) ? EMPTY : of(a, 0, a.length);
+        return N.isEmpty(a) ? empty() : of(a, 0, a.length);
     }
 
     /**
@@ -230,11 +279,23 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
         N.checkFromToIndex(fromIndex, toIndex, a == null ? 0 : a.length);
 
         if (N.isEmpty(a) || fromIndex == toIndex) {
-            return EMPTY;
+            return empty();
         }
 
-        return new ObjIterator<>() {
-            private int cursor = fromIndex;
+        // A local class with an explicit constructor, not an anonymous class: an anonymous class whose field
+        // initializer reads 'a' also keeps the array in a synthetic final field (val$a), so nulling 'arr' on
+        // exhaustion released nothing. Here 'arr' is the only reference to the array; the body must not name
+        // the method parameter 'a', and 'toIndex' below is this class's own field (it hides the parameter).
+        final class ArrayIterator extends ObjIterator<T> {
+            private T[] arr;
+            private int cursor;
+            private final int toIndex;
+
+            ArrayIterator(final T[] array, final int startIndex, final int endIndex) {
+                this.arr = array;
+                this.cursor = startIndex;
+                this.toIndex = endIndex;
+            }
 
             @Override
             public boolean hasNext() {
@@ -251,7 +312,110 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return a[cursor++];
+                final T ret = arr[cursor++];
+
+                if (cursor == toIndex) {
+                    arr = null;
+                }
+
+                return ret;
+            }
+
+            @Override
+            public ObjIterator<T> skip(final long n) throws IllegalArgumentException {
+                N.checkArgNotNegative(n, cs.n);
+
+                if (n == 0) {
+                    return this;
+                }
+
+                final ArrayIterator parent = this;
+
+                return new ObjIterator<>() {
+                    private long remaining = n;
+
+                    private void skipRemaining() {
+                        if (remaining > 0) {
+                            final int avail = parent.toIndex - parent.cursor;
+
+                            if (avail > 0) {
+                                final int toSkip = (int) Math.min(remaining, avail);
+                                parent.cursor += toSkip;
+                                remaining -= toSkip;
+
+                                if (parent.cursor >= parent.toIndex) {
+                                    parent.arr = null;
+                                }
+                            } else {
+                                remaining = 0;
+                            }
+                        }
+                    }
+
+                    @Override
+                    public boolean hasNext() {
+                        skipRemaining();
+                        return parent.hasNext();
+                    }
+
+                    @Override
+                    public T next() throws NoSuchElementException {
+                        skipRemaining();
+                        return parent.next();
+                    }
+
+                    @Override
+                    public Object[] toArray() {
+                        skipRemaining();
+                        return parent.toArray();
+                    }
+
+                    @Override
+                    public <A> A[] toArray(final A[] output) throws NullPointerException, ArrayStoreException {
+                        N.requireNonNull(output, cs.a);
+                        skipRemaining();
+                        return parent.toArray(output);
+                    }
+
+                    @Override
+                    public List<T> toList() {
+                        skipRemaining();
+                        return parent.toList();
+                    }
+
+                    @Override
+                    public long count() {
+                        skipRemaining();
+                        return parent.count();
+                    }
+
+                    @Override
+                    public <E extends Exception> void foreachRemaining(final Throwables.Consumer<? super T, E> action) throws IllegalArgumentException, E {
+                        N.checkArgNotNull(action, cs.action);
+                        skipRemaining();
+                        parent.foreachRemaining(action);
+                    }
+
+                    @Override
+                    public <E extends Exception> void foreachIndexed(final Throwables.IntObjConsumer<? super T, E> action)
+                            throws IllegalArgumentException, IllegalStateException, E {
+                        N.checkArgNotNull(action, cs.action);
+                        skipRemaining();
+                        parent.foreachIndexed(action);
+                    }
+                };
+            }
+
+            @Override
+            public Object[] toArray() {
+                if (cursor >= toIndex) {
+                    return N.EMPTY_OBJECT_ARRAY;
+                }
+
+                final Object[] ret = Arrays.copyOfRange(arr, cursor, toIndex, Object[].class);
+                cursor = toIndex;
+                arr = null;
+                return ret;
             }
 
             @Override
@@ -260,32 +424,60 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
 
                 final int remaining = toIndex - cursor;
 
-                if (output.length < remaining) {
-                    output = N.copyOf(output, remaining);
+                if (remaining == 0) {
+                    if (output.length > 0) {
+                        output[0] = null;
+                    }
+
+                    return output;
                 }
 
-                N.copy(a, cursor, output, 0, remaining);
+                if (output.length < remaining) {
+                    @SuppressWarnings("unchecked")
+                    final A[] ret = (A[]) Arrays.copyOfRange(arr, cursor, toIndex, output.getClass());
+                    cursor = toIndex; // Move cursor to the end after copying.
+                    arr = null;
+                    return ret;
+                }
+
+                N.copy(arr, cursor, output, 0, remaining);
 
                 if (output.length > remaining) {
                     output[remaining] = null;
                 }
 
                 cursor = toIndex; // Move cursor to the end after copying.
+                arr = null;
 
                 return output;
             }
 
             @Override
             public List<T> toList() {
+                if (cursor >= toIndex) {
+                    return new ArrayList<>(0);
+                }
+
                 // N.toList(a, from, to) builds the ArrayList in a single copy; going through
                 // toArray() would allocate three (range copy -> Arrays.asList -> new ArrayList).
-                final List<T> ret = N.toList(a, cursor, toIndex);
+                final List<T> ret = N.toList(arr, cursor, toIndex);
 
                 cursor = toIndex; // Mark as exhausted; the helper does not advance the cursor.
+                arr = null;
 
                 return ret;
             }
-        };
+
+            @Override
+            public long count() {
+                final int ret = toIndex - cursor;
+                cursor = toIndex;
+                arr = null;
+                return ret;
+            }
+        }
+
+        return new ArrayIterator(a, fromIndex, toIndex);
     }
 
     /**
@@ -387,13 +579,15 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
 
     /**
      * Returns an {@code ObjIterator} that defers creation of the underlying
-     * iterator until the first call to {@code hasNext()} or {@code next()}.
+     * iterator until the first traversal operation (such as {@code hasNext()}, {@code next()},
+     * {@code toArray()}, {@code toList()}, or {@code count()}).
      * This is useful for lazy initialization. If the supplier returns
      * {@code null}, an empty iterator is used - note that this differs from the primitive siblings
      * ({@code IntIterator.defer(..)} and friends), which reject a {@code null} result with an
      * {@link IllegalStateException}.
-     * If initialization throws a runtime exception or error, that failure is cached and
-     * rethrown on every subsequent access; the supplier is never invoked more than once.
+     * If initialization throws an exception or error (including a checked exception the supplier throws
+     * without declaring it), that failure is cached and rethrown as it is on every subsequent access; the
+     * supplier is never invoked more than once.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -404,7 +598,7 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
      * // "Creating iterator" is printed only when hasNext() or next() is called
      * }</pre>
      *
-     * <p>Initialization happens on the returned iterator. Recursive access during initialization throws {@link IllegalStateException}; supplier runtime exceptions and errors are cached and rethrown by later iterator access.</p>
+     * <p>Initialization happens on the returned iterator. Recursive access during initialization throws {@link IllegalStateException}; supplier exceptions (including undeclared checked ones) and errors are cached and rethrown by every later iterator access.</p>
      *
      * <p>Any non-null source returned by the supplier must be distinct from this deferred iterator and must not
      * create a cycle through other delegating iterators. Returning this iterator directly throws a cached
@@ -441,6 +635,54 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
                 return iter.next();
             }
 
+            @Override
+            public Object[] toArray() {
+                init();
+
+                if (iter instanceof ObjIterator<?> objIter) {
+                    return objIter.toArray();
+                }
+
+                return super.toArray();
+            }
+
+            @Override
+            public <A> A[] toArray(final A[] a) throws NullPointerException, ArrayStoreException {
+                N.requireNonNull(a, cs.a);
+                init();
+
+                if (iter instanceof ObjIterator<?> objIter) {
+                    return objIter.toArray(a);
+                }
+
+                return super.toArray(a);
+            }
+
+            @Override
+            public List<T> toList() {
+                init();
+
+                if (iter instanceof ObjIterator<?> objIter) {
+                    @SuppressWarnings("unchecked")
+                    final List<T> ret = (List<T>) objIter.toList();
+                    return ret;
+                }
+
+                return super.toList();
+            }
+
+            @Override
+            public long count() {
+                init();
+
+                if (iter instanceof ImmutableIterator<?> immIter) {
+                    return immIter.count();
+                }
+
+                return super.count();
+            }
+
+            @SuppressWarnings("removal") // ThreadDeath: a fatal error, as VirtualMachineError
             private void init() {
                 if (!isInitialized) {
                     synchronized (this) {
@@ -465,9 +707,25 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
                                 if (iter == null) {
                                     iter = ObjIterator.empty();
                                 }
-                            } catch (RuntimeException | Error e) {
+                            } catch (final Throwable e) { // review 2026-11-26: also cache a sneaky checked exception; catching only RuntimeException|Error left iter == null with no cached failure, so a 2nd call threw NPE
                                 if (initializationFailure == null) {
                                     initializationFailure = e;
+                                } else if (e != initializationFailure) {
+                                    // The supplier caught the recursive-access failure and then failed otherwise (review
+                                    // 2026-11-27): the first failure stays the cached one, with the later one suppressed on
+                                    // it - except a fatal error, which is never buried: it is cached and thrown instead, with
+                                    // the earlier failure suppressed on it.
+                                    if (e instanceof VirtualMachineError || e instanceof ThreadDeath) {
+                                        try {
+                                            e.addSuppressed(initializationFailure);
+                                        } catch (final Throwable ignored) { //NOSONAR
+                                            // Recording context must not replace the fatal error, even if it runs out of memory.
+                                        }
+
+                                        initializationFailure = e;
+                                    } else if (!Arrays.asList(initializationFailure.getSuppressed()).contains(e)) {
+                                        initializationFailure.addSuppressed(e);
+                                    }
                                 }
                             } finally {
                                 // A supplier can catch recursive-access failure and return a source.
@@ -487,13 +745,30 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
                     // visible to callers that observe initialization as complete.
                 }
 
-                if (initializationFailure instanceof RuntimeException) {
-                    throw (RuntimeException) initializationFailure;
-                } else if (initializationFailure != null) {
-                    throw (Error) initializationFailure;
+                if (initializationFailure != null) {
+                    // review 2026-11-26: rethrow the cached failure as it is, including a sneaky checked exception.
+                    throw ObjIterator.<RuntimeException> rethrowDeferredFailure(initializationFailure);
                 }
             }
         };
+    }
+
+    /**
+     * Rethrows a failure cached by a {@link #defer(Supplier)} iterator as it is: the same {@code RuntimeException},
+     * {@code Error} or checked exception (one the supplier threw without declaring it) instance.
+     *
+     * <p>The declared {@code RuntimeException} return only lets call sites write {@code throw rethrowDeferredFailure(t);};
+     * this method never returns normally.</p>
+     *
+     * @param <X> the type the caller pretends {@code failure} has; erased, so nothing is checked at run time
+     * @param failure the cached failure; must not be {@code null}
+     * @return never returns
+     * @throws X always - {@code failure} itself
+     */
+    @SuppressWarnings("unchecked")
+    private static <X extends Throwable> RuntimeException rethrowDeferredFailure(final Throwable failure) throws X {
+        // review 2026-11-26: same as StreamBase.rethrowCachedFailure (package-private in util.stream, so not reachable here).
+        throw (X) failure;
     }
 
     /**
@@ -536,9 +811,19 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
      * finite generated sequences. Calling {@code next()} when {@code hasNext}
      * is {@code false} throws {@link NoSuchElementException}.
      * The {@code hasNext} supplier is called at most once per element; its result is cached
-     * until the next call to {@code next()}. Once {@code hasNext} has returned {@code false} the
+     * until {@code next()} produces an element. Once {@code hasNext} has returned {@code false} the
      * iterator is permanently exhausted: the condition is never re-evaluated, so the iterator does not
      * resume even if the state it inspects changes later.
+     *
+     * <p><b>When {@code supplier} throws:</b> the answer of {@code hasNext} is cached until {@code next()} has
+     * produced an element, so the next call asks {@code supplier} again for the same slot without consulting
+     * {@code hasNext} again. That suits a stateful {@code hasNext} combined with a supplier that fails transiently.
+     * It also means that a supplier which advances a source of its own and then throws leaves {@code hasNext()}
+     * reporting {@code true} although that source may be exhausted, and a caller that swallows the exception and
+     * loops on {@code hasNext()} may never terminate: the failure of such a supplier should not be retried. This
+     * differs from {@link BiIterator#generate(java.util.function.BooleanSupplier, java.util.function.Consumer)} and
+     * {@link TriIterator#generate(java.util.function.BooleanSupplier, java.util.function.Consumer)}, where a failing
+     * call consumes the slot and {@code hasNext} is asked again.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -560,15 +845,28 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
         N.checkArgNotNull(hasNext, cs.hasNext);
         N.checkArgNotNull(supplier, cs.supplier);
 
-        return new ObjIterator<>() {
+        // Named local class with explicit constructor parameters avoids synthetic val$ capture fields, allowing cleared fields to be GC'd.
+        final class ConditionalGeneratorIterator extends ObjIterator<T> {
+            private BooleanSupplier hasNextSupplier;
+            private Supplier<? extends T> valueSupplier;
             private boolean hasNextCached = false;
             private boolean hasNextValue = false;
+
+            ConditionalGeneratorIterator(final BooleanSupplier hasNextSupplier, final Supplier<? extends T> valueSupplier) {
+                this.hasNextSupplier = hasNextSupplier;
+                this.valueSupplier = valueSupplier;
+            }
 
             @Override
             public boolean hasNext() {
                 if (!hasNextCached) {
-                    hasNextValue = hasNext.getAsBoolean();
+                    hasNextValue = hasNextSupplier.getAsBoolean();
                     hasNextCached = true;
+
+                    if (!hasNextValue) {
+                        hasNextSupplier = null;
+                        valueSupplier = null;
+                    }
                 }
                 return hasNextValue;
             }
@@ -583,10 +881,16 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
+                // Clear the cached flag only after the supplier produces a value, so a transient failure
+                // from supplier.get() does not force a stateful hasNext predicate to run twice.
+                // (It used to be cleared first, which discarded the approved slot when the supplier threw.)
+                final T val = valueSupplier.get();
                 hasNextCached = false;
-                return supplier.get();
+                return val;
             }
-        };
+        }
+
+        return new ConditionalGeneratorIterator(hasNext, supplier);
     }
 
     /**
@@ -595,10 +899,20 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
      * predicate and the {@code supplier} function on each step. Calling
      * {@code next()} when {@code hasNext} returns {@code false} throws
      * {@link NoSuchElementException}.
-     * The predicate result is cached until the corresponding element is consumed, so repeated
+     * The predicate result is cached until {@code next()} produces an element, so repeated
      * {@code hasNext()} calls do not repeat predicate side effects. Once {@code hasNext} has returned
      * {@code false} the iterator is permanently exhausted: the predicate is never re-evaluated, so the
      * iterator does not resume even if the state it inspects changes later.
+     *
+     * <p><b>When {@code supplier} throws:</b> the answer of {@code hasNext} is cached until {@code next()} has
+     * produced an element, so the next call asks {@code supplier} again for the same slot without consulting
+     * {@code hasNext} again. That suits a stateful {@code hasNext} combined with a supplier that fails transiently.
+     * It also means that a supplier which advances a source of its own and then throws leaves {@code hasNext()}
+     * reporting {@code true} although that source may be exhausted, and a caller that swallows the exception and
+     * loops on {@code hasNext()} may never terminate: the failure of such a supplier should not be retried. This
+     * differs from {@link BiIterator#generate(java.util.function.BooleanSupplier, java.util.function.Consumer)} and
+     * {@link TriIterator#generate(java.util.function.BooleanSupplier, java.util.function.Consumer)}, where a failing
+     * call consumes the slot and {@code hasNext} is asked again.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -628,15 +942,30 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
         N.checkArgNotNull(hasNext, cs.hasNext);
         N.checkArgNotNull(supplier, cs.supplier);
 
-        return new ObjIterator<>() {
+        final class StatefulGeneratorIterator extends ObjIterator<T> {
+            private U state;
+            private Predicate<? super U> hasNextPredicate;
+            private Function<? super U, ? extends T> valueSupplier;
             private boolean hasNextCached = false;
             private boolean hasNextValue = false;
+
+            StatefulGeneratorIterator(final U state, final Predicate<? super U> hasNextPredicate, final Function<? super U, ? extends T> valueSupplier) {
+                this.state = state;
+                this.hasNextPredicate = hasNextPredicate;
+                this.valueSupplier = valueSupplier;
+            }
 
             @Override
             public boolean hasNext() {
                 if (!hasNextCached) {
-                    hasNextValue = hasNext.test(init);
+                    hasNextValue = hasNextPredicate.test(state);
                     hasNextCached = true;
+
+                    if (!hasNextValue) {
+                        state = null;
+                        hasNextPredicate = null;
+                        valueSupplier = null;
+                    }
                 }
 
                 return hasNextValue;
@@ -652,10 +981,16 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
+                // Same rule as generate(BooleanSupplier, Supplier): clear the cached flag only after the
+                // supplier produces a value, so a supplier failure neither discards the approved slot
+                // nor re-runs a stateful hasNext predicate.
+                final T val = valueSupplier.apply(state);
                 hasNextCached = false;
-                return supplier.apply(init);
+                return val;
             }
-        };
+        }
+
+        return new StatefulGeneratorIterator(init, hasNext, supplier);
     }
 
     /**
@@ -665,9 +1000,19 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
      * before the first element is generated (and is also {@code null} after an actual
      * {@code null} element is generated). Calling {@code next()} when
      * {@code hasNext} returns {@code false} throws {@link NoSuchElementException}.
-     * The predicate result is cached until the corresponding element is consumed. Once {@code hasNext}
+     * The predicate result is cached until {@code next()} produces an element. Once {@code hasNext}
      * has returned {@code false} the iterator is permanently exhausted: the predicate is never
      * re-evaluated, so the iterator does not resume even if the state it inspects changes later.
+     *
+     * <p><b>When {@code supplier} throws:</b> the answer of {@code hasNext} is cached until {@code next()} has
+     * produced an element, so the next call asks {@code supplier} again for the same slot without consulting
+     * {@code hasNext} again. That suits a stateful {@code hasNext} combined with a supplier that fails transiently.
+     * It also means that a supplier which advances a source of its own and then throws leaves {@code hasNext()}
+     * reporting {@code true} although that source may be exhausted, and a caller that swallows the exception and
+     * loops on {@code hasNext()} may never terminate: the failure of such a supplier should not be retried. This
+     * differs from {@link BiIterator#generate(java.util.function.BooleanSupplier, java.util.function.Consumer)} and
+     * {@link TriIterator#generate(java.util.function.BooleanSupplier, java.util.function.Consumer)}, where a failing
+     * call consumes the slot and {@code hasNext} is asked again.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -695,16 +1040,33 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
         N.checkArgNotNull(hasNext, cs.hasNext);
         N.checkArgNotNull(supplier, cs.supplier);
 
-        return new ObjIterator<>() {
+        final class BiStatefulGeneratorIterator extends ObjIterator<T> {
+            private U state;
+            private BiPredicate<? super U, ? super T> hasNextPredicate;
+            private BiFunction<? super U, ? super T, ? extends T> valueSupplier;
             private T prev = null;
             private boolean hasNextCached = false;
             private boolean hasNextValue = false;
 
+            BiStatefulGeneratorIterator(final U state, final BiPredicate<? super U, ? super T> hasNextPredicate,
+                    final BiFunction<? super U, ? super T, ? extends T> valueSupplier) {
+                this.state = state;
+                this.hasNextPredicate = hasNextPredicate;
+                this.valueSupplier = valueSupplier;
+            }
+
             @Override
             public boolean hasNext() {
                 if (!hasNextCached) {
-                    hasNextValue = hasNext.test(init, prev);
+                    hasNextValue = hasNextPredicate.test(state, prev);
                     hasNextCached = true;
+
+                    if (!hasNextValue) {
+                        state = null;
+                        hasNextPredicate = null;
+                        valueSupplier = null;
+                        prev = null;
+                    }
                 }
 
                 return hasNextValue;
@@ -720,18 +1082,25 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
+                // Same rule as generate(BooleanSupplier, Supplier): clear the cached flag only after the
+                // supplier produces a value, so a supplier failure neither discards the approved slot
+                // nor re-runs a stateful hasNext predicate ('prev' is likewise left untouched on failure).
+                final T val = valueSupplier.apply(state, prev);
+                prev = val;
                 hasNextCached = false;
-                return (prev = supplier.apply(init, prev));
+                return val;
             }
-        };
+        }
+
+        return new BiStatefulGeneratorIterator(init, hasNext, supplier);
     }
 
     /**
      * Returns a new {@code ObjIterator} that skips the first {@code n} elements
      * of this iterator. If {@code n} is greater than or equal to the number of
      * remaining elements, the returned iterator will be empty. The skipping is
-     * performed lazily on the first call to {@code hasNext()} or {@code next()}.
-     * If {@code n == 0}, this iterator is returned unchanged.
+     * performed lazily on the first traversal operation on the returned iterator.
+     * If {@code n == 0} or this iterator is {@link #EMPTY}, this iterator is returned unchanged.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -747,7 +1116,7 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
     public ObjIterator<T> skip(final long n) throws IllegalArgumentException {
         N.checkArgNotNegative(n, cs.n);
 
-        if (n <= 0) {
+        if (n == 0 || this == EMPTY) {
             return this;
         }
 
@@ -777,6 +1146,67 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
                 }
 
                 return iter.next();
+            }
+
+            @Override
+            public Object[] toArray() {
+                if (!skipped) {
+                    skip();
+                }
+
+                return iter.toArray();
+            }
+
+            @Override
+            public <A> A[] toArray(final A[] output) throws NullPointerException, ArrayStoreException {
+                N.requireNonNull(output, cs.a);
+
+                if (!skipped) {
+                    skip();
+                }
+
+                return iter.toArray(output);
+            }
+
+            @Override
+            public List<T> toList() {
+                if (!skipped) {
+                    skip();
+                }
+
+                return iter.toList();
+            }
+
+            @Override
+            public long count() {
+                if (!skipped) {
+                    skip();
+                }
+
+                return iter.count();
+            }
+
+            @Override
+            public <E extends Exception> void foreachRemaining(final Throwables.Consumer<? super T, E> action) throws IllegalArgumentException, E {
+                N.checkArgNotNull(action, cs.action);
+
+                if (!skipped) {
+                    skip();
+                }
+
+                iter.foreachRemaining(action);
+            }
+
+            @Override
+            public <E extends Exception> void foreachIndexed(final Throwables.IntObjConsumer<? super T, E> action)
+                    throws IllegalArgumentException, IllegalStateException, E {
+                N.checkArgNotNull(action, cs.action);
+
+                if (!skipped) {
+                    skip();
+                }
+
+                iter.foreachIndexed(action);
             }
 
             private void skip() {
@@ -812,14 +1242,22 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
     public ObjIterator<T> limit(final long count) throws IllegalArgumentException {
         N.checkArgNotNegative(count, cs.count);
 
-        if (count == 0) {
+        if (count == 0 || this == EMPTY) {
             return ObjIterator.empty();
         }
 
-        final ObjIterator<T> iter = this;
+        return limit(this, count);
+    }
 
-        return new ObjIterator<>() {
-            private long cnt = count;
+    private static <T> ObjIterator<T> limit(final ObjIterator<T> source, final long count) {
+        final class LimitIterator extends ObjIterator<T> {
+            private ObjIterator<T> iter;
+            private long cnt;
+
+            LimitIterator(final ObjIterator<T> iter, final long cnt) {
+                this.iter = iter;
+                this.cnt = cnt;
+            }
 
             @Override
             public boolean hasNext() {
@@ -837,18 +1275,22 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
                 }
 
                 final T result = iter.next();
-                cnt--;
+                if (--cnt == 0) {
+                    iter = null;
+                }
                 return result;
             }
-        };
+        }
+
+        return new LimitIterator(source, count);
     }
 
     /**
      * Returns a new {@code ObjIterator} that skips the first {@code offset}
      * elements and then yields at most {@code count} elements.
      *
-     * <p>This is equivalent to {@code skip(offset).limit(count)} but may be more
-     * efficient.</p>
+     * <p>This is equivalent to {@code skip(offset).limit(count)}, avoiding an intermediate
+     * skip wrapper when {@code count == 0} or this iterator is empty.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -865,13 +1307,25 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
      * @see #limit(long)
      */
     public ObjIterator<T> skipAndLimit(final long offset, final long count) throws IllegalArgumentException {
-        return Iterators.skipAndLimit(this, offset, count);
+        Iterators.checkOffsetCount(offset, count);
+
+        if (count == 0 || this == EMPTY) {
+            return empty();
+        }
+
+        return skip(offset).limit(count);
     }
 
     /**
      * Returns a new {@code ObjIterator} that yields only the elements matching
      * the given predicate. This is a lazy operation; the predicate is applied
      * to elements as they are requested.
+     *
+     * <p>Exhaustion is latched: once {@code hasNext()} of the returned iterator has returned {@code false},
+     * it stays exhausted and this iterator is not polled again, even if this iterator would later yield
+     * more elements (for example a wrapped queue-backed iterator that is refilled after it ran dry).
+     * This differs from {@link Iterators#filter(Iterator, Predicate)}, which asks its source
+     * again on every {@code hasNext()} call.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -888,7 +1342,69 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
     public ObjIterator<T> filter(final Predicate<? super T> predicate) throws IllegalArgumentException {
         N.checkArgNotNull(predicate, cs.predicate);
 
-        return Iterators.filter(this, predicate);
+        if (this == EMPTY) {
+            return empty();
+        }
+
+        return filter(this, predicate);
+    }
+
+    // A static factory prevents the compiler from retaining the source in a synthetic enclosing-instance field.
+    private static <T> ObjIterator<T> filter(final ObjIterator<T> source, final Predicate<? super T> predicate) {
+        final class FilterIterator extends ObjIterator<T> {
+            private ObjIterator<T> iter;
+            private Predicate<? super T> pred;
+            private Object next = N.NULL_SENTINEL;
+            private boolean exhausted = false;
+
+            FilterIterator(final ObjIterator<T> iter, final Predicate<? super T> pred) {
+                this.iter = iter;
+                this.pred = pred;
+            }
+
+            @Override
+            public boolean hasNext() {
+                if (exhausted) {
+                    return false;
+                }
+
+                if (next == N.NULL_SENTINEL) {
+                    while (iter.hasNext()) {
+                        final T e = iter.next();
+
+                        if (pred.test(e)) {
+                            next = e;
+                            return true;
+                        }
+                    }
+
+                    exhausted = true;
+                    iter = null;
+                    pred = null;
+                    return false;
+                }
+
+                return true;
+            }
+
+            /**
+             * {@inheritDoc}
+             * @throws NoSuchElementException if this iterator has no remaining element
+             */
+            @Override
+            @SuppressWarnings("unchecked")
+            public T next() throws NoSuchElementException {
+                if (next == N.NULL_SENTINEL && !hasNext()) {
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                final T result = (T) next;
+                next = N.NULL_SENTINEL;
+                return result;
+            }
+        }
+
+        return new FilterIterator(source, predicate);
     }
 
     /**
@@ -912,6 +1428,10 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
     public <U> ObjIterator<U> map(final Function<? super T, ? extends U> mapper) throws IllegalArgumentException {
         N.checkArgNotNull(mapper, cs.mapper);
 
+        if (this == EMPTY) {
+            return empty();
+        }
+
         return Iterators.map(this, mapper);
     }
 
@@ -919,8 +1439,9 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
      * Returns a new {@code ObjIterator} containing only the distinct elements
      * of this iterator. Elements are compared using {@link Object#equals(Object)}
      * and {@link Object#hashCode()}; the first occurrence of each element is
-     * retained and subsequent duplicates are skipped. This is a lazy operation,
-     * but seen elements are accumulated in memory.
+     * retained and subsequent duplicates are skipped. This is a lazy operation;
+     * seen elements are accumulated in memory during iteration and released once
+     * the iterator is exhausted.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -933,8 +1454,67 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
      * @see #distinctBy(Function)
      */
     public ObjIterator<T> distinct() {
-        final Set<T> elements = new HashSet<>();
-        return filter(elements::add);
+        if (this == EMPTY) {
+            return empty();
+        }
+
+        return distinct(this);
+    }
+
+    private static <T> ObjIterator<T> distinct(final ObjIterator<T> source) {
+        final class DistinctIterator extends ObjIterator<T> {
+            private ObjIterator<T> iter;
+            private Set<T> seen = new HashSet<>();
+            private Object next = N.NULL_SENTINEL;
+            private boolean exhausted = false;
+
+            DistinctIterator(final ObjIterator<T> iter) {
+                this.iter = iter;
+            }
+
+            @Override
+            public boolean hasNext() {
+                if (exhausted) {
+                    return false;
+                }
+
+                if (next == N.NULL_SENTINEL) {
+                    while (iter.hasNext()) {
+                        final T e = iter.next();
+
+                        if (seen.add(e)) {
+                            next = e;
+                            return true;
+                        }
+                    }
+
+                    exhausted = true;
+                    iter = null;
+                    seen = null;
+                    return false;
+                }
+
+                return true;
+            }
+
+            /**
+             * {@inheritDoc}
+             * @throws NoSuchElementException if this iterator has no remaining element
+             */
+            @Override
+            @SuppressWarnings("unchecked")
+            public T next() throws NoSuchElementException {
+                if (next == N.NULL_SENTINEL && !hasNext()) {
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                final T result = (T) next;
+                next = N.NULL_SENTINEL;
+                return result;
+            }
+        }
+
+        return new DistinctIterator(source);
     }
 
     /**
@@ -942,7 +1522,8 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
      * extracted keys are distinct. The key for each element is produced by
      * {@code keyExtractor}; keys are compared using {@link Object#equals(Object)}
      * and {@link Object#hashCode()}. The first element with each distinct key is
-     * retained. This is a lazy operation, but seen keys are accumulated in memory.
+     * retained. This is a lazy operation; seen keys are accumulated in memory
+     * during iteration and released once the iterator is exhausted.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -965,8 +1546,70 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
     public ObjIterator<T> distinctBy(final Function<? super T, ?> keyExtractor) throws IllegalArgumentException {
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
 
-        final Set<Object> elements = new HashSet<>();
-        return filter(e -> elements.add(keyExtractor.apply(e)));
+        if (this == EMPTY) {
+            return empty();
+        }
+
+        return distinctBy(this, keyExtractor);
+    }
+
+    private static <T> ObjIterator<T> distinctBy(final ObjIterator<T> source, final Function<? super T, ?> keyExtractor) {
+        final class DistinctByIterator extends ObjIterator<T> {
+            private ObjIterator<T> iter;
+            private Function<? super T, ?> extractor;
+            private Set<Object> seen = new HashSet<>();
+            private Object next = N.NULL_SENTINEL;
+            private boolean exhausted = false;
+
+            DistinctByIterator(final ObjIterator<T> iter, final Function<? super T, ?> extractor) {
+                this.iter = iter;
+                this.extractor = extractor;
+            }
+
+            @Override
+            public boolean hasNext() {
+                if (exhausted) {
+                    return false;
+                }
+
+                if (next == N.NULL_SENTINEL) {
+                    while (iter.hasNext()) {
+                        final T e = iter.next();
+
+                        if (seen.add(extractor.apply(e))) {
+                            next = e;
+                            return true;
+                        }
+                    }
+
+                    exhausted = true;
+                    iter = null;
+                    extractor = null;
+                    seen = null;
+                    return false;
+                }
+
+                return true;
+            }
+
+            /**
+             * {@inheritDoc}
+             * @throws NoSuchElementException if this iterator has no remaining element
+             */
+            @Override
+            @SuppressWarnings("unchecked")
+            public T next() throws NoSuchElementException {
+                if (next == N.NULL_SENTINEL && !hasNext()) {
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                final T result = (T) next;
+                next = N.NULL_SENTINEL;
+                return result;
+            }
+        }
+
+        return new DistinctByIterator(source, keyExtractor);
     }
 
     /**
@@ -1012,6 +1655,12 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
      * Only {@code non-null} elements are returned by the resulting iterator.
      * This is a lazy operation.
      *
+     * <p>Like {@link #filter(Predicate)}, on which it is built, exhaustion is latched: once
+     * {@code hasNext()} of the returned iterator has returned {@code false}, it stays exhausted and this
+     * iterator is not polled again, even if this iterator would later yield more elements. The
+     * stand-alone {@link Iterators#skipNulls(Iterator)} does <b>not</b> latch - it asks its source again on
+     * every {@code hasNext()} call - so the two are not interchangeable for a re-pollable source.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ObjIterator<String> iter = ObjIterator.of("a", null, "b", null, "c");
@@ -1020,10 +1669,11 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
      * }</pre>
      *
      * @return a new {@code ObjIterator} that filters out {@code null} elements
+     * @see #filter(Predicate)
      * @see Iterators#skipNulls(Iterator)
      */
     public ObjIterator<T> skipNulls() {
-        return Iterators.skipNulls(this);
+        return filter(Fn.notNull());
     }
 
     /**
@@ -1165,6 +1815,10 @@ public abstract class ObjIterator<T> extends ImmutableIterator<T> {
     @Beta
     public ObjIterator<Indexed<T>> indexed(final long startIndex) throws IllegalArgumentException {
         N.checkArgNotNegative(startIndex, cs.startIndex);
+
+        if (this == EMPTY) {
+            return empty();
+        }
 
         final ObjIterator<T> iter = this;
 

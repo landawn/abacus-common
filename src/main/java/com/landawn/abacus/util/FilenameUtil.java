@@ -19,6 +19,7 @@ package com.landawn.abacus.util;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.List;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 
@@ -470,6 +471,7 @@ public final class FilenameUtil {
      * @param path the path to be changed, {@code null} returns {@code null}
      * @return the updated path with Unix separators, or the same reference if no changes were made
      */
+    @MayReturnNull
     public static String separatorsToUnix(final String path) {
         if (path == null || path.indexOf(WINDOWS_SEPARATOR) == NOT_FOUND) {
             return path;
@@ -489,6 +491,7 @@ public final class FilenameUtil {
      * @param path the path to be changed, {@code null} returns {@code null}
      * @return the updated path with Windows separators, or the same reference if no changes were made
      */
+    @MayReturnNull
     public static String separatorsToWindows(final String path) {
         if (path == null || path.indexOf(UNIX_SEPARATOR) == NOT_FOUND) {
             return path;
@@ -560,7 +563,8 @@ public final class FilenameUtil {
      *
      * @param filename the filename to find the prefix in, {@code null} returns -1
      * @return the length of the prefix, -1 if {@code null} or invalid. A filename is invalid if it begins with
-     *         {@code ':'}, if its drive designator is not a letter (for example {@code "1:\a"}), or if it is a UNC
+     *         {@code ':'}, if its drive designator is not an ASCII letter ({@code 'A'}–{@code 'Z'} or {@code 'a'}–{@code 'z'},
+     *         for example {@code "1:\a"}), or if it is a UNC
      *         path whose hostname component is {@code "."} or {@code ".."} - those are path-traversal segments
      *         rather than hosts, so {@code "//../foo"} and {@code "\\.\foo"} return -1. Other hostname components
      *         are not otherwise validated.
@@ -579,7 +583,7 @@ public final class FilenameUtil {
         if (len == 0) {
             return 0;
         }
-        char ch0 = filename.charAt(0);
+        final char ch0 = filename.charAt(0);
         if (ch0 == ':') {
             return NOT_FOUND;
         }
@@ -601,8 +605,8 @@ public final class FilenameUtil {
             }
             final char ch1 = filename.charAt(1);
             if (ch1 == ':') {
-                ch0 = Character.toUpperCase(ch0);
-                if (ch0 >= 'A' && ch0 <= 'Z') {
+                // Check ASCII drive letters directly; Character.toUpperCase('\u017F') folds 'ſ' to 'S'.
+                if ((ch0 >= 'a' && ch0 <= 'z') || (ch0 >= 'A' && ch0 <= 'Z')) {
                     if (len == 2 || !isSeparator(filename.charAt(2))) {
                         return 2;
                     }
@@ -723,7 +727,7 @@ public final class FilenameUtil {
             return null;
         }
         if (len > filename.length()) {
-            failIfNullBytePresent(filename + UNIX_SEPARATOR);
+            failIfNullBytePresent(filename);
             return filename + UNIX_SEPARATOR;
         }
         final String path = filename.substring(0, len);
@@ -1022,7 +1026,6 @@ public final class FilenameUtil {
         if (filename == null) {
             return null;
         }
-        failIfNullBytePresent(filename);
 
         final int index = indexOfExtension(filename);
         if (index == NOT_FOUND) {
@@ -1240,7 +1243,6 @@ public final class FilenameUtil {
         if (filename == null) {
             return false;
         }
-        failIfNullBytePresent(filename);
 
         if (extension == null || extension.isEmpty()) {
             return indexOfExtension(filename) == NOT_FOUND;
@@ -1270,14 +1272,20 @@ public final class FilenameUtil {
         if (filename == null) {
             return false;
         }
-        failIfNullBytePresent(filename);
 
+        final int extIdx = indexOfExtension(filename);
         if (extensions == null || extensions.length == 0) {
-            return indexOfExtension(filename) == NOT_FOUND;
+            return extIdx == NOT_FOUND;
         }
-        final String fileExt = getExtension(filename);
+        final String fileExt = extIdx == NOT_FOUND ? Strings.EMPTY : filename.substring(extIdx + 1);
         for (final String extension : extensions) {
-            if (fileExt.equals(extension)) {
+            // Treat null/empty elements consistently with isExtension(String, String): they match only
+            // filenames with no extension separator (so "file." does not match "" and "file" matches null).
+            if (extension == null || extension.isEmpty()) {
+                if (extIdx == NOT_FOUND) {
+                    return true;
+                }
+            } else if (extIdx != NOT_FOUND && fileExt.equals(extension)) {
                 return true;
             }
         }
@@ -1305,14 +1313,18 @@ public final class FilenameUtil {
         if (filename == null) {
             return false;
         }
-        failIfNullBytePresent(filename);
 
+        final int extIdx = indexOfExtension(filename);
         if (extensions == null || extensions.isEmpty()) {
-            return indexOfExtension(filename) == NOT_FOUND;
+            return extIdx == NOT_FOUND;
         }
-        final String fileExt = getExtension(filename);
+        final String fileExt = extIdx == NOT_FOUND ? Strings.EMPTY : filename.substring(extIdx + 1);
         for (final String extension : extensions) {
-            if (fileExt.equals(extension)) {
+            if (extension == null || extension.isEmpty()) {
+                if (extIdx == NOT_FOUND) {
+                    return true;
+                }
+            } else if (extIdx != NOT_FOUND && fileExt.equals(extension)) {
                 return true;
             }
         }
@@ -1405,69 +1417,99 @@ public final class FilenameUtil {
         if (caseSensitivity == null) {
             caseSensitivity = IOCase.SENSITIVE;
         }
+        if (wildcardMatcher.indexOf('?') == NOT_FOUND && wildcardMatcher.indexOf('*') == NOT_FOUND) {
+            return caseSensitivity.checkEquals(filename, wildcardMatcher);
+        }
 
-        final String[] wcs = splitOnTokens(wildcardMatcher);
+        // Match directly on pattern indices without tokenizing into a String[] on every call.
+        final boolean ignoreCase = !caseSensitivity.isCaseSensitive();
         final int textLen = filename.length();
+        final int patLen = wildcardMatcher.length();
 
         int textIdx = 0;
-        int wcsIdx = 0;
-        int starWcsIdx = NOT_FOUND; // token index just after the last '*' seen, or -1 if none
-        int starTextIdx = 0; // text position that last '*' is currently assumed to consume up to
+        int patIdx = 0;
+        int starPatIdx = NOT_FOUND;
+        int starTextIdx = 0;
+        int cachedLitPatIdx = NOT_FOUND;
+        int cachedLitEnd = 0;
 
-        while (textIdx <= textLen) {
-            if (wcsIdx < wcs.length) {
-                final String token = wcs[wcsIdx];
+        while (textIdx < textLen) {
+            if (patIdx < patLen) {
+                final char pch = wildcardMatcher.charAt(patIdx);
 
-                if ("*".equals(token)) {
-                    // Record the resume point and first try to consume nothing.
-                    starWcsIdx = ++wcsIdx;
-                    starTextIdx = textIdx;
-
-                    if (wcsIdx == wcs.length) {
-                        // A trailing '*' absorbs whatever is left, however long.
+                if (pch == '*') {
+                    while (patIdx < patLen && wildcardMatcher.charAt(patIdx) == '*') {
+                        patIdx++;
+                    }
+                    if (patIdx == patLen) {
                         return true;
                     }
-
+                    starPatIdx = patIdx;
+                    starTextIdx = textIdx;
                     continue;
                 }
 
-                if ("?".equals(token)) {
-                    if (textIdx < textLen) {
-                        textIdx++;
-                        wcsIdx++;
-                        continue;
+                if (pch == '?') {
+                    textIdx++;
+                    patIdx++;
+                    continue;
+                }
+
+                // Keep matching whole literal segments with regionMatches (do not compare one char at a time): it
+                // case-folds supplementary letters (surrogate pairs, e.g. U+10400 / U+10428), which per-char
+                // toUpperCase/toLowerCase cannot. The fit check below ends the match at once when the literal is longer
+                // than the rest of the text; a literal that fits but does not match is still retried from each text
+                // position after the last '*' (O(text length * literal length) in the worst case).
+                // Cache the literal segment end for patIdx so backtracking retries after '*' do not
+                // rescan the entire literal segment on every mismatched text position (which would be O(n^2)).
+                final int litEnd;
+                if (patIdx == cachedLitPatIdx) {
+                    litEnd = cachedLitEnd;
+                } else {
+                    int end = patIdx + 1;
+                    while (end < patLen) {
+                        final char c = wildcardMatcher.charAt(end);
+                        if (c == '?' || c == '*') {
+                            break;
+                        }
+                        end++;
                     }
-                } else if (token.length() <= textLen - textIdx && caseSensitivity.checkRegionMatches(filename, textIdx, token)) {
-                    textIdx += token.length();
-                    wcsIdx++;
+                    cachedLitPatIdx = patIdx;
+                    cachedLitEnd = end;
+                    litEnd = end;
+                }
+                final int litLen = litEnd - patIdx;
+                if (litLen > textLen - textIdx) {
+                    // Only fixed-length literals and '?' appear since starPatIdx, so advancing starTextIdx cannot fit litLen.
+                    return false;
+                }
+                if (filename.regionMatches(ignoreCase, textIdx, wildcardMatcher, patIdx, litLen)) {
+                    textIdx += litLen;
+                    patIdx = litEnd;
                     continue;
                 }
-            } else if (textIdx == textLen) {
-                return true;
             }
 
-            if (starWcsIdx == NOT_FOUND) {
+            if (starPatIdx == NOT_FOUND) {
                 return false;
             }
 
-            // Let the last '*' swallow one more character and retry the tokens that follow it.
-            if (starTextIdx >= textLen) {
-                return false;
-            }
-
-            wcsIdx = starWcsIdx;
+            patIdx = starPatIdx;
             textIdx = ++starTextIdx;
         }
 
-        return false;
+        while (patIdx < patLen && wildcardMatcher.charAt(patIdx) == '*') {
+            patIdx++;
+        }
+
+        return patIdx == patLen;
     }
 
     /**
-     * Splits a wildcard pattern string into a sequence of tokens for matching.
+     * Splits a wildcard pattern string into a sequence of tokens.
      *
      * <p>This method tokenizes wildcard patterns by splitting on the special
-     * characters '?' and '*'. The resulting tokens are used internally for
-     * efficient wildcard matching operations.</p>
+     * characters '?' and '*'.</p>
      *
      * <p>Tokenization rules:</p>
      * <ul>
@@ -1490,37 +1532,33 @@ public final class FilenameUtil {
      * @return the array of tokens representing the pattern, never {@code null}
      */
     static String[] splitOnTokens(final String text) {
-        // used by wildcardMatch
-        // package level so a unit test may run on this
-
         if (text.indexOf('?') == NOT_FOUND && text.indexOf('*') == NOT_FOUND) {
             return new String[] { text };
         }
 
-        final char[] array = text.toCharArray();
-        final ArrayList<String> list = new ArrayList<>();
-        final StringBuilder buffer = new StringBuilder();
+        final int len = text.length();
+        final List<String> list = new ArrayList<>();
+        int tokenStart = 0;
         char prevChar = 0;
-        for (final char ch : array) {
+        for (int i = 0; i < len; i++) {
+            final char ch = text.charAt(i);
             if (ch == '?' || ch == '*') {
-                if (!buffer.isEmpty()) {
-                    list.add(buffer.toString());
-                    buffer.setLength(0);
+                if (tokenStart < i) {
+                    list.add(text.substring(tokenStart, i));
                 }
                 if (ch == '?') {
                     list.add("?");
-                } else if (prevChar != '*') {// ch == '*' here; check if previous char was '*'
+                } else if (prevChar != '*') {
                     list.add("*");
                 }
-            } else {
-                buffer.append(ch);
+                tokenStart = i + 1;
             }
             prevChar = ch;
         }
-        if (!buffer.isEmpty()) {
-            list.add(buffer.toString());
+        if (tokenStart < len) {
+            list.add(text.substring(tokenStart, len));
         }
 
-        return list.toArray(new String[0]);
+        return list.toArray(N.EMPTY_STRING_ARRAY);
     }
 }

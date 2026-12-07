@@ -49,8 +49,8 @@ import com.landawn.abacus.util.NamingPolicy;
 public @interface JsonXmlConfig {
 
     /**
-     * Specifies the naming policy to use when converting field names during serialization.
-     * This controls how Java field names are transformed into JSON/XML property names.
+     * Specifies the naming policy to use when converting field names during serialization and deserialization.
+     * This controls how Java field names are transformed into JSON/XML property names (and matched on input).
      *
      * <p><b>Common naming policies:</b></p>
      * <ul>
@@ -60,7 +60,7 @@ public @interface JsonXmlConfig {
      *   <li>{@code SCREAMING_SNAKE_CASE}: MY_FIELD_NAME</li>
      * </ul>
      *
-     * @return the naming policy to apply to field names during serialization
+     * @return the naming policy to apply to field names during serialization and deserialization
      */
     NamingPolicy namingPolicy() default NamingPolicy.CAMEL_CASE;
 
@@ -98,12 +98,13 @@ public @interface JsonXmlConfig {
      * serialization configuration in effect; it does not force ISO-8601 text. For example,
      * the default JSON/XML serialization configuration writes legacy date values as epoch milliseconds.
      *
-     * <p>Legacy {@link java.util.Date}, {@link java.util.Calendar}, and {@code java.sql} date/time
-     * fields use {@link java.text.SimpleDateFormat} pattern syntax. {@code java.time.LocalDateTime},
-     * {@code LocalDate}, {@code LocalTime}, and {@code ZonedDateTime} fields use
-     * {@link java.time.format.DateTimeFormatter} pattern syntax. When Joda-Time is present,
+     * <p>Legacy {@link java.util.Date}, {@link java.util.Calendar}, and {@link java.sql.Timestamp}
+     * fields use {@link java.text.SimpleDateFormat} pattern syntax, while {@link java.sql.Date},
+     * {@link java.sql.Time}, {@code java.time.LocalDateTime}, {@code LocalDate}, {@code LocalTime},
+     * and {@code ZonedDateTime} fields use {@link java.time.format.DateTimeFormatter} pattern syntax.
+     * When Joda-Time is present,
      * {@code DateTime} and {@code MutableDateTime} fields use its {@code DateTimeFormat} syntax.
-     * {@code java.time.Instant} is not supported by this format option.</p>
+     * {@code java.time.Instant} and {@code java.time.OffsetDateTime} are not supported by this format option.</p>
      *
      * <p>The special value {@code "long"} reads and writes epoch milliseconds. It is not valid for
      * {@code java.time.LocalDate} or {@code java.time.LocalTime}.</p>
@@ -122,7 +123,7 @@ public @interface JsonXmlConfig {
     String dateFormat() default "";
 
     /**
-     * Specifies the time zone to use for date/time serialization.
+     * Specifies the time zone to use for date/time serialization and deserialization.
      * If empty, the system default time zone is used.
      *
      * <p>This ensures consistent date/time representation across different environments.
@@ -147,8 +148,9 @@ public @interface JsonXmlConfig {
     String timeZone() default "";
 
     /**
-     * Specifies the number format pattern to use for numeric values during serialization.
-     * If empty, numbers are serialized using their default string representation.
+     * Specifies the number format pattern to use for numeric values during serialization and deserialization
+     * (using {@link java.util.Locale#ROOT} decimal symbols).
+     * If empty, numbers use their default representation.
      *
      * <p>This is particularly useful for controlling decimal precision and formatting
      * of monetary values or scientific notations.</p>

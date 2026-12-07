@@ -133,6 +133,20 @@ public class NameUtilTest extends TestBase {
     public void testCacheName_Null() {
         Assertions.assertNull(NameUtil.cacheName(null, false));
         Assertions.assertNull(NameUtil.cacheName(null, true));
+        Assertions.assertNull(NameUtil.getCachedName(null));
+        Assertions.assertFalse(NameUtil.isCachedName(null));
+    }
+
+    @Test
+    public void testIsCanonicalNameEmptyParentAndDots() {
+        Assertions.assertFalse(NameUtil.isCanonicalName("", ".hidden"));
+        Assertions.assertFalse(NameUtil.isCanonicalName("", "."));
+        Assertions.assertFalse(NameUtil.isCanonicalName("", ""));
+        Assertions.assertFalse(NameUtil.isCanonicalName("", "simpleName"));
+        Assertions.assertFalse(NameUtil.isCanonicalName("com.example", "com.example.Person.firstName"));
+        Assertions.assertFalse(NameUtil.isCanonicalName("User", "Role.name"));
+        Assertions.assertTrue(NameUtil.isCanonicalName("a", "a."));
+        Assertions.assertTrue(NameUtil.isCanonicalName("..", "..."));
     }
 
     @Test

@@ -51,13 +51,22 @@ public class Tuple7Type<T1, T2, T3, T4, T5, T6, T7> extends AbstractTupleType<Tu
      * @param t7TypeName the name of the seventh element type
      * @throws IllegalArgumentException if a supplied type name is {@code null}, blank, or structurally invalid.
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     Tuple7Type(final String t1TypeName, final String t2TypeName, final String t3TypeName, final String t4TypeName, final String t5TypeName,
             final String t6TypeName, final String t7TypeName) throws IllegalArgumentException {
-        super(getTypeName(t1TypeName, t2TypeName, t3TypeName, t4TypeName, t5TypeName, t6TypeName, t7TypeName, false),
-                getTypeName(t1TypeName, t2TypeName, t3TypeName, t4TypeName, t5TypeName, t6TypeName, t7TypeName, true), (Class) Tuple7.class,
-                List.of(TypeFactory.getType(t1TypeName), TypeFactory.getType(t2TypeName), TypeFactory.getType(t3TypeName), TypeFactory.getType(t4TypeName),
-                        TypeFactory.getType(t5TypeName), TypeFactory.getType(t6TypeName), TypeFactory.getType(t7TypeName)));
+        this(TypeFactory.getType(t1TypeName), TypeFactory.getType(t2TypeName), TypeFactory.getType(t3TypeName), TypeFactory.getType(t4TypeName),
+                TypeFactory.getType(t5TypeName), TypeFactory.getType(t6TypeName), TypeFactory.getType(t7TypeName));
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private Tuple7Type(final Type<T1> t1Type, final Type<T2> t2Type, final Type<T3> t3Type, final Type<T4> t4Type, final Type<T5> t5Type, final Type<T6> t6Type,
+            final Type<T7> t7Type) {
+        super(ClassUtil.getCanonicalClassName(Tuple7.class) + SK.LESS_THAN + t1Type.name() + SK.COMMA_SPACE + t2Type.name() + SK.COMMA_SPACE + t3Type.name()
+                + SK.COMMA_SPACE + t4Type.name() + SK.COMMA_SPACE + t5Type.name() + SK.COMMA_SPACE + t6Type.name() + SK.COMMA_SPACE + t7Type.name()
+                + SK.GREATER_THAN,
+                ClassUtil.getSimpleClassName(Tuple7.class) + SK.LESS_THAN + t1Type.declaringName() + SK.COMMA_SPACE + t2Type.declaringName() + SK.COMMA_SPACE
+                        + t3Type.declaringName() + SK.COMMA_SPACE + t4Type.declaringName() + SK.COMMA_SPACE + t5Type.declaringName() + SK.COMMA_SPACE
+                        + t6Type.declaringName() + SK.COMMA_SPACE + t7Type.declaringName() + SK.GREATER_THAN,
+                (Class) Tuple7.class, List.of(t1Type, t2Type, t3Type, t4Type, t5Type, t6Type, t7Type));
     }
 
     /**
@@ -85,8 +94,8 @@ public class Tuple7Type<T1, T2, T3, T4, T5, T6, T7> extends AbstractTupleType<Tu
      * @param t5TypeName the type name of the fifth element
      * @param t6TypeName the type name of the sixth element
      * @param t7TypeName the type name of the seventh element
-     * @param isDeclaringName if {@code true}, returns the declaring name (simple class names);
-     *                        if {@code false}, returns the full canonical name
+     * @param isDeclaringName if {@code true}, formats {@code Tuple7<t1Type.declaringName(), ...>};
+     *                        if {@code false}, formats {@code com.landawn.abacus.util.Tuple.Tuple7<t1Type.name(), ...>}
      * @return the formatted type name string
      * @throws IllegalArgumentException if a supplied type name is {@code null}, blank, or structurally invalid.
      */

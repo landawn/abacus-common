@@ -14,14 +14,18 @@
 
 package com.landawn.abacus.type;
 
+import java.io.IOException;
 import java.sql.CallableStatement;
 import java.sql.NClob;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.Objects;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.UncheckedSQLException;
+import com.landawn.abacus.parser.JsonXmlSerConfig;
+import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.Strings;
 
@@ -59,8 +63,15 @@ public class NClobType extends AbstractType<NClob> {
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}.
      */
     NClobType(final Class<? extends NClob> targetClass) throws IllegalArgumentException {
-        super(ClassUtil.getSimpleClassName(targetClass));
+        super(resolveTypeName(targetClass));
         this.clazz = (Class<NClob>) targetClass;
+    }
+
+    // Fix (review 2026-11-26): an anonymous implementation has an empty simple name, which gave this handler an empty
+    // name(); fall back to the class name, as ClobType does.
+    private static String resolveTypeName(final Class<? extends NClob> targetClass) {
+        final String simpleName = ClassUtil.getSimpleClassName(targetClass);
+        return simpleName.isEmpty() ? targetClass.getName() : simpleName;
     }
 
     /**
@@ -96,6 +107,9 @@ public class NClobType extends AbstractType<NClob> {
 
         try {
             final long len = x.length();
+            if (len < 0) {
+                throw new SQLException("Negative NClob length: " + len);
+            }
             if (len > Integer.MAX_VALUE) {
                 throw new UnsupportedOperationException("NClob too large to convert to String: " + len + " characters");
             }
@@ -223,5 +237,71 @@ public class NClobType extends AbstractType<NClob> {
     @Override
     public void set(final CallableStatement statement, final String parameterName, final NClob x) throws NullPointerException, SQLException {
         statement.setNClob(parameterName, x);
+    }
+
+    /**
+     * Appends the text content of a {@link NClob} value to the given {@link Appendable}.
+     * Validates that {@code appendable} is non-null before reading, so a {@code null} destination fails with
+     * {@link NullPointerException} without reading or freeing the {@code NClob}. Writes {@code "null"} when {@code x} is
+     * {@code null}; otherwise appends {@link #stringOf(NClob)}, which reads the content and then frees {@code x}.
+     *
+     * @param appendable the target {@link Appendable}; must not be {@code null}
+     * @param x the {@link NClob} value to append; may be {@code null}
+     * @throws NullPointerException if {@code appendable} is {@code null}
+     * @throws IOException if writing to {@code appendable} fails
+     * @throws com.landawn.abacus.exception.UncheckedSQLException if reading or freeing {@code x} fails
+     * @throws UnsupportedOperationException if the NCLOB length exceeds {@link Integer#MAX_VALUE} characters
+     */
+    @Override
+    public void appendTo(final Appendable appendable, final NClob x) throws NullPointerException, IOException {
+        // Validate destination before reading so a null appendable does not free the caller's NClob locator.
+        Objects.requireNonNull(appendable);
+
+        if (x == null) {
+            appendable.append(NULL_STRING);
+        } else {
+            appendable.append(stringOf(x));
+        }
+    }
+
+    /**
+     * Writes the text content of a {@link NClob} value to the given {@link CharacterWriter} as a string, quoted and
+     * escaped per {@code config}. Validates that {@code writer} is non-null and reads {@link #stringOf(NClob)} (which frees
+     * {@code x}) before emitting an opening quote, so a {@code null} writer does not free the {@code NClob} and a read
+     * failure leaves no unmatched quote. Writes {@code null} when {@code x} is {@code null} or its content is {@code null}.
+     *
+     * @param writer the target {@link CharacterWriter}; must not be {@code null}
+     * @param x the {@link NClob} value to write; may be {@code null}
+     * @param config the serialization configuration; may be {@code null} (no quotation)
+     * @throws NullPointerException if {@code writer} is {@code null}
+     * @throws IOException if writing to {@code writer} fails
+     * @throws com.landawn.abacus.exception.UncheckedSQLException if reading or freeing {@code x} fails
+     * @throws UnsupportedOperationException if the NCLOB length exceeds {@link Integer#MAX_VALUE} characters
+     */
+    @Override
+    public void serializeTo(final CharacterWriter writer, final NClob x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
+        // Validate writer and read the NClob before emitting an opening quote so failures neither free the
+        // locator on a null writer nor leave an unmatched quote in the destination.
+        Objects.requireNonNull(writer);
+
+        if (x == null) {
+            writer.write(NULL_CHAR_ARRAY);
+        } else {
+            final String str = stringOf(x);
+
+            if (str == null) {
+                writer.write(NULL_CHAR_ARRAY);
+            } else {
+                final char ch = config == null ? 0 : config.getStringQuotation();
+
+                if (ch == 0) {
+                    Utils.writeStringContent(writer, str, ch);
+                } else {
+                    writer.write(ch);
+                    Utils.writeStringContent(writer, str, ch);
+                    writer.write(ch);
+                }
+            }
+        }
     }
 }

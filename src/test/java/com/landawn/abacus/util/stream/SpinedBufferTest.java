@@ -15,6 +15,7 @@ import com.landawn.abacus.util.DoubleList;
 import com.landawn.abacus.util.IntIterator;
 import com.landawn.abacus.util.LongIterator;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.ObjIterator;
 
 public class SpinedBufferTest extends TestBase {
 
@@ -737,4 +738,58 @@ public class SpinedBufferTest extends TestBase {
         }
     }
     // ---- perf review 2026-09-26 G105 end ----
+
+    @Test
+    public void testWave7Fixes_multiChunkIteratorsStaticAndBulkOps() {
+        final SpinedBuffer<String> objBuf = new SpinedBuffer<>();
+        final SpinedBuffer.OfInt intBuf = new SpinedBuffer.OfInt();
+        final SpinedBuffer.OfLong longBuf = new SpinedBuffer.OfLong();
+        final SpinedBuffer.OfDouble doubleBuf = new SpinedBuffer.OfDouble();
+
+        final int n = 100;
+        for (int i = 0; i < n; i++) {
+            objBuf.add("s" + i);
+            intBuf.add(i);
+            longBuf.add(i * 10L);
+            doubleBuf.add(i + 0.25);
+        }
+
+        final ObjIterator<String> oi = (ObjIterator<String>) objBuf.iterator();
+        final IntIterator ii = intBuf.iterator();
+        final LongIterator li = longBuf.iterator();
+        final DoubleIterator di = doubleBuf.iterator();
+
+        // Multi-chunk iterators must be static (no synthetic outer reference this$0/this$1)
+        for (final Object it : new Object[] { oi, ii, li, di }) {
+            for (final java.lang.reflect.Field f : it.getClass().getDeclaredFields()) {
+                Assertions.assertFalse(f.getName().startsWith("this$"), "Unexpected enclosing capture on " + it.getClass().getName() + ": " + f.getName());
+            }
+        }
+
+        // Partial consume + bulk toArray/toList/count
+        Assertions.assertEquals("s0", oi.next());
+        Assertions.assertEquals(n - 1, oi.toArray(new String[0]).length);
+        Assertions.assertEquals(0L, oi.count());
+
+        Assertions.assertEquals(0, ii.nextInt());
+        final int[] intRest = ii.toArray();
+        Assertions.assertEquals(n - 1, intRest.length);
+        Assertions.assertEquals(1, intRest[0]);
+        Assertions.assertEquals(n - 1, intRest[n - 2]);
+        Assertions.assertEquals(0L, ii.count());
+
+        Assertions.assertEquals(0L, li.nextLong());
+        Assertions.assertEquals(n - 1, li.toList().size());
+        Assertions.assertEquals(0L, li.count());
+
+        Assertions.assertEquals(0.25, di.nextDouble());
+        Assertions.assertEquals(n - 1, di.toList().size());
+        Assertions.assertEquals(0L, di.count());
+
+        // Fresh count() in O(1)
+        Assertions.assertEquals(n, ((ObjIterator<String>) objBuf.iterator()).count());
+        Assertions.assertEquals(n, intBuf.iterator().count());
+        Assertions.assertEquals(n, longBuf.iterator().count());
+        Assertions.assertEquals(n, doubleBuf.iterator().count());
+    }
 }

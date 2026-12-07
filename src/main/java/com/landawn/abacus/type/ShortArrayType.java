@@ -123,22 +123,43 @@ public final class ShortArrayType extends ObjectArrayType<Short> {
 
         final String[] elements = split(str);
         final int len = elements.length;
+
+        if (len == 0) {
+            return N.EMPTY_SHORT_OBJ_ARRAY;
+        }
+
         final Short[] array = new Short[len];
 
-        if (len > 0) {
-            for (int i = 0; i < len; i++) {
-                if (elements[i].length() == 4 && elements[i].equals(NULL_STRING)) {
-                    array[i] = null;
-                } else {
-                    // A quoted element (["1", 2]) is read like an unquoted one, as Long[], the primitive arrays and
-                    // N.fromJson do; it can contain JSON escapes. The helper leaves empty quoted tokens intact so they
-                    // still fail instead of becoming null.
-                    array[i] = elementType.valueOf(jsonElementContent(elements[i]));
-                }
+        for (int i = 0; i < len; i++) {
+            if (elements[i].length() == 4 && elements[i].equals(NULL_STRING)) {
+                array[i] = null;
+            } else {
+                // A quoted element (["1", 2]) is read like an unquoted one, as Long[], the primitive arrays and
+                // N.fromJson do; it can contain JSON escapes. The helper leaves empty quoted tokens intact so they
+                // still fail instead of becoming null.
+                array[i] = elementType.valueOf(jsonElementContent(elements[i]));
             }
         }
 
         return array;
+    }
+
+    /**
+     * Converts an object to a {@code Short[]}, cloning an existing {@code Short[]} directly.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return a cloned {@code Short[]} if {@code obj} is already a {@code Short[]}, the parsed array otherwise, or {@code null} if {@code obj} is {@code null}
+     */
+    @MayReturnNull
+    @Override
+    public Short[] valueOf(final Object obj) {
+        if (obj == null) {
+            return null; // NOSONAR
+        } else if (obj instanceof Short[] array) {
+            return array.clone();
+        }
+
+        return super.valueOf(obj);
     }
 
     /**
@@ -154,10 +175,8 @@ public final class ShortArrayType extends ObjectArrayType<Short> {
      * }</pre>
      *
      * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} produces the JSON/XML
-     * serialized form (applying string quotation and character escaping per the serialization config) and is used by the
-     * JSON/XML serializers.
+     * <b>appendTo vs. serializeTo:</b> both methods use the same bracket-enclosed scalar-element syntax for
+     * {@code Short[]} values; {@code serializeTo} writes to a {@code CharacterWriter} for serializer pipelines.
      *
      * @param appendable the Appendable to write to (e.g., StringBuilder, Writer)
      * @param x the Short array to append
@@ -177,6 +196,40 @@ public final class ShortArrayType extends ObjectArrayType<Short> {
     public void appendTo(final Appendable appendable, final Short[] x) throws NullPointerException, IOException {
         if (x == null) {
             appendable.append(NULL_STRING);
+        } else if (appendable instanceof StringBuilder sb) {
+            sb.append(SK._BRACKET_L);
+
+            for (int i = 0, len = x.length; i < len; i++) {
+                if (i > 0) {
+                    sb.append(ELEMENT_SEPARATOR);
+                }
+
+                if (x[i] == null) {
+                    sb.append(NULL_STRING);
+                } else {
+                    sb.append(x[i].intValue());
+                }
+            }
+
+            sb.append(SK._BRACKET_R);
+        } else if (appendable instanceof StringBuffer sb) {
+            sb.append(SK._BRACKET_L);
+
+            for (int i = 0, len = x.length; i < len; i++) {
+                if (i > 0) {
+                    sb.append(ELEMENT_SEPARATOR);
+                }
+
+                if (x[i] == null) {
+                    sb.append(NULL_STRING);
+                } else {
+                    sb.append(x[i].intValue());
+                }
+            }
+
+            sb.append(SK._BRACKET_R);
+        } else if (appendable instanceof CharacterWriter writer) {
+            serializeTo(writer, x, null);
         } else {
             appendable.append(SK._BRACKET_L);
 
@@ -214,14 +267,11 @@ public final class ShortArrayType extends ObjectArrayType<Short> {
      * }</pre>
      *
      * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
-     * {@code CharacterWriter}, applying string quotation and character escaping according to the supplied serialization
-     * config (a {@code null} config means no surrounding quotation). It is the streaming counterpart of {@code stringOf}
-     * and is invoked by the JSON/XML serializers.
+     * This method is specifically designed for JSON/XML serialization: it writes numeric literals and {@code null}
+     * elements directly to the {@code CharacterWriter}, forwarding {@code config} to the {@code Short} element handler.
      * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and escaped),
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
+     * <b>serializeTo vs. appendTo:</b> both methods use the same bracket-enclosed scalar-element syntax for
+     * {@code Short[]} values; {@code serializeTo} writes to a {@code CharacterWriter} for serializer pipelines.
      *
      * @param writer the CharacterWriter to write to
      * @param x the Short array to write

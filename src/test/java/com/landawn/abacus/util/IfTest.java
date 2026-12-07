@@ -215,4 +215,41 @@ public class IfTest extends TestBase {
         assertSame(If.OrElse.TRUE, If.OrElse.TRUE);
         assertTrue(If.OrElse.TRUE != If.OrElse.FALSE);
     }
+
+    @Test
+    public void testOrElseDoNothingAndNullExceptionSupplier() {
+        assertDoesNotThrow(() -> If.is(true).thenDoNothing().orElseDoNothing());
+        assertDoesNotThrow(() -> If.is(false).thenDoNothing().orElseDoNothing());
+
+        assertThrows(NullPointerException.class, () -> If.is(true).thenThrow(() -> null));
+        assertSame(If.OrElse.FALSE, If.is(false).thenThrow(() -> null));
+
+        assertDoesNotThrow(() -> If.is(true).thenDoNothing().orElseThrow(() -> null));
+        assertThrows(NullPointerException.class, () -> If.is(false).thenDoNothing().orElseThrow(() -> null));
+
+        assertFalse(If.notEmpty((CharSequence) null).b);
+        assertFalse(If.notEmpty((boolean[]) null).b);
+        assertTrue(If.notEmpty(new boolean[] { false }).b);
+        assertFalse(If.notEmpty((char[]) null).b);
+        assertTrue(If.notEmpty(new char[] { 'x' }).b);
+        assertFalse(If.notEmpty((byte[]) null).b);
+        assertTrue(If.notEmpty(new byte[] { 1 }).b);
+        assertFalse(If.notEmpty((short[]) null).b);
+        assertTrue(If.notEmpty(new short[] { 1 }).b);
+        assertFalse(If.notEmpty((long[]) null).b);
+        assertTrue(If.notEmpty(new long[] { 1L }).b);
+        assertFalse(If.notEmpty((float[]) null).b);
+        assertTrue(If.notEmpty(new float[] { 1.0f }).b);
+        assertFalse(If.notEmpty((double[]) null).b);
+        assertTrue(If.notEmpty(new double[] { 1.0d }).b);
+        assertFalse(If.notEmpty((Object[]) null).b);
+        assertTrue(If.notEmpty(new Object[] { "a" }).b);
+        assertFalse(If.notEmpty((Map<?, ?>) null).b);
+        assertTrue(If.notEmpty(Map.of("k", "v")).b);
+        assertFalse(If.notEmpty((Multimap<?, ?, ?>) null).b);
+
+        // Unicode whitespace (U+2000 EN QUAD) is recognized by Character.isWhitespace(int)
+        assertTrue(If.isBlank("\u2000").b);
+        assertFalse(If.notBlank("\u2000").b);
+    }
 }

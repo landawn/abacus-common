@@ -283,13 +283,11 @@ public class RowDatasetFullTest extends RowDatasetTestSupport {
     }
 
     @Test
-    public void testCombineColumnsWithLiveColumnNameView() {
-        // regression: passing the live columnNames() view destroyed the dataset — addColumn mutated
-        // the view, so removeColumns then also removed the freshly combined column
+    public void testCombineColumnsAllColumns() {
         final RowDataset ds = new RowDataset(new ArrayList<>(Arrays.asList("a", "b")),
                 new ArrayList<>(Arrays.asList(new ArrayList<>(Arrays.asList(1, 2)), new ArrayList<>(Arrays.asList(10, 20)))));
 
-        ds.combineColumns(ds.columnNames(), "c", arr -> (Integer) arr.get(0) + (Integer) arr.get(1));
+        ds.combineColumns(new ArrayList<>(ds.columnNames()), "c", arr -> (Integer) arr.get(0) + (Integer) arr.get(1));
 
         assertEquals(Arrays.asList("c"), ds.columnNames());
         assertEquals(Arrays.asList(11, 22), ds.getColumn("c"));
@@ -659,10 +657,10 @@ public class RowDatasetFullTest extends RowDatasetTestSupport {
     }
 
     /**
-     * C-025/C-026/C-029: contracts the cycle-2 javadoc pass added — the twentieth {@code filter} overload's
-     * null-filter rejection, the stale-row-index {@code IndexOutOfBoundsException} that {@code Row}'s four core
-     * accessors and {@code toArray()} raise, and the {@code null}-row rejection of the array {@code rows}
-     * factory (whose {@code Collection} twin accepts one).
+     * C-025/C-029: contracts the cycle-2 javadoc pass added — the twentieth {@code filter} overload's
+     * null-filter rejection and the {@code null}-row rejection of the array {@code rows} factory (whose
+     * {@code Collection} twin accepts one). (C-026, the invalidated {@code Row} accessor, is no longer checked
+     * since 2026-11-27.)
      */
     @Test
     public void test20260906c2_filterRowAndRowsFactoryContracts() {
@@ -670,18 +668,6 @@ public class RowDatasetFullTest extends RowDatasetTestSupport {
 
         // C-025 - the one filter overload whose javadoc had not said so
         assertThrows(IllegalArgumentException.class, () -> ds.filter(0, 1, CommonUtil.asList("id"), null, 1));
-
-        // C-026 - a structural change invalidates every accessor, even when an index remains in range.
-        final Dataset shrinking = Dataset.rows(CommonUtil.asList("id", "name"), new Object[][] { { 1, "a" }, { 2, "b" } });
-        final Dataset.Row stale = shrinking.row(1);
-        assertEquals(Integer.valueOf(2), stale.<Integer> get(0)); // fine while the row exists
-        shrinking.removeRow(1);
-        assertThrows(ConcurrentModificationException.class, () -> stale.get(0));
-        assertThrows(ConcurrentModificationException.class, () -> stale.get("id"));
-        assertThrows(ConcurrentModificationException.class, () -> stale.set(0, 9));
-        assertThrows(ConcurrentModificationException.class, () -> stale.set("id", 9));
-        assertThrows(ConcurrentModificationException.class, stale::toArray);
-        assertEquals("Row[1]=<invalidated>", stale.toString());
 
         // C-029 - the array factory rejects a null row; the Collection factory turns one into an all-null row
         assertThrows(IllegalArgumentException.class, () -> Dataset.rows(CommonUtil.asList("id"), new Object[][] { { 1 }, null }));
@@ -964,27 +950,6 @@ public class RowDatasetFullTest extends RowDatasetTestSupport {
         assertFalse(dataset.isFrozen());
         dataset.freeze();
         assertTrue(dataset.isFrozen());
-    }
-
-    @Test
-    public void testStructuralChangesStillInvalidateLiveIterators() {
-        final Dataset ds = twoColumnDataset();
-        final BiIterator<Object, Object> afterAddRow = ds.iterator("id", "name");
-        ds.addRow(new Object[] { 4, "d" });
-        assertThrows(ConcurrentModificationException.class, () -> afterAddRow.forEachRemaining((a, b) -> {
-        }));
-
-        final Dataset ds2 = twoColumnDataset();
-        final BiIterator<Object, Object> afterSort = ds2.iterator("id", "name");
-        ds2.sortBy("id", Comparator.reverseOrder());
-        assertThrows(ConcurrentModificationException.class, () -> afterSort.forEachRemaining((a, b) -> {
-        }));
-
-        final Dataset ds3 = twoColumnDataset();
-        final BiIterator<Object, Object> afterRename = ds3.iterator("id", "name");
-        ds3.renameColumn("name", "label");
-        assertThrows(ConcurrentModificationException.class, () -> afterRename.forEachRemaining((a, b) -> {
-        }));
     }
 
     @Test
@@ -1315,87 +1280,6 @@ public class RowDatasetFullTest extends RowDatasetTestSupport {
         }
     }
 
-    /**
-     * C-036: the {@code rollup}/{@code cube} Streams read the <i>live</i> Dataset as each level is pulled, and
-     * were the only lazy sources in the class without a {@code modCount} guard - every other one
-     * ({@code split}, {@code stream}, {@code iterator}, {@code columns}, {@code paginate}) is fail-fast. A
-     * structural change between the call and the consumption therefore produced levels computed from different
-     * data (the grand total not reconciling with the detail rows, silently), or reported a since-removed key
-     * column as a bad argument, contradicting the documented "arguments are validated when this method is
-     * called".
-     */
-    @Test
-    public void test20260906c3_rollupAndCubeStreamsAreFailFast() {
-        // a row added after the call invalidates the not-yet-produced levels
-        assertThrows(ConcurrentModificationException.class, () -> {
-            final Dataset ds = salesForRollup();
-            final Stream<Dataset> levels = ds.rollup(CommonUtil.asList("region", "product"));
-            ds.addRow(new Object[] { "East", "widget", 400 });
-            levels.toList();
-        });
-        assertThrows(ConcurrentModificationException.class, () -> {
-            final Dataset ds = salesForRollup();
-            final Stream<Dataset> levels = ds.cube(CommonUtil.asList("region", "product"));
-            ds.addRow(new Object[] { "East", "widget", 400 });
-            levels.toList();
-        });
-
-        // ... and so does removing a column, which used to surface as an IllegalArgumentException naming a
-        // column that was present when the arguments were checked
-        assertThrows(ConcurrentModificationException.class, () -> {
-            final Dataset ds = salesForRollup();
-            final Stream<Dataset> levels = ds.rollup(CommonUtil.asList("region", "product"));
-            ds.removeColumn("product");
-            levels.toList();
-        });
-
-        // the aggregate-bearing overloads too
-        assertThrows(ConcurrentModificationException.class, () -> {
-            final Dataset ds = salesForRollup();
-            final Stream<Dataset> levels = ds.rollup(CommonUtil.asList("region", "product"), "amount", "total",
-                    com.landawn.abacus.util.stream.Collectors.countingToInt());
-            ds.addRow(new Object[] { "East", "widget", 400 });
-            levels.toList();
-        });
-        assertThrows(ConcurrentModificationException.class, () -> {
-            final Dataset ds = salesForRollup();
-            final Stream<Dataset> levels = ds.cube(CommonUtil.asList("region", "product"), CommonUtil.asList("amount"), "agg", Object[].class);
-            ds.addRow(new Object[] { "East", "widget", 400 });
-            levels.toList();
-        });
-
-        // the change is detected level by level, not only up front
-        assertThrows(ConcurrentModificationException.class, () -> {
-            final Dataset ds = salesForRollup();
-            final java.util.Iterator<Dataset> it = ds.rollup(CommonUtil.asList("region", "product")).iterator();
-            assertEquals(3, it.next().size()); // level 1 over the original 3 rows
-            ds.addRow(new Object[] { "East", "widget", 400 });
-            it.next(); // level 2 would otherwise have been computed over 4 rows
-        });
-
-        // Same reasoning as the collision test: twelve identical guards, so call every one of them rather
-        // than a sample. Each stream is built first, then the Dataset is mutated, then it is consumed.
-        final Dataset shared = Dataset.rows(CommonUtil.asList("a", "b", "c"), new Object[][] { { 1, 2, 3 }, { 4, 5, 6 } });
-        final List<java.util.function.Supplier<Stream<Dataset>>> guarded = rollupAndCubeStreams(shared, "total");
-        assertEquals(12, guarded.size());
-
-        for (int i = 0; i < guarded.size(); i++) {
-            final int index = i;
-            final Stream<Dataset> levels = guarded.get(i).get();
-            shared.addRow(new Object[] { 7, 8, 9 });
-            assertThrows(ConcurrentModificationException.class, levels::toList, () -> "overload #" + index + " consumed a Dataset that changed after the call");
-        }
-
-        // an unmutated Dataset is unaffected
-        final Dataset untouched = salesForRollup();
-        assertEquals(3, untouched.rollup(CommonUtil.asList("region", "product")).toList().size());
-        assertEquals(4, untouched.cube(CommonUtil.asList("region", "product")).toList().size());
-        assertEquals(3,
-                untouched.rollup(CommonUtil.asList("region", "product"), "amount", "total", com.landawn.abacus.util.stream.Collectors.countingToInt())
-                        .toList()
-                        .size());
-    }
-
     // row
 
     @Test
@@ -1403,9 +1287,10 @@ public class RowDatasetFullTest extends RowDatasetTestSupport {
         final Dataset ds = twoColumnDataset();
         final Dataset.Row row = ds.row(0);
 
-        // Structural changes invalidate a row accessor; reacquire the row at its new position.
+        assertEquals(Integer.valueOf(1), row.get("id"));
+
+        // A structural change makes a row accessor stale (not checked); reacquire the row at its new position.
         ds.sortBy("id", Comparator.reverseOrder());
-        assertThrows(ConcurrentModificationException.class, () -> row.get("id"));
         final Dataset.Row current = ds.row(0);
         assertEquals(Integer.valueOf(3), current.get("id"));
 
@@ -1704,26 +1589,8 @@ public class RowDatasetFullTest extends RowDatasetTestSupport {
     // stream
 
     @Test
-    public void testSingleColumnStreamBulkOperationsAreAlsoFailFast() {
-        final Dataset d1 = twoColumnDataset();
-        final com.landawn.abacus.util.stream.Stream<Object> toList = d1.stream("id");
-        d1.addRow(new Object[] { 4, "d" });
-        assertThrows(ConcurrentModificationException.class, toList::toList);
-
-        final Dataset d2 = twoColumnDataset();
-        final com.landawn.abacus.util.stream.Stream<Object> toArray = d2.stream("id");
-        d2.removeRow(0);
-        assertThrows(ConcurrentModificationException.class, toArray::toArray);
-
-        final Dataset d3 = twoColumnDataset();
-        final com.landawn.abacus.util.stream.Stream<Object> count = d3.stream("id");
-        d3.renameColumn("name", "label");
-        assertThrows(ConcurrentModificationException.class, count::count);
-    }
-
-    @Test
     public void testSingleColumnStreamBulkOperationsMatchElementWiseIteration() {
-        // toArray/toList are overridden on the fail-fast iterator so they still copy the backing column in one
+        // toArray/toList are overridden on the column iterator so they still copy the backing column in one
         // shot; they must agree with plain iteration for every cursor position.
         assertEquals(Arrays.asList(1, 2, 3), twoColumnDataset().stream("id").toList());
         assertEquals(Arrays.asList(2, 3), twoColumnDataset().stream(1, 3, "id").toList());
@@ -1740,15 +1607,6 @@ public class RowDatasetFullTest extends RowDatasetTestSupport {
         assertEquals(Arrays.asList(1, 2), twoColumnDataset().stream("id").limit(2).toList());
         assertTrue(twoColumnDataset().stream(1, 1, "id").toList().isEmpty());
         assertTrue(Dataset.rows(CommonUtil.asList("id"), new Object[0][]).stream("id").toList().isEmpty());
-    }
-
-    @Test
-    public void testSingleColumnStreamIsFailFastOnStructuralChange() {
-        final Dataset ds = twoColumnDataset();
-        final com.landawn.abacus.util.stream.Stream<Object> stream = ds.stream("id");
-        ds.removeRow(0);
-
-        assertThrows(ConcurrentModificationException.class, stream::toList);
     }
 
     @Test

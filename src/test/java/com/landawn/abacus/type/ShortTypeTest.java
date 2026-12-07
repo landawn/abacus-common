@@ -38,30 +38,28 @@ public class ShortTypeTest extends TestBase {
     public void test_get_ResultSet_byIndex() throws SQLException {
         ResultSet rs = mock(ResultSet.class);
 
-        // Test with value
-        when(rs.getShort(1)).thenReturn((short) 42);
-        when(rs.wasNull()).thenReturn(false);
+        when(rs.getObject(1)).thenReturn((short) 42);
         assertEquals((short) 42, shortType.get(rs, 1));
 
-        // Test with null
-        when(rs.getShort(2)).thenReturn((short) 0);
-        when(rs.wasNull()).thenReturn(true);
+        when(rs.getObject(2)).thenReturn(null);
         assertNull(shortType.get(rs, 2));
+
+        when(rs.getObject(3)).thenReturn(40_000);
+        assertThrows(ArithmeticException.class, () -> shortType.get(rs, 3));
     }
 
     @Test
     public void test_get_ResultSet_byLabel() throws SQLException {
         ResultSet rs = mock(ResultSet.class);
 
-        // Test with value
-        when(rs.getShort("shortCol")).thenReturn((short) 99);
-        when(rs.wasNull()).thenReturn(false);
+        when(rs.getObject("shortCol")).thenReturn((short) 99);
         assertEquals((short) 99, shortType.get(rs, "shortCol"));
 
-        // Test with null
-        when(rs.getShort("nullCol")).thenReturn((short) 0);
-        when(rs.wasNull()).thenReturn(true);
+        when(rs.getObject("nullCol")).thenReturn(null);
         assertNull(shortType.get(rs, "nullCol"));
+
+        when(rs.getObject("overflowCol")).thenReturn(65_536L);
+        assertThrows(ArithmeticException.class, () -> shortType.get(rs, "overflowCol"));
     }
 
     @Test

@@ -1805,4 +1805,247 @@ public class HttpClientTest extends TestBase {
         final Object result = client.post(wrapper, HttpSettings.create().setContentFormat(ContentFormat.KRYO), LinkedHashMap.class);
         assertEquals(wrapper, result);
     }
+
+    @Test
+    public void testContentFormatLayeringAndOptOut() {
+        final HttpClient gzipJsonClient = HttpClient.create(baseUrl2 + "/echo", 4, 5_000, 5_000,
+                HttpSettings.create().setContentFormat(ContentFormat.JSON_GZIP));
+        // Per-request plain text Content-Type opts out of client's JSON_GZIP format instead of falling back to JSON_GZIP.
+        assertEquals(ContentFormat.NONE, gzipJsonClient.getContentFormat(HttpSettings.create().setContentType("text/plain")));
+
+        final HttpClient xmlClient = HttpClient.create(baseUrl2 + "/echo", 4, 5_000, 5_000, HttpSettings.create().setContentFormat(ContentFormat.XML));
+        // Per-request compression-only format combines with client's XML media type.
+        assertEquals(ContentFormat.XML_GZIP, xmlClient.getContentFormat(HttpSettings.create().setContentFormat(ContentFormat.GZIP)));
+        assertEquals(ContentFormat.XML_GZIP, xmlClient.getContentFormat(HttpSettings.create().setContentEncoding("gzip")));
+        // A per-request Content-Type next to a compression-only format keeps its media type (it must not fall back to JSON).
+        assertEquals(ContentFormat.XML_GZIP,
+                xmlClient.getContentFormat(HttpSettings.create().setContentFormat(ContentFormat.GZIP).setContentType("application/xml")));
+        final HttpClient jsonClient = HttpClient.create(baseUrl2 + "/echo", 4, 5_000, 5_000, HttpSettings.create().setContentFormat(ContentFormat.JSON));
+        assertEquals(ContentFormat.XML_GZIP,
+                jsonClient.getContentFormat(HttpSettings.create().setContentFormat(ContentFormat.GZIP).setContentType("application/xml")));
+        assertEquals(ContentFormat.JSON_GZIP, jsonClient.getContentFormat(HttpSettings.create().setContentFormat(ContentFormat.GZIP)));
+
+        // The same GZIP + XML settings as client defaults (no per-request override) must also serialize as XML.
+        final HttpClient gzipXmlDefaultsClient = HttpClient.create(baseUrl2 + "/echo", 4, 5_000, 5_000,
+                HttpSettings.create().setContentFormat(ContentFormat.GZIP).setContentType("application/xml"));
+        assertEquals(ContentFormat.XML_GZIP, gzipXmlDefaultsClient.getContentFormat(null));
+        final Map<String, Object> body = new LinkedHashMap<>();
+        body.put("n", 3);
+        final byte[] wire = gzipXmlDefaultsClient.post(body, byte[].class);
+        final String echoed = new String(wire, java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue(echoed.startsWith("<"), echoed);
+        assertTrue(echoed.contains("<n>3</n>"), echoed);
+
+        final HttpClient gzipHeaderClient = HttpClient.create(baseUrl2 + "/echo", 4, 5_000, 5_000, HttpSettings.create().setContentEncoding("gzip"));
+        assertEquals(ContentFormat.XML_GZIP, gzipHeaderClient.getContentFormat(HttpSettings.create().setContentType("application/xml")));
+    }
+
+    // Buffered and compressed text bodies must complete the charset encoding: a stateful charset's final shift sequence
+    // and a trailing unpaired surrogate's replacement byte were lost because the encoder was only flushed, never closed.
+    @Test
+    public void testBufferedAndCompressedTextBodiesCompleteTheCharsetEncoding() {
+        final HttpClient client = HttpClient.create(baseUrl2 + "/echo");
+        final java.nio.charset.Charset iso2022jp = java.nio.charset.Charset.forName("ISO-2022-JP");
+
+        final String jp = "日";
+        final String loneSurrogate = "a\ud800";
+        final byte[] expectedJp = jp.getBytes(iso2022jp);
+        final byte[] expectedUtf8 = loneSurrogate.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+
+        for (final boolean gzip : new boolean[] { false, true }) {
+            for (final boolean streamed : new boolean[] { false, true }) {
+                final java.util.function.Function<String, HttpSettings> settings = contentType -> {
+                    final HttpSettings s = HttpSettings.create().streamRequestBody(streamed).setContentType(contentType);
+                    return gzip ? s.setContentEncoding("gzip") : s;
+                };
+                final String label = "gzip=" + gzip + ", streamed=" + streamed;
+
+                assertArrayEquals(expectedJp, client.post(jp, settings.apply("text/plain; charset=ISO-2022-JP"), byte[].class), label);
+                assertArrayEquals(expectedJp, client.post(new java.io.StringReader(jp), settings.apply("text/plain; charset=ISO-2022-JP"), byte[].class),
+                        label);
+                assertArrayEquals(expectedUtf8, client.post(loneSurrogate, settings.apply("text/plain; charset=UTF-8"), byte[].class), label);
+            }
+        }
+    }
+
+    @Test
+    public void testDoOutputFalseSkipsBodyAndPrimitiveVoidIsOneWay() {
+        final HttpClient client = HttpClient.create(baseUrl2 + "/echo");
+        assertTrue(client.isOneWayRequest(null, void.class, null, null, null));
+
+        // Even with a conflicting Content-Encoding on settings, doOutput(false) suppresses body output cleanly.
+        final String echoed = client.post("ignored-body", HttpSettings.create().doOutput(false).setContentEncoding("deflate"), String.class);
+        assertEquals("", echoed);
+    }
+
+    @Test
+    public void testExecuteEmptyResponsesReturnDefaultsForJsonXmlAndKryo() throws IOException {
+        final HttpServer emptyServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        emptyServer.createContext("/empty-200-json", ex -> {
+            ex.getResponseHeaders().add("Content-Type", "application/json");
+            ex.sendResponseHeaders(200, -1);
+            ex.close();
+        });
+        emptyServer.createContext("/empty-204-json", ex -> {
+            ex.getResponseHeaders().add("Content-Type", "application/json");
+            ex.sendResponseHeaders(204, -1);
+            ex.close();
+        });
+        emptyServer.createContext("/empty-200-xml", ex -> {
+            ex.getResponseHeaders().add("Content-Type", "application/xml");
+            ex.sendResponseHeaders(200, -1);
+            ex.close();
+        });
+        emptyServer.createContext("/empty-204-xml", ex -> {
+            ex.getResponseHeaders().add("Content-Type", "application/xml");
+            ex.sendResponseHeaders(204, -1);
+            ex.close();
+        });
+        emptyServer.createContext("/empty-200-kryo", ex -> {
+            ex.getResponseHeaders().add("Content-Type", "application/kryo");
+            ex.sendResponseHeaders(200, -1);
+            ex.close();
+        });
+        emptyServer.createContext("/empty-204-kryo", ex -> {
+            ex.getResponseHeaders().add("Content-Type", "application/kryo");
+            ex.sendResponseHeaders(204, -1);
+            ex.close();
+        });
+        emptyServer.start();
+
+        try {
+            final String root = "http://127.0.0.1:" + emptyServer.getAddress().getPort();
+
+            for (final String path : new String[] { "/empty-200-json", "/empty-204-json" }) {
+                final HttpClient client = HttpClient.create(root + path);
+                final Map<?, ?> map = client.execute(HttpMethod.GET, null, null, Map.class);
+                assertNotNull(map, path);
+                assertTrue(map.isEmpty(), path);
+
+                final LinkedHashMap<?, ?> linkedMap = client.execute(HttpMethod.GET, null, null, LinkedHashMap.class);
+                assertNotNull(linkedMap, path);
+                assertTrue(linkedMap.isEmpty(), path);
+
+                assertEquals(0, client.execute(HttpMethod.GET, null, null, int.class), path);
+            }
+
+            for (final String path : new String[] { "/empty-200-xml", "/empty-204-xml" }) {
+                final HttpClient client = HttpClient.create(root + path);
+                assertNull(client.execute(HttpMethod.GET, null, null, Map.class), path);
+                assertNull(client.execute(HttpMethod.GET, null, null, LinkedHashMap.class), path);
+                assertEquals(0, client.execute(HttpMethod.GET, null, null, int.class), path);
+            }
+
+            if (HttpUtil.kryoParser != null) {
+                for (final String path : new String[] { "/empty-200-kryo", "/empty-204-kryo" }) {
+                    final HttpClient client = HttpClient.create(root + path);
+                    assertNull(client.execute(HttpMethod.GET, null, null, Map.class), path);
+                    assertNull(client.execute(HttpMethod.GET, null, null, LinkedHashMap.class), path);
+                    assertEquals(0, client.execute(HttpMethod.GET, null, null, int.class), path);
+                }
+            }
+        } finally {
+            emptyServer.stop(0);
+        }
+    }
+
+    @Test
+    public void testKryoPerRequestOverJsonClientAndCompressedFormAndPatchEarlyCheck() {
+        // PATCH must fail up front even with a conflicting Content-Encoding header.
+        final HttpClient jsonClient = HttpClient.create(baseUrl2 + "/echo", 4, 5_000, 5_000, HttpSettings.create().setContentFormat(ContentFormat.JSON));
+        assertThrows(UnsupportedOperationException.class,
+                () -> jsonClient.execute(HttpMethod.PATCH, Map.of("a", 1), HttpSettings.create().setContentEncoding("deflate"), String.class));
+
+        // Compression-only GZIP with FORM_URL_ENCODED Content-Type must serialize as form-urlencoded, not JSON.
+        final Map<String, Object> form = new LinkedHashMap<>();
+        form.put("k", "v");
+        final String echoedForm = jsonClient.post(form,
+                HttpSettings.create().setContentType("application/x-www-form-urlencoded").setContentFormat(ContentFormat.GZIP), String.class);
+        assertEquals("k=v", echoedForm);
+
+        if (HttpUtil.kryoParser != null) {
+            // Per-request KRYO over a JSON default client must send application/kryo (not inherit application/json).
+            assertEquals(ContentFormat.KRYO, jsonClient.getContentFormat(HttpSettings.create().setContentFormat(ContentFormat.KRYO)));
+            final Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("k", "kryo-val");
+            final Map<?, ?> roundTrip = jsonClient.post(payload, HttpSettings.create().setContentFormat(ContentFormat.KRYO), LinkedHashMap.class);
+            assertEquals(payload, roundTrip);
+
+            // Compression-only GZIP with application/kryo Content-Type must serialize as Kryo + GZIP, not JSON.
+            final Map<?, ?> gzippedKryo = jsonClient.post(payload,
+                    HttpSettings.create().setContentType("application/kryo").setContentFormat(ContentFormat.GZIP), LinkedHashMap.class);
+            assertEquals(payload, gzippedKryo);
+        }
+    }
+
+    @Test
+    public void testBufferedBodyFailureDisconnectsAndEmptyQueryPreservesCustomUrlHandler() throws Exception {
+        final java.util.concurrent.atomic.AtomicBoolean disconnected = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicInteger opened = new java.util.concurrent.atomic.AtomicInteger(0);
+        final java.net.URL customUrl = new java.net.URL("http", "127.0.0.1", 80, "/custom", new java.net.URLStreamHandler() {
+            @Override
+            protected java.net.URLConnection openConnection(final java.net.URL u) {
+                opened.incrementAndGet();
+                return new java.net.HttpURLConnection(u) {
+                    @Override
+                    public void disconnect() {
+                        disconnected.set(true);
+                    }
+
+                    @Override
+                    public boolean usingProxy() {
+                        return false;
+                    }
+
+                    @Override
+                    public void connect() {
+                    }
+
+                    @Override
+                    public OutputStream getOutputStream() {
+                        return new OutputStream() {
+                            @Override
+                            public void write(final int b) throws IOException {
+                                throw new IOException("write failed");
+                            }
+
+                            @Override
+                            public void write(final byte[] b, final int off, final int len) throws IOException {
+                                throw new IOException("write failed");
+                            }
+                        };
+                    }
+
+                    @Override
+                    public InputStream getInputStream() {
+                        return new java.io.ByteArrayInputStream("custom-ok".getBytes(StandardCharsets.UTF_8));
+                    }
+
+                    @Override
+                    public int getResponseCode() {
+                        return 200;
+                    }
+                };
+            }
+        });
+
+        final HttpClient client = HttpClient.create(customUrl);
+        // Empty query map must reuse _url without re-parsing, preserving the custom URLStreamHandler.
+        assertEquals("custom-ok", client.get(java.util.Collections.emptyMap(), null, String.class));
+        assertEquals(1, opened.get());
+
+        // Buffered-mode body write failure must disconnect the connection rather than leaking it.
+        assertThrows(com.landawn.abacus.exception.UncheckedIOException.class, () -> client.post("payload", String.class));
+        assertTrue(disconnected.get(), "connection must be disconnected on buffered body write failure");
+    }
+
+    @Test
+    public void testUntypedResponseObjectAndScalarDecodingMatchesHttpResponse() {
+        assertEquals("hello", HttpClient.create(baseUrl2 + "/text").get(Object.class));
+        assertEquals(Map.of("a", 1, "b", "x"), HttpClient.create(baseUrl2 + "/json").get(Object.class));
+
+        final HttpClient echoClient = HttpClient.create(baseUrl2 + "/echo");
+        assertEquals(Integer.valueOf(42), echoClient.post("42", HttpSettings.create().setContentType("text/plain"), Integer.class));
+        assertEquals("plain text body", echoClient.post("plain text body", HttpSettings.create().setContentType("text/plain"), Object.class));
+    }
 }

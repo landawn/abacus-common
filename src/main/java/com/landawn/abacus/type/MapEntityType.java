@@ -34,16 +34,12 @@ public class MapEntityType extends AbstractType<MapEntity> {
     /** The type name constant for MapEntity type identification, equal to {@code "MapEntity"}. */
     public static final String MAP_ENTITY = MapEntity.class.getSimpleName();
 
-    private final Class<MapEntity> typeClass;
-
     /**
      * Package-private constructor for {@code MapEntityType}.
      * Instances are created by the {@code TypeFactory}.
      */
     MapEntityType() {
         super(MAP_ENTITY);
-
-        typeClass = MapEntity.class;
     }
 
     /**
@@ -53,7 +49,7 @@ public class MapEntityType extends AbstractType<MapEntity> {
      */
     @Override
     public Class<MapEntity> javaType() {
-        return typeClass;
+        return MapEntity.class;
     }
 
     /**

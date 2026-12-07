@@ -64,7 +64,7 @@ import com.landawn.abacus.util.cs;
  *
  * <p><b>Asynchronous execution:</b> the {@code async*} methods validate their own arguments
  * synchronously ({@code null} method or executor) but validate output targets and perform other checks when the
- * task runs, so an unsupported {@link HttpMethod#PATCH} ({@link UnsupportedOperationException}), a
+ * task runs, so an unsupported {@link HttpMethod#PATCH} or {@link HttpMethod#CONNECT} ({@link UnsupportedOperationException}), a
  * payload/method mismatch ({@link IllegalStateException}) and the in-flight limit
  * ({@link java.util.concurrent.RejectedExecutionException}) are reported through the returned
  * future rather than thrown to the caller.</p>
@@ -184,8 +184,8 @@ public final class HttpRequest {
      * }</pre>
      *
      * @param url The target URL for the request
-     * @param connectTimeoutInMillis Connection timeout in milliseconds
-     * @param readTimeoutInMillis Read timeout in milliseconds
+     * @param connectTimeoutInMillis Connection timeout in milliseconds; {@code 0} selects {@link HttpClient#DEFAULT_CONNECTION_TIMEOUT} rather than no timeout
+     * @param readTimeoutInMillis Read timeout in milliseconds; {@code 0} selects {@link HttpClient#DEFAULT_READ_TIMEOUT} rather than no timeout
      * @return a new HttpRequest instance
      * @throws IllegalArgumentException if {@code url} is {@code null}, empty, relative, or has malformed URI syntax, or its
      *         recognized protocol is neither HTTP nor HTTPS, or either timeout is negative.
@@ -236,8 +236,8 @@ public final class HttpRequest {
      * }</pre>
      *
      * @param url The target URL for the request
-     * @param connectTimeoutInMillis Connection timeout in milliseconds
-     * @param readTimeoutInMillis Read timeout in milliseconds
+     * @param connectTimeoutInMillis Connection timeout in milliseconds; {@code 0} selects {@link HttpClient#DEFAULT_CONNECTION_TIMEOUT} rather than no timeout
+     * @param readTimeoutInMillis Read timeout in milliseconds; {@code 0} selects {@link HttpClient#DEFAULT_READ_TIMEOUT} rather than no timeout
      * @return a new HttpRequest instance
      * @throws IllegalArgumentException if {@code url} is {@code null}, is not valid URI syntax, its scheme is not {@code http} or
      *         {@code https}, or either timeout is negative.
@@ -272,13 +272,21 @@ public final class HttpRequest {
      *
      * @param httpSettings The HTTP settings to apply. If {@code null}, this method has no effect.
      * @return This HttpRequest instance for method chaining
+     * @throws IllegalArgumentException if {@code httpSettings} contains a {@code null} header name.
      * @see HttpSettings
      */
     @Beta
-    public HttpRequest settings(final HttpSettings httpSettings) {
-        checkSettings();
-
+    public HttpRequest settings(final HttpSettings httpSettings) throws IllegalArgumentException {
         if (httpSettings != null) {
+            final HttpHeaders sourceHeaders = httpSettings.headersOrNull();
+
+            if (sourceHeaders != null && !sourceHeaders.isEmpty()) {
+                for (final String key : sourceHeaders.map.keySet()) {
+                    N.checkArgNotNull(key, cs.name);
+                }
+            }
+
+            checkSettings();
             // Explicit merge, NOT Beans.mergeInto: the bean copy aliased the caller's live
             // HttpHeaders instance into this request (later per-request headers such as basicAuth
             // credentials leaked back into the shared settings object) and injected null-valued
@@ -300,10 +308,8 @@ public final class HttpRequest {
 
             // The source is read-only input: headers() would create an empty HttpHeaders on the
             // caller's template and flip its getContentFormat() from null to NONE.
-            final HttpHeaders sourceHeaders = httpSettings.headersOrNull();
-
-            if (sourceHeaders != null) {
-                settings.headers().setAll(sourceHeaders.toMap());
+            if (sourceHeaders != null && !sourceHeaders.isEmpty()) {
+                settings.headers().setAll(sourceHeaders.map);
             }
         }
 
@@ -458,12 +464,10 @@ public final class HttpRequest {
      * @see HttpHeaders.Values
      */
     public HttpRequest headers(final Map<String, ?> headers) throws IllegalArgumentException {
-        checkSettings();
-
         // Null-tolerant like the sibling setters (setHeaders, query, settings): adding
         // "no headers" is a no-op rather than an NPE from the underlying map iteration.
-        if (headers != null) {
-            settings.headers(headers);
+        if (N.notEmpty(headers)) {
+            checkSettings().headers(headers);
         }
 
         return this;
@@ -538,7 +542,8 @@ public final class HttpRequest {
      * }</pre>
      *
      * @param connectTimeout The connection timeout as a Duration; must not be {@code null} and must
-     *        not be negative. Sub-millisecond precision is truncated.
+     *        not be negative. Sub-millisecond precision is truncated; {@link Duration#ZERO} (or any
+     *        sub-millisecond duration that truncates to {@code 0}) means "not set", so the client-level default applies.
      * @return This HttpRequest instance for method chaining
      * @throws IllegalArgumentException if {@code connectTimeout} is {@code null} or negative.
      * @throws ArithmeticException if {@code connectTimeout} is too large to be expressed as a {@code long} number of milliseconds
@@ -593,7 +598,8 @@ public final class HttpRequest {
      * }</pre>
      *
      * @param readTimeout The read timeout as a Duration; must not be {@code null} and must not be
-     *        negative. Sub-millisecond precision is truncated.
+     *        negative. Sub-millisecond precision is truncated; {@link Duration#ZERO} (or any
+     *        sub-millisecond duration that truncates to {@code 0}) means "not set", so the client-level default applies.
      * @return This HttpRequest instance for method chaining
      * @throws IllegalArgumentException if {@code readTimeout} is {@code null} or negative.
      * @throws ArithmeticException if {@code readTimeout} is too large to be expressed as a {@code long} number of milliseconds
@@ -642,7 +648,7 @@ public final class HttpRequest {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * SSLSocketFactory factory = createCustomSSLFactory();
-     * HttpRequest.url("http://localhost:18080")
+     * HttpRequest.url("https://localhost:18443")
      *     .sslSocketFactory(factory)
      *     .get();
      * }</pre>
@@ -749,10 +755,13 @@ public final class HttpRequest {
      *     .post();
      * }</pre>
      *
-     * @param json The JSON string
+     * @param json The JSON string; must not be {@code null}
      * @return This HttpRequest instance for method chaining
+     * @throws IllegalArgumentException if {@code json} is {@code null}
      */
-    public HttpRequest jsonBody(final String json) {
+    public HttpRequest jsonBody(final String json) throws IllegalArgumentException {
+        N.checkArgNotNull(json, cs.json);
+
         setContentType(HttpHeaders.Values.APPLICATION_JSON);
 
         request = json;
@@ -802,10 +811,13 @@ public final class HttpRequest {
      *     .post();
      * }</pre>
      *
-     * @param xml The XML string to send as the request body
+     * @param xml The XML string to send as the request body; must not be {@code null}
      * @return This HttpRequest instance for method chaining
+     * @throws IllegalArgumentException if {@code xml} is {@code null}
      */
-    public HttpRequest xmlBody(final String xml) {
+    public HttpRequest xmlBody(final String xml) throws IllegalArgumentException {
+        N.checkArgNotNull(xml, cs.xml);
+
         setContentType(HttpHeaders.Values.APPLICATION_XML);
 
         request = xml;
@@ -855,7 +867,10 @@ public final class HttpRequest {
      *     .post();
      * }</pre>
      *
-     * @param formBodyByMap A map containing form field names and values
+     * @param formBodyByMap A map containing form field names and values; keys must be non-{@code null} {@code String}
+     *        instances (and non-empty when the associated value is {@code null}). Validation and URL-encoding happen at
+     *        execution time, where a non-{@code String} key throws {@link ClassCastException} and a {@code null} or
+     *        invalid key throws {@link IllegalArgumentException}.
      * @return This HttpRequest instance for method chaining
      */
     public HttpRequest formBody(final Map<?, ?> formBodyByMap) {
@@ -894,12 +909,39 @@ public final class HttpRequest {
     private void setContentType(final String contentType) {
         checkSettings();
 
-        final String configuredContentType = settings.getContentType();
+        // Inspect the explicit Content-Type header (not settings.getContentType(), which may be derived from
+        // settings.contentFormat) so parameters like charset are preserved when the header media type already matches.
+        final String configuredContentType = HttpUtil.getContentType(settings.headersOrNull());
         final int parameterSeparatorIndex = configuredContentType == null ? -1 : configuredContentType.indexOf(';');
         final String configuredMediaType = parameterSeparatorIndex < 0 ? configuredContentType : configuredContentType.substring(0, parameterSeparatorIndex);
 
         if (Strings.isEmpty(configuredMediaType) || !contentType.equalsIgnoreCase(configuredMediaType.trim())) {
             settings.header(HttpHeaders.Names.CONTENT_TYPE, contentType);
+        }
+
+        // Reconcile any explicit contentFormat copied from settings(...) so HttpClient does not serialize
+        // with a stale format (e.g. JSON/XML/Kryo) under the new Content-Type header.
+        final ContentFormat existingFormat = settings.contentFormatOrNull();
+
+        if (existingFormat != null && existingFormat != ContentFormat.NONE) {
+            final String existingEncoding = existingFormat == ContentFormat.KRYO ? Strings.EMPTY : HttpUtil.getContentEncoding(existingFormat);
+
+            if (Strings.isEmpty(existingEncoding)) {
+                settings.setContentFormat(null);
+            } else {
+                final ContentFormat reconciled = HttpUtil.getContentFormat(contentType, existingEncoding);
+
+                if (reconciled != ContentFormat.NONE) {
+                    settings.setContentFormat(reconciled);
+                } else if (Strings.isNotEmpty(HttpUtil.getContentType(existingFormat))) {
+                    // No compressed constant exists for the new media type (e.g. form or Kryo after JSON_GZIP/XML_LZ4):
+                    // keep the compression as a compression-only format (GZIP, LZ4, ...), which HttpClient combines with
+                    // the request's Content-Type, instead of silently dropping it. A bare Content-Encoding header would
+                    // not do: it is not used to compress the body, so the request would claim a compression it lacks.
+                    final ContentFormat compressionOnly = HttpUtil.getContentFormat(null, existingEncoding);
+                    settings.setContentFormat(compressionOnly == ContentFormat.NONE ? null : compressionOnly);
+                }
+            }
         }
     }
 
@@ -937,7 +979,7 @@ public final class HttpRequest {
      * System.out.println("Body: " + response.body(String.class));
      * }</pre>
      *
-     * @return The HttpResponse object containing status, headers, and body
+     * @return The HttpResponse object containing status, headers, and body, or {@code null} when one-way request mode is enabled in the effective {@link HttpSettings}
      * @throws IllegalStateException if a request body was configured for a method that does not permit one
      * @throws IllegalArgumentException if the configured query cannot be encoded into the URL (a pre-encoded {@code String} that is not valid
      *         URI syntax, or a {@code Map} with a {@code null} key)
@@ -959,7 +1001,8 @@ public final class HttpRequest {
      *
      * @param <T> The type of the response object
      * @param resultClass The class of the expected response object
-     * @return The deserialized response object
+     * @return The deserialized response object, or {@code null} if {@code resultClass} is {@code null}, {@code Void.class}, or {@code void.class},
+     *         or if one-way request mode is enabled in the effective {@link HttpSettings}
      * @throws IllegalStateException if a request body was configured for a method that does not permit one
      * @throws IllegalArgumentException if the configured query cannot be encoded into the URL (a pre-encoded {@code String} that is not valid
      *         URI syntax, or a {@code Map} with a {@code null} key)
@@ -983,10 +1026,12 @@ public final class HttpRequest {
      *     .post();
      * }</pre>
      *
-     * @return The HttpResponse object containing status code, headers, and response body
+     * @return The HttpResponse object containing status code, headers, and response body, or {@code null} when one-way request mode is enabled in the effective {@link HttpSettings}
      * @throws IllegalStateException if query parameters were configured for this body-based request
      * @throws IllegalArgumentException if a {@code Content-Encoding} configured for this request conflicts with the compression the active
      *         content format applies to the body
+     * @throws UnsupportedOperationException if a request body is configured with Brotli compression, or a character-encoded request body is
+     *         configured with a decode-only charset
      * @throws RejectedExecutionException if the underlying {@link HttpClient} already has its {@code maxConnection} requests in flight
      * @throws UncheckedIOException if opening the connection, transmitting the HTTP request or reading its response fails
      */
@@ -1007,10 +1052,13 @@ public final class HttpRequest {
      *
      * @param <T> The type of the response object
      * @param resultClass The class of the expected response object
-     * @return The deserialized response object
+     * @return The deserialized response object, or {@code null} if {@code resultClass} is {@code null}, {@code Void.class}, or {@code void.class},
+     *         or if one-way request mode is enabled in the effective {@link HttpSettings}
      * @throws IllegalStateException if query parameters were configured for this body-based request
      * @throws IllegalArgumentException if a {@code Content-Encoding} configured for this request conflicts with the compression the active
      *         content format applies to the body
+     * @throws UnsupportedOperationException if a request body is configured with Brotli compression, or a character-encoded request body is
+     *         configured with a decode-only charset
      * @throws RejectedExecutionException if the underlying {@link HttpClient} already has its {@code maxConnection} requests in flight
      * @throws UncheckedIOException if sending the request or reading the response fails with an I/O exception
      * @throws HttpResponseException if the response status code is not 2xx and {@code resultClass} is not {@link HttpResponse}
@@ -1031,10 +1079,12 @@ public final class HttpRequest {
      *     .put();
      * }</pre>
      *
-     * @return The HttpResponse object containing status code, headers, and response body
+     * @return The HttpResponse object containing status code, headers, and response body, or {@code null} when one-way request mode is enabled in the effective {@link HttpSettings}
      * @throws IllegalStateException if query parameters were configured for this body-based request
      * @throws IllegalArgumentException if a {@code Content-Encoding} configured for this request conflicts with the compression the active
      *         content format applies to the body
+     * @throws UnsupportedOperationException if a request body is configured with Brotli compression, or a character-encoded request body is
+     *         configured with a decode-only charset
      * @throws RejectedExecutionException if the underlying {@link HttpClient} already has its {@code maxConnection} requests in flight
      * @throws UncheckedIOException if opening the connection, transmitting the HTTP request or reading its response fails
      */
@@ -1054,11 +1104,14 @@ public final class HttpRequest {
      * }</pre>
      *
      * @param <T> The type of the response object
-     * @param resultClass The class of the expected response object. Must not be {@code null}.
-     * @return The deserialized response object
+     * @param resultClass The class of the expected response object (may be {@code null} or {@code Void.class} to discard the response body).
+     * @return The deserialized response object, or {@code null} if {@code resultClass} is {@code null}, {@code Void.class}, or {@code void.class},
+     *         or if one-way request mode is enabled in the effective {@link HttpSettings}
      * @throws IllegalStateException if query parameters were configured for this body-based request
      * @throws IllegalArgumentException if a {@code Content-Encoding} configured for this request conflicts with the compression the active
      *         content format applies to the body
+     * @throws UnsupportedOperationException if a request body is configured with Brotli compression, or a character-encoded request body is
+     *         configured with a decode-only charset
      * @throws RejectedExecutionException if the underlying {@link HttpClient} already has its {@code maxConnection} requests in flight
      * @throws UncheckedIOException if opening the connection, transmitting the HTTP request or reading its response fails
      * @throws HttpResponseException if the response status code is not 2xx and {@code resultClass} is not {@link HttpResponse}
@@ -1078,10 +1131,12 @@ public final class HttpRequest {
      *     .delete();
      * }</pre>
      *
-     * @return The HttpResponse object containing status code, headers, and response body
+     * @return The HttpResponse object containing status code, headers, and response body, or {@code null} when one-way request mode is enabled in the effective {@link HttpSettings}
      * @throws IllegalArgumentException if the configured query cannot be encoded into the URL (a pre-encoded {@code String} that is not valid
      *         URI syntax, or a {@code Map} with a {@code null} key), or a {@code Content-Encoding} configured for this request conflicts with the
      *         compression the active content format applies to the body
+     * @throws UnsupportedOperationException if a request body is configured with Brotli compression, or a character-encoded request body is
+     *         configured with a decode-only charset
      * @throws RejectedExecutionException if the underlying {@link HttpClient} already has its {@code maxConnection} requests in flight
      * @throws UncheckedIOException if opening the connection, transmitting the HTTP request or reading its response fails
      */
@@ -1100,11 +1155,14 @@ public final class HttpRequest {
      * }</pre>
      *
      * @param <T> The type of the response object
-     * @param resultClass The class of the expected response object. Must not be {@code null}.
-     * @return The deserialized response object
+     * @param resultClass The class of the expected response object (may be {@code null} or {@code Void.class} to discard the response body).
+     * @return The deserialized response object, or {@code null} if {@code resultClass} is {@code null}, {@code Void.class}, or {@code void.class},
+     *         or if one-way request mode is enabled in the effective {@link HttpSettings}
      * @throws IllegalArgumentException if the configured query cannot be encoded into the URL (a pre-encoded {@code String} that is not valid
      *         URI syntax, or a {@code Map} with a {@code null} key), or a {@code Content-Encoding} configured for this request conflicts with the
      *         compression the active content format applies to the body
+     * @throws UnsupportedOperationException if a request body is configured with Brotli compression, or a character-encoded request body is
+     *         configured with a decode-only charset
      * @throws RejectedExecutionException if the underlying {@link HttpClient} already has its {@code maxConnection} requests in flight
      * @throws UncheckedIOException if opening the connection, transmitting the HTTP request or reading its response fails
      * @throws HttpResponseException if the response status code is not 2xx and {@code resultClass} is not {@link HttpResponse}
@@ -1125,7 +1183,7 @@ public final class HttpRequest {
      * System.out.println("Exists: " + (response.statusCode() == 200));
      * }</pre>
      *
-     * @return The HttpResponse object containing status code and headers (body will be empty)
+     * @return The HttpResponse object containing status code and headers (body will be empty), or {@code null} when one-way request mode is enabled in the effective {@link HttpSettings}
      * @throws IllegalStateException if a request body was configured for a method that does not permit one
      * @throws IllegalArgumentException if the configured query cannot be encoded into the URL (a pre-encoded {@code String} that is not valid
      *         URI syntax, or a {@code Map} with a {@code null} key)
@@ -1144,8 +1202,11 @@ public final class HttpRequest {
      *
      * @param <T> The type of the response object
      * @param resultClass The class of the expected response object
-     * @return The response object — a populated {@link HttpResponse} when {@code resultClass} is {@link HttpResponse},
-     *         otherwise the result of deserializing the empty body (e.g. an empty string for {@code String.class})
+     * @return The response object — {@code null} if {@code resultClass} is {@code null}, {@code Void.class}, or
+     *         {@code void.class}, or if the effective settings mark the request as one-way
+     *         ({@link HttpSettings#setOneWayRequest(boolean)}); a populated {@link HttpResponse} when {@code resultClass}
+     *         is {@link HttpResponse}; otherwise the result of deserializing the empty body (e.g. an empty string for
+     *         {@code String.class})
      * @throws IllegalStateException if a request body was configured for a method that does not permit one
      * @throws IllegalArgumentException if the configured query cannot be encoded into the URL (a pre-encoded {@code String} that is not valid
      *         URI syntax, or a {@code Map} with a {@code null} key)
@@ -1169,11 +1230,12 @@ public final class HttpRequest {
      * }</pre>
      *
      * @param httpMethod The HTTP method to use (GET, POST, PUT, DELETE, HEAD, etc.). Must not be {@code null}.
-     * @return The HttpResponse object containing status code, headers, and response body
+     * @return The HttpResponse object containing status code, headers, and response body, or {@code null} when one-way request mode is enabled in the effective {@link HttpSettings}
      * @throws IllegalArgumentException if {@code httpMethod} is {@code null}, the configured query cannot be encoded into the URL (a
      *         pre-encoded {@code String} that is not valid URI syntax, or a {@code Map} with a {@code null} key), or a {@code Content-Encoding}
      *         configured for this request conflicts with the compression the active content format applies to the body
-     * @throws UnsupportedOperationException if {@code httpMethod} is {@link HttpMethod#PATCH} or {@link HttpMethod#CONNECT}
+     * @throws UnsupportedOperationException if {@code httpMethod} is {@link HttpMethod#PATCH} or {@link HttpMethod#CONNECT}, a request body is
+     *         configured with Brotli compression, or a character-encoded request body is configured with a decode-only charset
      * @throws IllegalStateException if the configured query or body is incompatible with {@code httpMethod}; see {@link #execute(HttpMethod, Class)}
      * @throws RejectedExecutionException if the underlying {@link HttpClient} already has its {@code maxConnection} requests in flight
      * @throws UncheckedIOException if opening the connection, transmitting the HTTP request or reading its response fails
@@ -1197,12 +1259,14 @@ public final class HttpRequest {
      * @param <T> The type of the response object
      * @param httpMethod The HTTP method to use
      * @param resultClass The class of the expected response object
-     * @return The deserialized response object
+     * @return The deserialized response object, or {@code null} if {@code resultClass} is {@code null}, {@code Void.class}, or {@code void.class},
+     *         or if one-way request mode is enabled in the effective {@link HttpSettings}
      * @throws IllegalArgumentException if {@code httpMethod} is {@code null}, the configured query cannot be encoded into the URL (a
      *         pre-encoded {@code String} that is not valid URI syntax, or a {@code Map} with a {@code null} key), or a {@code Content-Encoding}
      *         configured for this request conflicts with the compression the active content format applies to the body
-     * @throws UnsupportedOperationException if {@code httpMethod} is {@link HttpMethod#PATCH} or {@link HttpMethod#CONNECT}
-     * @throws IllegalStateException if {@link #query(String)}/{@link #query(Map)} was set but the method is {@code POST}/{@code PUT}/{@code PATCH}/{@code OPTIONS}
+     * @throws UnsupportedOperationException if {@code httpMethod} is {@link HttpMethod#PATCH} or {@link HttpMethod#CONNECT}, a request body is
+     *         configured with Brotli compression, or a character-encoded request body is configured with a decode-only charset
+     * @throws IllegalStateException if {@link #query(String)}/{@link #query(Map)} was set but the method is {@code POST}/{@code PUT}/{@code OPTIONS}
      *         (a body method), or {@link #body(Object)}/{@code jsonBody}/{@code xmlBody}/{@code formBody} was set but the method is not {@code POST}/{@code PUT}/{@code DELETE}/{@code OPTIONS}
      * @throws RejectedExecutionException if the underlying {@link HttpClient} already has its {@code maxConnection} requests in flight
      * @throws UncheckedIOException if sending the request or reading the response fails with an I/O exception
@@ -1216,8 +1280,8 @@ public final class HttpRequest {
 
         final Object requestData = requestFor(httpMethod);
 
-        return requestTarget == RequestTarget.BODY ? httpClient.executeRequestBody(httpMethod, requestData, checkSettings(), resultClass)
-                : httpClient.execute(httpMethod, requestData, checkSettings(), resultClass);
+        return requestTarget == RequestTarget.BODY ? httpClient.executeRequestBody(httpMethod, requestData, settings, resultClass)
+                : httpClient.execute(httpMethod, requestData, settings, resultClass);
     }
 
     /**
@@ -1236,8 +1300,9 @@ public final class HttpRequest {
      * @throws IllegalArgumentException if {@code httpMethod} or {@code output} is {@code null}, the configured query cannot be encoded into
      *         the URL (a pre-encoded {@code String} that is not valid URI syntax, or a {@code Map} with a {@code null} key), or a
      *         {@code Content-Encoding} configured for this request conflicts with the compression the active content format applies to the body
-     * @throws UnsupportedOperationException if {@code httpMethod} is {@link HttpMethod#PATCH} or {@link HttpMethod#CONNECT}
-     * @throws IllegalStateException if {@link #query(String)}/{@link #query(Map)} was set but the method is {@code POST}/{@code PUT}/{@code PATCH}/{@code OPTIONS}
+     * @throws UnsupportedOperationException if {@code httpMethod} is {@link HttpMethod#PATCH} or {@link HttpMethod#CONNECT}, a request body is
+     *         configured with Brotli compression, or a character-encoded request body is configured with a decode-only charset
+     * @throws IllegalStateException if {@link #query(String)}/{@link #query(Map)} was set but the method is {@code POST}/{@code PUT}/{@code OPTIONS}
      *         (a body method), or {@link #body(Object)}/{@code jsonBody}/{@code xmlBody}/{@code formBody} was set but the method is not {@code POST}/{@code PUT}/{@code DELETE}/{@code OPTIONS}
      * @throws RejectedExecutionException if the underlying {@link HttpClient} already has its {@code maxConnection} requests in flight
      * @throws UncheckedIOException if sending the HTTP request, reading its response, or opening, writing or closing {@code output}
@@ -1254,9 +1319,9 @@ public final class HttpRequest {
         final Object requestData = requestFor(httpMethod);
 
         if (requestTarget == RequestTarget.BODY) {
-            httpClient.executeRequestBody(httpMethod, requestData, checkSettings(), output);
+            httpClient.executeRequestBody(httpMethod, requestData, settings, output);
         } else {
-            httpClient.execute(httpMethod, requestData, checkSettings(), output);
+            httpClient.execute(httpMethod, requestData, settings, output);
         }
     }
 
@@ -1277,9 +1342,10 @@ public final class HttpRequest {
      * @throws IllegalArgumentException if {@code httpMethod} or {@code output} is {@code null}, the configured query cannot be encoded into
      *         the URL (a pre-encoded {@code String} that is not valid URI syntax, or a {@code Map} with a {@code null} key), or a
      *         {@code Content-Encoding} configured for this request conflicts with the compression the active content format applies to the body
-     * @throws UnsupportedOperationException if {@code httpMethod} is {@link HttpMethod#PATCH} or {@link HttpMethod#CONNECT}
+     * @throws UnsupportedOperationException if {@code httpMethod} is {@link HttpMethod#PATCH} or {@link HttpMethod#CONNECT}, a request body is
+     *         configured with Brotli compression, or a character-encoded request body is configured with a decode-only charset
      * @throws IllegalStateException if {@link #query(String)}/{@link #query(Map)} was set but the method is
-     *         {@code POST}/{@code PUT}/{@code PATCH}/{@code OPTIONS} (a body method), or
+     *         {@code POST}/{@code PUT}/{@code OPTIONS} (a body method), or
      *         {@link #body(Object)}/{@code jsonBody}/{@code xmlBody}/{@code formBody} was set but the method is not
      *         {@code POST}/{@code PUT}/{@code DELETE}/{@code OPTIONS}
      * @throws RejectedExecutionException if the underlying {@link HttpClient} already has its {@code maxConnection} requests in flight
@@ -1296,9 +1362,9 @@ public final class HttpRequest {
         final Object requestData = requestFor(httpMethod);
 
         if (requestTarget == RequestTarget.BODY) {
-            httpClient.executeRequestBody(httpMethod, requestData, checkSettings(), output);
+            httpClient.executeRequestBody(httpMethod, requestData, settings, output);
         } else {
-            httpClient.execute(httpMethod, requestData, checkSettings(), output);
+            httpClient.execute(httpMethod, requestData, settings, output);
         }
     }
 
@@ -1319,9 +1385,10 @@ public final class HttpRequest {
      * @throws IllegalArgumentException if {@code httpMethod} or {@code output} is {@code null}, the configured query cannot be encoded into
      *         the URL (a pre-encoded {@code String} that is not valid URI syntax, or a {@code Map} with a {@code null} key), or a
      *         {@code Content-Encoding} configured for this request conflicts with the compression the active content format applies to the body
-     * @throws UnsupportedOperationException if {@code httpMethod} is {@link HttpMethod#PATCH} or {@link HttpMethod#CONNECT}
+     * @throws UnsupportedOperationException if {@code httpMethod} is {@link HttpMethod#PATCH} or {@link HttpMethod#CONNECT}, a request body is
+     *         configured with Brotli compression, or a character-encoded request body is configured with a decode-only charset
      * @throws IllegalStateException if {@link #query(String)}/{@link #query(Map)} was set but the method is
-     *         {@code POST}/{@code PUT}/{@code PATCH}/{@code OPTIONS} (a body method), or
+     *         {@code POST}/{@code PUT}/{@code OPTIONS} (a body method), or
      *         {@link #body(Object)}/{@code jsonBody}/{@code xmlBody}/{@code formBody} was set but the method is not
      *         {@code POST}/{@code PUT}/{@code DELETE}/{@code OPTIONS}
      * @throws RejectedExecutionException if the underlying {@link HttpClient} already has its {@code maxConnection} requests in flight
@@ -1338,19 +1405,19 @@ public final class HttpRequest {
         final Object requestData = requestFor(httpMethod);
 
         if (requestTarget == RequestTarget.BODY) {
-            httpClient.executeRequestBody(httpMethod, requestData, checkSettings(), output);
+            httpClient.executeRequestBody(httpMethod, requestData, settings, output);
         } else {
-            httpClient.execute(httpMethod, requestData, checkSettings(), output);
+            httpClient.execute(httpMethod, requestData, settings, output);
         }
     }
 
     /**
-     * @throws UnsupportedOperationException if the requested method is PATCH, which HttpURLConnection does not support
+     * @throws UnsupportedOperationException if the requested method is PATCH or CONNECT, which HttpURLConnection does not support
      */
-    private static void checkSupportedMethod(final HttpMethod httpMethod) throws UnsupportedOperationException {
-        if (httpMethod == HttpMethod.PATCH) {
+    static void checkSupportedMethod(final HttpMethod httpMethod) throws UnsupportedOperationException {
+        if (httpMethod == HttpMethod.PATCH || httpMethod == HttpMethod.CONNECT) {
             throw new UnsupportedOperationException(
-                    "HttpMethod.PATCH is not supported by the underlying java.net.HttpURLConnection; see HttpMethod#PATCH for workarounds");
+                    "HttpMethod." + httpMethod.name() + " is not supported by the underlying java.net.HttpURLConnection; see HttpMethod#PATCH for workarounds");
         }
     }
 
@@ -1457,7 +1524,7 @@ public final class HttpRequest {
      * }</pre>
      *
      * @param <T> The type of the response object
-     * @param resultClass The class of the expected response object. Must not be {@code null}.
+     * @param resultClass The class of the expected response object (may be {@code null} or {@code Void.class} to discard the response body).
      * @param executor The executor to use for the asynchronous operation. Must not be {@code null}.
      * @return A ContinuableFuture that will complete with the deserialized response
      * @throws IllegalArgumentException if {@code executor} is {@code null}.
@@ -1528,7 +1595,7 @@ public final class HttpRequest {
      * }</pre>
      *
      * @param <T> The type of the response object
-     * @param resultClass The class of the expected response object. Must not be {@code null}.
+     * @param resultClass The class of the expected response object (may be {@code null} or {@code Void.class} to discard the response body).
      * @return A ContinuableFuture that will complete with the deserialized response
      * @throws RejectedExecutionException if the executor of the underlying {@link HttpClient} refuses the task, for example a bounded executor whose
      *         queue is full; exceeding the client's in-flight limit is instead reported through the returned future
@@ -1551,7 +1618,7 @@ public final class HttpRequest {
      * }</pre>
      *
      * @param <T> The type of the response object
-     * @param resultClass The class of the expected response object. Must not be {@code null}.
+     * @param resultClass The class of the expected response object (may be {@code null} or {@code Void.class} to discard the response body).
      * @param executor The executor to use for the asynchronous operation. Must not be {@code null}.
      * @return A ContinuableFuture that will complete with the deserialized response
      * @throws IllegalArgumentException if {@code executor} is {@code null}.
@@ -1622,7 +1689,7 @@ public final class HttpRequest {
      * }</pre>
      *
      * @param <T> The type of the response object
-     * @param resultClass The class of the expected response object. Must not be {@code null}.
+     * @param resultClass The class of the expected response object (may be {@code null} or {@code Void.class} to discard the response body).
      * @return A ContinuableFuture that will complete with the deserialized response
      * @throws RejectedExecutionException if the executor of the underlying {@link HttpClient} refuses the task, for example a bounded executor whose
      *         queue is full; exceeding the client's in-flight limit is instead reported through the returned future
@@ -1645,7 +1712,7 @@ public final class HttpRequest {
      * }</pre>
      *
      * @param <T> The type of the response object
-     * @param resultClass The class of the expected response object. Must not be {@code null}.
+     * @param resultClass The class of the expected response object (may be {@code null} or {@code Void.class} to discard the response body).
      * @param executor The executor to use for the asynchronous operation. Must not be {@code null}.
      * @return A ContinuableFuture that will complete with the deserialized response
      * @throws IllegalArgumentException if {@code executor} is {@code null}.
@@ -1713,7 +1780,7 @@ public final class HttpRequest {
      * }</pre>
      *
      * @param <T> The type of the response object
-     * @param resultClass The class of the expected response object. Must not be {@code null}.
+     * @param resultClass The class of the expected response object (may be {@code null} or {@code Void.class} to discard the response body).
      * @return A ContinuableFuture that will complete with the deserialized response
      * @throws RejectedExecutionException if the executor of the underlying {@link HttpClient} refuses the task, for example a bounded executor whose
      *         queue is full; exceeding the client's in-flight limit is instead reported through the returned future
@@ -1735,7 +1802,7 @@ public final class HttpRequest {
      * }</pre>
      *
      * @param <T> The type of the response object
-     * @param resultClass The class of the expected response object. Must not be {@code null}.
+     * @param resultClass The class of the expected response object (may be {@code null} or {@code Void.class} to discard the response body).
      * @param executor The executor to use for the asynchronous operation. Must not be {@code null}.
      * @return A ContinuableFuture that will complete with the deserialized response
      * @throws IllegalArgumentException if {@code executor} is {@code null}.
@@ -1823,7 +1890,7 @@ public final class HttpRequest {
      * }</pre>
      *
      * @param <T> The type of the response object
-     * @param resultClass The class of the expected response object. Must not be {@code null}.
+     * @param resultClass The class of the expected response object (may be {@code null} or {@code Void.class} to discard the response body).
      * @param executor The executor to use for the asynchronous operation. Must not be {@code null}.
      * @return A ContinuableFuture that will complete with the response
      * @throws IllegalArgumentException if {@code executor} is {@code null}.
@@ -1849,7 +1916,7 @@ public final class HttpRequest {
      *
      * @param httpMethod The HTTP method to use (GET, POST, PUT, DELETE, HEAD, etc.). Must not be {@code null}.
      * @return A ContinuableFuture that will complete with the HttpResponse; an unsupported
-     *         {@link HttpMethod#PATCH} ({@link UnsupportedOperationException}) or a payload/method
+     *         {@link HttpMethod#PATCH} or {@link HttpMethod#CONNECT} ({@link UnsupportedOperationException}) or a payload/method
      *         mismatch ({@link IllegalStateException}) fails the future instead of throwing here
      * @throws IllegalArgumentException if {@code httpMethod} is {@code null}.
      * @throws RejectedExecutionException if the executor of the underlying {@link HttpClient} refuses the task, for example a bounded executor whose
@@ -1875,15 +1942,13 @@ public final class HttpRequest {
      * @param httpMethod The HTTP method to use (GET, POST, PUT, DELETE, HEAD, etc.). Must not be {@code null}.
      * @param executor The executor to use for the asynchronous operation. Must not be {@code null}.
      * @return A ContinuableFuture that will complete with the HttpResponse
-     * @throws IllegalArgumentException if {@code executor} is {@code null}, or {@code httpMethod} is {@code null}.
+     * @throws IllegalArgumentException if {@code httpMethod} is {@code null}, or {@code executor} is {@code null}.
      * @throws RejectedExecutionException if {@code executor} refuses the task, for example a bounded executor whose queue is full; exceeding the
      *         client's in-flight limit is instead reported through the returned future
      */
     @Beta
     public ContinuableFuture<HttpResponse> asyncExecute(final HttpMethod httpMethod, final Executor executor)
             throws IllegalArgumentException, RejectedExecutionException {
-        N.checkArgNotNull(executor, cs.executor);
-
         return asyncExecute(httpMethod, HttpResponse.class, executor);
     }
 
@@ -1900,9 +1965,9 @@ public final class HttpRequest {
      *
      * @param <T> The type of the response object
      * @param httpMethod The HTTP method to use (GET, POST, PUT, DELETE, HEAD, etc.). Must not be {@code null}.
-     * @param resultClass The class of the expected response object. Must not be {@code null}.
+     * @param resultClass The class of the expected response object (may be {@code null} or {@code Void.class} to discard the response body).
      * @return A ContinuableFuture that will complete with the deserialized response; an unsupported
-     *         {@link HttpMethod#PATCH} ({@link UnsupportedOperationException}) or a payload/method
+     *         {@link HttpMethod#PATCH} or {@link HttpMethod#CONNECT} ({@link UnsupportedOperationException}) or a payload/method
      *         mismatch ({@link IllegalStateException}) fails the future instead of throwing here
      * @throws IllegalArgumentException if {@code httpMethod} is {@code null}.
      * @throws RejectedExecutionException if the executor of the underlying {@link HttpClient} refuses the task, for example a bounded executor whose
@@ -1932,7 +1997,7 @@ public final class HttpRequest {
      *
      * @param <T> The type of the response object
      * @param httpMethod The HTTP method to use (GET, POST, PUT, DELETE, HEAD, etc.). Must not be {@code null}.
-     * @param resultClass The class of the expected response object. Must not be {@code null}.
+     * @param resultClass The class of the expected response object (may be {@code null} or {@code Void.class} to discard the response body).
      * @param executor The executor to use for the asynchronous operation. Must not be {@code null}.
      * @return A ContinuableFuture that will complete with the deserialized response
      * @throws IllegalArgumentException if {@code httpMethod} is {@code null}, or {@code executor} is {@code null}.
@@ -1964,7 +2029,7 @@ public final class HttpRequest {
      * @param httpMethod The HTTP method to use (GET, POST, PUT, DELETE, HEAD, etc.). Must not be {@code null}.
      * @param output The file to write the response body to. Must not be {@code null}.
      * @return a ContinuableFuture that completes after the response has been written to the file;
-     *         a {@code null} output, an unsupported {@link HttpMethod#PATCH} or a payload/method
+     *         a {@code null} output, an unsupported {@link HttpMethod#PATCH} or {@link HttpMethod#CONNECT}, or a payload/method
      *         mismatch fails the future instead of throwing here
      * @throws IllegalArgumentException if {@code httpMethod} is {@code null}.
      * @throws RejectedExecutionException if the executor of the underlying {@link HttpClient} refuses the task, for example a bounded executor whose
@@ -2034,7 +2099,7 @@ public final class HttpRequest {
      * @param httpMethod The HTTP method to use (GET, POST, PUT, DELETE, HEAD, etc.). Must not be {@code null}.
      * @param output The output stream to write the response body to. Must not be {@code null}.
      * @return a ContinuableFuture that completes after the response has been written to the stream;
-     *         a {@code null} output, an unsupported {@link HttpMethod#PATCH} or a payload/method
+     *         a {@code null} output, an unsupported {@link HttpMethod#PATCH} or {@link HttpMethod#CONNECT}, or a payload/method
      *         mismatch fails the future instead of throwing here
      * @throws IllegalArgumentException if {@code httpMethod} is {@code null}.
      * @throws RejectedExecutionException if the executor of the underlying {@link HttpClient} refuses the task, for example a bounded executor whose
@@ -2105,7 +2170,7 @@ public final class HttpRequest {
      * @param httpMethod The HTTP method to use (GET, POST, PUT, DELETE, HEAD, etc.). Must not be {@code null}.
      * @param output The writer to write the response body to. Must not be {@code null}.
      * @return a ContinuableFuture that completes after the response has been written to the writer;
-     *         a {@code null} output, an unsupported {@link HttpMethod#PATCH} or a payload/method
+     *         a {@code null} output, an unsupported {@link HttpMethod#PATCH} or {@link HttpMethod#CONNECT}, or a payload/method
      *         mismatch fails the future instead of throwing here
      * @throws IllegalArgumentException if {@code httpMethod} is {@code null}.
      * @throws RejectedExecutionException if the executor of the underlying {@link HttpClient} refuses the task, for example a bounded executor whose

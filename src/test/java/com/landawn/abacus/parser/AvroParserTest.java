@@ -1,5 +1,6 @@
 package com.landawn.abacus.parser;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -40,6 +41,11 @@ import org.junit.jupiter.api.io.TempDir;
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.exception.UncheckedIOException;
+import com.landawn.abacus.parser.entity.AvroNpeOnPutRecord;
+import com.landawn.abacus.parser.entity.AvroTrustFixed;
+import com.landawn.abacus.parser.entity.AvroTrustInnerRecord;
+import com.landawn.abacus.parser.entity.AvroTrustOuterRecord;
+import com.landawn.abacus.parser.entity.AvroTrustStatus;
 import com.landawn.abacus.parser.entity.User;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.IOUtil;
@@ -2207,5 +2213,340 @@ public class AvroParserTest extends TestBase {
         assertSame(Integer.class, AbstractParser.choosePropClass(Number.class, Integer.class));
         assertSame(Integer.class, AbstractParser.choosePropClass(null, Integer.class));
         assertSame(Number.class, AbstractParser.choosePropClass(Number.class, String.class));
+    }
+
+    @Test
+    public void testTruncatedContainersAndInvalidSyncMarkersFailWithUncheckedIOException() throws IOException {
+        final ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        final List<TestBean> beans = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            final TestBean b = new TestBean();
+            b.setName("bean-" + i);
+            b.setAge(20 + i);
+            beans.add(b);
+        }
+        parser.serialize(beans, AvroSerConfig.create().setSchema(testSchema), baos);
+        final byte[] validBytes = baos.toByteArray();
+        final AvroDeserConfig listCfg = AvroDeserConfig.create().setSchema(testSchema).setElementType(TestBean.class);
+
+        // Truncated by 1 byte (partial trailing sync marker) and by 8 bytes (mid sync marker).
+        assertThrows(UncheckedIOException.class,
+                () -> parser.deserialize(new ByteArrayInputStream(Arrays.copyOf(validBytes, validBytes.length - 1)), listCfg, List.class));
+        assertThrows(UncheckedIOException.class,
+                () -> parser.deserialize(new ByteArrayInputStream(Arrays.copyOf(validBytes, validBytes.length - 8)), listCfg, List.class));
+
+        // Truncated mid-data-block.
+        assertThrows(UncheckedIOException.class,
+                () -> parser.deserialize(new ByteArrayInputStream(Arrays.copyOf(validBytes, validBytes.length - 25)), listCfg, List.class));
+
+        // Corrupted trailing sync marker byte.
+        final byte[] badSync = validBytes.clone();
+        badSync[badSync.length - 1] ^= 0x01;
+        assertThrows(UncheckedIOException.class, () -> parser.deserialize(new ByteArrayInputStream(badSync), listCfg, List.class));
+
+        // Truncated SpecificRecord container (single and collection).
+        final ByteArrayOutputStream userOut = new ByteArrayOutputStream();
+        parser.serialize(Arrays.asList(user("alice", 1), user("bob", 2)), null, userOut);
+        final byte[] userBytes = userOut.toByteArray();
+        final AvroDeserConfig userListCfg = AvroDeserConfig.create().setElementType(User.class);
+        assertThrows(UncheckedIOException.class,
+                () -> parser.deserialize(new ByteArrayInputStream(Arrays.copyOf(userBytes, userBytes.length - 4)), userListCfg, List.class));
+        assertThrows(UncheckedIOException.class, () -> parser.deserialize(new ByteArrayInputStream(Arrays.copyOf(userBytes, 10)), null, User.class));
+    }
+
+    @Test
+    public void testMalformedHeaderVarlongDoesNotLeakArithmeticExceptionAndSkipTracksBytes() throws Exception {
+        final AvroDeserConfig cfg = AvroDeserConfig.create().setSchema(testSchema);
+
+        // Valid Avro magic followed by zigzag-encoded Long.MIN_VALUE (0xFFFFFFFFFFFFFFFF -> -decoded overflows).
+        final byte[] minLongVarlong = new byte[] { 'O', 'b', 'j', 1, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF,
+                (byte) 0xFF, (byte) 0xFF, 0x01, 0x00 };
+        assertThrows(UncheckedIOException.class, () -> parser.deserialize(new ByteArrayInputStream(minLongVarlong), cfg, TestBean.class));
+
+        // Valid Avro magic followed by zigzag-encoded Long.MAX_VALUE (decoded * 2 overflows).
+        // Must not leak ArithmeticException from AvroNonClosingInputStream; Avro rejects the huge map count itself.
+        final byte[] maxLongVarlong = new byte[] { 'O', 'b', 'j', 1, (byte) 0xFE, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF,
+                (byte) 0xFF, (byte) 0xFF, 0x01, 0x00 };
+        final RuntimeException maxLongEx = assertThrows(RuntimeException.class,
+                () -> parser.deserialize(new ByteArrayInputStream(maxLongVarlong), cfg, TestBean.class));
+        assertFalse(maxLongEx instanceof ArithmeticException, "Must not leak ArithmeticException: " + maxLongEx);
+        assertTrue(maxLongEx instanceof UncheckedIOException || maxLongEx instanceof UnsupportedOperationException, "Unexpected exception type: " + maxLongEx);
+
+        // Valid Avro magic followed by >10 continuation bytes (varlongShift >= 64).
+        final byte[] excessiveContinuation = new byte[] { 'O', 'b', 'j', 1, (byte) 0x80, (byte) 0x80, (byte) 0x80, (byte) 0x80, (byte) 0x80, (byte) 0x80,
+                (byte) 0x80, (byte) 0x80, (byte) 0x80, (byte) 0x80, (byte) 0x80, 0x00 };
+        assertThrows(UncheckedIOException.class, () -> parser.deserialize(new ByteArrayInputStream(excessiveContinuation), cfg, TestBean.class));
+
+        // Non-magic bytes followed by overflow varlong must also throw UncheckedIOException, never ArithmeticException.
+        final byte[] nonMagicOverflow = new byte[] { 'B', 'A', 'D', '!', (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF,
+                (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, 0x01 };
+        assertThrows(UncheckedIOException.class, () -> parser.deserialize(new ByteArrayInputStream(nonMagicOverflow), cfg, TestBean.class));
+
+        // Verify AvroNonClosingInputStream.skip(long) updates header/tail/EOF tracking rather than bypassing observeByte.
+        final ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        final TestBean bean = new TestBean();
+        bean.setName("skip-check");
+        bean.setAge(7);
+        parser.serialize(bean, AvroSerConfig.create().setSchema(testSchema), baos);
+        final byte[] validBytes = baos.toByteArray();
+
+        final Method wrapMethod = AvroParser.class.getDeclaredMethod("nonClosingInputStream", java.io.InputStream.class);
+        wrapMethod.setAccessible(true);
+        final java.io.InputStream wrapped = (java.io.InputStream) wrapMethod.invoke(null, new ByteArrayInputStream(validBytes));
+        final long skipped = wrapped.skip(validBytes.length);
+        assertEquals(validBytes.length, skipped);
+
+        final Method endsWithSync = wrapped.getClass().getDeclaredMethod("endsWithHeaderSync");
+        endsWithSync.setAccessible(true);
+        assertTrue((Boolean) endsWithSync.invoke(wrapped));
+    }
+
+    @Test
+    public void testNextAvroDatumPreservesGenuineNpeOnLargeValidStream() {
+        final List<AvroNpeOnPutRecord> records = new ArrayList<>();
+        final String payload = "x".repeat(1024);
+        for (int i = 0; i < 20; i++) {
+            records.add(new AvroNpeOnPutRecord(payload + i));
+        }
+
+        final ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        parser.serialize(records, null, baos);
+        final byte[] largeAvroBytes = baos.toByteArray();
+        assertTrue(largeAvroBytes.length > 16384, "Expected >16KB Avro payload, got " + largeAvroBytes.length);
+
+        AvroNpeOnPutRecord.failOnPut = true;
+        try {
+            final NullPointerException npeSingle = assertThrows(NullPointerException.class,
+                    () -> parser.deserialize(new ByteArrayInputStream(largeAvroBytes), null, AvroNpeOnPutRecord.class));
+            assertEquals("boom from SpecificRecord.put", npeSingle.getMessage());
+
+            final AvroDeserConfig listCfg = AvroDeserConfig.create().setElementType(AvroNpeOnPutRecord.class);
+            final NullPointerException npeList = assertThrows(NullPointerException.class,
+                    () -> parser.deserialize(new ByteArrayInputStream(largeAvroBytes), listCfg, List.class));
+            assertEquals("boom from SpecificRecord.put", npeList.getMessage());
+        } finally {
+            AvroNpeOnPutRecord.failOnPut = false;
+        }
+    }
+
+    @Test
+    public void testTrustSpecificSchemaTypesAllowsNestedRecordEnumAndFixed() {
+        final AvroTrustOuterRecord sample = new AvroTrustOuterRecord(new AvroTrustInnerRecord("core"), AvroTrustStatus.ACTIVE,
+                new AvroTrustFixed(new byte[] { 1, 2, 3, 4 }), new AvroTrustInnerRecord("opt"), Arrays.asList(new AvroTrustInnerRecord("arr1")),
+                java.util.Map.of("k", new AvroTrustInnerRecord("map1")));
+
+        final ByteArrayOutputStream singleOut = new ByteArrayOutputStream();
+        parser.serialize(sample, null, singleOut);
+        final byte[] singleBytes = singleOut.toByteArray();
+
+        final ByteArrayOutputStream listOut = new ByteArrayOutputStream();
+        parser.serialize(Arrays.asList(sample), null, listOut);
+        final byte[] listBytes = listOut.toByteArray();
+
+        final org.apache.avro.util.ClassSecurityValidator.ClassSecurityPredicate previous = org.apache.avro.util.ClassSecurityValidator.getGlobal();
+        try {
+            final org.apache.avro.util.ClassSecurityValidator.ClassSecurityPredicate restrictive = cls -> cls != AvroTrustOuterRecord.class
+                    && cls != AvroTrustInnerRecord.class && cls != AvroTrustStatus.class && cls != AvroTrustFixed.class
+                    && (previous == null || previous.isTrusted(cls));
+
+            org.apache.avro.util.ClassSecurityValidator.setGlobal(restrictive);
+            final AvroTrustOuterRecord restored = parser.deserialize(new ByteArrayInputStream(singleBytes), null, AvroTrustOuterRecord.class);
+            assertNotNull(restored);
+            assertEquals("core", restored.inner.label.toString());
+            assertEquals(AvroTrustStatus.ACTIVE, restored.status);
+            assertArrayEquals(new byte[] { 1, 2, 3, 4 }, restored.token.bytes());
+            assertEquals("opt", restored.optInner.label.toString());
+            assertEquals(1, restored.innerList.size());
+            assertEquals("arr1", restored.innerList.get(0).label.toString());
+            assertEquals("map1", restored.innerMap.get("k").label.toString());
+
+            // Also test collection-of-SpecificRecord deserialization starting from a fresh restrictive validator.
+            org.apache.avro.util.ClassSecurityValidator.setGlobal(restrictive);
+            final List<AvroTrustOuterRecord> restoredList = parser.deserialize(new ByteArrayInputStream(listBytes),
+                    AvroDeserConfig.create().setElementType(AvroTrustOuterRecord.class), List.class);
+            assertEquals(1, restoredList.size());
+            assertEquals(AvroTrustStatus.ACTIVE, restoredList.get(0).status);
+            assertArrayEquals(new byte[] { 1, 2, 3, 4 }, restoredList.get(0).token.bytes());
+        } finally {
+            org.apache.avro.util.ClassSecurityValidator.setGlobal(previous);
+        }
+    }
+
+    // Types the application's predicate already trusts must stay under its control: deserializing must not cache their
+    // names, or a later revocation by the application is overridden JVM-wide. Types it did not trust are still added.
+    @Test
+    public void testTrustSpecificSchemaTypesDoesNotLatchTypesTheApplicationAlreadyTrusts() {
+        final AvroTrustOuterRecord sample = new AvroTrustOuterRecord(new AvroTrustInnerRecord("core"), AvroTrustStatus.ACTIVE,
+                new AvroTrustFixed(new byte[] { 1, 2, 3, 4 }), new AvroTrustInnerRecord("opt"), Arrays.asList(new AvroTrustInnerRecord("arr1")),
+                java.util.Map.of("k", new AvroTrustInnerRecord("map1")));
+        final ByteArrayOutputStream out = new ByteArrayOutputStream();
+        parser.serialize(sample, null, out);
+
+        final org.apache.avro.util.ClassSecurityValidator.ClassSecurityPredicate previous = org.apache.avro.util.ClassSecurityValidator.getGlobal();
+        final java.util.concurrent.atomic.AtomicBoolean appTrustsOuterAndInner = new java.util.concurrent.atomic.AtomicBoolean(true);
+        try {
+            // Outer and Inner are trusted by the application (revocably); Status and Fixed are not trusted by it.
+            final org.apache.avro.util.ClassSecurityValidator.ClassSecurityPredicate application = cls -> {
+                if (cls == AvroTrustOuterRecord.class || cls == AvroTrustInnerRecord.class) {
+                    return appTrustsOuterAndInner.get();
+                }
+                return cls != AvroTrustStatus.class && cls != AvroTrustFixed.class && (previous == null || previous.isTrusted(cls));
+            };
+            org.apache.avro.util.ClassSecurityValidator.setGlobal(application);
+
+            final AvroTrustOuterRecord restored = parser.deserialize(new ByteArrayInputStream(out.toByteArray()), null, AvroTrustOuterRecord.class);
+            assertEquals(AvroTrustStatus.ACTIVE, restored.status);
+
+            final org.apache.avro.util.ClassSecurityValidator.ClassSecurityPredicate installed = org.apache.avro.util.ClassSecurityValidator.getGlobal();
+            assertTrue(installed.isTrusted(AvroTrustStatus.class));
+            assertTrue(installed.isTrusted(AvroTrustFixed.class));
+
+            appTrustsOuterAndInner.set(false);
+            assertFalse(installed.isTrusted(AvroTrustOuterRecord.class));
+            assertFalse(installed.isTrusted(AvroTrustInnerRecord.class));
+        } finally {
+            org.apache.avro.util.ClassSecurityValidator.setGlobal(previous);
+        }
+    }
+
+    @Test
+    public void testDeserializeImmutableCollectionsAndEnumMap() {
+        // 1. ImmutableList and ImmutableSet of beans from record sequence.
+        final TestBean b1 = new TestBean();
+        b1.setName("a");
+        b1.setAge(1);
+        final TestBean b2 = new TestBean();
+        b2.setName("b");
+        b2.setAge(2);
+        final String recordSeq = parser.serialize(Arrays.asList(b1, b2), AvroSerConfig.create().setSchema(testSchema));
+        final AvroDeserConfig beanCfg = AvroDeserConfig.create().setSchema(testSchema);
+
+        final com.landawn.abacus.util.ImmutableList<TestBean> immBeans = parser.deserialize(recordSeq, beanCfg,
+                new com.landawn.abacus.util.TypeReference<com.landawn.abacus.util.ImmutableList<TestBean>>() {
+                }.type());
+        assertEquals(2, immBeans.size());
+        assertEquals("a", immBeans.get(0).getName());
+        assertThrows(UnsupportedOperationException.class, () -> immBeans.add(b1));
+
+        // 2. ImmutableList and ImmutableSet from Avro array schema.
+        final String arrayStr = parser.serialize(Arrays.asList("x", "y", "x"), AvroSerConfig.create().setSchema(arraySchema));
+        final AvroDeserConfig arrCfg = AvroDeserConfig.create().setSchema(arraySchema);
+        final com.landawn.abacus.util.ImmutableSet<String> immSet = parser.deserialize(arrayStr, arrCfg,
+                new com.landawn.abacus.util.TypeReference<com.landawn.abacus.util.ImmutableSet<String>>() {
+                }.type());
+        assertEquals(2, immSet.size());
+        assertTrue(immSet.contains("x") && immSet.contains("y"));
+        assertThrows(UnsupportedOperationException.class, () -> immSet.add("z"));
+
+        // 3. ImmutableList of SpecificRecord.
+        final String userSeq = parser.serialize(Arrays.asList(user("u1", 10), user("u2", 20)));
+        final com.landawn.abacus.util.ImmutableList<User> immUsers = parser.deserialize(userSeq, null,
+                new com.landawn.abacus.util.TypeReference<com.landawn.abacus.util.ImmutableList<User>>() {
+                }.type());
+        assertEquals(2, immUsers.size());
+        assertEquals("u1", immUsers.get(0).getName().toString());
+        assertThrows(UnsupportedOperationException.class, () -> immUsers.add(user("u3", 30)));
+
+        // 4. ImmutableMap and EnumMap from root Avro MAP schema.
+        final Schema intMapSchema = new Schema.Parser().parse("{\"type\":\"map\",\"values\":\"int\"}");
+        final Map<String, Integer> mapInput = new HashMap<>();
+        mapInput.put("MONDAY", 1);
+        mapInput.put("FRIDAY", 5);
+        final String mapStr = parser.serialize(mapInput, AvroSerConfig.create().setSchema(intMapSchema));
+        final AvroDeserConfig mapCfg = AvroDeserConfig.create().setSchema(intMapSchema);
+
+        final com.landawn.abacus.util.ImmutableMap<String, Integer> immMap = parser.deserialize(mapStr, mapCfg,
+                new com.landawn.abacus.util.TypeReference<com.landawn.abacus.util.ImmutableMap<String, Integer>>() {
+                }.type());
+        assertEquals(Integer.valueOf(1), immMap.get("MONDAY"));
+        assertEquals(Integer.valueOf(5), immMap.get("FRIDAY"));
+        assertThrows(UnsupportedOperationException.class, () -> immMap.put("SUNDAY", 7));
+
+        final java.util.EnumMap<java.time.DayOfWeek, Integer> enumMap = parser.deserialize(mapStr, mapCfg,
+                new com.landawn.abacus.util.TypeReference<java.util.EnumMap<java.time.DayOfWeek, Integer>>() {
+                }.type());
+        assertEquals(Integer.valueOf(1), enumMap.get(java.time.DayOfWeek.MONDAY));
+        assertEquals(Integer.valueOf(5), enumMap.get(java.time.DayOfWeek.FRIDAY));
+
+        // 5. ImmutableMap and EnumMap from root Avro RECORD schema (fromGenericRecord path).
+        final Schema dayRecSchema = new Schema.Parser()
+                .parse("{\"type\":\"record\",\"name\":\"DayRec\",\"fields\":[{\"name\":\"MONDAY\",\"type\":\"int\"},{\"name\":\"TUESDAY\",\"type\":\"int\"}]}");
+        final GenericRecord dayRec = new GenericData.Record(dayRecSchema);
+        dayRec.put("MONDAY", 10);
+        dayRec.put("TUESDAY", 20);
+        final String recMapStr = parser.serialize(dayRec, AvroSerConfig.create().setSchema(dayRecSchema));
+        final AvroDeserConfig recMapCfg = AvroDeserConfig.create().setSchema(dayRecSchema);
+
+        final com.landawn.abacus.util.ImmutableMap<String, Integer> immRecMap = parser.deserialize(recMapStr, recMapCfg,
+                new com.landawn.abacus.util.TypeReference<com.landawn.abacus.util.ImmutableMap<String, Integer>>() {
+                }.type());
+        assertEquals(Integer.valueOf(10), immRecMap.get("MONDAY"));
+        assertEquals(Integer.valueOf(20), immRecMap.get("TUESDAY"));
+        assertThrows(UnsupportedOperationException.class, () -> immRecMap.put("WEDNESDAY", 30));
+
+        final java.util.EnumMap<java.time.DayOfWeek, Integer> enumRecMap = parser.deserialize(recMapStr, recMapCfg,
+                new com.landawn.abacus.util.TypeReference<java.util.EnumMap<java.time.DayOfWeek, Integer>>() {
+                }.type());
+        assertEquals(Integer.valueOf(10), enumRecMap.get(java.time.DayOfWeek.MONDAY));
+        assertEquals(Integer.valueOf(20), enumRecMap.get(java.time.DayOfWeek.TUESDAY));
+
+        // Raw EnumMap (Object key type, not an enum) must fail with ParsingException.
+        assertThrows(ParsingException.class, () -> parser.deserialize(recMapStr, recMapCfg, java.util.EnumMap.class));
+    }
+
+    @Test
+    public void testDeserialize_interfaceTargetRejectedAndObjectReturnsGenericRecord() {
+        final Schema bytesRecSchema = new Schema.Parser()
+                .parse("{\"type\":\"record\",\"name\":\"BytesRec\",\"fields\":[{\"name\":\"payload\",\"type\":\"bytes\"}]}");
+        final GenericRecord rec = new GenericData.Record(bytesRecSchema);
+        rec.put("payload", java.nio.ByteBuffer.wrap(new byte[] { 1, 2, 3, 4 }));
+
+        final String encoded = parser.serialize(rec, AvroSerConfig.create().setSchema(bytesRecSchema));
+        final AvroDeserConfig cfg = AvroDeserConfig.create().setSchema(bytesRecSchema);
+
+        // Non-Serializable ByteBuffer inside Map<String, Serializable> hits ObjectType<Serializable> guard instead of unchecked String cast.
+        assertThrows(IllegalArgumentException.class,
+                () -> parser.deserialize(encoded, cfg, new com.landawn.abacus.util.TypeReference<Map<String, java.io.Serializable>>() {
+                }.type()));
+
+        // GenericRecord datum deserialized as an unrelated non-Object interface (Serializable) must fail cleanly.
+        assertThrows(IllegalArgumentException.class, () -> parser.deserialize(encoded, cfg, java.io.Serializable.class));
+
+        // Open Object value slot inside Map<String, Object> still passes the ByteBuffer payload through unchanged.
+        final Map<String, Object> asMap = parser.deserialize(encoded, cfg, new com.landawn.abacus.util.TypeReference<Map<String, Object>>() {
+        }.type());
+        assertTrue(asMap.get("payload") instanceof java.nio.ByteBuffer);
+
+        // Non-record Avro payload (ARRAY schema) deserialized into GenericRecord.class must throw IllegalArgumentException.
+        final Schema arraySchema = Schema.createArray(Schema.create(Schema.Type.STRING));
+        final org.apache.avro.generic.GenericArray<String> avroArray = new GenericData.Array<>(1, arraySchema);
+        avroArray.add("elem");
+        final java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+        try (org.apache.avro.file.DataFileWriter<Object> dfw = new org.apache.avro.file.DataFileWriter<>(
+                new org.apache.avro.generic.GenericDatumWriter<>(arraySchema)).create(arraySchema, baos)) {
+            dfw.append(avroArray);
+        } catch (final java.io.IOException e) {
+            throw new RuntimeException(e);
+        }
+        final AvroDeserConfig arrayDeserCfg = AvroDeserConfig.create().setSchema(arraySchema);
+        assertThrows(IllegalArgumentException.class,
+                () -> parser.deserialize(new java.io.ByteArrayInputStream(baos.toByteArray()), arrayDeserCfg, GenericRecord.class));
+    }
+
+    @Test
+    public void testSerializeNullToOutputStreamFlushesValidStreamAndAllowsNullNoOp() {
+        assertDoesNotThrow(() -> parser.serialize(null, (OutputStream) null));
+        assertDoesNotThrow(() -> parser.serialize(null, serConfig(), (OutputStream) null));
+
+        final java.util.concurrent.atomic.AtomicInteger flushes = new java.util.concurrent.atomic.AtomicInteger();
+        final OutputStream tracking = new ByteArrayOutputStream() {
+            @Override
+            public void flush() throws IOException {
+                flushes.incrementAndGet();
+                super.flush();
+            }
+        };
+        parser.serialize(null, serConfig(), tracking);
+        assertEquals(1, flushes.get());
     }
 }

@@ -163,6 +163,40 @@ public class OptionalShortType extends AbstractOptionalType<OptionalShort> {
     }
 
     /**
+     * Converts an object to an {@link OptionalShort}.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return an {@code OptionalShort} containing the converted value, or {@link OptionalShort#empty()} if {@code obj} is
+     *         {@code null}, an empty optional/nullable, a wrapper holding {@code null}, or converts to an empty string
+     * @throws NumberFormatException if the string representation of {@code obj} is not a valid integer token
+     * @throws ArithmeticException if the string representation of {@code obj} is outside the {@code short} range
+     */
+    @Override
+    public OptionalShort valueOf(final Object obj) throws NumberFormatException, ArithmeticException {
+        if (obj == null) {
+            return OptionalShort.empty();
+        } else if (obj instanceof OptionalShort opt) {
+            return opt;
+        }
+
+        final Object val = Utils.unwrapValue(obj);
+
+        if (val == Utils.EMPTY_WRAPPER || val == null) {
+            return OptionalShort.empty();
+        }
+
+        final Object unwrapped = val == Utils.NOT_A_WRAPPER ? obj : val;
+
+        if (unwrapped instanceof Short || unwrapped instanceof Byte) {
+            return OptionalShort.of(((Number) unwrapped).shortValue());
+        } else if (unwrapped instanceof String str) {
+            return valueOf(str);
+        }
+
+        return super.valueOf(unwrapped);
+    }
+
+    /**
      * Retrieves a short value from a ResultSet at the specified column index and wraps it in an {@link OptionalShort}.
      * Handles type conversion if the database column is not a short type.
      *
@@ -226,7 +260,7 @@ public class OptionalShortType extends AbstractOptionalType<OptionalShort> {
      * @return an OptionalShort containing the short value, or empty if the column value is SQL NULL. A non-{@code Number}
      *         column value is coerced with {@link Numbers#toShort(Object)}, so an empty string yields a <i>present</i>
      *         zero, unlike {@link #valueOf(String)} which answers empty for {@code ""}. ({@code ShortType.get} is not a
-     *         reference for this case: it reads {@link java.sql.ResultSet#getShort(int)} rather than
+     *         reference for this case: it reads {@link java.sql.ResultSet#getShort(String)} rather than
      *         {@code getObject}, so a text column is coerced there by the JDBC driver.)
      * @throws NullPointerException if {@code rs} is {@code null}.
      * @throws SQLException if the result set is closed, the requested column is invalid, or the JDBC read fails.

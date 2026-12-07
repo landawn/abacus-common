@@ -20,6 +20,7 @@ import java.util.List;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
+import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.SK;
@@ -177,8 +178,10 @@ public final class PrimitiveLongArrayType extends AbstractPrimitiveArrayType<lon
      * @param str the string to parse, expected format is "[value1, value2, ...]"
      * @return the parsed long array, or {@code null} if the input string is {@code null}, empty, or blank.
      *         Returns an empty array for "[]".
-     * @throws IllegalArgumentException if an unquoted element is empty or whitespace-only.
-     * @throws NumberFormatException if an element (after removing its enclosing quotes, if any) is not a valid integer literal
+     * @throws IllegalArgumentException if an unquoted element is empty or whitespace-only, or a quoted element
+     *         contains a malformed Unicode escape.
+     * @throws NumberFormatException if an element, read by its content when quoted, is not a valid integer literal (an
+     *         empty quoted element included)
      * @throws ArithmeticException if an element is outside the {@code long} range
      * @see #valueOf(Object)
      * @see #stringOf(long[])
@@ -200,17 +203,38 @@ public final class PrimitiveLongArrayType extends AbstractPrimitiveArrayType<lon
 
         final String[] strs = split(str);
         final int len = strs.length;
+
+        if (len == 0) {
+            return N.EMPTY_LONG_ARRAY;
+        }
+
         final long[] a = new long[len];
 
-        if (len > 0) {
-            for (int i = 0; i < len; i++) {
-                // Compact JSON text form: serializeTo quotes every value under writeLongAsString; read that form
-                // back, with escapes and null defaults handled by the shared jsonElementContent.
-                a[i] = elementType.valueOf(jsonElementContent(strs[i]));
-            }
+        for (int i = 0; i < len; i++) {
+            // Compact JSON text form: serializeTo quotes every value under writeLongAsString; read that form
+            // back, with escapes and null defaults handled by the shared jsonElementContent.
+            a[i] = elementType.valueOf(jsonElementContent(strs[i]));
         }
 
         return a;
+    }
+
+    /**
+     * Converts an object to a primitive {@code long[]}, cloning an existing {@code long[]} directly.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return a cloned {@code long[]} if {@code obj} is already a {@code long[]}, the parsed array otherwise, or {@code null} if {@code obj} is {@code null}
+     */
+    @MayReturnNull
+    @Override
+    public long[] valueOf(final Object obj) {
+        if (obj == null) {
+            return null; // NOSONAR
+        } else if (obj instanceof long[] longs) {
+            return longs.clone();
+        }
+
+        return super.valueOf(obj);
     }
 
     /**
@@ -232,10 +256,9 @@ public final class PrimitiveLongArrayType extends AbstractPrimitiveArrayType<lon
      * }</pre>
      *
      * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} produces the JSON/XML
-     * serialized form (applying string quotation and character escaping per the serialization config) and is used by the
-     * JSON/XML serializers.
+     * <b>appendTo vs. serializeTo:</b> both methods use the same bracket-enclosed scalar-element syntax for
+     * {@code long[]} values (unless {@code writeLongAsString} is configured on {@code serializeTo});
+     * {@code serializeTo} writes to a {@code CharacterWriter} for serializer pipelines.
      *
      * @param appendable the Appendable to write to (e.g., StringBuilder, Writer)
      * @param x the long array to append
@@ -255,6 +278,32 @@ public final class PrimitiveLongArrayType extends AbstractPrimitiveArrayType<lon
     public void appendTo(final Appendable appendable, final long[] x) throws NullPointerException, IOException {
         if (x == null) {
             appendable.append(NULL_STRING);
+        } else if (appendable instanceof StringBuilder sb) {
+            sb.append(SK._BRACKET_L);
+
+            for (int i = 0, len = x.length; i < len; i++) {
+                if (i > 0) {
+                    sb.append(ELEMENT_SEPARATOR);
+                }
+
+                sb.append(x[i]);
+            }
+
+            sb.append(SK._BRACKET_R);
+        } else if (appendable instanceof StringBuffer sb) {
+            sb.append(SK._BRACKET_L);
+
+            for (int i = 0, len = x.length; i < len; i++) {
+                if (i > 0) {
+                    sb.append(ELEMENT_SEPARATOR);
+                }
+
+                sb.append(x[i]);
+            }
+
+            sb.append(SK._BRACKET_R);
+        } else if (appendable instanceof CharacterWriter writer) {
+            serializeTo(writer, x, null);
         } else {
             appendable.append(SK._BRACKET_L);
 
@@ -296,14 +345,12 @@ public final class PrimitiveLongArrayType extends AbstractPrimitiveArrayType<lon
      * }</pre>
      *
      * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
-     * {@code CharacterWriter}, applying string quotation and character escaping according to the supplied serialization
-     * config (a {@code null} config means no surrounding quotation). It is the streaming counterpart of {@code stringOf}
-     * and is invoked by the JSON/XML serializers.
+     * This method is specifically designed for JSON/XML serialization: it writes numeric literals directly to the
+     * {@code CharacterWriter} (quoting each numeric value when {@code writeLongAsString} is enabled with a non-zero
+     * string quotation).
      * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and escaped),
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
+     * <b>serializeTo vs. appendTo:</b> both methods use the same bracket-enclosed scalar-element syntax for
+     * {@code long[]} values by default; {@code serializeTo} writes to a {@code CharacterWriter} for serializer pipelines.
      *
      * @param writer the CharacterWriter to write to
      * @param x the long array to write
@@ -319,18 +366,36 @@ public final class PrimitiveLongArrayType extends AbstractPrimitiveArrayType<lon
             writer.write(NULL_CHAR_ARRAY);
         } else {
             writer.write(SK._BRACKET_L);
+            final char quotation = x.length > 0 && config != null && config.isWriteLongAsString() ? config.getStringQuotation() : 0;
 
-            for (int i = 0, len = x.length; i < len; i++) {
-                if (i > 0) {
-                    writer.write(ELEMENT_SEPARATOR);
-                }
+            if (quotation != 0) {
+                if (writer instanceof BufferedJsonWriter) {
+                    for (int i = 0, len = x.length; i < len; i++) {
+                        if (i > 0) {
+                            writer.write(ELEMENT_SEPARATOR_CHAR_ARRAY);
+                        }
 
-                if (config != null && config.isWriteLongAsString() && config.getStringQuotation() != 0) {
-                    final char quotation = config.getStringQuotation();
-                    writer.write(quotation);
-                    writer.write(x[i]);
-                    writer.write(quotation);
+                        writer.write(quotation);
+                        writer.write(x[i]);
+                        writer.write(quotation);
+                    }
                 } else {
+                    for (int i = 0, len = x.length; i < len; i++) {
+                        if (i > 0) {
+                            writer.write(ELEMENT_SEPARATOR_CHAR_ARRAY);
+                        }
+
+                        writer.writeCharacter(quotation);
+                        writer.write(x[i]);
+                        writer.writeCharacter(quotation);
+                    }
+                }
+            } else {
+                for (int i = 0, len = x.length; i < len; i++) {
+                    if (i > 0) {
+                        writer.write(ELEMENT_SEPARATOR_CHAR_ARRAY);
+                    }
+
                     writer.write(x[i]);
                 }
             }
@@ -365,6 +430,8 @@ public final class PrimitiveLongArrayType extends AbstractPrimitiveArrayType<lon
     public long[] collectionToArray(final Collection<?> c) throws ClassCastException, NullPointerException, ArrayIndexOutOfBoundsException {
         if (c == null) {
             return null; // NOSONAR
+        } else if (c.isEmpty()) {
+            return N.EMPTY_LONG_ARRAY;
         }
 
         final long[] a = new long[c.size()];

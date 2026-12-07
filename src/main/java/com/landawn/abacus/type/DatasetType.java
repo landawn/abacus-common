@@ -37,16 +37,12 @@ public class DatasetType extends AbstractType<Dataset> {
     /** The type name constant for Dataset type identification, equal to {@code "Dataset"}. */
     public static final String DATASET = Dataset.class.getSimpleName();
 
-    private final Class<Dataset> typeClass;
-
     /**
      * Package-private constructor for {@code DatasetType}.
      * Instances are created by the {@code TypeFactory}.
      */
     DatasetType() {
         super(DATASET);
-
-        typeClass = Dataset.class;
     }
 
     /**
@@ -56,7 +52,7 @@ public class DatasetType extends AbstractType<Dataset> {
      */
     @Override
     public Class<Dataset> javaType() {
-        return typeClass;
+        return Dataset.class;
     }
 
     /**
@@ -119,15 +115,15 @@ public class DatasetType extends AbstractType<Dataset> {
      * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
      * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
-     * @param str the JSON string to parse; may be {@code null} or empty
-     * @return the deserialized {@link Dataset}, or {@code null} if {@code str} is {@code null} or empty
-     * @throws ParsingException if the nonempty input has invalid JSON syntax or does not match the target type.
+     * @param str the JSON string to parse; may be {@code null}, empty, or blank
+     * @return the deserialized {@link Dataset}, or {@code null} if {@code str} is {@code null}, empty, or blank
+     * @throws ParsingException if the non-blank input has invalid JSON syntax or does not match the target type.
      * @throws RuntimeException if a selected type handler cannot convert a parsed value, or constructing the target value fails.
      * @see #valueOf(Object)
      * @see #stringOf(Dataset)
      */
     @Override
     public Dataset valueOf(final String str) throws ParsingException, RuntimeException {
-        return (Strings.isEmpty(str)) ? null : Utils.jsonParser.deserialize(str, typeClass);
+        return Strings.isBlank(str) ? null : Utils.jsonParser.deserialize(str, this);
     }
 }

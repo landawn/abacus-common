@@ -16,10 +16,9 @@ package com.landawn.abacus.util;
 
 import java.util.AbstractMap;
 import java.util.ArrayDeque;
-import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Deque;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -31,7 +30,6 @@ import java.util.function.IntFunction;
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.annotation.SequentialOnly;
 import com.landawn.abacus.annotation.Stateful;
-import com.landawn.abacus.annotation.SuppressFBWarnings;
 
 /**
  * Interface marking objects that should not be cached or updated.
@@ -71,8 +69,9 @@ import com.landawn.abacus.annotation.SuppressFBWarnings;
  *       Its contents may change as soon as control returns to the producer.</li>
  *   <li>Do <b>NOT</b> modify the wrapped data; these views are intended to be read-only.</li>
  *   <li>If the data must outlive the current step, take a defensive copy via {@code copy()},
- *       {@code toArray(...)}, {@code toList()}, {@code toSet()}, or {@code toCollection(...)} —
- *       those return fresh instances that are safe to retain and modify.</li>
+ *       {@code box()}, {@code toArray(...)}, {@code toList()}, {@code toSet()}, or
+ *       {@code toCollection(...)} — those return detached arrays or collections that are safe
+ *       to retain and modify.</li>
  * </ul>
  *
  */
@@ -103,7 +102,6 @@ public interface NoCachingNoUpdating {
     @Beta
     @SequentialOnly
     @Stateful
-    @SuppressFBWarnings("CN_IDIOM_NO_SUPER_CALL")
     class DisposableArray<T> implements NoCachingNoUpdating, Iterable<T> {
 
         /** The element array */
@@ -123,7 +121,7 @@ public interface NoCachingNoUpdating {
         }
 
         /**
-         * Creates a new DisposableArray with a new array of the specified component type and length.
+         * Creates a new DisposableArray backed by an array of the specified component type and length.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -131,16 +129,22 @@ public interface NoCachingNoUpdating {
          * }</pre>
          *
          * @param <T> the type of elements in the array
-         * @param componentType the class of the array elements; must be a reference type, not a primitive type
-         *                      ({@code int.class}, ...). Use the matching primitive holder
+         * @param componentType the class of the array elements; must be a reference type, not {@code void.class}
+         *                      or a primitive type ({@code int.class}, ...). Use the matching primitive holder
          *                      ({@link DisposableIntArray}, ...) for a primitive array.
          * @param length the length of the array; must be non-negative
-         * @return a new DisposableArray instance backed by a freshly allocated array
-         * @throws IllegalArgumentException if {@code componentType} is {@code null} or a primitive type, or if
-         *         {@code length} is negative.
+         * @return a new DisposableArray instance backed by a freshly allocated array (when {@code length == 0}, a
+         *         shared empty array may be used for some built-in component types, such as {@code String} or
+         *         {@code Object}; other component types still get a freshly allocated empty array)
+         * @throws IllegalArgumentException if {@code componentType} is {@code null}, {@code void.class}, a primitive
+         *         type, or an array type with 255 dimensions, or if {@code length} is negative.
          */
         public static <T> DisposableArray<T> create(final Class<T> componentType, final int length) throws IllegalArgumentException {
             N.checkArgNotNull(componentType, cs.componentType);
+
+            if (componentType == void.class) {
+                throw new IllegalArgumentException("'componentType' cannot be void");
+            }
 
             if (componentType.isPrimitive()) {
                 throw new IllegalArgumentException("'componentType' cannot be a primitive type: " + componentType.getName()
@@ -247,7 +251,7 @@ public interface NoCachingNoUpdating {
          *         one was written, remain in {@code target}
          */
         @SuppressWarnings("unchecked")
-        public <A> A[] toArray(A[] target) throws IllegalArgumentException, ArrayStoreException {
+        public <A> A[] toArray(final A[] target) throws IllegalArgumentException, ArrayStoreException {
             N.checkArgNotNull(target, cs.target);
 
             final int len = length();
@@ -256,14 +260,18 @@ public interface NoCachingNoUpdating {
             // back as the target. Returning it would violate this type's documented snapshot
             // contract and make a supposedly safe result mutate when the producer reuses it.
             if (target == a || target.length < len) {
-                target = (A[]) java.lang.reflect.Array.newInstance(target.getClass().getComponentType(), len);
-            } else if (target.length > len) {
+                return (A[]) Arrays.copyOf(a, len, (Class<? extends A[]>) target.getClass());
+            }
+
+            if (target.length > len) {
                 // Mirror Collection.toArray(T[]) contract: when the supplied array is larger
                 // than the data, set target[length()] to null as the end-of-data sentinel.
                 target[len] = null;
             }
 
-            N.copy(a, 0, target, 0, len);
+            if (len > 0) {
+                N.copy(a, 0, target, 0, len);
+            }
 
             return target;
         }
@@ -439,6 +447,7 @@ public interface NoCachingNoUpdating {
 
         /**
          * Joins the string representations of the array elements using the specified delimiter.
+         * {@code null} elements are rendered as {@code "null"}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -446,7 +455,7 @@ public interface NoCachingNoUpdating {
          * String joined = disposable.join(", ");   // "a, b, c"
          * }</pre>
          *
-         * @param delimiter the delimiter to use between elements
+         * @param delimiter the delimiter to use between elements; {@code null} is treated as {@code ""}
          * @return a string containing the joined elements
          */
         public String join(final String delimiter) {
@@ -455,7 +464,7 @@ public interface NoCachingNoUpdating {
 
         /**
          * Joins the string representations of the array elements using the specified delimiter,
-         * prefix, and suffix.
+         * prefix, and suffix. {@code null} elements are rendered as {@code "null"}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -463,9 +472,9 @@ public interface NoCachingNoUpdating {
          * String joined = disposable.join(", ", "[", "]");   // "[a, b, c]"
          * }</pre>
          *
-         * @param delimiter the delimiter to use between elements
-         * @param prefix the prefix to prepend to the result
-         * @param suffix the suffix to append to the result
+         * @param delimiter the delimiter to use between elements; {@code null} is treated as {@code ""}
+         * @param prefix the prefix to prepend to the result; {@code null} is treated as {@code ""}
+         * @param suffix the suffix to append to the result; {@code null} is treated as {@code ""}
          * @return a string containing the joined elements with prefix and suffix
          */
         public String join(final String delimiter, final String prefix, final String suffix) {
@@ -561,7 +570,7 @@ public interface NoCachingNoUpdating {
         }
 
         /**
-         * Creates a new DisposableObjArray backed by a new Object array of the specified length.
+         * Creates a new DisposableObjArray backed by an Object array of the specified length.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -572,14 +581,14 @@ public interface NoCachingNoUpdating {
          * }</pre>
          *
          * @param length the length of the array; must be non-negative
-         * @return a new DisposableObjArray instance
+         * @return a new DisposableObjArray instance backed by a freshly allocated array (or a shared empty array when
+         *         {@code length == 0})
          * @throws IllegalArgumentException if {@code length} is negative.
          */
         public static DisposableObjArray create(final int length) throws IllegalArgumentException {
-            if (length < 0) {
-                throw new IllegalArgumentException("Length must be non-negative: " + length);
-            }
-            return new DisposableObjArray(new Object[length]);
+            N.checkArgNotNegative(length, cs.length);
+
+            return new DisposableObjArray(length == 0 ? N.EMPTY_OBJECT_ARRAY : new Object[length]);
         }
 
         /**
@@ -660,7 +669,7 @@ public interface NoCachingNoUpdating {
         }
 
         /**
-         * Creates a new DisposableBooleanArray backed by a new boolean array of the specified length.
+         * Creates a new DisposableBooleanArray backed by a boolean array of the specified length.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -671,14 +680,14 @@ public interface NoCachingNoUpdating {
          * }</pre>
          *
          * @param length the length of the array; must be non-negative
-         * @return a new DisposableBooleanArray instance
+         * @return a new DisposableBooleanArray instance backed by a freshly allocated array (or a shared empty array
+         *         when {@code length == 0})
          * @throws IllegalArgumentException if {@code length} is negative.
          */
         public static DisposableBooleanArray create(final int length) throws IllegalArgumentException {
-            if (length < 0) {
-                throw new IllegalArgumentException("Length must be non-negative: " + length);
-            }
-            return new DisposableBooleanArray(new boolean[length]);
+            N.checkArgNotNegative(length, cs.length);
+
+            return new DisposableBooleanArray(length == 0 ? N.EMPTY_BOOLEAN_ARRAY : new boolean[length]);
         }
 
         /**
@@ -773,7 +782,7 @@ public interface NoCachingNoUpdating {
          * int boxedLength = arr.box().length;                        // returns 3
          * }</pre>
          *
-         * @return a new Boolean array containing boxed values
+         * @return a new Boolean array containing the boxed values, or a shared empty array if this array is empty
          */
         public Boolean[] box() {
             return Array.box(a);
@@ -854,6 +863,10 @@ public interface NoCachingNoUpdating {
         /**
          * Applies the given function to the wrapped array and returns the result.
          *
+         * <p>The live backing array is passed to {@code function}; the function must not retain a
+         * reference to it or modify it. Derive an independent copy if the data must outlive the
+         * call.</p>
+         *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * DisposableBooleanArray arr = DisposableBooleanArray.wrap(new boolean[] {true, false, true});
@@ -878,6 +891,9 @@ public interface NoCachingNoUpdating {
 
         /**
          * Performs the given action with the wrapped array.
+         *
+         * <p>The live backing array is passed to {@code action}; the action must not retain a
+         * reference to it or modify it.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -911,7 +927,7 @@ public interface NoCachingNoUpdating {
          * arr.join("-");                                                  // returns "true-false-true"
          * }</pre>
          *
-         * @param delimiter the delimiter to use between elements
+         * @param delimiter the delimiter to use between elements; {@code null} is treated as {@code ""}
          * @return a string containing the joined elements
          */
         public String join(final String delimiter) {
@@ -931,9 +947,9 @@ public interface NoCachingNoUpdating {
          * arr.join("-", "{", "}");                                                  // returns "{true-false-true}"
          * }</pre>
          *
-         * @param delimiter the delimiter to use between elements
-         * @param prefix the prefix to prepend to the result
-         * @param suffix the suffix to append to the result
+         * @param delimiter the delimiter to use between elements; {@code null} is treated as {@code ""}
+         * @param prefix the prefix to prepend to the result; {@code null} is treated as {@code ""}
+         * @param suffix the suffix to append to the result; {@code null} is treated as {@code ""}
          * @return a string containing the joined elements with prefix and suffix
          */
         public String join(final String delimiter, final String prefix, final String suffix) {
@@ -941,14 +957,15 @@ public interface NoCachingNoUpdating {
         }
 
         /**
-         * Returns a string representation of the wrapped boolean array.
+         * Returns a string representation of the wrapped boolean array, formatted as by
+         * {@link N#toString(boolean[])}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * DisposableBooleanArray arr = DisposableBooleanArray.wrap(new boolean[] {true, false, true});
-         * arr.toString();                                                 // returns string representation containing true, false
-         * DisposableBooleanArray.wrap(new boolean[0]).toString();         // returns string representation of empty array
-         * DisposableBooleanArray.wrap(new boolean[] {false}).toString();  // returns string representation containing false
+         * arr.toString();                                                 // returns "[true, false, true]"
+         * DisposableBooleanArray.wrap(new boolean[0]).toString();         // returns "[]"
+         * DisposableBooleanArray.wrap(new boolean[] {false}).toString();  // returns "[false]"
          * }</pre>
          *
          * @return a string representation of the array
@@ -1005,7 +1022,7 @@ public interface NoCachingNoUpdating {
         }
 
         /**
-         * Creates a new DisposableCharArray backed by a new char array of the specified length.
+         * Creates a new DisposableCharArray backed by a char array of the specified length.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -1016,14 +1033,14 @@ public interface NoCachingNoUpdating {
          * }</pre>
          *
          * @param length the length of the array; must be non-negative
-         * @return a new DisposableCharArray instance
+         * @return a new DisposableCharArray instance backed by a freshly allocated array (or a shared empty array when
+         *         {@code length == 0})
          * @throws IllegalArgumentException if {@code length} is negative.
          */
         public static DisposableCharArray create(final int length) throws IllegalArgumentException {
-            if (length < 0) {
-                throw new IllegalArgumentException("Length must be non-negative: " + length);
-            }
-            return new DisposableCharArray(new char[length]);
+            N.checkArgNotNegative(length, cs.length);
+
+            return new DisposableCharArray(length == 0 ? N.EMPTY_CHAR_ARRAY : new char[length]);
         }
 
         /**
@@ -1117,7 +1134,7 @@ public interface NoCachingNoUpdating {
          * int boxedLength = arr.box().length;                // returns 3
          * }</pre>
          *
-         * @return a new Character array containing boxed values
+         * @return a new Character array containing the boxed values, or a shared empty array if this array is empty
          */
         public Character[] box() {
             return Array.box(a);
@@ -1205,7 +1222,7 @@ public interface NoCachingNoUpdating {
          * DisposableCharArray.wrap(new char[] {'A', 'B'}).average();  // returns 65.5
          * }</pre>
          *
-         * @return the average of all elements, or 0 if the array is empty
+         * @return the average of all elements, or {@code 0.0} if the array is empty
          */
         public double average() {
             return N.average(a);
@@ -1277,6 +1294,10 @@ public interface NoCachingNoUpdating {
         /**
          * Applies the given function to the wrapped array and returns the result.
          *
+         * <p>The live backing array is passed to {@code function}; the function must not retain a
+         * reference to it or modify it. Derive an independent copy if the data must outlive the
+         * call.</p>
+         *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * DisposableCharArray arr = DisposableCharArray.wrap(new char[] {'a', 'b', 'c'});
@@ -1301,6 +1322,9 @@ public interface NoCachingNoUpdating {
 
         /**
          * Performs the given action with the wrapped array.
+         *
+         * <p>The live backing array is passed to {@code action}; the action must not retain a
+         * reference to it or modify it.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -1334,7 +1358,7 @@ public interface NoCachingNoUpdating {
          * arr.join("-");                                          // returns "a-b-c"
          * }</pre>
          *
-         * @param delimiter the delimiter to use between elements
+         * @param delimiter the delimiter to use between elements; {@code null} is treated as {@code ""}
          * @return a string containing the joined elements
          */
         public String join(final String delimiter) {
@@ -1354,9 +1378,9 @@ public interface NoCachingNoUpdating {
          * arr.join("-", "{", "}");                                          // returns "{a-b-c}"
          * }</pre>
          *
-         * @param delimiter the delimiter to use between elements
-         * @param prefix the prefix to prepend to the result
-         * @param suffix the suffix to append to the result
+         * @param delimiter the delimiter to use between elements; {@code null} is treated as {@code ""}
+         * @param prefix the prefix to prepend to the result; {@code null} is treated as {@code ""}
+         * @param suffix the suffix to append to the result; {@code null} is treated as {@code ""}
          * @return a string containing the joined elements with prefix and suffix
          */
         public String join(final String delimiter, final String prefix, final String suffix) {
@@ -1364,14 +1388,15 @@ public interface NoCachingNoUpdating {
         }
 
         /**
-         * Returns a string representation of the wrapped char array.
+         * Returns a string representation of the wrapped char array, formatted as by
+         * {@link N#toString(char[])}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * DisposableCharArray arr = DisposableCharArray.wrap(new char[] {'a', 'b', 'c'});
-         * arr.toString();                                         // returns string representation of [a, b, c]
-         * DisposableCharArray.wrap(new char[0]).toString();       // returns string representation of empty array
-         * DisposableCharArray.wrap(new char[] {'x'}).toString();  // returns string representation of [x]
+         * arr.toString();                                         // returns "[a, b, c]"
+         * DisposableCharArray.wrap(new char[0]).toString();       // returns "[]"
+         * DisposableCharArray.wrap(new char[] {'x'}).toString();  // returns "[x]"
          * }</pre>
          *
          * @return a string representation of the array
@@ -1428,7 +1453,7 @@ public interface NoCachingNoUpdating {
         }
 
         /**
-         * Creates a new DisposableByteArray backed by a new byte array of the specified length.
+         * Creates a new DisposableByteArray backed by a byte array of the specified length.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -1439,14 +1464,14 @@ public interface NoCachingNoUpdating {
          * }</pre>
          *
          * @param length the length of the array; must be non-negative
-         * @return a new DisposableByteArray instance
+         * @return a new DisposableByteArray instance backed by a freshly allocated array (or a shared empty array when
+         *         {@code length == 0})
          * @throws IllegalArgumentException if {@code length} is negative.
          */
         public static DisposableByteArray create(final int length) throws IllegalArgumentException {
-            if (length < 0) {
-                throw new IllegalArgumentException("Length must be non-negative: " + length);
-            }
-            return new DisposableByteArray(new byte[length]);
+            N.checkArgNotNegative(length, cs.length);
+
+            return new DisposableByteArray(length == 0 ? N.EMPTY_BYTE_ARRAY : new byte[length]);
         }
 
         /**
@@ -1539,7 +1564,7 @@ public interface NoCachingNoUpdating {
          * int boxedLength = arr.box().length;               // returns 3
          * }</pre>
          *
-         * @return a new Byte array containing boxed values
+         * @return a new Byte array containing the boxed values, or a shared empty array if this array is empty
          */
         public Byte[] box() {
             return Array.box(a);
@@ -1623,7 +1648,7 @@ public interface NoCachingNoUpdating {
          * DisposableByteArray.wrap(new byte[] {1, 3}).average();     // returns 2.0
          * }</pre>
          *
-         * @return the average of all elements, or 0 if the array is empty
+         * @return the average of all elements, or {@code 0.0} if the array is empty
          */
         public double average() {
             return N.average(a);
@@ -1693,6 +1718,10 @@ public interface NoCachingNoUpdating {
         /**
          * Applies the given function to the wrapped array and returns the result.
          *
+         * <p>The live backing array is passed to {@code function}; the function must not retain a
+         * reference to it or modify it. Derive an independent copy if the data must outlive the
+         * call.</p>
+         *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * DisposableByteArray arr = DisposableByteArray.wrap(new byte[] {1, 2, 3});
@@ -1717,6 +1746,9 @@ public interface NoCachingNoUpdating {
 
         /**
          * Performs the given action with the wrapped array.
+         *
+         * <p>The live backing array is passed to {@code action}; the action must not retain a
+         * reference to it or modify it.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -1750,7 +1782,7 @@ public interface NoCachingNoUpdating {
          * arr.join("-");                                         // returns "1-2-3"
          * }</pre>
          *
-         * @param delimiter the delimiter to use between elements
+         * @param delimiter the delimiter to use between elements; {@code null} is treated as {@code ""}
          * @return a string containing the joined elements
          */
         public String join(final String delimiter) {
@@ -1770,9 +1802,9 @@ public interface NoCachingNoUpdating {
          * arr.join("-", "{", "}");                                         // returns "{1-2-3}"
          * }</pre>
          *
-         * @param delimiter the delimiter to use between elements
-         * @param prefix the prefix to prepend to the result
-         * @param suffix the suffix to append to the result
+         * @param delimiter the delimiter to use between elements; {@code null} is treated as {@code ""}
+         * @param prefix the prefix to prepend to the result; {@code null} is treated as {@code ""}
+         * @param suffix the suffix to append to the result; {@code null} is treated as {@code ""}
          * @return a string containing the joined elements with prefix and suffix
          */
         public String join(final String delimiter, final String prefix, final String suffix) {
@@ -1780,14 +1812,15 @@ public interface NoCachingNoUpdating {
         }
 
         /**
-         * Returns a string representation of the wrapped byte array.
+         * Returns a string representation of the wrapped byte array, formatted as by
+         * {@link N#toString(byte[])}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * DisposableByteArray arr = DisposableByteArray.wrap(new byte[] {1, 2, 3});
-         * arr.toString();                                        // returns string representation of [1, 2, 3]
-         * DisposableByteArray.wrap(new byte[0]).toString();      // returns string representation of empty array
-         * DisposableByteArray.wrap(new byte[] {99}).toString();  // returns string representation of [99]
+         * arr.toString();                                        // returns "[1, 2, 3]"
+         * DisposableByteArray.wrap(new byte[0]).toString();      // returns "[]"
+         * DisposableByteArray.wrap(new byte[] {99}).toString();  // returns "[99]"
          * }</pre>
          *
          * @return a string representation of the array
@@ -1844,7 +1877,7 @@ public interface NoCachingNoUpdating {
         }
 
         /**
-         * Creates a new DisposableShortArray backed by a new short array of the specified length.
+         * Creates a new DisposableShortArray backed by a short array of the specified length.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -1855,14 +1888,14 @@ public interface NoCachingNoUpdating {
          * }</pre>
          *
          * @param length the length of the array; must be non-negative
-         * @return a new DisposableShortArray instance
+         * @return a new DisposableShortArray instance backed by a freshly allocated array (or a shared empty array when
+         *         {@code length == 0})
          * @throws IllegalArgumentException if {@code length} is negative.
          */
         public static DisposableShortArray create(final int length) throws IllegalArgumentException {
-            if (length < 0) {
-                throw new IllegalArgumentException("Length must be non-negative: " + length);
-            }
-            return new DisposableShortArray(new short[length]);
+            N.checkArgNotNegative(length, cs.length);
+
+            return new DisposableShortArray(length == 0 ? N.EMPTY_SHORT_ARRAY : new short[length]);
         }
 
         /**
@@ -1955,7 +1988,7 @@ public interface NoCachingNoUpdating {
          * int boxedLength = arr.box().length;                 // returns 3
          * }</pre>
          *
-         * @return a new Short array containing boxed values
+         * @return a new Short array containing the boxed values, or a shared empty array if this array is empty
          */
         public Short[] box() {
             return Array.box(a);
@@ -2039,7 +2072,7 @@ public interface NoCachingNoUpdating {
          * DisposableShortArray.wrap(new short[] {1, 3}).average();     // returns 2.0
          * }</pre>
          *
-         * @return the average of all elements, or 0 if the array is empty
+         * @return the average of all elements, or {@code 0.0} if the array is empty
          */
         public double average() {
             return N.average(a);
@@ -2109,6 +2142,10 @@ public interface NoCachingNoUpdating {
         /**
          * Applies the given function to the wrapped array and returns the result.
          *
+         * <p>The live backing array is passed to {@code function}; the function must not retain a
+         * reference to it or modify it. Derive an independent copy if the data must outlive the
+         * call.</p>
+         *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * DisposableShortArray arr = DisposableShortArray.wrap(new short[] {1, 2, 3});
@@ -2133,6 +2170,9 @@ public interface NoCachingNoUpdating {
 
         /**
          * Performs the given action with the wrapped array.
+         *
+         * <p>The live backing array is passed to {@code action}; the action must not retain a
+         * reference to it or modify it.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -2166,7 +2206,7 @@ public interface NoCachingNoUpdating {
          * arr.join("-");                                           // returns "1-2-3"
          * }</pre>
          *
-         * @param delimiter the delimiter to use between elements
+         * @param delimiter the delimiter to use between elements; {@code null} is treated as {@code ""}
          * @return a string containing the joined elements
          */
         public String join(final String delimiter) {
@@ -2186,9 +2226,9 @@ public interface NoCachingNoUpdating {
          * arr.join("-", "{", "}");                                           // returns "{1-2-3}"
          * }</pre>
          *
-         * @param delimiter the delimiter to use between elements
-         * @param prefix the prefix to prepend to the result
-         * @param suffix the suffix to append to the result
+         * @param delimiter the delimiter to use between elements; {@code null} is treated as {@code ""}
+         * @param prefix the prefix to prepend to the result; {@code null} is treated as {@code ""}
+         * @param suffix the suffix to append to the result; {@code null} is treated as {@code ""}
          * @return a string containing the joined elements with prefix and suffix
          */
         public String join(final String delimiter, final String prefix, final String suffix) {
@@ -2196,14 +2236,15 @@ public interface NoCachingNoUpdating {
         }
 
         /**
-         * Returns a string representation of the wrapped short array.
+         * Returns a string representation of the wrapped short array, formatted as by
+         * {@link N#toString(short[])}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * DisposableShortArray arr = DisposableShortArray.wrap(new short[] {1, 2, 3});
-         * arr.toString();                                          // returns string representation of [1, 2, 3]
-         * DisposableShortArray.wrap(new short[0]).toString();      // returns string representation of empty array
-         * DisposableShortArray.wrap(new short[] {99}).toString();  // returns string representation of [99]
+         * arr.toString();                                          // returns "[1, 2, 3]"
+         * DisposableShortArray.wrap(new short[0]).toString();      // returns "[]"
+         * DisposableShortArray.wrap(new short[] {99}).toString();  // returns "[99]"
          * }</pre>
          *
          * @return a string representation of the array
@@ -2261,7 +2302,7 @@ public interface NoCachingNoUpdating {
         }
 
         /**
-         * Creates a new DisposableIntArray backed by a new int array of the specified length.
+         * Creates a new DisposableIntArray backed by an int array of the specified length.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -2272,14 +2313,14 @@ public interface NoCachingNoUpdating {
          * }</pre>
          *
          * @param length the length of the array; must be non-negative
-         * @return a new DisposableIntArray instance
+         * @return a new DisposableIntArray instance backed by a freshly allocated array (or a shared empty array when
+         *         {@code length == 0})
          * @throws IllegalArgumentException if {@code length} is negative.
          */
         public static DisposableIntArray create(final int length) throws IllegalArgumentException {
-            if (length < 0) {
-                throw new IllegalArgumentException("Length must be non-negative: " + length);
-            }
-            return new DisposableIntArray(new int[length]);
+            N.checkArgNotNegative(length, cs.length);
+
+            return new DisposableIntArray(length == 0 ? N.EMPTY_INT_ARRAY : new int[length]);
         }
 
         /**
@@ -2372,7 +2413,7 @@ public interface NoCachingNoUpdating {
          * int boxedLength = arr.box().length;             // returns 3
          * }</pre>
          *
-         * @return a new Integer array containing boxed values
+         * @return a new Integer array containing the boxed values, or a shared empty array if this array is empty
          */
         public Integer[] box() {
             return Array.box(a);
@@ -2456,7 +2497,7 @@ public interface NoCachingNoUpdating {
          * DisposableIntArray.wrap(new int[] {1, 3}).average();     // returns 2.0
          * }</pre>
          *
-         * @return the average of all elements, or 0 if the array is empty
+         * @return the average of all elements, or {@code 0.0} if the array is empty
          */
         public double average() {
             return N.average(a);
@@ -2526,11 +2567,15 @@ public interface NoCachingNoUpdating {
         /**
          * Applies the given function to the wrapped array and returns the result.
          *
+         * <p>The live backing array is passed to {@code function}; the function must not retain a
+         * reference to it or modify it. Derive an independent copy if the data must outlive the
+         * call.</p>
+         *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * DisposableIntArray arr = DisposableIntArray.wrap(new int[] {1, 2, 3});
          * arr.apply(a -> a.length);                                      // returns 3
-         * arr.apply(a -> (int) a[0]);                                    // returns 1
+         * arr.apply(a -> a[0]);                                          // returns 1
          * DisposableIntArray.wrap(new int[0]).apply(a -> a.length);      // returns 0
          * DisposableIntArray.wrap(new int[] {99}).apply(a -> a.length);  // returns 1
          * }</pre>
@@ -2550,6 +2595,9 @@ public interface NoCachingNoUpdating {
 
         /**
          * Performs the given action with the wrapped array.
+         *
+         * <p>The live backing array is passed to {@code action}; the action must not retain a
+         * reference to it or modify it.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -2583,7 +2631,7 @@ public interface NoCachingNoUpdating {
          * arr.join("-");                                       // returns "1-2-3"
          * }</pre>
          *
-         * @param delimiter the delimiter to use between elements
+         * @param delimiter the delimiter to use between elements; {@code null} is treated as {@code ""}
          * @return a string containing the joined elements
          */
         public String join(final String delimiter) {
@@ -2603,9 +2651,9 @@ public interface NoCachingNoUpdating {
          * arr.join("-", "{", "}");                                       // returns "{1-2-3}"
          * }</pre>
          *
-         * @param delimiter the delimiter to use between elements
-         * @param prefix the prefix to prepend to the result
-         * @param suffix the suffix to append to the result
+         * @param delimiter the delimiter to use between elements; {@code null} is treated as {@code ""}
+         * @param prefix the prefix to prepend to the result; {@code null} is treated as {@code ""}
+         * @param suffix the suffix to append to the result; {@code null} is treated as {@code ""}
          * @return a string containing the joined elements with prefix and suffix
          */
         public String join(final String delimiter, final String prefix, final String suffix) {
@@ -2613,14 +2661,15 @@ public interface NoCachingNoUpdating {
         }
 
         /**
-         * Returns a string representation of the wrapped int array.
+         * Returns a string representation of the wrapped int array, formatted as by
+         * {@link N#toString(int[])}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * DisposableIntArray arr = DisposableIntArray.wrap(new int[] {1, 2, 3});
-         * arr.toString();                                      // returns string representation of [1, 2, 3]
-         * DisposableIntArray.wrap(new int[0]).toString();      // returns string representation of empty array
-         * DisposableIntArray.wrap(new int[] {99}).toString();  // returns string representation of [99]
+         * arr.toString();                                      // returns "[1, 2, 3]"
+         * DisposableIntArray.wrap(new int[0]).toString();      // returns "[]"
+         * DisposableIntArray.wrap(new int[] {99}).toString();  // returns "[99]"
          * }</pre>
          *
          * @return a string representation of the array
@@ -2677,7 +2726,7 @@ public interface NoCachingNoUpdating {
         }
 
         /**
-         * Creates a new DisposableLongArray backed by a new long array of the specified length.
+         * Creates a new DisposableLongArray backed by a long array of the specified length.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -2688,14 +2737,14 @@ public interface NoCachingNoUpdating {
          * }</pre>
          *
          * @param length the length of the array; must be non-negative
-         * @return a new DisposableLongArray instance
+         * @return a new DisposableLongArray instance backed by a freshly allocated array (or a shared empty array when
+         *         {@code length == 0})
          * @throws IllegalArgumentException if {@code length} is negative.
          */
         public static DisposableLongArray create(final int length) throws IllegalArgumentException {
-            if (length < 0) {
-                throw new IllegalArgumentException("Length must be non-negative: " + length);
-            }
-            return new DisposableLongArray(new long[length]);
+            N.checkArgNotNegative(length, cs.length);
+
+            return new DisposableLongArray(length == 0 ? N.EMPTY_LONG_ARRAY : new long[length]);
         }
 
         /**
@@ -2788,7 +2837,7 @@ public interface NoCachingNoUpdating {
          * int boxedLength = arr.box().length;               // returns 3
          * }</pre>
          *
-         * @return a new Long array containing boxed values
+         * @return a new Long array containing the boxed values, or a shared empty array if this array is empty
          */
         public Long[] box() {
             return Array.box(a);
@@ -2872,7 +2921,7 @@ public interface NoCachingNoUpdating {
          * DisposableLongArray.wrap(new long[] {1, 3}).average();     // returns 2.0
          * }</pre>
          *
-         * @return the average of all elements, or 0 if the array is empty
+         * @return the average of all elements, or {@code 0.0} if the array is empty
          */
         public double average() {
             return N.average(a);
@@ -2942,6 +2991,10 @@ public interface NoCachingNoUpdating {
         /**
          * Applies the given function to the wrapped array and returns the result.
          *
+         * <p>The live backing array is passed to {@code function}; the function must not retain a
+         * reference to it or modify it. Derive an independent copy if the data must outlive the
+         * call.</p>
+         *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * DisposableLongArray arr = DisposableLongArray.wrap(new long[] {1, 2, 3});
@@ -2966,6 +3019,9 @@ public interface NoCachingNoUpdating {
 
         /**
          * Performs the given action with the wrapped array.
+         *
+         * <p>The live backing array is passed to {@code action}; the action must not retain a
+         * reference to it or modify it.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -2999,7 +3055,7 @@ public interface NoCachingNoUpdating {
          * arr.join("-");                                         // returns "1-2-3"
          * }</pre>
          *
-         * @param delimiter the delimiter to use between elements
+         * @param delimiter the delimiter to use between elements; {@code null} is treated as {@code ""}
          * @return a string containing the joined elements
          */
         public String join(final String delimiter) {
@@ -3019,9 +3075,9 @@ public interface NoCachingNoUpdating {
          * arr.join("-", "{", "}");                                         // returns "{1-2-3}"
          * }</pre>
          *
-         * @param delimiter the delimiter to use between elements
-         * @param prefix the prefix to prepend to the result
-         * @param suffix the suffix to append to the result
+         * @param delimiter the delimiter to use between elements; {@code null} is treated as {@code ""}
+         * @param prefix the prefix to prepend to the result; {@code null} is treated as {@code ""}
+         * @param suffix the suffix to append to the result; {@code null} is treated as {@code ""}
          * @return a string containing the joined elements with prefix and suffix
          */
         public String join(final String delimiter, final String prefix, final String suffix) {
@@ -3029,14 +3085,15 @@ public interface NoCachingNoUpdating {
         }
 
         /**
-         * Returns a string representation of the wrapped long array.
+         * Returns a string representation of the wrapped long array, formatted as by
+         * {@link N#toString(long[])}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * DisposableLongArray arr = DisposableLongArray.wrap(new long[] {1, 2, 3});
-         * arr.toString();                                        // returns string representation of [1, 2, 3]
-         * DisposableLongArray.wrap(new long[0]).toString();      // returns string representation of empty array
-         * DisposableLongArray.wrap(new long[] {99}).toString();  // returns string representation of [99]
+         * arr.toString();                                        // returns "[1, 2, 3]"
+         * DisposableLongArray.wrap(new long[0]).toString();      // returns "[]"
+         * DisposableLongArray.wrap(new long[] {99}).toString();  // returns "[99]"
          * }</pre>
          *
          * @return a string representation of the array
@@ -3093,25 +3150,25 @@ public interface NoCachingNoUpdating {
         }
 
         /**
-         * Creates a new DisposableFloatArray backed by a new float array of the specified length.
+         * Creates a new DisposableFloatArray backed by a float array of the specified length.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
-         * DisposableFloatArray arr = DisposableFloatArray.create(5);  // array has length 5, all 0
+         * DisposableFloatArray arr = DisposableFloatArray.create(5);  // array has length 5, all 0.0f
          * DisposableFloatArray.create(0);                             // creates an empty array
          * DisposableFloatArray.create(-1);                            // throws IllegalArgumentException
          * DisposableFloatArray.create(1);                             // array has length 1
          * }</pre>
          *
          * @param length the length of the array; must be non-negative
-         * @return a new DisposableFloatArray instance
+         * @return a new DisposableFloatArray instance backed by a freshly allocated array (or a shared empty array when
+         *         {@code length == 0})
          * @throws IllegalArgumentException if {@code length} is negative.
          */
         public static DisposableFloatArray create(final int length) throws IllegalArgumentException {
-            if (length < 0) {
-                throw new IllegalArgumentException("Length must be non-negative: " + length);
-            }
-            return new DisposableFloatArray(new float[length]);
+            N.checkArgNotNegative(length, cs.length);
+
+            return new DisposableFloatArray(length == 0 ? N.EMPTY_FLOAT_ARRAY : new float[length]);
         }
 
         /**
@@ -3120,7 +3177,7 @@ public interface NoCachingNoUpdating {
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * DisposableFloatArray arr = DisposableFloatArray.wrap(new float[] {1, 2, 3});
-         * arr.get(0);                                   // returns 1
+         * arr.get(0);                                   // returns 1.0f
          * DisposableFloatArray.wrap(new float[0]);      // creates a wrapper over the empty array
          * DisposableFloatArray.wrap(null);              // throws IllegalArgumentException
          * DisposableFloatArray.wrap(new float[] {99});  // creates a wrapper over the single-element array
@@ -3140,8 +3197,8 @@ public interface NoCachingNoUpdating {
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * DisposableFloatArray arr = DisposableFloatArray.wrap(new float[] {1, 2, 3});
-         * arr.get(0);   // returns 1
-         * arr.get(2);   // returns 3
+         * arr.get(0);   // returns 1.0f
+         * arr.get(2);   // returns 3.0f
          * arr.get(-1);  // throws ArrayIndexOutOfBoundsException
          * arr.get(3);   // throws ArrayIndexOutOfBoundsException
          * }</pre>
@@ -3180,9 +3237,9 @@ public interface NoCachingNoUpdating {
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * DisposableFloatArray arr = DisposableFloatArray.wrap(new float[] {1, 2, 3});
-         * arr.copy();                                            // returns [1, 2, 3]
+         * arr.copy();                                            // returns [1.0f, 2.0f, 3.0f]
          * DisposableFloatArray.wrap(new float[0]).copy();        // returns empty float[]
-         * DisposableFloatArray.wrap(new float[] {99}).copy();    // returns [99]
+         * DisposableFloatArray.wrap(new float[] {99}).copy();    // returns [99.0f]
          * boolean independentCopies = arr.copy() != arr.copy();  // true
          * }</pre>
          *
@@ -3198,13 +3255,13 @@ public interface NoCachingNoUpdating {
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * DisposableFloatArray arr = DisposableFloatArray.wrap(new float[] {1, 2, 3});
-         * arr.box();                                          // returns [Float.valueOf(1), Float.valueOf(2), Float.valueOf(3)]
+         * arr.box();                                          // returns [Float.valueOf(1.0f), Float.valueOf(2.0f), Float.valueOf(3.0f)]
          * DisposableFloatArray.wrap(new float[0]).box();      // returns empty Float[]
-         * DisposableFloatArray.wrap(new float[] {99}).box();  // returns [Float.valueOf(99)]
+         * DisposableFloatArray.wrap(new float[] {99}).box();  // returns [Float.valueOf(99.0f)]
          * int boxedLength = arr.box().length;                 // returns 3
          * }</pre>
          *
-         * @return a new Float array containing boxed values
+         * @return a new Float array containing the boxed values, or a shared empty array if this array is empty
          */
         public Float[] box() {
             return Array.box(a);
@@ -3216,9 +3273,9 @@ public interface NoCachingNoUpdating {
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * DisposableFloatArray arr = DisposableFloatArray.wrap(new float[] {1, 2, 3});
-         * arr.toList();                                          // returns FloatList [1, 2, 3]
+         * arr.toList();                                          // returns FloatList [1.0, 2.0, 3.0]
          * DisposableFloatArray.wrap(new float[0]).toList();      // returns empty FloatList
-         * DisposableFloatArray.wrap(new float[] {99}).toList();  // returns FloatList [99]
+         * DisposableFloatArray.wrap(new float[] {99}).toList();  // returns FloatList [99.0]
          * arr.toList().size();                                   // returns 3
          * }</pre>
          *
@@ -3235,10 +3292,10 @@ public interface NoCachingNoUpdating {
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * DisposableFloatArray arr = DisposableFloatArray.wrap(new float[] {1, 2, 3});
-         * arr.toCollection(ArrayList::new);                                          // returns [1, 2, 3]
+         * arr.toCollection(ArrayList::new);                                          // returns [1.0, 2.0, 3.0]
          * DisposableFloatArray.wrap(new float[0]).toCollection(ArrayList::new);      // returns empty list
-         * DisposableFloatArray.wrap(new float[] {99}).toCollection(ArrayList::new);  // returns [99]
-         * arr.toCollection(HashSet::new);                                            // returns Set containing 1, 2, 3
+         * DisposableFloatArray.wrap(new float[] {99}).toCollection(ArrayList::new);  // returns [99.0]
+         * arr.toCollection(HashSet::new);                                            // returns Set containing 1.0f, 2.0f, 3.0f
          * }</pre>
          *
          * @param <C> the type of the collection to create
@@ -3265,9 +3322,9 @@ public interface NoCachingNoUpdating {
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * DisposableFloatArray.wrap(new float[] {1, 2, 3}).sum();  // returns 6.0f
-         * DisposableFloatArray.wrap(new float[0]).sum();           // returns 0
-         * DisposableFloatArray.wrap(new float[] {5}).sum();        // returns 5
-         * DisposableFloatArray.wrap(new float[] {-1, 1}).sum();    // returns 0
+         * DisposableFloatArray.wrap(new float[0]).sum();           // returns 0.0f
+         * DisposableFloatArray.wrap(new float[] {5}).sum();        // returns 5.0f
+         * DisposableFloatArray.wrap(new float[] {-1, 1}).sum();    // returns 0.0f
          * }</pre>
          *
          * @return the sum of all elements
@@ -3287,7 +3344,7 @@ public interface NoCachingNoUpdating {
          * DisposableFloatArray.wrap(new float[] {1, 3}).average();     // returns 2.0
          * }</pre>
          *
-         * @return the average of all elements, or 0 if the array is empty
+         * @return the average of all elements, or {@code 0.0} if the array is empty
          */
         public double average() {
             return N.average(a);
@@ -3298,10 +3355,10 @@ public interface NoCachingNoUpdating {
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
-         * DisposableFloatArray.wrap(new float[] {3, 1, 2}).min();   // returns 1
-         * DisposableFloatArray.wrap(new float[] {5}).min();         // returns 5
+         * DisposableFloatArray.wrap(new float[] {3, 1, 2}).min();   // returns 1.0f
+         * DisposableFloatArray.wrap(new float[] {5}).min();         // returns 5.0f
          * DisposableFloatArray.wrap(new float[0]).min();            // throws IllegalArgumentException
-         * DisposableFloatArray.wrap(new float[] {-1, 0, 1}).min();  // returns -1
+         * DisposableFloatArray.wrap(new float[] {-1, 0, 1}).min();  // returns -1.0f
          * }</pre>
          *
          * @return the minimum value
@@ -3316,10 +3373,10 @@ public interface NoCachingNoUpdating {
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
-         * DisposableFloatArray.wrap(new float[] {1, 3, 2}).max();   // returns 3
-         * DisposableFloatArray.wrap(new float[] {5}).max();         // returns 5
+         * DisposableFloatArray.wrap(new float[] {1, 3, 2}).max();   // returns 3.0f
+         * DisposableFloatArray.wrap(new float[] {5}).max();         // returns 5.0f
          * DisposableFloatArray.wrap(new float[0]).max();            // throws IllegalArgumentException
-         * DisposableFloatArray.wrap(new float[] {-1, 0, 1}).max();  // returns 1
+         * DisposableFloatArray.wrap(new float[] {-1, 0, 1}).max();  // returns 1.0f
          * }</pre>
          *
          * @return the maximum value
@@ -3336,9 +3393,9 @@ public interface NoCachingNoUpdating {
          * <pre>{@code
          * DisposableFloatArray arr = DisposableFloatArray.wrap(new float[] {1, 2, 3});
          * List<Float> collected = new ArrayList<>();
-         * arr.foreach(collected::add);                                          // collected contains [1, 2, 3]
+         * arr.foreach(collected::add);                                          // collected contains [1.0f, 2.0f, 3.0f]
          * DisposableFloatArray.wrap(new float[0]).foreach(e -> {});             // invokes nothing for the empty array
-         * DisposableFloatArray.wrap(new float[] {99}).foreach(collected::add);  // adds 99
+         * DisposableFloatArray.wrap(new float[] {99}).foreach(collected::add);  // adds 99.0f
          * }</pre>
          *
          * @param <E> the type of exception that the action may throw
@@ -3356,6 +3413,10 @@ public interface NoCachingNoUpdating {
 
         /**
          * Applies the given function to the wrapped array and returns the result.
+         *
+         * <p>The live backing array is passed to {@code function}; the function must not retain a
+         * reference to it or modify it. Derive an independent copy if the data must outlive the
+         * call.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -3381,6 +3442,9 @@ public interface NoCachingNoUpdating {
 
         /**
          * Performs the given action with the wrapped array.
+         *
+         * <p>The live backing array is passed to {@code action}; the action must not retain a
+         * reference to it or modify it.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -3414,7 +3478,7 @@ public interface NoCachingNoUpdating {
          * arr.join("-");                                           // returns "1.0-2.0-3.0"
          * }</pre>
          *
-         * @param delimiter the delimiter to use between elements
+         * @param delimiter the delimiter to use between elements; {@code null} is treated as {@code ""}
          * @return a string containing the joined elements
          */
         public String join(final String delimiter) {
@@ -3434,9 +3498,9 @@ public interface NoCachingNoUpdating {
          * arr.join("-", "{", "}");                                           // returns "{1.0-2.0-3.0}"
          * }</pre>
          *
-         * @param delimiter the delimiter to use between elements
-         * @param prefix the prefix to prepend to the result
-         * @param suffix the suffix to append to the result
+         * @param delimiter the delimiter to use between elements; {@code null} is treated as {@code ""}
+         * @param prefix the prefix to prepend to the result; {@code null} is treated as {@code ""}
+         * @param suffix the suffix to append to the result; {@code null} is treated as {@code ""}
          * @return a string containing the joined elements with prefix and suffix
          */
         public String join(final String delimiter, final String prefix, final String suffix) {
@@ -3444,14 +3508,15 @@ public interface NoCachingNoUpdating {
         }
 
         /**
-         * Returns a string representation of the wrapped float array.
+         * Returns a string representation of the wrapped float array, formatted as by
+         * {@link N#toString(float[])}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * DisposableFloatArray arr = DisposableFloatArray.wrap(new float[] {1, 2, 3});
-         * arr.toString();                                          // returns string representation of [1.0, 2.0, 3.0]
-         * DisposableFloatArray.wrap(new float[0]).toString();      // returns string representation of empty array
-         * DisposableFloatArray.wrap(new float[] {99}).toString();  // returns string representation of [99.0]
+         * arr.toString();                                          // returns "[1.0, 2.0, 3.0]"
+         * DisposableFloatArray.wrap(new float[0]).toString();      // returns "[]"
+         * DisposableFloatArray.wrap(new float[] {99}).toString();  // returns "[99.0]"
          * }</pre>
          *
          * @return a string representation of the array
@@ -3509,25 +3574,25 @@ public interface NoCachingNoUpdating {
         }
 
         /**
-         * Creates a new DisposableDoubleArray backed by a new double array of the specified length.
+         * Creates a new DisposableDoubleArray backed by a double array of the specified length.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
-         * DisposableDoubleArray arr = DisposableDoubleArray.create(5);  // array has length 5, all 0
+         * DisposableDoubleArray arr = DisposableDoubleArray.create(5);  // array has length 5, all 0.0
          * DisposableDoubleArray.create(0);                              // creates an empty array
          * DisposableDoubleArray.create(-1);                             // throws IllegalArgumentException
          * DisposableDoubleArray.create(1);                              // array has length 1
          * }</pre>
          *
          * @param length the length of the array; must be non-negative
-         * @return a new DisposableDoubleArray instance
+         * @return a new DisposableDoubleArray instance backed by a freshly allocated array (or a shared empty array when
+         *         {@code length == 0})
          * @throws IllegalArgumentException if {@code length} is negative.
          */
         public static DisposableDoubleArray create(final int length) throws IllegalArgumentException {
-            if (length < 0) {
-                throw new IllegalArgumentException("Length must be non-negative: " + length);
-            }
-            return new DisposableDoubleArray(new double[length]);
+            N.checkArgNotNegative(length, cs.length);
+
+            return new DisposableDoubleArray(length == 0 ? N.EMPTY_DOUBLE_ARRAY : new double[length]);
         }
 
         /**
@@ -3536,7 +3601,7 @@ public interface NoCachingNoUpdating {
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * DisposableDoubleArray arr = DisposableDoubleArray.wrap(new double[] {1, 2, 3});
-         * arr.get(0);                                     // returns 1
+         * arr.get(0);                                     // returns 1.0
          * DisposableDoubleArray.wrap(new double[0]);      // creates a wrapper over the empty array
          * DisposableDoubleArray.wrap(null);               // throws IllegalArgumentException
          * DisposableDoubleArray.wrap(new double[] {99});  // creates a wrapper over the single-element array
@@ -3556,8 +3621,8 @@ public interface NoCachingNoUpdating {
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * DisposableDoubleArray arr = DisposableDoubleArray.wrap(new double[] {1, 2, 3});
-         * arr.get(0);   // returns 1
-         * arr.get(2);   // returns 3
+         * arr.get(0);   // returns 1.0
+         * arr.get(2);   // returns 3.0
          * arr.get(-1);  // throws ArrayIndexOutOfBoundsException
          * arr.get(3);   // throws ArrayIndexOutOfBoundsException
          * }</pre>
@@ -3596,9 +3661,9 @@ public interface NoCachingNoUpdating {
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * DisposableDoubleArray arr = DisposableDoubleArray.wrap(new double[] {1, 2, 3});
-         * arr.copy();                                            // returns [1, 2, 3]
+         * arr.copy();                                            // returns [1.0, 2.0, 3.0]
          * DisposableDoubleArray.wrap(new double[0]).copy();      // returns empty double[]
-         * DisposableDoubleArray.wrap(new double[] {99}).copy();  // returns [99]
+         * DisposableDoubleArray.wrap(new double[] {99}).copy();  // returns [99.0]
          * boolean independentCopies = arr.copy() != arr.copy();  // true
          * }</pre>
          *
@@ -3614,13 +3679,13 @@ public interface NoCachingNoUpdating {
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * DisposableDoubleArray arr = DisposableDoubleArray.wrap(new double[] {1, 2, 3});
-         * arr.box();                                            // returns [Double.valueOf(1), Double.valueOf(2), Double.valueOf(3)]
+         * arr.box();                                            // returns [Double.valueOf(1.0), Double.valueOf(2.0), Double.valueOf(3.0)]
          * DisposableDoubleArray.wrap(new double[0]).box();      // returns empty Double[]
-         * DisposableDoubleArray.wrap(new double[] {99}).box();  // returns [Double.valueOf(99)]
+         * DisposableDoubleArray.wrap(new double[] {99}).box();  // returns [Double.valueOf(99.0)]
          * int boxedLength = arr.box().length;                   // returns 3
          * }</pre>
          *
-         * @return a new Double array containing boxed values
+         * @return a new Double array containing the boxed values, or a shared empty array if this array is empty
          */
         public Double[] box() {
             return Array.box(a);
@@ -3632,9 +3697,9 @@ public interface NoCachingNoUpdating {
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * DisposableDoubleArray arr = DisposableDoubleArray.wrap(new double[] {1, 2, 3});
-         * arr.toList();                                            // returns DoubleList [1, 2, 3]
+         * arr.toList();                                            // returns DoubleList [1.0, 2.0, 3.0]
          * DisposableDoubleArray.wrap(new double[0]).toList();      // returns empty DoubleList
-         * DisposableDoubleArray.wrap(new double[] {99}).toList();  // returns DoubleList [99]
+         * DisposableDoubleArray.wrap(new double[] {99}).toList();  // returns DoubleList [99.0]
          * arr.toList().size();                                     // returns 3
          * }</pre>
          *
@@ -3651,10 +3716,10 @@ public interface NoCachingNoUpdating {
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * DisposableDoubleArray arr = DisposableDoubleArray.wrap(new double[] {1, 2, 3});
-         * arr.toCollection(ArrayList::new);                                            // returns [1, 2, 3]
+         * arr.toCollection(ArrayList::new);                                            // returns [1.0, 2.0, 3.0]
          * DisposableDoubleArray.wrap(new double[0]).toCollection(ArrayList::new);      // returns empty list
-         * DisposableDoubleArray.wrap(new double[] {99}).toCollection(ArrayList::new);  // returns [99]
-         * arr.toCollection(HashSet::new);                                              // returns Set containing 1, 2, 3
+         * DisposableDoubleArray.wrap(new double[] {99}).toCollection(ArrayList::new);  // returns [99.0]
+         * arr.toCollection(HashSet::new);                                              // returns Set containing 1.0, 2.0, 3.0
          * }</pre>
          *
          * @param <C> the type of the collection to create
@@ -3681,9 +3746,9 @@ public interface NoCachingNoUpdating {
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * DisposableDoubleArray.wrap(new double[] {1, 2, 3}).sum();  // returns 6.0
-         * DisposableDoubleArray.wrap(new double[0]).sum();           // returns 0
-         * DisposableDoubleArray.wrap(new double[] {5}).sum();        // returns 5
-         * DisposableDoubleArray.wrap(new double[] {-1, 1}).sum();    // returns 0
+         * DisposableDoubleArray.wrap(new double[0]).sum();           // returns 0.0
+         * DisposableDoubleArray.wrap(new double[] {5}).sum();        // returns 5.0
+         * DisposableDoubleArray.wrap(new double[] {-1, 1}).sum();    // returns 0.0
          * }</pre>
          *
          * @return the sum of all elements
@@ -3703,7 +3768,7 @@ public interface NoCachingNoUpdating {
          * DisposableDoubleArray.wrap(new double[] {1, 3}).average();     // returns 2.0
          * }</pre>
          *
-         * @return the average of all elements, or 0 if the array is empty
+         * @return the average of all elements, or {@code 0.0} if the array is empty
          */
         public double average() {
             return N.average(a);
@@ -3714,10 +3779,10 @@ public interface NoCachingNoUpdating {
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
-         * DisposableDoubleArray.wrap(new double[] {3, 1, 2}).min();   // returns 1
-         * DisposableDoubleArray.wrap(new double[] {5}).min();         // returns 5
+         * DisposableDoubleArray.wrap(new double[] {3, 1, 2}).min();   // returns 1.0
+         * DisposableDoubleArray.wrap(new double[] {5}).min();         // returns 5.0
          * DisposableDoubleArray.wrap(new double[0]).min();            // throws IllegalArgumentException
-         * DisposableDoubleArray.wrap(new double[] {-1, 0, 1}).min();  // returns -1
+         * DisposableDoubleArray.wrap(new double[] {-1, 0, 1}).min();  // returns -1.0
          * }</pre>
          *
          * @return the minimum value
@@ -3732,10 +3797,10 @@ public interface NoCachingNoUpdating {
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
-         * DisposableDoubleArray.wrap(new double[] {1, 3, 2}).max();   // returns 3
-         * DisposableDoubleArray.wrap(new double[] {5}).max();         // returns 5
+         * DisposableDoubleArray.wrap(new double[] {1, 3, 2}).max();   // returns 3.0
+         * DisposableDoubleArray.wrap(new double[] {5}).max();         // returns 5.0
          * DisposableDoubleArray.wrap(new double[0]).max();            // throws IllegalArgumentException
-         * DisposableDoubleArray.wrap(new double[] {-1, 0, 1}).max();  // returns 1
+         * DisposableDoubleArray.wrap(new double[] {-1, 0, 1}).max();  // returns 1.0
          * }</pre>
          *
          * @return the maximum value
@@ -3752,9 +3817,9 @@ public interface NoCachingNoUpdating {
          * <pre>{@code
          * DisposableDoubleArray arr = DisposableDoubleArray.wrap(new double[] {1, 2, 3});
          * List<Double> collected = new ArrayList<>();
-         * arr.foreach(collected::add);                                            // collected contains [1, 2, 3]
+         * arr.foreach(collected::add);                                            // collected contains [1.0, 2.0, 3.0]
          * DisposableDoubleArray.wrap(new double[0]).foreach(e -> {});             // invokes nothing for the empty array
-         * DisposableDoubleArray.wrap(new double[] {99}).foreach(collected::add);  // adds 99
+         * DisposableDoubleArray.wrap(new double[] {99}).foreach(collected::add);  // adds 99.0
          * }</pre>
          *
          * @param <E> the type of exception that the action may throw
@@ -3772,6 +3837,10 @@ public interface NoCachingNoUpdating {
 
         /**
          * Applies the given function to the wrapped array and returns the result.
+         *
+         * <p>The live backing array is passed to {@code function}; the function must not retain a
+         * reference to it or modify it. Derive an independent copy if the data must outlive the
+         * call.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -3797,6 +3866,9 @@ public interface NoCachingNoUpdating {
 
         /**
          * Performs the given action with the wrapped array.
+         *
+         * <p>The live backing array is passed to {@code action}; the action must not retain a
+         * reference to it or modify it.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -3830,7 +3902,7 @@ public interface NoCachingNoUpdating {
          * arr.join("-");                                             // returns "1.0-2.0-3.0"
          * }</pre>
          *
-         * @param delimiter the delimiter to use between elements
+         * @param delimiter the delimiter to use between elements; {@code null} is treated as {@code ""}
          * @return a string containing the joined elements
          */
         public String join(final String delimiter) {
@@ -3850,9 +3922,9 @@ public interface NoCachingNoUpdating {
          * arr.join("-", "{", "}");                                             // returns "{1.0-2.0-3.0}"
          * }</pre>
          *
-         * @param delimiter the delimiter to use between elements
-         * @param prefix the prefix to prepend to the result
-         * @param suffix the suffix to append to the result
+         * @param delimiter the delimiter to use between elements; {@code null} is treated as {@code ""}
+         * @param prefix the prefix to prepend to the result; {@code null} is treated as {@code ""}
+         * @param suffix the suffix to append to the result; {@code null} is treated as {@code ""}
          * @return a string containing the joined elements with prefix and suffix
          */
         public String join(final String delimiter, final String prefix, final String suffix) {
@@ -3860,14 +3932,15 @@ public interface NoCachingNoUpdating {
         }
 
         /**
-         * Returns a string representation of the wrapped double array.
+         * Returns a string representation of the wrapped double array, formatted as by
+         * {@link N#toString(double[])}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * DisposableDoubleArray arr = DisposableDoubleArray.wrap(new double[] {1, 2, 3});
-         * arr.toString();                                            // returns string representation of [1.0, 2.0, 3.0]
-         * DisposableDoubleArray.wrap(new double[0]).toString();      // returns string representation of empty array
-         * DisposableDoubleArray.wrap(new double[] {99}).toString();  // returns string representation of [99.0]
+         * arr.toString();                                            // returns "[1.0, 2.0, 3.0]"
+         * DisposableDoubleArray.wrap(new double[0]).toString();      // returns "[]"
+         * DisposableDoubleArray.wrap(new double[] {99}).toString();  // returns "[99.0]"
          * }</pre>
          *
          * @return a string representation of the array
@@ -3943,9 +4016,8 @@ public interface NoCachingNoUpdating {
          * @throws IllegalArgumentException if {@code length} is negative.
          */
         public static <T> DisposableDeque<T> create(final int length) throws IllegalArgumentException {
-            if (length < 0) {
-                throw new IllegalArgumentException("Length must be non-negative: " + length);
-            }
+            N.checkArgNotNegative(length, cs.length);
+
             return new DisposableDeque<>(new ArrayDeque<>(length));
         }
 
@@ -4039,8 +4111,9 @@ public interface NoCachingNoUpdating {
          * <pre>{@code
          * Deque<String> data = new ArrayDeque<>(Arrays.asList("a", "b", "c"));
          * DisposableDeque<String> deque = DisposableDeque.wrap(data);
-         * deque.toArray(new String[0]);  // returns ["a", "b", "c"]
-         * deque.toArray(new String[5]);  // returns the same array: ["a", "b", "c", null, null]
+         * deque.toArray(new String[0]);                  // returns ["a", "b", "c"]
+         * String[] scratch = {"p", "q", "r", "s", "t"};
+         * deque.toArray(scratch);                        // returns scratch: ["a", "b", "c", null, "t"]
          * }</pre>
          *
          * <p>The returned array is safe to cache and modify.</p>
@@ -4071,7 +4144,7 @@ public interface NoCachingNoUpdating {
          * @return a new List containing all elements from the deque
          */
         public List<T> toList() {
-            return new ArrayList<>(deque);
+            return N.newArrayList(deque);
         }
 
         /**
@@ -4090,7 +4163,7 @@ public interface NoCachingNoUpdating {
          * @return a new Set containing the unique elements from the deque
          */
         public Set<T> toSet() {
-            return new HashSet<>(deque);
+            return N.newHashSet(deque);
         }
 
         /**
@@ -4146,6 +4219,10 @@ public interface NoCachingNoUpdating {
         /**
          * Applies the given function to the wrapped deque and returns the result.
          *
+         * <p>The live backing {@link Deque} is passed directly to {@code function}; the function
+         * must not retain a reference to it or modify it. Derive an independent copy (for example
+         * via {@link #toList()}) if the data must outlive the call.</p>
+         *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * Deque<String> data = new ArrayDeque<>(Arrays.asList("a", "b", "c"));
@@ -4170,6 +4247,9 @@ public interface NoCachingNoUpdating {
         /**
          * Performs the given action with the wrapped deque.
          *
+         * <p>The live backing {@link Deque} is passed directly to {@code action}; the action must
+         * not retain a reference to it or modify it.</p>
+         *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * Deque<String> data = new ArrayDeque<>(Arrays.asList("a", "b", "c"));
@@ -4191,6 +4271,7 @@ public interface NoCachingNoUpdating {
 
         /**
          * Joins the string representations of the deque elements using the specified delimiter.
+         * {@code null} elements (if permitted by the backing deque) are rendered as {@code "null"}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -4200,7 +4281,7 @@ public interface NoCachingNoUpdating {
          * DisposableDeque.wrap(new ArrayDeque<>()).join(", ");  // returns ""
          * }</pre>
          *
-         * @param delimiter the delimiter to use between elements
+         * @param delimiter the delimiter to use between elements; {@code null} is treated as {@code ""}
          * @return a string containing the joined elements
          */
         public String join(final String delimiter) {
@@ -4209,7 +4290,8 @@ public interface NoCachingNoUpdating {
 
         /**
          * Joins the string representations of the deque elements using the specified delimiter,
-         * prefix, and suffix.
+         * prefix, and suffix. {@code null} elements (if permitted by the backing deque) are
+         * rendered as {@code "null"}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -4219,9 +4301,9 @@ public interface NoCachingNoUpdating {
          * DisposableDeque.wrap(new ArrayDeque<>()).join(", ", "[", "]");  // returns "[]"
          * }</pre>
          *
-         * @param delimiter the delimiter to use between elements
-         * @param prefix the prefix to prepend to the result
-         * @param suffix the suffix to append to the result
+         * @param delimiter the delimiter to use between elements; {@code null} is treated as {@code ""}
+         * @param prefix the prefix to prepend to the result; {@code null} is treated as {@code ""}
+         * @param suffix the suffix to append to the result; {@code null} is treated as {@code ""}
          * @return a string containing the joined elements with prefix and suffix
          */
         public String join(final String delimiter, final String prefix, final String suffix) {
@@ -4248,6 +4330,18 @@ public interface NoCachingNoUpdating {
         @Override
         public String toString() {
             return N.toString(deque);
+        }
+
+        /**
+         * Returns the wrapped deque directly, without copying.
+         * The returned deque must not be cached or modified; use {@link #toList()}, {@link #toSet()},
+         * {@link #toCollection(IntFunction)}, or {@link #toArray(Object[])} when an independent
+         * copy is required.
+         *
+         * @return the wrapped deque (the live backing deque, not a copy)
+         */
+        protected Deque<T> values() {
+            return deque;
         }
     }
 
@@ -4399,6 +4493,10 @@ public interface NoCachingNoUpdating {
         /**
          * Applies the given function to this entry and returns the result.
          *
+         * <p>This {@code DisposableEntry} instance is passed directly to {@code function}; the
+         * function must not retain a reference to it, as a producer may reuse it after the call.
+         * Use {@link #copy()} if the entry must outlive the call.</p>
+         *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * Map.Entry<String, Integer> entry = Map.entry("key", 100);
@@ -4445,6 +4543,9 @@ public interface NoCachingNoUpdating {
 
         /**
          * Performs the given action with this entry.
+         *
+         * <p>This {@code DisposableEntry} instance is passed directly to {@code action}; the
+         * action must not retain a reference to it, as a producer may reuse it after the call.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -4670,7 +4771,6 @@ public interface NoCachingNoUpdating {
         @Override
         public String toString() {
             return "[" + N.toString(left()) + ", " + N.toString(right()) + "]";
-            // return N.toString(left()) + "=" + N.toString(right());
         }
     }
 
@@ -4882,9 +4982,11 @@ public interface NoCachingNoUpdating {
      * <p><b>Not to be confused with {@link com.landawn.abacus.util.Timed}</b>, a distinct top-level
      * class with the same simple name in the same package, the same {@code equals}, {@code hashCode}
      * and {@code toString}, and the opposite contract: that one is {@code final} and
-     * {@link com.landawn.abacus.annotation.Immutable}, while this one has mutable fields and a
-     * {@code protected set(...)}. The {@code Stream.window(...)} callbacks are declared over
-     * <i>this</i> nested, reusable type.</p>
+     * {@link com.landawn.abacus.annotation.Immutable} (and is the type used by
+     * {@code Stream.WindowHandler.timeWrapper()}), while this nested type has mutable fields and a
+     * {@code protected set(...)} for single-instance reuse by sequential producers. The
+     * {@code windowSplitter} and {@code maxWaitForNextInMillis} callbacks of {@code Stream.window(...)}
+     * are declared over <i>this</i> nested, reusable type.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4986,6 +5088,12 @@ public interface NoCachingNoUpdating {
         /**
          * Returns a snapshot of the current value and timestamp that can be retained independently
          * of this potentially reused instance. The value reference itself is copied shallowly.
+         *
+         * <p>Note that the returned instance is still a {@link NoCachingNoUpdating.Timed} (implementing
+         * {@link NoCachingNoUpdating}), so parallel or queue-buffered {@code Stream}/{@code Seq} stages
+         * that guard against {@code NoCachingNoUpdating} elements will still reject it. Callers needing an
+         * immutable snapshot outside the {@code NoCachingNoUpdating} hierarchy can construct
+         * {@link com.landawn.abacus.util.Timed#of(Object, long)} instead.</p>
          *
          * @return a new {@code Timed} containing the current value reference and timestamp
          */

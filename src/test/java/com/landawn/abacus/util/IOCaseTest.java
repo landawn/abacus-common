@@ -2,8 +2,14 @@ package com.landawn.abacus.util;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -302,5 +308,69 @@ public class IOCaseTest extends TestBase {
         assertEquals(-1, sensitive.checkIndexOf("ab", 0, "\u0100"));
     }
     // ---- perf review 2026-09-26 G042 end ----
+
+    @Test
+    public void testForNameNullAndCaseMismatch() {
+        assertThrows(IllegalArgumentException.class, () -> IOCase.forName(null));
+        assertThrows(IllegalArgumentException.class, () -> IOCase.forName(""));
+        assertThrows(IllegalArgumentException.class, () -> IOCase.forName("sensitive"));
+        assertThrows(IllegalArgumentException.class, () -> IOCase.forName("insensitive"));
+        assertThrows(IllegalArgumentException.class, () -> IOCase.forName("system"));
+    }
+
+    @Test
+    public void testCheckIndexOf_insensitiveEdgeCases() {
+        final IOCase insensitive = IOCase.INSENSITIVE;
+
+        assertEquals(0, insensitive.checkIndexOf("", 0, ""));
+        assertEquals(0, insensitive.checkIndexOf("abc", -5, ""));
+        assertEquals(2, insensitive.checkIndexOf("abc", 2, ""));
+        assertEquals(3, insensitive.checkIndexOf("abc", 3, ""));
+        assertEquals(-1, insensitive.checkIndexOf("abc", 4, ""));
+        assertEquals(-1, insensitive.checkIndexOf("abc", Integer.MAX_VALUE, ""));
+        assertEquals(-1, insensitive.checkIndexOf("", 0, "a"));
+        assertEquals(-1, insensitive.checkIndexOf("ab", 0, "abc"));
+        assertEquals(0, insensitive.checkIndexOf("abc", Integer.MIN_VALUE, "ABC"));
+        assertEquals(-1, insensitive.checkIndexOf("abc", 1, "ABC"));
+        assertEquals(1, insensitive.checkIndexOf("aAaA", 1, "aa"));
+        assertEquals(2, insensitive.checkIndexOf("aAaA", 2, "AA"));
+        assertEquals(-1, insensitive.checkIndexOf("aAaA", 3, "aa"));
+        assertEquals(4, insensitive.checkIndexOf("abAbABx", 0, "abX"));
+        assertEquals(0, insensitive.checkIndexOf("\u00E9A", 0, "\u00C9"));
+    }
+
+    @Test
+    public void testCheckStartsWithEndsWithAndRegionMatchesEdgeCases() {
+        assertTrue(IOCase.SENSITIVE.checkStartsWith("abc", ""));
+        assertTrue(IOCase.INSENSITIVE.checkStartsWith("abc", ""));
+        assertTrue(IOCase.SENSITIVE.checkStartsWith("", ""));
+        assertFalse(IOCase.SENSITIVE.checkStartsWith("ab", "abc"));
+        assertFalse(IOCase.INSENSITIVE.checkStartsWith("ab", "ABC"));
+
+        assertTrue(IOCase.SENSITIVE.checkEndsWith("abc", ""));
+        assertTrue(IOCase.INSENSITIVE.checkEndsWith("abc", ""));
+        assertTrue(IOCase.SENSITIVE.checkEndsWith("", ""));
+        assertFalse(IOCase.SENSITIVE.checkEndsWith("ab", "abc"));
+        assertFalse(IOCase.INSENSITIVE.checkEndsWith("ab", "ABC"));
+
+        assertFalse(IOCase.SENSITIVE.checkRegionMatches("abc", -1, "a"));
+        assertFalse(IOCase.INSENSITIVE.checkRegionMatches("abc", -1, "a"));
+        assertFalse(IOCase.SENSITIVE.checkRegionMatches("abc", -1, ""));
+        assertTrue(IOCase.SENSITIVE.checkRegionMatches("abc", 3, ""));
+        assertFalse(IOCase.SENSITIVE.checkRegionMatches("abc", 4, ""));
+    }
+
+    @Test
+    public void testSerializationRoundTrip() throws Exception {
+        for (final IOCase ioCase : IOCase.values()) {
+            final ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            try (ObjectOutputStream oos = new ObjectOutputStream(baos)) {
+                oos.writeObject(ioCase);
+            }
+            try (ObjectInputStream ois = new ObjectInputStream(new ByteArrayInputStream(baos.toByteArray()))) {
+                assertSame(ioCase, ois.readObject());
+            }
+        }
+    }
 
 }

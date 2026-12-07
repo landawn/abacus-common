@@ -196,7 +196,7 @@ public enum MergeResult {
      * @return a BiFunction that returns {@link #TAKE_FIRST} if first is less than or equal to second,
      *         {@link #TAKE_SECOND} otherwise
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T extends Comparable<? super T>> BiFunction<T, T, MergeResult> minFirst() {
         return (BiFunction) MIN_FIRST_BF;
     }
@@ -248,7 +248,7 @@ public enum MergeResult {
      * @return a BiFunction that returns {@link #TAKE_FIRST} if first is greater than or equal to second,
      *         {@link #TAKE_SECOND} otherwise
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T extends Comparable<? super T>> BiFunction<T, T, MergeResult> maxFirst() {
         return (BiFunction) MAX_FIRST_BF;
     }

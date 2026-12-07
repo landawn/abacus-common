@@ -117,4 +117,12 @@ public class FunctionTest extends TestBase {
         assertNotNull(lambda);
         assertDoesNotThrow(() -> lambda.apply("test"));
     }
+
+    @Test
+    public void testDeclaredApplyMethod() throws Exception {
+        java.lang.reflect.Method applyMethod = Function.class.getDeclaredMethod("apply", Object.class);
+        assertNotNull(applyMethod);
+        Function<String, Integer> fn = String::length;
+        assertEquals(4, applyMethod.invoke(fn, "abcd"));
+    }
 }

@@ -56,11 +56,11 @@ import com.landawn.abacus.util.stream.Stream;
  * <p>Both methods convert JSON text into Java objects. They overlap deliberately for {@code String} input:</p>
  * <ul>
  *   <li>{@code parse(String, ...)} — A {@code String}-only convenience surface and an intentional alias of
- *       the inherited {@code deserialize(String, ...)} overloads (same default/config behavior). It additionally
- *       supports JSON array-like strings that may not be strictly bracketed (e.g., CSV rows like
- *       {@code "a","b","c"} without surrounding {@code []}) and offers the parse-into-existing
- *       array/collection/map forms not present on {@code deserialize()}. Prefer {@code parse()} when working
- *       directly with JSON strings, especially for populating existing containers.</li>
+ *       the inherited {@code deserialize(String, ...)} overloads (same default/config behavior, including
+ *       support for unbracketed array-like element sequences). The {@code parseInto(String, ...)} family
+ *       additionally offers the populate-existing array/collection/map forms not present on {@code deserialize()}.
+ *       Prefer {@code parse()} / {@code parseInto()} when working directly with JSON strings, especially for
+ *       populating existing containers.</li>
  *   <li>{@code deserialize()} — Inherited from {@link Parser}, this is the general-purpose deserialization
  *       method that supports multiple input sources: {@code String}, {@code File}, {@code InputStream},
  *       and {@code Reader}. Use {@code deserialize()} when reading from files, streams, or readers.</li>
@@ -132,7 +132,11 @@ public interface JsonParser extends Parser<JsonSerConfig, JsonDeserConfig> {
      * @param targetType the type of the target object to deserialize into (must not be {@code null})
      * @return an instance of {@code T} parsed from the JSON string; if {@code source} is {@code null} or
      *         empty, the target type's default value (or an empty value) is returned
-     * @throws IllegalArgumentException if {@code targetType} is {@code null}
+     * @throws IllegalArgumentException if {@code targetType} is {@code null}, or a collection or map class to be instantiated for
+     *         the result cannot be constructed (constructor failures are unwrapped and converted to runtime exceptions)
+     * @throws UnsupportedOperationException if a bean class to be instantiated for the result cannot be: it is abstract without a
+     *         builder, has no usable no-argument constructor and no builder or constructor taking all its properties, or its
+     *         constructor fails
      * @throws ParsingException if the source contains invalid JSON
      * @throws UncheckedIOException if a delegated value reader or converter reports an I/O failure while materializing values from the
      *         JSON text
@@ -161,7 +165,11 @@ public interface JsonParser extends Parser<JsonSerConfig, JsonDeserConfig> {
      * @param targetType the class of the target object to deserialize into (must not be {@code null})
      * @return an instance of {@code T} parsed from the JSON string; if {@code source} is {@code null} or
      *         empty, the target type's default value (or an empty value) is returned
-     * @throws IllegalArgumentException if {@code targetType} is {@code null}
+     * @throws IllegalArgumentException if {@code targetType} is {@code null}, or a collection or map class to be instantiated for
+     *         the result cannot be constructed (constructor failures are unwrapped and converted to runtime exceptions)
+     * @throws UnsupportedOperationException if a bean class to be instantiated for the result cannot be: it is abstract without a
+     *         builder, has no usable no-argument constructor and no builder or constructor taking all its properties, or its
+     *         constructor fails
      * @throws ParsingException if the source contains invalid JSON
      * @throws UncheckedIOException if a delegated value reader or converter reports an I/O failure while materializing values from the
      *         JSON text
@@ -191,7 +199,11 @@ public interface JsonParser extends Parser<JsonSerConfig, JsonDeserConfig> {
      * @param targetType the type of the target object to deserialize into (must not be {@code null})
      * @return an instance of {@code T} parsed from the JSON string; if {@code source} is {@code null} or
      *         empty, the target type's default value (or an empty value) is returned
-     * @throws IllegalArgumentException if {@code targetType} is {@code null}
+     * @throws IllegalArgumentException if {@code targetType} is {@code null}, or a collection or map class to be instantiated for
+     *         the result cannot be constructed (constructor failures are unwrapped and converted to runtime exceptions)
+     * @throws UnsupportedOperationException if a bean class to be instantiated for the result cannot be: it is abstract without a
+     *         builder, has no usable no-argument constructor and no builder or constructor taking all its properties, or its
+     *         constructor fails
      * @throws ParsingException if the source contains invalid JSON
      * @throws UncheckedIOException if a delegated value reader or converter reports an I/O failure while materializing values from the
      *         JSON text
@@ -221,7 +233,11 @@ public interface JsonParser extends Parser<JsonSerConfig, JsonDeserConfig> {
      * @param targetType the class of the target object to deserialize into (must not be {@code null})
      * @return an instance of {@code T} parsed from the JSON string; if {@code source} is {@code null} or
      *         empty, the target type's default value (or an empty value) is returned
-     * @throws IllegalArgumentException if {@code targetType} is {@code null}
+     * @throws IllegalArgumentException if {@code targetType} is {@code null}, or a collection or map class to be instantiated for
+     *         the result cannot be constructed (constructor failures are unwrapped and converted to runtime exceptions)
+     * @throws UnsupportedOperationException if a bean class to be instantiated for the result cannot be: it is abstract without a
+     *         builder, has no usable no-argument constructor and no builder or constructor taking all its properties, or its
+     *         constructor fails
      * @throws ParsingException if the source contains invalid JSON
      * @throws UncheckedIOException if a delegated value reader or converter reports an I/O failure while materializing values from the
      *         JSON text
@@ -382,7 +398,7 @@ public interface JsonParser extends Parser<JsonSerConfig, JsonDeserConfig> {
     /**
      * Deserializes a range of a JSON string into an object of the specified type.
      * Useful when the JSON payload is embedded in a larger string. The default implementation
-     * ({@link JsonParserImpl}) parses the range without allocating an intermediate {@code String} copy.
+     * ({@code JsonParserImpl}) parses the range without allocating an intermediate {@code String} copy.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -392,13 +408,18 @@ public interface JsonParser extends Parser<JsonSerConfig, JsonDeserConfig> {
      * }</pre>
      *
      * @param <T> the target type
-     * @param source the JSON string containing the data to deserialize
+     * @param source the JSON string containing the data to deserialize (may be {@code null}, treated as length {@code 0} by the default implementation)
      * @param fromIndex the starting index (inclusive) of the JSON content
      * @param toIndex the ending index (exclusive) of the JSON content
      * @param targetType the type of the target object (must not be {@code null})
-     * @return an instance of {@code T} deserialized from the JSON string; if the selected range is empty,
-     *         the target type's default value (or an empty value) is returned
-     * @throws IllegalArgumentException if {@code targetType} is {@code null}
+     * @return an instance of {@code T} deserialized from the JSON string;
+     *         an empty value of the target type if the selected range of a non-{@code null} {@code source} is empty; if
+     *         {@code source} is {@code null}, the target type's default value, or an empty value when {@code readNullToEmpty} is enabled
+     * @throws IllegalArgumentException if {@code targetType} is {@code null}, or a collection or map class to be instantiated for
+     *         the result cannot be constructed (constructor failures are unwrapped and converted to runtime exceptions)
+     * @throws UnsupportedOperationException if a bean class to be instantiated for the result cannot be: it is abstract without a
+     *         builder, has no usable no-argument constructor and no builder or constructor taking all its properties, or its
+     *         constructor fails
      * @throws IndexOutOfBoundsException if the indices are out of bounds or {@code fromIndex > toIndex}
      * @throws ParsingException if the selected range contains invalid JSON
      * @throws UncheckedIOException if a delegated value reader or converter reports an I/O failure while materializing values from the
@@ -410,7 +431,7 @@ public interface JsonParser extends Parser<JsonSerConfig, JsonDeserConfig> {
     /**
      * Deserializes a range of a JSON string into an object of the specified type.
      * Useful when the JSON payload is embedded in a larger string. The default implementation
-     * ({@link JsonParserImpl}) parses the range without allocating an intermediate {@code String} copy.
+     * ({@code JsonParserImpl}) parses the range without allocating an intermediate {@code String} copy.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -420,13 +441,18 @@ public interface JsonParser extends Parser<JsonSerConfig, JsonDeserConfig> {
      * }</pre>
      *
      * @param <T> the target type
-     * @param source the JSON string containing the data to deserialize
+     * @param source the JSON string containing the data to deserialize (may be {@code null}, treated as length {@code 0} by the default implementation)
      * @param fromIndex the starting index (inclusive) of the JSON content
      * @param toIndex the ending index (exclusive) of the JSON content
      * @param targetType the class of the target object (must not be {@code null})
-     * @return an instance of {@code T} deserialized from the JSON string; if the selected range is empty,
-     *         the target type's default value (or an empty value) is returned
-     * @throws IllegalArgumentException if {@code targetType} is {@code null}
+     * @return an instance of {@code T} deserialized from the JSON string;
+     *         an empty value of the target type if the selected range of a non-{@code null} {@code source} is empty; if
+     *         {@code source} is {@code null}, the target type's default value, or an empty value when {@code readNullToEmpty} is enabled
+     * @throws IllegalArgumentException if {@code targetType} is {@code null}, or a collection or map class to be instantiated for
+     *         the result cannot be constructed (constructor failures are unwrapped and converted to runtime exceptions)
+     * @throws UnsupportedOperationException if a bean class to be instantiated for the result cannot be: it is abstract without a
+     *         builder, has no usable no-argument constructor and no builder or constructor taking all its properties, or its
+     *         constructor fails
      * @throws IndexOutOfBoundsException if the indices are out of bounds or {@code fromIndex > toIndex}
      * @throws ParsingException if the selected range contains invalid JSON
      * @throws UncheckedIOException if a delegated value reader or converter reports an I/O failure while materializing values from the
@@ -438,7 +464,7 @@ public interface JsonParser extends Parser<JsonSerConfig, JsonDeserConfig> {
     /**
      * Deserializes a range of a JSON string into an object with custom configuration.
      * Useful when the JSON payload is embedded in a larger string. The default implementation
-     * ({@link JsonParserImpl}) parses the range without allocating an intermediate {@code String} copy.
+     * ({@code JsonParserImpl}) parses the range without allocating an intermediate {@code String} copy.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -449,14 +475,19 @@ public interface JsonParser extends Parser<JsonSerConfig, JsonDeserConfig> {
      * }</pre>
      *
      * @param <T> the target type
-     * @param source the JSON string containing the data to deserialize
+     * @param source the JSON string containing the data to deserialize (may be {@code null}, treated as length {@code 0} by the default implementation)
      * @param fromIndex the starting index (inclusive) of the JSON content
      * @param toIndex the ending index (exclusive) of the JSON content
-     * @param config the deserialization configuration to control parsing behavior
+     * @param config the deserialization configuration to control parsing behavior (may be {@code null} for default behavior)
      * @param targetType the type of the target object (must not be {@code null})
-     * @return an instance of {@code T} deserialized from the JSON string; if the selected range is empty,
-     *         the target type's default value (or an empty value) is returned
-     * @throws IllegalArgumentException if {@code targetType} is {@code null}
+     * @return an instance of {@code T} deserialized from the JSON string;
+     *         an empty value of the target type if the selected range of a non-{@code null} {@code source} is empty; if
+     *         {@code source} is {@code null}, the target type's default value, or an empty value when {@code readNullToEmpty} is enabled
+     * @throws IllegalArgumentException if {@code targetType} is {@code null}, or a collection or map class to be instantiated for
+     *         the result cannot be constructed (constructor failures are unwrapped and converted to runtime exceptions)
+     * @throws UnsupportedOperationException if a bean class to be instantiated for the result cannot be: it is abstract without a
+     *         builder, has no usable no-argument constructor and no builder or constructor taking all its properties, or its
+     *         constructor fails
      * @throws IndexOutOfBoundsException if the indices are out of bounds or {@code fromIndex > toIndex}
      * @throws ParsingException if the selected range contains invalid JSON
      * @throws UncheckedIOException if a delegated value reader or converter reports an I/O failure while materializing values from the
@@ -468,7 +499,7 @@ public interface JsonParser extends Parser<JsonSerConfig, JsonDeserConfig> {
     /**
      * Deserializes a range of a JSON string into an object with custom configuration.
      * Useful when the JSON payload is embedded in a larger string. The default implementation
-     * ({@link JsonParserImpl}) parses the range without allocating an intermediate {@code String} copy.
+     * ({@code JsonParserImpl}) parses the range without allocating an intermediate {@code String} copy.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -479,14 +510,19 @@ public interface JsonParser extends Parser<JsonSerConfig, JsonDeserConfig> {
      * }</pre>
      *
      * @param <T> the target type
-     * @param source the JSON string containing the data to deserialize
+     * @param source the JSON string containing the data to deserialize (may be {@code null}, treated as length {@code 0} by the default implementation)
      * @param fromIndex the starting index (inclusive) of the JSON content
      * @param toIndex the ending index (exclusive) of the JSON content
-     * @param config the deserialization configuration to control parsing behavior
+     * @param config the deserialization configuration to control parsing behavior (may be {@code null} for default behavior)
      * @param targetType the class of the target object (must not be {@code null})
-     * @return an instance of {@code T} deserialized from the JSON string; if the selected range is empty,
-     *         the target type's default value (or an empty value) is returned
-     * @throws IllegalArgumentException if {@code targetType} is {@code null}
+     * @return an instance of {@code T} deserialized from the JSON string;
+     *         an empty value of the target type if the selected range of a non-{@code null} {@code source} is empty; if
+     *         {@code source} is {@code null}, the target type's default value, or an empty value when {@code readNullToEmpty} is enabled
+     * @throws IllegalArgumentException if {@code targetType} is {@code null}, or a collection or map class to be instantiated for
+     *         the result cannot be constructed (constructor failures are unwrapped and converted to runtime exceptions)
+     * @throws UnsupportedOperationException if a bean class to be instantiated for the result cannot be: it is abstract without a
+     *         builder, has no usable no-argument constructor and no builder or constructor taking all its properties, or its
+     *         constructor fails
      * @throws IndexOutOfBoundsException if the indices are out of bounds or {@code fromIndex > toIndex}
      * @throws ParsingException if the selected range contains invalid JSON
      * @throws UncheckedIOException if a delegated value reader or converter reports an I/O failure while materializing values from the

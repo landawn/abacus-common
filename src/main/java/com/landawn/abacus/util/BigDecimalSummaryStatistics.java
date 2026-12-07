@@ -19,6 +19,7 @@ import java.text.DecimalFormat;
 import java.text.DecimalFormatSymbols;
 import java.util.Locale;
 
+import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.util.function.Consumer;
 
 /**
@@ -94,10 +95,17 @@ public class BigDecimalSummaryStatistics implements Consumer<BigDecimal> {
      * );
      * }</pre>
      *
+     * <p><b>Scale:</b> for a non-zero {@code count} the given {@code sum} is kept as is, including its scale.
+     * For a zero {@code count} the sum is normalised to {@link BigDecimal#ZERO} (scale {@code 0}) whatever the
+     * scale of the zero passed in, so the instance behaves exactly like one created by the no-arg constructor:
+     * {@code new BigDecimalSummaryStatistics(0, null, null, new BigDecimal("0.00"))} followed by
+     * {@code accept(new BigDecimal("5"))} has the sum {@code 5}, not {@code 5.00}.</p>
+     *
      * @param count the count of values; must be non-negative
      * @param min the minimum value, may be {@code null} if no values were recorded
      * @param max the maximum value, may be {@code null} if no values were recorded
-     * @param sum the sum of values; if {@code null}, it is treated as {@link BigDecimal#ZERO}
+     * @param sum the sum of values; if {@code null}, it is treated as {@link BigDecimal#ZERO}; a zero sum of any
+     *        scale given with a zero {@code count} is normalised to {@link BigDecimal#ZERO}
      * @throws IllegalArgumentException if {@code count} is negative; if a zero-count state has non-null min/max
      *         values or a nonzero sum; or if a non-empty state has a null min/max value or {@code min} compares
      *         greater than {@code max}.
@@ -118,7 +126,10 @@ public class BigDecimalSummaryStatistics implements Consumer<BigDecimal> {
         }
 
         this.count = count;
-        this.sum = normalizedSum;
+        // An empty state always holds the canonical BigDecimal.ZERO. A scaled zero ("0.00") used to be kept and
+        // its scale leaked into every later sum; it is dropped so the first accepted/combined value alone
+        // decides the scale, as documented on accept(..) and combine(..).
+        this.sum = count == 0 ? BigDecimal.ZERO : normalizedSum;
         this.min = min;
         this.max = max;
     }
@@ -136,6 +147,13 @@ public class BigDecimalSummaryStatistics implements Consumer<BigDecimal> {
      * stats.accept(new BigDecimal("30.75"));
      * }</pre>
      *
+     * <p><b>Scale of the sum:</b> the first value recorded into an empty instance becomes the sum as is, so the
+     * sum takes that value's own scale, including a negative one: after {@code accept(new BigDecimal("1E+3"))}
+     * {@link #getSum()} is {@code 1E+3} (scale {@code -3}), which is numerically equal to but not
+     * {@link BigDecimal#equals(Object) equal} to {@code 1000}. Every later value is added with
+     * {@link BigDecimal#add(BigDecimal)}, so the scale of the sum becomes the larger of the two scales
+     * ({@code 1E+3} then {@code 1E+3} gives {@code 2E+3}; {@code 1E+3} then {@code 0.5} gives {@code 1000.5}).</p>
+     *
      * @param value the input value to be recorded, must not be {@code null}
      * @throws IllegalArgumentException if {@code value} is {@code null}.
      * @throws ArithmeticException if the count would overflow or the sum cannot be represented by
@@ -145,13 +163,27 @@ public class BigDecimalSummaryStatistics implements Consumer<BigDecimal> {
     public void accept(final BigDecimal value) throws IllegalArgumentException, ArithmeticException {
         N.checkArgNotNull(value, cs.value);
 
+        if (count == 0L) {
+            // Fast path for the first value: the sum is the value itself (the empty sum is always BigDecimal.ZERO).
+            // The former BigDecimal.ZERO.add(value) gave the same number but forced a negative scale up to 0
+            // ("1E+3" became "1000"); the value's own scale is kept now - see the scale rule in the Javadoc.
+            count = 1L;
+            sum = value;
+            min = value;
+            max = value;
+            return;
+        }
+
         // Check the count and calculate the sum before publishing either total.
         final long newCount = Math.addExact(count, 1L);
         final BigDecimal newSum = sum.add(value);
         count = newCount;
         sum = newSum;
-        min = min == null ? value : min.compareTo(value) > 0 ? value : min;
-        max = max == null ? value : max.compareTo(value) < 0 ? value : max;
+        if (value.compareTo(min) < 0) {
+            min = value;
+        } else if (value.compareTo(max) > 0) {
+            max = value;
+        }
     }
 
     /**
@@ -175,6 +207,11 @@ public class BigDecimalSummaryStatistics implements Consumer<BigDecimal> {
      * // stats1 now contains combined statistics of all four values
      * }</pre>
      *
+     * <p><b>Scale of the sum:</b> combining an empty {@code other} changes nothing. When this instance is empty
+     * it takes {@code other}'s sum as is, including its scale (an {@code other} whose sum is {@code 1E+2} leaves
+     * this sum as {@code 1E+2}, not {@code 100}). Otherwise the two sums are added with
+     * {@link BigDecimal#add(BigDecimal)} and the result has the larger of the two scales.</p>
+     *
      * @param other another {@code BigDecimalSummaryStatistics} to be combined with this one; must not be {@code null}
      * @throws IllegalArgumentException if {@code other} is {@code null}
      * @throws ArithmeticException if the combined count would overflow or the sum cannot be represented
@@ -183,13 +220,31 @@ public class BigDecimalSummaryStatistics implements Consumer<BigDecimal> {
     public void combine(final BigDecimalSummaryStatistics other) throws IllegalArgumentException, ArithmeticException {
         N.checkArgNotNull(other, cs.other);
 
+        if (other.count == 0L) {
+            return;
+        }
+
+        if (count == 0L) {
+            // Fast path for an empty receiver: adopt other's totals as they are. The former
+            // BigDecimal.ZERO.add(other.sum) forced a negative scale up to 0; other's scale is kept now.
+            count = other.count;
+            sum = other.sum;
+            min = other.min;
+            max = other.max;
+            return;
+        }
+
         // Read both source totals before assignment so self-combination is also safe.
         final long newCount = Math.addExact(count, other.count);
         final BigDecimal newSum = sum.add(other.sum);
         count = newCount;
         sum = newSum;
-        min = N.min(min, other.min);
-        max = N.max(max, other.max);
+        if (other.min.compareTo(min) < 0) {
+            min = other.min;
+        }
+        if (other.max.compareTo(max) > 0) {
+            max = other.max;
+        }
     }
 
     /**
@@ -205,6 +260,7 @@ public class BigDecimalSummaryStatistics implements Consumer<BigDecimal> {
      *
      * @return the minimum value, or {@code null} if none
      */
+    @MayReturnNull
     public final BigDecimal getMin() {
         return min;
     }
@@ -222,6 +278,7 @@ public class BigDecimalSummaryStatistics implements Consumer<BigDecimal> {
      *
      * @return the maximum value, or {@code null} if none
      */
+    @MayReturnNull
     public final BigDecimal getMax() {
         return max;
     }
@@ -254,6 +311,13 @@ public class BigDecimalSummaryStatistics implements Consumer<BigDecimal> {
      * BigDecimal sum = stats.getSum();   // returns 31.00
      * }</pre>
      *
+     * <p><b>Scale:</b> the result is {@link BigDecimal#ZERO} (scale {@code 0}) while no value is recorded. The
+     * first value recorded by {@link #accept(BigDecimal)}, or the sum taken over by
+     * {@link #combine(BigDecimalSummaryStatistics)} into an empty instance, is kept with its own scale; every
+     * further addition yields the larger of the two scales. A sum built only from negative-scale values
+     * therefore keeps a negative scale: a single {@code 1E+3} gives {@code 1E+3}, not {@code 1000}. Use
+     * {@code compareTo} rather than {@code equals} for scale-independent comparison.</p>
+     *
      * @return the sum of values, or {@link BigDecimal#ZERO} if none
      */
     public final BigDecimal getSum() {
@@ -275,6 +339,11 @@ public class BigDecimalSummaryStatistics implements Consumer<BigDecimal> {
      * stats.accept(new BigDecimal("30.00"));
      * BigDecimal avg = stats.getAverage();   // returns 20.00
      * }</pre>
+     *
+     * <p><b>Scale:</b> the quotient's preferred scale is the scale of {@link #getSum()}, so the average follows
+     * the scale rule described there whenever the exact quotient fits that scale (a single {@code 1E+3} averages
+     * to {@code 1E+3}, not {@code 1000}); otherwise it carries as many digits as the exact or 34-digit rounded
+     * quotient needs.</p>
      *
      * @return the arithmetic mean of values as a {@link BigDecimal}, or {@link BigDecimal#ZERO} if none
      */
@@ -311,7 +380,7 @@ public class BigDecimalSummaryStatistics implements Consumer<BigDecimal> {
     public String toString() {
         final DecimalFormat df = TO_STRING_FORMAT.get();
 
-        return Strings.concatNullToEmpty("{min=", min == null ? "null" : df.format(min), ", max=", max == null ? "null" : df.format(max), ", count=",
-                String.valueOf(count), ", sum=", df.format(getSum()), ", average=", df.format(getAverage()), "}");
+        return "{min=" + (min == null ? "null" : df.format(min)) + ", max=" + (max == null ? "null" : df.format(max)) + ", count=" + count + ", sum="
+                + df.format(getSum()) + ", average=" + df.format(getAverage()) + "}";
     }
 }

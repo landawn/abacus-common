@@ -289,4 +289,15 @@ public class OptionalCharTypeTest extends TestBase {
         assertTrue(optionalCharType.get(rs, 4).isEmpty());
         assertTrue(optionalCharType.get(rs, 5).isEmpty());
     }
+
+    @Test
+    public void testValueOfObjectNumericAndOutOfRange() {
+        assertEquals(OptionalChar.empty(), optionalCharType.valueOf((Object) null));
+        assertEquals(OptionalChar.of('A'), optionalCharType.valueOf((Object) OptionalChar.of('A')));
+        assertEquals(OptionalChar.of('Z'), optionalCharType.valueOf((Object) Character.valueOf('Z')));
+        assertEquals(OptionalChar.of('\u0005'), optionalCharType.valueOf((Object) Integer.valueOf(5)));
+        assertEquals(OptionalChar.of('A'), optionalCharType.valueOf((Object) Double.valueOf(65.0)));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> optionalCharType.valueOf((Object) Integer.valueOf(-1)));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> optionalCharType.valueOf((Object) Integer.valueOf(70000)));
+    }
 }

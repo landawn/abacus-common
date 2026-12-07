@@ -21,8 +21,10 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 
-import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.annotation.JsonXmlField;
+import com.landawn.abacus.annotation.MayReturnNull;
+import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.cs;
 
 /**
  * Abstract base class for parser configuration that provides common settings
@@ -76,6 +78,7 @@ public abstract class ParserConfig<C extends ParserConfig<C>> implements Cloneab
      *
      * @return the map of ignored properties by class, or {@code null} if none are configured
      */
+    @MayReturnNull
     public Map<Class<?>, Set<String>> getIgnoredPropNames() {
         return ignoredBeanPropNameMap;
     }
@@ -96,11 +99,14 @@ public abstract class ParserConfig<C extends ParserConfig<C>> implements Cloneab
      * }
      * }</pre>
      *
-     * @param targetClass the class to get ignored properties for
+     * @param targetClass the class to get ignored properties for (must not be {@code null})
      * @return collection of ignored property names, or {@code null} if none are configured
+     * @throws IllegalArgumentException if {@code targetClass} is {@code null}
      */
     @MayReturnNull
     public Collection<String> getIgnoredPropNames(final Class<?> targetClass) {
+        N.checkArgNotNull(targetClass, cs.targetClass);
+
         if (ignoredBeanPropNameMap == null) {
             return null; // NOSONAR
         }
@@ -135,7 +141,7 @@ public abstract class ParserConfig<C extends ParserConfig<C>> implements Cloneab
      * config.setIgnoredPropNames((Map<Class<?>, Set<String>>) null);  // getIgnoredPropNames() is null again
      * }</pre>
      *
-     * @param ignoredPropNames set of property names to ignore globally; {@code null} keeps an (empty) entry for {@code Object.class}
+     * @param ignoredPropNames set of property names to ignore globally; {@code null} stores a {@code null} entry under {@code Object.class} (so no property is ignored globally)
      * @return this configuration instance for method chaining
      * @throws UnsupportedOperationException if the previously supplied ignored-property map does not support adding or replacing the entry.
      */
@@ -163,12 +169,15 @@ public abstract class ParserConfig<C extends ParserConfig<C>> implements Cloneab
      * config.setIgnoredPropNames(User.class, null);       // User falls back to the global set: ["version"]
      * }</pre>
      *
-     * @param targetClass the class to set ignored properties for
+     * @param targetClass the class to set ignored properties for (must not be {@code null})
      * @param ignoredPropNames set of property names to ignore for this class; an empty set overrides the global set with "nothing", {@code null} removes the class-specific override so the global set applies again
      * @return this configuration instance for method chaining
+     * @throws IllegalArgumentException if {@code targetClass} is {@code null}
      * @throws UnsupportedOperationException if the previously supplied ignored-property map does not support adding or replacing the entry.
      */
     public C setIgnoredPropNames(final Class<?> targetClass, final Set<String> ignoredPropNames) throws UnsupportedOperationException {
+        N.checkArgNotNull(targetClass, cs.targetClass);
+
         if (ignoredBeanPropNameMap == null) {
             ignoredBeanPropNameMap = new HashMap<>();
         }
@@ -193,10 +202,17 @@ public abstract class ParserConfig<C extends ParserConfig<C>> implements Cloneab
      * config.setIgnoredPropNames(ignoredMap);
      * }</pre>
      *
-     * @param ignoredPropNames complete map of ignored properties by class
+     * @param ignoredPropNames complete map of ignored properties by class (keys must not be {@code null})
      * @return this configuration instance for method chaining
+     * @throws IllegalArgumentException if {@code ignoredPropNames} contains a {@code null} key
      */
     public C setIgnoredPropNames(final Map<Class<?>, Set<String>> ignoredPropNames) {
+        if (ignoredPropNames != null) {
+            for (final Class<?> key : ignoredPropNames.keySet()) {
+                N.checkArgument(key != null, "'ignoredPropNames' map must not contain null keys");
+            }
+        }
+
         ignoredBeanPropNameMap = ignoredPropNames;
 
         return (C) this;
@@ -299,6 +315,26 @@ public abstract class ParserConfig<C extends ParserConfig<C>> implements Cloneab
         @Override
         public int size() {
             return values.size();
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return values.isEmpty();
+        }
+
+        @Override
+        public boolean equals(final Object o) {
+            return o == this || values.equals(o);
+        }
+
+        @Override
+        public int hashCode() {
+            return values.hashCode();
+        }
+
+        @Override
+        public String toString() {
+            return values.toString();
         }
 
         @Override

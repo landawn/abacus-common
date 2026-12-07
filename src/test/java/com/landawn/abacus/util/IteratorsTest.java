@@ -2791,4 +2791,732 @@ public class IteratorsTest extends IteratorsTestSupport {
         assertEquals(15, sum.get());
         assertTrue(completed.get());
     }
+
+    @Test
+    public void testRepeatElementsToSize_singleSizeSnapshotAndNoRetention() throws Exception {
+        final List<String> backing = Arrays.asList("a", "b");
+        final AtomicInteger sizeCalls = new AtomicInteger();
+        final Collection<String> shrinkingSizeView = new AbstractCollection<>() {
+            @Override
+            public Iterator<String> iterator() {
+                return backing.iterator();
+            }
+
+            @Override
+            public boolean isEmpty() {
+                return false;
+            }
+
+            @Override
+            public int size() {
+                return sizeCalls.getAndIncrement() == 0 ? 2 : 0;
+            }
+        };
+
+        final ObjIterator<String> iter = Iterators.repeatElementsToSize(shrinkingSizeView, 5);
+        assertEquals(1, sizeCalls.get());
+        assertEquals(Arrays.asList("a", "a", "a", "b", "b"), drainToList(iter));
+
+        final Collection<String> zeroSizeNonEmpty = new AbstractCollection<>() {
+            @Override
+            public Iterator<String> iterator() {
+                return backing.iterator();
+            }
+
+            @Override
+            public boolean isEmpty() {
+                return false;
+            }
+
+            @Override
+            public int size() {
+                return 0;
+            }
+        };
+        assertThrows(IllegalArgumentException.class, () -> Iterators.repeatElementsToSize(zeroSizeNonEmpty, 3));
+
+        final Object last = new Object();
+        final ObjIterator<Object> retentionIter = Iterators.repeatElementsToSize(Arrays.asList(new Object(), last), 3);
+        assertEquals(3, drainToList(retentionIter).size());
+        assertNoFieldRetains(retentionIter, last);
+    }
+
+    @Test
+    public void testRepeatAndRepeatElements_doNotRetainLastElementAfterExhaustion() throws Exception {
+        final Object payload1 = new Object();
+        final ObjIterator<Object> rep = Iterators.repeat(payload1, 2L);
+        assertSame(payload1, rep.next());
+        assertSame(payload1, rep.next());
+        assertFalse(rep.hasNext());
+        assertNoFieldRetains(rep, payload1);
+
+        final Object payload2 = new Object();
+        final ObjIterator<Object> repElems = Iterators.repeatElements(Arrays.asList("first", payload2), 2L);
+        assertEquals(Arrays.asList("first", "first", payload2, payload2), drainToList(repElems));
+        assertNoFieldRetains(repElems, payload2);
+    }
+
+    @Test
+    public void testCycleNonCollection_drainedAfterConstructionEndsCleanlyAndReleasesSource() throws Exception {
+        final java.util.ArrayDeque<String> q1 = new java.util.ArrayDeque<>(Arrays.asList("a"));
+        final Iterable<String> liveNonColl1 = () -> new Iterator<>() {
+            @Override
+            public boolean hasNext() {
+                return !q1.isEmpty();
+            }
+
+            @Override
+            public String next() {
+                if (q1.isEmpty()) {
+                    throw new NoSuchElementException();
+                }
+                return q1.removeFirst();
+            }
+        };
+        final ObjIterator<String> cyc1 = Iterators.cycle(liveNonColl1);
+        q1.clear();
+        assertFalse(cyc1.hasNext());
+        assertThrows(NoSuchElementException.class, cyc1::next);
+
+        final java.util.ArrayDeque<String> q2 = new java.util.ArrayDeque<>(Arrays.asList("a"));
+        final Iterable<String> liveNonColl2 = () -> new Iterator<>() {
+            @Override
+            public boolean hasNext() {
+                return !q2.isEmpty();
+            }
+
+            @Override
+            public String next() {
+                if (q2.isEmpty()) {
+                    throw new NoSuchElementException();
+                }
+                return q2.removeFirst();
+            }
+        };
+        final ObjIterator<String> cyc2 = Iterators.cycle(liveNonColl2, Long.MAX_VALUE);
+        q2.clear();
+        assertFalse(cyc2.hasNext());
+        assertThrows(NoSuchElementException.class, cyc2::next);
+
+        final Iterator<String> upstream1 = Arrays.asList("x", "y").iterator();
+        final ObjIterator<String> cycInf = Iterators.cycle((Iterable<String>) () -> upstream1);
+        assertEquals(Arrays.asList("x", "y", "x"), takeFrom(cycInf, 3));
+        assertNoFieldRetains(cycInf, upstream1);
+
+        final Object payload = new Object();
+        final Iterator<Object> upstream2 = Collections.singletonList(payload).iterator();
+        final ObjIterator<Object> cycBounded = Iterators.cycle((Iterable<Object>) () -> upstream2, 2L);
+        assertEquals(Arrays.asList(payload, payload), drainToList(cycBounded));
+        assertNoFieldRetains(cycBounded, upstream2);
+        for (final java.lang.reflect.Field field : cycBounded.getClass().getDeclaredFields()) {
+            if (List.class.isAssignableFrom(field.getType())) {
+                field.setAccessible(true);
+                assertTrue(((List<?>) field.get(cycBounded)).isEmpty());
+            }
+        }
+    }
+
+    @Test
+    public void testCycleToSize_transientNextFailurePreservesQuota() {
+        final List<Integer> backing = Arrays.asList(1, 2);
+        final AtomicBoolean failOnce = new AtomicBoolean(true);
+        final Collection<Integer> flaky = new AbstractCollection<>() {
+            @Override
+            public Iterator<Integer> iterator() {
+                final Iterator<Integer> delegate = backing.iterator();
+                return new Iterator<>() {
+                    @Override
+                    public boolean hasNext() {
+                        return delegate.hasNext();
+                    }
+
+                    @Override
+                    public Integer next() {
+                        if (failOnce.getAndSet(false)) {
+                            throw new IllegalStateException("transient");
+                        }
+                        return delegate.next();
+                    }
+                };
+            }
+
+            @Override
+            public int size() {
+                return backing.size();
+            }
+        };
+
+        final ObjIterator<Integer> iter = Iterators.cycleToSize(flaky, 3);
+        assertThrows(IllegalStateException.class, iter::next);
+        assertEquals(Arrays.asList(1, 2, 1), drainToList(iter));
+    }
+
+    @Test
+    public void testConcatBiAndTriIterator_mapAllocatesOncePerSourceAndSharesCursorAcrossTrailingNull() {
+        final AtomicInteger biMapCalls = new AtomicInteger();
+        final BiIterator<String, Integer> biSrc = new BiIterator<>() {
+            private boolean done = false;
+
+            @Override
+            public boolean hasNext() {
+                return !done;
+            }
+
+            @Override
+            public Pair<String, Integer> next() {
+                if (done) {
+                    throw new NoSuchElementException();
+                }
+                done = true;
+                return Pair.of("k", 1);
+            }
+
+            @Override
+            protected <E extends Exception> void next(final Throwables.BiConsumer<? super String, ? super Integer, E> action) throws E {
+                if (done) {
+                    throw new NoSuchElementException();
+                }
+                done = true;
+                action.accept("k", 1);
+            }
+
+            @Override
+            public void forEachRemaining(final java.util.function.BiConsumer<? super String, ? super Integer> action) {
+                if (!done) {
+                    done = true;
+                    action.accept("k", 1);
+                }
+            }
+
+            @Override
+            public <E extends Exception> void foreachRemaining(final Throwables.BiConsumer<? super String, ? super Integer, E> action) throws E {
+                if (!done) {
+                    done = true;
+                    action.accept("k", 1);
+                }
+            }
+
+            @Override
+            public <R> ObjIterator<R> map(final java.util.function.BiFunction<? super String, ? super Integer, ? extends R> mapper) {
+                biMapCalls.incrementAndGet();
+                return super.map(mapper);
+            }
+        };
+
+        final ObjIterator<String> mappedBiCount = Iterators.concat(biSrc).map((k, v) -> k + v);
+        assertEquals(Arrays.asList("k1"), drainToList(mappedBiCount));
+        assertFalse(mappedBiCount.hasNext());
+        assertFalse(mappedBiCount.hasNext());
+        assertEquals(1, biMapCalls.get());
+
+        final java.util.ArrayDeque<Pair<String, Integer>> biQueue = new java.util.ArrayDeque<>();
+        biQueue.add(Pair.of("a", 1));
+        final BiIterator<String, Integer> liveBi = BiIterator.generate(() -> !biQueue.isEmpty(), out -> {
+            final Pair<String, Integer> p = biQueue.removeFirst();
+            out.set(p.left(), p.right());
+        });
+        @SuppressWarnings("unchecked")
+        final BiIterator<String, Integer> concatBi = Iterators.concat(liveBi, null);
+        final ObjIterator<String> mappedBi = concatBi.map((k, v) -> k + v);
+        assertEquals("a1", mappedBi.next());
+        assertFalse(mappedBi.hasNext());
+        biQueue.add(Pair.of("b", 2));
+        assertFalse(concatBi.hasNext());
+        assertFalse(mappedBi.hasNext());
+
+        final java.util.ArrayDeque<Triple<String, Integer, Boolean>> triQueue = new java.util.ArrayDeque<>();
+        triQueue.add(Triple.of("x", 9, true));
+        final TriIterator<String, Integer, Boolean> liveTri = TriIterator.generate(() -> !triQueue.isEmpty(), out -> {
+            final Triple<String, Integer, Boolean> t = triQueue.removeFirst();
+            out.set(t.left(), t.middle(), t.right());
+        });
+        @SuppressWarnings("unchecked")
+        final TriIterator<String, Integer, Boolean> concatTri = Iterators.concat(liveTri, null);
+        final ObjIterator<String> mappedTri = concatTri.map((a, b, c) -> a + b + c);
+        assertEquals("x9true", mappedTri.next());
+        assertFalse(mappedTri.hasNext());
+        triQueue.add(Triple.of("y", 8, false));
+        assertFalse(concatTri.hasNext());
+        assertFalse(mappedTri.hasNext());
+    }
+
+    @Test
+    public void testTakeWhileInclusive_predicateThrowsDoesNotBufferUntestedElement() {
+        final AtomicBoolean failOnce = new AtomicBoolean(true);
+        final ObjIterator<Integer> iter = Iterators.takeWhileInclusive(Arrays.asList(1, 2, 3, 4).iterator(), x -> {
+            if (x == 2 && failOnce.getAndSet(false)) {
+                throw new IllegalStateException("boom");
+            }
+            return x < 2;
+        });
+
+        assertEquals(1, iter.next());
+        assertThrows(IllegalStateException.class, iter::hasNext);
+        assertEquals(Arrays.asList(3), drainToList(iter));
+    }
+
+    @Test
+    public void testForEach_lyingSizeCollectionWithReadThreadsAndNegativeSize() throws Exception {
+        final List<Iterator<Integer>> backing = Arrays.asList(Arrays.asList(1, 2).iterator(), null, Arrays.asList(3, 4).iterator());
+        final Collection<Iterator<Integer>> lyingZero = new ReviewFixes20260906LyingSizeCollection<>(backing, 0);
+        final List<Integer> collected = Collections.synchronizedList(new ArrayList<>());
+        final AtomicBoolean done = new AtomicBoolean(false);
+
+        Iterators.forEach(lyingZero, Iterators.IterateOptions.builder().readThreads(2).processThreads(2).build(), collected::add, () -> done.set(true));
+        assertEquals(new java.util.HashSet<>(Arrays.asList(1, 2, 3, 4)), new java.util.HashSet<>(collected));
+        assertTrue(done.get());
+
+        final List<Iterator<Integer>> backingNeg = Arrays.asList(Arrays.asList(10).iterator(), null, Arrays.asList(20).iterator());
+        final Collection<Iterator<Integer>> lyingNegative = new ReviewFixes20260906LyingSizeCollection<>(backingNeg, -3);
+        final List<Integer> seqOut = new ArrayList<>();
+        Iterators.forEach(lyingNegative, seqOut::add);
+        assertEquals(Arrays.asList(10, 20), seqOut);
+    }
+
+    @Test
+    public void testForEach_zeroCountWithParallelOptionsDoesNotTouchSourceOrStartWorkers() throws Exception {
+        final Iterator<Integer> poisonIter = new Iterator<>() {
+            @Override
+            public boolean hasNext() {
+                throw new AssertionError("zero count must not inspect source iterator");
+            }
+
+            @Override
+            public Integer next() {
+                throw new AssertionError("zero count must not consume source iterator");
+            }
+        };
+
+        final AtomicBoolean done1 = new AtomicBoolean(false);
+        Iterators.forEach(poisonIter, Iterators.IterateOptions.builder().offset(5).count(0).processThreads(2).build(), x -> Assertions.fail(),
+                () -> done1.set(true));
+        assertTrue(done1.get());
+
+        final Collection<Iterator<Integer>> poisonColl = new AbstractCollection<>() {
+            @Override
+            public Iterator<Iterator<Integer>> iterator() {
+                throw new AssertionError("zero count must not iterate collection");
+            }
+
+            @Override
+            public int size() {
+                throw new AssertionError("zero count must not query size");
+            }
+        };
+
+        final AtomicBoolean done2 = new AtomicBoolean(false);
+        Iterators.forEach(poisonColl, Iterators.IterateOptions.builder().offset(5).count(0).readThreads(2).processThreads(2).build(), x -> Assertions.fail(),
+                () -> done2.set(true));
+        assertTrue(done2.get());
+    }
+
+    @Test
+    public void testFlatMapAndFlatmap_chainedHasNextLinearAndReleasesInnerOnFailure() throws Exception {
+        final AtomicInteger rootHasNextCalls = new AtomicInteger();
+        final Iterator<Integer> delegate = Arrays.asList(1, 2, 3).iterator();
+        final Iterator<Integer> countingRoot = new Iterator<>() {
+            @Override
+            public boolean hasNext() {
+                rootHasNextCalls.incrementAndGet();
+                return delegate.hasNext();
+            }
+
+            @Override
+            public Integer next() {
+                return delegate.next();
+            }
+        };
+
+        ObjIterator<Integer> chained = ObjIterator.of(countingRoot);
+        for (int depth = 0; depth < 5; depth++) {
+            chained = Iterators.flatMap(chained, Collections::singletonList);
+        }
+        assertEquals(Arrays.asList(1, 2, 3), drainToList(chained));
+        assertEquals(4, rootHasNextCalls.get());
+
+        final Iterator<Object> firstInner = Collections.singletonList(new Object()).iterator();
+        final ObjIterator<Object> fm = Iterators.flatMap(Arrays.asList(1, 2).iterator(), x -> {
+            if (x == 1) {
+                return () -> firstInner;
+            }
+            throw new IllegalStateException("mapper boom");
+        });
+        assertNotNull(fm.next());
+        assertThrows(IllegalStateException.class, fm::hasNext);
+        assertNoFieldRetains(fm, firstInner);
+
+        final Object[] firstArr = new Object[] { new Object() };
+        final ObjIterator<Object> fma = Iterators.flatmap(Arrays.asList(1, 2).iterator(), x -> {
+            if (x == 1) {
+                return firstArr;
+            }
+            throw new IllegalStateException("mapper boom");
+        });
+        assertNotNull(fma.next());
+        assertThrows(IllegalStateException.class, fma::hasNext);
+        assertNoFieldRetains(fma, firstArr);
+    }
+
+    @Test
+    public void testDropWhileAndSkipUntil_latchExhaustionWhenAllDropped() {
+        final AtomicInteger calls1 = new AtomicInteger();
+        final Iterator<Integer> d1 = Arrays.asList(1, 2, 3).iterator();
+        final ObjIterator<Integer> dw = Iterators.dropWhile(new Iterator<Integer>() {
+            @Override
+            public boolean hasNext() {
+                calls1.incrementAndGet();
+                return d1.hasNext();
+            }
+
+            @Override
+            public Integer next() {
+                return d1.next();
+            }
+        }, x -> true);
+
+        assertFalse(dw.hasNext());
+        assertEquals(4, calls1.get());
+        assertFalse(dw.hasNext());
+        assertThrows(NoSuchElementException.class, dw::next);
+        assertEquals(4, calls1.get());
+
+        final AtomicInteger calls2 = new AtomicInteger();
+        final Iterator<Integer> d2 = Arrays.asList(1, 2, 3).iterator();
+        final ObjIterator<Integer> su = Iterators.skipUntil(new Iterator<Integer>() {
+            @Override
+            public boolean hasNext() {
+                calls2.incrementAndGet();
+                return d2.hasNext();
+            }
+
+            @Override
+            public Integer next() {
+                return d2.next();
+            }
+        }, x -> false);
+
+        assertFalse(su.hasNext());
+        assertEquals(4, calls2.get());
+        assertFalse(su.hasNext());
+        assertThrows(NoSuchElementException.class, su::next);
+        assertEquals(4, calls2.get());
+    }
+
+    // A source that can produce elements again after reporting none: elements appended to 'elements' become visible.
+    private static Iterator<Integer> revivableIterator(final List<Integer> elements) {
+        return new Iterator<>() {
+            private int cursor = 0;
+
+            @Override
+            public boolean hasNext() {
+                return cursor < elements.size();
+            }
+
+            @Override
+            public Integer next() {
+                if (cursor >= elements.size()) {
+                    throw new NoSuchElementException();
+                }
+
+                return elements.get(cursor++);
+            }
+        };
+    }
+
+    @Test
+    public void testDropWhileAndSkipUntil_exhaustionLatchedAgainstRevivableSource() {
+        // all elements dropped, then the source revives
+        final List<Integer> src1 = new ArrayList<>(Arrays.asList(1, 2));
+        final AtomicInteger tested1 = new AtomicInteger();
+        final ObjIterator<Integer> dw1 = Iterators.dropWhile(revivableIterator(src1), x -> {
+            tested1.incrementAndGet();
+            return x < 10;
+        });
+        assertFalse(dw1.hasNext());
+        src1.add(20);
+        assertFalse(dw1.hasNext());
+        assertThrows(NoSuchElementException.class, dw1::next);
+        assertEquals(2, tested1.get());
+
+        // an element kept and drained, then the source revives
+        final List<Integer> src2 = new ArrayList<>(Arrays.asList(1, 20));
+        final ObjIterator<Integer> dw2 = Iterators.dropWhile(revivableIterator(src2), x -> x < 10);
+        assertEquals(Arrays.asList(20), drain(dw2));
+        src2.add(30);
+        assertFalse(dw2.hasNext());
+        assertThrows(NoSuchElementException.class, dw2::next);
+
+        final List<Integer> src3 = new ArrayList<>(Arrays.asList(1, 2));
+        final AtomicInteger tested3 = new AtomicInteger();
+        final ObjIterator<Integer> su3 = Iterators.skipUntil(revivableIterator(src3), x -> {
+            tested3.incrementAndGet();
+            return x >= 10;
+        });
+        assertFalse(su3.hasNext());
+        src3.add(20);
+        assertFalse(su3.hasNext());
+        assertThrows(NoSuchElementException.class, su3::next);
+        assertEquals(2, tested3.get());
+
+        final List<Integer> src4 = new ArrayList<>(Arrays.asList(1, 20));
+        final ObjIterator<Integer> su4 = Iterators.skipUntil(revivableIterator(src4), x -> x >= 10);
+        assertEquals(Arrays.asList(20), drain(su4));
+        src4.add(30);
+        assertFalse(su4.hasNext());
+        assertThrows(NoSuchElementException.class, su4::next);
+    }
+
+    @Test
+    public void testEqualsInOrderAndPaddedZip_singleHasNextPerStepAndNullFastPaths() {
+        final AtomicInteger eqCalls1 = new AtomicInteger();
+        final AtomicInteger eqCalls2 = new AtomicInteger();
+        final Iterator<Integer> base1 = Arrays.asList(1, 2).iterator();
+        final Iterator<Integer> base2 = Arrays.asList(1, 2).iterator();
+        final Iterator<Integer> c1 = new Iterator<>() {
+            @Override
+            public boolean hasNext() {
+                eqCalls1.incrementAndGet();
+                return base1.hasNext();
+            }
+
+            @Override
+            public Integer next() {
+                return base1.next();
+            }
+        };
+        final Iterator<Integer> c2 = new Iterator<>() {
+            @Override
+            public boolean hasNext() {
+                eqCalls2.incrementAndGet();
+                return base2.hasNext();
+            }
+
+            @Override
+            public Integer next() {
+                return base2.next();
+            }
+        };
+
+        assertTrue(Iterators.equalsInOrder(c1, c2));
+        assertEquals(3, eqCalls1.get());
+        assertEquals(3, eqCalls2.get());
+
+        assertSame(ObjIterator.empty(), Iterators.zip((Iterator<String>) null, Arrays.asList("b").iterator(), (a, b) -> a + b));
+        assertSame(ObjIterator.empty(), Iterators.zip(Arrays.asList("a").iterator(), (Iterator<String>) null, Arrays.asList("c").iterator(), (a, b, c) -> a));
+        assertSame(ObjIterator.empty(), Iterators.zip((Iterator<String>) null, (Iterator<String>) null, "A", "B", (a, b) -> a + b));
+        assertSame(ObjIterator.empty(),
+                Iterators.zip((Iterator<String>) null, (Iterator<String>) null, (Iterator<String>) null, "A", "B", "C", (a, b, c) -> a + b + c));
+
+        final AtomicInteger zCallsA = new AtomicInteger();
+        final Iterator<String> zBaseA = Arrays.asList("a", "b").iterator();
+        final Iterator<String> zIterA = new Iterator<>() {
+            @Override
+            public boolean hasNext() {
+                zCallsA.incrementAndGet();
+                return zBaseA.hasNext();
+            }
+
+            @Override
+            public String next() {
+                return zBaseA.next();
+            }
+        };
+        final ObjIterator<String> z2 = Iterators.zip(zIterA, Arrays.asList(1).iterator(), "X", 0, (s, n) -> s + n);
+        assertEquals("a1", z2.next());
+        assertEquals("b0", z2.next());
+        assertThrows(NoSuchElementException.class, z2::next);
+        assertEquals(3, zCallsA.get());
+    }
+
+    @Test
+    public void testRepeatElementsToSize_failedFirstNextDoesNotFabricateNulls() {
+        final AtomicBoolean failFirst = new AtomicBoolean(true);
+        final Collection<String> flaky = new java.util.AbstractCollection<>() {
+            @Override
+            public Iterator<String> iterator() {
+                return new Iterator<>() {
+                    private boolean done;
+
+                    @Override
+                    public boolean hasNext() {
+                        return !done;
+                    }
+
+                    @Override
+                    public String next() {
+                        if (failFirst.getAndSet(false)) {
+                            throw new IllegalStateException("transient");
+                        }
+                        if (done) {
+                            throw new NoSuchElementException();
+                        }
+                        done = true;
+                        return "ok";
+                    }
+                };
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+        };
+        final ObjIterator<String> iter = Iterators.repeatElementsToSize(flaky, 3);
+        assertThrows(IllegalStateException.class, iter::next);
+        assertEquals("ok", iter.next());
+        assertEquals("ok", iter.next());
+        assertEquals("ok", iter.next());
+        assertFalse(iter.hasNext());
+    }
+
+    @Test
+    public void testZip_latchesExhaustionAndProbesOncePerStepAcrossAllOverloads() {
+        // 1. Non-padded 2-way zip
+        final List<Integer> srcA1 = new ArrayList<>(Arrays.asList(1, 2));
+        final List<Integer> srcB1 = new ArrayList<>(Arrays.asList(10));
+        final AtomicInteger callsA1 = new AtomicInteger();
+        final AtomicInteger callsB1 = new AtomicInteger();
+        final Iterator<Integer> iterA1 = revivableIterator(srcA1);
+        final Iterator<Integer> iterB1 = revivableIterator(srcB1);
+        final ObjIterator<Integer> z1 = Iterators.zip(new Iterator<Integer>() {
+            @Override
+            public boolean hasNext() {
+                callsA1.incrementAndGet();
+                return iterA1.hasNext();
+            }
+
+            @Override
+            public Integer next() {
+                return iterA1.next();
+            }
+        }, new Iterator<Integer>() {
+            @Override
+            public boolean hasNext() {
+                callsB1.incrementAndGet();
+                return iterB1.hasNext();
+            }
+
+            @Override
+            public Integer next() {
+                return iterB1.next();
+            }
+        }, Integer::sum);
+
+        assertEquals(Arrays.asList(11), drain(z1));
+        assertEquals(2, callsA1.get());
+        assertEquals(2, callsB1.get());
+        srcB1.add(20);
+        assertFalse(z1.hasNext());
+        assertThrows(NoSuchElementException.class, z1::next);
+        assertEquals(2, callsA1.get());
+        assertEquals(2, callsB1.get());
+
+        // 2. Non-padded 3-way zip
+        final List<String> srcC2 = new ArrayList<>(Arrays.asList("x"));
+        final AtomicInteger callsA2 = new AtomicInteger();
+        final Iterator<Integer> baseA2 = Arrays.asList(1, 2).iterator();
+        final Iterator<String> iterC2 = revivableIterator(Arrays.asList(0)).hasNext() ? new Iterator<String>() {
+            private int idx;
+
+            @Override
+            public boolean hasNext() {
+                return idx < srcC2.size();
+            }
+
+            @Override
+            public String next() {
+                return srcC2.get(idx++);
+            }
+        } : Collections.emptyIterator();
+        final ObjIterator<String> z2 = Iterators.zip(new Iterator<Integer>() {
+            @Override
+            public boolean hasNext() {
+                callsA2.incrementAndGet();
+                return baseA2.hasNext();
+            }
+
+            @Override
+            public Integer next() {
+                return baseA2.next();
+            }
+        }, Arrays.asList(10, 20).iterator(), iterC2, (a, b, c) -> a + ":" + b + ":" + c);
+
+        assertEquals(Arrays.asList("1:10:x"), drain(z2));
+        assertEquals(2, callsA2.get());
+        srcC2.add("y");
+        assertFalse(z2.hasNext());
+        assertEquals(2, callsA2.get());
+
+        // 3. Padded 2-way zip: shorter iterator is latched once padded
+        final List<Integer> srcA3 = new ArrayList<>(Arrays.asList(1));
+        final AtomicInteger callsA3 = new AtomicInteger();
+        final Iterator<Integer> revA3 = revivableIterator(srcA3);
+        final ObjIterator<String> z3 = Iterators.zip(new Iterator<Integer>() {
+            @Override
+            public boolean hasNext() {
+                callsA3.incrementAndGet();
+                return revA3.hasNext();
+            }
+
+            @Override
+            public Integer next() {
+                return revA3.next();
+            }
+        }, Arrays.asList(10, 20, 30).iterator(), -1, -1, (a, b) -> a + ":" + b);
+
+        assertTrue(z3.hasNext());
+        assertEquals("1:10", z3.next());
+        assertTrue(z3.hasNext());
+        assertEquals("-1:20", z3.next());
+        srcA3.add(2);
+        assertTrue(z3.hasNext());
+        assertEquals("-1:30", z3.next());
+        assertFalse(z3.hasNext());
+        assertEquals(2, callsA3.get());
+
+        // 4. Padded 3-way zip: shorter iterators are latched once padded
+        final List<Integer> srcA4 = new ArrayList<>(Arrays.asList(1));
+        final List<Integer> srcC4 = new ArrayList<>();
+        final Iterator<Integer> revA4 = revivableIterator(srcA4);
+        final Iterator<Integer> revC4 = revivableIterator(srcC4);
+        final ObjIterator<String> z4 = Iterators.zip(revA4, Arrays.asList(10, 20, 30).iterator(), revC4, -1, -1, -9, (a, b, c) -> a + ":" + b + ":" + c);
+
+        assertTrue(z4.hasNext());
+        assertEquals("1:10:-9", z4.next());
+        srcC4.add(99);
+        assertTrue(z4.hasNext());
+        assertEquals("-1:20:-9", z4.next());
+        srcA4.add(2);
+        assertTrue(z4.hasNext());
+        assertEquals("-1:30:-9", z4.next());
+        assertFalse(z4.hasNext());
+    }
+
+    @Test
+    public void testCycleEmptyFirstRoundStopsWithoutAdvancingRemainingRounds() {
+        final java.util.concurrent.atomic.AtomicInteger iterCalls = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.AbstractCollection<String> shrankBeforeFirstIter = new java.util.AbstractCollection<>() {
+            @Override
+            public boolean isEmpty() {
+                return false;
+            }
+
+            @Override
+            public int size() {
+                return iterCalls.get() == 0 ? 1 : 0;
+            }
+
+            @Override
+            public java.util.Iterator<String> iterator() {
+                iterCalls.incrementAndGet();
+                return java.util.Collections.emptyIterator();
+            }
+        };
+
+        final ObjIterator<String> cyc = Iterators.cycle(shrankBeforeFirstIter, 3);
+        assertFalse(cyc.hasNext());
+        assertEquals(1, iterCalls.get());
+        assertFalse(cyc.hasNext());
+        assertEquals(1, iterCalls.get());
+    }
 }

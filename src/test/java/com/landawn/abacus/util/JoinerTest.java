@@ -2,6 +2,7 @@ package com.landawn.abacus.util;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
@@ -15,6 +16,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Queue;
 import java.util.concurrent.CyclicBarrier;
@@ -628,5 +630,329 @@ public class JoinerTest extends JoinerTestSupport {
         assertEquals("[]", Joiner.with(", ", "[", "]").appendAll(FloatList.of(1f, 2f), 1, 1).toString());
         assertEquals("[]", Joiner.with(", ", "[", "]").appendAll(DoubleList.of(1d, 2d), 1, 1).toString());
         assertEquals("[b]", Joiner.with(", ", "[", "]").appendAll(Arrays.asList("a", "b"), 1, 2).toString());
+    }
+
+    @Test
+    public void testAppendToStringBuilderFastPathAllStates() throws Exception {
+        final Field bufferField = Joiner.class.getDeclaredField("buffer");
+        bufferField.setAccessible(true);
+        final Field reuseField = Joiner.class.getDeclaredField("reuseBuffer");
+        reuseField.setAccessible(true);
+
+        final Joiner plain = Joiner.with(", ", "[", "]").append("a").append("b");
+        final StringBuilder sb1 = new StringBuilder("prefix:");
+        assertSame(sb1, plain.appendTo(sb1));
+        assertEquals("prefix:[a, b]", sb1.toString());
+        plain.append("c");
+        final StringBuilder sb2 = new StringBuilder();
+        plain.appendTo(sb2);
+        assertEquals("[a, b, c]", sb2.toString());
+
+        final Joiner reused = Joiner.with(", ", "[", "]").reuseBuffer().append("x").append("y");
+        final StringBuilder sbReused = new StringBuilder("out=");
+        reused.appendTo(sbReused);
+        assertEquals("out=[x, y]", sbReused.toString());
+        assertNull(bufferField.get(reused));
+        assertFalse((Boolean) reuseField.get(reused));
+
+        final StringBuilder sbAfterRecycle = new StringBuilder();
+        reused.appendTo(sbAfterRecycle);
+        assertEquals("[x, y]", sbAfterRecycle.toString());
+        assertEquals("[x, y, z]", reused.append("z").toString());
+
+        final Joiner closedReused = Joiner.with("-", "<", ">").reuseBuffer().append(1).append(2);
+        closedReused.close();
+        final StringBuilder sbClosed = new StringBuilder();
+        closedReused.appendTo(sbClosed);
+        assertEquals("<1-2>", sbClosed.toString());
+
+        final StringBuilder sbEmpty = new StringBuilder("init");
+        Joiner.with(", ", "{", "}").appendTo(sbEmpty);
+        assertEquals("init{}", sbEmpty.toString());
+    }
+
+    @Test
+    public void testAppendCharSequenceSubRangeFastPath() {
+        assertEquals("a,ell,b", Joiner.with(",").append("a").append("hello", 1, 4).append("b").toString());
+        assertEquals("a,ell,b", Joiner.with(",").append("a").append(new StringBuilder("hello"), 1, 4).append("b").toString());
+        assertEquals("a,ell,b", Joiner.with(",").trimBeforeAppend().append("a").append("  ell  ", 1, 6).append("b").toString());
+        assertEquals("a,ell,b", Joiner.with(",").stripBeforeAppend().append("a").append(new StringBuilder("\u2003ell\u2003"), 0, 5).append("b").toString());
+
+        final CharSequence custom = new CharSequence() {
+            private final String s = "012345";
+
+            @Override
+            public int length() {
+                return s.length();
+            }
+
+            @Override
+            public char charAt(final int index) {
+                return s.charAt(index);
+            }
+
+            @Override
+            public CharSequence subSequence(final int start, final int end) {
+                return s.subSequence(start, end);
+            }
+
+            @Override
+            public String toString() {
+                return s;
+            }
+        };
+        assertEquals("123", Joiner.with(",").append(custom, 1, 4).toString());
+    }
+
+    @Test
+    public void testAppendAllRandomAccessListAndCharRange() {
+        final List<String> arrayList = new ArrayList<>(Arrays.asList("a", null, "b", "c", null));
+        assertEquals("a,b", Joiner.with(",").skipNulls().appendAll(arrayList, 0, 3).toString());
+        assertEquals("null,b,c", Joiner.with(",").appendAll(arrayList, 1, 4).toString());
+        assertEquals("a,b,c", Joiner.with(",").skipNulls().appendAll((Iterable<String>) arrayList).toString());
+        assertEquals("a,N/A,b,c,N/A", Joiner.with(",").useForNull("N/A").appendAll((Iterable<String>) arrayList).toString());
+        assertEquals("b,c", Joiner.with(",").appendAll((Iterable<String>) arrayList, s -> s != null && !"a".equals(s)).toString());
+
+        final List<String> linkedList = new LinkedList<>(Arrays.asList("p", null, "q", "r"));
+        assertEquals("p,q", Joiner.with(",").skipNulls().appendAll(linkedList, 0, 3).toString());
+        assertEquals("p,q,r", Joiner.with(",").skipNulls().appendAll((Iterable<String>) linkedList).toString());
+
+        assertEquals("bcd", Joiner.with("").appendAll(new char[] { 'a', 'b', 'c', 'd', 'e' }, 1, 4).toString());
+        assertEquals("b-c-d", Joiner.with("-").appendAll(new char[] { 'a', 'b', 'c', 'd', 'e' }, 1, 4).toString());
+    }
+
+    @Test
+    public void testRepeatDirectAppendAndOverflowGuard() {
+        assertEquals("head, ha, ha, ha", Joiner.with(", ").append("head").repeat("ha", 3).toString());
+        assertEquals("haha", Joiner.with("").repeat("ha", 2).toString());
+        assertEquals("[]", Joiner.with("", "[", "]").setEmptyValue("EMPTY").repeat("", 1000).toString());
+        assertEquals(",,", Joiner.with(",").repeat("", 3).toString());
+        assertEquals("7|7", Joiner.with("|").repeat((Object) 7, 2).toString());
+
+        final Joiner joiner = Joiner.with(", ").append("ok");
+        assertThrows(OutOfMemoryError.class, () -> joiner.repeat("abcd", Integer.MAX_VALUE));
+        assertEquals("ok", joiner.toString());
+    }
+
+    @Test
+    public void testRecycleBufferClearsStateOnClose() throws Exception {
+        final Field bufferField = Joiner.class.getDeclaredField("buffer");
+        bufferField.setAccessible(true);
+        final Field reuseField = Joiner.class.getDeclaredField("reuseBuffer");
+        reuseField.setAccessible(true);
+
+        final Joiner joiner = Joiner.with(",").reuseBuffer().append("a").append("b");
+        joiner.close();
+        assertNull(bufferField.get(joiner));
+        assertFalse((Boolean) reuseField.get(joiner));
+        assertEquals("a,b", joiner.toString());
+    }
+
+    @Test
+    public void testAppendAllIterable_DoesNotCallSizeOnNonRandomAccessCollection() {
+        final List<String> backing = Arrays.asList("a", null, "b", "c");
+        final java.util.Collection<String> sizeForbidden = new java.util.AbstractCollection<>() {
+            @Override
+            public java.util.Iterator<String> iterator() {
+                return backing.iterator();
+            }
+
+            @Override
+            public int size() {
+                throw new AssertionError("appendAll(Iterable) must not call size() on non-RandomAccess collections");
+            }
+        };
+
+        assertEquals("a,b,c", Joiner.with(",").skipNulls().appendAll((Iterable<String>) sizeForbidden).toString());
+        assertEquals("a,N/A,b,c", Joiner.with(",").useForNull("N/A").appendAll((Iterable<String>) sizeForbidden).toString());
+
+        final java.util.concurrent.ConcurrentLinkedQueue<String> queue = new java.util.concurrent.ConcurrentLinkedQueue<>(Arrays.asList("x", "y", "z"));
+        assertEquals("x|y|z", Joiner.with("|").appendAll((Iterable<String>) queue).toString());
+
+        // A plain ArrayList is read by index (InternalUtil.isIndexReadable), not through its fail-fast iterator. Without
+        // a subclass that is observable in one way only: an element whose toString() structurally modifies the list
+        // makes an iterator throw ConcurrentModificationException on its next step, while the index loop finishes
+        // against the size it read once.
+        final List<Object> plainArrayList = new ArrayList<>();
+        plainArrayList.add("1");
+        plainArrayList.add(new Object() {
+            @Override
+            public String toString() {
+                plainArrayList.add("late");
+                return "x";
+            }
+        });
+        plainArrayList.add(null);
+        plainArrayList.add("2");
+        assertEquals("1,x,2", Joiner.with(",").skipNulls().appendAll((Iterable<Object>) plainArrayList).toString());
+        assertEquals(5, plainArrayList.size());
+
+        // An ArrayList subclass is not on the allow-list (it may override iterator()): its iterator is honoured.
+        final List<String> customIteration = new ArrayList<>(Arrays.asList("1", null, "2")) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public java.util.Iterator<String> iterator() {
+                return Arrays.asList("2", null, "1").iterator();
+            }
+        };
+        assertEquals("2,1", Joiner.with(",").skipNulls().appendAll((Iterable<String>) customIteration).toString());
+        assertEquals("2,1", Joiner.with(",").appendAll((Iterable<String>) customIteration, e -> e != null).toString());
+        // The ranged overload positions a list iterator (listIterator(fromIndex)) and never used iterator() for a List.
+        assertEquals("1,2", Joiner.with(",").skipNulls().appendAll(customIteration, 0, 3).toString());
+        assertEquals("", Joiner.with(",").appendAll((Iterable<String>) new ArrayList<String>()).toString());
+        assertEquals("", Joiner.with(",").appendAll((Iterable<?>) null).toString());
+    }
+
+    @Test
+    public void testRepeatOverflowGuard_AccountsForExistingBufferPrefixAndSnapshot() {
+        final Joiner withPrefix = Joiner.with("", "1234567890", "").setEmptyValue("EMPTY");
+        assertThrows(OutOfMemoryError.class, () -> withPrefix.repeat("a", Integer.MAX_VALUE - 8));
+        assertEquals("EMPTY", withPrefix.toString());
+
+        final Joiner withExisting = Joiner.with(",").append("hello");
+        // addedLen = 1 * 1_073_741_820 + 1 * 1_073_741_819 == Integer.MAX_VALUE - 8,
+        // while baseLen = "hello".length() + ",".length() = 6 pushes requiredLen past the limit.
+        assertThrows(OutOfMemoryError.class, () -> withExisting.repeat("a", 1_073_741_820));
+        assertEquals("hello", withExisting.toString());
+
+        final Joiner reused = Joiner.with(",").reuseBuffer().append("hello");
+        assertEquals("hello", reused.toString());
+        assertThrows(OutOfMemoryError.class, () -> reused.repeat("a", 1_073_741_820));
+        assertEquals("hello", reused.toString());
+
+        final Joiner closingJoiner = Joiner.with(",");
+        final Object closingObj = new Object() {
+            @Override
+            public String toString() {
+                closingJoiner.close();
+                return "abcd";
+            }
+        };
+        assertThrows(IllegalStateException.class, () -> closingJoiner.repeat(closingObj, Integer.MAX_VALUE));
+    }
+
+    @Test
+    public void testAppendAll_copyOnWriteArrayListShrunkDuringJoinUsesSnapshot() {
+        // An element whose toString() removes the last element of the CopyOnWriteArrayList being joined.
+        final java.util.concurrent.CopyOnWriteArrayList<Object> list = new java.util.concurrent.CopyOnWriteArrayList<>();
+        final Object shrinking = new Object() {
+            @Override
+            public String toString() {
+                if (list.size() == 3) {
+                    list.remove(2);
+                }
+
+                return "a";
+            }
+        };
+
+        list.addAll(Arrays.asList(shrinking, "b", "c"));
+        assertEquals("a,b,c", Joiner.with(",").appendAll(list).toString());
+
+        list.clear();
+        list.addAll(Arrays.asList(shrinking, "b", "c"));
+        assertEquals("a,b,c", Joiner.with(",").appendAll((Iterable<?>) list, e -> true).toString());
+
+        list.clear();
+        list.addAll(Arrays.asList(shrinking, "b", "c"));
+        assertEquals("a,b,c", Joiner.with(",").appendAll(list, 0, 3).toString());
+
+        // An ArrayList (not a snapshot) keeps the index fast path.
+        assertEquals("b,c", Joiner.with(",").appendAll(new ArrayList<>(Arrays.asList("a", "b", "c")), 1, 3).toString());
+    }
+
+    @Test
+    public void testAppendAll_wrappedCopyOnWriteArrayListShrunkDuringJoinUsesSnapshot() {
+        // Collections.unmodifiableList/synchronizedList of a CopyOnWriteArrayList are RandomAccess but are not a
+        // CopyOnWriteArrayList themselves; they must still be iterated (one snapshot), not read by index.
+        final java.util.concurrent.CopyOnWriteArrayList<Object> cow = new java.util.concurrent.CopyOnWriteArrayList<>();
+        final Object shrinking = new Object() {
+            @Override
+            public String toString() {
+                if (cow.size() == 3) {
+                    cow.remove(2);
+                }
+
+                return "a";
+            }
+        };
+
+        final List<java.util.function.UnaryOperator<List<Object>>> wrappers = List.of(Collections::unmodifiableList, Collections::synchronizedList);
+
+        for (final java.util.function.UnaryOperator<List<Object>> wrapper : wrappers) {
+            cow.clear();
+            cow.addAll(Arrays.asList(shrinking, "b", "c"));
+            assertEquals("a,b,c", Joiner.with(",").appendAll(wrapper.apply(cow)).toString());
+
+            cow.clear();
+            cow.addAll(Arrays.asList(shrinking, "b", "c"));
+            assertEquals("a,b,c", Joiner.with(",").appendAll((Iterable<?>) wrapper.apply(cow)).toString());
+
+            cow.clear();
+            cow.addAll(Arrays.asList(shrinking, "b", "c"));
+            assertEquals("a,b,c", Joiner.with(",").appendAll((Iterable<?>) wrapper.apply(cow), e -> true).toString());
+
+            cow.clear();
+            cow.addAll(Arrays.asList(shrinking, "b", "c"));
+            assertEquals("a,b,c", Joiner.with(",").appendAll(wrapper.apply(cow), 0, 3).toString());
+        }
+
+        // Any other RandomAccess list is iterated: a Vector (whose iterator does not call get()) is never read by index.
+        final List<String> iterateOnly = new java.util.Vector<>(Arrays.asList("a", "b", "c")) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public String get(final int index) {
+                throw new AssertionError("read by index");
+            }
+        };
+
+        assertEquals("a,b,c", Joiner.with(",").appendAll(iterateOnly).toString());
+        assertEquals("a,b,c", Joiner.with(",").appendAll((Iterable<?>) iterateOnly).toString());
+        assertEquals("a,c", Joiner.with(",").appendAll((Iterable<String>) iterateOnly, e -> !"b".equals(e)).toString());
+        assertEquals("b,c", Joiner.with(",").appendAll(iterateOnly, 1, 3).toString());
+
+        // The allowed classes give the same results through the index path.
+        assertEquals("b,c", Joiner.with(",").appendAll(Arrays.asList("a", "b", "c"), 1, 3).toString());
+        assertEquals("b,c", Joiner.with(",").appendAll(List.of("a", "b", "c"), 1, 3).toString());
+        assertEquals("a", Joiner.with(",").appendAll((Iterable<?>) List.of("a")).toString());
+        assertEquals("a,b", Joiner.with(",").appendAll((Iterable<String>) List.of("a", "b"), e -> true).toString());
+    }
+
+    public static class SensitiveUserBean {
+        private String userId = "u1";
+        private String firstName = "Alice";
+        private String password = "secret";
+
+        public String getUserId() {
+            return userId;
+        }
+
+        public void setUserId(final String userId) {
+            this.userId = userId;
+        }
+
+        public String getFirstName() {
+            return firstName;
+        }
+
+        public void setFirstName(final String firstName) {
+            this.firstName = firstName;
+        }
+
+        public String getPassword() {
+            return password;
+        }
+
+        public void setPassword(final String password) {
+            this.password = password;
+        }
+    }
+
+    @Test
+    public void testAppendBeanIgnoredPropNamesResolvesCaseInsensitiveAndSnakeCaseNames() {
+        final SensitiveUserBean user = new SensitiveUserBean();
+        assertEquals("userId=u1", Joiner.with(", ").appendBean(user, true, java.util.Set.of("PASSWORD", "first_name")).toString());
     }
 }

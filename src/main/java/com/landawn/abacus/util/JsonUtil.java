@@ -22,6 +22,7 @@ import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -39,9 +40,9 @@ import com.landawn.abacus.type.Type;
  * <p>Supports conversion of {@link Map} and JavaBean objects to {@link JSONObject}, and of
  * arrays (both primitive and object) and {@link Collection} instances to
  * {@link JSONArray}. The corresponding {@code unwrap} methods reconstruct Java objects from
- * {@link JSONObject} and {@link JSONArray} inputs.
+ * {@link JSONObject} and {@link JSONArray} inputs.</p>
  *
- * <p><b>Supported Java-to-JSON type mappings:</b>
+ * <p><b>Supported Java-to-JSON type mappings:</b></p>
  * <ul>
  *   <li>{@code Map<String, ?>} &rarr; {@link JSONObject} (via {@link #wrap(Map)})</li>
  *   <li>JavaBean / {@link Map} &rarr; {@link JSONObject} (via {@link #wrap(Object)})</li>
@@ -51,24 +52,24 @@ import com.landawn.abacus.type.Type;
  * </ul>
  *
  * <p><b>Thread safety:</b> All methods are static with no shared mutable state; this class is
- * safe for concurrent use.
+ * safe for concurrent use.</p>
  *
  * <p><b>Exception handling:</b> Methods throw {@link JSONException} when org.json encounters an
- * error, and {@link IllegalArgumentException} when an unsupported target type is requested.
+ * error, and {@link IllegalArgumentException} when an unsupported target type is requested.</p>
  *
  * <p><b>{@code null} inputs are not treated uniformly across the {@code wrap} overloads.</b>
  * {@link #wrap(Map)}, {@link #wrap(Object)} and {@link #wrap(Collection)} accept {@code null} and produce an
  * empty {@link JSONObject} / {@link JSONArray}. The nine array overloads ({@code boolean[]} through
  * {@code double[]}, plus {@link #wrap(Object[])}) reject {@code null} with an {@link IllegalArgumentException}.
  * The {@code unwrap} and {@code toList} methods reject a {@code null} source or target type with an
- * {@link IllegalArgumentException}.
+ * {@link IllegalArgumentException}.</p>
  *
  * <p><b>Key order is undefined.</b> {@link JSONObject} stores its entries in a {@link java.util.HashMap}, so it
  * has no insertion or sorted order to preserve, and the {@code Map} returned by {@link #unwrap(JSONObject)} is
  * likewise unordered. Request an ordered map explicitly - for example
  * {@code unwrap(jsonObject, LinkedHashMap.class)} or {@code unwrap(jsonObject, TreeMap.class)} - if you need a
  * deterministic iteration order; note that {@link java.util.LinkedHashMap} only freezes whatever order the
- * source {@code JSONObject} happened to have.
+ * source {@code JSONObject} happened to have.</p>
  *
  * <p><b>Nested JSON-to-Java conversion:</b> Explicit map, collection and array targets are reconstructed
  * recursively, including ordinary Java containers stored inside JSON nodes. Declared nested element
@@ -79,7 +80,7 @@ import com.landawn.abacus.type.Type;
  * Opaque Object leaves may contain cycles.</p>
  *
  * <p><b>Circular references during Java-to-JSON wrapping:</b> Cyclic object graphs are unsupported, and how the failure surfaces depends
- * on where the cycle is:
+ * on where the cycle is:</p>
  * <ul>
  *   <li>A bean that reaches itself through bean properties only (directly or mutually) is <i>detected</i>:
  *       {@link #wrap(Object)} throws {@link IllegalArgumentException} with the message
@@ -91,9 +92,9 @@ import com.landawn.abacus.type.Type;
  *       detected and overflows the stack with a {@link StackOverflowError}. That is an {@link Error}, not an
  *       exception: a {@code catch (Exception)} around the call will not stop it.</li>
  * </ul>
- * Callers must ensure the object graph is acyclic rather than relying on any of these.
+ * <p>Callers must ensure the object graph is acyclic rather than relying on any of these.</p>
  *
- * <p><b>Usage examples:</b>
+ * <p><b>Usage examples:</b></p>
  * <pre>{@code
  * // Map to JSONObject and back
  * Map<String, Object> userMap = new HashMap<>();
@@ -120,6 +121,9 @@ import com.landawn.abacus.type.Type;
  */
 public final class JsonUtil {
 
+    private static final Type<Map<String, Object>> strObjMapType = Type.of("Map<String, Object>");
+    private static final Type<List<Object>> objListType = Type.of("List<Object>");
+
     /**
      * Private constructor to prevent instantiation of this utility class.
      */
@@ -132,9 +136,9 @@ public final class JsonUtil {
      *
      * <p>Creates a new {@link JSONObject} from the provided map. Values may be any type
      * accepted by the {@link JSONObject} constructor, including primitives, {@link String},
-     * {@link Collection}, other {@link Map}, {@link JSONObject}, and {@link JSONArray} instances.
+     * {@link Collection}, other {@link Map}, {@link JSONObject}, and {@link JSONArray} instances.</p>
      *
-     * <p><b>Usage example:</b>
+     * <p><b>Usage example:</b></p>
      * <pre>{@code
      * Map<String, Object> map = new HashMap<>();
      * map.put("name", "Alice");
@@ -144,8 +148,8 @@ public final class JsonUtil {
      * // Result: {"name":"Alice","score":95.5,"active":true}
      * }</pre>
      *
-     * Java {@code null} values are omitted by the org.json constructor. A {@code null} map is
-     * treated as an empty map.
+     * <p>Java {@code null} values are omitted by the org.json constructor. A {@code null} map is
+     * treated as an empty map.</p>
      *
      * @param map the map to convert; may be {@code null}; keys must be non-null {@link String}s
      * @return a new {@link JSONObject} containing the non-null-valued entries from the input map
@@ -165,9 +169,9 @@ public final class JsonUtil {
      * resolves properties declared as nested bean types. Collections, arrays, maps, and other
      * values are then wrapped by the {@link JSONObject} constructor. The second argument
      * ({@code ignoreNullProperty == true}) means properties whose value is {@code null}
-     * are omitted from the resulting {@link JSONObject}.
+     * are omitted from the resulting {@link JSONObject}.</p>
      *
-     * <p><b>Usage example:</b>
+     * <p><b>Usage example:</b></p>
      * <pre>{@code
      * Person person = new Person("John", 30, new Address("123 Main St"));
      * JSONObject json = JsonUtil.wrap(person);
@@ -183,12 +187,12 @@ public final class JsonUtil {
      * {@link IllegalArgumentException}. This is easy to hit by accident: a variable whose <i>static</i> type is
      * {@link Object} binds to this overload even when it holds a {@link Collection} or an array, so
      * {@link #wrap(Collection)} / {@link #wrap(Object[])} are not selected. Cast to the intended parameter type
-     * when the static type is {@link Object}.
+     * when the static type is {@link Object}.</p>
      *
      * @param bean the object to convert; may be {@code null}, a {@link Map}, or any JavaBean with accessible properties
      * @return a new {@link JSONObject} representing the input object; an empty {@link JSONObject} if {@code bean} is {@code null}
      * @throws IllegalArgumentException if {@code bean} is neither {@code null}, a {@link Map}, nor a type with
-     *         accessible bean properties
+     *         accessible bean properties, or if a bean contains a cyclic reference
      * @throws NullPointerException if the input is a map containing a null key
      * @throws JSONException if any property value cannot be converted to a valid JSON type - in particular a
      *         {@code NaN} or infinite {@link Double}/{@link Float} property, which the JSON specification does
@@ -203,9 +207,9 @@ public final class JsonUtil {
     /**
      * Converts a {@code boolean} array into a {@link JSONArray}.
      *
-     * <p>Each element is appended to the array in iteration order.
+     * <p>Each element is appended to the array in iteration order.</p>
      *
-     * <p><b>Usage example:</b>
+     * <p><b>Usage example:</b></p>
      * <pre>{@code
      * boolean[] flags = {true, false, true, true, false};
      * JSONArray json = JsonUtil.wrap(flags);
@@ -236,9 +240,9 @@ public final class JsonUtil {
      *
      * <p>Each {@code char} element is boxed to a {@link Character} and stored in the
      * {@link JSONArray}. JSON has no native character type; when the array is serialized,
-     * each character is rendered as a single-character JSON string (e.g., {@code ["H","e","l","l","o"]}).
+     * each character is rendered as a single-character JSON string (e.g., {@code ["H","e","l","l","o"]}).</p>
      *
-     * <p><b>Usage example:</b>
+     * <p><b>Usage example:</b></p>
      * <pre>{@code
      * char[] chars = {'H', 'e', 'l', 'l', 'o'};
      * JSONArray json = JsonUtil.wrap(chars);
@@ -266,9 +270,9 @@ public final class JsonUtil {
     /**
      * Converts a {@code byte} array into a {@link JSONArray}.
      *
-     * <p>Each byte value is stored as a JSON number.
+     * <p>Each byte value is stored as a JSON number.</p>
      *
-     * <p><b>Usage example:</b>
+     * <p><b>Usage example:</b></p>
      * <pre>{@code
      * byte[] bytes = {10, 20, 30, 40, 50};
      * JSONArray json = JsonUtil.wrap(bytes);
@@ -296,9 +300,9 @@ public final class JsonUtil {
     /**
      * Converts a {@code short} array into a {@link JSONArray}.
      *
-     * <p>Each short value is stored as a JSON number.
+     * <p>Each short value is stored as a JSON number.</p>
      *
-     * <p><b>Usage example:</b>
+     * <p><b>Usage example:</b></p>
      * <pre>{@code
      * short[] shorts = {100, 200, 300, 400, 500};
      * JSONArray json = JsonUtil.wrap(shorts);
@@ -326,9 +330,9 @@ public final class JsonUtil {
     /**
      * Converts an {@code int} array into a {@link JSONArray}.
      *
-     * <p>Each integer value is stored as a JSON number.
+     * <p>Each integer value is stored as a JSON number.</p>
      *
-     * <p><b>Usage example:</b>
+     * <p><b>Usage example:</b></p>
      * <pre>{@code
      * int[] numbers = {1, 2, 3, 4, 5};
      * JSONArray json = JsonUtil.wrap(numbers);
@@ -357,9 +361,9 @@ public final class JsonUtil {
      *
      * <p>Each long value is stored as a JSON number. Note that JSON consumers implemented in
      * JavaScript may lose precision for values outside the safe integer range
-     * ({@code -(2^53 - 1)} to {@code 2^53 - 1}).
+     * ({@code -(2^53 - 1)} to {@code 2^53 - 1}).</p>
      *
-     * <p><b>Usage example:</b>
+     * <p><b>Usage example:</b></p>
      * <pre>{@code
      * long[] timestamps = {1609459200000L, 1609545600000L, 1609632000000L};
      * JSONArray json = JsonUtil.wrap(timestamps);
@@ -388,9 +392,9 @@ public final class JsonUtil {
      *
      * <p>Each float value is stored as a JSON number. The standard JSON specification does not
      * support {@code NaN} or {@code Infinity}; org.json throws a
-     * {@link JSONException} for such values.
+     * {@link JSONException} for such values.</p>
      *
-     * <p><b>Usage example:</b>
+     * <p><b>Usage example:</b></p>
      * <pre>{@code
      * float[] measurements = {98.6f, 99.1f, 97.8f, 98.2f};
      * JSONArray json = JsonUtil.wrap(measurements);
@@ -420,9 +424,9 @@ public final class JsonUtil {
      *
      * <p>Each double value is stored as a JSON number. The standard JSON specification does not
      * support {@code NaN} or {@code Infinity}; org.json throws a
-     * {@link JSONException} for such values.
+     * {@link JSONException} for such values.</p>
      *
-     * <p><b>Usage example:</b>
+     * <p><b>Usage example:</b></p>
      * <pre>{@code
      * double[] prices = {19.99, 29.99, 39.99, 49.99};
      * JSONArray json = JsonUtil.wrap(prices);
@@ -450,7 +454,7 @@ public final class JsonUtil {
     /**
      * Converts an {@link Object} array into a {@link JSONArray}.
      *
-     * <p>Each element is wrapped by the org.json library according to its type:
+     * <p>Each element is wrapped by the org.json library according to its type:</p>
      * <ul>
      *   <li>Numbers, booleans, strings: stored directly as JSON primitives</li>
      *   <li>{@code null}: stored as {@link JSONObject#NULL}</li>
@@ -458,7 +462,7 @@ public final class JsonUtil {
      *   <li>{@link Collection} and array instances: converted to {@link JSONArray}</li>
      * </ul>
      *
-     * <p><b>Usage example:</b>
+     * <p><b>Usage example:</b></p>
      * <pre>{@code
      * Object[] mixed = {"text", 123, true, null,
      *     new HashMap<String, Object>() {{ put("key", "value"); }},
@@ -486,16 +490,16 @@ public final class JsonUtil {
      * <p>Accepts any {@link Collection} implementation ({@link java.util.List},
      * {@link java.util.Set}, {@link java.util.Queue}, etc.). Elements are stored in
      * iteration order. Each element is wrapped by the org.json library the same way as in
-     * {@link #wrap(Object[])}.
+     * {@link #wrap(Object[])}.</p>
      *
-     * <p><b>Usage example:</b>
+     * <p><b>Usage example:</b></p>
      * <pre>{@code
      * List<String> names = Arrays.asList("Alice", "Bob", "Charlie");
      * JSONArray json = JsonUtil.wrap(names);
      * // Result: ["Alice","Bob","Charlie"]
      * }</pre>
      *
-     * A {@code null} collection is treated as empty.
+     * <p>A {@code null} collection is treated as empty.</p>
      *
      * @param collection the collection to convert; may be {@code null}
      * @return a new {@link JSONArray} containing all elements from the collection in iteration order
@@ -511,7 +515,7 @@ public final class JsonUtil {
      * <p>Convenience overload equivalent to {@link #unwrap(JSONObject, Class) unwrap(jsonObject, Map.class)}.
      * Values in the returned map are converted to the most appropriate Java types
      * (e.g., JSON booleans to {@link Boolean}, nested JSON objects to {@code Map<String, Object>},
-     * nested JSON arrays to {@code List<Object>}).
+     * nested JSON arrays to {@code List<Object>}).</p>
      *
      * <p><b>Numbers.</b> A <i>parsed</i> number literal becomes {@link Integer} or {@link Long} when it is an
      * integer that fits, {@link java.math.BigInteger} when it does not, and {@link java.math.BigDecimal} - not
@@ -525,9 +529,9 @@ public final class JsonUtil {
      * specific box type, use {@link #unwrap(JSONObject, Type)} with a parameterised map type (for example
      * {@code Type.of("Map<String, Double>")}), or {@link #unwrap(JSONObject, Class)} with a bean class whose
      * property has that type; {@code unwrap(jsonObject, Map.class)} leaves the box types as they are, because the
-     * value type of a raw {@code Map} is {@code Object}.
+     * value type of a raw {@code Map} is {@code Object}.</p>
      *
-     * <p><b>Usage example:</b>
+     * <p><b>Usage example:</b></p>
      * <pre>{@code
      * JSONObject json = new JSONObject("{\"name\":\"John\",\"age\":30,\"active\":true}");
      * Map<String, Object> map = JsonUtil.unwrap(json);
@@ -549,7 +553,7 @@ public final class JsonUtil {
     /**
      * Converts a {@link JSONObject} to an instance of the specified class.
      *
-     * <p>Delegates to {@link #unwrap(JSONObject, Type)}. Supports:
+     * <p>Delegates to {@link #unwrap(JSONObject, Type)}. Supports:</p>
      * <ul>
      *   <li>{@link Map} implementations ({@link java.util.HashMap},
      *       {@link java.util.LinkedHashMap}, {@link java.util.TreeMap}, etc.)</li>
@@ -557,7 +561,7 @@ public final class JsonUtil {
      *       incompatible scalar values are converted to the declared property type before construction</li>
      * </ul>
      *
-     * <p><b>Usage example:</b>
+     * <p><b>Usage example:</b></p>
      * <pre>{@code
      * JSONObject userJson = new JSONObject("{\"name\":\"Alice\",\"age\":25}");
      * User user = JsonUtil.unwrap(userJson, User.class);
@@ -582,13 +586,13 @@ public final class JsonUtil {
     /**
      * Converts a {@link JSONObject} to an instance of the specified {@link Type}.
      *
-     * <p>Supports complex generic types that cannot be expressed with a simple {@link Class}:
+     * <p>Supports complex generic types that cannot be expressed with a simple {@link Class}:</p>
      * <ul>
      *   <li>Generic {@link Map} types, e.g. {@code Map<String, List<String>>}</li>
      *   <li>JavaBean types, including those with collection/bean properties</li>
      * </ul>
      *
-     * <p>Special cases:
+     * <p>Special cases:</p>
      * <ul>
      *   <li>If {@code targetType} represents {@code Object}, it is treated as
      *       {@code Map<String, Object>}.</li>
@@ -598,9 +602,9 @@ public final class JsonUtil {
      *
      * <p>Conversion is recursive: map keys and scalar values are converted to their declared
      * types, and nested {@link JSONObject} and {@link JSONArray} values are converted according
-     * to the value type or property type declared in {@code targetType}.
+     * to the value type or property type declared in {@code targetType}.</p>
      *
-     * <p><b>Usage example:</b>
+     * <p><b>Usage example:</b></p>
      * <pre>{@code
      * Type<Map<String, List<String>>> type = Type.of("Map<String, List<String>>");
      * JSONObject json = new JSONObject("{\"tags\":[\"java\",\"json\"]}");
@@ -617,9 +621,9 @@ public final class JsonUtil {
      * @throws JSONException if reading a JSONObject member or JSONArray element fails during traversal
      * @throws RuntimeException if construction, property access, a target container operation, or a type-specific conversion fails; the concrete exception depends on that operation
      */
-    @SuppressWarnings("unchecked")
-    public static <T> T unwrap(final JSONObject jsonObject, Type<? extends T> targetType) throws IllegalArgumentException, JSONException, RuntimeException {
-        return unwrap(jsonObject, targetType, new JsonConversionContext());
+    public static <T> T unwrap(final JSONObject jsonObject, final Type<? extends T> targetType)
+            throws IllegalArgumentException, JSONException, RuntimeException {
+        return unwrap(jsonObject, targetType, new JsonConversionContext(jsonObject));
     }
 
     /**
@@ -627,6 +631,7 @@ public final class JsonUtil {
      * @throws JSONException if reading a JSONObject member or JSONArray element fails during traversal
      * @throws RuntimeException if construction, property access, a target container operation, or a type-specific conversion fails; the concrete exception depends on that operation
      */
+    @SuppressWarnings("unchecked")
     private static <T> T unwrap(final JSONObject jsonObject, Type<? extends T> targetType, final JsonConversionContext active)
             throws IllegalArgumentException, JSONException, RuntimeException {
         N.checkArgNotNull(jsonObject, cs.jsonObject);
@@ -636,15 +641,14 @@ public final class JsonUtil {
             return (T) jsonObject;
         }
 
-        targetType = targetType.isObject() ? Type.of("Map<String, Object>") : targetType;
+        targetType = targetType.isObject() && targetType.javaType().equals(Object.class) ? (Type<? extends T>) (Type<?>) strObjMapType : targetType;
         enterJsonConversion(jsonObject, active);
         try {
             final Class<?> cls = targetType.javaType();
 
             if (targetType.isMap()) {
-                @SuppressWarnings("rawtypes")
-                final Map<Object, Object> map = N.newMap((Class<Map>) cls, jsonObject.keySet().size());
-                validateJsonOutput(map, targetType, active);
+                ensureSourceGraphIndexed(active);
+                final Map<Object, Object> map = createMutableMapForJson(cls, jsonObject.length(), targetType, active);
                 final Iterator<String> iter = jsonObject.keys();
                 final Type<?> keyType = targetType.parameterTypes().get(0);
                 final Type<?> valueType = targetType.parameterTypes().get(1);
@@ -678,7 +682,7 @@ public final class JsonUtil {
                     map.put(convertedKey, value);
                 }
 
-                return (T) map;
+                return (T) wrapJsonMapIfImmutable(map, cls, active);
             } else if (targetType.isBean()) {
                 final BeanInfo beanInfo = ParserUtil.getBeanInfo(targetType.reflectType());
                 final Object result = beanInfo.createBeanResult();
@@ -710,13 +714,6 @@ public final class JsonUtil {
                         }
 
                         propInfo.setPropValue(result, value);
-                        if (beanInfo.isImmutable && result instanceof Object[]) {
-                            // Constructor arguments are stored without the scalar conversion performed by setters.
-                            final Object storedValue = propInfo.getPropValue(result);
-                            if (storedValue != null && !propInfo.jsonXmlType.javaType().isInstance(storedValue)) {
-                                propInfo.setPropValue(result, N.convert(storedValue, propInfo.jsonXmlType.javaType()));
-                            }
-                        }
                     }
                 }
 
@@ -731,10 +728,10 @@ public final class JsonUtil {
     }
 
     /**
-     * Converts a {@link JSONArray} to a {@code List<T>} with inferred element types.
+     * Converts a {@link JSONArray} to a {@code List<Object>} with inferred element types.
      *
      * <p>Convenience overload equivalent to {@link #toList(JSONArray, Class) toList(jsonArray, Object.class)}.
-     * JSON values are mapped to Java types as follows:
+     * JSON values are mapped to Java types as follows:</p>
      * <ul>
      *   <li>JSON numbers &rarr; {@link Integer} or {@link Long} for an integer literal that fits,
      *       {@link java.math.BigInteger} for one that does not, and {@link java.math.BigDecimal} - not
@@ -753,7 +750,7 @@ public final class JsonUtil {
      *   <li>JSON arrays &rarr; {@code List<Object>}</li>
      * </ul>
      *
-     * <p><b>Usage example:</b>
+     * <p><b>Usage example:</b></p>
      * <pre>{@code
      * JSONArray json = new JSONArray("[\"text\",123,true,null]");
      * List<Object> list = JsonUtil.unwrap(json);
@@ -762,7 +759,7 @@ public final class JsonUtil {
      *
      * <p>The returned list is a {@code List<Object>} because the element types are decided by the JSON, not by
      * the caller. Use {@link #toList(JSONArray, Class)} or {@link #unwrap(JSONArray, Type)} when you need a
-     * list with a checked element type.
+     * list with a checked element type.</p>
      *
      * @param jsonArray the {@link JSONArray} to convert
      * @return a {@link java.util.List} containing all elements from the {@link JSONArray}
@@ -778,14 +775,14 @@ public final class JsonUtil {
     /**
      * Converts a {@link JSONArray} to an instance of the specified class.
      *
-     * <p>Delegates to {@link #unwrap(JSONArray, Type)}. Supports:
+     * <p>Delegates to {@link #unwrap(JSONArray, Type)}. Supports:</p>
      * <ul>
      *   <li>{@link java.util.Collection} implementations ({@link java.util.List},
      *       {@link java.util.Set}, etc.)</li>
      *   <li>Primitive arrays ({@code int[]}, {@code double[]}, etc.) and object arrays</li>
      * </ul>
      *
-     * <p><b>Usage example:</b>
+     * <p><b>Usage example:</b></p>
      * <pre>{@code
      * JSONArray scores = new JSONArray("[85,90,78,92]");
      * int[] arr = JsonUtil.unwrap(scores, int[].class);
@@ -809,13 +806,13 @@ public final class JsonUtil {
     /**
      * Converts a {@link JSONArray} to an instance of the specified {@link Type}.
      *
-     * <p>Supports generic types that cannot be expressed with a plain {@link Class}:
+     * <p>Supports generic types that cannot be expressed with a plain {@link Class}:</p>
      * <ul>
      *   <li>Generic collections: {@code List<User>}, {@code Set<Map<String, Object>>}</li>
      *   <li>Multi-dimensional arrays: {@code String[][]}, {@code int[][]}</li>
      * </ul>
      *
-     * <p>Special cases:
+     * <p>Special cases:</p>
      * <ul>
      *   <li>If {@code targetType} represents {@code Object}, it is treated as
      *       {@code List<Object>}.</li>
@@ -826,9 +823,9 @@ public final class JsonUtil {
      * </ul>
      *
      * <p>Conversion is recursive: nested {@link JSONObject} and {@link JSONArray} elements are
-     * converted according to the element type declared in {@code targetType}.
+     * converted according to the element type declared in {@code targetType}.</p>
      *
-     * <p><b>Usage example:</b>
+     * <p><b>Usage example:</b></p>
      * <pre>{@code
      * Type<List<User>> userListType = Type.of("List<User>");
      * JSONArray json = new JSONArray("[{\"name\":\"Alice\",\"age\":25}]");
@@ -844,9 +841,8 @@ public final class JsonUtil {
      * @throws JSONException if reading a JSONObject member or JSONArray element fails during traversal
      * @throws RuntimeException if construction, property access, a target container operation, or a type-specific conversion fails; the concrete exception depends on that operation
      */
-    @SuppressWarnings("unchecked")
-    public static <T> T unwrap(final JSONArray jsonArray, Type<? extends T> targetType) throws IllegalArgumentException, JSONException, RuntimeException {
-        return unwrap(jsonArray, targetType, new JsonConversionContext());
+    public static <T> T unwrap(final JSONArray jsonArray, final Type<? extends T> targetType) throws IllegalArgumentException, JSONException, RuntimeException {
+        return unwrap(jsonArray, targetType, new JsonConversionContext(jsonArray));
     }
 
     /**
@@ -854,6 +850,7 @@ public final class JsonUtil {
      * @throws JSONException if reading a JSONObject member or JSONArray element fails during traversal
      * @throws RuntimeException if construction, property access, a target container operation, or a type-specific conversion fails; the concrete exception depends on that operation
      */
+    @SuppressWarnings("unchecked")
     private static <T> T unwrap(final JSONArray jsonArray, Type<? extends T> targetType, final JsonConversionContext active)
             throws IllegalArgumentException, JSONException, RuntimeException {
         N.checkArgNotNull(jsonArray, cs.jsonArray);
@@ -863,15 +860,15 @@ public final class JsonUtil {
             return (T) jsonArray;
         }
 
-        targetType = targetType.isObject() ? Type.of("List<Object>") : targetType;
+        targetType = targetType.isObject() && targetType.javaType().equals(Object.class) ? (Type<? extends T>) (Type<?>) objListType : targetType;
         enterJsonConversion(jsonArray, active);
         try {
             final int len = jsonArray.length();
 
             if (targetType.isCollection()) {
-                @SuppressWarnings("rawtypes")
-                final Collection<Object> coll = N.newCollection((Class<Collection>) targetType.javaType(), len);
-                validateJsonOutput(coll, targetType, active);
+                ensureSourceGraphIndexed(active);
+                final Class<?> collCls = targetType.javaType();
+                final Collection<Object> coll = createMutableCollectionForJson(collCls, len, targetType, active);
                 final Type<?> elementType = targetType.elementType();
                 Object element = null;
 
@@ -896,10 +893,10 @@ public final class JsonUtil {
                     coll.add(element);
                 }
 
-                return (T) coll;
+                return (T) wrapJsonCollectionIfImmutable(coll, collCls, active);
             } else if (targetType.isPrimitiveArray()) {
                 final Type<?> elementType = targetType.elementType();
-                final Object array = N.newArray(elementType.javaType(), jsonArray.length());
+                final Object array = N.newArray(elementType.javaType(), len);
                 Object element = null;
 
                 for (int i = 0; i < len; i++) {
@@ -921,8 +918,8 @@ public final class JsonUtil {
 
                 return (T) array;
             } else if (targetType.isArray()) {
-                final Object[] array = N.newArray(targetType.elementType().javaType(), jsonArray.length());
                 final Type<?> elementType = targetType.elementType();
+                final Object[] array = N.newArray(elementType.javaType(), len);
                 Object element = null;
 
                 for (int i = 0; i < len; i++) {
@@ -964,9 +961,9 @@ public final class JsonUtil {
      * <p>Delegates to {@link #toList(JSONArray, Type)}. Each element in the {@link JSONArray} is
      * converted to an instance of {@code elementClass} where applicable (e.g., nested
      * {@link JSONObject} elements are converted to the target type via
-     * {@link #unwrap(JSONObject, Type)}).
+     * {@link #unwrap(JSONObject, Type)}).</p>
      *
-     * <p><b>Usage example:</b>
+     * <p><b>Usage example:</b></p>
      * <pre>{@code
      * JSONArray users = new JSONArray("[{\"name\":\"Alice\"},{\"name\":\"Bob\"}]");
      * List<User> userList = JsonUtil.toList(users, User.class);
@@ -993,9 +990,9 @@ public final class JsonUtil {
      * <p>Supports complex generic element types that cannot be expressed with a plain {@link Class}.
      * Nested {@link JSONObject} and {@link JSONArray} elements are recursively converted according to
      * {@code elementType}. Scalar elements are converted through {@code elementType} when they are not
-     * already assignable to its Java type. {@link JSONObject#NULL} is converted to {@code null}.
+     * already assignable to its Java type. {@link JSONObject#NULL} is converted to {@code null}.</p>
      *
-     * <p><b>Usage example:</b>
+     * <p><b>Usage example:</b></p>
      * <pre>{@code
      * Type<Map<String, Object>> mapType = Type.of("Map<String, Object>");
      * JSONArray json = new JSONArray("[{\"id\":1,\"name\":\"Item1\"},{\"id\":2,\"name\":\"Item2\"}]");
@@ -1010,47 +1007,50 @@ public final class JsonUtil {
      * @throws JSONException if reading a JSONObject member or JSONArray element fails during traversal
      * @throws RuntimeException if construction, property access, a target container operation, or a type-specific conversion fails; the concrete exception depends on that operation
      */
+    @SuppressWarnings("unchecked")
     public static <T> List<T> toList(final JSONArray jsonArray, final Type<T> elementType) throws IllegalArgumentException, JSONException, RuntimeException {
         N.checkArgNotNull(jsonArray, cs.jsonArray);
         N.checkArgNotNull(elementType, cs.elementType);
 
-        final JsonConversionContext active = new JsonConversionContext();
-        indexJsonGraph(jsonArray, active);
-        final int len = jsonArray.length();
-        final List<Object> coll = new ArrayList<>(len);
+        final JsonConversionContext active = new JsonConversionContext(jsonArray);
+        enterJsonConversion(jsonArray, active);
+        try {
+            final int len = jsonArray.length();
+            final List<Object> coll = new ArrayList<>(len);
 
-        Object element = null;
+            Object element = null;
 
-        for (int i = 0; i < len; i++) {
-            element = jsonArray.get(i);
+            for (int i = 0; i < len; i++) {
+                element = jsonArray.get(i);
 
-            if (element == JSONObject.NULL) {
-                element = null;
-            } else if (element != null) {
-                if (element instanceof JSONObject) {
-                    element = unwrap((JSONObject) element, elementType, active);
-                } else if (element instanceof JSONArray) {
-                    element = unwrap((JSONArray) element, elementType, active);
-                } else if (canConvertJavaContainer(element, elementType)) {
-                    element = convertJavaContainer(element, elementType, active);
-                } else if (!elementType.javaType().isAssignableFrom(element.getClass())) {
-                    rejectJsonCycles(element, active);
-                    element = elementType.valueOf(element);
+                if (element == JSONObject.NULL) {
+                    element = null;
+                } else if (element != null) {
+                    if (element instanceof JSONObject) {
+                        element = unwrap((JSONObject) element, elementType, active);
+                    } else if (element instanceof JSONArray) {
+                        element = unwrap((JSONArray) element, elementType, active);
+                    } else if (canConvertJavaContainer(element, elementType)) {
+                        element = convertJavaContainer(element, elementType, active);
+                    } else if (!elementType.javaType().isAssignableFrom(element.getClass())) {
+                        rejectJsonCycles(element, active);
+                        element = elementType.valueOf(element);
+                    }
                 }
+
+                coll.add(element);
             }
 
-            coll.add(element);
+            return (List<T>) coll;
+        } finally {
+            active.activeContainers.remove(jsonArray);
         }
-
-        return (List<T>) coll;
     }
 
     /**
-     * @throws JSONException if reading JSON graph contents fails
      * @throws IllegalArgumentException if {@code value} is already being converted on the active recursion path
      */
-    private static void enterJsonConversion(final Object value, final JsonConversionContext context) throws JSONException, IllegalArgumentException {
-        indexJsonGraph(value, context);
+    private static void enterJsonConversion(final Object value, final JsonConversionContext context) throws IllegalArgumentException {
         if (context.activeContainers.put(value, Boolean.TRUE) != null) {
             throw new IllegalArgumentException("Cyclic JSON container conversion");
         }
@@ -1097,7 +1097,7 @@ public final class JsonUtil {
     private static Object convertJavaElement(final Object value, final Type<?> target, final JsonConversionContext context)
             throws IllegalArgumentException, JSONException, RuntimeException {
         if (value == null || value == JSONObject.NULL) {
-            return target.defaultValue();
+            return target.isPrimitive() ? target.defaultValue() : null;
         }
         if (value instanceof JSONObject object) {
             return unwrap(object, target, context);
@@ -1121,50 +1121,69 @@ public final class JsonUtil {
      * @throws JSONException if reading a JSONObject member or JSONArray element fails during traversal
      * @throws RuntimeException if construction, property access, a target container operation, or a type-specific conversion fails; the concrete exception depends on that operation
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     private static Object convertJavaContainer(final Object value, final Type<?> target, final JsonConversionContext context)
             throws IllegalArgumentException, JSONException, RuntimeException {
         enterJsonConversion(value, context);
         try {
             if (target.isMap()) {
+                ensureSourceGraphIndexed(context);
                 final Map<?, ?> source = (Map<?, ?>) value;
-                final Map output = N.newMap((Class) target.javaType(), source.size());
-                validateJsonOutput(output, target, context);
+                final Class<?> mapCls = target.javaType();
+                final Map<Object, Object> output = createMutableMapForJson(mapCls, source.size(), target, context);
+                final Type<?> keyType = target.parameterTypes().get(0);
+                final Type<?> valueType = target.parameterTypes().get(1);
                 for (final Map.Entry<?, ?> entry : source.entrySet()) {
-                    final Object key = convertJavaElement(entry.getKey(), target.parameterTypes().get(0), context);
+                    final Object key = convertJavaElement(entry.getKey(), keyType, context);
                     if (output.containsKey(key)) {
                         throw new IllegalArgumentException("Converted map keys collide");
                     }
-                    output.put(key, convertJavaElement(entry.getValue(), target.parameterTypes().get(1), context));
+                    output.put(key, convertJavaElement(entry.getValue(), valueType, context));
                 }
-                return output;
+                return wrapJsonMapIfImmutable(output, mapCls, context);
             }
             final Collection<?> source = value instanceof Collection ? (Collection<?>) value : null;
-            final int length = source == null ? Array.getLength(value) : source.size();
+            final Object[] sourceArray = value instanceof Object[] ? (Object[]) value : null;
+            final int length = source != null ? source.size() : (sourceArray != null ? sourceArray.length : Array.getLength(value));
             final Iterator<?> iterator = source == null ? null : source.iterator();
             final Type<?> elementType = target.elementType();
             if (target.isArray()) {
                 final Object output = Array.newInstance(target.javaType().getComponentType(), length);
-                for (int i = 0; i < length; i++) {
-                    Array.set(output, i, convertJavaElement(iterator == null ? Array.get(value, i) : iterator.next(), elementType, context));
+                if (output instanceof final Object[] outputArray) {
+                    for (int i = 0; i < length; i++) {
+                        outputArray[i] = convertJavaElement(iterator != null ? iterator.next() : (sourceArray != null ? sourceArray[i] : Array.get(value, i)),
+                                elementType, context);
+                    }
+                } else {
+                    for (int i = 0; i < length; i++) {
+                        setPrimitiveArrayElement(output, i, convertJavaElement(
+                                iterator != null ? iterator.next() : (sourceArray != null ? sourceArray[i] : Array.get(value, i)), elementType, context));
+                    }
                 }
                 return output;
             }
-            final Collection output = N.newCollection((Class) target.javaType(), length);
-            validateJsonOutput(output, target, context);
+            ensureSourceGraphIndexed(context);
+            final Class<?> collCls = target.javaType();
+            final Collection<Object> output = createMutableCollectionForJson(collCls, length, target, context);
             for (int i = 0; i < length; i++) {
-                output.add(convertJavaElement(iterator == null ? Array.get(value, i) : iterator.next(), elementType, context));
+                output.add(convertJavaElement(iterator != null ? iterator.next() : (sourceArray != null ? sourceArray[i] : Array.get(value, i)), elementType,
+                        context));
             }
-            return output;
+            return wrapJsonCollectionIfImmutable(output, collCls, context);
         } finally {
             context.activeContainers.remove(value);
         }
     }
 
     private static final class JsonConversionContext {
-        final java.util.IdentityHashMap<Object, Boolean> activeContainers = new java.util.IdentityHashMap<>();
-        final java.util.IdentityHashMap<Object, Boolean> sourceAndOutputContainers = new java.util.IdentityHashMap<>();
-        final java.util.IdentityHashMap<Object, Boolean> acyclicContainers = new java.util.IdentityHashMap<>();
+        final Object root;
+        final java.util.IdentityHashMap<Object, Boolean> activeContainers = new java.util.IdentityHashMap<>(4);
+        java.util.IdentityHashMap<Object, Boolean> sourceAndOutputContainers;
+        java.util.IdentityHashMap<Object, Boolean> acyclicContainers;
+        boolean sourceGraphIndexed;
+
+        JsonConversionContext(final Object root) {
+            this.root = root;
+        }
     }
 
     private record JsonVisit(Object value, boolean finished) {
@@ -1174,13 +1193,19 @@ public final class JsonUtil {
         return value instanceof JSONObject || value instanceof JSONArray || value instanceof Map || value instanceof Collection || value instanceof Object[];
     }
 
-    // Index the full input before any factory runs, including empty siblings reached later in conversion.
+    // Index the full input once before any container factory runs, including empty siblings reached later in conversion.
     // Merely indexing an opaque Object leaf does not reject its internal cycles.
     /**
      * @throws JSONException if reading JSON graph contents fails
      */
-    private static void indexJsonGraph(final Object root, final JsonConversionContext context) throws JSONException {
-        visitJsonGraph(root, context.sourceAndOutputContainers, false);
+    private static void ensureSourceGraphIndexed(final JsonConversionContext context) throws JSONException {
+        if (!context.sourceGraphIndexed) {
+            context.sourceGraphIndexed = true;
+            if (context.sourceAndOutputContainers == null) {
+                context.sourceAndOutputContainers = new java.util.IdentityHashMap<>();
+            }
+            visitJsonGraph(context.root, context.sourceAndOutputContainers, false);
+        }
     }
 
     /**
@@ -1188,6 +1213,12 @@ public final class JsonUtil {
      * @throws IllegalArgumentException if the value graph contains a cycle
      */
     private static void rejectJsonCycles(final Object root, final JsonConversionContext context) throws JSONException, IllegalArgumentException {
+        if (!isJsonGraphNode(root)) {
+            return;
+        }
+        if (context.acyclicContainers == null) {
+            context.acyclicContainers = new java.util.IdentityHashMap<>(4);
+        }
         // Scalar converters may recursively format Java containers, bypassing the typed-container traversal.
         visitJsonGraph(root, context.acyclicContainers, true);
     }
@@ -1202,7 +1233,7 @@ public final class JsonUtil {
             return;
         }
         final java.util.ArrayDeque<JsonVisit> pending = new java.util.ArrayDeque<>();
-        final java.util.IdentityHashMap<Object, Boolean> visiting = new java.util.IdentityHashMap<>();
+        final java.util.IdentityHashMap<Object, Boolean> visiting = new java.util.IdentityHashMap<>(4);
         pending.push(new JsonVisit(root, false));
         while (!pending.isEmpty()) {
             final JsonVisit visit = pending.pop();
@@ -1253,6 +1284,81 @@ public final class JsonUtil {
         if (isJsonGraphNode(value)) {
             pending.push(new JsonVisit(value, false));
         }
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private static Collection<Object> createMutableCollectionForJson(final Class<?> cls, final int len, final Type<?> target,
+            final JsonConversionContext context) {
+        final Collection<Object> coll;
+        if (cls == ImmutableCollection.class || cls == ImmutableList.class) {
+            coll = new ArrayList<>(len);
+            context.sourceAndOutputContainers.put(coll, Boolean.TRUE);
+        } else if (cls == ImmutableSet.class) {
+            coll = N.newLinkedHashSet(len);
+            context.sourceAndOutputContainers.put(coll, Boolean.TRUE);
+        } else if (cls == ImmutableSortedSet.class || cls == ImmutableNavigableSet.class) {
+            coll = new java.util.TreeSet<>();
+            context.sourceAndOutputContainers.put(coll, Boolean.TRUE);
+        } else {
+            coll = N.newCollection((Class<Collection>) cls, len);
+            validateJsonOutput(coll, target, context);
+        }
+        return coll;
+    }
+
+    @SuppressWarnings("rawtypes")
+    private static Object wrapJsonCollectionIfImmutable(final Collection<Object> coll, final Class<?> cls, final JsonConversionContext context) {
+        final Object wrapped;
+        if (cls == ImmutableCollection.class || cls == ImmutableList.class) {
+            wrapped = ImmutableList.wrap((List<?>) coll);
+        } else if (cls == ImmutableSet.class) {
+            wrapped = ImmutableSet.wrap((Set<?>) coll);
+        } else if (cls == ImmutableSortedSet.class) {
+            wrapped = ImmutableSortedSet.wrap((java.util.SortedSet) coll);
+        } else if (cls == ImmutableNavigableSet.class) {
+            wrapped = ImmutableNavigableSet.wrap((java.util.NavigableSet) coll);
+        } else {
+            return coll;
+        }
+        context.sourceAndOutputContainers.put(wrapped, Boolean.TRUE);
+        return wrapped;
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private static Map<Object, Object> createMutableMapForJson(final Class<?> cls, final int size, final Type<?> target, final JsonConversionContext context) {
+        final Map<Object, Object> map;
+        if (cls == ImmutableMap.class) {
+            map = N.newLinkedHashMap(size);
+            context.sourceAndOutputContainers.put(map, Boolean.TRUE);
+        } else if (cls == ImmutableBiMap.class) {
+            map = IntFunctions.ofBiMap().apply(size);
+            context.sourceAndOutputContainers.put(map, Boolean.TRUE);
+        } else if (cls == ImmutableSortedMap.class || cls == ImmutableNavigableMap.class) {
+            map = new java.util.TreeMap<>();
+            context.sourceAndOutputContainers.put(map, Boolean.TRUE);
+        } else {
+            map = N.newMap((Class<Map>) cls, size);
+            validateJsonOutput(map, target, context);
+        }
+        return map;
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private static Object wrapJsonMapIfImmutable(final Map<Object, Object> map, final Class<?> cls, final JsonConversionContext context) {
+        final Object wrapped;
+        if (cls == ImmutableMap.class) {
+            wrapped = ImmutableMap.wrap(map);
+        } else if (cls == ImmutableBiMap.class) {
+            wrapped = ImmutableBiMap.wrap((BiMap) map);
+        } else if (cls == ImmutableSortedMap.class) {
+            wrapped = ImmutableSortedMap.wrap((java.util.SortedMap) map);
+        } else if (cls == ImmutableNavigableMap.class) {
+            wrapped = ImmutableNavigableMap.wrap((java.util.NavigableMap) map);
+        } else {
+            return map;
+        }
+        context.sourceAndOutputContainers.put(wrapped, Boolean.TRUE);
+        return wrapped;
     }
 
     /**

@@ -379,4 +379,90 @@ public class BooleanIteratorTest extends TestBase {
         assertTrue(it.nextBoolean());
         assertThrows(NoSuchElementException.class, it::nextBoolean);
     }
+
+    @Test
+    public void testGenerateConditionalSupplierFailurePreservesHasNext() {
+        final AtomicInteger hasNextCalls = new AtomicInteger(0);
+        final AtomicInteger budget = new AtomicInteger(2);
+        final boolean[] failFirstSupply = { true };
+
+        final BooleanIterator iter = BooleanIterator.generate(() -> {
+            hasNextCalls.incrementAndGet();
+            return budget.getAndDecrement() > 0;
+        }, () -> {
+            if (failFirstSupply[0]) {
+                failFirstSupply[0] = false;
+                throw new IllegalStateException("transient supplier failure");
+            }
+            return true;
+        });
+
+        assertThrows(IllegalStateException.class, iter::nextBoolean);
+        assertEquals(1, hasNextCalls.get());
+        assertTrue(iter.hasNext());
+        assertEquals(1, hasNextCalls.get());
+        assertTrue(iter.nextBoolean());
+        assertTrue(iter.nextBoolean());
+        assertFalse(iter.hasNext());
+        assertEquals(3, hasNextCalls.get());
+    }
+
+    @Test
+    public void testCountAndDeferFastPaths() {
+        assertEquals(0L, BooleanIterator.empty().count());
+        assertSame(N.EMPTY_BOOLEAN_ARRAY, BooleanIterator.empty().toArray());
+
+        final BooleanIterator arrayIter = BooleanIterator.of(new boolean[] { true, false, true, false, true }, 1, 5);
+        assertFalse(arrayIter.nextBoolean());
+        assertEquals(3L, arrayIter.count());
+        assertFalse(arrayIter.hasNext());
+
+        final BooleanIterator filtered = BooleanIterator.of(true, false, true, true, false).filter(b -> b);
+        assertEquals(3L, filtered.count());
+        assertFalse(filtered.hasNext());
+
+        final AtomicInteger toArrayCalls = new AtomicInteger();
+        final BooleanIterator deferredArray = BooleanIterator.defer(() -> {
+            toArrayCalls.incrementAndGet();
+            return BooleanIterator.of(true, false, true);
+        });
+        assertEquals(0, toArrayCalls.get());
+        assertArrayEquals(new boolean[] { true, false, true }, deferredArray.toArray());
+        assertEquals(1, toArrayCalls.get());
+        assertFalse(deferredArray.hasNext());
+
+        final BooleanIterator deferredList = BooleanIterator.defer(() -> BooleanIterator.of(false, true));
+        assertEquals(BooleanList.of(false, true), deferredList.toList());
+        assertFalse(deferredList.hasNext());
+
+        final BooleanIterator deferredCount = BooleanIterator.defer(() -> BooleanIterator.of(true, true, false));
+        assertEquals(3L, deferredCount.count());
+        assertFalse(deferredCount.hasNext());
+    }
+
+    @Test
+    public void testFilterLatchesExhaustion() {
+        // A revivable source: its second hasNext() reports exhaustion, later calls would report more elements.
+        // Once the filtered iterator has reported exhaustion it must stay exhausted and not poll the source again.
+        final int[] polls = { 0 };
+        final BooleanIterator revivable = new BooleanIterator() {
+            @Override
+            public boolean hasNext() {
+                return ++polls[0] != 2;
+            }
+
+            @Override
+            public boolean nextBoolean() {
+                return polls[0] == 1;
+            }
+        };
+
+        final BooleanIterator filtered = revivable.filter(x -> true);
+        assertTrue(filtered.hasNext());
+        assertTrue(filtered.nextBoolean());
+        assertFalse(filtered.hasNext());
+        assertFalse(filtered.hasNext());
+        assertThrows(NoSuchElementException.class, filtered::nextBoolean);
+        assertEquals(2, polls[0], "the source must not be polled again after it reported exhaustion");
+    }
 }

@@ -276,8 +276,9 @@ public class IteratorStreamTest extends TestBase {
                     }
                     assertEquals(0, initialized.get());
                 }
-                // Stream.defer closes its supplied stream even before traversal; iterator defer stays uninitialized.
-                assertEquals(deferredStream ? 1 : 0, initialized.get());
+                // deep review 2026-11-30 (round 5, S-11): Stream.defer no longer calls its supplier when it is closed before
+                // any traversal (it used to, to close the supplied stream: 1 here); iterator defer stays uninitialized.
+                assertEquals(0, initialized.get());
             }
         }
     }
@@ -2452,5 +2453,261 @@ public class IteratorStreamTest extends TestBase {
         assertEquals(7, IteratorStreamTest.<Integer> it().appendIfEmpty(() -> Stream.of(7)).iteratorEx().next().intValue());
         assertEquals(1, it(1).ifEmpty(() -> {
         }).iteratorEx().next().intValue());
+    }
+
+    @Test
+    public void testFlatMapArrayCloseResourceWiredAndSafeMidArray() {
+        try (final Stream<String> stream = it("a", "b").flatMapArray(s -> new String[] { s + "1", s + "2", s + "3" })) {
+            final ObjIteratorEx<String> iter = stream.iteratorEx();
+            assertEquals("a1", iter.next());
+            // Closing the stream must run the wired closeResource() and cleanly stop mid-array without NPE.
+            stream.close();
+            assertFalse(iter.hasNext());
+            assertThrows(NoSuchElementException.class, iter::next);
+        }
+
+        final Integer[] data = new Integer[120];
+        for (int i = 0; i < data.length; i++) {
+            data[i] = i;
+        }
+        for (int round = 0; round < 10; round++) {
+            final List<Integer> res = it(data).flatMapArray(i -> new Integer[] { i, i + 1, i + 2 }).parallel(4).filter(v -> v >= 0).limit(1).toList();
+            assertEquals(1, res.size());
+        }
+    }
+
+    @Test
+    public void testDistinctCloseResourceWiredAndParallelSafe() {
+        try (final Stream<Integer> stream = it(1, 1, 2, 2, 3, 3).distinct()) {
+            final ObjIteratorEx<Integer> iter = stream.iteratorEx();
+            assertEquals(Integer.valueOf(1), iter.next());
+            stream.close();
+            assertFalse(iter.hasNext());
+            assertThrows(NoSuchElementException.class, iter::next);
+        }
+
+        final Integer[] data = new Integer[120];
+        for (int i = 0; i < data.length; i++) {
+            data[i] = i % 60;
+        }
+        for (int round = 0; round < 10; round++) {
+            final List<Integer> res = it(data).distinct().parallel(4).filter(v -> v >= 0).limit(1).toList();
+            assertEquals(1, res.size());
+        }
+    }
+
+    @Test
+    public void testTopCloseResourceWiredAndParallelSafe() {
+        try (final Stream<Integer> stream = it(5, 1, 4, 2, 3).top(3, Comparator.naturalOrder())) {
+            final ObjIteratorEx<Integer> iter = stream.iteratorEx();
+            assertFalse(iter.supportsFailureAtomicAdvance());
+            assertTrue(iter.hasNext());
+            assertTrue(iter.supportsFailureAtomicAdvance());
+            iter.next();
+            stream.close();
+            assertFalse(iter.hasNext());
+            assertThrows(NoSuchElementException.class, iter::next);
+            assertEquals(0L, iter.count());
+            assertArrayEquals(new Object[0], iter.toArray());
+            final Integer[] target = new Integer[] { 99, 100 };
+            assertSame(target, iter.toArray(target));
+            assertNull(target[0]);
+            assertTrue(iter.supportsFailureAtomicAdvance());
+            iter.advance(1);
+        }
+
+        final Integer[] data = new Integer[120];
+        for (int i = 0; i < data.length; i++) {
+            data[i] = i;
+        }
+        for (int round = 0; round < 10; round++) {
+            final List<Integer> res = it(data).top(60, Comparator.naturalOrder()).parallel(4).filter(v -> v >= 0).limit(1).toList();
+            assertEquals(1, res.size());
+        }
+    }
+
+    @Test
+    public void testTakeLastCloseResourceWiredAndSafeAfterPartialInitFailure() {
+        // Trigger a partial init() failure after window reaches size n (headDropped == true), then close the stream.
+        final ObjIteratorEx<Integer> failingSource = new ObjIteratorEx<>() {
+            private int idx = 0;
+
+            @Override
+            public boolean hasNext() {
+                return idx < 4;
+            }
+
+            @Override
+            public Integer next() {
+                if (idx == 2) {
+                    idx++;
+                    throw new IllegalStateException("source boom");
+                }
+                return idx++;
+            }
+        };
+
+        try (final Stream<Integer> stream = new IteratorStream<>(failingSource).takeLast(2)) {
+            final ObjIteratorEx<Integer> iter = stream.iteratorEx();
+            assertThrows(IllegalStateException.class, iter::hasNext);
+            // Closing must run the wired closeResource(), which marks the iterator closed so later calls report no elements.
+            stream.close();
+            assertFalse(iter.hasNext());
+            assertThrows(NoSuchElementException.class, iter::next);
+        }
+
+        // Normal close mid-iteration
+        try (final Stream<Integer> stream = it(1, 2, 3, 4, 5).takeLast(3)) {
+            final ObjIteratorEx<Integer> iter = stream.iteratorEx();
+            assertEquals(Integer.valueOf(3), iter.next());
+            stream.close();
+            assertFalse(iter.hasNext());
+            assertThrows(NoSuchElementException.class, iter::next);
+        }
+
+        // Parallel early close
+        final Integer[] data = new Integer[120];
+        for (int i = 0; i < data.length; i++) {
+            data[i] = i;
+        }
+        for (int round = 0; round < 10; round++) {
+            final List<Integer> res = it(data).takeLast(60).parallel(4).filter(v -> v >= 0).limit(1).toList();
+            assertEquals(1, res.size());
+        }
+    }
+
+    @Test
+    public void testAppendIfEmptyClosedBeforeInitDoesNotPollUpstream() {
+        final AtomicInteger hasNextCalls = new AtomicInteger();
+        final AtomicInteger supplierCalls = new AtomicInteger();
+        final ObjIteratorEx<Integer> upstream = new ObjIteratorEx<>() {
+            private boolean consumed = false;
+
+            @Override
+            public boolean hasNext() {
+                hasNextCalls.incrementAndGet();
+                return !consumed;
+            }
+
+            @Override
+            public Integer next() {
+                consumed = true;
+                return 42;
+            }
+        };
+
+        final Stream<Integer> stream = new IteratorStream<>(upstream).appendIfEmpty(() -> {
+            supplierCalls.incrementAndGet();
+            return Stream.of(99);
+        });
+        final ObjIteratorEx<Integer> iter = stream.iteratorEx();
+        stream.close();
+
+        assertFalse(iter.hasNext());
+        assertThrows(NoSuchElementException.class, iter::next);
+        assertTrue(iter.toList().isEmpty());
+        assertEquals(0, hasNextCalls.get());
+        assertEquals(0, supplierCalls.get());
+    }
+
+    /**
+     * closeResource() of flatMapArray, distinct, top and takeLast marks the iterator closed: an iterator obtained
+     * before close() reports no further elements afterwards.
+     */
+    @Test
+    public void testIteratorsReportNoElementsAfterClose() {
+        try (final Stream<String> stream = it("a", "b").flatMapArray(s -> new String[] { s + "1", s + "2" })) {
+            final ObjIteratorEx<String> iter = stream.iteratorEx();
+            assertEquals("a1", iter.next());
+            assertEquals("a2", iter.next());
+            assertEquals("b1", iter.next());
+            stream.close();
+            assertFalse(iter.hasNext());
+            assertThrows(NoSuchElementException.class, iter::next);
+        }
+
+        try (final Stream<Integer> stream = it(1, 1, 2, 3).distinct()) {
+            final ObjIteratorEx<Integer> iter = stream.iteratorEx();
+            assertEquals(Integer.valueOf(1), iter.next());
+            stream.close();
+            assertFalse(iter.hasNext());
+            assertThrows(NoSuchElementException.class, iter::next);
+        }
+
+        try (final Stream<Integer> stream = it(5, 1, 4, 2, 3).top(2, Comparator.naturalOrder())) {
+            final ObjIteratorEx<Integer> iter = stream.iteratorEx();
+            iter.next();
+            stream.close();
+            assertFalse(iter.hasNext());
+            assertEquals(0L, iter.count());
+        }
+
+        try (final Stream<Integer> stream = it(1, 2, 3, 4).takeLast(2)) {
+            final ObjIteratorEx<Integer> iter = stream.iteratorEx();
+            assertEquals(Integer.valueOf(3), iter.next());
+            stream.close();
+            assertFalse(iter.hasNext());
+            assertThrows(NoSuchElementException.class, iter::next);
+        }
+    }
+
+    @Test
+    public void testSlidingMapExceptionRetryDoesNotCorruptWindowState() {
+        final AtomicInteger biCalls = new AtomicInteger(0);
+        try (Stream<String> s = Stream.of(Arrays.asList("a", "b", "c", "d").iterator()).slidingMap((x, y) -> {
+            if (biCalls.getAndIncrement() == 0) {
+                throw new IllegalStateException("bi boom");
+            }
+            return x + ":" + y;
+        })) {
+            final Iterator<String> it = s.iterator();
+            assertThrows(IllegalStateException.class, it::next);
+            assertTrue(it.hasNext());
+            assertEquals("b:c", it.next());
+            assertEquals("c:d", it.next());
+            assertFalse(it.hasNext());
+        }
+
+        final AtomicInteger triCalls = new AtomicInteger(0);
+        try (Stream<String> s = Stream.of(Arrays.asList("a", "b", "c", "d", "e").iterator()).slidingMap((x, y, z) -> {
+            if (triCalls.getAndIncrement() == 0) {
+                throw new IllegalStateException("tri boom");
+            }
+            return x + ":" + y + ":" + z;
+        })) {
+            final Iterator<String> it = s.iterator();
+            assertThrows(IllegalStateException.class, it::next);
+            assertTrue(it.hasNext());
+            assertEquals("b:c:d", it.next());
+            assertEquals("c:d:e", it.next());
+            assertFalse(it.hasNext());
+        }
+    }
+
+    @Test
+    public void testSkipLastCountAndBoundaryAndAppendIfEmptyCloseFailure() {
+        final List<Integer> twenty = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            twenty.add(i);
+        }
+        assertEquals(4L, Stream.of(twenty.iterator()).skipLast(16).count());
+        assertEquals(Arrays.asList(0, 1, 2, 3), Stream.of(twenty.iterator()).skipLast(16).toList());
+        assertEquals(0L, Stream.of(Arrays.asList(1, 2).iterator()).skipLast(5).count());
+
+        final java.util.concurrent.atomic.AtomicBoolean fallbackClosed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final IllegalStateException closeFail = new IllegalStateException("close boom");
+        @SuppressWarnings("unchecked")
+        final Stream<Integer>[] outerRef = new Stream[1];
+        outerRef[0] = Stream.of(Collections.<Integer> emptyIterator()).appendIfEmpty(() -> {
+            outerRef[0].close();
+            return Stream.of(10, 20).onClose(() -> {
+                fallbackClosed.set(true);
+                throw closeFail;
+            });
+        });
+        final Iterator<Integer> it = outerRef[0].iterator();
+        assertSame(closeFail, assertThrows(IllegalStateException.class, it::hasNext));
+        assertTrue(fallbackClosed.get());
+        assertFalse(it.hasNext());
     }
 }

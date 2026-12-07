@@ -14,11 +14,9 @@
 
 package com.landawn.abacus.parser;
 
-import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 import com.esotericsoftware.kryo.Serializer;
@@ -186,17 +184,17 @@ public final class ParserFactory {
         }
     }
 
-    /** Set of classes registered for Kryo serialization. */
-    static final Set<Class<?>> _kryoClassSet = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    /** Set of classes registered for Kryo serialization (guarded by {@link #_kryoRegistrationLock}). */
+    static final Set<Class<?>> _kryoClassSet = new java.util.HashSet<>();
 
-    /** Map of class IDs registered for Kryo serialization. */
-    static final Map<Class<?>, Integer> _kryoClassIdMap = new ConcurrentHashMap<>();
+    /** Map of class IDs registered for Kryo serialization (guarded by {@link #_kryoRegistrationLock}). */
+    static final Map<Class<?>, Integer> _kryoClassIdMap = new java.util.HashMap<>();
 
-    /** Map of custom serializers registered for Kryo serialization. */
-    static final Map<Class<?>, Serializer<?>> _kryoClassSerializerMap = new ConcurrentHashMap<>();
+    /** Map of custom serializers registered for Kryo serialization (guarded by {@link #_kryoRegistrationLock}). */
+    static final Map<Class<?>, Serializer<?>> _kryoClassSerializerMap = new java.util.HashMap<>();
 
-    /** Map of custom serializers and IDs registered for Kryo serialization. */
-    static final Map<Class<?>, Tuple2<Serializer<?>, Integer>> _kryoClassSerializerIdMap = new ConcurrentHashMap<>();
+    /** Map of custom serializers and IDs registered for Kryo serialization (guarded by {@link #_kryoRegistrationLock}). */
+    static final Map<Class<?>, Tuple2<Serializer<?>, Integer>> _kryoClassSerializerIdMap = new java.util.HashMap<>();
 
     /**
      * Every class registered through {@code registerKryo}, in the order of its latest call, whichever overload made it.
@@ -663,7 +661,9 @@ public final class ParserFactory {
      * @param type the class to register (must not be {@code null})
      * @param id the non-negative unique ID for this class
      * @throws IllegalArgumentException if {@code type} is {@code null}, {@code id} is negative, or {@code id} is
-     *         assigned to another class.
+     *         already assigned to a different registration target (a primitive type and its wrapper class, such as
+     *         {@code int.class} and {@code Integer.class}, share the same Kryo registration target and may reuse or
+     *         replace the same ID).
      */
     public static void registerKryo(final Class<?> type, final int id) throws IllegalArgumentException {
         N.checkArgNotNull(type, cs.type);
@@ -726,7 +726,9 @@ public final class ParserFactory {
      * @param serializer the custom serializer for this class (must not be {@code null})
      * @param id the non-negative unique ID for this class
      * @throws IllegalArgumentException if {@code type} or {@code serializer} is {@code null}, {@code id} is
-     *         negative, or {@code id} is assigned to another class.
+     *         negative, or {@code id} is already assigned to a different registration target (a primitive type and
+     *         its wrapper class, such as {@code int.class} and {@code Integer.class}, share the same Kryo
+     *         registration target and may reuse or replace the same ID).
      */
     public static void registerKryo(final Class<?> type, final Serializer<?> serializer, final int id) throws IllegalArgumentException {
         N.checkArgNotNull(type, cs.type);
@@ -742,18 +744,23 @@ public final class ParserFactory {
         }
     }
 
+    static boolean sameKryoRegistrationTarget(final Class<?> a, final Class<?> b) {
+        return a == b || (!a.isArray() && !b.isArray() && (a.isPrimitive() || b.isPrimitive())
+                && com.landawn.abacus.util.ClassUtil.wrap(a) == com.landawn.abacus.util.ClassUtil.wrap(b));
+    }
+
     /**
      * @throws IllegalArgumentException if the registration ID is already assigned to a different class
      */
     private static void checkKryoRegistrationIdAvailable(final Class<?> type, final int id) throws IllegalArgumentException {
         for (final Map.Entry<Class<?>, Integer> entry : _kryoClassIdMap.entrySet()) {
-            if (entry.getValue().intValue() == id && entry.getKey() != type) {
+            if (entry.getValue().intValue() == id && !sameKryoRegistrationTarget(entry.getKey(), type)) {
                 throw new IllegalArgumentException("Kryo registration ID " + id + " is already assigned to " + entry.getKey().getName());
             }
         }
 
         for (final Map.Entry<Class<?>, Tuple2<Serializer<?>, Integer>> entry : _kryoClassSerializerIdMap.entrySet()) {
-            if (entry.getValue()._2.intValue() == id && entry.getKey() != type) {
+            if (entry.getValue()._2.intValue() == id && !sameKryoRegistrationTarget(entry.getKey(), type)) {
                 throw new IllegalArgumentException("Kryo registration ID " + id + " is already assigned to " + entry.getKey().getName());
             }
         }

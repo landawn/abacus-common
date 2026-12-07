@@ -65,7 +65,11 @@ public final class SnappyInputStream extends InputStream {
      */
     public SnappyInputStream(final InputStream is) throws IllegalArgumentException, IOException {
         N.checkArgNotNull(is, cs.is);
-        in = new org.xerial.snappy.SnappyInputStream(is);
+        try {
+            in = new org.xerial.snappy.SnappyInputStream(is);
+        } catch (final org.xerial.snappy.SnappyError e) {
+            throw toIOException(e);
+        }
     }
 
     /**
@@ -92,12 +96,17 @@ public final class SnappyInputStream extends InputStream {
     @Override
     public int read() throws IOException {
         ensureOpen();
-        return in.read();
+        try {
+            return in.read();
+        } catch (final org.xerial.snappy.SnappyError e) {
+            throw toIOException(e);
+        }
     }
 
     /**
      * Reads up to {@code b.length} bytes of decompressed data from this input stream
-     * into an array of bytes. This method blocks until some input is available.
+     * into an array of bytes. This method blocks until some input is available,
+     * unless {@code b.length} is zero, in which case {@code 0} is returned immediately.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -115,12 +124,18 @@ public final class SnappyInputStream extends InputStream {
     @Override
     public int read(final byte[] b) throws IOException, NullPointerException {
         ensureOpen();
-        return in.read(b);
+
+        if (b == null) {
+            throw new NullPointerException("b");
+        }
+
+        return read(b, 0, b.length);
     }
 
     /**
      * Reads up to {@code length} bytes of decompressed data from this input stream
-     * into an array of bytes, starting at the specified offset.
+     * into an array of bytes, starting at the specified offset. If {@code length} is zero,
+     * no bytes are read and {@code 0} is returned.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -156,7 +171,15 @@ public final class SnappyInputStream extends InputStream {
             throw new IndexOutOfBoundsException("off=" + off + ", len=" + length + ", b.length=" + b.length);
         }
 
-        return in.read(b, off, length);
+        if (length == 0) {
+            return 0;
+        }
+
+        try {
+            return in.read(b, off, length);
+        } catch (final org.xerial.snappy.SnappyError e) {
+            throw toIOException(e);
+        }
     }
 
     /**
@@ -179,7 +202,15 @@ public final class SnappyInputStream extends InputStream {
         ensureOpen();
         N.checkArgNotNegative(n, cs.n);
 
-        return in.skip(n);
+        if (n == 0L) {
+            return 0L;
+        }
+
+        try {
+            return in.skip(n);
+        } catch (final org.xerial.snappy.SnappyError e) {
+            throw toIOException(e);
+        }
     }
 
     /**
@@ -204,7 +235,11 @@ public final class SnappyInputStream extends InputStream {
     @Override
     public int available() throws IOException {
         ensureOpen();
-        return in.available();
+        try {
+            return in.available();
+        } catch (final org.xerial.snappy.SnappyError e) {
+            throw toIOException(e);
+        }
     }
 
     /**
@@ -289,5 +324,19 @@ public final class SnappyInputStream extends InputStream {
         if (closed) {
             throw new IOException("Stream is closed");
         }
+    }
+
+    private static IOException toIOException(final org.xerial.snappy.SnappyError e) {
+        // Xerial's hasNextChunk() throws SnappyError (extends Error) instead of SnappyIOException
+        // for negative or oversized chunk headers in corrupt input; convert data-format errors to IOException.
+        if (e.errorCode != null) {
+            switch (e.errorCode) {
+                case INVALID_CHUNK_SIZE, FAILED_TO_UNCOMPRESS, PARSING_ERROR, EMPTY_INPUT, INCOMPATIBLE_VERSION, TOO_LARGE_INPUT:
+                    return new IOException(e.getMessage(), e);
+                default:
+                    break;
+            }
+        }
+        throw e;
     }
 }

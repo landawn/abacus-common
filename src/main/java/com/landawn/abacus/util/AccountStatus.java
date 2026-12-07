@@ -104,7 +104,7 @@ public enum AccountStatus {
     }
 
     /**
-     * Returns the AccountStatus corresponding to the specified integer value.
+     * Returns the {@code AccountStatus} corresponding to the specified integer value.
      * This method performs a reverse lookup from integer code to enum constant.
      *
      * <p><b>Usage Examples:</b></p>

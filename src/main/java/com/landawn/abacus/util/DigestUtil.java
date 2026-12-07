@@ -17,7 +17,6 @@
 
 package com.landawn.abacus.util;
 
-import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
@@ -29,8 +28,8 @@ import java.nio.file.Files;
 import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.security.MessageDigest;
-import java.security.ProviderException;
 import java.security.NoSuchAlgorithmException;
+import java.security.ProviderException;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 
@@ -49,7 +48,7 @@ import com.landawn.abacus.annotation.MayReturnNull;
  * {@code updateDigest} methods leave it ready for further updates. If reading or hashing fails,
  * the digest may contain a partial update and is not automatically reset.</p>
  *
- * <p><b>Conventions shared by every method here:</b>
+ * <p><b>Conventions shared by every method here:</b></p>
  * <ul>
  *   <li>A {@code String} input is encoded as UTF-8 without Unicode normalization; an unpaired
  *       UTF-16 surrogate is rejected with {@link IllegalArgumentException}</li>
@@ -77,7 +76,7 @@ import com.landawn.abacus.annotation.MayReturnNull;
  *
  * <p><b>Attribution:</b>
  * This class includes code adapted from Apache Commons Codec under the Apache License 2.0.
- * Methods from that library may have been modified for consistency, performance optimization, and null-safety enhancement.
+ * Methods from that library may have been modified for consistency, performance optimization, and null-safety enhancement.</p>
  *
  * @see MessageDigestAlgorithms
  */
@@ -691,7 +690,7 @@ public final class DigestUtil {
      *
      * @param data the data to digest (must not be {@code null})
      * @return MD2 digest as a 16-byte array
-     * @throws IllegalArgumentException if {@code data} is {@code null}
+     * @throws IllegalArgumentException if {@code data} is {@code null}, or if MD2 is not available
      */
     public static byte[] md2(final byte[] data) throws IllegalArgumentException {
         N.checkArgNotNull(data, cs.data);
@@ -714,7 +713,7 @@ public final class DigestUtil {
      *
      * @param data The InputStream to read and digest (must not be {@code null})
      * @return MD2 digest as a 16-byte array
-     * @throws IllegalArgumentException if {@code data} is {@code null}
+     * @throws IllegalArgumentException if {@code data} is {@code null}, or if MD2 is not available
      * @throws IOException if reading bytes from {@code data} fails
      */
     public static byte[] md2(final InputStream data) throws IllegalArgumentException, IOException {
@@ -735,12 +734,13 @@ public final class DigestUtil {
      *
      * @param data The string to digest (must not be {@code null})
      * @return MD2 digest as a 16-byte array
-     * @throws IllegalArgumentException if {@code data} is {@code null} or the text contains an unpaired UTF-16 surrogate
+     * @throws IllegalArgumentException if {@code data} is {@code null}, the text contains an unpaired UTF-16 surrogate,
+     *         or MD2 is not available
      */
     public static byte[] md2(final String data) throws IllegalArgumentException {
         N.checkArgNotNull(data, cs.data);
 
-        return md2(strictUtf8(data));
+        return digestUtf8(getMd2Digest(), data);
     }
 
     /**
@@ -756,7 +756,7 @@ public final class DigestUtil {
      *
      * @param data The data to digest (must not be {@code null})
      * @return MD2 digest as a 32-character lowercase hexadecimal string
-     * @throws IllegalArgumentException if {@code data} is {@code null}
+     * @throws IllegalArgumentException if {@code data} is {@code null}, or if MD2 is not available
      */
     public static String md2Hex(final byte[] data) throws IllegalArgumentException {
         N.checkArgNotNull(data, cs.data);
@@ -779,7 +779,7 @@ public final class DigestUtil {
      *
      * @param data The InputStream to read and digest (must not be {@code null})
      * @return MD2 digest as a 32-character lowercase hexadecimal string
-     * @throws IllegalArgumentException if {@code data} is {@code null}
+     * @throws IllegalArgumentException if {@code data} is {@code null}, or if MD2 is not available
      * @throws IOException if reading bytes from {@code data} fails
      */
     public static String md2Hex(final InputStream data) throws IllegalArgumentException, IOException {
@@ -800,7 +800,8 @@ public final class DigestUtil {
      *
      * @param data The string to digest (must not be {@code null})
      * @return MD2 digest as a 32-character lowercase hexadecimal string
-     * @throws IllegalArgumentException if {@code data} is {@code null} or the text contains an unpaired UTF-16 surrogate
+     * @throws IllegalArgumentException if {@code data} is {@code null}, the text contains an unpaired UTF-16 surrogate,
+     *         or MD2 is not available
      */
     public static String md2Hex(final String data) throws IllegalArgumentException {
         N.checkArgNotNull(data, cs.data);
@@ -870,12 +871,12 @@ public final class DigestUtil {
     public static byte[] md5(final String data) throws IllegalArgumentException {
         N.checkArgNotNull(data, cs.data);
 
-        return md5(strictUtf8(data));
+        return digestUtf8(getMd5Digest(), data);
     }
 
     /**
      * Calculates the MD5 digest of a file's contents and returns it as a 16-byte array.
-     * The file is read completely using a buffered stream.
+     * The file is opened, read to the end in chunks, and closed before returning.
      *
      * <p><strong>WARNING:</strong> MD5 is cryptographically broken. Do NOT use for security purposes.</p>
      *
@@ -1175,7 +1176,7 @@ public final class DigestUtil {
     public static byte[] sha1(final String data) throws IllegalArgumentException {
         N.checkArgNotNull(data, cs.data);
 
-        return sha1(strictUtf8(data));
+        return digestUtf8(getSha1Digest(), data);
     }
 
     /**
@@ -1301,7 +1302,7 @@ public final class DigestUtil {
     public static byte[] sha224(final String data) throws IllegalArgumentException {
         N.checkArgNotNull(data, cs.data);
 
-        return sha224(strictUtf8(data));
+        return digestUtf8(getSha224Digest(), data);
     }
 
     /**
@@ -1418,12 +1419,12 @@ public final class DigestUtil {
     public static byte[] sha256(final String data) throws IllegalArgumentException {
         N.checkArgNotNull(data, cs.data);
 
-        return sha256(strictUtf8(data));
+        return digestUtf8(getSha256Digest(), data);
     }
 
     /**
      * Calculates the SHA-256 digest of a file's contents and returns it as a 32-byte array.
-     * The file is read completely using a buffered stream.
+     * The file is opened, read to the end in chunks, and closed before returning.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1636,7 +1637,7 @@ public final class DigestUtil {
     public static byte[] sha3_224(final String data) throws IllegalArgumentException {
         N.checkArgNotNull(data, cs.data);
 
-        return sha3_224(strictUtf8(data));
+        return digestUtf8(getSha3_224Digest(), data);
     }
 
     /**
@@ -1752,7 +1753,7 @@ public final class DigestUtil {
     public static byte[] sha3_256(final String data) throws IllegalArgumentException {
         N.checkArgNotNull(data, cs.data);
 
-        return sha3_256(strictUtf8(data));
+        return digestUtf8(getSha3_256Digest(), data);
     }
 
     /**
@@ -1868,7 +1869,7 @@ public final class DigestUtil {
     public static byte[] sha3_384(final String data) throws IllegalArgumentException {
         N.checkArgNotNull(data, cs.data);
 
-        return sha3_384(strictUtf8(data));
+        return digestUtf8(getSha3_384Digest(), data);
     }
 
     /**
@@ -1985,7 +1986,7 @@ public final class DigestUtil {
     public static byte[] sha3_512(final String data) throws IllegalArgumentException {
         N.checkArgNotNull(data, cs.data);
 
-        return sha3_512(strictUtf8(data));
+        return digestUtf8(getSha3_512Digest(), data);
     }
 
     /**
@@ -2101,7 +2102,7 @@ public final class DigestUtil {
     public static byte[] sha384(final String data) throws IllegalArgumentException {
         N.checkArgNotNull(data, cs.data);
 
-        return sha384(strictUtf8(data));
+        return digestUtf8(getSha384Digest(), data);
     }
 
     /**
@@ -2218,12 +2219,12 @@ public final class DigestUtil {
     public static byte[] sha512(final String data) throws IllegalArgumentException {
         N.checkArgNotNull(data, cs.data);
 
-        return sha512(strictUtf8(data));
+        return digestUtf8(getSha512Digest(), data);
     }
 
     /**
      * Calculates the SHA-512 digest of a file's contents and returns it as a 64-byte array.
-     * The file is read completely using a buffered stream.
+     * The file is opened, read to the end in chunks, and closed before returning.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2323,7 +2324,7 @@ public final class DigestUtil {
     public static byte[] sha512_224(final String data) throws IllegalArgumentException {
         N.checkArgNotNull(data, cs.data);
 
-        return sha512_224(strictUtf8(data));
+        return digestUtf8(getSha512_224Digest(), data);
     }
 
     /**
@@ -2440,7 +2441,7 @@ public final class DigestUtil {
     public static byte[] sha512_256(final String data) throws IllegalArgumentException {
         N.checkArgNotNull(data, cs.data);
 
-        return sha512_256(strictUtf8(data));
+        return digestUtf8(getSha512_256Digest(), data);
     }
 
     /**
@@ -2748,7 +2749,9 @@ public final class DigestUtil {
         N.checkArgNotNull(digest, cs.digest);
         N.checkArgNotNull(data, cs.data);
 
-        try (BufferedInputStream inputStream = new BufferedInputStream(new FileInputStream(data))) {
+        // updateDigest(MessageDigest, InputStream) already reads in BUFFER_SIZE (8 KB) chunks,
+        // so wrapping in BufferedInputStream would only allocate a second unused 8 KB buffer.
+        try (InputStream inputStream = new FileInputStream(data)) {
             return updateDigest(digest, inputStream);
         }
     }
@@ -2851,7 +2854,7 @@ public final class DigestUtil {
         N.checkArgNotNull(path, cs.path);
         N.checkArgNotNull(options, cs.options);
 
-        try (BufferedInputStream inputStream = new BufferedInputStream(Files.newInputStream(path, options))) {
+        try (InputStream inputStream = Files.newInputStream(path, options)) {
             return updateDigest(digest, inputStream);
         }
     }
@@ -2905,14 +2908,78 @@ public final class DigestUtil {
         N.checkArgNotNull(messageDigest, cs.messageDigest);
         N.checkArgNotNull(valueToDigest, cs.valueToDigest);
 
-        messageDigest.update(strictUtf8(valueToDigest));
+        if (valueToDigest.isEmpty()) {
+            return messageDigest;
+        }
+
+        // updateDigestUtf8 rejects an unpaired surrogate before touching the caller's MessageDigest.
+        updateDigestUtf8(messageDigest, valueToDigest);
         return messageDigest;
     }
 
-    /** Reject malformed UTF-16 before encoding can replace it with the bytes of a different string. */
-    private static byte[] strictUtf8(final String text) {
-        Utf8.encodedLength(text);
-        return Strings.getBytesUtf8(text);
+    private static byte[] digestUtf8(final MessageDigest digest, final String text) {
+        if (!text.isEmpty()) {
+            updateDigestUtf8(digest, text);
+        }
+
+        return digest.digest();
+    }
+
+    private static void validateUtf16Surrogates(final String text) {
+        final int len = text.length();
+
+        for (int i = 0; i < len; i++) {
+            final char c = text.charAt(i);
+
+            if (c >= Character.MIN_SURROGATE && c <= Character.MAX_SURROGATE) {
+                if (!Character.isHighSurrogate(c) || i + 1 >= len || !Character.isLowSurrogate(text.charAt(i + 1))) {
+                    throw new IllegalArgumentException("Unpaired surrogate at index " + i);
+                }
+
+                i++;
+            }
+        }
+    }
+
+    /** Chars encoded per {@code String.getBytes} call for a long string: at most 192 KB of UTF-8 per chunk. */
+    private static final int STRING_CHUNK_CHARS = 1 << 16;
+
+    /**
+     * Feeds the strict UTF-8 encoding of {@code text} into {@code digest}. An unpaired surrogate is rejected with
+     * {@link IllegalArgumentException} before the digest is touched (as r148's {@code Utf8.encodedLength} check did), so
+     * a failure never leaves the caller's digest partly updated. The validated text is then encoded with the JDK's
+     * {@code String.getBytes(UTF_8)} - a plain copy for a Latin-1 string, much faster than encoding char by char - and a
+     * string longer than {@link #STRING_CHUNK_CHARS} is encoded chunk by chunk (never splitting a surrogate pair), so
+     * no O(n) byte[] is allocated for it.
+     */
+    private static void updateDigestUtf8(final MessageDigest digest, final String text) {
+        validateUtf16Surrogates(text);
+
+        final int len = text.length();
+
+        if (len <= STRING_CHUNK_CHARS) {
+            digest.update(text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return;
+        }
+
+        int from = 0;
+
+        while (from < len) {
+            int to = utf8ChunkEnd(from, len);
+
+            // Keep a surrogate pair in one chunk: a chunk ending in a high surrogate would be encoded as '?'.
+            if (to < len && Character.isHighSurrogate(text.charAt(to - 1))) {
+                to--;
+            }
+
+            digest.update(text.substring(from, to).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            from = to;
+        }
+    }
+
+    static int utf8ChunkEnd(final int from, final int length) {
+        // Limit the increment before adding it so the final chunk of a near-2 GiB string stays in range.
+        return from + Math.min(STRING_CHUNK_CHARS, length - from);
     }
 
     /**

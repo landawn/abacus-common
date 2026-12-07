@@ -92,6 +92,46 @@ public class MutableLongType extends NumberType<MutableLong> {
     }
 
     /**
+     * Converts an object to a new {@link MutableLong}.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return a new {@code MutableLong} containing the converted value, or {@code null} if {@code obj} is {@code null}
+     *         or converts to an empty string
+     * @throws NumberFormatException if the string representation of {@code obj} is not a valid integer token
+     * @throws ArithmeticException if the string representation of {@code obj} is outside the {@code long} range
+     */
+    @Override
+    public MutableLong valueOf(final Object obj) throws NumberFormatException, ArithmeticException {
+        if (obj == null) {
+            return null;
+        } else if (obj instanceof MutableLong ml) {
+            return MutableLong.of(ml.value());
+        }
+
+        final Object val = Utils.unwrapValue(obj);
+
+        if (val == Utils.EMPTY_WRAPPER || val == null) {
+            return null;
+        }
+
+        final Object unwrapped = val == Utils.NOT_A_WRAPPER ? obj : val;
+
+        if (unwrapped instanceof MutableLong ml) {
+            return MutableLong.of(ml.value());
+        }
+
+        final Long converted = Utils.tryConvertToLong(unwrapped);
+
+        if (converted != null) {
+            return MutableLong.of(converted);
+        } else if (unwrapped instanceof String str) {
+            return valueOf(str);
+        }
+
+        return super.valueOf(unwrapped);
+    }
+
+    /**
      * Retrieves a long value from the specified column in the {@link ResultSet}
      * and wraps it in a {@link MutableLong}.
      * Returns {@code null} if the column value is SQL {@code NULL} (detected via {@link ResultSet#wasNull()}).

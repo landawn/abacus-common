@@ -780,4 +780,159 @@ public class MultimapTest extends MultimapTestSupport {
         assertEquals(123, mixedValues.get(1));
         assertEquals(true, mixedValues.get(2));
     }
+
+    @Test
+    public void testToMultiset_wrappedBiMapUsesFallbackMap() {
+        final BiMap<String, List<Integer>> biMap = new BiMap<>();
+        biMap.put("a", new ArrayList<>(Arrays.asList(1, 2)));
+        biMap.put("b", new ArrayList<>(Arrays.asList(3, 4)));
+        biMap.put("c", new ArrayList<>(Arrays.asList(5)));
+
+        final ListMultimap<String, Integer> wrapped = ListMultimap.wrap(biMap);
+        wrapped.get("c").clear();
+
+        final Multiset<String> ms = wrapped.toMultiset();
+        assertEquals(2, ms.getCount("a"));
+        assertEquals(2, ms.getCount("b"));
+        assertEquals(0, ms.getCount("c"));
+        assertFalse(ms.contains("c"));
+        assertEquals(4L, ms.sumOfOccurrences());
+
+        final BiMap<String, Set<Integer>> setBiMap = new BiMap<>();
+        setBiMap.put("x", new HashSet<>(Arrays.asList(10)));
+        setBiMap.put("y", new HashSet<>(Arrays.asList(20)));
+        final Multiset<String> setMs = SetMultimap.wrap(setBiMap).toMultiset();
+        assertEquals(1, setMs.getCount("x"));
+        assertEquals(1, setMs.getCount("y"));
+    }
+
+    @Test
+    public void testToMultiset_fallbackMapSumsCollidingKeys() {
+        final Map<String, List<Integer>> syncIdentity = Collections.synchronizedMap(new IdentityHashMap<>());
+        syncIdentity.put(new String("dup"), new ArrayList<>(Arrays.asList(10)));
+        syncIdentity.put(new String("dup"), new ArrayList<>(Arrays.asList(20, 30)));
+
+        final ListMultimap<String, Integer> wrapped = ListMultimap.wrap(syncIdentity);
+        final Multiset<String> ms = wrapped.toMultiset();
+        assertEquals(3, ms.getCount("dup"));
+        assertEquals(1, ms.countOfDistinctElements());
+    }
+
+    @Test
+    public void testAllValues_isEmptyAndForEach_includingExternallyEmptiedKeys() {
+        final ListMultimap<String, Integer> mm = new ListMultimap<>(java.util.LinkedHashMap.class, ArrayList.class);
+        final Collection<Integer> allValues = mm.allValues();
+
+        assertTrue(allValues.isEmpty());
+        assertThrows(NullPointerException.class, () -> allValues.forEach(null));
+
+        mm.putValues("first", Arrays.asList(1, 2));
+        mm.putValues("second", Arrays.asList(3));
+        assertFalse(allValues.isEmpty());
+
+        final List<Integer> visited = new ArrayList<>();
+        allValues.forEach(visited::add);
+        assertEquals(Arrays.asList(1, 2, 3), visited);
+
+        // Externally empty the first bucket while second remains non-empty
+        mm.get("first").clear();
+        assertFalse(allValues.isEmpty());
+        visited.clear();
+        allValues.forEach(visited::add);
+        assertEquals(Arrays.asList(3), visited);
+
+        // Externally empty all buckets
+        mm.get("second").clear();
+        assertTrue(allValues.isEmpty());
+        assertEquals(0, allValues.size());
+    }
+
+    @Test
+    public void testEntryStream_flattenedEntriesAndEmpty() {
+        final ListMultimap<String, Integer> mm = new ListMultimap<>(java.util.LinkedHashMap.class, ArrayList.class);
+        assertEquals(0L, mm.entryStream().count());
+
+        mm.putValues("a", Arrays.asList(1, 2));
+        mm.putValues("b", Arrays.asList(3));
+        mm.get("b").clear();
+        mm.putValues("c", Arrays.asList(4));
+
+        final List<String> pairs = new ArrayList<>();
+        mm.entryStream().forEach((k, v) -> pairs.add(k + "=" + v));
+        assertEquals(Arrays.asList("a=1", "a=2", "c=4"), pairs);
+    }
+
+    @Test
+    public void testComputeAndMerge_absentKeyAndEmptyInputs() {
+        final ListMultimap<String, Integer> mm = CommonUtil.newListMultimap();
+
+        assertNull(mm.computeIfAbsent("absentEmpty", k -> new ArrayList<>()));
+        assertFalse(mm.containsKey("absentEmpty"));
+        assertEquals(Arrays.asList(7, 8), mm.computeIfAbsent("k1", k -> Arrays.asList(7, 8)));
+
+        assertEquals(Arrays.asList(9), mm.compute("k2", (k, old) -> Arrays.asList(9)));
+
+        final java.util.function.BiFunction<List<Integer>, Collection<Integer>, List<Integer>> union = (oldV, newV) -> {
+            final List<Integer> res = new ArrayList<>(oldV);
+            res.addAll(newV);
+            return res;
+        };
+        assertNull(mm.merge("emptyMerge", Collections.<Integer> emptyList(), union));
+        assertFalse(mm.containsKey("emptyMerge"));
+        assertEquals(Arrays.asList(4, 5), mm.merge("k3", Arrays.asList(4, 5), union));
+        assertEquals(Arrays.asList(6), mm.merge("k4", 6, (oldV, e) -> oldV));
+    }
+
+    @Test
+    public void testReplaceValuesIf_emptyAndNoMatchPaths() {
+        final ListMultimap<String, Integer> mm = CommonUtil.newListMultimap();
+        assertFalse(mm.replaceValuesIf((Predicate<String>) k -> true, Collections.emptyList()));
+        assertFalse(mm.replaceValuesIf((Predicate<String>) k -> true, Arrays.asList(1)));
+        assertFalse(mm.replaceValuesIf((BiPredicate<String, List<Integer>>) (k, v) -> true, Collections.emptyList()));
+        assertFalse(mm.replaceValuesIf((BiPredicate<String, List<Integer>>) (k, v) -> true, Arrays.asList(1)));
+
+        mm.putValues("keep", Arrays.asList(1, 2));
+        mm.putValues("drop", Arrays.asList(3));
+        assertFalse(mm.replaceValuesIf((Predicate<String>) k -> k.equals("none"), Collections.emptyList()));
+        assertFalse(mm.replaceValuesIf((BiPredicate<String, List<Integer>>) (k, v) -> v.size() > 10, Collections.emptyList()));
+
+        assertTrue(mm.replaceValuesIf((Predicate<String>) k -> k.equals("drop"), Collections.emptyList()));
+        assertFalse(mm.containsKey("drop"));
+        assertEquals(Arrays.asList(1, 2), mm.get("keep"));
+
+        assertTrue(mm.replaceValuesIf((BiPredicate<String, List<Integer>>) (k, v) -> v.size() == 2, null));
+        assertTrue(mm.isEmpty());
+    }
+
+    @Test
+    public void testPutValuesFromSelfAndAccessOrderedLinkedHashMapView() {
+        final Map<String, List<Integer>> accessOrdered = new java.util.LinkedHashMap<>(16, 0.75f, true);
+        final ListMultimap<String, Integer> mm = ListMultimap.wrap(accessOrdered);
+        mm.put("a", 1);
+        mm.put("b", 2);
+
+        mm.putValues(mm);
+        assertEquals(Arrays.asList(1, 1), mm.get("a"));
+        assertEquals(Arrays.asList(2, 2), mm.get("b"));
+
+        mm.putValues(accessOrdered);
+        assertEquals(Arrays.asList(1, 1, 1, 1), mm.get("a"));
+        assertEquals(Arrays.asList(2, 2, 2, 2), mm.get("b"));
+    }
+
+    @Test
+    public void testCopyOnBiMapBackedBaseMultimapFallsBackToLinkedHashMap() {
+        final Multimap<String, Integer, List<Integer>> mm = new Multimap<>(new BiMap<>(), ArrayList::new);
+        mm.put("a", 1);
+        mm.put("a", 2);
+        mm.put("b", 1);
+        mm.removeEntry("a", 2);
+
+        final Multimap<String, Integer, List<Integer>> copy = mm.copy();
+        assertEquals(mm, copy);
+        assertEquals(Arrays.asList(1), copy.get("a"));
+        assertEquals(Arrays.asList(1), copy.get("b"));
+        copy.put("b", 3);
+        assertEquals(Arrays.asList(1), mm.get("b"));
+    }
 }

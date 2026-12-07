@@ -2709,4 +2709,321 @@ public class TypeFactoryTest extends TestBase {
         assertEquals(List.of("a", "b"), out);
         assertTrue(arrayWildcard.isObjectArray());
     }
+
+    @Test
+    public void testGetTypeForAnonymousAndLocalTypeSubclassesReturnsTypeType() {
+        final String anonName = "AnonTypeLookup_" + System.nanoTime();
+        final Type<String> anonType = new AbstractType<>(anonName) {
+            @Override
+            public Class<String> javaType() {
+                return String.class;
+            }
+
+            @Override
+            public String stringOf(final String x) {
+                return x;
+            }
+
+            @Override
+            public String valueOf(final String str) {
+                return str;
+            }
+        };
+
+        final Type<?> expectedTypeType = TypeFactory.getType(TypeType.TYPE);
+        assertSame(expectedTypeType, TypeFactory.getType(anonType.getClass()));
+        assertEquals(anonName, Type.of(Object.class).stringOf(anonType));
+
+        final String localName = "LocalTypeLookup_" + System.nanoTime();
+        class LocalCustomType extends AbstractType<String> {
+            LocalCustomType() {
+                super(localName);
+            }
+
+            @Override
+            public Class<String> javaType() {
+                return String.class;
+            }
+
+            @Override
+            public String stringOf(final String x) {
+                return x;
+            }
+
+            @Override
+            public String valueOf(final String str) {
+                return str;
+            }
+        }
+
+        final LocalCustomType localType = new LocalCustomType();
+        assertSame(expectedTypeType, TypeFactory.getType(LocalCustomType.class));
+        assertEquals(localName, Type.of(Object.class).stringOf(localType));
+    }
+
+    private interface FallbackProbeBase {
+    }
+
+    private static final class FallbackProbeSub implements FallbackProbeBase {
+    }
+
+    private static final class NonBeanFallbackMarker {
+    }
+
+    private static final class RecursiveFallbackProbeType extends AbstractType<FallbackProbeBase> {
+        RecursiveFallbackProbeType(final String typeName) {
+            super(typeName);
+            TypeFactory.getType(typeName);
+        }
+
+        private RecursiveFallbackProbeType(final String typeName, final boolean registerOnly) {
+            super(typeName);
+        }
+
+        @Override
+        public Class<FallbackProbeBase> javaType() {
+            return FallbackProbeBase.class;
+        }
+
+        @Override
+        public String stringOf(final FallbackProbeBase x) {
+            return x == null ? null : x.toString();
+        }
+
+        @Override
+        public FallbackProbeBase valueOf(final String str) {
+            return null;
+        }
+    }
+
+    @Test
+    public void testFallbackLoopSkipsWrapperTypesAndGuardsRecursiveProbes() {
+        // Populate typePool with multiple wrapper/encoding handlers backed by Object, String, Integer, and Class.
+        // Previously, probing JSONType(String) / XMLType(String) / ClazzType(String) inside the typePool fallback
+        // loop re-entered TypeFactory.getType(typeName) with the same typeName, and catching Throwable swallowed
+        // StackOverflowError at every level — turning 2+ matching entries into an exponential hang.
+        assertEquals(JSONType.class, TypeFactory.getType("JSON<Object>").getClass());
+        assertEquals(XMLType.class, TypeFactory.getType("XML<Object>").getClass());
+        assertEquals(JSONType.class, TypeFactory.getType("JSON<String>").getClass());
+        assertEquals(XMLType.class, TypeFactory.getType("XML<String>").getClass());
+        assertEquals(JSONType.class, TypeFactory.getType("JSON<Integer>").getClass());
+        assertEquals(XMLType.class, TypeFactory.getType("XML<Integer>").getClass());
+        assertEquals(ClazzType.class, TypeFactory.getType("Clazz<Object>").getClass());
+        assertEquals(ClazzType.class, TypeFactory.getType("Clazz<String>").getClass());
+        assertEquals(PasswordType.class, TypeFactory.getType("Password(MD5)").getClass());
+
+        assertThrows(IllegalArgumentException.class, () -> TypeFactory.getType("String(MD5)"));
+        assertNull(TypeFactory.getTypeIfPresent("String(MD5)"));
+        assertThrows(IllegalArgumentException.class, () -> TypeFactory.getType("java.lang.Class(1)"));
+        assertNull(TypeFactory.getTypeIfPresent("java.lang.Class(1)"));
+
+        final Type<NonBeanFallbackMarker> markerType = TypeFactory.getType(NonBeanFallbackMarker.class);
+        assertEquals(ObjectType.class, markerType.getClass());
+        assertSame(NonBeanFallbackMarker.class, markerType.javaType());
+
+        // Even if multiple custom pooled types recursively call TypeFactory.getType(typeName) in their (String)
+        // constructor, the cycle guard aborts the self-recursive probe immediately without StackOverflowError or hang.
+        final String alias1 = "RecursiveProbeA_" + System.nanoTime();
+        final String alias2 = "RecursiveProbeB_" + System.nanoTime();
+        TypeFactory.registerType(alias1, new RecursiveFallbackProbeType(alias1, true));
+        TypeFactory.registerType(alias2, new RecursiveFallbackProbeType(alias2, true));
+
+        final String invalidSubDecl = FallbackProbeSub.class.getName() + "(bad)";
+        assertThrows(IllegalArgumentException.class, () -> TypeFactory.getType(invalidSubDecl));
+        assertNull(TypeFactory.getTypeIfPresent(invalidSubDecl));
+
+        final Type<FallbackProbeSub> subType = TypeFactory.getType(FallbackProbeSub.class);
+        assertEquals(ObjectType.class, subType.getClass());
+        assertSame(FallbackProbeSub.class, subType.javaType());
+    }
+
+    private static final class CustomCanonicalBoundType {
+        final String v;
+
+        CustomCanonicalBoundType(final String v) {
+            this.v = v;
+        }
+    }
+
+    public static class GenericOwnerBox<T> {
+        private T value;
+
+        public T getValue() {
+            return value;
+        }
+
+        public void setValue(final T value) {
+            this.value = value;
+        }
+    }
+
+    @Test
+    public void testWave4TypeFactoryAndAbstractTypeFixes() throws Exception {
+        // bool[] -> PrimitiveBooleanArrayType, JSON<int>[] -> IAE
+        assertEquals(PrimitiveBooleanArrayType.class, TypeFactory.getType("bool[]").getClass());
+        assertThrows(IllegalArgumentException.class, () -> TypeFactory.getType("JSON<int>[]"));
+
+        // ObjectArrayType rejects primitive component type
+        assertThrows(IllegalArgumentException.class, () -> new ObjectArrayType<>(TypeFactory.getType("int")));
+
+        // registerType(canonicalName, cls, ...) binds javaType2TypeCache too
+        final String canonicalName = CustomCanonicalBoundType.class.getCanonicalName();
+        TypeFactory.registerType(canonicalName, CustomCanonicalBoundType.class, x -> x == null ? null : x.v,
+                s -> s == null ? null : new CustomCanonicalBoundType(s));
+        assertSame(TypeFactory.getType(canonicalName), TypeFactory.getType(CustomCanonicalBoundType.class));
+
+        // Non-generic built-ins reject type arguments; ? super validates lower bound; Unicode blank rejected
+        assertThrows(IllegalArgumentException.class, () -> TypeFactory.getType("Integer<String>"));
+        assertThrows(IllegalArgumentException.class, () -> TypeFactory.getType("String<Integer>"));
+        assertThrows(IllegalArgumentException.class, () -> TypeFactory.getType("int<String>"));
+        assertThrows(IllegalArgumentException.class, () -> TypeFactory.getType("? super Map<String>"));
+        // trim() as in r148: a Unicode space is not removed, so "\u3000" is an (unknown) type name, not a blank one.
+        assertEquals(ObjectType.class, TypeFactory.getType("\u3000").getClass());
+        assertThrows(IllegalArgumentException.class, () -> TypeFactory.getType("org.joda.time.DateTime(bad)"));
+
+        // Generic bean with Map.ImmutableEntry<String, Integer> and raw JSON type argument
+        assertNotNull(TypeFactory.getType(GenericOwnerBox.class.getCanonicalName() + "<Map.ImmutableEntry<String, Integer>>"));
+        assertNotNull(TypeFactory.getType(GenericOwnerBox.class.getCanonicalName() + "<JSON>"));
+
+        // Anonymous Blob/Clob/Reader subclasses produce non-empty type name
+        final java.io.Reader anonReader = new java.io.StringReader("x") {
+        };
+        assertFalse(TypeFactory.getType(anonReader.getClass()).name().isEmpty());
+        final java.sql.Blob anonBlob = new javax.sql.rowset.serial.SerialBlob(new byte[] { 1 }) {
+            private static final long serialVersionUID = 1L;
+        };
+        assertFalse(TypeFactory.getType(anonBlob.getClass()).name().isEmpty());
+        final java.sql.Clob anonClob = new javax.sql.rowset.serial.SerialClob("x".toCharArray()) {
+            private static final long serialVersionUID = 1L;
+        };
+        assertFalse(TypeFactory.getType(anonClob.getClass()).name().isEmpty());
+
+        // AbstractType.deepToString handles cyclic Object[] via ObjectType without StackOverflowError
+        final Object[] cyclic = new Object[1];
+        cyclic[0] = cyclic;
+        assertEquals("[[...]]", TypeFactory.getType(Object.class).deepToString(cyclic));
+
+        // AbstractType.serializeTo writes unquoted null when stringOf returns null
+        final AbstractType<Object> nullStringType = new AbstractType<>("NullStringTestType") {
+            @Override
+            public Class<Object> javaType() {
+                return Object.class;
+            }
+
+            @Override
+            public String stringOf(final Object x) {
+                return null;
+            }
+
+            @Override
+            public Object valueOf(final String str) {
+                return null;
+            }
+        };
+        final com.landawn.abacus.util.BufferedJsonWriter writer = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            nullStringType.serializeTo(writer, new Object(), com.landawn.abacus.parser.JsonSerConfig.create().setStringQuotation('"'));
+            assertEquals("null", writer.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(writer);
+        }
+
+        // AbstractType.calculateBufferSize guards non-positive arguments
+        assertEquals(0, AbstractType.calculateBufferSize(-1, 5));
+        assertEquals(0, AbstractType.calculateBufferSize(5, -1));
+        assertEquals(0, AbstractType.calculateBufferSize(5, 0));
+    }
+
+    public static class CustomMoney {
+        public final int cents;
+
+        public CustomMoney(final int cents) {
+            this.cents = cents;
+        }
+    }
+
+    public static class NamedCustomMoneyType extends AbstractType<CustomMoney> {
+        public NamedCustomMoneyType() {
+            super("NamedCustomMoneyType");
+        }
+
+        @Override
+        public Class<CustomMoney> javaType() {
+            return CustomMoney.class;
+        }
+
+        @Override
+        public String stringOf(final CustomMoney x) {
+            return x == null ? null : Integer.toString(x.cents);
+        }
+
+        @Override
+        public CustomMoney valueOf(final String str) {
+            return str == null ? null : new CustomMoney(Integer.parseInt(str));
+        }
+    }
+
+    public static class NamedArgOnlyCustomType extends AbstractType<CustomMoney> {
+        public NamedArgOnlyCustomType(final String arg) {
+            super("NamedArgOnlyCustomType(" + arg + ")");
+        }
+
+        @Override
+        public Class<CustomMoney> javaType() {
+            return CustomMoney.class;
+        }
+
+        @Override
+        public String stringOf(final CustomMoney x) {
+            return x == null ? null : Integer.toString(x.cents);
+        }
+
+        @Override
+        public CustomMoney valueOf(final String str) {
+            return str == null ? null : new CustomMoney(Integer.parseInt(str));
+        }
+    }
+
+    @Test
+    public void testReviewS11_beanArityValidationMultimapShorthandTypeSubclassAndWriteStringBounds() throws Exception {
+        // S11-01: Wrong type-argument arity or invalid nested arguments on beans throw IllegalArgumentException
+        assertThrows(IllegalArgumentException.class, () -> TypeFactory.getType(StringFirstArrayFields.class.getCanonicalName() + "<String>"));
+        assertThrows(IllegalArgumentException.class, () -> TypeFactory.getType(GenericOwnerBox.class.getCanonicalName() + "<String, Integer>"));
+        assertThrows(IllegalArgumentException.class, () -> TypeFactory.getType(GenericOwnerBox.class.getCanonicalName() + "<Map<String>>"));
+        assertThrows(IllegalArgumentException.class, () -> TypeFactory.getType(GenericOwnerBox.class.getCanonicalName() + "<String(MD5)>"));
+        assertThrows(IllegalArgumentException.class, () -> TypeFactory.getType(GenericOwnerBox.class.getCanonicalName() + "<Clazz<com.nosuch.Missing>>"));
+
+        // S11-04: 2-arg Multimap<K, V> shorthand inside a generic bean preserves parameterized reflection metadata
+        final Type<GenericOwnerBox<com.landawn.abacus.util.Multimap<String, Integer, List<Integer>>>> mmBeanType = TypeFactory
+                .getType(GenericOwnerBox.class.getCanonicalName() + "<Multimap<String, List<Integer>>>");
+        assertTrue(mmBeanType.isParameterizedType());
+        final GenericOwnerBox<com.landawn.abacus.util.Multimap<String, Integer, List<Integer>>> mmBean = com.landawn.abacus.util.N
+                .fromJson("{\"value\":{\"a\":[1,2]}}", mmBeanType);
+        assertNotNull(mmBean.getValue());
+        assertEquals(List.of(1, 2), mmBean.getValue().get("a"));
+
+        // S11-05: AbstractType and named custom Type subclasses resolve to TypeType via getType(Class) / getType(reflect.Type)
+        // without shadowing getType(String) custom handler instantiation.
+        assertSame(TypeFactory.getType(Type.class), TypeFactory.getType(AbstractType.class));
+        assertSame(TypeFactory.getType(Type.class), TypeFactory.getType(new com.landawn.abacus.util.TypeReference<AbstractType<String>>() {
+        }.javaType()));
+        assertSame(TypeFactory.getType(Type.class), TypeFactory.getType(NamedCustomMoneyType.class));
+        assertSame(TypeFactory.getType(Type.class), TypeFactory.getType(NamedArgOnlyCustomType.class));
+
+        final NamedCustomMoneyType moneyHandler = new NamedCustomMoneyType();
+        assertEquals("NamedCustomMoneyType", TypeFactory.getType(Object.class).stringOf(moneyHandler));
+        assertTrue(TypeFactory.<CustomMoney> getType(NamedCustomMoneyType.class.getCanonicalName()) instanceof NamedCustomMoneyType);
+        assertTrue(TypeFactory.<CustomMoney> getType(NamedArgOnlyCustomType.class.getCanonicalName() + "(\"USD\")") instanceof NamedArgOnlyCustomType);
+
+        // S11-09: Utils.writeStringContent validates char[] offset/length upfront before writing partial single-quote escapes
+        final com.landawn.abacus.util.BufferedJsonWriter bw = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            assertThrows(IndexOutOfBoundsException.class, () -> Utils.writeStringContent(bw, "a'b".toCharArray(), 0, 10, '\''));
+            assertEquals("", bw.toString());
+            assertThrows(IndexOutOfBoundsException.class, () -> Utils.writeStringContent(bw, "a'b".toCharArray(), 1, Integer.MAX_VALUE, '\''));
+            assertEquals("", bw.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(bw);
+        }
+    }
 }

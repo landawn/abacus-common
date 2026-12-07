@@ -130,8 +130,8 @@ public class URIType extends AbstractType<URI> {
      * }</pre>
      *
      * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
+     * a value of this type ({@code null} yields {@code null}, while {@code ""} yields {@code URI.create("")}).
+     * Strings produced by {@link Object#toString()} on arbitrary types are not guaranteed to be parseable in this way.</p>
      *
      * @param str the string to convert to a URI
      * @return a URI instance created from the string, or {@code null} if the string is {@code null}
@@ -147,6 +147,20 @@ public class URIType extends AbstractType<URI> {
         }
 
         return java.net.URI.create(str); // NOSONAR
+    }
+
+    /**
+     * Converts an object to a {@link URI}, returning an existing {@code URI} instance unchanged.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return the same {@code URI} if {@code obj} is already a {@code URI}, a parsed {@code URI} otherwise,
+     *         or {@code null} if {@code obj} is {@code null}
+     * @throws IllegalArgumentException if the string representation violates RFC 2396 URI syntax rules
+     */
+    @MayReturnNull
+    @Override
+    public URI valueOf(final Object obj) throws IllegalArgumentException {
+        return obj instanceof URI uri ? uri : super.valueOf(obj);
     }
 
     /**

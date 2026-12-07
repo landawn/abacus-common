@@ -126,6 +126,7 @@ public class PropertiesUtilTest extends TestBase {
 
     @AfterEach
     public void tearDown() {
+        PropertiesUtil.stopAllAutoRefresh();
     }
 
     @Test
@@ -2810,5 +2811,314 @@ public class PropertiesUtilTest extends TestBase {
         final Object items = props.get("items");
         assertTrue(items instanceof Map);
         assertEquals(Map.of("k", "v"), items);
+    }
+
+    @Test
+    public void testXmlToJavaRejectsDisallowedTypeAttribute() throws IOException {
+        final String propertyName = "abacus.xml.allowTypeAttrClassForName";
+        final String previousValue = System.getProperty(propertyName);
+        final Path srcPath = Files.createDirectories(tempDir.resolve("src-disallowed-type"));
+
+        try {
+            System.setProperty(propertyName, "false");
+            final String xml = "<config><value type=\"java.lang.ProcessBuilder\">ignored</value></config>";
+
+            assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.xmlToJava(xml, srcPath.toString(), "com.disallowed", "DisallowedConfig", false));
+            assertFalse(srcPath.resolve("com/disallowed/DisallowedConfig.java").toFile().exists());
+        } finally {
+            if (previousValue == null) {
+                System.clearProperty(propertyName);
+            } else {
+                System.setProperty(propertyName, previousValue);
+            }
+        }
+    }
+
+    @Test
+    public void testXmlToJavaAcceptsWhitespaceTrimmedPropertiesTypeAttr() throws IOException {
+        final Path srcPath = Files.createDirectories(tempDir.resolve("src-trimmed-props"));
+        final String xml = "<config><nested type=\" Properties \"></nested><port type=\" int \">8080</port></config>";
+
+        PropertiesUtil.xmlToJava(xml, srcPath.toString(), "com.trimmed", "TrimmedConfig", false);
+
+        final Path generated = srcPath.resolve("com/trimmed/TrimmedConfig.java");
+        assertTrue(Files.exists(generated));
+        final String content = Files.readString(generated, StandardCharsets.UTF_8);
+        assertTrue(content.contains("public com.landawn.abacus.util.Properties<java.lang.String, java.lang.Object> getNested()"), content);
+        assertTrue(content.contains("public int getPort()"), content);
+    }
+
+    @Test
+    public void testLoadFromXmlAutoRefreshNullTargetClassSharesRegistrationWithPropertiesClass() {
+        final Properties<String, Object> fromNullClass = PropertiesUtil.loadFromXml(testXmlFile, true, null);
+        final Properties<String, Object> fromDefault = PropertiesUtil.loadFromXml(testXmlFile, true);
+
+        assertSame(fromNullClass, fromDefault);
+    }
+
+    @Test
+    public void testStopAutoRefreshAndStopAllAutoRefresh() throws IOException {
+        PropertiesUtil.stopAllAutoRefresh();
+        assertEquals(0, PropertiesUtil.stopAllAutoRefresh());
+
+        final File f1 = tempDir.resolve("stop1.properties").toFile();
+        final File f2 = tempDir.resolve("stop2.properties").toFile();
+        Files.writeString(f1.toPath(), "a=1\n", StandardCharsets.ISO_8859_1);
+        Files.writeString(f2.toPath(), "b=2\n", StandardCharsets.ISO_8859_1);
+
+        final Properties<String, String> p1 = PropertiesUtil.load(f1, true);
+        PropertiesUtil.load(f2, true);
+
+        assertTrue(PropertiesUtil.stopAutoRefresh(f1));
+        assertFalse(PropertiesUtil.stopAutoRefresh(f1));
+        assertNotSame(p1, PropertiesUtil.load(f1, true));
+        assertEquals(2, PropertiesUtil.stopAllAutoRefresh());
+    }
+
+    public static class NestedXmlChildBean {
+        private String host;
+
+        public String getHost() {
+            return host;
+        }
+
+        public void setHost(final String host) {
+            this.host = host;
+        }
+    }
+
+    public static class XmlTargetWithBeanAndImmutableContainers extends Properties<String, Object> {
+        private NestedXmlChildBean db;
+        private List<String> tags = List.of("initial");
+        private Map<String, String> labels = java.util.Collections.unmodifiableMap(Map.of("old", "v"));
+
+        public NestedXmlChildBean getDb() {
+            return db;
+        }
+
+        public void setDb(final NestedXmlChildBean db) {
+            this.db = db;
+        }
+
+        public List<String> getTags() {
+            return tags;
+        }
+
+        public void setTags(final List<String> tags) {
+            this.tags = tags;
+        }
+
+        public Map<String, String> getLabels() {
+            return labels;
+        }
+
+        public void setLabels(final Map<String, String> labels) {
+            this.labels = labels;
+        }
+    }
+
+    @Test
+    public void testFindFileInDirTrailingSeparatorsDotDotNamesAndLoadFromXmlNestedBeanAndUnmodifiableContainers() throws IOException {
+        final File subSlash = new File(tempDir.toFile(), "cfgSub");
+        assertTrue(subSlash.mkdirs());
+        assertEquals(subSlash.getCanonicalFile(), PropertiesUtil.findFileInDir("cfgSub/", tempDir.toFile(), true).getCanonicalFile());
+        assertEquals(subSlash.getCanonicalFile(), PropertiesUtil.findFileInDir("cfgSub\\", tempDir.toFile(), true).getCanonicalFile());
+
+        final File dotDotNamedDir = new File(tempDir.toFile(), "..foo");
+        assertTrue(dotDotNamedDir.mkdirs());
+        final File dotDotProp = new File(dotDotNamedDir, "app.properties");
+        Files.writeString(dotDotProp.toPath(), "k=v\n", StandardCharsets.ISO_8859_1);
+        assertEquals(dotDotProp.getCanonicalFile(), PropertiesUtil.findFileInDir("..foo/app.properties", tempDir.toFile(), false).getCanonicalFile());
+
+        final String xml = "<root>" + "<db><host>db.local</host></db>" + "<tags type=\"List&lt;String&gt;\">[&quot;t1&quot;,&quot;t2&quot;]</tags>"
+                + "<labels type=\"Map&lt;String, String&gt;\">{&quot;env&quot;:&quot;prod&quot;}</labels>" + "</root>";
+        final XmlTargetWithBeanAndImmutableContainers loaded = PropertiesUtil.loadFromXml(new java.io.StringReader(xml),
+                XmlTargetWithBeanAndImmutableContainers.class);
+        assertNotNull(loaded.getDb());
+        assertEquals("db.local", loaded.getDb().getHost());
+        assertEquals(List.of("t1", "t2"), loaded.getTags());
+        assertEquals(Map.of("env", "prod"), loaded.getLabels());
+    }
+
+    @Test
+    public void testStoreAndStoreToXmlValidateNullArgumentsUpFront() {
+        final Properties<String, Object> withNullValue = new Properties<>();
+        withNullValue.put("nullableKey", null);
+        final File outFile = tempDir.resolve("out.properties").toFile();
+
+        assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.store(null, "c", outFile));
+        assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.store(null, "c", new ByteArrayOutputStream()));
+        assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.store(null, "c", new StringWriter()));
+        assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.store(withNullValue, "c", (File) null));
+        assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.store(withNullValue, "c", (java.io.OutputStream) null));
+        assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.store(withNullValue, "c", (java.io.Writer) null));
+
+        assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.storeToXml(null, "root", false, outFile));
+        assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.storeToXml(null, "root", false, new ByteArrayOutputStream()));
+        assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.storeToXml(null, "root", false, new StringWriter()));
+        // storeToXml accepts a null value, so the ordering is checked with what its validation does reject (a null key with a
+        // value, NullPointerException): the null output is still reported first.
+        final Properties<String, Object> xmlInvalid = new Properties<>();
+        xmlInvalid.put(null, "v");
+        assertThrows(NullPointerException.class, () -> PropertiesUtil.storeToXml(xmlInvalid, "root", false, new StringWriter()));
+        assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.storeToXml(xmlInvalid, "root", false, (File) null));
+        assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.storeToXml(xmlInvalid, "root", false, (java.io.OutputStream) null));
+        assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.storeToXml(xmlInvalid, "root", false, (java.io.Writer) null));
+        assertThrows(NullPointerException.class, () -> PropertiesUtil.store(withNullValue, "c", new StringWriter()));
+    }
+
+    @Test
+    public void testStoreToXmlResetsBufferedWriterOnFailureWithoutFlushingPartialOutputOrMaskingPrimaryException() {
+        final Properties<String, Object> failingProps = new Properties<>();
+        failingProps.put("ok", "1");
+        failingProps.put("bad", new Object() {
+            @Override
+            public String toString() {
+                throw new IllegalStateException("serialize boom");
+            }
+        });
+
+        final StringWriter partialWriter = new StringWriter();
+        final IllegalStateException ex1 = assertThrows(IllegalStateException.class,
+                () -> PropertiesUtil.storeToXml(failingProps, "root", false, partialWriter));
+        assertEquals("serialize boom", ex1.getMessage());
+        assertEquals("", partialWriter.toString());
+
+        final java.io.Writer rejectingWriter = new java.io.Writer() {
+            @Override
+            public void write(final char[] cbuf, final int off, final int len) throws IOException {
+                throw new IOException("target write failed");
+            }
+
+            @Override
+            public void flush() throws IOException {
+                throw new IOException("target flush failed");
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        final IllegalStateException ex2 = assertThrows(IllegalStateException.class,
+                () -> PropertiesUtil.storeToXml(failingProps, "root", false, rejectingWriter));
+        assertEquals("serialize boom", ex2.getMessage());
+
+        final Properties<String, Object> cleanProps = new Properties<>();
+        cleanProps.put("ok", "1");
+        assertThrows(UncheckedIOException.class, () -> PropertiesUtil.storeToXml(cleanProps, "root", false, rejectingWriter));
+
+        final StringWriter cleanWriter = new StringWriter();
+        PropertiesUtil.storeToXml(cleanProps, "root", false, cleanWriter);
+        assertEquals("<?xml version=\"1.0\" encoding=\"UTF-8\"?><root><ok>1</ok></root>", cleanWriter.toString());
+    }
+
+    @Test
+    public void testLoadFromXmlIgnoresTypeAttributeOnNestedElementNodes() {
+        // Owner decision 2026-11-28 (r162 behaviour): a type attribute on an element (nested) node is ignored by loadFromXml,
+        // so legacy files carrying one still load; only text nodes are checked against the type allowlist.
+        final String srcDir = tempDir.resolve("gen-src").toFile().getAbsolutePath();
+        final String[] typedElementDocs = { "<root><section type=\"   \"><k>v</k></section></root>",
+                "<root><section type=\"com.evil.Gadget\"><k>v</k></section></root>", "<root><section type=\"List\"><k>v</k></section></root>",
+                "<root><section type=\"java.util.Properties\"><k>v</k></section></root>", "<root><section type=\"Properties\"><k>v</k></section></root>" };
+
+        for (final String xml : typedElementDocs) {
+            final Properties<String, Object> loaded = PropertiesUtil.loadFromXml(new StringReader(xml));
+            assertTrue(loaded.get("section") instanceof Properties, xml);
+            assertEquals("v", ((Properties<?, ?>) loaded.get("section")).get("k"), xml);
+        }
+
+        assertDoesNotThrow(
+                () -> PropertiesUtil.xmlToJava("<root><section type=\"Properties\"><k>v</k></section></root>", srcDir, "testpkg", "ValidGeneratedCfg", false));
+    }
+
+    @Test
+    public void testFindFileRelativeToExistingAbsoluteDirectoryReturnsNull() throws IOException {
+        final File sourceDir = tempDir.resolve("srcDir").toFile();
+        final File otherDir = tempDir.resolve("otherDir").toFile();
+        assertTrue(sourceDir.mkdirs());
+        assertTrue(otherDir.mkdirs());
+
+        final File sourceFile = new File(sourceDir, "main.xml");
+        Files.writeString(sourceFile.toPath(), "<root/>", StandardCharsets.UTF_8);
+
+        // Same simple name "sharedName": an existing directory under otherDir, and a regular file under sourceDir.
+        final File absTargetDir = new File(otherDir, "sharedName");
+        assertTrue(absTargetDir.mkdirs());
+        final File sameNameSiblingFile = new File(sourceDir, "sharedName");
+        Files.writeString(sameNameSiblingFile.toPath(), "k=v\n", StandardCharsets.UTF_8);
+
+        assertNull(PropertiesUtil.findFileRelativeTo(sourceFile, absTargetDir.getAbsolutePath()));
+
+        final File absTargetFile = new File(otherDir, "exact.properties");
+        Files.writeString(absTargetFile.toPath(), "a=b\n", StandardCharsets.UTF_8);
+        assertEquals(absTargetFile, PropertiesUtil.findFileRelativeTo(sourceFile, absTargetFile.getAbsolutePath()));
+    }
+
+    @Test
+    public void testXmlToJavaDeclaresAPropertiesTypeAttributeWithItsTypeArgumentsShortOrQualified() throws IOException {
+        // type="Properties" and the fully qualified type="com.landawn.abacus.util.Properties" both declare the nested
+        // property as Properties<java.lang.String, java.lang.Object> in the generated source. The qualified name is not on
+        // the XML type allowlist (rejected by default), so it is resolved only with the trusted-legacy switch on.
+        final java.nio.file.Path srcDir = tempDir.resolve("gen-props-type");
+        final String qualified = "com.landawn.abacus.util.Properties";
+
+        assertThrows(IllegalArgumentException.class, () -> PropertiesUtil.xmlToJava("<root><section type=\"" + qualified + "\"><k>v</k></section></root>",
+                srcDir.toString(), "testpkg", "RejectedTypeCfg", false));
+
+        final String switchName = "abacus.xml.allowTypeAttrClassForName";
+        final String previous = System.getProperty(switchName);
+
+        try {
+            for (final String[] c : new String[][] { { "Properties", "ShortTypeCfg", "false" }, { qualified, "QualifiedTypeCfg", "true" } }) {
+                System.setProperty(switchName, c[2]);
+                PropertiesUtil.xmlToJava("<root><section type=\"" + c[0] + "\"><k>v</k></section></root>", srcDir.toString(), "testpkg", c[1], false);
+
+                final java.nio.file.Path generated = srcDir.resolve("testpkg").resolve(c[1] + ".java");
+                assertTrue(Files.exists(generated), generated.toString());
+                final String source = Files.readString(generated, StandardCharsets.UTF_8);
+                assertTrue(source.contains("Properties<java.lang.String, java.lang.Object>"), c[0] + ":\n" + source);
+            }
+        } finally {
+            if (previous == null) {
+                System.clearProperty(switchName);
+            } else {
+                System.setProperty(switchName, previous);
+            }
+        }
+    }
+
+    @Test
+    public void testFindFileInDirKeepsLiteralEncodedSpaceInDirectoryName() throws IOException {
+        final File directory = Files.createDirectory(tempDir.resolve("team%20settings")).toFile();
+        final File target = Files.createFile(directory.toPath().resolve("app.properties")).toFile();
+
+        assertEquals(target, PropertiesUtil.findFileInDir("team%20settings/app.properties", tempDir.toFile(), false));
+        assertNull(PropertiesUtil.findFileInDir("team settings/app.properties", tempDir.toFile(), false));
+        assertEquals(directory, PropertiesUtil.findFileInDir("team%20settings" + "/\\".repeat(1000), tempDir.toFile(), true));
+    }
+
+    @Test
+    public void testFindFileInDirNormalizesDotAndParentSegmentsAndXmlToJavaRejectsCapitalizationCollisions() throws IOException {
+        final java.nio.file.Path root = tempDir.resolve("find-norm");
+        final java.nio.file.Path sub = root.resolve("a").resolve("b");
+        Files.createDirectories(sub);
+        final File target = sub.resolve("app.properties").toFile();
+        Files.writeString(target.toPath(), "k=v\n", StandardCharsets.UTF_8);
+
+        assertEquals(target, PropertiesUtil.findFileInDir("../b/app.properties", root.toFile(), false));
+        assertEquals(target, PropertiesUtil.findFileInDir(".././b/app.properties", root.toFile(), false));
+        assertEquals(target, PropertiesUtil.findFileInDir("a/./b/app.properties", root.toFile(), false));
+        assertEquals(target, PropertiesUtil.findFileInDir("a//b/app.properties", root.toFile(), false));
+        assertNull(PropertiesUtil.findFileInDir("..foo/app.properties", root.toFile(), false));
+
+        final String collidingXml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><config><\u00DFeta>1</\u00DFeta><sseta>2</sseta></config>";
+        final java.nio.file.Path outDir = tempDir.resolve("gen-collide");
+        assertThrows(RuntimeException.class, () -> PropertiesUtil.xmlToJava(collidingXml, outDir.toString(), "testpkg", "CollidingCfg", false));
+        assertFalse(Files.exists(outDir.resolve("testpkg").resolve("CollidingCfg.java")));
+
+        final Properties<String, Object> loaded = PropertiesUtil.loadFromXml(new StringReader(collidingXml));
+        assertEquals("1", loaded.get("\u00DFeta"));
+        assertEquals("2", loaded.get("sseta"));
     }
 }

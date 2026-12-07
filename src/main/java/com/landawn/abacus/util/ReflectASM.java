@@ -14,10 +14,12 @@
 
 package com.landawn.abacus.util;
 
+import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -55,7 +57,7 @@ import com.landawn.abacus.annotation.MayReturnNull;
  *   <li>Cannot access private fields or methods</li>
  *   <li>Can read, but cannot assign, final fields; an assignment attempt throws
  *       {@link IllegalAccessError}, which is an {@code Error} rather than a {@code RuntimeException}</li>
- *   <li>Requires public no-argument constructor for instantiation</li>
+ *   <li>Requires an accessible non-private no-argument constructor for instantiation</li>
  *   <li>Initial setup has overhead due to bytecode generation</li>
  * </ul>
  *
@@ -111,6 +113,20 @@ final class ReflectASM<T> {
         }
     };
 
+    private static final ClassValue<Map<Field, Integer>> FIELD_INDEXES_BY_FIELD = new ClassValue<>() {
+        @Override
+        protected Map<Field, Integer> computeValue(final Class<?> type) {
+            final Field[] fields = FIELD_ACCESS_CACHE.get(type).getFields();
+            final Map<Field, Integer> result = N.newHashMap(fields.length);
+
+            for (int i = 0, n = fields.length; i < n; i++) {
+                result.put(fields[i], i);
+            }
+
+            return result;
+        }
+    };
+
     private static final ClassValue<ConstructorAccess<?>> CONSTRUCTOR_ACCESS_CACHE = new ClassValue<>() {
         @Override
         protected ConstructorAccess<?> computeValue(final Class<?> type) {
@@ -135,7 +151,14 @@ final class ReflectASM<T> {
     private static final ClassValue<Map<String, int[]>> METHOD_INDEXES_BY_NAME = new ClassValue<>() {
         @Override
         protected Map<String, int[]> computeValue(final Class<?> type) {
-            final String[] methodNames = METHOD_ACCESS_CACHE.get(type).getMethodNames();
+            final String[] methodNames;
+
+            try {
+                methodNames = METHOD_ACCESS_CACHE.get(type).getMethodNames();
+            } catch (final RuntimeException | LinkageError e) {
+                return Collections.emptyMap();
+            }
+
             final Map<String, int[]> result = new HashMap<>();
 
             for (int i = 0, n = methodNames.length; i < n; i++) {
@@ -213,17 +236,36 @@ final class ReflectASM<T> {
                 type = type.getComponentType();
             }
 
+            if (type.isPrimitive()) {
+                return true;
+            }
+
             // Accessors may live in a separate unnamed module. Exports to the library's module alone do not
             // grant them access, so qualified exports (including ALL-UNNAMED) conservatively use reflection.
             // isExported also accepts packages opened unconditionally, which are exported at runtime.
-            return type.isPrimitive() || Modifier.isPublic(type.getModifiers()) && type.getModule().isExported(type.getPackageName());
+            if (!type.getModule().isExported(type.getPackageName())) {
+                return false;
+            }
+
+            // Check actual JVM classfile ACC_PUBLIC accessibility via publicLookup() rather than Class#getModifiers()
+            // or getEnclosingClass() (which reads InnerClasses metadata and fails on isolated custom ClassLoaders).
+            try {
+                MethodHandles.publicLookup().accessClass(type);
+                return true;
+            } catch (final IllegalAccessException | LinkageError e) {
+                return false;
+            }
         }
     };
 
     /**
-     * Whether {@code type} (the ultimate component type, for an array) is primitive or public and exported to all
-     * modules at runtime. The metadata is cached so repeated field and method access does not inspect module
-     * exports. If an export is added later, a cached rejection merely retains the safe reflection fallback.
+     * Whether {@code type} (the ultimate component type, for an array) is primitive or has JVM-level public
+     * accessibility (verified via {@link MethodHandles#publicLookup()}) in a package exported to all modules at
+     * runtime. Note that {@code publicLookup().accessClass(type)} checks the JVM classfile {@code ACC_PUBLIC} flag
+     * on {@code type} itself rather than walking enclosing classes, so a {@code public} nested class inside a
+     * non-public enclosing class is considered accessible. The metadata is cached so repeated field and method
+     * access does not inspect module exports. If an export is added later, a cached rejection merely retains the
+     * safe reflection fallback.
      *
      * @param type the type to check
      * @return {@code true} if the generated accessor can use the type without package or qualified module access
@@ -292,13 +334,13 @@ final class ReflectASM<T> {
      * }</pre>
      *
      * @param <T> the type of the class
-     * @param className the fully qualified name of the class; must not be {@code null}
+     * @param className the fully qualified name of the class; must not be {@code null} or empty
      * @return a ReflectASM instance for the specified class
-     * @throws IllegalArgumentException if {@code className} is {@code null}, or if the class with the given name cannot be located.
+     * @throws IllegalArgumentException if {@code className} is {@code null} or empty, or if the class with the given name cannot be located.
      * @see ClassUtil#forName(String)
      */
     public static <T> ReflectASM<T> on(final String className) throws IllegalArgumentException {
-        N.checkArgNotNull(className, cs.className);
+        N.checkArgNotEmpty(className, cs.className);
 
         return on(ClassUtil.forName(className));
     }
@@ -372,7 +414,7 @@ final class ReflectASM<T> {
 
     /**
      * Creates a new instance of the class associated with this ReflectASM object.
-     * The class must have a public no-argument constructor.
+     * The class must have an accessible non-private no-argument constructor.
      *
      * <p>This method uses bytecode generation for faster instantiation compared to
      * standard reflection. The generated constructor accessor is cached for reuse.</p>
@@ -400,7 +442,7 @@ final class ReflectASM<T> {
      * exceptions propagate unchanged, including checked exceptions that are not declared by the accessor API.</p>
      *
      * @return a new ReflectASM instance wrapping the newly created object
-     * @throws RuntimeException if constructor access cannot be created, no accessible nonprivate no-argument constructor exists, or the constructor throws an unchecked exception
+     * @throws RuntimeException if constructor access cannot be created, no accessible non-private no-argument constructor exists, or the constructor throws an unchecked exception
      * @throws InstantiationError if the represented class is abstract
      */
     public ReflectASM<T> newInstance() throws RuntimeException, InstantiationError { //NOSONAR
@@ -471,12 +513,13 @@ final class ReflectASM<T> {
      *
      * @param <V> the expected type of the field value
      * @param fieldName the name of the field to access; must not be {@code null}
-     * @return the value of the field, cast to type {@code V}
+     * @return the value of the field cast to type {@code V}, or {@code null} if the field value is {@code null}
      * @throws IllegalArgumentException if {@code fieldName} is {@code null}
      * @throws RuntimeException if the field does not exist or cannot be accessed (e.g., it is
      *         private or static)
      * @throws NullPointerException if a field is accessed without an instance
      */
+    @MayReturnNull
     public <V> V get(final String fieldName) throws IllegalArgumentException, RuntimeException, NullPointerException {
         N.checkArgNotNull(fieldName, cs.fieldName);
 
@@ -496,9 +539,7 @@ final class ReflectASM<T> {
      * @throws NullPointerException if an instance field is accessed without an instance
      */
     <V> V get(final Field field) throws RuntimeException, NullPointerException {
-        final FieldAccess fieldAccess = getFieldAccess();
-
-        return (V) fieldAccess.get(instance, fieldAccess.getIndex(field));
+        return (V) getFieldAccess().get(instance, getFieldIndex(field));
     }
 
     /**
@@ -582,9 +623,17 @@ final class ReflectASM<T> {
      * @throws IllegalAccessError if the field is final and the generated write is rejected
      */
     void set(final Field field, final Object value) throws RuntimeException, ClassCastException, NullPointerException, IllegalAccessError {
-        final FieldAccess fieldAccess = getFieldAccess();
+        getFieldAccess().set(instance, getFieldIndex(field), value);
+    }
 
-        fieldAccess.set(instance, fieldAccess.getIndex(field), value);
+    private int getFieldIndex(final Field field) {
+        final Integer index = FIELD_INDEXES_BY_FIELD.get(cls).get(field);
+
+        if (index == null) {
+            throw new IllegalArgumentException("Unable to find non-private field: " + field);
+        }
+
+        return index;
     }
 
     /**
@@ -628,21 +677,24 @@ final class ReflectASM<T> {
      * }
      * }</pre>
      *
-     * <p>Note: this method operates on the wrapped instance. If this {@code ReflectASM} was created
+     * <p>Note: for instance methods, this method operates on the wrapped instance. If this {@code ReflectASM} was created
      * from a class via {@link #on(Class)} or {@link #on(String)} without calling {@link #newInstance()},
-     * the wrapped instance is {@code null} and a {@code NullPointerException} will be thrown.</p>
+     * the wrapped instance is {@code null} and invoking an instance method will throw a {@code NullPointerException}
+     * (static methods succeed with a {@code null} instance).</p>
      *
      * @param <V> the expected return type of the method
      * @param methodName the name of the method to invoke; must not be {@code null}
      * @param arguments the arguments to pass to the method; may be omitted for no-argument methods
-     * @return the return value of the method cast to {@code V}, or {@code null} for {@code void} methods
+     * @return the return value of the method cast to {@code V}, or {@code null} if the method has a {@code void} return type or returns {@code null}
      * @throws IllegalArgumentException if {@code methodName} is {@code null}
      * @throws RuntimeException if the method does not exist, is private, or throws an exception
      *         during invocation; checked target exceptions are wrapped, and an
      *         {@link InterruptedException} also restores the current thread's interrupt status
      * @throws ClassCastException if an argument is not compatible with the parameter type selected by method name and arity
      * @throws NullPointerException if an instance method is invoked without an instance, or a primitive parameter receives {@code null}
+     * @throws Error if the invoked method throws an {@link Error}
      */
+    @MayReturnNull
     public final <V> V invoke(final String methodName, final Object... arguments)
             throws IllegalArgumentException, RuntimeException, ClassCastException, NullPointerException {
         N.checkArgNotNull(methodName, cs.methodName);
@@ -650,11 +702,10 @@ final class ReflectASM<T> {
         final MethodAccess methodAccess = getMethodAccess(cls);
 
         try {
-            return (V) methodAccess.invoke(instance, methodName, arguments);
-        } catch (final RuntimeException e) {
-            throw e;
+            return (V) methodAccess.invoke(instance, methodName, arguments == null ? N.EMPTY_OBJECT_ARRAY : arguments);
         } catch (final Exception e) {
-            // Generated invocation can propagate checked exceptions without a throws declaration.
+            // Generated invocation can propagate checked exceptions without a throws declaration; routing all
+            // Exceptions through ExceptionUtil also unwraps UndeclaredThrowableException and applies registered mappers.
             throw ExceptionUtil.toRuntimeException(e, true);
         }
     }
@@ -700,9 +751,10 @@ final class ReflectASM<T> {
      * }
      * }</pre>
      *
-     * <p>Note: this method operates on the wrapped instance. If this {@code ReflectASM} was created
+     * <p>Note: for instance methods, this method operates on the wrapped instance. If this {@code ReflectASM} was created
      * from a class via {@link #on(Class)} or {@link #on(String)} without calling {@link #newInstance()},
-     * the wrapped instance is {@code null} and a {@code NullPointerException} will be thrown.</p>
+     * the wrapped instance is {@code null} and invoking an instance method will throw a {@code NullPointerException}
+     * (static methods succeed with a {@code null} instance).</p>
      *
      * @param methodName the name of the method to invoke; must not be {@code null}
      * @param arguments the arguments to pass to the method; may be omitted for no-argument methods
@@ -712,6 +764,7 @@ final class ReflectASM<T> {
      *         during invocation
      * @throws ClassCastException if an argument is incompatible with the parameter type selected by method name and arity
      * @throws NullPointerException if an instance method is invoked without an instance, or a primitive parameter receives {@code null}
+     * @throws Error if the invoked method throws an {@link Error}
      */
     public final ReflectASM<T> call(final String methodName, final Object... arguments)
             throws IllegalArgumentException, RuntimeException, ClassCastException, NullPointerException {
@@ -762,7 +815,7 @@ final class ReflectASM<T> {
         // default ones of an instance created by newInstance()), so leave the whole type to it.
         // Generated accessors can live in a different runtime package and module. Select reflection before
         // invoking inaccessible members; retrying an IllegalAccessError could repeat user side effects.
-        if (cls.isInterface() || !isAsmAccessibleType(cls)) {
+        if (cls.isInterface() || cls.isArray() || cls.isPrimitive() || cls.isHidden() || !isAsmAccessibleType(cls)) {
             return -1;
         }
 
@@ -823,9 +876,7 @@ final class ReflectASM<T> {
         final MethodAccess methodAccess = getMethodAccess(cls);
 
         try {
-            return (V) methodAccess.invoke(instance, methodIndex, arguments);
-        } catch (final RuntimeException e) {
-            throw e;
+            return (V) methodAccess.invoke(instance, methodIndex, arguments == null ? N.EMPTY_OBJECT_ARRAY : arguments);
         } catch (final Exception e) {
             // Generated invocation can propagate checked exceptions without a throws declaration.
             throw ExceptionUtil.toRuntimeException(e, true);

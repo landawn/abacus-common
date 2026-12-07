@@ -7,6 +7,11 @@ import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.InvalidObjectException;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
 import java.lang.reflect.Field;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -547,6 +552,44 @@ public class ActivityPrintTest extends TestBase {
         assertEquals(print, result);
         assertEquals(15000, print.getMaxLiveTime());
         assertEquals(7500, print.getMaxIdleTime());
+    }
+
+    @Test
+    public void testDeserializationRejectsCorruptedInvariants() throws Exception {
+        final ActivityPrint valid = new ActivityPrint(10000, 5000);
+        valid.updateAccessCount();
+        assertEquals(valid, roundTrip(valid));
+
+        for (final String fieldName : new String[] { "liveTime", "maxIdleTime", "accessCount" }) {
+            final ActivityPrint corrupted = new ActivityPrint(10000, 5000);
+            final Field field = ActivityPrint.class.getDeclaredField(fieldName);
+            field.setAccessible(true);
+            if ("accessCount".equals(fieldName)) {
+                field.setInt(corrupted, -1);
+            } else {
+                field.setLong(corrupted, 0L);
+            }
+            assertThrows(InvalidObjectException.class, () -> roundTrip(corrupted), fieldName);
+        }
+
+        // Negative times are rejected like zero.
+        for (final String fieldName : new String[] { "liveTime", "maxIdleTime" }) {
+            final ActivityPrint corrupted = new ActivityPrint(10000, 5000);
+            final Field field = ActivityPrint.class.getDeclaredField(fieldName);
+            field.setAccessible(true);
+            field.setLong(corrupted, -5L);
+            assertThrows(InvalidObjectException.class, () -> roundTrip(corrupted), fieldName + "=-5");
+        }
+    }
+
+    private static ActivityPrint roundTrip(final ActivityPrint print) throws Exception {
+        final ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (ObjectOutputStream oos = new ObjectOutputStream(baos)) {
+            oos.writeObject(print);
+        }
+        try (ObjectInputStream ois = new ObjectInputStream(new ByteArrayInputStream(baos.toByteArray()))) {
+            return (ActivityPrint) ois.readObject();
+        }
     }
 
 }

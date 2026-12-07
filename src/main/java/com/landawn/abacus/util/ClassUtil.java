@@ -138,7 +138,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  * frameworks, serialization libraries, and dynamic programming scenarios where compile-time type information
  * is unavailable or insufficient for complex runtime operations.
  *
- * <p><b>Key Features and Capabilities:</b>
+ * <p><b>Key Features and Capabilities:</b></p>
  * <ul>
  *   <li><b>Advanced Reflection Operations:</b> High-performance class loading, instantiation, and metadata access</li>
  *   <li><b>Bean Property Introspection:</b> Comprehensive JavaBean property discovery and manipulation (delegated to {@link Beans})</li>
@@ -150,7 +150,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  *   <li><b>Security Aware:</b> Proper handling of security managers and access control</li>
  * </ul>
  *
- * <p><b>Design Philosophy:</b>
+ * <p><b>Design Philosophy:</b></p>
  * <ul>
  *   <li><b>Performance First:</b> Extensive caching and optimization for high-throughput reflection operations</li>
  *   <li><b>Type Safety Priority:</b> Strong typing support with comprehensive type conversion capabilities</li>
@@ -159,7 +159,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  *   <li><b>Framework Integration:</b> Designed for seamless integration with enterprise frameworks</li>
  * </ul>
  *
- * <p><b>Core Operation Categories:</b>
+ * <p><b>Core Operation Categories:</b></p>
  * <table border="1" style="border-collapse: collapse;">
  *   <caption><b>ClassUtil Operation Types and Methods</b></caption>
  *   <tr style="background-color: #f2f2f2;">
@@ -201,7 +201,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  * </table>
  *
  * <p><b>Bean Property Operations:</b> the operations below live in {@link Beans}, not in this class; they are
- * listed here because {@code ClassUtil} supplies the underlying reflection primitives.
+ * listed here because {@code ClassUtil} supplies the underlying reflection primitives.</p>
  * <ul>
  *   <li><b>Property Discovery:</b> Automatic discovery of JavaBean properties using getter/setter conventions</li>
  *   <li><b>Type-Safe Access:</b> Strong typing for property values with automatic type conversion</li>
@@ -211,7 +211,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  *   <li><b>Performance Optimized:</b> Cached property descriptors for repeated access</li>
  * </ul>
  *
- * <p><b>Common Usage Patterns:</b>
+ * <p><b>Common Usage Patterns:</b></p>
  * <pre>{@code
  * // Dynamic class loading and instantiation
  * Class<?> clazz = ClassUtil.forName("com.example.MyClass");
@@ -234,7 +234,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  * Beans.setPropValue(bean, "name", "John Doe");
  * }</pre>
  *
- * <p><b>Advanced Reflection Patterns:</b>
+ * <p><b>Advanced Reflection Patterns:</b></p>
  * <pre>{@code
  * public class DynamicBeanProcessor {
  *
@@ -301,7 +301,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  * }</pre>
  *
  * <p><b>Type Conversion and Wrapping:</b> These methods map {@code Class} objects to other {@code Class}
- * objects; they never convert values.
+ * objects; they never convert values.</p>
  * <ul>
  *   <li><b>Primitive Wrapping:</b> {@link #wrap(Class)} maps a primitive type (and a primitive array type) to its
  *       wrapper equivalent; any other class is returned unchanged</li>
@@ -312,7 +312,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  *       or {@link N}</li>
  * </ul>
  *
- * <p><b>Performance Optimization Features:</b>
+ * <p><b>Performance Optimization Features:</b></p>
  * <ul>
  *   <li><b>Metadata Caching:</b> Thread-safe caches for class metadata, reducing reflection overhead</li>
  *   <li><b>Method Handle Support:</b> Modern method handles for improved performance over reflection</li>
@@ -321,7 +321,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  *   <li><b>Concurrent Access:</b> Thread-safe operations for high-concurrency environments</li>
  * </ul>
  *
- * <p><b>Security and Access Control:</b>
+ * <p><b>Security and Access Control:</b></p>
  * <ul>
  *   <li><b>Security Manager Integration:</b> Proper handling of security manager restrictions</li>
  *   <li><b>Access Control:</b> Respect for Java access modifiers and visibility rules</li>
@@ -329,7 +329,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  *   <li><b>ClassLoader Isolation:</b> Proper handling of different class loader contexts</li>
  * </ul>
  *
- * <p><b>Framework Integration Patterns:</b>
+ * <p><b>Framework Integration Patterns:</b></p>
  * <ul>
  *   <li><b>ORM Frameworks:</b> Bean property access for object-relational mapping</li>
  *   <li><b>Serialization Libraries:</b> Dynamic property enumeration and value extraction</li>
@@ -338,7 +338,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  *   <li><b>Data Binding:</b> Automatic conversion between different object representations</li>
  * </ul>
  *
- * <p><b>Package Scanning and Class Discovery:</b>
+ * <p><b>Package Scanning and Class Discovery:</b></p>
  * <ul>
  *   <li><b>Classpath Scanning:</b> Efficient discovery of classes in packages and JAR files</li>
  *   <li><b>Annotation-Based Discovery:</b> Find classes with specific annotations</li>
@@ -347,7 +347,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  *   <li><b>JAR File Processing:</b> Scans class entries in top-level JAR files; nested archives are not traversed</li>
  * </ul>
  *
- * <p><b>Type-Name Formatting:</b>
+ * <p><b>Type-Name Formatting:</b></p>
  * <ul>
  *   <li><b>Readable Names:</b> {@link #formatParameterizedTypeName(String)} strips {@code "class "}/{@code "interface "}
  *       prefixes, normalizes {@code [L...;} array notation, and drops the {@code java.lang.} package prefix</li>
@@ -365,7 +365,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  *
  * <p><b>Attribution:</b>
  * This class includes code adapted from Apache Commons Lang under the Apache License 2.0.
- * Methods from these libraries may have been modified for consistency, performance optimization, and null-safety enhancement.
+ * Methods from these libraries may have been modified for consistency, performance optimization, and null-safety enhancement.</p>
  *
  * @see java.lang.reflect.Method
  * @see java.lang.reflect.Field
@@ -436,7 +436,7 @@ public final class ClassUtil {
     private static final int POOL_SIZE = InternalUtil.POOL_SIZE;
 
     // Built-in aliases resolved without class-loader lookups.
-    private static final Map<String, Class<?>> BUILT_IN_TYPE = new ConcurrentCacheMap<>(POOL_SIZE); // new LinkedHashMap<>();
+    private static final Map<String, Class<?>> BUILT_IN_TYPE = new HashMap<>(POOL_SIZE);
 
     static {
         BUILT_IN_TYPE.put(boolean.class.getCanonicalName(), boolean.class);
@@ -623,7 +623,7 @@ public final class ClassUtil {
         BUILT_IN_TYPE.put(java.util.OptionalLong.class.getCanonicalName(), java.util.OptionalLong.class);
         BUILT_IN_TYPE.put(java.util.OptionalDouble.class.getCanonicalName(), java.util.OptionalDouble.class);
 
-        List<Class<?>> classes = new ArrayList<>(BUILT_IN_TYPE.values());
+        Set<Class<?>> classes = new LinkedHashSet<>(BUILT_IN_TYPE.values());
         for (final Class<?> cls : classes) {
             Class<?> arrayClass = cls;
 
@@ -634,7 +634,7 @@ public final class ClassUtil {
             }
         }
 
-        classes = new ArrayList<>(BUILT_IN_TYPE.values());
+        classes = new LinkedHashSet<>(BUILT_IN_TYPE.values());
 
         for (final Class<?> cls : classes) {
             if (cls.getCanonicalName().startsWith("java.util.Date") || cls.getCanonicalName().startsWith("java.time.Duration")
@@ -682,8 +682,8 @@ public final class ClassUtil {
         builtinTypeNameMap.put(Number[].class.getName(), "Number[]");
         builtinTypeNameMap.put(Object[].class.getName(), "Object[]");
 
-        for (final String key : new ArrayList<>(builtinTypeNameMap.keySet())) {
-            builtinTypeNameMap.put("class " + key, builtinTypeNameMap.get(key));
+        for (final Map.Entry<String, String> entry : new ArrayList<>(builtinTypeNameMap.entrySet())) {
+            builtinTypeNameMap.put("class " + entry.getKey(), entry.getValue());
         }
 
         builtinTypeNameMap.put(Boolean.class.getName(), "Boolean");
@@ -704,6 +704,7 @@ public final class ClassUtil {
     // Matches a complete "java.lang." token that is followed by a class name (uppercase). Hoisted out of
     // formatParameterizedTypeName, which used String.replaceAll and so recompiled it on every call.
     private static final Pattern JAVA_LANG_PREFIX = Pattern.compile("(?<![\\w.$])java\\.lang\\.(?=[A-Z])");
+    private static final Pattern CLASS_OR_INTERFACE_PREFIX = Pattern.compile("(?<![\\p{javaJavaIdentifierPart}.$])(?:class|interface) ");
 
     private static final Map<String, String> SYMBOL_OF_PRIMITIVE_ARRAY_CLASS_NAME = new HashMap<>();
 
@@ -871,7 +872,7 @@ public final class ClassUtil {
      * <p>Deliberately not {@link Character#digit(char, int)}: that also accepts non-ASCII digits (Arabic-Indic
      * and friends), which are not legal in a percent-encoded octet - such an escape has to stay verbatim rather
      * than decode to a byte. {@code IOUtil} keeps its own copy of this helper for the same reason; it is not
-     * shared, so that this low-level path does not have to run {@code IOUtil}'s class initializer.
+     * shared, so that this low-level path does not have to run {@code IOUtil}'s class initializer.</p>
      *
      * @param c the character to decode
      * @return the value {@code 0}..{@code 15}, or {@code -1} if {@code c} is not an ASCII hexadecimal digit
@@ -901,7 +902,7 @@ public final class ClassUtil {
      *       resolves to {@code java.sql.Date}; use {@code "java.util.Date"} or the alias {@code "JUDate"} for
      *       {@code java.util.Date}</li>
      *   <li>Array notation (e.g., "String[]", "int[][]")</li>
-     *   <li>Inner class notation (with $ separator)</li>
+     *   <li>Inner class notation (with {@code $} or {@code .} separator)</li>
      * </ul>
      *
      * <p><b>Usage Examples:</b></p>
@@ -934,95 +935,88 @@ public final class ClassUtil {
      */
     @SuppressWarnings("unchecked")
     private static <T> Class<T> forName(final String className, final boolean cacheResult) throws IllegalArgumentException {
-        Class<?> cls = clsNamePool.get(className);
+        Class<?> cls = BUILT_IN_TYPE.get(className);
+
+        if (cls != null) {
+            return (Class<T>) cls;
+        }
+
+        cls = clsNamePool.get(className);
 
         if (cls == null) {
-            cls = BUILT_IN_TYPE.get(className);
+            final int arrayIndex = className.indexOf("[]");
 
-            if (cls == null) {
+            if (arrayIndex < 0) {
                 try {
                     cls = Class.forName(className); // NOSONAR
                 } catch (final ClassNotFoundException e) {
-                    String newClassName = className;
-
-                    if (newClassName.indexOf(SK._PERIOD) < 0) {
-                        final int index = newClassName.indexOf("[]");
-
-                        if (((index < 0) && !SYMBOL_OF_PRIMITIVE_ARRAY_CLASS_NAME.containsKey(newClassName))
-                                || ((index > 0) && !SYMBOL_OF_PRIMITIVE_ARRAY_CLASS_NAME.containsKey(newClassName.substring(0, index)))) {
-                            newClassName = "java.lang." + newClassName;
-
-                            try {
-                                cls = Class.forName(newClassName); // NOSONAR
-
-                                if (cacheResult) {
-                                    BUILT_IN_TYPE.put(className, cls);
-                                }
-                            } catch (final ClassNotFoundException e1) {
-                                // ignore.
-                            }
+                    if (className.indexOf(SK._PERIOD) < 0 && !SYMBOL_OF_PRIMITIVE_ARRAY_CLASS_NAME.containsKey(className)) {
+                        try {
+                            cls = Class.forName("java.lang." + className); // NOSONAR
+                        } catch (final ClassNotFoundException e1) {
+                            // ignore.
                         }
                     }
+                }
+            }
 
-                    if (cls == null) {
-                        newClassName = className;
-                        final int index = newClassName.indexOf("[]");
+            if (cls == null) {
+                if (arrayIndex > 0) {
+                    final String componentTypeName = className.substring(0, arrayIndex);
+                    final String temp = className.replace("[]", ""); //NOSONAR
 
-                        if (index > 0) {
-                            final String componentTypeName = newClassName.substring(0, index);
-                            final String temp = newClassName.replace("[]", ""); //NOSONAR
+                    if (componentTypeName.equals(temp)) {
+                        final int dimensions = (className.length() - temp.length()) / 2;
+                        final String prefixOfArray = "[".repeat(dimensions);
 
-                            if (componentTypeName.equals(temp)) {
-                                final int dimensions = (newClassName.length() - temp.length()) / 2;
-                                final String prefixOfArray = "[".repeat(dimensions);
+                        final String symbolOfPrimitiveArrayClassName = SYMBOL_OF_PRIMITIVE_ARRAY_CLASS_NAME.get(componentTypeName);
 
-                                final String symbolOfPrimitiveArrayClassName = SYMBOL_OF_PRIMITIVE_ARRAY_CLASS_NAME.get(componentTypeName);
-
-                                if (symbolOfPrimitiveArrayClassName != null) {
-                                    try {
-                                        cls = Class.forName(prefixOfArray + symbolOfPrimitiveArrayClassName); // NOSONAR
-
-                                        if (cacheResult) {
-                                            BUILT_IN_TYPE.put(className, cls);
-                                        }
-                                    } catch (final ClassNotFoundException e2) {
-                                        // ignore.
-                                    }
-                                } else {
-                                    try {
-                                        // Try the literal binary name first ($-spelled nested classes, plain classes).
-                                        cls = Class.forName(prefixOfArray + "L" + componentTypeName + ";"); // NOSONAR
-                                    } catch (final ClassNotFoundException e3) {
-                                        try {
-                                            // Resolve the component name like any other class name ("String",
-                                            // dot-spelled nested classes, ...) and build the array from its binary
-                                            // name. Type.of-based reconstruction is lossy (e.g. SimpleEntry's Type
-                                            // normalizes to Map.Entry), so resolve the actual class instead.
-                                            final Class<?> componentClass = forName(componentTypeName, cacheResult);
-
-                                            cls = Class.forName(prefixOfArray + "L" + componentClass.getName() + ";"); // NOSONAR
-                                        } catch (final ClassNotFoundException | IllegalArgumentException e4) {
-                                            // ignore.
-                                        }
-                                    }
-                                }
+                        if (symbolOfPrimitiveArrayClassName != null) {
+                            try {
+                                cls = Class.forName(prefixOfArray + symbolOfPrimitiveArrayClassName); // NOSONAR
+                            } catch (final ClassNotFoundException e2) {
+                                // ignore.
                             }
-                        }
-
-                        if (cls == null) {
-                            newClassName = className;
-                            int lastIndex = -1;
-
-                            while ((lastIndex = newClassName.lastIndexOf(SK._PERIOD)) > 0) {
-                                newClassName = newClassName.substring(0, lastIndex) + "$" + newClassName.substring(lastIndex + 1);
-
+                        } else {
+                            try {
+                                // Try the literal binary name first ($-spelled nested classes, plain classes).
+                                cls = Class.forName(prefixOfArray + "L" + componentTypeName + ";"); // NOSONAR
+                            } catch (final ClassNotFoundException e3) {
                                 try {
-                                    cls = Class.forName(newClassName); // NOSONAR
-                                    break;
-                                } catch (final ClassNotFoundException e3) {
+                                    // Resolve the component name like any other class name ("String",
+                                    // dot-spelled nested classes, ...) and build the array from its binary
+                                    // name. Type.of-based reconstruction is lossy (e.g. SimpleEntry's Type
+                                    // normalizes to Map.Entry), so resolve the actual class instead.
+                                    final Class<?> componentClass = forName(componentTypeName, cacheResult);
+
+                                    cls = Class.forName(prefixOfArray + "L" + componentClass.getName() + ";"); // NOSONAR
+                                } catch (final ClassNotFoundException | IllegalArgumentException e4) {
                                     // ignore.
                                 }
                             }
+                        }
+                    }
+                } else if (arrayIndex < 0) {
+                    String newClassName = className;
+                    int lastIndex = -1;
+
+                    while ((lastIndex = newClassName.lastIndexOf(SK._PERIOD)) > 0) {
+                        newClassName = newClassName.substring(0, lastIndex) + "$" + newClassName.substring(lastIndex + 1);
+
+                        try {
+                            cls = Class.forName(newClassName); // NOSONAR
+                            break;
+                        } catch (final ClassNotFoundException e3) {
+                            // ignore.
+                        }
+                    }
+
+                    // Support dot-spelled nested classes in java.lang (e.g. "Thread.State", "ProcessBuilder.Redirect.Type").
+                    if (cls == null && newClassName.indexOf(SK._PERIOD) < 0 && !newClassName.equals(className)) {
+                        try {
+                            cls = Class.forName("java.lang." + newClassName); // NOSONAR
+                        } catch (final ClassNotFoundException e4) {
+                            // ignore.
                         }
                     }
                 }
@@ -1185,7 +1179,8 @@ public final class ClassUtil {
      *         Classes with no canonical name - anonymous and local classes, any class nested inside one of
      *         those, and hidden classes - are excluded, as are {@code package-info} files, exactly as in
      *         {@link #findClassesInPackage(String, boolean, boolean, Predicate)}.
-     * @throws IllegalArgumentException if {@code packageName} is null or empty, or no resources can be found for the specified package.
+     * @throws IllegalArgumentException if {@code packageName} is null or empty, has an empty segment (such as {@code ".a"} or
+     *         {@code "a..b"}), or no resources can be found for the specified package.
      * @throws UncheckedIOException if enumerating package resources or reading a classpath JAR fails
      * @throws IllegalStateException if a discovered class cannot be loaded and {@code skipClassLoadingException} is {@code false}.
      * @see #findClassesInPackage(String, boolean, boolean, Predicate)
@@ -1214,7 +1209,7 @@ public final class ClassUtil {
      * standard resource enumeration mechanisms. Use this method only for application-specific packages
      * and third-party library packages available on the standard classpath.</p>
      *
-     * <p><b>Key Features and Capabilities:</b>
+     * <p><b>Key Features and Capabilities:</b></p>
      * <ul>
      *   <li><b>Recursive Package Scanning:</b> Optional deep traversal of package hierarchies and sub-packages</li>
      *   <li><b>Flexible Class Filtering:</b> Predicate-based filtering for selective class discovery</li>
@@ -1224,7 +1219,7 @@ public final class ClassUtil {
      *   <li><b>Performance Optimized:</b> Efficient scanning algorithms minimizing I/O overhead</li>
      * </ul>
      *
-     * <p><b>Scanning Process and Algorithm:</b>
+     * <p><b>Scanning Process and Algorithm:</b></p>
      * <ol>
      *   <li><b>Resource Discovery:</b> Locate package resources on classpath using class loader</li>
      *   <li><b>Path Analysis:</b> Determine if resources are file system directories or JAR entries</li>
@@ -1235,7 +1230,7 @@ public final class ClassUtil {
      *   <li><b>Result Assembly:</b> Collect filtered classes into result list for return</li>
      * </ol>
      *
-     * <p><b>Use Cases and Applications:</b>
+     * <p><b>Use Cases and Applications:</b></p>
      * <ul>
      *   <li><b>Plugin Systems:</b> Dynamic discovery of plugin classes implementing specific interfaces</li>
      *   <li><b>Framework Development:</b> Automatic registration of components, services, and handlers</li>
@@ -1245,7 +1240,7 @@ public final class ClassUtil {
      *   <li><b>Code Analysis:</b> Static analysis tools requiring comprehensive class enumeration</li>
      * </ul>
      *
-     * <p><b>Common Usage Patterns:</b>
+     * <p><b>Common Usage Patterns:</b></p>
      * <pre>{@code
      * // Basic package scanning for all classes
      * List<Class<?>> allClasses = ClassUtil.findClassesInPackage(
@@ -1280,7 +1275,7 @@ public final class ClassUtil {
      * );
      * }</pre>
      *
-     * <p><b>Advanced Filtering Examples:</b>
+     * <p><b>Advanced Filtering Examples:</b></p>
      * <pre>{@code
      * // Complex predicate combining multiple criteria
      * Predicate<Class<?>> complexFilter = cls ->
@@ -1312,7 +1307,7 @@ public final class ClassUtil {
      * discovered. Class-loader code and the supplied predicate may have side effects of their own; a predicate
      * can also trigger initialization by actively using a class.</p>
      *
-     * <p><b>Error Handling Strategies:</b>
+     * <p><b>Error Handling Strategies:</b></p>
      * <ul>
      *   <li><b>Skip Loading Errors (skipClassLoadingException = true):</b>
      *       <ul>
@@ -1333,7 +1328,7 @@ public final class ClassUtil {
      *   </li>
      * </ul>
      *
-     * <p><b>Performance Considerations:</b>
+     * <p><b>Performance Considerations:</b></p>
      * <ul>
      *   <li><b>Classpath Size Impact:</b> Scanning time increases with classpath complexity</li>
      *   <li><b>JAR File Overhead:</b> Additional I/O cost for scanning classes within JAR archives</li>
@@ -1342,7 +1337,7 @@ public final class ClassUtil {
      *   <li><b>Memory Usage:</b> Large result sets consume significant memory</li>
      * </ul>
      *
-     * <p><b>Security and ClassLoader Considerations:</b>
+     * <p><b>Security and ClassLoader Considerations:</b></p>
      * <ul>
      *   <li><b>ClassLoader Context:</b> Uses {@code ClassUtil.class.getClassLoader()} first, then the system class loader</li>
      *   <li><b>Security Manager:</b> Respects security manager restrictions on class loading</li>
@@ -1350,7 +1345,7 @@ public final class ClassUtil {
      *   <li><b>Module System:</b> Limited compatibility with Java 9+ module system restrictions</li>
      * </ul>
      *
-     * <p><b>Debugging and Troubleshooting:</b>
+     * <p><b>Debugging and Troubleshooting:</b></p>
      * <ul>
      *   <li><b>Empty Results:</b> Check package name spelling and classpath configuration</li>
      *   <li><b>Class Loading Failures:</b> Enable debug logging to identify problematic classes</li>
@@ -1375,11 +1370,11 @@ public final class ClassUtil {
      *         {@code null} - anonymous and local classes, any class nested inside one of those, and hidden
      *         classes - is skipped before {@code predicate} is applied, so the predicate never sees it.
      *         {@code package-info.class} files are skipped the same way: they hold package annotations, not a
-     *         class declared in the package. When scanning a directory recursively, sub-directories whose names
-     *         contain a {@code '.'} (resource folders such as {@code "v1.2"}) cannot be packages and are not descended into.
-     * @throws IllegalArgumentException if {@code packageName} is {@code null} or empty, or if no resources are found for
-     *         the specified package (e.g., the package does not exist or is a JDK package), or if {@code predicate}
-     *         is {@code null}.
+     *         class declared in the package. When scanning recursively, sub-directories whose names
+     *         contain a {@code '.'} (resource folders such as {@code "v1.2"}) cannot be packages and are skipped.
+     * @throws IllegalArgumentException if {@code packageName} is {@code null} or empty, or has an empty segment (such as
+     *         {@code ".a"} or {@code "a..b"}), or if no resources are found for the specified package (e.g., the package
+     *         does not exist or is a JDK package), or if {@code predicate} is {@code null}.
      * @throws UncheckedIOException if enumerating package resources or opening a classpath JAR fails
      * @throws IllegalStateException if a discovered class cannot be loaded and {@code skipClassLoadingException} is {@code false}.
      * @see #findClassesInPackage(String, boolean, boolean)
@@ -1397,8 +1392,16 @@ public final class ClassUtil {
         }
 
         final String pkgPath = packageNameToFilePath(packageName);
+        final String normalizedPackageName = filePathToPackageName(pkgPath);
 
-        final List<URL> resourceList = getResources(packageName);
+        if (normalizedPackageName.isEmpty() || normalizedPackageName.startsWith(".") || normalizedPackageName.endsWith(".")
+                || normalizedPackageName.contains("..")) {
+            throw new IllegalArgumentException("Invalid package name: " + packageName);
+        }
+
+        final PackageResources packageResources = getResources(packageName);
+        final List<URL> resourceList = packageResources.resources();
+        final ClassLoader classLoader = packageResources.classLoader();
 
         if (N.isEmpty(resourceList)) {
             throw new IllegalArgumentException("No resource found for package: " + packageName);
@@ -1431,7 +1434,7 @@ public final class ClassUtil {
             final File file = new File(fullPath);
 
             if (file.exists() && file.isDirectory()) {
-                findClassesInDirectory(file, packageName, isRecursive, skipClassLoadingException, predicate, classes);
+                findClassesInDirectory(file, normalizedPackageName, isRecursive, skipClassLoadingException, classLoader, predicate, classes);
             } else if (file.exists() && Strings.endsWithIgnoreCase(file.getName(), JAR_POSTFIX)) {
                 // Case-insensitive: the class loader serves "LIB.JAR" / "Lib.Jar" archives like any other JAR.
                 JarFile jarFile = null;
@@ -1450,8 +1453,9 @@ public final class ClassUtil {
                         if (!entry.isDirectory() && entryName.startsWith(pkgPath) && entryName.endsWith(CLASS_POSTFIX)
                                 && !entryName.endsWith("/" + PACKAGE_INFO_CLASS_FILE)) {
                             final String relativeEntryName = entryName.substring(pkgPath.length());
+                            final int lastSlashIndex = relativeEntryName.lastIndexOf('/');
 
-                            if (!isRecursive && relativeEntryName.indexOf('/') >= 0) {
+                            if (lastSlashIndex >= 0 && (!isRecursive || relativeEntryName.indexOf('.') < lastSlashIndex)) {
                                 continue;
                             }
 
@@ -1459,7 +1463,7 @@ public final class ClassUtil {
                             // name would also hit package segments named "class*" (e.g. com.example.classes).
                             final String className = filePathToPackageName(entryName.substring(0, entryName.length() - CLASS_POSTFIX.length()));
 
-                            final Class<?> clazz = loadForDiscovery(className, skipClassLoadingException);
+                            final Class<?> clazz = loadForDiscovery(className, classLoader, skipClassLoadingException);
 
                             // See the directory branch: the predicate is evaluated outside the load's try block.
                             if (clazz != null && predicate.test(clazz)) {
@@ -1480,7 +1484,7 @@ public final class ClassUtil {
     }
 
     private static void findClassesInDirectory(final File directory, final String packageName, final boolean isRecursive,
-            final boolean skipClassLoadingException, final Predicate<? super Class<?>> predicate, final List<Class<?>> classes) {
+            final boolean skipClassLoadingException, final ClassLoader classLoader, final Predicate<? super Class<?>> predicate, final List<Class<?>> classes) {
         final File[] files = directory.listFiles();
 
         if (N.isEmpty(files)) {
@@ -1495,7 +1499,7 @@ public final class ClassUtil {
             // package-info.class is a compiler artifact, not a class declared in the package.
             if (file.isFile() && file.getName().endsWith(CLASS_POSTFIX) && !PACKAGE_INFO_CLASS_FILE.equals(file.getName())) {
                 final String className = packageName + '.' + file.getName().substring(0, file.getName().length() - CLASS_POSTFIX.length());
-                final Class<?> clazz = loadForDiscovery(className, skipClassLoadingException);
+                final Class<?> clazz = loadForDiscovery(className, classLoader, skipClassLoadingException);
 
                 // Predicate failures belong to the caller and must not be treated as class-loading failures.
                 if (clazz != null && predicate.test(clazz)) {
@@ -1504,7 +1508,7 @@ public final class ClassUtil {
             } else if (file.isDirectory() && isRecursive && file.getName().indexOf('.') < 0) {
                 // Traverse this physical root only. Re-enumerating all roots for each child multiplies overlapping package trees.
                 // A directory containing '.' cannot represent a single Java package segment.
-                findClassesInDirectory(file, packageName + SK._PERIOD + file.getName(), true, skipClassLoadingException, predicate, classes);
+                findClassesInDirectory(file, packageName + SK._PERIOD + file.getName(), true, skipClassLoadingException, classLoader, predicate, classes);
             }
         }
     }
@@ -1519,15 +1523,17 @@ public final class ClassUtil {
      * whoever actually uses the returned {@link Class}.</p>
      *
      * @param className the binary name of the class to load
+     * @param classLoader the class loader that resolved the package resources (may be {@code null} for the bootstrap loader)
      * @param skipClassLoadingException {@code true} to log and return {@code null} instead of throwing
      * @return the loaded (uninitialized) class, or {@code null} if it has no canonical name, or if it could not be loaded
      *         and failures are skipped
      * @throws IllegalStateException if the class cannot be found or linked and {@code skipClassLoadingException} is {@code false}.
      */
     @MayReturnNull
-    private static Class<?> loadForDiscovery(final String className, final boolean skipClassLoadingException) throws IllegalStateException {
+    private static Class<?> loadForDiscovery(final String className, final ClassLoader classLoader, final boolean skipClassLoadingException)
+            throws IllegalStateException {
         try {
-            final Class<?> cls = Class.forName(className, false, ClassUtil.class.getClassLoader()); // NOSONAR
+            final Class<?> cls = Class.forName(className, false, classLoader); // NOSONAR
 
             // getCanonicalName() loads the enclosing classes: a nested class whose outer class cannot be linked fails
             // here with a LinkageError, which must be handled like a failure of the load itself.
@@ -1548,40 +1554,49 @@ public final class ClassUtil {
         }
     }
 
+    private record PackageResources(List<URL> resources, ClassLoader classLoader) {
+    }
+
     /**
      * @throws UncheckedIOException if a class loader fails to enumerate resources for the package.
      */
-    private static List<URL> getResources(final String packageName) throws UncheckedIOException {
+    private static PackageResources getResources(final String packageName) throws UncheckedIOException {
         final List<URL> resourceList = new ArrayList<>();
         final String pkgPath = packageNameToFilePath(packageName);
         final ClassLoader localClassLoader = ClassUtil.class.getClassLoader(); // NOSONAR
         final ClassLoader sysClassLoader = ClassLoader.getSystemClassLoader();
+        ClassLoader resolvedClassLoader = localClassLoader;
 
         try {
-            Enumeration<URL> resources = localClassLoader.getResources(pkgPath);
-
-            while (resources != null && resources.hasMoreElements()) {
-                resourceList.add(resources.nextElement());
-            }
-
-            if (N.isEmpty(resourceList)) {
-                resources = sysClassLoader.getResources(pkgPath);
+            if (localClassLoader != null) {
+                Enumeration<URL> resources = localClassLoader.getResources(pkgPath);
 
                 while (resources != null && resources.hasMoreElements()) {
                     resourceList.add(resources.nextElement());
                 }
             }
 
-            if (N.isEmpty(resourceList)) {
-                resources = localClassLoader.getResources(packageName);
+            if (N.isEmpty(resourceList) && sysClassLoader != null && sysClassLoader != localClassLoader) {
+                resolvedClassLoader = sysClassLoader;
+                final Enumeration<URL> resources = sysClassLoader.getResources(pkgPath);
 
                 while (resources != null && resources.hasMoreElements()) {
                     resourceList.add(resources.nextElement());
                 }
             }
 
-            if (N.isEmpty(resourceList)) {
-                resources = sysClassLoader.getResources(packageName);
+            if (N.isEmpty(resourceList) && localClassLoader != null) {
+                resolvedClassLoader = localClassLoader;
+                final Enumeration<URL> resources = localClassLoader.getResources(packageName);
+
+                while (resources != null && resources.hasMoreElements()) {
+                    resourceList.add(resources.nextElement());
+                }
+            }
+
+            if (N.isEmpty(resourceList) && sysClassLoader != null && sysClassLoader != localClassLoader) {
+                resolvedClassLoader = sysClassLoader;
+                final Enumeration<URL> resources = sysClassLoader.getResources(packageName);
 
                 while (resources != null && resources.hasMoreElements()) {
                     resourceList.add(resources.nextElement());
@@ -1596,7 +1611,7 @@ public final class ClassUtil {
             logger.debug("Found resources: " + resourceList + " by package name(" + packageName + ")");
         }
 
-        return resourceList;
+        return new PackageResources(resourceList, resolvedClassLoader);
     }
 
     private static String filePathToPackageName(final String entryName) {
@@ -1605,7 +1620,8 @@ public final class ClassUtil {
     }
 
     private static String packageNameToFilePath(final String packageName) {
-        final String pkgPath = packageName.replace('.', '/');
+        // A backslash is a separator too, as in filePathToPackageName, so a name the validation accepts is the one looked up.
+        final String pkgPath = packageName.replace('\\', '/').replace('.', '/');
         return pkgPath.endsWith("/") ? pkgPath : (pkgPath + "/");
     }
 
@@ -1767,7 +1783,7 @@ public final class ClassUtil {
      *
      * @param <T> the type whose constructor is to be retrieved
      * @param targetClass the class object
-     * @param parameterTypes the parameter types of the constructor; may be empty for the no-arg constructor
+     * @param parameterTypes the parameter types of the constructor; may be {@code null} or empty for the no-arg constructor
      * @return the constructor declared in the specified class with the specified parameter types, or {@code null} if no constructor is found
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}
      * @see #getDeclaredMethod(Class, String, Class...)
@@ -1777,7 +1793,7 @@ public final class ClassUtil {
     public static <T> Constructor<T> getDeclaredConstructor(final Class<T> targetClass, final Class<?>... parameterTypes) throws IllegalArgumentException {
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        final List<Class<?>> signature = parameterTypes == null ? Collections.emptyList() : Array.asList(parameterTypes);
+        final List<Class<?>> signature = parameterTypes == null || parameterTypes.length == 0 ? Collections.emptyList() : Array.asList(parameterTypes);
         final Map<List<Class<?>>, Constructor<?>> constructors = classDeclaredConstructorPool.get(targetClass);
         Constructor<?> constructor = constructors.get(signature);
 
@@ -1790,7 +1806,7 @@ public final class ClassUtil {
 
             // Cache successes only: a missing signature on a long-lived owner must not retain child-loader classes.
             // Keep accessibility unchanged, and never retain the caller's mutable parameter array.
-            final List<Class<?>> key = parameterTypes == null ? Collections.emptyList() : Array.asList(parameterTypes.clone());
+            final List<Class<?>> key = parameterTypes == null || parameterTypes.length == 0 ? Collections.emptyList() : Array.asList(parameterTypes.clone());
             final Constructor<?> existing = constructors.putIfAbsent(key, constructor);
             if (existing != null) {
                 constructor = existing;
@@ -1974,22 +1990,16 @@ public final class ClassUtil {
     public static String getParameterizedTypeNameByMethod(final Method method) throws IllegalArgumentException {
         N.checkArgNotNull(method, cs.method);
 
-        String typeName = null;
-
-        final java.lang.reflect.Type[] genericParameterTypes = method.getGenericParameterTypes();
-
-        if (N.notEmpty(genericParameterTypes)) {
-            typeName = formatParameterizedTypeName(genericParameterTypes[0].getTypeName());
-        } else {
-            typeName = formatParameterizedTypeName(method.getGenericReturnType().getTypeName());
-        }
+        final boolean hasParams = method.getParameterCount() > 0;
+        final String typeName = formatParameterizedTypeName(
+                hasParams ? method.getGenericParameterTypes()[0].getTypeName() : method.getGenericReturnType().getTypeName());
 
         Class<?> methodType = null;
 
         if (Strings.isNotEmpty(typeName) && typeName.indexOf('<') > 0 && typeName.indexOf('>') > 0) { // NOSONAR
             try {
                 final Type<Object> type = Type.of(typeName);
-                methodType = N.notEmpty(genericParameterTypes) ? method.getParameterTypes()[0] : method.getReturnType();
+                methodType = hasParams ? method.getParameterTypes()[0] : method.getReturnType();
 
                 if (methodType.isAssignableFrom(type.javaType())) {
                     return type.name();
@@ -2000,7 +2010,7 @@ public final class ClassUtil {
         }
 
         if (methodType == null) {
-            methodType = N.notEmpty(genericParameterTypes) ? method.getParameterTypes()[0] : method.getReturnType();
+            methodType = hasParams ? method.getParameterTypes()[0] : method.getReturnType();
         }
 
         return Type.of(methodType).name();
@@ -2022,7 +2032,7 @@ public final class ClassUtil {
      * generic parameters, and built-in type mappings while maintaining type accuracy and readability across
      * different Java versions and compilation environments where type name representation may vary.</p>
      *
-     * <p><b>Key Transformation Operations:</b>
+     * <p><b>Key Transformation Operations:</b></p>
      * <ul>
      *   <li><b>Built-in Type Mapping:</b> Removes "java.lang." from jdk built-in types</li>
      *   <li><b>Prefix Removal:</b> Removes "class " and "interface " prefixes from type names</li>
@@ -2035,7 +2045,7 @@ public final class ClassUtil {
      *   <li><b>Package Path Optimization:</b> Handles fully qualified names with appropriate formatting</li>
      * </ul>
      *
-     * <p><b>Type Name Transformation Examples:</b>
+     * <p><b>Type Name Transformation Examples:</b></p>
      * <table border="1" style="border-collapse: collapse;">
      *   <caption><b>Common Type Name Transformations</b></caption>
      *   <tr style="background-color: #f2f2f2;">
@@ -2070,7 +2080,7 @@ public final class ClassUtil {
      *   </tr>
      * </table>
      *
-     * <p><b>Common Usage Patterns:</b>
+     * <p><b>Common Usage Patterns:</b></p>
      * <pre>{@code
      * // Format reflection-based type names for display
      * Field field = MyClass.class.getDeclaredField("myProperty");
@@ -2099,17 +2109,19 @@ public final class ClassUtil {
      * }
      * }</pre>
      *
-     * <p><b>Array Type Handling:</b>
+     * <p><b>Array Type Handling:</b></p>
      * <ul>
-     *   <li><b>Object Arrays:</b> Normalizes Class.toString() forms like "class [Ljava.lang.String;" to "String[]"</li>
+     *   <li><b>Object and Primitive Arrays:</b> Normalizes JVM array descriptors and {@code Class.toString()} forms
+     *       such as {@code "class [Ljava.lang.String;"} or {@code "class [[Ljava.lang.String;"} to {@code "String[]"}
+     *       and {@code "String[][]"}</li>
      * </ul>
      *
-     * <p><b>Inner Class and Nested Type Processing:</b>
+     * <p><b>Inner Class and Nested Type Processing:</b></p>
      * <ul>
      *   <li><b>Duplicated Owner Cleanup:</b> Collapses duplicated owner-type name segments around '$'; the '$' separator is kept in the result</li>
      * </ul>
      *
-     * <p><b>Comparison and Compatibility:</b>
+     * <p><b>Comparison and Compatibility:</b></p>
      * <ul>
      *   <li><b>vs. Class.getSimpleName():</b> Handles generic types and provides more comprehensive formatting</li>
      *   <li><b>vs. Type.getTypeName():</b> Adds intelligent cleanup and standardization</li>
@@ -2117,7 +2129,7 @@ public final class ClassUtil {
      *   <li><b>Cross-JVM Compatibility:</b> Standardizes type names across different Java implementations</li>
      * </ul>
      *
-     * <p><b>Error Handling and Edge Cases:</b>
+     * <p><b>Error Handling and Edge Cases:</b></p>
      * <ul>
      *   <li><b>Null Input:</b> Handles {@code null} input gracefully without throwing exceptions</li>
      *   <li><b>Empty Strings:</b> Processes empty type names appropriately</li>
@@ -2125,7 +2137,7 @@ public final class ClassUtil {
      *   <li><b>Unicode Characters:</b> Proper handling of Unicode characters in type names</li>
      * </ul>
      *
-     * <p><b>Best Practices and Recommendations:</b>
+     * <p><b>Best Practices and Recommendations:</b></p>
      * <ul>
      *   <li>Use this method for user-facing type name display to ensure consistency</li>
      *   <li>Cache formatted type names if performing repeated formatting operations</li>
@@ -2156,6 +2168,7 @@ public final class ClassUtil {
      * @see #getParameterizedTypeNameByField(Field)
      * @see #getParameterizedTypeNameByMethod(Method)
      */
+    @MayReturnNull
     public static String formatParameterizedTypeName(final String parameterizedTypeName) {
         if (Strings.isEmpty(parameterizedTypeName)) {
             return parameterizedTypeName;
@@ -2169,21 +2182,55 @@ public final class ClassUtil {
 
         res = parameterizedTypeName;
 
-        if (res.startsWith("class [L") && res.endsWith(";")) {
-            res = res.substring("class [L".length(), res.length() - 1) + "[]";
+        final int prefixOffset = res.startsWith("class ") ? "class ".length() : (res.startsWith("interface ") ? "interface ".length() : 0);
+
+        if (prefixOffset < res.length() && res.charAt(prefixOffset) == '[') {
+            int dimEnd = prefixOffset;
+
+            while (dimEnd < res.length() && res.charAt(dimEnd) == '[') {
+                dimEnd++;
+            }
+
+            final int dimensions = dimEnd - prefixOffset;
+
+            if (dimEnd < res.length()) {
+                final char typeCode = res.charAt(dimEnd);
+
+                if (typeCode == 'L' && dimEnd + 2 < res.length() && res.indexOf(';', dimEnd + 1) == res.length() - 1) {
+                    res = res.substring(dimEnd + 1, res.length() - 1) + "[]".repeat(dimensions);
+                } else if (dimEnd + 1 == res.length()) {
+                    final String primitiveName = switch (typeCode) {
+                        case 'Z' -> "boolean";
+                        case 'C' -> "char";
+                        case 'B' -> "byte";
+                        case 'S' -> "short";
+                        case 'I' -> "int";
+                        case 'J' -> "long";
+                        case 'F' -> "float";
+                        case 'D' -> "double";
+                        default -> null;
+                    };
+
+                    if (primitiveName != null) {
+                        return primitiveName + "[]".repeat(dimensions);
+                    }
+                }
+            }
         }
 
-        if (res.startsWith("interface [L") && res.endsWith(";")) {
-            res = res.substring("interface [L".length(), res.length() - 1) + "[]";
+        // Collapse duplicated owner prefixes before stripping "java.lang." so both halves of a duplicated
+        // java.lang.* owner (e.g. "java.lang.Thread.java.lang.Thread$State") still match.
+        if (res.contains("class ") || res.contains("interface ")) {
+            res = CLASS_OR_INTERFACE_PREFIX.matcher(res).replaceAll("");
         }
-
-        // Strip a complete "java.lang." token only when a class name follows (uppercase): subpackages such as
-        // java.lang.reflect and user packages containing that segment must keep their full name.
-        res = JAVA_LANG_PREFIX.matcher(res).replaceAll("").replace("class ", "").replace("interface ", ""); //NOSONAR
 
         if (res.indexOf('$') > 0) {
             res = collapseDuplicatedOwnerPrefixes(res);
         }
+
+        // Strip a complete "java.lang." token only when a class name follows (uppercase): subpackages such as
+        // java.lang.reflect and user packages containing that segment must keep their full name.
+        res = JAVA_LANG_PREFIX.matcher(res).replaceAll("");
 
         return res;
     }
@@ -2292,16 +2339,17 @@ public final class ClassUtil {
             return 0;
         }
 
-        final Class<?> cParent = child.getSuperclass();
-        int d = parent.equals(cParent) ? 1 : 0;
+        int distance = 0;
 
-        if (d == 1) {
-            return d;
+        for (Class<?> curr = child.getSuperclass(); curr != null; curr = curr.getSuperclass()) {
+            distance++;
+
+            if (parent.equals(curr)) {
+                return distance;
+            }
         }
 
-        d += inheritanceDistance(cParent, parent);
-
-        return d > 0 ? d + 1 : -1;
+        return -1;
     }
 
     /**
@@ -2344,12 +2392,16 @@ public final class ClassUtil {
      * @see #hierarchy(Class)
      */
     public static ObjIterator<Class<?>> hierarchy(final Class<?> type, final boolean includeInterface) {
+        if (type == null) {
+            return ObjIterator.empty();
+        }
+
         final ObjIterator<Class<?>> superClassesIter = new ObjIterator<>() {
-            private final Holder<Class<?>> next = new Holder<>(type);
+            private Class<?> next = type;
 
             @Override
             public boolean hasNext() {
-                return next.value() != null;
+                return next != null;
             }
 
             /**
@@ -2358,12 +2410,12 @@ public final class ClassUtil {
              */
             @Override
             public Class<?> next() throws NoSuchElementException {
-                if (!hasNext()) {
+                if (next == null) {
                     throw new NoSuchElementException();
                 }
 
-                final Class<?> result = next.value();
-                next.setValue(result.getSuperclass());
+                final Class<?> result = next;
+                next = result.getSuperclass();
                 return result;
             }
         };
@@ -2388,27 +2440,28 @@ public final class ClassUtil {
             @Override
             public Class<?> next() throws NoSuchElementException {
                 if (interfacesIter.hasNext()) {
-                    final Class<?> nextInterface = interfacesIter.next();
-                    seenInterfaces.add(nextInterface);
-                    return nextInterface;
+                    return interfacesIter.next();
                 }
 
                 final Class<?> nextSuperclass = superClassesIter.next();
-                final Set<Class<?>> currentInterfaces = new LinkedHashSet<>();
+                final Class<?>[] directInterfaces = nextSuperclass.getInterfaces();
 
-                walkInterfaces(currentInterfaces, nextSuperclass);
-
-                interfacesIter = currentInterfaces.iterator();
+                if (directInterfaces.length > 0) {
+                    final List<Class<?>> currentInterfaces = new ArrayList<>(directInterfaces.length);
+                    walkInterfaces(currentInterfaces, directInterfaces);
+                    interfacesIter = currentInterfaces.iterator();
+                }
 
                 return nextSuperclass;
             }
 
-            private void walkInterfaces(final Set<Class<?>> addTo, final Class<?> c) {
-                for (final Class<?> cls : c.getInterfaces()) {
-                    // Each discovered interface has already contributed all of its ancestors. Rewalking
-                    // shared diamond branches would multiply work without adding any new output.
-                    if (!seenInterfaces.contains(cls) && addTo.add(cls)) {
-                        walkInterfaces(addTo, cls);
+            private void walkInterfaces(final List<Class<?>> addTo, final Class<?>[] interfaces) {
+                for (final Class<?> cls : interfaces) {
+                    // Each discovered interface contributes all of its ancestors immediately. Recording
+                    // discovery in seenInterfaces avoids rewalking shared diamond branches and deduplicates addTo.
+                    if (seenInterfaces.add(cls)) {
+                        addTo.add(cls);
+                        walkInterfaces(addTo, cls.getInterfaces());
                     }
                 }
             }
@@ -2426,13 +2479,17 @@ public final class ClassUtil {
 
         if (method == null) {
             final Method[] methods = targetClass.getDeclaredMethods();
+            final int paramCount = parameterTypes == null ? 0 : parameterTypes.length;
 
             for (final Method m : methods) {
-                if (m.getName().equalsIgnoreCase(methodName)
-                        && (parameterTypes == null ? m.getParameterCount() == 0 : N.equals(parameterTypes, m.getParameterTypes()))) {
-                    method = m;
-
-                    break;
+                if (m.getParameterCount() == paramCount && m.getName().equalsIgnoreCase(methodName)
+                        && (paramCount == 0 || N.equals(parameterTypes, m.getParameterTypes()))) {
+                    // Prefer concrete declared methods over synthetic bridge methods, and narrower return types
+                    // when bridge status matches, mirroring Class#getDeclaredMethod regardless of JVM method order.
+                    if (method == null || (method.isBridge() && !m.isBridge()) || (method.isBridge() == m.isBridge()
+                            && !m.getReturnType().equals(method.getReturnType()) && method.getReturnType().isAssignableFrom(m.getReturnType()))) {
+                        method = m;
+                    }
                 }
             }
         }
@@ -2479,12 +2536,13 @@ public final class ClassUtil {
      * @param <T> the type of the object to be returned
      * @param method the static method to be invoked
      * @param arguments the arguments to be passed to the method
-     * @return the result of invoking the method
+     * @return the result of invoking the method, or {@code null} if the method has a {@code void} return type or returns {@code null}
      * @throws IllegalArgumentException if {@code method} is {@code null}, or the arguments have an incompatible count or type.
      * @throws NullPointerException if the method is not static and no instance is supplied.
      * @throws RuntimeException if the underlying method is inaccessible or throws an exception
      * @see #invokeMethod(Object, Method, Object...)
      */
+    @MayReturnNull
     public static <T> T invokeMethod(final Method method, final Object... arguments) throws IllegalArgumentException, NullPointerException, RuntimeException {
         return invokeMethod(null, method, arguments);
     }
@@ -2504,13 +2562,14 @@ public final class ClassUtil {
      * @param instance the object on which the method is to be invoked, or {@code null} for static methods
      * @param method the method to be invoked
      * @param arguments the arguments to be passed to the method
-     * @return the result of invoking the method
+     * @return the result of invoking the method, or {@code null} if the method has a {@code void} return type or returns {@code null}
      * @throws IllegalArgumentException if {@code method} is {@code null}, a non-static method receives an instance of an incompatible class,
      *         or the arguments have an incompatible count or type.
      * @throws NullPointerException if a non-static method is invoked with a {@code null} instance.
      * @throws RuntimeException if the underlying method is inaccessible or throws an exception
      * @see #invokeMethod(Method, Object...)
      */
+    @MayReturnNull
     public static <T> T invokeMethod(final Object instance, final Method method, final Object... arguments)
             throws IllegalArgumentException, NullPointerException, RuntimeException {
         N.checkArgNotNull(method, cs.method);

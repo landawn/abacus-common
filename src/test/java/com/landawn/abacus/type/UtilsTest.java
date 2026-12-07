@@ -1,5 +1,6 @@
 package com.landawn.abacus.type;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -19,10 +20,13 @@ import java.io.Writer;
 import java.sql.Blob;
 import java.sql.Clob;
 import java.sql.SQLException;
+import java.util.List;
 
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.util.BufferedJsonWriter;
+import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Objectory;
 
 public class UtilsTest extends TestBase {
@@ -125,5 +129,59 @@ public class UtilsTest extends TestBase {
         doThrow(new SQLException("free")).when(failingFree).free();
         final SQLException thrown2 = assertThrows(SQLException.class, () -> Utils.openBinaryStream(failingFree));
         assertEquals("free", thrown2.getSuppressed()[0].getMessage());
+    }
+
+    @Test
+    public void testParseTupleElementsArityZero() {
+        assertSame(N.EMPTY_OBJECT_ARRAY, Utils.parseTupleElements("[]", "Tuple0", List.of()));
+        assertSame(N.EMPTY_OBJECT_ARRAY, Utils.parseTupleElements("  [   ]  ", "Tuple0", List.of()));
+
+        assertThrows(IllegalArgumentException.class, () -> Utils.parseTupleElements("[1]", "Tuple0", List.of()));
+        assertThrows(IllegalArgumentException.class, () -> Utils.parseTupleElements("[null]", "Tuple0", List.of()));
+    }
+
+    @Test
+    public void testParseTupleElementsNonPooledSlotTypeFallback() {
+        // PasswordType("MD5") has name "Password", which differs from the pooled SHA-256 PasswordType instance.
+        final PasswordType md5PasswordType = new PasswordType("MD5");
+        assertArrayEquals(new Object[] { "secret" }, Utils.parseTupleElements("[\"secret\"]", "Tuple1", List.of(md5PasswordType)));
+
+        // A completely unpooled custom slot type must also be honored via CollectionType(List.class, slotType).
+        final Type<String> customSlotType = new AbstractType<>("UnpooledTupleSlot_" + System.nanoTime()) {
+            @Override
+            public Class<String> javaType() {
+                return String.class;
+            }
+
+            @Override
+            public String stringOf(final String x) {
+                return x;
+            }
+
+            @Override
+            public String valueOf(final String str) {
+                return str == null ? null : "decoded:" + str;
+            }
+        };
+
+        assertArrayEquals(new Object[] { "decoded:abc" }, Utils.parseTupleElements("[\"abc\"]", "Tuple1", List.of(customSlotType)));
+    }
+
+    @Test
+    public void testWriteStringContentCharArrayNullDelegatesToWriter() throws IOException {
+        final BufferedJsonWriter mockWriter = mock(BufferedJsonWriter.class);
+        Utils.writeStringContent(mockWriter, (char[]) null, 1, 2, '\'');
+        verify(mockWriter).writeCharacter((char[]) null, 1, 2);
+
+        final BufferedJsonWriter realWriter = Objectory.createBufferedJsonWriter();
+        try {
+            assertThrows(NullPointerException.class, () -> Utils.writeStringContent(realWriter, (char[]) null, 0, 0, '\''));
+
+            final char[] chars = "x'y'z".toCharArray();
+            Utils.writeStringContent(realWriter, chars, 1, 3, '\'');
+            assertEquals("\\'y\\'", realWriter.toString());
+        } finally {
+            Objectory.recycle(realWriter);
+        }
     }
 }

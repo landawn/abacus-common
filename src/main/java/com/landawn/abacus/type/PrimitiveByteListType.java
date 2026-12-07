@@ -91,7 +91,7 @@ public final class PrimitiveByteListType extends AbstractPrimitiveListType<ByteL
     /**
      * Returns the parameter types associated with this list type.
      *
-     * @return an immutable list containing the Byte Type that describes the elements of this list type
+     * @return an immutable list containing the primitive {@code byte} Type that describes the elements of this list type
      * @see #elementType()
      */
     @Override
@@ -151,8 +151,10 @@ public final class PrimitiveByteListType extends AbstractPrimitiveListType<ByteL
      *
      * @param str the string to parse
      * @return a ByteList created from the parsed values, or {@code null} if input is {@code null}, empty or blank
-     * @throws IllegalArgumentException if an unquoted element is empty or whitespace-only.
-     * @throws NumberFormatException if an element is not a valid integer literal
+     * @throws IllegalArgumentException if an unquoted element is empty or whitespace-only, or a quoted element
+     *         contains a malformed Unicode escape.
+     * @throws NumberFormatException if an element, read by its content when quoted, is not a valid integer literal (an
+     *         empty quoted element included)
      * @throws ArithmeticException if an element is out of the {@code byte} range (e.g. {@code 128})
      * @see #valueOf(Object)
      * @see #stringOf(ByteList)
@@ -165,6 +167,29 @@ public final class PrimitiveByteListType extends AbstractPrimitiveListType<ByteL
         }
 
         final byte[] array = arrayType.valueOf(str);
+        return array == null ? null : ByteList.of(array);
+    }
+
+    /**
+     * Converts an object to a {@link ByteList}, copying an existing {@code ByteList} when using the built-in
+     * {@code byte[]} handler and delegating other inputs (including {@code byte[]}, {@link java.io.InputStream},
+     * and {@link java.sql.Blob}) to {@code arrayType.valueOf(obj)}.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return the converted {@code ByteList}, or {@code null} if {@code obj} is {@code null}
+     */
+    @MayReturnNull
+    @Override
+    public ByteList valueOf(final Object obj) {
+        if (obj == null) {
+            return null;
+        } else if (obj instanceof ByteList list && arrayType instanceof PrimitiveByteArrayType) {
+            return list.copy();
+        } else if (obj instanceof String str) {
+            return valueOf(str);
+        }
+
+        final byte[] array = arrayType.valueOf(obj);
         return array == null ? null : ByteList.of(array);
     }
 
@@ -278,10 +303,9 @@ public final class PrimitiveByteListType extends AbstractPrimitiveListType<ByteL
      * @param x the list to append; may be {@code null}
      * @throws NullPointerException if {@code appendable} is {@code null}
      * @throws IOException if writing to the destination fails
-     * @implNote With the built-in array handler and a destination known not to invoke application callbacks,
-     * this method reads the backing array directly up to {@code x.size()}. Otherwise, it delegates to the cached
-     * array handler with a snapshot of the logical elements, taken before invoking destination or handler callbacks.
-     * Neither path trims the list or includes unused backing-array capacity.
+     * @implNote With the built-in array handler, this method reads the backing array directly up to {@code x.size()}.
+     * A custom cached array handler instead receives a copy containing only the logical elements. Neither path trims
+     * the list or includes unused backing-array capacity. The list must not be modified during this call.
      * @see #arrayType()
      * @see #serializeTo(CharacterWriter, ByteList, JsonXmlSerConfig)
      */
@@ -290,7 +314,7 @@ public final class PrimitiveByteListType extends AbstractPrimitiveListType<ByteL
     public void appendTo(final Appendable appendable, final ByteList x) throws NullPointerException, IOException {
         if (x == null) {
             appendable.append(NULL_STRING);
-        } else if (arrayType instanceof PrimitiveByteArrayType && canWriteDirectly(appendable)) {
+        } else if (arrayType instanceof PrimitiveByteArrayType) {
             appendTo(appendable, x.internalArray(), x.size());
         } else {
             arrayType.appendTo(appendable, x.toArray());
@@ -310,11 +334,9 @@ public final class PrimitiveByteListType extends AbstractPrimitiveListType<ByteL
      * @param config the serialization configuration; may be {@code null} and is passed unchanged when delegating to the array handler
      * @throws NullPointerException if {@code writer} is {@code null}
      * @throws IOException if writing to the destination fails
-     * @implNote With the built-in array handler, a writer known not to invoke application callbacks, and either
-     * a {@code null} configuration or an unextended built-in JSON/XML configuration, this method reads the backing
-     * array directly up to {@code x.size()}. Otherwise, it delegates to the cached array handler with a snapshot of
-     * the logical elements, taken before invoking writer, configuration, or handler callbacks. Neither path trims
-     * the list or includes unused backing-array capacity.
+     * @implNote With the built-in array handler, this method reads the backing array directly up to {@code x.size()}.
+     * A custom cached array handler instead receives a copy containing only the logical elements. Neither path trims
+     * the list or includes unused backing-array capacity. The list must not be modified during this call.
      * @see #arrayType()
      * @see #appendTo(Appendable, ByteList)
      */
@@ -323,7 +345,7 @@ public final class PrimitiveByteListType extends AbstractPrimitiveListType<ByteL
     public void serializeTo(final CharacterWriter writer, final ByteList x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
-        } else if (arrayType instanceof PrimitiveByteArrayType && canWriteDirectly(writer, config)) {
+        } else if (arrayType instanceof PrimitiveByteArrayType) {
             serializeTo(writer, x.internalArray(), x.size());
         } else {
             arrayType.serializeTo(writer, x.toArray(), config);

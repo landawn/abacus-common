@@ -18,7 +18,7 @@ package com.landawn.abacus.type;
  * Type handler for {@link Object} (and arbitrary subtype) values, providing basic
  * serialization, deserialization, and type conversion capabilities. This is the most
  * general fallback {@link Type} implementation, used when no more specific handler is
- * available for the runtime class. It inherits its behavior from {@link SingleValueType}.
+ * available for the runtime class. It inherits its behavior from {@code SingleValueType}.
  *
  * @param <T> the specific Java class this type handler manages; defaults to {@link Object}
  *            when constructed via the no-arg constructor, but may be parameterized to any

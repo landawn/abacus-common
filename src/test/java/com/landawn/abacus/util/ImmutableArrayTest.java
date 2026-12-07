@@ -424,4 +424,61 @@ public class ImmutableArrayTest extends TestBase {
         final ImmutableArray<String> array = new ImmutableArray<>(null);
         assertEquals(0, array.length());
     }
+
+    @Test
+    public void testAsList_PreservesOwnershipForOwningVsWrapped() {
+        final ImmutableArray<String> owned = ImmutableArray.of("a", "b");
+        final ImmutableList<String> ownedList = owned.asList();
+        Assertions.assertSame(ownedList, ImmutableList.copyOf(ownedList));
+
+        final ImmutableArray<String> copied = ImmutableArray.copyOf(new String[] { "x", "y" });
+        final ImmutableList<String> copiedList = copied.asList();
+        Assertions.assertSame(copiedList, ImmutableList.copyOf(copiedList));
+
+        final ImmutableList<String> singleList = ImmutableArray.of("only").asList();
+        Assertions.assertSame(singleList, singleList.reversed());
+
+        final String[] raw = { "m", "n" };
+        @SuppressWarnings("deprecation")
+        final ImmutableArray<String> wrapped = ImmutableArray.wrap(raw);
+        final ImmutableList<String> wrappedList = wrapped.asList();
+        final ImmutableList<String> defensiveCopy = ImmutableList.copyOf(wrappedList);
+        Assertions.assertNotSame(wrappedList, defensiveCopy);
+
+        raw[0] = "changed";
+        Assertions.assertEquals(Arrays.asList("changed", "n"), wrappedList);
+        Assertions.assertEquals(Arrays.asList("m", "n"), defensiveCopy);
+    }
+
+    @Test
+    public void testSpliterator_CharacteristicsAndSplit() {
+        final ImmutableArray<String> owned = ImmutableArray.of("a", "b", "c", "d");
+        final java.util.Spliterator<String> sp = owned.spliterator();
+
+        Assertions.assertEquals(4L, sp.getExactSizeIfKnown());
+        Assertions.assertTrue(sp.hasCharacteristics(java.util.Spliterator.ORDERED));
+        Assertions.assertTrue(sp.hasCharacteristics(java.util.Spliterator.SIZED));
+        Assertions.assertTrue(sp.hasCharacteristics(java.util.Spliterator.SUBSIZED));
+        Assertions.assertTrue(sp.hasCharacteristics(java.util.Spliterator.IMMUTABLE));
+
+        final java.util.Spliterator<String> prefix = sp.trySplit();
+        Assertions.assertNotNull(prefix);
+        final List<String> left = new ArrayList<>();
+        final List<String> right = new ArrayList<>();
+        prefix.forEachRemaining(left::add);
+        sp.forEachRemaining(right::add);
+        Assertions.assertEquals(Arrays.asList("a", "b"), left);
+        Assertions.assertEquals(Arrays.asList("c", "d"), right);
+
+        @SuppressWarnings("deprecation")
+        final ImmutableArray<String> wrapped = ImmutableArray.wrap(new String[] { "a", "b" });
+        Assertions.assertTrue(wrapped.spliterator().hasCharacteristics(java.util.Spliterator.ORDERED));
+        Assertions.assertFalse(wrapped.spliterator().hasCharacteristics(java.util.Spliterator.IMMUTABLE));
+
+        final ImmutableArray<? extends Number> nums = ImmutableArray.of(1, 2, 3, 2);
+        Assertions.assertTrue(nums.contains(2));
+        Assertions.assertFalse(nums.contains("notANumber"));
+        Assertions.assertEquals(1, nums.indexOf(2));
+        Assertions.assertEquals(3, nums.lastIndexOf(2));
+    }
 }

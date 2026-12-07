@@ -14,7 +14,9 @@
 
 package com.landawn.abacus.util;
 
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
 
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.annotation.Internal;
@@ -89,11 +91,11 @@ public final class ImmutableBiMap<K, V> extends AbstractImmutableMap<K, V> {
 
     /**
      * The backing {@link BiMap}, kept unwrapped so that the reverse lookups ({@link #getByValue(Object)},
-     * {@link #inverse()}) and the {@code Set}-typed {@link #values()} can be served directly. All the
-     * {@code Map} views come from the superclass's unmodifiable wrapper instead, so this reference never
-     * escapes to a caller.
+     * {@link #inverse()}) and the {@link ImmutableSet} views ({@link #keySet()}, {@link #values()},
+     * {@link #entrySet()}) can be served directly. {@link AbstractImmutableMap} blocks all mutating
+     * operations, so this reference never escapes to a caller.
      */
-    private final BiMap<K, V> biMap;
+    final BiMap<K, V> biMap;
 
     /** Lazily created by {@link #inverse()}; {@code volatile} for safe publication under double-checked locking. */
     private volatile ImmutableBiMap<V, K> invertedView;
@@ -123,7 +125,10 @@ public final class ImmutableBiMap<K, V> extends AbstractImmutableMap<K, V> {
     @Internal
     @SuppressWarnings("unchecked")
     ImmutableBiMap(final BiMap<? extends K, ? extends V> map, final boolean ownsBacking) throws NullPointerException {
-        super(map, false, ownsBacking);
+        // BiMap's keySet(), values(), and entrySet() are already ImmutableSet views (the overrides below return
+        // them directly), and AbstractImmutableMap blocks all mutators, so a Collections.unmodifiableMap
+        // wrapper is unneeded.
+        super(Objects.requireNonNull(map), true, ownsBacking);
         biMap = (BiMap<K, V>) map;
     }
 
@@ -162,7 +167,7 @@ public final class ImmutableBiMap<K, V> extends AbstractImmutableMap<K, V> {
      * @return a new, empty, insertion-ordered {@code BiMap}
      */
     private static <K, V> BiMap<K, V> orderedBiMap(final int pairCount) {
-        return new BiMap<>(() -> N.newLinkedHashMap(pairCount), () -> N.newLinkedHashMap(pairCount));
+        return new BiMap<>(Suppliers.ofLinkedHashMap(), Suppliers.ofLinkedHashMap(), N.newLinkedHashMap(pairCount), N.newLinkedHashMap(pairCount));
     }
 
     /**
@@ -628,10 +633,11 @@ public final class ImmutableBiMap<K, V> extends AbstractImmutableMap<K, V> {
      * that order.</p>
      *
      * <p><b>The result's own iteration order is best-effort, not guaranteed.</b> An {@code ImmutableBiMap}
-     * source is copied through its own backing-map suppliers, which reproduce it exactly only when they build the
-     * same kind of map that backs it. They do not for {@code N.enumNameMap(DayOfWeek.class)}: its
-     * {@link java.util.EnumMap} key map has a {@code HashMap} supplier, so the copy iterates in hash order, not in
-     * the enum's declaration order. Any other source is copied by
+     * source that does not own its backing map is copied through its backing-map suppliers, which reproduce it
+     * exactly only when they build the same kind of map that backs it (for example, wrapping a {@code BiMap} whose
+     * {@link java.util.EnumMap} key map was given a {@code HashMap} supplier iterates the copy in hash order rather
+     * than the enum's declaration order; {@code N.enumNameMap(Class)} returns an owning instance, so {@code copyOf}
+     * returns it unchanged in O(1)). Any other source is copied by
      * {@link BiMap#copyOf(Map)}, which mirrors the source's runtime map class where it can - so a
      * {@link java.util.LinkedHashMap} or {@link java.util.SortedMap} source does keep its order - and copies a
      * source whose class cannot be instantiated reflectively, such as
@@ -780,9 +786,8 @@ public final class ImmutableBiMap<K, V> extends AbstractImmutableMap<K, V> {
      */
     @Override
     public ImmutableSet<K> keySet() {
-        // The superclass would hand back Collections.unmodifiableMap(biMap).keySet(), re-wrapping a view that
-        // BiMap already publishes as an ImmutableSet. Returning the BiMap's own view drops that redundant
-        // layer and narrows the static type to match values().
+        // The constructor passes biMap unwrapped to the superclass, so super.keySet() would return this same
+        // ImmutableSet typed only as Set. The override narrows the static type to match values() and entrySet().
         return biMap.keySet();
     }
 
@@ -806,8 +811,8 @@ public final class ImmutableBiMap<K, V> extends AbstractImmutableMap<K, V> {
      */
     @Override
     public ImmutableSet<Map.Entry<K, V>> entrySet() {
-        // As in keySet(): BiMap.entrySet() is already an ImmutableSet of immutable entries, so the
-        // superclass's UnmodifiableEntrySet layer would only add a second wrapper around each entry.
+        // As in keySet(): super.entrySet() would return this same ImmutableSet of immutable entries typed only
+        // as Set; the override narrows the static type.
         return biMap.entrySet();
     }
 
@@ -831,9 +836,8 @@ public final class ImmutableBiMap<K, V> extends AbstractImmutableMap<K, V> {
      */
     @Override
     public ImmutableSet<V> values() {
-        // AbstractImmutableMap.values() would return Collections.unmodifiableMap(biMap).values(), an
-        // UnmodifiableCollection: not a Set, and (like every JDK map value view) equal only by identity.
-        // BiMap.values() is already an ImmutableSet, so it can be handed out directly.
+        // As in keySet(): AbstractImmutableMap.values() would return this same ImmutableSet typed only as
+        // Collection; the override narrows the static type to the Set that a BiMap's unique values form.
         return biMap.values();
     }
 
@@ -975,9 +979,10 @@ public final class ImmutableBiMap<K, V> extends AbstractImmutableMap<K, V> {
          * Creates a builder that accumulates entries into a newly allocated insertion-ordered {@link BiMap}.
          */
         Builder() {
-            // Same LinkedHashMap backing as of(...): a HashMap-backed BiMap would iterate in hash order
-            // while ImmutableMap.builder() and ImmutableBiMap.of preserve encounter order.
-            map = orderedBiMap(16);
+            // Same LinkedHashMap backing as of(...). Neither form allocates a hash table up front (HashMap
+            // allocates it on the first put); LinkedHashMap::new only lets that first put allocate the default
+            // 16-bucket tables instead of the 32-bucket tables that orderedBiMap(16) would presize.
+            map = new BiMap<>(LinkedHashMap::new, LinkedHashMap::new);
             ownsStorage = true;
         }
 

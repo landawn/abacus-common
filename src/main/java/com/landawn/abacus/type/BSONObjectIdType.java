@@ -94,4 +94,17 @@ public class BSONObjectIdType extends AbstractType<ObjectId> {
     public ObjectId valueOf(final String str) throws IllegalArgumentException {
         return Strings.isBlank(str) ? null : new ObjectId(str.trim());
     }
+
+    /**
+     * Converts an object to an {@link ObjectId}, returning an existing {@code ObjectId} instance unchanged.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return the same {@code ObjectId} if {@code obj} is already an {@code ObjectId}, a parsed {@code ObjectId} otherwise,
+     *         or {@code null} if {@code obj} is {@code null} or converts to a blank string
+     * @throws IllegalArgumentException if the trimmed nonblank string representation is not a valid 24-character hexadecimal ObjectId
+     */
+    @Override
+    public ObjectId valueOf(final Object obj) throws IllegalArgumentException {
+        return obj instanceof ObjectId objectId ? objectId : super.valueOf(obj);
+    }
 }

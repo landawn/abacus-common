@@ -22,6 +22,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
+import java.util.ListIterator;
 import java.util.RandomAccess;
 import java.util.function.Predicate;
 
@@ -57,7 +58,7 @@ import com.landawn.abacus.util.u.OptionalInt;
  * <p><b>The two start-index conventions.</b> A forward {@code fromIndex} is inclusive and a negative value is treated
  * as {@code 0}. A backward {@code startIndexFromBack} is inclusive too, but a negative value finds nothing, and it
  * means slightly different things in the two families - because an empty pattern legitimately matches one position
- * past the last element:
+ * past the last element:</p>
  * <ul>
  *   <li>Element searches - {@code last} over an array, a {@link Collection}, or a single character of a
  *       {@link String} - read it as an <i>element</i> index; the useful range is {@code [0, length - 1]} and
@@ -68,16 +69,17 @@ import com.landawn.abacus.util.u.OptionalInt;
  *       overloads pass {@code length} so an empty pattern matches at {@code length}, exactly as
  *       {@link String#lastIndexOf(String)} does.</li>
  * </ul>
- * Empty-pattern results follow {@code String.indexOf}/{@code lastIndexOf} throughout. In contrast, the explicit
+ * <p>Empty-pattern results follow {@code String.indexOf}/{@code lastIndexOf} throughout. In contrast, the explicit
  * pattern-slice bounds ({@code startIndexOfSubArray}, {@code sizeToMatch}) are validated: a negative
  * {@code sizeToMatch} raises {@link IllegalArgumentException} and any other invalid slice raises
  * {@link IndexOutOfBoundsException}; a negative or {@code NaN} {@code tolerance}, and a {@code null}
- * {@code predicate}, raise {@link IllegalArgumentException}; and the {@link Iterator} overloads of {@code of} raise
- * {@link ArithmeticException} when the match is found past element {@code Integer.MAX_VALUE}, because the index is
+ * {@code predicate}, raise {@link IllegalArgumentException}; and the {@link Iterator} overloads of {@code of},
+ * the {@link Collection} overloads of {@code of} and {@code allOf}, and {@link #last(Collection, Object)} raise
+ * {@link ArithmeticException} when a match is found past element {@code Integer.MAX_VALUE}, because the index is
  * counted as a {@code long} and then narrowed exactly.
  *
- * <p><b>Cost.</b> Element and predicate searches are O(n) and allocate nothing beyond the result, with the one
- * exception noted below. Subarray and sublist searches scan candidate positions with early termination on the first
+ * <p><b>Cost.</b> Element and predicate searches are O(n) and allocate nothing beyond the result.
+ * Subarray and sublist searches scan candidate positions with early termination on the first
  * mismatch. The primitive-array {@code ofSubArray}/{@code lastOfSubArray} searches keep that allocation-free scan for
  * ordinary inputs, but once a pattern of at least 16 elements has spent {@code max(64, 4 * searched length)}
  * comparisons on rejected candidates (a candidate rejected at its first element is not counted, except in the
@@ -85,19 +87,23 @@ import com.landawn.abacus.util.u.OptionalInt;
  * an {@code int[]} failure table of the pattern length. Object-array and list searches keep the plain scan - O(n*m)
  * worst case, with no pattern preprocessing - because their {@code equals} calls keep their original order and count,
  * so there a long, highly self-similar pattern really does cost that.
- * Single-element collection searches take an indexed path when the collection is a {@link RandomAccess} list;
- * otherwise {@code of} and {@code allOf} walk the iterator, while {@code last} uses reverse traversal for deques,
- * navigable sets, and non-list sequenced collections, then tries a public {@code descendingIterator()} on other
- * collection types. If no reverse iterator is available, it copies the collection to an array first, costing O(n)
- * extra space (for example, for a sequential list without a descending iterator). A sublist search takes the indexed
+ * For collection searches (when {@code size() < Integer.MAX_VALUE}), {@code allOf} takes an indexed path on any
+ * {@link RandomAccess} list, whereas {@code of} and {@code last} take the indexed path on known array-backed lists
+ * ({@code ArrayList}, {@code Arrays.asList}, {@code List.of}) and position {@link List#listIterator(int)} on other
+ * lists ({@code last} prefers {@code descendingIterator()} on a list that is also a {@link java.util.Deque}, such as
+ * {@code LinkedList}); on non-list collections, {@code of} and {@code allOf} walk the iterator, while {@code last} uses reverse
+ * traversal for deques, navigable sets, non-list sequenced collections, and collections exposing a public
+ * {@code descendingIterator()}, or scans forward tracking the last match in O(1) extra space when no reverse iterator
+ * is available (or when {@code size() == Integer.MAX_VALUE}). A sublist search takes the indexed
  * path when the searched list is {@code RandomAccess} (copying only the
- * matched slice of a pattern that is not {@code RandomAccess}, O(m) extra space), and otherwise copies the searched
- * region and the pattern to arrays first, which costs O(n) extra space.
+ * matched slice of a pattern that is not {@code RandomAccess}, O(m) extra space); on a non-{@code RandomAccess}
+ * searched list, a single-element ({@code sizeToMatch == 1}) search walks {@code ListIterator} directly in O(1) extra
+ * space, and longer patterns copy the searched region and the pattern to arrays first, costing O(n) extra space.
  *
  * <p>All methods are static. Array and collection contents are left unchanged; iterator searches consume input elements. Concurrent modification of an input is the
  * caller's problem, as usual.
  *
- * <p><b>Usage Examples:</b>
+ * <p><b>Usage Examples:</b></p>
  * <pre>{@code
  * int[] numbers = {1, 2, 3, 4, 5, 3, 2, 1};
  *
@@ -202,7 +208,7 @@ public final class Index {
      * @param valueToFind the boolean value to search for
      * @param fromIndex the index to start the search from (inclusive); negative values are treated as 0
      * @return an OptionalInt containing the zero-based index of the first occurrence of the value at or after {@code fromIndex},
-     *         or an empty OptionalInt if the value is not found, the array is {@code null}, or {@code fromIndex >= array.length}
+     *         or an empty OptionalInt if the value is not found, the array is {@code null}, or {@code fromIndex >= source.length}
      * @see #of(boolean[], boolean)
      * @see #of(Object[], Object, int)
      */
@@ -253,7 +259,7 @@ public final class Index {
      * @param valueToFind the char value to search for
      * @param fromIndex the index to start the search from (inclusive); negative values are treated as 0
      * @return an OptionalInt containing the zero-based index of the first occurrence of the value at or after {@code fromIndex},
-     *         or an empty OptionalInt if the value is not found, the array is {@code null}, or {@code fromIndex >= array.length}
+     *         or an empty OptionalInt if the value is not found, the array is {@code null}, or {@code fromIndex >= source.length}
      * @see #of(char[], char)
      * @see #of(Object[], Object, int)
      */
@@ -305,7 +311,7 @@ public final class Index {
      * @param valueToFind the byte value to search for
      * @param fromIndex the index to start the search from (inclusive); negative values are treated as 0
      * @return an OptionalInt containing the zero-based index of the first occurrence of the value at or after {@code fromIndex},
-     *         or an empty OptionalInt if the value is not found, the array is {@code null} or empty, or {@code fromIndex >= array.length}
+     *         or an empty OptionalInt if the value is not found, the array is {@code null} or empty, or {@code fromIndex >= source.length}
      * @see #of(boolean[], boolean, int)
      * @see #of(byte[], byte)
      * @see #of(Object[], Object, int)
@@ -358,7 +364,7 @@ public final class Index {
      * @param valueToFind the short value to search for
      * @param fromIndex the index to start the search from (inclusive); negative values are treated as 0
      * @return an OptionalInt containing the zero-based index of the first occurrence of the value at or after {@code fromIndex},
-     *         or an empty OptionalInt if the value is not found, the array is {@code null} or empty, or {@code fromIndex >= array.length}
+     *         or an empty OptionalInt if the value is not found, the array is {@code null} or empty, or {@code fromIndex >= source.length}
      * @see #of(boolean[], boolean, int)
      * @see #of(short[], short)
      * @see #of(Object[], Object, int)
@@ -411,7 +417,7 @@ public final class Index {
      * @param valueToFind the int value to search for
      * @param fromIndex the index to start the search from (inclusive); negative values are treated as 0
      * @return an OptionalInt containing the zero-based index of the first occurrence of the value at or after {@code fromIndex},
-     *         or an empty OptionalInt if the value is not found, the array is {@code null} or empty, or {@code fromIndex >= array.length}
+     *         or an empty OptionalInt if the value is not found, the array is {@code null} or empty, or {@code fromIndex >= source.length}
      * @see #of(boolean[], boolean, int)
      * @see #of(int[], int)
      * @see #of(Object[], Object, int)
@@ -464,7 +470,7 @@ public final class Index {
      * @param valueToFind the long value to search for
      * @param fromIndex the index to start the search from (inclusive); negative values are treated as 0
      * @return an OptionalInt containing the zero-based index of the first occurrence of the value at or after {@code fromIndex},
-     *         or an empty OptionalInt if the value is not found, the array is {@code null} or empty, or {@code fromIndex >= array.length}
+     *         or an empty OptionalInt if the value is not found, the array is {@code null} or empty, or {@code fromIndex >= source.length}
      * @see #of(boolean[], boolean, int)
      * @see #of(long[], long)
      * @see #of(Object[], Object, int)
@@ -520,7 +526,7 @@ public final class Index {
      * @param valueToFind the float value to search for
      * @param fromIndex the index to start the search from (inclusive); negative values are treated as 0
      * @return an OptionalInt containing the zero-based index of the first occurrence of the value at or after {@code fromIndex},
-     *         or an empty OptionalInt if the value is not found, the array is {@code null} or empty, or {@code fromIndex >= array.length}
+     *         or an empty OptionalInt if the value is not found, the array is {@code null} or empty, or {@code fromIndex >= source.length}
      * @see #of(boolean[], boolean, int)
      * @see #of(float[], float)
      * @see #of(float[], float, int, float)
@@ -533,11 +539,12 @@ public final class Index {
     /**
      * Returns the index of the first occurrence of the specified float value in the array, within a given tolerance and starting from the specified index.
      * <p>
-     * This method searches for the first occurrence of a value that falls within the range
-     * {@code [valueToFind - tolerance, valueToFind + tolerance]} in the given float array,
-     * beginning at the specified {@code fromIndex}. Negative {@code fromIndex} values are treated as 0.
-     * Matching uses {@link Numbers#fuzzyEquals(float, float, float)}, so two {@link Float#NaN} values are
-     * considered equal and infinities of the same sign match.
+     * This method searches {@code source} starting at {@code fromIndex} (treating negative {@code fromIndex} values as 0)
+     * for the first element matching {@code valueToFind} according to
+     * {@link Numbers#fuzzyEquals(float, float, float) Numbers.fuzzyEquals(element, valueToFind, tolerance)}.
+     * Finite values match when {@code Math.abs(element - valueToFind) <= tolerance}; two {@link Float#NaN} values match;
+     * {@link Float#NaN} never matches a non-NaN value; same-sign infinities match for any valid {@code tolerance}; and a
+     * {@code tolerance} of {@link Float#POSITIVE_INFINITY} matches any two non-NaN values (including opposite infinities).
      *
      * <p><b>Signed zero:</b> {@code -0.0f} matches {@code 0.0f} here, and it does so even when
      * {@code tolerance} is {@code 0}, because {@link Numbers#fuzzyEquals(float, float, float)} treats them as
@@ -557,11 +564,12 @@ public final class Index {
      * @param source the float array to be searched, may be {@code null}
      * @param valueToFind the float value to search for
      * @param fromIndex the index to start the search from (inclusive); negative values are treated as 0
-     * @param tolerance the tolerance for matching; must be non-negative and not NaN. A value matches if it's within
-     *                  {@code valueToFind +/- tolerance}
+     * @param tolerance the maximum allowed absolute difference for matching; must be non-negative and not NaN
+     *                  ({@link Float#POSITIVE_INFINITY} matches all non-NaN values)
      * @return an OptionalInt containing the zero-based index of the first occurrence of a value within tolerance at or after {@code fromIndex},
-     *         or an empty OptionalInt if no value is found within tolerance, the array is {@code null}, or {@code fromIndex >= array.length}
-     * @throws IllegalArgumentException if {@code tolerance} is negative or NaN.
+     *         or an empty OptionalInt if no value is found within tolerance, the array is {@code null} or empty, or {@code fromIndex >= source.length}
+     * @throws IllegalArgumentException if {@code tolerance} is negative or NaN (validated even if {@code source} is
+     *                                  {@code null}, empty, or {@code fromIndex >= source.length})
      * @see #of(float[], float, int)
      * @see N#indexOf(float[], float, int, float)
      */
@@ -615,7 +623,7 @@ public final class Index {
      * @param valueToFind the double value to search for
      * @param fromIndex the index to start the search from (inclusive); negative values are treated as 0
      * @return an OptionalInt containing the zero-based index of the first occurrence of the value at or after {@code fromIndex},
-     *         or an empty OptionalInt if the value is not found, the array is {@code null} or empty, or {@code fromIndex >= array.length}
+     *         or an empty OptionalInt if the value is not found, the array is {@code null} or empty, or {@code fromIndex >= source.length}
      * @see #of(boolean[], boolean, int)
      * @see #of(double[], double)
      * @see #of(double[], double, int, double)
@@ -628,11 +636,12 @@ public final class Index {
     /**
      * Returns the index of the first occurrence of the specified double value in the array, within a given tolerance and starting from the specified index.
      * <p>
-     * This method searches for the first occurrence of a value that falls within the range
-     * {@code [valueToFind - tolerance, valueToFind + tolerance]} in the given double array,
-     * beginning at the specified {@code fromIndex}. Negative {@code fromIndex} values are treated as 0.
-     * Matching uses {@link Numbers#fuzzyEquals(double, double, double)}, so two {@link Double#NaN} values are
-     * considered equal and infinities of the same sign match.
+     * This method searches {@code source} starting at {@code fromIndex} (treating negative {@code fromIndex} values as 0)
+     * for the first element matching {@code valueToFind} according to
+     * {@link Numbers#fuzzyEquals(double, double, double) Numbers.fuzzyEquals(element, valueToFind, tolerance)}.
+     * Finite values match when {@code Math.abs(element - valueToFind) <= tolerance}; two {@link Double#NaN} values match;
+     * {@link Double#NaN} never matches a non-NaN value; same-sign infinities match for any valid {@code tolerance}; and a
+     * {@code tolerance} of {@link Double#POSITIVE_INFINITY} matches any two non-NaN values (including opposite infinities).
      *
      * <p><b>Signed zero:</b> {@code -0.0} matches {@code 0.0} here, and it does so even when
      * {@code tolerance} is {@code 0}, because {@link Numbers#fuzzyEquals(double, double, double)} treats them as
@@ -652,11 +661,12 @@ public final class Index {
      * @param source the double array to be searched, may be {@code null}
      * @param valueToFind the double value to search for
      * @param fromIndex the index to start the search from (inclusive); negative values are treated as 0
-     * @param tolerance the tolerance for matching; must be non-negative and not NaN. A value matches if it's within
-     *                  {@code valueToFind +/- tolerance}
+     * @param tolerance the maximum allowed absolute difference for matching; must be non-negative and not NaN
+     *                  ({@link Double#POSITIVE_INFINITY} matches all non-NaN values)
      * @return an OptionalInt containing the zero-based index of the first occurrence of a value within tolerance at or after {@code fromIndex},
-     *         or an empty OptionalInt if no value is found within tolerance, the array is {@code null}, or {@code fromIndex >= array.length}
-     * @throws IllegalArgumentException if {@code tolerance} is negative or NaN.
+     *         or an empty OptionalInt if no value is found within tolerance, the array is {@code null} or empty, or {@code fromIndex >= source.length}
+     * @throws IllegalArgumentException if {@code tolerance} is negative or NaN (validated even if {@code source} is
+     *                                  {@code null}, empty, or {@code fromIndex >= source.length})
      * @see #of(double[], double, int)
      * @see N#indexOf(double[], double, int, double)
      */
@@ -668,8 +678,8 @@ public final class Index {
      * Returns the index of the first occurrence of the specified object in the array.
      * <p>
      * This method searches for the first occurrence of {@code valueToFind} in the given object array
-     * using {@code equals()} for comparison. {@code null} values are handled correctly - a {@code null}
-     * valueToFind will match the first {@code null} element in the array.
+     * using {@link N#equals(Object, Object)} for null-safe comparison. {@code null} values are handled correctly - a {@code null}
+     * {@code valueToFind} will match the first {@code null} element in the array.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -692,7 +702,7 @@ public final class Index {
      * Returns the index of the first occurrence of the specified object in the array, starting from the specified index.
      * <p>
      * This method searches for the first occurrence of {@code valueToFind} in the given object array,
-     * beginning at the specified {@code fromIndex}. Uses {@code equals()} for comparison.
+     * beginning at the specified {@code fromIndex}. Uses {@link N#equals(Object, Object)} for null-safe comparison.
      * Negative {@code fromIndex} values are treated as 0.
      *
      * <p><b>Usage Examples:</b></p>
@@ -708,7 +718,7 @@ public final class Index {
      * @param valueToFind the object to search for, may be {@code null}
      * @param fromIndex the index to start the search from (inclusive); negative values are treated as 0
      * @return an OptionalInt containing the zero-based index of the first occurrence of the value at or after {@code fromIndex},
-     *         or an empty OptionalInt if the value is not found, the array is {@code null}, or {@code fromIndex >= array.length}
+     *         or an empty OptionalInt if the value is not found, the array is {@code null}, or {@code fromIndex >= source.length}
      * @see #of(Object[], Object)
      */
     public static OptionalInt of(final Object[] source, final Object valueToFind, final int fromIndex) {
@@ -719,7 +729,7 @@ public final class Index {
      * Returns the index of the first occurrence of the specified object in the collection.
      * <p>
      * This method searches for the first occurrence of {@code valueToFind} in the given collection
-     * using {@code equals()} for comparison. The index represents the position in iteration order.
+     * using {@link N#equals(Object, Object)} for null-safe comparison. The index represents the position in iteration order.
      * {@code null} values are handled correctly.
      *
      * <p><b>Usage Examples:</b></p>
@@ -735,17 +745,18 @@ public final class Index {
      * @param valueToFind the object to search for, may be {@code null}
      * @return an OptionalInt containing the zero-based index (in iteration order) of the first occurrence of the value,
      *         or an empty OptionalInt if the value is not found or the collection is {@code null}
+     * @throws ArithmeticException if the matching value has a zero-based index greater than {@link Integer#MAX_VALUE}.
      * @see #of(Collection, Object, int)
      */
-    public static OptionalInt of(final Collection<?> source, final Object valueToFind) {
-        return toOptionalInt(N.indexOf(source, valueToFind));
+    public static OptionalInt of(final Collection<?> source, final Object valueToFind) throws ArithmeticException {
+        return of(source, valueToFind, 0);
     }
 
     /**
      * Returns the index of the first occurrence of the specified object in the collection, starting from the specified index.
      * <p>
      * This method searches for the first occurrence of {@code valueToFind} in the given collection,
-     * beginning at the specified {@code fromIndex}. Uses {@code equals()} for comparison.
+     * beginning at the specified {@code fromIndex}. Uses {@link N#equals(Object, Object)} for null-safe comparison.
      * Negative {@code fromIndex} values are treated as 0. The index represents the position in iteration order.
      *
      * <p><b>Usage Examples:</b></p>
@@ -758,10 +769,13 @@ public final class Index {
      * @param valueToFind the object to search for, may be {@code null}
      * @param fromIndex the index to start the search from (inclusive); negative values are treated as 0
      * @return an OptionalInt containing the zero-based index (in iteration order) of the first occurrence of the value at or after {@code fromIndex},
-     *         or an empty OptionalInt if the value is not found, the collection is {@code null}, or {@code fromIndex >= collection.size()}
+     *         or an empty OptionalInt if the value is not found, the collection is {@code null}, or {@code fromIndex} is at or beyond the number of elements in {@code source}
+     * @throws ArithmeticException if the matching value has a zero-based index greater than {@link Integer#MAX_VALUE}.
      * @see #of(Collection, Object)
      */
-    public static OptionalInt of(final Collection<?> source, final Object valueToFind, final int fromIndex) {
+    public static OptionalInt of(final Collection<?> source, final Object valueToFind, final int fromIndex) throws ArithmeticException {
+        // Review 2026-11-28: delegates again (r162) - N.indexOf already counts the index as a long and throws
+        // ArithmeticException past Integer.MAX_VALUE, so a private copy of its loop is not needed.
         return toOptionalInt(N.indexOf(source, valueToFind, fromIndex));
     }
 
@@ -769,7 +783,7 @@ public final class Index {
      * Returns the index of the first occurrence of the specified object in the iterator.
      * <p>
      * This method searches for the first occurrence of {@code valueToFind} by iterating through the iterator
-     * and using {@code equals()} for comparison. The iterator will be consumed up to and including the matching element.
+     * and using {@link N#equals(Object, Object)} for null-safe comparison. The iterator will be consumed up to and including the matching element.
      * Note that the iterator cannot be reset, so this operation is destructive.
      *
      * <p><b>Usage Examples:</b></p>
@@ -794,8 +808,8 @@ public final class Index {
     /**
      * Returns the index of the first occurrence of the specified object in the iterator, starting from the specified index.
      * <p>
-     * This method skips the first {@code fromIndex} elements, then searches for {@code valueToFind} using {@code equals()}
-     * for comparison. The iterator will be consumed up to and including the matching element (or exhausted if not found).
+     * This method skips the first {@code fromIndex} elements, then searches for {@code valueToFind} using
+     * {@link N#equals(Object, Object)} for null-safe comparison. The iterator will be consumed up to and including the matching element (or exhausted if not found).
      * Note that the iterator cannot be reset, so this operation is destructive. Negative {@code fromIndex} values are treated as 0.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1025,7 +1039,7 @@ public final class Index {
      * @param valueToFind the string to search for (case-insensitive), may be {@code null}
      * @param fromIndex the index to start the search from (inclusive); negative values are treated as 0
      * @return an OptionalInt containing the zero-based index of the first element equal (ignoring case) to {@code valueToFind} at or after {@code fromIndex},
-     *         or an empty OptionalInt if not found, the array is {@code null}, or {@code fromIndex >= array.length}
+     *         or an empty OptionalInt if not found, the array is {@code null}, or {@code fromIndex >= source.length}
      * @see #ofIgnoreCase(String[], String)
      * @see N#indexOfIgnoreCase(String[], String, int)
      */
@@ -1099,6 +1113,7 @@ public final class Index {
      * starting at {@code startIndexOfSubArray}.
      * <p>
      * Special cases (after validating the pattern slice, treating a null pattern as length zero):
+     * </p>
      * <ul>
      *   <li>If {@code sizeToMatch} is 0 and both arrays are {@code non-null}, returns {@code fromIndex} (clamped to valid range)</li>
      *   <li>If either array is {@code null}, returns empty OptionalInt</li>
@@ -1126,7 +1141,8 @@ public final class Index {
      *         or an empty OptionalInt if the subarray is not found or either input is {@code null}
      * @throws IllegalArgumentException if {@code sizeToMatch} is negative
      * @throws IndexOutOfBoundsException if {@code startIndexOfSubArray} and {@code sizeToMatch} do not denote
-     *                                   a valid range in {@code subArrayToFind}
+     *                                   a valid range in {@code subArrayToFind} (treating a {@code null}
+     *                                   {@code subArrayToFind} as length {@code 0})
      * @see #ofSubArray(boolean[], boolean[])
      * @see #ofSubArray(Object[], int, Object[], int, int)
      * @see String#indexOf(String, int)
@@ -1245,6 +1261,7 @@ public final class Index {
      * starting at {@code startIndexOfSubArray}. This allows for flexible partial subarray matching.
      * <p>
      * Special cases (after validating the pattern slice, treating a null pattern as length zero):
+     * </p>
      * <ul>
      *   <li>If {@code sizeToMatch} is 0 and both arrays are {@code non-null}, returns {@code fromIndex} (clamped to valid range)</li>
      *   <li>If either array is {@code null}, returns empty OptionalInt</li>
@@ -1279,7 +1296,8 @@ public final class Index {
      *         or an empty OptionalInt if the subarray is not found or either input is {@code null}
      * @throws IllegalArgumentException if {@code sizeToMatch} is negative
      * @throws IndexOutOfBoundsException if {@code startIndexOfSubArray} and {@code sizeToMatch} do not denote
-     *                                   a valid range in {@code subArrayToFind}
+     *                                   a valid range in {@code subArrayToFind} (treating a {@code null}
+     *                                   {@code subArrayToFind} as length {@code 0})
      * @see #ofSubArray(char[], char[])
      * @see #ofSubArray(char[], int, char[])
      * @see #ofSubArray(Object[], int, Object[], int, int)
@@ -1416,6 +1434,15 @@ public final class Index {
      * to match only a specific portion of a pattern.
      * <p>
      * This method works identically to {@link #ofSubArray(boolean[], int, boolean[], int, int)} for {@code byte} arrays.
+     * <p>
+     * Special cases (after validating the pattern slice, treating a null pattern as length zero):
+     * </p>
+     * <ul>
+     *   <li>If {@code sizeToMatch} is 0 and both arrays are {@code non-null}, returns {@code fromIndex} (clamped to valid range)</li>
+     *   <li>If either array is {@code null}, returns empty OptionalInt</li>
+     *   <li>If {@code fromIndex} is negative, it's treated as 0</li>
+     *   <li>If {@code fromIndex >= source.length} (and {@code sizeToMatch > 0}), returns empty OptionalInt</li>
+     * </ul>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1441,7 +1468,8 @@ public final class Index {
      *         or an empty OptionalInt if the subarray is not found or either input is {@code null}
      * @throws IllegalArgumentException if {@code sizeToMatch} is negative
      * @throws IndexOutOfBoundsException if {@code startIndexOfSubArray} and {@code sizeToMatch} do not denote
-     *                                   a valid range in {@code subArrayToFind}
+     *                                   a valid range in {@code subArrayToFind} (treating a {@code null}
+     *                                   {@code subArrayToFind} as length {@code 0})
      * @see #ofSubArray(byte[], byte[])
      * @see #ofSubArray(byte[], int, byte[])
      * @see #ofSubArray(boolean[], int, boolean[], int, int)
@@ -1579,6 +1607,15 @@ public final class Index {
      * starting at {@code startIndexOfSubArray}. This allows for flexible partial subarray matching.
      * <p>
      * This method works identically to {@link #ofSubArray(boolean[], int, boolean[], int, int)} for {@code short} arrays.
+     * <p>
+     * Special cases (after validating the pattern slice, treating a null pattern as length zero):
+     * </p>
+     * <ul>
+     *   <li>If {@code sizeToMatch} is 0 and both arrays are {@code non-null}, returns {@code fromIndex} (clamped to valid range)</li>
+     *   <li>If either array is {@code null}, returns empty OptionalInt</li>
+     *   <li>If {@code fromIndex} is negative, it's treated as 0</li>
+     *   <li>If {@code fromIndex >= source.length} (and {@code sizeToMatch > 0}), returns empty OptionalInt</li>
+     * </ul>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1604,7 +1641,8 @@ public final class Index {
      *         or an empty OptionalInt if the subarray is not found or either input is {@code null}
      * @throws IllegalArgumentException if {@code sizeToMatch} is negative
      * @throws IndexOutOfBoundsException if {@code startIndexOfSubArray} and {@code sizeToMatch} do not denote
-     *                                   a valid range in {@code subArrayToFind}
+     *                                   a valid range in {@code subArrayToFind} (treating a {@code null}
+     *                                   {@code subArrayToFind} as length {@code 0})
      * @see #ofSubArray(short[], short[])
      * @see #ofSubArray(short[], int, short[])
      * @see #ofSubArray(boolean[], int, boolean[], int, int)
@@ -1743,6 +1781,7 @@ public final class Index {
      * This method works identically to {@link #ofSubArray(boolean[], int, boolean[], int, int)} for {@code int} arrays.
      * <p>
      * Special cases (after validating the pattern slice, treating a null pattern as length zero):
+     * </p>
      * <ul>
      *   <li>If {@code sizeToMatch} is 0 and both arrays are {@code non-null}, returns {@code fromIndex} (clamped to valid range)</li>
      *   <li>If either array is {@code null}, returns empty OptionalInt</li>
@@ -1770,7 +1809,8 @@ public final class Index {
      *         or an empty OptionalInt if the subarray is not found or either input is {@code null}
      * @throws IllegalArgumentException if {@code sizeToMatch} is negative
      * @throws IndexOutOfBoundsException if {@code startIndexOfSubArray} and {@code sizeToMatch} do not denote
-     *                                   a valid range in {@code subArrayToFind}
+     *                                   a valid range in {@code subArrayToFind} (treating a {@code null}
+     *                                   {@code subArrayToFind} as length {@code 0})
      * @see #ofSubArray(int[], int[])
      * @see #ofSubArray(int[], int, int[])
      * @see #ofSubArray(Object[], int, Object[], int, int)
@@ -1908,6 +1948,7 @@ public final class Index {
      * This method works identically to {@link #ofSubArray(boolean[], int, boolean[], int, int)} for {@code long} arrays.
      * <p>
      * Special cases (after validating the pattern slice, treating a null pattern as length zero):
+     * </p>
      * <ul>
      *   <li>If {@code sizeToMatch} is 0 and both arrays are {@code non-null}, returns {@code fromIndex} (clamped to valid range)</li>
      *   <li>If either array is {@code null}, returns empty OptionalInt</li>
@@ -1935,7 +1976,8 @@ public final class Index {
      *         or an empty OptionalInt if the subarray is not found or either input is {@code null}
      * @throws IllegalArgumentException if {@code sizeToMatch} is negative
      * @throws IndexOutOfBoundsException if {@code startIndexOfSubArray} and {@code sizeToMatch} do not denote
-     *                                   a valid range in {@code subArrayToFind}
+     *                                   a valid range in {@code subArrayToFind} (treating a {@code null}
+     *                                   {@code subArrayToFind} as length {@code 0})
      * @see #ofSubArray(long[], long[])
      * @see #ofSubArray(long[], int, long[])
      * @see #ofSubArray(Object[], int, Object[], int, int)
@@ -2036,6 +2078,7 @@ public final class Index {
      * Returns the index of the first occurrence of the specified subarray in the given source array, starting from the specified index.
      * <p>
      * This method works identically to {@link #ofSubArray(boolean[], int, boolean[])} for {@code float} arrays.
+     * Elements are compared using {@link N#equals(float, float)}, consistent with {@link Float#compare(float, float)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2073,6 +2116,7 @@ public final class Index {
      * consistent with {@link Float#compare(float, float)}. This allows for flexible partial subarray matching.
      * <p>
      * Special cases (after validating the pattern slice, treating a null pattern as length zero):
+     * </p>
      * <ul>
      *   <li>If {@code sizeToMatch} is 0 and both arrays are {@code non-null}, returns {@code fromIndex} (clamped to valid range)</li>
      *   <li>If either array is {@code null}, returns empty OptionalInt</li>
@@ -2100,7 +2144,8 @@ public final class Index {
      *         or an empty OptionalInt if the subarray is not found or either input is {@code null}
      * @throws IllegalArgumentException if {@code sizeToMatch} is negative
      * @throws IndexOutOfBoundsException if {@code startIndexOfSubArray} and {@code sizeToMatch} do not denote
-     *                                   a valid range in {@code subArrayToFind}
+     *                                   a valid range in {@code subArrayToFind} (treating a {@code null}
+     *                                   {@code subArrayToFind} as length {@code 0})
      * @see #ofSubArray(float[], float[])
      * @see #ofSubArray(float[], int, float[])
      * @see #ofSubArray(Object[], int, Object[], int, int)
@@ -2201,6 +2246,7 @@ public final class Index {
      * Returns the index of the first occurrence of the specified subarray in the given source array, starting from the specified index.
      * <p>
      * This method works identically to {@link #ofSubArray(boolean[], int, boolean[])} for {@code double} arrays.
+     * Elements are compared using {@link N#equals(double, double)}, consistent with {@link Double#compare(double, double)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2238,6 +2284,7 @@ public final class Index {
      * consistent with {@link Double#compare(double, double)}. This allows for flexible partial subarray matching.
      * <p>
      * Special cases (after validating the pattern slice, treating a null pattern as length zero):
+     * </p>
      * <ul>
      *   <li>If {@code sizeToMatch} is 0 and both arrays are {@code non-null}, returns {@code fromIndex} (clamped to valid range)</li>
      *   <li>If either array is {@code null}, returns empty OptionalInt</li>
@@ -2265,7 +2312,8 @@ public final class Index {
      *         or an empty OptionalInt if the subarray is not found or either input is {@code null}
      * @throws IllegalArgumentException if {@code sizeToMatch} is negative
      * @throws IndexOutOfBoundsException if {@code startIndexOfSubArray} and {@code sizeToMatch} do not denote
-     *                                   a valid range in {@code subArrayToFind}
+     *                                   a valid range in {@code subArrayToFind} (treating a {@code null}
+     *                                   {@code subArrayToFind} as length {@code 0})
      * @see #ofSubArray(double[], double[])
      * @see #ofSubArray(double[], int, double[])
      * @see #ofSubArray(Object[], int, Object[], int, int)
@@ -2409,6 +2457,7 @@ public final class Index {
      * which handles {@code null} values correctly. This allows for flexible partial subarray matching.
      * <p>
      * Special cases (after validating the pattern slice, treating a null pattern as length zero):
+     * </p>
      * <ul>
      *   <li>If {@code sizeToMatch} is 0 and both arrays are {@code non-null}, returns {@code fromIndex} (clamped to valid range)</li>
      *   <li>If either array is {@code null}, returns empty OptionalInt</li>
@@ -2443,7 +2492,8 @@ public final class Index {
      *         or an empty OptionalInt if the subarray is not found or either input is {@code null}
      * @throws IllegalArgumentException if {@code sizeToMatch} is negative
      * @throws IndexOutOfBoundsException if {@code startIndexOfSubArray} and {@code sizeToMatch} do not denote
-     *                                   a valid range in {@code subArrayToFind}
+     *                                   a valid range in {@code subArrayToFind} (treating a {@code null}
+     *                                   {@code subArrayToFind} as length {@code 0})
      * @see #ofSubArray(Object[], Object[])
      * @see #ofSubArray(Object[], int, Object[])
      * @see String#indexOf(String, int)
@@ -2472,12 +2522,13 @@ public final class Index {
         }
 
         final int endIndexOfTargetSubArray = startIndexOfSubArray + sizeToMatch;
+        final Object head = subArrayToFind[startIndexOfSubArray];
 
         for (int i = N.max(fromIndex, 0), maxFromIndex = len - sizeToMatch; i <= maxFromIndex; i++) {
-            if (!N.equals(source[i], subArrayToFind[startIndexOfSubArray])) {
+            if (!N.equals(source[i], head)) {
                 // Each candidate's first comparison runs in a loop of its own (as in String.indexOf), which the JIT keeps
                 // tight; the equals calls, their arguments and their order are exactly those of a candidate-by-candidate scan.
-                while (++i <= maxFromIndex && !N.equals(source[i], subArrayToFind[startIndexOfSubArray])) {
+                while (++i <= maxFromIndex && !N.equals(source[i], head)) {
                     // not a candidate
                 }
 
@@ -2580,10 +2631,14 @@ public final class Index {
      * starting at {@code startIndexOfSubList}. Elements are compared using {@link N#equals(Object, Object)},
      * which handles {@code null} values correctly. This allows for flexible partial sublist matching.
      * <p>
-     * The implementation is optimized for {@link RandomAccess} lists. A list that is not RandomAccess is
-     * copied to an array (only the part that is searched or matched) before comparison.
+     * The implementation is optimized for {@link RandomAccess} lists: when {@code source} implements
+     * {@code RandomAccess}, only the matched slice of a non-{@code RandomAccess} {@code subListToFind} is copied
+     * to an array, whereas when {@code source} does not implement {@code RandomAccess}, single-element searches
+     * iterate directly and multi-element searches copy both the searched region of {@code source} and the
+     * matched slice of {@code subListToFind} to arrays before comparison.
      * <p>
      * Special cases (after validating the pattern slice, treating a null pattern as length zero):
+     * </p>
      * <ul>
      *   <li>If {@code sizeToMatch} is 0 and both lists are {@code non-null}, returns {@code fromIndex} (clamped to valid range)</li>
      *   <li>If either list is {@code null}, returns empty OptionalInt</li>
@@ -2618,7 +2673,8 @@ public final class Index {
      *         or an empty OptionalInt if the sublist is not found or either input is {@code null}
      * @throws IllegalArgumentException if {@code sizeToMatch} is negative
      * @throws IndexOutOfBoundsException if {@code startIndexOfSubList} and {@code sizeToMatch} do not denote
-     *                                   a valid range in {@code subListToFind}
+     *                                   a valid range in {@code subListToFind} (treating a {@code null}
+     *                                   {@code subListToFind} as length {@code 0})
      * @see #ofSubList(List, List)
      * @see #ofSubList(List, int, List)
      * @see #ofSubArray(Object[], int, Object[], int, int)
@@ -2627,7 +2683,8 @@ public final class Index {
      */
     public static OptionalInt ofSubList(final List<?> source, final int fromIndex, final List<?> subListToFind, final int startIndexOfSubList,
             final int sizeToMatch) throws IllegalArgumentException, IndexOutOfBoundsException {
-        N.checkFromIndexSize(startIndexOfSubList, sizeToMatch, N.size(subListToFind));
+        final int subLen = N.size(subListToFind);
+        N.checkFromIndexSize(startIndexOfSubList, sizeToMatch, subLen);
 
         final int len = N.size(source);
 
@@ -2644,23 +2701,64 @@ public final class Index {
             }
         }
 
-        if (source == null || subListToFind == null || fromIndex >= len || len - N.max(fromIndex, 0) < sizeToMatch) {
+        final int first = N.max(fromIndex, 0);
+
+        if (source == null || subListToFind == null || fromIndex >= len || len - first < sizeToMatch) {
             return toOptionalInt(N.INDEX_NOT_FOUND);
         }
 
         if (source instanceof RandomAccess) {
             // Only a sequential pattern is copied (just the slice to match); a RandomAccess source is never copied.
-            final boolean isRandomAccessTarget = subListToFind instanceof RandomAccess;
-            final List<?> target = isRandomAccessTarget ? subListToFind
-                    : Arrays.asList(subListToFind.subList(startIndexOfSubList, startIndexOfSubList + sizeToMatch).toArray());
-            final int startIndexOfTarget = isRandomAccessTarget ? startIndexOfSubList : 0;
-            final int endIndexOfTargetSubList = startIndexOfTarget + sizeToMatch;
+            final int maxFromIndex = len - sizeToMatch;
 
-            for (int i = N.max(fromIndex, 0), maxFromIndex = len - sizeToMatch; i <= maxFromIndex; i++) {
-                for (int k = i, j = startIndexOfTarget; j < endIndexOfTargetSubList; k++, j++) {
-                    if (!N.equals(source.get(k), target.get(j))) {
-                        break;
-                    } else if (j == endIndexOfTargetSubList - 1) {
+            if (subListToFind instanceof RandomAccess) {
+                final int endIndexOfTargetSubList = startIndexOfSubList + sizeToMatch;
+                final Object head = subListToFind.get(startIndexOfSubList);
+
+                for (int i = first; i <= maxFromIndex; i++) {
+                    if (!N.equals(source.get(i), head)) {
+                        while (++i <= maxFromIndex && !N.equals(source.get(i), head)) {
+                            // not a candidate
+                        }
+
+                        if (i > maxFromIndex) {
+                            break;
+                        }
+                    }
+
+                    int j = startIndexOfSubList + 1;
+
+                    for (int k = i + 1; j < endIndexOfTargetSubList && N.equals(source.get(k), subListToFind.get(j)); k++, j++) {
+                        // the candidate still matches
+                    }
+
+                    if (j == endIndexOfTargetSubList) {
+                        return toOptionalInt(i);
+                    }
+                }
+            } else {
+                final Object[] target = (startIndexOfSubList == 0 && sizeToMatch == subLen ? subListToFind
+                        : subListToFind.subList(startIndexOfSubList, startIndexOfSubList + sizeToMatch)).toArray();
+                final Object head = target[0];
+
+                for (int i = first; i <= maxFromIndex; i++) {
+                    if (!N.equals(source.get(i), head)) {
+                        while (++i <= maxFromIndex && !N.equals(source.get(i), head)) {
+                            // not a candidate
+                        }
+
+                        if (i > maxFromIndex) {
+                            break;
+                        }
+                    }
+
+                    int j = 1;
+
+                    for (int k = i + 1; j < sizeToMatch && N.equals(source.get(k), target[j]); k++, j++) {
+                        // the candidate still matches
+                    }
+
+                    if (j == sizeToMatch) {
                         return toOptionalInt(i);
                     }
                 }
@@ -2668,11 +2766,25 @@ public final class Index {
 
             return toOptionalInt(N.INDEX_NOT_FOUND);
         } else {
-            final int adjustedFromIndex = N.max(fromIndex, 0);
-            final OptionalInt result = ofSubArray(source.subList(adjustedFromIndex, source.size()).toArray(), 0,
-                    subListToFind.subList(startIndexOfSubList, startIndexOfSubList + sizeToMatch).toArray(), 0, sizeToMatch);
+            if (sizeToMatch == 1) {
+                final Object head = subListToFind.get(startIndexOfSubList);
+                final Iterator<?> iter = first == 0 ? source.iterator() : source.listIterator(first);
 
-            return result.isPresent() ? toOptionalInt(result.orElseThrow() + adjustedFromIndex) : result;
+                for (int i = first; i < len && iter.hasNext(); i++) {
+                    if (N.equals(iter.next(), head)) {
+                        return toOptionalInt(i);
+                    }
+                }
+
+                return toOptionalInt(N.INDEX_NOT_FOUND);
+            }
+
+            final Object[] sourceSlice = (first == 0 ? source : source.subList(first, len)).toArray();
+            final Object[] targetSlice = (startIndexOfSubList == 0 && sizeToMatch == subLen ? subListToFind
+                    : subListToFind.subList(startIndexOfSubList, startIndexOfSubList + sizeToMatch)).toArray();
+            final OptionalInt result = ofSubArray(sourceSlice, 0, targetSlice, 0, sizeToMatch);
+
+            return result.isPresent() ? toOptionalInt(result.orElseThrow() + first) : result;
         }
     }
 
@@ -3070,10 +3182,12 @@ public final class Index {
      * Returns the index of the last occurrence of the specified float value in the given array within a specified tolerance,
      * searching backwards from the specified position.
      * <p>
-     * This method searches backwards from {@code startIndexFromBack} for the last occurrence of a value
-     * that falls within the range {@code [valueToFind - tolerance, valueToFind + tolerance]}.
-     * Matching uses {@link Numbers#fuzzyEquals(float, float, float)}, so two {@link Float#NaN} values are
-     * considered equal and infinities of the same sign match.
+     * This method searches backwards in {@code source} from {@code startIndexFromBack} (clamped to {@code source.length - 1};
+     * negative values find nothing) for the last element matching {@code valueToFind} according to
+     * {@link Numbers#fuzzyEquals(float, float, float) Numbers.fuzzyEquals(element, valueToFind, tolerance)}.
+     * Finite values match when {@code Math.abs(element - valueToFind) <= tolerance}; two {@link Float#NaN} values match;
+     * {@link Float#NaN} never matches a non-NaN value; same-sign infinities match for any valid {@code tolerance}; and a
+     * {@code tolerance} of {@link Float#POSITIVE_INFINITY} matches any two non-NaN values (including opposite infinities).
      *
      * <p><b>Signed zero:</b> {@code -0.0f} matches {@code 0.0f} here, and it does so even when
      * {@code tolerance} is {@code 0}, because {@link Numbers#fuzzyEquals(float, float, float)} treats them as
@@ -3094,11 +3208,12 @@ public final class Index {
      * @param valueToFind the float value to search for
      * @param startIndexFromBack the position to start the backwards search from (inclusive); a value at or
      *                           beyond the end searches the whole input, and a negative value finds nothing
-     * @param tolerance the tolerance for matching; must be non-negative and not NaN. A value matches if it's within
-     *                  {@code valueToFind +/- tolerance}
+     * @param tolerance the maximum allowed absolute difference for matching; must be non-negative and not NaN
+     *                  ({@link Float#POSITIVE_INFINITY} matches all non-NaN values)
      * @return an OptionalInt containing the zero-based index of the last occurrence of a value within tolerance at or before {@code startIndexFromBack},
-     *         or an empty OptionalInt if no value is found within tolerance or the array is {@code null}
-     * @throws IllegalArgumentException if {@code tolerance} is negative or NaN.
+     *         or an empty OptionalInt if no value is found within tolerance or the array is {@code null} or empty
+     * @throws IllegalArgumentException if {@code tolerance} is negative or NaN (validated even if {@code source} is
+     *                                  {@code null}, empty, or {@code startIndexFromBack < 0})
      * @see #last(float[], float, int)
      * @see N#lastIndexOf(float[], float, int, float)
      */
@@ -3169,10 +3284,12 @@ public final class Index {
      * Returns the index of the last occurrence of the specified double value in the given array within a specified tolerance,
      * searching backwards from the specified position.
      * <p>
-     * This method searches backwards from {@code startIndexFromBack} for the last occurrence of a value
-     * that falls within the range {@code [valueToFind - tolerance, valueToFind + tolerance]}.
-     * Matching uses {@link Numbers#fuzzyEquals(double, double, double)}, so two {@link Double#NaN} values are
-     * considered equal and infinities of the same sign match.
+     * This method searches backwards in {@code source} from {@code startIndexFromBack} (clamped to {@code source.length - 1};
+     * negative values find nothing) for the last element matching {@code valueToFind} according to
+     * {@link Numbers#fuzzyEquals(double, double, double) Numbers.fuzzyEquals(element, valueToFind, tolerance)}.
+     * Finite values match when {@code Math.abs(element - valueToFind) <= tolerance}; two {@link Double#NaN} values match;
+     * {@link Double#NaN} never matches a non-NaN value; same-sign infinities match for any valid {@code tolerance}; and a
+     * {@code tolerance} of {@link Double#POSITIVE_INFINITY} matches any two non-NaN values (including opposite infinities).
      *
      * <p><b>Signed zero:</b> {@code -0.0} matches {@code 0.0} here, and it does so even when
      * {@code tolerance} is {@code 0}, because {@link Numbers#fuzzyEquals(double, double, double)} treats them as
@@ -3193,11 +3310,12 @@ public final class Index {
      * @param valueToFind the double value to search for
      * @param startIndexFromBack the position to start the backwards search from (inclusive); a value at or
      *                           beyond the end searches the whole input, and a negative value finds nothing
-     * @param tolerance the tolerance for matching; must be non-negative and not NaN. A value matches if it's within
-     *                  {@code valueToFind +/- tolerance}
+     * @param tolerance the maximum allowed absolute difference for matching; must be non-negative and not NaN
+     *                  ({@link Double#POSITIVE_INFINITY} matches all non-NaN values)
      * @return an OptionalInt containing the zero-based index of the last occurrence of a value within tolerance at or before {@code startIndexFromBack},
-     *         or an empty OptionalInt if no value is found within tolerance or the array is {@code null}
-     * @throws IllegalArgumentException if {@code tolerance} is negative or NaN.
+     *         or an empty OptionalInt if no value is found within tolerance or the array is {@code null} or empty
+     * @throws IllegalArgumentException if {@code tolerance} is negative or NaN (validated even if {@code source} is
+     *                                  {@code null}, empty, or {@code startIndexFromBack < 0})
      * @see #last(double[], double, int)
      * @see N#lastIndexOf(double[], double, int, double)
      */
@@ -3283,11 +3401,32 @@ public final class Index {
      * @param valueToFind the value to find in the collection, may be {@code null}
      * @return an OptionalInt containing the zero-based index (in iteration order) of the last occurrence of the value,
      *         or an empty OptionalInt if the value is not found or the collection is {@code null}
+     * @throws ArithmeticException if the last matching occurrence has a zero-based index greater than {@link Integer#MAX_VALUE}.
      * @see #last(Collection, Object, int)
      * @see #of(Collection, Object)
      */
-    public static OptionalInt last(final Collection<?> source, final Object valueToFind) {
-        return toOptionalInt(N.lastIndexOf(source, valueToFind));
+    public static OptionalInt last(final Collection<?> source, final Object valueToFind) throws ArithmeticException {
+        if (N.isEmpty(source)) {
+            return NOT_FOUND;
+        }
+
+        // Collection#size() saturates at Integer.MAX_VALUE, so only trust size()-based reverse traversal below that limit.
+        if (source.size() < Integer.MAX_VALUE) {
+            return toOptionalInt(N.lastIndexOf(source, valueToFind));
+        }
+
+        long lastMatch = -1;
+        long idx = 0;
+
+        for (final Object e : source) {
+            if (N.equals(e, valueToFind)) {
+                lastMatch = idx;
+            }
+
+            idx++;
+        }
+
+        return lastMatch < 0 ? NOT_FOUND : OptionalInt.of(Numbers.toIntExact(lastMatch));
     }
 
     /**
@@ -3316,7 +3455,30 @@ public final class Index {
      * @see #last(Object[], Object, int)
      */
     public static OptionalInt last(final Collection<?> source, final Object valueToFind, final int startIndexFromBack) {
-        return toOptionalInt(N.lastIndexOf(source, valueToFind, startIndexFromBack));
+        if (startIndexFromBack < 0 || N.isEmpty(source)) {
+            return NOT_FOUND;
+        }
+
+        if (source.size() < Integer.MAX_VALUE) {
+            return toOptionalInt(N.lastIndexOf(source, valueToFind, startIndexFromBack));
+        }
+
+        int lastMatch = N.INDEX_NOT_FOUND;
+        long idx = 0;
+
+        for (final Object e : source) {
+            if (N.equals(e, valueToFind)) {
+                lastMatch = (int) idx;
+            }
+
+            if (idx == startIndexFromBack) {
+                break;
+            }
+
+            idx++;
+        }
+
+        return toOptionalInt(lastMatch);
     }
 
     /**
@@ -3610,6 +3772,7 @@ public final class Index {
      * {@code subArrayToFind} starting at {@code startIndexOfSubArray}.
      * <p>
      * Special cases (after validating the pattern slice, treating a null pattern as length zero):
+     * </p>
      * <ul>
      *   <li>If {@code sizeToMatch} is 0, {@code startIndexFromBack >= 0}, and both arrays are {@code non-null},
      *       returns {@code min(startIndexFromBack, source.length)}</li>
@@ -3640,7 +3803,8 @@ public final class Index {
      *         or an empty OptionalInt if the subarray is not found or either input is {@code null}
      * @throws IllegalArgumentException if {@code sizeToMatch} is negative
      * @throws IndexOutOfBoundsException if {@code startIndexOfSubArray} and {@code sizeToMatch} do not denote
-     *                                   a valid range in {@code subArrayToFind}
+     *                                   a valid range in {@code subArrayToFind} (treating a {@code null}
+     *                                   {@code subArrayToFind} as length {@code 0})
      * @see #lastOfSubArray(boolean[], boolean[])
      * @see #lastOfSubArray(Object[], int, Object[], int, int)
      * @see Strings#lastIndexOf(String, String, int)
@@ -3760,6 +3924,7 @@ public final class Index {
      * This method works identically to {@link #lastOfSubArray(boolean[], int, boolean[], int, int)} for {@code char} arrays.
      * <p>
      * Special cases (after validating the pattern slice, treating a null pattern as length zero):
+     * </p>
      * <ul>
      *   <li>If {@code sizeToMatch} is 0, {@code startIndexFromBack >= 0}, and both arrays are {@code non-null},
      *       returns {@code min(startIndexFromBack, source.length)}</li>
@@ -3790,7 +3955,8 @@ public final class Index {
      *         or an empty OptionalInt if the subarray is not found or either input is {@code null}
      * @throws IllegalArgumentException if {@code sizeToMatch} is negative
      * @throws IndexOutOfBoundsException if {@code startIndexOfSubArray} and {@code sizeToMatch} do not denote
-     *                                   a valid range in {@code subArrayToFind}
+     *                                   a valid range in {@code subArrayToFind} (treating a {@code null}
+     *                                   {@code subArrayToFind} as length {@code 0})
      * @see #lastOfSubArray(char[], char[])
      * @see #lastOfSubArray(char[], int, char[])
      * @see #lastOfSubArray(Object[], int, Object[], int, int)
@@ -3920,6 +4086,7 @@ public final class Index {
      * This method works identically to {@link #lastOfSubArray(boolean[], int, boolean[], int, int)} for {@code byte} arrays.
      * <p>
      * Special cases (after validating the pattern slice, treating a null pattern as length zero):
+     * </p>
      * <ul>
      *   <li>If {@code sizeToMatch} is 0, {@code startIndexFromBack >= 0}, and both arrays are {@code non-null},
      *       returns {@code min(startIndexFromBack, source.length)}</li>
@@ -3950,7 +4117,8 @@ public final class Index {
      *         or an empty OptionalInt if the subarray is not found or either input is {@code null}
      * @throws IllegalArgumentException if {@code sizeToMatch} is negative
      * @throws IndexOutOfBoundsException if {@code startIndexOfSubArray} and {@code sizeToMatch} do not denote
-     *                                   a valid range in {@code subArrayToFind}
+     *                                   a valid range in {@code subArrayToFind} (treating a {@code null}
+     *                                   {@code subArrayToFind} as length {@code 0})
      * @see #lastOfSubArray(byte[], byte[])
      * @see #lastOfSubArray(byte[], int, byte[])
      * @see #lastOfSubArray(Object[], int, Object[], int, int)
@@ -4083,6 +4251,7 @@ public final class Index {
      * This method works identically to {@link #lastOfSubArray(boolean[], int, boolean[], int, int)} for {@code short} arrays.
      * <p>
      * Special cases (after validating the pattern slice, treating a null pattern as length zero):
+     * </p>
      * <ul>
      *   <li>If {@code sizeToMatch} is 0, {@code startIndexFromBack >= 0}, and both arrays are {@code non-null},
      *       returns {@code min(startIndexFromBack, source.length)}</li>
@@ -4113,7 +4282,8 @@ public final class Index {
      *         or an empty OptionalInt if the subarray is not found or either input is {@code null}
      * @throws IllegalArgumentException if {@code sizeToMatch} is negative
      * @throws IndexOutOfBoundsException if {@code startIndexOfSubArray} and {@code sizeToMatch} do not denote
-     *                                   a valid range in {@code subArrayToFind}
+     *                                   a valid range in {@code subArrayToFind} (treating a {@code null}
+     *                                   {@code subArrayToFind} as length {@code 0})
      * @see #lastOfSubArray(short[], short[])
      * @see #lastOfSubArray(short[], int, short[])
      * @see #lastOfSubArray(Object[], int, Object[], int, int)
@@ -4246,6 +4416,7 @@ public final class Index {
      * This method works identically to {@link #lastOfSubArray(boolean[], int, boolean[], int, int)} for {@code int} arrays.
      * <p>
      * Special cases (after validating the pattern slice, treating a null pattern as length zero):
+     * </p>
      * <ul>
      *   <li>If {@code sizeToMatch} is 0, {@code startIndexFromBack >= 0}, and both arrays are {@code non-null},
      *       returns {@code min(startIndexFromBack, source.length)}</li>
@@ -4276,7 +4447,8 @@ public final class Index {
      *         or an empty OptionalInt if the subarray is not found or either input is {@code null}
      * @throws IllegalArgumentException if {@code sizeToMatch} is negative
      * @throws IndexOutOfBoundsException if {@code startIndexOfSubArray} and {@code sizeToMatch} do not denote
-     *                                   a valid range in {@code subArrayToFind}
+     *                                   a valid range in {@code subArrayToFind} (treating a {@code null}
+     *                                   {@code subArrayToFind} as length {@code 0})
      * @see #lastOfSubArray(int[], int[])
      * @see #lastOfSubArray(int[], int, int[])
      * @see #lastOfSubArray(Object[], int, Object[], int, int)
@@ -4409,6 +4581,7 @@ public final class Index {
      * This method works identically to {@link #lastOfSubArray(boolean[], int, boolean[], int, int)} for {@code long} arrays.
      * <p>
      * Special cases (after validating the pattern slice, treating a null pattern as length zero):
+     * </p>
      * <ul>
      *   <li>If {@code sizeToMatch} is 0, {@code startIndexFromBack >= 0}, and both arrays are {@code non-null},
      *       returns {@code min(startIndexFromBack, source.length)}</li>
@@ -4439,7 +4612,8 @@ public final class Index {
      *         or an empty OptionalInt if the subarray is not found or either input is {@code null}
      * @throws IllegalArgumentException if {@code sizeToMatch} is negative
      * @throws IndexOutOfBoundsException if {@code startIndexOfSubArray} and {@code sizeToMatch} do not denote
-     *                                   a valid range in {@code subArrayToFind}
+     *                                   a valid range in {@code subArrayToFind} (treating a {@code null}
+     *                                   {@code subArrayToFind} as length {@code 0})
      * @see #lastOfSubArray(long[], long[])
      * @see #lastOfSubArray(long[], int, long[])
      * @see #lastOfSubArray(Object[], int, Object[], int, int)
@@ -4535,6 +4709,7 @@ public final class Index {
      * Returns the index of the last occurrence of the specified subarray in the given source array, searching backwards from the specified position.
      * <p>
      * This method works identically to {@link #lastOfSubArray(boolean[], int, boolean[])} for {@code float} arrays.
+     * Elements are compared using {@link N#equals(float, float)}, consistent with {@link Float#compare(float, float)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4574,6 +4749,7 @@ public final class Index {
      * This method works identically to {@link #lastOfSubArray(boolean[], int, boolean[], int, int)} for {@code float} arrays.
      * <p>
      * Special cases (after validating the pattern slice, treating a null pattern as length zero):
+     * </p>
      * <ul>
      *   <li>If {@code sizeToMatch} is 0, {@code startIndexFromBack >= 0}, and both arrays are {@code non-null},
      *       returns {@code min(startIndexFromBack, source.length)}</li>
@@ -4604,7 +4780,8 @@ public final class Index {
      *         or an empty OptionalInt if the subarray is not found or either input is {@code null}
      * @throws IllegalArgumentException if {@code sizeToMatch} is negative
      * @throws IndexOutOfBoundsException if {@code startIndexOfSubArray} and {@code sizeToMatch} do not denote
-     *                                   a valid range in {@code subArrayToFind}
+     *                                   a valid range in {@code subArrayToFind} (treating a {@code null}
+     *                                   {@code subArrayToFind} as length {@code 0})
      * @see #lastOfSubArray(float[], float[])
      * @see #lastOfSubArray(float[], int, float[])
      * @see #lastOfSubArray(Object[], int, Object[], int, int)
@@ -4700,6 +4877,7 @@ public final class Index {
      * Returns the index of the last occurrence of the specified subarray in the given source array, searching backwards from the specified position.
      * <p>
      * This method works identically to {@link #lastOfSubArray(boolean[], int, boolean[])} for {@code double} arrays.
+     * Elements are compared using {@link N#equals(double, double)}, consistent with {@link Double#compare(double, double)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4739,6 +4917,7 @@ public final class Index {
      * This method works identically to {@link #lastOfSubArray(boolean[], int, boolean[], int, int)} for {@code double} arrays.
      * <p>
      * Special cases (after validating the pattern slice, treating a null pattern as length zero):
+     * </p>
      * <ul>
      *   <li>If {@code sizeToMatch} is 0, {@code startIndexFromBack >= 0}, and both arrays are {@code non-null},
      *       returns {@code min(startIndexFromBack, source.length)}</li>
@@ -4769,7 +4948,8 @@ public final class Index {
      *         or an empty OptionalInt if the subarray is not found or either input is {@code null}
      * @throws IllegalArgumentException if {@code sizeToMatch} is negative
      * @throws IndexOutOfBoundsException if {@code startIndexOfSubArray} and {@code sizeToMatch} do not denote
-     *                                   a valid range in {@code subArrayToFind}
+     *                                   a valid range in {@code subArrayToFind} (treating a {@code null}
+     *                                   {@code subArrayToFind} as length {@code 0})
      * @see #lastOfSubArray(double[], double[])
      * @see #lastOfSubArray(double[], int, double[])
      * @see #lastOfSubArray(Object[], int, Object[], int, int)
@@ -4902,6 +5082,7 @@ public final class Index {
      * {@link N#equals(Object, Object)}, which handles {@code null} values correctly.
      * <p>
      * Special cases (after validating the pattern slice, treating a null pattern as length zero):
+     * </p>
      * <ul>
      *   <li>If {@code sizeToMatch} is 0, {@code startIndexFromBack >= 0}, and both arrays are {@code non-null},
      *       returns {@code min(startIndexFromBack, source.length)}</li>
@@ -4932,7 +5113,8 @@ public final class Index {
      *         or an empty OptionalInt if the subarray is not found or either input is {@code null}
      * @throws IllegalArgumentException if {@code sizeToMatch} is negative
      * @throws IndexOutOfBoundsException if {@code startIndexOfSubArray} and {@code sizeToMatch} do not denote
-     *                                   a valid range in {@code subArrayToFind}
+     *                                   a valid range in {@code subArrayToFind} (treating a {@code null}
+     *                                   {@code subArrayToFind} as length {@code 0})
      * @see #lastOfSubArray(Object[], Object[])
      * @see #lastOfSubArray(Object[], int, Object[])
      * @see #ofSubArray(Object[], int, Object[], int, int)
@@ -4956,12 +5138,13 @@ public final class Index {
         }
 
         final int endIndexOfTargetSubArray = startIndexOfSubArray + sizeToMatch;
+        final Object head = subArrayToFind[startIndexOfSubArray];
 
         for (int i = N.min(startIndexFromBack, len - sizeToMatch); i >= 0; i--) {
-            if (!N.equals(source[i], subArrayToFind[startIndexOfSubArray])) {
+            if (!N.equals(source[i], head)) {
                 // Each candidate's first comparison runs in a loop of its own (as in String.indexOf), which the JIT keeps
                 // tight; the equals calls, their arguments and their order are exactly those of a candidate-by-candidate scan.
-                while (--i >= 0 && !N.equals(source[i], subArrayToFind[startIndexOfSubArray])) {
+                while (--i >= 0 && !N.equals(source[i], head)) {
                     // not a candidate
                 }
 
@@ -5051,10 +5234,13 @@ public final class Index {
      * starting the backwards search at {@code startIndexFromBack}. It looks for {@code sizeToMatch} elements from
      * {@code subListToFind} starting at {@code startIndexOfSubList}. Elements are compared using
      * {@link N#equals(Object, Object)}, which handles {@code null} values correctly. The implementation is
-     * optimized for {@link RandomAccess} lists; a list that is not RandomAccess is copied to an array (only the part
-     * that is searched or matched) before comparison.
+     * optimized for {@link RandomAccess} lists: when {@code source} implements {@code RandomAccess}, only the matched
+     * slice of a non-{@code RandomAccess} {@code subListToFind} is copied to an array, whereas when {@code source} does
+     * not implement {@code RandomAccess}, single-element searches iterate backwards directly and multi-element searches
+     * copy both the searched prefix of {@code source} and the matched slice of {@code subListToFind} to arrays before comparison.
      * <p>
      * Special cases (after validating the pattern slice, treating a null pattern as length zero):
+     * </p>
      * <ul>
      *   <li>If {@code sizeToMatch} is 0, {@code startIndexFromBack >= 0}, and both lists are {@code non-null},
      *       returns {@code min(startIndexFromBack, source.size())}</li>
@@ -5085,14 +5271,16 @@ public final class Index {
      *         or an empty OptionalInt if the sub-list is not found or either input is {@code null}
      * @throws IllegalArgumentException if {@code sizeToMatch} is negative
      * @throws IndexOutOfBoundsException if {@code startIndexOfSubList} and {@code sizeToMatch} do not denote
-     *                                   a valid range in {@code subListToFind}
+     *                                   a valid range in {@code subListToFind} (treating a {@code null}
+     *                                   {@code subListToFind} as length {@code 0})
      * @see #lastOfSubList(List, List)
      * @see #lastOfSubList(List, int, List)
      * @see #ofSubList(List, int, List, int, int)
      */
     public static OptionalInt lastOfSubList(final List<?> source, final int startIndexFromBack, final List<?> subListToFind, final int startIndexOfSubList,
             final int sizeToMatch) throws IllegalArgumentException, IndexOutOfBoundsException {
-        N.checkFromIndexSize(startIndexOfSubList, sizeToMatch, N.size(subListToFind));
+        final int subLen = N.size(subListToFind);
+        N.checkFromIndexSize(startIndexOfSubList, sizeToMatch, subLen);
 
         final int len = N.size(source);
 
@@ -5108,19 +5296,58 @@ public final class Index {
             return toOptionalInt(N.INDEX_NOT_FOUND);
         }
 
+        final int first = N.min(startIndexFromBack, len - sizeToMatch);
+
         if (source instanceof RandomAccess) {
             // Only a sequential pattern is copied (just the slice to match); a RandomAccess source is never copied.
-            final boolean isRandomAccessTarget = subListToFind instanceof RandomAccess;
-            final List<?> target = isRandomAccessTarget ? subListToFind
-                    : Arrays.asList(subListToFind.subList(startIndexOfSubList, startIndexOfSubList + sizeToMatch).toArray());
-            final int startIndexOfTarget = isRandomAccessTarget ? startIndexOfSubList : 0;
-            final int endIndexOfTargetSubList = startIndexOfTarget + sizeToMatch;
+            if (subListToFind instanceof RandomAccess) {
+                final int endIndexOfTargetSubList = startIndexOfSubList + sizeToMatch;
+                final Object head = subListToFind.get(startIndexOfSubList);
 
-            for (int i = N.min(startIndexFromBack, len - sizeToMatch); i >= 0; i--) {
-                for (int k = i, j = startIndexOfTarget; j < endIndexOfTargetSubList; k++) {
-                    if (!N.equals(source.get(k), target.get(j++))) {
-                        break;
-                    } else if (j == endIndexOfTargetSubList) {
+                for (int i = first; i >= 0; i--) {
+                    if (!N.equals(source.get(i), head)) {
+                        while (--i >= 0 && !N.equals(source.get(i), head)) {
+                            // not a candidate
+                        }
+
+                        if (i < 0) {
+                            break;
+                        }
+                    }
+
+                    int j = startIndexOfSubList + 1;
+
+                    for (int k = i + 1; j < endIndexOfTargetSubList && N.equals(source.get(k), subListToFind.get(j)); k++, j++) {
+                        // the candidate still matches
+                    }
+
+                    if (j == endIndexOfTargetSubList) {
+                        return toOptionalInt(i);
+                    }
+                }
+            } else {
+                final Object[] target = (startIndexOfSubList == 0 && sizeToMatch == subLen ? subListToFind
+                        : subListToFind.subList(startIndexOfSubList, startIndexOfSubList + sizeToMatch)).toArray();
+                final Object head = target[0];
+
+                for (int i = first; i >= 0; i--) {
+                    if (!N.equals(source.get(i), head)) {
+                        while (--i >= 0 && !N.equals(source.get(i), head)) {
+                            // not a candidate
+                        }
+
+                        if (i < 0) {
+                            break;
+                        }
+                    }
+
+                    int j = 1;
+
+                    for (int k = i + 1; j < sizeToMatch && N.equals(source.get(k), target[j]); k++, j++) {
+                        // the candidate still matches
+                    }
+
+                    if (j == sizeToMatch) {
                         return toOptionalInt(i);
                     }
                 }
@@ -5128,8 +5355,25 @@ public final class Index {
 
             return toOptionalInt(N.INDEX_NOT_FOUND);
         } else {
-            return lastOfSubArray(source.subList(0, N.min(startIndexFromBack, len - sizeToMatch) + sizeToMatch).toArray(), startIndexFromBack,
-                    subListToFind.subList(startIndexOfSubList, startIndexOfSubList + sizeToMatch).toArray(), 0, sizeToMatch);
+            if (sizeToMatch == 1) {
+                final Object head = subListToFind.get(startIndexOfSubList);
+                final ListIterator<?> iter = source.listIterator(first + 1);
+
+                for (int i = first; i >= 0 && iter.hasPrevious(); i--) {
+                    if (N.equals(iter.previous(), head)) {
+                        return toOptionalInt(i);
+                    }
+                }
+
+                return toOptionalInt(N.INDEX_NOT_FOUND);
+            }
+
+            final int sourceEnd = first + sizeToMatch;
+            final Object[] sourcePrefix = (sourceEnd == len ? source : source.subList(0, sourceEnd)).toArray();
+            final Object[] targetSlice = (startIndexOfSubList == 0 && sizeToMatch == subLen ? subListToFind
+                    : subListToFind.subList(startIndexOfSubList, startIndexOfSubList + sizeToMatch)).toArray();
+
+            return lastOfSubArray(sourcePrefix, first, targetSlice, 0, sizeToMatch);
         }
     }
 
@@ -5174,25 +5418,31 @@ public final class Index {
      * @param valueToFind the boolean value to search for
      * @param fromIndex the index to start the search from (inclusive); negative values are treated as 0
      * @return a BitSet containing the zero-based indices of all occurrences of the value at or after {@code fromIndex};
-     *         returns an empty BitSet if the value is not found, the array is {@code null} or empty, or {@code fromIndex >= array.length}
+     *         returns an empty BitSet if the value is not found, the array is {@code null} or empty, or {@code fromIndex >= source.length}
      * @see #allOf(boolean[], boolean)
      * @see #allOf(Object[], Object, int)
      */
     public static BitSet allOf(final boolean[] source, final boolean valueToFind, final int fromIndex) {
-        final BitSet bitSet = new BitSet();
         final int len = N.len(source);
 
         if (len == 0 || fromIndex >= len) {
-            return bitSet;
+            return new BitSet(0);
         }
 
-        for (int i = N.max(fromIndex, 0); i < len; i++) {
+        BitSet bitSet = null;
+
+        // Scan backwards so BitSet allocates the exact word array once on the highest matching index.
+        for (int i = len - 1, first = N.max(fromIndex, 0); i >= first; i--) {
             if (source[i] == valueToFind) {
+                if (bitSet == null) {
+                    bitSet = new BitSet(i + 1);
+                }
+
                 bitSet.set(i);
             }
         }
 
-        return bitSet;
+        return bitSet == null ? new BitSet(0) : bitSet;
     }
 
     /**
@@ -5235,25 +5485,31 @@ public final class Index {
      * @param valueToFind the byte value to search for
      * @param fromIndex the index to start the search from (inclusive); negative values are treated as 0
      * @return a BitSet containing the zero-based indices of all occurrences of the value at or after {@code fromIndex};
-     *         returns an empty BitSet if the value is not found, the array is {@code null} or empty, or {@code fromIndex >= array.length}
+     *         returns an empty BitSet if the value is not found, the array is {@code null} or empty, or {@code fromIndex >= source.length}
      * @see #allOf(byte[], byte)
      * @see #allOf(Object[], Object, int)
      */
     public static BitSet allOf(final byte[] source, final byte valueToFind, final int fromIndex) {
-        final BitSet bitSet = new BitSet();
         final int len = N.len(source);
 
         if (len == 0 || fromIndex >= len) {
-            return bitSet;
+            return new BitSet(0);
         }
 
-        for (int i = N.max(fromIndex, 0); i < len; i++) {
+        BitSet bitSet = null;
+
+        // Scan backwards so BitSet allocates the exact word array once on the highest matching index.
+        for (int i = len - 1, first = N.max(fromIndex, 0); i >= first; i--) {
             if (source[i] == valueToFind) {
+                if (bitSet == null) {
+                    bitSet = new BitSet(i + 1);
+                }
+
                 bitSet.set(i);
             }
         }
 
-        return bitSet;
+        return bitSet == null ? new BitSet(0) : bitSet;
     }
 
     /**
@@ -5297,25 +5553,31 @@ public final class Index {
      * @param valueToFind the char value to search for
      * @param fromIndex the index to start the search from (inclusive); negative values are treated as 0
      * @return a BitSet containing the zero-based indices of all occurrences of the value at or after {@code fromIndex};
-     *         returns an empty BitSet if the value is not found, the array is {@code null} or empty, or {@code fromIndex >= array.length}
+     *         returns an empty BitSet if the value is not found, the array is {@code null} or empty, or {@code fromIndex >= source.length}
      * @see #allOf(char[], char)
      * @see #allOf(Object[], Object, int)
      */
     public static BitSet allOf(final char[] source, final char valueToFind, final int fromIndex) {
-        final BitSet bitSet = new BitSet();
         final int len = N.len(source);
 
         if (len == 0 || fromIndex >= len) {
-            return bitSet;
+            return new BitSet(0);
         }
 
-        for (int i = N.max(fromIndex, 0); i < len; i++) {
+        BitSet bitSet = null;
+
+        // Scan backwards so BitSet allocates the exact word array once on the highest matching index.
+        for (int i = len - 1, first = N.max(fromIndex, 0); i >= first; i--) {
             if (source[i] == valueToFind) {
+                if (bitSet == null) {
+                    bitSet = new BitSet(i + 1);
+                }
+
                 bitSet.set(i);
             }
         }
 
-        return bitSet;
+        return bitSet == null ? new BitSet(0) : bitSet;
     }
 
     /**
@@ -5358,25 +5620,31 @@ public final class Index {
      * @param valueToFind the short value to search for
      * @param fromIndex the index to start the search from (inclusive); negative values are treated as 0
      * @return a BitSet containing the zero-based indices of all occurrences of the value at or after {@code fromIndex};
-     *         returns an empty BitSet if the value is not found, the array is {@code null} or empty, or {@code fromIndex >= array.length}
+     *         returns an empty BitSet if the value is not found, the array is {@code null} or empty, or {@code fromIndex >= source.length}
      * @see #allOf(short[], short)
      * @see #allOf(Object[], Object, int)
      */
     public static BitSet allOf(final short[] source, final short valueToFind, final int fromIndex) {
-        final BitSet bitSet = new BitSet();
         final int len = N.len(source);
 
         if (len == 0 || fromIndex >= len) {
-            return bitSet;
+            return new BitSet(0);
         }
 
-        for (int i = N.max(fromIndex, 0); i < len; i++) {
+        BitSet bitSet = null;
+
+        // Scan backwards so BitSet allocates the exact word array once on the highest matching index.
+        for (int i = len - 1, first = N.max(fromIndex, 0); i >= first; i--) {
             if (source[i] == valueToFind) {
+                if (bitSet == null) {
+                    bitSet = new BitSet(i + 1);
+                }
+
                 bitSet.set(i);
             }
         }
 
-        return bitSet;
+        return bitSet == null ? new BitSet(0) : bitSet;
     }
 
     /**
@@ -5419,25 +5687,31 @@ public final class Index {
      * @param valueToFind the int value to search for
      * @param fromIndex the index to start the search from (inclusive); negative values are treated as 0
      * @return a BitSet containing the zero-based indices of all occurrences of the value at or after {@code fromIndex};
-     *         returns an empty BitSet if the value is not found, the array is {@code null} or empty, or {@code fromIndex >= array.length}
+     *         returns an empty BitSet if the value is not found, the array is {@code null} or empty, or {@code fromIndex >= source.length}
      * @see #allOf(int[], int)
      * @see #allOf(Object[], Object, int)
      */
     public static BitSet allOf(final int[] source, final int valueToFind, final int fromIndex) {
-        final BitSet bitSet = new BitSet();
         final int len = N.len(source);
 
         if (len == 0 || fromIndex >= len) {
-            return bitSet;
+            return new BitSet(0);
         }
 
-        for (int i = N.max(fromIndex, 0); i < len; i++) {
+        BitSet bitSet = null;
+
+        // Scan backwards so BitSet allocates the exact word array once on the highest matching index.
+        for (int i = len - 1, first = N.max(fromIndex, 0); i >= first; i--) {
             if (source[i] == valueToFind) {
+                if (bitSet == null) {
+                    bitSet = new BitSet(i + 1);
+                }
+
                 bitSet.set(i);
             }
         }
 
-        return bitSet;
+        return bitSet == null ? new BitSet(0) : bitSet;
     }
 
     /**
@@ -5480,25 +5754,31 @@ public final class Index {
      * @param valueToFind the long value to search for
      * @param fromIndex the index to start the search from (inclusive); negative values are treated as 0
      * @return a BitSet containing the zero-based indices of all occurrences of the value at or after {@code fromIndex};
-     *         returns an empty BitSet if the value is not found, the array is {@code null} or empty, or {@code fromIndex >= array.length}
+     *         returns an empty BitSet if the value is not found, the array is {@code null} or empty, or {@code fromIndex >= source.length}
      * @see #allOf(long[], long)
      * @see #allOf(Object[], Object, int)
      */
     public static BitSet allOf(final long[] source, final long valueToFind, final int fromIndex) {
-        final BitSet bitSet = new BitSet();
         final int len = N.len(source);
 
         if (len == 0 || fromIndex >= len) {
-            return bitSet;
+            return new BitSet(0);
         }
 
-        for (int i = N.max(fromIndex, 0); i < len; i++) {
+        BitSet bitSet = null;
+
+        // Scan backwards so BitSet allocates the exact word array once on the highest matching index.
+        for (int i = len - 1, first = N.max(fromIndex, 0); i >= first; i--) {
             if (source[i] == valueToFind) {
+                if (bitSet == null) {
+                    bitSet = new BitSet(i + 1);
+                }
+
                 bitSet.set(i);
             }
         }
 
-        return bitSet;
+        return bitSet == null ? new BitSet(0) : bitSet;
     }
 
     /**
@@ -5545,34 +5825,42 @@ public final class Index {
      * @param valueToFind the float value to search for
      * @param fromIndex the index to start the search from (inclusive); negative values are treated as 0
      * @return a BitSet containing the zero-based indices of all occurrences of the value at or after {@code fromIndex};
-     *         returns an empty BitSet if the value is not found, the array is {@code null} or empty, or {@code fromIndex >= array.length}
+     *         returns an empty BitSet if the value is not found, the array is {@code null} or empty, or {@code fromIndex >= source.length}
      * @see #allOf(float[], float)
      * @see #allOf(float[], float, int, float)
      * @see #allOf(Object[], Object, int)
      */
     public static BitSet allOf(final float[] source, final float valueToFind, final int fromIndex) {
-        final BitSet bitSet = new BitSet();
         final int len = N.len(source);
 
         if (len == 0 || fromIndex >= len) {
-            return bitSet;
+            return new BitSet(0);
         }
 
-        for (int i = N.max(fromIndex, 0); i < len; i++) {
+        BitSet bitSet = null;
+
+        // Scan backwards so BitSet allocates the exact word array once on the highest matching index.
+        for (int i = len - 1, first = N.max(fromIndex, 0); i >= first; i--) {
             if (Float.compare(source[i], valueToFind) == 0) {
+                if (bitSet == null) {
+                    bitSet = new BitSet(i + 1);
+                }
+
                 bitSet.set(i);
             }
         }
 
-        return bitSet;
+        return bitSet == null ? new BitSet(0) : bitSet;
     }
 
     /**
      * Returns the indices of all occurrences of the specified value in the given array within a specified tolerance, starting from the specified index.
      * <p>
-     * Matching uses {@link Numbers#fuzzyEquals(float, float, float)}, which is consistent with
-     * {@link #of(float[], float, int, float)} and {@link #last(float[], float, int, float)}.
-     * In particular, two {@link Float#NaN} values are considered equal, and infinities of the same sign match.
+     * Matching uses {@link Numbers#fuzzyEquals(float, float, float) Numbers.fuzzyEquals(element, valueToFind, tolerance)},
+     * which is consistent with {@link #of(float[], float, int, float)} and {@link #last(float[], float, int, float)}.
+     * Finite values match when {@code Math.abs(element - valueToFind) <= tolerance}; two {@link Float#NaN} values match;
+     * {@link Float#NaN} never matches a non-NaN value; same-sign infinities match for any valid {@code tolerance}; and a
+     * {@code tolerance} of {@link Float#POSITIVE_INFINITY} matches any two non-NaN values (including opposite infinities).
      *
      * <p><b>Signed zero:</b> {@code -0.0f} matches {@code 0.0f} here, and it does so even when
      * {@code tolerance} is {@code 0}, because {@link Numbers#fuzzyEquals(float, float, float)} treats them as
@@ -5591,29 +5879,37 @@ public final class Index {
      * @param source the float array to be searched, may be {@code null}
      * @param valueToFind the float value to search for
      * @param fromIndex the index to start the search from (inclusive); negative values are treated as 0
-     * @param tolerance the tolerance within which matches will be found; must be non-negative and not NaN
+     * @param tolerance the maximum allowed absolute difference for matching; must be non-negative and not NaN
+     *                  ({@link Float#POSITIVE_INFINITY} matches all non-NaN values)
      * @return a BitSet containing the zero-based indices of all values within the specified tolerance at or after {@code fromIndex};
-     *         returns an empty BitSet if no values are found within tolerance, the array is {@code null} or empty, or {@code fromIndex >= array.length}
-     * @throws IllegalArgumentException if {@code tolerance} is negative or NaN.
+     *         returns an empty BitSet if no values are found within tolerance, the array is {@code null} or empty, or {@code fromIndex >= source.length}
+     * @throws IllegalArgumentException if {@code tolerance} is negative or NaN (validated even if {@code source} is
+     *                                  {@code null}, empty, or {@code fromIndex >= source.length})
      * @see #allOf(float[], float, int)
      */
     public static BitSet allOf(final float[] source, final float valueToFind, final int fromIndex, final float tolerance) throws IllegalArgumentException {
         N.checkArgNotNegative(tolerance, cs.tolerance);
 
-        final BitSet bitSet = new BitSet();
         final int len = N.len(source);
 
         if (len == 0 || fromIndex >= len) {
-            return bitSet;
+            return new BitSet(0);
         }
 
-        for (int i = N.max(fromIndex, 0); i < len; i++) {
+        BitSet bitSet = null;
+
+        // Scan backwards so BitSet allocates the exact word array once on the highest matching index.
+        for (int i = len - 1, first = N.max(fromIndex, 0); i >= first; i--) {
             if (Numbers.fuzzyEquals(source[i], valueToFind, tolerance)) {
+                if (bitSet == null) {
+                    bitSet = new BitSet(i + 1);
+                }
+
                 bitSet.set(i);
             }
         }
 
-        return bitSet;
+        return bitSet == null ? new BitSet(0) : bitSet;
     }
 
     /**
@@ -5661,34 +5957,42 @@ public final class Index {
      * @param valueToFind the double value to search for
      * @param fromIndex the index to start the search from (inclusive); negative values are treated as 0
      * @return a BitSet containing the zero-based indices of all occurrences of the value at or after {@code fromIndex};
-     *         returns an empty BitSet if the value is not found, the array is {@code null} or empty, or {@code fromIndex >= array.length}
+     *         returns an empty BitSet if the value is not found, the array is {@code null} or empty, or {@code fromIndex >= source.length}
      * @see #allOf(double[], double)
      * @see #allOf(double[], double, int, double)
      * @see #allOf(Object[], Object, int)
      */
     public static BitSet allOf(final double[] source, final double valueToFind, final int fromIndex) {
-        final BitSet bitSet = new BitSet();
         final int len = N.len(source);
 
         if (len == 0 || fromIndex >= len) {
-            return bitSet;
+            return new BitSet(0);
         }
 
-        for (int i = N.max(fromIndex, 0); i < len; i++) {
+        BitSet bitSet = null;
+
+        // Scan backwards so BitSet allocates the exact word array once on the highest matching index.
+        for (int i = len - 1, first = N.max(fromIndex, 0); i >= first; i--) {
             if (Double.compare(source[i], valueToFind) == 0) {
+                if (bitSet == null) {
+                    bitSet = new BitSet(i + 1);
+                }
+
                 bitSet.set(i);
             }
         }
 
-        return bitSet;
+        return bitSet == null ? new BitSet(0) : bitSet;
     }
 
     /**
      * Returns the indices of all occurrences of the specified value in the given array within a specified tolerance, starting from the specified index.
      * <p>
-     * Matching uses {@link Numbers#fuzzyEquals(double, double, double)}, which is consistent with
-     * {@link #of(double[], double, int, double)} and {@link #last(double[], double, int, double)}.
-     * In particular, two {@link Double#NaN} values are considered equal, and infinities of the same sign match.
+     * Matching uses {@link Numbers#fuzzyEquals(double, double, double) Numbers.fuzzyEquals(element, valueToFind, tolerance)},
+     * which is consistent with {@link #of(double[], double, int, double)} and {@link #last(double[], double, int, double)}.
+     * Finite values match when {@code Math.abs(element - valueToFind) <= tolerance}; two {@link Double#NaN} values match;
+     * {@link Double#NaN} never matches a non-NaN value; same-sign infinities match for any valid {@code tolerance}; and a
+     * {@code tolerance} of {@link Double#POSITIVE_INFINITY} matches any two non-NaN values (including opposite infinities).
      *
      * <p><b>Signed zero:</b> {@code -0.0} matches {@code 0.0} here, and it does so even when
      * {@code tolerance} is {@code 0}, because {@link Numbers#fuzzyEquals(double, double, double)} treats them as
@@ -5707,29 +6011,37 @@ public final class Index {
      * @param source the double array to be searched, may be {@code null}
      * @param valueToFind the double value to search for
      * @param fromIndex the index to start the search from (inclusive); negative values are treated as 0
-     * @param tolerance the tolerance within which matches will be found; must be non-negative and not NaN
+     * @param tolerance the maximum allowed absolute difference for matching; must be non-negative and not NaN
+     *                  ({@link Double#POSITIVE_INFINITY} matches all non-NaN values)
      * @return a BitSet containing the zero-based indices of all values within the specified tolerance at or after {@code fromIndex};
-     *         returns an empty BitSet if no values are found within tolerance, the array is {@code null} or empty, or {@code fromIndex >= array.length}
-     * @throws IllegalArgumentException if {@code tolerance} is negative or NaN.
+     *         returns an empty BitSet if no values are found within tolerance, the array is {@code null} or empty, or {@code fromIndex >= source.length}
+     * @throws IllegalArgumentException if {@code tolerance} is negative or NaN (validated even if {@code source} is
+     *                                  {@code null}, empty, or {@code fromIndex >= source.length})
      * @see #allOf(double[], double, int)
      */
     public static BitSet allOf(final double[] source, final double valueToFind, final int fromIndex, final double tolerance) throws IllegalArgumentException {
         N.checkArgNotNegative(tolerance, cs.tolerance);
 
-        final BitSet bitSet = new BitSet();
         final int len = N.len(source);
 
         if (len == 0 || fromIndex >= len) {
-            return bitSet;
+            return new BitSet(0);
         }
 
-        for (int i = N.max(fromIndex, 0); i < len; i++) {
+        BitSet bitSet = null;
+
+        // Scan backwards so BitSet allocates the exact word array once on the highest matching index.
+        for (int i = len - 1, first = N.max(fromIndex, 0); i >= first; i--) {
             if (Numbers.fuzzyEquals(source[i], valueToFind, tolerance)) {
+                if (bitSet == null) {
+                    bitSet = new BitSet(i + 1);
+                }
+
                 bitSet.set(i);
             }
         }
 
-        return bitSet;
+        return bitSet == null ? new BitSet(0) : bitSet;
     }
 
     /**
@@ -5738,6 +6050,11 @@ public final class Index {
      * This method searches through the entire array and returns a BitSet containing the indices of all positions
      * where {@code valueToFind} occurs. Elements are compared using {@link N#equals(Object, Object)},
      * which handles {@code null} values correctly.
+     *
+     * <p><b>Overload note:</b> {@link #allOf(Object[], Predicate)} is more specific than this method, so a bare
+     * {@code null} second argument or a {@link Predicate} instance binds to the predicate overload rather than
+     * searching for that value. Cast the second argument to {@code Object} (for example,
+     * {@code Index.allOf(arr, (Object) null)} or {@code Index.allOf(arr, (Object) pred)}) to search by value.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5778,6 +6095,10 @@ public final class Index {
      * <p>
      * Elements are compared using {@link N#equals(Object, Object)}, which handles {@code null} values correctly.
      *
+     * <p><b>Overload note:</b> {@link #allOf(Object[], Predicate, int)} is more specific than this method, so a
+     * bare {@code null} second argument or a {@link Predicate} instance binds to the predicate overload rather
+     * than searching for that value. Cast the second argument to {@code Object} to search by value.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * String[] arr = {"a", "b", "c", "b", "a"};
@@ -5790,24 +6111,29 @@ public final class Index {
      * @param valueToFind the value to find in the array, may be {@code null}
      * @param fromIndex the index to start the search from (inclusive); negative values are treated as 0
      * @return a BitSet containing the zero-based indices of all occurrences of the value at or after {@code fromIndex};
-     *         returns an empty BitSet if the value is not found, the array is {@code null} or empty, or {@code fromIndex >= array.length}
+     *         returns an empty BitSet if the value is not found, the array is {@code null} or empty, or {@code fromIndex >= source.length}
      * @see #allOf(Object[], Object)
      */
     public static BitSet allOf(final Object[] source, final Object valueToFind, final int fromIndex) {
-        final BitSet bitSet = new BitSet();
         final int len = N.len(source);
 
         if (len == 0 || fromIndex >= len) {
-            return bitSet;
+            return new BitSet(0);
         }
+
+        BitSet bitSet = null;
 
         for (int i = N.max(fromIndex, 0); i < len; i++) {
             if (N.equals(source[i], valueToFind)) {
+                if (bitSet == null) {
+                    bitSet = new BitSet();
+                }
+
                 bitSet.set(i);
             }
         }
 
-        return bitSet;
+        return bitSet == null ? new BitSet(0) : bitSet;
     }
 
     /**
@@ -5817,6 +6143,10 @@ public final class Index {
      * the indices of all positions where {@code valueToFind} occurs. Elements are compared using
      * {@link N#equals(Object, Object)}, which handles {@code null} values correctly.
      * The implementation is optimized for {@link RandomAccess} lists.
+     *
+     * <p><b>Overload note:</b> {@link #allOf(Collection, Predicate)} is more specific than this method, so a bare
+     * {@code null} second argument or a {@link Predicate} instance binds to the predicate overload rather than
+     * searching for that value. Cast the second argument to {@code Object} to search by value.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5839,10 +6169,11 @@ public final class Index {
      * @param valueToFind the value to find in the collection, may be {@code null}
      * @return a BitSet containing the zero-based indices (in iteration order) of all occurrences of the value;
      *         returns an empty BitSet if the value is not found or the collection is {@code null} or empty
+     * @throws ArithmeticException if a matching element has a zero-based index greater than {@link Integer#MAX_VALUE}
      * @see #allOf(Collection, Object, int)
      * @see #of(Collection, Object)
      */
-    public static BitSet allOf(final Collection<?> source, final Object valueToFind) {
+    public static BitSet allOf(final Collection<?> source, final Object valueToFind) throws ArithmeticException {
         return allOf(source, valueToFind, 0);
     }
 
@@ -5851,6 +6182,10 @@ public final class Index {
      * <p>
      * Elements are compared (in iteration order) using {@link N#equals(Object, Object)}, which handles
      * {@code null} values correctly. The implementation is optimized for {@link RandomAccess} lists.
+     *
+     * <p><b>Overload note:</b> {@link #allOf(Collection, Predicate, int)} is more specific than this method, so a
+     * bare {@code null} second argument or a {@link Predicate} instance binds to the predicate overload rather
+     * than searching for that value. Cast the second argument to {@code Object} to search by value.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5864,43 +6199,69 @@ public final class Index {
      * @param valueToFind the value to find in the collection, may be {@code null}
      * @param fromIndex the index to start the search from (inclusive); negative values are treated as 0
      * @return a BitSet containing the zero-based indices (in iteration order) of all occurrences of the value at or after {@code fromIndex};
-     *         returns an empty BitSet if the value is not found, the collection is {@code null} or empty, or {@code fromIndex >= collection.size()}
+     *         returns an empty BitSet if the value is not found, the collection is {@code null} or empty, or
+     *         {@code fromIndex} is greater than or equal to the number of elements in {@code source}
+     * @throws ArithmeticException if a matching element has a zero-based index greater than {@link Integer#MAX_VALUE}
      * @see #allOf(Collection, Object)
      */
-    public static BitSet allOf(final Collection<?> source, final Object valueToFind, final int fromIndex) {
-        final BitSet bitSet = new BitSet();
-        final int size = N.size(source);
-
-        if (size == 0 || fromIndex >= size) {
-            return bitSet;
+    public static BitSet allOf(final Collection<?> source, final Object valueToFind, final int fromIndex) throws ArithmeticException {
+        if (source == null) {
+            return new BitSet(0);
         }
 
         if (source instanceof List<?> list && source instanceof RandomAccess) {
+            final int size = list.size();
 
-            for (int idx = N.max(fromIndex, 0); idx < size; idx++) {
-                if (N.equals(list.get(idx), valueToFind)) {
-                    bitSet.set(idx);
-                }
-            }
-        } else {
-            final Iterator<?> iter = source.iterator();
-            int idx = 0;
-
-            while (idx < fromIndex && iter.hasNext()) {
-                iter.next();
-                idx++;
-            }
-
-            while (iter.hasNext()) {
-                if (N.equals(iter.next(), valueToFind)) {
-                    bitSet.set(idx);
+            if (size < Integer.MAX_VALUE) {
+                if (size == 0 || fromIndex >= size) {
+                    return new BitSet(0);
                 }
 
-                idx++;
+                BitSet bitSet = null;
+
+                for (int idx = N.max(fromIndex, 0); idx < size; idx++) {
+                    if (N.equals(list.get(idx), valueToFind)) {
+                        if (bitSet == null) {
+                            bitSet = new BitSet();
+                        }
+
+                        bitSet.set(idx);
+                    }
+                }
+
+                return bitSet == null ? new BitSet(0) : bitSet;
             }
         }
 
-        return bitSet;
+        if (source.isEmpty()) {
+            return new BitSet(0);
+        }
+
+        BitSet bitSet = null;
+        final Iterator<?> iter = source.iterator();
+        long idx = 0;
+
+        while (idx < fromIndex && iter.hasNext()) {
+            iter.next();
+            idx++;
+        }
+
+        while (iter.hasNext()) {
+            if (N.equals(iter.next(), valueToFind)) {
+                // Reject matches past Integer.MAX_VALUE instead of wrapping idx to negative.
+                final int bitIndex = Numbers.toIntExact(idx);
+
+                if (bitSet == null) {
+                    bitSet = new BitSet();
+                }
+
+                bitSet.set(bitIndex);
+            }
+
+            idx++;
+        }
+
+        return bitSet == null ? new BitSet(0) : bitSet;
     }
 
     /**
@@ -5908,7 +6269,8 @@ public final class Index {
      * <p>
      * This method tests each element in the array against the predicate and returns a BitSet
      * containing the indices of all elements for which the predicate returns {@code true}.
-     * If {@code source} is {@code null} or empty, returns an empty BitSet without invoking the predicate.
+     * After validating that {@code predicate} is non-null, if {@code source} is {@code null} or empty,
+     * returns an empty BitSet without invoking the predicate.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5922,7 +6284,7 @@ public final class Index {
      * @param predicate the predicate to test elements
      * @return a BitSet containing the zero-based indices of all elements matching the predicate;
      *         returns an empty BitSet if no elements match or the array is {@code null} or empty
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @throws IllegalArgumentException if {@code predicate} is {@code null} (validated even if {@code source} is {@code null} or empty)
      * @see #allOf(Object[], Predicate, int)
      */
     public static <T> BitSet allOf(final T[] source, final Predicate<? super T> predicate) throws IllegalArgumentException {
@@ -5952,27 +6314,33 @@ public final class Index {
      * @param predicate the predicate to test elements
      * @param fromIndex the index to start the search from (inclusive); negative values are treated as 0
      * @return a BitSet containing the zero-based indices of all elements at or after {@code fromIndex} matching the predicate;
-     *         returns an empty BitSet if no elements match, the array is {@code null}, or {@code fromIndex >= array.length}
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     *         returns an empty BitSet if no elements match, the array is {@code null} or empty, or {@code fromIndex >= source.length}
+     * @throws IllegalArgumentException if {@code predicate} is {@code null} (validated even if {@code source} is
+     *                                  {@code null}, empty, or {@code fromIndex >= source.length})
      * @see #allOf(Object[], Predicate)
      */
     public static <T> BitSet allOf(final T[] source, final Predicate<? super T> predicate, final int fromIndex) throws IllegalArgumentException {
         N.checkArgNotNull(predicate, cs.predicate);
 
-        final BitSet bitSet = new BitSet();
         final int len = N.len(source);
 
         if (len == 0 || fromIndex >= len) {
-            return bitSet;
+            return new BitSet(0);
         }
+
+        BitSet bitSet = null;
 
         for (int idx = N.max(fromIndex, 0); idx < len; idx++) {
             if (predicate.test(source[idx])) {
+                if (bitSet == null) {
+                    bitSet = new BitSet();
+                }
+
                 bitSet.set(idx);
             }
         }
 
-        return bitSet;
+        return bitSet == null ? new BitSet(0) : bitSet;
     }
 
     /**
@@ -5984,8 +6352,8 @@ public final class Index {
      *
      * <p><b>Null Handling:</b></p>
      * <ul>
-     *   <li>If {@code source} is {@code null}, returns empty BitSet</li>
-     *   <li>If {@code predicate} is {@code null}, throws {@code IllegalArgumentException}</li>
+     *   <li>{@code predicate} is validated first; if {@code predicate} is {@code null}, throws {@code IllegalArgumentException}</li>
+     *   <li>If {@code source} is {@code null}, returns an empty BitSet</li>
      *   <li>Null elements in the collection are passed to the predicate</li>
      * </ul>
      *
@@ -6009,10 +6377,12 @@ public final class Index {
      * @param predicate the predicate to test elements
      * @return a BitSet containing the zero-based indices (in iteration order) of all elements matching the predicate;
      *         returns an empty BitSet if no elements match or the collection is {@code null} or empty
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @throws IllegalArgumentException if {@code predicate} is {@code null} (validated even if {@code source} is {@code null} or empty)
+     * @throws ArithmeticException if a matching element has a zero-based index greater than {@link Integer#MAX_VALUE}
      * @see #allOf(Collection, Predicate, int)
      */
-    public static <T> BitSet allOf(final Collection<? extends T> source, final Predicate<? super T> predicate) throws IllegalArgumentException {
+    public static <T> BitSet allOf(final Collection<? extends T> source, final Predicate<? super T> predicate)
+            throws IllegalArgumentException, ArithmeticException {
         N.checkArgNotNull(predicate, cs.predicate);
 
         return allOf(source, predicate, 0);
@@ -6040,47 +6410,74 @@ public final class Index {
      * @param predicate the predicate to test elements
      * @param fromIndex the index to start the search from (inclusive); negative values are treated as 0
      * @return a BitSet containing the zero-based indices (in iteration order) of all elements at or after {@code fromIndex} matching the predicate;
-     *         returns an empty BitSet if no elements match, the collection is {@code null} or empty, or {@code fromIndex >= collection.size()}
-     * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     *         returns an empty BitSet if no elements match, the collection is {@code null} or empty, or
+     *         {@code fromIndex} is greater than or equal to the number of elements in {@code source}
+     * @throws IllegalArgumentException if {@code predicate} is {@code null} (validated even if {@code source} is
+     *                                  {@code null}, empty, or {@code fromIndex} is at or beyond the end of {@code source})
+     * @throws ArithmeticException if a matching element has a zero-based index greater than {@link Integer#MAX_VALUE}
      * @see #allOf(Collection, Predicate)
      */
     public static <T> BitSet allOf(final Collection<? extends T> source, final Predicate<? super T> predicate, final int fromIndex)
-            throws IllegalArgumentException {
+            throws IllegalArgumentException, ArithmeticException {
         N.checkArgNotNull(predicate, cs.predicate);
 
-        final BitSet bitSet = new BitSet();
-        final int size = N.size(source);
-
-        if (size == 0 || fromIndex >= size) {
-            return bitSet;
+        if (source == null) {
+            return new BitSet(0);
         }
 
         if (source instanceof List<? extends T> list && source instanceof RandomAccess) {
+            final int size = list.size();
 
-            for (int idx = N.max(fromIndex, 0); idx < size; idx++) {
-                if (predicate.test(list.get(idx))) {
-                    bitSet.set(idx);
-                }
-            }
-        } else {
-            final Iterator<? extends T> iter = source.iterator();
-            int idx = 0;
-
-            while (idx < fromIndex && iter.hasNext()) {
-                iter.next();
-                idx++;
-            }
-
-            while (iter.hasNext()) {
-                if (predicate.test(iter.next())) {
-                    bitSet.set(idx);
+            if (size < Integer.MAX_VALUE) {
+                if (size == 0 || fromIndex >= size) {
+                    return new BitSet(0);
                 }
 
-                idx++;
+                BitSet bitSet = null;
+
+                for (int idx = N.max(fromIndex, 0); idx < size; idx++) {
+                    if (predicate.test(list.get(idx))) {
+                        if (bitSet == null) {
+                            bitSet = new BitSet();
+                        }
+
+                        bitSet.set(idx);
+                    }
+                }
+
+                return bitSet == null ? new BitSet(0) : bitSet;
             }
         }
 
-        return bitSet;
+        if (source.isEmpty()) {
+            return new BitSet(0);
+        }
+
+        BitSet bitSet = null;
+        final Iterator<? extends T> iter = source.iterator();
+        long idx = 0;
+
+        while (idx < fromIndex && iter.hasNext()) {
+            iter.next();
+            idx++;
+        }
+
+        while (iter.hasNext()) {
+            if (predicate.test(iter.next())) {
+                // Reject matches past Integer.MAX_VALUE instead of wrapping idx to negative.
+                final int bitIndex = Numbers.toIntExact(idx);
+
+                if (bitSet == null) {
+                    bitSet = new BitSet();
+                }
+
+                bitSet.set(bitIndex);
+            }
+
+            idx++;
+        }
+
+        return bitSet == null ? new BitSet(0) : bitSet;
     }
 
     private static int subArraySearchBudget(final int searchLength) {

@@ -122,6 +122,23 @@ public abstract class AbstractByteType extends NumberType<Number> {
     }
 
     /**
+     * Converts an object to a {@code Byte} value, returning an existing {@link Byte} directly.
+     *
+     * @param obj the object to convert, may be {@code null}
+     * @return the {@code Byte} value, or the default value if {@code obj} is {@code null} or converts to an empty string
+     * @throws NumberFormatException if the string representation of {@code obj} cannot be parsed as a valid {@code byte}
+     * @throws ArithmeticException if the numeric value represented by {@code obj} is outside the {@code byte} range
+     */
+    @Override
+    public Byte valueOf(final Object obj) throws NumberFormatException, ArithmeticException {
+        if (obj instanceof Byte b) {
+            return b;
+        }
+
+        return (Byte) super.valueOf(obj);
+    }
+
+    /**
      * Parses text that {@link Numbers#parseIntOrElse(String, int)} did not accept as a {@code byte}, with the
      * single-suffix recovery and the failures documented on {@link #valueOf(String)}.
      *
@@ -178,7 +195,8 @@ public abstract class AbstractByteType extends NumberType<Number> {
             return (Byte) defaultValue();
         }
 
-        // See AbstractIntegerType.valueOf(char[]): the shared fast path cannot parse a hex token.
+        // See AbstractIntegerType.valueOf(char[]): a radix-prefixed (hex) token goes to Numbers.toByte, which also reports
+        // a value outside this type's range.
         if (AbstractIntegerType.hasRadixPrefix(cbuf, offset, length)) {
             return Numbers.toByte(new String(cbuf, offset, length));
         }

@@ -35,6 +35,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -361,5 +362,41 @@ public class HttpStreamingTest extends TestBase {
             }
         });
         return result;
+    }
+
+    @Test
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    public void testOwnedClientSnapshotAndPushPromiseUsesNonBlockingShutdown() throws Exception {
+        // 1. Mutating closeHttpClientAfterExecution after launching async execution must not close caller's shared client.
+        final HttpClient sharedClient = mock(HttpClient.class);
+        final CompletableFuture<HttpResponse<String>> upstream = new CompletableFuture<>();
+        final HttpResponse<String> response = mock(HttpResponse.class);
+        when(response.body()).thenReturn("ok");
+        when(sharedClient.sendAsync(any(java.net.http.HttpRequest.class), any(BodyHandler.class))).thenReturn(upstream);
+
+        final HttpRequest sharedReq = HttpRequest.create(URL, sharedClient).closeHttpClientAfterExecution(false);
+        final CompletableFuture<HttpResponse<String>> fut = sharedReq.asyncGet(BodyHandlers.ofString());
+        // Mutate builder while in flight:
+        sharedReq.closeHttpClientAfterExecution(true);
+        upstream.complete(response);
+        assertEquals("ok", fut.get(5, TimeUnit.SECONDS).body());
+        verify(sharedClient, never()).close();
+        verify(sharedClient, never()).shutdown();
+
+        // 2. PushPromiseHandler with owned client must use non-blocking shutdown(), not blocking close().
+        final HttpClient ownedClient = mock(HttpClient.class);
+        final HttpResponse<String> pushResp = mock(HttpResponse.class);
+        when(pushResp.body()).thenReturn("pushed");
+        when(ownedClient.sendAsync(any(java.net.http.HttpRequest.class), any(BodyHandler.class), any(HttpResponse.PushPromiseHandler.class)))
+                .thenReturn(CompletableFuture.completedFuture(pushResp));
+
+        final HttpResponse<String> got = HttpRequest.create(URL, ownedClient)
+                .closeHttpClientAfterExecution(true)
+                .asyncExecute(HttpMethod.GET, BodyHandlers.ofString(), (req, push, acceptor) -> {
+                })
+                .get(5, TimeUnit.SECONDS);
+        assertEquals("pushed", got.body());
+        verify(ownedClient, times(1)).shutdown();
+        verify(ownedClient, never()).close();
     }
 }

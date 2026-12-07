@@ -14,13 +14,17 @@
 
 package com.landawn.abacus.type;
 
+import java.io.IOException;
 import java.sql.Blob;
 import java.sql.CallableStatement;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.Objects;
 
 import com.landawn.abacus.annotation.MayReturnNull;
+import com.landawn.abacus.parser.JsonXmlSerConfig;
+import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.ClassUtil;
 
 /**
@@ -72,8 +76,13 @@ public class BlobType extends AbstractType<Blob> {
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}.
      */
     BlobType(final Class<? extends Blob> targetClass) throws IllegalArgumentException {
-        super(ClassUtil.getSimpleClassName(targetClass));
+        super(resolveTypeName(targetClass));
         this.clazz = (Class<Blob>) targetClass;
+    }
+
+    private static String resolveTypeName(final Class<? extends Blob> targetClass) {
+        final String simpleName = ClassUtil.getSimpleClassName(targetClass);
+        return simpleName.isEmpty() ? targetClass.getName() : simpleName;
     }
 
     /**
@@ -205,5 +214,73 @@ public class BlobType extends AbstractType<Blob> {
     @Override
     public void set(final CallableStatement statement, final String parameterName, final Blob x) throws NullPointerException, SQLException {
         statement.setBlob(parameterName, x);
+    }
+
+    /**
+     * Appends the string representation of a {@link Blob} value to the given {@link Appendable}.
+     * Validates that {@code appendable} is non-null before consulting {@link #stringOf(Blob)} so a
+     * {@code null} destination fails with {@link NullPointerException} even for non-null {@code Blob} values.
+     * Writes {@code "null"} when {@code x} is {@code null}; otherwise delegates to {@link #stringOf(Blob)},
+     * which throws {@link UnsupportedOperationException} on {@code BlobType} unless overridden by a subclass.
+     *
+     * @param appendable the target {@link Appendable}; must not be {@code null}
+     * @param x the {@link Blob} value to append; may be {@code null}
+     * @throws NullPointerException if {@code appendable} is {@code null}
+     * @throws IOException if writing to {@code appendable} fails
+     * @throws UnsupportedOperationException if {@code x} is non-null and {@link #stringOf(Blob)} is not supported
+     */
+    @Override
+    public void appendTo(final Appendable appendable, final Blob x) throws NullPointerException, IOException, UnsupportedOperationException {
+        Objects.requireNonNull(appendable);
+
+        if (x == null) {
+            appendable.append(NULL_STRING);
+        } else {
+            appendable.append(stringOf(x));
+        }
+    }
+
+    /**
+     * Writes the serialized representation of a {@link Blob} value to the given {@link CharacterWriter}.
+     * Validates that {@code writer} is non-null before consulting {@link #stringOf(Blob)} so a
+     * {@code null} destination fails with {@link NullPointerException} even for non-null {@code Blob} values.
+     * Writes {@code "null"} when {@code x} is {@code null}; otherwise evaluates {@link #stringOf(Blob)} before
+     * emitting any quotation character so an {@link UnsupportedOperationException} (or other failure) does not
+     * leave an unmatched opening quote in {@code writer}, and writes the resulting string with quotation and
+     * escaping per {@code config} when a subclass overrides {@link #stringOf(Blob)}.
+     *
+     * @param writer the target {@link CharacterWriter}; must not be {@code null}
+     * @param x the {@link Blob} value to write; may be {@code null}
+     * @param config the serialization configuration; may be {@code null}
+     * @throws NullPointerException if {@code writer} is {@code null}
+     * @throws IOException if writing to {@code writer} fails
+     * @throws UnsupportedOperationException if {@code x} is non-null and {@link #stringOf(Blob)} is not supported
+     */
+    @Override
+    public void serializeTo(final CharacterWriter writer, final Blob x, final JsonXmlSerConfig<?> config)
+            throws NullPointerException, IOException, UnsupportedOperationException {
+        Objects.requireNonNull(writer);
+
+        if (x == null) {
+            writer.write(NULL_CHAR_ARRAY);
+        } else {
+            // Evaluate stringOf(x) before emitting any quote so unsupported BlobType fails cleanly without
+            // leaving an unmatched opening quote, while subclasses overriding stringOf(Blob) emit their text.
+            final String str = stringOf(x);
+
+            if (str == null) {
+                writer.write(NULL_CHAR_ARRAY);
+            } else {
+                final char ch = config == null ? 0 : config.getStringQuotation();
+
+                if (ch == 0) {
+                    Utils.writeStringContent(writer, str, ch);
+                } else {
+                    writer.write(ch);
+                    Utils.writeStringContent(writer, str, ch);
+                    writer.write(ch);
+                }
+            }
+        }
     }
 }

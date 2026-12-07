@@ -733,4 +733,21 @@ public class ImmutableMapTest extends TestBase {
         Assertions.assertThrows(UnsupportedOperationException.class, () -> one.values().clear());
         Assertions.assertThrows(UnsupportedOperationException.class, () -> one.entrySet().clear());
     }
+
+    @Test
+    public void testCopyOfSmallAndNullEntriesPreserveOrder() {
+        final Map<String, Integer> source = new LinkedHashMap<>();
+        source.put("z", 26);
+        source.put(null, null);
+        source.put("a", 1);
+
+        final ImmutableMap<String, Integer> copy = ImmutableMap.copyOf(source);
+        source.put("m", 13);
+
+        Assertions.assertEquals(3, copy.size());
+        Assertions.assertTrue(copy.containsKey(null));
+        Assertions.assertNull(copy.get(null));
+        Assertions.assertEquals(java.util.Arrays.asList("z", null, "a"), new java.util.ArrayList<>(copy.keySet()));
+        Assertions.assertSame(copy, ImmutableMap.copyOf(copy));
+    }
 }

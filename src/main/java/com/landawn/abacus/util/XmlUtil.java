@@ -582,14 +582,16 @@ public final class XmlUtil {
         } catch (final JAXBException e) {
             throw ExceptionUtil.toRuntimeException(e, true);
         } finally {
-            try {
-                xmlStreamReader.close();
-            } catch (final XMLStreamException | RuntimeException e) {
-                // The public entry point uses an in-memory StringReader and unmarshalling is already complete.
-                // Do not replace a successful result (or the primary JAXB failure) with a
-                // provider-specific cleanup failure.
-                if (logger.isDebugEnabled()) {
-                    logger.debug(e, "Failed to close XMLStreamReader after JAXB unmarshalling");
+            if (xmlStreamReader != null) {
+                try {
+                    xmlStreamReader.close();
+                } catch (final XMLStreamException | RuntimeException e) {
+                    // The public entry point uses an in-memory StringReader and unmarshalling is already complete.
+                    // Do not replace a successful result (or the primary JAXB failure) with a
+                    // provider-specific cleanup failure.
+                    if (logger.isDebugEnabled()) {
+                        logger.debug(e, "Failed to close XMLStreamReader after JAXB unmarshalling");
+                    }
                 }
             }
         }
@@ -921,7 +923,7 @@ public final class XmlUtil {
 
             // Check identity before reset so duplicate returns cannot publish the same builder twice.
             for (final WeakReference<DocumentBuilder> documentBuilderRef : contentDocBuilderPool) {
-                if (documentBuilderRef.get() == docBuilder) {
+                if (documentBuilderRef.refersTo(docBuilder)) {
                     return;
                 }
             }
@@ -1013,8 +1015,9 @@ public final class XmlUtil {
      * instances are ignored so they cannot weaken or corrupt the security-hardened shared pool.
      * Idle parsers are held weakly. Cleared references are discarded during checkout and when needed
      * to make space. A parser is discarded when the live pool is at capacity, or when the
-     * provider's {@code reset()} throws, or a parse failed through the parser, its {@link SAXParser#getXMLReader() XMLReader}
-     * or its SAX1 {@link SAXParser#getParser() Parser} (see {@link #createSAXParser()}); this method still
+     * provider's {@code reset()} throws, a parse failed through the parser, its {@link SAXParser#getXMLReader() XMLReader}
+     * or its SAX1 {@link SAXParser#getParser() Parser} (see {@link #createSAXParser()}), or its features, properties,
+     * or locale were modified; this method still
      * returns normally in those cases. A reset or subsequent successful parse does not erase a recorded failure. A caller
      * cannot tell whether the instance was pooled, so it must not use the parser again after calling
      * this method.
@@ -1040,7 +1043,7 @@ public final class XmlUtil {
      * @param saxParser The SAXParser instance to be recycled (can be null)
      */
     public static void recycleSAXParser(final SAXParser saxParser) {
-        if (!(saxParser instanceof CachedSAXParser cached) || cached.parseFailed) {
+        if (!(saxParser instanceof CachedSAXParser cached) || cached.parseFailed || cached.configurationModified) {
             return;
         }
 
@@ -1055,7 +1058,7 @@ public final class XmlUtil {
 
             // As with DOM builders, a duplicate return must not reset or enqueue the parser again.
             for (final WeakReference<SAXParser> saxParserRef : saxParserPool) {
-                if (saxParserRef.get() == saxParser) {
+                if (saxParserRef.refersTo(saxParser)) {
                     return;
                 }
             }
@@ -1092,6 +1095,7 @@ public final class XmlUtil {
      * @param source The Reader source from which to create the XMLStreamReader
      * @return The created XMLStreamReader
      * @throws IllegalArgumentException if {@code source} is {@code null}
+     * @throws UncheckedIOException if an I/O error occurs while initializing the XML reader
      * @throws RuntimeException if the StAX provider cannot initialize an XML reader over {@code source}
      * @see XMLInputFactory#createXMLStreamReader(Reader)
      */
@@ -1128,6 +1132,7 @@ public final class XmlUtil {
      * @param source The InputStream source from which to create the XMLStreamReader
      * @return The created XMLStreamReader
      * @throws IllegalArgumentException if {@code source} is {@code null}
+     * @throws UncheckedIOException if an I/O error occurs while initializing the XML reader
      * @throws RuntimeException if the StAX provider cannot initialize an XML reader over {@code source}
      * @see XMLInputFactory#createXMLStreamReader(InputStream)
      */
@@ -1165,6 +1170,7 @@ public final class XmlUtil {
      * @param encoding The character encoding to be used (e.g., "UTF-8", "ISO-8859-1")
      * @return The created XMLStreamReader
      * @throws IllegalArgumentException if {@code source} is {@code null}
+     * @throws UncheckedIOException if an I/O error occurs while initializing the XML reader
      * @throws RuntimeException if the StAX provider cannot initialize an XML reader over {@code source}
      * @see XMLInputFactory#createXMLStreamReader(InputStream, String)
      */
@@ -1229,6 +1235,7 @@ public final class XmlUtil {
      * @param filter The StreamFilter to apply to the source. Must not be {@code null}.
      * @return The filtered XMLStreamReader
      * @throws IllegalArgumentException if {@code source} or {@code filter} is {@code null}
+     * @throws UncheckedIOException if an I/O error occurs while creating the filtered XML reader
      * @throws RuntimeException if the StAX provider cannot create a filtered reader over {@code source} using {@code filter}
      * @see XMLInputFactory#createFilteredReader(XMLStreamReader, StreamFilter)
      */
@@ -1269,6 +1276,7 @@ public final class XmlUtil {
      * @param output The Writer output to which the XMLStreamWriter will write
      * @return The created XMLStreamWriter
      * @throws IllegalArgumentException if {@code output} is {@code null}
+     * @throws UncheckedIOException if an I/O error occurs while initializing the XML writer
      * @throws RuntimeException if the StAX provider cannot initialize an XML writer for {@code output}
      * @see XMLOutputFactory#createXMLStreamWriter(Writer)
      */
@@ -1305,6 +1313,7 @@ public final class XmlUtil {
      * @param output The OutputStream to which the XMLStreamWriter will write
      * @return The created XMLStreamWriter
      * @throws IllegalArgumentException if {@code output} is {@code null}
+     * @throws UncheckedIOException if an I/O error occurs while initializing the XML writer
      * @throws RuntimeException if the StAX provider cannot initialize an XML writer for {@code output}
      * @see XMLOutputFactory#createXMLStreamWriter(OutputStream)
      */
@@ -1345,6 +1354,7 @@ public final class XmlUtil {
      * @param encoding The character encoding to be used (e.g., "UTF-8", "ISO-8859-1")
      * @return The created XMLStreamWriter
      * @throws IllegalArgumentException if {@code output} is {@code null}
+     * @throws UncheckedIOException if an I/O error occurs while initializing the XML writer
      * @throws RuntimeException if the StAX provider cannot initialize an XML writer for {@code output}
      * @see XMLOutputFactory#createXMLStreamWriter(OutputStream, String)
      */
@@ -1427,20 +1437,16 @@ public final class XmlUtil {
         // (UTF-8 by default, matching the encoding="UTF-8" it writes in the XML declaration).
         // A platform-default-charset FileWriter would produce bytes that contradict the
         // declaration for non-ASCII content on non-UTF-8 JVMs.
-        OutputStream os = null;
-
         try {
             IOUtil.createNewFileIfNotExists(output);
 
-            os = IOUtil.newFileOutputStream(output);
+            try (OutputStream os = IOUtil.newFileOutputStream(output)) {
+                transform(source, os);
 
-            transform(source, os);
-
-            os.flush();
+                os.flush();
+            }
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
-        } finally {
-            IOUtil.close(os);
         }
     }
 
@@ -1679,10 +1685,10 @@ public final class XmlUtil {
      * <p>The search includes {@code node} itself: if its node name equals {@code nodeName} it is
      * included in the result.</p>
      *
-     * <p>Traversal uses an explicit work stack and does not impose a recursive call-depth limit.</p>
+     * <p>Traversal uses at most one pending sibling per ancestor, regardless of the number of children.</p>
      *
      * @param node The parent node to search within
-     * @param nodeName The name of the nodes to find
+     * @param nodeName The name of the nodes to find, or {@code null} for an empty result
      * @return A list of all nodes with the specified name; an empty list if there is no match
      *         (never {@code null})
      * @throws IllegalArgumentException if {@code node} is {@code null}
@@ -1694,25 +1700,35 @@ public final class XmlUtil {
 
         final List<Node> nodes = new ArrayList<>();
 
-        getNodesByName(node, nodeName, nodes);
+        if (nodeName == null) {
+            return nodes;
+        }
 
-        return nodes;
-    }
+        if (nodeName.equals(node.getNodeName())) {
+            nodes.add(node);
+        }
 
-    private static void getNodesByName(final Node node, final String nodeName, final List<Node> output) {
         final var pending = new java.util.ArrayDeque<Node>();
-        pending.push(node);
-        // Reverse push order preserves the original preorder without using one call frame per DOM level.
-        while (!pending.isEmpty()) {
-            final Node current = pending.pop();
-            if (current.getNodeName().equals(nodeName)) {
-                output.add(current);
+        Node current = node.getFirstChild();
+        while (current != null) {
+            if (nodeName.equals(current.getNodeName())) {
+                nodes.add(current);
             }
-            // Sibling links, not NodeList.item(i), for the JDK DOM cache-pool reason given in getElementsByTagName.
-            for (Node child = current.getLastChild(); child != null; child = child.getPreviousSibling()) {
-                pending.push(child);
+            final Node child = current.getFirstChild();
+            final Node sibling = current.getNextSibling();
+            if (child != null) {
+                // Resume at the next sibling after visiting this subtree. Stacking all children eagerly
+                // requires an auxiliary reference for every child of a wide element.
+                if (sibling != null) {
+                    pending.push(sibling);
+                }
+                current = child;
+            } else {
+                current = sibling == null ? pending.poll() : sibling;
             }
         }
+
+        return nodes;
     }
 
     /**
@@ -1740,24 +1756,38 @@ public final class XmlUtil {
     public static Node getNextNodeByName(final Node node, final String nodeName) throws IllegalArgumentException {
         N.checkArgNotNull(node, cs.node);
 
+        if (nodeName == null) {
+            return null;
+        }
+
+        if (nodeName.equals(node.getNodeName())) {
+            return node;
+        }
+
+        if (node.getFirstChild() == null) {
+            return null;
+        }
+
         final var pending = new java.util.ArrayDeque<Node>();
         pending.push(node);
+
         while (!pending.isEmpty()) {
             final Node current = pending.pop();
-            if (current.getNodeName().equals(nodeName)) {
-                return current;
-            }
+
             // Retain this method's special order: direct children precede descendants of any child.
             // Sibling links, not NodeList.item(i): a forward then a backward item(i) pass over the same JDK DOM child
             // list releases its NodeList cache twice, leaving the caller's document with a cyclic cache pool on which
             // every later interleaved child-list traversal is quadratic (see getElementsByTagName and readElement).
             for (Node child = current.getFirstChild(); child != null; child = child.getNextSibling()) {
-                if (child.getNodeName().equals(nodeName)) {
+                if (nodeName.equals(child.getNodeName())) {
                     return child;
                 }
             }
+
             for (Node child = current.getLastChild(); child != null; child = child.getPreviousSibling()) {
-                pending.push(child);
+                if (child.getFirstChild() != null) {
+                    pending.push(child);
+                }
             }
         }
 
@@ -1815,27 +1845,18 @@ public final class XmlUtil {
     public static Map<String, String> readAttributes(final Node node) throws IllegalArgumentException {
         N.checkArgNotNull(node, cs.node);
 
-        return readAttributes(Strings.EMPTY, node, new LinkedHashMap<>());
-    }
-
-    private static Map<String, String> readAttributes(final String parentNodeName, final Node node, final Map<String, String> output) {
         final NamedNodeMap attrNodes = node.getAttributes();
+        final int attrCount = attrNodes == null ? 0 : attrNodes.getLength();
 
-        if (attrNodes == null || attrNodes.getLength() == 0) {
-            return output;
+        if (attrCount == 0) {
+            return new LinkedHashMap<>();
         }
 
-        final boolean isEmptyParentNodeName = Strings.isEmpty(parentNodeName);
+        final Map<String, String> output = N.newLinkedHashMap(attrCount);
 
-        for (int i = 0; i < attrNodes.getLength(); i++) {
-            final String attrName = attrNodes.item(i).getNodeName();
-            final String attrValue = attrNodes.item(i).getNodeValue();
-
-            if (isEmptyParentNodeName) {
-                output.put(attrName, attrValue);
-            } else {
-                output.put(parentNodeName + "." + attrName, attrValue);
-            }
+        for (int i = 0; i < attrCount; i++) {
+            final Node attrNode = attrNodes.item(i);
+            output.put(attrNode.getNodeName(), attrNode.getNodeValue());
         }
 
         return output;
@@ -1888,11 +1909,24 @@ public final class XmlUtil {
 
             // Materialize paths only for emitted keys, preserving unqualified root attributes.
             readElementAttributes(path, root, current, output);
-            if (isTextElement(current)) {
-                output.put(path.toString(), Strings.strip(getTextContent(current)));
+
+            // Scan children once to avoid allocating an ElementPathFrame for leaf elements.
+            Element firstChildElement = null;
+            for (Node child = current.getFirstChild(); child != null; child = child.getNextSibling()) {
+                if (child instanceof Element childElement) {
+                    firstChildElement = childElement;
+                    break;
+                }
             }
-            pending.push(new ElementPathFrame(current.getFirstChild(), restoreLength));
-            current = null;
+
+            if (firstChildElement == null) {
+                output.put(path.toString(), Strings.strip(getTextContent(current)));
+                path.setLength(restoreLength);
+                current = null;
+            } else {
+                pending.push(new ElementPathFrame(firstChildElement.getNextSibling(), restoreLength));
+                current = firstChildElement;
+            }
 
             // Resume the parent's next sibling after restoring its path. Preorder keeps repeated
             // paths' last-value-wins behavior and LinkedHashMap insertion order unchanged.
@@ -1925,9 +1959,10 @@ public final class XmlUtil {
             return;
         }
         final int elementLength = path.length();
-        for (int i = 0; i < attributes.getLength(); i++) {
-            final String name = attributes.item(i).getNodeName();
-            final String value = attributes.item(i).getNodeValue();
+        for (int i = 0, len = attributes.getLength(); i < len; i++) {
+            final Node attrNode = attributes.item(i);
+            final String name = attrNode.getNodeName();
+            final String value = attrNode.getNodeValue();
             if (root) {
                 output.put(name, value);
             } else {
@@ -2115,6 +2150,9 @@ public final class XmlUtil {
     /**
      * Writes XML-escaped characters from the specified character array to the given StringBuilder.
      * Special XML characters (&lt;, &gt;, &amp;, ', ") are escaped to their XML entity representations.
+     * Control characters U+0000 through U+001F and U+007F are written as numeric character
+     * references such as <code>&amp;#x1f;</code>. References do not make characters prohibited by
+     * the selected XML version legal; callers must provide text valid for that version.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2128,16 +2166,17 @@ public final class XmlUtil {
      * @param output The StringBuilder to which the escaped characters will be written
      * @throws NullPointerException if {@code cbuf} is {@code null}
      * @throws IllegalArgumentException if {@code output} is {@code null}
-     * @throws UncheckedIOException if writing the escaped characters fails
      */
-    public static void writeCharacters(final char[] cbuf, final StringBuilder output)
-            throws NullPointerException, IllegalArgumentException, UncheckedIOException {
+    public static void writeCharacters(final char[] cbuf, final StringBuilder output) throws NullPointerException, IllegalArgumentException {
         writeCharacters(cbuf, 0, cbuf.length, output);
     }
 
     /**
      * Writes XML-escaped characters from a portion of a character array to the given StringBuilder.
      * Special XML characters (&lt;, &gt;, &amp;, ', ") are escaped to their XML entity representations.
+     * Control characters U+0000 through U+001F and U+007F are written as numeric character
+     * references such as <code>&amp;#x1f;</code>. References do not make characters prohibited by
+     * the selected XML version legal; callers must provide text valid for that version.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2154,24 +2193,45 @@ public final class XmlUtil {
      * @throws NullPointerException if {@code cbuf} is {@code null}
      * @throws IndexOutOfBoundsException if {@code off} or {@code length} is negative, or the requested range exceeds {@code cbuf.length}
      * @throws IllegalArgumentException if {@code output} is {@code null}
-     * @throws UncheckedIOException if writing the escaped characters fails
      */
     public static void writeCharacters(final char[] cbuf, final int off, final int length, final StringBuilder output)
-            throws NullPointerException, IndexOutOfBoundsException, IllegalArgumentException, UncheckedIOException {
+            throws NullPointerException, IndexOutOfBoundsException, IllegalArgumentException {
         Objects.checkFromIndexSize(off, length, cbuf.length);
         N.checkArgNotNull(output, cs.output);
 
-        // A StringBuilder-backed writer cannot fail; the checked exception is unreachable here.
-        try {
-            writeCharacters(cbuf, off, length, IOUtil.newStringWriter(output));
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e); //NOSONAR
+        if (length == 0) {
+            return;
+        }
+
+        final char[][] replacements = BufferedXmlWriter.REPLACEMENT_CHARS;
+        final int maxReplacementChar = replacements.length - 1;
+        final int end = off + length;
+        int from = off;
+
+        for (int i = off; i < end; i++) {
+            final char ch = cbuf[i];
+
+            if (ch <= maxReplacementChar && replacements[ch] != null) {
+                if (i > from) {
+                    output.append(cbuf, from, i - from);
+                }
+
+                output.append(replacements[ch]);
+                from = i + 1;
+            }
+        }
+
+        if (end > from) {
+            output.append(cbuf, from, end - from);
         }
     }
 
     /**
      * Writes XML-escaped characters from the specified string to the given StringBuilder.
      * Special XML characters (&lt;, &gt;, &amp;, ', ") are escaped to their XML entity representations.
+     * Control characters U+0000 through U+001F and U+007F are written as numeric character
+     * references such as <code>&amp;#x1f;</code>. References do not make characters prohibited by
+     * the selected XML version legal; callers must provide text valid for that version.
      * If the string is {@code null}, the text "null" is written.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2184,9 +2244,8 @@ public final class XmlUtil {
      * @param str The string containing the characters to be written
      * @param output The StringBuilder to which the escaped characters will be written
      * @throws IllegalArgumentException if {@code output} is {@code null}
-     * @throws UncheckedIOException if writing the escaped characters fails
      */
-    public static void writeCharacters(String str, final StringBuilder output) throws IllegalArgumentException, UncheckedIOException {
+    public static void writeCharacters(String str, final StringBuilder output) throws IllegalArgumentException {
         str = (str == null) ? Strings.NULL : str;
         writeCharacters(str, 0, str.length(), output);
     }
@@ -2195,6 +2254,9 @@ public final class XmlUtil {
      * Writes XML-escaped characters from a portion of a string to the given StringBuilder.
      * If the string is {@code null}, the offset and length select a slice of the literal {@code "null"}.
      * Special XML characters (&lt;, &gt;, &amp;, ', ") are escaped to their XML entity representations.
+     * Control characters U+0000 through U+001F and U+007F are written as numeric character
+     * references such as <code>&amp;#x1f;</code>. References do not make characters prohibited by
+     * the selected XML version legal; callers must provide text valid for that version.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2211,24 +2273,50 @@ public final class XmlUtil {
      * @throws IndexOutOfBoundsException if {@code off} or {@code length} is negative, or the requested range exceeds the length of
      *         {@code str} (or the literal {@code "null"} when {@code str} is {@code null})
      * @throws IllegalArgumentException if {@code output} is {@code null}
-     * @throws UncheckedIOException if writing the escaped characters fails
      */
     public static void writeCharacters(final String str, final int off, final int length, final StringBuilder output)
-            throws IndexOutOfBoundsException, IllegalArgumentException, UncheckedIOException {
+            throws IndexOutOfBoundsException, IllegalArgumentException {
         Objects.checkFromIndexSize(off, length, str == null ? Strings.NULL.length() : str.length());
         N.checkArgNotNull(output, cs.output);
 
-        // A StringBuilder-backed writer cannot fail; the checked exception is unreachable here.
-        try {
-            writeCharacters(str, off, length, IOUtil.newStringWriter(output));
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e); //NOSONAR
+        if (length == 0) {
+            return;
+        }
+
+        if (str == null) {
+            output.append(Strings.NULL_CHAR_ARRAY, off, length);
+            return;
+        }
+
+        final char[][] replacements = BufferedXmlWriter.REPLACEMENT_CHARS;
+        final int maxReplacementChar = replacements.length - 1;
+        final int end = off + length;
+        int from = off;
+
+        for (int i = off; i < end; i++) {
+            final char ch = str.charAt(i);
+
+            if (ch <= maxReplacementChar && replacements[ch] != null) {
+                if (i > from) {
+                    output.append(str, from, i);
+                }
+
+                output.append(replacements[ch]);
+                from = i + 1;
+            }
+        }
+
+        if (end > from) {
+            output.append(str, from, end);
         }
     }
 
     /**
      * Writes XML-escaped characters from the specified character array to the given OutputStream.
      * Special XML characters (&lt;, &gt;, &amp;, ', ") are escaped to their XML entity representations.
+     * Control characters U+0000 through U+001F and U+007F are written as numeric character
+     * references such as <code>&amp;#x1f;</code>. References do not make characters prohibited by
+     * the selected XML version legal; callers must provide text valid for that version.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2280,17 +2368,29 @@ public final class XmlUtil {
         N.checkArgNotNull(output, cs.output);
 
         final BufferedXmlWriter bufWriter = Objectory.createBufferedXmlWriter(output); //NOSONAR
+        boolean completed = false;
 
-        bufWriter.writeCharacter(cbuf, off, length);
-        bufWriter.flush();
-        // Recycling flushes pending output. After a failure, discard this wrapper instead of
-        // retrying a possibly partial write and replacing the original exception.
-        Objectory.recycle(bufWriter);
+        try {
+            bufWriter.writeCharacter(cbuf, off, length);
+            bufWriter.flush();
+            completed = true;
+        } finally {
+            if (!completed) {
+                bufWriter._reset();
+            }
+
+            // Keep Objectory.recycle(bufWriter) in finally: moving it out of finally leaks the pooled writer/buffers
+            // on failure without preventing partial output (large payloads already flush once the buffer fills).
+            Objectory.recycle(bufWriter);
+        }
     }
 
     /**
      * Writes XML-escaped characters from the specified string to the given OutputStream.
      * Special XML characters (&lt;, &gt;, &amp;, ', ") are escaped to their XML entity representations.
+     * Control characters U+0000 through U+001F and U+007F are written as numeric character
+     * references such as <code>&amp;#x1f;</code>. References do not make characters prohibited by
+     * the selected XML version legal; callers must provide text valid for that version.
      * If the string is {@code null}, the text "null" is written.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2345,16 +2445,29 @@ public final class XmlUtil {
         N.checkArgNotNull(output, cs.output);
 
         final BufferedXmlWriter bufWriter = Objectory.createBufferedXmlWriter(output); //NOSONAR
+        boolean completed = false;
 
-        bufWriter.writeCharacter(str, off, length);
-        bufWriter.flush();
-        // Recycling can flush again, so only return a wrapper whose write and flush succeeded.
-        Objectory.recycle(bufWriter);
+        try {
+            bufWriter.writeCharacter(str, off, length);
+            bufWriter.flush();
+            completed = true;
+        } finally {
+            if (!completed) {
+                bufWriter._reset();
+            }
+
+            // Keep Objectory.recycle(bufWriter) in finally: moving it out of finally leaks the pooled writer/buffers
+            // on failure without preventing partial output (large payloads already flush once the buffer fills).
+            Objectory.recycle(bufWriter);
+        }
     }
 
     /**
      * Writes XML-escaped characters from the specified character array to the given Writer.
      * Special XML characters (&lt;, &gt;, &amp;, ', ") are escaped to their XML entity representations.
+     * Control characters U+0000 through U+001F and U+007F are written as numeric character
+     * references such as <code>&amp;#x1f;</code>. References do not make characters prohibited by
+     * the selected XML version legal; callers must provide text valid for that version.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2415,18 +2528,31 @@ public final class XmlUtil {
 
         final boolean isBufferedWriter = output instanceof BufferedXmlWriter;
         final BufferedXmlWriter bw = isBufferedWriter ? (BufferedXmlWriter) output : Objectory.createBufferedXmlWriter(output); //NOSONAR
+        boolean completed = false;
 
-        bw.writeCharacter(cbuf, off, length);
-        bw.flush();
-        // Do not retry failed output through the recycling flush, or recycle a caller-owned writer.
-        if (!isBufferedWriter) {
-            Objectory.recycle(bw);
+        try {
+            bw.writeCharacter(cbuf, off, length);
+            bw.flush();
+            completed = true;
+        } finally {
+            if (!isBufferedWriter) {
+                if (!completed) {
+                    bw._reset();
+                }
+
+                // Keep Objectory.recycle(bw) in finally: moving it out of finally leaks the pooled writer/buffers
+                // on failure without preventing partial output (large payloads already flush once the buffer fills).
+                Objectory.recycle(bw);
+            }
         }
     }
 
     /**
      * Writes XML-escaped characters from the specified string to the given Writer.
      * Special XML characters (&lt;, &gt;, &amp;, ', ") are escaped to their XML entity representations.
+     * Control characters U+0000 through U+001F and U+007F are written as numeric character
+     * references such as <code>&amp;#x1f;</code>. References do not make characters prohibited by
+     * the selected XML version legal; callers must provide text valid for that version.
      * If the string is {@code null}, the text "null" is written.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2488,12 +2614,22 @@ public final class XmlUtil {
 
         final boolean isBufferedWriter = output instanceof BufferedXmlWriter;
         final BufferedXmlWriter bw = isBufferedWriter ? (BufferedXmlWriter) output : Objectory.createBufferedXmlWriter(output); //NOSONAR
+        boolean completed = false;
 
-        bw.writeCharacter(str, off, length);
-        bw.flush();
-        // Do not retry failed output through the recycling flush, or recycle a caller-owned writer.
-        if (!isBufferedWriter) {
-            Objectory.recycle(bw);
+        try {
+            bw.writeCharacter(str, off, length);
+            bw.flush();
+            completed = true;
+        } finally {
+            if (!isBufferedWriter) {
+                if (!completed) {
+                    bw._reset();
+                }
+
+                // Keep Objectory.recycle(bw) in finally: moving it out of finally leaks the pooled writer/buffers
+                // on failure without preventing partial output (large payloads already flush once the buffer fills).
+                Objectory.recycle(bw);
+            }
         }
     }
 
@@ -2559,41 +2695,108 @@ public final class XmlUtil {
 
         // Normalise exactly as getAttributeType does before deciding: untrimmed whitespace otherwise defeats
         // isSafeXmlTypeAttributeName's "[]" suffix stripping, so the two sides answer differently.
-        final String normalized = typeName.trim();
+        final String normalized = typeName.strip();
 
-        return !normalized.isEmpty() && (Boolean.getBoolean(XML_TYPE_CLASS_FOR_NAME_PROPERTY) || isSafeXmlTypeAttributeName(normalized));
+        return !normalized.isEmpty() && (Boolean.getBoolean(XML_TYPE_CLASS_FOR_NAME_PROPERTY)
+                || normalizeAndValidateSafeXmlTypeAttribute(normalized, new int[1], MAX_XML_TYPE_ARRAY_DIMENSIONS) != null);
     }
+
+    private static final int MAX_XML_TYPE_ARRAY_DIMENSIONS = 8;
+    private static final int MAX_XML_TYPE_AST_NODES = 32;
+
+    static final Map<String, String> XML_SHORT_TYPE_NAMES = Map.ofEntries(Map.entry("MonthDay", "java.time.MonthDay"), Map.entry("Period", "java.time.Period"),
+            Map.entry("ZoneId", "java.time.ZoneId"), Map.entry("ZoneOffset", "java.time.ZoneOffset"), Map.entry("Locale", "java.util.Locale"),
+            Map.entry("AtomicReference", "java.util.concurrent.atomic.AtomicReference"),
+            Map.entry("CopyOnWriteArrayList", "java.util.concurrent.CopyOnWriteArrayList"),
+            Map.entry("CopyOnWriteArraySet", "java.util.concurrent.CopyOnWriteArraySet"),
+            Map.entry("PriorityBlockingQueue", "java.util.concurrent.PriorityBlockingQueue"),
+            Map.entry("ConcurrentSkipListSet", "java.util.concurrent.ConcurrentSkipListSet"), Map.entry("Hashtable", "java.util.Hashtable"),
+            Map.entry("WeakHashMap", "java.util.WeakHashMap"), Map.entry("Properties", "java.util.Properties"),
+            Map.entry("ConcurrentNavigableMap", "java.util.concurrent.ConcurrentNavigableMap"),
+            Map.entry("ConcurrentSkipListMap", "java.util.concurrent.ConcurrentSkipListMap"));
 
     /**
      * Returns whether the scalar/container name and every nested generic component, after removing
-     * array suffixes, are safe to pass to the type registry without the legacy opt-in.
+     * array suffixes, are safe to pass to the type registry without the legacy opt-in (without imposing
+     * an array-dimension cap).
      */
-    private static boolean isSafeXmlTypeAttributeName(String typeName) {
-        int end = typeName.length();
-        while (end >= 2 && typeName.charAt(end - 2) == '[' && typeName.charAt(end - 1) == ']') {
+    @SuppressWarnings("unused")
+    private static boolean isSafeXmlTypeAttributeName(final String typeName) {
+        return normalizeAndValidateSafeXmlTypeAttribute(typeName, new int[1], Integer.MAX_VALUE) != null;
+    }
+
+    private static String normalizeAndValidateSafeXmlTypeAttribute(final String rawTypeName, final int[] nodeCount, final int maxArrayDimensions) {
+        if (++nodeCount[0] > MAX_XML_TYPE_AST_NODES || rawTypeName == null) {
+            return null;
+        }
+
+        final String trimmed = rawTypeName.strip();
+        if (trimmed.isEmpty() || trimmed.indexOf('(') >= 0 || trimmed.indexOf(')') >= 0) {
+            return null;
+        }
+
+        int end = trimmed.length();
+        int dims = 0;
+        while (end >= 2 && trimmed.charAt(end - 2) == '[' && trimmed.charAt(end - 1) == ']') {
+            if (++dims > maxArrayDimensions) {
+                return null;
+            }
             end -= 2;
         }
-        if (end != typeName.length()) {
-            typeName = typeName.substring(0, end);
+
+        final String baseName;
+        if (dims > 0) {
+            if (end == 0 || Character.isWhitespace(trimmed.charAt(end - 1))) {
+                return null;
+            }
+            baseName = trimmed.substring(0, end);
+        } else {
+            baseName = trimmed;
         }
 
         try {
-            final TypeAttrParser typeAttr = TypeAttrParser.parse(typeName);
+            final TypeAttrParser typeAttr = TypeAttrParser.parse(baseName);
+            if (typeAttr.getParameters().length > 0) {
+                return null;
+            }
             final String className = typeAttr.getClassName();
 
+            final int firstLt = baseName.indexOf('<');
+            if (firstLt >= 0 ? !baseName.substring(0, firstLt).strip().equals(className) : !baseName.equals(className)) {
+                return null;
+            }
+
             if (!SAFE_XML_TYPE_ATTRIBUTE_NAMES.contains(className)) {
-                return false;
+                return null;
             }
 
-            for (final String typeParameter : typeAttr.getTypeParameters()) {
-                if (!isSafeXmlTypeAttributeName(typeParameter)) {
-                    return false;
+            final String[] typeParams = typeAttr.getTypeParameters();
+            final String resolvedClassName = XML_SHORT_TYPE_NAMES.getOrDefault(className, className);
+            final StringBuilder canonical = new StringBuilder(trimmed.length() + 16);
+            canonical.append(resolvedClassName);
+
+            if (typeParams.length > 0) {
+                canonical.append('<');
+                for (int i = 0; i < typeParams.length; i++) {
+                    if (i > 0) {
+                        canonical.append(", ");
+                    }
+                    final String normalizedParam = normalizeAndValidateSafeXmlTypeAttribute(typeParams[i], nodeCount, maxArrayDimensions);
+                    if (normalizedParam == null) {
+                        return null;
+                    }
+                    canonical.append(normalizedParam);
                 }
+                canonical.append('>');
             }
 
-            return true;
+            for (int d = 0; d < dims; d++) {
+                canonical.append("[]");
+            }
+
+            return canonical.toString();
         } catch (final IllegalArgumentException e) {
-            return false;
+            return null;
         }
     }
 
@@ -2628,9 +2831,17 @@ public final class XmlUtil {
             return null;
         }
 
-        final String typeName = typeAttr.trim();
+        final String typeName = typeAttr.strip();
+        if (typeName.isEmpty()) {
+            return null;
+        }
 
-        if (typeName.isEmpty() || (!Boolean.getBoolean(XML_TYPE_CLASS_FOR_NAME_PROPERTY) && !isSafeXmlTypeAttributeName(typeName))) {
+        final String canonicalSafe = normalizeAndValidateSafeXmlTypeAttribute(typeName, new int[1], MAX_XML_TYPE_ARRAY_DIMENSIONS);
+        if (canonicalSafe != null) {
+            return Type.of(canonicalSafe);
+        }
+
+        if (!Boolean.getBoolean(XML_TYPE_CLASS_FOR_NAME_PROPERTY)) {
             if (logger.isDebugEnabled()) {
                 logger.debug("Refusing to resolve XML type attribute '{}'. Set -D{}=true only for trusted legacy XML.", typeName,
                         XML_TYPE_CLASS_FOR_NAME_PROPERTY);
@@ -2751,39 +2962,142 @@ public final class XmlUtil {
     }
 
     /** Context values must also be weak: a context can retain its binding and provider loaders. */
-    private static final class LoaderJaxbCache<K> {
+    static final class LoaderJaxbCache<K> {
         private final ReferenceQueue<ClassLoader> staleLoaders = new ReferenceQueue<>();
-        private final Map<IdentityWeakReference<ClassLoader>, Map<K, JaxbContextSlot>> byLoader = new HashMap<>();
+        private final ReferenceQueue<JAXBContext> staleContexts = new ReferenceQueue<>();
+        private final Map<IdentityWeakReference<ClassLoader>, LoaderBucket<K>> byLoader = new HashMap<>();
 
         JAXBContext get(final ClassLoader loader, final K key, final Throwables.Supplier<JAXBContext, JAXBException> factory) throws JAXBException {
-            final JaxbContextSlot slot;
+            final SlotHandle<K> handle;
             synchronized (this) {
-                java.lang.ref.Reference<? extends ClassLoader> stale;
-                while ((stale = staleLoaders.poll()) != null) {
-                    byLoader.remove(stale);
+                handle = slotHandle(loader, key);
+                final JAXBContext cached = handle.slot.cached.get();
+                if (cached != null) {
+                    return cached;
                 }
-                // Null represents the actual null TCCL; ordinary loader keys compare by identity.
-                final IdentityWeakReference<ClassLoader> lookup = loader == null ? null : new IdentityWeakReference<>(loader);
-                Map<K, JaxbContextSlot> contexts = byLoader.get(lookup);
-                if (contexts == null) {
-                    contexts = new HashMap<>();
-                    byLoader.put(loader == null ? null : new IdentityWeakReference<>(loader, staleLoaders), contexts);
-                }
-                slot = contexts.computeIfAbsent(key, ignored -> new JaxbContextSlot());
+                // Pin the slot before releasing the cache monitor, including while waiting for another
+                // caller's factory. Cleanup must never wait for provider code while holding this monitor.
+                handle.slot.pendingLoads++;
             }
-            // Expensive creation is serialized per key, without blocking unrelated context misses.
-            return slot.get(factory);
+
+            try {
+                return handle.slot.get(factory, staleContexts, handle.bucket, key);
+            } finally {
+                synchronized (this) {
+                    if (--handle.slot.pendingLoads == 0 && handle.slot.cached.refersTo(null) && handle.slot.bindingIndex == 0) {
+                        removeSlot(handle.bucket, key, handle.slot);
+                    }
+                }
+            }
+        }
+
+        synchronized JaxbContextSlot slot(final ClassLoader loader, final K key) {
+            return slotHandle(loader, key).slot;
+        }
+
+        private SlotHandle<K> slotHandle(final ClassLoader loader, final K key) {
+            expungeStaleEntries();
+            // Null represents the actual null TCCL; ordinary loader keys compare by identity.
+            final IdentityWeakReference<ClassLoader> lookup = loader == null ? null : new IdentityWeakReference<>(loader);
+            LoaderBucket<K> bucket = byLoader.get(lookup);
+            if (bucket == null) {
+                final IdentityWeakReference<ClassLoader> loaderKey = loader == null ? null : new IdentityWeakReference<>(loader, staleLoaders);
+                bucket = new LoaderBucket<>(loaderKey);
+                byLoader.put(loaderKey, bucket);
+            }
+            final JaxbContextSlot slot = bucket.contexts.computeIfAbsent(key, ignored -> new JaxbContextSlot());
+            return new SlotHandle<>(bucket, slot);
+        }
+
+        private void expungeStaleEntries() {
+            java.lang.ref.Reference<? extends ClassLoader> staleLoader;
+            while ((staleLoader = staleLoaders.poll()) != null) {
+                byLoader.remove(staleLoader);
+            }
+
+            java.lang.ref.Reference<? extends JAXBContext> staleContext;
+            while ((staleContext = staleContexts.poll()) != null) {
+                if (staleContext instanceof TrackedContextReference<?> ref) {
+                    @SuppressWarnings("unchecked")
+                    final TrackedContextReference<K> tracked = (TrackedContextReference<K>) ref;
+                    final LoaderBucket<K> bucket = tracked.bucket;
+                    if (tracked.slot.pendingLoads == 0 && tracked.slot.cached == tracked && tracked.slot.bindingIndex == 0) {
+                        removeSlot(bucket, tracked.key, tracked.slot);
+                    }
+                }
+            }
+        }
+
+        private void removeSlot(final LoaderBucket<K> bucket, final K key, final JaxbContextSlot slot) {
+            if (bucket.contexts.remove(key, slot) && bucket.contexts.isEmpty()) {
+                byLoader.remove(bucket.key, bucket);
+            }
+        }
+
+        private static final class LoaderBucket<K> {
+            final IdentityWeakReference<ClassLoader> key;
+            final Map<K, JaxbContextSlot> contexts = new HashMap<>();
+
+            LoaderBucket(final IdentityWeakReference<ClassLoader> key) {
+                this.key = key;
+            }
+        }
+
+        private record SlotHandle<K>(LoaderBucket<K> bucket, JaxbContextSlot slot) {
+        }
+
+        private static final class TrackedContextReference<K> extends WeakReference<JAXBContext> {
+            final LoaderBucket<K> bucket;
+            final K key;
+            final JaxbContextSlot slot;
+
+            TrackedContextReference(final JAXBContext referent, final ReferenceQueue<JAXBContext> queue, final LoaderBucket<K> bucket, final K key,
+                    final JaxbContextSlot slot) {
+                super(referent, queue);
+                this.bucket = bucket;
+                this.key = key;
+                this.slot = slot;
+            }
         }
     }
 
-    private static final class JaxbContextSlot {
-        private WeakReference<JAXBContext> cached = new WeakReference<>(null);
+    static final class JaxbContextSlot {
+        private volatile WeakReference<JAXBContext> cached = new WeakReference<>(null);
+        // Guarded by the owning LoaderJaxbCache.
+        private int pendingLoads;
+        // Index only. Capturing binding classes or a factory here could retain the provider's class loader.
+        private volatile int bindingIndex;
 
-        synchronized JAXBContext get(final Throwables.Supplier<JAXBContext, JAXBException> factory) throws JAXBException {
+        // The caller holds the returned context strongly while reading its winning alternative.
+        synchronized int bindingIndex() {
+            return bindingIndex;
+        }
+
+        synchronized JAXBContext get(final List<Class<?>[]> alternatives) throws JAXBException {
+            JAXBContext context = cached.get();
+            if (context == null) {
+                for (int i = bindingIndex;; i++) {
+                    try {
+                        context = JAXBContext.newInstance(alternatives.get(i));
+                        bindingIndex = i;
+                        cached = new WeakReference<>(context);
+                        break;
+                    } catch (final JAXBException e) {
+                        if (i + 1 == alternatives.size()) {
+                            throw e;
+                        }
+                    }
+                }
+            }
+            return context;
+        }
+
+        synchronized <K> JAXBContext get(final Throwables.Supplier<JAXBContext, JAXBException> factory, final ReferenceQueue<JAXBContext> staleContexts,
+                final LoaderJaxbCache.LoaderBucket<K> bucket, final K key) throws JAXBException {
             JAXBContext context = cached.get();
             if (context == null) {
                 context = factory.get();
-                cached = new WeakReference<>(context);
+                cached = new LoaderJaxbCache.TrackedContextReference<>(context, staleContexts, bucket, key, this);
             }
             // Do not retain the factory: its captured arguments can strongly retain class loaders.
             return context;
@@ -2987,6 +3301,21 @@ public final class XmlUtil {
         }
     }
 
+    private static boolean isProtectedSaxSecurityName(final String name) {
+        if (name == null) {
+            return false;
+        }
+
+        return CRITICAL_SECURITY_NAMES.contains(name) || "http://apache.org/xml/features/xinclude".equals(name)
+                || name.startsWith("http://apache.org/xml/features/xinclude/") || "http://apache.org/xml/properties/security-manager".equals(name)
+                || name.startsWith("http://javax.xml.XMLConstants/property/") || name.startsWith("http://javax.xml.XMLConstants/feature/")
+                || name.startsWith("http://www.oracle.com/xml/jaxp/properties/") || name.startsWith("jdk.xml.");
+    }
+
+    private static boolean isTransientSaxHandlerProperty(final String name) {
+        return "http://xml.org/sax/properties/lexical-handler".equals(name) || "http://xml.org/sax/properties/declaration-handler".equals(name);
+    }
+
     /** Preserves the provider's parsing behavior and optional capabilities when identifying owned parsers. */
     private static final class CachedSAXParser extends SAXParser implements ParseFailureRecorder {
         private final SAXParser delegate;
@@ -2994,6 +3323,11 @@ public final class XmlUtil {
         // Ordinary field: visibility relies on the single-owner handoff documented at recycleSAXParser; it is not a
         // concurrency guard, and volatile would not make concurrent parsing and recycling safe.
         private boolean parseFailed;
+        // Set once non-handler features, properties, or locale are mutated so provider state that reset() skips is never pooled.
+        private boolean configurationModified;
+        // Set (and never cleared) once a SAX2 lexical/declaration handler property may have been installed (e.g. by
+        // JAXB); from then on every reset() also clears those handler properties on the provider.
+        private boolean sax2HandlerPropertyMayBeSet;
         // Set (and never cleared) once a SAX1 DocumentHandler may have been installed: by a HandlerBase parse or through
         // the getParser() view. Plain SAX2 use never pays for the extra provider call in reset().
         private boolean legacyHandlerMayBeSet;
@@ -3010,14 +3344,64 @@ public final class XmlUtil {
             parseFailed = true;
         }
 
+        void recordConfigurationModification() {
+            configurationModified = true;
+        }
+
+        void recordSax2HandlerProperty() {
+            sax2HandlerPropertyMayBeSet = true;
+        }
+
         @Override
         public void reset() {
             delegate.reset();
+
+            if (sax2HandlerPropertyMayBeSet) {
+                clearSax2HandlerProperties();
+            }
 
             // reset() must restore the original configuration, but the JDK provider clears only the SAX2 handlers: a SAX1
             // DocumentHandler survives it, so a pooled parser fed the next owner's document to the previous owner's handler.
             if (legacyHandlerMayBeSet) {
                 clearLegacyDocumentHandler();
+            }
+        }
+
+        private void clearSax2HandlerProperties() {
+            final XMLReader reader;
+
+            try {
+                reader = delegate.getXMLReader();
+            } catch (final SAXException e) {
+                throw new IllegalStateException("Cannot clear SAX2 handler properties", e);
+            }
+
+            if (reader != null) {
+                clearOptionalReaderProperty(reader, "http://xml.org/sax/properties/lexical-handler");
+                clearOptionalReaderProperty(reader, "http://xml.org/sax/properties/declaration-handler");
+            }
+        }
+
+        private static void clearOptionalReaderProperty(final XMLReader reader, final String name) {
+            try {
+                reader.setProperty(name, null);
+            } catch (final SAXNotRecognizedException ignored) {
+                // Provider does not expose this optional SAX2 extension handler, so none can have been set.
+            } catch (final SAXNotSupportedException e) {
+                // Review 2026-11-26 (B17e): the property is recognized but cannot be cleared to null. If a handler is still
+                // set (or its value cannot be read), throw: a RuntimeException from reset() makes recycleSAXParser retire
+                // the parser instead of pooling one that would feed the next owner's document to the previous handler.
+                Object current;
+
+                try {
+                    current = reader.getProperty(name);
+                } catch (final SAXNotRecognizedException | SAXNotSupportedException e2) {
+                    current = e2;
+                }
+
+                if (current != null) {
+                    throw new IllegalStateException("Cannot clear SAX2 handler property " + name, e);
+                }
             }
         }
 
@@ -3183,7 +3567,30 @@ public final class XmlUtil {
 
         @Override
         public void setProperty(final String name, final Object value) throws SAXNotRecognizedException, SAXNotSupportedException {
+            // Reject mutating security properties: JDK Xerces shares security managers across parsers from the same factory.
+            if (isProtectedSaxSecurityName(name)) {
+                throw new SAXNotSupportedException("Cannot modify security property on pooled SAXParser: " + name);
+            }
+
+            if (isTransientSaxHandlerProperty(name)) {
+                delegate.setProperty(name, value);
+                sax2HandlerPropertyMayBeSet = true;
+                return;
+            }
+
+            boolean unchanged = false;
+
+            try {
+                unchanged = Objects.equals(delegate.getProperty(name), value);
+            } catch (final SAXException ignored) {
+                // Delegate below handles unrecognized/unsupported properties.
+            }
+
             delegate.setProperty(name, value);
+
+            if (!unchanged) {
+                configurationModified = true;
+            }
         }
 
         @Override
@@ -3209,9 +3616,9 @@ public final class XmlUtil {
      */
     private static final class TrackingXMLReader implements XMLReader {
         private final XMLReader delegate;
-        private final ParseFailureRecorder owner;
+        private final CachedSAXParser owner;
 
-        TrackingXMLReader(final XMLReader delegate, final ParseFailureRecorder owner) {
+        TrackingXMLReader(final XMLReader delegate, final CachedSAXParser owner) {
             this.delegate = delegate;
             this.owner = owner;
         }
@@ -3223,7 +3630,25 @@ public final class XmlUtil {
 
         @Override
         public void setFeature(final String name, final boolean value) throws SAXNotRecognizedException, SAXNotSupportedException {
+            if (isProtectedSaxSecurityName(name)) {
+                throw new SAXNotSupportedException("Cannot modify security feature on pooled SAXParser: " + name);
+            }
+
+            // No-op feature calls (such as JAXB setting namespaces=true on an already namespace-aware reader)
+            // leave the hardened baseline intact so the parser remains poolable.
+            boolean unchanged = false;
+
+            try {
+                unchanged = delegate.getFeature(name) == value;
+            } catch (final SAXException ignored) {
+                // Delegate below handles unrecognized/unsupported features.
+            }
+
             delegate.setFeature(name, value);
+
+            if (!unchanged) {
+                owner.recordConfigurationModification();
+            }
         }
 
         @Override
@@ -3233,7 +3658,31 @@ public final class XmlUtil {
 
         @Override
         public void setProperty(final String name, final Object value) throws SAXNotRecognizedException, SAXNotSupportedException {
+            if (isProtectedSaxSecurityName(name)) {
+                throw new SAXNotSupportedException("Cannot modify security property on pooled SAXParser: " + name);
+            }
+
+            // Standard SAX2 handler properties (lexical-handler / declaration-handler) are cleared on reset()
+            // so callers like JAXB can register per-parse handlers without disqualifying the parser from pooling.
+            if (isTransientSaxHandlerProperty(name)) {
+                delegate.setProperty(name, value);
+                owner.recordSax2HandlerProperty();
+                return;
+            }
+
+            boolean unchanged = false;
+
+            try {
+                unchanged = Objects.equals(delegate.getProperty(name), value);
+            } catch (final SAXException ignored) {
+                // Delegate below handles unrecognized/unsupported properties.
+            }
+
             delegate.setProperty(name, value);
+
+            if (!unchanged) {
+                owner.recordConfigurationModification();
+            }
         }
 
         @Override
@@ -3297,15 +3746,16 @@ public final class XmlUtil {
     @SuppressWarnings("deprecation")
     private static final class TrackingParser implements Parser {
         private final Parser delegate;
-        private final ParseFailureRecorder owner;
+        private final CachedSAXParser owner;
 
-        TrackingParser(final Parser delegate, final ParseFailureRecorder owner) {
+        TrackingParser(final Parser delegate, final CachedSAXParser owner) {
             this.delegate = delegate;
             this.owner = owner;
         }
 
         @Override
         public void setLocale(final Locale locale) throws SAXException {
+            owner.recordConfigurationModification();
             delegate.setLocale(locale);
         }
 

@@ -14,6 +14,7 @@
 
 package com.landawn.abacus.util;
 
+import java.util.EnumSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -35,8 +36,9 @@ import java.util.concurrent.ConcurrentHashMap;
  * ImmutableSet<Percentage> highPercentages = Percentage.range(Percentage._90, Percentage._99);
  * }</pre>
  *
- * <p>Range results are cached atomically. Concurrent calls with the same arguments return the
- * same immutable set instance.</p>
+ * <p>Range results are cached atomically and iterate in ascending order. Concurrent calls with the same arguments
+ * return the same immutable set. Inclusive and exclusive upper bounds that describe the same interval share
+ * a cache entry for the same step.</p>
  *
  * @see #range(Percentage, Percentage)
  * @see #rangeClosed(Percentage, Percentage)
@@ -130,15 +132,20 @@ public enum Percentage {
     /** Represents 99.9999% (0.999999 as a decimal). */
     _99_9999("99.9999%", 0.999999);
 
-    private static final Map<String, ImmutableSet<Percentage>> rangePool = new ConcurrentHashMap<>();
+    private static final Percentage[] VALUES = values();
+
+    private static final Map<Integer, ImmutableSet<Percentage>> rangePool = new ConcurrentHashMap<>();
 
     private final String str;
 
     private final double val;
 
+    private final int intVal;
+
     Percentage(final String str, final double value) {
         this.str = str;
         this.val = value;
+        this.intVal = (int) Math.round(value * 1_000_000);
     }
 
     /**
@@ -160,18 +167,7 @@ public enum Percentage {
         N.checkArgNotNull(startInclusive, cs.startInclusive);
         N.checkArgNotNull(endExclusive, cs.endExclusive);
 
-        final String key = "(" + startInclusive.str + ", " + endExclusive.str + ")";
-        return rangePool.computeIfAbsent(key, ignored -> {
-            final Set<Percentage> set = N.newLinkedHashSet();
-
-            for (final Percentage e : Percentage.values()) {
-                if (N.compare(e.val, startInclusive.val) >= 0 && N.compare(e.val, endExclusive.val) < 0) {
-                    set.add(e);
-                }
-            }
-
-            return ImmutableSet.wrap(set);
-        });
+        return cachedRange(startInclusive.ordinal(), endExclusive.ordinal());
     }
 
     /**
@@ -183,7 +179,7 @@ public enum Percentage {
      * where {@code scaled} is the decimal value times {@code 1_000_000}. Because the table is
      * not uniformly spaced, a start that is not on the same grid as later constants yields
      * only that start (for example {@code range(_1, _50, _10)} is {@code {_1}}, not every
-     * 10&nbsp;percent). Inverted ranges ({@code start > end}) return an empty set.</p>
+     * 10&nbsp;percent). Empty or inverted ranges ({@code start >= end}) return an empty set.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -203,23 +199,7 @@ public enum Percentage {
         N.checkArgNotNull(endExclusive, cs.endExclusive);
         N.checkArgNotNull(by, cs.by);
 
-        final String key = "(" + startInclusive.str + ", " + endExclusive.str + ", " + by.str + ")";
-        return rangePool.computeIfAbsent(key, ignored -> {
-            final Set<Percentage> set = N.newLinkedHashSet();
-            final int startVal = intValue(startInclusive);
-            final int endVal = intValue(endExclusive);
-            final int byVal = intValue(by);
-
-            for (final Percentage p : Percentage.values()) {
-                final int val = intValue(p);
-
-                if (val >= startVal && val < endVal && (val - startVal) % byVal == 0) {
-                    set.add(p);
-                }
-            }
-
-            return ImmutableSet.wrap(set);
-        });
+        return cachedRange(startInclusive.ordinal(), endExclusive.ordinal(), by);
     }
 
     /**
@@ -241,18 +221,7 @@ public enum Percentage {
         N.checkArgNotNull(startInclusive, cs.startInclusive);
         N.checkArgNotNull(endInclusive, cs.endInclusive);
 
-        final String key = "(" + startInclusive.str + ", " + endInclusive.str + "]";
-        return rangePool.computeIfAbsent(key, ignored -> {
-            final Set<Percentage> set = N.newLinkedHashSet();
-
-            for (final Percentage e : Percentage.values()) {
-                if (N.compare(e.val, startInclusive.val) >= 0 && N.compare(e.val, endInclusive.val) <= 0) {
-                    set.add(e);
-                }
-            }
-
-            return ImmutableSet.wrap(set);
-        });
+        return cachedRange(startInclusive.ordinal(), endInclusive.ordinal() + 1);
     }
 
     /**
@@ -281,22 +250,56 @@ public enum Percentage {
         N.checkArgNotNull(endInclusive, cs.endInclusive);
         N.checkArgNotNull(by, cs.by);
 
-        final String key = "(" + startInclusive.str + ", " + endInclusive.str + ", " + by.str + "]";
+        return cachedRange(startInclusive.ordinal(), endInclusive.ordinal() + 1, by);
+    }
+
+    // Cache both public bound conventions as half-open ordinals. The exclusive end may be VALUES.length.
+    private static ImmutableSet<Percentage> cachedRange(final int startOrdinal, final int endOrdinal) {
+        if (startOrdinal >= endOrdinal) {
+            return ImmutableSet.empty();
+        }
+
+        final int key = (startOrdinal << 16) | (endOrdinal << 8);
         return rangePool.computeIfAbsent(key, ignored -> {
-            final Set<Percentage> set = N.newLinkedHashSet();
-            final int startVal = intValue(startInclusive);
-            final int endVal = intValue(endInclusive);
+            final int count = endOrdinal - startOrdinal;
+
+            if (count == 1) {
+                return ImmutableSet.of(VALUES[startOrdinal]);
+            }
+
+            final Set<Percentage> set = N.newLinkedHashSet(count);
+
+            for (int i = startOrdinal; i < endOrdinal; i++) {
+                set.add(VALUES[i]);
+            }
+
+            return new ImmutableSet<>(set, false, true);
+        });
+    }
+
+    private static ImmutableSet<Percentage> cachedRange(final int startOrdinal, final int endOrdinal, final Percentage by) {
+        // The smallest scaled step includes every value; a single possible value matches every step.
+        if (by.intVal == 1 || endOrdinal - startOrdinal <= 1) {
+            return cachedRange(startOrdinal, endOrdinal);
+        }
+
+        final int key = (startOrdinal << 16) | (endOrdinal << 8) | (by.ordinal() + 1);
+        return rangePool.computeIfAbsent(key, ignored -> {
+            final Percentage first = VALUES[startOrdinal];
+            final EnumSet<Percentage> matched = EnumSet.of(first);
+            final int startVal = intValue(first);
             final int byVal = intValue(by);
 
-            for (final Percentage p : Percentage.values()) {
-                final int val = intValue(p);
+            for (int i = startOrdinal + 1; i < endOrdinal; i++) {
+                final Percentage p = VALUES[i];
 
-                if (val >= startVal && val <= endVal && (val - startVal) % byVal == 0) {
-                    set.add(p);
+                if ((intValue(p) - startVal) % byVal == 0) {
+                    matched.add(p);
                 }
             }
 
-            return ImmutableSet.wrap(set);
+            // EnumSet compactly records the matches. The published set also reports ORDERED to JDK streams.
+            return matched.size() == 1 ? ImmutableSet.of(first) : ImmutableSet.copyOf(matched);
         });
     }
 
@@ -310,7 +313,7 @@ public enum Percentage {
      * @throws NullPointerException if {@code p} is {@code null}.
      */
     private static int intValue(final Percentage p) throws NullPointerException {
-        return (int) Math.round(p.val * 1_000_000);
+        return p.intVal;
     }
 
     /**

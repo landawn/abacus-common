@@ -25,7 +25,7 @@ import com.landawn.abacus.annotation.Beta;
  *
  * <p><b>&#9888;&#65039; Prefer a plain {@code if} statement.</b> This class exists for the cases where a chain reads
  * better - a long validation sequence, or conditional logic that would otherwise interrupt a functional pipeline. For
- * an ordinary two-branch decision, {@code if}/{@code else} or a ternary is clearer and cheaper.
+ * an ordinary two-branch decision, {@code if}/{@code else} or a ternary is clearer and cheaper.</p>
  *
  * <p><b>The shape.</b> A factory ({@link #is(boolean)}, {@link #notNull(Object)}, {@link #notEmpty(Collection)},
  * {@link #notBlank(CharSequence)}, ...) produces an {@code If}; {@link #then(Throwables.Runnable)} runs the true
@@ -33,17 +33,17 @@ import com.landawn.abacus.annotation.Beta;
  * {@link #thenThrow(Supplier)} and {@link OrElse#orElseThrow(Supplier)} are the throwing counterparts - note that
  * {@code thenThrow} returns an {@code OrElse} only when the condition was false, since a true condition leaves by
  * throwing. Every branch is optional - a chain may stop at any point, and {@link #thenDoNothing()} /
- * {@link OrElse#orElseDoNothing()} exist to say so explicitly.
+ * {@link OrElse#orElseDoNothing()} exist to say so explicitly.</p>
  *
  * <p>Actions may throw checked exceptions: the exception type is a type parameter of {@code then}/{@code orElse}, so
  * it propagates to the caller without wrapping. The action arguments themselves are validated eagerly - passing
- * {@code null} raises {@link IllegalArgumentException} whether or not that branch is the one taken.
+ * {@code null} raises {@link IllegalArgumentException} whether or not that branch is the one taken.</p>
  *
  * <p>An {@code If} carries only the evaluated {@code boolean}, so it is immutable, allocation-free (the two instances
  * are cached), and safe to share; whether the actions it runs are safe is up to the actions. Note that the condition
- * has already been computed by the time the factory returns - only the <i>actions</i> are deferred.
+ * has already been computed by the time the factory returns - only the <i>actions</i> are deferred.</p>
  *
- * <p><b>Usage Examples:</b>
+ * <p><b>Usage Examples:</b></p>
  * <pre>{@code
  * // Two branches
  * If.is(user.isActive())
@@ -75,7 +75,7 @@ import com.landawn.abacus.annotation.Beta;
  * ({@link #isNull(Object)}, {@link #notNull(Object)}), emptiness of every array type plus {@link Collection},
  * {@link Map}, {@link CharSequence}, {@link PrimitiveList}, {@link Multiset} and {@link Multimap}, blankness
  * ({@link #isBlank(CharSequence)}, {@link #notBlank(CharSequence)}), and index validity ({@link #exists(int)}, for
- * results of {@code -1}-returning searches).
+ * results of {@code -1}-returning searches).</p>
  *
  * @see N#ifOrEmpty(boolean, Throwables.Supplier)
  * @see N#ifOrElse(boolean, Throwables.Runnable, Throwables.Runnable)
@@ -443,7 +443,7 @@ public final class If {
      * Creates an If instance that checks if the given CharSequence is {@code null}, empty, or contains only whitespace.
      *
      * <p>A CharSequence is considered blank if it is {@code null}, has zero length, or contains only
-     * whitespace characters as defined by {@link Character#isWhitespace(char)}.</p>
+     * whitespace characters as defined by {@link Character#isWhitespace(int)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -486,7 +486,7 @@ public final class If {
      * }</pre>
      *
      * @param s the CharSequence to check
-     * @return an If instance that is {@code true} if the CharSequence is not {@code null} and has length > 0
+     * @return an If instance that is {@code true} if the CharSequence is not {@code null} and has length greater than 0
      */
     public static If notEmpty(final CharSequence s) {
         return is(Strings.isNotEmpty(s));
@@ -503,7 +503,7 @@ public final class If {
      * }</pre>
      *
      * @param a the boolean array to check
-     * @return an If instance that is {@code true} if the array is not {@code null} and has length > 0
+     * @return an If instance that is {@code true} if the array is not {@code null} and has length greater than 0
      */
     public static If notEmpty(final boolean[] a) {
         return is(N.notEmpty(a));
@@ -520,7 +520,7 @@ public final class If {
      * }</pre>
      *
      * @param a the char array to check
-     * @return an If instance that is {@code true} if the array is not {@code null} and has length > 0
+     * @return an If instance that is {@code true} if the array is not {@code null} and has length greater than 0
      */
     public static If notEmpty(final char[] a) {
         return is(N.notEmpty(a));
@@ -537,7 +537,7 @@ public final class If {
      * }</pre>
      *
      * @param a the byte array to check
-     * @return an If instance that is {@code true} if the array is not {@code null} and has length > 0
+     * @return an If instance that is {@code true} if the array is not {@code null} and has length greater than 0
      */
     public static If notEmpty(final byte[] a) {
         return is(N.notEmpty(a));
@@ -554,7 +554,7 @@ public final class If {
      * }</pre>
      *
      * @param a the short array to check
-     * @return an If instance that is {@code true} if the array is not {@code null} and has length > 0
+     * @return an If instance that is {@code true} if the array is not {@code null} and has length greater than 0
      */
     public static If notEmpty(final short[] a) {
         return is(N.notEmpty(a));
@@ -571,7 +571,7 @@ public final class If {
      * }</pre>
      *
      * @param a the int array to check
-     * @return an If instance that is {@code true} if the array is not {@code null} and has length > 0
+     * @return an If instance that is {@code true} if the array is not {@code null} and has length greater than 0
      */
     public static If notEmpty(final int[] a) {
         return is(N.notEmpty(a));
@@ -588,7 +588,7 @@ public final class If {
      * }</pre>
      *
      * @param a the long array to check
-     * @return an If instance that is {@code true} if the array is not {@code null} and has length > 0
+     * @return an If instance that is {@code true} if the array is not {@code null} and has length greater than 0
      */
     public static If notEmpty(final long[] a) {
         return is(N.notEmpty(a));
@@ -605,7 +605,7 @@ public final class If {
      * }</pre>
      *
      * @param a the float array to check
-     * @return an If instance that is {@code true} if the array is not {@code null} and has length > 0
+     * @return an If instance that is {@code true} if the array is not {@code null} and has length greater than 0
      */
     public static If notEmpty(final float[] a) {
         return is(N.notEmpty(a));
@@ -622,7 +622,7 @@ public final class If {
      * }</pre>
      *
      * @param a the double array to check
-     * @return an If instance that is {@code true} if the array is not {@code null} and has length > 0
+     * @return an If instance that is {@code true} if the array is not {@code null} and has length greater than 0
      */
     public static If notEmpty(final double[] a) {
         return is(N.notEmpty(a));
@@ -638,7 +638,7 @@ public final class If {
      * }</pre>
      *
      * @param a the object array to check
-     * @return an If instance that is {@code true} if the array is not {@code null} and has length > 0
+     * @return an If instance that is {@code true} if the array is not {@code null} and has length greater than 0
      */
     public static If notEmpty(final Object[] a) {
         return is(N.notEmpty(a));
@@ -740,7 +740,7 @@ public final class If {
     /**
      * Creates an If instance that checks if the given CharSequence is not {@code null}, not empty, and not blank.
      *
-     * <p>A CharSequence is considered not blank if it is not {@code null}, has length > 0, and contains
+     * <p>A CharSequence is considered not blank if it is not {@code null}, has length greater than 0, and contains
      * at least one non-whitespace character.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -841,7 +841,7 @@ public final class If {
      * This is particularly valuable when you need to perform an action with a specific context
      * or parameter only when certain conditions are met.</p>
      *
-     * <p><b>⚠️ Beta Feature:</b> This API is experimental and may change in future versions.</p>
+     * <p><b>&#9888;&#65039; Beta Feature:</b> This API is experimental and may change in future versions.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -928,8 +928,7 @@ public final class If {
             throw exceptionSupplier.get();
         }
 
-        //noinspection ConstantValue
-        return OrElse.of(b);
+        return OrElse.FALSE;
     }
 
     /**
@@ -939,7 +938,7 @@ public final class If {
      * <p>This class is returned by the {@code then()} methods of the {@code If} class and provides methods
      * to specify what should happen when the initial condition evaluates to {@code false}.</p>
      *
-     * <p><b>Key Features:</b>
+     * <p><b>Key Features:</b></p>
      * <ul>
      *   <li><b>Lazy Evaluation:</b> Actions are only executed if the initial condition was {@code false}</li>
      *   <li><b>Multiple Options:</b> Supports actions, exception throwing, and no-operation alternatives</li>
@@ -948,13 +947,12 @@ public final class If {
      *   <li><b>Immutable State:</b> The condition state is immutable once created</li>
      * </ul>
      *
-     * <p><b>Usage Pattern:</b>
+     * <p><b>Usage Pattern:</b></p>
      * <pre>{@code
      * If.is(condition)
      *   .then(() -> actionIfTrue())
      *   .orElse(() -> actionIfFalse());
      * }</pre>
-     *
      */
     public static final class OrElse {
         /**
@@ -1075,7 +1073,7 @@ public final class If {
          * if the initial condition evaluates to {@code false}. This is particularly useful when
          * you need to provide a fallback action with specific context or parameters.</p>
          *
-         * <p><b>⚠️ Beta Feature:</b> This API is experimental and may change in future versions.</p>
+         * <p><b>&#9888;&#65039; Beta Feature:</b> This API is experimental and may change in future versions.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code

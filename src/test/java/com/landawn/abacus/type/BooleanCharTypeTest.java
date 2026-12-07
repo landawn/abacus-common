@@ -334,4 +334,9 @@ public class BooleanCharTypeTest extends TestBase {
     public void testBooleanCharValueOfNullObject() {
         assertSame(Boolean.FALSE, new BooleanCharType().valueOf((Object) null));
     }
+
+    @Test
+    public void testIsImmutable() {
+        Assertions.assertTrue(type.isImmutable());
+    }
 }

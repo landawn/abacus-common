@@ -18,8 +18,9 @@ import com.landawn.abacus.TestBase;
 
 public class CheckedJdbcIntegralTypeTest extends TestBase {
     static Stream<Arguments> integralTypes() {
-        return Stream.of(Arguments.of("Byte", -128L, 127L), Arguments.of("Integer", (long) Integer.MIN_VALUE, (long) Integer.MAX_VALUE),
-                Arguments.of("Long", Long.MIN_VALUE, Long.MAX_VALUE), Arguments.of("OptionalByte", -128L, 127L), Arguments.of("OptionalShort", -32768L, 32767L),
+        return Stream.of(Arguments.of("Byte", -128L, 127L), Arguments.of("Short", -32768L, 32767L),
+                Arguments.of("Integer", (long) Integer.MIN_VALUE, (long) Integer.MAX_VALUE), Arguments.of("Long", Long.MIN_VALUE, Long.MAX_VALUE),
+                Arguments.of("OptionalByte", -128L, 127L), Arguments.of("OptionalShort", -32768L, 32767L),
                 Arguments.of("OptionalInt", (long) Integer.MIN_VALUE, (long) Integer.MAX_VALUE), Arguments.of("OptionalLong", Long.MIN_VALUE, Long.MAX_VALUE),
                 Arguments.of("java.util.OptionalInt", (long) Integer.MIN_VALUE, (long) Integer.MAX_VALUE),
                 Arguments.of("java.util.OptionalLong", Long.MIN_VALUE, Long.MAX_VALUE));

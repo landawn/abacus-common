@@ -15,12 +15,14 @@
 package com.landawn.abacus.type;
 
 import java.io.IOException;
-import java.lang.reflect.Array;
 import java.util.List;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.UncheckedIOException;
+import com.landawn.abacus.parser.JsonSerConfig;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
+import com.landawn.abacus.parser.ParserUtil.XmlEmbeddedJsonConfig;
+import com.landawn.abacus.parser.XmlSerConfig;
 import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.ClassUtil;
@@ -70,8 +72,6 @@ public class RangeType<T extends Comparable<? super T>> extends AbstractType<Ran
 
     private final String declaringName;
 
-    private final Class<Range<T>> typeClass;
-
     private final List<Type<?>> parameterTypes;
 
     private final Type<T> elementType;
@@ -89,18 +89,23 @@ public class RangeType<T extends Comparable<? super T>> extends AbstractType<Ran
      * @param parameterTypeName the type name for the range's element type, which must be Comparable
      * @throws IllegalArgumentException if {@code parameterTypeName} is {@code null}, blank, or structurally invalid.
      */
-    @SuppressWarnings("rawtypes")
     RangeType(final String parameterTypeName) throws IllegalArgumentException {
-        super(RANGE + SK.LESS_THAN + TypeFactory.getType(parameterTypeName).name() + SK.GREATER_THAN);
+        this(TypeFactory.getType(parameterTypeName));
+    }
 
-        declaringName = RANGE + SK.LESS_THAN + TypeFactory.getType(parameterTypeName).declaringName() + SK.GREATER_THAN;
-        typeClass = (Class) Range.class;
-        elementType = TypeFactory.getType(parameterTypeName);
+    private RangeType(final Type<T> elementType) {
+        super(RANGE + SK.LESS_THAN + elementType.name() + SK.GREATER_THAN);
+
+        declaringName = RANGE + SK.LESS_THAN + elementType.declaringName() + SK.GREATER_THAN;
+        this.elementType = elementType;
         parameterTypes = List.of(elementType);
 
-        // Keep the descriptor, not just its raw class, so generic endpoints retain their value types.
-        final Type<?> endpointType = elementType.isPrimitive() ? TypeFactory.getType(ClassUtil.wrap(elementType.javaType())) : elementType;
-        endpointArrayType = TypeFactory.getType(endpointType.name() + "[]");
+        // Construct ObjectArrayType directly from the resolved endpoint Type so enum representations,
+        // lower-bounded wildcards, and configured handlers do not break on re-parsing "name() + []".
+        final Type<?> endpointType = (elementType.isPrimitive() || elementType.javaType().isPrimitive())
+                ? TypeFactory.getType(ClassUtil.wrap(elementType.javaType()))
+                : elementType;
+        endpointArrayType = new ObjectArrayType<>(endpointType);
     }
 
     /**
@@ -119,9 +124,10 @@ public class RangeType<T extends Comparable<? super T>> extends AbstractType<Ran
      *
      * @return the Class object for Range.class
      */
+    @SuppressWarnings({ "rawtypes", "unchecked" })
     @Override
     public Class<Range<T>> javaType() {
-        return typeClass;
+        return (Class) Range.class;
     }
 
     /**
@@ -194,28 +200,22 @@ public class RangeType<T extends Comparable<? super T>> extends AbstractType<Ran
             return null; // NOSONAR
         }
 
-        final BoundType boundType = x.boundType();
-        final String prefix = (boundType == BoundType.OPEN_OPEN || boundType == BoundType.OPEN_CLOSED) ? "(" : "[";
-        final String postfix = (boundType == BoundType.OPEN_OPEN || boundType == BoundType.CLOSED_OPEN) ? ")" : "]";
-        Type<T> type = elementType;
+        return formatRange(x, Utils.jsc);
+    }
 
-        // Only an untyped range needs runtime dispatch; a raw class would erase declared endpoint generics.
-        if (elementType.isObject()) {
-            if (x.lowerEndpoint() != null) {
-                type = TypeFactory.getType(x.lowerEndpoint().getClass());
-            } else if (x.upperEndpoint() != null) {
-                type = TypeFactory.getType(x.upperEndpoint().getClass());
-            }
-        }
+    private String formatRange(final Range<T> x, final JsonSerConfig slotConfig) {
+        final BoundType boundType = x.boundType();
+        final char prefix = (boundType == BoundType.OPEN_OPEN || boundType == BoundType.OPEN_CLOSED) ? SK._PARENTHESIS_L : SK._BRACKET_L;
+        final char postfix = (boundType == BoundType.OPEN_OPEN || boundType == BoundType.CLOSED_OPEN) ? SK._PARENTHESIS_R : SK._BRACKET_R;
 
         final BufferedJsonWriter bw = Objectory.createBufferedJsonWriter();
         Throwable failure = null;
 
         try {
             bw.write(prefix);
-            type.serializeTo(bw, x.lowerEndpoint(), Utils.jsc);
+            AbstractTupleType.serializeSlot(bw, elementType, x.lowerEndpoint(), slotConfig);
             bw.write(ELEMENT_SEPARATOR_CHAR_ARRAY);
-            type.serializeTo(bw, x.upperEndpoint(), Utils.jsc);
+            AbstractTupleType.serializeSlot(bw, elementType, x.upperEndpoint(), slotConfig);
             bw.write(postfix);
 
             return bw.toString();
@@ -251,8 +251,10 @@ public class RangeType<T extends Comparable<? super T>> extends AbstractType<Ran
      * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the string to parse
-     * @return the parsed Range object, or {@code null} if the input string is {@code null}, empty or blank (surrounding
-     *         whitespace is trimmed before parsing)
+     * @return the parsed Range object, or {@code null} if the input string is {@code null} or empty after
+     *         {@link String#trim()} (which removes leading and trailing characters up to {@code U+0020}, i.e. ASCII
+     *         spaces and control characters; a string of other blank characters such as {@code U+3000} (ideographic
+     *         space) is not empty after trimming and is rejected with {@code IllegalArgumentException})
      * @throws IllegalArgumentException if the string format is invalid or does not contain exactly two endpoints,
      *         or if the endpoints are out of order or {@code null} (rejected by {@code Range} itself)
      * @throws RuntimeException if an endpoint cannot be parsed as the element type; the exception is the element
@@ -265,8 +267,10 @@ public class RangeType<T extends Comparable<? super T>> extends AbstractType<Ran
      * @see #stringOf(Range)
      */
     @MayReturnNull
+    @SuppressWarnings("unchecked")
     @Override
     public Range<T> valueOf(String str) throws IllegalArgumentException, RuntimeException {
+        // trim() as in r148 (not strip()): leading control characters are tolerated and Unicode spaces are not removed.
         str = Strings.trim(str);
 
         if (Strings.isEmpty(str)) {
@@ -277,26 +281,26 @@ public class RangeType<T extends Comparable<? super T>> extends AbstractType<Ran
             throw new IllegalArgumentException("Invalid Range format. Expected format like '[lower, upper]' but got: " + str);
         }
 
-        final String prefix = str.substring(0, 1);
-        final String postfix = str.substring(str.length() - 1);
+        final char prefix = str.charAt(0);
+        final char postfix = str.charAt(str.length() - 1);
 
-        if (!("(".equals(prefix) || "[".equals(prefix)) || !(")".equals(postfix) || "]".equals(postfix))) {
+        if (!(prefix == SK._PARENTHESIS_L || prefix == SK._BRACKET_L) || !(postfix == SK._PARENTHESIS_R || postfix == SK._BRACKET_R)) {
             throw new IllegalArgumentException("Invalid Range format. Expected format like '[lower, upper]' but got: " + str);
         }
 
-        final Object endpoints = Utils.jsonParser.deserialize(str, 1, str.length() - 1, Utils.jdc, endpointArrayType);
+        final Object[] endpoints = (Object[]) Utils.jsonParser.deserialize(str, 1, str.length() - 1, Utils.jdc, endpointArrayType);
 
-        if ((endpoints == null) || (Array.getLength(endpoints) != 2)) {
+        if ((endpoints == null) || (endpoints.length != 2)) {
             throw new IllegalArgumentException("Invalid Range format. Expected exactly 2 endpoints but got: " + str);
         }
 
-        final T lowerEndpoint = (T) Array.get(endpoints, 0);
-        final T upperEndpoint = (T) Array.get(endpoints, 1);
+        final T lowerEndpoint = (T) endpoints[0];
+        final T upperEndpoint = (T) endpoints[1];
 
-        if ("(".equals(prefix)) {
-            return ")".equals(postfix) ? Range.open(lowerEndpoint, upperEndpoint) : Range.openClosed(lowerEndpoint, upperEndpoint);
+        if (prefix == SK._PARENTHESIS_L) {
+            return postfix == SK._PARENTHESIS_R ? Range.open(lowerEndpoint, upperEndpoint) : Range.openClosed(lowerEndpoint, upperEndpoint);
         } else {
-            return ")".equals(postfix) ? Range.closedOpen(lowerEndpoint, upperEndpoint) : Range.closed(lowerEndpoint, upperEndpoint);
+            return postfix == SK._PARENTHESIS_R ? Range.closedOpen(lowerEndpoint, upperEndpoint) : Range.closed(lowerEndpoint, upperEndpoint);
         }
     }
 
@@ -357,7 +361,11 @@ public class RangeType<T extends Comparable<? super T>> extends AbstractType<Ran
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
         } else {
-            strType.serializeTo(writer, stringOf(x), config);
+            // Propagate XML's present-null Nullable rejection into structured Range endpoints, matching AbstractTupleType.serializeSlot.
+            final JsonSerConfig slotConfig = (config instanceof XmlSerConfig || config instanceof XmlEmbeddedJsonConfig)
+                    ? AbstractTupleType.XML_SLOT_JSON_CONFIG
+                    : Utils.jsc;
+            strType.serializeTo(writer, formatRange(x, slotConfig), config);
         }
     }
 }

@@ -1495,4 +1495,12 @@ public class FractionTest extends TestBase {
         assertThrows(NumberFormatException.class, () -> Fraction.of(" 3"));
         assertThrows(NumberFormatException.class, () -> Fraction.of("3 "));
     }
+
+    @Test
+    public void testOfDoubleZeroReturnsSharedZeroConstant() {
+        assertSame(Fraction.ZERO, Fraction.of(0.0d));
+        assertSame(Fraction.ZERO, Fraction.of(-0.0d));
+        assertSame(Fraction.ZERO, Fraction.of("0.0"));
+        assertSame(Fraction.ZERO, Fraction.of("-0.0"));
+    }
 }

@@ -67,11 +67,80 @@ import org.xml.sax.helpers.DefaultHandler;
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.exception.UncheckedException;
 
+import jakarta.xml.bind.JAXBContext;
 import jakarta.xml.bind.Marshaller;
 import jakarta.xml.bind.Unmarshaller;
 import jakarta.xml.bind.annotation.XmlRootElement;
 
 public class XmlUtilTest extends TestBase {
+
+    @Test
+    public void testJaxbContextCleanupDoesNotBlockOtherKeysDuringReload() throws Exception {
+        final var cache = new XmlUtil.LoaderJaxbCache<String>();
+        final var context = JAXBContext.newInstance(Person.class);
+        assertSame(context, cache.get(null, "busy", () -> context));
+        final var slot = cache.slot(null, "busy");
+        final var field = XmlUtil.JaxbContextSlot.class.getDeclaredField("cached");
+        field.setAccessible(true);
+        final var stale = (Reference<?>) field.get(slot);
+        stale.clear();
+
+        final CountDownLatch reloading = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final FutureTask<JAXBContext> reload = new FutureTask<>(() -> cache.get(null, "busy", () -> {
+            reloading.countDown();
+            try {
+                assertTrue(release.await(15, TimeUnit.SECONDS));
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(e);
+            }
+            return context;
+        }));
+        Thread.ofPlatform().daemon().start(reload);
+        try {
+            assertTrue(reloading.await(5, TimeUnit.SECONDS));
+            assertTrue(stale.enqueue());
+            final FutureTask<JAXBContext> independent = new FutureTask<>(() -> cache.get(null, "other", () -> context));
+            Thread.ofPlatform().daemon().start(independent);
+            assertSame(context, independent.get(5, TimeUnit.SECONDS));
+        } finally {
+            release.countDown();
+        }
+        assertSame(context, reload.get(5, TimeUnit.SECONDS));
+        assertSame(slot, cache.slot(null, "busy"));
+        assertSame(context, cache.get(null, "busy", () -> {
+            throw new AssertionError("A reloaded context must stay cached");
+        }));
+    }
+
+    @Test
+    public void testJaxbContextReloadStartsAtSuccessfulBinding() throws Exception {
+        final XmlUtil.JaxbContextSlot slot = new XmlUtil.JaxbContextSlot();
+        final List<Integer> attempts = new ArrayList<>();
+        final List<Class<?>[]> alternatives = new java.util.AbstractList<>() {
+            @Override
+            public int size() {
+                return 2;
+            }
+
+            @Override
+            public Class<?>[] get(final int index) {
+                attempts.add(index);
+                return new Class<?>[] { index == 0 ? Runnable.class : Person.class };
+            }
+        };
+        assertNotNull(slot.get(alternatives));
+        assertEquals(List.of(0, 1), attempts);
+
+        // Simulate reclamation deterministically, without waiting for a GC.
+        final var cached = XmlUtil.JaxbContextSlot.class.getDeclaredField("cached");
+        cached.setAccessible(true);
+        ((Reference<?>) cached.get(slot)).clear();
+        attempts.clear();
+        assertNotNull(slot.get(alternatives));
+        assertEquals(List.of(1), attempts);
+    }
 
     @XmlRootElement(name = "person")
     public static class Person {
@@ -1658,5 +1727,168 @@ public class XmlUtilTest extends TestBase {
         } finally {
             XmlUtil.recycleSAXParser(parser);
         }
+    }
+
+    @Test
+    public void testXmlTypeAllowlistRejectsConstructorArgsAndMalformedArraySuffix() throws Exception {
+        for (final String disallowed : new String[] { "String(foo)", "java.lang.StringBuilder(100)", "List<String>(10)", "Map<String, String(bar)>", "String()",
+                "String( )", "List<String>()", "Map<String, String()>", "String()[]", "List<String>()[]", "String)[]", "String([", "int []", "String [] []",
+                "[]" }) {
+            assertFalse(XmlUtil.isResolvableXmlTypeAttributeName(disallowed), disallowed);
+            final Element elem = XmlUtil.createDOMParser().newDocument().createElement("root");
+            elem.setAttribute("type", disallowed);
+            assertNull(XmlUtil.getAttributeType(elem), disallowed);
+            assertNull(XmlUtil.getAttributeTypeClass(elem), disallowed);
+        }
+    }
+
+    @Test
+    public void testWriteCharactersZeroLengthStringBuilderAndNullReaderCleanup() {
+        final StringBuilder sb = new StringBuilder("keep");
+        XmlUtil.writeCharacters("<a>".toCharArray(), 1, 0, sb);
+        XmlUtil.writeCharacters("<b>", 2, 0, sb);
+        XmlUtil.writeCharacters((String) null, 4, 0, sb);
+        assertEquals("keep", sb.toString());
+
+        assertThrows(IllegalArgumentException.class, () -> XmlUtil.unmarshalAndClose(null, null));
+    }
+
+    @Test
+    public void testCachedSaxParserBlocksSecurityMutationsAndRetiresModifiedParsers() throws Exception {
+        try (ParserPoolState<SAXParser> state = new ParserPoolState<>("saxParserPool")) {
+            final SAXParser parser = state.keep(XmlUtil.createSAXParser());
+            final XMLReader reader = parser.getXMLReader();
+
+            assertThrows(org.xml.sax.SAXNotSupportedException.class, () -> parser.setProperty(javax.xml.XMLConstants.ACCESS_EXTERNAL_DTD, "all"));
+            assertThrows(org.xml.sax.SAXNotSupportedException.class, () -> reader.setProperty(javax.xml.XMLConstants.ACCESS_EXTERNAL_DTD, "all"));
+            assertThrows(org.xml.sax.SAXNotSupportedException.class, () -> reader.setFeature(javax.xml.XMLConstants.FEATURE_SECURE_PROCESSING, false));
+
+            // No-op feature call and transient SAX2 handler property keep the parser poolable.
+            reader.setFeature("http://xml.org/sax/features/namespaces", true);
+            reader.setProperty("http://xml.org/sax/properties/lexical-handler", null);
+            XmlUtil.recycleSAXParser(parser);
+            assertSame(parser, XmlUtil.createSAXParser());
+
+            // Modifying a real feature retires the parser so altered state is never returned to the pool.
+            reader.setFeature("http://xml.org/sax/features/namespace-prefixes", true);
+            XmlUtil.recycleSAXParser(parser);
+            assertNotSame(parser, state.keep(XmlUtil.createSAXParser()));
+        }
+    }
+
+    @Test
+    public void testXmlTypeAllowlistRejectsOwnerParameterizedBypassAndUnicodeWhitespace() throws Exception {
+        for (final String bypass : new String[] { "java<com.evil.Gadget>.lang.String", "java<com.evil.Gadget>$lang$String",
+                "java.util<com.evil.Gadget>.List<String>" }) {
+            assertFalse(XmlUtil.isResolvableXmlTypeAttributeName(bypass), bypass);
+            final Element elem = XmlUtil.createDOMParser().newDocument().createElement("root");
+            elem.setAttribute("type", bypass);
+            assertNull(XmlUtil.getAttributeType(elem), bypass);
+        }
+
+        final String propKey = "abacus.xml.allowTypeAttrClassForName";
+        final String prev = System.getProperty(propKey);
+        System.setProperty(propKey, "true");
+        try {
+            final Element elem = XmlUtil.createDOMParser().newDocument().createElement("root");
+            elem.setAttribute("type", "\u2000\u3000");
+            assertNull(XmlUtil.getAttributeType(elem));
+            assertNull(XmlUtil.getAttributeTypeClass(elem));
+        } finally {
+            if (prev == null) {
+                System.clearProperty(propKey);
+            } else {
+                System.setProperty(propKey, prev);
+            }
+        }
+    }
+
+    @Test
+    public void testWriteCharactersToStringBuilderEscapesXmlEntities() {
+        final StringBuilder sb = new StringBuilder();
+        XmlUtil.writeCharacters("prefix <a & \"b\" 'c'> suffix".toCharArray(), 7, 13, sb);
+        assertEquals("&lt;a &amp; &quot;b&quot; &apos;c&apos;&gt;", sb.toString());
+
+        sb.setLength(0);
+        XmlUtil.writeCharacters("x<y>&\"'z", 1, 6, sb);
+        assertEquals("&lt;y&gt;&amp;&quot;&apos;", sb.toString());
+    }
+
+    @Test
+    public void testRecycleSAXParserClearsNonNullLexicalAndDeclHandlers() throws Exception {
+        final java.util.concurrent.atomic.AtomicInteger firstOwnerEvents = new java.util.concurrent.atomic.AtomicInteger();
+        final org.xml.sax.ext.DefaultHandler2 extHandler = new org.xml.sax.ext.DefaultHandler2() {
+            @Override
+            public void comment(final char[] ch, final int start, final int length) {
+                firstOwnerEvents.incrementAndGet();
+            }
+
+            @Override
+            public void startCDATA() {
+                firstOwnerEvents.incrementAndGet();
+            }
+        };
+
+        final javax.xml.parsers.SAXParser parser = XmlUtil.createSAXParser();
+        parser.setProperty("http://xml.org/sax/properties/lexical-handler", extHandler);
+        parser.getXMLReader().setProperty("http://xml.org/sax/properties/declaration-handler", extHandler);
+        parser.parse(new org.xml.sax.InputSource(new java.io.StringReader("<root><!--c--><![CDATA[x]]></root>")), new org.xml.sax.helpers.DefaultHandler());
+        final int beforeRecycle = firstOwnerEvents.get();
+        assertTrue(beforeRecycle >= 2);
+
+        XmlUtil.recycleSAXParser(parser);
+
+        final javax.xml.parsers.SAXParser reborrowed = XmlUtil.createSAXParser();
+        try {
+            reborrowed.parse(new org.xml.sax.InputSource(new java.io.StringReader("<root><!--c2--><![CDATA[y]]></root>")),
+                    new org.xml.sax.helpers.DefaultHandler());
+            assertEquals(beforeRecycle, firstOwnerEvents.get(), "Recycled SAXParser must not invoke previous owner's LexicalHandler/DeclHandler");
+        } finally {
+            XmlUtil.recycleSAXParser(reborrowed);
+        }
+    }
+
+    @Test
+    public void testWriteCharactersToStringBuilderDoesNotDeclareUncheckedIOExceptionAndDeadJaxbSlotOverloadRemoved() throws Exception {
+        final java.lang.reflect.Method[] overloads = { XmlUtil.class.getMethod("writeCharacters", char[].class, StringBuilder.class),
+                XmlUtil.class.getMethod("writeCharacters", char[].class, int.class, int.class, StringBuilder.class),
+                XmlUtil.class.getMethod("writeCharacters", String.class, StringBuilder.class),
+                XmlUtil.class.getMethod("writeCharacters", String.class, int.class, int.class, StringBuilder.class) };
+
+        for (final java.lang.reflect.Method overload : overloads) {
+            for (final Class<?> exceptionType : overload.getExceptionTypes()) {
+                assertFalse(com.landawn.abacus.exception.UncheckedIOException.class.equals(exceptionType),
+                        () -> overload.toGenericString() + " should not declare UncheckedIOException");
+            }
+        }
+
+        assertThrows(NoSuchMethodException.class, () -> XmlUtil.JaxbContextSlot.class.getDeclaredMethod("get", Throwables.Supplier.class));
+    }
+
+    @Test
+    public void testGetAttributeTypeResolvesAllowlistedShortNamesAndCapsArrayDimensionsAndAstNodes() throws Exception {
+        final org.w3c.dom.Document doc = XmlUtil.createDOMParser()
+                .parse(new org.xml.sax.InputSource(new java.io.StringReader(
+                        "<root><ht type=\"Hashtable&lt;String, Integer&gt;\"/><cow type=\"CopyOnWriteArrayList&lt;String&gt;\"/><loc type=\"Locale[]\"/></root>")));
+        final org.w3c.dom.Element root = doc.getDocumentElement();
+        final org.w3c.dom.NodeList children = root.getChildNodes();
+
+        assertEquals(java.util.Hashtable.class, XmlUtil.getAttributeTypeClass(children.item(0)));
+        assertTrue(XmlUtil.getAttributeType(children.item(0)).isMap());
+        assertEquals(java.util.concurrent.CopyOnWriteArrayList.class, XmlUtil.getAttributeTypeClass(children.item(1)));
+        assertTrue(XmlUtil.getAttributeType(children.item(1)).isCollection());
+        assertEquals(java.util.Locale[].class, XmlUtil.getAttributeTypeClass(children.item(2)));
+
+        final String deepArrays = "int" + "[]".repeat(5000);
+        assertFalse(XmlUtil.isResolvableXmlTypeAttributeName(deepArrays));
+        final org.w3c.dom.Element deepElem = doc.createElement("deep");
+        deepElem.setAttribute("type", deepArrays);
+        org.junit.jupiter.api.Assertions.assertNull(XmlUtil.getAttributeType(deepElem));
+
+        String wideMap = "String";
+        for (int i = 0; i < 6; i++) {
+            wideMap = "Map<" + wideMap + ", " + wideMap + ">";
+        }
+        assertFalse(XmlUtil.isResolvableXmlTypeAttributeName(wideMap));
     }
 }

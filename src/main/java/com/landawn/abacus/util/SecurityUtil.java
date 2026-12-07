@@ -19,7 +19,7 @@ package com.landawn.abacus.util;
  *
  * <p>This class provides no validation, cryptography, access control, or other security
  * guarantees and must not be used as a security boundary. It is retained as a
- * non-instantiable public type for compatibility.
+ * non-instantiable public type for compatibility.</p>
  */
 public final class SecurityUtil {//NOSONAR
 

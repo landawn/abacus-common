@@ -650,4 +650,43 @@ public class TypeAttrParserTest extends TestBase {
     public void testNewInstanceRejectsNonClassArgument() {
         assertThrows(IllegalArgumentException.class, () -> TypeAttrParser.newInstance(TypeAndArrayArgs.class, "TypeAndArrayArgs<T>", "notAClass", 1));
     }
+
+    @Test
+    public void testParseRejectsMalformedMemberClassNamesInParameterizedOwnerType() {
+        for (final String malformed : new String[] { "Owner<String>.[](1)", "Owner<String>.[]<Integer>", "Owner<String>.[3]", "Owner<String>.Member[3]",
+                "Owner<String>.Member[", "Owner<String>.Member]", "Owner<String>.Member[](1)", "Owner<String>.Member,Other",
+                "Owner<String>.Member\"quote\"" }) {
+            assertThrows(IllegalArgumentException.class, () -> TypeAttrParser.parse(malformed), malformed);
+        }
+
+        final TypeAttrParser memberArray = TypeAttrParser.parse("Owner<String>.Member[][]");
+        assertEquals("Owner.Member[][]", memberArray.getClassName());
+        assertArrayEquals(new String[0], memberArray.getTypeParameters());
+        assertArrayEquals(new String[0], memberArray.getParameters());
+
+        final TypeAttrParser unparameterizedMiddle = TypeAttrParser.parse("Outer<String>.Middle.Inner<Integer>(16, 0.75f)");
+        assertEquals("Outer.Middle.Inner", unparameterizedMiddle.getClassName());
+        assertArrayEquals(new String[] { "Integer" }, unparameterizedMiddle.getTypeParameters());
+        assertArrayEquals(new String[] { "16", "0.75f" }, unparameterizedMiddle.getParameters());
+    }
+
+    @Test
+    public void testQuotedDelimitersInsideConstructorArguments() {
+        final TypeAttrParser parsed = TypeAttrParser.parse("String(\"a>b<c\", \")(\")");
+        assertEquals("String", parsed.getClassName());
+        assertArrayEquals(new String[0], parsed.getTypeParameters());
+        assertArrayEquals(new String[] { "a>b<c", ")(" }, parsed.getParameters());
+    }
+
+    @Test
+    public void testNewInstanceMissingConstructorOnLocalClassUsesClassNameInsteadOfNull() {
+        class LocalOnlyNoArg {
+            LocalOnlyNoArg() {
+            }
+        }
+
+        final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+                () -> TypeAttrParser.newInstance(LocalOnlyNoArg.class, "LocalOnlyNoArg(arg)"));
+        Assertions.assertTrue(ex.getMessage().endsWith(LocalOnlyNoArg.class.getName()), ex.getMessage());
+    }
 }

@@ -31,8 +31,9 @@
  * for backend adapters and is not the usual extension point.</p>
  *
  * <p>{@link Logger} supports TRACE through ERROR, SLF4J-style {@code {}} and printf {@code %s}
- * placeholders, up to seven substitution arguments, {@link java.util.function.Supplier}-based lazy
- * messages, and both {@code (Throwable, String)} and {@code (String, Throwable)} parameter orders.</p>
+ * placeholders, fixed-arity overloads for up to seven substitution arguments (up to three with a
+ * leading {@code Throwable}), {@link java.util.function.Supplier}-based lazy messages, and both
+ * {@code (Throwable, String)} and {@code (String, Throwable)} parameter orders.</p>
  *
  * @see LoggerFactory
  * @see Logger

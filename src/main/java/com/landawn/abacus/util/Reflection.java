@@ -14,16 +14,31 @@
 
 package com.landawn.abacus.util;
 
+import java.lang.reflect.AccessibleObject;
+import java.lang.reflect.Array;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Executable;
 import java.lang.reflect.Field;
+import java.lang.reflect.GenericArrayType;
+import java.lang.reflect.GenericSignatureFormatError;
 import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.MalformedParameterizedTypeException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.lang.reflect.ParameterizedType;
+import java.lang.reflect.Type;
+import java.lang.reflect.TypeVariable;
+import java.lang.reflect.WildcardType;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -94,6 +109,44 @@ public final class Reflection<T> {
 
     private static final Logger logger = LoggerFactory.getLogger(Reflection.class);
 
+    private static final Module SELF_MODULE = Reflection.class.getModule();
+
+    /**
+     * Whether {@code type} (and every enclosing class, if nested) is {@code public} and in a package exported to
+     * {@link #SELF_MODULE}. Kept independent of {@code ReflectASM} so standard reflection works even when the
+     * optional ReflectASM classes are absent or broken.
+     */
+    private static final ClassValue<Boolean> PUBLIC_READABLE_TYPES = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(final Class<?> type) {
+            final Module targetModule = type.getModule();
+
+            if (!SELF_MODULE.canRead(targetModule) || !targetModule.isExported(type.getPackageName(), SELF_MODULE)) {
+                return false;
+            }
+
+            try {
+                for (Class<?> current = type; current != null; current = current.getEnclosingClass()) {
+                    if (!Modifier.isPublic(current.getModifiers())) {
+                        return false;
+                    }
+                }
+            } catch (final LinkageError e) {
+                return false;
+            }
+
+            return true;
+        }
+    };
+
+    private static void ensureAccessible(final AccessibleObject member, final Class<?> declaringClass, final int modifiers, final boolean writeFinal) {
+        if (!writeFinal && Modifier.isPublic(modifiers) && PUBLIC_READABLE_TYPES.get(declaringClass)) {
+            return;
+        }
+
+        ClassUtil.setAccessibleQuietly(member, true);
+    }
+
     /**
      * Names of fields, per reflected class, for which the ReflectASM fast path cannot be used: either the
      * generated accessor failed to link, or ReflectASM does not expose the resolved field at all (a private
@@ -112,7 +165,7 @@ public final class Reflection<T> {
         }
     };
 
-    /** Guards the one-shot warning in {@link #disableAsmFieldFastPath(String, LinkageError)}. */
+    /** Guards the one-shot warning in {@link #disableAsmFieldFastPath(String, Throwable)}. */
     private static final AtomicBoolean asmFieldFallbackWarned = new AtomicBoolean();
 
     /** Field metadata cache whose entries are scoped to, and reclaimed with, their declaring class. */
@@ -261,7 +314,7 @@ public final class Reflection<T> {
         }
 
         final Constructor<T> constructor = getDeclaredConstructor(cls, getTypes(arguments));
-        ClassUtil.setAccessibleQuietly(constructor, true);
+        ensureAccessible(constructor, cls, constructor.getModifiers(), false);
 
         return new Reflection<>(cls, ClassUtil.invokeConstructor(constructor, arguments));
     }
@@ -284,7 +337,7 @@ public final class Reflection<T> {
 
     /**
      * Returns the value of the specified field from the target instance.
-     * If ReflectASM is available, it will be used for better performance for a public field whose owner and
+     * If ReflectASM is available, it will be used for better performance for a public, non-static field whose owner and
      * declaring class are public and exported to all modules at runtime; any other field uses standard reflection.
      * A field declared in a subclass takes precedence over a field with the same name in a superclass,
      * including when the subclass field is private.
@@ -297,36 +350,34 @@ public final class Reflection<T> {
      *
      * @param <V> the value type
      * @param fieldName the name of the field to get
-     * @return the value of the field
+     * @return the value of the field, or {@code null} if the field value is {@code null}
      * @throws IllegalArgumentException if {@code fieldName} is {@code null}
      * @throws RuntimeException if the field doesn't exist or cannot be accessed.
      * @throws NullPointerException if the resolved member requires an instance but this reflection object was created from a class without constructing an instance
      */
+    @MayReturnNull
     public <V> V get(final String fieldName) throws IllegalArgumentException, RuntimeException, NullPointerException {
         N.checkArgNotNull(fieldName, cs.fieldName);
 
         try {
             final Field field = getField(fieldName);
 
-            if (reflectASM != null && isAsmLinkable(field, false) && !asmUnreachableFields.get(cls).contains(fieldName)) {
+            if (instance != null && reflectASM != null && isAsmLinkable(field, false) && !asmUnreachableFields.get(cls).contains(fieldName)) {
                 try {
                     return reflectASM.get(field);
                 } catch (final IllegalArgumentException e) {
-                    // isAsmLinkable already keeps non-public fields away; ReflectASM's table can still lack this
-                    // public field (a static one, or one hidden by a same-named field), and the resolved field is
-                    // then read below. The rejection happens before any access, but building it costs
-                    // microseconds (about 50x a plain reflective read) on every call, so it is memoized silently.
+                    // isAsmLinkable already keeps non-public and static fields away; ReflectASM's table can still lack
+                    // this public field (e.g. one hidden by a same-named field), and the resolved field is then read
+                    // below. Memoizing avoids paying the exception-construction cost on every subsequent access.
                     asmUnreachableFields.get(cls).add(fieldName);
-                } catch (final LinkageError e) {
-                    // The generated accessor failed to link (e.g. an incomplete ReflectASM deployment; expected
-                    // access restrictions are filtered out by isAsmLinkable); the read has no side effect, so
-                    // retrying it with standard reflection is safe. Memoized: re-raising the resolution failure
-                    // costs microseconds per call, which is far slower than the fallback itself.
+                } catch (final RuntimeException | LinkageError e) {
+                    // The generated accessor failed to define/link (e.g. hidden class or incomplete ReflectASM
+                    // deployment); the read has no side effect, so retrying it with standard reflection is safe.
                     disableAsmFieldFastPath(fieldName, e);
                 }
             }
 
-            ClassUtil.setAccessibleQuietly(field, true);
+            ensureAccessible(field, field.getDeclaringClass(), field.getModifiers(), false);
 
             return (V) field.get(instance);
         } catch (NoSuchFieldException | SecurityException | IllegalArgumentException | IllegalAccessException e) {
@@ -336,7 +387,7 @@ public final class Reflection<T> {
 
     /**
      * Sets the value of the specified field in the target instance.
-     * If ReflectASM is available, it will be used for better performance for a public, non-final field of a
+     * If ReflectASM is available, it will be used for better performance for a public, non-static, non-final field of a
      * public type on a public class, with the owner, declaring class and field type exported to all modules at
      * runtime; any other field is written with standard reflection.
      * A field declared in a subclass takes precedence over a field with the same name in a superclass.
@@ -359,7 +410,8 @@ public final class Reflection<T> {
      * @param fieldName the name of the field to set
      * @param value the value to set
      * @return this Reflection instance for method chaining
-     * @throws IllegalArgumentException if {@code fieldName} is {@code null}, or if {@code value} is {@code null} for a primitive field
+     * @throws IllegalArgumentException if {@code fieldName} is {@code null}, if {@code value} is {@code null} for a
+     *         primitive field, or if {@code value} cannot be converted to the field's type
      * @throws RuntimeException if the field doesn't exist or cannot be accessed.
      * @throws NullPointerException if the resolved member requires an instance but this reflection object was created from a class without constructing an instance
      */
@@ -372,29 +424,27 @@ public final class Reflection<T> {
             // A null for a primitive field goes straight to standard reflection, which rejects it with
             // IllegalArgumentException; the generated accessor would fail its unboxing with a
             // NullPointerException instead, so the exception type depended on the field's visibility.
-            if (reflectASM != null && isAsmLinkable(field, true) && !asmUnreachableFields.get(cls).contains(fieldName)
+            if (instance != null && reflectASM != null && isAsmLinkable(field, true) && !asmUnreachableFields.get(cls).contains(fieldName)
                     && (value != null || !field.getType().isPrimitive())) {
                 try {
                     reflectASM.set(field, value);
                     return this;
                 } catch (final IllegalArgumentException e) {
-                    // isAsmLinkable already keeps non-public and final fields away; ReflectASM's table can still lack
-                    // this public field (a static one, or one hidden by a same-named field). The rejection happens
-                    // before any store, but building it costs microseconds on every call, so it is memoized silently.
+                    // isAsmLinkable already keeps non-public, static, and final fields away; ReflectASM's table can
+                    // still lack this public field (e.g. one hidden by a same-named field). Memoize silently.
                     asmUnreachableFields.get(cls).add(fieldName);
                 } catch (final ClassCastException e) {
                     // Reflection also supports unboxing followed by primitive widening. Not memoized: this
                     // failure depends on the value, not on the field.
-                } catch (final LinkageError e) {
-                    // The generated accessor failed to link (e.g. an incomplete ReflectASM deployment);
-                    // the JVM rejects the write at resolution time, before any store, so retrying it with
-                    // standard reflection is safe. Memoized: re-raising the resolution failure costs
-                    // microseconds per call, which is far slower than the fallback itself.
+                } catch (final RuntimeException | LinkageError e) {
+                    // The generated accessor failed to define/link before any store, so retrying with standard
+                    // reflection is safe.
                     disableAsmFieldFastPath(fieldName, e);
                 }
             }
 
-            ClassUtil.setAccessibleQuietly(field, true);
+            final int fieldModifiers = field.getModifiers();
+            ensureAccessible(field, field.getDeclaringClass(), fieldModifiers, Modifier.isFinal(fieldModifiers));
 
             field.set(instance, value); //NOSONAR
         } catch (NoSuchFieldException | SecurityException | IllegalArgumentException | IllegalAccessException e) {
@@ -407,7 +457,7 @@ public final class Reflection<T> {
     /**
      * Whether a generated field accessor can reach {@code field} at all. The accessor is normally defined by a
      * separate class loader, and so in a different runtime package than the reflected class: it can link only
-     * against a public field of a public class, and a write additionally needs a non-final field of a public type
+     * against a public non-static field of a public class, and a write additionally needs a non-final field of a public type
      * (the accessor casts the value to it). The owner, declaring class and cast type must also be exported to all
      * modules at runtime. Any other field goes straight to standard reflection, so an expected
      * access restriction is neither attempted nor reported as the linkage failure of a broken deployment.
@@ -419,8 +469,9 @@ public final class Reflection<T> {
     private boolean isAsmLinkable(final Field field, final boolean write) {
         final int modifiers = field.getModifiers();
 
-        return ReflectASM.isAsmAccessibleType(cls) && ReflectASM.isAsmAccessibleType(field.getDeclaringClass()) && Modifier.isPublic(modifiers)
-                && (!write || !Modifier.isFinal(modifiers) && ReflectASM.isAsmAccessibleType(field.getType()));
+        return !Modifier.isStatic(modifiers) && Modifier.isPublic(modifiers) && ReflectASM.isAsmAccessibleType(cls)
+                && ReflectASM.isAsmAccessibleType(field.getDeclaringClass())
+                && (!write || (!Modifier.isFinal(modifiers) && ReflectASM.isAsmAccessibleType(field.getType())));
     }
 
     /**
@@ -431,9 +482,9 @@ public final class Reflection<T> {
      * produces. It is emitted from here, never from this class's initializer.
      *
      * @param fieldName the field whose generated accessor failed to link
-     * @param e the linkage failure, logged as the cause of the one-shot warning
+     * @param e the linkage or accessor-generation failure, logged as the cause of the one-shot warning
      */
-    private void disableAsmFieldFastPath(final String fieldName, final LinkageError e) {
+    private void disableAsmFieldFastPath(final String fieldName, final Throwable e) {
         asmUnreachableFields.get(cls).add(fieldName);
 
         if (asmFieldFallbackWarned.compareAndSet(false, true)) {
@@ -475,11 +526,13 @@ public final class Reflection<T> {
      * @param <V> the value type
      * @param methodName the name of the method to invoke
      * @param arguments the arguments to pass to the method
-     * @return the result of the method invocation
+     * @return the result of the method invocation, or {@code null} if the method has a {@code void} return type or returns {@code null}
      * @throws IllegalArgumentException if {@code methodName} is {@code null}
      * @throws RuntimeException if the method doesn't exist or invocation fails.
      * @throws NullPointerException if the resolved member requires an instance but this reflection object was created from a class without constructing an instance
+     * @throws Error if the invoked method throws an {@link Error}
      */
+    @MayReturnNull
     public final <V> V invoke(final String methodName, final Object... arguments) throws IllegalArgumentException, RuntimeException, NullPointerException {
         N.checkArgNotNull(methodName, cs.methodName);
 
@@ -496,11 +549,11 @@ public final class Reflection<T> {
         } else {
             try {
                 final Method method = getDeclaredMethod(cls, methodName, getTypes(arguments));
-                ClassUtil.setAccessibleQuietly(method, true);
+                ensureAccessible(method, method.getDeclaringClass(), method.getModifiers(), false);
 
                 return (V) method.invoke(instance, arguments);
             } catch (SecurityException | IllegalArgumentException | IllegalAccessException | InvocationTargetException e) {
-                throw ExceptionUtil.toRuntimeException(e, true);
+                throw ExceptionUtil.toRuntimeException(e, true, true);
             }
         }
     }
@@ -529,19 +582,11 @@ public final class Reflection<T> {
      * @throws IllegalArgumentException if {@code methodName} is {@code null}
      * @throws RuntimeException if the method doesn't exist or invocation fails
      * @throws NullPointerException if the resolved member requires an instance but this reflection object was created from a class without constructing an instance
+     * @throws Error if the invoked method throws an {@link Error}
      */
     public final Reflection<T> call(final String methodName, final Object... arguments)
             throws IllegalArgumentException, RuntimeException, NullPointerException {
-        N.checkArgNotNull(methodName, cs.methodName);
-
-        final int asmMethodIndex = reflectASM == null ? -1 : reflectASM.invocableMethodIndex(methodName, arguments);
-
-        if (asmMethodIndex >= 0) {
-            reflectASM.invokeMethodAt(asmMethodIndex, arguments);
-        } else {
-            // Falls back to standard reflection for private/inherited members (see invoke(String, Object...)).
-            invoke(methodName, arguments);
-        }
+        invoke(methodName, arguments);
 
         return this;
     }
@@ -579,7 +624,11 @@ public final class Reflection<T> {
                 field = cls.getField(fieldName);
             }
 
-            fieldPool.put(fieldName, field);
+            final Field existing = fieldPool.putIfAbsent(fieldName, field);
+
+            if (existing != null) {
+                field = existing;
+            }
         }
 
         return field;
@@ -622,10 +671,8 @@ public final class Reflection<T> {
                 final List<Constructor<?>> compatibleConstructors = new ArrayList<>();
 
                 for (final Constructor<?> constructor : targetClass.getDeclaredConstructors()) {
-                    final Class<?>[] paramTypes = constructor.getParameterTypes();
-
-                    //noinspection ConstantValue
-                    if (paramTypes != null && paramTypes.length == argTypes.length) {
+                    if (constructor.getParameterCount() == argTypes.length) {
+                        final Class<?>[] paramTypes = constructor.getParameterTypes();
                         boolean allMatch = true;
 
                         for (int i = 0, len = paramTypes.length; i < len; i++) {
@@ -652,7 +699,11 @@ public final class Reflection<T> {
             // The key pins its argument types for as long as the target class lives, so cache only a key
             // that cannot outlive it: the declared signature itself, or types that add no new class loader.
             if (Arrays.equals(argTypes, result.getParameterTypes()) || isCacheableKey(targetClass, argTypes)) {
-                constructorPool.put(key, result);
+                final Constructor<?> existing = constructorPool.putIfAbsent(key, result);
+
+                if (existing != null) {
+                    result = existing;
+                }
             }
         }
 
@@ -696,21 +747,126 @@ public final class Reflection<T> {
         if (result == null) {
             Class<?> current = targetClass;
             final List<Method> compatibleMethods = new ArrayList<>();
+            List<Class<?>[]> erasedBridgeSignatures = null;
 
             while (result == null && current != null) {
                 if (!hasNullArgType(argTypes)) {
                     try {
-                        result = current.getDeclaredMethod(methodName, argTypes);
+                        final Method candidate = current.getDeclaredMethod(methodName, argTypes);
+
+                        if (classifyShadowedBridge(candidate) == 0 && !isOverriddenByErasedBridge(candidate, erasedBridgeSignatures)) {
+                            result = candidate;
+                        }
                     } catch (final NoSuchMethodException e) {
                         // Fall back to compatible method search below.
                     }
                 }
 
                 if (result == null) {
-                    for (final Method method : current.getDeclaredMethods()) {
-                        final Class<?>[] paramTypes = method.getParameterTypes();
+                    List<Class<?>[]> nextErasedSignatures = erasedBridgeSignatures;
 
-                        if (method.getName().equals(methodName) && paramTypes.length == argTypes.length) {
+                    for (final Method method : current.getDeclaredMethods()) {
+                        if (method.getName().equals(methodName) && method.getParameterCount() == argTypes.length) {
+                            final int bridgeKind = classifyShadowedBridge(method);
+
+                            if (bridgeKind > 0) {
+                                if (bridgeKind == 2) {
+                                    // Copy lazily so erased signatures recorded at this level do not hide siblings
+                                    // declared on the same class.
+                                    if (nextErasedSignatures == erasedBridgeSignatures) {
+                                        nextErasedSignatures = erasedBridgeSignatures == null ? new ArrayList<>(2) : new ArrayList<>(erasedBridgeSignatures);
+                                    }
+
+                                    nextErasedSignatures.add(method.getParameterTypes());
+                                }
+
+                                continue;
+                            }
+
+                            if (isOverriddenByErasedBridge(method, erasedBridgeSignatures)) {
+                                continue;
+                            }
+
+                            final Class<?>[] paramTypes = method.getParameterTypes();
+                            boolean allMatch = true;
+
+                            for (int i = 0, len = paramTypes.length; i < len; i++) {
+                                if (!isParameterCompatible(paramTypes[i], argTypes[i])) {
+                                    allMatch = false;
+                                    break;
+                                }
+                            }
+
+                            if (allMatch) {
+                                compatibleMethods.add(method);
+                            }
+                        }
+                    }
+
+                    erasedBridgeSignatures = nextErasedSignatures;
+                }
+
+                current = current.getSuperclass();
+            }
+
+            if (result == null && !hasNullArgType(argTypes)) {
+                try {
+                    // Public methods inherited from interfaces (default methods) are not declared
+                    // in any superclass; Class.getMethod() resolves them.
+                    final Method candidate = targetClass.getMethod(methodName, argTypes);
+
+                    if (classifyShadowedBridge(candidate) == 0 && !isOverriddenByErasedBridge(candidate, erasedBridgeSignatures)) {
+                        result = candidate;
+                    }
+                } catch (final NoSuchMethodException e) {
+                    // Interfaces implicitly inherit public Object methods even though Class.getMethod() omits them.
+                    if (targetClass.isInterface()) {
+                        try {
+                            final Method candidate = Object.class.getMethod(methodName, argTypes);
+
+                            if (!isOverriddenByErasedBridge(candidate, erasedBridgeSignatures)) {
+                                result = candidate;
+                            }
+                        } catch (final NoSuchMethodException ignored) {
+                            // handled below.
+                        }
+                    }
+                }
+            }
+
+            if (result == null) {
+                final boolean targetIsInterface = targetClass.isInterface();
+
+                // Class#getMethods also contributes public interface/default methods, which are
+                // absent from the declared-method walk above. Skip classes already scanned above.
+                for (final Method method : targetClass.getMethods()) {
+                    if ((targetIsInterface ? method.getDeclaringClass() == targetClass : !method.getDeclaringClass().isInterface())) {
+                        continue;
+                    }
+
+                    if (method.getName().equals(methodName) && method.getParameterCount() == argTypes.length && classifyShadowedBridge(method) == 0
+                            && !isOverriddenByErasedBridge(method, erasedBridgeSignatures)) {
+                        final Class<?>[] paramTypes = method.getParameterTypes();
+                        boolean allMatch = true;
+
+                        for (int i = 0, len = paramTypes.length; i < len; i++) {
+                            if (!isParameterCompatible(paramTypes[i], argTypes[i])) {
+                                allMatch = false;
+                                break;
+                            }
+                        }
+
+                        if (allMatch) {
+                            compatibleMethods.add(method);
+                        }
+                    }
+                }
+
+                if (targetIsInterface) {
+                    for (final Method method : Object.class.getMethods()) {
+                        if (method.getName().equals(methodName) && method.getParameterCount() == argTypes.length
+                                && !isOverriddenByErasedBridge(method, erasedBridgeSignatures)) {
+                            final Class<?>[] paramTypes = method.getParameterTypes();
                             boolean allMatch = true;
 
                             for (int i = 0, len = paramTypes.length; i < len; i++) {
@@ -727,44 +883,6 @@ public final class Reflection<T> {
                     }
                 }
 
-                current = current.getSuperclass();
-            }
-
-            if (result == null) {
-                if (!hasNullArgType(argTypes)) {
-                    try {
-                        // Public methods inherited from interfaces (default methods) are not declared
-                        // in any superclass; Class.getMethod() resolves them.
-                        result = targetClass.getMethod(methodName, argTypes);
-                    } catch (final NoSuchMethodException e) {
-                        // ignore - handled below.
-                    }
-                }
-            }
-
-            if (result == null) {
-                // Class#getMethods also contributes public interface/default methods, which are
-                // absent from the declared-method walk above. Duplicate overridden signatures are
-                // removed by selectMostSpecific while preserving the subclass declaration.
-                for (final Method method : targetClass.getMethods()) {
-                    final Class<?>[] paramTypes = method.getParameterTypes();
-
-                    if (method.getName().equals(methodName) && paramTypes.length == argTypes.length) {
-                        boolean allMatch = true;
-
-                        for (int i = 0, len = paramTypes.length; i < len; i++) {
-                            if (!isParameterCompatible(paramTypes[i], argTypes[i])) {
-                                allMatch = false;
-                                break;
-                            }
-                        }
-
-                        if (allMatch) {
-                            compatibleMethods.add(method);
-                        }
-                    }
-                }
-
                 result = selectMostSpecific(compatibleMethods, argTypes,
                         "method " + targetClass.getName() + "." + methodName + " with parameter types: " + N.toString(argTypes));
             }
@@ -773,18 +891,295 @@ public final class Reflection<T> {
                 throw new RuntimeException("No method found by name: " + methodName + " with parameter types: " + N.toString(argTypes));
             }
 
-            if (argsMethodPool == null) {
-                argsMethodPool = methodPool.computeIfAbsent(methodName, k -> new ConcurrentHashMap<>());
-            }
-
             // The key pins its argument types for as long as the target class lives, so cache only a key
             // that cannot outlive it: the declared signature itself, or types that add no new class loader.
             if (Arrays.equals(argTypes, result.getParameterTypes()) || isCacheableKey(targetClass, argTypes)) {
-                argsMethodPool.put(key, result);
+                if (argsMethodPool == null) {
+                    argsMethodPool = methodPool.computeIfAbsent(methodName, k -> new ConcurrentHashMap<>());
+                }
+
+                final Method existing = argsMethodPool.putIfAbsent(key, result);
+
+                if (existing != null) {
+                    result = existing;
+                }
             }
         }
 
         return result;
+    }
+
+    /** Cached bridge classifications per declaring class so bridge analysis runs at most once per class. */
+    private static final ClassValue<Map<Method, Integer>> BRIDGE_CLASSIFICATIONS = new ClassValue<>() {
+        @Override
+        protected Map<Method, Integer> computeValue(final Class<?> type) {
+            final Method[] declaredMethods = type.getDeclaredMethods();
+            Map<Method, Integer> result = null;
+
+            for (final Method method : declaredMethods) {
+                if (method.isBridge()) {
+                    if (result == null) {
+                        result = new HashMap<>(4);
+                    }
+
+                    result.put(method, computeBridgeClassification(method, declaredMethods));
+                }
+            }
+
+            return result == null ? Collections.emptyMap() : result;
+        }
+    };
+
+    /**
+     * Classifies synthetic bridge methods so generic-erasure and covariant-return bridges do not masquerade as
+     * independent overloads while visibility bridges (such as {@code StringBuilder.charAt(int)}) remain available:
+     * returns {@code 1} for a covariant-return bridge, {@code 2} for a parameter-erasure bridge, or {@code 0}
+     * when {@code method} is not a shadowed bridge.
+     */
+    private static int classifyShadowedBridge(final Method method) {
+        if (!method.isBridge()) {
+            return 0;
+        }
+
+        final Integer cached = BRIDGE_CLASSIFICATIONS.get(method.getDeclaringClass()).get(method);
+        return cached == null ? 0 : cached;
+    }
+
+    private static int computeBridgeClassification(final Method method, final Method[] declaredMethods) {
+        final Class<?>[] bridgeParams = method.getParameterTypes();
+        final Class<?> bridgeReturn = method.getReturnType();
+        final String name = method.getName();
+
+        // Fast check for covariant-return bridges sharing exact parameter types before any generic hierarchy walk.
+        for (final Method sibling : declaredMethods) {
+            final int mods = sibling.getModifiers();
+
+            if (!sibling.isBridge() && !Modifier.isPrivate(mods) && !Modifier.isStatic(mods) && sibling.getName().equals(name)
+                    && sibling.getParameterCount() == bridgeParams.length && bridgeReturn.isAssignableFrom(sibling.getReturnType())
+                    && Arrays.equals(bridgeParams, sibling.getParameterTypes())) {
+                return 1;
+            }
+        }
+
+        int classification = 0;
+
+        for (final Method sibling : declaredMethods) {
+            final int mods = sibling.getModifiers();
+
+            if (!sibling.isBridge() && !Modifier.isPrivate(mods) && !Modifier.isStatic(mods) && sibling.getName().equals(name)
+                    && sibling.getParameterCount() == bridgeParams.length) {
+                final Class<?>[] siblingParams = sibling.getParameterTypes();
+
+                // Do not pre-reject siblings whose erased parameter or return types are unrelated by direct
+                // assignability: intersection-bound generic overrides (e.g. Base<T extends A & B> vs
+                // Sub<U extends B & A>) erase to unrelated interfaces A and B.
+                if (isParameterErasureBridgeFor(method, bridgeParams, siblingParams, sibling.getReturnType())) {
+                    if (Arrays.equals(bridgeParams, siblingParams)) {
+                        return 1;
+                    }
+
+                    classification = 2;
+                }
+            }
+        }
+
+        return classification;
+    }
+
+    private static boolean isParameterErasureBridgeFor(final Method bridge, final Class<?>[] bridgeParams, final Class<?>[] siblingParams,
+            final Class<?> siblingReturn) {
+        final Class<?> declaringClass = bridge.getDeclaringClass();
+        final String name = bridge.getName();
+        final Class<?> bridgeReturn = bridge.getReturnType();
+        final Map<TypeVariable<?>, Type> typeVarMap = new HashMap<>();
+        final Deque<Class<?>> queue = new ArrayDeque<>();
+        final Set<Class<?>> visited = new HashSet<>();
+
+        enqueueSupertypes(declaringClass, typeVarMap, queue, visited);
+
+        while (!queue.isEmpty()) {
+            final Class<?> superClass = queue.poll();
+
+            for (final Method superMethod : superClass.getDeclaredMethods()) {
+                final int sMods = superMethod.getModifiers();
+
+                if (superMethod.isBridge() || Modifier.isPrivate(sMods) || Modifier.isStatic(sMods)) {
+                    continue;
+                }
+
+                if (!Modifier.isPublic(sMods) && !Modifier.isProtected(sMods)
+                        && !Objects.equals(declaringClass.getPackageName(), superClass.getPackageName())) {
+                    continue;
+                }
+
+                if (!superMethod.getName().equals(name) || superMethod.getParameterCount() != bridgeParams.length
+                        || !superMethod.getReturnType().isAssignableFrom(bridgeReturn) || !Arrays.equals(superMethod.getParameterTypes(), bridgeParams)) {
+                    continue;
+                }
+
+                final Type[] genericParams;
+                final Type genericReturn;
+
+                try {
+                    genericParams = superMethod.getGenericParameterTypes();
+                    genericReturn = superMethod.getGenericReturnType();
+                } catch (final GenericSignatureFormatError | TypeNotPresentException | MalformedParameterizedTypeException e) {
+                    continue;
+                }
+
+                if (genericParams.length != siblingParams.length) {
+                    continue;
+                }
+
+                if (!bridgeReturn.isAssignableFrom(siblingReturn) && !resolveErasedType(genericReturn, typeVarMap).isAssignableFrom(siblingReturn)) {
+                    continue;
+                }
+
+                boolean allMatch = true;
+
+                for (int i = 0; i < siblingParams.length; i++) {
+                    if (resolveErasedType(genericParams[i], typeVarMap) != siblingParams[i]) {
+                        allMatch = false;
+                        break;
+                    }
+                }
+
+                if (allMatch) {
+                    return true;
+                }
+            }
+
+            enqueueSupertypes(superClass, typeVarMap, queue, visited);
+        }
+
+        return false;
+    }
+
+    private static void enqueueSupertypes(final Class<?> type, final Map<TypeVariable<?>, Type> typeVarMap, final Deque<Class<?>> queue,
+            final Set<Class<?>> visited) {
+        try {
+            enqueueSupertype(type.getGenericSuperclass(), typeVarMap, queue, visited);
+        } catch (final GenericSignatureFormatError | TypeNotPresentException | MalformedParameterizedTypeException e) {
+            enqueueSupertype(type.getSuperclass(), typeVarMap, queue, visited);
+        }
+
+        try {
+            for (final Type iface : type.getGenericInterfaces()) {
+                enqueueSupertype(iface, typeVarMap, queue, visited);
+            }
+        } catch (final GenericSignatureFormatError | TypeNotPresentException | MalformedParameterizedTypeException e) {
+            for (final Class<?> iface : type.getInterfaces()) {
+                enqueueSupertype(iface, typeVarMap, queue, visited);
+            }
+        }
+    }
+
+    private static void enqueueSupertype(final Type superType, final Map<TypeVariable<?>, Type> typeVarMap, final Deque<Class<?>> queue,
+            final Set<Class<?>> visited) {
+        if (superType == null) {
+            return;
+        }
+
+        collectTypeArguments(superType, typeVarMap);
+
+        final Class<?> raw = superType instanceof Class<?> ? (Class<?>) superType
+                : (superType instanceof ParameterizedType && ((ParameterizedType) superType).getRawType() instanceof Class<?>
+                        ? (Class<?>) ((ParameterizedType) superType).getRawType()
+                        : null);
+
+        if (raw != null && raw != Object.class && visited.add(raw)) {
+            queue.add(raw);
+        }
+    }
+
+    private static void collectTypeArguments(final Type type, final Map<TypeVariable<?>, Type> typeVarMap) {
+        Type current = type;
+
+        while (current instanceof ParameterizedType) {
+            final ParameterizedType pt = (ParameterizedType) current;
+            final Type raw = pt.getRawType();
+
+            if (raw instanceof Class<?>) {
+                final TypeVariable<?>[] typeParams = ((Class<?>) raw).getTypeParameters();
+                final Type[] typeArgs = pt.getActualTypeArguments();
+
+                for (int i = 0, len = Math.min(typeParams.length, typeArgs.length); i < len; i++) {
+                    typeVarMap.putIfAbsent(typeParams[i], typeArgs[i]);
+                }
+            }
+
+            current = pt.getOwnerType();
+        }
+    }
+
+    private static Class<?> resolveErasedType(final Type type, final Map<TypeVariable<?>, Type> typeVarMap) {
+        Type current = type;
+        int arrayDims = 0;
+        Set<TypeVariable<?>> visited = null;
+
+        while (true) {
+            if (current instanceof Class<?>) {
+                Class<?> raw = (Class<?>) current;
+
+                while (arrayDims-- > 0) {
+                    raw = Array.newInstance(raw, 0).getClass();
+                }
+
+                return raw;
+            } else if (current instanceof ParameterizedType) {
+                current = ((ParameterizedType) current).getRawType();
+            } else if (current instanceof GenericArrayType) {
+                arrayDims++;
+                current = ((GenericArrayType) current).getGenericComponentType();
+            } else if (current instanceof TypeVariable<?>) {
+                final TypeVariable<?> tv = (TypeVariable<?>) current;
+
+                if (visited == null) {
+                    visited = new HashSet<>(4);
+                }
+
+                if (!visited.add(tv)) {
+                    current = Object.class;
+                    continue;
+                }
+
+                final Type mapped = typeVarMap.get(tv);
+
+                if (mapped != null) {
+                    current = mapped;
+                } else {
+                    final Type[] bounds = tv.getBounds();
+                    current = bounds.length > 0 ? bounds[0] : Object.class;
+                }
+            } else if (current instanceof WildcardType) {
+                final Type[] upperBounds = ((WildcardType) current).getUpperBounds();
+                current = upperBounds.length > 0 ? upperBounds[0] : Object.class;
+            } else {
+                current = Object.class;
+            }
+        }
+    }
+
+    private static boolean isOverriddenByErasedBridge(final Method method, final List<Class<?>[]> erasedBridgeSignatures) {
+        if (erasedBridgeSignatures == null) {
+            return false;
+        }
+
+        final int mods = method.getModifiers();
+
+        if (Modifier.isPrivate(mods) || Modifier.isStatic(mods)) {
+            return false;
+        }
+
+        final Class<?>[] paramTypes = method.getParameterTypes();
+
+        for (final Class<?>[] erased : erasedBridgeSignatures) {
+            if (Arrays.equals(paramTypes, erased)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -887,23 +1282,19 @@ public final class Reflection<T> {
         boolean strictlyMoreSpecific = false;
 
         for (int i = 0; i < candidateTypes.length; i++) {
-            if (candidateTypes[i].isPrimitive() && otherTypes[i].isPrimitive()) {
-                if (candidateTypes[i] == otherTypes[i]) {
-                    continue;
-                }
+            final Class<?> candidateType = candidateTypes[i];
+            final Class<?> otherType = otherTypes[i];
 
-                if (!isWideningPrimitiveConversion(candidateTypes[i], otherTypes[i])) {
+            if (candidateType == otherType) {
+                continue;
+            }
+
+            if (candidateType.isPrimitive() || otherType.isPrimitive()) {
+                if (!candidateType.isPrimitive() || !otherType.isPrimitive() || !isWideningPrimitiveConversion(candidateType, otherType)) {
                     return false;
                 }
 
                 strictlyMoreSpecific = true;
-                continue;
-            }
-
-            final Class<?> candidateType = wrap(candidateTypes[i]);
-            final Class<?> otherType = wrap(otherTypes[i]);
-
-            if (candidateType.equals(otherType)) {
                 continue;
             }
 

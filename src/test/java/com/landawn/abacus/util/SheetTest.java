@@ -15,6 +15,7 @@ import static org.junit.jupiter.api.Assertions.fail;
 import java.io.IOException;
 import java.io.StringWriter;
 import java.io.Writer;
+import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -30,11 +31,18 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Random;
+import java.util.RandomAccess;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 
+import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.util.NoCachingNoUpdating.DisposableObjArray;
 import com.landawn.abacus.util.Sheet.Cell;
 import com.landawn.abacus.util.Sheet.Point;
@@ -765,7 +773,8 @@ public class SheetTest extends SheetTestSupport {
     public void testEquals_InitializedAllNullVsUninitialized_ShouldBeEqual() {
         Sheet<String, String, Integer> uninit = new Sheet<>(rowKeys, columnKeys);
         Sheet<String, String, Integer> initAllNull = new Sheet<>(rowKeys, columnKeys);
-        // Force initialization by setting a cell to null (this triggers init() internally)
+        // Force real initialization by setting a non-null value first, then clearing back to null
+        initAllNull.set("row1", "col1", 1);
         initAllNull.set("row1", "col1", null);
         assertTrue(initAllNull.equals(uninit), "initialized all-null sheet should equal uninitialized sheet with same keys");
         assertTrue(uninit.equals(initAllNull), "equals should be symmetric");
@@ -823,7 +832,9 @@ public class SheetTest extends SheetTestSupport {
     public void testEquals_InitializedAllNullSheets_ShouldBeEqual() {
         Sheet<String, String, Integer> a = new Sheet<>(rowKeys, columnKeys);
         Sheet<String, String, Integer> b = new Sheet<>(rowKeys, columnKeys);
+        a.setAt(0, 0, 1);
         a.setAt(0, 0, null);
+        b.setAt(1, 1, 2);
         b.setAt(1, 1, null);
         assertEquals(a, b);
         assertEquals(a.hashCode(), b.hashCode());
@@ -3207,9 +3218,412 @@ public class SheetTest extends SheetTestSupport {
         checkAdvance(s.rows(0, 3, (i, a) -> a.length()), 3);
         checkAdvance(s.columns(0, 3), 3);
         checkAdvance(s.columns(0, 3, (i, a) -> a.length()), 3);
+        checkAdvance(s.rowMajorPoints(0, 3), 9);
+        checkAdvance(s.columnMajorPoints(0, 3), 9);
+        checkAdvance(s.rowMajorCells(0, 3), 9);
+        checkAdvance(s.columnMajorCells(0, 3), 9);
 
         final ObjIteratorEx<Integer> it = (ObjIteratorEx<Integer>) s.rowStreams(0, 1).first().get().iterator();
         it.advance(2);
         assertEquals(3, it.next());
+    }
+
+    @Test
+    public void testConcurrentReadsOnDeserializedFrozenSheet() throws Exception {
+        final int dim = 64;
+        final List<String> rKeys = new ArrayList<>(dim);
+        final List<String> cKeys = new ArrayList<>(dim);
+        final Integer[][] data = new Integer[dim][dim];
+
+        for (int i = 0; i < dim; i++) {
+            rKeys.add("r" + i);
+            cKeys.add("c" + i);
+            for (int j = 0; j < dim; j++) {
+                data[i][j] = i * 100 + j;
+            }
+        }
+
+        final Field rowMapField = Sheet.class.getDeclaredField("_rowKeyIndexMap");
+        final Field colMapField = Sheet.class.getDeclaredField("_columnKeyIndexMap");
+        rowMapField.setAccessible(true);
+        colMapField.setAccessible(true);
+
+        final int threads = 8;
+        final ExecutorService pool = Executors.newFixedThreadPool(threads);
+
+        try {
+            for (int round = 0; round < 10; round++) {
+                final Sheet<String, String, Integer> deserialized = Sheet.rows(rKeys, cKeys, data);
+                deserialized.freeze();
+                rowMapField.set(deserialized, null);
+                colMapField.set(deserialized, null);
+
+                final CyclicBarrier barrier = new CyclicBarrier(threads);
+                final List<Future<?>> futures = new ArrayList<>(threads);
+
+                for (int t = 0; t < threads; t++) {
+                    final int threadIdx = t;
+                    futures.add(pool.submit(() -> {
+                        barrier.await();
+                        for (int i = 0; i < dim; i++) {
+                            final int r = (i + threadIdx * 7) % dim;
+                            final int c = (i * 3 + threadIdx) % dim;
+                            assertEquals(Integer.valueOf(r * 100 + c), deserialized.get("r" + r, "c" + c));
+                        }
+                        assertEquals(dim, deserialized.rowValues("r" + (threadIdx % dim)).size());
+                        assertEquals(dim, deserialized.columnValues("c" + (threadIdx % dim)).size());
+                        return null;
+                    }));
+                }
+
+                for (final Future<?> f : futures) {
+                    f.get(30, TimeUnit.SECONDS);
+                }
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testSortByValuesRejectsDuplicateKeys() {
+        final Comparator<Object[]> cmp = (a, b) -> {
+            final int c0 = Integer.compare((Integer) a[0], (Integer) b[0]);
+            return c0 != 0 ? c0 : Integer.compare((Integer) a[1], (Integer) b[1]);
+        };
+
+        assertThrows(IllegalArgumentException.class, () -> sheet.sortRowsByColumnValues(Arrays.asList("col1", "col1"), cmp));
+        assertThrows(IllegalArgumentException.class, () -> sheet.sortColumnsByRowValues(Arrays.asList("row1", "row1"), cmp));
+
+        final Sheet<String, String, Integer> uninit = new Sheet<>(Arrays.asList("r1", "r2"), Arrays.asList("c1", "c2"));
+        assertThrows(IllegalArgumentException.class, () -> uninit.sortRowsByColumnValues(Arrays.asList("c1", "c1"), cmp));
+        assertThrows(IllegalArgumentException.class, () -> uninit.sortColumnsByRowValues(Arrays.asList("r1", "r1"), cmp));
+
+        final int[] k1 = { 1 };
+        final int[] k2 = { 1 };
+        final Sheet<int[], int[], Integer> arrayKeySheet = Sheet.rows(Arrays.asList(k1, k2), Arrays.asList(k1, k2), new Integer[][] { { 2, 1 }, { 1, 2 } });
+        assertThrows(IllegalArgumentException.class, () -> arrayKeySheet.sortRowsByColumnValues(Arrays.asList(k1, k1), cmp));
+        assertThrows(IllegalArgumentException.class, () -> arrayKeySheet.sortColumnsByRowValues(Arrays.asList(k1, k1), cmp));
+        assertDoesNotThrow(() -> arrayKeySheet.sortRowsByColumnValues(Arrays.asList(k1, k2), cmp));
+        assertEquals(Arrays.asList(k2, k1), new ArrayList<>(arrayKeySheet.rowKeySet()));
+    }
+
+    @Test
+    public void testRowValuesAndColumnValuesImplementRandomAccess() {
+        final ImmutableList<Integer> rv = sheet.rowValues("row1");
+        final ImmutableList<Integer> cv = sheet.columnValues("col1");
+
+        assertTrue(rv instanceof RandomAccess);
+        assertTrue(cv instanceof RandomAccess);
+        assertTrue(rv.subList(0, 2) instanceof RandomAccess);
+        assertTrue(cv.subList(0, 2) instanceof RandomAccess);
+        assertSame(rv, rv.reversed().reversed());
+        assertSame(cv, cv.reversed().reversed());
+
+        assertEquals(1, Collections.binarySearch(rv, 2));
+        assertEquals(1, Collections.binarySearch(cv, 4));
+    }
+
+    @Test
+    public void testRowsMapAndColumnsMapPreserveReorderedAxisOrder() {
+        final Sheet<String, String, Integer> s = Sheet.rows(Arrays.asList("r1", "r2", "r3"), Arrays.asList("c1", "c2"),
+                new Integer[][] { { 1, 2 }, { 3, 4 }, { 5, 6 } });
+        s.moveRow("r3", 0);
+        s.swapColumns("c1", "c2");
+
+        final Map<String, Map<String, Integer>> rm = s.rowsMap();
+        assertEquals(Arrays.asList("r3", "r1", "r2"), new ArrayList<>(rm.keySet()));
+        assertEquals(Arrays.asList("c2", "c1"), new ArrayList<>(rm.get("r3").keySet()));
+        assertEquals(Integer.valueOf(6), rm.get("r3").get("c2"));
+        assertEquals(Integer.valueOf(5), rm.get("r3").get("c1"));
+
+        final Map<String, Map<String, Integer>> cm = s.columnsMap();
+        assertEquals(Arrays.asList("c2", "c1"), new ArrayList<>(cm.keySet()));
+        assertEquals(Arrays.asList("r3", "r1", "r2"), new ArrayList<>(cm.get("c2").keySet()));
+        assertEquals(Integer.valueOf(4), cm.get("c2").get("r2"));
+
+        final Sheet<String, String, Integer> uninit = new Sheet<>(Arrays.asList("r1", "r2"), Arrays.asList("c1", "c2"));
+        uninit.moveRow("r2", 0);
+        assertEquals(Arrays.asList("r2", "r1"), new ArrayList<>(uninit.rowsMap().keySet()));
+        assertNull(uninit.rowsMap().get("r2").get("c1"));
+        assertNull(uninit.columnsMap().get("c1").get("r2"));
+    }
+
+    @Test
+    public void testPrintlnFailingWriterPreservesPrimaryExceptionAndToStringFailureWritesNoPrefix() {
+        final IOException firstFailure = new IOException("first write failure");
+        final Writer failingWriter = new Writer() {
+            private int calls = 0;
+
+            @Override
+            public void write(final char[] cbuf, final int off, final int len) throws IOException {
+                if (calls++ == 0) {
+                    throw firstFailure;
+                }
+                throw new IOException("secondary recycle flush failure");
+            }
+
+            @Override
+            public void flush() throws IOException {
+                if (calls++ == 0) {
+                    throw firstFailure;
+                }
+                throw new IOException("secondary flush failure");
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        final UncheckedIOException thrown = assertThrows(UncheckedIOException.class,
+                () -> sheet.println(sheet.rowKeySet(), sheet.columnKeySet(), "# ", failingWriter));
+        assertSame(firstFailure, thrown.getCause());
+
+        final IllegalStateException boom = new IllegalStateException("cell toString failed");
+        final Object badCell = new Object() {
+            @Override
+            public String toString() {
+                throw boom;
+            }
+        };
+
+        final Sheet<String, String, Object> badSheet = Sheet.rows(Arrays.asList("r1"), Arrays.asList("c1"), new Object[][] { { badCell } });
+        final StringBuilder sb = new StringBuilder();
+        assertSame(boom, assertThrows(IllegalStateException.class, () -> badSheet.println(badSheet.rowKeySet(), badSheet.columnKeySet(), "# ", sb)));
+        assertEquals("", sb.toString());
+
+        final StringWriter sw = new StringWriter();
+        assertSame(boom, assertThrows(IllegalStateException.class, () -> badSheet.println(badSheet.rowKeySet(), badSheet.columnKeySet(), "# ", sw)));
+        assertEquals("", sw.toString());
+    }
+
+    @Test
+    public void testForEachMidTraversalWritesObserved() {
+        final Sheet<String, String, Integer> rowMajorUninit = new Sheet<>(Arrays.asList("r1", "r2"), Arrays.asList("c1", "c2"));
+        final List<Integer> rowMajorSeen = new ArrayList<>();
+        rowMajorUninit.forEachRowMajor((r, c, v) -> {
+            rowMajorSeen.add(v);
+            if ("r1".equals(r) && "c1".equals(c)) {
+                rowMajorUninit.set("r2", "c2", 99);
+            }
+        });
+        assertEquals(Arrays.asList(null, null, null, 99), rowMajorSeen);
+
+        final Sheet<String, String, Integer> colMajorUninit = new Sheet<>(Arrays.asList("r1", "r2"), Arrays.asList("c1", "c2"));
+        final List<Integer> colMajorSeen = new ArrayList<>();
+        colMajorUninit.forEachColumnMajor((r, c, v) -> {
+            colMajorSeen.add(v);
+            if ("r1".equals(r) && "c1".equals(c)) {
+                colMajorUninit.set("r2", "c2", 77);
+            }
+        });
+        assertEquals(Arrays.asList(null, null, null, 77), colMajorSeen);
+
+        final Sheet<String, String, Integer> nonNullRowMajor = Sheet.rows(Arrays.asList("r1", "r2"), Arrays.asList("c1", "c2"),
+                new Integer[][] { { 1, null }, { null, null } });
+        final List<String> nonNullRowSeen = new ArrayList<>();
+        nonNullRowMajor.forEachNonNullRowMajor((r, c, v) -> {
+            nonNullRowSeen.add(r + ":" + c + "=" + v);
+            if ("r1".equals(r) && "c1".equals(c)) {
+                nonNullRowMajor.set("r2", "c2", 42);
+            }
+        });
+        assertEquals(Arrays.asList("r1:c1=1", "r2:c2=42"), nonNullRowSeen);
+
+        final Sheet<String, String, Integer> nonNullColMajor = Sheet.rows(Arrays.asList("r1", "r2"), Arrays.asList("c1", "c2"),
+                new Integer[][] { { 1, null }, { null, null } });
+        final List<String> nonNullColSeen = new ArrayList<>();
+        nonNullColMajor.forEachNonNullColumnMajor((r, c, v) -> {
+            nonNullColSeen.add(r + ":" + c + "=" + v);
+            if ("r1".equals(r) && "c1".equals(c)) {
+                nonNullColMajor.set("r2", "c2", 55);
+            }
+        });
+        assertEquals(Arrays.asList("r1:c1=1", "r2:c2=55"), nonNullColSeen);
+    }
+
+    @Test
+    public void testMergeEmptyDimensionShortCircuitAndOrder() {
+        final AtomicInteger calls = new AtomicInteger();
+        final Sheet<String, String, Integer> rOnly1 = new Sheet<>(Arrays.asList("r1", "r2"), Collections.emptyList());
+        final Sheet<String, String, Integer> rOnly2 = new Sheet<>(Arrays.asList("r2", "r3"), Collections.emptyList());
+
+        final Sheet<String, String, Integer> mergedRowsOnly = rOnly1.merge(rOnly2, (a, b) -> {
+            calls.incrementAndGet();
+            return 0;
+        });
+        assertEquals(0, calls.get());
+        assertEquals(Arrays.asList("r1", "r2", "r3"), new ArrayList<>(mergedRowsOnly.rowKeySet()));
+        assertEquals(0, mergedRowsOnly.columnCount());
+        assertFalse(mergedRowsOnly.isFrozen());
+
+        final Sheet<String, String, Integer> cOnly1 = new Sheet<>(Collections.emptyList(), Arrays.asList("c1", "c2"));
+        final Sheet<String, String, Integer> cOnly2 = new Sheet<>(Collections.emptyList(), Arrays.asList("c2", "c3"));
+        final Sheet<String, String, Integer> mergedColsOnly = cOnly1.merge(cOnly2, (a, b) -> {
+            calls.incrementAndGet();
+            return 0;
+        });
+        assertEquals(0, calls.get());
+        assertEquals(0, mergedColsOnly.rowCount());
+        assertEquals(Arrays.asList("c1", "c2", "c3"), new ArrayList<>(mergedColsOnly.columnKeySet()));
+    }
+
+    @Test
+    public void testTrimToSizeAfterRemovingColumns() {
+        final Sheet<String, String, Integer> s = filled();
+        s.removeColumn("c1");
+        s.trimToSize();
+        assertEquals(3, s.rowCount());
+        assertEquals(2, s.columnCount());
+        assertEquals(Integer.valueOf(1), s.get("r0", "c0"));
+        assertEquals(Integer.valueOf(9), s.get("r2", "c2"));
+
+        s.removeColumn("c0");
+        s.removeColumn("c2");
+        assertEquals(0, s.columnCount());
+        assertDoesNotThrow(s::trimToSize);
+
+        s.addColumn("cNew", Arrays.asList(10, 20, 30));
+        assertEquals(Integer.valueOf(20), s.get("r1", "cNew"));
+    }
+
+    @Test
+    public void testRowMajorAndColumnMajorCellsAndPointsAdvanceAndCount() {
+        final Sheet<String, String, Integer> s = filled();
+
+        assertEquals(List.of(Cell.of("r1", "c1", 5), Cell.of("r1", "c2", 6), Cell.of("r2", "c0", 7)), s.rowMajorCells(0, 3).skip(4).limit(3).toList());
+        assertEquals(List.of(Cell.of("r1", "c1", 5), Cell.of("r2", "c1", 8), Cell.of("r0", "c2", 3)), s.columnMajorCells(0, 3).skip(4).limit(3).toList());
+
+        assertEquals(List.of(Point.of(1, 1), Point.of(1, 2), Point.of(2, 0)), s.rowMajorPoints(0, 3).skip(4).limit(3).toList());
+        assertEquals(List.of(Point.of(1, 1), Point.of(2, 1), Point.of(0, 2)), s.columnMajorPoints(0, 3).skip(4).limit(3).toList());
+
+        assertEquals(0, s.rowMajorCells(2, 2).count());
+        assertEquals(0, s.columnMajorCells(2, 2).count());
+        assertEquals(0, s.rowMajorPoints(2, 2).count());
+        assertEquals(0, s.columnMajorPoints(2, 2).count());
+
+        final Iterator<Point> rpIter = s.rowMajorPoints(0, 1).iterator();
+        assertEquals(Point.of(0, 0), rpIter.next());
+        assertEquals(Point.of(0, 1), rpIter.next());
+        assertEquals(Point.of(0, 2), rpIter.next());
+        assertFalse(rpIter.hasNext());
+        assertThrows(NoSuchElementException.class, rpIter::next);
+
+        final Iterator<Point> cpIter = s.columnMajorPoints(0, 1).iterator();
+        assertEquals(Point.of(0, 0), cpIter.next());
+        assertEquals(Point.of(1, 0), cpIter.next());
+        assertEquals(Point.of(2, 0), cpIter.next());
+        assertFalse(cpIter.hasNext());
+        assertThrows(NoSuchElementException.class, cpIter::next);
+    }
+
+    @Test
+    public void testToArrayAndToTransposedArrayComponentTypeEdgeCases() {
+        assertThrows(IllegalArgumentException.class, () -> sheet.toArray(null));
+        assertThrows(IllegalArgumentException.class, () -> sheet.toTransposedArray(null));
+        assertThrows(IllegalArgumentException.class, () -> sheet.toArray(void.class));
+        assertThrows(IllegalArgumentException.class, () -> sheet.toTransposedArray(void.class));
+
+        assertThrows(ClassCastException.class, () -> sheet.toArray(int.class));
+        assertThrows(ClassCastException.class, () -> sheet.toTransposedArray(int.class));
+        assertThrows(ClassCastException.class, () -> emptySheet.toArray(int.class));
+        assertThrows(ClassCastException.class, () -> emptySheet.toTransposedArray(int.class));
+
+        assertThrows(ArrayStoreException.class, () -> ((Sheet<String, String, Object>) (Sheet<?, ?, ?>) sheet).toArray(String.class));
+        assertThrows(ArrayStoreException.class, () -> ((Sheet<String, String, Object>) (Sheet<?, ?, ?>) sheet).toTransposedArray(String.class));
+
+        final Sheet<String, String, String> zeroByThree = new Sheet<>(Collections.emptyList(), Arrays.asList("c1", "c2", "c3"));
+        final String[][] a1 = zeroByThree.toArray(String.class);
+        assertEquals(0, a1.length);
+        final String[][] t1 = zeroByThree.toTransposedArray(String.class);
+        assertEquals(3, t1.length);
+        assertEquals(0, t1[0].length);
+
+        final Sheet<String, String, String> threeByZero = new Sheet<>(Arrays.asList("r1", "r2", "r3"), Collections.emptyList());
+        final String[][] a2 = threeByZero.toArray(String.class);
+        assertEquals(3, a2.length);
+        assertEquals(0, a2[0].length);
+        final String[][] t2 = threeByZero.toTransposedArray(String.class);
+        assertEquals(0, t2.length);
+    }
+
+    @Test
+    public void testWave9Regression_columnValueStreamFrozenTrimNullToStringKeyAndDupCopy() {
+        // columnValueStream must not throw CME after trimToSize() on a frozen Sheet.
+        final Sheet<String, String, Integer> sheet = new Sheet<>(List.of("r1", "r2"), List.of("c1", "c2"));
+        sheet.set("r1", "c1", 10);
+        sheet.set("r2", "c1", 20);
+        sheet.freeze();
+        final Stream<Integer> colStream = sheet.columnStreams(0, 1).findFirst().orElseThrow();
+        sheet.trimToSize();
+        assertEquals(List.of(10, 20), colStream.toList());
+
+        // Non-null key whose toString() returns null must throw IllegalArgumentException (not NPE) on lookup.
+        final Object nullStrKey = new Object() {
+            @Override
+            public String toString() {
+                return null;
+            }
+        };
+        final Sheet<Object, Object, String> objSheet = new Sheet<>(List.of("r1"), List.of("c1"));
+        assertThrows(IllegalArgumentException.class, () -> objSheet.get(nullStrKey, "c1"));
+
+        // copy() with duplicated valid keys plus one missing key must only report the missing key.
+        final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> sheet.copy(List.of("r1", "r1", "missingRow"), List.of("c1")));
+        assertTrue(ex.getMessage().startsWith("Row keys: [missingRow] are not included"), ex.getMessage());
+
+        // println() with duplicated valid keys plus one missing key must also report only the missing key.
+        final IllegalArgumentException printEx = assertThrows(IllegalArgumentException.class,
+                () -> sheet.println(List.of("r1", "r1", "missingRow"), List.of("c1"), new java.io.StringWriter()));
+        assertTrue(printEx.getMessage().startsWith("Row keys: [missingRow] are not included"), printEx.getMessage());
+    }
+
+    @Test
+    public void testRowValuesAndColumnValuesContainsIndexOfAndToArrayUninitializedAndInitialized() {
+        // Uninitialized sheet
+        final Sheet<String, String, Integer> uninit = new Sheet<>(List.of("r1", "r2"), List.of("c1", "c2", "c3"));
+        final java.util.Collection<Integer> uninitRow = uninit.rowValues("r1");
+        final java.util.Collection<Integer> uninitCol = uninit.columnValues("c1");
+        assertTrue(uninitRow.contains(null));
+        assertFalse(uninitRow.contains(10));
+        org.junit.jupiter.api.Assertions.assertArrayEquals(new Object[] { null, null, null }, uninitRow.toArray());
+        final Integer[] prefilledRow = { 7, 8, 9, 10, 11 };
+        assertSame(prefilledRow, uninitRow.toArray(prefilledRow));
+        org.junit.jupiter.api.Assertions.assertArrayEquals(new Integer[] { null, null, null, null, 11 }, prefilledRow);
+
+        assertTrue(uninitCol.contains(null));
+        assertFalse(uninitCol.contains(10));
+        org.junit.jupiter.api.Assertions.assertArrayEquals(new Object[] { null, null }, uninitCol.toArray());
+        final Integer[] prefilledCol = { 7, 8, 9, 10 };
+        assertSame(prefilledCol, uninitCol.toArray(prefilledCol));
+        org.junit.jupiter.api.Assertions.assertArrayEquals(new Integer[] { null, null, null, 10 }, prefilledCol);
+
+        // Initialized sheet
+        final Sheet<String, String, Integer> init = Sheet.rows(List.of("r1", "r2", "r3"), List.of("c1", "c2", "c3"),
+                new Integer[][] { { 10, null, 10 }, { 20, 30, 40 }, { 10, 50, null } });
+        final List<Integer> rv = init.rowValues("r1");
+        assertTrue(rv.contains(10));
+        assertTrue(rv.contains(null));
+        assertFalse(rv.contains(99));
+        assertEquals(0, rv.indexOf(10));
+        assertEquals(2, rv.lastIndexOf(10));
+        assertEquals(1, rv.indexOf(null));
+        assertEquals(-1, rv.indexOf(99));
+        org.junit.jupiter.api.Assertions.assertArrayEquals(new Object[] { 10, null, 10 }, rv.toArray());
+        final Integer[] outRow = { 1, 2, 3, 4, 5 };
+        assertSame(outRow, rv.toArray(outRow));
+        org.junit.jupiter.api.Assertions.assertArrayEquals(new Integer[] { 10, null, 10, null, 5 }, outRow);
+
+        final List<Integer> cv = init.columnValues("c1");
+        assertTrue(cv.contains(10));
+        assertFalse(cv.contains(null));
+        assertEquals(0, cv.indexOf(10));
+        assertEquals(2, cv.lastIndexOf(10));
+        assertEquals(-1, cv.indexOf(null));
+        org.junit.jupiter.api.Assertions.assertArrayEquals(new Object[] { 10, 20, 10 }, cv.toArray());
+        final Integer[] outCol = { 1, 2, 3, 4, 5 };
+        assertSame(outCol, cv.toArray(outCol));
+        org.junit.jupiter.api.Assertions.assertArrayEquals(new Integer[] { 10, 20, 10, null, 5 }, outCol);
     }
 }

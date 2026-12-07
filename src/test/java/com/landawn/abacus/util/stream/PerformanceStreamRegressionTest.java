@@ -145,15 +145,8 @@ public class PerformanceStreamRegressionTest extends TestBase {
         for (int i = 0; i <= 100; i++) {
             assertEquals(i % 100, iterator.nextInt());
         }
-        // Locate the wrapped iterator by type; its compiler-generated capture name is not a contract.
-        final Field wrappedIterator = Arrays.stream(iterator.getClass().getDeclaredFields())
-                .filter(candidate -> IntIterator.class.isAssignableFrom(candidate.getType()))
-                .findFirst()
-                .orElseThrow();
-        wrappedIterator.setAccessible(true);
-        final Object underlying = wrappedIterator.get(iterator);
-        assertNull(field(underlying, "list"));
-        assertEquals(100, ((int[]) field(underlying, "a")).length);
+        assertNull(field(iterator, "list"));
+        assertEquals(100, ((int[]) field(iterator, "a")).length);
         stream.close();
 
         final Stream<Integer> objects = Stream.of(Arrays.asList(1, null, 3)).cycled(2);

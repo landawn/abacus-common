@@ -501,4 +501,64 @@ public class ReflectASMTest extends TestBase {
         Assertions.assertFalse(ReflectASM.on(holder).canInvoke("ok"));
         Assertions.assertFalse(ReflectASM.on(holder).canInvoke("noSuchMethod"));
     }
+
+    private static class PrivateEnclosing {
+        public static class PublicNestedInsidePrivate {
+            public String greet() {
+                return "nested";
+            }
+        }
+    }
+
+    static class PackageEnclosing {
+        public static class PublicNestedInsidePackage {
+            public String greet() {
+                return "pkg-nested";
+            }
+        }
+    }
+
+    @Test
+    public void testAsmAccessibilityChecksJvmClassfileVisibility() {
+        Assertions.assertTrue(ReflectASM.isAsmAccessibleType(TestPerson.class));
+        Assertions.assertTrue(ReflectASM.isAsmAccessibleType(TestPerson[].class));
+        Assertions.assertTrue(ReflectASM.isAsmAccessibleType(int.class));
+
+        Assertions.assertFalse(ReflectASM.isAsmAccessibleType(PrivateEnclosing.class));
+        Assertions.assertFalse(ReflectASM.isAsmAccessibleType(PrivateEnclosing[].class));
+        Assertions.assertFalse(ReflectASM.isAsmAccessibleType(PackageEnclosing.class));
+
+        // If a nested class has JVM classfile ACC_PUBLIC, ReflectASM can invoke it directly without IllegalAccessError;
+        // otherwise isAsmAccessibleType returns false so Reflection falls back cleanly.
+        if (ReflectASM.isAsmAccessibleType(PrivateEnclosing.PublicNestedInsidePrivate.class)) {
+            Assertions.assertEquals("nested", (String) ReflectASM.on(new PrivateEnclosing.PublicNestedInsidePrivate()).invoke("greet"));
+        }
+        if (ReflectASM.isAsmAccessibleType(PackageEnclosing.PublicNestedInsidePackage.class)) {
+            Assertions.assertEquals("pkg-nested", (String) ReflectASM.on(new PackageEnclosing.PublicNestedInsidePackage()).invoke("greet"));
+        }
+    }
+
+    @Test
+    public void testOnEmptyClassNameAndNullVarargsInvoke() {
+        Assertions.assertThrows(IllegalArgumentException.class, () -> ReflectASM.on((String) null));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> ReflectASM.on(""));
+
+        final TestPerson person = new TestPerson("Alice", 25);
+        final ReflectASM<TestPerson> reflect = ReflectASM.on(person);
+        Assertions.assertEquals("Alice", (String) reflect.invoke("getName", (Object[]) null));
+        Assertions.assertSame(reflect, reflect.call("doSomething", (Object[]) null));
+        Assertions.assertTrue(person.active);
+    }
+
+    @Test
+    public void testArrayAndLambdaTargetInvocationFallsBackCleanly() {
+        final String[] arr = { "x", "y" };
+        Assertions.assertEquals(-1, ReflectASM.on(arr).invocableMethodIndex("clone"));
+        final String[] cloned = Reflection.on(arr).invoke("clone");
+        Assertions.assertArrayEquals(arr, cloned);
+
+        final java.util.function.Supplier<String> lambda = () -> "ok";
+        Assertions.assertEquals(-1, ReflectASM.on(lambda).invocableMethodIndex("get"));
+        Assertions.assertEquals("ok", Reflection.on(lambda).invoke("get"));
+    }
 }

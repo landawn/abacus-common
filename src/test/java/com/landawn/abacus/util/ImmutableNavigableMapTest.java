@@ -547,6 +547,7 @@ public class ImmutableNavigableMapTest extends TestBase {
     @Test
     public void testBuilderIsBlocked() {
         Assertions.assertThrows(UnsupportedOperationException.class, ImmutableNavigableMap::builder);
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> ImmutableNavigableMap.builder(new java.util.TreeMap<String, Integer>()));
         Assertions.assertThrows(UnsupportedOperationException.class, () -> ImmutableSortedMap.builder(new java.util.TreeMap<String, Integer>()));
     }
 
@@ -653,5 +654,59 @@ public class ImmutableNavigableMapTest extends TestBase {
         // and the inclusive navigable form
         final ImmutableNavigableMap<Integer, String> subInclusive = owning.subMap(1, true, 3, true);
         Assertions.assertSame(subInclusive, ImmutableNavigableMap.copyOf(subInclusive));
+    }
+
+    @Test
+    public void testNavigationEntriesAndSequencedMutators() {
+        final ImmutableNavigableMap<Integer, String> base = ImmutableNavigableMap.of(1, "a", 3, "c", 5, "e");
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> base.putFirst(0, "z"));
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> base.putLast(6, "f"));
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> ImmutableNavigableMap.<Integer, String> empty().putFirst(1, "a"));
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> ImmutableNavigableMap.<Integer, String> empty().putLast(1, "a"));
+
+        // Wrapping a view whose navigation methods already return ImmutableEntry reuses the ImmutableEntry
+        final ImmutableEntry<Integer, String> prebuiltFirst = ImmutableEntry.of(1, "a");
+        final ImmutableEntry<Integer, String> prebuiltLast = ImmutableEntry.of(5, "e");
+        final NavigableMap<Integer, String> immutableEntryNav = new TreeMap<>(base) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public java.util.Map.Entry<Integer, String> firstEntry() {
+                return prebuiltFirst;
+            }
+
+            @Override
+            public java.util.Map.Entry<Integer, String> lastEntry() {
+                return prebuiltLast;
+            }
+
+            @Override
+            public java.util.Map.Entry<Integer, String> lowerEntry(final Integer key) {
+                return prebuiltFirst;
+            }
+
+            @Override
+            public java.util.Map.Entry<Integer, String> floorEntry(final Integer key) {
+                return prebuiltFirst;
+            }
+
+            @Override
+            public java.util.Map.Entry<Integer, String> ceilingEntry(final Integer key) {
+                return prebuiltLast;
+            }
+
+            @Override
+            public java.util.Map.Entry<Integer, String> higherEntry(final Integer key) {
+                return prebuiltLast;
+            }
+        };
+
+        final ImmutableNavigableMap<Integer, String> wrapped = new ImmutableNavigableMap<>(immutableEntryNav, false);
+        Assertions.assertSame(prebuiltFirst, wrapped.firstEntry());
+        Assertions.assertSame(prebuiltLast, wrapped.lastEntry());
+        Assertions.assertSame(prebuiltFirst, wrapped.lowerEntry(3));
+        Assertions.assertSame(prebuiltFirst, wrapped.floorEntry(1));
+        Assertions.assertSame(prebuiltLast, wrapped.ceilingEntry(5));
+        Assertions.assertSame(prebuiltLast, wrapped.higherEntry(3));
     }
 }

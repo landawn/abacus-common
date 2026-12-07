@@ -115,6 +115,7 @@ public class LocalDateTimeType extends AbstractTemporalType<LocalDateTime> {
      * Converts an Object to a LocalDateTime.
      * Supported conversions:
      * <ul>
+     *   <li>{@link LocalDateTime}: returned unchanged</li>
      *   <li>{@link Number}: treated as milliseconds since the epoch and read in the default zone</li>
      *   <li>{@link java.sql.Timestamp}: its instant, read in the default zone with nanosecond precision</li>
      *   <li>other {@link java.util.Date} values: their epoch-millisecond value, read in the default zone</li>
@@ -126,8 +127,7 @@ public class LocalDateTimeType extends AbstractTemporalType<LocalDateTime> {
      *       the default zone</li>
      *   <li>{@code null}: returns {@code null}</li>
      *   <li>any other type: converted to its string representation with {@link N#stringOf(Object)}, then parsed via
-     *       {@link #valueOf(String)} (a {@code LocalDateTime} converts this way; the text of a {@code LocalDate} or
-     *       {@code LocalTime} is rejected)</li>
+     *       {@link #valueOf(String)} (the text of a {@code LocalDate} or {@code LocalTime} is rejected)</li>
      * </ul>
      *
      * <p><b>Usage Examples:</b></p>
@@ -151,13 +151,17 @@ public class LocalDateTimeType extends AbstractTemporalType<LocalDateTime> {
      * @return The LocalDateTime representation of the object, or {@code null} if the input is null
      * @throws IllegalArgumentException if the input is a non-lenient calendar containing invalid field values.
      * @throws java.time.DateTimeException if the input is an {@code Instant} outside the {@code LocalDateTime} range
-     *         (for example {@link Instant#MAX}).
+     *         (for example {@link Instant#MAX}), or a {@code Calendar} whose {@code TimeZone} has an unrepresentable zone ID.
      * @throws DateTimeParseException if the text representation is neither a supported millisecond value nor a valid ISO-8601
      *         LocalDateTime.
      */
     @Override
     public LocalDateTime valueOf(final Object obj) throws IllegalArgumentException, DateTimeParseException {
-        if (obj instanceof Number) {
+        if (obj == null) {
+            return null;
+        } else if (obj instanceof LocalDateTime localDateTime) {
+            return localDateTime;
+        } else if (obj instanceof Number) {
             return LocalDateTime.ofInstant(Instant.ofEpochMilli(((Number) obj).longValue()), DEFAULT_ZONE_ID);
         } else if (obj instanceof java.sql.Timestamp timestamp) {
             return LocalDateTime.ofInstant(timestamp.toInstant(), DEFAULT_ZONE_ID);
@@ -181,7 +185,7 @@ public class LocalDateTimeType extends AbstractTemporalType<LocalDateTime> {
             return zonedDateTime.toLocalDateTime();
         }
 
-        return obj == null ? null : valueOf(N.stringOf(obj));
+        return valueOf(N.stringOf(obj));
     }
 
     /**
@@ -268,7 +272,12 @@ public class LocalDateTimeType extends AbstractTemporalType<LocalDateTime> {
     /**
      * Converts a character array to a LocalDateTime object.
      *
-     * The character array is first converted to a string, then parsed.
+     * A region of more than four characters holding only ASCII decimal digits, optionally preceded by a sign, is read
+     * as milliseconds since the epoch straight from the buffer (no intermediate string) and interpreted in the system
+     * default zone. A valid {@code yyyy-MM-dd'T'HH:mm[:ss[.fraction]]} region, the form {@link #stringOf(LocalDateTime)}
+     * writes, is also read straight from the buffer, with the value {@link #valueOf(String)} gives. If that number does
+     * not fit in a {@code long}, or the region is anything else, the region is converted to a string and parsed by
+     * {@link #valueOf(String)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -290,6 +299,28 @@ public class LocalDateTimeType extends AbstractTemporalType<LocalDateTime> {
     public LocalDateTime valueOf(final char[] cbuf, final int offset, final int length) throws IndexOutOfBoundsException, DateTimeParseException {
         if ((cbuf == null) || (length == 0)) {
             return null; // NOSONAR
+        }
+
+        // review 2026-11-26 nit I3c: the ISO fast path of valueOf(String), read from the buffer without building a
+        // String, as LocalDateType/LocalTimeType do. It runs only on a region inside cbuf, so a bad region still fails
+        // below with the IndexOutOfBoundsException subclass it threw before. Text it accepts is neither a null/sysTime
+        // keyword nor millis (it has '-' at index 4 and 'T' at 10), and the char[] helpers mirror the String ones, so
+        // the value is the one valueOf(String.valueOf(cbuf, offset, length)) returns; anything else falls through.
+        if (length >= 16 && offset >= 0 && offset <= cbuf.length - length && cbuf[offset + 10] == 'T') {
+            final LocalDate date = LocalDateType.parseIsoLocalDate(cbuf, offset);
+            final LocalTime time = date == null ? null : LocalTimeType.parseIsoLocalTime(cbuf, offset + 11, offset + length, false);
+
+            if (time != null) {
+                return LocalDateTime.of(date, time);
+            }
+        }
+
+        if (isPossibleMillis(cbuf, offset, length)) {
+            try {
+                return LocalDateTime.ofInstant(Instant.ofEpochMilli(parseLong(cbuf, offset, length)), DEFAULT_ZONE_ID);
+            } catch (final NumberFormatException | ArithmeticException e) {
+                // ignore;
+            }
         }
 
         return valueOf(String.valueOf(cbuf, offset, length));

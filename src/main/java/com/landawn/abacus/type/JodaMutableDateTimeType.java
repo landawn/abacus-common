@@ -81,9 +81,9 @@ public class JodaMutableDateTimeType extends AbstractJodaDateTimeType<MutableDat
      *   <li>{@link java.util.Date}: converted using the date's time in milliseconds</li>
      *   <li>{@link ReadableDateTime} ({@code DateTime}, {@code MutableDateTime}): copied into a new
      *       {@code MutableDateTime} at the same instant with the argument's own time zone and chronology preserved,
-     *       so the result is {@code equals} to a {@code MutableDateTime} argument but never the same instance (a Joda
-     *       {@code Instant}, which carries no zone, is not covered by this bullet and yields a default-zone result
-     *       like the other branches)</li>
+     *       so the result is {@code equals} to a {@code MutableDateTime} argument but never the same instance</li>
+     *   <li>Other {@link org.joda.time.ReadableInstant} (such as Joda {@code Instant}) and {@link java.util.Calendar}:
+     *       converted from their epoch-millisecond value in the default time zone</li>
      *   <li>{@code null}: returns {@code null}</li>
      *   <li>Any other type: converted to string via {@link N#stringOf(Object)} and then parsed via {@link #valueOf(String)}</li>
      * </ul>
@@ -100,9 +100,20 @@ public class JodaMutableDateTimeType extends AbstractJodaDateTimeType<MutableDat
             return new MutableDateTime(((java.util.Date) obj).getTime());
         } else if (obj instanceof ReadableDateTime) {
             // Copy zone + chronology instead of round-tripping through ISO text, which re-zones to the default
-            // zone; always a fresh instance so a MutableDateTime argument is never aliased. A bare Joda Instant
-            // deliberately stays on the string path (no zone to keep; the copy constructor would answer in UTC).
+            // zone; always a fresh instance so a MutableDateTime argument is never aliased.
             return new MutableDateTime(obj);
+        } else if (obj instanceof org.joda.time.ReadableInstant readableInstant) {
+            // A bare Joda Instant carries no zone: construct in the default zone from epoch millis (the copy constructor
+            // would answer in UTC, whereas string round-tripping fails outside years 0000..9999).
+            return new MutableDateTime(readableInstant.getMillis());
+        } else if (obj instanceof java.util.Calendar cal) {
+            return new MutableDateTime(cal.getTimeInMillis());
+        } else if (obj instanceof java.time.Instant instant) {
+            return new MutableDateTime(Utils.toEpochMilli(instant, obj));
+        } else if (obj instanceof java.time.OffsetDateTime odt) {
+            return new MutableDateTime(Utils.toEpochMilli(odt.toInstant(), obj));
+        } else if (obj instanceof java.time.ZonedDateTime zdt) {
+            return new MutableDateTime(Utils.toEpochMilli(zdt.toInstant(), obj));
         }
 
         return obj == null ? null : valueOf(N.stringOf(obj));

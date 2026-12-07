@@ -565,6 +565,9 @@ public class StreamImplReview20260924bTest extends TestBase {
 
         final Iterator<List<Integer>> it = Stream.of(1, 2, 3).split(failsOnceOn2).iterator();
         assertThrows(IllegalStateException.class, it::next);
+        // deep review 2026-11-30 (G14-2/G15-5): the group that was being read when the predicate failed is no longer
+        // lost; the retry returns it first (as Seq.split and the iterator-backed stream do). r169 returned [2, 3] here.
+        assertEquals(Arrays.asList(1), it.next());
         assertEquals(Arrays.asList(2, 3), it.next());
         assertFalse(it.hasNext());
     }

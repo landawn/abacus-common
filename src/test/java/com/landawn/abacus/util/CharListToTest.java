@@ -2,6 +2,8 @@ package com.landawn.abacus.util;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -143,6 +145,30 @@ public class CharListToTest extends CharListTestSupport {
     public void testInt_Empty() {
         IntList il = list.toIntList();
         assertEquals(0, il.size());
+    }
+
+    @Test
+    public void testIntList_EmptyReturnsFreshListOnSharedEmptyArray() {
+        // The empty early return hands out a new IntList backed by the shared empty array, like the sibling
+        // conversions; r141 allocated a zero-length array for it.
+        final IntList fromEmpty = new CharList().toIntList();
+        assertEquals(0, fromEmpty.size());
+        assertSame(N.EMPTY_INT_ARRAY, fromEmpty.internalArray());
+
+        final CharList withSpareCapacity = new CharList(16);
+        final IntList fromSpare = withSpareCapacity.toIntList();
+        assertEquals(0, fromSpare.size());
+        assertSame(N.EMPTY_INT_ARRAY, fromSpare.internalArray());
+
+        // each call returns its own list, and growing one leaves the shared array and the other list alone
+        assertNotSame(fromEmpty, fromSpare);
+        fromEmpty.add(7);
+        fromEmpty.add(8);
+        assertEquals(IntList.of(7, 8), fromEmpty);
+        assertEquals(0, fromSpare.size());
+        assertEquals(0, N.EMPTY_INT_ARRAY.length);
+        assertEquals(0, withSpareCapacity.size());
+        assertEquals(0, new CharList().toIntList().size());
     }
 
     @Test

@@ -18,7 +18,7 @@ package com.landawn.abacus.util;
 
 import java.util.Iterator;
 import java.util.List;
-import java.util.RandomAccess;
+import java.util.ListIterator;
 
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.annotation.MayReturnNull;
@@ -27,7 +27,7 @@ import com.landawn.abacus.annotation.MayReturnNull;
  * A small utility facade for selecting {@code null}-tolerant values that returns the chosen element
  * <em>directly</em> instead of wrapping it in an {@link com.landawn.abacus.util.u.Optional}.
  *
- * <p>This class groups two related families of helpers:
+ * <p>This class groups two related families of helpers:</p>
  * <ul>
  *   <li><b>Non-{@code null} selection</b> &mdash; {@link #firstNonNull firstNonNull} /
  *       {@link #lastNonNull lastNonNull} scan two or three arguments, an array, an {@link Iterable}, or an
@@ -149,7 +149,7 @@ public final class Nulls {
      *
      * @param <T> the type of the elements.
      * @param a the array of elements to evaluate.
-     * @return the first {@code non-null} element, or {@code null} if the array is {@code null} or empty.
+     * @return the first {@code non-null} element, or {@code null} if the array is {@code null}, empty, or contains only {@code null} elements.
      * @see N#firstNonNull(Object[])
      */
     @MayReturnNull
@@ -189,7 +189,7 @@ public final class Nulls {
      *
      * @param <T> the type of the elements.
      * @param c the iterable of elements to evaluate.
-     * @return the first {@code non-null} element, or {@code null} if the iterable is {@code null} or empty.
+     * @return the first {@code non-null} element, or {@code null} if the iterable is {@code null}, empty, or contains only {@code null} elements.
      * @see N#firstNonNull(Iterable)
      * @see N#firstNonNullOrDefault(Iterable, Object)
      */
@@ -199,6 +199,22 @@ public final class Nulls {
         // Null check only: N.isEmpty would call c.iterator() for non-Collection iterables, and the
         // loop below would then call it a second time, breaking single-use iterables (stream::iterator).
         if (c == null) {
+            return null;
+        }
+
+        // Index fast path (no iterator allocation), limited to the lists InternalUtil.isIndexReadable allows, for
+        // which reading by index is indistinguishable from iterating. Every other Iterable - including other
+        // RandomAccess lists such as CopyOnWriteArrayList, and ArrayList subclasses, which may override
+        // iterator() - is read through its iterator.
+        if (c instanceof List<? extends T> list && InternalUtil.isIndexReadable(c)) {
+            for (int i = 0, size = list.size(); i < size; i++) {
+                final T e = list.get(i);
+
+                if (e != null) {
+                    return e;
+                }
+            }
+
             return null;
         }
 
@@ -226,7 +242,7 @@ public final class Nulls {
      *
      * @param <T> the type of the elements.
      * @param iterator the iterator of elements to evaluate.
-     * @return the first {@code non-null} element, or {@code null} if the iterator is {@code null} or empty.
+     * @return the first {@code non-null} element, or {@code null} if the iterator is {@code null}, empty, or yields only {@code null} elements.
      * @see N#firstNonNull(Iterator)
      * @see N#firstNonNullOrDefault(Iterator, Object)
      */
@@ -323,7 +339,7 @@ public final class Nulls {
      *
      * @param <T> the type of the elements.
      * @param a the array of elements to evaluate.
-     * @return the last {@code non-null} element, or {@code null} if the array is {@code null} or empty.
+     * @return the last {@code non-null} element, or {@code null} if the array is {@code null}, empty, or contains only {@code null} elements.
      * @see N#lastNonNull(Object[])
      */
     @MayReturnNull
@@ -360,7 +376,7 @@ public final class Nulls {
      *
      * @param <T> the type of the elements.
      * @param c the iterable of elements to evaluate.
-     * @return the last {@code non-null} element, or {@code null} if the iterable is {@code null} or empty.
+     * @return the last {@code non-null} element, or {@code null} if the iterable is {@code null}, empty, or contains only {@code null} elements.
      * @see N#lastNonNull(Iterable)
      * @see N#lastNonNullOrDefault(Iterable, Object)
      */
@@ -373,12 +389,15 @@ public final class Nulls {
             return null;
         }
 
-        if (c instanceof List && c instanceof RandomAccess) {
-            final List<T> list = (List<T>) c;
-
+        // Bug fix: the get(i) loop is used only for the lists InternalUtil.isIndexReadable allows. It used to be
+        // taken for every RandomAccess list, so a CopyOnWriteArrayList (or a wrapper around one) shrunk by another
+        // thread threw IndexOutOfBoundsException from get(i).
+        if (c instanceof List<? extends T> list && InternalUtil.isIndexReadable(c)) {
             for (int i = list.size() - 1; i >= 0; i--) {
-                if (list.get(i) != null) {
-                    return list.get(i);
+                final T e = list.get(i);
+
+                if (e != null) {
+                    return e;
                 }
             }
 
@@ -399,6 +418,32 @@ public final class Nulls {
             return null;
         }
 
+        // Non-Deque Lists (including CopyOnWriteArrayList and unmodifiable/subList views over LinkedList) are skipped
+        // by getDescendingIteratorIfPossible so they can be walked from their tail via listIterator(size) here.
+        if (c instanceof List<? extends T> list) {
+            ListIterator<? extends T> iter = null;
+
+            try {
+                iter = list.listIterator(list.size());
+            } catch (final IndexOutOfBoundsException | UnsupportedOperationException ex) {
+                // IndexOutOfBoundsException: the list shrank between size() and listIterator(int).
+                // UnsupportedOperationException: a hand-written List without listIterator(int).
+                // Either way: use the forward scan below.
+            }
+
+            if (iter != null) {
+                while (iter.hasPrevious()) {
+                    final T e = iter.previous();
+
+                    if (e != null) {
+                        return e;
+                    }
+                }
+
+                return null;
+            }
+        }
+
         return lastNonNull(c.iterator());
     }
 
@@ -417,7 +462,7 @@ public final class Nulls {
      *
      * @param <T> the type of the elements.
      * @param iterator the iterator of elements to evaluate.
-     * @return the last {@code non-null} element, or {@code null} if the iterator is {@code null} or empty.
+     * @return the last {@code non-null} element, or {@code null} if the iterator is {@code null}, empty, or yields only {@code null} elements.
      * @see N#lastNonNull(Iterator)
      * @see N#lastNonNullOrDefault(Iterator, Object)
      */
@@ -505,8 +550,7 @@ public final class Nulls {
             return null;
         }
 
-        if (c instanceof List && c instanceof RandomAccess) {
-            final List<T> list = (List<T>) c;
+        if (c instanceof List<? extends T> list && InternalUtil.isIndexReadable(c)) {
             return list.isEmpty() ? null : list.get(0);
         }
 
@@ -582,11 +626,11 @@ public final class Nulls {
      * indistinguishable from the empty-iterable case.</p>
      *
      * <p>Unlike {@link #lastNonNull(Iterable)}, this method does <em>not</em> skip trailing
-     * {@code null} elements. An iterable that exposes a public {@code descendingIterator()} (a
-     * {@code Deque} or a {@code NavigableSet}, for example), or any other non-{@code List}
-     * {@code SequencedCollection} (a {@code LinkedHashSet} or a {@code LinkedHashMap} view, read through
-     * {@code reversed()}), is read from its tail; any other non-random-access iterable is traversed once
-     * to its end.</p>
+     * {@code null} elements. A {@code List} (via index access or {@code listIterator(size)}), an iterable
+     * that exposes a public {@code descendingIterator()} (a {@code Deque} or a {@code NavigableSet}, for
+     * example), or any other {@code SequencedCollection} (a {@code LinkedHashSet} or a
+     * {@code LinkedHashMap} view, read through {@code reversed()}), is read from its tail; any other
+     * iterable is traversed once to its end.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -608,15 +652,29 @@ public final class Nulls {
             return null;
         }
 
-        if (c instanceof List && c instanceof RandomAccess) {
-            final List<T> list = (List<T>) c;
-            return list.isEmpty() ? null : list.get(list.size() - 1);
+        if (c instanceof List<? extends T> list && InternalUtil.isIndexReadable(c)) {
+            final int size = list.size();
+            return size == 0 ? null : list.get(size - 1);
         }
 
         final Iterator<T> descendingIterator = N.getDescendingIteratorIfPossible(c);
 
         if (descendingIterator != null) {
             return descendingIterator.hasNext() ? descendingIterator.next() : null;
+        }
+
+        if (c instanceof List<? extends T> list) {
+            ListIterator<? extends T> iter = null;
+
+            try {
+                iter = list.listIterator(list.size());
+            } catch (final IndexOutOfBoundsException | UnsupportedOperationException ex) {
+                // Fall back to forward iteration if the list shrank concurrently or lacks listIterator(int).
+            }
+
+            if (iter != null) {
+                return iter.hasPrevious() ? iter.previous() : null;
+            }
         }
 
         return lastElement(c.iterator());

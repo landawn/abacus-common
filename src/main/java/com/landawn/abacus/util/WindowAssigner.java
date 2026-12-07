@@ -25,6 +25,18 @@ package com.landawn.abacus.util;
  * itself create window objects, impose window boundaries, validate input, or prescribe ownership
  * and closing behavior. Concrete strategies, including implementations outside this package,
  * define those semantics.</p>
+ *
+ * <p><b>Usage Examples:</b></p>
+ * <pre>{@code
+ * WindowAssigner nonNullFilter = new WindowAssigner() {
+ *     @Override
+ *     protected <T> ObjIterator<T> process(ObjIterator<T> iterator) {
+ *         return iterator.filter(Objects::nonNull);
+ *     }
+ * };
+ * }</pre>
+ *
+ * @see ObjIterator
  */
 public abstract class WindowAssigner {
 

@@ -85,7 +85,8 @@ import java.lang.annotation.Target;
  *
  * @see JsonXmlCreator
  * @see JsonXmlField
- * @see com.landawn.abacus.type.SingleValueType
+ * @see com.landawn.abacus.type.TypeFactory
+ * @see com.landawn.abacus.type.ObjectType
  */
 @Documented
 @Target({ ElementType.METHOD, ElementType.FIELD })

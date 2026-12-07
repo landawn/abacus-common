@@ -1592,4 +1592,268 @@ public class FnnTest extends TestBase {
         assertSame(c, jc);
         assertEquals("dual", jc.call());
     }
+
+    @Test
+    public void testMinBy_nullKeysAndTieBreaking() throws Exception {
+        assertThrows(IllegalArgumentException.class, () -> Fnn.minBy(null));
+
+        final Throwables.BinaryOperator<String, Exception> minByLen = Fnn.minBy(s -> s.isEmpty() ? null : s.length());
+        assertEquals("hi", minByLen.apply("hi", "hello"));
+        assertEquals("hi", minByLen.apply("hello", "hi"));
+
+        final String firstEqual = new String("ab");
+        final String secondEqual = new String("cd");
+        assertSame(firstEqual, minByLen.apply(firstEqual, secondEqual));
+
+        // Null keys are ordered last, so non-null key wins in either position; two null keys return first operand.
+        assertEquals("hi", minByLen.apply("hi", ""));
+        assertEquals("hi", minByLen.apply("", "hi"));
+        final String firstNullKey = new String("");
+        final String secondNullKey = new String("");
+        assertSame(firstNullKey, minByLen.apply(firstNullKey, secondNullKey));
+    }
+
+    @Test
+    public void testMaxBy_nullKeysAndTieBreaking() throws Exception {
+        assertThrows(IllegalArgumentException.class, () -> Fnn.maxBy(null));
+
+        final Throwables.BinaryOperator<String, Exception> maxByLen = Fnn.maxBy(s -> s.isEmpty() ? null : s.length());
+        assertEquals("hello", maxByLen.apply("hi", "hello"));
+        assertEquals("hello", maxByLen.apply("hello", "hi"));
+
+        final String firstEqual = new String("ab");
+        final String secondEqual = new String("cd");
+        assertSame(firstEqual, maxByLen.apply(firstEqual, secondEqual));
+
+        // Null keys are ordered first, so non-null key wins in either position; two null keys return first operand.
+        assertEquals("hi", maxByLen.apply("hi", ""));
+        assertEquals("hi", maxByLen.apply("", "hi"));
+        final String firstNullKey = new String("");
+        final String secondNullKey = new String("");
+        assertSame(firstNullKey, maxByLen.apply(firstNullKey, secondNullKey));
+    }
+
+    @Test
+    public void testMinMaxByKeyAndValue_nullsAndTieBreaking() throws Exception {
+        final Throwables.BinaryOperator<Map.Entry<String, Integer>, Exception> minKey = Fnn.minByKey();
+        final Throwables.BinaryOperator<Map.Entry<String, Integer>, Exception> maxKey = Fnn.maxByKey();
+        final Throwables.BinaryOperator<Map.Entry<String, Integer>, Exception> minVal = Fnn.minByValue();
+        final Throwables.BinaryOperator<Map.Entry<String, Integer>, Exception> maxVal = Fnn.maxByValue();
+
+        final Map.Entry<String, Integer> a1 = new AbstractMap.SimpleEntry<>("a", 1);
+        final Map.Entry<String, Integer> a2 = new AbstractMap.SimpleEntry<>("a", 2);
+        final Map.Entry<String, Integer> b1 = new AbstractMap.SimpleEntry<>("b", 1);
+        final Map.Entry<String, Integer> nullEntry1 = new AbstractMap.SimpleEntry<>(null, null);
+        final Map.Entry<String, Integer> nullEntry2 = new AbstractMap.SimpleEntry<>(null, null);
+
+        assertSame(a1, minKey.apply(a1, b1));
+        assertSame(a1, minKey.apply(b1, a1));
+        assertSame(a1, minKey.apply(a1, a2));
+        assertSame(a1, minKey.apply(a1, nullEntry1));
+        assertSame(a1, minKey.apply(nullEntry1, a1));
+        assertSame(nullEntry1, minKey.apply(nullEntry1, nullEntry2));
+
+        assertSame(b1, maxKey.apply(a1, b1));
+        assertSame(b1, maxKey.apply(b1, a1));
+        assertSame(a1, maxKey.apply(a1, a2));
+        assertSame(a1, maxKey.apply(a1, nullEntry1));
+        assertSame(a1, maxKey.apply(nullEntry1, a1));
+        assertSame(nullEntry1, maxKey.apply(nullEntry1, nullEntry2));
+
+        assertSame(a1, minVal.apply(a1, a2));
+        assertSame(a1, minVal.apply(a2, a1));
+        assertSame(a1, minVal.apply(a1, b1));
+        assertSame(a1, minVal.apply(a1, nullEntry1));
+        assertSame(a1, minVal.apply(nullEntry1, a1));
+        assertSame(nullEntry1, minVal.apply(nullEntry1, nullEntry2));
+
+        assertSame(a2, maxVal.apply(a1, a2));
+        assertSame(a2, maxVal.apply(a2, a1));
+        assertSame(a1, maxVal.apply(a1, b1));
+        assertSame(a1, maxVal.apply(a1, nullEntry1));
+        assertSame(a1, maxVal.apply(nullEntry1, a1));
+        assertSame(nullEntry1, maxVal.apply(nullEntry1, nullEntry2));
+    }
+
+    @Test
+    public void testFrom_BiConsumerAndIdentityFastPaths() throws Exception {
+        assertThrows(IllegalArgumentException.class, () -> Fnn.from((java.util.function.BiConsumer<String, Integer>) null));
+
+        final List<String> recorded = new ArrayList<>();
+        final java.util.function.BiConsumer<String, Integer> plainBiConsumer = (s, i) -> recorded.add(s + ":" + i);
+        final Throwables.BiConsumer<String, Integer, Exception> convertedBiConsumer = Fnn.from(plainBiConsumer);
+        convertedBiConsumer.accept("x", 7);
+        assertEquals(List.of("x:7"), recorded);
+
+        final com.landawn.abacus.util.function.BiConsumer<String, Integer> abacusBiConsumer = (s, i) -> recorded.add(s + "=" + i);
+        final Throwables.BiConsumer<String, Integer, Exception> sameBiConsumer = Fnn.from(abacusBiConsumer);
+        assertSame(abacusBiConsumer, sameBiConsumer);
+        sameBiConsumer.accept("y", 8);
+        assertEquals(List.of("x:7", "y=8"), recorded);
+
+        final com.landawn.abacus.util.function.Supplier<String> abacusSupplier = () -> "s";
+        assertSame(abacusSupplier, Fnn.from(abacusSupplier));
+
+        final com.landawn.abacus.util.function.IntFunction<String> abacusIntFn = Integer::toString;
+        assertSame(abacusIntFn, Fnn.from(abacusIntFn));
+
+        final com.landawn.abacus.util.function.Predicate<String> abacusPred = String::isEmpty;
+        assertSame(abacusPred, Fnn.from(abacusPred));
+
+        final com.landawn.abacus.util.function.BiPredicate<String, String> abacusBiPred = String::equals;
+        assertSame(abacusBiPred, Fnn.from(abacusBiPred));
+
+        final com.landawn.abacus.util.function.Consumer<String> abacusConsumer = recorded::add;
+        assertSame(abacusConsumer, Fnn.from(abacusConsumer));
+
+        final com.landawn.abacus.util.function.Function<String, Integer> abacusFn = String::length;
+        assertSame(abacusFn, Fnn.from(abacusFn));
+
+        final com.landawn.abacus.util.function.BiFunction<String, Integer, String> abacusBiFn = (s, i) -> s + i;
+        assertSame(abacusBiFn, Fnn.from(abacusBiFn));
+
+        final com.landawn.abacus.util.function.UnaryOperator<String> abacusUnary = String::trim;
+        assertSame(abacusUnary, Fnn.from(abacusUnary));
+
+        final com.landawn.abacus.util.function.BinaryOperator<String> abacusBinary = String::concat;
+        assertSame(abacusBinary, Fnn.from(abacusBinary));
+    }
+
+    @Test
+    public void testFromAndPartialApplicationPecsWildcards() throws Exception {
+        final java.util.function.Supplier<Integer> intSup = () -> 42;
+        final Throwables.Supplier<Number, IOException> numSup = Fnn.from(intSup);
+        assertEquals(42, numSup.get());
+
+        final java.util.function.Predicate<CharSequence> csPred = s -> s.length() > 1;
+        final Throwables.Predicate<String, IOException> strPred = Fnn.from(csPred);
+        assertTrue(strPred.test("ab"));
+
+        final java.util.function.BiPredicate<Object, CharSequence> biPred = (o, s) -> o != null && s.length() == 2;
+        final Throwables.BiPredicate<String, String, IOException> strBiPred = Fnn.from(biPred);
+        assertTrue(strBiPred.test("k", "ab"));
+
+        final List<String> sink = new ArrayList<>();
+        final java.util.function.Consumer<CharSequence> csCons = s -> sink.add(s.toString());
+        final Throwables.Consumer<String, IOException> strCons = Fnn.from(csCons);
+        strCons.accept("hello");
+
+        final java.util.function.BiConsumer<Object, CharSequence> biCons = (o, s) -> sink.add(o + ":" + s);
+        final Throwables.BiConsumer<String, String, IOException> strBiCons = Fnn.from(biCons);
+        strBiCons.accept("k", "v");
+        assertEquals(List.of("hello", "k:v"), sink);
+
+        final java.util.function.Function<CharSequence, Integer> csFn = CharSequence::length;
+        final Throwables.Function<String, Number, IOException> strFn = Fnn.from(csFn);
+        assertEquals(3, strFn.apply("abc"));
+
+        final java.util.function.BiFunction<Object, CharSequence, Integer> biFn = (o, s) -> s.length();
+        final Throwables.BiFunction<String, String, Number, IOException> strBiFn = Fnn.from(biFn);
+        assertEquals(4, strBiFn.apply("x", "abcd"));
+
+        final Throwables.BiPredicate<Object, CharSequence, IOException> tbp = (a, b) -> a.toString().length() == b.length();
+        final Throwables.Predicate<String, IOException> p1 = Fnn.p("hi", tbp);
+        assertTrue(p1.test("xy"));
+
+        final Throwables.TriPredicate<Object, Object, CharSequence, IOException> ttp = (a, b, c) -> c.length() == 3;
+        final Throwables.Predicate<String, IOException> p2 = Fnn.p("a", 1, ttp);
+        final Throwables.BiPredicate<Integer, String, IOException> p3 = Fnn.p("a", ttp);
+        assertTrue(p2.test("xyz"));
+        assertTrue(p3.test(1, "xyz"));
+
+        final Throwables.BiConsumer<Object, CharSequence, IOException> tbc = (a, b) -> sink.add(a + "=" + b);
+        final Throwables.Consumer<String, IOException> c1 = Fnn.c("h", tbc);
+        c1.accept("w");
+
+        final Throwables.TriConsumer<Object, Object, CharSequence, IOException> ttc = (a, b, c) -> sink.add(a + "/" + b + "/" + c);
+        final Throwables.Consumer<String, IOException> c2 = Fnn.c("h", 2, ttc);
+        final Throwables.BiConsumer<Integer, String, IOException> c3 = Fnn.c("h", ttc);
+        c2.accept("x");
+        c3.accept(3, "y");
+
+        final Throwables.BiFunction<Object, CharSequence, Integer, IOException> tbf = (a, b) -> b.length();
+        final Throwables.Function<String, Number, IOException> f1 = Fnn.f("h", tbf);
+        assertEquals(5, f1.apply("hello"));
+
+        final Throwables.TriFunction<Object, Object, CharSequence, Integer, IOException> ttf = (a, b, c) -> c.length();
+        final Throwables.Function<String, Number, IOException> f2 = Fnn.f("h", 1, ttf);
+        final Throwables.BiFunction<Integer, String, Number, IOException> f3 = Fnn.f("h", ttf);
+        assertEquals(2, f2.apply("hi"));
+        assertEquals(3, f3.apply(1, "hey"));
+
+        final Throwables.Supplier<Integer, IOException> checkedIntSup = () -> 17;
+        final Throwables.Supplier<Number, IOException> memoSup = Fnn.memoize(checkedIntSup);
+        final Throwables.Supplier<Number, IOException> memoExpUnitSup = Fnn.memoizeWithExpiration(checkedIntSup, 1, TimeUnit.MINUTES);
+        final Throwables.Supplier<Number, IOException> memoExpDurSup = Fnn.memoizeWithExpiration(checkedIntSup, Duration.ofMinutes(1));
+        assertEquals(17, memoSup.get());
+        assertEquals(17, memoExpUnitSup.get());
+        assertEquals(17, memoExpDurSup.get());
+    }
+
+    @Test
+    public void testMinByAndMaxByCheckedKeyExtractor() throws Exception {
+        final Throwables.Function<String, Integer, IOException> checkedKeyExtractor = s -> {
+            if ("boom".equals(s)) {
+                throw new IOException("io-key");
+            }
+            return s == null ? null : s.length();
+        };
+
+        final Throwables.BinaryOperator<String, IOException> minOp = Fnn.minBy(checkedKeyExtractor);
+        final Throwables.BinaryOperator<String, IOException> maxOp = Fnn.maxBy(checkedKeyExtractor);
+
+        assertEquals("hi", minOp.apply("hi", "hello"));
+        assertEquals("hello", maxOp.apply("hi", "hello"));
+        assertEquals("hi", minOp.apply("hi", null));
+        assertEquals("hi", maxOp.apply("hi", null));
+        assertThrows(IOException.class, () -> minOp.apply("boom", "hi"));
+        assertThrows(IOException.class, () -> maxOp.apply("hi", "boom"));
+    }
+
+    @Test
+    public void testMemoizeFunction_ActiveKeyHashMatchesHashSetAndFnSemantics() throws Exception {
+        final class DistinctHashEqualKey {
+            final int hash;
+            final String tag;
+
+            DistinctHashEqualKey(final int hash, final String tag) {
+                this.hash = hash;
+                this.tag = tag;
+            }
+
+            @Override
+            public int hashCode() {
+                return hash;
+            }
+
+            @Override
+            public boolean equals(final Object obj) {
+                return obj instanceof DistinctHashEqualKey;
+            }
+        }
+
+        final DistinctHashEqualKey k1 = new DistinctHashEqualKey(1, "root");
+        final DistinctHashEqualKey k2 = new DistinctHashEqualKey(2, "nested");
+        @SuppressWarnings("unchecked")
+        final Throwables.Function<DistinctHashEqualKey, String, IOException>[] holder = new Throwables.Function[1];
+        holder[0] = Fnn.memoize(key -> key == k1 ? "root->" + holder[0].apply(k2) : "leaf:" + key.tag);
+
+        assertEquals("root->leaf:nested", holder[0].apply(k1));
+        assertEquals("leaf:nested", holder[0].apply(k2));
+
+        // Same hash + equal key recursion is still detected and poisoned even if swallowed.
+        final DistinctHashEqualKey sameHash1 = new DistinctHashEqualKey(7, "a");
+        final DistinctHashEqualKey sameHash2 = new DistinctHashEqualKey(7, "b");
+        @SuppressWarnings("unchecked")
+        final Throwables.Function<DistinctHashEqualKey, String, IOException>[] cycleHolder = new Throwables.Function[1];
+        cycleHolder[0] = Fnn.memoize(key -> {
+            try {
+                cycleHolder[0].apply(sameHash2);
+            } catch (final IllegalStateException ignored) {
+                // Swallowed recursive failure must still poison the outer computation.
+            }
+            return "poisoned";
+        });
+        assertThrows(IllegalStateException.class, () -> cycleHolder[0].apply(sameHash1));
+    }
 }

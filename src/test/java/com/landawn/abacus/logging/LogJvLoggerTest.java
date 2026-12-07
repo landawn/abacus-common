@@ -284,4 +284,9 @@ public class LogJvLoggerTest extends TestBase {
             appender.stop();
         }
     }
+
+    @Test
+    public void testConstructorRejectsNullName() {
+        assertThrows(IllegalArgumentException.class, () -> new Log4Jv2Logger(null));
+    }
 }

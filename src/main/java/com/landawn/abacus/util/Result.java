@@ -20,6 +20,7 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 
 import com.landawn.abacus.annotation.Beta;
+import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.util.Tuple.Tuple2;
 import com.landawn.abacus.util.u.Optional;
@@ -33,7 +34,7 @@ import com.landawn.abacus.util.u.Optional;
  * provide value-transforming {@code map}/{@code flatMap} operations, so failure propagation across
  * transformations must be implemented by the caller.</p>
  *
- * <p><b>Key Features:</b>
+ * <p><b>Key Features:</b></p>
  * <ul>
  *   <li><b>Type Safety:</b> Generic constraints ensure exception type {@code E} extends {@code Throwable}</li>
  *   <li><b>Structurally Immutable:</b> The stored references cannot be reassigned after construction</li>
@@ -44,7 +45,7 @@ import com.landawn.abacus.util.u.Optional;
  *   <li><b>Integration Ready:</b> Seamless conversion to other container types like Pair and Tuple</li>
  * </ul>
  *
- * <p><b>IMPORTANT - Immutable Design:</b>
+ * <p><b>IMPORTANT - Immutable Design:</b></p>
  * <ul>
  *   <li>This class implements {@link Immutable}; its own fields cannot be modified after creation</li>
  *   <li>Both {@code value} and {@code exception} fields are final and set only during construction</li>
@@ -52,7 +53,7 @@ import com.landawn.abacus.util.u.Optional;
  *   <li>Methods inspect or expose the stored references without reassigning the container's fields</li>
  * </ul>
  *
- * <p><b>Design Philosophy:</b>
+ * <p><b>Design Philosophy:</b></p>
  * <ul>
  *   <li><b>Explicit Over Implicit:</b> Makes error states visible and forces explicit handling</li>
  *   <li><b>Branch Over Transform:</b> Callers branch on the state explicitly; there are no
@@ -62,7 +63,7 @@ import com.landawn.abacus.util.u.Optional;
  *   <li><b>Immutability Over Performance:</b> Prioritizes correctness and thread safety over minimal performance gains</li>
  * </ul>
  *
- * <p><b>Core State Model:</b>
+ * <p><b>Core State Model:</b></p>
  * <ul>
  *   <li><b>Success:</b> {@code exception == null} - the operation completed successfully; {@code value}
  *       may be {@code null}</li>
@@ -71,13 +72,13 @@ import com.landawn.abacus.util.u.Optional;
  *       when both were supplied</li>
  * </ul>
  *
- * <p><b>Generic Type Parameters:</b>
+ * <p><b>Generic Type Parameters:</b></p>
  * <ul>
  *   <li><b>{@code T}:</b> The type of the successful result value, can be any type including primitives (boxed)</li>
  *   <li><b>{@code E extends Throwable}:</b> The type of exception, constrained to Throwable subtypes for type safety</li>
  * </ul>
  *
- * <p><b>Common Usage Patterns:</b>
+ * <p><b>Common Usage Patterns:</b></p>
  * <pre>{@code
  * // Creating success and failure results
  * Result<String, IOException> success = Result.of("Hello World", null);
@@ -104,7 +105,7 @@ import com.landawn.abacus.util.u.Optional;
  * String value2 = result.orElseThrow(() -> new CustomException("Operation failed"));
  * }</pre>
  *
- * <p><b>Advanced Error Handling Patterns:</b>
+ * <p><b>Advanced Error Handling Patterns:</b></p>
  * <pre>{@code
  * class ResultHandlers {
  * // Conditional execution with both success and failure handlers
@@ -131,7 +132,7 @@ import com.landawn.abacus.util.u.Optional;
  * }
  * }</pre>
  *
- * <p><b>Integration with Existing Code:</b>
+ * <p><b>Integration with Existing Code:</b></p>
  * <pre>{@code
  * class ResultConversions {
  * // Converting from traditional exception-based code
@@ -155,7 +156,7 @@ import com.landawn.abacus.util.u.Optional;
  * }
  * }</pre>
  *
- * <p><b>RR Nested Class - RuntimeException Specialization:</b>
+ * <p><b>RR Nested Class - RuntimeException Specialization:</b></p>
  * <ul>
  *   <li><b>Convenience Subclass:</b> Specialized for {@code RuntimeException} to reduce generic verbosity</li>
  *   <li><b>Use Case:</b> Avoids repeating the {@code RuntimeException} type argument</li>
@@ -171,7 +172,7 @@ import com.landawn.abacus.util.u.Optional;
  * on the contained values, and callback operations include the cost of the supplied callbacks.
  * Reads are unsynchronized; callbacks and operations on the contained values may have side effects.</p>
  *
- * <p><b>Thread Safety:</b>
+ * <p><b>Thread Safety:</b></p>
  * <ul>
  *   <li><b>Immutable State:</b> All fields are final and set only during construction</li>
  *   <li><b>Concurrent Access:</b> The container state is safe for concurrent read access</li>
@@ -179,7 +180,7 @@ import com.landawn.abacus.util.u.Optional;
  *   <li><b>Contained Objects:</b> Mutable values or exceptions may still require synchronization</li>
  * </ul>
  *
- * <p><b>Error Handling Philosophy:</b>
+ * <p><b>Error Handling Philosophy:</b></p>
  * <ul>
  *   <li><b>Explicit Failures:</b> All potential failures are represented explicitly in the type system</li>
  *   <li><b>Explicit Stored Failures:</b> The stored failure is visible in the result type; supplied
@@ -189,7 +190,7 @@ import com.landawn.abacus.util.u.Optional;
  *   <li><b>Type-Safe Recovery:</b> Recovery strategies are enforced by the type system</li>
  * </ul>
  *
- * <p><b>Best Practices:</b>
+ * <p><b>Best Practices:</b></p>
  * <ul>
  *   <li>Use {@code isSuccess()} or {@code isFailure()} when branching explicitly</li>
  *   <li>Use {@code orElseThrow()} when propagating the stored failure is the desired policy</li>
@@ -200,7 +201,7 @@ import com.landawn.abacus.util.u.Optional;
  *   <li>Use appropriate exception types in the generic parameter {@code E}</li>
  * </ul>
  *
- * <p><b>Common Anti-Patterns to Avoid:</b>
+ * <p><b>Common Anti-Patterns to Avoid:</b></p>
  * <ul>
  *   <li>Creating Results with both value and exception {@code non-null} (ambiguous state)</li>
  *   <li>Ignoring failure cases and only handling success scenarios</li>
@@ -209,16 +210,16 @@ import com.landawn.abacus.util.u.Optional;
  *   <li>Using overly broad exception types like {@code Exception} instead of specific types</li>
  * </ul>
  *
- * <p><b>Comparison with Alternative Approaches:</b>
+ * <p><b>Comparison with Alternative Approaches:</b></p>
  * <ul>
  *   <li><b>vs. Optional:</b> Result handles both success/failure states, Optional only handles presence/absence</li>
- *   <li><b>vs. Try-Catch:</b> Result makes error handling explicit and composable vs. imperative</li>
- *   <li><b>vs. Checked Exceptions:</b> Result provides functional composition without method signature pollution</li>
+ *   <li><b>vs. Try-Catch:</b> Result makes error handling explicit as a return value vs. imperative control flow</li>
+ *   <li><b>vs. Checked Exceptions:</b> Result carries checked exceptions as values without cluttering method signatures</li>
  *   <li><b>vs. Either Type:</b> Result is specialized for success/failure scenarios with exception semantics</li>
  *   <li><b>vs. {@code Nullable} Returns:</b> Result distinguishes between {@code null} success values and actual failures</li>
  * </ul>
  *
- * <p><b>Integration Ecosystem:</b>
+ * <p><b>Integration Ecosystem:</b></p>
  * <ul>
  *   <li><b>{@link Optional}:</b> There is no built-in conversion method; branch on {@code isSuccess()} as in the
  *       conversion example above (a successful {@code null} value maps to an empty {@code Optional})</li>
@@ -517,7 +518,7 @@ public class Result<T, E extends Throwable> implements Immutable {
      * <p><b>Comparison with Alternative Approaches:</b></p>
      * <ul>
      *   <li><b>vs. {@code Result.of(null, exception)}:</b> Semantically identical, but {@code failure()} is more expressive</li>
-     *   <li><b>vs. throwing exceptions:</b> Result allows deferred handling and functional composition</li>
+     *   <li><b>vs. throwing exceptions:</b> Result allows deferred handling and passing failures as values</li>
      *   <li><b>vs. returning null:</b> Result provides type-safe error information with the exception</li>
      *   <li><b>vs. error codes:</b> Result preserves full exception context including stack trace and cause chain</li>
      *   <li><b>vs. {@code Optional.empty()}:</b> Result carries error details; Optional only indicates absence</li>
@@ -880,7 +881,8 @@ public class Result<T, E extends Throwable> implements Immutable {
      * @see #orElseThrow(Supplier)
      * @see #orElseThrow()
      */
-    public <E2 extends Throwable> T orElseThrow(final Function<? super E, E2> exceptionMapper) throws IllegalArgumentException, NullPointerException, E2 {
+    public <E2 extends Throwable> T orElseThrow(final Function<? super E, ? extends E2> exceptionMapper)
+            throws IllegalArgumentException, NullPointerException, E2 {
         N.checkArgNotNull(exceptionMapper, cs.exceptionMapper);
 
         if (exception == null) {
@@ -941,6 +943,7 @@ public class Result<T, E extends Throwable> implements Immutable {
      * @return the exception if this Result represents a failure, {@code null} if the Result is successful.
      */
     @Beta
+    @MayReturnNull
     public E getException() {
         return exception;
     }
@@ -992,7 +995,7 @@ public class Result<T, E extends Throwable> implements Immutable {
      * the same value but different exceptions are not required to hash the same, so "same value implies
      * same hash" holds only among successes. Note that {@link Throwable} does not override
      * {@code hashCode}, so a failure's hash is the identity hash of its exception instance and is not
-     * stable across JVM runs.
+     * stable across JVM runs.</p>
      *
      * @return the hash code of the exception if present, otherwise the hash code of the value.
      */
@@ -1077,7 +1080,7 @@ public class Result<T, E extends Throwable> implements Immutable {
      * <p><b>Always create instances with {@link #of(Object, RuntimeException)}.</b> {@code RR} also
      * inherits the static factories {@link Result#success(Object)} and {@link Result#failure(Throwable)},
      * but a static method cannot be narrowed by a subclass: {@code Result.RR.success("x")} compiles and
-     * returns a plain {@code Result<String, RuntimeException>}, never an {@code RR<String>}. Assigning
+     * returns a plain {@code Result<String, E>} (with {@code E} inferred from the target type), never an {@code RR<String>}. Assigning
      * it to an {@code RR} variable is a compile error, so the mistake is caught, but the call reads as
      * though it produced an {@code RR}.</p>
      *

@@ -17,7 +17,6 @@ package com.landawn.abacus.logging;
 import java.util.function.Supplier;
 
 import com.landawn.abacus.util.N;
-import com.landawn.abacus.util.Objectory;
 import com.landawn.abacus.util.cs;
 
 /**
@@ -50,9 +49,14 @@ public abstract class AbstractLogger implements Logger {
     /**
      * Constructs an {@code AbstractLogger} with the specified name.
      *
-     * @param name the name of the logger
+     * @param name the name of the logger; must not be {@code null}
+     * @throws IllegalArgumentException if {@code name} is {@code null}
      */
     protected AbstractLogger(final String name) {
+        // Avoid N.checkArgNotNull here so constructing jdkLogger during LoggerFactory.<clinit> never triggers CommonUtil.<clinit>.
+        if (name == null) {
+            throw new IllegalArgumentException("'name' cannot be null");
+        }
         this.name = name;
     }
 
@@ -269,13 +273,13 @@ public abstract class AbstractLogger implements Logger {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * logger.trace("Processing batch: id={}, size={}, status={}, timestamp={}",
-     *              batchId, size, status, timestamp);
+     * logger.trace("Batch: a={}, b={}, c={}, d={}, e={}, f={}, g={}, h={}",
+     *              a, b, c, d, e, f, g, h);
      * }</pre>
      *
      * @param template the message template
      * @param arguments the arguments to be substituted in the template
-     * @deprecated Prefer {@link #trace(Supplier)} to construct the message only when the level is enabled
+     * @deprecated Prefer the fixed-arity {@code trace} overloads (up to 7 arguments) or {@link #trace(Supplier)} to avoid varargs array allocation
      */
     @Deprecated
     @SafeVarargs
@@ -612,12 +616,13 @@ public abstract class AbstractLogger implements Logger {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * logger.debug("Processing records: id={}, name={}, type={}", id, name, type);
+     * logger.debug("Batch: a={}, b={}, c={}, d={}, e={}, f={}, g={}, h={}",
+     *              a, b, c, d, e, f, g, h);
      * }</pre>
      *
      * @param template the message template
      * @param arguments the arguments to be substituted in the template
-     * @deprecated Prefer {@link #debug(Supplier)} to construct the message only when the level is enabled
+     * @deprecated Prefer the fixed-arity {@code debug} overloads (up to 7 arguments) or {@link #debug(Supplier)} to avoid varargs array allocation
      */
     @Deprecated
     @SafeVarargs
@@ -954,13 +959,13 @@ public abstract class AbstractLogger implements Logger {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * logger.info("Processing batch: id={}, size={}, status={}, timestamp={}",
-     *              batchId, size, status, timestamp);
+     * logger.info("Batch: a={}, b={}, c={}, d={}, e={}, f={}, g={}, h={}",
+     *             a, b, c, d, e, f, g, h);
      * }</pre>
      *
      * @param template the message template
      * @param arguments the arguments to be substituted in the template
-     * @deprecated Prefer {@link #info(Supplier)} to construct the message only when the level is enabled
+     * @deprecated Prefer the fixed-arity {@code info} overloads (up to 7 arguments) or {@link #info(Supplier)} to avoid varargs array allocation
      */
     @Deprecated
     @SafeVarargs
@@ -978,7 +983,7 @@ public abstract class AbstractLogger implements Logger {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * logger.info(exception, "Application started");
+     * logger.info(exception, "Using default configuration after load failure");
      * }</pre>
      *
      * @param t the exception or error to log
@@ -1297,13 +1302,13 @@ public abstract class AbstractLogger implements Logger {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * logger.warn("Processing batch: id={}, size={}, status={}, timestamp={}",
-     *              batchId, size, status, timestamp);
+     * logger.warn("Batch: a={}, b={}, c={}, d={}, e={}, f={}, g={}, h={}",
+     *             a, b, c, d, e, f, g, h);
      * }</pre>
      *
      * @param template the message template
      * @param arguments the arguments to be substituted in the template
-     * @deprecated Prefer {@link #warn(Supplier)} to construct the message only when the level is enabled
+     * @deprecated Prefer the fixed-arity {@code warn} overloads (up to 7 arguments) or {@link #warn(Supplier)} to avoid varargs array allocation
      */
     @Deprecated
     @SafeVarargs
@@ -1640,13 +1645,13 @@ public abstract class AbstractLogger implements Logger {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * logger.error("Processing batch: id={}, size={}, status={}, timestamp={}",
-     *              batchId, size, status, timestamp);
+     * logger.error("Batch: a={}, b={}, c={}, d={}, e={}, f={}, g={}, h={}",
+     *              a, b, c, d, e, f, g, h);
      * }</pre>
      *
      * @param template the message template
      * @param arguments the arguments to be substituted in the template
-     * @deprecated Prefer {@link #error(Supplier)} to construct the message only when the level is enabled
+     * @deprecated Prefer the fixed-arity {@code error} overloads (up to 7 arguments) or {@link #error(Supplier)} to avoid varargs array allocation
      */
     @Deprecated
     @SafeVarargs
@@ -1822,12 +1827,16 @@ public abstract class AbstractLogger implements Logger {
      * {@code StackOverflowError}, which propagate unchanged.
      *
      * @param arg the argument to render, may be {@code null}
-     * @return the rendered argument, or a {@code [FAILED toString() of <class>@<hash>: <error>]} marker
+     * @return the rendered argument (never {@code null}; a {@code null} {@code toString()} result is normalized
+     *     to {@code "null"}), or a {@code [FAILED toString() of <class>@<hash>: <error>]} marker
      */
     @SuppressWarnings("removal")
     private static String toStringSafe(final Object arg) {
         try {
-            return N.toString(arg);
+            // Normalize a null result from a custom toString() to "null" so callers never dereference
+            // or return null (while preserving the zero-copy fast path for non-null String arguments).
+            final String rendered = N.toString(arg);
+            return rendered != null ? rendered : "null";
         } catch (final Throwable e) {
             // A StackOverflowError is the documented symptom of N.toString on a self-referential collection and
             // the stack has already unwound by the time it is caught here; OutOfMemoryError & co. are not recoverable.
@@ -1844,6 +1853,10 @@ public abstract class AbstractLogger implements Logger {
             return "[FAILED toString() of " + arg.getClass().getName() + "@" + Integer.toHexString(System.identityHashCode(arg)) + ": " + e.getClass().getName()
                     + "]";
         }
+    }
+
+    private static int saturatingCapacity(final long capacity) {
+        return (int) Math.min(Math.max(capacity, 0L), Integer.MAX_VALUE - 8);
     }
 
     /**
@@ -1878,32 +1891,36 @@ public abstract class AbstractLogger implements Logger {
     static String format(String template, final Object arg) {
         template = String.valueOf(template); // null -> "null"
 
-        // start substituting the arguments into the '{}' or '%s' placeholders
-        final StringBuilder sb = Objectory.createStringBuilder(template.length() + 16);
+        String placeholder = "{}";
+        int placeholderStart = template.indexOf(placeholder);
 
-        try {
-            String placeholder = "{}";
-            int placeholderStart = template.indexOf(placeholder);
+        if (placeholderStart < 0) {
+            placeholder = "%s";
+            placeholderStart = template.indexOf(placeholder);
+        }
 
-            if (placeholderStart < 0) {
-                placeholder = "%s";
-                placeholderStart = template.indexOf(placeholder);
+        final String argStr = toStringSafe(arg);
+
+        if (placeholderStart >= 0) {
+            if (placeholderStart == 0 && template.length() == 2) {
+                return argStr;
             }
 
-            if (placeholderStart >= 0) {
-                sb.append(template, 0, placeholderStart);
-                sb.append(toStringSafe(arg));
-                sb.append(template, placeholderStart + placeholder.length(), template.length());
-            } else {
-                sb.append(template);
-                sb.append(" [");
-                sb.append(toStringSafe(arg));
-                sb.append(']');
-            }
-
+            // Allocate a local StringBuilder sized to the exact output length rather than borrowing from
+            // Objectory: avoids global ArrayBlockingQueue lock contention, 16KB+ pooled buffer retention,
+            // and circular static-initializer hazards between LoggerFactory and Objectory.
+            final StringBuilder sb = new StringBuilder(saturatingCapacity(template.length() - 2L + argStr.length()));
+            sb.append(template, 0, placeholderStart);
+            sb.append(argStr);
+            sb.append(template, placeholderStart + 2, template.length());
             return sb.toString();
-        } finally {
-            Objectory.recycle(sb);
+        } else {
+            final StringBuilder sb = new StringBuilder(saturatingCapacity(template.length() + 3L + argStr.length()));
+            sb.append(template);
+            sb.append(" [");
+            sb.append(argStr);
+            sb.append(']');
+            return sb.toString();
         }
     }
 
@@ -1942,55 +1959,35 @@ public abstract class AbstractLogger implements Logger {
     static String format(String template, final Object arg1, final Object arg2) {
         template = String.valueOf(template); // null -> "null"
 
-        // start substituting the arguments into the '{}' or '%s' placeholders
-        final StringBuilder sb = Objectory.createStringBuilder(template.length() + 32);
+        final String s1 = toStringSafe(arg1);
+        final String s2 = toStringSafe(arg2);
 
-        try {
-            String placeholder = "{}";
-            int placeholderStart = template.indexOf(placeholder);
+        String placeholder = "{}";
+        int p1 = template.indexOf(placeholder);
 
-            if (placeholderStart < 0) {
-                placeholder = "%s";
-                placeholderStart = template.indexOf(placeholder);
-            }
-
-            int templateStart = 0;
-            int substitutedArgsCount = 0;
-
-            if (placeholderStart >= 0) {
-                substitutedArgsCount++;
-                sb.append(template, templateStart, placeholderStart);
-                sb.append(toStringSafe(arg1));
-                templateStart = placeholderStart + placeholder.length();
-                placeholderStart = template.indexOf(placeholder, templateStart);
-
-                if (placeholderStart >= 0) {
-                    substitutedArgsCount++;
-                    sb.append(template, templateStart, placeholderStart);
-                    sb.append(toStringSafe(arg2));
-                    templateStart = placeholderStart + placeholder.length();
-                }
-
-                sb.append(template, templateStart, template.length());
-            }
-
-            if (substitutedArgsCount == 0) {
-                sb.append(template);
-                sb.append(" [");
-                sb.append(toStringSafe(arg1));
-                sb.append(", ");
-                sb.append(toStringSafe(arg2));
-                sb.append(']');
-            } else if (substitutedArgsCount == 1) {
-                sb.append(" [");
-                sb.append(toStringSafe(arg2));
-                sb.append(']');
-            }
-
-            return sb.toString();
-        } finally {
-            Objectory.recycle(sb);
+        if (p1 < 0) {
+            placeholder = "%s";
+            p1 = template.indexOf(placeholder);
         }
+
+        if (p1 < 0) {
+            final StringBuilder sb = new StringBuilder(saturatingCapacity((long) template.length() + s1.length() + s2.length() + 5L));
+            sb.append(template).append(" [").append(s1).append(", ").append(s2).append(']');
+            return sb.toString();
+        }
+
+        final int phLen = placeholder.length();
+        final int p2 = template.indexOf(placeholder, p1 + phLen);
+
+        if (p2 < 0) {
+            final StringBuilder sb = new StringBuilder(saturatingCapacity((long) template.length() - phLen + s1.length() + s2.length() + 3L));
+            sb.append(template, 0, p1).append(s1).append(template, p1 + phLen, template.length()).append(" [").append(s2).append(']');
+            return sb.toString();
+        }
+
+        final StringBuilder sb = new StringBuilder(saturatingCapacity(template.length() - 2L * phLen + s1.length() + s2.length()));
+        sb.append(template, 0, p1).append(s1).append(template, p1 + phLen, p2).append(s2).append(template, p2 + phLen, template.length());
+        return sb.toString();
     }
 
     /**
@@ -2032,71 +2029,57 @@ public abstract class AbstractLogger implements Logger {
     static String format(String template, final Object arg1, final Object arg2, final Object arg3) {
         template = String.valueOf(template); // null -> "null"
 
-        // start substituting the arguments into the '{}' or '%s' placeholders
-        final StringBuilder sb = Objectory.createStringBuilder(template.length() + 48);
+        final String s1 = toStringSafe(arg1);
+        final String s2 = toStringSafe(arg2);
+        final String s3 = toStringSafe(arg3);
 
-        try {
-            String placeholder = "{}";
-            int placeholderStart = template.indexOf(placeholder);
+        String placeholder = "{}";
+        int p1 = template.indexOf(placeholder);
 
-            if (placeholderStart < 0) {
-                placeholder = "%s";
-                placeholderStart = template.indexOf(placeholder);
-            }
-
-            int templateStart = 0;
-            int substitutedArgsCount = 0;
-
-            if (placeholderStart >= 0) {
-                substitutedArgsCount++;
-                sb.append(template, templateStart, placeholderStart);
-                sb.append(toStringSafe(arg1));
-                templateStart = placeholderStart + placeholder.length();
-                placeholderStart = template.indexOf(placeholder, templateStart);
-
-                if (placeholderStart >= 0) {
-                    substitutedArgsCount++;
-                    sb.append(template, templateStart, placeholderStart);
-                    sb.append(toStringSafe(arg2));
-                    templateStart = placeholderStart + placeholder.length();
-                    placeholderStart = template.indexOf(placeholder, templateStart);
-
-                    if (placeholderStart >= 0) {
-                        substitutedArgsCount++;
-                        sb.append(template, templateStart, placeholderStart);
-                        sb.append(toStringSafe(arg3));
-                        templateStart = placeholderStart + placeholder.length();
-                    }
-                }
-
-                sb.append(template, templateStart, template.length());
-            }
-
-            if (substitutedArgsCount == 0) {
-                sb.append(template);
-                sb.append(" [");
-                sb.append(toStringSafe(arg1));
-                sb.append(", ");
-                sb.append(toStringSafe(arg2));
-                sb.append(", ");
-                sb.append(toStringSafe(arg3));
-                sb.append(']');
-            } else if (substitutedArgsCount == 1) {
-                sb.append(" [");
-                sb.append(toStringSafe(arg2));
-                sb.append(", ");
-                sb.append(toStringSafe(arg3));
-                sb.append(']');
-            } else if (substitutedArgsCount == 2) {
-                sb.append(" [");
-                sb.append(toStringSafe(arg3));
-                sb.append(']');
-            }
-
-            return sb.toString();
-        } finally {
-            Objectory.recycle(sb);
+        if (p1 < 0) {
+            placeholder = "%s";
+            p1 = template.indexOf(placeholder);
         }
+
+        if (p1 < 0) {
+            final StringBuilder sb = new StringBuilder(saturatingCapacity((long) template.length() + s1.length() + s2.length() + s3.length() + 7L));
+            sb.append(template).append(" [").append(s1).append(", ").append(s2).append(", ").append(s3).append(']');
+            return sb.toString();
+        }
+
+        final int phLen = placeholder.length();
+        final int p2 = template.indexOf(placeholder, p1 + phLen);
+
+        if (p2 < 0) {
+            final StringBuilder sb = new StringBuilder(saturatingCapacity((long) template.length() - phLen + s1.length() + s2.length() + s3.length() + 5L));
+            sb.append(template, 0, p1).append(s1).append(template, p1 + phLen, template.length()).append(" [").append(s2).append(", ").append(s3).append(']');
+            return sb.toString();
+        }
+
+        final int p3 = template.indexOf(placeholder, p2 + phLen);
+
+        if (p3 < 0) {
+            final StringBuilder sb = new StringBuilder(saturatingCapacity(template.length() - 2L * phLen + s1.length() + s2.length() + s3.length() + 3L));
+            sb.append(template, 0, p1)
+                    .append(s1)
+                    .append(template, p1 + phLen, p2)
+                    .append(s2)
+                    .append(template, p2 + phLen, template.length())
+                    .append(" [")
+                    .append(s3)
+                    .append(']');
+            return sb.toString();
+        }
+
+        final StringBuilder sb = new StringBuilder(saturatingCapacity(template.length() - 3L * phLen + s1.length() + s2.length() + s3.length()));
+        sb.append(template, 0, p1)
+                .append(s1)
+                .append(template, p1 + phLen, p2)
+                .append(s2)
+                .append(template, p2 + phLen, p3)
+                .append(s3)
+                .append(template, p3 + phLen, template.length());
+        return sb.toString();
     }
 
     /**
@@ -2109,7 +2092,8 @@ public abstract class AbstractLogger implements Logger {
      * appended to the end of the formatted message in square brackets; if there are fewer, the unmatched
      * placeholders stay in the output verbatim. {@code %s} is matched literally (other printf conversions
      * are plain text), there is no escape sequence, and substituted arguments are never re-scanned for
-     * placeholders. An empty or {@code null} {@code arguments} array leaves the template unchanged.</p>
+     * placeholders. An empty or {@code null} {@code arguments} array leaves a non-null template unchanged
+     * (a {@code null} template becomes {@code "null"}).</p>
      *
      * <p>Argument rendering failures, including {@link AssertionError} and {@link StackOverflowError},
      * produce a {@code [FAILED toString() of ...]} marker. The exceptions to this rule are {@link ThreadDeath}
@@ -2141,44 +2125,43 @@ public abstract class AbstractLogger implements Logger {
         }
 
         // start substituting the arguments into the '{}' or '%s' placeholders
-        final StringBuilder sb = Objectory.createStringBuilder(template.length() + 16 * arguments.length);
+        final StringBuilder sb = new StringBuilder(saturatingCapacity(template.length() + 16L * arguments.length));
 
-        try {
-            int templateStart = 0;
-            int i = 0;
+        int templateStart = 0;
+        int i = 0;
 
-            String placeholder = "{}";
-            int placeholderStart = template.indexOf(placeholder);
+        String placeholder = "{}";
+        int placeholderStart = template.indexOf(placeholder);
 
-            if (placeholderStart < 0) {
-                placeholder = "%s";
-                placeholderStart = template.indexOf(placeholder);
-            }
-
-            while (placeholderStart >= 0 && i < arguments.length) {
-                sb.append(template, templateStart, placeholderStart);
-                sb.append(toStringSafe(arguments[i++]));
-                templateStart = placeholderStart + placeholder.length();
-                placeholderStart = template.indexOf(placeholder, templateStart);
-            }
-
-            sb.append(template, templateStart, template.length());
-
-            // if we run out of placeholders, append the extra args in square braces
-            if (i < arguments.length) {
-                sb.append(" [");
-                sb.append(toStringSafe(arguments[i++]));
-                while (i < arguments.length) {
-                    sb.append(", ");
-                    sb.append(toStringSafe(arguments[i++]));
-                }
-                sb.append(']');
-            }
-
-            return sb.toString();
-        } finally {
-            Objectory.recycle(sb);
+        if (placeholderStart < 0) {
+            placeholder = "%s";
+            placeholderStart = template.indexOf(placeholder);
         }
+
+        while (placeholderStart >= 0 && i < arguments.length) {
+            sb.append(template, templateStart, placeholderStart);
+            sb.append(toStringSafe(arguments[i++]));
+            templateStart = placeholderStart + placeholder.length();
+            if (i == arguments.length) {
+                break;
+            }
+            placeholderStart = template.indexOf(placeholder, templateStart);
+        }
+
+        sb.append(template, templateStart, template.length());
+
+        // if we run out of placeholders, append the extra args in square braces
+        if (i < arguments.length) {
+            sb.append(" [");
+            sb.append(toStringSafe(arguments[i++]));
+            while (i < arguments.length) {
+                sb.append(", ");
+                sb.append(toStringSafe(arguments[i++]));
+            }
+            sb.append(']');
+        }
+
+        return sb.toString();
     }
 
 }

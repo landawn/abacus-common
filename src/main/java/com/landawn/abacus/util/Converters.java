@@ -51,7 +51,7 @@ final class Converters {
      * <p>A converter is only registered if no converter is already registered for the specified source class
      * (existing registrations are never overwritten). {@link N#convert(Object, Class)} applies a
      * converter registered for the source runtime class or, if none, the nearest registered
-     * superclass (not interfaces).
+     * superclass (interfaces are not searched, so registering an interface has no effect on lookup).
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -60,13 +60,13 @@ final class Converters {
      * }</pre>
      *
      * @param <S> the registered source type, which the converter must accept
-     * @param sourceClass the source class that the converter can convert from. This must not be a built-in class.
-     * @param converter the converter function that takes a source object and a target class, and returns an instance of the target class.
-     * @return {@code true} if there is no {@code converter} registered with specified {@code sourceClass} yet before this call.
-     * @throws IllegalArgumentException if {@code sourceClass} is {@code null} or is a built-in class, or
-     *         {@code converter} is {@code null}.
+     * @param sourceClass the source class that the converter can convert from; must not be {@code null} or a built-in class
+     * @param converter the converter function that takes a source object and a target class, and returns an instance of the target class
+     * @return {@code true} if there is no {@code converter} registered with specified {@code sourceClass} yet before this call
+     * @throws IllegalArgumentException if {@code sourceClass} is {@code null} or is a built-in class (as determined by
+     *         {@link N#isBuiltinClass(Class)}), or if {@code converter} is {@code null}.
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <S> boolean register(@NotNull final Class<S> sourceClass, final BiFunction<? super S, Class<?>, ?> converter)
             throws IllegalArgumentException {
         N.checkArgNotNull(sourceClass, cs.sourceClass);
@@ -76,16 +76,8 @@ final class Converters {
             throw new IllegalArgumentException("Can't register converter with built-in class: " + ClassUtil.getCanonicalClassName(sourceClass));
         }
 
-        synchronized (converterMap) {
-            if (converterMap.containsKey(sourceClass)) {
-                return false;
-            }
-
-            // Lookup only applies this erased function to instances of its registered source class or subclasses.
-            converterMap.put(sourceClass, (BiFunction) converter);
-
-            return true;
-        }
+        // Lookup only applies this erased function to instances of its registered source class or subclasses.
+        return converterMap.putIfAbsent(sourceClass, (BiFunction) converter) == null;
     }
 
     /**

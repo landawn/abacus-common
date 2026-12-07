@@ -65,19 +65,23 @@ public final class DataSourceUtil {
      */
     static final Logger logger = LoggerFactory.getLogger(DataSourceUtil.class);
 
-    // volatile because releaseConnection writes this from any thread on a NoClassDefFoundError;
+    // volatile because releaseConnection writes this from any thread on a LinkageError;
     // without it, other threads may keep reading the stale `true` indefinitely.
     private static volatile boolean isInSpring = true;
 
     static {
+        boolean springAvailable = false;
+
         try {
-            //noinspection ConstantValue
-            isInSpring = ClassUtil.forName("org.springframework.jdbc.datasource.DataSourceUtils") != null;
-        } catch (final LinkageError | RuntimeException e) {
+            Class.forName("org.springframework.jdbc.datasource.DataSourceUtils");
+            Class.forName("org.springframework.transaction.support.TransactionSynchronizationManager");
+            springAvailable = true;
+        } catch (final ClassNotFoundException | LinkageError | RuntimeException e) {
             // Dependency/linkage failures mean Spring integration is unavailable. VM failures and
             // other control-flow Errors must still propagate rather than being silently swallowed.
-            isInSpring = false;
         }
+
+        isInSpring = springAvailable;
     }
 
     /**
@@ -90,7 +94,7 @@ public final class DataSourceUtil {
     /**
      * Releases a Connection, returning it to the connection pool if applicable.
      * When Spring is present in the classpath and a non-{@code null} DataSource is supplied,
-     * delegates to {@code org.springframework.jdbc.datasource.DataSourceUtils.releaseConnection}
+     * delegates to {@code org.springframework.jdbc.datasource.DataSourceUtils.doReleaseConnection}
      * to ensure proper transaction synchronization. Otherwise, the connection is closed quietly
      * (any {@link SQLException} thrown by {@code close()} is logged and swallowed).
      *
@@ -125,10 +129,15 @@ public final class DataSourceUtil {
 
         if (isInSpring && dataSource != null) { //NOSONAR
             try {
-                org.springframework.jdbc.datasource.DataSourceUtils.releaseConnection(connection, dataSource);
-            } catch (final NoClassDefFoundError e) {
+                // Call doReleaseConnection rather than releaseConnection: Spring's releaseConnection catches
+                // Throwable and logs at DEBUG, which silently swallowed LinkageError (leaving connections open
+                // when spring-tx is missing/incompatible) as well as non-linkage Errors.
+                org.springframework.jdbc.datasource.DataSourceUtils.doReleaseConnection(connection, dataSource);
+            } catch (final LinkageError e) {
                 isInSpring = false;
                 closeQuietly(connection);
+            } catch (final Exception e) {
+                logger.error("Failed to release Connection", e);
             }
         } else {
             closeQuietly(connection);
@@ -569,7 +578,8 @@ public final class DataSourceUtil {
     /**
      * Unconditionally closes a ResultSet and optionally its associated Statement and Connection.
      * Any exceptions during closing are ignored and logged. SQL and runtime exceptions while retrieving
-     * the Statement or Connection are also logged and swallowed; errors still propagate after cleanup.
+     * the Statement or Connection are also logged and swallowed; errors still propagate after cleanup,
+     * with any subsequent close errors attached as suppressed exceptions.
      * If {@code rs} is {@code null},
      * this method does nothing (after validating the argument combination).
      *
@@ -590,6 +600,7 @@ public final class DataSourceUtil {
      * @throws IllegalArgumentException if {@code closeStatement} is {@code false} while {@code closeConnection} is
      *         {@code true}.
      */
+    @SuppressWarnings("resource")
     public static void closeQuietly(final ResultSet rs, final boolean closeStatement, final boolean closeConnection) throws IllegalArgumentException {
         if (closeConnection && !closeStatement) {
             throw new IllegalArgumentException("'closeStatement' cannot be false while 'closeConnection' is true");
@@ -601,6 +612,7 @@ public final class DataSourceUtil {
 
         Connection conn = null;
         Statement stmt = null;
+        Throwable lookupError = null;
 
         try {
             if (closeStatement) {
@@ -612,9 +624,11 @@ public final class DataSourceUtil {
             }
         } catch (final Exception e) {
             logger.error("Failed to get Statement or Connection by ResultSet", e);
-        } finally {
-            closeQuietly(rs, stmt, conn);
+        } catch (final Error e) {
+            lookupError = e;
         }
+
+        closeQuietly(rs, stmt, conn, lookupError);
     }
 
     /**
@@ -748,15 +762,17 @@ public final class DataSourceUtil {
      * @see #close(ResultSet, Statement, Connection)
      */
     public static void closeQuietly(final ResultSet rs, final Statement statement, final Connection connection) {
-        Throwable error = null;
+        closeQuietly(rs, statement, connection, null);
+    }
 
+    private static void closeQuietly(final ResultSet rs, final Statement statement, final Connection connection, Throwable error) {
         if (rs != null) {
             try {
                 rs.close();
             } catch (final Exception e) {
                 logger.error("Failed to close ResultSet", e);
             } catch (final Error e) {
-                error = e;
+                error = addCloseException(error, e);
             }
         }
 
@@ -788,7 +804,9 @@ public final class DataSourceUtil {
     /**
      * Executes a batch of commands on a Statement and attempts to clear the batch.
      * The cleanup is attempted even if execution fails. A {@link SQLException} from
-     * {@link Statement#clearBatch()} is logged and swallowed.
+     * {@link Statement#clearBatch()} is logged and swallowed; any unchecked exception or error
+     * thrown by {@code clearBatch()} after a failed {@code executeBatch()} is attached as a
+     * suppressed exception rather than masking the primary failure.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -812,13 +830,24 @@ public final class DataSourceUtil {
     public static int[] executeBatch(final Statement statement) throws IllegalArgumentException, SQLException {
         N.checkArgNotNull(statement, cs.statement);
 
+        Throwable primaryFailure = null;
+
         try {
             return statement.executeBatch();
+        } catch (final SQLException | RuntimeException | Error e) {
+            primaryFailure = e;
+            throw e;
         } finally {
             try {
                 statement.clearBatch();
             } catch (final SQLException e) {
                 logger.error("Failed to clear batch parameters after executeBatch", e);
+            } catch (final RuntimeException | Error e) {
+                if (primaryFailure != null) {
+                    addCloseException(primaryFailure, e);
+                } else {
+                    throw e;
+                }
             }
         }
     }

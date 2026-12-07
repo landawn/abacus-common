@@ -1088,4 +1088,21 @@ public class ImmutableSetTest extends TestBase {
         assertTrue(s.contains("a"));
         assertThrows(UnsupportedOperationException.class, () -> s.add("c"));
     }
+
+    @Test
+    public void testBuilderVarargsAddAndCopyOfArrayPreserveOrderDuplicatesAndNulls() {
+        final ImmutableSet.Builder<String> builder = ImmutableSet.builder();
+        builder.add((String[]) null);
+        builder.add(new String[0]);
+        builder.add("c", null, "a", "c", null, "b");
+        final ImmutableSet<String> built = builder.build();
+
+        assertEquals(Arrays.asList("c", null, "a", "b"), new ArrayList<>(built));
+        assertThrows(IllegalStateException.class, () -> builder.add("d", "e"));
+
+        final String[] arr = { "z", null, "x", "z", null };
+        final ImmutableSet<String> fromArray = ImmutableSet.copyOf(arr);
+        arr[0] = "mutated";
+        assertEquals(Arrays.asList("z", null, "x"), new ArrayList<>(fromArray));
+    }
 }

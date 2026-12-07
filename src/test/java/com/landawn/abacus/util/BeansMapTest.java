@@ -262,4 +262,18 @@ public class BeansMapTest extends BeansTestSupport {
         assertNull(Beans.mapToBean((Map<String, Object>) null, Arrays.asList("name"), SimpleBean.class));
     }
 
+    @Test
+    public void testMapsToBeans_BatchSelectedPropsReuseAndValidation() {
+        assertThrows(IllegalArgumentException.class, () -> Beans.mapToBean((Map<String, Object>) null, List.of("bogus"), SimpleBean.class));
+        assertThrows(IllegalArgumentException.class, () -> Beans.mapsToBeans(Arrays.asList(null, null), List.of("bogus"), SimpleBean.class));
+
+        final List<SimpleBean> beans = Beans.mapsToBeans(Arrays.asList(Map.of("name", "Alice", "age", 20), null, Map.of("name", "Bob", "age", 30)),
+                List.of("name"), SimpleBean.class);
+        assertEquals(3, beans.size());
+        assertEquals("Alice", beans.get(0).getName());
+        assertEquals(0, beans.get(0).getAge());
+        assertNull(beans.get(1));
+        assertEquals("Bob", beans.get(2).getName());
+        assertEquals(0, beans.get(2).getAge());
+    }
 }

@@ -1,0 +1,256 @@
+package com.landawn.abacus.util;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
+import java.util.function.Predicate;
+
+import org.junit.jupiter.api.Test;
+
+import com.landawn.abacus.TestBase;
+
+/**
+ * Round 17 of the deep review 2026-11-30, Seq side: the reading thread of {@code Seq.buffered(..)} stops at the first
+ * element it reads after the buffer was closed. {@code close()} sets the buffer's {@code closed} flag before it clears
+ * {@code onGoing}; a reader that saw {@code closed} cleared the queue it fills and went on while {@code onGoing} still
+ * read {@code true}, so nothing held it back: it read its source on without bound until {@code close()} got to
+ * {@code onGoing}. As in {@code stream.DeepReview20261130BufferedCloseStopTest}, the tests stand in for the closing thread
+ * held up between its two writes: they set the buffer's own {@code closed} flag (found by reflection) while the reader is
+ * inside its second read of an endless source.
+ */
+public class DeepReview20261130BufferedCloseStopSeqTest extends TestBase {
+
+    /** An endless source 1, 2, 3, ...; its second read waits for {@link #release}. */
+    static final class GatedSource implements Iterator<Integer> {
+        final AtomicInteger reads = new AtomicInteger();
+        final CountDownLatch inSecondRead = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+
+        @Override
+        public boolean hasNext() {
+            return true;
+        }
+
+        @Override
+        public Integer next() {
+            final int n = reads.incrementAndGet();
+
+            if (n == 2) {
+                inSecondRead.countDown();
+
+                try {
+                    release.await(10, TimeUnit.SECONDS);
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+
+            return n;
+        }
+    }
+
+    /** The first object reachable from {@code root} through the fields of abacus objects, arrays and collections. */
+    static Object find(final Object root, final Predicate<Object> isTarget) throws IllegalAccessException {
+        final Set<Object> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        final ArrayDeque<Object> queue = new ArrayDeque<>();
+        queue.add(root);
+
+        while (!queue.isEmpty() && seen.size() < 100_000) {
+            final Object o = queue.poll();
+
+            if (!seen.add(o)) {
+                continue;
+            }
+
+            if (isTarget.test(o)) {
+                return o;
+            }
+
+            final Class<?> cls = o.getClass();
+
+            if (cls.isArray()) {
+                if (!cls.getComponentType().isPrimitive()) {
+                    for (final Object e : (Object[]) o) {
+                        if (e != null) {
+                            queue.add(e);
+                        }
+                    }
+                }
+
+                continue;
+            }
+
+            if (o instanceof final Collection<?> c) {
+                for (final Object e : c.toArray()) {
+                    if (e != null) {
+                        queue.add(e);
+                    }
+                }
+            } else if (o instanceof final Map<?, ?> m) {
+                for (final Object e : m.values().toArray()) {
+                    if (e != null) {
+                        queue.add(e);
+                    }
+                }
+            }
+
+            for (Class<?> k = cls; k != null && k.getName().startsWith("com.landawn."); k = k.getSuperclass()) {
+                for (final Field f : k.getDeclaredFields()) {
+                    if (!Modifier.isStatic(f.getModifiers()) && !f.getType().isPrimitive()) {
+                        f.setAccessible(true);
+                        final Object v = f.get(o);
+
+                        if (v != null) {
+                            queue.add(v);
+                        }
+                    }
+                }
+            }
+        }
+
+        throw new AssertionError("not reachable from " + root);
+    }
+
+    static <T> List<T> fieldValues(final Object owner, final Class<T> type) throws IllegalAccessException {
+        final List<T> ret = new ArrayList<>();
+
+        for (final Field f : owner.getClass().getDeclaredFields()) {
+            if (f.getType() == type) {
+                f.setAccessible(true);
+                final Object v = f.get(owner);
+
+                if (v != null) {
+                    ret.add(type.cast(v));
+                }
+            }
+        }
+
+        return ret;
+    }
+
+    static boolean declares(final Class<?> cls, final Class<?> type) {
+        for (final Field f : cls.getDeclaredFields()) {
+            if (f.getType() == type) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /** The buffer of the sequence: the reader's queue, its closed flag and its onGoing flag, all in one object. */
+    static boolean isBuffer(final Object o) {
+        return o instanceof Throwables.Iterator && declares(o.getClass(), AtomicBoolean.class) && declares(o.getClass(), MutableBoolean.class)
+                && declares(o.getClass(), BlockingQueue.class);
+    }
+
+    static int readsAfterClosedIsSet(final GatedSource src, final Function<Seq<Integer, RuntimeException>, Seq<Integer, RuntimeException>> buffered)
+            throws Exception {
+        final Seq<Integer, RuntimeException> seq = buffered.apply(Seq.<Integer, RuntimeException> of(src));
+        Object buffer = null;
+
+        try {
+            final Throwables.Iterator<Integer, RuntimeException> it = seq.iteratorEx();
+            assertEquals(1, it.next());
+            assertTrue(src.inSecondRead.await(10, TimeUnit.SECONDS));
+
+            buffer = find(seq, DeepReview20261130BufferedCloseStopSeqTest::isBuffer);
+            final List<AtomicBoolean> closed = fieldValues(buffer, AtomicBoolean.class);
+            assertEquals(1, closed.size());
+            closed.get(0).set(true); // close()'s first write; onGoing still reads true
+
+            src.release.countDown();
+
+            int last = src.reads.get();
+
+            for (int stable = 0; stable < 5 && last < 10_000;) {
+                Thread.sleep(20);
+                final int now = src.reads.get();
+                stable = now == last ? stable + 1 : 0;
+                last = now;
+            }
+
+            assertFalse(it.hasNext());
+            return last;
+        } finally {
+            src.release.countDown();
+
+            if (buffer != null) {
+                // close()'s second write, which r169 needed to stop the reader
+                for (final MutableBoolean b : fieldValues(buffer, MutableBoolean.class)) {
+                    b.setFalse();
+                }
+            }
+
+            seq.close();
+        }
+    }
+
+    @Test
+    public void testBufferedReaderStopsAtClosed() throws Exception {
+        // the reader read the second element and stops there; r169: it read on without bound
+        assertEquals(2, readsAfterClosedIsSet(new GatedSource(), s -> s.buffered(4)));
+    }
+
+    @Test
+    public void testBufferedIntoACallersQueueStopsAtClosed() throws Exception {
+        // r169: the reader did not clear a queue it does not own, so it filled it (4) and then waited: 6 reads
+        assertEquals(2, readsAfterClosedIsSet(new GatedSource(), s -> s.buffered(new ArrayBlockingQueue<>(4))));
+    }
+
+    // Unchanged: an ordinary close() stops the reader, and a drained buffer delivers everything.
+    @Test
+    public void testOrdinaryCloseAndDrainUnchanged() throws Exception {
+        final AtomicInteger reads = new AtomicInteger();
+        final Iterator<Integer> endless = new Iterator<>() {
+            @Override
+            public boolean hasNext() {
+                return true;
+            }
+
+            @Override
+            public Integer next() {
+                return reads.incrementAndGet();
+            }
+        };
+
+        final Seq<Integer, RuntimeException> seq = Seq.<Integer, RuntimeException> of(endless).buffered(4);
+        final Throwables.Iterator<Integer, RuntimeException> it = seq.iteratorEx();
+        assertEquals(1, it.next());
+        assertEquals(2, it.next());
+        seq.close();
+
+        int last = reads.get();
+
+        for (int stable = 0; stable < 5;) {
+            Thread.sleep(20);
+            final int now = reads.get();
+            stable = now == last ? stable + 1 : 0;
+            last = now;
+        }
+
+        assertTrue(last <= 2 + 4 + 2, "reads: " + last);
+        assertFalse(it.hasNext());
+
+        assertEquals(List.of(1, 2, 3, 4, 5), Seq.<Integer, RuntimeException> of(1, 2, 3, 4, 5).buffered(2).toList());
+    }
+}

@@ -412,4 +412,33 @@ public class SLFJLoggerTest extends TestBase {
 
         assertEquals(List.of("info:a 1 b b [3]"), calls);
     }
+
+    @Test
+    public void testSubstituteLoggerResolvesLocationAwareDelegateAfterBinding() {
+        final java.util.Queue<org.slf4j.event.SubstituteLoggingEvent> queue = new java.util.concurrent.LinkedBlockingQueue<>();
+        final org.slf4j.helpers.SubstituteLogger substitute = new org.slf4j.helpers.SubstituteLogger("test.substitute", queue, false);
+        final SLF4JLogger logger = new SLF4JLogger("test.substitute", substitute);
+
+        // Before SLF4J completes initialization, calls buffer into the substitute queue without failing.
+        logger.info("before-bind {}", 1);
+        assertEquals(1, queue.size());
+
+        // Once SLF4J binds the real LocationAwareLogger delegate, SLF4JLogger switches to location-aware dispatch.
+        final RecordingLocationAwareLogger handler = new RecordingLocationAwareLogger("test.substitute");
+        substitute.setDelegate(handler.proxy());
+
+        logger.info("direct-after-bind");
+        assertRecordedLog(handler, INFO_INT, "direct-after-bind", null, SLF4JLogger.class.getName());
+
+        final RuntimeException ex = new RuntimeException("boom");
+        logger.error(ex, "formatted-after-bind {}", 42);
+        assertRecordedLog(handler, ERROR_INT, "formatted-after-bind 42", ex, AbstractLogger.class.getName());
+    }
+
+    @Test
+    public void testConstructorRejectsNullArguments() {
+        assertThrows(IllegalArgumentException.class, () -> new SLF4JLogger(null));
+        assertThrows(IllegalArgumentException.class, () -> new SLF4JLogger(null, recordingLogger(new ArrayList<>(), new ArrayList<>())));
+        assertThrows(IllegalArgumentException.class, () -> new SLF4JLogger("valid", null));
+    }
 }

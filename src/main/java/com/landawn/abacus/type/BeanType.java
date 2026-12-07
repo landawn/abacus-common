@@ -15,12 +15,12 @@
 package com.landawn.abacus.type;
 
 import java.lang.reflect.ParameterizedType;
-import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 
 import com.landawn.abacus.exception.ParsingException;
+import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Strings;
+import com.landawn.abacus.util.cs;
 
 /**
  * Type handler for arbitrary JavaBean (POJO) types.
@@ -51,27 +51,43 @@ public final class BeanType<T> extends AbstractType<T> {
      * @param targetClass the {@code Class} object representing the concrete bean type
      * @param javaType the Java reflection {@code Type} for the bean (may be {@code null} for non-generic classes,
      *                 in which case {@code targetClass} is used as the reflection type)
-     * @throws IllegalArgumentException if both {@code javaType} and {@code targetClass} are {@code null},
+     * @throws IllegalArgumentException if {@code targetClass} is {@code null},
      *         or a reflected generic argument cannot be resolved as a supported type.
      */
     BeanType(final Class<T> targetClass, final java.lang.reflect.Type javaType) throws IllegalArgumentException {
-        super(javaType == null ? TypeFactory.getClassName(targetClass) : TypeFactory.getJavaTypeName(javaType));
+        super(resolveTypeName(targetClass, javaType));
         this.typeClass = targetClass;
         this.javaType = javaType == null ? targetClass : javaType;
         this.xmlName = TypeFactory.getJavaTypeName(this.javaType).replace("<", "&lt;").replace(">", "&gt;"); //NOSONAR
 
         if (this.javaType instanceof ParameterizedType parameterizedType) {
-            final java.lang.reflect.Type[] arguments = parameterizedType.getActualTypeArguments();
-            final List<Type<?>> types = new ArrayList<>(arguments.length);
-
-            for (final java.lang.reflect.Type argument : arguments) {
-                types.add(TypeFactory.getType(argument));
+            // Only a ParameterizedType owner carries generic arguments needing validation; plain Class<?>
+            // owners of static nested generic beans should not be resolved or cached in TypeFactory.
+            if (parameterizedType.getOwnerType() instanceof ParameterizedType ownerType) {
+                TypeFactory.getType(ownerType);
             }
 
-            parameterTypes = Collections.unmodifiableList(types);
+            final java.lang.reflect.Type[] arguments = parameterizedType.getActualTypeArguments();
+
+            if (arguments.length == 0) {
+                parameterTypes = EMPTY_TYPE_LIST;
+            } else {
+                final Type<?>[] types = new Type<?>[arguments.length];
+
+                for (int i = 0; i < arguments.length; i++) {
+                    types[i] = TypeFactory.getType(arguments[i]);
+                }
+
+                parameterTypes = List.of(types);
+            }
         } else {
             parameterTypes = EMPTY_TYPE_LIST;
         }
+    }
+
+    private static String resolveTypeName(final Class<?> targetClass, final java.lang.reflect.Type javaType) {
+        N.checkArgNotNull(targetClass, cs.targetClass);
+        return javaType == null ? TypeFactory.getClassName(targetClass) : TypeFactory.getJavaTypeName(javaType);
     }
 
     /**
@@ -118,6 +134,17 @@ public final class BeanType<T> extends AbstractType<T> {
     @Override
     public List<Type<?>> parameterTypes() {
         return parameterTypes;
+    }
+
+    /**
+     * Indicates whether this bean type was registered with a parameterized reflection type
+     * (including an inner bean parameterized through its enclosing owner type).
+     *
+     * @return {@code true} if {@link #reflectType()} is a {@link ParameterizedType}, {@code false} otherwise
+     */
+    @Override
+    public boolean isParameterizedType() {
+        return javaType instanceof ParameterizedType;
     }
 
     /**
@@ -181,16 +208,16 @@ public final class BeanType<T> extends AbstractType<T> {
      * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
      * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
-     * @param str the JSON string to deserialize; may be {@code null} or empty
+     * @param str the JSON string to deserialize; may be {@code null}, empty, or blank
      * @return a new bean instance populated from the JSON data,
-     *         or {@code null} if {@code str} is {@code null} or empty
-     * @throws ParsingException if the nonempty input has invalid JSON syntax or does not match the target type.
+     *         or {@code null} if {@code str} is {@code null}, empty, or blank
+     * @throws ParsingException if the non-blank input has invalid JSON syntax or does not match the target type.
      * @throws RuntimeException if a selected type handler cannot convert a parsed value, or constructing the target value fails.
      * @see #valueOf(Object)
      * @see #stringOf(Object)
      */
     @Override
     public T valueOf(final String str) throws ParsingException, RuntimeException {
-        return (Strings.isEmpty(str)) ? null : Utils.jsonParser.deserialize(str, Type.of(javaType));
+        return Strings.isBlank(str) ? null : Utils.jsonParser.deserialize(str, this);
     }
 }

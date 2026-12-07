@@ -1406,4 +1406,104 @@ public class ImmutableListTest extends TestBase {
 
         assertFalse(reversed.equals(Arrays.asList("c", "b")));
     }
+
+    @Test
+    public void testReversedView_EqualsHandlesConcurrentShrinkAndGrowthWithoutThrowing() {
+        final ImmutableList<Integer> reversed = ImmutableList.of(1, 2, 3).reversed(); // [3, 2, 1]
+
+        // Simulates a concurrent List whose iterator yields fewer elements than size() reported.
+        final List<Integer> shrunkAfterSize = new java.util.AbstractList<>() {
+            @Override
+            public Integer get(final int index) {
+                return Arrays.asList(3, 2).get(index);
+            }
+
+            @Override
+            public int size() {
+                return 3;
+            }
+
+            @Override
+            public Iterator<Integer> iterator() {
+                return Arrays.asList(3, 2).iterator();
+            }
+        };
+        assertFalse(reversed.equals(shrunkAfterSize));
+
+        // Simulates a concurrent List whose iterator yields more elements than size() reported.
+        final List<Integer> grewAfterSize = new java.util.AbstractList<>() {
+            @Override
+            public Integer get(final int index) {
+                return Arrays.asList(3, 2, 1, 99).get(index);
+            }
+
+            @Override
+            public int size() {
+                return 3;
+            }
+
+            @Override
+            public Iterator<Integer> iterator() {
+                return Arrays.asList(3, 2, 1, 99).iterator();
+            }
+        };
+        assertFalse(reversed.equals(grewAfterSize));
+
+        // ReverseImmutableList vs ReverseImmutableList and vs owning RandomAccessImmutableList
+        assertEquals(reversed, ImmutableList.copyOf(Arrays.asList(1, 2, 3)).reversed());
+        assertEquals(reversed, ImmutableList.of(3, 2, 1));
+        assertFalse(reversed.equals(ImmutableList.of(3, 2, 9)));
+    }
+
+    @Test
+    public void testReversedView_ToArrayForEachHashCodeIsEmptyContainsAllAcrossBackings() {
+        final ImmutableList<String> ownedRev = ImmutableList.of("a", "b", "c").reversed();
+        final ImmutableList<String> linkedRev = ImmutableList.wrap(new java.util.LinkedList<>(Arrays.asList("a", "b", "c"))).reversed();
+
+        for (final ImmutableList<String> rev : Arrays.asList(ownedRev, linkedRev)) {
+            assertFalse(rev.isEmpty());
+            Assertions.assertTrue(rev.containsAll(Arrays.asList("a", "c")));
+            assertFalse(rev.containsAll(Arrays.asList("a", "z")));
+            Assertions.assertThrows(NullPointerException.class, () -> rev.containsAll(null));
+
+            final Object[] objArr = rev.toArray();
+            assertEquals(Object[].class, objArr.getClass());
+            Assertions.assertArrayEquals(new Object[] { "c", "b", "a" }, objArr);
+
+            Assertions.assertArrayEquals(new String[] { "c", "b", "a" }, rev.toArray(new String[0]));
+            final String[] oversized = { "1", "2", "3", "sentinel", "keep" };
+            Assertions.assertSame(oversized, rev.toArray(oversized));
+            Assertions.assertArrayEquals(new String[] { "c", "b", "a", null, "keep" }, oversized);
+            Assertions.assertThrows(NullPointerException.class, () -> rev.toArray((String[]) null));
+            Assertions.assertThrows(ArrayStoreException.class, () -> ((Collection<?>) rev).toArray(new Integer[3]));
+
+            final List<String> visited = new ArrayList<>();
+            rev.forEach(visited::add);
+            assertEquals(Arrays.asList("c", "b", "a"), visited);
+            assertEquals(Arrays.asList("c", "b", "a").hashCode(), rev.hashCode());
+        }
+
+        // Custom List returning String[] from toArray(): reversed.toArray() must still return Object[].class
+        final List<String> typedToArrayBacking = new java.util.AbstractList<>() {
+            private final String[] data = { "x", "y" };
+
+            @Override
+            public String get(final int index) {
+                return data[index];
+            }
+
+            @Override
+            public int size() {
+                return data.length;
+            }
+
+            @Override
+            public Object[] toArray() {
+                return data.clone();
+            }
+        };
+        final Object[] reversedTyped = ImmutableList.wrap(typedToArrayBacking).reversed().toArray();
+        assertEquals(Object[].class, reversedTyped.getClass());
+        Assertions.assertArrayEquals(new Object[] { "y", "x" }, reversedTyped);
+    }
 }

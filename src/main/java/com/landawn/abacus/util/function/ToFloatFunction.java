@@ -13,7 +13,6 @@
  */
 package com.landawn.abacus.util.function;
 
-import com.landawn.abacus.util.Numbers;
 import com.landawn.abacus.util.Throwables;
 
 /**
@@ -47,7 +46,7 @@ public interface ToFloatFunction<T> extends Throwables.ToFloatFunction<T, Runtim
     ToFloatFunction<Float> UNBOX = value -> value == null ? 0 : value;
     /**
      * A predefined {@code ToFloatFunction} that converts any {@link Number} to a primitive {@code float}.
-     * Returns {@code 0.0f} if the input is {@code null}; otherwise converts via {@link Numbers#toFloat(Object)}.
+     * Returns {@code 0.0f} if the input is {@code null}; otherwise returns {@link Number#floatValue()}.
      *
      * <p>Note: This conversion may lose precision. For standard numeric types, overflow after rounding
      * yields {@code Float.POSITIVE_INFINITY} or {@code Float.NEGATIVE_INFINITY}; values just beyond the
@@ -69,7 +68,7 @@ public interface ToFloatFunction<T> extends Throwables.ToFloatFunction<T, Runtim
      * }</pre>
      *
      */
-    ToFloatFunction<Number> FROM_NUM = value -> value == null ? 0 : Numbers.toFloat(value);
+    ToFloatFunction<Number> FROM_NUM = value -> value == null ? 0 : value.floatValue();
 
     /**
      * Applies this function to the given argument and returns a float result.

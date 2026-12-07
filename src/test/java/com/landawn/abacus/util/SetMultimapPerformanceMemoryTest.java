@@ -45,8 +45,8 @@ public class SetMultimapPerformanceMemoryTest extends TestBase {
         }
 
         // G065-01: sorted and identity value sets (copied without the identity index) keep their comparator / identity membership,
-        // their iteration order and their independence; emptied, null and equals-based values beside them are unchanged, and the
-        // value supplier is never called.
+        // their iteration order and their independence; emptied and equals-based values beside them are unchanged, and the
+        // value supplier is never called. (A null stored value collection is rejected: see the next test.)
         @Test
         void testToImmutableMap_sortedAndIdentityValueSetsWithoutSupplier() {
             final String first = new String("x");
@@ -74,11 +74,10 @@ public class SetMultimapPerformanceMemoryTest extends TestBase {
                 supplierCalls.incrementAndGet();
                 return new HashSet<>();
             });
-            // reachable after wrapping: a key whose sorted set was emptied in place, and a null value in the wrapped map
+            // reachable after wrapping: a key whose sorted set was emptied in place
             final TreeSet<String> emptied = sortedSet(String.CASE_INSENSITIVE_ORDER, "gone");
             backing.put("emptied", emptied);
             emptied.clear();
-            backing.put("null", null);
 
             final List<ImmutableMap<String, ImmutableSet<String>>> snapshots = List.of(multimap.toImmutableMap(), multimap.toImmutableMap(LinkedHashMap::new),
                     multimap.toImmutableMap(size -> new TreeMap<>()));
@@ -93,7 +92,7 @@ public class SetMultimapPerformanceMemoryTest extends TestBase {
             assertEquals(0, supplierCalls.get());
 
             for (final ImmutableMap<String, ImmutableSet<String>> snapshot : snapshots) {
-                assertEquals(Set.of("sorted", "identity", "plain", "reversed", "skipList", "descending", "emptied", "null"), new HashSet<>(snapshot.keySet()));
+                assertEquals(Set.of("sorted", "identity", "plain", "reversed", "skipList", "descending", "emptied"), new HashSet<>(snapshot.keySet()));
 
                 final ImmutableSet<String> sorted = snapshot.get("sorted");
                 assertEquals(Arrays.asList("A", "b", "c"), new ArrayList<>(sorted));
@@ -113,7 +112,6 @@ public class SetMultimapPerformanceMemoryTest extends TestBase {
                 assertTrue(snapshot.get("skipList").contains("q"));
                 assertEquals(Arrays.asList("n", "m"), new ArrayList<>(snapshot.get("descending")));
                 assertTrue(snapshot.get("emptied").isEmpty());
-                assertTrue(snapshot.get("null").isEmpty());
 
                 assertThrows(UnsupportedOperationException.class, () -> sorted.add("e"));
                 assertThrows(UnsupportedOperationException.class, () -> identityCopy.remove(first));
@@ -123,11 +121,39 @@ public class SetMultimapPerformanceMemoryTest extends TestBase {
             // every snapshot owns its own copies, and keeps the key order of the map it was built in
             assertNotSame(snapshots.get(0).get("sorted"), snapshots.get(1).get("sorted"));
             assertNotSame(snapshots.get(0).get("identity"), snapshots.get(1).get("identity"));
-            assertEquals(Arrays.asList("sorted", "identity", "plain", "reversed", "skipList", "descending", "emptied", "null"),
+            assertEquals(Arrays.asList("sorted", "identity", "plain", "reversed", "skipList", "descending", "emptied"),
                     new ArrayList<>(snapshots.get(0).keySet()));
             assertEquals(new ArrayList<>(snapshots.get(0).keySet()), new ArrayList<>(snapshots.get(1).keySet()));
-            assertEquals(Arrays.asList("descending", "emptied", "identity", "null", "plain", "reversed", "skipList", "sorted"),
+            assertEquals(Arrays.asList("descending", "emptied", "identity", "plain", "reversed", "skipList", "sorted"),
                     new ArrayList<>(snapshots.get(2).keySet()));
+        }
+
+        // A null value collection put into the wrapped map behind the multimap's back is rejected by every toImmutableMap
+        // overload (it used to be snapshotted as an empty set); the value supplier is still never called, and the same
+        // multimap snapshots normally once the null value is gone.
+        @Test
+        void testToImmutableMap_nullStoredValueCollectionIsRejected() {
+            final Map<String, Set<String>> backing = new LinkedHashMap<>();
+            backing.put("sorted", sortedSet(String.CASE_INSENSITIVE_ORDER, "b", "A"));
+
+            final AtomicInteger supplierCalls = new AtomicInteger();
+            final SetMultimap<String, String> multimap = SetMultimap.wrap(backing, () -> {
+                supplierCalls.incrementAndGet();
+                return new HashSet<>();
+            });
+            backing.put("null", null);
+
+            assertThrows(IllegalArgumentException.class, () -> multimap.toImmutableMap());
+            assertThrows(IllegalArgumentException.class, () -> multimap.toImmutableMap(LinkedHashMap::new));
+            assertThrows(IllegalArgumentException.class, () -> multimap.toImmutableMap(size -> new TreeMap<>()));
+            assertEquals(0, supplierCalls.get());
+
+            backing.remove("null");
+
+            final ImmutableMap<String, ImmutableSet<String>> snapshot = multimap.toImmutableMap();
+            assertEquals(Arrays.asList("sorted"), new ArrayList<>(snapshot.keySet()));
+            assertEquals(Arrays.asList("A", "b"), new ArrayList<>(snapshot.get("sorted")));
+            assertEquals(0, supplierCalls.get());
         }
 
         // G065-01: the common sorted configuration (TreeMap keys, TreeSet values) snapshots in key and value order, independently.

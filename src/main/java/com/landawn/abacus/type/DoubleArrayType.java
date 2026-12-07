@@ -98,7 +98,7 @@ public final class DoubleArrayType extends ObjectArrayType<Double> {
      * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the string to parse; may be {@code null}
-     * @return the parsed {@code Double[]}, or {@code null} if {@code str} is {@code null} or blank
+     * @return the parsed {@code Double[]}, or {@code null} if {@code str} is {@code null}, empty, or blank
      * @throws IllegalArgumentException if an unquoted element is empty or whitespace-only, or a quoted element
      *         contains a malformed Unicode escape
      * @throws NumberFormatException if a quoted element is empty, or a non-{@code null} element (after removing
@@ -123,22 +123,43 @@ public final class DoubleArrayType extends ObjectArrayType<Double> {
 
         final String[] elements = split(str);
         final int len = elements.length;
+
+        if (len == 0) {
+            return N.EMPTY_DOUBLE_OBJ_ARRAY;
+        }
+
         final Double[] array = new Double[len];
 
-        if (len > 0) {
-            for (int i = 0; i < len; i++) {
-                if (elements[i].length() == 4 && elements[i].equals(NULL_STRING)) {
-                    array[i] = null;
-                } else {
-                    // A quoted element (["1", 2]) is read like an unquoted one, as Long[], the primitive arrays and
-                    // N.fromJson do; it can contain JSON escapes. The helper leaves empty quoted tokens intact so they
-                    // still fail instead of becoming null.
-                    array[i] = elementType.valueOf(jsonElementContent(elements[i]));
-                }
+        for (int i = 0; i < len; i++) {
+            if (elements[i].length() == 4 && elements[i].equals(NULL_STRING)) {
+                array[i] = null;
+            } else {
+                // A quoted element (["1", 2]) is read like an unquoted one, as Long[], the primitive arrays and
+                // N.fromJson do; it can contain JSON escapes. The helper leaves empty quoted tokens intact so they
+                // still fail instead of becoming null.
+                array[i] = elementType.valueOf(jsonElementContent(elements[i]));
             }
         }
 
         return array;
+    }
+
+    /**
+     * Converts an object to a {@code Double[]}, cloning an existing {@code Double[]} directly.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return a cloned {@code Double[]} if {@code obj} is already a {@code Double[]}, the parsed array otherwise, or {@code null} if {@code obj} is {@code null}
+     */
+    @MayReturnNull
+    @Override
+    public Double[] valueOf(final Object obj) {
+        if (obj == null) {
+            return null; // NOSONAR
+        } else if (obj instanceof Double[] array) {
+            return array.clone();
+        }
+
+        return super.valueOf(obj);
     }
 
     /**
@@ -168,6 +189,40 @@ public final class DoubleArrayType extends ObjectArrayType<Double> {
     public void appendTo(final Appendable appendable, final Double[] x) throws NullPointerException, IOException {
         if (x == null) {
             appendable.append(NULL_STRING);
+        } else if (appendable instanceof StringBuilder sb) {
+            sb.append(SK._BRACKET_L);
+
+            for (int i = 0, len = x.length; i < len; i++) {
+                if (i > 0) {
+                    sb.append(ELEMENT_SEPARATOR);
+                }
+
+                if (x[i] == null) {
+                    sb.append(NULL_STRING);
+                } else {
+                    sb.append(x[i].doubleValue());
+                }
+            }
+
+            sb.append(SK._BRACKET_R);
+        } else if (appendable instanceof StringBuffer sb) {
+            sb.append(SK._BRACKET_L);
+
+            for (int i = 0, len = x.length; i < len; i++) {
+                if (i > 0) {
+                    sb.append(ELEMENT_SEPARATOR);
+                }
+
+                if (x[i] == null) {
+                    sb.append(NULL_STRING);
+                } else {
+                    sb.append(x[i].doubleValue());
+                }
+            }
+
+            sb.append(SK._BRACKET_R);
+        } else if (appendable instanceof CharacterWriter writer) {
+            serializeTo(writer, x, null);
         } else {
             appendable.append(SK._BRACKET_L);
 

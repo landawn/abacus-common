@@ -564,13 +564,26 @@ public class SeqReview20260924bTest extends TestBase {
                     s -> s.sps(2, executor, st -> null));
 
             for (int i = 0; i < ops.size(); i++) {
+                final int index = i;
                 final AtomicInteger closed = new AtomicInteger();
-                assertEquals(Collections.emptyList(), ops.get(i).apply(Seq.<Integer, Exception> of(1, 2).onClose(closed::incrementAndGet)).toList(), "op " + i);
+                // deep review 2026-11-30 (round 12, D3): a null stream is a NullPointerException ("transfer returned null" /
+                // "operation returned null"), the source closed first. It used to be an empty sequence.
+                final NullPointerException e = assertThrows(NullPointerException.class,
+                        () -> ops.get(index).apply(Seq.<Integer, Exception> of(1, 2).onClose(closed::incrementAndGet)).toList(), "op " + i);
+                assertEquals(i < 3 ? "transfer returned null" : "operation returned null", e.getMessage(), "op " + i);
                 assertEquals(1, closed.get(), "op " + i);
 
                 // closing without traversal closes the source too
                 final AtomicInteger closed2 = new AtomicInteger();
-                ops.get(i).apply(Seq.<Integer, Exception> of(1, 2).onClose(closed2::incrementAndGet)).close();
+
+                if (i == 2) {
+                    // deferred: the function only runs on traversal, so closing first never sees its null result
+                    ops.get(i).apply(Seq.<Integer, Exception> of(1, 2).onClose(closed2::incrementAndGet)).close();
+                } else {
+                    // (round 12, D3): the eager forms fail at once
+                    assertThrows(NullPointerException.class, () -> ops.get(index).apply(Seq.<Integer, Exception> of(1, 2).onClose(closed2::incrementAndGet)));
+                }
+
                 assertEquals(1, closed2.get(), "op " + i + " close only");
             }
         } finally {

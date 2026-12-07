@@ -14,6 +14,7 @@
 
 package com.landawn.abacus.util.stream;
 
+import java.util.AbstractCollection;
 import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -21,7 +22,6 @@ import java.util.Collection;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.Iterator;
-import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -115,7 +115,7 @@ class ArrayStream<T> extends AbstractStream<T> {
      * @throws NullPointerException if {@code values} is {@code null}
      */
     ArrayStream(final T[] values) throws NullPointerException {
-        this(values, 0, values.length);
+        this(values, false, null, null);
     }
 
     /**
@@ -126,7 +126,7 @@ class ArrayStream<T> extends AbstractStream<T> {
      * @throws NullPointerException if {@code values} is {@code null}
      */
     ArrayStream(final T[] values, final Collection<LocalRunnable> closeHandlers) throws NullPointerException {
-        this(values, 0, values.length, closeHandlers);
+        this(values, false, null, closeHandlers);
     }
 
     /**
@@ -140,13 +140,23 @@ class ArrayStream<T> extends AbstractStream<T> {
      */
     ArrayStream(final T[] values, final boolean sorted, final Comparator<? super T> comparator, final Collection<LocalRunnable> closeHandlers)
             throws NullPointerException {
-        this(values, 0, values.length, sorted, comparator, closeHandlers);
+        super(sorted, comparator, closeHandlers);
+
+        if (values == null) {
+            final NullPointerException e = new NullPointerException();
+            closeAfterFailure(e);
+            throw e;
+        }
+
+        elements = values;
+        fromIndex = 0;
+        toIndex = values.length;
     }
 
     /**
      * Constructs an ArrayStream from a range within the object array.
      *
-     * @param values the object array to stream
+     * @param values the object array to stream; a {@code null} array is treated as having length zero
      * @param fromIndex the start index (inclusive) of the range
      * @param toIndex the end index (exclusive) of the range
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code toIndex > values.length}, or {@code fromIndex > toIndex}
@@ -158,7 +168,7 @@ class ArrayStream<T> extends AbstractStream<T> {
     /**
      * Constructs an ArrayStream from a range within the object array with close handlers.
      *
-     * @param values the object array to stream
+     * @param values the object array to stream; a {@code null} array is treated as having length zero
      * @param fromIndex the start index (inclusive) of the range
      * @param toIndex the end index (exclusive) of the range
      * @param closeHandlers handlers to execute when the stream is closed
@@ -170,9 +180,8 @@ class ArrayStream<T> extends AbstractStream<T> {
 
     /**
      * Constructs an ArrayStream from a range within the object array with all configuration options.
-     * This is the primary constructor that all other constructors delegate to.
      *
-     * @param values the object array to stream
+     * @param values the object array to stream; a {@code null} array is treated as having length zero
      * @param fromIndex the start index (inclusive) of the range
      * @param toIndex the end index (exclusive) of the range
      * @param sorted whether the array elements in the range are in sorted order
@@ -181,15 +190,23 @@ class ArrayStream<T> extends AbstractStream<T> {
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code toIndex > values.length},
      *         or {@code fromIndex > toIndex}
      */
+    @SuppressWarnings("unchecked")
     ArrayStream(final T[] values, final int fromIndex, final int toIndex, final boolean sorted, final Comparator<? super T> comparator,
             final Collection<LocalRunnable> closeHandlers) throws IndexOutOfBoundsException {
         super(sorted, comparator, closeHandlers);
 
+        // checkFromToIndex closes this stream (running closeHandlers) before rethrowing, as in the primitive Array*Stream.
         checkFromToIndex(fromIndex, toIndex, N.len(values));
 
-        elements = values;
-        this.fromIndex = fromIndex;
-        this.toIndex = toIndex;
+        if (values == null || fromIndex == toIndex) {
+            elements = (T[]) N.EMPTY_OBJECT_ARRAY;
+            this.fromIndex = 0;
+            this.toIndex = 0;
+        } else {
+            elements = values;
+            this.fromIndex = fromIndex;
+            this.toIndex = toIndex;
+        }
     }
 
     /**
@@ -210,32 +227,78 @@ class ArrayStream<T> extends AbstractStream<T> {
         checkArgNotNull(predicate, cs.predicate);
 
         return newStream(new ObjIteratorEx<>() { //NOSONAR
-            private boolean hasNext = false;
+            private Object next = NONE;
             private int cursor = fromIndex;
 
             @Override
             public boolean hasNext() {
-                if (!hasNext && cursor < toIndex) {
-                    do {
-                        if (predicate.test(elements[cursor])) {
-                            hasNext = true;
+                if (next == NONE) {
+                    while (cursor < toIndex) {
+                        final T candidate = elements[cursor++];
+
+                        if (predicate.test(candidate)) {
+                            next = candidate;
                             break;
                         }
-                    } while (++cursor < toIndex);
+                    }
                 }
 
-                return hasNext;
+                return next != NONE;
             }
 
+            @SuppressWarnings("unchecked")
             @Override
             public T next() throws NoSuchElementException {
-                if (!hasNext && !hasNext()) {
+                if (next == NONE && !hasNext()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                hasNext = false;
+                final T result = (T) next;
+                next = NONE;
+                return result;
+            }
 
-                return elements[cursor++];
+            // deep review 2026-11-30 G14 (sibling hint S11): count() and toList() (which toArray() is built on) with their
+            // own loop over the backing array instead of the inherited hasNext()/next() loops, whose call sites are shared
+            // by every iterator class. Same predicate calls in the same order; when the predicate throws, the cursor is
+            // past the failing element and no element is pending, exactly as after a failing hasNext().
+            @Override
+            public long count() {
+                long ret = 0;
+
+                if (next != NONE) {
+                    next = NONE;
+                    ret++;
+                }
+
+                while (cursor < toIndex) {
+                    if (predicate.test(elements[cursor++])) {
+                        ret++;
+                    }
+                }
+
+                return ret;
+            }
+
+            @SuppressWarnings("unchecked")
+            @Override
+            public List<T> toList() {
+                final List<T> result = new ArrayList<>();
+
+                if (next != NONE) {
+                    result.add((T) next);
+                    next = NONE;
+                }
+
+                while (cursor < toIndex) {
+                    final T candidate = elements[cursor++];
+
+                    if (predicate.test(candidate)) {
+                        result.add(candidate);
+                    }
+                }
+
+                return result;
             }
         }, isSorted(), comparator());
     }
@@ -261,31 +324,79 @@ class ArrayStream<T> extends AbstractStream<T> {
 
         return newStream(new ObjIteratorEx<>() { //NOSONAR
             private boolean hasMore = true;
-            private boolean hasNext = false;
+            private Object next = NONE;
             private int cursor = fromIndex;
 
             @Override
             public boolean hasNext() {
-                if (!hasNext && hasMore && cursor < toIndex) {
-                    if (predicate.test(elements[cursor])) {
-                        hasNext = true;
+                if (next == NONE && hasMore && cursor < toIndex) {
+                    final T candidate = elements[cursor++];
+
+                    if (predicate.test(candidate)) {
+                        next = candidate;
                     } else {
                         hasMore = false;
                     }
                 }
 
-                return hasNext;
+                return next != NONE;
             }
 
+            @SuppressWarnings("unchecked")
             @Override
             public T next() throws NoSuchElementException {
-                if (!hasNext && !hasNext()) {
+                if (next == NONE && !hasNext()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                hasNext = false;
+                final T result = (T) next;
+                next = NONE;
+                return result;
+            }
 
-                return elements[cursor++];
+            // deep review 2026-11-30 G14 (sibling hint S11): bulk count() and toList() as in filter() above; the first
+            // element the predicate rejects ends the stream and is consumed, as by hasNext().
+            @Override
+            public long count() {
+                long ret = 0;
+
+                if (next != NONE) {
+                    next = NONE;
+                    ret++;
+                }
+
+                while (hasMore && cursor < toIndex) {
+                    if (predicate.test(elements[cursor++])) {
+                        ret++;
+                    } else {
+                        hasMore = false;
+                    }
+                }
+
+                return ret;
+            }
+
+            @SuppressWarnings("unchecked")
+            @Override
+            public List<T> toList() {
+                final List<T> result = new ArrayList<>();
+
+                if (next != NONE) {
+                    result.add((T) next);
+                    next = NONE;
+                }
+
+                while (hasMore && cursor < toIndex) {
+                    final T candidate = elements[cursor++];
+
+                    if (predicate.test(candidate)) {
+                        result.add(candidate);
+                    } else {
+                        hasMore = false;
+                    }
+                }
+
+                return result;
             }
         }, isSorted(), comparator());
     }
@@ -317,12 +428,15 @@ class ArrayStream<T> extends AbstractStream<T> {
             public boolean hasNext() {
                 if (!hasNext && cursor < toIndex) {
                     if (!dropped) {
-                        do {
-                            if (!predicate.test(elements[cursor])) {
+                        while (cursor < toIndex) {
+                            final int idx = cursor++;
+
+                            if (!predicate.test(elements[idx])) {
+                                cursor = idx;
                                 hasNext = true;
                                 break;
                             }
-                        } while (++cursor < toIndex);
+                        }
                         dropped = true;
                     } else {
                         hasNext = true;
@@ -342,6 +456,83 @@ class ArrayStream<T> extends AbstractStream<T> {
 
                 return elements[cursor++];
             }
+
+            // deep review 2026-11-27 G13: bulk terminal paths as in the seven primitive Array*Stream.dropWhile(): once the
+            // prefix is dropped (by hasNext(), which tests it exactly as next() would), the rest is a plain array range.
+            @Override
+            public long count() {
+                if (!hasNext()) {
+                    return 0;
+                }
+
+                final long ret = toIndex - cursor;
+                cursor = toIndex;
+                hasNext = false;
+                return ret;
+            }
+
+            // deep review 2026-11-30 G14: a downstream skip(n)/skipRange/step moves the cursor instead of calling next()
+            // n times. It is failure-atomic: only hasNext() runs the predicate (dropping the prefix exactly as next()
+            // would), and a predicate failure there consumes none of the elements this iterator emits; the cursor move
+            // that follows cannot fail.
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
+            }
+
+            @Override
+            public void advance(final long n) {
+                if (n <= 0 || !hasNext()) {
+                    return;
+                }
+
+                cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
+                hasNext = false;
+            }
+
+            @Override
+            public <A> A[] toArray(final A[] a) {
+                N.requireNonNull(a, cs.a);
+
+                if (!hasNext()) {
+                    if (a.length > 0) {
+                        a[0] = null;
+                    }
+
+                    return a;
+                }
+
+                final int len = toIndex - cursor;
+                final A[] ret;
+
+                if (a.length < len) {
+                    ret = Arrays.copyOfRange(elements, cursor, toIndex, (Class<? extends A[]>) a.getClass());
+                } else {
+                    N.copy(elements, cursor, a, 0, len);
+
+                    if (a.length > len) {
+                        a[len] = null;
+                    }
+
+                    ret = a;
+                }
+
+                cursor = toIndex;
+                hasNext = false;
+                return ret;
+            }
+
+            @Override
+            public List<T> toList() {
+                if (!hasNext()) {
+                    return new ArrayList<>(0);
+                }
+
+                final List<T> ret = rangeToList(elements, cursor, toIndex, null);
+                cursor = toIndex;
+                hasNext = false;
+                return ret;
+            }
         }, isSorted(), comparator());
     }
 
@@ -350,8 +541,9 @@ class ArrayStream<T> extends AbstractStream<T> {
      * The first element is always included; subsequent elements are included at intervals
      * of {@code step}.
      *
-     * <p>This is a stateful intermediate operation. If {@code step == 1}, this method
-     * returns an equivalent stream without copying the backing array.
+     * <p>This is a lazy intermediate operation that jumps over the skipped elements without reading them. If
+     * {@code step == 1} or this stream is empty, this stream itself is returned. The sorted state and comparator are
+     * preserved.
      *
      * <pre>{@code
      * // From [0, 1, 2, 3, 4, 5] with step=2: [0, 2, 4]
@@ -416,6 +608,8 @@ class ArrayStream<T> extends AbstractStream<T> {
 
             @Override
             public <A> A[] toArray(A[] a) {
+                N.requireNonNull(a, cs.a);
+
                 // Don't use count() here - it now drains the iterator (sets cursor=toIndex)
                 // to honour the IteratorEx.count() contract. Compute the size directly.
                 final long rem = toIndex - cursor;
@@ -433,7 +627,49 @@ class ArrayStream<T> extends AbstractStream<T> {
 
                 return a;
             }
+
+            // deep review 2026-11-27 G13: presized like toArray(A[]) above instead of the inherited unsized list.
+            @Override
+            public List<T> toList() {
+                final long rem = toIndex - cursor;
+                final List<T> result = new ArrayList<>((int) ((rem % stepToUse == 0) ? rem / stepToUse : rem / stepToUse + 1));
+
+                while (cursor < toIndex) {
+                    result.add(elements[cursor]);
+                    cursor = cursor > toIndex - stepToUse ? toIndex : cursor + stepToUse;
+                }
+
+                return result;
+            }
         }, isSorted(), comparator());
+    }
+
+    /**
+     * Completes an {@code ObjIteratorEx.toArray(A[])} loop whose callback may have re-entrantly consumed elements from
+     * the same iterator, yielding {@code actualLen <= buf.length} elements instead of the initial {@code toIndex - cursor}.
+     */
+    private static <A> A[] finishToArray(final A[] a, final A[] buf, final int actualLen) {
+        if (buf == a) {
+            if (a.length > actualLen) {
+                a[actualLen] = null;
+            }
+
+            return a;
+        }
+
+        if (a.length >= actualLen) {
+            if (actualLen > 0) {
+                System.arraycopy(buf, 0, a, 0, actualLen);
+            }
+
+            if (a.length > actualLen) {
+                a[actualLen] = null;
+            }
+
+            return a;
+        }
+
+        return actualLen == buf.length ? buf : Arrays.copyOf(buf, actualLen);
     }
 
     /**
@@ -472,19 +708,39 @@ class ArrayStream<T> extends AbstractStream<T> {
             }
 
             @Override
-            public <A> A[] toArray(A[] a) {
-                final int len = toIndex - cursor;
-                a = a.length >= len ? a : (A[]) N.newArray(a.getClass().getComponentType(), len);
+            public <A> A[] toArray(final A[] a) {
+                N.requireNonNull(a, cs.a);
 
-                for (int i = 0; i < len; i++) {
-                    a[i] = (A) mapper.apply(elements[cursor++]);
+                final int maxLen = toIndex - cursor;
+                if (maxLen <= 0) {
+                    if (a.length > 0) {
+                        a[0] = null;
+                    }
+
+                    return a;
                 }
 
-                if (a.length > len) {
-                    a[len] = null;
+                final A[] buf = a.length >= maxLen ? a : (A[]) N.newArray(a.getClass().getComponentType(), maxLen);
+                int idx = 0;
+
+                while (cursor < toIndex) {
+                    buf[idx++] = (A) mapper.apply(elements[cursor++]);
                 }
 
-                return a;
+                return finishToArray(a, buf, idx);
+            }
+
+            // deep review 2026-11-27 G13: presized, as ArrayIntStream.mapToObj() does; the inherited toList() grew an
+            // unsized ArrayList. The cursor is re-checked on every step, so the size is only a capacity hint.
+            @Override
+            public List<R> toList() {
+                final List<R> result = new ArrayList<>(toIndex - cursor);
+
+                while (cursor < toIndex) {
+                    result.add(mapper.apply(elements[cursor++]));
+                }
+
+                return result;
             }
         }, false, null);
     }
@@ -513,11 +769,10 @@ class ArrayStream<T> extends AbstractStream<T> {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final R result = mapper.apply(elements[cursor], cursor < toIndex - 1 ? elements[cursor + 1] : null);
+                final int cur = cursor;
+                cursor = increment < toIndex - cur && windowSize < toIndex - cur ? cur + increment : toIndex;
 
-                cursor = increment < toIndex - cursor && windowSize < toIndex - cursor ? cursor + increment : toIndex;
-
-                return result;
+                return mapper.apply(elements[cur], cur < toIndex - 1 ? elements[cur + 1] : null);
             }
 
         }, false, null);
@@ -547,12 +802,10 @@ class ArrayStream<T> extends AbstractStream<T> {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final R result = mapper.apply(elements[cursor], cursor < toIndex - 1 ? elements[cursor + 1] : null,
-                        cursor < toIndex - 2 ? elements[cursor + 2] : null);
+                final int cur = cursor;
+                cursor = increment < toIndex - cur && windowSize < toIndex - cur ? cur + increment : toIndex;
 
-                cursor = increment < toIndex - cursor && windowSize < toIndex - cursor ? cursor + increment : toIndex;
-
-                return result;
+                return mapper.apply(elements[cur], cur < toIndex - 1 ? elements[cur + 1] : null, cur < toIndex - 2 ? elements[cur + 2] : null);
             }
 
         }, false, null);
@@ -606,36 +859,61 @@ class ArrayStream<T> extends AbstractStream<T> {
 
                 @Override
                 public void advance(long n) {
-                    if (n <= 0) {
+                    if (n <= 0 || cursor >= toIndex) {
                         return;
                     }
 
-                    if ((n > 0) && hasNext()) {
+                    if (cursor == fromIndex) {
+                        // Still apply mapperForFirst exactly once, as next() would; the rest is a plain cursor move.
                         next();
-                        n -= 1;
-                        final long remaining = toIndex - cursor;
-                        cursor = n < remaining ? (int) (cursor + Math.min(n, Integer.MAX_VALUE - cursor)) : toIndex;
+                        n--;
                     }
+
+                    cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
                 }
 
                 @Override
-                public <A> A[] toArray(A[] a) {
-                    final int len = toIndex - cursor;
-                    a = a.length >= len ? a : (A[]) N.newArray(a.getClass().getComponentType(), len);
+                public <A> A[] toArray(final A[] a) {
+                    N.requireNonNull(a, cs.a);
 
-                    for (int i = 0; i < len; i++) {
+                    final int maxLen = toIndex - cursor;
+                    if (maxLen <= 0) {
+                        if (a.length > 0) {
+                            a[0] = null;
+                        }
+
+                        return a;
+                    }
+
+                    final A[] buf = a.length >= maxLen ? a : (A[]) N.newArray(a.getClass().getComponentType(), maxLen);
+                    int idx = 0;
+
+                    while (cursor < toIndex) {
                         if (cursor == fromIndex) {
-                            a[i] = (A) mapperForFirst.apply(elements[cursor++]);
+                            buf[idx++] = (A) mapperForFirst.apply(elements[cursor++]);
                         } else {
-                            a[i] = (A) elements[cursor++];
+                            buf[idx++] = (A) elements[cursor++];
                         }
                     }
 
-                    if (a.length > len) {
-                        a[len] = null;
+                    return finishToArray(a, buf, idx);
+                }
+
+                // deep review 2026-11-30 G14: presized like map(); the inherited toList() grew an unsized ArrayList (3.6x
+                // the allocation for 1M elements). The cursor is re-checked on every step, so the size is a capacity hint.
+                @Override
+                public List<T> toList() {
+                    final List<T> result = new ArrayList<>(toIndex - cursor);
+
+                    while (cursor < toIndex) {
+                        if (cursor == fromIndex) {
+                            result.add(mapperForFirst.apply(elements[cursor++]));
+                        } else {
+                            result.add(elements[cursor++]);
+                        }
                     }
 
-                    return a;
+                    return result;
                 }
             }, false, null);
         }
@@ -650,7 +928,7 @@ class ArrayStream<T> extends AbstractStream<T> {
         checkArgNotNull(mapperForElse, cs.mapperForElse);
 
         if (fromIndex == toIndex) {
-            return (Stream<R>) this;
+            return newStream((R[]) N.EMPTY_OBJECT_ARRAY, 0, 0, false, null);
         } else if (toIndex - fromIndex == 1) {
             return map(mapperForFirst);
         } else {
@@ -676,23 +954,46 @@ class ArrayStream<T> extends AbstractStream<T> {
                 }
 
                 @Override
-                public <A> A[] toArray(A[] a) {
-                    final int len = toIndex - cursor;
-                    a = a.length >= len ? a : (A[]) N.newArray(a.getClass().getComponentType(), len);
+                public <A> A[] toArray(final A[] a) {
+                    N.requireNonNull(a, cs.a);
 
-                    for (int i = 0; i < len; i++) {
+                    final int maxLen = toIndex - cursor;
+                    if (maxLen <= 0) {
+                        if (a.length > 0) {
+                            a[0] = null;
+                        }
+
+                        return a;
+                    }
+
+                    final A[] buf = a.length >= maxLen ? a : (A[]) N.newArray(a.getClass().getComponentType(), maxLen);
+                    int idx = 0;
+
+                    while (cursor < toIndex) {
                         if (cursor == fromIndex) {
-                            a[i] = (A) mapperForFirst.apply(elements[cursor++]);
+                            buf[idx++] = (A) mapperForFirst.apply(elements[cursor++]);
                         } else {
-                            a[i] = (A) mapperForElse.apply(elements[cursor++]);
+                            buf[idx++] = (A) mapperForElse.apply(elements[cursor++]);
                         }
                     }
 
-                    if (a.length > len) {
-                        a[len] = null;
+                    return finishToArray(a, buf, idx);
+                }
+
+                // deep review 2026-11-30 G14: presized like map(), see mapFirst() above.
+                @Override
+                public List<R> toList() {
+                    final List<R> result = new ArrayList<>(toIndex - cursor);
+
+                    while (cursor < toIndex) {
+                        if (cursor == fromIndex) {
+                            result.add(mapperForFirst.apply(elements[cursor++]));
+                        } else {
+                            result.add(mapperForElse.apply(elements[cursor++]));
+                        }
                     }
 
-                    return a;
+                    return result;
                 }
             }, false, null);
         }
@@ -731,24 +1032,76 @@ class ArrayStream<T> extends AbstractStream<T> {
                     }
                 }
 
+                // deep review 2026-11-30 G14: bulk paths as in mapFirst(). Only the last element is mapped, so the others
+                // are passed over by a cursor move, and mapperForLast runs exactly when the inherited next() loops ran it:
+                // once (through next(), which consumes the element before mapping it) if the last element is consumed.
                 @Override
-                public <A> A[] toArray(A[] a) {
-                    final int len = toIndex - cursor;
-                    a = a.length >= len ? a : (A[]) N.newArray(a.getClass().getComponentType(), len);
+                public long count() {
+                    if (cursor >= toIndex) {
+                        return 0;
+                    }
 
-                    for (int i = 0; i < len; i++) {
+                    final long ret = toIndex - cursor;
+                    cursor = last;
+                    next();
+                    return ret;
+                }
+
+                @Override
+                public void advance(final long n) {
+                    if (n <= 0 || cursor >= toIndex) {
+                        return;
+                    }
+
+                    if (n < toIndex - cursor) {
+                        cursor += (int) n;
+                    } else {
+                        cursor = last;
+                        next();
+                    }
+                }
+
+                @Override
+                public <A> A[] toArray(final A[] a) {
+                    N.requireNonNull(a, cs.a);
+
+                    final int maxLen = toIndex - cursor;
+                    if (maxLen <= 0) {
+                        if (a.length > 0) {
+                            a[0] = null;
+                        }
+
+                        return a;
+                    }
+
+                    final A[] buf = a.length >= maxLen ? a : (A[]) N.newArray(a.getClass().getComponentType(), maxLen);
+                    int idx = 0;
+
+                    while (cursor < toIndex) {
                         if (cursor == last) {
-                            a[i] = (A) mapperForLast.apply(elements[cursor++]);
+                            buf[idx++] = (A) mapperForLast.apply(elements[cursor++]);
                         } else {
-                            a[i] = (A) elements[cursor++];
+                            buf[idx++] = (A) elements[cursor++];
                         }
                     }
 
-                    if (a.length > len) {
-                        a[len] = null;
+                    return finishToArray(a, buf, idx);
+                }
+
+                // deep review 2026-11-30 G14: presized like map(), see mapFirst() above.
+                @Override
+                public List<T> toList() {
+                    final List<T> result = new ArrayList<>(toIndex - cursor);
+
+                    while (cursor < toIndex) {
+                        if (cursor == last) {
+                            result.add(mapperForLast.apply(elements[cursor++]));
+                        } else {
+                            result.add(elements[cursor++]);
+                        }
                     }
 
-                    return a;
+                    return result;
                 }
             }, false, null);
         }
@@ -785,23 +1138,46 @@ class ArrayStream<T> extends AbstractStream<T> {
             }
 
             @Override
-            public <A> A[] toArray(A[] a) {
-                final int len = toIndex - cursor;
-                a = a.length >= len ? a : (A[]) N.newArray(a.getClass().getComponentType(), len);
+            public <A> A[] toArray(final A[] a) {
+                N.requireNonNull(a, cs.a);
 
-                for (int i = 0; i < len; i++) {
+                final int maxLen = toIndex - cursor;
+                if (maxLen <= 0) {
+                    if (a.length > 0) {
+                        a[0] = null;
+                    }
+
+                    return a;
+                }
+
+                final A[] buf = a.length >= maxLen ? a : (A[]) N.newArray(a.getClass().getComponentType(), maxLen);
+                int idx = 0;
+
+                while (cursor < toIndex) {
                     if (cursor == last) {
-                        a[i] = (A) mapperForLast.apply(elements[cursor++]);
+                        buf[idx++] = (A) mapperForLast.apply(elements[cursor++]);
                     } else {
-                        a[i] = (A) mapperForElse.apply(elements[cursor++]);
+                        buf[idx++] = (A) mapperForElse.apply(elements[cursor++]);
                     }
                 }
 
-                if (a.length > len) {
-                    a[len] = null;
+                return finishToArray(a, buf, idx);
+            }
+
+            // deep review 2026-11-30 G14: presized like map(), see mapFirst() above.
+            @Override
+            public List<R> toList() {
+                final List<R> result = new ArrayList<>(toIndex - cursor);
+
+                while (cursor < toIndex) {
+                    if (cursor == last) {
+                        result.add(mapperForLast.apply(elements[cursor++]));
+                    } else {
+                        result.add(mapperForElse.apply(elements[cursor++]));
+                    }
                 }
 
-                return a;
+                return result;
             }
         }, false, null);
     }
@@ -831,13 +1207,19 @@ class ArrayStream<T> extends AbstractStream<T> {
 
             @Override
             public char[] toArray() {
-                final char[] a = new char[toIndex - cursor];
-
-                for (int i = 0, len = toIndex - cursor; i < len; i++) {
-                    a[i] = mapper.applyAsChar(elements[cursor++]);
+                final int len = toIndex - cursor;
+                if (len <= 0) {
+                    return N.EMPTY_CHAR_ARRAY;
                 }
 
-                return a;
+                final char[] a = new char[len];
+                int idx = 0;
+
+                while (cursor < toIndex) {
+                    a[idx++] = mapper.applyAsChar(elements[cursor++]);
+                }
+
+                return idx == len ? a : Arrays.copyOf(a, idx);
             }
         }, false);
     }
@@ -867,13 +1249,19 @@ class ArrayStream<T> extends AbstractStream<T> {
 
             @Override
             public byte[] toArray() {
-                final byte[] a = new byte[toIndex - cursor];
-
-                for (int i = 0, len = toIndex - cursor; i < len; i++) {
-                    a[i] = mapper.applyAsByte(elements[cursor++]);
+                final int len = toIndex - cursor;
+                if (len <= 0) {
+                    return N.EMPTY_BYTE_ARRAY;
                 }
 
-                return a;
+                final byte[] a = new byte[len];
+                int idx = 0;
+
+                while (cursor < toIndex) {
+                    a[idx++] = mapper.applyAsByte(elements[cursor++]);
+                }
+
+                return idx == len ? a : Arrays.copyOf(a, idx);
             }
         }, false);
     }
@@ -903,13 +1291,19 @@ class ArrayStream<T> extends AbstractStream<T> {
 
             @Override
             public short[] toArray() {
-                final short[] a = new short[toIndex - cursor];
-
-                for (int i = 0, len = toIndex - cursor; i < len; i++) {
-                    a[i] = mapper.applyAsShort(elements[cursor++]);
+                final int len = toIndex - cursor;
+                if (len <= 0) {
+                    return N.EMPTY_SHORT_ARRAY;
                 }
 
-                return a;
+                final short[] a = new short[len];
+                int idx = 0;
+
+                while (cursor < toIndex) {
+                    a[idx++] = mapper.applyAsShort(elements[cursor++]);
+                }
+
+                return idx == len ? a : Arrays.copyOf(a, idx);
             }
         }, false);
     }
@@ -939,13 +1333,19 @@ class ArrayStream<T> extends AbstractStream<T> {
 
             @Override
             public int[] toArray() {
-                final int[] a = new int[toIndex - cursor];
-
-                for (int i = 0, len = toIndex - cursor; i < len; i++) {
-                    a[i] = mapper.applyAsInt(elements[cursor++]);
+                final int len = toIndex - cursor;
+                if (len <= 0) {
+                    return N.EMPTY_INT_ARRAY;
                 }
 
-                return a;
+                final int[] a = new int[len];
+                int idx = 0;
+
+                while (cursor < toIndex) {
+                    a[idx++] = mapper.applyAsInt(elements[cursor++]);
+                }
+
+                return idx == len ? a : Arrays.copyOf(a, idx);
             }
         }, false);
     }
@@ -975,13 +1375,19 @@ class ArrayStream<T> extends AbstractStream<T> {
 
             @Override
             public long[] toArray() {
-                final long[] a = new long[toIndex - cursor];
-
-                for (int i = 0, len = toIndex - cursor; i < len; i++) {
-                    a[i] = mapper.applyAsLong(elements[cursor++]);
+                final int len = toIndex - cursor;
+                if (len <= 0) {
+                    return N.EMPTY_LONG_ARRAY;
                 }
 
-                return a;
+                final long[] a = new long[len];
+                int idx = 0;
+
+                while (cursor < toIndex) {
+                    a[idx++] = mapper.applyAsLong(elements[cursor++]);
+                }
+
+                return idx == len ? a : Arrays.copyOf(a, idx);
             }
         }, false);
     }
@@ -1011,13 +1417,19 @@ class ArrayStream<T> extends AbstractStream<T> {
 
             @Override
             public float[] toArray() {
-                final float[] a = new float[toIndex - cursor];
-
-                for (int i = 0, len = toIndex - cursor; i < len; i++) {
-                    a[i] = mapper.applyAsFloat(elements[cursor++]);
+                final int len = toIndex - cursor;
+                if (len <= 0) {
+                    return N.EMPTY_FLOAT_ARRAY;
                 }
 
-                return a;
+                final float[] a = new float[len];
+                int idx = 0;
+
+                while (cursor < toIndex) {
+                    a[idx++] = mapper.applyAsFloat(elements[cursor++]);
+                }
+
+                return idx == len ? a : Arrays.copyOf(a, idx);
             }
         }, false);
     }
@@ -1047,13 +1459,19 @@ class ArrayStream<T> extends AbstractStream<T> {
 
             @Override
             public double[] toArray() {
-                final double[] a = new double[toIndex - cursor];
-
-                for (int i = 0, len = toIndex - cursor; i < len; i++) {
-                    a[i] = mapper.applyAsDouble(elements[cursor++]);
+                final int len = toIndex - cursor;
+                if (len <= 0) {
+                    return N.EMPTY_DOUBLE_ARRAY;
                 }
 
-                return a;
+                final double[] a = new double[len];
+                int idx = 0;
+
+                while (cursor < toIndex) {
+                    a[idx++] = mapper.applyAsDouble(elements[cursor++]);
+                }
+
+                return idx == len ? a : Arrays.copyOf(a, idx);
             }
         }, false);
     }
@@ -1071,6 +1489,15 @@ class ArrayStream<T> extends AbstractStream<T> {
 
             @Override
             public boolean hasNext() {
+                // deep review 2026-11-27 G13: stop after close() instead of emitting the rest of the current (already closed)
+                // mapped stream, as flatmap/flatMapArray do. closeResource() is final in SequentialFlatMapObjIterator, so its
+                // own closed flag is read here; cur stays producer-owned (only this method clears it). next() deliberately does
+                // not check it: an element hasNext() already reported before close() is still returned (test-pinned).
+                if (isClosed()) {
+                    cur = null;
+                    return false;
+                }
+
                 if (cur == null || !cur.hasNext()) {
                     return advanceMapped();
                 }
@@ -1089,6 +1516,16 @@ class ArrayStream<T> extends AbstractStream<T> {
                     if (cursor < toIndex) {
                         final Stream<? extends R> s = mapper.apply(elements[cursor++]);
 
+                        // deep review 2026-11-30 (round 5, S-1): as Seq.flatMap and IteratorStream.flatMap. This stream itself
+                        // would be closed by its own flatMap stage after the first mapped round (opening it again for the next
+                        // element then failed as "already terminated"), and the returned stream itself - the stream whose
+                        // iterator is this one - would make cur this iterator, so cur.hasNext() recursed until
+                        // StackOverflowError. Checked once per mapped stream, before it is adopted: this stage must not close
+                        // the stream it is part of.
+                        if (s == ArrayStream.this || (s instanceof final IteratorStream<?> mapped && mapped.elements == this)) {
+                            throw new IllegalStateException("Cannot flatMap a stream into itself");
+                        }
+
                         if (!adoptOrClose(s)) {
                             cur = null;
                             break;
@@ -1099,7 +1536,15 @@ class ArrayStream<T> extends AbstractStream<T> {
                         if (s == null) {
                             cur = null;
                         } else {
-                            cur = s.iteratorEx();
+                            try {
+                                cur = s.iteratorEx();
+                            } catch (final Throwable e) { // NOSONAR: precise rethrow
+                                // Release the adopted child now and attach its close failure to this opening failure, as the
+                                // primitive streams do, instead of leaving it to the next hasNext() or the outer close().
+                                hasMappedStream = false;
+                                releaseOnFailure(e);
+                                throw e;
+                            }
                         }
                     } else {
                         cur = null;
@@ -1129,7 +1574,8 @@ class ArrayStream<T> extends AbstractStream<T> {
             }
         };
 
-        return newStream(iter, false, null, mergeCloseHandlers(iter::closeResource, closeHandlers())); //NOSONAR
+        // Child first (review 2026-11-26): close the current mapped stream before the upstream onClose handlers, as java.util.stream does.
+        return newStream(iter, false, null, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
     }
 
     @Override
@@ -1138,36 +1584,85 @@ class ArrayStream<T> extends AbstractStream<T> {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        return newStream(new ObjIteratorEx<>() { //NOSONAR
+        final ObjIteratorEx<R> iter = new ObjIteratorEx<>() { //NOSONAR
             private int cursor = fromIndex;
             private Iterator<? extends R> cur = null;
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() {
-                while ((cur == null || !cur.hasNext()) && cursor < toIndex) {
+                if (closed) {
                     cur = null;
+                    return false;
+                }
+
+                // Review 2026-11-28: cur is read once per check, and the loop exits with curIt non-null only after
+                // curIt.hasNext() returned true, so the mapped iterator is not asked a second time: a hasNext() that closes
+                // this stream (or a second call) would otherwise lose the element just reported.
+                Iterator<? extends R> curIt = cur;
+
+                while (!closed && (curIt == null || !curIt.hasNext())) {
+                    cur = null;
+                    curIt = null;
+
+                    // deep review 2026-11-30 G14: closed is tested again here, as IteratorStream.flatmap and Seq.flatmap do: the
+                    // curIt.hasNext() call in the loop condition may itself have closed this stream, and the mapper must not be
+                    // called (nor another element taken) after that.
+                    if (cursor >= toIndex || closed) {
+                        break;
+                    }
+
                     final Collection<? extends R> c = mapper.apply(elements[cursor++]);
+
+                    if (closed) {
+                        break;
+                    }
+
                     cur = N.isEmpty(c) ? null : c.iterator();
+                    curIt = cur;
                 }
 
-                if (cur != null && cur.hasNext()) {
-                    return true;
+                // The mapped iterator's hasNext() may itself close this stream. An exhausted or closed iterator must not
+                // retain the mapped collection.
+                if (closed || curIt == null) {
+                    cur = null;
+                    return false;
                 }
 
-                // An exhausted iterator can retain the entire mapped collection.
-                cur = null;
-                return false;
+                return true;
             }
 
             @Override
             public R next() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
+                if (closed) {
+                    cur = null;
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return cur.next();
+                Iterator<? extends R> it = cur;
+                // The mapped iterator's hasNext() may itself close this stream: then hasNext() below reports the end.
+                if (it == null || !it.hasNext() || closed) {
+                    if (!hasNext()) {
+                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                    }
+
+                    it = cur;
+                    if (it == null) {
+                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                    }
+                }
+
+                return it.next();
             }
-        }, false, null);
+
+            @Override
+            public void closeResource() {
+                closed = true;
+                cur = null;
+            }
+        };
+
+        return newStream(iter, false, null, mergeCloseHandlers(iter::closeResource, closeHandlers(), true));
     }
 
     @SuppressFBWarnings
@@ -1177,23 +1672,36 @@ class ArrayStream<T> extends AbstractStream<T> {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        return newStream(new ObjIteratorEx<>() { //NOSONAR
+        // Stop iteration and release the current chunk once closed so an iterator obtained before close() emits no more elements.
+        final ObjIteratorEx<R> iter = new ObjIteratorEx<>() { //NOSONAR
             private int cursor = fromIndex;
             private R[] cur = null;
             private int len = 0;
             private int idx = 0;
+            // Set by closeResource(). Deliberately a plain field (no per-element volatile read): a close() from another
+            // thread is seen on a best-effort basis.
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() {
-                while (idx >= len) {
+                while (idx >= len && !closed) {
+                    cur = null;
+
                     if (cursor < toIndex) {
                         cur = mapper.apply(elements[cursor++]);
                         len = N.len(cur);
                         idx = 0;
                     } else {
-                        cur = null;
                         break;
                     }
+                }
+
+                if (closed) {
+                    // Closed before this call or by the mapper: drop the mapped array and stop.
+                    cur = null;
+                    idx = 0;
+                    len = 0;
+                    return false;
                 }
 
                 return idx < len;
@@ -1201,13 +1709,30 @@ class ArrayStream<T> extends AbstractStream<T> {
 
             @Override
             public R next() throws NoSuchElementException {
-                if (idx >= len && !hasNext()) {
+                if (closed || (idx >= len && !hasNext())) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return cur[idx++];
+                final R[] a = cur;
+                final int i = idx;
+                if (a == null || i >= a.length) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                idx = i + 1;
+                return a[i];
             }
-        }, false, null);
+
+            @Override
+            public void closeResource() {
+                closed = true;
+                cur = null;
+                len = 0;
+                // idx is left as is: a close() racing with next() must not reset it and make next() re-emit element 0.
+            }
+        };
+
+        return newStream(iter, false, null, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
     }
 
     @Override
@@ -1221,9 +1746,20 @@ class ArrayStream<T> extends AbstractStream<T> {
             private CharIterator cur = null;
             private boolean hasMappedStream;
             private final SequentialMappedStreamHolder mappedStream = new SequentialMappedStreamHolder();
+            // deep review 2026-11-27 G13: set by closeResource() so an iterator obtained before close() stops instead of
+            // emitting the rest of the current (already closed) mapped stream, as flatMapArrayToChar/flatmap do. A plain field
+            // (no per-element volatile read): a close() from another thread is seen on a best-effort basis, and cur stays
+            // producer-owned (only hasNext() clears it), as SequentialMappedStreamHolder requires. next*() deliberately does
+            // not check it: an element hasNext() already reported before close() is still returned (test-pinned).
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() {
+                if (closed) {
+                    cur = null;
+                    return false;
+                }
+
                 if (cur == null || !cur.hasNext()) {
                     return advanceMapped();
                 }
@@ -1242,6 +1778,14 @@ class ArrayStream<T> extends AbstractStream<T> {
                     if (cursor < toIndex) {
                         final CharStream s = mapper.apply(elements[cursor++]);
 
+                        // deep review 2026-11-30 (round 8, F-1): as flatMap(Function) (round 5, S-1) and Seq.flatMap. The returned
+                        // stream itself - the stream whose iterator is this one - would make cur this iterator, so cur.hasNext()
+                        // recursed until StackOverflowError. Checked once per mapped stream, before it is adopted: this stage must
+                        // not close the stream it is part of. (The upstream itself is no CharStream, so it cannot be returned.)
+                        if (s instanceof final IteratorCharStream mapped && mapped.elements == this) {
+                            throw new IllegalStateException("Cannot flatMap a stream into itself");
+                        }
+
                         if (!mappedStream.adoptOrClose(s)) {
                             cur = null;
                             break;
@@ -1252,7 +1796,15 @@ class ArrayStream<T> extends AbstractStream<T> {
                         if (s == null) {
                             cur = null;
                         } else {
-                            cur = s.iteratorEx();
+                            try {
+                                cur = s.iteratorEx();
+                            } catch (final Throwable e) { // NOSONAR: precise rethrow
+                                // Release the adopted child now and attach its close failure to this opening failure, as the
+                                // primitive streams do, instead of leaving it to the next hasNext() or the outer close().
+                                hasMappedStream = false;
+                                mappedStream.releaseOnFailure(e);
+                                throw e;
+                            }
                         }
                     } else {
                         cur = null;
@@ -1274,6 +1826,7 @@ class ArrayStream<T> extends AbstractStream<T> {
 
             @Override
             public void closeResource() {
+                closed = true;
                 mappedStream.close();
             }
 
@@ -1287,7 +1840,8 @@ class ArrayStream<T> extends AbstractStream<T> {
             }
         };
 
-        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers())); //NOSONAR
+        // Child first (review 2026-11-26): close the current mapped stream before the upstream onClose handlers, as java.util.stream does.
+        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
     }
 
     @Override
@@ -1300,23 +1854,37 @@ class ArrayStream<T> extends AbstractStream<T> {
             return super.flatMapArrayToChar(mapper);
         }
 
-        return newStream(new CharIteratorEx() { //NOSONAR
+        // Review 2026-11-26 (I4d sibling): closed flag + closeResource() as in ArrayIntStream.flatMapArray(), so an iterator
+        // obtained before close() stops instead of mapping and emitting the remaining elements after the stream is closed.
+        final CharIteratorEx iter = new CharIteratorEx() { //NOSONAR
             private int cursor = fromIndex;
             private char[] cur = null;
             private int len = 0;
             private int idx = 0;
+            // Set by closeResource(). Deliberately a plain field (no per-element volatile read): a close() from another
+            // thread is seen on a best-effort basis.
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() {
-                while (idx >= len) {
+                while (idx >= len && !closed) {
+                    cur = null;
+
                     if (cursor < toIndex) {
                         cur = mapper.apply(elements[cursor++]);
                         len = N.len(cur);
                         idx = 0;
                     } else {
-                        cur = null;
                         break;
                     }
+                }
+
+                if (closed) {
+                    // Closed before this call or by the mapper: drop the mapped array and stop.
+                    cur = null;
+                    idx = 0;
+                    len = 0;
+                    return false;
                 }
 
                 return idx < len;
@@ -1324,13 +1892,30 @@ class ArrayStream<T> extends AbstractStream<T> {
 
             @Override
             public char nextChar() throws NoSuchElementException {
-                if (idx >= len && !hasNext()) {
+                if (closed || (idx >= len && !hasNext())) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return cur[idx++];
+                final char[] a = cur;
+                final int i = idx;
+                if (a == null || i >= a.length) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                idx = i + 1;
+                return a[i];
             }
-        }, false);
+
+            @Override
+            public void closeResource() {
+                closed = true;
+                cur = null;
+                len = 0;
+                // idx is left as is: a close() racing with next() must not reset it and make next() re-emit element 0.
+            }
+        };
+
+        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
     }
 
     @Override
@@ -1344,9 +1929,16 @@ class ArrayStream<T> extends AbstractStream<T> {
             private ByteIterator cur = null;
             private boolean hasMappedStream;
             private final SequentialMappedStreamHolder mappedStream = new SequentialMappedStreamHolder();
+            // deep review 2026-11-27 G13: stops this iterator after close(), as in flatMapToChar() above.
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() {
+                if (closed) {
+                    cur = null;
+                    return false;
+                }
+
                 if (cur == null || !cur.hasNext()) {
                     return advanceMapped();
                 }
@@ -1365,6 +1957,14 @@ class ArrayStream<T> extends AbstractStream<T> {
                     if (cursor < toIndex) {
                         final ByteStream s = mapper.apply(elements[cursor++]);
 
+                        // deep review 2026-11-30 (round 8, F-1): as flatMap(Function) (round 5, S-1) and Seq.flatMap. The returned
+                        // stream itself - the stream whose iterator is this one - would make cur this iterator, so cur.hasNext()
+                        // recursed until StackOverflowError. Checked once per mapped stream, before it is adopted: this stage must
+                        // not close the stream it is part of. (The upstream itself is no ByteStream, so it cannot be returned.)
+                        if (s instanceof final IteratorByteStream mapped && mapped.elements == this) {
+                            throw new IllegalStateException("Cannot flatMap a stream into itself");
+                        }
+
                         if (!mappedStream.adoptOrClose(s)) {
                             cur = null;
                             break;
@@ -1375,7 +1975,15 @@ class ArrayStream<T> extends AbstractStream<T> {
                         if (s == null) {
                             cur = null;
                         } else {
-                            cur = s.iteratorEx();
+                            try {
+                                cur = s.iteratorEx();
+                            } catch (final Throwable e) { // NOSONAR: precise rethrow
+                                // Release the adopted child now and attach its close failure to this opening failure, as the
+                                // primitive streams do, instead of leaving it to the next hasNext() or the outer close().
+                                hasMappedStream = false;
+                                mappedStream.releaseOnFailure(e);
+                                throw e;
+                            }
                         }
                     } else {
                         cur = null;
@@ -1397,6 +2005,7 @@ class ArrayStream<T> extends AbstractStream<T> {
 
             @Override
             public void closeResource() {
+                closed = true;
                 mappedStream.close();
             }
 
@@ -1410,7 +2019,8 @@ class ArrayStream<T> extends AbstractStream<T> {
             }
         };
 
-        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers())); //NOSONAR
+        // Child first (review 2026-11-26): close the current mapped stream before the upstream onClose handlers, as java.util.stream does.
+        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
     }
 
     @Override
@@ -1423,23 +2033,37 @@ class ArrayStream<T> extends AbstractStream<T> {
             return super.flatMapArrayToByte(mapper);
         }
 
-        return newStream(new ByteIteratorEx() { //NOSONAR
+        // Review 2026-11-26 (I4d sibling): closed flag + closeResource() as in ArrayIntStream.flatMapArray(), so an iterator
+        // obtained before close() stops instead of mapping and emitting the remaining elements after the stream is closed.
+        final ByteIteratorEx iter = new ByteIteratorEx() { //NOSONAR
             private int cursor = fromIndex;
             private byte[] cur = null;
             private int len = 0;
             private int idx = 0;
+            // Set by closeResource(). Deliberately a plain field (no per-element volatile read): a close() from another
+            // thread is seen on a best-effort basis.
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() {
-                while (idx >= len) {
+                while (idx >= len && !closed) {
+                    cur = null;
+
                     if (cursor < toIndex) {
                         cur = mapper.apply(elements[cursor++]);
                         len = N.len(cur);
                         idx = 0;
                     } else {
-                        cur = null;
                         break;
                     }
+                }
+
+                if (closed) {
+                    // Closed before this call or by the mapper: drop the mapped array and stop.
+                    cur = null;
+                    idx = 0;
+                    len = 0;
+                    return false;
                 }
 
                 return idx < len;
@@ -1447,13 +2071,30 @@ class ArrayStream<T> extends AbstractStream<T> {
 
             @Override
             public byte nextByte() throws NoSuchElementException {
-                if (idx >= len && !hasNext()) {
+                if (closed || (idx >= len && !hasNext())) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return cur[idx++];
+                final byte[] a = cur;
+                final int i = idx;
+                if (a == null || i >= a.length) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                idx = i + 1;
+                return a[i];
             }
-        }, false);
+
+            @Override
+            public void closeResource() {
+                closed = true;
+                cur = null;
+                len = 0;
+                // idx is left as is: a close() racing with next() must not reset it and make next() re-emit element 0.
+            }
+        };
+
+        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
     }
 
     @Override
@@ -1467,9 +2108,16 @@ class ArrayStream<T> extends AbstractStream<T> {
             private ShortIterator cur = null;
             private boolean hasMappedStream;
             private final SequentialMappedStreamHolder mappedStream = new SequentialMappedStreamHolder();
+            // deep review 2026-11-27 G13: stops this iterator after close(), as in flatMapToChar() above.
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() {
+                if (closed) {
+                    cur = null;
+                    return false;
+                }
+
                 if (cur == null || !cur.hasNext()) {
                     return advanceMapped();
                 }
@@ -1488,6 +2136,14 @@ class ArrayStream<T> extends AbstractStream<T> {
                     if (cursor < toIndex) {
                         final ShortStream s = mapper.apply(elements[cursor++]);
 
+                        // deep review 2026-11-30 (round 8, F-1): as flatMap(Function) (round 5, S-1) and Seq.flatMap. The returned
+                        // stream itself - the stream whose iterator is this one - would make cur this iterator, so cur.hasNext()
+                        // recursed until StackOverflowError. Checked once per mapped stream, before it is adopted: this stage must
+                        // not close the stream it is part of. (The upstream itself is no ShortStream, so it cannot be returned.)
+                        if (s instanceof final IteratorShortStream mapped && mapped.elements == this) {
+                            throw new IllegalStateException("Cannot flatMap a stream into itself");
+                        }
+
                         if (!mappedStream.adoptOrClose(s)) {
                             cur = null;
                             break;
@@ -1498,7 +2154,15 @@ class ArrayStream<T> extends AbstractStream<T> {
                         if (s == null) {
                             cur = null;
                         } else {
-                            cur = s.iteratorEx();
+                            try {
+                                cur = s.iteratorEx();
+                            } catch (final Throwable e) { // NOSONAR: precise rethrow
+                                // Release the adopted child now and attach its close failure to this opening failure, as the
+                                // primitive streams do, instead of leaving it to the next hasNext() or the outer close().
+                                hasMappedStream = false;
+                                mappedStream.releaseOnFailure(e);
+                                throw e;
+                            }
                         }
                     } else {
                         cur = null;
@@ -1520,6 +2184,7 @@ class ArrayStream<T> extends AbstractStream<T> {
 
             @Override
             public void closeResource() {
+                closed = true;
                 mappedStream.close();
             }
 
@@ -1533,7 +2198,8 @@ class ArrayStream<T> extends AbstractStream<T> {
             }
         };
 
-        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers())); //NOSONAR
+        // Child first (review 2026-11-26): close the current mapped stream before the upstream onClose handlers, as java.util.stream does.
+        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
     }
 
     @Override
@@ -1546,23 +2212,37 @@ class ArrayStream<T> extends AbstractStream<T> {
             return super.flatMapArrayToShort(mapper);
         }
 
-        return newStream(new ShortIteratorEx() { //NOSONAR
+        // Review 2026-11-26 (I4d sibling): closed flag + closeResource() as in ArrayIntStream.flatMapArray(), so an iterator
+        // obtained before close() stops instead of mapping and emitting the remaining elements after the stream is closed.
+        final ShortIteratorEx iter = new ShortIteratorEx() { //NOSONAR
             private int cursor = fromIndex;
             private short[] cur = null;
             private int len = 0;
             private int idx = 0;
+            // Set by closeResource(). Deliberately a plain field (no per-element volatile read): a close() from another
+            // thread is seen on a best-effort basis.
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() {
-                while (idx >= len) {
+                while (idx >= len && !closed) {
+                    cur = null;
+
                     if (cursor < toIndex) {
                         cur = mapper.apply(elements[cursor++]);
                         len = N.len(cur);
                         idx = 0;
                     } else {
-                        cur = null;
                         break;
                     }
+                }
+
+                if (closed) {
+                    // Closed before this call or by the mapper: drop the mapped array and stop.
+                    cur = null;
+                    idx = 0;
+                    len = 0;
+                    return false;
                 }
 
                 return idx < len;
@@ -1570,13 +2250,30 @@ class ArrayStream<T> extends AbstractStream<T> {
 
             @Override
             public short nextShort() throws NoSuchElementException {
-                if (idx >= len && !hasNext()) {
+                if (closed || (idx >= len && !hasNext())) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return cur[idx++];
+                final short[] a = cur;
+                final int i = idx;
+                if (a == null || i >= a.length) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                idx = i + 1;
+                return a[i];
             }
-        }, false);
+
+            @Override
+            public void closeResource() {
+                closed = true;
+                cur = null;
+                len = 0;
+                // idx is left as is: a close() racing with next() must not reset it and make next() re-emit element 0.
+            }
+        };
+
+        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
     }
 
     @Override
@@ -1590,9 +2287,16 @@ class ArrayStream<T> extends AbstractStream<T> {
             private IntIterator cur = null;
             private boolean hasMappedStream;
             private final SequentialMappedStreamHolder mappedStream = new SequentialMappedStreamHolder();
+            // deep review 2026-11-27 G13: stops this iterator after close(), as in flatMapToChar() above.
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() {
+                if (closed) {
+                    cur = null;
+                    return false;
+                }
+
                 if (cur == null || !cur.hasNext()) {
                     return advanceMapped();
                 }
@@ -1611,6 +2315,14 @@ class ArrayStream<T> extends AbstractStream<T> {
                     if (cursor < toIndex) {
                         final IntStream s = mapper.apply(elements[cursor++]);
 
+                        // deep review 2026-11-30 (round 8, F-1): as flatMap(Function) (round 5, S-1) and Seq.flatMap. The returned
+                        // stream itself - the stream whose iterator is this one - would make cur this iterator, so cur.hasNext()
+                        // recursed until StackOverflowError. Checked once per mapped stream, before it is adopted: this stage must
+                        // not close the stream it is part of. (The upstream itself is no IntStream, so it cannot be returned.)
+                        if (s instanceof final IteratorIntStream mapped && mapped.elements == this) {
+                            throw new IllegalStateException("Cannot flatMap a stream into itself");
+                        }
+
                         if (!mappedStream.adoptOrClose(s)) {
                             cur = null;
                             break;
@@ -1621,7 +2333,15 @@ class ArrayStream<T> extends AbstractStream<T> {
                         if (s == null) {
                             cur = null;
                         } else {
-                            cur = s.iteratorEx();
+                            try {
+                                cur = s.iteratorEx();
+                            } catch (final Throwable e) { // NOSONAR: precise rethrow
+                                // Release the adopted child now and attach its close failure to this opening failure, as the
+                                // primitive streams do, instead of leaving it to the next hasNext() or the outer close().
+                                hasMappedStream = false;
+                                mappedStream.releaseOnFailure(e);
+                                throw e;
+                            }
                         }
                     } else {
                         cur = null;
@@ -1643,6 +2363,7 @@ class ArrayStream<T> extends AbstractStream<T> {
 
             @Override
             public void closeResource() {
+                closed = true;
                 mappedStream.close();
             }
 
@@ -1656,7 +2377,8 @@ class ArrayStream<T> extends AbstractStream<T> {
             }
         };
 
-        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers())); //NOSONAR
+        // Child first (review 2026-11-26): close the current mapped stream before the upstream onClose handlers, as java.util.stream does.
+        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
     }
 
     @Override
@@ -1669,23 +2391,37 @@ class ArrayStream<T> extends AbstractStream<T> {
             return super.flatMapArrayToInt(mapper);
         }
 
-        return newStream(new IntIteratorEx() { //NOSONAR
+        // Review 2026-11-26 (I4d sibling): closed flag + closeResource() as in ArrayIntStream.flatMapArray(), so an iterator
+        // obtained before close() stops instead of mapping and emitting the remaining elements after the stream is closed.
+        final IntIteratorEx iter = new IntIteratorEx() { //NOSONAR
             private int cursor = fromIndex;
             private int[] cur = null;
             private int len = 0;
             private int idx = 0;
+            // Set by closeResource(). Deliberately a plain field (no per-element volatile read): a close() from another
+            // thread is seen on a best-effort basis.
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() {
-                while (idx >= len) {
+                while (idx >= len && !closed) {
+                    cur = null;
+
                     if (cursor < toIndex) {
                         cur = mapper.apply(elements[cursor++]);
                         len = N.len(cur);
                         idx = 0;
                     } else {
-                        cur = null;
                         break;
                     }
+                }
+
+                if (closed) {
+                    // Closed before this call or by the mapper: drop the mapped array and stop.
+                    cur = null;
+                    idx = 0;
+                    len = 0;
+                    return false;
                 }
 
                 return idx < len;
@@ -1693,13 +2429,30 @@ class ArrayStream<T> extends AbstractStream<T> {
 
             @Override
             public int nextInt() throws NoSuchElementException {
-                if (idx >= len && !hasNext()) {
+                if (closed || (idx >= len && !hasNext())) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return cur[idx++];
+                final int[] a = cur;
+                final int i = idx;
+                if (a == null || i >= a.length) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                idx = i + 1;
+                return a[i];
             }
-        }, false);
+
+            @Override
+            public void closeResource() {
+                closed = true;
+                cur = null;
+                len = 0;
+                // idx is left as is: a close() racing with next() must not reset it and make next() re-emit element 0.
+            }
+        };
+
+        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
     }
 
     @Override
@@ -1713,9 +2466,16 @@ class ArrayStream<T> extends AbstractStream<T> {
             private LongIterator cur = null;
             private boolean hasMappedStream;
             private final SequentialMappedStreamHolder mappedStream = new SequentialMappedStreamHolder();
+            // deep review 2026-11-27 G13: stops this iterator after close(), as in flatMapToChar() above.
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() {
+                if (closed) {
+                    cur = null;
+                    return false;
+                }
+
                 if (cur == null || !cur.hasNext()) {
                     return advanceMapped();
                 }
@@ -1734,6 +2494,14 @@ class ArrayStream<T> extends AbstractStream<T> {
                     if (cursor < toIndex) {
                         final LongStream s = mapper.apply(elements[cursor++]);
 
+                        // deep review 2026-11-30 (round 8, F-1): as flatMap(Function) (round 5, S-1) and Seq.flatMap. The returned
+                        // stream itself - the stream whose iterator is this one - would make cur this iterator, so cur.hasNext()
+                        // recursed until StackOverflowError. Checked once per mapped stream, before it is adopted: this stage must
+                        // not close the stream it is part of. (The upstream itself is no LongStream, so it cannot be returned.)
+                        if (s instanceof final IteratorLongStream mapped && mapped.elements == this) {
+                            throw new IllegalStateException("Cannot flatMap a stream into itself");
+                        }
+
                         if (!mappedStream.adoptOrClose(s)) {
                             cur = null;
                             break;
@@ -1744,7 +2512,15 @@ class ArrayStream<T> extends AbstractStream<T> {
                         if (s == null) {
                             cur = null;
                         } else {
-                            cur = s.iteratorEx();
+                            try {
+                                cur = s.iteratorEx();
+                            } catch (final Throwable e) { // NOSONAR: precise rethrow
+                                // Release the adopted child now and attach its close failure to this opening failure, as the
+                                // primitive streams do, instead of leaving it to the next hasNext() or the outer close().
+                                hasMappedStream = false;
+                                mappedStream.releaseOnFailure(e);
+                                throw e;
+                            }
                         }
                     } else {
                         cur = null;
@@ -1766,6 +2542,7 @@ class ArrayStream<T> extends AbstractStream<T> {
 
             @Override
             public void closeResource() {
+                closed = true;
                 mappedStream.close();
             }
 
@@ -1779,7 +2556,8 @@ class ArrayStream<T> extends AbstractStream<T> {
             }
         };
 
-        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers())); //NOSONAR
+        // Child first (review 2026-11-26): close the current mapped stream before the upstream onClose handlers, as java.util.stream does.
+        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
     }
 
     @Override
@@ -1792,23 +2570,37 @@ class ArrayStream<T> extends AbstractStream<T> {
             return super.flatMapArrayToLong(mapper);
         }
 
-        return newStream(new LongIteratorEx() { //NOSONAR
+        // Review 2026-11-26 (I4d sibling): closed flag + closeResource() as in ArrayIntStream.flatMapArray(), so an iterator
+        // obtained before close() stops instead of mapping and emitting the remaining elements after the stream is closed.
+        final LongIteratorEx iter = new LongIteratorEx() { //NOSONAR
             private int cursor = fromIndex;
             private long[] cur = null;
             private int len = 0;
             private int idx = 0;
+            // Set by closeResource(). Deliberately a plain field (no per-element volatile read): a close() from another
+            // thread is seen on a best-effort basis.
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() {
-                while (idx >= len) {
+                while (idx >= len && !closed) {
+                    cur = null;
+
                     if (cursor < toIndex) {
                         cur = mapper.apply(elements[cursor++]);
                         len = N.len(cur);
                         idx = 0;
                     } else {
-                        cur = null;
                         break;
                     }
+                }
+
+                if (closed) {
+                    // Closed before this call or by the mapper: drop the mapped array and stop.
+                    cur = null;
+                    idx = 0;
+                    len = 0;
+                    return false;
                 }
 
                 return idx < len;
@@ -1816,13 +2608,30 @@ class ArrayStream<T> extends AbstractStream<T> {
 
             @Override
             public long nextLong() throws NoSuchElementException {
-                if (idx >= len && !hasNext()) {
+                if (closed || (idx >= len && !hasNext())) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return cur[idx++];
+                final long[] a = cur;
+                final int i = idx;
+                if (a == null || i >= a.length) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                idx = i + 1;
+                return a[i];
             }
-        }, false);
+
+            @Override
+            public void closeResource() {
+                closed = true;
+                cur = null;
+                len = 0;
+                // idx is left as is: a close() racing with next() must not reset it and make next() re-emit element 0.
+            }
+        };
+
+        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
     }
 
     @Override
@@ -1836,9 +2645,16 @@ class ArrayStream<T> extends AbstractStream<T> {
             private FloatIterator cur = null;
             private boolean hasMappedStream;
             private final SequentialMappedStreamHolder mappedStream = new SequentialMappedStreamHolder();
+            // deep review 2026-11-27 G13: stops this iterator after close(), as in flatMapToChar() above.
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() {
+                if (closed) {
+                    cur = null;
+                    return false;
+                }
+
                 if (cur == null || !cur.hasNext()) {
                     return advanceMapped();
                 }
@@ -1857,6 +2673,14 @@ class ArrayStream<T> extends AbstractStream<T> {
                     if (cursor < toIndex) {
                         final FloatStream s = mapper.apply(elements[cursor++]);
 
+                        // deep review 2026-11-30 (round 8, F-1): as flatMap(Function) (round 5, S-1) and Seq.flatMap. The returned
+                        // stream itself - the stream whose iterator is this one - would make cur this iterator, so cur.hasNext()
+                        // recursed until StackOverflowError. Checked once per mapped stream, before it is adopted: this stage must
+                        // not close the stream it is part of. (The upstream itself is no FloatStream, so it cannot be returned.)
+                        if (s instanceof final IteratorFloatStream mapped && mapped.elements == this) {
+                            throw new IllegalStateException("Cannot flatMap a stream into itself");
+                        }
+
                         if (!mappedStream.adoptOrClose(s)) {
                             cur = null;
                             break;
@@ -1867,7 +2691,15 @@ class ArrayStream<T> extends AbstractStream<T> {
                         if (s == null) {
                             cur = null;
                         } else {
-                            cur = s.iteratorEx();
+                            try {
+                                cur = s.iteratorEx();
+                            } catch (final Throwable e) { // NOSONAR: precise rethrow
+                                // Release the adopted child now and attach its close failure to this opening failure, as the
+                                // primitive streams do, instead of leaving it to the next hasNext() or the outer close().
+                                hasMappedStream = false;
+                                mappedStream.releaseOnFailure(e);
+                                throw e;
+                            }
                         }
                     } else {
                         cur = null;
@@ -1889,6 +2721,7 @@ class ArrayStream<T> extends AbstractStream<T> {
 
             @Override
             public void closeResource() {
+                closed = true;
                 mappedStream.close();
             }
 
@@ -1902,7 +2735,8 @@ class ArrayStream<T> extends AbstractStream<T> {
             }
         };
 
-        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers())); //NOSONAR
+        // Child first (review 2026-11-26): close the current mapped stream before the upstream onClose handlers, as java.util.stream does.
+        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
     }
 
     @Override
@@ -1915,23 +2749,37 @@ class ArrayStream<T> extends AbstractStream<T> {
             return super.flatMapArrayToFloat(mapper);
         }
 
-        return newStream(new FloatIteratorEx() { //NOSONAR
+        // Review 2026-11-26 (I4d sibling): closed flag + closeResource() as in ArrayIntStream.flatMapArray(), so an iterator
+        // obtained before close() stops instead of mapping and emitting the remaining elements after the stream is closed.
+        final FloatIteratorEx iter = new FloatIteratorEx() { //NOSONAR
             private int cursor = fromIndex;
             private float[] cur = null;
             private int len = 0;
             private int idx = 0;
+            // Set by closeResource(). Deliberately a plain field (no per-element volatile read): a close() from another
+            // thread is seen on a best-effort basis.
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() {
-                while (idx >= len) {
+                while (idx >= len && !closed) {
+                    cur = null;
+
                     if (cursor < toIndex) {
                         cur = mapper.apply(elements[cursor++]);
                         len = N.len(cur);
                         idx = 0;
                     } else {
-                        cur = null;
                         break;
                     }
+                }
+
+                if (closed) {
+                    // Closed before this call or by the mapper: drop the mapped array and stop.
+                    cur = null;
+                    idx = 0;
+                    len = 0;
+                    return false;
                 }
 
                 return idx < len;
@@ -1939,13 +2787,30 @@ class ArrayStream<T> extends AbstractStream<T> {
 
             @Override
             public float nextFloat() throws NoSuchElementException {
-                if (idx >= len && !hasNext()) {
+                if (closed || (idx >= len && !hasNext())) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return cur[idx++];
+                final float[] a = cur;
+                final int i = idx;
+                if (a == null || i >= a.length) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                idx = i + 1;
+                return a[i];
             }
-        }, false);
+
+            @Override
+            public void closeResource() {
+                closed = true;
+                cur = null;
+                len = 0;
+                // idx is left as is: a close() racing with next() must not reset it and make next() re-emit element 0.
+            }
+        };
+
+        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
     }
 
     @Override
@@ -1959,9 +2824,16 @@ class ArrayStream<T> extends AbstractStream<T> {
             private DoubleIterator cur = null;
             private boolean hasMappedStream;
             private final SequentialMappedStreamHolder mappedStream = new SequentialMappedStreamHolder();
+            // deep review 2026-11-27 G13: stops this iterator after close(), as in flatMapToChar() above.
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() {
+                if (closed) {
+                    cur = null;
+                    return false;
+                }
+
                 if (cur == null || !cur.hasNext()) {
                     return advanceMapped();
                 }
@@ -1980,6 +2852,14 @@ class ArrayStream<T> extends AbstractStream<T> {
                     if (cursor < toIndex) {
                         final DoubleStream s = mapper.apply(elements[cursor++]);
 
+                        // deep review 2026-11-30 (round 8, F-1): as flatMap(Function) (round 5, S-1) and Seq.flatMap. The returned
+                        // stream itself - the stream whose iterator is this one - would make cur this iterator, so cur.hasNext()
+                        // recursed until StackOverflowError. Checked once per mapped stream, before it is adopted: this stage must
+                        // not close the stream it is part of. (The upstream itself is no DoubleStream, so it cannot be returned.)
+                        if (s instanceof final IteratorDoubleStream mapped && mapped.elements == this) {
+                            throw new IllegalStateException("Cannot flatMap a stream into itself");
+                        }
+
                         if (!mappedStream.adoptOrClose(s)) {
                             cur = null;
                             break;
@@ -1990,7 +2870,15 @@ class ArrayStream<T> extends AbstractStream<T> {
                         if (s == null) {
                             cur = null;
                         } else {
-                            cur = s.iteratorEx();
+                            try {
+                                cur = s.iteratorEx();
+                            } catch (final Throwable e) { // NOSONAR: precise rethrow
+                                // Release the adopted child now and attach its close failure to this opening failure, as the
+                                // primitive streams do, instead of leaving it to the next hasNext() or the outer close().
+                                hasMappedStream = false;
+                                mappedStream.releaseOnFailure(e);
+                                throw e;
+                            }
                         }
                     } else {
                         cur = null;
@@ -2012,6 +2900,7 @@ class ArrayStream<T> extends AbstractStream<T> {
 
             @Override
             public void closeResource() {
+                closed = true;
                 mappedStream.close();
             }
 
@@ -2025,7 +2914,8 @@ class ArrayStream<T> extends AbstractStream<T> {
             }
         };
 
-        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers())); //NOSONAR
+        // Child first (review 2026-11-26): close the current mapped stream before the upstream onClose handlers, as java.util.stream does.
+        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
     }
 
     @Override
@@ -2038,23 +2928,37 @@ class ArrayStream<T> extends AbstractStream<T> {
             return super.flatMapArrayToDouble(mapper);
         }
 
-        return newStream(new DoubleIteratorEx() { //NOSONAR
+        // Review 2026-11-26 (I4d sibling): closed flag + closeResource() as in ArrayIntStream.flatMapArray(), so an iterator
+        // obtained before close() stops instead of mapping and emitting the remaining elements after the stream is closed.
+        final DoubleIteratorEx iter = new DoubleIteratorEx() { //NOSONAR
             private int cursor = fromIndex;
             private double[] cur = null;
             private int len = 0;
             private int idx = 0;
+            // Set by closeResource(). Deliberately a plain field (no per-element volatile read): a close() from another
+            // thread is seen on a best-effort basis.
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() {
-                while (idx >= len) {
+                while (idx >= len && !closed) {
+                    cur = null;
+
                     if (cursor < toIndex) {
                         cur = mapper.apply(elements[cursor++]);
                         len = N.len(cur);
                         idx = 0;
                     } else {
-                        cur = null;
                         break;
                     }
+                }
+
+                if (closed) {
+                    // Closed before this call or by the mapper: drop the mapped array and stop.
+                    cur = null;
+                    idx = 0;
+                    len = 0;
+                    return false;
                 }
 
                 return idx < len;
@@ -2062,13 +2966,30 @@ class ArrayStream<T> extends AbstractStream<T> {
 
             @Override
             public double nextDouble() throws NoSuchElementException {
-                if (idx >= len && !hasNext()) {
+                if (closed || (idx >= len && !hasNext())) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return cur[idx++];
+                final double[] a = cur;
+                final int i = idx;
+                if (a == null || i >= a.length) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                idx = i + 1;
+                return a[i];
             }
-        }, false);
+
+            @Override
+            public void closeResource() {
+                closed = true;
+                cur = null;
+                len = 0;
+                // idx is left as is: a close() racing with next() must not reset it and make next() re-emit element 0.
+            }
+        };
+
+        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
     }
 
     @Override
@@ -2078,6 +2999,9 @@ class ArrayStream<T> extends AbstractStream<T> {
 
         return newStream(new ObjIteratorEx<>() { //NOSONAR
             private int cursor = fromIndex;
+            // deep review 2026-11-30 G14: the copy chunk of rangeToList(), kept for the next chunk list so that a long chunk
+            // costs no second allocation. It only ever holds elements of the backing array, which this iterator pins anyway.
+            private ArrayReadSource<T> copyChunk;
 
             @Override
             public boolean hasNext() {
@@ -2090,10 +3014,17 @@ class ArrayStream<T> extends AbstractStream<T> {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                // N.toList copies into a mutable ArrayList, matching every other split route. Array.asList would
+                final int from = cursor;
+                cursor = chunkSize < toIndex - from ? from + chunkSize : toIndex;
+
+                if (copyChunk == null && cursor - from >= MIN_BULK_COPY_LENGTH) {
+                    copyChunk = newCopyChunk();
+                }
+
+                // rangeToList copies into a mutable ArrayList, matching every other split route. Array.asList would
                 // hand back a fixed-size Arrays$ArrayList, and StreamBase.slice an ImmutableList view over the
                 // caller's own array - see the same reasoning at split(Predicate) below.
-                return N.toList(elements, cursor, (cursor = chunkSize < toIndex - cursor ? cursor + chunkSize : toIndex));
+                return rangeToList(elements, from, cursor, copyChunk);
             }
 
             @Override
@@ -2103,6 +3034,11 @@ class ArrayStream<T> extends AbstractStream<T> {
                 final long len = toIndex - cursor; //NOSONAR
                 cursor = toIndex;
                 return len % chunkSize == 0 ? len / chunkSize : len / chunkSize + 1;
+            }
+
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
             }
 
             @Override
@@ -2140,11 +3076,19 @@ class ArrayStream<T> extends AbstractStream<T> {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final C result = N.requireNonNull(collectionSupplier.apply(Math.min(toIndex - cursor, chunkSize)), "collectionSupplier returned null");
+                final int from = cursor;
+                final int to = chunkSize < toIndex - from ? from + chunkSize : toIndex;
+                final C result = N.requireNonNull(collectionSupplier.apply(to - from), "collectionSupplier returned null");
 
-                for (final int to = (cursor < toIndex - chunkSize ? cursor + chunkSize : toIndex); cursor < to; cursor++) {
-                    result.add(elements[cursor]); //NOSONAR
+                for (int i = from; i < to; i++) {
+                    result.add(elements[i]); //NOSONAR
                 }
+
+                // deep review 2026-12-04 G14: the cursor passes the chunk only once the chunk is complete, as in sliding(..),
+                // so that a next() retried after a failing add() builds the same chunk again. It used to stop at the failing
+                // element: the elements of the chunk added before it were lost with the failed collection, and the retry
+                // started a shifted chunk there (every later chunk was shifted too).
+                cursor = to;
 
                 return result;
             }
@@ -2156,6 +3100,11 @@ class ArrayStream<T> extends AbstractStream<T> {
                 final long len = toIndex - cursor; //NOSONAR
                 cursor = toIndex;
                 return len % chunkSize == 0 ? len / chunkSize : len / chunkSize + 1;
+            }
+
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
             }
 
             @Override
@@ -2180,12 +3129,14 @@ class ArrayStream<T> extends AbstractStream<T> {
         final Supplier<Object> supplier;
         final BiConsumer<Object, ? super T> accumulator;
         final Function<Object, R> finisher;
+        final boolean identityFinish;
 
         // Collector accessors are user code too; a setup failure must release the source.
         try {
             supplier = (Supplier<Object>) collector.supplier();
             accumulator = (BiConsumer<Object, ? super T>) collector.accumulator();
-            finisher = (Function<Object, R>) collector.finisher();
+            identityFinish = isIdentityFinish(collector);
+            finisher = identityFinish ? null : (Function<Object, R>) collector.finisher();
         } catch (final Throwable e) {
             closeAfterFailure(e);
             throw e;
@@ -2205,13 +3156,21 @@ class ArrayStream<T> extends AbstractStream<T> {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
+                final int from = cursor;
+                final int to = chunkSize < toIndex - from ? from + chunkSize : toIndex;
                 final Object container = supplier.get();
 
-                for (final int to = (cursor < toIndex - chunkSize ? cursor + chunkSize : toIndex); cursor < to; cursor++) {
-                    accumulator.accept(container, elements[cursor]);
+                for (int i = from; i < to; i++) {
+                    accumulator.accept(container, elements[i]);
                 }
 
-                return finisher.apply(container);
+                // deep review 2026-12-04 G14: as in split(int, IntFunction) above - a next() retried after a failing
+                // accumulator builds the same chunk again (the finisher below runs after the cursor move, as before).
+                cursor = to;
+
+                // review 2026-11-26: a non-identity collector whose finisher() returned null must fail when applied (NPE, as
+                // in groupTo and java.util.stream), not silently return the raw container: test the characteristic.
+                return identityFinish ? (R) container : finisher.apply(container);
             }
 
             @Override
@@ -2221,6 +3180,11 @@ class ArrayStream<T> extends AbstractStream<T> {
                 final long len = toIndex - cursor; //NOSONAR
                 cursor = toIndex;
                 return len % chunkSize == 0 ? len / chunkSize : len / chunkSize + 1;
+            }
+
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
             }
 
             @Override
@@ -2248,6 +3212,13 @@ class ArrayStream<T> extends AbstractStream<T> {
             // The element that ended the previous group has already been tested (its result is the flipped
             // preCondition), so the predicate is evaluated exactly once per element, as in Seq.split(Predicate).
             private boolean nextTested = false;
+            // deep review 2026-11-30 G14: reused copy chunk, as in split(int) above.
+            private ArrayReadSource<T> copyChunk;
+            // deep review 2026-11-30 G14: the start of the group being read is a field, not a local of next(), so that a
+            // predicate failure in the middle of a group does not lose the elements already passed: the retried next()
+            // tests the failing element again and continues the same group, as IteratorStream and Seq do. (A retry used
+            // to return a truncated group that started at the failing element.) Equal to cursor between two groups.
+            private int groupFrom = fromIndex;
 
             @Override
             public boolean hasNext() {
@@ -2260,7 +3231,7 @@ class ArrayStream<T> extends AbstractStream<T> {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final int from = cursor;
+                final int from = groupFrom;
 
                 while (cursor < toIndex) {
                     if (from == cursor) {
@@ -2278,10 +3249,16 @@ class ArrayStream<T> extends AbstractStream<T> {
                     cursor++;
                 }
 
-                // N.toList copies. StreamBase.slice would return an ImmutableList VIEW over `elements`,
+                groupFrom = cursor;
+
+                if (copyChunk == null && cursor - from >= MIN_BULK_COPY_LENGTH) {
+                    copyChunk = newCopyChunk();
+                }
+
+                // rangeToList copies. StreamBase.slice would return an ImmutableList VIEW over `elements`,
                 // which is the caller's own array: the chunk would be unmodifiable (unlike every other
                 // split route) and would keep changing if the caller mutated that array afterwards.
-                return N.toList(elements, from, cursor);
+                return rangeToList(elements, from, cursor, copyChunk);
             }
         }, false, null);
     }
@@ -2306,17 +3283,28 @@ class ArrayStream<T> extends AbstractStream<T> {
                 return cursor < toIndex;
             }
 
+            // deep review 2026-11-30 G14: the group being read is kept in fields until it is returned, not in locals of
+            // next(), so that a predicate or add failure in the middle of a group does not lose the elements already
+            // added: the retried next() handles the failing element again and continues the same group, as
+            // IteratorStream and Seq do. (A retry used to return a truncated group that started at the failing element.)
+            private C group = null;
+            // True once the group in progress holds an element (preCondition is then the condition of that group).
+            private boolean groupOpen = false;
+
             @Override
             public C next() throws NoSuchElementException {
                 if (cursor >= toIndex) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final C result = N.requireNonNull(collectionSupplier.get(), "collectionSupplier returned null");
-                boolean isFirst = true;
+                if (group == null) {
+                    group = N.requireNonNull(collectionSupplier.get(), "collectionSupplier returned null");
+                }
+
+                final C result = group;
 
                 while (cursor < toIndex) {
-                    if (isFirst) {
+                    if (!groupOpen) {
                         if (nextTested) {
                             nextTested = false;
                         } else {
@@ -2325,7 +3313,7 @@ class ArrayStream<T> extends AbstractStream<T> {
 
                         result.add(elements[cursor]);
                         cursor++;
-                        isFirst = false;
+                        groupOpen = true;
                     } else if (predicate.test(elements[cursor]) == preCondition) {
                         result.add(elements[cursor]);
                         cursor++;
@@ -2336,6 +3324,8 @@ class ArrayStream<T> extends AbstractStream<T> {
                     }
                 }
 
+                group = null;
+                groupOpen = false;
                 return result;
             }
         }, false, null);
@@ -2352,12 +3342,14 @@ class ArrayStream<T> extends AbstractStream<T> {
         final Supplier<Object> supplier;
         final BiConsumer<Object, ? super T> accumulator;
         final Function<Object, R> finisher;
+        final boolean identityFinish;
 
         // Collector accessors are user code too; a setup failure must release the source.
         try {
             supplier = (Supplier<Object>) collector.supplier();
             accumulator = (BiConsumer<Object, ? super T>) collector.accumulator();
-            finisher = (Function<Object, R>) collector.finisher();
+            identityFinish = isIdentityFinish(collector);
+            finisher = identityFinish ? null : (Function<Object, R>) collector.finisher();
         } catch (final Throwable e) {
             closeAfterFailure(e);
             throw e;
@@ -2375,17 +3367,29 @@ class ArrayStream<T> extends AbstractStream<T> {
                 return cursor < toIndex;
             }
 
+            // deep review 2026-11-30 G14: the container of the group being read is kept in fields until the group is
+            // complete, as in split(Predicate, Supplier) above, so that a retried next() continues the same group after a
+            // predicate or accumulator failure. A collector may supply a null container, hence the separate flag.
+            private Object group = null;
+            private boolean hasGroup = false;
+            // True once the group in progress holds an element (preCondition is then the condition of that group).
+            private boolean groupOpen = false;
+
             @Override
             public R next() throws NoSuchElementException {
                 if (cursor >= toIndex) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final Object container = supplier.get();
-                boolean isFirst = true;
+                if (!hasGroup) {
+                    group = supplier.get();
+                    hasGroup = true;
+                }
+
+                final Object container = group;
 
                 while (cursor < toIndex) {
-                    if (isFirst) {
+                    if (!groupOpen) {
                         if (nextTested) {
                             nextTested = false;
                         } else {
@@ -2394,7 +3398,7 @@ class ArrayStream<T> extends AbstractStream<T> {
 
                         accumulator.accept(container, elements[cursor]);
                         cursor++;
-                        isFirst = false;
+                        groupOpen = true;
                     } else if (predicate.test(elements[cursor]) == preCondition) {
                         accumulator.accept(container, elements[cursor]);
                         cursor++;
@@ -2405,7 +3409,15 @@ class ArrayStream<T> extends AbstractStream<T> {
                     }
                 }
 
-                return finisher.apply(container);
+                // Released before the finisher runs: if it throws, a retried next() starts the following group instead of
+                // adding to the container of the failed one.
+                group = null;
+                hasGroup = false;
+                groupOpen = false;
+
+                // review 2026-11-26: a non-identity collector whose finisher() returned null must fail when applied (NPE, as
+                // in groupTo and java.util.stream), not silently return the raw container: test the characteristic.
+                return identityFinish ? (R) container : finisher.apply(container);
             }
         }, false, null);
     }
@@ -2424,20 +3436,24 @@ class ArrayStream<T> extends AbstractStream<T> {
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code position} is negative.
      */
+    @SuppressWarnings("unchecked")
     @Override
     public Stream<Stream<T>> splitAt(final int position) throws IllegalStateException, IllegalArgumentException {
         assertNotClosed();
         checkArgNotNegative(position, cs.position);
 
-        // Transfer source close handlers only when the second half is actually pulled, matching AbstractStream.splitAt.
+        // Transfer source close handlers only when the second half is pulled and has elements (r144 behaviour): when it
+        // is empty the source handlers stay with the outer stream and run when it closes.
         final MutableBoolean sourceCloseHandlersTransferred = MutableBoolean.of(false);
-        final Deque<LocalRunnable> sourceCloseHandlers = closeHandlersForNewStream();
-        final Deque<LocalRunnable> outerCloseHandlers = new LinkedList<>();
-        outerCloseHandlers.add(() -> {
+        final LocalRunnable closeSource = newCloseHandler(this);
+        final Deque<LocalRunnable> sourceCloseHandlers = new LocalArrayDeque<>(1);
+        sourceCloseHandlers.add(closeSource);
+        final Deque<LocalRunnable> outerCloseHandlers = new LocalArrayDeque<>(1);
+        outerCloseHandlers.add(LocalRunnable.wrap((Runnable) () -> {
             if (!sourceCloseHandlersTransferred.value()) {
-                close(sourceCloseHandlers);
+                closeSource.run();
             }
-        });
+        }));
 
         final int middleIndex = position < toIndex - fromIndex ? fromIndex + position : toIndex;
         final boolean secondHasRemainder = middleIndex != toIndex;
@@ -2458,10 +3474,12 @@ class ArrayStream<T> extends AbstractStream<T> {
 
                 final Stream<T> result;
                 if (cursor == 0) {
-                    result = newStreamWithTransferredCloseHandlers(elements, fromIndex, middleIndex, isSorted(), comparator(), null);
+                    result = fromIndex == middleIndex ? newStreamWithTransferredCloseHandlers((T[]) N.EMPTY_OBJECT_ARRAY, 0, 0, isSorted(), comparator(), null)
+                            : newStreamWithTransferredCloseHandlers(elements, fromIndex, middleIndex, isSorted(), comparator(), null);
                 } else {
-                    result = newStreamWithTransferredCloseHandlers(elements, middleIndex, toIndex, isSorted(), comparator(),
-                            secondHasRemainder ? sourceCloseHandlers : null);
+                    result = !secondHasRemainder ? newStreamWithTransferredCloseHandlers((T[]) N.EMPTY_OBJECT_ARRAY, 0, 0, isSorted(), comparator(), null)
+                            : newStreamWithTransferredCloseHandlers(elements, middleIndex, toIndex, isSorted(), comparator(), sourceCloseHandlers);
+
                     if (secondHasRemainder) {
                         sourceCloseHandlersTransferred.setTrue();
                     }
@@ -2480,6 +3498,11 @@ class ArrayStream<T> extends AbstractStream<T> {
                 final long ret = 2 - cursor;
                 cursor = 2;
                 return ret;
+            }
+
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
             }
 
             @Override
@@ -2534,6 +3557,11 @@ class ArrayStream<T> extends AbstractStream<T> {
             }
 
             @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
+            }
+
+            @Override
             public void advance(final long n) {
                 if (n <= 0) {
                     return;
@@ -2563,12 +3591,14 @@ class ArrayStream<T> extends AbstractStream<T> {
         final Supplier<Object> supplier;
         final BiConsumer<Object, ? super T> accumulator;
         final Function<Object, R> finisher;
+        final boolean identityFinish;
 
         // Collector accessors are user code too; a setup failure must release the source.
         try {
             supplier = (Supplier<Object>) collector.supplier();
             accumulator = (BiConsumer<Object, ? super T>) collector.accumulator();
-            finisher = (Function<Object, R>) collector.finisher();
+            identityFinish = isIdentityFinish(collector);
+            finisher = identityFinish ? null : (Function<Object, R>) collector.finisher();
         } catch (final Throwable e) {
             closeAfterFailure(e);
             throw e;
@@ -2596,7 +3626,9 @@ class ArrayStream<T> extends AbstractStream<T> {
 
                 cursor = increment < toIndex - cursor && windowSize < toIndex - cursor ? cursor + increment : toIndex;
 
-                return finisher.apply(container);
+                // review 2026-11-26: a non-identity collector whose finisher() returned null must fail when applied (NPE, as
+                // in groupTo and java.util.stream), not silently return the raw container: test the characteristic.
+                return identityFinish ? (R) container : finisher.apply(container);
             }
 
             @Override
@@ -2604,6 +3636,11 @@ class ArrayStream<T> extends AbstractStream<T> {
                 final long ret = countSlidingWindows(toIndex - cursor, windowSize, increment);
                 cursor = toIndex;
                 return ret;
+            }
+
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
             }
 
             @Override
@@ -2649,20 +3686,94 @@ class ArrayStream<T> extends AbstractStream<T> {
     public Stream<T> distinct() throws IllegalStateException {
         assertNotClosed();
 
-        final Set<Object> set = N.newHashSet();
+        if (toIndex - fromIndex <= 1) {
+            return newStream(elements, fromIndex, toIndex, isSorted(), comparator());
+        }
 
         // A sorted stream cannot safely use adjacent equality alone: Comparable explicitly permits
         // orderings that are inconsistent with equals, so equal elements need not be adjacent.
-        // noinspection resource
-        return newStream(sequential().filter(value -> set.add(hashKey(value))).iteratorEx(), isSorted(), comparator());
+        final ObjIteratorEx<T> iter = new ObjIteratorEx<>() {
+            private Set<Object> seen = null;
+            private boolean seenInitialized = false;
+            private int cursor = fromIndex;
+            private Object next = NONE;
+            private boolean closed = false;
+
+            @Override
+            public boolean hasNext() {
+                if (closed) {
+                    return false;
+                }
+
+                if (next == NONE) {
+                    Set<Object> s = seen;
+                    if (!seenInitialized && cursor < toIndex) {
+                        seenInitialized = true;
+                        seen = s = N.newHashSet();
+                    }
+
+                    while (!closed && s != null && cursor < toIndex) {
+                        final T candidate = elements[cursor++];
+                        final boolean added = s.add(hashKey(candidate));
+
+                        if (closed) {
+                            seen = null;
+                            next = NONE;
+                            return false;
+                        }
+
+                        if (added) {
+                            next = candidate;
+                            break;
+                        }
+                    }
+
+                    if (next == NONE) {
+                        seen = null;
+                    }
+                }
+
+                return !closed && next != NONE;
+            }
+
+            @SuppressWarnings("unchecked")
+            @Override
+            public T next() throws NoSuchElementException {
+                if (closed || (next == NONE && !hasNext())) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                final Object ret = next;
+                if (ret == NONE) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                next = NONE;
+                if (cursor >= toIndex) {
+                    seen = null;
+                }
+                return (T) ret;
+            }
+
+            @Override
+            public void closeResource() {
+                closed = true;
+                seen = null;
+                next = NONE;
+                cursor = toIndex;
+            }
+        };
+
+        return newStream(iter, isSorted(), comparator(), mergeCloseHandlers(iter::closeResource, closeHandlers(), true));
     }
 
     /**
      * Returns a stream consisting of at most {@code maxSize} elements from the start of this stream.
      *
      * <p>This is a short-circuit stateful intermediate operation. If this stream already contains
-     * at most {@code maxSize} elements, {@code this} is returned unchanged (no copy).
-     * Otherwise a new view over the same backing array is created.
+     * at most {@code maxSize} elements, {@code this} is returned unchanged (no copy). Otherwise a new
+     * view over the first {@code maxSize} elements of the same backing array is created (an empty stream
+     * when {@code maxSize} is zero). The sorted state and comparator are preserved.
      *
      * @param maxSize the maximum number of elements the returned stream may contain; must be
      *                non-negative
@@ -2670,6 +3781,7 @@ class ArrayStream<T> extends AbstractStream<T> {
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code maxSize} is negative.
      */
+    @SuppressWarnings("unchecked")
     @Override
     public Stream<T> limit(final long maxSize) throws IllegalStateException, IllegalArgumentException {
         assertNotClosed();
@@ -2677,9 +3789,11 @@ class ArrayStream<T> extends AbstractStream<T> {
 
         if (toIndex - fromIndex <= maxSize) {
             return this;
+        } else if (maxSize == 0) {
+            return newStream((T[]) N.EMPTY_OBJECT_ARRAY, 0, 0, isSorted(), comparator());
         }
 
-        return newStream(elements, fromIndex, maxSize < toIndex - fromIndex ? (int) (fromIndex + maxSize) : toIndex, isSorted(), comparator());
+        return newStream(elements, fromIndex, (int) (fromIndex + maxSize), isSorted(), comparator());
     }
 
     /**
@@ -2687,13 +3801,16 @@ class ArrayStream<T> extends AbstractStream<T> {
      *
      * <p>This is a stateful intermediate operation. If {@code n} is zero or the stream is
      * already empty, {@code this} is returned unchanged. Otherwise a new view over the
-     * same backing array starting at {@code fromIndex + n} is created.
+     * same backing array starting at {@code fromIndex + n} is created (an empty stream when
+     * {@code n} is not less than the number of elements). No skipped element is read, and the
+     * sorted state and comparator are preserved.
      *
      * @param n the number of leading elements to skip; must be non-negative
      * @return a stream consisting of the remaining elements after skipping {@code n}
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code n} is negative.
      */
+    @SuppressWarnings("unchecked")
     @Override
     public Stream<T> skip(final long n) throws IllegalStateException, IllegalArgumentException {
         assertNotClosed();
@@ -2704,12 +3821,13 @@ class ArrayStream<T> extends AbstractStream<T> {
         }
 
         if (n >= toIndex - fromIndex) {
-            return newStream(elements, toIndex, toIndex, isSorted(), comparator());
+            return newStream((T[]) N.EMPTY_OBJECT_ARRAY, 0, 0, isSorted(), comparator());
         } else {
             return newStream(elements, (int) (fromIndex + n), toIndex, isSorted(), comparator());
         }
     }
 
+    @SuppressWarnings("unchecked")
     @Override
     public Stream<T> top(final int n, final Comparator<? super T> comparator) throws IllegalStateException, IllegalArgumentException {
         assertNotClosed();
@@ -2717,8 +3835,8 @@ class ArrayStream<T> extends AbstractStream<T> {
         checkArgNotNegative(n, cs.n);
         checkArgNotNull(comparator, cs.comparator);
 
-        if (n == 0) {
-            return newStream(elements, fromIndex, fromIndex, isSorted(), comparator());
+        if (n == 0 || fromIndex == toIndex) {
+            return newStream((T[]) N.EMPTY_OBJECT_ARRAY, 0, 0, isSorted(), comparator());
         }
 
         if (n >= toIndex - fromIndex) {
@@ -2727,48 +3845,78 @@ class ArrayStream<T> extends AbstractStream<T> {
             return newStream(elements, toIndex - n, toIndex, isSorted(), comparator());
         }
 
-        return newStream(new ObjIteratorEx<>() { //NOSONAR
+        final ObjIteratorEx<T> iter = new ObjIteratorEx<>() { //NOSONAR
             private boolean initialized = false;
-            private T[] sortedTopElements;
+            private List<T> sortedTopElements;
             private int cursor = 0;
             private int to;
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() {
+                if (closed) {
+                    return false;
+                }
+
                 if (!initialized) {
                     init();
                 }
 
-                return cursor < to;
+                return !closed && cursor < to;
             }
 
             @Override
             public T next() throws NoSuchElementException {
+                if (closed) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
                 if (!initialized) {
                     init();
                 }
 
-                if (cursor >= to) {
+                final List<T> topList = sortedTopElements;
+                final int idx = cursor;
+                if (closed || topList == null || idx >= to) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return sortedTopElements[cursor++];
+                cursor = idx + 1;
+                final T ret = topList.get(idx);
+
+                if (cursor >= to) {
+                    sortedTopElements = null;
+                    cursor = 0;
+                    to = 0;
+                }
+
+                return ret;
             }
 
             @Override
             public long count() {
+                if (closed) {
+                    return 0;
+                }
+
                 if (!initialized) {
                     init();
                 }
 
+                if (closed) {
+                    return 0;
+                }
+
                 final long ret = to - cursor;
-                cursor = to; // consume all elements
+                sortedTopElements = null;
+                cursor = 0;
+                to = 0;
                 return ret;
             }
 
             @Override
             public void advance(final long n) {
-                if (n <= 0) {
+                if (n <= 0 || closed) {
                     return;
                 }
 
@@ -2776,8 +3924,18 @@ class ArrayStream<T> extends AbstractStream<T> {
                     init();
                 }
 
+                if (closed) {
+                    return;
+                }
+
                 final long remaining = to - cursor;
                 cursor = n >= remaining ? to : (int) (cursor + Math.min(n, Integer.MAX_VALUE - cursor));
+
+                if (cursor >= to) {
+                    sortedTopElements = null;
+                    cursor = 0;
+                    to = 0;
+                }
             }
 
             @Override
@@ -2788,31 +3946,103 @@ class ArrayStream<T> extends AbstractStream<T> {
 
             @Override
             public <A> A[] toArray(A[] a) {
+                N.requireNonNull(a, cs.a);
+
+                if (closed) {
+                    if (a.length > 0) {
+                        a[0] = null;
+                    }
+
+                    return a;
+                }
+
                 if (!initialized) {
                     init();
                 }
 
+                final List<T> topList = sortedTopElements;
+                if (closed || topList == null || cursor >= to) {
+                    sortedTopElements = null;
+                    cursor = 0;
+                    to = 0;
+
+                    if (a.length > 0) {
+                        a[0] = null;
+                    }
+
+                    return a;
+                }
+
                 final int len = to - cursor;
                 a = a.length >= len ? a : (A[]) N.newArray(a.getClass().getComponentType(), len);
-                N.copy(sortedTopElements, cursor, a, 0, len);
+
+                for (int i = 0; i < len; i++) {
+                    a[i] = (A) topList.get(cursor + i);
+                }
 
                 if (a.length > len) {
                     a[len] = null;
                 }
 
-                cursor = to; // consume all elements
+                sortedTopElements = null;
+                cursor = 0;
+                to = 0;
                 return a;
+            }
+
+            // deep review 2026-11-27 G13: N.top already built a fresh, exactly sized ArrayList that only this iterator
+            // references, so hand it over when nothing was consumed yet (as ArrayIntStream.top() hands over its array)
+            // instead of copying it element by element into the unsized list of the inherited toList().
+            @Override
+            public List<T> toList() {
+                if (closed) {
+                    return new ArrayList<>(0);
+                }
+
+                if (!initialized) {
+                    init();
+                }
+
+                final List<T> topList = sortedTopElements;
+                final int c = cursor;
+                final int end = to;
+
+                sortedTopElements = null;
+                cursor = 0;
+                to = 0;
+
+                if (closed || topList == null || c >= end) {
+                    return new ArrayList<>(0);
+                }
+
+                return c == 0 && end == topList.size() && topList instanceof ArrayList ? topList : new ArrayList<>(topList.subList(c, end));
+            }
+
+            @Override
+            public void closeResource() {
+                closed = true;
+                sortedTopElements = null;
+                to = 0;
             }
 
             private void init() {
                 if (!initialized) {
-                    final List<T> topElements = N.top(elements, fromIndex, toIndex, n, comparator);
-                    sortedTopElements = topElements.toArray((T[]) new Object[topElements.size()]);
-                    to = sortedTopElements.length;
+                    final List<T> selected = N.top(elements, fromIndex, toIndex, n, comparator);
+
+                    if (closed) {
+                        sortedTopElements = null;
+                        to = 0;
+                    } else {
+                        sortedTopElements = selected;
+                        to = selected.size();
+                    }
+
                     initialized = true;
                 }
             }
-        }, false, null);
+        };
+
+        return newStream(iter, false, null, mergeCloseHandlers(iter::closeResource, closeHandlers(), true));
     }
 
     /**
@@ -2846,27 +4076,50 @@ class ArrayStream<T> extends AbstractStream<T> {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                action.accept(elements[cursor]);
-
-                return elements[cursor++];
+                // Consume first, then run the action (as the primitive Array streams do): the action receives exactly the
+                // element returned, and an action that throws does not leave the cursor on that element for a retry.
+                final T next = elements[cursor++];
+                action.accept(next);
+                return next;
             }
 
             @Override
-            public <A> A[] toArray(A[] a) {
-                final int len = toIndex - cursor;
-                a = a.length >= len ? a : (A[]) N.newArray(a.getClass().getComponentType(), len);
+            public <A> A[] toArray(final A[] a) {
+                N.requireNonNull(a, cs.a);
 
-                for (int i = 0; i < len; i++) {
-                    action.accept(elements[cursor]);
+                final int maxLen = toIndex - cursor;
+                if (maxLen <= 0) {
+                    if (a.length > 0) {
+                        a[0] = null;
+                    }
 
-                    a[i] = (A) elements[cursor++];
+                    return a;
                 }
 
-                if (a.length > len) {
-                    a[len] = null;
+                final A[] buf = a.length >= maxLen ? a : (A[]) N.newArray(a.getClass().getComponentType(), maxLen);
+                int idx = 0;
+
+                while (cursor < toIndex) {
+                    final T next = elements[cursor++];
+                    action.accept(next);
+                    buf[idx++] = (A) next;
                 }
 
-                return a;
+                return finishToArray(a, buf, idx);
+            }
+
+            // deep review 2026-11-27 G13: presized like map(); the action still runs once per element, in order.
+            @Override
+            public List<T> toList() {
+                final List<T> result = new ArrayList<>(toIndex - cursor);
+
+                while (cursor < toIndex) {
+                    final T next = elements[cursor++];
+                    action.accept(next);
+                    result.add(next);
+                }
+
+                return result;
             }
         }, isSorted(), comparator());
     }
@@ -3016,7 +4269,9 @@ class ArrayStream<T> extends AbstractStream<T> {
         assertNotClosed();
 
         try {
-            return N.copyOfRange(elements, fromIndex, toIndex);
+            // Always an exact Object[] as BaseStream.toArray() documents (and IteratorStream returns), never the backing
+            // array's runtime type: a String[] copy would throw ArrayStoreException when callers store other objects.
+            return fromIndex == toIndex ? N.EMPTY_OBJECT_ARRAY : Arrays.copyOfRange(elements, fromIndex, toIndex, Object[].class);
         } catch (final Throwable e) {
             if (closeStream) {
                 closeAfterFailure(e);
@@ -3053,6 +4308,8 @@ class ArrayStream<T> extends AbstractStream<T> {
         assertNotClosed();
 
         try {
+            N.requireNonNull(a, cs.a);
+
             if (a.length < (toIndex - fromIndex)) {
                 a = N.newArray(a.getClass().getComponentType(), toIndex - fromIndex);
             }
@@ -3117,7 +4374,7 @@ class ArrayStream<T> extends AbstractStream<T> {
         assertNotClosed();
 
         try {
-            return N.toList(elements, fromIndex, toIndex);
+            return rangeToList(elements, fromIndex, toIndex, null);
         } catch (final Throwable e) {
             closeAfterFailure(e);
             throw e;
@@ -3159,8 +4416,19 @@ class ArrayStream<T> extends AbstractStream<T> {
         try {
             final C result = N.requireNonNull(supplier.get(), "supplier returned null");
 
-            if (toIndex - fromIndex == elements.length) {
-                result.addAll(Arrays.asList(elements));
+            if (fromIndex == toIndex) {
+                return result;
+            } else if (toIndex - fromIndex == elements.length) {
+                // deep review 2026-11-30 G14: a java.util.ArrayList (the exact class) only reads the array that its argument's
+                // toArray() returns, so it is given the backing array itself; Arrays.asList(elements).toArray() first makes
+                // a throw-away copy of the whole array (1M elements: twice the allocation and 3 times the time of toList()).
+                result.addAll(result.getClass() == ArrayList.class ? new ArrayReadSource<T>(elements) : Arrays.asList(elements));
+            } else if (toIndex - fromIndex >= MIN_BULK_COPY_LENGTH && result.getClass() == ArrayList.class) {
+                // deep review 2026-11-30 G14: a range goes into such a list through a small chunk (see addRange), not through
+                // a throw-away copy of the whole range.
+                final ArrayList<T> list = (ArrayList<T>) result;
+                list.ensureCapacity(list.size() + (toIndex - fromIndex));
+                addRange(list, elements, fromIndex, toIndex, ArrayStream.<T> newCopyChunk());
             } else if (toIndex - fromIndex > 9 && result instanceof List) {
                 // A read-only range view whose toArray() makes the only intermediate copy (List.addAll implementations
                 // take c.toArray()), instead of copying the range and then letting Arrays.asList(..).toArray() copy it again.
@@ -3186,7 +4454,9 @@ class ArrayStream<T> extends AbstractStream<T> {
         assertNotClosed();
 
         try {
-            final Multiset<T> result = N.newMultiset(N.min(64, (toIndex - fromIndex) / 2));
+            final int len = toIndex - fromIndex;
+            // Small bounded initial capacity; the Multiset grows on demand.
+            final Multiset<T> result = N.newMultiset(N.min(64, len / 2));
 
             //noinspection ManualArrayToCollectionCopy
             for (int i = fromIndex; i < toIndex; i++) {
@@ -3358,8 +4628,11 @@ class ArrayStream<T> extends AbstractStream<T> {
             } else if (size == 1) {
                 return Optional.of(elements[fromIndex]);
             } else {
+                // deep review 2026-11-30 (round 11, E3): abbreviate each element as Seq.onlyOne does - an element's
+                // toString() is arbitrary user data and may be huge or multi-line.
                 throw new TooManyElementsException(
-                        "There are at least two elements: " + Strings.concat(N.toString(elements[fromIndex]), ", ", N.toString(elements[fromIndex + 1])));
+                        "There are at least two elements: " + Strings.abbreviate(N.toString(elements[fromIndex]), MAX_ELEMENT_LENGTH_IN_ERROR_MSG) + ", "
+                                + Strings.abbreviate(N.toString(elements[fromIndex + 1]), MAX_ELEMENT_LENGTH_IN_ERROR_MSG));
             }
         } catch (final Throwable e) {
             closeAfterFailure(e);
@@ -3449,8 +4722,8 @@ class ArrayStream<T> extends AbstractStream<T> {
      *
      * <p>This is a terminal operation. The stream is closed after this call.
      *
-     * @param accumulator a function that combines the running result with the current element
-     *                    (applied right-to-left)
+     * @param accumulator a function applied right-to-left as {@code accumulator.apply(runningResult, currentElement)},
+     *                    seeded with the last element
      * @return an Optional containing the result of folding all elements right-to-left,
      *         or an empty Optional if the stream is empty
      * @throws IllegalStateException if the stream is already closed
@@ -3493,8 +4766,8 @@ class ArrayStream<T> extends AbstractStream<T> {
      *
      * @param <U> the type of the accumulated result
      * @param identity the initial accumulation value
-     * @param accumulator a function combining the running result with the current element
-     *                    (applied right-to-left)
+     * @param accumulator a function applied right-to-left as {@code accumulator.apply(runningResult, currentElement)},
+     *                    starting from {@code identity}
      * @return the result of folding all elements right-to-left, starting from {@code identity}
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code accumulator} is {@code null}.
@@ -3633,12 +4906,14 @@ class ArrayStream<T> extends AbstractStream<T> {
         final Supplier<Object> supplier;
         final BiConsumer<Object, ? super T> accumulator;
         final Function<Object, R> finisher;
+        final boolean identityFinish;
 
         // Collector accessors are user code too; a setup failure must release the source.
         try {
             supplier = (Supplier<Object>) collector.supplier();
             accumulator = (BiConsumer<Object, ? super T>) collector.accumulator();
-            finisher = (Function<Object, R>) collector.finisher();
+            identityFinish = isIdentityFinish(collector);
+            finisher = identityFinish ? null : (Function<Object, R>) collector.finisher();
         } catch (final Throwable e) {
             closeAfterFailure(e);
             throw e;
@@ -3650,7 +4925,9 @@ class ArrayStream<T> extends AbstractStream<T> {
                 accumulator.accept(container, elements[i]);
             }
 
-            return finisher.apply(container);
+            // review 2026-11-26: a non-identity collector whose finisher() returned null must fail when applied (NPE, as
+            // in groupTo and java.util.stream), not silently return the raw container: test the characteristic.
+            return identityFinish ? (R) container : finisher.apply(container);
         } catch (final Throwable e) {
             closeAfterFailure(e);
             throw e;
@@ -3672,12 +4949,15 @@ class ArrayStream<T> extends AbstractStream<T> {
      * @throws IllegalArgumentException if {@code n} is negative.
      * @see #skipLast(int)
      */
+    @SuppressWarnings("unchecked")
     @Override
     public Stream<T> takeLast(final int n) throws IllegalStateException, IllegalArgumentException {
         assertNotClosed();
         checkArgNotNegative(n, cs.n);
 
-        if (toIndex - fromIndex <= n) {
+        if (n == 0 || fromIndex == toIndex) {
+            return newStream((T[]) N.EMPTY_OBJECT_ARRAY, 0, 0, isSorted(), comparator());
+        } else if (toIndex - fromIndex <= n) {
             return newStream(elements, fromIndex, toIndex, isSorted(), comparator());
         }
 
@@ -3697,16 +4977,20 @@ class ArrayStream<T> extends AbstractStream<T> {
      * @throws IllegalArgumentException if {@code n} is negative.
      * @see #takeLast(int)
      */
+    @SuppressWarnings("unchecked")
     @Override
     public Stream<T> skipLast(final int n) throws IllegalStateException, IllegalArgumentException {
         assertNotClosed();
         checkArgNotNegative(n, cs.n);
 
         if (n == 0) {
-            return newStream(elements, fromIndex, toIndex, isSorted(), comparator());
+            return fromIndex == toIndex ? newStream((T[]) N.EMPTY_OBJECT_ARRAY, 0, 0, isSorted(), comparator())
+                    : newStream(elements, fromIndex, toIndex, isSorted(), comparator());
+        } else if (n >= toIndex - fromIndex) {
+            return newStream((T[]) N.EMPTY_OBJECT_ARRAY, 0, 0, isSorted(), comparator());
         }
 
-        return newStream(elements, fromIndex, N.max(fromIndex, toIndex - n), isSorted(), comparator());
+        return newStream(elements, fromIndex, toIndex - n, isSorted(), comparator());
     }
 
     /**
@@ -3806,11 +5090,10 @@ class ArrayStream<T> extends AbstractStream<T> {
                 }
 
                 if (isSorted() && isSameComparator(comparator(), comparator)) {
-                    final Comparator<? super T> cmp = comparator() == null ? NULL_MIN_COMPARATOR : comparator();
                     final T candidate = elements[toIndex - 1];
                     int firstMaxIndex = toIndex - 1;
 
-                    while (firstMaxIndex > fromIndex && cmp.compare(elements[firstMaxIndex - 1], candidate) == 0) {
+                    while (firstMaxIndex > fromIndex && comparator.compare(elements[firstMaxIndex - 1], candidate) == 0) {
                         firstMaxIndex--;
                     }
 
@@ -4128,29 +5411,45 @@ class ArrayStream<T> extends AbstractStream<T> {
      * @throws IllegalStateException if the stream is already closed
      * @see #cycled(long)
      */
+    @SuppressWarnings("unchecked")
     @Override
     public Stream<T> cycled() throws IllegalStateException {
         assertNotClosed();
+
+        if (fromIndex == toIndex) {
+            return newStream((T[]) N.EMPTY_OBJECT_ARRAY, 0, 0, false, null);
+        }
 
         return newStream(new ObjIteratorEx<>() { //NOSONAR
             private int cursor = fromIndex;
 
             @Override
             public boolean hasNext() {
-                return fromIndex < toIndex;
+                return true;
             }
 
             @Override
             public T next() throws NoSuchElementException {
-                if (fromIndex >= toIndex) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
                 if (cursor >= toIndex) {
                     cursor = fromIndex;
                 }
 
                 return elements[cursor++];
+            }
+
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
+            }
+
+            @Override
+            public void advance(final long n) {
+                if (n <= 0) {
+                    return;
+                }
+
+                final int len = toIndex - fromIndex;
+                cursor = fromIndex + (int) (((cursor - fromIndex) + (n % len)) % len);
             }
         }, false, null);
     }
@@ -4168,24 +5467,26 @@ class ArrayStream<T> extends AbstractStream<T> {
      * @throws IllegalArgumentException if {@code rounds} is negative.
      * @see #cycled()
      */
+    @SuppressWarnings("unchecked")
     @Override
     public Stream<T> cycled(final long rounds) throws IllegalStateException, IllegalArgumentException {
         assertNotClosed();
         checkArgNotNegative(rounds, cs.rounds);
 
-        if (rounds == 0) {
-            return limit(0);
+        if (rounds == 0 || fromIndex == toIndex) {
+            return newStream((T[]) N.EMPTY_OBJECT_ARRAY, 0, 0, isSorted(), comparator());
         } else if (rounds == 1) {
             return skip(0);
         }
 
         return newStream(new ObjIteratorEx<>() { //NOSONAR
+            private final int len = toIndex - fromIndex;
             private int cursor = fromIndex;
             private long m = 0;
 
             @Override
             public boolean hasNext() {
-                return fromIndex < toIndex && m < rounds && (cursor < toIndex || rounds - m > 1);
+                return m < rounds && (cursor < toIndex || rounds - m > 1);
             }
 
             @Override
@@ -4201,7 +5502,285 @@ class ArrayStream<T> extends AbstractStream<T> {
 
                 return elements[cursor++];
             }
-        }, rounds <= 1 && isSorted(), rounds <= 1 ? comparator() : null);
+
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
+            }
+
+            @Override
+            public void advance(final long n) {
+                if (n <= 0 || !hasNext()) {
+                    return;
+                }
+
+                if (cursor >= toIndex) {
+                    cursor = fromIndex;
+                    m++;
+                }
+
+                final int remInCurRound = toIndex - cursor;
+                if (n < remInCurRound) {
+                    cursor += (int) n;
+                    return;
+                }
+
+                final long afterCurRound = n - remInCurRound;
+                final long extraRounds = afterCurRound / len;
+                final int remOffset = (int) (afterCurRound % len);
+
+                if (extraRounds >= rounds - 1 - m) {
+                    m = rounds;
+                    cursor = toIndex;
+                } else {
+                    m += 1 + extraRounds;
+                    cursor = fromIndex + remOffset;
+                }
+            }
+
+            @Override
+            long countForTerminal(final long skipped) {
+                advance(skipped);
+                return count();
+            }
+
+            @Override
+            public long count() {
+                if (!hasNext()) {
+                    return 0;
+                }
+
+                if (cursor >= toIndex) {
+                    cursor = fromIndex;
+                    m++;
+                }
+
+                final int remInCurRound = toIndex - cursor;
+                final long fullRoundsLeft = rounds - 1 - m;
+                // Compute before consuming, so an overflow leaves the iterator untouched.
+                final long total = Math.addExact(remInCurRound, Math.multiplyExact(fullRoundsLeft, (long) len));
+                m = rounds;
+                cursor = toIndex;
+                return total;
+            }
+
+            // The number of elements left, as an array or list size, for toArray() and toList().
+            private int remainingSize(final int remInCurRound, final long fullRoundsRemaining) {
+                final long totalLong;
+
+                try {
+                    totalLong = Math.addExact(remInCurRound, Math.multiplyExact(fullRoundsRemaining, (long) len));
+                } catch (final ArithmeticException e) {
+                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: the element count exceeds Long.MAX_VALUE", e);
+                }
+
+                if (totalLong > Integer.MAX_VALUE - 8) {
+                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + totalLong);
+                }
+
+                return (int) totalLong;
+            }
+
+            @Override
+            public Object[] toArray() {
+                if (!hasNext()) {
+                    return N.EMPTY_OBJECT_ARRAY;
+                }
+
+                if (cursor >= toIndex) {
+                    cursor = fromIndex;
+                    m++;
+                }
+
+                final int remInCurRound = toIndex - cursor;
+                final int total = remainingSize(remInCurRound, rounds - 1 - m);
+                final Object[] result = new Object[total];
+                int pos = 0;
+
+                if (remInCurRound > 0) {
+                    System.arraycopy(elements, cursor, result, 0, remInCurRound);
+                    pos = remInCurRound;
+                }
+
+                if (pos < total) {
+                    System.arraycopy(elements, fromIndex, result, pos, len);
+                    final int patternStart = pos;
+                    int copied = len;
+                    pos += len;
+
+                    while (pos < total) {
+                        final int chunk = Math.min(copied, total - pos);
+                        System.arraycopy(result, patternStart, result, pos, chunk);
+                        pos += chunk;
+                        copied += chunk;
+                    }
+                }
+
+                m = rounds;
+                cursor = toIndex;
+                return result;
+            }
+
+            @Override
+            public <A> A[] toArray(final A[] a) {
+                N.requireNonNull(a, cs.a);
+                final Object[] srcArr = toArray();
+                final int total = srcArr.length;
+
+                // deep review 2026-11-30 G14: toArray() above already returned a fresh, exactly sized Object[]. The terminal
+                // Stream.toArray() asks for exactly that through an empty Object[], so hand the array over instead of
+                // allocating and filling a second one of the same size (it halves what toArray() allocates).
+                if (a.length < total && a.getClass() == Object[].class) {
+                    return (A[]) srcArr;
+                }
+
+                final A[] out = a.length >= total ? a : (A[]) N.newArray(a.getClass().getComponentType(), total);
+
+                if (total > 0) {
+                    System.arraycopy(srcArr, 0, out, 0, total);
+                }
+
+                if (out.length > total) {
+                    out[total] = null;
+                }
+
+                return out;
+            }
+
+            // deep review 2026-11-30 G14: fills the list directly instead of building the whole result as an Object[] first and
+            // copying it into the list (two arrays of the full size). Whole rounds are appended in bulk by ArrayList.addAll,
+            // which reads its source array in place. Measured against the former toArray() + N.toList(): faster for every
+            // shape tried (1 x 1M, 10 x 100k, 1000 x 1000, 5000 x 200, 1M x 2 elements x rounds) at half the allocation; an
+            // element-wise add loop, the obvious alternative, was 4 to 14 times slower. No temporary is longer than about
+            // 1024 elements, and nothing is consumed before the list is complete.
+            @Override
+            public List<T> toList() {
+                if (!hasNext()) {
+                    return new ArrayList<>(0);
+                }
+
+                if (cursor >= toIndex) {
+                    cursor = fromIndex;
+                    m++;
+                }
+
+                final int remInCurRound = toIndex - cursor;
+                long fullRounds = rounds - 1 - m;
+                final ArrayList<T> result = new ArrayList<>(remainingSize(remInCurRound, fullRounds));
+                final ArrayReadSource<T> copyChunk = newCopyChunk();
+
+                if (remInCurRound == len) {
+                    fullRounds++;
+                } else {
+                    addRange(result, elements, cursor, toIndex, copyChunk);
+                }
+
+                if (fullRounds > 0 && len >= 1024 && len != elements.length) {
+                    // A long round that is only a part of the backing array: chunk by chunk, round after round.
+                    for (long i = fullRounds; i > 0; i--) {
+                        addRange(result, elements, fromIndex, toIndex, copyChunk);
+                    }
+                } else if (fullRounds > 0) {
+                    // A block holds whole rounds: about 1024 elements when a round is short, so that the per-call cost of
+                    // addAll is spread over many elements. The backing array itself is the block when it is exactly one
+                    // (long) round.
+                    final int roundsPerBlock = (int) Math.min(fullRounds, Math.max(1, 1024 / len));
+                    final Object[] block = roundsPerBlock == 1 && len == elements.length ? elements : repeat(elements, fromIndex, len, roundsPerBlock);
+                    final Collection<T> blockSource = new ArrayReadSource<>(block);
+
+                    for (long i = fullRounds / roundsPerBlock; i > 0; i--) {
+                        result.addAll(blockSource);
+                    }
+
+                    final int restRounds = (int) (fullRounds % roundsPerBlock);
+
+                    if (restRounds > 0) {
+                        result.addAll(new ArrayReadSource<>(Arrays.copyOf(block, restRounds * len)));
+                    }
+                }
+
+                m = rounds;
+                cursor = toIndex;
+                return result;
+            }
+        }, false, null);
+    }
+
+    /**
+     * The length of the chunk through which {@link #addRange} moves a range into an {@code ArrayList}.
+     */
+    private static final int BULK_COPY_CHUNK = 128;
+
+    /**
+     * A range of at least this many elements is copied into an {@code ArrayList} in bulk by {@link #addRange}; a shorter
+     * one element by element, which is as fast for it and needs no chunk.
+     */
+    private static final int MIN_BULK_COPY_LENGTH = 2 * BULK_COPY_CHUNK;
+
+    private static <T> ArrayReadSource<T> newCopyChunk() {
+        return new ArrayReadSource<>(new Object[BULK_COPY_CHUNK]);
+    }
+
+    /**
+     * Returns a new, mutable, exactly sized {@code ArrayList} that holds {@code a[fromIndex, toIndex)}.
+     *
+     * <p>deep review 2026-11-30 G14: {@code N.toList(a, fromIndex, toIndex)} adds the elements of a range one by one, which
+     * was measured 1.7 (256 elements) to 4 and more (4096 elements and up) times slower than the bulk copy of
+     * {@link #addRange}. The streams returned by {@code skip}, {@code limit}, {@code takeLast}, {@code skipLast},
+     * {@code splitAt} and others are such ranges.
+     *
+     * @param copyChunk a chunk from {@link #newCopyChunk()} to reuse, or {@code null} to allocate one if it is needed
+     */
+    private static <T> List<T> rangeToList(final T[] a, final int fromIndex, final int toIndex, final ArrayReadSource<T> copyChunk) {
+        final int len = toIndex - fromIndex;
+
+        if (len < MIN_BULK_COPY_LENGTH || len == a.length) {
+            // N.toList copies a short range element by element, and the whole array with a single arraycopy.
+            return N.toList(a, fromIndex, toIndex);
+        }
+
+        final ArrayList<T> result = new ArrayList<>(len);
+        addRange(result, a, fromIndex, toIndex, copyChunk == null ? ArrayStream.<T> newCopyChunk() : copyChunk);
+        return result;
+    }
+
+    /**
+     * Appends {@code a[fromIndex, toIndex)} to {@code list}, which must be a {@code java.util.ArrayList} itself, not a
+     * subclass: see {@link ArrayReadSource}. {@code ArrayList.addAll} takes its elements from an array of exactly the
+     * number of elements to add, so the range is moved through {@code copyChunk}, one chunk length at a time: two
+     * {@code System.arraycopy} calls per chunk instead of one {@code add} call per element, and no temporary copy of the
+     * whole range. The rest, shorter than a chunk, is added element by element. The caller ensures the capacity of
+     * {@code list}.
+     */
+    private static <T> void addRange(final ArrayList<T> list, final T[] a, final int fromIndex, final int toIndex, final ArrayReadSource<T> copyChunk) {
+        final Object[] chunk = copyChunk.a;
+        int i = fromIndex;
+
+        for (final int end = toIndex - chunk.length; i <= end; i += chunk.length) {
+            System.arraycopy(a, i, chunk, 0, chunk.length);
+            list.addAll(copyChunk);
+        }
+
+        for (; i < toIndex; i++) {
+            list.add(a[i]);
+        }
+    }
+
+    /**
+     * Returns a new {@code Object[]} that holds {@code a[fromIndex, fromIndex + len)} {@code times} times in a row.
+     */
+    private static Object[] repeat(final Object[] a, final int fromIndex, final int len, final int times) {
+        final int total = len * times;
+        final Object[] result = new Object[total];
+        System.arraycopy(a, fromIndex, result, 0, len);
+
+        for (int copied = len; copied < total;) {
+            final int chunk = Math.min(copied, total - copied);
+            System.arraycopy(result, 0, result, copied, chunk);
+            copied += chunk;
+        }
+
+        return result;
     }
 
     @Override
@@ -4209,7 +5788,7 @@ class ArrayStream<T> extends AbstractStream<T> {
         assertNotClosed();
         checkArgPositive(bufferSize, cs.bufferSize);
 
-        // return this;
+        // The elements are already in memory: no read-ahead is needed, so a plain view over the same range is returned.
         return newStream(elements, fromIndex, toIndex, isSorted(), comparator());
     }
 
@@ -4229,30 +5808,64 @@ class ArrayStream<T> extends AbstractStream<T> {
         if (fromIndex == toIndex) {
             final MappedStreamHolder holder = new MappedStreamHolder();
 
-            return newStream(new ObjIteratorEx<T>() { //NOSONAR
+            final ObjIteratorEx<T> appendIter = new ObjIteratorEx<>() { //NOSONAR
                 private ObjIteratorEx<? extends T> iter;
+                private Throwable initFailure;
+                // deep review 2026-11-27 G13: set by closeResource() so an iterator obtained before close() stops instead of
+                // emitting the rest of the supplied (already closed) stream, as the 7 primitive Array*Stream.appendIfEmpty do.
+                // Deliberately a plain field (no per-element volatile read): a close() from another thread is seen on a
+                // best-effort basis. Only init() asks the holder, which guards adopting the supplied stream.
+                private boolean closed = false;
 
                 @Override
                 public boolean hasNext() {
+                    if (closed) {
+                        iter = ObjIteratorEx.empty();
+                        return false;
+                    }
+
                     if (iter == null) {
                         init();
                     }
 
-                    return iter.hasNext();
+                    return !closed && iter.hasNext();
                 }
 
                 @Override
                 public T next() throws NoSuchElementException {
+                    if (closed) {
+                        iter = ObjIteratorEx.empty();
+                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                    }
+
                     if (iter == null) {
                         init();
+                    }
+
+                    if (closed) {
+                        iter = ObjIteratorEx.empty();
+                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                     }
 
                     return iter.next();
                 }
 
                 @Override
+                boolean supportsFailureAtomicAdvance() {
+                    if (closed) {
+                        return true;
+                    }
+
+                    if (iter == null) {
+                        init();
+                    }
+
+                    return closed || iter.supportsFailureAtomicAdvance();
+                }
+
+                @Override
                 public void advance(final long n) {
-                    if (n <= 0) {
+                    if (n <= 0 || closed) {
                         return;
                     }
 
@@ -4260,35 +5873,191 @@ class ArrayStream<T> extends AbstractStream<T> {
                         init();
                     }
 
-                    iter.advance(n);
+                    if (!closed) {
+                        iter.advance(n);
+                    }
                 }
 
+                // Forward EOF seen inside a gap so forEachPair/forEachTriple can stop without probing the fallback again.
                 @Override
-                public long count() {
+                protected boolean advanceReportingEnd(final long n) {
+                    if (n <= 0 || closed) {
+                        return false;
+                    }
+
                     if (iter == null) {
                         init();
                     }
 
-                    return iter.count();
+                    if (closed) {
+                        return false;
+                    }
+
+                    if (iterKind == 0) {
+                        iterKind = ObjIteratorEx.skipKind(iter);
+                    }
+
+                    return ObjIteratorEx.skipReportingEnd(iter, n, iterKind);
+                }
+
+                // deep review 2026-12-04 G28-1 (sibling of ArrayLongStream): as IteratorStream.appendIfEmpty (round 7, step):
+                // the supplied stream's own skip - its resumable skip, or its own advance(n) as before if it has one and no
+                // resumable one (see ObjIteratorEx.skipKind). Without it this class counted as SKIP_BY_OWN_ADVANCE, so a
+                // step(n) whose gap failed inside a supplied stream that is not failure-atomic (a map, say) dropped the rest
+                // of the gap, and every later element came from a shifted stride, unlike the iterator-backed appendIfEmpty
+                // and the supplied stream on its own. iterKind: 0 until looked up; iter does not change once it is set (but
+                // to the empty iterator after a close, which is checked first).
+                private int iterKind = 0;
+
+                @Override
+                void advanceResumably(final long n, final long[] left) {
+                    if (n <= 0 || closed) {
+                        return;
+                    }
+
+                    if (iter == null) {
+                        left[0] = n; // a failing initialization skipped nothing
+                        init();
+                    }
+
+                    if (closed) {
+                        return;
+                    }
+
+                    final ObjIteratorEx<? extends T> it = iter;
+
+                    if (iterKind == 0) {
+                        iterKind = ObjIteratorEx.skipKind(it);
+                    }
+
+                    if (iterKind == ObjIteratorEx.SKIP_BY_OWN_ADVANCE) {
+                        ObjIteratorEx.advanceAsBefore(it, n, left);
+                    } else {
+                        it.advanceResumably(n, left);
+                    }
+                }
+
+                @Override
+                public long count() {
+                    if (closed) {
+                        iter = ObjIteratorEx.empty();
+                        return 0;
+                    }
+
+                    if (iter == null) {
+                        init();
+                    }
+
+                    return closed ? 0 : iter.count();
+                }
+
+                @Override
+                public Object[] toArray() {
+                    if (closed) {
+                        iter = ObjIteratorEx.empty();
+                        return N.EMPTY_OBJECT_ARRAY;
+                    }
+
+                    if (iter == null) {
+                        init();
+                    }
+
+                    return closed ? N.EMPTY_OBJECT_ARRAY : iter.toArray();
+                }
+
+                @Override
+                public <A> A[] toArray(final A[] a) {
+                    N.requireNonNull(a, cs.a);
+
+                    if (!closed && iter == null) {
+                        init();
+                    }
+
+                    if (closed) {
+                        iter = ObjIteratorEx.empty();
+
+                        if (a.length > 0) {
+                            a[0] = null;
+                        }
+
+                        return a;
+                    }
+
+                    return iter.toArray(a);
+                }
+
+                @Override
+                public List<T> toList() {
+                    if (closed) {
+                        iter = ObjIteratorEx.empty();
+                        return new ArrayList<>(0);
+                    }
+
+                    if (iter == null) {
+                        init();
+                    }
+
+                    return closed ? new ArrayList<>(0) : (List<T>) iter.toList();
                 }
 
                 private void init() {
                     if (iter == null) {
+                        if (initFailure != null) {
+                            throw rethrowCachedFailure(initFailure);
+                        }
+
+                        if (!holder.adopt(null)) {
+                            iter = ObjIteratorEx.empty();
+                            return;
+                        }
+
+                        // Pre-assign so a supplier that re-enters this iterator sees it empty; the supplier is invoked at most once.
+                        iter = ObjIteratorEx.empty();
                         @SuppressWarnings("resource")
-                        final Stream<T> s = supplier.get();
+                        Stream<T> s = null;
+                        final ObjIteratorEx<? extends T> suppliedIter;
                         try {
-                            iter = s == null ? ObjIteratorEx.empty() : s.iteratorEx(); // a null result appends nothing, like defer
-                        } catch (final RuntimeException | Error e) {
+                            s = supplier.get();
+
+                            if (s == null || holder.isClosed()) {
+                                suppliedIter = ObjIteratorEx.empty(); // a null result appends nothing, like defer
+                            } else {
+                                suppliedIter = s.iteratorEx();
+
+                                // As in the primitive streams: a supplier returning this very stream would make the iterator delegate
+                                // to itself (StackOverflowError on the first hasNext()). Not closed here: it is the stream being read.
+                                if (suppliedIter == this) {
+                                    s = null;
+                                    throw new IllegalStateException("Stream supplier returned the appendIfEmpty stream itself");
+                                }
+                            }
+                        } catch (final Throwable e) {
+                            // Cache the failure and rethrow it on every later call, as defer does: keeping the pre-assigned empty
+                            // iterator would make a failed append indistinguishable from a successfully empty stream.
+                            iter = null;
+                            initFailure = e;
                             closeOpenedSource(s, e);
                             throw e;
                         }
 
-                        if (!holder.adoptOrClose(s)) {
-                            iter = ObjIteratorEx.empty();
+                        // Assign the supplied iterator only once the holder owns the stream (it stays empty if closed meanwhile).
+                        if (holder.adoptOrClose(s)) {
+                            iter = suppliedIter;
                         }
                     }
                 }
-            }, false, null).onClose(holder::close);
+
+                @Override
+                public void closeResource() {
+                    closed = true;
+                }
+            };
+
+            // Child first: the supplied stream is closed before the upstream onClose handlers.
+            return newStream(appendIter, false, null, mergeCloseHandlers(() -> {
+                appendIter.closeResource();
+                holder.close();
+            }, closeHandlers(), true));
         } else {
             return this;
         }
@@ -4301,41 +6070,48 @@ class ArrayStream<T> extends AbstractStream<T> {
         checkArgNotNull(action, cs.action);
 
         if (fromIndex == toIndex) {
-            return newStream(new ObjIteratorEx<>() { //NOSONAR
+            final ObjIteratorEx<T> iter = new ObjIteratorEx<>() { //NOSONAR
                 private boolean executed = false;
+                // deep review 2026-11-27 G13: set by closeResource() so an iterator obtained before close() does not run the
+                // action after close(), as the 7 primitive Array*Stream.ifEmpty do. Deliberately a plain field (no per-element
+                // volatile read): a close() from another thread is seen on a best-effort basis.
+                private boolean closed = false;
 
-                @Override
-                public boolean hasNext() {
-                    if (!executed) {
+                private void runAction() {
+                    // executed is set first, so a failing action is reported once and later calls see the empty stream as
+                    // exhausted instead of rethrowing (as before).
+                    if (!executed && !closed) {
                         executed = true;
                         action.run();
                     }
+                }
 
+                @Override
+                public boolean hasNext() {
+                    runAction();
                     return false;
                 }
 
                 @Override
                 public T next() throws NoSuchElementException {
-                    if (!executed) {
-                        executed = true;
-                        action.run();
-                    }
-
-                    throw new NoSuchElementException("No more elements available in stream iterator");
+                    runAction();
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
                 @Override
                 public void advance(final long n) {
-                    if (n <= 0) {
-                        return;
-                    }
-
-                    if (!executed) {
-                        executed = true;
-                        action.run();
+                    if (n > 0) {
+                        runAction();
                     }
                 }
-            });
+
+                @Override
+                public void closeResource() {
+                    closed = true;
+                }
+            };
+
+            return newStream(iter, isSorted(), comparator(), mergeCloseHandlers(iter::closeResource, closeHandlers(), true));
         } else {
             return this;
         }
@@ -4364,7 +6140,8 @@ class ArrayStream<T> extends AbstractStream<T> {
      * @param maxThreadNum the maximum number of threads for parallel execution
      * @param splitStrategy the strategy used to split the array for parallel processing
      * @param asyncExecutor the executor for submitting parallel tasks
-     * @param cancelUncompletedThreads whether to cancel uncompleted threads when the stream is closed
+     * @param cancelUncompletedThreads whether a short-circuiting terminal operation should try to cancel the workers that are
+     *        still running
      * @return a new {@link ParallelArrayStream} over the same backing array range
      * @throws IllegalStateException if the stream is already closed
      */
@@ -4391,19 +6168,9 @@ class ArrayStream<T> extends AbstractStream<T> {
     public java.util.stream.Stream<T> toJdkStream() throws IllegalStateException {
         assertNotClosed();
 
-        if (isParallel()) {
-            if (isEmptyCloseHandlers(closeHandlers())) {
-                return Arrays.stream(elements, fromIndex, toIndex).parallel();
-            } else {
-                return Arrays.stream(elements, fromIndex, toIndex).parallel().onClose(this::close);
-            }
-        } else {
-            if (isEmptyCloseHandlers(closeHandlers())) {
-                return Arrays.stream(elements, fromIndex, toIndex);
-            } else {
-                return Arrays.stream(elements, fromIndex, toIndex).onClose(this::close);
-            }
-        }
+        // Always attach this::close so close handlers registered on a ParallelArrayStream's cached sequential() view run too.
+        final java.util.stream.Stream<T> jdkStream = Arrays.stream(elements, fromIndex, toIndex).onClose(this::close);
+        return isParallel() ? jdkStream.parallel() : jdkStream;
     }
 
     /**
@@ -4414,6 +6181,38 @@ class ArrayStream<T> extends AbstractStream<T> {
     @Override
     protected boolean isEmpty() {
         return fromIndex >= toIndex;
+    }
+
+    /**
+     * A collection view of a whole array for {@link ArrayList#addAll(Collection)} only, used by {@link #addRange} (where
+     * the array is the copy chunk), {@code cycled(rounds)} and {@link #toCollection(Supplier)}: {@link #toArray()} returns
+     * the array itself, not a copy. {@code ArrayList.addAll} only reads that array (it copies the elements into its own
+     * storage and keeps no reference), so never hand this view to any other code, a subclass of {@code ArrayList} included.
+     *
+     * @param <T> the element type
+     */
+    private static final class ArrayReadSource<T> extends AbstractCollection<T> {
+        private final Object[] a;
+
+        ArrayReadSource(final Object[] a) {
+            this.a = a;
+        }
+
+        @Override
+        public Object[] toArray() {
+            return a;
+        }
+
+        @SuppressWarnings("unchecked")
+        @Override
+        public Iterator<T> iterator() {
+            return (Iterator<T>) Arrays.asList(a).iterator();
+        }
+
+        @Override
+        public int size() {
+            return a.length;
+        }
     }
 
     /**

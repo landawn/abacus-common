@@ -29,6 +29,11 @@ import java.io.Serial;
  * MutableDouble instance concurrently, and at least one thread modifies it, external
  * synchronization is required.</p>
  *
+ * <p><strong>Note:</strong> This class has value-based {@code equals}/{@code hashCode} but is
+ * mutable. Do not mutate an instance while it is in use as a key in a hash-based collection or as
+ * an element of a hash set; changing the value can make the entry unreachable in its current
+ * bucket.</p>
+ *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
  * MutableDouble sum = MutableDouble.of(0.0);
@@ -38,7 +43,6 @@ import java.io.Serial;
  *
  * <p>Note: This class is adapted from Apache Commons Lang.</p>
  *
- * @version $Id: MutableDouble.java 1669791 2015-03-28 15:22:59Z britter $
  * @see Double
  * @see Number
  * @see Comparable
@@ -188,7 +192,7 @@ public final class MutableDouble extends Number implements Comparable<MutableDou
      */
     public double setAndGet(final double newValue) {
         this.value = newValue;
-        return this.value;
+        return newValue;
     }
 
     /**
@@ -552,12 +556,16 @@ public final class MutableDouble extends Number implements Comparable<MutableDou
      */
     @Override
     public boolean equals(final Object obj) {
-        return obj instanceof MutableDouble && Double.compare(((MutableDouble) obj).value, value) == 0;
+        return obj instanceof MutableDouble other && Double.compare(other.value, value) == 0;
     }
 
     /**
      * Returns a hash code for this MutableDouble.
      * The hash code is computed using {@link Double#hashCode(double)} on the wrapped value.
+     *
+     * <p>Note, however, that the value is mutable: do not mutate an instance while it is in use as a
+     * key in a hash-based collection, because changing the value can make the entry unreachable in
+     * its current bucket (see {@link Mutable}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

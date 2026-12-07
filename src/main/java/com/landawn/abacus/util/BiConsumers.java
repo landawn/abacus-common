@@ -97,13 +97,14 @@ public final class BiConsumers {
      * @param <U> the type of the second argument to the consumer
      * @return a BiConsumer that performs no operation
      */
+    @SuppressWarnings("unchecked")
     public static <T, U> BiConsumer<T, U> doNothing() {
         return DO_NOTHING;
     }
 
     /**
      * Returns a BiConsumer that adds an element to a collection.
-     * The BiConsumer calls Collection.add(element) on the first argument with the second argument.
+     * The BiConsumer calls {@link Collection#add(Object)} on the first argument with the second argument.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -114,13 +115,14 @@ public final class BiConsumers {
      * @param <C> the type of collection
      * @return a BiConsumer that adds the second argument to the first argument collection
      */
+    @SuppressWarnings("unchecked")
     public static <T, C extends Collection<? super T>> BiConsumer<C, T> ofAdd() {
         return (BiConsumer<C, T>) ADD;
     }
 
     /**
      * Returns a BiConsumer that adds all elements from one collection to another.
-     * The BiConsumer calls Collection.addAll(collection) on the first argument with the second argument.
+     * The BiConsumer calls {@link Collection#addAll(Collection)} on the first argument with the second argument.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -131,13 +133,14 @@ public final class BiConsumers {
      * @param <C> the type of collection
      * @return a BiConsumer that adds all elements from the second collection to the first collection
      */
+    @SuppressWarnings("unchecked")
     public static <T, C extends Collection<T>> BiConsumer<C, C> ofAddAll() {
         return (BiConsumer<C, C>) ADD_ALL;
     }
 
     /**
      * Returns a BiConsumer that removes an element from a collection.
-     * The BiConsumer calls Collection.remove(element) on the first argument with the second argument.
+     * The BiConsumer calls {@link Collection#remove(Object)} on the first argument with the second argument.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -148,13 +151,14 @@ public final class BiConsumers {
      * @param <C> the type of collection
      * @return a BiConsumer that removes the second argument from the first argument collection
      */
+    @SuppressWarnings("unchecked")
     public static <T, C extends Collection<? super T>> BiConsumer<C, T> ofRemove() {
         return (BiConsumer<C, T>) REMOVE;
     }
 
     /**
      * Returns a BiConsumer that removes all elements of one collection from another.
-     * The BiConsumer calls Collection.removeAll(collection) on the first argument with the second argument.
+     * The BiConsumer calls {@link Collection#removeAll(Collection)} on the first argument with the second argument.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -165,13 +169,14 @@ public final class BiConsumers {
      * @param <C> the type of collection
      * @return a BiConsumer that removes all elements in the second collection from the first collection
      */
+    @SuppressWarnings("unchecked")
     public static <T, C extends Collection<T>> BiConsumer<C, C> ofRemoveAll() {
         return (BiConsumer<C, C>) REMOVE_ALL;
     }
 
     /**
-     * Returns a BiConsumer that puts a Map.Entry into a Map.
-     * The BiConsumer extracts the key and value from the entry and puts them into the map.
+     * Returns a BiConsumer that puts a {@link Map.Entry} into a {@link Map}.
+     * The BiConsumer extracts the key and value from the entry and puts them into the map via {@link Map#put(Object, Object)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -184,13 +189,14 @@ public final class BiConsumers {
      * @param <E> the type of map entry
      * @return a BiConsumer that puts the entry into the map
      */
+    @SuppressWarnings("unchecked")
     public static <K, V, M extends Map<K, V>, E extends Map.Entry<K, V>> BiConsumer<M, E> ofPut() {
         return (BiConsumer<M, E>) PUT;
     }
 
     /**
      * Returns a BiConsumer that puts all entries from one map into another.
-     * The BiConsumer calls Map.putAll(map) on the first argument with the second argument.
+     * The BiConsumer calls {@link Map#putAll(Map)} on the first argument with the second argument.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -202,13 +208,14 @@ public final class BiConsumers {
      * @param <M> the type of map
      * @return a BiConsumer that puts all entries from the second map into the first map
      */
+    @SuppressWarnings("unchecked")
     public static <K, V, M extends Map<K, V>> BiConsumer<M, M> ofPutAll() {
         return (BiConsumer<M, M>) PUT_ALL;
     }
 
     /**
      * Returns a BiConsumer that removes an entry from a map by key.
-     * The BiConsumer calls Map.remove(key) on the first argument with the second argument as the key.
+     * The BiConsumer calls {@link Map#remove(Object)} on the first argument with the second argument as the key.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -220,13 +227,14 @@ public final class BiConsumers {
      * @param <M> the type of map
      * @return a BiConsumer that removes the entry with the given key from the map
      */
+    @SuppressWarnings("unchecked")
     public static <K, V, M extends Map<K, V>> BiConsumer<M, K> ofRemoveByKey() {
         return (BiConsumer<M, K>) REMOVE_BY_KEY;
     }
 
     /**
      * Returns a BiConsumer that merges two Joiner instances.
-     * The BiConsumer calls Joiner.merge(joiner) on the first argument with the second argument.
+     * The BiConsumer calls {@link Joiner#merge(Joiner)} on the first argument with the second argument.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -241,7 +249,7 @@ public final class BiConsumers {
 
     /**
      * Returns a BiConsumer that appends an object to a StringBuilder.
-     * The BiConsumer calls StringBuilder.append(object) on the first argument with the second argument.
+     * The BiConsumer calls {@link StringBuilder#append(Object)} on the first argument with the second argument.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -251,14 +259,16 @@ public final class BiConsumers {
      * @param <T> the type of object to append
      * @return a BiConsumer that appends the second argument to the first argument StringBuilder
      */
+    @SuppressWarnings("unchecked")
     public static <T> BiConsumer<StringBuilder, T> ofAppend() {
         return (BiConsumer<StringBuilder, T>) APPEND;
     }
 
     /**
      * Returns a stateful BiConsumer that accepts elements based on their index position.
-     * The consumer maintains an internal counter that increments with each accept call.
-     * This method is marked as Beta, SequentialOnly, and Stateful, indicating it should not be saved, cached for reuse, or used in parallel streams.
+     * The consumer maintains an internal counter that increments with each accept call, starting from 0.
+     * This method is marked as {@code @Beta}, {@code @SequentialOnly}, and {@code @Stateful}, indicating it should not be saved, cached for reuse, or used in parallel streams.
+     * Each invocation creates a new instance with its own independent counter starting at 0.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -278,7 +288,7 @@ public final class BiConsumers {
     @Beta
     @SequentialOnly
     @Stateful
-    public static <T, U> BiConsumer<T, U> indexed(final IntBiObjConsumer<T, U> action) throws IllegalArgumentException {
+    public static <T, U> BiConsumer<T, U> indexed(final IntBiObjConsumer<? super T, ? super U> action) throws IllegalArgumentException {
         N.checkArgNotNull(action, cs.action);
 
         return new BiConsumer<>() {

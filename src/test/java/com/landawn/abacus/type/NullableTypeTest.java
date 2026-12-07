@@ -11,11 +11,14 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.sql.CallableStatement;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Types;
 import java.util.List;
 import java.util.Map;
 
@@ -525,5 +528,50 @@ public class NullableTypeTest extends TestBase {
 
     public static class ReviewFixesHolderBean {
         public int x;
+    }
+
+    @Test
+    public void testSetWithSqlTypeOrLength_forwardsToElementHandler() throws SQLException {
+        final Type<Nullable<InputStream>> streamNullableType = Type.of("Nullable<InputStream>");
+        final Type<Nullable<Object>> objectNullableType = Type.of("Nullable<Object>");
+        final InputStream stream = new ByteArrayInputStream(new byte[] { 1, 2, 3, 4, 5 });
+
+        final PreparedStatement ps = mock(PreparedStatement.class);
+        streamNullableType.set(ps, 1, Nullable.of(stream), 5);
+        streamNullableType.set(ps, 2, Nullable.of((InputStream) null), 5);
+        streamNullableType.set(ps, 3, Nullable.empty(), 5);
+        streamNullableType.set(ps, 4, null, 5);
+        verify(ps).setBinaryStream(1, stream, 5);
+        verify(ps).setBinaryStream(2, null, 5);
+        verify(ps).setBinaryStream(3, null, 5);
+        verify(ps).setBinaryStream(4, null, 5);
+
+        objectNullableType.set(ps, 5, Nullable.of((Object) "abc"), Types.VARCHAR);
+        objectNullableType.set(ps, 6, Nullable.of((Object) null), Types.VARCHAR);
+        objectNullableType.set(ps, 7, Nullable.empty(), Types.VARCHAR);
+        objectNullableType.set(ps, 8, null, Types.VARCHAR);
+        verify(ps).setObject(5, "abc", Types.VARCHAR);
+        verify(ps).setObject(6, null, Types.VARCHAR);
+        verify(ps).setObject(7, null, Types.VARCHAR);
+        verify(ps).setObject(8, null, Types.VARCHAR);
+
+        final CallableStatement cs = mock(CallableStatement.class);
+        streamNullableType.set(cs, "s1", Nullable.of(stream), 5);
+        streamNullableType.set(cs, "s2", Nullable.of((InputStream) null), 5);
+        streamNullableType.set(cs, "s3", Nullable.empty(), 5);
+        streamNullableType.set(cs, "s4", null, 5);
+        verify(cs).setBinaryStream("s1", stream, 5);
+        verify(cs).setBinaryStream("s2", null, 5);
+        verify(cs).setBinaryStream("s3", null, 5);
+        verify(cs).setBinaryStream("s4", null, 5);
+
+        objectNullableType.set(cs, "o1", Nullable.of((Object) "abc"), Types.VARCHAR);
+        objectNullableType.set(cs, "o2", Nullable.of((Object) null), Types.VARCHAR);
+        objectNullableType.set(cs, "o3", Nullable.empty(), Types.VARCHAR);
+        objectNullableType.set(cs, "o4", null, Types.VARCHAR);
+        verify(cs).setObject("o1", "abc", Types.VARCHAR);
+        verify(cs).setObject("o2", null, Types.VARCHAR);
+        verify(cs).setObject("o3", null, Types.VARCHAR);
+        verify(cs).setObject("o4", null, Types.VARCHAR);
     }
 }

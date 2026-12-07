@@ -208,4 +208,91 @@ public class RefTypeTest extends TestBase {
         }
     }
     // ---- deep review 2026-10-27 G135 end ----
+
+    private interface RefSubtypeA extends Ref {
+    }
+
+    private interface RefSubtypeB extends Ref {
+    }
+
+    @Test
+    public void testAppendToAndSerializeToSemantics() throws Exception {
+        final Ref untouched = mock(Ref.class);
+        assertThrows(NullPointerException.class, () -> refType.appendTo(null, untouched));
+        assertThrows(NullPointerException.class, () -> refType.serializeTo(null, untouched, null));
+        verifyNoInteractions(untouched);
+
+        final StringBuilder sb = new StringBuilder();
+        refType.appendTo(sb, null);
+        assertEquals("null", sb.toString());
+
+        final Ref refVal = mock(Ref.class);
+        when(refVal.getObject()).thenReturn("it's");
+        sb.setLength(0);
+        refType.appendTo(sb, refVal);
+        assertEquals("it's", sb.toString());
+
+        final Ref refReturningNull = mock(Ref.class);
+        when(refReturningNull.getObject()).thenReturn(null);
+        sb.setLength(0);
+        refType.appendTo(sb, refReturningNull);
+        assertEquals("null", sb.toString());
+
+        final com.landawn.abacus.parser.JsonSerConfig doubleQuoteConfig = com.landawn.abacus.parser.JsonSerConfig.create();
+        final com.landawn.abacus.parser.JsonSerConfig singleQuoteConfig = com.landawn.abacus.parser.JsonSerConfig.create().setStringQuotation('\'');
+
+        final com.landawn.abacus.util.BufferedJsonWriter writer = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            refType.serializeTo(writer, null, doubleQuoteConfig);
+            assertEquals("null", writer.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(writer);
+        }
+
+        final com.landawn.abacus.util.BufferedJsonWriter nullObjWriter = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            refType.serializeTo(nullObjWriter, refReturningNull, doubleQuoteConfig);
+            assertEquals("null", nullObjWriter.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(nullObjWriter);
+        }
+
+        final com.landawn.abacus.util.BufferedJsonWriter unquotedWriter = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            refType.serializeTo(unquotedWriter, refVal, null);
+            assertEquals("it's", unquotedWriter.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(unquotedWriter);
+        }
+
+        final com.landawn.abacus.util.BufferedJsonWriter quotedWriter = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            refType.serializeTo(quotedWriter, refVal, singleQuoteConfig);
+            assertEquals("'it\\'s'", quotedWriter.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(quotedWriter);
+        }
+
+        final Ref failingRef = mock(Ref.class);
+        when(failingRef.getObject()).thenThrow(new SQLException("boom"));
+        final com.landawn.abacus.util.BufferedJsonWriter failingWriter = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            assertThrows(UncheckedSQLException.class, () -> refType.serializeTo(failingWriter, failingRef, doubleQuoteConfig));
+            assertEquals("", failingWriter.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(failingWriter);
+        }
+    }
+
+    @Test
+    public void testSubtypeSpecificValueOfObjectRejectsSiblingRef() {
+        final Type<RefSubtypeA> typeA = TypeFactory.getType(RefSubtypeA.class);
+        final RefSubtypeA refA = mock(RefSubtypeA.class);
+        final RefSubtypeB refB = mock(RefSubtypeB.class);
+
+        assertSame(refA, typeA.valueOf((Object) refA));
+        assertNull(typeA.valueOf((Object) null));
+        assertThrows(UnsupportedOperationException.class, () -> typeA.valueOf((Object) refB));
+        verifyNoInteractions(refA, refB);
+    }
 }

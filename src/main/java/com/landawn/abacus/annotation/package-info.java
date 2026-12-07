@@ -29,7 +29,7 @@
  *
  * <h2>Mutability and identity</h2>
  * <ul>
- *   <li>{@link Immutable} / {@link Mutable} &mdash; values of the annotated type are (or are not) mutated after construction.</li>
+ *   <li>{@link Immutable} / {@link Mutable} &mdash; values of the annotated type are not (or are) mutated after construction.</li>
  *   <li>{@link ReadOnly} / {@link ReadOnlyId} &mdash; a mapped property or identifier is not written back.</li>
  *   <li>{@link Stateful} &mdash; the annotated type or lambda retains state across invocations.</li>
  * </ul>

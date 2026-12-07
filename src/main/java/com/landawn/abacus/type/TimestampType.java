@@ -73,6 +73,7 @@ public class TimestampType extends AbstractDateType<Timestamp> {
      *   <li>If obj is a Number, creates a Timestamp using the long value as milliseconds since epoch</li>
      *   <li>If obj is already a Timestamp, returns a copy preserving its nanosecond precision</li>
      *   <li>If obj is another java.util.Date, creates a Timestamp from the date's time value</li>
+     *   <li>If obj is a java.util.Calendar, creates a Timestamp from {@link java.util.Calendar#getTimeInMillis()}</li>
      *   <li>If obj is {@code null}, returns null</li>
      *   <li>Otherwise, converts obj to string and parses it as a Timestamp</li>
      * </ul>
@@ -100,6 +101,24 @@ public class TimestampType extends AbstractDateType<Timestamp> {
             return result;
         } else if (obj instanceof java.util.Date) {
             return new Timestamp(((java.util.Date) obj).getTime());
+        } else if (obj instanceof java.util.Calendar cal) {
+            // Fix (review 2026-11-26): use the calendar's instant directly, as JUDateType does. The string round trip
+            // failed with IllegalArgumentException for a calendar outside the years 0001-9999.
+            return new Timestamp(cal.getTimeInMillis());
+        } else if (obj instanceof java.time.Instant instant) {
+            final Timestamp result = new Timestamp(Utils.toEpochMilli(instant, obj));
+            result.setNanos(instant.getNano());
+            return result;
+        } else if (obj instanceof java.time.OffsetDateTime odt) {
+            final java.time.Instant instant = odt.toInstant();
+            final Timestamp result = new Timestamp(Utils.toEpochMilli(instant, obj));
+            result.setNanos(instant.getNano());
+            return result;
+        } else if (obj instanceof java.time.ZonedDateTime zdt) {
+            final java.time.Instant instant = zdt.toInstant();
+            final Timestamp result = new Timestamp(Utils.toEpochMilli(instant, obj));
+            result.setNanos(instant.getNano());
+            return result;
         }
 
         return obj == null ? null : valueOf(N.stringOf(obj));
@@ -112,7 +131,8 @@ public class TimestampType extends AbstractDateType<Timestamp> {
      * <ul>
      *   <li>If str is {@code null}, empty, or the literal {@code "null"}, returns {@code null}</li>
      *   <li>If str represents the system-time marker {@code "SYS_TIME"} (case-insensitive, also accepted as {@code "sysTime"}), returns the current timestamp</li>
-     *   <li>Otherwise, parses the string using the configured date format</li>
+     *   <li>If str is purely numeric (more than 4 characters, optional sign and ASCII digits), parses it as epoch milliseconds via {@link Dates#createTimestamp(long)}</li>
+     *   <li>Otherwise, parses the string via {@link Dates#parseToTimestamp(String)} using auto-detected date/time formats</li>
      * </ul>
      *
      * <p><b>Usage Examples:</b></p>

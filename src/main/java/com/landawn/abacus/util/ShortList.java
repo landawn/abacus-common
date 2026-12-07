@@ -49,7 +49,7 @@ import com.landawn.abacus.util.stream.ShortStream;
  * as its backing storage. It is not a {@link java.util.List} or other JDK {@link Collection}; use
  * {@link #boxed()} when a standard collection is required.</p>
  *
- * <p><b>Key Features:</b>
+ * <p><b>Key Features:</b></p>
  * <ul>
  *   <li><b>Primitive Storage:</b> Direct {@code short[]} storage without per-element wrappers</li>
  *   <li><b>16-bit Integer Range:</b> Full support for short integer range (-32,768 to 32,767)</li>
@@ -61,7 +61,7 @@ import com.landawn.abacus.util.stream.ShortStream;
  *   <li><b>Type Conversions:</b> Conversion to boxed lists and wider primitive lists</li>
  * </ul>
  *
- * <p><b>Common Use Cases:</b>
+ * <p><b>Common Use Cases:</b></p>
  * <ul>
  *   <li><b>Audio Processing:</b> 16-bit audio samples, digital signal processing, sound data</li>
  *   <li><b>Memory-Constrained Systems:</b> Embedded systems, IoT devices, mobile applications</li>
@@ -108,7 +108,7 @@ import com.landawn.abacus.util.stream.ShortStream;
  * List<Short> boxedList = audioSamples.boxed();     // To boxed collection
  * }</pre>
  *
- * <p><b>Performance Characteristics:</b>
+ * <p><b>Performance Characteristics:</b></p>
  * <ul>
  *   <li><b>Element Access:</b> O(1) for get/set operations by index</li>
  *   <li><b>Insertion:</b> O(1) amortized for append, O(n) for middle insertion</li>
@@ -119,7 +119,7 @@ import com.landawn.abacus.util.stream.ShortStream;
  *   <li><b>Mathematical Operations:</b> O(n) for statistical calculations</li>
  * </ul>
  *
- * <p><b>Memory Efficiency:</b>
+ * <p><b>Memory Efficiency:</b></p>
  * <ul>
  *   <li><b>Backing Elements:</b> Each occupied array slot stores one 16-bit value; the list object and array still have normal JVM overhead</li>
  *   <li><b>vs List&lt;Short&gt;:</b> Avoids per-element references and wrapper allocation, subject to JVM caching and layout details</li>
@@ -128,7 +128,7 @@ import com.landawn.abacus.util.stream.ShortStream;
  *   <li><b>Maximum Size:</b> Limited by {@code MAX_ARRAY_SIZE} (typically Integer.MAX_VALUE - 8)</li>
  * </ul>
  *
- * <p><b>Short-Specific Operations:</b>
+ * <p><b>Short-Specific Operations:</b></p>
  * <ul>
  *   <li><b>Range Generation:</b> {@code range()}, {@code rangeClosed()} for arithmetic sequences</li>
  *   <li><b>Mathematical Functions:</b> {@code min()}, {@code max()}, {@code lowerMedian()}</li>
@@ -137,7 +137,7 @@ import com.landawn.abacus.util.stream.ShortStream;
  *   <li><b>Bulk Updates:</b> {@code replaceAll()}, {@code replaceIf()} for value transformations</li>
  * </ul>
  *
- * <p><b>Factory Methods:</b>
+ * <p><b>Factory Methods:</b></p>
  * <ul>
  *   <li><b>{@code of(short...)}:</b> Create from varargs array</li>
  *   <li><b>{@code copyOf(short[])}:</b> Create defensive copy of array</li>
@@ -147,7 +147,7 @@ import com.landawn.abacus.util.stream.ShortStream;
  *   <li><b>{@code random(int)}:</b> Create with random short values</li>
  * </ul>
  *
- * <p><b>Conversion Methods:</b>
+ * <p><b>Conversion Methods:</b></p>
  * <ul>
  *   <li><b>{@code toArray()}:</b> Convert to primitive short array</li>
  *   <li><b>{@code toIntList()}:</b> Convert to IntList with promoted values</li>
@@ -155,7 +155,7 @@ import com.landawn.abacus.util.stream.ShortStream;
  *   <li><b>{@code stream()}:</b> Convert to ShortStream for functional processing</li>
  * </ul>
  *
- * <p><b>Deque-like Operations:</b>
+ * <p><b>Deque-like Operations:</b></p>
  * <ul>
  *   <li><b>{@code addFirst(short)}:</b> Insert at beginning (O(n) operation)</li>
  *   <li><b>{@code addLast(short)}:</b> Insert at end (O(1) amortized)</li>
@@ -165,7 +165,7 @@ import com.landawn.abacus.util.stream.ShortStream;
  *   <li><b>{@code getLast()}:</b> Access last element (O(1) operation)</li>
  * </ul>
  *
- * <p><b>Thread Safety:</b>
+ * <p><b>Thread Safety:</b></p>
  * <ul>
  *   <li><b>Not Thread-Safe:</b> This implementation is not synchronized</li>
  *   <li><b>External Synchronization:</b> Required for concurrent access</li>
@@ -173,7 +173,7 @@ import com.landawn.abacus.util.stream.ShortStream;
  *   <li><b>Read-Only Access:</b> Concurrent reads require safe publication and no concurrent mutation</li>
  * </ul>
  *
- * <p><b>Capacity Management:</b>
+ * <p><b>Capacity Management:</b></p>
  * <ul>
  *   <li><b>Initial Capacity:</b> The no-argument constructor starts with shared zero-length storage; first growth allocates at least 10 elements</li>
  *   <li><b>Growth Strategy:</b> 1.75x expansion when capacity exceeded</li>
@@ -181,7 +181,7 @@ import com.landawn.abacus.util.stream.ShortStream;
  *   <li><b>Trimming:</b> {@code trimToSize()} to reduce memory footprint</li>
  * </ul>
  *
- * <p><b>Error Handling:</b>
+ * <p><b>Error Handling:</b></p>
  * <ul>
  *   <li><b>IndexOutOfBoundsException:</b> For invalid index access</li>
  *   <li><b>NoSuchElementException:</b> For operations on empty lists</li>
@@ -189,7 +189,7 @@ import com.landawn.abacus.util.stream.ShortStream;
  *   <li><b>OutOfMemoryError:</b> When capacity exceeds available memory</li>
  * </ul>
  *
- * <p><b>Serialization Support:</b>
+ * <p><b>Serialization Support:</b></p>
  * <ul>
  *   <li><b>Serializable:</b> Implements {@link java.io.Serializable}</li>
  *   <li><b>Compatibility:</b> A serialVersionUID identifies the class, but compatibility still depends on future field changes</li>
@@ -198,7 +198,7 @@ import com.landawn.abacus.util.stream.ShortStream;
  *       {@code size} does not fit its {@code elementData}</li>
  * </ul>
  *
- * <p><b>Integration with Collections Framework:</b>
+ * <p><b>Integration with Collections Framework:</b></p>
  * <ul>
  *   <li><b>Random Access:</b> O(1) element access and modification by index</li>
  *   <li><b>Collection Conversion:</b> {@link #boxed()} creates a standard list copy</li>
@@ -206,7 +206,7 @@ import com.landawn.abacus.util.stream.ShortStream;
  *   <li><b>Stream API:</b> Primitive stream traversal through {@link ShortStream}</li>
  * </ul>
  *
- * <p><b>Mathematical and Statistical Operations:</b>
+ * <p><b>Mathematical and Statistical Operations:</b></p>
  * <ul>
  *   <li><b>Aggregation:</b> {@code min()} and {@code max()} are direct methods; sum is available via the stream API</li>
  *   <li><b>Central Tendency:</b> Median calculation without modifying the list</li>
@@ -214,7 +214,7 @@ import com.landawn.abacus.util.stream.ShortStream;
  *   <li><b>Duplicate Detection:</b> {@code containsDuplicates()}, {@code removeDuplicates()}</li>
  * </ul>
  *
- * <p><b>Comparison with Alternatives:</b>
+ * <p><b>Comparison with Alternatives:</b></p>
  * <ul>
  *   <li><b>vs List&lt;Short&gt;:</b> Primitive storage avoids per-element references and most boxing</li>
  *   <li><b>vs short[]:</b> Dynamic sizing, rich API, multiset-style operations, and statistical functions</li>
@@ -222,7 +222,7 @@ import com.landawn.abacus.util.stream.ShortStream;
  *   <li><b>vs ArrayList&lt;Short&gt;:</b> No boxing overhead, primitive-specific methods</li>
  * </ul>
  *
- * <p><b>Best Practices:</b>
+ * <p><b>Best Practices:</b></p>
  * <ul>
  *   <li>Use {@code ShortList} when working with values in range [-32,768, 32,767]</li>
  *   <li>Specify initial capacity for known data sizes to avoid resizing</li>
@@ -232,7 +232,7 @@ import com.landawn.abacus.util.stream.ShortStream;
  *   <li>Consider memory savings when storing large collections of small integers</li>
  * </ul>
  *
- * <p><b>Performance Tips:</b>
+ * <p><b>Performance Tips:</b></p>
  * <ul>
  *   <li>Pre-size lists with known capacity using the {@code ShortList(int)} constructor</li>
  *   <li>Use {@code addLast()} instead of {@code addFirst()} for better performance</li>
@@ -241,7 +241,7 @@ import com.landawn.abacus.util.stream.ShortStream;
  *   <li>Consider {@code parallelSort()} for large datasets</li>
  * </ul>
  *
- * <p><b>Common Patterns:</b>
+ * <p><b>Common Patterns:</b></p>
  * <ul>
  *   <li><b>Audio Samples:</b> {@code ShortList samples = new ShortList(sampleRate);}</li>
  *   <li><b>Port Numbers:</b> {@code ShortList ports = ShortList.range((short) 8000, (short) 9000);}</li>
@@ -249,7 +249,7 @@ import com.landawn.abacus.util.stream.ShortStream;
  *   <li><b>Compact Storage:</b> {@code ShortList ids = IntList.of(100, 200, 300).stream().mapToShort(value -> (short) value).toShortList();}</li>
  * </ul>
  *
- * <p><b>Related Classes:</b>
+ * <p><b>Related Classes:</b></p>
  * <ul>
  *   <li><b>{@link PrimitiveList}:</b> Abstract base class for all primitive list types</li>
  *   <li><b>{@link IntList}:</b> 32-bit integer primitive list for larger values</li>
@@ -314,8 +314,9 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     static final int BOUND = Short.MAX_VALUE - Short.MIN_VALUE + 1;
 
     /**
-     * Above this many elements, value-membership work uses a fixed 8 KB bit set over all {@link #BOUND} short values
-     * instead of a boxed hash set (the bit set's fixed allocation costs more than a hash set for tiny inputs).
+     * When the set side of value-membership work has more than this many elements (or the probed side more than four
+     * times as many), it uses a fixed 8 KB bit set over all {@link #BOUND} short values instead of a primitive
+     * {@code N.IntKeySet} hash set (the bit set's fixed allocation costs more than a hash set for tiny inputs).
      */
     private static final int BIT_SET_THRESHOLD = 64;
 
@@ -324,6 +325,13 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * instead of a boxed {@link Multiset}.
      */
     private static final int COUNT_TABLE_THRESHOLD = 1024;
+
+    /**
+     * The supplier {@link #toMultiset()} and {@link #toMultiset(int, int)} use (via {@link #createMultisetSupplier()}): one
+     * shared instance, so {@code toMultiset(int, int, IntFunction)} can recognise it and fill the multiset from batched
+     * counts. Caps the expected size at the {@link #BOUND} distinct values.
+     */
+    private static final IntFunction<Multiset<Object>> DEFAULT_MULTISET_SUPPLIER = size -> N.newMultiset(Math.min(size, BOUND));
 
     /**
      * Above this many elements in the probed list, occurrence counting uses the same table even when the counted operand is
@@ -630,12 +638,12 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * <pre>{@code
      * ShortList.repeat((short) 7, 3).toArray();  // returns [7, 7, 7]
      * ShortList.repeat((short) 0, 0).size();     // returns 0 (empty list)
-     * ShortList.repeat((short) 5, -1);           // throws IllegalArgumentException (len < 0)
+     * ShortList.repeat((short) 5, -1);           // throws IllegalArgumentException (length < 0)
      * }</pre>
      *
      * @param element the short value to be repeated
      * @param length the number of times to repeat the element. Must be non-negative.
-     * @return a new ShortList containing the element repeated len times
+     * @return a new ShortList containing the element repeated {@code length} times
      * @throws IllegalArgumentException if {@code length} is negative.
      */
     public static ShortList repeat(final short element, final int length) throws IllegalArgumentException {
@@ -651,7 +659,7 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * ShortList list = ShortList.random(5);
      * list.size();                 // returns 5 (each element is a random short)
      * ShortList.random(0).size();  // returns 0 (empty list)
-     * ShortList.random(-1);        // throws NegativeArraySizeException (len < 0)
+     * ShortList.random(-1);        // throws NegativeArraySizeException (length < 0)
      * }</pre>
      *
      * <p>Randomness comes from {@link java.util.concurrent.ThreadLocalRandom#current()}, the calling thread's
@@ -660,10 +668,14 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * example, fill an array from it and wrap the array with {@code of(..)}).</p>
      *
      * @param length the number of random elements to generate. Must be non-negative.
-     * @return a new ShortList containing len random short values
+     * @return a new ShortList containing {@code length} random short values
      * @throws NegativeArraySizeException if {@code length} is negative
      */
     public static ShortList random(final int length) throws NegativeArraySizeException {
+        if (length == 0) {
+            return new ShortList();
+        }
+
         final short[] a = new short[length];
         final ThreadLocalRandom random = ThreadLocalRandom.current();
 
@@ -826,9 +838,16 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
 
         final int numNew = c.size();
 
-        ensureCapacity(size + numNew);
+        // Same overflow report as addAll(index, ...): the int sum would wrap negative.
+        final long newSizeLong = (long) size + numNew;
 
-        N.copy(c.internalArray(), 0, elementData, size, numNew);
+        if (newSizeLong > MAX_ARRAY_SIZE) {
+            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
+        }
+
+        ensureCapacity((int) newSizeLong);
+
+        N.copy(c.elementData, 0, elementData, size, numNew);
 
         size += numNew;
 
@@ -856,18 +875,38 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
         }
 
         final int numNew = c.size();
+        final long newSizeLong = (long) size + numNew;
 
-        ensureCapacity(size + numNew);
-
-        final int numMoved = size - index;
-
-        if (numMoved > 0) {
-            N.copy(elementData, index, elementData, index + numNew, numMoved);
+        if (newSizeLong > MAX_ARRAY_SIZE) {
+            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
         }
 
-        N.copy(c.internalArray(), 0, elementData, index, numNew);
+        final int newSize = (int) newSizeLong;
+        final int numMoved = size - index;
 
-        size += numNew;
+        if (elementData.length < newSize) {
+            final short[] newData = new short[calNewCapacity(newSize, elementData.length)];
+
+            if (index > 0) {
+                N.copy(elementData, 0, newData, 0, index);
+            }
+
+            N.copy(c.elementData, 0, newData, index, numNew);
+
+            if (numMoved > 0) {
+                N.copy(elementData, index, newData, index + numNew, numMoved);
+            }
+
+            elementData = newData;
+        } else {
+            if (numMoved > 0) {
+                N.copy(elementData, index, elementData, index + numNew, numMoved);
+            }
+
+            N.copy(c.elementData, 0, elementData, index, numNew);
+        }
+
+        size = newSize;
 
         return true;
     }
@@ -906,18 +945,38 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
         }
 
         final int numNew = a.length;
+        final long newSizeLong = (long) size + numNew;
 
-        ensureCapacity(size + numNew);
-
-        final int numMoved = size - index;
-
-        if (numMoved > 0) {
-            N.copy(elementData, index, elementData, index + numNew, numMoved);
+        if (newSizeLong > MAX_ARRAY_SIZE) {
+            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
         }
 
-        N.copy(a, 0, elementData, index, numNew);
+        final int newSize = (int) newSizeLong;
+        final int numMoved = size - index;
 
-        size += numNew;
+        if (elementData.length < newSize) {
+            final short[] newData = new short[calNewCapacity(newSize, elementData.length)];
+
+            if (index > 0) {
+                N.copy(elementData, 0, newData, 0, index);
+            }
+
+            N.copy(a, 0, newData, index, numNew);
+
+            if (numMoved > 0) {
+                N.copy(elementData, index, newData, index + numNew, numMoved);
+            }
+
+            elementData = newData;
+        } else {
+            if (numMoved > 0) {
+                N.copy(elementData, index, elementData, index + numNew, numMoved);
+            }
+
+            N.copy(a, 0, elementData, index, numNew);
+        }
+
+        size = newSize;
 
         return true;
     }
@@ -979,23 +1038,22 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * @return {@code true} if this list was modified (i.e., at least one occurrence was removed)
      */
     public boolean removeAllOccurrences(final short e) {
-        int w = 0;
+        int w = indexOf(e);
 
-        for (int i = 0; i < size; i++) {
+        if (w < 0) {
+            return false;
+        }
+
+        for (int i = w + 1; i < size; i++) {
             if (elementData[i] != e) {
                 elementData[w++] = elementData[i];
             }
         }
 
-        final int numRemoved = size - w;
+        N.fill(elementData, w, size, (short) 0);
+        size = w;
 
-        if (numRemoved > 0) {
-            N.fill(elementData, w, size, (short) 0);
-
-            size = w;
-        }
-
-        return numRemoved > 0;
+        return true;
     }
 
     /**
@@ -1158,6 +1216,10 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
                 if ((seen[key >>> 6] & mask) == 0) {
                     seen[key >>> 6] |= mask;
                     elementData[++idx] = elementData[i];
+
+                    if (idx == BOUND - 1) {
+                        break;
+                    }
                 }
             }
         }
@@ -1224,6 +1286,20 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * @return the number of elements removed
      */
     private int batchRemove(final ShortList c, final boolean complement) {
+        if (size == 0) {
+            return 0;
+        }
+
+        if (this == c) {
+            if (complement) {
+                return 0;
+            }
+
+            final int removed = size;
+            clear();
+            return removed;
+        }
+
         final short[] elementData = this.elementData;//NOSONAR
 
         int w = 0;
@@ -1241,7 +1317,11 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
                     }
                 }
             } else {
-                final Set<Short> set = c.toSet();
+                final N.IntKeySet set = new N.IntKeySet(c.size());
+
+                for (int i = 0, len = c.size(); i < len; i++) {
+                    set.add(c.elementData[i]);
+                }
 
                 for (int i = 0; i < size; i++) {
                     if (set.contains(elementData[i]) == complement) {
@@ -1409,21 +1489,33 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
         }
 
         final int newSize = (int) newSizeLong;
+        final int repLen = replacement.size();
 
         if (elementData.length < newSize) {
-            // Grow with the same amortized policy ensureCapacity uses. Sizing the array to exactly
-            // newSize would make a loop of growing replaceRange calls reallocate and copy every time.
-            elementData = N.copyOf(elementData, calNewCapacity(newSize, elementData.length));
-        }
+            // Grow with the same amortized policy ensureCapacity uses, copying prefix, replacement, and tail once.
+            final short[] newData = new short[calNewCapacity(newSize, elementData.length)];
 
-        if (toIndex - fromIndex != replacement.size() && toIndex != size) {
-            N.copy(elementData, toIndex, elementData, fromIndex + replacement.size(), size - toIndex);
-        }
+            if (fromIndex > 0) {
+                N.copy(elementData, 0, newData, 0, fromIndex);
+            }
 
-        N.copy(replacement.elementData, 0, elementData, fromIndex, replacement.size());
+            N.copy(replacement.elementData, 0, newData, fromIndex, repLen);
 
-        if (newSize < size) {
-            N.fill(elementData, newSize, size, (short) 0);
+            if (toIndex < size) {
+                N.copy(elementData, toIndex, newData, fromIndex + repLen, size - toIndex);
+            }
+
+            elementData = newData;
+        } else {
+            if (toIndex - fromIndex != repLen && toIndex != size) {
+                N.copy(elementData, toIndex, elementData, fromIndex + repLen, size - toIndex);
+            }
+
+            N.copy(replacement.elementData, 0, elementData, fromIndex, repLen);
+
+            if (newSize < size) {
+                N.fill(elementData, newSize, size, (short) 0);
+            }
         }
 
         this.size = newSize;
@@ -1459,21 +1551,33 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
         }
 
         final int newSize = (int) newSizeLong;
+        final int repLen = replacement.length;
 
         if (elementData.length < newSize) {
-            // Grow with the same amortized policy ensureCapacity uses. Sizing the array to exactly
-            // newSize would make a loop of growing replaceRange calls reallocate and copy every time.
-            elementData = N.copyOf(elementData, calNewCapacity(newSize, elementData.length));
-        }
+            // Grow with the same amortized policy ensureCapacity uses, copying prefix, replacement, and tail once.
+            final short[] newData = new short[calNewCapacity(newSize, elementData.length)];
 
-        if (toIndex - fromIndex != replacement.length && toIndex != size) {
-            N.copy(elementData, toIndex, elementData, fromIndex + replacement.length, size - toIndex);
-        }
+            if (fromIndex > 0) {
+                N.copy(elementData, 0, newData, 0, fromIndex);
+            }
 
-        N.copy(replacement, 0, elementData, fromIndex, replacement.length);
+            N.copy(replacement, 0, newData, fromIndex, repLen);
 
-        if (newSize < size) {
-            N.fill(elementData, newSize, size, (short) 0);
+            if (toIndex < size) {
+                N.copy(elementData, toIndex, newData, fromIndex + repLen, size - toIndex);
+            }
+
+            elementData = newData;
+        } else {
+            if (toIndex - fromIndex != repLen && toIndex != size) {
+                N.copy(elementData, toIndex, elementData, fromIndex + repLen, size - toIndex);
+            }
+
+            N.copy(replacement, 0, elementData, fromIndex, repLen);
+
+            if (newSize < size) {
+                N.fill(elementData, newSize, size, (short) 0);
+            }
         }
 
         this.size = newSize;
@@ -1499,6 +1603,10 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     public int replaceAll(final short oldVal, final short newVal) {
         if (size() == 0) {
             return 0;
+        }
+
+        if (oldVal == newVal) {
+            return frequency(oldVal);
         }
 
         int result = 0;
@@ -1617,7 +1725,7 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * More formally, returns {@code true} if and only if this list contains
      * at least one element {@code e} such that {@code e == valueToFind}.
      *
-     * <p>This method performs a linear search through the list.
+     * <p>This method performs a linear search through the list.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1679,15 +1787,16 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      */
     @Override
     public boolean containsAll(final ShortList c) {
-        if (N.isEmpty(c)) {
+        // review 2026-11-26 nit I5e: c == this is trivially true, as in IntList/LongList/CharList (no scan).
+        if (N.isEmpty(c) || c == this) {
             return true;
         } else if (isEmpty()) {
             return false;
         }
 
         if (needToSet(size(), c.size())) {
-            // Decided by the table side only: the probe loop below may stop at its first element.
-            if (size > BIT_SET_THRESHOLD) {
+            // Match batchRemove/disjoint and CharList.containsAll: also use the unboxed presence bit set when the probed side is large.
+            if (size > BIT_SET_THRESHOLD || c.size() > 4 * BIT_SET_THRESHOLD) {
                 final long[] bits = presenceBits(this);
 
                 for (int i = 0, len = c.size(); i < len; i++) {
@@ -1696,7 +1805,13 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
                     }
                 }
             } else {
-                final Set<Short> set = this.toSet();
+                // review 2026-11-26 nit I5e: an unboxed int key set, as IntList uses, instead of this.toSet(), which
+                // boxed every element into a HashSet<Short>; membership by value is the same.
+                final N.IntKeySet set = new N.IntKeySet(size);
+
+                for (int i = 0; i < size; i++) {
+                    set.add(elementData[i]);
+                }
 
                 for (int i = 0, len = c.size(); i < len; i++) {
                     if (!set.contains(c.elementData[i])) {
@@ -1749,28 +1864,41 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
             return true;
         }
 
-        if (needToSet(size(), c.size())) {
-            // Decided by the table side only: the probe loop below may stop at its first element.
-            if (size > BIT_SET_THRESHOLD) {
-                final long[] bits = presenceBits(this);
+        if (c == this) {
+            return false;
+        }
 
-                for (int i = 0, len = c.size(); i < len; i++) {
-                    if (isPresent(bits, c.elementData[i])) {
+        final ShortList smaller = size <= c.size() ? this : c;
+        final ShortList larger = smaller == this ? c : this;
+
+        if (needToSet(smaller.size, larger.size)) {
+            // The table side alone used to decide this, which sent "large list vs 4..64-element list" to the
+            // IntKeySet hash-set path below for every element of the large list. Like removeAll/retainAll, also take the
+            // primitive bit set once the probed side is large; the result is the same on either path.
+            if (smaller.size > BIT_SET_THRESHOLD || larger.size > 4 * BIT_SET_THRESHOLD) {
+                final long[] bits = presenceBits(smaller);
+
+                for (int i = 0, len = larger.size; i < len; i++) {
+                    if (isPresent(bits, larger.elementData[i])) {
                         return false;
                     }
                 }
             } else {
-                final Set<Short> set = this.toSet();
+                final N.IntKeySet set = new N.IntKeySet(smaller.size);
 
-                for (int i = 0, len = c.size(); i < len; i++) {
-                    if (set.contains(c.elementData[i])) {
+                for (int i = 0, len = smaller.size; i < len; i++) {
+                    set.add(smaller.elementData[i]);
+                }
+
+                for (int i = 0, len = larger.size; i < len; i++) {
+                    if (set.contains(larger.elementData[i])) {
                         return false;
                     }
                 }
             }
         } else {
-            for (int i = 0, len = c.size(); i < len; i++) {
-                if (contains(c.elementData[i])) {
+            for (int i = 0, len = larger.size; i < len; i++) {
+                if (smaller.contains(larger.elementData[i])) {
                     return false;
                 }
             }
@@ -1833,6 +1961,10 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
             return new ShortList();
         }
 
+        if (b == this) {
+            return copy();
+        }
+
         final ShortList result = new ShortList(N.min(9, size(), b.size()));
 
         if (b.size() > COUNT_TABLE_THRESHOLD || size() > PROBED_COUNT_TABLE_THRESHOLD) {
@@ -1844,6 +1976,10 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
         for (int i = 0, len = size(); i < len; i++) {
             if (bOccurrences.remove(elementData[i])) {
                 result.add(elementData[i]);
+
+                if (bOccurrences.isEmpty()) {
+                    break;
+                }
             }
         }
 
@@ -1927,6 +2063,10 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
             return of(N.copyOfRange(elementData, 0, size()));
         }
 
+        if (b == this) {
+            return new ShortList();
+        }
+
         final ShortList result = new ShortList(N.min(size(), N.max(9, size() - b.size())));
 
         if (b.size() > COUNT_TABLE_THRESHOLD || size() > PROBED_COUNT_TABLE_THRESHOLD) {
@@ -1938,6 +2078,16 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
         for (int i = 0, len = size(); i < len; i++) {
             if (!bOccurrences.remove(elementData[i])) {
                 result.add(elementData[i]);
+            } else if (bOccurrences.isEmpty()) {
+                final int tailLen = len - i - 1;
+
+                if (tailLen > 0) {
+                    result.ensureCapacity(result.size + tailLen);
+                    N.copy(elementData, i + 1, result.elementData, result.size, tailLen);
+                    result.size += tailLen;
+                }
+
+                break;
             }
         }
 
@@ -1991,7 +2141,7 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * after removing the minimum number of shared occurrences from both sources.
      *
      * <p>The order of elements is preserved, with elements from this list appearing first,
-     * followed by elements from the specified list.
+     * followed by elements from the specified list.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2019,6 +2169,7 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * @param b the list to compare with this list for symmetric difference
      * @return a new ShortList containing the unmatched occurrences from this list and the specified list.
      *         Returns a copy of this list if {@code b} is {@code null} or empty, or a copy of {@code b} if this list is empty
+     * @throws OutOfMemoryError if the resulting list length exceeds the maximum supported array size
      * @see #symmetricDifference(short[])
      * @see #difference(ShortList)
      * @see #intersection(ShortList)
@@ -2030,6 +2181,8 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
             return this.copy();
         } else if (isEmpty()) {
             return b.copy();
+        } else if (b == this) {
+            return new ShortList();
         }
 
         final ShortList result = new ShortList(N.max(9, Math.abs(size() - b.size())));
@@ -2043,16 +2196,28 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
         for (int i = 0, len = size(); i < len; i++) {
             if (!bOccurrences.remove(elementData[i])) {
                 result.add(elementData[i]);
+            } else if (bOccurrences.isEmpty()) {
+                final int tailLen = len - i - 1;
+
+                if (tailLen > 0) {
+                    result.ensureCapacity(result.size + tailLen);
+                    N.copy(elementData, i + 1, result.elementData, result.size, tailLen);
+                    result.size += tailLen;
+                }
+
+                return result;
             }
         }
 
-        for (int i = 0, len = b.size(); i < len; i++) {
-            if (bOccurrences.remove(b.elementData[i])) {
-                result.add(b.elementData[i]);
-            }
+        if (!bOccurrences.isEmpty()) {
+            for (int i = 0, len = b.size(); i < len; i++) {
+                if (bOccurrences.remove(b.elementData[i])) {
+                    result.add(b.elementData[i]);
 
-            if (bOccurrences.isEmpty()) {
-                break;
+                    if (bOccurrences.isEmpty()) {
+                        break;
+                    }
+                }
             }
         }
 
@@ -2066,7 +2231,7 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * after removing the minimum number of shared occurrences from both sources.
      *
      * <p>The order of elements is preserved, with elements from this list appearing first,
-     * followed by elements from the specified array.
+     * followed by elements from the specified array.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2086,14 +2251,15 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * that value's <i>earliest</i> positions in the second operand and emitted in index order. This appended
      * portion is a subsequence of the second operand by value, but the complete result is not necessarily equal to
      * {@code difference(b)}
-     * followed by {@code b.difference(this)} when the second operand holds duplicates of a partially
-     * cancelled value. For example {@code ShortList.of((short) 2).symmetricDifference(ShortList.of((short) 2, (short) 1, (short) 2))}
+     * followed by {@code ShortList.of(b).difference(this)} when the second operand holds duplicates of a partially
+     * cancelled value. For example {@code ShortList.of((short) 2).symmetricDifference(new short[] {(short) 2, (short) 1, (short) 2})}
      * returns {@code [2, 1]}, whereas concatenating the two differences would give {@code [1, 2]};
      * both contain the same elements.</p>
      *
      * @param b the array to compare with this list for symmetric difference
      * @return a new ShortList containing the unmatched occurrences from this list and the specified array.
      *         Returns a copy of this list if {@code b} is {@code null} or empty, or a copy of {@code b} if this list is empty
+     * @throws OutOfMemoryError if the resulting list length exceeds the maximum supported array size
      * @see #symmetricDifference(ShortList)
      * @see #difference(short[])
      * @see #intersection(short[])
@@ -2716,7 +2882,11 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
         rangeCheck(i);
         rangeCheck(j);
 
-        set(i, set(j, elementData[i]));
+        if (i != j) {
+            final short tmp = elementData[i];
+            elementData[i] = elementData[j];
+            elementData[j] = tmp;
+        }
     }
 
     /**
@@ -2801,12 +2971,20 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     @Override
     public List<ShortList> split(final int fromIndex, final int toIndex, final int chunkSize) throws IndexOutOfBoundsException, IllegalArgumentException {
         checkFromToIndex(fromIndex, toIndex);
+        N.checkArgPositive(chunkSize, cs.chunkSize);
 
-        final List<short[]> arrays = N.split(elementData, fromIndex, toIndex, chunkSize);
-        final List<ShortList> result = new ArrayList<>(arrays.size());
+        final int len = toIndex - fromIndex;
 
-        for (final short[] array : arrays) {
-            result.add(of(array));
+        if (len == 0) {
+            return new ArrayList<>();
+        }
+
+        final List<ShortList> result = new ArrayList<>((len - 1) / chunkSize + 1);
+
+        for (int i = fromIndex; i < toIndex;) {
+            final int end = (toIndex - i) <= chunkSize ? toIndex : i + chunkSize;
+            result.add(of(N.copyOfRange(elementData, i, end)));
+            i = end;
         }
 
         return result;
@@ -2825,7 +3003,7 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     @Override
     public ShortList trimToSize() {
         if (elementData.length > size) {
-            elementData = N.copyOfRange(elementData, 0, size);
+            elementData = size == 0 ? N.EMPTY_SHORT_ARRAY : N.copyOfRange(elementData, 0, size);
         }
 
         return this;
@@ -2929,6 +3107,10 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * @see #boxed()
      */
     public IntList toIntList() {
+        if (size == 0) {
+            return new IntList();
+        }
+
         final int[] a = new int[size];
 
         for (int i = 0; i < size; i++) {
@@ -2968,6 +3150,58 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     }
 
     /**
+     * Returns a Set containing all distinct elements from the specified range converted to their boxed {@code Short} type.
+     *
+     * @param fromIndex the starting index (inclusive) of elements to include
+     * @param toIndex the ending index (exclusive) of elements to include
+     * @return a new Set containing the distinct elements from the specified range
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
+     */
+    @Override
+    public Set<Short> toSet(final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
+        checkFromToIndex(fromIndex, toIndex);
+
+        final int len = toIndex - fromIndex;
+
+        if (len <= BIT_SET_THRESHOLD) {
+            final Set<Short> set = N.newHashSet(len);
+
+            for (int i = fromIndex; i < toIndex; i++) {
+                set.add(elementData[i]);
+            }
+
+            return set;
+        }
+
+        final long[] seen = new long[BOUND >>> 6];
+        final short[] values = new short[Math.min(len, BOUND)];
+        int distinct = 0;
+
+        for (int i = fromIndex; i < toIndex; i++) {
+            final short v = elementData[i];
+            final int key = v & 0xFFFF;
+            final long mask = 1L << key;
+
+            if ((seen[key >>> 6] & mask) == 0) {
+                seen[key >>> 6] |= mask;
+                values[distinct++] = v;
+
+                if (distinct == BOUND) {
+                    break;
+                }
+            }
+        }
+
+        final Set<Short> set = N.newHashSet(distinct);
+
+        for (int i = 0; i < distinct; i++) {
+            set.add(values[i]);
+        }
+
+        return set;
+    }
+
+    /**
      * Returns a Multiset containing the boxed {@code Short} elements from the specified range.
      * The concrete type of Multiset is determined by the provided supplier function.
      *
@@ -2986,13 +3220,44 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
         checkFromToIndex(fromIndex, toIndex);
         N.checkArgNotNull(supplier, cs.supplier);
 
-        final Multiset<Short> multiset = N.requireNonNull(supplier.apply(toIndex - fromIndex), "supplier returned null");
+        final int len = toIndex - fromIndex;
+        final Multiset<Short> multiset = N.requireNonNull(supplier.apply(len), "supplier returned null");
 
-        for (int i = fromIndex; i < toIndex; i++) {
-            multiset.add(elementData[i]);
+        // Review 2026-11-28: the batched counts group by primitive value, which only the default multisets agree with
+        // (DEFAULT_MULTISET_SUPPLIER, which toMultiset() and toMultiset(int, int) pass, and IntFunctions.ofMultiset()). A
+        // caller-supplied multiset may key on identity (an IdentityHashMap-backed one keeps every uncached box apart), so
+        // it receives every element, one boxed add per element, as in r162.
+        if (len <= COUNT_TABLE_THRESHOLD || !isDefaultMultisetSupplier(supplier)) {
+            for (int i = fromIndex; i < toIndex; i++) {
+                multiset.add(elementData[i]);
+            }
+        } else {
+            // Batch counts across the 65,536-value short domain while preserving first-seen insertion order.
+            final int[] counts = new int[BOUND];
+            final short[] order = new short[Math.min(len, BOUND)];
+            int distinct = 0;
+
+            for (int i = fromIndex; i < toIndex; i++) {
+                final short v = elementData[i];
+                final int key = v & 0xFFFF;
+
+                if (counts[key]++ == 0) {
+                    order[distinct++] = v;
+                }
+            }
+
+            for (int i = 0; i < distinct; i++) {
+                final short v = order[i];
+                multiset.add(v, counts[v & 0xFFFF]);
+            }
         }
 
         return multiset;
+    }
+
+    // Package-private for tests: whether toMultiset(int, int, IntFunction) takes the batched-count path for this supplier.
+    static boolean isDefaultMultisetSupplier(final IntFunction<?> supplier) {
+        return supplier == DEFAULT_MULTISET_SUPPLIER || supplier == IntFunctions.ofMultiset();
     }
 
     /**
@@ -3196,7 +3461,9 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
     public short removeLast() throws NoSuchElementException {
         throwNoSuchElementExceptionIfEmpty();
 
-        return removeAt(size - 1);
+        final short oldValue = elementData[--size];
+        elementData[size] = 0;
+        return oldValue;
     }
 
     /**
@@ -3313,18 +3580,8 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
                     "Invalid serialized ShortList: size=" + sz + ", elementData=" + (a == null ? "null" : a.getClass().getSimpleName()));
         }
 
-        elementData = array;
+        elementData = array.length == 0 ? N.EMPTY_SHORT_ARRAY : array;
         size = sz;
-    }
-
-    /**
-     * {@inheritDoc}
-     *
-     * <p>Caps the expected set size at the 65,536 distinct values representable by this primitive type.</p>
-     */
-    @Override
-    protected <T> IntFunction<Set<T>> createSetSupplier() {
-        return size -> N.newHashSet(Math.min(size, 65536));
     }
 
     /**
@@ -3333,8 +3590,9 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      * <p>Caps the expected multiset size at the 65,536 distinct values representable by this primitive type.</p>
      */
     @Override
+    @SuppressWarnings({ "rawtypes", "unchecked" })
     protected <T> IntFunction<Multiset<T>> createMultisetSupplier() {
-        return size -> N.newMultiset(Math.min(size, 65536));
+        return (IntFunction) DEFAULT_MULTISET_SUPPLIER;
     }
 
     /**
@@ -3403,6 +3661,7 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      */
     private ShortList intersectionByCountTable(final ShortList b, final ShortList result) {
         final int[] bOccurrences = occurrenceTable(b);
+        int remainingOccurrences = b.size();
 
         for (int i = 0, len = size(); i < len; i++) {
             final int key = elementData[i] & 0xFFFF;
@@ -3410,6 +3669,10 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
             if (bOccurrences[key] > 0) {
                 bOccurrences[key]--;
                 result.add(elementData[i]);
+
+                if (--remainingOccurrences == 0) {
+                    break;
+                }
             }
         }
 
@@ -3426,12 +3689,25 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
      */
     private ShortList differenceByCountTable(final ShortList b, final ShortList result) {
         final int[] bOccurrences = occurrenceTable(b);
+        int remainingOccurrences = b.size();
 
         for (int i = 0, len = size(); i < len; i++) {
             final int key = elementData[i] & 0xFFFF;
 
             if (bOccurrences[key] > 0) {
                 bOccurrences[key]--;
+
+                if (--remainingOccurrences == 0) {
+                    final int tailLen = len - i - 1;
+
+                    if (tailLen > 0) {
+                        result.ensureCapacity(result.size + tailLen);
+                        N.copy(elementData, i + 1, result.elementData, result.size, tailLen);
+                        result.size += tailLen;
+                    }
+
+                    break;
+                }
             } else {
                 result.add(elementData[i]);
             }
@@ -3458,7 +3734,18 @@ public final class ShortList extends PrimitiveList<Short, short[], ShortList> {
 
             if (bOccurrences[key] > 0) {
                 bOccurrences[key]--;
-                remainingOccurrences--;
+
+                if (--remainingOccurrences == 0) {
+                    final int tailLen = len - i - 1;
+
+                    if (tailLen > 0) {
+                        result.ensureCapacity(result.size + tailLen);
+                        N.copy(elementData, i + 1, result.elementData, result.size, tailLen);
+                        result.size += tailLen;
+                    }
+
+                    return result;
+                }
             } else {
                 result.add(elementData[i]);
             }

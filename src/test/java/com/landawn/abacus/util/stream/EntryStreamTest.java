@@ -845,4 +845,170 @@ public class EntryStreamTest extends EntryStreamTestSupport {
         assertFalse(e.equals("a"));
         assertTrue(e.equals(N.newEntry("a", 1)));
     }
+
+    @Test
+    public void testTransformViaStreamEagerSelfReturning() {
+        final AtomicInteger closeCount = new AtomicInteger();
+        final EntryStream<String, Integer> original = EntryStream.of("k", 1).onClose(closeCount::incrementAndGet);
+        final EntryStream<String, Integer> transformed = original.transformViaStream(s -> s, false);
+
+        assertSame(original, transformed);
+        assertEquals(Collections.singletonMap("k", 1), transformed.toMap());
+        assertEquals(1, closeCount.get());
+
+        assertDoesNotThrow(() -> transformed.close());
+        assertEquals(1, closeCount.get());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testDeferCloseBeforeTraversalWithAlreadyClosedOrSelfReturningSupplier() {
+        // Supplier returns an already-closed EntryStream: closing deferred stream before traversal must succeed cleanly
+        final AtomicInteger innerCloseCount = new AtomicInteger();
+        final EntryStream<String, Integer> alreadyClosed = EntryStream.of("a", 1).onClose(innerCloseCount::incrementAndGet);
+        alreadyClosed.close();
+        assertEquals(1, innerCloseCount.get());
+
+        final AtomicInteger supplierCalls = new AtomicInteger();
+        final EntryStream<String, Integer> deferredClosed = EntryStream.defer(() -> {
+            supplierCalls.incrementAndGet();
+            return alreadyClosed;
+        });
+
+        assertDoesNotThrow(() -> deferredClosed.close());
+        // deep review 2026-11-30 (round 5, S-11): closing before any traversal no longer calls the supplier (was 1), as
+        // Seq.defer; EntryStream.defer is built on Stream.defer.
+        assertEquals(0, supplierCalls.get());
+        assertEquals(1, innerCloseCount.get());
+
+        // Supplier returns the deferred EntryStream itself: closing before traversal must succeed without cycle or ISE
+        final EntryStream<String, Integer>[] selfRef = new EntryStream[1];
+        final AtomicInteger selfSupplierCalls = new AtomicInteger();
+        selfRef[0] = EntryStream.defer(() -> {
+            selfSupplierCalls.incrementAndGet();
+            return selfRef[0];
+        });
+
+        assertDoesNotThrow(() -> selfRef[0].close());
+        assertEquals(0, selfSupplierCalls.get()); // round 5, S-11: not called (was 1)
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testInvertedToDisposableEntrySequentialAndDownstreamParallel() {
+        // Sequential usage and close cleanup
+        final Map<String, Integer> small = new LinkedHashMap<>();
+        small.put("a", 1);
+        small.put("b", 2);
+        small.put("c", 3);
+
+        final Map<Integer, String> inverted = EntryStream.of(small).invertedToDisposableEntry().toMap();
+        assertEquals(3, inverted.size());
+        assertEquals("a", inverted.get(1));
+        assertEquals("b", inverted.get(2));
+        assertEquals("c", inverted.get(3));
+
+        // Already-parallel stream is rejected
+        assertThrows(IllegalStateException.class, () -> EntryStream.of(small).parallel().invertedToDisposableEntry());
+
+        // Unread entry fails fast on next pull
+        assertThrows(IllegalStateException.class, () -> EntryStream.of(small).invertedToDisposableEntry().count());
+
+        // Chaining .parallel() downstream must not tear key/value pairs across worker threads
+        final Map<Integer, String> large = new LinkedHashMap<>();
+
+        for (int i = 0; i < 200; i++) {
+            large.put(i, "val-" + i);
+        }
+
+        final ConcurrentHashMap<String, Integer> observed = new ConcurrentHashMap<>();
+        EntryStream.of(large).invertedToDisposableEntry().parallel(4).forEach(e -> {
+            final String k = e.getKey();
+            final Integer v = e.getValue();
+            assertEquals("val-" + v, k);
+            observed.put(k, v);
+        });
+
+        assertEquals(200, observed.size());
+
+        for (int i = 0; i < 200; i++) {
+            assertEquals(Integer.valueOf(i), observed.get("val-" + i));
+        }
+
+        // Closing before traversal runs cleanly
+        final EntryStream<Integer, String> unused = EntryStream.of(small).invertedToDisposableEntry();
+        assertDoesNotThrow(() -> unused.close());
+    }
+
+    @Test
+    public void testSetOpsCloseStreamWhenMapEntrySetThrows() {
+        final IllegalStateException boom = new IllegalStateException("entrySet boom");
+        final Map<String, Integer> failingMap = new AbstractMap<>() {
+            @Override
+            public Set<Entry<String, Integer>> entrySet() {
+                throw boom;
+            }
+        };
+
+        final AtomicBoolean closed1 = new AtomicBoolean(false);
+        assertSame(boom,
+                assertThrows(IllegalStateException.class, () -> EntryStream.of("a", 1, "b", 2).onClose(() -> closed1.set(true)).intersection(failingMap)));
+        assertTrue(closed1.get());
+
+        final AtomicBoolean closed2 = new AtomicBoolean(false);
+        assertSame(boom,
+                assertThrows(IllegalStateException.class, () -> EntryStream.of("a", 1, "b", 2).onClose(() -> closed2.set(true)).difference(failingMap)));
+        assertTrue(closed2.get());
+
+        final AtomicBoolean closed3 = new AtomicBoolean(false);
+        assertSame(boom, assertThrows(IllegalStateException.class,
+                () -> EntryStream.of("a", 1, "b", 2).onClose(() -> closed3.set(true)).symmetricDifference(failingMap)));
+        assertTrue(closed3.get());
+    }
+
+    @Test
+    public void testFlatmapKeyValueEmptyAndParallel() {
+        final List<Entry<String, Integer>> flatKeyEmpty = EntryStream.of("a", 1, "b", 2)
+                .flatmapKey(k -> "a".equals(k) ? Collections.<String> emptyList() : Arrays.asList(k + "1", k + "2"))
+                .toList();
+        assertEquals(2, flatKeyEmpty.size());
+        assertEquals("b1", flatKeyEmpty.get(0).getKey());
+        assertEquals(2, flatKeyEmpty.get(0).getValue());
+        assertEquals("b2", flatKeyEmpty.get(1).getKey());
+
+        final List<Entry<String, Integer>> flatValEmpty = EntryStream.of("a", 1, "b", 2)
+                .flatmapValue(v -> v == 1 ? Collections.<Integer> emptyList() : Arrays.asList(v * 10, v * 20))
+                .toList();
+        assertEquals(2, flatValEmpty.size());
+        assertEquals(20, flatValEmpty.get(0).getValue());
+        assertEquals(40, flatValEmpty.get(1).getValue());
+
+        final Map<String, Integer> parallelFlatKey = EntryStream.of("a", 1, "b", 2, "c", 3)
+                .parallel(2)
+                .flatmapKey(k -> Arrays.asList(k + "x", k + "y"))
+                .toMap();
+        assertEquals(6, parallelFlatKey.size());
+        assertEquals(1, parallelFlatKey.get("ax"));
+        assertEquals(3, parallelFlatKey.get("cy"));
+    }
+
+    @Test
+    public void testIteratorAndBiIteratorRunCloseHandlersWhenTheStreamIsClosed() {
+        final AtomicInteger closeCount = new AtomicInteger(0);
+        try (EntryStream<String, Integer> s = EntryStream.of("a", 1, "b", 2).onClose(closeCount::incrementAndGet)) {
+            final ObjIterator<Entry<String, Integer>> it = s.iterator();
+            assertEquals("a", it.next().getKey());
+            assertEquals("b", it.next().getKey());
+            assertFalse(it.hasNext());
+        }
+        assertEquals(1, closeCount.get());
+
+        try (EntryStream<String, Integer> s = EntryStream.of("x", 10, "y", 20).onClose(closeCount::incrementAndGet)) {
+            final BiIterator<String, Integer> bi = s.biIterator();
+            final List<String> items = new ArrayList<>();
+            bi.forEachRemaining((k, v) -> items.add(k + ":" + v));
+            assertEquals(Arrays.asList("x:10", "y:20"), items);
+        }
+        assertEquals(2, closeCount.get());
+    }
 }

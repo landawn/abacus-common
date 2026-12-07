@@ -14,16 +14,21 @@
 
 package com.landawn.abacus.type;
 
+import java.io.IOException;
 import java.sql.CallableStatement;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Struct;
+import java.util.Objects;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.exception.UncheckedSQLException;
+import com.landawn.abacus.parser.JsonXmlSerConfig;
+import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.cs;
 
 /**
  * Type handler for {@link Struct} values and their driver-specific implementations.
@@ -74,9 +79,11 @@ public class StructType extends AbstractType<Struct> {
      * The class is retained as metadata; the handler name remains {@code "Struct"}.
      *
      * @param targetClass the Struct interface or implementation class managed by this handler
+     * @throws IllegalArgumentException if {@code targetClass} is {@code null}
      */
     StructType(final Class<? extends Struct> targetClass) {
         super(STRUCT);
+        N.checkArgNotNull(targetClass, cs.targetClass);
         this.clazz = (Class<Struct>) targetClass;
     }
 
@@ -150,20 +157,20 @@ public class StructType extends AbstractType<Struct> {
     }
 
     /**
-     * Preserves existing Struct values without reading their attributes. Non-Struct values are rejected
+     * Preserves existing Struct values of {@link #javaType()} without reading their attributes. Non-matching values are rejected
      * without calling their {@code toString()} method or otherwise serializing them.
      *
      * @param obj the object to convert; may be {@code null}
-     * @return the same Struct instance, or {@code null} if the input is {@code null}
-     * @throws UnsupportedOperationException if the input is non-null and is not a Struct
+     * @return the same Struct instance if {@code obj} is an instance of {@link #javaType()}, or {@code null} if the input is {@code null}
+     * @throws UnsupportedOperationException if the input is non-null and is not an instance of {@link #javaType()}
      */
     @MayReturnNull
     @Override
     public Struct valueOf(final Object obj) throws UnsupportedOperationException {
         if (obj == null) {
             return null; // NOSONAR
-        } else if (obj instanceof Struct value) {
-            return value;
+        } else if (clazz.isInstance(obj)) {
+            return clazz.cast(obj);
         }
 
         throw new UnsupportedOperationException("Struct cannot be created from " + obj.getClass().getName());
@@ -225,5 +232,72 @@ public class StructType extends AbstractType<Struct> {
     @Override
     public void set(final CallableStatement statement, final String parameterName, final Struct x) throws NullPointerException, SQLException {
         statement.setObject(parameterName, x);
+    }
+
+    /**
+     * Appends the formatted attributes of a SQL {@link Struct} to the given {@link Appendable}.
+     * Validates that {@code appendable} is non-null before reading {@code x} via {@link #stringOf(Struct)},
+     * so {@link Struct#getAttributes()} is not invoked when {@code appendable} is {@code null}.
+     * Appends {@code "null"} when {@code x} is {@code null} or {@link #stringOf(Struct)} returns {@code null}.
+     *
+     * @param appendable the destination to append to; must not be {@code null}
+     * @param x the Struct value to format and append; may be {@code null}
+     * @throws NullPointerException if {@code appendable} is {@code null}
+     * @throws IOException if writing to {@code appendable} fails
+     * @throws UncheckedSQLException if reading the attributes via {@link Struct#getAttributes()} fails
+     * @throws ParsingException if an attribute or nested value cannot be formatted
+     */
+    @Override
+    public void appendTo(final Appendable appendable, final Struct x) throws NullPointerException, IOException {
+        Objects.requireNonNull(appendable);
+
+        if (x == null) {
+            appendable.append(NULL_STRING);
+        } else {
+            appendable.append(stringOf(x));
+        }
+    }
+
+    /**
+     * Writes the formatted attributes of a SQL {@link Struct} to the given {@link CharacterWriter}.
+     * Validates that {@code writer} is non-null before reading {@code x} via {@link #stringOf(Struct)},
+     * and resolves {@link #stringOf(Struct)} before emitting any opening quotation character so failures do not leave
+     * a dangling quote in {@code writer}.
+     * Writes unquoted {@code null} when {@code x} is {@code null} or {@link #stringOf(Struct)} returns {@code null}
+     * (even when {@code config} specifies a string quotation). Otherwise writes the formatted text, enclosed in
+     * {@code config.getStringQuotation()} when non-zero. Because {@link #isSerializable()} returns {@code false},
+     * the written text cannot reconstruct a database-specific SQL Struct.
+     *
+     * @param writer the destination writer; must not be {@code null}
+     * @param x the Struct value to format and write; may be {@code null}
+     * @param config the serialization configuration specifying optional string quotation; may be {@code null}
+     * @throws NullPointerException if {@code writer} is {@code null}
+     * @throws IOException if writing to {@code writer} fails
+     * @throws UncheckedSQLException if reading the attributes via {@link Struct#getAttributes()} fails
+     * @throws ParsingException if an attribute or nested value cannot be formatted
+     */
+    @Override
+    public void serializeTo(final CharacterWriter writer, final Struct x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
+        Objects.requireNonNull(writer);
+
+        if (x == null) {
+            writer.write(NULL_CHAR_ARRAY);
+        } else {
+            final String str = stringOf(x);
+
+            if (str == null) {
+                writer.write(NULL_CHAR_ARRAY);
+            } else {
+                final char ch = config == null ? 0 : config.getStringQuotation();
+
+                if (ch == 0) {
+                    Utils.writeStringContent(writer, str, ch);
+                } else {
+                    writer.write(ch);
+                    Utils.writeStringContent(writer, str, ch);
+                    writer.write(ch);
+                }
+            }
+        }
     }
 }

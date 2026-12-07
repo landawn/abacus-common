@@ -61,7 +61,7 @@ public final class SK {
 
     /**
      * Represents the carriage return character: {@code '\r'}.
-     * Used for line breaks in older Mac systems and as part of Windows line breaks (\r\n).
+     * Used for line breaks in older Mac systems and as part of Windows line breaks ({@code \r\n}).
      */
     public static final char CHAR_CR = '\r';
 

@@ -19,9 +19,13 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.parser.JsonSerConfig;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
+import com.landawn.abacus.util.BufferedCsvWriter;
 import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.CharacterWriter;
+import com.landawn.abacus.util.CsvUtil;
+import com.landawn.abacus.util.Objectory;
 
 public class CharacterArrayTypeTest extends TestBase {
 
@@ -415,4 +419,43 @@ public class CharacterArrayTypeTest extends TestBase {
         }
     }
     // ---- deep review 2026-11-02b G015 end ----
+
+    @Test
+    public void testSerializeTo_CsvWriter() throws IOException {
+        final Character[] values = { 'a', null, ',', '\n' };
+
+        // Non-JSON, non-XML writer (BufferedCsvWriter) must emit escaped stringOf(x) regardless of charQuotation
+        CsvUtil.resetEscapeCharForWrite();
+        final BufferedCsvWriter csvWriterNoConfig = Objectory.createBufferedCsvWriter();
+        try {
+            type.serializeTo(csvWriterNoConfig, values, null);
+            assertEquals("['a', null, ',', '\\n']", csvWriterNoConfig.toString());
+        } finally {
+            Objectory.recycle(csvWriterNoConfig);
+        }
+
+        final BufferedCsvWriter csvWriterWithConfig = Objectory.createBufferedCsvWriter();
+        try {
+            type.serializeTo(csvWriterWithConfig, new Character[] { 'a', '"' }, JsonSerConfig.create().setCharQuotation('"'));
+            assertEquals("['a', '\\\"\"']", csvWriterWithConfig.toString());
+        } finally {
+            Objectory.recycle(csvWriterWithConfig);
+        }
+
+        final BufferedCsvWriter csvNullWriter = Objectory.createBufferedCsvWriter();
+        try {
+            type.serializeTo(csvNullWriter, null, null);
+            assertEquals("null", csvNullWriter.toString());
+        } finally {
+            Objectory.recycle(csvNullWriter);
+        }
+
+        final BufferedCsvWriter csvEmptyWriter = Objectory.createBufferedCsvWriter();
+        try {
+            type.serializeTo(csvEmptyWriter, new Character[0], null);
+            assertEquals("[]", csvEmptyWriter.toString());
+        } finally {
+            Objectory.recycle(csvEmptyWriter);
+        }
+    }
 }

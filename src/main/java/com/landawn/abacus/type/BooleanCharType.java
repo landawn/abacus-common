@@ -168,6 +168,16 @@ public final class BooleanCharType extends AbstractType<Boolean> {
     }
 
     /**
+     * Returns {@code true} because {@link Boolean} instances are immutable.
+     *
+     * @return {@code true} always
+     */
+    @Override
+    public boolean isImmutable() {
+        return true;
+    }
+
+    /**
      * Parses a character array sub-sequence to a {@link Boolean}, exactly as {@link #valueOf(String)} parses the same
      * text; a {@code null} {@code cbuf} or a {@code length} of {@code 0} yields {@link Boolean#FALSE}.
      *
@@ -175,7 +185,7 @@ public final class BooleanCharType extends AbstractType<Boolean> {
      * @param offset the 0-based start position within {@code cbuf}
      * @param length the number of characters to examine
      * @return the parsed value, or {@link Boolean#FALSE} if the region is empty or blank
-     * @throws IndexOutOfBoundsException if {@code cbuf} is non-null, {@code length} is positive, and the region is outside the array.
+     * @throws IndexOutOfBoundsException if {@code cbuf} is non-null, {@code length} is non-zero, and the region is outside the array.
      * @throws IllegalArgumentException if the region is not blank and, without its padding, is none of the accepted texts
      */
     @Override
@@ -271,10 +281,10 @@ public final class BooleanCharType extends AbstractType<Boolean> {
      * Appends {@code "Y"} if {@code x} is {@code true}; appends {@code "N"} otherwise
      * (including when {@code x} is {@code null}).
      * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} produces the JSON/XML
-     * serialized form (applying string quotation and character escaping per the serialization config) and is used by the
-     * JSON/XML serializers.
+     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering without
+     * surrounding quotation (for general text output), whereas {@code serializeTo} produces the JSON/XML
+     * serialized form (applying character quotation via {@link JsonXmlSerConfig#getCharQuotation()} when configured)
+     * and is used by the JSON/XML serializers.
      *
      * @param appendable the target {@code Appendable}
      * @param x the {@code Boolean} value to append; may be {@code null}
@@ -296,13 +306,13 @@ public final class BooleanCharType extends AbstractType<Boolean> {
      * in that quotation character; otherwise the raw {@code "Y"} or {@code "N"} string is written.
      * <p>
      * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
-     * {@code CharacterWriter}, applying string quotation and character escaping according to the supplied serialization
-     * config (a {@code null} config means no surrounding quotation). It is the streaming counterpart of {@code stringOf}
-     * and is invoked by the JSON/XML serializers.
+     * {@code CharacterWriter}, applying character quotation ({@link JsonXmlSerConfig#getCharQuotation()}) according to the
+     * supplied serialization config (a {@code null} config means no surrounding quotation). It is the streaming counterpart
+     * of {@code stringOf} and is invoked by the JSON/XML serializers.
      * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and escaped),
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
+     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (wrapped in character quotes
+     * when configured), whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without
+     * surrounding quotation.
      *
      * @param writer the {@code CharacterWriter} to write to
      * @param x the {@code Boolean} value to write; may be {@code null}

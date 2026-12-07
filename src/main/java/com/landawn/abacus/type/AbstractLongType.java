@@ -120,7 +120,13 @@ public abstract class AbstractLongType extends NumberType<Number> {
             return (Long) defaultValue();
         }
 
-        if (obj instanceof Date) {
+        if (obj instanceof Long l) {
+            return l;
+        } else if (obj instanceof Integer || obj instanceof Short || obj instanceof Byte) {
+            return ((Number) obj).longValue();
+        } else if (obj instanceof String str) {
+            return valueOf(str);
+        } else if (obj instanceof Date) {
             return ((Date) obj).getTime();
         } else if (obj instanceof Calendar) {
             return ((Calendar) obj).getTimeInMillis();
@@ -235,8 +241,8 @@ public abstract class AbstractLongType extends NumberType<Number> {
             return (Long) defaultValue();
         }
 
-        // See AbstractIntegerType.valueOf(char[]): the shared fast path cannot parse a hex token, and it must stay
-        // hex-blind because the date/time types run their millis guess through it.
+        // See AbstractIntegerType.valueOf(char[]): a radix-prefixed (hex) token goes to Numbers.toLong. The date/time
+        // types only send digit-only text (isPossibleMillis) to AbstractType.parseLong, which defers hex tokens too.
         if (AbstractIntegerType.hasRadixPrefix(cbuf, offset, length)) {
             return Numbers.toLong(new String(cbuf, offset, length));
         }

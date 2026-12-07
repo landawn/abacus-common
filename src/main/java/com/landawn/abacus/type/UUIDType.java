@@ -34,7 +34,7 @@ import com.landawn.abacus.util.Strings;
  *
  * <p>Like the other JDK value handlers outside the primary/number/string/enum families (the {@code java.time}
  * handlers, {@code URI}, {@code URL}, ...), this handler does not override {@link #isImmutable()}, which therefore
- * reports {@code false} although {@link UUID} is immutable; the flag has no consumer in this library.</p>
+ * reports {@code false}.</p>
  */
 public class UUIDType extends AbstractType<UUID> {
 
@@ -135,17 +135,51 @@ public class UUIDType extends AbstractType<UUID> {
             return null;
         }
 
+        // trim() as in r148 (not strip()): leading control characters are tolerated and Unicode spaces are not removed.
         final String value = str.trim();
-        final UUID result = java.util.UUID.fromString(value);
 
         // UUID.fromString accepts shortened hexadecimal groups on some supported JDKs
-        // (for example, "1-1-1-1-1"). The Type contract documents and emits the
-        // canonical 8-4-4-4-12 representation, so reject those non-canonical aliases.
-        if (value.length() != 36 || !result.toString().equalsIgnoreCase(value)) {
+        // (for example, "1-1-1-1-1"). Validate canonical 8-4-4-4-12 hex syntax directly
+        // to reject non-canonical aliases without allocating result.toString().
+        if (!isCanonicalUuid(value)) {
             throw new IllegalArgumentException("Invalid UUID string: " + str);
         }
 
-        return result;
+        return java.util.UUID.fromString(value);
+    }
+
+    /**
+     * Converts an object to a {@link UUID}, returning an existing {@code UUID} instance unchanged.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return the same {@code UUID} if {@code obj} is already a {@code UUID}, a parsed {@code UUID} otherwise,
+     *         or {@code null} if {@code obj} is {@code null} or converts to a blank string
+     * @throws IllegalArgumentException if the string representation is not in canonical UUID format
+     */
+    @MayReturnNull
+    @Override
+    public UUID valueOf(final Object obj) throws IllegalArgumentException {
+        return obj instanceof UUID uuid ? uuid : super.valueOf(obj);
+    }
+
+    private static boolean isCanonicalUuid(final String value) {
+        if (value.length() != 36 || value.charAt(8) != '-' || value.charAt(13) != '-' || value.charAt(18) != '-' || value.charAt(23) != '-') {
+            return false;
+        }
+
+        for (int i = 0; i < 36; i++) {
+            if (i == 8 || i == 13 || i == 18 || i == 23) {
+                continue;
+            }
+
+            final char ch = value.charAt(i);
+
+            if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F'))) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**

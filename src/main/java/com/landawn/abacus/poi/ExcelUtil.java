@@ -15,6 +15,7 @@
  */
 package com.landawn.abacus.poi;
 
+import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -33,12 +34,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
-import java.util.Map;
 import java.util.Locale;
-import java.util.Set;
+import java.util.Map;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -48,6 +47,7 @@ import org.apache.poi.ss.usermodel.CellStyle;
 import org.apache.poi.ss.usermodel.CellType;
 import org.apache.poi.ss.usermodel.DataFormatter;
 import org.apache.poi.ss.usermodel.Row;
+import org.apache.poi.ss.usermodel.Row.MissingCellPolicy;
 import org.apache.poi.ss.usermodel.Sheet;
 import org.apache.poi.ss.usermodel.Workbook;
 import org.apache.poi.ss.usermodel.WorkbookFactory;
@@ -67,8 +67,8 @@ import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Objectory;
 import com.landawn.abacus.util.RowDataset;
 import com.landawn.abacus.util.SK;
-import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.Strings;
+import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.cs;
 import com.landawn.abacus.util.function.TriConsumer;
 import com.landawn.abacus.util.stream.Stream;
@@ -154,7 +154,7 @@ import lombok.Data;
  * holds at most 32,767 characters, and a sheet at most 65,536 rows and 256 columns in XLS (1,048,576 rows and
  * 16,384 columns in XLSX), header row included; POI rejects content beyond them with an
  * {@code IllegalArgumentException}, and nothing is written. The {@code exportSheetToCsv} File-sink
- * overloads use whatever charset {@link IOUtil#newOutputStreamWriter(OutputStream)} selects; supply a
+ * overloads write UTF-8 (via {@link IOUtil#newOutputStreamWriter(OutputStream)}); supply a
  * {@link Writer} (e.g. an {@link java.io.OutputStreamWriter} over a chosen
  * {@link java.nio.charset.Charset}) for explicit encoding control.
  *
@@ -169,6 +169,10 @@ import lombok.Data;
  * that is a symbolic link is replaced by a regular file instead of being written through (the link's
  * former target keeps its old content).
  *
+ * <p>The {@link Path} overloads delegate through {@link Path#toFile()} and require the default file
+ * system. For paths from another provider, open an input or output stream with {@link Files} and
+ * use a stream overload.</p>
+ *
  * <p><b>Numeric rendering differs between the readers and {@code exportSheetToCsv}.</b> The reader families
  * expose the cell's underlying value, so a NUMERIC cell yields a {@code Double} - {@code 1001.0} for an
  * integer, and a date's serial number (e.g. {@code 45244.59259259259}) for a date cell.
@@ -179,7 +183,10 @@ import lombok.Data;
  * {@link Cell} directly if a reader path needs the date rather than the serial number. The General format - which
  * this class's writers leave on every number - shows a long value the way Excel does, rounded to the width it can
  * display or in scientific notation, so the CSV can lose digits: {@code 12345678901234} is exported as
- * {@code 1.23457E+13} and {@code 3.14159265358979} as {@code 3.141592654}. Use a reader when full precision is needed.
+ * {@code 1.23457E+13} and {@code 3.14159265358979} as {@code 3.141592654}. A reader returns the
+ * stored {@code double}. The writers convert {@link Number} values with {@link Number#doubleValue()},
+ * which can round large integers and precise decimals before they reach the sheet. Supply a string
+ * when the exact digits must survive a round trip.
  *
  * <p>I/O errors are rethrown as {@link UncheckedException} or
  * {@link com.landawn.abacus.exception.UncheckedIOException}. A missing sheet name causes
@@ -388,6 +395,8 @@ public final class ExcelUtil {
      * @param sheetIndex the zero-based index of the sheet to read (0 for first sheet).
      * @param rowExtractor custom function to extract row data. Receives three parameters:
      *                     column headers array, current row, and output array to populate with extracted values.
+     *                     Column names are fixed from the header row before the first call: changes the extractor makes to
+     *                     the headers array do not rename columns, though later calls receive the changed array.
      * @return a Dataset containing the extracted sheet data with the first row as column names.
      * @throws IllegalArgumentException if {@code excelFile} or {@code rowExtractor} is {@code null},
      *         or the sheet index is out of bounds,
@@ -421,6 +430,8 @@ public final class ExcelUtil {
      * @param sheetIndex the zero-based index of the sheet to read (0 for first sheet).
      * @param rowExtractor custom function to extract row data. Receives three parameters:
      *                     column headers array, current row, and output array to populate with extracted values.
+     *                     Column names are fixed from the header row before the first call: changes the extractor makes to
+     *                     the headers array do not rename columns, though later calls receive the changed array.
      * @return a Dataset containing the extracted sheet data with the first row as column names.
      * @throws IllegalArgumentException if {@code excelInputStream} or {@code rowExtractor} is {@code null},
      *         or the sheet index is out of bounds,
@@ -451,6 +462,8 @@ public final class ExcelUtil {
      * @param sheetIndex the zero-based index of the sheet to read (0 for first sheet).
      * @param rowExtractor custom function to extract row data. Receives three parameters:
      *                     column headers array, current row, and output array to populate with extracted values.
+     *                     Column names are fixed from the header row before the first call: changes the extractor makes to
+     *                     the headers array do not rename columns, though later calls receive the changed array.
      * @return a Dataset containing the extracted sheet data with the first row as column names.
      * @throws IllegalArgumentException if {@code excelPath} or {@code rowExtractor} is {@code null},
      *         or the sheet index is out of bounds,
@@ -491,6 +504,8 @@ public final class ExcelUtil {
      * @param sheetName the name of the sheet to read, case-insensitive.
      * @param rowExtractor custom function to extract row data. Receives three parameters:
      *                     column headers array, current row, and output array to populate with extracted values.
+     *                     Column names are fixed from the header row before the first call: changes the extractor makes to
+     *                     the headers array do not rename columns, though later calls receive the changed array.
      * @return a Dataset containing the extracted sheet data with the first row as column names.
      * @throws IllegalArgumentException if {@code excelFile}, {@code sheetName} or {@code rowExtractor} is {@code null},
      *         or the sheet name is not found in the workbook,
@@ -525,6 +540,8 @@ public final class ExcelUtil {
      * @param sheetName the name of the sheet to read, case-insensitive.
      * @param rowExtractor custom function to extract row data. Receives three parameters:
      *                     column headers array, current row, and output array to populate with extracted values.
+     *                     Column names are fixed from the header row before the first call: changes the extractor makes to
+     *                     the headers array do not rename columns, though later calls receive the changed array.
      * @return a Dataset containing the extracted sheet data with the first row as column names.
      * @throws IllegalArgumentException if {@code excelInputStream}, {@code sheetName} or {@code rowExtractor} is {@code null},
      *         or the sheet name is not found in the workbook,
@@ -556,6 +573,8 @@ public final class ExcelUtil {
      * @param sheetName the name of the sheet to read, case-insensitive.
      * @param rowExtractor custom function to extract row data. Receives three parameters:
      *                     column headers array, current row, and output array to populate with extracted values.
+     *                     Column names are fixed from the header row before the first call: changes the extractor makes to
+     *                     the headers array do not rename columns, though later calls receive the changed array.
      * @return a Dataset containing the extracted sheet data with the first row as column names.
      * @throws IllegalArgumentException if {@code excelPath}, {@code sheetName} or {@code rowExtractor} is {@code null},
      *         or the sheet name is not found in the workbook,
@@ -596,7 +615,7 @@ public final class ExcelUtil {
         final Iterator<Row> rowIter = sheet.rowIterator();
 
         if (!rowIter.hasNext()) {
-            return Dataset.empty();
+            return N.newEmptyDataset();
         }
 
         final Row headerRow = rowIter.next();
@@ -604,15 +623,14 @@ public final class ExcelUtil {
         // allocating extractor buffers so such values survive under synthesized column names.
         final int columnCount = widestRowOf(sheet, false);
         final String[] headers = new String[columnCount];
-        final Set<String> usedHeaderNames = new HashSet<>(columnCount);
 
         // A Dataset cannot hold two columns with the same name. Blank header cells get a synthesized
         // "Column_i" below, but a genuinely duplicated header is a mapping mistake in the sheet: report it
         // with both positions instead of letting RowDataset fail later with only the name.
-        final Map<String, Integer> headerPositions = new HashMap<>(columnCount);
+        final Map<String, Integer> headerPositions = HashMap.newHashMap(columnCount);
 
         for (int i = 0; i < columnCount; i++) {
-            final Cell cell = headerRow.getCell(i);
+            final Cell cell = headerRow.getCell(i, MissingCellPolicy.RETURN_NULL_AND_BLANK);
             final String name = cell == null ? "" : CELL_TO_STRING.apply(cell);
 
             if (!name.isEmpty()) {
@@ -624,7 +642,6 @@ public final class ExcelUtil {
                 }
 
                 headers[i] = name;
-                usedHeaderNames.add(name);
             }
         }
 
@@ -634,7 +651,7 @@ public final class ExcelUtil {
                 String generatedName = baseName;
                 int suffix = 1;
 
-                while (!usedHeaderNames.add(generatedName)) {
+                while (headerPositions.putIfAbsent(generatedName, i) != null) {
                     generatedName = baseName + "_" + suffix++;
                 }
 
@@ -651,6 +668,9 @@ public final class ExcelUtil {
             columnList.add(new ArrayList<>(dataRowCount));
         }
 
+        // Snapshot the column names before rowExtractor runs: the extractor receives the live headers array, and a
+        // rename or null it writes there must neither rename a column nor fail the read (List.of rejected null).
+        final List<String> columnNameList = new ArrayList<>(Arrays.asList(headers));
         final Object[] output = new Object[columnCount];
 
         while (rowIter.hasNext()) {
@@ -662,9 +682,6 @@ public final class ExcelUtil {
             }
         }
 
-        final List<String> columnNameList = new ArrayList<>(List.of(headers));
-
-        // The header array may escape through rowExtractor; its copy and all column lists are private.
         return RowDataset.fromOwnedColumns(columnNameList, columnList);
     }
 
@@ -928,7 +945,8 @@ public final class ExcelUtil {
     }
 
     private static <T> List<T> readRowsFromSheet(final Sheet sheet, final boolean skipFirstRow, final Function<? super Row, ? extends T> rowMapper) {
-        final List<T> rowList = new ArrayList<>();
+        final int expectedRows = Math.max(sheet.getPhysicalNumberOfRows() - (skipFirstRow ? 1 : 0), 0);
+        final List<T> rowList = new ArrayList<>(expectedRows);
         final Iterator<Row> rowIter = sheet.rowIterator();
 
         if (skipFirstRow && rowIter.hasNext()) {
@@ -1217,7 +1235,7 @@ public final class ExcelUtil {
      * @param sheetName the name of the sheet to create in the workbook; 1 to 31 characters, must not contain any of
      *        {@code : \ / ? * [ ]} and must not start or end with an apostrophe (Excel sheet names are case-insensitive)
      * @param headers the column headers as a list of objects (will be converted to strings)
-     * @param rows the data rows, where each row is a collection of cell values
+     * @param rows the data rows, where each row is a collection of cell values; {@code null} elements are written as empty rows
      * @param outputExcelFile the file to write the Excel data to; an existing file is replaced only after the
      *        write succeeds (see the class-level note on file destinations), never truncated up front
      * @throws IllegalArgumentException if {@code headers}, {@code rows}, {@code outputExcelFile} or {@code sheetName} is {@code null},
@@ -1260,7 +1278,7 @@ public final class ExcelUtil {
      * @param sheetName the name of the sheet to create in the workbook; 1 to 31 characters, must not contain any of
      *        {@code : \ / ? * [ ]} and must not start or end with an apostrophe (Excel sheet names are case-insensitive)
      * @param headers the column headers as a list of objects (will be converted to strings)
-     * @param rows the data rows, where each row is a collection of cell values
+     * @param rows the data rows, where each row is a collection of cell values; {@code null} elements are written as empty rows
      * @param sheetCreateOptions configuration options for sheet formatting (null to apply no formatting)
      * @param outputExcelFile the file to write the Excel data to; an existing file is replaced only after the
      *        write succeeds (see the class-level note on file destinations), never truncated up front
@@ -1343,7 +1361,7 @@ public final class ExcelUtil {
      * Consumer<Sheet> customFormatter = sheet -> {
      *     sheet.setDefaultColumnWidth(15);
      *     sheet.createFreezePane(0, 1);
-     *     sheet.setAutoFilter(new CellRangeAddress(0, 0, 0, 3));
+     *     sheet.setAutoFilter(new CellRangeAddress(0, sheet.getLastRowNum(), 0, 3));
      * };
      *
      * List<Object> headers = List.of("ID", "Name", "Amount", "Status");
@@ -1357,7 +1375,7 @@ public final class ExcelUtil {
      * @param sheetName the name of the sheet to create in the workbook; 1 to 31 characters, must not contain any of
      *        {@code : \ / ? * [ ]} and must not start or end with an apostrophe (Excel sheet names are case-insensitive).
      * @param headers the column headers as a list of objects (will be converted to strings).
-     * @param rows the data rows, where each row is a collection of cell values.
+     * @param rows the data rows, where each row is a collection of cell values; {@code null} elements are written as empty rows.
      * @param sheetSetter a consumer to apply custom formatting to the sheet after data is written; must not be {@code null}.
      * @param outputExcelFile the file to write the Excel data to; an existing file is replaced only after the
      *        write succeeds (see the class-level note on file destinations), never truncated up front.
@@ -1403,7 +1421,7 @@ public final class ExcelUtil {
      * @param sheetName the name of the sheet to create in the workbook; 1 to 31 characters, must not contain any of
      *        {@code : \ / ? * [ ]} and must not start or end with an apostrophe (Excel sheet names are case-insensitive).
      * @param headers the column headers as a list of objects (will be converted to strings).
-     * @param rows the data rows, where each row is a collection of cell values.
+     * @param rows the data rows, where each row is a collection of cell values; {@code null} elements are written as empty rows.
      * @param sheetSetter a consumer to apply custom formatting to the sheet after data is written; must not be {@code null}.
      * @param outputStream the stream to write the Excel data to; it is not closed by this method.
      * @param format the workbook format to produce ({@link ExcelFormat#XLS} or {@link ExcelFormat#XLSX}), must not be {@code null}.
@@ -1426,7 +1444,7 @@ public final class ExcelUtil {
      *
      * @param sheetName the name of the sheet to create
      * @param headers the non-null header list; an empty list creates an empty physical header row
-     * @param rows the data rows; each inner collection is one row
+     * @param rows the data rows; each inner collection is one row, and {@code null} elements create empty physical rows
      * @param sheetSetter applied to the sheet after all rows are written; must not be {@code null}
      * @param outputStream the destination; not closed by this method
      * @param format the workbook format to create
@@ -1463,10 +1481,13 @@ public final class ExcelUtil {
 
             for (Collection<?> rowData : rows) {
                 final Row row = sheet.createRow(rowNum++);
-                final Iterator<?> iter = rowData.iterator();
 
-                for (int i = 0; iter.hasNext(); i++) {
-                    setCellValue(row.createCell(i), iter.next(), styles);
+                if (rowData != null) {
+                    final Iterator<?> iter = rowData.iterator();
+
+                    for (int i = 0; iter.hasNext(); i++) {
+                        setCellValue(row.createCell(i), iter.next(), styles);
+                    }
                 }
             }
 
@@ -1486,7 +1507,7 @@ public final class ExcelUtil {
      * @param sheetName the name of the sheet to create in the workbook; 1 to 31 characters, must not contain any of
      *        {@code : \ / ? * [ ]} and must not start or end with an apostrophe (Excel sheet names are case-insensitive).
      * @param headers the column headers as a list of objects (will be converted to strings).
-     * @param rows the data rows, where each row is a collection of cell values.
+     * @param rows the data rows, where each row is a collection of cell values; {@code null} elements are written as empty rows.
      * @param sheetSetter a consumer to apply custom formatting to the sheet after data is written; must not be {@code null}.
      * @param outputExcelPath the path to write the Excel data to; an existing file is replaced only after the
      *        write succeeds (see the class-level note on file destinations), never truncated up front.
@@ -1834,6 +1855,10 @@ public final class ExcelUtil {
             cell.setCellValue(val);
             applyStyle(cell, styles == null ? null : styles.dateStyle());
         } else if (cellValue instanceof java.util.Date val) {
+            // Owner decision 2026-11-28 (do not change): java.sql.Time (and java.sql.Timestamp) take this branch on
+            // purpose, so they stay styled numeric date-time cells - Excel time arithmetic and sorting keep working and
+            // the milliseconds are kept. A java.sql.Time branch writing val.toString() ("HH:mm:ss" text) was added in
+            // review and rolled back: it changed the cell type to STRING and dropped the milliseconds.
             cell.setCellValue(val);
             applyStyle(cell, styles == null ? null : styles.dateTimeStyle());
         } else if (cellValue instanceof LocalDate val) {
@@ -1875,13 +1900,21 @@ public final class ExcelUtil {
      */
     private static void writeToFileAtomically(final File target, final Throwables.Consumer<OutputStream, IOException> writeAction) throws IOException {
         final File parent = target.getAbsoluteFile().getParentFile();
-        // File.createTempFile rejects a prefix shorter than three characters, which a destination such as
-        // "a" would produce.
-        final File tempFile = File.createTempFile(Strings.padEnd(target.getName() + ".", 3, '_'), ".tmp", parent);
+        // Bound the temp prefix so File.createTempFile's random suffix + ".tmp" never exceeds filesystem NAME_MAX
+        // for valid long or multi-byte UTF-8 target filenames; pad to >=3 chars as createTempFile requires.
+        String baseName = target.getName();
+        if (baseName.length() > 32) {
+            int cut = 32;
+            if (Character.isHighSurrogate(baseName.charAt(cut - 1))) {
+                cut--;
+            }
+            baseName = baseName.substring(0, cut);
+        }
+        final File tempFile = File.createTempFile(Strings.padEnd(baseName + ".", 3, '_'), ".tmp", parent);
         boolean written = false;
 
         try {
-            try (OutputStream os = new FileOutputStream(tempFile)) {
+            try (OutputStream os = new BufferedOutputStream(new FileOutputStream(tempFile))) {
                 writeAction.accept(os);
             }
 
@@ -1976,8 +2009,7 @@ public final class ExcelUtil {
     /**
      * Converts the specified sheet from an Excel file to a CSV file.
      * This convenience method exports an Excel sheet to comma-separated values format,
-     * exporting every row including the header row. The charset depends on the
-     * underlying {@code IOUtil.newOutputStreamWriter} implementation.
+     * exporting every row including the header row, encoded in UTF-8.
      *
      * <p>Cell values are converted to their string representations: numeric cells are rendered exactly as
      * the sheet displays them (see below), boolean cells as {@code true}/{@code false}, formulas as formula
@@ -2037,9 +2069,8 @@ public final class ExcelUtil {
     /**
      * Converts the sheet with the specified name from an Excel file to a CSV file.
      * This method allows exporting a specific worksheet by name rather than index, which is
-     * more robust when working with workbooks where sheet positions might change. The charset
-     * depends on the underlying {@code IOUtil.newOutputStreamWriter} implementation and every row,
-     * including the header row, is exported.
+     * more robust when working with workbooks where sheet positions might change. Output is encoded
+     * in UTF-8 and every row, including the header row, is exported.
      *
      * <p>Each cell type is converted as described for {@link #exportSheetToCsv(File, int, File)}:
      * strings remain as text, numbers are rendered as the sheet displays them (under the General format a
@@ -2088,7 +2119,7 @@ public final class ExcelUtil {
     }
 
     /**
-     * Converts the specified sheet from an Excel file to a CSV file with custom options.
+     * Converts the specified sheet from an Excel file to CSV output, writing to the given Writer.
      * This method provides full control over the CSV export process, allowing you to replace
      * the original Excel headers with custom headers. When custom headers are provided, the
      * first row of the Excel sheet is skipped and replaced with the custom headers.
@@ -2250,6 +2281,7 @@ public final class ExcelUtil {
      */
     private static void exportSheetToCsv(final Sheet sheet, final List<String> csvHeaders, final Writer output) throws IOException, IllegalStateException {
         final Type<Object> strType = Type.of(String.class);
+        final Type<Boolean> boolType = Type.of(Boolean.class);
         final char separator = SK._COMMA;
 
         // NUMERIC cells are rendered through POI's DataFormatter, i.e. exactly as the sheet itself displays
@@ -2265,6 +2297,7 @@ public final class ExcelUtil {
         // the supplied labels. Compute this before writing any record so no data is truncated.
         final int fieldCount = Math.max(csvHeaders == null ? 0 : csvHeaders.size(), widestRowOf(sheet, skipFirstRow));
         final BufferedCsvWriter bw = Objectory.createBufferedCsvWriter(output);
+        boolean completed = false;
 
         try {
             if (skipFirstRow) {
@@ -2298,27 +2331,33 @@ public final class ExcelUtil {
                         bw.write(separator);
                     }
 
-                    final Cell cell = row.getCell(i);
+                    final Cell cell = row.getCell(i, MissingCellPolicy.RETURN_NULL_AND_BLANK);
 
-                    if (cell == null || cell.getCellType() == CellType.BLANK) {
+                    if (cell == null) {
                         CsvUtil.writeField(bw, strType, "");
                     } else {
-                        switch (cell.getCellType()) {
+                        final CellType cellType = cell.getCellType();
+                        switch (cellType) {
+                            case BLANK, ERROR -> CsvUtil.writeField(bw, strType, "");
                             case STRING -> CsvUtil.writeField(bw, strType, cell.getStringCellValue());
                             case NUMERIC -> CsvUtil.writeField(bw, strType, dataFormatter.formatCellValue(cell));
-                            case BOOLEAN -> CsvUtil.writeField(bw, null, cell.getBooleanCellValue());
+                            case BOOLEAN -> CsvUtil.writeField(bw, boolType, cell.getBooleanCellValue());
                             case FORMULA -> CsvUtil.writeField(bw, strType, cell.getCellFormula());
-                            case ERROR -> CsvUtil.writeField(bw, strType, "");
-                            default -> throw new IllegalStateException("Unsupported cell type: " + cell.getCellType());
+                            default -> throw new IllegalStateException("Unsupported cell type: " + cellType);
                         }
                     }
                 }
             }
 
             bw.flush();
+            completed = true;
 
         } finally {
-            Objectory.recycle(bw);
+            // Only recycle after bw.flush() succeeds: Objectory.recycle(bw) flushes uncommitted characters
+            // and wraps I/O failures into UncheckedIOException, which would emit partial rows and mask the primary exception.
+            if (completed) {
+                Objectory.recycle(bw);
+            }
         }
     }
 
@@ -2354,7 +2393,7 @@ public final class ExcelUtil {
      *     ExcelUtil.RowMappers.DEFAULT
      * );
      *
-     * // Convert rows to comma-separated strings
+     * // Convert rows to ", "-delimited strings (Strings.ELEMENT_SEPARATOR)
      * List<String> rowStrings = ExcelUtil.readRowsFromSheet(
      *     file,
      *     0,
@@ -2392,8 +2431,9 @@ public final class ExcelUtil {
          * when you need to preserve Excel cell types in your Java objects.
          *
          * <p>The resulting list extends through the row's last defined cell index, with missing cells represented
-         * by {@code null} and defined cells typed according to their content. This allows for flexible downstream processing while
-         * maintaining data type integrity from the source Excel file.</p>
+         * by {@code null} and defined cells typed according to their content. Row mappers and
+         * extractors preserve this distinction independently of the workbook's missing-cell policy
+         * and leave missing cells unallocated.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -2461,7 +2501,7 @@ public final class ExcelUtil {
          * // Results in rows like: "John|30.0|New York" (numeric cells render as double values)
          * }</pre>
          *
-         * @param cellSeparator the string to use as separator between cell values
+         * @param cellSeparator the string to use as separator between cell values; {@code null} is treated as {@code ""}
          * @return a Function that converts Row to delimited String
          */
         public static Function<Row, String> toDelimitedString(final String cellSeparator) {
@@ -2476,7 +2516,9 @@ public final class ExcelUtil {
          *
          * <p>The cellMapper function is applied to each {@code non-null} cell, giving you control over
          * formatting numbers, dates, or applying business logic during the conversion process.
-         * Missing cells are emitted as empty fields without invoking the mapper. Values are joined verbatim,
+         * Missing cells are emitted as empty fields without invoking the mapper, and a {@code null}
+         * value returned by {@code cellMapper} is also emitted as an empty string ({@code ""}).
+         * Values are joined verbatim using {@code cellSeparator} (with {@code null} treated as {@code ""}),
          * without escaping separators, quotes or line breaks; use {@code exportSheetToCsv} for CSV output.</p>
          *
          * <p><b>Usage Examples:</b></p>
@@ -2489,14 +2531,15 @@ public final class ExcelUtil {
          * Function<Row, String> mapper = RowMappers.toDelimitedString(",", customCellMapper);
          * }</pre>
          *
-         * @param cellSeparator the string to use as separator between cell values
-         * @param cellMapper custom function to convert each cell to a string
+         * @param cellSeparator the string to use as separator between cell values; {@code null} is treated as {@code ""}
+         * @param cellMapper custom function to convert each cell to a string; a {@code null} return value is emitted as {@code ""}
          * @return a Function that converts Row to delimited String
          * @throws IllegalArgumentException if {@code cellMapper} is {@code null}.
          */
-        public static Function<Row, String> toDelimitedString(final String cellSeparator, final Function<Cell, String> cellMapper)
+        public static Function<Row, String> toDelimitedString(final String cellSeparator, final Function<? super Cell, String> cellMapper)
                 throws IllegalArgumentException {
             N.checkArgNotNull(cellMapper, cs.cellMapper);
+            final String sep = Strings.nullToEmpty(cellSeparator);
 
             return row -> {
                 final StringBuilder sb = Objectory.createStringBuilder();
@@ -2505,11 +2548,11 @@ public final class ExcelUtil {
                 try {
                     for (int i = 0; i < cellCount; i++) {
                         if (i > 0) {
-                            sb.append(cellSeparator);
+                            sb.append(sep);
                         }
 
-                        final Cell cell = row.getCell(i);
-                        sb.append(cell == null ? "" : cellMapper.apply(cell));
+                        final Cell cell = row.getCell(i, MissingCellPolicy.RETURN_NULL_AND_BLANK);
+                        sb.append(cell == null ? "" : Strings.nullToEmpty(cellMapper.apply(cell)));
                     }
 
                     return sb.toString();
@@ -2546,7 +2589,7 @@ public final class ExcelUtil {
          * @return a Function that converts Row to List&lt;T&gt;
          * @throws IllegalArgumentException if {@code cellMapper} is {@code null}.
          */
-        public static <T> Function<Row, List<T>> toList(final Function<Cell, T> cellMapper) throws IllegalArgumentException {
+        public static <T> Function<Row, List<T>> toList(final Function<? super Cell, ? extends T> cellMapper) throws IllegalArgumentException {
             N.checkArgNotNull(cellMapper, cs.cellMapper);
 
             return row -> {
@@ -2554,7 +2597,7 @@ public final class ExcelUtil {
                 final List<T> list = new ArrayList<>(cellCount);
 
                 for (int i = 0; i < cellCount; i++) {
-                    final Cell cell = row.getCell(i);
+                    final Cell cell = row.getCell(i, MissingCellPolicy.RETURN_NULL_AND_BLANK);
                     list.add(cell == null ? null : cellMapper.apply(cell));
                 }
 
@@ -2672,12 +2715,12 @@ public final class ExcelUtil {
          * @return a TriConsumer that extracts row data using the cell mapper
          * @throws IllegalArgumentException if {@code cellMapper} is {@code null}.
          */
-        public static TriConsumer<String[], Row, Object[]> create(final Function<Cell, ?> cellMapper) throws IllegalArgumentException {
+        public static TriConsumer<String[], Row, Object[]> create(final Function<? super Cell, ?> cellMapper) throws IllegalArgumentException {
             N.checkArgNotNull(cellMapper, cs.cellMapper);
 
             return (header, row, output) -> {
                 for (int i = 0, len = header.length; i < len; i++) {
-                    final Cell cell = row.getCell(i);
+                    final Cell cell = row.getCell(i, MissingCellPolicy.RETURN_NULL_AND_BLANK);
                     output[i] = cell == null ? null : cellMapper.apply(cell);
                 }
             };
@@ -2688,7 +2731,8 @@ public final class ExcelUtil {
      * Configuration options for controlling Excel sheet creation with professional formatting and features.
      * This class provides a comprehensive set of options to enhance the appearance and usability of
      * generated Excel files, including automatic column sizing, freeze panes for easier navigation,
-     * and auto-filters for data exploration. Uses the builder pattern to enable fluent, readable
+     * auto-filters for data exploration, and custom {@code dateFormat} / {@code dateTimeFormat} patterns
+     * for temporal cell values. Uses the builder pattern to enable fluent, readable
      * configuration with optional settings.
      *
      * <p>These options are applied after all sheet data has been written, ensuring that formatting
@@ -2728,7 +2772,7 @@ public final class ExcelUtil {
      * ExcelUtil.SheetCreateOptions advancedOptions = ExcelUtil.SheetCreateOptions.builder()
      *     .autoSizeColumn(true)
      *     .freezePane(new ExcelUtil.FreezePane(2, 1))    // freeze first 2 columns and first row
-     *     .autoFilter(new CellRangeAddress(0, 0, 0, 5))  // auto-filter on first row, columns A-F
+     *     .autoFilter(new CellRangeAddress(0, dataset.size(), 0, 5))  // auto-filter across header and data rows, columns A-F
      *     .build();
      *
      * ExcelUtil.writeDatasetToSheet("Detailed Analysis", dataset, advancedOptions, new File("analysis.xlsx"));
@@ -2829,8 +2873,8 @@ public final class ExcelUtil {
          * instead or to disable auto-filters entirely.</p>
          *
          * <p><b>Usage Examples:</b>
-         * {@code new CellRangeAddress(0, 0, 0, 5)} creates auto-filter for the first row
-         * across columns A through F (indices 0-5).</p>
+         * {@code new CellRangeAddress(0, 100, 0, 5)} creates auto-filter across the header row and
+         * 100 data rows for columns A through F (indices 0-5).</p>
          *
          * <p><b>Default:</b> {@code null} (no custom auto-filter)</p>
          *

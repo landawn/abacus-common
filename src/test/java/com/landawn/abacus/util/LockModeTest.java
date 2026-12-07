@@ -135,6 +135,11 @@ public class LockModeTest extends AbstractTest {
     }
 
     @Test
+    public void testIsXLockOf_null() {
+        assertThrows(IllegalArgumentException.class, () -> LockMode.R.isXLockOf(null));
+    }
+
+    @Test
     public void testValues() {
         LockMode[] values = LockMode.values();
         assertEquals(15, values.length);

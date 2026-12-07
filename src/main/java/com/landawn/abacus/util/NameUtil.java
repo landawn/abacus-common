@@ -18,8 +18,8 @@ package com.landawn.abacus.util;
 
 import java.util.Map;
 
-import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.annotation.Internal;
+import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.annotation.SuppressFBWarnings;
 
 /**
@@ -57,6 +57,8 @@ public final class NameUtil {
     static final int POOL_SIZE = InternalUtil.POOL_SIZE;
 
     private static final Map<String, String> cachedNamePool = new ConcurrentCacheMap<>(POOL_SIZE);
+
+    private static volatile boolean isCachedNamePoolFull = false;
 
     private static final Map<String, String> simpleNamePool = new ConcurrentCacheMap<>(POOL_SIZE);
 
@@ -107,11 +109,19 @@ public final class NameUtil {
      * @param str the string to retrieve from cache or add to cache; may be {@code null}
      * @return the cached version of the string, or {@code null} if {@code str} is {@code null}
      */
+    @MayReturnNull
     public static String getCachedName(final String str) {
+        if (str == null) {
+            return null;
+        }
+
+        // Capture full-state before probing cachedNamePool so a miss observed after the pool became full
+        // cannot miss a concurrently added entry and avoids acquiring the pool monitor.
+        final boolean wasFull = isCachedNamePoolFull;
         String cachedString = cachedNamePool.get(str);
 
         if (cachedString == null) {
-            cachedString = cacheName(str, false);
+            cachedString = wasFull ? str : cacheName(str, false);
         }
 
         return cachedString;
@@ -147,6 +157,17 @@ public final class NameUtil {
             return null;
         }
 
+        final boolean wasFull = isCachedNamePoolFull;
+        final String existing = cachedNamePool.get(name);
+
+        if (existing != null && !force) {
+            return existing;
+        }
+
+        if (wasFull) {
+            return existing == null ? name : existing;
+        }
+
         synchronized (cachedNamePool) {
             final String cachedName = cachedNamePool.get(name);
 
@@ -162,8 +183,14 @@ public final class NameUtil {
 
                 cachedNamePool.put(name, name);
 
+                if (cachedNamePool.size() >= POOL_SIZE) {
+                    isCachedNamePoolFull = true;
+                }
+
                 return name;
             }
+
+            isCachedNamePoolFull = true;
 
             return cachedName == null ? name : cachedName;
         }
@@ -172,8 +199,8 @@ public final class NameUtil {
     /**
      * Checks if the specified name is a canonical name relative to the given parent name.
      *
-     * <p>A name is considered canonical relative to a parent if {@code parentName} is
-     * exactly its immediate (direct) parent; that is, the name equals
+     * <p>A name is considered canonical relative to a parent if {@code parentName} is non-empty
+     * and is exactly its immediate (direct) parent; that is, the name equals
      * {@code parentName + "." + simpleName} where {@code simpleName} contains no further
      * dots. It is not enough for the name to merely start with {@code parentName + "."};
      * the parent of the name (as computed by {@link #getParentName(String)}) must equal
@@ -194,16 +221,20 @@ public final class NameUtil {
      *
      * @param parentName the parent name to check against
      * @param name the name to verify as canonical
-     * @return {@code true} if {@code parentName} is the immediate parent of {@code name}
-     *         (i.e. {@code name} starts with {@code parentName + "."} and the remainder
-     *         contains no further dots); {@code false} otherwise
+     * @return {@code true} if {@code parentName} is non-empty and is the immediate parent of
+     *         {@code name} (i.e. {@code name} starts with {@code parentName + "."} and the
+     *         remainder contains no further dots); {@code false} otherwise
      * @throws IllegalArgumentException if {@code parentName} or {@code name} is {@code null}
      */
     public static boolean isCanonicalName(final String parentName, final String name) throws IllegalArgumentException {
         N.checkArgNotNull(parentName, cs.parentName);
         N.checkArgNotNull(name, cs.name);
 
-        return name.length() > parentName.length() && name.charAt(parentName.length()) == '.' && parentName.equals(getParentName(name));
+        final int parentLen = parentName.length();
+
+        // Guard parentLen > 0 because getParentName returns "" as the "no parent" sentinel (e.g. for ".hidden").
+        return parentLen > 0 && name.length() > parentLen && name.charAt(parentLen) == SK._PERIOD && name.startsWith(parentName)
+                && name.indexOf(SK._PERIOD, parentLen + 1) < 0;
     }
 
     /**
@@ -243,7 +274,7 @@ public final class NameUtil {
             }
 
             if (simpleNamePool.size() < POOL_SIZE) {
-                simpleNamePool.put(name, simplePropName);
+                simpleNamePool.put(idx < 0 ? simplePropName : name, simplePropName);
             }
         }
 

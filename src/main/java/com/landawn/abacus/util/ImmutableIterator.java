@@ -166,14 +166,25 @@ abstract class ImmutableIterator<T> implements java.util.Iterator<T> {
      * @return an {@link ImmutableList} containing all remaining elements from this iterator
      */
     public ImmutableList<T> toImmutableList() {
+        if (!hasNext()) {
+            return ImmutableList.empty();
+        }
+
+        final T first = next();
+
+        if (!hasNext()) {
+            return ImmutableList.of(first);
+        }
+
         // The list is created here and nothing else can reach it, so ownership transfers to the result;
         // wrap() would mark it a live view and force ImmutableList.copyOf(...) to copy it again. It is
         // filled directly rather than through toCollection(...): that method is public and non-final on this
         // class, so a subclass returning storage it retains would make ownsBacking=true a lie. ArrayList is
         // what Suppliers.ofList() builds, so nothing else about the result changes.
-        final List<T> list = drainTo(new ArrayList<>());
+        final List<T> list = new ArrayList<>();
+        list.add(first);
 
-        return ImmutableList.create(list, false, true);
+        return ImmutableList.create(drainTo(list), false, true);
     }
 
     /**
@@ -193,6 +204,10 @@ abstract class ImmutableIterator<T> implements java.util.Iterator<T> {
      * @return an {@link ImmutableSet} containing all remaining unique elements from this iterator
      */
     public ImmutableSet<T> toImmutableSet() {
+        if (!hasNext()) {
+            return ImmutableSet.empty();
+        }
+
         // See toImmutableList(): the set is created here, so it is private to this call and the result owns
         // it. N.newHashSet() is what Suppliers.ofSet() - and therefore toSet() - builds, so the element
         // order is unchanged.

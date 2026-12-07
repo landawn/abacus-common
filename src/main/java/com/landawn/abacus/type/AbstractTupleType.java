@@ -21,13 +21,16 @@ import java.util.List;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.ParsingException;
+import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.parser.JsonSerConfig;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
 import com.landawn.abacus.parser.ParserUtil.XmlEmbeddedJsonConfig;
 import com.landawn.abacus.parser.XmlSerConfig;
 import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.CharacterWriter;
+import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.IOUtil;
+import com.landawn.abacus.util.IdentityHashSet;
 import com.landawn.abacus.util.Objectory;
 import com.landawn.abacus.util.SK;
 import com.landawn.abacus.util.Strings;
@@ -48,7 +51,15 @@ import com.landawn.abacus.util.Tuple;
 @SuppressWarnings("java:S2160")
 abstract class AbstractTupleType<T extends Tuple<T>> extends AbstractType<T> {
 
-    private static final JsonSerConfig XML_SLOT_JSON_CONFIG = new XmlEmbeddedJsonConfig();
+    static final JsonSerConfig XML_SLOT_JSON_CONFIG = new XmlEmbeddedJsonConfig();
+
+    // Holder, Pair, and Triple are mutable reference containers whose Type handlers report isSerializable() == true,
+    // so JsonParserImpl skips its own circular-reference and nesting-depth tracking on them. Track active instances
+    // on the current thread's serialization/append path so cyclic graphs fail deterministically (or emit null when
+    // circularReferenceSupported is enabled) instead of unwinding with StackOverflowError.
+    private static final ThreadLocal<IdentityHashSet<Object>> ACTIVE_SERIALIZING_CONTAINERS = new ThreadLocal<>();
+
+    private static final ThreadLocal<IdentityHashSet<Object>> ACTIVE_APPENDING_CONTAINERS = new ThreadLocal<>();
 
     private final String declaringName;
 
@@ -60,7 +71,7 @@ abstract class AbstractTupleType<T extends Tuple<T>> extends AbstractType<T> {
      * Constructs an {@code AbstractTupleType} with the given canonical/declaring names,
      * tuple class, and the per-element {@link Type} list.
      *
-     * @param typeName the canonical type name (e.g. {@code "com.landawn.abacus.util.Tuple$Tuple3<...>"})
+     * @param typeName the canonical type name (e.g. {@code "com.landawn.abacus.util.Tuple.Tuple3<...>"})
      * @param declaringName the simple-name form (e.g. {@code "Tuple3<...>"})
      * @param typeClass the {@link Class} of the concrete {@code TupleN} the subclass handles
      * @param parameterTypes the per-element {@link Type} list; arity must match {@code typeClass}
@@ -118,7 +129,9 @@ abstract class AbstractTupleType<T extends Tuple<T>> extends AbstractType<T> {
 
     /**
      * Serializes the tuple to its JSON array string representation.
-     * Each element is serialized using the registered JSON parser.
+     * Each element is serialized by its declared element type handler from {@link #parameterTypes()}
+     * (or the element's runtime type handler when the declared element type is {@code Object}),
+     * delegating to {@link #serializeTo(CharacterWriter, Tuple, JsonXmlSerConfig)}.
      *
      * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
      * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
@@ -134,7 +147,30 @@ abstract class AbstractTupleType<T extends Tuple<T>> extends AbstractType<T> {
      */
     @Override
     public String stringOf(final T x) throws RuntimeException {
-        return (x == null) ? null : Utils.jsonParser.serialize(x.toArray(), Utils.jsc);
+        if (x == null) {
+            return null;
+        }
+
+        final BufferedJsonWriter bw = Objectory.createBufferedJsonWriter();
+        Throwable failure = null;
+
+        try {
+            // Behaviour change (the same as PairType, TripleType and TimedType): this used to serialize the tuple's values
+            // as an array with the JSON parser, i.e. each slot by the handler of its runtime class. serializeTo writes each
+            // slot with its declared handler (runtime class only for an Object slot), so a Tuple2<BooleanInt, String>
+            // holding (true, "ok") is now ["1", "ok"] instead of [true, "ok"], agreeing with serializeTo and valueOf(String).
+            serializeTo(bw, x, Utils.jsc);
+
+            return bw.toString();
+        } catch (final IOException e) {
+            failure = e;
+            throw new UncheckedIOException(e);
+        } catch (final RuntimeException | Error e) {
+            failure = e;
+            throw e;
+        } finally {
+            Utils.recycle(bw, failure);
+        }
     }
 
     /**
@@ -294,6 +330,62 @@ abstract class AbstractTupleType<T extends Tuple<T>> extends AbstractType<T> {
         type.appendTo(appendable, value);
     }
 
+    static boolean enterMutableContainer(final Object container, final JsonXmlSerConfig<?> config) throws ParsingException {
+        IdentityHashSet<Object> active = ACTIVE_SERIALIZING_CONTAINERS.get();
+
+        if (active == null) {
+            active = new IdentityHashSet<>();
+            ACTIVE_SERIALIZING_CONTAINERS.set(active);
+        }
+
+        if (!active.add(container)) {
+            if (config != null && config.isCircularReferenceSupported()) {
+                return false;
+            }
+
+            throw new ParsingException("Self reference found in obj: " + ClassUtil.getClassName(container.getClass()));
+        }
+
+        return true;
+    }
+
+    static void exitMutableContainer(final Object container) {
+        final IdentityHashSet<Object> active = ACTIVE_SERIALIZING_CONTAINERS.get();
+
+        if (active != null) {
+            active.remove(container);
+
+            if (active.isEmpty()) {
+                ACTIVE_SERIALIZING_CONTAINERS.remove();
+            }
+        }
+    }
+
+    static void enterAppendContainer(final Object container) throws IllegalArgumentException {
+        IdentityHashSet<Object> active = ACTIVE_APPENDING_CONTAINERS.get();
+
+        if (active == null) {
+            active = new IdentityHashSet<>();
+            ACTIVE_APPENDING_CONTAINERS.set(active);
+        }
+
+        if (!active.add(container)) {
+            throw new IllegalArgumentException("Self reference found in obj: " + ClassUtil.getClassName(container.getClass()));
+        }
+    }
+
+    static void exitAppendContainer(final Object container) {
+        final IdentityHashSet<Object> active = ACTIVE_APPENDING_CONTAINERS.get();
+
+        if (active != null) {
+            active.remove(container);
+
+            if (active.isEmpty()) {
+                ACTIVE_APPENDING_CONTAINERS.remove();
+            }
+        }
+    }
+
     /**
      * Writes the JSON array representation of the tuple to the given {@code CharacterWriter}.
      * Writes {@code "null"} if {@code x} is {@code null}; otherwise writes each element
@@ -308,10 +400,14 @@ abstract class AbstractTupleType<T extends Tuple<T>> extends AbstractType<T> {
      * Each element is written by its declared element type handler. When the declared element type is {@code Object}
      * the handler of the element's runtime class is used instead, so a {@code Tuple2<Object, Object>} holding
      * {@code 1} and {@code "a"} is written as {@code [1, "a"]} rather than {@code ["1", "a"]}. An element whose
-     * (declared or runtime) handler is not {@linkplain Type#isSerializable() serializable} - a bean, a map, a
-     * {@code List<Object>} - is written as embedded JSON ({@code {"k": 1}}, not the quoted string
-     * {@code "{\"k\": 1}"}) when {@code config} is a {@link JsonSerConfig}; under any other config its
-     * {@code stringOf} text is written with the writer's character escaping. A {@code null} element is written by
+     * (declared or runtime) handler is not {@linkplain Type#isSerializable() serializable} delegates via
+     * {@link #serializeSlot(CharacterWriter, Type, Object, JsonXmlSerConfig)}: structured handlers (beans, maps,
+     * {@code List<Object>}, i.e., {@link SerializationType} other than {@link SerializationType#UNKNOWN}) write
+     * compact embedded JSON directly to a {@link BufferedJsonWriter} (or character-escaped to other writers) under
+     * {@link JsonSerConfig}, write character-escaped embedded JSON using XML defaults (rejecting present-null
+     * {@code Nullable} values with {@link ParsingException}) under {@link XmlSerConfig}, and fall back to escaped
+     * {@code stringOf} text under other or {@code null} configs; {@link SerializationType#UNKNOWN} handlers keep
+     * their own {@code serializeTo} form. A {@code null} element is written by
      * its declared handler, so that handler's null-substitution flags ({@code writeNullNumberAsZero} and friends)
      * apply. The structure matches {@link #stringOf(Tuple)}; configuration may change individual
      * representations, such as date formats and null substitutions.

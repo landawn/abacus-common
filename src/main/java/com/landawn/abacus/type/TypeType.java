@@ -16,8 +16,10 @@ package com.landawn.abacus.type;
 
 import java.util.List;
 
+import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Strings;
 import com.landawn.abacus.util.TypeAttrParser;
+import com.landawn.abacus.util.cs;
 
 /**
  * Type handler for {@link Type} objects themselves, allowing Type instances to be serialized,
@@ -79,17 +81,39 @@ public class TypeType extends AbstractType<Type> {
     }
 
     /**
-     * Constructs a TypeType instance with the specified type name.
+     * Constructs a TypeType instance from the specified type declaration.
+     * Any optional generic type parameter is resolved via {@link TypeFactory#getType(String)}, and the resulting
+     * handler name is normalized to {@code "Type"} (when unparameterized) or {@code "Type<" + paramType.name() + ">"}
+     * (discarding any other base name and normalizing the parameter type name).
      * This constructor is package-private and should only be called by TypeFactory or subclasses.
      *
-     * @param typeName the name to use for this type
+     * @param typeName the type declaration to parse for an optional generic parameter (normalized to {@code "Type"} or {@code "Type<...>"})
      * @throws IllegalArgumentException if {@code typeName} is {@code null}, or a generic parameter name is blank or structurally invalid.
      */
     TypeType(final String typeName) throws IllegalArgumentException {
-        super(typeName);
+        this(resolveParameterType(typeName));
+    }
 
+    private TypeType(final Type<?> paramType) {
+        super(paramType == null ? TYPE : TYPE + "<" + paramType.name() + ">");
+        parameterTypes = paramType == null ? EMPTY_TYPE_LIST : List.of(paramType);
+    }
+
+    private static Type<?> resolveParameterType(final String typeName) throws IllegalArgumentException {
+        N.checkArgNotNull(typeName, cs.typeName);
         final String[] typeParameterNames = TypeAttrParser.parse(typeName).getTypeParameters();
-        parameterTypes = typeParameterNames.length == 0 ? EMPTY_TYPE_LIST : List.of(TypeFactory.getType(typeParameterNames[0]));
+        return typeParameterNames.length == 0 ? null : TypeFactory.getType(typeParameterNames[0]);
+    }
+
+    /**
+     * Returns the declaring name of this {@code Type} handler, normalizing any generic parameter
+     * using its own {@link Type#declaringName()}.
+     *
+     * @return {@code "Type"} for raw {@code Type}, or {@code "Type<...>"} with the parameter's declaring name
+     */
+    @Override
+    public String declaringName() {
+        return parameterTypes.isEmpty() ? TYPE : TYPE + "<" + parameterTypes.get(0).declaringName() + ">";
     }
 
     /**
@@ -161,12 +185,28 @@ public class TypeType extends AbstractType<Type> {
      *
      * @param str the type name string to convert to a {@code Type} instance
      * @return the {@code Type} instance corresponding to the type name, or {@code null} if the string is {@code null} or empty
-     * @throws IllegalArgumentException if the type name format is invalid.
+     * @throws IllegalArgumentException if {@code str} is blank (whitespace-only), if the type name format is structurally invalid,
+     *         or if the selected handler rejects its metadata.
      * @see #valueOf(Object)
      * @see #stringOf(Type)
      */
     @Override
     public Type valueOf(final String str) throws IllegalArgumentException {
         return (Strings.isEmpty(str)) ? null : TypeFactory.getType(str);
+    }
+
+    /**
+     * Converts an object to a {@code Type} instance, returning an existing {@link Type} directly without
+     * re-parsing its name so parameterized or custom handlers retain their configuration.
+     *
+     * @param obj the object to convert, may be {@code null}
+     * @return {@code obj} if it is already a {@link Type}, {@code null} if {@code obj} is {@code null} or converts
+     *         to an empty string, or the resolved {@link Type} otherwise
+     * @throws IllegalArgumentException if {@code obj} is not a {@link Type} and its string form is blank,
+     *         structurally invalid, or rejected by the selected handler
+     */
+    @Override
+    public Type valueOf(final Object obj) throws IllegalArgumentException {
+        return obj instanceof Type<?> type ? type : super.valueOf(obj);
     }
 }

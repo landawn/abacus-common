@@ -37,8 +37,6 @@ import com.landawn.abacus.util.Strings;
 public class SheetType<R, C, E> extends AbstractType<Sheet<R, C, E>> {
     private final String declaringName;
 
-    private final Class<Sheet<R, C, E>> typeClass;
-
     private final List<Type<?>> parameterTypes;
 
     /**
@@ -58,13 +56,10 @@ public class SheetType<R, C, E> extends AbstractType<Sheet<R, C, E>> {
      * @param elementTypeName the type name for values/elements
      * @throws IllegalArgumentException if a supplied type name is {@code null}, blank, or structurally invalid.
      */
-    @SuppressWarnings({ "unchecked", "rawtypes" })
     SheetType(final String rowKeyTypeName, final String columnKeyTypeName, final String elementTypeName) throws IllegalArgumentException {
         super(getTypeName(Sheet.class, rowKeyTypeName, columnKeyTypeName, elementTypeName, false));
 
         declaringName = getTypeName(Sheet.class, rowKeyTypeName, columnKeyTypeName, elementTypeName, true);
-
-        typeClass = (Class) Sheet.class;
         parameterTypes = List.of(TypeFactory.getType(rowKeyTypeName), TypeFactory.getType(columnKeyTypeName), TypeFactory.getType(elementTypeName));
     }
 
@@ -98,9 +93,10 @@ public class SheetType<R, C, E> extends AbstractType<Sheet<R, C, E>> {
      *
      * @return the Class object for Sheet.class
      */
+    @SuppressWarnings({ "rawtypes", "unchecked" })
     @Override
     public Class<Sheet<R, C, E>> javaType() {
-        return typeClass;
+        return (Class) Sheet.class;
     }
 
     /**

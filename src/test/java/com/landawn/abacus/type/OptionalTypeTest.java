@@ -605,4 +605,115 @@ public class OptionalTypeTest extends TestBase {
         public com.landawn.abacus.util.Tuple.Tuple2<ReviewFixesBean, Integer> tb = com.landawn.abacus.util.Tuple.of(new ReviewFixesBean(), 2);
         public List<Object> lo = com.landawn.abacus.util.N.asList(Optional.of(5), com.landawn.abacus.util.Pair.of(1, 2));
     }
+
+    // Fix: a value inside a wrapper is converted like a bare value. N.convert read a Character as its code unit,
+    // so Optional.of('7') became 55 for an Integer element while a bare '7' became 7.
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testValueOfObject_wrappedValueConvertsLikeBareValue() {
+        final com.landawn.abacus.type.Type<Object> optional = (com.landawn.abacus.type.Type<Object>) (Object) TypeFactory.getType("Optional<Integer>");
+        final com.landawn.abacus.type.Type<Object> jdkOptional = (com.landawn.abacus.type.Type<Object>) (Object) TypeFactory.getType("JdkOptional<Integer>");
+        final com.landawn.abacus.type.Type<Object> nullable = (com.landawn.abacus.type.Type<Object>) (Object) TypeFactory.getType("Nullable<Integer>");
+        final com.landawn.abacus.type.Type<Object> holder = (com.landawn.abacus.type.Type<Object>) (Object) TypeFactory.getType("Holder<Integer>");
+
+        assertEquals(Optional.of(7), optional.valueOf((Object) Character.valueOf('7')));
+        assertEquals(Optional.of(7), optional.valueOf((Object) Optional.of('7')));
+        assertEquals(Optional.of(7), optional.valueOf((Object) java.util.Optional.of('7')));
+        assertEquals(java.util.Optional.of(7), jdkOptional.valueOf((Object) java.util.Optional.of('7')));
+        assertEquals(java.util.Optional.of(7), jdkOptional.valueOf((Object) Optional.of('7')));
+        assertEquals(com.landawn.abacus.util.u.Nullable.of(7), nullable.valueOf((Object) com.landawn.abacus.util.u.Nullable.of('7')));
+        assertEquals(7, ((com.landawn.abacus.util.Holder<?>) holder.valueOf((Object) com.landawn.abacus.util.Holder.of('7'))).value());
+
+        // Same element conversion as the bare value: text the element type rejects is still rejected.
+        org.junit.jupiter.api.Assertions.assertThrows(NumberFormatException.class, () -> optional.valueOf((Object) Optional.of(5.7d)));
+        org.junit.jupiter.api.Assertions.assertThrows(NumberFormatException.class, () -> optional.valueOf((Object) 5.7d));
+
+        // A Long element reads a Date as its epoch millis (LongType.valueOf(Object)); wrapped and bare agree.
+        final com.landawn.abacus.type.Type<Object> holderLong = (com.landawn.abacus.type.Type<Object>) (Object) TypeFactory.getType("Holder<Long>");
+        assertEquals(5L, ((com.landawn.abacus.util.Holder<?>) holderLong.valueOf((Object) com.landawn.abacus.util.Holder.of(new java.util.Date(5)))).value());
+        assertEquals(5L, ((com.landawn.abacus.util.Holder<?>) holderLong.valueOf((Object) new java.util.Date(5))).value());
+        assertEquals(5L, TypeFactory.getType(Long.class).valueOf((Object) new java.util.Date(5)));
+
+        // Instances of the element class still pass through unchanged.
+        final Integer boxed = 1000;
+        assertTrue(boxed == ((Optional<?>) optional.valueOf((Object) Optional.of(boxed))).get());
+    }
+
+    // Fix: each wrapper handler opens every wrapper kind (u.Optional, java.util.Optional, Nullable, Holder), not only its
+    // own; Optional<Object>.valueOf(Nullable.of(42)) used to hold the Nullable itself.
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testValueOfObject_opensEveryWrapperKind() {
+        final com.landawn.abacus.type.Type<Object> optional = (com.landawn.abacus.type.Type<Object>) (Object) TypeFactory.getType("Optional<Integer>");
+        final com.landawn.abacus.type.Type<Object> jdkOptional = (com.landawn.abacus.type.Type<Object>) (Object) TypeFactory.getType("JdkOptional<Integer>");
+        final com.landawn.abacus.type.Type<Object> nullable = (com.landawn.abacus.type.Type<Object>) (Object) TypeFactory.getType("Nullable<Integer>");
+        final com.landawn.abacus.type.Type<Object> holder = (com.landawn.abacus.type.Type<Object>) (Object) TypeFactory.getType("Holder<Integer>");
+
+        final Object[] presentFive = { Optional.of(5), java.util.Optional.of(5), com.landawn.abacus.util.u.Nullable.of(5),
+                com.landawn.abacus.util.Holder.of(5) };
+
+        for (final Object in : presentFive) {
+            assertEquals(Optional.of(5), optional.valueOf(in), String.valueOf(in));
+            assertEquals(java.util.Optional.of(5), jdkOptional.valueOf(in), String.valueOf(in));
+            assertEquals(com.landawn.abacus.util.u.Nullable.of(5), nullable.valueOf(in), String.valueOf(in));
+            assertEquals(5, ((com.landawn.abacus.util.Holder<?>) holder.valueOf(in)).value(), String.valueOf(in));
+        }
+
+        // Empty wrappers: an empty Optional/Nullable target, or a Holder of null.
+        for (final Object in : new Object[] { Optional.empty(), java.util.Optional.empty(), com.landawn.abacus.util.u.Nullable.empty() }) {
+            assertEquals(Optional.empty(), optional.valueOf(in), String.valueOf(in));
+            assertEquals(java.util.Optional.empty(), jdkOptional.valueOf(in), String.valueOf(in));
+            assertFalse(((com.landawn.abacus.util.u.Nullable<?>) nullable.valueOf(in)).isPresent(), String.valueOf(in));
+            assertNull(((com.landawn.abacus.util.Holder<?>) holder.valueOf(in)).value(), String.valueOf(in));
+        }
+
+        // A held null: empty for the Optionals, a present null for Nullable, a Holder of null.
+        for (final Object in : new Object[] { com.landawn.abacus.util.u.Nullable.of((Integer) null), com.landawn.abacus.util.Holder.of((Integer) null) }) {
+            assertEquals(Optional.empty(), optional.valueOf(in), String.valueOf(in));
+            assertEquals(java.util.Optional.empty(), jdkOptional.valueOf(in), String.valueOf(in));
+            final com.landawn.abacus.util.u.Nullable<?> n = (com.landawn.abacus.util.u.Nullable<?>) nullable.valueOf(in);
+            assertTrue(n.isPresent(), String.valueOf(in));
+            assertNull(n.orElseNull(), String.valueOf(in));
+            assertNull(((com.landawn.abacus.util.Holder<?>) holder.valueOf(in)).value(), String.valueOf(in));
+        }
+
+        // An Object element no longer keeps another wrapper kind as the element.
+        assertEquals(Optional.of(42), TypeFactory.getType("Optional<Object>").valueOf((Object) com.landawn.abacus.util.u.Nullable.of(42)));
+        assertEquals(com.landawn.abacus.util.u.Nullable.of(42), TypeFactory.getType("Nullable<Object>").valueOf((Object) Optional.of(42)));
+        assertEquals("x", ((com.landawn.abacus.util.Holder<?>) TypeFactory.getType("Holder<Object>").valueOf((Object) java.util.Optional.of("x"))).value());
+
+        // An element type that is itself a wrapper keeps another wrapper kind as the element.
+        final Object optionalOfNullable = TypeFactory.getType("Optional<Nullable<String>>").valueOf((Object) com.landawn.abacus.util.u.Nullable.empty());
+        assertEquals(Optional.of(com.landawn.abacus.util.u.Nullable.empty()), optionalOfNullable);
+        final Object nullableOfOptional = TypeFactory.getType("Nullable<Optional<String>>").valueOf((Object) Optional.empty());
+        assertEquals(com.landawn.abacus.util.u.Nullable.of(Optional.empty()), nullableOfOptional);
+        // The other Optional class counts as another kind too: an empty one stays the element.
+        assertEquals(Optional.of(java.util.Optional.empty()),
+                TypeFactory.getType("Optional<JdkOptional<String>>").valueOf((Object) java.util.Optional.empty()));
+        assertEquals(java.util.Optional.of(Optional.empty()), TypeFactory.getType("JdkOptional<Optional<String>>").valueOf((Object) Optional.empty()));
+        assertEquals(Optional.of(java.util.Optional.of("x")),
+                TypeFactory.getType("Optional<JdkOptional<String>>").valueOf((Object) java.util.Optional.of("x")));
+        // With a non-wrapper element, the other Optional class is still opened.
+        assertEquals(Optional.of("x"), TypeFactory.getType("Optional<String>").valueOf((Object) java.util.Optional.of("x")));
+        assertEquals(java.util.Optional.of("x"), TypeFactory.getType("JdkOptional<String>").valueOf((Object) Optional.of("x")));
+        // ...while its own kind is still opened, as before.
+        assertEquals(Optional.of(com.landawn.abacus.util.u.Nullable.of("a")),
+                TypeFactory.getType("Optional<Nullable<String>>").valueOf((Object) Optional.of(com.landawn.abacus.util.u.Nullable.of("a"))));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testValueOfObject_wrappedEmptyStringMatchesBareStringForBooleanElement() {
+        final com.landawn.abacus.type.Type<Object> optionalBool = (com.landawn.abacus.type.Type<Object>) (Object) TypeFactory.getType("Optional<Boolean>");
+        final com.landawn.abacus.type.Type<Object> jdkOptionalBool = (com.landawn.abacus.type.Type<Object>) (Object) TypeFactory
+                .getType("JdkOptional<Boolean>");
+        final com.landawn.abacus.type.Type<Object> nullableBool = (com.landawn.abacus.type.Type<Object>) (Object) TypeFactory.getType("Nullable<Boolean>");
+        final com.landawn.abacus.type.Type<Object> holderBool = (com.landawn.abacus.type.Type<Object>) (Object) TypeFactory.getType("Holder<Boolean>");
+
+        assertEquals(optionalBool.valueOf((Object) ""), optionalBool.valueOf((Object) Optional.of("")));
+        assertEquals(jdkOptionalBool.valueOf((Object) ""), jdkOptionalBool.valueOf((Object) java.util.Optional.of("")));
+        assertEquals(nullableBool.valueOf((Object) ""), nullableBool.valueOf((Object) com.landawn.abacus.util.u.Nullable.of("")));
+        assertEquals(((com.landawn.abacus.util.Holder<?>) holderBool.valueOf((Object) "")).value(),
+                ((com.landawn.abacus.util.Holder<?>) holderBool.valueOf((Object) com.landawn.abacus.util.Holder.of(""))).value());
+    }
 }

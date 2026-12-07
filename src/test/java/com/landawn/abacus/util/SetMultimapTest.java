@@ -1606,4 +1606,93 @@ public class SetMultimapTest extends TestBase {
     }
     // ---- deep review 2026-10-26 verify G123 end ----
 
+    @Test
+    public void testMerge_collectionSkipsLeadingNullMapsAndMirrorsFirstNonNullMap() {
+        final TreeMap<String, Integer> sorted = new TreeMap<>(Comparator.reverseOrder());
+        sorted.put("a", 1);
+        final SetMultimap<String, Integer> fromSorted = SetMultimap.merge(Arrays.asList(null, sorted, null, Map.of("c", 3), Map.of("b", 2, "a", 4)));
+        assertEquals(TreeMap.class, fromSorted.backingMap.getClass());
+        assertEquals(Arrays.asList("c", "b", "a"), new ArrayList<>(fromSorted.keySet()));
+        assertEquals(Set.of(1, 4), fromSorted.get("a"));
+
+        final G123LruMap<String, Integer> lru = new G123LruMap<>(100);
+        lru.put("a", 1);
+        final SetMultimap<String, Integer> fromLru = SetMultimap.merge(Arrays.asList(null, lru, Map.of("b", 2), Map.of("c", 3)));
+        assertEquals(G123LruMap.class, fromLru.backingMap.getClass());
+        assertEquals(3, fromLru.keyCount());
+        assertEquals(Set.of(1), fromLru.get("a"));
+        assertEquals(Set.of(3), fromLru.get("c"));
+
+        final SetMultimap<String, Integer> allNulls = SetMultimap.merge(Arrays.<Map<String, Integer>> asList(null, null));
+        assertTrue(allNulls.isEmpty());
+    }
+
+    @Test
+    public void testToImmutableMap_rejectsNullStoredValueSetAndPreservesEmptyAndSortedValueSets() {
+        final Map<String, Set<String>> backing = new LinkedHashMap<>();
+        final TreeSet<String> caseInsensitive = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        caseInsensitive.add("b");
+        caseInsensitive.add("A");
+        backing.put("sorted", caseInsensitive);
+        backing.put("empty", new HashSet<>(Arrays.asList("x")));
+        final SetMultimap<String, String> multimap = SetMultimap.wrap(backing);
+
+        multimap.get("empty").clear();
+        final ImmutableMap<String, ImmutableSet<String>> withEmpty = multimap.toImmutableMap();
+        assertEquals(2, withEmpty.size());
+        assertEquals(Arrays.asList("A", "b"), new ArrayList<>(withEmpty.get("sorted")));
+        assertTrue(withEmpty.get("sorted").contains("a"));
+        assertTrue(withEmpty.containsKey("empty"));
+        assertEquals(ImmutableSet.empty(), withEmpty.get("empty"));
+
+        final ImmutableMap<String, ImmutableSet<String>> withEmptySupplied = multimap.toImmutableMap(LinkedHashMap::new);
+        assertTrue(withEmptySupplied.containsKey("empty"));
+        assertEquals(ImmutableSet.empty(), withEmptySupplied.get("empty"));
+        assertTrue(withEmptySupplied.get("sorted").contains("B"));
+
+        backing.put("corrupt", null);
+        assertThrows(IllegalArgumentException.class, multimap::toImmutableMap);
+        assertThrows(IllegalArgumentException.class, () -> multimap.toImmutableMap(LinkedHashMap::new));
+    }
+
+    @Test
+    public void testWrap_anonymousSetSubclassAndKeySetViewFallBackToHashSet() {
+        final Map<String, Set<Integer>> anonBacking = new LinkedHashMap<>();
+        anonBacking.put("a", new HashSet<>() {
+            private static final long serialVersionUID = 1L;
+            {
+                add(1);
+            }
+        });
+
+        final SetMultimap<String, Integer> wrappedAnon = SetMultimap.wrap(anonBacking);
+        wrappedAnon.put("b", 2);
+        assertEquals(Set.of(1), wrappedAnon.get("a"));
+        assertEquals(Set.of(2), wrappedAnon.get("b"));
+        assertEquals(HashSet.class, wrappedAnon.get("b").getClass());
+        assertEquals(wrappedAnon, wrappedAnon.copy());
+
+        final Map<Integer, Boolean> keySource = new LinkedHashMap<>();
+        keySource.put(10, Boolean.TRUE);
+        final Map<String, Set<Integer>> viewBacking = new LinkedHashMap<>();
+        viewBacking.put("a", keySource.keySet());
+
+        final SetMultimap<String, Integer> wrappedView = SetMultimap.wrap(viewBacking);
+        wrappedView.put("b", 20);
+        assertEquals(Set.of(20), wrappedView.get("b"));
+        assertEquals(HashSet.class, wrappedView.get("b").getClass());
+
+        final BiMap<String, Set<Integer>> biBacking = new BiMap<>();
+        final Set<Integer> s1 = new HashSet<>(Set.of(1));
+        final Set<Integer> s2 = new HashSet<>(Set.of(2));
+        biBacking.put("k1", s1);
+        biBacking.put("k2", s2);
+        final SetMultimap<String, Integer> wrappedBi = SetMultimap.wrap(biBacking);
+        s2.clear();
+        s2.add(1);
+        final SetMultimap<String, Integer> copiedBi = wrappedBi.copy();
+        assertEquals(Set.of(1), copiedBi.get("k1"));
+        assertEquals(Set.of(1), copiedBi.get("k2"));
+    }
+
 }

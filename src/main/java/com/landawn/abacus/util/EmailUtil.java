@@ -369,7 +369,7 @@ public final class EmailUtil {
 
         if (!N.isEmpty(attachedFiles)) {
             for (final String filePath : attachedFiles) {
-                multipart.addBodyPart(newUtf8NamedAttachment(filePath, new File(filePath).getName()));
+                multipart.addBodyPart(newUtf8NamedAttachment(new File(filePath)));
             }
         }
 
@@ -408,7 +408,7 @@ public final class EmailUtil {
     }
 
     /**
-     * Creates the part that attaches {@code filePath} under the name {@code fileName}, written as UTF-8 in
+     * Creates the part that attaches {@code file} under its file name ({@code file.getName()}), written as UTF-8 in
      * <i>both</i> headers that carry a file name.
      *
      * <p>{@link #setUtf8FileName(Part, String)} pins the {@code Content-Disposition} parameter, but that is
@@ -421,13 +421,13 @@ public final class EmailUtil {
      * keeps every other decision JavaMail makes about the header (content type, charset, transfer encoding)
      * untouched.</p>
      *
-     * @param filePath the path of the file to attach
-     * @param fileName the name of the attached file, without any directory
+     * @param file the file to attach
      * @return the attachment part
-     * @throws NullPointerException if {@code filePath} is {@code null}
+     * @throws NullPointerException if {@code file} is {@code null}
      * @throws MessagingException if the part cannot be assembled
      */
-    private static MimeBodyPart newUtf8NamedAttachment(final String filePath, final String fileName) throws NullPointerException, MessagingException {
+    private static MimeBodyPart newUtf8NamedAttachment(final File file) throws NullPointerException, MessagingException {
+        final String fileName = file.getName();
         final MimeBodyPart part = new MimeBodyPart() {
             /**
              * {@inheritDoc}
@@ -441,7 +441,7 @@ public final class EmailUtil {
             }
         };
 
-        final DataSource source = new FileDataSource(filePath);
+        final DataSource source = new FileDataSource(file);
         part.setDataHandler(new DataHandler(source));
 
         setUtf8FileName(part, fileName);

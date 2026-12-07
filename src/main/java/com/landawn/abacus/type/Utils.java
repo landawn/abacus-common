@@ -23,9 +23,17 @@ import java.io.Reader;
 import java.sql.Blob;
 import java.sql.Clob;
 import java.sql.SQLException;
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZonedDateTime;
 import java.util.ArrayDeque;
+import java.util.Calendar;
+import java.util.Date;
 import java.util.Deque;
 import java.util.List;
+import java.util.Objects;
 
 import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.parser.JsonDeserConfig;
@@ -35,6 +43,7 @@ import com.landawn.abacus.parser.ParserFactory;
 import com.landawn.abacus.parser.XmlParser;
 import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.CharacterWriter;
+import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Objectory;
 
 /**
@@ -110,7 +119,7 @@ final class Utils {
 
         final int[] starts = new int[arity];
         final int[] ends = new int[arity];
-        final Deque<Character> nesting = new ArrayDeque<>();
+        Deque<Character> nesting = null;
         int count = 0;
         int start = from + 1;
         char quote = 0;
@@ -131,11 +140,14 @@ final class Utils {
             } else if (ch == '"' || ch == '\'') {
                 quote = ch;
             } else if (ch == '[' || ch == '{') {
+                if (nesting == null) {
+                    nesting = new ArrayDeque<>();
+                }
                 nesting.push(ch);
             } else if (ch == ']' || ch == '}') {
                 final char opener = ch == ']' ? '[' : '{';
 
-                if (nesting.isEmpty()) {
+                if (nesting == null || nesting.isEmpty()) {
                     throw malformedTuple(typeName, "unbalanced brackets: '" + ch + "' at index " + i + " has no matching '" + opener + "'");
                 }
 
@@ -144,7 +156,7 @@ final class Utils {
                 if (opened != opener) {
                     throw malformedTuple(typeName, "unbalanced brackets: '" + ch + "' at index " + i + " does not close the enclosing '" + opened + "'");
                 }
-            } else if (ch == ',' && nesting.isEmpty()) {
+            } else if (ch == ',' && (nesting == null || nesting.isEmpty())) {
                 // Keep counting past the arity so the element-count message below can report how many were found.
                 if (count < arity) {
                     starts[count] = start;
@@ -160,7 +172,7 @@ final class Utils {
             throw malformedTuple(typeName, "unterminated quoted value: no closing " + quote);
         }
 
-        if (!nesting.isEmpty()) {
+        if (nesting != null && !nesting.isEmpty()) {
             throw malformedTuple(typeName, "unbalanced brackets: unclosed '" + nesting.peek() + "'");
         }
 
@@ -169,6 +181,10 @@ final class Utils {
 
         if (found != arity) {
             throw malformedTuple(typeName, "expected exactly " + arity + (arity == 1 ? " element" : " elements") + " but found " + found);
+        }
+
+        if (arity == 0) {
+            return N.EMPTY_OBJECT_ARRAY;
         }
 
         starts[count] = start;
@@ -194,7 +210,11 @@ final class Utils {
             // singleton list invokes JSON decoding while keeping each slot's declared type.
             // Preserve literal null even for primitive/optional type descriptors.
             if (!"null".equals(token)) {
-                final Type<List<Object>> slotListType = TypeFactory.getType("List<" + types.get(i).name() + ">");
+                final Type<Object> slotType = (Type<Object>) types.get(i);
+                @SuppressWarnings({ "rawtypes", "unchecked" })
+                final Type<List<Object>> slotListType = TypeFactory.getTypeIfPresent(slotType.name()) == slotType
+                        ? TypeFactory.getType("List<" + slotType.name() + ">")
+                        : new CollectionType(List.class, slotType);
                 values[i] = jsonParser.deserialize("[" + token + "]", jdc, slotListType).get(0);
             }
         }
@@ -247,10 +267,12 @@ final class Utils {
      */
     static void writeStringContent(final CharacterWriter writer, final char[] value, final int offset, final int length, final char quotation)
             throws IOException {
-        if (quotation != '\'' || !(writer instanceof BufferedJsonWriter)) {
+        if (quotation != '\'' || !(writer instanceof BufferedJsonWriter) || value == null) {
             writer.writeCharacter(value, offset, length);
             return;
         }
+
+        Objects.checkFromIndexSize(offset, length, value.length);
 
         int start = offset;
         final int end = offset + length;
@@ -528,6 +550,113 @@ final class Utils {
          * @throws SQLException if the JDBC driver cannot release the large object's locator resources
          */
         void free() throws SQLException;
+    }
+
+    /** Returned by {@link #unwrapValue(Object)} for an object that is not one of the supported wrappers. */
+    static final Object NOT_A_WRAPPER = new Object();
+
+    /** Returned by {@link #unwrapValue(Object)} for an empty {@code Optional} or an empty (absent) {@code Nullable}. */
+    static final Object EMPTY_WRAPPER = new Object();
+
+    /**
+     * Opens any of the wrappers the wrapper type handlers convert between: {@link com.landawn.abacus.util.u.Optional},
+     * {@link java.util.Optional}, {@link com.landawn.abacus.util.u.Nullable}, {@link com.landawn.abacus.util.Holder},
+     * and the Abacus and JDK primitive optional types ({@code OptionalBoolean..OptionalDouble}, {@code java.util.OptionalInt/Long/Double}).
+     * The Optional, Nullable and Holder handlers all use it, so each of them unwraps every wrapper kind instead of only
+     * its own; before, {@code Optional<Object>.valueOf(Nullable.of(42))} kept the {@code Nullable} as the element.
+     *
+     * @param obj the object to open; must not be {@code null}
+     * @return the wrapped value ({@code null} for a present-null {@code Nullable} or a {@code Holder} of {@code null}),
+     *         {@link #EMPTY_WRAPPER} for an empty {@code Optional} or {@code Nullable}, or {@link #NOT_A_WRAPPER} if
+     *         {@code obj} is not one of the supported wrappers
+     */
+    static Object unwrapValue(final Object obj) {
+        if (obj instanceof com.landawn.abacus.util.u.Optional<?> opt) {
+            return opt.isPresent() ? opt.get() : EMPTY_WRAPPER;
+        } else if (obj instanceof java.util.Optional<?> jdkOpt) {
+            return jdkOpt.isPresent() ? jdkOpt.get() : EMPTY_WRAPPER;
+        } else if (obj instanceof com.landawn.abacus.util.u.Nullable<?> nullable) {
+            return nullable.isPresent() ? nullable.orElseNull() : EMPTY_WRAPPER;
+        } else if (obj instanceof com.landawn.abacus.util.Holder<?> holder) {
+            return holder.value();
+        } else if (obj instanceof com.landawn.abacus.util.u.OptionalBoolean opt) {
+            return opt.isPresent() ? opt.get() : EMPTY_WRAPPER;
+        } else if (obj instanceof com.landawn.abacus.util.u.OptionalChar opt) {
+            return opt.isPresent() ? opt.get() : EMPTY_WRAPPER;
+        } else if (obj instanceof com.landawn.abacus.util.u.OptionalByte opt) {
+            return opt.isPresent() ? opt.get() : EMPTY_WRAPPER;
+        } else if (obj instanceof com.landawn.abacus.util.u.OptionalShort opt) {
+            return opt.isPresent() ? opt.get() : EMPTY_WRAPPER;
+        } else if (obj instanceof com.landawn.abacus.util.u.OptionalInt opt) {
+            return opt.isPresent() ? opt.get() : EMPTY_WRAPPER;
+        } else if (obj instanceof com.landawn.abacus.util.u.OptionalLong opt) {
+            return opt.isPresent() ? opt.get() : EMPTY_WRAPPER;
+        } else if (obj instanceof com.landawn.abacus.util.u.OptionalFloat opt) {
+            return opt.isPresent() ? opt.get() : EMPTY_WRAPPER;
+        } else if (obj instanceof com.landawn.abacus.util.u.OptionalDouble opt) {
+            return opt.isPresent() ? opt.get() : EMPTY_WRAPPER;
+        } else if (obj instanceof java.util.OptionalInt opt) {
+            return opt.isPresent() ? opt.getAsInt() : EMPTY_WRAPPER;
+        } else if (obj instanceof java.util.OptionalLong opt) {
+            return opt.isPresent() ? opt.getAsLong() : EMPTY_WRAPPER;
+        } else if (obj instanceof java.util.OptionalDouble opt) {
+            return opt.isPresent() ? opt.getAsDouble() : EMPTY_WRAPPER;
+        }
+
+        return NOT_A_WRAPPER;
+    }
+
+    /**
+     * Tells whether {@code cls} is one of the wrapper classes {@link #unwrapValue(Object)} opens. A wrapper handler whose
+     * element type is itself a wrapper treats another kind of wrapper as the element instead of opening it, so
+     * {@code Optional<Nullable<String>>.valueOf(Nullable.empty())} still holds the empty {@code Nullable}.
+     *
+     * @param cls the (boxed) element class of a wrapper handler
+     * @return {@code true} if {@code cls} is one of the supported generic or primitive optional/holder wrapper classes
+     */
+    static boolean isWrapperClass(final Class<?> cls) {
+        return cls == com.landawn.abacus.util.u.Optional.class || cls == java.util.Optional.class || cls == com.landawn.abacus.util.u.Nullable.class
+                || com.landawn.abacus.util.Holder.class.isAssignableFrom(cls) || cls == com.landawn.abacus.util.u.OptionalBoolean.class
+                || cls == com.landawn.abacus.util.u.OptionalChar.class || cls == com.landawn.abacus.util.u.OptionalByte.class
+                || cls == com.landawn.abacus.util.u.OptionalShort.class || cls == com.landawn.abacus.util.u.OptionalInt.class
+                || cls == com.landawn.abacus.util.u.OptionalLong.class || cls == com.landawn.abacus.util.u.OptionalFloat.class
+                || cls == com.landawn.abacus.util.u.OptionalDouble.class || cls == java.util.OptionalInt.class || cls == java.util.OptionalLong.class
+                || cls == java.util.OptionalDouble.class;
+    }
+
+    static long toEpochMilli(final Instant instant, final Object original) throws IllegalArgumentException {
+        try {
+            return instant.toEpochMilli();
+        } catch (final ArithmeticException e) {
+            throw new IllegalArgumentException("Instant is outside the epoch-millisecond range: " + original, e);
+        }
+    }
+
+    /**
+     * Converts lossless integral {@link Number}s and standard date/time instances to {@code Long}
+     * following the same rules as {@link AbstractLongType#valueOf(Object)}, or returns {@code null}
+     * if {@code unwrapped} must be converted through its text representation.
+     */
+    static Long tryConvertToLong(final Object unwrapped) {
+        if (unwrapped instanceof Long l) {
+            return l;
+        } else if (unwrapped instanceof Integer || unwrapped instanceof Short || unwrapped instanceof Byte) {
+            return ((Number) unwrapped).longValue();
+        } else if (unwrapped instanceof Date date) {
+            return date.getTime();
+        } else if (unwrapped instanceof Calendar cal) {
+            return cal.getTimeInMillis();
+        } else if (unwrapped instanceof Instant instant) {
+            return instant.toEpochMilli();
+        } else if (unwrapped instanceof ZonedDateTime zdt) {
+            return zdt.toInstant().toEpochMilli();
+        } else if (unwrapped instanceof OffsetDateTime odt) {
+            return odt.toInstant().toEpochMilli();
+        } else if (unwrapped instanceof LocalDateTime ldt) {
+            return Timestamp.valueOf(ldt).getTime();
+        }
+
+        return null;
     }
 
     private Utils() {

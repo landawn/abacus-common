@@ -1410,4 +1410,61 @@ public class HttpRequestTest extends TestBase {
         assertEquals("writer-body", sw.toString());
         assertTrue(out.isFile());
     }
+
+    @Test
+    public void testCheckUrlRejectsBlankUrlAndConnectMethodRejectedEarly() {
+        assertThrows(IllegalArgumentException.class, () -> HttpRequest.url("   "));
+        assertThrows(UnsupportedOperationException.class, () -> HttpRequest.url(baseUrl2).execute(HttpMethod.CONNECT));
+    }
+
+    @Test
+    public void testSettingsReconcilesContentFormatAndRejectsNullHeaderAtomically() {
+        // settings(JSON) followed by formBody must reconcile format and send URL-encoded form data, not JSON.
+        final Map<String, Object> form = new LinkedHashMap<>();
+        form.put("a", "1");
+        form.put("b", "2");
+        final String formEcho = HttpRequest.url(baseUrl2)
+                .settings(HttpSettings.create().setContentFormat(ContentFormat.JSON))
+                .formBody(form)
+                .post(String.class);
+        assertEquals("a=1&b=2", formEcho);
+
+        // settings(XML) followed by jsonBody must reconcile format and send JSON, not XML.
+        final String jsonEcho = HttpRequest.url(baseUrl2)
+                .settings(HttpSettings.create().setContentFormat(ContentFormat.XML))
+                .jsonBody(Map.of("k", "v"))
+                .post(String.class);
+        assertTrue(jsonEcho.startsWith("{") && jsonEcho.contains("\"k\""), jsonEcho);
+
+        // settings(...) with a wrapped null header key must fail before mutating timeouts or existing headers.
+        final Map<String, Object> rawBad = new LinkedHashMap<>();
+        rawBad.put("X-New", "1");
+        rawBad.put(null, "bad");
+        final HttpSettings badSettings = HttpSettings.create().setConnectTimeout(9_999L).setReadTimeout(8_888L);
+        badSettings.headers(); // materialize
+        // Wrap null key into a fresh HttpSettings via reflection on headers field so settings() hits the sourceHeaders check.
+        final HttpRequest request = HttpRequest.url(baseUrl2).connectTimeout(1_111L).readTimeout(2_222L).header("X-Keep", "yes");
+        try {
+            final java.lang.reflect.Field headersField = HttpSettings.class.getDeclaredField("headers");
+            headersField.setAccessible(true);
+            headersField.set(badSettings, HttpHeaders.wrap(rawBad));
+        } catch (final ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+
+        assertThrows(IllegalArgumentException.class, () -> request.settings(badSettings));
+        assertEquals(1_111L, request.checkSettings().getConnectTimeout());
+        assertEquals(2_222L, request.checkSettings().getReadTimeout());
+        assertEquals("yes", request.checkSettings().headers().get("X-Keep"));
+        assertNull(request.checkSettings().headers().get("X-New"));
+    }
+
+    @Test
+    public void testJsonBodyAndXmlBodyRejectNullStringWithoutMutatingSettings() {
+        final HttpRequest req = HttpRequest.url(baseUrl2).body("keep").header("Content-Type", "text/plain");
+        assertThrows(IllegalArgumentException.class, () -> req.jsonBody((String) null));
+        assertThrows(IllegalArgumentException.class, () -> req.xmlBody((String) null));
+        assertEquals("text/plain", req.checkSettings().getContentType());
+        assertEquals("keep", req.post(String.class));
+    }
 }

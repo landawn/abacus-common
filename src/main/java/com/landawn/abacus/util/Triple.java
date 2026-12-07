@@ -43,44 +43,48 @@ import com.landawn.abacus.util.u.Optional;
  * pick {@code Triple} for a mutable, named-accessor container; pick {@code Tuple3} for a
  * structurally immutable, value-style tuple with a richer functional API.</p>
  *
- * <table border="1">
+ * <table>
  *   <caption>Triple vs Tuple3</caption>
- *   <tr>
- *     <th></th>
- *     <th>{@code Triple<L, M, R>}</th>
- *     <th>{@code Tuple3<T1, T2, T3>}</th>
- *   </tr>
- *   <tr>
- *     <td>Mutability</td>
- *     <td><b>Mutable</b> — implements {@link Mutable}; values can be reassigned via
- *         {@link #setLeft(Object)}, {@link #setMiddle(Object)}, {@link #setRight(Object)}</td>
- *     <td><b>Structurally immutable</b> — {@code _1}, {@code _2}, {@code _3} are {@code public final}; referenced objects may still be mutable</td>
- *   </tr>
- *   <tr>
- *     <td>Field access</td>
- *     <td>Named getters/setters: {@link #left()}, {@link #middle()}, {@link #right()}</td>
- *     <td>Direct field access: {@code t._1}, {@code t._2}, {@code t._3}</td>
- *   </tr>
- *   <tr>
- *     <td>Functional/tuple API</td>
- *     <td>Minimal: {@code map}, {@code filter}, {@code accept}, {@code forEach} (overloads accept either the three elements or the triple as a whole)</td>
- *     <td>Rich: {@code accept(TriConsumer)}, {@code map(TriFunction)}, {@code filter(TriPredicate)},
- *         {@code reversed()}, {@code Tuple.toList(t)}, {@code toArray()}, plus integration with the
- *         {@link Tuple} hierarchy ({@code Tuple1}..{@code Tuple9})</td>
- *   </tr>
- *   <tr>
- *     <td>Hash/equals stability</td>
- *     <td>Hash code changes when elements are mutated — <b>do not use as a {@code HashMap} key
- *         or {@code HashSet} element while mutating</b></td>
- *     <td>Stable only while the equality/hash state of all referenced elements remains unchanged</td>
- *   </tr>
- *   <tr>
- *     <td>Use when</td>
- *     <td>You need to mutate elements after construction, or prefer self-documenting
- *         left/middle/right accessors over positional indexing</td>
- *     <td>You want immutable, value-style semantics, a richer functional API, or a tuple that
- *         composes with the rest of the {@link Tuple} family</td>
- *   </tr>
+ *   <thead>
+ *     <tr>
+ *       <th>Aspect</th>
+ *       <th>{@code Triple<L, M, R>}</th>
+ *       <th>{@code Tuple3<T1, T2, T3>}</th>
+ *     </tr>
+ *   </thead>
+ *   <tbody>
+ *     <tr>
+ *       <td>Mutability</td>
+ *       <td><b>Mutable</b> — implements {@link Mutable}; values can be reassigned via
+ *           {@link #setLeft(Object)}, {@link #setMiddle(Object)}, {@link #setRight(Object)}</td>
+ *       <td><b>Structurally immutable</b> — {@code _1}, {@code _2}, {@code _3} are {@code public final}; referenced objects may still be mutable</td>
+ *     </tr>
+ *     <tr>
+ *       <td>Field access</td>
+ *       <td>Named getters/setters: {@link #left()}, {@link #middle()}, {@link #right()}</td>
+ *       <td>Direct field access: {@code t._1}, {@code t._2}, {@code t._3}</td>
+ *     </tr>
+ *     <tr>
+ *       <td>Functional/tuple API</td>
+ *       <td>Minimal: {@code map}, {@code filter}, {@code accept}, {@code forEach} (overloads accept either the three elements or the triple as a whole)</td>
+ *       <td>Rich: {@code accept(TriConsumer)}, {@code map(TriFunction)}, {@code filter(TriPredicate)},
+ *           {@code reversed()}, {@code Tuple.toList(t)}, {@code toArray()}, plus integration with the
+ *           {@link Tuple} hierarchy ({@code Tuple1}..{@code Tuple9})</td>
+ *     </tr>
+ *     <tr>
+ *       <td>Hash/equals stability</td>
+ *       <td>Hash code changes when elements are mutated — <b>do not use as a {@code HashMap} key
+ *           or {@code HashSet} element while mutating</b></td>
+ *       <td>Stable only while the equality/hash state of all referenced elements remains unchanged</td>
+ *     </tr>
+ *     <tr>
+ *       <td>Use when</td>
+ *       <td>You need to mutate elements after construction, or prefer self-documenting
+ *           left/middle/right accessors over positional indexing</td>
+ *       <td>You want immutable, value-style semantics, a richer functional API, or a tuple that
+ *           composes with the rest of the {@link Tuple} family</td>
+ *     </tr>
+ *   </tbody>
  * </table>
  *
  * <p>Conversion: use {@link #toTuple()} to obtain a structurally immutable snapshot of the element references as a {@code Tuple3},
@@ -754,7 +758,7 @@ public final class Triple<L, M, R> implements Mutable {
      */
     public <A> A[] toArray(A[] a) throws NullPointerException, ArrayStoreException {
         if (a.length < 3) {
-            a = N.copyOf(a, 3);
+            a = N.newArray(a.getClass().getComponentType(), 3);
         }
 
         final Object[] result = a;
@@ -1000,6 +1004,11 @@ public final class Triple<L, M, R> implements Mutable {
      * The hash code is calculated based on the hash codes of the three elements.
      * Two Triple objects with equal elements (as determined by {@link N#equals(Object, Object)})
      * will have the same hash code.
+     *
+     * <p><b>A {@code Triple} is mutable, so its hash code changes when an element is replaced:
+     * do not mutate a triple while it is a key in a {@code HashMap} or an element of a
+     * {@code HashSet}.</b> Use {@link #toTuple()} for a snapshot whose element references cannot
+     * be reassigned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

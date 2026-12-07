@@ -23,9 +23,13 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.regex.PatternSyntaxException;
 
 import com.landawn.abacus.parser.JsonXmlSerConfig;
@@ -73,7 +77,7 @@ import com.landawn.abacus.util.cs;
  *   <li>{@link AbstractPrimitiveListType} &mdash; specialized primitive {@code List}-like types.</li>
  *   <li>{@link AbstractAtomicType} &mdash; {@code java.util.concurrent.atomic} wrappers.</li>
  *   <li>{@link AbstractOptionalType} &mdash; {@code Optional}/{@code Nullable} containers.</li>
- *   <li>{@link AbstractTupleType} &mdash; {@code TupleN} types.</li>
+ *   <li>{@code AbstractTupleType} &mdash; {@code TupleN} types.</li>
  * </ul>
  *
  * @param <T> the Java type that this {@code Type} represents
@@ -180,32 +184,34 @@ public abstract class AbstractType<T> implements Type<T> {
             final int index = typeName.indexOf('<');
             final String tmpTypeName = index > 0 ? typeName.substring(0, index) : typeName;
 
-            try {
-                final Class<?> cls = ClassUtil.forName(tmpTypeName);
+            if (tmpTypeName.indexOf('(') < 0) {
+                try {
+                    final Class<?> cls = ClassUtil.forName(tmpTypeName);
 
-                //noinspection ConstantValue
-                if (cls != null) {
-                    final String simpleClassName = ClassUtil.getSimpleClassName(cls);
-                    final Class<?> simpleNameClass = ClassUtil.forName(simpleClassName);
+                    //noinspection ConstantValue
+                    if (cls != null) {
+                        final String simpleClassName = ClassUtil.getSimpleClassName(cls);
+                        final Class<?> simpleNameClass = ClassUtil.forName(simpleClassName);
 
-                    // name() is written as type information and read back by name, so a public class is shortened only
-                    // when the short form resolves to this very class: "Entry" is java.util.Map.Entry, not
-                    // com.landawn.abacus.util.Multiset.Entry, and "Runnable" is java.lang.Runnable, not
-                    // com.landawn.abacus.util.function.Runnable. A non-public class (an implementation class met only
-                    // as a runtime class) keeps the short form a reader can construct: the java.util.Arrays.ArrayList
-                    // of Arrays.asList is named "ArrayList<...>" and read back as a java.util.ArrayList, while its own
-                    // name has no constructor a reader could use.
-                    if (simpleNameClass == cls || !Modifier.isPublic(cls.getModifiers())) {
-                        simpleName = simpleClassName + (index > 0 ? typeName.substring(index) : Strings.EMPTY);
+                        // name() is written as type information and read back by name, so a public class is shortened only
+                        // when the short form resolves to this very class: "Entry" is java.util.Map.Entry, not
+                        // com.landawn.abacus.util.Multiset.Entry, and "Runnable" is java.lang.Runnable, not
+                        // com.landawn.abacus.util.function.Runnable. A non-public class (an implementation class met only
+                        // as a runtime class) keeps the short form a reader can construct: the java.util.Arrays.ArrayList
+                        // of Arrays.asList is named "ArrayList<...>" and read back as a java.util.ArrayList, while its own
+                        // name has no constructor a reader could use.
+                        if (simpleNameClass == cls || !Modifier.isPublic(cls.getModifiers())) {
+                            simpleName = simpleClassName + (index > 0 ? typeName.substring(index) : Strings.EMPTY);
+                        }
                     }
+                } catch (final Exception e) {
+                    // ignore;
                 }
-            } catch (final Exception e) {
-                // ignore;
             }
         }
 
         name = simpleName;
-        xmlName = name.replace("<", "&lt;").replace(">", "&gt;"); //NOSONAR
+        xmlName = name.indexOf('<') < 0 && name.indexOf('>') < 0 ? name : name.replace("<", "&lt;").replace(">", "&gt;"); //NOSONAR
     }
 
     /**
@@ -802,7 +808,7 @@ public abstract class AbstractType<T> implements Type<T> {
     /**
      * Converts a region of a character array to a value of this type.
      * <p>
-     * Default implementation builds a {@link String} from the {@code [offset, offset+len)}
+     * Default implementation builds a {@link String} from the {@code [offset, offset + length)}
      * range of {@code cbuf} and delegates to {@link #valueOf(String)}.
      * If {@code cbuf} is {@code null}, this method delegates to {@code valueOf((String) null)}.
      * </p>
@@ -812,7 +818,7 @@ public abstract class AbstractType<T> implements Type<T> {
      * @param length the number of characters to read
      * @return the converted value
      * @throws IndexOutOfBoundsException if {@code cbuf} is non-null and {@code offset} or {@code length} is negative or
-     *         {@code offset + len > cbuf.length}
+     *         {@code offset + length > cbuf.length}
      */
     @Override
     public T valueOf(final char[] cbuf, final int offset, final int length) throws IndexOutOfBoundsException {
@@ -1002,17 +1008,25 @@ public abstract class AbstractType<T> implements Type<T> {
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final T x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
+        Objects.requireNonNull(writer);
+
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
         } else {
-            final char ch = config == null ? 0 : config.getStringQuotation();
+            final String str = stringOf(x);
 
-            if (ch == 0) {
-                Utils.writeStringContent(writer, stringOf(x), ch);
+            if (str == null) {
+                writer.write(NULL_CHAR_ARRAY);
             } else {
-                writer.write(ch);
-                Utils.writeStringContent(writer, stringOf(x), ch);
-                writer.write(ch);
+                final char ch = config == null ? 0 : config.getStringQuotation();
+
+                if (ch == 0) {
+                    Utils.writeStringContent(writer, str, ch);
+                } else {
+                    writer.write(ch);
+                    Utils.writeStringContent(writer, str, ch);
+                    writer.write(ch);
+                }
             }
         }
     }
@@ -1110,26 +1124,83 @@ public abstract class AbstractType<T> implements Type<T> {
 
     /**
      * Converts a value to its string representation.
-     * Default implementation uses {@link N#toString(Object)}.
+     * Default implementation uses {@link N#toString(Object)}. A runtime {@code Object[]} value is rendered with the same
+     * text, except that an array nested in itself (directly or through other object arrays) is rendered as
+     * {@code "[...]"} at the repeated position, as {@link #deepToString(Object)} does, instead of overflowing the stack.
      *
      * @param x the value
      * @return the string representation
      */
     @Override
     public String toString(final T x) {
+        // N.toString renders each element of an Object[] through N.toString again, with no visited set, so an array that
+        // contains itself threw StackOverflowError. An Object[] is rendered here element by element with exactly the
+        // same text (N.toString per element), and nested Object[] elements are tracked on the current path the way
+        // N.deepToString tracks them, a repeated one printing "[...]". Other values keep N.toString unchanged.
+        if (x instanceof Object[] a) {
+            final StringBuilder sb = new StringBuilder();
+            appendCycleSafe(sb, a, null);
+            return sb.toString();
+        }
+
         return N.toString(x);
+    }
+
+    // Appends a's N.toString(Object[]) text ("[e1, e2]", "[]" when empty) to sb. Nested Object[] elements are expanded
+    // here rather than by N.toString so that the arrays on the current path (lazily allocated, like N.deepToString's
+    // processedElements) can be checked: an element already on the path is written as "[...]".
+    private static void appendCycleSafe(final StringBuilder sb, final Object[] a, Set<Object> path) {
+        if (path != null) {
+            path.add(a);
+        }
+
+        sb.append('[');
+
+        for (int i = 0, len = a.length; i < len; i++) {
+            if (i > 0) {
+                sb.append(Strings.ELEMENT_SEPARATOR);
+            }
+
+            final Object e = a[i];
+
+            if (e instanceof Object[] nested) {
+                if (path == null) {
+                    path = Collections.newSetFromMap(new IdentityHashMap<>(4));
+                    path.add(a);
+                }
+
+                if (path.contains(nested)) {
+                    sb.append("[...]");
+                } else {
+                    appendCycleSafe(sb, nested, path);
+                }
+            } else {
+                sb.append(N.toString(e));
+            }
+        }
+
+        sb.append(']');
+
+        if (path != null) {
+            path.remove(a);
+        }
     }
 
     /**
      * Converts a value to its deep string representation.
-     * Default implementation delegates to {@link #toString(Object)}.
+     * Default implementation delegates to {@link N#deepToString(Object[])} for runtime {@code Object[]} values
+     * (handling nested and cyclic arrays) and to {@link #toString(Object)} for all other values.
      *
      * @param x the value
      * @return the deep string representation
      */
     @Override
     public String deepToString(final T x) {
-        return toString(x);
+        // Cycle fix: this used to return toString(x), i.e. N.toString, which recursed into a self-referencing Object[]
+        // until StackOverflowError. N.deepToString(Object[]) keeps an identity set of the arrays on the current path and
+        // prints a repeated one as "[...]" (a = {a} renders "[[...]]"); like Arrays.deepToString it renders a non-array
+        // element by its own toString(). Every other value still falls back to toString(x).
+        return x instanceof Object[] a ? N.deepToString(a) : toString(x);
     }
 
     /**
@@ -1159,9 +1230,14 @@ public abstract class AbstractType<T> implements Type<T> {
             return true;
         }
 
+        if (obj instanceof PasswordType) {
+            return obj.equals(this);
+        }
+
         if (obj instanceof AbstractType) {
             final AbstractType<T> another = ((AbstractType<T>) obj);
-            return N.equals(another.name(), this.name()) && N.equals(another.declaringName(), this.declaringName()) && another.javaType().equals(javaType());
+            return N.equals(another.name(), this.name()) && N.equals(another.declaringName(), this.declaringName())
+                    && N.equals(another.javaType(), this.javaType());
         }
 
         return false;
@@ -1276,6 +1352,7 @@ public abstract class AbstractType<T> implements Type<T> {
      *
      * @param dateTime the character sequence to check
      * @return {@code true} if the sequence could represent a millisecond timestamp
+     * @throws NullPointerException if {@code dateTime} is {@code null}
      */
     protected static boolean isPossibleMillis(final CharSequence dateTime) {
         final int len = dateTime.length();
@@ -1299,7 +1376,7 @@ public abstract class AbstractType<T> implements Type<T> {
      * optionally preceded by {@code '+'} or {@code '-'}. Range checking is left to the subsequent long parser.
      * <p>
      * Checking every digit keeps the {@code char[]} readers in step with their {@code String} counterparts:
-     * {@link #parseLong(char[], int, int)} also accepts type suffixes and, for long tokens, hexadecimal
+     * {@link #parseLong(char[], int, int)} also accepts type suffixes and hexadecimal
      * prefixes that {@link Long#parseLong(String)} rejects. Neither form is a decimal millisecond timestamp.
      * </p>
      *
@@ -1307,7 +1384,8 @@ public abstract class AbstractType<T> implements Type<T> {
      * @param offset the starting position within the array
      * @param length the number of characters in the region to inspect
      * @return {@code true} if the character region could represent a millisecond timestamp
-     * @throws IndexOutOfBoundsException if {@code length > 4} and the region {@code [offset, offset + len)} extends
+     * @throws NullPointerException if {@code cbuf} is {@code null} and {@code length > 4}
+     * @throws IndexOutOfBoundsException if {@code length > 4} and the region {@code [offset, offset + length)} extends
      *         outside {@code cbuf}
      */
     protected static boolean isPossibleMillis(final char[] cbuf, final int offset, final int length) throws IndexOutOfBoundsException {
@@ -1450,6 +1528,8 @@ public abstract class AbstractType<T> implements Type<T> {
      * character, or whose value overflows, falls back to {@link Numbers#toInt(String)}; a shorter malformed region is
      * rejected directly. A trailing type suffix ({@code l}, {@code L}, {@code f}, {@code F}, {@code d}, {@code D})
      * is accepted and ignored. Supports an optional leading sign ({@code '+'} or {@code '-'}).
+     * A region that starts, after the optional sign, with a radix prefix ({@code 0x}, {@code 0X} or {@code #}) is
+     * handed whole to {@link Numbers#toInt(String)} at any length.
      * Returns {@code 0} when {@code cbuf} is {@code null} or {@code length == 0}.
      * </p>
      *
@@ -1479,6 +1559,14 @@ public abstract class AbstractType<T> implements Type<T> {
 
         char ch = cbuf[offset + length - 1];
         final int tokenLength = length; // error messages name the whole token, a stripped suffix included
+
+        // Radix-prefixed tokens (0x/0X/#, optionally signed) keep trailing 'F'/'D' as hex digits and leave 'L'/'l' suffix
+        // handling to Numbers.toInt. Bug fix: skipping only the suffix strip still sent a short token ("0x1F", length
+        // 2..9) into the digit-only branch below, which rejected it at 'x'; only tokens long enough for the default
+        // branch reached Numbers.toInt. Defer every radix-prefixed token here, whatever its length.
+        if (AbstractIntegerType.hasRadixPrefix(cbuf, offset, length)) {
+            return Numbers.toInt(new String(cbuf, offset, length));
+        }
 
         if (isNumericTypeSuffix(ch)) {
             length = length - 1; // ignore the suffix
@@ -1569,6 +1657,8 @@ public abstract class AbstractType<T> implements Type<T> {
      * character, or whose value overflows, falls back to {@link Numbers#toLong(String)}; a shorter malformed region is
      * rejected directly. A trailing type suffix ({@code l}, {@code L}, {@code f}, {@code F}, {@code d}, {@code D})
      * is accepted and ignored. Supports an optional leading sign ({@code '+'} or {@code '-'}).
+     * A region that starts, after the optional sign, with a radix prefix ({@code 0x}, {@code 0X} or {@code #}) is
+     * handed whole to {@link Numbers#toLong(String)} at any length.
      * Returns {@code 0L} when {@code cbuf} is {@code null} or {@code length == 0}.
      * </p>
      *
@@ -1598,6 +1688,14 @@ public abstract class AbstractType<T> implements Type<T> {
 
         char ch = cbuf[offset + length - 1];
         final int tokenLength = length; // error messages name the whole token, a stripped suffix included
+
+        // Radix-prefixed tokens (0x/0X/#, optionally signed) keep trailing 'F'/'D' as hex digits and leave 'L'/'l' suffix
+        // handling to Numbers.toLong. Bug fix: skipping only the suffix strip still sent a short token ("0x1F", length
+        // 2..18) into the digit-only branch below, which rejected it at 'x'; only tokens long enough for the default
+        // branch reached Numbers.toLong. Defer every radix-prefixed token here, whatever its length.
+        if (AbstractIntegerType.hasRadixPrefix(cbuf, offset, length)) {
+            return Numbers.toLong(new String(cbuf, offset, length));
+        }
 
         if (isNumericTypeSuffix(ch)) {
             length = length - 1; // ignore the suffix
@@ -1751,7 +1849,8 @@ public abstract class AbstractType<T> implements Type<T> {
      * @param offset the index of the first character of the region
      * @param length the length of the region
      * @return {@link Boolean#TRUE} or {@link Boolean#FALSE}, or {@code null} if the region is none of the accepted texts
-     * @throws IndexOutOfBoundsException if the region is not inside {@code cbuf}
+     * @throws IndexOutOfBoundsException if matching a candidate token length (1, 2, 4, or 5) reads outside {@code cbuf}
+     *         (non-matching lengths or short-circuited mismatches return {@code null}, leaving full bounds validation to the caller)
      */
     static Boolean booleanToken(final char[] cbuf, final int offset, final int length) throws IndexOutOfBoundsException {
         switch (length) {
@@ -1876,7 +1975,7 @@ public abstract class AbstractType<T> implements Type<T> {
      * @param value the rejected number or text
      * @return a short, single-line description of {@code value}
      */
-    private static String describeForMessage(final Object value) {
+    static String describeForMessage(final Object value) {
         if (value instanceof BigInteger bigInteger && bigInteger.bitLength() > MAX_NUMBER_BITS_IN_MESSAGE) {
             return "BigInteger[signum=" + bigInteger.signum() + ", bitLength=" + bigInteger.bitLength() + "]";
         } else if (value instanceof BigDecimal bigDecimal && bigDecimal.unscaledValue().bitLength() > MAX_NUMBER_BITS_IN_MESSAGE) {
@@ -2063,8 +2162,8 @@ public abstract class AbstractType<T> implements Type<T> {
      * Calculates a buffer size for string operations, capped at {@link Integer#MAX_VALUE}.
      * <p>
      * Prevents integer overflow by clamping the result when {@code length * elementPlusDelimiterLen}
-     * would exceed {@link Integer#MAX_VALUE}. Returns {@code 0} when
-     * {@code elementPlusDelimiterLen} is {@code 0}.
+     * would exceed {@link Integer#MAX_VALUE}. Returns {@code 0} when either
+     * {@code length} or {@code elementPlusDelimiterLen} is non-positive.
      * </p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -2085,10 +2184,10 @@ public abstract class AbstractType<T> implements Type<T> {
      * @param length the number of elements
      * @param elementPlusDelimiterLen the length of each element plus delimiter
      * @return the calculated buffer size, capped at {@link Integer#MAX_VALUE}, or {@code 0} if
-     *         {@code elementPlusDelimiterLen} is {@code 0}
+     *         {@code length} or {@code elementPlusDelimiterLen} is {@code <= 0}
      */
     protected static int calculateBufferSize(final int length, final int elementPlusDelimiterLen) {
-        if (elementPlusDelimiterLen == 0) {
+        if (length <= 0 || elementPlusDelimiterLen <= 0) {
             return 0;
         }
 

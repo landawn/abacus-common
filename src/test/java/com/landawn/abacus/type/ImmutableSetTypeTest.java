@@ -149,4 +149,12 @@ public class ImmutableSetTypeTest extends TestBase {
     public void testImmutableSetTypeIsParameterized() {
         assertTrue(new ImmutableSetType("String").isParameterizedType());
     }
+
+    @Test
+    public void testValueOfPreservesJsonEncounterOrderAndEmptySingleton() {
+        final ImmutableSet<String> parsed = type.valueOf("[\"z\", \"a\", \"m\", \"b\"]");
+        org.junit.jupiter.api.Assertions.assertEquals(java.util.List.of("z", "a", "m", "b"), new java.util.ArrayList<>(parsed));
+        assertTrue(parsed.spliterator().hasCharacteristics(java.util.Spliterator.ORDERED));
+        org.junit.jupiter.api.Assertions.assertSame(ImmutableSet.empty(), type.valueOf("[ ]"));
+    }
 }

@@ -147,6 +147,39 @@ public class JdkOptionalDoubleType extends AbstractOptionalType<OptionalDouble> 
     }
 
     /**
+     * Converts an object to an {@link OptionalDouble}.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return an {@code OptionalDouble} containing the converted value, or {@link OptionalDouble#empty()} if {@code obj} is
+     *         {@code null}, an empty optional/nullable, a wrapper holding {@code null}, or converts to an empty string
+     * @throws NumberFormatException if the string representation of {@code obj} cannot be parsed as a {@code double}
+     */
+    @Override
+    public OptionalDouble valueOf(final Object obj) throws NumberFormatException {
+        if (obj == null) {
+            return OptionalDouble.empty();
+        } else if (obj instanceof OptionalDouble opt) {
+            return opt;
+        }
+
+        final Object val = Utils.unwrapValue(obj);
+
+        if (val == Utils.EMPTY_WRAPPER || val == null) {
+            return OptionalDouble.empty();
+        }
+
+        final Object unwrapped = val == Utils.NOT_A_WRAPPER ? obj : val;
+
+        if (unwrapped instanceof Double || unwrapped instanceof Integer || unwrapped instanceof Short || unwrapped instanceof Byte) {
+            return OptionalDouble.of(((Number) unwrapped).doubleValue());
+        } else if (unwrapped instanceof String str) {
+            return valueOf(str);
+        }
+
+        return super.valueOf(unwrapped);
+    }
+
+    /**
      * Retrieves an OptionalDouble value from the specified column in a ResultSet.
      * If the column value is {@code null}, returns an empty OptionalDouble.
      * Otherwise, converts the value to double and wraps it in OptionalDouble.

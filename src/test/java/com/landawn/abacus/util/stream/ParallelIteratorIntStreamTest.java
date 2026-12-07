@@ -7,25 +7,44 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
+import java.util.function.BinaryOperator;
+import java.util.function.BooleanSupplier;
+import java.util.function.Function;
+import java.util.function.Supplier;
+import java.util.stream.Collector;
 import java.util.stream.Collectors;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.util.AsyncExecutor;
 import com.landawn.abacus.util.IntIterator;
 import com.landawn.abacus.util.IntList;
+import com.landawn.abacus.util.LongIterator;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.u.OptionalInt;
 import com.landawn.abacus.util.function.IntBinaryOperator;
 import com.landawn.abacus.util.function.IntConsumer;
@@ -1199,6 +1218,7 @@ public class ParallelIteratorIntStreamTest extends TestBase {
     public void testCollectWorkerContainersReceiveInterleavedElements() {
         final CountDownLatch secondTaken = new CountDownLatch(1);
         final CountDownLatch thirdTaken = new CountDownLatch(1);
+        final CountDownLatch fourthTaken = new CountDownLatch(1);
 
         final com.landawn.abacus.util.IntList result = IntStream.of(com.landawn.abacus.util.IntIterator.of(0, 1, 2, 3))
                 .parallel(2)
@@ -1211,8 +1231,13 @@ public class ParallelIteratorIntStreamTest extends TestBase {
                         } else if (e == 1) {
                             secondTaken.countDown();
                             assertTrue(thirdTaken.await(5, TimeUnit.SECONDS));
+                            // Keep holding 1 until 3 was taken as well: otherwise this worker and its sibling race for
+                            // the last element and the result depends on scheduling.
+                            assertTrue(fourthTaken.await(5, TimeUnit.SECONDS));
                         } else if (e == 2) {
                             thirdTaken.countDown();
+                        } else if (e == 3) {
+                            fourthTaken.countDown();
                         }
                     } catch (final InterruptedException ex) {
                         Thread.currentThread().interrupt();
@@ -1429,5 +1454,710 @@ public class ParallelIteratorIntStreamTest extends TestBase {
     public void testParallelFlatMapWithNullMappedStreams() {
         final int[] r = par(1, 2, 3).flatMap(x -> x == 2 ? null : IntStream.of(x, x)).sorted().toArray();
         assertArrayEquals(new int[] { 1, 1, 3, 3 }, r);
+    }
+
+    @Test
+    public void testFlatMapArrayEarlyCloseWhileWorkersActive() {
+        final int[] source = new int[40];
+        for (int i = 0; i < source.length; i++) {
+            source[i] = i + 1;
+        }
+
+        for (int round = 0; round < 20; round++) {
+            final AtomicBoolean closed = new AtomicBoolean(false);
+            final IntStream stream = new ParallelIteratorIntStream(IntIterator.of(source), false, 4, SplitStrategy.ITERATOR, null, true, null)
+                    .onClose(() -> closed.set(true))
+                    .flatMapArray(v -> {
+                        final int[] arr = new int[128];
+                        Arrays.fill(arr, v);
+                        return arr;
+                    });
+
+            final IntIterator iter = stream.iterator();
+            assertTrue(iter.hasNext());
+            iter.nextInt();
+            stream.close();
+
+            while (iter.hasNext()) {
+                iter.nextInt();
+            }
+
+            assertTrue(closed.get());
+        }
+    }
+
+    @Test
+    public void testZipWithPropagatesCancelUncompletedThreads() throws InterruptedException {
+        assertZipWithCancelsBlockedWorker(0);
+        assertZipWithCancelsBlockedWorker(1);
+        assertZipWithCancelsBlockedWorker(2);
+        assertZipWithCancelsBlockedWorker(3);
+    }
+
+    private static void assertZipWithCancelsBlockedWorker(final int overload) throws InterruptedException {
+        final CountDownLatch workerBlocked = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final CountDownLatch workerInterrupted = new CountDownLatch(1);
+
+        final IntStream a = new ParallelIteratorIntStream(IntIterator.of(1, 2), false, 2, SplitStrategy.ITERATOR, null, true, null);
+        final IntStream zipped;
+
+        if (overload == 0) {
+            zipped = a.zipWith(IntStream.of(10, 20), (x, y) -> blockOnSecondInt(x, x + y, workerBlocked, release, workerInterrupted));
+        } else if (overload == 1) {
+            zipped = a.zipWith(IntStream.of(10, 20), IntStream.of(100, 200),
+                    (x, y, z) -> blockOnSecondInt(x, x + y + z, workerBlocked, release, workerInterrupted));
+        } else if (overload == 2) {
+            zipped = a.zipWith(IntStream.of(10), 0, 99, (x, y) -> blockOnSecondInt(x, x + y, workerBlocked, release, workerInterrupted));
+        } else {
+            zipped = a.zipWith(IntStream.of(10), IntStream.of(100), 0, 99, 999,
+                    (x, y, z) -> blockOnSecondInt(x, x + y + z, workerBlocked, release, workerInterrupted));
+        }
+
+        try {
+            final IntIterator iter = zipped.iterator();
+            assertTrue(iter.hasNext());
+            iter.nextInt();
+            assertTrue(workerBlocked.await(5, TimeUnit.SECONDS), "Timed out waiting for blocked zip worker (overload " + overload + ")");
+
+            zipped.close();
+            assertTrue(workerInterrupted.await(5, TimeUnit.SECONDS), "Blocked zip worker should be interrupted on close (overload " + overload + ")");
+        } finally {
+            release.countDown();
+            zipped.close();
+        }
+    }
+
+    private static int blockOnSecondInt(final int x, final int result, final CountDownLatch workerBlocked, final CountDownLatch release,
+            final CountDownLatch workerInterrupted) {
+        if (x == 2) {
+            workerBlocked.countDown();
+            try {
+                release.await(10, TimeUnit.SECONDS);
+            } catch (final InterruptedException e) {
+                workerInterrupted.countDown();
+                Thread.currentThread().interrupt();
+            }
+        }
+        return result;
+    }
+
+    @Test
+    public void testToMapParallelErrorPathsAndCheckedExceptions() {
+        final AtomicBoolean closedOnKeyEx = new AtomicBoolean(false);
+        final Throwables.IntFunction<String, IOException> failingKeyMapper = v -> {
+            if (v == 3) {
+                throw new IOException("key io failure");
+            }
+            return "k" + v;
+        };
+        final IOException keyEx = assertThrows(IOException.class,
+                () -> createIntStream(1, 2, 3, 4).onClose(() -> closedOnKeyEx.set(true)).toMap(failingKeyMapper, v -> v, Integer::sum, HashMap::new));
+        assertEquals("key io failure", keyEx.getMessage());
+        assertTrue(closedOnKeyEx.get());
+
+        final AtomicBoolean closedOnValueEx = new AtomicBoolean(false);
+        final Throwables.IntFunction<Integer, IOException> failingValueMapper = v -> {
+            if (v == 2) {
+                throw new IOException("value io failure");
+            }
+            return v;
+        };
+        final IOException valueEx = assertThrows(IOException.class,
+                () -> createIntStream(1, 2, 3, 4).onClose(() -> closedOnValueEx.set(true)).toMap(v -> "k" + v, failingValueMapper, Integer::sum, HashMap::new));
+        assertEquals("value io failure", valueEx.getMessage());
+        assertTrue(closedOnValueEx.get());
+
+        final AtomicBoolean closedOnNullMap = new AtomicBoolean(false);
+        assertThrows(NullPointerException.class, () -> createIntStream(1, 2, 3, 4).onClose(() -> closedOnNullMap.set(true))
+                .toMap(v -> "k" + v, v -> v, Integer::sum, () -> (HashMap<String, Integer>) null));
+        assertTrue(closedOnNullMap.get());
+    }
+
+    @Test
+    public void testGroupToParallelErrorPathsAndNullableContainer() {
+        // Downstream collector accessor throwing closes source stream before workers start.
+        final AtomicBoolean closedOnAccessor = new AtomicBoolean(false);
+        final Collector<Integer, Object, Object> throwingCollector = new Collector<>() {
+            @Override
+            public Supplier<Object> supplier() {
+                throw new IllegalStateException("supplier accessor failure");
+            }
+
+            @Override
+            public BiConsumer<Object, Integer> accumulator() {
+                return (a, b) -> {
+                };
+            }
+
+            @Override
+            public BinaryOperator<Object> combiner() {
+                return (a, b) -> a;
+            }
+
+            @Override
+            public Function<Object, Object> finisher() {
+                return Function.identity();
+            }
+
+            @Override
+            public Set<Characteristics> characteristics() {
+                return Collections.emptySet();
+            }
+        };
+
+        final IllegalStateException accessorEx = assertThrows(IllegalStateException.class,
+                () -> createIntStream(1, 2, 3, 4).onClose(() -> closedOnAccessor.set(true)).groupTo(v -> "k" + v, throwingCollector, HashMap::new));
+        assertEquals("supplier accessor failure", accessorEx.getMessage());
+        assertTrue(closedOnAccessor.get());
+
+        // Null mapFactory result closes source stream.
+        final AtomicBoolean closedOnNullMap = new AtomicBoolean(false);
+        assertThrows(NullPointerException.class, () -> createIntStream(1, 2, 3, 4).onClose(() -> closedOnNullMap.set(true))
+                .groupTo(v -> "k" + v, Collectors.toList(), () -> (HashMap<String, List<Integer>>) null));
+        assertTrue(closedOnNullMap.get());
+
+        // Null keyMapper result in parallel mode groups under the null key and closes source stream.
+        final AtomicBoolean closedOnNullKey = new AtomicBoolean(false);
+        // (round 12, D1): a null key is permitted now (was NullPointerException); the source stream is still closed.
+        final Map<String, List<Integer>> nullKeyGroups = createIntStream(1, 2, 3, 4).onClose(() -> closedOnNullKey.set(true))
+                .groupTo(v -> v == 2 ? null : "k" + v, Collectors.toList(), HashMap::new);
+        assertEquals(Arrays.asList(2), nullKeyGroups.get(null));
+        assertEquals(4, nullKeyGroups.size());
+        assertTrue(closedOnNullKey.get());
+
+        // Checked exception from keyMapper propagates and closes source stream.
+        final AtomicBoolean closedOnCheckedEx = new AtomicBoolean(false);
+        final Throwables.IntFunction<String, IOException> checkedKeyMapper = v -> {
+            if (v == 3) {
+                throw new IOException("groupTo key io failure");
+            }
+            return "k" + v;
+        };
+        final IOException checkedEx = assertThrows(IOException.class,
+                () -> createIntStream(1, 2, 3, 4).onClose(() -> closedOnCheckedEx.set(true)).groupTo(checkedKeyMapper, Collectors.toList(), HashMap::new));
+        assertEquals("groupTo key io failure", checkedEx.getMessage());
+        assertTrue(closedOnCheckedEx.get());
+
+        // Nullable downstream container with non-IDENTITY_FINISH finisher works across parallel workers.
+        final AtomicInteger supplierCalls = new AtomicInteger();
+        final AtomicInteger accumulatedCount = new AtomicInteger();
+        final Collector<Integer, Object, String> nullableContainerCollector = Collector.of(() -> {
+            supplierCalls.incrementAndGet();
+            return null;
+        }, (acc, val) -> accumulatedCount.incrementAndGet(), (left, right) -> null, acc -> "count=" + accumulatedCount.get());
+
+        final int[] many = new int[40];
+        for (int i = 0; i < many.length; i++) {
+            many[i] = i + 1;
+        }
+        final Map<String, String> grouped = createIntStream(many).groupTo(v -> "all", nullableContainerCollector, HashMap::new);
+        assertEquals("count=40", grouped.get("all"));
+        // As in r144 (and the JDK groupingBy), a null container is requested again for every element of the key.
+        assertEquals(many.length, supplierCalls.get(), "Supplier is invoked again for every element while it returns null");
+    }
+
+    // mode 0: mapped.iteratorEx() throws; mode 1: the mapped iterator's hasNext() throws; mode 2: its nextXxx() throws.
+    // In every case the worker must close the mapped stream at once instead of leaving it to the outer close().
+    @Test
+    public void testFlatMapAndFlatMapToLongObjCloseMappedStreamOnFailure() {
+        for (final int mode : new int[] { 0, 1, 2 }) {
+            {
+                final AtomicBoolean innerClosed = new AtomicBoolean(false);
+                final IllegalStateException primary = new IllegalStateException("int flatMap boom mode=" + mode);
+                final IntStream outer = new ParallelIteratorIntStream(IntIterator.of(1, 2), false, 2, SplitStrategy.ITERATOR, null, false, null).flatMap(v -> {
+                    if (v != 1) {
+                        return IntStream.empty();
+                    }
+
+                    final IntStream child;
+                    if (mode == 0) {
+                        child = new IteratorIntStream(IntIterator.of(10)) {
+                            @Override
+                            IntIteratorEx iteratorEx() {
+                                throw primary;
+                            }
+                        };
+                    } else {
+                        child = IntStream.of(new IntIterator() {
+                            @Override
+                            public boolean hasNext() {
+                                if (mode == 1) {
+                                    throw primary;
+                                }
+                                return true;
+                            }
+
+                            @Override
+                            public int nextInt() {
+                                throw primary;
+                            }
+                        });
+                    }
+
+                    return child.onClose(() -> innerClosed.set(true));
+                });
+
+                assertMappedStreamClosedOnFailure("flatMap mode=" + mode, primary, innerClosed, () -> {
+                    final IntIterator it = outer.iterator();
+                    while (it.hasNext()) {
+                        it.nextInt();
+                    }
+                }, outer::close);
+            }
+
+            {
+                final AtomicBoolean innerClosed = new AtomicBoolean(false);
+                final IllegalStateException primary = new IllegalStateException("int flatMapToLong boom mode=" + mode);
+                final LongStream outer = new ParallelIteratorIntStream(IntIterator.of(1, 2), false, 2, SplitStrategy.ITERATOR, null, false, null)
+                        .flatMapToLong(v -> {
+                            if (v != 1) {
+                                return LongStream.empty();
+                            }
+
+                            final LongStream child;
+                            if (mode == 0) {
+                                child = new IteratorLongStream(LongIterator.of(10L)) {
+                                    @Override
+                                    LongIteratorEx iteratorEx() {
+                                        throw primary;
+                                    }
+                                };
+                            } else {
+                                child = LongStream.of(new LongIterator() {
+                                    @Override
+                                    public boolean hasNext() {
+                                        if (mode == 1) {
+                                            throw primary;
+                                        }
+                                        return true;
+                                    }
+
+                                    @Override
+                                    public long nextLong() {
+                                        throw primary;
+                                    }
+                                });
+                            }
+
+                            return child.onClose(() -> innerClosed.set(true));
+                        });
+
+                assertMappedStreamClosedOnFailure("flatMapToLong mode=" + mode, primary, innerClosed, () -> {
+                    final LongIterator it = outer.iterator();
+                    while (it.hasNext()) {
+                        it.nextLong();
+                    }
+                }, outer::close);
+            }
+
+            if (mode != 0) {
+                final AtomicBoolean innerClosed = new AtomicBoolean(false);
+                final IllegalStateException primary = new IllegalStateException("int flatMapToObj boom mode=" + mode);
+                final Stream<String> outer = new ParallelIteratorIntStream(IntIterator.of(1, 2), false, 2, SplitStrategy.ITERATOR, null, false, null)
+                        .flatMapToObj(v -> {
+                            if (v != 1) {
+                                return Stream.<String> empty();
+                            }
+
+                            return Stream.of(new Iterator<String>() {
+                                @Override
+                                public boolean hasNext() {
+                                    if (mode == 1) {
+                                        throw primary;
+                                    }
+                                    return true;
+                                }
+
+                                @Override
+                                public String next() {
+                                    throw primary;
+                                }
+                            }).onClose(() -> innerClosed.set(true));
+                        });
+
+                assertMappedStreamClosedOnFailure("flatMapToObj mode=" + mode, primary, innerClosed, () -> {
+                    final Iterator<String> it = outer.iterator();
+                    while (it.hasNext()) {
+                        it.next();
+                    }
+                }, outer::close);
+            }
+        }
+    }
+
+    private static void assertMappedStreamClosedOnFailure(final String label, final RuntimeException primary, final AtomicBoolean innerClosed,
+            final Runnable drain, final Runnable closeOuter) {
+        try {
+            final RuntimeException thrown = assertThrows(RuntimeException.class, drain::run);
+            assertSame(primary, thrown, label);
+            // Checked before the outer stream is closed: the failing worker itself must have closed the mapped stream.
+            assertTrue(innerClosed.get(), "Mapped stream must be closed immediately on failure: " + label);
+        } finally {
+            closeOuter.run();
+        }
+    }
+
+    // closeResource() runs while both workers are still inside mapper.apply(...): the streams they then return can no longer
+    // be adopted, so each worker must close its own one and stop - it must not go back to the source for another element.
+    @Test
+    public void testFlatMapRejectedAdoptClosesMappedStreamAndStopsPullingSource() throws InterruptedException {
+        final AtomicInteger pulled = new AtomicInteger();
+        final IntIterator source = new IntIterator() {
+            private int cursor = 0;
+
+            @Override
+            public boolean hasNext() {
+                return cursor < 1000;
+            }
+
+            @Override
+            public int nextInt() {
+                pulled.incrementAndGet();
+                return ++cursor;
+            }
+        };
+
+        final CountDownLatch mappersBlocked = new CountDownLatch(2);
+        final CountDownLatch release = new CountDownLatch(1);
+        final CountDownLatch lateClosed = new CountDownLatch(2);
+        final AtomicInteger lateOpened = new AtomicInteger();
+
+        final IntStream outer = new ParallelIteratorIntStream(source, false, 2, SplitStrategy.ITERATOR, null, false, null).flatMap(v -> {
+            if (v == 1) {
+                return IntStream.of(100);
+            }
+
+            mappersBlocked.countDown();
+
+            try {
+                release.await(10, TimeUnit.SECONDS);
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+
+            lateOpened.incrementAndGet();
+            return IntStream.of(v).onClose(lateClosed::countDown);
+        });
+
+        try {
+            final IntIterator iter = outer.iterator();
+            assertTrue(iter.hasNext());
+            assertEquals(100, iter.nextInt());
+            assertTrue(mappersBlocked.await(5, TimeUnit.SECONDS), "Timed out waiting for both workers to block inside the mapper");
+            assertEquals(3, pulled.get());
+
+            outer.close();
+            release.countDown();
+
+            assertTrue(lateClosed.await(5, TimeUnit.SECONDS), "A mapped stream returned after close must be closed by the worker that created it");
+            Thread.sleep(100); // only gives a wrongly continuing worker time to show itself; correct code never pulls again
+            assertEquals(2, lateOpened.get());
+            assertEquals(3, pulled.get(), "Workers must not pull further source elements after a rejected adoption");
+        } finally {
+            release.countDown();
+            outer.close();
+        }
+    }
+
+    /**
+     * Parallel takeWhile re-checks {@code hasMore} after it gets the source monitor. Worker B passes the unsynchronized
+     * check and then blocks on the monitor (held by this test) while worker A's predicate rejects element 1 and ends the
+     * stream. When B gets the monitor it must stop without pulling (and emitting) another source element.
+     */
+    @Test
+    @Timeout(30)
+    public void testTakeWhileWorkerBlockedOnSourceDoesNotPullAfterBoundary() throws Exception {
+        final AtomicInteger pulled = new AtomicInteger();
+        final IntIteratorEx source = new IntIteratorEx() {
+            private int cursor = 0;
+
+            @Override
+            public boolean hasNext() {
+                return cursor < 10;
+            }
+
+            @Override
+            public int nextInt() {
+                pulled.incrementAndGet();
+                return ++cursor;
+            }
+        };
+
+        final CountDownLatch aInPredicate = new CountDownLatch(1);
+        final CountDownLatch bInPredicate = new CountDownLatch(1);
+        final CountDownLatch releaseA = new CountDownLatch(1);
+        final CountDownLatch releaseB = new CountDownLatch(1);
+        final AtomicReference<Thread> threadA = new AtomicReference<>();
+        final AtomicReference<Thread> threadB = new AtomicReference<>();
+        final AtomicBoolean aPredicateReturned = new AtomicBoolean();
+        final ExecutorService workerPool = Executors.newFixedThreadPool(2);
+        final ExecutorService consumerPool = Executors.newSingleThreadExecutor();
+
+        try {
+            final IntStream taken = new ParallelIteratorIntStream(source, false, 2, SplitStrategy.ITERATOR, new AsyncExecutor(workerPool), false, null)
+                    .takeWhile(v -> {
+                        if (v == 1) {
+                            threadA.set(Thread.currentThread());
+                            aInPredicate.countDown();
+                            awaitLatch(releaseA);
+                            aPredicateReturned.set(true);
+                            return false;
+                        } else if (v == 2) {
+                            threadB.set(Thread.currentThread());
+                            bInPredicate.countDown();
+                            awaitLatch(releaseB);
+                        }
+
+                        return true;
+                    });
+
+            final Future<int[]> result = consumerPool.submit(() -> taken.toArray());
+
+            assertTrue(aInPredicate.await(5, TimeUnit.SECONDS), "Timed out waiting for the worker that takes element 1");
+            assertTrue(bInPredicate.await(5, TimeUnit.SECONDS), "Timed out waiting for the worker that takes element 2");
+            assertEquals(2, pulled.get());
+
+            synchronized (source) {
+                // B emits 2 and comes back for another element: it passes the hasMore check and blocks on this monitor.
+                releaseB.countDown();
+                waitUntil(() -> threadB.get().getState() == Thread.State.BLOCKED, "worker B blocked on the source monitor");
+
+                // A rejects 1, which ends the stream; A's task has finished once its pool thread is idle again.
+                releaseA.countDown();
+                waitUntil(
+                        () -> aPredicateReturned.get()
+                                && (threadA.get().getState() == Thread.State.WAITING || threadA.get().getState() == Thread.State.TIMED_WAITING),
+                        "worker A finished after rejecting element 1");
+            }
+
+            final int[] values = result.get(10, TimeUnit.SECONDS);
+
+            assertEquals(2, pulled.get(), "A worker that waited for the source monitor while the boundary was found must not pull another element");
+            assertArrayEquals(new int[] { 2 }, values);
+        } finally {
+            releaseA.countDown();
+            releaseB.countDown();
+            workerPool.shutdownNow();
+            consumerPool.shutdownNow();
+        }
+    }
+
+    private static void awaitLatch(final CountDownLatch latch) {
+        try {
+            if (!latch.await(10, TimeUnit.SECONDS)) {
+                throw new AssertionError("Timed out waiting for the test to release the worker");
+            }
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("Interrupted while waiting for the test to release the worker", e);
+        }
+    }
+
+    private static void waitUntil(final BooleanSupplier condition, final String what) throws InterruptedException {
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+
+        while (!condition.getAsBoolean()) {
+            if (System.nanoTime() > deadline) {
+                throw new AssertionError("Timed out waiting for: " + what);
+            }
+
+            Thread.sleep(1);
+        }
+    }
+
+    @Test
+    public void testWave7Fixes_infiniteWorkersStopOnCloseAndFailureAndZipWithInlineExecutor() throws Exception {
+        // All 4 zipWith overloads complete without deadlocking on Runnable::run inline executor when > queue capacity
+        final int n = 250;
+        final int[] data = new int[n];
+        for (int i = 0; i < n; i++) {
+            data[i] = i;
+        }
+        assertEquals(n, IntStream.of(IntIterator.of(data)).parallel(2, Runnable::run).zipWith(IntStream.of(IntIterator.of(data)), Integer::sum).count());
+        assertEquals(n,
+                IntStream.of(IntIterator.of(data))
+                        .parallel(2, Runnable::run)
+                        .zipWith(IntStream.of(IntIterator.of(data)), IntStream.of(IntIterator.of(data)), (a, b, c) -> a + b + c)
+                        .count());
+        assertEquals(n,
+                IntStream.of(IntIterator.of(new int[] { 1 }))
+                        .parallel(2, Runnable::run)
+                        .zipWith(IntStream.of(IntIterator.of(data)), 0, 0, Integer::sum)
+                        .count());
+        assertEquals(n,
+                IntStream.of(IntIterator.of(new int[] { 1 }))
+                        .parallel(2, Runnable::run)
+                        .zipWith(IntStream.of(IntIterator.of(new int[] { 2, 3 })), IntStream.of(IntIterator.of(data)), 0, 0, 0, (a, b, c) -> a + b + c)
+                        .count());
+
+        // Infinite filter / flatMapArray / flatMap terminate workers promptly on early first() close (no leaked spinning thread!)
+        final java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(4);
+        try {
+            final java.util.concurrent.atomic.AtomicBoolean once = new java.util.concurrent.atomic.AtomicBoolean(true);
+            assertEquals(1, IntStream.generate(() -> once.compareAndSet(true, false) ? 1 : 0).parallel(2, pool).filter(v -> v == 1).first().get());
+
+            final java.util.concurrent.atomic.AtomicBoolean onceArr = new java.util.concurrent.atomic.AtomicBoolean(true);
+            assertEquals(7,
+                    IntStream.generate(() -> onceArr.compareAndSet(true, false) ? 7 : 0)
+                            .parallel(2, pool)
+                            .flatMapArray(v -> v == 7 ? new int[] { 7 } : com.landawn.abacus.util.N.EMPTY_INT_ARRAY)
+                            .first()
+                            .get());
+
+            final java.util.concurrent.atomic.AtomicBoolean onceFail = new java.util.concurrent.atomic.AtomicBoolean(true);
+            final IntStream failingFlatMap = IntStream.generate(() -> 1).parallel(2, pool).flatMap(v -> {
+                if (onceFail.compareAndSet(true, false)) {
+                    throw new RuntimeException("worker boom");
+                }
+                return IntStream.empty();
+            });
+            assertThrows(RuntimeException.class, () -> failingFlatMap.iterator().hasNext());
+
+            pool.shutdown();
+            assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS), "Workers on infinite parallel iterator stages must stop promptly on close/failure");
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testDropWhileFailureAndFlatMapCloseAndCollectionFailureStopWorkers() throws Exception {
+        final ExecutorService pool = Executors.newFixedThreadPool(4);
+        try {
+            // 1. dropWhile predicate failure stops sibling workers; early first() stops workers on infinite source
+            final java.util.concurrent.atomic.AtomicInteger laterTests = new java.util.concurrent.atomic.AtomicInteger();
+            final IntStream sDrop = IntStream.of(com.landawn.abacus.util.IntIterator.of(1, 2, 3, 4, 5, 6, 7, 8)).parallel(4, pool);
+            assertThrows(RuntimeException.class, () -> sDrop.dropWhile(x -> {
+                if (x == 1) {
+                    throw new RuntimeException("dropWhile boom");
+                }
+                laterTests.incrementAndGet();
+                return x < 3;
+            }).first());
+            assertEquals(0, laterTests.get());
+
+            final java.util.concurrent.atomic.AtomicInteger genCount = new java.util.concurrent.atomic.AtomicInteger();
+            assertEquals(5, IntStream.generate(genCount::incrementAndGet).parallel(2, pool).dropWhile(x -> x < 5).first().get());
+
+            // 2. Exhausted mapped sub-stream onClose failure stops workers on infinite generate(...)
+            final java.util.concurrent.atomic.AtomicBoolean onceCloseFail = new java.util.concurrent.atomic.AtomicBoolean(true);
+            final IntStream closeFailStream = IntStream.generate(() -> 1).parallel(2, pool).flatMap(v -> {
+                if (onceCloseFail.compareAndSet(true, false)) {
+                    return IntStream.of(10).onClose(() -> {
+                        throw new IllegalStateException("sub-stream close boom");
+                    });
+                }
+                return IntStream.empty();
+            });
+            assertThrows(IllegalStateException.class, closeFailStream::toArray);
+
+            // 3. Rejected adoption (!mappedStream.adopt(mapped)) when mapped.close() throws leaves worker iterator exhausted
+            final java.util.concurrent.atomic.AtomicReference<IntStream> outerRef = new java.util.concurrent.atomic.AtomicReference<>();
+            final IllegalStateException closeEx = new IllegalStateException("rejected close boom");
+            final IntStream rejectedStream = IntStream.of(com.landawn.abacus.util.IntIterator.of(1, 2, 3)).parallel(1, Runnable::run).flatMap(v -> {
+                outerRef.get().close();
+                return IntStream.of(v).onClose(() -> {
+                    throw closeEx;
+                });
+            });
+            outerRef.set(rejectedStream);
+            final IntIteratorEx workerIter = rejectedStream.iteratorEx();
+            org.junit.jupiter.api.Assertions.assertSame(closeEx, assertThrows(IllegalStateException.class, workerIter::hasNext));
+            assertFalse(workerIter.hasNext());
+
+            // 4. flatmap / flatmapToObj failing Collection.iterator().next() stops sibling workers on infinite source
+            final java.util.concurrent.atomic.AtomicBoolean onceCollFail = new java.util.concurrent.atomic.AtomicBoolean(true);
+            final IntStream failingFlatmap = IntStream.generate(() -> 1).parallel(2, pool).flatmap(v -> {
+                if (onceCollFail.compareAndSet(true, false)) {
+                    return new java.util.AbstractCollection<Integer>() {
+                        @Override
+                        public int size() {
+                            return 1;
+                        }
+
+                        @Override
+                        public java.util.Iterator<Integer> iterator() {
+                            return new java.util.Iterator<Integer>() {
+                                @Override
+                                public boolean hasNext() {
+                                    return true;
+                                }
+
+                                @Override
+                                public Integer next() {
+                                    throw new IllegalStateException("coll next boom");
+                                }
+                            };
+                        }
+                    };
+                }
+                return java.util.Collections.<Integer> emptyList();
+            });
+            assertThrows(IllegalStateException.class, () -> failingFlatmap.iterator().hasNext());
+
+            final java.util.concurrent.atomic.AtomicBoolean onceObjCollFail = new java.util.concurrent.atomic.AtomicBoolean(true);
+            final Stream<String> failingFlatmapToObj = IntStream.generate(() -> 1).parallel(2, pool).<String> flatmapToObj(v -> {
+                if (onceObjCollFail.compareAndSet(true, false)) {
+                    return new java.util.AbstractCollection<String>() {
+                        @Override
+                        public int size() {
+                            return 1;
+                        }
+
+                        @Override
+                        public java.util.Iterator<String> iterator() {
+                            return new java.util.Iterator<String>() {
+                                @Override
+                                public boolean hasNext() {
+                                    return true;
+                                }
+
+                                @Override
+                                public String next() {
+                                    throw new IllegalStateException("obj coll next boom");
+                                }
+                            };
+                        }
+                    };
+                }
+                return java.util.Collections.<String> emptyList();
+            });
+            assertThrows(IllegalStateException.class, () -> failingFlatmapToObj.iterator().hasNext());
+
+            pool.shutdown();
+            assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testFlatMapArrayToObjDirectIndexingAndFailureStop() {
+        final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean();
+        final java.util.List<String> res = IntStream.of(com.landawn.abacus.util.IntIterator.of(1, 2, 3, 4))
+                .onClose(() -> closed.set(true))
+                .parallel(3)
+                .flatMapArrayToObj(v -> v == 2 ? null : (v == 3 ? new String[0] : new String[] { "a" + v, "b" + v }))
+                .toList();
+        java.util.Collections.sort(res);
+        assertEquals(java.util.Arrays.asList("a1", "a4", "b1", "b4"), res);
+        assertTrue(closed.get());
+
+        final java.util.concurrent.atomic.AtomicInteger seq = new java.util.concurrent.atomic.AtomicInteger();
+        // Review 2026-11-28: the mapper fails exactly once, so the other workers stop only because that failure stops them;
+        // a broken stop would drain the bounded source (1,000,000 mapper calls) instead of returning promptly.
+        final java.util.concurrent.atomic.AtomicBoolean failed = new java.util.concurrent.atomic.AtomicBoolean();
+        final java.util.concurrent.atomic.AtomicInteger callsAfterFailure = new java.util.concurrent.atomic.AtomicInteger();
+        assertThrows(IllegalStateException.class, () -> IntStream.generate(seq::incrementAndGet).limit(1_000_000).parallel(3).flatMapArrayToObj(v -> {
+            if (failed.get()) {
+                callsAfterFailure.incrementAndGet();
+            } else if (seq.get() >= 10 && failed.compareAndSet(false, true)) {
+                throw new IllegalStateException("boom");
+            }
+            return new String[0];
+        }).toList());
+        org.junit.jupiter.api.Assertions.assertTrue(failed.get());
+        org.junit.jupiter.api.Assertions.assertTrue(callsAfterFailure.get() < 1000, "mapper calls after the failure: " + callsAfterFailure.get());
     }
 }

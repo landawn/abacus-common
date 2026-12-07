@@ -2934,4 +2934,199 @@ public class DatasetTest extends DatasetTestSupport {
         assertEquals(List.of("id", "name"), dataset.columnNames());
     }
 
+    @Test
+    public void testColumnsArrayValidationAndMutability() {
+        assertThrows(IllegalArgumentException.class, () -> Dataset.columns(null, new Object[0][]));
+
+        Dataset zeroColsFromNull = Dataset.columns(Collections.emptyList(), (Object[][]) null);
+        assertEquals(0, zeroColsFromNull.columnCount());
+        assertEquals(0, zeroColsFromNull.size());
+
+        Dataset zeroColsFromEmpty = Dataset.columns(Collections.emptyList(), new Object[0][]);
+        assertEquals(0, zeroColsFromEmpty.columnCount());
+        assertEquals(0, zeroColsFromEmpty.size());
+
+        assertThrows(IllegalArgumentException.class, () -> Dataset.columns(Arrays.asList("id", "name"), new Object[][] { { 1 } }));
+
+        IllegalArgumentException nullFirst = assertThrows(IllegalArgumentException.class,
+                () -> Dataset.columns(Arrays.asList("id", "name"), new Object[][] { null, { "a" } }));
+        assertTrue(nullFirst.getMessage().contains("columns[0]"));
+
+        IllegalArgumentException nullSecond = assertThrows(IllegalArgumentException.class,
+                () -> Dataset.columns(Arrays.asList("id", "name"), new Object[][] { { 1 }, null }));
+        assertTrue(nullSecond.getMessage().contains("columns[1]"));
+
+        IllegalArgumentException lenMismatch = assertThrows(IllegalArgumentException.class,
+                () -> Dataset.columns(Arrays.asList("id", "name"), new Object[][] { { 1, 2 }, { "Alice" } }));
+        assertTrue(lenMismatch.getMessage().contains("columns[1]"));
+
+        assertThrows(IllegalArgumentException.class, () -> Dataset.columns(Arrays.asList("id", ""), new Object[][] { { 1 }, { "Alice" } }));
+        assertThrows(IllegalArgumentException.class, () -> Dataset.columns(Arrays.asList("id", null), new Object[][] { { 1 }, { "Alice" } }));
+        assertThrows(IllegalArgumentException.class, () -> Dataset.columns(Arrays.asList("id", "id"), new Object[][] { { 1 }, { "Alice" } }));
+
+        Object[] ids = new Object[] { 1, 2 };
+        Object[] names = new Object[] { "Alice", "Bob" };
+        Dataset ds = Dataset.columns(Arrays.asList("id", "name"), new Object[][] { ids, names });
+        ids[0] = 999;
+        assertEquals(1, (Integer) ds.get(0, 0));
+
+        ds.addRow(new Object[] { 3, "Carol" });
+        assertEquals(3, ds.size());
+        ds.removeRow(0);
+        assertEquals(Arrays.asList(2, 3), ds.getColumn("id"));
+    }
+
+    @Test
+    public void testColumnsCollectionValidationAndNonListInput() {
+        assertThrows(IllegalArgumentException.class, () -> Dataset.columns(null, Collections.emptyList()));
+
+        Dataset zeroCols = Dataset.columns(Collections.emptyList(), (Collection<? extends Collection<?>>) null);
+        assertEquals(0, zeroCols.columnCount());
+        assertEquals(0, zeroCols.size());
+
+        IllegalArgumentException nullFirst = assertThrows(IllegalArgumentException.class,
+                () -> Dataset.columns(Arrays.asList("id", "name"), Arrays.asList(null, Arrays.asList("a"))));
+        assertTrue(nullFirst.getMessage().contains("columns[0]"));
+
+        AtomicInteger copyIterations = new AtomicInteger(0);
+        Collection<Integer> trackedCol0 = new java.util.AbstractCollection<>() {
+            @Override
+            public java.util.Iterator<Integer> iterator() {
+                copyIterations.incrementAndGet();
+                return Arrays.asList(1, 2, 3).iterator();
+            }
+
+            @Override
+            public int size() {
+                return 3;
+            }
+        };
+
+        IllegalArgumentException nullSecond = assertThrows(IllegalArgumentException.class,
+                () -> Dataset.columns(Arrays.asList("id", "name"), Arrays.asList(trackedCol0, null)));
+        assertTrue(nullSecond.getMessage().contains("columns[1]"));
+        assertEquals(0, copyIterations.get());
+
+        IllegalArgumentException sizeMismatch = assertThrows(IllegalArgumentException.class,
+                () -> Dataset.columns(Arrays.asList("id", "name"), Arrays.asList(trackedCol0, Arrays.asList("onlyOne"))));
+        assertTrue(sizeMismatch.getMessage().contains("columns[1]"));
+        assertEquals(0, copyIterations.get());
+
+        assertThrows(IllegalArgumentException.class, () -> Dataset.columns(Arrays.asList("id", ""), Arrays.asList(trackedCol0, Arrays.asList("a", "b", "c"))));
+        assertEquals(0, copyIterations.get());
+
+        assertThrows(IllegalArgumentException.class,
+                () -> Dataset.columns(Arrays.asList("id", "id"), Arrays.asList(trackedCol0, Arrays.asList("a", "b", "c"))));
+        assertEquals(0, copyIterations.get());
+
+        Collection<String> colNamesSet = new java.util.LinkedHashSet<>(Arrays.asList("id", "name"));
+        Collection<String> namesSet = new java.util.LinkedHashSet<>(Arrays.asList("Alice", "Bob", "Carol"));
+        Dataset ds = Dataset.columns(colNamesSet, Arrays.asList(trackedCol0, namesSet));
+        assertEquals(1, copyIterations.get());
+        assertEquals(3, ds.size());
+        assertEquals(Arrays.asList(1, 2, 3), ds.getColumn("id"));
+        assertEquals(Arrays.asList("Alice", "Bob", "Carol"), ds.getColumn("name"));
+        ds.addRow(Arrays.asList(4, "Dave"));
+        assertEquals(4, ds.size());
+    }
+
+    @Test
+    public void testRowAccessorDefaultMethodsWithNulls() {
+        Dataset ds = Dataset.rows(Arrays.asList("flag", "ch", "num"), new Object[][] { { true, 'Z', 42 }, { null, null, null } });
+
+        Dataset.Row row0 = ds.row(0);
+        assertFalse(row0.isNull(0));
+        assertFalse(row0.isNull("ch"));
+        assertTrue(row0.getBoolean(0));
+        assertTrue(row0.getBoolean("flag"));
+        assertEquals('Z', row0.getChar(1));
+        assertEquals('Z', row0.getChar("ch"));
+        assertEquals((byte) 42, row0.getByte(2));
+        assertEquals((byte) 42, row0.getByte("num"));
+        assertEquals((short) 42, row0.getShort(2));
+        assertEquals((short) 42, row0.getShort("num"));
+        assertEquals(42, row0.getInt(2));
+        assertEquals(42, row0.getInt("num"));
+        assertEquals(42L, row0.getLong(2));
+        assertEquals(42L, row0.getLong("num"));
+        assertEquals(42.0f, row0.getFloat(2));
+        assertEquals(42.0f, row0.getFloat("num"));
+        assertEquals(42.0d, row0.getDouble(2));
+        assertEquals(42.0d, row0.getDouble("num"));
+        assertArrayEquals(new Object[] { true, 'Z', 42 }, row0.toArray());
+
+        Dataset.Row row1 = ds.row(1);
+        assertTrue(row1.isNull(0));
+        assertTrue(row1.isNull("flag"));
+        assertNull(row1.get(0));
+        assertNull(row1.get("ch"));
+        assertFalse(row1.getBoolean(0));
+        assertFalse(row1.getBoolean("flag"));
+        assertEquals('\0', row1.getChar(1));
+        assertEquals('\0', row1.getChar("ch"));
+        assertEquals((byte) 0, row1.getByte(2));
+        assertEquals((byte) 0, row1.getByte("num"));
+        assertEquals((short) 0, row1.getShort(2));
+        assertEquals((short) 0, row1.getShort("num"));
+        assertEquals(0, row1.getInt(2));
+        assertEquals(0, row1.getInt("num"));
+        assertEquals(0L, row1.getLong(2));
+        assertEquals(0L, row1.getLong("num"));
+        assertEquals(0.0f, row1.getFloat(2));
+        assertEquals(0.0f, row1.getFloat("num"));
+        assertEquals(0.0d, row1.getDouble(2));
+        assertEquals(0.0d, row1.getDouble("num"));
+        assertArrayEquals(new Object[] { null, null, null }, row1.toArray());
+
+        row1.set("ch", 'A');
+        assertEquals('A', row1.getChar("ch"));
+    }
+
+    @Test
+    public void testCursorPrimitivesWithNullCells() {
+        Dataset ds = Dataset.rows(Arrays.asList("flag", "ch", "num"), new Object[][] { { null, null, null } });
+        ds.moveToRow(0);
+
+        assertNull(ds.get(0, 1));
+        assertNull(ds.get(1));
+        assertNull(ds.get("ch"));
+        assertFalse(ds.getBoolean(0));
+        assertFalse(ds.getBoolean("flag"));
+        assertEquals('\0', ds.getChar(1));
+        assertEquals('\0', ds.getChar("ch"));
+        assertEquals((byte) 0, ds.getByte(2));
+        assertEquals((byte) 0, ds.getByte("num"));
+        assertEquals((short) 0, ds.getShort(2));
+        assertEquals((short) 0, ds.getShort("num"));
+        assertEquals(0, ds.getInt(2));
+        assertEquals(0, ds.getInt("num"));
+        assertEquals(0L, ds.getLong(2));
+        assertEquals(0L, ds.getLong("num"));
+        assertEquals(0.0f, ds.getFloat(2));
+        assertEquals(0.0f, ds.getFloat("num"));
+        assertEquals(0.0d, ds.getDouble(2));
+        assertEquals(0.0d, ds.getDouble("num"));
+    }
+
+    @Test
+    public void testSortByAndTopByNullKeyOrdering() {
+        Dataset ds1 = Dataset.rows(Arrays.asList("id", "score"), new Object[][] { { 1, 20 }, { 2, null }, { 3, 10 } });
+        ds1.sortBy(Arrays.asList("score"), row -> (Integer) row.get(0));
+        assertEquals(Arrays.asList(2, 3, 1), ds1.getColumn("id"));
+
+        Dataset ds2 = Dataset.rows(Arrays.asList("id", "score"), new Object[][] { { 1, 20 }, { 2, null }, { 3, 10 } });
+        ds2.parallelSortBy(Arrays.asList("score"), row -> (Integer) row.get(0));
+        assertEquals(Arrays.asList(2, 3, 1), ds2.getColumn("id"));
+
+        Dataset ds3 = Dataset.rows(Arrays.asList("group", "score"), new Object[][] { { "A", null }, { "A", 10 }, { null, 99 }, { "B", 5 } });
+        Dataset topMultiCol = ds3.topBy(Arrays.asList("group", "score"), 2);
+        assertEquals(2, topMultiCol.size());
+        assertEquals(Arrays.asList("A", "B"), topMultiCol.getColumn("group"));
+        assertEquals(Arrays.asList(10, 5), topMultiCol.getColumn("score"));
+
+        Dataset topExtracted = ds3.topBy(Arrays.asList("score"), 2, row -> (Integer) row.get(0));
+        assertEquals(2, topExtracted.size());
+        assertEquals(Arrays.asList(10, 99), topExtracted.getColumn("score"));
+    }
+
 }

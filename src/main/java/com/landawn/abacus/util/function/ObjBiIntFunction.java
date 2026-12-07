@@ -32,7 +32,7 @@ import com.landawn.abacus.util.cs;
  * ObjBiIntFunction<int[][], Integer> getMatrixElement = (matrix, row, col) ->
  *     (row >= 0 && row < matrix.length && matrix[row] != null &&
  *         col >= 0 && col < matrix[row].length) ? matrix[row][col] : null;
- * Integer value = getMatrixElement.apply(matrix, 2, 3);
+ * Integer value = getMatrixElement.apply(new int[][] { { 4, 7 } }, 0, 1);   // returns 7
  *
  * ObjBiIntFunction<List<String>, List<String>> subList = (list, from, to) ->
  *     list.subList(from, to);

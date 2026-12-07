@@ -218,4 +218,45 @@ public class StringWriterTest extends AbstractTest {
         assertThrows(IOException.class, () -> plain.write("b"));
         assertThrows(IOException.class, plain::flush);
     }
+
+    @Test
+    public void testConstructorValidation() {
+        assertThrows(NegativeArraySizeException.class, () -> new StringWriter(-1));
+        assertThrows(IllegalArgumentException.class, () -> new StringWriter(null));
+    }
+
+    @Test
+    public void testAppendNullCharSequenceSliceAndBounds() {
+        StringWriter writer = new StringWriter();
+        writer.append((CharSequence) null, 1, 3);
+        assertEquals("ul", writer.toString());
+
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.append((CharSequence) null, -1, 2));
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.append((CharSequence) null, 3, 2));
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.append((CharSequence) null, 0, 5));
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.append("abc", 0, 4));
+        assertEquals("ul", writer.toString());
+    }
+
+    @Test
+    public void testWriteBoundsAndOverflowProtection() {
+        StringWriter writer = new StringWriter();
+        char[] buf = { 'a', 'b', 'c', 'd', 'e' };
+
+        assertThrows(NullPointerException.class, () -> writer.write((char[]) null));
+        assertThrows(NullPointerException.class, () -> writer.write((char[]) null, 0, 0));
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.write(buf, -1, 2));
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.write(buf, 2, -1));
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.write(buf, 4, 2));
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.write(buf, 2, Integer.MAX_VALUE));
+
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.write("hello", -1, 2));
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.write("hello", 2, -1));
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.write("hello", 4, 2));
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.write("hello", 2, Integer.MAX_VALUE));
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.write((String) null, 0, 5));
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.write((String) null, 2, Integer.MAX_VALUE));
+
+        assertEquals("", writer.toString());
+    }
 }

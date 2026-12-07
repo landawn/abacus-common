@@ -19,17 +19,18 @@ package com.landawn.abacus.util;
  * alongside the value itself. Useful wherever a transformation must survive without losing where each element came
  * from: filtering, sorting, or parallel processing that has to report original positions.
  *
- * <p>The index is stored as a {@code long} by {@link AbstractIndexed}, so it spans sequences longer than
+ * <p>The index is stored as a {@code long}, so it spans sequences longer than
  * {@link Integer#MAX_VALUE}; read it with {@link #index()} for an {@code int} (which throws
  * {@link ArithmeticException} on overflow) or {@link #longIndex()} for the full range. The factory methods reject a
- * negative index. The value may be {@code null}.
+ * negative index. The value may be {@code null}.</p>
  *
  * <p>Two instances are equal when their indices are equal and their values are equal, {@code null} included;
- * {@link #hashCode()} mixes both halves of the index so a large index is not truncated away. {@link #toString()}
- * renders as {@code [index]=value}.
+ * {@link #hashCode()} mixes both halves of the index so a large index is not truncated away. Array values compare
+ * and hash by identity ({@link Object#equals(Object)} / {@link Object#hashCode()}), whereas {@link #toString()}
+ * renders as {@code [index]=value} with arrays formatted by content.</p>
  *
  * <p>Only the pairing is immutable. A mutable value is not copied or frozen, so the usual caution applies: mutating
- * it after the {@code Indexed} is in a hash-based collection corrupts that collection.
+ * it after the {@code Indexed} is in a hash-based collection corrupts that collection.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -58,10 +59,9 @@ package com.landawn.abacus.util;
  *
  * <p>For primitive values, the specializations below avoid boxing: {@link IndexedBoolean}, {@link IndexedByte},
  * {@link IndexedChar}, {@link IndexedShort}, {@link IndexedInt}, {@link IndexedLong}, {@link IndexedFloat},
- * {@link IndexedDouble}.
+ * {@link IndexedDouble}.</p>
  *
  * @param <T> the type of the value being indexed; the value itself may be {@code null}.
- * @see AbstractIndexed
  * @see IndexedBoolean
  * @see IndexedByte
  * @see IndexedChar
@@ -71,6 +71,7 @@ package com.landawn.abacus.util;
  * @see IndexedFloat
  * @see IndexedDouble
  */
+@com.landawn.abacus.annotation.Immutable
 public final class Indexed<T> extends AbstractIndexed {
 
     private final T value;
@@ -81,9 +82,8 @@ public final class Indexed<T> extends AbstractIndexed {
      * {@link #of(Object, long)} factory methods for creating instances, as those
      * validate that the index is non-negative.
      *
-     * <p>The constructor delegates index storage to the superclass {@link AbstractIndexed}
-     * and stores the value in this class. Both fields are {@code final} and cannot be changed
-     * after construction.</p>
+     * <p>The constructor delegates index storage to the superclass and stores the value in
+     * this class. Both fields are {@code final} and cannot be changed after construction.</p>
      *
      * @param index the index position; the factory methods enforce that this is non-negative.
      * @param value the value to be associated with the index; may be {@code null}.
@@ -186,7 +186,7 @@ public final class Indexed<T> extends AbstractIndexed {
      * <p>This method provides direct access to the value component of the index-value pair.
      * The returned value may be {@code null} if the Indexed instance was created with a {@code null} value.
      * This is useful for extracting the actual data while the index can be accessed separately
-     * through the {@link #index()} method inherited from {@link AbstractIndexed}.</p>
+     * through {@link #index()} or {@link #longIndex()}.</p>
      *
      * <p>Since Indexed is immutable, this method always returns the same value that was provided
      * during construction. However, if the value itself is a mutable object (such as a List or array),
@@ -236,9 +236,10 @@ public final class Indexed<T> extends AbstractIndexed {
     /**
      * Returns the hash code of this Indexed instance.
      *
-     * <p>The hash code is computed from all bits of both the index and the value using the formula:
-     * {@code 31 * hashLong(index) + (value == null ? 0 : value.hashCode())}. Equal instances
-     * therefore have equal hash codes and the upper half of a {@code long} index is not discarded.</p>
+     * <p>The hash code is computed from all bits of the {@code long} index and {@link N#hashCode(Object)}
+     * of the value ({@code 0} when {@code value} is {@code null}, {@code value.hashCode()} otherwise).
+     * Equal instances therefore have equal hash codes and the upper half of a {@code long} index is not
+     * discarded. Note that array values hash by identity, consistent with {@link #equals(Object)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -270,9 +271,10 @@ public final class Indexed<T> extends AbstractIndexed {
      *
      * <p>Two Indexed instances are equal if they have the same index (primitive long comparison)
      * and equal values. Values are compared using {@link N#equals(Object, Object)}, which properly
-     * handles {@code null} values - two {@code null} values are considered equal to each other.</p>
+     * handles {@code null} values - two {@code null} values are considered equal to each other.
+     * Array values compare by identity ({@link Object#equals(Object)}), not by element contents.</p>
      *
-     * <p>This implementation follows the general contract of {@link Object#equals(Object)}:
+     * <p>This implementation follows the general contract of {@link Object#equals(Object)}:</p>
      * <ul>
      *   <li>Reflexive: {@code x.equals(x)} returns {@code true}</li>
      *   <li>Symmetric: {@code x.equals(y)} returns {@code true} if and only if {@code y.equals(x)} returns {@code true}</li>
@@ -324,7 +326,6 @@ public final class Indexed<T> extends AbstractIndexed {
         }
 
         if (obj instanceof Indexed<?> other) {
-
             return index == other.index && N.equals(value, other.value);
         }
 

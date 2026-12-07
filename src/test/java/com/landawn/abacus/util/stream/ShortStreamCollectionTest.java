@@ -293,7 +293,8 @@ public class ShortStreamCollectionTest extends ShortStreamTestSupport {
                                     : dist == 2 ? rnd.nextInt() : new int[] { Short.MIN_VALUE, Short.MAX_VALUE, -1, 0 }[rnd.nextInt(4)]);
                 }
 
-                final java.util.Set<Short> expected = com.landawn.abacus.util.N.newHashSet(Math.min(size, 65536));
+                // presized like ArrayShortStream.toSet() (initial capacity capped at 1024 since the 2026-11-27 deep review)
+                final java.util.Set<Short> expected = com.landawn.abacus.util.N.newHashSet(Math.min(size, 1024));
 
                 for (int i = 2; i < size + 2; i++) {
                     expected.add(a[i]);

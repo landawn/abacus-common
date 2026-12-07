@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.lang.management.ManagementFactory;
 import java.util.AbstractCollection;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -52,9 +53,9 @@ class SheetRowAppendTest {
     }
 
     @Test
-    void indexedAppendSnapshotsLiveRowValuesAndCallerOwnedValues() {
+    void indexedAppendCopiesRowValuesAndCallerOwnedValues() {
         final Sheet<String, String, Integer> sheet = Sheet.rows(List.of("first"), List.of("a", "b"), new Integer[][] { { 1, 2 } });
-        sheet.addRow(sheet.rowCount(), "second", sheet.rowValues("first"));
+        sheet.addRow(sheet.rowCount(), "second", new ArrayList<>(sheet.rowValues("first")));
         sheet.set("first", "a", 9);
         assertEquals(List.of(1, 2), sheet.rowValues("second"));
 
@@ -113,6 +114,44 @@ class SheetRowAppendTest {
         assertEquals(List.of(1, 2), sheet.rowValues("first"));
         sheet.addRow(sheet.rowCount(), "second", List.of(3, 4));
         assertEquals(List.of(3, 4), sheet.rowValues("second"));
+    }
+
+    @Test
+    void partiallyReadRowDoesNotChangeKeysOrColumnLengths() {
+        final IllegalStateException failure = new IllegalStateException("unreadable cell");
+        final List<Integer> values = new AbstractList<>() {
+            @Override
+            public Integer get(final int index) {
+                if (index == 1) {
+                    throw failure;
+                }
+                return 7;
+            }
+
+            @Override
+            public int size() {
+                return 2;
+            }
+        };
+
+        for (final int position : new int[] { -1, 0, 1, 2 }) {
+            final Sheet<String, String, Integer> sheet = Sheet.rows(List.of("first", "last"), List.of("a", "b"), new Integer[][] { { 1, 2 }, { 3, 4 } });
+            final List<Integer> firstColumn = sheet.columnValues("a");
+
+            assertSame(failure, assertThrows(IllegalStateException.class, () -> {
+                if (position == -1) {
+                    sheet.addRow("new", values);
+                } else {
+                    sheet.addRow(position, "new", values);
+                }
+            }));
+            assertEquals(List.of("first", "last"), new ArrayList<>(sheet.rowKeySet()));
+            assertEquals(List.of(1, 3), firstColumn);
+            assertEquals(List.of(2, 4), sheet.columnValues("b"));
+
+            sheet.addRow("new", List.of(7, 8));
+            assertEquals(List.of(7, 8), sheet.rowValues("new"));
+        }
     }
 
     @Test

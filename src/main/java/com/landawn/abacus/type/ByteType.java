@@ -99,6 +99,8 @@ public final class ByteType extends AbstractByteType {
 
         if (result == null) { // NOSONAR
             return null; // NOSONAR
+        } else if (result instanceof Byte b) {
+            return b;
         } else if (result instanceof Number) {
             return Numbers.toByte(result);
         } else {
@@ -128,6 +130,8 @@ public final class ByteType extends AbstractByteType {
 
         if (result == null) {
             return null; // NOSONAR
+        } else if (result instanceof Byte b) {
+            return b;
         } else if (result instanceof Number) {
             return Numbers.toByte(result);
         } else {

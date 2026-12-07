@@ -680,4 +680,170 @@ public class IteratorByteStreamTest extends TestBase {
         assertEquals(4, n);
         assertFalse(it.hasNext());
     }
+
+    @Test
+    public void testAppendIfEmptyClosedBeforeInitDoesNotPollUpstream() {
+        final AtomicInteger hasNextCalls = new AtomicInteger();
+        final AtomicInteger supplierCalls = new AtomicInteger();
+        final ByteIteratorEx upstream = new ByteIteratorEx() {
+            private boolean consumed = false;
+
+            @Override
+            public boolean hasNext() {
+                hasNextCalls.incrementAndGet();
+                return !consumed;
+            }
+
+            @Override
+            public byte nextByte() {
+                consumed = true;
+                return (byte) 42;
+            }
+        };
+
+        final ByteStream stream = new IteratorByteStream(upstream).appendIfEmpty(() -> {
+            supplierCalls.incrementAndGet();
+            return ByteStream.of((byte) 99);
+        });
+        final ByteIteratorEx iter = stream.iteratorEx();
+        stream.close();
+
+        assertFalse(iter.hasNext());
+        assertThrows(java.util.NoSuchElementException.class, iter::nextByte);
+        assertArrayEquals(new byte[0], iter.toArray());
+        assertEquals(0, hasNextCalls.get());
+        assertEquals(0, supplierCalls.get());
+    }
+
+    @Test
+    public void testAppendIfEmptyAndIfEmptySupportsFailureAtomicAdvanceUsesBulkAdvance() {
+        final AtomicInteger advanceCalls = new AtomicInteger();
+        final AtomicInteger nextCalls = new AtomicInteger();
+        final ByteIteratorEx atomicSource = new ByteIteratorEx() {
+            private final byte[] data = { 1, 2, 3, 4, 5 };
+            private int idx = 0;
+
+            @Override
+            public boolean hasNext() {
+                return idx < data.length;
+            }
+
+            @Override
+            public byte nextByte() {
+                nextCalls.incrementAndGet();
+                return data[idx++];
+            }
+
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
+            }
+
+            @Override
+            public void advance(final long n) {
+                advanceCalls.incrementAndGet();
+                idx = (int) Math.min(data.length, idx + Math.max(0L, n));
+            }
+        };
+
+        // Verify skip(3) directly on a fresh, uninitialized appendIfEmpty stream uses bulk advance(3) rather than looping nextByte().
+        assertArrayEquals(new byte[] { 4, 5 }, new IteratorByteStream(atomicSource).appendIfEmpty(() -> ByteStream.of((byte) 9)).skip(3).toArray());
+        assertEquals(1, advanceCalls.get());
+        assertEquals(2, nextCalls.get());
+
+        // Also verify supportsFailureAtomicAdvance() initializes an unconsumed appendIfEmpty iterator directly.
+        assertTrue(new IteratorByteStream(ByteIteratorEx.of((byte) 1, (byte) 2)).appendIfEmpty(() -> ByteStream.of((byte) 9))
+                .iteratorEx()
+                .supportsFailureAtomicAdvance());
+
+        final AtomicInteger ifEmptyAdvanceCalls = new AtomicInteger();
+        final AtomicInteger ifEmptyNextCalls = new AtomicInteger();
+        final AtomicInteger emptyActionCalls = new AtomicInteger();
+        final ByteIteratorEx atomicSource2 = new ByteIteratorEx() {
+            private final byte[] data = { 10, 20, 30, 40, 50 };
+            private int idx = 0;
+
+            @Override
+            public boolean hasNext() {
+                return idx < data.length;
+            }
+
+            @Override
+            public byte nextByte() {
+                ifEmptyNextCalls.incrementAndGet();
+                return data[idx++];
+            }
+
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
+            }
+
+            @Override
+            public void advance(final long n) {
+                ifEmptyAdvanceCalls.incrementAndGet();
+                idx = (int) Math.min(data.length, idx + Math.max(0L, n));
+            }
+        };
+
+        assertArrayEquals(new byte[] { 40, 50 }, new IteratorByteStream(atomicSource2).ifEmpty(emptyActionCalls::incrementAndGet).skip(3).toArray());
+        assertEquals(1, ifEmptyAdvanceCalls.get());
+        assertEquals(2, ifEmptyNextCalls.get());
+        assertEquals(0, emptyActionCalls.get());
+
+        assertTrue(new IteratorByteStream(ByteIteratorEx.of((byte) 1, (byte) 2)).ifEmpty(emptyActionCalls::incrementAndGet)
+                .iteratorEx()
+                .supportsFailureAtomicAdvance());
+    }
+
+    @Test
+    public void testFlatMapArrayCloseResourceAndParallelEarlyClose() {
+        try (final ByteStream stream = of2((byte) 1, (byte) 2, (byte) 3).flatMapArray(b -> new byte[] { b, (byte) (b + 10) })) {
+            final ByteIteratorEx iter = stream.iteratorEx();
+            assertEquals((byte) 1, iter.nextByte());
+            stream.close();
+            assertFalse(iter.hasNext());
+            assertThrows(java.util.NoSuchElementException.class, iter::nextByte);
+        }
+
+        final byte[] data = new byte[100];
+        for (int i = 0; i < data.length; i++) {
+            data[i] = (byte) i;
+        }
+        for (int round = 0; round < 10; round++) {
+            final byte[] res = of2(data).flatMapArray(b -> new byte[] { b, (byte) (b + 1), (byte) (b + 2) }).parallel(4).filter(v -> v >= 0).limit(1).toArray();
+            assertEquals(1, res.length);
+        }
+    }
+
+    @Test
+    public void testSortedToSetFastPathDeduplicatesAndHandlesExtremes() {
+        assertTrue(of2(new byte[0]).sorted().toSet().isEmpty());
+        assertEquals(java.util.Set.of((byte) 42), of2((byte) 42).sorted().toSet());
+
+        final java.util.Set<Byte> set = of2(Byte.MAX_VALUE, (byte) 0, Byte.MIN_VALUE, (byte) 0, Byte.MAX_VALUE, Byte.MIN_VALUE, (byte) -1, (byte) -1).sorted()
+                .toSet();
+        assertEquals(java.util.Set.of(Byte.MIN_VALUE, (byte) -1, (byte) 0, Byte.MAX_VALUE), set);
+        assertEquals(4, set.size());
+    }
+
+    @Test
+    public void testExactMeanSingleRoundingAndSmallAverage() {
+        // StreamBase.exactMean is the correctly rounded overflow path of IteratorLongStream.average(); the int/short/char/
+        // byte iterator averages keep their own (r162) overflow rounding by owner decision 2026-11-27.
+        final long intCount = (1L << 32) + 1020L;
+        final java.math.BigInteger intTotal = java.math.BigInteger.valueOf(Integer.MAX_VALUE).multiply(java.math.BigInteger.valueOf(intCount));
+        final long intLow = intTotal.longValue();
+        final long intCarry = intTotal.shiftRight(64).longValue() + (intLow < 0 ? 1L : 0L);
+        assertEquals((double) Integer.MAX_VALUE, StreamBase.exactMean(intCarry, intLow, intCount));
+
+        final long byteCount = (1L << 56) + 120L;
+        final java.math.BigInteger byteTotal = java.math.BigInteger.valueOf(127L).multiply(java.math.BigInteger.valueOf(byteCount));
+        final long byteLow = byteTotal.longValue();
+        final long byteCarry = byteTotal.shiftRight(64).longValue() + (byteLow < 0 ? 1L : 0L);
+        assertEquals(127.0d, StreamBase.exactMean(byteCarry, byteLow, byteCount));
+
+        assertEquals(6004799503160662.0d, StreamBase.exactMean(0L, (1L << 54) + 2L, 3L));
+        assertEquals(20.0d, of2((byte) 10, (byte) 20, (byte) 30).average().orElseThrow());
+    }
 }

@@ -71,7 +71,7 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
 
     /**
      * The index of the next character to consume — from {@link #_cbuf} in reader mode,
-     * or from {@link #strValue} in string mode.
+     * or from {@link #str} in string mode.
      */
     int nextChar = 0;
 
@@ -86,12 +86,6 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
      * This field is what distinguishes the two modes.
      */
     String str;
-
-    /**
-     * A read-only view of the characters of {@link #str}, or {@code null} in reader mode.
-     * Must never be modified.
-     */
-    char[] strValue;
 
     /**
      * The length of {@link #str}, or {@code 0} in reader mode.
@@ -218,7 +212,7 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
                 return _cbuf[nextChar++];
             } while (true);
         } else {
-            return (nextChar < strLength) ? strValue[nextChar++] : (-1);
+            return (nextChar < strLength) ? str.charAt(nextChar++) : (-1);
         }
     }
 
@@ -244,7 +238,14 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
              *  way, buffered streams will cascade harmlessly.
             */
             if ((length >= Objectory.BUFFER_SIZE) && !skipLF) {
-                return in.read(cbuf, off, length);
+                int n = in.read(cbuf, off, length);
+
+                if (n == 0) {
+                    // Match fill(): retry a single zero-length read once and treat a second consecutive zero as EOF.
+                    n = in.read(cbuf, off, length);
+                }
+
+                return n == 0 ? -1 : n;
             }
 
             fill();
@@ -357,80 +358,128 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
     String readLine(final boolean ignoreLF) throws IOException {
         ensureOpen();
 
+        if (str != null) {
+            if (nextChar >= strLength) {
+                return null;
+            }
+
+            if ((ignoreLF || skipLF) && str.charAt(nextChar) == '\n') {
+                nextChar++;
+            }
+
+            skipLF = false;
+
+            if (nextChar >= strLength) {
+                return null;
+            }
+
+            final int start = nextChar;
+            int i = nextChar;
+            char c = 0;
+
+            while (i < strLength) {
+                c = str.charAt(i);
+
+                if (c == '\n' || c == '\r') {
+                    break;
+                }
+
+                i++;
+            }
+
+            final String line = str.substring(start, i);
+            nextChar = i;
+
+            if (nextChar < strLength) {
+                nextChar++;
+
+                if (c == '\r' && nextChar < strLength && str.charAt(nextChar) == '\n') {
+                    nextChar++;
+                }
+            }
+
+            return line;
+        }
+
         StringBuilder sb = null;
         int startChar;
 
         boolean omitLF = ignoreLF || skipLF;
 
-        do {
-            if (nextChar >= nChars) {
-                fill();
-            }
-
-            if (nextChar >= nChars) { /* EOF */
-                String str = null; //NOSONAR
-
-                if ((sb != null) && (!sb.isEmpty())) {
-                    str = sb.toString();
+        try {
+            do {
+                if (nextChar >= nChars) {
+                    fill();
                 }
 
-                Objectory.recycle(sb);
+                if (nextChar >= nChars) { /* EOF */
+                    String str = null; //NOSONAR
 
-                return str;
-            }
+                    if ((sb != null) && (!sb.isEmpty())) {
+                        str = sb.toString();
+                    }
 
-            boolean eol = false;
-            char c = 0;
-            int i;
-
-            /* Skip a leftover '\n', if necessary */
-            if (omitLF && (_cbuf[nextChar] == '\n')) {
-                nextChar++;
-            }
-
-            skipLF = false;
-            omitLF = false;
-
-            for (i = nextChar; i < nChars; i++) {
-                c = _cbuf[i];
-
-                if ((c == '\n') || (c == '\r')) {
-                    eol = true;
-
-                    break;
+                    return str;
                 }
-            }
 
-            startChar = nextChar;
-            nextChar = i;
+                boolean eol = false;
+                char c = 0;
+                int i;
 
-            if (eol) {
-                String str = null; //NOSONAR
+                /* Skip a leftover '\n', if necessary */
+                if (omitLF && (_cbuf[nextChar] == '\n')) {
+                    nextChar++;
+                }
+
+                skipLF = false;
+                omitLF = false;
+
+                if (nextChar >= nChars) {
+                    continue;
+                }
+
+                for (i = nextChar; i < nChars; i++) {
+                    c = _cbuf[i];
+
+                    if ((c == '\n') || (c == '\r')) {
+                        eol = true;
+
+                        break;
+                    }
+                }
+
+                startChar = nextChar;
+                nextChar = i;
+
+                if (eol) {
+                    String str = null; //NOSONAR
+
+                    if (sb == null) {
+                        str = new String(_cbuf, startChar, i - startChar);
+                    } else {
+                        sb.append(_cbuf, startChar, i - startChar);
+                        str = sb.toString();
+                    }
+
+                    nextChar++;
+
+                    if (c == '\r') {
+                        skipLF = true;
+                    }
+
+                    return str;
+                }
 
                 if (sb == null) {
-                    str = new String(_cbuf, startChar, i - startChar);
-                } else {
-                    sb.append(_cbuf, startChar, i - startChar);
-                    str = sb.toString();
+                    sb = Objectory.createStringBuilder();
                 }
 
-                nextChar++;
-
-                if (c == '\r') {
-                    skipLF = true;
-                }
-
-                Objectory.recycle(sb);
-
-                return str;
-            }
-
-            if (sb == null) {
-                sb = Objectory.createStringBuilder();
-            }
-
-            sb.append(_cbuf, startChar, i - startChar);
-        } while (true);
+                sb.append(_cbuf, startChar, i - startChar);
+            } while (true);
+        } finally {
+            // Keep Objectory.recycle(sb) in finally so the pooled builder is always returned even if fill() throws IOException.
+            Objectory.recycle(sb);
+        }
     }
 
     /**
@@ -457,42 +506,7 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
     @MayReturnNull
     @Override
     public String readLine() throws IOException {
-        ensureOpen();
-
-        if (str == null) {
-            return readLine(false);
-        } else {
-            if (nextChar >= strLength) {
-                return null;
-            }
-
-            final int start = nextChar;
-            int i = nextChar;
-            char c = 0;
-
-            while (i < strLength) {
-                c = strValue[i];
-
-                if (c == '\n' || c == '\r') {
-                    break;
-                }
-
-                i++;
-            }
-
-            final String line = str.substring(start, i);
-            nextChar = i;
-
-            if (nextChar < strLength) {
-                nextChar++;
-
-                if (c == '\r' && nextChar < strLength && strValue[nextChar] == '\n') {
-                    nextChar++;
-                }
-            }
-
-            return line;
-        }
+        return readLine(false);
     }
 
     /**
@@ -711,12 +725,14 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
      * @param st the new string to read from; must not be {@code null}
      * @throws NullPointerException if {@code st} is {@code null}
      */
-    @SuppressWarnings("deprecation")
     void reinit(final String st) throws NullPointerException {
+        N.requireNonNull(st, "st");
+
         isClosed = false;
+        Objectory.recycle(_cbuf);
+        _cbuf = null;
         in = null;
         str = st;
-        strValue = InternalUtil.getCharsForReadOnly(str);
         strLength = st.length();
         nextChar = 0;
         nChars = 0;
@@ -763,12 +779,14 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
      * System.out.println(reader.readLine());   // "Second source"
      * }</pre>
      *
-     * @param reader the new reader to read from
+     * @param reader the new reader to read from; must not be {@code null}
+     * @throws NullPointerException if {@code reader} is {@code null}
      */
-    void reinit(final Reader reader) {
+    void reinit(final Reader reader) throws NullPointerException {
+        N.requireNonNull(reader, cs.reader);
+
         isClosed = false;
         str = null;
-        strValue = null;
         strLength = 0;
         in = reader;
         nextChar = 0;
@@ -779,8 +797,9 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
 
     /**
      * Resets all internal state to release resources: recycles the character buffer,
-     * clears string, reader and source-lock references, and zeroes position counters.
-     * This method is called during {@link #close()} to release held resources.
+     * clears string, reader and source-lock references, zeroes position counters, and marks
+     * this reader closed until reinitialized via one of the {@code reinit} methods.
+     * This method is called during {@link #close()} and pooling to release held resources.
      */
     void _reset() { //NOSONAR
         //noinspection SynchronizeOnNonFinalField
@@ -792,9 +811,9 @@ final class BufferedReader extends java.io.BufferedReader { // NOSONAR
             skipLF = false;
 
             str = null;
-            strValue = null;
             strLength = 0;
             in = null;
+            isClosed = true;
         }
         // Release the source monitor only after leaving it; a pooled reader must not retain its old source.
         lock = DUMMY_READER;

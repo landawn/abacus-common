@@ -269,4 +269,18 @@ public class TimedTest extends TestBase {
         Assertions.assertEquals(timedData, timedData2);
     }
 
+    @Test
+    public void testHashCode_largeTimestampsAndToStringNull() {
+        final long epochMillis = 1_700_000_000_123L;
+        final Timed<String> t1 = Timed.of("payload", epochMillis);
+        assertEquals(31 * Long.hashCode(epochMillis) + "payload".hashCode(), t1.hashCode());
+
+        final Timed<String> tMin = Timed.of(null, Long.MIN_VALUE);
+        assertEquals(31 * Long.hashCode(Long.MIN_VALUE), tMin.hashCode());
+        assertEquals(Long.MIN_VALUE + ": null", tMin.toString());
+
+        final Timed<String> tMax = Timed.of("x", Long.MAX_VALUE);
+        assertEquals(31 * Long.hashCode(Long.MAX_VALUE) + "x".hashCode(), tMax.hashCode());
+    }
+
 }

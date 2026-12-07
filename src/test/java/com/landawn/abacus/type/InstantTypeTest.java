@@ -480,4 +480,20 @@ public class InstantTypeTest extends TestBase {
         }
     }
     // ---- deep review 2026-11-02b G017 end ----
+
+    @Test
+    public void testSerializeToValidatesWriterAndLeavesWriterCleanOnFormatFailure() {
+        assertThrows(NullPointerException.class, () -> instantType.serializeTo(null, Instant.EPOCH, null));
+
+        final com.landawn.abacus.util.BufferedJsonWriter writer = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            final com.landawn.abacus.parser.JsonSerConfig config = com.landawn.abacus.parser.JsonSerConfig.create()
+                    .setDateTimeFormat(com.landawn.abacus.util.DateTimeFormat.ISO_8601_DATE_TIME)
+                    .setStringQuotation('"');
+            assertThrows(java.time.DateTimeException.class, () -> instantType.serializeTo(writer, Instant.MAX, config));
+            assertEquals("", writer.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(writer);
+        }
+    }
 }

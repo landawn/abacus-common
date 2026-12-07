@@ -3,6 +3,7 @@ package com.landawn.abacus.util;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -300,5 +301,15 @@ public class CsvParserTest extends TestBase {
         // A quote surrounded by field data on both sides is kept by both rules.
         assertEquals(List.of("a", "bc\"d\"ef", "g"), keepQuotes.parseLine("a,bc\"d\"ef,g"));
         assertEquals(List.of("a", "bc\"d\"ef", "g"), ignoreQuotes.parseLine("a,bc\"d\"ef,g"));
+    }
+
+    @Test
+    public void testParseLineToArray_reusesEmptyArrayAndValidatesConstructors() throws ParsingException {
+        final CsvParser parser = new CsvParser();
+        assertSame(N.EMPTY_STRING_ARRAY, parser.parseLineToArray(null));
+
+        assertThrows(UnsupportedOperationException.class, () -> new CsvParser(CsvParser.NULL_CHARACTER));
+        assertThrows(UnsupportedOperationException.class, () -> new CsvParser(CsvParser.DEFAULT_QUOTE_CHARACTER));
+        assertThrows(UnsupportedOperationException.class, () -> new CsvParser('|', '|'));
     }
 }

@@ -78,7 +78,7 @@ public interface ObjLongConsumer<T> extends Throwables.ObjLongConsumer<T, Runtim
      *         operation followed by the {@code after} operation
      * @throws IllegalArgumentException if {@code after} is {@code null}.
      */
-    default ObjLongConsumer<T> andThen(final ObjLongConsumer<? super T> after) throws IllegalArgumentException {
+    default ObjLongConsumer<T> andThen(final java.util.function.ObjLongConsumer<? super T> after) throws IllegalArgumentException {
         N.checkArgNotNull(after, cs.after);
 
         return (t, value) -> {

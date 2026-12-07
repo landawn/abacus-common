@@ -18,6 +18,7 @@ import java.util.List;
 
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.Strings;
+import com.landawn.abacus.util.TypeAttrParser;
 
 /**
  * Type handler for parameterized {@link Class} references (e.g., {@code Clazz<Integer>}).
@@ -64,12 +65,9 @@ public class ClazzType extends AbstractType<Class> {
         final Type<?> parameterType = TypeFactory.getType(typeName);
 
         // TypeFactory answers a class token it cannot resolve with a fresh ObjectType over Object.class,
-        // named after the token itself. Accepting it would silently make Clazz<com.nosuch.Missing> a handler
-        // whose parameterClass() is Object.class, so reject it: resolution failure is reported here, as it was
-        // before the type argument was resolved through TypeFactory. A name that really denotes Object
-        // resolves to the pooled "Object" handler, and the unbounded wildcards map to Object deliberately.
-        if (parameterType instanceof ObjectType<?> && parameterType.javaType() == Object.class && !ObjectType.OBJECT.equals(parameterType.name())
-                && !isUnboundedWildcard(typeName)) {
+        // named after the token itself. Accepting it (or a wildcard/array/generic type containing it) would
+        // silently resolve missing classes to Object.class, so reject unresolved tokens recursively here.
+        if (hasUnresolvedType(parameterType, typeName)) {
             throw new IllegalArgumentException("No class found by name: " + typeName + " for type: " + name());
         }
 
@@ -77,9 +75,78 @@ public class ClazzType extends AbstractType<Class> {
         parameterTypes = List.of(parameterType);
     }
 
-    private static boolean isUnboundedWildcard(final String typeName) {
-        // The two spellings TypeFactory itself maps to Object.class; "? extends X" resolves to its bound.
-        return "?".equals(typeName) || typeName.startsWith("? super ");
+    private static boolean hasUnresolvedType(final Type<?> type, final String rawSpellName) {
+        final String name = type.name();
+
+        if (type instanceof ObjectType<?> && type.javaType() == Object.class) {
+            if (ObjectType.OBJECT.equals(name) || "java.lang.Object".equals(name) || "?".equals(name)) {
+                return false;
+            } else if (name.startsWith("? super ")) {
+                final String lower = name.substring("? super ".length());
+                return hasUnresolvedType(TypeFactory.getType(lower), lower);
+            }
+
+            return true;
+        }
+
+        if (name.startsWith("? extends ")) {
+            final String upper = name.substring("? extends ".length());
+            return hasUnresolvedType(TypeFactory.getType(upper), upper);
+        }
+
+        if (type.isObjectArray() && type.elementType() != null) {
+            final String elemSpell = rawSpellName != null && rawSpellName.endsWith("[]") ? rawSpellName.substring(0, rawSpellName.length() - 2) : null;
+            return hasUnresolvedType(type.elementType(), elemSpell);
+        }
+
+        if (type.isParameterizedType()) {
+            for (final Type<?> paramType : type.parameterTypes()) {
+                if (hasUnresolvedType(paramType, paramType.name())) {
+                    return true;
+                }
+            }
+        } else if (type instanceof BeanType<?> && rawSpellName != null && rawSpellName.indexOf('<') >= 0) {
+            // Raw-fallback bean expressions (e.g., Bean<JSON<Missing>> or Outer<Missing>.InnerBean) keep an empty
+            // parameterTypes() list; inspect their parsed owner and type arguments directly.
+            return hasUnresolvedBeanSpell(rawSpellName);
+        }
+
+        return false;
+    }
+
+    private static boolean hasUnresolvedBeanSpell(final String spell) {
+        final String trimmed = spell.trim();
+        int depth = 0;
+        int ownerDelimiter = -1;
+
+        for (int i = 0, len = trimmed.length(); i < len; i++) {
+            final char ch = trimmed.charAt(i);
+            if (ch == '<') {
+                depth++;
+            } else if (ch == '>') {
+                depth--;
+            } else if (depth == 0 && ch == '(') {
+                break;
+            } else if (depth == 0 && (ch == '.' || ch == '$')) {
+                ownerDelimiter = i;
+            }
+        }
+
+        if (ownerDelimiter > 0) {
+            final String ownerText = trimmed.substring(0, ownerDelimiter);
+            if (ownerText.indexOf('<') >= 0 && hasUnresolvedType(TypeFactory.getType(ownerText), ownerText)) {
+                return true;
+            }
+        }
+
+        final String[] typeArgs = TypeAttrParser.parse(trimmed).getTypeParameters();
+        for (final String arg : typeArgs) {
+            if (hasUnresolvedType(TypeFactory.getType(arg), arg)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

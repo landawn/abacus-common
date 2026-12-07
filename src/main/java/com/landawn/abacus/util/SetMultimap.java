@@ -13,6 +13,7 @@
  */
 package com.landawn.abacus.util;
 
+import java.util.AbstractCollection;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -21,6 +22,8 @@ import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.function.Function;
 import java.util.function.IntFunction;
 import java.util.function.Supplier;
@@ -36,20 +39,20 @@ import com.landawn.abacus.annotation.Internal;
  * giving O(1) average-time key lookup and value membership tests with no guaranteed ordering.
  * Alternative backing implementations (e.g., {@link java.util.TreeMap}/{@link java.util.TreeSet}
  * for sorted order, {@link java.util.LinkedHashMap}/{@link java.util.LinkedHashSet} for
- * insertion order) can be specified via the appropriate constructor or factory method.
+ * insertion order) can be specified via the appropriate constructor or factory method.</p>
  *
  * <p>This class is <b>not thread-safe</b>. Concurrent access requires external synchronization;
  * merely supplying thread-safe map and set implementations is insufficient because multimap
- * updates can span multiple operations.
+ * updates can span multiple operations.</p>
  *
- * <p><b>Typical use cases:</b>
+ * <p><b>Typical use cases:</b></p>
  * <ul>
  *   <li>Many-to-many relationships where duplicate associations are meaningless</li>
  *   <li>Tag/permission systems associating entities with unique sets of labels</li>
  *   <li>Graph adjacency lists with unique neighbor sets</li>
  * </ul>
  *
- * <p><b>Usage Examples:</b>
+ * <p><b>Usage Examples:</b></p>
  * <pre>{@code
  * SetMultimap<String, String> userRoles = N.newSetMultimap();
  * userRoles.put("alice", "admin");
@@ -67,7 +70,7 @@ import com.landawn.abacus.annotation.Internal;
  * SetMultimap<String, String> inverted = userRoles.invert();
  * }</pre>
  *
- * <p><b>Factory methods:</b>
+ * <p><b>Factory methods:</b></p>
  * <ul>
  *   <li>{@link #of(Object, Object)} - single key-value pair</li>
  *   <li>{@link #fromMap(Map)} - from an existing {@link Map}</li>
@@ -161,7 +164,7 @@ public final class SetMultimap<K, E> extends Multimap<K, E, Set<E>> {
      * Creates a new instance of SetMultimap with one key-value pair.
      *
      * <p>This is a convenient factory method for creating a SetMultimap with a single entry.
-     * The returned SetMultimap is mutable and backed by a HashMap and HashSet.
+     * The returned SetMultimap is mutable and backed by a HashMap and HashSet.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -195,7 +198,7 @@ public final class SetMultimap<K, E> extends Multimap<K, E, Set<E>> {
      * <p>This is a convenient factory method for creating a SetMultimap with two entries.
      * If both keys are the same, only unique values will be added to the set associated with that key.
      * Duplicate values will be ignored due to Set semantics.
-     * The returned SetMultimap is mutable and backed by a HashMap and HashSet.
+     * The returned SetMultimap is mutable and backed by a HashMap and HashSet.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -236,7 +239,7 @@ public final class SetMultimap<K, E> extends Multimap<K, E, Set<E>> {
      * <p>This is a convenient factory method for creating a SetMultimap with three entries.
      * If multiple keys are the same, only unique values will be added to the set associated with that key.
      * Duplicate values will be ignored due to Set semantics.
-     * The returned SetMultimap is mutable and backed by a HashMap and HashSet.
+     * The returned SetMultimap is mutable and backed by a HashMap and HashSet.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -277,7 +280,7 @@ public final class SetMultimap<K, E> extends Multimap<K, E, Set<E>> {
      * <p>This is a convenient factory method for creating a SetMultimap with four entries.
      * If multiple keys are the same, only unique values will be added to the set associated with that key.
      * Duplicate values will be ignored due to Set semantics.
-     * The returned SetMultimap is mutable and backed by a HashMap and HashSet.
+     * The returned SetMultimap is mutable and backed by a HashMap and HashSet.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -321,7 +324,7 @@ public final class SetMultimap<K, E> extends Multimap<K, E, Set<E>> {
      * <p>This is a convenient factory method for creating a SetMultimap with five entries.
      * If multiple keys are the same, only unique values will be added to the set associated with that key.
      * Duplicate values will be ignored due to Set semantics.
-     * The returned SetMultimap is mutable and backed by a HashMap and HashSet.
+     * The returned SetMultimap is mutable and backed by a HashMap and HashSet.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -366,7 +369,7 @@ public final class SetMultimap<K, E> extends Multimap<K, E, Set<E>> {
      * <p>This is a convenient factory method for creating a SetMultimap with six entries.
      * If multiple keys are the same, only unique values will be added to the set associated with that key.
      * Duplicate values will be ignored due to Set semantics.
-     * The returned SetMultimap is mutable and backed by a HashMap and HashSet.
+     * The returned SetMultimap is mutable and backed by a HashMap and HashSet.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -414,7 +417,7 @@ public final class SetMultimap<K, E> extends Multimap<K, E, Set<E>> {
      * <p>This is a convenient factory method for creating a SetMultimap with seven entries.
      * If multiple keys are the same, only unique values will be added to the set associated with that key.
      * Duplicate values will be ignored due to Set semantics.
-     * The returned SetMultimap is mutable and backed by a HashMap and HashSet.
+     * The returned SetMultimap is mutable and backed by a HashMap and HashSet.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -469,7 +472,7 @@ public final class SetMultimap<K, E> extends Multimap<K, E, Set<E>> {
      * ({@code IdentityHashMap}, {@code WeakHashMap} or {@code ConcurrentHashMap}) and otherwise to a
      * {@link java.util.LinkedHashMap} that keeps the input map's encounter order.
      * A {@link BiMap} source also yields a {@code LinkedHashMap}, because a BiMap backing map would require
-     * the value sets of different keys to be unequal. Value collections use {@link HashSet}.
+     * the value sets of different keys to be unequal. Value collections use {@link HashSet}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -520,7 +523,7 @@ public final class SetMultimap<K, E> extends Multimap<K, E, Set<E>> {
      * Creates a new instance of SetMultimap from a collection by grouping elements by keys extracted using the provided function.
      * Each element is mapped to a key, and all elements with the same key are collected into a set.
      *
-     * <p>This method is useful for grouping objects by a specific property or attribute.
+     * <p>This method is useful for grouping objects by a specific property or attribute.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -565,7 +568,7 @@ public final class SetMultimap<K, E> extends Multimap<K, E, Set<E>> {
      *
      * <p>This method is useful for creating a multimap from a collection of objects by transforming them into
      * different key-value pairs. The keyExtractor determines how elements are grouped, while the valueExtractor
-     * transforms elements into the values that will be stored in the multimap.
+     * transforms elements into the values that will be stored in the multimap.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -615,7 +618,7 @@ public final class SetMultimap<K, E> extends Multimap<K, E, Set<E>> {
      *
      * <p>If the same key appears in both maps, both values will be added to the resulting set for that key.
      * Since this is a SetMultimap, duplicate values for the same key will be automatically eliminated.
-     * Null maps are treated as empty maps.
+     * Null maps are treated as empty maps.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -651,7 +654,7 @@ public final class SetMultimap<K, E> extends Multimap<K, E, Set<E>> {
      *
      * <p>If the same key appears in multiple maps, all unique values will be added to the resulting set for that key.
      * Since this is a SetMultimap, duplicate values for the same key will be automatically eliminated.
-     * Null maps are treated as empty maps.
+     * Null maps are treated as empty maps.</p>
      *
      * <p><b>Note:</b> a bare {@code null} literal cannot be passed for {@code c}: the inherited instance method
      * {@link Multimap#merge(Object, Object, java.util.function.BiFunction)} is also applicable to a
@@ -704,7 +707,8 @@ public final class SetMultimap<K, E> extends Multimap<K, E, Set<E>> {
      *
      * <p>If the same key appears in multiple maps within the collection, all unique values will be added to the
      * resulting set for that key. Since this is a SetMultimap, duplicate values for the same key will be
-     * automatically eliminated. If the collection is {@code null} or empty, an empty SetMultimap is returned.
+     * automatically eliminated. Null maps in the collection are treated as empty maps. If the collection is
+     * {@code null}, empty, or contains only {@code null} maps, an empty SetMultimap is returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -724,8 +728,12 @@ public final class SetMultimap<K, E> extends Multimap<K, E, Set<E>> {
      *
      * @param <K> the type of the keys
      * @param <E> the type of the values
-     * @param c the collection of maps containing the key-value pairs to be added to the new SetMultimap, may be {@code null} or empty
-     * @return a new instance of SetMultimap with the key-value pairs from the specified collection of maps
+     * @param c the collection of maps whose key-value pairs are to be merged; may be {@code null}, empty, or contain {@code null} elements.
+     *          The first non-null map is copied into a new map of its type (see {@link #fromMap(Map)}); subsequent maps are merged into the new multimap via {@code putAll}.
+     * @return a new instance of SetMultimap with the key-value pairs from all maps in the collection,
+     *         or an empty SetMultimap if the collection is {@code null}, empty, or contains only {@code null} maps
+     * @see #merge(Map, Map)
+     * @see #merge(Map, Map, Map)
      */
     public static <K, E> SetMultimap<K, E> merge(final Collection<? extends Map<? extends K, ? extends E>> c) {
         if (N.isEmpty(c)) {
@@ -739,13 +747,25 @@ public final class SetMultimap<K, E> extends Multimap<K, E, Set<E>> {
         }
 
         final Iterator<? extends Map<? extends K, ? extends E>> iter = c.iterator();
-        final SetMultimap<K, E> res = fromMap(iter.next(), (int) Math.min(total, Integer.MAX_VALUE));
 
+        // Skip leading null maps and take the backing-map kind from the first non-null map. Previously the first
+        // element, null or not, was passed straight to fromMap(..), so with a leading null map the backing-map kind
+        // was derived from that null template instead of from the first real map.
         while (iter.hasNext()) {
-            res.putAll(iter.next());
+            final Map<? extends K, ? extends E> first = iter.next();
+
+            if (first != null) {
+                final SetMultimap<K, E> res = fromMap(first, (int) Math.min(total, Integer.MAX_VALUE));
+
+                while (iter.hasNext()) {
+                    res.putAll(iter.next());
+                }
+
+                return res;
+            }
         }
 
-        return res;
+        return N.newSetMultimap();
     }
 
     /**
@@ -771,25 +791,25 @@ public final class SetMultimap<K, E> extends Multimap<K, E, Set<E>> {
      *
      * <p><strong>Important:</strong> The provided map must not contain {@code null} or empty values.
      * Every value must be a {@code non-null}, non-empty {@link Set} instance. This constraint is
-     * validated at wrap time.
+     * validated at wrap time.</p>
      *
      * <p>This method is useful when you want to treat an existing {@code Map<K, Set<E>>} as a SetMultimap
      * without creating a copy.
      * The map's declared value type must be {@code Set<E>}, since new keys can receive different
      * set implementations. For a map declared with a subtype such as {@code TreeSet<E>}, use
-     * {@link #wrap(Map, Supplier) wrap(map, TreeSet::new)} to preserve its value type.
+     * {@link #wrap(Map, Supplier) wrap(map, TreeSet::new)} to preserve its value type.</p>
      *
      * <p>Value sets for <i>new</i> keys are created from the runtime type of the first existing value
      * ({@link HashSet} when the map is empty), via a no-argument construction path. State such as a
      * {@link java.util.TreeSet}'s comparator is therefore <b>not</b> carried over to new keys; use
-     * {@link #wrap(Map, Supplier)} when new value sets must be created with specific state.
+     * {@link #wrap(Map, Supplier)} when new value sets must be created with specific state.</p>
      *
      * <p>If that runtime set type cannot create empty instances at all - as for
      * {@link java.util.Set#of(Object...) Set.of(...)}, {@link java.util.Collections#singleton(Object)} or
      * {@link java.util.Collections#unmodifiableSet(java.util.Set)} - new keys fall back to {@link HashSet}
      * rather than the wrap being rejected, matching {@link ListMultimap#wrap(Map)}. Existing keys always
      * keep their original set instances, and therefore keep those sets' own mutation restrictions: adding
-     * a value to a key whose set is immutable still fails.
+     * a value to a key whose set is immutable still fails.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -832,18 +852,50 @@ public final class SetMultimap<K, E> extends Multimap<K, E, Set<E>> {
         checkNoNullOrEmptyValue(map);
 
         final Class<? extends Set> valueType = map.isEmpty() ? HashSet.class : map.values().iterator().next().getClass();
-        Supplier<? extends Set<E>> valueSupplier;
-
-        try {
-            valueSupplier = valueTypeToSupplier(valueType);
-        } catch (final IllegalArgumentException ex) {
-            // Mirrors ListMultimap.wrap(Map): some legitimate Set implementations (Set.of/singleton/
-            // unmodifiable views) cannot create empty instances. They are still valid existing values in a
-            // wrapped map; use HashSet only for value collections created for subsequently added keys.
-            valueSupplier = HashSet::new;
-        }
+        final Supplier<? extends Set<E>> valueSupplier = resolveWrappedSetSupplier(valueType);
 
         return new SetMultimap<>(map, valueSupplier);
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private static <E> Supplier<? extends Set<E>> resolveWrappedSetSupplier(final Class<? extends Set> valueType) {
+        if (valueType == HashSet.class) {
+            return HashSet::new;
+        } else if (valueType == LinkedHashSet.class) {
+            return LinkedHashSet::new;
+        } else if (valueType == TreeSet.class) {
+            return TreeSet::new;
+        } else if (valueType == ConcurrentSkipListSet.class) {
+            return ConcurrentSkipListSet::new;
+        } else if (valueType == IdentityHashSet.class) {
+            return IdentityHashSet::new;
+        } else if (valueType.isAnonymousClass()) {
+            return HashSet::new;
+        }
+
+        try {
+            final Supplier<? extends Set<E>> candidate = valueTypeToSupplier(valueType);
+            final Set<E> probe = candidate.get();
+
+            if (probe == null || !probe.isEmpty() || !supportsAdd(probe.getClass())) {
+                return HashSet::new;
+            }
+
+            return candidate;
+        } catch (final RuntimeException ex) {
+            // Mirrors ListMultimap.wrap(Map): some legitimate Set implementations (Set.of/singleton/
+            // unmodifiable views) cannot create mutable empty instances. They are still valid existing values in a
+            // wrapped map; use HashSet only for value collections created for subsequently added keys.
+            return HashSet::new;
+        }
+    }
+
+    private static boolean supportsAdd(final Class<?> setClass) {
+        try {
+            return setClass.getMethod("add", Object.class).getDeclaringClass() != AbstractCollection.class;
+        } catch (final NoSuchMethodException ex) {
+            return false;
+        }
     }
 
     /**
@@ -851,7 +903,7 @@ public final class SetMultimap<K, E> extends Multimap<K, E, Set<E>> {
      * will be reflected in the SetMultimap and vice versa, as they share the same underlying storage.
      *
      * <p>The provided value supplier will be used to create new sets when new keys are added to the multimap.
-     * Existing map values must be {@code non-null}, non-empty {@link Set} instances.
+     * Existing map values must be {@code non-null}, non-empty {@link Set} instances.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -905,13 +957,13 @@ public final class SetMultimap<K, E> extends Multimap<K, E, Set<E>> {
      * returns a live view backed by the same mappings.</p>
      *
      * <p>This operation is useful for creating reverse mappings or index structures. For example, if you have
-     * a mapping of users to roles, invert() will give you a mapping of roles to users.
+     * a mapping of users to roles, invert() will give you a mapping of roles to users.</p>
      *
      * <p>This operation creates a new multimap and does not modify the original. The result preserves
      * the original map's key encounter order for the values associated with each inverted key.
      * The source value-set supplier is not reused because it is parameterized for {@code E}, while
      * inverted value sets contain {@code K}; a type-specific comparator from that supplier would be
-     * invalid for the swapped type. The inverted value sets are new {@link LinkedHashSet} instances.
+     * invalid for the swapped type. The inverted value sets are new {@link LinkedHashSet} instances.</p>
      *
      * <p>The returned multimap's backing map is a {@link HashMap} when this multimap's backing map is exactly a
      * {@code HashMap}, and otherwise a {@link java.util.LinkedHashMap} that preserves this multimap's encounter
@@ -921,7 +973,7 @@ public final class SetMultimap<K, E> extends Multimap<K, E, Set<E>> {
      * {@link java.util.concurrent.ConcurrentHashMap}-backed one does <i>not</i> invert into a concurrent one -
      * unlike {@link #copy()}, which reuses this multimap's map supplier, or the kind of its backing map when it
      * has no map supplier. Nor is a {@link BiMap}, whose
-     * value-uniqueness would reject two inverted keys with equal value sets.
+     * value-uniqueness would reject two inverted keys with equal value sets.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -978,7 +1030,9 @@ public final class SetMultimap<K, E> extends Multimap<K, E, Set<E>> {
      * <p>The new SetMultimap uses the same map supplier as the original when this multimap was created with one.
      * A multimap built over an existing map (by {@link #wrap(Map)}, {@link #fromMap(Map)} or {@code of(..)}, for
      * example) has no map supplier; its copy gets a compatible empty map of the same kind, with the same fallbacks
-     * as {@link #fromMap(Map)} for a runtime map type that cannot be instantiated.</p>
+     * as {@link #fromMap(Map)} for a runtime map type that cannot be instantiated (including falling back to a
+     * {@link java.util.LinkedHashMap} when backed by a {@link BiMap}, whose value-uniqueness constraint rejects
+     * distinct keys with equal value sets).</p>
      *
      * <p>Structural modifications to the returned multimap will not affect the original and vice versa.
      * Keys and individual values are shared references, so changes to those objects remain visible through both multimaps.
@@ -1011,7 +1065,8 @@ public final class SetMultimap<K, E> extends Multimap<K, E, Set<E>> {
      */
     @Override
     public SetMultimap<K, E> copy() throws IllegalArgumentException, NullPointerException, UnsupportedOperationException {
-        final SetMultimap<K, E> copy = mapSupplier == null ? new SetMultimap<>(Maps.newTargetMap(backingMap), valueSupplier)
+        final SetMultimap<K, E> copy = mapSupplier == null
+                ? new SetMultimap<>(backingMap instanceof BiMap ? N.newLinkedHashMap(backingMap.size()) : Maps.newTargetMap(backingMap), valueSupplier)
                 : new SetMultimap<>(mapSupplier, valueSupplier);
 
         copyInto(copy);
@@ -1071,13 +1126,13 @@ public final class SetMultimap<K, E> extends Multimap<K, E, Set<E>> {
      * the backing map's encounter order. It
      * converts each value set to an {@link ImmutableSet} and wraps the result in an {@link ImmutableMap}.
      * A {@link BiMap} backing map is not mirrored (the result uses a {@code LinkedHashMap}), because two keys'
-     * value sets can become equal after the keys were added, which a {@code BiMap} would reject.
+     * value sets can become equal after the keys were added, which a {@code BiMap} would reject.</p>
      *
      * <p>Each value set is copied in its iteration order into a set that compares elements with {@code equals}, except
      * that, as in {@link #copy()}, a sorted set keeps its comparator and an {@link IdentityHashSet} keeps reference
      * membership. Any other set holding elements that such a copy would merge is copied through the value supplier,
      * which must keep them apart.
-     * The returned map and its value sets reject structural changes. Keys and individual values are not deep-copied.
+     * The returned map and its value sets reject structural changes. Keys and individual values are not deep-copied.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1092,13 +1147,14 @@ public final class SetMultimap<K, E> extends Multimap<K, E, Set<E>> {
      * @return an {@link ImmutableMap} where each key from this multimap is associated with an
      *         {@link ImmutableSet} containing all values that were associated with that key;
      *         an empty map if this multimap is empty
-     * @throws IllegalArgumentException if a value set cannot be copied independently or without losing distinct elements
+     * @throws IllegalArgumentException if a stored value set is {@code null}, or a value set cannot be copied
+     *         independently or without losing distinct elements
      * @throws NullPointerException if the value supplier returns {@code null}
      * @throws UnsupportedOperationException if a supplied value set cannot be filled
      * @see #toImmutableMap(IntFunction)
      */
     @SuppressWarnings("unchecked")
-    public ImmutableMap<K, ImmutableSet<E>> toImmutableMap() {
+    public ImmutableMap<K, ImmutableSet<E>> toImmutableMap() throws IllegalArgumentException, NullPointerException, UnsupportedOperationException {
         // A BiMap checks value uniqueness only when a key is added: sets later made equal in place (a={1,2} and
         // b={2,1} after put("a", 2) and put("b", 1)) are accepted by the backing map but would make a BiMap copy throw.
         final Map<K, ImmutableSet<E>> map = backingMap instanceof BiMap ? N.newLinkedHashMap(backingMap.size()) : Maps.newTargetMap(backingMap);
@@ -1111,13 +1167,13 @@ public final class SetMultimap<K, E> extends Multimap<K, E, Set<E>> {
      * Each key is associated with an immutable set of values.
      *
      * <p>The provided map supplier allows you to control the type of the underlying map in the returned ImmutableMap
-     * (e.g., use a TreeMap for sorted keys, or a LinkedHashMap for insertion-order).
+     * (e.g., use a TreeMap for sorted keys, or a LinkedHashMap for insertion-order).</p>
      *
      * <p>Each value set is copied in its iteration order into a set that compares elements with {@code equals}, except
      * that, as in {@link #copy()}, a sorted set keeps its comparator and an {@link IdentityHashSet} keeps reference
      * membership. Any other set holding elements that such a copy would merge is copied through the value supplier,
      * which must keep them apart.
-     * The returned map and its value sets reject structural changes. Keys and individual values are not deep-copied.
+     * The returned map and its value sets reject structural changes. Keys and individual values are not deep-copied.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1134,8 +1190,8 @@ public final class SetMultimap<K, E> extends Multimap<K, E, Set<E>> {
      *                    and must not return {@code null}
      * @return an {@link ImmutableMap} where each key from this multimap is associated with an
      *         {@link ImmutableSet} containing all values that were associated with that key
-     * @throws IllegalArgumentException if {@code mapSupplier} is {@code null}, or a value set cannot be copied
-     *         independently or without losing distinct elements
+     * @throws IllegalArgumentException if {@code mapSupplier} is {@code null}, a stored value set is {@code null},
+     *         or a value set cannot be copied independently or without losing distinct elements
      * @throws NullPointerException if {@code mapSupplier} or the value supplier returns {@code null}, or a stored key is {@code null} and the
      *         supplied map rejects null-key insertion
      * @throws ClassCastException if a stored key cannot be compared or inserted into the supplied map
@@ -1156,13 +1212,15 @@ public final class SetMultimap<K, E> extends Multimap<K, E, Set<E>> {
         Map<Set<E>, Boolean> seen = null;
 
         for (final Map.Entry<K, Set<E>> entry : backingMap.entrySet()) {
-            final Set<E> source = entry.getValue();
+            // Bug fix: a null value collection (possible only in a corrupted backing map) used to be copied as an empty
+            // immutable collection, silently dropping the corruption; it is now rejected with IllegalArgumentException.
+            final Set<E> source = N.checkArgNotNull(entry.getValue(), "the backing map contains a null value collection");
             // ImmutableSet.copyOf keeps the encounter order but compares with equals: exact for an equals-based set, but a
             // sorted or identity set would lose its membership rule and any elements that rule holds apart. Those sets, and
             // any other set the equals-based copy shrinks, get an independent copy by the copy() policy, wrapped.
             ImmutableSet<E> values = source instanceof java.util.SortedSet || source instanceof IdentityHashSet ? null : ImmutableSet.copyOf(source);
 
-            if (values == null || values.size() != N.size(source)) {
+            if (values == null || values.size() != source.size()) {
                 if (values == null) {
                     // A sorted or identity set: copyValueCollection rebuilds it with its own constructor, never with the value
                     // supplier, so it does not read `seen` (which may still be null); and a later supplier call cannot hand

@@ -182,8 +182,10 @@ public final class PrimitiveLongListType extends AbstractPrimitiveListType<LongL
      *
      * @param str the string to parse, expected format is "[value1, value2, ...]"
      * @return the parsed LongList, or {@code null} if the input string is {@code null}, empty or blank
-     * @throws IllegalArgumentException if an unquoted element is empty or whitespace-only.
-     * @throws NumberFormatException if an element is not a valid integer literal
+     * @throws IllegalArgumentException if an unquoted element is empty or whitespace-only, or a quoted element
+     *         contains a malformed Unicode escape.
+     * @throws NumberFormatException if an element, read by its content when quoted, is not a valid integer literal (an
+     *         empty quoted element included)
      * @throws ArithmeticException if an element is out of the {@code long} range (e.g. {@code 9223372036854775808})
      * @see #valueOf(Object)
      * @see #stringOf(LongList)
@@ -196,6 +198,28 @@ public final class PrimitiveLongListType extends AbstractPrimitiveListType<LongL
         }
 
         final long[] array = arrayType.valueOf(str);
+        return array == null ? null : LongList.of(array);
+    }
+
+    /**
+     * Converts an object to a {@link LongList}, copying an existing {@code LongList} or {@code long[]}
+     * directly when using the built-in {@code long[]} handler.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return the converted {@code LongList}, or {@code null} if {@code obj} is {@code null}
+     */
+    @MayReturnNull
+    @Override
+    public LongList valueOf(final Object obj) {
+        if (obj == null) {
+            return null;
+        } else if (obj instanceof LongList list && arrayType instanceof PrimitiveLongArrayType) {
+            return list.copy();
+        } else if (obj instanceof String str) {
+            return valueOf(str);
+        }
+
+        final long[] array = arrayType.valueOf(obj);
         return array == null ? null : LongList.of(array);
     }
 
@@ -224,10 +248,9 @@ public final class PrimitiveLongListType extends AbstractPrimitiveListType<LongL
      * @param x the list to append; may be {@code null}
      * @throws NullPointerException if {@code appendable} is {@code null}
      * @throws IOException if writing to the destination fails
-     * @implNote With the built-in array handler and a destination known not to invoke application callbacks,
-     * this method reads the backing array directly up to {@code x.size()}. Otherwise, it delegates to the cached
-     * array handler with a snapshot of the logical elements, taken before invoking destination or handler callbacks.
-     * Neither path trims the list or includes unused backing-array capacity.
+     * @implNote With the built-in array handler, this method reads the backing array directly up to {@code x.size()}.
+     * A custom cached array handler instead receives a copy containing only the logical elements. Neither path trims
+     * the list or includes unused backing-array capacity. The list must not be modified during this call.
      * @see #arrayType()
      * @see #serializeTo(CharacterWriter, LongList, JsonXmlSerConfig)
      */
@@ -236,7 +259,7 @@ public final class PrimitiveLongListType extends AbstractPrimitiveListType<LongL
     public void appendTo(final Appendable appendable, final LongList x) throws NullPointerException, IOException {
         if (x == null) {
             appendable.append(NULL_STRING);
-        } else if (arrayType instanceof PrimitiveLongArrayType && canWriteDirectly(appendable)) {
+        } else if (arrayType instanceof PrimitiveLongArrayType) {
             appendTo(appendable, x.internalArray(), x.size());
         } else {
             arrayType.appendTo(appendable, x.toArray());
@@ -276,11 +299,9 @@ public final class PrimitiveLongListType extends AbstractPrimitiveListType<LongL
      * @param config the serialization configuration; may be {@code null} and is passed unchanged when delegating to the array handler
      * @throws NullPointerException if {@code writer} is {@code null}
      * @throws IOException if writing to the destination fails
-     * @implNote With the built-in array handler, a writer known not to invoke application callbacks, and either
-     * a {@code null} configuration or an unextended built-in JSON/XML configuration, this method reads the backing
-     * array directly up to {@code x.size()}. Otherwise, it delegates to the cached array handler with a snapshot of
-     * the logical elements, taken before invoking writer, configuration, or handler callbacks. Neither path trims
-     * the list or includes unused backing-array capacity.
+     * @implNote With the built-in array handler, this method reads the backing array directly up to {@code x.size()}.
+     * A custom cached array handler instead receives a copy containing only the logical elements. Neither path trims
+     * the list or includes unused backing-array capacity. The list must not be modified during this call.
      * @see #arrayType()
      * @see #appendTo(Appendable, LongList)
      */
@@ -289,7 +310,7 @@ public final class PrimitiveLongListType extends AbstractPrimitiveListType<LongL
     public void serializeTo(final CharacterWriter writer, final LongList x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
-        } else if (arrayType instanceof PrimitiveLongArrayType && canWriteDirectly(writer, config)) {
+        } else if (arrayType instanceof PrimitiveLongArrayType) {
             serializeTo(writer, x.internalArray(), x.size(), config);
         } else {
             arrayType.serializeTo(writer, x.toArray(), config);

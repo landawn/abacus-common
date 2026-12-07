@@ -30,7 +30,7 @@ import java.io.Serializable;
  * MutableChar instance concurrently, and at least one thread modifies it, external
  * synchronization is required.</p>
  *
- * <p><strong>Note:</strong> this class has value-based {@code equals}/{@code hashCode} but is
+ * <p><strong>Note:</strong> This class has value-based {@code equals}/{@code hashCode} but is
  * mutable. Do not mutate an instance while it is in use as a key in a hash-based collection or as
  * an element of a hash set; changing the value can make the entry unreachable in its current
  * bucket.</p>
@@ -48,7 +48,6 @@ import java.io.Serializable;
  *
  * <p>Note: This class is adapted from Apache Commons Lang.</p>
  *
- * @version $Id: MutableChar.java 1669791 2015-03-28 15:22:59Z britter $
  * @see Character
  * @see Serializable
  * @see Comparable
@@ -92,8 +91,7 @@ public final class MutableChar implements Mutable, Serializable, Comparable<Muta
 
     /**
      * Creates a new MutableChar instance with the specified value.
-     * This is a factory method that provides a more fluent way to create instances
-     * compared to using the constructor directly.
+     * This is a factory method that provides a fluent way to create instances.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -202,7 +200,7 @@ public final class MutableChar implements Mutable, Serializable, Comparable<Muta
      */
     public char setAndGet(final char newValue) {
         this.value = newValue;
-        return this.value;
+        return newValue;
     }
 
     /**
@@ -496,17 +494,14 @@ public final class MutableChar implements Mutable, Serializable, Comparable<Muta
      */
     @Override
     public boolean equals(final Object obj) {
-        if (obj instanceof MutableChar) {
-            return value == ((MutableChar) obj).value;
-        }
-
-        return false;
+        return obj instanceof MutableChar other && value == other.value;
     }
 
     /**
      * Returns a hash code for this MutableChar.
-     * The hash code is equal to the numeric value of the contained char, so two MutableChar
-     * instances with the same value have the same hash code.
+     * The hash code is computed using {@link Character#hashCode(char)} (equal to the numeric
+     * {@code int} value of the wrapped {@code char}), so two MutableChar instances with the same
+     * value have the same hash code.
      *
      * <p>Note, however, that the value is mutable: do not mutate an instance while it is in use as a
      * key in a hash-based collection, because changing the value can make the entry unreachable in
@@ -526,7 +521,7 @@ public final class MutableChar implements Mutable, Serializable, Comparable<Muta
      */
     @Override
     public int hashCode() {
-        return value;
+        return Character.hashCode(value);
     }
 
     //-----------------------------------------------------------------------

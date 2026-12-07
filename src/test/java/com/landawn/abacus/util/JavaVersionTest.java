@@ -427,4 +427,63 @@ public class JavaVersionTest extends TestBase {
         assertEquals(-1f, toFloatVersion("."));
         assertEquals(17f, toFloatVersion("17"));
     }
+
+    @Test
+    public void testGetAndOf_rejectLeadingZerosAndMalformedDots() {
+        for (final String invalid : new String[] { "040", "0050", "040.0.1", "09", "025", "17.", "1.8.", "40.", "17..1", "40..1", "17.abc", "1.8..0", ".17" }) {
+            final IllegalArgumentException fromOf = assertThrows(IllegalArgumentException.class, () -> JavaVersion.of(invalid), "of(\"" + invalid + "\")");
+            assertEquals("Invalid Java version: " + invalid, fromOf.getMessage());
+
+            final IllegalArgumentException fromGet = assertThrows(IllegalArgumentException.class, () -> JavaVersion.get(invalid), "get(\"" + invalid + "\")");
+            assertEquals("Invalid Java version: " + invalid, fromGet.getMessage());
+        }
+
+        for (final String invalidSuffixed : new String[] { "17.-ea", "17.+35", "17..1-ea", "040-ea", "040+12" }) {
+            final IllegalArgumentException fromOf = assertThrows(IllegalArgumentException.class, () -> JavaVersion.of(invalidSuffixed),
+                    "of(\"" + invalidSuffixed + "\")");
+            assertEquals("Invalid Java version: " + invalidSuffixed, fromOf.getMessage());
+        }
+
+        // Every dot must be followed by an ASCII digit, in the components after the feature number too.
+        for (final String invalid : new String[] { "1.8.0.u312", "17.0.1.fb", "1.8.0_292.hotspot", "17." }) {
+            final IllegalArgumentException fromOf = assertThrows(IllegalArgumentException.class, () -> JavaVersion.of(invalid), "of(\"" + invalid + "\")");
+            assertEquals("Invalid Java version: " + invalid, fromOf.getMessage());
+
+            final IllegalArgumentException fromGet = assertThrows(IllegalArgumentException.class, () -> JavaVersion.get(invalid), "get(\"" + invalid + "\")");
+            assertEquals("Invalid Java version: " + invalid, fromGet.getMessage());
+        }
+
+        // Positive controls: well-formed later components still resolve.
+        assertEquals(JavaVersion.JAVA_1_8, JavaVersion.of("1.8.0_292"));
+        assertEquals(JavaVersion.JAVA_1_8, JavaVersion.get("1.8.0_292"));
+        assertEquals(JavaVersion.JAVA_17, JavaVersion.of("17.0.1+12-LTS"));
+        assertEquals(JavaVersion.JAVA_17, JavaVersion.get("17.0.1+12-LTS"));
+        assertEquals(JavaVersion.JAVA_11, JavaVersion.of("11.0.20.1"));
+        assertEquals(JavaVersion.JAVA_11, JavaVersion.get("11.0.20.1"));
+    }
+
+    @Test
+    public void testMaxVersion_rejectsNonFinitePropertyValues() throws Exception {
+        final Method maxVersionMethod = JavaVersion.class.getDeclaredMethod("maxVersion");
+        maxVersionMethod.setAccessible(true);
+
+        final String previousVersion = System.getProperty("java.specification.version");
+
+        try {
+            System.setProperty("java.specification.version", "Infinity");
+            assertEquals(99f, (float) maxVersionMethod.invoke(null), 0.0001f);
+
+            System.setProperty("java.specification.version", "-Infinity");
+            assertEquals(99f, (float) maxVersionMethod.invoke(null), 0.0001f);
+
+            System.setProperty("java.specification.version", "NaN");
+            assertEquals(99f, (float) maxVersionMethod.invoke(null), 0.0001f);
+        } finally {
+            if (previousVersion == null) {
+                System.clearProperty("java.specification.version");
+            } else {
+                System.setProperty("java.specification.version", previousVersion);
+            }
+        }
+    }
 }

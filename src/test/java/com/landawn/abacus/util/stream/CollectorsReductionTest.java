@@ -1015,19 +1015,21 @@ public class CollectorsReductionTest extends CollectorsTestSupport {
     }
 
     @Test
-    public void testMinMaxByOrdersNullKeyBeforeNonNullKeys() {
+    public void testMinMaxByOrdersNullKeysAsMinByAndMaxBy() {
+        // 2026-11-27 owner decision: null keys are ordered as by minBy (last) and maxBy (first), so a null key is never
+        // selected while a non-null key is present (minMaxBy used to order null keys first and return "bb" as the minimum).
         final Optional<Pair<String, String>> result = Stream.of("bb", "a", "ccc").collect(Collectors.minMaxBy(s -> "bb".equals(s) ? null : s.length()));
 
         assertTrue(result.isPresent());
-        assertEquals("bb", result.get().left());
+        assertEquals("a", result.get().left());
         assertEquals("ccc", result.get().right());
 
-        // minBy, by contrast, orders null keys last.
+        // the same element minBy selects
         assertEquals("a", Stream.of("bb", "a", "ccc").collect(Collectors.minBy(s -> "bb".equals(s) ? null : s.length())).get());
 
         final Optional<String> withFinisher = Stream.of("bb", "a", "ccc")
                 .collect(Collectors.minMaxBy(s -> "bb".equals(s) ? null : s.length(), (min, max) -> min + "-" + max));
-        assertEquals("bb-ccc", withFinisher.get());
+        assertEquals("a-ccc", withFinisher.get());
     }
 
     @Test
@@ -1240,7 +1242,7 @@ public class CollectorsReductionTest extends CollectorsTestSupport {
     @Test
     public void testOnlyOne_MultipleElements_ThrowsException() {
         final TooManyElementsException e = assertThrows(TooManyElementsException.class, () -> stringList.stream().collect(Collectors.onlyOne()));
-        assertEquals("More than one element", e.getMessage());
+        assertEquals("There are at least two elements: apple, banana", e.getMessage());
     }
 
     @Test

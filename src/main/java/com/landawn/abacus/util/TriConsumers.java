@@ -16,14 +16,15 @@
 package com.landawn.abacus.util;
 
 /**
- * Utility class providing various TriConsumer implementations and factory methods.
- * This class is reserved for future TriConsumer utilities.
+ * Utility class reserved for future {@link com.landawn.abacus.util.function.TriConsumer} implementations
+ * and factory methods.
  *
  * <p>This class is a top-level sibling of {@link Fn}, not a nested type. Use {@link Fn} for the
  * general functional-interface factory and {@link Fnn} for {@link Throwables} variants that can
  * declare checked exceptions. For one- and two-argument consumers see {@link Consumers} and
  * {@link BiConsumers}.</p>
  *
+ * @see com.landawn.abacus.util.function.TriConsumer
  * @see Fn
  * @see Fnn
  * @see Consumers

@@ -13,6 +13,7 @@ import java.io.Reader;
 import java.io.StringReader;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BiFunction;
@@ -399,5 +400,62 @@ public class CsvUtilStreamTest extends CsvUtilTestSupport {
     }
 
     // ---- deep review 2026-10-27 G137 end ----
+
+    @Test
+    public void testStream_ClosingUnconsumedStreamDoesNotReadOrValidateSource() {
+        final CountingReader r1 = new CountingReader("a,b\n1,2\n");
+        CsvUtil.stream(r1, List.of("missingCol"), Person.class, false).close();
+        assertEquals(0, r1.reads);
+        assertFalse(r1.closed);
+        assertEquals("a,b\n1,2\n", IOUtil.readAllToString(r1));
+
+        final CountingReader r2 = new CountingReader("a,b\n1,2\n");
+        CsvUtil.stream(r2, List.of("missingCol"), (cols, row) -> row.get(0), false).close();
+        assertEquals(0, r2.reads);
+        assertFalse(r2.closed);
+        assertEquals("a,b\n1,2\n", IOUtil.readAllToString(r2));
+
+        final CountingReader r3 = new CountingReader("\"unterminated");
+        CsvUtil.stream(r3, Person.class, true).close();
+        assertEquals(0, r3.reads);
+        assertTrue(r3.closed);
+
+        final CountingReader r4 = new CountingReader("\"unterminated");
+        CsvUtil.stream(r4, (cols, row) -> row.get(0), true).close();
+        assertEquals(0, r4.reads);
+        assertTrue(r4.closed);
+    }
+
+    @Test
+    public void testStream_RowMapperAllowsNullHeaderColumnName() {
+        CsvUtil.setHeaderParser(CsvUtil.CSV_HEADER_PARSER_IN_JSON);
+        CsvUtil.setLineParser(CsvUtil.CSV_LINE_PARSER_IN_JSON);
+        try {
+            final String jsonCsv = "[\"id\",null]\n[\"1\",\"x\"]\n";
+
+            try (Stream<String> s1 = CsvUtil.stream(new StringReader(jsonCsv), (cols, row) -> cols.get(0) + ":" + cols.get(1) + ":" + row.get(1), true)) {
+                assertEquals(List.of("id:null:x"), s1.toList());
+            }
+
+            try (Stream<String> s2 = CsvUtil.stream(new StringReader(jsonCsv), Arrays.asList(null, "id"),
+                    (cols, row) -> cols.get(0) + ":" + cols.get(1) + ":" + row.get(0) + ":" + row.get(1), true)) {
+                assertEquals(List.of("id:null:1:x"), s2.toList());
+            }
+
+            try (Stream<String> s2OnlyNull = CsvUtil.stream(new StringReader(jsonCsv), Arrays.asList((String) null),
+                    (cols, row) -> cols.get(0) + ":" + row.get(0), true)) {
+                assertEquals(List.of("null:x"), s2OnlyNull.toList());
+            }
+
+            try (Stream<Person> s3 = CsvUtil.stream(new StringReader(jsonCsv), null, Person.class, true)) {
+                final List<Person> persons = s3.toList();
+                assertEquals(1, persons.size());
+                assertEquals("1", persons.get(0).getId());
+            }
+        } finally {
+            CsvUtil.resetHeaderParser();
+            CsvUtil.resetLineParser();
+        }
+    }
 
 }

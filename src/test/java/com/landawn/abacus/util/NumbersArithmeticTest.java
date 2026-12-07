@@ -610,4 +610,17 @@ public class NumbersArithmeticTest extends NumbersTestSupport {
         assertThrows(ArithmeticException.class, () -> Numbers.subtractExact(Integer.MIN_VALUE, 1));
         assertThrows(ArithmeticException.class, () -> Numbers.subtractExact(Long.MIN_VALUE, 1L));
     }
+
+    @Test
+    public void testCeilingPowerOfTwoBigIntegerIdentityVsSubclass() {
+        final BigInteger exactPow2 = BigInteger.ONE.shiftLeft(80);
+        org.junit.jupiter.api.Assertions.assertSame(exactPow2, Numbers.ceilingPowerOfTwo(exactPow2));
+
+        @SuppressWarnings("serial")
+        final BigInteger subPow2 = new BigInteger(exactPow2.toString()) {
+        };
+        final BigInteger normalized = Numbers.ceilingPowerOfTwo(subPow2);
+        assertEquals(exactPow2, normalized);
+        assertEquals(BigInteger.class, normalized.getClass());
+    }
 }

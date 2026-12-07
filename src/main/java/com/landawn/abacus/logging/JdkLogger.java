@@ -15,6 +15,7 @@
 package com.landawn.abacus.logging;
 
 import java.util.Iterator;
+import java.util.Set;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
 
@@ -60,11 +61,39 @@ class JdkLogger extends AbstractLogger {
 
     /**
      * Stack walker used to infer the caller location. Reflection frames are shown so that the visible frames are
-     * the same as those of a {@link Throwable} stack trace.
+     * the same as those of a {@link Throwable} stack trace, and class references are retained so logging framework
+     * frames can be skipped by {@code Class} identity without materializing frame class-name strings.
      */
-    private static final StackWalker STACK_WALKER = StackWalker.getInstance(StackWalker.Option.SHOW_REFLECT_FRAMES);
+    private static final StackWalker STACK_WALKER = StackWalker
+            .getInstance(Set.of(StackWalker.Option.SHOW_REFLECT_FRAMES, StackWalker.Option.RETAIN_CLASS_REFERENCE));
 
     private final java.util.logging.Logger loggerImpl;
+
+    /**
+     * @throws NullPointerException if {@code level} is {@code null}.
+     */
+    @Override
+    void log(final LogLevel level, final String message) throws NullPointerException {
+        log(SELF, toBackendLevel(level), message, null);
+    }
+
+    /**
+     * @throws NullPointerException if {@code level} is {@code null}.
+     */
+    @Override
+    void log(final LogLevel level, final String message, final Throwable throwable) throws NullPointerException {
+        log(SELF, toBackendLevel(level), message, throwable);
+    }
+
+    private static Level toBackendLevel(final LogLevel level) {
+        return switch (level) {
+            case TRACE -> Level.FINEST;
+            case DEBUG -> Level.FINE;
+            case INFO -> Level.INFO;
+            case WARN -> Level.WARNING;
+            case ERROR -> Level.SEVERE;
+        };
+    }
 
     /**
      * Constructs a {@code JdkLogger} with the specified name.
@@ -86,7 +115,8 @@ class JdkLogger extends AbstractLogger {
      * logger.info("Logger initialized");
      * }</pre>
      *
-     * @param name the name of the logger
+     * @param name the name of the logger; must not be {@code null}
+     * @throws IllegalArgumentException if {@code name} is {@code null}
      */
     public JdkLogger(final String name) {
         super(name);
@@ -364,13 +394,15 @@ class JdkLogger extends AbstractLogger {
          * capturing and materializing the whole stack with new Throwable().getStackTrace(). SHOW_REFLECT_FRAMES keeps the
          * same frames visible as a Throwable stack trace does (reflection frames shown, hidden frames not).
          */
+        final boolean matchSelfByClass = SELF.equals(callerFQCN);
         final StackWalker.StackFrame caller = STACK_WALKER.walk(frames -> {
             boolean frameworkFrameSeen = false;
 
             for (final Iterator<StackWalker.StackFrame> iter = frames.iterator(); iter.hasNext();) {
                 final StackWalker.StackFrame frame = iter.next();
-                final String className = frame.getClassName();
-                final boolean isFrameworkFrame = className.equals(callerFQCN) || className.equals(SUPER);
+                final Class<?> declaringClass = frame.getDeclaringClass();
+                final boolean isFrameworkFrame = declaringClass == AbstractLogger.class
+                        || (matchSelfByClass ? declaringClass == JdkLogger.class : frame.getClassName().equals(callerFQCN));
 
                 if (isFrameworkFrame) {
                     frameworkFrameSeen = true;

@@ -31,9 +31,10 @@ import com.landawn.abacus.util.cs;
  * This class provides a fluent interface for configuring various HTTP request parameters
  * including timeouts, headers, SSL settings, proxy configuration, and content format.
  *
- * <p>{@code HttpSettings} can be used with both {@link HttpClient} and {@link HttpRequest} to
- * customize request behavior. Settings can be applied globally to an {@code HttpClient} instance
- * or per-request.</p>
+ * <p>{@code HttpSettings} is primarily used with {@link HttpClient} and {@link HttpRequest} to
+ * customize request behavior globally on a client instance or per-request (headers and content
+ * format helpers can also be inspected when building {@link OkHttpRequest} or
+ * {@link com.landawn.abacus.http.v2.HttpRequest}).</p>
  *
  * <p><b>Thread-safety:</b> Instances of this class are mutable and are not thread-safe.
  * Construct or {@link #copy() copy} a dedicated instance per thread, or apply external
@@ -228,7 +229,7 @@ public final class HttpSettings {
      * Values above {@link Integer#MAX_VALUE} are saturated when applied to
      * {@link java.net.HttpURLConnection}.
      *
-     * <p><b>Note:</b> Only for {@code HttpClient}, not for {@code OkHttpClient}.
+     * <p><b>Note:</b> Only for {@link HttpClient}/{@link HttpRequest}, not for {@code OkHttpRequest} or {@code v2.HttpRequest}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -361,7 +362,7 @@ public final class HttpSettings {
      * Sets whether to use caches for HTTP connections.
      * When enabled, the HTTP implementation may cache responses.
      *
-     * <p><b>Note:</b> Only for {@code HttpClient}, not for {@code OkHttpClient}.
+     * <p><b>Note:</b> Only for {@link HttpClient}/{@link HttpRequest}, not for {@code OkHttpRequest} or {@code v2.HttpRequest}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -413,7 +414,7 @@ public final class HttpSettings {
      * Sets whether the connection will be used for input.
      * This should almost always be {@code true} (the default).
      *
-     * <p><b>Note:</b> Only for {@code HttpClient}, not for {@code OkHttpClient}.
+     * <p><b>Note:</b> Only for {@link HttpClient}/{@link HttpRequest}, not for {@code OkHttpRequest} or {@code v2.HttpRequest}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -466,15 +467,15 @@ public final class HttpSettings {
      * Sets whether the connection will be used for output.
      * When disabled, {@link HttpClient} does not write a configured request body. The default is
      * {@code true}, but output is enabled on the underlying connection only for requests that carry
-     * a body: methods {@code POST}, {@code PUT}, {@code PATCH} and {@code OPTIONS}, or an explicit
+     * a body: methods {@code POST}, {@code PUT} and {@code OPTIONS}, or an explicit
      * request body set through {@code HttpRequest.body(...)}.
      *
-     * <p><b>Note:</b> Only for {@code HttpClient}, not for {@code OkHttpClient}.
+     * <p><b>Note:</b> Only for {@link HttpClient}/{@link HttpRequest}, not for {@code OkHttpRequest} or {@code v2.HttpRequest}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * settings.doOutput(true);   // true enables output (default)
-     * settings.doOutput(false);  // suppresses a configured POST/PUT/PATCH request body
+     * settings.doOutput(false);  // suppresses a configured POST/PUT/OPTIONS request body
      * }</pre>
      *
      * @param doOutput {@code true} if the connection will be used for output
@@ -574,8 +575,12 @@ public final class HttpSettings {
      * deserialized on success, which can improve performance for requests where the response
      * is not needed.
      *
-     * <p><b>&#9888;&#65039;</b> The HTTP status is still checked: a non-successful response (non-2xx)
-     * raises an exception (with the error body included in the message) even for a one-way request.
+     * <p><b>&#9888;&#65039;</b> The HTTP status is still checked for typed/void result calls: a
+     * non-successful response (non-2xx) raises an exception (with the error body included in the
+     * message) unless {@link HttpResponse}{@code .class} is requested (in which case {@code null} is
+     * returned without reading the body). Requests that explicitly forward the response to a
+     * {@code File}, {@code OutputStream}, or {@code Writer} always write the response body and ignore
+     * this flag.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -605,9 +610,16 @@ public final class HttpSettings {
      *
      * settings.setContentFormat(ContentFormat.JSON);
      * settings.getContentFormat();                   // returns ContentFormat.JSON
+     *
+     * HttpSettings.create().setContentFormat(ContentFormat.GZIP).setContentType("application/xml")
+     *         .getContentFormat();                   // returns ContentFormat.XML_GZIP
      * }</pre>
      *
-     * @return the configured content format; when none is configured ({@code null} or
+     * <p>A compression-only format ({@link ContentFormat#GZIP}, {@link ContentFormat#BR}, ...) is combined with the
+     * {@code Content-Type} header when one is set, so the serializer matches the declared media type.</p>
+     *
+     * @return the configured content format (a compression-only one combined with the {@code Content-Type} header,
+     *         when present); when none is configured ({@code null} or
      *         {@link ContentFormat#NONE}) and the headers object exists (for example a header was set, or {@link #headers()}
      *         was called), the format derived from the headers, which is {@link ContentFormat#NONE} when they carry
      *         no {@code Content-Type} or {@code Content-Encoding}; {@code null} only when no format is set and
@@ -616,6 +628,22 @@ public final class HttpSettings {
     public ContentFormat getContentFormat() {
         if ((contentFormat == null || contentFormat == ContentFormat.NONE) && headers != null) {
             return HttpUtil.getContentFormat(HttpUtil.getContentType(headers), HttpUtil.getContentEncoding(headers));
+        }
+
+        // Bug fix: a compression-only format (GZIP, BR, ...) is combined with the Content-Type header, so GZIP with
+        // "application/xml" is XML_GZIP. Returning the bare GZIP selected the JSON serializer and sent JSON under an XML
+        // header whenever these settings were used as client defaults.
+        if (contentFormat != null && contentFormat != ContentFormat.KRYO && headers != null && Strings.isEmpty(HttpUtil.getContentType(contentFormat))
+                && Strings.isNotEmpty(HttpUtil.getContentEncoding(contentFormat))) {
+            final String headerContentType = HttpUtil.getContentType(headers);
+
+            if (Strings.isNotEmpty(headerContentType)) {
+                final ContentFormat combined = HttpUtil.getContentFormat(headerContentType, HttpUtil.getContentEncoding(contentFormat));
+
+                if (combined != ContentFormat.NONE) {
+                    return combined;
+                }
+            }
         }
 
         return contentFormat;
@@ -834,6 +862,8 @@ public final class HttpSettings {
      * @see HttpHeaders
      */
     public HttpSettings header(final String name, final Object value) throws IllegalArgumentException {
+        N.checkArgNotNull(name, cs.name);
+
         headers().set(name, value);
 
         return this;
@@ -863,8 +893,9 @@ public final class HttpSettings {
         N.checkArgNotNull(name1, cs.name1);
         N.checkArgNotNull(name2, cs.name2);
 
-        headers().set(name1, value1);
-        headers().set(name2, value2);
+        final HttpHeaders h = headers();
+        h.set(name1, value1);
+        h.set(name2, value2);
 
         return this;
     }
@@ -900,9 +931,10 @@ public final class HttpSettings {
         N.checkArgNotNull(name2, cs.name2);
         N.checkArgNotNull(name3, cs.name3);
 
-        headers().set(name1, value1);
-        headers().set(name2, value2);
-        headers().set(name3, value3);
+        final HttpHeaders h = headers();
+        h.set(name1, value1);
+        h.set(name2, value2);
+        h.set(name3, value3);
 
         return this;
     }
@@ -937,6 +969,10 @@ public final class HttpSettings {
     public HttpSettings headers(final Map<String, ?> headers) throws IllegalArgumentException {
         N.checkArgNotNull(headers, cs.headers);
 
+        for (final String key : headers.keySet()) {
+            N.checkArgNotNull(key, cs.name);
+        }
+
         headers().setAll(headers);
 
         return this;
@@ -970,10 +1006,17 @@ public final class HttpSettings {
             return this;
         }
 
-        headers().clear();
+        if (headers != null) {
+            for (final String key : headers.map.keySet()) {
+                N.checkArgNotNull(key, cs.name);
+            }
+        }
+
+        final HttpHeaders h = headers();
+        h.clear();
 
         if (headers != null) {
-            headers().setAll(headers.map);
+            h.setAll(headers.map);
         }
 
         return this;
@@ -1029,7 +1072,7 @@ public final class HttpSettings {
     /**
      * Creates a copy of this HttpSettings object.
      * The copy includes all settings: timeouts, SSL socket factory, proxy, the caching/input/output
-     * flags, the one-way flag, the content format and the headers. The headers are copied into a new
+     * flags, the one-way and request-body streaming flags, the content format and the headers. The headers are copied into a new
      * {@link HttpHeaders} instance, in the same order, so adding, replacing, or removing headers does not affect
      * the other instance. Mutable header values and the {@code sslSocketFactory} and {@code proxy}
      * references themselves are shared.

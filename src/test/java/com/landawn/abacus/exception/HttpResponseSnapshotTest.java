@@ -238,4 +238,58 @@ public class HttpResponseSnapshotTest extends TestBase {
         final HttpResponseException ex = new HttpResponseException("http://localhost/x", 500, "ERR", null, sb.toString());
         assertEquals("500: ERR. " + sb.substring(0, max - 1) + "... (truncated)", ex.getMessage());
     }
+
+    @Test
+    public void testEmptyRawResponseBodyReusesSharedEmptyArray() {
+        final HttpResponseException ex = new HttpResponseException("http://localhost/x", 500, "ERR", null, null, new byte[0], null);
+        assertSame(com.landawn.abacus.util.N.EMPTY_BYTE_ARRAY, ex.rawResponseBody());
+    }
+
+    @Test
+    public void testDeserializationRejectsNullResponseBodyAndOversizedRawBody() throws Exception {
+        final String sentinelBody = "SENTINEL_RESPONSE_BODY_" + System.nanoTime();
+        final HttpResponseException original = new HttpResponseException("https://example.test/err", 500, "ERR", null, sentinelBody, new byte[] { 1, 2, 3 },
+                null);
+
+        final ByteArrayOutputStream nullBodyOut = new ByteArrayOutputStream();
+        try (ObjectOutputStream oos = new ObjectOutputStream(nullBodyOut) {
+            {
+                enableReplaceObject(true);
+            }
+
+            @Override
+            protected Object replaceObject(final Object obj) {
+                return obj == sentinelBody ? null : obj;
+            }
+        }) {
+            oos.writeObject(original);
+        }
+        assertThrows(java.io.InvalidObjectException.class, () -> {
+            try (ObjectInputStream ois = new ObjectInputStream(new ByteArrayInputStream(nullBodyOut.toByteArray()))) {
+                ois.readObject();
+            }
+        });
+
+        final ByteArrayOutputStream oversizedRawOut = new ByteArrayOutputStream();
+        try (ObjectOutputStream oos = new ObjectOutputStream(oversizedRawOut) {
+            {
+                enableReplaceObject(true);
+            }
+
+            @Override
+            protected Object replaceObject(final Object obj) {
+                if (obj instanceof byte[] b && b.length == 3) {
+                    return new byte[HttpUtil.MAX_ERROR_BODY_SIZE + 1];
+                }
+                return obj;
+            }
+        }) {
+            oos.writeObject(original);
+        }
+        assertThrows(java.io.InvalidObjectException.class, () -> {
+            try (ObjectInputStream ois = new ObjectInputStream(new ByteArrayInputStream(oversizedRawOut.toByteArray()))) {
+                ois.readObject();
+            }
+        });
+    }
 }

@@ -72,7 +72,9 @@ public class SeqReview20260924Test extends TestBase {
         assertEquals(1, closed.get());
 
         final AtomicInteger closed2 = new AtomicInteger();
-        assertEquals(Collections.emptyList(), tracked(closed2, 1).transform(s -> null).toList());
+        // deep review 2026-11-30 (round 12, D3): a null result is a NullPointerException, the receiver closed first (it
+        // used to be an empty sequence).
+        assertEquals("transfer returned null", assertThrows(NullPointerException.class, () -> tracked(closed2, 1).transform(s -> null)).getMessage());
         assertEquals(1, closed2.get());
     }
 
@@ -192,8 +194,12 @@ public class SeqReview20260924Test extends TestBase {
         });
 
         final Iterator<Integer> it = d.stream().iterator();
-        assertThrows(IllegalStateException.class, it::hasNext);
-        assertFalse(it.hasNext());
+        final IllegalStateException first = assertThrows(IllegalStateException.class, it::hasNext);
+        // deep review 2026-11-30 (round 5, Q-13): the failure is remembered and thrown again by a retried hasNext(), as
+        // Stream.defer does. This asserted hasNext() == false before: defer was just(supplier).flatMap(..), whose
+        // one-element source was consumed by then, so a failed sequence looked like an empty one. The failure is still
+        // final: the supplier is not invoked again.
+        org.junit.jupiter.api.Assertions.assertSame(first, assertThrows(IllegalStateException.class, it::hasNext));
         assertEquals(1, calls.get());
     }
 

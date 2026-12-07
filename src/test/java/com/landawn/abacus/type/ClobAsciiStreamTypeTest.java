@@ -260,4 +260,21 @@ public class ClobAsciiStreamTypeTest extends TestBase {
         assertEquals(expected, thrown);
     }
 
+    @Test
+    public void testSerializeTo_SubclassOverrideHonored() throws IOException {
+        final ClobAsciiStreamType custom = new ClobAsciiStreamType() {
+            @Override
+            public String stringOf(final InputStream x) {
+                return "CUSTOM";
+            }
+        };
+        final com.landawn.abacus.util.BufferedJsonWriter jsonWriter = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            custom.serializeTo(jsonWriter, new ByteArrayInputStream("raw".getBytes()), com.landawn.abacus.parser.JsonSerConfig.create());
+            assertEquals("\"CUSTOM\"", jsonWriter.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(jsonWriter);
+        }
+    }
+
 }

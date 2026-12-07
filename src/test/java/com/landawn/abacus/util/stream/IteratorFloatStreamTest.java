@@ -569,4 +569,112 @@ public class IteratorFloatStreamTest extends TestBase {
         assertTrue(it().isEmpty());
         assertFalse(it(1f).isEmpty());
     }
+
+    @Test
+    public void testKthLargestMinHeapEdgeCases() {
+        // Primitive min-heap (k >= 2) total ordering with NaN, +/-Infinity, +0.0f, and -0.0f
+        final float[] special = { -0.0f, 1.0f, Float.NEGATIVE_INFINITY, Float.NaN, 0.0f, Float.POSITIVE_INFINITY, Float.NaN };
+        // Sorted by Float.compare ascending: [-Inf, -0.0f, +0.0f, 1.0f, +Inf, NaN, NaN]
+        assertTrue(Float.isNaN(it(special).kthLargest(1).get()));
+        assertTrue(Float.isNaN(it(special).kthLargest(2).get()));
+        assertEquals(Float.POSITIVE_INFINITY, it(special).kthLargest(3).get(), 0.0f);
+        assertEquals(1.0f, it(special).kthLargest(4).get(), 0.0f);
+        assertEquals(Float.floatToRawIntBits(0.0f), Float.floatToRawIntBits(it(special).kthLargest(5).get()));
+        assertEquals(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(it(special).kthLargest(6).get()));
+        assertEquals(Float.NEGATIVE_INFINITY, it(special).kthLargest(7).get(), 0.0f);
+        assertFalse(it(special).kthLargest(8).isPresent());
+
+        // Heap array growth past initial capacity 16 (k > 16) with negative values
+        final int n = 80;
+        final float[] values = new float[n];
+        for (int i = 0; i < n; i++) {
+            values[i] = ((i * 37) % n) - 40.5f;
+        }
+        final float[] sorted = values.clone();
+        java.util.Arrays.sort(sorted);
+
+        assertEquals(sorted[n - 25], it(values).kthLargest(25).get(), 0.0f);
+        assertEquals(sorted[n - 17], it(values).kthLargest(17).get(), 0.0f);
+        assertEquals(sorted[0], it(values).kthLargest(n).get(), 0.0f);
+
+        // Unsorted size < k (both size < 16 and size > 16)
+        assertFalse(it(3.0f, 1.0f, 2.0f).kthLargest(5).isPresent());
+        assertFalse(it(values).kthLargest(n + 1).isPresent());
+    }
+
+    @Test
+    public void testFlatMapArrayAndTopCloseResourceAndParallelEarlyClose() {
+        try (final FloatStream stream = it(1.0f, 2.0f, 3.0f).flatMapArray(f -> new float[] { f, f * 10.0f })) {
+            final FloatIteratorEx iter = stream.iteratorEx();
+            assertEquals(1.0f, iter.nextFloat(), 0.0f);
+            stream.close();
+            assertFalse(iter.hasNext());
+            assertThrows(java.util.NoSuchElementException.class, iter::nextFloat);
+        }
+
+        try (final FloatStream stream = it(5.0f, 1.0f, 4.0f, 2.0f, 3.0f).top(3)) {
+            final FloatIteratorEx iter = stream.iteratorEx();
+            assertTrue(iter.hasNext());
+            iter.nextFloat();
+            stream.close();
+            assertFalse(iter.hasNext());
+            assertThrows(java.util.NoSuchElementException.class, iter::nextFloat);
+            assertEquals(0L, iter.count());
+            assertArrayEquals(new float[0], iter.toArray(), 0.0f);
+            assertTrue(iter.toList().isEmpty());
+            iter.advance(1);
+        }
+
+        final float[] data = new float[120];
+        for (int i = 0; i < data.length; i++) {
+            data[i] = i;
+        }
+        // Stress loop: an early close (limit(1)) with parallel workers downstream must neither throw nor hang; the
+        // element returned is whichever a worker delivered first, so only the count is asserted.
+        for (int round = 0; round < 10; round++) {
+            final float[] fmRes = it(data).flatMapArray(f -> new float[] { f, f + 0.5f, f + 1.0f }).parallel(4).filter(f -> f >= 0).limit(1).toArray();
+            assertEquals(1, fmRes.length);
+
+            final float[] topRes = it(data).top(60).parallel(4).filter(f -> f >= 0).limit(1).toArray();
+            assertEquals(1, topRes.length);
+        }
+    }
+
+    /**
+     * Round 3 (owner-approved revert to r144): on a sorted stream, {@code top(n, Comparator.naturalOrder())} takes the
+     * same heap path as any other non-default comparator, so its element order equals that of an equivalent custom
+     * comparator (the pre-round-3 WC returned the sorted tail instead, e.g. [9, 11, 12, 14, 16]).
+     */
+    @Test
+    public void testTopJdkNaturalOrderOnSortedStreamMatchesEquivalentComparatorOrder() {
+        final float[] sortedValues = { 1f, 1f, 2f, 4f, 6f, 6f, 8f, 9f, 9f, 9f, 11f, 12f, 14f, 16f };
+
+        for (int n = 1; n <= sortedValues.length + 1; n++) {
+            final float[] expected = new IteratorFloatStream(FloatIterator.of(sortedValues), true, null).top(n, (a, b) -> Float.compare(a, b)).toArray();
+            final float[] actual = new IteratorFloatStream(FloatIterator.of(sortedValues), true, null).top(n, java.util.Comparator.naturalOrder()).toArray();
+
+            assertArrayEquals(expected, actual, 0.0f, "n=" + n);
+        }
+
+        assertArrayEquals(new float[] { 9f, 11f, 14f, 12f, 16f },
+                new IteratorFloatStream(FloatIterator.of(sortedValues), true, null).top(5, java.util.Comparator.naturalOrder()).toArray(), 0.0f);
+    }
+
+    @Test
+    public void testTopZeroSortedTopPartialSortedToSetAndKthLargestMax() {
+        try (FloatStream emptyTop = new IteratorFloatStream(FloatIterator.of(3f, 1f), false, null).top(0)) {
+            assertTrue(emptyTop.isSorted());
+            assertEquals(0, emptyTop.count());
+        }
+
+        assertArrayEquals(new float[] { 1f, 2f, 3f }, new IteratorFloatStream(FloatIterator.of(1f, 2f, 3f), true, null).top(10).toArray(), 0.0f);
+        assertEquals(3L, new IteratorFloatStream(FloatIterator.of(3f, 1f, 2f), false, null).top(10).count());
+
+        final Set<Float> set = new IteratorFloatStream(FloatIterator.of(-1.5f, -1.5f, -0.0f, -0.0f, 0.0f, 0.0f, 2.5f, Float.NaN, Float.NaN), true, null)
+                .toSet();
+        assertEquals(Set.of(-1.5f, -0.0f, 0.0f, 2.5f, Float.NaN), set);
+
+        assertFalse(new IteratorFloatStream(FloatIterator.of(1f, 2f), true, null).kthLargest(Integer.MAX_VALUE).isPresent());
+        assertFalse(new IteratorFloatStream(FloatIterator.of(2f, 1f), false, null).kthLargest(Integer.MAX_VALUE).isPresent());
+    }
 }

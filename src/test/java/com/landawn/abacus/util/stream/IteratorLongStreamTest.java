@@ -505,13 +505,8 @@ public class IteratorLongStreamTest extends TestBase {
     // ---- perf review 2026-09-26 G099 begin ----
 
     private static double g099ExactAverage(final long... values) {
-        java.math.BigInteger total = java.math.BigInteger.ZERO;
-
-        for (final long v : values) {
-            total = total.add(java.math.BigInteger.valueOf(v));
-        }
-
-        return total.doubleValue() / values.length;
+        // deep review 2026-11-27 G24: the reference is the array-backed algorithm (exact total, rounded once after an overflow).
+        return com.landawn.abacus.util.N.average(values);
     }
 
     // G099-05: average() counts long wraps instead of switching to a BigInteger accumulator - same double, bit for bit
@@ -672,5 +667,140 @@ public class IteratorLongStreamTest extends TestBase {
         assertArrayEquals(new long[] { 7 }, iterStream(5, 6, 7).ifEmpty(calls::incrementAndGet).skip(2).toArray());
         assertArrayEquals(new long[] { 5, 6 }, iterStream(5, 6).ifEmpty(calls::incrementAndGet).skip(0).toArray());
         assertEquals(0, calls.get());
+    }
+
+    @Test
+    public void testKthLargestUnsortedFastPathMinHeapGrowthAndBoundaries() {
+        // Normal non-empty unsorted k == 1 fast path, including Long.MIN_VALUE and Long.MAX_VALUE
+        assertEquals(42L, iterStream(42L).kthLargest(1).get());
+        assertEquals(Long.MAX_VALUE, iterStream(Long.MIN_VALUE, 0L, Long.MAX_VALUE, -1L, 100L).kthLargest(1).get());
+        assertEquals(Long.MIN_VALUE, iterStream(Long.MIN_VALUE).kthLargest(1).get());
+
+        // Multi-level sift-down with right-child < left-child comparisons (heap of size k = 7)
+        // Initial heap inserts: [1, 10, 2, 20, 15, 5, 3] -> right children (2, 3) are smaller than left children (10, 5)
+        final long[] siftRightData = { 1L, 10L, 2L, 20L, 15L, 5L, 3L, 100L, 50L, 4L, 25L, 30L };
+        final long[] siftRightSorted = siftRightData.clone();
+        java.util.Arrays.sort(siftRightSorted);
+        assertEquals(siftRightSorted[siftRightData.length - 7], iterStream(siftRightData).kthLargest(7).get());
+
+        // Heap growth past initial capacity 16 (k > 16) with extremes and duplicates
+        final int n = 100;
+        final long[] values = new long[n];
+        values[0] = Long.MIN_VALUE;
+        values[1] = Long.MAX_VALUE;
+        values[2] = Long.MIN_VALUE;
+        values[3] = Long.MAX_VALUE;
+        for (int i = 4; i < n; i++) {
+            values[i] = ((i * 53L) % 97L) - 48L;
+        }
+        final long[] sorted = values.clone();
+        java.util.Arrays.sort(sorted);
+
+        assertEquals(sorted[n - 1], iterStream(values).kthLargest(1).get());
+        assertEquals(sorted[n - 2], iterStream(values).kthLargest(2).get());
+        assertEquals(sorted[n - 17], iterStream(values).kthLargest(17).get());
+        assertEquals(sorted[n - 25], iterStream(values).kthLargest(25).get());
+        assertEquals(Long.MIN_VALUE, iterStream(values).kthLargest(n).get());
+
+        // Unsorted k > size returns empty
+        assertFalse(iterStream(3L, 1L, 2L).kthLargest(5).isPresent());
+        assertFalse(iterStream(values).kthLargest(n + 1).isPresent());
+    }
+
+    @Test
+    public void testFlatMapArrayCloseResourceAndParallelEarlyClose() {
+        try (final LongStream stream = iterStream(1L, 2L, 3L).flatMapArray(v -> new long[] { v, v * 10L })) {
+            final LongIteratorEx iter = stream.iteratorEx();
+            assertEquals(1L, iter.nextLong());
+            stream.close();
+            assertFalse(iter.hasNext());
+            assertThrows(java.util.NoSuchElementException.class, iter::nextLong);
+        }
+
+        final long[] data = new long[120];
+        for (int i = 0; i < data.length; i++) {
+            data[i] = i;
+        }
+        for (int round = 0; round < 10; round++) {
+            final long[] res = iterStream(data).flatMapArray(v -> new long[] { v, v + 1, v + 2 }).parallel(4).filter(v -> v >= 0).limit(1).toArray();
+            assertEquals(1, res.length);
+
+            final long[] resIndirect = iterStream(data).flatMapArray(v -> new long[] { v, v + 1 })
+                    .map(v -> v + 10)
+                    .parallel(4)
+                    .filter(v -> v >= 10)
+                    .limit(1)
+                    .toArray();
+            assertEquals(1, resIndirect.length);
+        }
+    }
+
+    @Test
+    public void testTopCloseResourceAndParallelEarlyClose() {
+        try (final LongStream stream = iterStream(5L, 1L, 4L, 2L, 3L).top(3)) {
+            final LongIteratorEx iter = stream.iteratorEx();
+            assertTrue(iter.hasNext());
+            iter.nextLong();
+            stream.close();
+            assertFalse(iter.hasNext());
+            assertThrows(java.util.NoSuchElementException.class, iter::nextLong);
+            assertEquals(0L, iter.count());
+            assertArrayEquals(new long[0], iter.toArray());
+            assertTrue(iter.toList().isEmpty());
+            iter.advance(1);
+        }
+
+        final long[] data = new long[150];
+        for (int i = 0; i < data.length; i++) {
+            data[i] = i;
+        }
+        for (int round = 0; round < 10; round++) {
+            final long[] parallelTopRes = iterStream(data).parallel(4).top(100).filter(v -> v >= 0).limit(1).toArray();
+            assertEquals(1, parallelTopRes.length);
+
+            final long[] seqThenParallelRes = iterStream(data).top(100).parallel(4).filter(v -> v >= 0).limit(1).toArray();
+            assertEquals(1, seqThenParallelRes.length);
+        }
+    }
+
+    /**
+     * Round 3 (owner-approved revert to r144): on a sorted stream, {@code top(n, Comparator.naturalOrder())} takes the
+     * same heap path as any other non-default comparator, so its element order equals that of an equivalent custom
+     * comparator (the pre-round-3 WC returned the sorted tail instead, e.g. [9, 11, 12, 14, 16]).
+     */
+    @Test
+    public void testTopJdkNaturalOrderOnSortedStreamMatchesEquivalentComparatorOrder() {
+        final long[] sortedValues = { 1L, 1L, 2L, 4L, 6L, 6L, 8L, 9L, 9L, 9L, 11L, 12L, 14L, 16L };
+
+        for (int n = 1; n <= sortedValues.length + 1; n++) {
+            final long[] expected = new IteratorLongStream(LongIterator.of(sortedValues), true, null).top(n, (a, b) -> Long.compare(a, b)).toArray();
+            final long[] actual = new IteratorLongStream(LongIterator.of(sortedValues), true, null).top(n, java.util.Comparator.naturalOrder()).toArray();
+
+            assertArrayEquals(expected, actual, "n=" + n);
+        }
+
+        assertArrayEquals(new long[] { 9L, 11L, 14L, 12L, 16L },
+                new IteratorLongStream(LongIterator.of(sortedValues), true, null).top(5, java.util.Comparator.naturalOrder()).toArray());
+    }
+
+    @Test
+    public void testTopZeroSortedTopPartialSortedToSetAndAverageWrapBackToLongRange() {
+        try (LongStream emptyTop = new IteratorLongStream(LongIterator.of(3L, 1L), false, null).top(0)) {
+            assertTrue(emptyTop.isSorted());
+            assertEquals(0, emptyTop.count());
+        }
+
+        assertArrayEquals(new long[] { 1L, 2L, 3L }, new IteratorLongStream(LongIterator.of(1L, 2L, 3L), true, null).top(10).toArray());
+        assertEquals(3L, new IteratorLongStream(LongIterator.of(3L, 1L, 2L), false, null).top(10).count());
+
+        assertEquals(java.util.Set.of(-1000L, 0L, 500L, Long.MAX_VALUE),
+                new IteratorLongStream(LongIterator.of(-1000L, -1000L, 0L, 500L, 500L, Long.MAX_VALUE), true, null).toSet());
+
+        // Partial sum wraps past Long.MAX_VALUE and a later negative element returns carry to 0; exactMean avoids double-rounding.
+        assertEquals(6004799503160662.0d,
+                new IteratorLongStream(LongIterator.of(Long.MAX_VALUE, 1L, -(Long.MAX_VALUE - ((1L << 54) + 1L))), false, null).average().orElseThrow());
+
+        assertFalse(new IteratorLongStream(LongIterator.of(1L, 2L), true, null).kthLargest(Integer.MAX_VALUE).isPresent());
+        assertFalse(new IteratorLongStream(LongIterator.of(2L, 1L), false, null).kthLargest(Integer.MAX_VALUE).isPresent());
     }
 }

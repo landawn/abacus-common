@@ -15,6 +15,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -158,5 +159,107 @@ public class HttpLazyStreamTest extends HttpRequestTestSupport {
         stream.close();
         assertEquals(1, closes.get());
         verify(client, times(1)).close();
+    }
+
+    @Test
+    public void testCompressedFormMultipleEncodingHeadersKryoStreamAndConcurrentLazyClose() throws Exception {
+        final byte[] gzForm = gzip("a=1&b=2");
+        final byte[] gzText = gzip("hello-multi");
+        final com.sun.net.httpserver.HttpServer srv = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        srv.createContext("/gz-form", ex -> {
+            ex.getResponseHeaders().add("Content-Type", "application/x-www-form-urlencoded");
+            ex.getResponseHeaders().add("Content-Encoding", "gzip");
+            ex.sendResponseHeaders(200, gzForm.length);
+            try (java.io.OutputStream os = ex.getResponseBody()) {
+                os.write(gzForm);
+            }
+        });
+        srv.createContext("/multi-enc", ex -> {
+            ex.getResponseHeaders().add("Content-Type", "text/plain; charset=UTF-8");
+            ex.getResponseHeaders().add("Content-Encoding", "identity");
+            ex.getResponseHeaders().add("Content-Encoding", "gzip");
+            ex.sendResponseHeaders(200, gzText.length);
+            try (java.io.OutputStream os = ex.getResponseBody()) {
+                os.write(gzText);
+            }
+        });
+        final boolean kryoAvailable = com.landawn.abacus.parser.ParserFactory.isKryoParserAvailable();
+        final com.landawn.abacus.parser.KryoParser kryoParser = kryoAvailable ? com.landawn.abacus.parser.ParserFactory.createKryoParser() : null;
+        srv.createContext("/kryo", ex -> {
+            final java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            kryoParser.serialize(new java.util.LinkedHashMap<>(java.util.Map.of("k", "v")), bos);
+            final byte[] raw = bos.toByteArray();
+            ex.getResponseHeaders().add("Content-Type", "application/kryo");
+            ex.sendResponseHeaders(200, raw.length);
+            try (java.io.OutputStream os = ex.getResponseBody()) {
+                os.write(raw);
+            }
+        });
+        srv.createContext("/gz-kryo", ex -> {
+            final java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            kryoParser.serialize(new java.util.LinkedHashMap<>(java.util.Map.of("k", "gz")), bos);
+            final java.io.ByteArrayOutputStream gzBos = new java.io.ByteArrayOutputStream();
+            try (java.util.zip.GZIPOutputStream gzos = new java.util.zip.GZIPOutputStream(gzBos)) {
+                gzos.write(bos.toByteArray());
+            }
+            final byte[] gzRaw = gzBos.toByteArray();
+            ex.getResponseHeaders().add("Content-Type", "application/kryo");
+            ex.getResponseHeaders().add("Content-Encoding", "gzip");
+            ex.sendResponseHeaders(200, gzRaw.length);
+            try (java.io.OutputStream os = ex.getResponseBody()) {
+                os.write(gzRaw);
+            }
+        });
+        srv.start();
+
+        try {
+            final String base = "http://127.0.0.1:" + srv.getAddress().getPort();
+
+            // Compressed application/x-www-form-urlencoded must decompress before decoding.
+            final java.util.Map<?, ?> form = HttpRequest.url(base + "/gz-form").get(java.util.Map.class);
+            assertEquals("1", form.get("a"));
+            assertEquals("2", form.get("b"));
+
+            // Multiple Content-Encoding lines must be joined rather than taking only the first.
+            assertEquals("hello-multi", HttpRequest.url(base + "/multi-enc").get(String.class));
+
+            if (kryoAvailable) {
+                // Uncompressed Kryo InputStream must not be wrapped in LazyDecodingInputStream.
+                try (InputStream is = HttpRequest.url(base + "/kryo").get(InputStream.class)) {
+                    assertTrue(is.readAllBytes().length > 0);
+                }
+
+                // Compressed Kryo response must decompress and deserialize.
+                final java.util.LinkedHashMap<?, ?> gzKryo = HttpRequest.url(base + "/gz-kryo").get(java.util.LinkedHashMap.class);
+                assertEquals("gz", gzKryo.get("k"));
+            }
+
+            // Concurrent close() racing with lazy decoded() initialization must close raw stream exactly once.
+            for (int iter = 0; iter < 10; iter++) {
+                final HttpClient client = mock(HttpClient.class);
+                final AtomicInteger closes = new AtomicInteger();
+                final InputStream stream = responseStream(false, client, countingStream(gzip("concurrent-test"), closes));
+                final java.util.concurrent.CountDownLatch start = new java.util.concurrent.CountDownLatch(1);
+                final Thread closer = new Thread(() -> {
+                    try {
+                        start.await();
+                        stream.close();
+                    } catch (final Exception ignored) {
+                    }
+                });
+                closer.start();
+                start.countDown();
+                try {
+                    stream.read();
+                } catch (final Exception ignored) {
+                }
+                closer.join(5_000);
+                stream.close();
+                assertEquals(1, closes.get(), "raw stream must be closed exactly once under concurrent read/close");
+                verify(client, times(1)).close();
+            }
+        } finally {
+            srv.stop(0);
+        }
     }
 }

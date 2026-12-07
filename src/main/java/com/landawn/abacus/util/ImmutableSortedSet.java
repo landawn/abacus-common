@@ -14,9 +14,7 @@
 
 package com.landawn.abacus.util;
 
-import java.util.Arrays;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.Comparator;
 import java.util.NoSuchElementException;
 import java.util.Set;
@@ -41,7 +39,7 @@ import com.landawn.abacus.annotation.SuppressFBWarnings;
  * <ul>
  * <li>{@link #empty()} - returns an empty immutable sorted set</li>
  * <li>{@link #of(Comparable)} (and arity-overloads up to ten elements) - creates sets with specific elements</li>
- * <li>{@link #copyOf(Collection)} - creates a defensive copy from another collection</li>
+ * <li>{@link #copyOf(Object[])} / {@link #copyOf(Collection)} - creates a defensive copy from an array or collection</li>
  * <li>{@link #wrap(SortedSet)} - wraps an existing sorted set (changes to the underlying set will be reflected)</li>
  * </ul>
  *
@@ -138,7 +136,9 @@ public class ImmutableSortedSet<E> extends ImmutableSet<E> implements SortedSet<
      * @see #of(Comparable, Comparable)
      */
     public static <E extends Comparable<? super E>> ImmutableSortedSet<E> of(final E e1) throws NullPointerException, ClassCastException {
-        return new ImmutableSortedSet<>(new TreeSet<>(Collections.singletonList(e1)), true);
+        final SortedSet<E> set = new TreeSet<>();
+        set.add(e1);
+        return new ImmutableSortedSet<>(set, true);
     }
 
     /**
@@ -160,7 +160,10 @@ public class ImmutableSortedSet<E> extends ImmutableSet<E> implements SortedSet<
      * @throws ClassCastException if the elements are not mutually comparable
      */
     public static <E extends Comparable<? super E>> ImmutableSortedSet<E> of(final E e1, final E e2) throws NullPointerException, ClassCastException {
-        return new ImmutableSortedSet<>(new TreeSet<>(Arrays.asList(e1, e2)), true);
+        final SortedSet<E> set = new TreeSet<>();
+        set.add(e1);
+        set.add(e2);
+        return new ImmutableSortedSet<>(set, true);
     }
 
     /**
@@ -184,7 +187,11 @@ public class ImmutableSortedSet<E> extends ImmutableSet<E> implements SortedSet<
      */
     public static <E extends Comparable<? super E>> ImmutableSortedSet<E> of(final E e1, final E e2, final E e3)
             throws NullPointerException, ClassCastException {
-        return new ImmutableSortedSet<>(new TreeSet<>(Arrays.asList(e1, e2, e3)), true);
+        final SortedSet<E> set = new TreeSet<>();
+        set.add(e1);
+        set.add(e2);
+        set.add(e3);
+        return new ImmutableSortedSet<>(set, true);
     }
 
     /**
@@ -209,7 +216,12 @@ public class ImmutableSortedSet<E> extends ImmutableSet<E> implements SortedSet<
      */
     public static <E extends Comparable<? super E>> ImmutableSortedSet<E> of(final E e1, final E e2, final E e3, final E e4)
             throws NullPointerException, ClassCastException {
-        return new ImmutableSortedSet<>(new TreeSet<>(Arrays.asList(e1, e2, e3, e4)), true);
+        final SortedSet<E> set = new TreeSet<>();
+        set.add(e1);
+        set.add(e2);
+        set.add(e3);
+        set.add(e4);
+        return new ImmutableSortedSet<>(set, true);
     }
 
     /**
@@ -235,7 +247,13 @@ public class ImmutableSortedSet<E> extends ImmutableSet<E> implements SortedSet<
      */
     public static <E extends Comparable<? super E>> ImmutableSortedSet<E> of(final E e1, final E e2, final E e3, final E e4, final E e5)
             throws NullPointerException, ClassCastException {
-        return new ImmutableSortedSet<>(new TreeSet<>(Arrays.asList(e1, e2, e3, e4, e5)), true);
+        final SortedSet<E> set = new TreeSet<>();
+        set.add(e1);
+        set.add(e2);
+        set.add(e3);
+        set.add(e4);
+        set.add(e5);
+        return new ImmutableSortedSet<>(set, true);
     }
 
     /**
@@ -262,7 +280,14 @@ public class ImmutableSortedSet<E> extends ImmutableSet<E> implements SortedSet<
      */
     public static <E extends Comparable<? super E>> ImmutableSortedSet<E> of(final E e1, final E e2, final E e3, final E e4, final E e5, final E e6)
             throws NullPointerException, ClassCastException {
-        return new ImmutableSortedSet<>(new TreeSet<>(Arrays.asList(e1, e2, e3, e4, e5, e6)), true);
+        final SortedSet<E> set = new TreeSet<>();
+        set.add(e1);
+        set.add(e2);
+        set.add(e3);
+        set.add(e4);
+        set.add(e5);
+        set.add(e6);
+        return new ImmutableSortedSet<>(set, true);
     }
 
     /**
@@ -293,7 +318,15 @@ public class ImmutableSortedSet<E> extends ImmutableSet<E> implements SortedSet<
      */
     public static <E extends Comparable<? super E>> ImmutableSortedSet<E> of(final E e1, final E e2, final E e3, final E e4, final E e5, final E e6, final E e7)
             throws NullPointerException, ClassCastException {
-        return new ImmutableSortedSet<>(new TreeSet<>(Arrays.asList(e1, e2, e3, e4, e5, e6, e7)), true);
+        final SortedSet<E> set = new TreeSet<>();
+        set.add(e1);
+        set.add(e2);
+        set.add(e3);
+        set.add(e4);
+        set.add(e5);
+        set.add(e6);
+        set.add(e7);
+        return new ImmutableSortedSet<>(set, true);
     }
 
     /**
@@ -322,7 +355,16 @@ public class ImmutableSortedSet<E> extends ImmutableSet<E> implements SortedSet<
      */
     public static <E extends Comparable<? super E>> ImmutableSortedSet<E> of(final E e1, final E e2, final E e3, final E e4, final E e5, final E e6, final E e7,
             final E e8) throws NullPointerException, ClassCastException {
-        return new ImmutableSortedSet<>(new TreeSet<>(Arrays.asList(e1, e2, e3, e4, e5, e6, e7, e8)), true);
+        final SortedSet<E> set = new TreeSet<>();
+        set.add(e1);
+        set.add(e2);
+        set.add(e3);
+        set.add(e4);
+        set.add(e5);
+        set.add(e6);
+        set.add(e7);
+        set.add(e8);
+        return new ImmutableSortedSet<>(set, true);
     }
 
     /**
@@ -352,7 +394,17 @@ public class ImmutableSortedSet<E> extends ImmutableSet<E> implements SortedSet<
      */
     public static <E extends Comparable<? super E>> ImmutableSortedSet<E> of(final E e1, final E e2, final E e3, final E e4, final E e5, final E e6, final E e7,
             final E e8, final E e9) throws NullPointerException, ClassCastException {
-        return new ImmutableSortedSet<>(new TreeSet<>(Arrays.asList(e1, e2, e3, e4, e5, e6, e7, e8, e9)), true);
+        final SortedSet<E> set = new TreeSet<>();
+        set.add(e1);
+        set.add(e2);
+        set.add(e3);
+        set.add(e4);
+        set.add(e5);
+        set.add(e6);
+        set.add(e7);
+        set.add(e8);
+        set.add(e9);
+        return new ImmutableSortedSet<>(set, true);
     }
 
     /**
@@ -383,7 +435,18 @@ public class ImmutableSortedSet<E> extends ImmutableSet<E> implements SortedSet<
      */
     public static <E extends Comparable<? super E>> ImmutableSortedSet<E> of(final E e1, final E e2, final E e3, final E e4, final E e5, final E e6, final E e7,
             final E e8, final E e9, final E e10) throws NullPointerException, ClassCastException {
-        return new ImmutableSortedSet<>(new TreeSet<>(Arrays.asList(e1, e2, e3, e4, e5, e6, e7, e8, e9, e10)), true);
+        final SortedSet<E> set = new TreeSet<>();
+        set.add(e1);
+        set.add(e2);
+        set.add(e3);
+        set.add(e4);
+        set.add(e5);
+        set.add(e6);
+        set.add(e7);
+        set.add(e8);
+        set.add(e9);
+        set.add(e10);
+        return new ImmutableSortedSet<>(set, true);
     }
 
     /**
@@ -456,7 +519,17 @@ public class ImmutableSortedSet<E> extends ImmutableSet<E> implements SortedSet<
      * @see #copyOf(Collection)
      */
     public static <E> ImmutableSortedSet<E> copyOf(final E[] a) throws NullPointerException, ClassCastException {
-        return N.isEmpty(a) ? empty() : new ImmutableSortedSet<>(new TreeSet<>(Arrays.asList(a)), true);
+        if (N.isEmpty(a)) {
+            return empty();
+        }
+
+        final SortedSet<E> set = new TreeSet<>();
+
+        for (final E e : a) {
+            set.add(e);
+        }
+
+        return new ImmutableSortedSet<>(set, true);
     }
 
     /**
@@ -491,8 +564,8 @@ public class ImmutableSortedSet<E> extends ImmutableSet<E> implements SortedSet<
      * @param c the collection whose elements are to be placed into this set
      * @return an {@code ImmutableSortedSet} containing the elements of the specified collection, or the same instance
      *         if it is already an {@code ImmutableSortedSet} that owns its backing storage. The comparator of a
-     *         {@code SortedSet} source is retained even when the source is empty; a {@code null} or empty
-     *         non-sorted source returns the shared empty instance.
+     *         {@code SortedSet} source is retained even when the source is empty; a {@code null} source, an empty
+     *         non-sorted source, or an empty natural-order {@code SortedSet} returns the shared empty instance.
      * @throws NullPointerException if the collection contains a {@code null} element and natural ordering is used
      * @throws ClassCastException if the elements are not mutually comparable (when the source collection is not a {@code SortedSet})
      * @see #wrap(SortedSet)
@@ -501,7 +574,7 @@ public class ImmutableSortedSet<E> extends ImmutableSet<E> implements SortedSet<
         if (c instanceof ImmutableSortedSet && ((ImmutableSortedSet<E>) c).ownsBacking) {
             return (ImmutableSortedSet<E>) c;
         } else if (c instanceof SortedSet sortedSet) {
-            return new ImmutableSortedSet<>(new TreeSet<>(sortedSet), true);
+            return sortedSet.isEmpty() && sortedSet.comparator() == null ? empty() : new ImmutableSortedSet<>(new TreeSet<>(sortedSet), true);
         } else if (N.isEmpty(c)) {
             return empty();
         } else {
@@ -734,6 +807,34 @@ public class ImmutableSortedSet<E> extends ImmutableSet<E> implements SortedSet<
     @Override
     public E last() throws NoSuchElementException {
         return sortedSet.last();
+    }
+
+    /**
+     * This operation is not supported by ImmutableSortedSet.
+     * Attempting to call this method will always throw an UnsupportedOperationException.
+     *
+     * @param e ignored
+     * @throws UnsupportedOperationException always.
+     * @deprecated ImmutableSortedSet does not support modification operations.
+     */
+    @Deprecated
+    @Override
+    public void addFirst(final E e) throws UnsupportedOperationException {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * This operation is not supported by ImmutableSortedSet.
+     * Attempting to call this method will always throw an UnsupportedOperationException.
+     *
+     * @param e ignored
+     * @throws UnsupportedOperationException always.
+     * @deprecated ImmutableSortedSet does not support modification operations.
+     */
+    @Deprecated
+    @Override
+    public void addLast(final E e) throws UnsupportedOperationException {
+        throw new UnsupportedOperationException();
     }
 
     /**

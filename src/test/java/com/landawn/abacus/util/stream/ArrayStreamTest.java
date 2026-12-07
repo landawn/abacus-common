@@ -2257,4 +2257,133 @@ public class ArrayStreamTest extends TestBase {
             assertArrayEquals(new Integer[] { 1, 2, 3 }, js.sorted().toArray(Integer[]::new));
         }
     }
+
+    @Test
+    public void testCycledAndCycledRoundsAdvanceCountAndOverflow() {
+        // Infinite cycled(): O(1) large skip/advance across many rounds.
+        assertEquals(Arrays.asList("b", "c", "a", "b"), Stream.of("a", "b", "c").cycled().skip(1_000_000L).limit(4).toList());
+        assertEquals(0L, Stream.<String> empty().cycled().count());
+
+        // Finite cycled(rounds): O(1) skip/advance and count.
+        assertEquals(Arrays.asList("y", "x", "y"), Stream.of("x", "y").cycled(5).skip(7).toList());
+        assertEquals(6L, Stream.of("a", "b", "c").cycled(3).skip(3).count());
+        assertEquals(0L, Stream.of("a", "b").cycled(2).skip(10).count());
+
+        // Partial consumption + count() at round boundary (cursor == toIndex).
+        final ObjIteratorEx<String> iter = Stream.of("a", "b").cycled(4).iteratorEx();
+        assertEquals("a", iter.next());
+        assertEquals("b", iter.next());
+        assertEquals(6L, iter.count());
+        assertFalse(iter.hasNext());
+        assertEquals(0L, iter.count());
+        assertThrows(NoSuchElementException.class, iter::next);
+
+        // Single-element Long.MAX_VALUE rounds fits exactly in long without overflow.
+        assertEquals(Long.MAX_VALUE, Stream.of("only").cycled(Long.MAX_VALUE).count());
+
+        // Multi-element Long.MAX_VALUE rounds must fail fast in O(1) with ArithmeticException.
+        assertThrows(ArithmeticException.class, () -> Stream.of("a", "b").cycled(Long.MAX_VALUE).count());
+        final Stream<String> overflowStream = Stream.of("a", "b", "c").cycled(Long.MAX_VALUE / 2);
+        assertThrows(ArithmeticException.class, overflowStream::count);
+        assertTrue(overflowStream.isClosed());
+    }
+
+    @Test
+    public void testToArrayReturnsExactObjectArrayRuntimeTypeForSubtypeBackingArray() {
+        final String[] backing = { "alpha", "beta", "gamma" };
+
+        final Object[] full = Stream.of(backing).toArray();
+        assertSame(Object[].class, full.getClass());
+        assertArrayEquals(new Object[] { "alpha", "beta", "gamma" }, full);
+        // Must accept arbitrary Object elements without throwing ArrayStoreException.
+        full[0] = Integer.valueOf(123);
+        assertEquals(123, full[0]);
+
+        final Object[] slice = Stream.of(backing, 1, 3).toArray();
+        assertSame(Object[].class, slice.getClass());
+        assertArrayEquals(new Object[] { "beta", "gamma" }, slice);
+        slice[0] = Integer.valueOf(456);
+        assertEquals(456, slice[0]);
+
+        final Object[] emptySlice = Stream.of(backing, 2, 2).toArray();
+        assertSame(Object[].class, emptySlice.getClass());
+        assertEquals(0, emptySlice.length);
+    }
+
+    /**
+     * Results and iterator protocol of the flatMapArray and top iterators: toList() after a partial read, count() and
+     * next() after exhaustion.
+     */
+    @Test
+    public void testFlatMapArrayAndTopIteratorProtocol() {
+        final ObjIteratorEx<Integer> flat = Stream.of(new Integer[] { 1, 2 }).flatMapArray(x -> new Integer[] { x, x * 10 }).iteratorEx();
+        assertEquals(Integer.valueOf(1), flat.next());
+        assertEquals(Integer.valueOf(10), flat.next());
+        assertEquals(Arrays.asList(2, 20), flat.toList());
+        assertFalse(flat.hasNext());
+        assertThrows(NoSuchElementException.class, flat::next);
+
+        final ObjIteratorEx<Integer> top = Stream.of(new Integer[] { 5, 1, 4, 2, 3 }).top(2, Comparator.naturalOrder()).iteratorEx();
+        final List<Integer> topValues = new ArrayList<>();
+        while (top.hasNext()) {
+            topValues.add(top.next());
+        }
+        topValues.sort(Comparator.naturalOrder());
+        assertEquals(Arrays.asList(4, 5), topValues);
+        assertEquals(0L, top.count());
+        assertThrows(NoSuchElementException.class, top::next);
+    }
+
+    @Test
+    public void testSplitSlidingAppendIfEmptySkipClosesSourceAndDistinctToJdkStream() {
+        final AtomicBoolean splitAtClosed = new AtomicBoolean(false);
+        assertEquals(0L, Stream.of(new Integer[] { 1, 2, 3, 4 }).onClose(() -> splitAtClosed.set(true)).splitAt(2).skip(2).count());
+        assertTrue(splitAtClosed.get());
+
+        final AtomicBoolean splitClosed = new AtomicBoolean(false);
+        assertEquals(Arrays.asList(Arrays.asList(3, 4)),
+                Stream.of(new Integer[] { 1, 2, 3, 4 }).onClose(() -> splitClosed.set(true)).split(2).skip(1).toList());
+        assertTrue(splitClosed.get());
+
+        final AtomicBoolean splitColClosed = new AtomicBoolean(false);
+        assertEquals(Arrays.asList(Arrays.asList(3, 4)),
+                Stream.of(new Integer[] { 1, 2, 3, 4 }).onClose(() -> splitColClosed.set(true)).split(2, Collectors.toList()).skip(1).toList());
+        assertTrue(splitColClosed.get());
+
+        final AtomicBoolean slidingClosed = new AtomicBoolean(false);
+        assertEquals(Arrays.asList(Arrays.asList(2, 3), Arrays.asList(3, 4)),
+                Stream.of(new Integer[] { 1, 2, 3, 4 }).onClose(() -> slidingClosed.set(true)).sliding(2).skip(1).toList());
+        assertTrue(slidingClosed.get());
+
+        final AtomicBoolean appendClosed = new AtomicBoolean(false);
+        assertEquals(Arrays.asList(2, 3),
+                Stream.of(new Integer[] { 1, 2, 3 }).onClose(() -> appendClosed.set(true)).appendIfEmpty(() -> Stream.of(9)).skip(1).toList());
+        assertTrue(appendClosed.get());
+
+        // distinct() short-circuit for <= 1 elements and lazy close for > 1 elements
+        final AtomicBoolean distinctSingleClosed = new AtomicBoolean(false);
+        assertEquals(Arrays.asList("only"), Stream.of(new String[] { "only" }).onClose(() -> distinctSingleClosed.set(true)).distinct().toList());
+        assertTrue(distinctSingleClosed.get());
+
+        final AtomicBoolean distinctMultiClosed = new AtomicBoolean(false);
+        try (Stream<Integer> s = Stream.of(new Integer[] { 1, 1, 2, 3 }).onClose(() -> distinctMultiClosed.set(true)).distinct()) {
+            final ObjIteratorEx<Integer> it = s.iteratorEx();
+            assertEquals(Integer.valueOf(1), it.next());
+            s.close();
+            assertFalse(it.hasNext());
+        }
+        assertTrue(distinctMultiClosed.get());
+
+        // toJdkStream() always links the JDK stream's close to this stream, even when no close handler is
+        // registered yet: closing the JDK stream closes the source and runs a handler registered afterwards.
+        // (A stream with a handler at toJdkStream() time, e.g. parallel(2).sequential(), was already linked.)
+        final AtomicBoolean jdkCloseCalled = new AtomicBoolean(false);
+        final Stream<Integer> jdkSource = Stream.of(new Integer[] { 1, 2, 3 });
+        try (java.util.stream.Stream<Integer> jdkStream = jdkSource.toJdkStream()) {
+            jdkSource.onClose(() -> jdkCloseCalled.set(true));
+            assertEquals(Arrays.asList(1, 2, 3), jdkStream.collect(Collectors.toList()));
+        }
+        assertTrue(jdkCloseCalled.get());
+        assertTrue(jdkSource.isClosed());
+    }
 }

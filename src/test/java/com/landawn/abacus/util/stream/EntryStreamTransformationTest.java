@@ -754,8 +754,9 @@ public class EntryStreamTransformationTest extends EntryStreamTestSupport {
         final List<Map.Entry<Integer, String>> shuffled = EntryStream.of(map).shuffled().toList();
 
         assertEquals(original.size(), shuffled.size());
-        assertFalse(original.equals(shuffled));
+        // any order is a valid shuffle, the original one included (1 in 120): compare the entries, not the order
         assertTrue(original.containsAll(shuffled));
+        assertTrue(shuffled.containsAll(original));
     }
 
     @Test

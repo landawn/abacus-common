@@ -260,4 +260,44 @@ public class PairTest extends TestBase {
         assertNotEquals(equalContent, pair);
         assertNotEquals(pair, equalContent);
     }
+
+    @Test
+    public void testValidationAndToArrayEdgeCases() {
+        assertThrows(IllegalArgumentException.class, () -> Pair.from(null));
+
+        Pair<String, Integer> pair = Pair.of("Hello", 42);
+        assertThrows(IllegalArgumentException.class, () -> pair.setLeftIf(null, "x"));
+        assertThrows(IllegalArgumentException.class, () -> pair.setRightIf(null, 0));
+        assertThrows(IllegalArgumentException.class, () -> pair.setIf(null, "x", 0));
+        assertThrows(IllegalArgumentException.class, () -> pair.forEach(null));
+        assertThrows(IllegalArgumentException.class, () -> pair.accept((Throwables.BiConsumer<String, Integer, RuntimeException>) null));
+        assertThrows(IllegalArgumentException.class, () -> pair.accept((Throwables.Consumer<Pair<String, Integer>, RuntimeException>) null));
+        assertThrows(IllegalArgumentException.class, () -> pair.map((Throwables.BiFunction<String, Integer, String, RuntimeException>) null));
+        assertThrows(IllegalArgumentException.class, () -> pair.map((Throwables.Function<Pair<String, Integer>, String, RuntimeException>) null));
+        assertThrows(IllegalArgumentException.class, () -> pair.filter((Throwables.BiPredicate<String, Integer, RuntimeException>) null));
+        assertThrows(IllegalArgumentException.class, () -> pair.filter((Throwables.Predicate<Pair<String, Integer>, RuntimeException>) null));
+
+        assertThrows(NullPointerException.class, () -> pair.toArray((Object[]) null));
+        assertThrows(ArrayStoreException.class, () -> pair.toArray(new String[2]));
+
+        Pair<String, String> strPair = Pair.of("A", "B");
+        String[] oversized = { "old0", "old1", "untouched" };
+        assertSame(oversized, strPair.toArray(oversized));
+        assertEquals("A", oversized[0]);
+        assertEquals("B", oversized[1]);
+        assertEquals("untouched", oversized[2]);
+    }
+
+    @Test
+    public void testFromAcceptsCovariantMapEntry() {
+        final Map.Entry<Integer, String> entry = Map.entry(7, "seven");
+        final Pair<Number, CharSequence> pair = Pair.from(entry);
+        assertEquals(7, pair.left());
+        assertEquals("seven", pair.right());
+
+        final String[] small = { "keep" };
+        final String[] out = Pair.of("a", "b").toArray(small);
+        org.junit.jupiter.api.Assertions.assertArrayEquals(new String[] { "a", "b" }, out);
+        assertEquals("keep", small[0]);
+    }
 }

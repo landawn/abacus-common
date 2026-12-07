@@ -415,4 +415,13 @@ public class FilesTest extends FilesTestSupport {
         assertEquals("keep", Files.readString(created));
     }
 
+    @Test
+    public void testNullCheckPrecedenceForInvalidFileNames() {
+        File badName = new File("invalid\0name");
+        assertThrows(NullPointerException.class, () -> Files.readString(badName, null));
+        assertThrows(NullPointerException.class, () -> Files.readAllLines(badName, null));
+        assertThrows(NullPointerException.class, () -> Files.copy(badName, (File) null));
+        assertThrows(NullPointerException.class, () -> Files.move(badName, null));
+    }
+
 }

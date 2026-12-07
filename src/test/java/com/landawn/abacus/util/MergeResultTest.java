@@ -370,4 +370,23 @@ public class MergeResultTest extends TestBase {
         Assertions.assertNotNull(MergeResult.TAKE_SECOND);
     }
 
+    @Test
+    public void testNullOrderingInNaturalMergeStrategies() {
+        assertEquals(MergeResult.TAKE_FIRST, MergeResult.minFirst((Integer) null, 5));
+        assertEquals(MergeResult.TAKE_SECOND, MergeResult.minFirst(5, null));
+        assertEquals(MergeResult.TAKE_FIRST, MergeResult.minFirst((Integer) null, null));
+
+        assertEquals(MergeResult.TAKE_SECOND, MergeResult.maxFirst((Integer) null, 5));
+        assertEquals(MergeResult.TAKE_FIRST, MergeResult.maxFirst(5, null));
+        assertEquals(MergeResult.TAKE_FIRST, MergeResult.maxFirst((Integer) null, null));
+
+        final BiFunction<Integer, Integer, MergeResult> minFn = MergeResult.minFirst();
+        assertEquals(MergeResult.TAKE_FIRST, minFn.apply(null, 5));
+        assertEquals(MergeResult.TAKE_SECOND, minFn.apply(5, null));
+
+        final BiFunction<Integer, Integer, MergeResult> maxFn = MergeResult.maxFirst();
+        assertEquals(MergeResult.TAKE_SECOND, maxFn.apply(null, 5));
+        assertEquals(MergeResult.TAKE_FIRST, maxFn.apply(5, null));
+    }
+
 }

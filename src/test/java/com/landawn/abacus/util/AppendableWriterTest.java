@@ -725,4 +725,117 @@ public class AppendableWriterTest extends TestBase {
         final RuntimeException thrown = assertThrows(RuntimeException.class, writer::close);
         assertSame(failure, thrown.getCause());
     }
+
+    @Test
+    public void testWriteCharArrayAcrossAllTargetTypes() throws IOException {
+        final char[] full = { 'H', 'e', 'l', 'l', 'o' };
+        final char[] sub = { 'x', 'y', 'W', 'o', 'r', 'l', 'd', 'z' };
+
+        final StringBuilder sb = new StringBuilder();
+        try (AppendableWriter writer = new AppendableWriter(sb)) {
+            writer.write(full);
+            writer.write(sub, 2, 5);
+            assertThrows(NullPointerException.class, () -> writer.write((char[]) null));
+            assertThrows(NullPointerException.class, () -> writer.write((char[]) null, 0, 0));
+        }
+        assertEquals("HelloWorld", sb.toString());
+
+        final StringBuffer sbuf = new StringBuffer();
+        try (AppendableWriter writer = new AppendableWriter(sbuf)) {
+            writer.write(full);
+            writer.write(sub, 2, 5);
+            assertThrows(NullPointerException.class, () -> writer.write((char[]) null));
+            assertThrows(NullPointerException.class, () -> writer.write((char[]) null, 0, 0));
+        }
+        assertEquals("HelloWorld", sbuf.toString());
+
+        final StringWriter jsw = new StringWriter();
+        try (AppendableWriter writer = new AppendableWriter(jsw)) {
+            writer.write(full);
+            writer.write(sub, 2, 5);
+            assertThrows(NullPointerException.class, () -> writer.write((char[]) null));
+            assertThrows(NullPointerException.class, () -> writer.write((char[]) null, 0, 0));
+        }
+        assertEquals("HelloWorld", jsw.toString());
+
+        final FlushFailingAppendable custom = new FlushFailingAppendable(null);
+        try (AppendableWriter writer = new AppendableWriter(custom)) {
+            writer.write(full);
+            writer.write(sub, 2, 5);
+            assertThrows(NullPointerException.class, () -> writer.write((char[]) null));
+            assertThrows(NullPointerException.class, () -> writer.write((char[]) null, 0, 0));
+        }
+        assertEquals("HelloWorld", custom.sb.toString());
+    }
+
+    @Test
+    public void testBoundsAndOverflowValidationAcrossSubrangeMethods() throws IOException {
+        // Use a custom no-op Appendable to verify AppendableWriter enforces bounds itself
+        final Appendable lenientSink = new FailingCloseAppendable(new IOException("unused"));
+        final AppendableWriter writer = new AppendableWriter(lenientSink);
+        final char[] chars = { 'a', 'b', 'c', 'd', 'e' };
+
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.write(chars, -1, 2));
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.write(chars, 2, -1));
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.write(chars, 4, 2));
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.write(chars, 2, Integer.MAX_VALUE));
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.write(chars, 6, 0));
+
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.write("abcde", -1, 2));
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.write("abcde", 2, -1));
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.write("abcde", 4, 2));
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.write("abcde", 2, Integer.MAX_VALUE));
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.write((String) null, 2, Integer.MAX_VALUE));
+
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.append("abcde", -1, 2));
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.append("abcde", 3, 2));
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.append("abcde", 0, 6));
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.append(null, -1, 2));
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.append(null, 0, 5));
+    }
+
+    @Test
+    public void testCloseRestoresInterruptStatusWhenCloseThrowsInterruptedAfterFlushThrowsIOException() {
+        final IOException flushBoom = new IOException("flush boom");
+        final InterruptedException closeInterrupted = new InterruptedException("close interrupted");
+
+        final class FailingFlushAndInterruptedClose implements Appendable, java.io.Flushable, AutoCloseable {
+            @Override
+            public Appendable append(final CharSequence csq) {
+                return this;
+            }
+
+            @Override
+            public Appendable append(final CharSequence csq, final int start, final int end) {
+                return this;
+            }
+
+            @Override
+            public Appendable append(final char c) {
+                return this;
+            }
+
+            @Override
+            public void flush() throws IOException {
+                throw flushBoom;
+            }
+
+            @Override
+            public void close() throws Exception {
+                throw closeInterrupted;
+            }
+        }
+
+        Thread.interrupted();
+        try {
+            final AppendableWriter writer = new AppendableWriter(new FailingFlushAndInterruptedClose());
+            final IOException thrown = assertThrows(IOException.class, writer::close);
+            assertSame(flushBoom, thrown);
+            assertEquals(1, thrown.getSuppressed().length);
+            assertSame(closeInterrupted, thrown.getSuppressed()[0]);
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
 }

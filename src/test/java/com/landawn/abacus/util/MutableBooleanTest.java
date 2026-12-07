@@ -3,6 +3,7 @@ package com.landawn.abacus.util;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.HashMap;
@@ -137,5 +138,21 @@ public class MutableBooleanTest extends TestBase {
     @Test
     public void testDefaultConstructorIsFalse() {
         assertFalse(new MutableBoolean().value());
+    }
+
+    @Test
+    public void testSetIfNullAndExceptionAndCompareToNull() {
+        final MutableBoolean mb = MutableBoolean.of(true);
+        assertThrows(IllegalArgumentException.class, () -> mb.setIf(null, false));
+        assertTrue(mb.value());
+
+        assertThrows(IllegalStateException.class, () -> mb.setIf(v -> {
+            throw new IllegalStateException("boom");
+        }, false));
+        assertTrue(mb.value());
+
+        assertThrows(NullPointerException.class, () -> mb.compareTo(null));
+        assertEquals(Boolean.hashCode(true), MutableBoolean.of(true).hashCode());
+        assertEquals(Boolean.hashCode(false), MutableBoolean.of(false).hashCode());
     }
 }

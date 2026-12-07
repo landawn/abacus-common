@@ -426,4 +426,280 @@ public class IntIteratorTest extends TestBase {
         assertEquals(0, count.get());
         assertThrows(IllegalArgumentException.class, () -> IntIterator.of(1, 2, 3).foreachIndexed(null));
     }
+
+    @Test
+    public void testEmptyToArrayAndCount() {
+        assertSame(N.EMPTY_INT_ARRAY, IntIterator.EMPTY.toArray());
+        assertEquals(0L, IntIterator.EMPTY.count());
+        assertFalse(IntIterator.EMPTY.hasNext());
+    }
+
+    @Test
+    public void testOfRangeCount() {
+        final int[] array = { 10, 20, 30, 40, 50 };
+        final IntIterator iter = IntIterator.of(array, 1, 4);
+        assertEquals(20, iter.nextInt());
+        assertEquals(2L, iter.count());
+        assertFalse(iter.hasNext());
+        assertEquals(0L, iter.count());
+    }
+
+    @Test
+    public void testCountDoesNotBox() {
+        final IntIterator iter = new IntIterator() {
+            private int remaining = 3;
+
+            @Override
+            public boolean hasNext() {
+                return remaining > 0;
+            }
+
+            @Override
+            public int nextInt() {
+                if (remaining <= 0) {
+                    throw new NoSuchElementException();
+                }
+                return remaining--;
+            }
+
+            @Override
+            @SuppressWarnings("deprecation")
+            public Integer next() {
+                throw new AssertionError("count() must not box elements via next()");
+            }
+        };
+
+        assertEquals(3L, iter.count());
+        assertFalse(iter.hasNext());
+        assertEquals(0L, iter.count());
+    }
+
+    @Test
+    public void testDeferDelegatesToArrayToListAndCount() {
+        final AtomicInteger toArrayCalls = new AtomicInteger();
+        final IntIterator customArrayIter = new IntIterator() {
+            @Override
+            public boolean hasNext() {
+                return true;
+            }
+
+            @Override
+            public int nextInt() {
+                throw new AssertionError("toArray() should delegate directly");
+            }
+
+            @Override
+            public int[] toArray() {
+                toArrayCalls.incrementAndGet();
+                return new int[] { 7, 8 };
+            }
+        };
+        assertArrayEquals(new int[] { 7, 8 }, IntIterator.defer(() -> customArrayIter).toArray());
+        assertEquals(1, toArrayCalls.get());
+
+        final AtomicInteger toListCalls = new AtomicInteger();
+        final IntIterator customListIter = new IntIterator() {
+            @Override
+            public boolean hasNext() {
+                return true;
+            }
+
+            @Override
+            public int nextInt() {
+                throw new AssertionError("toList() should delegate directly");
+            }
+
+            @Override
+            public IntList toList() {
+                toListCalls.incrementAndGet();
+                return IntList.of(9, 10);
+            }
+        };
+        assertEquals(IntList.of(9, 10), IntIterator.defer(() -> customListIter).toList());
+        assertEquals(1, toListCalls.get());
+
+        final AtomicInteger countCalls = new AtomicInteger();
+        final IntIterator customCountIter = new IntIterator() {
+            @Override
+            public boolean hasNext() {
+                return true;
+            }
+
+            @Override
+            public int nextInt() {
+                throw new AssertionError("count() should delegate directly");
+            }
+
+            @Override
+            public long count() {
+                countCalls.incrementAndGet();
+                return 42L;
+            }
+        };
+        assertEquals(42L, IntIterator.defer(() -> customCountIter).count());
+        assertEquals(1, countCalls.get());
+    }
+
+    @Test
+    public void testGenerateConditionalSupplierFailurePreservesHasNext() {
+        // A supplier failure must neither discard the approved slot nor re-run the stateful hasNext supplier.
+        final AtomicInteger hasNextCalls = new AtomicInteger();
+        final boolean[] failOnce = { true };
+        final IntIterator iter = IntIterator.generate(() -> hasNextCalls.incrementAndGet() <= 2, () -> {
+            if (failOnce[0]) {
+                failOnce[0] = false;
+                throw new IllegalStateException("transient supplier failure");
+            }
+            return hasNextCalls.get() * 10;
+        });
+
+        assertThrows(IllegalStateException.class, iter::nextInt);
+        assertEquals(1, hasNextCalls.get());
+        assertTrue(iter.hasNext());
+        assertEquals(1, hasNextCalls.get());
+        assertEquals(10, iter.nextInt());
+        assertEquals(20, iter.nextInt());
+        assertFalse(iter.hasNext());
+        assertEquals(3, hasNextCalls.get());
+    }
+
+    @Test
+    public void testFilterLatchesExhaustion() {
+        // A revivable source: its second hasNext() reports exhaustion, later calls would report more elements.
+        // Once the filtered iterator has reported exhaustion it must stay exhausted and not poll the source again.
+        final int[] polls = { 0 };
+        final IntIterator revivable = new IntIterator() {
+            @Override
+            public boolean hasNext() {
+                return ++polls[0] != 2;
+            }
+
+            @Override
+            public int nextInt() {
+                return polls[0];
+            }
+        };
+
+        final IntIterator filtered = revivable.filter(x -> true);
+        assertTrue(filtered.hasNext());
+        assertEquals(1, filtered.nextInt());
+        assertFalse(filtered.hasNext());
+        assertFalse(filtered.hasNext());
+        assertThrows(NoSuchElementException.class, filtered::nextInt);
+        assertEquals(2, polls[0], "the source must not be polled again after it reported exhaustion");
+    }
+
+    @Test
+    public void testAllPrimitiveIteratorsExhaustedArrayReleaseSkipDeferEmptyAndGcFields() throws Exception {
+        // 1. Exhausted of(array, from, to) toArray()/toList() & backing arr release across all 8 primitive iterators
+        final BooleanIterator bIt = BooleanIterator.of(new boolean[] { true, false, true }, 1, 3);
+        assertArrayEquals(new boolean[] { false, true }, bIt.toArray());
+        assertArrayEquals(new boolean[0], bIt.toArray());
+        assertTrue(bIt.toList().isEmpty());
+
+        final CharIterator cIt = CharIterator.of(new char[] { 'a', 'b', 'c' }, 1, 3);
+        assertArrayEquals(new char[] { 'b', 'c' }, cIt.toArray());
+        assertArrayEquals(new char[0], cIt.toArray());
+        assertTrue(cIt.toList().isEmpty());
+
+        final ByteIterator byIt = ByteIterator.of(new byte[] { 1, 2, 3 }, 1, 3);
+        assertArrayEquals(new byte[] { 2, 3 }, byIt.toArray());
+        assertArrayEquals(new byte[0], byIt.toArray());
+        assertTrue(byIt.toList().isEmpty());
+
+        final ShortIterator shIt = ShortIterator.of(new short[] { 1, 2, 3 }, 1, 3);
+        assertArrayEquals(new short[] { 2, 3 }, shIt.toArray());
+        assertArrayEquals(new short[0], shIt.toArray());
+        assertTrue(shIt.toList().isEmpty());
+
+        final IntIterator iIt = IntIterator.of(new int[] { 1, 2, 3 }, 1, 3);
+        assertArrayEquals(new int[] { 2, 3 }, iIt.toArray());
+        assertArrayEquals(new int[0], iIt.toArray());
+        assertTrue(iIt.toList().isEmpty());
+        final java.lang.reflect.Field arrField = iIt.getClass().getDeclaredField("arr");
+        arrField.setAccessible(true);
+        org.junit.jupiter.api.Assertions.assertNull(arrField.get(iIt));
+
+        final LongIterator lIt = LongIterator.of(new long[] { 1L, 2L, 3L }, 1, 3);
+        assertArrayEquals(new long[] { 2L, 3L }, lIt.toArray());
+        assertArrayEquals(new long[0], lIt.toArray());
+        assertTrue(lIt.toList().isEmpty());
+
+        final FloatIterator fIt = FloatIterator.of(new float[] { 1f, 2f, 3f }, 1, 3);
+        assertArrayEquals(new float[] { 2f, 3f }, fIt.toArray());
+        assertArrayEquals(new float[0], fIt.toArray());
+        assertTrue(fIt.toList().isEmpty());
+
+        final DoubleIterator dIt = DoubleIterator.of(new double[] { 1d, 2d, 3d }, 1, 3);
+        assertArrayEquals(new double[] { 2d, 3d }, dIt.toArray());
+        assertArrayEquals(new double[0], dIt.toArray());
+        assertTrue(dIt.toList().isEmpty());
+
+        // 2. ArrayIterator.skip(n) laziness, bulk methods, and null-action precheck
+        final IntIterator parentArr = IntIterator.of(10, 20, 30, 40);
+        final IntIterator skippedArr = parentArr.skip(2);
+        assertThrows(IllegalArgumentException.class, () -> skippedArr.foreachRemaining(null));
+        assertThrows(IllegalArgumentException.class, () -> skippedArr.foreachIndexed(null));
+        // Parent cursor was not advanced before first traversal op
+        final java.lang.reflect.Field cursorField = parentArr.getClass().getDeclaredField("cursor");
+        cursorField.setAccessible(true);
+        assertEquals(0, cursorField.getInt(parentArr));
+        assertArrayEquals(new int[] { 30, 40 }, skippedArr.toArray());
+        assertEquals(0L, IntIterator.of(1, 2).skip(5).count());
+        assertTrue(IntIterator.of(1, 2, 3).skip(1).toList().equals(IntList.of(2, 3)));
+
+        // 3. defer foreachRemaining / foreachIndexed delegation and null-action precheck before supplier invocation
+        final java.util.concurrent.atomic.AtomicInteger supplierCalls = new java.util.concurrent.atomic.AtomicInteger();
+        final IntIterator deferred = IntIterator.defer(() -> {
+            supplierCalls.incrementAndGet();
+            return IntIterator.of(5, 6);
+        });
+        assertThrows(IllegalArgumentException.class, () -> deferred.foreachRemaining(null));
+        assertThrows(IllegalArgumentException.class, () -> deferred.foreachIndexed(null));
+        assertEquals(0, supplierCalls.get());
+        final java.util.List<String> indexed = new java.util.ArrayList<>();
+        deferred.foreachIndexed((idx, v) -> indexed.add(idx + ":" + v));
+        assertEquals(java.util.List.of("0:5", "1:6"), indexed);
+
+        // 4. Non-array skip(n) bulk & consumer delegation
+        final IntIterator nonArrSkip = IntIterator.generate(new java.util.function.BooleanSupplier() {
+            int n = 0;
+
+            @Override
+            public boolean getAsBoolean() {
+                return n++ < 4;
+            }
+        }, new java.util.function.IntSupplier() {
+            int v = 10;
+
+            @Override
+            public int getAsInt() {
+                return v += 10;
+            }
+        }).skip(2);
+        assertThrows(IllegalArgumentException.class, () -> nonArrSkip.foreachRemaining(null));
+        assertArrayEquals(new int[] { 40, 50 }, nonArrSkip.toArray());
+
+        // 5. EMPTY short-circuits across all 8 primitive iterators + post-exhaustion field clearing
+        assertSame(BooleanIterator.EMPTY, BooleanIterator.EMPTY.skip(3));
+        assertSame(BooleanIterator.EMPTY, BooleanIterator.EMPTY.limit(3));
+        assertSame(BooleanIterator.EMPTY, BooleanIterator.EMPTY.filter(b -> b));
+        assertSame(CharIterator.EMPTY, CharIterator.EMPTY.skip(3));
+        assertSame(ByteIterator.EMPTY, ByteIterator.EMPTY.limit(3));
+        assertSame(ShortIterator.EMPTY, ShortIterator.EMPTY.filter(s -> s > 0));
+        assertSame(IntIterator.EMPTY, IntIterator.EMPTY.skip(3));
+        assertSame(IntIterator.EMPTY, IntIterator.EMPTY.limit(3));
+        assertSame(IntIterator.EMPTY, IntIterator.EMPTY.filter(x -> x > 0));
+        assertThrows(IllegalArgumentException.class, () -> IntIterator.EMPTY.filter(null));
+        assertSame(LongIterator.EMPTY, LongIterator.EMPTY.skip(3));
+        assertSame(FloatIterator.EMPTY, FloatIterator.EMPTY.limit(3));
+        assertSame(DoubleIterator.EMPTY, DoubleIterator.EMPTY.filter(d -> d > 0));
+
+        final IntIterator lim = IntIterator.of(1, 2, 3).limit(1);
+        assertEquals(1, lim.nextInt());
+        assertFalse(lim.hasNext());
+        final java.lang.reflect.Field limIterField = lim.getClass().getDeclaredField("iter");
+        limIterField.setAccessible(true);
+        org.junit.jupiter.api.Assertions.assertNull(limIterField.get(lim));
+    }
 }

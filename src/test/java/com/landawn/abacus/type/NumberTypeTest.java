@@ -891,4 +891,99 @@ public class NumberTypeTest extends TestBase {
         assertNotNull(n);
         assertEquals(42L, n.longValue());
     }
+
+    /** Abstract Number subclass with public single-arg constructors AND a unique static numeric factory fallback. */
+    public abstract static class AbstractPublicCtorWithFactoryNumber extends ReviewNumber {
+        public AbstractPublicCtorWithFactoryNumber(final String text) {
+            super(Long.parseLong(text));
+        }
+
+        public AbstractPublicCtorWithFactoryNumber(final long value) {
+            super(value);
+        }
+
+        public static AbstractPublicCtorWithFactoryNumber fromLong(final long value) {
+            return new AbstractPublicCtorWithFactoryNumber(value) {
+            };
+        }
+    }
+
+    /** Abstract Number subclass with a public String constructor and no static factory. */
+    public abstract static class AbstractPublicStringCtorOnlyNumber extends ReviewNumber {
+        public AbstractPublicStringCtorOnlyNumber(final String text) {
+            super(Long.parseLong(text));
+        }
+    }
+
+    /** Abstract Number subclass with a public numeric constructor and no static factory. */
+    public abstract static class AbstractPublicLongCtorOnlyNumber extends ReviewNumber {
+        public AbstractPublicLongCtorOnlyNumber(final long value) {
+            super(value);
+        }
+    }
+
+    @Test
+    public void testAbstractNumberSubclassWithPublicConstructorSkipsConstructorLookup() {
+        final Type<AbstractPublicCtorWithFactoryNumber> withFactory = Type.of(AbstractPublicCtorWithFactoryNumber.class);
+        assertEquals(42L, withFactory.valueOf("42").longValue());
+        assertEquals(-9L, withFactory.valueOf("-9").longValue());
+        assertNull(withFactory.valueOf((String) null));
+        assertNull(withFactory.valueOf(""));
+
+        final Type<AbstractPublicStringCtorOnlyNumber> stringCtorOnly = Type.of(AbstractPublicStringCtorOnlyNumber.class);
+        assertThrows(UnsupportedOperationException.class, () -> stringCtorOnly.valueOf("42"));
+        assertNull(stringCtorOnly.valueOf((String) null));
+        assertNull(stringCtorOnly.valueOf(""));
+
+        final Type<AbstractPublicLongCtorOnlyNumber> longCtorOnly = Type.of(AbstractPublicLongCtorOnlyNumber.class);
+        assertThrows(UnsupportedOperationException.class, () -> longCtorOnly.valueOf("42"));
+        assertNull(longCtorOnly.valueOf((String) null));
+        assertNull(longCtorOnly.valueOf(""));
+    }
+
+    public static final class NoToStringOverrideNumber extends Number {
+        private static final long serialVersionUID = 1L;
+        private final int v;
+
+        private NoToStringOverrideNumber(final int v) {
+            this.v = v;
+        }
+
+        public static NoToStringOverrideNumber of(final int v) {
+            return new NoToStringOverrideNumber(v);
+        }
+
+        @Override
+        public int intValue() {
+            return v;
+        }
+
+        @Override
+        public long longValue() {
+            return v;
+        }
+
+        @Override
+        public float floatValue() {
+            return v;
+        }
+
+        @Override
+        public double doubleValue() {
+            return v;
+        }
+    }
+
+    @Test
+    public void testValueOfObjectPassThroughWhenAlreadyMatchingNumberType() {
+        assertEquals(42, Type.of(Number.class).valueOf((Object) Integer.valueOf(42)));
+        assertNull(Type.of(Number.class).valueOf((Object) null));
+
+        final java.util.concurrent.atomic.LongAdder adder = new java.util.concurrent.atomic.LongAdder();
+        adder.add(7L);
+        org.junit.jupiter.api.Assertions.assertSame(adder, Type.of(java.util.concurrent.atomic.LongAdder.class).valueOf((Object) adder));
+
+        final NoToStringOverrideNumber custom = NoToStringOverrideNumber.of(42);
+        org.junit.jupiter.api.Assertions.assertSame(custom, Type.of(NoToStringOverrideNumber.class).valueOf((Object) custom));
+    }
 }

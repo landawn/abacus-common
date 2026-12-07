@@ -62,7 +62,7 @@ public class ListMultimapType<K, E> extends MultimapType<K, E, List<E>, ListMult
     /**
      * Converts a ListMultimap to its JSON string representation.
      *
-     * The multimap is first converted to a Map&lt;K, List&lt;E&gt;&gt; structure,
+     * The multimap is exposed through a lightweight read-only {@code Map<K, List<E>>} view,
      * then serialized to JSON using the default JSON parser.
      *
      * <p><b>Usage Examples:</b></p>
@@ -95,7 +95,13 @@ public class ListMultimapType<K, E> extends MultimapType<K, E, List<E>, ListMult
      */
     @Override
     public String stringOf(final ListMultimap<K, E> x) throws RuntimeException {
-        return (x == null) ? null : Utils.jsonParser.serialize(x.toMap(), Utils.jsc);
+        if (x == null) {
+            return null;
+        } else if (x.isEmpty()) {
+            return "{}";
+        }
+
+        return Utils.jsonParser.serialize(asReadOnlyMapView(x), Utils.jsc);
     }
 
     /**
@@ -137,8 +143,10 @@ public class ListMultimapType<K, E> extends MultimapType<K, E, List<E>, ListMult
     @SuppressWarnings("unchecked")
     @Override
     public ListMultimap<K, E> valueOf(final String str) throws ParsingException, RuntimeException {
-        if (Strings.isEmpty(str) || Strings.isBlank(str)) {
+        if (Strings.isBlank(str)) {
             return null; // NOSONAR
+        } else if ("{}".equals(str)) {
+            return N.newLinkedListMultimap();
         }
 
         final Map<K, Collection<E>> map = Utils.jsonParser.deserialize(str, jdc, Map.class);

@@ -469,4 +469,68 @@ public class HBaseColumnTest extends TestBase {
             assertEquals(Integer.signum(byHash), Integer.signum(ab));
         }
     }
+
+    @Test
+    public void testIsNullAcrossVersionsAndPrimitiveDefaults() {
+        Assertions.assertTrue(HBaseColumn.EMPTY_BOOLEAN_COLUMN.isNull());
+        Assertions.assertTrue(HBaseColumn.EMPTY_CHAR_COLUMN.isNull());
+        Assertions.assertTrue(HBaseColumn.EMPTY_BYTE_COLUMN.isNull());
+        Assertions.assertTrue(HBaseColumn.EMPTY_SHORT_COLUMN.isNull());
+        Assertions.assertTrue(HBaseColumn.EMPTY_INT_COLUMN.isNull());
+        Assertions.assertTrue(HBaseColumn.EMPTY_LONG_COLUMN.isNull());
+        Assertions.assertTrue(HBaseColumn.EMPTY_FLOAT_COLUMN.isNull());
+        Assertions.assertTrue(HBaseColumn.EMPTY_DOUBLE_COLUMN.isNull());
+        Assertions.assertTrue(HBaseColumn.EMPTY_OBJECT_COLUMN.isNull());
+
+        Assertions.assertTrue(HBaseColumn.valueOf(0, 0L).isNull());
+        Assertions.assertTrue(HBaseColumn.valueOf(false, 0L).isNull());
+        Assertions.assertFalse(HBaseColumn.valueOf(1, 0L).isNull());
+        Assertions.assertFalse(HBaseColumn.valueOf(null, 1L).isNull());
+        Assertions.assertFalse(HBaseColumn.valueOf(0, 1L).isNull());
+        Assertions.assertFalse(HBaseColumn.valueOf((String) null).isNull());
+    }
+
+    @Test
+    public void testDescHBaseVersionComparatorOrderingAndNullCheck() {
+        final List<Long> versions = new ArrayList<>(List.of(0L, Long.MIN_VALUE, 10L, Long.MAX_VALUE));
+        versions.sort(HBaseColumn.DESC_HBASE_VERSION_COMPARATOR);
+        Assertions.assertEquals(List.of(Long.MAX_VALUE, 10L, 0L, Long.MIN_VALUE), versions);
+        Assertions.assertThrows(NullPointerException.class, () -> HBaseColumn.DESC_HBASE_VERSION_COMPARATOR.compare(1L, null));
+        Assertions.assertThrows(NullPointerException.class, () -> HBaseColumn.DESC_HBASE_VERSION_COMPARATOR.compare(null, 1L));
+    }
+
+    @Test
+    public void testCompareToHandlesEqualHashObjectsWhoseToStringReturnsNull() {
+        final Object nullStrObj = new Object() {
+            @Override
+            public int hashCode() {
+                return 123;
+            }
+
+            @Override
+            public String toString() {
+                return null;
+            }
+        };
+        final Object normalStrObj = new Object() {
+            @Override
+            public int hashCode() {
+                return 123;
+            }
+
+            @Override
+            public String toString() {
+                return "text";
+            }
+        };
+
+        final HBaseColumn<Object> cNull1 = new HBaseColumn<>(nullStrObj, 1L);
+        final HBaseColumn<Object> cNull2 = new HBaseColumn<>(nullStrObj, 1L);
+        final HBaseColumn<Object> cText = new HBaseColumn<>(normalStrObj, 1L);
+
+        Assertions.assertEquals(0, cNull1.compareTo(cNull2));
+        Assertions.assertTrue(cNull1.compareTo(cText) < 0);
+        Assertions.assertTrue(cText.compareTo(cNull1) > 0);
+        Assertions.assertSame(HBaseColumn.EMPTY_OBJECT_COLUMN, HBaseColumn.emptyOf(String.class));
+    }
 }

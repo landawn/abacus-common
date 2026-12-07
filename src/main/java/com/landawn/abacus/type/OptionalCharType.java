@@ -12,6 +12,7 @@ import java.sql.SQLException;
 import java.sql.Types;
 
 import com.landawn.abacus.parser.JsonXmlSerConfig;
+import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Strings;
@@ -27,6 +28,11 @@ public class OptionalCharType extends AbstractOptionalType<OptionalChar> {
 
     /** The type name constant for OptionalChar type identification, equal to {@code "OptionalChar"}. */
     public static final String OPTIONAL_CHAR = OptionalChar.class.getSimpleName();
+
+    // Initialization-on-demand holder avoids any circular <clinit> dependency with TypeFactory.
+    private static final class CharacterTypeHolder {
+        static final Type<Character> INSTANCE = TypeFactory.getType(Character.class);
+    }
 
     /**
      * Constructs a new OptionalCharType instance.
@@ -160,6 +166,51 @@ public class OptionalCharType extends AbstractOptionalType<OptionalChar> {
     @Override
     public OptionalChar valueOf(final String str) throws NumberFormatException, IllegalArgumentException {
         return Strings.isEmpty(str) ? OptionalChar.empty() : OptionalChar.of(parseChar(str));
+    }
+
+    /**
+     * Converts an object to an {@link OptionalChar}, following the same rules as {@link CharacterType#valueOf(Object)}
+     * and {@link MutableCharType#valueOf(Object)}: an integral {@link Number} is read as a UTF-16 code unit
+     * ({@code 0..65535}), {@code String} inputs use {@link #valueOf(String)}, and {@code null} yields
+     * {@link OptionalChar#empty()}. An {@code OptionalChar} is returned as is, a {@code Character} is wrapped, and any
+     * other input is converted from its string form.
+     *
+     * <p>A number is therefore read as a character <i>code</i>, never as its digits: {@code Integer.valueOf(5)} yields
+     * an {@code OptionalChar} holding the control character {@code U+0005}, and a {@code Float}, {@code Double} or {@code BigDecimal} holding a whole value
+     * is integral too, so {@code 66.0} yields {@code OptionalChar.of('B')}. Only the {@code String} {@code "5"} yields the
+     * digit {@code '5'}. A non-integral number such as {@code 66.5} is rejected with {@code NumberFormatException}.</p>
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return an {@link OptionalChar} containing the converted character, or {@link OptionalChar#empty()} if
+     *         {@code obj} is {@code null} or converts to {@code null}
+     * @throws NumberFormatException if {@code obj} cannot be converted to a character
+     * @throws IllegalArgumentException if {@code obj} is an integral number outside the {@code char} range
+     */
+    @Override
+    public OptionalChar valueOf(final Object obj) throws NumberFormatException, IllegalArgumentException {
+        if (obj == null) {
+            return OptionalChar.empty();
+        } else if (obj instanceof OptionalChar optionalChar) {
+            return optionalChar;
+        }
+
+        // Unwrap optional/holder wrappers before Character conversion so wrapped Numbers (e.g. Optional.of(5),
+        // OptionalInt.of(5), OptionalDouble.of(66.0)) follow the UTF-16 code-unit rule instead of stringifying.
+        final Object val = Utils.unwrapValue(obj);
+
+        if (val == Utils.EMPTY_WRAPPER || val == null) {
+            return OptionalChar.empty();
+        }
+
+        final Object unwrapped = val == Utils.NOT_A_WRAPPER ? obj : val;
+
+        if (unwrapped instanceof String str) {
+            return valueOf(str);
+        }
+
+        final Character ch = CharacterTypeHolder.INSTANCE.valueOf(unwrapped);
+
+        return ch == null ? OptionalChar.empty() : OptionalChar.of(ch);
     }
 
     /**
@@ -309,7 +360,7 @@ public class OptionalCharType extends AbstractOptionalType<OptionalChar> {
      * <p>
      * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
      * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} produces the JSON/XML
-     * serialized form (applying string quotation and character escaping per the serialization config) and is used by the
+     * serialized form (applying character quotation and character escaping per the serialization config) and is used by the
      * JSON/XML serializers.
      *
      * @param appendable the Appendable to write to
@@ -339,12 +390,12 @@ public class OptionalCharType extends AbstractOptionalType<OptionalChar> {
      * Writes the character representation of an {@link OptionalChar} to a CharacterWriter.
      * Writes {@code "null"} if {@code x} is {@code null} or empty. Otherwise, if the
      * serialization configuration specifies a non-zero character quotation, the contained
-     * character is wrapped in that quotation; when the wrapped character is a single quote
-     * and the configured quotation is also a single quote, an escaping backslash is emitted
-     * before it. This method is typically used for JSON/XML serialization.
+     * character is wrapped in that quotation; when the wrapped character is a single quote,
+     * the configured quotation is also a single quote, and the target is a JSON writer,
+     * an escaping backslash is emitted before it. This method is typically used for JSON/XML serialization.
      * <p>
      * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
-     * {@code CharacterWriter}, applying string quotation and character escaping according to the supplied serialization
+     * {@code CharacterWriter}, applying character quotation and character escaping according to the supplied serialization
      * config (a {@code null} config means no surrounding quotation). It is the streaming counterpart of {@code stringOf}
      * and is invoked by the JSON/XML serializers.
      * <p>
@@ -370,7 +421,9 @@ public class OptionalCharType extends AbstractOptionalType<OptionalChar> {
             } else {
                 writer.write(ch);
 
-                if (x.get() == '\'' && ch == '\'') {
+                // The backslash is a JSON escape for a single quote inside single quotes. It used to be written to
+                // every CharacterWriter, leaving a stray '\' in XML/CSV text, so it is limited to JSON writers.
+                if (x.get() == '\'' && ch == '\'' && writer instanceof BufferedJsonWriter) {
                     writer.write('\\');
                 }
 

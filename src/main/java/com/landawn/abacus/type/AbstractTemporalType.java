@@ -45,13 +45,10 @@ public abstract class AbstractTemporalType<T extends Temporal> extends AbstractT
      * <p>
      * Emits whole-second precision and an offset, such as
      * {@code 2011-12-03T10:15:30+01:00}; UTC is emitted as {@code Z}.
-     * Used by subclasses when the {@link com.landawn.abacus.util.DateTimeFormat#ISO_8601_DATE_TIME}
-     * serialization option is selected, and as the parsing fast path for that shape. Parsing resolves with
-     * {@link ResolverStyle#STRICT}, so an impossible calendar value ({@code 2023-02-30}, {@code 2023-04-31},
-     * {@code 2023-02-29}, {@code 24:00}) is rejected instead of being rounded to a nearby valid date, exactly as
-     * {@link DateTimeFormatter#ISO_OFFSET_DATE_TIME}, {@link DateTimeFormatter#ISO_ZONED_DATE_TIME} and the legacy
-     * {@code Date}/{@code Calendar} handlers do. ({@link DateTimeFormatter#ISO_INSTANT}, which
-     * {@code InstantType} falls back to, still accepts {@code 24:00} by JDK design.)
+     * Used by built-in subclasses when the {@link com.landawn.abacus.util.DateTimeFormat#ISO_8601_DATE_TIME}
+     * serialization option is selected. Configured with {@link ResolverStyle#STRICT}, so any subclass or caller using
+     * it for parsing rejects impossible calendar values ({@code 2023-02-30}, {@code 2023-04-31}, {@code 2023-02-29},
+     * {@code 24:00}) instead of rounding them to a nearby valid date.
      * </p>
      *
      * @see #iso8601TimestampDTF
@@ -72,9 +69,9 @@ public abstract class AbstractTemporalType<T extends Temporal> extends AbstractT
      * <p>
      * Emits exactly millisecond precision and an offset, such as
      * {@code 2011-12-03T10:15:30.123+01:00}; UTC is emitted as {@code Z}.
-     * Used by subclasses when the {@link com.landawn.abacus.util.DateTimeFormat#ISO_8601_TIMESTAMP}
-     * serialization option is selected, and as the parsing fast path for that shape. Parsing resolves with
-     * {@link ResolverStyle#STRICT} (impossible calendar values are rejected), see {@link #iso8601DateTimeDTF}.
+     * Used by built-in subclasses when the {@link com.landawn.abacus.util.DateTimeFormat#ISO_8601_TIMESTAMP}
+     * serialization option is selected. Configured with {@link ResolverStyle#STRICT} (impossible calendar values are
+     * rejected if used for parsing), see {@link #iso8601DateTimeDTF}.
      * </p>
      *
      * @see #iso8601DateTimeDTF

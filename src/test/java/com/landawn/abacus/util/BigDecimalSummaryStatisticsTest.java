@@ -466,4 +466,91 @@ public class BigDecimalSummaryStatisticsTest extends TestBase {
         return out[0];
     }
 
+    @Test
+    public void testConstructorWithScaledZeroNormalizesSumToZero() {
+        final BigDecimalSummaryStatistics stats = new BigDecimalSummaryStatistics(0L, null, null, new BigDecimal("0.00"));
+        assertEquals(0L, stats.getCount());
+        assertEquals(BigDecimal.ZERO, stats.getSum());
+        assertNull(stats.getMin());
+        assertNull(stats.getMax());
+
+        stats.accept(new BigDecimal("5"));
+        assertEquals(new BigDecimal("5"), stats.getSum());
+    }
+
+    // Pins the scale rule examples documented on the constructor, accept, combine, getSum and getAverage.
+    @Test
+    public void testDocumentedScaleRuleExamples() {
+        final BigDecimalSummaryStatistics stats = new BigDecimalSummaryStatistics();
+        assertEquals(BigDecimal.ZERO, stats.getSum());
+        assertEquals(BigDecimal.ZERO, stats.getAverage());
+
+        stats.accept(new BigDecimal("1E+3"));
+        assertEquals(new BigDecimal("1E+3"), stats.getSum());
+        assertEquals(-3, stats.getSum().scale());
+        assertEquals(0, stats.getSum().compareTo(new BigDecimal("1000")));
+        assertEquals(new BigDecimal("1E+3"), stats.getAverage());
+
+        stats.accept(new BigDecimal("1E+3"));
+        assertEquals(new BigDecimal("2E+3"), stats.getSum());
+
+        final BigDecimalSummaryStatistics mixed = new BigDecimalSummaryStatistics();
+        mixed.accept(new BigDecimal("1E+3"));
+        mixed.accept(new BigDecimal("0.5"));
+        assertEquals(new BigDecimal("1000.5"), mixed.getSum());
+
+        final BigDecimalSummaryStatistics other = new BigDecimalSummaryStatistics();
+        other.accept(new BigDecimal("1E+2"));
+        final BigDecimalSummaryStatistics empty = new BigDecimalSummaryStatistics();
+        empty.combine(other);
+        assertEquals(new BigDecimal("1E+2"), empty.getSum());
+
+        // A non-zero count keeps the given sum's scale; a zero count normalises it to BigDecimal.ZERO.
+        final BigDecimalSummaryStatistics kept = new BigDecimalSummaryStatistics(1L, BigDecimal.ONE, BigDecimal.ONE, new BigDecimal("1.00"));
+        assertEquals(new BigDecimal("1.00"), kept.getSum());
+        final BigDecimalSummaryStatistics scaledZero = new BigDecimalSummaryStatistics(0L, null, null, new BigDecimal("0.00"));
+        scaledZero.accept(new BigDecimal("5"));
+        assertEquals(new BigDecimal("5"), scaledZero.getSum());
+    }
+
+    @Test
+    public void testNegativeScalePreservedOnSingleAcceptAndEmptyCombine() {
+        final BigDecimal negScale = new BigDecimal("1E+2");
+        final BigDecimalSummaryStatistics stats = new BigDecimalSummaryStatistics();
+        stats.accept(negScale);
+        assertEquals(negScale, stats.getSum());
+        assertEquals(negScale, stats.getMin());
+        assertEquals(negScale, stats.getMax());
+
+        stats.combine(new BigDecimalSummaryStatistics());
+        assertEquals(negScale, stats.getSum());
+
+        final BigDecimalSummaryStatistics intoEmpty = new BigDecimalSummaryStatistics();
+        intoEmpty.combine(stats);
+        assertEquals(1L, intoEmpty.getCount());
+        assertEquals(negScale, intoEmpty.getSum());
+
+        intoEmpty.combine(intoEmpty);
+        assertEquals(2L, intoEmpty.getCount());
+        assertEquals(new BigDecimal("2E+2"), intoEmpty.getSum());
+    }
+
+    @Test
+    public void testAcceptAndCombineOverflowAndNullRejection() {
+        final BigDecimalSummaryStatistics stats = new BigDecimalSummaryStatistics(Long.MAX_VALUE, new BigDecimal("10.00"), new BigDecimal("30.00"),
+                new BigDecimal("60.00"));
+
+        Assertions.assertThrows(IllegalArgumentException.class, () -> stats.combine(null));
+        Assertions.assertThrows(ArithmeticException.class, () -> stats.accept(new BigDecimal("5.00")));
+        assertEquals(Long.MAX_VALUE, stats.getCount());
+        assertEquals(new BigDecimal("60.00"), stats.getSum());
+        assertEquals(new BigDecimal("10.00"), stats.getMin());
+        assertEquals(new BigDecimal("30.00"), stats.getMax());
+
+        final BigDecimalSummaryStatistics other = new BigDecimalSummaryStatistics(1L, new BigDecimal("1.00"), new BigDecimal("1.00"), new BigDecimal("1.00"));
+        Assertions.assertThrows(ArithmeticException.class, () -> stats.combine(other));
+        assertEquals(Long.MAX_VALUE, stats.getCount());
+        assertEquals(new BigDecimal("60.00"), stats.getSum());
+    }
+
 }

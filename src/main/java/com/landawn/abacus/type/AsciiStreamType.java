@@ -17,13 +17,12 @@ package com.landawn.abacus.type;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.Reader;
-import java.io.Writer;
 import java.sql.CallableStatement;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.Objects;
 
-import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.Charsets;
@@ -162,45 +161,6 @@ public class AsciiStreamType extends InputStreamType {
     }
 
     /**
-     * Appends the content of an ASCII {@link java.io.InputStream} to an {@link Appendable}.
-     * If {@code x} is {@code null}, the literal string {@code "null"} is appended.
-     * When {@code appendable} is a {@link java.io.Writer}, the stream is copied directly for efficiency.
-     * Otherwise the entire stream is read into a {@code String} first, then appended.
-     * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} produces the JSON/XML
-     * serialized form (applying string quotation and character escaping per the serialization config) and is used by the
-     * JSON/XML serializers.
-     *
-     * @param appendable the target {@code Appendable} to append to
-     * @param x the {@code InputStream} containing ASCII-encoded data to append; may be {@code null}
-     * @throws NullPointerException if {@code appendable} is {@code null}.
-     * @throws IOException if reading the input or writing the destination through checked I/O operations fails.
-     * @throws UncheckedIOException if reading a non-null input fails when the destination is not a {@link java.io.Writer}.
-     * @implNote
-     * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
-     * {@code null} value). Conceptually this is the human-readable form produced by {@code toString()}, <i>not</i> the
-     * value returned by {@code stringOf}, which is a formatted, serializable representation (typically a JSON string)
-     * that {@link #valueOf(String)} can convert back into an equivalent value. For values whose nested structure makes
-     * the two forms differ (collections, maps, arrays), {@code appendTo} emits the unquoted, {@code toString()}-style
-     * form; it is therefore not, in the general contract, a plain
-     * {@code appendable.append(x == null ? NULL_STRING : stringOf(x))}. (For value types whose human-readable and
-     * serialized forms coincide, the appended text is naturally identical to {@code stringOf(x)}.)
-     */
-    @Override
-    public void appendTo(final Appendable appendable, final InputStream x) throws NullPointerException, IOException, UncheckedIOException {
-        if (x == null) {
-            appendable.append(NULL_STRING);
-        } else {
-            if (appendable instanceof Writer writer) {
-                IOUtil.write(IOUtil.newInputStreamReader(x, Charsets.US_ASCII), writer); // NOSONAR
-            } else {
-                appendable.append(IOUtil.readAllToString(x, Charsets.US_ASCII));
-            }
-        }
-    }
-
-    /**
      * Writes the content of an ASCII {@link java.io.InputStream} to a {@link CharacterWriter}, optionally
      * surrounding the value with the string-quotation character specified in {@code config}.
      * If {@code x} is {@code null}, the literal {@code "null"} character array is written.
@@ -220,16 +180,25 @@ public class AsciiStreamType extends InputStreamType {
      * @param config the serialization/formatting configuration; if non-{@code null} and its
      *               {@link com.landawn.abacus.parser.JsonXmlSerConfig#getStringQuotation()} is non-zero,
      *               the value is wrapped in that quotation character
-     * @throws NullPointerException if writer is null when a null literal, quotation mark, or input character is written.
+     * @throws NullPointerException if {@code writer} is {@code null}.
      * @throws IOException if reading the input or writing the destination through checked I/O operations fails.
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final InputStream x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
+        Objects.requireNonNull(writer);
+
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
         } else {
-            if ((config != null) && (config.getStringQuotation() != 0)) {
-                writer.write(config.getStringQuotation());
+            if (getClass() != AsciiStreamType.class) {
+                super.serializeTo(writer, x, config);
+                return;
+            }
+
+            final char quotation = config == null ? 0 : config.getStringQuotation();
+
+            if (quotation != 0) {
+                writer.write(quotation);
             }
 
             final Reader reader = IOUtil.newInputStreamReader(x, Charsets.US_ASCII); // NOSONAR
@@ -238,15 +207,15 @@ public class AsciiStreamType extends InputStreamType {
             try {
                 int count = 0;
 
-                while (IOUtil.EOF != (count = IOUtil.read(reader, buf, 0, buf.length))) {
-                    Utils.writeStringContent(writer, buf, 0, count, config == null ? 0 : config.getStringQuotation());
+                while ((count = IOUtil.read(reader, buf, 0, buf.length)) > 0) {
+                    Utils.writeStringContent(writer, buf, 0, count, quotation);
                 }
             } finally {
                 Objectory.recycle(buf);
             }
 
-            if ((config != null) && (config.getStringQuotation() != 0)) {
-                writer.write(config.getStringQuotation());
+            if (quotation != 0) {
+                writer.write(quotation);
             }
         }
     }

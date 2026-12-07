@@ -32,7 +32,7 @@ public class StringsDisplayWidthTest extends StringsTestSupport {
     }
 
     protected void assertCodePointRangesAreSortedAndDisjoint(final String fieldName) throws ReflectiveOperationException {
-        final Field field = Unicode17Data.class.getDeclaredField(fieldName);
+        final Field field = Class.forName(Unicode17Data.class.getName() + "$DisplayWidthData").getDeclaredField(fieldName);
         field.setAccessible(true);
         final int[] ranges = (int[]) field.get(null);
 
@@ -51,7 +51,7 @@ public class StringsDisplayWidthTest extends StringsTestSupport {
     }
 
     protected void assertPropertyRangesAreSortedAndDisjoint(final String fieldName) throws ReflectiveOperationException {
-        final Field field = Unicode17Data.class.getDeclaredField(fieldName);
+        final Field field = Class.forName(Unicode17Data.class.getName() + "$DisplayWidthData").getDeclaredField(fieldName);
         field.setAccessible(true);
         final int[] ranges = (int[]) field.get(null);
 

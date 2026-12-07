@@ -23,6 +23,7 @@ import java.sql.Types;
 import java.time.Duration;
 import java.time.format.DateTimeParseException;
 
+import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.Numbers;
@@ -101,6 +102,40 @@ public class JdkDurationType extends AbstractType<Duration> {
     }
 
     /**
+     * Converts an arbitrary object to a JDK {@link Duration} instance.
+     * <ul>
+     *   <li>{@code null}: returns {@code null}</li>
+     *   <li>{@link Duration}: returned unchanged</li>
+     *   <li>{@link Number}: treated as milliseconds; a fractional value is truncated toward zero</li>
+     *   <li>{@link com.landawn.abacus.util.Duration}: converted from {@link com.landawn.abacus.util.Duration#toMillis()}</li>
+     *   <li>Any other non-null object: delegated to {@link AbstractType#valueOf(Object)}</li>
+     * </ul>
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return the corresponding {@link Duration}, or {@code null} if {@code obj} is {@code null}
+     * @throws NumberFormatException if legacy millisecond text is not a parsable {@code long}
+     * @throws ArithmeticException if legacy millisecond text is an integer outside the {@code long} range, or a {@link Number}
+     *         is outside the {@code long} range or not finite
+     * @throws DateTimeParseException if ISO-8601 duration text is invalid
+     */
+    @MayReturnNull
+    @Override
+    public Duration valueOf(final Object obj) throws NumberFormatException, ArithmeticException, DateTimeParseException {
+        if (obj == null) {
+            return null;
+        } else if (obj instanceof Duration d) {
+            return d;
+        } else if (obj instanceof Number num) {
+            // Overflow-checked: Number.longValue() silently wraps a value outside the long range.
+            return Duration.ofMillis(DurationType.toMillis(num));
+        } else if (obj instanceof com.landawn.abacus.util.Duration abacusDuration) {
+            return Duration.ofMillis(abacusDuration.toMillis());
+        }
+
+        return super.valueOf(obj);
+    }
+
+    /**
      * Parses a string representation into a Duration.
      * Accepts ISO-8601 duration text (for example, {@code PT0.000000001S}) or a legacy integer
      * millisecond count (for example, {@code 1000}). Legacy text is parsed with the {@link Numbers#toLong(String)}
@@ -124,7 +159,10 @@ public class JdkDurationType extends AbstractType<Duration> {
             return null;
         }
 
-        return str.regionMatches(true, 0, "P", 0, 1) || str.regionMatches(true, 1, "P", 0, 1) ? Duration.parse(str) : Duration.ofMillis(Numbers.toLong(str));
+        final char ch0 = str.charAt(0);
+        final boolean isIso = (ch0 == 'P' || ch0 == 'p') || ((ch0 == '+' || ch0 == '-') && str.regionMatches(true, 1, "P", 0, 1));
+
+        return isIso ? Duration.parse(str) : Duration.ofMillis(Numbers.toLong(str));
     }
 
     /**

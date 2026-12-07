@@ -123,6 +123,27 @@ public abstract class AbstractIntegerType extends NumberType<Number> {
     }
 
     /**
+     * Converts an object to an {@code Integer} value, returning an existing {@link Integer} or widened {@link Short}/{@link Byte} directly.
+     *
+     * @param obj the object to convert, may be {@code null}
+     * @return the {@code Integer} value, or the default value if {@code obj} is {@code null} or converts to an empty string
+     * @throws NumberFormatException if the string representation of {@code obj} cannot be parsed as a valid {@code int}
+     * @throws ArithmeticException if the numeric value represented by {@code obj} is outside the {@code int} range
+     */
+    @Override
+    public Integer valueOf(final Object obj) throws NumberFormatException, ArithmeticException {
+        if (obj instanceof Integer i) {
+            return i;
+        }
+
+        if (obj instanceof Short || obj instanceof Byte) {
+            return ((Number) obj).intValue();
+        }
+
+        return (Integer) super.valueOf(obj);
+    }
+
+    /**
      * Parses text that {@link Numbers#parseIntOrElse(String, int)} did not accept as a {@code int} (or that is the text of {@code Integer.MIN_VALUE}, the rejection marker), with the
      * single-suffix recovery and the failures documented on {@link #valueOf(String)}.
      *
@@ -179,9 +200,9 @@ public abstract class AbstractIntegerType extends NumberType<Number> {
             return (Integer) defaultValue();
         }
 
-        // parseInt's digit-only fast path strips a trailing F/D as a type suffix and then rejects "0x1", so a
-        // hex token parsed from JSON (char[]) failed while the same text parsed from XML (String). Hand a
-        // radix-prefixed region to the single authority instead of teaching the shared helper about hex.
+        // A radix-prefixed (hex) token goes to Numbers.toInt, the same authority the String path uses, so JSON
+        // (char[]) and XML (String) text parse alike. AbstractType.parseInt now defers such a token to
+        // Numbers.toInt as well; checking here first keeps this method's argument handling unchanged.
         if (hasRadixPrefix(cbuf, offset, length)) {
             return Numbers.toInt(new String(cbuf, offset, length));
         }

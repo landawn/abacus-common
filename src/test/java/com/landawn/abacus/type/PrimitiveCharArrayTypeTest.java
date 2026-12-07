@@ -588,4 +588,68 @@ public class PrimitiveCharArrayTypeTest extends TestBase {
         doThrow(freeFailure).when(clob).free();
         assertSame(freeFailure, assertThrows(IllegalStateException.class, () -> charsType.valueOf(clob)));
     }
+
+    @Test
+    public void testSerializeToNonJsonNonXmlWritersUsesStringOf() throws IOException {
+        final char[] chars = new char[] { 'a', ',', '\'', '\n' };
+        final com.landawn.abacus.parser.JsonSerConfig quotedConfig = com.landawn.abacus.parser.JsonSerConfig.create().setCharQuotation('"');
+
+        final com.landawn.abacus.util.BufferedCsvWriter csvWriter = com.landawn.abacus.util.Objectory.createBufferedCsvWriter();
+        try {
+            type.serializeTo(csvWriter, chars, null);
+            assertEquals("['a', ',', '\\'', '\\n']", csvWriter.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(csvWriter);
+        }
+
+        final com.landawn.abacus.util.BufferedCsvWriter csvWriterWithConfig = com.landawn.abacus.util.Objectory.createBufferedCsvWriter();
+        try {
+            // Non-JSON writers ignore charQuotation and write stringOf(x) through writeCharacter.
+            type.serializeTo(csvWriterWithConfig, chars, quotedConfig);
+            assertEquals("['a', ',', '\\'', '\\n']", csvWriterWithConfig.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(csvWriterWithConfig);
+        }
+
+        final char[] withDoubleQuote = new char[] { 'a', '"' };
+        final com.landawn.abacus.util.BufferedCsvWriter actualCsv = com.landawn.abacus.util.Objectory.createBufferedCsvWriter();
+        final com.landawn.abacus.util.BufferedCsvWriter expectedCsv = com.landawn.abacus.util.Objectory.createBufferedCsvWriter();
+        try {
+            type.serializeTo(actualCsv, withDoubleQuote, quotedConfig);
+            expectedCsv.writeCharacter(type.stringOf(withDoubleQuote));
+            assertEquals(expectedCsv.toString(), actualCsv.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(actualCsv);
+            com.landawn.abacus.util.Objectory.recycle(expectedCsv);
+        }
+
+        final com.landawn.abacus.util.BufferedCsvWriter nullCsv = com.landawn.abacus.util.Objectory.createBufferedCsvWriter();
+        try {
+            type.serializeTo(nullCsv, null, quotedConfig);
+            assertEquals("null", nullCsv.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(nullCsv);
+        }
+
+        final com.landawn.abacus.util.BufferedCsvWriter emptyCsv = com.landawn.abacus.util.Objectory.createBufferedCsvWriter();
+        try {
+            type.serializeTo(emptyCsv, new char[0], quotedConfig);
+            assertEquals("[]", emptyCsv.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(emptyCsv);
+        }
+    }
+
+    @Test
+    public void testClobNegativeLengthAndStringOfEscapes() throws Exception {
+        final Clob clob = mock(Clob.class);
+        when(clob.length()).thenReturn(-3L);
+        assertThrows(com.landawn.abacus.exception.UncheckedSQLException.class, () -> charsType.valueOf(clob));
+        verify(clob).free();
+
+        final char[] special = new char[] { '\0', '\b', '\t', '\n', '\f', '\r', '\'', '\\', '\u001f', 'a', '\u00e9' };
+        final String encoded = type.stringOf(special);
+        assertEquals("['\\u0000', '\\b', '\\t', '\\n', '\\f', '\\r', '\\'', '\\\\', '\\u001F', 'a', '\\u00E9']", encoded);
+        assertArrayEquals(special, type.valueOf(encoded));
+    }
 }

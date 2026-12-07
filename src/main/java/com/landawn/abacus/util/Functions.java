@@ -46,8 +46,9 @@ public final class Functions {
 
     /**
      * Returns a stateful Function that applies a function based on element index position.
-     * The function maintains an internal counter that increments with each apply call.
-     * This method is marked as Beta, SequentialOnly, and Stateful, indicating it should not be saved, cached for reuse, or used in parallel streams.
+     * The function maintains an internal counter that increments with each apply call, starting from 0.
+     * This method is marked as {@code @Beta}, {@code @SequentialOnly}, and {@code @Stateful}, indicating it should not be saved, cached for reuse, or used in parallel streams.
+     * Each invocation creates a new instance with its own independent counter starting at 0.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -67,7 +68,7 @@ public final class Functions {
     @Beta
     @SequentialOnly
     @Stateful
-    public static <T, R> Function<T, R> indexed(final IntObjFunction<T, ? extends R> function) throws IllegalArgumentException {
+    public static <T, R> Function<T, R> indexed(final IntObjFunction<? super T, ? extends R> function) throws IllegalArgumentException {
         N.checkArgNotNull(function, cs.function);
 
         return new Function<>() {

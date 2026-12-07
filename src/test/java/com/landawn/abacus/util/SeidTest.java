@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.AbstractMap;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -442,5 +443,130 @@ public class SeidTest extends TestBase {
         final Seid seid = new Seid();
         assertEquals("", seid.entityName());
         assertTrue(seid.isEmpty());
+        assertNull(seid.get("id"));
+        assertTrue(seid.keySet().isEmpty());
+        assertTrue(seid.entrySet().isEmpty());
+    }
+
+    @Test
+    public void testLeadingDotAndCanonicalPropertyNormalization() {
+        final Map<String, Object> leadingDot = new LinkedHashMap<>();
+        leadingDot.put(".id", 7);
+
+        final Seid dottedFromMap = Seid.create(leadingDot);
+        assertEquals("", dottedFromMap.entityName());
+        assertEquals(Set.of("id"), dottedFromMap.keySet());
+        assertEquals(Integer.valueOf(7), dottedFromMap.get("id"));
+        assertEquals(Integer.valueOf(7), dottedFromMap.get(".id"));
+        assertTrue(dottedFromMap.containsKey("id"));
+        assertTrue(dottedFromMap.containsKey(".id"));
+        assertEquals(": {id=7}", dottedFromMap.toString());
+
+        final Seid dottedSingle = Seid.of(".id", 7);
+        assertEquals(dottedFromMap, dottedSingle);
+        assertEquals(dottedFromMap.hashCode(), dottedSingle.hashCode());
+
+        final Map<String, Object> plainFirst = new LinkedHashMap<>();
+        plainFirst.put("plain", 2);
+        plainFirst.put("User.id", 1);
+
+        final Seid keptVerbatim = Seid.create(plainFirst);
+        assertEquals("", keptVerbatim.entityName());
+        assertEquals(Set.of("plain", "User.id"), keptVerbatim.keySet());
+        assertNull(keptVerbatim.get("id"));
+        assertEquals(Integer.valueOf(1), keptVerbatim.get("User.id"));
+    }
+
+    @Test
+    public void testCompositeKeyOrderIndependenceAndCopy() {
+        final Seid twoA = Seid.of("Order.customerId", 456, "Order.orderId", 789);
+        final Seid twoB = Seid.of("Order.orderId", 789, "Order.customerId", 456);
+        assertEquals(twoA, twoB);
+        assertEquals(twoA.hashCode(), twoB.hashCode());
+        assertEquals(twoA.toString(), twoB.toString());
+
+        final Seid fourA = Seid.of("Order.d", 4, "Order.b", 2, "Order.c", 3).set("Order.a", 1);
+        final Seid fourB = Seid.of("Order.a", 1, "Order.c", 3, "Order.b", 2).set("Order.d", 4);
+        assertEquals(fourA, fourB);
+        assertEquals(fourA.hashCode(), fourB.hashCode());
+        assertEquals("Order: {a=1, b=2, c=3, d=4}", fourA.toString());
+        assertEquals(fourA.toString(), fourB.toString());
+
+        final Seid emptyCopy = Seid.of("Order").copy();
+        assertEquals(Seid.of("Order"), emptyCopy);
+        emptyCopy.set("id", 1);
+        assertTrue(Seid.of("Order").isEmpty());
+
+        final Seid singleOrig = Seid.of("Order.id", 10);
+        final Seid singleCopy = singleOrig.copy();
+        assertEquals(singleOrig, singleCopy);
+        singleCopy.set("id", 20);
+        assertEquals(Integer.valueOf(10), singleOrig.get("id"));
+        assertEquals(Integer.valueOf(20), singleCopy.get("id"));
+
+        final Seid multiCopy = fourA.copy();
+        assertEquals(fourA, multiCopy);
+        multiCopy.set("a", 99);
+        assertEquals(Integer.valueOf(1), fourA.get("a"));
+        assertEquals(Integer.valueOf(99), multiCopy.get("a"));
+    }
+
+    @Test
+    public void testSetFromEntrySetBackedMap() {
+        final Seid seid = Seid.of("User.id", 1, "User.name", "Alice");
+        final Map<String, Object> selfView = new AbstractMap<>() {
+            @Override
+            public Set<Entry<String, Object>> entrySet() {
+                return seid.entrySet();
+            }
+        };
+
+        seid.set(selfView);
+        assertEquals(2, seid.size());
+        assertEquals(Integer.valueOf(1), seid.get("id"));
+        assertEquals("Alice", seid.get("name"));
+    }
+
+    @Test
+    public void testCompositeSeidKryoRoundTripAndEmptyDefault() {
+        final Seid composite = Seid.of("Order.customerId", 456, "Order.orderId", 789);
+        final com.landawn.abacus.parser.KryoParser kryo = com.landawn.abacus.parser.ParserFactory.createKryoParser();
+        final String encoded = kryo.serialize(composite);
+        final Seid decoded = kryo.deserialize(encoded, Seid.class);
+
+        assertEquals(composite, decoded);
+        assertEquals(composite.hashCode(), decoded.hashCode());
+        assertEquals(composite.toString(), decoded.toString());
+
+        assertEquals(java.util.Optional.empty(), Seid.of("User").get("id", java.util.Optional.class));
+    }
+
+    public static class CanonicalPropSeidEntity {
+        @com.landawn.abacus.annotation.Id
+        @com.landawn.abacus.annotation.Column("user_id")
+        private Long userId;
+
+        public Long getUserId() {
+            return userId;
+        }
+
+        public void setUserId(final Long userId) {
+            this.userId = userId;
+        }
+    }
+
+    @Test
+    public void testCreateWithAliasOrCaseInsensitiveIdPropNameStoresCanonicalPropertyName() {
+        final CanonicalPropSeidEntity entity = new CanonicalPropSeidEntity();
+        entity.setUserId(42L);
+
+        final Seid expected = Seid.create(entity);
+        final Seid fromColumnAlias = Seid.create(entity, java.util.List.of("user_id"));
+        final Seid fromUpperCase = Seid.create(entity, java.util.List.of("USERID"));
+
+        assertEquals(expected, fromColumnAlias);
+        assertEquals(expected, fromUpperCase);
+        assertEquals(java.util.List.of("userId"), new java.util.ArrayList<>(fromColumnAlias.keySet()));
+        assertEquals(42L, (Long) fromColumnAlias.get("userId"));
     }
 }

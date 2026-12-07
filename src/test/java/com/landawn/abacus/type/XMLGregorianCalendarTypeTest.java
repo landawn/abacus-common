@@ -363,7 +363,7 @@ public class XMLGregorianCalendarTypeTest extends TestBase {
 
         xmlCalendarType.serializeTo(writer, testCalendar, config);
 
-        verify(writer).write(anyString());
+        verify(writer).write(testCalendar.toGregorianCalendar().getTimeInMillis());
     }
 
     @Test

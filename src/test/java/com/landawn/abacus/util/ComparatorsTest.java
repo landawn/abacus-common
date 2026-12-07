@@ -2250,4 +2250,111 @@ public class ComparatorsTest extends TestBase {
         assertEquals(1, byValue.compare(Map.of("a", 1), null));
         assertEquals(-1, byValue.compare(null, Map.of("a", 1)));
     }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testComparingBeanByPropsDefensiveCopyAndSorting() {
+        assertThrows(IllegalArgumentException.class, () -> Comparators.comparingBeanByProps(Collections.emptyList()));
+
+        final List<String> props = new ArrayList<>(Arrays.asList("age", "name"));
+        final Comparator<Person> cmp = Comparators.comparingBeanByProps(props);
+
+        // Mutating or clearing the caller's collection after comparator creation must not affect the comparator.
+        props.clear();
+        props.add("nonExistentProp");
+
+        final List<Person> people = new ArrayList<>(Arrays.asList(new Person("Charlie", 30), new Person("Bob", 25), new Person("Alice", 30)));
+        people.sort(cmp);
+
+        assertEquals(Arrays.asList(new Person("Bob", 25), new Person("Alice", 30), new Person("Charlie", 30)), people);
+    }
+
+    @Test
+    public void testNaturalOrderContainerAndOptionalSingletonReuse() {
+        assertSame(Comparators.emptiesFirst(), Comparators.emptiesFirst(Comparators.naturalOrder()));
+        assertSame(Comparators.emptiesLast(), Comparators.emptiesLast(Comparators.naturalOrder()));
+        assertSame(Comparators.OBJECT_ARRAY_COMPARATOR, Comparators.comparingArray());
+        assertSame(Comparators.OBJECT_ARRAY_COMPARATOR, Comparators.comparingArray(Comparators.naturalOrder()));
+        assertSame(Comparators.COLLECTION_COMPARATOR, Comparators.comparingCollection());
+        assertSame(Comparators.COLLECTION_COMPARATOR, Comparators.comparingCollection(Comparators.naturalOrder()));
+        assertSame(Comparators.comparingIterable(), Comparators.comparingIterable(Comparators.naturalOrder()));
+        assertSame(Comparators.comparingIterator(), Comparators.comparingIterator(Comparators.naturalOrder()));
+        assertSame(Comparators.comparingMapByKey(), Comparators.comparingMapByKey(Comparators.naturalOrder()));
+        assertSame(Comparators.comparingMapByValue(), Comparators.comparingMapByValue(Comparators.naturalOrder()));
+
+        final List<u.Optional<String>> firstList = new ArrayList<>(Arrays.asList(u.Optional.of("b"), null, u.Optional.empty(), u.Optional.of("a")));
+        firstList.sort(Comparators.emptiesFirst());
+        assertTrue(firstList.get(0) == null || firstList.get(0).isEmpty());
+        assertTrue(firstList.get(1) == null || firstList.get(1).isEmpty());
+        assertEquals(u.Optional.of("a"), firstList.get(2));
+        assertEquals(u.Optional.of("b"), firstList.get(3));
+
+        final List<u.Optional<String>> lastList = new ArrayList<>(Arrays.asList(u.Optional.empty(), u.Optional.of("b"), null, u.Optional.of("a")));
+        lastList.sort(Comparators.emptiesLast());
+        assertEquals(u.Optional.of("a"), lastList.get(0));
+        assertEquals(u.Optional.of("b"), lastList.get(1));
+        assertTrue(lastList.get(2) == null || lastList.get(2).isEmpty());
+        assertTrue(lastList.get(3) == null || lastList.get(3).isEmpty());
+
+        final Iterator<Integer> oneShotIter = Arrays.asList(7, 8).iterator();
+        final Iterable<Integer> oneShotIterable = () -> oneShotIter;
+        assertEquals(0, Comparators.<Integer, Iterable<Integer>> comparingIterable().compare(oneShotIterable, oneShotIterable));
+        assertEquals(0, Comparators.<Integer, Iterator<Integer>> comparingIterator().compare(oneShotIter, oneShotIter));
+        assertEquals(7, oneShotIter.next());
+    }
+
+    @Test
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public void testSelfComparisonDelegatesToComparatorInsteadOfShortcut() {
+        final Comparator<String> revNatural = Comparators.reverseOrder(Comparator.<String> naturalOrder());
+        assertThrows(NullPointerException.class, () -> revNatural.compare(null, null));
+
+        final Object nonComparable = new Object();
+        final Comparator rawRev = Comparators.reverseOrder();
+        assertThrows(ClassCastException.class, () -> rawRev.compare(nonComparable, nonComparable));
+
+        final java.util.concurrent.atomic.AtomicInteger cmpCalls = new java.util.concurrent.atomic.AtomicInteger();
+        final Comparator<String> trackingCmp = (x, y) -> {
+            cmpCalls.incrementAndGet();
+            return x.compareTo(y);
+        };
+
+        final String same = "alpha";
+        assertEquals(0, Comparators.comparingByIfNotNullOrElseNullsFirst((String s) -> s, trackingCmp).compare(same, same));
+        assertEquals(1, cmpCalls.get());
+        assertEquals(0, Comparators.comparingByIfNotNullOrElseNullsLast((String s) -> s, trackingCmp).compare(same, same));
+        assertEquals(2, cmpCalls.get());
+        assertEquals(0, Comparators.nullsFirst(trackingCmp).compare(same, same));
+        assertEquals(3, cmpCalls.get());
+        assertEquals(0, Comparators.nullsLast(trackingCmp).compare(same, same));
+        assertEquals(4, cmpCalls.get());
+    }
+
+    @Test
+    public void testOneArgContainerAndMapComparatorsAcceptWildcardSubtypes() {
+        final Comparator<CharSequence> byLen = Comparators.comparingByLength();
+
+        final List<List<? extends CharSequence>> cols = new ArrayList<>(Arrays.asList(List.of("bbb"), List.of("a")));
+        cols.sort(Comparators.comparingCollection(byLen));
+        assertEquals("a", cols.get(0).get(0));
+
+        final List<Iterable<? extends CharSequence>> iters = new ArrayList<>(Arrays.asList(List.of("bbb"), List.of("a")));
+        iters.sort(Comparators.comparingIterable(byLen));
+        assertEquals("a", iters.get(0).iterator().next());
+
+        final Comparator<Iterator<? extends CharSequence>> iterCmp = Comparators.comparingIterator(byLen);
+        assertTrue(iterCmp.compare(List.<String> of("a").iterator(), List.<StringBuilder> of(new StringBuilder("bbb")).iterator()) < 0);
+
+        final Map<String, Integer> m1 = Map.of("bbb", 1);
+        final Map<StringBuilder, Integer> m2 = Map.of(new StringBuilder("a"), 2);
+        final List<Map<? extends CharSequence, Integer>> keyMaps = new ArrayList<>(Arrays.asList(m1, m2));
+        keyMaps.sort(Comparators.comparingMapByKey(byLen));
+        assertSame(m2, keyMaps.get(0));
+
+        final Map<Integer, String> vm1 = Map.of(1, "bbb");
+        final Map<Integer, StringBuilder> vm2 = Map.of(2, new StringBuilder("a"));
+        final List<Map<Integer, ? extends CharSequence>> valMaps = new ArrayList<>(Arrays.asList(vm1, vm2));
+        valMaps.sort(Comparators.comparingMapByValue(byLen));
+        assertSame(vm2, valMaps.get(0));
+    }
 }

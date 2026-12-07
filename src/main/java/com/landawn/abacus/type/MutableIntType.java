@@ -93,6 +93,42 @@ public class MutableIntType extends NumberType<MutableInt> {
     }
 
     /**
+     * Converts an object to a new {@link MutableInt}.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return a new {@code MutableInt} containing the converted value, or {@code null} if {@code obj} is {@code null},
+     *         an empty optional/nullable, a wrapper holding {@code null}, or converts to an empty string
+     * @throws NumberFormatException if the string representation of {@code obj} is not a valid integer token
+     * @throws ArithmeticException if the string representation of {@code obj} is outside the {@code int} range
+     */
+    @Override
+    public MutableInt valueOf(final Object obj) throws NumberFormatException, ArithmeticException {
+        if (obj == null) {
+            return null;
+        } else if (obj instanceof MutableInt mi) {
+            return MutableInt.of(mi.value());
+        }
+
+        final Object val = Utils.unwrapValue(obj);
+
+        if (val == Utils.EMPTY_WRAPPER || val == null) {
+            return null;
+        }
+
+        final Object unwrapped = val == Utils.NOT_A_WRAPPER ? obj : val;
+
+        if (unwrapped instanceof MutableInt mi) {
+            return MutableInt.of(mi.value());
+        } else if (unwrapped instanceof Integer || unwrapped instanceof Short || unwrapped instanceof Byte) {
+            return MutableInt.of(((Number) unwrapped).intValue());
+        } else if (unwrapped instanceof String str) {
+            return valueOf(str);
+        }
+
+        return super.valueOf(unwrapped);
+    }
+
+    /**
      * Retrieves an integer value from the specified column in the {@link ResultSet}
      * and wraps it in a {@link MutableInt}.
      * Returns {@code null} if the column value is SQL {@code NULL} (detected via {@link ResultSet#wasNull()}).

@@ -91,6 +91,41 @@ public class MutableFloatType extends NumberType<MutableFloat> {
     }
 
     /**
+     * Converts an object to a new {@link MutableFloat}.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return a new {@code MutableFloat} containing the converted value, or {@code null} if {@code obj} is {@code null},
+     *         an empty optional/nullable, a wrapper holding {@code null}, or converts to an empty string
+     * @throws NumberFormatException if the string representation of {@code obj} cannot be parsed as a {@code float}
+     */
+    @Override
+    public MutableFloat valueOf(final Object obj) throws NumberFormatException {
+        if (obj == null) {
+            return null;
+        } else if (obj instanceof MutableFloat mf) {
+            return MutableFloat.of(mf.value());
+        }
+
+        final Object val = Utils.unwrapValue(obj);
+
+        if (val == Utils.EMPTY_WRAPPER || val == null) {
+            return null;
+        }
+
+        final Object unwrapped = val == Utils.NOT_A_WRAPPER ? obj : val;
+
+        if (unwrapped instanceof MutableFloat mf) {
+            return MutableFloat.of(mf.value());
+        } else if (unwrapped instanceof Float || unwrapped instanceof Short || unwrapped instanceof Byte) {
+            return MutableFloat.of(((Number) unwrapped).floatValue());
+        } else if (unwrapped instanceof String str) {
+            return valueOf(str);
+        }
+
+        return super.valueOf(unwrapped);
+    }
+
+    /**
      * Retrieves a float value from the specified column in the {@link ResultSet}
      * and wraps it in a {@link MutableFloat}.
      * Returns {@code null} if the column value is SQL {@code NULL} (detected via {@link ResultSet#wasNull()}).

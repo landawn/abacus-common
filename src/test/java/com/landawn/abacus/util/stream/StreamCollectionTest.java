@@ -116,8 +116,12 @@ public class StreamCollectionTest extends StreamTestSupport {
     public void testGroupByRejectsNullKeyOnTraversal() {
         final Stream<Map.Entry<Integer, List<String>>> grouped = Stream.of("a", "bb").groupBy(s -> s.length() == 1 ? null : s.length());
 
-        final NullPointerException e = assertThrows(NullPointerException.class, grouped::toList);
-        assertEquals("element cannot be mapped to a null key", e.getMessage());
+        // (round 12, D1): the null key is an ordinary key now, as in Seq.groupBy (it was NullPointerException("element
+        // cannot be mapped to a null key") on traversal).
+        final Map<Integer, List<String>> map = grouped.toMap(Map.Entry::getKey, Map.Entry::getValue);
+        assertEquals(Arrays.asList("a"), map.get(null));
+        assertEquals(Arrays.asList("bb"), map.get(2));
+        assertEquals(2, map.size());
     }
 
     @Test

@@ -17,6 +17,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.Spliterator;
 
 import org.junit.jupiter.api.Test;
 
@@ -43,6 +44,29 @@ public class MultimapQueryTest extends MultimapTestSupport {
     public void testAllValues_EmptyMultimap() {
         Collection<Integer> values = listMultimap.allValues();
         assertTrue(values.isEmpty());
+    }
+
+    @Test
+    public void testAllValuesStreamsReflectChangesBeforeTerminalOperation() {
+        final Collection<Integer> values = listMultimap.allValues();
+        final java.util.stream.Stream<Integer> sequential = values.stream();
+        final java.util.stream.Stream<Integer> parallel = values.parallelStream();
+        final Spliterator<Integer> direct = values.spliterator();
+        assertTrue(direct.hasCharacteristics(Spliterator.SIZED | Spliterator.SUBSIZED));
+        listMultimap.putValues("a", List.of(1, 2));
+
+        assertEquals(List.of(1, 2), sequential.toList());
+        assertEquals(List.of(1, 2), parallel.sorted().toList());
+        final List<Integer> collected = new ArrayList<>();
+        assertTrue(direct.tryAdvance(collected::add));
+        direct.forEachRemaining(collected::add);
+        assertEquals(List.of(1, 2), collected);
+
+        final java.util.stream.Stream<Integer> sequentialCount = values.stream();
+        final java.util.stream.Stream<Integer> parallelCount = values.parallelStream();
+        listMultimap.removeEntry("a", 1);
+        assertEquals(1, sequentialCount.count());
+        assertEquals(1, parallelCount.count());
     }
 
     @Test

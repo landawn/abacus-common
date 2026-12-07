@@ -29,6 +29,11 @@ import java.io.Serial;
  * MutableLong instance concurrently, and at least one thread modifies it, external
  * synchronization is required.</p>
  *
+ * <p><strong>Note:</strong> This class has value-based {@code equals}/{@code hashCode} but is
+ * mutable. Do not mutate an instance while it is in use as a key in a hash-based collection or as
+ * an element of a hash set; changing the value can make the entry unreachable in its current
+ * bucket.</p>
+ *
  * <p>Arithmetic methods use ordinary Java {@code long} arithmetic; overflow and underflow
  * wrap around rather than throwing.</p>
  *
@@ -41,7 +46,6 @@ import java.io.Serial;
  *
  * <p>Note: This class is adapted from Apache Commons Lang.</p>
  *
- * @version $Id: MutableLong.java 1669791 2015-03-28 15:22:59Z britter $
  * @see Long
  * @see Number
  * @see Comparable
@@ -191,7 +195,7 @@ public final class MutableLong extends Number implements Comparable<MutableLong>
      */
     public long setAndGet(final long newValue) {
         this.value = newValue;
-        return this.value;
+        return newValue;
     }
 
     /**
@@ -496,16 +500,17 @@ public final class MutableLong extends Number implements Comparable<MutableLong>
      */
     @Override
     public boolean equals(final Object obj) {
-        if (obj instanceof MutableLong) {
-            return value == ((MutableLong) obj).value;
-        }
-        return false;
+        return obj instanceof MutableLong other && value == other.value;
     }
 
     /**
      * Returns a hash code for this MutableLong.
      * The hash code is computed using {@link Long#hashCode(long)} on the wrapped value,
      * ensuring consistency with the {@link #equals(Object)} method.
+     *
+     * <p>Note, however, that the value is mutable: do not mutate an instance while it is in use as a
+     * key in a hash-based collection, because changing the value can make the entry unreachable in
+     * its current bucket (see {@link Mutable}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

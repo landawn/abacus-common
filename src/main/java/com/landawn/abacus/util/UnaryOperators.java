@@ -42,8 +42,8 @@ public final class UnaryOperators {
     }
 
     /**
-     * Returns a UnaryOperator that always returns its input argument unchanged.
-     * This is the identity function for UnaryOperator.
+     * Returns a {@link UnaryOperator} that always returns its input argument unchanged.
+     * This is the identity function for {@code UnaryOperator}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -53,8 +53,10 @@ public final class UnaryOperators {
      * }</pre>
      *
      * @param <T> the type of the operand and result of the operator
-     * @return a UnaryOperator that returns its input argument
+     * @return a {@code UnaryOperator} that always returns its input argument unchanged
+     * @see UnaryOperator#identity()
      */
+    @SuppressWarnings("unchecked")
     public static <T> UnaryOperator<T> identity() {
         return IDENTITY;
     }

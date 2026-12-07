@@ -467,4 +467,30 @@ public class IndexedTest extends TestBase {
         Assertions.assertEquals("[9999999999]=test", longIndexed.toString());
     }
 
+    @Test
+    public void test_index_overflowThrowsArithmeticException() {
+        Indexed<String> indexed = Indexed.of("Test", (long) Integer.MAX_VALUE + 1L);
+        assertThrows(ArithmeticException.class, indexed::index);
+    }
+
+    @Test
+    public void test_hashCode_mixesHighBitsOfLongIndex() {
+        Indexed<String> low = Indexed.of("x", 1L);
+        Indexed<String> high = Indexed.of("x", (1L << 32) + 1L);
+        assertNotEquals(low, high);
+        assertNotEquals(low.hashCode(), high.hashCode());
+    }
+
+    @Test
+    public void test_arrayValueIdentityEqualsVsContentToString() {
+        int[] a1 = { 1, 2 };
+        int[] a2 = { 1, 2 };
+        Indexed<int[]> idx1 = Indexed.of(a1, 0);
+        Indexed<int[]> idx2 = Indexed.of(a2, 0);
+
+        assertFalse(idx1.equals(idx2));
+        assertTrue(idx1.equals(Indexed.of(a1, 0)));
+        assertEquals("[0]=[1, 2]", idx1.toString());
+    }
+
 }

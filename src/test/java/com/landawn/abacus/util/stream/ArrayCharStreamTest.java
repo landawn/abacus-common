@@ -3,6 +3,7 @@ package com.landawn.abacus.util.stream;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -1416,5 +1417,211 @@ public class ArrayCharStreamTest extends TestBase {
         assertEquals('a', new ArrayCharStream(sorted, true, null).min().get());
         assertEquals('c', new ArrayCharStream(sorted, true, null).max().get());
         assertEquals('b', new ArrayCharStream(sorted, true, null).kthLargest(2).get());
+    }
+
+    @Test
+    public void testCycledAndCycledRoundsAdvanceCountAndOverflow() {
+        // Infinite cycled(): O(1) large skip/advance across many rounds.
+        assertArrayEquals(new char[] { 'b', 'c', 'a', 'b' }, CharStream.of('a', 'b', 'c').cycled().skip(1_000_000L).limit(4).toArray());
+        assertEquals(0L, CharStream.empty().cycled().count());
+
+        // Finite cycled(rounds): O(1) skip/advance and count.
+        assertArrayEquals(new char[] { 'y', 'x', 'y' }, CharStream.of('x', 'y').cycled(5).skip(7).toArray());
+        assertEquals(6L, CharStream.of('a', 'b', 'c').cycled(3).skip(3).count());
+        assertEquals(0L, CharStream.of('a', 'b').cycled(2).skip(10).count());
+
+        // Partial consumption + count() at round boundary (cursor == toIndex).
+        final CharIteratorEx iter = CharStream.of('a', 'b').cycled(4).iteratorEx();
+        assertEquals('a', iter.nextChar());
+        assertEquals('b', iter.nextChar());
+        assertEquals(6L, iter.count());
+        assertFalse(iter.hasNext());
+        assertEquals(0L, iter.count());
+        assertThrows(java.util.NoSuchElementException.class, iter::nextChar);
+
+        // Single-element Long.MAX_VALUE rounds fits exactly in long without overflow.
+        assertEquals(Long.MAX_VALUE, CharStream.of('z').cycled(Long.MAX_VALUE).count());
+
+        // Multi-element Long.MAX_VALUE rounds must fail fast in O(1) with ArithmeticException.
+        assertThrows(ArithmeticException.class, () -> CharStream.of('a', 'b').cycled(Long.MAX_VALUE).count());
+        final CharStream overflowStream = CharStream.of('a', 'b', 'c').cycled(Long.MAX_VALUE / 2);
+        assertThrows(ArithmeticException.class, overflowStream::count);
+        assertTrue(overflowStream.isClosed());
+    }
+
+    /**
+     * Sequential {@code groupTo} must not call {@code finisher()} of a downstream collector that declares
+     * {@code IDENTITY_FINISH}; the accumulated containers are the result values.
+     */
+    @Test
+    public void testGroupToSkipsFinisherOfIdentityFinishCollector() {
+        final java.util.stream.Collector<Character, List<Character>, List<Character>> identityFinish = new java.util.stream.Collector<>() {
+            @Override
+            public java.util.function.Supplier<List<Character>> supplier() {
+                return java.util.ArrayList::new;
+            }
+
+            @Override
+            public java.util.function.BiConsumer<List<Character>, Character> accumulator() {
+                return List::add;
+            }
+
+            @Override
+            public java.util.function.BinaryOperator<List<Character>> combiner() {
+                return (a, b) -> {
+                    a.addAll(b);
+                    return a;
+                };
+            }
+
+            @Override
+            public java.util.function.Function<List<Character>, List<Character>> finisher() {
+                throw new AssertionError("finisher() must not be called for an IDENTITY_FINISH collector");
+            }
+
+            @Override
+            public java.util.Set<Characteristics> characteristics() {
+                return java.util.EnumSet.of(Characteristics.IDENTITY_FINISH);
+            }
+        };
+
+        final java.util.Map<Boolean, List<Character>> grouped = CharStream.of('b', 'c', 'd').groupTo(e -> e == 'c', identityFinish);
+
+        assertEquals(java.util.Arrays.asList((Character) 'b', (Character) 'd'), grouped.get(false));
+        assertEquals(java.util.Arrays.asList((Character) 'c'), grouped.get(true));
+    }
+
+    /**
+     * The range constructor treats a {@code null} array as an empty array, so every operation sees an empty stream.
+     */
+    @Test
+    public void testNullArrayRangeConstructorBehavesAsEmpty() {
+        assertEquals(0, new ArrayCharStream(null, 0, 0).toArray().length);
+        assertEquals(0, new ArrayCharStream(null, 0, 0, null).sorted().toArray().length);
+        assertEquals(0L, new ArrayCharStream(null, 0, 0, true, null).count());
+        assertThrows(IndexOutOfBoundsException.class, () -> new ArrayCharStream(null, 0, 1));
+    }
+
+    /**
+     * The whole-array constructor with close handlers rejects a {@code null} array with a
+     * {@code NullPointerException}, but runs the given close handlers first.
+     */
+    @Test
+    public void testNullArrayConstructorWithCloseHandlersRunsHandlersThenThrows() {
+        final java.util.concurrent.atomic.AtomicInteger closed = new java.util.concurrent.atomic.AtomicInteger();
+        final List<StreamBase.LocalRunnable> handlers = new java.util.ArrayList<>();
+        handlers.add(StreamBase.LocalRunnable.wrap((Runnable) closed::incrementAndGet));
+
+        assertThrows(NullPointerException.class, () -> new ArrayCharStream((char[]) null, handlers));
+        assertEquals(1, closed.get());
+    }
+
+    /**
+     * Results that hold at most one element are trivially sorted, so they report sorted: {@code sorted()} returns the
+     * same stream instead of sorting again.
+     */
+    @Test
+    public void testEmptyAndSingleElementResultsReportSorted() {
+        assertReportsSorted(CharStream.of('f').distinct());
+        assertReportsSorted(new ArrayCharStream(new char[] { 'd', 'b' }, 1, 1).distinct());
+        assertReportsSorted(CharStream.of('d', 'b').limit(0));
+        assertReportsSorted(CharStream.of('d', 'b').skip(2));
+        assertReportsSorted(CharStream.of('d', 'b').skip(5));
+
+        assertArrayEquals(new char[] { 'f' }, CharStream.of('f').distinct().sorted().toArray());
+        assertEquals(0, CharStream.of('d', 'b').skip(5).sorted().toArray().length);
+    }
+
+    private static void assertReportsSorted(final CharStream stream) {
+        assertSame(stream, stream.sorted());
+        stream.close();
+    }
+
+    /**
+     * {@code cycled()} over a single element repeats one value forever, which is sorted: {@code sorted()} returns it
+     * unchanged instead of trying to buffer the infinite stream.
+     */
+    @Test
+    public void testCycledSingleElementReportsSorted() {
+        final CharStream cycled = CharStream.of('f').cycled();
+        final CharStream sorted = cycled.sorted();
+
+        assertSame(cycled, sorted);
+        assertArrayEquals(new char[] { 'f', 'f', 'f' }, sorted.limit(3).toArray());
+    }
+
+    @Test
+    public void testFlatmapFlatmapToObjAndFlatMapArrayCloseAndShortCircuit() {
+        final AtomicInteger arrayMapperCalls = new AtomicInteger();
+        try (CharStream s = CharStream.of('a', 'b', 'c').flatMapArray(v -> {
+            arrayMapperCalls.incrementAndGet();
+            return new char[] { v, Character.toUpperCase(v), '!' };
+        })) {
+            final CharIteratorEx it = s.iteratorEx();
+            assertEquals('a', it.nextChar());
+            s.close();
+            assertFalse(it.hasNext());
+            assertThrows(java.util.NoSuchElementException.class, it::nextChar);
+            assertEquals(1, arrayMapperCalls.get());
+        }
+
+        final java.util.concurrent.atomic.AtomicReference<CharStream> ref = new java.util.concurrent.atomic.AtomicReference<>();
+        ref.set(CharStream.of('a', 'b').flatmap(v -> new java.util.AbstractCollection<Character>() {
+            @Override
+            public java.util.Iterator<Character> iterator() {
+                return new java.util.Iterator<Character>() {
+                    @Override
+                    public boolean hasNext() {
+                        ref.get().close();
+                        return true;
+                    }
+
+                    @Override
+                    public Character next() {
+                        return v;
+                    }
+                };
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+        }));
+        final CharIteratorEx closingIt = ref.get().iteratorEx();
+        assertFalse(closingIt.hasNext());
+        assertThrows(java.util.NoSuchElementException.class, closingIt::nextChar);
+
+        final java.util.concurrent.atomic.AtomicReference<Stream<String>> objRef = new java.util.concurrent.atomic.AtomicReference<>();
+        objRef.set(CharStream.of('a', 'b').flatmapToObj(v -> new java.util.AbstractCollection<String>() {
+            @Override
+            public java.util.Iterator<String> iterator() {
+                return new java.util.Iterator<String>() {
+                    @Override
+                    public boolean hasNext() {
+                        objRef.get().close();
+                        return true;
+                    }
+
+                    @Override
+                    public String next() {
+                        return "s" + v;
+                    }
+                };
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+        }));
+        final ObjIteratorEx<String> closingObjIt = objRef.get().iteratorEx();
+        assertFalse(closingObjIt.hasNext());
+        assertThrows(java.util.NoSuchElementException.class, closingObjIt::next);
+
+        for (int i = 0; i < 5; i++) {
+            assertTrue(CharStream.of('a', 'b', 'c', 'd').flatmap(v -> Arrays.asList(v, Character.toUpperCase(v))).parallel(2).anyMatch(v -> v == 'A'));
+            assertTrue(CharStream.of('a', 'b', 'c', 'd').flatmapToObj(v -> Arrays.asList("x" + v, "y" + v)).parallel(2).anyMatch("ya"::equals));
+        }
     }
 }

@@ -78,6 +78,12 @@ public class JsonDeserConfig extends DeserializationConfig<JsonDeserConfig> {
 
     private Map<String, BiConsumer<? super Collection<Object>, ?>> propHandlerMap = null;
 
+    transient boolean hasSynthesizedMapTypes = false;
+
+    transient com.landawn.abacus.type.Type<?> userMapKeyType = null;
+
+    transient com.landawn.abacus.type.Type<?> userMapValueType = null;
+
     /**
      * Checks whether {@code null} or empty values in the JSON source should be silently ignored
      * (i.e., not assigned to the target bean property) during deserialization.
@@ -207,7 +213,7 @@ public class JsonDeserConfig extends DeserializationConfig<JsonDeserConfig> {
      * {@code HashMap.class}, a {@code TreeMap}-typed property) is instantiated as declared and this
      * setting is ignored for it.</p>
      *
-     * <p><b>Argument validation:</b> only {@code null} is rejected here. An interface or abstract class is
+     * <p><b>Argument validation:</b> only {@code null} and classes not assignable to {@link Map} are rejected here. An interface or abstract class is
      * accepted and resolved at deserialization time by {@link com.landawn.abacus.util.Suppliers#ofMap(Class)}
      * (e.g. {@code Map}/{@code AbstractMap} -> {@code HashMap}, {@code SortedMap} -> {@code TreeMap},
      * {@code EnumMap} -> {@code HashMap}); an unsupported abstract class fails when the first map is created,
@@ -226,13 +232,14 @@ public class JsonDeserConfig extends DeserializationConfig<JsonDeserConfig> {
      * parser.deserialize(json, config, HashMap.class);  // -> HashMap (declared concrete type wins)
      * }</pre>
      *
-     * @param mapInstanceType the Map implementation class to use (must not be {@code null}); interfaces/abstract classes are resolved by {@code Suppliers.ofMap} at deserialization time
+     * @param mapInstanceType the Map implementation class to use (must not be {@code null} and must be assignable to {@link Map}); interfaces/abstract classes are resolved by {@code Suppliers.ofMap} at deserialization time
      * @return {@code this} instance for method chaining
-     * @throws IllegalArgumentException if {@code mapInstanceType} is {@code null}.
+     * @throws IllegalArgumentException if {@code mapInstanceType} is {@code null} or not assignable to {@link Map}.
      */
     @SuppressWarnings("rawtypes")
     public JsonDeserConfig setMapInstanceType(final Class<? extends Map> mapInstanceType) throws IllegalArgumentException {
         N.checkArgNotNull(mapInstanceType, cs.mapInstanceType);
+        N.checkArgument(Map.class.isAssignableFrom(mapInstanceType), "'mapInstanceType' must be assignable to Map: %s", mapInstanceType);
 
         this.mapInstanceType = mapInstanceType;
 
@@ -309,10 +316,10 @@ public class JsonDeserConfig extends DeserializationConfig<JsonDeserConfig> {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * JsonDeserConfig config = new JsonDeserConfig();
-     * Object handler = config.getPropHandler("items"); // returns null (none registered)
+     * BiConsumer<? super Collection<Object>, ?> handler = config.getPropHandler("items"); // returns null (none registered)
      *
      * config.setPropHandler("items", (collection, element) -> collection.add(element));
-     * Object registered = config.getPropHandler("items"); // returns the registered handler (non-null)
+     * BiConsumer<? super Collection<Object>, ?> registered = config.getPropHandler("items"); // returns the registered handler (non-null)
      * }</pre>
      *
      * @param propName the property name (must not be empty)
@@ -401,11 +408,12 @@ public class JsonDeserConfig extends DeserializationConfig<JsonDeserConfig> {
         if (obj != null && obj.getClass() == getClass()) {
             final JsonDeserConfig other = (JsonDeserConfig) obj;
 
-            return N.equals(getIgnoredPropNames(), other.getIgnoredPropNames()) && N.equals(ignoreUnmatchedProperty, other.ignoreUnmatchedProperty) //NOSONAR
-                    && N.equals(ignoreNullOrEmpty, other.ignoreNullOrEmpty) && N.equals(readNullToEmpty, other.readNullToEmpty)
-                    && N.equals(elementType, other.elementType) && N.equals(mapKeyType, other.mapKeyType) && N.equals(mapValueType, other.mapValueType)
-                    && N.equals(valueTypeMap, other.valueTypeMap) && N.equals(beanTypeForValueTypes(), other.beanTypeForValueTypes())
-                    && N.equals(mapInstanceType, other.mapInstanceType) && N.equals(propHandlerMap, other.propHandlerMap);
+            return ignoreUnmatchedProperty == other.ignoreUnmatchedProperty //NOSONAR
+                    && ignoreNullOrEmpty == other.ignoreNullOrEmpty && readNullToEmpty == other.readNullToEmpty
+                    && N.equals(mapInstanceType, other.mapInstanceType) && N.equals(elementType, other.elementType) && N.equals(mapKeyType, other.mapKeyType)
+                    && N.equals(mapValueType, other.mapValueType) && N.equals(beanTypeForValueTypes(), other.beanTypeForValueTypes())
+                    && N.equals(getIgnoredPropNames(), other.getIgnoredPropNames()) && N.equals(valueTypeMap, other.valueTypeMap)
+                    && N.equals(propHandlerMap, other.propHandlerMap);
         }
 
         return false;
@@ -416,7 +424,7 @@ public class JsonDeserConfig extends DeserializationConfig<JsonDeserConfig> {
      *
      * <p>The string representation includes all configuration settings in a human-readable
      * format, showing the current values of all properties. This is useful for debugging
-     * and logging purposes.</p>
+     * and logging purposes. The {@code beanInfoForValueTypes=} entry identifies the configured bean type.</p>
      *
      * @return a string representation of this configuration
      */
@@ -425,8 +433,8 @@ public class JsonDeserConfig extends DeserializationConfig<JsonDeserConfig> {
         return "{ignoredPropNames=" + N.toString(getIgnoredPropNames()) + ", ignoreUnmatchedProperty=" + N.toString(ignoreUnmatchedProperty)
                 + ", ignoreNullOrEmpty=" + N.toString(ignoreNullOrEmpty) + ", readNullToEmpty=" + N.toString(readNullToEmpty) + ", elementType="
                 + N.toString(elementType) + ", mapKeyType=" + N.toString(mapKeyType) + ", mapValueType=" + N.toString(mapValueType) + ", valueTypeMap="
-                + N.toString(valueTypeMap) + ", beanInfoForValueTypes=" + N.toString(beanInfoForValueTypes) + ", mapInstanceType=" + N.toString(mapInstanceType)
-                + ", propHandlerMap=" + N.toString(propHandlerMap) + "}";
+                + N.toString(valueTypeMap) + ", beanInfoForValueTypes=" + N.toString(beanTypeForValueTypes()) + ", mapInstanceType="
+                + N.toString(mapInstanceType) + ", propHandlerMap=" + N.toString(propHandlerMap) + "}";
     }
 
     /**

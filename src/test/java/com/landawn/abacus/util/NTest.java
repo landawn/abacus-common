@@ -4862,4 +4862,1508 @@ public class NTest extends NTestSupport {
         N.forEachIndexed(new LinkedList<>(Arrays.asList("a", "b", "c")), 1, 3, (i, s) -> idx.add(i + s));
         assertEquals(Arrays.asList("1b", "2c"), idx);
     }
+
+    @Test
+    public void testDatasetDifferenceEmptyBProducesOwnedColumnsAndSameColumnsCheck() {
+        final Dataset a = Dataset.rows(Arrays.asList("k1", "k2", "v"), new Object[][] { { 1, "a", 10 }, { 2, "b", 20 } });
+        final Dataset emptyB = Dataset.rows(Arrays.asList("k1", "k2"), new Object[0][]);
+        final List<String> keys = Arrays.asList("k1", "k2");
+
+        final Dataset diff = N.difference(a, emptyB, keys);
+        assertEquals(2, diff.size());
+        assertEquals(Arrays.asList(10, 20), diff.copyColumn("v"));
+        diff.set(0, 2, 999);
+        assertEquals(Arrays.asList(10, 20), a.copyColumn("v"));
+
+        final Dataset inter = N.intersection(a, emptyB, keys);
+        assertEquals(0, inter.size());
+        assertEquals(Arrays.asList("k1", "k2", "v"), inter.columnNames());
+
+        final Dataset reordered = Dataset.rows(Arrays.asList("v", "k2", "k1"), new Object[][] { { 99, "a", 1 } });
+        assertEquals(1, N.intersection(a, reordered, keys, true).size());
+        assertThrows(IllegalArgumentException.class, () -> N.intersection(a, emptyB, keys, true));
+    }
+
+    @Test
+    public void testAverageLongOverflowMatchesExact128Bit() {
+        final long[] posOverflow = { Long.MAX_VALUE, Long.MAX_VALUE, -Long.MAX_VALUE + 2L };
+        final double expectedPos = N.averageLong(Arrays.asList(posOverflow[0], posOverflow[1], posOverflow[2]), Long::longValue);
+        assertEquals(Double.doubleToRawLongBits(expectedPos), Double.doubleToRawLongBits(N.average(posOverflow)));
+        assertEquals(Double.doubleToRawLongBits(expectedPos), Double.doubleToRawLongBits(N.average(posOverflow, 0, posOverflow.length)));
+
+        final long[] padded = { 123L, Long.MIN_VALUE, Long.MIN_VALUE, Long.MAX_VALUE, 5L, 456L };
+        final double expectedNeg = N.averageLong(Arrays.asList(padded[1], padded[2], padded[3], padded[4]), Long::longValue);
+        assertEquals(Double.doubleToRawLongBits(expectedNeg), Double.doubleToRawLongBits(N.average(padded, 1, 5)));
+    }
+
+    @Test
+    public void testAverageLongOverflowIsCorrectlyRounded() {
+        // The mean of an overflowing long sum must be rounded once, from the exact 128-bit total. For this example
+        // r141 already did so in the primitive N.average(long[]) (the two assertions below pass there too), but its
+        // boxed route N.averageLong(..) converted the total to double first and divided afterwards, rounding
+        // twice: it returned -2.341622378717271E18, one ulp off.
+        final long[] example = { -2865055038766685612L, -1828893343875250380L, -2215205524006693345L, -3750383554884269293L, -1048574432053454897L };
+        assertEquals(-2.3416223787172705E18, N.average(example));
+        assertEquals(correctlyRoundedMean(example, 0, example.length), N.average(example));
+        // the boxed route: these are the assertions that fail on r141 for this example
+        assertEquals(-2.3416223787172705E18, N.averageLong(Arrays.stream(example).boxed().toList(), Long::longValue));
+        assertEquals(-2.3416223787172705E18, N.averageLong(Arrays.stream(example).boxed().toArray(Long[]::new), Long::longValue));
+
+        assertEquals((double) Long.MAX_VALUE, N.average(Long.MAX_VALUE, Long.MAX_VALUE));
+        assertEquals((double) Long.MIN_VALUE, N.average(Long.MIN_VALUE, Long.MIN_VALUE, Long.MIN_VALUE));
+        assertEquals(0d, N.average(Long.MAX_VALUE, Long.MAX_VALUE, -Long.MAX_VALUE, -Long.MAX_VALUE));
+        assertEquals(1d, N.average(Long.MAX_VALUE, 2L, -Long.MAX_VALUE + 1));
+
+        final java.util.Random random = new java.util.Random(20261123L);
+        int overflowing = 0;
+
+        for (int round = 0; round < 20_000; round++) {
+            final long[] a = new long[2 + random.nextInt(6)];
+
+            for (int i = 0; i < a.length; i++) {
+                a[i] = random.nextLong() >> random.nextInt(3);
+            }
+
+            final double expected = correctlyRoundedMean(a, 0, a.length);
+            final double primitive = N.average(a);
+            final double boxed = N.averageLong(Arrays.stream(a).boxed().toList(), Long::longValue);
+
+            if (sumOverflows(a)) {
+                overflowing++;
+                assertEquals(Double.doubleToRawLongBits(expected), Double.doubleToRawLongBits(primitive), Arrays.toString(a));
+            }
+
+            assertEquals(Double.doubleToRawLongBits(primitive), Double.doubleToRawLongBits(boxed), Arrays.toString(a));
+        }
+
+        assertTrue(overflowing > 1000, "too few overflowing samples: " + overflowing);
+    }
+
+    private static boolean sumOverflows(final long[] a) {
+        long sum = 0;
+
+        for (final long v : a) {
+            try {
+                sum = Math.addExact(sum, v);
+            } catch (final ArithmeticException e) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /** Exact mean rounded half-even: the quotient is scaled to at least 55 bits and the remainder kept as a sticky bit. */
+    private static double correctlyRoundedMean(final long[] a, final int fromIndex, final int toIndex) {
+        java.math.BigInteger total = java.math.BigInteger.ZERO;
+
+        for (int i = fromIndex; i < toIndex; i++) {
+            total = total.add(java.math.BigInteger.valueOf(a[i]));
+        }
+
+        final java.math.BigInteger count = java.math.BigInteger.valueOf(toIndex - fromIndex);
+        final java.math.BigInteger magnitude = total.abs();
+
+        if (magnitude.signum() == 0) {
+            return 0d;
+        }
+
+        final int shift = Math.max(0, 55 - (magnitude.bitLength() - count.bitLength()));
+        final java.math.BigInteger[] qr = magnitude.shiftLeft(shift).divideAndRemainder(count);
+        final java.math.BigInteger sticky = qr[0].shiftLeft(1).or(qr[1].signum() == 0 ? java.math.BigInteger.ZERO : java.math.BigInteger.ONE);
+        final double result = Math.scalb(sticky.doubleValue(), -(shift + 1));
+
+        return total.signum() < 0 ? -result : result;
+    }
+
+    @Test
+    public void testRemoveAtSingleIndexAndRemoveAllAndRemoveAllOccurrences() {
+        final String[] src = { "a", "b", "c", "d" };
+        assertArrayEquals(new String[] { "b", "c", "d" }, N.removeAt(src, 0));
+        assertArrayEquals(new String[] { "a", "c", "d" }, N.removeAt(src, 1));
+        assertArrayEquals(new String[] { "a", "b", "c" }, N.removeAt(src, 3));
+        assertArrayEquals(new String[0], N.removeAt(new String[] { "only" }, 0));
+        assertThrows(IndexOutOfBoundsException.class, () -> N.removeAt(src, -1));
+        assertThrows(IndexOutOfBoundsException.class, () -> N.removeAt(src, 4));
+
+        // Explicitly invoke varargs removeAt(String[], int...) with 1-element int[] so the single-index shortcut is exercised.
+        assertArrayEquals(new String[] { "b", "c", "d" }, N.removeAt(src, new int[] { 0 }));
+        assertArrayEquals(new String[] { "a", "c", "d" }, N.removeAt(src, new int[] { 1 }));
+        assertArrayEquals(new String[] { "a", "b", "c" }, N.removeAt(src, new int[] { 3 }));
+        assertArrayEquals(new String[0], N.removeAt(new String[] { "only" }, new int[] { 0 }));
+        assertThrows(IndexOutOfBoundsException.class, () -> N.removeAt(src, new int[] { -1 }));
+        assertThrows(IndexOutOfBoundsException.class, () -> N.removeAt(src, new int[] { 4 }));
+        assertThrows(IndexOutOfBoundsException.class, () -> N.removeAt((String[]) null, new int[] { 0 }));
+        assertThrows(IndexOutOfBoundsException.class, () -> N.removeAt(new String[0], new int[] { 0 }));
+
+        assertArrayEquals(new boolean[] { true }, N.removeDuplicates(new boolean[] { false, true, true, true, false }, 1, 4));
+        assertArrayEquals(new boolean[] { false, true }, N.removeDuplicates(new boolean[] { true, false, false, true, false }, 1, 5));
+
+        assertSame(N.EMPTY_STRING_ARRAY, N.removeAll(new String[] { "x", "y" }, "x", "y"));
+        assertArrayEquals(new String[] { "y" }, N.removeAll(new String[] { "x", "y", "x" }, "x"));
+
+        // Multi-value removal: all removed, none removed and some removed, for arrays longer than the first
+        // survivor buffer, keeping the order, nulls, duplicates and the component type of the source array.
+        final String[] words = new String[100];
+        Arrays.fill(words, "k");
+        words[40] = null;
+        words[70] = "z";
+        assertSame(N.EMPTY_STRING_ARRAY, N.removeAll(words, "k", "z", null));
+        final String[] noneRemoved = N.removeAll(words, "p", "q");
+        assertArrayEquals(words, noneRemoved);
+        assertFalse(words == noneRemoved);
+        assertArrayEquals(new String[] { null, "z" }, N.removeAll(words, "k", "q"));
+        final String[] onlyK = new String[98];
+        Arrays.fill(onlyK, "k");
+        assertArrayEquals(onlyK, N.removeAll(words, null, "z"));
+
+        final CharSequence[] sequences = new CharSequence[50];
+        Arrays.fill(sequences, "k");
+        sequences[49] = "z";
+        final CharSequence[] noSequenceLeft = N.removeAll(sequences, "k", "z");
+        assertEquals(0, noSequenceLeft.length);
+        assertSame(CharSequence[].class, noSequenceLeft.getClass());
+        final CharSequence[] allSequencesLeft = N.removeAll(sequences, "p", "q");
+        assertSame(CharSequence[].class, allSequencesLeft.getClass());
+        assertArrayEquals(sequences, allSequencesLeft);
+        assertFalse(sequences == allSequencesLeft);
+        final CharSequence[] oneSequenceLeft = N.removeAll(sequences, "k", "q");
+        assertSame(CharSequence[].class, oneSequenceLeft.getClass());
+        assertArrayEquals(new CharSequence[] { "z" }, oneSequenceLeft);
+        final Integer[] numbers = { 1, null, 2, 1, 3, null, 2 };
+        assertArrayEquals(new Integer[] { 1, 1, 3 }, N.removeAll(numbers, 2, null));
+        assertArrayEquals(new Integer[0], N.removeAll(numbers, 1, 2, 3, null));
+        assertArrayEquals(numbers, N.removeAll(numbers, 7, 8));
+
+        final boolean[] boolNoMatch = { true, true };
+        final boolean[] boolRes = N.removeAllOccurrences(boolNoMatch, false);
+        assertArrayEquals(boolNoMatch, boolRes);
+        assertFalse(boolNoMatch == boolRes);
+        assertSame(N.EMPTY_BOOLEAN_ARRAY, N.removeAllOccurrences(boolNoMatch, true));
+        assertArrayEquals(new boolean[] { false, false }, N.removeAllOccurrences(new boolean[] { true, false, true, false }, true));
+
+        assertSame(N.EMPTY_CHAR_ARRAY, N.removeAllOccurrences(new char[] { 'x', 'x' }, 'x'));
+        assertArrayEquals(new char[] { 'a', 'c' }, N.removeAllOccurrences(new char[] { 'a', 'b', 'c', 'b' }, 'b'));
+
+        assertSame(N.EMPTY_BYTE_ARRAY, N.removeAllOccurrences(new byte[] { 7, 7 }, (byte) 7));
+        assertArrayEquals(new byte[] { 1, 3 }, N.removeAllOccurrences(new byte[] { 1, 2, 3, 2 }, (byte) 2));
+
+        assertSame(N.EMPTY_SHORT_ARRAY, N.removeAllOccurrences(new short[] { 9, 9 }, (short) 9));
+        assertArrayEquals(new short[] { 4, 6 }, N.removeAllOccurrences(new short[] { 4, 5, 6, 5 }, (short) 5));
+
+        assertSame(N.EMPTY_INT_ARRAY, N.removeAllOccurrences(new int[] { 3, 3 }, 3));
+        assertArrayEquals(new int[] { 10, 20 }, N.removeAllOccurrences(new int[] { 3, 10, 3, 20, 3 }, 3));
+
+        assertSame(N.EMPTY_LONG_ARRAY, N.removeAllOccurrences(new long[] { 8L, 8L }, 8L));
+        assertArrayEquals(new long[] { 1L, 2L }, N.removeAllOccurrences(new long[] { 1L, 8L, 2L }, 8L));
+
+        assertArrayEquals(new float[] { 1.0f, -0.0f }, N.removeAllOccurrences(new float[] { Float.NaN, 1.0f, -0.0f, Float.NaN }, Float.NaN));
+        assertArrayEquals(new float[] { 0.0f, 2.0f }, N.removeAllOccurrences(new float[] { -0.0f, 0.0f, 2.0f }, -0.0f));
+
+        assertArrayEquals(new double[] { 1.0, -0.0 }, N.removeAllOccurrences(new double[] { Double.NaN, 1.0, -0.0, Double.NaN }, Double.NaN));
+        assertArrayEquals(new double[] { 0.0, 2.0 }, N.removeAllOccurrences(new double[] { -0.0, 0.0, 2.0 }, -0.0));
+
+        assertSame(N.EMPTY_STRING_ARRAY, N.removeAllOccurrences(new String[] { null, null }, null));
+        assertArrayEquals(new String[] { "a", null }, N.removeAllOccurrences(new String[] { "a", "b", null, "b" }, "b"));
+
+        final Integer[] intObjAll = { 5, 5 };
+        final Integer[] emptyTyped = N.removeAllOccurrences(intObjAll, 5);
+        assertEquals(0, emptyTyped.length);
+        assertEquals(Integer[].class, emptyTyped.getClass());
+        final Integer[] intObjNone = { 1, 2 };
+        final Integer[] clonedTyped = N.removeAllOccurrences(intObjNone, 9);
+        assertArrayEquals(intObjNone, clonedTyped);
+        assertFalse(intObjNone == clonedTyped);
+    }
+
+    @Test
+    public void testLowerMedianPrimitiveRanges() {
+        final char[] chars = { 'z', 'd', 'b', 'e', 'a', 'c', 'y' };
+        final char[] charsOrig = chars.clone();
+        assertEquals('b', N.lowerMedian(chars, 1, 5));
+        assertEquals('c', N.lowerMedian(chars, 1, 6));
+        assertArrayEquals(charsOrig, chars);
+
+        final byte[] bytes = { 99, 5, 1, 4, 2, 3, -99 };
+        final byte[] bytesOrig = bytes.clone();
+        assertEquals((byte) 2, N.lowerMedian(bytes, 1, 5));
+        assertEquals((byte) 3, N.lowerMedian(bytes, 1, 6));
+        assertArrayEquals(bytesOrig, bytes);
+
+        final short[] shorts = { 99, 50, 10, 40, 20, 30, -99 };
+        final short[] shortsOrig = shorts.clone();
+        assertEquals((short) 20, N.lowerMedian(shorts, 1, 5));
+        assertEquals((short) 30, N.lowerMedian(shorts, 1, 6));
+        assertArrayEquals(shortsOrig, shorts);
+
+        final int[] ints = { 999, 50, 10, 40, 20, 30, 60, -999 };
+        final int[] intsOrig = ints.clone();
+        assertEquals(20, N.lowerMedian(ints, 1, 5));
+        assertEquals(30, N.lowerMedian(ints, 1, 7));
+        assertArrayEquals(intsOrig, ints);
+
+        final long[] longs = { 999L, 50L, 10L, 40L, 20L, 30L, 60L, -999L };
+        final long[] longsOrig = longs.clone();
+        assertEquals(20L, N.lowerMedian(longs, 1, 5));
+        assertEquals(30L, N.lowerMedian(longs, 1, 7));
+        assertArrayEquals(longsOrig, longs);
+
+        final float[] floats = { 99f, Float.NaN, 0.0f, -0.0f, -1.0f, 2.0f };
+        final float[] floatsOrig = floats.clone();
+        assertEquals(Float.floatToRawIntBits(0.0f), Float.floatToRawIntBits(N.lowerMedian(floats, 1, 6)));
+        assertArrayEquals(floatsOrig, floats);
+
+        final double[] doubles = { 99.0, Double.NaN, 0.0, -0.0, -1.0, 2.0 };
+        final double[] doublesOrig = doubles.clone();
+        assertEquals(Double.doubleToRawLongBits(0.0), Double.doubleToRawLongBits(N.lowerMedian(doubles, 1, 6)));
+        assertArrayEquals(doublesOrig, doubles);
+    }
+
+    @Test
+    public void testTopPrimitiveRangesHeapAndQuickselect() {
+        final int len = 160;
+        final short[] shorts = new short[len];
+        final int[] ints = new int[len];
+        final long[] longs = new long[len];
+        final float[] floats = new float[len];
+        final double[] doubles = new double[len];
+        for (int i = 0; i < len; i++) {
+            final int v = ((i * 73) + 19) % 157 - 50;
+            shorts[i] = (short) v;
+            ints[i] = v;
+            longs[i] = v * 1000L;
+            floats[i] = v * 0.5f;
+            doubles[i] = v * 0.5;
+        }
+        final short[] shortsOrig = shorts.clone();
+        final int[] intsOrig = ints.clone();
+        final long[] longsOrig = longs.clone();
+        final float[] floatsOrig = floats.clone();
+        final double[] doublesOrig = doubles.clone();
+
+        for (final int n : new int[] { 5, 64, 65, 90 }) {
+            final short[] expectedShorts = Arrays.copyOfRange(shorts, 10, 150);
+            Arrays.sort(expectedShorts);
+            final short[] topShorts = N.top(shorts, 10, 150, n);
+            Arrays.sort(topShorts);
+            assertArrayEquals(Arrays.copyOfRange(expectedShorts, expectedShorts.length - n, expectedShorts.length), topShorts);
+
+            final int[] expectedInts = Arrays.copyOfRange(ints, 10, 150);
+            Arrays.sort(expectedInts);
+            final int[] topInts = N.top(ints, 10, 150, n);
+            Arrays.sort(topInts);
+            assertArrayEquals(Arrays.copyOfRange(expectedInts, expectedInts.length - n, expectedInts.length), topInts);
+
+            final long[] expectedLongs = Arrays.copyOfRange(longs, 10, 150);
+            Arrays.sort(expectedLongs);
+            final long[] topLongs = N.top(longs, 10, 150, n);
+            Arrays.sort(topLongs);
+            assertArrayEquals(Arrays.copyOfRange(expectedLongs, expectedLongs.length - n, expectedLongs.length), topLongs);
+
+            final float[] expectedFloats = Arrays.copyOfRange(floats, 10, 150);
+            Arrays.sort(expectedFloats);
+            final float[] topFloats = N.top(floats, 10, 150, n);
+            Arrays.sort(topFloats);
+            assertArrayEquals(Arrays.copyOfRange(expectedFloats, expectedFloats.length - n, expectedFloats.length), topFloats);
+
+            final double[] expectedDoubles = Arrays.copyOfRange(doubles, 10, 150);
+            Arrays.sort(expectedDoubles);
+            final double[] topDoubles = N.top(doubles, 10, 150, n);
+            Arrays.sort(topDoubles);
+            assertArrayEquals(Arrays.copyOfRange(expectedDoubles, expectedDoubles.length - n, expectedDoubles.length), topDoubles);
+        }
+
+        assertArrayEquals(shortsOrig, shorts);
+        assertArrayEquals(intsOrig, ints);
+        assertArrayEquals(longsOrig, longs);
+        assertArrayEquals(floatsOrig, floats);
+        assertArrayEquals(doublesOrig, doubles);
+
+        final double[] special = { -1.0, -0.0, 0.0, Double.NaN, -2.0 };
+        final double[] topSpecial = N.top(special, 0, special.length, 2);
+        Arrays.sort(topSpecial);
+        assertEquals(Double.doubleToRawLongBits(0.0), Double.doubleToRawLongBits(topSpecial[0]));
+        assertTrue(Double.isNaN(topSpecial[1]));
+
+        final int[] minThree = N.top(new int[] { 9, 4, 1, 7, 2, 8 }, 0, 6, 3, Comparator.reverseOrder());
+        Arrays.sort(minThree);
+        assertArrayEquals(new int[] { 1, 2, 4 }, minThree);
+    }
+
+    @Test
+    public void testKthLargestAndTopCollectionWithNullsSinglePassAndShrinking() {
+        final List<Integer> backing = Arrays.asList(99, 5, null, 2, null, 8, 1, 77);
+        final AtomicInteger iterCount = new AtomicInteger();
+        final Collection<Integer> singlePass = new AbstractCollection<>() {
+            @Override
+            public Iterator<Integer> iterator() {
+                if (iterCount.incrementAndGet() > 1) {
+                    throw new IllegalStateException("iterated more than once");
+                }
+                return backing.iterator();
+            }
+
+            @Override
+            public int size() {
+                return backing.size();
+            }
+        };
+
+        assertEquals(Integer.valueOf(5), N.kthLargest(singlePass, 1, 7, 2, Comparator.nullsFirst(Comparator.naturalOrder())));
+        assertEquals(1, iterCount.get());
+
+        // Exercise k <= len / 2 min-heap branch returning null directly (non-RandomAccess).
+        iterCount.set(0);
+        assertNull(N.kthLargest(singlePass, 1, 7, 2, Comparator.nullsLast(Comparator.naturalOrder())));
+        assertEquals(1, iterCount.get());
+
+        // Exercise k > len / 2 max-heap iterator branch with null elements (both non-null and null results).
+        iterCount.set(0);
+        assertEquals(Integer.valueOf(1), N.kthLargest(singlePass, 1, 7, 4, Comparator.nullsFirst(Comparator.naturalOrder())));
+        assertEquals(1, iterCount.get());
+
+        iterCount.set(0);
+        assertNull(N.kthLargest(singlePass, 1, 7, 5, Comparator.nullsFirst(Comparator.naturalOrder())));
+        assertEquals(1, iterCount.get());
+
+        iterCount.set(0);
+        assertEquals(Integer.valueOf(5), N.kthLargest(singlePass, 1, 7, 4, Comparator.nullsLast(Comparator.naturalOrder())));
+        assertEquals(1, iterCount.get());
+
+        iterCount.set(0);
+        assertEquals(Integer.valueOf(2), N.kthLargest(singlePass, 1, 7, 5, Comparator.nullsLast(Comparator.naturalOrder())));
+        assertEquals(1, iterCount.get());
+
+        // Exercise k <= len / 2 min-heap branch returning null directly on a RandomAccess list.
+        assertNull(N.kthLargest(Arrays.asList(3, null, 1, null, 7), 0, 5, 2, Comparator.nullsLast(Comparator.naturalOrder())));
+
+        iterCount.set(0);
+        assertNull(N.kthLargest(singlePass, 1, 7, 1, Comparator.nullsLast(Comparator.naturalOrder())));
+        assertEquals(1, iterCount.get());
+
+        iterCount.set(0);
+        final List<Integer> topNullsLast = N.top(singlePass, 1, 7, 3, Comparator.nullsLast(Comparator.naturalOrder()));
+        assertEquals(1, iterCount.get());
+        assertEquals(3, topNullsLast.size());
+        assertEquals(2, Collections.frequency(topNullsLast, null));
+        assertTrue(topNullsLast.contains(8));
+
+        final Collection<Integer> shrinkingWithNulls = new AbstractCollection<>() {
+            @Override
+            public Iterator<Integer> iterator() {
+                return Arrays.<Integer> asList(4, null, 9).iterator();
+            }
+
+            @Override
+            public int size() {
+                return 6;
+            }
+        };
+        assertEquals(Integer.valueOf(4), N.kthLargest(shrinkingWithNulls, 0, 6, 2, Comparator.nullsFirst(Comparator.naturalOrder())));
+        assertEquals(Integer.valueOf(9), N.kthLargest(shrinkingWithNulls, 0, 6, 4, Comparator.nullsFirst(Comparator.naturalOrder())));
+        assertNull(N.kthLargest(shrinkingWithNulls, 0, 6, 4, Comparator.nullsLast(Comparator.naturalOrder())));
+        final List<Integer> shrunkTop = N.top(shrinkingWithNulls, 0, 6, 2, Comparator.nullsLast(Comparator.naturalOrder()));
+        assertEquals(2, shrunkTop.size());
+        assertTrue(shrunkTop.contains(null));
+        assertTrue(shrunkTop.contains(9));
+
+        assertNull(N.kthLargest(Arrays.asList(3, null, 1, 7), 0, 4, 4, Comparator.nullsFirst(Comparator.naturalOrder())));
+
+        assertTrue(N.top(new Integer[] { 1, 2, 3 }, 2, 2, 2, Comparator.naturalOrder(), true).isEmpty());
+        assertTrue(N.top(Arrays.asList(1, 2, 3), 2, 2, 2, Comparator.naturalOrder(), true).isEmpty());
+    }
+
+    @Test
+    public void testPercentilesOfSortedLinkedListAndMapToPrimitiveEmptyArray() {
+        for (final int sz : new int[] { 1, 7, 250 }) {
+            final ArrayList<Integer> arrayList = new ArrayList<>(sz);
+            for (int i = 0; i < sz; i++) {
+                arrayList.add(i * 3);
+            }
+            final LinkedList<Integer> linkedList = new LinkedList<>(arrayList);
+            assertEquals(N.percentilesOfSorted(arrayList), N.percentilesOfSorted(linkedList));
+        }
+
+        assertSame(N.EMPTY_INT_ARRAY, N.mapToInt(new long[0], v -> (int) v));
+        assertSame(N.EMPTY_INT_ARRAY, N.mapToInt(new double[0], v -> (int) v));
+        assertSame(N.EMPTY_LONG_ARRAY, N.mapToLong(new int[0], v -> (long) v));
+        assertSame(N.EMPTY_LONG_ARRAY, N.mapToLong(new double[0], v -> (long) v));
+        assertSame(N.EMPTY_DOUBLE_ARRAY, N.mapToDouble(new int[0], v -> (double) v));
+        assertSame(N.EMPTY_DOUBLE_ARRAY, N.mapToDouble(new long[0], v -> (double) v));
+    }
+
+    @Test
+    public void testDisjointObjectArraysAllBranches() {
+        final int[] distinctHashSeed = { 1 };
+        assertTrue(N.disjoint((Object[]) null, new Object[] { "a" }));
+        assertTrue(N.disjoint(new Object[0], new Object[] { "a" }));
+        assertFalse(N.disjoint(new Object[] { "a" }, new Object[] { "b", "a", "c" }));
+        assertTrue(N.disjoint(new Object[] { "z" }, new Object[] { "b", "a", "c" }));
+        assertFalse(N.disjoint(new Object[] { (Object) null }, new Object[] { "a", null }));
+        assertTrue(N.disjoint(new Object[] { (Object) null }, new Object[] { "a", "b" }));
+
+        final Object[] smallA = { "x", null, "z" };
+        final Object[] smallB = { "a", "b", "c", "d" };
+        assertTrue(N.disjoint(smallA, smallB));
+        assertFalse(N.disjoint(smallA, new Object[] { "a", null, "c" }));
+
+        final Integer[] largeA = new Integer[20];
+        final Integer[] largeB = new Integer[20];
+        for (int i = 0; i < 20; i++) {
+            largeA[i] = i;
+            largeB[i] = i + 100;
+        }
+        assertTrue(N.disjoint(largeA, largeB));
+        largeB[19] = 15;
+        assertFalse(N.disjoint(largeA, largeB));
+
+        // A hashCode inconsistent with equals shows which strategy ran (documented on the method): every instance
+        // equals every other but has its own hash code, so the equals scans find a common element and the hash
+        // set of the larger-input branch never does. (r141 probed a hash set for every size, so it answered true for
+        // the small inputs below as well.)
+        final class EqualButDistinctHash {
+            private final int hash;
+
+            EqualButDistinctHash(final int hash) {
+                this.hash = hash;
+            }
+
+            @Override
+            public boolean equals(final Object obj) {
+                return obj instanceof EqualButDistinctHash;
+            }
+
+            @Override
+            public int hashCode() {
+                return hash;
+            }
+        }
+
+        final java.util.function.IntFunction<Object[]> distinctHashes = len -> {
+            final Object[] ret = new Object[len];
+            for (int i = 0; i < len; i++) {
+                ret[i] = new EqualButDistinctHash(distinctHashSeed[0]++);
+            }
+            return ret;
+        };
+
+        assertFalse(N.disjoint(distinctHashes.apply(1), distinctHashes.apply(200))); // single element: equals scan
+        assertFalse(N.disjoint(distinctHashes.apply(200), distinctHashes.apply(1)));
+        assertFalse(N.disjoint(distinctHashes.apply(8), distinctHashes.apply(16))); // 8 * 16 = 128: equals scan
+        assertFalse(N.disjoint(distinctHashes.apply(16), distinctHashes.apply(8)));
+        assertTrue(N.disjoint(distinctHashes.apply(8), distinctHashes.apply(17))); // 8 * 17 = 136: hash set
+        assertTrue(N.disjoint(distinctHashes.apply(17), distinctHashes.apply(8)));
+        assertTrue(N.disjoint(distinctHashes.apply(12), distinctHashes.apply(12)));
+    }
+
+    @Test
+    public void testFormatJsonFormatXmlJsonXmlTransferTypeNullMessage() {
+        final JsonSerConfig jsc = new JsonSerConfig();
+        final XmlSerConfig xsc = new XmlSerConfig();
+
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> N.formatJson("{}", (Class<?>) null)).getMessage().contains("transferType"));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> N.formatJson("{}", (Type<?>) null)).getMessage().contains("transferType"));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> N.formatJson("{}", jsc, (Class<?>) null)).getMessage().contains("transferType"));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> N.formatJson("{}", jsc, (Type<?>) null)).getMessage().contains("transferType"));
+
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> N.formatXml("<a/>", (Class<?>) null)).getMessage().contains("transferType"));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> N.formatXml("<a/>", (Type<?>) null)).getMessage().contains("transferType"));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> N.formatXml("<a/>", xsc, (Class<?>) null)).getMessage().contains("transferType"));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> N.formatXml("<a/>", xsc, (Type<?>) null)).getMessage().contains("transferType"));
+
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> N.xmlToJson("<a/>", null)).getMessage().contains("transferType"));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> N.jsonToXml("{}", null)).getMessage().contains("transferType"));
+        assertFalse(jsc.isPrettyFormat());
+        assertFalse(xsc.isPrettyFormat());
+    }
+
+    @Test
+    public void testForEachAndForEachIndexedCollectionSubrangeLinkedListAndShrinking() throws Exception {
+        final List<String> linked = new LinkedList<>(Arrays.asList("a", "b", "c", "d", "e"));
+        final List<String> unmodLinked = Collections.unmodifiableList(linked);
+
+        final List<String> rev = new ArrayList<>();
+        N.forEach(unmodLinked, 4, 1, rev::add);
+        assertEquals(Arrays.asList("e", "d", "c"), rev);
+
+        final List<String> revIdx = new ArrayList<>();
+        N.forEachIndexed(unmodLinked, 3, 0, (i, v) -> revIdx.add(i + v));
+        assertEquals(Arrays.asList("3d", "2c", "1b"), revIdx);
+
+        final Collection<String> shrinkingNonList = new AbstractCollection<>() {
+            @Override
+            public Iterator<String> iterator() {
+                return Arrays.asList("x", "y").iterator();
+            }
+
+            @Override
+            public int size() {
+                return 5;
+            }
+        };
+
+        final List<String> shrunkOut = new ArrayList<>();
+        N.forEach(shrinkingNonList, 4, -1, shrunkOut::add);
+        assertEquals(Arrays.asList("y", "x"), shrunkOut);
+
+        final List<String> shrunkIdx = new ArrayList<>();
+        N.forEachIndexed(shrinkingNonList, 4, -1, (i, v) -> shrunkIdx.add(i + ":" + v));
+        assertEquals(Arrays.asList("1:y", "0:x"), shrunkIdx);
+    }
+
+    @Test
+    public void testForEachPairAndTripleArrayMatchesIterator() throws Exception {
+        for (int len = 0; len <= 7; len++) {
+            final Integer[] arr = new Integer[len];
+            for (int i = 0; i < len; i++) {
+                arr[i] = i + 1;
+            }
+            for (final int inc : new int[] { 1, 2, 3, 4, Integer.MAX_VALUE }) {
+                final List<String> pairArr = new ArrayList<>();
+                final List<String> pairIter = new ArrayList<>();
+                N.forEachPair(arr, inc, (a, b) -> pairArr.add(a + ":" + b));
+                N.forEachPair(Arrays.asList(arr).iterator(), inc, (a, b) -> pairIter.add(a + ":" + b));
+                assertEquals(pairIter, pairArr);
+
+                final List<String> tripleArr = new ArrayList<>();
+                final List<String> tripleIter = new ArrayList<>();
+                final List<String> tripleIterable = new ArrayList<>();
+                N.forEachTriple(arr, inc, (a, b, c) -> tripleArr.add(a + ":" + b + ":" + c));
+                N.forEachTriple(Arrays.asList(arr).iterator(), inc, (a, b, c) -> tripleIter.add(a + ":" + b + ":" + c));
+                N.forEachTriple((Iterable<Integer>) Arrays.asList(arr), inc, (a, b, c) -> tripleIterable.add(a + ":" + b + ":" + c));
+                assertEquals(tripleIter, tripleArr);
+                assertEquals(tripleIter, tripleIterable);
+            }
+        }
+    }
+
+    @Test
+    public void testParallelAndBatchEdgeCases() throws Exception {
+        assertThrows(IllegalArgumentException.class, () -> N.forEachInParallel(Arrays.asList(1, 2), e -> {
+        }, 0));
+        assertThrows(IllegalArgumentException.class, () -> N.forEachInParallel(Arrays.asList(1, 2).iterator(), e -> {
+        }, -1));
+        assertThrows(IllegalArgumentException.class, () -> N.forEachIndexedInParallel(Arrays.asList(1, 2), (i, e) -> {
+        }, 0));
+        assertThrows(IllegalArgumentException.class, () -> N.forEachIndexedInParallel(Arrays.asList(1, 2).iterator(), (i, e) -> {
+        }, -1));
+
+        final List<Integer> vanishingList = new ArrayList<>() {
+            private boolean checkedEmpty;
+
+            @Override
+            public boolean isEmpty() {
+                if (!checkedEmpty) {
+                    checkedEmpty = true;
+                    return false;
+                }
+                return true;
+            }
+
+            @Override
+            public int size() {
+                return 0;
+            }
+        };
+
+        final AtomicInteger consumerCalls = new AtomicInteger();
+        N.forEachInParallel(vanishingList, e -> consumerCalls.incrementAndGet(), 2, Runnable::run);
+        assertEquals(0, consumerCalls.get());
+
+        final List<Integer> vanishingList2 = new ArrayList<>() {
+            private boolean checkedEmpty;
+
+            @Override
+            public boolean isEmpty() {
+                if (!checkedEmpty) {
+                    checkedEmpty = true;
+                    return false;
+                }
+                return true;
+            }
+
+            @Override
+            public int size() {
+                return 0;
+            }
+        };
+        N.forEachIndexedInParallel(vanishingList2, (i, e) -> consumerCalls.incrementAndGet(), 2, Runnable::run);
+        assertEquals(0, consumerCalls.get());
+
+        final List<Integer> vanishingBatchList = new ArrayList<>() {
+            private boolean checkedEmpty;
+
+            @Override
+            public boolean isEmpty() {
+                if (!checkedEmpty) {
+                    checkedEmpty = true;
+                    return false;
+                }
+                return true;
+            }
+
+            @Override
+            public int size() {
+                return 0;
+            }
+        };
+        final AtomicInteger batchCalls = new AtomicInteger();
+        N.runByBatch(vanishingBatchList, 3, batch -> batchCalls.incrementAndGet());
+        assertEquals(0, batchCalls.get());
+
+        final List<Integer> vanishingCallBatchList = new ArrayList<>() {
+            private boolean checkedEmpty;
+
+            @Override
+            public boolean isEmpty() {
+                if (!checkedEmpty) {
+                    checkedEmpty = true;
+                    return false;
+                }
+                return true;
+            }
+
+            @Override
+            public int size() {
+                return 0;
+            }
+        };
+        assertTrue(N.callByBatch(vanishingCallBatchList, 3, batch -> {
+            batchCalls.incrementAndGet();
+            return batch.size();
+        }).isEmpty());
+        assertEquals(0, batchCalls.get());
+
+        final AtomicInteger singlePassCount = new AtomicInteger();
+        final Collection<java.util.concurrent.Callable<Integer>> singlePassCalls = new AbstractCollection<>() {
+            @Override
+            public Iterator<java.util.concurrent.Callable<Integer>> iterator() {
+                if (singlePassCount.incrementAndGet() > 1) {
+                    throw new IllegalStateException("iterated twice");
+                }
+                return Arrays.<java.util.concurrent.Callable<Integer>> asList(() -> 10, () -> 20).iterator();
+            }
+
+            @Override
+            public int size() {
+                return 2;
+            }
+        };
+        assertEquals(Arrays.asList(10, 20), N.callInParallel(singlePassCalls, Runnable::run));
+        assertEquals(1, singlePassCount.get());
+
+        final Collection<Throwables.Runnable<Exception>> vanishingCommands = new AbstractCollection<>() {
+            @Override
+            public boolean isEmpty() {
+                return false;
+            }
+
+            @Override
+            public Iterator<Throwables.Runnable<Exception>> iterator() {
+                return Collections.emptyIterator();
+            }
+
+            @Override
+            public int size() {
+                return 0;
+            }
+        };
+        N.runInParallel(vanishingCommands, Runnable::run);
+
+        final AtomicInteger submittedBeforeNullCheck = new AtomicInteger();
+        assertThrows(IllegalArgumentException.class, () -> N.runInParallel(Arrays.asList(() -> {
+        }, null), r -> submittedBeforeNullCheck.incrementAndGet()));
+        assertEquals(0, submittedBeforeNullCheck.get());
+
+        final java.util.concurrent.CountDownLatch blockerStarted = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch releaseBlocker = new java.util.concurrent.CountDownLatch(1);
+        final AtomicBoolean firstCommandRan = new AtomicBoolean(false);
+        final AtomicBoolean queuedCommandRan = new AtomicBoolean(false);
+        final java.util.concurrent.ExecutorService oneThread = java.util.concurrent.Executors.newSingleThreadExecutor();
+        oneThread.execute(() -> {
+            blockerStarted.countDown();
+            try {
+                releaseBlocker.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        assertTrue(blockerStarted.await(2, java.util.concurrent.TimeUnit.SECONDS));
+
+        final AtomicInteger submitCounter = new AtomicInteger();
+        final java.util.concurrent.Executor rejectingSecond = command -> {
+            if (submitCounter.incrementAndGet() == 1) {
+                oneThread.execute(command);
+            } else {
+                throw new java.util.concurrent.RejectedExecutionException("boom");
+            }
+        };
+        try {
+            assertThrows(java.util.concurrent.RejectedExecutionException.class,
+                    () -> N.runInParallel(Arrays.asList(() -> firstCommandRan.set(true), () -> queuedCommandRan.set(true), () -> {
+                    }), rejectingSecond));
+            releaseBlocker.countDown();
+            oneThread.shutdown();
+            assertTrue(oneThread.awaitTermination(2, java.util.concurrent.TimeUnit.SECONDS));
+            assertFalse(firstCommandRan.get());
+            assertFalse(queuedCommandRan.get());
+        } finally {
+            releaseBlocker.countDown();
+            oneThread.shutdownNow();
+        }
+    }
+
+    public static class Wave10XmlOrder {
+        private List<Object> items;
+
+        public List<Object> getItems() {
+            return items;
+        }
+
+        public void setItems(final List<Object> items) {
+            this.items = items;
+        }
+    }
+
+    private static final class Wave10StrictKey {
+        final int id;
+
+        Wave10StrictKey(final int id) {
+            this.id = id;
+        }
+
+        @Override
+        public boolean equals(final Object o) {
+            return ((Wave10StrictKey) o).id == id;
+        }
+
+        @Override
+        public int hashCode() {
+            return id;
+        }
+    }
+
+    @Test
+    public void testWave10_primitiveRemoveAllAndRemoveAllOccurrences() {
+        // boolean[]
+        assertArrayEquals(new boolean[0], N.removeAll(new boolean[] { true, false, true }, true, false));
+        assertArrayEquals(new boolean[] { false }, N.removeAll(new boolean[] { true, false, true }, true, true));
+
+        // byte[], char[], short[] (small linear scan and large bitmap paths)
+        assertArrayEquals(new byte[] { 2, 4 }, N.removeAll(new byte[] { 1, 2, 3, 4 }, (byte) 1, (byte) 3));
+        final byte[] manyBytes = new byte[20];
+        for (int i = 0; i < 20; i++) {
+            manyBytes[i] = (byte) (i * 2);
+        }
+        assertArrayEquals(new byte[] { 1, 3, 5 }, N.removeAll(new byte[] { 0, 1, 2, 3, 4, 5, 6 }, manyBytes));
+        assertArrayEquals(new char[] { 'b', 'd' }, N.removeAll(new char[] { 'a', 'b', 'c', 'd' }, 'a', 'c'));
+        final char[] manyChars = "acegikmoqsuwyACEGI".toCharArray();
+        assertArrayEquals(new char[] { 'b', 'd', 'f' }, N.removeAll(new char[] { 'a', 'b', 'c', 'd', 'e', 'f' }, manyChars));
+        assertArrayEquals(new short[] { 2, 4 }, N.removeAll(new short[] { 1, 2, 3, 4 }, (short) 1, (short) 3));
+        final short[] manyShorts = new short[20];
+        for (int i = 0; i < 20; i++) {
+            manyShorts[i] = (short) (i * 2);
+        }
+        assertArrayEquals(new short[] { 1, 3, 5 }, N.removeAll(new short[] { 0, 1, 2, 3, 4, 5, 6 }, manyShorts));
+
+        // int[], long[], float[], double[] (including NaN and -0.0 vs +0.0)
+        final int[] manyInts = new int[25];
+        final long[] manyLongs = new long[25];
+        final float[] manyFloats = new float[25];
+        final double[] manyDoubles = new double[25];
+        for (int i = 0; i < 20; i++) {
+            manyInts[i] = i * 2;
+            manyLongs[i] = i * 2L;
+            manyFloats[i] = i * 2.0f;
+            manyDoubles[i] = i * 2.0d;
+        }
+        manyFloats[20] = Float.NaN;
+        manyFloats[21] = -0.0f;
+        manyDoubles[20] = Double.NaN;
+        manyDoubles[21] = -0.0d;
+
+        assertArrayEquals(new int[] { 1, 3, 5 }, N.removeAll(new int[] { 0, 1, 2, 3, 4, 5 }, manyInts));
+        assertArrayEquals(new long[] { 1L, 3L, 5L }, N.removeAll(new long[] { 0L, 1L, 2L, 3L, 4L, 5L }, manyLongs));
+        // 0.0f is in manyFloats (i=0), -0.0f and NaN are also in manyFloats; check distinct -0.0 vs +0.0 on small path too.
+        assertArrayEquals(new float[] { 1.0f, 3.0f }, N.removeAll(new float[] { Float.NaN, -0.0f, 0.0f, 1.0f, 2.0f, 3.0f }, manyFloats));
+        final float[] keepPosZeroF = N.removeAll(new float[] { -0.0f, +0.0f, Float.NaN }, -0.0f, Float.NaN);
+        assertEquals(1, keepPosZeroF.length);
+        assertEquals(Float.floatToIntBits(+0.0f), Float.floatToIntBits(keepPosZeroF[0]));
+        assertArrayEquals(new double[] { 1.0d, 3.0d }, N.removeAll(new double[] { Double.NaN, -0.0d, 0.0d, 1.0d, 2.0d, 3.0d }, manyDoubles));
+        final double[] keepPosZeroD = N.removeAll(new double[] { -0.0d, +0.0d, Double.NaN }, -0.0d, Double.NaN);
+        assertEquals(1, keepPosZeroD.length);
+        assertEquals(Double.doubleToLongBits(+0.0d), Double.doubleToLongBits(keepPosZeroD[0]));
+
+        // removeAll(Collection, single element) and removeAllOccurrences(Set/List/Multiset)
+        final List<String> list = new ArrayList<>(Arrays.asList("a", "b", "a", null));
+        assertTrue(N.removeAll(list, "a"));
+        assertEquals(Arrays.asList("b", null), list);
+        assertTrue(N.removeAllOccurrences(list, null));
+        assertEquals(Collections.singletonList("b"), list);
+
+        final Set<String> set = new HashSet<>(Arrays.asList("a", "b"));
+        assertTrue(N.removeAllOccurrences(set, "a"));
+        assertFalse(N.removeAllOccurrences(set, "a"));
+        assertEquals(Collections.singleton("b"), set);
+    }
+
+    @Test
+    public void testWave10_removeDuplicatesSortedFallbackAndReplaceRange() {
+        // Non-List, non-Set collection whose iterator().remove() throws UnsupportedOperationException
+        final Collection<String> bag = new AbstractCollection<>() {
+            private final List<String> backing = new ArrayList<>(Arrays.asList("a", "b", "a", "c", "c"));
+
+            @Override
+            public Iterator<String> iterator() {
+                return Collections.unmodifiableList(backing).iterator();
+            }
+
+            @Override
+            public int size() {
+                return backing.size();
+            }
+
+            @Override
+            public void clear() {
+                backing.clear();
+            }
+
+            @Override
+            public boolean add(final String e) {
+                return backing.add(e);
+            }
+        };
+        assertTrue(N.removeDuplicates(bag, true));
+        assertEquals(Arrays.asList("a", "b", "a", "c"), new ArrayList<>(bag));
+
+        final List<String> list = new ArrayList<>(Arrays.asList("a", "b", "c", "d"));
+        N.replaceRange(list, 1, 3, Arrays.asList("x", "y", "z"));
+        assertEquals(Arrays.asList("a", "x", "y", "z", "d"), list);
+        N.replaceRange(list, 1, 4, list);
+        assertEquals(Arrays.asList("a", "a", "x", "y", "z", "d", "d"), list);
+    }
+
+    @Test
+    public void testWave10_duplicateEqualsFloatSumAndLongAverage128() {
+        // duplicateEquals must not pass private ArrayKey to user equals()
+        final Wave10StrictKey key = new Wave10StrictKey(1);
+        final int[] arr = { 1 };
+        assertFalse(N.duplicateEquals(key, arr));
+        assertFalse(N.duplicateEquals(arr, key));
+        assertTrue(N.duplicateEquals(arr, arr));
+        assertTrue(N.duplicateEquals(arr, new int[] { 1 }));
+
+        // Compensated float sum/sumToDouble/average
+        assertEquals(1.0d, N.sumToDouble(new float[] { 1e8f, 1.0f, -1e8f }), 0.0);
+        assertEquals(1.0f, N.sum(new float[] { 1e8f, 1.0f, -1e8f }));
+        assertEquals(Double.POSITIVE_INFINITY, N.sumToDouble(new float[] { Float.POSITIVE_INFINITY, 1.0f }));
+        assertTrue(Double.isNaN(N.sumToDouble(new float[] { Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY })));
+        assertEquals(Float.MAX_VALUE, N.average(new float[] { Float.MAX_VALUE, Float.MAX_VALUE }), 1e31);
+
+        // LongAverageAccumulator 128-bit unsigned-safe conversion
+        assertEquals(0x1.0p64, N.LongAverageAccumulator.divide128(1L, -1L, 2L), 0.0);
+        assertEquals(-0x1.0p127, N.LongAverageAccumulator.signed128ToDouble(Long.MIN_VALUE, 0L), 0.0);
+    }
+
+    @Test
+    public void testWave10_byteHistogramGenericLowerMedianAndPrimitiveKthLargest() {
+        final byte[] bytes = new byte[100];
+        for (int i = 0; i < 100; i++) {
+            bytes[i] = (byte) ((i * 37) % 100 - 50);
+        }
+        final byte[] sortedBytes = bytes.clone();
+        Arrays.sort(sortedBytes);
+        assertEquals((sortedBytes[49] + sortedBytes[50]) / 2.0, N.median(bytes));
+        assertEquals(sortedBytes[49], N.lowerMedian(bytes));
+        assertEquals(sortedBytes[100 - 1], N.kthLargest(bytes, 1));
+        assertEquals(sortedBytes[0], N.kthLargest(bytes, 100));
+        assertEquals(sortedBytes[100 - 50], N.kthLargest(bytes, 50));
+        assertEquals(sortedBytes[100 - 70], N.kthLargest(bytes, 70));
+
+        // Generic lowerMedian for len 1, 2, 3, 4 on both T[] and LinkedList with tie-break
+        final Comparator<String> byFirstChar = Comparator.comparingInt(s -> s.charAt(0));
+        assertEquals("a1", N.lowerMedian(new String[] { "a1" }, byFirstChar));
+        assertEquals("a1", N.lowerMedian(new String[] { "b1", "a1" }, byFirstChar));
+        assertEquals("b1", N.lowerMedian(new String[] { "c1", "a1", "b1" }, byFirstChar));
+        assertEquals("a2", N.lowerMedian(new String[] { "a1", "a2", "a3" }, byFirstChar));
+        assertEquals("a2", N.lowerMedian(new LinkedList<>(Arrays.asList("a1", "a2", "a3", "b1")), byFirstChar));
+
+        // Primitive kthLargest (both min-heap k <= len/2 and max-heap k > len/2, plus NaN and -0.0)
+        assertEquals('d', N.kthLargest(new char[] { 'b', 'e', 'a', 'd', 'c' }, 2));
+        assertEquals('b', N.kthLargest(new char[] { 'b', 'e', 'a', 'd', 'c' }, 4));
+        assertEquals((short) 40, N.kthLargest(new short[] { 10, 50, 20, 40, 30 }, 2));
+        assertEquals((short) 20, N.kthLargest(new short[] { 10, 50, 20, 40, 30 }, 4));
+        assertEquals(40, N.kthLargest(new int[] { 10, 50, 20, 40, 30 }, 2));
+        assertEquals(20, N.kthLargest(new int[] { 10, 50, 20, 40, 30 }, 4));
+        assertEquals(40L, N.kthLargest(new long[] { 10L, 50L, 20L, 40L, 30L }, 2));
+        assertEquals(20L, N.kthLargest(new long[] { 10L, 50L, 20L, 40L, 30L }, 4));
+        assertTrue(Float.isNaN(N.kthLargest(new float[] { 1.0f, Float.NaN, -0.0f, +0.0f }, 1)));
+        assertEquals(Float.floatToIntBits(-0.0f), Float.floatToIntBits(N.kthLargest(new float[] { 1.0f, Float.NaN, -0.0f, +0.0f }, 4)));
+        assertTrue(Double.isNaN(N.kthLargest(new double[] { 1.0, Double.NaN, -0.0, +0.0 }, 1)));
+        assertEquals(Double.doubleToLongBits(-0.0), Double.doubleToLongBits(N.kthLargest(new double[] { 1.0, Double.NaN, -0.0, +0.0 }, 4)));
+    }
+
+    @Test
+    public void testWave10_collectionToctouTopPercentilesAndFilterCapacity() throws Exception {
+        final AtomicInteger sizeCalls = new AtomicInteger();
+        final Collection<Integer> shrinking = new AbstractCollection<>() {
+            @Override
+            public Iterator<Integer> iterator() {
+                return Arrays.asList(10, 20).iterator();
+            }
+
+            @Override
+            public int size() {
+                return sizeCalls.incrementAndGet() == 1 ? 5 : 2;
+            }
+        };
+        assertEquals(Arrays.asList(10, 20), N.top(shrinking, 3));
+        assertEquals(Arrays.asList(10, 20), N.distinct(shrinking));
+        assertArrayEquals(new int[] { 10, 20 }, N.mapToInt(shrinking, Integer::intValue));
+
+        final List<Integer> arrList = new ArrayList<>(Arrays.asList(5, 1, 4, 2, 3));
+        assertEquals(Arrays.asList(1, 4, 2), N.top(arrList, 1, 4, 5, Comparator.naturalOrder()));
+        assertEquals(Arrays.asList(1, 4, 2), N.top(arrList, 1, 4, 5, Comparator.naturalOrder(), true));
+
+        final Map<Percentage, Integer> pct = N.percentilesOfSorted(new int[] { 1, 2, 3, 4, 5 });
+        assertTrue(pct instanceof java.util.EnumMap);
+        assertEquals(Integer.valueOf(3), pct.get(Percentage._50));
+
+        final java.lang.reflect.Method fc = N.class.getDeclaredMethod("filterCapacity", int.class, int.class, int.class, int.class, int.class);
+        fc.setAccessible(true);
+        final int cap = (int) fc.invoke(null, 1_950_000_000, 1_950_000_000, 100, 1_950_000_100, 10_000_000);
+        assertEquals(1_960_000_000, cap);
+    }
+
+    @Test
+    public void testWave10_takeWhileGroupByDisjointSubCollectionAndCopyOnWrite() {
+        final Collection<Integer> noSizeColl = new AbstractCollection<>() {
+            @Override
+            public boolean isEmpty() {
+                return false;
+            }
+
+            @Override
+            public Iterator<Integer> iterator() {
+                return Arrays.asList(1, 2, 3, 4).iterator();
+            }
+
+            @Override
+            public int size() {
+                throw new AssertionError("size() should not be called by takeWhile/takeWhileInclusive on non-RandomAccess Collection");
+            }
+        };
+        assertEquals(Arrays.asList(1, 2), N.takeWhile(noSizeColl, x -> x < 3));
+        assertEquals(Arrays.asList(1, 2, 3), N.takeWhileInclusive(noSizeColl, x -> x < 3));
+        assertEquals(Arrays.asList(3, 4), N.dropWhile(Arrays.asList(1, 2, 3, 4), x -> x < 3));
+        assertEquals(Arrays.asList(3, 4), N.skipUntil(new Integer[] { 1, 2, 3, 4 }, x -> x >= 3));
+
+        // groupBy IDENTITY_FINISH vs non-IDENTITY_FINISH and null input
+        final Map<Integer, List<String>> grouped = N.groupBy(Arrays.asList("a", "bb", "c"), String::length, Collectors.toList());
+        assertEquals(Arrays.asList("a", "c"), grouped.get(1));
+        final Map<Integer, String> joined = N.groupBy(Arrays.asList("a", "bb", "c"), String::length, Collectors.joining(","));
+        assertEquals("a,c", joined.get(1));
+        assertTrue(N.groupBy((Iterable<String>) null, String::length, Collectors.toList()).isEmpty());
+
+        // disjoint on HashSet / LinkedHashSet
+        final Set<Integer> smallSet = new HashSet<>(Collections.singletonList(999));
+        final Set<Integer> largeSet = new LinkedHashSet<>();
+        for (int i = 0; i < 100; i++) {
+            largeSet.add(i);
+        }
+        assertTrue(N.disjoint(largeSet, smallSet));
+        assertTrue(N.disjoint(smallSet, largeSet));
+
+        // isProperSubCollection / isSubCollection with saturated Multiset
+        final Multiset<String> subMs = new Multiset<>();
+        subMs.add("a", Integer.MAX_VALUE);
+        final Multiset<String> colMs = new Multiset<>();
+        colMs.add("a", Integer.MAX_VALUE);
+        colMs.add("b", 1);
+        assertTrue(N.isSubCollection(subMs, colMs));
+        assertTrue(N.isProperSubCollection(subMs, colMs));
+        assertFalse(N.isProperSubCollection(colMs, subMs));
+
+        // replaceIf / replaceAll on CopyOnWriteArrayList
+        final java.util.concurrent.CopyOnWriteArrayList<String> cow = new java.util.concurrent.CopyOnWriteArrayList<>(Arrays.asList("a", "b", "a"));
+        assertEquals(2, N.replaceIf(cow, "a"::equals, "x"));
+        assertEquals(Arrays.asList("x", "b", "x"), cow);
+        assertEquals(2, N.replaceAll(cow, "x", "y"));
+        assertEquals(Arrays.asList("y", "b", "y"), cow);
+    }
+
+    @Test
+    public void testWave10_streamJsonAndFromXmlNestedOpenContainers() {
+        final List<List> rawStreamed = N.streamJson("[[1, 2], [3, 4]]", Type.of(List.class)).toList();
+        assertEquals(2, rawStreamed.size());
+        assertEquals(Arrays.asList(1, 2), rawStreamed.get(0));
+
+        final List<List> configuredStreamed = N
+                .streamJson("[[1, 2], [3, 4]]", new com.landawn.abacus.parser.JsonDeserConfig().setElementType(Long.class), Type.of(List.class))
+                .toList();
+        assertEquals(Arrays.asList(1L, 2L), configuredStreamed.get(0));
+        assertEquals(Long.class, configuredStreamed.get(0).get(0).getClass());
+
+        final AtomicInteger streamClosed = new AtomicInteger();
+        final InputStream closingStream = new ByteArrayInputStream("[]".getBytes(StandardCharsets.UTF_8)) {
+            @Override
+            public void close() throws IOException {
+                streamClosed.incrementAndGet();
+                super.close();
+            }
+        };
+        assertThrows(IllegalArgumentException.class, () -> N.streamJson(closingStream, null, true, null));
+        assertEquals(1, streamClosed.get());
+
+        // fromXml must not propagate root targetType into nested open containers
+        final List<List<Object>> nestedList = N.fromXml("<list>[[1, 2]]</list>", new TypeReference<List<List<Object>>>() {
+        }.type());
+        assertEquals(1, nestedList.size());
+        assertEquals(Arrays.asList(1, 2), nestedList.get(0));
+
+        final List<Wave10XmlOrder> orders = N.fromXml("<list><order><items><e>a</e></items></order></list>", new TypeReference<List<Wave10XmlOrder>>() {
+        }.type());
+        assertEquals(1, orders.size());
+        assertEquals(Collections.singletonList("a"), orders.get(0).getItems());
+
+        final Map<String, Map<Object, Object>> nestedMap = N.fromXml("<map><k>{\"x\": 1}</k></map>", new TypeReference<Map<String, Map<Object, Object>>>() {
+        }.type());
+        assertEquals(Collections.singletonMap("x", 1), nestedMap.get("k"));
+    }
+
+    @Test
+    public void testWave10_parallelNullIteratorInterruptBatchAndFprintln() {
+        // Null iterator with shut-down executor must return cleanly without RejectedExecutionException
+        final java.util.concurrent.ExecutorService shutDown = java.util.concurrent.Executors.newSingleThreadExecutor();
+        shutDown.shutdownNow();
+        N.forEachInParallel((Iterator<String>) null, s -> {
+            throw new AssertionError();
+        }, 2, shutDown);
+        N.forEachIndexedInParallel((Iterator<String>) null, (i, s) -> {
+            throw new AssertionError();
+        }, 2, shutDown);
+
+        // CallerRunsPolicy secondary InterruptedException on calling thread must restore interrupt status
+        final Thread callingThread = Thread.currentThread();
+        final java.util.concurrent.ExecutorService workerPool = java.util.concurrent.Executors.newSingleThreadExecutor();
+        final java.util.concurrent.CountDownLatch task2Entered = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch primaryFinished = new java.util.concurrent.CountDownLatch(1);
+        final AtomicInteger taskNum = new AtomicInteger();
+        final java.util.concurrent.Executor callerRunsSim = r -> {
+            if (taskNum.incrementAndGet() == 1) {
+                workerPool.execute(() -> {
+                    try {
+                        r.run();
+                    } finally {
+                        primaryFinished.countDown();
+                    }
+                });
+            } else {
+                r.run();
+            }
+        };
+        try {
+            assertThrows(IllegalStateException.class, () -> N.forEachInParallel(Arrays.asList(1, 2).iterator(), item -> {
+                if (Thread.currentThread() != callingThread) {
+                    task2Entered.await(2, java.util.concurrent.TimeUnit.SECONDS);
+                    throw new IllegalStateException("primary");
+                }
+                task2Entered.countDown();
+                primaryFinished.await(2, java.util.concurrent.TimeUnit.SECONDS);
+                throw new InterruptedException("secondary");
+            }, 2, callerRunsSim));
+            assertTrue(Thread.interrupted());
+        } finally {
+            Thread.interrupted();
+            workerPool.shutdownNow();
+        }
+
+        // runByBatch / callByBatch on LinkedList returns independent snapshot (not live view)
+        final LinkedList<Integer> linked = new LinkedList<>(Arrays.asList(1, 2, 3, 4));
+        final List<List<Integer>> batches = new ArrayList<>();
+        N.runByBatch(linked, 2, batches::add);
+        linked.set(0, 99);
+        assertEquals(Arrays.asList(1, 2), batches.get(0));
+        assertEquals(Arrays.asList(3, 4), batches.get(1));
+        assertEquals(Arrays.asList(2, 2), N.callByBatch(linked, 2, List::size));
+
+        // callByBatch(T[] / Collection, int, IntObjConsumer, Callable)
+        final List<String> seen = new ArrayList<>();
+        final List<Integer> batchCounts = N.callByBatch(new String[] { "a", "b", "c" }, 2, (idx, v) -> seen.add(idx + ":" + v), seen::size);
+        assertEquals(Arrays.asList(2, 3), batchCounts);
+        assertEquals(Arrays.asList("0:a", "1:b", "2:c"), seen);
+
+        // tryOrEmptyIfExceptionOccurred / tryOrDefaultIfExceptionOccurred restore interrupt status on wrapped/suppressed IE, not ExecutionException
+        try {
+            assertTrue(N.tryOrEmptyIfExceptionOccurred(() -> {
+                throw new IOException(new InterruptedException("wrapped"));
+            }).isEmpty());
+            assertTrue(Thread.interrupted());
+
+            assertEquals("def", N.tryOrDefaultIfExceptionOccurred("x", x -> {
+                final IOException ioe = new IOException("outer");
+                ioe.addSuppressed(new InterruptedException("suppressed"));
+                throw ioe;
+            }, "def"));
+            assertTrue(Thread.interrupted());
+
+            assertTrue(N.tryOrEmptyIfExceptionOccurred(() -> {
+                throw new java.util.concurrent.ExecutionException(new InterruptedException("remote"));
+            }).isEmpty());
+            assertFalse(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+
+        // fprintln must not write partial output to System.out before throwing IllegalFormatException
+        final java.io.PrintStream originalOut = System.out;
+        final java.io.ByteArrayOutputStream captured = new java.io.ByteArrayOutputStream();
+        try {
+            System.setOut(new java.io.PrintStream(captured, true, StandardCharsets.UTF_8));
+            assertThrows(java.util.IllegalFormatException.class, () -> N.fprintln("%s %d", "only", "not-an-int"));
+            assertEquals(0, captured.size());
+        } finally {
+            System.setOut(originalOut);
+        }
+
+        // frequencyMap(Multiset) & frequencyMap(Iterator)
+        assertTrue(N.frequencyMap(new Multiset<String>()).isEmpty());
+        final Multiset<String> standardMs = new Multiset<>();
+        standardMs.add("k", 500_000);
+        assertEquals(Map.of("k", 500_000), N.frequencyMap(standardMs));
+
+        final Multiset<String> idMs = new Multiset<>(java.util.IdentityHashMap.class);
+        idMs.add(new String("dup"), 3);
+        idMs.add(new String("dup"), 4);
+        assertEquals(Map.of("dup", 7), N.frequencyMap(idMs));
+
+        final Multiset<String> overflowMs = new Multiset<>(java.util.IdentityHashMap.class);
+        overflowMs.add(new String("big"), Integer.MAX_VALUE - 1);
+        overflowMs.add(new String("big"), 2);
+        assertThrows(IllegalArgumentException.class, () -> N.frequencyMap(overflowMs));
+
+        assertTrue(N.frequencyMap((Iterator<String>) null).isEmpty());
+        assertTrue(N.frequencyMap(java.util.Collections.emptyIterator()).isEmpty());
+        final Map<String, Integer> iterFreq = N.frequencyMap(Arrays.asList("a", null, "a", "b", null).iterator());
+        assertEquals(2, iterFreq.get("a"));
+        assertEquals(1, iterFreq.get("b"));
+        assertEquals(2, iterFreq.get(null));
+    }
+
+    @Test
+    public void testFlattenComponentTypeValidation() {
+        assertThrows(IllegalArgumentException.class, () -> N.flatten((Integer[][]) null, int.class));
+        assertThrows(IllegalArgumentException.class, () -> N.flatten(new Integer[][] { { 1, 2 }, { 3 } }, int.class));
+        assertThrows(IllegalArgumentException.class, () -> N.flatten(new String[][] { { "a" } }, null));
+        assertArrayEquals(new Integer[] { 1, 2, 3 }, N.flatten(new Integer[][] { { 1, 2 }, { 3 } }, Integer.class));
+    }
+
+    @Test
+    public void testTopMayReturnNullMergeAndBatchFixes() throws Exception {
+        // replaceRootMinHeap across primitive top overloads
+        final short[] topS = N.top(new short[] { 3, 9, 1, 7, 5, 8 }, 3);
+        Arrays.sort(topS);
+        assertArrayEquals(new short[] { 7, 8, 9 }, topS);
+
+        final int[] topI = N.top(new int[] { 3, 9, 1, 7, 5, 8 }, 3);
+        Arrays.sort(topI);
+        assertArrayEquals(new int[] { 7, 8, 9 }, topI);
+
+        final long[] topL = N.top(new long[] { 3L, 9L, 1L, 7L, 5L, 8L }, 3);
+        Arrays.sort(topL);
+        assertArrayEquals(new long[] { 7L, 8L, 9L }, topL);
+
+        final float[] topF = N.top(new float[] { 3f, 9f, 1f, 7f, 5f, 8f }, 3);
+        Arrays.sort(topF);
+        assertArrayEquals(new float[] { 7f, 8f, 9f }, topF, 0f);
+
+        final double[] topD = N.top(new double[] { 3d, 9d, 1d, 7d, 5d, 8d }, 3);
+        Arrays.sort(topD);
+        assertArrayEquals(new double[] { 7d, 8d, 9d }, topD, 0d);
+
+        // minValueOrDefaultIfEmpty / maxValueOrDefaultIfEmpty @MayReturnNull and null defaultValue
+        assertNull(N.minValueOrDefaultIfEmpty(new String[0], s -> s, (String) null));
+        assertNull(N.maxValueOrDefaultIfEmpty(Collections.<String> emptyList(), s -> s, (String) null));
+        assertTrue(N.class.getMethod("minValueOrDefaultIfEmpty", Object[].class, java.util.function.Function.class, Comparable.class)
+                .isAnnotationPresent(com.landawn.abacus.annotation.MayReturnNull.class));
+        assertTrue(N.class.getMethod("maxValueOrDefaultIfEmpty", Iterable.class, java.util.function.Function.class, Comparable.class)
+                .isAnnotationPresent(com.landawn.abacus.annotation.MayReturnNull.class));
+
+        // merge rejects null nextSelector return value with NullPointerException
+        assertThrows(NullPointerException.class, () -> N.merge(new Integer[] { 1 }, new Integer[] { 2 }, (x, y) -> null));
+
+        // runByBatch / callByBatch(Iterator, ...) pass owning ImmutableList snapshots
+        final List<ImmutableList<Integer>> runBatches = new ArrayList<>();
+        N.runByBatch(Arrays.asList(1, 2, 3).iterator(), 2, b -> runBatches.add((ImmutableList<Integer>) b));
+        assertEquals(2, runBatches.size());
+        assertSame(runBatches.get(0), ImmutableList.copyOf(runBatches.get(0)));
+        assertSame(runBatches.get(1), ImmutableList.copyOf(runBatches.get(1)));
+
+        final List<ImmutableList<Integer>> callBatches = N.callByBatch(Arrays.asList(1, 2, 3).iterator(), 2, b -> (ImmutableList<Integer>) b);
+        assertEquals(2, callBatches.size());
+        assertSame(callBatches.get(0), ImmutableList.copyOf(callBatches.get(0)));
+        assertSame(callBatches.get(1), ImmutableList.copyOf(callBatches.get(1)));
+    }
+
+    @Test
+    public void testFrequencyAndFrequencyMapReviewFixes() {
+        final java.util.SortedMap<String, Integer> m1 = N.frequencyMap(new String[] { "b", "a", "b" }, Suppliers.ofSortedMap());
+        assertTrue(m1 instanceof java.util.TreeMap);
+        assertEquals(Arrays.asList("a", "b"), new ArrayList<>(m1.keySet()));
+        assertEquals(Integer.valueOf(2), m1.get("b"));
+
+        final java.util.TreeMap<String, Integer> m2 = N.frequencyMap(Arrays.asList("b", "a", "b"), java.util.TreeMap::new);
+        assertEquals(m1, m2);
+
+        final java.util.TreeMap<String, Integer> m3 = N.frequencyMap(Arrays.asList("b", "a", "b").iterator(), java.util.TreeMap::new);
+        assertEquals(m1, m3);
+
+        final Multiset<String> huge = new Multiset<>();
+        huge.add("x", Integer.MAX_VALUE);
+        huge.add(null, 3);
+        assertEquals(Integer.MAX_VALUE, N.frequency((Iterable<?>) huge, "x"));
+        assertEquals(3, N.frequency((Iterable<?>) huge, null));
+        assertEquals(0, N.frequency((Iterable<?>) huge, "missing"));
+
+        final LinkedHashMap<String, Integer> fm = N.frequencyMap(huge, LinkedHashMap::new);
+        assertEquals(Integer.valueOf(Integer.MAX_VALUE), fm.get("x"));
+        assertEquals(Integer.valueOf(3), fm.get(null));
+
+        final Multiset<String> strMs = new Multiset<>(java.util.IdentityHashMap.class);
+        strMs.add(new String("hello"), 4);
+        strMs.add(new String("hello"), 5);
+        assertEquals(9, N.frequency((Iterable<?>) strMs, "hello"));
+
+        final Multiset<String> overMs = new Multiset<>(java.util.IdentityHashMap.class);
+        overMs.add(new String("x"), Integer.MAX_VALUE);
+        overMs.add(new String("x"), 1);
+        assertThrows(ArithmeticException.class, () -> N.frequency((Iterable<?>) overMs, "x"));
+        final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> N.frequencyMap(overMs, LinkedHashMap::new));
+        assertTrue(ex.getMessage().contains("occurrencesToAdd=1"));
+    }
+
+    @Test
+    public void testFlattenAndDatasetColumnValidationReviewFixes() {
+        final AtomicInteger recordedCap = new AtomicInteger(-1);
+        final Iterable<String> nonColl = () -> Arrays.asList("z").iterator();
+        final List<String> flat1 = N.flatten(Arrays.asList(Collections::emptyIterator, nonColl), cap -> {
+            recordedCap.set(cap);
+            return new ArrayList<>(cap);
+        });
+        assertEquals(0, recordedCap.get());
+        assertEquals(Arrays.asList("z"), flat1);
+
+        final Collection<String> nearMaxEmpty = new AbstractCollection<>() {
+            @Override
+            public Iterator<String> iterator() {
+                return Collections.emptyIterator();
+            }
+
+            @Override
+            public int size() {
+                return Integer.MAX_VALUE - 5;
+            }
+        };
+        final Collection<String> sink = N.flatten(Arrays.<Iterable<String>> asList(nearMaxEmpty, Collections::emptyIterator), cap -> {
+            recordedCap.set(cap);
+            return new AbstractCollection<>() {
+                private final List<String> items = new ArrayList<>();
+
+                @Override
+                public boolean add(final String s) {
+                    return items.add(s);
+                }
+
+                @Override
+                public boolean addAll(final Collection<? extends String> c) {
+                    for (final String s : c) {
+                        items.add(s);
+                    }
+                    return false;
+                }
+
+                @Override
+                public Iterator<String> iterator() {
+                    return items.iterator();
+                }
+
+                @Override
+                public int size() {
+                    return items.size();
+                }
+            };
+        });
+        assertEquals(Integer.MAX_VALUE - 5, recordedCap.get());
+        assertTrue(sink.isEmpty());
+
+        final Dataset a = N.newDataset(Arrays.asList("id", "name"), new Object[][] { { 1, "Alice" } });
+        final Dataset b = N.newDataset(Arrays.asList("id", "name"), new Object[][] { { 1, "Alice" } });
+        assertThrows(IllegalArgumentException.class, () -> N.intersection(a, b, Arrays.asList("id", "id")));
+        assertThrows(IllegalArgumentException.class, () -> N.difference(a, b, Arrays.asList("id", "id")));
+        assertThrows(IllegalArgumentException.class, () -> N.symmetricDifference(a, b, Arrays.asList("id", "id")));
+
+        final Dataset emptyA = N.newDataset(Arrays.asList("id", "name"), new Object[0][]);
+        final Dataset parent = N.newDataset(Arrays.asList("id", "name"), new Object[][] { { 1, "Alice" }, { 2, "Bob" } });
+        final Dataset sliceB = parent.slice(0, 1);
+        parent.removeRow(0);
+        assertThrows(ConcurrentModificationException.class, () -> N.intersection(emptyA, sliceB));
+        assertThrows(ConcurrentModificationException.class, () -> N.difference(emptyA, sliceB));
+    }
+
+    @Test
+    public void testTopCharByteAndKthLargestSelectReviewFixes() {
+        assertArrayEquals(new char[0], N.top((char[]) null, 2));
+        assertArrayEquals(new char[0], N.top(new char[] { 'b', 'a' }, 0));
+        assertThrows(IllegalArgumentException.class, () -> N.top(new char[] { 'a' }, -1));
+        assertThrows(IllegalArgumentException.class, () -> N.top(new char[] { 'a' }, 1, null));
+        assertThrows(IndexOutOfBoundsException.class, () -> N.top((char[]) null, 0, 1, 0));
+
+        final char[] topC = N.top(new char[] { '\0', 'e', 'a', Character.MAX_VALUE, 'c' }, 3);
+        Arrays.sort(topC);
+        assertArrayEquals(new char[] { 'c', 'e', Character.MAX_VALUE }, topC);
+
+        final char[] topCRev = N.top(new char[] { 'e', 'a', 'c', 'b', 'd' }, 1, 4, 2, Comparator.reverseOrder());
+        Arrays.sort(topCRev);
+        assertArrayEquals(new char[] { 'a', 'b' }, topCRev);
+
+        assertArrayEquals(new byte[0], N.top((byte[]) null, 2));
+        assertArrayEquals(new byte[0], N.top(new byte[] { 2, 1 }, 0));
+        assertThrows(IllegalArgumentException.class, () -> N.top(new byte[] { 1 }, -1));
+        assertThrows(IllegalArgumentException.class, () -> N.top(new byte[] { 1 }, 1, null));
+        assertThrows(IndexOutOfBoundsException.class, () -> N.top((byte[]) null, 0, 1, 0));
+
+        final byte[] topB = N.top(new byte[] { Byte.MIN_VALUE, -1, 0, 42, Byte.MAX_VALUE }, 3);
+        Arrays.sort(topB);
+        assertArrayEquals(new byte[] { 0, 42, Byte.MAX_VALUE }, topB);
+
+        final byte[] topBRev = N.top(new byte[] { 50, 10, 30, 20, 40 }, 1, 4, 2, Comparator.reverseOrder());
+        Arrays.sort(topBRev);
+        assertArrayEquals(new byte[] { 10, 20 }, topBRev);
+
+        final char[] largeChars = new char[100];
+        final byte[] largeBytes = new byte[100];
+        for (int i = 0; i < 100; i++) {
+            largeChars[i] = (char) ('A' + (i * 37 % 100));
+            largeBytes[i] = (byte) (i - 50);
+        }
+        final char[] topLargeC = N.top(largeChars, 70);
+        Arrays.sort(topLargeC);
+        final char[] sortedLargeC = largeChars.clone();
+        Arrays.sort(sortedLargeC);
+        assertArrayEquals(Arrays.copyOfRange(sortedLargeC, 30, 100), topLargeC);
+
+        final byte[] topLargeB = N.top(largeBytes, 70);
+        Arrays.sort(topLargeB);
+        final byte[] sortedLargeB = largeBytes.clone();
+        Arrays.sort(sortedLargeB);
+        assertArrayEquals(Arrays.copyOfRange(sortedLargeB, 30, 100), topLargeB);
+
+        final java.util.Random rnd = new java.util.Random(42L);
+        final Integer[] arr = new Integer[300];
+        for (int i = 0; i < arr.length; i++) {
+            arr[i] = i % 17 == 0 ? null : rnd.nextInt(500);
+        }
+        final List<Integer> list = new ArrayList<>(Arrays.asList(arr));
+        final Integer[] sortedFirst = arr.clone();
+        Arrays.sort(sortedFirst, Comparators.nullsFirst());
+        final Integer[] sortedLast = arr.clone();
+        Arrays.sort(sortedLast, Comparators.nullsLast());
+
+        for (final int k : new int[] { 1, 65, 150, 235, 300 }) {
+            assertEquals(sortedFirst[arr.length - k], N.kthLargest(arr, 0, arr.length, k, Comparators.nullsFirst()));
+            assertEquals(sortedFirst[arr.length - k], N.kthLargest(list, 0, list.size(), k, Comparators.nullsFirst()));
+            assertEquals(sortedLast[arr.length - k], N.kthLargest(arr, 0, arr.length, k, Comparators.nullsLast()));
+            assertEquals(sortedLast[arr.length - k], N.kthLargest(list, 0, list.size(), k, Comparators.nullsLast()));
+        }
+    }
+
+    @Test
+    public void testGroupByMergeAsyncAndGenericsReviewFixes() throws Exception {
+        final AtomicInteger supplierCalls = new AtomicInteger();
+        final AtomicInteger accCalls = new AtomicInteger();
+        final java.util.stream.Collector<String, Void, String> nullContainerCollector = java.util.stream.Collector.of(() -> {
+            supplierCalls.incrementAndGet();
+            return null;
+        }, (v, s) -> accCalls.incrementAndGet(), (a, b) -> null, v -> "done");
+
+        final Map<Character, String> grouped1 = N.groupBy(Arrays.asList("a1", "a2", "b1"), s -> s.charAt(0), nullContainerCollector);
+        assertEquals(2, supplierCalls.get());
+        assertEquals(3, accCalls.get());
+        assertEquals(Map.of('a', "done", 'b', "done"), grouped1);
+
+        supplierCalls.set(0);
+        accCalls.set(0);
+        final Map<Character, String> grouped2 = N.groupBy(Arrays.asList("a1", "a2", "b1").iterator(), s -> s.charAt(0), nullContainerCollector);
+        assertEquals(2, supplierCalls.get());
+        assertEquals(3, accCalls.get());
+        assertEquals(Map.of('a', "done", 'b', "done"), grouped2);
+
+        final java.util.stream.Collector<String, Void, Void> identityNullCollector = java.util.stream.Collector.of(() -> null, (v, s) -> {
+        }, (a, b) -> null, java.util.function.Function.identity(), java.util.stream.Collector.Characteristics.IDENTITY_FINISH);
+        final Map<Character, Void> groupedNulls = N.groupBy(Arrays.asList("a1", "b1"), s -> s.charAt(0), identityNullCollector);
+        assertEquals(2, groupedNulls.size());
+        assertTrue(groupedNulls.containsKey('a') && groupedNulls.containsKey('b'));
+
+        final AtomicInteger finisherCalls = new AtomicInteger();
+        final java.util.stream.Collector<String, int[], Integer> customCount = java.util.stream.Collector.of(() -> new int[1], (a, s) -> a[0]++,
+                (a, b) -> new int[] { a[0] + b[0] }, a -> {
+                    finisherCalls.incrementAndGet();
+                    return a[0];
+                });
+        @SuppressWarnings({ "unchecked", "rawtypes" })
+        final java.util.function.Supplier<Map<Character, Integer>> putOnlyMapSupplier = () -> (Map<Character, Integer>) new java.util.AbstractMap() {
+            private final Map<Object, Object> backing = new LinkedHashMap<>();
+
+            @Override
+            public Object put(final Object key, final Object value) {
+                return backing.put(key, value);
+            }
+
+            @Override
+            public Set<Entry> entrySet() {
+                final Set<Entry> set = new LinkedHashSet<>();
+                for (final Entry<Object, Object> e : backing.entrySet()) {
+                    set.add(new SimpleImmutableEntry<>(e.getKey(), e.getValue()));
+                }
+                return set;
+            }
+        };
+        final Map<Character, Integer> putOnlyRes = N.groupBy(Arrays.asList("a1", "a2", "b1"), s -> s.charAt(0), customCount, putOnlyMapSupplier);
+        assertEquals(2, finisherCalls.get());
+        assertEquals(Map.of('a', 2, 'b', 1), putOnlyRes);
+
+        assertTrue(N.asyncExecuteAll((Collection<Throwables.Runnable<Exception>>) null).isEmpty());
+        assertTrue(N.asyncExecuteAll(Collections.<Throwables.Runnable<Exception>> emptySet()).isEmpty());
+        final AtomicInteger ran = new AtomicInteger();
+        final Collection<Throwables.Runnable<Exception>> cmds = new LinkedHashSet<>(Arrays.asList(ran::incrementAndGet, ran::incrementAndGet));
+        for (final ContinuableFuture<Void> f : N.asyncExecuteAll(cmds)) {
+            f.get();
+        }
+        assertEquals(2, ran.get());
+
+        final Throwables.BiFunction<Long, java.util.concurrent.TimeUnit, Integer, InterruptedException> timedFn = (t, u) -> 42;
+        final Number timedOut = N.callUninterruptibly(timedFn, 5L, java.util.concurrent.TimeUnit.MILLISECONDS);
+        assertEquals(42, timedOut);
+
+        final Throwables.Function<List<String>, Integer, RuntimeException> batchFn = List::size;
+        final List<Number> s1 = N.callByBatch(new String[] { "a", "b", "c" }, 2, batchFn);
+        final List<Number> s2 = N.callByBatch(Arrays.asList("a", "b", "c"), 2, batchFn);
+        final List<Number> s3 = N.callByBatch(Arrays.asList("a", "b", "c").iterator(), 2, batchFn);
+        assertEquals(Arrays.asList(2, 1), s1);
+        assertEquals(s1, s2);
+        assertEquals(s1, s3);
+
+        final Throwables.Supplier<Integer, RuntimeException> sup = () -> 7;
+        final Nullable<Number> maybeNum = N.ifOrEmpty(true, sup);
+        assertEquals(7, maybeNum.get());
+
+        final Throwables.Function<String, List<Integer>, RuntimeException> fm1 = s -> List.of(s.length());
+        final Throwables.Function<Number, Set<Long>, RuntimeException> fm2 = n -> Set.of(n.longValue() * 10L);
+        final List<String> sink = new ArrayList<>();
+        N.forEach(List.of("ab"), fm1, (CharSequence cs, Number n) -> sink.add(cs + ":" + n));
+        N.forEachNonNull(List.of("ab"), fm1, (CharSequence cs, Number n) -> sink.add(cs + "=" + n));
+        N.forEach(List.of("ab"), fm1, fm2, (CharSequence cs, Number n1, Number n2) -> sink.add(cs + ":" + n1 + ":" + n2));
+        N.forEachNonNull(List.of("ab"), fm1, fm2, (CharSequence cs, Number n1, Number n2) -> sink.add(cs + "=" + n1 + "=" + n2));
+        assertEquals(Arrays.asList("ab:2", "ab=2", "ab:2:20", "ab=2=20"), sink);
+    }
 }

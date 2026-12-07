@@ -16,8 +16,6 @@
 
 package com.landawn.abacus.util;
 
-import com.landawn.abacus.exception.UncheckedIOException;
-import com.landawn.abacus.exception.ParsingException;
 import java.io.File;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -27,11 +25,14 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.MathContext;
 import java.math.RoundingMode;
+import java.util.AbstractList;
+import java.util.AbstractSequentialList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IllegalFormatException;
@@ -49,12 +50,15 @@ import java.util.RandomAccess;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -90,8 +94,9 @@ import java.util.stream.Collector;
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.annotation.NotNull;
+import com.landawn.abacus.exception.ParsingException;
+import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.exception.UncheckedInterruptedException;
-import com.landawn.abacus.parser.DeserializationConfig;
 import com.landawn.abacus.parser.JsonDeserConfig;
 import com.landawn.abacus.parser.JsonSerConfig;
 import com.landawn.abacus.parser.XmlDeserConfig;
@@ -137,7 +142,7 @@ import com.landawn.abacus.util.stream.Stream;
  * performance, null-safety, and ease of use. It combines functionality from multiple specialized utility
  * classes while maintaining a consistent and intuitive API.</p>
  *
- * <p><b>Key Features:</b>
+ * <p><b>Key Features:</b></p>
  * <ul>
  *   <li><b>Comprehensive Coverage:</b> Over 1000+ utility methods covering all common programming tasks</li>
  *   <li><b>Null-Safe Design:</b> Many operations handle {@code null} inputs gracefully; methods that require
@@ -150,7 +155,7 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li><b>Cross-Platform:</b> Compatible across different Java versions and platforms</li>
  * </ul>
  *
- * <p><b>Core Functional Areas:</b>
+ * <p><b>Core Functional Areas:</b></p>
  * <ul>
  *   <li><b>Array Operations:</b> frequency, contains, indexOf, concat, split, add, remove, reverse, rotate, shuffle, sort, etc.</li>
  *   <li><b>Collection Operations:</b> groupBy, partition, toMap, intersection, union, difference, etc.</li>
@@ -164,7 +169,7 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li><b>Bean Operations:</b> JavaBean property access and manipulation</li>
  * </ul>
  *
- * <p><b>Design Philosophy:</b>
+ * <p><b>Design Philosophy:</b></p>
  * <ul>
  *   <li><b>Null Safety:</b> Methods are designed to handle {@code null} inputs gracefully. Operations on
  *       {@code null} or empty inputs typically return {@code null}, empty collections, or default values
@@ -194,7 +199,7 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li><b>Performance First:</b> Optimized for performance with minimal overhead and object allocation.</li>
  * </ul>
  *
- * <p><b>Naming Convention for Removal Methods:</b>
+ * <p><b>Naming Convention for Removal Methods:</b></p>
  * <ul>
  *   <li>{@code removeAt(..., index)} / {@code removeRange(..., fromIndex, toIndex)} - removes elements by <b>index</b>.</li>
  *   <li>{@code remove(..., value)} / {@code removeAll(..., values)} - removes elements by <b>value</b> (equality).</li>
@@ -255,7 +260,7 @@ import com.landawn.abacus.util.stream.Stream;
  * String trimmed = Strings.trim("  text  ");  // returns "text"
  * }</pre>
  *
- * <p><b>Performance Characteristics:</b>
+ * <p><b>Performance Characteristics:</b></p>
  * <ul>
  *   <li><b>Memory Efficient:</b> Minimal object allocation and memory footprint</li>
  *   <li><b>Cache Friendly:</b> Sequential access patterns optimized for CPU cache</li>
@@ -264,7 +269,7 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li><b>Lazy Evaluation:</b> Deferred computation where applicable for better performance</li>
  * </ul>
  *
- * <p><b>Thread Safety:</b>
+ * <p><b>Thread Safety:</b></p>
  * <ul>
  *   <li><b>Utility State:</b> Shared executors, caches, random generators, and object pools are managed for
  *       concurrent access</li>
@@ -276,7 +281,7 @@ import com.landawn.abacus.util.stream.Stream;
  *       asynchronous operations are described by their own APIs</li>
  * </ul>
  *
- * <p><b>Async Execution Support:</b>
+ * <p><b>Async Execution Support:</b></p>
  * <ul>
  *   <li><b>Built-in Executor:</b> Pre-configured {@code AsyncExecutor} with optimized thread pool</li>
  *   <li><b>Scheduled Executor:</b> {@code ScheduledExecutorService} for time-based operations</li>
@@ -284,7 +289,7 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li><b>Resource Management:</b> Automatic cleanup and resource management</li>
  * </ul>
  *
- * <p><b>Integration with Java Ecosystem:</b>
+ * <p><b>Integration with Java Ecosystem:</b></p>
  * <ul>
  *   <li><b>Collections Framework:</b> Seamless integration with Java Collections</li>
  *   <li><b>Stream API:</b> Full compatibility with Java 8+ Stream operations</li>
@@ -293,7 +298,7 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li><b>Reflection API:</b> Advanced reflection-based bean operations</li>
  * </ul>
  *
- * <p><b>Error Handling Strategy:</b>
+ * <p><b>Error Handling Strategy:</b></p>
  * <ul>
  *   <li><b>Defined Edge Cases:</b> Methods document whether an edge case returns a default value or throws an exception</li>
  *   <li><b>Null Behavior:</b> Each method documents whether {@code null} is accepted, defaulted, or rejected</li>
@@ -301,7 +306,7 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li><b>Clear Contracts:</b> Method documentation clearly specifies behavior and exception conditions</li>
  * </ul>
  *
- * <p><b>Best Practices:</b>
+ * <p><b>Best Practices:</b></p>
  * <ul>
  *   <li>Prefer {@code N} class methods over manual {@code null} checking and exception handling</li>
  *   <li>Use the provided async utilities for background operations</li>
@@ -311,7 +316,7 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li>Prefer the specialized collection utilities over manual implementations</li>
  * </ul>
  *
- * <p><b>Performance Tips:</b>
+ * <p><b>Performance Tips:</b></p>
  * <ul>
  *   <li>Use bulk operations for large collections to leverage optimized algorithms</li>
  *   <li>Take advantage of parallel processing for CPU-intensive operations</li>
@@ -320,7 +325,7 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li>Leverage the lazy evaluation features where applicable</li>
  * </ul>
  *
- * <p><b>Related Utility Classes:</b>
+ * <p><b>Related Utility Classes:</b></p>
  * <ul>
  *   <li><b>{@link CommonUtil}:</b> Base class providing foundational utility methods</li>
  *   <li><b>{@link Array}:</b> Advanced array manipulation operations</li>
@@ -337,7 +342,7 @@ import com.landawn.abacus.util.stream.Stream;
  * <p><b>Choosing between {@code N} and a specialized utility:</b> {@code N} is the broad, general-purpose
  * entry point (and extends {@link CommonUtil}). For a specific domain, the focused companion below is
  * usually clearer:</p>
- * <table border="1">
+ * <table>
  *   <caption>When to use N versus a specialized utility class</caption>
  *   <tr>
  *     <th>Utility</th>
@@ -433,12 +438,12 @@ import com.landawn.abacus.util.stream.Stream;
  * heuristically: the string is treated as an <i>argument name</i> (producing a message like
  * {@code "'arg' cannot be null"}) unless it is longer than 9 characters <i>and</i> contains a space,
  * in which case it is used verbatim as the error message. Short custom messages without a space
- * (e.g., {@code "Required!"}) are therefore rendered as if they were argument names.
+ * (e.g., {@code "Required!"}) are therefore rendered as if they were argument names.</p>
  *
  * <p><b>Attribution:</b>
  * This class includes code adapted from Apache Commons Lang, Google Guava, and other
  * open source projects under the Apache License 2.0. Methods from these libraries may have been
- * modified for consistency, performance optimization, and null-safety enhancement.
+ * modified for consistency, performance optimization, and null-safety enhancement.</p>
  *
  * @see com.landawn.abacus.util.CommonUtil
  * @see com.landawn.abacus.util.Array
@@ -495,7 +500,23 @@ public final class N extends CommonUtil {
         //    executor.allowCoreThreadTimeOut(true);
         // Drop cancelled delayed tasks from the work queue right away instead of keeping them until their deadline.
         executor.setRemoveOnCancelPolicy(true);
-        SCHEDULED_EXECUTOR = MoreExecutors.getExitingScheduledExecutorService(executor);
+
+        ScheduledExecutorService exitingExecutor;
+
+        try {
+            exitingExecutor = MoreExecutors.getExitingScheduledExecutorService(executor);
+        } catch (final IllegalStateException | SecurityException e) {
+            // JVM shutdown in progress or shutdown hooks disallowed: still mark threads daemon so they never block exit.
+            final ThreadFactory baseFactory = executor.getThreadFactory();
+            executor.setThreadFactory(r -> {
+                final Thread t = baseFactory.newThread(r);
+                t.setDaemon(true);
+                return t;
+            });
+            exitingExecutor = Executors.unconfigurableScheduledExecutorService(executor);
+        }
+
+        SCHEDULED_EXECUTOR = exitingExecutor;
     }
 
     private N() {
@@ -809,6 +830,26 @@ public final class N extends CommonUtil {
             return 0;
         }
 
+        if (c instanceof Multiset<?> ms) {
+            final MutableLong total = MutableLong.of(0);
+
+            if (valueToFind == null) {
+                ms.forEach((element, count) -> {
+                    if (count > 0 && element == null) {
+                        total.add(count);
+                    }
+                });
+            } else {
+                ms.forEach((element, count) -> {
+                    if (count > 0 && equals(element, valueToFind)) {
+                        total.add(count);
+                    }
+                });
+            }
+
+            return Numbers.toIntExact(total.value());
+        }
+
         long occurrences = 0;
 
         if (valueToFind == null) {
@@ -928,6 +969,7 @@ public final class N extends CommonUtil {
      * distinct instances are two keys, while the {@code Iterable} overload merges equal elements first (one key).</p>
      *
      * @param <T> the type of elements in the array
+     * @param <M> the type of map to return
      * @param a the array to count occurrences from
      * @param mapSupplier the supplier for the map to use (e.g., TreeMap::new for sorted keys)
      * @return the map with elements as keys and occurrence counts as values
@@ -939,11 +981,11 @@ public final class N extends CommonUtil {
      * @see #frequencyMap(Iterable)
      * @see #frequencyMap(Iterable, Supplier)
      */
-    public static <T> Map<T, Integer> frequencyMap(final T[] a, final Supplier<Map<T, Integer>> mapSupplier)
+    public static <T, M extends Map<T, Integer>> M frequencyMap(final T[] a, final Supplier<? extends M> mapSupplier)
             throws IllegalArgumentException, NullPointerException {
         N.checkArgNotNull(mapSupplier, cs.mapSupplier);
 
-        final Map<T, Integer> map = N.requireNonNull(mapSupplier.get(), "mapSupplier returned null");
+        final M map = N.requireNonNull(mapSupplier.get(), "mapSupplier returned null");
 
         if (isEmpty(a)) {
             return map;
@@ -974,8 +1016,52 @@ public final class N extends CommonUtil {
      * @throws IllegalArgumentException if an element occurs more than {@code Integer.MAX_VALUE} times in the iterable.
      * @see #frequencyMap(Iterable, Supplier)
      */
+    @SuppressWarnings("unchecked")
     public static <T> Map<T, Integer> frequencyMap(final Iterable<? extends T> c) throws IllegalArgumentException {
-        return frequencyMap(c, Suppliers.ofMap());
+        if (isEmptyCollection(c)) {
+            return new HashMap<>();
+        }
+
+        if (c instanceof Multiset) {
+            final Multiset<? extends T> multiset = (Multiset<? extends T>) c;
+            final Map<T, MutableInt> counts = newHashMap(multiset.countOfDistinctElements());
+
+            multiset.forEach((element, occurrences) -> {
+                if (occurrences > 0) {
+                    final MutableInt count = counts.get(element);
+
+                    if (count == null) {
+                        counts.put(element, MutableInt.of(occurrences));
+                    } else if (count.value() > Integer.MAX_VALUE - occurrences) {
+                        throw new IllegalArgumentException("Element count exceeds Integer.MAX_VALUE");
+                    } else {
+                        count.add(occurrences);
+                    }
+                }
+            });
+
+            updateIntermediateValue(counts, MutableInt::value);
+
+            return (Map<T, Integer>) (Map<?, ?>) counts;
+        }
+
+        final Map<T, MutableInt> counts = new HashMap<>();
+
+        for (final T e : c) {
+            final MutableInt count = counts.get(e);
+
+            if (count == null) {
+                counts.put(e, MutableInt.of(1));
+            } else if (count.value() == Integer.MAX_VALUE) {
+                throw new IllegalArgumentException("Element count exceeds Integer.MAX_VALUE");
+            } else {
+                count.increment();
+            }
+        }
+
+        updateIntermediateValue(counts, MutableInt::value);
+
+        return (Map<T, Integer>) (Map<?, ?>) counts;
     }
 
     /**
@@ -997,6 +1083,7 @@ public final class N extends CommonUtil {
      * have already been merged into one entry.</p>
      *
      * @param <T> the type of elements in the iterable
+     * @param <M> the type of map to return
      * @param c the iterable to count occurrences from
      * @param mapSupplier the supplier for the map to use (e.g., TreeMap::new for sorted keys)
      * @return the map with elements as keys and occurrence counts as values
@@ -1008,11 +1095,11 @@ public final class N extends CommonUtil {
      *         key), as {@link #countBy(Iterable, Function, Supplier)} does
      * @see #frequencyMap(Iterator)
      */
-    public static <T> Map<T, Integer> frequencyMap(final Iterable<? extends T> c, final Supplier<Map<T, Integer>> mapSupplier)
+    public static <T, M extends Map<T, Integer>> M frequencyMap(final Iterable<? extends T> c, final Supplier<? extends M> mapSupplier)
             throws IllegalArgumentException, NullPointerException {
         N.checkArgNotNull(mapSupplier, cs.mapSupplier);
 
-        final Map<T, Integer> map = N.requireNonNull(mapSupplier.get(), "mapSupplier returned null");
+        final M map = N.requireNonNull(mapSupplier.get(), "mapSupplier returned null");
 
         if (isEmptyCollection(c)) {
             return map;
@@ -1020,18 +1107,38 @@ public final class N extends CommonUtil {
 
         final Multiset<T> multiset = new Multiset<>(LinkedHashMap.class);
 
-        for (final T e : c) {
-            multiset.add(e, 1);
+        if (c instanceof Multiset<? extends T> ms) {
+            // Aggregate distinct entries in O(distinct) while skipping non-positive backing-map counts
+            // and preserving the per-element add(..., 1) overflow message when merged keys exceed Integer.MAX_VALUE.
+            ms.forEach((element, occurrences) -> {
+                if (occurrences > 0) {
+                    final int current = multiset.getCount(element);
+
+                    if (occurrences > Integer.MAX_VALUE - current) {
+                        if (current < Integer.MAX_VALUE) {
+                            multiset.add(element, Integer.MAX_VALUE - current);
+                        }
+
+                        multiset.add(element, 1);
+                    } else {
+                        multiset.add(element, occurrences);
+                    }
+                }
+            });
+        } else {
+            for (final T e : c) {
+                multiset.add(e, 1);
+            }
         }
 
-        for (final Multiset.Entry<T> entry : multiset.entrySet()) {
+        multiset.forEach((element, count) -> {
             // Accumulate rather than overwrite: a map whose key equivalence is coarser than equals (a
             // case-insensitive TreeMap) merges several Multiset entries into one key, and put() kept only the
             // last count. Still exactly one put() per equals-distinct element, in first-encounter order.
             // an overflow of that accumulated count is an ArithmeticException, as in countBy (documented).
-            final Integer prev = map.get(entry.element());
-            map.put(entry.element(), prev == null ? entry.count() : Math.addExact(prev, entry.count()));
-        }
+            final Integer prev = map.get(element);
+            map.put(element, prev == null ? count : Math.addExact(prev, count));
+        });
 
         return map;
     }
@@ -1055,8 +1162,30 @@ public final class N extends CommonUtil {
      * @throws IllegalArgumentException if an element occurs more than {@code Integer.MAX_VALUE} times in the iterator.
      * @see #frequencyMap(Iterator, Supplier)
      */
+    @SuppressWarnings("unchecked")
     public static <T> Map<T, Integer> frequencyMap(final Iterator<? extends T> iterator) throws IllegalArgumentException {
-        return frequencyMap(iterator, Suppliers.ofMap());
+        if (iterator == null) {
+            return new HashMap<>();
+        }
+
+        final Map<T, MutableInt> counts = new HashMap<>();
+
+        while (iterator.hasNext()) {
+            final T e = iterator.next();
+            final MutableInt count = counts.get(e);
+
+            if (count == null) {
+                counts.put(e, MutableInt.of(1));
+            } else if (count.value() == Integer.MAX_VALUE) {
+                throw new IllegalArgumentException("Element count exceeds Integer.MAX_VALUE");
+            } else {
+                count.increment();
+            }
+        }
+
+        updateIntermediateValue(counts, MutableInt::value);
+
+        return (Map<T, Integer>) (Map<?, ?>) counts;
     }
 
     /**
@@ -1081,6 +1210,7 @@ public final class N extends CommonUtil {
      * have already been merged into one entry.</p>
      *
      * @param <T> the type of elements in the iterator
+     * @param <M> the type of map to return
      * @param iterator the iterator to count occurrences from
      * @param mapSupplier the supplier for the map to use (e.g., TreeMap::new for sorted keys)
      * @return the map with elements as keys and occurrence counts as values
@@ -1091,11 +1221,11 @@ public final class N extends CommonUtil {
      *         (a coarser key equivalence merging the counts of several elements, or a map that already holds a count for the
      *         key), as {@link #countBy(Iterator, Function, Supplier)} does
      */
-    public static <T> Map<T, Integer> frequencyMap(final Iterator<? extends T> iterator, final Supplier<Map<T, Integer>> mapSupplier)
+    public static <T, M extends Map<T, Integer>> M frequencyMap(final Iterator<? extends T> iterator, final Supplier<? extends M> mapSupplier)
             throws IllegalArgumentException, NullPointerException {
         N.checkArgNotNull(mapSupplier, cs.mapSupplier);
 
-        final Map<T, Integer> map = N.requireNonNull(mapSupplier.get(), "mapSupplier returned null");
+        final M map = N.requireNonNull(mapSupplier.get(), "mapSupplier returned null");
 
         if (iterator == null) {
             return map;
@@ -1107,14 +1237,14 @@ public final class N extends CommonUtil {
             multiset.add(iterator.next(), 1);
         }
 
-        for (final Multiset.Entry<T> entry : multiset.entrySet()) {
+        multiset.forEach((element, count) -> {
             // Accumulate rather than overwrite: a map whose key equivalence is coarser than equals (a
             // case-insensitive TreeMap) merges several Multiset entries into one key, and put() kept only the
             // last count. Still exactly one put() per equals-distinct element, in first-encounter order.
             // an overflow of that accumulated count is an ArithmeticException, as in countBy (documented).
-            final Integer prev = map.get(entry.element());
-            map.put(entry.element(), prev == null ? entry.count() : Math.addExact(prev, entry.count()));
-        }
+            final Integer prev = map.get(element);
+            map.put(element, prev == null ? count : Math.addExact(prev, count));
+        });
 
         return map;
     }
@@ -1439,20 +1569,27 @@ public final class N extends CommonUtil {
     }
 
     private static boolean probesNoneOf(final Collection<?> probed, final Collection<?> values) {
-        Collection<?> lookup = probed;
-
-        // Two lists used to cost O(n * m) List.contains scans (seconds at 50k x 50k). A List's contains is
-        // specified as o.equals(e), which a HashSet of the probed side answers with the same equals direction,
-        // so for a hashCode consistent with equals hashing it once changes only the cost. For
-        // a type whose hashCode disagrees with equals the HashSet can miss what List.contains finds, so above the
-        // threshold the answer can differ from the small-list scan and from disjoint - documented on containsAny.
+        // Two lists used to cost O(n * m) List.contains scans (seconds at 50k x 50k). When neither side is a Set,
+        // hasNoCommonElement passes the larger collection as probed and the smaller as values. Hashing the smaller
+        // side (values) keeps auxiliary memory O(min(n, m)) and preserves early exit while iterating probed. For a
+        // type whose hashCode disagrees with equals, the HashSet can miss what List.contains finds, so above the
+        // threshold the answer can differ from smaller-list scans (and, for non-standard List subclasses, from
+        // disjoint, which only hash-indexes ArrayList, LinkedList, and Arrays.asList) - documented on containsAny.
         // Sets, and any other collection, keep their own rule.
-        if (probed instanceof List && values.size() > HASH_PROBED_LIST_THRESHOLD && probed.size() > HASH_PROBED_LIST_THRESHOLD) {
-            lookup = new HashSet<>(probed);
+        if (!(probed instanceof Set) && probed instanceof List && values.size() > HASH_PROBED_LIST_THRESHOLD && probed.size() > HASH_PROBED_LIST_THRESHOLD) {
+            final Set<?> indexed = new HashSet<>(values);
+
+            for (final Object e : probed) {
+                if (indexed.contains(e)) {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         for (final Object e : values) {
-            if (safeContains(lookup, e)) {
+            if (safeContains(probed, e)) {
                 return false;
             }
         }
@@ -1474,15 +1611,15 @@ public final class N extends CommonUtil {
      * {@link Collection#containsAll(Collection)}, so {@code c}'s own notion of equality is used and a
      * {@code valuesToFind} {@code Set} with a non-{@code equals} rule (a {@code Comparator}-based
      * {@code TreeSet}, an identity set, ...) does not get a say. {@link #containsAny(Collection, Collection)}
-     * and {@link #containsNone(Collection, Collection)} go through {@link #disjoint(Collection, Collection)}
-     * instead, which lets a {@code Set} argument decide - so for such a {@code Set} the two families can
-     * legitimately disagree.
+     * and {@link #containsNone(Collection, Collection)} follow the probing rule of {@link #disjoint(Collection, Collection)}
+     * instead, which lets a {@code Set} argument decide when {@code c} is not a {@code Set} - so for such a {@code Set} the two families can
+     * legitimately disagree.</p>
      *
      * <p><b>Complexity:</b> {@link Collection#containsAll(Collection)} probes {@code c} once per element of
      * {@code valuesToFind}, stopping at the first miss. With {@code m = valuesToFind.size()} and {@code n = c.size()},
      * this takes expected {@code O(m)} time for a {@code HashSet}, {@code O(m log n)} for a {@code TreeSet},
      * and {@code O(m * n)} for an {@code ArrayList}, assuming bounded-cost hashing and comparisons.
-     * The receiver decides both the answer and the cost.
+     * The receiver decides both the answer and the cost.</p>
      *
      * <p>A probe that a collection rejects with a {@code NullPointerException} or {@code ClassCastException} (a
      * {@code null} value against {@code Set.of}/{@code List.of}, a value of a foreign type against a natural-order
@@ -1518,7 +1655,7 @@ public final class N extends CommonUtil {
      *
      * <p><b>Membership rule:</b> decided by the <i>receiver</i> - the values are wrapped in a list and handed to
      * {@link Collection#containsAll(Collection)}, so {@code c}'s own equality is used. See
-     * {@link #containsAll(Collection, Collection)} for how this differs from {@code containsAny}/{@code containsNone}.
+     * {@link #containsAll(Collection, Collection)} for how this differs from {@code containsAny}/{@code containsNone}.</p>
      *
      * <p>A probe that a collection rejects with a {@code NullPointerException} or {@code ClassCastException} (a
      * {@code null} value against {@code Set.of}/{@code List.of}, a value of a foreign type against a natural-order
@@ -1558,7 +1695,7 @@ public final class N extends CommonUtil {
      *
      * <p><b>Membership rule:</b> decided by the <i>receiver</i>, not by {@code valuesToFind}: this delegates to
      * {@link Collection#containsAll(Collection)}, so a {@code Set} with a non-{@code equals} rule does not get a
-     * say here, while {@link #containsAny(Collection, Set)} lets it decide.
+     * say here, while {@link #containsAny(Collection, Set)} lets it decide.</p>
      *
      * <p>A probe that a collection rejects with a {@code NullPointerException} or {@code ClassCastException} (a
      * {@code null} value against {@code Set.of}/{@code List.of}, a value of a foreign type against a natural-order
@@ -1597,7 +1734,7 @@ public final class N extends CommonUtil {
      * <p><b>Membership rule:</b> when {@code c} is a {@code Collection} its own equality decides (via
      * {@link Collection#containsAll(Collection)}); for any other {@code Iterable} the values are copied into a
      * {@code HashSet}, so plain element equality decides. Either way a {@code valuesToFind} {@code Set} with a
-     * non-{@code equals} rule does not get a say, unlike {@link #containsAny(Iterable, Set)}.
+     * non-{@code equals} rule does not get a say, unlike {@link #containsAny(Iterable, Set)}.</p>
      *
      * <p><b>Complexity:</b> the {@code Collection} route inherits the receiver's cost - it probes {@code c}
      * once per element of {@code valuesToFind}. With {@code m = valuesToFind.size()} and {@code n = c.size()},
@@ -1605,7 +1742,7 @@ public final class N extends CommonUtil {
      * and {@code O(m * n)} for an {@code ArrayList}, assuming bounded-cost hashing and comparisons.
      * The other route is a single pass over {@code c}. Where the receiver's own membership
      * rule is not needed, {@link #containsAll(Iterator, Collection)} on {@code c.iterator()} always takes that
-     * single-pass route.
+     * single-pass route.</p>
      *
      * <p>A probe that a collection rejects with a {@code NullPointerException} or {@code ClassCastException} (a
      * {@code null} value against {@code Set.of}/{@code List.of}, a value of a foreign type against a natural-order
@@ -1658,7 +1795,7 @@ public final class N extends CommonUtil {
      *
      * <p><b>Membership rule:</b> the values are copied into a {@code HashSet}, so plain element equality decides;
      * a {@code valuesToFind} {@code Set} with a non-{@code equals} rule does not get a say, unlike
-     * {@link #containsAny(Iterator, Set)}.
+     * {@link #containsAny(Iterator, Set)}.</p>
      *
      * @param iterator the Iterator to search in
      * @param valuesToFind the values to check for
@@ -1699,16 +1836,18 @@ public final class N extends CommonUtil {
      * A {@code valuesToFind} {@code Set} with a non-{@code equals} rule (a
      * {@code Comparator}-based {@code TreeSet}, an identity set, ...) decides when {@code c} is not a {@code Set}, while
      * {@link #containsAll(Collection, Collection)} always defers to the receiver. For such a {@code Set} the two
-     * families can legitimately disagree.
+     * families can legitimately disagree.</p>
      *
      * <p><b>Complexity:</b> a {@code Set} side is probed once per element of the other side. When neither side is
-     * a {@code Set} and the probed side is a {@code List} (whose {@code contains} is plain {@code equals}), a large
-     * enough list is copied into a {@code HashSet} once, so two lists cost {@code O(n + m)} rather than
+     * a {@code Set} and the larger side is a {@code List} (whose {@code contains} is plain {@code equals}), the smaller
+     * side is copied into a {@code HashSet} once when both sides exceed an internal size threshold (currently more than
+     * 16 elements on each side), so two lists cost {@code O(n + m)} time and {@code O(min(n, m))} space rather than
      * {@code O(n * m)}; any other non-{@code Set} collection is scanned per probe. That copy matches by
      * {@code hashCode} as well as {@code equals}: for an element type whose {@code hashCode} is inconsistent with
-     * {@code equals}, two lists beyond an internal size threshold (currently more than 16 elements on each side) can
-     * therefore get a different answer than smaller lists (probed with {@code List.contains}) and than
-     * {@link #disjoint(Collection, Collection)}; a {@code hashCode} consistent with {@code equals} makes them identical.
+     * {@code equals}, two lists beyond that threshold can therefore get a different answer than smaller lists (probed
+     * with {@code List.contains}) and, for non-standard {@code List} subclasses, than
+     * {@link #disjoint(Collection, Collection)} (which only hash-indexes {@code ArrayList}, {@code LinkedList}, and
+     * {@code Arrays.asList}); a {@code hashCode} consistent with {@code equals} makes them identical.</p>
      *
      * <p>A probe that a collection rejects with a {@code NullPointerException} or {@code ClassCastException} (a
      * {@code null} value against {@code Set.of}/{@code List.of}, a value of a foreign type against a natural-order
@@ -1744,7 +1883,7 @@ public final class N extends CommonUtil {
      * this overload arrives as a plain array of its elements. If {@code c} is a {@code Set}, its membership
      * rule still decides; otherwise ordinary collections use element equality. Pass the argument as a
      * {@code Set} to {@link #containsAny(Collection, Set)} to retain its semantics when {@code c} is not a {@code Set}.
-     * The cost rule of {@link #containsAny(Collection, Collection)} applies (the values form a {@code List}).
+     * The cost rule of {@link #containsAny(Collection, Collection)} applies (the values form a {@code List}).</p>
      *
      * <p>A probe that a collection rejects with a {@code NullPointerException} or {@code ClassCastException} (a
      * {@code null} value against {@code Set.of}/{@code List.of}, a value of a foreign type against a natural-order
@@ -1782,7 +1921,7 @@ public final class N extends CommonUtil {
      * <p><b>Membership rule:</b> this follows the probing rule of {@link #disjoint(Collection, Collection)}: if
      * {@code c} is itself a {@code Set} its rule wins, otherwise {@code valuesToFind}'s does. So an identity or
      * {@code Comparator}-based {@code valuesToFind} normally decides here, while
-     * {@link #containsAll(Collection, Set)} always defers to the receiver.
+     * {@link #containsAll(Collection, Set)} always defers to the receiver.</p>
      *
      * <p>A probe that a collection rejects with a {@code NullPointerException} or {@code ClassCastException} (a
      * {@code null} value against {@code Set.of}/{@code List.of}, a value of a foreign type against a natural-order
@@ -1813,7 +1952,7 @@ public final class N extends CommonUtil {
      * }</pre>
      *
      * <p><b>Membership rule:</b> membership is tested with {@code valuesToFind.contains(...)}, so the argument
-     * {@code Set}'s own rule decides - unlike {@link #containsAll(Iterable, Collection)}, which never lets it.
+     * {@code Set}'s own rule decides - unlike {@link #containsAll(Iterable, Collection)}, which never lets it.</p>
      *
      * <p>A probe that a collection rejects with a {@code NullPointerException} or {@code ClassCastException} (a
      * {@code null} value against {@code Set.of}/{@code List.of}, a value of a foreign type against a natural-order
@@ -1851,7 +1990,7 @@ public final class N extends CommonUtil {
      * }</pre>
      *
      * <p><b>Membership rule:</b> membership is tested with {@code valuesToFind.contains(...)}, so the argument
-     * {@code Set}'s own rule decides - unlike {@link #containsAll(Iterator, Collection)}, which never lets it.
+     * {@code Set}'s own rule decides - unlike {@link #containsAll(Iterator, Collection)}, which never lets it.</p>
      *
      * <p>A probe that a collection rejects with a {@code NullPointerException} or {@code ClassCastException} (a
      * {@code null} value against {@code Set.of}/{@code List.of}, a value of a foreign type against a natural-order
@@ -1890,7 +2029,7 @@ public final class N extends CommonUtil {
      * <p><b>Membership rule:</b> this is the exact complement of
      * {@link #containsAny(Collection, Collection)} and inherits its membership rule: a {@code Set} receiver
      * takes precedence; otherwise a {@code valuesToFind} {@code Set} decides membership, unlike
-     * {@link #containsAll(Collection, Collection)}, which always defers to the receiver.
+     * {@link #containsAll(Collection, Collection)}, which always defers to the receiver.</p>
      *
      * @param c the Collection to check
      * @param valuesToFind the values to check for absence
@@ -1920,7 +2059,7 @@ public final class N extends CommonUtil {
      * }</pre>
      *
      * <p><b>Membership rule:</b> the exact complement of {@link #containsAny(Collection, Object...)}, and it
-     * inherits that overload's rule - a {@code Set} spread into the varargs loses its own semantics.
+     * inherits that overload's rule - a {@code Set} spread into the varargs loses its own semantics.</p>
      *
      * @param c the Collection to check
      * @param valuesToFind the values to check for absence
@@ -1953,7 +2092,7 @@ public final class N extends CommonUtil {
      * }</pre>
      *
      * <p><b>Membership rule:</b> the exact complement of {@link #containsAny(Collection, Set)}, and it inherits
-     * that overload's rule - normally the argument {@code Set} decides.
+     * that overload's rule - normally the argument {@code Set} decides.</p>
      *
      * @param c the Collection to check
      * @param valuesToFind the Set of values to check for absence
@@ -1982,7 +2121,7 @@ public final class N extends CommonUtil {
      * }</pre>
      *
      * <p><b>Membership rule:</b> the exact complement of {@link #containsAny(Iterable, Set)}, and it inherits that
-     * overload's rule - the argument {@code Set} decides.
+     * overload's rule - the argument {@code Set} decides.</p>
      *
      * @param c the Iterable to check
      * @param valuesToFind the Set of values to check for absence
@@ -2011,7 +2150,7 @@ public final class N extends CommonUtil {
      * }</pre>
      *
      * <p><b>Membership rule:</b> the exact complement of {@link #containsAny(Iterator, Set)}, and it inherits that
-     * overload's rule - the argument {@code Set} decides.
+     * overload's rule - the argument {@code Set} decides.</p>
      *
      * @param iterator the Iterator to check
      * @param valuesToFind the Set of values to check for absence
@@ -2967,9 +3106,9 @@ public final class N extends CommonUtil {
 
     /**
      * Splits the total size into chunks based on the specified maximum chunk count.
-     * <br />
+     * <br>
      * The size of the chunks is larger first.
-     * <br />
+     * <br>
      * The size of returned List may be less than the specified {@code maxChunkCount} if the input {@code totalSize} is less than {@code maxChunkCount}.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2995,9 +3134,9 @@ public final class N extends CommonUtil {
 
     /**
      * Splits the total size into chunks based on the specified maximum chunk count.
-     * <br />
+     * <br>
      * The size of the chunks can be either smaller or larger first based on the flag.
-     * <br />
+     * <br>
      * The size of returned List may be less than the specified {@code maxChunkCount} if the input {@code totalSize} is less than {@code maxChunkCount}.
      *
      * <p><b>Usage Examples:</b></p>
@@ -3017,7 +3156,7 @@ public final class N extends CommonUtil {
      *         if {@code function} is {@code null}.
      * @see #splitByChunkCount(Collection, int, boolean)
      * @see Stream#splitByChunkCount(int, int, boolean, IntBiFunction)
-     * @see IntStream#splitByChunkCount(int, int, IntBinaryOperator)
+     * @see IntStream#splitByChunkCount(int, int, boolean, IntBinaryOperator)
      */
     public static <T> List<T> splitByChunkCount(final int totalSize, final int maxChunkCount, final boolean sizeSmallerFirst,
             final IntBiFunction<? extends T> function) throws IllegalArgumentException {
@@ -3031,9 +3170,9 @@ public final class N extends CommonUtil {
 
     /**
      * Splits the input collection into sub-lists based on the specified maximum chunk count.
-     * <br />
+     * <br>
      * The size of the chunks is larger first.
-     * <br />
+     * <br>
      * The size of returned List may be less than the specified {@code maxChunkCount} if the input Collection size is less than {@code maxChunkCount}.
      * Each returned chunk is an independent {@code ArrayList}; later structural changes to the source collection
      * do not invalidate or change a chunk.
@@ -3059,9 +3198,9 @@ public final class N extends CommonUtil {
 
     /**
      * Splits the input collection into sub-lists based on the specified maximum chunk count.
-     * <br />
+     * <br>
      * The size of the chunks can be either smaller or larger first based on the flag.
-     * <br />
+     * <br>
      * The size of returned List may be less than the specified {@code maxChunkCount} if the input Collection size is less than {@code maxChunkCount}.
      * Each returned chunk is an independent {@code ArrayList}; later structural changes to the source collection
      * do not invalidate or change a chunk.
@@ -3894,7 +4033,7 @@ public final class N extends CommonUtil {
      *
      * <p><b>Result component type:</b> the returned array's runtime component type is always {@code a}'s, whatever
      * {@code a}'s length - it falls back to {@code b}'s only when {@code a} itself is {@code null}. An element of
-     * {@code b} that is not assignable to that type therefore raises an {@link ArrayStoreException}.
+     * {@code b} that is not assignable to that type therefore raises an {@link ArrayStoreException}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3970,7 +4109,7 @@ public final class N extends CommonUtil {
      * first argument. A generic method that forwards fixed-arity {@code T[]} arguments - for example
      * {@code <T> T[] f(T[] a, T[] b, T[] c) { return N.concat(a, b, c); }} - passes an {@code Object[][]} (T is erased)
      * and therefore receives an {@code Object[]}, which fails with a {@code ClassCastException} at its caller; forward a
-     * typed varargs array ({@code <T> T[] f(T[]... arrays)}) or use {@link #concat(Object[], Object[])} instead.
+     * typed varargs array ({@code <T> T[] f(T[]... arrays)}) or use {@link #concat(Object[], Object[])} instead.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4646,15 +4785,18 @@ public final class N extends CommonUtil {
      *
      * @param <T> the type of the elements in the array
      * @param a the two-dimensional array to be flattened, may be {@code null} or empty
-     * @param componentType the class object representing the component type of the new array, must not be {@code null}
+     * @param componentType the class object representing the component type of the new array; must not be {@code null} or a primitive class
      * @return a one-dimensional array containing all elements in the input array.
      *         Returns an empty array if the input array is {@code null} or empty.
-     * @throws IllegalArgumentException if {@code componentType} is {@code null}, or if the combined length of the
+     * @throws IllegalArgumentException if {@code componentType} is {@code null} or a primitive class, or if the combined length of the
      *         sub-arrays exceeds the maximum array size.
      * @throws ArrayStoreException if an input element is not assignable to {@code componentType}
      * @see #flatten(Object[][])
      */
     public static <T> T[] flatten(final T[][] a, final Class<T> componentType) throws IllegalArgumentException, ArrayStoreException {
+        N.checkArgNotNull(componentType, cs.componentType);
+        N.checkArgument(!componentType.isPrimitive(), "'componentType' cannot be a primitive class: %s", componentType);
+
         if (isEmpty(a)) {
             return newArray(componentType, 0);
         }
@@ -4699,7 +4841,7 @@ public final class N extends CommonUtil {
      * @param c the two-dimensional {@code Iterable} to be flattened.
      * @return a one-dimensional List containing all elements in the input {@code Iterable}.
      *         Returns an empty List if the input {@code Iterable} is {@code null} or empty.
-     * @throws ArithmeticException if the estimated flattened size exceeds {@link Integer#MAX_VALUE}
+     * @throws ArithmeticException if the sum of the sizes of the {@code Collection} elements exceeds {@link Integer#MAX_VALUE}
      */
     public static <T> List<T> flatten(final Iterable<? extends Iterable<? extends T>> c) throws ArithmeticException {
         return flatten(c, IntFunctions.ofList());
@@ -4727,9 +4869,8 @@ public final class N extends CommonUtil {
      *         The outer iterable is traversed exactly once.
      * @throws IllegalArgumentException if {@code supplier} is {@code null}.
      * @throws NullPointerException if {@code supplier} returns {@code null}.
-     * @throws ArithmeticException if the estimated flattened size exceeds {@link Integer#MAX_VALUE}
+     * @throws ArithmeticException if the sum of the sizes of the {@code Collection} elements exceeds {@link Integer#MAX_VALUE}
      */
-    @SuppressWarnings("rawtypes")
     public static <T, C extends Collection<T>> C flatten(final Iterable<? extends Iterable<? extends T>> c, final IntFunction<? extends C> supplier)
             throws IllegalArgumentException, NullPointerException, ArithmeticException {
         N.checkArgNotNull(supplier, cs.supplier);
@@ -4743,7 +4884,7 @@ public final class N extends CommonUtil {
 
         for (final Iterable<? extends T> e : c) {
             nestedIterables.add(e);
-            count += e == null ? 0 : (e instanceof Collection ? ((Collection) e).size() : DEFAULT_SIZE_FOR_NEW_COLLECTION); //NOSONAR
+            count += getSizeOrDefault(e, 0);
         }
 
         final C ret = N.requireNonNull(supplier.apply(Numbers.toIntExact(count)), "supplier returned null");
@@ -4752,8 +4893,8 @@ public final class N extends CommonUtil {
         for (final Iterable<? extends T> e : nestedIterables) {
             if (e == null) {
                 //NOSONAR
-            } else if (e instanceof Collection) {
-                ret.addAll((Collection) e);
+            } else if (e instanceof Collection<? extends T> col) {
+                ret.addAll(col);
             } else {
                 for (final T ee : e) {
                     ret.add(ee);
@@ -4793,17 +4934,20 @@ public final class N extends CommonUtil {
 
             @Override
             public boolean hasNext() {
-                if (cur == null || !cur.hasNext()) {
-                    while (iters.hasNext()) {
-                        cur = iters.next();
+                if (cur != null && cur.hasNext()) {
+                    return true;
+                }
 
-                        if (cur != null && cur.hasNext()) {
-                            break;
-                        }
+                while (iters.hasNext()) {
+                    cur = iters.next();
+
+                    if (cur != null && cur.hasNext()) {
+                        return true;
                     }
                 }
 
-                return cur != null && cur.hasNext();
+                cur = null;
+                return false;
             }
 
             @Override
@@ -5101,6 +5245,9 @@ public final class N extends CommonUtil {
      * Returns the elements that are present in both of the specified float arrays.
      * For elements that appear multiple times, the intersection contains the lesser number of occurrences.
      *
+     * <p>Elements are compared by {@link Float#compare(float, float)}, so {@code NaN} matches {@code NaN}
+     * and {@code -0.0f} is distinct from {@code +0.0f}.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * float[] a = {1.0f, 2.0f, 2.0f, 3.0f, 4.0f};
@@ -5133,6 +5280,9 @@ public final class N extends CommonUtil {
      * Returns the elements that are present in both of the specified double arrays.
      * For elements that appear multiple times, the intersection contains the lesser number of occurrences.
      *
+     * <p>Elements are compared by {@link Double#compare(double, double)}, so {@code NaN} matches {@code NaN}
+     * and {@code -0.0} is distinct from {@code +0.0}.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * double[] a = {1.0, 2.0, 2.0, 3.0, 4.0};
@@ -5164,7 +5314,7 @@ public final class N extends CommonUtil {
     /**
      * Returns the elements that are present in both of the specified arrays.
      * For elements that appear multiple times, the intersection contains the lesser number of occurrences.
-     * <br />
+     * <br>
      * Note: unlike the primitive overloads (e.g. {@link #intersection(int[], int[])}), which return an array,
      * this overload returns a {@code List}.
      *
@@ -5194,12 +5344,51 @@ public final class N extends CommonUtil {
             return new ArrayList<>();
         }
 
+        if (a.length < b.length) {
+            final Multiset<Object> aNeeded = Multiset.of(a);
+            final Multiset<Object> matched = new Multiset<>();
+            int matchedCount = 0;
+
+            for (final Object e : b) {
+                if (aNeeded.remove(e)) {
+                    matched.add(e);
+                    matchedCount++;
+
+                    if (aNeeded.isEmpty()) {
+                        break;
+                    }
+                }
+            }
+
+            if (matchedCount == 0) {
+                return new ArrayList<>();
+            }
+
+            final List<T> result = new ArrayList<>(matchedCount);
+
+            for (final T e : a) {
+                if (matched.remove(e)) {
+                    result.add(e);
+
+                    if (matched.isEmpty()) {
+                        break;
+                    }
+                }
+            }
+
+            return result;
+        }
+
         final Multiset<?> bOccurrences = Multiset.of(b);
         final List<T> result = new ArrayList<>(min(9, a.length, b.length));
 
         for (final T e : a) {
             if (bOccurrences.remove(e)) {
                 result.add(e);
+
+                if (bOccurrences.isEmpty()) {
+                    break;
+                }
             }
         }
 
@@ -5238,13 +5427,55 @@ public final class N extends CommonUtil {
             return new ArrayList<>();
         }
 
+        final int sizeA = a.size();
+        final int sizeB = b.size();
+
+        if (sizeA < sizeB) {
+            final Multiset<Object> aNeeded = Multiset.create(a);
+            final Multiset<Object> matched = new Multiset<>();
+            int matchedCount = 0;
+
+            for (final Object e : b) {
+                if (aNeeded.remove(e)) {
+                    matched.add(e);
+                    matchedCount++;
+
+                    if (aNeeded.isEmpty()) {
+                        break;
+                    }
+                }
+            }
+
+            if (matchedCount == 0) {
+                return new ArrayList<>();
+            }
+
+            final List<T> result = new ArrayList<>(matchedCount);
+
+            for (final T e : a) {
+                if (matched.remove(e)) {
+                    result.add(e);
+
+                    if (matched.isEmpty()) {
+                        break;
+                    }
+                }
+            }
+
+            return result;
+        }
+
         final Multiset<Object> bOccurrences = Multiset.create(b);
 
-        final List<T> result = new ArrayList<>(min(9, a.size(), b.size()));
+        final List<T> result = new ArrayList<>(min(9, sizeA, sizeB));
 
         for (final T e : a) {
             if (bOccurrences.remove(e)) {
                 result.add(e);
+
+                if (bOccurrences.isEmpty()) {
+                    break;
+                }
             }
         }
 
@@ -5298,12 +5529,8 @@ public final class N extends CommonUtil {
         final Iterator<? extends Collection<? extends T>> iter = c.iterator();
         List<T> result = intersection(iter.next(), iter.next());
 
-        while (iter.hasNext()) {
+        while (iter.hasNext() && !result.isEmpty()) {
             result = intersection(result, iter.next());
-
-            if (result.size() == 0) {
-                break;
-            }
         }
 
         return result;
@@ -5311,7 +5538,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new Dataset containing rows present in both datasets.
-     * <br />
+     * <br>
      * Matching uses all common columns between {@code a} and {@code b}.
      * Duplicate rows are preserved; the result keeps the minimum occurrence count from the two datasets.
      * The result keeps the column set and column order of {@code a}.
@@ -5356,11 +5583,11 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new Dataset containing rows present in both datasets.
-     * <br />
+     * <br>
      * Matching uses all common columns between {@code a} and {@code b}.
      * Duplicate rows are preserved; the result keeps the minimum occurrence count from the two datasets.
      * The result keeps the column set and column order of {@code a}.
-     * <br />
+     * <br>
      * If {@code requiresSameColumns} is {@code true}, both Datasets must have identical column names.
      * If {@code requiresSameColumns} is {@code false}, the Datasets can differ as long as they share at least one common column.
      *
@@ -5406,7 +5633,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new Dataset containing rows present in both datasets.
-     * <br />
+     * <br>
      * Matching uses only the specified {@code keyColumnNames}.
      * Duplicate rows are preserved; the result keeps the minimum occurrence count from the two datasets.
      * The result keeps the column set and column order of {@code a}.
@@ -5436,10 +5663,10 @@ public final class N extends CommonUtil {
      *
      * @param a the first Dataset to find common rows with.
      * @param b the second Dataset to find common rows with.
-     * @param keyColumnNames the column names to use for matching rows between Datasets. Must not be {@code null} or empty.
+     * @param keyColumnNames the column names to use for matching rows between Datasets. Must not be {@code null}, empty, or contain duplicates.
      * @return a new Dataset containing rows whose key column values appear in both Datasets, with duplicates handled by minimum occurrences.
      * @throws IllegalArgumentException if any of the specified Datasets is {@code null}, or if
-     *         {@code keyColumnNames} is {@code null} or empty, or if any specified key column is missing from
+     *         {@code keyColumnNames} is {@code null}, empty, or contains duplicate column names, or if any specified key column is missing from
      *         {@code a} or from {@code b}.
      * @see #intersection(Dataset, Dataset)
      * @see #intersection(Dataset, Dataset, boolean)
@@ -5453,11 +5680,11 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new Dataset containing rows present in both datasets.
-     * <br />
+     * <br>
      * Matching uses only the specified {@code keyColumnNames}.
      * Duplicate rows are preserved; the result keeps the minimum occurrence count from the two datasets.
      * The result keeps the column set and column order of {@code a}.
-     * <br />
+     * <br>
      * If {@code requiresSameColumns} is {@code true}, both Datasets must have identical column names.
      * If {@code requiresSameColumns} is {@code false}, the Datasets can differ as long as the specified key columns exist in both.
      *
@@ -5486,11 +5713,11 @@ public final class N extends CommonUtil {
      *
      * @param a the first Dataset to find common rows with.
      * @param b the second Dataset to find common rows with.
-     * @param keyColumnNames the column names to use for matching rows between Datasets. Must not be {@code null} or empty.
+     * @param keyColumnNames the column names to use for matching rows between Datasets. Must not be {@code null}, empty, or contain duplicates.
      * @param requiresSameColumns a boolean that indicates whether both Datasets should have the same columns.
      * @return a new Dataset containing rows whose key column values appear in both Datasets, with duplicates handled by minimum occurrences.
      * @throws IllegalArgumentException if any of the specified Datasets is {@code null}, or if
-     *         {@code keyColumnNames} is {@code null} or empty, or if any specified key column is missing from
+     *         {@code keyColumnNames} is {@code null}, empty, or contains duplicate column names, or if any specified key column is missing from
      *         {@code a} or from {@code b}, or if {@code requiresSameColumns} is {@code true} and the Datasets do not have the same
      *         columns.
      * @see #intersection(Dataset, Dataset)
@@ -5508,7 +5735,7 @@ public final class N extends CommonUtil {
      * Removes or retains matching row occurrences after validating the two Dataset schemas.
      *
      * @throws IllegalArgumentException if {@code a} or {@code b} is {@code null}, {@code keyColumnNames} is
-     *         {@code null} or empty or names a missing column, or {@code requiresSameColumns} is {@code true}
+     *         {@code null}, empty, contains duplicate column names, or names a missing column, or {@code requiresSameColumns} is {@code true}
      *         and the Datasets have different columns
      */
     private static Dataset removeOccurrences(final Dataset a, final Dataset b, final Collection<String> keyColumnNames, final boolean requiresSameColumns,
@@ -5519,24 +5746,34 @@ public final class N extends CommonUtil {
         checkColumnNames(a, b, keyColumnNames, requiresSameColumns);
 
         final int newColumnCount = a.columnCount();
+        final List<String> newColumnNameList = new ArrayList<>(a.columnNames());
+        final List<List<Object>> newColumnList = new ArrayList<>(newColumnCount);
+
+        final int size = a.size();
+        // Evaluate b.size() before returning early on an empty 'a' so an invalidated slice 'b' still throws ConcurrentModificationException.
+        final int otherSize = b.size();
+
+        if (size == 0) {
+            for (int i = 0; i < newColumnCount; i++) {
+                newColumnList.add(new ArrayList<>());
+            }
+
+            return RowDataset.fromOwnedColumns(newColumnNameList, newColumnList);
+        }
+
+        if (otherSize == 0) {
+            for (int i = 0; i < newColumnCount; i++) {
+                newColumnList.add(retain ? new ArrayList<>() : new ArrayList<>(a.getColumn(i)));
+            }
+
+            return RowDataset.fromOwnedColumns(newColumnNameList, newColumnList);
+        }
 
         final List<List<Object>> columnListA = new ArrayList<>(newColumnCount);
 
         for (int columnIndex = 0; columnIndex < newColumnCount; columnIndex++) {
             columnListA.add(a.getColumn(columnIndex));
-        }
-
-        final List<String> newColumnNameList = new ArrayList<>(a.columnNames());
-        final List<List<Object>> newColumnList = new ArrayList<>(newColumnCount);
-
-        for (int i = 0; i < newColumnCount; i++) {
             newColumnList.add(new ArrayList<>());
-        }
-
-        final int size = a.size();
-
-        if (size == 0) {
-            return RowDataset.fromOwnedColumns(newColumnNameList, newColumnList);
         }
 
         final int commonColumnCount = keyColumnNames.size();
@@ -5556,7 +5793,15 @@ public final class N extends CommonUtil {
             final List<Object> keyColumn = columnListA.get(keyColumnIndex);
 
             for (int rowIndex = 0; rowIndex < size; rowIndex++) {
-                if ((rowKeySet.remove(hashKey(keyColumn.get(rowIndex)), 1) > 0) == retain) {
+                if (rowKeySet.isEmpty()) {
+                    if (retain) {
+                        break;
+                    }
+
+                    for (int i = 0; i < newColumnCount; i++) {
+                        newColumnList.get(i).add(columnListA.get(i).get(rowIndex));
+                    }
+                } else if ((rowKeySet.remove(hashKey(keyColumn.get(rowIndex)), 1) > 0) == retain) {
                     for (int i = 0; i < newColumnCount; i++) {
                         newColumnList.get(i).add(columnListA.get(i).get(rowIndex));
                     }
@@ -5573,13 +5818,12 @@ public final class N extends CommonUtil {
             }
 
             final Multiset<Wrapper<Object[]>> rowKeySet = new Multiset<>();
-
             Object[] scratchRow = null;
 
             try {
                 Wrapper<Object[]> rowWrapper = null;
 
-                for (int rowIndex = 0, otherSize = b.size(); rowIndex < otherSize; rowIndex++) {
+                for (int rowIndex = 0; rowIndex < otherSize; rowIndex++) {
                     if (scratchRow == null) {
                         // A plain array rather than a pooled one: every new key is kept by rowKeySet. Taking each key from
                         // Objectory and recycling each one afterwards cost two global pool-lock round trips per distinct key.
@@ -5597,28 +5841,36 @@ public final class N extends CommonUtil {
                     }
                 }
 
-                if (scratchRow != null) {
-                    Objectory.recycle(scratchRow);
-                    scratchRow = null;
-                }
-
                 final List<Object>[] keyColumns = new List[commonColumnCount];
 
                 for (int i = 0; i < commonColumnCount; i++) {
                     keyColumns[i] = columnListA.get(keyColumnIndexes[i]);
                 }
 
-                scratchRow = Objectory.createObjectArray(commonColumnCount);
-                rowWrapper = Wrapper.of(scratchRow);
+                // Reuse any unowned scratchRow left over from the b loop instead of recycling and re-borrowing it.
+                if (scratchRow == null) {
+                    scratchRow = Objectory.createObjectArray(commonColumnCount);
+                    rowWrapper = Wrapper.of(scratchRow);
+                }
 
                 for (int rowIndex = 0; rowIndex < size; rowIndex++) {
-                    for (int i = 0; i < commonColumnCount; i++) {
-                        scratchRow[i] = keyColumns[i].get(rowIndex);
-                    }
+                    if (rowKeySet.isEmpty()) {
+                        if (retain) {
+                            break;
+                        }
 
-                    if ((rowKeySet.remove(rowWrapper, 1) > 0) == retain) {
                         for (int i = 0; i < newColumnCount; i++) {
                             newColumnList.get(i).add(columnListA.get(i).get(rowIndex));
+                        }
+                    } else {
+                        for (int i = 0; i < commonColumnCount; i++) {
+                            scratchRow[i] = keyColumns[i].get(rowIndex);
+                        }
+
+                        if ((rowKeySet.remove(rowWrapper, 1) > 0) == retain) {
+                            for (int i = 0; i < newColumnCount; i++) {
+                                newColumnList.get(i).add(columnListA.get(i).get(rowIndex));
+                            }
                         }
                     }
                 }
@@ -5635,12 +5887,13 @@ public final class N extends CommonUtil {
     /**
      * Validates the matching columns of two non-null Datasets.
      *
-     * @throws IllegalArgumentException if {@code keyColumnNames} is {@code null} or empty or names a column missing
-     *         from either Dataset, or {@code requiresSameColumns} is {@code true} and their columns differ
+     * @throws IllegalArgumentException if {@code keyColumnNames} is {@code null}, empty, contains duplicate column names,
+     *         or names a column missing from either Dataset, or {@code requiresSameColumns} is {@code true} and their columns differ
      */
     private static void checkColumnNames(final Dataset a, final Dataset b, final Collection<String> keyColumnNames, final boolean requiresSameColumns)
             throws IllegalArgumentException {
         N.checkArgNotEmpty(keyColumnNames, cs.keyColumnNames);
+        N.checkArgument(!containsDuplicates(keyColumnNames), "Duplicated column names in keyColumnNames: {}", keyColumnNames);
 
         final List<String> columnNameListA = a.columnNames();
         final List<String> columnNameListB = b.columnNames();
@@ -5649,7 +5902,8 @@ public final class N extends CommonUtil {
 
         N.checkArgument(b.containsAllColumns(keyColumnNames), "B Dataset={} does not contain all keyColumnNames={}", columnNameListB, keyColumnNames);
 
-        if (requiresSameColumns && !(columnNameListA.size() == columnNameListB.size() && new HashSet<>(columnNameListA).containsAll(columnNameListB))) {
+        if (requiresSameColumns
+                && !(columnNameListA.size() == columnNameListB.size() && a.containsAllColumns(columnNameListB) && b.containsAllColumns(columnNameListA))) {
             throw new IllegalArgumentException("These two Datasets do not have the same column names: " + columnNameListA + ", " + columnNameListB);
         }
     }
@@ -5697,7 +5951,7 @@ public final class N extends CommonUtil {
      * }</pre>
      *
      * <p>Unlike {@link #removeAll(boolean[], boolean[])} which removes all occurrences of elements found in the second array,
-     * this method considers the count of occurrences, excluding only as many as found in the second array.
+     * this method considers the count of occurrences, excluding only as many as found in the second array.</p>
      *
      * @param a the first boolean array, elements from this array will be in the result if they don't appear in b
      * @param b the second boolean array, elements from this array will be removed from a
@@ -5742,7 +5996,7 @@ public final class N extends CommonUtil {
      * }</pre>
      *
      * <p>Unlike {@link #removeAll(char[], char[])} which removes all occurrences of elements found in the second array,
-     * this method considers the count of occurrences, excluding only as many as found in the second array.
+     * this method considers the count of occurrences, excluding only as many as found in the second array.</p>
      *
      * @param a the first char array, elements from this array will be in the result if they don't appear in b
      * @param b the second char array, elements from this array will be removed from a
@@ -5787,7 +6041,7 @@ public final class N extends CommonUtil {
      * }</pre>
      *
      * <p>Unlike {@link #removeAll(byte[], byte[])} which removes all occurrences of elements found in the second array,
-     * this method considers the count of occurrences, excluding only as many as found in the second array.
+     * this method considers the count of occurrences, excluding only as many as found in the second array.</p>
      *
      * @param a the first byte array, elements from this array will be in the result if they don't appear in b
      * @param b the second byte array, elements from this array will be removed from a
@@ -5832,7 +6086,7 @@ public final class N extends CommonUtil {
      * }</pre>
      *
      * <p>Unlike {@link #removeAll(short[], short[])} which removes all occurrences of elements found in the second array,
-     * this method considers the count of occurrences, excluding only as many as found in the second array.
+     * this method considers the count of occurrences, excluding only as many as found in the second array.</p>
      *
      * @param a the first short array, elements from this array will be in the result if they don't appear in b
      * @param b the second short array, elements from this array will be removed from a
@@ -5877,7 +6131,7 @@ public final class N extends CommonUtil {
      * }</pre>
      *
      * <p>Unlike {@link #removeAll(int[], int[])} which removes all occurrences of elements found in the second array,
-     * this method considers the count of occurrences, excluding only as many as found in the second array.
+     * this method considers the count of occurrences, excluding only as many as found in the second array.</p>
      *
      * @param a the first int array, elements from this array will be in the result if they don't appear in b
      * @param b the second int array, elements from this array will be removed from a
@@ -5921,7 +6175,7 @@ public final class N extends CommonUtil {
      * }</pre>
      *
      * <p>Unlike {@link #removeAll(long[], long[])} which removes all occurrences of elements found in the second array,
-     * this method considers the count of occurrences, excluding only as many as found in the second array.
+     * this method considers the count of occurrences, excluding only as many as found in the second array.</p>
      *
      * @param a the first long array, elements from this array will be in the result if they don't appear in b
      * @param b the second long array, elements from this array will be removed from a
@@ -5965,8 +6219,11 @@ public final class N extends CommonUtil {
      *
      * }</pre>
      *
+     * <p>Elements are compared by {@link Float#compare(float, float)}, so {@code NaN} matches {@code NaN}
+     * and {@code -0.0f} is distinct from {@code +0.0f}.</p>
+     *
      * <p>Unlike {@link #removeAll(float[], float[])} which removes all occurrences of elements found in the second array,
-     * this method considers the count of occurrences, excluding only as many as found in the second array.
+     * this method considers the count of occurrences, excluding only as many as found in the second array.</p>
      *
      * @param a the first float array, elements from this array will be in the result if they don't appear in b
      * @param b the second float array, elements from this array will be removed from a
@@ -6010,8 +6267,11 @@ public final class N extends CommonUtil {
      *
      * }</pre>
      *
+     * <p>Elements are compared by {@link Double#compare(double, double)}, so {@code NaN} matches {@code NaN}
+     * and {@code -0.0} is distinct from {@code +0.0}.</p>
+     *
      * <p>Unlike {@link #removeAll(double[], double[])} which removes all occurrences of elements found in the second array,
-     * this method considers the count of occurrences, excluding only as many as found in the second array.
+     * this method considers the count of occurrences, excluding only as many as found in the second array.</p>
      *
      * @param a the first double array, elements from this array will be in the result if they don't appear in b
      * @param b the second double array, elements from this array will be removed from a
@@ -6040,7 +6300,7 @@ public final class N extends CommonUtil {
     /**
      * Returns the elements in the first array that are not present in the second array,
      * considering the number of occurrences of each element.
-     * <br />
+     * <br>
      * Note: unlike the primitive overloads (e.g. {@link #difference(int[], int[])}), which return an array,
      * this overload returns a {@code List}.
      *
@@ -6051,7 +6311,7 @@ public final class N extends CommonUtil {
      * List<String> result = N.difference(a, b);   // returns ["B", "C", "D"]
      * }</pre>
      *
-     * <p>Note: Unlike {@link #removeAll(Object[], Object[])}, this method considers occurrence counts, excluding only as many as found in the second array.
+     * <p>Note: Unlike {@link #removeAll(Object[], Object[])}, this method considers occurrence counts, excluding only as many as found in the second array.</p>
      *
      * @param <T> the type of the elements in the first array
      * @param a the first array
@@ -6097,7 +6357,7 @@ public final class N extends CommonUtil {
      * List<String> result = N.difference(a, b);   // returns ["B", "C", "D"]
      * }</pre>
      *
-     * <p>Note: Unlike {@link Collection#removeAll(Collection)}, this method considers occurrence counts, excluding only as many as found in the second collection.
+     * <p>Note: Unlike {@link Collection#removeAll(Collection)}, this method considers occurrence counts, excluding only as many as found in the second collection.</p>
      *
      * @param <T> the type of elements in the first collection
      * @param a the first collection
@@ -6133,7 +6393,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new Dataset with rows from {@code a} that do not appear in {@code b}, using multiset semantics.
-     * <br />
+     * <br>
      * The comparison uses all common columns between the two Datasets.
      * Duplicate rows are preserved; each match in {@code b} removes one occurrence from {@code a}.
      * The result keeps the column set and column order of {@code a}.
@@ -6176,11 +6436,11 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new Dataset with rows from {@code a} that do not appear in {@code b}, using multiset semantics.
-     * <br />
+     * <br>
      * The comparison uses all common columns between the two Datasets.
      * Duplicate rows are preserved; each match in {@code b} removes one occurrence from {@code a}.
      * The result keeps the column set and column order of {@code a}.
-     * <br />
+     * <br>
      * If {@code requiresSameColumns} is {@code true}, both Datasets must have identical column names.
      * If {@code requiresSameColumns} is {@code false}, the Datasets can differ as long as they share at least one common column.
      *
@@ -6224,7 +6484,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new Dataset with rows from {@code a} that do not appear in {@code b}, using multiset semantics.
-     * <br />
+     * <br>
      * The comparison uses only the specified {@code keyColumnNames}.
      * Duplicate rows are preserved; each match in {@code b} removes one occurrence from {@code a}.
      * The result keeps the column set and column order of {@code a}.
@@ -6252,10 +6512,10 @@ public final class N extends CommonUtil {
      *
      * @param a the first Dataset to compare.
      * @param b the second Dataset to compare.
-     * @param keyColumnNames the column names to use for matching rows between Datasets. Must not be {@code null} or empty.
+     * @param keyColumnNames the column names to use for matching rows between Datasets. Must not be {@code null}, empty, or contain duplicates.
      * @return a new Dataset containing rows present in {@code a} but not in {@code b}, based on the specified key columns and considering occurrences.
      * @throws IllegalArgumentException if any of the specified Datasets is {@code null}, or if
-     *         {@code keyColumnNames} is {@code null} or empty, or if any specified key column is missing from
+     *         {@code keyColumnNames} is {@code null}, empty, or contains duplicate column names, or if any specified key column is missing from
      *         {@code a} or from {@code b}.
      * @see #difference(Dataset, Dataset)
      * @see #difference(Dataset, Dataset, boolean)
@@ -6269,11 +6529,11 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new Dataset with rows from {@code a} that do not appear in {@code b}, using multiset semantics.
-     * <br />
+     * <br>
      * The comparison uses only the specified {@code keyColumnNames}.
      * Duplicate rows are preserved; each match in {@code b} removes one occurrence from {@code a}.
      * The result keeps the column set and column order of {@code a}.
-     * <br />
+     * <br>
      * If {@code requiresSameColumns} is {@code true}, both Datasets must have identical column names.
      * If {@code requiresSameColumns} is {@code false}, the Datasets can differ as long as the specified key columns exist in both.
      *
@@ -6300,11 +6560,11 @@ public final class N extends CommonUtil {
      *
      * @param a the first Dataset to compare.
      * @param b the second Dataset to compare.
-     * @param keyColumnNames the column names to use for matching rows between Datasets. Must not be {@code null} or empty.
+     * @param keyColumnNames the column names to use for matching rows between Datasets. Must not be {@code null}, empty, or contain duplicates.
      * @param requiresSameColumns a boolean that indicates whether both Datasets should have the same columns.
      * @return a new Dataset containing rows present in {@code a} but not in {@code b}, based on the specified key columns and considering occurrences.
      * @throws IllegalArgumentException if any of the specified Datasets is {@code null}, or if
-     *         {@code keyColumnNames} is {@code null} or empty, or if any specified key column is missing from
+     *         {@code keyColumnNames} is {@code null}, empty, or contains duplicate column names, or if any specified key column is missing from
      *         {@code a} or from {@code b}, or if {@code requiresSameColumns} is {@code true} and the two Datasets don't have the same
      *         columns.
      * @see #difference(Dataset, Dataset)
@@ -6338,12 +6598,12 @@ public final class N extends CommonUtil {
      * }</pre>
      *
      * <p>This method effectively combines the differences between both arrays in both directions,
-     * returning elements with different numbers of occurrences in each array.
+     * returning elements with different numbers of occurrences in each array.</p>
      *
      * <p><b>Result order:</b> {@code a}'s surplus occurrences in encounter order, followed by {@code b}'s surplus
-     * values taken from {@code b}'s <i>first</i> occurrences, so {@code symmetricDifference({1}, {1, 2, 1})} is
-     * {@code {1, 2}}, whereas {@code difference(b, a)} and the object overloads keep {@code b}'s last occurrences
-     * ({@code {2, 1}}). Only the order is affected, as equal primitive values are indistinguishable.</p>
+     * values taken from {@code b}'s <i>first</i> occurrences, so {@code symmetricDifference(new boolean[] {true}, new boolean[] {true, false, true})} is
+     * {@code {true, false}}, whereas {@code difference(b, a)} and the object overloads keep {@code b}'s last occurrences
+     * ({@code {false, true}}). Only the order is affected, as equal primitive values are indistinguishable.</p>
      *
      * @param a the first boolean array
      * @param b the second boolean array
@@ -6379,9 +6639,9 @@ public final class N extends CommonUtil {
      * }</pre>
      *
      * <p><b>Result order:</b> {@code a}'s surplus occurrences in encounter order, followed by {@code b}'s surplus
-     * values taken from {@code b}'s <i>first</i> occurrences, so {@code symmetricDifference({1}, {1, 2, 1})} is
-     * {@code {1, 2}}, whereas {@code difference(b, a)} and the object overloads keep {@code b}'s last occurrences
-     * ({@code {2, 1}}). Only the order is affected, as equal primitive values are indistinguishable.</p>
+     * values taken from {@code b}'s <i>first</i> occurrences, so {@code symmetricDifference(new char[] {'a'}, new char[] {'a', 'b', 'a'})} is
+     * {@code {'a', 'b'}}, whereas {@code difference(b, a)} and the object overloads keep {@code b}'s last occurrences
+     * ({@code {'b', 'a'}}). Only the order is affected, as equal primitive values are indistinguishable.</p>
      *
      * @param a the first array
      * @param b the second array
@@ -6553,10 +6813,14 @@ public final class N extends CommonUtil {
      * // returns {2.0f, 3.0f, 4.0f, 5.0f}
      * }</pre>
      *
+     * <p>Elements are compared by {@link Float#compare(float, float)}, so {@code NaN} matches {@code NaN}
+     * and {@code -0.0f} is distinct from {@code +0.0f}.</p>
+     *
      * <p><b>Result order:</b> {@code a}'s surplus occurrences in encounter order, followed by {@code b}'s surplus
-     * values taken from {@code b}'s <i>first</i> occurrences, so {@code symmetricDifference({1}, {1, 2, 1})} is
-     * {@code {1, 2}}, whereas {@code difference(b, a)} and the object overloads keep {@code b}'s last occurrences
-     * ({@code {2, 1}}). Only the order is affected, as equal primitive values are indistinguishable.</p>
+     * values taken from {@code b}'s <i>first</i> occurrences, so {@code symmetricDifference(new float[] {1.0f}, new float[] {1.0f, 2.0f, 1.0f})} is
+     * {@code {1.0f, 2.0f}}, whereas {@code difference(b, a)} and the object overloads keep {@code b}'s last occurrences
+     * ({@code {2.0f, 1.0f}}). Only the order is affected (aside from distinct {@code NaN} bit patterns, values equal by
+     * {@link Float#compare(float, float)} have identical bit representations).</p>
      *
      * @param a the first array
      * @param b the second array
@@ -6588,10 +6852,14 @@ public final class N extends CommonUtil {
      * // returns {2.0, 3.0, 4.0, 5.0}
      * }</pre>
      *
+     * <p>Elements are compared by {@link Double#compare(double, double)}, so {@code NaN} matches {@code NaN}
+     * and {@code -0.0} is distinct from {@code +0.0}.</p>
+     *
      * <p><b>Result order:</b> {@code a}'s surplus occurrences in encounter order, followed by {@code b}'s surplus
-     * values taken from {@code b}'s <i>first</i> occurrences, so {@code symmetricDifference({1}, {1, 2, 1})} is
-     * {@code {1, 2}}, whereas {@code difference(b, a)} and the object overloads keep {@code b}'s last occurrences
-     * ({@code {2, 1}}). Only the order is affected, as equal primitive values are indistinguishable.</p>
+     * values taken from {@code b}'s <i>first</i> occurrences, so {@code symmetricDifference(new double[] {1.0}, new double[] {1.0, 2.0, 1.0})} is
+     * {@code {1.0, 2.0}}, whereas {@code difference(b, a)} and the object overloads keep {@code b}'s last occurrences
+     * ({@code {2.0, 1.0}}). Only the order is affected (aside from distinct {@code NaN} bit patterns, values equal by
+     * {@link Double#compare(double, double)} have identical bit representations).</p>
      *
      * @param a the first array
      * @param b the second array
@@ -6614,7 +6882,7 @@ public final class N extends CommonUtil {
      * Returns the elements present in either array but not in both, considering occurrence counts.
      * Returns an empty list if both arrays are {@code null} or empty.
      * Returns a list of all elements from the non-empty array if the other is {@code null} or empty.
-     * <br />
+     * <br>
      * Note: unlike the primitive overloads (e.g. {@link #symmetricDifference(int[], int[])}), which return an array,
      * this overload returns a {@code List}.
      *
@@ -6733,7 +7001,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new Dataset containing rows present in exactly one of the two datasets.
-     * <br />
+     * <br>
      * This is the symmetric difference using multiset semantics: shared rows cancel out by the minimum
      * occurrence count across the two sources.
      * The comparison uses all common columns between the two Datasets.
@@ -6779,14 +7047,14 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new Dataset containing rows present in exactly one of the two datasets.
-     * <br />
+     * <br>
      * This is the symmetric difference using multiset semantics: shared rows cancel out by the minimum
      * occurrence count across the two sources.
      * The comparison uses all common columns between the two Datasets.
      * Duplicate rows are preserved.
      * The result includes the union of columns from both Datasets, with {@code null} for columns missing
      * in one of the sources.
-     * <br />
+     * <br>
      * If {@code requiresSameColumns} is {@code true}, both Datasets must have identical column names.
      * If {@code requiresSameColumns} is {@code false}, the Datasets can differ as long as they share at least one common column.
      *
@@ -6830,7 +7098,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new Dataset containing rows present in exactly one of the two datasets.
-     * <br />
+     * <br>
      * This is the symmetric difference using multiset semantics: shared rows cancel out by the minimum
      * occurrence count across the two sources.
      * The comparison uses only the specified {@code keyColumnNames}.
@@ -6862,10 +7130,10 @@ public final class N extends CommonUtil {
      *
      * @param a the first Dataset to find symmetric difference with.
      * @param b the second Dataset to find symmetric difference with.
-     * @param keyColumnNames the column names to use for matching rows between Datasets. Must not be {@code null} or empty.
+     * @param keyColumnNames the column names to use for matching rows between Datasets. Must not be {@code null}, empty, or contain duplicates.
      * @return a new Dataset containing rows that are present in either the first Dataset or the second Dataset, but not in both, based on the specified key columns and considering the number of occurrences.
      * @throws IllegalArgumentException if any of the specified Datasets is {@code null}, or if
-     *         {@code keyColumnNames} is {@code null} or empty, or if any specified key column is missing from
+     *         {@code keyColumnNames} is {@code null}, empty, or contains duplicate column names, or if any specified key column is missing from
      *         {@code a} or from {@code b}.
      * @see #symmetricDifference(Dataset, Dataset)
      * @see #symmetricDifference(Dataset, Dataset, boolean)
@@ -6879,14 +7147,14 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new Dataset containing rows present in exactly one of the two datasets.
-     * <br />
+     * <br>
      * This is the symmetric difference using multiset semantics: shared rows cancel out by the minimum
      * occurrence count across the two sources.
      * The comparison uses only the specified {@code keyColumnNames}.
      * Duplicate rows are preserved.
      * The result includes the union of columns from both Datasets, with {@code null} for columns missing
      * in one of the sources.
-     * <br />
+     * <br>
      * If {@code requiresSameColumns} is {@code true}, both Datasets must have identical column names.
      * If {@code requiresSameColumns} is {@code false}, the Datasets can differ as long as the specified key columns exist in both.
      *
@@ -6915,11 +7183,11 @@ public final class N extends CommonUtil {
      *
      * @param a the first Dataset to find symmetric difference with.
      * @param b the second Dataset to find symmetric difference with.
-     * @param keyColumnNames the column names to use for matching rows between Datasets. Must not be {@code null} or empty.
+     * @param keyColumnNames the column names to use for matching rows between Datasets. Must not be {@code null}, empty, or contain duplicates.
      * @param requiresSameColumns a boolean that indicates whether both Datasets should have the same columns.
      * @return a new Dataset containing rows that are present in either the first Dataset or the second Dataset, but not in both, based on the specified key columns and considering the number of occurrences.
      * @throws IllegalArgumentException if any of the specified Datasets is {@code null}, or if
-     *         {@code keyColumnNames} is {@code null} or empty, or if any specified key column is missing from
+     *         {@code keyColumnNames} is {@code null}, empty, or contains duplicate column names, or if any specified key column is missing from
      *         {@code a} or from {@code b}, or if {@code requiresSameColumns} is {@code true} and the two Datasets don't have the same
      *         columns.
      * @see #symmetricDifference(Dataset, Dataset)
@@ -7016,14 +7284,16 @@ public final class N extends CommonUtil {
             }
         }
 
-        final Map<Object, MutableInt> map = new HashMap<>();
+        final Map<Object, MutableInt> map = smallest instanceof Set ? newHashMap(smallest.size()) : new HashMap<>();
 
         //noinspection DataFlowIssue
         for (final Object e : smallest) {
-            map.put(e, new MutableInt(1));
+            map.computeIfAbsent(e, k -> MutableInt.of(1));
         }
 
+        final boolean preserveOrder = first instanceof List || first instanceof LinkedHashSet;
         int cnt = 1;
+        int matched = map.size();
         MutableInt val = null;
         boolean skippedSmallest = false;
 
@@ -7033,21 +7303,25 @@ public final class N extends CommonUtil {
                 continue;
             }
 
+            matched = 0;
+
             for (final Object e : ec) {
                 val = map.get(e);
 
-                if ((val == null) || (val.value() < cnt)) {
-                    // do nothing.
-                } else if (val.value() == cnt) {
+                if (val != null && val.value() == cnt) {
                     val.increment();
+                    matched++;
                 }
+            }
+
+            if (matched == 0) {
+                return preserveOrder ? newLinkedHashSet() : newHashSet();
             }
 
             cnt++;
         }
 
-        final boolean preserveOrder = first instanceof List || first instanceof LinkedHashSet;
-        final Set<T> result = preserveOrder ? newLinkedHashSet(map.size()) : newHashSet(map.size());
+        final Set<T> result = preserveOrder ? newLinkedHashSet(matched) : newHashSet(matched);
 
         // The smallest input bounds membership storage, but only the first input supplies typed representatives.
         for (final T e : first) {
@@ -7055,6 +7329,10 @@ public final class N extends CommonUtil {
 
             if (val != null && val.value() == cnt) {
                 result.add(e);
+
+                if (result.size() == matched) {
+                    break;
+                }
             }
         }
 
@@ -7085,7 +7363,7 @@ public final class N extends CommonUtil {
             return new ArrayList<>();
         }
 
-        final List<T> result = new ArrayList<>(c.size() - 1);
+        final List<T> result = new ArrayList<>(c.size());
 
         for (final T e : c) {
             if (!equals(e, objToExclude)) {
@@ -7145,7 +7423,7 @@ public final class N extends CommonUtil {
      * decides what counts as "the same element". Any other {@code Collection} is copied into a {@code HashSet}
      * first and therefore matches by {@code equals}/{@code hashCode}. An element of {@code c} whose membership probe
      * the {@code Set} rejects with a {@code NullPointerException} or {@code ClassCastException} ({@code null}
-     * against {@code Set.of(..)}, a foreign type against a natural-order {@code TreeSet}) is not excluded.
+     * against {@code Set.of(..)}, a foreign type against a natural-order {@code TreeSet}) is not excluded.</p>
      *
      * @param <T> the type of the elements in the collection.
      * @param c the collection from which to exclude the specified objects.
@@ -7198,7 +7476,7 @@ public final class N extends CommonUtil {
      * decides what counts as "the same element". Any other {@code Collection} is copied into a {@code HashSet}
      * first and therefore matches by {@code equals}/{@code hashCode}. An element of {@code c} whose membership probe
      * the {@code Set} rejects with a {@code NullPointerException} or {@code ClassCastException} ({@code null}
-     * against {@code Set.of(..)}, a foreign type against a natural-order {@code TreeSet}) is not excluded.
+     * against {@code Set.of(..)}, a foreign type against a natural-order {@code TreeSet}) is not excluded.</p>
      *
      * @param <T> the type of the elements in the collection.
      * @param c the collection from which to exclude the specified objects.
@@ -7236,10 +7514,10 @@ public final class N extends CommonUtil {
     }
 
     /**
-     * Returns {@code true} if <i>subColl</i> is a sub-collection of <i>coll</i>,
-     * that is, if the cardinality of <i>e</i> in <i>subColl</i> is less than or
-     * equal to the cardinality of <i>e</i> in <i>coll</i>, for each element <i>e</i>
-     * in <i>subColl</i>.
+     * Returns {@code true} if {@code subCollection} is a sub-collection of {@code collection},
+     * that is, if the cardinality of <i>e</i> in {@code subCollection} is less than or
+     * equal to the cardinality of <i>e</i> in {@code collection}, for each element <i>e</i>
+     * in {@code subCollection}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7255,7 +7533,7 @@ public final class N extends CommonUtil {
      *
      * @param subCollection the candidate sub-collection; must not be {@code null}
      * @param collection the collection that must contain every element of {@code subCollection} at least as often; must not be {@code null}
-     * @return {@code true} if <i>subColl</i> is a sub-collection of <i>coll</i>
+     * @return {@code true} if {@code subCollection} is a sub-collection of {@code collection}
      * @throws IllegalArgumentException if {@code subCollection} or {@code collection} is {@code null}.
      * @see #isProperSubCollection
      * @see Collection#containsAll
@@ -7264,21 +7542,38 @@ public final class N extends CommonUtil {
         checkArgNotNull(subCollection, cs.subCollection);
         checkArgNotNull(collection, cs.collection);
 
-        if (isEmpty(subCollection)) {
+        if (subCollection == collection || isEmpty(subCollection)) {
             return true;
         } else if (isEmpty(collection)) {
             return false;
         }
 
-        if (subCollection.size() > collection.size()) {
+        final long lenSub = subCollection instanceof Multiset<?> msSub ? msSub.sumOfOccurrences() : subCollection.size();
+        final long lenCol = collection instanceof Multiset<?> msCol ? msCol.sumOfOccurrences() : collection.size();
+        final boolean isExactLenSub = lenSub < Integer.MAX_VALUE || subCollection instanceof Multiset;
+        final boolean isExactLenCol = lenCol < Integer.MAX_VALUE || collection instanceof Multiset;
+
+        if (isExactLenCol && lenSub > lenCol) {
             return false;
         }
 
-        final Multiset<?> remaining = Multiset.create(subCollection);
+        if (!isExactLenSub || lenSub > Integer.MAX_VALUE) {
+            return isSubCollectionOccurrences(subCollection, collection, false);
+        }
 
-        for (final Object e : collection) {
-            if (remaining.remove(e) && remaining.isEmpty()) {
-                return true;
+        final Multiset<Object> remaining = Multiset.create(subCollection);
+
+        if (collection instanceof Multiset<?> msCol) {
+            for (final Multiset.Entry<?> entry : msCol.entrySet()) {
+                if (remaining.remove(entry.element(), entry.count()) > 0 && remaining.isEmpty()) {
+                    return true;
+                }
+            }
+        } else {
+            for (final Object e : collection) {
+                if (remaining.remove(e) && remaining.isEmpty()) {
+                    return true;
+                }
             }
         }
 
@@ -7286,12 +7581,12 @@ public final class N extends CommonUtil {
     }
 
     /**
-     * Returns {@code true} if <i>subColl</i> is a <i>proper</i> sub-collection of <i>coll</i>,
-     * that is, if the cardinality of <i>e</i> in <i>subColl</i> is less
-     * than or equal to the cardinality of <i>e</i> in <i>coll</i>,
-     * for each element <i>e</i> in <i>subColl</i>, and there is at least one
-     * element <i>f</i> such that the cardinality of <i>f</i> in <i>coll</i>
-     * is strictly greater than the cardinality of <i>f</i> in <i>subColl</i>.
+     * Returns {@code true} if {@code subCollection} is a <i>proper</i> sub-collection of {@code collection},
+     * that is, if the cardinality of <i>e</i> in {@code subCollection} is less
+     * than or equal to the cardinality of <i>e</i> in {@code collection},
+     * for each element <i>e</i> in {@code subCollection}, and there is at least one
+     * element <i>f</i> such that the cardinality of <i>f</i> in {@code collection}
+     * is strictly greater than the cardinality of <i>f</i> in {@code subCollection}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7309,7 +7604,7 @@ public final class N extends CommonUtil {
      * @param subCollection the candidate proper sub-collection; must not be {@code null}
      * @param collection the collection that must contain every element of {@code subCollection} at least as often, and at least
      *        one more element in total; must not be {@code null}
-     * @return {@code true} if <i>subColl</i> is a <i>proper</i> sub-collection of <i>coll</i>
+     * @return {@code true} if {@code subCollection} is a <i>proper</i> sub-collection of {@code collection}
      * @throws IllegalArgumentException if {@code subCollection} or {@code collection} is {@code null}.
      * @see #isSubCollection
      * @see Collection#containsAll
@@ -7319,7 +7614,110 @@ public final class N extends CommonUtil {
         checkArgNotNull(subCollection, cs.subCollection);
         checkArgNotNull(collection, cs.collection);
 
-        return subCollection.size() < collection.size() && isSubCollection(subCollection, collection);
+        if (subCollection == collection || isEmpty(collection)) {
+            return false;
+        } else if (isEmpty(subCollection)) {
+            return true;
+        }
+
+        final long lenSub = subCollection instanceof Multiset<?> msSub ? msSub.sumOfOccurrences() : subCollection.size();
+        final long lenCol = collection instanceof Multiset<?> msCol ? msCol.sumOfOccurrences() : collection.size();
+        final boolean isExactLenSub = lenSub < Integer.MAX_VALUE || subCollection instanceof Multiset;
+        final boolean isExactLenCol = lenCol < Integer.MAX_VALUE || collection instanceof Multiset;
+
+        if (isExactLenSub && isExactLenCol) {
+            return lenSub < lenCol && isSubCollection(subCollection, collection);
+        } else if (isExactLenCol && lenSub >= lenCol) {
+            return false;
+        } else if (isExactLenSub && lenSub < Integer.MAX_VALUE) {
+            return isSubCollection(subCollection, collection);
+        }
+
+        return isSubCollectionOccurrences(subCollection, collection, true);
+    }
+
+    private static boolean isSubCollectionOccurrences(final Collection<?> subCollection, final Collection<?> collection, final boolean requireProper) {
+        final Map<Object, MutableLong> remaining = subCollection instanceof Multiset<?> ms ? newHashMap(ms.countOfDistinctElements()) : new HashMap<>();
+        long totalRemaining = 0;
+
+        if (subCollection instanceof Multiset<?> msSub) {
+            MutableLong count = null;
+
+            for (final Multiset.Entry<?> entry : msSub.entrySet()) {
+                final Object element = entry.element();
+                final int entryCount = entry.count();
+                count = remaining.get(element);
+
+                if (count == null) {
+                    remaining.put(element, MutableLong.of(entryCount));
+                } else {
+                    count.add(entryCount);
+                }
+
+                totalRemaining += entryCount;
+            }
+        } else {
+            MutableLong count = null;
+
+            for (final Object e : subCollection) {
+                count = remaining.get(e);
+
+                if (count == null) {
+                    remaining.put(e, MutableLong.of(1));
+                } else {
+                    count.increment();
+                }
+
+                totalRemaining++;
+            }
+        }
+
+        boolean hasSurplus = false;
+
+        if (collection instanceof Multiset<?> msCol) {
+            for (final Multiset.Entry<?> entry : msCol.entrySet()) {
+                final int entryCount = entry.count();
+                final MutableLong count = remaining.get(entry.element());
+
+                if (count == null) {
+                    hasSurplus = true;
+                } else {
+                    final long cur = count.value();
+
+                    if (cur == 0) {
+                        hasSurplus = true;
+                    } else if (entryCount <= cur) {
+                        count.setValue(cur - entryCount);
+                        totalRemaining -= entryCount;
+                    } else {
+                        count.setValue(0);
+                        totalRemaining -= cur;
+                        hasSurplus = true;
+                    }
+                }
+
+                if (totalRemaining == 0 && (!requireProper || hasSurplus)) {
+                    return true;
+                }
+            }
+        } else {
+            for (final Object e : collection) {
+                final MutableLong count = remaining.get(e);
+
+                if (count == null || count.value() == 0) {
+                    hasSurplus = true;
+                } else {
+                    count.decrement();
+                    totalRemaining--;
+                }
+
+                if (totalRemaining == 0 && (!requireProper || hasSurplus)) {
+                    return true;
+                }
+            }
+        }
+
+        return totalRemaining == 0 && (!requireProper || hasSurplus);
     }
 
     /**
@@ -7725,11 +8123,12 @@ public final class N extends CommonUtil {
      * }</pre>
      *
      * <p>Sequential lists use a list iterator. The predicate is evaluated once per visited element in encounter order;
-     * if it throws, earlier replacements remain applied. A {@link RandomAccess} list is scanned for a first match and,
-     * if there is one, rewritten by a single {@link List#replaceAll(UnaryOperator)} call (one array copy for a
-     * {@code CopyOnWriteArrayList}, one lock acquisition for a synchronized list), still testing each element once in
-     * encounter order; if the predicate throws inside that call, whether earlier replacements remain applied is up
-     * to the list's {@code replaceAll} ({@code ArrayList}: they do; {@code CopyOnWriteArrayList}: none is).</p>
+     * if it throws, earlier replacements remain applied. A {@link CopyOnWriteArrayList} is updated in a single atomic
+     * {@link List#replaceAll(UnaryOperator)} call (one array copy, safe under concurrent modifications). Other
+     * {@link RandomAccess} lists are scanned for a first match and, if there is one, rewritten by a single
+     * {@link List#replaceAll(UnaryOperator)} call, still testing each element once in encounter order; if the predicate
+     * throws inside that call, whether earlier replacements remain applied is up to the list's {@code replaceAll}
+     * ({@code ArrayList}: they do; {@code CopyOnWriteArrayList}: none is).</p>
      *
      * @param <T> the type of elements in the list
      * @param list the list to modify
@@ -8171,9 +8570,10 @@ public final class N extends CommonUtil {
      * {@code equals} is called (the {@link java.util.Collections#replaceAll(List, Object, Object)} convention, same as
      * {@link #replaceAll(Object[], Object, Object)}).</p>
      *
-     * <p>A {@link RandomAccess} list is scanned for a first match and, if there is one, rewritten by a single
-     * {@link List#replaceAll(UnaryOperator)} call (one array copy for a {@code CopyOnWriteArrayList}, one lock
-     * acquisition for a synchronized list); other lists are updated through a list iterator.</p>
+     * <p>A {@link CopyOnWriteArrayList} is updated in a single atomic {@link List#replaceAll(UnaryOperator)} call
+     * (one array copy, safe under concurrent modifications). Other {@link RandomAccess} lists are scanned for a first
+     * match and, if there is one, rewritten by a single {@link List#replaceAll(UnaryOperator)} call; non-random-access
+     * lists are updated through a list iterator.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8198,30 +8598,27 @@ public final class N extends CommonUtil {
             return 0;
         }
 
-        int result = 0;
-
-        final int size = list.size();
-
-        if (size < REPLACE_ALL_THRESHOLD || list instanceof RandomAccess) {
+        if (list instanceof RandomAccess) {
             return oldVal == null ? replaceMatching(list, Fn.isNull(), newVal) : replaceMatching(list, e -> N.equals(oldVal, e), newVal);
-        } else {
-            final ListIterator<T> itr = list.listIterator();
+        }
 
-            if (oldVal == null) {
-                for (int i = 0; i < size; i++) {
-                    if (itr.next() == null) {
-                        itr.set(newVal);
+        int result = 0;
+        final ListIterator<T> itr = list.listIterator();
 
-                        result++;
-                    }
+        if (oldVal == null) {
+            while (itr.hasNext()) {
+                if (itr.next() == null) {
+                    itr.set(newVal);
+
+                    result++;
                 }
-            } else {
-                for (int i = 0; i < size; i++) {
-                    if (N.equals(oldVal, itr.next())) {
-                        itr.set(newVal);
+            }
+        } else {
+            while (itr.hasNext()) {
+                if (N.equals(oldVal, itr.next())) {
+                    itr.set(newVal);
 
-                        result++;
-                    }
+                    result++;
                 }
             }
         }
@@ -8583,14 +8980,29 @@ public final class N extends CommonUtil {
     }
 
     /**
-     * Replaces every element of the non-empty list {@code list} (a {@link RandomAccess} list, or one shorter than
-     * {@code REPLACE_ALL_THRESHOLD}, for which the {@code get(i)} scan below is acceptable) that matches
-     * {@code predicate} with {@code newValue} and returns how many were replaced. The list is scanned for a first match; without one
-     * nothing is written (so a list that does not support {@code set} only fails when there is something to
-     * replace). Otherwise the list is rewritten by a single {@link List#replaceAll(UnaryOperator)} call whose
-     * operator tests each remaining element once, in encounter order, as the old per-element loop did.
+     * Replaces every element of the non-empty {@link RandomAccess} list {@code list} that matches {@code predicate}
+     * with {@code newValue} and returns how many were replaced. For {@link CopyOnWriteArrayList}, delegates directly to
+     * a single atomic {@link List#replaceAll(UnaryOperator)} call without an unlocked pre-scan. For other random-access
+     * lists, scans for a first match so an unmodifiable list with no matches returns {@code 0} without failing, then
+     * rewrites via a single {@link List#replaceAll(UnaryOperator)} call whose operator tests each remaining element
+     * once in encounter order.
      */
     private static <T> int replaceMatching(final List<T> list, final Predicate<? super T> predicate, final T newValue) {
+        if (list instanceof CopyOnWriteArrayList) {
+            final int[] count = { 0 };
+
+            list.replaceAll(e -> {
+                if (predicate.test(e)) {
+                    count[0]++;
+                    return newValue;
+                }
+
+                return e;
+            });
+
+            return count[0];
+        }
+
         final int size = list.size();
         int firstMatch = -1;
 
@@ -9048,10 +9460,11 @@ public final class N extends CommonUtil {
             }
         } else {
             final ListIterator<T> iter = list.listIterator();
+            int idx = 0;
 
-            for (int i = 0; i < size; i++) {
+            while (iter.hasNext()) {
                 iter.next();
-                iter.set(generator.apply(i));
+                iter.set(generator.apply(idx++));
             }
         }
     }
@@ -9184,7 +9597,7 @@ public final class N extends CommonUtil {
             return a.clone();
         }
 
-        final T[] copy = a.clone();
+        final T[] copy = newArray(a.getClass().getComponentType(), a.length);
 
         for (int i = 0, len = a.length; i < len; i++) {
             copy[i] = generator.apply(i);
@@ -9240,7 +9653,7 @@ public final class N extends CommonUtil {
             return a.clone();
         }
 
-        final T[] copy = a.clone();
+        final T[] copy = newArray(a.getClass().getComponentType(), a.length);
 
         for (int i = 0, len = a.length; i < len; i++) {
             copy[i] = converter.apply(i, a[i]);
@@ -9678,9 +10091,9 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array and the specified elements added at the end.
-     * <br />
+     * <br>
      * The original array remains unchanged.
-     * <br />
+     * <br>
      * A {@code null} {@code a} or {@code elementsToAdd} is treated as an empty array (unlike the generic
      * {@link #addAll(Object[], Object...)}, which rejects a {@code null} array because it derives the
      * result's runtime component type from it).
@@ -9716,9 +10129,9 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array and the specified elements added at the end.
-     * <br />
+     * <br>
      * The original array remains unchanged.
-     * <br />
+     * <br>
      * A {@code null} {@code a} or {@code elementsToAdd} is treated as an empty array (unlike the generic
      * {@link #addAll(Object[], Object...)}, which rejects a {@code null} array because it derives the
      * result's runtime component type from it).
@@ -9754,9 +10167,9 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array and the specified elements added at the end.
-     * <br />
+     * <br>
      * The original array remains unchanged.
-     * <br />
+     * <br>
      * A {@code null} {@code a} or {@code elementsToAdd} is treated as an empty array (unlike the generic
      * {@link #addAll(Object[], Object...)}, which rejects a {@code null} array because it derives the
      * result's runtime component type from it).
@@ -9792,9 +10205,9 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array and the specified elements added at the end.
-     * <br />
+     * <br>
      * The original array remains unchanged.
-     * <br />
+     * <br>
      * A {@code null} {@code a} or {@code elementsToAdd} is treated as an empty array (unlike the generic
      * {@link #addAll(Object[], Object...)}, which rejects a {@code null} array because it derives the
      * result's runtime component type from it).
@@ -9830,9 +10243,9 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array and the specified elements added at the end.
-     * <br />
+     * <br>
      * The original array remains unchanged.
-     * <br />
+     * <br>
      * A {@code null} {@code a} or {@code elementsToAdd} is treated as an empty array (unlike the generic
      * {@link #addAll(Object[], Object...)}, which rejects a {@code null} array because it derives the
      * result's runtime component type from it).
@@ -9868,9 +10281,9 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array and the specified elements added at the end.
-     * <br />
+     * <br>
      * The original array remains unchanged.
-     * <br />
+     * <br>
      * A {@code null} {@code a} or {@code elementsToAdd} is treated as an empty array (unlike the generic
      * {@link #addAll(Object[], Object...)}, which rejects a {@code null} array because it derives the
      * result's runtime component type from it).
@@ -9906,9 +10319,9 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array and the specified elements added at the end.
-     * <br />
+     * <br>
      * The original array remains unchanged.
-     * <br />
+     * <br>
      * A {@code null} {@code a} or {@code elementsToAdd} is treated as an empty array (unlike the generic
      * {@link #addAll(Object[], Object...)}, which rejects a {@code null} array because it derives the
      * result's runtime component type from it).
@@ -9944,9 +10357,9 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array and the specified elements added at the end.
-     * <br />
+     * <br>
      * The original array remains unchanged.
-     * <br />
+     * <br>
      * A {@code null} {@code a} or {@code elementsToAdd} is treated as an empty array (unlike the generic
      * {@link #addAll(Object[], Object...)}, which rejects a {@code null} array because it derives the
      * result's runtime component type from it).
@@ -9982,9 +10395,9 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array and the specified elements added at the end.
-     * <br />
+     * <br>
      * The original array remains unchanged.
-     * <br />
+     * <br>
      * A {@code null} {@code a} or {@code elementsToAdd} is treated as an empty array (unlike the generic
      * {@link #addAll(Object[], Object...)}, which rejects a {@code null} array because it derives the
      * result's runtime component type from it).
@@ -10020,7 +10433,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array and the specified elements added at the end.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -10178,9 +10591,9 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array and the specified element inserted at the specified index.
-     * <br />
+     * <br>
      * The original array remains unchanged.
-     * <br />
+     * <br>
      * A {@code null} {@code a} is treated as an empty array: {@code index} must then be {@code 0}, and a
      * one-element array is returned. The generic {@link #insert(Object[], int, Object)} rejects a {@code null}
      * array instead, because it derives the result's runtime component type from it.
@@ -10225,9 +10638,9 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array and the specified element inserted at the specified index.
-     * <br />
+     * <br>
      * The original array remains unchanged.
-     * <br />
+     * <br>
      * A {@code null} {@code a} is treated as an empty array: {@code index} must then be {@code 0}, and a
      * one-element array is returned. The generic {@link #insert(Object[], int, Object)} rejects a {@code null}
      * array instead, because it derives the result's runtime component type from it.
@@ -10272,9 +10685,9 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array and the specified element inserted at the specified index.
-     * <br />
+     * <br>
      * The original array remains unchanged.
-     * <br />
+     * <br>
      * A {@code null} {@code a} is treated as an empty array: {@code index} must then be {@code 0}, and a
      * one-element array is returned. The generic {@link #insert(Object[], int, Object)} rejects a {@code null}
      * array instead, because it derives the result's runtime component type from it.
@@ -10319,9 +10732,9 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array and the specified element inserted at the specified index.
-     * <br />
+     * <br>
      * The original array remains unchanged.
-     * <br />
+     * <br>
      * A {@code null} {@code a} is treated as an empty array: {@code index} must then be {@code 0}, and a
      * one-element array is returned. The generic {@link #insert(Object[], int, Object)} rejects a {@code null}
      * array instead, because it derives the result's runtime component type from it.
@@ -10366,9 +10779,9 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array and the specified element inserted at the specified index.
-     * <br />
+     * <br>
      * The original array remains unchanged.
-     * <br />
+     * <br>
      * A {@code null} {@code a} is treated as an empty array: {@code index} must then be {@code 0}, and a
      * one-element array is returned. The generic {@link #insert(Object[], int, Object)} rejects a {@code null}
      * array instead, because it derives the result's runtime component type from it.
@@ -10413,9 +10826,9 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array and the specified element inserted at the specified index.
-     * <br />
+     * <br>
      * The original array remains unchanged.
-     * <br />
+     * <br>
      * A {@code null} {@code a} is treated as an empty array: {@code index} must then be {@code 0}, and a
      * one-element array is returned. The generic {@link #insert(Object[], int, Object)} rejects a {@code null}
      * array instead, because it derives the result's runtime component type from it.
@@ -10460,9 +10873,9 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array and the specified element inserted at the specified index.
-     * <br />
+     * <br>
      * The original array remains unchanged.
-     * <br />
+     * <br>
      * A {@code null} {@code a} is treated as an empty array: {@code index} must then be {@code 0}, and a
      * one-element array is returned. The generic {@link #insert(Object[], int, Object)} rejects a {@code null}
      * array instead, because it derives the result's runtime component type from it.
@@ -10507,9 +10920,9 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array and the specified element inserted at the specified index.
-     * <br />
+     * <br>
      * The original array remains unchanged.
-     * <br />
+     * <br>
      * A {@code null} {@code a} is treated as an empty array: {@code index} must then be {@code 0}, and a
      * one-element array is returned. The generic {@link #insert(Object[], int, Object)} rejects a {@code null}
      * array instead, because it derives the result's runtime component type from it.
@@ -10554,9 +10967,9 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array and the specified element inserted at the specified index.
-     * <br />
+     * <br>
      * The original array remains unchanged.
-     * <br />
+     * <br>
      * A {@code null} {@code a} is treated as an empty array: {@code index} must then be {@code 0}, and a
      * one-element array is returned. The generic {@link #insert(Object[], int, Object)} rejects a {@code null}
      * array instead, because it derives the result's runtime component type from it.
@@ -10601,7 +11014,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array and the specified element inserted at the specified index.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -10644,7 +11057,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new String with chars copied from the specified String and the specified String inserted at the specified index.
-     * <br />
+     * <br>
      * The original String remains unchanged.
      *
      * <p><b>Null handling:</b> a {@code null} {@code str} or {@code strToInsert} is treated as an empty string (the result
@@ -10678,15 +11091,19 @@ public final class N extends CommonUtil {
         } else if (index == str.length()) {
             return Strings.concatNullToEmpty(str, strToInsert);
         } else {
-            return Strings.concat(str.substring(0, index), strToInsert, str.substring(index));
+            final long newLen = (long) str.length() + strToInsert.length();
+            return new StringBuilder(newLen > MAX_ARRAY_SIZE ? MAX_ARRAY_SIZE : (int) newLen).append(str, 0, index)
+                    .append(strToInsert)
+                    .append(str, index, str.length())
+                    .toString();
         }
     }
 
     /**
      * Returns a new array with elements copied from the specified array and the specified elements inserted at the specified index.
-     * <br />
+     * <br>
      * The original array remains unchanged.
-     * <br />
+     * <br>
      * A {@code null} {@code a} is treated as an empty array: {@code index} must then be {@code 0}, and a copy of
      * {@code elementsToInsert} is returned. The generic {@link #insertAll(Object[], int, Object...)} rejects a
      * {@code null} array instead, because it derives the result's runtime component type from it.
@@ -10734,9 +11151,9 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array and the specified elements inserted at the specified index.
-     * <br />
+     * <br>
      * The original array remains unchanged.
-     * <br />
+     * <br>
      * A {@code null} {@code a} is treated as an empty array: {@code index} must then be {@code 0}, and a copy of
      * {@code elementsToInsert} is returned. The generic {@link #insertAll(Object[], int, Object...)} rejects a
      * {@code null} array instead, because it derives the result's runtime component type from it.
@@ -10782,9 +11199,9 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array and the specified elements inserted at the specified index.
-     * <br />
+     * <br>
      * The original array remains unchanged.
-     * <br />
+     * <br>
      * A {@code null} {@code a} is treated as an empty array: {@code index} must then be {@code 0}, and a copy of
      * {@code elementsToInsert} is returned. The generic {@link #insertAll(Object[], int, Object...)} rejects a
      * {@code null} array instead, because it derives the result's runtime component type from it.
@@ -10830,9 +11247,9 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array and the specified elements inserted at the specified index.
-     * <br />
+     * <br>
      * The original array remains unchanged.
-     * <br />
+     * <br>
      * A {@code null} {@code a} is treated as an empty array: {@code index} must then be {@code 0}, and a copy of
      * {@code elementsToInsert} is returned. The generic {@link #insertAll(Object[], int, Object...)} rejects a
      * {@code null} array instead, because it derives the result's runtime component type from it.
@@ -10878,9 +11295,9 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array and the specified elements inserted at the specified index.
-     * <br />
+     * <br>
      * The original array remains unchanged.
-     * <br />
+     * <br>
      * A {@code null} {@code a} is treated as an empty array: {@code index} must then be {@code 0}, and a copy of
      * {@code elementsToInsert} is returned. The generic {@link #insertAll(Object[], int, Object...)} rejects a
      * {@code null} array instead, because it derives the result's runtime component type from it.
@@ -10926,9 +11343,9 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array and the specified elements inserted at the specified index.
-     * <br />
+     * <br>
      * The original array remains unchanged.
-     * <br />
+     * <br>
      * A {@code null} {@code a} is treated as an empty array: {@code index} must then be {@code 0}, and a copy of
      * {@code elementsToInsert} is returned. The generic {@link #insertAll(Object[], int, Object...)} rejects a
      * {@code null} array instead, because it derives the result's runtime component type from it.
@@ -10974,9 +11391,9 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array and the specified elements inserted at the specified index.
-     * <br />
+     * <br>
      * The original array remains unchanged.
-     * <br />
+     * <br>
      * A {@code null} {@code a} is treated as an empty array: {@code index} must then be {@code 0}, and a copy of
      * {@code elementsToInsert} is returned. The generic {@link #insertAll(Object[], int, Object...)} rejects a
      * {@code null} array instead, because it derives the result's runtime component type from it.
@@ -11022,9 +11439,9 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array and the specified elements inserted at the specified index.
-     * <br />
+     * <br>
      * The original array remains unchanged.
-     * <br />
+     * <br>
      * A {@code null} {@code a} is treated as an empty array: {@code index} must then be {@code 0}, and a copy of
      * {@code elementsToInsert} is returned. The generic {@link #insertAll(Object[], int, Object...)} rejects a
      * {@code null} array instead, because it derives the result's runtime component type from it.
@@ -11071,9 +11488,9 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array and the specified elements inserted at the specified index.
-     * <br />
+     * <br>
      * The original array remains unchanged.
-     * <br />
+     * <br>
      * A {@code null} {@code a} is treated as an empty array: {@code index} must then be {@code 0}, and a copy of
      * {@code elementsToInsert} is returned. The generic {@link #insertAll(Object[], int, Object...)} rejects a
      * {@code null} array instead, because it derives the result's runtime component type from it.
@@ -11120,7 +11537,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array and the specified elements inserted at the specified index.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -11201,7 +11618,7 @@ public final class N extends CommonUtil {
             return false;
         }
 
-        return list.addAll(index, toList(elementsToInsert));
+        return list.addAll(index, Array.asList(elementsToInsert));
     }
 
     /**
@@ -11243,7 +11660,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array except the element at the specified position.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Naming Convention:</b></p>
@@ -11287,7 +11704,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array except the element at the specified position.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Naming Convention:</b></p>
@@ -11331,7 +11748,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array except the element at the specified position.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Naming Convention:</b></p>
@@ -11375,7 +11792,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array except the element at the specified position.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Naming Convention:</b></p>
@@ -11419,7 +11836,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array except the element at the specified position.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Naming Convention:</b></p>
@@ -11463,7 +11880,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array except the element at the specified position.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Naming Convention:</b></p>
@@ -11507,7 +11924,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array except the element at the specified position.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Naming Convention:</b></p>
@@ -11551,7 +11968,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array except the element at the specified position.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Naming Convention:</b></p>
@@ -11595,7 +12012,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array except the element at the specified position.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Naming Convention:</b></p>
@@ -11640,7 +12057,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array except the elements at the specified positions.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -11713,7 +12130,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array except the elements at the specified positions.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -11786,7 +12203,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array except the elements at the specified positions.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -11859,7 +12276,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array except the elements at the specified positions.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -11932,7 +12349,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array except the elements at the specified positions.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -12005,7 +12422,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array except the elements at the specified positions.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -12078,7 +12495,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array except the elements at the specified positions.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -12151,7 +12568,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array except the elements at the specified positions.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -12224,7 +12641,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array except the elements at the specified positions.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -12248,6 +12665,13 @@ public final class N extends CommonUtil {
             return a == null ? EMPTY_STRING_ARRAY : a.clone();
         }
 
+        // `a != null` keeps the one-index shortcut from reporting a different exception than the general
+        // path: the single-index overload is @NotNull-checked and would raise IllegalArgumentException,
+        // while this overload documents (and for >= 2 indices throws) IndexOutOfBoundsException.
+        if (indices.length == 1 && a != null) {
+            return removeAt(a, indices[0]);
+        }
+
         final int[] indexes = indices.clone();
         sort(indexes);
 
@@ -12256,7 +12680,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements copied from the specified array except the elements at the specified positions.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -12389,16 +12813,24 @@ public final class N extends CommonUtil {
 
         // One positional removeIf pass instead of rebuilding the list with clear() + addAll(): a list that supports
         // removal but not add (a Lists.transform view, a shrink-only list) used to be left EMPTY when addAll failed.
-        // removeIf visits every element once, in order, so the running position identifies each element.
-        final java.util.BitSet doomed = new java.util.BitSet(size);
+        // removeIf visits every element once, in order, so a cursor over the sorted indexes identifies each removal in O(1) space.
+        final int[] state = { 0, 0 };
 
-        for (final int index : indexes) {
-            doomed.set(index);
-        }
+        list.removeIf(e -> {
+            final int pos = state[0]++;
+            int cursor = state[1];
 
-        final int[] position = { 0 };
+            if (cursor < indexes.length && indexes[cursor] == pos) {
+                do {
+                    cursor++;
+                } while (cursor < indexes.length && indexes[cursor] == pos);
 
-        list.removeIf(e -> doomed.get(position[0]++));
+                state[1] = cursor;
+                return true;
+            }
+
+            return false;
+        });
 
         return true;
     }
@@ -12733,7 +13165,7 @@ public final class N extends CommonUtil {
     /**
      * Removes all occurrences of the specified values from the array.
      * Returns a new array with elements copied from the specified array except all occurrences of the specified values.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -12750,7 +13182,6 @@ public final class N extends CommonUtil {
      * @see #removeAllOccurrences(boolean[], boolean)
      * @see #remove(boolean[], boolean)
      */
-    @SuppressWarnings("deprecation")
     public static boolean[] removeAll(final boolean[] a, final boolean... valuesToRemove) {
         if (isEmpty(a)) {
             return EMPTY_BOOLEAN_ARRAY;
@@ -12760,15 +13191,21 @@ public final class N extends CommonUtil {
             return removeAllOccurrences(a, valuesToRemove[0]);
         }
 
-        final BooleanList list = BooleanList.of(a.clone());
-        list.removeAll(BooleanList.of(valuesToRemove));
-        return list.trimToSize().internalArray();
+        final boolean first = valuesToRemove[0];
+
+        for (int i = 1; i < valuesToRemove.length; i++) {
+            if (valuesToRemove[i] != first) {
+                return EMPTY_BOOLEAN_ARRAY;
+            }
+        }
+
+        return removeAllOccurrences(a, first);
     }
 
     /**
      * Removes all occurrences of the specified values from the array.
      * Returns a new array with elements copied from the specified array except all occurrences of the specified values.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -12785,7 +13222,6 @@ public final class N extends CommonUtil {
      * @see #removeAllOccurrences(char[], char)
      * @see #remove(char[], char)
      */
-    @SuppressWarnings("deprecation")
     public static char[] removeAll(final char[] a, final char... valuesToRemove) {
         if (isEmpty(a)) {
             return EMPTY_CHAR_ARRAY;
@@ -12795,15 +13231,62 @@ public final class N extends CommonUtil {
             return removeAllOccurrences(a, valuesToRemove[0]);
         }
 
-        final CharList list = CharList.of(a.clone());
-        list.removeAll(CharList.of(valuesToRemove));
-        return list.trimToSize().internalArray();
+        final int len = a.length;
+        final int removeLen = valuesToRemove.length;
+        char[] result = null;
+        int count = 0;
+
+        if (removeLen <= 8 && len <= 128) {
+            for (int i = 0; i < len; i++) {
+                final char v = a[i];
+                boolean found = false;
+
+                for (int j = 0; j < removeLen; j++) {
+                    if (valuesToRemove[j] == v) {
+                        found = true;
+                        break;
+                    }
+                }
+
+                if (!found) {
+                    if (result == null) {
+                        result = new char[Math.min(len, 16)];
+                    } else if (count == result.length) {
+                        result = Arrays.copyOf(result, (int) Math.min(len, count + (long) (count >> 1)));
+                    }
+
+                    result[count++] = v;
+                }
+            }
+        } else {
+            final long[] removeMask = new long[1024];
+
+            for (final char v : valuesToRemove) {
+                removeMask[v >>> 6] |= 1L << v;
+            }
+
+            for (int i = 0; i < len; i++) {
+                final char v = a[i];
+
+                if ((removeMask[v >>> 6] & (1L << v)) == 0) {
+                    if (result == null) {
+                        result = new char[Math.min(len, 16)];
+                    } else if (count == result.length) {
+                        result = Arrays.copyOf(result, (int) Math.min(len, count + (long) (count >> 1)));
+                    }
+
+                    result[count++] = v;
+                }
+            }
+        }
+
+        return result == null ? EMPTY_CHAR_ARRAY : (count == result.length ? result : Arrays.copyOf(result, count));
     }
 
     /**
      * Removes all occurrences of the specified values from the array.
      * Returns a new array with elements copied from the specified array except all occurrences of the specified values.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -12820,7 +13303,6 @@ public final class N extends CommonUtil {
      * @see #removeAllOccurrences(byte[], byte)
      * @see #remove(byte[], byte)
      */
-    @SuppressWarnings("deprecation")
     public static byte[] removeAll(final byte[] a, final byte... valuesToRemove) {
         if (isEmpty(a)) {
             return EMPTY_BYTE_ARRAY;
@@ -12830,15 +13312,39 @@ public final class N extends CommonUtil {
             return removeAllOccurrences(a, valuesToRemove[0]);
         }
 
-        final ByteList list = ByteList.of(a.clone());
-        list.removeAll(ByteList.of(valuesToRemove));
-        return list.trimToSize().internalArray();
+        final long[] removeMask = new long[4];
+
+        for (final byte v : valuesToRemove) {
+            final int u = v & 0xFF;
+            removeMask[u >>> 6] |= 1L << u;
+        }
+
+        final int len = a.length;
+        byte[] result = null;
+        int count = 0;
+
+        for (int i = 0; i < len; i++) {
+            final byte v = a[i];
+            final int u = v & 0xFF;
+
+            if ((removeMask[u >>> 6] & (1L << u)) == 0) {
+                if (result == null) {
+                    result = new byte[Math.min(len, 16)];
+                } else if (count == result.length) {
+                    result = Arrays.copyOf(result, (int) Math.min(len, count + (long) (count >> 1)));
+                }
+
+                result[count++] = v;
+            }
+        }
+
+        return result == null ? EMPTY_BYTE_ARRAY : (count == result.length ? result : Arrays.copyOf(result, count));
     }
 
     /**
      * Removes all occurrences of the specified values from the array.
      * Returns a new array with elements copied from the specified array except all occurrences of the specified values.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -12855,7 +13361,6 @@ public final class N extends CommonUtil {
      * @see #removeAllOccurrences(short[], short)
      * @see #remove(short[], short)
      */
-    @SuppressWarnings("deprecation")
     public static short[] removeAll(final short[] a, final short... valuesToRemove) {
         if (isEmpty(a)) {
             return EMPTY_SHORT_ARRAY;
@@ -12865,15 +13370,64 @@ public final class N extends CommonUtil {
             return removeAllOccurrences(a, valuesToRemove[0]);
         }
 
-        final ShortList list = ShortList.of(a.clone());
-        list.removeAll(ShortList.of(valuesToRemove));
-        return list.trimToSize().internalArray();
+        final int len = a.length;
+        final int removeLen = valuesToRemove.length;
+        short[] result = null;
+        int count = 0;
+
+        if (removeLen <= 8 && len <= 128) {
+            for (int i = 0; i < len; i++) {
+                final short v = a[i];
+                boolean found = false;
+
+                for (int j = 0; j < removeLen; j++) {
+                    if (valuesToRemove[j] == v) {
+                        found = true;
+                        break;
+                    }
+                }
+
+                if (!found) {
+                    if (result == null) {
+                        result = new short[Math.min(len, 16)];
+                    } else if (count == result.length) {
+                        result = Arrays.copyOf(result, (int) Math.min(len, count + (long) (count >> 1)));
+                    }
+
+                    result[count++] = v;
+                }
+            }
+        } else {
+            final long[] removeMask = new long[1024];
+
+            for (final short v : valuesToRemove) {
+                final int u = v & 0xFFFF;
+                removeMask[u >>> 6] |= 1L << u;
+            }
+
+            for (int i = 0; i < len; i++) {
+                final short v = a[i];
+                final int u = v & 0xFFFF;
+
+                if ((removeMask[u >>> 6] & (1L << u)) == 0) {
+                    if (result == null) {
+                        result = new short[Math.min(len, 16)];
+                    } else if (count == result.length) {
+                        result = Arrays.copyOf(result, (int) Math.min(len, count + (long) (count >> 1)));
+                    }
+
+                    result[count++] = v;
+                }
+            }
+        }
+
+        return result == null ? EMPTY_SHORT_ARRAY : (count == result.length ? result : Arrays.copyOf(result, count));
     }
 
     /**
      * Removes all occurrences of the specified values from the array.
      * Returns a new array with elements copied from the specified array except all occurrences of the specified values.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -12890,7 +13444,6 @@ public final class N extends CommonUtil {
      * @see #removeAllOccurrences(int[], int)
      * @see #remove(int[], int)
      */
-    @SuppressWarnings("deprecation")
     public static int[] removeAll(final int[] a, final int... valuesToRemove) {
         if (isEmpty(a)) {
             return EMPTY_INT_ARRAY;
@@ -12900,15 +13453,62 @@ public final class N extends CommonUtil {
             return removeAllOccurrences(a, valuesToRemove[0]);
         }
 
-        final IntList list = IntList.of(a.clone());
-        list.removeAll(IntList.of(valuesToRemove));
-        return list.trimToSize().internalArray();
+        final int len = a.length;
+        final int removeLen = valuesToRemove.length;
+        int[] result = null;
+        int count = 0;
+
+        if (removeLen <= 4 || (removeLen <= 16 && len <= 32)) {
+            for (int i = 0; i < len; i++) {
+                final int v = a[i];
+                boolean found = false;
+
+                for (int j = 0; j < removeLen; j++) {
+                    if (valuesToRemove[j] == v) {
+                        found = true;
+                        break;
+                    }
+                }
+
+                if (!found) {
+                    if (result == null) {
+                        result = new int[Math.min(len, 16)];
+                    } else if (count == result.length) {
+                        result = Arrays.copyOf(result, (int) Math.min(len, count + (long) (count >> 1)));
+                    }
+
+                    result[count++] = v;
+                }
+            }
+        } else {
+            final IntKeySet removeSet = new IntKeySet(Math.min(64, removeLen));
+
+            for (final int v : valuesToRemove) {
+                removeSet.add(v);
+            }
+
+            for (int i = 0; i < len; i++) {
+                final int v = a[i];
+
+                if (!removeSet.contains(v)) {
+                    if (result == null) {
+                        result = new int[Math.min(len, 16)];
+                    } else if (count == result.length) {
+                        result = Arrays.copyOf(result, (int) Math.min(len, count + (long) (count >> 1)));
+                    }
+
+                    result[count++] = v;
+                }
+            }
+        }
+
+        return result == null ? EMPTY_INT_ARRAY : (count == result.length ? result : Arrays.copyOf(result, count));
     }
 
     /**
      * Removes all occurrences of the specified values from the array.
      * Returns a new array with elements copied from the specified array except all occurrences of the specified values.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -12925,7 +13525,6 @@ public final class N extends CommonUtil {
      * @see #removeAllOccurrences(long[], long)
      * @see #remove(long[], long)
      */
-    @SuppressWarnings("deprecation")
     public static long[] removeAll(final long[] a, final long... valuesToRemove) {
         if (isEmpty(a)) {
             return EMPTY_LONG_ARRAY;
@@ -12935,15 +13534,62 @@ public final class N extends CommonUtil {
             return removeAllOccurrences(a, valuesToRemove[0]);
         }
 
-        final LongList list = LongList.of(a.clone());
-        list.removeAll(LongList.of(valuesToRemove));
-        return list.trimToSize().internalArray();
+        final int len = a.length;
+        final int removeLen = valuesToRemove.length;
+        long[] result = null;
+        int count = 0;
+
+        if (removeLen <= 4 || (removeLen <= 16 && len <= 32)) {
+            for (int i = 0; i < len; i++) {
+                final long v = a[i];
+                boolean found = false;
+
+                for (int j = 0; j < removeLen; j++) {
+                    if (valuesToRemove[j] == v) {
+                        found = true;
+                        break;
+                    }
+                }
+
+                if (!found) {
+                    if (result == null) {
+                        result = new long[Math.min(len, 16)];
+                    } else if (count == result.length) {
+                        result = Arrays.copyOf(result, (int) Math.min(len, count + (long) (count >> 1)));
+                    }
+
+                    result[count++] = v;
+                }
+            }
+        } else {
+            final LongKeySet removeSet = new LongKeySet(Math.min(64, removeLen));
+
+            for (final long v : valuesToRemove) {
+                removeSet.add(v);
+            }
+
+            for (int i = 0; i < len; i++) {
+                final long v = a[i];
+
+                if (!removeSet.contains(v)) {
+                    if (result == null) {
+                        result = new long[Math.min(len, 16)];
+                    } else if (count == result.length) {
+                        result = Arrays.copyOf(result, (int) Math.min(len, count + (long) (count >> 1)));
+                    }
+
+                    result[count++] = v;
+                }
+            }
+        }
+
+        return result == null ? EMPTY_LONG_ARRAY : (count == result.length ? result : Arrays.copyOf(result, count));
     }
 
     /**
      * Removes all occurrences of the specified values from the array.
      * Returns a new array with elements copied from the specified array except all occurrences of the specified values.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p>Uses {@link Float#compare(float, float)}: all NaN values compare equal, while
@@ -12963,7 +13609,6 @@ public final class N extends CommonUtil {
      * @see #removeAllOccurrences(float[], float)
      * @see #remove(float[], float)
      */
-    @SuppressWarnings("deprecation")
     public static float[] removeAll(final float[] a, final float... valuesToRemove) {
         if (isEmpty(a)) {
             return EMPTY_FLOAT_ARRAY;
@@ -12973,15 +13618,70 @@ public final class N extends CommonUtil {
             return removeAllOccurrences(a, valuesToRemove[0]);
         }
 
-        final FloatList list = FloatList.of(a.clone());
-        list.removeAll(FloatList.of(valuesToRemove));
-        return list.trimToSize().internalArray();
+        final int len = a.length;
+        final int removeLen = valuesToRemove.length;
+        float[] result = null;
+        int count = 0;
+
+        // Float.floatToIntBits collapses all NaNs and keeps -0.0f distinct from +0.0f, matching Float.compare.
+        if (removeLen <= 4 || (removeLen <= 16 && len <= 32)) {
+            final int[] removeBits = new int[removeLen];
+
+            for (int j = 0; j < removeLen; j++) {
+                removeBits[j] = Float.floatToIntBits(valuesToRemove[j]);
+            }
+
+            for (int i = 0; i < len; i++) {
+                final float v = a[i];
+                final int bits = Float.floatToIntBits(v);
+                boolean found = false;
+
+                for (int j = 0; j < removeLen; j++) {
+                    if (removeBits[j] == bits) {
+                        found = true;
+                        break;
+                    }
+                }
+
+                if (!found) {
+                    if (result == null) {
+                        result = new float[Math.min(len, 16)];
+                    } else if (count == result.length) {
+                        result = Arrays.copyOf(result, (int) Math.min(len, count + (long) (count >> 1)));
+                    }
+
+                    result[count++] = v;
+                }
+            }
+        } else {
+            final IntKeySet removeSet = new IntKeySet(Math.min(64, removeLen));
+
+            for (final float v : valuesToRemove) {
+                removeSet.add(Float.floatToIntBits(v));
+            }
+
+            for (int i = 0; i < len; i++) {
+                final float v = a[i];
+
+                if (!removeSet.contains(Float.floatToIntBits(v))) {
+                    if (result == null) {
+                        result = new float[Math.min(len, 16)];
+                    } else if (count == result.length) {
+                        result = Arrays.copyOf(result, (int) Math.min(len, count + (long) (count >> 1)));
+                    }
+
+                    result[count++] = v;
+                }
+            }
+        }
+
+        return result == null ? EMPTY_FLOAT_ARRAY : (count == result.length ? result : Arrays.copyOf(result, count));
     }
 
     /**
      * Removes all occurrences of the specified values from the array.
      * Returns a new array with elements copied from the specified array except all occurrences of the specified values.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p>Uses {@link Double#compare(double, double)}: all NaN values compare equal, while
@@ -13001,7 +13701,6 @@ public final class N extends CommonUtil {
      * @see #removeAllOccurrences(double[], double)
      * @see #remove(double[], double)
      */
-    @SuppressWarnings("deprecation")
     public static double[] removeAll(final double[] a, final double... valuesToRemove) {
         if (isEmpty(a)) {
             return EMPTY_DOUBLE_ARRAY;
@@ -13011,15 +13710,70 @@ public final class N extends CommonUtil {
             return removeAllOccurrences(a, valuesToRemove[0]);
         }
 
-        final DoubleList list = DoubleList.of(a.clone());
-        list.removeAll(DoubleList.of(valuesToRemove));
-        return list.trimToSize().internalArray();
+        final int len = a.length;
+        final int removeLen = valuesToRemove.length;
+        double[] result = null;
+        int count = 0;
+
+        // Double.doubleToLongBits collapses all NaNs and keeps -0.0 distinct from +0.0, matching Double.compare.
+        if (removeLen <= 4 || (removeLen <= 16 && len <= 32)) {
+            final long[] removeBits = new long[removeLen];
+
+            for (int j = 0; j < removeLen; j++) {
+                removeBits[j] = Double.doubleToLongBits(valuesToRemove[j]);
+            }
+
+            for (int i = 0; i < len; i++) {
+                final double v = a[i];
+                final long bits = Double.doubleToLongBits(v);
+                boolean found = false;
+
+                for (int j = 0; j < removeLen; j++) {
+                    if (removeBits[j] == bits) {
+                        found = true;
+                        break;
+                    }
+                }
+
+                if (!found) {
+                    if (result == null) {
+                        result = new double[Math.min(len, 16)];
+                    } else if (count == result.length) {
+                        result = Arrays.copyOf(result, (int) Math.min(len, count + (long) (count >> 1)));
+                    }
+
+                    result[count++] = v;
+                }
+            }
+        } else {
+            final LongKeySet removeSet = new LongKeySet(Math.min(64, removeLen));
+
+            for (final double v : valuesToRemove) {
+                removeSet.add(Double.doubleToLongBits(v));
+            }
+
+            for (int i = 0; i < len; i++) {
+                final double v = a[i];
+
+                if (!removeSet.contains(Double.doubleToLongBits(v))) {
+                    if (result == null) {
+                        result = new double[Math.min(len, 16)];
+                    } else if (count == result.length) {
+                        result = Arrays.copyOf(result, (int) Math.min(len, count + (long) (count >> 1)));
+                    }
+
+                    result[count++] = v;
+                }
+            }
+        }
+
+        return result == null ? EMPTY_DOUBLE_ARRAY : (count == result.length ? result : Arrays.copyOf(result, count));
     }
 
     /**
      * Removes all occurrences of the specified values from the array.
      * Returns a new array with elements copied from the specified array except all occurrences of the specified values.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -13043,22 +13797,50 @@ public final class N extends CommonUtil {
             return removeAllOccurrences(a, valuesToRemove[0]);
         }
 
-        final Set<String> set = toSet(valuesToRemove);
-        final List<String> result = new ArrayList<>();
+        final String[] result = copyOfElementsNotIn(a, toSet(valuesToRemove));
 
-        for (final String e : a) {
-            if (!set.contains(e)) {
-                result.add(e);
+        return result == null ? EMPTY_STRING_ARRAY : result;
+    }
+
+    /**
+     * Returns a new array, of the same component type as {@code a}, holding the elements of {@code a} that are not
+     * contained in {@code valuesToRemove}, in their original order.
+     *
+     * <p>The result buffer is allocated at the first surviving element and grows by half, never beyond
+     * {@code a.length}, so the memory used follows the number of survivors rather than the length of {@code a}:
+     * nothing is allocated when every element is removed (a buffer presized to {@code a.length} would need as much
+     * memory as {@code a} itself to produce an empty result), and when no element is removed the full buffer is
+     * returned as it is, without a final trimming copy.</p>
+     *
+     * @param <T> the component type of the array
+     * @param a the source array, not {@code null}
+     * @param valuesToRemove the values to leave out
+     * @return the surviving elements, or {@code null} if there are none
+     */
+    private static <T> T[] copyOfElementsNotIn(final T[] a, final Set<?> valuesToRemove) {
+        final int len = a.length;
+        T[] result = null;
+        int count = 0;
+
+        for (final T e : a) {
+            if (!valuesToRemove.contains(e)) {
+                if (result == null) {
+                    result = newArray(a.getClass().getComponentType(), Math.min(len, 16));
+                } else if (count == result.length) {
+                    result = Arrays.copyOf(result, (int) Math.min(len, count + (long) (count >> 1)));
+                }
+
+                result[count++] = e;
             }
         }
 
-        return result.toArray(new String[0]);
+        return result == null || count == result.length ? result : Arrays.copyOf(result, count);
     }
 
     /**
      * Removes all occurrences of the specified values from the array.
      * Returns a new array with elements copied from the specified array except all occurrences of the specified values.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -13093,16 +13875,9 @@ public final class N extends CommonUtil {
             return removeAllOccurrences(a, valuesToRemove[0]);
         }
 
-        final Set<Object> set = toSet(valuesToRemove);
-        final List<T> result = new ArrayList<>();
+        final T[] result = copyOfElementsNotIn(a, toSet(valuesToRemove));
 
-        for (final T e : a) {
-            if (!set.contains(e)) {
-                result.add(e);
-            }
-        }
-
-        return result.toArray((T[]) newArray(a.getClass().getComponentType(), result.size()));
+        return result == null ? (T[]) newArray(a.getClass().getComponentType(), 0) : result;
     }
 
     /**
@@ -13126,6 +13901,8 @@ public final class N extends CommonUtil {
     public static <T> boolean removeAll(final Collection<T> c, final T... valuesToRemove) throws UnsupportedOperationException {
         if (isEmpty(c) || isEmpty(valuesToRemove)) {
             return false;
+        } else if (valuesToRemove.length == 1) {
+            return removeAllOccurrences(c, valuesToRemove[0]);
         } else {
             // toSet already produces an independent set, so the shared implementation is told it does not
             // need to snapshot the values a second time.
@@ -13404,7 +14181,7 @@ public final class N extends CommonUtil {
     /**
      * Removes all occurrences of the specified value from the array.
      * Returns a new array with elements copied from the specified array except all occurrences of the specified value.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -13425,24 +14202,42 @@ public final class N extends CommonUtil {
             return EMPTY_BOOLEAN_ARRAY;
         }
 
-        final boolean[] copy = a.clone();
-        int idx = 0;
+        final int len = a.length;
+        int firstMatch = -1;
+        int matchCount = 0;
 
-        for (final boolean element : a) {
-            if (element == valueToRemove) {
-                continue;
+        for (int i = 0; i < len; i++) {
+            if (a[i] == valueToRemove) {
+                if (firstMatch < 0) {
+                    firstMatch = i;
+                }
+
+                matchCount++;
             }
-
-            copy[idx++] = element;
         }
 
-        return idx == copy.length ? copy : copyOfRange(copy, 0, idx);
+        if (matchCount == 0) {
+            return a.clone();
+        } else if (matchCount == len) {
+            return EMPTY_BOOLEAN_ARRAY;
+        }
+
+        final boolean[] result = new boolean[len - matchCount];
+        copy(a, 0, result, 0, firstMatch);
+
+        for (int i = firstMatch + 1, idx = firstMatch; i < len; i++) {
+            if (a[i] != valueToRemove) {
+                result[idx++] = a[i];
+            }
+        }
+
+        return result;
     }
 
     /**
      * Removes all occurrences of the specified value from the array.
      * Returns a new array with elements copied from the specified array except all occurrences of the specified value.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -13461,24 +14256,42 @@ public final class N extends CommonUtil {
             return EMPTY_CHAR_ARRAY;
         }
 
-        final char[] copy = a.clone();
-        int idx = 0;
+        final int len = a.length;
+        int firstMatch = -1;
+        int matchCount = 0;
 
-        for (final char element : a) {
-            if (element == valueToRemove) {
-                continue;
+        for (int i = 0; i < len; i++) {
+            if (a[i] == valueToRemove) {
+                if (firstMatch < 0) {
+                    firstMatch = i;
+                }
+
+                matchCount++;
             }
-
-            copy[idx++] = element;
         }
 
-        return idx == copy.length ? copy : copyOfRange(copy, 0, idx);
+        if (matchCount == 0) {
+            return a.clone();
+        } else if (matchCount == len) {
+            return EMPTY_CHAR_ARRAY;
+        }
+
+        final char[] result = new char[len - matchCount];
+        copy(a, 0, result, 0, firstMatch);
+
+        for (int i = firstMatch + 1, idx = firstMatch; i < len; i++) {
+            if (a[i] != valueToRemove) {
+                result[idx++] = a[i];
+            }
+        }
+
+        return result;
     }
 
     /**
      * Removes all occurrences of the specified value from the array.
      * Returns a new array with elements copied from the specified array except all occurrences of the specified value.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -13497,24 +14310,42 @@ public final class N extends CommonUtil {
             return EMPTY_BYTE_ARRAY;
         }
 
-        final byte[] copy = a.clone();
-        int idx = 0;
+        final int len = a.length;
+        int firstMatch = -1;
+        int matchCount = 0;
 
-        for (final byte element : a) {
-            if (element == valueToRemove) {
-                continue;
+        for (int i = 0; i < len; i++) {
+            if (a[i] == valueToRemove) {
+                if (firstMatch < 0) {
+                    firstMatch = i;
+                }
+
+                matchCount++;
             }
-
-            copy[idx++] = element;
         }
 
-        return idx == copy.length ? copy : copyOfRange(copy, 0, idx);
+        if (matchCount == 0) {
+            return a.clone();
+        } else if (matchCount == len) {
+            return EMPTY_BYTE_ARRAY;
+        }
+
+        final byte[] result = new byte[len - matchCount];
+        copy(a, 0, result, 0, firstMatch);
+
+        for (int i = firstMatch + 1, idx = firstMatch; i < len; i++) {
+            if (a[i] != valueToRemove) {
+                result[idx++] = a[i];
+            }
+        }
+
+        return result;
     }
 
     /**
      * Removes all occurrences of the specified value from the array.
      * Returns a new array with elements copied from the specified array except all occurrences of the specified value.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -13533,24 +14364,42 @@ public final class N extends CommonUtil {
             return EMPTY_SHORT_ARRAY;
         }
 
-        final short[] copy = a.clone();
-        int idx = 0;
+        final int len = a.length;
+        int firstMatch = -1;
+        int matchCount = 0;
 
-        for (final short element : a) {
-            if (element == valueToRemove) {
-                continue;
+        for (int i = 0; i < len; i++) {
+            if (a[i] == valueToRemove) {
+                if (firstMatch < 0) {
+                    firstMatch = i;
+                }
+
+                matchCount++;
             }
-
-            copy[idx++] = element;
         }
 
-        return idx == copy.length ? copy : copyOfRange(copy, 0, idx);
+        if (matchCount == 0) {
+            return a.clone();
+        } else if (matchCount == len) {
+            return EMPTY_SHORT_ARRAY;
+        }
+
+        final short[] result = new short[len - matchCount];
+        copy(a, 0, result, 0, firstMatch);
+
+        for (int i = firstMatch + 1, idx = firstMatch; i < len; i++) {
+            if (a[i] != valueToRemove) {
+                result[idx++] = a[i];
+            }
+        }
+
+        return result;
     }
 
     /**
      * Removes all occurrences of the specified value from the array.
      * Returns a new array with elements copied from the specified array except all occurrences of the specified value.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -13571,24 +14420,42 @@ public final class N extends CommonUtil {
             return EMPTY_INT_ARRAY;
         }
 
-        final int[] copy = a.clone();
-        int idx = 0;
+        final int len = a.length;
+        int firstMatch = -1;
+        int matchCount = 0;
 
-        for (final int element : a) {
-            if (element == valueToRemove) {
-                continue;
+        for (int i = 0; i < len; i++) {
+            if (a[i] == valueToRemove) {
+                if (firstMatch < 0) {
+                    firstMatch = i;
+                }
+
+                matchCount++;
             }
-
-            copy[idx++] = element;
         }
 
-        return idx == copy.length ? copy : copyOfRange(copy, 0, idx);
+        if (matchCount == 0) {
+            return a.clone();
+        } else if (matchCount == len) {
+            return EMPTY_INT_ARRAY;
+        }
+
+        final int[] result = new int[len - matchCount];
+        copy(a, 0, result, 0, firstMatch);
+
+        for (int i = firstMatch + 1, idx = firstMatch; i < len; i++) {
+            if (a[i] != valueToRemove) {
+                result[idx++] = a[i];
+            }
+        }
+
+        return result;
     }
 
     /**
      * Removes all occurrences of the specified value from the array.
      * Returns a new array with elements copied from the specified array except all occurrences of the specified value.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -13607,24 +14474,42 @@ public final class N extends CommonUtil {
             return EMPTY_LONG_ARRAY;
         }
 
-        final long[] copy = a.clone();
-        int idx = 0;
+        final int len = a.length;
+        int firstMatch = -1;
+        int matchCount = 0;
 
-        for (final long element : a) {
-            if (element == valueToRemove) {
-                continue;
+        for (int i = 0; i < len; i++) {
+            if (a[i] == valueToRemove) {
+                if (firstMatch < 0) {
+                    firstMatch = i;
+                }
+
+                matchCount++;
             }
-
-            copy[idx++] = element;
         }
 
-        return idx == copy.length ? copy : copyOfRange(copy, 0, idx);
+        if (matchCount == 0) {
+            return a.clone();
+        } else if (matchCount == len) {
+            return EMPTY_LONG_ARRAY;
+        }
+
+        final long[] result = new long[len - matchCount];
+        copy(a, 0, result, 0, firstMatch);
+
+        for (int i = firstMatch + 1, idx = firstMatch; i < len; i++) {
+            if (a[i] != valueToRemove) {
+                result[idx++] = a[i];
+            }
+        }
+
+        return result;
     }
 
     /**
      * Removes all occurrences of the specified value from the array.
      * Returns a new array with elements copied from the specified array except all occurrences of the specified value.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -13646,24 +14531,42 @@ public final class N extends CommonUtil {
             return EMPTY_FLOAT_ARRAY;
         }
 
-        final float[] copy = a.clone();
-        int idx = 0;
+        final int len = a.length;
+        int firstMatch = -1;
+        int matchCount = 0;
 
-        for (final float element : a) {
-            if (equals(element, valueToRemove)) {
-                continue;
+        for (int i = 0; i < len; i++) {
+            if (equals(a[i], valueToRemove)) {
+                if (firstMatch < 0) {
+                    firstMatch = i;
+                }
+
+                matchCount++;
             }
-
-            copy[idx++] = element;
         }
 
-        return idx == copy.length ? copy : copyOfRange(copy, 0, idx);
+        if (matchCount == 0) {
+            return a.clone();
+        } else if (matchCount == len) {
+            return EMPTY_FLOAT_ARRAY;
+        }
+
+        final float[] result = new float[len - matchCount];
+        copy(a, 0, result, 0, firstMatch);
+
+        for (int i = firstMatch + 1, idx = firstMatch; i < len; i++) {
+            if (!equals(a[i], valueToRemove)) {
+                result[idx++] = a[i];
+            }
+        }
+
+        return result;
     }
 
     /**
      * Removes all occurrences of the specified value from the array.
      * Returns a new array with elements copied from the specified array except all occurrences of the specified value.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -13685,24 +14588,42 @@ public final class N extends CommonUtil {
             return EMPTY_DOUBLE_ARRAY;
         }
 
-        final double[] copy = a.clone();
-        int idx = 0;
+        final int len = a.length;
+        int firstMatch = -1;
+        int matchCount = 0;
 
-        for (final double element : a) {
-            if (equals(element, valueToRemove)) {
-                continue;
+        for (int i = 0; i < len; i++) {
+            if (equals(a[i], valueToRemove)) {
+                if (firstMatch < 0) {
+                    firstMatch = i;
+                }
+
+                matchCount++;
             }
-
-            copy[idx++] = element;
         }
 
-        return idx == copy.length ? copy : copyOfRange(copy, 0, idx);
+        if (matchCount == 0) {
+            return a.clone();
+        } else if (matchCount == len) {
+            return EMPTY_DOUBLE_ARRAY;
+        }
+
+        final double[] result = new double[len - matchCount];
+        copy(a, 0, result, 0, firstMatch);
+
+        for (int i = firstMatch + 1, idx = firstMatch; i < len; i++) {
+            if (!equals(a[i], valueToRemove)) {
+                result[idx++] = a[i];
+            }
+        }
+
+        return result;
     }
 
     /**
      * Removes all occurrences of the specified value from the array.
      * Returns a new array with elements copied from the specified array except all occurrences of the specified value.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -13721,24 +14642,42 @@ public final class N extends CommonUtil {
             return EMPTY_STRING_ARRAY;
         }
 
-        final String[] copy = a.clone();
-        int idx = 0;
+        final int len = a.length;
+        int firstMatch = -1;
+        int matchCount = 0;
 
-        for (final String element : a) {
-            if (equals(element, valueToRemove)) {
-                continue;
+        for (int i = 0; i < len; i++) {
+            if (equals(a[i], valueToRemove)) {
+                if (firstMatch < 0) {
+                    firstMatch = i;
+                }
+
+                matchCount++;
             }
-
-            copy[idx++] = element;
         }
 
-        return idx == copy.length ? copy : copyOfRange(copy, 0, idx);
+        if (matchCount == 0) {
+            return a.clone();
+        } else if (matchCount == len) {
+            return EMPTY_STRING_ARRAY;
+        }
+
+        final String[] result = new String[len - matchCount];
+        copy(a, 0, result, 0, firstMatch);
+
+        for (int i = firstMatch + 1, idx = firstMatch; i < len; i++) {
+            if (!equals(a[i], valueToRemove)) {
+                result[idx++] = a[i];
+            }
+        }
+
+        return result;
     }
 
     /**
      * Removes all occurrences of the specified value from the array.
      * Returns a new array with elements copied from the specified array except all occurrences of the specified value.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -13765,18 +14704,36 @@ public final class N extends CommonUtil {
             return a;
         }
 
-        final T[] copy = a.clone();
-        int idx = 0;
+        final int len = a.length;
+        int firstMatch = -1;
+        int matchCount = 0;
 
-        for (final T element : a) {
-            if (equals(element, valueToRemove)) {
-                continue;
+        for (int i = 0; i < len; i++) {
+            if (equals(a[i], valueToRemove)) {
+                if (firstMatch < 0) {
+                    firstMatch = i;
+                }
+
+                matchCount++;
             }
-
-            copy[idx++] = element;
         }
 
-        return idx == copy.length ? copy : copyOfRange(copy, 0, idx);
+        if (matchCount == 0) {
+            return a.clone();
+        } else if (matchCount == len) {
+            return (T[]) newArray(a.getClass().getComponentType(), 0);
+        }
+
+        final T[] result = (T[]) newArray(a.getClass().getComponentType(), len - matchCount);
+        copy(a, 0, result, 0, firstMatch);
+
+        for (int i = firstMatch + 1, idx = firstMatch; i < len; i++) {
+            if (!equals(a[i], valueToRemove)) {
+                result[idx++] = a[i];
+            }
+        }
+
+        return result;
     }
 
     /**
@@ -13800,14 +14757,12 @@ public final class N extends CommonUtil {
             return false;
         }
 
-        // The one-element set is created here, so it cannot be `c` or a view of it: telling removeAll so skips the
-        // view-safe two-pass (identity-set) route, which cost 11-50x a plain removeIf for this common call.
-        return removeAll(c, asSet(valueToRemove), true);
+        return c instanceof Set ? c.remove(valueToRemove) : c.removeIf(e -> equals(e, valueToRemove));
     }
 
     /**
      * Returns a new array with elements from the input array but without any duplicates.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -13834,7 +14789,7 @@ public final class N extends CommonUtil {
     /**
      * Returns a new array with distinct elements within the specified range: the implementation behind the public
      * {@link #distinct(boolean[], int, int)} (not deprecated; the public boolean {@code removeDuplicates} overloads are).
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * @param a the boolean array from which duplicates should be removed.
@@ -13853,23 +14808,20 @@ public final class N extends CommonUtil {
             return copyOfRange(a, fromIndex, toIndex);
         }
 
-        final Boolean[] b = new Boolean[2];
+        final boolean first = a[fromIndex];
 
-        for (int i = fromIndex; i < toIndex; i++) {
-            if (b[0] == null) {
-                b[0] = a[i];
-            } else if (b[0] != a[i]) {
-                b[1] = a[i];
-                break;
+        for (int i = fromIndex + 1; i < toIndex; i++) {
+            if (a[i] != first) {
+                return new boolean[] { first, !first };
             }
         }
 
-        return b[1] == null ? new boolean[] { b[0] } : new boolean[] { b[0], b[1] };
+        return new boolean[] { first };
     }
 
     /**
      * Returns a new array with elements from the input array but without any duplicates.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -13896,7 +14848,7 @@ public final class N extends CommonUtil {
     /**
      * Removes duplicate elements from the array.
      * Returns a new array with distinct elements.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -13913,7 +14865,7 @@ public final class N extends CommonUtil {
      * @param a the array from which duplicates should be removed.
      * @param isSorted {@code true} if the array is already sorted, {@code false} otherwise. If {@code true}, a more efficient algorithm is used
      *        that removes only <i>adjacent</i> duplicates: equal elements must be adjacent (as in a sorted array), otherwise
-     *        non-adjacent duplicates are kept (e.g. {@code {1, 2, 1}} stays {@code {1, 2, 1}}).
+     *        non-adjacent duplicates are kept (e.g. {@code {'a', 'b', 'a'}} stays {@code {'a', 'b', 'a'}}).
      * @return a new array with all duplicates removed. An empty array is returned if the specified array is {@code null} or empty.
      * @see #distinct(char[])
      * @see #removeDuplicates(char[], int, int, boolean)
@@ -13929,7 +14881,7 @@ public final class N extends CommonUtil {
     /**
      * Removes duplicate elements from the specified range of the array.
      * Returns a new array with distinct elements within the specified range, preserving the order of first occurrence.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Algorithm:</b></p>
@@ -13962,8 +14914,8 @@ public final class N extends CommonUtil {
      *                 {@code false} otherwise. With {@code true} only <i>adjacent</i> duplicates are removed, so equal
      *                 elements must be adjacent; non-adjacent duplicates of an unsorted range are kept
      * @return a new array with distinct elements within the specified range, preserving order of first occurrence.
-     *         Returns an empty array if the input is {@code null} or empty.
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     *         Returns an empty array for a {@code null} or empty array only when the range is {@code [0, 0)}.
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex} (a {@code null} array has length 0)
      * @see #distinct(char[])
      * @see #removeDuplicates(char[], boolean)
      */
@@ -14049,7 +15001,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements from the input array but without any duplicates.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -14076,7 +15028,7 @@ public final class N extends CommonUtil {
     /**
      * Removes duplicate elements from the array.
      * Returns a new array with distinct elements.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -14103,7 +15055,7 @@ public final class N extends CommonUtil {
     /**
      * Removes duplicate elements from the specified range of the array.
      * Returns a new array with distinct elements within the specified range.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -14117,8 +15069,8 @@ public final class N extends CommonUtil {
      * @param a the array from which duplicates should be removed.
      * @param fromIndex the initial index of the range to be considered for duplicate removal.
      * @param toIndex the final index of the range to be considered for duplicate removal.
-     * @param isSorted {@code true} if the array is already sorted, {@code false} otherwise. If {@code true}, a more efficient algorithm is used
-     *        that removes only <i>adjacent</i> duplicates: equal elements must be adjacent (as in a sorted array), otherwise
+     * @param isSorted {@code true} if the specified range is already sorted, {@code false} otherwise. If {@code true}, a more efficient algorithm is used
+     *        that removes only <i>adjacent</i> duplicates: equal elements must be adjacent (as in a sorted range), otherwise
      *        non-adjacent duplicates are kept (e.g. {@code {1, 2, 1}} stays {@code {1, 2, 1}}).
      * @return a new array with distinct elements within the specified range.
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex} (a {@code null} array has length 0)
@@ -14169,7 +15121,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements from the input array but without any duplicates.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -14196,7 +15148,7 @@ public final class N extends CommonUtil {
     /**
      * Removes duplicate elements from the array.
      * Returns a new array with distinct elements.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -14223,7 +15175,7 @@ public final class N extends CommonUtil {
     /**
      * Removes duplicate elements from the specified range of the array.
      * Returns a new array with distinct elements within the specified range.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -14237,8 +15189,8 @@ public final class N extends CommonUtil {
      * @param a the array from which duplicates should be removed.
      * @param fromIndex the initial index of the range to be considered for duplicate removal.
      * @param toIndex the final index of the range to be considered for duplicate removal.
-     * @param isSorted {@code true} if the array is already sorted, {@code false} otherwise. If {@code true}, a more efficient algorithm is used
-     *        that removes only <i>adjacent</i> duplicates: equal elements must be adjacent (as in a sorted array), otherwise
+     * @param isSorted {@code true} if the specified range is already sorted, {@code false} otherwise. If {@code true}, a more efficient algorithm is used
+     *        that removes only <i>adjacent</i> duplicates: equal elements must be adjacent (as in a sorted range), otherwise
      *        non-adjacent duplicates are kept (e.g. {@code {1, 2, 1}} stays {@code {1, 2, 1}}).
      * @return a new array with distinct elements within the specified range.
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex} (a {@code null} array has length 0)
@@ -14317,7 +15269,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements from the input array but without any duplicates.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -14344,7 +15296,7 @@ public final class N extends CommonUtil {
     /**
      * Removes duplicate elements from the array.
      * Returns a new array with distinct elements.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -14377,7 +15329,7 @@ public final class N extends CommonUtil {
     /**
      * Removes duplicate elements from the specified range of the array.
      * Returns a new array with distinct elements within the specified range.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -14391,8 +15343,8 @@ public final class N extends CommonUtil {
      * @param a the array from which duplicates should be removed.
      * @param fromIndex the initial index of the range to be considered for duplicate removal.
      * @param toIndex the final index of the range to be considered for duplicate removal.
-     * @param isSorted {@code true} if the array is already sorted, {@code false} otherwise. If {@code true}, a more efficient algorithm is used
-     *        that removes only <i>adjacent</i> duplicates: equal elements must be adjacent (as in a sorted array), otherwise
+     * @param isSorted {@code true} if the specified range is already sorted, {@code false} otherwise. If {@code true}, a more efficient algorithm is used
+     *        that removes only <i>adjacent</i> duplicates: equal elements must be adjacent (as in a sorted range), otherwise
      *        non-adjacent duplicates are kept (e.g. {@code {1, 2, 1}} stays {@code {1, 2, 1}}).
      * @return a new array with distinct elements within the specified range.
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex} (a {@code null} array has length 0)
@@ -14439,7 +15391,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements from the input array but without any duplicates.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -14466,7 +15418,7 @@ public final class N extends CommonUtil {
     /**
      * Removes duplicate elements from the array.
      * Returns a new array with distinct elements.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -14493,7 +15445,7 @@ public final class N extends CommonUtil {
     /**
      * Removes duplicate elements from the specified range of the array.
      * Returns a new array with distinct elements within the specified range.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -14507,8 +15459,8 @@ public final class N extends CommonUtil {
      * @param a the array from which duplicates should be removed.
      * @param fromIndex the initial index of the range to be considered for duplicate removal.
      * @param toIndex the final index of the range to be considered for duplicate removal.
-     * @param isSorted {@code true} if the array is already sorted, {@code false} otherwise. If {@code true}, a more efficient algorithm is used
-     *        that removes only <i>adjacent</i> duplicates: equal elements must be adjacent (as in a sorted array), otherwise
+     * @param isSorted {@code true} if the specified range is already sorted, {@code false} otherwise. If {@code true}, a more efficient algorithm is used
+     *        that removes only <i>adjacent</i> duplicates: equal elements must be adjacent (as in a sorted range), otherwise
      *        non-adjacent duplicates are kept (e.g. {@code {1, 2, 1}} stays {@code {1, 2, 1}}).
      * @return a new array with distinct elements within the specified range.
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex} (a {@code null} array has length 0)
@@ -14555,7 +15507,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements from the input array but without any duplicates.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -14582,7 +15534,7 @@ public final class N extends CommonUtil {
     /**
      * Removes duplicate elements from the array.
      * Returns a new array with distinct elements.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -14609,7 +15561,7 @@ public final class N extends CommonUtil {
     /**
      * Removes duplicate elements from the specified range of the array.
      * Returns a new array with distinct elements within the specified range.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -14623,8 +15575,8 @@ public final class N extends CommonUtil {
      * @param a the array from which duplicates should be removed.
      * @param fromIndex the initial index of the range to be considered for duplicate removal.
      * @param toIndex the final index of the range to be considered for duplicate removal.
-     * @param isSorted {@code true} if the array is already sorted, {@code false} otherwise. If {@code true}, a more efficient algorithm is used
-     *        that removes only <i>adjacent</i> duplicates: equal elements must be adjacent (as in a sorted array), otherwise
+     * @param isSorted {@code true} if the specified range is already sorted, {@code false} otherwise. If {@code true}, a more efficient algorithm is used
+     *        that removes only <i>adjacent</i> duplicates: equal elements must be adjacent (as in a sorted range), otherwise
      *        non-adjacent duplicates are kept (e.g. {@code {1, 2, 1}} stays {@code {1, 2, 1}}).
      * @return a new array with distinct elements within the specified range.
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex} (a {@code null} array has length 0)
@@ -14672,7 +15624,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements from the input array but without any duplicates.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -14699,7 +15651,7 @@ public final class N extends CommonUtil {
     /**
      * Removes duplicate elements from the array.
      * Returns a new array with distinct elements.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -14726,7 +15678,7 @@ public final class N extends CommonUtil {
     /**
      * Removes duplicate elements from the specified range of the array.
      * Returns a new array with distinct elements within the specified range.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -14740,8 +15692,8 @@ public final class N extends CommonUtil {
      * @param a the array from which duplicates should be removed.
      * @param fromIndex the initial index of the range to be considered for duplicate removal.
      * @param toIndex the final index of the range to be considered for duplicate removal.
-     * @param isSorted {@code true} if the array is already sorted, {@code false} otherwise. If {@code true}, a more efficient algorithm is used
-     *        that removes only <i>adjacent</i> duplicates: equal elements must be adjacent (as in a sorted array), otherwise
+     * @param isSorted {@code true} if the specified range is already sorted, {@code false} otherwise. If {@code true}, a more efficient algorithm is used
+     *        that removes only <i>adjacent</i> duplicates: equal elements must be adjacent (as in a sorted range), otherwise
      *        non-adjacent duplicates are kept (e.g. {@code {1, 2, 1}} stays {@code {1, 2, 1}}).
      * @return a new array with distinct elements within the specified range.
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex} (a {@code null} array has length 0)
@@ -14789,7 +15741,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements from the input array but without any duplicates.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -14815,7 +15767,7 @@ public final class N extends CommonUtil {
     /**
      * Removes duplicate elements from the array.
      * Returns a new array with distinct elements.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -14832,7 +15784,7 @@ public final class N extends CommonUtil {
      * @param a the array from which duplicates should be removed.
      * @param isSorted {@code true} if the array is already sorted, {@code false} otherwise. If {@code true}, a more efficient algorithm is used
      *        that removes only <i>adjacent</i> duplicates: equal elements must be adjacent (as in a sorted array), otherwise
-     *        non-adjacent duplicates are kept (e.g. {@code {1, 2, 1}} stays {@code {1, 2, 1}}).
+     *        non-adjacent duplicates are kept (e.g. {@code {"a", "b", "a"}} stays {@code {"a", "b", "a"}}).
      * @return a new array with all duplicates removed. An empty array is returned if the specified array is {@code null} or empty.
      * @see #distinct(Object[])
      * @see #removeDuplicates(String[], int, int, boolean)
@@ -14848,7 +15800,7 @@ public final class N extends CommonUtil {
     /**
      * Removes duplicate elements from the specified range of the array.
      * Returns a new array with distinct elements within the specified range.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -14862,9 +15814,9 @@ public final class N extends CommonUtil {
      * @param a the array from which duplicates should be removed.
      * @param fromIndex the initial index of the range to be considered for duplicate removal.
      * @param toIndex the final index of the range to be considered for duplicate removal.
-     * @param isSorted {@code true} if the array is already sorted, {@code false} otherwise. If {@code true}, a more efficient algorithm is used
-     *        that removes only <i>adjacent</i> duplicates: equal elements must be adjacent (as in a sorted array), otherwise
-     *        non-adjacent duplicates are kept (e.g. {@code {1, 2, 1}} stays {@code {1, 2, 1}}).
+     * @param isSorted {@code true} if the specified range is already sorted, {@code false} otherwise. If {@code true}, a more efficient algorithm is used
+     *        that removes only <i>adjacent</i> duplicates: equal elements must be adjacent (as in a sorted range), otherwise
+     *        non-adjacent duplicates are kept (e.g. {@code {"a", "b", "a"}} stays {@code {"a", "b", "a"}}).
      * @return a new array with distinct elements within the specified range.
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex} (a {@code null} array has length 0)
      */
@@ -14891,7 +15843,7 @@ public final class N extends CommonUtil {
 
             return idx == b.length ? b : copyOfRange(b, 0, idx);
         } else {
-            final Set<String> set = newLinkedHashSet(toIndex - fromIndex);
+            final Set<String> set = newLinkedHashSet(Math.min(64, toIndex - fromIndex));
 
             //noinspection ManualArrayToCollectionCopy
             for (int i = fromIndex; i < toIndex; i++) {
@@ -14915,7 +15867,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with elements from the input array but without any duplicates.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -14946,7 +15898,7 @@ public final class N extends CommonUtil {
     /**
      * Removes duplicate elements from the array.
      * Returns a new array with distinct elements.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -14985,7 +15937,7 @@ public final class N extends CommonUtil {
     /**
      * Removes duplicate elements from the specified range of the array.
      * Returns a new array with distinct elements within the specified range.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -15003,8 +15955,8 @@ public final class N extends CommonUtil {
      * @param a the array from which duplicates should be removed.
      * @param fromIndex the initial index of the range to be considered for duplicate removal.
      * @param toIndex the final index of the range to be considered for duplicate removal.
-     * @param isSorted {@code true} if the array is already sorted, {@code false} otherwise. If {@code true}, a more efficient algorithm is used
-     *        that removes only <i>adjacent</i> duplicates: equal elements must be adjacent (as in a sorted array), otherwise
+     * @param isSorted {@code true} if the specified range is already sorted, {@code false} otherwise. If {@code true}, a more efficient algorithm is used
+     *        that removes only <i>adjacent</i> duplicates: equal elements must be adjacent (as in a sorted range), otherwise
      *        non-adjacent duplicates are kept (e.g. {@code {1, 2, 1}} stays {@code {1, 2, 1}}).
      * @return a new array with distinct elements within the specified range; the input array itself - which is
      *         {@code null} if {@code a} is {@code null} - is returned when {@code a} is {@code null} or empty
@@ -15088,9 +16040,8 @@ public final class N extends CommonUtil {
      * first removal with its content unchanged. Other collections are deduplicated through their iterator's
      * {@code remove()} ({@code isSorted == true}, or two elements), or - when that is unsupported, as for a
      * {@code Multiset}, or {@code isSorted} is {@code false} - re-populated with their distinct elements. If that
-     * re-population fails part-way, the original content is restored on a best-effort basis before the failure
-     * propagates. If restoration also fails, the collection may be empty or partially populated; a distinct
-     * restoration failure is suppressed.</p>
+     * re-population fails part-way, the failure propagates and the original content is not restored: the collection
+     * keeps only the elements re-added before the failure, which may be none.</p>
      *
      * @param c the collection from which duplicates should be removed.
      * @param isSorted a boolean flag indicating whether the input collection is sorted, so that only <i>adjacent</i>
@@ -15129,7 +16080,7 @@ public final class N extends CommonUtil {
                         return false;
                     });
                 } else {
-                    final Set<Object> seen = newHashSet(c.size());
+                    final Set<Object> seen = newHashSet(Math.min(64, c.size()));
 
                     return c.removeIf(e -> {
                         if (seen.add(hashKey(e))) {
@@ -15195,13 +16146,32 @@ public final class N extends CommonUtil {
             }
         }
 
-        final List<?> list = distinct(c);
+        final List<?> list;
+
+        if (isSorted) {
+            // Preserve adjacent-only semantics when falling back after iterator().remove() throws UOE.
+            final List<Object> kept = new ArrayList<>(c.size());
+            Object previous = NO_PREVIOUS_ELEMENT;
+
+            for (final Object e : c) {
+                if (previous == NO_PREVIOUS_ELEMENT || !duplicateEquals(e, previous)) {
+                    kept.add(e);
+                    previous = e;
+                }
+            }
+
+            list = kept;
+        } else {
+            list = distinct(c);
+        }
+
         final boolean containsDuplicates = list.size() != c.size();
 
         if (containsDuplicates) {
-            // Both toArray() calls run before replaceElements does, so the snapshot is taken while the
-            // collection is still intact and a failing re-add can attempt to restore the original content.
-            replaceElements(c, list.toArray(), c.toArray());
+            final Object[] newElements = list.toArray();
+            // the first element always survives de-duplication, so newElements[0] is c's original first element
+            // Deliberately no rollback: if re-populating fails part-way, c is not restored to its original content.
+            replaceElements(c, newElements, newElements[0]);
         }
 
         return containsDuplicates;
@@ -15226,7 +16196,7 @@ public final class N extends CommonUtil {
             return false;
         }
 
-        final Set<Object> seen = newHashSet(c.size());
+        final Set<Object> seen = newHashSet(Math.min(64, c.size()));
 
         for (final Object e : c) {
             if (!seen.add(hashKey(e))) {
@@ -15239,7 +16209,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with the specified range of elements removed
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -15280,7 +16250,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with the specified range of elements removed
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -15321,7 +16291,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with the specified range of elements removed
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -15362,7 +16332,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with the specified range of elements removed
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -15403,7 +16373,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with the specified range of elements removed
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -15444,7 +16414,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with the specified range of elements removed
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -15485,7 +16455,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with the specified range of elements removed
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -15526,7 +16496,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with the specified range of elements removed
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -15567,7 +16537,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with the specified range of elements removed
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -15609,7 +16579,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with the specified range of elements removed
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -15711,7 +16681,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new String with the specified range of chars removed.
-     * <br />
+     * <br>
      * The original String remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -15739,7 +16709,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with the specified range replaced with the replacement array.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -15791,7 +16761,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with the specified range replaced with the replacement array.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -15843,7 +16813,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with the specified range replaced with the replacement array.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -15895,7 +16865,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with the specified range replaced with the replacement array.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -15947,7 +16917,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with the specified range replaced with the replacement array.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -15999,7 +16969,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with the specified range replaced with the replacement array.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -16051,7 +17021,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with the specified range replaced with the replacement array.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -16103,7 +17073,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with the specified range replaced with the replacement array.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -16155,7 +17125,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with the specified range replaced with the replacement array.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -16206,7 +17176,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array with the specified range replaced with the replacement array.
-     * <br />
+     * <br>
      * The original array remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -16219,7 +17189,7 @@ public final class N extends CommonUtil {
      *
      * <p><b>Result component type:</b> the returned array's runtime component type is always {@code a}'s,
      * whatever {@code a}'s length. An element of {@code replacement} that is not assignable to that type
-     * therefore raises an {@link ArrayStoreException}.
+     * therefore raises an {@link ArrayStoreException}.</p>
      *
      * @param <T> the type of elements in the array
      * @param a the original array, must not be {@code null}
@@ -16284,9 +17254,9 @@ public final class N extends CommonUtil {
      * // changed = true, list = ["a", "x", "y", "d", "e"]
      * }</pre>
      *
-     * <p>If this method has to re-populate the list and that fails part-way, the original
-     * content is restored on a best-effort basis before the failure propagates. If restoration also
-     * fails, the list may be empty or partially populated; a distinct restoration failure is suppressed.</p>
+     * <p>If this method has to re-populate the list and that fails part-way, the failure propagates and the
+     * original content is not restored: the list keeps only the elements re-added before the failure, which may be
+     * none.</p>
      *
      * @param <T> the type of elements in the list and replacement collection
      * @param c the original list to be modified (must not be {@code null})
@@ -16297,10 +17267,11 @@ public final class N extends CommonUtil {
      * @return a boolean indicating whether the list was modified
      * @throws IllegalArgumentException if the original list {@code c} is {@code null}.
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > c.size()} or {@code fromIndex > toIndex}
+     * @throws ArithmeticException if the resulting list size would exceed {@link Integer#MAX_VALUE}
      * @throws UnsupportedOperationException if the list does not support the required replacement operation
      */
     public static <T> boolean replaceRange(@NotNull final List<T> c, final int fromIndex, final int toIndex, final Collection<? extends T> replacement)
-            throws IllegalArgumentException, IndexOutOfBoundsException, UnsupportedOperationException {
+            throws IllegalArgumentException, IndexOutOfBoundsException, ArithmeticException, UnsupportedOperationException {
         checkArgNotNull(c, cs.c);
 
         final int size = size(c);
@@ -16315,49 +17286,53 @@ public final class N extends CommonUtil {
             return removeRange(c, fromIndex, toIndex);
         }
 
-        final List<? extends T> replacementSnapshot = new ArrayList<>(replacement);
+        final Object[] replacementArray = replacement.toArray();
 
-        if (replacementSnapshot.size() == toIndex - fromIndex) {
+        if (replacementArray.length == toIndex - fromIndex) {
             if (c instanceof RandomAccess) {
                 int index = fromIndex;
 
-                for (final T element : replacementSnapshot) {
-                    c.set(index++, element);
+                for (final Object element : replacementArray) {
+                    c.set(index++, (T) element);
                 }
             } else {
                 final ListIterator<T> iter = c.listIterator(fromIndex);
 
-                for (final T element : replacementSnapshot) {
+                for (final Object element : replacementArray) {
                     iter.next();
-                    iter.set(element);
+                    iter.set((T) element);
                 }
             }
 
             return true;
         }
 
-        // Build the whole new content first, then swap it in with a rollback. The previous shape dropped
-        // the tail before appending the replacement, so a failure part-way through left the caller with a
-        // truncated list and the saved tail discarded. The equal-size set() fast path above is untouched,
-        // so replacing a range with the same number of elements still works on a fixed-size list.
-        final Object[] snapshot = c.toArray();
-        final List<T> newContent = new ArrayList<>(fromIndex + replacementSnapshot.size() + (size - toIndex));
+        // Build the whole new content first, then swap it in with clear() + addAll() (no rollback). The equal-size
+        // set() fast path above is untouched, so replacing a range with the same number of elements still works
+        // on a fixed-size list.
+        final Object[] oldElements = c.toArray();
+        final int newSize = Numbers.toIntExact((long) size - (toIndex - fromIndex) + replacementArray.length);
+        final Object[] newElements = new Object[newSize];
 
-        newContent.addAll(c.subList(0, fromIndex));
-        newContent.addAll(replacementSnapshot);
-
-        if (toIndex < size) {
-            newContent.addAll(c.subList(toIndex, size));
+        if (fromIndex > 0) {
+            System.arraycopy(oldElements, 0, newElements, 0, fromIndex);
         }
 
-        replaceElements(c, newContent.toArray(), snapshot);
+        System.arraycopy(replacementArray, 0, newElements, fromIndex, replacementArray.length);
+
+        if (toIndex < size) {
+            System.arraycopy(oldElements, toIndex, newElements, fromIndex + replacementArray.length, size - toIndex);
+        }
+
+        // Deliberately no rollback: if re-populating fails part-way, c is not restored to its original content.
+        replaceElements(c, newElements, oldElements.length > 0 ? oldElements[0] : null);
 
         return true;
     }
 
     /**
      * Returns a new String with the specified range replaced with the replacement String.
-     * <br />
+     * <br>
      * The original String remains unchanged.
      *
      * <p><b>Usage Examples:</b></p>
@@ -16389,7 +17364,7 @@ public final class N extends CommonUtil {
     /**
      * Moves a range of elements in the given array to a new position within the array.
      * The new position specified by {@code newPositionAfterMove} is the start index of the specified range after the move operation, not before the move operation.
-     * <br />
+     * <br>
      * No elements are deleted in the process, the original array maintains its size.
      *
      * <p><b>Usage Examples:</b></p>
@@ -16452,7 +17427,7 @@ public final class N extends CommonUtil {
     /**
      * Moves a range of elements in the given array to a new position within the array.
      * The new position specified by {@code newPositionAfterMove} is the start index of the specified range after the move operation, not before the move operation.
-     * <br />
+     * <br>
      * No elements are deleted in the process, the original array maintains its size.
      *
      * <p><b>Usage Examples:</b></p>
@@ -16515,7 +17490,7 @@ public final class N extends CommonUtil {
     /**
      * Moves a range of elements in the given array to a new position within the array.
      * The new position specified by {@code newPositionAfterMove} is the start index of the specified range after the move operation, not before the move operation.
-     * <br />
+     * <br>
      * No elements are deleted in the process, the original array maintains its size.
      *
      * <p><b>Usage Examples:</b></p>
@@ -16578,7 +17553,7 @@ public final class N extends CommonUtil {
     /**
      * Moves a range of elements in the given array to a new position within the array.
      * The new position specified by {@code newPositionAfterMove} is the start index of the specified range after the move operation, not before the move operation.
-     * <br />
+     * <br>
      * No elements are deleted in the process, the original array maintains its size.
      *
      * <p><b>Usage Examples:</b></p>
@@ -16641,7 +17616,7 @@ public final class N extends CommonUtil {
     /**
      * Moves a range of elements in the given array to a new position within the array.
      * The new position specified by {@code newPositionAfterMove} is the start index of the specified range after the move operation, not before the move operation.
-     * <br />
+     * <br>
      * No elements are deleted in the process, the original array maintains its size.
      *
      * <p><b>Usage Examples:</b></p>
@@ -16704,7 +17679,7 @@ public final class N extends CommonUtil {
     /**
      * Moves a range of elements in the given array to a new position within the array.
      * The new position specified by {@code newPositionAfterMove} is the start index of the specified range after the move operation, not before the move operation.
-     * <br />
+     * <br>
      * No elements are deleted in the process, the original array maintains its size.
      *
      * <p><b>Usage Examples:</b></p>
@@ -16767,7 +17742,7 @@ public final class N extends CommonUtil {
     /**
      * Moves a range of elements in the given array to a new position within the array.
      * The new position specified by {@code newPositionAfterMove} is the start index of the specified range after the move operation, not before the move operation.
-     * <br />
+     * <br>
      * No elements are deleted in the process, the original array maintains its size.
      *
      * <p><b>Usage Examples:</b></p>
@@ -16830,7 +17805,7 @@ public final class N extends CommonUtil {
     /**
      * Moves a range of elements in the given array to a new position within the array.
      * The new position specified by {@code newPositionAfterMove} is the start index of the specified range after the move operation, not before the move operation.
-     * <br />
+     * <br>
      * No elements are deleted in the process, the original array maintains its size.
      *
      * <p><b>Usage Examples:</b></p>
@@ -16893,7 +17868,7 @@ public final class N extends CommonUtil {
     /**
      * Moves a range of elements in the given array to a new position within the array.
      * The new position specified by {@code newPositionAfterMove} is the start index of the specified range after the move operation, not before the move operation.
-     * <br />
+     * <br>
      * No elements are deleted in the process, the original array maintains its size.
      *
      * <p><b>Usage Examples:</b></p>
@@ -16956,7 +17931,7 @@ public final class N extends CommonUtil {
     /**
      * Moves a range of elements in the given list to a new position within the list.
      * The new position specified by {@code newPositionAfterMove} is the start index of the specified range after the move operation, not before the move operation.
-     * <br />
+     * <br>
      * No elements are deleted in the process, the original list maintains its size.
      *
      * <p>Only the window {@code [min(fromIndex, newPositionAfterMove), max(toIndex, newPositionAfterMove + length))} is
@@ -17054,14 +18029,14 @@ public final class N extends CommonUtil {
     /**
      * Validates the arguments of a {@code moveRange} call: first that {@code [fromIndex, toIndex)} is a valid range
      * within {@code length}, then that the moved range still fits entirely inside the sequence once relocated - that is,
-     * that {@code newPositionAfterMove} lies in {@code [0, len - (toIndex - fromIndex)]}.
+     * that {@code newPositionAfterMove} lies in {@code [0, length - (toIndex - fromIndex)]}.
      *
      * @param fromIndex the starting index (inclusive) of the range to be moved
      * @param toIndex the ending index (exclusive) of the range to be moved
      * @param newPositionAfterMove the zero-based index where the first element of the range will be placed after the move
      * @param length the length/size of the sequence the range belongs to
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > len}, or if
-     *         {@code newPositionAfterMove < 0} or {@code newPositionAfterMove > len - (toIndex - fromIndex)}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > length}, or if
+     *         {@code newPositionAfterMove < 0} or {@code newPositionAfterMove > length - (toIndex - fromIndex)}
      */
     static void checkIndexAndStartPositionForMoveRange(final int fromIndex, final int toIndex, final int newPositionAfterMove, final int length)
             throws IndexOutOfBoundsException {
@@ -17078,7 +18053,7 @@ public final class N extends CommonUtil {
      * from {@code fromIndex} (inclusive) to {@code toIndex} (exclusive).
      *
      * <p>The original array remains unchanged. If the range is empty ({@code fromIndex == toIndex}),
-     * a clone of the original array is returned.
+     * a clone of the original array is returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -17115,7 +18090,7 @@ public final class N extends CommonUtil {
      * from the given start index (inclusive) to the end index (exclusive).
      *
      * <p>The original collection remains unchanged. This is a convenience method that delegates to
-     * {@link #skipRange(Collection, int, int, IntFunction)} with a default list supplier.
+     * {@link #skipRange(Collection, int, int, IntFunction)} with a default list supplier.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -17146,10 +18121,10 @@ public final class N extends CommonUtil {
      * The type of the returned collection is determined by the provided supplier function.
      *
      * <p>The original collection remains unchanged. This method provides flexibility to specify
-     * the exact collection type to be returned (e.g., ArrayList, HashSet, LinkedList).
+     * the exact collection type to be returned (e.g., ArrayList, HashSet, LinkedList).</p>
      *
      * <p><b>Performance note:</b> If the input collection is a {@link List}, this method uses
-     * {@code subList} for efficient range access. For other collection types, it uses an iterator.
+     * {@code subList} for efficient range access. For other collection types, it uses an iterator.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -18125,7 +19100,7 @@ public final class N extends CommonUtil {
     /**
      * Retains only the elements in the specified collection that are present in the specified collection of elements to keep.
      * In other words, removes from the first collection all of its elements that are not contained in the second collection.
-     * <br />
+     * <br>
      * Note: if {@code objsToKeep} is {@code null} or empty ("keep nothing"), a non-empty input collection is cleared and
      * {@code true} is returned.
      *
@@ -18258,7 +19233,7 @@ public final class N extends CommonUtil {
      * there as well as a balanced tree, so adversarial collisions cannot make a scan quadratic. A {@code TreeSet} gave the
      * same bound but cost several times more per key once the colliding keys arrive in random order.</p>
      */
-    private static final class IntKeySet {
+    static final class IntKeySet {
         private int[] keys;
         private boolean[] used;
         private int shift;
@@ -18276,6 +19251,43 @@ public final class N extends CommonUtil {
             keys = new int[1 << bits];
             used = new boolean[1 << bits];
             shift = 32 - bits;
+        }
+
+        boolean isEmpty() {
+            return boxed != null ? boxed.isEmpty() : size == 0;
+        }
+
+        int size() {
+            return boxed != null ? boxed.size() : size;
+        }
+
+        boolean contains(final int key) {
+            if (boxed != null) {
+                return boxed.contains(key);
+            }
+
+            if (size == 0) {
+                return false;
+            }
+
+            final int mask = keys.length - 1;
+            int slot = (key * 0x9E3779B9) >>> shift;
+            int probes = 0;
+
+            while (used[slot]) {
+                if (keys[slot] == key) {
+                    return true;
+                }
+
+                if (++probes > KEY_SET_FREE_PROBES && ++chargedProbes > size + KEY_SET_PROBE_SLACK) {
+                    moveToBoxed(keys, used);
+                    return boxed.contains(key);
+                }
+
+                slot = (slot + 1) & mask;
+            }
+
+            return false;
         }
 
         /**
@@ -18314,6 +19326,52 @@ public final class N extends CommonUtil {
             }
 
             return true;
+        }
+
+        boolean remove(final int key) {
+            if (boxed != null) {
+                return boxed.remove(key);
+            }
+
+            if (size == 0) {
+                return false;
+            }
+
+            final int mask = keys.length - 1;
+            int slot = (key * 0x9E3779B9) >>> shift;
+            int probes = 0;
+
+            while (used[slot]) {
+                if (keys[slot] == key) {
+                    size--;
+                    // Backward-shift deletion preserves linear-probing chains without tombstones.
+                    int hole = slot;
+                    int next = (hole + 1) & mask;
+
+                    while (used[next]) {
+                        final int ideal = (keys[next] * 0x9E3779B9) >>> shift;
+
+                        if (((next - ideal) & mask) >= ((next - hole) & mask)) {
+                            keys[hole] = keys[next];
+                            hole = next;
+                        }
+
+                        next = (next + 1) & mask;
+                    }
+
+                    used[hole] = false;
+                    return true;
+                }
+
+                if (++probes > KEY_SET_FREE_PROBES && ++chargedProbes > size + KEY_SET_PROBE_SLACK) {
+                    moveToBoxed(keys, used);
+                    return boxed.remove(key);
+                }
+
+                slot = (slot + 1) & mask;
+            }
+
+            return false;
         }
 
         private void grow() {
@@ -18367,7 +19425,7 @@ public final class N extends CommonUtil {
     /**
      * {@code long}-keyed twin of {@link IntKeySet}.
      */
-    private static final class LongKeySet {
+    static final class LongKeySet {
         private long[] keys;
         private boolean[] used;
         private int shift;
@@ -18385,6 +19443,43 @@ public final class N extends CommonUtil {
             keys = new long[1 << bits];
             used = new boolean[1 << bits];
             shift = 64 - bits;
+        }
+
+        boolean isEmpty() {
+            return boxed != null ? boxed.isEmpty() : size == 0;
+        }
+
+        int size() {
+            return boxed != null ? boxed.size() : size;
+        }
+
+        boolean contains(final long key) {
+            if (boxed != null) {
+                return boxed.contains(key);
+            }
+
+            if (size == 0) {
+                return false;
+            }
+
+            final int mask = keys.length - 1;
+            int slot = (int) ((key * 0x9E3779B97F4A7C15L) >>> shift);
+            int probes = 0;
+
+            while (used[slot]) {
+                if (keys[slot] == key) {
+                    return true;
+                }
+
+                if (++probes > KEY_SET_FREE_PROBES && ++chargedProbes > size + KEY_SET_PROBE_SLACK) {
+                    moveToBoxed(keys, used);
+                    return boxed.contains(key);
+                }
+
+                slot = (slot + 1) & mask;
+            }
+
+            return false;
         }
 
         /**
@@ -18423,6 +19518,52 @@ public final class N extends CommonUtil {
             }
 
             return true;
+        }
+
+        boolean remove(final long key) {
+            if (boxed != null) {
+                return boxed.remove(key);
+            }
+
+            if (size == 0) {
+                return false;
+            }
+
+            final int mask = keys.length - 1;
+            int slot = (int) ((key * 0x9E3779B97F4A7C15L) >>> shift);
+            int probes = 0;
+
+            while (used[slot]) {
+                if (keys[slot] == key) {
+                    size--;
+                    // Backward-shift deletion preserves linear-probing chains without tombstones.
+                    int hole = slot;
+                    int next = (hole + 1) & mask;
+
+                    while (used[next]) {
+                        final int ideal = (int) ((keys[next] * 0x9E3779B97F4A7C15L) >>> shift);
+
+                        if (((next - ideal) & mask) >= ((next - hole) & mask)) {
+                            keys[hole] = keys[next];
+                            hole = next;
+                        }
+
+                        next = (next + 1) & mask;
+                    }
+
+                    used[hole] = false;
+                    return true;
+                }
+
+                if (++probes > KEY_SET_FREE_PROBES && ++chargedProbes > size + KEY_SET_PROBE_SLACK) {
+                    moveToBoxed(keys, used);
+                    return boxed.remove(key);
+                }
+
+                slot = (slot + 1) & mask;
+            }
+
+            return false;
         }
 
         private void grow() {
@@ -18486,19 +19627,28 @@ public final class N extends CommonUtil {
      * @return {@code true} if the two values are duplicates of each other
      */
     static boolean duplicateEquals(final Object a, final Object b) {
-        if (a == null || b == null) {
-            // Never hand the private null sentinel to a user equals(): a sloppy equals could throw
-            // ClassCastException on it (or even claim equality), while the HashSet scan never calls it.
-            return a == b;
+        if (a == b) {
+            return true;
+        } else if (a == null || b == null) {
+            return false;
         }
 
-        return hashKey(a).equals(hashKey(b));
+        // Compare arrays directly so private ArrayKey wrappers are never passed to user equals()
+        // and no ArrayKey allocation or discarded deepHashCode scan occurs.
+        final boolean aIsArray = a.getClass().isArray();
+        final boolean bIsArray = b.getClass().isArray();
+
+        if (aIsArray || bIsArray) {
+            return aIsArray && bIsArray && deepEquals(a, b);
+        }
+
+        return a.equals(b);
     }
 
     /**
      * Returns the sum of all elements in the specified char array or varargs.
      * Returns 0 if the array is {@code null} or empty.
-     * <br />
+     * <br>
      * The sum is accumulated exactly; throws {@link ArithmeticException} if the final result is outside the {@code int} range.
      *
      * <p><b>Usage Examples:</b></p>
@@ -18526,7 +19676,7 @@ public final class N extends CommonUtil {
     /**
      * Returns the sum of elements within the specified range of the char array.
      * Returns 0 for an empty input or range (a {@code null} array has length zero).
-     * <br />
+     * <br>
      * The sum is accumulated exactly; throws {@link ArithmeticException} if the final result is outside the {@code int} range.
      *
      * <p><b>Usage Examples:</b></p>
@@ -18565,7 +19715,7 @@ public final class N extends CommonUtil {
     /**
      * Returns the sum of all elements in the specified byte array or varargs.
      * Returns 0 if the array is {@code null} or empty.
-     * <br />
+     * <br>
      * The sum is accumulated exactly; throws {@link ArithmeticException} if the final result is outside the {@code int} range.
      *
      * <p><b>Usage Examples:</b></p>
@@ -18593,7 +19743,7 @@ public final class N extends CommonUtil {
     /**
      * Returns the sum of elements within the specified range of the byte array.
      * Returns 0 for an empty input or range (a {@code null} array has length zero).
-     * <br />
+     * <br>
      * The sum is accumulated exactly; throws {@link ArithmeticException} if the final result is outside the {@code int} range.
      *
      * <p><b>Usage Examples:</b></p>
@@ -18632,7 +19782,7 @@ public final class N extends CommonUtil {
     /**
      * Returns the sum of all elements in the specified short array or varargs.
      * Returns 0 if the array is {@code null} or empty.
-     * <br />
+     * <br>
      * The sum is accumulated exactly; throws {@link ArithmeticException} if the final result is outside the {@code int} range.
      *
      * <p><b>Usage Examples:</b></p>
@@ -18660,7 +19810,7 @@ public final class N extends CommonUtil {
     /**
      * Returns the sum of elements within the specified range of the short array.
      * Returns 0 for an empty input or range (a {@code null} array has length zero).
-     * <br />
+     * <br>
      * The sum is accumulated exactly; throws {@link ArithmeticException} if the final result is outside the {@code int} range.
      *
      * <p><b>Usage Examples:</b></p>
@@ -18813,7 +19963,7 @@ public final class N extends CommonUtil {
     /**
      * Returns the sum of all elements in the specified long array or varargs.
      * Returns 0 if the array is {@code null} or empty.
-     * <br />
+     * <br>
      * Note: unlike {@link #sum(int...)}, which throws {@code ArithmeticException} on overflow, this method performs no
      * overflow check - the sum silently wraps around on {@code long} overflow. Use {@link #sumToBigInteger(long...)} for an
      * overflow-proof result.
@@ -18842,7 +19992,7 @@ public final class N extends CommonUtil {
     /**
      * Returns the sum of elements within the specified range of the long array.
      * Returns 0 if the array is {@code null} or empty.
-     * <br />
+     * <br>
      * Note: unlike {@link #sum(int[], int, int)}, which throws {@code ArithmeticException} on overflow, this method performs
      * no overflow check - the sum silently wraps around on {@code long} overflow. Use {@link #sumToBigInteger(long[], int, int)}
      * for an overflow-proof result.
@@ -18882,7 +20032,7 @@ public final class N extends CommonUtil {
     /**
      * Returns the sum of all elements in the specified long array or varargs as a {@code BigInteger}.
      * Returns {@link BigInteger#ZERO} if the array is {@code null} or empty.
-     * <br />
+     * <br>
      * Unlike {@link #sum(long...)}, which silently wraps around on {@code long} overflow, this method accumulates into a
      * {@code BigInteger} and therefore can never overflow.
      *
@@ -19001,13 +20151,7 @@ public final class N extends CommonUtil {
             return 0f;
         }
 
-        final KahanSummation summation = new KahanSummation();
-
-        for (int i = fromIndex; i < toIndex; i++) {
-            summation.add(a[i]);
-        }
-
-        return (float) summation.sum();
+        return (float) compensatedSum(a, fromIndex, toIndex);
     }
 
     /**
@@ -19069,13 +20213,46 @@ public final class N extends CommonUtil {
             return 0d;
         }
 
-        final KahanSummation summation = new KahanSummation();
+        return compensatedSum(a, fromIndex, toIndex);
+    }
+
+    /**
+     * Allocation-free Neumaier compensated summation over {@code a[fromIndex, toIndex)}.
+     * Because any finite {@code float[]} sums below {@code 2^159 << 2^960}, a non-finite result can only
+     * arise from an infinite or {@code NaN} element, in which case the non-finite elements alone decide the total.
+     */
+    private static double compensatedSum(final float[] a, final int fromIndex, final int toIndex) {
+        double sum = 0d;
+        double correction = 0d;
 
         for (int i = fromIndex; i < toIndex; i++) {
-            summation.add(a[i]);
+            final double value = a[i];
+            final double next = sum + value;
+
+            if (Math.abs(sum) >= Math.abs(value)) {
+                correction -= (sum - next) + value;
+            } else {
+                correction -= (value - next) + sum;
+            }
+
+            sum = next;
         }
 
-        return summation.sum();
+        final double result = sum - correction;
+
+        if (Double.isFinite(result)) {
+            return result;
+        }
+
+        double nonFiniteTotal = 0d;
+
+        for (int i = fromIndex; i < toIndex; i++) {
+            if (!Float.isFinite(a[i])) {
+                nonFiniteTotal += a[i];
+            }
+        }
+
+        return nonFiniteTotal;
     }
 
     /**
@@ -19488,14 +20665,13 @@ public final class N extends CommonUtil {
     /**
      * Returns the average of all elements in the specified long array or varargs.
      * Returns 0.0d if the array is {@code null} or empty.
-     * The sum is accumulated exactly in a {@code long}. If that total overflows, a quotient/remainder decomposition
-     * avoids integer overflow without allocating arbitrary-precision numbers; the double result is subject to floating-point rounding.
+     * The sum is accumulated exactly in a {@code long} (widening to a signed 128-bit integer if a {@code long}
+     * overflows, without allocating arbitrary-precision numbers); the double result is subject to floating-point rounding.
      *
-     * <p>The integral total is exact, but it is converted to {@code double} before the final division (beyond the
-     * {@code long} range, the boxed {@code averageLong}/{@code averageInt} routes keep it as a 128-bit integer, while the
-     * primitive {@code average(long[])} splits it into per-element quotients and remainders), so once the sum exceeds 2<sup>53</sup> in magnitude the
-     * result can differ from the correctly rounded mean by one ulp; the primitive {@code average(long[])} and the
-     * boxed {@code averageLong}/{@code averageInt} routes can differ from each other by that ulp.</p>
+     * <p>The integral total is exact. While it fits in a {@code long} it is converted to {@code double} before the
+     * division, so once the sum exceeds 2<sup>53</sup> in magnitude the result can differ from the correctly rounded
+     * mean by one ulp; a total that overflows a {@code long} is kept as a signed 128-bit integer and divided exactly,
+     * so that mean is correctly rounded.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -19525,14 +20701,13 @@ public final class N extends CommonUtil {
     /**
      * Returns the average of elements within the specified range of the long array.
      * Returns 0.0d if the array is {@code null} or empty.
-     * The sum is accumulated exactly in a {@code long}. If that total overflows, a quotient/remainder decomposition
-     * avoids integer overflow without allocating arbitrary-precision numbers; the double result is subject to floating-point rounding.
+     * The sum is accumulated exactly in a {@code long} (widening to a signed 128-bit integer if a {@code long}
+     * overflows, without allocating arbitrary-precision numbers); the double result is subject to floating-point rounding.
      *
-     * <p>The integral total is exact, but it is converted to {@code double} before the final division (beyond the
-     * {@code long} range, the boxed {@code averageLong}/{@code averageInt} routes keep it as a 128-bit integer, while the
-     * primitive {@code average(long[])} splits it into per-element quotients and remainders), so once the sum exceeds 2<sup>53</sup> in magnitude the
-     * result can differ from the correctly rounded mean by one ulp; the primitive {@code average(long[])} and the
-     * boxed {@code averageLong}/{@code averageInt} routes can differ from each other by that ulp.</p>
+     * <p>The integral total is exact. While it fits in a {@code long} it is converted to {@code double} before the
+     * division, so once the sum exceeds 2<sup>53</sup> in magnitude the result can differ from the correctly rounded
+     * mean by one ulp; a total that overflows a {@code long} is kept as a signed 128-bit integer and divided exactly,
+     * so that mean is correctly rounded.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -19562,27 +20737,31 @@ public final class N extends CommonUtil {
             try {
                 sum = Math.addExact(sum, a[i]);
             } catch (final ArithmeticException e) {
-                return averageWithoutOverflow(a, fromIndex, toIndex);
+                return averageWithoutOverflow(a, fromIndex, toIndex, sum, i);
             }
         }
 
         return ((double) sum) / (toIndex - fromIndex);
     }
 
-    /** Computes the average of integral values without integer overflow or constructing a {@link BigInteger}; the double result may be rounded. */
-    private static double averageWithoutOverflow(final long[] a, final int fromIndex, final int toIndex) {
-        final long count = toIndex - fromIndex;
-        long quotientSum = 0;
-        long remainderSum = 0;
+    /** Resumes {@link #average(long[], int, int)} in signed 128-bit integer mode from the element that overflowed {@code sum}. */
+    private static double averageWithoutOverflow(final long[] a, final int fromIndex, final int toIndex, final long sum, final int overflowIndex) {
+        final long firstOverflow = a[overflowIndex];
+        long low = sum + firstOverflow;
+        long high = firstOverflow < 0 ? -1L : 0L;
 
-        // With at most Integer.MAX_VALUE operands, the sum of the truncated
-        // quotients and the sum of the remainders both fit in a long.
-        for (int i = fromIndex; i < toIndex; i++) {
-            quotientSum += a[i] / count;
-            remainderSum += a[i] % count;
+        for (int i = overflowIndex + 1; i < toIndex; i++) {
+            final long value = a[i];
+            final long previousLow = low;
+            low += value;
+            high += value < 0 ? -1L : 0L;
+
+            if (Long.compareUnsigned(low, previousLow) < 0) {
+                high++;
+            }
         }
 
-        return quotientSum + ((double) remainderSum) / count;
+        return LongAverageAccumulator.divide128(high, low, toIndex - fromIndex);
     }
 
     /**
@@ -19590,10 +20769,11 @@ public final class N extends CommonUtil {
      * Returns 0.0d if the array is {@code null} or empty.
      * Uses Kahan summation algorithm for improved numerical accuracy.
      *
-     * <p>Each {@code float} is widened to {@code double} exactly, so {@code sumToDouble(0.1f, 0.2f, 0.3f)} is
-     * {@code 0.6000000163912773}. The boxed-{@code Number} overloads ({@link #sumDouble(Number[])},
-     * {@link #averageDouble(Number[])}, ...) convert a {@code Float} through its decimal spelling instead
-     * ({@code 0.1f} becomes {@code 0.1}), so the same values as {@code Float} objects sum to {@code 0.6}.</p>
+     * <p>Each {@code float} is widened to {@code double} exactly, so {@code average(0.1f, 0.2f, 0.3f)} is
+     * {@code 0.2000000054637591}. The boxed-{@code Number} overloads ({@link #averageDouble(Number[])},
+     * {@link #averageDouble(Iterable)}, ...) convert a {@code Float} through its decimal spelling instead
+     * ({@code 0.1f} becomes {@code 0.1}), so the same values as {@code Float} objects average to {@code 0.19999999999999998}
+     * (the compensated total {@code 0.6} divided by {@code 3}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -19621,10 +20801,11 @@ public final class N extends CommonUtil {
      * Returns 0.0d if the array is {@code null} or empty.
      * Uses Kahan summation algorithm for improved numerical accuracy.
      *
-     * <p>Each {@code float} is widened to {@code double} exactly, so {@code sumToDouble(0.1f, 0.2f, 0.3f)} is
-     * {@code 0.6000000163912773}. The boxed-{@code Number} overloads ({@link #sumDouble(Number[])},
-     * {@link #averageDouble(Number[])}, ...) convert a {@code Float} through its decimal spelling instead
-     * ({@code 0.1f} becomes {@code 0.1}), so the same values as {@code Float} objects sum to {@code 0.6}.</p>
+     * <p>Each {@code float} is widened to {@code double} exactly, so {@code average(new float[] {0.1f, 0.2f, 0.3f}, 0, 3)} is
+     * {@code 0.2000000054637591}. The boxed-{@code Number} overloads ({@link #averageDouble(Number[], int, int)},
+     * {@link #averageDouble(Collection, int, int)}, ...) convert a {@code Float} through its decimal spelling instead
+     * ({@code 0.1f} becomes {@code 0.1}), so the same values as {@code Float} objects average to {@code 0.19999999999999998}
+     * (the compensated total {@code 0.6} divided by {@code 3}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -19648,13 +20829,7 @@ public final class N extends CommonUtil {
             return 0d;
         }
 
-        final KahanSummation summation = new KahanSummation();
-
-        for (int i = fromIndex; i < toIndex; i++) {
-            summation.add(a[i]);
-        }
-
-        return summation.average().orElseZero();
+        return compensatedSum(a, fromIndex, toIndex) / (toIndex - fromIndex);
     }
 
     /**
@@ -20017,6 +21192,8 @@ public final class N extends CommonUtil {
             return 0;
         }
 
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         long sum = 0;
 
         if (c instanceof List && c instanceof RandomAccess) {
@@ -20333,6 +21510,8 @@ public final class N extends CommonUtil {
             return 0L;
         }
 
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         long sum = 0;
 
         if (c instanceof List && c instanceof RandomAccess) {
@@ -20427,10 +21606,10 @@ public final class N extends CommonUtil {
      *
      * <p>Once a value or the running sum reaches {@code 2^960} in magnitude, well before it can overflow, the remaining
      * values are accumulated exactly and the total is rounded once, so the result is infinite only when the true total is outside the {@code double} range (or an
-     * input is infinite or {@code NaN}): {@code N.sum(1e308, 1e308, -1e308, -1e308, 5)} is {@code 5.0}, not
+     * input is infinite or {@code NaN}): {@code N.sumDouble(new Double[] {1e308, 1e308, -1e308, -1e308, 5.0})} is {@code 5.0}, not
      * {@code Infinity}, consistent with {@link #average(double...)}. If an input is infinite or {@code NaN}, the
      * result is decided by those inputs alone, because finite values cannot change an infinite or {@code NaN} total:
-     * {@code N.sum(Double.MAX_VALUE, Double.MAX_VALUE, Double.NEGATIVE_INFINITY)} is {@code -Infinity}, not {@code NaN}.</p>
+     * {@code N.sumDouble(new Double[] {Double.MAX_VALUE, Double.MAX_VALUE, Double.NEGATIVE_INFINITY})} is {@code -Infinity}, not {@code NaN}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -20461,10 +21640,10 @@ public final class N extends CommonUtil {
      *
      * <p>Once a value or the running sum reaches {@code 2^960} in magnitude, well before it can overflow, the remaining
      * values are accumulated exactly and the total is rounded once, so the result is infinite only when the true total is outside the {@code double} range (or an
-     * input is infinite or {@code NaN}): {@code N.sum(1e308, 1e308, -1e308, -1e308, 5)} is {@code 5.0}, not
+     * input is infinite or {@code NaN}): {@code N.sumDouble(new Double[] {1e308, 1e308, -1e308, -1e308, 5.0}, 0, 5)} is {@code 5.0}, not
      * {@code Infinity}, consistent with {@link #average(double...)}. If an input is infinite or {@code NaN}, the
      * result is decided by those inputs alone, because finite values cannot change an infinite or {@code NaN} total:
-     * {@code N.sum(Double.MAX_VALUE, Double.MAX_VALUE, Double.NEGATIVE_INFINITY)} is {@code -Infinity}, not {@code NaN}.</p>
+     * {@code N.sumDouble(new Double[] {Double.MAX_VALUE, Double.MAX_VALUE, Double.NEGATIVE_INFINITY}, 0, 3)} is {@code -Infinity}, not {@code NaN}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -20492,10 +21671,10 @@ public final class N extends CommonUtil {
      *
      * <p>Once a value or the running sum reaches {@code 2^960} in magnitude, well before it can overflow, the remaining
      * values are accumulated exactly and the total is rounded once, so the result is infinite only when the true total is outside the {@code double} range (or an
-     * input is infinite or {@code NaN}): {@code N.sum(1e308, 1e308, -1e308, -1e308, 5)} is {@code 5.0}, not
+     * input is infinite or {@code NaN}): {@code N.sumDouble(new Double[] {1e308, 1e308, -1e308, -1e308, 5.0}, d -> d)} is {@code 5.0}, not
      * {@code Infinity}, consistent with {@link #average(double...)}. If an input is infinite or {@code NaN}, the
      * result is decided by those inputs alone, because finite values cannot change an infinite or {@code NaN} total:
-     * {@code N.sum(Double.MAX_VALUE, Double.MAX_VALUE, Double.NEGATIVE_INFINITY)} is {@code -Infinity}, not {@code NaN}.</p>
+     * {@code N.sumDouble(new Double[] {Double.MAX_VALUE, Double.MAX_VALUE, Double.NEGATIVE_INFINITY}, d -> d)} is {@code -Infinity}, not {@code NaN}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -20527,10 +21706,10 @@ public final class N extends CommonUtil {
      *
      * <p>Once a value or the running sum reaches {@code 2^960} in magnitude, well before it can overflow, the remaining
      * values are accumulated exactly and the total is rounded once, so the result is infinite only when the true total is outside the {@code double} range (or an
-     * input is infinite or {@code NaN}): {@code N.sum(1e308, 1e308, -1e308, -1e308, 5)} is {@code 5.0}, not
+     * input is infinite or {@code NaN}): {@code N.sumDouble(new Double[] {1e308, 1e308, -1e308, -1e308, 5.0}, 0, 5, d -> d)} is {@code 5.0}, not
      * {@code Infinity}, consistent with {@link #average(double...)}. If an input is infinite or {@code NaN}, the
      * result is decided by those inputs alone, because finite values cannot change an infinite or {@code NaN} total:
-     * {@code N.sum(Double.MAX_VALUE, Double.MAX_VALUE, Double.NEGATIVE_INFINITY)} is {@code -Infinity}, not {@code NaN}.</p>
+     * {@code N.sumDouble(new Double[] {Double.MAX_VALUE, Double.MAX_VALUE, Double.NEGATIVE_INFINITY}, 0, 3, d -> d)} is {@code -Infinity}, not {@code NaN}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -20581,10 +21760,10 @@ public final class N extends CommonUtil {
      *
      * <p>Once a value or the running sum reaches {@code 2^960} in magnitude, well before it can overflow, the remaining
      * values are accumulated exactly and the total is rounded once, so the result is infinite only when the true total is outside the {@code double} range (or an
-     * input is infinite or {@code NaN}): {@code N.sum(1e308, 1e308, -1e308, -1e308, 5)} is {@code 5.0}, not
+     * input is infinite or {@code NaN}): {@code N.sumDouble(Arrays.asList(1e308, 1e308, -1e308, -1e308, 5.0), 0, 5)} is {@code 5.0}, not
      * {@code Infinity}, consistent with {@link #average(double...)}. If an input is infinite or {@code NaN}, the
      * result is decided by those inputs alone, because finite values cannot change an infinite or {@code NaN} total:
-     * {@code N.sum(Double.MAX_VALUE, Double.MAX_VALUE, Double.NEGATIVE_INFINITY)} is {@code -Infinity}, not {@code NaN}.</p>
+     * {@code N.sumDouble(Arrays.asList(Double.MAX_VALUE, Double.MAX_VALUE, Double.NEGATIVE_INFINITY), 0, 3)} is {@code -Infinity}, not {@code NaN}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -20611,10 +21790,10 @@ public final class N extends CommonUtil {
      *
      * <p>Once a value or the running sum reaches {@code 2^960} in magnitude, well before it can overflow, the remaining
      * values are accumulated exactly and the total is rounded once, so the result is infinite only when the true total is outside the {@code double} range (or an
-     * input is infinite or {@code NaN}): {@code N.sum(1e308, 1e308, -1e308, -1e308, 5)} is {@code 5.0}, not
+     * input is infinite or {@code NaN}): {@code N.sumDouble(Arrays.asList(1e308, 1e308, -1e308, -1e308, 5.0), 0, 5, d -> d)} is {@code 5.0}, not
      * {@code Infinity}, consistent with {@link #average(double...)}. If an input is infinite or {@code NaN}, the
      * result is decided by those inputs alone, because finite values cannot change an infinite or {@code NaN} total:
-     * {@code N.sum(Double.MAX_VALUE, Double.MAX_VALUE, Double.NEGATIVE_INFINITY)} is {@code -Infinity}, not {@code NaN}.</p>
+     * {@code N.sumDouble(Arrays.asList(Double.MAX_VALUE, Double.MAX_VALUE, Double.NEGATIVE_INFINITY), 0, 3, d -> d)} is {@code -Infinity}, not {@code NaN}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -20643,6 +21822,8 @@ public final class N extends CommonUtil {
             return 0D;
         }
 
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         final KahanSummation summation = new KahanSummation();
 
         if (c instanceof List && c instanceof RandomAccess) {
@@ -20684,10 +21865,10 @@ public final class N extends CommonUtil {
      *
      * <p>Once a value or the running sum reaches {@code 2^960} in magnitude, well before it can overflow, the remaining
      * values are accumulated exactly and the total is rounded once, so the result is infinite only when the true total is outside the {@code double} range (or an
-     * input is infinite or {@code NaN}): {@code N.sum(1e308, 1e308, -1e308, -1e308, 5)} is {@code 5.0}, not
+     * input is infinite or {@code NaN}): {@code N.sumDouble(Arrays.asList(1e308, 1e308, -1e308, -1e308, 5.0))} is {@code 5.0}, not
      * {@code Infinity}, consistent with {@link #average(double...)}. If an input is infinite or {@code NaN}, the
      * result is decided by those inputs alone, because finite values cannot change an infinite or {@code NaN} total:
-     * {@code N.sum(Double.MAX_VALUE, Double.MAX_VALUE, Double.NEGATIVE_INFINITY)} is {@code -Infinity}, not {@code NaN}.</p>
+     * {@code N.sumDouble(Arrays.asList(Double.MAX_VALUE, Double.MAX_VALUE, Double.NEGATIVE_INFINITY))} is {@code -Infinity}, not {@code NaN}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -20710,10 +21891,10 @@ public final class N extends CommonUtil {
      *
      * <p>Once a value or the running sum reaches {@code 2^960} in magnitude, well before it can overflow, the remaining
      * values are accumulated exactly and the total is rounded once, so the result is infinite only when the true total is outside the {@code double} range (or an
-     * input is infinite or {@code NaN}): {@code N.sum(1e308, 1e308, -1e308, -1e308, 5)} is {@code 5.0}, not
+     * input is infinite or {@code NaN}): {@code N.sumDouble(Arrays.asList(1e308, 1e308, -1e308, -1e308, 5.0), d -> d)} is {@code 5.0}, not
      * {@code Infinity}, consistent with {@link #average(double...)}. If an input is infinite or {@code NaN}, the
      * result is decided by those inputs alone, because finite values cannot change an infinite or {@code NaN} total:
-     * {@code N.sum(Double.MAX_VALUE, Double.MAX_VALUE, Double.NEGATIVE_INFINITY)} is {@code -Infinity}, not {@code NaN}.</p>
+     * {@code N.sumDouble(Arrays.asList(Double.MAX_VALUE, Double.MAX_VALUE, Double.NEGATIVE_INFINITY), d -> d)} is {@code -Infinity}, not {@code NaN}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -20749,7 +21930,7 @@ public final class N extends CommonUtil {
 
     /**
      * Sums all elements in the given iterable of BigInteger and returns the result as a BigInteger.
-     * <br />
+     * <br>
      * Note: {@code null} elements are silently skipped (treated as absent).
      *
      * <p><b>Usage Examples:</b></p>
@@ -20772,7 +21953,7 @@ public final class N extends CommonUtil {
 
     /**
      * Sums all elements in the given iterable using the provided function to convert each element to a BigInteger.
-     * <br />
+     * <br>
      * Note: {@code null} values returned by {@code function} are silently skipped (treated as absent).
      *
      * <p><b>Usage Examples:</b></p>
@@ -20813,7 +21994,7 @@ public final class N extends CommonUtil {
 
     /**
      * Sums all elements in the given iterable of BigDecimal and returns the result as a BigDecimal.
-     * <br />
+     * <br>
      * Note: {@code null} elements are silently skipped (treated as absent).
      *
      * <p><b>Usage Examples:</b></p>
@@ -20836,7 +22017,7 @@ public final class N extends CommonUtil {
 
     /**
      * Sums all elements in the given iterable using the provided function to convert each element to a BigDecimal.
-     * <br />
+     * <br>
      * Note: {@code null} values returned by {@code function} are silently skipped (treated as absent).
      *
      * <p><b>Usage Examples:</b></p>
@@ -20880,11 +22061,9 @@ public final class N extends CommonUtil {
      *
      * <p>Non-null elements are converted exactly (see {@link Numbers#toInt(Object)}): a fractional value is truncated toward zero ({@code 1.7} counts as {@code 1}), but {@code NaN}, an infinity, or a value whose integer part is outside the {@code int} range throws {@code ArithmeticException} instead of silently wrapping or saturating as {@link Number#intValue()} does. Null elements contribute zero and are included in the divisor.</p>
      *
-     * <p>The integral total is exact, but it is converted to {@code double} before the final division (beyond the
-     * {@code long} range, the boxed {@code averageLong}/{@code averageInt} routes keep it as a 128-bit integer, while the
-     * primitive {@code average(long[])} splits it into per-element quotients and remainders), so once the sum exceeds 2<sup>53</sup> in magnitude the
-     * result can differ from the correctly rounded mean by one ulp; the primitive {@code average(long[])} and the
-     * boxed {@code averageLong}/{@code averageInt} routes can differ from each other by that ulp.</p>
+     * <p>The integral total is exact: a sum of {@code int} values over an array or collection range always fits in a
+     * {@code long}. It is converted to {@code double} before the division, so once the sum exceeds 2<sup>53</sup> in
+     * magnitude the result can differ from the correctly rounded mean by one ulp.</p>
      *
      * <p>Unlike this method, {@link #averageBigInteger(Iterable)} and {@link #averageBigDecimal(Iterable)} skip
      * {@code null} elements (and exclude them from the divisor), so {@code [1, null, 2]} averages to {@code 1.0} here and
@@ -20917,11 +22096,9 @@ public final class N extends CommonUtil {
      *
      * <p>Non-null elements are converted exactly (see {@link Numbers#toInt(Object)}): a fractional value is truncated toward zero ({@code 1.7} counts as {@code 1}), but {@code NaN}, an infinity, or a value whose integer part is outside the {@code int} range throws {@code ArithmeticException} instead of silently wrapping or saturating as {@link Number#intValue()} does. Null elements contribute zero and are included in the divisor.</p>
      *
-     * <p>The integral total is exact, but it is converted to {@code double} before the final division (beyond the
-     * {@code long} range, the boxed {@code averageLong}/{@code averageInt} routes keep it as a 128-bit integer, while the
-     * primitive {@code average(long[])} splits it into per-element quotients and remainders), so once the sum exceeds 2<sup>53</sup> in magnitude the
-     * result can differ from the correctly rounded mean by one ulp; the primitive {@code average(long[])} and the
-     * boxed {@code averageLong}/{@code averageInt} routes can differ from each other by that ulp.</p>
+     * <p>The integral total is exact: a sum of {@code int} values over an array or collection range always fits in a
+     * {@code long}. It is converted to {@code double} before the division, so once the sum exceeds 2<sup>53</sup> in
+     * magnitude the result can differ from the correctly rounded mean by one ulp.</p>
      *
      * <p>Unlike this method, {@link #averageBigInteger(Iterable)} and {@link #averageBigDecimal(Iterable)} skip
      * {@code null} elements (and exclude them from the divisor), so {@code [1, null, 2]} averages to {@code 1.0} here and
@@ -20951,11 +22128,9 @@ public final class N extends CommonUtil {
     /**
      * Calculates the average of the elements in the given array using the provided function to convert each element to an integer.
      *
-     * <p>The integral total is exact, but it is converted to {@code double} before the final division (beyond the
-     * {@code long} range, the boxed {@code averageLong}/{@code averageInt} routes keep it as a 128-bit integer, while the
-     * primitive {@code average(long[])} splits it into per-element quotients and remainders), so once the sum exceeds 2<sup>53</sup> in magnitude the
-     * result can differ from the correctly rounded mean by one ulp; the primitive {@code average(long[])} and the
-     * boxed {@code averageLong}/{@code averageInt} routes can differ from each other by that ulp.</p>
+     * <p>The integral total is exact: a sum of {@code int} values over an array or collection range always fits in a
+     * {@code long}. It is converted to {@code double} before the division, so once the sum exceeds 2<sup>53</sup> in
+     * magnitude the result can differ from the correctly rounded mean by one ulp.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -20984,11 +22159,9 @@ public final class N extends CommonUtil {
     /**
      * Calculates the average of the elements within the specified range in the input array using the provided function to convert each element to an integer.
      *
-     * <p>The integral total is exact, but it is converted to {@code double} before the final division (beyond the
-     * {@code long} range, the boxed {@code averageLong}/{@code averageInt} routes keep it as a 128-bit integer, while the
-     * primitive {@code average(long[])} splits it into per-element quotients and remainders), so once the sum exceeds 2<sup>53</sup> in magnitude the
-     * result can differ from the correctly rounded mean by one ulp; the primitive {@code average(long[])} and the
-     * boxed {@code averageLong}/{@code averageInt} routes can differ from each other by that ulp.</p>
+     * <p>The integral total is exact: a sum of {@code int} values over an array or collection range always fits in a
+     * {@code long}. It is converted to {@code double} before the division, so once the sum exceeds 2<sup>53</sup> in
+     * magnitude the result can differ from the correctly rounded mean by one ulp.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -21031,11 +22204,9 @@ public final class N extends CommonUtil {
      *
      * <p>Non-null elements are converted exactly (see {@link Numbers#toInt(Object)}): a fractional value is truncated toward zero ({@code 1.7} counts as {@code 1}), but {@code NaN}, an infinity, or a value whose integer part is outside the {@code int} range throws {@code ArithmeticException} instead of silently wrapping or saturating as {@link Number#intValue()} does. Null elements contribute zero and are included in the divisor.</p>
      *
-     * <p>The integral total is exact, but it is converted to {@code double} before the final division (beyond the
-     * {@code long} range, the boxed {@code averageLong}/{@code averageInt} routes keep it as a 128-bit integer, while the
-     * primitive {@code average(long[])} splits it into per-element quotients and remainders), so once the sum exceeds 2<sup>53</sup> in magnitude the
-     * result can differ from the correctly rounded mean by one ulp; the primitive {@code average(long[])} and the
-     * boxed {@code averageLong}/{@code averageInt} routes can differ from each other by that ulp.</p>
+     * <p>The integral total is exact: a sum of {@code int} values over an array or collection range always fits in a
+     * {@code long}. It is converted to {@code double} before the division, so once the sum exceeds 2<sup>53</sup> in
+     * magnitude the result can differ from the correctly rounded mean by one ulp.</p>
      *
      * <p>Unlike this method, {@link #averageBigInteger(Iterable)} and {@link #averageBigDecimal(Iterable)} skip
      * {@code null} elements (and exclude them from the divisor), so {@code [1, null, 2]} averages to {@code 1.0} here and
@@ -21064,11 +22235,9 @@ public final class N extends CommonUtil {
     /**
      * Calculates the average of the elements within the specified range in the input collection using the provided function to convert each element to an integer.
      *
-     * <p>The integral total is exact, but it is converted to {@code double} before the final division (beyond the
-     * {@code long} range, the boxed {@code averageLong}/{@code averageInt} routes keep it as a 128-bit integer, while the
-     * primitive {@code average(long[])} splits it into per-element quotients and remainders), so once the sum exceeds 2<sup>53</sup> in magnitude the
-     * result can differ from the correctly rounded mean by one ulp; the primitive {@code average(long[])} and the
-     * boxed {@code averageLong}/{@code averageInt} routes can differ from each other by that ulp.</p>
+     * <p>The integral total is exact: a sum of {@code int} values over an array or collection range always fits in a
+     * {@code long}. It is converted to {@code double} before the division, so once the sum exceeds 2<sup>53</sup> in
+     * magnitude the result can differ from the correctly rounded mean by one ulp.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -21097,6 +22266,8 @@ public final class N extends CommonUtil {
             return 0d;
         }
 
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         long sum = 0;
 
         if (c instanceof List && c instanceof RandomAccess) {
@@ -21130,11 +22301,10 @@ public final class N extends CommonUtil {
      *
      * <p>Non-null elements are converted exactly (see {@link Numbers#toInt(Object)}): a fractional value is truncated toward zero ({@code 1.7} counts as {@code 1}), but {@code NaN}, an infinity, or a value whose integer part is outside the {@code int} range throws {@code ArithmeticException} instead of silently wrapping or saturating as {@link Number#intValue()} does. Null elements contribute zero and are included in the divisor.</p>
      *
-     * <p>The integral total is exact, but it is converted to {@code double} before the final division (beyond the
-     * {@code long} range, the boxed {@code averageLong}/{@code averageInt} routes keep it as a 128-bit integer, while the
-     * primitive {@code average(long[])} splits it into per-element quotients and remainders), so once the sum exceeds 2<sup>53</sup> in magnitude the
-     * result can differ from the correctly rounded mean by one ulp; the primitive {@code average(long[])} and the
-     * boxed {@code averageLong}/{@code averageInt} routes can differ from each other by that ulp.</p>
+     * <p>The integral total is exact. While it fits in a {@code long} it is converted to {@code double} before the
+     * division, so once the sum exceeds 2<sup>53</sup> in magnitude the result can differ from the correctly rounded
+     * mean by one ulp. (A sum of {@code int} values can overflow a {@code long} only for an iterable of more than
+     * 2<sup>32</sup> elements; such a total is kept as a signed 128-bit integer and divided exactly.)</p>
      *
      * <p>Unlike this method, {@link #averageBigInteger(Iterable)} and {@link #averageBigDecimal(Iterable)} skip
      * {@code null} elements (and exclude them from the divisor), so {@code [1, null, 2]} averages to {@code 1.0} here and
@@ -21158,11 +22328,10 @@ public final class N extends CommonUtil {
     /**
      * Calculates the average of the elements in the given iterable using the provided function to convert each element to an integer.
      *
-     * <p>The integral total is exact, but it is converted to {@code double} before the final division (beyond the
-     * {@code long} range, the boxed {@code averageLong}/{@code averageInt} routes keep it as a 128-bit integer, while the
-     * primitive {@code average(long[])} splits it into per-element quotients and remainders), so once the sum exceeds 2<sup>53</sup> in magnitude the
-     * result can differ from the correctly rounded mean by one ulp; the primitive {@code average(long[])} and the
-     * boxed {@code averageLong}/{@code averageInt} routes can differ from each other by that ulp.</p>
+     * <p>The integral total is exact. While it fits in a {@code long} it is converted to {@code double} before the
+     * division, so once the sum exceeds 2<sup>53</sup> in magnitude the result can differ from the correctly rounded
+     * mean by one ulp. (A sum of {@code int} values can overflow a {@code long} only for an iterable of more than
+     * 2<sup>32</sup> elements; such a total is kept as a signed 128-bit integer and divided exactly.)</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -21198,11 +22367,10 @@ public final class N extends CommonUtil {
      *
      * <p>Non-null elements are converted exactly (see {@link Numbers#toLong(Object)}): a fractional value is truncated toward zero ({@code 1.7} counts as {@code 1}), but {@code NaN}, an infinity, or a value whose integer part is outside the {@code long} range throws {@code ArithmeticException} instead of silently wrapping or saturating as {@link Number#longValue()} does. Null elements contribute zero and are included in the divisor.</p>
      *
-     * <p>The integral total is exact, but it is converted to {@code double} before the final division (beyond the
-     * {@code long} range, the boxed {@code averageLong}/{@code averageInt} routes keep it as a 128-bit integer, while the
-     * primitive {@code average(long[])} splits it into per-element quotients and remainders), so once the sum exceeds 2<sup>53</sup> in magnitude the
-     * result can differ from the correctly rounded mean by one ulp; the primitive {@code average(long[])} and the
-     * boxed {@code averageLong}/{@code averageInt} routes can differ from each other by that ulp.</p>
+     * <p>The integral total is exact. While it fits in a {@code long} it is converted to {@code double} before the
+     * division, so once the sum exceeds 2<sup>53</sup> in magnitude the result can differ from the correctly rounded
+     * mean by one ulp; a total that overflows a {@code long} is kept as a signed 128-bit integer and divided exactly,
+     * so that mean is correctly rounded.</p>
      *
      * <p>Unlike this method, {@link #averageBigInteger(Iterable)} and {@link #averageBigDecimal(Iterable)} skip
      * {@code null} elements (and exclude them from the divisor), so {@code [1, null, 2]} averages to {@code 1.0} here and
@@ -21235,11 +22403,10 @@ public final class N extends CommonUtil {
      *
      * <p>Non-null elements are converted exactly (see {@link Numbers#toLong(Object)}): a fractional value is truncated toward zero ({@code 1.7} counts as {@code 1}), but {@code NaN}, an infinity, or a value whose integer part is outside the {@code long} range throws {@code ArithmeticException} instead of silently wrapping or saturating as {@link Number#longValue()} does. Null elements contribute zero and are included in the divisor.</p>
      *
-     * <p>The integral total is exact, but it is converted to {@code double} before the final division (beyond the
-     * {@code long} range, the boxed {@code averageLong}/{@code averageInt} routes keep it as a 128-bit integer, while the
-     * primitive {@code average(long[])} splits it into per-element quotients and remainders), so once the sum exceeds 2<sup>53</sup> in magnitude the
-     * result can differ from the correctly rounded mean by one ulp; the primitive {@code average(long[])} and the
-     * boxed {@code averageLong}/{@code averageInt} routes can differ from each other by that ulp.</p>
+     * <p>The integral total is exact. While it fits in a {@code long} it is converted to {@code double} before the
+     * division, so once the sum exceeds 2<sup>53</sup> in magnitude the result can differ from the correctly rounded
+     * mean by one ulp; a total that overflows a {@code long} is kept as a signed 128-bit integer and divided exactly,
+     * so that mean is correctly rounded.</p>
      *
      * <p>Unlike this method, {@link #averageBigInteger(Iterable)} and {@link #averageBigDecimal(Iterable)} skip
      * {@code null} elements (and exclude them from the divisor), so {@code [1, null, 2]} averages to {@code 1.0} here and
@@ -21269,11 +22436,10 @@ public final class N extends CommonUtil {
     /**
      * Calculates the average of the elements in the given array using the provided function to convert each element to a long.
      *
-     * <p>The integral total is exact, but it is converted to {@code double} before the final division (beyond the
-     * {@code long} range, the boxed {@code averageLong}/{@code averageInt} routes keep it as a 128-bit integer, while the
-     * primitive {@code average(long[])} splits it into per-element quotients and remainders), so once the sum exceeds 2<sup>53</sup> in magnitude the
-     * result can differ from the correctly rounded mean by one ulp; the primitive {@code average(long[])} and the
-     * boxed {@code averageLong}/{@code averageInt} routes can differ from each other by that ulp.</p>
+     * <p>The integral total is exact. While it fits in a {@code long} it is converted to {@code double} before the
+     * division, so once the sum exceeds 2<sup>53</sup> in magnitude the result can differ from the correctly rounded
+     * mean by one ulp; a total that overflows a {@code long} is kept as a signed 128-bit integer and divided exactly,
+     * so that mean is correctly rounded.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -21302,11 +22468,10 @@ public final class N extends CommonUtil {
     /**
      * Calculates the average of the elements within the specified range in the input array using the provided function to convert each element to a long.
      *
-     * <p>The integral total is exact, but it is converted to {@code double} before the final division (beyond the
-     * {@code long} range, the boxed {@code averageLong}/{@code averageInt} routes keep it as a 128-bit integer, while the
-     * primitive {@code average(long[])} splits it into per-element quotients and remainders), so once the sum exceeds 2<sup>53</sup> in magnitude the
-     * result can differ from the correctly rounded mean by one ulp; the primitive {@code average(long[])} and the
-     * boxed {@code averageLong}/{@code averageInt} routes can differ from each other by that ulp.</p>
+     * <p>The integral total is exact. While it fits in a {@code long} it is converted to {@code double} before the
+     * division, so once the sum exceeds 2<sup>53</sup> in magnitude the result can differ from the correctly rounded
+     * mean by one ulp; a total that overflows a {@code long} is kept as a signed 128-bit integer and divided exactly,
+     * so that mean is correctly rounded.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -21349,11 +22514,10 @@ public final class N extends CommonUtil {
      *
      * <p>Non-null elements are converted exactly (see {@link Numbers#toLong(Object)}): a fractional value is truncated toward zero ({@code 1.7} counts as {@code 1}), but {@code NaN}, an infinity, or a value whose integer part is outside the {@code long} range throws {@code ArithmeticException} instead of silently wrapping or saturating as {@link Number#longValue()} does. Null elements contribute zero and are included in the divisor.</p>
      *
-     * <p>The integral total is exact, but it is converted to {@code double} before the final division (beyond the
-     * {@code long} range, the boxed {@code averageLong}/{@code averageInt} routes keep it as a 128-bit integer, while the
-     * primitive {@code average(long[])} splits it into per-element quotients and remainders), so once the sum exceeds 2<sup>53</sup> in magnitude the
-     * result can differ from the correctly rounded mean by one ulp; the primitive {@code average(long[])} and the
-     * boxed {@code averageLong}/{@code averageInt} routes can differ from each other by that ulp.</p>
+     * <p>The integral total is exact. While it fits in a {@code long} it is converted to {@code double} before the
+     * division, so once the sum exceeds 2<sup>53</sup> in magnitude the result can differ from the correctly rounded
+     * mean by one ulp; a total that overflows a {@code long} is kept as a signed 128-bit integer and divided exactly,
+     * so that mean is correctly rounded.</p>
      *
      * <p>Unlike this method, {@link #averageBigInteger(Iterable)} and {@link #averageBigDecimal(Iterable)} skip
      * {@code null} elements (and exclude them from the divisor), so {@code [1, null, 2]} averages to {@code 1.0} here and
@@ -21382,11 +22546,10 @@ public final class N extends CommonUtil {
     /**
      * Calculates the average of the elements within the specified range in the input collection using the provided function to convert each element to a long.
      *
-     * <p>The integral total is exact, but it is converted to {@code double} before the final division (beyond the
-     * {@code long} range, the boxed {@code averageLong}/{@code averageInt} routes keep it as a 128-bit integer, while the
-     * primitive {@code average(long[])} splits it into per-element quotients and remainders), so once the sum exceeds 2<sup>53</sup> in magnitude the
-     * result can differ from the correctly rounded mean by one ulp; the primitive {@code average(long[])} and the
-     * boxed {@code averageLong}/{@code averageInt} routes can differ from each other by that ulp.</p>
+     * <p>The integral total is exact. While it fits in a {@code long} it is converted to {@code double} before the
+     * division, so once the sum exceeds 2<sup>53</sup> in magnitude the result can differ from the correctly rounded
+     * mean by one ulp; a total that overflows a {@code long} is kept as a signed 128-bit integer and divided exactly,
+     * so that mean is correctly rounded.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -21415,6 +22578,8 @@ public final class N extends CommonUtil {
             return 0d;
         }
 
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         final LongAverageAccumulator accumulator = new LongAverageAccumulator();
 
         if (c instanceof List && c instanceof RandomAccess) {
@@ -21448,11 +22613,10 @@ public final class N extends CommonUtil {
      *
      * <p>Non-null elements are converted exactly (see {@link Numbers#toLong(Object)}): a fractional value is truncated toward zero ({@code 1.7} counts as {@code 1}), but {@code NaN}, an infinity, or a value whose integer part is outside the {@code long} range throws {@code ArithmeticException} instead of silently wrapping or saturating as {@link Number#longValue()} does. Null elements contribute zero and are included in the divisor.</p>
      *
-     * <p>The integral total is exact, but it is converted to {@code double} before the final division (beyond the
-     * {@code long} range, the boxed {@code averageLong}/{@code averageInt} routes keep it as a 128-bit integer, while the
-     * primitive {@code average(long[])} splits it into per-element quotients and remainders), so once the sum exceeds 2<sup>53</sup> in magnitude the
-     * result can differ from the correctly rounded mean by one ulp; the primitive {@code average(long[])} and the
-     * boxed {@code averageLong}/{@code averageInt} routes can differ from each other by that ulp.</p>
+     * <p>The integral total is exact. While it fits in a {@code long} it is converted to {@code double} before the
+     * division, so once the sum exceeds 2<sup>53</sup> in magnitude the result can differ from the correctly rounded
+     * mean by one ulp; a total that overflows a {@code long} is kept as a signed 128-bit integer and divided exactly,
+     * so that mean is correctly rounded.</p>
      *
      * <p>Unlike this method, {@link #averageBigInteger(Iterable)} and {@link #averageBigDecimal(Iterable)} skip
      * {@code null} elements (and exclude them from the divisor), so {@code [1, null, 2]} averages to {@code 1.0} here and
@@ -21476,11 +22640,10 @@ public final class N extends CommonUtil {
     /**
      * Calculates the average of the elements in the given iterable using the provided function to convert each element to a long.
      *
-     * <p>The integral total is exact, but it is converted to {@code double} before the final division (beyond the
-     * {@code long} range, the boxed {@code averageLong}/{@code averageInt} routes keep it as a 128-bit integer, while the
-     * primitive {@code average(long[])} splits it into per-element quotients and remainders), so once the sum exceeds 2<sup>53</sup> in magnitude the
-     * result can differ from the correctly rounded mean by one ulp; the primitive {@code average(long[])} and the
-     * boxed {@code averageLong}/{@code averageInt} routes can differ from each other by that ulp.</p>
+     * <p>The integral total is exact. While it fits in a {@code long} it is converted to {@code double} before the
+     * division, so once the sum exceeds 2<sup>53</sup> in magnitude the result can differ from the correctly rounded
+     * mean by one ulp; a total that overflows a {@code long} is kept as a signed 128-bit integer and divided exactly,
+     * so that mean is correctly rounded.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -21550,10 +22713,85 @@ public final class N extends CommonUtil {
                 return 0D;
             }
 
-            return (high == LONG_MODE ? (double) low : signed128ToDouble(high, low)) / count;
+            return high == LONG_MODE ? (double) low / count : divide128(high, low, count);
         }
 
-        private static double signed128ToDouble(final long high, final long low) {
+        u.OptionalDouble optionalAverage() {
+            return count == 0 ? u.OptionalDouble.empty() : u.OptionalDouble.of(average());
+        }
+
+        /**
+         * Returns the signed 128-bit integer {@code high:low} divided by {@code count}, correctly rounded to
+         * {@code double} (round half to even), without allocating.
+         *
+         * <p>Design note: a total that overflows a {@code long} is kept in 128 bits and divided exactly (unsigned long
+         * division of its magnitude), and only the quotient is rounded - once. Converting the total to {@code double}
+         * before dividing, or summing per-element quotients and remainders in {@code double} arithmetic, rounds more
+         * than once and can be one ulp off. {@link #average()} and {@code N.average(long[], int, int)} both use this
+         * method, so the boxed and primitive routes agree bit for bit.</p>
+         *
+         * @param high the high 64 bits of the total
+         * @param low the low 64 bits of the total
+         * @param count the number of values, positive
+         * @return the correctly rounded mean
+         */
+        static double divide128(final long high, final long low, final long count) {
+            final boolean negative = high < 0;
+            final long magnitudeLow = negative ? -low : low;
+            final long magnitudeHigh = negative ? ~high + (magnitudeLow == 0 ? 1 : 0) : high;
+
+            if (magnitudeHigh == 0 && magnitudeLow == 0) {
+                return 0D;
+            }
+
+            if (Long.compareUnsigned(magnitudeHigh, count) >= 0) {
+                // Quotient wider than 64 bits: not reachable for a mean of long values (|total| <= count * 2^63).
+                return signed128ToDouble(high, low) / count;
+            }
+
+            // Long division of the 128-bit magnitude by count, one bit at a time; remainder < count <= 2^63 - 1, so
+            // (remainder << 1) | bit never overflows an unsigned long.
+            long remainder = magnitudeHigh;
+            long quotient = 0;
+
+            for (int i = Long.SIZE - 1; i >= 0; i--) {
+                remainder = (remainder << 1) | ((magnitudeLow >>> i) & 1);
+                quotient <<= 1;
+
+                if (Long.compareUnsigned(remainder, count) >= 0) {
+                    remainder -= count;
+                    quotient |= 1;
+                }
+            }
+
+            // Carry at least 55 significant bits, so bit 0 lies below the rounding bit, then fold any non-zero
+            // remainder into bit 0 as a sticky bit: one rounding of the quotient then rounds the exact mean.
+            int extraBits = 0;
+
+            while (quotient >= 0 && Long.SIZE - Long.numberOfLeadingZeros(quotient) < 55) {
+                remainder <<= 1;
+                quotient <<= 1;
+                extraBits++;
+
+                if (Long.compareUnsigned(remainder, count) >= 0) {
+                    remainder -= count;
+                    quotient |= 1;
+                }
+            }
+
+            if (remainder != 0) {
+                quotient |= 1;
+            }
+
+            // An unsigned quotient >= 2^63 reads as a negative signed long; right-shift by 1 while
+            // preserving bit 0 (the remainder sticky bit) so the cast rounds accurately across [2^63, 2^64).
+            final double magnitude = quotient < 0 ? Math.scalb((double) ((quotient >>> 1) | (quotient & 1L)), 1 - extraBits)
+                    : Math.scalb((double) quotient, -extraBits);
+
+            return negative ? -magnitude : magnitude;
+        }
+
+        static double signed128ToDouble(final long high, final long low) {
             if (high == (low < 0 ? -1 : 0)) {
                 return low;
             }
@@ -21565,7 +22803,7 @@ public final class N extends CommonUtil {
             final long magnitudeLow = -low;
             final long magnitudeHigh = ~high + (magnitudeLow == 0 ? 1 : 0);
 
-            return -(Math.scalb((double) magnitudeHigh, Long.SIZE) + unsignedLongToDouble(magnitudeLow));
+            return -(Math.scalb(unsignedLongToDouble(magnitudeHigh), Long.SIZE) + unsignedLongToDouble(magnitudeLow));
         }
 
         @SuppressWarnings("cast")
@@ -21584,9 +22822,9 @@ public final class N extends CommonUtil {
      * to {@code 1.5} there.</p>
      *
      * <p>A {@code Float} element is converted through its decimal spelling ({@code 0.1f} becomes {@code 0.1}), so
-     * {@code sumDouble(new Float[] {0.1f, 0.2f, 0.3f})} is {@code 0.6}, whereas the primitive
-     * {@link #sumToDouble(float...)} and {@link #average(float...)} widen each {@code float} exactly
-     * ({@code 0.6000000163912773} for the same values).</p>
+     * {@code averageDouble(new Float[] {0.1f, 0.2f})} is {@code 0.15000000000000002}, whereas the primitive
+     * {@link #average(float...)} widens each {@code float} to {@code double} exactly
+     * ({@code 0.15000000223517418} for the same values).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -21623,9 +22861,9 @@ public final class N extends CommonUtil {
      * to {@code 1.5} there.</p>
      *
      * <p>A {@code Float} element is converted through its decimal spelling ({@code 0.1f} becomes {@code 0.1}), so
-     * {@code sumDouble(new Float[] {0.1f, 0.2f, 0.3f})} is {@code 0.6}, whereas the primitive
-     * {@link #sumToDouble(float...)} and {@link #average(float...)} widen each {@code float} exactly
-     * ({@code 0.6000000163912773} for the same values).</p>
+     * {@code averageDouble(new Float[] {0.1f, 0.2f})} is {@code 0.15000000000000002}, whereas the primitive
+     * {@link #average(float...)} widens each {@code float} to {@code double} exactly
+     * ({@code 0.15000000223517418} for the same values).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -21719,9 +22957,9 @@ public final class N extends CommonUtil {
      * to {@code 1.5} there.</p>
      *
      * <p>A {@code Float} element is converted through its decimal spelling ({@code 0.1f} becomes {@code 0.1}), so
-     * {@code sumDouble(new Float[] {0.1f, 0.2f, 0.3f})} is {@code 0.6}, whereas the primitive
-     * {@link #sumToDouble(float...)} and {@link #average(float...)} widen each {@code float} exactly
-     * ({@code 0.6000000163912773} for the same values).</p>
+     * {@code averageDouble(new Float[] {0.1f, 0.2f})} is {@code 0.15000000000000002}, whereas the primitive
+     * {@link #average(float...)} widens each {@code float} to {@code double} exactly
+     * ({@code 0.15000000223517418} for the same values).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -21785,9 +23023,9 @@ public final class N extends CommonUtil {
      * to {@code 1.5} there.</p>
      *
      * <p>A {@code Float} element is converted through its decimal spelling ({@code 0.1f} becomes {@code 0.1}), so
-     * {@code sumDouble(new Float[] {0.1f, 0.2f, 0.3f})} is {@code 0.6}, whereas the primitive
-     * {@link #sumToDouble(float...)} and {@link #average(float...)} widen each {@code float} exactly
-     * ({@code 0.6000000163912773} for the same values).</p>
+     * {@code averageDouble(new Float[] {0.1f, 0.2f})} is {@code 0.15000000000000002}, whereas the primitive
+     * {@link #average(float...)} widens each {@code float} to {@code double} exactly
+     * ({@code 0.15000000223517418} for the same values).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -21836,7 +23074,7 @@ public final class N extends CommonUtil {
 
     /**
      * Calculates the average of the elements in the given iterable of BigInteger.
-     * <br />
+     * <br>
      * Note: {@code null} elements are silently skipped and are not counted in the divisor; if all elements are
      * {@code null}, {@code BigDecimal.ZERO} is returned.
      *
@@ -21866,7 +23104,7 @@ public final class N extends CommonUtil {
 
     /**
      * Calculates the average of the elements in the given iterable using the provided function to convert each element to a BigInteger.
-     * <br />
+     * <br>
      * Note: {@code null} values returned by {@code function} are silently skipped and are not counted in the divisor; if all
      * extracted values are {@code null}, {@code BigDecimal.ZERO} is returned.
      *
@@ -21917,7 +23155,7 @@ public final class N extends CommonUtil {
 
     /**
      * Calculates the average of the elements in the given iterable of BigDecimal.
-     * <br />
+     * <br>
      * Note: {@code null} elements are silently skipped and are not counted in the divisor; if all elements are
      * {@code null}, {@code BigDecimal.ZERO} is returned.
      *
@@ -21947,7 +23185,7 @@ public final class N extends CommonUtil {
 
     /**
      * Calculates the average of the elements in the given iterable using the provided function to convert each element to a BigDecimal.
-     * <br />
+     * <br>
      * Note: {@code null} values returned by {@code function} are silently skipped and are not counted in the divisor; if all
      * extracted values are {@code null}, {@code BigDecimal.ZERO} is returned.
      *
@@ -22155,7 +23393,7 @@ public final class N extends CommonUtil {
      * <p>Boxed {@code Float}/{@code Double} values are ordered by their {@code compareTo}, which ranks
      * {@code NaN} above every other non-null value: a {@code NaN} is never chosen as the minimum unless every non-null value
      * is {@code NaN}, and {@code -0.0} is treated as smaller than {@code 0.0}. This differs from the
-     * primitive {@link #min(double...)}, which propagates {@code NaN}.
+     * primitive {@link #min(double...)}, which propagates {@code NaN}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -22383,7 +23621,7 @@ public final class N extends CommonUtil {
      * <p>Boxed {@code Float}/{@code Double} values are ordered by their {@code compareTo}, which ranks
      * {@code NaN} above every other non-null value: a {@code NaN} is never chosen as the minimum unless every non-null value
      * is {@code NaN}, and {@code -0.0} is treated as smaller than {@code 0.0}. This differs from the
-     * primitive {@link #min(double...)}, which propagates {@code NaN}.
+     * primitive {@link #min(double...)}, which propagates {@code NaN}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -22915,7 +24153,7 @@ public final class N extends CommonUtil {
      * <p>Boxed {@code Float}/{@code Double} values are ordered by their {@code compareTo}, which ranks
      * {@code NaN} above every other non-null value: a {@code NaN} is never chosen as the minimum unless every non-null value
      * is {@code NaN}, and {@code -0.0} is treated as smaller than {@code 0.0}. This differs from the
-     * primitive {@link #min(double...)}, which propagates {@code NaN}.
+     * primitive {@link #min(double...)}, which propagates {@code NaN}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -22949,7 +24187,7 @@ public final class N extends CommonUtil {
      * <p>Boxed {@code Float}/{@code Double} values are ordered by their {@code compareTo}, which ranks
      * {@code NaN} above every other non-null value: a {@code NaN} is never chosen as the minimum unless every non-null value
      * is {@code NaN}, and {@code -0.0} is treated as smaller than {@code 0.0}. This differs from the
-     * primitive {@link #min(double...)}, which propagates {@code NaN}.
+     * primitive {@link #min(double...)}, which propagates {@code NaN}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -22960,7 +24198,7 @@ public final class N extends CommonUtil {
      * }</pre>
      *
      * @param <T> the type of elements in the array
-     * @param a the array of values, must not be {@code null}
+     * @param a the array of values, must not be {@code null} or empty
      * @param fromIndex the starting index (inclusive) of the range
      * @param toIndex the ending index (exclusive) of the range
      * @return the smallest value within the specified range based on natural ordering; {@code null} if every element in the range is {@code null}
@@ -22971,7 +24209,7 @@ public final class N extends CommonUtil {
      * @see #min(Comparable[])
      * @see #min(Object[], int, int, Comparator)
      * @see #max(Comparable[], int, int)
-     * @see Iterables#min(Object[], Comparator)
+     * @see Iterables#min(Comparable[])
      */
     @MayReturnNull
     public static <T extends Comparable<? super T>> T min(final T[] a, final int fromIndex, final int toIndex)
@@ -23071,7 +24309,7 @@ public final class N extends CommonUtil {
      * <p>Boxed {@code Float}/{@code Double} values are ordered by their {@code compareTo}, which ranks
      * {@code NaN} above every other non-null value: a {@code NaN} is never chosen as the minimum unless every non-null value
      * is {@code NaN}, and {@code -0.0} is treated as smaller than {@code 0.0}. This differs from the
-     * primitive {@link #min(double...)}, which propagates {@code NaN}.
+     * primitive {@link #min(double...)}, which propagates {@code NaN}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -23141,6 +24379,8 @@ public final class N extends CommonUtil {
         final boolean isNullMinComparator = comparator == NULL_MIN_COMPARATOR;
 
         T candidate = null;
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         T e = null;
 
         if (c instanceof List && c instanceof RandomAccess) {
@@ -23190,7 +24430,7 @@ public final class N extends CommonUtil {
      * <p>Boxed {@code Float}/{@code Double} values are ordered by their {@code compareTo}, which ranks
      * {@code NaN} above every other non-null value: a {@code NaN} is never chosen as the minimum unless every non-null value
      * is {@code NaN}, and {@code -0.0} is treated as smaller than {@code 0.0}. This differs from the
-     * primitive {@link #min(double...)}, which propagates {@code NaN}.
+     * primitive {@link #min(double...)}, which propagates {@code NaN}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -23237,6 +24477,8 @@ public final class N extends CommonUtil {
      */
     @MayReturnNull
     public static <T> T min(final Iterable<? extends T> c, final Comparator<? super T> comparator) throws IllegalArgumentException {
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         N.checkArgNotNull(comparator, cs.comparator);
 
         if (c instanceof Collection) {
@@ -23258,7 +24500,7 @@ public final class N extends CommonUtil {
      * <p>Boxed {@code Float}/{@code Double} values are ordered by their {@code compareTo}, which ranks
      * {@code NaN} above every other non-null value: a {@code NaN} is never chosen as the minimum unless every non-null value
      * is {@code NaN}, and {@code -0.0} is treated as smaller than {@code 0.0}. This differs from the
-     * primitive {@link #min(double...)}, which propagates {@code NaN}.
+     * primitive {@link #min(double...)}, which propagates {@code NaN}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -23346,11 +24588,11 @@ public final class N extends CommonUtil {
      * <p><b>Note:</b> {@code keyExtractor} is applied to the elements themselves, a {@code null} element
      * included (except for a single-element input, where no comparison is made), so it must tolerate
      * {@code null} if the input may contain {@code null}; otherwise the call fails with whatever the extractor
-     * throws. A {@code null} element ranks last only because of the key it is mapped to.
+     * throws. A {@code null} element ranks last only because of the key it is mapped to.</p>
      *
      * <p>The extracted key is ordered by its own {@code compareTo}, so a {@code Float}/{@code Double} key
      * of {@code NaN} ranks above every numeric key but below null. It can be the minimum when all non-null keys are {@code NaN}. See
-     * {@link #min(Comparable[])}.
+     * {@link #min(Comparable[])}.</p>
      *
      * <p>{@code keyExtractor} is applied at most once per element position (at most {@code n} calls for {@code n >= 2}
      * elements - fewer when an element is the same instance as the one before it or as the current candidate - and
@@ -23393,11 +24635,11 @@ public final class N extends CommonUtil {
      * <p><b>Note:</b> {@code keyExtractor} is applied to the elements themselves, a {@code null} element
      * included (except for a single-element input, where no comparison is made), so it must tolerate
      * {@code null} if the input may contain {@code null}; otherwise the call fails with whatever the extractor
-     * throws. A {@code null} element ranks last only because of the key it is mapped to.
+     * throws. A {@code null} element ranks last only because of the key it is mapped to.</p>
      *
      * <p>The extracted key is ordered by its own {@code compareTo}, so a {@code Float}/{@code Double} key
      * of {@code NaN} ranks above every numeric key but below null. It can be the minimum when all non-null keys are {@code NaN}. See
-     * {@link #min(Comparable[])}.
+     * {@link #min(Comparable[])}.</p>
      *
      * <p>{@code keyExtractor} is applied at most once per element position (at most {@code n} calls for {@code n >= 2}
      * elements - fewer when an element is the same instance as the one before it or as the current candidate - and
@@ -23440,11 +24682,11 @@ public final class N extends CommonUtil {
      * <p><b>Note:</b> {@code keyExtractor} is applied to the elements themselves, a {@code null} element
      * included (except for a single-element input, where no comparison is made), so it must tolerate
      * {@code null} if the input may contain {@code null}; otherwise the call fails with whatever the extractor
-     * throws. A {@code null} element ranks last only because of the key it is mapped to.
+     * throws. A {@code null} element ranks last only because of the key it is mapped to.</p>
      *
      * <p>The extracted key is ordered by its own {@code compareTo}, so a {@code Float}/{@code Double} key
      * of {@code NaN} ranks above every numeric key but below null. It can be the minimum when all non-null keys are {@code NaN}. See
-     * {@link #min(Comparable[])}.
+     * {@link #min(Comparable[])}.</p>
      *
      * <p>{@code keyExtractor} is applied at most once per element position (at most {@code n} calls for {@code n >= 2}
      * elements - fewer when an element is the same instance as the one before it or as the current candidate - and
@@ -23711,7 +24953,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns the minimum value extracted from the specified array or a default value if the array is {@code null} or empty. Null values are considered to be maximum here.
-     * <br />
+     * <br>
      * Note: this method returns the minimum <i>extracted value</i> (an {@code R}), not the element it was extracted from -
      * see {@link #minBy(Object[], Function)} for the element-returning variant. {@code defaultValue} is returned both
      * when the array is {@code null} or empty <i>and</i> when the array is non-empty but every extracted value is
@@ -23730,12 +24972,13 @@ public final class N extends CommonUtil {
      * @param <R> the type of the extracted value, which must be comparable.
      * @param a the array to extract the minimum value from.
      * @param valueExtractor the function to extract values from the array elements for comparison.
-     * @param defaultValue the default value to return if the array is {@code null}/empty or all extracted values are {@code null}.
-     * @return the minimum extracted value, or the default value if the array is {@code null}/empty or every extracted value is {@code null}.
+     * @param defaultValue the default value to return if the array is {@code null}/empty or all extracted values are {@code null}; may be {@code null}.
+     * @return the minimum extracted value, or {@code defaultValue} (which may be {@code null}) if the array is {@code null}/empty or every extracted value is {@code null}.
      * @throws IllegalArgumentException if {@code valueExtractor} is {@code null}.
      * @see #minBy(Object[], Function)
      */
     @Beta
+    @MayReturnNull
     public static <T, R extends Comparable<? super R>> R minValueOrDefaultIfEmpty(final T[] a, final Function<? super T, ? extends R> valueExtractor,
             final R defaultValue) throws IllegalArgumentException {
         N.checkArgNotNull(valueExtractor, cs.valueExtractor);
@@ -23760,7 +25003,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns the minimum value extracted from the specified iterable or a default value if the iterable is {@code null} or empty. Null values are considered to be maximum here.
-     * <br />
+     * <br>
      * Note: this method returns the minimum <i>extracted value</i> (an {@code R}), not the element it was extracted from -
      * see {@link #minBy(Iterable, Function)} for the element-returning variant. {@code defaultValue} is returned both
      * when the iterable is {@code null} or empty <i>and</i> when the iterable is non-empty but every extracted value is
@@ -23779,12 +25022,13 @@ public final class N extends CommonUtil {
      * @param <R> the type of the extracted value, which must be comparable.
      * @param c the iterable to extract the minimum value from.
      * @param valueExtractor the function to extract values from the iterable elements for comparison.
-     * @param defaultValue the default value to return if the iterable is {@code null}/empty or all extracted values are {@code null}.
-     * @return the minimum extracted value, or the default value if the iterable is {@code null}/empty or every extracted value is {@code null}.
+     * @param defaultValue the default value to return if the iterable is {@code null}/empty or all extracted values are {@code null}; may be {@code null}.
+     * @return the minimum extracted value, or {@code defaultValue} (which may be {@code null}) if the iterable is {@code null}/empty or every extracted value is {@code null}.
      * @throws IllegalArgumentException if {@code valueExtractor} is {@code null}.
      * @see #minBy(Iterable, Function)
      */
     @Beta
+    @MayReturnNull
     public static <T, R extends Comparable<? super R>> R minValueOrDefaultIfEmpty(final Iterable<? extends T> c,
             final Function<? super T, ? extends R> valueExtractor, final R defaultValue) throws IllegalArgumentException {
         N.checkArgNotNull(valueExtractor, cs.valueExtractor);
@@ -23798,7 +25042,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns the minimum value extracted from the specified iterator or a default value if the iterator is {@code null} or empty. Null values are considered to be maximum here.
-     * <br />
+     * <br>
      * Note: this method returns the minimum <i>extracted value</i> (an {@code R}), not the element it was extracted from -
      * see {@link #minBy(Iterator, Function)} for the element-returning variant. {@code defaultValue} is returned both
      * when the iterator is {@code null} or empty <i>and</i> when the iterator is non-empty but every extracted value is
@@ -23817,12 +25061,13 @@ public final class N extends CommonUtil {
      * @param <R> the type of the extracted value, which must be comparable.
      * @param iterator the iterator to extract the minimum value from.
      * @param valueExtractor the function to extract values from the iterator elements for comparison.
-     * @param defaultValue the default value to return if the iterator is {@code null}/empty or all extracted values are {@code null}.
-     * @return the minimum extracted value, or the default value if the iterator is {@code null}/empty or every extracted value is {@code null}.
+     * @param defaultValue the default value to return if the iterator is {@code null}/empty or all extracted values are {@code null}; may be {@code null}.
+     * @return the minimum extracted value, or {@code defaultValue} (which may be {@code null}) if the iterator is {@code null}/empty or every extracted value is {@code null}.
      * @throws IllegalArgumentException if {@code valueExtractor} is {@code null}.
      * @see #minBy(Iterator, Function)
      */
     @Beta
+    @MayReturnNull
     public static <T, R extends Comparable<? super R>> R minValueOrDefaultIfEmpty(final Iterator<? extends T> iterator,
             final Function<? super T, ? extends R> valueExtractor, final R defaultValue) throws IllegalArgumentException {
         N.checkArgNotNull(valueExtractor, cs.valueExtractor);
@@ -24186,7 +25431,7 @@ public final class N extends CommonUtil {
      * Returns a Pair object containing the minimum and maximum values in the specified array based on their natural ordering.
      * Null values are ignored if the array contains any {@code non-null} element. If all elements are {@code null}, both values in
      * the returned pair are {@code null}.
-     * <br />
+     * <br>
      * The result always equals {@code Pair.of(min(a), max(a))}: {@link #min(Comparable[])}/{@link #max(Comparable[])}
      * rank {@code null} as the extreme that never wins ({@code null}-as-max for min, {@code null}-as-min for max), which
      * selects the same elements as skipping {@code null}; only an all-{@code null} input gives {@code (null, null)}.
@@ -24263,7 +25508,7 @@ public final class N extends CommonUtil {
      *
      * <p>Note: unlike the natural-ordering overload {@link #minMax(Comparable[])}, {@code null} elements are
      * <i>not</i> skipped here - they are passed directly to {@code comparator}, so a non-null-safe comparator may throw
-     * {@code NullPointerException} if the array contains {@code null} elements.
+     * {@code NullPointerException} if the array contains {@code null} elements.</p>
      *
      * @param <T> the type of elements in the input array.
      * @param a the array to find the minimum and maximum values from.
@@ -24301,7 +25546,7 @@ public final class N extends CommonUtil {
      * Returns a Pair object containing the minimum and maximum values in the specified iterable based on their natural ordering.
      * Null values are ignored if the iterable contains any {@code non-null} element. If all elements are {@code null}, both values in
      * the returned pair are {@code null}.
-     * <br />
+     * <br>
      * The result always equals {@code Pair.of(min(c), max(c))}: {@link #min(Iterable)}/{@link #max(Iterable)} rank
      * {@code null} as the extreme that never wins ({@code null}-as-max for min, {@code null}-as-min for max), which
      * selects the same elements as skipping {@code null}; only an all-{@code null} input gives {@code (null, null)}.
@@ -24350,7 +25595,7 @@ public final class N extends CommonUtil {
      *
      * <p>Note: unlike the natural-ordering overload {@link #minMax(Iterable)}, {@code null} elements are
      * <i>not</i> skipped here - they are passed directly to {@code comparator}, so a non-null-safe comparator may throw
-     * {@code NullPointerException} if the iterable contains {@code null} elements.
+     * {@code NullPointerException} if the iterable contains {@code null} elements.</p>
      *
      * @param <T> the type of elements in the input iterable.
      * @param c the iterable to find the minimum and maximum values from.
@@ -24371,7 +25616,7 @@ public final class N extends CommonUtil {
      * Returns a Pair object containing the minimum and maximum values in the specified iterator based on their natural ordering.
      * Null values are ignored if the iterator contains any {@code non-null} element. If all elements are {@code null}, both values in
      * the returned pair are {@code null}.
-     * <br />
+     * <br>
      * The result always equals {@code (min, max)} of the same elements: {@link #min(Iterator)}/{@link #max(Iterator)}
      * rank {@code null} as the extreme that never wins ({@code null}-as-max for min, {@code null}-as-min for max), which
      * selects the same elements as skipping {@code null}; only an all-{@code null} input gives {@code (null, null)}.
@@ -24433,6 +25678,10 @@ public final class N extends CommonUtil {
      * // p.left() is "at" (shortest), p.right() is "apple" (longest)
      * N.minMax(N.<String> emptyList().iterator(), Comparator.naturalOrder());   // throws IllegalArgumentException (empty iterator)
      * }</pre>
+     *
+     * <p>Note: unlike the natural-ordering overload {@link #minMax(Iterator)}, {@code null} elements are
+     * <i>not</i> skipped here - they are passed directly to {@code comparator}, so a non-null-safe comparator may throw
+     * {@code NullPointerException} if the iterator yields {@code null} elements.</p>
      *
      * @param <T> the type of elements in the input iterator.
      * @param iterator the iterator to find the minimum and maximum values from.
@@ -24623,7 +25872,7 @@ public final class N extends CommonUtil {
      * <p>Boxed {@code Float}/{@code Double} values are ordered by their {@code compareTo}, which ranks
      * {@code NaN} above every other value: a single {@code NaN} is therefore chosen as the maximum, and
      * {@code 0.0} is treated as larger than {@code -0.0}. This matches the primitive
-     * {@link #max(double...)}.
+     * {@link #max(double...)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -24843,7 +26092,7 @@ public final class N extends CommonUtil {
      * <p>Boxed {@code Float}/{@code Double} values are ordered by their {@code compareTo}, which ranks
      * {@code NaN} above every other value: a single {@code NaN} is therefore chosen as the maximum, and
      * {@code 0.0} is treated as larger than {@code -0.0}. This matches the primitive
-     * {@link #max(double...)}.
+     * {@link #max(double...)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -25374,7 +26623,7 @@ public final class N extends CommonUtil {
      * <p>Boxed {@code Float}/{@code Double} values are ordered by their {@code compareTo}, which ranks
      * {@code NaN} above every other value: a single {@code NaN} is therefore chosen as the maximum, and
      * {@code 0.0} is treated as larger than {@code -0.0}. This matches the primitive
-     * {@link #max(double...)}.
+     * {@link #max(double...)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -25408,7 +26657,7 @@ public final class N extends CommonUtil {
      * <p>Boxed {@code Float}/{@code Double} values are ordered by their {@code compareTo}, which ranks
      * {@code NaN} above every other value: a single {@code NaN} is therefore chosen as the maximum, and
      * {@code 0.0} is treated as larger than {@code -0.0}. This matches the primitive
-     * {@link #max(double...)}.
+     * {@link #max(double...)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -25531,7 +26780,7 @@ public final class N extends CommonUtil {
      * <p>Boxed {@code Float}/{@code Double} values are ordered by their {@code compareTo}, which ranks
      * {@code NaN} above every other value: a single {@code NaN} is therefore chosen as the maximum, and
      * {@code 0.0} is treated as larger than {@code -0.0}. This matches the primitive
-     * {@link #max(double...)}.
+     * {@link #max(double...)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -25601,6 +26850,8 @@ public final class N extends CommonUtil {
         final boolean isNullMaxComparator = comparator == NULL_MAX_COMPARATOR;
 
         T candidate = null;
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         T e = null;
 
         if (c instanceof List && c instanceof RandomAccess) {
@@ -25650,7 +26901,7 @@ public final class N extends CommonUtil {
      * <p>Boxed {@code Float}/{@code Double} values are ordered by their {@code compareTo}, which ranks
      * {@code NaN} above every other value: a single {@code NaN} is therefore chosen as the maximum, and
      * {@code 0.0} is treated as larger than {@code -0.0}. This matches the primitive
-     * {@link #max(double...)}.
+     * {@link #max(double...)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -25697,6 +26948,8 @@ public final class N extends CommonUtil {
      */
     @MayReturnNull
     public static <T> T max(final Iterable<? extends T> c, final Comparator<? super T> comparator) throws IllegalArgumentException {
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         N.checkArgNotNull(comparator, cs.comparator);
 
         if (c instanceof Collection) {
@@ -25718,7 +26971,7 @@ public final class N extends CommonUtil {
      * <p>Boxed {@code Float}/{@code Double} values are ordered by their {@code compareTo}, which ranks
      * {@code NaN} above every other value: a single {@code NaN} is therefore chosen as the maximum, and
      * {@code 0.0} is treated as larger than {@code -0.0}. This matches the primitive
-     * {@link #max(double...)}.
+     * {@link #max(double...)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -25805,11 +27058,11 @@ public final class N extends CommonUtil {
      * <p><b>Note:</b> {@code keyExtractor} is applied to the elements themselves, a {@code null} element
      * included (except for a single-element input, where no comparison is made), so it must tolerate
      * {@code null} if the input may contain {@code null}; otherwise the call fails with whatever the extractor
-     * throws. A {@code null} element ranks first only because of the key it is mapped to.
+     * throws. A {@code null} element ranks first only because of the key it is mapped to.</p>
      *
      * <p>The extracted key is ordered by its own {@code compareTo}, so a {@code Float}/{@code Double} key
      * of {@code NaN} ranks above every other value and is therefore always the maximum. See
-     * {@link #max(Comparable[])}.
+     * {@link #max(Comparable[])}.</p>
      *
      * <p>{@code keyExtractor} is applied at most once per element position (at most {@code n} calls for {@code n >= 2}
      * elements - fewer when an element is the same instance as the one before it or as the current candidate - and
@@ -25852,11 +27105,11 @@ public final class N extends CommonUtil {
      * <p><b>Note:</b> {@code keyExtractor} is applied to the elements themselves, a {@code null} element
      * included (except for a single-element input, where no comparison is made), so it must tolerate
      * {@code null} if the input may contain {@code null}; otherwise the call fails with whatever the extractor
-     * throws. A {@code null} element ranks first only because of the key it is mapped to.
+     * throws. A {@code null} element ranks first only because of the key it is mapped to.</p>
      *
      * <p>The extracted key is ordered by its own {@code compareTo}, so a {@code Float}/{@code Double} key
      * of {@code NaN} ranks above every other value and is therefore always the maximum. See
-     * {@link #max(Comparable[])}.
+     * {@link #max(Comparable[])}.</p>
      *
      * <p>{@code keyExtractor} is applied at most once per element position (at most {@code n} calls for {@code n >= 2}
      * elements - fewer when an element is the same instance as the one before it or as the current candidate - and
@@ -25899,11 +27152,11 @@ public final class N extends CommonUtil {
      * <p><b>Note:</b> {@code keyExtractor} is applied to the elements themselves, a {@code null} element
      * included (except for a single-element input, where no comparison is made), so it must tolerate
      * {@code null} if the input may contain {@code null}; otherwise the call fails with whatever the extractor
-     * throws. A {@code null} element ranks first only because of the key it is mapped to.
+     * throws. A {@code null} element ranks first only because of the key it is mapped to.</p>
      *
      * <p>The extracted key is ordered by its own {@code compareTo}, so a {@code Float}/{@code Double} key
      * of {@code NaN} ranks above every other value and is therefore always the maximum. See
-     * {@link #max(Comparable[])}.
+     * {@link #max(Comparable[])}.</p>
      *
      * <p>{@code keyExtractor} is applied at most once per element position (at most {@code n} calls for {@code n >= 2}
      * elements - fewer when an element is the same instance as the one before it or as the current candidate - and
@@ -26135,7 +27388,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns the maximum value extracted from the specified array or a default value if the array is {@code null} or empty. Null values are considered to be minimum here.
-     * <br />
+     * <br>
      * Note: this method returns the maximum <i>extracted value</i> (an {@code R}), not the element it was extracted from -
      * see {@link #maxBy(Object[], Function)} for the element-returning variant. {@code defaultValue} is returned both
      * when the array is {@code null} or empty <i>and</i> when the array is non-empty but every extracted value is
@@ -26154,12 +27407,13 @@ public final class N extends CommonUtil {
      * @param <R> the type of the extracted value, which must be comparable.
      * @param a the array to extract the maximum value from.
      * @param valueExtractor the function to extract values from the array elements for comparison.
-     * @param defaultValue the default value to return if the array is {@code null}/empty or all extracted values are {@code null}.
-     * @return the maximum extracted value, or the default value if the array is {@code null}/empty or every extracted value is {@code null}.
+     * @param defaultValue the default value to return if the array is {@code null}/empty or all extracted values are {@code null}; may be {@code null}.
+     * @return the maximum extracted value, or {@code defaultValue} (which may be {@code null}) if the array is {@code null}/empty or every extracted value is {@code null}.
      * @throws IllegalArgumentException if {@code valueExtractor} is {@code null}.
      * @see #maxBy(Object[], Function)
      */
     @Beta
+    @MayReturnNull
     public static <T, R extends Comparable<? super R>> R maxValueOrDefaultIfEmpty(final T[] a, final Function<? super T, ? extends R> valueExtractor,
             final R defaultValue) throws IllegalArgumentException {
         N.checkArgNotNull(valueExtractor, cs.valueExtractor);
@@ -26184,7 +27438,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns the maximum value extracted from the specified iterable or a default value if the iterable is {@code null} or empty. Null values are considered to be minimum here.
-     * <br />
+     * <br>
      * Note: this method returns the maximum <i>extracted value</i> (an {@code R}), not the element it was extracted from -
      * see {@link #maxBy(Iterable, Function)} for the element-returning variant. {@code defaultValue} is returned both
      * when the iterable is {@code null} or empty <i>and</i> when the iterable is non-empty but every extracted value is
@@ -26203,12 +27457,13 @@ public final class N extends CommonUtil {
      * @param <R> the type of the extracted value, which must be comparable.
      * @param c the iterable to extract the maximum value from.
      * @param valueExtractor the function to extract values from the iterable elements for comparison.
-     * @param defaultValue the default value to return if the iterable is {@code null}/empty or all extracted values are {@code null}.
-     * @return the maximum extracted value, or the default value if the iterable is {@code null}/empty or every extracted value is {@code null}.
+     * @param defaultValue the default value to return if the iterable is {@code null}/empty or all extracted values are {@code null}; may be {@code null}.
+     * @return the maximum extracted value, or {@code defaultValue} (which may be {@code null}) if the iterable is {@code null}/empty or every extracted value is {@code null}.
      * @throws IllegalArgumentException if {@code valueExtractor} is {@code null}.
      * @see #maxBy(Iterable, Function)
      */
     @Beta
+    @MayReturnNull
     public static <T, R extends Comparable<? super R>> R maxValueOrDefaultIfEmpty(final Iterable<? extends T> c,
             final Function<? super T, ? extends R> valueExtractor, final R defaultValue) throws IllegalArgumentException {
         N.checkArgNotNull(valueExtractor, cs.valueExtractor);
@@ -26222,7 +27477,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns the maximum value extracted from the specified iterator or a default value if the iterator is {@code null} or empty. Null values are considered to be minimum here.
-     * <br />
+     * <br>
      * Note: this method returns the maximum <i>extracted value</i> (an {@code R}), not the element it was extracted from -
      * see {@link #maxBy(Iterator, Function)} for the element-returning variant. {@code defaultValue} is returned both
      * when the iterator is {@code null} or empty <i>and</i> when the iterator is non-empty but every extracted value is
@@ -26242,12 +27497,13 @@ public final class N extends CommonUtil {
      * @param <R> the type of the extracted value, which must be comparable.
      * @param iterator the iterator to extract the maximum value from.
      * @param valueExtractor the function to extract values from the iterator elements for comparison.
-     * @param defaultValue the default value to return if the iterator is {@code null}/empty or all extracted values are {@code null}.
-     * @return the maximum extracted value, or the default value if the iterator is {@code null}/empty or every extracted value is {@code null}.
+     * @param defaultValue the default value to return if the iterator is {@code null}/empty or all extracted values are {@code null}; may be {@code null}.
+     * @return the maximum extracted value, or {@code defaultValue} (which may be {@code null}) if the iterator is {@code null}/empty or every extracted value is {@code null}.
      * @throws IllegalArgumentException if {@code valueExtractor} is {@code null}.
      * @see #maxBy(Iterator, Function)
      */
     @Beta
+    @MayReturnNull
     public static <T, R extends Comparable<? super R>> R maxValueOrDefaultIfEmpty(final Iterator<? extends T> iterator,
             final Function<? super T, ? extends R> valueExtractor, final R defaultValue) throws IllegalArgumentException {
         N.checkArgNotNull(valueExtractor, cs.valueExtractor);
@@ -26979,13 +28235,40 @@ public final class N extends CommonUtil {
             return median(a[fromIndex], a[fromIndex + 1], a[fromIndex + 2]);
         } else {
             final int middle = len / 2;
+
+            if (len > 64) {
+                final int[] counts = new int[256];
+
+                for (int i = fromIndex; i < toIndex; i++) {
+                    counts[a[i] + 128]++;
+                }
+
+                if (len % 2 != 0) {
+                    return byteAtRank(counts, middle);
+                }
+
+                return byteAtRank(counts, middle - 1) / 2d + byteAtRank(counts, middle) / 2d;
+            }
+
             final byte[] tmp = copyOfRange(a, fromIndex, toIndex);
             sort(tmp);
 
-            // One sorted copy answers both parities: routing the odd case through kthLargest() boxed about
-            // len/2 values into a PriorityQueue, and it selects by the same total order sort() induces here.
             return len % 2 != 0 ? tmp[middle] : tmp[middle - 1] / 2d + tmp[middle] / 2d;
         }
+    }
+
+    private static byte byteAtRank(final int[] counts, final int rank) {
+        int seen = 0;
+
+        for (int i = 0; i < 256; i++) {
+            seen += counts[i];
+
+            if (seen > rank) {
+                return (byte) (i - 128);
+            }
+        }
+
+        throw new AssertionError("Rank out of range: " + rank);
     }
 
     /**
@@ -27253,7 +28536,7 @@ public final class N extends CommonUtil {
      * Returns the conventional statistical median of the specified float array or varargs as a {@code double}.
      * For arrays with an odd number of elements, the median is the middle value when sorted in ascending order.
      * For arrays with an even number of elements, the median is the arithmetic mean of the two middle values.
-     * <br />
+     * <br>
      * Note: NaN values are compared using total ordering (as by {@code Float.compare}), in which NaN is greater than
      * any other value - NaN elements therefore sort last and are counted like any other element when the middle
      * position is chosen. A NaN middle value produces NaN, as does averaging negative and positive infinity. Unlike
@@ -27285,7 +28568,7 @@ public final class N extends CommonUtil {
      * as a {@code double}. For ranges with an odd number of elements, the median is the middle value
      * when sorted in ascending order. For ranges with an even number of elements, the median is the
      * arithmetic mean of the two middle values.
-     * <br />
+     * <br>
      * Note: NaN values are compared using total ordering (as by {@code Float.compare}), in which NaN is greater than
      * any other value - NaN elements therefore sort last and are counted like any other element when the middle
      * position is chosen. A NaN middle value produces NaN, as does averaging negative and positive infinity. Unlike
@@ -27351,7 +28634,7 @@ public final class N extends CommonUtil {
      * Returns the conventional statistical median of the specified double array or varargs as a {@code double}.
      * For arrays with an odd number of elements, the median is the middle value when sorted in ascending order.
      * For arrays with an even number of elements, the median is the arithmetic mean of the two middle values.
-     * <br />
+     * <br>
      * Note: NaN values are compared using total ordering (as by {@code Double.compare}), in which NaN is greater than
      * any other value - NaN elements therefore sort last and are counted like any other element when the middle
      * position is chosen. A NaN middle value produces NaN, as does averaging negative and positive infinity. Unlike
@@ -27383,7 +28666,7 @@ public final class N extends CommonUtil {
      * as a {@code double}. For ranges with an odd number of elements, the median is the middle value
      * when sorted in ascending order. For ranges with an even number of elements, the median is the
      * arithmetic mean of the two middle values.
-     * <br />
+     * <br>
      * Note: NaN values are compared using total ordering (as by {@code Double.compare}), in which NaN is greater than
      * any other value - NaN elements therefore sort last and are counted like any other element when the middle
      * position is chosen. A NaN middle value produces NaN, as does averaging negative and positive infinity. Unlike
@@ -27737,6 +29020,75 @@ public final class N extends CommonUtil {
     }
 
     /**
+     * Generic counterpart of {@link #selectInPlace(int[], int)}: rearranges {@code a} so that {@code a[targetIndex]}
+     * holds the element a full sort under {@code comparator} would place there, with no larger element before it and no
+     * smaller element after it (expected O(n) with O(n log n) {@code Arrays.sort} fallback).
+     *
+     * @param <T> the element type
+     * @param a the array to rearrange
+     * @param targetIndex the index whose sorted element is selected
+     * @param comparator the comparator defining element order
+     */
+    static <T> void selectInPlace(final T[] a, final int targetIndex, final Comparator<? super T> comparator) {
+        int ascendingPrefix = 1;
+
+        while (ascendingPrefix < a.length && comparator.compare(a[ascendingPrefix - 1], a[ascendingPrefix]) <= 0) {
+            ascendingPrefix++;
+        }
+
+        if (ascendingPrefix == a.length) {
+            return; // already in ascending order (a sorted or constant input): nothing to move
+        }
+
+        int low = 0;
+        int high = a.length - 1;
+        long workBudget = 8L * a.length;
+
+        while (high - low >= MIN_RANGE_SIZE_FOR_SELECTION && (workBudget -= high - low + 1) >= 0) {
+            final int quarter = (high - low) >>> 2;
+            final T x = a[low + quarter];
+            final T y = a[(low + high) >>> 1];
+            final T z = a[high - quarter];
+            final T pivot = comparator.compare(x, y) < 0 ? (comparator.compare(y, z) < 0 ? y : (comparator.compare(x, z) < 0 ? z : x))
+                    : (comparator.compare(x, z) < 0 ? x : (comparator.compare(y, z) < 0 ? z : y));
+            int i = low;
+            int j = high;
+
+            while (i <= j) {
+                // Bounded scans: with a consistent comparator the pivot stops each scan inside [low, high], but a
+                // comparator for which compare(x, x) != 0 (e.g. (x, y) -> x <= y ? -1 : 1) would run them off the array
+                // (ArrayIndexOutOfBoundsException). The bounds cost one int comparison and never bind otherwise.
+                while (i < high && comparator.compare(a[i], pivot) < 0) {
+                    i++;
+                }
+
+                while (j > low && comparator.compare(a[j], pivot) > 0) {
+                    j--;
+                }
+
+                if (i <= j) {
+                    final T tmp = a[i];
+                    a[i] = a[j];
+                    a[j] = tmp;
+                    i++;
+                    j--;
+                }
+            }
+
+            // a[low, j] <= pivot, a[i, high] >= pivot, and any a[j + 1, i - 1] equals pivot.
+            if (targetIndex <= j) {
+                high = j;
+            } else if (targetIndex >= i) {
+                low = i;
+            } else {
+                return;
+            }
+        }
+
+        Arrays.sort(a, low, high + 1, comparator);
+    }
+
+    /**
      * Returns the median value in the specified char array or varargs.
      * The median is the middle value when sorted in ascending order.
      * For arrays with an even number of elements, returns the lower of the two middle elements.
@@ -27799,7 +29151,9 @@ public final class N extends CommonUtil {
         } else if (len == 3) {
             return median(a[fromIndex], a[fromIndex + 1], a[fromIndex + 2]);
         } else {
-            return kthLargest(a, fromIndex, toIndex, len / 2 + 1);
+            final char[] tmp = copyOfRange(a, fromIndex, toIndex);
+            Arrays.sort(tmp);
+            return tmp[(len - 1) >>> 1];
         }
     }
 
@@ -27865,8 +29219,18 @@ public final class N extends CommonUtil {
             return min(a[fromIndex], a[fromIndex + 1]);
         } else if (len == 3) {
             return median(a[fromIndex], a[fromIndex + 1], a[fromIndex + 2]);
+        } else if (len > 64) {
+            final int[] counts = new int[256];
+
+            for (int i = fromIndex; i < toIndex; i++) {
+                counts[a[i] + 128]++;
+            }
+
+            return byteAtRank(counts, (len - 1) >>> 1);
         } else {
-            return kthLargest(a, fromIndex, toIndex, len / 2 + 1);
+            final byte[] tmp = copyOfRange(a, fromIndex, toIndex);
+            Arrays.sort(tmp);
+            return tmp[(len - 1) >>> 1];
         }
     }
 
@@ -27933,7 +29297,9 @@ public final class N extends CommonUtil {
         } else if (len == 3) {
             return median(a[fromIndex], a[fromIndex + 1], a[fromIndex + 2]);
         } else {
-            return kthLargest(a, fromIndex, toIndex, len / 2 + 1);
+            final short[] tmp = copyOfRange(a, fromIndex, toIndex);
+            Arrays.sort(tmp);
+            return tmp[(len - 1) >>> 1];
         }
     }
 
@@ -28000,7 +29366,10 @@ public final class N extends CommonUtil {
         } else if (len == 3) {
             return median(a[fromIndex], a[fromIndex + 1], a[fromIndex + 2]);
         } else {
-            return kthLargest(a, fromIndex, toIndex, len / 2 + 1);
+            final int[] tmp = copyOfRange(a, fromIndex, toIndex);
+            final int targetIndex = (len - 1) >>> 1;
+            selectInPlace(tmp, targetIndex);
+            return tmp[targetIndex];
         }
     }
 
@@ -28067,7 +29436,10 @@ public final class N extends CommonUtil {
         } else if (len == 3) {
             return median(a[fromIndex], a[fromIndex + 1], a[fromIndex + 2]);
         } else {
-            return kthLargest(a, fromIndex, toIndex, len / 2 + 1);
+            final long[] tmp = copyOfRange(a, fromIndex, toIndex);
+            final int targetIndex = (len - 1) >>> 1;
+            selectInPlace(tmp, targetIndex);
+            return tmp[targetIndex];
         }
     }
 
@@ -28075,7 +29447,7 @@ public final class N extends CommonUtil {
      * Returns the median value in the specified float array or varargs.
      * The median is the middle value when sorted in ascending order.
      * For arrays with an even number of elements, returns the lower of the two middle elements.
-     * <br />
+     * <br>
      * Note: NaN values are compared using total ordering (as by {@code Float.compare}), in which NaN is greater than
      * any other value - NaN elements are therefore treated as the largest values when determining the middle element.
      *
@@ -28102,7 +29474,7 @@ public final class N extends CommonUtil {
      * Returns the median value within the specified range of the float array.
      * The median is the middle value when sorted in ascending order.
      * For ranges with an even number of elements, returns the lower of the two middle elements.
-     * <br />
+     * <br>
      * Note: NaN values are compared using total ordering (as by {@code Float.compare}), in which NaN is greater than
      * any other value - NaN elements are therefore treated as the largest values when determining the middle element.
      *
@@ -28140,7 +29512,10 @@ public final class N extends CommonUtil {
         } else if (len == 3) {
             return median(a[fromIndex], a[fromIndex + 1], a[fromIndex + 2]);
         } else {
-            return kthLargest(a, fromIndex, toIndex, len / 2 + 1);
+            final float[] tmp = copyOfRange(a, fromIndex, toIndex);
+            final int targetIndex = (len - 1) >>> 1;
+            selectInPlace(tmp, targetIndex);
+            return tmp[targetIndex];
         }
     }
 
@@ -28148,7 +29523,7 @@ public final class N extends CommonUtil {
      * Returns the median value in the specified double array or varargs.
      * The median is the middle value when sorted in ascending order.
      * For arrays with an even number of elements, returns the lower of the two middle elements.
-     * <br />
+     * <br>
      * Note: NaN values are compared using total ordering (as by {@code Double.compare}), in which NaN is greater than
      * any other value - NaN elements are therefore treated as the largest values when determining the middle element.
      *
@@ -28175,7 +29550,7 @@ public final class N extends CommonUtil {
      * Returns the median value within the specified range of the double array.
      * The median is the middle value when sorted in ascending order.
      * For ranges with an even number of elements, returns the lower of the two middle elements.
-     * <br />
+     * <br>
      * Note: NaN values are compared using total ordering (as by {@code Double.compare}), in which NaN is greater than
      * any other value - NaN elements are therefore treated as the largest values when determining the middle element.
      *
@@ -28213,7 +29588,10 @@ public final class N extends CommonUtil {
         } else if (len == 3) {
             return median(a[fromIndex], a[fromIndex + 1], a[fromIndex + 2]);
         } else {
-            return kthLargest(a, fromIndex, toIndex, len / 2 + 1);
+            final double[] tmp = copyOfRange(a, fromIndex, toIndex);
+            final int targetIndex = (len - 1) >>> 1;
+            selectInPlace(tmp, targetIndex);
+            return tmp[targetIndex];
         }
     }
 
@@ -28225,8 +29603,8 @@ public final class N extends CommonUtil {
      * an odd number of elements, this is the exact middle element. For array with an even number of
      * elements, this method returns the lower of the two middle elements (not the average).</p>
      *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
+     * <p>When several elements compare equal at the selection boundary, which of them is returned is unspecified;
+     * {@code null} elements are ranked by the same ordering as every other element.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -28257,8 +29635,8 @@ public final class N extends CommonUtil {
      * For ranges with an odd number of elements, this returns the exact middle element when sorted.
      * For ranges with an even number of elements, this returns the lower of the two middle elements.</p>
      *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
+     * <p>When several elements compare equal at the selection boundary, which of them is returned is unspecified;
+     * {@code null} elements are ranked by the same ordering as every other element.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -28301,14 +29679,12 @@ public final class N extends CommonUtil {
      *
      * <p>When several elements compare equal at the lower-median rank, this overload prefers the element
      * currently at index {@code a.length - (a.length / 2 + 1)} if that element compares equal to the
-     * {@code kthLargest} selection. That is an original-position heuristic, not "first in encounter order
-     * among all ties" and not a stable sort.</p>
+     * selected lower median. That is an original-position heuristic, not "first in encounter order
+     * among all ties" and not a stable sort; among any other ties, which of them is returned is unspecified,
+     * and {@code null} elements are ranked by the same ordering as every other element.</p>
      *
-     * <p>If the range may contain {@code null}, {@code comparator} must accept {@code null} (as the default
+     * <p>If the array may contain {@code null}, {@code comparator} must accept {@code null} (as the default
      * {@code null}-first ordering does); otherwise the comparator's own exception propagates.</p>
-     *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -28324,7 +29700,7 @@ public final class N extends CommonUtil {
      * @return the median in the specified array; {@code null} if the median element is itself {@code null}
      * @throws IllegalArgumentException if the array is {@code null} or empty, or if {@code comparator} is {@code null}.
      * @see #lowerMedian(int[])
-     * @see Iterables#lowerMedian(Collection, Comparator)
+     * @see Iterables#lowerMedian(Object[], Comparator)
      * @see Median#of(Comparable[])
      * @see Median#of(Comparable[], int, int)
      * @see Median#of(Object[], Comparator)
@@ -28346,15 +29722,13 @@ public final class N extends CommonUtil {
      * For ranges with an even number of elements, this returns the lower of the two middle elements.</p>
      *
      * <p>When several elements compare equal at the lower-median rank, this overload prefers the element
-     * currently at index {@code toIndex - (len / 2 + 1)} if that element compares equal to the
-     * {@code kthLargest} selection. That is an original-position heuristic, not "first in encounter order
-     * among all ties" and not a stable sort.</p>
+     * currently at index {@code toIndex - ((toIndex - fromIndex) / 2 + 1)} if that element compares equal to the
+     * selected lower median. That is an original-position heuristic, not "first in encounter order
+     * among all ties" and not a stable sort; among any other ties, which of them is returned is unspecified,
+     * and {@code null} elements are ranked by the same ordering as every other element.</p>
      *
      * <p>If the range may contain {@code null}, {@code comparator} must accept {@code null} (as the default
      * {@code null}-first ordering does); otherwise the comparator's own exception propagates.</p>
-     *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -28393,16 +29767,43 @@ public final class N extends CommonUtil {
 
         final int len = toIndex - fromIndex;
 
-        final T ret = kthLargest(a, fromIndex, toIndex, len / 2 + 1, comparator);
-        final T element = a[toIndex - (len / 2 + 1)];
+        if (len == 1) {
+            return a[fromIndex];
+        } else if (len == 2) {
+            return comparator.compare(a[fromIndex], a[fromIndex + 1]) <= 0 ? a[fromIndex] : a[fromIndex + 1];
+        } else if (len == 3) {
+            return lowerMedianOfThree(a[fromIndex], a[fromIndex + 1], a[fromIndex + 2], comparator);
+        }
+
+        final int targetIndex = (len - 1) >>> 1;
+        final Object[] tmp = new Object[len];
+        System.arraycopy(a, fromIndex, tmp, 0, len);
+        selectInPlace(tmp, targetIndex, (Comparator<Object>) comparator);
+
+        final T ret = (T) tmp[targetIndex];
+        final T element = a[fromIndex + targetIndex];
 
         // Tie-break: prefer the element sitting at the lower-median slot of the unsorted range
-        // when it compares equal to the kthLargest result.
+        // when it compares equal to the selected lower median.
         if (element != ret && comparator.compare(element, ret) == 0) {
             return element;
         } else {
             return ret;
         }
+    }
+
+    private static <T> T lowerMedianOfThree(final T x, final T y, final T z, final Comparator<? super T> comparator) {
+        final int cxy = comparator.compare(x, y);
+        final int cyz = comparator.compare(y, z);
+
+        // Prefer y (the middle slot) whenever it is a valid median, matching the original-slot tie-break.
+        if ((cxy <= 0 && cyz <= 0) || (cxy >= 0 && cyz >= 0)) {
+            return y;
+        }
+
+        final int cxz = comparator.compare(x, z);
+
+        return cxy > 0 ? (cxz <= 0 ? x : z) : (cxz >= 0 ? x : z);
     }
 
     /**
@@ -28413,8 +29814,8 @@ public final class N extends CommonUtil {
      * an odd number of elements, this is the exact middle element. For collection with an even number of
      * elements, this method returns the lower of the two middle elements (not the average).</p>
      *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
+     * <p>When several elements compare equal at the selection boundary, which of them is returned is unspecified;
+     * {@code null} elements are ranked by the same ordering as every other element.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -28448,8 +29849,8 @@ public final class N extends CommonUtil {
      * For ranges with an odd number of elements, this returns the exact middle element when sorted.
      * For ranges with an even number of elements, this returns the lower of the two middle elements.</p>
      *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
+     * <p>When several elements compare equal at the selection boundary, which of them is returned is unspecified;
+     * {@code null} elements are ranked by the same ordering as every other element.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -28489,14 +29890,12 @@ public final class N extends CommonUtil {
      *
      * <p>When several elements compare equal at the lower-median rank, this overload prefers the element
      * currently at index {@code c.size() - (c.size() / 2 + 1)} if that element compares equal to the
-     * {@code kthLargest} selection. That is an original-position heuristic, not "first in encounter order
-     * among all ties" and not a stable sort.</p>
+     * selected lower median. That is an original-position heuristic, not "first in encounter order
+     * among all ties" and not a stable sort; among any other ties, which of them is returned is unspecified,
+     * and {@code null} elements are ranked by the same ordering as every other element.</p>
      *
-     * <p>If the range may contain {@code null}, {@code comparator} must accept {@code null} (as the default
+     * <p>If the collection may contain {@code null}, {@code comparator} must accept {@code null} (as the default
      * {@code null}-first ordering does); otherwise the comparator's own exception propagates.</p>
-     *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -28534,15 +29933,13 @@ public final class N extends CommonUtil {
      * For ranges with an even number of elements, this returns the lower of the two middle elements.</p>
      *
      * <p>When several elements compare equal at the lower-median rank, this overload prefers the element
-     * currently at index {@code toIndex - (len / 2 + 1)} if that element compares equal to the
-     * {@code kthLargest} selection. That is an original-position heuristic, not "first in encounter order
-     * among all ties" and not a stable sort.</p>
+     * currently at index {@code toIndex - ((toIndex - fromIndex) / 2 + 1)} if that element compares equal to the
+     * selected lower median. That is an original-position heuristic, not "first in encounter order
+     * among all ties" and not a stable sort; among any other ties, which of them is returned is unspecified,
+     * and {@code null} elements are ranked by the same ordering as every other element.</p>
      *
      * <p>If the range may contain {@code null}, {@code comparator} must accept {@code null} (as the default
      * {@code null}-first ordering does); otherwise the comparator's own exception propagates.</p>
-     *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -28580,12 +29977,69 @@ public final class N extends CommonUtil {
 
         N.checkArgNotNull(comparator, cs.comparator);
 
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         final int len = toIndex - fromIndex;
 
-        final T ret = kthLargest(c, fromIndex, toIndex, len / 2 + 1, comparator);
-        final T element = N.getElement(c, toIndex - (len / 2 + 1));
+        if (c instanceof List && c instanceof RandomAccess) {
+            final List<? extends T> list = (List<? extends T>) c;
+
+            if (len == 1) {
+                return list.get(fromIndex);
+            } else if (len == 2) {
+                final T x = list.get(fromIndex);
+                final T y = list.get(fromIndex + 1);
+                return comparator.compare(x, y) <= 0 ? x : y;
+            } else if (len == 3) {
+                return lowerMedianOfThree(list.get(fromIndex), list.get(fromIndex + 1), list.get(fromIndex + 2), comparator);
+            }
+
+            final int targetIndex = (len - 1) >>> 1;
+            final Object[] tmp = new Object[len];
+
+            for (int i = 0; i < len; i++) {
+                tmp[i] = list.get(fromIndex + i);
+            }
+
+            final T element = (T) tmp[targetIndex];
+            selectInPlace(tmp, targetIndex, (Comparator<Object>) comparator);
+            final T ret = (T) tmp[targetIndex];
+
+            if (element != ret && comparator.compare(element, ret) == 0) {
+                return element;
+            } else {
+                return ret;
+            }
+        }
+
+        // Review 2026-11-26 nit B5: positioned at fromIndex directly (see InternalUtil.iteratorFrom, as kthLargestUnchecked
+        // does): a non-RandomAccess List such as LinkedList uses listIterator(fromIndex), which can start from the nearer
+        // end, instead of always walking over the leading fromIndex elements; other collections still walk from the head.
+        final Iterator<? extends T> iter = InternalUtil.iteratorFrom(c, fromIndex);
+
+        if (len == 1) {
+            return iter.next();
+        } else if (len == 2) {
+            final T x = iter.next();
+            final T y = iter.next();
+            return comparator.compare(x, y) <= 0 ? x : y;
+        } else if (len == 3) {
+            return lowerMedianOfThree(iter.next(), iter.next(), iter.next(), comparator);
+        }
+
+        final int targetIndex = (len - 1) >>> 1;
+        final Object[] tmp = new Object[len];
+
+        for (int i = 0; i < len; i++) {
+            tmp[i] = iter.next();
+        }
+
+        final T element = (T) tmp[targetIndex];
+        selectInPlace(tmp, targetIndex, (Comparator<Object>) comparator);
+        final T ret = (T) tmp[targetIndex];
+
         // Tie-break: prefer the element sitting at the lower-median slot of the unsorted range
-        // when it compares equal to the kthLargest result.
+        // when it compares equal to the selected lower median.
         if (element != ret && comparator.compare(element, ret) == 0) {
             return element;
         } else {
@@ -28594,8 +30048,8 @@ public final class N extends CommonUtil {
     }
 
     /**
-     * Above this heap size ({@code min(k, len - k + 1)}) the primitive {@code kthLargest} overloads sort a copy of the
-     * range instead of running a heap of boxed values.
+     * Above this heap size ({@code min(k, len - k + 1)}) the primitive {@code kthLargest} overloads select or sort
+     * instead of maintaining a primitive binary heap.
      */
     private static final int MAX_HEAP_SIZE_FOR_KTH_LARGEST = 64;
 
@@ -28659,49 +30113,46 @@ public final class N extends CommonUtil {
         }
 
         if (Math.min(k, len - k + 1) > MAX_HEAP_SIZE_FOR_KTH_LARGEST) {
-            // A heap of about len/2 boxed values (the median case) cost O(n log n) plus an allocation per element -
-            // 7-100x slower than sorting a primitive copy. The heap below is kept for small k, where it is ~O(n).
             final char[] sorted = copyOfRange(a, fromIndex, toIndex);
             Arrays.sort(sorted);
 
             return sorted[len - k];
         }
 
-        Queue<Character> queue = null;
-
         if (k <= len / 2) {
-            queue = new PriorityQueue<>(k);
+            final char[] heap = new char[k];
+            System.arraycopy(a, fromIndex, heap, 0, k);
 
-            for (int i = fromIndex; i < toIndex; i++) {
-                if (queue.size() < k) {
-                    queue.add(a[i]);
-                } else {
-                    if (a[i] > queue.peek()) {
-                        queue.remove();
-                        queue.add(a[i]);
-                    }
+            for (int i = (k >>> 1) - 1; i >= 0; i--) {
+                siftDownMinHeap(heap, i, k);
+            }
+
+            for (int i = fromIndex + k; i < toIndex; i++) {
+                if (a[i] > heap[0]) {
+                    heap[0] = a[i];
+                    siftDownMinHeap(heap, 0, k);
                 }
             }
+
+            return heap[0];
         } else {
-            k = len - k + 1;
+            final int heapSize = len - k + 1;
+            final char[] heap = new char[heapSize];
+            System.arraycopy(a, fromIndex, heap, 0, heapSize);
 
-            queue = new PriorityQueue<>(k, Comparator.reverseOrder());
+            for (int i = (heapSize >>> 1) - 1; i >= 0; i--) {
+                siftDownMaxHeap(heap, i, heapSize);
+            }
 
-            for (int i = fromIndex; i < toIndex; i++) {
-                if (queue.size() < k) {
-                    queue.add(a[i]);
-                } else {
-                    //noinspection DataFlowIssue
-                    if (a[i] < queue.peek()) {
-                        queue.remove();
-                        queue.add(a[i]);
-                    }
+            for (int i = fromIndex + heapSize; i < toIndex; i++) {
+                if (a[i] < heap[0]) {
+                    heap[0] = a[i];
+                    siftDownMaxHeap(heap, 0, heapSize);
                 }
             }
-        }
 
-        //noinspection DataFlowIssue
-        return queue.peek();
+            return heap[0];
+        }
     }
 
     /**
@@ -28764,49 +30215,49 @@ public final class N extends CommonUtil {
         }
 
         if (Math.min(k, len - k + 1) > MAX_HEAP_SIZE_FOR_KTH_LARGEST) {
-            // A heap of about len/2 boxed values (the median case) cost O(n log n) plus an allocation per element -
-            // 7-100x slower than sorting a primitive copy. The heap below is kept for small k, where it is ~O(n).
-            final byte[] sorted = copyOfRange(a, fromIndex, toIndex);
-            Arrays.sort(sorted);
+            final int[] counts = new int[256];
 
-            return sorted[len - k];
+            for (int i = fromIndex; i < toIndex; i++) {
+                counts[a[i] + 128]++;
+            }
+
+            return byteAtRank(counts, len - k);
         }
-
-        Queue<Byte> queue = null;
 
         if (k <= len / 2) {
-            queue = new PriorityQueue<>(k);
+            final byte[] heap = new byte[k];
+            System.arraycopy(a, fromIndex, heap, 0, k);
 
-            for (int i = fromIndex; i < toIndex; i++) {
-                if (queue.size() < k) {
-                    queue.add(a[i]);
-                } else {
-                    if (a[i] > queue.peek()) {
-                        queue.remove();
-                        queue.add(a[i]);
-                    }
+            for (int i = (k >>> 1) - 1; i >= 0; i--) {
+                siftDownMinHeap(heap, i, k);
+            }
+
+            for (int i = fromIndex + k; i < toIndex; i++) {
+                if (a[i] > heap[0]) {
+                    heap[0] = a[i];
+                    siftDownMinHeap(heap, 0, k);
                 }
             }
+
+            return heap[0];
         } else {
-            k = len - k + 1;
+            final int heapSize = len - k + 1;
+            final byte[] heap = new byte[heapSize];
+            System.arraycopy(a, fromIndex, heap, 0, heapSize);
 
-            queue = new PriorityQueue<>(k, Comparator.reverseOrder());
+            for (int i = (heapSize >>> 1) - 1; i >= 0; i--) {
+                siftDownMaxHeap(heap, i, heapSize);
+            }
 
-            for (int i = fromIndex; i < toIndex; i++) {
-                if (queue.size() < k) {
-                    queue.add(a[i]);
-                } else {
-                    //noinspection DataFlowIssue
-                    if (a[i] < queue.peek()) {
-                        queue.remove();
-                        queue.add(a[i]);
-                    }
+            for (int i = fromIndex + heapSize; i < toIndex; i++) {
+                if (a[i] < heap[0]) {
+                    heap[0] = a[i];
+                    siftDownMaxHeap(heap, 0, heapSize);
                 }
             }
-        }
 
-        //noinspection DataFlowIssue
-        return queue.peek();
+            return heap[0];
+        }
     }
 
     /**
@@ -28869,49 +30320,46 @@ public final class N extends CommonUtil {
         }
 
         if (Math.min(k, len - k + 1) > MAX_HEAP_SIZE_FOR_KTH_LARGEST) {
-            // A heap of about len/2 boxed values (the median case) cost O(n log n) plus an allocation per element -
-            // 7-100x slower than sorting a primitive copy. The heap below is kept for small k, where it is ~O(n).
             final short[] sorted = copyOfRange(a, fromIndex, toIndex);
             Arrays.sort(sorted);
 
             return sorted[len - k];
         }
 
-        Queue<Short> queue = null;
-
         if (k <= len / 2) {
-            queue = new PriorityQueue<>(k);
+            final short[] heap = new short[k];
+            System.arraycopy(a, fromIndex, heap, 0, k);
 
-            for (int i = fromIndex; i < toIndex; i++) {
-                if (queue.size() < k) {
-                    queue.add(a[i]);
-                } else {
-                    if (a[i] > queue.peek()) {
-                        queue.remove();
-                        queue.add(a[i]);
-                    }
+            for (int i = (k >>> 1) - 1; i >= 0; i--) {
+                siftDownMinHeap(heap, i, k);
+            }
+
+            for (int i = fromIndex + k; i < toIndex; i++) {
+                if (a[i] > heap[0]) {
+                    heap[0] = a[i];
+                    siftDownMinHeap(heap, 0, k);
                 }
             }
+
+            return heap[0];
         } else {
-            k = len - k + 1;
+            final int heapSize = len - k + 1;
+            final short[] heap = new short[heapSize];
+            System.arraycopy(a, fromIndex, heap, 0, heapSize);
 
-            queue = new PriorityQueue<>(k, Comparator.reverseOrder());
+            for (int i = (heapSize >>> 1) - 1; i >= 0; i--) {
+                siftDownMaxHeap(heap, i, heapSize);
+            }
 
-            for (int i = fromIndex; i < toIndex; i++) {
-                if (queue.size() < k) {
-                    queue.add(a[i]);
-                } else {
-                    //noinspection DataFlowIssue
-                    if (a[i] < queue.peek()) {
-                        queue.remove();
-                        queue.add(a[i]);
-                    }
+            for (int i = fromIndex + heapSize; i < toIndex; i++) {
+                if (a[i] < heap[0]) {
+                    heap[0] = a[i];
+                    siftDownMaxHeap(heap, 0, heapSize);
                 }
             }
-        }
 
-        //noinspection DataFlowIssue
-        return queue.peek();
+            return heap[0];
+        }
     }
 
     /**
@@ -28974,50 +30422,46 @@ public final class N extends CommonUtil {
         }
 
         if (Math.min(k, len - k + 1) > MAX_HEAP_SIZE_FOR_KTH_LARGEST) {
-            // A heap of about len/2 boxed values (the median case) cost O(n log n) plus an allocation per element -
-            // 7-100x slower than selecting in a primitive copy (expected O(n)). The heap below is kept for small k,
-            // where it is ~O(n) without copying the range.
             final int[] tmp = copyOfRange(a, fromIndex, toIndex);
             selectInPlace(tmp, len - k);
 
             return tmp[len - k];
         }
 
-        Queue<Integer> queue = null;
-
         if (k <= len / 2) {
-            queue = new PriorityQueue<>(k);
+            final int[] heap = new int[k];
+            System.arraycopy(a, fromIndex, heap, 0, k);
 
-            for (int i = fromIndex; i < toIndex; i++) {
-                if (queue.size() < k) {
-                    queue.add(a[i]);
-                } else {
-                    if (a[i] > queue.peek()) {
-                        queue.remove();
-                        queue.add(a[i]);
-                    }
+            for (int i = (k >>> 1) - 1; i >= 0; i--) {
+                siftDownMinHeap(heap, i, k);
+            }
+
+            for (int i = fromIndex + k; i < toIndex; i++) {
+                if (a[i] > heap[0]) {
+                    heap[0] = a[i];
+                    siftDownMinHeap(heap, 0, k);
                 }
             }
+
+            return heap[0];
         } else {
-            k = len - k + 1;
+            final int heapSize = len - k + 1;
+            final int[] heap = new int[heapSize];
+            System.arraycopy(a, fromIndex, heap, 0, heapSize);
 
-            queue = new PriorityQueue<>(k, Comparator.reverseOrder());
+            for (int i = (heapSize >>> 1) - 1; i >= 0; i--) {
+                siftDownMaxHeap(heap, i, heapSize);
+            }
 
-            for (int i = fromIndex; i < toIndex; i++) {
-                if (queue.size() < k) {
-                    queue.add(a[i]);
-                } else {
-                    //noinspection DataFlowIssue
-                    if (a[i] < queue.peek()) {
-                        queue.remove();
-                        queue.add(a[i]);
-                    }
+            for (int i = fromIndex + heapSize; i < toIndex; i++) {
+                if (a[i] < heap[0]) {
+                    heap[0] = a[i];
+                    siftDownMaxHeap(heap, 0, heapSize);
                 }
             }
-        }
 
-        //noinspection DataFlowIssue
-        return queue.peek();
+            return heap[0];
+        }
     }
 
     /**
@@ -29080,55 +30524,51 @@ public final class N extends CommonUtil {
         }
 
         if (Math.min(k, len - k + 1) > MAX_HEAP_SIZE_FOR_KTH_LARGEST) {
-            // A heap of about len/2 boxed values (the median case) cost O(n log n) plus an allocation per element -
-            // 7-100x slower than selecting in a primitive copy (expected O(n)). The heap below is kept for small k,
-            // where it is ~O(n) without copying the range.
             final long[] tmp = copyOfRange(a, fromIndex, toIndex);
             selectInPlace(tmp, len - k);
 
             return tmp[len - k];
         }
 
-        Queue<Long> queue = null;
-
         if (k <= len / 2) {
-            queue = new PriorityQueue<>(k);
+            final long[] heap = new long[k];
+            System.arraycopy(a, fromIndex, heap, 0, k);
 
-            for (int i = fromIndex; i < toIndex; i++) {
-                if (queue.size() < k) {
-                    queue.add(a[i]);
-                } else {
-                    if (a[i] > queue.peek()) {
-                        queue.remove();
-                        queue.add(a[i]);
-                    }
+            for (int i = (k >>> 1) - 1; i >= 0; i--) {
+                siftDownMinHeap(heap, i, k);
+            }
+
+            for (int i = fromIndex + k; i < toIndex; i++) {
+                if (a[i] > heap[0]) {
+                    heap[0] = a[i];
+                    siftDownMinHeap(heap, 0, k);
                 }
             }
+
+            return heap[0];
         } else {
-            k = len - k + 1;
+            final int heapSize = len - k + 1;
+            final long[] heap = new long[heapSize];
+            System.arraycopy(a, fromIndex, heap, 0, heapSize);
 
-            queue = new PriorityQueue<>(k, Comparator.reverseOrder());
+            for (int i = (heapSize >>> 1) - 1; i >= 0; i--) {
+                siftDownMaxHeap(heap, i, heapSize);
+            }
 
-            for (int i = fromIndex; i < toIndex; i++) {
-                if (queue.size() < k) {
-                    queue.add(a[i]);
-                } else {
-                    //noinspection DataFlowIssue
-                    if (a[i] < queue.peek()) {
-                        queue.remove();
-                        queue.add(a[i]);
-                    }
+            for (int i = fromIndex + heapSize; i < toIndex; i++) {
+                if (a[i] < heap[0]) {
+                    heap[0] = a[i];
+                    siftDownMaxHeap(heap, 0, heapSize);
                 }
             }
-        }
 
-        //noinspection DataFlowIssue
-        return queue.peek();
+            return heap[0];
+        }
     }
 
     /**
      * Returns the k-th largest element in the array (k=1 returns the largest, k=2 the second largest, etc).
-     * <br />
+     * <br>
      * Note: NaN values are compared using total ordering (as by {@code Float.compare}), in which NaN is greater than any
      * other value. Consequently, for an array containing NaN, {@code kthLargest(a, a.length)} may differ from
      * {@code N.min(a)}, which propagates NaN.
@@ -29154,7 +30594,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns the k-th largest element within the specified range (k=1 returns the largest, k=2 the second largest, etc).
-     * <br />
+     * <br>
      * Note: NaN values are compared using total ordering (as by {@code Float.compare}), in which NaN is greater than any
      * other value. Consequently, for a range containing NaN, the result for {@code k == toIndex - fromIndex} may differ
      * from {@code N.min(a, fromIndex, toIndex)}, which propagates NaN.
@@ -29202,55 +30642,51 @@ public final class N extends CommonUtil {
         }
 
         if (Math.min(k, len - k + 1) > MAX_HEAP_SIZE_FOR_KTH_LARGEST) {
-            // A heap of about len/2 boxed values (the median case) cost O(n log n) plus an allocation per element -
-            // 7-100x slower than selecting in a primitive copy (expected O(n)). The heap below is kept for small k,
-            // where it is ~O(n) without copying the range.
             final float[] tmp = copyOfRange(a, fromIndex, toIndex);
-            selectInPlace(tmp, len - k); // (Float.compare total order: NaN largest, -0.0 < 0.0, as the heap used)
+            selectInPlace(tmp, len - k); // (Float.compare total order: NaN largest, -0.0 < 0.0, as the heap uses)
 
             return tmp[len - k];
         }
 
-        Queue<Float> queue = null;
-
         if (k <= len / 2) {
-            queue = new PriorityQueue<>(k);
+            final float[] heap = new float[k];
+            System.arraycopy(a, fromIndex, heap, 0, k);
 
-            for (int i = fromIndex; i < toIndex; i++) {
-                if (queue.size() < k) {
-                    queue.add(a[i]);
-                } else {
-                    if (Float.compare(a[i], queue.peek()) > 0) {
-                        queue.remove();
-                        queue.add(a[i]);
-                    }
+            for (int i = (k >>> 1) - 1; i >= 0; i--) {
+                siftDownMinHeap(heap, i, k);
+            }
+
+            for (int i = fromIndex + k; i < toIndex; i++) {
+                if (Float.compare(a[i], heap[0]) > 0) {
+                    heap[0] = a[i];
+                    siftDownMinHeap(heap, 0, k);
                 }
             }
+
+            return heap[0];
         } else {
-            k = len - k + 1;
+            final int heapSize = len - k + 1;
+            final float[] heap = new float[heapSize];
+            System.arraycopy(a, fromIndex, heap, 0, heapSize);
 
-            queue = new PriorityQueue<>(k, Comparator.reverseOrder());
+            for (int i = (heapSize >>> 1) - 1; i >= 0; i--) {
+                siftDownMaxHeap(heap, i, heapSize);
+            }
 
-            for (int i = fromIndex; i < toIndex; i++) {
-                if (queue.size() < k) {
-                    queue.add(a[i]);
-                } else {
-                    //noinspection DataFlowIssue
-                    if (Float.compare(a[i], queue.peek()) < 0) {
-                        queue.remove();
-                        queue.add(a[i]);
-                    }
+            for (int i = fromIndex + heapSize; i < toIndex; i++) {
+                if (Float.compare(a[i], heap[0]) < 0) {
+                    heap[0] = a[i];
+                    siftDownMaxHeap(heap, 0, heapSize);
                 }
             }
-        }
 
-        //noinspection DataFlowIssue
-        return queue.peek();
+            return heap[0];
+        }
     }
 
     /**
      * Returns the k-th largest element in the array (k=1 returns the largest, k=2 the second largest, etc).
-     * <br />
+     * <br>
      * Note: NaN values are compared using total ordering (as by {@code Double.compare}), in which NaN is greater than any
      * other value. Consequently, for an array containing NaN, {@code kthLargest(a, a.length)} may differ from
      * {@code N.min(a)}, which propagates NaN.
@@ -29276,7 +30712,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns the k-th largest element within the specified range (k=1 returns the largest, k=2 the second largest, etc).
-     * <br />
+     * <br>
      * Note: NaN values are compared using total ordering (as by {@code Double.compare}), in which NaN is greater than any
      * other value. Consequently, for a range containing NaN, the result for {@code k == toIndex - fromIndex} may differ
      * from {@code N.min(a, fromIndex, toIndex)}, which propagates NaN.
@@ -29325,58 +30761,54 @@ public final class N extends CommonUtil {
         }
 
         if (Math.min(k, len - k + 1) > MAX_HEAP_SIZE_FOR_KTH_LARGEST) {
-            // A heap of about len/2 boxed values (the median case) cost O(n log n) plus an allocation per element -
-            // 7-100x slower than selecting in a primitive copy (expected O(n)). The heap below is kept for small k,
-            // where it is ~O(n) without copying the range.
             final double[] tmp = copyOfRange(a, fromIndex, toIndex);
-            selectInPlace(tmp, len - k); // (Double.compare total order: NaN largest, -0.0 < 0.0, as the heap used)
+            selectInPlace(tmp, len - k); // (Double.compare total order: NaN largest, -0.0 < 0.0, as the heap uses)
 
             return tmp[len - k];
         }
 
-        Queue<Double> queue = null;
-
         if (k <= len / 2) {
-            queue = new PriorityQueue<>(k);
+            final double[] heap = new double[k];
+            System.arraycopy(a, fromIndex, heap, 0, k);
 
-            for (int i = fromIndex; i < toIndex; i++) {
-                if (queue.size() < k) {
-                    queue.add(a[i]);
-                } else {
-                    if (Double.compare(a[i], queue.peek()) > 0) {
-                        queue.remove();
-                        queue.add(a[i]);
-                    }
+            for (int i = (k >>> 1) - 1; i >= 0; i--) {
+                siftDownMinHeap(heap, i, k);
+            }
+
+            for (int i = fromIndex + k; i < toIndex; i++) {
+                if (Double.compare(a[i], heap[0]) > 0) {
+                    heap[0] = a[i];
+                    siftDownMinHeap(heap, 0, k);
                 }
             }
+
+            return heap[0];
         } else {
-            k = len - k + 1;
+            final int heapSize = len - k + 1;
+            final double[] heap = new double[heapSize];
+            System.arraycopy(a, fromIndex, heap, 0, heapSize);
 
-            queue = new PriorityQueue<>(k, Comparator.reverseOrder());
+            for (int i = (heapSize >>> 1) - 1; i >= 0; i--) {
+                siftDownMaxHeap(heap, i, heapSize);
+            }
 
-            for (int i = fromIndex; i < toIndex; i++) {
-                if (queue.size() < k) {
-                    queue.add(a[i]);
-                } else {
-                    //noinspection DataFlowIssue
-                    if (Double.compare(a[i], queue.peek()) < 0) {
-                        queue.remove();
-                        queue.add(a[i]);
-                    }
+            for (int i = fromIndex + heapSize; i < toIndex; i++) {
+                if (Double.compare(a[i], heap[0]) < 0) {
+                    heap[0] = a[i];
+                    siftDownMaxHeap(heap, 0, heapSize);
                 }
             }
-        }
 
-        //noinspection DataFlowIssue
-        return queue.peek();
+            return heap[0];
+        }
     }
 
     /**
      * Returns the k-th largest element in the array (k=1 returns the largest, k=2 the second largest, etc).
      * Null values are considered to be minimum (placed first when comparing).
      *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
+     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified;
+     * {@code null} elements are ranked by the same ordering as every other element.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -29403,8 +30835,8 @@ public final class N extends CommonUtil {
      * Returns the k-th largest element within the specified range (k=1 returns the largest, k=2 the second largest, etc).
      * Null values are considered to be minimum (placed first when comparing).
      *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
+     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified;
+     * {@code null} elements are ranked by the same ordering as every other element.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -29440,11 +30872,11 @@ public final class N extends CommonUtil {
     /**
      * Returns the k-th largest element in the array using the provided comparator (k=1 returns the largest, k=2 the second largest, etc).
      *
-     * <p>If the range may contain {@code null}, {@code comparator} must accept {@code null} (as the default
+     * <p>If the array may contain {@code null}, {@code comparator} must accept {@code null} (as the default
      * {@code null}-first ordering does); otherwise the comparator's own exception propagates.</p>
      *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
+     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified;
+     * {@code null} elements are ranked by the same ordering as every other element.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -29475,8 +30907,8 @@ public final class N extends CommonUtil {
      * <p>If the range may contain {@code null}, {@code comparator} must accept {@code null} (as the default
      * {@code null}-first ordering does); otherwise the comparator's own exception propagates.</p>
      *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
+     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified;
+     * {@code null} elements are ranked by the same ordering as every other element.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -29498,16 +30930,35 @@ public final class N extends CommonUtil {
      *         range [1, range length], or if {@code comparator} is {@code null}.
      * @see #kthLargest(Object[], int, Comparator)
      */
+    @SuppressWarnings("unchecked")
     @MayReturnNull
     public static <T> T kthLargest(final T[] a, final int fromIndex, final int toIndex, int k, final Comparator<? super T> comparator)
             throws IndexOutOfBoundsException, IllegalArgumentException {
         checkFromToIndex(fromIndex, toIndex, len(a));
 
-        if (isEmpty(a) || toIndex - fromIndex < 1) {
+        final int len = toIndex - fromIndex;
+
+        if (isEmpty(a) || len < 1) {
             throw new IllegalArgumentException(THE_SPECIFIED_ARRAY_OR_RANGE_CANNOT_BE_EMPTY);
         }
-        checkArgument(k > 0 && k <= toIndex - fromIndex, "'k' (%s) is out of range [1, %s]", k, toIndex - fromIndex);
+        checkArgument(k > 0 && k <= len, "'k' (%s) is out of range [1, %s]", k, len);
         N.checkArgNotNull(comparator, cs.comparator);
+
+        if (k == 1) {
+            return max(a, fromIndex, toIndex, comparator);
+        } else if (k == len) {
+            return min(a, fromIndex, toIndex, comparator);
+        }
+
+        final int heapSize = Math.min(k, len - k + 1);
+
+        if (heapSize > MAX_HEAP_SIZE_FOR_KTH_LARGEST && heapSize >= (len >>> 4)) {
+            final int targetIndex = len - k;
+            final Object[] tmp = new Object[len];
+            System.arraycopy(a, fromIndex, tmp, 0, len);
+            selectInPlace(tmp, targetIndex, (Comparator<Object>) comparator);
+            return (T) tmp[targetIndex];
+        }
 
         return kthLargest(Arrays.asList(a), fromIndex, toIndex, k, comparator);
     }
@@ -29516,8 +30967,8 @@ public final class N extends CommonUtil {
      * Returns the k-th largest element in the collection (k=1 returns the largest, k=2 the second largest, etc).
      * Null values are considered to be minimum (placed first when comparing).
      *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
+     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified;
+     * {@code null} elements are ranked by the same ordering as every other element.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -29538,15 +30989,15 @@ public final class N extends CommonUtil {
     public static <T extends Comparable<? super T>> T kthLargest(final Collection<? extends T> c, final int k) throws IllegalArgumentException {
         checkArgNotEmpty(c, THE_SPECIFIED_COLLECTION_CANNOT_BE_NULL_OR_EMPTY);
 
-        return kthLargest(c, 0, c.size(), k);
+        return kthLargestUnchecked(c, 0, c.size(), k, (Comparator<T>) NULL_MIN_COMPARATOR, true);
     }
 
     /**
      * Returns the k-th largest element within the specified range (k=1 returns the largest, k=2 the second largest, etc).
      * Null values are considered to be minimum (placed first when comparing).
      *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
+     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified;
+     * {@code null} elements are ranked by the same ordering as every other element.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -29576,11 +31027,11 @@ public final class N extends CommonUtil {
     /**
      * Returns the k-th largest element in the collection using the provided comparator (k=1 returns the largest, k=2 the second largest, etc).
      *
-     * <p>If the range may contain {@code null}, {@code comparator} must accept {@code null} (as the default
+     * <p>If the collection may contain {@code null}, {@code comparator} must accept {@code null} (as the default
      * {@code null}-first ordering does); otherwise the comparator's own exception propagates.</p>
      *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
+     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified;
+     * {@code null} elements are ranked by the same ordering as every other element.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -29602,7 +31053,14 @@ public final class N extends CommonUtil {
     public static <T> T kthLargest(final Collection<? extends T> c, final int k, final Comparator<? super T> comparator) throws IllegalArgumentException {
         checkArgNotEmpty(c, THE_SPECIFIED_COLLECTION_CANNOT_BE_NULL_OR_EMPTY);
 
-        return kthLargest(c, 0, c.size(), k, comparator);
+        return kthLargestUnchecked(c, 0, c.size(), k, comparator, true);
+    }
+
+    private static final Object HEAP_NULL_SENTINEL = new Object();
+
+    @SuppressWarnings("unchecked")
+    private static <T> Comparator<Object> wrapNullSafeHeapComparator(final Comparator<? super T> comparator) {
+        return (o1, o2) -> comparator.compare(o1 == HEAP_NULL_SENTINEL ? null : (T) o1, o2 == HEAP_NULL_SENTINEL ? null : (T) o2);
     }
 
     /**
@@ -29611,8 +31069,8 @@ public final class N extends CommonUtil {
      * <p>If the range may contain {@code null}, {@code comparator} must accept {@code null} (as the default
      * {@code null}-first ordering does); otherwise the comparator's own exception propagates.</p>
      *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
+     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified;
+     * {@code null} elements are ranked by the same ordering as every other element.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -29634,101 +31092,500 @@ public final class N extends CommonUtil {
      *         range [1, range length], or if {@code comparator} is {@code null}.
      * @see #kthLargest(Collection, int, Comparator)
      */
+    @SuppressWarnings("unchecked")
     @MayReturnNull
     public static <T> T kthLargest(final Collection<? extends T> c, final int fromIndex, final int toIndex, final int k, final Comparator<? super T> comparator)
             throws IndexOutOfBoundsException, IllegalArgumentException {
-        checkFromToIndex(fromIndex, toIndex, size(c));
+        final int size = size(c);
+        checkFromToIndex(fromIndex, toIndex, size);
 
-        if (isEmpty(c) || toIndex - fromIndex < 1) {
+        if (size == 0 || toIndex - fromIndex < 1) {
             throw new IllegalArgumentException(THE_SPECIFIED_COLLECTION_OR_RANGE_CANNOT_BE_EMPTY);
         }
 
-        checkArgument(k > 0 && k <= toIndex - fromIndex, "'k' (%s) is out of range [1, %s]", k, toIndex - fromIndex);
-        N.checkArgNotNull(comparator, cs.comparator);
+        return kthLargestUnchecked(c, fromIndex, toIndex, k, comparator, false);
+    }
 
+    @SuppressWarnings("unchecked")
+    private static <T> T kthLargestUnchecked(final Collection<? extends T> c, final int fromIndex, final int toIndex, final int k,
+            final Comparator<? super T> comparator, final boolean wholeCollection) {
         final int len = toIndex - fromIndex;
 
+        if (len < 1) {
+            throw new IllegalArgumentException(THE_SPECIFIED_COLLECTION_OR_RANGE_CANNOT_BE_EMPTY);
+        }
+
+        checkArgument(k > 0 && k <= len, "'k' (%s) is out of range [1, %s]", k, len);
+        N.checkArgNotNull(comparator, cs.comparator);
+
         if (k == 1) {
+            if (wholeCollection) {
+                final Iterator<? extends T> iter = c.iterator();
+
+                if (!iter.hasNext()) {
+                    throw new IllegalArgumentException(THE_SPECIFIED_COLLECTION_CANNOT_BE_NULL_OR_EMPTY);
+                }
+
+                T max = iter.next();
+
+                while (iter.hasNext()) {
+                    final T e = iter.next();
+
+                    if (comparator.compare(e, max) > 0) {
+                        max = e;
+                    }
+                }
+
+                return max;
+            }
+
             return max(c, fromIndex, toIndex, comparator);
         } else if (k == len) {
+            if (wholeCollection) {
+                final Iterator<? extends T> iter = c.iterator();
+
+                if (!iter.hasNext()) {
+                    throw new IllegalArgumentException(THE_SPECIFIED_COLLECTION_CANNOT_BE_NULL_OR_EMPTY);
+                }
+
+                T min = iter.next();
+
+                while (iter.hasNext()) {
+                    final T e = iter.next();
+
+                    if (comparator.compare(e, min) < 0) {
+                        min = e;
+                    }
+                }
+
+                return min;
+            }
+
             return min(c, fromIndex, toIndex, comparator);
         }
 
-        final Iterator<? extends T> iter = c.iterator();
-        Queue<T> queue = null;
+        // PriorityQueue forbids null; HEAP_NULL_SENTINEL lets null elements participate in a single pass
+        // without re-iterating single-shot collections or materializing/sorting the full range.
+        final Queue<Object> queue;
+        // Owner decision 2026-11-28 (do not change): r162 behaviour. A collection modified during the call is unsupported caller
+        // misuse (input-stability contract), so there is no shrink handling here (it was added in review and rolled back).
+        final boolean indexReadable = c instanceof List && InternalUtil.isIndexReadable(c);
+        final int heapSize = Math.min(k, len - k + 1);
 
-        if (k <= len / 2) {
-            queue = new PriorityQueue<>(k, comparator);
-            int cursor = 0;
+        if (indexReadable && heapSize > MAX_HEAP_SIZE_FOR_KTH_LARGEST && heapSize >= (len >>> 4)) {
+            final List<? extends T> list = (List<? extends T>) c;
+            final int targetIndex = len - k;
+            final Object[] tmp = new Object[len];
 
-            while (cursor < fromIndex && iter.hasNext()) {
-                cursor++;
-                iter.next();
+            for (int i = 0; i < len; i++) {
+                tmp[i] = list.get(fromIndex + i);
             }
 
-            T e = null;
-            while (cursor < toIndex && iter.hasNext()) {
-                e = iter.next();
+            selectInPlace(tmp, targetIndex, (Comparator<Object>) comparator);
+            return (T) tmp[targetIndex];
+        }
 
-                if (e == null) {
-                    final Object[] tmp = N.toArray(c, fromIndex, toIndex);
-                    N.sort((T[]) tmp, comparator);
-                    return (T) tmp[tmp.length - k];
-                }
+        if (k <= len / 2) {
+            queue = new PriorityQueue<>(k, wrapNullSafeHeapComparator(comparator));
 
-                if (queue.size() < k) {
-                    queue.add(e);
-                } else {
-                    if (comparator.compare(e, queue.peek()) > 0) {
-                        queue.remove();
-                        queue.add(e);
+            if (indexReadable) {
+                final List<? extends T> list = (List<? extends T>) c;
+
+                for (int i = fromIndex; i < toIndex; i++) {
+                    final T e = list.get(i);
+                    final Object masked = e == null ? HEAP_NULL_SENTINEL : e;
+
+                    if (queue.size() < k) {
+                        queue.offer(masked);
+                    } else {
+                        final Object peek = queue.peek();
+
+                        if (comparator.compare(e, peek == HEAP_NULL_SENTINEL ? null : (T) peek) > 0) {
+                            queue.poll();
+                            queue.offer(masked);
+                        }
                     }
                 }
+            } else {
+                // Positioned at fromIndex directly (see InternalUtil.iteratorFrom), not by walking over the leading elements.
+                final Iterator<? extends T> iter = InternalUtil.iteratorFrom(c, fromIndex);
+                int cursor = fromIndex;
 
-                cursor++;
+                while (cursor < toIndex && iter.hasNext()) {
+                    final T e = iter.next();
+                    final Object masked = e == null ? HEAP_NULL_SENTINEL : e;
+
+                    if (queue.size() < k) {
+                        queue.offer(masked);
+                    } else {
+                        final Object peek = queue.peek();
+
+                        if (comparator.compare(e, peek == HEAP_NULL_SENTINEL ? null : (T) peek) > 0) {
+                            queue.poll();
+                            queue.offer(masked);
+                        }
+                    }
+
+                    cursor++;
+                }
             }
         } else {
             final int n = len - k + 1;
+            queue = new PriorityQueue<>(n, Comparators.reverseOrder(wrapNullSafeHeapComparator(comparator)));
 
-            queue = new PriorityQueue<>(n, Comparators.reverseOrder(comparator));
+            if (indexReadable) {
+                final List<? extends T> list = (List<? extends T>) c;
 
-            int cursor = 0;
+                for (int i = fromIndex; i < toIndex; i++) {
+                    final T e = list.get(i);
+                    final Object masked = e == null ? HEAP_NULL_SENTINEL : e;
 
-            while (cursor < fromIndex && iter.hasNext()) {
-                cursor++;
-                iter.next();
-            }
+                    if (queue.size() < n) {
+                        queue.offer(masked);
+                    } else {
+                        final Object peek = queue.peek();
 
-            T e = null;
-            while (cursor < toIndex && iter.hasNext()) {
-                e = iter.next();
-
-                if (e == null) {
-                    final Object[] tmp = N.toArray(c, fromIndex, toIndex);
-                    N.sort((T[]) tmp, comparator);
-                    return (T) tmp[tmp.length - k];
-                }
-
-                if (queue.size() < n) {
-                    queue.add(e);
-                } else {
-                    if (comparator.compare(e, queue.peek()) < 0) {
-                        queue.remove();
-                        queue.add(e);
+                        if (comparator.compare(e, peek == HEAP_NULL_SENTINEL ? null : (T) peek) < 0) {
+                            queue.poll();
+                            queue.offer(masked);
+                        }
                     }
                 }
+            } else {
+                // Positioned at fromIndex directly (see InternalUtil.iteratorFrom), not by walking over the leading elements.
+                final Iterator<? extends T> iter = InternalUtil.iteratorFrom(c, fromIndex);
+                int cursor = fromIndex;
 
-                cursor++;
+                while (cursor < toIndex && iter.hasNext()) {
+                    final T e = iter.next();
+                    final Object masked = e == null ? HEAP_NULL_SENTINEL : e;
+
+                    if (queue.size() < n) {
+                        queue.offer(masked);
+                    } else {
+                        final Object peek = queue.peek();
+
+                        if (comparator.compare(e, peek == HEAP_NULL_SENTINEL ? null : (T) peek) < 0) {
+                            queue.poll();
+                            queue.offer(masked);
+                        }
+                    }
+
+                    cursor++;
+                }
             }
         }
 
-        return queue.peek();
+        final Object result = queue.peek();
+        return result == HEAP_NULL_SENTINEL ? null : (T) result;
     }
 
     /**
      * Returns the top n largest elements from the array (order not guaranteed).
      *
+     * <p>If {@code n} is greater than the number of elements in the array, all of them are returned.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * char[] chars = {'e', 'a', 'c', 'b', 'd'};
+     * char[] result = N.top(chars, 3);
+     * // returns ['e', 'd', 'c'] in any order
+     * }</pre>
+     *
+     * @param a the array
+     * @param n the number of top elements to return
+     * @return an array containing the top n largest elements (empty if array is {@code null}/empty or n is 0)
+     * @throws IllegalArgumentException if n is negative.
+     * @see #top(char[], int, Comparator)
+     */
+    public static char[] top(final char[] a, final int n) throws IllegalArgumentException {
+        return top(a, n, NULL_MIN_COMPARATOR);
+    }
+
+    /**
+     * Returns the top n largest elements from the array using the provided comparator (order not guaranteed).
+     *
+     * <p>If {@code n} is greater than the number of elements in the array, all of them are returned.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * char[] chars = {'e', 'a', 'c', 'b', 'd'};
+     * char[] result = N.top(chars, 3, Comparator.reverseOrder());
+     * // returns ['a', 'b', 'c'] in any order
+     * }</pre>
+     *
+     * @param a the array
+     * @param n the number of top elements to return
+     * @param comparator the comparator to determine ordering; must not be {@code null}
+     * @return an array containing the top n elements (empty if array is {@code null}/empty or n is 0)
+     * @throws IllegalArgumentException if n is negative, or if {@code comparator} is {@code null}.
+     * @see #top(char[], int, int, int, Comparator)
+     */
+    public static char[] top(final char[] a, final int n, final Comparator<? super Character> comparator) throws IllegalArgumentException {
+        return top(a, 0, len(a), n, comparator);
+    }
+
+    /**
+     * Returns the top n largest elements from the specified range (order not guaranteed).
+     *
      * <p>If {@code n} is greater than the number of elements in the range, all of them are returned.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * char[] chars = {'e', 'a', 'c', 'b', 'd'};
+     * char[] result = N.top(chars, 1, 4, 2);
+     * // returns ['c', 'b'] from range [1,4) in any order
+     * }</pre>
+     *
+     * @param a the array
+     * @param fromIndex the start index (inclusive)
+     * @param toIndex the end index (exclusive)
+     * @param n the number of top elements to return
+     * @return an array containing the top n largest elements from the range (empty if the range is empty or {@code n} is 0)
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > (a == null ? 0 : a.length) || fromIndex > toIndex}
+     * @throws IllegalArgumentException if {@code n} is negative.
+     * @see #top(char[], int, int, int, Comparator)
+     */
+    public static char[] top(final char[] a, final int fromIndex, final int toIndex, final int n) throws IndexOutOfBoundsException, IllegalArgumentException {
+        return top(a, fromIndex, toIndex, n, NULL_MIN_COMPARATOR);
+    }
+
+    /**
+     * Returns the top n largest elements from the specified range using the provided comparator (order not guaranteed).
+     *
+     * <p>If {@code n} is greater than the number of elements in the range, all of them are returned.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * char[] chars = {'e', 'a', 'c', 'b', 'd'};
+     * char[] result = N.top(chars, 1, 4, 2, Comparator.reverseOrder());
+     * // returns ['a', 'b'] in any order
+     * }</pre>
+     *
+     * @param a the array
+     * @param fromIndex the start index (inclusive)
+     * @param toIndex the end index (exclusive)
+     * @param n the number of top elements to return
+     * @param comparator the comparator to determine ordering; must not be {@code null}
+     * @return an array containing the top n elements from the range (empty if the range is empty or {@code n} is 0)
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > a.length || fromIndex > toIndex}
+     *         (a {@code null} array is treated as length {@code 0})
+     * @throws IllegalArgumentException if n is negative, or if {@code comparator} is {@code null}.
+     * @see #top(char[], int, Comparator)
+     */
+    public static char[] top(final char[] a, final int fromIndex, final int toIndex, final int n, final Comparator<? super Character> comparator)
+            throws IndexOutOfBoundsException, IllegalArgumentException {
+        checkFromToIndex(fromIndex, toIndex, a == null ? 0 : a.length);
+        checkArgNotNegative(n, cs.n);
+        N.checkArgNotNull(comparator, cs.comparator);
+
+        if (isEmpty(a) || n == 0) {
+            return EMPTY_CHAR_ARRAY;
+        } else if (n >= toIndex - fromIndex) {
+            return copyOfRange(a, fromIndex, toIndex);
+        }
+
+        if (comparator == NULL_MIN_COMPARATOR) {
+            if (n > MAX_HEAP_SIZE_FOR_KTH_LARGEST) {
+                final char[] tmp = copyOfRange(a, fromIndex, toIndex);
+                Arrays.sort(tmp);
+                return copyOfRange(tmp, tmp.length - n, tmp.length);
+            }
+
+            final char[] res = new char[n];
+
+            for (int i = 0; i < n; i++) {
+                siftUpMinHeap(res, i, a[fromIndex + i]);
+            }
+
+            for (int i = fromIndex + n; i < toIndex; i++) {
+                if (a[i] > res[0]) {
+                    replaceRootMinHeap(res, n, a[i]);
+                }
+            }
+
+            return res;
+        }
+
+        final Queue<Character> heap = new PriorityQueue<>(n, comparator);
+
+        for (int i = fromIndex; i < toIndex; i++) {
+            if (heap.size() >= n) {
+                if (comparator.compare(heap.peek(), a[i]) < 0) {
+                    heap.poll();
+                    heap.add(a[i]);
+                }
+            } else {
+                heap.offer(a[i]);
+            }
+        }
+
+        final Iterator<Character> iter = heap.iterator();
+        final char[] res = new char[n];
+        int idx = 0;
+
+        while (iter.hasNext()) {
+            res[idx++] = iter.next();
+        }
+
+        return res;
+    }
+
+    /**
+     * Returns the top n largest elements from the array (order not guaranteed).
+     *
+     * <p>If {@code n} is greater than the number of elements in the array, all of them are returned.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * byte[] numbers = {50, 10, 30, 20, 40};
+     * byte[] result = N.top(numbers, 3);
+     * // returns [50, 40, 30] in any order
+     * }</pre>
+     *
+     * @param a the array
+     * @param n the number of top elements to return
+     * @return an array containing the top n largest elements (empty if array is {@code null}/empty or n is 0)
+     * @throws IllegalArgumentException if n is negative.
+     * @see #top(byte[], int, Comparator)
+     */
+    public static byte[] top(final byte[] a, final int n) throws IllegalArgumentException {
+        return top(a, n, NULL_MIN_COMPARATOR);
+    }
+
+    /**
+     * Returns the top n largest elements from the array using the provided comparator (order not guaranteed).
+     *
+     * <p>If {@code n} is greater than the number of elements in the array, all of them are returned.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * byte[] numbers = {50, 10, 30, 20, 40};
+     * byte[] result = N.top(numbers, 3, Comparator.reverseOrder());
+     * // returns [10, 20, 30] in any order
+     * }</pre>
+     *
+     * @param a the array
+     * @param n the number of top elements to return
+     * @param comparator the comparator to determine ordering; must not be {@code null}
+     * @return an array containing the top n elements (empty if array is {@code null}/empty or n is 0)
+     * @throws IllegalArgumentException if n is negative, or if {@code comparator} is {@code null}.
+     * @see #top(byte[], int, int, int, Comparator)
+     */
+    public static byte[] top(final byte[] a, final int n, final Comparator<? super Byte> comparator) throws IllegalArgumentException {
+        return top(a, 0, len(a), n, comparator);
+    }
+
+    /**
+     * Returns the top n largest elements from the specified range (order not guaranteed).
+     *
+     * <p>If {@code n} is greater than the number of elements in the range, all of them are returned.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * byte[] numbers = {50, 10, 30, 20, 40};
+     * byte[] result = N.top(numbers, 1, 4, 2);
+     * // returns [30, 20] from range [1,4) in any order
+     * }</pre>
+     *
+     * @param a the array
+     * @param fromIndex the start index (inclusive)
+     * @param toIndex the end index (exclusive)
+     * @param n the number of top elements to return
+     * @return an array containing the top n largest elements from the range (empty if the range is empty or {@code n} is 0)
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > (a == null ? 0 : a.length) || fromIndex > toIndex}
+     * @throws IllegalArgumentException if {@code n} is negative.
+     * @see #top(byte[], int, int, int, Comparator)
+     */
+    public static byte[] top(final byte[] a, final int fromIndex, final int toIndex, final int n) throws IndexOutOfBoundsException, IllegalArgumentException {
+        return top(a, fromIndex, toIndex, n, NULL_MIN_COMPARATOR);
+    }
+
+    /**
+     * Returns the top n largest elements from the specified range using the provided comparator (order not guaranteed).
+     *
+     * <p>If {@code n} is greater than the number of elements in the range, all of them are returned.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * byte[] numbers = {50, 10, 30, 20, 40};
+     * byte[] result = N.top(numbers, 1, 4, 2, Comparator.reverseOrder());
+     * // returns [10, 20] in any order
+     * }</pre>
+     *
+     * @param a the array
+     * @param fromIndex the start index (inclusive)
+     * @param toIndex the end index (exclusive)
+     * @param n the number of top elements to return
+     * @param comparator the comparator to determine ordering; must not be {@code null}
+     * @return an array containing the top n elements from the range (empty if the range is empty or {@code n} is 0)
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > a.length || fromIndex > toIndex}
+     *         (a {@code null} array is treated as length {@code 0})
+     * @throws IllegalArgumentException if n is negative, or if {@code comparator} is {@code null}.
+     * @see #top(byte[], int, Comparator)
+     */
+    public static byte[] top(final byte[] a, final int fromIndex, final int toIndex, final int n, final Comparator<? super Byte> comparator)
+            throws IndexOutOfBoundsException, IllegalArgumentException {
+        checkFromToIndex(fromIndex, toIndex, a == null ? 0 : a.length);
+        checkArgNotNegative(n, cs.n);
+        N.checkArgNotNull(comparator, cs.comparator);
+
+        if (isEmpty(a) || n == 0) {
+            return EMPTY_BYTE_ARRAY;
+        } else if (n >= toIndex - fromIndex) {
+            return copyOfRange(a, fromIndex, toIndex);
+        }
+
+        if (comparator == NULL_MIN_COMPARATOR) {
+            if (n > MAX_HEAP_SIZE_FOR_KTH_LARGEST) {
+                final byte[] tmp = copyOfRange(a, fromIndex, toIndex);
+                Arrays.sort(tmp);
+                return copyOfRange(tmp, tmp.length - n, tmp.length);
+            }
+
+            final byte[] res = new byte[n];
+
+            for (int i = 0; i < n; i++) {
+                siftUpMinHeap(res, i, a[fromIndex + i]);
+            }
+
+            for (int i = fromIndex + n; i < toIndex; i++) {
+                if (a[i] > res[0]) {
+                    replaceRootMinHeap(res, n, a[i]);
+                }
+            }
+
+            return res;
+        }
+
+        final Queue<Byte> heap = new PriorityQueue<>(n, comparator);
+
+        for (int i = fromIndex; i < toIndex; i++) {
+            if (heap.size() >= n) {
+                if (comparator.compare(heap.peek(), a[i]) < 0) {
+                    heap.poll();
+                    heap.add(a[i]);
+                }
+            } else {
+                heap.offer(a[i]);
+            }
+        }
+
+        final Iterator<Byte> iter = heap.iterator();
+        final byte[] res = new byte[n];
+        int idx = 0;
+
+        while (iter.hasNext()) {
+            res[idx++] = iter.next();
+        }
+
+        return res;
+    }
+
+    /**
+     * Returns the top n largest elements from the array (order not guaranteed).
+     *
+     * <p>If {@code n} is greater than the number of elements in the array, all of them are returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -29750,7 +31607,7 @@ public final class N extends CommonUtil {
     /**
      * Returns the top n largest elements from the array using the provided comparator (order not guaranteed).
      *
-     * <p>If {@code n} is greater than the number of elements in the range, all of them are returned.</p>
+     * <p>If {@code n} is greater than the number of elements in the array, all of them are returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -29830,6 +31687,28 @@ public final class N extends CommonUtil {
             return copyOfRange(a, fromIndex, toIndex);
         }
 
+        if (comparator == NULL_MIN_COMPARATOR) {
+            if (n > MAX_HEAP_SIZE_FOR_KTH_LARGEST) {
+                final short[] tmp = copyOfRange(a, fromIndex, toIndex);
+                Arrays.sort(tmp);
+                return copyOfRange(tmp, tmp.length - n, tmp.length);
+            }
+
+            final short[] res = new short[n];
+
+            for (int i = 0; i < n; i++) {
+                siftUpMinHeap(res, i, a[fromIndex + i]);
+            }
+
+            for (int i = fromIndex + n; i < toIndex; i++) {
+                if (a[i] > res[0]) {
+                    replaceRootMinHeap(res, n, a[i]);
+                }
+            }
+
+            return res;
+        }
+
         final Queue<Short> heap = new PriorityQueue<>(n, comparator);
 
         for (int i = fromIndex; i < toIndex; i++) {
@@ -29857,7 +31736,7 @@ public final class N extends CommonUtil {
     /**
      * Returns the top n largest elements from the array (order not guaranteed).
      *
-     * <p>If {@code n} is greater than the number of elements in the range, all of them are returned.</p>
+     * <p>If {@code n} is greater than the number of elements in the array, all of them are returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -29879,7 +31758,7 @@ public final class N extends CommonUtil {
     /**
      * Returns the top n largest elements from the array using the provided comparator (order not guaranteed).
      *
-     * <p>If {@code n} is greater than the number of elements in the range, all of them are returned.</p>
+     * <p>If {@code n} is greater than the number of elements in the array, all of them are returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -29959,6 +31838,29 @@ public final class N extends CommonUtil {
             return copyOfRange(a, fromIndex, toIndex);
         }
 
+        if (comparator == NULL_MIN_COMPARATOR) {
+            if (n > MAX_HEAP_SIZE_FOR_KTH_LARGEST) {
+                final int[] tmp = copyOfRange(a, fromIndex, toIndex);
+                final int from = tmp.length - n;
+                selectInPlace(tmp, from);
+                return copyOfRange(tmp, from, tmp.length);
+            }
+
+            final int[] res = new int[n];
+
+            for (int i = 0; i < n; i++) {
+                siftUpMinHeap(res, i, a[fromIndex + i]);
+            }
+
+            for (int i = fromIndex + n; i < toIndex; i++) {
+                if (a[i] > res[0]) {
+                    replaceRootMinHeap(res, n, a[i]);
+                }
+            }
+
+            return res;
+        }
+
         final Queue<Integer> heap = new PriorityQueue<>(n, comparator);
 
         for (int i = fromIndex; i < toIndex; i++) {
@@ -29986,7 +31888,7 @@ public final class N extends CommonUtil {
     /**
      * Returns the top n largest elements from the array (order not guaranteed).
      *
-     * <p>If {@code n} is greater than the number of elements in the range, all of them are returned.</p>
+     * <p>If {@code n} is greater than the number of elements in the array, all of them are returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -30008,7 +31910,7 @@ public final class N extends CommonUtil {
     /**
      * Returns the top n largest elements from the array using the provided comparator (order not guaranteed).
      *
-     * <p>If {@code n} is greater than the number of elements in the range, all of them are returned.</p>
+     * <p>If {@code n} is greater than the number of elements in the array, all of them are returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -30088,6 +31990,29 @@ public final class N extends CommonUtil {
             return copyOfRange(a, fromIndex, toIndex);
         }
 
+        if (comparator == NULL_MIN_COMPARATOR) {
+            if (n > MAX_HEAP_SIZE_FOR_KTH_LARGEST) {
+                final long[] tmp = copyOfRange(a, fromIndex, toIndex);
+                final int from = tmp.length - n;
+                selectInPlace(tmp, from);
+                return copyOfRange(tmp, from, tmp.length);
+            }
+
+            final long[] res = new long[n];
+
+            for (int i = 0; i < n; i++) {
+                siftUpMinHeap(res, i, a[fromIndex + i]);
+            }
+
+            for (int i = fromIndex + n; i < toIndex; i++) {
+                if (a[i] > res[0]) {
+                    replaceRootMinHeap(res, n, a[i]);
+                }
+            }
+
+            return res;
+        }
+
         final Queue<Long> heap = new PriorityQueue<>(n, comparator);
 
         for (int i = fromIndex; i < toIndex; i++) {
@@ -30114,11 +32039,11 @@ public final class N extends CommonUtil {
 
     /**
      * Returns the top n largest elements from the array (order not guaranteed).
-     * <br />
+     * <br>
      * Note: elements are ranked by total ordering (as by {@code Float.compare}), in which NaN is greater than any
      * other value. For an array containing NaN, NaN is among the returned elements when {@code n > 0}.
      *
-     * <p>If {@code n} is greater than the number of elements in the range, all of them are returned.</p>
+     * <p>If {@code n} is greater than the number of elements in the array, all of them are returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -30139,12 +32064,12 @@ public final class N extends CommonUtil {
 
     /**
      * Returns the top n largest elements from the array using the provided comparator (order not guaranteed).
-     * <br />
+     * <br>
      * Note: elements are ranked by {@code comparator} alone, never by {@code Math.max}/{@code Math.min}. With
      * {@code Comparator.reverseOrder()} the result is the n smallest by {@code Float.compare}, in which NaN is greater
      * than any other value. Non-NaN values are selected first; NaN values fill any remaining requested slots, up to the input size.
      *
-     * <p>If {@code n} is greater than the number of elements in the range, all of them are returned.</p>
+     * <p>If {@code n} is greater than the number of elements in the array, all of them are returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -30166,7 +32091,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns the top n largest elements from the specified range (order not guaranteed).
-     * <br />
+     * <br>
      * Note: elements are ranked by total ordering (as by {@code Float.compare}), in which NaN is greater than any
      * other value. For a range containing NaN, NaN is among the returned elements when {@code n > 0}.
      *
@@ -30194,7 +32119,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns the top n largest elements from the specified range using the provided comparator (order not guaranteed).
-     * <br />
+     * <br>
      * Note: elements are ranked by {@code comparator} alone, never by {@code Math.max}/{@code Math.min}. With
      * {@code Comparator.reverseOrder()} the result is the n smallest by {@code Float.compare}, in which NaN is greater
      * than any other value. Non-NaN values are selected first; NaN values fill any remaining requested slots, up to the input size.
@@ -30231,6 +32156,29 @@ public final class N extends CommonUtil {
             return copyOfRange(a, fromIndex, toIndex);
         }
 
+        if (comparator == NULL_MIN_COMPARATOR) {
+            if (n > MAX_HEAP_SIZE_FOR_KTH_LARGEST) {
+                final float[] tmp = copyOfRange(a, fromIndex, toIndex);
+                final int from = tmp.length - n;
+                selectInPlace(tmp, from);
+                return copyOfRange(tmp, from, tmp.length);
+            }
+
+            final float[] res = new float[n];
+
+            for (int i = 0; i < n; i++) {
+                siftUpMinHeap(res, i, a[fromIndex + i]);
+            }
+
+            for (int i = fromIndex + n; i < toIndex; i++) {
+                if (Float.compare(a[i], res[0]) > 0) {
+                    replaceRootMinHeap(res, n, a[i]);
+                }
+            }
+
+            return res;
+        }
+
         final Queue<Float> heap = new PriorityQueue<>(n, comparator);
 
         for (int i = fromIndex; i < toIndex; i++) {
@@ -30257,11 +32205,11 @@ public final class N extends CommonUtil {
 
     /**
      * Returns the top n largest elements from the array (order not guaranteed).
-     * <br />
+     * <br>
      * Note: elements are ranked by total ordering (as by {@code Double.compare}), in which NaN is greater than any
      * other value. For an array containing NaN, NaN is among the returned elements when {@code n > 0}.
      *
-     * <p>If {@code n} is greater than the number of elements in the range, all of them are returned.</p>
+     * <p>If {@code n} is greater than the number of elements in the array, all of them are returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -30282,12 +32230,12 @@ public final class N extends CommonUtil {
 
     /**
      * Returns the top n largest elements from the array using the provided comparator (order not guaranteed).
-     * <br />
+     * <br>
      * Note: elements are ranked by {@code comparator} alone, never by {@code Math.max}/{@code Math.min}. With
      * {@code Comparator.reverseOrder()} the result is the n smallest by {@code Double.compare}, in which NaN is greater
      * than any other value. Non-NaN values are selected first; NaN values fill any remaining requested slots, up to the input size.
      *
-     * <p>If {@code n} is greater than the number of elements in the range, all of them are returned.</p>
+     * <p>If {@code n} is greater than the number of elements in the array, all of them are returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -30309,7 +32257,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns the top n largest elements from the specified range (order not guaranteed).
-     * <br />
+     * <br>
      * Note: elements are ranked by total ordering (as by {@code Double.compare}), in which NaN is greater than any
      * other value. For a range containing NaN, NaN is among the returned elements when {@code n > 0}.
      *
@@ -30338,7 +32286,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns the top n largest elements from the specified range using the provided comparator (order not guaranteed).
-     * <br />
+     * <br>
      * Note: elements are ranked by {@code comparator} alone, never by {@code Math.max}/{@code Math.min}. With
      * {@code Comparator.reverseOrder()} the result is the n smallest by {@code Double.compare}, in which NaN is greater
      * than any other value. Non-NaN values are selected first; NaN values fill any remaining requested slots, up to the input size.
@@ -30375,6 +32323,29 @@ public final class N extends CommonUtil {
             return copyOfRange(a, fromIndex, toIndex);
         }
 
+        if (comparator == NULL_MIN_COMPARATOR) {
+            if (n > MAX_HEAP_SIZE_FOR_KTH_LARGEST) {
+                final double[] tmp = copyOfRange(a, fromIndex, toIndex);
+                final int from = tmp.length - n;
+                selectInPlace(tmp, from);
+                return copyOfRange(tmp, from, tmp.length);
+            }
+
+            final double[] res = new double[n];
+
+            for (int i = 0; i < n; i++) {
+                siftUpMinHeap(res, i, a[fromIndex + i]);
+            }
+
+            for (int i = fromIndex + n; i < toIndex; i++) {
+                if (Double.compare(a[i], res[0]) > 0) {
+                    replaceRootMinHeap(res, n, a[i]);
+                }
+            }
+
+            return res;
+        }
+
         final Queue<Double> heap = new PriorityQueue<>(n, comparator);
 
         for (int i = fromIndex; i < toIndex; i++) {
@@ -30399,16 +32370,555 @@ public final class N extends CommonUtil {
         return res;
     }
 
+    private static void siftDownMinHeap(final char[] heap, int idx, final int size) {
+        final char val = heap[idx];
+        final int half = size >>> 1;
+
+        while (idx < half) {
+            int child = (idx << 1) + 1;
+            char childVal = heap[child];
+            final int right = child + 1;
+
+            if (right < size && heap[right] < childVal) {
+                child = right;
+                childVal = heap[right];
+            }
+
+            if (val <= childVal) {
+                break;
+            }
+
+            heap[idx] = childVal;
+            idx = child;
+        }
+
+        heap[idx] = val;
+    }
+
+    private static void siftDownMinHeap(final byte[] heap, int idx, final int size) {
+        final byte val = heap[idx];
+        final int half = size >>> 1;
+
+        while (idx < half) {
+            int child = (idx << 1) + 1;
+            byte childVal = heap[child];
+            final int right = child + 1;
+
+            if (right < size && heap[right] < childVal) {
+                child = right;
+                childVal = heap[right];
+            }
+
+            if (val <= childVal) {
+                break;
+            }
+
+            heap[idx] = childVal;
+            idx = child;
+        }
+
+        heap[idx] = val;
+    }
+
+    private static void siftDownMinHeap(final short[] heap, int idx, final int size) {
+        final short val = heap[idx];
+        final int half = size >>> 1;
+
+        while (idx < half) {
+            int child = (idx << 1) + 1;
+            short childVal = heap[child];
+            final int right = child + 1;
+
+            if (right < size && heap[right] < childVal) {
+                child = right;
+                childVal = heap[right];
+            }
+
+            if (val <= childVal) {
+                break;
+            }
+
+            heap[idx] = childVal;
+            idx = child;
+        }
+
+        heap[idx] = val;
+    }
+
+    private static void siftDownMinHeap(final int[] heap, int idx, final int size) {
+        final int val = heap[idx];
+        final int half = size >>> 1;
+
+        while (idx < half) {
+            int child = (idx << 1) + 1;
+            int childVal = heap[child];
+            final int right = child + 1;
+
+            if (right < size && heap[right] < childVal) {
+                child = right;
+                childVal = heap[right];
+            }
+
+            if (val <= childVal) {
+                break;
+            }
+
+            heap[idx] = childVal;
+            idx = child;
+        }
+
+        heap[idx] = val;
+    }
+
+    private static void siftDownMinHeap(final long[] heap, int idx, final int size) {
+        final long val = heap[idx];
+        final int half = size >>> 1;
+
+        while (idx < half) {
+            int child = (idx << 1) + 1;
+            long childVal = heap[child];
+            final int right = child + 1;
+
+            if (right < size && heap[right] < childVal) {
+                child = right;
+                childVal = heap[right];
+            }
+
+            if (val <= childVal) {
+                break;
+            }
+
+            heap[idx] = childVal;
+            idx = child;
+        }
+
+        heap[idx] = val;
+    }
+
+    private static void siftDownMinHeap(final float[] heap, int idx, final int size) {
+        final float val = heap[idx];
+        final int half = size >>> 1;
+
+        while (idx < half) {
+            int child = (idx << 1) + 1;
+            float childVal = heap[child];
+            final int right = child + 1;
+
+            if (right < size && Float.compare(heap[right], childVal) < 0) {
+                child = right;
+                childVal = heap[right];
+            }
+
+            if (Float.compare(val, childVal) <= 0) {
+                break;
+            }
+
+            heap[idx] = childVal;
+            idx = child;
+        }
+
+        heap[idx] = val;
+    }
+
+    private static void siftDownMinHeap(final double[] heap, int idx, final int size) {
+        final double val = heap[idx];
+        final int half = size >>> 1;
+
+        while (idx < half) {
+            int child = (idx << 1) + 1;
+            double childVal = heap[child];
+            final int right = child + 1;
+
+            if (right < size && Double.compare(heap[right], childVal) < 0) {
+                child = right;
+                childVal = heap[right];
+            }
+
+            if (Double.compare(val, childVal) <= 0) {
+                break;
+            }
+
+            heap[idx] = childVal;
+            idx = child;
+        }
+
+        heap[idx] = val;
+    }
+
+    private static void siftDownMaxHeap(final char[] heap, int idx, final int size) {
+        final char val = heap[idx];
+        final int half = size >>> 1;
+
+        while (idx < half) {
+            int child = (idx << 1) + 1;
+            char childVal = heap[child];
+            final int right = child + 1;
+
+            if (right < size && heap[right] > childVal) {
+                child = right;
+                childVal = heap[right];
+            }
+
+            if (val >= childVal) {
+                break;
+            }
+
+            heap[idx] = childVal;
+            idx = child;
+        }
+
+        heap[idx] = val;
+    }
+
+    private static void siftDownMaxHeap(final byte[] heap, int idx, final int size) {
+        final byte val = heap[idx];
+        final int half = size >>> 1;
+
+        while (idx < half) {
+            int child = (idx << 1) + 1;
+            byte childVal = heap[child];
+            final int right = child + 1;
+
+            if (right < size && heap[right] > childVal) {
+                child = right;
+                childVal = heap[right];
+            }
+
+            if (val >= childVal) {
+                break;
+            }
+
+            heap[idx] = childVal;
+            idx = child;
+        }
+
+        heap[idx] = val;
+    }
+
+    private static void siftDownMaxHeap(final short[] heap, int idx, final int size) {
+        final short val = heap[idx];
+        final int half = size >>> 1;
+
+        while (idx < half) {
+            int child = (idx << 1) + 1;
+            short childVal = heap[child];
+            final int right = child + 1;
+
+            if (right < size && heap[right] > childVal) {
+                child = right;
+                childVal = heap[right];
+            }
+
+            if (val >= childVal) {
+                break;
+            }
+
+            heap[idx] = childVal;
+            idx = child;
+        }
+
+        heap[idx] = val;
+    }
+
+    private static void siftDownMaxHeap(final int[] heap, int idx, final int size) {
+        final int val = heap[idx];
+        final int half = size >>> 1;
+
+        while (idx < half) {
+            int child = (idx << 1) + 1;
+            int childVal = heap[child];
+            final int right = child + 1;
+
+            if (right < size && heap[right] > childVal) {
+                child = right;
+                childVal = heap[right];
+            }
+
+            if (val >= childVal) {
+                break;
+            }
+
+            heap[idx] = childVal;
+            idx = child;
+        }
+
+        heap[idx] = val;
+    }
+
+    private static void siftDownMaxHeap(final long[] heap, int idx, final int size) {
+        final long val = heap[idx];
+        final int half = size >>> 1;
+
+        while (idx < half) {
+            int child = (idx << 1) + 1;
+            long childVal = heap[child];
+            final int right = child + 1;
+
+            if (right < size && heap[right] > childVal) {
+                child = right;
+                childVal = heap[right];
+            }
+
+            if (val >= childVal) {
+                break;
+            }
+
+            heap[idx] = childVal;
+            idx = child;
+        }
+
+        heap[idx] = val;
+    }
+
+    private static void siftDownMaxHeap(final float[] heap, int idx, final int size) {
+        final float val = heap[idx];
+        final int half = size >>> 1;
+
+        while (idx < half) {
+            int child = (idx << 1) + 1;
+            float childVal = heap[child];
+            final int right = child + 1;
+
+            if (right < size && Float.compare(heap[right], childVal) > 0) {
+                child = right;
+                childVal = heap[right];
+            }
+
+            if (Float.compare(val, childVal) >= 0) {
+                break;
+            }
+
+            heap[idx] = childVal;
+            idx = child;
+        }
+
+        heap[idx] = val;
+    }
+
+    private static void siftDownMaxHeap(final double[] heap, int idx, final int size) {
+        final double val = heap[idx];
+        final int half = size >>> 1;
+
+        while (idx < half) {
+            int child = (idx << 1) + 1;
+            double childVal = heap[child];
+            final int right = child + 1;
+
+            if (right < size && Double.compare(heap[right], childVal) > 0) {
+                child = right;
+                childVal = heap[right];
+            }
+
+            if (Double.compare(val, childVal) >= 0) {
+                break;
+            }
+
+            heap[idx] = childVal;
+            idx = child;
+        }
+
+        heap[idx] = val;
+    }
+
+    private static void siftUpMinHeap(final char[] heap, int idx, final char val) {
+        while (idx > 0) {
+            final int parent = (idx - 1) >>> 1;
+            final char pVal = heap[parent];
+
+            if (val >= pVal) {
+                break;
+            }
+
+            heap[idx] = pVal;
+            idx = parent;
+        }
+
+        heap[idx] = val;
+    }
+
+    private static void replaceRootMinHeap(final char[] heap, final int size, final char val) {
+        if (size == 1) {
+            heap[0] = val;
+            return;
+        }
+
+        heap[0] = heap[size - 1];
+        siftDownMinHeap(heap, 0, size - 1);
+        siftUpMinHeap(heap, size - 1, val);
+    }
+
+    private static void siftUpMinHeap(final byte[] heap, int idx, final byte val) {
+        while (idx > 0) {
+            final int parent = (idx - 1) >>> 1;
+            final byte pVal = heap[parent];
+
+            if (val >= pVal) {
+                break;
+            }
+
+            heap[idx] = pVal;
+            idx = parent;
+        }
+
+        heap[idx] = val;
+    }
+
+    private static void replaceRootMinHeap(final byte[] heap, final int size, final byte val) {
+        if (size == 1) {
+            heap[0] = val;
+            return;
+        }
+
+        heap[0] = heap[size - 1];
+        siftDownMinHeap(heap, 0, size - 1);
+        siftUpMinHeap(heap, size - 1, val);
+    }
+
+    private static void siftUpMinHeap(final short[] heap, int idx, final short val) {
+        while (idx > 0) {
+            final int parent = (idx - 1) >>> 1;
+            final short pVal = heap[parent];
+
+            if (val >= pVal) {
+                break;
+            }
+
+            heap[idx] = pVal;
+            idx = parent;
+        }
+
+        heap[idx] = val;
+    }
+
+    private static void replaceRootMinHeap(final short[] heap, final int size, final short val) {
+        if (size == 1) {
+            heap[0] = val;
+            return;
+        }
+
+        heap[0] = heap[size - 1];
+        siftDownMinHeap(heap, 0, size - 1);
+        siftUpMinHeap(heap, size - 1, val);
+    }
+
+    private static void siftUpMinHeap(final int[] heap, int idx, final int val) {
+        while (idx > 0) {
+            final int parent = (idx - 1) >>> 1;
+            final int pVal = heap[parent];
+
+            if (val >= pVal) {
+                break;
+            }
+
+            heap[idx] = pVal;
+            idx = parent;
+        }
+
+        heap[idx] = val;
+    }
+
+    private static void replaceRootMinHeap(final int[] heap, final int size, final int val) {
+        if (size == 1) {
+            heap[0] = val;
+            return;
+        }
+
+        heap[0] = heap[size - 1];
+        siftDownMinHeap(heap, 0, size - 1);
+        siftUpMinHeap(heap, size - 1, val);
+    }
+
+    private static void siftUpMinHeap(final long[] heap, int idx, final long val) {
+        while (idx > 0) {
+            final int parent = (idx - 1) >>> 1;
+            final long pVal = heap[parent];
+
+            if (val >= pVal) {
+                break;
+            }
+
+            heap[idx] = pVal;
+            idx = parent;
+        }
+
+        heap[idx] = val;
+    }
+
+    private static void replaceRootMinHeap(final long[] heap, final int size, final long val) {
+        if (size == 1) {
+            heap[0] = val;
+            return;
+        }
+
+        heap[0] = heap[size - 1];
+        siftDownMinHeap(heap, 0, size - 1);
+        siftUpMinHeap(heap, size - 1, val);
+    }
+
+    private static void siftUpMinHeap(final float[] heap, int idx, final float val) {
+        while (idx > 0) {
+            final int parent = (idx - 1) >>> 1;
+            final float pVal = heap[parent];
+
+            if (Float.compare(val, pVal) >= 0) {
+                break;
+            }
+
+            heap[idx] = pVal;
+            idx = parent;
+        }
+
+        heap[idx] = val;
+    }
+
+    private static void replaceRootMinHeap(final float[] heap, final int size, final float val) {
+        if (size == 1) {
+            heap[0] = val;
+            return;
+        }
+
+        heap[0] = heap[size - 1];
+        siftDownMinHeap(heap, 0, size - 1);
+        siftUpMinHeap(heap, size - 1, val);
+    }
+
+    private static void siftUpMinHeap(final double[] heap, int idx, final double val) {
+        while (idx > 0) {
+            final int parent = (idx - 1) >>> 1;
+            final double pVal = heap[parent];
+
+            if (Double.compare(val, pVal) >= 0) {
+                break;
+            }
+
+            heap[idx] = pVal;
+            idx = parent;
+        }
+
+        heap[idx] = val;
+    }
+
+    private static void replaceRootMinHeap(final double[] heap, final int size, final double val) {
+        if (size == 1) {
+            heap[0] = val;
+            return;
+        }
+
+        heap[0] = heap[size - 1];
+        siftDownMinHeap(heap, 0, size - 1);
+        siftUpMinHeap(heap, size - 1, val);
+    }
+
     /**
      * Returns the top n largest elements from the array (order not guaranteed, {@code null} values treated as smallest).
      *
      * <p>The survivors are returned in unspecified order. For sorted results, sort the returned list or use
      * {@code Stream.of(a).top(n).sorted().toList()}. A {@code keepEncounterOrder} overload preserves input order.</p>
      *
-     * <p>If {@code n} is greater than the number of elements in the range, all of them are returned.</p>
+     * <p>If {@code n} is greater than the number of elements in the array, all of them are returned.</p>
      *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
+     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified;
+     * {@code null} elements are ranked by the same ordering as every other element.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -30431,13 +32941,13 @@ public final class N extends CommonUtil {
     /**
      * Returns the top n largest elements from the array using the provided comparator (order not guaranteed).
      *
-     * <p>If {@code n} is greater than the number of elements in the range, all of them are returned.</p>
+     * <p>If {@code n} is greater than the number of elements in the array, all of them are returned.</p>
      *
-     * <p>If the range may contain {@code null}, {@code comparator} must accept {@code null} (as the default
+     * <p>If the array may contain {@code null}, {@code comparator} must accept {@code null} (as the default
      * {@code null}-first ordering does); otherwise the comparator's own exception propagates.</p>
      *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
+     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified;
+     * {@code null} elements are ranked by the same ordering as every other element.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -30463,8 +32973,8 @@ public final class N extends CommonUtil {
      *
      * <p>If {@code n} is greater than the number of elements in the range, all of them are returned.</p>
      *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
+     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified;
+     * {@code null} elements are ranked by the same ordering as every other element.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -30478,7 +32988,7 @@ public final class N extends CommonUtil {
      * @param fromIndex the start index (inclusive)
      * @param toIndex the end index (exclusive)
      * @param n the number of top elements to return
-     * @return a list containing the top n elements from the range (empty list if array is {@code null}/empty or n is 0)
+     * @return a list containing the top n elements from the range (empty list if the range is empty or {@code n} is 0)
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > (a == null ? 0 : a.length) || fromIndex > toIndex}
      * @throws IllegalArgumentException if {@code n} is negative.
      * @see #top(Comparable[], int)
@@ -30496,8 +33006,8 @@ public final class N extends CommonUtil {
      * <p>If the range may contain {@code null}, {@code comparator} must accept {@code null} (as the default
      * {@code null}-first ordering does); otherwise the comparator's own exception propagates.</p>
      *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
+     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified;
+     * {@code null} elements are ranked by the same ordering as every other element.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -30512,7 +33022,7 @@ public final class N extends CommonUtil {
      * @param toIndex the end index (exclusive)
      * @param n the number of top elements to return
      * @param comparator the comparator to determine ordering
-     * @return a list containing the top n elements from the range (empty list if array is {@code null}/empty or n is 0)
+     * @return a list containing the top n elements from the range (empty list if the range is empty or {@code n} is 0)
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > a.length || fromIndex > toIndex}
      *         (a {@code null} array is treated as length {@code 0})
      * @throws IllegalArgumentException if n is negative, or if {@code comparator} is {@code null}.
@@ -30536,10 +33046,10 @@ public final class N extends CommonUtil {
     /**
      * Returns the top n largest elements from the collection (order not guaranteed, {@code null} values treated as smallest).
      *
-     * <p>If {@code n} is greater than the number of elements in the range, all of them are returned.</p>
+     * <p>If {@code n} is greater than the number of elements in the collection, all of them are returned.</p>
      *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
+     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified;
+     * {@code null} elements are ranked by the same ordering as every other element.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -30562,13 +33072,13 @@ public final class N extends CommonUtil {
     /**
      * Returns the top n largest elements from the collection using the provided comparator (order not guaranteed).
      *
-     * <p>If {@code n} is greater than the number of elements in the range, all of them are returned.</p>
+     * <p>If {@code n} is greater than the number of elements in the collection, all of them are returned.</p>
      *
-     * <p>If the range may contain {@code null}, {@code comparator} must accept {@code null} (as the default
+     * <p>If the collection may contain {@code null}, {@code comparator} must accept {@code null} (as the default
      * {@code null}-first ordering does); otherwise the comparator's own exception propagates.</p>
      *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
+     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified;
+     * {@code null} elements are ranked by the same ordering as every other element.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -30586,7 +33096,20 @@ public final class N extends CommonUtil {
      * @see #top(Collection, int, int, int, Comparator)
      */
     public static <T> List<T> top(final Collection<? extends T> c, final int n, final Comparator<? super T> comparator) throws IllegalArgumentException {
-        return top(c, 0, size(c), n, comparator);
+        checkArgNotNegative(n, cs.n);
+        N.checkArgNotNull(comparator, cs.comparator);
+
+        if (isEmpty(c) || n == 0) {
+            return new ArrayList<>();
+        }
+
+        final int size = c.size();
+
+        if (size == 0) {
+            return new ArrayList<>();
+        }
+
+        return topUnchecked(c, 0, size, size, n, comparator);
     }
 
     /**
@@ -30594,8 +33117,8 @@ public final class N extends CommonUtil {
      *
      * <p>If {@code n} is greater than the number of elements in the range, all of them are returned.</p>
      *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
+     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified;
+     * {@code null} elements are ranked by the same ordering as every other element.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -30609,7 +33132,7 @@ public final class N extends CommonUtil {
      * @param fromIndex the start index (inclusive)
      * @param toIndex the end index (exclusive)
      * @param n the number of top elements to return
-     * @return a list containing the top n elements from the range (empty list if collection is {@code null}/empty or n is 0)
+     * @return a list containing the top n elements from the range (empty list if the range is empty or {@code n} is 0)
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > (c == null ? 0 : c.size()) || fromIndex > toIndex}
      * @throws IllegalArgumentException if {@code n} is negative.
      * @see #top(Collection, int)
@@ -30627,8 +33150,8 @@ public final class N extends CommonUtil {
      * <p>If the range may contain {@code null}, {@code comparator} must accept {@code null} (as the default
      * {@code null}-first ordering does); otherwise the comparator's own exception propagates.</p>
      *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
+     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified;
+     * {@code null} elements are ranked by the same ordering as every other element.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -30643,24 +33166,42 @@ public final class N extends CommonUtil {
      * @param toIndex the end index (exclusive)
      * @param n the number of top elements to return
      * @param comparator the comparator to determine ordering
-     * @return a list containing the top n elements from the range (empty list if collection is {@code null}/empty or n is 0)
+     * @return a list containing the top n elements from the range (empty list if the range is empty or {@code n} is 0)
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > size(c) || fromIndex > toIndex}
      *         (a {@code null} collection is treated as size {@code 0})
      * @throws IllegalArgumentException if n is negative, or if {@code comparator} is {@code null}.
      * @see #top(Collection, int, Comparator)
      */
-    @SuppressWarnings("deprecation")
+    @SuppressWarnings("unchecked")
     public static <T> List<T> top(final Collection<? extends T> c, final int fromIndex, final int toIndex, final int n, final Comparator<? super T> comparator)
             throws IndexOutOfBoundsException, IllegalArgumentException {
-        checkFromToIndex(fromIndex, toIndex, c == null ? 0 : c.size());
+        final int size = size(c);
+        checkFromToIndex(fromIndex, toIndex, size);
         checkArgNotNegative(n, cs.n);
         N.checkArgNotNull(comparator, cs.comparator);
 
-        if (isEmpty(c) || n == 0 || fromIndex == toIndex) {
+        if (size == 0 || n == 0 || fromIndex == toIndex) {
             return new ArrayList<>();
-        } else if (n >= toIndex - fromIndex) {
-            if (fromIndex == 0 && toIndex == c.size()) {
+        }
+
+        return topUnchecked(c, fromIndex, toIndex, size, n, comparator);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> List<T> topUnchecked(final Collection<? extends T> c, final int fromIndex, final int toIndex, final int size, final int n,
+            final Comparator<? super T> comparator) {
+        if (n >= toIndex - fromIndex) {
+            if (fromIndex == 0 && toIndex == size) {
                 return new ArrayList<>(c);
+            } else if (c instanceof List && c instanceof RandomAccess) {
+                final List<? extends T> list = (List<? extends T>) c;
+                final List<T> res = new ArrayList<>(toIndex - fromIndex);
+
+                for (int i = fromIndex; i < toIndex; i++) {
+                    res.add(list.get(i));
+                }
+
+                return res;
             } else {
                 final List<T> res = new ArrayList<>(toIndex - fromIndex);
                 final Iterator<? extends T> iter = c.iterator();
@@ -30680,68 +33221,65 @@ public final class N extends CommonUtil {
             }
         }
 
-        final Queue<T> heap = new PriorityQueue<>(n, comparator);
+        final Queue<Object> heap = new PriorityQueue<>(n, wrapNullSafeHeapComparator(comparator));
 
-        if (c instanceof List && c instanceof RandomAccess) {
-            final List<T> list = (List<T>) c;
-            T e = null;
+        // Owner decision 2026-11-28 (do not change): r162 behaviour. A collection modified during the call is unsupported caller
+        // misuse (input-stability contract), so there is no shrink handling here (it was added in review and rolled back).
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<? extends T> list = (List<? extends T>) c;
 
             for (int i = fromIndex; i < toIndex; i++) {
-                e = list.get(i);
-
-                if (e == null) {
-                    final Object[] tmp = N.toArray(c, fromIndex, toIndex);
-                    N.sort((T[]) tmp, comparator);
-                    return N.toList((T[]) tmp, tmp.length - n, tmp.length);
-                }
+                final T e = list.get(i);
+                final Object masked = e == null ? HEAP_NULL_SENTINEL : e;
 
                 if (heap.size() >= n) {
-                    if (comparator.compare(heap.peek(), e) < 0) {
+                    final Object peek = heap.peek();
+
+                    if (comparator.compare(peek == HEAP_NULL_SENTINEL ? null : (T) peek, e) < 0) {
                         heap.poll();
-                        heap.add(e);
+                        heap.offer(masked);
                     }
                 } else {
-                    heap.offer(e);
+                    heap.offer(masked);
                 }
             }
         } else {
-            final Iterator<? extends T> iter = c.iterator();
-            T e = null;
+            // Positioned at fromIndex directly (see InternalUtil.iteratorFrom), not by walking over the leading elements.
+            final Iterator<? extends T> iter = InternalUtil.iteratorFrom(c, fromIndex);
 
-            for (int i = 0; i < toIndex && iter.hasNext(); i++) {
-                e = iter.next();
-
-                if (i < fromIndex) {
-                    continue;
-                }
-
-                if (e == null) {
-                    final Object[] tmp = N.toArray(c, fromIndex, toIndex);
-                    N.sort((T[]) tmp, comparator);
-                    return N.toList((T[]) tmp, tmp.length - n, tmp.length);
-                }
+            for (int i = fromIndex; i < toIndex && iter.hasNext(); i++) {
+                final T e = iter.next();
+                final Object masked = e == null ? HEAP_NULL_SENTINEL : e;
 
                 if (heap.size() >= n) {
-                    if (comparator.compare(heap.peek(), e) < 0) {
+                    final Object peek = heap.peek();
+
+                    if (comparator.compare(peek == HEAP_NULL_SENTINEL ? null : (T) peek, e) < 0) {
                         heap.poll();
-                        heap.add(e);
+                        heap.offer(masked);
                     }
                 } else {
-                    heap.offer(e);
+                    heap.offer(masked);
                 }
             }
         }
 
-        return InternalUtil.createList((T[]) heap.toArray(EMPTY_OBJECT_ARRAY));
+        final List<T> res = new ArrayList<>(heap.size());
+
+        for (final Object e : heap) {
+            res.add(e == HEAP_NULL_SENTINEL ? null : (T) e);
+        }
+
+        return res;
     }
 
     /**
      * Returns the top n largest elements from the array (encounter order optionally preserved, {@code null} values treated as smallest).
      *
-     * <p>If {@code n} is greater than the number of elements in the range, all of them are returned.</p>
+     * <p>If {@code n} is greater than the number of elements in the array, all of them are returned.</p>
      *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
+     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified;
+     * {@code null} elements are ranked by the same ordering as every other element.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -30765,13 +33303,13 @@ public final class N extends CommonUtil {
     /**
      * Returns the top n largest elements from the array using the provided comparator (encounter order optionally preserved).
      *
-     * <p>If {@code n} is greater than the number of elements in the range, all of them are returned.</p>
+     * <p>If {@code n} is greater than the number of elements in the array, all of them are returned.</p>
      *
-     * <p>If the range may contain {@code null}, {@code comparator} must accept {@code null} (as the default
+     * <p>If the array may contain {@code null}, {@code comparator} must accept {@code null} (as the default
      * {@code null}-first ordering does); otherwise the comparator's own exception propagates.</p>
      *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
+     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified;
+     * {@code null} elements are ranked by the same ordering as every other element.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -30799,8 +33337,8 @@ public final class N extends CommonUtil {
      *
      * <p>If {@code n} is greater than the number of elements in the range, all of them are returned.</p>
      *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
+     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified;
+     * {@code null} elements are ranked by the same ordering as every other element.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -30815,7 +33353,7 @@ public final class N extends CommonUtil {
      * @param toIndex the end index (exclusive)
      * @param n the number of top elements to return
      * @param keepEncounterOrder if {@code true}, preserves encounter order; otherwise order not guaranteed
-     * @return a list containing the top n elements from the range (empty list if array is {@code null}/empty or n is 0)
+     * @return a list containing the top n elements from the range (empty list if the range is empty or {@code n} is 0)
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > (a == null ? 0 : a.length) || fromIndex > toIndex}
      * @throws IllegalArgumentException if {@code n} is negative.
      * @see #top(Comparable[], int, boolean)
@@ -30833,8 +33371,8 @@ public final class N extends CommonUtil {
      * <p>If the range may contain {@code null}, {@code comparator} must accept {@code null} (as the default
      * {@code null}-first ordering does); otherwise the comparator's own exception propagates.</p>
      *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
+     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified;
+     * {@code null} elements are ranked by the same ordering as every other element.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -30850,7 +33388,7 @@ public final class N extends CommonUtil {
      * @param n the number of top elements to return
      * @param comparator the comparator to determine ordering
      * @param keepEncounterOrder if {@code true}, preserves encounter order; otherwise order not guaranteed
-     * @return a list containing the top n elements from the range (empty list if array is {@code null}/empty or n is 0)
+     * @return a list containing the top n elements from the range (empty list if the range is empty or {@code n} is 0)
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > a.length || fromIndex > toIndex}
      *         (a {@code null} array is treated as length {@code 0})
      * @throws IllegalArgumentException if n is negative, or if {@code comparator} is {@code null}.
@@ -30866,7 +33404,7 @@ public final class N extends CommonUtil {
             return top(a, fromIndex, toIndex, n, comparator);
         }
 
-        if (isEmpty(a) || n == 0) {
+        if (isEmpty(a) || n == 0 || fromIndex == toIndex) {
             return new ArrayList<>();
         } else if (n >= toIndex - fromIndex) {
             return toList(a, fromIndex, toIndex);
@@ -30919,10 +33457,10 @@ public final class N extends CommonUtil {
     /**
      * Returns the top n largest elements from the collection (encounter order optionally preserved, {@code null} values treated as smallest).
      *
-     * <p>If {@code n} is greater than the number of elements in the range, all of them are returned.</p>
+     * <p>If {@code n} is greater than the number of elements in the collection, all of them are returned.</p>
      *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
+     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified;
+     * {@code null} elements are ranked by the same ordering as every other element.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -30947,13 +33485,13 @@ public final class N extends CommonUtil {
     /**
      * Returns the top n largest elements from the collection using the provided comparator (encounter order optionally preserved).
      *
-     * <p>If {@code n} is greater than the number of elements in the range, all of them are returned.</p>
+     * <p>If {@code n} is greater than the number of elements in the collection, all of them are returned.</p>
      *
-     * <p>If the range may contain {@code null}, {@code comparator} must accept {@code null} (as the default
+     * <p>If the collection may contain {@code null}, {@code comparator} must accept {@code null} (as the default
      * {@code null}-first ordering does); otherwise the comparator's own exception propagates.</p>
      *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
+     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified;
+     * {@code null} elements are ranked by the same ordering as every other element.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -30973,7 +33511,24 @@ public final class N extends CommonUtil {
      */
     public static <T> List<T> top(final Collection<? extends T> c, final int n, final Comparator<? super T> comparator, final boolean keepEncounterOrder)
             throws IllegalArgumentException {
-        return top(c, 0, size(c), n, comparator, keepEncounterOrder);
+        if (!keepEncounterOrder) {
+            return top(c, n, comparator);
+        }
+
+        checkArgNotNegative(n, cs.n);
+        N.checkArgNotNull(comparator, cs.comparator);
+
+        if (isEmpty(c) || n == 0) {
+            return new ArrayList<>();
+        }
+
+        final int size = c.size();
+
+        if (size == 0) {
+            return new ArrayList<>();
+        }
+
+        return topKeepOrderUnchecked(c, 0, size, size, n, comparator);
     }
 
     /**
@@ -30981,8 +33536,8 @@ public final class N extends CommonUtil {
      *
      * <p>If {@code n} is greater than the number of elements in the range, all of them are returned.</p>
      *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
+     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified;
+     * {@code null} elements are ranked by the same ordering as every other element.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -30997,7 +33552,7 @@ public final class N extends CommonUtil {
      * @param toIndex the end index (exclusive)
      * @param n the number of top elements to return
      * @param keepEncounterOrder if {@code true}, preserves encounter order; otherwise order not guaranteed
-     * @return a list containing the top n elements from the range (empty list if collection is {@code null}/empty or n is 0)
+     * @return a list containing the top n elements from the range (empty list if the range is empty or {@code n} is 0)
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > (c == null ? 0 : c.size()) || fromIndex > toIndex}
      * @throws IllegalArgumentException if {@code n} is negative.
      * @see #top(Collection, int, boolean)
@@ -31015,8 +33570,8 @@ public final class N extends CommonUtil {
      * <p>If the range may contain {@code null}, {@code comparator} must accept {@code null} (as the default
      * {@code null}-first ordering does); otherwise the comparator's own exception propagates.</p>
      *
-     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified (it can
-     * depend on the presence of {@code null} elements in the range).</p>
+     * <p>When several elements compare equal at the selection boundary, which of them are returned is unspecified;
+     * {@code null} elements are ranked by the same ordering as every other element.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -31032,7 +33587,7 @@ public final class N extends CommonUtil {
      * @param n the number of top elements to return
      * @param comparator the comparator to determine ordering
      * @param keepEncounterOrder if {@code true}, preserves encounter order; otherwise order not guaranteed
-     * @return a list containing the top n elements from the range (empty list if collection is {@code null}/empty or n is 0)
+     * @return a list containing the top n elements from the range (empty list if the range is empty or {@code n} is 0)
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > size(c) || fromIndex > toIndex}
      *         (a {@code null} collection is treated as size {@code 0})
      * @throws IllegalArgumentException if n is negative, or if {@code comparator} is {@code null}.
@@ -31040,19 +33595,36 @@ public final class N extends CommonUtil {
      */
     public static <T> List<T> top(final Collection<? extends T> c, final int fromIndex, final int toIndex, final int n, final Comparator<? super T> comparator,
             final boolean keepEncounterOrder) throws IndexOutOfBoundsException, IllegalArgumentException {
-        checkFromToIndex(fromIndex, toIndex, c == null ? 0 : c.size());
+        final int size = size(c);
+        checkFromToIndex(fromIndex, toIndex, size);
         checkArgNotNegative(n, cs.n);
         N.checkArgNotNull(comparator, cs.comparator);
 
-        if (!keepEncounterOrder) {
-            return top(c, fromIndex, toIndex, n, comparator);
+        if (size == 0 || n == 0 || fromIndex == toIndex) {
+            return new ArrayList<>();
         }
 
-        if (isEmpty(c) || n == 0) {
-            return new ArrayList<>();
-        } else if (n >= toIndex - fromIndex) {
-            if (fromIndex == 0 && toIndex == c.size()) {
+        if (!keepEncounterOrder) {
+            return topUnchecked(c, fromIndex, toIndex, size, n, comparator);
+        }
+
+        return topKeepOrderUnchecked(c, fromIndex, toIndex, size, n, comparator);
+    }
+
+    private static <T> List<T> topKeepOrderUnchecked(final Collection<? extends T> c, final int fromIndex, final int toIndex, final int size, final int n,
+            final Comparator<? super T> comparator) {
+        if (n >= toIndex - fromIndex) {
+            if (fromIndex == 0 && toIndex == size) {
                 return new ArrayList<>(c);
+            } else if (c instanceof List && c instanceof RandomAccess) {
+                final List<? extends T> list = (List<? extends T>) c;
+                final List<T> res = new ArrayList<>(toIndex - fromIndex);
+
+                for (int i = fromIndex; i < toIndex; i++) {
+                    res.add(list.get(i));
+                }
+
+                return res;
             } else {
                 final List<T> res = new ArrayList<>(toIndex - fromIndex);
                 final Iterator<? extends T> iter = c.iterator();
@@ -31078,7 +33650,9 @@ public final class N extends CommonUtil {
 
         // Once the heap is full, compare against the raw value (exactly what indexedComparator does) so that
         // an Indexed wrapper is only allocated for elements that actually enter the heap.
-        if (c instanceof List && c instanceof RandomAccess) {
+        // Owner decision 2026-11-28 (do not change): r162 behaviour. A collection modified during the call is unsupported caller
+        // misuse (input-stability contract), so there is no shrink handling here (it was added in review and rolled back).
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
             final List<T> list = (List<T>) c;
             T e = null;
 
@@ -31095,15 +33669,12 @@ public final class N extends CommonUtil {
                 }
             }
         } else {
-            final Iterator<? extends T> iter = c.iterator();
+            // Positioned at fromIndex directly (see InternalUtil.iteratorFrom), not by walking over the leading elements.
+            final Iterator<? extends T> iter = InternalUtil.iteratorFrom(c, fromIndex);
             T e = null;
 
-            for (int i = 0; i < toIndex && iter.hasNext(); i++) {
+            for (int i = fromIndex; i < toIndex && iter.hasNext(); i++) {
                 e = iter.next();
-
-                if (i < fromIndex) {
-                    continue;
-                }
 
                 if (heap.size() >= n) {
                     if (comparator.compare(heap.peek().value(), e) < 0) {
@@ -31127,6 +33698,15 @@ public final class N extends CommonUtil {
         }
 
         return res;
+    }
+
+    private static final Percentage[] PERCENTAGES = Percentage.values();
+    private static final int[] PERCENTAGE_MILLIONTHS = new int[PERCENTAGES.length];
+
+    static {
+        for (int i = 0; i < PERCENTAGES.length; i++) {
+            PERCENTAGE_MILLIONTHS[i] = (int) Math.round(PERCENTAGES[i].doubleValue() * 1_000_000L);
+        }
     }
 
     /**
@@ -31163,13 +33743,11 @@ public final class N extends CommonUtil {
         checkArgNotEmpty(sortedArray, THE_SPECIFIED_SORTED_ARRAY_CANNOT_BE_NULL_OR_EMPTY); //NOSONAR
 
         final int len = sortedArray.length;
+        final int count = PERCENTAGES.length;
+        final Map<Percentage, Character> m = new EnumMap<>(Percentage.class);
 
-        final Map<Percentage, Character> m = newLinkedHashMap(Percentage.values().length);
-
-        for (final Percentage p : Percentage.values()) {
-            final int index = percentileIndex(len, p);
-
-            m.put(p, sortedArray[index]);
+        for (int i = 0; i < count; i++) {
+            m.put(PERCENTAGES[i], sortedArray[percentileIndex(len, PERCENTAGE_MILLIONTHS[i])]);
         }
 
         return m;
@@ -31209,12 +33787,11 @@ public final class N extends CommonUtil {
         checkArgNotEmpty(sortedArray, THE_SPECIFIED_SORTED_ARRAY_CANNOT_BE_NULL_OR_EMPTY);
 
         final int len = sortedArray.length;
-        final Map<Percentage, Byte> m = newLinkedHashMap(Percentage.values().length);
+        final int count = PERCENTAGES.length;
+        final Map<Percentage, Byte> m = new EnumMap<>(Percentage.class);
 
-        for (final Percentage p : Percentage.values()) {
-            final int index = percentileIndex(len, p);
-
-            m.put(p, sortedArray[index]);
+        for (int i = 0; i < count; i++) {
+            m.put(PERCENTAGES[i], sortedArray[percentileIndex(len, PERCENTAGE_MILLIONTHS[i])]);
         }
 
         return m;
@@ -31255,12 +33832,11 @@ public final class N extends CommonUtil {
         checkArgNotEmpty(sortedArray, THE_SPECIFIED_SORTED_ARRAY_CANNOT_BE_NULL_OR_EMPTY);
 
         final int len = sortedArray.length;
-        final Map<Percentage, Short> m = newLinkedHashMap(Percentage.values().length);
+        final int count = PERCENTAGES.length;
+        final Map<Percentage, Short> m = new EnumMap<>(Percentage.class);
 
-        for (final Percentage p : Percentage.values()) {
-            final int index = percentileIndex(len, p);
-
-            m.put(p, sortedArray[index]);
+        for (int i = 0; i < count; i++) {
+            m.put(PERCENTAGES[i], sortedArray[percentileIndex(len, PERCENTAGE_MILLIONTHS[i])]);
         }
 
         return m;
@@ -31296,12 +33872,11 @@ public final class N extends CommonUtil {
         checkArgNotEmpty(sortedArray, THE_SPECIFIED_SORTED_ARRAY_CANNOT_BE_NULL_OR_EMPTY);
 
         final int len = sortedArray.length;
-        final Map<Percentage, Integer> m = newLinkedHashMap(Percentage.values().length);
+        final int count = PERCENTAGES.length;
+        final Map<Percentage, Integer> m = new EnumMap<>(Percentage.class);
 
-        for (final Percentage p : Percentage.values()) {
-            final int index = percentileIndex(len, p);
-
-            m.put(p, sortedArray[index]);
+        for (int i = 0; i < count; i++) {
+            m.put(PERCENTAGES[i], sortedArray[percentileIndex(len, PERCENTAGE_MILLIONTHS[i])]);
         }
 
         return m;
@@ -31341,12 +33916,11 @@ public final class N extends CommonUtil {
         checkArgNotEmpty(sortedArray, THE_SPECIFIED_SORTED_ARRAY_CANNOT_BE_NULL_OR_EMPTY);
 
         final int len = sortedArray.length;
-        final Map<Percentage, Long> m = newLinkedHashMap(Percentage.values().length);
+        final int count = PERCENTAGES.length;
+        final Map<Percentage, Long> m = new EnumMap<>(Percentage.class);
 
-        for (final Percentage p : Percentage.values()) {
-            final int index = percentileIndex(len, p);
-
-            m.put(p, sortedArray[index]);
+        for (int i = 0; i < count; i++) {
+            m.put(PERCENTAGES[i], sortedArray[percentileIndex(len, PERCENTAGE_MILLIONTHS[i])]);
         }
 
         return m;
@@ -31391,12 +33965,11 @@ public final class N extends CommonUtil {
         checkArgNotEmpty(sortedArray, THE_SPECIFIED_SORTED_ARRAY_CANNOT_BE_NULL_OR_EMPTY);
 
         final int len = sortedArray.length;
-        final Map<Percentage, Float> m = newLinkedHashMap(Percentage.values().length);
+        final int count = PERCENTAGES.length;
+        final Map<Percentage, Float> m = new EnumMap<>(Percentage.class);
 
-        for (final Percentage p : Percentage.values()) {
-            final int index = percentileIndex(len, p);
-
-            m.put(p, sortedArray[index]);
+        for (int i = 0; i < count; i++) {
+            m.put(PERCENTAGES[i], sortedArray[percentileIndex(len, PERCENTAGE_MILLIONTHS[i])]);
         }
 
         return m;
@@ -31443,12 +34016,11 @@ public final class N extends CommonUtil {
         checkArgNotEmpty(sortedArray, THE_SPECIFIED_SORTED_ARRAY_CANNOT_BE_NULL_OR_EMPTY);
 
         final int len = sortedArray.length;
-        final Map<Percentage, Double> m = newLinkedHashMap(Percentage.values().length);
+        final int count = PERCENTAGES.length;
+        final Map<Percentage, Double> m = new EnumMap<>(Percentage.class);
 
-        for (final Percentage p : Percentage.values()) {
-            final int index = percentileIndex(len, p);
-
-            m.put(p, sortedArray[index]);
+        for (int i = 0; i < count; i++) {
+            m.put(PERCENTAGES[i], sortedArray[percentileIndex(len, PERCENTAGE_MILLIONTHS[i])]);
         }
 
         return m;
@@ -31497,12 +34069,11 @@ public final class N extends CommonUtil {
         checkArgNotEmpty(sortedArray, THE_SPECIFIED_SORTED_ARRAY_CANNOT_BE_NULL_OR_EMPTY);
 
         final int len = sortedArray.length;
-        final Map<Percentage, T> m = newLinkedHashMap(Percentage.values().length);
+        final int count = PERCENTAGES.length;
+        final Map<Percentage, T> m = new EnumMap<>(Percentage.class);
 
-        for (final Percentage p : Percentage.values()) {
-            final int index = percentileIndex(len, p);
-
-            m.put(p, sortedArray[index]);
+        for (int i = 0; i < count; i++) {
+            m.put(PERCENTAGES[i], sortedArray[percentileIndex(len, PERCENTAGE_MILLIONTHS[i])]);
         }
 
         return m;
@@ -31517,8 +34088,9 @@ public final class N extends CommonUtil {
      * ordering of its elements (or custom comparator used during sorting). Use
      * {@link java.util.Collections#sort(List)} if elements implement {@link Comparable}.</p>
      *
-     * <p><b>Performance note:</b> This method uses indexed access via {@link List#get(int)}.
-     * For optimal performance, use list implementations with O(1) random access like {@link java.util.ArrayList}.</p>
+     * <p><b>Performance note:</b> Random-access lists (such as {@link java.util.ArrayList}) are sampled in O(1) per
+     * percentile via {@link List#get(int)}, while sequential lists (such as {@link java.util.LinkedList}) are traversed
+     * in a single forward pass.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -31554,22 +34126,36 @@ public final class N extends CommonUtil {
         checkArgNotEmpty(sortedList, THE_SPECIFIED_SORTED_LIST_CANNOT_BE_NULL_OR_EMPTY);
 
         final int size = sortedList.size();
-        final Map<Percentage, T> m = newLinkedHashMap(Percentage.values().length);
+        final int count = PERCENTAGES.length;
+        final Map<Percentage, T> m = new EnumMap<>(Percentage.class);
 
-        for (final Percentage p : Percentage.values()) {
-            final int index = percentileIndex(size, p);
+        if (sortedList instanceof RandomAccess) {
+            for (int i = 0; i < count; i++) {
+                m.put(PERCENTAGES[i], sortedList.get(percentileIndex(size, PERCENTAGE_MILLIONTHS[i])));
+            }
+        } else {
+            final Iterator<T> iter = sortedList.iterator();
+            int currentIdx = -1;
+            T currentVal = null;
 
-            m.put(p, sortedList.get(index));
+            for (int i = 0; i < count; i++) {
+                final int index = percentileIndex(size, PERCENTAGE_MILLIONTHS[i]);
+
+                while (currentIdx < index) {
+                    currentVal = iter.next();
+                    currentIdx++;
+                }
+
+                m.put(PERCENTAGES[i], currentVal);
+            }
         }
 
         return m;
     }
 
-    @SuppressWarnings("cast")
-    private static int percentileIndex(final int length, final Percentage percentage) {
-        // Every enum value is an exact multiple of one millionth. Scale before multiplying
-        // to avoid flooring a binary approximation just below an integer boundary.
-        final long millionths = Math.round(percentage.doubleValue() * 1_000_000L);
+    private static int percentileIndex(final int length, final int millionths) {
+        // Every enum value is an exact multiple of one millionth, precomputed in PERCENTAGE_MILLIONTHS.
+        // Scale before multiplying to avoid flooring a binary approximation just below an integer boundary.
         return (int) Math.min((long) length * millionths / 1_000_000L, length - 1L);
     }
 
@@ -31605,7 +34191,10 @@ public final class N extends CommonUtil {
         final long reserved = Math.min(Math.max(recent, overall), Math.max(2L * len, range >>> 1));
         final long target = recent == overall ? reserved : reserved + 16 + (reserved >>> 6);
 
-        return (int) Math.min(upper, Math.max(target, len + (len >>> 3)));
+        // (long) before the add: `len + (len >>> 3)` in int arithmetic overflows to a negative value once len exceeds
+        // about 1.9 billion, and that minimum-growth floor then lost to `target`; in long it is exact and `upper`
+        // still caps the result at what the rest of the range can add.
+        return (int) Math.min(upper, Math.max(target, (long) len + (len >>> 3)));
     }
 
     /**
@@ -32433,6 +35022,8 @@ public final class N extends CommonUtil {
             return N.requireNonNull(supplier.apply(0), "supplier returned null");
         }
 
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         final C result = N.requireNonNull(supplier.apply(min(9, (toIndex - fromIndex))), "supplier returned null");
 
         if (c instanceof List && c instanceof RandomAccess) {
@@ -32698,7 +35289,41 @@ public final class N extends CommonUtil {
             return EMPTY_BOOLEAN_ARRAY;
         }
 
-        return mapToBoolean(c, 0, c.size(), mapper);
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<? extends T> list = (List<? extends T>) c;
+            final int size = list.size();
+
+            if (size == 0) {
+                return EMPTY_BOOLEAN_ARRAY;
+            }
+
+            final boolean[] result = new boolean[size];
+
+            for (int i = 0; i < size; i++) {
+                result[i] = mapper.applyAsBoolean(list.get(i));
+            }
+
+            return result;
+        }
+
+        final int estimatedSize = c.size();
+
+        if (estimatedSize == 0) {
+            return EMPTY_BOOLEAN_ARRAY;
+        }
+
+        final boolean[] result = new boolean[estimatedSize];
+        int idx = 0;
+
+        for (final T e : c) {
+            result[idx] = mapper.applyAsBoolean(e);
+
+            if (++idx >= estimatedSize) {
+                break;
+            }
+        }
+
+        return idx == 0 ? EMPTY_BOOLEAN_ARRAY : (idx == estimatedSize ? result : copyOf(result, idx));
     }
 
     /**
@@ -32736,6 +35361,8 @@ public final class N extends CommonUtil {
             return EMPTY_BOOLEAN_ARRAY;
         }
 
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         final boolean[] result = new boolean[toIndex - fromIndex];
 
         if (c instanceof List && c instanceof RandomAccess) {
@@ -32867,7 +35494,41 @@ public final class N extends CommonUtil {
             return EMPTY_CHAR_ARRAY;
         }
 
-        return mapToChar(c, 0, c.size(), mapper);
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<? extends T> list = (List<? extends T>) c;
+            final int size = list.size();
+
+            if (size == 0) {
+                return EMPTY_CHAR_ARRAY;
+            }
+
+            final char[] result = new char[size];
+
+            for (int i = 0; i < size; i++) {
+                result[i] = mapper.applyAsChar(list.get(i));
+            }
+
+            return result;
+        }
+
+        final int estimatedSize = c.size();
+
+        if (estimatedSize == 0) {
+            return EMPTY_CHAR_ARRAY;
+        }
+
+        final char[] result = new char[estimatedSize];
+        int idx = 0;
+
+        for (final T e : c) {
+            result[idx] = mapper.applyAsChar(e);
+
+            if (++idx >= estimatedSize) {
+                break;
+            }
+        }
+
+        return idx == 0 ? EMPTY_CHAR_ARRAY : (idx == estimatedSize ? result : copyOf(result, idx));
     }
 
     /**
@@ -32905,6 +35566,8 @@ public final class N extends CommonUtil {
             return EMPTY_CHAR_ARRAY;
         }
 
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         final char[] result = new char[toIndex - fromIndex];
 
         if (c instanceof List && c instanceof RandomAccess) {
@@ -33036,7 +35699,41 @@ public final class N extends CommonUtil {
             return EMPTY_BYTE_ARRAY;
         }
 
-        return mapToByte(c, 0, c.size(), mapper);
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<? extends T> list = (List<? extends T>) c;
+            final int size = list.size();
+
+            if (size == 0) {
+                return EMPTY_BYTE_ARRAY;
+            }
+
+            final byte[] result = new byte[size];
+
+            for (int i = 0; i < size; i++) {
+                result[i] = mapper.applyAsByte(list.get(i));
+            }
+
+            return result;
+        }
+
+        final int estimatedSize = c.size();
+
+        if (estimatedSize == 0) {
+            return EMPTY_BYTE_ARRAY;
+        }
+
+        final byte[] result = new byte[estimatedSize];
+        int idx = 0;
+
+        for (final T e : c) {
+            result[idx] = mapper.applyAsByte(e);
+
+            if (++idx >= estimatedSize) {
+                break;
+            }
+        }
+
+        return idx == 0 ? EMPTY_BYTE_ARRAY : (idx == estimatedSize ? result : copyOf(result, idx));
     }
 
     /**
@@ -33074,6 +35771,8 @@ public final class N extends CommonUtil {
             return EMPTY_BYTE_ARRAY;
         }
 
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         final byte[] result = new byte[toIndex - fromIndex];
 
         if (c instanceof List && c instanceof RandomAccess) {
@@ -33205,7 +35904,41 @@ public final class N extends CommonUtil {
             return EMPTY_SHORT_ARRAY;
         }
 
-        return mapToShort(c, 0, c.size(), mapper);
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<? extends T> list = (List<? extends T>) c;
+            final int size = list.size();
+
+            if (size == 0) {
+                return EMPTY_SHORT_ARRAY;
+            }
+
+            final short[] result = new short[size];
+
+            for (int i = 0; i < size; i++) {
+                result[i] = mapper.applyAsShort(list.get(i));
+            }
+
+            return result;
+        }
+
+        final int estimatedSize = c.size();
+
+        if (estimatedSize == 0) {
+            return EMPTY_SHORT_ARRAY;
+        }
+
+        final short[] result = new short[estimatedSize];
+        int idx = 0;
+
+        for (final T e : c) {
+            result[idx] = mapper.applyAsShort(e);
+
+            if (++idx >= estimatedSize) {
+                break;
+            }
+        }
+
+        return idx == 0 ? EMPTY_SHORT_ARRAY : (idx == estimatedSize ? result : copyOf(result, idx));
     }
 
     /**
@@ -33243,6 +35976,8 @@ public final class N extends CommonUtil {
             return EMPTY_SHORT_ARRAY;
         }
 
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         final short[] result = new short[toIndex - fromIndex];
 
         if (c instanceof List && c instanceof RandomAccess) {
@@ -33374,7 +36109,41 @@ public final class N extends CommonUtil {
             return EMPTY_INT_ARRAY;
         }
 
-        return mapToInt(c, 0, c.size(), mapper);
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<? extends T> list = (List<? extends T>) c;
+            final int size = list.size();
+
+            if (size == 0) {
+                return EMPTY_INT_ARRAY;
+            }
+
+            final int[] result = new int[size];
+
+            for (int i = 0; i < size; i++) {
+                result[i] = mapper.applyAsInt(list.get(i));
+            }
+
+            return result;
+        }
+
+        final int estimatedSize = c.size();
+
+        if (estimatedSize == 0) {
+            return EMPTY_INT_ARRAY;
+        }
+
+        final int[] result = new int[estimatedSize];
+        int idx = 0;
+
+        for (final T e : c) {
+            result[idx] = mapper.applyAsInt(e);
+
+            if (++idx >= estimatedSize) {
+                break;
+            }
+        }
+
+        return idx == 0 ? EMPTY_INT_ARRAY : (idx == estimatedSize ? result : copyOf(result, idx));
     }
 
     /**
@@ -33412,6 +36181,8 @@ public final class N extends CommonUtil {
             return EMPTY_INT_ARRAY;
         }
 
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         final int[] result = new int[toIndex - fromIndex];
 
         if (c instanceof List && c instanceof RandomAccess) {
@@ -33468,11 +36239,11 @@ public final class N extends CommonUtil {
     public static int[] mapToInt(final long[] a, final LongToIntFunction mapper) throws IllegalArgumentException {
         N.checkArgNotNull(mapper, cs.mapper);
 
-        if (a == null) {
+        if (isEmpty(a)) {
             return EMPTY_INT_ARRAY;
         }
 
-        final int len = len(a);
+        final int len = a.length;
         final int[] result = new int[len];
 
         for (int i = 0; i < len; i++) {
@@ -33503,11 +36274,11 @@ public final class N extends CommonUtil {
     public static int[] mapToInt(final double[] a, final DoubleToIntFunction mapper) throws IllegalArgumentException {
         N.checkArgNotNull(mapper, cs.mapper);
 
-        if (a == null) {
+        if (isEmpty(a)) {
             return EMPTY_INT_ARRAY;
         }
 
-        final int len = len(a);
+        final int len = a.length;
         final int[] result = new int[len];
 
         for (int i = 0; i < len; i++) {
@@ -33613,7 +36384,41 @@ public final class N extends CommonUtil {
             return EMPTY_LONG_ARRAY;
         }
 
-        return mapToLong(c, 0, c.size(), mapper);
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<? extends T> list = (List<? extends T>) c;
+            final int size = list.size();
+
+            if (size == 0) {
+                return EMPTY_LONG_ARRAY;
+            }
+
+            final long[] result = new long[size];
+
+            for (int i = 0; i < size; i++) {
+                result[i] = mapper.applyAsLong(list.get(i));
+            }
+
+            return result;
+        }
+
+        final int estimatedSize = c.size();
+
+        if (estimatedSize == 0) {
+            return EMPTY_LONG_ARRAY;
+        }
+
+        final long[] result = new long[estimatedSize];
+        int idx = 0;
+
+        for (final T e : c) {
+            result[idx] = mapper.applyAsLong(e);
+
+            if (++idx >= estimatedSize) {
+                break;
+            }
+        }
+
+        return idx == 0 ? EMPTY_LONG_ARRAY : (idx == estimatedSize ? result : copyOf(result, idx));
     }
 
     /**
@@ -33651,6 +36456,8 @@ public final class N extends CommonUtil {
             return EMPTY_LONG_ARRAY;
         }
 
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         final long[] result = new long[toIndex - fromIndex];
 
         if (c instanceof List && c instanceof RandomAccess) {
@@ -33707,11 +36514,11 @@ public final class N extends CommonUtil {
     public static long[] mapToLong(final int[] a, final IntToLongFunction mapper) throws IllegalArgumentException {
         N.checkArgNotNull(mapper, cs.mapper);
 
-        if (a == null) {
+        if (isEmpty(a)) {
             return EMPTY_LONG_ARRAY;
         }
 
-        final int len = len(a);
+        final int len = a.length;
         final long[] result = new long[len];
 
         for (int i = 0; i < len; i++) {
@@ -33742,11 +36549,11 @@ public final class N extends CommonUtil {
     public static long[] mapToLong(final double[] a, final DoubleToLongFunction mapper) throws IllegalArgumentException {
         N.checkArgNotNull(mapper, cs.mapper);
 
-        if (a == null) {
+        if (isEmpty(a)) {
             return EMPTY_LONG_ARRAY;
         }
 
-        final int len = len(a);
+        final int len = a.length;
         final long[] result = new long[len];
 
         for (int i = 0; i < len; i++) {
@@ -33852,7 +36659,41 @@ public final class N extends CommonUtil {
             return EMPTY_FLOAT_ARRAY;
         }
 
-        return mapToFloat(c, 0, c.size(), mapper);
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<? extends T> list = (List<? extends T>) c;
+            final int size = list.size();
+
+            if (size == 0) {
+                return EMPTY_FLOAT_ARRAY;
+            }
+
+            final float[] result = new float[size];
+
+            for (int i = 0; i < size; i++) {
+                result[i] = mapper.applyAsFloat(list.get(i));
+            }
+
+            return result;
+        }
+
+        final int estimatedSize = c.size();
+
+        if (estimatedSize == 0) {
+            return EMPTY_FLOAT_ARRAY;
+        }
+
+        final float[] result = new float[estimatedSize];
+        int idx = 0;
+
+        for (final T e : c) {
+            result[idx] = mapper.applyAsFloat(e);
+
+            if (++idx >= estimatedSize) {
+                break;
+            }
+        }
+
+        return idx == 0 ? EMPTY_FLOAT_ARRAY : (idx == estimatedSize ? result : copyOf(result, idx));
     }
 
     /**
@@ -33890,6 +36731,8 @@ public final class N extends CommonUtil {
             return EMPTY_FLOAT_ARRAY;
         }
 
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         final float[] result = new float[toIndex - fromIndex];
 
         if (c instanceof List && c instanceof RandomAccess) {
@@ -34021,7 +36864,41 @@ public final class N extends CommonUtil {
             return EMPTY_DOUBLE_ARRAY;
         }
 
-        return mapToDouble(c, 0, c.size(), mapper);
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<? extends T> list = (List<? extends T>) c;
+            final int size = list.size();
+
+            if (size == 0) {
+                return EMPTY_DOUBLE_ARRAY;
+            }
+
+            final double[] result = new double[size];
+
+            for (int i = 0; i < size; i++) {
+                result[i] = mapper.applyAsDouble(list.get(i));
+            }
+
+            return result;
+        }
+
+        final int estimatedSize = c.size();
+
+        if (estimatedSize == 0) {
+            return EMPTY_DOUBLE_ARRAY;
+        }
+
+        final double[] result = new double[estimatedSize];
+        int idx = 0;
+
+        for (final T e : c) {
+            result[idx] = mapper.applyAsDouble(e);
+
+            if (++idx >= estimatedSize) {
+                break;
+            }
+        }
+
+        return idx == 0 ? EMPTY_DOUBLE_ARRAY : (idx == estimatedSize ? result : copyOf(result, idx));
     }
 
     /**
@@ -34059,6 +36936,8 @@ public final class N extends CommonUtil {
             return EMPTY_DOUBLE_ARRAY;
         }
 
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         final double[] result = new double[toIndex - fromIndex];
 
         if (c instanceof List && c instanceof RandomAccess) {
@@ -34116,11 +36995,11 @@ public final class N extends CommonUtil {
     public static double[] mapToDouble(final int[] a, final IntToDoubleFunction mapper) throws IllegalArgumentException {
         N.checkArgNotNull(mapper, cs.mapper);
 
-        if (a == null) {
+        if (isEmpty(a)) {
             return EMPTY_DOUBLE_ARRAY;
         }
 
-        final int len = len(a);
+        final int len = a.length;
         final double[] result = new double[len];
 
         for (int i = 0; i < len; i++) {
@@ -34152,11 +37031,11 @@ public final class N extends CommonUtil {
     public static double[] mapToDouble(final long[] a, final LongToDoubleFunction mapper) throws IllegalArgumentException {
         N.checkArgNotNull(mapper, cs.mapper);
 
-        if (a == null) {
+        if (isEmpty(a)) {
             return EMPTY_DOUBLE_ARRAY;
         }
 
-        final int len = len(a);
+        final int len = a.length;
         final double[] result = new double[len];
 
         for (int i = 0; i < len; i++) {
@@ -34373,6 +37252,8 @@ public final class N extends CommonUtil {
             return N.requireNonNull(supplier.apply(0), "supplier returned null");
         }
 
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         final C result = N.requireNonNull(supplier.apply(toIndex - fromIndex), "supplier returned null");
 
         if (c instanceof List && c instanceof RandomAccess) {
@@ -34424,7 +37305,7 @@ public final class N extends CommonUtil {
     public static <T, R> List<R> map(final Iterable<? extends T> c, final Function<? super T, ? extends R> mapper) throws IllegalArgumentException {
         N.checkArgNotNull(mapper, cs.mapper);
 
-        return map(c, mapper, IntFunctions.ofList());
+        return map(c, mapper, N::newDefaultResultList);
     }
 
     /**
@@ -34776,6 +37657,8 @@ public final class N extends CommonUtil {
 
         final int len = initSizeForFlatMap(toIndex - fromIndex);
         final C result = N.requireNonNull(supplier.apply(len), "supplier returned null");
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         Collection<? extends R> mr = null;
 
         if (c instanceof List && c instanceof RandomAccess) {
@@ -34835,7 +37718,7 @@ public final class N extends CommonUtil {
             throws IllegalArgumentException {
         N.checkArgNotNull(mapper, cs.mapper);
 
-        return flatMap(c, mapper, IntFunctions.ofList());
+        return flatMap(c, mapper, (IntFunction<List<R>>) N::newDefaultResultList);
     }
 
     /**
@@ -35116,7 +37999,7 @@ public final class N extends CommonUtil {
         N.checkArgNotNull(mapper, cs.mapper);
         N.checkArgNotNull(secondMapper, cs.secondMapper);
 
-        return flatMap(c, mapper, secondMapper, IntFunctions.ofList());
+        return flatMap(c, mapper, secondMapper, N::newDefaultResultList);
     }
 
     /**
@@ -35305,17 +38188,24 @@ public final class N extends CommonUtil {
         N.checkArgNotNull(filter, cs.filter);
 
         if (isEmpty(a)) {
-            return new ArrayList<>(0);
+            return new ArrayList<>();
         }
 
-        final List<T> result = new ArrayList<>(min(9, len(a)));
+        final int len = a.length;
+        int idx = 0;
 
-        for (final T e : a) {
-            if (filter.test(e)) {
-                result.add(e);
-            } else {
-                break;
-            }
+        while (idx < len && filter.test(a[idx])) {
+            idx++;
+        }
+
+        if (idx == 0) {
+            return new ArrayList<>();
+        }
+
+        final List<T> result = new ArrayList<>(idx);
+
+        for (int i = 0; i < idx; i++) {
+            result.add(a[i]);
         }
 
         return result;
@@ -35345,10 +38235,32 @@ public final class N extends CommonUtil {
         N.checkArgNotNull(filter, cs.filter);
 
         if (isEmptyCollection(c)) {
-            return new ArrayList<>(0);
+            return new ArrayList<>();
         }
 
-        final List<T> result = new ArrayList<>(min(9, getSizeOrDefault(c, 0)));
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<? extends T> list = (List<? extends T>) c;
+            final int len = list.size();
+            int idx = 0;
+
+            while (idx < len && filter.test(list.get(idx))) {
+                idx++;
+            }
+
+            if (idx == 0) {
+                return new ArrayList<>();
+            }
+
+            final List<T> result = new ArrayList<>(idx);
+
+            for (int i = 0; i < idx; i++) {
+                result.add(list.get(i));
+            }
+
+            return result;
+        }
+
+        final List<T> result = new ArrayList<>();
 
         for (final T e : c) {
             if (filter.test(e)) {
@@ -35429,17 +38341,24 @@ public final class N extends CommonUtil {
         N.checkArgNotNull(filter, cs.filter);
 
         if (isEmpty(a)) {
-            return new ArrayList<>(0);
+            return new ArrayList<>();
         }
 
-        final List<T> result = new ArrayList<>(min(9, len(a)));
+        final int len = a.length;
+        int idx = 0;
 
-        for (final T e : a) {
-            result.add(e);
+        while (idx < len) {
+            final boolean matched = filter.test(a[idx++]);
 
-            if (!filter.test(e)) {
+            if (!matched) {
                 break;
             }
+        }
+
+        final List<T> result = new ArrayList<>(idx);
+
+        for (int i = 0; i < idx; i++) {
+            result.add(a[i]);
         }
 
         return result;
@@ -35469,10 +38388,36 @@ public final class N extends CommonUtil {
         N.checkArgNotNull(filter, cs.filter);
 
         if (isEmptyCollection(c)) {
-            return new ArrayList<>(0);
+            return new ArrayList<>();
         }
 
-        final List<T> result = new ArrayList<>(min(9, getSizeOrDefault(c, 0)));
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<? extends T> list = (List<? extends T>) c;
+            final int len = list.size();
+            int idx = 0;
+
+            while (idx < len) {
+                final boolean matched = filter.test(list.get(idx++));
+
+                if (!matched) {
+                    break;
+                }
+            }
+
+            if (idx == 0) {
+                return new ArrayList<>();
+            }
+
+            final List<T> result = new ArrayList<>(idx);
+
+            for (int i = 0; i < idx; i++) {
+                result.add(list.get(i));
+            }
+
+            return result;
+        }
+
+        final List<T> result = new ArrayList<>();
 
         for (final T e : c) {
             result.add(e);
@@ -35595,10 +38540,34 @@ public final class N extends CommonUtil {
         N.checkArgNotNull(filter, cs.filter);
 
         if (isEmptyCollection(c)) {
-            return new ArrayList<>(0);
+            return new ArrayList<>();
         }
 
-        return dropWhile(c.iterator(), filter, new ArrayList<>(min(9, getSizeOrDefault(c, 0))));
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<? extends T> list = (List<? extends T>) c;
+            final int len = list.size();
+            int idx = 0;
+
+            while (idx < len && filter.test(list.get(idx))) {
+                idx++;
+            }
+
+            final int remaining = len - idx;
+
+            if (remaining == 0) {
+                return new ArrayList<>();
+            }
+
+            final List<T> result = new ArrayList<>(remaining);
+
+            while (idx < len) {
+                result.add(list.get(idx++));
+            }
+
+            return result;
+        }
+
+        return dropWhile(c.iterator(), filter, new ArrayList<>());
     }
 
     /**
@@ -35664,7 +38633,7 @@ public final class N extends CommonUtil {
      *
      * <p><b>Note:</b> {@code skipUntil(a, filter)} is exactly equivalent to {@code dropWhile(a, filter.negate())};
      * it drops the leading run of elements that do <i>not</i> match {@code filter} and keeps everything from the
-     * first matching element onward.
+     * first matching element onward.</p>
      *
      * @param <T> the type of elements in the array
      * @param a the array of values
@@ -35713,7 +38682,7 @@ public final class N extends CommonUtil {
      *
      * <p><b>Note:</b> {@code skipUntil(c, filter)} is exactly equivalent to {@code dropWhile(c, filter.negate())};
      * it drops the leading run of elements that do <i>not</i> match {@code filter} and keeps everything from the
-     * first matching element onward.
+     * first matching element onward.</p>
      *
      * @param <T> the type of elements in the iterable
      * @param c the iterable of values
@@ -35728,10 +38697,34 @@ public final class N extends CommonUtil {
         N.checkArgNotNull(filter, cs.filter);
 
         if (isEmptyCollection(c)) {
-            return new ArrayList<>(0);
+            return new ArrayList<>();
         }
 
-        return skipUntil(c.iterator(), filter, new ArrayList<>(min(9, getSizeOrDefault(c, 0))));
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<? extends T> list = (List<? extends T>) c;
+            final int len = list.size();
+            int idx = 0;
+
+            while (idx < len && !filter.test(list.get(idx))) {
+                idx++;
+            }
+
+            final int remaining = len - idx;
+
+            if (remaining == 0) {
+                return new ArrayList<>();
+            }
+
+            final List<T> result = new ArrayList<>(remaining);
+
+            while (idx < len) {
+                result.add(list.get(idx++));
+            }
+
+            return result;
+        }
+
+        return skipUntil(c.iterator(), filter, new ArrayList<>());
     }
 
     /**
@@ -35749,7 +38742,7 @@ public final class N extends CommonUtil {
      *
      * <p><b>Note:</b> {@code skipUntil(iter, filter)} is exactly equivalent to {@code dropWhile(iter, filter.negate())};
      * it drops the leading run of elements that do <i>not</i> match {@code filter} and keeps everything from the
-     * first matching element onward.
+     * first matching element onward.</p>
      *
      * @param <T> the type of elements in the iterator
      * @param iterator the iterator of values
@@ -36156,6 +39149,10 @@ public final class N extends CommonUtil {
         return min(9, getSizeOrDefault(c, 0));
     }
 
+    private static <R> List<R> newDefaultResultList(final int sizeHint) {
+        return sizeHint <= 0 ? new ArrayList<>() : new ArrayList<>(sizeHint);
+    }
+
     /**
      * Result-list factory of the default-list mapAndFilter / filterAndMap / flatMapAndFilter / filterAndFlatMap overloads.
      * Their size hint is half the input size; capping it (as {@link #getMinSize(Iterable)} does for filter) keeps an empty
@@ -36165,7 +39162,7 @@ public final class N extends CommonUtil {
      * @return a new, empty {@code ArrayList}
      */
     private static <R> List<R> newSparseResultList(final int sizeHint) {
-        return new ArrayList<>(min(9, sizeHint));
+        return sizeHint <= 0 ? new ArrayList<>() : new ArrayList<>(min(9, sizeHint));
     }
 
     private static int initSizeForFlatMap(final Iterable<?> c) {
@@ -36415,7 +39412,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array containing only unique elements, removing all duplicates (preserves order of first occurrence).
-     * <br />
+     * <br>
      * Note: duplicates are detected with {@code Float.equals} semantics (equivalently
      * {@code Float.compare(a, b) == 0}), not {@code ==}: {@code NaN} counts as a duplicate of {@code NaN} (for every
      * NaN bit pattern), while {@code 0.0f} and {@code -0.0f} are kept as two distinct values.
@@ -36437,7 +39434,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array containing only unique elements from the specified range, removing all duplicates (preserves order of first occurrence).
-     * <br />
+     * <br>
      * Note: duplicates are detected with {@code Float.equals} semantics (equivalently
      * {@code Float.compare(a, b) == 0}), not {@code ==}: {@code NaN} counts as a duplicate of {@code NaN} (for every
      * NaN bit pattern), while {@code 0.0f} and {@code -0.0f} are kept as two distinct values.
@@ -36462,7 +39459,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array containing only unique elements, removing all duplicates (preserves order of first occurrence).
-     * <br />
+     * <br>
      * Note: duplicates are detected with {@code Double.equals} semantics (equivalently
      * {@code Double.compare(a, b) == 0}), not {@code ==}: {@code NaN} counts as a duplicate of {@code NaN} (for every
      * NaN bit pattern), while {@code 0.0d} and {@code -0.0d} are kept as two distinct values.
@@ -36484,7 +39481,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new array containing only unique elements from the specified range, removing all duplicates (preserves order of first occurrence).
-     * <br />
+     * <br>
      * Note: duplicates are detected with {@code Double.equals} semantics (equivalently
      * {@code Double.compare(a, b) == 0}), not {@code ==}: {@code NaN} counts as a duplicate of {@code NaN} (for every
      * NaN bit pattern), while {@code 0.0d} and {@code -0.0d} are kept as two distinct values.
@@ -36509,7 +39506,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new list containing only unique elements, removing all duplicates (preserves order of first occurrence).
-     * <br />
+     * <br>
      * Note: uniqueness is determined by {@code hashCode()}/{@code equals()}, except that array-typed elements are
      * compared by deep content - two arrays with equal contents count as duplicates.
      *
@@ -36536,7 +39533,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new list containing only unique elements from the specified range, removing all duplicates (preserves order of first occurrence).
-     * <br />
+     * <br>
      * Note: uniqueness is determined by {@code hashCode()}/{@code equals()}, except that array-typed elements are
      * compared by deep content - two arrays with equal contents count as duplicates.
      *
@@ -36551,7 +39548,7 @@ public final class N extends CommonUtil {
      * @param a the array
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
-     * @return a new list containing only the unique elements from the range (empty if array is {@code null}/empty or range is empty)
+     * @return a new list containing only the unique elements from the range (empty if the range is empty)
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > a.length || fromIndex > toIndex} (a {@code null} array is treated as length 0)
      * @see #distinct(Object[])
      * @see #distinctBy(Object[], int, int, Function)
@@ -36578,7 +39575,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new list containing only unique elements from the specified range, removing all duplicates (preserves order of first occurrence).
-     * <br />
+     * <br>
      * Note: uniqueness is determined by {@code hashCode()}/{@code equals()}, except that array-typed elements are
      * compared by deep content - two arrays with equal contents count as duplicates.
      *
@@ -36593,7 +39590,7 @@ public final class N extends CommonUtil {
      * @param c the collection
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
-     * @return a new list containing only the unique elements from the range (empty if collection is {@code null}/empty or range is empty)
+     * @return a new list containing only the unique elements from the range (empty if the range is empty)
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > c.size() || fromIndex > toIndex} (a {@code null} collection is treated as size 0)
      * @see #distinct(Iterable)
      */
@@ -36607,6 +39604,8 @@ public final class N extends CommonUtil {
         final int initCapacity = Math.min(64, (toIndex - fromIndex) / 2 + 1);
         final List<T> result = new ArrayList<>(initCapacity);
         final Set<Object> set = newHashSet(initCapacity);
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         T e = null;
 
         if (c instanceof List && c instanceof RandomAccess) {
@@ -36640,7 +39639,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new list containing only unique elements, removing all duplicates (preserves order of first occurrence).
-     * <br />
+     * <br>
      * Note: uniqueness is determined by {@code hashCode()}/{@code equals()}, except that array-typed elements are
      * compared by deep content - two arrays with equal contents count as duplicates.
      *
@@ -36660,26 +39659,38 @@ public final class N extends CommonUtil {
     public static <T> List<T> distinct(final Iterable<? extends T> c) {
         if (isEmptyCollection(c)) {
             return new ArrayList<>();
-        } else if (c instanceof Collection) {
-            final Collection<T> coll = (Collection<T>) c;
-            return distinct(coll, 0, coll.size());
-        } else {
-            final List<T> result = new ArrayList<>();
-            final Set<Object> set = new HashSet<>();
+        }
 
-            for (final T e : c) {
-                if (set.add(hashKey(e))) {
-                    result.add(e);
-                }
+        final List<T> result;
+        final Set<Object> set;
+
+        if (c instanceof Collection) {
+            final int size = ((Collection<?>) c).size();
+
+            if (size == 0) {
+                return new ArrayList<>();
             }
 
-            return result;
+            final int initCapacity = Math.min(64, size / 2 + 1);
+            result = new ArrayList<>(initCapacity);
+            set = newHashSet(initCapacity);
+        } else {
+            result = new ArrayList<>();
+            set = new HashSet<>();
         }
+
+        for (final T e : c) {
+            if (set.add(hashKey(e))) {
+                result.add(e);
+            }
+        }
+
+        return result;
     }
 
     /**
      * Returns a new list containing only unique elements, removing all duplicates (preserves order of first occurrence).
-     * <br />
+     * <br>
      * Note: uniqueness is determined by {@code hashCode()}/{@code equals()}, except that array-typed elements are
      * compared by deep content - two arrays with equal contents count as duplicates.
      *
@@ -36704,7 +39715,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new list containing only elements with unique keys extracted by the given function (preserves order of first occurrence).
-     * <br />
+     * <br>
      * Note: key uniqueness is determined by {@code hashCode()}/{@code equals()}, except that array-typed keys are
      * compared by deep content - two key arrays with equal contents count as the same key.
      *
@@ -36735,7 +39746,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new list containing only elements from the specified range with unique keys extracted by the given function (preserves order of first occurrence).
-     * <br />
+     * <br>
      * Note: key uniqueness is determined by {@code hashCode()}/{@code equals()}, except that array-typed keys are
      * compared by deep content - two key arrays with equal contents count as the same key.
      *
@@ -36751,7 +39762,7 @@ public final class N extends CommonUtil {
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
      * @param keyExtractor the function to extract the comparison key from each element
-     * @return a new list containing elements with unique keys from the range (empty if array is {@code null}/empty or range is empty)
+     * @return a new list containing elements with unique keys from the range (empty if the range is empty)
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > a.length || fromIndex > toIndex} (a {@code null} array is treated as length 0)
      * @throws IllegalArgumentException if {@code keyExtractor} is {@code null}.
      * @see #distinctBy(Object[], Function)
@@ -36780,7 +39791,7 @@ public final class N extends CommonUtil {
 
     /**
      * Selects the first element for each unique extracted key and adds it to the collection created by the supplier. The supplied collection determines result order and may coalesce elements under its own membership rules.
-     * <br />
+     * <br>
      * Note: key uniqueness is determined by {@code hashCode()}/{@code equals()}, except that array-typed keys are
      * compared by deep content - two key arrays with equal contents count as the same key.
      *
@@ -36824,7 +39835,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new list containing only elements from the specified range with unique keys extracted by the given function (preserves order of first occurrence).
-     * <br />
+     * <br>
      * Note: key uniqueness is determined by {@code hashCode()}/{@code equals()}, except that array-typed keys are
      * compared by deep content - two key arrays with equal contents count as the same key.
      *
@@ -36840,7 +39851,7 @@ public final class N extends CommonUtil {
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
      * @param keyExtractor the function to extract the comparison key from each element
-     * @return a new list containing elements with unique keys from the range (empty if collection is {@code null}/empty or range is empty)
+     * @return a new list containing elements with unique keys from the range (empty if the range is empty)
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > c.size() || fromIndex > toIndex} (a {@code null} collection is treated as size 0)
      * @throws IllegalArgumentException if {@code keyExtractor} is {@code null}.
      * @see #distinctBy(Iterable, Function)
@@ -36857,6 +39868,8 @@ public final class N extends CommonUtil {
         final int initCapacity = Math.min(64, (toIndex - fromIndex) / 2 + 1);
         final List<T> result = new ArrayList<>(initCapacity);
         final Set<Object> set = newHashSet(initCapacity);
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         T e = null;
 
         if (c instanceof List && c instanceof RandomAccess) {
@@ -36890,7 +39903,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new list containing only elements with unique keys extracted by the given function (preserves order of first occurrence).
-     * <br />
+     * <br>
      * Note: key uniqueness is determined by {@code hashCode()}/{@code equals()}, except that array-typed keys are
      * compared by deep content - two key arrays with equal contents count as the same key.
      *
@@ -36912,12 +39925,12 @@ public final class N extends CommonUtil {
     public static <T> List<T> distinctBy(final Iterable<? extends T> c, final Function<? super T, ?> keyExtractor) throws IllegalArgumentException {
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
 
-        return distinctBy(c, keyExtractor, size -> new ArrayList<>(Math.min(64, size)));
+        return distinctBy(c, keyExtractor, size -> size <= 0 ? new ArrayList<>() : new ArrayList<>(Math.min(64, size)));
     }
 
     /**
      * Selects the first element for each unique extracted key and adds it to the collection created by the supplier. The supplied collection determines result order and may coalesce elements under its own membership rules.
-     * <br />
+     * <br>
      * Note: key uniqueness is determined by {@code hashCode()}/{@code equals()}, except that array-typed keys are
      * compared by deep content - two key arrays with equal contents count as the same key.
      *
@@ -36949,7 +39962,7 @@ public final class N extends CommonUtil {
 
         final int size = c instanceof Collection ? ((Collection<T>) c).size() : 0;
         final C result = N.requireNonNull(supplier.apply(size), "supplier returned null");
-        final Set<Object> set = newHashSet(Math.min(64, size / 2 + 1));
+        final Set<Object> set = size <= 0 ? new HashSet<>() : newHashSet(Math.min(64, size / 2 + 1));
 
         for (final T e : c) {
             if (set.add(hashKey(keyExtractor.apply(e)))) {
@@ -36962,7 +39975,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns a new list containing only elements with unique keys extracted by the given function (preserves order of first occurrence).
-     * <br />
+     * <br>
      * Note: key uniqueness is determined by {@code hashCode()}/{@code equals()}, except that array-typed keys are
      * compared by deep content - two key arrays with equal contents count as the same key.
      *
@@ -36986,12 +39999,12 @@ public final class N extends CommonUtil {
     public static <T> List<T> distinctBy(final Iterator<? extends T> iterator, final Function<? super T, ?> keyExtractor) throws IllegalArgumentException {
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
 
-        return distinctBy(iterator, keyExtractor, IntFunctions.ofList());
+        return distinctBy(iterator, keyExtractor, size -> new ArrayList<>());
     }
 
     /**
      * Selects the first element for each unique extracted key and adds it to the collection created by the supplier. The supplied collection determines result order and may coalesce elements under its own membership rules.
-     * <br />
+     * <br>
      * Note: key uniqueness is determined by {@code hashCode()}/{@code equals()}, except that array-typed keys are
      * compared by deep content - two key arrays with equal contents count as the same key.
      *
@@ -37366,7 +40379,7 @@ public final class N extends CommonUtil {
      * @param atLeast the minimum number of matches required (inclusive)
      * @param atMost the maximum number of matches allowed (inclusive)
      * @param filter the predicate to test each element
-     * @return {@code true} if match count is within the range ({@code true} if array is empty and {@code atLeast} is 0)
+     * @return {@code true} if match count is within the range ({@code true} if array is {@code null} or empty and {@code atLeast} is 0)
      * @throws IllegalArgumentException if {@code atLeast} &lt; 0 || {@code atMost} &lt; 0 || {@code atLeast} &gt;
      *         {@code atMost}, or if {@code filter} is {@code null}.
      * @see #allMatch(Object[], Predicate)
@@ -37415,7 +40428,7 @@ public final class N extends CommonUtil {
      * @param atLeast the minimum number of matches required (inclusive)
      * @param atMost the maximum number of matches allowed (inclusive)
      * @param filter the predicate to test each element
-     * @return {@code true} if match count is within the range ({@code true} if iterable is empty and {@code atLeast} is 0)
+     * @return {@code true} if match count is within the range ({@code true} if iterable is {@code null} or empty and {@code atLeast} is 0)
      * @throws IllegalArgumentException if {@code atLeast} &lt; 0 || {@code atMost} &lt; 0 || {@code atLeast} &gt;
      *         {@code atMost}, or if {@code filter} is {@code null}.
      * @see #allMatch(Iterable, Predicate)
@@ -37460,7 +40473,7 @@ public final class N extends CommonUtil {
      * @param atLeast the minimum number of matches required (inclusive)
      * @param atMost the maximum number of matches allowed (inclusive)
      * @param filter the predicate to test each element
-     * @return {@code true} if match count is within the range ({@code true} if iterator is empty and {@code atLeast} is 0)
+     * @return {@code true} if match count is within the range ({@code true} if iterator is {@code null} or empty and {@code atLeast} is 0)
      * @throws IllegalArgumentException if {@code atLeast} &lt; 0 || {@code atMost} &lt; 0 || {@code atLeast} &gt;
      *         {@code atMost}, or if {@code filter} is {@code null}.
      * @see #allMatch(Iterator, Predicate)
@@ -37650,8 +40663,9 @@ public final class N extends CommonUtil {
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
      * @param filter the predicate to test each element
-     * @return the number of elements in the range that match the predicate (0 if array is {@code null}/empty or range is empty)
+     * @return the number of elements in the range that match the predicate (0 if the range is empty)
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > a.length || fromIndex > toIndex}
+     *         (a {@code null} array is treated as length {@code 0})
      * @throws IllegalArgumentException if {@code filter} is {@code null}.
      * @see #count(boolean[], BooleanPredicate)
      */
@@ -37715,8 +40729,9 @@ public final class N extends CommonUtil {
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
      * @param filter the predicate to test each element
-     * @return the number of elements in the range that match the predicate (0 if array is {@code null}/empty or range is empty)
+     * @return the number of elements in the range that match the predicate (0 if the range is empty)
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > a.length || fromIndex > toIndex}
+     *         (a {@code null} array is treated as length {@code 0})
      * @throws IllegalArgumentException if {@code filter} is {@code null}.
      * @see #count(char[], CharPredicate)
      */
@@ -37780,8 +40795,9 @@ public final class N extends CommonUtil {
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
      * @param filter the predicate to test each element
-     * @return the number of elements in the range that match the predicate (0 if array is {@code null}/empty or range is empty)
+     * @return the number of elements in the range that match the predicate (0 if the range is empty)
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > a.length || fromIndex > toIndex}
+     *         (a {@code null} array is treated as length {@code 0})
      * @throws IllegalArgumentException if {@code filter} is {@code null}.
      * @see #count(byte[], BytePredicate)
      */
@@ -37845,8 +40861,9 @@ public final class N extends CommonUtil {
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
      * @param filter the predicate to test each element
-     * @return the number of elements in the range that match the predicate (0 if array is {@code null}/empty or range is empty)
+     * @return the number of elements in the range that match the predicate (0 if the range is empty)
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > a.length || fromIndex > toIndex}
+     *         (a {@code null} array is treated as length {@code 0})
      * @throws IllegalArgumentException if {@code filter} is {@code null}.
      * @see #count(short[], ShortPredicate)
      */
@@ -37910,8 +40927,9 @@ public final class N extends CommonUtil {
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
      * @param filter the predicate to test each element
-     * @return the number of elements in the range that match the predicate (0 if array is {@code null}/empty or range is empty)
+     * @return the number of elements in the range that match the predicate (0 if the range is empty)
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > a.length || fromIndex > toIndex}
+     *         (a {@code null} array is treated as length {@code 0})
      * @throws IllegalArgumentException if {@code filter} is {@code null}.
      * @see #count(int[], IntPredicate)
      */
@@ -37975,8 +40993,9 @@ public final class N extends CommonUtil {
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
      * @param filter the predicate to test each element
-     * @return the number of elements in the range that match the predicate (0 if array is {@code null}/empty or range is empty)
+     * @return the number of elements in the range that match the predicate (0 if the range is empty)
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > a.length || fromIndex > toIndex}
+     *         (a {@code null} array is treated as length {@code 0})
      * @throws IllegalArgumentException if {@code filter} is {@code null}.
      * @see #count(long[], LongPredicate)
      */
@@ -38040,8 +41059,9 @@ public final class N extends CommonUtil {
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
      * @param filter the predicate to test each element
-     * @return the number of elements in the range that match the predicate (0 if array is {@code null}/empty or range is empty)
+     * @return the number of elements in the range that match the predicate (0 if the range is empty)
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > a.length || fromIndex > toIndex}
+     *         (a {@code null} array is treated as length {@code 0})
      * @throws IllegalArgumentException if {@code filter} is {@code null}.
      * @see #count(float[], FloatPredicate)
      */
@@ -38105,8 +41125,9 @@ public final class N extends CommonUtil {
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
      * @param filter the predicate to test each element
-     * @return the number of elements in the range that match the predicate (0 if array is {@code null}/empty or range is empty)
+     * @return the number of elements in the range that match the predicate (0 if the range is empty)
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > a.length || fromIndex > toIndex}
+     *         (a {@code null} array is treated as length {@code 0})
      * @throws IllegalArgumentException if {@code filter} is {@code null}.
      * @see #count(double[], DoublePredicate)
      */
@@ -38172,8 +41193,9 @@ public final class N extends CommonUtil {
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
      * @param filter the predicate to test each element
-     * @return the number of elements within the range that match the predicate (0 if array is {@code null}/empty or range is empty)
+     * @return the number of elements within the range that match the predicate (0 if the range is empty)
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > a.length || fromIndex > toIndex}
+     *         (a {@code null} array is treated as length {@code 0})
      * @throws IllegalArgumentException if {@code filter} is {@code null}.
      * @see #count(Object[], Predicate)
      */
@@ -38212,8 +41234,9 @@ public final class N extends CommonUtil {
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
      * @param filter the predicate to test each element
-     * @return the number of elements within the range that match the predicate (0 if collection is {@code null}/empty or range is empty)
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > c.size() || fromIndex > toIndex}
+     * @return the number of elements within the range that match the predicate (0 if the range is empty)
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > size(c) || fromIndex > toIndex}
+     *         (a {@code null} collection is treated as size {@code 0})
      * @throws IllegalArgumentException if {@code filter} is {@code null}.
      * @see #count(Iterable, Predicate)
      */
@@ -38226,6 +41249,8 @@ public final class N extends CommonUtil {
             return 0;
         }
 
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         int count = 0;
 
         if (c instanceof List && c instanceof RandomAccess) {
@@ -38395,7 +41420,7 @@ public final class N extends CommonUtil {
     /**
      * Merges the two input arrays into a list in which the order of the elements is determined by the given selector function.
      *
-     * <p>A {@code null} result of {@code nextSelector} is treated as {@link MergeResult#TAKE_SECOND}.</p>
+     * <p>The {@code nextSelector} function must not return {@code null}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -38412,10 +41437,11 @@ public final class N extends CommonUtil {
      * @return a list containing the merged elements from both arrays. An empty list is returned if both arrays are {@code null} or empty.
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
      * @throws ArithmeticException if the combined array length exceeds {@link Integer#MAX_VALUE}
+     * @throws NullPointerException if {@code nextSelector} returns {@code null}
      * @see #concat(Object[], Object[])
      */
     public static <T> List<T> merge(final T[] a, final T[] b, final BiFunction<? super T, ? super T, MergeResult> nextSelector)
-            throws IllegalArgumentException, ArithmeticException {
+            throws IllegalArgumentException, ArithmeticException, NullPointerException {
         N.checkArgNotNull(nextSelector, cs.nextSelector);
 
         if (isEmpty(a)) {
@@ -38431,7 +41457,8 @@ public final class N extends CommonUtil {
         int cursorB = 0;
 
         while (cursorA < lenA || cursorB < lenB) {
-            if ((cursorA < lenA) && ((cursorB >= lenB) || (nextSelector.apply(a[cursorA], b[cursorB]) == MergeResult.TAKE_FIRST))) {
+            if ((cursorA < lenA) && ((cursorB >= lenB)
+                    || (requireNonNull(nextSelector.apply(a[cursorA], b[cursorB]), "nextSelector returned null") == MergeResult.TAKE_FIRST))) {
                 result.add(a[cursorA++]);
             } else {
                 result.add(b[cursorB++]);
@@ -38444,7 +41471,7 @@ public final class N extends CommonUtil {
     /**
      * Merges the two input iterables into a list in which the order of the elements is determined by the given selector function.
      *
-     * <p>A {@code null} result of {@code nextSelector} is treated as {@link MergeResult#TAKE_SECOND}.</p>
+     * <p>The {@code nextSelector} function must not return {@code null}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -38461,12 +41488,13 @@ public final class N extends CommonUtil {
      * @return a list containing the merged elements from both iterables. An empty list is returned if both iterables are {@code null} or empty.
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
      * @throws ArithmeticException if the estimated combined size exceeds {@link Integer#MAX_VALUE}
+     * @throws NullPointerException if {@code nextSelector} returns {@code null}
      * @see #concat(Iterable, Iterable)
      * @see Iterators#merge(Iterator, Iterator, BiFunction)
      * @see Maps#merge(Map, Object, Object, BiFunction)
      */
     public static <T> List<T> merge(final Iterable<? extends T> a, final Iterable<? extends T> b,
-            final BiFunction<? super T, ? super T, MergeResult> nextSelector) throws IllegalArgumentException, ArithmeticException {
+            final BiFunction<? super T, ? super T, MergeResult> nextSelector) throws IllegalArgumentException, ArithmeticException, NullPointerException {
         N.checkArgNotNull(nextSelector, cs.nextSelector);
 
         return merge(N.asList(a, b), nextSelector, IntFunctions.ofList());
@@ -38475,7 +41503,7 @@ public final class N extends CommonUtil {
     /**
      * Merges multiple iterables into a list in which the order of the elements is determined by the given selector function.
      *
-     * <p>A {@code null} result of {@code nextSelector} is treated as {@link MergeResult#TAKE_SECOND}.</p>
+     * <p>The {@code nextSelector} function must not return {@code null}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -38488,7 +41516,7 @@ public final class N extends CommonUtil {
      * are merged, that running result is then merged with the third, then with the fourth, and so on. Each
      * {@code nextSelector} comparison therefore sees an element from the accumulated result on the left and an
      * element from the next iterable on the right; this is not an n-way merge that compares all heads
-     * simultaneously. The distinction matters when {@code nextSelector} is not a total order.
+     * simultaneously. The distinction matters when {@code nextSelector} is not a total order.</p>
      *
      * @param <T> the type of elements in the iterables
      * @param c the collection of iterables to merge
@@ -38496,12 +41524,13 @@ public final class N extends CommonUtil {
      * @return a list containing the merged elements from all iterables. An empty list is returned if all iterables are {@code null} or empty.
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
      * @throws ArithmeticException if the estimated combined size exceeds {@link Integer#MAX_VALUE}
+     * @throws NullPointerException if {@code nextSelector} returns {@code null}
      * @see #concat(Collection)
      * @see #concat(Collection, IntFunction)
      * @see Iterators#merge(Iterator, Iterator, BiFunction)
      */
     public static <T> List<T> merge(final Collection<? extends Iterable<? extends T>> c, final BiFunction<? super T, ? super T, MergeResult> nextSelector)
-            throws IllegalArgumentException, ArithmeticException {
+            throws IllegalArgumentException, ArithmeticException, NullPointerException {
         N.checkArgNotNull(nextSelector, cs.nextSelector);
 
         return merge(c, nextSelector, IntFunctions.ofList());
@@ -38513,7 +41542,7 @@ public final class N extends CommonUtil {
      *
      * <p>The supplied collection determines result order and may coalesce merged elements under its own membership rules.</p>
      *
-     * <p>A {@code null} result of {@code nextSelector} is treated as {@link MergeResult#TAKE_SECOND}.</p>
+     * <p>The {@code nextSelector} function must not return {@code null}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -38528,7 +41557,7 @@ public final class N extends CommonUtil {
      * are merged, that running result is then merged with the third, then with the fourth, and so on. Each
      * {@code nextSelector} comparison therefore sees an element from the accumulated result on the left and an
      * element from the next iterable on the right; this is not an n-way merge that compares all heads
-     * simultaneously. The distinction matters when {@code nextSelector} is not a total order.
+     * simultaneously. The distinction matters when {@code nextSelector} is not a total order.</p>
      *
      * @param <T> the type of elements in the iterables
      * @param <C> the type of the resulting collection
@@ -38539,6 +41568,7 @@ public final class N extends CommonUtil {
      * @throws IllegalArgumentException if any of {@code nextSelector}, {@code supplier} is {@code null}.
      * @throws NullPointerException if {@code supplier} returns {@code null}.
      * @throws ArithmeticException if the estimated combined size exceeds {@link Integer#MAX_VALUE}
+     * @throws NullPointerException if {@code nextSelector} returns {@code null}
      * @see #concat(Collection)
      * @see #concat(Collection, IntFunction)
      */
@@ -38593,7 +41623,7 @@ public final class N extends CommonUtil {
             while (hasNextA || hasNextB || iterA.hasNext() || iterB.hasNext()) {
                 if (hasNextA) {
                     if (iterB.hasNext()) {
-                        if (nextSelector.apply(nextA, (nextB = iterB.next())) == MergeResult.TAKE_FIRST) {
+                        if (requireNonNull(nextSelector.apply(nextA, (nextB = iterB.next())), "nextSelector returned null") == MergeResult.TAKE_FIRST) {
                             hasNextA = false;
                             hasNextB = true;
                             ret.add(nextA);
@@ -38606,7 +41636,7 @@ public final class N extends CommonUtil {
                     }
                 } else if (hasNextB) {
                     if (iterA.hasNext()) {
-                        if (nextSelector.apply((nextA = iterA.next()), nextB) == MergeResult.TAKE_FIRST) {
+                        if (requireNonNull(nextSelector.apply((nextA = iterA.next()), nextB), "nextSelector returned null") == MergeResult.TAKE_FIRST) {
                             ret.add(nextA);
                         } else {
                             hasNextA = true;
@@ -38619,7 +41649,8 @@ public final class N extends CommonUtil {
                     }
                 } else if (iterA.hasNext()) {
                     if (iterB.hasNext()) {
-                        if (nextSelector.apply((nextA = iterA.next()), (nextB = iterB.next())) == MergeResult.TAKE_FIRST) {
+                        if (requireNonNull(nextSelector.apply((nextA = iterA.next()), (nextB = iterB.next())),
+                                "nextSelector returned null") == MergeResult.TAKE_FIRST) {
                             hasNextB = true;
                             ret.add(nextA);
                         } else {
@@ -38686,6 +41717,7 @@ public final class N extends CommonUtil {
      * @param sources the non-empty iterators to fold, in order
      * @param nextSelector the selector applied at every node
      * @return an iterator over the merged elements
+     * @throws NullPointerException if {@code nextSelector} returns {@code null}
      */
     private static <T> Iterator<T> mergeIterators(final List<Iterator<? extends T>> sources, final BiFunction<? super T, ? super T, MergeResult> nextSelector) {
         if (sources.size() > MAX_NESTED_MERGE_SOURCES) {
@@ -38713,7 +41745,7 @@ public final class N extends CommonUtil {
                 public T next() {
                     if (hasNextA) {
                         if (iterB.hasNext()) {
-                            if (nextSelector.apply(nextA, (nextB = iterB.next())) == MergeResult.TAKE_FIRST) {
+                            if (requireNonNull(nextSelector.apply(nextA, (nextB = iterB.next())), "nextSelector returned null") == MergeResult.TAKE_FIRST) {
                                 hasNextA = false;
                                 hasNextB = true;
                                 return nextA;
@@ -38726,7 +41758,7 @@ public final class N extends CommonUtil {
                         }
                     } else if (hasNextB) {
                         if (iterA.hasNext()) {
-                            if (nextSelector.apply((nextA = iterA.next()), nextB) == MergeResult.TAKE_FIRST) {
+                            if (requireNonNull(nextSelector.apply((nextA = iterA.next()), nextB), "nextSelector returned null") == MergeResult.TAKE_FIRST) {
                                 return nextA;
                             } else {
                                 hasNextA = true;
@@ -38739,7 +41771,8 @@ public final class N extends CommonUtil {
                         }
                     } else if (iterA.hasNext()) {
                         if (iterB.hasNext()) {
-                            if (nextSelector.apply((nextA = iterA.next()), (nextB = iterB.next())) == MergeResult.TAKE_FIRST) {
+                            if (requireNonNull(nextSelector.apply((nextA = iterA.next()), (nextB = iterB.next())),
+                                    "nextSelector returned null") == MergeResult.TAKE_FIRST) {
                                 hasNextB = true;
                                 return nextA;
                             } else {
@@ -39381,7 +42414,7 @@ public final class N extends CommonUtil {
 
     /**
      * Unzips an iterable into two separate collections using the provided unzip function.
-     * <br />
+     * <br>
      * This overload uses the same supplier type for both output collections, so it cannot safely express different
      * left/right collection implementations. Prefer
      * {@link #unzip(Iterable, BiConsumer, IntFunction, IntFunction)} when supplying output collection factories.
@@ -39403,7 +42436,7 @@ public final class N extends CommonUtil {
      * @param <RC> the type of the second output collection
      * @param c the input iterable to unzip
      * @param unzip a function that takes an element from the input iterable and a pair, and populates the pair with the unzipped values
-     * @param supplier a function that provides new instances of the output collections
+     * @param supplier a function that provides new instances of the output collections; receives a size hint of {@code ((Collection<?>) c).size()} when {@code c} is a {@link Collection}, or {@code 0} otherwise
      * @return a pair of collections, where the first collection contains the first elements and the second collection contains the second elements
      * @throws IllegalArgumentException if {@code unzip} or {@code supplier} is {@code null},
      *         or the supplier returns the same collection for more than one output.
@@ -39425,7 +42458,7 @@ public final class N extends CommonUtil {
 
     /**
      * Unzips an iterator into two separate collections using the provided unzip function.
-     * <br />
+     * <br>
      * This overload uses the same supplier type for both output collections, so it cannot safely express different
      * left/right collection implementations. Prefer
      * {@link #unzip(Iterator, BiConsumer, IntFunction, IntFunction)} when supplying output collection factories.
@@ -39437,7 +42470,7 @@ public final class N extends CommonUtil {
      * @param <RC> the type of the second output collection
      * @param iterator the input iterator to unzip
      * @param unzip a function that takes an element from the input iterator and a pair, and populates the pair with the unzipped values
-     * @param supplier a function that provides new instances of the output collections
+     * @param supplier a function that provides new instances of the output collections; always called with a size hint of {@code 0}
      * @return a pair of collections, where the first collection contains the first elements and the second collection contains the second elements
      * @throws IllegalArgumentException if {@code unzip} or {@code supplier} is {@code null},
      *         or the supplier returns the same collection for more than one output.
@@ -39477,8 +42510,8 @@ public final class N extends CommonUtil {
      * @param <RC> the type of the second output collection
      * @param c the input iterable to unzip
      * @param unzip a function that takes an element from the input iterable and a pair, and populates the pair with the unzipped values
-     * @param leftSupplier a function that provides the first output collection
-     * @param rightSupplier a function that provides the second output collection
+     * @param leftSupplier a function that provides the first output collection; receives a size hint of {@code ((Collection<?>) c).size()} when {@code c} is a {@link Collection}, or {@code 0} otherwise
+     * @param rightSupplier a function that provides the second output collection; receives a size hint of {@code ((Collection<?>) c).size()} when {@code c} is a {@link Collection}, or {@code 0} otherwise
      * @return a pair of collections, where the first collection contains the first elements and the second collection contains the second elements
      * @throws IllegalArgumentException if {@code unzip} or any output supplier is {@code null},
      *         or two suppliers return the same output collection.
@@ -39507,8 +42540,8 @@ public final class N extends CommonUtil {
      * @param <RC> the type of the second output collection
      * @param iterator the input iterator to unzip
      * @param unzip a function that takes an element from the input iterator and a pair, and populates the pair with the unzipped values
-     * @param leftSupplier a function that provides the first output collection
-     * @param rightSupplier a function that provides the second output collection
+     * @param leftSupplier a function that provides the first output collection; always called with a size hint of {@code 0}
+     * @param rightSupplier a function that provides the second output collection; always called with a size hint of {@code 0}
      * @return a pair of collections, where the first collection contains the first elements and the second collection contains the second elements
      * @throws IllegalArgumentException if {@code unzip} or any output supplier is {@code null},
      *         or two suppliers return the same output collection.
@@ -39584,7 +42617,7 @@ public final class N extends CommonUtil {
 
     /**
      * Unzips an iterable into three separate collections using the provided unzip function.
-     * <br />
+     * <br>
      * This overload uses the same supplier type for all output collections, so it cannot safely express different
      * left/middle/right collection implementations. Prefer
      * {@link #unzip3(Iterable, BiConsumer, IntFunction, IntFunction, IntFunction)} when supplying output collection
@@ -39609,7 +42642,7 @@ public final class N extends CommonUtil {
      * @param <RC> the type of the third output collection
      * @param c the input iterable to unzip
      * @param unzip a function that takes an element from the input iterable and a triple, and populates the triple with the unzipped values
-     * @param supplier a function that provides new instances of the output collections
+     * @param supplier a function that provides new instances of the output collections; receives a size hint of {@code ((Collection<?>) c).size()} when {@code c} is a {@link Collection}, or {@code 0} otherwise
      * @return a triple of collections, where the first collection contains the first elements, the second collection contains the second elements and the third collection contains the third elements
      * @throws IllegalArgumentException if {@code unzip} or {@code supplier} is {@code null},
      *         or the supplier returns the same collection for more than one output.
@@ -39636,7 +42669,7 @@ public final class N extends CommonUtil {
 
     /**
      * Unzips an iterator into three separate collections using the provided unzip function.
-     * <br />
+     * <br>
      * This overload uses the same supplier type for all output collections, so it cannot safely express different
      * left/middle/right collection implementations. Prefer
      * {@link #unzip3(Iterator, BiConsumer, IntFunction, IntFunction, IntFunction)} when supplying output collection
@@ -39651,7 +42684,7 @@ public final class N extends CommonUtil {
      * @param <RC> the type of the third output collection
      * @param iterator the input iterator to unzip
      * @param unzip a function that takes an element from the input iterator and a triple, and populates the triple with the unzipped values
-     * @param supplier a function that provides new instances of the output collections
+     * @param supplier a function that provides new instances of the output collections; always called with a size hint of {@code 0}
      * @return a triple of collections, where the first collection contains the first elements, the second collection contains the second elements and the third collection contains the third elements
      * @throws IllegalArgumentException if {@code unzip} or {@code supplier} is {@code null},
      *         or the supplier returns the same collection for more than one output.
@@ -39694,9 +42727,9 @@ public final class N extends CommonUtil {
      * @param <RC> the type of the third output collection
      * @param c the input iterable to unzip
      * @param unzip a function that takes an element from the input iterable and a triple, and populates the triple with the unzipped values
-     * @param leftSupplier a function that provides the first output collection
-     * @param middleSupplier a function that provides the second output collection
-     * @param rightSupplier a function that provides the third output collection
+     * @param leftSupplier a function that provides the first output collection; receives a size hint of {@code ((Collection<?>) c).size()} when {@code c} is a {@link Collection}, or {@code 0} otherwise
+     * @param middleSupplier a function that provides the second output collection; receives a size hint of {@code ((Collection<?>) c).size()} when {@code c} is a {@link Collection}, or {@code 0} otherwise
+     * @param rightSupplier a function that provides the third output collection; receives a size hint of {@code ((Collection<?>) c).size()} when {@code c} is a {@link Collection}, or {@code 0} otherwise
      * @return a triple of collections, where the first collection contains the first elements, the second collection contains the second elements and the third collection contains the third elements
      * @throws IllegalArgumentException if {@code unzip} or any output supplier is {@code null},
      *         or two suppliers return the same output collection.
@@ -39733,9 +42766,9 @@ public final class N extends CommonUtil {
      * @param <RC> the type of the third output collection
      * @param iterator the input iterator to unzip
      * @param unzip a function that takes an element from the input iterator and a triple, and populates the triple with the unzipped values
-     * @param leftSupplier a function that provides the first output collection
-     * @param middleSupplier a function that provides the second output collection
-     * @param rightSupplier a function that provides the third output collection
+     * @param leftSupplier a function that provides the first output collection; always called with a size hint of {@code 0}
+     * @param middleSupplier a function that provides the second output collection; always called with a size hint of {@code 0}
+     * @param rightSupplier a function that provides the third output collection; always called with a size hint of {@code 0}
      * @return a triple of collections, where the first collection contains the first elements, the second collection contains the second elements and the third collection contains the third elements
      * @throws IllegalArgumentException if {@code unzip} or any output supplier is {@code null},
      *         or two suppliers return the same output collection.
@@ -39804,7 +42837,7 @@ public final class N extends CommonUtil {
      * @param a the array
      * @param keyExtractor the function to extract grouping keys
      * @param mapSupplier the supplier to create the result map
-     * @return a map with keys and lists of elements sharing each key (empty if array is {@code null}/empty)
+     * @return the supplied map populated with keys and lists of elements sharing each key (returned unchanged if array is {@code null}/empty)
      * @throws IllegalArgumentException if any of {@code keyExtractor}, {@code mapSupplier} is {@code null}.
      * @throws NullPointerException if {@code mapSupplier} returns {@code null}.
      * @see #groupBy(Object[], Function)
@@ -39834,7 +42867,7 @@ public final class N extends CommonUtil {
      * @param fromIndex the start index (inclusive)
      * @param toIndex the end index (exclusive)
      * @param keyExtractor the function to extract grouping keys
-     * @return a map with keys and lists of elements sharing each key (empty if array is {@code null}/empty or range is empty)
+     * @return a map with keys and lists of elements sharing each key (empty if the range is empty)
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > a.length || fromIndex > toIndex}
      *         (a {@code null} array is treated as length {@code 0})
      * @throws IllegalArgumentException if {@code keyExtractor} is {@code null}.
@@ -39864,7 +42897,7 @@ public final class N extends CommonUtil {
      * @param toIndex the end index (exclusive)
      * @param keyExtractor the function to extract grouping keys
      * @param mapSupplier the supplier to create the result map
-     * @return a map with keys and lists of elements sharing each key (empty if array is {@code null}/empty or range is empty)
+     * @return the supplied map populated with keys and lists of elements sharing each key (returned unchanged if the range is empty)
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > a.length || fromIndex > toIndex}
      *         (a {@code null} array is treated as length {@code 0})
      * @throws IllegalArgumentException if any of {@code keyExtractor}, {@code mapSupplier} is {@code null}.
@@ -39943,7 +42976,7 @@ public final class N extends CommonUtil {
      * @param toIndex the end index (exclusive)
      * @param keyExtractor the function to extract grouping keys
      * @param mapSupplier the supplier to create the result map
-     * @return a map with keys and lists of elements sharing each key (empty if the range is empty).
+     * @return the supplied map populated with keys and lists of elements sharing each key (returned unchanged if the range is empty).
      *         A {@code null} collection is treated as size {@code 0}; a non-empty range then throws {@code IndexOutOfBoundsException}.
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > size(c) || fromIndex > toIndex}
      *         (a {@code null} collection has size {@code 0})
@@ -39968,6 +43001,8 @@ public final class N extends CommonUtil {
 
         if (c == null || fromIndex == toIndex) {
             return ret;
+            // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+            // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         }
 
         if (c instanceof List && c instanceof RandomAccess) {
@@ -40048,7 +43083,7 @@ public final class N extends CommonUtil {
      * @param c the iterable
      * @param keyExtractor the function to extract grouping keys
      * @param mapSupplier the supplier to create the result map
-     * @return a map with keys and lists of elements sharing each key (empty if iterable is {@code null}/empty)
+     * @return the supplied map populated with keys and lists of elements sharing each key (returned unchanged if iterable is {@code null}/empty)
      * @throws IllegalArgumentException if any of {@code keyExtractor}, {@code mapSupplier} is {@code null}.
      * @throws NullPointerException if {@code mapSupplier} returns {@code null}.
      * @see #groupBy(Iterable, Function)
@@ -40125,7 +43160,7 @@ public final class N extends CommonUtil {
      * @param iterator the iterator (will be consumed)
      * @param keyExtractor the function to extract grouping keys
      * @param mapSupplier the supplier to create the result map
-     * @return a map with keys and lists of elements sharing each key (empty if iterator is {@code null} or has no elements)
+     * @return the supplied map populated with keys and lists of elements sharing each key (returned unchanged if iterator is {@code null} or has no elements)
      * @throws IllegalArgumentException if any of {@code keyExtractor}, {@code mapSupplier} is {@code null}.
      * @throws NullPointerException if {@code mapSupplier} returns {@code null}.
      * @see #groupBy(Iterator, Function)
@@ -40205,7 +43240,7 @@ public final class N extends CommonUtil {
      * @param keyExtractor the function to extract grouping keys
      * @param valueExtractor the function to transform values
      * @param mapSupplier the supplier to create the result map
-     * @return a map with keys and lists of transformed values (empty if iterable is {@code null}/empty)
+     * @return the supplied map populated with keys and lists of transformed values (returned unchanged if iterable is {@code null}/empty)
      * @throws IllegalArgumentException if any of {@code keyExtractor}, {@code valueExtractor}, {@code mapSupplier} is {@code null}.
      * @throws NullPointerException if {@code mapSupplier} returns {@code null}.
      * @see #groupBy(Iterable, Function, Function)
@@ -40287,7 +43322,7 @@ public final class N extends CommonUtil {
      * @param keyExtractor the function to extract grouping keys
      * @param valueExtractor the function to transform values
      * @param mapSupplier the supplier to create the result map
-     * @return a map with keys and lists of transformed values (empty if iterator is {@code null} or has no elements)
+     * @return the supplied map populated with keys and lists of transformed values (returned unchanged if iterator is {@code null} or has no elements)
      * @throws IllegalArgumentException if any of {@code keyExtractor}, {@code valueExtractor}, {@code mapSupplier} is {@code null}.
      * @throws NullPointerException if {@code mapSupplier} returns {@code null}.
      * @see #groupBy(Iterator, Function, Function)
@@ -40390,30 +43425,36 @@ public final class N extends CommonUtil {
         // fail with a ClassCastException - even for empty input.
         N.checkArgument(ret.isEmpty(), "mapSupplier must return an empty map: the collector finishes every value in it");
 
-        final Supplier<Object> downstreamSupplier = (Supplier<Object>) collector.supplier();
-        final BiConsumer<Object, ? super T> downstreamAccumulator = (BiConsumer<Object, ? super T>) collector.accumulator();
-        final Function<Object, R> downstreamFinisher = (Function<Object, R>) collector.finisher();
-
-        final Map<K, Object> intermediate = (Map<K, Object>) ret;
-
         if (c == null) {
             return ret;
         }
 
-        // One mapping function for the whole loop: a capturing lambda written inside the loop is allocated per element.
-        final Function<K, Object> containerFactory = k -> downstreamSupplier.get();
+        final Supplier<Object> downstreamSupplier = (Supplier<Object>) collector.supplier();
+        final BiConsumer<Object, ? super T> downstreamAccumulator = (BiConsumer<Object, ? super T>) collector.accumulator();
+        final Map<K, Object> intermediate = (Map<K, Object>) ret;
+
+        // Look up via get + containsKey + put rather than computeIfAbsent so collectors whose
+        // supplier returns null still record their group key once and run the finisher.
         K key = null;
         Object val = null;
 
         for (final T e : c) {
             key = keyExtractor.apply(e);
+            val = intermediate.get(key);
 
-            val = intermediate.computeIfAbsent(key, containerFactory);
+            if (val == null && !intermediate.containsKey(key)) {
+                val = downstreamSupplier.get();
+                intermediate.put(key, val);
+            }
 
             downstreamAccumulator.accept(val, e);
         }
 
-        updateIntermediateValue(intermediate, downstreamFinisher);
+        final Set<Collector.Characteristics> characteristics = collector.characteristics();
+
+        if (characteristics == null || !characteristics.contains(Collector.Characteristics.IDENTITY_FINISH)) {
+            updateIntermediateValue(intermediate, (Function<Object, R>) collector.finisher());
+        }
 
         return ret;
     }
@@ -40491,33 +43532,38 @@ public final class N extends CommonUtil {
         // fail with a ClassCastException - even for empty input.
         N.checkArgument(ret.isEmpty(), "mapSupplier must return an empty map: the collector finishes every value in it");
 
-        final Supplier<Object> downstreamSupplier = (Supplier<Object>) collector.supplier();
-        final BiConsumer<Object, ? super T> downstreamAccumulator = (BiConsumer<Object, ? super T>) collector.accumulator();
-        final Function<Object, R> downstreamFinisher = (Function<Object, R>) collector.finisher();
-
-        final Map<K, Object> intermediate = (Map<K, Object>) ret;
-
         if (iterator == null) {
             return ret;
         }
 
-        // One mapping function for the whole loop: a capturing lambda written inside the loop is allocated per element.
-        final Function<K, Object> containerFactory = k -> downstreamSupplier.get();
+        final Supplier<Object> downstreamSupplier = (Supplier<Object>) collector.supplier();
+        final BiConsumer<Object, ? super T> downstreamAccumulator = (BiConsumer<Object, ? super T>) collector.accumulator();
+        final Map<K, Object> intermediate = (Map<K, Object>) ret;
+
+        // Look up via get + containsKey + put rather than computeIfAbsent so collectors whose
+        // supplier returns null still record their group key once and run the finisher.
         T e = null;
         K key = null;
         Object val = null;
 
         while (iterator.hasNext()) {
             e = iterator.next();
-
             key = keyExtractor.apply(e);
+            val = intermediate.get(key);
 
-            val = intermediate.computeIfAbsent(key, containerFactory);
+            if (val == null && !intermediate.containsKey(key)) {
+                val = downstreamSupplier.get();
+                intermediate.put(key, val);
+            }
 
             downstreamAccumulator.accept(val, e);
         }
 
-        updateIntermediateValue(intermediate, downstreamFinisher);
+        final Set<Collector.Characteristics> characteristics = collector.characteristics();
+
+        if (characteristics == null || !characteristics.contains(Collector.Characteristics.IDENTITY_FINISH)) {
+            updateIntermediateValue(intermediate, (Function<Object, R>) collector.finisher());
+        }
 
         return ret;
     }
@@ -40676,7 +43722,7 @@ public final class N extends CommonUtil {
 
     /**
      * Replaces every value of the given map, in place, with the result of applying {@code downstreamFinisher} to it.
-     * <br />
+     * <br>
      * This is the shared finishing step of the {@code groupBy} implementations: they accumulate a
      * mutable collector container per key and then convert
      * each one into the value type the caller actually sees. The caller is responsible for the unchecked
@@ -40687,10 +43733,81 @@ public final class N extends CommonUtil {
      * @param downstreamFinisher the function applied to each intermediate value to produce the final value
      * @see #groupBy(Iterable, Function, Collector, Supplier)
      */
-    static <V> void updateIntermediateValue(final Map<?, V> intermediate, final Function<? super V, ?> downstreamFinisher) {
-        if (!intermediate.isEmpty()) {
-            intermediate.replaceAll((key, value) -> (V) downstreamFinisher.apply(value));
+    @SuppressWarnings("unchecked")
+    static <K, V> void updateIntermediateValue(final Map<K, V> intermediate, final Function<? super V, ?> downstreamFinisher) {
+        if (intermediate.isEmpty()) {
+            return;
         }
+
+        final ReplaceAllProgress<K, V> progress = new ReplaceAllProgress<>();
+
+        try {
+            intermediate.replaceAll((key, value) -> {
+                progress.inProgress = true;
+                final V newValue = (V) downstreamFinisher.apply(value);
+                progress.inProgress = false;
+                progress.lastKey = key;
+                progress.lastValue = newValue;
+
+                if (progress.completedCalls < 2) {
+                    progress.completedCalls++;
+                }
+
+                return newValue;
+            });
+        } catch (final UnsupportedOperationException e) {
+            // Fall back to put() only when Entry.setValue rejected the first write-back after a single completed finisher call.
+            if (progress.inProgress || progress.completedCalls != 1) {
+                throw e;
+            }
+
+            final K firstKey = progress.lastKey;
+            final V firstVal = progress.lastValue;
+            final List<Map.Entry<K, V>> entries = new ArrayList<>(intermediate.entrySet());
+            int firstIndex = -1;
+
+            for (int i = 0, size = entries.size(); i < size; i++) {
+                if (entries.get(i).getKey() == firstKey) {
+                    firstIndex = i;
+                    break;
+                }
+            }
+
+            if (firstIndex < 0) {
+                for (int i = 0, size = entries.size(); i < size; i++) {
+                    if (java.util.Objects.equals(entries.get(i).getKey(), firstKey)) {
+                        firstIndex = i;
+                        break;
+                    }
+                }
+            }
+
+            try {
+                for (int i = 0, size = entries.size(); i < size; i++) {
+                    final Map.Entry<K, V> entry = entries.get(i);
+                    final K k = entry.getKey();
+
+                    if (i == firstIndex) {
+                        intermediate.put(k, firstVal);
+                    } else {
+                        intermediate.put(k, (V) downstreamFinisher.apply(entry.getValue()));
+                    }
+                }
+            } catch (final Throwable fallbackFailure) { // NOSONAR
+                if (fallbackFailure != e) {
+                    fallbackFailure.addSuppressed(e);
+                }
+
+                throw fallbackFailure;
+            }
+        }
+    }
+
+    private static final class ReplaceAllProgress<K, V> {
+        K lastKey;
+        V lastValue;
+        int completedCalls;
+        boolean inProgress;
     }
 
     /**
@@ -40730,8 +43847,9 @@ public final class N extends CommonUtil {
      * @param a the array
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
-     * @return an iterator over the specified range (empty if array is {@code null} or range is empty)
+     * @return an iterator over the specified range (empty if range is empty, including {@code [0, 0)} on a {@code null} array)
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > a.length || fromIndex > toIndex}
+     *         (a {@code null} array is treated as length {@code 0})
      * @see #iterate(Object[])
      * @see ObjIterator#of(Object[], int, int)
      */
@@ -40839,6 +43957,12 @@ public final class N extends CommonUtil {
     /**
      * Returns {@code true} if the two arrays have no elements in common.
      *
+     * <p>Small inputs (one array has a single element, or the product of the two lengths is at most an internal
+     * threshold, currently 128) are compared element by element with {@code equals}; larger inputs are probed
+     * through a hash set built from the shorter array, which matches by {@code hashCode} as well as {@code equals}.
+     * For an element type whose {@code hashCode} is inconsistent with {@code equals} the result can therefore
+     * depend on the array sizes; a {@code hashCode} consistent with {@code equals} makes both strategies agree.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * String[] a = {"apple", "banana"};
@@ -40858,7 +43982,62 @@ public final class N extends CommonUtil {
             return true;
         }
 
-        return a.length >= b.length ? disjoint(Arrays.asList(a), toSet(b)) : disjoint(toSet(a), Arrays.asList(b));
+        final Object[] smaller = a.length <= b.length ? a : b;
+        final Object[] larger = smaller == a ? b : a;
+        final int smallLen = smaller.length;
+        final int largeLen = larger.length;
+
+        if (smallLen == 1) {
+            final Object target = smaller[0];
+
+            if (target == null) {
+                for (int i = 0; i < largeLen; i++) {
+                    if (larger[i] == null) {
+                        return false;
+                    }
+                }
+            } else {
+                for (int i = 0; i < largeLen; i++) {
+                    if (target.equals(larger[i])) {
+                        return false;
+                    }
+                }
+            }
+
+            return true;
+        }
+
+        if ((long) smallLen * largeLen <= 128L) {
+            for (int i = 0; i < smallLen; i++) {
+                final Object target = smaller[i];
+
+                if (target == null) {
+                    for (int j = 0; j < largeLen; j++) {
+                        if (larger[j] == null) {
+                            return false;
+                        }
+                    }
+                } else {
+                    for (int j = 0; j < largeLen; j++) {
+                        if (target.equals(larger[j])) {
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            return true;
+        }
+
+        final Set<Object> set = toSet(smaller);
+
+        for (int i = 0; i < largeLen; i++) {
+            if (set.contains(larger[i])) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**
@@ -40901,6 +44080,19 @@ public final class N extends CommonUtil {
             return true;
         }
 
+        if (isStandardHashSet(c1) && isStandardHashSet(c2)) {
+            final Collection<?> smaller = c1.size() <= c2.size() ? c1 : c2;
+            final Collection<?> larger = smaller == c1 ? c2 : c1;
+
+            for (final Object e : smaller) {
+                if (larger.contains(e)) {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
         if (c1 instanceof Set || (!(c2 instanceof Set) && c1.size() > c2.size())) {
             for (final Object e : c2) {
                 if (c1.contains(e)) {
@@ -40923,6 +44115,11 @@ public final class N extends CommonUtil {
     private static boolean isStandardMembershipList(final Collection<?> collection) {
         final Class<?> type = collection.getClass();
         return type == ArrayList.class || type == LinkedList.class || type == ARRAYS_AS_LIST_CLASS;
+    }
+
+    private static boolean isStandardHashSet(final Collection<?> collection) {
+        final Class<?> type = collection.getClass();
+        return type == HashSet.class || type == LinkedHashSet.class;
     }
 
     /**
@@ -41180,6 +44377,9 @@ public final class N extends CommonUtil {
      * another representation. For example, an enum with a Jackson {@code @JsonValue} accessor returning {@code int} is written
      * as a JSON number, not a quoted string. A scalar nested in an array, collection, map or bean is written as a JSON value.</p>
      *
+     * <p>A {@code null} {@code obj} writes nothing to the writer, and no JSON {@code null} token is written.
+     * Deserializing the empty output depends on the target type and configuration.</p>
+     *
      * <p>Note: The writer is not closed by this method.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -41215,6 +44415,9 @@ public final class N extends CommonUtil {
      * <p>A top-level scalar written as raw text ignores the configuration (for example its {@code stringQuotation} and date
      * format); a top-level enum written as a JSON string is quoted with the configured {@code stringQuotation}. Values nested in
      * an array, collection, map or bean are written with the configuration.</p>
+     *
+     * <p>A {@code null} {@code obj} writes nothing to the writer, and no JSON {@code null} token is written.
+     * Deserializing the empty output depends on the target type and configuration.</p>
      *
      * <p>Note: The writer is not closed by this method.</p>
      *
@@ -41256,8 +44459,9 @@ public final class N extends CommonUtil {
      * @param json the JSON string to deserialize
      * @param targetType the target class type
      * @return the deserialized object (the target type's default value if {@code json} is {@code null}: {@code null}, except {@code 0}/{@code false}
-     *         for a primitive type and an empty instance for an optional or holder type; the JSON literal {@code null} is converted according to
-     *         the target type and does not necessarily yield {@code null})
+     *         for a primitive type and an empty instance for an optional or holder type; for an empty string {@code ""}, an empty collection,
+     *         map, array, or string is returned for those container/string types and the default value otherwise; the JSON literal {@code null}
+     *         is converted according to the target type and does not necessarily yield {@code null})
      * @throws IllegalArgumentException if {@code targetType} is {@code null}.
      * @throws ParsingException if the parser rejects the JSON syntax or structure for the requested type
      * @throws UncheckedIOException if a delegated value reader or converter reports an I/O failure while materializing
@@ -41286,8 +44490,9 @@ public final class N extends CommonUtil {
      * @param json the JSON string to deserialize
      * @param targetType the target Type (supports generics like {@code List<String>})
      * @return the deserialized object (the target type's default value if {@code json} is {@code null}: {@code null}, except {@code 0}/{@code false}
-     *         for a primitive type and an empty instance for an optional or holder type; the JSON literal {@code null} is converted according to
-     *         the target type and does not necessarily yield {@code null})
+     *         for a primitive type and an empty instance for an optional or holder type; for an empty string {@code ""}, an empty collection,
+     *         map, array, or string is returned for those container/string types and the default value otherwise; the JSON literal {@code null}
+     *         is converted according to the target type and does not necessarily yield {@code null})
      * @throws IllegalArgumentException if {@code targetType} is {@code null}.
      * @throws ParsingException if the parser rejects the JSON syntax or structure for the requested type
      * @throws UncheckedIOException if a delegated value reader or converter reports an I/O failure while materializing
@@ -41302,7 +44507,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns an object deserialized from the JSON string, or a default value if the result is {@code null}.
-     * <br />
+     * <br>
      * Note: do not confuse this overload with {@link #fromJson(String, JsonDeserConfig, Class)} - the second argument here
      * is the default <i>result</i> value, not a configuration. A {@code null} literal second argument is not ambiguous,
      * but it does not select this overload: {@code JsonDeserConfig} is the more specific parameter type (JLS 15.12.2.5),
@@ -41337,7 +44542,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns an object deserialized from the JSON string using the specified Type, or a default value if the result is {@code null}.
-     * <br />
+     * <br>
      * Note: do not confuse this overload with {@link #fromJson(String, JsonDeserConfig, Type)} - the second argument here
      * is the default <i>result</i> value, not a configuration. A {@code null} literal second argument is not ambiguous,
      * but it does not select this overload: {@code JsonDeserConfig} is the more specific parameter type (JLS 15.12.2.5),
@@ -41372,7 +44577,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns an object deserialized from the JSON string using the specified configuration.
-     * <br />
+     * <br>
      * Note: do not confuse this overload with {@link #fromJson(String, Object, Class)} - the second argument here is a
      * deserialization configuration, not a default result value. A {@code null} literal second argument is not ambiguous:
      * {@code JsonDeserConfig} is the more specific parameter type (JLS 15.12.2.5), so {@code N.fromJson(json, null, Foo.class)}
@@ -41393,8 +44598,9 @@ public final class N extends CommonUtil {
      * @param targetType the target class type
      * @return the deserialized object (the target type's default value if {@code json} is {@code null}: {@code null}, except {@code 0}/{@code false}
      *         for a primitive type and an empty instance for an optional or holder type - or an empty collection, map, array or string when
-     *         {@code config} enables {@code readNullToEmpty}; the JSON literal {@code null} is converted according to the target type and does
-     *         not necessarily yield {@code null})
+     *         {@code config} enables {@code readNullToEmpty}; for an empty string {@code ""}, an empty collection, map, array, or string is returned
+     *         for those container/string types and the default value otherwise; the JSON literal {@code null} is converted according to the target type
+     *         and does not necessarily yield {@code null})
      * @throws IllegalArgumentException if {@code targetType} is {@code null}.
      * @throws ParsingException if the parser rejects the JSON syntax or structure for the requested type
      * @throws UncheckedIOException if a delegated value reader or converter reports an I/O failure while materializing
@@ -41411,7 +44617,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns an object deserialized from the JSON string using the specified Type and configuration.
-     * <br />
+     * <br>
      * Note: do not confuse this overload with {@link #fromJson(String, Object, Type)} - the second argument here is a
      * deserialization configuration, not a default result value. A {@code null} literal second argument is not ambiguous:
      * {@code JsonDeserConfig} is the more specific parameter type (JLS 15.12.2.5), so {@code N.fromJson(json, null, fooType)}
@@ -41435,8 +44641,9 @@ public final class N extends CommonUtil {
      * @param targetType the target Type (supports generics like {@code List<String>})
      * @return the deserialized object (the target type's default value if {@code json} is {@code null}: {@code null}, except {@code 0}/{@code false}
      *         for a primitive type and an empty instance for an optional or holder type - or an empty collection, map, array or string when
-     *         {@code config} enables {@code readNullToEmpty}; the JSON literal {@code null} is converted according to the target type and does
-     *         not necessarily yield {@code null})
+     *         {@code config} enables {@code readNullToEmpty}; for an empty string {@code ""}, an empty collection, map, array, or string is returned
+     *         for those container/string types and the default value otherwise; the JSON literal {@code null} is converted according to the target type
+     *         and does not necessarily yield {@code null})
      * @throws IllegalArgumentException if {@code targetType} is {@code null}.
      * @throws ParsingException if the parser rejects the JSON syntax or structure for the requested type
      * @throws UncheckedIOException if a delegated value reader or converter reports an I/O failure while materializing
@@ -41446,7 +44653,9 @@ public final class N extends CommonUtil {
      */
     public static <T> T fromJson(final String json, final JsonDeserConfig config, final Type<? extends T> targetType)
             throws IllegalArgumentException, ParsingException, UncheckedIOException {
-        return Utils.jsonParser.deserialize(json, setConfig(targetType, config, true), targetType);
+        N.checkArgNotNull(targetType, cs.targetType);
+
+        return Utils.jsonParser.deserialize(json, config, targetType);
     }
 
     /**
@@ -41462,7 +44671,10 @@ public final class N extends CommonUtil {
      * @param <T> the type of the returned object
      * @param json the file to read JSON from
      * @param targetType the target class type
-     * @return the deserialized object ({@code null} if deserialization yields {@code null})
+     * @return the deserialized object (for empty input, an empty collection, map, array, or string for those container/string types
+     *         and the target type's default value otherwise; for a {@code null} string with range {@code [0, 0)}, the target type's default
+     *         value, or an empty container/string when {@code readNullToEmpty} is enabled; the JSON literal {@code null} is converted
+     *         according to the target type and does not necessarily yield {@code null})
      * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}, or {@code json} is a directory
      * @throws UncheckedIOException if opening, accessing, or closing the file fails
      * @throws ParsingException if the parser rejects the JSON syntax or structure for the requested type
@@ -41488,7 +44700,10 @@ public final class N extends CommonUtil {
      * @param <T> the type of the returned object
      * @param json the file to read JSON from
      * @param targetType the target Type (supports generics like {@code List<String>})
-     * @return the deserialized object ({@code null} if deserialization yields {@code null})
+     * @return the deserialized object (for empty input, an empty collection, map, array, or string for those container/string types
+     *         and the target type's default value otherwise; for a {@code null} string with range {@code [0, 0)}, the target type's default
+     *         value, or an empty container/string when {@code readNullToEmpty} is enabled; the JSON literal {@code null} is converted
+     *         according to the target type and does not necessarily yield {@code null})
      * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}, or {@code json} is a directory
      * @throws UncheckedIOException if opening, accessing, or closing the file fails
      * @throws ParsingException if the parser rejects the JSON syntax or structure for the requested type
@@ -41514,7 +44729,10 @@ public final class N extends CommonUtil {
      * @param json the file to read JSON from
      * @param config the deserialization configuration
      * @param targetType the target class type
-     * @return the deserialized object ({@code null} if deserialization yields {@code null})
+     * @return the deserialized object (for empty input, an empty collection, map, array, or string for those container/string types
+     *         and the target type's default value otherwise; for a {@code null} string with range {@code [0, 0)}, the target type's default
+     *         value, or an empty container/string when {@code readNullToEmpty} is enabled; the JSON literal {@code null} is converted
+     *         according to the target type and does not necessarily yield {@code null})
      * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}, or {@code json} is a directory
      * @throws UncheckedIOException if opening, accessing, or closing the file fails
      * @throws ParsingException if the parser rejects the JSON syntax or structure for the requested type
@@ -41546,7 +44764,10 @@ public final class N extends CommonUtil {
      * @param json the file to read JSON from
      * @param config the deserialization configuration
      * @param targetType the target Type (supports generics like {@code List<String>})
-     * @return the deserialized object ({@code null} if deserialization yields {@code null})
+     * @return the deserialized object (for empty input, an empty collection, map, array, or string for those container/string types
+     *         and the target type's default value otherwise; for a {@code null} string with range {@code [0, 0)}, the target type's default
+     *         value, or an empty container/string when {@code readNullToEmpty} is enabled; the JSON literal {@code null} is converted
+     *         according to the target type and does not necessarily yield {@code null})
      * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}, or {@code json} is a directory
      * @throws UncheckedIOException if opening, accessing, or closing the file fails
      * @throws ParsingException if the parser rejects the JSON syntax or structure for the requested type
@@ -41555,7 +44776,9 @@ public final class N extends CommonUtil {
      */
     public static <T> T fromJson(final File json, final JsonDeserConfig config, final Type<? extends T> targetType)
             throws IllegalArgumentException, UncheckedIOException, ParsingException {
-        return Utils.jsonParser.deserialize(json, setConfig(targetType, config, true), targetType);
+        N.checkArgNotNull(targetType, cs.targetType);
+
+        return Utils.jsonParser.deserialize(json, config, targetType);
     }
 
     /**
@@ -41574,7 +44797,10 @@ public final class N extends CommonUtil {
      * @param <T> the type of the returned object
      * @param json the input stream to read JSON from
      * @param targetType the target class type
-     * @return the deserialized object ({@code null} if deserialization yields {@code null})
+     * @return the deserialized object (for empty input, an empty collection, map, array, or string for those container/string types
+     *         and the target type's default value otherwise; for a {@code null} string with range {@code [0, 0)}, the target type's default
+     *         value, or an empty container/string when {@code readNullToEmpty} is enabled; the JSON literal {@code null} is converted
+     *         according to the target type and does not necessarily yield {@code null})
      * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}
      * @throws UncheckedIOException if reading the input fails
      * @throws ParsingException if the parser rejects the JSON syntax or structure for the requested type
@@ -41603,7 +44829,10 @@ public final class N extends CommonUtil {
      * @param <T> the type of the returned object
      * @param json the input stream to read JSON from
      * @param targetType the target Type (supports generics like {@code List<String>})
-     * @return the deserialized object ({@code null} if deserialization yields {@code null})
+     * @return the deserialized object (for empty input, an empty collection, map, array, or string for those container/string types
+     *         and the target type's default value otherwise; for a {@code null} string with range {@code [0, 0)}, the target type's default
+     *         value, or an empty container/string when {@code readNullToEmpty} is enabled; the JSON literal {@code null} is converted
+     *         according to the target type and does not necessarily yield {@code null})
      * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}
      * @throws UncheckedIOException if reading the input fails
      * @throws ParsingException if the parser rejects the JSON syntax or structure for the requested type
@@ -41633,7 +44862,10 @@ public final class N extends CommonUtil {
      * @param json the input stream to read JSON from
      * @param config the deserialization configuration
      * @param targetType the target class type
-     * @return the deserialized object ({@code null} if deserialization yields {@code null})
+     * @return the deserialized object (for empty input, an empty collection, map, array, or string for those container/string types
+     *         and the target type's default value otherwise; for a {@code null} string with range {@code [0, 0)}, the target type's default
+     *         value, or an empty container/string when {@code readNullToEmpty} is enabled; the JSON literal {@code null} is converted
+     *         according to the target type and does not necessarily yield {@code null})
      * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}
      * @throws UncheckedIOException if reading the input fails
      * @throws ParsingException if the parser rejects the JSON syntax or structure for the requested type
@@ -41667,7 +44899,10 @@ public final class N extends CommonUtil {
      * @param json the input stream to read JSON from
      * @param config the deserialization configuration
      * @param targetType the target Type (supports generics like {@code List<String>})
-     * @return the deserialized object ({@code null} if deserialization yields {@code null})
+     * @return the deserialized object (for empty input, an empty collection, map, array, or string for those container/string types
+     *         and the target type's default value otherwise; for a {@code null} string with range {@code [0, 0)}, the target type's default
+     *         value, or an empty container/string when {@code readNullToEmpty} is enabled; the JSON literal {@code null} is converted
+     *         according to the target type and does not necessarily yield {@code null})
      * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}
      * @throws UncheckedIOException if reading the input fails
      * @throws ParsingException if the parser rejects the JSON syntax or structure for the requested type
@@ -41676,7 +44911,9 @@ public final class N extends CommonUtil {
      */
     public static <T> T fromJson(final InputStream json, final JsonDeserConfig config, final Type<? extends T> targetType)
             throws IllegalArgumentException, UncheckedIOException, ParsingException {
-        return Utils.jsonParser.deserialize(json, setConfig(targetType, config, true), targetType);
+        N.checkArgNotNull(targetType, cs.targetType);
+
+        return Utils.jsonParser.deserialize(json, config, targetType);
     }
 
     /**
@@ -41695,7 +44932,10 @@ public final class N extends CommonUtil {
      * @param <T> the type of the returned object
      * @param json the reader to read JSON from
      * @param targetType the target class type
-     * @return the deserialized object ({@code null} if deserialization yields {@code null})
+     * @return the deserialized object (for empty input, an empty collection, map, array, or string for those container/string types
+     *         and the target type's default value otherwise; for a {@code null} string with range {@code [0, 0)}, the target type's default
+     *         value, or an empty container/string when {@code readNullToEmpty} is enabled; the JSON literal {@code null} is converted
+     *         according to the target type and does not necessarily yield {@code null})
      * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}
      * @throws UncheckedIOException if reading the input fails
      * @throws ParsingException if the parser rejects the JSON syntax or structure for the requested type
@@ -41724,7 +44964,10 @@ public final class N extends CommonUtil {
      * @param <T> the type of the returned object
      * @param json the reader to read JSON from
      * @param targetType the target Type (supports generics like {@code List<String>})
-     * @return the deserialized object ({@code null} if deserialization yields {@code null})
+     * @return the deserialized object (for empty input, an empty collection, map, array, or string for those container/string types
+     *         and the target type's default value otherwise; for a {@code null} string with range {@code [0, 0)}, the target type's default
+     *         value, or an empty container/string when {@code readNullToEmpty} is enabled; the JSON literal {@code null} is converted
+     *         according to the target type and does not necessarily yield {@code null})
      * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}
      * @throws UncheckedIOException if reading the input fails
      * @throws ParsingException if the parser rejects the JSON syntax or structure for the requested type
@@ -41754,7 +44997,10 @@ public final class N extends CommonUtil {
      * @param json the reader to read JSON from
      * @param config the deserialization configuration
      * @param targetType the target class type
-     * @return the deserialized object ({@code null} if deserialization yields {@code null})
+     * @return the deserialized object (for empty input, an empty collection, map, array, or string for those container/string types
+     *         and the target type's default value otherwise; for a {@code null} string with range {@code [0, 0)}, the target type's default
+     *         value, or an empty container/string when {@code readNullToEmpty} is enabled; the JSON literal {@code null} is converted
+     *         according to the target type and does not necessarily yield {@code null})
      * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}
      * @throws UncheckedIOException if reading the input fails
      * @throws ParsingException if the parser rejects the JSON syntax or structure for the requested type
@@ -41788,7 +45034,10 @@ public final class N extends CommonUtil {
      * @param json the reader to read JSON from
      * @param config the deserialization configuration
      * @param targetType the target Type (supports generics like {@code List<String>})
-     * @return the deserialized object ({@code null} if deserialization yields {@code null})
+     * @return the deserialized object (for empty input, an empty collection, map, array, or string for those container/string types
+     *         and the target type's default value otherwise; for a {@code null} string with range {@code [0, 0)}, the target type's default
+     *         value, or an empty container/string when {@code readNullToEmpty} is enabled; the JSON literal {@code null} is converted
+     *         according to the target type and does not necessarily yield {@code null})
      * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}
      * @throws UncheckedIOException if reading the input fails
      * @throws ParsingException if the parser rejects the JSON syntax or structure for the requested type
@@ -41797,7 +45046,9 @@ public final class N extends CommonUtil {
      */
     public static <T> T fromJson(final Reader json, final JsonDeserConfig config, final Type<? extends T> targetType)
             throws IllegalArgumentException, UncheckedIOException, ParsingException {
-        return Utils.jsonParser.deserialize(json, setConfig(targetType, config, true), targetType);
+        N.checkArgNotNull(targetType, cs.targetType);
+
+        return Utils.jsonParser.deserialize(json, config, targetType);
     }
 
     /**
@@ -41815,7 +45066,10 @@ public final class N extends CommonUtil {
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
      * @param targetType the target class type
-     * @return the deserialized object ({@code null} if deserialization yields {@code null})
+     * @return the deserialized object (for empty input, an empty collection, map, array, or string for those container/string types
+     *         and the target type's default value otherwise; for a {@code null} string with range {@code [0, 0)}, the target type's default
+     *         value, or an empty container/string when {@code readNullToEmpty} is enabled; the JSON literal {@code null} is converted
+     *         according to the target type and does not necessarily yield {@code null})
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > N.len(json) || fromIndex > toIndex}
      * @throws IllegalArgumentException if {@code targetType} is {@code null}
      * @throws ParsingException if the parser rejects the JSON syntax or structure for the requested type
@@ -41845,7 +45099,10 @@ public final class N extends CommonUtil {
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
      * @param targetType the target Type (supports generics like {@code List<String>})
-     * @return the deserialized object ({@code null} if deserialization yields {@code null})
+     * @return the deserialized object (for empty input, an empty collection, map, array, or string for those container/string types
+     *         and the target type's default value otherwise; for a {@code null} string with range {@code [0, 0)}, the target type's default
+     *         value, or an empty container/string when {@code readNullToEmpty} is enabled; the JSON literal {@code null} is converted
+     *         according to the target type and does not necessarily yield {@code null})
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > N.len(json) || fromIndex > toIndex}
      * @throws IllegalArgumentException if {@code targetType} is {@code null}
      * @throws ParsingException if the parser rejects the JSON syntax or structure for the requested type
@@ -41876,7 +45133,10 @@ public final class N extends CommonUtil {
      * @param toIndex the ending index (exclusive)
      * @param config the deserialization configuration
      * @param targetType the target class type
-     * @return the deserialized object ({@code null} if deserialization yields {@code null})
+     * @return the deserialized object (for empty input, an empty collection, map, array, or string for those container/string types
+     *         and the target type's default value otherwise; for a {@code null} string with range {@code [0, 0)}, the target type's default
+     *         value, or an empty container/string when {@code readNullToEmpty} is enabled; the JSON literal {@code null} is converted
+     *         according to the target type and does not necessarily yield {@code null})
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > N.len(json) || fromIndex > toIndex}
      * @throws IllegalArgumentException if {@code targetType} is {@code null}
      * @throws ParsingException if the parser rejects the JSON syntax or structure for the requested type
@@ -41911,7 +45171,10 @@ public final class N extends CommonUtil {
      * @param toIndex the ending index (exclusive)
      * @param config the deserialization configuration
      * @param targetType the target Type (supports generics like {@code List<String>})
-     * @return the deserialized object ({@code null} if deserialization yields {@code null})
+     * @return the deserialized object (for empty input, an empty collection, map, array, or string for those container/string types
+     *         and the target type's default value otherwise; for a {@code null} string with range {@code [0, 0)}, the target type's default
+     *         value, or an empty container/string when {@code readNullToEmpty} is enabled; the JSON literal {@code null} is converted
+     *         according to the target type and does not necessarily yield {@code null})
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0 || toIndex > N.len(json) || fromIndex > toIndex}
      * @throws IllegalArgumentException if {@code targetType} is {@code null}
      * @throws ParsingException if the parser rejects the JSON syntax or structure for the requested type
@@ -41922,7 +45185,9 @@ public final class N extends CommonUtil {
      */
     public static <T> T fromJson(final String json, final int fromIndex, final int toIndex, final JsonDeserConfig config, final Type<? extends T> targetType)
             throws IndexOutOfBoundsException, IllegalArgumentException, ParsingException, UncheckedIOException {
-        return Utils.jsonParser.deserialize(json, fromIndex, toIndex, setConfig(targetType, config, true), targetType);
+        N.checkArgNotNull(targetType, cs.targetType);
+
+        return Utils.jsonParser.deserialize(json, fromIndex, toIndex, config, targetType);
     }
 
     /**
@@ -41979,7 +45244,9 @@ public final class N extends CommonUtil {
      */
     public static <T> Stream<T> streamJson(final String jsonArray, final JsonDeserConfig config, final Type<? extends T> elementType)
             throws IllegalArgumentException, ParsingException, UnsupportedOperationException {
-        return Utils.jsonParser.stream(jsonArray, setElementType(config, elementType), elementType);
+        N.checkArgNotNull(elementType, cs.elementType);
+
+        return Utils.jsonParser.stream(jsonArray, config, elementType);
     }
 
     /**
@@ -42040,7 +45307,9 @@ public final class N extends CommonUtil {
      */
     public static <T> Stream<T> streamJson(final File jsonArray, final JsonDeserConfig config, final Type<? extends T> elementType)
             throws IllegalArgumentException, UncheckedIOException, ParsingException, UnsupportedOperationException {
-        return Utils.jsonParser.stream(jsonArray, setElementType(config, elementType), elementType);
+        N.checkArgNotNull(elementType, cs.elementType);
+
+        return Utils.jsonParser.stream(jsonArray, config, elementType);
     }
 
     /**
@@ -42135,19 +45404,16 @@ public final class N extends CommonUtil {
      */
     public static <T> Stream<T> streamJson(final InputStream jsonArray, final JsonDeserConfig config, final boolean closeInputStreamWhenStreamIsClosed,
             final Type<? extends T> elementType) throws IllegalArgumentException, UncheckedIOException, ParsingException, UnsupportedOperationException {
-        JsonDeserConfig configToUse = null;
-
-        try {
-            configToUse = setElementType(config, elementType);
-        } finally {
-            if (configToUse == null && closeInputStreamWhenStreamIsClosed) {
-                // Rejected before the parser saw the stream (a null elementType): close the handed-over stream here. A failure
-                // inside the parser is left to it - it closes the source itself, and closing it here too would close it twice.
+        if (elementType == null) {
+            if (closeInputStreamWhenStreamIsClosed) {
+                // Rejected before the parser saw the stream: close the handed-over stream once here.
                 IOUtil.closeQuietly(jsonArray);
             }
+
+            N.checkArgNotNull(elementType, cs.elementType);
         }
 
-        return Utils.jsonParser.stream(jsonArray, closeInputStreamWhenStreamIsClosed, configToUse, elementType);
+        return Utils.jsonParser.stream(jsonArray, closeInputStreamWhenStreamIsClosed, config, elementType);
     }
 
     /**
@@ -42242,66 +45508,16 @@ public final class N extends CommonUtil {
      */
     public static <T> Stream<T> streamJson(final Reader jsonArray, final JsonDeserConfig config, final boolean closeReaderWhenStreamIsClosed,
             final Type<? extends T> elementType) throws IllegalArgumentException, UncheckedIOException, ParsingException, UnsupportedOperationException {
-        JsonDeserConfig configToUse = null;
-
-        try {
-            configToUse = setElementType(config, elementType);
-        } finally {
-            if (configToUse == null && closeReaderWhenStreamIsClosed) {
-                // Rejected before the parser saw the reader (a null elementType): close the handed-over reader here. A failure
-                // inside the parser is left to it - it closes the source itself, and closing it here too would close it twice.
+        if (elementType == null) {
+            if (closeReaderWhenStreamIsClosed) {
+                // Rejected before the parser saw the reader: close the handed-over reader once here.
                 IOUtil.closeQuietly(jsonArray);
             }
+
+            N.checkArgNotNull(elementType, cs.elementType);
         }
 
-        return Utils.jsonParser.stream(jsonArray, closeReaderWhenStreamIsClosed, configToUse, elementType);
-    }
-
-    /**
-     * Copies or creates a deserialization configuration with the requested element type.
-     *
-     * @throws IllegalArgumentException if {@code elementType} is {@code null}
-     */
-    private static JsonDeserConfig setElementType(final JsonDeserConfig config, final Type<?> elementType) throws IllegalArgumentException {
-        checkArgNotNull(elementType, cs.elementType);
-
-        final JsonDeserConfig configToReturn = config == null ? JsonDeserConfig.create() : config.copy();
-
-        configToReturn.setElementType(elementType);
-
-        return configToReturn;
-    }
-
-    /**
-     * Fills missing collection or map type information in a copied or newly created configuration.
-     *
-     * @throws IllegalArgumentException if {@code targetType} is {@code null}
-     */
-    private static <C extends DeserializationConfig<C>> C setConfig(final Type<?> targetType, final C config, final boolean isJSON)
-            throws IllegalArgumentException {
-        checkArgNotNull(targetType, cs.targetType);
-
-        C configToReturn = config;
-
-        if (targetType.isCollection() || targetType.isArray()) {
-            if (config == null || config.getElementType() == null) {
-                configToReturn = config == null ? (C) (isJSON ? JsonDeserConfig.create() : XmlDeserConfig.create()) : config.copy();
-
-                configToReturn.setElementType(targetType.elementType());
-            }
-        } else if (targetType.isMap() && (config == null || config.getMapKeyType() == null || config.getMapValueType() == null)) {
-            configToReturn = config == null ? (C) (isJSON ? JsonDeserConfig.create() : XmlDeserConfig.create()) : config.copy();
-
-            if (configToReturn.getMapKeyType() == null) {
-                configToReturn.setMapKeyType(targetType.parameterTypes().get(0));
-            }
-
-            if (configToReturn.getMapValueType() == null) {
-                configToReturn.setMapValueType(targetType.parameterTypes().get(1));
-            }
-        }
-
-        return configToReturn;
+        return Utils.jsonParser.stream(jsonArray, closeReaderWhenStreamIsClosed, config, elementType);
     }
 
     /**
@@ -42325,7 +45541,7 @@ public final class N extends CommonUtil {
      * }</pre>
      *
      * @param json the JSON string to format
-     * @return the formatted JSON string (an empty string if input is {@code null})
+     * @return the formatted JSON string (an empty string if input is {@code null} or blank)
      * @throws ParsingException if parsing or serialization rejects the input or its requested representation
      * @throws UncheckedIOException if a delegated value reader or converter reports an I/O failure while parsing the input,
      *         or a value serializer cannot read an underlying stream or reader while re-rendering it
@@ -42355,8 +45571,11 @@ public final class N extends CommonUtil {
      *
      * @param json the JSON string to format
      * @param transferType the type for deserialization
-     * @return the formatted JSON string (an empty string if input is {@code null}, unless {@code transferType} is a primitive, optional or holder
-     *         type: its default value is formatted instead - for example {@code "0"} for {@code int.class}, and {@code null} for an empty optional or holder)
+     * @return the formatted JSON string (an empty string if input is {@code null}, unless {@code transferType} is a primitive
+     *         type, whose default value is formatted instead - for example {@code "0"} for {@code int.class} and {@code "false"} for
+     *         {@code boolean.class}; an empty string {@code ""} deserializes to an empty container or string for container/string
+     *         {@code transferType}s - for example {@code "{}"} or {@code "[]"} - and to the default value otherwise; an empty optional
+     *         or holder default value formats to {@code ""})
      * @throws IllegalArgumentException if {@code transferType} is {@code null}
      * @throws ParsingException if parsing or serialization rejects the input or its requested representation
      * @throws UncheckedIOException if a delegated value reader or converter reports an I/O failure while parsing the input,
@@ -42365,6 +45584,8 @@ public final class N extends CommonUtil {
      * @see #formatJson(String)
      */
     public static String formatJson(final String json, final Class<?> transferType) throws IllegalArgumentException, ParsingException, UncheckedIOException {
+        N.checkArgNotNull(transferType, "transferType");
+
         return toJson(fromJson(json, transferType), Utils.jscPrettyFormat);
     }
 
@@ -42387,8 +45608,11 @@ public final class N extends CommonUtil {
      *
      * @param json the JSON string to format
      * @param transferType the Type for deserialization (supports generics like {@code List<String>})
-     * @return the formatted JSON string (an empty string if input is {@code null}, unless {@code transferType} is a primitive, optional or holder
-     *         type: its default value is formatted instead - for example {@code "0"} for {@code int.class}, and {@code null} for an empty optional or holder)
+     * @return the formatted JSON string (an empty string if input is {@code null}, unless {@code transferType} is a primitive
+     *         type, whose default value is formatted instead - for example {@code "0"} for {@code int.class} and {@code "false"} for
+     *         {@code boolean.class}; an empty string {@code ""} deserializes to an empty container or string for container/string
+     *         {@code transferType}s - for example {@code "{}"} or {@code "[]"} - and to the default value otherwise; an empty optional
+     *         or holder default value formats to {@code ""})
      * @throws IllegalArgumentException if {@code transferType} is {@code null}
      * @throws ParsingException if parsing or serialization rejects the input or its requested representation
      * @throws UncheckedIOException if a delegated value reader or converter reports an I/O failure while parsing the input,
@@ -42397,6 +45621,8 @@ public final class N extends CommonUtil {
      * @see TypeReference
      */
     public static String formatJson(final String json, final Type<?> transferType) throws IllegalArgumentException, ParsingException, UncheckedIOException {
+        N.checkArgNotNull(transferType, "transferType");
+
         return toJson(fromJson(json, transferType), Utils.jscPrettyFormat);
     }
 
@@ -42423,7 +45649,7 @@ public final class N extends CommonUtil {
      *
      * @param json the JSON string to format
      * @param config the serialization configuration (pretty formatting is always enabled; a supplied configuration with it disabled is copied)
-     * @return the formatted JSON string (an empty string if input is {@code null})
+     * @return the formatted JSON string (an empty string if input is {@code null} or blank)
      * @throws ParsingException if parsing or serialization rejects the input or its requested representation
      * @throws UncheckedIOException if a delegated value reader or converter reports an I/O failure while parsing the input,
      *         or a value serializer cannot read an underlying stream or reader while re-rendering it
@@ -42483,8 +45709,11 @@ public final class N extends CommonUtil {
      * @param json the JSON string to format
      * @param config the serialization configuration (pretty formatting is always enabled; a supplied configuration with it disabled is copied)
      * @param transferType the Type for deserialization (supports generics like {@code List<String>})
-     * @return the formatted JSON string (an empty string if input is {@code null}, unless {@code transferType} is a primitive, optional or holder
-     *         type: its default value is formatted instead - for example {@code "0"} for {@code int.class}, and {@code null} for an empty optional or holder)
+     * @return the formatted JSON string (an empty string if input is {@code null}, unless {@code transferType} is a primitive
+     *         type, whose default value is formatted instead - for example {@code "0"} for {@code int.class} and {@code "false"} for
+     *         {@code boolean.class}; an empty string {@code ""} deserializes to an empty container or string for container/string
+     *         {@code transferType}s - for example {@code "{}"} or {@code "[]"} - and to the default value otherwise; an empty optional
+     *         or holder default value formats to {@code ""})
      * @throws IllegalArgumentException if {@code transferType} is {@code null}
      * @throws ParsingException if parsing or serialization rejects the input or its requested representation
      * @throws UncheckedIOException if a delegated value reader or converter reports an I/O failure while parsing the input,
@@ -42494,6 +45723,8 @@ public final class N extends CommonUtil {
      */
     public static String formatJson(final String json, final JsonSerConfig config, final Type<?> transferType)
             throws IllegalArgumentException, ParsingException, UncheckedIOException {
+        N.checkArgNotNull(transferType, "transferType");
+
         final JsonSerConfig configToUse = config == null ? Utils.jscPrettyFormat : (!config.isPrettyFormat() ? config.copy().setPrettyFormat(true) : config);
 
         return toJson(fromJson(json, transferType), configToUse);
@@ -42520,8 +45751,11 @@ public final class N extends CommonUtil {
      * @param json the JSON string to format
      * @param config the serialization configuration (pretty formatting is always enabled; a supplied configuration with it disabled is copied)
      * @param transferType the type for deserialization
-     * @return the formatted JSON string (an empty string if input is {@code null}, unless {@code transferType} is a primitive, optional or holder
-     *         type: its default value is formatted instead - for example {@code "0"} for {@code int.class}, and {@code null} for an empty optional or holder)
+     * @return the formatted JSON string (an empty string if input is {@code null}, unless {@code transferType} is a primitive
+     *         type, whose default value is formatted instead - for example {@code "0"} for {@code int.class} and {@code "false"} for
+     *         {@code boolean.class}; an empty string {@code ""} deserializes to an empty container or string for container/string
+     *         {@code transferType}s - for example {@code "{}"} or {@code "[]"} - and to the default value otherwise; an empty optional
+     *         or holder default value formats to {@code ""})
      * @throws IllegalArgumentException if {@code transferType} is {@code null}
      * @throws ParsingException if parsing or serialization rejects the input or its requested representation
      * @throws UncheckedIOException if a delegated value reader or converter reports an I/O failure while parsing the input,
@@ -42531,6 +45765,8 @@ public final class N extends CommonUtil {
      */
     public static String formatJson(final String json, final JsonSerConfig config, final Class<?> transferType)
             throws IllegalArgumentException, ParsingException, UncheckedIOException {
+        N.checkArgNotNull(transferType, "transferType");
+
         final JsonSerConfig configToUse = config == null ? Utils.jscPrettyFormat : (!config.isPrettyFormat() ? config.copy().setPrettyFormat(true) : config);
 
         return toJson(fromJson(json, transferType), configToUse);
@@ -42820,7 +46056,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns an object deserialized from the XML string, or a default value if the result is {@code null}.
-     * <br />
+     * <br>
      * Note: do not confuse this overload with {@link #fromXml(String, XmlDeserConfig, Class)} - the second argument here is
      * the default <i>result</i> value, not a configuration. A {@code null} literal second argument is not ambiguous, but it
      * does not select this overload: {@code XmlDeserConfig} is the more specific parameter type (JLS 15.12.2.5), so
@@ -42855,7 +46091,7 @@ public final class N extends CommonUtil {
 
     /**
      * Returns an object deserialized from the XML string using the specified Type, or a default value if the result is {@code null}.
-     * <br />
+     * <br>
      * Note: do not confuse this overload with {@link #fromXml(String, XmlDeserConfig, Type)} - the second argument here is
      * the default <i>result</i> value, not a configuration. A {@code null} literal second argument is not ambiguous, but it
      * does not select this overload: {@code XmlDeserConfig} is the more specific parameter type (JLS 15.12.2.5), so
@@ -42922,11 +46158,12 @@ public final class N extends CommonUtil {
     /**
      * Returns an object deserialized from the XML string using the configuration with generic type support.
      *
-     * <p>If {@code config} already sets an element, map key or map value type that conflicts with the type arguments of
-     * {@code targetType}, the <i>config</i> wins here (XML) for map key and value types and for elements written natively
-     * ({@code <list><e>..</e></list>}), whereas the JSON overloads let the <i>target type</i> win. A collection written as
-     * embedded JSON text inside its element (as {@code toXml} writes a top-level collection) follows the JSON rule for its
-     * element type, so the target type's element type wins there.</p>
+     * <p>If {@code config} already sets an element, map key or map value type that conflicts with a non-container type
+     * argument of {@code targetType}, the <i>config</i> wins here (XML) for map key and value types and for elements
+     * written either natively ({@code <list><e>..</e></list>}) or as embedded JSON text, whereas the JSON overloads
+     * let the <i>target type</i> win. A declared container argument (such as {@code List<Object[]>} or
+     * {@code Map<String, List<Integer>>}) keeps its container shape and lets {@code config} apply inside open nested
+     * elements.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -42951,7 +46188,13 @@ public final class N extends CommonUtil {
      */
     public static <T> T fromXml(final String xml, final XmlDeserConfig config, final Type<? extends T> targetType)
             throws IllegalArgumentException, ParsingException, UncheckedIOException {
-        return Utils.xmlParser.deserialize(xml, setConfig(targetType, config, false), targetType);
+        N.checkArgNotNull(targetType, cs.targetType);
+
+        // config is passed as given (here and in every fromXml(..., Type) overload): the parser takes the element/key/value
+        // types from targetType itself. Copying them into the config (the former setConfig) made them apply to every nesting
+        // level, so a nested open container was forced to the outer element type - <array>[[1, 2]]</array> as Object[][]
+        // read [[[1], [2]]] instead of [[1, 2]], and Map<String, Map<Object, Object>> rejected a nested JSON object.
+        return Utils.xmlParser.deserialize(xml, config, targetType);
     }
 
     /**
@@ -42967,7 +46210,8 @@ public final class N extends CommonUtil {
      * @param <T> the type of the returned object
      * @param xml the file containing XML to deserialize
      * @param targetType the target class type
-     * @return the deserialized object ({@code null} if the input represents null)
+     * @return the deserialized object (the target type's default value if the input is empty or represents {@code null}: {@code null}, except
+     *         {@code 0}/{@code false} for a primitive type and an empty instance for an optional or holder type)
      * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}, or {@code xml} is a directory
      * @throws UncheckedIOException if opening, accessing, or closing the file fails
      * @throws ParsingException if the parser rejects the XML syntax or structure for the requested type
@@ -42993,7 +46237,8 @@ public final class N extends CommonUtil {
      * @param <T> the type of the returned object
      * @param xml the file containing XML to deserialize
      * @param targetType the target Type with generic information
-     * @return the deserialized object ({@code null} if the input represents null)
+     * @return the deserialized object (the target type's default value if the input is empty or represents {@code null}: {@code null}, except
+     *         {@code 0}/{@code false} for a primitive type and an empty instance for an optional or holder type)
      * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}, or {@code xml} is a directory
      * @throws UncheckedIOException if opening, accessing, or closing the file fails
      * @throws ParsingException if the parser rejects the XML syntax or structure for the requested type
@@ -43019,7 +46264,8 @@ public final class N extends CommonUtil {
      * @param xml the file containing XML to deserialize
      * @param config the XML deserialization configuration
      * @param targetType the target class type
-     * @return the deserialized object ({@code null} if the input represents null)
+     * @return the deserialized object (the target type's default value if the input is empty or represents {@code null}: {@code null}, except
+     *         {@code 0}/{@code false} for a primitive type and an empty instance for an optional or holder type)
      * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}, or {@code xml} is a directory
      * @throws UncheckedIOException if opening, accessing, or closing the file fails
      * @throws ParsingException if the parser rejects the XML syntax or structure for the requested type
@@ -43036,11 +46282,12 @@ public final class N extends CommonUtil {
     /**
      * Returns an object deserialized from the XML file using the configuration with generic type support.
      *
-     * <p>If {@code config} already sets an element, map key or map value type that conflicts with the type arguments of
-     * {@code targetType}, the <i>config</i> wins here (XML) for map key and value types and for elements written natively
-     * ({@code <list><e>..</e></list>}), whereas the JSON overloads let the <i>target type</i> win. A collection written as
-     * embedded JSON text inside its element (as {@code toXml} writes a top-level collection) follows the JSON rule for its
-     * element type, so the target type's element type wins there.</p>
+     * <p>If {@code config} already sets an element, map key or map value type that conflicts with a non-container type
+     * argument of {@code targetType}, the <i>config</i> wins here (XML) for map key and value types and for elements
+     * written either natively ({@code <list><e>..</e></list>}) or as embedded JSON text, whereas the JSON overloads
+     * let the <i>target type</i> win. A declared container argument (such as {@code List<Object[]>} or
+     * {@code Map<String, List<Integer>>}) keeps its container shape and lets {@code config} apply inside open nested
+     * elements.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -43054,7 +46301,8 @@ public final class N extends CommonUtil {
      * @param xml the file containing XML to deserialize
      * @param config the XML deserialization configuration
      * @param targetType the target Type with generic information
-     * @return the deserialized object ({@code null} if the input represents null)
+     * @return the deserialized object (the target type's default value if the input is empty or represents {@code null}: {@code null}, except
+     *         {@code 0}/{@code false} for a primitive type and an empty instance for an optional or holder type)
      * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}, or {@code xml} is a directory
      * @throws UncheckedIOException if opening, accessing, or closing the file fails
      * @throws ParsingException if the parser rejects the XML syntax or structure for the requested type
@@ -43063,7 +46311,9 @@ public final class N extends CommonUtil {
      */
     public static <T> T fromXml(final File xml, final XmlDeserConfig config, final Type<? extends T> targetType)
             throws IllegalArgumentException, UncheckedIOException, ParsingException {
-        return Utils.xmlParser.deserialize(xml, setConfig(targetType, config, false), targetType);
+        N.checkArgNotNull(targetType, cs.targetType);
+
+        return Utils.xmlParser.deserialize(xml, config, targetType);
     }
 
     /**
@@ -43082,7 +46332,8 @@ public final class N extends CommonUtil {
      * @param <T> the type of the returned object
      * @param xml the input stream containing XML to deserialize
      * @param targetType the target class type
-     * @return the deserialized object ({@code null} if the input represents null)
+     * @return the deserialized object (the target type's default value if the input is empty or represents {@code null}: {@code null}, except
+     *         {@code 0}/{@code false} for a primitive type and an empty instance for an optional or holder type)
      * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}
      * @throws UncheckedIOException if reading the input fails
      * @throws ParsingException if the parser rejects the XML syntax or structure for the requested type
@@ -43112,7 +46363,8 @@ public final class N extends CommonUtil {
      * @param <T> the type of the returned object
      * @param xml the input stream containing XML to deserialize
      * @param targetType the target Type with generic information
-     * @return the deserialized object ({@code null} if the input represents null)
+     * @return the deserialized object (the target type's default value if the input is empty or represents {@code null}: {@code null}, except
+     *         {@code 0}/{@code false} for a primitive type and an empty instance for an optional or holder type)
      * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}
      * @throws UncheckedIOException if reading the input fails
      * @throws ParsingException if the parser rejects the XML syntax or structure for the requested type
@@ -43142,7 +46394,8 @@ public final class N extends CommonUtil {
      * @param xml the input stream containing XML to deserialize
      * @param config the XML deserialization configuration
      * @param targetType the target class type
-     * @return the deserialized object ({@code null} if the input represents null)
+     * @return the deserialized object (the target type's default value if the input is empty or represents {@code null}: {@code null}, except
+     *         {@code 0}/{@code false} for a primitive type and an empty instance for an optional or holder type)
      * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}
      * @throws UncheckedIOException if reading the input fails
      * @throws ParsingException if the parser rejects the XML syntax or structure for the requested type
@@ -43161,11 +46414,12 @@ public final class N extends CommonUtil {
      *
      * <p>Note: The input stream is not closed by this method.</p>
      *
-     * <p>If {@code config} already sets an element, map key or map value type that conflicts with the type arguments of
-     * {@code targetType}, the <i>config</i> wins here (XML) for map key and value types and for elements written natively
-     * ({@code <list><e>..</e></list>}), whereas the JSON overloads let the <i>target type</i> win. A collection written as
-     * embedded JSON text inside its element (as {@code toXml} writes a top-level collection) follows the JSON rule for its
-     * element type, so the target type's element type wins there.</p>
+     * <p>If {@code config} already sets an element, map key or map value type that conflicts with a non-container type
+     * argument of {@code targetType}, the <i>config</i> wins here (XML) for map key and value types and for elements
+     * written either natively ({@code <list><e>..</e></list>}) or as embedded JSON text, whereas the JSON overloads
+     * let the <i>target type</i> win. A declared container argument (such as {@code List<Object[]>} or
+     * {@code Map<String, List<Integer>>}) keeps its container shape and lets {@code config} apply inside open nested
+     * elements.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -43180,7 +46434,8 @@ public final class N extends CommonUtil {
      * @param xml the input stream containing XML to deserialize
      * @param config the XML deserialization configuration
      * @param targetType the target Type with generic information
-     * @return the deserialized object ({@code null} if the input represents null)
+     * @return the deserialized object (the target type's default value if the input is empty or represents {@code null}: {@code null}, except
+     *         {@code 0}/{@code false} for a primitive type and an empty instance for an optional or holder type)
      * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}
      * @throws UncheckedIOException if reading the input fails
      * @throws ParsingException if the parser rejects the XML syntax or structure for the requested type
@@ -43189,7 +46444,9 @@ public final class N extends CommonUtil {
      */
     public static <T> T fromXml(final InputStream xml, final XmlDeserConfig config, final Type<? extends T> targetType)
             throws IllegalArgumentException, UncheckedIOException, ParsingException {
-        return Utils.xmlParser.deserialize(xml, setConfig(targetType, config, false), targetType);
+        N.checkArgNotNull(targetType, cs.targetType);
+
+        return Utils.xmlParser.deserialize(xml, config, targetType);
     }
 
     /**
@@ -43208,7 +46465,8 @@ public final class N extends CommonUtil {
      * @param <T> the type of the returned object
      * @param xml the reader containing XML to deserialize
      * @param targetType the target class type
-     * @return the deserialized object ({@code null} if the input represents null)
+     * @return the deserialized object (the target type's default value if the input is empty or represents {@code null}: {@code null}, except
+     *         {@code 0}/{@code false} for a primitive type and an empty instance for an optional or holder type)
      * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}
      * @throws UncheckedIOException if reading the input fails
      * @throws ParsingException if the parser rejects the XML syntax or structure for the requested type
@@ -43237,7 +46495,8 @@ public final class N extends CommonUtil {
      * @param <T> the type of the returned object
      * @param xml the reader containing XML to deserialize
      * @param targetType the target Type with generic information
-     * @return the deserialized object ({@code null} if the input represents null)
+     * @return the deserialized object (the target type's default value if the input is empty or represents {@code null}: {@code null}, except
+     *         {@code 0}/{@code false} for a primitive type and an empty instance for an optional or holder type)
      * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}
      * @throws UncheckedIOException if reading the input fails
      * @throws ParsingException if the parser rejects the XML syntax or structure for the requested type
@@ -43266,7 +46525,8 @@ public final class N extends CommonUtil {
      * @param xml the reader containing XML to deserialize
      * @param config the XML deserialization configuration
      * @param targetType the target class type
-     * @return the deserialized object ({@code null} if the input represents null)
+     * @return the deserialized object (the target type's default value if the input is empty or represents {@code null}: {@code null}, except
+     *         {@code 0}/{@code false} for a primitive type and an empty instance for an optional or holder type)
      * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}
      * @throws UncheckedIOException if reading the input fails
      * @throws ParsingException if the parser rejects the XML syntax or structure for the requested type
@@ -43285,11 +46545,12 @@ public final class N extends CommonUtil {
      *
      * <p>Note: The reader is not closed by this method.</p>
      *
-     * <p>If {@code config} already sets an element, map key or map value type that conflicts with the type arguments of
-     * {@code targetType}, the <i>config</i> wins here (XML) for map key and value types and for elements written natively
-     * ({@code <list><e>..</e></list>}), whereas the JSON overloads let the <i>target type</i> win. A collection written as
-     * embedded JSON text inside its element (as {@code toXml} writes a top-level collection) follows the JSON rule for its
-     * element type, so the target type's element type wins there.</p>
+     * <p>If {@code config} already sets an element, map key or map value type that conflicts with a non-container type
+     * argument of {@code targetType}, the <i>config</i> wins here (XML) for map key and value types and for elements
+     * written either natively ({@code <list><e>..</e></list>}) or as embedded JSON text, whereas the JSON overloads
+     * let the <i>target type</i> win. A declared container argument (such as {@code List<Object[]>} or
+     * {@code Map<String, List<Integer>>}) keeps its container shape and lets {@code config} apply inside open nested
+     * elements.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -43304,7 +46565,8 @@ public final class N extends CommonUtil {
      * @param xml the reader containing XML to deserialize
      * @param config the XML deserialization configuration
      * @param targetType the target Type with generic information
-     * @return the deserialized object ({@code null} if the input represents null)
+     * @return the deserialized object (the target type's default value if the input is empty or represents {@code null}: {@code null}, except
+     *         {@code 0}/{@code false} for a primitive type and an empty instance for an optional or holder type)
      * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}
      * @throws UncheckedIOException if reading the input fails
      * @throws ParsingException if the parser rejects the XML syntax or structure for the requested type
@@ -43313,7 +46575,9 @@ public final class N extends CommonUtil {
      */
     public static <T> T fromXml(final Reader xml, final XmlDeserConfig config, final Type<? extends T> targetType)
             throws IllegalArgumentException, UncheckedIOException, ParsingException {
-        return Utils.xmlParser.deserialize(xml, setConfig(targetType, config, false), targetType);
+        N.checkArgNotNull(targetType, cs.targetType);
+
+        return Utils.xmlParser.deserialize(xml, config, targetType);
     }
 
     /**
@@ -43336,10 +46600,9 @@ public final class N extends CommonUtil {
      * }</pre>
      *
      * @param xml the XML string to format
-     * @return the formatted XML string (an empty string if the input is {@code null})
-     * @throws ParsingException if parsing or serialization rejects the input or its requested representation
-     * @throws UncheckedIOException if the DOM backend or a delegated value reader reports an {@code IOException} while parsing
-     *         the input, or a value serializer cannot read an underlying stream or reader while re-rendering it
+     * @return the formatted XML string (an empty string if the input is {@code null} or blank)
+     * @throws ParsingException if the DOM parser rejects malformed XML or a {@code DOCTYPE} declaration
+     * @throws UncheckedIOException if the DOM parser reports an {@code IOException} while reading the input
      * @see #formatXml(String, Class)
      * @see #toXml(Object, boolean)
      */
@@ -43367,7 +46630,7 @@ public final class N extends CommonUtil {
      *
      * @param xml the XML string to format
      * @param transferType the type for deserialization during formatting
-     * @return the formatted XML string (an empty string if the input is {@code null}, unless {@code transferType} is a primitive, optional or holder
+     * @return the formatted XML string (an empty string if the input is {@code null} or empty, unless {@code transferType} is a primitive, optional or holder
      *         type: its default value is formatted instead - for example {@code "0"} for {@code int.class}, and {@code "null"} for an empty optional or holder)
      * @throws IllegalArgumentException if {@code transferType} is {@code null}
      * @throws ParsingException if parsing or serialization rejects the input or its requested representation
@@ -43377,6 +46640,8 @@ public final class N extends CommonUtil {
      * @see #formatXml(String)
      */
     public static String formatXml(final String xml, final Class<?> transferType) throws IllegalArgumentException, ParsingException, UncheckedIOException {
+        N.checkArgNotNull(transferType, "transferType");
+
         return toXml(fromXml(xml, transferType), Utils.xscPrettyFormat);
     }
 
@@ -43400,7 +46665,7 @@ public final class N extends CommonUtil {
      *
      * @param xml the XML string to format
      * @param transferType the Type for deserialization during formatting with generic information
-     * @return the formatted XML string (an empty string if the input is {@code null}, unless {@code transferType} is a primitive, optional or holder
+     * @return the formatted XML string (an empty string if the input is {@code null} or empty, unless {@code transferType} is a primitive, optional or holder
      *         type: its default value is formatted instead - for example {@code "0"} for {@code int.class}, and {@code "null"} for an empty optional or holder)
      * @throws IllegalArgumentException if {@code transferType} is {@code null}
      * @throws ParsingException if parsing or serialization rejects the input or its requested representation
@@ -43410,6 +46675,8 @@ public final class N extends CommonUtil {
      * @see TypeReference
      */
     public static String formatXml(final String xml, final Type<?> transferType) throws IllegalArgumentException, ParsingException, UncheckedIOException {
+        N.checkArgNotNull(transferType, "transferType");
+
         return toXml(fromXml(xml, transferType), Utils.xscPrettyFormat);
     }
 
@@ -43439,10 +46706,9 @@ public final class N extends CommonUtil {
      * @param xml the XML string to format
      * @param config the serialization configuration; only its indentation is used ({@code null} for the default
      *        four-space indentation)
-     * @return the formatted XML string (an empty string if the input is {@code null})
-     * @throws ParsingException if parsing or serialization rejects the input or its requested representation
-     * @throws UncheckedIOException if the DOM backend or a delegated value reader reports an {@code IOException} while parsing
-     *         the input, or a value serializer cannot read an underlying stream or reader while re-rendering it
+     * @return the formatted XML string (an empty string if the input is {@code null} or blank)
+     * @throws ParsingException if the DOM parser rejects malformed XML or a {@code DOCTYPE} declaration
+     * @throws UncheckedIOException if the DOM parser reports an {@code IOException} while reading the input
      * @see #formatXml(String, XmlSerConfig, Class)
      * @see #formatXml(String)
      */
@@ -43467,7 +46733,7 @@ public final class N extends CommonUtil {
         }
 
         final String indentation = (config == null ? Utils.xscPrettyFormat : config).getIndentation();
-        final StringBuilder sb = new StringBuilder(xml.length() * 2);
+        final StringBuilder sb = new StringBuilder((int) Math.min(xml.length() * 2L, Integer.MAX_VALUE - 8));
 
         // XML 1.1 requires its declaration; without it even escaped low controls are invalid XML 1.0.
         if ("1.1".equals(doc.getXmlVersion())) {
@@ -43703,7 +46969,7 @@ public final class N extends CommonUtil {
      * @param xml the XML string to format
      * @param config the serialization configuration (pretty formatting is always enabled; a supplied configuration with it disabled is copied)
      * @param transferType the type for deserialization during formatting
-     * @return the formatted XML string (an empty string if the input is {@code null}, unless {@code transferType} is a primitive, optional or holder
+     * @return the formatted XML string (an empty string if the input is {@code null} or empty, unless {@code transferType} is a primitive, optional or holder
      *         type: its default value is formatted instead - for example {@code "0"} for {@code int.class}, and {@code "null"} for an empty optional or holder)
      * @throws IllegalArgumentException if {@code transferType} is {@code null}
      * @throws ParsingException if parsing or serialization rejects the input or its requested representation
@@ -43714,6 +46980,8 @@ public final class N extends CommonUtil {
      */
     public static String formatXml(final String xml, final XmlSerConfig config, final Class<?> transferType)
             throws IllegalArgumentException, ParsingException, UncheckedIOException {
+        N.checkArgNotNull(transferType, "transferType");
+
         final XmlSerConfig configToUse = config == null ? Utils.xscPrettyFormat : (!config.isPrettyFormat() ? config.copy().setPrettyFormat(true) : config);
 
         return toXml(fromXml(xml, transferType), configToUse);
@@ -43741,7 +47009,7 @@ public final class N extends CommonUtil {
      * @param xml the XML string to format
      * @param config the serialization configuration (pretty formatting is always enabled; a supplied configuration with it disabled is copied)
      * @param transferType the Type for deserialization during formatting with generic information
-     * @return the formatted XML string (an empty string if the input is {@code null}, unless {@code transferType} is a primitive, optional or holder
+     * @return the formatted XML string (an empty string if the input is {@code null} or empty, unless {@code transferType} is a primitive, optional or holder
      *         type: its default value is formatted instead - for example {@code "0"} for {@code int.class}, and {@code "null"} for an empty optional or holder)
      * @throws IllegalArgumentException if {@code transferType} is {@code null}
      * @throws ParsingException if parsing or serialization rejects the input or its requested representation
@@ -43752,6 +47020,8 @@ public final class N extends CommonUtil {
      */
     public static String formatXml(final String xml, final XmlSerConfig config, final Type<?> transferType)
             throws IllegalArgumentException, ParsingException, UncheckedIOException {
+        N.checkArgNotNull(transferType, "transferType");
+
         final XmlSerConfig configToUse = config == null ? Utils.xscPrettyFormat : (!config.isPrettyFormat() ? config.copy().setPrettyFormat(true) : config);
 
         return toXml(fromXml(xml, transferType), configToUse);
@@ -43760,7 +47030,7 @@ public final class N extends CommonUtil {
     /**
      * Returns the JSON string representation converted from the XML string.
      *
-     * <p><b>A lossy model round trip:</b> the XML is deserialized into the given type (or a {@code Map}) and serialized
+     * <p><b>A lossy model round trip:</b> the XML is deserialized into a {@code Map} and serialized
      * as JSON, so only XML in abacus's own serialization format survives intact. For ordinary XML, repeated sibling
      * elements keep only the last value, attributes, text, CDATA and mixed content are dropped, namespace prefixes are
      * stripped, and the root element name is dropped.</p>
@@ -43773,7 +47043,7 @@ public final class N extends CommonUtil {
      * }</pre>
      *
      * @param xml the XML string to convert
-     * @return the JSON string representation (an empty string if the input is {@code null})
+     * @return the JSON string representation (an empty string if the input is {@code null} or empty)
      * @throws ParsingException if parsing or serialization rejects the input or its requested representation
      * @throws UncheckedIOException if the DOM backend or a delegated value reader reports an {@code IOException} while parsing
      *         the XML, or a value serializer cannot read an underlying stream or reader while generating the JSON
@@ -43800,9 +47070,10 @@ public final class N extends CommonUtil {
      * }</pre>
      *
      * @param xml the XML string to convert
-     * @param transferType the intermediate type for parsing during conversion (must be Bean or Map type)
-     * @return the JSON string representation (an empty string if the input is {@code null}, unless {@code transferType} is a primitive, optional or
-     *         holder type: its default value is converted instead - for example {@code "0"} for {@code int.class}, and {@code null} for an empty optional or holder)
+     * @param transferType the intermediate type for parsing during conversion
+     * @return the JSON string representation (an empty string if the input is {@code null} or empty, unless {@code transferType} is a primitive
+     *         type, whose default value is converted instead - for example {@code "0"} for {@code int.class} and {@code "false"} for
+     *         {@code boolean.class}; an empty optional or holder default value also converts to {@code ""})
      * @throws IllegalArgumentException if {@code transferType} is {@code null}
      * @throws ParsingException if parsing or serialization rejects the input or its requested representation
      * @throws UncheckedIOException if the DOM backend or a delegated value reader reports an {@code IOException} while parsing
@@ -43811,11 +47082,17 @@ public final class N extends CommonUtil {
      * @see #jsonToXml(String, Class)
      */
     public static String xmlToJson(final String xml, final Class<?> transferType) throws IllegalArgumentException, ParsingException, UncheckedIOException {
+        N.checkArgNotNull(transferType, "transferType");
+
         return Utils.jsonParser.serialize(Utils.xmlParser.deserialize(xml, transferType), Utils.jsc);
     }
 
     /**
      * Returns the XML string representation converted from the JSON string.
+     *
+     * <p>This overload deserializes the JSON into {@code Map.class} (so top-level member order is not guaranteed and
+     * non-object JSON inputs such as arrays or scalars throw {@link ParsingException}; use {@link #jsonToXml(String, Class)}
+     * for non-object roots).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -43825,7 +47102,7 @@ public final class N extends CommonUtil {
      * }</pre>
      *
      * @param json the JSON string to convert
-     * @return the XML string representation (an empty string if the input is {@code null})
+     * @return the XML string representation (an empty string if the input is {@code null}, or {@code "<map></map>"} if the input is {@code ""})
      * @throws ParsingException if parsing or serialization rejects the input or its requested representation
      * @throws UncheckedIOException if a delegated value reader or converter reports an I/O failure while parsing the JSON,
      *         or a value serializer cannot read an underlying stream or reader while generating the XML
@@ -43847,9 +47124,11 @@ public final class N extends CommonUtil {
      * }</pre>
      *
      * @param json the JSON string to convert
-     * @param transferType the intermediate type for parsing during conversion (must be Bean or Map type)
+     * @param transferType the intermediate type for parsing during conversion
      * @return the XML string representation (an empty string if the input is {@code null}, unless {@code transferType} is a primitive, optional or
-     *         holder type: its default value is converted instead - for example {@code "0"} for {@code int.class}, and {@code "null"} for an empty optional or holder)
+     *         holder type, whose default value is converted instead - for example {@code "0"} for {@code int.class}, and {@code "null"} for an empty optional
+     *         or holder; an empty string {@code ""} deserializes to an empty container or string for container/string {@code transferType}s - for example
+     *         {@code "<map></map>"} - and to the default value otherwise)
      * @throws IllegalArgumentException if {@code transferType} is {@code null}
      * @throws ParsingException if parsing or serialization rejects the input or its requested representation
      * @throws UncheckedIOException if a delegated value reader or converter reports an I/O failure while parsing the JSON,
@@ -43858,6 +47137,8 @@ public final class N extends CommonUtil {
      * @see #xmlToJson(String, Class)
      */
     public static String jsonToXml(final String json, final Class<?> transferType) throws IllegalArgumentException, ParsingException, UncheckedIOException {
+        N.checkArgNotNull(transferType, "transferType");
+
         return Utils.xmlParser.serialize(Utils.jsonParser.deserialize(json, transferType));
     }
 
@@ -44218,16 +47499,18 @@ public final class N extends CommonUtil {
      */
     public static <T, E extends Exception> void forEach(final Collection<? extends T> c, int fromIndex, final int toIndex,
             final Throwables.Consumer<? super T, E> action) throws IndexOutOfBoundsException, IllegalArgumentException, E {
+        final int size = size(c);
+
         if (fromIndex != -1 || toIndex != -1) { // (-1, -1) is the empty reverse range: (length - 1, -1) of an empty input
-            checkFromToIndex(fromIndex < toIndex ? fromIndex : (toIndex == -1 ? 0 : toIndex), Math.max(fromIndex, toIndex), size(c));
+            checkFromToIndex(fromIndex < toIndex ? fromIndex : (toIndex == -1 ? 0 : toIndex), Math.max(fromIndex, toIndex), size);
         }
         N.checkArgNotNull(action, cs.action);
 
-        if (isEmpty(c) || fromIndex == toIndex) {
+        if (size == 0 || fromIndex == toIndex) {
             return;
         }
 
-        fromIndex = min(c.size() - 1, fromIndex);
+        fromIndex = min(size - 1, fromIndex);
 
         // Capping fromIndex (== size in a reverse call) can collapse it onto toIndex, e.g. (size, size-1);
         // that is an empty range. The RandomAccess loops below handle it via strict bounds, but the
@@ -44236,75 +47519,85 @@ public final class N extends CommonUtil {
             return;
         }
 
-        if (c instanceof List && c instanceof RandomAccess) {
-            final List<T> list = (List<T>) c;
+        if (c instanceof List) {
+            final List<? extends T> list = (List<? extends T>) c;
 
-            if (fromIndex <= toIndex) {
-                for (int i = fromIndex; i < toIndex; i++) {
-                    action.accept(list.get(i));
+            if (c instanceof RandomAccess) {
+                if (fromIndex <= toIndex) {
+                    for (int i = fromIndex; i < toIndex; i++) {
+                        action.accept(list.get(i));
+                    }
+                } else {
+                    for (int i = fromIndex; i > toIndex; i--) {
+                        action.accept(list.get(i));
+                    }
+                }
+            } else if (fromIndex <= toIndex) {
+                final ListIterator<? extends T> iter = list.listIterator(fromIndex);
+
+                for (int i = fromIndex; i < toIndex && iter.hasNext(); i++) {
+                    action.accept(iter.next());
                 }
             } else {
-                for (int i = fromIndex; i > toIndex; i--) {
-                    action.accept(list.get(i));
+                final ListIterator<? extends T> iter = list.listIterator(fromIndex + 1);
+
+                for (int i = fromIndex; i > toIndex && iter.hasPrevious(); i--) {
+                    action.accept(iter.previous());
+                }
+            }
+        } else if (fromIndex <= toIndex) {
+            final Iterator<? extends T> iter = c.iterator();
+            int idx = 0;
+
+            while (idx < fromIndex && iter.hasNext()) {
+                iter.next();
+                idx++;
+            }
+
+            while (iter.hasNext()) {
+                action.accept(iter.next());
+
+                if (++idx >= toIndex) {
+                    break;
                 }
             }
         } else {
-            if (fromIndex <= toIndex) {
-                final Iterator<? extends T> iter = c.iterator();
-                int idx = 0;
+            final Iterator<T> descendingIterator = getDescendingIteratorIfPossible(c);
 
-                while (idx < fromIndex && iter.hasNext()) {
-                    iter.next();
-                    idx++;
+            if (descendingIterator != null) {
+                int idx = size - 1;
+
+                while (idx > fromIndex && descendingIterator.hasNext()) {
+                    descendingIterator.next();
+                    idx--;
                 }
 
-                while (iter.hasNext()) {
-                    action.accept(iter.next());
+                while (descendingIterator.hasNext()) {
+                    action.accept(descendingIterator.next());
 
-                    if (++idx >= toIndex) {
+                    if (--idx <= toIndex) {
                         break;
                     }
                 }
             } else {
-                final Iterator<T> descendingIterator = getDescendingIteratorIfPossible(c);
+                final Iterator<? extends T> iter = c.iterator();
+                int idx = 0;
 
-                if (descendingIterator != null) {
-                    int idx = c.size() - 1;
+                while (idx <= toIndex && iter.hasNext()) {
+                    iter.next();
+                    idx++;
+                }
 
-                    while (idx > fromIndex && descendingIterator.hasNext()) {
-                        descendingIterator.next();
-                        idx--;
-                    }
+                final int maxCount = fromIndex - toIndex;
+                final T[] a = (T[]) new Object[maxCount];
+                int count = 0;
 
-                    while (descendingIterator.hasNext()) {
-                        action.accept(descendingIterator.next());
+                while (count < maxCount && iter.hasNext()) {
+                    a[count++] = iter.next();
+                }
 
-                        if (--idx <= toIndex) {
-                            break;
-                        }
-                    }
-                } else {
-                    final Iterator<? extends T> iter = c.iterator();
-                    int idx = 0;
-
-                    while (idx <= toIndex && iter.hasNext()) {
-                        iter.next();
-                        idx++;
-                    }
-
-                    final T[] a = (T[]) new Object[fromIndex - toIndex];
-
-                    while (iter.hasNext()) {
-                        a[idx - 1 - toIndex] = iter.next();
-
-                        if (idx++ >= fromIndex) {
-                            break;
-                        }
-                    }
-
-                    for (int i = a.length - 1; i >= 0; i--) {
-                        action.accept(a[i]);
-                    }
+                for (int i = count - 1; i >= 0; i--) {
+                    action.accept(a[i]);
                 }
             }
         }
@@ -44395,7 +47688,7 @@ public final class N extends CommonUtil {
      * @see #forEach(Iterable, Throwables.Function, Throwables.BiConsumer)
      */
     public static <T, U, E extends Exception, E2 extends Exception> void forEach(final T[] a,
-            final Throwables.Function<? super T, ? extends Iterable<U>, E> flatMapper, final Throwables.BiConsumer<? super T, ? super U, E2> action)
+            final Throwables.Function<? super T, ? extends Iterable<? extends U>, E> flatMapper, final Throwables.BiConsumer<? super T, ? super U, E2> action)
             throws IllegalArgumentException, E, E2 {
         N.checkArgNotNull(flatMapper, cs.flatMapper);
         N.checkArgNotNull(action, cs.action);
@@ -44405,7 +47698,7 @@ public final class N extends CommonUtil {
         }
 
         for (final T t : a) {
-            final Iterable<U> c2 = flatMapper.apply(t);
+            final Iterable<? extends U> c2 = flatMapper.apply(t);
 
             if (c2 != null) {
                 for (final U u : c2) {
@@ -44440,7 +47733,7 @@ public final class N extends CommonUtil {
      * @see #forEach(Object[], Throwables.Function, Throwables.BiConsumer)
      */
     public static <T, U, E extends Exception, E2 extends Exception> void forEach(final Iterable<? extends T> c,
-            final Throwables.Function<? super T, ? extends Iterable<U>, E> flatMapper, final Throwables.BiConsumer<? super T, ? super U, E2> action)
+            final Throwables.Function<? super T, ? extends Iterable<? extends U>, E> flatMapper, final Throwables.BiConsumer<? super T, ? super U, E2> action)
             throws IllegalArgumentException, E, E2 {
         N.checkArgNotNull(flatMapper, cs.flatMapper);
         N.checkArgNotNull(action, cs.action);
@@ -44450,7 +47743,7 @@ public final class N extends CommonUtil {
         }
 
         for (final T t : c) {
-            final Iterable<U> c2 = flatMapper.apply(t);
+            final Iterable<? extends U> c2 = flatMapper.apply(t);
 
             if (c2 != null) {
                 for (final U u : c2) {
@@ -44485,7 +47778,7 @@ public final class N extends CommonUtil {
      * @see #forEach(Iterable, Throwables.Function, Throwables.BiConsumer)
      */
     public static <T, U, E extends Exception, E2 extends Exception> void forEach(final Iterator<? extends T> iterator,
-            final Throwables.Function<? super T, ? extends Iterable<U>, E> flatMapper, final Throwables.BiConsumer<? super T, ? super U, E2> action)
+            final Throwables.Function<? super T, ? extends Iterable<? extends U>, E> flatMapper, final Throwables.BiConsumer<? super T, ? super U, E2> action)
             throws IllegalArgumentException, E, E2 {
         N.checkArgNotNull(flatMapper, cs.flatMapper);
         N.checkArgNotNull(action, cs.action);
@@ -44499,7 +47792,7 @@ public final class N extends CommonUtil {
         while (iterator.hasNext()) {
             t = iterator.next();
 
-            final Iterable<U> c2 = flatMapper.apply(t);
+            final Iterable<? extends U> c2 = flatMapper.apply(t);
 
             if (c2 != null) {
                 for (final U u : c2) {
@@ -44543,8 +47836,8 @@ public final class N extends CommonUtil {
      * @see #forEachNonNull(Object[], Throwables.Function, Throwables.Function, Throwables.TriConsumer)
      */
     public static <T, T2, T3, E extends Exception, E2 extends Exception, E3 extends Exception> void forEach(final T[] a,
-            final Throwables.Function<? super T, ? extends Iterable<T2>, E> flatMapper,
-            final Throwables.Function<? super T2, ? extends Iterable<T3>, E2> flatMapper2,
+            final Throwables.Function<? super T, ? extends Iterable<? extends T2>, E> flatMapper,
+            final Throwables.Function<? super T2, ? extends Iterable<? extends T3>, E2> flatMapper2,
             final Throwables.TriConsumer<? super T, ? super T2, ? super T3, E3> action) throws IllegalArgumentException, E, E2, E3 {
         N.checkArgNotNull(flatMapper, cs.flatMapper);
         N.checkArgNotNull(flatMapper2, cs.flatMapper2);
@@ -44555,11 +47848,11 @@ public final class N extends CommonUtil {
         }
 
         for (final T t : a) {
-            final Iterable<T2> c2 = flatMapper.apply(t);
+            final Iterable<? extends T2> c2 = flatMapper.apply(t);
 
             if (c2 != null) {
                 for (final T2 t2 : c2) {
-                    final Iterable<T3> c3 = flatMapper2.apply(t2);
+                    final Iterable<? extends T3> c3 = flatMapper2.apply(t2);
 
                     if (c3 != null) {
                         for (final T3 t3 : c3) {
@@ -44606,8 +47899,8 @@ public final class N extends CommonUtil {
      * @see #forEachNonNull(Iterable, Throwables.Function, Throwables.Function, Throwables.TriConsumer)
      */
     public static <T, T2, T3, E extends Exception, E2 extends Exception, E3 extends Exception> void forEach(final Iterable<? extends T> c,
-            final Throwables.Function<? super T, ? extends Iterable<T2>, E> flatMapper,
-            final Throwables.Function<? super T2, ? extends Iterable<T3>, E2> flatMapper2,
+            final Throwables.Function<? super T, ? extends Iterable<? extends T2>, E> flatMapper,
+            final Throwables.Function<? super T2, ? extends Iterable<? extends T3>, E2> flatMapper2,
             final Throwables.TriConsumer<? super T, ? super T2, ? super T3, E3> action) throws IllegalArgumentException, E, E2, E3 {
         N.checkArgNotNull(flatMapper, cs.flatMapper);
         N.checkArgNotNull(flatMapper2, cs.flatMapper2);
@@ -44618,11 +47911,11 @@ public final class N extends CommonUtil {
         }
 
         for (final T t : c) {
-            final Iterable<T2> c2 = flatMapper.apply(t);
+            final Iterable<? extends T2> c2 = flatMapper.apply(t);
 
             if (c2 != null) {
                 for (final T2 t2 : c2) {
-                    final Iterable<T3> c3 = flatMapper2.apply(t2);
+                    final Iterable<? extends T3> c3 = flatMapper2.apply(t2);
 
                     if (c3 != null) {
                         for (final T3 t3 : c3) {
@@ -44669,8 +47962,8 @@ public final class N extends CommonUtil {
      * @see #forEachNonNull(Iterator, Throwables.Function, Throwables.Function, Throwables.TriConsumer)
      */
     public static <T, T2, T3, E extends Exception, E2 extends Exception, E3 extends Exception> void forEach(final Iterator<? extends T> iterator,
-            final Throwables.Function<? super T, ? extends Iterable<T2>, E> flatMapper,
-            final Throwables.Function<? super T2, ? extends Iterable<T3>, E2> flatMapper2,
+            final Throwables.Function<? super T, ? extends Iterable<? extends T2>, E> flatMapper,
+            final Throwables.Function<? super T2, ? extends Iterable<? extends T3>, E2> flatMapper2,
             final Throwables.TriConsumer<? super T, ? super T2, ? super T3, E3> action) throws IllegalArgumentException, E, E2, E3 {
         N.checkArgNotNull(flatMapper, cs.flatMapper);
         N.checkArgNotNull(flatMapper2, cs.flatMapper2);
@@ -44685,11 +47978,11 @@ public final class N extends CommonUtil {
         while (iterator.hasNext()) {
             t = iterator.next();
 
-            final Iterable<T2> c2 = flatMapper.apply(t);
+            final Iterable<? extends T2> c2 = flatMapper.apply(t);
 
             if (c2 != null) {
                 for (final T2 t2 : c2) {
-                    final Iterable<T3> c3 = flatMapper2.apply(t2);
+                    final Iterable<? extends T3> c3 = flatMapper2.apply(t2);
 
                     if (c3 != null) {
                         for (final T3 t3 : c3) {
@@ -45312,7 +48605,7 @@ public final class N extends CommonUtil {
      * @see #forEach(Object[], Throwables.Function, Throwables.BiConsumer)
      */
     public static <T, U, E extends Exception, E2 extends Exception> void forEachNonNull(final T[] a,
-            final Throwables.Function<? super T, ? extends Iterable<U>, E> flatMapper, final Throwables.BiConsumer<? super T, ? super U, E2> action)
+            final Throwables.Function<? super T, ? extends Iterable<? extends U>, E> flatMapper, final Throwables.BiConsumer<? super T, ? super U, E2> action)
             throws IllegalArgumentException, E, E2 {
         N.checkArgNotNull(flatMapper, cs.flatMapper);
         N.checkArgNotNull(action, cs.action);
@@ -45323,7 +48616,7 @@ public final class N extends CommonUtil {
 
         for (final T t : a) {
             if (t != null) {
-                final Iterable<U> c2 = flatMapper.apply(t);
+                final Iterable<? extends U> c2 = flatMapper.apply(t);
 
                 if (c2 != null) {
                     for (final U u : c2) {
@@ -45361,7 +48654,7 @@ public final class N extends CommonUtil {
      * @see #forEach(Iterable, Throwables.Function, Throwables.BiConsumer)
      */
     public static <T, U, E extends Exception, E2 extends Exception> void forEachNonNull(final Iterable<? extends T> c,
-            final Throwables.Function<? super T, ? extends Iterable<U>, E> flatMapper, final Throwables.BiConsumer<? super T, ? super U, E2> action)
+            final Throwables.Function<? super T, ? extends Iterable<? extends U>, E> flatMapper, final Throwables.BiConsumer<? super T, ? super U, E2> action)
             throws IllegalArgumentException, E, E2 {
         N.checkArgNotNull(flatMapper, cs.flatMapper);
         N.checkArgNotNull(action, cs.action);
@@ -45372,7 +48665,7 @@ public final class N extends CommonUtil {
 
         for (final T t : c) {
             if (t != null) {
-                final Iterable<U> c2 = flatMapper.apply(t);
+                final Iterable<? extends U> c2 = flatMapper.apply(t);
 
                 if (c2 != null) {
                     for (final U u : c2) {
@@ -45410,7 +48703,7 @@ public final class N extends CommonUtil {
      * @see #forEach(Iterator, Throwables.Function, Throwables.BiConsumer)
      */
     public static <T, U, E extends Exception, E2 extends Exception> void forEachNonNull(final Iterator<? extends T> iterator,
-            final Throwables.Function<? super T, ? extends Iterable<U>, E> flatMapper, final Throwables.BiConsumer<? super T, ? super U, E2> action)
+            final Throwables.Function<? super T, ? extends Iterable<? extends U>, E> flatMapper, final Throwables.BiConsumer<? super T, ? super U, E2> action)
             throws IllegalArgumentException, E, E2 {
         N.checkArgNotNull(flatMapper, cs.flatMapper);
         N.checkArgNotNull(action, cs.action);
@@ -45425,7 +48718,7 @@ public final class N extends CommonUtil {
             t = iterator.next();
 
             if (t != null) {
-                final Iterable<U> c2 = flatMapper.apply(t);
+                final Iterable<? extends U> c2 = flatMapper.apply(t);
 
                 if (c2 != null) {
                     for (final U u : c2) {
@@ -45471,8 +48764,8 @@ public final class N extends CommonUtil {
      * @see #forEach(Object[], Throwables.Function, Throwables.Function, Throwables.TriConsumer)
      */
     public static <T, T2, T3, E extends Exception, E2 extends Exception, E3 extends Exception> void forEachNonNull(final T[] a,
-            final Throwables.Function<? super T, ? extends Iterable<T2>, E> flatMapper,
-            final Throwables.Function<? super T2, ? extends Iterable<T3>, E2> flatMapper2,
+            final Throwables.Function<? super T, ? extends Iterable<? extends T2>, E> flatMapper,
+            final Throwables.Function<? super T2, ? extends Iterable<? extends T3>, E2> flatMapper2,
             final Throwables.TriConsumer<? super T, ? super T2, ? super T3, E3> action) throws IllegalArgumentException, E, E2, E3 {
         N.checkArgNotNull(flatMapper, cs.flatMapper);
         N.checkArgNotNull(flatMapper2, cs.flatMapper2);
@@ -45484,12 +48777,12 @@ public final class N extends CommonUtil {
 
         for (final T t : a) {
             if (t != null) {
-                final Iterable<T2> c2 = flatMapper.apply(t);
+                final Iterable<? extends T2> c2 = flatMapper.apply(t);
 
                 if (c2 != null) {
                     for (final T2 t2 : c2) {
                         if (t2 != null) {
-                            final Iterable<T3> c3 = flatMapper2.apply(t2);
+                            final Iterable<? extends T3> c3 = flatMapper2.apply(t2);
 
                             if (c3 != null) {
                                 for (final T3 t3 : c3) {
@@ -45538,8 +48831,8 @@ public final class N extends CommonUtil {
      * @see #forEach(Iterable, Throwables.Function, Throwables.Function, Throwables.TriConsumer)
      */
     public static <T, T2, T3, E extends Exception, E2 extends Exception, E3 extends Exception> void forEachNonNull(final Iterable<? extends T> c,
-            final Throwables.Function<? super T, ? extends Iterable<T2>, E> flatMapper,
-            final Throwables.Function<? super T2, ? extends Iterable<T3>, E2> flatMapper2,
+            final Throwables.Function<? super T, ? extends Iterable<? extends T2>, E> flatMapper,
+            final Throwables.Function<? super T2, ? extends Iterable<? extends T3>, E2> flatMapper2,
             final Throwables.TriConsumer<? super T, ? super T2, ? super T3, E3> action) throws IllegalArgumentException, E, E2, E3 {
         N.checkArgNotNull(flatMapper, cs.flatMapper);
         N.checkArgNotNull(flatMapper2, cs.flatMapper2);
@@ -45551,12 +48844,12 @@ public final class N extends CommonUtil {
 
         for (final T t : c) {
             if (t != null) {
-                final Iterable<T2> c2 = flatMapper.apply(t);
+                final Iterable<? extends T2> c2 = flatMapper.apply(t);
 
                 if (c2 != null) {
                     for (final T2 t2 : c2) {
                         if (t2 != null) {
-                            final Iterable<T3> c3 = flatMapper2.apply(t2);
+                            final Iterable<? extends T3> c3 = flatMapper2.apply(t2);
 
                             if (c3 != null) {
                                 for (final T3 t3 : c3) {
@@ -45605,8 +48898,8 @@ public final class N extends CommonUtil {
      * @see #forEach(Iterator, Throwables.Function, Throwables.Function, Throwables.TriConsumer)
      */
     public static <T, T2, T3, E extends Exception, E2 extends Exception, E3 extends Exception> void forEachNonNull(final Iterator<? extends T> iterator,
-            final Throwables.Function<? super T, ? extends Iterable<T2>, E> flatMapper,
-            final Throwables.Function<? super T2, ? extends Iterable<T3>, E2> flatMapper2,
+            final Throwables.Function<? super T, ? extends Iterable<? extends T2>, E> flatMapper,
+            final Throwables.Function<? super T2, ? extends Iterable<? extends T3>, E2> flatMapper2,
             final Throwables.TriConsumer<? super T, ? super T2, ? super T3, E3> action) throws IllegalArgumentException, E, E2, E3 {
         N.checkArgNotNull(flatMapper, cs.flatMapper);
         N.checkArgNotNull(flatMapper2, cs.flatMapper2);
@@ -45622,12 +48915,12 @@ public final class N extends CommonUtil {
             t = iterator.next();
 
             if (t != null) {
-                final Iterable<T2> c2 = flatMapper.apply(t);
+                final Iterable<? extends T2> c2 = flatMapper.apply(t);
 
                 if (c2 != null) {
                     for (final T2 t2 : c2) {
                         if (t2 != null) {
-                            final Iterable<T3> c3 = flatMapper2.apply(t2);
+                            final Iterable<? extends T3> c3 = flatMapper2.apply(t2);
 
                             if (c3 != null) {
                                 for (final T3 t3 : c3) {
@@ -45767,16 +49060,18 @@ public final class N extends CommonUtil {
      */
     public static <T, E extends Exception> void forEachIndexed(final Collection<? extends T> c, int fromIndex, final int toIndex,
             final Throwables.IntObjConsumer<? super T, E> action) throws IndexOutOfBoundsException, IllegalArgumentException, E {
+        final int size = size(c);
+
         if (fromIndex != -1 || toIndex != -1) { // (-1, -1) is the empty reverse range: (length - 1, -1) of an empty input
-            checkFromToIndex(fromIndex < toIndex ? fromIndex : (toIndex == -1 ? 0 : toIndex), Math.max(fromIndex, toIndex), size(c));
+            checkFromToIndex(fromIndex < toIndex ? fromIndex : (toIndex == -1 ? 0 : toIndex), Math.max(fromIndex, toIndex), size);
         }
         N.checkArgNotNull(action, cs.action);
 
-        if (isEmpty(c) || fromIndex == toIndex) {
+        if (size == 0 || fromIndex == toIndex) {
             return;
         }
 
-        fromIndex = min(c.size() - 1, fromIndex);
+        fromIndex = min(size - 1, fromIndex);
 
         // Capping fromIndex (== size in a reverse call) can collapse it onto toIndex, e.g. (size, size-1);
         // that is an empty range. The RandomAccess loops below handle it via strict bounds, but the
@@ -45785,75 +49080,85 @@ public final class N extends CommonUtil {
             return;
         }
 
-        if (c instanceof List && c instanceof RandomAccess) {
-            final List<T> list = (List<T>) c;
+        if (c instanceof List) {
+            final List<? extends T> list = (List<? extends T>) c;
 
-            if (fromIndex <= toIndex) {
-                for (int i = fromIndex; i < toIndex; i++) {
-                    action.accept(i, list.get(i));
+            if (c instanceof RandomAccess) {
+                if (fromIndex <= toIndex) {
+                    for (int i = fromIndex; i < toIndex; i++) {
+                        action.accept(i, list.get(i));
+                    }
+                } else {
+                    for (int i = fromIndex; i > toIndex; i--) {
+                        action.accept(i, list.get(i));
+                    }
+                }
+            } else if (fromIndex < toIndex) {
+                final ListIterator<? extends T> iter = list.listIterator(fromIndex);
+
+                for (int i = fromIndex; i < toIndex && iter.hasNext(); i++) {
+                    action.accept(i, iter.next());
                 }
             } else {
-                for (int i = fromIndex; i > toIndex; i--) {
-                    action.accept(i, list.get(i));
+                final ListIterator<? extends T> iter = list.listIterator(fromIndex + 1);
+
+                for (int i = fromIndex; i > toIndex && iter.hasPrevious(); i--) {
+                    action.accept(i, iter.previous());
+                }
+            }
+        } else if (fromIndex < toIndex) {
+            final Iterator<? extends T> iter = c.iterator();
+            int idx = 0;
+
+            while (idx < fromIndex && iter.hasNext()) {
+                iter.next();
+                idx++;
+            }
+
+            while (iter.hasNext()) {
+                action.accept(idx, iter.next());
+
+                if (++idx >= toIndex) {
+                    break;
                 }
             }
         } else {
-            if (fromIndex < toIndex) {
-                final Iterator<? extends T> iter = c.iterator();
-                int idx = 0;
+            final Iterator<T> descendingIterator = getDescendingIteratorIfPossible(c);
 
-                while (idx < fromIndex && iter.hasNext()) {
-                    iter.next();
-                    idx++;
+            if (descendingIterator != null) {
+                int idx = size - 1;
+
+                while (idx > fromIndex && descendingIterator.hasNext()) {
+                    descendingIterator.next();
+                    idx--;
                 }
 
-                while (iter.hasNext()) {
-                    action.accept(idx, iter.next());
+                while (descendingIterator.hasNext()) {
+                    action.accept(idx, descendingIterator.next());
 
-                    if (++idx >= toIndex) {
+                    if (--idx <= toIndex) {
                         break;
                     }
                 }
             } else {
-                final Iterator<T> descendingIterator = getDescendingIteratorIfPossible(c);
+                final Iterator<? extends T> iter = c.iterator();
+                int idx = 0;
 
-                if (descendingIterator != null) {
-                    int idx = c.size() - 1;
+                while (idx <= toIndex && iter.hasNext()) {
+                    iter.next();
+                    idx++;
+                }
 
-                    while (idx > fromIndex && descendingIterator.hasNext()) {
-                        descendingIterator.next();
-                        idx--;
-                    }
+                final int maxCount = fromIndex - toIndex;
+                final T[] a = (T[]) new Object[maxCount];
+                int count = 0;
 
-                    while (descendingIterator.hasNext()) {
-                        action.accept(idx, descendingIterator.next());
+                while (count < maxCount && iter.hasNext()) {
+                    a[count++] = iter.next();
+                }
 
-                        if (--idx <= toIndex) {
-                            break;
-                        }
-                    }
-                } else {
-                    final Iterator<? extends T> iter = c.iterator();
-                    int idx = 0;
-
-                    while (idx <= toIndex && iter.hasNext()) {
-                        iter.next();
-                        idx++;
-                    }
-
-                    final T[] a = (T[]) new Object[fromIndex - toIndex];
-
-                    while (iter.hasNext()) {
-                        a[idx - 1 - toIndex] = iter.next();
-
-                        if (idx++ >= fromIndex) {
-                            break;
-                        }
-                    }
-
-                    for (int i = a.length - 1; i >= 0; i--) {
-                        action.accept(i + toIndex + 1, a[i]);
-                    }
+                for (int i = count - 1; i >= 0; i--) {
+                    action.accept(i + toIndex + 1, a[i]);
                 }
             }
         }
@@ -45884,7 +49189,7 @@ public final class N extends CommonUtil {
             throws IllegalArgumentException, E {
         N.checkArgNotNull(action, cs.action);
 
-        if (c == null) {
+        if (isEmptyCollection(c)) {
             return;
         }
 
@@ -46069,8 +49374,19 @@ public final class N extends CommonUtil {
             return;
         }
 
-        final Iterator<? extends T> iter = ObjIterator.of(a);
-        forEachPair(iter, increment, action);
+        final int len = a.length;
+        // Stop once the next window start would reach or pass len (or once a[len - 1] was already paired when increment == 1).
+        final int stop = len - Math.max(2, increment);
+
+        for (int i = 0;;) {
+            action.accept(a[i], len - i > 1 ? a[i + 1] : null);
+
+            if (i >= stop) {
+                break;
+            }
+
+            i += increment;
+        }
     }
 
     /**
@@ -46113,6 +49429,10 @@ public final class N extends CommonUtil {
      *
      * <p>Note: With {@code increment == 1}, adjacent pairs overlap; only a singleton input is padded with {@code null}.
      * With larger increments, an incomplete final pair is padded with {@code null}.</p>
+     *
+     * <p>A pair padded with {@code null} is the last one: once the iterable's iterator has reported its end, within a pair
+     * or in the gap skipped between two pairs ({@code increment > 2}), it is not asked for further elements (as in
+     * {@code Seq.forEachPair}).</p>
      *
      * @param <T> the type of elements in the iterable
      * @param <E> the type of exception that the action may throw
@@ -46178,6 +49498,10 @@ public final class N extends CommonUtil {
      * <p>Note: With {@code increment == 1}, adjacent pairs overlap; only a singleton input is padded with {@code null}.
      * With larger increments, an incomplete final pair is padded with {@code null}.</p>
      *
+     * <p>A pair padded with {@code null} is the last one: once the iterator has reported its end, within a pair or in the
+     * gap skipped between two pairs ({@code increment > 2}), it is not asked for further elements (as in
+     * {@code Seq.forEachPair}).</p>
+     *
      * @param <T> the type of elements in the iterator
      * @param <E> the type of exception that the action may throw
      * @param iterator the iterator to iterate
@@ -46202,6 +49526,14 @@ public final class N extends CommonUtil {
         boolean isFirst = true;
         T prev = null;
 
+        // deep review 2026-11-30 (round 13, F3): as Seq.forEachPair (and the iterator-backed Stream.forEachPair since round
+        // 5, S-9). A pair that could not be filled is the last one: the loop ends there instead of asking the iterator
+        // again after it has reported its end (an iterator that reports the end once and then delivers more made this
+        // emit (a,null)(null,b)(b,c).., which are not windows of sliding(2, increment)). The gap between two pairs is
+        // walked by hasNext()/next() as Seq.of(iterator) advances over it, so every iterator is read as by Seq.
+        // deep review 2026-11-30 (round 14, H5): a gap walk that ran into the end ends the loop: the iterator is not asked
+        // again (it was asked once more, so one that reports its end once and then delivers more continued after the gap).
+        // skipNum is still >= 0 after the walk only when hasNext() stopped it.
         while (iterator.hasNext()) {
             if (increment > windowSize && !isFirst) {
                 int skipNum = increment - windowSize;
@@ -46210,15 +49542,28 @@ public final class N extends CommonUtil {
                     iterator.next();
                 }
 
-                if (!iterator.hasNext()) {
+                if (skipNum >= 0 || !iterator.hasNext()) {
                     break;
                 }
             }
 
             if (increment == 1) {
-                action.accept(isFirst ? iterator.next() : prev, (prev = (iterator.hasNext() ? iterator.next() : null)));
+                final T a = isFirst ? iterator.next() : prev;
+                final boolean hasB = iterator.hasNext();
+                prev = hasB ? iterator.next() : null;
+                action.accept(a, prev);
+
+                if (!hasB) {
+                    break;
+                }
             } else {
-                action.accept(iterator.next(), iterator.hasNext() ? iterator.next() : null);
+                final T a = iterator.next();
+                final boolean hasB = iterator.hasNext();
+                action.accept(a, hasB ? iterator.next() : null);
+
+                if (!hasB) {
+                    break;
+                }
             }
 
             isFirst = false;
@@ -46285,8 +49630,19 @@ public final class N extends CommonUtil {
             return;
         }
 
-        final Iterator<? extends T> iter = ObjIterator.of(a);
-        forEachTriple(iter, increment, action);
+        final int len = a.length;
+        // Stop once the previous window reached the end of the array (increment <= 3) or the next stride passes len.
+        final int stop = len - Math.max(3, increment);
+
+        for (int i = 0;;) {
+            action.accept(a[i], len - i > 1 ? a[i + 1] : null, len - i > 2 ? a[i + 2] : null);
+
+            if (i >= stop) {
+                break;
+            }
+
+            i += increment;
+        }
     }
 
     /**
@@ -46330,6 +49686,10 @@ public final class N extends CommonUtil {
      * <p>Note: With {@code increment == 1}, consecutive triples overlap by two elements; with {@code increment == 3},
      * they are non-overlapping. An incomplete emitted triple is padded with {@code null}.</p>
      *
+     * <p>A triple padded with {@code null} is the last one: once the iterable's iterator has reported its end, within a
+     * triple or in the gap skipped between two triples ({@code increment > 3}), it is not asked for further elements (as
+     * in {@code Seq.forEachTriple}).</p>
+     *
      * @param <T> the type of elements in the iterable
      * @param <E> the type of exception that the action may throw
      * @param c the iterable to iterate
@@ -46345,7 +49705,7 @@ public final class N extends CommonUtil {
         checkArgPositive(increment, cs.increment);
         N.checkArgNotNull(action, cs.action);
 
-        if (c == null) {
+        if (isEmptyCollection(c)) {
             return;
         }
 
@@ -46394,6 +49754,10 @@ public final class N extends CommonUtil {
      * <p>Note: With {@code increment == 1}, consecutive triples overlap by two elements; with {@code increment == 3},
      * they are non-overlapping. An incomplete emitted triple is padded with {@code null}.</p>
      *
+     * <p>A triple padded with {@code null} is the last one: once the iterator has reported its end, within a triple or in
+     * the gap skipped between two triples ({@code increment > 3}), it is not asked for further elements (as in
+     * {@code Seq.forEachTriple}).</p>
+     *
      * @param <T> the type of elements in the iterator
      * @param <E> the type of exception that the action may throw
      * @param iterator the iterator to iterate
@@ -46419,6 +49783,11 @@ public final class N extends CommonUtil {
         T prev = null;
         T prev2 = null;
 
+        // deep review 2026-11-30 (round 13, F3): as Seq.forEachTriple (and the iterator-backed Stream.forEachTriple since
+        // round 5, S-9). A triple that could not be filled is the last one (a missing second element is never followed by
+        // a read for the third), and the gap between two triples is walked as Seq.of(iterator) advances over it: see
+        // forEachPair(Iterator, int, ..) above.
+        // deep review 2026-11-30 (round 14, H5): a gap walk that ran into the end ends the loop, as in forEachPair above.
         while (iterator.hasNext()) {
             if (increment > windowSize && !isFirst) {
                 int skipNum = increment - windowSize;
@@ -46427,19 +49796,44 @@ public final class N extends CommonUtil {
                     iterator.next();
                 }
 
-                if (!iterator.hasNext()) {
+                if (skipNum >= 0 || !iterator.hasNext()) {
                     break;
                 }
             }
 
             if (increment == 1) {
-                action.accept(isFirst ? iterator.next() : prev2, (prev2 = (isFirst ? (iterator.hasNext() ? iterator.next() : null) : prev)),
-                        (prev = (iterator.hasNext() ? iterator.next() : null)));
+                final T a = isFirst ? iterator.next() : prev2;
+                final boolean hasB = !isFirst || iterator.hasNext();
+                prev2 = isFirst ? (hasB ? iterator.next() : null) : prev;
+                final boolean hasC = hasB && iterator.hasNext();
+                prev = hasC ? iterator.next() : null;
+                action.accept(a, prev2, prev);
+
+                if (!hasC) {
+                    break;
+                }
             } else if (increment == 2) {
-                action.accept(isFirst ? iterator.next() : prev, iterator.hasNext() ? iterator.next() : null,
-                        (prev = (iterator.hasNext() ? iterator.next() : null)));
+                final T a = isFirst ? iterator.next() : prev;
+                final boolean hasB = iterator.hasNext();
+                final T b = hasB ? iterator.next() : null;
+                final boolean hasC = hasB && iterator.hasNext();
+                prev = hasC ? iterator.next() : null;
+                action.accept(a, b, prev);
+
+                if (!hasC) {
+                    break;
+                }
             } else {
-                action.accept(iterator.next(), iterator.hasNext() ? iterator.next() : null, iterator.hasNext() ? iterator.next() : null);
+                final T a = iterator.next();
+                final boolean hasB = iterator.hasNext();
+                final T b = hasB ? iterator.next() : null;
+                final boolean hasC = hasB && iterator.hasNext();
+                final T c = hasC ? iterator.next() : null;
+                action.accept(a, b, c);
+
+                if (!hasC) {
+                    break;
+                }
             }
 
             isFirst = false;
@@ -46481,6 +49875,7 @@ public final class N extends CommonUtil {
     public static <T, E extends Exception> void forEachInParallel(final Iterable<? extends T> c, final Throwables.Consumer<? super T, E> elementConsumer,
             final int processThreadNum) throws IllegalArgumentException, IllegalStateException, RuntimeException, Error {
         N.checkArgNotNull(elementConsumer, cs.elementConsumer);
+        checkArgPositive(processThreadNum, cs.processThreadNum);
 
         forEachInParallel(c, elementConsumer, processThreadNum, N.ASYNC_EXECUTOR.getExecutor());
     }
@@ -46529,6 +49924,10 @@ public final class N extends CommonUtil {
 
         final int size = c instanceof Collection ? ((Collection<T>) c).size() : Integer.MAX_VALUE;
 
+        if (size <= 0) {
+            return;
+        }
+
         forEachInParallel(c.iterator(), elementConsumer, N.min(size, processThreadNum), executor);
     }
 
@@ -46566,6 +49965,7 @@ public final class N extends CommonUtil {
     public static <T, E extends Exception> void forEachInParallel(final Iterator<? extends T> iterator, final Throwables.Consumer<? super T, E> elementConsumer,
             final int processThreadNum) throws IllegalArgumentException, IllegalStateException, RuntimeException, Error {
         N.checkArgNotNull(elementConsumer, cs.elementConsumer);
+        checkArgPositive(processThreadNum, cs.processThreadNum);
 
         forEachInParallel(iterator, elementConsumer, processThreadNum, N.ASYNC_EXECUTOR.getExecutor());
     }
@@ -46608,7 +50008,10 @@ public final class N extends CommonUtil {
         checkArgPositive(processThreadNum, cs.processThreadNum);
         N.checkArgNotNull(executor, cs.executor);
 
-        final Iterator<? extends T> iteratorII = iterator == null ? ObjIterator.empty() : iterator;
+        if (iterator == null) {
+            return;
+        }
+
         final CountDownLatch countDownLatch = new CountDownLatch(processThreadNum);
         // AtomicReference, not Holder: every worker polls this on each iteration without
         // synchronizing, and Holder's field is not volatile - so a worker could miss a sibling's
@@ -46618,6 +50021,10 @@ public final class N extends CommonUtil {
         // The thread the first failure was raised on, written together with errorHolder: an InterruptedException
         // thrown by a worker on a pool thread must not re-interrupt the calling thread.
         final AtomicReference<Thread> errorThreadHolder = new AtomicReference<>();
+        final Thread callingThread = Thread.currentThread();
+        // Track any InterruptedException raised inline on the calling thread (e.g., CallerRunsPolicy),
+        // even when it is recorded as a secondary suppressed failure.
+        final MutableBoolean interruptedOnCallingThread = MutableBoolean.of(false);
 
         int submittedWorkerCount = 0;
 
@@ -46628,13 +50035,13 @@ public final class N extends CommonUtil {
 
                     try {
                         while (errorHolder.get() == null) {
-                            synchronized (iteratorII) {
+                            synchronized (iterator) {
                                 if (errorHolder.get() != null) {
                                     break;
                                 }
 
-                                if (iteratorII.hasNext()) {
-                                    element = iteratorII.next();
+                                if (iterator.hasNext()) {
+                                    element = iterator.next();
                                 } else {
                                     break;
                                 }
@@ -46646,6 +50053,10 @@ public final class N extends CommonUtil {
                                                   // the action is recorded and surfaced, instead of leaking to
                                                   // the executor while the other workers keep running and this
                                                   // method returns as if it had succeeded.
+                        if (e instanceof InterruptedException && Thread.currentThread() == callingThread) {
+                            interruptedOnCallingThread.setTrue();
+                        }
+
                         synchronized (errorHolder) {
                             if (errorHolder.get() == null) {
                                 errorHolder.set(e);
@@ -46695,6 +50106,10 @@ public final class N extends CommonUtil {
             throw ExceptionUtil.toRuntimeException(e, true);
         }
 
+        if (interruptedOnCallingThread.isTrue()) {
+            Thread.currentThread().interrupt();
+        }
+
         if (errorHolder.get() != null) {
             throw ExceptionUtil.toRuntimeException(errorHolder.get(), errorThreadHolder.get() == Thread.currentThread(), true);
         }
@@ -46737,6 +50152,7 @@ public final class N extends CommonUtil {
             final Throwables.IntObjConsumer<? super T, E> elementConsumer, final int processThreadNum)
             throws IllegalArgumentException, IllegalStateException, RuntimeException, Error {
         N.checkArgNotNull(elementConsumer, cs.elementConsumer);
+        checkArgPositive(processThreadNum, cs.processThreadNum);
 
         forEachIndexedInParallel(c, elementConsumer, processThreadNum, N.ASYNC_EXECUTOR.getExecutor());
     }
@@ -46786,6 +50202,10 @@ public final class N extends CommonUtil {
 
         final int size = c instanceof Collection ? ((Collection<T>) c).size() : Integer.MAX_VALUE;
 
+        if (size <= 0) {
+            return;
+        }
+
         forEachIndexedInParallel(c.iterator(), elementConsumer, N.min(size, processThreadNum), executor);
     }
 
@@ -46825,6 +50245,7 @@ public final class N extends CommonUtil {
             final Throwables.IntObjConsumer<? super T, E> elementConsumer, final int processThreadNum)
             throws IllegalArgumentException, IllegalStateException, RuntimeException, Error {
         N.checkArgNotNull(elementConsumer, cs.elementConsumer);
+        checkArgPositive(processThreadNum, cs.processThreadNum);
 
         forEachIndexedInParallel(iterator, elementConsumer, processThreadNum, N.ASYNC_EXECUTOR.getExecutor());
     }
@@ -46870,7 +50291,10 @@ public final class N extends CommonUtil {
         checkArgPositive(processThreadNum, cs.processThreadNum);
         N.checkArgNotNull(executor, cs.executor);
 
-        final Iterator<? extends T> iteratorII = iterator == null ? ObjIterator.empty() : iterator;
+        if (iterator == null) {
+            return;
+        }
+
         final CountDownLatch countDownLatch = new CountDownLatch(processThreadNum);
         final AtomicInteger index = new AtomicInteger(0);
         // AtomicReference, not Holder: every worker polls this on each iteration without
@@ -46881,6 +50305,10 @@ public final class N extends CommonUtil {
         // The thread the first failure was raised on, written together with errorHolder: an InterruptedException
         // thrown by a worker on a pool thread must not re-interrupt the calling thread.
         final AtomicReference<Thread> errorThreadHolder = new AtomicReference<>();
+        final Thread callingThread = Thread.currentThread();
+        // Track any InterruptedException raised inline on the calling thread (e.g., CallerRunsPolicy),
+        // even when it is recorded as a secondary suppressed failure.
+        final MutableBoolean interruptedOnCallingThread = MutableBoolean.of(false);
 
         int submittedWorkerCount = 0;
 
@@ -46892,14 +50320,14 @@ public final class N extends CommonUtil {
 
                     try {
                         while (errorHolder.get() == null) {
-                            synchronized (iteratorII) {
+                            synchronized (iterator) {
                                 if (errorHolder.get() != null) {
                                     break;
                                 }
 
-                                if (iteratorII.hasNext()) {
+                                if (iterator.hasNext()) {
                                     idx = index.getAndIncrement();
-                                    element = iteratorII.next();
+                                    element = iterator.next();
                                 } else {
                                     break;
                                 }
@@ -46911,6 +50339,10 @@ public final class N extends CommonUtil {
                                                   // the action is recorded and surfaced, instead of leaking to
                                                   // the executor while the other workers keep running and this
                                                   // method returns as if it had succeeded.
+                        if (e instanceof InterruptedException && Thread.currentThread() == callingThread) {
+                            interruptedOnCallingThread.setTrue();
+                        }
+
                         synchronized (errorHolder) {
                             if (errorHolder.get() == null) {
                                 errorHolder.set(e);
@@ -46958,6 +50390,10 @@ public final class N extends CommonUtil {
             Thread.currentThread().interrupt();
 
             throw ExceptionUtil.toRuntimeException(e, true);
+        }
+
+        if (interruptedOnCallingThread.isTrue()) {
+            Thread.currentThread().interrupt();
         }
 
         if (errorHolder.get() != null) {
@@ -47036,18 +50472,22 @@ public final class N extends CommonUtil {
      * @param delayInMillis the delay in milliseconds before execution
      * @return a future representing the pending completion of the task
      * @throws IllegalArgumentException if {@code command} is {@code null}.
+     * @throws IllegalStateException if the shared executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses to accept the command
      * @see #asyncExecute(Throwables.Runnable)
      * @see #asyncExecute(Callable, long)
      */
     public static ContinuableFuture<Void> asyncExecute(final Throwables.Runnable<? extends Exception> command, final long delayInMillis)
-            throws IllegalArgumentException, RejectedExecutionException {
+            throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(command, cs.command);
+
+        // Resolve the default continuation executor before scheduling so a shut-down ASYNC_EXECUTOR cannot leak a scheduled task.
+        final Executor executor = ASYNC_EXECUTOR.getExecutor();
 
         return new ContinuableFuture<>(SCHEDULED_EXECUTOR.schedule(() -> {
             command.run();
             return null;
-        }, delayInMillis, TimeUnit.MILLISECONDS));
+        }, delayInMillis, TimeUnit.MILLISECONDS), null, executor);
     }
 
     /**
@@ -47124,15 +50564,18 @@ public final class N extends CommonUtil {
      * @param delayInMillis the delay in milliseconds before execution
      * @return a future representing the pending result
      * @throws IllegalArgumentException if {@code command} is {@code null}.
+     * @throws IllegalStateException if the shared executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses to accept the command
      * @see #asyncExecute(Callable)
      * @see #asyncExecute(Throwables.Runnable, long)
      */
     public static <R> ContinuableFuture<R> asyncExecute(final Callable<? extends R> command, final long delayInMillis)
-            throws IllegalArgumentException, RejectedExecutionException {
+            throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(command, cs.command);
 
-        return new ContinuableFuture<>(SCHEDULED_EXECUTOR.schedule(command, delayInMillis, TimeUnit.MILLISECONDS));
+        final Executor executor = ASYNC_EXECUTOR.getExecutor();
+
+        return new ContinuableFuture<>(SCHEDULED_EXECUTOR.schedule(command, delayInMillis, TimeUnit.MILLISECONDS), null, executor);
     }
 
     /**
@@ -47194,7 +50637,7 @@ public final class N extends CommonUtil {
      *     () -> "data",
      *     3,
      *     1000,
-     *     (r, e) -> r == null || e instanceof IOException);
+     *     (r, e) -> (e == null && r == null) || e instanceof IOException);
      *
      * String result = future.get();   // returns "data"
      * }</pre>
@@ -47229,7 +50672,7 @@ public final class N extends CommonUtil {
      * Executes a list of commands asynchronously using the default executor.
      * Returns immediately with a list of futures that complete as each command finishes.
      * Each command runs independently and can complete at different times.
-     * <br />
+     * <br>
      * Note: this overload accepts a {@code List} (not a {@code Collection}) because a {@code Collection} overload would
      * clash with {@link #asyncExecute(Collection)} (the {@code Callable} variant) after type erasure; callers holding a
      * non-List collection of runnables must copy it to a {@code List} first. The returned futures are in submission
@@ -47264,7 +50707,7 @@ public final class N extends CommonUtil {
      * Submits a list of commands to the specified executor and returns their completion futures.
      * Execution follows the executor's policy and may run on the calling thread before this method returns.
      * Each command runs independently and can complete at different times.
-     * <br />
+     * <br>
      * Note: this overload accepts a {@code List} (not a {@code Collection}) because a {@code Collection} overload would
      * clash with {@link #asyncExecute(Collection, Executor)} (the {@code Callable} variant) after type erasure; callers
      * holding a non-List collection of runnables must copy it to a {@code List} first. The returned futures are in
@@ -47312,7 +50755,7 @@ public final class N extends CommonUtil {
      * Executes a collection of commands asynchronously using the default executor.
      * Returns immediately with a list of futures that complete as each command finishes.
      * Each command runs independently and can complete at different times.
-     * <br />
+     * <br>
      * This method is the collection-friendly counterpart to {@link #asyncExecute(List)}. It uses a distinct method name
      * because {@code asyncExecute(Collection<? extends Runnable>)} would clash with {@link #asyncExecute(Collection)}
      * (the {@code Callable} variant) after type erasure. The returned futures are in submission (encounter) order; for
@@ -47329,7 +50772,7 @@ public final class N extends CommonUtil {
      *
      * @param commands the collection of commands to execute asynchronously
      * @return a list of futures representing the pending completion of each command
-     * @throws IllegalStateException if the shared executor has already been shut down, even when {@code commands} is null or empty
+     * @throws IllegalStateException if submitting work requires the shared executor after it has been shut down
      * @throws IllegalArgumentException if a command in {@code commands} is {@code null}
      * @throws RejectedExecutionException if the executor refuses to accept a command;
      *         commands submitted before a null element or rejection may still run, and their futures are not returned
@@ -47339,14 +50782,24 @@ public final class N extends CommonUtil {
      */
     public static List<ContinuableFuture<Void>> asyncExecuteAll(final Collection<? extends Throwables.Runnable<? extends Exception>> commands)
             throws IllegalStateException, IllegalArgumentException, RejectedExecutionException {
-        return asyncExecuteAll(commands, ASYNC_EXECUTOR.getExecutor());
+        if (isEmpty(commands)) {
+            return new ArrayList<>();
+        }
+
+        final List<ContinuableFuture<Void>> results = new ArrayList<>(commands.size());
+
+        for (final Throwables.Runnable<? extends Exception> cmd : commands) {
+            results.add(ASYNC_EXECUTOR.execute(cmd));
+        }
+
+        return results;
     }
 
     /**
      * Submits a collection of commands to the specified executor and returns their completion futures.
      * Execution follows the executor's policy and may run on the calling thread before this method returns.
      * Each command runs independently and can complete at different times.
-     * <br />
+     * <br>
      * This method is the collection-friendly counterpart to {@link #asyncExecute(List, Executor)}. It uses a distinct
      * method name because {@code asyncExecute(Collection<? extends Runnable>, Executor)} would clash with
      * {@link #asyncExecute(Collection, Executor)} (the {@code Callable} variant) after type erasure. The returned futures
@@ -47393,7 +50846,7 @@ public final class N extends CommonUtil {
      * Executes a collection of commands asynchronously using the default executor and returns results.
      * Returns immediately with a list of futures that complete with each command's result.
      * Each command runs independently and can complete at different times.
-     * <br />
+     * <br>
      * Note: the {@code Runnable} counterpart of this method ({@link #asyncExecute(List)}) accepts a {@code List} instead
      * of a {@code Collection} because the two overloads would otherwise clash after type erasure. The returned futures
      * are in submission (encounter) order; for results yielded lazily in completion order, see {@link #callAsync(Collection)}.
@@ -47428,7 +50881,7 @@ public final class N extends CommonUtil {
      * Submits a collection of commands to the specified executor and returns their result futures.
      * Execution follows the executor's policy and may run on the calling thread before this method returns.
      * Each command runs independently and can complete at different times.
-     * <br />
+     * <br>
      * Note: the {@code Runnable} counterpart of this method ({@link #asyncExecute(List, Executor)}) accepts a {@code List}
      * instead of a {@code Collection} because the two overloads would otherwise clash after type erasure. The returned
      * futures are in submission (encounter) order; for results yielded lazily in completion order, see
@@ -47519,7 +50972,7 @@ public final class N extends CommonUtil {
      * @see #asyncExecute(List)
      */
     public static ObjIterator<Void> runAsync(final Collection<? extends Throwables.Runnable<? extends Exception>> commands)
-            throws IllegalStateException, RejectedExecutionException {
+            throws IllegalStateException, IllegalArgumentException, RejectedExecutionException {
         return runAsync(commands, ASYNC_EXECUTOR.getExecutor());
     }
 
@@ -47700,7 +51153,7 @@ public final class N extends CommonUtil {
      * @see #asyncExecute(Collection)
      */
     public static <R> ObjIterator<R> callAsync(final Collection<? extends Callable<? extends R>> commands)
-            throws IllegalStateException, RejectedExecutionException {
+            throws IllegalStateException, IllegalArgumentException, RejectedExecutionException {
         return callAsync(commands, ASYNC_EXECUTOR.getExecutor());
     }
 
@@ -47929,7 +51382,7 @@ public final class N extends CommonUtil {
      * String result = N.callWithRetry(() -> "data",
      *     3,
      *     1000,
-     *     (r, e) -> r == null || e instanceof IOException);   // returns "data"
+     *     (r, e) -> (e == null && r == null) || e instanceof IOException);   // returns "data"
      * }</pre>
      *
      * @param <R> the type of result returned by the command
@@ -48080,11 +51533,16 @@ public final class N extends CommonUtil {
         N.checkArgNotNull(command2, cs.command2);
         N.checkArgNotNull(command3, cs.command3);
 
-        final ContinuableFuture<Void> f2 = asyncExecute(command2);
-        final ContinuableFuture<Void> f3 = asyncExecute(command3);
+        ContinuableFuture<Void> f2 = null;
+        ContinuableFuture<Void> f3 = null;
         boolean hasException = true;
 
         try {
+            // Submit inside the try: the commands used to be submitted before it, so when a later submission was
+            // rejected (RejectedExecutionException / IllegalStateException from a shut-down executor) the already
+            // submitted ones were left running uncancelled. The finally block null-checks the futures for that reason.
+            f2 = asyncExecute(command2);
+            f3 = asyncExecute(command3);
             command.run();
             f2.get();
             f3.get();
@@ -48096,11 +51554,11 @@ public final class N extends CommonUtil {
             throw ExceptionUtil.toRuntimeException(e, true, true);
         } finally {
             if (hasException) {
-                if (!f2.isDone()) {
+                if (f2 != null && !f2.isDone()) {
                     f2.cancel(false);
                 }
 
-                if (!f3.isDone()) {
+                if (f3 != null && !f3.isDone()) {
                     f3.cancel(false);
                 }
             }
@@ -48161,12 +51619,18 @@ public final class N extends CommonUtil {
         N.checkArgNotNull(command3, cs.command3);
         N.checkArgNotNull(command4, cs.command4);
 
-        final ContinuableFuture<Void> f2 = asyncExecute(command2);
-        final ContinuableFuture<Void> f3 = asyncExecute(command3);
-        final ContinuableFuture<Void> f4 = asyncExecute(command4);
+        ContinuableFuture<Void> f2 = null;
+        ContinuableFuture<Void> f3 = null;
+        ContinuableFuture<Void> f4 = null;
         boolean hasException = true;
 
         try {
+            // Submit inside the try: the commands used to be submitted before it, so when a later submission was
+            // rejected (RejectedExecutionException / IllegalStateException from a shut-down executor) the already
+            // submitted ones were left running uncancelled. The finally block null-checks the futures for that reason.
+            f2 = asyncExecute(command2);
+            f3 = asyncExecute(command3);
+            f4 = asyncExecute(command4);
             command.run();
             f2.get();
             f3.get();
@@ -48179,15 +51643,15 @@ public final class N extends CommonUtil {
             throw ExceptionUtil.toRuntimeException(e, true, true);
         } finally {
             if (hasException) {
-                if (!f2.isDone()) {
+                if (f2 != null && !f2.isDone()) {
                     f2.cancel(false);
                 }
 
-                if (!f3.isDone()) {
+                if (f3 != null && !f3.isDone()) {
                     f3.cancel(false);
                 }
 
-                if (!f4.isDone()) {
+                if (f4 != null && !f4.isDone()) {
                     f4.cancel(false);
                 }
             }
@@ -48252,13 +51716,20 @@ public final class N extends CommonUtil {
         N.checkArgNotNull(command4, cs.command4);
         N.checkArgNotNull(command5, cs.command5);
 
-        final ContinuableFuture<Void> f2 = asyncExecute(command2);
-        final ContinuableFuture<Void> f3 = asyncExecute(command3);
-        final ContinuableFuture<Void> f4 = asyncExecute(command4);
-        final ContinuableFuture<Void> f5 = asyncExecute(command5);
+        ContinuableFuture<Void> f2 = null;
+        ContinuableFuture<Void> f3 = null;
+        ContinuableFuture<Void> f4 = null;
+        ContinuableFuture<Void> f5 = null;
         boolean hasException = true;
 
         try {
+            // Submit inside the try: the commands used to be submitted before it, so when a later submission was
+            // rejected (RejectedExecutionException / IllegalStateException from a shut-down executor) the already
+            // submitted ones were left running uncancelled. The finally block null-checks the futures for that reason.
+            f2 = asyncExecute(command2);
+            f3 = asyncExecute(command3);
+            f4 = asyncExecute(command4);
+            f5 = asyncExecute(command5);
             command.run();
             f2.get();
             f3.get();
@@ -48272,19 +51743,19 @@ public final class N extends CommonUtil {
             throw ExceptionUtil.toRuntimeException(e, true, true);
         } finally {
             if (hasException) {
-                if (!f2.isDone()) {
+                if (f2 != null && !f2.isDone()) {
                     f2.cancel(false);
                 }
 
-                if (!f3.isDone()) {
+                if (f3 != null && !f3.isDone()) {
                     f3.cancel(false);
                 }
 
-                if (!f4.isDone()) {
+                if (f4 != null && !f4.isDone()) {
                     f4.cancel(false);
                 }
 
-                if (!f5.isDone()) {
+                if (f5 != null && !f5.isDone()) {
                     f5.cancel(false);
                 }
             }
@@ -48391,11 +51862,28 @@ public final class N extends CommonUtil {
             throws IllegalArgumentException, RejectedExecutionException, RuntimeException {
         N.checkArgNotNull(executor, cs.executor);
 
-        if (isEmpty(commands)) {
+        if (commands == null) {
             return;
         }
 
-        final int cmdSize = commands.size();
+        // Snapshot and validate in a single pass before submitting anything so single-pass and concurrently
+        // shrinking collections are traversed once without risking NoSuchElementException.
+        final List<Throwables.Runnable<? extends Exception>> cmds = new ArrayList<>(commands.size());
+
+        for (final Throwables.Runnable<? extends Exception> cmd : commands) {
+            if (cmd == null) {
+                throw nullCommandInCommands(cmds.size());
+            }
+
+            cmds.add(cmd);
+        }
+
+        final int cmdSize = cmds.size();
+
+        if (cmdSize == 0) {
+            return;
+        }
+
         final List<ContinuableFuture<Void>> futures = new ArrayList<>(cmdSize - 1);
         // Set (only ever on this thread) when a direct or caller-runs executor ran a submitted command on THIS thread
         // and it failed with an InterruptedException: that consumed this thread's interrupt status, and f.get() reports
@@ -48405,24 +51893,10 @@ public final class N extends CommonUtil {
         boolean hasException = true;
 
         try {
-            final Iterator<? extends Throwables.Runnable<? extends Exception>> iter = commands.iterator();
-            final Throwables.Runnable<? extends Exception> firstCommand = iter.next();
+            final Throwables.Runnable<? extends Exception> firstCommand = cmds.get(0);
 
-            // Checked before anything is submitted, and with the same IllegalArgumentException the remaining
-            // commands get from asyncExecute: running the first command last used to report a null one as a raw
-            // NullPointerException, and only after commands 2..n had already been submitted and started.
-            int index = 0;
-
-            for (final Object cmd : commands) {
-                if (cmd == null) {
-                    throw nullCommandInCommands(index);
-                }
-
-                index++;
-            }
-
-            while (iter.hasNext()) {
-                final Throwables.Runnable<? extends Exception> cmd = iter.next();
+            for (int i = 1; i < cmdSize; i++) {
+                final Throwables.Runnable<? extends Exception> cmd = cmds.get(i);
 
                 futures.add(asyncExecute(() -> {
                     try {
@@ -48594,11 +52068,16 @@ public final class N extends CommonUtil {
         N.checkArgNotNull(command2, cs.command2);
         N.checkArgNotNull(command3, cs.command3);
 
-        final ContinuableFuture<R2> f2 = asyncExecute(command2);
-        final ContinuableFuture<R3> f3 = asyncExecute(command3);
+        ContinuableFuture<R2> f2 = null;
+        ContinuableFuture<R3> f3 = null;
         boolean hasException = true;
 
         try {
+            // Submit inside the try: the commands used to be submitted before it, so when a later submission was
+            // rejected (RejectedExecutionException / IllegalStateException from a shut-down executor) the already
+            // submitted ones were left running uncancelled. The finally block null-checks the futures for that reason.
+            f2 = asyncExecute(command2);
+            f3 = asyncExecute(command3);
             final R r = command.call();
             final R2 r2 = f2.get();
             final R3 r3 = f3.get();
@@ -48612,11 +52091,11 @@ public final class N extends CommonUtil {
             throw ExceptionUtil.toRuntimeException(e, true, true);
         } finally {
             if (hasException) {
-                if (!f2.isDone()) {
+                if (f2 != null && !f2.isDone()) {
                     f2.cancel(false);
                 }
 
-                if (!f3.isDone()) {
+                if (f3 != null && !f3.isDone()) {
                     f3.cancel(false);
                 }
             }
@@ -48687,12 +52166,18 @@ public final class N extends CommonUtil {
         N.checkArgNotNull(command3, cs.command3);
         N.checkArgNotNull(command4, cs.command4);
 
-        final ContinuableFuture<R2> f2 = asyncExecute(command2);
-        final ContinuableFuture<R3> f3 = asyncExecute(command3);
-        final ContinuableFuture<R4> f4 = asyncExecute(command4);
+        ContinuableFuture<R2> f2 = null;
+        ContinuableFuture<R3> f3 = null;
+        ContinuableFuture<R4> f4 = null;
         boolean hasException = true;
 
         try {
+            // Submit inside the try: the commands used to be submitted before it, so when a later submission was
+            // rejected (RejectedExecutionException / IllegalStateException from a shut-down executor) the already
+            // submitted ones were left running uncancelled. The finally block null-checks the futures for that reason.
+            f2 = asyncExecute(command2);
+            f3 = asyncExecute(command3);
+            f4 = asyncExecute(command4);
             final R r = command.call();
             final R2 r2 = f2.get();
             final R3 r3 = f3.get();
@@ -48707,15 +52192,15 @@ public final class N extends CommonUtil {
             throw ExceptionUtil.toRuntimeException(e, true, true);
         } finally {
             if (hasException) {
-                if (!f2.isDone()) {
+                if (f2 != null && !f2.isDone()) {
                     f2.cancel(false);
                 }
 
-                if (!f3.isDone()) {
+                if (f3 != null && !f3.isDone()) {
                     f3.cancel(false);
                 }
 
-                if (!f4.isDone()) {
+                if (f4 != null && !f4.isDone()) {
                     f4.cancel(false);
                 }
             }
@@ -48787,13 +52272,20 @@ public final class N extends CommonUtil {
         N.checkArgNotNull(command4, cs.command4);
         N.checkArgNotNull(command5, cs.command5);
 
-        final ContinuableFuture<R2> f2 = asyncExecute(command2);
-        final ContinuableFuture<R3> f3 = asyncExecute(command3);
-        final ContinuableFuture<R4> f4 = asyncExecute(command4);
-        final ContinuableFuture<R5> f5 = asyncExecute(command5);
+        ContinuableFuture<R2> f2 = null;
+        ContinuableFuture<R3> f3 = null;
+        ContinuableFuture<R4> f4 = null;
+        ContinuableFuture<R5> f5 = null;
         boolean hasException = true;
 
         try {
+            // Submit inside the try: the commands used to be submitted before it, so when a later submission was
+            // rejected (RejectedExecutionException / IllegalStateException from a shut-down executor) the already
+            // submitted ones were left running uncancelled. The finally block null-checks the futures for that reason.
+            f2 = asyncExecute(command2);
+            f3 = asyncExecute(command3);
+            f4 = asyncExecute(command4);
+            f5 = asyncExecute(command5);
             final R r = command.call();
             final R2 r2 = f2.get();
             final R3 r3 = f3.get();
@@ -48809,19 +52301,19 @@ public final class N extends CommonUtil {
             throw ExceptionUtil.toRuntimeException(e, true, true);
         } finally {
             if (hasException) {
-                if (!f2.isDone()) {
+                if (f2 != null && !f2.isDone()) {
                     f2.cancel(false);
                 }
 
-                if (!f3.isDone()) {
+                if (f3 != null && !f3.isDone()) {
                     f3.cancel(false);
                 }
 
-                if (!f4.isDone()) {
+                if (f4 != null && !f4.isDone()) {
                     f4.cancel(false);
                 }
 
-                if (!f5.isDone()) {
+                if (f5 != null && !f5.isDone()) {
                     f5.cancel(false);
                 }
             }
@@ -48933,11 +52425,28 @@ public final class N extends CommonUtil {
             throws IllegalArgumentException, RejectedExecutionException, RuntimeException {
         N.checkArgNotNull(executor, cs.executor);
 
-        if (isEmpty(commands)) {
+        if (commands == null) {
             return new ArrayList<>();
         }
 
-        final int cmdSize = commands.size();
+        // Snapshot and validate in a single pass before submitting anything so single-pass and concurrently
+        // shrinking collections are traversed once without risking NoSuchElementException.
+        final List<Callable<? extends R>> cmds = new ArrayList<>(commands.size());
+
+        for (final Callable<? extends R> cmd : commands) {
+            if (cmd == null) {
+                throw nullCommandInCommands(cmds.size());
+            }
+
+            cmds.add(cmd);
+        }
+
+        final int cmdSize = cmds.size();
+
+        if (cmdSize == 0) {
+            return new ArrayList<>();
+        }
+
         final List<ContinuableFuture<? extends R>> futures = new ArrayList<>(cmdSize - 1);
         // Set (only ever on this thread) when a direct or caller-runs executor ran a submitted command on THIS thread
         // and it failed with an InterruptedException: that consumed this thread's interrupt status, and f.get() reports
@@ -48947,24 +52456,10 @@ public final class N extends CommonUtil {
         boolean hasException = true;
 
         try {
-            final Iterator<? extends Callable<? extends R>> iter = commands.iterator();
-            final Callable<? extends R> firstCommand = iter.next();
+            final Callable<? extends R> firstCommand = cmds.get(0);
 
-            // Checked before anything is submitted, and with the same IllegalArgumentException the remaining
-            // commands get from asyncExecute: calling the first command last used to report a null one as a raw
-            // NullPointerException, and only after commands 2..n had already been submitted and started.
-            int index = 0;
-
-            for (final Object cmd : commands) {
-                if (cmd == null) {
-                    throw nullCommandInCommands(index);
-                }
-
-                index++;
-            }
-
-            while (iter.hasNext()) {
-                final Callable<? extends R> cmd = iter.next();
+            for (int i = 1; i < cmdSize; i++) {
+                final Callable<? extends R> cmd = cmds.get(i);
                 final Callable<R> wrapped = () -> {
                     try {
                         return cmd.call();
@@ -49050,9 +52545,10 @@ public final class N extends CommonUtil {
     /**
      * Executes the action on batches of elements from the iterable.
      * Does nothing if the iterable is {@code null} or empty.
-     * Each batch is unmodifiable. For a {@link List} input it is a live view; for other iterables it is an
-     * independent snapshot. Element replacements in the source list remain visible, while structural changes
-     * may invalidate sublist views. To modify a batch locally, first copy it with {@code new ArrayList<>(batch)}.
+     * Each batch is unmodifiable. For an indexed {@link List} input (a {@link RandomAccess} list or a non-sequential
+     * {@link AbstractList}) it is a live view; for sequential lists (such as {@link LinkedList}) and other iterables it
+     * is an independent snapshot. Element replacements in a live-view source list remain visible, while structural
+     * changes may invalidate sublist views. To modify a batch locally, first copy it with {@code new ArrayList<>(batch)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -49083,11 +52579,13 @@ public final class N extends CommonUtil {
             return;
         }
 
-        if (c instanceof List) {
+        if (c instanceof List && (c instanceof RandomAccess || (c instanceof AbstractList && !(c instanceof AbstractSequentialList)))) {
             final List<? extends T> list = (List<? extends T>) c;
             final int totalSize = list.size();
 
-            if (totalSize <= batchSize) {
+            if (totalSize == 0) {
+                return;
+            } else if (totalSize <= batchSize) {
                 batchAction.accept(ImmutableList.wrap(list));
             } else {
                 for (int fromIndex = 0; fromIndex < totalSize;) {
@@ -49131,23 +52629,30 @@ public final class N extends CommonUtil {
         checkArgPositive(batchSize, cs.batchSize);
         N.checkArgNotNull(batchAction, cs.batchAction);
 
-        if (iterator == null || !iterator.hasNext()) {
+        if (iterator == null) {
             return;
         }
 
-        List<T> batch = new ArrayList<>(min(batchSize, MAX_INITIAL_BATCH_BUFFER_CAPACITY));
+        List<T> batch = null;
 
         while (iterator.hasNext()) {
+            if (batch == null) {
+                batch = new ArrayList<>(min(batchSize, MAX_INITIAL_BATCH_BUFFER_CAPACITY));
+            }
+
             batch.add(iterator.next());
 
             if (batch.size() == batchSize) {
-                batchAction.accept(ImmutableList.wrap(batch));
-                batch = new ArrayList<>(min(batchSize, MAX_INITIAL_BATCH_BUFFER_CAPACITY));
+                final List<T> currentBatch = batch;
+                batch = null;
+                batchAction.accept(ImmutableList.create(currentBatch, false, true));
             }
         }
 
-        if (notEmpty(batch)) {
-            batchAction.accept(ImmutableList.wrap(batch));
+        if (batch != null) {
+            final List<T> currentBatch = batch;
+            batch = null;
+            batchAction.accept(ImmutableList.create(currentBatch, false, true));
         }
     }
 
@@ -49341,7 +52846,7 @@ public final class N extends CommonUtil {
      * @see #runByBatch(Object[], int, Throwables.Consumer)
      */
     public static <T, R, E extends Exception> List<R> callByBatch(final T[] a, final int batchSize,
-            final Throwables.Function<? super List<T>, R, E> batchAction) throws IllegalArgumentException, E {
+            final Throwables.Function<? super List<T>, ? extends R, E> batchAction) throws IllegalArgumentException, E {
         checkArgPositive(batchSize, cs.batchSize);
         N.checkArgNotNull(batchAction, cs.batchAction);
 
@@ -49355,9 +52860,10 @@ public final class N extends CommonUtil {
     /**
      * Applies the batch function to batches of elements from the iterable and returns all results as a list.
      * Returns an empty list if the iterable is {@code null} or empty.
-     * Each batch is unmodifiable. For a {@link List} input it is a live view; for other iterables it is an
-     * independent snapshot. Element replacements in the source list remain visible, while structural changes
-     * may invalidate sublist views. To modify a batch locally, first copy it with {@code new ArrayList<>(batch)}.
+     * Each batch is unmodifiable. For an indexed {@link List} input (a {@link RandomAccess} list or a non-sequential
+     * {@link AbstractList}) it is a live view; for sequential lists (such as {@link LinkedList}) and other iterables it
+     * is an independent snapshot. Element replacements in a live-view source list remain visible, while structural
+     * changes may invalidate sublist views. To modify a batch locally, first copy it with {@code new ArrayList<>(batch)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -49382,7 +52888,7 @@ public final class N extends CommonUtil {
      * @see #runByBatch(Iterable, int, Throwables.Consumer)
      */
     public static <T, R, E extends Exception> List<R> callByBatch(final Iterable<? extends T> c, final int batchSize,
-            final Throwables.Function<? super List<T>, R, E> batchAction) throws IllegalArgumentException, E {
+            final Throwables.Function<? super List<T>, ? extends R, E> batchAction) throws IllegalArgumentException, E {
         checkArgPositive(batchSize, cs.batchSize);
         N.checkArgNotNull(batchAction, cs.batchAction);
 
@@ -49390,9 +52896,14 @@ public final class N extends CommonUtil {
             return new ArrayList<>();
         }
 
-        if (c instanceof List) {
+        if (c instanceof List && (c instanceof RandomAccess || (c instanceof AbstractList && !(c instanceof AbstractSequentialList)))) {
             final List<? extends T> list = (List<? extends T>) c;
             final int totalSize = list.size();
+
+            if (totalSize == 0) {
+                return new ArrayList<>();
+            }
+
             final List<R> result = new ArrayList<>(totalSize % batchSize == 0 ? totalSize / batchSize : totalSize / batchSize + 1);
 
             if (totalSize <= batchSize) {
@@ -49439,28 +52950,35 @@ public final class N extends CommonUtil {
      * @see #runByBatch(Iterator, int, Throwables.Consumer)
      */
     public static <T, R, E extends Exception> List<R> callByBatch(final Iterator<? extends T> iterator, final int batchSize,
-            final Throwables.Function<? super List<T>, R, E> batchAction) throws IllegalArgumentException, E {
+            final Throwables.Function<? super List<T>, ? extends R, E> batchAction) throws IllegalArgumentException, E {
         checkArgPositive(batchSize, cs.batchSize);
         N.checkArgNotNull(batchAction, cs.batchAction);
 
-        if (iterator == null || !iterator.hasNext()) {
+        if (iterator == null) {
             return new ArrayList<>();
         }
 
         final List<R> result = new ArrayList<>();
-        List<T> batch = new ArrayList<>(min(batchSize, MAX_INITIAL_BATCH_BUFFER_CAPACITY));
+        List<T> batch = null;
 
         while (iterator.hasNext()) {
+            if (batch == null) {
+                batch = new ArrayList<>(min(batchSize, MAX_INITIAL_BATCH_BUFFER_CAPACITY));
+            }
+
             batch.add(iterator.next());
 
             if (batch.size() == batchSize) {
-                result.add(batchAction.apply(ImmutableList.wrap(batch)));
-                batch = new ArrayList<>(min(batchSize, MAX_INITIAL_BATCH_BUFFER_CAPACITY));
+                final List<T> currentBatch = batch;
+                batch = null;
+                result.add(batchAction.apply(ImmutableList.create(currentBatch, false, true)));
             }
         }
 
-        if (notEmpty(batch)) {
-            result.add(batchAction.apply(ImmutableList.wrap(batch)));
+        if (batch != null) {
+            final List<T> currentBatch = batch;
+            batch = null;
+            result.add(batchAction.apply(ImmutableList.create(currentBatch, false, true)));
         }
 
         return result;
@@ -49512,7 +53030,24 @@ public final class N extends CommonUtil {
             return new ArrayList<>();
         }
 
-        return callByBatch(Arrays.asList(a), batchSize, elementConsumer, batchAction);
+        final int len = a.length;
+        final List<R> result = new ArrayList<>(len / batchSize + (len % batchSize == 0 ? 0 : 1));
+        int batchCount = 0;
+
+        for (int i = 0; i < len; i++) {
+            elementConsumer.accept(i, a[i]);
+
+            if (++batchCount == batchSize) {
+                result.add(batchAction.call());
+                batchCount = 0;
+            }
+        }
+
+        if (batchCount != 0) {
+            result.add(batchAction.call());
+        }
+
+        return result;
     }
 
     /**
@@ -49564,7 +53099,19 @@ public final class N extends CommonUtil {
             return new ArrayList<>();
         }
 
-        return callByBatch(c.iterator(), batchSize, elementConsumer, batchAction);
+        int initialCapacity = -1;
+
+        if (c instanceof Collection) {
+            final int totalSize = ((Collection<?>) c).size();
+
+            if (totalSize == 0) {
+                return new ArrayList<>();
+            }
+
+            initialCapacity = totalSize / batchSize + (totalSize % batchSize == 0 ? 0 : 1);
+        }
+
+        return callByBatchUnchecked(c.iterator(), batchSize, initialCapacity, elementConsumer, batchAction);
     }
 
     /**
@@ -49612,11 +53159,17 @@ public final class N extends CommonUtil {
         N.checkArgNotNull(elementConsumer, cs.elementConsumer);
         N.checkArgNotNull(batchAction, cs.batchAction);
 
+        return callByBatchUnchecked(iterator, batchSize, -1, elementConsumer, batchAction);
+    }
+
+    private static <T, R, E extends Exception, E2 extends Exception> List<R> callByBatchUnchecked(final Iterator<? extends T> iterator, final int batchSize,
+            final int initialResultCapacity, final Throwables.IntObjConsumer<? super T, E> elementConsumer,
+            final Throwables.Callable<? extends R, E2> batchAction) throws E, E2 {
         if (iterator == null || !iterator.hasNext()) {
             return new ArrayList<>();
         }
 
-        final List<R> result = new ArrayList<>();
+        final List<R> result = initialResultCapacity > 0 ? new ArrayList<>(initialResultCapacity) : new ArrayList<>();
         int cnt = 0;
         // The callback index can wrap on long inputs; track each batch independently of it.
         int batchCount = 0;
@@ -49918,8 +53471,8 @@ public final class N extends CommonUtil {
      * @see #callUninterruptibly(Throwables.Callable)
      */
     @MayReturnNull
-    public static <T> T callUninterruptibly(@NotNull final Throwables.BiFunction<Long, TimeUnit, T, InterruptedException> command, final long timeout,
-            @NotNull final TimeUnit unit) throws IllegalArgumentException {
+    public static <T> T callUninterruptibly(@NotNull final Throwables.BiFunction<? super Long, ? super TimeUnit, ? extends T, InterruptedException> command,
+            final long timeout, @NotNull final TimeUnit unit) throws IllegalArgumentException {
         N.checkArgNotNull(command, cs.command);
         checkArgNotNull(unit, cs.unit);
 
@@ -49949,9 +53502,10 @@ public final class N extends CommonUtil {
      * Executes the callable and returns the result wrapped in a {@code Nullable}.
      * Returns an empty {@code Nullable} if an exception occurs during execution.
      * This provides a safe way to execute operations that may throw exceptions without explicit try-catch blocks.
-     * <br />
-     * Note: any {@code Exception} thrown by the execution is caught and discarded; if it is an
-     * {@code InterruptedException}, the thread's interrupt status is restored before returning.
+     * <br>
+     * Note: any {@code Exception} thrown by the execution is caught and discarded; if it is, wraps, or suppresses an
+     * {@code InterruptedException} (excluding those beneath an {@code ExecutionException} or
+     * {@code CompletionException}), the thread's interrupt status is restored before returning.
      * For finer control over which exceptions to swallow, prefer the {@link Try} family (e.g. {@code Try.call(...)}).
      *
      * <p><b>Usage Examples:</b></p>
@@ -49977,9 +53531,7 @@ public final class N extends CommonUtil {
         try {
             return Nullable.of(command.call());
         } catch (final Exception e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
+            Try.restoreInterruptedStatusIfNeeded(e);
 
             return Nullable.empty();
         }
@@ -49989,9 +53541,10 @@ public final class N extends CommonUtil {
      * Applies the function to the initial value and returns the result wrapped in a {@code Nullable}.
      * Returns an empty {@code Nullable} if an exception occurs during execution.
      * This provides a safe way to execute operations that may throw exceptions without explicit try-catch blocks.
-     * <br />
-     * Note: any {@code Exception} thrown by the execution is caught and discarded; if it is an
-     * {@code InterruptedException}, the thread's interrupt status is restored before returning.
+     * <br>
+     * Note: any {@code Exception} thrown by the execution is caught and discarded; if it is, wraps, or suppresses an
+     * {@code InterruptedException} (excluding those beneath an {@code ExecutionException} or
+     * {@code CompletionException}), the thread's interrupt status is restored before returning.
      * For finer control over which exceptions to swallow, prefer the {@link Try} family (e.g. {@code Try.call(...)}).
      *
      * <p><b>Usage Examples:</b></p>
@@ -50021,9 +53574,7 @@ public final class N extends CommonUtil {
         try {
             return Nullable.of(function.apply(init));
         } catch (final Exception e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
+            Try.restoreInterruptedStatusIfNeeded(e);
 
             return Nullable.empty();
         }
@@ -50033,9 +53584,10 @@ public final class N extends CommonUtil {
      * Executes the callable and returns the result.
      * Returns the result from the supplier if an exception occurs during execution.
      * This provides a safe way to execute operations with a fallback value without explicit try-catch blocks.
-     * <br />
-     * Note: any {@code Exception} thrown by the execution is caught and discarded; if it is an
-     * {@code InterruptedException}, the thread's interrupt status is restored before returning.
+     * <br>
+     * Note: any {@code Exception} thrown by the execution is caught and discarded; if it is, wraps, or suppresses an
+     * {@code InterruptedException} (excluding those beneath an {@code ExecutionException} or
+     * {@code CompletionException}), the thread's interrupt status is restored before returning.
      * For finer control over which exceptions to swallow, prefer the {@link Try} family (e.g. {@code Try.call(...)}).
      *
      * <p><b>Usage Examples:</b></p>
@@ -50067,9 +53619,7 @@ public final class N extends CommonUtil {
         try {
             return command.call();
         } catch (final Exception e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
+            Try.restoreInterruptedStatusIfNeeded(e);
 
             return supplierForDefaultIfExceptionOccurred.get();
         }
@@ -50079,9 +53629,10 @@ public final class N extends CommonUtil {
      * Executes the callable and returns the result.
      * Returns the provided default value if an exception occurs during execution.
      * This provides a safe way to execute operations with a fallback value without explicit try-catch blocks.
-     * <br />
-     * Note: any {@code Exception} thrown by the execution is caught and discarded; if it is an
-     * {@code InterruptedException}, the thread's interrupt status is restored before returning.
+     * <br>
+     * Note: any {@code Exception} thrown by the execution is caught and discarded; if it is, wraps, or suppresses an
+     * {@code InterruptedException} (excluding those beneath an {@code ExecutionException} or
+     * {@code CompletionException}), the thread's interrupt status is restored before returning.
      * For finer control over which exceptions to swallow, prefer the {@link Try} family (e.g. {@code Try.call(...)}).
      *
      * <p><b>Usage Examples:</b></p>
@@ -50111,9 +53662,7 @@ public final class N extends CommonUtil {
         try {
             return command.call();
         } catch (final Exception e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
+            Try.restoreInterruptedStatusIfNeeded(e);
 
             return defaultIfExceptionOccurred;
         }
@@ -50123,9 +53672,10 @@ public final class N extends CommonUtil {
      * Applies the function to the initial value and returns the result.
      * Returns the result from the supplier if an exception occurs during execution.
      * This provides a safe way to execute operations with a fallback value without explicit try-catch blocks.
-     * <br />
-     * Note: any {@code Exception} thrown by the execution is caught and discarded; if it is an
-     * {@code InterruptedException}, the thread's interrupt status is restored before returning.
+     * <br>
+     * Note: any {@code Exception} thrown by the execution is caught and discarded; if it is, wraps, or suppresses an
+     * {@code InterruptedException} (excluding those beneath an {@code ExecutionException} or
+     * {@code CompletionException}), the thread's interrupt status is restored before returning.
      * For finer control over which exceptions to swallow, prefer the {@link Try} family (e.g. {@code Try.call(...)}).
      *
      * <p><b>Usage Examples:</b></p>
@@ -50161,9 +53711,7 @@ public final class N extends CommonUtil {
         try {
             return function.apply(init);
         } catch (final Exception e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
+            Try.restoreInterruptedStatusIfNeeded(e);
 
             return supplierForDefaultIfExceptionOccurred.get();
         }
@@ -50173,9 +53721,10 @@ public final class N extends CommonUtil {
      * Applies the function to the initial value and returns the result.
      * Returns the provided default value if an exception occurs during execution.
      * This provides a safe way to execute operations with a fallback value without explicit try-catch blocks.
-     * <br />
-     * Note: any {@code Exception} thrown by the execution is caught and discarded; if it is an
-     * {@code InterruptedException}, the thread's interrupt status is restored before returning.
+     * <br>
+     * Note: any {@code Exception} thrown by the execution is caught and discarded; if it is, wraps, or suppresses an
+     * {@code InterruptedException} (excluding those beneath an {@code ExecutionException} or
+     * {@code CompletionException}), the thread's interrupt status is restored before returning.
      * For finer control over which exceptions to swallow, prefer the {@link Try} family (e.g. {@code Try.call(...)}).
      *
      * <p><b>Usage Examples:</b></p>
@@ -50209,9 +53758,7 @@ public final class N extends CommonUtil {
         try {
             return function.apply(init);
         } catch (final Exception e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
+            Try.restoreInterruptedStatusIfNeeded(e);
 
             return defaultIfExceptionOccurred;
         }
@@ -50238,7 +53785,8 @@ public final class N extends CommonUtil {
      * @see #ifNotNull(Object, Throwables.Consumer)
      */
     @Beta
-    public static <R, E extends Exception> Nullable<R> ifOrEmpty(final boolean b, final Throwables.Supplier<R, E> supplier) throws IllegalArgumentException, E {
+    public static <R, E extends Exception> Nullable<R> ifOrEmpty(final boolean b, final Throwables.Supplier<? extends R, E> supplier)
+            throws IllegalArgumentException, E {
         N.checkArgNotNull(supplier, cs.supplier);
 
         if (b) {
@@ -50420,12 +53968,12 @@ public final class N extends CommonUtil {
     /**
      * Pauses the execution of the current thread for the specified time in milliseconds.
      * Does nothing if the timeout is zero or negative.
-     * If the thread is interrupted during sleep, throws RuntimeException with the interrupted status restored.
+     * If the thread is interrupted during sleep, throws {@link UncheckedInterruptedException} with the interrupted status restored.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * N.sleep(1);   // no exception thrown if not interrupted
-     * // throws RuntimeException if interrupted
+     * // throws UncheckedInterruptedException if interrupted
      * }</pre>
      *
      * @param timeoutInMillis the time to sleep in milliseconds
@@ -50449,13 +53997,13 @@ public final class N extends CommonUtil {
     /**
      * Pauses the execution of the current thread for the specified time with the given time unit.
      * Does nothing if the timeout is zero or negative.
-     * If the thread is interrupted during sleep, throws RuntimeException with the interrupted status restored.
+     * If the thread is interrupted during sleep, throws {@link UncheckedInterruptedException} with the interrupted status restored.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * N.sleep(5, TimeUnit.MILLISECONDS);    // no exception thrown if not interrupted
      * N.sleep(500, TimeUnit.MICROSECONDS);  // no exception thrown if not interrupted
-     * // throws RuntimeException if interrupted
+     * // throws UncheckedInterruptedException if interrupted
      * }</pre>
      *
      * @param timeout the time to sleep
@@ -50653,7 +54201,7 @@ public final class N extends CommonUtil {
      * @param supplier the supplier to be lazily initialized
      * @return a thread-safe lazy-initialized supplier that caches the first successfully computed result
      * @throws IllegalArgumentException if {@code supplier} is {@code null}.
-     * @see LazyInitializer#of(Supplier)
+     * @see Fn#memoize(Supplier)
      * @see #lazyInitChecked(Throwables.Supplier)
      */
     @Beta
@@ -50698,7 +54246,7 @@ public final class N extends CommonUtil {
      * @param supplier the exception-throwing supplier to be lazily initialized
      * @return a thread-safe lazy-initialized supplier that caches the result of the first successful call
      * @throws IllegalArgumentException if {@code supplier} is {@code null}.
-     * @see Throwables.LazyInitializer#of(Throwables.Supplier)
+     * @see Fnn#memoize(Throwables.Supplier)
      * @see #lazyInit(Supplier)
      */
     @Beta
@@ -50714,9 +54262,10 @@ public final class N extends CommonUtil {
      * <p>{@link java.util.concurrent.ExecutionException}, {@link java.lang.reflect.InvocationTargetException} and
      * {@link java.lang.reflect.UndeclaredThrowableException} wrappers are unwrapped first, and the conversion applies to
      * the innermost cause: such a wrapper is not returned as is even when it is a {@code RuntimeException}
-     * ({@code new UndeclaredThrowableException(new IOException())} becomes an {@code UncheckedIOException}), and an
-     * {@code InterruptedException} found under an {@code ExecutionException} was raised on another thread, so it never
-     * re-interrupts the current one. See {@link ExceptionUtil#toRuntimeException(Throwable, boolean, boolean)}.</p>
+     * ({@code new UndeclaredThrowableException(new IOException())} becomes an {@code UncheckedIOException}). This
+     * 1-argument overload never restores the current thread's interrupt status; use
+     * {@link #toRuntimeException(Exception, boolean)} when interrupt restoration is needed. See
+     * {@link ExceptionUtil#toRuntimeException(Throwable, boolean, boolean)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -50796,9 +54345,10 @@ public final class N extends CommonUtil {
      * <p>{@link java.util.concurrent.ExecutionException}, {@link java.lang.reflect.InvocationTargetException} and
      * {@link java.lang.reflect.UndeclaredThrowableException} wrappers are unwrapped first, and the conversion applies to
      * the innermost cause: such a wrapper is not returned as is even when it is a {@code RuntimeException}
-     * ({@code new UndeclaredThrowableException(new IOException())} becomes an {@code UncheckedIOException}), and an
-     * {@code InterruptedException} found under an {@code ExecutionException} was raised on another thread, so it never
-     * re-interrupts the current one. See {@link ExceptionUtil#toRuntimeException(Throwable, boolean, boolean)}.</p>
+     * ({@code new UndeclaredThrowableException(new IOException())} becomes an {@code UncheckedIOException}). This
+     * 1-argument overload never restores the current thread's interrupt status; use
+     * {@link #toRuntimeException(Throwable, boolean)} when interrupt restoration is needed. See
+     * {@link ExceptionUtil#toRuntimeException(Throwable, boolean, boolean)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -50961,9 +54511,11 @@ public final class N extends CommonUtil {
      *
      * <p><b>Not the {@code {}} style used elsewhere in this class.</b> The {@code errorMessageTemplate} of
      * {@link #checkArgument(boolean, String, Object...)} and {@link #checkState(boolean, String, Object...)}
-     * prefers {@code {}} placeholders and only falls back to {@code %s}; this method is a thin wrapper over
-     * {@link java.io.PrintStream#printf(String, Object...)}, so {@code {}} is printed literally and an argument
-     * list with too few values or incompatible types throws {@link IllegalFormatException}; extra arguments are ignored.</p>
+     * prefers {@code {}} placeholders and only falls back to {@code %s}; this method formats via
+     * {@link String#format(String, Object...)} and writes the result with
+     * {@link java.io.PrintStream#println(String)}, so {@code {}} is printed literally and an argument
+     * list with too few values or incompatible types throws {@link IllegalFormatException} without writing partial
+     * output; extra arguments are ignored.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -50980,8 +54532,9 @@ public final class N extends CommonUtil {
      * N.fprintln("Processing item %d of %d: %s", current, total, itemName);   // prints Processing item 2 of 5: orders.csv
      * }</pre>
      *
-     * <p><strong>Performance note:</strong> This method uses {@link System#out System.out.printf(String, Object...)}
-     * internally, which is efficient for formatted output but may be slower than simple string concatenation
+     * <p><strong>Performance note:</strong> This method formats the string with {@link String#format(String, Object...)}
+     * and writes the complete line in a single {@link System#out System.out.println(String)} call so concurrent lines
+     * do not interleave and invalid format strings write nothing, which may be slower than simple string concatenation
      * for very frequent debugging calls.</p>
      *
      * @param format the format string as described in {@link java.util.Formatter}. Must not be {@code null}
@@ -50992,15 +54545,13 @@ public final class N extends CommonUtil {
      * @throws IllegalFormatException if the format string is invalid, an argument has an incompatible type,
      *         or a format specifier refers to a missing argument
      * @see #println(Object)
-     * @see java.io.PrintStream#printf(String, Object...)
-     * @see java.io.PrintStream#println()
+     * @see java.io.PrintStream#println(String)
      * @see String#format(String, Object...)
      * @see java.util.Formatter
      */
     public static void fprintln(final String format, final Object... arguments) throws IllegalArgumentException, IllegalFormatException {
         N.checkArgNotNull(format, cs.format);
 
-        System.out.printf(format, arguments); //NOSONAR
-        System.out.println(); //NOSONAR
+        System.out.println(String.format(format, arguments)); //NOSONAR
     }
 }

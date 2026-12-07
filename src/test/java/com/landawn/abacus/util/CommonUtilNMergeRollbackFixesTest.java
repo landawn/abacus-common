@@ -33,7 +33,9 @@ import com.landawn.abacus.TestBase;
  *   <li><b>C-002</b> {@code removeAt(List,int...)}, {@code removeRange(List,int,int)},
  *       {@code replaceRange(List,...)} and {@code removeDuplicates(Collection,boolean)} cleared the
  *       caller's collection and re-added without a rollback, so a failing re-population destroyed the
- *       caller's data.</li>
+ *       caller's data. On 2026-11-27 the owner removed the rollback again for {@code replaceRange} and
+ *       {@code removeDuplicates} (and for {@code reverse}/{@code rotate}/{@code shuffle}): their failure tests
+ *       below now pin that the failure propagates and the original content is not restored.</li>
  *   <li><b>C-003</b> {@code newInstance(Class)} threw a bare NPE for a member class whose enclosing
  *       constructor chain could not be resolved, contradicting its documented
  *       {@code IllegalArgumentException}.</li>
@@ -49,7 +51,7 @@ public class CommonUtilNMergeRollbackFixesTest extends TestBase {
 
     /**
      * A list whose {@code addAll} throws a bounded number of times. One failure is the interesting
-     * case: a rollback, if present, still has a working {@code addAll} to restore with, so an empty
+     * case: a rollback, if present, would still have a working {@code addAll} to restore with, so an empty
      * list afterwards proves there was no rollback rather than that the restore also failed.
      */
     private static final class FailingAddAllList<T> extends ArrayList<T> {
@@ -537,23 +539,28 @@ public class CommonUtilNMergeRollbackFixesTest extends TestBase {
     }
 
     @Test
-    public void replaceRangeKeepsTheListIntactWhenRepopulationFails() {
+    public void replaceRangeDoesNotRollBackWhenRepopulationFails() {
+        // No rollback since 2026-11-27: the failing addAll propagates and the list stays as clear() left it.
         final FailingAddAllList<String> list = new FailingAddAllList<>(Arrays.asList("a", "b", "c", "d", "e"));
         list.armFailures(1);
 
         assertThrows(IllegalStateException.class, () -> N.replaceRange(list, 1, 3, Arrays.asList("X", "Y", "Z")));
-        assertEquals(Arrays.asList("a", "b", "c", "d", "e"), new ArrayList<>(list));
+        assertTrue(list.isEmpty());
+        assertEquals(0, list.failuresLeft, "addAll must be tried exactly once");
     }
 
     @Test
-    public void replaceRangeKeepsTheTailWhenTheReplacementFails() {
-        // The pre-fix shape removed [fromIndex, size) first and only then appended the replacement and the
-        // saved tail, so a failure in between left a truncated list AND discarded the tail entirely.
+    public void replaceRangeDoesNotRollBackWhenAGrowingReplacementFails() {
         final FailingAddAllList<String> list = new FailingAddAllList<>(Arrays.asList("a", "b", "c", "d", "e"));
         list.armFailures(1);
 
         assertThrows(IllegalStateException.class, () -> N.replaceRange(list, 1, 2, Arrays.asList("X", "Y", "Z")));
-        assertEquals(Arrays.asList("a", "b", "c", "d", "e"), new ArrayList<>(list));
+        assertTrue(list.isEmpty());
+
+        // with nothing failing, the same call rebuilds the whole list
+        final FailingAddAllList<String> ok = new FailingAddAllList<>(Arrays.asList("a", "b", "c", "d", "e"));
+        assertTrue(N.replaceRange(ok, 1, 2, Arrays.asList("X", "Y", "Z")));
+        assertEquals(Arrays.asList("a", "X", "Y", "Z", "c", "d", "e"), ok);
     }
 
     @Test
@@ -606,7 +613,7 @@ public class CommonUtilNMergeRollbackFixesTest extends TestBase {
     @Test
     public void removeDuplicatesKeepsTheCollectionIntactWhenRepopulationFails() {
         // C-215 (2026-09-24): a List is de-duplicated with one removeIf pass and is never re-populated, so a failing
-        // addAll is not reached; the rollback path is still exercised by the non-List (Deque) test below.
+        // addAll is not reached; the clear()+addAll() re-population is exercised by the non-List (Deque) test below.
         final FailingAddAllList<String> list = new FailingAddAllList<>(Arrays.asList("a", "b", "a", "c", "b"));
         list.armFailures(1);
 
@@ -616,13 +623,14 @@ public class CommonUtilNMergeRollbackFixesTest extends TestBase {
     }
 
     @Test
-    public void removeDuplicatesRollsBackANonListCollection() {
-        // A Deque is the reachable non-List, non-Set case: it also goes through the clear()+addAll() rebuild.
+    public void removeDuplicatesDoesNotRollBackANonListCollection() {
+        // A Deque is the reachable non-List, non-Set case: it goes through the clear()+addAll() rebuild, which
+        // has no rollback since 2026-11-27, so a failing addAll leaves it as clear() left it.
         final FailingAddAllDeque<String> deque = new FailingAddAllDeque<>(Arrays.asList("a", "b", "a", "c", "b"));
         deque.armFailures(1);
 
         assertThrows(IllegalStateException.class, () -> N.removeDuplicates(deque));
-        assertEquals(Arrays.asList("a", "b", "a", "c", "b"), new ArrayList<>(deque));
+        assertTrue(deque.isEmpty());
 
         // and it still de-duplicates, in encounter order, when nothing fails
         final ArrayDeque<String> ok = new ArrayDeque<>(Arrays.asList("a", "b", "a", "c", "b"));
@@ -647,8 +655,8 @@ public class CommonUtilNMergeRollbackFixesTest extends TestBase {
     }
 
     @Test
-    public void reverseRotateAndShuffleStillRollBack() {
-        // the pre-existing rollback (replaceElements) must keep working
+    public void reverseRotateAndShuffleDoNotRollBack() {
+        // replaceElements has no rollback since 2026-11-27: a failing addAll propagates and the set stays empty
         for (final String op : new String[] { "reverse", "rotate", "shuffle" }) {
             final FailingAddAllSet<String> set = new FailingAddAllSet<>(Arrays.asList("a", "b", "c"));
             set.armFailures(1);
@@ -661,7 +669,7 @@ public class CommonUtilNMergeRollbackFixesTest extends TestBase {
                 }
             }, op);
 
-            assertEquals(Arrays.asList("a", "b", "c"), new ArrayList<>(set), op);
+            assertTrue(set.isEmpty(), op);
         }
     }
 

@@ -293,6 +293,39 @@ public class PrimitiveListTest extends TestBase {
     public void testCalNewCapacityCapsAtMaxArraySize() {
         final IntList list = new IntList();
         assertEquals(PrimitiveList.MAX_ARRAY_SIZE, list.calNewCapacity(10, 2_000_000_000));
+        assertEquals(0, list.calNewCapacity(0, 0));
+        assertEquals(PrimitiveList.DEFAULT_CAPACITY, list.calNewCapacity(1, 0));
+        assertEquals(25, list.calNewCapacity(25, 0));
+        assertEquals(PrimitiveList.MAX_ARRAY_SIZE, list.calNewCapacity(PrimitiveList.MAX_ARRAY_SIZE, 100));
+
+        assertThrows(OutOfMemoryError.class, () -> list.calNewCapacity(-1, 100));
+        assertThrows(OutOfMemoryError.class, () -> list.calNewCapacity(Integer.MIN_VALUE, 100));
+        assertThrows(OutOfMemoryError.class, () -> list.calNewCapacity(PrimitiveList.MAX_ARRAY_SIZE + 1, 100));
+        assertThrows(IllegalArgumentException.class, () -> list.calNewCapacity(10, -1));
+
+        // Empty list grown via replaceRange should honor DEFAULT_CAPACITY on its first allocation.
+        final IntList grownViaReplaceRange = new IntList();
+        grownViaReplaceRange.replaceRange(0, 0, new int[] { 42 });
+        assertEquals(1, grownViaReplaceRange.size());
+        assertTrue(grownViaReplaceRange.internalArray().length >= PrimitiveList.DEFAULT_CAPACITY);
+    }
+
+    @Test
+    public void testCompactAfterRemovingIndices_SingleIndexAndBoundsValidation() {
+        final int[] singleMiddle = { 10, 20, 30, 40 };
+        assertEquals(3, PrimitiveList.compactAfterRemovingIndices(singleMiddle, 4, new int[] { 1 }));
+        assertArrayEquals(new int[] { 10, 30, 40 }, Arrays.copyOf(singleMiddle, 3));
+
+        final int[] singleLast = { 10, 20, 30 };
+        assertEquals(2, PrimitiveList.compactAfterRemovingIndices(singleLast, 3, new int[] { 2 }));
+        assertArrayEquals(new int[] { 10, 20 }, Arrays.copyOf(singleLast, 2));
+
+        final int[] untouchedOnSizeOverflow = { 10, 20, 30 };
+        assertThrows(IndexOutOfBoundsException.class, () -> PrimitiveList.compactAfterRemovingIndices(untouchedOnSizeOverflow, 5, new int[] { 0, 2 }));
+        assertArrayEquals(new int[] { 10, 20, 30 }, untouchedOnSizeOverflow);
+
+        assertThrows(IllegalArgumentException.class, () -> PrimitiveList.compactAfterRemovingIndices(new int[] { 1 }, -1, new int[0]));
+        assertThrows(IllegalArgumentException.class, () -> PrimitiveList.compactAfterRemovingIndices("notAnArray", 0, new int[0]));
     }
 
     @Test

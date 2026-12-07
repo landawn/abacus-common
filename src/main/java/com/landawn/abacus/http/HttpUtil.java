@@ -14,7 +14,6 @@
 
 package com.landawn.abacus.http;
 
-import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -26,6 +25,7 @@ import java.security.cert.X509Certificate;
 import java.text.DateFormat;
 import java.text.ParsePosition;
 import java.text.SimpleDateFormat;
+import java.util.Collections;
 import java.util.Date;
 import java.util.EnumMap;
 import java.util.HashMap;
@@ -47,8 +47,8 @@ import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 
-import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.annotation.Internal;
+import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.HttpResponseException;
 import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.parser.DeserializationConfig;
@@ -59,10 +59,8 @@ import com.landawn.abacus.parser.ParserFactory;
 import com.landawn.abacus.parser.SerializationConfig;
 import com.landawn.abacus.parser.XmlParser;
 import com.landawn.abacus.util.AndroidUtil;
-import com.landawn.abacus.util.Array;
 import com.landawn.abacus.util.AsyncExecutor;
 import com.landawn.abacus.util.Charsets;
-import com.landawn.abacus.util.ConcurrentCacheMap;
 import com.landawn.abacus.util.IOUtil;
 import com.landawn.abacus.util.LZ4BlockOutputStream;
 import com.landawn.abacus.util.MoreExecutors;
@@ -191,9 +189,12 @@ public final class HttpUtil {
         contentFormat2Parser.put(ContentFormat.BR, jsonParser);
     }
 
-    private static final Map<ContentFormat, String> contentFormat2Type = new EnumMap<>(ContentFormat.class);
+    private static final Map<String, Map<String, ContentFormat>> contentTypeEncoding2Format;
+
+    private static final boolean[] HTTP_TOKEN_CHARS = new boolean[128];
 
     static {
+        final Map<ContentFormat, String> contentFormat2Type = new EnumMap<>(ContentFormat.class);
         contentFormat2Type.put(ContentFormat.JSON, HttpHeaders.Values.APPLICATION_JSON);
         contentFormat2Type.put(ContentFormat.JSON_LZ4, HttpHeaders.Values.APPLICATION_JSON);
         contentFormat2Type.put(ContentFormat.JSON_SNAPPY, HttpHeaders.Values.APPLICATION_JSON);
@@ -206,13 +207,11 @@ public final class HttpUtil {
         contentFormat2Type.put(ContentFormat.XML_BR, HttpHeaders.Values.APPLICATION_XML);
         contentFormat2Type.put(ContentFormat.FORM_URL_ENCODED, HttpHeaders.Values.APPLICATION_URL_ENCODED);
         contentFormat2Type.put(ContentFormat.KRYO, HttpHeaders.Values.APPLICATION_KRYO);
-    }
 
-    private static final Map<String, Map<String, ContentFormat>> contentTypeEncoding2Format = new ConcurrentCacheMap<>(64);
+        final Map<String, Map<String, ContentFormat>> outer = new HashMap<>(8);
 
-    static {
         for (final Map.Entry<ContentFormat, String> entry : contentFormat2Type.entrySet()) {
-            final Map<String, ContentFormat> contentEncoding2Format = contentTypeEncoding2Format.computeIfAbsent(entry.getValue(), k -> new HashMap<>());
+            final Map<String, ContentFormat> contentEncoding2Format = outer.computeIfAbsent(entry.getValue(), k -> new HashMap<>(8));
 
             if (Strings.containsIgnoreCase(entry.getKey().name(), GZIP)) {
                 contentEncoding2Format.put(GZIP, entry.getKey());
@@ -230,14 +229,30 @@ public final class HttpUtil {
             }
         }
 
-        final Map<String, ContentFormat> contentEncoding2Format = contentTypeEncoding2Format.computeIfAbsent(Strings.EMPTY, k -> new HashMap<>());
+        final Map<String, ContentFormat> emptyTypeFormats = outer.computeIfAbsent(Strings.EMPTY, k -> new HashMap<>(8));
+        emptyTypeFormats.put(GZIP, ContentFormat.GZIP);
+        emptyTypeFormats.put(BR, ContentFormat.BR);
+        emptyTypeFormats.put(SNAPPY, ContentFormat.SNAPPY);
+        emptyTypeFormats.put(LZ4, ContentFormat.LZ4);
+        emptyTypeFormats.put(KRYO, ContentFormat.KRYO);
+        emptyTypeFormats.put(Strings.EMPTY, ContentFormat.NONE);
 
-        contentEncoding2Format.put(GZIP, ContentFormat.GZIP);
-        contentEncoding2Format.put(BR, ContentFormat.BR);
-        contentEncoding2Format.put(SNAPPY, ContentFormat.SNAPPY);
-        contentEncoding2Format.put(LZ4, ContentFormat.LZ4);
-        contentEncoding2Format.put(KRYO, ContentFormat.KRYO);
-        contentEncoding2Format.put(Strings.EMPTY, ContentFormat.NONE);
+        outer.replaceAll((k, v) -> Collections.unmodifiableMap(v));
+        contentTypeEncoding2Format = Collections.unmodifiableMap(outer);
+
+        for (char c = '0'; c <= '9'; c++) {
+            HTTP_TOKEN_CHARS[c] = true;
+        }
+        for (char c = 'A'; c <= 'Z'; c++) {
+            HTTP_TOKEN_CHARS[c] = true;
+        }
+        for (char c = 'a'; c <= 'z'; c++) {
+            HTTP_TOKEN_CHARS[c] = true;
+        }
+        final String symbols = "!#$%&'*+-.^_`|~";
+        for (int i = 0; i < symbols.length(); i++) {
+            HTTP_TOKEN_CHARS[symbols.charAt(i)] = true;
+        }
     }
 
     /**
@@ -335,7 +350,7 @@ public final class HttpUtil {
     }
 
     private static boolean isHttpTokenChar(final char ch) {
-        return ch >= '0' && ch <= '9' || ch >= 'A' && ch <= 'Z' || ch >= 'a' && ch <= 'z' || "!#$%&'*+-.^_`|~".indexOf(ch) >= 0;
+        return ch < 128 && HTTP_TOKEN_CHARS[ch];
     }
 
     /**
@@ -481,6 +496,7 @@ public final class HttpUtil {
      * @return The Content-Type value from the response headers, or {@code null} if not found
      * @throws IllegalArgumentException if {@code connection} is {@code null}.
      */
+    @MayReturnNull
     public static String getContentType(final HttpURLConnection connection) throws IllegalArgumentException {
         N.checkArgNotNull(connection, cs.connection);
 
@@ -580,6 +596,7 @@ public final class HttpUtil {
      * @return The Content-Encoding value from the response headers, or {@code null} if not found
      * @throws IllegalArgumentException if {@code connection} is {@code null}.
      */
+    @MayReturnNull
     public static String getContentEncoding(final HttpURLConnection connection) throws IllegalArgumentException {
         N.checkArgNotNull(connection, cs.connection);
 
@@ -679,6 +696,7 @@ public final class HttpUtil {
      * @return The Accept value from the response headers, or {@code null} if not found
      * @throws IllegalArgumentException if {@code connection} is {@code null}.
      */
+    @MayReturnNull
     public static String getAccept(final HttpURLConnection connection) throws IllegalArgumentException {
         N.checkArgNotNull(connection, cs.connection);
 
@@ -778,6 +796,7 @@ public final class HttpUtil {
      * @return The Accept-Encoding value from the response headers, or {@code null} if not found
      * @throws IllegalArgumentException if {@code connection} is {@code null}.
      */
+    @MayReturnNull
     public static String getAcceptEncoding(final HttpURLConnection connection) throws IllegalArgumentException {
         N.checkArgNotNull(connection, cs.connection);
 
@@ -877,6 +896,7 @@ public final class HttpUtil {
      * @return The Accept-Charset value from the response headers, or {@code null} if not found
      * @throws IllegalArgumentException if {@code connection} is {@code null}.
      */
+    @MayReturnNull
     public static String getAcceptCharset(final HttpURLConnection connection) throws IllegalArgumentException {
         N.checkArgNotNull(connection, cs.connection);
 
@@ -950,8 +970,11 @@ public final class HttpUtil {
      * {@code application/problem+json}), rather than by an arbitrary substring; for example,
      * {@code application/jsonp} is not treated as JSON.
      *
-     * <p>Only the codings {@code gzip} ({@code x-gzip}), {@code br}, {@code snappy} and {@code lz4} are
-     * recognized. Any other coding - for example {@code deflate}, {@code compress}, {@code zstd} or
+     * <p>Only the codings {@code gzip} ({@code x-gzip}), {@code br}, {@code snappy}, {@code lz4} and
+     * {@code kryo} are recognized. Note that {@code application/x-www-form-urlencoded} and
+     * {@code application/kryo} have no compressed {@link ContentFormat} variants, so pairing them with
+     * {@code gzip}/{@code br}/{@code snappy}/{@code lz4} returns {@link ContentFormat#NONE}. Any other
+     * coding - for example {@code deflate}, {@code compress}, {@code zstd} or
      * {@code identity} - is treated as identity: the returned format carries no compression and
      * {@link #wrapInputStream(InputStream, ContentFormat)} hands the still-encoded bytes through
      * unchanged, which then fail in the parser. Do not advertise such codings in
@@ -1042,14 +1065,28 @@ public final class HttpUtil {
             return false;
         }
 
+        final int len = contentEncoding.length();
         int fromIndex = 0;
 
-        while (fromIndex <= contentEncoding.length()) {
+        while (fromIndex <= len) {
             final int commaIndex = contentEncoding.indexOf(',', fromIndex);
-            final int toIndex = commaIndex < 0 ? contentEncoding.length() : commaIndex;
-            final String token = contentEncoding.substring(fromIndex, toIndex).trim();
+            final int toIndex = commaIndex < 0 ? len : commaIndex;
 
-            if (token.equalsIgnoreCase(expectedEncoding) || (GZIP.equals(expectedEncoding) && token.equalsIgnoreCase("x-gzip"))) {
+            int start = fromIndex;
+            int end = toIndex;
+
+            while (start < end && contentEncoding.charAt(start) <= ' ') {
+                start++;
+            }
+
+            while (end > start && contentEncoding.charAt(end - 1) <= ' ') {
+                end--;
+            }
+
+            final int tokenLen = end - start;
+
+            if ((tokenLen == expectedEncoding.length() && contentEncoding.regionMatches(true, start, expectedEncoding, 0, tokenLen))
+                    || (GZIP.equals(expectedEncoding) && tokenLen == 6 && contentEncoding.regionMatches(true, start, "x-gzip", 0, 6))) {
                 return true;
             }
 
@@ -1088,7 +1125,8 @@ public final class HttpUtil {
 
     /**
      * Gets the response ContentFormat based on response headers and request format.
-     * If the response doesn't specify a Content-Type, falls back to the request format's content type.
+     * If the response doesn't specify a Content-Type, falls back to the request format's content type
+     * ({@code "application/kryo"} for {@link ContentFormat#KRYO}, whose {@link ContentFormat#contentType()} is empty).
      * The Content-Encoding is always taken from the response headers (no fallback) to avoid
      * incorrectly applying decompression to a response that wasn't compressed.
      *
@@ -1103,6 +1141,8 @@ public final class HttpUtil {
      * // When the response omits Content-Type, the request format supplies it as a fallback:
      * ContentFormat fallback = HttpUtil.getResponseContentFormat(new HashMap<>(), ContentFormat.XML);
      * // returns ContentFormat.XML
+     * ContentFormat kryo = HttpUtil.getResponseContentFormat(new HashMap<>(), ContentFormat.KRYO);
+     * // returns ContentFormat.KRYO
      * }</pre>
      *
      * @param respHeaders The response headers
@@ -1113,7 +1153,10 @@ public final class HttpUtil {
         String contentType = getContentType(respHeaders);
 
         if (Strings.isEmpty(contentType) && requestContentFormat != null) {
-            contentType = requestContentFormat.contentType();
+            // Fix (review 2026-11-26): ContentFormat.KRYO declares an empty contentType(), so the fallback used to
+            // resolve a Content-Type-less Kryo reply to NONE and HttpClient parsed the Kryo bytes as JSON. Fall back
+            // to the "application/kryo" media type that the request was sent with, as OkHttpRequest does.
+            contentType = requestContentFormat == ContentFormat.KRYO ? HttpHeaders.Values.APPLICATION_KRYO : requestContentFormat.contentType();
         }
 
         final String contentEncoding = getContentEncoding(respHeaders);
@@ -1181,30 +1224,25 @@ public final class HttpUtil {
      * @return The wrapped input stream, or the original stream if no decompression is needed.
      *         Returns an empty stream if {@code is} is {@code null}.
      * @throws UncheckedIOException if the decoder cannot be constructed over {@code is}: the GZIP header is missing or invalid (for
-     *         example an empty stream), or the Brotli or Snappy decoder fails to initialize from {@code is}
+     *         example an empty stream), or the Brotli or Snappy decoder fails to initialize from {@code is} (unlike
+     *         {@link #getInputStream(HttpURLConnection, ContentFormat)}, this method does not close {@code is} on failure)
      */
     public static InputStream wrapInputStream(final InputStream is, final ContentFormat contentFormat) throws UncheckedIOException {
         if (is == null) {
-            return new ByteArrayInputStream(N.EMPTY_BYTE_ARRAY);
+            return N.emptyInputStream();
         }
 
         if (contentFormat == null || contentFormat == ContentFormat.NONE) {
             return is;
         }
 
-        final String contentFormatName = contentFormat.name();
-
-        if (Strings.containsIgnoreCase(contentFormatName, GZIP)) {
-            return IOUtil.newGZIPInputStream(is);
-        } else if (Strings.containsIgnoreCase(contentFormatName, BR)) {
-            return IOUtil.newBrotliInputStream(is);
-        } else if (Strings.containsIgnoreCase(contentFormatName, SNAPPY)) {
-            return IOUtil.newSnappyInputStream(is);
-        } else if (Strings.containsIgnoreCase(contentFormatName, LZ4)) {
-            return IOUtil.newLZ4BlockInputStream(is);
-        } else {
-            return is;
-        }
+        return switch (contentFormat) {
+            case JSON_GZIP, XML_GZIP, GZIP -> IOUtil.newGZIPInputStream(is);
+            case JSON_BR, XML_BR, BR -> IOUtil.newBrotliInputStream(is);
+            case JSON_SNAPPY, XML_SNAPPY, SNAPPY -> IOUtil.newSnappyInputStream(is);
+            case JSON_LZ4, XML_LZ4, LZ4 -> IOUtil.newLZ4BlockInputStream(is);
+            default -> is;
+        };
     }
 
     /**
@@ -1227,26 +1265,20 @@ public final class HttpUtil {
      * @throws UncheckedIOException if constructing the compression stream fails while writing its header
      * @see #wrapInputStream(InputStream, ContentFormat)
      */
+    @MayReturnNull
     public static OutputStream wrapOutputStream(final OutputStream os, final ContentFormat contentFormat)
             throws UnsupportedOperationException, UncheckedIOException {
         if (contentFormat == null || contentFormat == ContentFormat.NONE || os == null) {
             return os;
         }
 
-        final String contentFormatName = contentFormat.name();
-
-        if (Strings.containsIgnoreCase(contentFormatName, GZIP)) {
-            return IOUtil.newGZIPOutputStream(os);
-        } else if (Strings.containsIgnoreCase(contentFormatName, BR)) {
-            // return IOUtil.newBrotliOutputStream(os);
-            throw new UnsupportedOperationException("Unsupported content encoding: Brotli for HTTP request");
-        } else if (Strings.containsIgnoreCase(contentFormatName, SNAPPY)) {
-            return IOUtil.newSnappyOutputStream(os);
-        } else if (Strings.containsIgnoreCase(contentFormatName, LZ4)) {
-            return IOUtil.newLZ4BlockOutputStream(os);
-        } else {
-            return os;
-        }
+        return switch (contentFormat) {
+            case JSON_GZIP, XML_GZIP, GZIP -> IOUtil.newGZIPOutputStream(os);
+            case JSON_BR, XML_BR, BR -> throw new UnsupportedOperationException("Unsupported content encoding: Brotli for HTTP request");
+            case JSON_SNAPPY, XML_SNAPPY, SNAPPY -> IOUtil.newSnappyOutputStream(os);
+            case JSON_LZ4, XML_LZ4, LZ4 -> IOUtil.newLZ4BlockOutputStream(os);
+            default -> os;
+        };
     }
 
     /**
@@ -1376,7 +1408,7 @@ public final class HttpUtil {
         try {
             rawStream = connection.getInputStream();
 
-            return N.defaultIfNull(wrapInputStream(rawStream, contentFormat), N.emptyInputStream());
+            return wrapInputStream(rawStream, contentFormat);
         } catch (final IOException e) {
             final InputStream errorStream = connection.getErrorStream();
             if (errorStream == null) {
@@ -1384,16 +1416,19 @@ public final class HttpUtil {
                 throw new UncheckedIOException(e);
             }
             try {
-                return N.defaultIfNull(wrapInputStream(errorStream, contentFormat), N.emptyInputStream());
-            } catch (final RuntimeException wrapEx) {
-                // No caller ever receives the error stream once its decoder failed to build.
+                return wrapInputStream(errorStream, contentFormat);
+            } catch (final RuntimeException | Error wrapEx) {
+                // No caller ever receives the error stream once its decoder failed to build
+                // (including NoClassDefFoundError / UnsatisfiedLinkError when an optional codec jar is absent).
                 IOUtil.closeQuietly(errorStream);
-                wrapEx.addSuppressed(e);
+                if (wrapEx != e) {
+                    wrapEx.addSuppressed(e);
+                }
                 throw wrapEx;
             }
-        } catch (final RuntimeException e) {
-            // wrapInputStream rethrows decoder-construction failures unchecked, bypassing the IOException
-            // branch above; the successfully opened raw stream would otherwise leak.
+        } catch (final RuntimeException | Error e) {
+            // wrapInputStream rethrows decoder-construction failures unchecked (or throws LinkageError when an
+            // optional codec jar is absent), bypassing the IOException branch above; close rawStream so it cannot leak.
             IOUtil.closeQuietly(rawStream);
             throw e;
         }
@@ -1450,8 +1485,8 @@ public final class HttpUtil {
      * // returns UTF-8
      * }</pre>
      *
-     * @param headers The HTTP headers
-     * @return The charset to use for the request
+     * @param headers The HTTP headers; may be {@code null}
+     * @return The charset to use for the request (defaults to UTF-8 if {@code headers} is {@code null} or carries no {@code charset})
      */
     public static Charset getRequestCharset(final HttpHeaders headers) {
         return getCharset(getContentType(headers), HttpUtil.DEFAULT_CHARSET);
@@ -1472,10 +1507,11 @@ public final class HttpUtil {
      * Charset fallback = HttpUtil.getResponseCharset(new HashMap<>(), Charsets.UTF_8);  // returns UTF-8
      * }</pre>
      *
-     * @param headers The response headers
-     * @param requestCharset The charset used in the request (as fallback)
-     * @return The charset to use for the response
+     * @param headers The response headers; may be {@code null}
+     * @param requestCharset The charset used in the request (as fallback); may be {@code null}
+     * @return The charset to use for the response, or {@code requestCharset} if none is declared in {@code headers}
      */
+    @MayReturnNull
     public static Charset getResponseCharset(final Map<String, ?> headers, final Charset requestCharset) {
         return getCharset(getContentType(headers), requestCharset);
     }
@@ -1530,6 +1566,7 @@ public final class HttpUtil {
      * @return The charset from the content type, or {@code defaultIfNull} if no {@code charset}
      *         parameter is present or the named charset is not supported by this JVM
      */
+    @MayReturnNull
     public static Charset getCharset(final String contentType, final Charset defaultIfNull) {
         if (Strings.isEmpty(contentType)) {
             return defaultIfNull;
@@ -1590,7 +1627,7 @@ public final class HttpUtil {
                 }
 
                 if (parameterStart && afterToken < contentType.length() && contentType.charAt(afterToken) == '=') {
-                    fromIndex = searchFrom;
+                    fromIndex = afterToken + 1;
                     break;
                 }
 
@@ -1601,14 +1638,14 @@ public final class HttpUtil {
         }
 
         if (fromIndex >= 0) {
-            fromIndex = contentType.indexOf('=', fromIndex);
-
-            if (fromIndex < 0) {
-                return defaultIfNull;
+            int toIndex = -1;
+            for (int i = fromIndex, len = contentType.length(); i < len; i++) {
+                final char ch = contentType.charAt(i);
+                if (ch == ';' || ch == ',') {
+                    toIndex = i;
+                    break;
+                }
             }
-
-            fromIndex += 1;
-            final int toIndex = Strings.indexOfAny(contentType, fromIndex, Array.of(';', ','));
 
             String charsetName = (toIndex < 0 ? contentType.substring(fromIndex) : contentType.substring(fromIndex, toIndex)).trim();
 
@@ -1645,7 +1682,7 @@ public final class HttpUtil {
             }
 
             try {
-                return Charset.forName(charsetName);
+                return "UTF-8".equalsIgnoreCase(charsetName) ? Charsets.UTF_8 : Charsets.get(charsetName);
             } catch (final RuntimeException e) {
                 return defaultIfNull;
             }
@@ -1686,6 +1723,10 @@ public final class HttpUtil {
      * @return the header value found, or {@code null} if no entry matches case-insensitively
      */
     private static Object findHeaderValueCaseInsensitive(final Map<String, ?> httpHeaders, final String canonical, final String lower) {
+        if (httpHeaders.isEmpty()) {
+            return null;
+        }
+
         Object value = httpHeaders.get(canonical);
 
         if (value != null) {
@@ -1702,7 +1743,7 @@ public final class HttpUtil {
         for (final Map.Entry<String, ?> entry : httpHeaders.entrySet()) {
             final String name = entry.getKey();
 
-            if (name != null && name.equalsIgnoreCase(canonical)) {
+            if (name != null && entry.getValue() != null && name.equalsIgnoreCase(canonical)) {
                 return entry.getValue();
             }
         }
@@ -1838,6 +1879,104 @@ public final class HttpUtil {
                 () -> new DateFormat[BROWSER_COMPATIBLE_DATE_FORMAT_STRINGS.length]);
 
         /**
+         * Per-thread cache of the browser-compatible formats with their leading day-of-week field removed. A non-lenient
+         * {@link SimpleDateFormat} also rejects a day-of-week name that does not match the date, which servers commonly
+         * get wrong, so such a value is re-parsed from after its day-of-week name with these.
+         */
+        private static final ThreadLocal<DateFormat[]> BROWSER_COMPATIBLE_DATE_FORMATS_WITHOUT_WEEKDAY = ThreadLocal.withInitial( //NOSONAR
+                () -> new DateFormat[BROWSER_COMPATIBLE_DATE_FORMAT_STRINGS.length]);
+
+        private static final boolean[] BROWSER_COMPATIBLE_FOUR_DIGIT_YEAR = new boolean[BROWSER_COMPATIBLE_DATE_FORMAT_STRINGS.length];
+
+        static {
+            for (int i = 0; i < BROWSER_COMPATIBLE_DATE_FORMAT_STRINGS.length; i++) {
+                BROWSER_COMPATIBLE_FOUR_DIGIT_YEAR[i] = BROWSER_COMPATIBLE_DATE_FORMAT_STRINGS[i].contains("yyyy");
+            }
+        }
+
+        private static final String[] US_WEEKDAY_NAMES = { "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun", "Monday", "Tuesday", "Wednesday", "Thursday",
+                "Friday", "Saturday", "Sunday" };
+
+        private static DateFormat newBrowserCompatibleDateFormat(final String pattern) {
+            final DateFormat format = new SimpleDateFormat(pattern, Locale.US);
+            // Set the timezone to use when interpreting formats that don't have a timezone. GMT is
+            // specified by RFC 7231. Non-lenient mode prevents out-of-range fields rejected by
+            // STANDARD_DATE_FORMAT from silently rolling over in the browser-compatible fallbacks.
+            format.setTimeZone(UTC);
+            format.setLenient(false);
+            return format;
+        }
+
+        /**
+         * The index just past a leading day-of-week name (an English short or full name, any case), one optional
+         * {@code ','} with any spaces before and after it, or {@code -1} if {@code value} does not start with one
+         * followed by {@code ','} or a space.
+         */
+        private static int indexAfterLeadingWeekday(final String value) {
+            final int len = value.length();
+            int i = 0;
+
+            while (i < len && Character.isLetter(value.charAt(i))) {
+                i++;
+            }
+
+            boolean isWeekday = false;
+
+            for (final String name : US_WEEKDAY_NAMES) {
+                if (name.length() == i && value.regionMatches(true, 0, name, 0, i)) {
+                    isWeekday = true;
+                    break;
+                }
+            }
+
+            if (!isWeekday) {
+                return -1;
+            }
+
+            if (i >= len || (value.charAt(i) != ',' && value.charAt(i) != ' ')) {
+                return -1;
+            }
+
+            // Lenient like r148 about the spacing ("Sun,06 Nov 1994 ...", "Sun , 06 ...", "Sun ,06 ..." are accepted),
+            // but a single comma only: a repeated comma ("Sun,,, 06 ...") is left in place and fails the date patterns.
+            // Fix: spaces before the comma are skipped too; before, "Sun , 06 ..." stopped at the space and left the
+            // comma in place, so the date patterns failed and parse returned null although r148 parsed it.
+            while (i < len && value.charAt(i) == ' ') {
+                i++;
+            }
+
+            if (i < len && value.charAt(i) == ',') {
+                i++;
+            }
+
+            while (i < len && value.charAt(i) == ' ') {
+                i++;
+            }
+
+            return i < len ? i : -1;
+        }
+
+        /** {@code pattern} without its leading {@code E} field and the optional {@code ','} and spaces after it. */
+        private static String withoutLeadingWeekday(final String pattern) {
+            final int len = pattern.length();
+            int i = 0;
+
+            while (i < len && pattern.charAt(i) == 'E') {
+                i++;
+            }
+
+            if (i < len && pattern.charAt(i) == ',') {
+                i++;
+            }
+
+            while (i < len && pattern.charAt(i) == ' ') {
+                i++;
+            }
+
+            return pattern.substring(i);
+        }
+
+        /**
          * Parses an HTTP date string into a Date object.
          * Supports multiple date formats for compatibility.
          *
@@ -1850,37 +1989,66 @@ public final class HttpUtil {
          * @return The parsed Date, or {@code null} if {@code value} is {@code null}/empty or could not
          *         be parsed by any supported format
          */
+        @MayReturnNull
         public static Date parse(final String value) {
             if (value == null || value.isEmpty()) {
                 return null;
             }
 
             final ParsePosition position = new ParsePosition(0);
-            Date result = STANDARD_DATE_FORMAT.get().parse(value, position);
-            if (position.getIndex() == value.length()) {
+            final DateFormat standardFormat = STANDARD_DATE_FORMAT.get();
+            Date result = standardFormat.parse(value, position);
+            // Reject 2-digit years (0..99) matched by 4-digit 'yyyy' patterns so they fall through
+            // to 'yy' patterns instead of being interpreted as 00xx AD.
+            if (position.getIndex() == value.length() && standardFormat.getCalendar().get(java.util.Calendar.YEAR) >= 100) {
                 // STANDARD_DATE_FORMAT must match exactly; all text must be consumed, e.g., no ignored
                 // non-standard trailing "+01:00". Those cases are covered below.
                 return result;
             }
             final DateFormat[] browserFormats = BROWSER_COMPATIBLE_DATE_FORMATS.get();
-            for (int i = 0, count = BROWSER_COMPATIBLE_DATE_FORMAT_STRINGS.length; i < count; i++) {
+            final int count = BROWSER_COMPATIBLE_DATE_FORMAT_STRINGS.length;
+
+            // Try every full format (including 2-digit-year patterns) before falling back to weekday-stripped
+            // formats, and prevent 'yyyy' patterns from consuming 2-digit years as 00xx AD.
+            for (int i = 0; i < count; i++) {
                 DateFormat format = browserFormats[i];
                 if (format == null) {
-                    format = new SimpleDateFormat(BROWSER_COMPATIBLE_DATE_FORMAT_STRINGS[i], Locale.US);
-                    // Set the timezone to use when interpreting formats that don't have a timezone. GMT is
-                    // specified by RFC 7231.
-                    format.setTimeZone(UTC);
+                    format = newBrowserCompatibleDateFormat(BROWSER_COMPATIBLE_DATE_FORMAT_STRINGS[i]);
                     browserFormats[i] = format;
                 }
                 position.setIndex(0);
+                position.setErrorIndex(-1);
                 result = format.parse(value, position);
-                if (position.getIndex() != 0) {
+                if (position.getIndex() != 0 && (!BROWSER_COMPATIBLE_FOUR_DIGIT_YEAR[i] || format.getCalendar().get(java.util.Calendar.YEAR) >= 100)) {
                     // Something was parsed. It's possible the entire string was not consumed, but we ignore
                     // that. If any of the BROWSER_COMPATIBLE_DATE_FORMAT_STRINGS ended in "'GMT'" we'd have
                     // to also check that position.getIndex() == value.length() otherwise parsing might have
                     // terminated early, ignoring things like "+01:00". Leaving this as != 0 means that any
                     // trailing junk is ignored.
                     return result;
+                }
+            }
+
+            // Bug fix: the non-lenient formats also reject a day-of-week name that does not match the date
+            // ("Mon, 06 Nov 1994 ..." - a Sunday), which the lenient formats used before accepted. Re-parse such a
+            // value from after its day-of-week name, still non-leniently, so out-of-range fields stay rejected.
+            final int afterWeekday = indexAfterLeadingWeekday(value);
+            if (afterWeekday > 0) {
+                final DateFormat[] browserFormatsWithoutWeekday = BROWSER_COMPATIBLE_DATE_FORMATS_WITHOUT_WEEKDAY.get();
+
+                for (int i = 0; i < count; i++) {
+                    DateFormat format = browserFormatsWithoutWeekday[i];
+                    if (format == null) {
+                        format = newBrowserCompatibleDateFormat(withoutLeadingWeekday(BROWSER_COMPATIBLE_DATE_FORMAT_STRINGS[i]));
+                        browserFormatsWithoutWeekday[i] = format;
+                    }
+                    position.setIndex(afterWeekday);
+                    position.setErrorIndex(-1);
+                    result = format.parse(value, position);
+                    if (position.getIndex() != afterWeekday
+                            && (!BROWSER_COMPATIBLE_FOUR_DIGIT_YEAR[i] || format.getCalendar().get(java.util.Calendar.YEAR) >= 100)) {
+                        return result;
+                    }
                 }
             }
             return null;

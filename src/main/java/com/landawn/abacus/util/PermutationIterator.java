@@ -17,6 +17,7 @@
 package com.landawn.abacus.util;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.List;
@@ -25,8 +26,6 @@ import java.util.NoSuchElementException;
 import com.landawn.abacus.util.stream.ObjIteratorEx;
 
 /**
- * <p>Note: It's copied from Google Guava under Apache License 2.0 and may be modified.</p>
- *
  * Provides static methods for generating permutations of collections.
  * This class offers two main approaches for generating permutations:
  * <ul>
@@ -46,6 +45,8 @@ import com.landawn.abacus.util.stream.ObjIteratorEx;
  *     System.out.println(perms.next());   // Prints each permutation
  * }
  * }</pre>
+ *
+ * <p>Note: It's copied from Google Guava under Apache License 2.0 and may be modified.</p>
  *
  * @author Chris Povirk
  * @author Mike Bostock
@@ -85,39 +86,20 @@ public final class PermutationIterator {
     public static <T> ObjIterator<List<T>> of(final Collection<T> elements) throws IllegalArgumentException {
         N.checkArgNotNull(elements, cs.elements);
 
-        if (elements.isEmpty()) {
-            return new ObjIteratorEx<>() {
-                private boolean done = false;
+        // Snapshot sized by toArray itself; `elements` is never read again, so a collection whose size changes
+        // afterwards (or between a size() and a toArray() call) cannot corrupt the permutation state.
+        @SuppressWarnings("unchecked")
+        final T[] items = (T[]) elements.toArray(new Object[0]);
 
-                @Override
-                public boolean hasNext() {
-                    return !done;
-                }
-
-                /**
-                 * {@inheritDoc}
-                 * @throws NoSuchElementException if this iterator has no remaining element
-                 */
-                @Override
-                public List<T> next() throws NoSuchElementException {
-                    if (done) {
-                        throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    done = true;
-
-                    return new ArrayList<>(0);
-                }
-            };
+        if (items.length == 0) {
+            return singleEmptyListIterator();
         }
 
         return new ObjIteratorEx<>() {
-            @SuppressWarnings("unchecked")
-            final T[] items = elements.toArray((T[]) new Object[elements.size()]);
-            final int[] c = Array.repeat(0, items.length);
+            final int[] c = new int[items.length];
             final int[] o = Array.repeat(1, items.length);
             int j = Integer.MAX_VALUE;
-            int hasNext = items.length == 0 ? -1 : 1; // 0 = read; 1 = yes, -1 = done.
+            int hasNext = 1; // 0 = read; 1 = yes, -1 = done.
 
             @Override
             public boolean hasNext() {
@@ -173,7 +155,12 @@ public final class PermutationIterator {
                     break;
                 }
 
-                hasNext = j == 0 ? -1 : 1;
+                if (j == 0) {
+                    Arrays.fill(items, null);
+                    hasNext = -1;
+                } else {
+                    hasNext = 1;
+                }
             }
 
             private void switchDirection() {
@@ -184,7 +171,8 @@ public final class PermutationIterator {
     }
 
     /**
-     * Returns an iterator over all permutations of the specified collection in lexicographical order.
+     * Returns an iterator over all permutations of the specified collection in lexicographical order
+     * (with {@code null} elements ordered before non-{@code null} elements).
      * The elements must implement {@link Comparable}.
      *
      * <p>This is an implementation of the algorithm for Lexicographical Permutations Generation,
@@ -209,6 +197,7 @@ public final class PermutationIterator {
      * @return an iterator that lazily yields every distinct permutation in lexicographical
      *         order; for an empty collection it yields a single empty list
      * @throws IllegalArgumentException if {@code elements} is {@code null}.
+     * @throws ClassCastException if {@code elements} contains elements that are not mutually comparable
      * @see #ordered(Collection, Comparator)
      * @see #of(Collection)
      */
@@ -252,6 +241,8 @@ public final class PermutationIterator {
      *         order defined by {@code comparator}; for an empty collection it yields a single
      *         empty list
      * @throws IllegalArgumentException if {@code elements} or {@code comparator} is {@code null}.
+     * @throws ClassCastException if {@code comparator} cannot compare elements in {@code elements}
+     * @throws NullPointerException if {@code elements} contains {@code null} and {@code comparator} does not permit {@code null} arguments
      * @see #ordered(Collection)
      * @see #of(Collection)
      */
@@ -259,41 +250,20 @@ public final class PermutationIterator {
         N.checkArgNotNull(elements, cs.elements);
         N.checkArgNotNull(comparator, cs.comparator);
 
-        if (elements.isEmpty()) {
-            return new ObjIteratorEx<>() {
-                private boolean done = false;
+        // Snapshot sized by toArray itself; `elements` is never read again, so a collection whose size changes
+        // afterwards (or between a size() and a toArray() call) cannot corrupt the permutation state.
+        @SuppressWarnings("unchecked")
+        final T[] initial = (T[]) elements.toArray(new Object[0]);
 
-                @Override
-                public boolean hasNext() {
-                    return !done;
-                }
-
-                /**
-                 * {@inheritDoc}
-                 * @throws NoSuchElementException if this iterator has no remaining element
-                 */
-                @Override
-                public List<T> next() throws NoSuchElementException {
-                    if (done) {
-                        throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    done = true;
-
-                    return new ArrayList<>(0);
-                }
-            };
+        if (initial.length == 0) {
+            return singleEmptyListIterator();
         }
 
+        Arrays.sort(initial, comparator);
+
         return new ObjIteratorEx<>() {
-            @SuppressWarnings("unchecked")
-            T[] next = elements.toArray((T[]) new Object[elements.size()]);
-
-            { //NOSONAR
-                N.sort(next, comparator);
-            }
-
-            int hasNext = next.length == 0 ? -1 : 1; // 0 = read; 1 = yes, -1 = done.
+            T[] next = initial;
+            int hasNext = 1; // 0 = read; 1 = yes, -1 = done.
 
             @Override
             public boolean hasNext() {
@@ -364,6 +334,32 @@ public final class PermutationIterator {
                 }
 
                 throw new AssertionError("this statement should be unreachable");
+            }
+        };
+    }
+
+    private static <T> ObjIterator<List<T>> singleEmptyListIterator() {
+        return new ObjIteratorEx<>() {
+            private boolean done = false;
+
+            @Override
+            public boolean hasNext() {
+                return !done;
+            }
+
+            /**
+             * {@inheritDoc}
+             * @throws NoSuchElementException if this iterator has no remaining element
+             */
+            @Override
+            public List<T> next() throws NoSuchElementException {
+                if (done) {
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                done = true;
+
+                return new ArrayList<>(0);
             }
         };
     }

@@ -996,4 +996,100 @@ public class ImmutableSortedMapTest extends TestBase {
         assertEquals(2, view.size());
         assertThrows(UnsupportedOperationException.class, () -> view.put("c", 3));
     }
+
+    @Test
+    public void testFirstEntryAndLastEntryReturnImmutableEntryAndBlockMutationLeak() {
+        assertNull(ImmutableSortedMap.empty().firstEntry());
+        assertNull(ImmutableSortedMap.empty().lastEntry());
+
+        final TreeMap<String, Integer> withNullValue = new TreeMap<>();
+        withNullValue.put("a", null);
+        withNullValue.put("b", 2);
+        final ImmutableSortedMap<String, Integer> map = ImmutableSortedMap.copyOf(withNullValue);
+
+        final ImmutableEntry<String, Integer> first = map.firstEntry();
+        final ImmutableEntry<String, Integer> last = map.lastEntry();
+        assertEquals("a", first.getKey());
+        assertNull(first.getValue());
+        assertEquals("b", last.getKey());
+        assertEquals(Integer.valueOf(2), last.getValue());
+        assertThrows(UnsupportedOperationException.class, () -> first.setValue(99));
+        assertThrows(UnsupportedOperationException.class, () -> last.setValue(99));
+
+        assertEquals("b", map.reversed().firstEntry().getKey());
+        assertEquals("a", map.reversed().lastEntry().getKey());
+        assertNull(map.subMap("a", "a").firstEntry());
+        assertNull(map.subMap("a", "a").lastEntry());
+
+        // Custom SortedMap whose firstEntry()/lastEntry() return live mutable entries
+        final TreeMap<String, Integer> live = new TreeMap<>();
+        live.put("a", 1);
+        live.put("b", 2);
+        final class LiveEntrySortedMap extends java.util.AbstractMap<String, Integer> implements SortedMap<String, Integer> {
+            @Override
+            public java.util.Set<Entry<String, Integer>> entrySet() {
+                return live.entrySet();
+            }
+
+            @Override
+            public Comparator<? super String> comparator() {
+                return live.comparator();
+            }
+
+            @Override
+            public SortedMap<String, Integer> subMap(final String fromKey, final String toKey) {
+                return live.subMap(fromKey, toKey);
+            }
+
+            @Override
+            public SortedMap<String, Integer> headMap(final String toKey) {
+                return live.headMap(toKey);
+            }
+
+            @Override
+            public SortedMap<String, Integer> tailMap(final String fromKey) {
+                return live.tailMap(fromKey);
+            }
+
+            @Override
+            public String firstKey() {
+                return live.firstKey();
+            }
+
+            @Override
+            public String lastKey() {
+                return live.lastKey();
+            }
+
+            @Override
+            public Entry<String, Integer> firstEntry() {
+                return live.entrySet().iterator().next();
+            }
+
+            @Override
+            public Entry<String, Integer> lastEntry() {
+                return live.descendingMap().entrySet().iterator().next();
+            }
+        }
+        final SortedMap<String, Integer> customLiveSorted = new LiveEntrySortedMap();
+
+        final ImmutableSortedMap<String, Integer> wrappedCustom = ImmutableSortedMap.wrap(customLiveSorted);
+        assertThrows(UnsupportedOperationException.class, () -> wrappedCustom.firstEntry().setValue(100));
+        assertThrows(UnsupportedOperationException.class, () -> wrappedCustom.lastEntry().setValue(200));
+        assertEquals(Integer.valueOf(1), live.get("a"));
+        assertEquals(Integer.valueOf(2), live.get("b"));
+    }
+
+    @Test
+    public void testPutFirstAndPutLastAlwaysThrowUnsupportedOperation() {
+        final ImmutableSortedMap<String, Integer> empty = ImmutableSortedMap.empty();
+        assertThrows(UnsupportedOperationException.class, () -> empty.putFirst("a", 1));
+        assertThrows(UnsupportedOperationException.class, () -> empty.putLast("a", 1));
+
+        final ImmutableSortedMap<String, Integer> filled = ImmutableSortedMap.of("a", 1, "b", 2);
+        assertThrows(UnsupportedOperationException.class, () -> filled.putFirst("a", 10));
+        assertThrows(UnsupportedOperationException.class, () -> filled.putLast("c", 3));
+        assertThrows(UnsupportedOperationException.class, () -> filled.reversed().putFirst("c", 3));
+        assertThrows(UnsupportedOperationException.class, () -> filled.reversed().putLast("a", 10));
+    }
 }

@@ -27,6 +27,7 @@ import java.util.Deque;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.Queue;
 import java.util.concurrent.ScheduledFuture;
@@ -109,7 +110,7 @@ public class GenericObjectPool<E extends Poolable> extends AbstractPool implemen
 
     /** Each admission has its own charge, including repeated admissions of the same instance.
      * Charges follow deque order: polling removes the first and FIFO eviction removes the last. */
-    private IdentityHashMap<E, Deque<Long>> memoryCharges = new IdentityHashMap<>();
+    private IdentityHashMap<E, Deque<Long>> memoryCharges = new IdentityHashMap<>(4);
 
     /**
      * Internal storage for pooled objects using LIFO ordering.
@@ -124,7 +125,7 @@ public class GenericObjectPool<E extends Poolable> extends AbstractPool implemen
     /**
      * Future representing the scheduled eviction task, {@code null} if eviction is disabled.
      */
-    transient ScheduledFuture<?> scheduleFuture;
+    volatile transient ScheduledFuture<?> scheduleFuture;
 
     /**
      * Constructs a new GenericObjectPool with basic configuration.
@@ -213,11 +214,16 @@ public class GenericObjectPool<E extends Poolable> extends AbstractPool implemen
         pool = new ArrayDeque<>(Math.max(1, Math.min(capacity, 1000)));
 
         cmp = createComparator();
-        scheduleEvictionTask();
 
-        // Register shutdown hook AFTER all subclass state is fully initialized so a JVM shutdown
-        // racing the constructor cannot invoke close() against a null pool/cmp.
-        registerShutdownHookOrCancelEviction();
+        // Synchronize lifecycle startup on 'this' to match close() and prevent interleaving
+        // between eviction scheduling and shutdown-hook registration.
+        synchronized (this) {
+            scheduleEvictionTask();
+
+            // Register shutdown hook AFTER all subclass state is fully initialized so a JVM shutdown
+            // racing the constructor cannot invoke close() against a null pool/cmp.
+            registerShutdownHookOrCancelEviction();
+        }
     }
 
     /**
@@ -354,6 +360,12 @@ public class GenericObjectPool<E extends Poolable> extends AbstractPool implemen
             // the prior unlocked check and our lock acquisition, leaking this element.
             assertNotClosed();
 
+            // Re-check expiry before auto-balancing so an element that expired during measurement
+            // or lock contention does not evict and destroy live pooled objects.
+            if (element.activityPrint().isExpired()) {
+                return false;
+            }
+
             if (pool.size() >= capacity) {
                 if (autoBalance) {
                     if (isNeverAdmissible(admissionMemorySize)) {
@@ -442,16 +454,17 @@ public class GenericObjectPool<E extends Poolable> extends AbstractPool implemen
     @Override
     public boolean add(final E element, final boolean autoDestroyOnFailedToAdd) throws IllegalStateException, IllegalArgumentException {
         boolean success = false;
+        Throwable primary = null;
 
         try {
             success = add(element);
+            return success;
+        } catch (final Throwable t) {
+            primary = t;
+            throw t;
         } finally {
-            if (autoDestroyOnFailedToAdd && !success && element != null && !containsSameInstance(element)) {
-                element.destroy(Caller.PUT_ADD_FAILURE);
-            }
+            cleanupFailedAdd(element, autoDestroyOnFailedToAdd, success, primary);
         }
-
-        return success;
     }
 
     /**
@@ -515,12 +528,18 @@ public class GenericObjectPool<E extends Poolable> extends AbstractPool implemen
             return false;
         }
         // Initial lock contention consumes the same waiting budget as the condition wait.
-        nanos = Math.max(0, nanos - (System.nanoTime() - lockStart));
+        nanos = subtractElapsedNanos(nanos, lockStart);
 
         try {
             // Re-check closed-state inside the lock; a concurrent close() between an unlocked
             // check and lock acquisition would otherwise leak this element.
             assertNotClosed();
+
+            // Re-check expiry before auto-balancing so an element that expired during measurement
+            // or lock contention does not evict and destroy live pooled objects.
+            if (element.activityPrint().isExpired()) {
+                return false;
+            }
 
             if ((pool.size() >= capacity) && autoBalance) {
                 if (!pool.isEmpty() && isNeverAdmissible(admissionMemorySize)) {
@@ -633,16 +652,39 @@ public class GenericObjectPool<E extends Poolable> extends AbstractPool implemen
     public boolean add(final E element, final long timeout, final TimeUnit unit, final boolean autoDestroyOnFailedToAdd)
             throws IllegalStateException, IllegalArgumentException, InterruptedException {
         boolean success = false;
+        Throwable primary = null;
 
         try {
             success = add(element, timeout, unit);
+            return success;
+        } catch (final Throwable t) {
+            primary = t;
+            throw t;
         } finally {
-            if (autoDestroyOnFailedToAdd && !success && element != null && !containsSameInstance(element)) {
-                element.destroy(Caller.PUT_ADD_FAILURE);
-            }
+            cleanupFailedAdd(element, autoDestroyOnFailedToAdd, success, primary);
+        }
+    }
+
+    // Preserves any primary exception (e.g. InterruptedException after awaitNanos cleared the interrupt flag)
+    // as the thrown failure if the user's PUT_ADD_FAILURE destroy callback also throws.
+    private void cleanupFailedAdd(final E element, final boolean autoDestroyOnFailedToAdd, final boolean success, final Throwable primary) {
+        if (!autoDestroyOnFailedToAdd || success || element == null) {
+            return;
         }
 
-        return success;
+        try {
+            if (!containsSameInstance(element)) {
+                element.destroy(Caller.PUT_ADD_FAILURE);
+            }
+        } catch (final Throwable cleanupEx) {
+            if (primary == null) {
+                throw cleanupEx; // a plain 'false' result has no primary failure to preserve
+            }
+
+            if (cleanupEx != primary) {
+                primary.addSuppressed(cleanupEx);
+            }
+        }
     }
 
     private boolean containsSameInstance(final E element) {
@@ -650,6 +692,9 @@ public class GenericObjectPool<E extends Poolable> extends AbstractPool implemen
         // Only sample ownership here; user destruction must run after releasing the lock.
         lock.lock();
         try {
+            if (memoryMeasure != null) {
+                return memoryCharges.containsKey(element);
+            }
             for (final E retained : pool) {
                 if (retained == element) {
                     return true;
@@ -681,6 +726,11 @@ public class GenericObjectPool<E extends Poolable> extends AbstractPool implemen
      *
      * <p>Expired objects are detached and accounted while locked. Their destruction callbacks
      * run after the pool lock is released.</p>
+     *
+     * <p>If an object's {@link Poolable#activityPrint() activityPrint()} (or its {@code isExpired()}) throws, the
+     * object is removed from the pool (its memory charge, if a memory measure is configured, is released) but it is
+     * <b>not</b> destroyed, because the pool cannot tell whether the same instance is still in use elsewhere; the
+     * exception propagates to the caller, and objects behind it stay in the pool.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -717,23 +767,38 @@ public class GenericObjectPool<E extends Poolable> extends AbstractPool implemen
             // handing a "live" element back from a closed pool.
             assertNotClosed();
 
-            while (pool.size() > 0) {
+            while (!pool.isEmpty()) {
+                // Pop before calling activityPrint(): the callback may add to this pool (the lock is reentrant), so the
+                // head after it returns can be another element. Popping first, as r148 did, always inspects, returns or
+                // destroys the element that was actually removed. Its admission charge is released before the callback
+                // too: a callback that adds this very instance back records a new charge, which must stay with that
+                // new admission.
                 element = pool.pop();
+                releasePolledAdmission(element);
+                final long putCountBeforeCallback = putCount.get();
+                final ActivityPrint activityPrint;
+                final boolean expired;
 
-                final ActivityPrint activityPrint = element.activityPrint();
+                try {
+                    activityPrint = element.activityPrint();
+                    expired = activityPrint.isExpired();
+                } catch (final RuntimeException | Error e) { // NOSONAR: rethrown below
+                    // A broken element is dropped (it stays out of the pool, where every later poll/take would fail on it,
+                    // and its charge is already released) but NOT destroyed, as in r148: the pool cannot tell whether the
+                    // same instance is still in use elsewhere - an earlier borrower of a duplicate admission, a nested
+                    // poll of a re-admission, or a clear() that already destroyed it.
+                    element = null;
+                    notFull.signal();
+                    throw e;
+                }
 
-                if (activityPrint.isExpired()) {
-                    expiredElements = appendPendingDestroy(expiredElements, element, Caller.EVICT);
+                if (expired) {
+                    expiredElements = appendPolledForDestroy(expiredElements, element, putCountBeforeCallback);
                     element = null;
                     notFull.signal();
                 } else {
                     activityPrint.updateLastAccessTime();
                     activityPrint.updateAccessCount();
-
-                    if (memoryMeasure != null) {
-                        subtractPolledElementMemory(element);
-                    }
-
                     notFull.signal();
                     break;
                 }
@@ -765,6 +830,11 @@ public class GenericObjectPool<E extends Poolable> extends AbstractPool implemen
      * Expired objects are detached and accounted while locked; their destruction callbacks run
      * outside the pool lock before waiting again or completing the invocation.</p>
      *
+     * <p>If an object's {@link Poolable#activityPrint() activityPrint()} (or its {@code isExpired()}) throws, the
+     * object is removed from the pool (its memory charge, if a memory measure is configured, is released) but it is
+     * <b>not</b> destroyed, because the pool cannot tell whether the same instance is still in use elsewhere; the
+     * exception propagates to the caller without waiting further (see {@link #poll()}).</p>
+     *
      * @param timeout the maximum time to wait
      * @param unit the time unit of the timeout argument, must not be {@code null}
      * @return an object from the pool, or {@code null} if the timeout elapsed before an object was available
@@ -790,7 +860,7 @@ public class GenericObjectPool<E extends Poolable> extends AbstractPool implemen
             return null;
         }
         // Initial lock contention consumes the same waiting budget as the condition wait.
-        nanos = Math.max(0, nanos - (System.nanoTime() - lockStart));
+        nanos = subtractElapsedNanos(nanos, lockStart);
         boolean locked = true;
 
         try {
@@ -800,21 +870,31 @@ public class GenericObjectPool<E extends Poolable> extends AbstractPool implemen
                 // notice the closed state instead of looping back to wait again.
                 assertNotClosed();
 
-                element = pool.size() > 0 ? pool.pop() : null;
+                if (!pool.isEmpty()) {
+                    // Pop and release the admission charge before calling activityPrint(): the callback may add to this
+                    // pool, even this very instance (see poll()).
+                    element = pool.pop();
+                    releasePolledAdmission(element);
+                    final long putCountBeforeCallback = putCount.get();
+                    final ActivityPrint activityPrint;
+                    final boolean expired;
 
-                if (element != null) {
-                    final ActivityPrint activityPrint = element.activityPrint();
+                    try {
+                        activityPrint = element.activityPrint();
+                        expired = activityPrint.isExpired();
+                    } catch (final RuntimeException | Error e) { // NOSONAR: rethrown below
+                        // A broken element is dropped but NOT destroyed, as in r148 (see poll()).
+                        element = null;
+                        notFull.signal();
+                        throw e;
+                    }
 
-                    if (activityPrint.isExpired()) {
-                        expiredElements = appendPendingDestroy(expiredElements, element, Caller.EVICT);
+                    if (expired) {
+                        expiredElements = appendPolledForDestroy(expiredElements, element, putCountBeforeCallback);
                         element = null;
                     } else {
                         activityPrint.updateLastAccessTime();
                         activityPrint.updateAccessCount();
-
-                        if (memoryMeasure != null) {
-                            subtractPolledElementMemory(element);
-                        }
                     }
 
                     notFull.signal();
@@ -846,13 +926,13 @@ public class GenericObjectPool<E extends Poolable> extends AbstractPool implemen
                         expiredElements = null;
                     }
 
-                    final long remaining = Math.max(0, nanos - (System.nanoTime() - cleanupStart));
+                    final long remaining = subtractElapsedNanos(nanos, cleanupStart);
                     if (!lock.tryLock(remaining, TimeUnit.NANOSECONDS)) {
                         assertNotClosed();
                         break takeLoop;
                     }
                     locked = true;
-                    nanos = Math.max(0, nanos - (System.nanoTime() - cleanupStart));
+                    nanos = subtractElapsedNanos(nanos, cleanupStart);
                     // A callback may add an object or close the pool. Check again under the
                     // lock instead of awaiting a signal that may have already been delivered.
                     continue;
@@ -888,6 +968,48 @@ public class GenericObjectPool<E extends Poolable> extends AbstractPool implemen
      */
     private void subtractPolledElementMemory(final E element) {
         removeMemoryCharge(element, false);
+    }
+
+    /**
+     * Releases the admission of an element just popped by {@code poll}, before any user callback runs: its memory
+     * charge (the newest charge of that instance, matching the LIFO pop) is subtracted at once, so a callback that
+     * admits the same instance again keeps its own new charge. Holds {@link #lock}.
+     *
+     * @param element the element that was just popped from the pool
+     */
+    private void releasePolledAdmission(final E element) {
+        if (memoryMeasure != null) {
+            subtractPolledElementMemory(element);
+        }
+    }
+
+    /**
+     * Queues an element popped by {@code poll} (its admission already released by {@link #releasePolledAdmission})
+     * for destruction with {@link Caller#EVICT} after the lock is released, unless its {@code activityPrint()} callback
+     * admitted that very instance again: the new admission owns it then, and destroying it would leave a destroyed
+     * object in the pool. The identity scan runs only when something was admitted during the callback (a changed
+     * {@code putCount}). Holds {@link #lock}.
+     *
+     * @param pending the pending list, or {@code null}
+     * @param element the popped element
+     * @param putCountBeforeCallback {@code putCount} read right before the callback
+     * @return the pending list
+     */
+    private List<E> appendPolledForDestroy(List<E> pending, final E element, final long putCountBeforeCallback) {
+        if (putCount.get() != putCountBeforeCallback && containsSameInstance(element)) {
+            return pending;
+        }
+
+        // The accounting of accountDestroy(element, Caller.EVICT) without the memory part: the charge was released
+        // when the element was popped.
+        evictionCount.incrementAndGet();
+
+        if (pending == null) {
+            pending = new ArrayList<>();
+        }
+
+        pending.add(element);
+        return pending;
     }
 
     // Measure before admission acquires the pool lock: callbacks can reenter or close the pool.
@@ -931,7 +1053,8 @@ public class GenericObjectPool<E extends Poolable> extends AbstractPool implemen
 
     /**
      * Checks if the pool contains the specified object.
-     * This method uses the equals method for comparison.
+     * This method uses the {@code equals} method for comparison. A {@code null} element returns {@code false}.
+     * Expired elements that have not yet been evicted are still matched.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -943,7 +1066,7 @@ public class GenericObjectPool<E extends Poolable> extends AbstractPool implemen
      * }
      * }</pre>
      *
-     * @param element the object to search for
+     * @param element the object to search for; may be {@code null} (returns {@code false})
      * @return {@code true} if the pool contains the object, {@code false} otherwise
      * @throws IllegalStateException if the pool has been closed
      */
@@ -997,9 +1120,24 @@ public class GenericObjectPool<E extends Poolable> extends AbstractPool implemen
      */
     @Override
     public void clear() throws IllegalStateException {
-        assertNotClosed();
+        // Snapshot, clear, and account under the lock, then release the lock BEFORE invoking user
+        // destroy() callbacks so slow user cleanup cannot stall concurrent callers. Only notFull
+        // is signalled here because the pool remains open and has just become empty.
+        final List<E> doomed;
+        lock.lock();
+        try {
+            assertNotClosed();
 
-        removeAll(Caller.REMOVE_REPLACE_CLEAR, true);
+            doomed = new ArrayList<>(pool);
+            pool.clear();
+            memoryCharges.clear();
+            totalDataSize.set(0);
+            notFull.signalAll();
+        } finally {
+            lock.unlock();
+        }
+
+        invokeDestroyCallbacks(doomed, Caller.REMOVE_REPLACE_CLEAR);
     }
 
     /**
@@ -1011,6 +1149,7 @@ public class GenericObjectPool<E extends Poolable> extends AbstractPool implemen
      */
     @Override
     public synchronized void close() {
+        final List<E> doomed;
         lock.lock();
 
         try {
@@ -1018,24 +1157,37 @@ public class GenericObjectPool<E extends Poolable> extends AbstractPool implemen
                 return;
             }
 
+            // Mark closed, snapshot/clear entries, reset accounting, and wake waiters atomically under lock
+            // so concurrent serialization/equals/hashCode never observe a closed non-empty pool.
             isClosed = true;
+            doomed = new ArrayList<>(pool);
+            pool.clear();
+            memoryCharges.clear();
+            totalDataSize.set(0);
+            notFull.signalAll();
+            notEmpty.signalAll();
         } finally {
             lock.unlock();
         }
 
-        removeShutdownHook();
-
         try {
-            if (scheduleFuture != null) {
-                scheduleFuture.cancel(true);
-            }
+            removeShutdownHook();
         } finally {
-            removeAll(Caller.CLOSE);
+            try {
+                if (scheduleFuture != null) {
+                    // Do not interrupt an in-flight eviction sweep: Phase 1 lock acquisition is uninterruptible,
+                    // and interrupting Phase 2 can abort user Poolable.destroy(EVICT) I/O cleanup mid-handshake.
+                    scheduleFuture.cancel(false);
+                }
+            } finally {
+                invokeDestroyCallbacks(doomed, Caller.CLOSE);
+            }
         }
     }
 
     /**
      * Returns the current number of objects in the pool.
+     * Expired objects that have not yet been evicted are counted.
      *
      * @return the number of objects currently in the pool
      * @throws IllegalStateException if the pool has been closed
@@ -1132,10 +1284,17 @@ public class GenericObjectPool<E extends Poolable> extends AbstractPool implemen
 
     /** Detaches and accounts vacate victims, and signals capacity waiters. The caller must hold {@link #lock}. */
     private List<E> prepareVacateUnderLock(final int numberToEvict) {
+        final boolean evictingAll = numberToEvict >= pool.size();
         final List<E> removingObjects = detachForVacateUnderLock(numberToEvict);
 
         if (N.notEmpty(removingObjects)) {
-            accountDestroyAll(removingObjects, Caller.VACATE);
+            if (evictingAll) {
+                evictionCount.addAndGet(removingObjects.size());
+                memoryCharges.clear();
+                totalDataSize.set(0);
+            } else {
+                accountDestroyAll(removingObjects, Caller.VACATE);
+            }
             notFull.signalAll();
         }
 
@@ -1146,14 +1305,14 @@ public class GenericObjectPool<E extends Poolable> extends AbstractPool implemen
     private List<E> detachForVacateUnderLock(final int numberToEvict) {
         final int size = pool.size();
 
+        if (numberToEvict <= 0 || size == 0) {
+            return null;
+        }
+
         if (numberToEvict >= size) {
             final List<E> removingObjects = new ArrayList<>(pool);
             pool.clear();
             return removingObjects;
-        }
-
-        if (numberToEvict <= 0) {
-            return null;
         }
 
         if (evictionPolicy == EvictionPolicy.FIFO) {
@@ -1166,6 +1325,29 @@ public class GenericObjectPool<E extends Poolable> extends AbstractPool implemen
             }
 
             return removingObjects;
+        }
+
+        if (numberToEvict == 1) {
+            // One victim (common for small pools): a linear min scan plus one identity removal avoids the
+            // PriorityQueue and the IdentityHashMap that the general path below allocates under the lock.
+            // Both paths pick the head-most of equal minimums and remove that same head-most occurrence.
+            E minElement = null;
+            for (final E element : pool) {
+                if (minElement == null || cmp.compare(element, minElement) < 0) {
+                    minElement = element;
+                }
+            }
+
+            for (final Iterator<E> it = pool.iterator(); it.hasNext();) {
+                if (it.next() == minElement) {
+                    it.remove();
+                    break;
+                }
+            }
+
+            final List<E> single = new ArrayList<>(1);
+            single.add(minElement);
+            return single;
         }
 
         final Comparator<E> reversedCmp = cmp.reversed();
@@ -1250,34 +1432,50 @@ public class GenericObjectPool<E extends Poolable> extends AbstractPool implemen
     protected void removeExpired() {
         // Phase 1: under the lock, identify+remove expired elements from the pool.
         List<E> removingObjects = null;
+        boolean detached = false;
         lock.lock();
         try {
-            for (final E element : pool) {
-                if (element.activityPrint().isExpired()) {
-                    if (removingObjects == null) {
-                        removingObjects = Objectory.createList();
+            try {
+                if (isClosed) {
+                    return;
+                }
+
+                for (final E element : pool) {
+                    if (element.activityPrint().isExpired()) {
+                        if (removingObjects == null) {
+                            removingObjects = Objectory.createList();
+                        }
+                        removingObjects.add(element);
                     }
-                    removingObjects.add(element);
+                }
+            } finally {
+                // Detach, account, and signal capacity waiters for already-collected expired items even if a
+                // subsequent element's activityPrint() returned null or threw, matching GenericKeyedObjectPool
+                // so one broken element at the tail of the LIFO deque cannot wedge background eviction.
+                try {
+                    if (N.notEmpty(removingObjects)) {
+                        // Identity-based removal: see vacate(int). pool.removeAll uses equals which can
+                        // drop multiple distinct entries that happen to be equals-equal to one expired
+                        // element, leaking still-valid objects with no destroy callback.
+                        removeByIdentity(removingObjects);
+                        detached = true;
+                        accountDestroyAll(removingObjects, Caller.EVICT);
+                        notFull.signalAll();
+                    }
+                } finally {
+                    lock.unlock();
                 }
             }
-
-            if (N.notEmpty(removingObjects)) {
-                // Identity-based removal: see vacate(int). pool.removeAll uses equals which can
-                // drop multiple distinct entries that happen to be equals-equal to one expired
-                // element, leaking still-valid objects with no destroy callback.
-                removeByIdentity(removingObjects);
-                accountDestroyAll(removingObjects, Caller.EVICT);
-                notFull.signalAll();
+        } finally {
+            // Phase 2: only user callbacks remain; detachment and accounting are already complete.
+            // Always recycle removingObjects even when Phase 1 threw partway through the scan.
+            try {
+                if (detached) {
+                    invokeDestroyCallbacks(removingObjects, Caller.EVICT);
+                }
+            } finally {
+                Objectory.recycle(removingObjects);
             }
-        } finally {
-            lock.unlock();
-        }
-
-        // Phase 2: only user callbacks remain; detachment and accounting are already complete.
-        try {
-            invokeDestroyCallbacks(removingObjects, Caller.EVICT);
-        } finally {
-            Objectory.recycle(removingObjects);
         }
     }
 
@@ -1304,11 +1502,15 @@ public class GenericObjectPool<E extends Poolable> extends AbstractPool implemen
 
     /** Updates pool accounting for a detached element without invoking user code. */
     private void accountDestroy(final E element, final Caller caller) {
+        if (element == null) {
+            return;
+        }
+
         if (caller == Caller.EVICT || caller == Caller.VACATE) {
             evictionCount.incrementAndGet();
         }
 
-        if (element != null && memoryMeasure != null) {
+        if (memoryMeasure != null) {
             removeMemoryCharge(element, caller == Caller.VACATE && evictionPolicy == EvictionPolicy.FIFO);
         }
     }
@@ -1317,8 +1519,18 @@ public class GenericObjectPool<E extends Poolable> extends AbstractPool implemen
     private void invokeDestroyCallback(final E element, final Caller caller) {
         if (element != null) {
             if (logger.isDebugEnabled()) {
-                logger.debug(
-                        "Destroying cached object " + ClassUtil.getSimpleClassName(element.getClass()) + " with activity print: " + element.activityPrint());
+                // The element may be destroyed BECAUSE its activityPrint() fails: reading it for the log line must not
+                // throw before destroy() runs (that leaked the element and the rest of the batch under DEBUG logging).
+                String activityPrint;
+
+                try {
+                    activityPrint = String.valueOf(element.activityPrint());
+                } catch (final Throwable e) { // NOSONAR - logging only
+                    rethrowIfFatal(e);
+                    activityPrint = "<unavailable: " + e + ">";
+                }
+
+                logger.debug("Destroying cached object " + ClassUtil.getSimpleClassName(element.getClass()) + " with activity print: " + activityPrint);
             }
 
             try {
@@ -1366,17 +1578,6 @@ public class GenericObjectPool<E extends Poolable> extends AbstractPool implemen
         return pending;
     }
 
-    private List<E> appendPendingDestroy(List<E> pending, final E detached, final Caller caller) {
-        accountDestroy(detached, caller);
-
-        if (pending == null) {
-            pending = new ArrayList<>();
-        }
-
-        pending.add(detached);
-        return pending;
-    }
-
     /**
      * Destroys all objects in the provided collection by calling
      * {@link #destroy(Poolable, Caller)} on each of them.
@@ -1395,41 +1596,6 @@ public class GenericObjectPool<E extends Poolable> extends AbstractPool implemen
                 destroy(element, caller);
             }
         }
-    }
-
-    private void removeAll(final Caller caller) {
-        removeAll(caller, false);
-    }
-
-    /**
-     * @throws IllegalStateException if {@code requireOpen} is {@code true} and this pool is closed
-     */
-    private void removeAll(final Caller caller, final boolean requireOpen) throws IllegalStateException {
-        // Snapshot, clear, and account under the lock, then release the lock BEFORE invoking user
-        // destroy() callbacks. The pre-fix behavior held the pool lock across N user
-        // destroy() calls (which may close DB/TCP connections and block) — for a large pool that
-        // turned close()/clear() into a global stall against every other API call.
-        final List<E> doomed;
-        lock.lock();
-        try {
-            if (requireOpen) {
-                assertNotClosed();
-            }
-
-            doomed = new ArrayList<>(pool);
-            pool.clear();
-            // Complete accounting before exposing the newly-empty pool to another add(). If this
-            // were deferred with the callbacks, maxMemorySize checks could observe stale usage.
-            accountDestroyAll(doomed, caller);
-            // Wake every waiter on either condition. notFull alone covered add(timeout) waiters,
-            // but poll(timeout) waiters on notEmpty would otherwise hang until their own timeout
-            // expired even though the pool is being torn down.
-            notFull.signalAll();
-            notEmpty.signalAll();
-        } finally {
-            lock.unlock();
-        }
-        invokeDestroyCallbacks(doomed, caller);
     }
 
     /**
@@ -1478,31 +1644,73 @@ public class GenericObjectPool<E extends Poolable> extends AbstractPool implemen
         is.registerValidation(this::restoreTransientLifecycle, 0);
     }
 
-    private void restoreTransientLifecycle() {
-        scheduleEvictionTask();
-
-        if (!isClosed) {
-            initShutdownHook();
-            registerShutdownHookOrCancelEviction();
+    private synchronized void restoreTransientLifecycle() {
+        if (isClosed) {
+            return;
         }
+
+        scheduleEvictionTask();
+        registerShutdownHookOrCancelEviction(); // creates the transient hook, which deserialization left null
     }
 
     /**
-     * @throws InvalidObjectException if a nonempty measured pool has no serialized admission charges,
-     *         a charge is negative or the total overflows a long, or a measured pool has a different charge count than element count
+     * Validates the deserialized pool and rebuilds its memory usage from the serialized admission charges.
+     *
+     * @throws InvalidObjectException if a setting or counter is invalid (see
+     *         {@link AbstractPool#validateDeserializedBaseState(boolean)}), the pool is {@code null} or holds more
+     *         elements than {@code capacity}, a closed pool still contains elements or admission charges, an element is {@code null},
+     *         a nonempty measured pool has no serialized admission charges, an unmeasured pool has charges, a charge entry has a {@code null}
+     *         key or an empty or {@code null} charge list, a charge is {@code null} or negative or the total overflows a long or exceeds
+     *         {@code maxMemorySize}, or a measured pool's charge count for an element differs from the number of times
+     *         that element is pooled
      */
     private void restoreMemoryAccounting() throws InvalidObjectException {
+        validateDeserializedBaseState(memoryMeasure != null);
+
+        if (pool == null || pool.size() > capacity) {
+            throw new InvalidObjectException("Invalid serialized pool state");
+        }
+        if (isClosed && (!pool.isEmpty() || (memoryCharges != null && !memoryCharges.isEmpty()))) {
+            throw new InvalidObjectException("Closed serialized pool must be empty");
+        }
+
+        // Occurrence counts are needed only to match a measured pool's charges; an unmeasured pool has none.
+        final IdentityHashMap<E, Integer> poolCounts = memoryMeasure == null ? null : new IdentityHashMap<>(pool.size());
+        for (final E element : pool) {
+            if (element == null) {
+                throw new InvalidObjectException("Serialized pool contains null element");
+            }
+            if (poolCounts != null) {
+                poolCounts.merge(element, 1, Integer::sum);
+            }
+        }
+
         if (memoryCharges == null) {
             if (memoryMeasure != null && !pool.isEmpty()) {
                 throw new InvalidObjectException("Serialized measured pool has no admission charges; recreate the pool");
             }
-            memoryCharges = new IdentityHashMap<>();
+            memoryCharges = new IdentityHashMap<>(4);
+        } else if (memoryMeasure == null && !memoryCharges.isEmpty()) {
+            throw new InvalidObjectException("Unmeasured pool contains serialized admission charges");
         }
 
         long total = 0;
         int occurrences = 0;
-        for (final Deque<Long> charges : memoryCharges.values()) {
-            for (final long charge : charges) {
+        for (final Map.Entry<E, Deque<Long>> entry : memoryCharges.entrySet()) {
+            final E key = entry.getKey();
+            final Deque<Long> charges = entry.getValue();
+            if (key == null || charges == null || charges.isEmpty()) {
+                throw new InvalidObjectException("Invalid serialized admission charge entry");
+            }
+            final Integer expectedCount = poolCounts == null ? null : poolCounts.get(key);
+            if (memoryMeasure != null && (expectedCount == null || expectedCount != charges.size())) {
+                throw new InvalidObjectException("Serialized admission charges do not match pool element occurrences");
+            }
+            for (final Long boxedCharge : charges) {
+                if (boxedCharge == null) {
+                    throw new InvalidObjectException("Null serialized admission charge");
+                }
+                final long charge = boxedCharge;
                 if (charge < 0 || charge > Long.MAX_VALUE - total) {
                     throw new InvalidObjectException("Invalid serialized admission charge: " + charge);
                 }
@@ -1512,6 +1720,9 @@ public class GenericObjectPool<E extends Poolable> extends AbstractPool implemen
         }
         if (memoryMeasure != null && occurrences != pool.size()) {
             throw new InvalidObjectException("Serialized admission charges do not match pool size");
+        }
+        if (maxMemorySize > 0 && total > maxMemorySize) {
+            throw new InvalidObjectException("Serialized admission charges exceed maxMemorySize: " + total + " > " + maxMemorySize);
         }
         // The superclass counter is serialized before the subclass acquires its snapshot lock.
         // Derive usage from the charges serialized with the elements, not that earlier counter.

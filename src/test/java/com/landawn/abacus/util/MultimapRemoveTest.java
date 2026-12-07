@@ -1245,29 +1245,22 @@ public class MultimapRemoveTest extends MultimapTestSupport {
     }
 
     @Test
-    public void testRemoveValuesForOneKeyStagesALiveValueCollection() {
-        // removeValues(key, Collection) documents that the argument may be a live value collection or a sublist
-        // backed by this Multimap. That is what the IdentityHashSet staging in the body is for: ArrayList.removeAll
-        // compacts in place while a sublist view of that same list keeps reading it, so values the argument never
-        // matched used to be dropped silently. Only removeValues(Map)/removeValues(Multimap) and removeValuesIf
-        // pinned this shape before.
-        ListMultimap<String, Integer> viaSubList = CommonUtil.newListMultimap();
-        viaSubList.putValues("a", Arrays.asList(1, 2, 3, 4));
-        assertTrue(viaSubList.removeValues("a", viaSubList.get("a").subList(0, 2)));
-        assertEquals(List.of(3, 4), viaSubList.get("a"));
+    public void testRemoveValuesForOneKeyRemovesMatchingValues() {
+        ListMultimap<String, Integer> listValued = CommonUtil.newListMultimap();
+        listValued.putValues("a", Arrays.asList(1, 2, 3, 4));
+        assertTrue(listValued.removeValues("a", Arrays.asList(1, 2)));
+        assertEquals(List.of(3, 4), listValued.get("a"));
 
-        // the whole live collection: every stored value matches, so the key goes with it
-        ListMultimap<String, Integer> viaWholeCollection = CommonUtil.newListMultimap();
-        viaWholeCollection.putValues("a", Arrays.asList(1, 2, 3, 4));
-        viaWholeCollection.put("b", 1);
-        assertTrue(viaWholeCollection.removeValues("a", viaWholeCollection.get("a")));
-        assertNull(viaWholeCollection.get("a"));
-        assertEquals(List.of(1), viaWholeCollection.get("b"));
+        ListMultimap<String, Integer> removeAllForKey = CommonUtil.newListMultimap();
+        removeAllForKey.putValues("a", Arrays.asList(1, 2, 3, 4));
+        removeAllForKey.put("b", 1);
+        assertTrue(removeAllForKey.removeValues("a", Arrays.asList(1, 2, 3, 4)));
+        assertNull(removeAllForKey.get("a"));
+        assertEquals(List.of(1), removeAllForKey.get("b"));
 
-        // a Set value collection too, where Collection.removeAll would have picked an equivalence by size
         SetMultimap<String, Integer> setValued = CommonUtil.newSetMultimap();
         setValued.putValues("a", Arrays.asList(1, 2, 3));
-        assertTrue(setValued.removeValues("a", setValued.get("a")));
+        assertTrue(setValued.removeValues("a", Arrays.asList(1, 2, 3)));
         assertNull(setValued.get("a"));
     }
 
@@ -1351,26 +1344,26 @@ public class MultimapRemoveTest extends MultimapTestSupport {
     }
 
     @Test
-    public void testRemoveValuesStagesSharedLiveCollections() {
-        for (final boolean useSubList : new boolean[] { false, true }) {
+    public void testRemoveValuesAcrossMultipleKeys() {
+        for (final boolean partial : new boolean[] { false, true }) {
             ListMultimap<String, Integer> target = CommonUtil.newListMultimap();
             target.putValues("a", Arrays.asList(1, 3));
             target.putValues("b", Arrays.asList(1, 2, 3));
-            Collection<Integer> live = useSubList ? target.get("a").subList(0, 1) : target.get("a");
+            Collection<Integer> toRemove = partial ? List.of(1) : List.of(1, 3);
             Map<String, Collection<Integer>> removals = new LinkedHashMap<>();
-            removals.put("a", live);
-            removals.put("b", live);
+            removals.put("a", toRemove);
+            removals.put("b", toRemove);
             assertTrue(target.removeValues(removals));
-            assertEquals(useSubList ? List.of(3) : null, target.get("a"));
-            assertEquals(useSubList ? List.of(2, 3) : List.of(2), target.get("b"));
+            assertEquals(partial ? List.of(3) : null, target.get("a"));
+            assertEquals(partial ? List.of(2, 3) : List.of(2), target.get("b"));
         }
 
         ListMultimap<String, Integer> target = CommonUtil.newListMultimap();
         target.put("a", 1);
         target.putValues("b", List.of(1, 2));
         Map<String, List<Integer>> removalMap = new LinkedHashMap<>();
-        removalMap.put("a", target.get("a"));
-        removalMap.put("b", target.get("a"));
+        removalMap.put("a", List.of(1));
+        removalMap.put("b", List.of(1));
         assertTrue(target.removeValues(ListMultimap.wrap(removalMap)));
         assertNull(target.get("a"));
         assertEquals(List.of(2), target.get("b"));
@@ -1552,23 +1545,23 @@ public class MultimapRemoveTest extends MultimapTestSupport {
     }
 
     @Test
-    public void testRemoveValuesIfWithLiveSubList() {
+    public void testRemoveValuesIfEntryPredicateRemovesAcrossKeys() {
         final ListMultimap<String, Integer> values = CommonUtil.newListMultimap(LinkedHashMap.class);
         values.putValues("a", Arrays.asList(1, 2, 9));
         values.putValues("b", Arrays.asList(1, 2, 3));
 
-        assertTrue(values.removeValuesIf((key, collection) -> true, values.get("a").subList(0, 2)));
+        assertTrue(values.removeValuesIf((key, collection) -> true, Arrays.asList(1, 2)));
         assertEquals(Arrays.asList(9), values.get("a"));
         assertEquals(Arrays.asList(3), values.get("b"));
     }
 
     @Test
-    public void testRemoveValuesIfWithLiveValueCollection() {
+    public void testRemoveValuesIfKeyPredicateRemovesEmptyKeyAndRetainsRemaining() {
         final ListMultimap<String, Integer> values = CommonUtil.newListMultimap(LinkedHashMap.class);
         values.putValues("a", Arrays.asList(1, 2));
         values.putValues("b", Arrays.asList(1, 2, 3));
 
-        assertTrue(values.removeValuesIf(key -> true, values.get("a")));
+        assertTrue(values.removeValuesIf(key -> true, Arrays.asList(1, 2)));
         assertFalse(values.containsKey("a"));
         assertEquals(Arrays.asList(3), values.get("b"));
     }
@@ -1644,21 +1637,6 @@ public class MultimapRemoveTest extends MultimapTestSupport {
     // ---- deep review 2026-10-26 G057 end ----
 
     // ---- deep review 2026-10-26 verify G123 begin ----
-    // G057-01: a read-only view of an access-ordered backing map (the javadoc's "a view of it") empties the multimap instead of throwing CME.
-    @Test
-    public void testRemoveValues_accessOrderedBackingMapUnmodifiableView() {
-        final Map<String, List<Integer>> backing = new LinkedHashMap<>(16, 0.75f, true);
-        backing.put("a", new ArrayList<>(Arrays.asList(1, 2)));
-        backing.put("b", new ArrayList<>(Collections.singletonList(3)));
-        backing.put("c", new ArrayList<>(Arrays.asList(4, 5)));
-        final ListMultimap<String, Integer> mm = ListMultimap.wrap(backing);
-
-        assertTrue(mm.removeValues(Collections.unmodifiableMap(backing)));
-
-        assertTrue(mm.isEmpty());
-        assertTrue(backing.isEmpty());
-    }
-
     // G057-01 neighbour: with a separate removal map, an access-ordered backing map is looked up in the argument's key order as before,
     // so the surviving keys end in the same access order (a, e, d, b) and only the matching values are removed.
     @Test

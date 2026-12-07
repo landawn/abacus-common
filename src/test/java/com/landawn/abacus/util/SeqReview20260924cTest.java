@@ -512,7 +512,8 @@ public class SeqReview20260924cTest extends TestBase {
     }
 
     // ------------------------------------------------------------------------------------------------------
-    // H2-07 listFiles: eager (non-recursive) vs lazy (recursive) listing; a non-directory yields empty (doc lock)
+    // H2-07 listFiles: every mode lists on first traversal (2026-11-29 alignment with Stream.listFiles; r168 listed the
+    // non-recursive mode eagerly); a non-directory yields empty (doc lock)
     // ------------------------------------------------------------------------------------------------------
 
     @Test
@@ -531,8 +532,8 @@ public class SeqReview20260924cTest extends TestBase {
             final File second = new File(root, "second.txt");
             assertTrue(second.createNewFile());
 
-            assertEquals(Arrays.asList(first.getName()), eager.map(File::getName).toList());
-            assertEquals(Arrays.asList(first.getName()), eager2.map(File::getName).toList());
+            assertEquals(CommonUtil.asSet(first.getName(), second.getName()), eager.map(File::getName).toSet());
+            assertEquals(CommonUtil.asSet(first.getName(), second.getName()), eager2.map(File::getName).toSet());
             assertEquals(CommonUtil.asSet(first.getName(), second.getName()), lazy.map(File::getName).toSet());
 
             // a regular file (not a directory) yields an empty sequence, never an IOException

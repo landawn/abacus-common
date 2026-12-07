@@ -41,10 +41,15 @@ public class Tuple2Type<T1, T2> extends AbstractTupleType<Tuple2<T1, T2>> {
      * @param t2TypeName the name of the second element type
      * @throws IllegalArgumentException if a supplied type name is {@code null}, blank, or structurally invalid.
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     Tuple2Type(final String t1TypeName, final String t2TypeName) throws IllegalArgumentException {
-        super(getTypeName(t1TypeName, t2TypeName, false), getTypeName(t1TypeName, t2TypeName, true), (Class) Tuple2.class,
-                List.of(TypeFactory.getType(t1TypeName), TypeFactory.getType(t2TypeName)));
+        this(TypeFactory.getType(t1TypeName), TypeFactory.getType(t2TypeName));
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private Tuple2Type(final Type<T1> t1Type, final Type<T2> t2Type) {
+        super(ClassUtil.getCanonicalClassName(Tuple2.class) + SK.LESS_THAN + t1Type.name() + SK.COMMA_SPACE + t2Type.name() + SK.GREATER_THAN,
+                ClassUtil.getSimpleClassName(Tuple2.class) + SK.LESS_THAN + t1Type.declaringName() + SK.COMMA_SPACE + t2Type.declaringName() + SK.GREATER_THAN,
+                (Class) Tuple2.class, List.of(t1Type, t2Type));
     }
 
     /**
@@ -67,8 +72,8 @@ public class Tuple2Type<T1, T2> extends AbstractTupleType<Tuple2<T1, T2>> {
      *
      * @param t1TypeName the type name of the first element
      * @param t2TypeName the type name of the second element
-     * @param isDeclaringName if {@code true}, returns the declaring name (simple class names);
-     *                        if {@code false}, returns the full canonical name
+     * @param isDeclaringName if {@code true}, formats {@code Tuple2<t1Type.declaringName(), t2Type.declaringName()>};
+     *                        if {@code false}, formats {@code com.landawn.abacus.util.Tuple.Tuple2<t1Type.name(), t2Type.name()>}
      * @return the formatted type name string
      * @throws IllegalArgumentException if a supplied type name is {@code null}, blank, or structurally invalid.
      */

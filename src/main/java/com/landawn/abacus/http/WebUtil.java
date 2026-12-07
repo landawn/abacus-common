@@ -466,7 +466,7 @@ public final class WebUtil {
         final StringBuilder sb = Objectory.createStringBuilder();
 
         try {
-            for (final Map.Entry<String, Object> header : command.headers.toMap().entrySet()) {
+            for (final Map.Entry<String, Object> header : command.headers.map.entrySet()) {
                 sb.append(indent)
                         .append(".header(\"")
                         .append(escapeJava(header.getKey()))
@@ -610,8 +610,8 @@ public final class WebUtil {
      * <p>HTTP Method Detection:</p>
      * <ul>
      *   <li>If {@code -X} is specified, uses that method</li>
-     *   <li>If {@code -d} is present without {@code -X}, defaults to POST</li>
      *   <li>If {@code -I} (or {@code --head}) is present without {@code -X}, defaults to HEAD</li>
+     *   <li>If {@code -d} is present without {@code -X} or {@code -I}, defaults to POST</li>
      *   <li>Otherwise defaults to GET</li>
      *   <li>{@code PATCH} and {@code CONNECT} are emitted as {@code .execute(HttpMethod.PATCH)} /
      *       {@code .execute(HttpMethod.CONNECT)}, which HttpRequest rejects at run time with an
@@ -749,7 +749,7 @@ public final class WebUtil {
      * <ul>
      *   <li>{@code RequestBody} creation with the appropriate {@code MediaType}</li>
      *   <li>OkHttpRequest builder chain with URL, headers, and body</li>
-     *   <li>Appropriate HTTP method call ({@code get()}, {@code post()}, {@code put()}, {@code delete()}, or {@code execute()})</li>
+     *   <li>Appropriate HTTP method call ({@code get()}, {@code post()}, {@code put()}, {@code delete()}, {@code head()}, or {@code execute()})</li>
      *   <li>A try-with-resources block that closes the returned OkHttp {@code Response}</li>
      * </ul>
      *
@@ -845,7 +845,7 @@ public final class WebUtil {
         // --data-ascii is documented as a plain alias for -d, so it is treated as one here.
         return Strings.equals(token, "--data-raw") || Strings.equals(token, "--data") || Strings.equals(token, "--data-ascii") || Strings.equals(token, "-d")
                 || Strings.startsWith(token, "--data-raw=") || Strings.startsWith(token, "--data=") || Strings.startsWith(token, "--data-ascii=")
-                || Strings.startsWith(token, "-d=") || Strings.startsWith(token, "-d") && token.length() > 2;
+                || (Strings.startsWith(token, "-d") && token.length() > 2);
     }
 
     private static String extractInlineDataValue(final String token) {
@@ -881,12 +881,13 @@ public final class WebUtil {
      */
     private static HttpMethod parseHttpMethod(final String method) throws IllegalArgumentException {
         final String methodName = method.toUpperCase(Locale.ROOT);
+        final HttpMethod result = httpMethodMap.getByValue(methodName);
 
-        if (!httpMethodMap.containsValue(methodName)) {
+        if (result == null) {
             throw new IllegalArgumentException("Unsupported HTTP method: " + methodName);
         }
 
-        return HttpMethod.valueOf(methodName);
+        return result;
     }
 
     private static String extractInlineHeaderValue(final String token) {
@@ -1481,10 +1482,10 @@ public final class WebUtil {
             throws IllegalArgumentException, UnsupportedOperationException {
         if (Strings.isNotEmpty(requestBodyType)) {
             N.checkArgNotNull(httpHeaders, cs.httpHeaders);
-        }
 
-        if (Strings.isNotEmpty(requestBodyType) && httpHeaders.get(HttpHeaders.Names.CONTENT_TYPE) == null) {
-            httpHeaders.setContentType(requestBodyType);
+            if (httpHeaders.get(HttpHeaders.Names.CONTENT_TYPE) == null) {
+                httpHeaders.setContentType(requestBodyType);
+            }
         }
     }
 

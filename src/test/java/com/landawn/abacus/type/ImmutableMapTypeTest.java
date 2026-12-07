@@ -392,4 +392,12 @@ public class ImmutableMapTypeTest extends TestBase {
         type.appendTo(sb, ImmutableMap.wrap(m));
         assertEquals("{null:1, a:null}", sb.toString().replace("\"", ""));
     }
+
+    @Test
+    public void testValueOfPreservesJsonEntryOrderAndEmptySingleton() {
+        final ImmutableMap<String, Integer> parsed = immutableMapType.valueOf("{\"z\":1,\"a\":2,\"m\":3,\"b\":4}");
+        org.junit.jupiter.api.Assertions.assertEquals(java.util.List.of("z", "a", "m", "b"), new java.util.ArrayList<>(parsed.keySet()));
+        assertTrue(parsed.entrySet().spliterator().hasCharacteristics(java.util.Spliterator.ORDERED));
+        org.junit.jupiter.api.Assertions.assertSame(ImmutableMap.empty(), immutableMapType.valueOf("{ }"));
+    }
 }

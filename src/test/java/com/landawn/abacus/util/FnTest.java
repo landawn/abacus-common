@@ -1,20 +1,28 @@
 package com.landawn.abacus.util;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.PrintStream;
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Modifier;
+import java.lang.reflect.UndeclaredThrowableException;
 import java.nio.charset.StandardCharsets;
+import java.util.AbstractList;
 import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -22,10 +30,13 @@ import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -33,6 +44,9 @@ import java.util.regex.Pattern;
 
 import org.junit.jupiter.api.Test;
 
+import com.landawn.abacus.exception.UncheckedIOException;
+import com.landawn.abacus.util.NoCachingNoUpdating.DisposableArray;
+import com.landawn.abacus.util.NoCachingNoUpdating.DisposableObjArray;
 import com.landawn.abacus.util.function.BiFunction;
 import com.landawn.abacus.util.u.OptionalBoolean;
 import com.landawn.abacus.util.u.OptionalInt;
@@ -932,5 +946,354 @@ public class FnTest extends FnTestSupport {
         assertEquals(1.5, Fn.FL.average().apply(new long[] { 1, 2 }));
         assertEquals(6f, Fn.FF.sum().apply(new float[] { 1, 2, 3 }));
         assertEquals(2.0, Fn.FF.average().apply(new float[] { 1, 2, 3 }));
+        assertEquals(2.0, Fn.FD.average().apply(new double[] { 1, 2, 3 }));
+    }
+
+    @Test
+    public void testAndOrConcurrentDrainRejectsEmptySnapshot() {
+        final Collection<java.util.function.Predicate<String>> drainingPredicates = new AbstractList<>() {
+            @Override
+            public boolean isEmpty() {
+                return false;
+            }
+
+            @Override
+            public int size() {
+                return 0;
+            }
+
+            @Override
+            public java.util.function.Predicate<String> get(final int index) {
+                throw new IndexOutOfBoundsException();
+            }
+
+            @Override
+            public <A> A[] toArray(final A[] a) {
+                return Arrays.copyOf(a, 0);
+            }
+        };
+
+        final List<java.util.function.BiPredicate<String, String>> drainingBiPredicates = new AbstractList<>() {
+            @Override
+            public boolean isEmpty() {
+                return false;
+            }
+
+            @Override
+            public int size() {
+                return 0;
+            }
+
+            @Override
+            public java.util.function.BiPredicate<String, String> get(final int index) {
+                throw new IndexOutOfBoundsException();
+            }
+
+            @Override
+            public <A> A[] toArray(final A[] a) {
+                return Arrays.copyOf(a, 0);
+            }
+        };
+
+        assertThrows(IllegalArgumentException.class, () -> Fn.and(drainingPredicates));
+        assertThrows(IllegalArgumentException.class, () -> Fn.or(drainingPredicates));
+        assertThrows(IllegalArgumentException.class, () -> Fn.and(drainingBiPredicates));
+        assertThrows(IllegalArgumentException.class, () -> Fn.or(drainingBiPredicates));
+
+        assertThrows(IllegalArgumentException.class, () -> Fn.and(Arrays.<java.util.function.Predicate<String>> asList(s -> true, null)));
+        assertThrows(IllegalArgumentException.class, () -> Fn.or(Arrays.<java.util.function.Predicate<String>> asList(s -> true, null)));
+        assertThrows(IllegalArgumentException.class, () -> Fn.and(Arrays.<java.util.function.BiPredicate<String, String>> asList(String::equals, null)));
+        assertThrows(IllegalArgumentException.class, () -> Fn.or(Arrays.<java.util.function.BiPredicate<String, String>> asList(String::equals, null)));
+    }
+
+    @Test
+    public void testFutureGetOrDefaultOnErrorUnwrapsNestedWrappersForError() {
+        final Function<Future<String>, String> getter = Fn.futureGetOrDefaultOnError("DEFAULT");
+
+        final AssertionError assertionError = new AssertionError("nested assertion error");
+        final Future<String> nestedInvocationErrorFuture = failingFuture(new ExecutionException(new InvocationTargetException(assertionError)));
+        assertEquals("DEFAULT", getter.apply(nestedInvocationErrorFuture));
+
+        final LinkageError linkageError = new LinkageError("nested linkage error");
+        final Future<String> nestedUndeclaredErrorFuture = failingFuture(new ExecutionException(new UndeclaredThrowableException(linkageError)));
+        assertEquals("DEFAULT", getter.apply(nestedUndeclaredErrorFuture));
+
+        final OutOfMemoryError oom = new OutOfMemoryError("nested oom");
+        final Future<String> doubleExecutionErrorFuture = failingFuture(new ExecutionException(new ExecutionException(oom)));
+        final RuntimeException re3 = assertThrows(RuntimeException.class, () -> getter.apply(doubleExecutionErrorFuture));
+        assertSame(oom, re3.getCause());
+
+        final Future<String> nestedCheckedExceptionFuture = failingFuture(new ExecutionException(new InvocationTargetException(new IOException("io failure"))));
+        assertEquals("DEFAULT", getter.apply(nestedCheckedExceptionFuture));
+    }
+
+    private static <V> Future<V> failingFuture(final ExecutionException failure) {
+        return new Future<>() {
+            @Override
+            public boolean cancel(final boolean mayInterruptIfRunning) {
+                return false;
+            }
+
+            @Override
+            public boolean isCancelled() {
+                return false;
+            }
+
+            @Override
+            public boolean isDone() {
+                return true;
+            }
+
+            @Override
+            public V get() throws ExecutionException {
+                throw failure;
+            }
+
+            @Override
+            public V get(final long timeout, final TimeUnit unit) throws ExecutionException, TimeoutException {
+                throw failure;
+            }
+        };
+    }
+
+    @Test
+    public void testIndexedOverflowThrowsStickyArithmeticException() throws Exception {
+        final Function<String, Indexed<String>> indexer = Fn.indexed();
+        assertEquals(Indexed.of("a", 0L), indexer.apply("a"));
+        assertEquals(Indexed.of("b", 1L), indexer.apply("b"));
+
+        final Field idxField = indexer.getClass().getDeclaredField("idx");
+        idxField.setAccessible(true);
+        idxField.setLong(indexer, Long.MAX_VALUE);
+
+        assertEquals(Indexed.of("max", Long.MAX_VALUE), indexer.apply("max"));
+        assertThrows(ArithmeticException.class, () -> indexer.apply("overflow1"));
+        assertThrows(ArithmeticException.class, () -> indexer.apply("overflow2"));
+    }
+
+    @Test
+    public void testMinMaxByAndByEntryNullOrderAndTieBreaking() {
+        final Pair<String, Integer> pNull = Pair.of("nullKey", null);
+        final Pair<String, Integer> p1a = Pair.of("first1", 1);
+        final Pair<String, Integer> p1b = Pair.of("second1", 1);
+        final Pair<String, Integer> p2 = Pair.of("two", 2);
+
+        final var minByRight = Fn.<Pair<String, Integer>> minBy(Pair::right);
+        assertSame(p1a, minByRight.apply(p1a, p2));
+        assertSame(p1a, minByRight.apply(p1a, pNull));
+        assertSame(p1a, minByRight.apply(pNull, p1a));
+        assertSame(p1a, minByRight.apply(p1a, p1b));
+
+        final var maxByRight = Fn.<Pair<String, Integer>> maxBy(Pair::right);
+        assertSame(p2, maxByRight.apply(p1a, p2));
+        assertSame(p1a, maxByRight.apply(p1a, pNull));
+        assertSame(p1a, maxByRight.apply(pNull, p1a));
+        assertSame(p1a, maxByRight.apply(p1a, p1b));
+
+        final Map.Entry<String, Integer> eNullKey = new AbstractMap.SimpleEntry<>(null, 10);
+        final Map.Entry<String, Integer> eKeyA1 = new AbstractMap.SimpleEntry<>("a", 1);
+        final Map.Entry<String, Integer> eKeyA2 = new AbstractMap.SimpleEntry<>("a", 2);
+        final Map.Entry<String, Integer> eKeyB = new AbstractMap.SimpleEntry<>("b", 0);
+
+        assertSame(eKeyA1, Fn.<String, Integer> minByKey().apply(eKeyA1, eNullKey));
+        assertSame(eKeyA1, Fn.<String, Integer> minByKey().apply(eNullKey, eKeyA1));
+        assertSame(eKeyA1, Fn.<String, Integer> minByKey().apply(eKeyA1, eKeyA2));
+        assertSame(eKeyB, Fn.<String, Integer> maxByKey().apply(eKeyA1, eKeyB));
+        assertSame(eKeyA1, Fn.<String, Integer> maxByKey().apply(eNullKey, eKeyA1));
+        assertSame(eKeyA1, Fn.<String, Integer> maxByKey().apply(eKeyA1, eKeyA2));
+
+        final Map.Entry<String, Integer> eNullVal = new AbstractMap.SimpleEntry<>("x", null);
+        assertSame(eKeyA1, Fn.<String, Integer> minByValue().apply(eKeyA1, eNullVal));
+        assertSame(eKeyA1, Fn.<String, Integer> minByValue().apply(eNullVal, eKeyA1));
+        assertSame(eKeyA2, Fn.<String, Integer> maxByValue().apply(eKeyA1, eKeyA2));
+        assertSame(eKeyA1, Fn.<String, Integer> maxByValue().apply(eNullVal, eKeyA1));
+    }
+
+    @Test
+    public void testAllAlternateSpecializations() {
+        final BiFunction<String, String, MergeResult> objAlt1 = Fn.alternate();
+        final BiFunction<String, String, MergeResult> objAlt2 = Fn.alternate();
+        assertEquals(MergeResult.TAKE_FIRST, objAlt1.apply("a", "b"));
+        assertEquals(MergeResult.TAKE_SECOND, objAlt1.apply("a", "b"));
+        assertEquals(MergeResult.TAKE_FIRST, objAlt1.apply("a", "b"));
+        assertEquals(MergeResult.TAKE_FIRST, objAlt2.apply("a", "b"));
+
+        final var charAlt = Fn.FC.alternate();
+        assertEquals(MergeResult.TAKE_FIRST, charAlt.apply('a', 'b'));
+        assertEquals(MergeResult.TAKE_SECOND, charAlt.apply('a', 'b'));
+        assertEquals(MergeResult.TAKE_FIRST, charAlt.apply('a', 'b'));
+
+        final var byteAlt = Fn.FB.alternate();
+        assertEquals(MergeResult.TAKE_FIRST, byteAlt.apply((byte) 1, (byte) 2));
+        assertEquals(MergeResult.TAKE_SECOND, byteAlt.apply((byte) 1, (byte) 2));
+        assertEquals(MergeResult.TAKE_FIRST, byteAlt.apply((byte) 1, (byte) 2));
+
+        final var shortAlt = Fn.FS.alternate();
+        assertEquals(MergeResult.TAKE_FIRST, shortAlt.apply((short) 1, (short) 2));
+        assertEquals(MergeResult.TAKE_SECOND, shortAlt.apply((short) 1, (short) 2));
+        assertEquals(MergeResult.TAKE_FIRST, shortAlt.apply((short) 1, (short) 2));
+
+        final var intAlt = Fn.FI.alternate();
+        assertEquals(MergeResult.TAKE_FIRST, intAlt.apply(1, 2));
+        assertEquals(MergeResult.TAKE_SECOND, intAlt.apply(1, 2));
+        assertEquals(MergeResult.TAKE_FIRST, intAlt.apply(1, 2));
+
+        final var longAlt = Fn.FL.alternate();
+        assertEquals(MergeResult.TAKE_FIRST, longAlt.apply(1L, 2L));
+        assertEquals(MergeResult.TAKE_SECOND, longAlt.apply(1L, 2L));
+        assertEquals(MergeResult.TAKE_FIRST, longAlt.apply(1L, 2L));
+
+        final var floatAlt = Fn.FF.alternate();
+        assertEquals(MergeResult.TAKE_FIRST, floatAlt.apply(1.0f, 2.0f));
+        assertEquals(MergeResult.TAKE_SECOND, floatAlt.apply(1.0f, 2.0f));
+        assertEquals(MergeResult.TAKE_FIRST, floatAlt.apply(1.0f, 2.0f));
+
+        final var doubleAlt = Fn.FD.alternate();
+        assertEquals(MergeResult.TAKE_FIRST, doubleAlt.apply(1.0, 2.0));
+        assertEquals(MergeResult.TAKE_SECOND, doubleAlt.apply(1.0, 2.0));
+        assertEquals(MergeResult.TAKE_FIRST, doubleAlt.apply(1.0, 2.0));
+    }
+
+    @Test
+    public void testPairsAndTriplesToListAndToSet() {
+        final List<String> pairList = Fn.Pairs.<String> toList().apply(Pair.of("x", null));
+        assertEquals(Arrays.asList("x", null), pairList);
+        pairList.add("y");
+        assertEquals(3, pairList.size());
+
+        final Set<String> pairSet = Fn.Pairs.<String> toSet().apply(Pair.of("x", "x"));
+        assertEquals(Set.of("x"), pairSet);
+        pairSet.add(null);
+        assertEquals(2, pairSet.size());
+
+        final List<Integer> tripleList = Fn.Triples.<Integer> toList().apply(Triple.of(1, null, 3));
+        assertEquals(Arrays.asList(1, null, 3), tripleList);
+        tripleList.add(4);
+        assertEquals(4, tripleList.size());
+
+        final Set<Integer> tripleSet = Fn.Triples.<Integer> toSet().apply(Triple.of(1, 2, 1));
+        assertEquals(Set.of(1, 2), tripleSet);
+        tripleSet.add(3);
+        assertEquals(Set.of(1, 2, 3), tripleSet);
+    }
+
+    @Test
+    public void testDisposablesCloneToStrAndJoin() {
+        final String[] backing = { "a", "b", "c" };
+        final DisposableArray<String> disposable = DisposableArray.wrap(backing);
+
+        final Function<DisposableArray<String>, String[]> cloner = Fn.Disposables.cloneArray();
+        final String[] cloned = cloner.apply(disposable);
+        assertNotSame(backing, cloned);
+        assertArrayEquals(backing, cloned);
+
+        assertEquals("[a, b, c]", Fn.Disposables.<DisposableArray<String>> toStr().apply(disposable));
+        assertEquals("a, b, c", Fn.Disposables.<DisposableArray<String>> join(", ").apply(disposable));
+        assertEquals("abc", Fn.Disposables.<DisposableArray<String>> join(null).apply(disposable));
+
+        final DisposableObjArray objDisposable = DisposableObjArray.wrap(new Object[] { 1, "x" });
+        assertEquals("[1, x]", Fn.Disposables.<DisposableObjArray> toStr().apply(objDisposable));
+        assertEquals("1-x", Fn.Disposables.<DisposableObjArray> join("-").apply(objDisposable));
+    }
+
+    @Test
+    public void testCloseNullAndCheckedExceptionConversion() {
+        assertDoesNotThrow(() -> Fn.close().accept(null));
+
+        final AutoCloseable failingCloseable = () -> {
+            throw new IOException("close failed");
+        };
+        assertThrows(UncheckedIOException.class, () -> Fn.close().accept(failingCloseable));
+    }
+
+    @Test
+    public void testMemoizeWithExpiration_postLockTimestampAfterSlowRefresh() {
+        final java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        final com.landawn.abacus.util.function.Supplier<Integer> memoized = Fn.memoizeWithExpiration(() -> {
+            final int n = calls.incrementAndGet();
+            if (n == 1) {
+                try {
+                    Thread.sleep(60);
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return n;
+        }, 120, java.util.concurrent.TimeUnit.MILLISECONDS);
+
+        assertEquals(1, memoized.get());
+        // Value computed inside lock must still be valid right after slow refresh completes.
+        assertEquals(1, memoized.get());
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testPecsWildcardsOnMemoizeEntryKeyedFromAndPartialApplication() {
+        final java.util.function.Supplier<Integer> intSup = () -> 10;
+        assertEquals(10, Fn.<Number> memoize(intSup).get());
+        assertEquals(10, Fn.<Number> memoizeWithExpiration(intSup, 1, TimeUnit.MINUTES).get());
+        assertEquals(10, Fn.<Number> memoizeWithExpiration(intSup, Duration.ofMinutes(1)).get());
+        assertEquals(10, Fn.<Number> from(intSup).get());
+
+        final com.landawn.abacus.util.function.Function<String, Keyed<Number, String>> keyedFn = Fn.keyed(String::length);
+        assertEquals(Keyed.of(3, "abc"), keyedFn.apply("abc"));
+
+        final com.landawn.abacus.util.function.Function<String, Map.Entry<Number, String>> entryFn = Fn.entry(String::length);
+        final com.landawn.abacus.util.function.Function<String, Map.Entry<Number, String>> entryKeyFn = Fn.entryByKeyMapper(String::length);
+        final com.landawn.abacus.util.function.Function<String, Map.Entry<String, Number>> entryValFn = Fn.entryByValueMapper(String::length);
+        assertEquals(Map.entry(3, "abc"), entryFn.apply("abc"));
+        assertEquals(Map.entry(3, "abc"), entryKeyFn.apply("abc"));
+        assertEquals(Map.entry("abc", 3), entryValFn.apply("abc"));
+
+        final java.util.function.Predicate<CharSequence> csPred = s -> s.length() == 2;
+        assertTrue(Fn.<String> from(csPred).test("hi"));
+        final java.util.function.BiPredicate<Object, CharSequence> csBiPred = (o, s) -> s.length() == 2;
+        assertTrue(Fn.<String, String> from(csBiPred).test("k", "hi"));
+
+        final List<String> sink = new ArrayList<>();
+        final java.util.function.Consumer<CharSequence> csCons = s -> sink.add(s.toString());
+        Fn.<String> from(csCons).accept("a");
+        final java.util.function.BiConsumer<Object, CharSequence> csBiCons = (o, s) -> sink.add(o + ":" + s);
+        Fn.<String, String> from(csBiCons).accept("b", "c");
+
+        final java.util.function.Function<CharSequence, Integer> csFn = CharSequence::length;
+        assertEquals(4, Fn.<String, Number> from(csFn).apply("abcd"));
+        final java.util.function.BiFunction<Object, CharSequence, Integer> csBiFn = (o, s) -> s.length();
+        assertEquals(2, Fn.<String, String, Number> from(csBiFn).apply("x", "yz"));
+
+        final java.util.function.BiPredicate<Object, Object> eq = java.util.Objects::equals;
+        final com.landawn.abacus.util.function.Predicate<String> isHello = Fn.p("hello", eq);
+        assertTrue(isHello.test("hello"));
+
+        final com.landawn.abacus.util.function.TriPredicate<Object, Object, CharSequence> tp = (a, b, c) -> c.length() == 3;
+        final com.landawn.abacus.util.function.Predicate<String> p2 = Fn.p("a", 1, tp);
+        final BiPredicate<Integer, String> p3 = Fn.p("a", tp);
+        assertTrue(p2.test("abc"));
+        assertTrue(p3.test(1, "abc"));
+
+        final java.util.function.BiConsumer<Object, CharSequence> bc = (a, b) -> sink.add(a + "=" + b);
+        final Consumer<String> c1 = Fn.c("k", bc);
+        c1.accept("v");
+
+        final com.landawn.abacus.util.function.TriConsumer<Object, Object, CharSequence> tc = (a, b, c) -> sink.add(a + "/" + b + "/" + c);
+        final Consumer<String> c2 = Fn.c("x", 1, tc);
+        final com.landawn.abacus.util.function.BiConsumer<Integer, String> c3 = Fn.c("x", tc);
+        c2.accept("y");
+        c3.accept(2, "z");
+
+        final java.util.function.BiFunction<CharSequence, CharSequence, Integer> cmp = CharSequence::compare;
+        final com.landawn.abacus.util.function.Function<String, Number> f1 = Fn.f("hello", cmp);
+        assertEquals(0, f1.apply("hello"));
+
+        final com.landawn.abacus.util.function.TriFunction<Object, Object, CharSequence, Integer> tf = (a, b, c) -> c.length();
+        final com.landawn.abacus.util.function.Function<String, Number> f2 = Fn.f("a", 1, tf);
+        final BiFunction<Integer, String, Number> f3 = Fn.f("a", tf);
+        assertEquals(5, f2.apply("world"));
+        assertEquals(5, f3.apply(1, "world"));
+
+        final java.util.function.Function<Object, String> toStr = String::valueOf;
+        final Supplier<CharSequence> s1 = Fn.s("hi", toStr);
+        assertEquals("hi", s1.get());
+        assertThrows(IllegalArgumentException.class, () -> Fn.s("hi", (java.util.function.Function<String, Integer>) null));
     }
 }

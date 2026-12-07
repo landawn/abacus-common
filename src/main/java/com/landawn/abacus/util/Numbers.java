@@ -31,6 +31,7 @@ import java.math.RoundingMode;
 import java.text.DecimalFormat;
 import java.text.DecimalFormatSymbols;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -38,7 +39,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.function.UnaryOperator;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import com.landawn.abacus.annotation.MayReturnNull;
@@ -55,11 +55,13 @@ import com.landawn.abacus.type.Type;
  *
  * <p><b>Contract overview:</b></p>
  * <ul>
- *   <li><b>Nulls and empty strings:</b> many {@code to*} converters return a primitive default, {@code decode*}/{@code parse*}/
- *       {@link #createNumber(String)} generally return {@code null} for {@code null} or exactly {@code ""}, {@link #tryParseInt(String)}/
- *       {@link #tryParseLong(String)}/{@link #tryParseFloat(String)}/{@link #tryParseDouble(String)} and {@link #tryCreateNumber(String)}
- *       return an empty optional, and mathematical operations generally reject invalid arguments. Whitespace-only
- *       strings are not empty and remain invalid for the creation methods.</li>
+ *   <li><b>Nulls and empty strings:</b> many {@code to*} converters return a primitive default,
+ *       {@code decode*}/{@code parseFloat}/{@code parseDouble}/{@code parseBigDecimal}/{@link #createNumber(String)}
+ *       return {@code null} for {@code null} or exactly {@code ""},
+ *       {@link #parseIntOrElse(String, int)}/{@link #parseLongOrElse(String, long)} return their supplied default,
+ *       {@link #tryParseInt(String)}/{@link #tryParseLong(String)}/{@link #tryParseFloat(String)}/{@link #tryParseDouble(String)}
+ *       and {@link #tryCreateNumber(String)} return an empty optional, and mathematical operations generally reject
+ *       invalid arguments. Whitespace-only strings are not empty and remain invalid for the creation methods.</li>
  *   <li><b>Parsing:</b> integer {@code to*}, {@code decode*}/{@code parse*}, {@link #createNumber(String)},
  *       their {@code try*} companions, {@link #isCreatable(String)}, and {@link #isParsable(String)} use distinct, documented grammars.
  *       See the parser policy and matrix below.</li>
@@ -198,28 +200,34 @@ import com.landawn.abacus.type.Type;
  * ({@link #createNumber(String)}, {@link #tryCreateNumber(String)}, {@link #isCreatable(String)}, {@link #isParsable(String)},
  * {@code decodeInteger}/{@code decodeLong}/{@code decodeBigInteger},
  * {@code parseFloat}/{@code parseDouble}/{@code parseBigDecimal},
+ * {@code parseIntOrElse}/{@code parseLongOrElse},
  * {@code tryParseInt}/{@code tryParseLong}/{@code tryParseFloat}/{@code tryParseDouble}) use distinct, method-specific grammars.
  * Common syntax and important differences include:</p>
  * <ul>
  *   <li>ASCII digits {@code '0'}–{@code '9'} only; non-ASCII Unicode digits are rejected</li>
  *   <li>optional leading {@code '+'} or {@code '-'}</li>
  *   <li>a decimal point (leading {@code .5} and trailing {@code 123.} are accepted by
- *       {@code isCreatable}/{@code createNumber}, {@code isParsable}, and the {@code parse*} methods)</li>
+ *       {@code isCreatable}/{@code createNumber}, {@code isParsable}, and {@code parseFloat}/{@code parseDouble}/{@code parseBigDecimal})</li>
  *   <li>scientific notation ({@code 1.5e3}) — {@code isCreatable}, {@code createNumber},
- *       {@code isParsable}, and the {@code parse*} methods</li>
+ *       {@code isParsable}, and {@code parseFloat}/{@code parseDouble}/{@code parseBigDecimal}</li>
  *   <li>integer hexadecimal with {@code 0x}/{@code 0X} or the library-specific {@code #} prefix
  *       ({@code #FF}) for the {@code decode*} methods and {@code createNumber}; JDK hexadecimal floating-point
  *       forms such as {@code 0x1.0p2} for {@code parseFloat}, {@code parseDouble}, and {@code isParsable}</li>
  *   <li>leading-zero octal for the {@code decode*} methods and {@code createNumber} ({@code 010} is 8), but
- *       decimal for the {@code parse*} methods and {@code isParsable} ({@code 010} is 10)</li>
- *   <li>type suffixes {@code l}/{@code L}, {@code f}/{@code F}, {@code d}/{@code D} on
- *       <em>decimal</em> forms ({@code "123L"}, {@code "1.5f"}). Hex + {@code L} is not a combined form:
- *       {@code createNumber("0xFFL")} throws; use {@link #decodeLong(String)}</li>
+ *       decimal for {@code parseFloat}/{@code parseDouble}/{@code parseBigDecimal}, {@code parseIntOrElse}/{@code parseLongOrElse},
+ *       and {@code isParsable} ({@code 010} is 10)</li>
+ *   <li>type suffixes {@code l}/{@code L} on decimal and leading-zero octal integer forms ({@code "123L"},
+ *       {@code "0123L"}) in {@code createNumber}/{@code tryCreateNumber}/{@code isCreatable} and {@code decodeLong}
+ *       (and on {@code 0x}/{@code #} hexadecimal in {@link #decodeLong(String)}, {@link #parseLongOrElse(String, long)},
+ *       and {@link #tryParseLong(String)};
+ *       {@code createNumber("0xFFL")} throws), and {@code f}/{@code F}/{@code d}/{@code D} on decimal forms
+ *       ({@code "1.5f"}) in {@code createNumber}/{@code isCreatable} and on both decimal and hexadecimal
+ *       floating-point forms ({@code "0x1.0p2f"}) in {@code parseFloat}/{@code parseDouble}/{@code isParsable}</li>
  * </ul>
  * <p>{@code isParsable} is {@code true} if and only if the raw input is at most
  * {@value #MAX_FLOATING_POINT_TOKEN_LENGTH} UTF-16 code units and {@link Double#parseDouble(String)} succeeds
  * for the same text; syntax is checked directly without constructing a numeric value. It is not a nested subset of {@code isCreatable}.
- * {@code tryParseInt}/{@code tryParseLong} use the same decimal-first grammar as {@code toInt}/{@code toLong};
+ * {@code parseIntOrElse}/{@code parseLongOrElse} and {@code tryParseInt}/{@code tryParseLong} use the same decimal-first grammar as {@code toInt}/{@code toLong};
  * {@code tryParseFloat}/{@code tryParseDouble} use the same grammar and result as
  * {@code parseFloat}/{@code parseDouble}, respectively, for non-empty input;
  * {@code tryCreateNumber} uses the same grammar and type-selection policy as {@code createNumber} for non-empty input.
@@ -235,11 +243,13 @@ import com.landawn.abacus.type.Type;
  * {@value #MAX_FLOATING_POINT_TOKEN_LENGTH} UTF-16 code units, including decimal and hexadecimal
  * floating-point forms, exponents, suffixes, {@code NaN}, and infinity. {@link #parseBigDecimal(String)} accepts
  * decimal and exponent forms but not hexadecimal. {@link #createNumber(String)} selects a result type according to
- * the input form and magnitude. For every {@code decode*}/{@code parse*}/{@link #createNumber(String)} method,
- * {@code null} or exactly {@code ""} returns {@code null}; a non-empty invalid string, including a whitespace-only
- * string, throws {@link NumberFormatException}.</p>
+ * the input form and magnitude. For every {@code decode*}/{@code parseFloat}/{@code parseDouble}/{@code parseBigDecimal}/
+ * {@link #createNumber(String)} method, {@code null} or exactly {@code ""} returns {@code null}; a non-empty invalid
+ * string, including a whitespace-only string, throws {@link NumberFormatException} (whereas
+ * {@link #parseIntOrElse(String, int)} and {@link #parseLongOrElse(String, long)} return {@code defaultValue} on
+ * {@code null}, empty, malformed, or out-of-range input).</p>
  *
- * <table id="create-method-matrix" border="1">
+ * <table id="create-method-matrix">
  *   <caption>Canonical decode/parse/{@code createNumber} result matrix ({@code NFE} = throws {@link NumberFormatException})</caption>
  *   <tr><th>Input</th><th>{@code decodeInteger}</th><th>{@code decodeLong}</th><th>{@code parseFloat}</th><th>{@code parseDouble}</th><th>{@code decodeBigInteger}</th><th>{@code parseBigDecimal}</th><th>{@code createNumber}</th></tr>
  *   <tr><td>{@code "123"}</td><td>Integer 123</td><td>Long 123</td><td>Float 123.0</td><td>Double 123.0</td><td>BigInteger 123</td><td>BigDecimal 123</td><td>Integer 123</td></tr>
@@ -268,7 +278,7 @@ import com.landawn.abacus.type.Type;
  * supported magnitude or the available memory. {@code isCreatable(null)} and {@code isCreatable("")} are
  * {@code false}, while {@code createNumber(null)} and {@code createNumber("")} return {@code null}.</p>
  *
- * <table id="is-creatable-matrix" border="1">
+ * <table id="is-creatable-matrix">
  *   <caption>{@code isCreatable(s)} versus {@code createNumber(s)}</caption>
  *   <tr><th>Input {@code s}</th><th>{@code isCreatable(s)}</th><th>{@code createNumber(s)}</th></tr>
  *   <tr><td>{@code "123"}</td><td>{@code true}</td><td>{@code Integer} 123</td></tr>
@@ -308,7 +318,7 @@ import com.landawn.abacus.type.Type;
  * whereas {@link #toFloat(String)}/{@link #toDouble(String)} trim it as the JDK floating-point parsers do.
  * Use {@code decodeInteger}/{@code createNumber} to decode a Java-style integer literal (leading-zero octal
  * and {@code 0x}/{@code #} hex).</p>
- * <table border="1">
+ * <table>
  *   <caption>{@code toInt}/{@code toLong} versus {@code decodeInteger}/{@code createNumber}</caption>
  *   <tr><th>Input</th><th>{@code toInt} / {@code toLong}</th><th>{@code decodeInteger} / {@code createNumber}</th></tr>
  *   <tr><td>{@code "010"}</td><td>10 (decimal)</td><td>8 (octal)</td></tr>
@@ -325,7 +335,7 @@ import com.landawn.abacus.type.Type;
  * {@code "0xFFFFFFFFL"} both throw {@code NumberFormatException}. {@code isCreatable} is {@code false} for
  * the same inputs. {@link #toLong(String)} accepts hex+{@code L} ({@code "0xFFL"} is {@code 255L}).
  * Write {@code "0xFF"} or call {@code decodeLong} for a Java-style hex long literal.</p>
- * <table border="1">
+ * <table>
  *   <caption>Hex + {@code L} versus decimal {@code L}</caption>
  *   <tr><th>Input</th><th>{@code toLong}</th><th>{@code decodeLong}</th><th>{@code createNumber}</th><th>{@code isCreatable}</th></tr>
  *   <tr><td>{@code "0xFF"}</td><td>255</td><td>255</td><td>Integer 255</td><td>{@code true}</td></tr>
@@ -346,7 +356,7 @@ import com.landawn.abacus.type.Type;
  * primitive {@code Ints}/{@code Longs}/{@code Doubles}/... helpers) &mdash; usually to add range/overflow checking,
  * ASCII-strict parsing, or {@code null}-safety. The table below summarizes the notable cases; each point where a
  * library diverges from {@code Numbers} is flagged with &#9888;&#65039;.</p>
- * <table border="1">
+ * <table>
  *   <caption>How selected {@code Numbers} methods differ from JDK / Apache Commons Lang / Guava</caption>
  *   <thead>
  *     <tr><th>Method</th><th>Key divergence</th></tr>
@@ -471,11 +481,11 @@ public final class Numbers {
     /** The number of explicitly stored significand bits in an IEEE-754 {@code double}. */
     private static final int SIGNIFICAND_BITS = 52;
 
-    // The mask for the exponent, per the Double#doubleToRawLongBits(double) spec. Retained beside
-    // SIGNIFICAND_MASK to keep the IEEE-754 layout stated in one place, though nothing in this class
-    // reads it any more: isFinite/isNormal delegate to java.lang.Double instead of masking bits.
-    @SuppressWarnings("unused")
+    // The mask for the exponent, per the Double#doubleToRawLongBits(double) spec, and that field's value
+    // for KahanSummation.EXACT_TOTAL_THRESHOLD (2^960, biased exponent 0x7BF), used by mean(double...).
     private static final long EXPONENT_MASK = 0x7ff0000000000000L;
+
+    private static final long EXACT_TOTAL_THRESHOLD_EXPONENT = doubleToRawLongBits(KahanSummation.EXACT_TOTAL_THRESHOLD) & EXPONENT_MASK;
 
     /**
      * The implicit 1 bit that is omitted in significands of normal doubles.
@@ -1255,13 +1265,15 @@ public final class Numbers {
      *         being checked for usability, so {@code convert(null, Number.class)} is {@code null}
      * @throws IllegalArgumentException if {@code targetType} is {@code null}, or if, for a non-null {@code value}, {@code targetType} is not a
      *         supported conversion target &mdash; that is, it is neither one of the built-in numeric conversions nor
-     *         a {@code Number} type with a public {@code String} factory method or constructor (for example
-     *         {@code Number} itself, or any other abstract {@code Number} subtype)
+     *         a {@code Number} type with a registered {@link com.landawn.abacus.type.Type} string parser or compatible
+     *         public factory method or constructor (for example {@code Number} itself, or an abstract {@code Number}
+     *         subtype without a public static factory method)
      * @throws NumberFormatException if a conversion routed through the target type's string parser cannot parse
      *         the source's string form; the message embeds only a bounded, escaped preview of that form, as
      *         every other parse failure reported by this class does
-     * @throws ArithmeticException if the conversion to an integer ({@code byte}/{@code short}/{@code int}/{@code long})
-     *         target would overflow, including a {@code NaN}/{@code ±Infinity} input; or if a {@code NaN}/{@code ±Infinity}
+     * @throws ArithmeticException if the conversion to a bounded integer target (such as {@code byte}/{@code short}/
+     *         {@code int}/{@code long} or a bounded integer {@code Number} handler like {@code AtomicInteger})
+     *         would overflow, including a {@code NaN}/{@code ±Infinity} input; or if a {@code NaN}/{@code ±Infinity}
      *         value is converted to a {@code BigInteger} or
      *         {@code BigDecimal} target (a {@code float}/{@code double} target saturates to {@code ±Infinity} instead of throwing);
      *         or if a {@code BigInteger} result exceeds the JDK implementation's supported magnitude, as
@@ -1461,23 +1473,26 @@ public final class Numbers {
      * @param <T> the target type of the conversion (must extend Number)
      * @param value the number to convert
      * @param targetType the class object representing the target type
-     * @param defaultValue the value to return if the input value is null
-     * @return the converted number as an instance of the target type, or the specified default value if the
-     *         input value is null (returned without {@code targetType} being checked for usability)
+     * @param defaultValue the value to return if the input value is null (may be {@code null})
+     * @return the converted number as an instance of the target type, or the specified default value (which may
+     *         itself be {@code null}) if the input value is null (returned without {@code targetType} being checked for usability)
      * @throws IllegalArgumentException if {@code targetType} is {@code null}, or if, for a non-null {@code value}, {@code targetType} is not a
      *         supported conversion target &mdash; that is, it is neither one of the built-in numeric conversions nor
-     *         a {@code Number} type with a public {@code String} factory method or constructor (for example
-     *         {@code Number} itself, or any other abstract {@code Number} subtype)
+     *         a {@code Number} type with a registered {@link com.landawn.abacus.type.Type} string parser or compatible
+     *         public factory method or constructor (for example {@code Number} itself, or an abstract {@code Number}
+     *         subtype without a public static factory method)
      * @throws NumberFormatException if a conversion routed through the target type's string parser cannot parse
      *         the source's string form; the message embeds only a bounded, escaped preview of that form, as
      *         every other parse failure reported by this class does
-     * @throws ArithmeticException if the conversion to an integer target type would overflow, including a
+     * @throws ArithmeticException if the conversion to a bounded integer target type (such as {@code byte}/{@code short}/
+     *         {@code int}/{@code long} or a bounded integer {@code Number} handler like {@code AtomicInteger}) would overflow, including a
      *         {@code NaN}/{@code ±Infinity} input; or if a {@code NaN}/{@code ±Infinity} value is converted to a
      *         {@code BigInteger} or {@code BigDecimal} target (a {@code float}/{@code double} target saturates to
      *         {@code ±Infinity} instead of throwing); or if a {@code BigInteger} result exceeds the JDK
      *         implementation's supported magnitude
      * @see #convert(Number, Class)
      */
+    @MayReturnNull
     public static <T extends Number> T convert(final Number value, final Class<? extends T> targetType, final T defaultValue)
             throws IllegalArgumentException, NumberFormatException, ArithmeticException {
         N.checkArgNotNull(targetType, cs.targetType);
@@ -1586,12 +1601,14 @@ public final class Numbers {
      *         being checked for usability, so {@code convert(null, Type.of(Number.class))} is {@code null}
      * @throws IllegalArgumentException if {@code targetType} is {@code null}, or if, for a non-null {@code value}, {@code targetType} is not a
      *         supported conversion target &mdash; that is, it is neither one of the built-in numeric conversions nor
-     *         a {@code Number} type with a public {@code String} factory method or constructor (for example
-     *         {@code Number} itself, or any other abstract {@code Number} subtype)
+     *         a {@code Number} type with a registered {@link com.landawn.abacus.type.Type} string parser or compatible
+     *         public factory method or constructor (for example {@code Number} itself, or an abstract {@code Number}
+     *         subtype without a public static factory method)
      * @throws NumberFormatException if a conversion routed through the target type's string parser cannot parse
      *         the source's string form; the message embeds only a bounded, escaped preview of that form, as
      *         every other parse failure reported by this class does
-     * @throws ArithmeticException if the conversion to an integer target type would overflow, including a
+     * @throws ArithmeticException if the conversion to a bounded integer target type (such as {@code byte}/{@code short}/
+     *         {@code int}/{@code long} or a bounded integer {@code Number} handler like {@code AtomicInteger}) would overflow, including a
      *         {@code NaN}/{@code ±Infinity} input; or if a {@code NaN}/{@code ±Infinity} value is converted to a
      *         {@code BigInteger} or {@code BigDecimal} target (a {@code float}/{@code double} target saturates to
      *         {@code ±Infinity} instead of throwing); or if a {@code BigInteger} result exceeds the JDK
@@ -1656,17 +1673,19 @@ public final class Numbers {
      * @param <T> the target type of the conversion (must extend Number)
      * @param value the number to convert
      * @param targetType the Type object representing the target type
-     * @param defaultValue the value to return if the input value is null
-     * @return the converted number as an instance of the target type, or the specified default value if the
-     *         input value is null (returned without {@code targetType} being checked for usability)
+     * @param defaultValue the value to return if the input value is null (may be {@code null})
+     * @return the converted number as an instance of the target type, or the specified default value (which may
+     *         itself be {@code null}) if the input value is null (returned without {@code targetType} being checked for usability)
      * @throws IllegalArgumentException if {@code targetType} is {@code null}, or if, for a non-null {@code value}, {@code targetType} is not a
      *         supported conversion target &mdash; that is, it is neither one of the built-in numeric conversions nor
-     *         a {@code Number} type with a public {@code String} factory method or constructor (for example
-     *         {@code Number} itself, or any other abstract {@code Number} subtype)
+     *         a {@code Number} type with a registered {@link com.landawn.abacus.type.Type} string parser or compatible
+     *         public factory method or constructor (for example {@code Number} itself, or an abstract {@code Number}
+     *         subtype without a public static factory method)
      * @throws NumberFormatException if a conversion routed through the target type's string parser cannot parse
      *         the source's string form; the message embeds only a bounded, escaped preview of that form, as
      *         every other parse failure reported by this class does
-     * @throws ArithmeticException if the conversion to an integer target type would overflow, including a
+     * @throws ArithmeticException if the conversion to a bounded integer target type (such as {@code byte}/{@code short}/
+     *         {@code int}/{@code long} or a bounded integer {@code Number} handler like {@code AtomicInteger}) would overflow, including a
      *         {@code NaN}/{@code ±Infinity} input; or if a {@code NaN}/{@code ±Infinity} value is converted to a
      *         {@code BigInteger} or {@code BigDecimal} target (a {@code float}/{@code double} target saturates to
      *         {@code ±Infinity} instead of throwing); or if a {@code BigInteger} result exceeds the JDK
@@ -1675,6 +1694,7 @@ public final class Numbers {
      * @see #convert(Number, Class, Number)
      * @see com.landawn.abacus.type.Type
      */
+    @MayReturnNull
     public static <T extends Number> T convert(final Number value, final Type<? extends T> targetType, final T defaultValue)
             throws IllegalArgumentException, NumberFormatException, ArithmeticException {
         N.checkArgNotNull(targetType, cs.targetType);
@@ -2336,7 +2356,7 @@ public final class Numbers {
      * {@link Strings#findFirstDouble(String)} to obtain the matched text instead.</p>
      *
      * <p>This method searches through the provided string to find the first occurrence of a double value.
-     * It uses a regular expression pattern to identify decimal number patterns. If no double value is found
+     * It scans ASCII decimal number tokens. If no double value is found
      * in the string, an empty OptionalDouble is returned.</p>
      *
      * <p>The underlying pattern ({@link RegExUtil#NUMBER_FINDER}) matches an optional sign, then
@@ -2392,7 +2412,7 @@ public final class Numbers {
      * {@link Strings#findFirstDouble(String, boolean)} to obtain the matched text instead.</p>
      *
      * <p>This method searches through the provided string to find the first occurrence of a double value.
-     * It uses a regular expression pattern to identify decimal number patterns. If {@code allowScientificNotation}
+     * It scans ASCII decimal number tokens. If {@code allowScientificNotation}
      * is set to {@code true}, it will also consider scientific notation (e.g., {@code 1.23e10}) as valid double values.
      * If no double value is found in the string, an empty OptionalDouble is returned.</p>
      *
@@ -2452,19 +2472,10 @@ public final class Numbers {
             return u.OptionalDouble.empty();
         }
 
-        final Matcher matcher = (allowScientificNotation ? RegExUtil.SCIENTIFIC_NUMBER_FINDER : RegExUtil.NUMBER_FINDER).matcher(str);
+        final long span = firstDoubleTokenSpan(str, allowScientificNotation);
 
-        if (matcher.find()) {
-            final int start = matcher.start(1);
-            final int end = matcher.end(1);
-
-            if (end - start > MAX_FLOATING_POINT_TOKEN_LENGTH) {
-                // A token that is present but unrepresentable is an error, not an absence -- the same rule
-                // extractFirstInt/extractFirstLong apply to an out-of-range digit run.
-                throw floatingPointTokenTooLong(str, start, end, "Double");
-            }
-
-            return u.OptionalDouble.of(Double.parseDouble(str.substring(start, end)));
+        if (span >= 0) {
+            return u.OptionalDouble.of(parseExtractedDouble(str, (int) (span >>> 32), (int) span));
         }
 
         return u.OptionalDouble.empty();
@@ -2477,7 +2488,7 @@ public final class Numbers {
      * {@link Strings#findFirstDouble(String)} to obtain the matched text instead.</p>
      *
      * <p>This method searches through the provided string to find the first occurrence of a double value.
-     * It uses a regular expression pattern to identify decimal number patterns. If no double value is found
+     * It scans ASCII decimal number tokens. If no double value is found
      * in the string, the specified default value is returned.</p>
      *
      * <p>The underlying pattern ({@link RegExUtil#NUMBER_FINDER}) matches an optional sign, then
@@ -2534,7 +2545,7 @@ public final class Numbers {
      * {@link Strings#findFirstDouble(String, boolean)} to obtain the matched text instead.</p>
      *
      * <p>This method searches through the provided string to find the first occurrence of a double value.
-     * It uses a regular expression pattern to identify decimal number patterns. If {@code allowScientificNotation}
+     * It scans ASCII decimal number tokens. If {@code allowScientificNotation}
      * is set to {@code true}, it will also consider scientific notation (e.g., {@code 1.23e10}) as valid double values.
      * If no double value is found in the string, the specified default value is returned.</p>
      *
@@ -2596,21 +2607,66 @@ public final class Numbers {
             return defaultValue;
         }
 
-        final Matcher matcher = (allowScientificNotation ? RegExUtil.SCIENTIFIC_NUMBER_FINDER : RegExUtil.NUMBER_FINDER).matcher(str);
+        final long span = firstDoubleTokenSpan(str, allowScientificNotation);
 
-        if (matcher.find()) {
-            final int start = matcher.start(1);
-            final int end = matcher.end(1);
-
-            if (end - start > MAX_FLOATING_POINT_TOKEN_LENGTH) {
-                // defaultValue covers "no token found" only, exactly as in extractFirstIntOrElse.
-                throw floatingPointTokenTooLong(str, start, end, "Double");
-            }
-
-            return Double.parseDouble(str.substring(start, end));
+        if (span >= 0) {
+            return parseExtractedDouble(str, (int) (span >>> 32), (int) span);
         }
 
         return defaultValue;
+    }
+
+    /**
+     * Finds the first {@link RegExUtil#NUMBER_FINDER} (or {@link RegExUtil#SCIENTIFIC_NUMBER_FINDER}) token;
+     * packs its start/end indexes without allocating a {@code Matcher}.
+     */
+    private static long firstDoubleTokenSpan(final String str, final boolean allowScientificNotation) {
+        final int length = str.length();
+
+        for (int pos = 0; pos < length; pos++) {
+            final char ch = str.charAt(pos);
+            int end;
+
+            if (ch >= '0' && ch <= '9') {
+                end = decimalDigitsEnd(str, pos + 1, length);
+
+                if (end < length && str.charAt(end) == '.') {
+                    end = decimalDigitsEnd(str, end + 1, length);
+                }
+            } else if (ch == '.' && pos + 1 < length && str.charAt(pos + 1) >= '0' && str.charAt(pos + 1) <= '9') {
+                end = decimalDigitsEnd(str, pos + 2, length);
+            } else {
+                continue;
+            }
+
+            final int start = pos > 0 && (str.charAt(pos - 1) == '+' || str.charAt(pos - 1) == '-') ? pos - 1 : pos;
+
+            if (allowScientificNotation && end < length && (str.charAt(end) == 'e' || str.charAt(end) == 'E')) {
+                int expPos = end + 1;
+
+                if (expPos < length && (str.charAt(expPos) == '+' || str.charAt(expPos) == '-')) {
+                    expPos++;
+                }
+
+                if (expPos < length && str.charAt(expPos) >= '0' && str.charAt(expPos) <= '9') {
+                    end = decimalDigitsEnd(str, expPos + 1, length);
+                }
+            }
+
+            return ((long) start << 32) | end;
+        }
+
+        return -1;
+    }
+
+    private static double parseExtractedDouble(final String source, final int start, final int end) throws NumberFormatException {
+        if (end - start > MAX_FLOATING_POINT_TOKEN_LENGTH) {
+            // A token that is present but unrepresentable is an error, not an absence -- the same rule
+            // extractFirstInt/extractFirstLong apply to an out-of-range digit run.
+            throw floatingPointTokenTooLong(source, start, end, "Double");
+        }
+
+        return Double.parseDouble(source.substring(start, end));
     }
 
     // PLAIN_DECIMAL, not the DECIMAL_FIRST grammar the to*(String) parsers use: the token handed to these two
@@ -3623,7 +3679,7 @@ public final class Numbers {
      *
      * <p><b>By design:</b> {@code defaultValue} applies only to {@code null} or empty input. A malformed string
      * still throws {@code NumberFormatException} and an out-of-range value still throws {@code ArithmeticException}.
-     * This is a missing-input fallback, not a parse-failure fallback.</p>
+     * This is a missing-input fallback, not a parse-failure fallback (see {@link #parseIntOrElse(String, int)}).</p>
      *
      * <p><b>By design:</b> a string must be an integer token. {@code "12.9"} throws {@code NumberFormatException},
      * and so does {@code " 12"}: surrounding whitespace is not trimmed (unlike
@@ -3640,6 +3696,7 @@ public final class Numbers {
      * @see #toInt(Object)
      * @see #toInt(Object, int)
      * @see #decodeInteger(String)
+     * @see #parseIntOrElse(String, int)
      * @see #isParsable(String)
      * @see Integer#parseInt(String)
      */
@@ -3747,6 +3804,23 @@ public final class Numbers {
      *         is outside {@code [min, max]}
      */
     private static long toLongWithinRange(final Number num, final long min, final long max, final String typeName) throws ArithmeticException {
+        if (num instanceof Integer || num instanceof Long || num instanceof Short || num instanceof Byte) {
+            final long lng = num.longValue();
+
+            if (lng < min || lng > max) {
+                throw numberOverflow(typeName, num);
+            }
+
+            return lng;
+        }
+
+        if (num instanceof Double || num instanceof Float) {
+            // Truncate toward zero (JLS narrowing) and range-check the integer part: a fractional value whose
+            // truncation fits converts (e.g. 127.9 -> byte 127). Reject values outside the long conversion
+            // interval before the narrowing cast, which would otherwise silently saturate at Long.MIN/MAX_VALUE.
+            return doubleToLongWithinRange(num, num.doubleValue(), min, max, typeName, null);
+        }
+
         if (num instanceof BigInteger) {
             final BigInteger bi = (BigInteger) num;
             final BigInteger minValue;
@@ -3800,23 +3874,6 @@ public final class Numbers {
             }
 
             return bd.longValue();
-        }
-
-        if (num instanceof Float || num instanceof Double) {
-            // Truncate toward zero (JLS narrowing) and range-check the integer part: a fractional value whose
-            // truncation fits converts (e.g. 127.9 -> byte 127). Reject values outside the long conversion
-            // interval before the narrowing cast, which would otherwise silently saturate at Long.MIN/MAX_VALUE.
-            return doubleToLongWithinRange(num, num.doubleValue(), min, max, typeName, null);
-        }
-
-        if (num instanceof Byte || num instanceof Short || num instanceof Integer || num instanceof Long) {
-            final long lng = num.longValue();
-
-            if (lng < min || lng > max) {
-                throw numberOverflow(typeName, num);
-            }
-
-            return lng;
         }
 
         return unknownNumberToLongWithinRange(num, min, max, typeName);
@@ -3992,7 +4049,7 @@ public final class Numbers {
      * {@link #parseBigDecimalQuietly(String)}, so no target can decide differently from another. The two
      * conditions beyond the grammar are {@code BigDecimal}'s own: at most
      * {@value #MAX_DECIMAL_TEXT_EXPONENT_DIGITS} significant exponent digits, and an effective scale
-     * ({@code fraction digits - exponent}) within the {@code int} range.
+     * ({@code fraction digits - exponent}) within the {@code int} range.</p>
      *
      * <p>Whitespace is not trimmed, deliberately: this text is a {@code Number}'s own rendering, and the
      * integral recovery has never trimmed either.</p>
@@ -4455,7 +4512,7 @@ public final class Numbers {
      *
      * <p><b>By design:</b> {@code defaultValue} applies only to {@code null} or empty input. A malformed string
      * still throws {@code NumberFormatException} and an out-of-range value still throws {@code ArithmeticException}.
-     * This is a missing-input fallback, not a parse-failure fallback.</p>
+     * This is a missing-input fallback, not a parse-failure fallback (see {@link #parseLongOrElse(String, long)}).</p>
      *
      * <p><b>By design:</b> a string must be an integer token. {@code "12.9"} throws {@code NumberFormatException},
      * and so does {@code " 12"}: surrounding whitespace is not trimmed (unlike
@@ -4472,6 +4529,7 @@ public final class Numbers {
      * @see #toLong(Object)
      * @see #toLong(Object, long)
      * @see #decodeLong(String)
+     * @see #parseLongOrElse(String, long)
      * @see #isParsable(String)
      * @see Long#parseLong(String)
      */
@@ -4545,6 +4603,10 @@ public final class Numbers {
 
         if (obj instanceof Long) {
             return ((Long) obj);
+        }
+
+        if (obj instanceof Integer || obj instanceof Short || obj instanceof Byte) {
+            return ((Number) obj).longValue();
         }
 
         if (obj instanceof Number) {
@@ -4627,11 +4689,11 @@ public final class Numbers {
      * Numbers.toFloat((Object) "abc");                       // throws NumberFormatException
      * }</pre>
      *
-     * <p><b>Note:</b> every {@code Number} &mdash; the primitive wrappers, {@code Double},
+     * <p><b>Note:</b> every {@code Number} &mdash; the primitive wrappers,
      * {@code BigInteger}, {@code BigDecimal}, and any other subtype such as {@code AtomicInteger} or a custom
      * one &mdash; delegates to {@link Number#floatValue()}. For the standard numeric types, overflow
      * after rounding yields {@code Float.POSITIVE_INFINITY} or {@code Float.NEGATIVE_INFINITY},
-     * and a {@code Float} {@code NaN} stays {@code NaN} (a {@code BigInteger} or
+     * and a {@code Float} or {@code Double} {@code NaN} stays {@code NaN} (a {@code BigInteger} or
      * {@code BigDecimal} is never {@code NaN}). Unlike the integer {@code to*} family, an unrecognized
      * {@code Number} subtype is <em>not</em> re-read from its string form here; its own {@code floatValue()}
      * is taken at face value, including any exception it throws. {@link #convert(Number, Class)}
@@ -4722,11 +4784,11 @@ public final class Numbers {
      * Numbers.toFloat((Object) "abc", 0.0f);                       // throws NumberFormatException
      * }</pre>
      *
-     * <p><b>Note:</b> every {@code Number} &mdash; the primitive wrappers, {@code Double},
+     * <p><b>Note:</b> every {@code Number} &mdash; the primitive wrappers,
      * {@code BigInteger}, {@code BigDecimal}, and any other subtype such as {@code AtomicInteger} or a custom
      * one &mdash; delegates to {@link Number#floatValue()}. For the standard numeric types, overflow
      * after rounding yields {@code Float.POSITIVE_INFINITY} or {@code Float.NEGATIVE_INFINITY},
-     * and a {@code Float} {@code NaN} stays {@code NaN} (a {@code BigInteger} or
+     * and a {@code Float} or {@code Double} {@code NaN} stays {@code NaN} (a {@code BigInteger} or
      * {@code BigDecimal} is never {@code NaN}). Unlike the integer {@code to*} family, an unrecognized
      * {@code Number} subtype is <em>not</em> re-read from its string form here; its own {@code floatValue()}
      * is taken at face value, including any exception it throws. {@link #convert(Number, Class)}
@@ -5695,7 +5757,7 @@ public final class Numbers {
      *       rejected by {@code isParsable}.</li>
      * </ul>
      *
-     * <table border="1">
+     * <table>
      *   <caption>{@code isCreatable} vs {@code isParsable} vs {@code Strings.isNumeric}</caption>
      *   <tr><th>Input</th><th>{@code isCreatable}</th><th>{@code isParsable}</th><th>{@code Strings.isNumeric}</th><th>Reason</th></tr>
      *   <tr><td>{@code "123"}</td><td>{@code true}</td><td>{@code true}</td><td>{@code true}</td><td>plain non-negative integer</td></tr>
@@ -6497,40 +6559,44 @@ public final class Numbers {
         }
 
         boolean foundSignificandDigit = false;
-        boolean hasDecimalPoint = false;
-        boolean hasExponent = false;
+        boolean hasNonZeroSignificandDigit = false;
+        int decimalPointIndex = -1;
+        int exponentIndex = -1;
         boolean foundExponentDigit = false;
 
         for (int i = tokenStart; i < length; i++) {
             ch = str.charAt(i);
 
             if (ch >= '0' && ch <= '9') {
-                if (hasExponent) {
+                if (exponentIndex >= 0) {
                     foundExponentDigit = true;
                 } else {
                     foundSignificandDigit = true;
+                    if (ch != '0') {
+                        hasNonZeroSignificandDigit = true;
+                    }
                 }
                 continue;
             }
 
             if (ch == '.') {
-                if (hasDecimalPoint || hasExponent) {
+                if (decimalPointIndex >= 0 || exponentIndex >= 0) {
                     return i;
                 }
-                hasDecimalPoint = true;
+                decimalPointIndex = i;
                 continue;
             }
 
             if (ch == 'e' || ch == 'E') {
-                if (hasExponent || !foundSignificandDigit) {
+                if (exponentIndex >= 0 || !foundSignificandDigit) {
                     return i;
                 }
-                hasExponent = true;
+                exponentIndex = i;
                 continue;
             }
 
             if (ch == '+' || ch == '-') {
-                if (!hasExponent || foundExponentDigit || str.charAt(i - 1) != 'e' && str.charAt(i - 1) != 'E') {
+                if (exponentIndex < 0 || foundExponentDigit || i != exponentIndex + 1) {
                     return i;
                 }
                 continue;
@@ -6543,11 +6609,11 @@ public final class Numbers {
                 if (!foundSignificandDigit) {
                     return CREATABLE_NO_DIGITS;
                 }
-                if (hasExponent) {
+                if (exponentIndex >= 0) {
                     if (!foundExponentDigit) {
                         return CREATABLE_NO_DIGITS;
                     }
-                    if (!isBigDecimalScaleInRange(str)) {
+                    if (!isBigDecimalScaleInRange(str, decimalPointIndex, exponentIndex, hasNonZeroSignificandDigit)) {
                         return CREATABLE_SCALE_OUT_OF_RANGE;
                     }
                 }
@@ -6561,7 +6627,7 @@ public final class Numbers {
                 if (!foundSignificandDigit) {
                     return CREATABLE_NO_DIGITS;
                 }
-                if (hasDecimalPoint || hasExponent) {
+                if (decimalPointIndex >= 0 || exponentIndex >= 0) {
                     // An integral suffix cannot follow a decimal point or an exponent.
                     return i;
                 }
@@ -6576,14 +6642,14 @@ public final class Numbers {
             return CREATABLE_NO_DIGITS;
         }
 
-        if (hasExponent) {
+        if (exponentIndex >= 0) {
             if (!foundExponentDigit) {
                 return CREATABLE_NO_DIGITS;
             }
-            return isBigDecimalScaleInRange(str) ? CREATABLE_VALID : CREATABLE_SCALE_OUT_OF_RANGE;
+            return isBigDecimalScaleInRange(str, decimalPointIndex, exponentIndex, hasNonZeroSignificandDigit) ? CREATABLE_VALID : CREATABLE_SCALE_OUT_OF_RANGE;
         }
 
-        if (hasDecimalPoint) {
+        if (decimalPointIndex >= 0) {
             return CREATABLE_VALID;
         }
 
@@ -6633,9 +6699,9 @@ public final class Numbers {
 
     /**
      * Returns {@code true} if a decimal-form token has a non-zero digit in its significand, i.e. before any
-     * {@code e}/{@code E}. Index-based on purpose: {@link #createNumberAfterQuickCheck(String)} asks this for
-     * every decimal token that a JDK parser reduced to zero, and {@link #isBigDecimalScaleInRange(String)} for
-     * every exponent token, so it must not allocate mantissa/fraction substrings to answer.
+     * {@code e}/{@code E}. Index-based on purpose: {@link #createNumberAfterQuickCheck(String)} and
+     * {@link #createFloatingAfterTypeSuffix(String, boolean)} ask this for decimal tokens that a JDK parser
+     * reduced to zero, so it must not allocate mantissa/fraction substrings to answer.
      *
      * @param str a token with no hexadecimal digits (already accepted by {@link #scanCreatable(String)})
      * @return {@code true} if a digit {@code 1}-{@code 9} occurs before the exponent marker
@@ -6656,22 +6722,8 @@ public final class Numbers {
         return false;
     }
 
-    private static boolean isBigDecimalScaleInRange(final String str) {
-        int e = -1;
-        int decimalPoint = -1;
-
-        for (int i = 0, n = str.length(); i < n; i++) {
-            final char ch = str.charAt(i);
-
-            if (ch == '.') {
-                decimalPoint = i;
-            } else if (ch == 'e' || ch == 'E') {
-                e = i;
-                break;
-            }
-        }
-
-        if (e < 0 || !hasNonZeroSignificandDigit(str)) {
+    private static boolean isBigDecimalScaleInRange(final String str, final int decimalPoint, final int e, final boolean hasNonZeroSignificandDigit) {
+        if (!hasNonZeroSignificandDigit) {
             return true;
         }
 
@@ -6780,7 +6832,7 @@ public final class Numbers {
      *       rejected by {@code isParsable}.</li>
      * </ul>
      *
-     * <table border="1">
+     * <table>
      *   <caption>{@code isCreatable} vs {@code isParsable} vs {@code Strings.isNumeric}</caption>
      *   <tr><th>Input</th><th>{@code isCreatable}</th><th>{@code isParsable}</th><th>{@code Strings.isNumeric}</th><th>Reason</th></tr>
      *   <tr><td>{@code "123"}</td><td>{@code true}</td><td>{@code true}</td><td>{@code true}</td><td>plain non-negative integer</td></tr>
@@ -7035,9 +7087,9 @@ public final class Numbers {
         }
 
         try {
-            final Double d = Double.valueOf(str);
+            final double d = Double.parseDouble(str);
 
-            if (d.isInfinite() || (d.doubleValue() == 0.0d && hasNonZeroSignificandDigit(str))) {
+            if (Double.isInfinite(d) || (d == 0.0d && hasNonZeroSignificandDigit(str))) {
                 return parseBigDecimal(str);
             }
 
@@ -7304,7 +7356,7 @@ public final class Numbers {
             case 4:
             case 9:
                 final long tst = (long) Math.sqrt(n);
-                return tst * tst == n || (tst + 1) * (tst + 1) == n;
+                return tst * tst == n;
 
             default:
                 return false;
@@ -7316,9 +7368,9 @@ public final class Numbers {
      *
      * <p>A perfect square is a non-negative integer that can be expressed as {@code n = k * k} for some integer
      * {@code k}. This overload completes the {@code int}/{@code long}/{@code BigInteger} family and supports
-     * arbitrary-precision values; a value that is not a square modulo 16 is rejected from its lowest bits,
-     * otherwise it takes the exact integer square root and squares it back, so the answer is exact at every
-     * magnitude (no floating-point estimate is involved).</p>
+     * arbitrary-precision values. Values that fit in a {@code long} delegate to {@link #isPerfectSquare(long)};
+     * larger values reject non-squares modulo 16 from their lowest bits before taking the exact integer square
+     * root and squaring it back.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7349,6 +7401,10 @@ public final class Numbers {
             return false;
         }
 
+        if (fitsInLong(n)) {
+            return isPerfectSquare(n.longValue());
+        }
+
         // Cheap residue filter, as in the int/long overloads: a square is 0, 1, 4 or 9 modulo 16, so three
         // in four non-squares are rejected from the lowest bits without the costly exact square root.
         // intValue() yields the low 32 bits of the (non-negative) value without allocating.
@@ -7364,8 +7420,9 @@ public final class Numbers {
         }
 
         final BigInteger root = n.sqrt();
+        final int rootInt = root.intValue();
 
-        return root.multiply(root).equals(n);
+        return (rootInt * rootInt == n.intValue()) && root.multiply(root).equals(n);
     }
 
     /**
@@ -7663,11 +7720,11 @@ public final class Numbers {
     /**
      * Returns the base 2 logarithm of a double value.
      *
-     * <p>Special cases:
+     * <p>Special cases:</p>
      * <ul>
-     * <li>If {@code x} is NaN or less than zero, the result is NaN.
-     * <li>If {@code x} is positive infinity, the result is positive infinity.
-     * <li>If {@code x} is positive or negative zero, the result is negative infinity.
+     * <li>If {@code x} is NaN or less than zero, the result is NaN.</li>
+     * <li>If {@code x} is positive infinity, the result is positive infinity.</li>
+     * <li>If {@code x} is positive or negative zero, the result is negative infinity.</li>
      * </ul>
      *
      * <p>This method computes {@code Math.log(x) / Math.log(2)}. The result is <em>not</em> exact at every power
@@ -7675,10 +7732,10 @@ public final class Numbers {
      * {@code log2(0x1p29)} evaluates to {@code 29.000000000000004} and {@code log2(0x1p-1066)} to
      * {@code -1066.0000000000002} (a little over a fifth of all powers of two are affected on current JDKs).
      * At such a power of two one of {@code Math.floor}/{@code Math.ceil} is off by one ({@code Math.ceil} for
-     * {@code 0x1p29}, {@code Math.floor} for {@code 0x1p-1066}).
+     * {@code 0x1p29}, {@code Math.floor} for {@code 0x1p-1066}).</p>
      *
      * <p>If the result of this method will be immediately rounded to an {@code int},
-     * use {@link #log2(double, RoundingMode)}, which applies the requested rounding to the exact logarithm.
+     * use {@link #log2(double, RoundingMode)}, which applies the requested rounding to the exact logarithm.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7712,7 +7769,7 @@ public final class Numbers {
      * {@code int}.
      *
      * <p>This method determines the integer result from the value's exponent and significand instead
-     * of rounding the approximation returned by {@link #log2(double)}.
+     * of rounding the approximation returned by {@link #log2(double)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7828,6 +7885,9 @@ public final class Numbers {
     public static int log2(final BigInteger x, final RoundingMode mode) throws IllegalArgumentException, ArithmeticException {
         checkPositive(N.checkArgNotNull(x, cs.x), cs.x);
         N.checkArgNotNull(mode, cs.mode);
+        if (fitsInLong(x)) {
+            return log2(x.longValue(), mode);
+        }
         final int logFloor = x.bitLength() - 1;
         switch (mode) {
             case UNNECESSARY:
@@ -8080,44 +8140,50 @@ public final class Numbers {
         N.checkArgument(x > 0.0 && isFinite(x), "x must be positive and finite");
         N.checkArgNotNull(mode, cs.mode);
 
-        if (mode != RoundingMode.UNNECESSARY) {
-            final double estimate = Math.log10(x);
-            // Math.log10 is accurate to one ulp. Four ulps conservatively cover spacing changes and
-            // the boundary-distance calculation; ambiguous estimates retain the exact path below.
-            final double margin = 4 * Math.ulp(estimate);
+        if (mode == RoundingMode.UNNECESSARY) {
+            final int power = x >= 1.0 && x <= EXACT_DOUBLE_POWERS_OF_TEN[EXACT_DOUBLE_POWERS_OF_TEN.length - 1]
+                    ? Arrays.binarySearch(EXACT_DOUBLE_POWERS_OF_TEN, x)
+                    : -1;
+            checkRoundingUnnecessary(power >= 0);
+            return power;
+        }
 
-            if (Math.abs(estimate - Math.rint(estimate)) > margin) {
-                final int floor = (int) Math.floor(estimate);
+        final double estimate = Math.log10(x);
+        // Math.log10 is accurate to one ulp. Four ulps conservatively cover spacing changes and
+        // the boundary-distance calculation; ambiguous estimates retain the exact path below.
+        final double margin = 4 * Math.ulp(estimate);
 
-                switch (mode) {
-                    case FLOOR:
-                        return floor;
-                    case CEILING:
-                        return floor + 1;
-                    case DOWN:
-                        return estimate < 0 ? floor + 1 : floor;
-                    case UP:
-                        return estimate < 0 ? floor : floor + 1;
-                    case HALF_DOWN, HALF_UP, HALF_EVEN:
-                        final double half = floor + 0.5;
+        if (Math.abs(estimate - Math.rint(estimate)) > margin) {
+            final int floor = (int) Math.floor(estimate);
 
-                        if (Math.abs(estimate - half) > margin) {
-                            return estimate < half ? floor : floor + 1;
-                        }
+            switch (mode) {
+                case FLOOR:
+                    return floor;
+                case CEILING:
+                    return floor + 1;
+                case DOWN:
+                    return estimate < 0 ? floor + 1 : floor;
+                case UP:
+                    return estimate < 0 ? floor : floor + 1;
+                case HALF_DOWN, HALF_UP, HALF_EVEN:
+                    final double half = floor + 0.5;
 
-                        break;
-                    default:
-                        throw new AssertionError();
-                }
+                    if (Math.abs(estimate - half) > margin) {
+                        return estimate < half ? floor : floor + 1;
+                    }
+
+                    break;
+                default:
+                    throw new AssertionError();
             }
+        }
 
-            // Exact powers are intentionally inside the ambiguity interval. A table equality decides
-            // them without constructing the exact decimal expansion; nearby doubles still fall through.
-            final int power = (int) estimate;
+        // Exact powers are intentionally inside the ambiguity interval. A table equality decides
+        // them without constructing the exact decimal expansion; nearby doubles still fall through.
+        final int power = (int) estimate;
 
-            if (power >= 0 && power < EXACT_DOUBLE_POWERS_OF_TEN.length && x == EXACT_DOUBLE_POWERS_OF_TEN[power]) {
-                return power;
-            }
+        if (power >= 0 && power < EXACT_DOUBLE_POWERS_OF_TEN.length && x == EXACT_DOUBLE_POWERS_OF_TEN[power]) {
+            return power;
         }
 
         // BigDecimal(double) captures the exact binary floating-point value. Its decimal value lies in
@@ -8225,15 +8291,20 @@ public final class Numbers {
                 approxPow = approxPow.divide(BigInteger.TEN);
                 approxCmp = approxPow.compareTo(x);
             } while (approxCmp > 0);
-        } else {
-            BigInteger nextPow = BigInteger.TEN.multiply(approxPow);
-            int nextCmp = nextPow.compareTo(x);
-            while (nextCmp <= 0) {
+        } else if (approxCmp < 0) {
+            // 10 * approxPow has at least approxPow.bitLength() + 3 bits; guard against overflowing
+            // BigInteger's 2^31 - 1 bit limit at 10^646_456_992 (bitLength == Integer.MAX_VALUE - 3).
+            while (approxCmp < 0 && x.bitLength() - approxPow.bitLength() >= 3 && approxPow.bitLength() <= Integer.MAX_VALUE - 4) {
+                final BigInteger nextPow = BigInteger.TEN.multiply(approxPow);
+                final int nextCmp = nextPow.compareTo(x);
+
+                if (nextCmp > 0) {
+                    break;
+                }
+
                 approxLog10++;
                 approxPow = nextPow;
                 approxCmp = nextCmp;
-                nextPow = BigInteger.TEN.multiply(approxPow);
-                nextCmp = nextPow.compareTo(x);
             }
         }
 
@@ -8251,11 +8322,36 @@ public final class Numbers {
 
             case CEILING:
             case UP:
-                return floorPow.equals(x) ? floorLog : floorLog + 1;
+                return floorCmp == 0 ? floorLog : floorLog + 1;
 
             case HALF_DOWN:
             case HALF_UP:
             case HALF_EVEN:
+                if (floorCmp == 0) {
+                    return floorLog;
+                }
+
+                // Avoid full-width O(n^1.585) squaring (and overflow past 2^30 bits) unless x's
+                // leading-bit interval straddles sqrt(10) * floorPow.
+                final int xBits = x.bitLength();
+                final int pBits = floorPow.bitLength();
+
+                if (xBits <= pBits) {
+                    return floorLog;
+                } else if (xBits >= pBits + 3) {
+                    return floorLog + 1;
+                }
+
+                final int shift = pBits - 28;
+                final long pHi = floorPow.shiftRight(shift).longValue();
+                final long xHi = x.shiftRight(shift).longValue();
+
+                if ((xHi + 1) * (xHi + 1) <= 10L * pHi * pHi) {
+                    return floorLog;
+                } else if (xHi * xHi >= 10L * (pHi + 1) * (pHi + 1)) {
+                    return floorLog + 1;
+                }
+
                 // Since sqrt(10) is irrational, log10(x) - floorLog can never be exactly 0.5
                 final BigInteger x2 = x.pow(2);
                 final BigInteger halfPowerSquared = floorPow.pow(2).multiply(BigInteger.TEN);
@@ -8375,7 +8471,12 @@ public final class Numbers {
      */
     public static BigInteger ceilingPowerOfTwo(final BigInteger x) throws IllegalArgumentException, ArithmeticException {
         final int exponent = log2(x, RoundingMode.CEILING);
-        return x.getClass() == BigInteger.class && exponent == x.bitLength() - 1 ? x : BigInteger.ZERO.setBit(exponent);
+
+        if (exponent == Integer.MAX_VALUE) {
+            throw new ArithmeticException("ceilingPowerOfTwo(x) overflow: the result exceeds the supported BigInteger magnitude");
+        }
+
+        return x.getClass() == BigInteger.class && exponent == x.bitLength() - 1 ? x : BigInteger.ONE.shiftLeft(exponent);
     }
 
     /**
@@ -8469,7 +8570,7 @@ public final class Numbers {
      * Returns the square root of {@code x}, rounded with the specified rounding mode.
      *
      * <p>This method computes the integer square root of a non-negative integer value,
-     * applying the specified rounding mode to handle non-perfect squares.
+     * applying the specified rounding mode to handle non-perfect squares.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8543,7 +8644,7 @@ public final class Numbers {
      * Returns the square root of {@code x}, rounded with the specified rounding mode.
      *
      * <p>This method computes the integer square root of a non-negative long value,
-     * applying the specified rounding mode to handle non-perfect squares.
+     * applying the specified rounding mode to handle non-perfect squares.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8643,7 +8744,7 @@ public final class Numbers {
      *
      * <p>This method computes the integer square root of a non-negative BigInteger value,
      * applying the specified rounding mode to handle non-perfect squares. This method supports
-     * arbitrary-precision arithmetic for very large values.
+     * arbitrary-precision arithmetic for very large values.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8677,37 +8778,34 @@ public final class Numbers {
      * @see #sqrt(int, RoundingMode)
      * @see #sqrt(long, RoundingMode)
      */
-    @SuppressFBWarnings("SF_SWITCH_FALLTHROUGH")
-    @SuppressWarnings("fallthrough")
     public static BigInteger sqrt(final BigInteger x, final RoundingMode mode) throws IllegalArgumentException, ArithmeticException {
         checkNonNegative(N.checkArgNotNull(x, cs.x), cs.x);
         N.checkArgNotNull(mode, cs.mode);
         if (fitsInLong(x)) {
             return BigInteger.valueOf(sqrt(x.longValue(), mode));
         }
-        final BigInteger sqrtFloor = x.sqrt();
+
         switch (mode) {
-            case UNNECESSARY:
-                checkRoundingUnnecessary(sqrtFloor.pow(2).equals(x)); // fall through
             case FLOOR:
             case DOWN:
-                return sqrtFloor;
+                return x.sqrt();
+            case UNNECESSARY: {
+                final BigInteger[] sr = x.sqrtAndRemainder();
+                checkRoundingUnnecessary(sr[1].signum() == 0);
+                return sr[0];
+            }
             case CEILING:
-            case UP:
-                final int sqrtFloorInt = sqrtFloor.intValue();
-                final boolean sqrtFloorIsExact = (sqrtFloorInt * sqrtFloorInt == x.intValue()) // fast check mod 2^32
-                        && sqrtFloor.pow(2).equals(x); // slow exact check
-                return sqrtFloorIsExact ? sqrtFloor : sqrtFloor.add(BigInteger.ONE);
+            case UP: {
+                final BigInteger[] sr = x.sqrtAndRemainder();
+                return sr[1].signum() == 0 ? sr[0] : sr[0].add(BigInteger.ONE);
+            }
             case HALF_DOWN:
             case HALF_UP:
-            case HALF_EVEN:
-                final BigInteger halfSquare = sqrtFloor.pow(2).add(sqrtFloor);
-                /*
-                 * We wish to test whether x <= (sqrtFloor + 0.5)^2 = halfSquare + 0.25. Since both x
-                 * and halfSquare are integers, this is equivalent to testing whether x <=
-                 * halfSquare.
-                 */
-                return (halfSquare.compareTo(x) >= 0) ? sqrtFloor : sqrtFloor.add(BigInteger.ONE);
+            case HALF_EVEN: {
+                final BigInteger[] sr = x.sqrtAndRemainder();
+                // x <= (s + 0.5)^2 = s^2 + s + 0.25 <=> s^2 + r <= s^2 + s <=> r <= s (all integers).
+                return sr[1].compareTo(sr[0]) <= 0 ? sr[0] : sr[0].add(BigInteger.ONE);
+            }
             default:
                 throw new AssertionError();
         }
@@ -8717,7 +8815,7 @@ public final class Numbers {
      * Returns the result of dividing {@code p} by {@code q}, rounding using the specified {@code RoundingMode}.
      *
      * <p>This method provides precise control over rounding behavior for integer division, supporting
-     * all standard rounding modes defined in {@link RoundingMode}.
+     * all standard rounding modes defined in {@link RoundingMode}.</p>
      *
      * <p><b>Guava difference:</b> {@code Integer.MIN_VALUE / -1} throws {@code ArithmeticException} under
      * every rounding mode (the quotient 2^31 overflows an int). Guava {@code IntMath.divide} silently
@@ -8818,7 +8916,7 @@ public final class Numbers {
      * Returns the result of dividing {@code p} by {@code q}, rounding using the specified {@code RoundingMode}.
      *
      * <p>This method provides precise control over rounding behavior for long integer division, supporting
-     * all standard rounding modes defined in {@link RoundingMode}.
+     * all standard rounding modes defined in {@link RoundingMode}.</p>
      *
      * <p><b>Guava difference:</b> {@code Long.MIN_VALUE / -1} throws {@code ArithmeticException} under
      * every rounding mode (the quotient 2^63 overflows a long). Guava {@code LongMath.divide} silently
@@ -8920,7 +9018,7 @@ public final class Numbers {
      * Returns the result of dividing {@code p} by {@code q}, rounding using the specified {@code RoundingMode}.
      *
      * <p>This method provides precise control over rounding behavior for arbitrary-precision integer division,
-     * supporting all standard rounding modes defined in {@link RoundingMode}.
+     * supporting all standard rounding modes defined in {@link RoundingMode}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9283,7 +9381,7 @@ public final class Numbers {
      * Numbers.lcm(46341, 46341 * 2 - 1);  // throws ArithmeticException (the product exceeds int range)
      * }</pre>
      *
-     * <p>Special cases:
+     * <p>Special cases:</p>
      * <ul>
      * <li>The invocations {@code Numbers.lcm(Integer.MIN_VALUE, n)} and {@code Numbers.lcm(n, Integer.MIN_VALUE)} throw
      * an {@code ArithmeticException} for every non-zero {@code n}, because once an operand is {@code -2^31} the true LCM
@@ -9345,7 +9443,7 @@ public final class Numbers {
      * Numbers.lcm(Long.MIN_VALUE, 2L);  // throws ArithmeticException (the true lcm is 2^63)
      * }</pre>
      *
-     * <p>Special cases:
+     * <p>Special cases:</p>
      * <ul>
      * <li>The invocations {@code Numbers.lcm(Long.MIN_VALUE, n)} and {@code Numbers.lcm(n, Long.MIN_VALUE)} throw an
      * {@code ArithmeticException} for every non-zero {@code n}, because once an operand is {@code -2^63} the true LCM is
@@ -9638,7 +9736,7 @@ public final class Numbers {
      *
      * <p>This method computes integer exponentiation with overflow checking. It throws an
      * {@code ArithmeticException} if the result cannot be represented as an {@code int}.
-     * Use {@link #saturatedPow(int, int)} to clamp at the integer bounds instead of throwing.
+     * Use {@link #saturatedPow(int, int)} to clamp at the integer bounds instead of throwing.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9710,7 +9808,7 @@ public final class Numbers {
      *
      * <p>This method computes long integer exponentiation with overflow checking. It throws an
      * {@code ArithmeticException} if the result cannot be represented as a {@code long}.
-     * Use {@link #saturatedPow(long, int)} to clamp at the long bounds instead of throwing.
+     * Use {@link #saturatedPow(long, int)} to clamp at the long bounds instead of throwing.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9784,7 +9882,7 @@ public final class Numbers {
      *
      * <p>This method performs addition with saturation arithmetic. If the true sum would exceed
      * {@code Integer.MAX_VALUE}, the method returns {@code Integer.MAX_VALUE}. If the true sum
-     * would be less than {@code Integer.MIN_VALUE}, the method returns {@code Integer.MIN_VALUE}.
+     * would be less than {@code Integer.MIN_VALUE}, the method returns {@code Integer.MIN_VALUE}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9814,7 +9912,7 @@ public final class Numbers {
      *
      * <p>This method performs addition with saturation arithmetic. If the true sum would exceed
      * {@code Long.MAX_VALUE}, the method returns {@code Long.MAX_VALUE}. If the true sum
-     * would be less than {@code Long.MIN_VALUE}, the method returns {@code Long.MIN_VALUE}.
+     * would be less than {@code Long.MIN_VALUE}, the method returns {@code Long.MIN_VALUE}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9850,7 +9948,7 @@ public final class Numbers {
      *
      * <p>This method performs subtraction with saturation arithmetic. If the true difference would exceed
      * {@code Integer.MAX_VALUE}, the method returns {@code Integer.MAX_VALUE}. If the true difference
-     * would be less than {@code Integer.MIN_VALUE}, the method returns {@code Integer.MIN_VALUE}.
+     * would be less than {@code Integer.MIN_VALUE}, the method returns {@code Integer.MIN_VALUE}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9880,7 +9978,7 @@ public final class Numbers {
      *
      * <p>This method performs subtraction with saturation arithmetic. If the true difference would exceed
      * {@code Long.MAX_VALUE}, the method returns {@code Long.MAX_VALUE}. If the true difference
-     * would be less than {@code Long.MIN_VALUE}, the method returns {@code Long.MIN_VALUE}.
+     * would be less than {@code Long.MIN_VALUE}, the method returns {@code Long.MIN_VALUE}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9916,7 +10014,7 @@ public final class Numbers {
      *
      * <p>This method performs multiplication with saturation arithmetic. If the true product would exceed
      * {@code Integer.MAX_VALUE}, the method returns {@code Integer.MAX_VALUE}. If the true product
-     * would be less than {@code Integer.MIN_VALUE}, the method returns {@code Integer.MIN_VALUE}.
+     * would be less than {@code Integer.MIN_VALUE}, the method returns {@code Integer.MIN_VALUE}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9946,7 +10044,7 @@ public final class Numbers {
      *
      * <p>This method performs multiplication with saturation arithmetic. If the true product would exceed
      * {@code Long.MAX_VALUE}, the method returns {@code Long.MAX_VALUE}. If the true product
-     * would be less than {@code Long.MIN_VALUE}, the method returns {@code Long.MIN_VALUE}.
+     * would be less than {@code Long.MIN_VALUE}, the method returns {@code Long.MIN_VALUE}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9997,10 +10095,10 @@ public final class Numbers {
      *
      * <p>This method computes integer exponentiation with saturation arithmetic. If the true result
      * would exceed {@code Integer.MAX_VALUE}, the method returns {@code Integer.MAX_VALUE}. If the
-     * true result would be less than {@code Integer.MIN_VALUE}, the method returns {@code Integer.MIN_VALUE}.
+     * true result would be less than {@code Integer.MIN_VALUE}, the method returns {@code Integer.MIN_VALUE}.</p>
      *
      * <p>This is useful when you want to avoid overflow but don't want to throw exceptions or use
-     * larger data types.
+     * larger data types.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -10076,10 +10174,10 @@ public final class Numbers {
      *
      * <p>This method computes long integer exponentiation with saturation arithmetic. If the true result
      * would exceed {@code Long.MAX_VALUE}, the method returns {@code Long.MAX_VALUE}. If the
-     * true result would be less than {@code Long.MIN_VALUE}, the method returns {@code Long.MIN_VALUE}.
+     * true result would be less than {@code Long.MIN_VALUE}, the method returns {@code Long.MIN_VALUE}.</p>
      *
      * <p>This is useful when you want to avoid overflow but don't want to throw exceptions or use
-     * larger data types like BigInteger.
+     * larger data types like BigInteger.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -10158,7 +10256,7 @@ public final class Numbers {
      * <p>This method casts a {@code long} value to an {@code int} with saturation. If the value
      * exceeds {@code Integer.MAX_VALUE}, the method returns {@code Integer.MAX_VALUE}. If the value
      * is less than {@code Integer.MIN_VALUE}, the method returns {@code Integer.MIN_VALUE}.
-     * Otherwise, the method returns the {@code long} value cast to an {@code int}.
+     * Otherwise, the method returns the {@code long} value cast to an {@code int}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -10300,7 +10398,10 @@ public final class Numbers {
         if (Float.isNaN(min) || Float.isNaN(max)) {
             throw new IllegalArgumentException("min (" + min + ") and max (" + max + ") must not be NaN");
         }
-        N.checkArgument(Float.compare(min, max) <= 0, "min (%s) must not be greater than max (%s)", min, max);
+        if (Float.compare(min, max) > 0) {
+            // Direct float concatenation avoids widening min/max to double in N.checkArgument (0.2f -> 0.20000000298023224).
+            throw new IllegalArgumentException("min (" + min + ") must not be greater than max (" + max + ")");
+        }
 
         return Math.min(max, Math.max(value, min));
     }
@@ -10353,9 +10454,9 @@ public final class Numbers {
      *
      * <p>The factorial function computes {@code n! = 1 * 2 * 3 * ... * n}. By convention,
      * {@code 0! = 1}. If the true result would exceed {@code Integer.MAX_VALUE}, this method
-     * returns {@code Integer.MAX_VALUE} instead.
+     * returns {@code Integer.MAX_VALUE} instead.</p>
      *
-     * <p>The largest value of {@code n} for which {@code n!} fits in an {@code int} is 12.
+     * <p>The largest value of {@code n} for which {@code n!} fits in an {@code int} is 12.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -10426,9 +10527,9 @@ public final class Numbers {
      *
      * <p>The factorial function computes {@code n! = 1 * 2 * 3 * ... * n}. By convention,
      * {@code 0! = 1}. If the true result would exceed {@code Long.MAX_VALUE}, this method
-     * returns {@code Long.MAX_VALUE} instead.
+     * returns {@code Long.MAX_VALUE} instead.</p>
      *
-     * <p>The largest value of {@code n} for which {@code n!} fits in a {@code long} is 20.
+     * <p>The largest value of {@code n} for which {@code n!} fits in a {@code long} is 20.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -10500,10 +10601,10 @@ public final class Numbers {
      *
      * <p>The factorial function computes {@code n! = 1 * 2 * 3 * ... * n}. By convention,
      * {@code 0! = 1}. If the true result would exceed {@code Double.MAX_VALUE}, this method
-     * returns {@code Double.POSITIVE_INFINITY}.
+     * returns {@code Double.POSITIVE_INFINITY}.</p>
      *
      * <p>The result is within 1 ulp of the true value, providing accurate floating-point
-     * approximations for factorial values.
+     * approximations for factorial values.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -10549,12 +10650,12 @@ public final class Numbers {
      *
      * <p>The factorial function computes {@code n! = 1 * 2 * 3 * ... * n}. By convention,
      * {@code 0! = 1}. This method supports arbitrary-precision computation and can handle
-     * very large values of {@code n}.
+     * very large values of {@code n}.</p>
      *
      * <p><b>Performance Note:</b> This method uses an efficient binary recursive algorithm with
      * balanced multiplies. It removes all factors of 2 from intermediate products and shifts them
      * back in at the end. The result takes <i>O(n log n)</i> space, so use cautiously for very
-     * large values of {@code n}.
+     * large values of {@code n}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -10615,10 +10716,10 @@ public final class Numbers {
         product >>= shift;
 
         // Use floor(log2(num)) + 1 to prevent overflow of multiplication.
-        int productBits = log2(product, FLOOR) + 1;
-        int bits = log2(startingNumber, FLOOR) + 1;
+        int productBits = Long.SIZE - Long.numberOfLeadingZeros(product);
+        int bits = Integer.SIZE - Integer.numberOfLeadingZeros(startingNumber);
         // Check for the next power of two boundary, to save us a CLZ operation.
-        int nextPowerOfTwo = 1 << (bits - 1);
+        long nextPowerOfTwo = 1L << bits;
 
         // Iteratively multiply the longs as big as they can go.
         for (long num = startingNumber; num <= n; num++) {
@@ -10636,11 +10737,12 @@ public final class Numbers {
             // If it doesn't fit in a long, then we store off the intermediate product.
             if (normalizedBits + productBits >= Long.SIZE) {
                 bignums.add(BigInteger.valueOf(product));
-                product = 1;
-                productBits = 0; //NOSONAR
+                product = normalizedNum;
+                productBits = normalizedBits;
+            } else {
+                product *= normalizedNum;
+                productBits = Long.SIZE - Long.numberOfLeadingZeros(product);
             }
-            product *= normalizedNum;
-            productBits = log2(product, FLOOR) + 1;
         }
         // Check for leftovers.
         if (product > 1) {
@@ -10718,7 +10820,7 @@ public final class Numbers {
      *
      * <p>The binomial coefficient represents the number of ways to choose {@code k} items from
      * {@code n} items without regard to order. It is calculated as {@code n! / (k! * (n-k)!)}.
-     * If the result would exceed {@code Integer.MAX_VALUE}, this method returns {@code Integer.MAX_VALUE}.
+     * If the result would exceed {@code Integer.MAX_VALUE}, this method returns {@code Integer.MAX_VALUE}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -10831,7 +10933,7 @@ public final class Numbers {
      *
      * <p>The binomial coefficient represents the number of ways to choose {@code k} items from
      * {@code n} items without regard to order. It is calculated as {@code n! / (k! * (n-k)!)}.
-     * If the result would exceed {@code Long.MAX_VALUE}, this method returns {@code Long.MAX_VALUE}.
+     * If the result would exceed {@code Long.MAX_VALUE}, this method returns {@code Long.MAX_VALUE}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -11037,10 +11139,10 @@ public final class Numbers {
      *
      * <p>The binomial coefficient represents the number of ways to choose {@code k} items from
      * {@code n} items without regard to order. It is calculated as {@code n! / (k! * (n-k)!)}.
-     * This method supports arbitrary-precision computation and can handle very large values.
+     * This method supports arbitrary-precision computation and can handle very large values.</p>
      *
      * <p><b>Performance Note:</b> The result can take as much as <i>O(k log n)</i> space. Use
-     * cautiously for very large values of {@code k} and {@code n}.
+     * cautiously for very large values of {@code k} and {@code n}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -11166,7 +11268,7 @@ public final class Numbers {
      * {@code values}.
      *
      * <p>If these values are a sample drawn from a population, this is also an unbiased estimator of
-     * the arithmetic mean of the population.
+     * the arithmetic mean of the population.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -11208,7 +11310,7 @@ public final class Numbers {
      * {@code values}.
      *
      * <p>If these values are a sample drawn from a population, this is also an unbiased estimator of
-     * the arithmetic mean of the population.
+     * the arithmetic mean of the population.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -11255,18 +11357,19 @@ public final class Numbers {
      * {@code values}.
      *
      * <p>If these values are a sample drawn from a population, this is also an unbiased estimator of
-     * the arithmetic mean of the population.
+     * the arithmetic mean of the population.</p>
      *
      * <p><b>Guarantee:</b> every input is finite (a non-finite one is rejected), and a running sum that leaves
      * the {@code double} range does not by itself make the result infinite: values of opposite sign still
      * cancel, so {@code mean(MAX_VALUE, MAX_VALUE, -MAX_VALUE)} is about {@code 5.99E307} where the naive
      * {@code (a + b + c) / 3} is {@code Infinity}. Because the exact mean of finite values always lies between
      * the smallest and the largest of them, the result is itself always finite. Compensated summation
-     * reduces accumulated rounding error in cases where a naive running total loses small terms, but it is
-     * not exact: a small term absorbed into a much larger running total that later values cancel can be
-     * lost entirely, so the result can depend on the order of the values &mdash;
-     * {@code mean(3.0, 1e300, -1e300)} is {@code 0.0}, whereas {@code mean(1e300, -1e300, 3.0)} is
-     * {@code 1.0}.</p>
+     * reduces accumulated rounding error in cases where a naive running total loses small terms, but below the
+     * exact-total threshold ({@code 2^960}) a single compensation word is not exact: a small term absorbed while
+     * both the running total and the compensation term are much larger in magnitude can be lost if those larger
+     * terms later cancel, so the result can depend on the order of the values &mdash;
+     * {@code mean(1e100, 1e40, 5.0, -1e100, -1e40)} is {@code 0.0}, whereas
+     * {@code mean(1e100, -1e100, 1e40, -1e40, 5.0)} is {@code 1.0}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -11296,13 +11399,34 @@ public final class Numbers {
         N.checkArgNotNull(values, cs.values);
         N.checkArgument(values.length > 0, "Cannot take mean of 0 values");
 
-        final KahanSummation summation = new KahanSummation();
+        double sum = 0d;
+        double correction = 0d;
 
         for (final double value : values) {
-            summation.add(checkFinite(value));
+            final double next = sum + value;
+
+            if (Math.abs(sum) >= Math.abs(value)) {
+                correction -= (sum - next) + value;
+            } else {
+                correction -= (value - next) + sum;
+            }
+
+            sum = next;
+
+            // Raw exponent >= 2^960 catches both KahanSummation.EXACT_TOTAL_THRESHOLD and NaN/Infinity (0x7FF).
+            if ((doubleToRawLongBits(value) & EXPONENT_MASK) >= EXACT_TOTAL_THRESHOLD_EXPONENT
+                    || (doubleToRawLongBits(sum) & EXPONENT_MASK) >= EXACT_TOTAL_THRESHOLD_EXPONENT) {
+                final KahanSummation summation = new KahanSummation();
+
+                for (final double v : values) {
+                    summation.add(checkFinite(v));
+                }
+
+                return summation.average().get();
+            }
         }
 
-        return summation.average().get();
+        return (sum - correction) / values.length;
     }
 
     /**
@@ -11908,23 +12032,23 @@ public final class Numbers {
      * Returns {@code true} if {@code a} and {@code b} are within {@code tolerance} of each other.
      *
      * <p>Technically speaking, this is equivalent to
-     * {@code Math.abs(a - b) <= tolerance || Float.valueOf(a).equals(Float.valueOf(b))}.
+     * {@code Math.abs(a - b) <= tolerance || Float.valueOf(a).equals(Float.valueOf(b))}.</p>
      *
-     * <p>Notable special cases include:
+     * <p>Notable special cases include:</p>
      * <ul>
-     * <li>All NaNs are fuzzily equal.
-     * <li>If {@code a == b}, then {@code a} and {@code b} are always fuzzily equal.
-     * <li>Positive and negative zero are always fuzzily equal.
+     * <li>All NaNs are fuzzily equal.</li>
+     * <li>If {@code a == b}, then {@code a} and {@code b} are always fuzzily equal.</li>
+     * <li>Positive and negative zero are always fuzzily equal.</li>
      * <li>If {@code tolerance} is zero, and neither {@code a} nor {@code b} is NaN, then {@code a}
-     *     and {@code b} are fuzzily equal if and only if {@code a == b}.
-     * <li>With {@link Float#POSITIVE_INFINITY} tolerance, all non-NaN values are fuzzily equal.
+     *     and {@code b} are fuzzily equal if and only if {@code a == b}.</li>
+     * <li>With {@link Float#POSITIVE_INFINITY} tolerance, all non-NaN values are fuzzily equal.</li>
      * <li>With finite tolerance, {@code Float.POSITIVE_INFINITY} and {@code
-     *     Float.NEGATIVE_INFINITY} are fuzzily equal only to themselves.
+     *     Float.NEGATIVE_INFINITY} are fuzzily equal only to themselves.</li>
      * </ul>
      *
      * <p>This is reflexive and symmetric, but <em>not</em> transitive, so it is <em>not</em> an
      * equivalence relation and <em>not</em> suitable for use in {@link Object#equals}
-     * implementations.
+     * implementations.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -11964,23 +12088,23 @@ public final class Numbers {
      * Returns {@code true} if {@code a} and {@code b} are within {@code tolerance} of each other.
      *
      * <p>Technically speaking, this is equivalent to
-     * {@code Math.abs(a - b) <= tolerance || Double.valueOf(a).equals(Double.valueOf(b))}.
+     * {@code Math.abs(a - b) <= tolerance || Double.valueOf(a).equals(Double.valueOf(b))}.</p>
      *
-     * <p>Notable special cases include:
+     * <p>Notable special cases include:</p>
      * <ul>
-     * <li>All NaNs are fuzzily equal.
-     * <li>If {@code a == b}, then {@code a} and {@code b} are always fuzzily equal.
-     * <li>Positive and negative zero are always fuzzily equal.
+     * <li>All NaNs are fuzzily equal.</li>
+     * <li>If {@code a == b}, then {@code a} and {@code b} are always fuzzily equal.</li>
+     * <li>Positive and negative zero are always fuzzily equal.</li>
      * <li>If {@code tolerance} is zero, and neither {@code a} nor {@code b} is NaN, then {@code a}
-     *     and {@code b} are fuzzily equal if and only if {@code a == b}.
-     * <li>With {@link Double#POSITIVE_INFINITY} tolerance, all non-NaN values are fuzzily equal.
+     *     and {@code b} are fuzzily equal if and only if {@code a == b}.</li>
+     * <li>With {@link Double#POSITIVE_INFINITY} tolerance, all non-NaN values are fuzzily equal.</li>
      * <li>With finite tolerance, {@code Double.POSITIVE_INFINITY} and {@code
-     *     Double.NEGATIVE_INFINITY} are fuzzily equal only to themselves.
+     *     Double.NEGATIVE_INFINITY} are fuzzily equal only to themselves.</li>
      * </ul>
      *
      * <p>This is reflexive and symmetric, but <em>not</em> transitive, so it is <em>not</em> an
      * equivalence relation and <em>not</em> suitable for use in {@link Object#equals}
-     * implementations.
+     * implementations.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -12022,10 +12146,10 @@ public final class Numbers {
      * <p>This method is equivalent to
      * {@code Numbers.fuzzyEquals(a, b, tolerance) ? 0 : Float.compare(a, b)}. In particular, like
      * {@link Float#compare(float, float)}, it treats all NaN values as equal and greater than all
-     * other values (including {@link Float#POSITIVE_INFINITY}).
+     * other values (including {@link Float#POSITIVE_INFINITY}).</p>
      *
      * <p>This is <em>not</em> a total ordering and is <em>not</em> suitable for use in
-     * {@link Comparable#compareTo} implementations. In particular, it is not transitive.
+     * {@link Comparable#compareTo} implementations. In particular, it is not transitive.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -12066,10 +12190,10 @@ public final class Numbers {
      * <p>This method is equivalent to
      * {@code Numbers.fuzzyEquals(a, b, tolerance) ? 0 : Double.compare(a, b)}. In particular, like
      * {@link Double#compare(double, double)}, it treats all NaN values as equal and greater than all
-     * other values (including {@link Double#POSITIVE_INFINITY}).
+     * other values (including {@link Double#POSITIVE_INFINITY}).</p>
      *
      * <p>This is <em>not</em> a total ordering and is <em>not</em> suitable for use in
-     * {@link Comparable#compareTo} implementations. In particular, it is not transitive.
+     * {@link Comparable#compareTo} implementations. In particular, it is not transitive.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -12107,7 +12231,7 @@ public final class Numbers {
     /**
      * Returns {@code true} if {@code x} represents a mathematical integer.
      *
-     * <p>Equivalent to {@code !Double.isNaN(x) && !Double.isInfinite(x) && x == Math.rint(x)}.
+     * <p>Equivalent to {@code !Double.isNaN(x) && !Double.isInfinite(x) && x == Math.rint(x)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -12383,18 +12507,21 @@ public final class Numbers {
 
     /**
      * Throws if {@code condition} is {@code false}, reporting the value the caller supplied, the rounded
-     * intermediate that was range-checked and the rounding mode that produced it. All three are needed because
+     * mathematical integer, and the rounding mode that produced it. All three are needed because
      * an in-range {@code x} can round out of range under one mode and not another.
      *
      * @param condition {@code true} if the rounded value is in range
      * @param x the value the caller passed in
-     * @param z {@code x} rounded with {@code mode} - the value that was range-checked
+     * @param z the {@link #roundIntermediate(double, RoundingMode)} result that was range-checked
      * @param mode the rounding mode applied to {@code x}
      * @throws ArithmeticException if {@code condition} is {@code false}
      */
     private static void checkRoundedInRange(final boolean condition, final double x, final double z, final RoundingMode mode) throws ArithmeticException {
         if (!condition) {
-            throw new ArithmeticException("not in range: " + x + " rounded to " + z + " with rounding mode " + mode);
+            // roundIntermediate defers truncation toward zero to the caller's narrowing cast for DOWN,
+            // non-negative FLOOR, non-positive CEILING, and 0.5 ties under HALF_DOWN; finish it here.
+            final double rounded = z >= 0.0 ? Math.floor(z) : Math.ceil(z);
+            throw new ArithmeticException("not in range: " + x + " rounded to " + rounded + " with rounding mode " + mode);
         }
     }
 
@@ -12456,13 +12583,13 @@ public final class Numbers {
      * <p>The inverse hyperbolic sine is defined as: {@code asinh(x) = ln(x + sqrt(x² + 1))}.
      * This function is the inverse of the hyperbolic sine function {@code sinh}: mathematically
      * {@code sinh(asinh(x)) = x} for all real {@code x}; in floating-point the identity holds only
-     * approximately.
+     * approximately.</p>
      *
      * <p>For ordinary finite magnitudes, this uses
      * {@code log1p(|a| + a^2 / (1 + sqrt(1 + a^2)))} and restores the sign. This avoids the
      * cancellation in directly evaluating {@code log(a + sqrt(a*a + 1))} near zero.</p>
      *
-     * <p>Mathematical properties:
+     * <p>Mathematical properties:</p>
      * <ul>
      *   <li>{@code Numbers.asinh(-x) = -Numbers.asinh(x)} (odd function; signed zero is preserved)</li>
      *   <li>{@code Numbers.asinh(0) = 0}; {@code Numbers.asinh(-0.0) = -0.0}</li>
@@ -12522,9 +12649,9 @@ public final class Numbers {
      * <p>The inverse hyperbolic cosine is defined as: {@code acosh(x) = ln(x + sqrt(x² - 1))}.
      * This function is the inverse of the hyperbolic cosine function {@code cosh}: mathematically
      * {@code cosh(acosh(x)) = x} for all {@code x >= 1}; in floating-point the identity holds only
-     * approximately.
+     * approximately.</p>
      *
-     * <p>Mathematical properties:
+     * <p>Mathematical properties:</p>
      * <ul>
      *   <li>{@code Numbers.acosh(1) = 0}</li>
      *   <li>Domain: [1, +∞) (requires {@code x >= 1})</li>
@@ -12573,12 +12700,12 @@ public final class Numbers {
      * <p>The inverse hyperbolic tangent is defined as: {@code atanh(x) = 0.5 * ln((1 + x) / (1 - x))}.
      * This function is the inverse of the hyperbolic tangent function {@code tanh}: mathematically
      * {@code tanh(atanh(x)) = x} for {@code -1 < x < 1}; in floating-point the identity holds only
-     * approximately.
+     * approximately.</p>
      *
      * <p>The implementation uses {@code 0.5 * log1p(2|a| / (1 - |a|))} and restores the sign.
      * Using {@code log1p} avoids loss of small values when adding them to one before taking a logarithm.</p>
      *
-     * <p>Mathematical properties and edge cases:
+     * <p>Mathematical properties and edge cases:</p>
      * <ul>
      *   <li>{@code Numbers.atanh(-x) = -Numbers.atanh(x)} (odd function; signed zero is preserved)</li>
      *   <li>{@code Numbers.atanh(0) = 0}; {@code Numbers.atanh(-0.0) = -0.0}</li>

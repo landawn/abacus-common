@@ -19,7 +19,9 @@ import java.sql.CallableStatement;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.Objects;
 
+import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.util.Strings;
 
 /**
@@ -84,7 +86,8 @@ public final class BigIntegerType extends NumberType<BigInteger> {
 
     /**
      * Parses a base-10 decimal string and returns a new {@link java.math.BigInteger}.
-     * Leading and trailing whitespace is trimmed before parsing.
+     * Leading and trailing whitespace is trimmed before parsing; a whitespace-only string trims to empty
+     * and throws {@link NumberFormatException}.
      *
      * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
      * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
@@ -93,27 +96,85 @@ public final class BigIntegerType extends NumberType<BigInteger> {
      * @param str the decimal string to parse; may be {@code null} or empty
      * @return a new {@code BigInteger} parsed from the string,
      *         or {@code null} if {@code str} is {@code null} or empty
-     * @throws NumberFormatException if {@code str} cannot be parsed as a valid {@code BigInteger}
+     * @throws NumberFormatException if {@code str} is whitespace-only or cannot be parsed as a valid {@code BigInteger}
      * @see #valueOf(Object)
      * @see #stringOf(BigInteger)
      */
+    @MayReturnNull
     @Override
     public BigInteger valueOf(final String str) throws NumberFormatException {
         return Strings.isEmpty(str) ? null : new BigInteger(str.trim(), 10);
     }
 
     /**
+     * Converts an object to a {@link BigInteger}, returning an exact {@code BigInteger} instance directly
+     * and converting {@code Long}, {@code Integer}, {@code Short}, and {@code Byte} via {@link BigInteger#valueOf(long)}.
+     *
+     * @param obj the object to convert, may be {@code null}
+     * @return the {@code BigInteger} value, or {@code null} if {@code obj} is {@code null} or converts to an empty string
+     * @throws NumberFormatException if the string representation of {@code obj} is whitespace-only or cannot be parsed as a valid base-10 {@code BigInteger}
+     */
+    @MayReturnNull
+    @Override
+    public BigInteger valueOf(final Object obj) throws NumberFormatException {
+        if (obj == null) {
+            return null;
+        } else if (obj.getClass() == BigInteger.class) {
+            return (BigInteger) obj;
+        } else if (obj instanceof Long || obj instanceof Integer || obj instanceof Short || obj instanceof Byte) {
+            return BigInteger.valueOf(((Number) obj).longValue());
+        }
+
+        return super.valueOf(obj);
+    }
+
+    /**
+     * Parses a sub-sequence of a character array as a base-10 {@link BigInteger}, trimming surrounding ASCII whitespace
+     * ({@code <= ' '}) in-place.
+     *
+     * @param cbuf the character array containing the decimal digits; may be {@code null}
+     * @param offset the 0-based start position within {@code cbuf}
+     * @param length the number of characters to parse
+     * @return the parsed {@code BigInteger}, or {@code null} if {@code cbuf} is {@code null} or {@code length} is {@code 0}
+     * @throws IndexOutOfBoundsException if {@code cbuf} is non-null, {@code length} is nonzero, and the region extends outside {@code cbuf}
+     * @throws NumberFormatException if the character sequence is whitespace-only or cannot be parsed as a valid {@code BigInteger}
+     */
+    @MayReturnNull
+    @Override
+    public BigInteger valueOf(final char[] cbuf, final int offset, final int length) throws IndexOutOfBoundsException, NumberFormatException {
+        if (cbuf == null || length == 0) {
+            return null;
+        }
+
+        Objects.checkFromIndexSize(offset, length, cbuf.length);
+
+        int from = offset;
+        int to = offset + length;
+
+        while (from < to && cbuf[from] <= ' ') {
+            from++;
+        }
+
+        while (to > from && cbuf[to - 1] <= ' ') {
+            to--;
+        }
+
+        return new BigInteger(new String(cbuf, from, to - from), 10);
+    }
+
+    /**
      * Retrieves a {@link java.math.BigInteger} from a {@link java.sql.ResultSet} at the specified column index.
-     * The column value is read as a {@code VARCHAR} string and parsed as a decimal integer.
-     * Returns {@code null} if the column value is SQL NULL or an empty string.
+     * The column value is read as a {@code VARCHAR} string, trimmed of leading and trailing whitespace, and parsed as a decimal integer.
+     * Returns {@code null} if the column value is SQL NULL or an empty string; throws {@link NumberFormatException} if whitespace-only.
      *
      * @param rs the {@code ResultSet} to read from
      * @param columnIndex the 1-based index of the column containing the integer value
      * @return the {@code BigInteger} value at the specified column, or {@code null} if the column value is SQL NULL or empty
      * @throws NullPointerException if {@code rs} is {@code null}.
      * @throws SQLException if the result set is closed, the requested column is invalid, or the JDBC read fails.
-     * @throws NumberFormatException if the column string value cannot be parsed as a valid {@code BigInteger}
+     * @throws NumberFormatException if the column string value is whitespace-only or cannot be parsed as a valid {@code BigInteger}
      */
+    @MayReturnNull
     @Override
     public BigInteger get(final ResultSet rs, final int columnIndex) throws NullPointerException, SQLException, NumberFormatException {
         final String stringValue = rs.getString(columnIndex);
@@ -123,16 +184,17 @@ public final class BigIntegerType extends NumberType<BigInteger> {
 
     /**
      * Retrieves a {@link java.math.BigInteger} from a {@link java.sql.ResultSet} using the specified column label.
-     * The column value is read as a {@code VARCHAR} string and parsed as a decimal integer.
-     * Returns {@code null} if the column value is SQL NULL or an empty string.
+     * The column value is read as a {@code VARCHAR} string, trimmed of leading and trailing whitespace, and parsed as a decimal integer.
+     * Returns {@code null} if the column value is SQL NULL or an empty string; throws {@link NumberFormatException} if whitespace-only.
      *
      * @param rs the {@code ResultSet} to read from
      * @param columnName the column label as specified in the SQL AS clause, or the column name if no AS clause was used
      * @return the {@code BigInteger} value at the specified column, or {@code null} if the column value is SQL NULL or empty
      * @throws NullPointerException if {@code rs} is {@code null}.
      * @throws SQLException if the result set is closed, the requested column is invalid, or the JDBC read fails.
-     * @throws NumberFormatException if the column string value cannot be parsed as a valid {@code BigInteger}
+     * @throws NumberFormatException if the column string value is whitespace-only or cannot be parsed as a valid {@code BigInteger}
      */
+    @MayReturnNull
     @Override
     public BigInteger get(final ResultSet rs, final String columnName) throws NullPointerException, SQLException, NumberFormatException {
         final String stringValue = rs.getString(columnName);

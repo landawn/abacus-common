@@ -27,7 +27,6 @@ import java.util.Collection;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Random;
-import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.DoubleConsumer;
 import java.util.function.DoublePredicate;
@@ -50,9 +49,9 @@ import com.landawn.abacus.util.stream.DoubleStream;
  * double-precision arithmetic. The implementation uses a compact double array as the underlying storage
  * mechanism, providing direct primitive access without wrapper object allocation.</p>
  *
- * <p><b>Key Features:</b>
+ * <p><b>Key Features:</b></p>
  * <ul>
- *   <li><b>Zero-Boxing Overhead:</b> Direct double primitive storage without Double wrapper allocation</li>
+ *   <li><b>Primitive Storage:</b> Direct double storage; operations returning or backed by {@link java.util.Set Set}, {@link Multiset}, or {@link Collection} may box values</li>
  *   <li><b>Memory Efficiency:</b> Compact double array storage with minimal memory overhead</li>
  *   <li><b>Double-Precision Arithmetic:</b> Full support for IEEE 754 double-precision operations</li>
  *   <li><b>Rich Mathematical API:</b> Statistical operations {@code min()}, {@code max()} and {@code lowerMedian()}; sum and average via {@link #stream()}</li>
@@ -62,7 +61,7 @@ import com.landawn.abacus.util.stream.DoubleStream;
  *   <li><b>Stream Integration:</b> Full compatibility with DoubleStream for functional processing</li>
  * </ul>
  *
- * <p><b>Common Use Cases:</b>
+ * <p><b>Common Use Cases:</b></p>
  * <ul>
  *   <li><b>Scientific Computing:</b> Numerical simulations, mathematical modeling, research calculations</li>
  *   <li><b>Financial Analysis:</b> Price data, returns, risk calculations, portfolio optimization</li>
@@ -118,7 +117,7 @@ import com.landawn.abacus.util.stream.DoubleStream;
  * List<Double> boxedList = prices.boxed();     // To boxed collection
  * }</pre>
  *
- * <p><b>Performance Characteristics:</b>
+ * <p><b>Performance Characteristics:</b></p>
  * <ul>
  *   <li><b>Element Access:</b> O(1) for get/set operations by index</li>
  *   <li><b>Insertion:</b> O(1) amortized for append, O(n) for middle insertion</li>
@@ -130,7 +129,7 @@ import com.landawn.abacus.util.stream.DoubleStream;
  *   <li><b>Mathematical Operations:</b> O(n) for statistical calculations</li>
  * </ul>
  *
- * <p><b>Memory Efficiency:</b>
+ * <p><b>Memory Efficiency:</b></p>
  * <ul>
  *   <li><b>Storage:</b> 8 bytes per element (64 bits) with no object overhead</li>
  *   <li><b>vs List&lt;Double&gt;:</b> Avoids one wrapper object per stored element; exact savings are JVM-dependent</li>
@@ -138,7 +137,7 @@ import com.landawn.abacus.util.stream.DoubleStream;
  *   <li><b>Maximum Size:</b> Limited by {@code MAX_ARRAY_SIZE} (typically Integer.MAX_VALUE - 8)</li>
  * </ul>
  *
- * <p><b>Floating-Point Considerations:</b>
+ * <p><b>Floating-Point Considerations:</b></p>
  * <ul>
  *   <li><b>IEEE 754 Compliance:</b> Full support for double-precision floating-point standard</li>
  *   <li><b>Special Values:</b> Proper handling of NaN, positive/negative infinity</li>
@@ -153,7 +152,7 @@ import com.landawn.abacus.util.stream.DoubleStream;
  *       ({@code lowerMedian()} instead orders NaN as the largest value, so it is only NaN when NaN occupies the middle position.)</li>
  * </ul>
  *
- * <p><b>Double-Specific Operations:</b>
+ * <p><b>Double-Specific Operations:</b></p>
  * <ul>
  *   <li><b>Mathematical Functions:</b> {@code min()}, {@code max()}, {@code lowerMedian()}</li>
  *   <li><b>Statistical Analysis:</b> Full integration with DoubleStream for advanced operations</li>
@@ -161,7 +160,7 @@ import com.landawn.abacus.util.stream.DoubleStream;
  *   <li><b>Parallel Operations:</b> {@code parallelSort()} for large dataset optimization</li>
  * </ul>
  *
- * <p><b>Factory Methods:</b>
+ * <p><b>Factory Methods:</b></p>
  * <ul>
  *   <li><b>{@code of(double...)}:</b> Create from varargs array</li>
  *   <li><b>{@code copyOf(double[])}:</b> Create defensive copy of array</li>
@@ -169,14 +168,14 @@ import com.landawn.abacus.util.stream.DoubleStream;
  *   <li><b>{@code random(int)}:</b> Create with random double values</li>
  * </ul>
  *
- * <p><b>Conversion Methods:</b>
+ * <p><b>Conversion Methods:</b></p>
  * <ul>
  *   <li><b>{@code toArray()}:</b> Convert to primitive double array</li>
  *   <li><b>{@code boxed()}:</b> Convert to {@code List<Double>}</li>
  *   <li><b>{@code stream()}:</b> Convert to DoubleStream for functional processing</li>
  * </ul>
  *
- * <p><b>Deque-like Operations:</b>
+ * <p><b>Deque-like Operations:</b></p>
  * <ul>
  *   <li><b>{@code addFirst(double)}:</b> Insert at beginning (O(n) operation)</li>
  *   <li><b>{@code addLast(double)}:</b> Insert at end (O(1) amortized)</li>
@@ -186,7 +185,7 @@ import com.landawn.abacus.util.stream.DoubleStream;
  *   <li><b>{@code getLast()}:</b> Access last element (O(1) operation)</li>
  * </ul>
  *
- * <p><b>Thread Safety:</b>
+ * <p><b>Thread Safety:</b></p>
  * <ul>
  *   <li><b>Not Thread-Safe:</b> This implementation is not synchronized</li>
  *   <li><b>External Synchronization:</b> Required when any thread may mutate the list</li>
@@ -194,7 +193,7 @@ import com.landawn.abacus.util.stream.DoubleStream;
  *   <li><b>Read-Only Access:</b> Concurrent reads require safe publication and no concurrent mutation</li>
  * </ul>
  *
- * <p><b>Capacity Management:</b>
+ * <p><b>Capacity Management:</b></p>
  * <ul>
  *   <li><b>Initial Capacity:</b> The no-argument constructor starts with shared zero-length storage; first growth allocates at least 10 elements</li>
  *   <li><b>Growth Strategy:</b> 1.75x expansion when capacity exceeded</li>
@@ -202,7 +201,7 @@ import com.landawn.abacus.util.stream.DoubleStream;
  *   <li><b>Trimming:</b> {@code trimToSize()} to reduce memory footprint</li>
  * </ul>
  *
- * <p><b>Error Handling:</b>
+ * <p><b>Error Handling:</b></p>
  * <ul>
  *   <li><b>IndexOutOfBoundsException:</b> For invalid index access</li>
  *   <li><b>NoSuchElementException:</b> For operations on empty lists</li>
@@ -210,7 +209,7 @@ import com.landawn.abacus.util.stream.DoubleStream;
  *   <li><b>OutOfMemoryError:</b> When capacity exceeds available memory</li>
  * </ul>
  *
- * <p><b>Serialization Support:</b>
+ * <p><b>Serialization Support:</b></p>
  * <ul>
  *   <li><b>Serializable:</b> Implements {@link java.io.Serializable}</li>
  *   <li><b>Version Identifier:</b> Declares a fixed {@code serialVersionUID}</li>
@@ -219,7 +218,7 @@ import com.landawn.abacus.util.stream.DoubleStream;
  *       {@code size} does not fit its {@code elementData}</li>
  * </ul>
  *
- * <p><b>Integration with Collections Framework:</b>
+ * <p><b>Integration with Collections Framework:</b></p>
  * <ul>
  *   <li><b>RandomAccess:</b> Indicates efficient random access capabilities</li>
  *   <li><b>Collection Compatibility:</b> Seamless conversion to standard collections</li>
@@ -227,7 +226,7 @@ import com.landawn.abacus.util.stream.DoubleStream;
  *   <li><b>Stream API:</b> Full integration with DoubleStream for functional processing</li>
  * </ul>
  *
- * <p><b>Mathematical and Statistical Operations:</b>
+ * <p><b>Mathematical and Statistical Operations:</b></p>
  * <ul>
  *   <li><b>Aggregation:</b> Sum, min, max, average operations via stream API</li>
  *   <li><b>Central Tendency:</b> {@code lowerMedian()} selects the lower median without sorting or otherwise modifying the list</li>
@@ -236,7 +235,7 @@ import com.landawn.abacus.util.stream.DoubleStream;
  *   <li><b>Advanced Statistics:</b> Standard deviation, variance via stream operations</li>
  * </ul>
  *
- * <p><b>Comparison with Alternatives:</b>
+ * <p><b>Comparison with Alternatives:</b></p>
  * <ul>
  *   <li><b>vs List&lt;Double&gt;:</b> Avoids boxed element storage</li>
  *   <li><b>vs double[]:</b> Dynamic sizing, rich API, set operations, statistical functions</li>
@@ -244,7 +243,7 @@ import com.landawn.abacus.util.stream.DoubleStream;
  *   <li><b>vs ArrayList&lt;Double&gt;:</b> No boxing overhead, primitive-specific methods</li>
  * </ul>
  *
- * <p><b>Best Practices:</b>
+ * <p><b>Best Practices:</b></p>
  * <ul>
  *   <li>Use {@code DoubleList} when high precision is required for calculations</li>
  *   <li>Specify initial capacity for known data sizes to avoid resizing</li>
@@ -253,7 +252,7 @@ import com.landawn.abacus.util.stream.DoubleStream;
  *   <li>Be aware of floating-point precision limitations in equality comparisons</li>
  * </ul>
  *
- * <p><b>Performance Tips:</b>
+ * <p><b>Performance Tips:</b></p>
  * <ul>
  *   <li>Pre-size lists with known capacity using the {@code DoubleList(int)} constructor</li>
  *   <li>Use {@code addLast()} instead of {@code addFirst()} for better performance</li>
@@ -262,7 +261,7 @@ import com.landawn.abacus.util.stream.DoubleStream;
  *   <li>Consider {@code stream().parallel()} for CPU-intensive mathematical operations</li>
  * </ul>
  *
- * <p><b>Common Patterns:</b>
+ * <p><b>Common Patterns:</b></p>
  * <ul>
  *   <li><b>Financial Data:</b> {@code DoubleList prices = new DoubleList(tradingDays);}</li>
  *   <li><b>Scientific Data:</b> {@code DoubleList measurements = DoubleList.random(count);}</li>
@@ -270,7 +269,7 @@ import com.landawn.abacus.util.stream.DoubleStream;
  *   <li><b>Mathematical Modeling:</b> {@code DoubleList coefficients = DoubleList.of(a, b, c, d);}</li>
  * </ul>
  *
- * <p><b>Related Classes:</b>
+ * <p><b>Related Classes:</b></p>
  * <ul>
  *   <li><b>{@link PrimitiveList}:</b> Abstract base class for all primitive list types</li>
  *   <li><b>{@link FloatList}:</b> Single-precision floating-point list implementation</li>
@@ -279,7 +278,7 @@ import com.landawn.abacus.util.stream.DoubleStream;
  *   <li><b>{@link DoubleStream}:</b> Functional processing of double sequences</li>
  * </ul>
  *
- * <p><b>Usage Examples: Financial Analysis</b>
+ * <p><b>Usage Examples: Financial Analysis</b></p>
  * <pre>{@code
  * // Analyze stock price data
  * DoubleList prices = DoubleList.of(100.0, 102.5, 101.8, 105.2, 103.7, 106.1);
@@ -576,6 +575,10 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * @throws NegativeArraySizeException if {@code length} is negative
      */
     public static DoubleList random(final int length) throws NegativeArraySizeException {
+        if (length == 0) {
+            return new DoubleList();
+        }
+
         final double[] a = new double[length];
         final ThreadLocalRandom random = ThreadLocalRandom.current();
 
@@ -740,9 +743,16 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
 
         final int numNew = c.size();
 
-        ensureCapacity(size + numNew);
+        // Same overflow report as addAll(index, ...): the int sum would wrap negative.
+        final long newSizeLong = (long) size + numNew;
 
-        N.copy(c.internalArray(), 0, elementData, size, numNew);
+        if (newSizeLong > MAX_ARRAY_SIZE) {
+            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
+        }
+
+        ensureCapacity((int) newSizeLong);
+
+        N.copy(c.elementData, 0, elementData, size, numNew);
 
         size += numNew;
 
@@ -771,18 +781,40 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
         }
 
         final int numNew = c.size();
+        final long newSizeLong = (long) size + numNew;
 
-        ensureCapacity(size + numNew);
-
-        final int numMoved = size - index;
-
-        if (numMoved > 0) {
-            N.copy(elementData, index, elementData, index + numNew, numMoved);
+        if (newSizeLong > MAX_ARRAY_SIZE) {
+            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
         }
 
-        N.copy(c.internalArray(), 0, elementData, index, numNew);
+        final int newSize = (int) newSizeLong;
+        final int numMoved = size - index;
 
-        size += numNew;
+        // Review 2026-11-28: when the array grows, build it in one pass (prefix, inserted, suffix), as Short/Byte/Boolean/
+        // CharList do, instead of ensureCapacity's copy followed by an in-place shift.
+        if (elementData.length < newSize) {
+            final double[] newData = new double[calNewCapacity(newSize, elementData.length)];
+
+            if (index > 0) {
+                N.copy(elementData, 0, newData, 0, index);
+            }
+
+            N.copy(c.elementData, 0, newData, index, numNew);
+
+            if (numMoved > 0) {
+                N.copy(elementData, index, newData, index + numNew, numMoved);
+            }
+
+            elementData = newData;
+        } else {
+            if (numMoved > 0) {
+                N.copy(elementData, index, elementData, index + numNew, numMoved);
+            }
+
+            N.copy(c.elementData, 0, elementData, index, numNew);
+        }
+
+        size = newSize;
 
         return true;
     }
@@ -823,18 +855,40 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
         }
 
         final int numNew = a.length;
+        final long newSizeLong = (long) size + numNew;
 
-        ensureCapacity(size + numNew);
-
-        final int numMoved = size - index;
-
-        if (numMoved > 0) {
-            N.copy(elementData, index, elementData, index + numNew, numMoved);
+        if (newSizeLong > MAX_ARRAY_SIZE) {
+            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
         }
 
-        N.copy(a, 0, elementData, index, numNew);
+        final int newSize = (int) newSizeLong;
+        final int numMoved = size - index;
 
-        size += numNew;
+        // Review 2026-11-28: when the array grows, build it in one pass (prefix, inserted, suffix), as Short/Byte/Boolean/
+        // CharList do, instead of ensureCapacity's copy followed by an in-place shift.
+        if (elementData.length < newSize) {
+            final double[] newData = new double[calNewCapacity(newSize, elementData.length)];
+
+            if (index > 0) {
+                N.copy(elementData, 0, newData, 0, index);
+            }
+
+            N.copy(a, 0, newData, index, numNew);
+
+            if (numMoved > 0) {
+                N.copy(elementData, index, newData, index + numNew, numMoved);
+            }
+
+            elementData = newData;
+        } else {
+            if (numMoved > 0) {
+                N.copy(elementData, index, elementData, index + numNew, numMoved);
+            }
+
+            N.copy(a, 0, elementData, index, numNew);
+        }
+
+        size = newSize;
 
         return true;
     }
@@ -897,23 +951,22 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * @return {@code true} if at least one occurrence was removed from the list
      */
     public boolean removeAllOccurrences(final double e) {
-        int w = 0;
+        int w = indexOf(e);
 
-        for (int i = 0; i < size; i++) {
+        if (w < 0) {
+            return false;
+        }
+
+        for (int i = w + 1; i < size; i++) {
             if (!N.equals(elementData[i], e)) {
                 elementData[w++] = elementData[i];
             }
         }
 
-        final int numRemoved = size - w;
+        N.fill(elementData, w, size, 0);
+        size = w;
 
-        if (numRemoved > 0) {
-            N.fill(elementData, w, size, 0);
-
-            size = w;
-        }
-
-        return numRemoved > 0;
+        return true;
     }
 
     /**
@@ -1058,12 +1111,12 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
             }
 
         } else {
-            // Membership only: the kept order comes from the in-place compaction, so a plain HashSet suffices.
-            final Set<Double> set = N.newHashSet(size);
-            set.add(elementData[0]);
+            // doubleToLongBits matches Double.compare == 0 (canonical NaN, -0.0 != +0.0) without boxing.
+            final N.LongKeySet set = new N.LongKeySet(Math.min(64, size));
+            set.add(Double.doubleToLongBits(elementData[0]));
 
             for (int i = 1; i < size; i++) {
-                if (set.add(elementData[i])) {
+                if (set.add(Double.doubleToLongBits(elementData[i]))) {
                     elementData[++idx] = elementData[i];
                 }
             }
@@ -1137,17 +1190,82 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * @return the number of elements removed
      */
     private int batchRemove(final DoubleList c, final boolean complement) {
+        if (size == 0) {
+            return 0;
+        }
+
+        if (this == c) {
+            if (complement) {
+                return 0;
+            }
+
+            final int removed = size;
+            clear();
+            return removed;
+        }
+
         final double[] elementData = this.elementData;//NOSONAR
 
         int w = 0;
 
         // Compaction must not change membership when another list wraps the same array.
         if (elementData == c.elementData || needToSet(size(), c.size())) {
-            final Set<Double> set = c.toSet();
+            if (size < c.size) {
+                // Hash the smaller list (this) and tick off hits while reading c before mutating elementData.
+                final N.LongKeySet unmatched = new N.LongKeySet(Math.min(64, size));
 
-            for (int i = 0; i < size; i++) {
-                if (set.contains(elementData[i]) == complement) {
-                    elementData[w++] = elementData[i];
+                for (int i = 0; i < size; i++) {
+                    unmatched.add(Double.doubleToLongBits(elementData[i]));
+                }
+
+                boolean anyMatched = false;
+
+                for (int i = 0, len = c.size; i < len; i++) {
+                    if (unmatched.remove(Double.doubleToLongBits(c.elementData[i]))) {
+                        anyMatched = true;
+
+                        if (unmatched.isEmpty()) {
+                            break;
+                        }
+                    }
+                }
+
+                if (!anyMatched) {
+                    if (!complement) {
+                        return 0;
+                    }
+
+                    final int removed = size;
+                    clear();
+                    return removed;
+                }
+
+                if (unmatched.isEmpty()) {
+                    if (complement) {
+                        return 0;
+                    }
+
+                    final int removed = size;
+                    clear();
+                    return removed;
+                }
+
+                for (int i = 0; i < size; i++) {
+                    if (unmatched.contains(Double.doubleToLongBits(elementData[i])) != complement) {
+                        elementData[w++] = elementData[i];
+                    }
+                }
+            } else {
+                final N.LongKeySet set = new N.LongKeySet(Math.min(64, c.size));
+
+                for (int i = 0, len = c.size; i < len; i++) {
+                    set.add(Double.doubleToLongBits(c.elementData[i]));
+                }
+
+                for (int i = 0; i < size; i++) {
+                    if (set.contains(Double.doubleToLongBits(elementData[i])) == complement) {
+                        elementData[w++] = elementData[i];
+                    }
                 }
             }
         } else {
@@ -1313,21 +1431,33 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
         }
 
         final int newSize = (int) newSizeLong;
+        final int replacementSize = replacement.size();
 
         if (elementData.length < newSize) {
-            // Grow with the same amortized policy ensureCapacity uses. Sizing the array to exactly
-            // newSize would make a loop of growing replaceRange calls reallocate and copy every time.
-            elementData = N.copyOf(elementData, calNewCapacity(newSize, elementData.length));
-        }
+            // Grow with the same amortized policy ensureCapacity uses, copying prefix/replacement/suffix once.
+            final double[] newData = new double[calNewCapacity(newSize, elementData.length)];
 
-        if (toIndex - fromIndex != replacement.size() && toIndex != size) {
-            N.copy(elementData, toIndex, elementData, fromIndex + replacement.size(), size - toIndex);
-        }
+            if (fromIndex > 0) {
+                N.copy(elementData, 0, newData, 0, fromIndex);
+            }
 
-        N.copy(replacement.elementData, 0, elementData, fromIndex, replacement.size());
+            N.copy(replacement.elementData, 0, newData, fromIndex, replacementSize);
 
-        if (newSize < size) {
-            N.fill(elementData, newSize, size, 0D);
+            if (toIndex < size) {
+                N.copy(elementData, toIndex, newData, fromIndex + replacementSize, size - toIndex);
+            }
+
+            elementData = newData;
+        } else {
+            if (toIndex - fromIndex != replacementSize && toIndex != size) {
+                N.copy(elementData, toIndex, elementData, fromIndex + replacementSize, size - toIndex);
+            }
+
+            N.copy(replacement.elementData, 0, elementData, fromIndex, replacementSize);
+
+            if (newSize < size) {
+                N.fill(elementData, newSize, size, 0D);
+            }
         }
 
         this.size = newSize;
@@ -1366,19 +1496,30 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
         final int newSize = (int) newSizeLong;
 
         if (elementData.length < newSize) {
-            // Grow with the same amortized policy ensureCapacity uses. Sizing the array to exactly
-            // newSize would make a loop of growing replaceRange calls reallocate and copy every time.
-            elementData = N.copyOf(elementData, calNewCapacity(newSize, elementData.length));
-        }
+            // Grow with the same amortized policy ensureCapacity uses, copying prefix/replacement/suffix once.
+            final double[] newData = new double[calNewCapacity(newSize, elementData.length)];
 
-        if (toIndex - fromIndex != replacement.length && toIndex != size) {
-            N.copy(elementData, toIndex, elementData, fromIndex + replacement.length, size - toIndex);
-        }
+            if (fromIndex > 0) {
+                N.copy(elementData, 0, newData, 0, fromIndex);
+            }
 
-        N.copy(replacement, 0, elementData, fromIndex, replacement.length);
+            N.copy(replacement, 0, newData, fromIndex, replacement.length);
 
-        if (newSize < size) {
-            N.fill(elementData, newSize, size, 0D);
+            if (toIndex < size) {
+                N.copy(elementData, toIndex, newData, fromIndex + replacement.length, size - toIndex);
+            }
+
+            elementData = newData;
+        } else {
+            if (toIndex - fromIndex != replacement.length && toIndex != size) {
+                N.copy(elementData, toIndex, elementData, fromIndex + replacement.length, size - toIndex);
+            }
+
+            N.copy(replacement, 0, elementData, fromIndex, replacement.length);
+
+            if (newSize < size) {
+                N.fill(elementData, newSize, size, 0D);
+            }
         }
 
         this.size = newSize;
@@ -1404,6 +1545,12 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     public int replaceAll(final double oldVal, final double newVal) {
         if (size() == 0) {
             return 0;
+        }
+
+        // Require !isNaN and raw-bit identity so replaceAll(-0.0, +0.0) still replaces -0.0 with +0.0
+        // and replaceAll(NaN, NaN) still overwrites non-canonical NaN bit payloads with newVal.
+        if (!Double.isNaN(oldVal) && Double.doubleToRawLongBits(oldVal) == Double.doubleToRawLongBits(newVal)) {
+            return frequency(oldVal);
         }
 
         int result = 0;
@@ -1532,7 +1679,7 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * at least one element {@code e} such that {@code Double.compare(e, valueToFind) == 0}.
      * This comparison method correctly handles NaN and signed zero values.
      *
-     * <p>This method performs a linear search through the list.
+     * <p>This method performs a linear search through the list.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1599,7 +1746,7 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      */
     @Override
     public boolean containsAll(final DoubleList c) {
-        if (N.isEmpty(c)) {
+        if (N.isEmpty(c) || c == this) {
             return true;
         } else if (isEmpty()) {
             return false;
@@ -1607,12 +1754,15 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
 
         if (needToSet(size(), c.size())) {
             if (size > c.size()) {
-                // Hash the smaller argument and tick its values off while scanning this list once,
-                // instead of hashing every element of this (larger) list.
-                final Set<Double> remaining = c.toSet();
+                // Hash the smaller argument and tick its values off while scanning this list once.
+                final N.LongKeySet remaining = new N.LongKeySet(Math.min(64, c.size));
+
+                for (int i = 0, len = c.size; i < len; i++) {
+                    remaining.add(Double.doubleToLongBits(c.elementData[i]));
+                }
 
                 for (int i = 0; i < size; i++) {
-                    if (remaining.remove(elementData[i]) && remaining.isEmpty()) {
+                    if (remaining.remove(Double.doubleToLongBits(elementData[i])) && remaining.isEmpty()) {
                         return true;
                     }
                 }
@@ -1620,10 +1770,14 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
                 return false;
             }
 
-            final Set<Double> set = this.toSet();
+            final N.LongKeySet set = new N.LongKeySet(Math.min(64, size));
+
+            for (int i = 0; i < size; i++) {
+                set.add(Double.doubleToLongBits(elementData[i]));
+            }
 
             for (int i = 0, len = c.size(); i < len; i++) {
-                if (!set.contains(c.elementData[i])) {
+                if (!set.contains(Double.doubleToLongBits(c.elementData[i]))) {
                     return false;
                 }
             }
@@ -1676,20 +1830,29 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
             return true;
         }
 
-        if (needToSet(size(), c.size())) {
-            // Hash the smaller list and probe it with the larger one.
-            final DoubleList smaller = size <= c.size() ? this : c;
-            final DoubleList larger = smaller == this ? c : this;
-            final Set<Double> set = smaller.toSet();
+        if (c == this) {
+            return false;
+        }
 
-            for (int i = 0, len = larger.size(); i < len; i++) {
-                if (set.contains(larger.elementData[i])) {
+        final DoubleList smaller = size <= c.size() ? this : c;
+        final DoubleList larger = smaller == this ? c : this;
+
+        if (needToSet(smaller.size, larger.size)) {
+            // Hash the smaller list and probe it with the larger one.
+            final N.LongKeySet set = new N.LongKeySet(Math.min(64, smaller.size));
+
+            for (int i = 0, len = smaller.size; i < len; i++) {
+                set.add(Double.doubleToLongBits(smaller.elementData[i]));
+            }
+
+            for (int i = 0, len = larger.size; i < len; i++) {
+                if (set.contains(Double.doubleToLongBits(larger.elementData[i]))) {
                     return false;
                 }
             }
         } else {
-            for (int i = 0, len = c.size(); i < len; i++) {
-                if (contains(c.elementData[i])) {
+            for (int i = 0, len = larger.size; i < len; i++) {
+                if (smaller.contains(larger.elementData[i])) {
                     return false;
                 }
             }
@@ -1750,21 +1913,76 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      */
     @Override
     public DoubleList intersection(final DoubleList b) {
-        if (isEmpty()) {
+        if (isEmpty() || N.isEmpty(b)) {
             return new DoubleList();
         }
 
-        if (N.isEmpty(b)) {
-            return new DoubleList();
+        if (b == this) {
+            return copy();
         }
 
-        final Multiset<Double> bOccurrences = b.toMultiset();
+        if (size < b.size) {
+            // Hash the smaller operand (this) to bound auxiliary memory to O(min(|this|, |b|)).
+            final LongList.LongCountMap remaining = new LongList.LongCountMap(Math.min(64, size));
+
+            for (int i = 0; i < size; i++) {
+                remaining.increment(Double.doubleToLongBits(elementData[i]));
+            }
+
+            final LongList.LongCountMap matched = new LongList.LongCountMap(remaining.distinctSize());
+
+            for (int i = 0, len = b.size; i < len; i++) {
+                final long bits = Double.doubleToLongBits(b.elementData[i]);
+
+                if (remaining.decrementIfPositive(bits)) {
+                    matched.increment(bits);
+
+                    if (remaining.totalCount() == 0) {
+                        return copy();
+                    }
+                }
+            }
+
+            final int matchedCount = (int) matched.totalCount();
+
+            if (matchedCount == 0) {
+                return new DoubleList();
+            }
+
+            final DoubleList c = new DoubleList(matchedCount);
+
+            for (int i = 0, len = size; i < len; i++) {
+                final double v = elementData[i];
+
+                if (matched.decrementIfPositive(Double.doubleToLongBits(v))) {
+                    c.add(v);
+
+                    if (matched.totalCount() == 0) {
+                        break;
+                    }
+                }
+            }
+
+            return c;
+        }
+
+        final LongList.LongCountMap bOccurrences = new LongList.LongCountMap(Math.min(64, b.size));
+
+        for (int i = 0, len = b.size; i < len; i++) {
+            bOccurrences.increment(Double.doubleToLongBits(b.elementData[i]));
+        }
 
         final DoubleList c = new DoubleList(N.min(9, size(), b.size()));
 
         for (int i = 0, len = size(); i < len; i++) {
-            if (bOccurrences.remove(elementData[i])) {
-                c.add(elementData[i]);
+            final double v = elementData[i];
+
+            if (bOccurrences.decrementIfPositive(Double.doubleToLongBits(v))) {
+                c.add(v);
+
+                if (bOccurrences.totalCount() == 0) {
+                    break;
+                }
             }
         }
 
@@ -1855,13 +2073,84 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
             return of(N.copyOfRange(elementData, 0, size()));
         }
 
-        final Multiset<Double> bOccurrences = b.toMultiset();
+        if (b == this) {
+            return new DoubleList();
+        }
+
+        if (size < b.size) {
+            // Hash the smaller operand (this) to bound auxiliary memory to O(min(|this|, |b|)).
+            final LongList.LongCountMap remaining = new LongList.LongCountMap(Math.min(64, size));
+
+            for (int i = 0; i < size; i++) {
+                remaining.increment(Double.doubleToLongBits(elementData[i]));
+            }
+
+            final LongList.LongCountMap cancelled = new LongList.LongCountMap(remaining.distinctSize());
+
+            for (int i = 0, len = b.size; i < len; i++) {
+                final long bits = Double.doubleToLongBits(b.elementData[i]);
+
+                if (remaining.decrementIfPositive(bits)) {
+                    cancelled.increment(bits);
+
+                    if (remaining.totalCount() == 0) {
+                        return new DoubleList();
+                    }
+                }
+            }
+
+            final int cancelledCount = (int) cancelled.totalCount();
+
+            if (cancelledCount == 0) {
+                return copy();
+            }
+
+            final DoubleList c = new DoubleList(size - cancelledCount);
+
+            for (int i = 0, len = size; i < len; i++) {
+                final double v = elementData[i];
+
+                if (!cancelled.decrementIfPositive(Double.doubleToLongBits(v))) {
+                    c.add(v);
+                } else if (cancelled.totalCount() == 0) {
+                    final int tailLen = len - i - 1;
+
+                    if (tailLen > 0) {
+                        c.ensureCapacity(c.size + tailLen);
+                        N.copy(elementData, i + 1, c.elementData, c.size, tailLen);
+                        c.size += tailLen;
+                    }
+
+                    break;
+                }
+            }
+
+            return c;
+        }
+
+        final LongList.LongCountMap bOccurrences = new LongList.LongCountMap(Math.min(64, b.size));
+
+        for (int i = 0, len = b.size; i < len; i++) {
+            bOccurrences.increment(Double.doubleToLongBits(b.elementData[i]));
+        }
 
         final DoubleList c = new DoubleList(N.min(size(), N.max(9, size() - b.size())));
 
         for (int i = 0, len = size(); i < len; i++) {
-            if (!bOccurrences.remove(elementData[i])) {
-                c.add(elementData[i]);
+            final double v = elementData[i];
+
+            if (!bOccurrences.decrementIfPositive(Double.doubleToLongBits(v))) {
+                c.add(v);
+            } else if (bOccurrences.totalCount() == 0) {
+                final int tailLen = len - i - 1;
+
+                if (tailLen > 0) {
+                    c.ensureCapacity(c.size + tailLen);
+                    N.copy(elementData, i + 1, c.elementData, c.size, tailLen);
+                    c.size += tailLen;
+                }
+
+                break;
             }
         }
 
@@ -1922,7 +2211,7 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * {@code -0.0} does not match {@code 0.0}.</p>
      *
      * <p>The order of elements is preserved, with elements from this list appearing first,
-     * followed by elements from the specified list.
+     * followed by elements from the specified list.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1952,6 +2241,7 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * @return a new DoubleList containing elements that are present in either this list or the specified list,
      *         but not in both, considering the number of occurrences.
      *         Returns a copy of this list if {@code b} is {@code null} or empty, or a copy of {@code b} if this list is empty.
+     * @throws OutOfMemoryError if the resulting list length exceeds the maximum supported array size
      * @see #symmetricDifference(double[])
      * @see #difference(DoubleList)
      * @see #intersection(DoubleList)
@@ -1963,24 +2253,131 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
             return this.copy();
         } else if (isEmpty()) {
             return b.copy();
+        } else if (b == this) {
+            return new DoubleList();
         }
 
-        final Multiset<Double> bOccurrences = b.toMultiset();
-        final DoubleList c = new DoubleList(N.max(9, Math.abs(size() - b.size())));
+        if (size < b.size) {
+            // Hash only this list's distinct elements to bound auxiliary memory to O(min(|this|, |b|)):
+            // values absent from this list survive in b unconditionally, and for values in this list the
+            // earliest max(0, count_b - count_a) positions in b survive in index order.
+            final LongList.LongCountMap bCountsForA = new LongList.LongCountMap(Math.min(64, size));
+
+            for (int i = 0; i < size; i++) {
+                bCountsForA.putZeroIfAbsent(Double.doubleToLongBits(elementData[i]));
+            }
+
+            for (int i = 0, len = b.size; i < len; i++) {
+                bCountsForA.incrementIfPresent(Double.doubleToLongBits(b.elementData[i]));
+            }
+
+            if (bCountsForA.totalCount() == 0) {
+                final long totalLen = (long) size + b.size;
+
+                if (totalLen > MAX_ARRAY_SIZE) {
+                    throw new OutOfMemoryError("Required capacity is too large: " + totalLen + " > " + MAX_ARRAY_SIZE);
+                }
+
+                final double[] res = new double[(int) totalLen];
+                N.copy(elementData, 0, res, 0, size);
+                N.copy(b.elementData, 0, res, size, b.size);
+                return of(res);
+            }
+
+            // Not presized for size: most elements may cancel, and the result keeps this array (review 2026-11-28: a
+            // size-long array was retained for a one-element result). ensureCapacity below sizes it for the final length.
+            final DoubleList c = new DoubleList(Math.min(size, 9));
+            int cancelledCount = 0;
+
+            for (int i = 0; i < size; i++) {
+                final double v = elementData[i];
+
+                if (bCountsForA.decrementIfPositive(Double.doubleToLongBits(v))) {
+                    cancelledCount++;
+                } else {
+                    c.add(v);
+                }
+            }
+
+            final long totalLen = (long) size + b.size - 2L * cancelledCount;
+
+            if (totalLen > MAX_ARRAY_SIZE) {
+                throw new OutOfMemoryError("Required capacity is too large: " + totalLen + " > " + MAX_ARRAY_SIZE);
+            }
+
+            c.ensureCapacity((int) totalLen);
+            final double[] res = c.elementData;
+            int w = c.size;
+            int skipped = 0;
+
+            for (int i = 0, bLen = b.size; i < bLen; i++) {
+                final double v = b.elementData[i];
+
+                if (bCountsForA.decrementOrAbsent(Double.doubleToLongBits(v))) {
+                    res[w++] = v;
+                } else if (++skipped == cancelledCount) {
+                    final int tailLen = bLen - i - 1;
+
+                    if (tailLen > 0) {
+                        N.copy(b.elementData, i + 1, res, w, tailLen);
+                        w += tailLen;
+                    }
+
+                    break;
+                }
+            }
+
+            c.size = w;
+            return c;
+        }
+
+        final LongList.LongCountMap bOccurrences = new LongList.LongCountMap(Math.min(64, b.size));
+
+        for (int i = 0, len = b.size; i < len; i++) {
+            bOccurrences.increment(Double.doubleToLongBits(b.elementData[i]));
+        }
+
+        final DoubleList c = new DoubleList(N.max(9, size - b.size));
 
         for (int i = 0, len = size(); i < len; i++) {
-            if (!bOccurrences.remove(elementData[i])) {
-                c.add(elementData[i]);
+            final double v = elementData[i];
+
+            if (!bOccurrences.decrementIfPositive(Double.doubleToLongBits(v))) {
+                c.add(v);
+            } else if (bOccurrences.totalCount() == 0) {
+                final int tailLen = len - i - 1;
+
+                if (tailLen > 0) {
+                    c.ensureCapacity(c.size + tailLen);
+                    N.copy(elementData, i + 1, c.elementData, c.size, tailLen);
+                    c.size += tailLen;
+                }
+
+                return c;
             }
         }
 
-        for (int i = 0, len = b.size(); i < len; i++) {
-            if (bOccurrences.remove(b.elementData[i])) {
-                c.add(b.elementData[i]);
+        final long remaining = bOccurrences.totalCount();
+
+        if (remaining > 0) {
+            final long totalLen = c.size + remaining;
+
+            if (totalLen > MAX_ARRAY_SIZE) {
+                throw new OutOfMemoryError("Required capacity is too large: " + totalLen + " > " + MAX_ARRAY_SIZE);
             }
 
-            if (bOccurrences.isEmpty()) {
-                break;
+            c.ensureCapacity((int) totalLen);
+
+            for (int i = 0, len = b.size(); i < len; i++) {
+                final double v = b.elementData[i];
+
+                if (bOccurrences.decrementIfPositive(Double.doubleToLongBits(v))) {
+                    c.add(v);
+
+                    if (bOccurrences.totalCount() == 0) {
+                        break;
+                    }
+                }
             }
         }
 
@@ -1997,7 +2394,7 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * {@code -0.0} does not match {@code 0.0}.</p>
      *
      * <p>The order of elements is preserved, with elements from this list appearing first,
-     * followed by elements from the specified array.
+     * followed by elements from the specified array.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2018,8 +2415,8 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * the result is a subsequence of the second operand by value. The complete result also includes the
      * first operand's unmatched occurrences and is not necessarily equal to
      * {@code difference(b)}
-     * followed by {@code b.difference(this)} when the second operand holds duplicates of a partially
-     * cancelled value. For example {@code DoubleList.of(2d).symmetricDifference(DoubleList.of(2d, 1d, 2d))}
+     * followed by {@code DoubleList.of(b).difference(this)} when the second operand holds duplicates of a partially
+     * cancelled value. For example {@code DoubleList.of(2d).symmetricDifference(new double[] {2d, 1d, 2d})}
      * returns {@code [2.0, 1.0]}, whereas concatenating the two differences would give {@code [1.0, 2.0]};
      * both contain the same elements.</p>
      *
@@ -2027,6 +2424,7 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * @return a new DoubleList containing elements that are present in either this list or the specified array,
      *         but not in both, considering the number of occurrences.
      *         Returns a copy of this list if {@code b} is {@code null} or empty, or a copy of {@code b} if this list is empty.
+     * @throws OutOfMemoryError if the resulting list length exceeds the maximum supported array size
      * @see #symmetricDifference(DoubleList)
      * @see #difference(double[])
      * @see #intersection(double[])
@@ -2265,10 +2663,13 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * an odd number of elements, this is the exact middle element. For lists with an even number of
      * elements, this method returns the lower of the two middle elements (not the average).</p>
      *
+     * <p><b>Note:</b> The median ordering places NaN after all other values, so the result is NaN only
+     * when NaN occupies the median position. The list is not modified.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DoubleList list = DoubleList.of(5.0, 2.0, 8.0, 1.0, 9.0);
-     * OptionalDouble median = list.lowerMedian();  // returns sorted: [1.0, 2.0, 5.0, 8.0, 9.0]; median = OptionalDouble[5.0]
+     * OptionalDouble median = list.lowerMedian();  // returns OptionalDouble[5.0] (middle of sorted [1.0, 2.0, 5.0, 8.0, 9.0]; list is not modified)
      * }</pre>
      *
      * @return an OptionalDouble containing the median value if the list is non-empty, or an empty OptionalDouble if the list is empty
@@ -2283,6 +2684,9 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
      * <p>The median is computed for elements from {@code fromIndex} (inclusive) to {@code toIndex} (exclusive).
      * For ranges with an odd number of elements, this returns the exact middle element when sorted.
      * For ranges with an even number of elements, this returns the lower of the two middle elements.</p>
+     *
+     * <p><b>Note:</b> The median ordering places NaN after all other values, so the result is NaN only
+     * when NaN occupies the median position. The list is not modified.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2749,7 +3153,11 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
         rangeCheck(i);
         rangeCheck(j);
 
-        set(i, set(j, elementData[i]));
+        if (i != j) {
+            final double tmp = elementData[i];
+            elementData[i] = elementData[j];
+            elementData[j] = tmp;
+        }
     }
 
     /**
@@ -2848,12 +3256,20 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     @Override
     public List<DoubleList> split(final int fromIndex, final int toIndex, final int chunkSize) throws IndexOutOfBoundsException, IllegalArgumentException {
         checkFromToIndex(fromIndex, toIndex);
+        N.checkArgPositive(chunkSize, cs.chunkSize);
 
-        final List<double[]> arrays = N.split(elementData, fromIndex, toIndex, chunkSize);
-        final List<DoubleList> result = new ArrayList<>(arrays.size());
+        final int len = toIndex - fromIndex;
 
-        for (final double[] array : arrays) {
-            result.add(of(array));
+        if (len == 0) {
+            return new ArrayList<>();
+        }
+
+        final List<DoubleList> result = new ArrayList<>((len - 1) / chunkSize + 1);
+
+        for (int i = fromIndex; i < toIndex;) {
+            final int end = (toIndex - i) <= chunkSize ? toIndex : i + chunkSize;
+            result.add(of(N.copyOfRange(elementData, i, end)));
+            i = end;
         }
 
         return result;
@@ -2875,7 +3291,7 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     @Override
     public DoubleList trimToSize() {
         if (elementData.length > size) {
-            elementData = N.copyOfRange(elementData, 0, size);
+            elementData = size == 0 ? N.EMPTY_DOUBLE_ARRAY : N.copyOfRange(elementData, 0, size);
         }
 
         return this;
@@ -3240,7 +3656,9 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
     public double removeLast() throws NoSuchElementException {
         throwNoSuchElementExceptionIfEmpty();
 
-        return removeAt(size - 1);
+        final double oldValue = elementData[--size];
+        elementData[size] = 0;
+        return oldValue;
     }
 
     /**
@@ -3369,7 +3787,7 @@ public final class DoubleList extends PrimitiveList<Double, double[], DoubleList
                     "Invalid serialized DoubleList: size=" + sz + ", elementData=" + (a == null ? "null" : a.getClass().getSimpleName()));
         }
 
-        elementData = array;
+        elementData = array.length == 0 ? N.EMPTY_DOUBLE_ARRAY : array;
         size = sz;
     }
 }

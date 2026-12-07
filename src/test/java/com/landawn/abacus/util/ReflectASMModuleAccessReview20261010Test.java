@@ -153,7 +153,7 @@ class ReflectASMModuleAccessReview20261010Test extends TestBase {
 
         final JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
         assertNotNull(compiler, "The named-module regression fixture requires a JDK");
-        final List<String> arguments = new ArrayList<>(List.of("--release", "21", "--module-source-path", sources.getParent().toString(), "--add-reads",
+        final List<String> arguments = new ArrayList<>(List.of("--release", "21", "--module-source-path", "fixture.access=" + sources, "--add-reads",
                 "fixture.access=ALL-UNNAMED", "-classpath", System.getProperty("java.class.path"), "-d", modules.toString()));
         try (var files = Files.walk(sources)) {
             files.filter(path -> path.toString().endsWith(".java")).sorted().forEach(path -> arguments.add(path.toString()));

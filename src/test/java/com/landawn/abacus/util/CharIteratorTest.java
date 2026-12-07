@@ -419,4 +419,129 @@ public class CharIteratorTest extends TestBase {
         assertThrows(IllegalStateException.class, nullResult::hasNext);
         assertEquals(1, nullCalls.get());
     }
+
+    @Test
+    public void testGeneratePreservesSlotWhenValueSupplierThrows() {
+        final AtomicInteger hasNextCalls = new AtomicInteger();
+        final AtomicInteger valueCalls = new AtomicInteger();
+        final CharIterator iter = CharIterator.generate(() -> hasNextCalls.incrementAndGet() <= 2, () -> {
+            if (valueCalls.incrementAndGet() == 1) {
+                throw new IllegalStateException("transient value failure");
+            }
+            return (char) ('A' + valueCalls.get() - 2);
+        });
+
+        assertThrows(IllegalStateException.class, iter::nextChar);
+        assertEquals(1, hasNextCalls.get(), "hasNext should have been evaluated once for the first slot");
+        assertTrue(iter.hasNext(), "approved element slot must remain cached after value supplier failure");
+        assertEquals(1, hasNextCalls.get(), "cached hasNext must not re-invoke stateful condition on retry");
+        assertEquals('A', iter.nextChar());
+        assertEquals('B', iter.nextChar());
+        assertFalse(iter.hasNext());
+        assertEquals(3, hasNextCalls.get());
+    }
+
+    @Test
+    public void testEmptyToArrayReturnsSharedEmptyArrayAndZeroCount() {
+        assertSame(N.EMPTY_CHAR_ARRAY, CharIterator.EMPTY.toArray());
+        assertEquals(0L, CharIterator.EMPTY.count());
+    }
+
+    @Test
+    public void testOfRangeCountExhaustsRemainingElements() {
+        final char[] chars = { 'a', 'b', 'c', 'd', 'e' };
+        final CharIterator iter = CharIterator.of(chars, 1, 4);
+        assertEquals('b', iter.nextChar());
+        assertEquals(2L, iter.count());
+        assertFalse(iter.hasNext());
+        assertEquals(0L, iter.count());
+    }
+
+    @Test
+    public void testDeferDelegatesToArrayToListAndCount() {
+        final AtomicInteger arrayCalls = new AtomicInteger();
+        final CharIterator deferredArray = CharIterator.defer(() -> {
+            arrayCalls.incrementAndGet();
+            return CharIterator.of('x', 'y', 'z');
+        });
+        assertEquals(0, arrayCalls.get());
+        assertArrayEquals(new char[] { 'x', 'y', 'z' }, deferredArray.toArray());
+        assertEquals(1, arrayCalls.get());
+        assertFalse(deferredArray.hasNext());
+
+        final AtomicInteger listCalls = new AtomicInteger();
+        final CharIterator deferredList = CharIterator.defer(() -> {
+            listCalls.incrementAndGet();
+            return CharIterator.of('m', 'n');
+        });
+        assertEquals(0, listCalls.get());
+        assertEquals(CharList.of('m', 'n'), deferredList.toList());
+        assertEquals(1, listCalls.get());
+        assertFalse(deferredList.hasNext());
+
+        final AtomicInteger countCalls = new AtomicInteger();
+        final CharIterator deferredCount = CharIterator.defer(() -> {
+            countCalls.incrementAndGet();
+            return CharIterator.of(new char[] { 'a', 'b', 'c', 'd' }, 1, 4);
+        });
+        assertEquals(0, countCalls.get());
+        assertEquals(3L, deferredCount.count());
+        assertEquals(1, countCalls.get());
+        assertFalse(deferredCount.hasNext());
+    }
+
+    @Test
+    public void testCountDoesNotInvokeBoxedNext() {
+        final CharIterator iter = new CharIterator() {
+            private int remaining = 3;
+
+            @Override
+            public boolean hasNext() {
+                return remaining > 0;
+            }
+
+            @Override
+            public char nextChar() {
+                if (remaining <= 0) {
+                    throw new NoSuchElementException();
+                }
+                return (char) ('a' + --remaining);
+            }
+
+            @SuppressWarnings("deprecation")
+            @Override
+            public Character next() {
+                throw new AssertionError("count() must not box elements via next()");
+            }
+        };
+
+        assertEquals(3L, iter.count());
+        assertFalse(iter.hasNext());
+    }
+
+    @Test
+    public void testFilterLatchesExhaustion() {
+        // A revivable source: its second hasNext() reports exhaustion, later calls would report more elements.
+        // Once the filtered iterator has reported exhaustion it must stay exhausted and not poll the source again.
+        final int[] polls = { 0 };
+        final CharIterator revivable = new CharIterator() {
+            @Override
+            public boolean hasNext() {
+                return ++polls[0] != 2;
+            }
+
+            @Override
+            public char nextChar() {
+                return (char) ('a' + polls[0]);
+            }
+        };
+
+        final CharIterator filtered = revivable.filter(x -> true);
+        assertTrue(filtered.hasNext());
+        assertEquals('b', filtered.nextChar());
+        assertFalse(filtered.hasNext());
+        assertFalse(filtered.hasNext());
+        assertThrows(NoSuchElementException.class, filtered::nextChar);
+        assertEquals(2, polls[0], "the source must not be polled again after it reported exhaustion");
+    }
 }

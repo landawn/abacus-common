@@ -16,6 +16,16 @@ package com.landawn.abacus.util;
  * // Using ORDINAL - stored as 0, 1, 2, 3
  * @Type(enumerated = EnumType.ORDINAL)
  * private Status orderStatus;
+ *
+ * // Using CODE - stored via public int code() (or int intValue())
+ * public enum Priority {
+ *     LOW(10), HIGH(20);
+ *     private final int code;
+ *     Priority(int code) { this.code = code; }
+ *     public int code() { return code; }
+ * }
+ * @Type(enumerated = EnumType.CODE)
+ * private Priority taskPriority;
  * }</pre>
  *
  */
@@ -72,8 +82,8 @@ public enum EnumType {
      * <p>Unlike {@link #ORDINAL}, the code value is explicitly assigned by the enum author
      * and is stable across reordering, making it safer for long-lived persisted data.
      * The enum must expose one of those public accessors with an exact primitive {@code int}
-     * return type; otherwise type resolution fails with a runtime exception. If both are present,
-     * {@code code()} takes precedence.</p>
+     * return type (if both are present, {@code code()} takes precedence), and every constant must
+     * return a distinct code value; otherwise type resolution fails with a runtime exception.</p>
      */
     CODE
 }

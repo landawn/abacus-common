@@ -440,4 +440,46 @@ public class CharIteratorExTest extends TestBase {
         iter.closeResource();
         assertEquals(1, src.closed);
     }
+
+    @Test
+    public void testOfCharIteratorDelegatesCount() {
+        final int[] countCalls = { 0 };
+        final int[] nextCalls = { 0 };
+        final CharIterator delegate = new CharIterator() {
+            private int remaining = 5;
+
+            @Override
+            public boolean hasNext() {
+                return remaining > 0;
+            }
+
+            @Override
+            public char nextChar() {
+                nextCalls[0]++;
+                remaining--;
+                return (char) ('a' + remaining);
+            }
+
+            @Override
+            public long count() {
+                countCalls[0]++;
+                final long r = remaining;
+                remaining = 0;
+                return r;
+            }
+        };
+
+        final CharIteratorEx wrapped = CharIteratorEx.of(delegate);
+        assertEquals(5L, wrapped.count());
+        assertEquals(1, countCalls[0]);
+        assertEquals(0, nextCalls[0]);
+        assertFalse(wrapped.hasNext());
+        assertEquals(0L, wrapped.count());
+
+        final CharIterator arrayIter = CharIterator.of('a', 'b', 'c', 'd');
+        final CharIteratorEx fromWrapped = CharIteratorEx.from(arrayIter);
+        assertEquals('a', fromWrapped.nextChar());
+        assertEquals(3L, fromWrapped.count());
+        assertFalse(fromWrapped.hasNext());
+    }
 }

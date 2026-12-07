@@ -165,7 +165,7 @@ interface JsonReader {
      * int token = reader.nextToken(intType);
      * }</pre>
      *
-     * @param nextTokenValueType the expected type of the next token's value (used as a parsing hint)
+     * @param nextTokenValueType the expected type of the next token's value (used as a parsing hint; may be {@code null})
      * @return the token identifier, or {@link #EOF} ({@code -1}) if no next symbol is found
      * @throws UncheckedIOException if reading from the underlying character stream fails
      * @throws ParsingException if a quoted string is unterminated, an escape sequence is malformed, or unquoted token text contains unexpected whitespace
@@ -227,8 +227,9 @@ interface JsonReader {
      * }</pre>
      *
      * @param <T> the target type
-     * @param type the type to convert the value to
-     * @return the converted value
+     * @param type the type to convert the value to (must not be {@code null})
+     * @return the converted value, or {@code null} when the token is JSON {@code null} for a non-primitive, non-{@code Optional}/{@code Nullable} type
+     * @throws ParsingException if conversion of the token value fails with a parsing error
      */
     <T> T readValue(Type<? extends T> type);
 

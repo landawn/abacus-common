@@ -14,6 +14,7 @@
 
 package com.landawn.abacus.pool;
 
+import java.io.InvalidObjectException;
 import java.io.Serial;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -76,14 +77,27 @@ public abstract class AbstractPool implements Pool {
     static final float DEFAULT_BALANCE_FACTOR = 0.2f;
 
     /**
+     * Number of threads in {@link #scheduledExecutor}: the available processors, but at least 2 and at most 8.
+     *
+     * <p>A {@link ScheduledThreadPoolExecutor} never grows past its core size, so this is also the number of
+     * eviction sweeps that can run at once across every pool in the JVM. The previous fixed size of 64 could
+     * leave up to 64 mostly idle threads behind; sweeps are short and lock-bound, so a few threads keep up.
+     * The cost is shared: a slow {@code Poolable.destroy(Caller.EVICT)} callback in one pool now delays the
+     * sweeps of other pools, so keep eviction callbacks short or hand slow cleanup to another executor.</p>
+     */
+    static final int EVICTION_THREAD_COUNT = Math.min(8, Math.max(2, Runtime.getRuntime().availableProcessors()));
+
+    /**
      * Shared scheduled executor service for all pool instances.
      * Used for running periodic eviction tasks.
      */
     static final ScheduledExecutorService scheduledExecutor;
 
     static {
-        final ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(64);
-        executor.setKeepAliveTime(180, TimeUnit.SECONDS);
+        final ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(EVICTION_THREAD_COUNT);
+        // Idle threads exit after 60s (was 180s). A pool whose eviction delay exceeds this starts a new
+        // thread for each sweep, which is cheap at that frequency and frees the thread in between.
+        executor.setKeepAliveTime(60, TimeUnit.SECONDS);
         executor.allowCoreThreadTimeOut(true);
         executor.setRemoveOnCancelPolicy(true);
         scheduledExecutor = MoreExecutors.getExitingScheduledExecutorService(executor);
@@ -150,6 +164,26 @@ public abstract class AbstractPool implements Pool {
      */
     static Condition newCondition(final ReentrantLock lock) {
         return lock.newCondition();
+    }
+
+    /**
+     * Returns what is left of a wait budget after the time spent since {@code startNanoTime}, never negative.
+     *
+     * <p>Clamping the elapsed time at zero is defensive: {@link System#nanoTime()} does not go backwards, but a
+     * negative elapsed time subtracted from a budget near {@link Long#MAX_VALUE} would overflow to a negative
+     * remainder and end the wait at once.</p>
+     *
+     * @param nanos the wait budget in nanoseconds
+     * @param startNanoTime the {@link System#nanoTime()} reading taken when the wait started
+     * @return the remaining budget in nanoseconds, between {@code 0} and {@code nanos} ({@code 0} if {@code nanos <= 0})
+     */
+    static long subtractElapsedNanos(final long nanos, final long startNanoTime) {
+        if (nanos <= 0L) {
+            return 0L;
+        }
+
+        final long elapsed = Math.max(0L, System.nanoTime() - startNanoTime);
+        return Math.max(0L, nanos - elapsed);
     }
 
     /** Propagates JVM-fatal failures while allowing callers to contain other optional/user-code failures. */
@@ -233,8 +267,6 @@ public abstract class AbstractPool implements Pool {
         this.autoBalance = autoBalance;
         this.balanceFactor = balanceFactor == 0f ? DEFAULT_BALANCE_FACTOR : balanceFactor; // NOSONAR
 
-        initShutdownHook();
-
         // NOTE: subclass constructors must call registerShutdownHook() as their LAST statement,
         // AFTER initializing all fields the close()-path touches (pool collection, comparator,
         // scheduleFuture). Registering here would publish `this` to the JVM shutdown thread
@@ -245,7 +277,8 @@ public abstract class AbstractPool implements Pool {
     /**
      * Creates (but does not register) the JVM shutdown hook that closes this pool. The hook is kept
      * in a field so it can later be registered by {@link #registerShutdownHook()} and removed by
-     * {@link #removeShutdownHook()}. It is called from the constructor and again after
+     * {@link #removeShutdownHook()}. {@link #registerShutdownHook()} calls this when no hook exists yet,
+     * so the hook is created only when it is registered: by a subclass constructor, or again after
      * deserialization, since the hook thread is not serializable state.
      */
     final void initShutdownHook() {
@@ -272,6 +305,10 @@ public abstract class AbstractPool implements Pool {
      * @throws SecurityException if a security manager denies registering the shutdown hook
      */
     protected final void registerShutdownHook() throws IllegalStateException, IllegalArgumentException {
+        if (shutdownHook == null) {
+            initShutdownHook();
+        }
+
         Runtime.getRuntime().addShutdownHook(shutdownHook);
     }
 
@@ -344,8 +381,7 @@ public abstract class AbstractPool implements Pool {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * PoolStats stats = pool.stats();
-     * double hitRate = stats.getCount() > 0 ?
-     *     (double) stats.hitCount() / stats.getCount() : 0.0;
+     * double hitRate = stats.hitRate();
      * System.out.println("Hit rate: " + (hitRate * 100) + "%");
      * System.out.println("Pool utilization: " + stats.size() + "/" + stats.capacity());
      * }</pre>
@@ -355,12 +391,24 @@ public abstract class AbstractPool implements Pool {
      */
     @Override
     public PoolStats stats() throws IllegalStateException {
-        final long currentHitCount = hitCount.get();
-        final long currentMissCount = missCount.get();
-        final long currentGetCount = currentHitCount + currentMissCount;
+        assertNotClosed();
 
-        return new PoolStats(capacity, size(), putCount.get(), currentGetCount, currentHitCount, currentMissCount, evictionCount.get(),
-                maxMemorySize <= 0 ? -1 : maxMemorySize, isMemoryTracked() ? totalDataSize.get() : -1);
+        // Check closed state here, not only through size(): a subclass whose size() does not check it would
+        // otherwise report stats for a closed pool. The lock keeps size, put/eviction counts and memory usage
+        // consistent with each other; hit/miss counts are updated after their operation releases the lock,
+        // so they can be a moment ahead of or behind the rest.
+        lock.lock();
+        try {
+            assertNotClosed();
+            final int currentSize = size();
+            final long currentHitCount = hitCount.get();
+            final long currentMissCount = missCount.get();
+
+            return new PoolStats(capacity, currentSize, putCount.get(), currentHitCount + currentMissCount, currentHitCount, currentMissCount,
+                    evictionCount.get(), maxMemorySize <= 0 ? -1 : maxMemorySize, isMemoryTracked() ? totalDataSize.get() : -1);
+        } finally {
+            lock.unlock();
+        }
     }
 
     /**
@@ -373,6 +421,27 @@ public abstract class AbstractPool implements Pool {
      */
     boolean isMemoryTracked() {
         return maxMemorySize > 0;
+    }
+
+    /**
+     * Validates the settings and counters restored by deserialization against the rules the constructor
+     * enforces, so a corrupted or crafted stream cannot produce a pool that a constructor would reject.
+     * Concrete pools call it from their {@code readObject} before restoring any state.
+     *
+     * @param hasMemoryMeasure whether the deserialized pool has a memory measure
+     * @throws InvalidObjectException if a setting is outside its constructor range (a negative capacity, eviction
+     *         delay or memory limit; a balance factor that is not finite or not in (0, 1]; a {@code null} eviction
+     *         policy; a positive memory limit without a memory measure), or if a counter is {@code null} or negative
+     *         or the hit and miss counts add up to more than {@link Long#MAX_VALUE}
+     */
+    final void validateDeserializedBaseState(final boolean hasMemoryMeasure) throws InvalidObjectException {
+        if (capacity < 0 || evictDelayInMillis < 0 || maxMemorySize < 0 || !Float.isFinite(balanceFactor) || balanceFactor <= 0f || balanceFactor > 1f
+                || evictionPolicy == null || (maxMemorySize > 0 && !hasMemoryMeasure) || putCount == null || hitCount == null || missCount == null
+                || evictionCount == null || totalDataSize == null || putCount.get() < 0 || hitCount.get() < 0 || missCount.get() < 0 || evictionCount.get() < 0
+                // stats() reports hitCount + missCount as the get count; an overflowing sum makes every stats() call throw.
+                || hitCount.get() > Long.MAX_VALUE - missCount.get()) {
+            throw new InvalidObjectException("Invalid serialized pool configuration or counters");
+        }
     }
 
     /**

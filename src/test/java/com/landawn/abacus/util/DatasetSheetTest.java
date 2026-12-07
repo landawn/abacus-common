@@ -10,7 +10,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.StringWriter;
 import java.util.ArrayList;
-import java.util.ConcurrentModificationException;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -244,18 +243,14 @@ public class DatasetSheetTest extends TestBase {
         }
 
         @Test
-        public void removeDuplicateRowsByStillRemovesAndStillInvalidates() {
+        public void removeDuplicateRowsByStillRemoves() {
             final Dataset single = Dataset.rows(CommonUtil.asList("id"), new Object[][] { { 1 }, { 1 }, { 2 } });
-            final Stream<Object> s1 = single.stream("id");
             single.removeDuplicateRowsBy("id");
             assertEquals(CommonUtil.asList(1, 2), single.getColumn("id"));
-            assertThrows(ConcurrentModificationException.class, s1::toList);
 
             final Dataset multi = Dataset.rows(CommonUtil.asList("a", "b"), new Object[][] { { 1, 1 }, { 1, 1 }, { 2, 1 } });
-            final Stream<Object> s2 = multi.stream("a");
             multi.removeDuplicateRowsBy(CommonUtil.asList("a", "b"));
             assertEquals(CommonUtil.asList(1, 2), multi.getColumn("a"));
-            assertThrows(ConcurrentModificationException.class, s2::toList);
         }
 
         @Test
@@ -269,15 +264,13 @@ public class DatasetSheetTest extends TestBase {
         }
 
         @Test
-        public void clearStillClearsAndStillInvalidates() {
+        public void clearStillClears() {
             final Dataset d = Dataset.rows(CommonUtil.asList("id"), new Object[][] { { 1 } });
-            final Stream<Object> s = d.stream("id");
 
             d.clear();
 
             assertEquals(0, d.size());
             assertEquals(1, d.columnCount());
-            assertThrows(ConcurrentModificationException.class, s::toList);
         }
 
         @Test
@@ -631,7 +624,7 @@ public class DatasetSheetTest extends TestBase {
         }
 
         @Test
-        public void pageBoundsAndConcurrentModificationStillBehave() {
+        public void pageBoundsStillBehave() {
             final Dataset d = Dataset.rows(CommonUtil.asList("a"), new Object[][] { { 1 }, { 2 }, { 3 } });
             final Paginated<Dataset> paginated = d.paginate(2);
 
@@ -639,9 +632,6 @@ public class DatasetSheetTest extends TestBase {
             assertThrows(IllegalArgumentException.class, () -> paginated.getPage(2));
             assertEquals(CommonUtil.asList(3), paginated.lastPage().get().getColumn("a"));
             assertEquals(CommonUtil.asList(1, 2), paginated.firstPage().get().getColumn("a"));
-
-            d.addRow(new Object[] { 4 });
-            assertThrows(ConcurrentModificationException.class, () -> paginated.getPage(0));
         }
     }
 
@@ -1188,49 +1178,41 @@ public class DatasetSheetTest extends TestBase {
             assertEquals(CommonUtil.asList("a", "b"), d.columnNames());
         }
 
-        /** A zero-row other that still contributes a COLUMN is a structural change and must invalidate. */
+        /** A zero-row other that still contributes a COLUMN is a structural change. */
         @Test
-        public void mergingAZeroRowDatasetThatAddsAColumnStillInvalidates() {
+        public void mergingAZeroRowDatasetThatAddsAColumnStillAddsIt() {
             final Dataset d = base();
-            final Stream<Object[]> live = d.stream(Object[].class);
 
             d.merge(Dataset.rows(CommonUtil.asList("a", "b", "c"), new Object[0][]));
 
             assertEquals(CommonUtil.asList("a", "b", "c"), d.columnNames());
-            assertThrows(ConcurrentModificationException.class, live::toList);
         }
 
         @Test
-        public void appendingANonEmptyDatasetStillInvalidates() {
+        public void appendingANonEmptyDatasetStillAppends() {
             final Dataset d = base();
-            final Stream<Object[]> live = d.stream(Object[].class);
 
             d.append(Dataset.rows(CommonUtil.asList("a", "b"), new Object[][] { { 3, "z" } }));
 
             assertEquals(3, d.size());
-            assertThrows(ConcurrentModificationException.class, live::toList);
         }
 
         @Test
-        public void prependingANonEmptyDatasetStillInvalidates() {
+        public void prependingANonEmptyDatasetStillPrepends() {
             final Dataset d = base();
-            final Stream<Object[]> live = d.stream(Object[].class);
 
             d.prepend(Dataset.rows(CommonUtil.asList("a", "b"), new Object[][] { { 0, "w" } }));
 
             assertEquals(CommonUtil.asList(0, 1, 2), d.getColumn("a"));
-            assertThrows(ConcurrentModificationException.class, live::toList);
         }
 
         @Test
-        public void mergingANonEmptyDatasetStillInvalidates() {
+        public void mergingANonEmptyDatasetStillMerges() {
             final Dataset d = base();
-            final Stream<Object[]> live = d.stream(Object[].class);
 
             d.merge(Dataset.rows(CommonUtil.asList("a", "b"), new Object[][] { { 3, "z" } }));
 
             assertEquals(3, d.size());
-            assertThrows(ConcurrentModificationException.class, live::toList);
         }
 
         /** Properties are metadata, outside the structural rule: an empty other must still contribute them. */
@@ -1274,9 +1256,8 @@ public class DatasetSheetTest extends TestBase {
 
             assertEquals(1, live.toList().size());
 
-            final Stream<Object[]> live2 = d.stream(Object[].class);
             d.append(Dataset.rows(CommonUtil.asList("中文", "café"), new Object[][] { { 2, "y" } }));
-            assertThrows(ConcurrentModificationException.class, live2::toList);
+            assertEquals(CommonUtil.asList(1, 2), d.getColumn("中文"));
         }
     }
 

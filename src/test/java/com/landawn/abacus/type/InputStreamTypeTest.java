@@ -33,6 +33,7 @@ import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
 import com.landawn.abacus.util.CharacterWriter;
@@ -505,4 +506,230 @@ public class InputStreamTypeTest extends TestBase {
     }
     // ---- bug review 2026-09-30 G145 end ----
 
+    @Test
+    public void testAppendTo_nullAppendableFailsFastWithoutConsumingStream() {
+        final ByteArrayInputStream stream = new ByteArrayInputStream("abc".getBytes(StandardCharsets.UTF_8));
+
+        assertThrows(NullPointerException.class, () -> inputStreamType.appendTo(null, stream));
+        assertEquals(3, stream.available());
+        assertEquals('a', stream.read());
+        assertThrows(NullPointerException.class, () -> inputStreamType.appendTo(null, null));
+    }
+
+    @Test
+    public void testAppendTo_nonWriterTargetsAndMultiChunkStreams() throws IOException {
+        final String multiChunk = "a\u00e9\u4e2d\uD83D\uDE00".repeat(3000);
+        final byte[] multiChunkBytes = multiChunk.getBytes(StandardCharsets.UTF_8);
+
+        // StringBuilder path
+        final StringBuilder sb = new StringBuilder();
+        inputStreamType.appendTo(sb, null);
+        assertEquals("null", sb.toString());
+
+        sb.setLength(0);
+        final G135CloseTrackingStream sbStream = new G135CloseTrackingStream(multiChunkBytes);
+        inputStreamType.appendTo(sb, sbStream);
+        assertEquals(multiChunk, sb.toString());
+        org.junit.jupiter.api.Assertions.assertFalse(sbStream.closed);
+        assertEquals(-1, sbStream.read());
+
+        // StringBuffer path
+        final StringBuffer sbuf = new StringBuffer();
+        inputStreamType.appendTo(sbuf, null);
+        assertEquals("null", sbuf.toString());
+
+        sbuf.setLength(0);
+        inputStreamType.appendTo(sbuf, new ByteArrayInputStream(new byte[0]));
+        assertEquals("", sbuf.toString());
+
+        final G135CloseTrackingStream sbufStream = new G135CloseTrackingStream(multiChunkBytes);
+        inputStreamType.appendTo(sbuf, sbufStream);
+        assertEquals(multiChunk, sbuf.toString());
+        org.junit.jupiter.api.Assertions.assertFalse(sbufStream.closed);
+        assertEquals(-1, sbufStream.read());
+
+        // Generic non-Writer/StringBuilder/StringBuffer Appendable path (each chunk appended as its own String copy)
+        final StringBuilder backing = new StringBuilder();
+        final Appendable genericAppendable = new Appendable() {
+            @Override
+            public Appendable append(final CharSequence csq) {
+                backing.append(csq);
+                return this;
+            }
+
+            @Override
+            public Appendable append(final CharSequence csq, final int start, final int end) {
+                backing.append(csq, start, end);
+                return this;
+            }
+
+            @Override
+            public Appendable append(final char c) {
+                backing.append(c);
+                return this;
+            }
+        };
+
+        inputStreamType.appendTo(genericAppendable, null);
+        assertEquals("null", backing.toString());
+
+        backing.setLength(0);
+        inputStreamType.appendTo(genericAppendable, new ByteArrayInputStream(new byte[0]));
+        assertEquals("", backing.toString());
+
+        final G135CloseTrackingStream genericStream = new G135CloseTrackingStream(multiChunkBytes);
+        inputStreamType.appendTo(genericAppendable, genericStream);
+        assertEquals(multiChunk, backing.toString());
+        org.junit.jupiter.api.Assertions.assertFalse(genericStream.closed);
+        assertEquals(-1, genericStream.read());
+    }
+
+    @Test
+    public void testAppendTo_nonWriterReadIOExceptionVsDestinationIOException() {
+        final IOException readFailure = new IOException("stream read failed");
+        final InputStream failingStream = new InputStream() {
+            @Override
+            public int read() throws IOException {
+                throw readFailure;
+            }
+
+            @Override
+            public int read(final byte[] b, final int off, final int len) throws IOException {
+                throw readFailure;
+            }
+        };
+
+        final UncheckedIOException sbThrown = assertThrows(UncheckedIOException.class, () -> inputStreamType.appendTo(new StringBuilder(), failingStream));
+        assertSame(readFailure, sbThrown.getCause());
+
+        final UncheckedIOException sbufThrown = assertThrows(UncheckedIOException.class, () -> inputStreamType.appendTo(new StringBuffer(), failingStream));
+        assertSame(readFailure, sbufThrown.getCause());
+
+        final IOException destFailure = new IOException("appendable failed");
+        final Appendable failingAppendable = new Appendable() {
+            @Override
+            public Appendable append(final CharSequence csq) throws IOException {
+                throw destFailure;
+            }
+
+            @Override
+            public Appendable append(final CharSequence csq, final int start, final int end) throws IOException {
+                throw destFailure;
+            }
+
+            @Override
+            public Appendable append(final char c) throws IOException {
+                throw destFailure;
+            }
+        };
+
+        final IOException propagated = assertThrows(IOException.class,
+                () -> inputStreamType.appendTo(failingAppendable, new ByteArrayInputStream("hello".getBytes(StandardCharsets.UTF_8))));
+        assertSame(destFailure, propagated);
+    }
+
+    // Fix: a custom Appendable gets its own copy of each chunk. CharBuffer.wrap handed it the pooled buffer, which the
+    // next read refills, so an Appendable keeping the CharSequence saw overwritten text.
+    @Test
+    public void testAppendTo_customAppendableKeepingSequencesGetsStableText() throws IOException {
+        final String text = multiChunkText();
+        final RetainingAppendable appendable = new RetainingAppendable();
+
+        TypeFactory.getType(InputStream.class).appendTo(appendable, new ByteArrayInputStream(text.getBytes(StandardCharsets.UTF_8)));
+
+        assertTrue(appendable.parts.size() > 1, "the text should arrive in several chunks");
+        assertEquals(text, appendable.text());
+    }
+
+    /** An Appendable that keeps the CharSequence it receives instead of copying it. */
+    private static final class RetainingAppendable implements Appendable {
+        private final java.util.List<CharSequence> parts = new java.util.ArrayList<>();
+
+        @Override
+        public Appendable append(final CharSequence csq) {
+            parts.add(csq);
+            return this;
+        }
+
+        @Override
+        public Appendable append(final CharSequence csq, final int start, final int end) {
+            parts.add(csq.subSequence(start, end));
+            return this;
+        }
+
+        @Override
+        public Appendable append(final char c) {
+            parts.add(String.valueOf(c));
+            return this;
+        }
+
+        String text() {
+            final StringBuilder sb = new StringBuilder();
+            for (final CharSequence part : parts) {
+                sb.append(part);
+            }
+            return sb.toString();
+        }
+    }
+
+    private static String multiChunkText() {
+        final StringBuilder sb = new StringBuilder();
+        for (int i = 0; sb.length() < 50_000; i++) {
+            sb.append("line-").append(i).append(';');
+        }
+        return sb.toString();
+    }
+
+    @Test
+    public void testSerializeToSingleByteUtf8AndZeroProgressInputStream() throws IOException {
+        final byte[] emojiBytes = "\uD83D\uDE00".getBytes(StandardCharsets.UTF_8);
+        final InputStream singleByteEmoji = new InputStream() {
+            private int pos = 0;
+
+            @Override
+            public int read() {
+                return pos < emojiBytes.length ? (emojiBytes[pos++] & 0xFF) : -1;
+            }
+
+            @Override
+            public int read(final byte[] b, final int off, final int len) {
+                if (len == 0) {
+                    return 0;
+                }
+                if (pos < emojiBytes.length) {
+                    b[off] = emojiBytes[pos++];
+                    return 1;
+                }
+                return -1;
+            }
+        };
+
+        final com.landawn.abacus.util.BufferedJsonWriter bw = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            TypeFactory.getType(InputStream.class).serializeTo(bw, singleByteEmoji, com.landawn.abacus.parser.JsonSerConfig.create());
+            assertEquals("\"\uD83D\uDE00\"", bw.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(bw);
+        }
+
+        final InputStream zeroProgress = new InputStream() {
+            @Override
+            public int read() {
+                return -1;
+            }
+
+            @Override
+            public int read(final byte[] b, final int off, final int len) {
+                return 0;
+            }
+        };
+
+        final com.landawn.abacus.util.BufferedJsonWriter bw2 = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            assertThrows(com.landawn.abacus.exception.UncheckedIOException.class,
+                    () -> TypeFactory.getType(InputStream.class).serializeTo(bw2, zeroProgress, com.landawn.abacus.parser.JsonSerConfig.create()));
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(bw2);
+        }
+    }
 }

@@ -79,13 +79,14 @@ public final class ByteArrayOutputStream extends OutputStream {
      *
      * @param initialCapacity the initial capacity of the buffer
      * @throws IllegalArgumentException if {@code initialCapacity} is negative.
+     * @throws OutOfMemoryError if the requested buffer size exceeds the maximum array size or cannot be allocated
      */
-    public ByteArrayOutputStream(final int initialCapacity) throws IllegalArgumentException {
+    public ByteArrayOutputStream(final int initialCapacity) throws IllegalArgumentException, OutOfMemoryError {
         if (initialCapacity < 0) {
             throw new IllegalArgumentException("Negative initial size: " + initialCapacity);
         }
 
-        buf = new byte[initialCapacity];
+        buf = initialCapacity == 0 ? N.EMPTY_BYTE_ARRAY : new byte[initialCapacity];
     }
 
     /**
@@ -143,6 +144,10 @@ public final class ByteArrayOutputStream extends OutputStream {
 
         if ((off < 0) || (off > b.length) || (length < 0) || (length > b.length - off)) {
             throw new IndexOutOfBoundsException();
+        }
+
+        if (length == 0) {
+            return;
         }
 
         ensureCapacity(count + length);
@@ -371,7 +376,9 @@ public final class ByteArrayOutputStream extends OutputStream {
             throw new OutOfMemoryError();
         }
 
-        if ((minCapacity - buf.length) > 0) {
+        if (N.isEmpty(buf)) {
+            buf = new byte[Math.max(32, minCapacity)];
+        } else if ((minCapacity - buf.length) > 0) {
             int newCapacity = (int) (buf.length * 1.75);
 
             if (newCapacity < 0 || newCapacity > N.MAX_ARRAY_SIZE) {

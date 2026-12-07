@@ -162,6 +162,40 @@ public class OptionalIntType extends AbstractOptionalType<OptionalInt> {
     }
 
     /**
+     * Converts an object to an {@link OptionalInt}.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return an {@code OptionalInt} containing the converted value, or {@link OptionalInt#empty()} if {@code obj} is
+     *         {@code null}, an empty optional/nullable, a wrapper holding {@code null}, or converts to an empty string
+     * @throws NumberFormatException if the string representation of {@code obj} is not a valid integer token
+     * @throws ArithmeticException if the string representation of {@code obj} is outside the {@code int} range
+     */
+    @Override
+    public OptionalInt valueOf(final Object obj) throws NumberFormatException, ArithmeticException {
+        if (obj == null) {
+            return OptionalInt.empty();
+        } else if (obj instanceof OptionalInt opt) {
+            return opt;
+        }
+
+        final Object val = Utils.unwrapValue(obj);
+
+        if (val == Utils.EMPTY_WRAPPER || val == null) {
+            return OptionalInt.empty();
+        }
+
+        final Object unwrapped = val == Utils.NOT_A_WRAPPER ? obj : val;
+
+        if (unwrapped instanceof Integer || unwrapped instanceof Short || unwrapped instanceof Byte) {
+            return OptionalInt.of(((Number) unwrapped).intValue());
+        } else if (unwrapped instanceof String str) {
+            return valueOf(str);
+        }
+
+        return super.valueOf(unwrapped);
+    }
+
+    /**
      * Retrieves an integer value from a ResultSet at the specified column index and wraps it in an {@link OptionalInt}.
      * Handles type conversion if the database column is not an integer type.
      *

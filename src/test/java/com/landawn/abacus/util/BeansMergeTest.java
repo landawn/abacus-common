@@ -2,6 +2,7 @@ package com.landawn.abacus.util;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -10,7 +11,9 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BinaryOperator;
 
 import org.junit.jupiter.api.Test;
@@ -278,6 +281,53 @@ public class BeansMergeTest extends BeansTestSupport {
 
         assertThrows(IllegalArgumentException.class,
                 () -> Beans.mergeIntoIf(simpleBean, new SimpleBean(), (propName, propValue) -> true, propName -> "__bad__", (srcVal, tgtVal) -> srcVal));
+    }
+
+    public record MergeRecordTarget(String name) {
+    }
+
+    @Test
+    public void testMergeInto_PartialConverterReturningNullAndTargetClassReporting() {
+        final SimpleBean source = new SimpleBean("Mapped", 33);
+        source.setActive(true);
+        final SimpleBean target = new SimpleBean("Initial", 10);
+
+        Beans.mergeInto(source, target, propName -> "name".equals(propName) ? "name" : null, (srcVal, tgtVal) -> srcVal);
+        assertEquals("Mapped", target.getName());
+        assertEquals(10, target.getAge());
+
+        final SimpleBean copied = Beans.copyAs(source, (propName, propVal) -> "name".equals(propName), propName -> "name".equals(propName) ? "name" : null,
+                SimpleBean.class);
+        assertEquals("Mapped", copied.getName());
+        assertEquals(0, copied.getAge());
+
+        final IllegalArgumentException nullTargetNameEx = assertThrows(IllegalArgumentException.class,
+                () -> Beans.copyAs(source, (propName, propVal) -> true, propName -> "name".equals(propName) ? "name" : null, SimpleBean.class));
+        assertTrue(nullTargetNameEx.getMessage().contains("No property found by name: null"));
+
+        final IllegalArgumentException recordEx = assertThrows(IllegalArgumentException.class,
+                () -> Beans.copyAs(source, (propName, propVal) -> true, MergeRecordTarget.class));
+        assertTrue(recordEx.getMessage().contains("MergeRecordTarget"));
+        assertFalse(recordEx.getMessage().contains("[Ljava.lang.Object;"));
+
+        final IllegalArgumentException convertedEx = assertThrows(IllegalArgumentException.class,
+                () -> Beans.mergeInto(source, target, List.of("name"), propName -> "unmappedTarget"));
+        assertTrue(convertedEx.getMessage().contains("unmappedTarget"));
+    }
+
+    @Test
+    public void testMergeInto_DuplicateSelectedSpellingsMergedOnce() {
+        final SimpleBean source = new SimpleBean("Jane", 30);
+        final SimpleBean target = new SimpleBean("John", 25);
+        final AtomicInteger mergeCalls = new AtomicInteger();
+
+        Beans.mergeInto(source, target, Arrays.asList("name", "NAME", "getName"), (BinaryOperator<Object>) (s, t) -> {
+            mergeCalls.incrementAndGet();
+            return s + "!";
+        });
+
+        assertEquals(1, mergeCalls.get());
+        assertEquals("Jane!", target.getName());
     }
 
 }

@@ -1,5 +1,6 @@
 package com.landawn.abacus.util;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -443,5 +444,102 @@ public class FilenameUtilTest extends TestBase {
     public void testIsExtensionNoMatch() {
         assertFalse(FilenameUtil.isExtension("a.txt", new String[] { "doc", "pdf" }));
         assertTrue(FilenameUtil.isExtension("a.txt", new String[] { "doc", "txt" }));
+    }
+
+    @Test
+    public void testGetPrefixLengthRejectsNonAsciiLongS() {
+        // U+017F ('ſ') uppercases to ASCII 'S' under Character.toUpperCase, but is not an ASCII drive letter.
+        assertEquals(-1, FilenameUtil.getPrefixLength("\u017F:"));
+        assertEquals(-1, FilenameUtil.getPrefixLength("\u017F:a"));
+        assertEquals(-1, FilenameUtil.getPrefixLength("\u017F:\\a"));
+        assertNull(FilenameUtil.getPrefix("\u017F:\\a"));
+        assertNull(FilenameUtil.normalize("\u017F:\\a"));
+
+        // ASCII letter boundaries
+        assertEquals(2, FilenameUtil.getPrefixLength("a:file.txt"));
+        assertEquals(2, FilenameUtil.getPrefixLength("z:file.txt"));
+        assertEquals(3, FilenameUtil.getPrefixLength("A:\\file.txt"));
+        assertEquals(3, FilenameUtil.getPrefixLength("Z:\\file.txt"));
+        assertEquals(-1, FilenameUtil.getPrefixLength("@:file.txt"));
+        assertEquals(-1, FilenameUtil.getPrefixLength("[:file.txt"));
+        assertEquals(-1, FilenameUtil.getPrefixLength("`:file.txt"));
+        assertEquals(-1, FilenameUtil.getPrefixLength("{:file.txt"));
+    }
+
+    @Test
+    public void testGetPrefixUnixTildeWithoutSeparatorRejectsNullByte() {
+        assertEquals("~user/", FilenameUtil.getPrefix("~user"));
+        assertThrows(IllegalArgumentException.class, () -> FilenameUtil.getPrefix("~us\0er"));
+    }
+
+    @Test
+    public void testWildcardMatchAndSplitOnTokensEdgeCases() {
+        assertTrue(FilenameUtil.wildcardMatch("", ""));
+        assertTrue(FilenameUtil.wildcardMatch("", "*"));
+        assertTrue(FilenameUtil.wildcardMatch("", "***"));
+        assertFalse(FilenameUtil.wildcardMatch("", "?"));
+        assertFalse(FilenameUtil.wildcardMatch("", "*a"));
+
+        assertTrue(FilenameUtil.wildcardMatch("plain.txt", "plain.txt", IOCase.SENSITIVE));
+        assertFalse(FilenameUtil.wildcardMatch("PLAIN.TXT", "plain.txt", IOCase.SENSITIVE));
+        assertTrue(FilenameUtil.wildcardMatch("PLAIN.TXT", "plain.txt", IOCase.INSENSITIVE));
+
+        assertTrue(FilenameUtil.wildcardMatch("ab", "ab***"));
+        assertTrue(FilenameUtil.wildcardMatch("abXcd", "ab*cd***"));
+        assertTrue(FilenameUtil.wildcardMatch("abXXcdYYef", "ab*cd*ef"));
+        assertTrue(FilenameUtil.wildcardMatch("zzaXb", "*a?b"));
+        assertFalse(FilenameUtil.wildcardMatch("zzaXb", "*a?bc"));
+        assertFalse(FilenameUtil.wildcardMatch("short", "*much_longer_literal"));
+
+        final String emojiName = "a\uD83D\uDE00b";
+        assertTrue(FilenameUtil.wildcardMatch(emojiName, "a??b"));
+        assertFalse(FilenameUtil.wildcardMatch(emojiName, "a?b"));
+        assertTrue(FilenameUtil.wildcardMatch(emojiName, "A*B", IOCase.INSENSITIVE));
+
+        assertArrayEquals(new String[] { "" }, FilenameUtil.splitOnTokens(""));
+        assertArrayEquals(new String[] { "plain" }, FilenameUtil.splitOnTokens("plain"));
+        assertArrayEquals(new String[] { "*" }, FilenameUtil.splitOnTokens("*"));
+        assertArrayEquals(new String[] { "*" }, FilenameUtil.splitOnTokens("***"));
+        assertArrayEquals(new String[] { "*", ".txt" }, FilenameUtil.splitOnTokens("*.txt"));
+        assertArrayEquals(new String[] { "file", "?", ".txt" }, FilenameUtil.splitOnTokens("file?.txt"));
+        assertArrayEquals(new String[] { "a", "*", "b" }, FilenameUtil.splitOnTokens("a**b"));
+        assertArrayEquals(new String[] { "a", "*", "?", "*", "b" }, FilenameUtil.splitOnTokens("a*?*b"));
+    }
+
+    @Test
+    public void testWildcardMatch_repeatedMismatchAfterStarOnLongInput() {
+        // Correctness only. The former "< 500 ms" wall-clock bound does not belong in the unit suite (machine-dependent),
+        // and this input runs in linear time both before and after the literal-segment change, so it never told them apart.
+        final int n = 20_000;
+        final String text = "a".repeat(2 * n);
+        final String pattern = "*" + "b".repeat(n);
+
+        assertFalse(FilenameUtil.wildcardMatch(text, pattern));
+        assertFalse(FilenameUtil.wildcardMatch(text, pattern, IOCase.INSENSITIVE));
+
+        // Positive match at the end of a long mismatched prefix still succeeds.
+        assertTrue(FilenameUtil.wildcardMatch(text + "b".repeat(100), "*" + "b".repeat(100)));
+    }
+
+    @Test
+    public void testIsExtensionArrayAndCollectionConsistentWithSingleElementOverload() {
+        // Trailing-dot filenames have an extension separator (indexOfExtension >= 0), so empty/null extension must not match.
+        assertFalse(FilenameUtil.isExtension("file.", ""));
+        assertFalse(FilenameUtil.isExtension("file.", new String[] { "" }));
+        assertFalse(FilenameUtil.isExtension("file.", java.util.List.of("")));
+        assertFalse(FilenameUtil.isExtension("file.", (String) null));
+        assertFalse(FilenameUtil.isExtension("file.", new String[] { null }));
+        assertFalse(FilenameUtil.isExtension("file.", Collections.singletonList(null)));
+
+        // Extensionless filenames match both "" and null elements across all three overloads.
+        assertTrue(FilenameUtil.isExtension("file", (String) null));
+        assertTrue(FilenameUtil.isExtension("file", new String[] { null }));
+        assertTrue(FilenameUtil.isExtension("file", Collections.singletonList(null)));
+        assertTrue(FilenameUtil.isExtension("file", new String[] { "txt", "" }));
+        assertTrue(FilenameUtil.isExtension("file", Arrays.asList("txt", null)));
+
+        // Null-byte filenames still throw IllegalArgumentException.
+        assertThrows(IllegalArgumentException.class, () -> FilenameUtil.isExtension("file\0.txt", new String[] { "txt" }));
+        assertThrows(IllegalArgumentException.class, () -> FilenameUtil.isExtension("file\0.txt", java.util.List.of("txt")));
     }
 }

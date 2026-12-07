@@ -92,6 +92,42 @@ public class MutableShortType extends NumberType<MutableShort> {
     }
 
     /**
+     * Converts an object to a new {@link MutableShort}.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return a new {@code MutableShort} containing the converted value, or {@code null} if {@code obj} is {@code null},
+     *         an empty optional/nullable, a wrapper holding {@code null}, or converts to an empty string
+     * @throws NumberFormatException if the string representation of {@code obj} is not a valid integer token
+     * @throws ArithmeticException if the string representation of {@code obj} is outside the {@code short} range
+     */
+    @Override
+    public MutableShort valueOf(final Object obj) throws NumberFormatException, ArithmeticException {
+        if (obj == null) {
+            return null;
+        } else if (obj instanceof MutableShort ms) {
+            return MutableShort.of(ms.value());
+        }
+
+        final Object val = Utils.unwrapValue(obj);
+
+        if (val == Utils.EMPTY_WRAPPER || val == null) {
+            return null;
+        }
+
+        final Object unwrapped = val == Utils.NOT_A_WRAPPER ? obj : val;
+
+        if (unwrapped instanceof MutableShort ms) {
+            return MutableShort.of(ms.value());
+        } else if (unwrapped instanceof Short || unwrapped instanceof Byte) {
+            return MutableShort.of(((Number) unwrapped).shortValue());
+        } else if (unwrapped instanceof String str) {
+            return valueOf(str);
+        }
+
+        return super.valueOf(unwrapped);
+    }
+
+    /**
      * Retrieves a short value from the specified column in the {@link ResultSet}
      * and wraps it in a {@link MutableShort}.
      * Returns {@code null} if the column value is SQL {@code NULL} (detected via {@link ResultSet#wasNull()}).

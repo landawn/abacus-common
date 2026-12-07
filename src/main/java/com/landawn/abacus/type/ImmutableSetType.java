@@ -68,7 +68,7 @@ public class ImmutableSetType<E> extends AbstractType<ImmutableSet<E>> {
      * @param parameterTypeName the name of the element type parameter
      * @throws IllegalArgumentException if {@code typeClass} is {@code null}, or a supplied type name is {@code null}, blank, or structurally invalid.
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings({ "rawtypes", "unchecked" })
     ImmutableSetType(final Class<?> typeClass, final String parameterTypeName) throws IllegalArgumentException {
         super(getTypeName(typeClass, parameterTypeName, false));
 
@@ -76,7 +76,15 @@ public class ImmutableSetType<E> extends AbstractType<ImmutableSet<E>> {
         declaringName = getTypeName(typeClass, parameterTypeName, true);
         elementType = TypeFactory.getType(parameterTypeName);
         parameterTypes = List.of(elementType);
-        setType = TypeFactory.getType("Set<" + parameterTypeName + ">");
+
+        if (ImmutableNavigableSet.class.isAssignableFrom(typeClass)) {
+            setType = (Type) TypeFactory.getType("NavigableSet<" + parameterTypeName + ">");
+        } else if (ImmutableSortedSet.class.isAssignableFrom(typeClass)) {
+            setType = (Type) TypeFactory.getType("SortedSet<" + parameterTypeName + ">");
+        } else {
+            // Preserve JSON array encounter order for plain ImmutableSet, matching ImmutableSet.of/copyOf/builder.
+            setType = (Type) TypeFactory.getType("LinkedHashSet<" + parameterTypeName + ">");
+        }
     }
 
     /**
@@ -223,7 +231,8 @@ public class ImmutableSetType<E> extends AbstractType<ImmutableSet<E>> {
      * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the string to parse; may be {@code null} or blank
-     * @return a new {@link ImmutableSet} (or the declared sorted/navigable subtype) containing the parsed elements,
+     * @return an {@link ImmutableSet} (or the declared sorted/navigable subtype) containing the parsed elements (the shared
+     *         empty instance for {@code "[]"}),
      *         or {@code null} if {@code str} is {@code null} or blank
      * @throws RuntimeException if the declared element type rejects the non-null input during conversion.
      * @throws ClassCastException if a sorted-set target receives elements that are not mutually comparable.
@@ -234,6 +243,16 @@ public class ImmutableSetType<E> extends AbstractType<ImmutableSet<E>> {
     @MayReturnNull
     @Override
     public ImmutableSet<E> valueOf(final String str) throws RuntimeException, ClassCastException, NullPointerException {
+        if (STR_FOR_EMPTY_ARRAY.equals(str)) {
+            if (ImmutableNavigableSet.class.isAssignableFrom(typeClass)) {
+                return ImmutableNavigableSet.empty();
+            } else if (ImmutableSortedSet.class.isAssignableFrom(typeClass)) {
+                return ImmutableSortedSet.empty();
+            }
+
+            return ImmutableSet.empty();
+        }
+
         final Set<E> set = setType.valueOf(str);
 
         if (set == null) {
@@ -243,12 +262,12 @@ public class ImmutableSetType<E> extends AbstractType<ImmutableSet<E>> {
         // Sorted/navigable subclasses route here too (TypeFactory dispatches on assignability):
         // produce the declared subtype instead of a plain ImmutableSet (ClassCastException).
         if (ImmutableNavigableSet.class.isAssignableFrom(typeClass)) {
-            return ImmutableNavigableSet.copyOf(set);
+            return set.isEmpty() ? ImmutableNavigableSet.empty() : ImmutableNavigableSet.wrap((java.util.NavigableSet<E>) set);
         } else if (ImmutableSortedSet.class.isAssignableFrom(typeClass)) {
-            return ImmutableSortedSet.copyOf(set);
+            return set.isEmpty() ? ImmutableSortedSet.empty() : ImmutableSortedSet.wrap((java.util.SortedSet<E>) set);
         }
 
-        return ImmutableSet.wrap(set);
+        return set.isEmpty() ? ImmutableSet.empty() : ImmutableSet.wrap(set);
     }
 
     /**

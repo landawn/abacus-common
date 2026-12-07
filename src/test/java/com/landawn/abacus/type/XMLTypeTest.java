@@ -219,4 +219,12 @@ public class XMLTypeTest extends TestBase {
         org.junit.jupiter.api.Assertions.assertThrows(com.landawn.abacus.exception.ParsingException.class, () -> objectType.valueOf(bean));
     }
     // ---- bug review 2026-10-02 verify G125 end ----
+
+    @Test
+    public void testValueOfObjectMapEntityRoundTripsThroughXml() {
+        final com.landawn.abacus.util.MapEntity me = new com.landawn.abacus.util.MapEntity("User", Map.of("name", (Object) "Alice"));
+        final Type<com.landawn.abacus.util.MapEntity> xmlMapEntityType = Type.of("XML<MapEntity>");
+        final com.landawn.abacus.util.MapEntity converted = xmlMapEntityType.valueOf((Object) me);
+        assertEquals(me, converted);
+    }
 }

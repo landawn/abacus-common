@@ -2,6 +2,7 @@ package com.landawn.abacus.util;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -485,5 +486,34 @@ public class IndexRangeTest extends AbstractTest {
         assertEquals("[2, 5)", new IndexRange(2, 5).toString());
         assertEquals("[5, 5)", new IndexRange(5, 5).toString());
         assertEquals("[0, 1)", new IndexRange(0, 1).toString());
+    }
+
+    @Test
+    public void test_intersection_reusesContainedInstances() {
+        IndexRange outer = new IndexRange(1, 10);
+        IndexRange inner = new IndexRange(3, 7);
+
+        assertSame(inner, outer.intersection(inner).get());
+        assertSame(inner, inner.intersection(outer).get());
+        assertSame(outer, outer.intersection(new IndexRange(1, 10)).get());
+    }
+
+    @Test
+    public void test_span_reusesEnclosingInstances() {
+        IndexRange outer = new IndexRange(1, 10);
+        IndexRange inner = new IndexRange(3, 7);
+
+        assertSame(outer, outer.span(inner));
+        assertSame(outer, inner.span(outer));
+        assertSame(outer, outer.span(new IndexRange(1, 10)));
+    }
+
+    @Test
+    public void test_shift_zeroReturnsSameInstanceAndMinValueThrows() {
+        IndexRange range = new IndexRange(2, 5);
+        assertSame(range, range.shift(0));
+        assertThrows(IllegalArgumentException.class, () -> range.shift(Integer.MIN_VALUE));
+        assertThrows(IllegalArgumentException.class, () -> range.shift(Integer.MAX_VALUE));
+        assertTrue(range instanceof Immutable);
     }
 }

@@ -94,10 +94,14 @@ public enum IOCase {
      * @see #getName()
      */
     public static IOCase forName(final String name) throws IllegalArgumentException {
-        for (final IOCase ioCase : IOCase.values()) {
-            if (ioCase.getName().equals(name)) {
-                return ioCase;
-            }
+        if (SENSITIVE.name.equals(name)) {
+            return SENSITIVE;
+        }
+        if (INSENSITIVE.name.equals(name)) {
+            return INSENSITIVE;
+        }
+        if (SYSTEM.name.equals(name)) {
+            return SYSTEM;
         }
         throw new IllegalArgumentException("Invalid IOCase name: " + name);
     }
@@ -170,7 +174,8 @@ public enum IOCase {
      *
      * @param str1 the first string to compare, not null
      * @param str2 the second string to compare, not null
-     * @return negative if str1 &lt; str2, zero if str1 equals str2, positive if str1 &gt; str2
+     * @return a negative integer, zero, or a positive integer as {@code str1} is less than, equal to,
+     *         or greater than {@code str2} according to the case rule
      * @throws IllegalArgumentException if either string is null.
      */
     public int checkCompareTo(final String str1, final String str2) throws IllegalArgumentException {
@@ -226,7 +231,7 @@ public enum IOCase {
             throw new IllegalArgumentException(ERROR_MSG_01);
         }
 
-        return str.regionMatches(!sensitive, 0, start, 0, start.length());
+        return sensitive ? str.startsWith(start) : str.regionMatches(true, 0, start, 0, start.length());
     }
 
     /**
@@ -252,7 +257,7 @@ public enum IOCase {
         }
 
         final int endLen = end.length();
-        return str.regionMatches(!sensitive, str.length() - endLen, end, 0, endLen);
+        return sensitive ? str.endsWith(end) : str.regionMatches(true, str.length() - endLen, end, 0, endLen);
     }
 
     /**
@@ -281,7 +286,8 @@ public enum IOCase {
             throw new IllegalArgumentException(ERROR_MSG_01);
         }
 
-        final int toIndex = str.length() - search.length();
+        final int searchLen = search.length();
+        final int toIndex = str.length() - searchLen;
         final int fromIndex = Math.max(0, strStartIndex);
 
         if (toIndex >= fromIndex) {
@@ -292,8 +298,12 @@ public enum IOCase {
                 return str.indexOf(search, fromIndex);
             }
 
+            if (searchLen == 0) {
+                return fromIndex;
+            }
+
             for (int i = fromIndex; i <= toIndex; i++) {
-                if (checkRegionMatches(str, i, search)) {
+                if (str.regionMatches(true, i, search, 0, searchLen)) {
                     return i;
                 }
             }

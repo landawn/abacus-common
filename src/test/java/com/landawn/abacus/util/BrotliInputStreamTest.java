@@ -351,4 +351,51 @@ public class BrotliInputStreamTest extends TestBase {
             assertThrows(IOException.class, in::reset);
         }
     }
+
+    @Test
+    public void testReadHighBitBytesReturnsUnsignedValues() throws IOException {
+        // Uncompressed 5-byte Brotli metablock containing signed-negative byte values (0xFF, 0x80, 0xFE, 0x00, 0x7F).
+        final byte[] highBitBrotli = { 0x0b, 0x02, (byte) 0x80, (byte) 0xFF, (byte) 0x80, (byte) 0xFE, 0x00, 0x7F, 0x03 };
+
+        try (BrotliInputStream in = new BrotliInputStream(new ByteArrayInputStream(highBitBrotli))) {
+            assertEquals(255, in.read());
+            assertEquals(128, in.read());
+            assertEquals(254, in.read());
+            assertEquals(0, in.read());
+            assertEquals(127, in.read());
+            assertEquals(-1, in.read());
+        }
+    }
+
+    @Test
+    public void testDeferredPendingIOExceptionInReadSkipAndClose() throws IOException {
+        // First metablock: valid non-final 5-byte uncompressed block { 10, 20, 30, 40, 50 }; followed by invalid metablock bytes.
+        final byte[] validChunkThenCorrupt = { 0x0b, 0x02, (byte) 0x80, 10, 20, 30, 40, 50, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF };
+
+        // 1. read(byte[], int, int) returns remaining buffered bytes first, then rethrows the deferred IOException on the next read.
+        try (BrotliInputStream in = new BrotliInputStream(new ByteArrayInputStream(validChunkThenCorrupt), 5)) {
+            assertEquals(10, in.read());
+            final byte[] out = new byte[8];
+            assertEquals(4, in.read(out, 0, 8));
+            assertEquals(20, out[0]);
+            assertEquals(30, out[1]);
+            assertEquals(40, out[2]);
+            assertEquals(50, out[3]);
+            assertThrows(IOException.class, () -> in.read(out, 4, 4));
+        }
+
+        // 2. skip(long) returns remaining buffered byte count first, then rethrows the deferred IOException on the next skip/read.
+        try (BrotliInputStream in = new BrotliInputStream(new ByteArrayInputStream(validChunkThenCorrupt), 5)) {
+            assertEquals(10, in.read());
+            assertEquals(4L, in.skip(8));
+            assertThrows(IOException.class, () -> in.skip(1));
+        }
+
+        // 3. close() clears pendingIOException so post-close empty buffer throws IllegalStateException rather than stale IOException.
+        final BrotliInputStream closingIn = new BrotliInputStream(new ByteArrayInputStream(validChunkThenCorrupt), 5);
+        assertEquals(10, closingIn.read());
+        assertEquals(4L, closingIn.skip(8));
+        closingIn.close();
+        assertThrows(IllegalStateException.class, closingIn::read);
+    }
 }

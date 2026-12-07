@@ -1357,4 +1357,241 @@ public class URLEncodedUtilTest extends AbstractTest {
         assertEquals("a&b=x+y", URLEncodedUtil.encode(m));
         assertEquals("http://h/p", URLEncodedUtil.encode("http://h/p", new Object[0], StandardCharsets.UTF_8, NamingPolicy.NO_CHANGE));
     }
+
+    @com.landawn.abacus.annotation.Entity
+    public static class ReadOnlyComputedBean {
+        private String name;
+        private int count;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public int getCount() {
+            return count;
+        }
+
+        public void setCount(final int count) {
+            this.count = count;
+        }
+
+        public int getDoubleCount() {
+            return count * 2;
+        }
+
+        public Runnable getCallback() {
+            return () -> {
+            };
+        }
+    }
+
+    @Data
+    @com.landawn.abacus.annotation.Entity
+    public static class NestedDetailBean {
+        private int count;
+        private String[] tags;
+
+        public int getReadOnlyValue() {
+            return count + 1;
+        }
+    }
+
+    @Data
+    public static class ParentWithNestedBean {
+        private String title;
+        private NestedDetailBean detail;
+    }
+
+    @Test
+    public void testDecodeAndConvertToBeanSkipReadOnlyComputedProperties() {
+        final ReadOnlyComputedBean source = new ReadOnlyComputedBean();
+        source.setName("widget");
+        source.setCount(5);
+
+        final String encoded = URLEncodedUtil.encode(source);
+        assertTrue(encoded.contains("name=widget"));
+        assertTrue(encoded.contains("count=5"));
+        assertTrue(encoded.contains("doubleCount=10"));
+        assertTrue(encoded.contains("callback="));
+
+        // Round-trip must skip read-only getters (including unparsable Runnable and computed int) without failing
+        final ReadOnlyComputedBean decoded = URLEncodedUtil.decode(encoded, ReadOnlyComputedBean.class);
+        assertEquals("widget", decoded.getName());
+        assertEquals(5, decoded.getCount());
+
+        final ReadOnlyComputedBean decodedWithInvalidReadOnly = URLEncodedUtil.decode("name=item&count=3&doubleCount=notAnInt", ReadOnlyComputedBean.class);
+        assertEquals("item", decodedWithInvalidReadOnly.getName());
+        assertEquals(3, decodedWithInvalidReadOnly.getCount());
+
+        final Map<String, String[]> params = new LinkedHashMap<>();
+        params.put("name", new String[] { "fromMap" });
+        params.put("count", new String[] { "4" });
+        params.put("doubleCount", new String[] { "notAnInt" });
+        params.put("callback", new String[] { "unparsable" });
+        final ReadOnlyComputedBean converted = URLEncodedUtil.convertToBean(params, ReadOnlyComputedBean.class);
+        assertEquals("fromMap", converted.getName());
+        assertEquals(4, converted.getCount());
+    }
+
+    @Test
+    public void testDecodeAndConvertToBeanSupportDottedNestedPathsAndCloneArrays() {
+        final ParentWithNestedBean decoded = URLEncodedUtil.decode("title=main&detail.count=7&detail.readOnlyValue=notAnInt", ParentWithNestedBean.class);
+        assertEquals("main", decoded.getTitle());
+        assertNotNull(decoded.getDetail());
+        assertEquals(7, decoded.getDetail().getCount());
+
+        final String[] inputTags = { "alpha", "beta" };
+        final Map<String, String[]> params = new LinkedHashMap<>();
+        params.put("title", new String[] { "nested" });
+        params.put("detail.count", new String[] { "9" });
+        params.put("detail.tags", inputTags);
+        params.put("detail.readOnlyValue", new String[] { "notAnInt" });
+        params.put("unmatchedKey", new String[] { "ignored" });
+
+        final ParentWithNestedBean converted = URLEncodedUtil.convertToBean(params, ParentWithNestedBean.class);
+        assertEquals("nested", converted.getTitle());
+        assertNotNull(converted.getDetail());
+        assertEquals(9, converted.getDetail().getCount());
+        Assertions.assertArrayEquals(new String[] { "alpha", "beta" }, converted.getDetail().getTags());
+
+        // Mutating the caller's array after convertToBean must not mutate the bean's array
+        inputTags[0] = "mutated";
+        Assertions.assertArrayEquals(new String[] { "alpha", "beta" }, converted.getDetail().getTags());
+    }
+
+    @Data
+    public static class NestedLeafBean {
+        private int count;
+        private String[] tags;
+        private List<String> names;
+    }
+
+    @Data
+    public static class ParentWithNestedLeafBean {
+        private String[] tags;
+        private List<String> names;
+        private NestedLeafBean detail;
+    }
+
+    @Test
+    public void testDecodeConvertsDottedNestedArrayAndListLeavesLikeTopLevelProperties() {
+        // r141 stored the whole text as the single element of a nested String[] / List<String> leaf.
+        ParentWithNestedLeafBean decoded = URLEncodedUtil.decode("detail.tags=a,b&tags=a,b", ParentWithNestedLeafBean.class);
+        Assertions.assertArrayEquals(new String[] { "a", "b" }, decoded.getTags());
+        Assertions.assertArrayEquals(new String[] { "a", "b" }, decoded.getDetail().getTags());
+
+        decoded = URLEncodedUtil.decode("detail.tags=%5Ba%2C+b%5D", ParentWithNestedLeafBean.class);
+        Assertions.assertArrayEquals(new String[] { "a", "b" }, decoded.getDetail().getTags());
+
+        decoded = URLEncodedUtil.decode("detail.names=a,b&names=a,b", ParentWithNestedLeafBean.class);
+        assertEquals(Arrays.asList("a", "b"), decoded.getNames());
+        assertEquals(Arrays.asList("a", "b"), decoded.getDetail().getNames());
+
+        // percent-encoded JSON array text ["a","b"] is parsed (r141: one element holding that text)
+        decoded = URLEncodedUtil.decode("detail.names=%5B%22a%22%2C%22b%22%5D&names=%5B%22a%22%2C%22b%22%5D", ParentWithNestedLeafBean.class);
+        assertEquals(Arrays.asList("a", "b"), decoded.getNames());
+        assertEquals(Arrays.asList("a", "b"), decoded.getDetail().getNames());
+
+        // an empty value leaves the leaf null, as at the top level (r141: {""} and [""])
+        decoded = URLEncodedUtil.decode("detail.tags=&detail.names=&tags=&names=&detail.count=3", ParentWithNestedLeafBean.class);
+        assertNull(decoded.getTags());
+        assertNull(decoded.getNames());
+        assertNotNull(decoded.getDetail());
+        assertEquals(3, decoded.getDetail().getCount());
+        assertNull(decoded.getDetail().getTags());
+        assertNull(decoded.getDetail().getNames());
+
+        // a single plain value is unchanged from r141
+        decoded = URLEncodedUtil.decode("detail.tags=a&detail.names=b", ParentWithNestedLeafBean.class);
+        Assertions.assertArrayEquals(new String[] { "a" }, decoded.getDetail().getTags());
+        assertEquals(Arrays.asList("b"), decoded.getDetail().getNames());
+    }
+
+    @Test
+    public void testComponentEncodersRejectNullOutput() {
+        assertThrows(IllegalArgumentException.class, () -> URLEncodedUtil.encUserInfo("", StandardCharsets.UTF_8, null));
+        assertThrows(IllegalArgumentException.class, () -> URLEncodedUtil.encUserInfo("user", StandardCharsets.UTF_8, null));
+        assertThrows(IllegalArgumentException.class, () -> URLEncodedUtil.encUserInfo(null, StandardCharsets.UTF_8, null));
+        assertThrows(IllegalArgumentException.class, () -> URLEncodedUtil.encUric("", StandardCharsets.UTF_8, null));
+        assertThrows(IllegalArgumentException.class, () -> URLEncodedUtil.encPath("", StandardCharsets.UTF_8, null));
+    }
+
+    @Test
+    public void testDecodeOnlyCharsetBehavior() {
+        if (!Charset.isSupported("ISO-2022-CN")) {
+            return;
+        }
+
+        final Charset decodeOnly = Charset.forName("ISO-2022-CN");
+        assertFalse(decodeOnly.canEncode());
+
+        // Safe ASCII and space-as-plus do not invoke CharsetEncoder, matching java.net.URLEncoder
+        assertEquals("a=b+c", URLEncodedUtil.encode(new Object[] { "a", "b c" }, decodeOnly));
+        // Requiring percent-encoding throws UnsupportedOperationException
+        assertThrows(UnsupportedOperationException.class, () -> URLEncodedUtil.encode(new Object[] { "a", "b/c" }, decodeOnly));
+        assertEquals("hello", URLEncodedUtil.decode("a=hello", decodeOnly).get("a"));
+    }
+
+    @Test
+    public void testEncodeUrlPreservesFragmentWithCharSequenceParameters() {
+        assertEquals("https://example.test/api?hello+world#sec",
+                URLEncodedUtil.encode("https://example.test/api#sec", (Object) new StringBuilder("hello world")));
+        assertEquals("https://example.test/api?a=1&a=2#sec", URLEncodedUtil.encode("https://example.test/api#sec", (Object) new StringBuilder("a=1&a=2")));
+        assertEquals("https://example.test/api?x=1#sec", URLEncodedUtil.encode("https://example.test/api?#sec", (Object) new StringBuilder("x=1")));
+        assertEquals("https://example.test/api?a=1&x=2#sec", URLEncodedUtil.encode("https://example.test/api?a=1&#sec", (Object) new StringBuilder("x=2")));
+    }
+
+    public record ComputedRecord(String name, int count) {
+        public Runnable getCallback() {
+            return () -> {
+            };
+        }
+
+        public int getDoubleCount() {
+            return count * 2;
+        }
+    }
+
+    public record ImmutableAddress(String city) {
+    }
+
+    public static class OuterWithImmutableAddress {
+        private ImmutableAddress address;
+
+        public ImmutableAddress getAddress() {
+            return address;
+        }
+
+        public void setAddress(final ImmutableAddress address) {
+            this.address = address;
+        }
+    }
+
+    @Test
+    public void testDecodeAndConvertToBeanSkipComputedRecordPropsRejectImmutableDottedPathAndAcceptCovariantSupplier() {
+        final ComputedRecord src = new ComputedRecord("alpha", 5);
+        final ComputedRecord roundTripped = URLEncodedUtil.decode(URLEncodedUtil.encode(src), ComputedRecord.class);
+        assertEquals(src, roundTripped);
+
+        final ComputedRecord decoded = URLEncodedUtil.decode("name=beta&count=3&doubleCount=notAnInt", ComputedRecord.class);
+        assertEquals(new ComputedRecord("beta", 3), decoded);
+
+        final Map<String, String[]> rawParams = Map.of("name", new String[] { "gamma" }, "count", new String[] { "4" }, "doubleCount",
+                new String[] { "notAnInt" });
+        assertEquals(new ComputedRecord("gamma", 4), URLEncodedUtil.convertToBean(rawParams, ComputedRecord.class));
+
+        assertThrows(UnsupportedOperationException.class, () -> URLEncodedUtil.decode("address.city=NYC", OuterWithImmutableAddress.class));
+        assertThrows(UnsupportedOperationException.class,
+                () -> URLEncodedUtil.convertToBean(Map.of("address.city", new String[] { "NYC" }), OuterWithImmutableAddress.class));
+
+        final java.util.function.Supplier<java.util.LinkedHashMap<String, String>> subSup = java.util.LinkedHashMap::new;
+        final Map<String, String> m1 = URLEncodedUtil.decode("a=1", StandardCharsets.UTF_8, subSup);
+        final Map<String, String> m2 = URLEncodedUtil.decodeLenient("b=2", StandardCharsets.UTF_8, subSup);
+        assertEquals(Map.of("a", "1"), m1);
+        assertEquals(Map.of("b", "2"), m2);
+    }
 }

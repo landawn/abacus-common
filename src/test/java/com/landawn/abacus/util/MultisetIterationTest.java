@@ -17,6 +17,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Set;
+import java.util.Spliterator;
 import java.util.function.Consumer;
 import java.util.function.ObjIntConsumer;
 
@@ -27,6 +28,34 @@ import com.landawn.abacus.util.Multiset.Entry;
 import com.landawn.abacus.util.stream.Stream;
 
 public class MultisetIterationTest extends MultisetTestSupport {
+
+    @Test
+    public void testJdkStreamsBindCountsAndElementsAtTerminalOperation() {
+        final Multiset<String> source = Multiset.of("old");
+        final java.util.stream.Stream<String> sequential = source.stream();
+        final java.util.stream.Stream<String> parallel = source.parallelStream();
+        final java.util.stream.Stream<String> wrapped = ImmutableCollection.wrap(source).stream();
+        final Spliterator<String> direct = source.spliterator();
+        source.clear();
+        source.add("new", 2);
+
+        assertEquals(List.of("new", "new"), sequential.toList());
+        assertEquals(List.of("new", "new"), parallel.toList());
+        assertEquals(List.of("new", "new"), wrapped.toList());
+        final Spliterator<String> split = direct.trySplit();
+        assertNotNull(split);
+        assertEquals(2L, split.getExactSizeIfKnown() + direct.getExactSizeIfKnown());
+        final List<String> collected = new ArrayList<>();
+        split.forEachRemaining(collected::add);
+        direct.forEachRemaining(collected::add);
+        assertEquals(List.of("new", "new"), collected);
+
+        final java.util.stream.Stream<String> sequentialCount = source.stream();
+        final java.util.stream.Stream<String> parallelCount = source.parallelStream();
+        source.add("extra", Integer.MAX_VALUE);
+        assertEquals(Integer.MAX_VALUE + 2L, sequentialCount.count());
+        assertEquals(Integer.MAX_VALUE + 2L, parallelCount.count());
+    }
 
     // elements
 

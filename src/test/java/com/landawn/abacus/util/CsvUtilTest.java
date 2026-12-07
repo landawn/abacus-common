@@ -1,12 +1,15 @@
 package com.landawn.abacus.util;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.Reader;
@@ -15,12 +18,14 @@ import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -753,5 +758,309 @@ public class CsvUtilTest extends CsvUtilTestSupport {
         assertEquals(2, ds.size());
         assertEquals(70_000, ((String) ds.get(0, 0)).length());
         assertEquals("y", ds.get(1, 0));
+    }
+
+    @Test
+    public void testCsvLineParserBySplitter_PreservesUntouchedTrailingQuotedSlots() {
+        final String[] buf = { "P", "Q", "\"R\"" };
+
+        CsvUtil.CSV_LINE_PARSER_BY_SPLITTER.accept(null, buf);
+        assertArrayEquals(new String[] { "P", "Q", "\"R\"" }, buf);
+
+        CsvUtil.CSV_LINE_PARSER_BY_SPLITTER.accept("1,2", buf);
+        assertArrayEquals(new String[] { "1", "2", "\"R\"" }, buf);
+
+        CsvUtil.CSV_LINE_PARSER_BY_SPLITTER.accept("\"x\",y", buf);
+        assertArrayEquals(new String[] { "x", "y", "\"R\"" }, buf);
+    }
+
+    @Test
+    public void testCsvToJson_RejectsNonBeanInferenceClassBeforeReadingOrWriting() {
+        final StringWriter emptyWriter = new StringWriter();
+        assertThrows(IllegalArgumentException.class, () -> CsvUtil.csvToJson(new StringReader(""), null, emptyWriter, String.class));
+        assertEquals("", emptyWriter.toString());
+
+        final StringReader reader = new StringReader("a\n1\n");
+        final StringWriter writer = new StringWriter();
+        assertThrows(IllegalArgumentException.class, () -> CsvUtil.csvToJson(reader, null, writer, String.class));
+        assertEquals("", writer.toString());
+        assertEquals("a\n1\n", IOUtil.readAllToString(reader));
+
+        final File nestedOut = tempDir.resolve("non_bean_dir/out.json").toFile();
+        assertThrows(IllegalArgumentException.class, () -> CsvUtil.csvToJson(testCsvFile, null, nestedOut, String.class));
+        assertFalse(nestedOut.getParentFile().exists());
+
+        final File nestedConvOut = tempDir.resolve("non_bean_conv_dir/out.json").toFile();
+        assertThrows(IllegalArgumentException.class,
+                () -> CsvUtil.converter().source(testCsvFile).beanClassForColumnTypeInference(String.class).csvToJson(nestedConvOut));
+        assertFalse(nestedConvOut.getParentFile().exists());
+    }
+
+    @Test
+    public void testConverter_MissingSourceFileDoesNotCreateOutputParentDirectory() {
+        final File missing = tempDir.resolve("does_not_exist.csv").toFile();
+
+        final File nestedJsonOut = tempDir.resolve("missing_csv_out/sub/out.json").toFile();
+        assertThrows(UncheckedIOException.class, () -> CsvUtil.converter().source(missing).csvToJson(nestedJsonOut));
+        assertFalse(nestedJsonOut.getParentFile().exists());
+
+        final File nestedCsvOut = tempDir.resolve("missing_json_out/sub/out.csv").toFile();
+        assertThrows(UncheckedIOException.class, () -> CsvUtil.converter().source(missing).jsonToCsv(nestedCsvOut));
+        assertFalse(nestedCsvOut.getParentFile().exists());
+    }
+
+    @Test
+    public void testStream_RowFilterEqualsFailureDoesNotDoubleRecycleBufferedReader() {
+        final Predicate<String[]> throwingEqualsFilter = new Predicate<>() {
+            @Override
+            public boolean test(final String[] row) {
+                return true;
+            }
+
+            @Override
+            public boolean equals(final Object obj) {
+                throw new IllegalStateException("rowFilter.equals boom");
+            }
+        };
+
+        // Drain the Objectory BufferedReader pool so only the reader recycled by the failing stream can be pooled.
+        final List<BufferedReader> drained = new ArrayList<>();
+        try {
+            for (int i = 0; i < 64; i++) {
+                drained.add(Objectory.createBufferedReader(new StringReader("")));
+            }
+
+            // 1) Class-typed stream overload
+            try (Stream<String[]> stream = CsvUtil.stream(new StringReader("a,b\n1,2\n"), null, 0, Long.MAX_VALUE, throwingEqualsFilter, String[].class,
+                    true)) {
+                assertThrows(IllegalStateException.class, stream::toList);
+            }
+            final BufferedReader br1 = Objectory.createBufferedReader(new StringReader("x"));
+            final BufferedReader br2 = Objectory.createBufferedReader(new StringReader("y"));
+            drained.add(br1);
+            drained.add(br2);
+            assertNotSame(br1, br2);
+
+            // 2) BiFunction rowMapper stream overload
+            try (Stream<String> stream = CsvUtil.stream(new StringReader("a,b\n1,2\n"), null, 0, Long.MAX_VALUE, throwingEqualsFilter,
+                    (cols, row) -> row.get(0), true)) {
+                assertThrows(IllegalStateException.class, stream::toList);
+            }
+            final BufferedReader br3 = Objectory.createBufferedReader(new StringReader("x"));
+            final BufferedReader br4 = Objectory.createBufferedReader(new StringReader("y"));
+            drained.add(br3);
+            drained.add(br4);
+            assertNotSame(br3, br4);
+        } finally {
+            for (final BufferedReader reader : drained) {
+                Objectory.recycle(reader);
+            }
+        }
+    }
+
+    // The converter validates the inference class eagerly too: an empty source with a non-bean class is rejected
+    // (r141 returned 0 and wrote "[]"), and nothing is written.
+    @Test
+    public void testConverterCsvToJson_EmptySourceWithNonBeanInferenceClass_Throws() {
+        final StringWriter writer = new StringWriter();
+        assertThrows(IllegalArgumentException.class,
+                () -> CsvUtil.converter().source(new StringReader("")).beanClassForColumnTypeInference(String.class).csvToJson(writer));
+        assertEquals("", writer.toString());
+
+        // with no inference class the empty source is still the valid empty JSON array
+        final StringWriter plain = new StringWriter();
+        assertEquals(0, CsvUtil.converter().source(new StringReader("")).csvToJson(plain));
+        assertEquals("[]", plain.toString());
+    }
+
+    public static class FailedConversionBean {
+        public int id;
+        public String name;
+    }
+
+    // A caller's writer that rejects every write, as a full disk or a closed socket would.
+    private static final class RejectingWriter extends java.io.Writer {
+        @Override
+        public void write(final char[] cbuf, final int off, final int len) throws IOException {
+            throw new IOException("target rejects writes");
+        }
+
+        @Override
+        public void flush() {
+        }
+
+        @Override
+        public void close() {
+        }
+    }
+
+    // The pooled writer used to be recycled (= flushed) unconditionally: after a failed conversion the buffered part of
+    // the failed row still reached the caller's writer, and a failure of that flush replaced the original exception.
+    @Test
+    public void testCsvToJson_FailedConversion_DropsBufferedOutputAndKeepsOriginalException() {
+        final String csv = "id,name\n1,a\nxx,b\n";
+
+        final StringWriter partial = new StringWriter();
+        assertThrows(NumberFormatException.class, () -> CsvUtil.csvToJson(new StringReader(csv), null, partial, FailedConversionBean.class));
+        assertEquals("", partial.toString());
+
+        // the flush of the buffered rows fails as well: the conversion failure must still be the one reported
+        assertThrows(NumberFormatException.class, () -> CsvUtil.csvToJson(new StringReader(csv), null, new RejectingWriter(), FailedConversionBean.class));
+
+        // a genuine write failure of a conversion that got to its end is still reported as before
+        assertThrows(UncheckedIOException.class,
+                () -> CsvUtil.csvToJson(new StringReader("id,name\n1,a\n"), null, new RejectingWriter(), FailedConversionBean.class));
+
+        // success path unchanged, also right after the failed calls returned their writers to the pool
+        final StringWriter ok = new StringWriter();
+        assertEquals(2, CsvUtil.csvToJson(new StringReader("id,name\n1,a\n2,b\n"), null, ok, FailedConversionBean.class));
+        assertEquals("[\n{\"id\":1,\"name\":\"a\"},\n{\"id\":2,\"name\":\"b\"}\n]", ok.toString());
+
+        final StringWriter empty = new StringWriter();
+        assertEquals(0, CsvUtil.csvToJson(new StringReader(""), null, empty, null));
+        assertEquals("[]", empty.toString());
+    }
+
+    @Test
+    public void testJsonToCsv_FailedConversion_DropsBufferedOutputAndKeepsOriginalException() {
+        // the null element fails after the line separator of its row has been buffered
+        final String json = "[{\"a\":1,\"b\":2},null]";
+
+        final StringWriter partial = new StringWriter();
+        assertThrows(NullPointerException.class, () -> CsvUtil.jsonToCsv(new StringReader(json), null, partial));
+        assertEquals("", partial.toString());
+
+        assertThrows(NullPointerException.class, () -> CsvUtil.jsonToCsv(new StringReader(json), null, new RejectingWriter()));
+
+        assertThrows(UncheckedIOException.class, () -> CsvUtil.jsonToCsv(new StringReader("[{\"a\":1,\"b\":2}]"), null, new RejectingWriter()));
+
+        final StringWriter ok = new StringWriter();
+        assertEquals(2, CsvUtil.jsonToCsv(new StringReader("[{\"a\":1,\"b\":2},{\"a\":3,\"b\":4}]"), null, ok));
+        assertEquals("\"a\",\"b\"\n1,2\n3,4", ok.toString());
+
+        final StringWriter headerOnly = new StringWriter();
+        assertEquals(0, CsvUtil.jsonToCsv(new StringReader("[]"), List.of("a", "b"), headerOnly));
+        assertEquals("\"a\",\"b\"", headerOnly.toString());
+    }
+
+    public static class StructuredCsvBean {
+        private int id;
+        private Map<String, Object> meta;
+
+        public int getId() {
+            return id;
+        }
+
+        public void setId(final int id) {
+            this.id = id;
+        }
+
+        public Map<String, Object> getMeta() {
+            return meta;
+        }
+
+        public void setMeta(final Map<String, Object> meta) {
+            this.meta = meta;
+        }
+    }
+
+    @Test
+    public void testWave9Regression_immutableRowTypesSelectSnapshotStructuredJsonEmptyObj() {
+        final String csv = "a,b\n1,2\n";
+        final List<ImmutableList> immLists = CsvUtil.stream(new StringReader(csv), ImmutableList.class, true).toList();
+        assertEquals(1, immLists.size());
+        assertTrue(immLists.get(0) instanceof ImmutableList);
+        assertEquals(List.of("1", "2"), immLists.get(0));
+
+        final List<ImmutableMap> immMaps = CsvUtil.stream(new StringReader(csv), ImmutableMap.class, true).toList();
+        assertEquals(1, immMaps.size());
+        assertTrue(immMaps.get(0) instanceof ImmutableMap);
+        assertEquals(Map.of("a", "1", "b", "2"), immMaps.get(0));
+
+        assertThrows(IllegalArgumentException.class, () -> CsvUtil.stream(new StringReader(csv), java.util.AbstractQueue.class, true).toList());
+        assertThrows(IllegalArgumentException.class, () -> CsvUtil.stream(new StringReader(csv), java.util.EnumMap.class, true).toList());
+        // Even with header-only CSV (no data rows), probing happens on stream consumption.
+        assertThrows(IllegalArgumentException.class, () -> CsvUtil.stream(new StringReader("a,b\n"), java.util.AbstractQueue.class, true).toList());
+
+        // Lazy stream selects the specified column names.
+        final List<String> cols = List.of("a");
+        final Stream<Map> stream = CsvUtil.stream(new StringReader(csv), cols, Map.class, true);
+        assertEquals(List.of(Map.of("a", "1")), stream.toList());
+
+        // csvToJson must serialize structured bean properties as JSON objects, not double-encoded strings.
+        final StringWriter jsonOut = new StringWriter();
+        CsvUtil.csvToJson(new StringReader("id,meta\n1,\"{\"\"k\"\":\"\"v\"\"}\"\n"), null, jsonOut, StructuredCsvBean.class);
+        final String json = jsonOut.toString();
+        assertFalse(json.contains("\\\"k\\\""), json);
+        final List<StructuredCsvBean> parsed = N.fromJson(json, new TypeReference<List<StructuredCsvBean>>() {
+        }.type());
+        assertEquals(1, parsed.size());
+        assertEquals(Map.of("k", "v"), parsed.get(0).getMeta());
+
+        // jsonToCsv with null selectCsvHeaders and empty JSON object must emit empty output, not bare newline.
+        final StringWriter emptyObjCsv = new StringWriter();
+        assertEquals(1, CsvUtil.jsonToCsv(new StringReader("[{}]"), null, emptyObjCsv));
+        assertEquals("", emptyObjCsv.toString());
+
+        // stream(..., ImmutableBiMap.class) builds bijective row maps and rejects duplicate cell values
+        final List<ImmutableBiMap> biRows = CsvUtil.stream(new StringReader("k1,k2\nv1,v2\n"), ImmutableBiMap.class, true).toList();
+        assertEquals(1, biRows.size());
+        assertEquals("k2", biRows.get(0).getByValue("v2"));
+        assertThrows(IllegalArgumentException.class, () -> CsvUtil.stream(new StringReader("k1,k2\ndup,dup\n"), ImmutableBiMap.class, true).toList());
+
+        // writeToFileAtomically to a long filename (>200 chars) with supplementary code point at index 31..32
+        try {
+            final java.nio.file.Path exportDir = java.nio.file.Files.createTempDirectory("csv-export-long-");
+            try {
+                final java.io.File srcJson = exportDir.resolve("in.json").toFile();
+                java.nio.file.Files.writeString(srcJson.toPath(), "[{\"c1\":\"x\",\"c2\":\"y\"}]");
+                final String longFileName = "a".repeat(31) + "\uD83D\uDE00" + "b".repeat(180) + ".csv";
+                final java.io.File outCsv = exportDir.resolve(longFileName).toFile();
+                CsvUtil.jsonToCsv(srcJson, outCsv);
+                assertTrue(outCsv.isFile());
+                assertEquals(2, exportDir.toFile().listFiles().length, "Only source and destination files should remain");
+            } finally {
+                IOUtil.deleteRecursivelyIfExists(exportDir.toFile());
+            }
+        } catch (final java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+    }
+
+    @Test
+    public void testCsvCommonPublicSealedHierarchyAndRecordReaderMayReturnNullAnnotations() throws Exception {
+        final int modifiers = CsvUtil.CsvCommon.class.getModifiers();
+        assertTrue(java.lang.reflect.Modifier.isPublic(modifiers));
+        assertTrue(java.lang.reflect.Modifier.isAbstract(modifiers));
+        assertTrue(CsvUtil.CsvCommon.class.isSealed());
+        assertEquals(java.util.Set.of(CsvUtil.CsvLoader.class, CsvUtil.CsvConverter.class), java.util.Set.of(CsvUtil.CsvCommon.class.getPermittedSubclasses()));
+
+        final java.lang.reflect.Method offsetMethod = CsvUtil.CsvCommon.class.getMethod("offset", long.class);
+        final CsvUtil.CsvLoader loader = CsvUtil.loader();
+        assertSame(loader, offsetMethod.invoke(loader, 1L));
+
+        assertTrue(
+                CsvUtil.CsvRecordReader.class.getMethod("readHeader", Function.class).isAnnotationPresent(com.landawn.abacus.annotation.MayReturnNull.class));
+        assertTrue(CsvUtil.CsvRecordReader.class.getMethod("nextRecordText", BiConsumer.class)
+                .isAnnotationPresent(com.landawn.abacus.annotation.MayReturnNull.class));
+    }
+
+    @Test
+    public void testDuplicateHeaderWithMismatchedDuplicateSelectionDoesNotTriggerWholeHeaderFastPath() {
+        final String csv = "a,b,b\n1,2,3\n";
+        final List<String> select = Arrays.asList("a", "a", "b");
+
+        final Dataset ds = CsvUtil.load(new StringReader(csv), select);
+        assertEquals(List.of("a", "b"), ds.columnNames());
+        assertEquals("1", ds.get(0, 0));
+        assertEquals("2", ds.get(0, 1));
+
+        final List<List> rows = CsvUtil.stream(new StringReader(csv), select, List.class, true).toList();
+        assertEquals(List.of(List.of("1", "2")), rows);
+
+        final java.io.StringWriter jsonOut = new java.io.StringWriter();
+        CsvUtil.csvToJson(new StringReader(csv), select, jsonOut, null);
+        assertTrue(jsonOut.toString().contains("\"b\":\"2\""));
+        assertFalse(jsonOut.toString().contains("\"b\":\"3\""));
     }
 }

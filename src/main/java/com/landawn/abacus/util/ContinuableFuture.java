@@ -14,7 +14,6 @@
 package com.landawn.abacus.util;
 
 import java.util.ArrayDeque;
-import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.concurrent.Callable;
@@ -309,7 +308,7 @@ import com.landawn.abacus.util.Tuple.Tuple4;
  *   <li><b>Upstream Future Tracking:</b> Automatic management of dependent future relationships</li>
  * </ul>
  *
- * <p><b>Common Usage Patterns:</b>
+ * <p><b>Common Usage Patterns:</b></p>
  * <pre>{@code
  * // Basic asynchronous execution with chaining
  * ContinuableFuture<String> future = ContinuableFuture
@@ -348,7 +347,7 @@ import com.landawn.abacus.util.Tuple.Tuple4;
  * }
  * }</pre>
  *
- * <p><b>Advanced Composition Examples:</b>
+ * <p><b>Advanced Composition Examples:</b></p>
  * <pre>{@code
  * // Complex workflow with multiple decision points
  * ContinuableFuture<String> workflowFuture = ContinuableFuture
@@ -405,7 +404,7 @@ import com.landawn.abacus.util.Tuple.Tuple4;
  *   <li><b>Combination Cost:</b> Coordination methods may use executor tasks that block while waiting for their input futures</li>
  *   <li><b>Delay Implementation:</b> The delay window starts when the delayed future first observes upstream completion
  *       (a call to {@code get()}, {@code isDone()} or {@code cancel()} on it, {@code thenDelay()} itself if the upstream was
- *       already done, or a further {@code thenDelay()}/{@code thenUse()} stage built on it while it is done) and is waited
+ *       already done, or a further {@code thenDelay()}/{@code thenUse()} stage built on it while the upstream is done) and is waited
  *       out with an interruptible, cancellable wait</li>
  * </ul>
  *
@@ -466,7 +465,7 @@ import com.landawn.abacus.util.Tuple.Tuple4;
  *   <li><b>Validation:</b> Use {@code getAsResult()} methods to safely retrieve results without exceptions</li>
  * </ul>
  *
- * <p><b>Usage Examples: Microservice Integration Pattern</b>
+ * <p><b>Usage Examples: Microservice Integration Pattern</b></p>
  * <pre>{@code
  * public class OrderProcessingService {
  *     private final UserService userService;
@@ -986,9 +985,17 @@ public class ContinuableFuture<T> implements Future<T> {
             return results.get(this);
         }
 
-        final ArrayDeque<CancellationFrame> pending = new ArrayDeque<>();
+        // Pre-order check avoids walking an uncancelled upstream chain when querying isAllCancelled().
         results.put(this, true);
-        pending.push(new CancellationFrame(this, !cancel || cancel(mayInterruptIfRunning)));
+        final boolean selfCancelled = cancel ? cancel(mayInterruptIfRunning) : isCancelled();
+
+        if (!cancel && !selfCancelled) {
+            results.put(this, false);
+            return false;
+        }
+
+        final ArrayDeque<CancellationFrame> pending = new ArrayDeque<>();
+        pending.push(new CancellationFrame(this, selfCancelled));
 
         while (true) {
             final CancellationFrame current = pending.peek();
@@ -1001,14 +1008,21 @@ public class ContinuableFuture<T> implements Future<T> {
                     current.cancelled &= results.get(previous);
                 } else if (previous.getClass() == ContinuableFuture.class) {
                     results.put(previous, true);
-                    pending.push(new CancellationFrame(previous, !cancel || previous.cancel(mayInterruptIfRunning)));
+                    final boolean prevCancelled = cancel ? previous.cancel(mayInterruptIfRunning) : previous.isCancelled();
+
+                    if (!cancel && !prevCancelled) {
+                        results.put(previous, false);
+                        current.cancelled = false;
+                    } else {
+                        pending.push(new CancellationFrame(previous, prevCancelled));
+                    }
                 } else {
                     final boolean cancelled = cancel ? previous.cancelAll(mayInterruptIfRunning) : previous.isAllCancelled();
                     results.put(previous, cancelled);
                     current.cancelled &= cancelled;
                 }
             } else {
-                final boolean cancelled = current.cancelled && (cancel || current.future.isCancelled());
+                final boolean cancelled = current.cancelled;
                 results.put(current.future, cancelled);
                 pending.pop();
 
@@ -1132,6 +1146,8 @@ public class ContinuableFuture<T> implements Future<T> {
     @Override
     public T get(final long timeout, final TimeUnit unit)
             throws NullPointerException, InterruptedException, TimeoutException, CancellationException, ExecutionException {
+        N.requireNonNull(unit, cs.unit);
+
         return future.get(timeout, unit);
     }
 
@@ -1203,7 +1219,7 @@ public class ContinuableFuture<T> implements Future<T> {
      * }
      * }</pre>
      *
-     * @param timeout the maximum time to wait.
+     * @param timeout the maximum time to wait; a non-positive value polls without waiting.
      * @param unit the time unit of the timeout argument; must not be {@code null}.
      * @return a {@code Result} object containing either the computed result or the exception.
      * @throws IllegalArgumentException if {@code unit} is {@code null}; an argument error is not a failed computation.
@@ -1323,7 +1339,7 @@ public class ContinuableFuture<T> implements Future<T> {
      *
      * @param <U> the type of the result of the function.
      * @param <E> the type of exception the function may throw.
-     * @param timeout the maximum time to wait.
+     * @param timeout the maximum time to wait; a non-positive value polls without waiting.
      * @param unit the time unit of the timeout argument; must not be {@code null}.
      * @param action the function to apply to the result.
      * @return the result of applying the function to the computed result.
@@ -1346,6 +1362,8 @@ public class ContinuableFuture<T> implements Future<T> {
      * Waits for the computation to complete and then applies the provided bi-function to both
      * the result (if successful) and any exception that occurred. This method never throws
      * the computation's exception, instead passing it to the bi-function.
+     * If waiting is interrupted, the {@link InterruptedException} is passed to the bi-function and
+     * the current thread's interrupt status is restored.
      *
      * <p>This method is useful for handling both success and failure cases in a unified way,
      * without needing try-catch blocks.
@@ -1385,6 +1403,8 @@ public class ContinuableFuture<T> implements Future<T> {
      * Waits for the computation to complete within the specified timeout and then applies
      * the provided bi-function to both the result (if successful) and any exception that occurred.
      * This method never throws the computation's exception, instead passing it to the bi-function.
+     * If waiting is interrupted, the {@link InterruptedException} is passed to the bi-function and
+     * the current thread's interrupt status is restored.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1402,7 +1422,7 @@ public class ContinuableFuture<T> implements Future<T> {
      *
      * @param <U> the type of the result of the function.
      * @param <E> the type of exception the function may throw.
-     * @param timeout the maximum time to wait.
+     * @param timeout the maximum time to wait; a non-positive value polls without waiting.
      * @param unit the time unit of the timeout argument; must not be {@code null}.
      * @param action the bi-function to apply to the result and exception.
      * @return the result of applying the function.
@@ -1473,7 +1493,7 @@ public class ContinuableFuture<T> implements Future<T> {
      * }</pre>
      *
      * @param <E> the type of exception the consumer may throw.
-     * @param timeout the maximum time to wait.
+     * @param timeout the maximum time to wait; a non-positive value polls without waiting.
      * @param unit the time unit of the timeout argument; must not be {@code null}.
      * @param action the consumer to execute with the result.
      * @throws IllegalArgumentException if any of {@code unit}, {@code action} is {@code null}.
@@ -1495,6 +1515,8 @@ public class ContinuableFuture<T> implements Future<T> {
      * Waits for the computation to complete and then consumes both the result (if successful)
      * and any exception that occurred with the provided bi-consumer. This method never throws
      * the computation's exception, instead passing it to the bi-consumer.
+     * If waiting is interrupted, the {@link InterruptedException} is passed to the bi-consumer and
+     * the current thread's interrupt status is restored.
      *
      * <p>This method is useful for handling both success and failure cases with side effects,
      * such as logging or updating state based on the outcome.
@@ -1531,6 +1553,8 @@ public class ContinuableFuture<T> implements Future<T> {
      * Waits for the computation to complete within the specified timeout and then consumes
      * both the result (if successful) and any exception that occurred with the provided bi-consumer.
      * This method never throws the computation's exception, instead passing it to the bi-consumer.
+     * If waiting is interrupted, the {@link InterruptedException} is passed to the bi-consumer and
+     * the current thread's interrupt status is restored.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1548,7 +1572,7 @@ public class ContinuableFuture<T> implements Future<T> {
      * }</pre>
      *
      * @param <E> the type of exception the bi-consumer may throw.
-     * @param timeout the maximum time to wait.
+     * @param timeout the maximum time to wait; a non-positive value polls without waiting.
      * @param unit the time unit of the timeout argument; must not be {@code null}.
      * @param action the bi-consumer to execute with the result and exception.
      * @throws IllegalArgumentException if any of {@code unit}, {@code action} is {@code null}; an argument error
@@ -1628,6 +1652,8 @@ public class ContinuableFuture<T> implements Future<T> {
 
             @Override
             public U get(final long timeout, final TimeUnit unit) throws InterruptedException, TimeoutException, ExecutionException {
+                N.requireNonNull(unit, cs.unit);
+
                 final T ret = ContinuableFuture.this.get(timeout, unit);
 
                 try {
@@ -1819,7 +1845,7 @@ public class ContinuableFuture<T> implements Future<T> {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * ContinuableFuture<User> userFuture = ContinuableFuture.call(() -> fetchUser(id))
+     * ContinuableFuture<UserProfile> profileFuture = ContinuableFuture.call(() -> fetchUser(id))
      *     .thenCallAsync(user -> {
      *         // Transform User to UserProfile
      *         return buildProfile(user);
@@ -1917,7 +1943,7 @@ public class ContinuableFuture<T> implements Future<T> {
 
         return execute(() -> {
             final Result<T, Exception> result = awaitResult(this);
-            final Result<?, Exception> result2 = awaitResult(other);
+            final Result<?, Exception> result2 = other == this ? result : awaitResult(other);
 
             throwIfEitherFailed(result, result2);
             action.run();
@@ -1960,7 +1986,8 @@ public class ContinuableFuture<T> implements Future<T> {
 
         return execute(() -> {
             final Result<T, Exception> result = awaitResult(this);
-            final Result<U, Exception> result2 = awaitResult(other);
+            @SuppressWarnings("unchecked")
+            final Result<U, Exception> result2 = other == this ? (Result<U, Exception>) result : awaitResult(other);
 
             throwIfEitherFailed(result, result2);
             action.accept(result.orElseIfFailure(null), result2.orElseIfFailure(null));
@@ -2013,7 +2040,8 @@ public class ContinuableFuture<T> implements Future<T> {
 
         return execute(() -> {
             final Result<T, Exception> result = awaitResult(this); // never getAsResult here - see awaitResult
-            final Result<U, Exception> result2 = awaitResult(other);
+            @SuppressWarnings("unchecked")
+            final Result<U, Exception> result2 = other == this ? (Result<U, Exception>) result : awaitResult(other);
 
             action.accept(Tuple.of(result.orElseIfFailure(null), result.getException(), result2.orElseIfFailure(null), result2.getException()));
             return null;
@@ -2059,7 +2087,8 @@ public class ContinuableFuture<T> implements Future<T> {
 
         return execute(() -> {
             final Result<T, Exception> result = awaitResult(this); // never getAsResult here - see awaitResult
-            final Result<U, Exception> result2 = awaitResult(other);
+            @SuppressWarnings("unchecked")
+            final Result<U, Exception> result2 = other == this ? (Result<U, Exception>) result : awaitResult(other);
 
             action.accept(result.orElseIfFailure(null), result.getException(), result2.orElseIfFailure(null), result2.getException());
             return null;
@@ -2101,7 +2130,7 @@ public class ContinuableFuture<T> implements Future<T> {
 
         return execute(() -> {
             final Result<T, Exception> result = awaitResult(this);
-            final Result<?, Exception> result2 = awaitResult(other);
+            final Result<?, Exception> result2 = other == this ? result : awaitResult(other);
 
             throwIfEitherFailed(result, result2);
             return action.call();
@@ -2145,7 +2174,8 @@ public class ContinuableFuture<T> implements Future<T> {
 
         return execute(() -> {
             final Result<T, Exception> result = awaitResult(this);
-            final Result<U, Exception> result2 = awaitResult(other);
+            @SuppressWarnings("unchecked")
+            final Result<U, Exception> result2 = other == this ? (Result<U, Exception>) result : awaitResult(other);
 
             throwIfEitherFailed(result, result2);
             return action.apply(result.orElseIfFailure(null), result2.orElseIfFailure(null));
@@ -2199,7 +2229,8 @@ public class ContinuableFuture<T> implements Future<T> {
 
         return execute(() -> {
             final Result<T, Exception> result = awaitResult(this); // never getAsResult here - see awaitResult
-            final Result<U, Exception> result2 = awaitResult(other);
+            @SuppressWarnings("unchecked")
+            final Result<U, Exception> result2 = other == this ? (Result<U, Exception>) result : awaitResult(other);
 
             return action.apply(Tuple.of(result.orElseIfFailure(null), result.getException(), result2.orElseIfFailure(null), result2.getException()));
         }, other);
@@ -2246,7 +2277,8 @@ public class ContinuableFuture<T> implements Future<T> {
 
         return execute(() -> {
             final Result<T, Exception> result = awaitResult(this); // never getAsResult here - see awaitResult
-            final Result<U, Exception> result2 = awaitResult(other);
+            @SuppressWarnings("unchecked")
+            final Result<U, Exception> result2 = other == this ? (Result<U, Exception>) result : awaitResult(other);
 
             return action.apply(result.orElseIfFailure(null), result.getException(), result2.orElseIfFailure(null), result2.getException());
         }, other);
@@ -2764,7 +2796,11 @@ public class ContinuableFuture<T> implements Future<T> {
      */
     private static <V> Result<V, Exception> firstCompletedOf(final ContinuableFuture<? extends V> first, final ContinuableFuture<? extends V> second)
             throws InterruptedException {
-        final ObjIterator<Result<V, Exception>> iter = Futures.iterate(Arrays.asList(first, second), Fn.identity());
+        if (first == second) {
+            return awaitResult(first);
+        }
+
+        final ObjIterator<Result<V, Exception>> iter = Futures.iterate(List.of(first, second), Fn.identity());
 
         try {
             return nextOutcome(iter);
@@ -2793,7 +2829,8 @@ public class ContinuableFuture<T> implements Future<T> {
         // InterruptedException: a failure relayed from an input arrives with this thread's flag clear - had it been
         // set, the queue's take() would have thrown instead of returning a value. This gives the *AfterEither and
         // *AfterFirstSuccess families the contract awaitResult already gives *AfterBoth.
-        if (result.getException() instanceof final InterruptedException ie && Thread.currentThread().isInterrupted()) {
+        // Clear the interrupt flag via Thread.interrupted() so pooled worker threads are not left poisoned.
+        if (result.getException() instanceof final InterruptedException ie && Thread.interrupted()) {
             throw ie;
         }
 
@@ -2864,7 +2901,11 @@ public class ContinuableFuture<T> implements Future<T> {
      */
     private static <V> Result<V, Exception> firstSuccessOrFirstFailureOf(final ContinuableFuture<? extends V> first,
             final ContinuableFuture<? extends V> second) throws InterruptedException {
-        final ObjIterator<Result<V, Exception>> iter = Futures.iterate(Arrays.asList(first, second), Fn.identity());
+        if (first == second) {
+            return awaitResult(first);
+        }
+
+        final ObjIterator<Result<V, Exception>> iter = Futures.iterate(List.of(first, second), Fn.identity());
 
         try {
             final Result<V, Exception> firstResult = nextOutcome(iter);
@@ -3005,8 +3046,8 @@ public class ContinuableFuture<T> implements Future<T> {
         }
     }
 
-    /** Guards {@link #suppressOnce}: the cycle check and the add must be atomic across all combinations. */
-    private static final Object SUPPRESSION_LOCK = new Object();
+    /** Guards {@link #suppressOnce} and {@link Futures} suppression helpers: the cycle check and the add must be atomic across all combinations. */
+    static final Object SUPPRESSION_LOCK = new Object();
 
     /**
      * Tells whether {@code target} is reachable from {@code start} by following suppressed exceptions (identity
@@ -3016,7 +3057,7 @@ public class ContinuableFuture<T> implements Future<T> {
      * @param target the throwable to look for
      * @return {@code true} if {@code target} is {@code start} or is (transitively) suppressed under it
      */
-    private static boolean reachesThroughSuppressed(final Throwable start, final Throwable target) {
+    static boolean reachesThroughSuppressed(final Throwable start, final Throwable target) {
         if (start == target) {
             return true;
         }
@@ -3086,7 +3127,8 @@ public class ContinuableFuture<T> implements Future<T> {
     private <R> ContinuableFuture<R> execute(final FutureTask<? extends R> futureTask, final ContinuableFuture<?> other) throws RejectedExecutionException {
         asyncExecutor.execute(futureTask);
 
-        final List<ContinuableFuture<?>> upFutureList = other == null ? List.<ContinuableFuture<?>> of(this) : List.<ContinuableFuture<?>> of(this, other);
+        final List<ContinuableFuture<?>> upFutureList = other == null || other == this ? List.<ContinuableFuture<?>> of(this)
+                : List.<ContinuableFuture<?>> of(this, other);
         return new ContinuableFuture<>(futureTask, upFutureList, asyncExecutor);
     }
 
@@ -3099,7 +3141,7 @@ public class ContinuableFuture<T> implements Future<T> {
      * The delay window (the delay converted to nanoseconds) is shared by every accessor of the returned future and
      * begins when that future first <i>observes</i> upstream completion - inside {@code get()}, {@code isDone()} or
      * {@code cancel()}, in this method itself if this future is already done, or when a further {@code thenDelay}/
-     * {@code thenUse} stage is built on it while it is done. A delayed future that is created and then left
+     * {@code thenUse} stage is built on it while this future is done. A delayed future that is created and then left
      * untouched does not count its window down in the background; its first {@code get()} waits the
      * full delay. Concurrent callers wait independently on that same window, so one caller cannot prevent another
      * caller from observing its own timeout. For {@link #get(long, TimeUnit)}, the timeout is a single budget
@@ -3188,7 +3230,8 @@ public class ContinuableFuture<T> implements Future<T> {
      */
     private ContinuableFuture<T> with(final Executor executor, final long delay, final TimeUnit unit) {
         // executor and unit were validated by the public caller (thenDelay / thenUse).
-        final DelayedFuture<T> delayed = new DelayedFuture<>(future, delay, unit);
+        // Delegate through `this` (like map()) so subclass overrides on ContinuableFuture are honored.
+        final DelayedFuture<T> delayed = new DelayedFuture<>(this, delay, unit);
 
         return new ContinuableFuture<>(delayed, null, executor) {
             @Override
@@ -3302,7 +3345,7 @@ public class ContinuableFuture<T> implements Future<T> {
          * @return {@code true} if the window is over (elapsed), {@code false} while it is pending or once cancelled
          */
         private boolean settleWindowIfElapsed() {
-            if (window.get() == WINDOW_PENDING && System.nanoTime() - delayStartTimeInNanos.get() >= delayInNanos) {
+            if (window.get() == WINDOW_PENDING && Math.max(0L, System.nanoTime() - delayStartTimeInNanos.get()) >= delayInNanos) {
                 window.compareAndSet(WINDOW_PENDING, WINDOW_ELAPSED);
             }
 
@@ -3336,6 +3379,10 @@ public class ContinuableFuture<T> implements Future<T> {
 
         @Override
         public T get() throws InterruptedException, ExecutionException {
+            // Check an already-cancelled window before calling future.get() so lazy upstream wrappers
+            // (such as map()) do not execute their callback after this delayed stage was cancelled.
+            throwIfWindowCancelled();
+
             T result = null;
             ExecutionException executionException = null;
             RuntimeException runtimeException = null;
@@ -3355,7 +3402,7 @@ public class ContinuableFuture<T> implements Future<T> {
             }
 
             startDelayIfNeeded();
-            awaitWindow(Long.MAX_VALUE);
+            awaitWindow();
             throwIfWindowCancelled();
 
             if (executionException != null) {
@@ -3372,6 +3419,7 @@ public class ContinuableFuture<T> implements Future<T> {
         @Override
         public T get(final long timeout, final TimeUnit unit) throws InterruptedException, TimeoutException, ExecutionException {
             N.requireNonNull(unit, cs.unit);
+            throwIfWindowCancelled();
 
             final long timeoutNanos = unit.toNanos(timeout);
             final long startNanos = System.nanoTime();
@@ -3397,9 +3445,11 @@ public class ContinuableFuture<T> implements Future<T> {
 
             startDelayIfNeeded();
 
-            final long elapsedNanos = System.nanoTime() - startNanos;
-            final long remainingNanos = timeoutNanos <= 0 ? 0 : timeoutNanos - elapsedNanos;
-            awaitWindow(Math.max(0L, remainingNanos));
+            // Clamp elapsed deltas at >= 0 so slight cross-core nanoTime skew never overflows
+            // `timeoutNanos - elapsedNanos` when `timeoutNanos == Long.MAX_VALUE`.
+            final long elapsedNanos = Math.max(0L, System.nanoTime() - startNanos);
+            final long remainingNanos = timeoutNanos <= 0 ? 0L : Math.max(0L, timeoutNanos - elapsedNanos);
+            awaitWindow(remainingNanos);
             throwIfWindowCancelled();
 
             if (window.get() != WINDOW_ELAPSED) {
@@ -3421,7 +3471,11 @@ public class ContinuableFuture<T> implements Future<T> {
 
         private void startDelayIfNeeded() {
             if (delayStartTimeInNanos.get() == NOT_STARTED) {
-                delayStartTimeInNanos.compareAndSet(NOT_STARTED, System.nanoTime());
+                long now = System.nanoTime();
+                if (now == NOT_STARTED) {
+                    now++; // Avoid colliding with the NOT_STARTED sentinel.
+                }
+                delayStartTimeInNanos.compareAndSet(NOT_STARTED, now);
             }
         }
 
@@ -3432,24 +3486,45 @@ public class ContinuableFuture<T> implements Future<T> {
         }
 
         /**
-         * Waits until the window is settled (elapsed or cancelled) or {@code maxWaitNanos} have passed, whichever
-         * comes first.
+         * Waits until the window is settled (elapsed or cancelled).
          *
-         * @param maxWaitNanos the caller's remaining budget
          * @throws InterruptedException if the calling thread is interrupted while waiting for the remaining delay
          */
-        private void awaitWindow(final long maxWaitNanos) throws InterruptedException {
-            final long waitStartTimeInNanos = System.nanoTime();
-
+        private void awaitWindow() throws InterruptedException {
             while (window.get() == WINDOW_PENDING) {
-                final long remainingDelayNanos = delayInNanos - (System.nanoTime() - delayStartTimeInNanos.get());
+                final long elapsedDelayNanos = Math.max(0L, System.nanoTime() - delayStartTimeInNanos.get());
+                final long remainingDelayNanos = delayInNanos - elapsedDelayNanos;
 
                 if (remainingDelayNanos <= 0) {
                     window.compareAndSet(WINDOW_PENDING, WINDOW_ELAPSED);
                     return;
                 }
 
-                final long remainingWaitNanos = maxWaitNanos - (System.nanoTime() - waitStartTimeInNanos);
+                windowCancelled.await(remainingDelayNanos, TimeUnit.NANOSECONDS);
+            }
+        }
+
+        /**
+         * Waits until the window is settled (elapsed or cancelled) or {@code maxWaitNanos} have passed, whichever
+         * comes first.
+         *
+         * @param maxWaitNanos the caller's non-negative remaining budget
+         * @throws InterruptedException if the calling thread is interrupted while waiting for the remaining delay
+         */
+        private void awaitWindow(final long maxWaitNanos) throws InterruptedException {
+            final long waitStartTimeInNanos = System.nanoTime();
+
+            while (window.get() == WINDOW_PENDING) {
+                final long elapsedDelayNanos = Math.max(0L, System.nanoTime() - delayStartTimeInNanos.get());
+                final long remainingDelayNanos = delayInNanos - elapsedDelayNanos;
+
+                if (remainingDelayNanos <= 0) {
+                    window.compareAndSet(WINDOW_PENDING, WINDOW_ELAPSED);
+                    return;
+                }
+
+                final long elapsedWaitNanos = Math.max(0L, System.nanoTime() - waitStartTimeInNanos);
+                final long remainingWaitNanos = maxWaitNanos - elapsedWaitNanos;
 
                 if (remainingWaitNanos <= 0) {
                     return;
@@ -3492,7 +3567,7 @@ public class ContinuableFuture<T> implements Future<T> {
      *   <li>Leveraging CompletableFuture-specific methods like thenCompose, allOf, anyOf</li>
      * </ul>
      *
-     * <p><b>Usage Examples:</b>
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Basic conversion for framework integration
      * ContinuableFuture<User> userFuture = ContinuableFuture.call(() -> loadUser());
@@ -3585,7 +3660,7 @@ public class ContinuableFuture<T> implements Future<T> {
      *   <li>Managing thread pool resources independently for different workflow stages</li>
      * </ul>
      *
-     * <p><b>Usage Examples:</b>
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Use a custom executor for the conversion
      * ExecutorService ioExecutor = Executors.newCachedThreadPool();
@@ -3598,8 +3673,8 @@ public class ContinuableFuture<T> implements Future<T> {
      *
      * // Integrate with framework-specific executors
      * Executor springTaskExecutor = applicationContext.getBean("taskExecutor", Executor.class);
-     * ContinuableFuture<Result> result = ContinuableFuture.call(() -> computeResult());
-     * CompletableFuture<Result> springManaged = result.toCompletableFuture(springTaskExecutor);
+     * ContinuableFuture<Report> reportFuture = ContinuableFuture.call(() -> computeReport());
+     * CompletableFuture<Report> springManaged = reportFuture.toCompletableFuture(springTaskExecutor);
      *
      * // Use different executors for different conversion stages
      * ExecutorService cpuExecutor = Executors.newFixedThreadPool(4);

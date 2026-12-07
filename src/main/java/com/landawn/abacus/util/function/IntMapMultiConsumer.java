@@ -65,7 +65,7 @@ public interface IntMapMultiConsumer extends java.util.stream.IntStream.IntMapMu
      *
      * @param value the source value to expand, transform, or suppress
      * @param consumer the downstream consumer that receives each produced value; implementations
-     *        may invoke it zero or more times for the same input value
+     *        may invoke it zero or more times during this call. Using it after this method returns has undefined behavior.
      */
     @Override
     void accept(int value, java.util.function.IntConsumer consumer);

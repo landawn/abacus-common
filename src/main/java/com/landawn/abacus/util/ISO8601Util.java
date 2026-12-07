@@ -156,7 +156,7 @@ final class ISO8601Util {
     static Instant parseInstant(final String text, final ZoneId defaultZone) throws IllegalArgumentException, DateTimeParseException {
         N.checkArgNotNull(text, cs.text);
         N.checkArgNotNull(defaultZone, cs.defaultZone);
-        return parseComplete(text, () -> defaultZone);
+        return parseComplete(text, UTC.equals(defaultZone) ? UTC_ZONE_SUPPLIER : () -> defaultZone);
     }
 
     /**
@@ -188,13 +188,9 @@ final class ISO8601Util {
         final Parsed parsed;
 
         try {
-            parsed = parsePrefix(text, 0, defaultZoneSupplier);
+            parsed = parsePrefix(text, 0, defaultZoneSupplier, true);
         } catch (final ParseFailure e) {
             throw parseException(text, e);
-        }
-
-        if (parsed.endIndex != text.length()) {
-            throw new DateTimeParseException("Unexpected trailing characters", text, parsed.endIndex);
         }
 
         return parsed.instant;
@@ -227,7 +223,7 @@ final class ISO8601Util {
      * @param text the text containing an ISO value prefix
      * @param position the starting position and output cursor
      * @param defaultZone the immutable zone used for zone-less text
-     * @return the parsed instant, or {@code null} on malformed input
+     * @return the parsed instant, or {@code null} if the input is malformed or resolves to a gap or overlap in {@code defaultZone}
      * @throws IllegalArgumentException if {@code text}, {@code position}, or {@code defaultZone} is {@code null}
      * @throws IndexOutOfBoundsException if the initial position is outside the input
      */
@@ -236,7 +232,7 @@ final class ISO8601Util {
         N.checkArgNotNull(text, cs.text);
         N.checkArgNotNull(position, cs.position);
         N.checkArgNotNull(defaultZone, cs.defaultZone);
-        return parseInstant(text, position, () -> defaultZone);
+        return parseInstant(text, position, UTC.equals(defaultZone) ? UTC_ZONE_SUPPLIER : () -> defaultZone);
     }
 
     /**
@@ -256,7 +252,7 @@ final class ISO8601Util {
         }
 
         try {
-            final Parsed parsed = parsePrefix(text, start, defaultZoneSupplier);
+            final Parsed parsed = parsePrefix(text, start, defaultZoneSupplier, false);
             position.setIndex(parsed.endIndex);
             position.setErrorIndex(-1);
             return parsed.instant;
@@ -269,11 +265,12 @@ final class ISO8601Util {
     /**
      * Parses one value starting at {@code start}, returning the resolved instant and the index of the
      * first unconsumed character. The fallback-zone supplier is consulted only when the value carries
-     * no explicit offset.
-     * @throws ParseFailure if the ISO date, time, fraction, or offset is malformed, or an offset-free local time falls in a zone gap or overlap
+     * no explicit offset (and, when {@code requireComplete} is {@code true}, only after verifying that
+     * no unexpected trailing characters remain).
+     * @throws ParseFailure if the ISO date, time, fraction, or offset is malformed, unexpected trailing characters exist when {@code requireComplete} is {@code true}, or an offset-free local time falls in a zone gap or overlap
      * @throws NullPointerException if an offset-free input causes the default-zone supplier to return {@code null}
      */
-    private static Parsed parsePrefix(final String text, final int start, final Supplier<? extends ZoneId> defaultZoneSupplier)
+    private static Parsed parsePrefix(final String text, final int start, final Supplier<? extends ZoneId> defaultZoneSupplier, final boolean requireComplete)
             throws ParseFailure, NullPointerException {
         int offset = start;
 
@@ -317,6 +314,12 @@ final class ISO8601Util {
         }
 
         if (!hasChar(text, offset, 'T')) {
+            // Check completeness before consulting defaultZoneSupplier or resolving DST so trailing junk fails
+            // immediately with "Unexpected trailing characters" without invoking the zone supplier.
+            if (requireComplete && offset != text.length()) {
+                throw failure(offset, "Unexpected trailing characters");
+            }
+
             return new Parsed(resolveStrict(localDate.atStartOfDay(), suppliedDefaultZone(defaultZoneSupplier), dayIndex), offset);
         }
 
@@ -426,6 +429,10 @@ final class ISO8601Util {
             }
         }
 
+        if (requireComplete && offset != text.length()) {
+            throw failure(offset, "Unexpected trailing characters");
+        }
+
         final LocalDateTime localDateTime = localDate.atTime(hour, minute, second, nano);
         final Instant instant = explicitOffset == null ? resolveStrict(localDateTime, suppliedDefaultZone(defaultZoneSupplier), hourIndex)
                 : localDateTime.toInstant(explicitOffset);
@@ -467,7 +474,7 @@ final class ISO8601Util {
 
         int result = 0;
 
-        for (int i = index; i < index + digitCount; i++) {
+        for (int i = index, end = index + digitCount; i < end; i++) {
             final char ch = text.charAt(i);
 
             if (ch < '0' || ch > '9') {
@@ -521,7 +528,7 @@ final class ISO8601Util {
         final int errorIndex;
 
         ParseFailure(final int errorIndex, final String message, final Throwable cause) {
-            super(message, cause);
+            super(message, cause, false, false);
             this.errorIndex = errorIndex;
         }
     }

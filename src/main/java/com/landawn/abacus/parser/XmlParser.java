@@ -241,7 +241,7 @@ public interface XmlParser extends Parser<XmlSerConfig, XmlDeserConfig> {
      *
      * <p>This method enables polymorphic deserialization by mapping XML element names to types.
      * The root element's <i>name</i> attribute (or, when that attribute is absent or empty, its
-     * tag name) is looked up in the nodeTypes map to determine which class to instantiate
+     * local name) is looked up in the nodeTypes map to determine which class to instantiate
      * (nested elements are not resolved through the map). This is useful when the
      * target type cannot be determined statically.</p>
      *
@@ -263,7 +263,7 @@ public interface XmlParser extends Parser<XmlSerConfig, XmlDeserConfig> {
      * @param <T> the type of the target object
      * @param source the file containing XML data to deserialize (must not be {@code null})
      * @param config the deserialization configuration to use (may be {@code null} for default behavior)
-     * @param nodeTypes mapping of XML element names to their corresponding types (must not be {@code null})
+     * @param nodeTypes mapping of XML element names to their corresponding types (if {@code null} or empty, a {@link ParsingException} is thrown)
      * @return the deserialized object of type {@code T}
      * @throws IllegalArgumentException if {@code source} is null or is a directory that cannot be opened.
      * @throws UncheckedIOException if opening {@code source} fails, or the selected XML backend reports an {@code IOException} while
@@ -280,7 +280,7 @@ public interface XmlParser extends Parser<XmlSerConfig, XmlDeserConfig> {
      *
      * <p>This method enables polymorphic deserialization by mapping XML element names to types.
      * The root element's <i>name</i> attribute (or, when that attribute is absent or empty, its
-     * tag name) is looked up in the nodeTypes map to determine which class to instantiate
+     * local name) is looked up in the nodeTypes map to determine which class to instantiate
      * (nested elements are not resolved through the map). This is useful when the
      * target type cannot be determined statically.</p>
      *
@@ -303,7 +303,7 @@ public interface XmlParser extends Parser<XmlSerConfig, XmlDeserConfig> {
      * @param <T> the type of the target object
      * @param source the input stream containing XML data to deserialize (must not be {@code null})
      * @param config the deserialization configuration to use (may be {@code null} for default behavior)
-     * @param nodeTypes mapping of XML element names to their corresponding types (must not be {@code null})
+     * @param nodeTypes mapping of XML element names to their corresponding types (if {@code null} or empty, a {@link ParsingException} is thrown)
      * @return the deserialized object of type {@code T}
      * @throws IllegalArgumentException if {@code source} is {@code null}
      * @throws ParsingException if no matching type is found in {@code nodeTypes}, the XML is malformed, or the root element
@@ -319,7 +319,7 @@ public interface XmlParser extends Parser<XmlSerConfig, XmlDeserConfig> {
      *
      * <p>This method enables polymorphic deserialization by mapping XML element names to types.
      * The root element's <i>name</i> attribute (or, when that attribute is absent or empty, its
-     * tag name) is looked up in the nodeTypes map to determine which class to instantiate
+     * local name) is looked up in the nodeTypes map to determine which class to instantiate
      * (nested elements are not resolved through the map). This is useful when the
      * target type cannot be determined statically.</p>
      *
@@ -345,28 +345,28 @@ public interface XmlParser extends Parser<XmlSerConfig, XmlDeserConfig> {
      * @param <T> the type of the target object
      * @param source the reader containing XML data to deserialize (must not be {@code null})
      * @param config the deserialization configuration to use (may be {@code null} for default behavior)
-     * @param nodeTypes mapping of XML element names to their corresponding types (must not be {@code null})
+     * @param nodeTypes mapping of XML element names to their corresponding types (if {@code null} or empty, a {@link ParsingException} is thrown)
      * @return the deserialized object of type {@code T}
-     * @throws IllegalArgumentException if {@code source} is {@code null} and the parser uses the StAX backend (a DOM or SAX
-     *         backend reports a {@code null} reader as an {@code UncheckedIOException})
+     * @throws IllegalArgumentException if {@code source} is {@code null}
      * @throws ParsingException if no matching type is found in {@code nodeTypes}, the XML is malformed, or the root element
      *         cannot be read as the mapped type
      * @throws UncheckedIOException if the selected XML backend reports an {@code IOException} while reading XML from {@code source}
      * @throws UnsupportedOperationException if this parser does not support node-typed deserialization
      */
     <T> T deserialize(Reader source, XmlDeserConfig config, Map<String, Type<?>> nodeTypes)
-            throws ParsingException, UncheckedIOException, UnsupportedOperationException;
+            throws IllegalArgumentException, ParsingException, UncheckedIOException, UnsupportedOperationException;
 
     /**
      * Deserializes an XML DOM node using node class mappings for dynamic type resolution.
      *
      * <p>This method enables polymorphic deserialization from DOM nodes by mapping XML element names
-     * to types. The target class is determined by matching the node's <i>name</i> attribute or its tag
-     * name to the provided class mappings. This is particularly useful when working with pre-parsed DOM trees
+     * to types. The target class is determined by matching the node's <i>name</i> attribute or its local
+     * name (falling back to the node name for a non-namespace-aware DOM node) to the provided class mappings. This is particularly useful when working with pre-parsed DOM trees
      * containing heterogeneous elements.</p>
      *
      * <p>The parser first attempts to match the node's <i>name</i> attribute against the {@code nodeTypes} map.
-     * If the node has no <i>name</i> attribute (or it is empty), it falls back to matching the node's tag name.
+     * If the node has no <i>name</i> attribute (or it is empty), it falls back to matching the node's local name
+     * (or node name for a non-namespace-aware DOM node).
      * This provides flexibility in XML structure design.</p>
      *
      * <p><b>Note on the return type:</b> although the signature declares {@code <T> T}, the concrete runtime
@@ -391,7 +391,7 @@ public interface XmlParser extends Parser<XmlSerConfig, XmlDeserConfig> {
      * @param <T> the type of the target object
      * @param source the DOM node containing XML data to deserialize (must not be {@code null})
      * @param config the deserialization configuration to use (may be {@code null} for default behavior)
-     * @param nodeTypes mapping of XML element names to their corresponding types (must not be {@code null})
+     * @param nodeTypes mapping of XML element names to their corresponding types (if {@code null} or empty, a {@link ParsingException} is thrown)
      * @return the deserialized object of type {@code T}
      * @throws IllegalArgumentException if {@code source} is null.
      * @throws ParsingException if no matching type is found in {@code nodeTypes}, the XML structure is invalid, or the root

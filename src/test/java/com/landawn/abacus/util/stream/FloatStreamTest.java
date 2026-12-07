@@ -13,6 +13,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Random;
@@ -3124,7 +3125,8 @@ public class FloatStreamTest extends FloatStreamTestSupport {
     }
 
     // G102-01: a failing zipFunction or nextSelector inside toArray()/toList() leaves the iterator exactly where element-by-element
-    // traversal leaves it (zip(a, b)/zip(a, b, c) advance before the call, the padded zips and merge do not) (pin)
+    // traversal leaves it (zip(a, b)/zip(a, b, c) and, since deep review 2026-12-04, the padded zips advance before the
+    // call, so the failed tuple is dropped; merge does not) (pin)
     @Test
     public void testZipAndMergeArrays_failingCallbackKeepsIteratorState() {
         final float[] a = { 1, 2, 3, 4, 5 };
@@ -3168,8 +3170,8 @@ public class FloatStreamTest extends FloatStreamTestSupport {
                 return x + y;
             }).iterator();
             assertEquals("pad2", assertThrows(IllegalStateException.class, () -> g102Bulk(pad2, useList)).getMessage());
-            assertArrayEquals(new float[] { 33, 44, 55, 60.5f }, g102Drain(pad2));
-            assertEquals(7, calls[0]);
+            assertArrayEquals(new float[] { 44, 55, 60.5f }, g102Drain(pad2));
+            assertEquals(6, calls[0]);
 
             calls[0] = 0;
             final FloatIterator pad3 = FloatStream.zip(a, b, c, 0.5f, 0.25f, 0.125f, (x, y, z) -> {
@@ -3180,8 +3182,8 @@ public class FloatStreamTest extends FloatStreamTestSupport {
                 return x + y + z;
             }).iterator();
             assertEquals("pad3", assertThrows(IllegalStateException.class, () -> g102Bulk(pad3, useList)).getMessage());
-            assertArrayEquals(new float[] { 660.5f, 700.75f }, g102Drain(pad3));
-            assertEquals(8, calls[0]);
+            assertArrayEquals(new float[] { 700.75f }, g102Drain(pad3));
+            assertEquals(7, calls[0]);
 
             calls[0] = 0;
             final FloatIterator merge = FloatStream.merge(new float[] { 1, 3, 5 }, new float[] { 2, 4, 6 }, (x, y) -> {
@@ -3620,6 +3622,26 @@ public class FloatStreamTest extends FloatStreamTestSupport {
     }
 
     @Test
+    public void testConcatIteratorsSnapshotAndNullEntries() {
+        final List<FloatIterator> mutable = new ArrayList<>();
+        mutable.add(null);
+        mutable.add(FloatIterator.of(1f, 2f));
+        mutable.add(null);
+        mutable.add(FloatIterator.of(3f));
+        mutable.add(null);
+
+        final FloatStream stream = FloatStream.concatIterators(mutable);
+        // Mutating/clearing the source collection after stream creation must not affect traversal
+        mutable.clear();
+        mutable.add(FloatIterator.of(99f));
+
+        assertArrayEquals(new float[] { 1f, 2f, 3f }, stream.toArray());
+
+        // Collection containing only null iterators yields empty stream
+        assertArrayEquals(new float[0], FloatStream.concatIterators(Arrays.<FloatIterator> asList(null, null)).toArray());
+    }
+
+    @Test
     public void testZipThreeArraysAllEmptyWithDefaults() {
         assertEquals(0, FloatStream.zip(new float[0], new float[0], new float[0], 1f, 2f, 3f, (x, y, z) -> x + y + z).count());
     }
@@ -3675,5 +3697,134 @@ public class FloatStreamTest extends FloatStreamTestSupport {
     @Test
     public void testCycledOneRound() {
         assertArrayEquals(new float[] { 1f, 2f }, FloatStream.of(1f, 2f).cycled(1).toArray());
+    }
+
+    @Test
+    public void testConcatListFailureRecoveryOnSkip() {
+        final List<float[]> flaky = new ArrayList<float[]>() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public Iterator<float[]> iterator() {
+                return new Iterator<float[]>() {
+                    private int step = 0;
+                    private boolean failedOnce = false;
+
+                    @Override
+                    public boolean hasNext() {
+                        if (step == 1 && !failedOnce) {
+                            failedOnce = true;
+                            throw new IllegalStateException("chunk 2 unavailable");
+                        }
+                        return step < 2;
+                    }
+
+                    @Override
+                    public float[] next() {
+                        if (!hasNext()) {
+                            throw new NoSuchElementException();
+                        }
+                        return step++ == 0 ? new float[] { 1.0f, 2.0f } : new float[] { 3.0f, 4.0f, 5.0f };
+                    }
+                };
+            }
+        };
+        flaky.add(new float[] { 1.0f, 2.0f });
+        flaky.add(new float[] { 3.0f, 4.0f, 5.0f });
+
+        final FloatIterator iter = FloatStream.concat(flaky).skip(3).iterator();
+        assertThrows(IllegalStateException.class, iter::hasNext);
+        assertTrue(iter.hasNext());
+        assertEquals(4.0f, iter.nextFloat(), 0.0f);
+        assertEquals(5.0f, iter.nextFloat(), 0.0f);
+        assertFalse(iter.hasNext());
+
+        final FloatIteratorEx direct = FloatStream.concat(Arrays.asList(new float[] { 1.0f, 2.0f }, new float[] { 3.0f, 4.0f, 5.0f })).iteratorEx();
+        assertFalse(direct.supportsFailureAtomicAdvance());
+        direct.advance(3);
+        assertArrayEquals(new float[] { 4.0f, 5.0f }, direct.toArray(), 0.0f);
+
+        // advance() itself (used by step() and by direct callers, not by skip()) consumes whole chunks: when fetching
+        // the next chunk fails, the position stays after the chunks already consumed and the next pull resumes there.
+        final FloatIteratorEx flakyAdvance = FloatStream.concat(flaky).iteratorEx();
+        assertThrows(IllegalStateException.class, () -> flakyAdvance.advance(3));
+        assertEquals(3.0f, flakyAdvance.nextFloat(), 0.0f);
+    }
+
+    // Tagged "slow-test": this is a complexity check on a timer (an element-by-element advance would need minutes
+    // and, being a CPU loop, cannot be interrupted by the timeout), so it stays out of the regular suite
+    // (AbacusCoreTestSuite excludes "slow-test"). Run it directly when changing concat(List).
+    @org.junit.jupiter.api.Tag("slow-test")
+    @Test
+    public void testConcatListBulkAdvanceSkipsWholeChunks() {
+        // advance() skips the rest of a chunk in one step instead of pulling it element by element: 10^11 elements
+        // (one shared row repeated 10^6 times) are skipped in milliseconds, while an element-by-element advance (the
+        // r144 behaviour) needs minutes. step() reaches the same advance() for its gap.
+        final float[] row = new float[100_000];
+        for (int i = 0; i < row.length; i++) {
+            row[i] = i;
+        }
+        final List<float[]> rows = java.util.Collections.nCopies(1_000_000, row);
+        final long total = (long) row.length * rows.size();
+        org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(10), () -> {
+            final FloatIteratorEx bulk = FloatStream.concat(rows).iteratorEx();
+            bulk.advance(total - 2);
+            assertArrayEquals(new float[] { row[row.length - 2], row[row.length - 1] }, bulk.toArray());
+            assertArrayEquals(new float[] { row[0], row[row.length - 1] }, FloatStream.concat(rows).step(total - 1).toArray());
+        });
+    }
+
+    @Test
+    public void testConcatCollectionReentrantCloseWithThreeStreams() {
+        final FloatIterator[] iterHolder = new FloatIterator[1];
+        final AtomicInteger s1CloseCount = new AtomicInteger();
+        final AtomicInteger s2CloseCount = new AtomicInteger();
+        final AtomicInteger s3CloseCount = new AtomicInteger();
+
+        final FloatStream s1 = FloatStream.of(1.0f).onClose(() -> {
+            s1CloseCount.incrementAndGet();
+            iterHolder[0].hasNext();
+        });
+        final FloatStream s2 = FloatStream.of(2.0f, 3.0f).onClose(s2CloseCount::incrementAndGet);
+        final FloatStream s3 = FloatStream.of(4.0f, 5.0f).onClose(s3CloseCount::incrementAndGet);
+
+        try (FloatStream concat = FloatStream.concat(Arrays.asList(s1, s2, s3))) {
+            final FloatIterator iter = concat.iterator();
+            iterHolder[0] = iter;
+
+            assertEquals(1.0f, iter.nextFloat(), 0.0f);
+            assertTrue(iter.hasNext());
+            assertEquals(1, s1CloseCount.get());
+            assertEquals(0, s2CloseCount.get());
+            assertEquals(2.0f, iter.nextFloat(), 0.0f);
+            assertEquals(3.0f, iter.nextFloat(), 0.0f);
+            assertTrue(iter.hasNext());
+            assertEquals(1, s2CloseCount.get());
+            assertEquals(4.0f, iter.nextFloat(), 0.0f);
+            assertEquals(5.0f, iter.nextFloat(), 0.0f);
+            assertFalse(iter.hasNext());
+        }
+        assertEquals(1, s1CloseCount.get());
+        assertEquals(1, s2CloseCount.get());
+        assertEquals(1, s3CloseCount.get());
+
+        final FloatIterator[] iterHolder2 = new FloatIterator[1];
+        final float[] reentrantVal = new float[1];
+        final AtomicInteger s2CloseCount2 = new AtomicInteger();
+        final FloatStream a1 = FloatStream.of(10.0f).onClose(() -> reentrantVal[0] = iterHolder2[0].nextFloat());
+        final FloatStream a2 = FloatStream.of(20.0f).onClose(s2CloseCount2::incrementAndGet);
+        final FloatStream a3 = FloatStream.of(30.0f);
+
+        try (FloatStream concat2 = FloatStream.concat(Arrays.asList(a1, a2, a3))) {
+            final FloatIterator iter2 = concat2.iterator();
+            iterHolder2[0] = iter2;
+
+            assertEquals(10.0f, iter2.nextFloat(), 0.0f);
+            assertTrue(iter2.hasNext());
+            assertEquals(20.0f, reentrantVal[0], 0.0f);
+            assertEquals(1, s2CloseCount2.get());
+            assertEquals(30.0f, iter2.nextFloat(), 0.0f);
+            assertFalse(iter2.hasNext());
+        }
     }
 }

@@ -20,6 +20,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Types;
+import java.util.Objects;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
@@ -150,6 +151,59 @@ public abstract class AbstractDoubleType extends NumberType<Number> {
     }
 
     /**
+     * Converts an object to a {@code Double} value, returning an existing {@link Double} directly.
+     *
+     * @param obj the object to convert, may be {@code null}
+     * @return the {@code Double} value, or the default value if {@code obj} is {@code null}
+     * @throws NumberFormatException if the string representation of {@code obj} cannot be parsed as a {@code double}
+     */
+    @Override
+    public Double valueOf(final Object obj) throws NumberFormatException {
+        if (obj instanceof Double d) {
+            return d;
+        }
+
+        return (Double) super.valueOf(obj);
+    }
+
+    /**
+     * Converts a character array sub-sequence to a {@code Double} value, trimming surrounding ASCII whitespace
+     * ({@code <= ' '}) in-place before parsing.
+     *
+     * @param cbuf the character array to convert, may be {@code null}
+     * @param offset the starting position in the array (0-based)
+     * @param length the number of characters to read
+     * @return the {@code Double} value, or the default value if {@code cbuf} is {@code null} or {@code length} is {@code 0}
+     * @throws IndexOutOfBoundsException if {@code cbuf} is non-null, {@code length} is nonzero, and the region extends outside {@code cbuf}
+     * @throws NumberFormatException if the character sequence cannot be parsed as a {@code double}, including a whitespace-only range
+     */
+    @Override
+    public Double valueOf(final char[] cbuf, final int offset, final int length) throws IndexOutOfBoundsException, NumberFormatException {
+        if (cbuf == null || length == 0) {
+            return (Double) defaultValue();
+        }
+
+        Objects.checkFromIndexSize(offset, length, cbuf.length);
+
+        int from = offset;
+        int to = offset + length;
+
+        while (from < to && cbuf[from] <= ' ') {
+            from++;
+        }
+
+        while (to > from && cbuf[to - 1] <= ' ') {
+            to--;
+        }
+
+        if (from == to) {
+            throw new NumberFormatException("empty String");
+        }
+
+        return valueOf(new String(cbuf, from, to - from));
+    }
+
+    /**
      * Returns {@code true} because this type represents a {@code double} type.
      *
      * @return {@code true}
@@ -236,16 +290,16 @@ public abstract class AbstractDoubleType extends NumberType<Number> {
     }
 
     /**
-     * Appends the string representation of a {@code double} value to an {@code Appendable}.
-     * Writes {@code "null"} if the value is {@code null}, otherwise writes the numeric value
-     * using its {@code toString()} representation.
+     * Appends the string representation of a numeric value to an {@code Appendable}.
+     * Writes {@code "null"} if the value is {@code null}, otherwise writes {@code x.toString()}
+     * directly without narrowing to {@code double} first.
      * <p>
      * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
      * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} writes this type's JSON/XML
      * literal form and ignores string quotation/escaping config.
      *
      * @param appendable the {@code Appendable} to write to
-     * @param x the {@code Number} value to append as {@code double}
+     * @param x the {@code Number} value to append via {@code toString()}
      * @throws NullPointerException if {@code appendable} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
      * @implNote

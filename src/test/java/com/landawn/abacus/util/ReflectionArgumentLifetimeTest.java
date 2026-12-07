@@ -60,7 +60,8 @@ public class ReflectionArgumentLifetimeTest extends TestBase {
             final Object argument = Proxy.newProxyInstance(loader, new Class<?>[] { Runnable.class }, (proxy, method, arguments) -> null);
 
             assertEquals("described", Reflection.on(new DescribeTarget()).invoke("describe", argument));
-            assertTrue(Reflection.clsMethodPool.get(DescribeTarget.class).get("describe").isEmpty(),
+            final var describePool = Reflection.clsMethodPool.get(DescribeTarget.class).get("describe");
+            assertTrue(describePool == null || describePool.isEmpty(),
                     "an argument type from a loader unrelated to the target class must not be pinned by its cache");
         }
     }

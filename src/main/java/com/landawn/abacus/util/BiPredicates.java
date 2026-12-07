@@ -88,6 +88,7 @@ public final class BiPredicates {
      * @param <U> the type of the second argument to the predicate
      * @return a BiPredicate that always returns true
      */
+    @SuppressWarnings("unchecked")
     public static <T, U> BiPredicate<T, U> alwaysTrue() {
         return ALWAYS_TRUE;
     }
@@ -106,14 +107,16 @@ public final class BiPredicates {
      * @param <U> the type of the second argument to the predicate
      * @return a BiPredicate that always returns false
      */
+    @SuppressWarnings("unchecked")
     public static <T, U> BiPredicate<T, U> alwaysFalse() {
         return ALWAYS_FALSE;
     }
 
     /**
      * Returns a stateful BiPredicate that tests elements based on their index position.
-     * The predicate maintains an internal counter that increments with each test.
-     * This method is marked as Beta, SequentialOnly, and Stateful, indicating it should not be saved, cached for reuse, or used in parallel streams.
+     * The predicate maintains an internal counter that increments with each test, starting from 0.
+     * This method is marked as {@code @Beta}, {@code @SequentialOnly}, and {@code @Stateful}, indicating it should not be saved, cached for reuse, or used in parallel streams.
+     * Each invocation creates a new instance with its own independent counter starting at 0.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -133,7 +136,7 @@ public final class BiPredicates {
     @Beta
     @SequentialOnly
     @Stateful
-    public static <T, U> BiPredicate<T, U> indexed(final IntBiObjPredicate<T, U> predicate) throws IllegalArgumentException {
+    public static <T, U> BiPredicate<T, U> indexed(final IntBiObjPredicate<? super T, ? super U> predicate) throws IllegalArgumentException {
         N.checkArgNotNull(predicate, cs.predicate);
 
         return new BiPredicate<>() {

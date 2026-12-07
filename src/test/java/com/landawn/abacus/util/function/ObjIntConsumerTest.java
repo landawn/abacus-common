@@ -43,4 +43,18 @@ public class ObjIntConsumerTest extends TestBase {
         };
         org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> instance.andThen((ObjIntConsumer) null));
     }
+
+    @Test
+    public void testAndThenWithJdkObjIntConsumer() {
+        final List<String> log = new ArrayList<>();
+        final ObjIntConsumer<StringBuilder> first = StringBuilder::append;
+        final java.util.function.ObjIntConsumer<CharSequence> after = (cs, i) -> log.add(cs.toString() + ":" + i);
+
+        final StringBuilder sb = new StringBuilder("v=");
+        first.andThen(after).accept(sb, 7);
+
+        assertEquals("v=7", sb.toString());
+        assertEquals(1, log.size());
+        assertEquals("v=7:7", log.get(0));
+    }
 }

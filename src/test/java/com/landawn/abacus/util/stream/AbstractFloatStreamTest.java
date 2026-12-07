@@ -1071,4 +1071,155 @@ public class AbstractFloatStreamTest extends TestBase {
         assertEquals(5f, both.left().getMax(), 0f);
         assertTrue(both.right().isPresent());
     }
+
+    @Test
+    public void testCycledRoundsEndsOnFinalElement() {
+        final FloatIterator iter = FloatStream.of(FloatIterator.of(10.0f, 20.0f)).cycled(2).iterator();
+
+        assertEquals(10.0f, iter.nextFloat(), 0.0f);
+        assertEquals(20.0f, iter.nextFloat(), 0.0f);
+        assertEquals(10.0f, iter.nextFloat(), 0.0f);
+        assertEquals(20.0f, iter.nextFloat(), 0.0f);
+
+        assertFalse(iter.hasNext());
+        assertThrows(NoSuchElementException.class, iter::nextFloat);
+
+        final FloatIterator emptyIter = FloatStream.of(FloatIterator.of(new float[0])).cycled(3).iterator();
+        assertFalse(emptyIter.hasNext());
+    }
+
+    @Test
+    public void testSetOpsCloseStreamOnFailingCollection() {
+        final RuntimeException boom = new RuntimeException("collection boom");
+        final java.util.Collection<Float> failing = new java.util.AbstractCollection<>() {
+            @Override
+            public java.util.Iterator<Float> iterator() {
+                throw boom;
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+        };
+
+        final java.util.concurrent.atomic.AtomicBoolean closed1 = new java.util.concurrent.atomic.AtomicBoolean();
+        final FloatStream s1 = createFloatStream(10.0f, 20.0f).onClose(() -> closed1.set(true));
+        org.junit.jupiter.api.Assertions.assertSame(boom, assertThrows(RuntimeException.class, () -> s1.intersection(failing)));
+        assertTrue(closed1.get());
+        assertTrue(s1.isClosed());
+
+        final java.util.concurrent.atomic.AtomicBoolean closed2 = new java.util.concurrent.atomic.AtomicBoolean();
+        final FloatStream s2 = createFloatStream(10.0f, 20.0f).onClose(() -> closed2.set(true));
+        org.junit.jupiter.api.Assertions.assertSame(boom, assertThrows(RuntimeException.class, () -> s2.difference(failing)));
+        assertTrue(closed2.get());
+        assertTrue(s2.isClosed());
+
+        final java.util.concurrent.atomic.AtomicBoolean closed3 = new java.util.concurrent.atomic.AtomicBoolean();
+        final FloatStream s3 = createFloatStream(10.0f, 20.0f).onClose(() -> closed3.set(true));
+        org.junit.jupiter.api.Assertions.assertSame(boom, assertThrows(RuntimeException.class, () -> s3.symmetricDifference(failing)));
+        assertTrue(closed3.get());
+        assertTrue(s3.isClosed());
+    }
+
+    @Test
+    public void testWave6SummaryStatisticsEncounterOrderAndSetOps() {
+        final FloatStream base = createFloatStream(1.0f, 2.0f, 3.0f);
+        org.junit.jupiter.api.Assertions.assertSame(base, base.delay(Duration.ZERO));
+        org.junit.jupiter.api.Assertions.assertSame(base, base.rotated(0));
+        assertArrayEquals(new float[] { 1.0f, 2.0f, 3.0f }, base.toArray());
+
+        // Compensated summation is order-dependent: accepted in encounter order these values sum to exactly -2^-58,
+        // but accepted in sorted order (-1.5*2^122, -7, -2^-58, 7, 1.5*2^122) the 2^-58 is lost and the sum is 0.0.
+        final float[] cancellation = new float[] { -0x1.8p122f, 0x1.8p122f, -0x1p-58f, 7.0f, -7.0f };
+        final FloatSummaryStatistics expectedStats = createFloatStream(cancellation).summaryStatistics();
+        final Pair<FloatSummaryStatistics, Optional<Map<Percentage, Float>>> pair = createFloatStream(cancellation).summaryStatisticsAndPercentiles();
+        assertEquals(-0x1p-58, expectedStats.getSum());
+        assertEquals(expectedStats.getSum(), pair.left().getSum());
+        assertTrue(pair.right().isPresent());
+
+        try (FloatStream s = createFloatStream(1.0f, 2.0f).flatMapArray(v -> new float[] { v, v + 10.0f })) {
+            final FloatIteratorEx it = s.iteratorEx();
+            assertEquals(1.0f, it.nextFloat());
+            s.close();
+            assertFalse(it.hasNext());
+            assertThrows(NoSuchElementException.class, it::nextFloat);
+        }
+
+        final List<Float> right = Arrays.asList(2.0f, null, 4.0f);
+        final java.util.concurrent.atomic.AtomicBoolean parentClosed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        try (FloatStream sym = createFloatStream(1.0f, 2.0f, 0.0f).onClose(() -> parentClosed.set(true)).symmetricDifference(right)) {
+            final FloatIteratorEx it = sym.iteratorEx();
+            assertEquals(1.0f, it.nextFloat());
+            assertEquals(0.0f, it.nextFloat());
+            assertFalse(parentClosed.get());
+            assertEquals(0.0f, it.nextFloat());
+            assertEquals(4.0f, it.nextFloat());
+            assertFalse(it.hasNext());
+        }
+        assertTrue(parentClosed.get());
+
+        assertArrayEquals(new float[] { 3.0f, 2.0f, 1.0f }, createFloatStream(2.0f, 1.0f, 3.0f).reverseSorted().toArray());
+    }
+
+    @Test
+    public void testEmptyVarargsPrependAppendAndFloatBitSetOps() {
+        final FloatStream sorted = createFloatStream(1.0f, 2.0f, 3.0f).sorted();
+        org.junit.jupiter.api.Assertions.assertSame(sorted, sorted.prepend());
+        org.junit.jupiter.api.Assertions.assertSame(sorted, sorted.prepend((float[]) null));
+        org.junit.jupiter.api.Assertions.assertSame(sorted, sorted.append());
+        org.junit.jupiter.api.Assertions.assertSame(sorted, sorted.append((float[]) null));
+        org.junit.jupiter.api.Assertions.assertSame(sorted, sorted.appendIfEmpty());
+        org.junit.jupiter.api.Assertions.assertSame(sorted, sorted.appendIfEmpty((float[]) null));
+        org.junit.jupiter.api.Assertions.assertSame(sorted, sorted.sorted());
+        assertArrayEquals(new float[] { 1.0f, 2.0f, 3.0f }, sorted.toArray());
+
+        try (FloatStream par = createFloatStream(1.0f, 2.0f).parallel(2)) {
+            org.junit.jupiter.api.Assertions.assertSame(par, par.prepend());
+            org.junit.jupiter.api.Assertions.assertSame(par, par.append());
+            org.junit.jupiter.api.Assertions.assertSame(par, par.appendIfEmpty());
+            assertTrue(par.isParallel());
+        }
+
+        final FloatStream closed = createFloatStream(1.0f);
+        closed.close();
+        assertThrows(IllegalStateException.class, () -> closed.prepend());
+        assertThrows(IllegalStateException.class, () -> closed.append());
+        assertThrows(IllegalStateException.class, () -> closed.appendIfEmpty());
+
+        final FloatStream diffSorted = createFloatStream(1.0f, 2.0f, 3.0f).sorted().difference(Arrays.asList(null, "str", 1.0, 1));
+        org.junit.jupiter.api.Assertions.assertSame(diffSorted, diffSorted.sorted());
+        assertArrayEquals(new float[] { 1.0f, 2.0f, 3.0f }, diffSorted.toArray());
+
+        final java.util.concurrent.atomic.AtomicInteger drained = new java.util.concurrent.atomic.AtomicInteger();
+        assertEquals(0, createFloatStream(1.0f, 2.0f).peek(v -> drained.incrementAndGet()).intersection(Arrays.asList(null, "str", 1.0, 1)).toArray().length);
+        assertEquals(2, drained.get());
+
+        final float nonCanonNaN = Float.intBitsToFloat(0x7fc00012);
+        final float[] inter = FloatStream.of(-0.0f, +0.0f, nonCanonNaN, 1.5f).filter(v -> true).intersection(Arrays.asList(+0.0f, Float.NaN)).toArray();
+        assertEquals(2, inter.length);
+        assertEquals(Float.floatToRawIntBits(+0.0f), Float.floatToRawIntBits(inter[0]));
+        assertTrue(Float.isNaN(inter[1]));
+
+        final float[] diff = FloatStream.of(-0.0f, +0.0f, nonCanonNaN, 1.5f).filter(v -> true).difference(Arrays.asList(+0.0f, Float.NaN)).toArray();
+        assertEquals(2, diff.length);
+        assertEquals(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(diff[0]));
+        assertEquals(1.5f, diff[1]);
+
+        final float[] sym = FloatStream.of(-0.0f, +0.0f, nonCanonNaN, 1.5f)
+                .filter(v -> true)
+                .symmetricDifference(Arrays.asList(+0.0f, Float.NaN, -0.0f, -0.0f, null, 2.5f))
+                .toArray();
+        assertEquals(4, sym.length);
+        assertEquals(1.5f, sym[0]);
+        assertEquals(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(sym[1]));
+        assertEquals(Float.floatToRawIntBits(+0.0f), Float.floatToRawIntBits(sym[2]));
+        assertEquals(2.5f, sym[3]);
+
+        final com.landawn.abacus.util.Multiset<Float> largeMs = new com.landawn.abacus.util.Multiset<>(LinkedHashMap.class);
+        for (int i = 1; i <= 400; i++) {
+            largeMs.add(i * 0.5f, 1);
+        }
+        assertArrayEquals(new float[] { 10.0f, 100.0f }, createFloatStream(-1.0f, 10.0f, 100.0f).intersection(largeMs).toArray());
+    }
 }

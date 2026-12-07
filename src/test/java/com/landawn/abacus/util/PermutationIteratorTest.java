@@ -259,4 +259,111 @@ public class PermutationIteratorTest extends TestBase {
     public void testOrdered_WithComparator_NullElements() {
         assertThrows(IllegalArgumentException.class, () -> PermutationIterator.ordered(null, Comparator.naturalOrder()));
     }
+
+    @Test
+    public void testHasNextIdempotencyAndDefensiveSnapshot() {
+        List<Integer> source = new ArrayList<>(Arrays.asList(1, 2));
+        ObjIterator<List<Integer>> iter = PermutationIterator.of(source);
+        source.add(99);
+
+        assertTrue(iter.hasNext());
+        assertTrue(iter.hasNext());
+        List<Integer> first = iter.next();
+        assertEquals(Arrays.asList(1, 2), first);
+        first.set(0, 999);
+
+        List<Integer> second = iter.next();
+        assertEquals(Arrays.asList(2, 1), second);
+        assertFalse(iter.hasNext());
+        assertFalse(iter.hasNext());
+    }
+
+    @Test
+    public void testShrinkingCollectionSnapshotDoesNotDropEmptyPermutationOrPadNulls() {
+        java.util.Collection<Integer> shrinkingToZero = new java.util.AbstractCollection<>() {
+            @Override
+            public boolean isEmpty() {
+                return false;
+            }
+
+            @Override
+            public int size() {
+                return 2;
+            }
+
+            @Override
+            public java.util.Iterator<Integer> iterator() {
+                return java.util.Collections.emptyIterator();
+            }
+
+            @Override
+            public <T> T[] toArray(final T[] a) {
+                return Arrays.copyOf(a, 0);
+            }
+        };
+
+        ObjIterator<List<Integer>> ofEmpty = PermutationIterator.of(shrinkingToZero);
+        assertTrue(ofEmpty.hasNext());
+        assertEquals(java.util.Collections.emptyList(), ofEmpty.next());
+        assertFalse(ofEmpty.hasNext());
+
+        ObjIterator<List<Integer>> orderedEmpty = PermutationIterator.ordered(shrinkingToZero);
+        assertTrue(orderedEmpty.hasNext());
+        assertEquals(java.util.Collections.emptyList(), orderedEmpty.next());
+        assertFalse(orderedEmpty.hasNext());
+
+        List<Integer> backing = Arrays.asList(2, 1);
+        java.util.Collection<Integer> shrinkingSize = new java.util.AbstractCollection<>() {
+            @Override
+            public int size() {
+                return 4;
+            }
+
+            @Override
+            public java.util.Iterator<Integer> iterator() {
+                return backing.iterator();
+            }
+
+            @Override
+            public <T> T[] toArray(final T[] a) {
+                return backing.toArray(a);
+            }
+        };
+
+        ObjIterator<List<Integer>> orderedShrunk = PermutationIterator.ordered(shrinkingSize);
+        assertEquals(Arrays.asList(1, 2), orderedShrunk.next());
+        assertEquals(Arrays.asList(2, 1), orderedShrunk.next());
+        assertFalse(orderedShrunk.hasNext());
+    }
+
+    @Test
+    public void testOrdered_WithNullElementNaturalNullsFirst() {
+        ObjIterator<List<String>> iter = PermutationIterator.ordered(Arrays.asList("b", null, "a"));
+        List<List<String>> all = new ArrayList<>();
+        while (iter.hasNext()) {
+            all.add(iter.next());
+        }
+        assertEquals(6, all.size());
+        assertEquals(Arrays.asList(null, "a", "b"), all.get(0));
+        assertEquals(Arrays.asList("b", "a", null), all.get(5));
+    }
+
+    @Test
+    public void testLargeCollectionLazyIterationWithoutFactorialOverflow() {
+        List<Integer> twentyFive = new ArrayList<>(25);
+        for (int i = 1; i <= 25; i++) {
+            twentyFive.add(i);
+        }
+
+        ObjIterator<List<Integer>> plain = PermutationIterator.of(twentyFive);
+        assertEquals(twentyFive, plain.next());
+        assertTrue(plain.hasNext());
+        assertEquals(25, plain.next().size());
+
+        ObjIterator<List<Integer>> ordered = PermutationIterator.ordered(twentyFive);
+        assertEquals(twentyFive, ordered.next());
+        List<Integer> second = ordered.next();
+        assertEquals(25, second.get(23));
+        assertEquals(24, second.get(24));
+    }
 }

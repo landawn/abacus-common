@@ -83,8 +83,9 @@ public abstract class AbstractCalendarType<T extends Calendar> extends AbstractT
     /**
      * Converts the specified {@code Calendar} value to its string representation.
      * Uses the default date format provided by {@link Dates#format(Calendar)}. The text preserves
-     * the instant and rendered offset, but not all Calendar state such as its named time zone,
-     * leniency, first day of week or minimal days in the first week.
+     * the instant, rendered offset, and registered zone ID (named time zone), but not all Calendar state
+     * such as its calendar system (e.g., Buddhist/Japanese), custom non-region fixed-offset {@code TimeZone} IDs,
+     * leniency, first day of week, or minimal days in the first week.
      *
      * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
      * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
@@ -94,14 +95,15 @@ public abstract class AbstractCalendarType<T extends Calendar> extends AbstractT
      *
      * @param calendar the {@code Calendar} value to convert
      * @return the formatted string representation of the calendar, or {@code null} if the input is {@code null}
-     * @throws IllegalArgumentException if the instant, in the calendar's own time zone, lies outside Common Era years
-     *         0001 through 9999, the range the default ISO 8601 format supports, or that zone cannot be represented by a
-     *         {@code ZoneId} (see {@link Dates#format(Calendar)})
+     * @throws IllegalArgumentException if {@code calendar} is a non-lenient calendar with invalid field values, the
+     *         instant in the calendar's own time zone lies outside Common Era years 0001 through 9999 (the range the
+     *         default ISO 8601 format supports), or that zone cannot be represented by a {@code ZoneId} (see
+     *         {@link Dates#format(Calendar)})
      * @see #valueOf(String)
      * @see #valueOf(Object)
      */
     @Override
-    public String stringOf(final Calendar calendar) throws IllegalArgumentException {
+    public String stringOf(final T calendar) throws IllegalArgumentException {
         return (calendar == null) ? null : Dates.format(calendar);
     }
 
@@ -118,8 +120,7 @@ public abstract class AbstractCalendarType<T extends Calendar> extends AbstractT
      * @throws SQLException if a database access error occurs
      */
     @Override
-    public void set(final PreparedStatement statement, final int columnIndex, final Calendar x)
-            throws IllegalArgumentException, NullPointerException, SQLException {
+    public void set(final PreparedStatement statement, final int columnIndex, final T x) throws IllegalArgumentException, NullPointerException, SQLException {
         statement.setTimestamp(columnIndex, (x == null) ? null : Dates.createTimestamp(x));
     }
 
@@ -136,7 +137,7 @@ public abstract class AbstractCalendarType<T extends Calendar> extends AbstractT
      * @throws SQLException if a database access error occurs
      */
     @Override
-    public void set(final CallableStatement statement, final String parameterName, final Calendar x)
+    public void set(final CallableStatement statement, final String parameterName, final T x)
             throws IllegalArgumentException, NullPointerException, SQLException {
         statement.setTimestamp(parameterName, (x == null) ? null : Dates.createTimestamp(x));
     }
@@ -154,9 +155,9 @@ public abstract class AbstractCalendarType<T extends Calendar> extends AbstractT
      * @param x the {@code Calendar} value to append
      * @throws NullPointerException if {@code x} and {@code appendable} are both null
      * @throws IOException if appending the null literal fails
-     * @throws IllegalArgumentException if {@code x} is non-null and {@code appendable} is null, the instant in the calendar's own time zone lies
-     *         outside Common Era years 0001 through 9999, or that zone cannot be represented by a {@code ZoneId}
-     *         (see {@link Dates#format(Calendar)})
+     * @throws IllegalArgumentException if {@code x} is non-null and {@code appendable} is null, {@code x} is a non-lenient calendar
+     *         with invalid field values, the instant in the calendar's own time zone lies outside Common Era years 0001 through 9999,
+     *         or that zone cannot be represented by a {@code ZoneId} (see {@link Dates#format(Calendar)})
      * @throws UncheckedIOException if appending a non-null value through {@link Dates#formatTo(Calendar, Appendable)} fails
      * @implNote
      * This method appends a string representation of {@code x} to {@code appendable} (the literal {@code "null"} for a
@@ -186,7 +187,8 @@ public abstract class AbstractCalendarType<T extends Calendar> extends AbstractT
      *   <li>{@link DateTimeFormat#ISO_8601_TIMESTAMP} - writes ISO 8601 timestamp format.</li>
      *   <li>{@code config} is {@code null} or {@code config.getDateTimeFormat()} is {@code null} - uses the standard date format.</li>
      * </ul>
-     * String quotation is applied based on configuration unless using {@code LONG} format.
+     * String quotation is applied based on configuration unless using {@code LONG} format. A quoted value is formatted
+     * before anything is written, so a value the format cannot represent throws without leaving a quotation mark behind.
      * <p>
      * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
      * {@code CharacterWriter}, applying string quotation and character escaping according to the supplied serialization
@@ -201,13 +203,13 @@ public abstract class AbstractCalendarType<T extends Calendar> extends AbstractT
      * @param x the {@code Calendar} value to write
      * @param config the serialization configuration, may be {@code null}
      * @throws NullPointerException if {@code writer} is null when writing the null literal, a quotation mark or the LONG representation
-     * @throws IOException if directly writing the null literal, a quotation mark or the LONG representation fails
-     * @throws IllegalArgumentException if {@code writer} is null when formatting a non-null value without quotation, the default format cannot
-     *         represent the calendar's time zone as a {@code ZoneId}, or the instant lies outside Common Era years 0001 through 9999 and a text
-     *         format is in effect: the default
+     * @throws IOException if directly writing the null literal, a quotation mark, the quoted text or the LONG representation fails
+     * @throws IllegalArgumentException if {@code writer} is null when formatting a non-null value without quotation, {@code x} is a
+     *         non-lenient calendar with invalid field values, the default format cannot represent the calendar's time zone as a
+     *         {@code ZoneId}, or the instant lies outside Common Era years 0001 through 9999 and a text format is in effect: the default
      *         format measures the range in the calendar's own time zone, the {@code ISO_8601_*} formats in UTC; {@link DateTimeFormat#LONG} writes
-     *         any instant
-     * @throws UncheckedIOException if writing a non-null value through {@code Dates.formatTo} fails
+     *         any valid instant
+     * @throws UncheckedIOException if writing an unquoted non-null value through {@code Dates.formatTo} fails
      */
     @SuppressWarnings("null")
     @Override
@@ -219,10 +221,34 @@ public abstract class AbstractCalendarType<T extends Calendar> extends AbstractT
             final boolean isQuote = (config != null) && (config.getStringQuotation() != 0) && (config.getDateTimeFormat() != DateTimeFormat.LONG);
 
             if (isQuote) {
-                writer.write(config.getStringQuotation());
-            }
+                // Format before writing the opening quotation, as InstantType.serializeTo does: a value the text format
+                // cannot represent (e.g. a year outside 0001-9999) threw only after the quote was written, leaving an
+                // unmatched quote in the writer. The text is the same Dates.format/formatTo produce for the same arguments.
+                final String text;
 
-            if ((config == null) || (config.getDateTimeFormat() == null)) {
+                if (config.getDateTimeFormat() == null) {
+                    text = Dates.format(x);
+                } else {
+                    switch (config.getDateTimeFormat()) {
+                        case ISO_8601_DATE_TIME:
+                            text = Dates.format(x, Dates.ISO_8601_DATE_TIME_FORMAT, null);
+
+                            break;
+
+                        case ISO_8601_TIMESTAMP:
+                            text = Dates.format(x, Dates.ISO_8601_TIMESTAMP_FORMAT, null);
+
+                            break;
+
+                        default:
+                            throw new RuntimeException("Unsupported DateTimeFormat: " + config.getDateTimeFormat());
+                    }
+                }
+
+                writer.write(config.getStringQuotation());
+                writer.write(text);
+                writer.write(config.getStringQuotation());
+            } else if ((config == null) || (config.getDateTimeFormat() == null)) {
                 Dates.formatTo(x, writer);
             } else {
                 switch (config.getDateTimeFormat()) {
@@ -244,10 +270,6 @@ public abstract class AbstractCalendarType<T extends Calendar> extends AbstractT
                     default:
                         throw new RuntimeException("Unsupported DateTimeFormat: " + config.getDateTimeFormat());
                 }
-            }
-
-            if (isQuote) {
-                writer.write(config.getStringQuotation());
             }
         }
     }

@@ -498,4 +498,142 @@ public class HttpResponseTest extends TestBase {
     }
 
     // ---- deep review 2026-10-16 G127 end ----
+
+    @Test
+    public void testHashCodeConsistentWithEqualsAcrossNormalizedFields() {
+        final Map<String, List<String>> emptyHeaders = new HashMap<>();
+        final HttpResponse r1 = new HttpResponse("http://example.com", 100L, 200L, 200, "OK", null, null, null, null);
+        final HttpResponse r2 = new HttpResponse("http://example.com", 500L, 900L, 200, "OK", emptyHeaders, new byte[0], ContentFormat.NONE,
+                StandardCharsets.UTF_8);
+
+        assertEquals(r1, r2);
+        assertEquals(r1.hashCode(), r2.hashCode());
+    }
+
+    // For an Object target with no content format, only a JSON object/array is parsed; plain text, a JSON scalar and an empty
+    // body are returned as the raw text, as they were before the Object.class exclusion was added.
+    @Test
+    public void testBody_noneAndNullFormatObjectClassReturnsNonJsonTextAsString() {
+        for (final ContentFormat format : new ContentFormat[] { ContentFormat.NONE, null }) {
+            for (final String text : new String[] { "hello world", "123", "true", "\"x\"", "", "{not json" }) {
+                final HttpResponse response = new HttpResponse("http://example.com", 100L, 200L, 200, "OK", new HashMap<>(),
+                        text.getBytes(StandardCharsets.UTF_8), format, StandardCharsets.UTF_8);
+                assertEquals(text, response.body(Object.class), "body(Object.class) for " + text);
+                assertEquals(text, response.body(Type.of(Object.class)), "body(Type.of(Object.class)) for " + text);
+            }
+        }
+    }
+
+    @Test
+    public void testBody_noneAndNullFormatObjectClassParsesJson() {
+        for (final ContentFormat format : new ContentFormat[] { ContentFormat.NONE, null }) {
+            final HttpResponse jsonObject = new HttpResponse("http://example.com", 100L, 200L, 200, "OK", new HashMap<>(),
+                    "{\"a\":1,\"b\":\"x\"}".getBytes(StandardCharsets.UTF_8), format, StandardCharsets.UTF_8);
+            final Object objFromClass = jsonObject.body(Object.class);
+            final Object objFromType = jsonObject.body(Type.of(Object.class));
+            assertFalse(objFromClass instanceof String, "Object.class should parse JSON instead of returning raw text");
+            assertFalse(objFromType instanceof String, "Type.of(Object.class) should parse JSON instead of returning raw text");
+            assertEquals(Map.of("a", 1, "b", "x"), objFromClass);
+            assertEquals(Map.of("a", 1, "b", "x"), objFromType);
+
+            final HttpResponse jsonArray = new HttpResponse("http://example.com", 100L, 200L, 200, "OK", new HashMap<>(),
+                    "[\"a\",\"b\"]".getBytes(StandardCharsets.UTF_8), format, StandardCharsets.UTF_8);
+            assertEquals(Arrays.asList("a", "b"), jsonArray.body(Object.class));
+            assertEquals(Arrays.asList("a", "b"), jsonArray.body(Type.of(Object.class)));
+
+            final HttpResponse jsonScalar = new HttpResponse("http://example.com", 100L, 200L, 200, "OK", new HashMap<>(),
+                    "true".getBytes(StandardCharsets.UTF_8), format, StandardCharsets.UTF_8);
+            assertEquals(Boolean.TRUE, jsonScalar.body(Boolean.class));
+            assertEquals(Boolean.TRUE, jsonScalar.body(Type.of(Boolean.class)));
+        }
+    }
+
+    @Test
+    public void testBody_emptyKryoBodyReturnsDefaultValues() {
+        if (HttpUtil.kryoParser == null) {
+            return;
+        }
+
+        final HttpResponse emptyKryo = new HttpResponse("http://example.com", 100L, 200L, 204, "No Content", new HashMap<>(), new byte[0], ContentFormat.KRYO,
+                StandardCharsets.UTF_8);
+
+        assertNull(emptyKryo.body(Map.class));
+        assertEquals(0, emptyKryo.body(int.class));
+        assertFalse(emptyKryo.body(boolean.class));
+        assertNull(emptyKryo.body(Type.of(Map.class)));
+        assertNull(emptyKryo.body(Type.<List<String>> of("List<String>")));
+        assertEquals(0, emptyKryo.body(Type.of(int.class)));
+        assertEquals("", emptyKryo.body(String.class));
+        assertArrayEquals(new byte[0], emptyKryo.body(byte[].class));
+    }
+
+    @Test
+    public void testBody_compressionOnlyFormatMatchesUntypedPlainTextAndScalarFallback() {
+        for (final ContentFormat format : new ContentFormat[] { ContentFormat.GZIP, ContentFormat.LZ4, ContentFormat.SNAPPY, ContentFormat.BR }) {
+            for (final String text : new String[] { "hello world", "42", "", "plain text" }) {
+                final HttpResponse resp = new HttpResponse("http://example.com", 100L, 200L, 200, "OK", new HashMap<>(), text.getBytes(StandardCharsets.UTF_8),
+                        format, StandardCharsets.UTF_8);
+                assertEquals(text, resp.body(Object.class), format + " body(Object.class) for " + text);
+                assertEquals(text, resp.body(Type.of(Object.class)), format + " body(Type<Object>) for " + text);
+            }
+
+            final HttpResponse intResp = new HttpResponse("http://example.com", 100L, 200L, 200, "OK", new HashMap<>(), "42".getBytes(StandardCharsets.UTF_8),
+                    format, StandardCharsets.UTF_8);
+            assertEquals(42, intResp.body(Integer.class), String.valueOf(format));
+            assertEquals(42, intResp.body(Type.of(Integer.class)), String.valueOf(format));
+
+            final HttpResponse jsonResp = new HttpResponse("http://example.com", 100L, 200L, 200, "OK", new HashMap<>(),
+                    "{\"k\":1}".getBytes(StandardCharsets.UTF_8), format, StandardCharsets.UTF_8);
+            assertEquals(Map.of("k", 1), jsonResp.body(Object.class), String.valueOf(format));
+            assertEquals(Map.of("k", 1), jsonResp.body(Type.of(Object.class)), String.valueOf(format));
+        }
+    }
+
+    public static class GenericFormBox<T> {
+        private T value;
+
+        public T getValue() {
+            return value;
+        }
+
+        public void setValue(final T value) {
+            this.value = value;
+        }
+    }
+
+    public enum SampleFormKey {
+        ALPHA, BETA
+    }
+
+    @Test
+    public void testBody_voidTypesReturnNullAndFormUrlEncodedSupportsParameterizedBeanImmutableMapAndEnumMap() {
+        for (final ContentFormat fmt : new ContentFormat[] { ContentFormat.JSON, ContentFormat.XML, ContentFormat.FORM_URL_ENCODED, ContentFormat.NONE }) {
+            final HttpResponse nonEmpty = new HttpResponse("http://example.com", 1L, 2L, 200, "OK", new HashMap<>(),
+                    "{\"x\":1}".getBytes(StandardCharsets.UTF_8), fmt, StandardCharsets.UTF_8);
+            assertNull(nonEmpty.body(Void.class));
+            assertNull(nonEmpty.body(void.class));
+            assertNull(nonEmpty.body(Type.of(Void.class)));
+            assertNull(nonEmpty.body(Type.of(void.class)));
+        }
+
+        final HttpResponse formBeanResp = new HttpResponse("http://example.com", 1L, 2L, 200, "OK", new HashMap<>(),
+                "value=123".getBytes(StandardCharsets.UTF_8), ContentFormat.FORM_URL_ENCODED, StandardCharsets.UTF_8);
+        final GenericFormBox<Integer> box = formBeanResp.body(new com.landawn.abacus.util.TypeReference<GenericFormBox<Integer>>() {
+        }.type());
+        assertNotNull(box);
+        assertEquals(Integer.valueOf(123), box.getValue());
+
+        final HttpResponse formMapResp = new HttpResponse("http://example.com", 1L, 2L, 200, "OK", new HashMap<>(),
+                "ALPHA=10&BETA=20".getBytes(StandardCharsets.UTF_8), ContentFormat.FORM_URL_ENCODED, StandardCharsets.UTF_8);
+        final com.landawn.abacus.util.ImmutableMap<String, Integer> immMap = formMapResp
+                .body(new com.landawn.abacus.util.TypeReference<com.landawn.abacus.util.ImmutableMap<String, Integer>>() {
+                }.type());
+        assertEquals(Map.of("ALPHA", 10, "BETA", 20), immMap);
+
+        final java.util.EnumMap<SampleFormKey, Integer> enumMap = formMapResp
+                .body(new com.landawn.abacus.util.TypeReference<java.util.EnumMap<SampleFormKey, Integer>>() {
+                }.type());
+        assertEquals(10, enumMap.get(SampleFormKey.ALPHA));
+        assertEquals(20, enumMap.get(SampleFormKey.BETA));
+    }
 }

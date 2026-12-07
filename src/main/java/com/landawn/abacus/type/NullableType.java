@@ -16,6 +16,7 @@ import com.landawn.abacus.parser.JsonXmlSerConfig;
 import com.landawn.abacus.parser.ParserUtil.XmlEmbeddedJsonConfig;
 import com.landawn.abacus.parser.XmlSerConfig;
 import com.landawn.abacus.util.CharacterWriter;
+import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.SK;
 import com.landawn.abacus.util.u.Nullable;
@@ -55,6 +56,23 @@ public class NullableType<T> extends AbstractOptionalType<Nullable<T>> {
 
     private final Type<T> elementType;
 
+    private final Class<?> boxedElementClass;
+
+    /**
+     * Whether a value that is already an instance of {@link #boxedElementClass} can be returned without conversion.
+     * Bug fix: also {@code false} for a generic-component array such as {@code List<Integer>[]}: its raw class
+     * {@code List[]} matches any {@code List[]}, and array handlers report {@code isParameterizedType() == false}, so a
+     * {@code List<String>[]} passed through unconverted and later failed with {@code ClassCastException}.
+     */
+    private final boolean elementInstancesPassThrough;
+
+    /**
+     * Whether {@link #valueOf(Object)} also opens the wrapper kinds other than this handler's own (see
+     * {@link Utils#unwrapValue(Object)}). It is {@code false} when the element type is itself a wrapper class, so such an
+     * input is converted as the element instead of being opened.
+     */
+    private final boolean unwrapsOtherWrappers;
+
     /**
      * Constructs a NullableType for the specified parameter type.
      * This constructor initializes the type handler for {@code Nullable} wrapper objects with a specific element type.
@@ -63,11 +81,18 @@ public class NullableType<T> extends AbstractOptionalType<Nullable<T>> {
      * @throws IllegalArgumentException if a supplied type name is {@code null}, blank, or structurally invalid.
      */
     protected NullableType(final String parameterTypeName) throws IllegalArgumentException {
-        super(NULLABLE + SK.LESS_THAN + TypeFactory.getType(parameterTypeName).name() + SK.GREATER_THAN);
+        this(TypeFactory.getType(parameterTypeName));
+    }
 
-        declaringName = NULLABLE + SK.LESS_THAN + TypeFactory.getType(parameterTypeName).declaringName() + SK.GREATER_THAN;
-        elementType = TypeFactory.getType(parameterTypeName);
+    private NullableType(final Type<T> elementType) {
+        super(NULLABLE + SK.LESS_THAN + elementType.name() + SK.GREATER_THAN);
+
+        declaringName = NULLABLE + SK.LESS_THAN + elementType.declaringName() + SK.GREATER_THAN;
+        this.elementType = elementType;
         parameterTypes = List.of(elementType);
+        boxedElementClass = elementType.javaType().isPrimitive() ? ClassUtil.wrap(elementType.javaType()) : elementType.javaType();
+        elementInstancesPassThrough = !elementType.isParameterizedType() && elementType.reflectType() instanceof Class;
+        unwrapsOtherWrappers = !Utils.isWrapperClass(boxedElementClass);
     }
 
     /**
@@ -121,6 +146,17 @@ public class NullableType<T> extends AbstractOptionalType<Nullable<T>> {
     @Override
     public boolean isParameterizedType() {
         return true;
+    }
+
+    /**
+     * Indicates whether values of this nullable type require quoting in CSV format,
+     * delegating to the declared {@linkplain #elementType() element type}.
+     *
+     * @return {@code true} if the wrapped element type requires CSV quoting, {@code false} otherwise
+     */
+    @Override
+    public boolean isCsvQuoteRequired() {
+        return elementType.isCsvQuoteRequired();
     }
 
     /**
@@ -186,6 +222,54 @@ public class NullableType<T> extends AbstractOptionalType<Nullable<T>> {
     }
 
     /**
+     * Converts an arbitrary object to a {@link Nullable} instance, preserving empty vs present-null states
+     * when {@code obj} is already a {@link Nullable}.
+     *
+     * <p>A {@code u.Optional}, {@code java.util.Optional}, {@code u.Nullable}, {@code Holder}, or primitive optional
+     * ({@code u.OptionalBoolean..u.OptionalDouble}, {@code java.util.OptionalInt/Long/Double}) input is opened and its
+     * value converted by the element type exactly like a bare value; an empty optional or {@code Nullable} gives an
+     * empty {@code Nullable}, while a present-null {@code Nullable} or a {@code Holder} of {@code null} gives a present
+     * {@code null}. A wrapper of another kind than {@code Nullable} is kept as the element instead when the element type
+     * is itself one of these wrapper classes.</p>
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return a {@code Nullable} wrapping the converted value, or {@link Nullable#empty()} if {@code obj} is {@code null} or an empty {@code Optional} or {@code Nullable}
+     * @throws RuntimeException if the declared element type rejects the non-null input during conversion
+     */
+    @SuppressWarnings({ "unchecked" })
+    @Override
+    public Nullable<T> valueOf(final Object obj) throws RuntimeException {
+        if (obj == null) {
+            return (Nullable<T>) Nullable.empty();
+        }
+
+        // Bug fix: open every wrapper kind (u.Optional, java.util.Optional, Nullable, Holder), not only this handler's
+        // own, so Optional<Object>.valueOf(Nullable.of(42)) holds 42 instead of the Nullable; other kinds stay the element
+        // when the element type is itself a wrapper. A wrapped value is converted like a bare one (elementType.valueOf):
+        // N.convert read a Character as its UTF-16 code unit (Optional.of('7') became 55 for an Integer element).
+        final Object val = (obj instanceof Nullable || unwrapsOtherWrappers) ? Utils.unwrapValue(obj) : Utils.NOT_A_WRAPPER;
+        final Object unwrapped;
+
+        if (val == Utils.NOT_A_WRAPPER) {
+            unwrapped = obj;
+        } else if (val == Utils.EMPTY_WRAPPER) {
+            return (Nullable<T>) Nullable.empty();
+        } else if (val == null) {
+            return Nullable.of((T) null); // a present-null Nullable or a Holder of null stays a present null
+        } else {
+            unwrapped = val;
+        }
+
+        if (unwrapped instanceof String str) {
+            return valueOf(str);
+        } else if (boxedElementClass.isInstance(unwrapped) && elementInstancesPassThrough) {
+            return Nullable.of((T) unwrapped);
+        }
+
+        return Nullable.of(elementType.valueOf(unwrapped));
+    }
+
+    /**
      * Retrieves a value from the specified column in a {@link ResultSet} and wraps it in a {@link Nullable}.
      * If necessary, the retrieved value is converted to the element type.
      *
@@ -203,7 +287,7 @@ public class NullableType<T> extends AbstractOptionalType<Nullable<T>> {
         final T result = elementType.get(rs, columnIndex);
 
         return result == null || rs.wasNull() ? Nullable.of((T) null)
-                : Nullable.of(elementType.javaType().isAssignableFrom(result.getClass()) ? result : N.convert(result, elementType));
+                : Nullable.of(boxedElementClass.isInstance(result) ? result : N.convert(result, elementType));
     }
 
     /**
@@ -224,7 +308,7 @@ public class NullableType<T> extends AbstractOptionalType<Nullable<T>> {
         final T result = elementType.get(rs, columnName);
 
         return result == null || rs.wasNull() ? Nullable.of((T) null)
-                : Nullable.of(elementType.javaType().isAssignableFrom(result.getClass()) ? result : N.convert(result, elementType));
+                : Nullable.of(boxedElementClass.isInstance(result) ? result : N.convert(result, elementType));
     }
 
     /**
@@ -262,6 +346,42 @@ public class NullableType<T> extends AbstractOptionalType<Nullable<T>> {
     public void set(final CallableStatement statement, final String parameterName, final Nullable<T> x)
             throws NullPointerException, SQLException, RuntimeException {
         elementType.set(statement, parameterName, (x == null || x.isNull()) ? null : x.get());
+    }
+
+    /**
+     * Sets a parameter in a {@link PreparedStatement} at the specified index to the value contained
+     * in a {@link Nullable}, forwarding {@code sqlTypeOrLength} to the declared element type handler.
+     *
+     * @param statement the {@code PreparedStatement} to set the parameter on
+     * @param columnIndex the 1-based index of the parameter to set
+     * @param x the {@code Nullable} value to set, or {@code null} to set SQL {@code NULL}
+     * @param sqlTypeOrLength the SQL type code or stream/character length forwarded to the element handler
+     * @throws NullPointerException if {@code statement} is {@code null} and the selected type handler accesses it.
+     * @throws SQLException if the statement is closed, the parameter is invalid, or the JDBC bind fails.
+     * @throws RuntimeException if the declared element type rejects or cannot convert the contained value for JDBC binding.
+     */
+    @Override
+    public void set(final PreparedStatement statement, final int columnIndex, final Nullable<T> x, final int sqlTypeOrLength)
+            throws NullPointerException, SQLException, RuntimeException {
+        elementType.set(statement, columnIndex, (x == null || x.isNull()) ? null : x.get(), sqlTypeOrLength);
+    }
+
+    /**
+     * Sets a parameter in a {@link CallableStatement} by name to the value contained in a {@link Nullable},
+     * forwarding {@code sqlTypeOrLength} to the declared element type handler.
+     *
+     * @param statement the {@code CallableStatement} to set the parameter on
+     * @param parameterName the name of the parameter to set
+     * @param x the {@code Nullable} value to set, or {@code null} to set SQL {@code NULL}
+     * @param sqlTypeOrLength the SQL type code or stream/character length forwarded to the element handler
+     * @throws NullPointerException if {@code statement} is {@code null} and the selected type handler accesses it.
+     * @throws SQLException if the statement is closed, the parameter is invalid, or the JDBC bind fails.
+     * @throws RuntimeException if the declared element type rejects or cannot convert the contained value for JDBC binding.
+     */
+    @Override
+    public void set(final CallableStatement statement, final String parameterName, final Nullable<T> x, final int sqlTypeOrLength)
+            throws NullPointerException, SQLException, RuntimeException {
+        elementType.set(statement, parameterName, (x == null || x.isNull()) ? null : x.get(), sqlTypeOrLength);
     }
 
     /**
@@ -323,9 +443,15 @@ public class NullableType<T> extends AbstractOptionalType<Nullable<T>> {
      * A present {@code non-null} value is written by the declared element type handler. When the declared element
      * type is {@code Object} the handler of the value's runtime class is used instead, so {@code Nullable.of(1)} inside
      * a {@code List<Object>} is written as {@code 1}, not {@code "1"}. A value whose handler is not
-     * {@linkplain Type#isSerializable() serializable} - a bean, a map, a {@code List<Object>} - is written as embedded
-     * JSON when {@code config} is a {@code JsonSerConfig}, and as its escaped {@code stringOf} text under any other
-     * config. The output therefore matches what the JSON serializer writes for the bare value.
+     * {@linkplain Type#isSerializable() serializable} delegates via
+     * {@code AbstractTupleType.serializeSlot(CharacterWriter, Type, Object, JsonXmlSerConfig)}: structured handlers
+     * (beans, maps, {@code List<Object>}, i.e., {@link SerializationType} other than {@link SerializationType#UNKNOWN})
+     * write compact embedded JSON directly to a {@link com.landawn.abacus.util.BufferedJsonWriter} (or character-escaped
+     * to other writers) under {@code JsonSerConfig}, write character-escaped embedded JSON using XML defaults (rejecting
+     * nested present-null {@code Nullable} values with {@link com.landawn.abacus.exception.ParsingException}) under
+     * {@code XmlSerConfig}, and fall back to escaped {@code stringOf} text under other or {@code null} configs;
+     * {@link SerializationType#UNKNOWN} handlers keep their own {@code serializeTo} form.
+     * The output therefore matches what the JSON serializer writes for the bare value.
      * <p>
      * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML using the element
      * type's serializer, whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering.

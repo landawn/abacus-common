@@ -157,4 +157,67 @@ public class ExcelUtilCsvExportFixTest extends TestBase {
         assertEquals(Double.valueOf(1001d), ds.getRow(0).get(0));
         assertTrue(ds.getRow(0).get(2) instanceof Double, "date cells still read back as the serial number");
     }
+
+    @Test
+    public void exportSheetToCsvDoesNotFlushPartialBufferOrMaskExceptionOnFailure() throws Exception {
+        final StringBuilder written = new StringBuilder();
+        final java.io.Writer failingWriter = new java.io.Writer() {
+            @Override
+            public void write(final char[] cbuf, final int off, final int len) throws java.io.IOException {
+                written.append(cbuf, off, len);
+                throw new java.io.IOException("sink failed");
+            }
+
+            @Override
+            public void flush() throws java.io.IOException {
+                throw new java.io.IOException("flush must not mask original failure");
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        final Sheet realSheet;
+        try (Workbook wb = new XSSFWorkbook()) {
+            realSheet = wb.createSheet("S1");
+            final Row r0 = realSheet.createRow(0);
+            r0.createCell(0).setCellValue("id");
+            final Row r1 = realSheet.createRow(1);
+            r1.createCell(0).setCellValue(1001);
+
+            final Sheet failingSheet = (Sheet) java.lang.reflect.Proxy.newProxyInstance(Sheet.class.getClassLoader(), new Class<?>[] { Sheet.class },
+                    (proxy, method, args) -> {
+                        if ("iterator".equals(method.getName()) || "rowIterator".equals(method.getName())) {
+                            final java.util.Iterator<Row> delegate = realSheet.iterator();
+                            return new java.util.Iterator<Row>() {
+                                private int idx = 0;
+
+                                @Override
+                                public boolean hasNext() {
+                                    return delegate.hasNext();
+                                }
+
+                                @Override
+                                public Row next() {
+                                    if (idx++ == 1) {
+                                        throw new IllegalStateException("row read boom");
+                                    }
+                                    return delegate.next();
+                                }
+                            };
+                        }
+                        return method.invoke(realSheet, args);
+                    });
+
+            final java.lang.reflect.Method exportMethod = ExcelUtil.class.getDeclaredMethod("exportSheetToCsv", Sheet.class, java.util.List.class,
+                    java.io.Writer.class);
+            exportMethod.setAccessible(true);
+            final java.lang.reflect.InvocationTargetException ite = org.junit.jupiter.api.Assertions
+                    .assertThrows(java.lang.reflect.InvocationTargetException.class, () -> exportMethod.invoke(null, failingSheet, null, failingWriter));
+            assertTrue(ite.getCause() instanceof IllegalStateException, String.valueOf(ite.getCause()));
+            assertEquals("row read boom", ite.getCause().getMessage());
+            assertEquals("", written.toString(), "partial buffered CSV rows must not be flushed to sink on failure");
+        }
+    }
 }

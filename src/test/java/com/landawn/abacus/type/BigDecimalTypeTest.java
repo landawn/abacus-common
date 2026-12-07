@@ -1,7 +1,9 @@
 package com.landawn.abacus.type;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -261,5 +263,48 @@ public class BigDecimalTypeTest extends TestBase {
         assertThrows(NumberFormatException.class, () -> N.fromJson("{\"a\":\"   \"}", PaddedDecimalBean.class));
         assertThrows(NumberFormatException.class, () -> N.fromXml("<paddedDecimalBean><a>   </a></paddedDecimalBean>", PaddedDecimalBean.class));
         assertEquals(new BigDecimal("1.5"), N.fromXml("<paddedDecimalBean><a> 1.5 </a></paddedDecimalBean>", PaddedDecimalBean.class).getA());
+    }
+
+    private static final class CustomBigDecimal extends BigDecimal {
+        private static final long serialVersionUID = 1L;
+
+        CustomBigDecimal(final String val) {
+            super(val);
+        }
+    }
+
+    @Test
+    public void test_valueOf_Object() {
+        assertNull(type.valueOf((Object) null));
+
+        // Exact BigDecimal instance is returned unchanged
+        final BigDecimal exact = new BigDecimal("123.4500");
+        assertSame(exact, type.valueOf((Object) exact));
+
+        // BigDecimal subclass is NOT returned as-is; it delegates to super.valueOf(obj) and yields exact BigDecimal.class
+        final BigDecimal sub = new CustomBigDecimal("987.65");
+        final BigDecimal convertedSub = type.valueOf((Object) sub);
+        assertEquals(new BigDecimal("987.65"), convertedSub);
+        assertEquals(BigDecimal.class, convertedSub.getClass());
+        assertNotSame(sub, convertedSub);
+
+        // Other objects delegate to super.valueOf(obj) or direct integral conversions
+        assertEquals(new BigDecimal("42.5"), type.valueOf((Object) " 42.5 "));
+        assertEquals(new BigDecimal("100"), type.valueOf((Object) Integer.valueOf(100)));
+        assertEquals(new BigDecimal("9223372036854775807"), type.valueOf((Object) Long.MAX_VALUE));
+        assertEquals(new BigDecimal("-32768"), type.valueOf((Object) Short.MIN_VALUE));
+        assertEquals(new BigDecimal("127"), type.valueOf((Object) Byte.MAX_VALUE));
+        assertEquals(new BigDecimal("123456789012345678901234567890"), type.valueOf((Object) new java.math.BigInteger("123456789012345678901234567890")));
+        assertEquals(new BigDecimal("3.25"), type.valueOf((Object) Double.valueOf(3.25)));
+        assertThrows(NumberFormatException.class, () -> type.valueOf((Object) "not-a-decimal"));
+    }
+
+    @Test
+    public void testValueOfCharArrayBoundsValidation() {
+        final char[] chars = "123.45".toCharArray();
+        assertThrows(IndexOutOfBoundsException.class, () -> type.valueOf(chars, 0, -1));
+        assertThrows(IndexOutOfBoundsException.class, () -> type.valueOf(chars, -1, 2));
+        assertThrows(IndexOutOfBoundsException.class, () -> type.valueOf(chars, 4, 5));
+        assertThrows(IndexOutOfBoundsException.class, () -> type.valueOf(chars, 2, Integer.MAX_VALUE));
     }
 }

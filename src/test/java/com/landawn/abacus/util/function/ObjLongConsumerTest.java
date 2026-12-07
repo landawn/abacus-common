@@ -43,4 +43,18 @@ public class ObjLongConsumerTest extends TestBase {
         };
         org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> instance.andThen((ObjLongConsumer) null));
     }
+
+    @Test
+    public void testAndThenWithJdkObjLongConsumer() {
+        final List<String> log = new ArrayList<>();
+        final ObjLongConsumer<StringBuilder> first = StringBuilder::append;
+        final java.util.function.ObjLongConsumer<CharSequence> after = (cs, v) -> log.add(cs.toString() + ":" + v);
+
+        final StringBuilder sb = new StringBuilder("v=");
+        first.andThen(after).accept(sb, 42L);
+
+        assertEquals("v=42", sb.toString());
+        assertEquals(1, log.size());
+        assertEquals("v=42:42", log.get(0));
+    }
 }

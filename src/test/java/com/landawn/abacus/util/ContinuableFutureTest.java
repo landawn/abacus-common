@@ -1364,4 +1364,113 @@ public class ContinuableFutureTest extends ContinuableFutureTestSupport {
         assertSame(e1, ex.getCause());
         assertTrue(Arrays.asList(e1.getSuppressed()).contains(e2));
     }
+
+    @Test
+    public void testCancelledDelayedFutureDoesNotExecuteLazyUpstreamMap() {
+        final AtomicInteger invocations = new AtomicInteger();
+        final ContinuableFuture<String> mapped = ContinuableFuture.completed("v").map(s -> {
+            invocations.incrementAndGet();
+            return s.toUpperCase();
+        });
+        final ContinuableFuture<String> delayed = mapped.thenDelay(10, TimeUnit.SECONDS);
+
+        assertTrue(delayed.cancel(false));
+        assertTrue(delayed.isCancelled());
+        assertTrue(delayed.isDone());
+        assertThrows(NullPointerException.class, () -> delayed.get(1, null));
+        assertThrows(CancellationException.class, delayed::get);
+        assertThrows(CancellationException.class, () -> delayed.get(1, TimeUnit.SECONDS));
+        assertEquals(0, invocations.get());
+
+        Thread.currentThread().interrupt();
+        try {
+            assertThrows(CancellationException.class, delayed::get);
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        assertEquals(0, invocations.get());
+    }
+
+    @Test
+    public void testDelayedFutureMaxDelayAndMaxTimeoutNoOverflow() throws Exception {
+        final ContinuableFuture<String> maxDelayed = ContinuableFuture.completed("v").thenDelay(Long.MAX_VALUE, TimeUnit.DAYS);
+        assertFalse(maxDelayed.isDone());
+        assertThrows(TimeoutException.class, () -> maxDelayed.get(10, TimeUnit.MILLISECONDS));
+        assertTrue(maxDelayed.cancel(true));
+        assertTrue(maxDelayed.isCancelled());
+
+        final ContinuableFuture<String> shortDelayed = ContinuableFuture.completed("done").thenDelay(5, TimeUnit.MILLISECONDS);
+        assertEquals("done", shortDelayed.get(Long.MAX_VALUE, TimeUnit.DAYS));
+    }
+
+    @Test
+    public void testThenDelayAndThenUseHonorSubclassOverridesAndMapRejectsNullUnit() throws Exception {
+        final AtomicInteger customGets = new AtomicInteger();
+        final ContinuableFuture<String> customSubclass = new ContinuableFuture<>(CompletableFuture.completedFuture("raw")) {
+            @Override
+            public String get() {
+                customGets.incrementAndGet();
+                return "overridden";
+            }
+
+            @Override
+            public String get(final long timeout, final TimeUnit unit) {
+                N.requireNonNull(unit, cs.unit);
+                customGets.incrementAndGet();
+                return "overridden-timed";
+            }
+        };
+
+        assertEquals("overridden", customSubclass.thenUse(Runnable::run).get());
+        assertEquals("overridden-timed", customSubclass.thenDelay(1, TimeUnit.MILLISECONDS).get(1, TimeUnit.SECONDS));
+        assertEquals(2, customGets.get());
+
+        final Future<String> laxDoneFuture = new Future<>() {
+            @Override
+            public boolean cancel(final boolean mayInterruptIfRunning) {
+                return false;
+            }
+
+            @Override
+            public boolean isCancelled() {
+                return false;
+            }
+
+            @Override
+            public boolean isDone() {
+                return true;
+            }
+
+            @Override
+            public String get() {
+                return "ok";
+            }
+
+            @Override
+            public String get(final long timeout, final TimeUnit unit) {
+                return "ok";
+            }
+        };
+        assertThrows(NullPointerException.class, () -> ContinuableFuture.wrap(laxDoneFuture).get(1, null));
+        assertThrows(NullPointerException.class, () -> ContinuableFuture.wrap(laxDoneFuture).map(s -> s).get(1, null));
+        assertEquals("ok", ContinuableFuture.wrap(laxDoneFuture).get(1, TimeUnit.SECONDS));
+    }
+
+    @Test
+    public void testCombinatorWithSelfDeduplicatesUpstreamAndRacesCleanly() throws Exception {
+        final Executor holdTasks = task -> {
+        };
+        final ContinuableFuture<String> pending = ContinuableFuture.call(() -> "x", holdTasks);
+        final ContinuableFuture<String> selfCombined = pending.callAsyncAfterBoth(pending, (a, b) -> a + b);
+
+        assertEquals(1, selfCombined.upFutures.size());
+        assertSame(pending, selfCombined.upFutures.get(0));
+        assertTrue(selfCombined.cancelAll(true));
+        assertTrue(selfCombined.isAllCancelled());
+
+        final ContinuableFuture<String> done = ContinuableFuture.completed("ok");
+        assertEquals("ok", done.callAsyncAfterEither(done, s -> s).get());
+        assertEquals("ok", done.callAsyncAfterFirstSuccess(done, s -> s).get());
+    }
 }

@@ -59,7 +59,8 @@ import com.landawn.abacus.util.u.Optional;
  * @see java.util.regex.MatchResult#start()
  * @see java.util.regex.MatchResult#end()
  */
-public record IndexRange(int start, int end) {
+@com.landawn.abacus.annotation.Immutable
+public record IndexRange(int start, int end) implements Immutable {
 
     /**
      * Constructs an {@code IndexRange} with the specified start (inclusive) and end (exclusive) indices.
@@ -324,7 +325,7 @@ public record IndexRange(int start, int end) {
      * @see #intersection(IndexRange)
      */
     public boolean overlaps(final IndexRange other) {
-        return other != null && !isEmpty() && !other.isEmpty() && !isAfterRange(other) && !isBeforeRange(other);
+        return other != null && !isEmpty() && !other.isEmpty() && start < other.end && end > other.start;
     }
 
     /**
@@ -355,11 +356,18 @@ public record IndexRange(int start, int end) {
     public Optional<IndexRange> intersection(final IndexRange other) {
         if (!overlaps(other)) {
             return Optional.empty();
-        } else if (this.equals(other)) {
-            return Optional.of(this);
         }
 
-        return Optional.of(new IndexRange(Math.max(start, other.start), Math.min(end, other.end)));
+        final int newStart = Math.max(start, other.start);
+        final int newEnd = Math.min(end, other.end);
+
+        if (newStart == start && newEnd == end) {
+            return Optional.of(this);
+        } else if (newStart == other.start && newEnd == other.end) {
+            return Optional.of(other);
+        }
+
+        return Optional.of(new IndexRange(newStart, newEnd));
     }
 
     /**
@@ -404,12 +412,21 @@ public record IndexRange(int start, int end) {
             return this;
         }
 
-        return new IndexRange(Math.min(start, other.start), Math.max(end, other.end));
+        final int newStart = Math.min(start, other.start);
+        final int newEnd = Math.max(end, other.end);
+
+        if (newStart == start && newEnd == end) {
+            return this;
+        } else if (newStart == other.start && newEnd == other.end) {
+            return other;
+        }
+
+        return new IndexRange(newStart, newEnd);
     }
 
     /**
-     * Returns a new range whose start and end indices are offset by the specified delta.
-     * The shifted range covers exactly the same length of indices, just displaced by {@code delta}.
+     * Returns a range whose start and end indices are offset by the specified delta.
+     * The shifted range covers the same length of indices, displaced by {@code delta}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -419,14 +436,18 @@ public record IndexRange(int start, int end) {
      * }</pre>
      *
      * @param delta the number of positions to shift this range by
-     * @return a new {@code IndexRange} {@code [start + delta, end + delta)}
+     * @return an {@code IndexRange} {@code [start + delta, end + delta)}, or this range if {@code delta == 0}
      * @throws IllegalArgumentException if the shifted start is negative or either shifted endpoint exceeds {@link Integer#MAX_VALUE}
      */
     public IndexRange shift(final int delta) throws IllegalArgumentException {
+        if (delta == 0) {
+            return this;
+        }
+
         final long newStart = (long) start + delta;
         final long newEnd = (long) end + delta;
 
-        if (newStart < 0 || newStart > Integer.MAX_VALUE || newEnd > Integer.MAX_VALUE) {
+        if (newStart < 0 || newEnd > Integer.MAX_VALUE) {
             throw new IllegalArgumentException("Shifted index range is out of bounds: [" + newStart + ", " + newEnd + ")");
         }
 

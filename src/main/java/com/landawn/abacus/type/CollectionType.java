@@ -19,6 +19,7 @@ import java.io.IOException;
 import java.io.Writer;
 import java.util.Collection;
 import java.util.List;
+import java.util.Objects;
 import java.util.Queue;
 import java.util.Set;
 
@@ -34,10 +35,13 @@ import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.IOUtil;
+import com.landawn.abacus.util.Immutable;
+import com.landawn.abacus.util.ImmutableCollection;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Objectory;
 import com.landawn.abacus.util.SK;
 import com.landawn.abacus.util.Strings;
+import com.landawn.abacus.util.cs;
 
 /**
  * Type handler for {@link Collection} implementations, including {@link List}, {@link Set},
@@ -70,6 +74,20 @@ public class CollectionType<E, T extends Collection<E>> extends AbstractType<T> 
     /** Compact embedded JSON configuration retaining XML's present-null rejection. */
     private static final JsonSerConfig XML_JSON_CONFIG = new XmlEmbeddedJsonConfig();
 
+    private static final Class<?> GUAVA_IMMUTABLE_COLLECTION_CLASS;
+
+    static {
+        Class<?> guavaImmutableCollectionClass = null;
+
+        try {
+            guavaImmutableCollectionClass = Class.forName("com.google.common.collect.ImmutableCollection");
+        } catch (final ClassNotFoundException | LinkageError e) {
+            // Guava is optional on the classpath.
+        }
+
+        GUAVA_IMMUTABLE_COLLECTION_CLASS = guavaImmutableCollectionClass;
+    }
+
     private final String declaringName;
 
     private final Class<T> typeClass;
@@ -81,6 +99,8 @@ public class CollectionType<E, T extends Collection<E>> extends AbstractType<T> 
     private final boolean isList;
 
     private final boolean isSet;
+
+    private final boolean isImmutable;
 
     private final JsonDeserConfig jdc;
 
@@ -95,27 +115,40 @@ public class CollectionType<E, T extends Collection<E>> extends AbstractType<T> 
      * @throws IllegalArgumentException if {@code typeClass} is {@code null}, or a supplied type name is {@code null}, blank, or structurally invalid.
      */
     CollectionType(final Class<T> typeClass, final String parameterTypeName) throws IllegalArgumentException {
-        super(getTypeName(typeClass, parameterTypeName, false));
+        this(typeClass, TypeFactory.<E> getType(parameterTypeName));
+    }
+
+    /**
+     * Package-private constructor for {@code CollectionType} using an already-resolved element {@link Type}.
+     * Derives {@link #name()} and {@link #declaringName()} directly from {@code elementType} without re-resolving
+     * {@code elementType.name()} through {@link TypeFactory}, preserving unpooled or custom element handlers.
+     *
+     * @param typeClass   the concrete or interface collection class to handle
+     * @param elementType the element type handler; must not be {@code null}
+     * @throws IllegalArgumentException if {@code typeClass} or {@code elementType} is {@code null}
+     */
+    CollectionType(final Class<T> typeClass, final Type<E> elementType) throws IllegalArgumentException {
+        super(getTypeName(typeClass, elementType, false));
 
         String declaringNameValue;
 
         if (typeClass.isInterface()) {
-            declaringNameValue = getTypeName(typeClass, parameterTypeName, true);
+            declaringNameValue = getTypeName(typeClass, elementType, true);
         } else {
             if (List.class.isAssignableFrom(typeClass)) {
-                declaringNameValue = getTypeName(List.class, parameterTypeName, true);
+                declaringNameValue = getTypeName(List.class, elementType, true);
             } else if (Set.class.isAssignableFrom(typeClass)) {
-                declaringNameValue = getTypeName(Set.class, parameterTypeName, true);
+                declaringNameValue = getTypeName(Set.class, elementType, true);
             } else if (Queue.class.isAssignableFrom(typeClass)) {
-                declaringNameValue = getTypeName(Queue.class, parameterTypeName, true);
+                declaringNameValue = getTypeName(Queue.class, elementType, true);
             } else {
-                declaringNameValue = getTypeName(Collection.class, parameterTypeName, true);
+                declaringNameValue = getTypeName(Collection.class, elementType, true);
 
                 final Class<?>[] interfaceClasses = typeClass.getInterfaces();
 
                 for (final Class<?> interfaceClass : interfaceClasses) {
                     if (Collection.class.isAssignableFrom(interfaceClass) && !interfaceClass.equals(Collection.class)) {
-                        declaringNameValue = getTypeName(interfaceClass, parameterTypeName, true);
+                        declaringNameValue = getTypeName(interfaceClass, elementType, true);
 
                         break;
                     }
@@ -126,13 +159,15 @@ public class CollectionType<E, T extends Collection<E>> extends AbstractType<T> 
         declaringName = declaringNameValue;
 
         this.typeClass = typeClass;
-        elementType = TypeFactory.getType(parameterTypeName);
+        this.elementType = elementType;
         parameterTypes = List.of(elementType);
 
         jdc = JsonDeserConfig.create().setElementType(elementType);
 
         isList = List.class.isAssignableFrom(this.typeClass);
         isSet = Set.class.isAssignableFrom(this.typeClass);
+        isImmutable = Immutable.class.isAssignableFrom(this.typeClass)
+                || (GUAVA_IMMUTABLE_COLLECTION_CLASS != null && GUAVA_IMMUTABLE_COLLECTION_CLASS.isAssignableFrom(this.typeClass));
     }
 
     /**
@@ -206,6 +241,17 @@ public class CollectionType<E, T extends Collection<E>> extends AbstractType<T> 
     @Override
     public boolean isCollection() {
         return true;
+    }
+
+    /**
+     * Indicates whether collections handled by this type are immutable (e.g., {@link ImmutableCollection}
+     * or Guava {@code ImmutableCollection} subtypes).
+     *
+     * @return {@code true} if {@link #javaType()} is a known immutable collection type, {@code false} otherwise
+     */
+    @Override
+    public boolean isImmutable() {
+        return isImmutable;
     }
 
     /**
@@ -339,8 +385,9 @@ public class CollectionType<E, T extends Collection<E>> extends AbstractType<T> 
     public T valueOf(final String str) throws ParsingException, IllegalArgumentException, RuntimeException {
         if (Strings.isBlank(str)) {
             return null; // NOSONAR
-        } else if (STR_FOR_EMPTY_ARRAY.equals(str)) {
-            return (T) N.newCollection(typeClass);
+        } else if (STR_FOR_EMPTY_ARRAY.equals(str) && !ImmutableCollection.class.isAssignableFrom(typeClass) && !typeClass.isAnonymousClass()) {
+            final Collection<?> result = N.newCollection(typeClass);
+            return typeClass.isInstance(result) ? (T) result : Utils.jsonParser.deserialize(str, jdc, typeClass);
         } else {
             return Utils.jsonParser.deserialize(str, jdc, typeClass);
         }
@@ -483,9 +530,11 @@ public class CollectionType<E, T extends Collection<E>> extends AbstractType<T> 
     @Override
     public void serializeTo(final CharacterWriter writer, final T x, final JsonXmlSerConfig<?> config)
             throws NullPointerException, IOException, ClassCastException, RuntimeException {
+        Objects.requireNonNull(writer);
+
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
-        } else if (!isSerializable() && config != null) {
+        } else if (!x.isEmpty() && !isSerializable() && config != null) {
             // A non-serializable element type (Object, beans, ...) has no typed writer: elementType.serializeTo would
             // quote stringOf(element) and emit ["1", "a", ...] (read back as Strings), and under an XmlSerConfig it
             // would drop the quoting altogether. Write the whole structure the way stringOf() does instead, as
@@ -524,6 +573,18 @@ public class CollectionType<E, T extends Collection<E>> extends AbstractType<T> 
         }
     }
 
+    private static String getTypeName(final Class<?> typeClass, final Type<?> elementType, final boolean isDeclaringName) throws IllegalArgumentException {
+        N.checkArgNotNull(typeClass, cs.typeClass);
+        N.checkArgNotNull(elementType, cs.elementType);
+
+        // Format directly from elementType so unpooled or colliding custom handlers are not re-resolved via TypeFactory.
+        if (isDeclaringName) {
+            return ClassUtil.getSimpleClassName(typeClass) + SK.LESS_THAN + elementType.declaringName() + SK.GREATER_THAN;
+        } else {
+            return ClassUtil.getCanonicalClassName(typeClass) + SK.LESS_THAN + elementType.name() + SK.GREATER_THAN;
+        }
+    }
+
     /**
      * Generates the type name string for a collection type parameterized with the given element type.
      *
@@ -538,10 +599,7 @@ public class CollectionType<E, T extends Collection<E>> extends AbstractType<T> 
      */
     protected static String getTypeName(final Class<?> typeClass, final String parameterTypeName, final boolean isDeclaringName)
             throws IllegalArgumentException {
-        if (isDeclaringName) {
-            return ClassUtil.getSimpleClassName(typeClass) + SK.LESS_THAN + TypeFactory.getType(parameterTypeName).declaringName() + SK.GREATER_THAN;
-        } else {
-            return ClassUtil.getCanonicalClassName(typeClass) + SK.LESS_THAN + TypeFactory.getType(parameterTypeName).name() + SK.GREATER_THAN;
-        }
+        N.checkArgNotNull(typeClass, cs.typeClass);
+        return getTypeName(typeClass, TypeFactory.getType(parameterTypeName), isDeclaringName);
     }
 }

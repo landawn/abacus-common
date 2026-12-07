@@ -25,7 +25,7 @@ package com.landawn.abacus.util;
  * </ul>
  *
  * <p>Lock modes can be combined to create composite locks that restrict multiple operations.
- * For example, RU prevents both reading by ID and updating.</p>
+ * For example, {@code RU} prevents both reading by ID and updating.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code

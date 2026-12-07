@@ -450,4 +450,179 @@ public class uTest extends uTestSupport {
         assertEquals(Collections.singleton("b"), Nullable.of("b").toImmutableSetIfNotNull());
         assertTrue(Nullable.<String> of(null).toImmutableSetIfNotNull().isEmpty());
     }
+
+    @Test
+    public void testFromCovariantWildcardBounds() {
+        final Optional<Number> o1 = Optional.from(java.util.Optional.of(42));
+        final Optional<Number> o2 = Optional.from(java.util.Optional.<Integer> empty());
+        final Optional<CharSequence> o3 = Optional.from(java.util.Optional.of(""));
+        final Optional<Object> o4 = Optional.from(java.util.Optional.of(Boolean.TRUE));
+
+        assertTrue(o1.isPresent());
+        assertEquals(42, o1.get());
+        assertFalse(o2.isPresent());
+        assertSame(Optional.empty(), o2);
+        assertSame(Optional.of(""), o3);
+        assertSame(Optional.TRUE, o4);
+
+        final Nullable<Number> n1 = Nullable.from(Optional.of(42));
+        final Nullable<Number> n2 = Nullable.from(Optional.<Integer> empty());
+        final Nullable<Number> n3 = Nullable.from(java.util.Optional.of(42));
+        final Nullable<Number> n4 = Nullable.from(java.util.Optional.<Integer> empty());
+        final Nullable<CharSequence> n5 = Nullable.from(Optional.of(""));
+        final Nullable<Object> n6 = Nullable.from(java.util.Optional.of(Boolean.FALSE));
+
+        assertTrue(n1.isPresent());
+        assertEquals(42, n1.get());
+        assertFalse(n2.isPresent());
+        assertSame(Nullable.empty(), n2);
+        assertTrue(n3.isPresent());
+        assertEquals(42, n3.get());
+        assertFalse(n4.isPresent());
+        assertSame(Nullable.empty(), n4);
+        assertSame(Nullable.of(""), n5);
+        assertSame(Nullable.FALSE, n6);
+    }
+
+    @Test
+    public void testToListAndToSetPresentEmptyAndMutability() {
+        final List<Boolean> boolList = OptionalBoolean.of(true).toList();
+        assertEquals(List.of(true), boolList);
+        boolList.add(false);
+        assertEquals(List.of(true, false), boolList);
+        assertTrue(OptionalBoolean.empty().toList().isEmpty());
+        final Set<Boolean> boolSet = OptionalBoolean.of(true).toSet();
+        assertEquals(Set.of(true), boolSet);
+        boolSet.add(false);
+        assertEquals(Set.of(true, false), boolSet);
+        assertTrue(OptionalBoolean.empty().toSet().isEmpty());
+
+        final List<Character> charList = OptionalChar.of('a').toList();
+        assertEquals(List.of('a'), charList);
+        charList.add('b');
+        assertEquals(List.of('a', 'b'), charList);
+        assertTrue(OptionalChar.empty().toList().isEmpty());
+        final Set<Character> charSet = OptionalChar.of('a').toSet();
+        assertEquals(Set.of('a'), charSet);
+        charSet.add('b');
+        assertEquals(Set.of('a', 'b'), charSet);
+        assertTrue(OptionalChar.empty().toSet().isEmpty());
+
+        final List<Byte> byteList = OptionalByte.of((byte) 1).toList();
+        assertEquals(List.of((byte) 1), byteList);
+        byteList.add((byte) 2);
+        assertEquals(List.of((byte) 1, (byte) 2), byteList);
+        assertTrue(OptionalByte.empty().toList().isEmpty());
+        final Set<Byte> byteSet = OptionalByte.of((byte) 1).toSet();
+        assertEquals(Set.of((byte) 1), byteSet);
+        byteSet.add((byte) 2);
+        assertEquals(Set.of((byte) 1, (byte) 2), byteSet);
+        assertTrue(OptionalByte.empty().toSet().isEmpty());
+
+        final List<Short> shortList = OptionalShort.of((short) 1).toList();
+        assertEquals(List.of((short) 1), shortList);
+        shortList.add((short) 2);
+        assertEquals(List.of((short) 1, (short) 2), shortList);
+        assertTrue(OptionalShort.empty().toList().isEmpty());
+        final Set<Short> shortSet = OptionalShort.of((short) 1).toSet();
+        assertEquals(Set.of((short) 1), shortSet);
+        shortSet.add((short) 2);
+        assertEquals(Set.of((short) 1, (short) 2), shortSet);
+        assertTrue(OptionalShort.empty().toSet().isEmpty());
+
+        final List<Integer> intList = OptionalInt.of(1).toList();
+        assertEquals(List.of(1), intList);
+        intList.add(2);
+        assertEquals(List.of(1, 2), intList);
+        final Set<Integer> intSet = OptionalInt.of(1).toSet();
+        assertEquals(Set.of(1), intSet);
+        intSet.add(2);
+        assertEquals(Set.of(1, 2), intSet);
+
+        final List<Long> longList = OptionalLong.of(1L).toList();
+        assertEquals(List.of(1L), longList);
+        longList.add(2L);
+        assertEquals(List.of(1L, 2L), longList);
+        final Set<Long> longSet = OptionalLong.of(1L).toSet();
+        assertEquals(Set.of(1L), longSet);
+        longSet.add(2L);
+        assertEquals(Set.of(1L, 2L), longSet);
+        assertTrue(OptionalLong.empty().toSet().isEmpty());
+
+        final List<Float> floatList = OptionalFloat.of(1.5f).toList();
+        assertEquals(List.of(1.5f), floatList);
+        floatList.add(2.5f);
+        assertEquals(List.of(1.5f, 2.5f), floatList);
+        assertTrue(OptionalFloat.empty().toList().isEmpty());
+        final Set<Float> floatSet = OptionalFloat.of(1.5f).toSet();
+        assertEquals(Set.of(1.5f), floatSet);
+        floatSet.add(2.5f);
+        assertEquals(Set.of(1.5f, 2.5f), floatSet);
+        assertTrue(OptionalFloat.empty().toSet().isEmpty());
+
+        final List<Double> doubleList = OptionalDouble.of(1.5d).toList();
+        assertEquals(List.of(1.5d), doubleList);
+        doubleList.add(2.5d);
+        assertEquals(List.of(1.5d, 2.5d), doubleList);
+        assertTrue(OptionalDouble.empty().toList().isEmpty());
+        final Set<Double> doubleSet = OptionalDouble.of(1.5d).toSet();
+        assertEquals(Set.of(1.5d), doubleSet);
+        doubleSet.add(2.5d);
+        assertEquals(Set.of(1.5d, 2.5d), doubleSet);
+        assertTrue(OptionalDouble.empty().toSet().isEmpty());
+
+        final Nullable<String> presentNull = Nullable.of((String) null);
+        final List<String> nullList = presentNull.toList();
+        assertEquals(Collections.singletonList(null), nullList);
+        nullList.add("x");
+        assertEquals(2, nullList.size());
+
+        final Set<String> nullSet = presentNull.toSet();
+        assertEquals(Collections.singleton(null), nullSet);
+        nullSet.add("x");
+        assertEquals(2, nullSet.size());
+
+        assertEquals(Collections.singletonList(null), presentNull.toImmutableList());
+        assertEquals(Collections.singleton(null), presentNull.toImmutableSet());
+        assertEquals(Collections.singletonList(null), presentNull.stream().toList());
+    }
+
+    @Test
+    public void testFloatingPointSignedZeroAndNaNSemantics() {
+        assertSame(OptionalFloat.of(0.0f), OptionalFloat.of(+0.0f));
+        assertNotSame(OptionalFloat.of(0.0f), OptionalFloat.of(-0.0f));
+        assertNotEquals(OptionalFloat.of(0.0f), OptionalFloat.of(-0.0f));
+        assertEquals(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(OptionalFloat.of(-0.0f).getAsFloat()));
+        final float altFloatNaN = Float.intBitsToFloat(0x7fc00001);
+        assertEquals(OptionalFloat.of(Float.NaN), OptionalFloat.of(altFloatNaN));
+        assertEquals(OptionalFloat.of(Float.NaN).hashCode(), OptionalFloat.of(altFloatNaN).hashCode());
+
+        assertSame(OptionalDouble.of(0.0d), OptionalDouble.of(+0.0d));
+        assertNotSame(OptionalDouble.of(0.0d), OptionalDouble.of(-0.0d));
+        assertNotEquals(OptionalDouble.of(0.0d), OptionalDouble.of(-0.0d));
+        assertEquals(Double.doubleToRawLongBits(-0.0d), Double.doubleToRawLongBits(OptionalDouble.of(-0.0d).getAsDouble()));
+        final double altDoubleNaN = Double.longBitsToDouble(0x7ff8000000000001L);
+        assertEquals(OptionalDouble.of(Double.NaN), OptionalDouble.of(altDoubleNaN));
+        assertEquals(OptionalDouble.of(Double.NaN).hashCode(), OptionalDouble.of(altDoubleNaN).hashCode());
+    }
+
+    @Test
+    public void testPrimitiveCompareToAllTypes() {
+        assertOptionalOrdering(OptionalBoolean.empty(), OptionalBoolean.of(false), OptionalBoolean.of(true));
+        assertOptionalOrdering(OptionalChar.empty(), OptionalChar.of('A'), OptionalChar.of('Z'));
+        assertOptionalOrdering(OptionalByte.empty(), OptionalByte.of(Byte.MIN_VALUE), OptionalByte.of(Byte.MAX_VALUE));
+        assertOptionalOrdering(OptionalShort.empty(), OptionalShort.of(Short.MIN_VALUE), OptionalShort.of(Short.MAX_VALUE));
+        assertOptionalOrdering(OptionalInt.empty(), OptionalInt.of(Integer.MIN_VALUE), OptionalInt.of(Integer.MAX_VALUE));
+        assertOptionalOrdering(OptionalLong.empty(), OptionalLong.of(Long.MIN_VALUE), OptionalLong.of(Long.MAX_VALUE));
+        assertOptionalOrdering(OptionalFloat.empty(), OptionalFloat.of(-1.0f), OptionalFloat.of(1.0f));
+        assertOptionalOrdering(OptionalDouble.empty(), OptionalDouble.of(-1.0d), OptionalDouble.of(1.0d));
+    }
+
+    @Test
+    public void testPrimitiveOptionalCompareToNullUsesStandardNpeMessage() {
+        assertEquals("'optional' cannot be null", assertThrows(NullPointerException.class, () -> OptionalInt.of(1).compareTo(null)).getMessage());
+        assertEquals("'optional' cannot be null", assertThrows(NullPointerException.class, () -> OptionalLong.of(1L).compareTo(null)).getMessage());
+        assertEquals("'optional' cannot be null", assertThrows(NullPointerException.class, () -> OptionalFloat.of(1f).compareTo(null)).getMessage());
+        assertEquals("'optional' cannot be null", assertThrows(NullPointerException.class, () -> OptionalDouble.of(1d).compareTo(null)).getMessage());
+    }
 }

@@ -219,4 +219,16 @@ public abstract class AbstractJsonParserTest extends AbstractParserTest {
             assertEquals("b", rows.get(1).get("name"));
         }
     }
+
+    @Test
+    public void testParseClassAndDeserializeSubstringNullSourceValidation() {
+        JsonParser json = (JsonParser) parser;
+        Map<?, ?> parsed = json.parse("{\"name\":\"alice\"}", Map.class);
+        assertEquals("alice", parsed.get("name"));
+
+        org.junit.jupiter.api.Assertions.assertNull(json.deserialize(null, 0, 0, String.class));
+        assertEquals(0, json.deserialize(null, 0, 0, int.class));
+        assertThrows(IndexOutOfBoundsException.class, () -> json.deserialize(null, 0, 1, String.class));
+        assertThrows(IllegalArgumentException.class, () -> json.deserialize(null, 0, 0, (Class<String>) null));
+    }
 }

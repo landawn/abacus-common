@@ -30,6 +30,7 @@ import com.landawn.abacus.parser.JsonXmlSerConfig;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.DateTimeFormat;
 import com.landawn.abacus.util.Dates;
+import com.landawn.abacus.util.N;
 
 /**
  * Type handler for {@link javax.xml.datatype.XMLGregorianCalendar} instances.
@@ -109,6 +110,53 @@ public class XMLGregorianCalendarType extends AbstractType<XMLGregorianCalendar>
     }
 
     /**
+     * Indicates whether values of this type require quoting in CSV format.
+     * XML Schema date/time lexical values contain no CSV delimiters, quotation characters, or line breaks.
+     *
+     * @return {@code false}
+     */
+    @Override
+    public boolean isCsvQuoteRequired() {
+        return false;
+    }
+
+    /**
+     * Converts an arbitrary object to an {@link XMLGregorianCalendar} instance.
+     * Supported conversions:
+     * <ul>
+     *   <li>{@code null}: returns {@code null}</li>
+     *   <li>{@link XMLGregorianCalendar}: returns a defensive {@link XMLGregorianCalendar#clone() clone} preserving all fields, precision, and timezone</li>
+     *   <li>{@link Number}: its {@link Number#longValue()} is taken as milliseconds since the Unix epoch in the default
+     *       time zone, so a fractional value is truncated toward zero and a value outside the {@code long} range wraps</li>
+     *   <li>{@link java.util.Date} (including {@link Timestamp}): converted via {@link Dates#createXMLGregorianCalendar(java.util.Date)}, preserving millisecond/nanosecond precision</li>
+     *   <li>{@link java.util.Calendar}: converted via {@link Dates#createXMLGregorianCalendar(java.util.Calendar)}</li>
+     *   <li>Any other type: converted to its string representation and parsed via {@link #valueOf(String)}</li>
+     * </ul>
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return an {@link XMLGregorianCalendar} representing the input value, or {@code null} if {@code obj} is {@code null}
+     *         or converts to an empty or literal {@code "null"} (case-insensitive) string
+     * @throws IllegalArgumentException if the input cannot be converted to a valid {@code XMLGregorianCalendar}
+     */
+    @MayReturnNull
+    @Override
+    public XMLGregorianCalendar valueOf(final Object obj) throws IllegalArgumentException {
+        if (obj == null) {
+            return null;
+        } else if (obj instanceof XMLGregorianCalendar xgc) {
+            return (XMLGregorianCalendar) xgc.clone();
+        } else if (obj instanceof Number num) {
+            return Dates.createXMLGregorianCalendar(num.longValue());
+        } else if (obj instanceof java.util.Date date) {
+            return Dates.createXMLGregorianCalendar(date);
+        } else if (obj instanceof java.util.Calendar cal) {
+            return Dates.createXMLGregorianCalendar(cal);
+        }
+
+        return valueOf(N.stringOf(obj));
+    }
+
+    /**
      * Converts a string to an XMLGregorianCalendar instance.
      * <p>
      * This method handles several input formats:
@@ -137,7 +185,7 @@ public class XMLGregorianCalendarType extends AbstractType<XMLGregorianCalendar>
      * {@code Dates.createXMLGregorianCalendar(long)}.</p>
      *
      * @param str the string to convert to XMLGregorianCalendar
-     * @return an XMLGregorianCalendar instance, or {@code null} if the string is {@code null} or empty
+     * @return an XMLGregorianCalendar instance, or {@code null} if the string is {@code null}, empty, or the literal {@code "null"} (case-insensitive)
      * @throws IllegalArgumentException if the string cannot be parsed as a valid date/time, or if numeric input
      *         resolves, in the default time zone, to an offset that is not a whole number of minutes within
      *         {@code -14:00..+14:00} (an {@code XMLGregorianCalendar} cannot carry such an offset; this affects
@@ -170,10 +218,10 @@ public class XMLGregorianCalendarType extends AbstractType<XMLGregorianCalendar>
     /**
      * Converts a character array to an XMLGregorianCalendar instance.
      * <p>
-     * This method first checks if the character array represents a long value (epoch milliseconds: digits ending
-     * in a digit, so a trailing {@code L}/{@code d}/{@code f} type suffix is not accepted). If so, it creates an
-     * XMLGregorianCalendar from that timestamp. Otherwise, it converts the character array to a string and
-     * delegates to {@link #valueOf(String)}, so both overloads give the same answer for the same text.
+     * This method first checks for more than four characters consisting of an optional sign followed only by
+     * ASCII decimal digits. If found, it creates an XMLGregorianCalendar from that epoch-millisecond value;
+     * hexadecimal prefixes and type suffixes are not accepted. Otherwise, it converts the character array to a string
+     * and delegates to {@link #valueOf(String)}, so both overloads give the same answer for the same text.
      * </p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -185,7 +233,7 @@ public class XMLGregorianCalendarType extends AbstractType<XMLGregorianCalendar>
      * @param cbuf the character array containing the date/time representation
      * @param offset the starting position in the character array
      * @param length the number of characters to process
-     * @return an XMLGregorianCalendar instance, or {@code null} if the input is {@code null} or empty
+     * @return an XMLGregorianCalendar instance, or {@code null} if the input is {@code null}, empty, or the literal {@code "null"} (case-insensitive)
      * @throws IndexOutOfBoundsException if the requested nonempty region is read outside {@code cbuf}; a {@code null} buffer or zero length returns {@code null} without reading.
      * @throws IllegalArgumentException if the text is not a recognized date-time or numeric form (see
      *         {@link #valueOf(String)}, including its default-zone offset restriction on numeric input), or if
@@ -260,11 +308,12 @@ public class XMLGregorianCalendarType extends AbstractType<XMLGregorianCalendar>
      * @param rs the ResultSet to read from
      * @param columnIndex the column index (1-based) of the timestamp value
      * @return the XMLGregorianCalendar value, or {@code null} if the database value is NULL
+     * @throws IllegalArgumentException if the default time zone's offset at the retrieved timestamp cannot be represented by an {@code XMLGregorianCalendar}
      * @throws NullPointerException if {@code rs} is null when the JDBC operation is invoked
      * @throws SQLException if a database access error occurs or the column index is invalid
      */
     @Override
-    public XMLGregorianCalendar get(final ResultSet rs, final int columnIndex) throws NullPointerException, SQLException {
+    public XMLGregorianCalendar get(final ResultSet rs, final int columnIndex) throws IllegalArgumentException, NullPointerException, SQLException {
         final Timestamp ts = rs.getTimestamp(columnIndex);
         return ts == null ? null : toXMLGregorianCalendar(ts);
     }
@@ -285,11 +334,12 @@ public class XMLGregorianCalendarType extends AbstractType<XMLGregorianCalendar>
      * @param rs the ResultSet to read from
      * @param columnName the label of the column containing the timestamp value
      * @return the XMLGregorianCalendar value, or {@code null} if the database value is NULL
+     * @throws IllegalArgumentException if the default time zone's offset at the retrieved timestamp cannot be represented by an {@code XMLGregorianCalendar}
      * @throws NullPointerException if {@code rs} is null when the JDBC operation is invoked
      * @throws SQLException if a database access error occurs or the column label is invalid
      */
     @Override
-    public XMLGregorianCalendar get(final ResultSet rs, final String columnName) throws NullPointerException, SQLException {
+    public XMLGregorianCalendar get(final ResultSet rs, final String columnName) throws IllegalArgumentException, NullPointerException, SQLException {
         final Timestamp ts = rs.getTimestamp(columnName);
         return ts == null ? null : toXMLGregorianCalendar(ts);
     }
@@ -349,20 +399,13 @@ public class XMLGregorianCalendarType extends AbstractType<XMLGregorianCalendar>
     }
 
     /**
-     * Converts a JDBC timestamp using the default-zone calendar fields, restoring any sub-millisecond fraction.
+     * Converts a JDBC timestamp using the default-zone calendar fields, retaining nanosecond precision.
      *
      * @param timestamp the non-null JDBC value
      * @return a new XML calendar retaining nanosecond precision
      */
     private static XMLGregorianCalendar toXMLGregorianCalendar(final Timestamp timestamp) {
-        final XMLGregorianCalendar result = Dates.createXMLGregorianCalendar(timestamp);
-
-        if (timestamp.getNanos() % 1_000_000 != 0) {
-            // The Dates factory retains milliseconds. Restore the finer fraction without changing its zone or fields.
-            result.setFractionalSecond(BigDecimal.valueOf(timestamp.getNanos(), 9).stripTrailingZeros());
-        }
-
-        return result;
+        return Dates.createXMLGregorianCalendar(timestamp);
     }
 
     /**
@@ -439,7 +482,8 @@ public class XMLGregorianCalendarType extends AbstractType<XMLGregorianCalendar>
      * </ul>
      * <p>
      * The output may be quoted based on the configuration settings (quoting is suppressed for the
-     * {@link DateTimeFormat#LONG LONG} format).
+     * {@link DateTimeFormat#LONG LONG} format). A quoted value is formatted before anything is written, so a value
+     * that cannot be formatted leaves the writer unchanged.
      * </p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -471,7 +515,7 @@ public class XMLGregorianCalendarType extends AbstractType<XMLGregorianCalendar>
      * @throws IllegalArgumentException if {@code writer} is null when formatting a non-null value without quotation, or an explicit ISO format
      *         cannot represent the value's year
      * @throws IllegalStateException if the default format is selected and the fields of {@code x} do not form a valid XML Schema date/time type
-     * @throws UncheckedIOException if writing a non-null value through {@code Dates.formatTo} fails
+     * @throws UncheckedIOException if writing the formatted text of a non-null value fails
      */
     @SuppressWarnings("null")
     @Override
@@ -483,7 +527,43 @@ public class XMLGregorianCalendarType extends AbstractType<XMLGregorianCalendar>
             final boolean isQuote = (config != null) && (config.getStringQuotation() != 0) && (config.getDateTimeFormat() != DateTimeFormat.LONG);
 
             if (isQuote) {
+                // Fix (review 2026-11-26): format before writing the opening quotation, as InstantType.serializeTo does,
+                // so an IllegalArgumentException (ISO year outside 0001-9999) or IllegalStateException (invalid field set)
+                // no longer leaves a dangling quotation mark in the writer.
+                final DateTimeFormat dateTimeFormat = config.getDateTimeFormat();
+                final String text;
+
+                if (dateTimeFormat == null) {
+                    text = Dates.format(x, null, null);
+                } else {
+                    switch (dateTimeFormat) {
+                        case ISO_8601_DATE_TIME:
+                            text = Dates.format(x, Dates.ISO_8601_DATE_TIME_FORMAT, null);
+
+                            break;
+
+                        case ISO_8601_TIMESTAMP:
+                            text = Dates.format(x, Dates.ISO_8601_TIMESTAMP_FORMAT, null);
+
+                            break;
+
+                        default:
+                            throw new RuntimeException("Unsupported DateTimeFormat: " + dateTimeFormat);
+                    }
+                }
+
                 writer.write(config.getStringQuotation());
+
+                try {
+                    writer.write(text);
+                } catch (final IOException e) {
+                    // the text used to be appended through Dates.formatTo, which reports write failures this way
+                    throw new UncheckedIOException(e);
+                }
+
+                writer.write(config.getStringQuotation());
+
+                return;
             }
 
             if ((config == null) || (config.getDateTimeFormat() == null)) {
@@ -491,7 +571,7 @@ public class XMLGregorianCalendarType extends AbstractType<XMLGregorianCalendar>
             } else {
                 switch (config.getDateTimeFormat()) {
                     case LONG:
-                        writer.write(String.valueOf(x.toGregorianCalendar().getTimeInMillis()));
+                        writer.write(x.toGregorianCalendar().getTimeInMillis());
 
                         break;
 
@@ -508,10 +588,6 @@ public class XMLGregorianCalendarType extends AbstractType<XMLGregorianCalendar>
                     default:
                         throw new RuntimeException("Unsupported DateTimeFormat: " + config.getDateTimeFormat());
                 }
-            }
-
-            if (isQuote) {
-                writer.write(config.getStringQuotation());
             }
         }
     }

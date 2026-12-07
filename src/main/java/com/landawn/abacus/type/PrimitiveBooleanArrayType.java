@@ -64,7 +64,7 @@ public final class PrimitiveBooleanArrayType extends AbstractPrimitiveArrayType<
     /**
      * Returns the Type object for the boolean element type.
      *
-     * @return the Type object representing Boolean/boolean elements
+     * @return the Type instance representing primitive {@code boolean} type for array elements
      */
     @Override
     public Type<Boolean> elementType() {
@@ -74,7 +74,7 @@ public final class PrimitiveBooleanArrayType extends AbstractPrimitiveArrayType<
     /**
      * Returns the parameter types associated with this array type.
      *
-     * @return an immutable list containing the Boolean Type that describes the elements of this array type
+     * @return an immutable list containing the primitive {@code boolean} Type that describes the elements of this array type
      * @see #elementType()
      */
     @Override
@@ -147,22 +147,43 @@ public final class PrimitiveBooleanArrayType extends AbstractPrimitiveArrayType<
 
         final String[] strs = split(str);
         final int len = strs.length;
+
+        if (len == 0) {
+            return N.EMPTY_BOOLEAN_ARRAY;
+        }
+
         final boolean[] a = new boolean[len];
 
-        if (len > 0) {
-            for (int i = 0; i < len; i++) {
-                // split preserves an element's surrounding quotes: a JSON string token must be read as its unescaped content,
-                // as PrimitiveCharArrayType.valueOf already does and as the JSON parser reads a BooleanList; quoted text never
-                // parsed as true. Unescaping matters now that unrecognized text is rejected: an escaped tab before 1, or an
-                // escaped em space, is padding around 1 or blank text, not letters. The shared jsonElementContent does the
-                // decoding (code review 2026-10-05): the unquoted literal null becomes null and an empty quoted element its
-                // empty content, both of which the element type reads as its default, false, because a primitive element
-                // cannot hold null; the literal null is not boolean text, so the element type would reject it as a token.
-                a[i] = elementType.valueOf(jsonElementContent(strs[i], true));
-            }
+        for (int i = 0; i < len; i++) {
+            // split preserves an element's surrounding quotes: a JSON string token must be read as its unescaped content,
+            // as PrimitiveCharArrayType.valueOf already does and as the JSON parser reads a BooleanList; quoted text never
+            // parsed as true. Unescaping matters now that unrecognized text is rejected: an escaped tab before 1, or an
+            // escaped em space, is padding around 1 or blank text, not letters. The shared jsonElementContent does the
+            // decoding (code review 2026-10-05): the unquoted literal null becomes null and an empty quoted element its
+            // empty content, both of which the element type reads as its default, false, because a primitive element
+            // cannot hold null; the literal null is not boolean text, so the element type would reject it as a token.
+            a[i] = elementType.valueOf(jsonElementContent(strs[i], true));
         }
 
         return a;
+    }
+
+    /**
+     * Converts an object to a primitive {@code boolean[]}, cloning an existing {@code boolean[]} directly.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return a cloned {@code boolean[]} if {@code obj} is already a {@code boolean[]}, the parsed array otherwise, or {@code null} if {@code obj} is {@code null}
+     */
+    @MayReturnNull
+    @Override
+    public boolean[] valueOf(final Object obj) {
+        if (obj == null) {
+            return null; // NOSONAR
+        } else if (obj instanceof boolean[] booleans) {
+            return booleans.clone();
+        }
+
+        return super.valueOf(obj);
     }
 
     /**
@@ -170,10 +191,8 @@ public final class PrimitiveBooleanArrayType extends AbstractPrimitiveArrayType<
      * The format is: [true, false, true] with proper element separation.
      * Appends "null" if the array is {@code null}.
      * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} produces the JSON/XML
-     * serialized form (applying string quotation and character escaping per the serialization config) and is used by the
-     * JSON/XML serializers.
+     * <b>appendTo vs. serializeTo:</b> both methods use the same bracket-enclosed scalar-element syntax for
+     * {@code boolean[]} values; {@code serializeTo} writes to a {@code CharacterWriter} for serializer pipelines.
      *
      * @param appendable the Appendable to write to
      * @param x the boolean array to append
@@ -213,14 +232,11 @@ public final class PrimitiveBooleanArrayType extends AbstractPrimitiveArrayType<
      * Uses optimized character arrays for true/false values for better performance.
      * Writes "null" if the array is {@code null}.
      * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
-     * {@code CharacterWriter}, applying string quotation and character escaping according to the supplied serialization
-     * config (a {@code null} config means no surrounding quotation). It is the streaming counterpart of {@code stringOf}
-     * and is invoked by the JSON/XML serializers.
+     * This method is specifically designed for JSON/XML serialization: it writes boolean literals directly to the
+     * {@code CharacterWriter}.
      * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and escaped),
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
+     * <b>serializeTo vs. appendTo:</b> both methods use the same bracket-enclosed scalar-element syntax for
+     * {@code boolean[]} values; {@code serializeTo} writes to a {@code CharacterWriter} for serializer pipelines.
      *
      * @param writer the CharacterWriter to write to
      * @param x the boolean array to write
@@ -263,6 +279,8 @@ public final class PrimitiveBooleanArrayType extends AbstractPrimitiveArrayType<
     public boolean[] collectionToArray(final Collection<?> c) throws ClassCastException, NullPointerException, ArrayIndexOutOfBoundsException {
         if (c == null) {
             return null; // NOSONAR
+        } else if (c.isEmpty()) {
+            return N.EMPTY_BOOLEAN_ARRAY;
         }
 
         final boolean[] a = new boolean[c.size()];

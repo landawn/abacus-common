@@ -239,7 +239,7 @@ public class ShortSummaryStatistics implements ShortConsumer {
     }
 
     /**
-     * Returns the arithmetic mean of values recorded, or 0.0 if no values have been recorded.
+     * Returns the arithmetic mean of values recorded, or {@code 0.0} if no values have been recorded.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -250,7 +250,7 @@ public class ShortSummaryStatistics implements ShortConsumer {
      * double avg = stats.getAverage();   // returns 20.0
      * }</pre>
      *
-     * @return the arithmetic mean of values, or 0.0 if none
+     * @return the arithmetic mean of values as a {@code double}, or {@code 0.0} if none
      */
     public final double getAverage() {
         return getCount() > 0 ? (double) getSum() / getCount() : 0.0d;

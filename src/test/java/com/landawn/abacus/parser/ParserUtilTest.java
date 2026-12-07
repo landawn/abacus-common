@@ -3997,4 +3997,950 @@ public class ParserUtilTest extends AbstractTest {
         assertEquals(Item.class, pi.type.javaType());
         assertEquals("a", N.fromJson("{\"item\":{\"name\":\"a\"}}", RelTypeBean.class).item.name);
     }
+
+    // ---------- nested setPropValue with null first element in collections ----------
+
+    public static class NestedMember {
+        private String name;
+        private int age;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public int getAge() {
+            return age;
+        }
+
+        public void setAge(final int age) {
+            this.age = age;
+        }
+    }
+
+    public static class NullFirstCollectionHolder {
+        private List<NestedMember> listMembers;
+        private java.util.Set<NestedMember> setMembers;
+        private java.util.Collection<NestedMember> collectionMembers;
+
+        public List<NestedMember> getListMembers() {
+            return listMembers;
+        }
+
+        public void setListMembers(final List<NestedMember> listMembers) {
+            this.listMembers = listMembers;
+        }
+
+        public java.util.Set<NestedMember> getSetMembers() {
+            return setMembers;
+        }
+
+        public void setSetMembers(final java.util.Set<NestedMember> setMembers) {
+            this.setMembers = setMembers;
+        }
+
+        public java.util.Collection<NestedMember> getCollectionMembers() {
+            return collectionMembers;
+        }
+
+        public void setCollectionMembers(final java.util.Collection<NestedMember> collectionMembers) {
+            this.collectionMembers = collectionMembers;
+        }
+    }
+
+    @Test
+    public void testSetPropValue_nestedCollectionWithNullFirstElement() {
+        final BeanInfo bi = ParserUtil.getBeanInfo(NullFirstCollectionHolder.class);
+
+        // List with leading null followed by existing element
+        final NullFirstCollectionHolder listHolder = new NullFirstCollectionHolder();
+        final NestedMember second = new NestedMember();
+        second.setName("KeepMe");
+        second.setAge(99);
+        final List<NestedMember> list = new java.util.ArrayList<>();
+        list.add(null);
+        list.add(second);
+        listHolder.setListMembers(list);
+
+        assertTrue(bi.setPropValue(listHolder, "listMembers.name", "Alice", false));
+        assertTrue(bi.setPropValue(listHolder, "listMembers.age", 30, false));
+        assertEquals(2, listHolder.getListMembers().size());
+        assertEquals("Alice", bi.getPropValue(listHolder, "listMembers.name"));
+        assertEquals(Integer.valueOf(30), bi.getPropValue(listHolder, "listMembers.age"));
+        assertSame(second, listHolder.getListMembers().get(1));
+
+        // HashSet with null element: null must be removed so subsequent reads and sibling writes target the same element
+        final NullFirstCollectionHolder hashSetHolder = new NullFirstCollectionHolder();
+        final java.util.Set<NestedMember> hashSet = new java.util.HashSet<>();
+        hashSet.add(null);
+        hashSetHolder.setSetMembers(hashSet);
+
+        assertTrue(bi.setPropValue(hashSetHolder, "setMembers.name", "Bob", false));
+        assertTrue(bi.setPropValue(hashSetHolder, "setMembers.age", 25, false));
+        assertEquals(1, hashSetHolder.getSetMembers().size());
+        assertFalse(hashSetHolder.getSetMembers().contains(null));
+        assertEquals("Bob", bi.getPropValue(hashSetHolder, "setMembers.name"));
+        assertEquals(Integer.valueOf(25), bi.getPropValue(hashSetHolder, "setMembers.age"));
+
+        // LinkedHashSet with sole null element
+        final NullFirstCollectionHolder linkedSetHolder = new NullFirstCollectionHolder();
+        final java.util.Set<NestedMember> linkedSet = new java.util.LinkedHashSet<>();
+        linkedSet.add(null);
+        linkedSetHolder.setSetMembers(linkedSet);
+
+        assertTrue(bi.setPropValue(linkedSetHolder, "setMembers.name", "Carol", false));
+        assertTrue(bi.setPropValue(linkedSetHolder, "setMembers.age", 40, false));
+        assertEquals(1, linkedSetHolder.getSetMembers().size());
+        assertFalse(linkedSetHolder.getSetMembers().contains(null));
+        assertEquals("Carol", bi.getPropValue(linkedSetHolder, "setMembers.name"));
+        assertEquals(Integer.valueOf(40), bi.getPropValue(linkedSetHolder, "setMembers.age"));
+
+        // LinkedHashSet with leading null followed by existing element preserves replacement at head
+        final NullFirstCollectionHolder linkedMultiHolder = new NullFirstCollectionHolder();
+        final java.util.Set<NestedMember> linkedMulti = new java.util.LinkedHashSet<>();
+        linkedMulti.add(null);
+        linkedMulti.add(second);
+        linkedMultiHolder.setSetMembers(linkedMulti);
+
+        assertTrue(bi.setPropValue(linkedMultiHolder, "setMembers.name", "Dana", false));
+        assertTrue(bi.setPropValue(linkedMultiHolder, "setMembers.age", 28, false));
+        assertEquals(2, linkedMultiHolder.getSetMembers().size());
+        assertFalse(linkedMultiHolder.getSetMembers().contains(null));
+        assertEquals("Dana", bi.getPropValue(linkedMultiHolder, "setMembers.name"));
+        assertEquals(Integer.valueOf(28), bi.getPropValue(linkedMultiHolder, "setMembers.age"));
+
+        // Collection-typed property backed at runtime by an ArrayList with leading null
+        final NullFirstCollectionHolder colHolder = new NullFirstCollectionHolder();
+        final List<NestedMember> backingList = new java.util.ArrayList<>();
+        backingList.add(null);
+        backingList.add(second);
+        colHolder.setCollectionMembers(backingList);
+
+        assertTrue(bi.setPropValue(colHolder, "collectionMembers.name", "Eve", false));
+        assertTrue(bi.setPropValue(colHolder, "collectionMembers.age", 35, false));
+        assertEquals(2, colHolder.getCollectionMembers().size());
+        assertEquals("Eve", bi.getPropValue(colHolder, "collectionMembers.name"));
+        assertEquals(Integer.valueOf(35), bi.getPropValue(colHolder, "collectionMembers.age"));
+    }
+
+    // ---------- parameterized/array relative annotated types, @JsonXmlField whitespace, resolveAlias collection unwrap, non-record immutable derived getter ----------
+
+    public static class RelParameterizedAndArrayTypeBean {
+        @JsonXmlField(type = "List<ParserUtilTest$Item>")
+        private Object itemList;
+
+        @com.landawn.abacus.annotation.Type("ParserUtilTest$Item[]")
+        private Object itemArray;
+
+        @JsonXmlField(type = "Map<String, ParserUtilTest$Item>")
+        private Object itemMap;
+
+        public Object getItemList() {
+            return itemList;
+        }
+
+        public void setItemList(final Object itemList) {
+            this.itemList = itemList;
+        }
+
+        public Object getItemArray() {
+            return itemArray;
+        }
+
+        public void setItemArray(final Object itemArray) {
+            this.itemArray = itemArray;
+        }
+
+        public Object getItemMap() {
+            return itemMap;
+        }
+
+        public void setItemMap(final Object itemMap) {
+            this.itemMap = itemMap;
+        }
+    }
+
+    public static class BadJsonXmlFieldTypeWhitespaceBean {
+        @JsonXmlField(type = " Integer ")
+        private Object value;
+
+        public Object getValue() {
+            return value;
+        }
+
+        public void setValue(final Object value) {
+            this.value = value;
+        }
+    }
+
+    public static class ValidTypeWithBadJsonXmlFieldTypeWhitespaceBean {
+        @com.landawn.abacus.annotation.Type("Integer")
+        @JsonXmlField(type = "Integer ")
+        private Object value;
+
+        public Object getValue() {
+            return value;
+        }
+
+        public void setValue(final Object value) {
+            this.value = value;
+        }
+    }
+
+    public static class Team {
+        private String name;
+        private String code;
+        private List<Item> team;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public String getCode() {
+            return code;
+        }
+
+        public void setCode(final String code) {
+            this.code = code;
+        }
+
+        public List<Item> getTeam() {
+            return team;
+        }
+
+        public void setTeam(final List<Item> team) {
+            this.team = team;
+        }
+    }
+
+    @com.landawn.abacus.annotation.Entity
+    public static final class NonRecordImmutableWithDerivedGetter {
+        private final String first;
+        private final String last;
+
+        public NonRecordImmutableWithDerivedGetter(final String first, final String last) {
+            this.first = first;
+            this.last = last;
+        }
+
+        public String getFirst() {
+            return first;
+        }
+
+        public String getLast() {
+            return last;
+        }
+
+        public String getFull() {
+            return first + " " + last;
+        }
+    }
+
+    @Test
+    public void testRelativeAnnotatedTypeName_parameterizedAndArray() {
+        final BeanInfo bi = ParserUtil.getBeanInfo(RelParameterizedAndArrayTypeBean.class, false);
+        assertEquals(Item.class, bi.getPropInfo("itemList").jsonXmlType.elementType().javaType());
+        assertEquals(Item[].class, bi.getPropInfo("itemArray").type.javaType());
+        assertEquals(Item.class, bi.getPropInfo("itemMap").jsonXmlType.parameterTypes().get(1).javaType());
+
+        final RelParameterizedAndArrayTypeBean parsed = N.fromJson(
+                "{\"itemList\":[{\"name\":\"a\"}],\"itemArray\":[{\"name\":\"b\"}],\"itemMap\":{\"k\":{\"name\":\"c\"}}}",
+                RelParameterizedAndArrayTypeBean.class);
+        @SuppressWarnings("unchecked")
+        final List<Item> items = (List<Item>) parsed.getItemList();
+        assertEquals(1, items.size());
+        assertEquals("a", items.get(0).name);
+
+        final Item[] array = (Item[]) parsed.getItemArray();
+        assertEquals(1, array.length);
+        assertEquals("b", array[0].name);
+
+        @SuppressWarnings("unchecked")
+        final Map<String, Item> map = (Map<String, Item>) parsed.getItemMap();
+        assertEquals("c", map.get("k").name);
+    }
+
+    @Test
+    public void testJsonXmlFieldType_rejectsSurroundingWhitespace() {
+        assertThrows(IllegalArgumentException.class, () -> ParserUtil.getBeanInfo(BadJsonXmlFieldTypeWhitespaceBean.class, false));
+        assertThrows(IllegalArgumentException.class, () -> ParserUtil.getBeanInfo(ValidTypeWithBadJsonXmlFieldTypeWhitespaceBean.class, false));
+    }
+
+    @Test
+    public void testResolveAlias_collectionPropertySharingEnclosingClassNamePrefersNestedPath() {
+        final BeanInfo bi = ParserUtil.getBeanInfo(Team.class);
+
+        // "team.name" matches both class-qualified Team.name and nested collection element Item.name -> nested path wins
+        assertNull(bi.getPropInfo("team.name"));
+        // "team.code" exists only on Team (not on Item) -> class-qualified alias still resolves to Team.code
+        assertSame(bi.getPropInfo("code"), bi.getPropInfo("team.code"));
+
+        final Team t = new Team();
+        t.setName("outerTeam");
+        t.setCode("T1");
+        final Item child = new Item();
+        child.name = "innerItem";
+        t.setTeam(new java.util.ArrayList<>(List.of(child)));
+
+        assertEquals("innerItem", bi.getPropValue(t, "team.name"));
+        assertTrue(bi.setPropValue(t, "team.name", "updatedItem", false));
+        assertEquals("outerTeam", t.getName());
+        assertEquals("updatedItem", t.getTeam().get(0).name);
+    }
+
+    @Test
+    public void testNonRecordImmutableBeanWithDerivedGetter_fallsBackToFieldOnlyConstructor() {
+        final BeanInfo bi = ParserUtil.getBeanInfo(NonRecordImmutableWithDerivedGetter.class);
+        assertTrue(bi.isImmutable);
+        assertEquals(0, bi.getPropInfo("first").fieldOrder);
+        assertEquals(1, bi.getPropInfo("last").fieldOrder);
+        assertEquals(-1, bi.getPropInfo("full").fieldOrder);
+
+        final NonRecordImmutableWithDerivedGetter viaCtor = bi.newInstance("Alan", "Turing");
+        assertEquals("Alan", viaCtor.getFirst());
+        assertEquals("Turing", viaCtor.getLast());
+        assertEquals("Alan Turing", viaCtor.getFull());
+
+        final NonRecordImmutableWithDerivedGetter orig = new NonRecordImmutableWithDerivedGetter("Ada", "Lovelace");
+        final String json = N.toJson(orig);
+        final NonRecordImmutableWithDerivedGetter fromJson = N.fromJson(json, NonRecordImmutableWithDerivedGetter.class);
+        assertEquals("Ada", fromJson.getFirst());
+        assertEquals("Lovelace", fromJson.getLast());
+        assertEquals("Ada Lovelace", fromJson.getFull());
+
+        final NonRecordImmutableWithDerivedGetter fromMap = Beans.mapToBean(Map.of("first", "Grace", "last", "Hopper", "full", "ignored"),
+                NonRecordImmutableWithDerivedGetter.class);
+        assertEquals("Grace", fromMap.getFirst());
+        assertEquals("Hopper", fromMap.getLast());
+        assertEquals("Grace Hopper", fromMap.getFull());
+    }
+
+    // For List<T> the element type is the same handler as the parameter type; visiting both doubled the work per nesting
+    // level. Twenty nested levels must cost one parameterTypes() call per level, not 2^21 - 1.
+    @Test
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    public void testContainsUnresolvedObjectTypeVisitsSharedElementTypeOnce() throws Exception {
+        final int depth = 20;
+        final List<com.landawn.abacus.type.Type> nodes = new java.util.ArrayList<>();
+        com.landawn.abacus.type.Type child = org.mockito.Mockito.mock(com.landawn.abacus.type.Type.class);
+        org.mockito.Mockito.when(child.parameterTypes()).thenReturn(List.of());
+        nodes.add(child);
+
+        for (int i = 0; i < depth; i++) {
+            final com.landawn.abacus.type.Type parent = org.mockito.Mockito.mock(com.landawn.abacus.type.Type.class);
+            org.mockito.Mockito.when(parent.elementType()).thenReturn(child);
+            org.mockito.Mockito.when(parent.parameterTypes()).thenReturn(List.of(child));
+            nodes.add(parent);
+            child = parent;
+        }
+
+        final java.lang.reflect.Method method = PropInfo.class.getDeclaredMethod("containsUnresolvedObjectType", com.landawn.abacus.type.Type.class);
+        method.setAccessible(true);
+        assertEquals(Boolean.FALSE, method.invoke(null, child));
+
+        for (final com.landawn.abacus.type.Type node : nodes) {
+            org.mockito.Mockito.verify(node, org.mockito.Mockito.times(1)).parameterTypes();
+        }
+    }
+
+    public static class CountChild {
+        private int count;
+
+        public CountChild() {
+        }
+
+        public CountChild(final int count) {
+            this.count = count;
+        }
+
+        public int getCount() {
+            return count;
+        }
+
+        public void setCount(final int count) {
+            this.count = count;
+        }
+
+        @Override
+        public int hashCode() {
+            return Integer.hashCode(count);
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            return obj instanceof CountChild other && this.count == other.count;
+        }
+    }
+
+    public static class CountChildHolder {
+        private java.util.Set<CountChild> children;
+
+        public java.util.Set<CountChild> getChildren() {
+            return children;
+        }
+
+        public void setChildren(final java.util.Set<CountChild> children) {
+            this.children = children;
+        }
+    }
+
+    @Test
+    public void testSetPropValue_leadingNullInSetPreservesExistingDefaultElementAndHashBucket() {
+        final BeanInfo bi = ParserUtil.getBeanInfo(CountChildHolder.class);
+
+        // LinkedHashSet starting with [null, Child(0)]: setting children.count = 7 must keep both Child(7) and Child(0)
+        // with valid hash buckets so contains() succeeds for every element.
+        final CountChildHolder linkedHolder = new CountChildHolder();
+        final java.util.LinkedHashSet<CountChild> linkedSet = new java.util.LinkedHashSet<>();
+        linkedSet.add(null);
+        linkedSet.add(new CountChild(0));
+        linkedHolder.setChildren(linkedSet);
+
+        assertTrue(bi.setPropValue(linkedHolder, "children.count", 7, false));
+        assertEquals(2, linkedSet.size());
+        final List<CountChild> ordered = new java.util.ArrayList<>(linkedSet);
+        assertEquals(7, ordered.get(0).getCount());
+        assertEquals(0, ordered.get(1).getCount());
+        assertTrue(linkedSet.contains(ordered.get(0)));
+        assertTrue(linkedSet.contains(ordered.get(1)));
+        assertTrue(linkedSet.contains(new CountChild(7)));
+        assertTrue(linkedSet.contains(new CountChild(0)));
+
+        // HashSet starting with [null, Child(0)] and empty HashSet also hash the populated element after leaf assignment.
+        final CountChildHolder hashHolder = new CountChildHolder();
+        final java.util.HashSet<CountChild> hashSet = new java.util.HashSet<>();
+        hashSet.add(null);
+        hashSet.add(new CountChild(0));
+        hashHolder.setChildren(hashSet);
+
+        assertTrue(bi.setPropValue(hashHolder, "children.count", 7, false));
+        assertEquals(2, hashSet.size());
+        assertTrue(hashSet.contains(new CountChild(7)));
+        assertTrue(hashSet.contains(new CountChild(0)));
+
+        final CountChildHolder emptySetHolder = new CountChildHolder();
+        emptySetHolder.setChildren(new java.util.HashSet<>());
+        assertTrue(bi.setPropValue(emptySetHolder, "children.count", 9, false));
+        assertEquals(1, emptySetHolder.getChildren().size());
+        assertTrue(emptySetHolder.getChildren().contains(new CountChild(9)));
+        assertTrue(emptySetHolder.getChildren().contains(emptySetHolder.getChildren().iterator().next()));
+    }
+
+    public static class SwappedBase<T> {
+        private T item;
+
+        public T getItem() {
+            return item;
+        }
+
+        public void setItem(final T item) {
+            this.item = item;
+        }
+    }
+
+    public static class SwappedMid<U, T> extends SwappedBase<U> {
+        private T other;
+
+        public T getOther() {
+            return other;
+        }
+
+        public void setOther(final T other) {
+            this.other = other;
+        }
+    }
+
+    public static class SwappedLeaf extends SwappedMid<Integer, String> {
+    }
+
+    public static class ScopeOwner<A> {
+        public class ScopeBase {
+            private A first;
+
+            public A getFirst() {
+                return first;
+            }
+
+            public void setFirst(final A first) {
+                this.first = first;
+            }
+        }
+
+        // The same owner variable A is bound to Integer for ScopeBase and to String for ScopeMid's own members.
+        public class ScopeMid extends ScopeOwner<Integer>.ScopeBase {
+            private A second;
+
+            public ScopeMid() {
+                new ScopeOwner<Integer>().super();
+            }
+
+            public A getSecond() {
+                return second;
+            }
+
+            public void setSecond(final A second) {
+                this.second = second;
+            }
+        }
+    }
+
+    public static class ScopeLeaf extends ScopeOwner<String>.ScopeMid {
+        public ScopeLeaf() {
+            new ScopeOwner<String>().super();
+        }
+    }
+
+    @Test
+    public void testGenericInheritanceTypeVarShadowingDoesNotAlias() {
+        final BeanInfo bi = ParserUtil.getBeanInfo(SwappedLeaf.class);
+        assertEquals(Integer.class, bi.getPropInfo("item").clazz);
+        assertEquals(String.class, bi.getPropInfo("other").clazz);
+
+        // One owner type variable bound differently per hierarchy level: each member resolves with the binding
+        // of its declaring class, not with whichever level was visited last.
+        final BeanInfo scoped = ParserUtil.getBeanInfo(ScopeLeaf.class);
+        assertEquals(Integer.class, scoped.getPropInfo("first").clazz);
+        assertEquals(String.class, scoped.getPropInfo("second").clazz);
+    }
+
+    public static final class GenericBox<T> {
+        private T value;
+
+        public T getValue() {
+            return value;
+        }
+
+        public void setValue(final T value) {
+            this.value = value;
+        }
+    }
+
+    @Test
+    public void testBeanInfoEqualsAndHashCodeDistinguishParameterizedTypes() {
+        final java.lang.reflect.Type intBox = new com.landawn.abacus.util.TypeReference<GenericBox<Integer>>() {
+        }.reflectType();
+        final java.lang.reflect.Type strBox = new com.landawn.abacus.util.TypeReference<GenericBox<String>>() {
+        }.reflectType();
+
+        final BeanInfo intInfo = ParserUtil.getBeanInfo(intBox);
+        final BeanInfo strInfo = ParserUtil.getBeanInfo(strBox);
+
+        assertNotEquals(intInfo, strInfo);
+        assertEquals(Integer.class, intInfo.getPropInfo("value").clazz);
+        assertEquals(String.class, strInfo.getPropInfo("value").clazz);
+    }
+
+    public static final class ImmutablePrivateFieldBean {
+        private final String code;
+
+        public ImmutablePrivateFieldBean(final String code) {
+            this.code = code;
+        }
+
+        public String getCode() {
+            return code;
+        }
+    }
+
+    // @Entity makes the getter-only property a property although the class has a no-arg constructor, so the
+    // immutability probe reaches the field check instead of failing at instantiation.
+    @com.landawn.abacus.annotation.Entity
+    public static final class NoArgImmutablePrivateFieldBean {
+        private final String code;
+
+        public NoArgImmutablePrivateFieldBean() {
+            this(null);
+        }
+
+        public NoArgImmutablePrivateFieldBean(final String code) {
+            this.code = code;
+        }
+
+        public String getCode() {
+            return code;
+        }
+    }
+
+    @Test
+    public void testBeanInfoImmutabilityDeterministicDespitePreSetAccessible() throws Exception {
+        final Field codeField = ImmutablePrivateFieldBean.class.getDeclaredField("code");
+        codeField.setAccessible(true);
+        ParserUtil.refreshBeanPropInfo(ImmutablePrivateFieldBean.class);
+
+        final BeanInfo bi = ParserUtil.getBeanInfo(ImmutablePrivateFieldBean.class);
+        assertTrue(bi.isImmutable);
+
+        // The first build leaves the shared cached Field accessible (PropInfo setup); a rebuild after refresh must
+        // still classify the bean as immutable, and so must a build after the cached Field was made accessible.
+        ParserUtil.refreshBeanPropInfo(NoArgImmutablePrivateFieldBean.class);
+        assertTrue(ParserUtil.getBeanInfo(NoArgImmutablePrivateFieldBean.class).isImmutable);
+        assertTrue(Beans.getPropField(NoArgImmutablePrivateFieldBean.class, "code").canAccess(new NoArgImmutablePrivateFieldBean()));
+
+        ParserUtil.refreshBeanPropInfo(NoArgImmutablePrivateFieldBean.class);
+        assertTrue(ParserUtil.getBeanInfo(NoArgImmutablePrivateFieldBean.class).isImmutable);
+    }
+
+    public static final class InvalidDateFormatBean {
+        @JsonXmlField(dateFormat = "NOT_A_VALID_PATTERN_!!!")
+        private Date when;
+
+        public Date getWhen() {
+            return when;
+        }
+
+        public void setWhen(final Date when) {
+            this.when = when;
+        }
+    }
+
+    @Test
+    public void testInvalidLegacyDateFormatThrowsOnBeanInfoCreation() {
+        assertThrows(IllegalArgumentException.class, () -> ParserUtil.getBeanInfo(InvalidDateFormatBean.class));
+    }
+
+    public static final class LongCalendarBean {
+        @JsonXmlField(dateFormat = "long", timeZone = "UTC")
+        private Calendar ts;
+
+        public Calendar getTs() {
+            return ts;
+        }
+
+        public void setTs(final Calendar ts) {
+            this.ts = ts;
+        }
+    }
+
+    @Test
+    public void testCalendarLongReaderClonesTimeZone() {
+        final BeanInfo bi = ParserUtil.getBeanInfo(LongCalendarBean.class);
+        final PropInfo propInfo = bi.getPropInfo("ts");
+
+        final Calendar c1 = (Calendar) propInfo.readPropValue("1700000000000");
+        final Calendar c2 = (Calendar) propInfo.readPropValue("1700000000000");
+        assertNotSame(c1.getTimeZone(), c2.getTimeZone());
+
+        c1.getTimeZone().setRawOffset(3600_000);
+        assertEquals(0, c2.getTimeZone().getRawOffset());
+    }
+
+    public static final class SetterOnlyBean {
+        private int id;
+        private String hidden;
+
+        public int getId() {
+            return id;
+        }
+
+        public void setId(final int id) {
+            this.id = id;
+        }
+
+        public void setLabel(final String label) {
+            this.hidden = label;
+        }
+
+        public String peekHidden() {
+            return hidden;
+        }
+    }
+
+    @Test
+    public void testSetterOnlyPropertyResolvesDeclaringClass() throws Exception {
+        final java.lang.reflect.Method setLabel = SetterOnlyBean.class.getMethod("setLabel", String.class);
+        final PropInfo propInfo = new PropInfo("label", null, null, setLabel, null, com.landawn.abacus.util.ImmutableMap.empty(), 0, false, false,
+                java.util.Collections.emptyList(), java.util.Collections.emptyList(), java.util.Collections.emptyMap());
+        assertEquals(SetterOnlyBean.class, propInfo.declaringClass);
+        final SetterOnlyBean bean = new SetterOnlyBean();
+        propInfo.setPropValue(bean, "ok");
+        assertEquals("ok", bean.peekHidden());
+    }
+
+    public static class SameCaseColumnBean {
+        @com.landawn.abacus.annotation.Column("id")
+        private int id;
+
+        public int getId() {
+            return id;
+        }
+
+        public void setId(final int id) {
+            this.id = id;
+        }
+    }
+
+    public enum SamePkgEnum {
+        ONE, TWO
+    }
+
+    public static class ParenDepthTypeBean {
+        @com.landawn.abacus.annotation.Type("Map<ParserUtilTest$SetterOnlyBean, ParserUtilTest$SamePkgEnum(ORDINAL)>")
+        private Map<SetterOnlyBean, SamePkgEnum> dated;
+
+        public Map<SetterOnlyBean, SamePkgEnum> getDated() {
+            return dated;
+        }
+
+        public void setDated(final Map<SetterOnlyBean, SamePkgEnum> dated) {
+            this.dated = dated;
+        }
+    }
+
+    public static class WildcardArrayBean<T> {
+        private T[] items;
+
+        public T[] getItems() {
+            return items;
+        }
+
+        public void setItems(final T[] items) {
+            this.items = items;
+        }
+    }
+
+    @com.landawn.abacus.annotation.AccessFieldByMethod
+    public static class CheckedAsmAccessorBean {
+        private String val;
+        int setCalls;
+
+        public String getVal() throws java.io.IOException {
+            throw new java.io.IOException("getter io failure");
+        }
+
+        public void setVal(final String val) throws java.io.IOException {
+            setCalls++;
+            this.val = val;
+            throw new java.io.IOException("setter io failure");
+        }
+    }
+
+    @Test
+    public void testColumnCaseFoldingParenDepthWildcardArrayAndAsmCheckedExceptions() {
+        // 1. @Column("id") on property "id" still registers case-insensitive lookup for "ID"
+        final BeanInfo colBeanInfo = ParserUtil.getBeanInfo(SameCaseColumnBean.class);
+        assertNotNull(colBeanInfo.getPropInfo("ID"));
+        assertSame(colBeanInfo.getPropInfo("id"), colBeanInfo.getPropInfo("ID"));
+
+        // 2. @Type with parenthesized parameter qualifies package-relative class before '(' without corrupting '(...)'
+        final BeanInfo parenBeanInfo = ParserUtil.getBeanInfo(ParenDepthTypeBean.class);
+        final PropInfo datedProp = parenBeanInfo.getPropInfo("dated");
+        assertNotNull(datedProp);
+        assertTrue(datedProp.jsonXmlType.isMap());
+        assertEquals(SetterOnlyBean.class, datedProp.jsonXmlType.parameterTypes().get(0).javaType());
+        assertEquals(SamePkgEnum.class, datedProp.jsonXmlType.parameterTypes().get(1).javaType());
+        assertTrue(datedProp.jsonXmlType.parameterTypes().get(1).name().contains("ORDINAL"));
+
+        // 3. GenericArrayType (T[]) parameterized with wildcards erases cleanly to valid array class
+        final BeanInfo upperBi = ParserUtil.getBeanInfo(new com.landawn.abacus.util.TypeReference<WildcardArrayBean<? extends Number>>() {
+        }.type().reflectType());
+        assertEquals(Number[].class, upperBi.getPropInfo("items").clazz);
+
+        final BeanInfo unboundedBi = ParserUtil.getBeanInfo(new com.landawn.abacus.util.TypeReference<WildcardArrayBean<?>>() {
+        }.type().reflectType());
+        assertEquals(Object[].class, unboundedBi.getPropInfo("items").clazz);
+
+        final BeanInfo lowerBi = ParserUtil.getBeanInfo(new com.landawn.abacus.util.TypeReference<WildcardArrayBean<? super Integer>>() {
+        }.type().reflectType());
+        assertEquals(Object[].class, lowerBi.getPropInfo("items").clazz);
+
+        // 4. ASMPropInfo wraps checked exceptions from @AccessFieldByMethod accessors without retrying
+        final BeanInfo asmBi = ParserUtil.getBeanInfo(CheckedAsmAccessorBean.class, true);
+        final PropInfo valProp = asmBi.getPropInfo("val");
+        final CheckedAsmAccessorBean target = new CheckedAsmAccessorBean();
+        final RuntimeException getEx = assertThrows(RuntimeException.class, () -> valProp.getPropValue(target));
+        assertTrue(getEx.getCause() instanceof java.io.IOException);
+        final RuntimeException setEx = assertThrows(RuntimeException.class, () -> valProp.setPropValue(target, "v"));
+        assertTrue(setEx.getCause() instanceof java.io.IOException);
+        assertEquals(1, target.setCalls);
+    }
+
+    public static class FormattedObjectPropBean {
+        @JsonXmlField(type = "Long", numberFormat = "0000")
+        private Object count;
+
+        public Object getCount() {
+            return count;
+        }
+
+        public void setCount(final Object count) {
+            this.count = count;
+        }
+    }
+
+    @Test
+    public void testPropInfoUsesJsonXmlTypeForNumberFormatOnObjectField() throws Exception {
+        final BeanInfo bi = ParserUtil.getBeanInfo(FormattedObjectPropBean.class);
+        final PropInfo countProp = bi.getPropInfo("count");
+        assertTrue(countProp.hasFormat);
+        assertEquals(42L, countProp.readPropValue("0042"));
+
+        final com.landawn.abacus.util.BufferedJsonWriter bw = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            countProp.writePropValue(bw, 42L, JsonSerConfig.create());
+            assertEquals("\"0042\"", bw.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(bw);
+        }
+    }
+
+    public static class TypeAndJsonXmlTypeDisagreeBean {
+        @com.landawn.abacus.annotation.Type("String")
+        @JsonXmlField(type = "BigDecimal", numberFormat = "0.00")
+        private Object amount;
+
+        @com.landawn.abacus.annotation.Type("String")
+        @JsonXmlField(type = "List<String>")
+        private Object names;
+
+        public Object getAmount() {
+            return amount;
+        }
+
+        public void setAmount(final Object amount) {
+            this.amount = amount;
+        }
+
+        public Object getNames() {
+            return names;
+        }
+
+        public void setNames(final Object names) {
+            this.names = names;
+        }
+    }
+
+    @Test
+    public void testPropInfoFormatUsesJsonXmlTypeWhenTypeAnnotationDisagrees() {
+        // @Type says String, @JsonXmlField(type) says BigDecimal: the number format is applied for the jsonXmlType, so the
+        // value is parsed exactly as a BigDecimal (r162 resolved the format against the String @Type and rounded it).
+        final PropInfo amount = ParserUtil.getBeanInfo(TypeAndJsonXmlTypeDisagreeBean.class).getPropInfo("amount");
+        assertEquals("String", amount.type.name());
+        assertEquals("BigDecimal", amount.jsonXmlType.name());
+        assertEquals(new java.math.BigDecimal("12345678901234567.89"), amount.readPropValue("12345678901234567.89"));
+    }
+
+    public static class RefreshAliasNested {
+        private String name;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    public static class RefreshAliasTeam {
+        private RefreshAliasNested refreshAliasTeam;
+        private String name;
+
+        public RefreshAliasNested getRefreshAliasTeam() {
+            return refreshAliasTeam;
+        }
+
+        public void setRefreshAliasTeam(final RefreshAliasNested refreshAliasTeam) {
+            this.refreshAliasTeam = refreshAliasTeam;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    @com.landawn.abacus.annotation.Entity
+    public abstract static class GenericBuilderAutoBox<T> {
+        public abstract T getValue();
+
+        public static <T> Builder<T> builder() {
+            return new Builder<>();
+        }
+
+        public static final class Builder<T> {
+            private T value;
+
+            public Builder<T> setValue(final T value) {
+                this.value = value;
+                return this;
+            }
+
+            public GenericBuilderAutoBox<T> build() {
+                final T v = value;
+                return new GenericBuilderAutoBox<>() {
+                    @Override
+                    public T getValue() {
+                        return v;
+                    }
+                };
+            }
+        }
+    }
+
+    public static class InvalidXmlFormattedBean {
+        @JsonXmlField(dateFormat = "yyyy-MM-dd")
+        public String badDateText;
+
+        @JsonXmlField(numberFormat = "'\u0001'0.00")
+        public Integer badNumberAffix;
+    }
+
+    @SuppressWarnings("deprecation")
+    @Test
+    public void testRefreshClearsAliasCachesBuilderGenericPropTypeAndXmlFormattedInvalidChars() {
+        // S08-01: refreshBeanPropInfo clears missedPropNames on outer BeanInfo when nested property model changes.
+        final BeanInfo teamInfo = ParserUtil.getBeanInfo(RefreshAliasTeam.class);
+        assertNull(teamInfo.getPropInfo("refreshAliasTeam.name")); // yields to nested property -> cached in missedPropNames
+        com.landawn.abacus.util.Beans.registerNonBeanClass(RefreshAliasNested.class);
+        ParserUtil.refreshBeanPropInfo(RefreshAliasNested.class);
+        assertSame(teamInfo.getPropInfo("name"), teamInfo.getPropInfo("refreshAliasTeam.name"));
+
+        // S08-02: Builder-backed generic bean without declared field resolves T from bean's getter rather than Builder's erased setter.
+        final com.landawn.abacus.type.Type<GenericBuilderAutoBox<java.time.LocalDate>> boxType = new com.landawn.abacus.util.TypeReference<GenericBuilderAutoBox<java.time.LocalDate>>() {
+        }.type();
+        final BeanInfo boxInfo = ParserUtil.getBeanInfo(boxType.reflectType());
+        assertEquals(java.time.LocalDate.class, boxInfo.getPropInfo("value").type.javaType());
+        final GenericBuilderAutoBox<java.time.LocalDate> parsedBox = ParserFactory.createJsonParser().deserialize("{\"value\":\"2026-01-02\"}", boxType);
+        assertEquals(java.time.LocalDate.of(2026, 1, 2), parsedBox.getValue());
+
+        // S08-03: Non-XML 1.0 characters in formatted date/number properties fail fast with ParsingException on XML serialization.
+        final InvalidXmlFormattedBean badDate = new InvalidXmlFormattedBean();
+        badDate.badDateText = "a\u0001b";
+        assertThrows(com.landawn.abacus.exception.ParsingException.class, () -> ParserFactory.createXmlParser().serialize(badDate));
+        assertThrows(com.landawn.abacus.exception.ParsingException.class, () -> ParserFactory.createAbacusXmlParser().serialize(badDate));
+
+        final InvalidXmlFormattedBean badNum = new InvalidXmlFormattedBean();
+        badNum.badNumberAffix = 5;
+        assertThrows(com.landawn.abacus.exception.ParsingException.class, () -> ParserFactory.createXmlParser().serialize(badNum));
+        assertThrows(com.landawn.abacus.exception.ParsingException.class, () -> ParserFactory.createAbacusXmlParser().serialize(badNum));
+
+        // S11-03: @JsonXmlField(type = "...<SamePkgBean>") qualifies unqualified same-package bean argument instead of erasing to Object.
+        final BeanInfo samePkgInfo = ParserUtil.getBeanInfo(SamePkgGenericFieldHost.class);
+        final PropInfo boxProp = samePkgInfo.getPropInfo("box");
+        assertEquals(1, boxProp.type.parameterTypes().size());
+        assertEquals(SamePkgPayload.class, boxProp.type.parameterTypes().get(0).javaType());
+    }
+
+    public static class SamePkgPayload {
+        public String label;
+    }
+
+    public static class SamePkgGenericBox<T> {
+        public T item;
+    }
+
+    public static class SamePkgGenericFieldHost {
+        @JsonXmlField(type = "com.landawn.abacus.parser.ParserUtilTest.SamePkgGenericBox<ParserUtilTest.SamePkgPayload>")
+        public SamePkgGenericBox<SamePkgPayload> box;
+    }
 }

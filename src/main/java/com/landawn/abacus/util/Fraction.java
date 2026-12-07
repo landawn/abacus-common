@@ -53,7 +53,7 @@ import java.math.BigInteger;
  * depended on unreduced arithmetic results must account for changes to {@code equals}, hash codes,
  * text, and serialized terms; preserve the original operands when their written terms matter.</p>
  *
- * <p><b>Key Features:</b>
+ * <p><b>Key Features:</b></p>
  * <ul>
  *   <li><b>Exact Rational Arithmetic:</b> No rounding in fraction-to-fraction arithmetic while terms fit in {@code int}</li>
  *   <li><b>Immutable Design:</b> All instances are immutable, ensuring thread safety and preventing accidental modification</li>
@@ -65,7 +65,7 @@ import java.math.BigInteger;
  *   <li><b>String Parsing:</b> Flexible parsing of various fraction string formats</li>
  * </ul>
  *
- * <p><b>IMPORTANT - Immutable Design:</b>
+ * <p><b>IMPORTANT - Immutable Design:</b></p>
  * <ul>
  *   <li>This class implements {@link Immutable}, guaranteeing that instances cannot be modified after creation</li>
  *   <li>Both {@code numerator} and {@code denominator} fields are final and set only during construction</li>
@@ -73,7 +73,7 @@ import java.math.BigInteger;
  *   <li>Thread-safe by design due to immutability and lack of mutable state</li>
  * </ul>
  *
- * <p><b>IMPORTANT - Integer Range Limitations:</b>
+ * <p><b>IMPORTANT - Integer Range Limitations:</b></p>
  * <ul>
  *   <li>This implementation uses {@code int} primitives, limiting values to approximately ±2 billion</li>
  *   <li>Arithmetic operations may cause integer overflow for very large numerators or denominators</li>
@@ -81,7 +81,7 @@ import java.math.BigInteger;
  *   <li>Overflow detection is built into arithmetic operations and will throw {@code ArithmeticException}</li>
  * </ul>
  *
- * <p><b>Design Philosophy:</b>
+ * <p><b>Design Philosophy:</b></p>
  * <ul>
  *   <li><b>Precision Over Performance:</b> Exact fractional representation prioritized over floating-point speed</li>
  *   <li><b>Simplicity Over Complexity:</b> Integer-based implementation for optimal performance in common cases</li>
@@ -90,7 +90,7 @@ import java.math.BigInteger;
  *   <li><b>Interoperability:</b> Seamless integration with existing Java numeric APIs</li>
  * </ul>
  *
- * <p><b>Internal Representation:</b>
+ * <p><b>Internal Representation:</b></p>
  * <ul>
  *   <li><b>Numerator:</b> {@code int} representing the fraction's numerator (top number)</li>
  *   <li><b>Denominator:</b> {@code int} representing the fraction's denominator (bottom number), always positive</li>
@@ -98,17 +98,17 @@ import java.math.BigInteger;
  *   <li><b>Sign Convention:</b> Negative fractions have negative numerator, positive denominator</li>
  * </ul>
  *
- * <p><b>Common Fraction Constants:</b>
+ * <p><b>Common Fraction Constants:</b></p>
  * <ul>
  *   <li><b>{@link #ZERO}:</b> 0/1 - Represents zero</li>
  *   <li><b>{@link #ONE}:</b> 1/1 - Represents unity</li>
  *   <li><b>{@link #ONE_HALF}:</b> 1/2 - One half</li>
  *   <li><b>{@link #ONE_THIRD}, {@link #TWO_THIRDS}:</b> Common thirds</li>
- *   <li><b>{@link #ONE_QUARTER}, {@link #THREE_QUARTERS}:</b> Common quarters</li>
+ *   <li><b>{@link #ONE_QUARTER}, {@link #TWO_QUARTERS}, {@link #THREE_QUARTERS}:</b> Common quarters</li>
  *   <li><b>{@link #ONE_FIFTH} through {@link #FOUR_FIFTHS}:</b> Common fifths</li>
  * </ul>
  *
- * <p><b>Common Usage Patterns:</b>
+ * <p><b>Common Usage Patterns:</b></p>
  * <pre>{@code
  * // Creating fractions using static factory methods
  * Fraction half = Fraction.of(1, 2);                 // returns 1/2
@@ -166,7 +166,7 @@ import java.math.BigInteger;
  * String proper = mixedNumber.toProperString();  // returns "2 1/4"
  * }</pre>
  *
- * <p><b>Fraction Creation Methods:</b>
+ * <p><b>Fraction Creation Methods:</b></p>
  * <ul>
  *   <li><b>{@code of(int, int)}:</b> Creates fraction from numerator and denominator without reducing (use {@link #reduce()} or {@link #of(int, int, boolean)} for the reduced form)</li>
  *   <li><b>{@code of(int, int, boolean)}:</b> Creates fraction with optional reduction control</li>
@@ -175,7 +175,7 @@ import java.math.BigInteger;
  *   <li><b>{@code of(String)}:</b> Parses fraction from string in various formats</li>
  * </ul>
  *
- * <p><b>Supported String Formats:</b>
+ * <p><b>Supported String Formats:</b></p>
  * <ul>
  *   <li><b>Simple Fractions:</b> {@code "3/4"}, {@code "-2/5"}, {@code "7/8"}</li>
  *   <li><b>Whole Numbers:</b> {@code "5"}, {@code "-3"}, {@code "0"}</li>
@@ -183,7 +183,7 @@ import java.math.BigInteger;
  *   <li><b>Decimal Conversion:</b> Automatic conversion via {@code of(double)} internally</li>
  * </ul>
  *
- * <p><b>Arithmetic Operations and Overflow Protection:</b>
+ * <p><b>Arithmetic Operations and Overflow Protection:</b></p>
  * <ul>
  *   <li><b>Addition/Subtraction:</b> Uses common denominator approach with overflow checking</li>
  *   <li><b>Multiplication:</b> Direct numerator/denominator multiplication with reduction</li>
@@ -191,7 +191,7 @@ import java.math.BigInteger;
  *   <li><b>Overflow Detection:</b> Built-in checks throw {@code ArithmeticException} on overflow</li>
  * </ul>
  *
- * <p><b>Performance Characteristics:</b>
+ * <p><b>Performance Characteristics:</b></p>
  * <ul>
  *   <li><b>Creation Cost:</b> O(1) for the non-reducing factories; O(log min(n,d)) when reduction is requested</li>
  *   <li><b>{@code of(double)} Cost:</b> a continued-fraction search over the exact binary value of the
@@ -205,7 +205,7 @@ import java.math.BigInteger;
  *   <li><b>String Caching:</b> {@code toString()} and {@code toProperString()} results are cached</li>
  * </ul>
  *
- * <p><b>Thread Safety:</b>
+ * <p><b>Thread Safety:</b></p>
  * <ul>
  *   <li><b>Immutable Fields:</b> Numerator and denominator are final and never modified</li>
  *   <li><b>Concurrent Access:</b> Safe for concurrent read access from multiple threads</li>
@@ -214,7 +214,7 @@ import java.math.BigInteger;
  *   <li><b>No Synchronization:</b> No locks are needed because the represented value is immutable</li>
  * </ul>
  *
- * <p><b>Number Interface Implementation:</b>
+ * <p><b>Number Interface Implementation:</b></p>
  * <ul>
  *   <li><b>{@code intValue()}:</b> Returns truncated integer value (numerator / denominator)</li>
  *   <li><b>{@code longValue()}:</b> Returns the same truncated whole-number part as {@link #intValue()},
@@ -224,7 +224,7 @@ import java.math.BigInteger;
  *   <li><b>{@code doubleValue()}:</b> Returns double-precision approximation</li>
  * </ul>
  *
- * <p><b>Representation:</b>
+ * <p><b>Representation:</b></p>
  * <ul>
  *   <li><b>Reduction:</b> {@link #of(int, int)} preserves supplied terms; {@link #of(int, int, boolean)} and {@link #reduce()} can be used when reduced terms are required</li>
  *   <li><b>Positive Denominator:</b> Negative sign is always carried by the numerator</li>
@@ -232,16 +232,17 @@ import java.math.BigInteger;
  *   <li><b>Efficient Comparison:</b> {@link #compareTo(Fraction)} compares numeric values without requiring both fractions to be reduced</li>
  * </ul>
  *
- * <p><b>Error Handling:</b>
+ * <p><b>Error Handling:</b></p>
  * <ul>
- *   <li><b>ArithmeticException:</b> Thrown for division by zero or integer overflow</li>
+ *   <li><b>ArithmeticException:</b> Thrown for division by zero, integer overflow, or invalid numeric arguments
+ *       (such as zero/negative denominators, negative mixed-fraction numerators, or non-finite/out-of-range doubles)</li>
  *   <li><b>NumberFormatException:</b> Thrown for invalid string formats in parsing</li>
- *   <li><b>IllegalArgumentException:</b> Thrown for invalid construction parameters</li>
+ *   <li><b>IllegalArgumentException:</b> Thrown for {@code null} arguments passed to {@link #of(String)} and binary arithmetic operations</li>
  *   <li><b>Null Safety:</b> {@code null} arguments are rejected with {@code IllegalArgumentException}
  *       (only {@link #compareTo(Fraction)} surfaces a {@code NullPointerException})</li>
  * </ul>
  *
- * <p><b>Best Practices:</b>
+ * <p><b>Best Practices:</b></p>
  * <ul>
  *   <li>Use static factory methods ({@code of()}) rather than constructors for fraction creation</li>
  *   <li>Prefer {@code Fraction} over {@code double} for exact decimal arithmetic</li>
@@ -252,7 +253,7 @@ import java.math.BigInteger;
  *   <li>Use {@code compareTo()} for ordering rather than converting to decimal values</li>
  * </ul>
  *
- * <p><b>Common Anti-Patterns to Avoid:</b>
+ * <p><b>Common Anti-Patterns to Avoid:</b></p>
  * <ul>
  *   <li>Converting to {@code double} for arithmetic and back to {@code Fraction} (loses precision)</li>
  *   <li>Attempting to use the {@code new Fraction(...)} constructor directly instead of the static
@@ -263,7 +264,7 @@ import java.math.BigInteger;
  *   <li>Assuming all arithmetic operations will succeed without handling {@code ArithmeticException}</li>
  * </ul>
  *
- * <p><b>Comparison with Alternative Approaches:</b>
+ * <p><b>Comparison with Alternative Approaches:</b></p>
  * <ul>
  *   <li><b>vs. double/float:</b> Fraction provides exact precision vs. floating-point approximations</li>
  *   <li><b>vs. BigDecimal:</b> Fraction represents true fractions vs. decimal approximations</li>
@@ -271,7 +272,7 @@ import java.math.BigInteger;
  *   <li><b>vs. Rational Libraries:</b> Optimized for common use cases vs. comprehensive mathematical features</li>
  * </ul>
  *
- * <p><b>Integration with Java Ecosystem:</b>
+ * <p><b>Integration with Java Ecosystem:</b></p>
  * <ul>
  *   <li><b>{@link Number}:</b> Direct integration with Java's numeric hierarchy</li>
  *   <li><b>{@link Comparable}:</b> Natural ordering support for sorting and searching</li>
@@ -279,7 +280,7 @@ import java.math.BigInteger;
  *   <li><b>Collections Framework:</b> Can be used in collections with proper ordering</li>
  * </ul>
  *
- * <p><b>Use Cases and Applications:</b>
+ * <p><b>Use Cases and Applications:</b></p>
  * <ul>
  *   <li><b>Financial Calculations:</b> Exact monetary computations without rounding errors</li>
  *   <li><b>Recipe Scaling:</b> Precise scaling of ingredient proportions</li>
@@ -289,7 +290,7 @@ import java.math.BigInteger;
  *   <li><b>Scientific Computing:</b> Exact rational number arithmetic in algorithms</li>
  * </ul>
  *
- * <p><b>Usage Examples: Financial Interest Calculation</b>
+ * <p><b>Usage Examples: Financial Interest Calculation</b></p>
  * <pre>{@code
  * public class FinancialCalculator {
  *     public static Fraction calculateCompoundInterest(
@@ -314,7 +315,7 @@ import java.math.BigInteger;
  * <p><b>Attribution:</b>
  * This class includes code adapted from Apache Commons Lang, Google Guava, and other
  * open source projects under the Apache License 2.0. Methods from these libraries may have been
- * modified for consistency, performance optimization, and null-safety enhancement.
+ * modified for consistency, performance optimization, and null-safety enhancement.</p>
  *
  * @see Number
  * @see Comparable
@@ -582,8 +583,8 @@ public final class Fraction extends Number implements Comparable<Fraction>, Immu
      *
      * <p>The calculation is performed as follows:</p>
      * <ul>
-     * <li>If whole is positive: result = whole × denominator + numerator</li>
-     * <li>If whole is negative: result = whole × denominator - numerator</li>
+     * <li>If {@code whole >= 0}: resulting numerator = {@code whole * denominator + numerator}</li>
+     * <li>If {@code whole < 0}: resulting numerator = {@code whole * denominator - numerator}</li>
      * </ul>
      *
      * <p><b>Usage Examples:</b></p>
@@ -686,17 +687,32 @@ public final class Fraction extends Number implements Comparable<Fraction>, Immu
             throw new ArithmeticException("The value must be finite and between Integer.MIN_VALUE and Integer.MAX_VALUE");
         }
         if (value == 0) {
-            return of(0, 1);
+            return ZERO;
         }
         // Work with the exact binary rational, so rounding near a midpoint cannot choose the wrong neighbor.
+        final double absValue = Math.abs(value);
+        // Any magnitude strictly below the midpoint 1 / (2 * MAX_DENOMINATOR) rounds to ZERO without allocating BigIntegers.
+        if (absValue <= Math.nextDown(0.5 / MAX_DENOMINATOR)) {
+            return ZERO;
+        }
         final int sign = value < 0 ? -1 : 1;
         final long numeratorLimit = sign < 0 ? -(long) Integer.MIN_VALUE : Integer.MAX_VALUE;
-        final long bits = Double.doubleToLongBits(Math.abs(value));
+        final long bits = Double.doubleToLongBits(absValue);
         final int encodedExponent = (int) ((bits >>> 52) & 0x7ff);
-        final long significand = (bits & ((1L << 52) - 1)) | (encodedExponent == 0 ? 0 : 1L << 52);
-        final int exponent = encodedExponent == 0 ? -1074 : encodedExponent - 1075;
-        final BigInteger originalNumerator = exponent >= 0 ? BigInteger.valueOf(significand).shiftLeft(exponent) : BigInteger.valueOf(significand);
-        final BigInteger originalDenominator = exponent >= 0 ? BigInteger.ONE : BigInteger.ONE.shiftLeft(-exponent);
+        long significand = (bits & ((1L << 52) - 1)) | (encodedExponent == 0 ? 0 : 1L << 52);
+        int exponent = encodedExponent == 0 ? -1074 : encodedExponent - 1075;
+        final int trailingZeros = Long.numberOfTrailingZeros(significand);
+        significand >>>= trailingZeros;
+        exponent += trailingZeros;
+        if (exponent >= 0) {
+            return new Fraction((int) (sign * (significand << exponent)), 1);
+        }
+        if (-exponent <= 13 && significand <= numeratorLimit) {
+            // significand is odd, so gcd(significand, 2^(-exponent)) == 1 and 2^(-exponent) <= 8192 <= MAX_DENOMINATOR.
+            return new Fraction((int) (sign * significand), 1 << -exponent);
+        }
+        final BigInteger originalNumerator = BigInteger.valueOf(significand);
+        final BigInteger originalDenominator = BigInteger.ONE.shiftLeft(-exponent);
         BigInteger numerator = originalNumerator;
         BigInteger denominator = originalDenominator;
         long p0 = 0, q0 = 1, p1 = 1, q1 = 0;
@@ -721,16 +737,17 @@ public final class Fraction extends Number implements Comparable<Fraction>, Immu
                         .subtract(originalDenominator.multiply(BigInteger.valueOf(p2)))
                         .abs();
                 final int comparison = error2.multiply(BigInteger.valueOf(q1)).compareTo(error1.multiply(BigInteger.valueOf(q2)));
+                // Convergents and semiconvergents satisfy |p_k * q_{k-1} - p_{k-1} * q_k| == 1, so they are already coprime.
                 if (comparison < 0 || (comparison == 0 && (q2 < q1 || (q2 == q1 && p2 < p1)))) {
-                    return of((int) (sign * p2), (int) q2, true);
+                    return p2 == 0 ? ZERO : new Fraction((int) (sign * p2), (int) q2);
                 }
-                return of((int) (sign * p1), (int) q1, true);
+                return p1 == 0 ? ZERO : new Fraction((int) (sign * p1), (int) q1);
             }
             final long coefficient = step[0].longValueExact();
             final long p2 = p0 + coefficient * p1;
             final long q2 = q0 + coefficient * q1;
             if (step[1].signum() == 0) {
-                return of((int) (sign * p2), (int) q2, true);
+                return p2 == 0 ? ZERO : new Fraction((int) (sign * p2), (int) q2);
             }
             p0 = p1;
             q0 = q1;
@@ -1144,19 +1161,8 @@ public final class Fraction extends Number implements Comparable<Fraction>, Immu
     }
 
     /**
-     * Gets the fraction as a {@code float} value by performing floating-point division.
-     * This calculates the decimal representation of the fraction.
-     *
-     * <p><b>Accuracy:</b> the quotient is computed as a {@code double} and narrowed once, which is
-     * {@link #doubleValue()} rounded to {@code float}. Both {@code int} terms are exact as
-     * {@code double}s and the {@code double} quotient is correctly rounded, so this is the nearest
-     * {@code float} to {@code doubleValue()}. It is <em>not</em> guaranteed to be the nearest
-     * {@code float} to the exact rational: the two successive roundings can land one ULP away when the
-     * exact value sits extremely close to a {@code float} midpoint (for example
-     * {@code Fraction.of(2125113837, 2125114027)}). Such cases are rare &mdash; none occurred in
-     * 200,000 uniformly random {@code int}/{@code int} pairs &mdash; but if exact rounding of the
-     * rational is required, use {@link #doubleValue()} or divide the terms with
-     * {@link java.math.BigDecimal}.</p>
+     * Returns the nearest {@code float} to the exact fraction. When the fraction is halfway
+     * between two representable values, the one with an even significand is returned.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1182,10 +1188,18 @@ public final class Fraction extends Number implements Comparable<Fraction>, Immu
      */
     @Override
     public float floatValue() {
-        // Divide in double and narrow once, rather than dividing two floats. Narrowing the terms first
-        // rounds each to 24-bit precision before the division, which loses up to ~2 ULPs and differed
-        // from the correctly rounded result for ~34% of uniformly random int/int pairs.
-        return (float) doubleValue();
+        final double quotient = doubleValue();
+        // Every nonzero int/int fraction is normal in binary32. Of the 29 fraction bits discarded
+        // in narrowing a binary64 value, exactly 100...0 indicates a binary32 midpoint.
+        if ((Double.doubleToRawLongBits(quotient) & 0x1fff_ffffL) == 0x1000_0000L) {
+            // Fused subtraction preserves the sign of the division residual. An actual tie
+            // uses the normal ties-to-even cast; a rounded midpoint must move toward the exact value.
+            final double residual = Math.fma(-quotient, denominator, numerator);
+            if (residual != 0) {
+                return (float) Math.nextAfter(quotient, Math.copySign(Double.POSITIVE_INFINITY, residual));
+            }
+        }
+        return (float) quotient;
     }
 
     /**
@@ -1545,8 +1559,8 @@ public final class Fraction extends Number implements Comparable<Fraction>, Immu
      * @param fraction the fraction to divide by (must not be {@code null} or zero)
      * @return the quotient, in reduced form; the shared {@link #ZERO} constant when this fraction is zero
      * @throws IllegalArgumentException if the fraction parameter is {@code null}.
-     * @throws ArithmeticException if the divisor fraction is zero or if the
-     *         calculation results in integer overflow
+     * @throws ArithmeticException if the divisor fraction is zero, or if the reduced result cannot be
+     *         represented with an int numerator and positive int denominator
      */
     public Fraction dividedBy(final Fraction fraction) throws IllegalArgumentException, ArithmeticException {
         if (fraction == null) {
@@ -1625,15 +1639,16 @@ public final class Fraction extends Number implements Comparable<Fraction>, Immu
      * @return a string representation in proper fraction format
      */
     public String toProperString() {
-        if (toProperString == null) {
+        String s = toProperString;
+        if (s == null) {
             if (numerator == 0) {
-                toProperString = "0";
+                s = "0";
             } else if (numerator == denominator) {
-                toProperString = "1";
+                s = "1";
             } else if (numerator < 0 && numerator == -denominator) {
                 // denominator is always > 0 (every factory moves the sign onto the numerator), so
                 // -denominator cannot overflow here.
-                toProperString = "-1";
+                s = "-1";
             } else if ((numerator > 0 ? -numerator : numerator) < -denominator) {
                 // note that we do the magnitude comparison test above with
                 // NEGATIVE (not positive) numbers, since negative numbers
@@ -1641,15 +1656,16 @@ public final class Fraction extends Number implements Comparable<Fraction>, Immu
                 // is handled incorrectly.
                 final int properNumerator = properNumerator();
                 if (properNumerator == 0) {
-                    toProperString = Integer.toString(properWhole());
+                    s = Integer.toString(properWhole());
                 } else {
-                    toProperString = String.valueOf(properWhole()) + ' ' + properNumerator + '/' + denominator;
+                    s = String.valueOf(properWhole()) + ' ' + properNumerator + '/' + denominator;
                 }
             } else {
-                toProperString = String.valueOf(numerator) + '/' + denominator;
+                s = String.valueOf(numerator) + '/' + denominator;
             }
+            toProperString = s;
         }
-        return toProperString;
+        return s;
     }
 
     /**
@@ -1787,12 +1803,15 @@ public final class Fraction extends Number implements Comparable<Fraction>, Immu
      */
     @Override
     public int hashCode() {
-        if (hashCode == 0) {
-            // hashcode update should be atomic.
-            final int h = 37 * (37 * 17 + numerator) + denominator;
-            hashCode = h == 0 ? 1 : h;
+        int h = hashCode;
+        if (h == 0) {
+            h = 37 * (37 * 17 + numerator) + denominator;
+            if (h == 0) {
+                h = 1;
+            }
+            hashCode = h;
         }
-        return hashCode;
+        return h;
     }
 
     /**
@@ -1815,10 +1834,12 @@ public final class Fraction extends Number implements Comparable<Fraction>, Immu
      */
     @Override
     public String toString() {
-        if (toString == null) {
-            toString = String.valueOf(numerator) + '/' + denominator;
+        String s = toString;
+        if (s == null) {
+            s = String.valueOf(numerator) + '/' + denominator;
+            toString = s;
         }
-        return toString;
+        return s;
     }
 
     /**

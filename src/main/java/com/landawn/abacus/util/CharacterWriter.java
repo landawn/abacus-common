@@ -55,6 +55,7 @@ import com.landawn.abacus.annotation.Internal;
 public abstract sealed class CharacterWriter extends BufferedWriter permits BufferedJsonWriter, BufferedXmlWriter, BufferedCsvWriter {
 
     private static final Class<?> NULL_WRITER_CLASS = Writer.nullWriter().getClass();
+    private static final char[] HEX_DIGITS = "0123456789abcdef".toCharArray();
 
     /**
      * Indicates whether writing can invoke application-defined destination code. Internal buffers and
@@ -89,6 +90,11 @@ public abstract sealed class CharacterWriter extends BufferedWriter permits Buff
      * @throws NullPointerException if {@code replacementsForChars} is {@code null}
      */
     CharacterWriter(final char[][] replacementsForChars) throws NullPointerException {
+        if (replacementsForChars == null) {
+            // BufferedWriter() acquired a pooled buffer in super(); return it before failing.
+            _reset();
+            throw new NullPointerException();
+        }
         this.replacementsForChars = replacementsForChars;
         lengthOfReplacementsForChars = replacementsForChars.length - 1;
     }
@@ -165,35 +171,9 @@ public abstract sealed class CharacterWriter extends BufferedWriter permits Buff
      */
     public void writeCharacter(final char[] cbuf) throws IOException, NullPointerException {
         ensureOpen();
+        N.requireNonNull(cbuf, cs.cbuf);
 
-        final int len = cbuf.length;
-
-        char ch = 0;
-        int i = 0;
-        int from = 0;
-
-        for (@SuppressWarnings("UnnecessaryLocalVariable")
-        final int end = len; i < end; i++) {
-            ch = cbuf[i];
-
-            //noinspection StatementWithEmptyBody
-            if ((ch > lengthOfReplacementsForChars) || (replacementsForChars[ch] == null)) {
-                // continue
-            } else {
-                if (i > from) {
-                    write(cbuf, from, i - from);
-                    from = i;
-                }
-
-                write(replacementsForChars[ch]);
-
-                from++;
-            }
-        }
-
-        if (i > from) {
-            write(cbuf, from, i - from);
-        }
+        writeCharacter(cbuf, 0, cbuf.length);
     }
 
     /**
@@ -225,30 +205,26 @@ public abstract sealed class CharacterWriter extends BufferedWriter permits Buff
             return;
         }
 
-        char ch = 0;
-        int i = off;
+        final char[][] replacements = replacementsForChars;
+        final int maxReplacementChar = lengthOfReplacementsForChars;
+        final int end = off + length;
         int from = off;
 
-        for (final int end = off + length; i < end; i++) {
-            ch = cbuf[i];
+        for (int i = off; i < end; i++) {
+            final char ch = cbuf[i];
 
-            //noinspection StatementWithEmptyBody
-            if ((ch > lengthOfReplacementsForChars) || (replacementsForChars[ch] == null)) {
-                // continue
-            } else {
+            if (ch <= maxReplacementChar && replacements[ch] != null) {
                 if (i > from) {
                     write(cbuf, from, i - from);
-                    from = i;
                 }
 
-                write(replacementsForChars[ch]);
-
-                from++;
+                write(replacements[ch]);
+                from = i + 1;
             }
         }
 
-        if (i > from) {
-            write(cbuf, from, i - from);
+        if (end > from) {
+            write(cbuf, from, end - from);
         }
     }
 
@@ -305,38 +281,42 @@ public abstract sealed class CharacterWriter extends BufferedWriter permits Buff
             ensureOpen();
             if (off < 0 || length < 0 || off > str.length() || length > str.length() - off) {
                 throw new IndexOutOfBoundsException();
+            } else if (length == 0) {
+                return;
             }
             // Scan only the requested range and write unescaped runs directly from the original String.
+            final char[][] replacements = replacementsForChars;
+            final int maxReplacementChar = lengthOfReplacementsForChars;
             final int end = off + length;
             int from = off;
             for (int i = off; i < end; i++) {
                 final char ch = str.charAt(i);
-                if (ch <= lengthOfReplacementsForChars && replacementsForChars[ch] != null) {
+                if (ch <= maxReplacementChar && replacements[ch] != null) {
                     if (i > from) {
-                        write(str, from, i - from);
+                        writeNonNull(str, from, i - from);
                     }
-                    write(replacementsForChars[ch]);
+                    write(replacements[ch]);
                     from = i + 1;
                 }
             }
             if (end > from) {
-                write(str, from, end - from);
+                writeNonNull(str, from, end - from);
             }
         }
     }
 
     /**
      * Converts a character code to an XML numeric character reference of the form
-     * {@code &#x...;} using lowercase hexadecimal digits.
+     * <code>&amp;#x...;</code> using lowercase hexadecimal digits.
      * The hexadecimal digits are not zero-padded, so the result has a variable length
-     * (e.g., {@code &#x1f;} rather than {@code &#x001f;}).
+     * (e.g., <code>&amp;#x1f;</code> rather than <code>&amp;#x001f;</code>).
      * Used for encoding control and non-printable characters in XML output.
      *
      * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * String hex = getHexString(0x1F);   // returns "&#x1f;"
-     * String hex2 = getHexString(0xA9);  // returns "&#xa9;"
-     * }</pre>
+     * <pre><code>
+     * String hex = getHexString(0x1F);   // returns "&amp;#x1f;"
+     * String hex2 = getHexString(0xA9);  // returns "&amp;#xa9;"
+     * </code></pre>
      *
      * @param ch the character code to convert
      * @return the XML numeric character reference for the given code
@@ -362,20 +342,19 @@ public abstract sealed class CharacterWriter extends BufferedWriter permits Buff
      * @return the JSON Unicode escape sequence (e.g., <code>&#92;u2028</code>)
      */
     static String getCharNum(final char ch) {
-        return String.format("\\u%04x", (int) ch);
+        return new String(new char[] { '\\', 'u', HEX_DIGITS[ch >>> 12], HEX_DIGITS[(ch >>> 8) & 15], HEX_DIGITS[(ch >>> 4) & 15], HEX_DIGITS[ch & 15] });
     }
 
     /** Writes a JSON Unicode escape without constructing a formatted String on the buffered path. */
     final void writeUnicodeEscape(final char ch) throws IOException {
         ensureOpen();
         final char[] chars = scalarBuffer();
-        final String digits = "0123456789abcdef";
         chars[0] = '\\';
         chars[1] = 'u';
-        chars[2] = digits.charAt(ch >>> 12);
-        chars[3] = digits.charAt(ch >>> 8 & 15);
-        chars[4] = digits.charAt(ch >>> 4 & 15);
-        chars[5] = digits.charAt(ch & 15);
+        chars[2] = HEX_DIGITS[ch >>> 12];
+        chars[3] = HEX_DIGITS[(ch >>> 8) & 15];
+        chars[4] = HEX_DIGITS[(ch >>> 4) & 15];
+        chars[5] = HEX_DIGITS[ch & 15];
         writeScalar(chars, 0, 6);
     }
 }

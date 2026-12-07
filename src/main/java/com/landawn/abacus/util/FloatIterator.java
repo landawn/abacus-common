@@ -14,6 +14,7 @@
 
 package com.landawn.abacus.util;
 
+import java.util.Arrays;
 import java.util.NoSuchElementException;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
@@ -80,6 +81,16 @@ public abstract class FloatIterator extends ImmutableIterator<Float> {
         @Override
         public float nextFloat() throws NoSuchElementException {
             throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+        }
+
+        @Override
+        public float[] toArray() {
+            return N.EMPTY_FLOAT_ARRAY;
+        }
+
+        @Override
+        public long count() {
+            return 0;
         }
     };
 
@@ -158,12 +169,21 @@ public abstract class FloatIterator extends ImmutableIterator<Float> {
             return EMPTY;
         }
 
-        return new FloatIterator() {
-            private int cursor = fromIndex;
+        // Named local class with explicit constructor parameters avoids synthetic val$ capture fields, allowing cleared fields to be GC'd.
+        final class ArrayIterator extends FloatIterator {
+            private float[] arr;
+            private int cursor;
+            private final int endIndex;
+
+            ArrayIterator(final float[] arr, final int startIndex, final int endIndex) {
+                this.arr = arr;
+                this.cursor = startIndex;
+                this.endIndex = endIndex;
+            }
 
             @Override
             public boolean hasNext() {
-                return cursor < toIndex;
+                return cursor < endIndex;
             }
 
             /**
@@ -172,32 +192,134 @@ public abstract class FloatIterator extends ImmutableIterator<Float> {
              */
             @Override
             public float nextFloat() throws NoSuchElementException {
-                if (cursor >= toIndex) {
+                if (cursor >= endIndex) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return a[cursor++];
+                final float result = arr[cursor++];
+                if (cursor >= endIndex) {
+                    arr = null;
+                }
+                return result;
+            }
+
+            @Override
+            public FloatIterator skip(final long n) throws IllegalArgumentException {
+                N.checkArgNotNegative(n, cs.n);
+
+                if (n == 0) {
+                    return this;
+                }
+
+                final ArrayIterator parent = this;
+
+                return new FloatIterator() {
+                    private long remaining = n;
+
+                    private void skipRemaining() {
+                        if (remaining > 0) {
+                            final int avail = parent.endIndex - parent.cursor;
+
+                            if (avail > 0) {
+                                final int toSkip = (int) Math.min(remaining, avail);
+                                parent.cursor += toSkip;
+                                remaining -= toSkip;
+
+                                if (parent.cursor >= parent.endIndex) {
+                                    parent.arr = null;
+                                }
+                            }
+                        }
+                    }
+
+                    @Override
+                    public boolean hasNext() {
+                        skipRemaining();
+                        return parent.hasNext();
+                    }
+
+                    @Override
+                    public float nextFloat() throws NoSuchElementException {
+                        skipRemaining();
+                        return parent.nextFloat();
+                    }
+
+                    @Override
+                    public float[] toArray() {
+                        skipRemaining();
+                        return parent.toArray();
+                    }
+
+                    @Override
+                    public FloatList toList() {
+                        skipRemaining();
+                        return parent.toList();
+                    }
+
+                    @Override
+                    public long count() {
+                        skipRemaining();
+                        return parent.count();
+                    }
+
+                    @Override
+                    public <E extends Exception> void foreachRemaining(final Throwables.FloatConsumer<E> action) throws IllegalArgumentException, E {
+                        N.checkArgNotNull(action, cs.action);
+                        skipRemaining();
+                        parent.foreachRemaining(action);
+                    }
+
+                    @Override
+                    public <E extends Exception> void foreachIndexed(final Throwables.IntFloatConsumer<E> action)
+                            throws IllegalArgumentException, IllegalStateException, E {
+                        N.checkArgNotNull(action, cs.action);
+                        skipRemaining();
+                        parent.foreachIndexed(action);
+                    }
+                };
             }
 
             @Override
             public float[] toArray() {
-                final float[] ret = N.copyOfRange(a, cursor, toIndex);
-                cursor = toIndex; // Mark as exhausted
+                if (cursor >= endIndex) {
+                    return N.EMPTY_FLOAT_ARRAY;
+                }
+
+                final float[] ret = N.copyOfRange(arr, cursor, endIndex);
+                cursor = endIndex;
+                arr = null;
                 return ret;
             }
 
             @Override
             public FloatList toList() {
-                final FloatList ret = FloatList.of(N.copyOfRange(a, cursor, toIndex));
-                cursor = toIndex; // Mark as exhausted
+                if (cursor >= endIndex) {
+                    return new FloatList();
+                }
+
+                final FloatList ret = FloatList.of(N.copyOfRange(arr, cursor, endIndex));
+                cursor = endIndex;
+                arr = null;
                 return ret;
             }
-        };
+
+            @Override
+            public long count() {
+                final int ret = endIndex - cursor;
+                cursor = endIndex;
+                arr = null;
+                return ret;
+            }
+        }
+
+        return new ArrayIterator(a, fromIndex, toIndex);
     }
 
     /**
      * Returns a {@code FloatIterator} whose underlying iterator is created lazily using the provided supplier.
-     * The supplier is invoked at most once, on the first traversal operation of the returned iterator.
+     * The supplier is invoked at most once, on the first traversal operation (such as {@code hasNext()},
+     * {@code nextFloat()}, {@code toArray()}, {@code toList()}, or {@code count()}) of the returned iterator.
+     * The supplier must not return {@code null}.
      * This allows for deferred and potentially expensive initialization of the iterator.
      *
      * <p><b>Usage Examples:</b></p>
@@ -211,8 +333,9 @@ public abstract class FloatIterator extends ImmutableIterator<Float> {
      *
      * <p>The returned iterator initializes its source on its first traversal operation. Its access methods
      * throw {@link IllegalStateException} if the supplier returns {@code null} or recursively accesses this
-     * iterator during initialization. The supplier is invoked at most once. Initialization exceptions and
-     * errors are cached and rethrown on later access, even if the supplier catches a recursive-access failure.</p>
+     * iterator during initialization. Initialization exceptions and
+     * errors, including a checked exception the supplier throws without declaring it, are cached and rethrown as
+     * they are on every later access, even if the supplier catches a recursive-access failure.</p>
      *
      * <p>The supplier must return a valid source distinct from this deferred iterator and must not create
      * a cycle through other delegating iterators. Returning this iterator directly throws a cached
@@ -248,9 +371,46 @@ public abstract class FloatIterator extends ImmutableIterator<Float> {
                 return iter.nextFloat();
             }
 
+            @Override
+            public float[] toArray() {
+                init();
+
+                return iter.toArray();
+            }
+
+            @Override
+            public FloatList toList() {
+                init();
+
+                return iter.toList();
+            }
+
+            @Override
+            public long count() {
+                init();
+
+                return iter.count();
+            }
+
+            @Override
+            public <E extends Exception> void foreachRemaining(final Throwables.FloatConsumer<E> action) throws IllegalArgumentException, E {
+                N.checkArgNotNull(action, cs.action);
+                init();
+                iter.foreachRemaining(action);
+            }
+
+            @Override
+            public <E extends Exception> void foreachIndexed(final Throwables.IntFloatConsumer<E> action)
+                    throws IllegalArgumentException, IllegalStateException, E {
+                N.checkArgNotNull(action, cs.action);
+                init();
+                iter.foreachIndexed(action);
+            }
+
             /**
              * @throws IllegalStateException if initialization of the deferred iterator returns {@code null} or recursively accesses this iterator
              */
+            @SuppressWarnings("removal") // ThreadDeath: a fatal error, as VirtualMachineError
             private void init() throws IllegalStateException {
                 if (!isInitialized) {
                     synchronized (this) {
@@ -275,9 +435,25 @@ public abstract class FloatIterator extends ImmutableIterator<Float> {
                                 if (iter == null) {
                                     throw new IllegalStateException("Iterator supplier returned null");
                                 }
-                            } catch (RuntimeException | Error e) {
+                            } catch (final Throwable e) { // review 2026-11-26: also cache a sneaky checked exception; catching only RuntimeException|Error left iter == null with no cached failure, so a 2nd call threw NPE
                                 if (initializationFailure == null) {
                                     initializationFailure = e;
+                                } else if (e != initializationFailure) {
+                                    // The supplier caught the recursive-access failure and then failed otherwise (review
+                                    // 2026-11-27): the first failure stays the cached one, with the later one suppressed on
+                                    // it - except a fatal error, which is never buried: it is cached and thrown instead, with
+                                    // the earlier failure suppressed on it.
+                                    if (e instanceof VirtualMachineError || e instanceof ThreadDeath) {
+                                        try {
+                                            e.addSuppressed(initializationFailure);
+                                        } catch (final Throwable ignored) { //NOSONAR
+                                            // Recording context must not replace the fatal error, even if it runs out of memory.
+                                        }
+
+                                        initializationFailure = e;
+                                    } else if (!Arrays.asList(initializationFailure.getSuppressed()).contains(e)) {
+                                        initializationFailure.addSuppressed(e);
+                                    }
                                 }
                             } finally {
                                 // A supplier can catch recursive-access failure and return a source.
@@ -294,13 +470,30 @@ public abstract class FloatIterator extends ImmutableIterator<Float> {
                     }
                 }
 
-                if (initializationFailure instanceof RuntimeException) {
-                    throw (RuntimeException) initializationFailure;
-                } else if (initializationFailure != null) {
-                    throw (Error) initializationFailure;
+                if (initializationFailure != null) {
+                    // review 2026-11-26: rethrow the cached failure as it is, including a sneaky checked exception.
+                    throw FloatIterator.<RuntimeException> rethrowDeferredFailure(initializationFailure);
                 }
             }
         };
+    }
+
+    /**
+     * Rethrows a failure cached by a {@link #defer(Supplier)} iterator as it is: the same {@code RuntimeException},
+     * {@code Error} or checked exception (one the supplier threw without declaring it) instance.
+     *
+     * <p>The declared {@code RuntimeException} return only lets call sites write {@code throw rethrowDeferredFailure(t);};
+     * this method never returns normally.</p>
+     *
+     * @param <X> the type the caller pretends {@code failure} has; erased, so nothing is checked at run time
+     * @param failure the cached failure; must not be {@code null}
+     * @return never returns
+     * @throws X always - {@code failure} itself
+     */
+    @SuppressWarnings("unchecked")
+    private static <X extends Throwable> RuntimeException rethrowDeferredFailure(final Throwable failure) throws X {
+        // review 2026-11-26: same as StreamBase.rethrowCachedFailure (package-private in util.stream, so not reachable here).
+        throw (X) failure;
     }
 
     /**
@@ -345,9 +538,19 @@ public abstract class FloatIterator extends ImmutableIterator<Float> {
      * returns {@code false}.
      *
      * <p>The {@code hasNext} supplier is called at most once per element; its result is cached
-     * until the next call to {@code nextFloat()}. Once {@code hasNext} has returned {@code false} the
+     * until {@code nextFloat()} produces an element. Once {@code hasNext} has returned {@code false} the
      * iterator is permanently exhausted: the condition is never re-evaluated, so the iterator does not
      * resume even if the state it inspects changes later.</p>
+     *
+     * <p><b>When {@code supplier} throws:</b> the answer of {@code hasNext} is cached until {@code nextFloat()} has
+     * produced an element, so the next call asks {@code supplier} again for the same slot without consulting
+     * {@code hasNext} again. That suits a stateful {@code hasNext} combined with a supplier that fails transiently.
+     * It also means that a supplier which advances a source of its own and then throws leaves {@code hasNext()}
+     * reporting {@code true} although that source may be exhausted, and a caller that swallows the exception and
+     * loops on {@code hasNext()} may never terminate: the failure of such a supplier should not be retried. This
+     * differs from {@link BiIterator#generate(java.util.function.BooleanSupplier, java.util.function.Consumer)} and
+     * {@link TriIterator#generate(java.util.function.BooleanSupplier, java.util.function.Consumer)}, where a failing
+     * call consumes the slot and {@code hasNext} is asked again.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -368,15 +571,28 @@ public abstract class FloatIterator extends ImmutableIterator<Float> {
         N.checkArgNotNull(hasNext, cs.hasNext);
         N.checkArgNotNull(supplier, cs.supplier);
 
-        return new FloatIterator() {
+        // Named local class with explicit constructor parameters avoids synthetic val$ capture fields, allowing cleared fields to be GC'd.
+        final class ConditionalGeneratorIterator extends FloatIterator {
+            private BooleanSupplier hasNextSupplier;
+            private FloatSupplier valueSupplier;
             private boolean hasNextCached = false;
             private boolean hasNextValue = false;
+
+            ConditionalGeneratorIterator(final BooleanSupplier hasNextSupplier, final FloatSupplier valueSupplier) {
+                this.hasNextSupplier = hasNextSupplier;
+                this.valueSupplier = valueSupplier;
+            }
 
             @Override
             public boolean hasNext() {
                 if (!hasNextCached) {
-                    hasNextValue = hasNext.getAsBoolean();
+                    hasNextValue = hasNextSupplier.getAsBoolean();
                     hasNextCached = true;
+
+                    if (!hasNextValue) {
+                        hasNextSupplier = null;
+                        valueSupplier = null;
+                    }
                 }
                 return hasNextValue;
             }
@@ -391,10 +607,16 @@ public abstract class FloatIterator extends ImmutableIterator<Float> {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
+                // Clear the cached flag only after the supplier produces a value, so a transient failure
+                // from supplier.getAsFloat() does not force a stateful hasNext predicate to run twice.
+                // (It used to be cleared first, which discarded the approved slot when the supplier threw.)
+                final float val = valueSupplier.getAsFloat();
                 hasNextCached = false;
-                return supplier.getAsFloat();
+                return val;
             }
-        };
+        }
+
+        return new ConditionalGeneratorIterator(hasNext, supplier);
     }
 
     /**
@@ -439,7 +661,7 @@ public abstract class FloatIterator extends ImmutableIterator<Float> {
      * If {@code n} is greater than the number of remaining elements, all elements are skipped
      * and the returned iterator will be empty.
      * The skipping is performed lazily when the returned iterator is first accessed.
-     * If {@code n} is zero, this iterator is returned unchanged.
+     * If {@code n} is zero or this iterator is {@link #EMPTY}, this iterator is returned unchanged.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -449,30 +671,41 @@ public abstract class FloatIterator extends ImmutableIterator<Float> {
      * }</pre>
      *
      * @param n the number of elements to skip; must be non-negative
-     * @return this iterator unchanged if {@code n == 0}, otherwise a new {@code FloatIterator}
+     * @return this iterator unchanged if {@code n == 0} or this iterator is {@link #EMPTY}, otherwise a new {@code FloatIterator}
      *         with the first {@code n} elements skipped
      * @throws IllegalArgumentException if {@code n} is negative.
      */
     public FloatIterator skip(final long n) throws IllegalArgumentException {
         N.checkArgNotNegative(n, cs.n);
 
-        if (n <= 0) {
+        if (n == 0 || this == EMPTY) {
             return this;
         }
 
         final FloatIterator iter = this;
 
         return new FloatIterator() {
-            private boolean skipped = false;
             private long remaining = n;
+
+            private boolean skipRemaining() {
+                while (remaining > 0) {
+                    if (!iter.hasNext()) {
+                        // Latch the skip once the source runs out (as r148 did): a source that reports more
+                        // elements later is not skipped again. Progress made before a throwing next() is kept.
+                        remaining = 0;
+                        return false;
+                    }
+
+                    iter.nextFloat();
+                    remaining--;
+                }
+
+                return true;
+            }
 
             @Override
             public boolean hasNext() {
-                if (!skipped) {
-                    skip();
-                }
-
-                return iter.hasNext();
+                return skipRemaining() && iter.hasNext();
             }
 
             /**
@@ -488,13 +721,50 @@ public abstract class FloatIterator extends ImmutableIterator<Float> {
                 return iter.nextFloat();
             }
 
-            private void skip() {
-                while (remaining > 0 && iter.hasNext()) {
-                    iter.nextFloat();
-                    remaining--;
+            @Override
+            public float[] toArray() {
+                if (!skipRemaining()) {
+                    return N.EMPTY_FLOAT_ARRAY;
                 }
 
-                skipped = true;
+                return iter.toArray();
+            }
+
+            @Override
+            public FloatList toList() {
+                if (!skipRemaining()) {
+                    return new FloatList();
+                }
+
+                return iter.toList();
+            }
+
+            @Override
+            public long count() {
+                if (!skipRemaining()) {
+                    return 0;
+                }
+
+                return iter.count();
+            }
+
+            @Override
+            public <E extends Exception> void foreachRemaining(final Throwables.FloatConsumer<E> action) throws IllegalArgumentException, E {
+                N.checkArgNotNull(action, cs.action);
+
+                if (skipRemaining()) {
+                    iter.foreachRemaining(action);
+                }
+            }
+
+            @Override
+            public <E extends Exception> void foreachIndexed(final Throwables.IntFloatConsumer<E> action)
+                    throws IllegalArgumentException, IllegalStateException, E {
+                N.checkArgNotNull(action, cs.action);
+
+                if (skipRemaining()) {
+                    iter.foreachIndexed(action);
+                }
             }
         };
     }
@@ -512,21 +782,26 @@ public abstract class FloatIterator extends ImmutableIterator<Float> {
      * }</pre>
      *
      * @param count the maximum number of elements to iterate; must be non-negative
-     * @return an empty iterator if {@code count == 0}, otherwise a new {@code FloatIterator}
+     * @return {@link #EMPTY} if {@code count == 0} or this iterator is {@link #EMPTY}, otherwise a new {@code FloatIterator}
      *         limited to at most {@code count} elements
      * @throws IllegalArgumentException if {@code count} is negative.
      */
     public FloatIterator limit(final long count) throws IllegalArgumentException {
         N.checkArgNotNegative(count, cs.count);
 
-        if (count == 0) {
+        if (count == 0 || this == EMPTY) {
             return FloatIterator.EMPTY;
         }
 
-        final FloatIterator iter = this;
+        // Named local class with explicit constructor parameters avoids synthetic val$ capture fields, allowing cleared fields to be GC'd.
+        final class LimitIterator extends FloatIterator {
+            private FloatIterator iter;
+            private long cnt;
 
-        return new FloatIterator() {
-            private long cnt = count;
+            LimitIterator(final FloatIterator iter, final long cnt) {
+                this.iter = iter;
+                this.cnt = cnt;
+            }
 
             @Override
             public boolean hasNext() {
@@ -544,15 +819,23 @@ public abstract class FloatIterator extends ImmutableIterator<Float> {
                 }
 
                 final float result = iter.nextFloat();
-                cnt--;
+                if (--cnt == 0) {
+                    iter = null;
+                }
                 return result;
             }
-        };
+        }
+
+        return new LimitIterator(this, count);
     }
 
     /**
      * Returns a new {@code FloatIterator} that only yields elements for which the given predicate
      * returns {@code true}. The filtering is performed lazily as elements are requested.
+     *
+     * <p>Exhaustion is latched: once {@code hasNext()} of the returned iterator has returned {@code false},
+     * it stays exhausted and this iterator is not polled again, even if this iterator would later yield
+     * more elements (for example a wrapped queue-backed iterator that is refilled after it ran dry).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -562,32 +845,50 @@ public abstract class FloatIterator extends ImmutableIterator<Float> {
      * }</pre>
      *
      * @param predicate the predicate used to test elements
-     * @return a new {@code FloatIterator} containing only elements that match the predicate
+     * @return {@link #EMPTY} if this iterator is {@link #EMPTY}, otherwise a new {@code FloatIterator} containing only elements that match the predicate
      * @throws IllegalArgumentException if {@code predicate} is {@code null}.
      */
     public FloatIterator filter(final FloatPredicate predicate) throws IllegalArgumentException {
         N.checkArgNotNull(predicate, cs.predicate);
 
-        final FloatIterator iter = this;
+        if (this == EMPTY) {
+            return EMPTY;
+        }
 
-        return new FloatIterator() {
-            private boolean hasNext = false;
+        // Named local class with explicit constructor parameters avoids synthetic val$ capture fields, allowing cleared fields to be GC'd.
+        final class FilterIterator extends FloatIterator {
+            private FloatIterator iter;
+            private FloatPredicate pred;
+            private boolean hasNextValue = false;
+            private boolean exhausted = false;
             private float next = 0;
+
+            FilterIterator(final FloatIterator iter, final FloatPredicate pred) {
+                this.iter = iter;
+                this.pred = pred;
+            }
 
             @Override
             public boolean hasNext() {
-                if (!hasNext) {
+                if (!hasNextValue && !exhausted) {
                     while (iter.hasNext()) {
                         next = iter.nextFloat();
 
-                        if (predicate.test(next)) {
-                            hasNext = true;
+                        if (pred.test(next)) {
+                            hasNextValue = true;
                             break;
                         }
                     }
+
+                    // Latch exhaustion and release upstream references once the source runs dry.
+                    if (!hasNextValue) {
+                        exhausted = true;
+                        iter = null;
+                        pred = null;
+                    }
                 }
 
-                return hasNext;
+                return hasNextValue;
             }
 
             /**
@@ -596,22 +897,24 @@ public abstract class FloatIterator extends ImmutableIterator<Float> {
              */
             @Override
             public float nextFloat() throws NoSuchElementException {
-                if (!hasNext && !hasNext()) {
+                if (!hasNextValue && !hasNext()) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                hasNext = false;
+                hasNextValue = false;
 
                 return next;
             }
-        };
+        }
+
+        return new FilterIterator(this, predicate);
     }
 
     /**
-     * Converts the remaining elements to a float array.
+     * Converts the remaining elements to a {@code float} array.
      *
      * <p>This method consumes the iterator. After calling this method, the iterator
-     * will be empty (hasNext() returns false). If the iterator is already empty,
+     * will be empty ({@code hasNext()} returns {@code false}). If the iterator is already empty,
      * returns an empty array.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -631,11 +934,11 @@ public abstract class FloatIterator extends ImmutableIterator<Float> {
     }
 
     /**
-     * Converts the remaining elements to a FloatList.
+     * Converts the remaining elements to a {@link FloatList}.
      *
      * <p>This method consumes the iterator. After calling this method, the iterator
-     * will be empty (hasNext() returns false). If the iterator is already empty,
-     * returns an empty FloatList.</p>
+     * will be empty ({@code hasNext()} returns {@code false}). If the iterator is already empty,
+     * returns an empty {@link FloatList}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -656,6 +959,35 @@ public abstract class FloatIterator extends ImmutableIterator<Float> {
         }
 
         return list;
+    }
+
+    /**
+     * Returns the number of remaining elements in this iterator.
+     * This method consumes all remaining elements without boxing overhead.
+     *
+     * <p><b>Warning:</b> This method consumes the iterator. After calling this method,
+     * the iterator will be exhausted and {@link #hasNext()} will return {@code false}.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * FloatIterator iter = FloatIterator.of(1.0f, 2.0f, 3.0f);
+     * iter.nextFloat();                // skips first element
+     * long remaining = iter.count();   // 2
+     * }</pre>
+     *
+     * @return the number of remaining elements; {@code 0} if the iterator is already exhausted
+     */
+    @Beta
+    @Override
+    public long count() {
+        long result = 0;
+
+        while (hasNext()) {
+            nextFloat();
+            result++;
+        }
+
+        return result;
     }
 
     /**
@@ -710,7 +1042,7 @@ public abstract class FloatIterator extends ImmutableIterator<Float> {
      * // Prints indices starting from 10, 11, 12...
      * }</pre>
      *
-     * <p>The returned iterator throws ArithmeticException when traversal would assign an index greater than Long.MAX_VALUE.</p>
+     * <p>The returned iterator throws {@link ArithmeticException} when traversal would assign an index greater than {@link Long#MAX_VALUE}.</p>
      *
      * @param startIndex the starting index value; must be non-negative
      * @return an {@code ObjIterator} of {@link IndexedFloat} objects with indices beginning at {@code startIndex}
@@ -719,6 +1051,10 @@ public abstract class FloatIterator extends ImmutableIterator<Float> {
     @Beta
     public ObjIterator<IndexedFloat> indexed(final long startIndex) throws IllegalArgumentException {
         N.checkArgNotNegative(startIndex, cs.startIndex);
+
+        if (this == EMPTY) {
+            return ObjIterator.empty();
+        }
 
         final FloatIterator iter = this;
 

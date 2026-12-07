@@ -15,6 +15,10 @@
 package com.landawn.abacus.http;
 
 import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
+import java.time.temporal.ChronoField;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.ConcurrentModificationException;
@@ -22,6 +26,7 @@ import java.util.Date;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -72,7 +77,27 @@ import com.landawn.abacus.util.cs;
  */
 public final class HttpHeaders {
 
-    static final char LF = Strings.LF.charAt(0);
+    // RFC 7231 IMF-fixdate formatter with fixed English text tables (immune to CLDR locale variations and zero-padded day-of-month).
+    private static final DateTimeFormatter HTTP_DATE_FORMATTER = new DateTimeFormatterBuilder()
+            .appendText(ChronoField.DAY_OF_WEEK, Map.of(1L, "Mon", 2L, "Tue", 3L, "Wed", 4L, "Thu", 5L, "Fri", 6L, "Sat", 7L, "Sun"))
+            .appendLiteral(", ")
+            .appendValue(ChronoField.DAY_OF_MONTH, 2)
+            .appendLiteral(' ')
+            .appendText(ChronoField.MONTH_OF_YEAR,
+                    Map.ofEntries(Map.entry(1L, "Jan"), Map.entry(2L, "Feb"), Map.entry(3L, "Mar"), Map.entry(4L, "Apr"), Map.entry(5L, "May"),
+                            Map.entry(6L, "Jun"), Map.entry(7L, "Jul"), Map.entry(8L, "Aug"), Map.entry(9L, "Sep"), Map.entry(10L, "Oct"),
+                            Map.entry(11L, "Nov"), Map.entry(12L, "Dec")))
+            .appendLiteral(' ')
+            .appendValue(ChronoField.YEAR, 4)
+            .appendLiteral(' ')
+            .appendValue(ChronoField.HOUR_OF_DAY, 2)
+            .appendLiteral(':')
+            .appendValue(ChronoField.MINUTE_OF_HOUR, 2)
+            .appendLiteral(':')
+            .appendValue(ChronoField.SECOND_OF_MINUTE, 2)
+            .appendLiteral(" GMT")
+            .toFormatter(Locale.US)
+            .withZone(ZoneOffset.UTC);
 
     /**
      * Standard HTTP header field names as defined in various RFCs.
@@ -645,6 +670,12 @@ public final class HttpHeaders {
      * case-insensitively; if the map contains case-duplicate names (e.g. both {@code "Accept"}
      * and {@code "accept"}), lookup results for those names are unspecified.</p>
      *
+     * <p><b>Note:</b> Setters that store non-{@code String} values (such as {@link #setContentLength(long)}
+     * or {@link #set(String, Object)} with a {@code List} or numeric value) write those {@code Object} values
+     * directly into the wrapped map. If you intend to mutate the returned {@code HttpHeaders} with non-{@code String}
+     * values, pass a {@code Map<String, Object>} (or use {@link #copyOf(Map)}) to avoid heap pollution or
+     * {@link ClassCastException}.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Map<String, String> map = new HashMap<>();
@@ -728,8 +759,10 @@ public final class HttpHeaders {
             return Strings.join((Collection<?>) headerValue, ", ");
         } else if (headerValue instanceof Date) {
             return HttpDate.format((Date) headerValue);
-        } else if (headerValue instanceof Instant) {
-            return HttpDate.format(new Date(((Instant) headerValue).toEpochMilli())); // NOSONAR
+        } else if (headerValue instanceof Instant instant) {
+            final long epochMilli = instant.toEpochMilli();
+            return epochMilli >= 0 && epochMilli <= HttpDate.MAX_DATE ? HTTP_DATE_FORMATTER.format(Instant.ofEpochMilli(epochMilli))
+                    : HttpDate.format(new Date(epochMilli)); // NOSONAR
         } else {
             return N.stringOf(headerValue);
         }
@@ -920,7 +953,9 @@ public final class HttpHeaders {
 
     /**
      * Sets the Authorization header with Basic authentication.
-     * The username and password are Base64-encoded as per the Basic authentication scheme.
+     * The username and password are joined with {@code ':'} and Base64-encoded using UTF-8 as per the Basic
+     * authentication scheme (a {@code null} {@code username} or {@code password} is rendered literally as
+     * {@code "null"} in {@code username + ":" + password}).
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1242,6 +1277,10 @@ public final class HttpHeaders {
     public HttpHeaders setAll(final Map<String, ?> m) throws IllegalArgumentException, UnsupportedOperationException, NullPointerException {
         N.checkArgNotNull(m, cs.m);
 
+        for (final String key : m.keySet()) {
+            N.checkArgNotNull(key, cs.name);
+        }
+
         for (final Map.Entry<String, ?> entry : m.entrySet()) {
             set(entry.getKey(), entry.getValue());
         }
@@ -1306,6 +1345,9 @@ public final class HttpHeaders {
 
     /**
      * Checks whether a header with the given name is present.
+     * The name is matched case-insensitively, as required by HTTP. Returns {@code true} even if the
+     * header is stored with a {@code null} value; a {@code null} {@code headerName} never matches
+     * and returns {@code false}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1314,7 +1356,7 @@ public final class HttpHeaders {
      * }
      * }</pre>
      *
-     * @param headerName The header name to check
+     * @param headerName The header name to check; a {@code null} name never matches
      * @return {@code true} if a header with the given name is present; {@code false} otherwise
      */
     public boolean containsHeader(final String headerName) {
@@ -1479,7 +1521,8 @@ public final class HttpHeaders {
     }
 
     private static Map<String, Object> newMutableCopyMap(final Map<String, ?> source) {
-        return source instanceof LinkedHashMap || source instanceof SortedMap ? new LinkedHashMap<>(source.size()) : new HashMap<>(source.size());
+        return source instanceof LinkedHashMap || source instanceof SortedMap ? LinkedHashMap.newLinkedHashMap(source.size())
+                : HashMap.newHashMap(source.size());
     }
 
     /**
@@ -1508,10 +1551,17 @@ public final class HttpHeaders {
         int hashCode = 0;
 
         for (int i = 0, len = value.length(); i < len;) {
-            final int codePoint = value.codePointAt(i);
-            final int foldedCodePoint = Character.toLowerCase(Character.toUpperCase(codePoint));
-            hashCode = 31 * hashCode + foldedCodePoint;
-            i += Character.charCount(codePoint);
+            final char ch = value.charAt(i);
+            if (ch < 128) {
+                hashCode = 31 * hashCode + (ch >= 'A' && ch <= 'Z' ? (ch | 0x20) : ch);
+                i++;
+            } else {
+                // Preserve String.equalsIgnoreCase folding (e.g. '\u0130' -> 'i') for non-ASCII characters.
+                final int codePoint = value.codePointAt(i);
+                final int foldedCodePoint = Character.toLowerCase(Character.toUpperCase(codePoint));
+                hashCode = 31 * hashCode + foldedCodePoint;
+                i += Character.charCount(codePoint);
+            }
         }
 
         return hashCode;
@@ -1537,6 +1587,52 @@ public final class HttpHeaders {
             return false;
         }
 
+        if (map.isEmpty()) {
+            return true;
+        }
+
+        // Two wrappers of the same map: equal, without iterating the map while looking keys up in it.
+        if (map == other.map) {
+            return true;
+        }
+
+        // Fast path for standard hash maps with matching header-name casing (avoids copying the entry set). The map
+        // that is looked up must be a plain HashMap: get() on an access-ordered LinkedHashMap reorders it (and, when the
+        // other side iterates a view of that same map, throws ConcurrentModificationException). The other side is only
+        // iterated, so a LinkedHashMap is fine there.
+        final Map<String, Object> iterated;
+        final Map<String, Object> lookedUp;
+
+        if (other.map.getClass() == HashMap.class && (map.getClass() == HashMap.class || map.getClass() == LinkedHashMap.class)) {
+            iterated = map;
+            lookedUp = other.map;
+        } else if (map.getClass() == HashMap.class && other.map.getClass() == LinkedHashMap.class) {
+            iterated = other.map;
+            lookedUp = map;
+        } else {
+            iterated = null;
+            lookedUp = null;
+        }
+
+        if (iterated != null) {
+            boolean exactMatch = true;
+
+            for (final Map.Entry<String, Object> entry : iterated.entrySet()) {
+                final String key = entry.getKey();
+                final Object val = entry.getValue();
+                final Object otherVal = lookedUp.get(key);
+
+                if (otherVal == null ? (val != null || !lookedUp.containsKey(key)) : !otherVal.equals(val)) {
+                    exactMatch = false;
+                    break;
+                }
+            }
+
+            if (exactMatch) {
+                return true;
+            }
+        }
+
         final List<Map.Entry<String, Object>> unmatched = new ArrayList<>(other.map.entrySet());
 
         for (final Map.Entry<String, Object> entry : map.entrySet()) {
@@ -1547,7 +1643,11 @@ public final class HttpHeaders {
 
                 if ((entry.getKey() == null ? candidate.getKey() == null : entry.getKey().equalsIgnoreCase(candidate.getKey()))
                         && Objects.equals(entry.getValue(), candidate.getValue())) {
-                    unmatched.remove(i);
+                    final int last = unmatched.size() - 1;
+                    if (i != last) {
+                        unmatched.set(i, unmatched.get(last));
+                    }
+                    unmatched.remove(last);
                     matched = true;
                     break;
                 }

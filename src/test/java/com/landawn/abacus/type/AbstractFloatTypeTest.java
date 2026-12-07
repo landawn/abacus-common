@@ -173,4 +173,43 @@ public class AbstractFloatTypeTest extends TestBase {
         assertTrue(Float.isInfinite(type.valueOf("InfinityL")));
         assertEquals(8f, type.valueOf("0x1p3L").floatValue());
     }
+
+    @Test
+    public void testValueOf_CharArray_EdgeCases() {
+        final Type<Float> primitiveFloatType = createType(float.class);
+
+        // Null and zero-length slices yield defaultValue()
+        assertNull(floatType.valueOf((char[]) null, 0, 0));
+        assertEquals(0.0f, primitiveFloatType.valueOf((char[]) null, 0, 0));
+        assertNull(floatType.valueOf(new char[0], 0, 0));
+        assertEquals(0.0f, primitiveFloatType.valueOf(new char[0], 0, 0));
+        assertNull(floatType.valueOf("123".toCharArray(), 2, 0));
+        assertEquals(0.0f, primitiveFloatType.valueOf("123".toCharArray(), 2, 0));
+
+        // Padded ASCII whitespace (<= ' ') is trimmed in-place
+        final char[] padded = "xx \t\n\r3.25 \t\r\n yy".toCharArray();
+        assertEquals(3.25f, floatType.valueOf(padded, 2, padded.length - 4));
+        assertEquals(3.25f, primitiveFloatType.valueOf(padded, 2, padded.length - 4));
+
+        // Control chars <= ' ' (e.g. NUL) and suffixes inside trimmed slice
+        final char[] withNulAndSuffix = "\0 42.5L \0".toCharArray();
+        assertEquals(42.5f, floatType.valueOf(withNulAndSuffix, 0, withNulAndSuffix.length));
+        assertEquals(Float.POSITIVE_INFINITY, floatType.valueOf("  Infinity  ".toCharArray(), 0, 12));
+
+        // Whitespace-only slices throw NumberFormatException("empty String")
+        final NumberFormatException nfe1 = assertThrows(NumberFormatException.class, () -> floatType.valueOf("   ".toCharArray(), 0, 3));
+        assertEquals("empty String", nfe1.getMessage());
+        final NumberFormatException nfe2 = assertThrows(NumberFormatException.class, () -> primitiveFloatType.valueOf("12\t \r\n34".toCharArray(), 2, 4));
+        assertEquals("empty String", nfe2.getMessage());
+
+        // Invalid token inside padded slice
+        assertThrows(NumberFormatException.class, () -> floatType.valueOf(" abc ".toCharArray(), 0, 5));
+
+        // Out-of-bounds slices throw IndexOutOfBoundsException
+        final char[] buf = "1.5".toCharArray();
+        assertThrows(IndexOutOfBoundsException.class, () -> floatType.valueOf(buf, -1, 2));
+        assertThrows(IndexOutOfBoundsException.class, () -> floatType.valueOf(buf, 0, -1));
+        assertThrows(IndexOutOfBoundsException.class, () -> floatType.valueOf(buf, 1, 3));
+        assertThrows(IndexOutOfBoundsException.class, () -> floatType.valueOf(buf, 4, 1));
+    }
 }

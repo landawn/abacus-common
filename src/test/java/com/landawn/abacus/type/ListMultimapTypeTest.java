@@ -73,4 +73,19 @@ public class ListMultimapTypeTest extends TestBase {
         org.junit.jupiter.api.Assertions.assertThrows(com.landawn.abacus.exception.ParsingException.class, () -> t.valueOf("{\"a\": [\"1\"]"));
     }
 
+    @Test
+    public void testStringOfUsesReadOnlyViewWithFullParity() {
+        final Type<com.landawn.abacus.util.ListMultimap<String, Integer>> t = TypeFactory.getType("ListMultimap<String, Integer>");
+        org.junit.jupiter.api.Assertions.assertNull(t.stringOf(null));
+
+        final com.landawn.abacus.util.ListMultimap<String, Integer> empty = com.landawn.abacus.util.N.newListMultimap();
+        org.junit.jupiter.api.Assertions.assertEquals("{}", t.stringOf(empty));
+
+        final com.landawn.abacus.util.ListMultimap<String, Integer> mm = com.landawn.abacus.util.N.newListMultimap();
+        mm.put("k1", 1);
+        mm.put("k1", 2);
+        mm.put("k2", 3);
+        org.junit.jupiter.api.Assertions.assertEquals("{\"k1\": [1, 2], \"k2\": [3]}", t.stringOf(mm));
+    }
+
 }

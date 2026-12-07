@@ -264,4 +264,97 @@ public class JsonHttpMessageConverterStructuredValueTest extends TestBase {
             return value;
         }
     }
+
+    @Test
+    public void customCharArrayBoxedCharArrayAndCharListSingleValuesEmitValidRfc8259JsonOnce() {
+        final CharArrayValue charArr = CharArrayValue.of(new char[] { 'a', '\'', '"', '\\', '\u03bb' });
+        final String charArrJson = write(charArr);
+        assertEquals("[\"a\", \"'\", \"\\\"\", \"\\\\\", \"\u03bb\"]", charArrJson);
+        assertEquals(1, charArr.calls, "@JsonXmlValue accessor must be invoked once per write");
+        assertArrayEquals(charArr.values, N.fromJson(charArrJson, char[].class));
+
+        final CharacterArrayValue boxedArr = CharacterArrayValue.of(new Character[] { 'x', null, '\'' });
+        final String boxedArrJson = write(boxedArr);
+        assertEquals("[\"x\", null, \"'\"]", boxedArrJson);
+        assertEquals(1, boxedArr.calls);
+        assertArrayEquals(boxedArr.values, N.fromJson(boxedArrJson, Character[].class));
+
+        final CharListValue charList = CharListValue.of(com.landawn.abacus.util.CharList.of('a', '\'', '"'));
+        final String charListJson = write(charList);
+        assertEquals("[\"a\", \"'\", \"\\\"\"]", charListJson);
+        assertEquals(1, charList.calls);
+        assertEquals(charList.values, N.fromJson(charListJson, com.landawn.abacus.util.CharList.class));
+    }
+
+    @Test
+    public void nonfiniteGuardAllowsLiteralsInStringsAndRejectsNonFiniteNumbers() {
+        final Map<String, String> literalStrings = new java.util.LinkedHashMap<>();
+        literalStrings.put("a", "NaN");
+        literalStrings.put("b", "Infinity");
+        literalStrings.put("c", "-Infinity");
+        assertEquals("{\"a\": \"NaN\", \"b\": \"Infinity\", \"c\": \"-Infinity\"}", write(literalStrings));
+        assertThrows(com.landawn.abacus.exception.ParsingException.class, () -> write(Map.of("v", Double.NaN)));
+        assertThrows(com.landawn.abacus.exception.ParsingException.class, () -> write(Map.of("v", Double.POSITIVE_INFINITY)));
+        assertThrows(com.landawn.abacus.exception.ParsingException.class, () -> write(Map.of("v", Float.NEGATIVE_INFINITY)));
+    }
+
+    public static final class CharArrayValue {
+        private final char[] values;
+        int calls;
+
+        private CharArrayValue(final char[] values) {
+            this.values = values;
+        }
+
+        @JsonXmlCreator
+        public static CharArrayValue of(final char[] values) {
+            return new CharArrayValue(values);
+        }
+
+        @JsonXmlValue
+        public char[] values() {
+            calls++;
+            return values;
+        }
+    }
+
+    public static final class CharacterArrayValue {
+        private final Character[] values;
+        int calls;
+
+        private CharacterArrayValue(final Character[] values) {
+            this.values = values;
+        }
+
+        @JsonXmlCreator
+        public static CharacterArrayValue of(final Character[] values) {
+            return new CharacterArrayValue(values);
+        }
+
+        @JsonXmlValue
+        public Character[] values() {
+            calls++;
+            return values;
+        }
+    }
+
+    public static final class CharListValue {
+        private final com.landawn.abacus.util.CharList values;
+        int calls;
+
+        private CharListValue(final com.landawn.abacus.util.CharList values) {
+            this.values = values;
+        }
+
+        @JsonXmlCreator
+        public static CharListValue of(final com.landawn.abacus.util.CharList values) {
+            return new CharListValue(values);
+        }
+
+        @JsonXmlValue
+        public com.landawn.abacus.util.CharList values() {
+            calls++;
+            return values;
+        }
+    }
 }

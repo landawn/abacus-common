@@ -14,30 +14,19 @@
 
 package com.landawn.abacus.type;
 
-import java.io.BufferedWriter;
 import java.io.IOException;
-import java.io.Writer;
-import java.math.BigDecimal;
 import java.util.AbstractMap;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicLong;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.parser.JsonDeserConfig;
-import com.landawn.abacus.parser.JsonSerConfig;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
-import com.landawn.abacus.parser.ParserUtil;
-import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.Clazz;
-import com.landawn.abacus.util.DateTimeFormat;
-import com.landawn.abacus.util.IOUtil;
 import com.landawn.abacus.util.ImmutableEntry;
-import com.landawn.abacus.util.MutableLong;
-import com.landawn.abacus.util.N;
-import com.landawn.abacus.util.Objectory;
 import com.landawn.abacus.util.SK;
 import com.landawn.abacus.util.Strings;
 
@@ -164,7 +153,7 @@ public class ImmutableMapEntryType<K, V> extends AbstractType<AbstractMap.Simple
      */
     @Override
     public String stringOf(final AbstractMap.SimpleImmutableEntry<K, V> x) throws RuntimeException {
-        return (x == null) ? null : Utils.jsonParser.serialize(N.asMap(x.getKey(), x.getValue()), Utils.jsc);
+        return (x == null) ? null : Utils.jsonParser.serialize(Collections.singletonMap(x.getKey(), x.getValue()), Utils.jsc);
     }
 
     /**
@@ -190,7 +179,7 @@ public class ImmutableMapEntryType<K, V> extends AbstractType<AbstractMap.Simple
     @MayReturnNull
     @Override
     public AbstractMap.SimpleImmutableEntry<K, V> valueOf(final String str) throws IllegalArgumentException, ParsingException, RuntimeException {
-        if (Strings.isEmpty(str) || Strings.isBlank(str) || "{}".equals(str)) {
+        if (Strings.isBlank(str) || "{}".equals(str)) {
             return null; // NOSONAR
         }
 
@@ -212,13 +201,12 @@ public class ImmutableMapEntryType<K, V> extends AbstractType<AbstractMap.Simple
      * The output format is a single-entry map (e.g., {@code {age:25}}).
      * {@link Writer} instances are wrapped in a buffered writer for better performance.
      * <p>
-     * The value is appended by its declared value type handler. When that declared type is {@code Object} the
-     * handler of the value's runtime class is used instead, exactly as
-     * {@link #serializeTo(CharacterWriter, AbstractMap.SimpleImmutableEntry, JsonXmlSerConfig)} does, so a map,
-     * collection or bean value keeps the {@code toString()}-style form rather than falling back to
-     * {@code ObjectType}'s JSON {@code stringOf}. The key keeps its declared handler, as it does in
-     * {@code serializeTo} for every declared key type other than {@code Object} and the other types served by the
-     * generic object handler (e.g. {@code Serializable}).
+     * Both the key and the value are appended by their declared type handlers. When a declared type is {@code Object}
+     * the handler of that entry half's runtime class is used instead via {@link AbstractTupleType#appendElement},
+     * matching {@link ImmutableMapType#appendTo} and
+     * {@link #serializeTo(CharacterWriter, AbstractMap.SimpleImmutableEntry, JsonXmlSerConfig)}, so a map, collection
+     * or bean key or value keeps the {@code toString()}-style form rather than falling back to {@code ObjectType}'s
+     * JSON {@code stringOf}.
      * <p>
      * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
      * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} produces the JSON/XML
@@ -243,44 +231,7 @@ public class ImmutableMapEntryType<K, V> extends AbstractType<AbstractMap.Simple
     @Override
     public void appendTo(final Appendable appendable, final AbstractMap.SimpleImmutableEntry<K, V> x)
             throws NullPointerException, IOException, RuntimeException {
-        if (x == null) {
-            appendable.append(NULL_STRING);
-        } else {
-            if (appendable instanceof Writer writer) {
-                final boolean isBufferedWriter = IOUtil.isBufferedWriter(writer);
-                final Writer bw = isBufferedWriter ? writer : Objectory.createBufferedWriter(writer);
-                Throwable failure = null;
-
-                try {
-                    bw.write(SK._BRACE_L);
-
-                    keyType.appendTo(bw, x.getKey());
-                    bw.write(SK._COLON);
-                    AbstractTupleType.appendElement(bw, valueType, x.getValue());
-
-                    bw.write(SK._BRACE_R);
-
-                    if (!isBufferedWriter) {
-                        bw.flush();
-                    }
-                } catch (final IOException | RuntimeException | Error e) {
-                    failure = e;
-                    throw e;
-                } finally {
-                    if (!isBufferedWriter) {
-                        Utils.recycle((BufferedWriter) bw, failure);
-                    }
-                }
-            } else {
-                appendable.append(SK._BRACE_L);
-
-                keyType.appendTo(appendable, x.getKey());
-                appendable.append(SK._COLON);
-                AbstractTupleType.appendElement(appendable, valueType, x.getValue());
-
-                appendable.append(SK._BRACE_R);
-            }
-        }
+        MapEntryType.appendEntry(appendable, x, keyType, valueType);
     }
 
     /**
@@ -293,6 +244,10 @@ public class ImmutableMapEntryType<K, V> extends AbstractType<AbstractMap.Simple
      * A key whose declared type is {@code Object} (a raw {@code SimpleImmutableEntry}) or another type served by the
      * generic object handler (e.g. {@code Serializable}) is quoted by the rule of its runtime class, as the JSON map
      * writer quotes every key of a {@code Map}.
+     * A key whose type is not serializable (a map, bean or collection key, e.g. {@code Map.ImmutableEntry<Map<String, Integer>, Integer>})
+     * is written as raw structure, like a value: the entry {@code ({a=1}, 2)} becomes {@code {{"a": 1}:2}}, as the JSON
+     * map writer writes the same key of a {@code Map}. This library reads it back, but it is not strict JSON (an object
+     * key must be a string), so a strict JSON reader rejects it.
      * Under a {@code JsonSerConfig}, a key whose text depends on {@code writeLongAsString} (a long key),
      * {@code writeBigDecimalAsPlain} (a {@code BigDecimal} key) or a {@code dateTimeFormat} other than
      * {@code LONG} (a date/time key) is written with that configured text, exactly as the JSON map writer writes the
@@ -300,7 +255,8 @@ public class ImmutableMapEntryType<K, V> extends AbstractType<AbstractMap.Simple
      * It is the streaming counterpart of {@code stringOf}
      * and is invoked by the JSON/XML serializers.
      * <p>
-     * The value is written by its <i>declared</i> type handler. For an {@code Object}-typed value slot
+     * The value is written by {@code AbstractTupleType.serializeSlot}, the same slot writer the Pair/Triple/Tuple
+     * and optional handlers use. For an {@code Object}-typed value slot
      * ({@code Map.ImmutableEntry<K, Object>}) that handler is the generic object type, which dispatches on the runtime
      * type of the value: a scalar keeps its JSON shape (an entry {@code ("k", 1)} is written as {@code {"k":1}} and
      * reads back as an {@code Integer}), a {@code Date}/temporal value honours the config's {@code DateTimeFormat},
@@ -308,6 +264,11 @@ public class ImmutableMapEntryType<K, V> extends AbstractType<AbstractMap.Simple
      * text under an XML config). The output therefore agrees with
      * {@link #stringOf(AbstractMap.SimpleImmutableEntry)}, which goes through the map serializer, and with a
      * {@code Map<K, Object>} property holding the same value.
+     * <p>
+     * Map-key quoting: an enum key is always written as a quoted JSON string (its name, or its ordinal for an
+     * {@code ORDINAL} enum type) unless the config is a {@code JsonSerConfig} with {@code quoteMapKey == false}. On a
+     * non-JSON writer (an XML config), a string key is first JSON-escaped and then XML-escaped, so the XML-decoded text
+     * is valid JSON; the value slot is written by its own handler and is not JSON-escaped the same way.
      * <p>
      * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and escaped),
      * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
@@ -323,97 +284,7 @@ public class ImmutableMapEntryType<K, V> extends AbstractType<AbstractMap.Simple
     @Override
     public void serializeTo(final CharacterWriter writer, final AbstractMap.SimpleImmutableEntry<K, V> x, final JsonXmlSerConfig<?> config)
             throws NullPointerException, IOException, RuntimeException {
-        if (x == null) {
-            writer.write(NULL_CHAR_ARRAY);
-        } else {
-            writer.write(SK._BRACE_L);
-
-            serializeKey(writer, x.getKey(), config);
-            writer.write(SK._COLON);
-            // The same slot writer the Pair/Triple/Tuple/optional handlers use: a declared handler that is not
-            // serializable (a map, bean or collection value type) would quote its whole JSON rendering as one string,
-            // which disagrees with this type's own stringOf and with a Map<K, V> property holding the same value.
-            AbstractTupleType.serializeSlot(writer, valueType, x.getValue(), config);
-
-            writer.write(SK._BRACE_R);
-        }
-    }
-
-    /**
-     * @throws IOException if writing the serialized key to the JSON writer fails
-     */
-    @SuppressWarnings("unchecked")
-    private void serializeKey(final CharacterWriter writer, final K key, final JsonXmlSerConfig<?> config) throws IOException {
-        final boolean isQuoteMapKey = config instanceof JsonSerConfig jsonConfig ? jsonConfig.isQuoteMapKey() : config != null;
-
-        if (key == null) {
-            if (isQuoteMapKey) {
-                writer.write(SK._DOUBLE_QUOTE);
-                writer.write(NULL_CHAR_ARRAY);
-                writer.write(SK._DOUBLE_QUOTE);
-            } else {
-                writer.write(NULL_CHAR_ARRAY);
-            }
-            return;
-        }
-
-        // An Object-typed key (a raw entry) is judged by its runtime handler, as the JSON map writer judges every key:
-        // the generic object handler is not serializable, so the key would otherwise be written in its value form (an
-        // unquoted 5, a bare string under a null config) and the map-key quoting rule would never apply.
-        final Type<Object> effectiveKeyType = keyType.isObject() ? Type.of(key.getClass()) : (Type<Object>) keyType;
-
-        if (effectiveKeyType.isSerializable() && !(effectiveKeyType.isArray() || effectiveKeyType.isCollection() || effectiveKeyType.javaType().isEnum())) {
-            if (config instanceof JsonSerConfig jsonConfig && isConfigSensitiveKey(effectiveKeyType, jsonConfig)) {
-                // Same rule as the JSON map writer: a key whose text depends on writeLongAsString, writeBigDecimalAsPlain
-                // or a textual dateTimeFormat is written with its value-side text, so an entry key agrees with the
-                // same key in a Map (stringOf would, for example, drop the milliseconds of a java.util.Date key).
-                serializeKeyWithConfig(writer, key, effectiveKeyType, jsonConfig, isQuoteMapKey);
-            } else if (isQuoteMapKey || !(effectiveKeyType.isNumber() || effectiveKeyType.isBoolean())) {
-                writer.write(SK._DOUBLE_QUOTE);
-                writer.writeCharacter(effectiveKeyType.stringOf(key));
-                writer.write(SK._DOUBLE_QUOTE);
-            } else {
-                writer.writeCharacter(effectiveKeyType.stringOf(key));
-            }
-        } else {
-            keyType.serializeTo(writer, key, config);
-        }
-    }
-
-    private static boolean isConfigSensitiveKey(final Type<?> keyType, final JsonSerConfig config) {
-        final Class<?> keyClass = keyType.javaType();
-
-        return (config.isWriteLongAsString() && (keyType.isLong() || AtomicLong.class.equals(keyClass) || MutableLong.class.equals(keyClass))) //
-                || (config.isWriteBigDecimalAsPlain() && BigDecimal.class.equals(keyClass)) //
-                || (config.getDateTimeFormat() != DateTimeFormat.LONG
-                        && (keyType.isDate() || keyType.isCalendar() || keyType.isTemporal() || keyType.isJodaDateTime()));
-    }
-
-    /**
-     * @throws IOException if writing the serialized key to the JSON writer fails
-     */
-    private static void serializeKeyWithConfig(final CharacterWriter writer, final Object key, final Type<Object> keyType, final JsonSerConfig config,
-            final boolean isQuoteMapKey) throws IOException {
-        final BufferedJsonWriter keyWriter = Objectory.createBufferedJsonWriter();
-        String keyText = null;
-
-        try {
-            keyType.serializeTo(keyWriter, key, config);
-            keyText = keyWriter.toString();
-        } finally {
-            Objectory.recycle(keyWriter);
-        }
-
-        if (ParserUtil.isQuoted(keyText, config)) {
-            // Already quoted and escaped by the key's type handler.
-            writer.write(keyText);
-        } else if (isQuoteMapKey || !(keyType.isNumber() || keyType.isBoolean())) {
-            writer.write(SK._DOUBLE_QUOTE);
-            writer.writeCharacter(keyText);
-            writer.write(SK._DOUBLE_QUOTE);
-        } else {
-            writer.writeCharacter(keyText);
-        }
+        MapEntryType.serializeEntry(writer, x, keyType, valueType, config);
     }
 
     /**

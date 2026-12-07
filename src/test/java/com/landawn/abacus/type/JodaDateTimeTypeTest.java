@@ -318,4 +318,16 @@ public class JodaDateTimeTypeTest extends TestBase {
         assertEquals("CustomJodaDateTime", type.name());
         assertTrue(type.javaType() == DateTime.class);
     }
+
+    @Test
+    public void testValueOfObjectAcceptsCalendarAndOutOfRangeReadableInstantDirectly() {
+        final java.util.Calendar cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC"));
+        cal.setTimeInMillis(1703502645123L);
+        assertEquals(1703502645123L, dateTimeType.valueOf((Object) cal).getMillis());
+
+        final MutableDateTime year10000 = new MutableDateTime(10000, 1, 1, 0, 0, 0, 0, DateTimeZone.UTC);
+        final DateTime converted = dateTimeType.valueOf((Object) year10000);
+        assertEquals(year10000.getMillis(), converted.getMillis());
+        assertEquals(DateTimeZone.UTC, converted.getZone());
+    }
 }

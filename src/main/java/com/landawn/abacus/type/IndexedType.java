@@ -14,17 +14,23 @@
 
 package com.landawn.abacus.type;
 
+import java.io.BufferedWriter;
 import java.io.IOException;
+import java.io.Writer;
 import java.util.List;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.ParsingException;
+import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
+import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.EscapeUtil;
+import com.landawn.abacus.util.IOUtil;
 import com.landawn.abacus.util.Indexed;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.Objectory;
 import com.landawn.abacus.util.SK;
 import com.landawn.abacus.util.Strings;
 
@@ -40,14 +46,17 @@ import com.landawn.abacus.util.Strings;
 @SuppressWarnings("java:S2160")
 public class IndexedType<T> extends AbstractType<Indexed<T>> {
 
-    private final String declaringName;
+    private static final Type<Long> LONG_TYPE = TypeFactory.getType(Long.class);
 
-    @SuppressWarnings("rawtypes")
-    private final Class<Indexed<T>> typeClass = (Class) Indexed.class; //NOSONAR
+    private static final Type<String> STR_TYPE = TypeFactory.getType(String.class);
+
+    private final String declaringName;
 
     private final Type<T> valueType;
 
     private final List<Type<?>> parameterTypes;
+
+    private final List<Type<?>> parseTypes;
 
     /**
      * Package-private constructor for IndexedType.
@@ -57,11 +66,16 @@ public class IndexedType<T> extends AbstractType<Indexed<T>> {
      * @throws IllegalArgumentException if a supplied type name is {@code null}, blank, or structurally invalid.
      */
     IndexedType(final String valueTypeName) throws IllegalArgumentException {
-        super(getTypeName(valueTypeName, false));
+        this(TypeFactory.getType(valueTypeName));
+    }
 
-        declaringName = getTypeName(valueTypeName, true);
-        valueType = TypeFactory.getType(valueTypeName);
+    private IndexedType(final Type<T> valueType) {
+        super(ClassUtil.getCanonicalClassName(Indexed.class) + SK.LESS_THAN + valueType.name() + SK.GREATER_THAN);
+
+        declaringName = ClassUtil.getSimpleClassName(Indexed.class) + SK.LESS_THAN + valueType.declaringName() + SK.GREATER_THAN;
+        this.valueType = valueType;
         parameterTypes = List.of(valueType);
+        parseTypes = List.of(STR_TYPE, valueType);
     }
 
     /**
@@ -81,9 +95,10 @@ public class IndexedType<T> extends AbstractType<Indexed<T>> {
      *
      * @return the Class object for Indexed
      */
+    @SuppressWarnings({ "rawtypes", "unchecked" })
     @Override
     public Class<Indexed<T>> javaType() {
-        return typeClass;
+        return (Class) Indexed.class;
     }
 
     /**
@@ -110,6 +125,9 @@ public class IndexedType<T> extends AbstractType<Indexed<T>> {
 
     /**
      * Serializes an {@link Indexed} object to its JSON array representation ({@code [index, value]}).
+     * The value is serialized by the declared value type handler (or the value's runtime type handler when the
+     * declared value type is {@code Object}), delegating to {@link #serializeTo(CharacterWriter, Indexed, JsonXmlSerConfig)};
+     * an {@code Indexed<BooleanInt>} holding {@code (3, true)} is therefore {@code [3, "1"]}.
      *
      * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
      * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
@@ -125,7 +143,30 @@ public class IndexedType<T> extends AbstractType<Indexed<T>> {
      */
     @Override
     public String stringOf(final Indexed<T> x) throws RuntimeException {
-        return (x == null) ? null : Utils.jsonParser.serialize(N.asArray(x.longIndex(), x.value()), Utils.jsc);
+        if (x == null) {
+            return null;
+        }
+
+        final BufferedJsonWriter bw = Objectory.createBufferedJsonWriter();
+        Throwable failure = null;
+
+        try {
+            // Behaviour change (the same as PairType, TripleType and TimedType): this used to serialize [index, value] with
+            // the JSON parser, i.e. the value by the handler of its runtime class. serializeTo writes the value with its
+            // declared handler (runtime class only for an Object slot), so an Indexed<BooleanInt> holding (3, true) is now
+            // [3, "1"] instead of [3, true], agreeing with serializeTo and valueOf(String).
+            serializeTo(bw, x, Utils.jsc);
+
+            return bw.toString();
+        } catch (final IOException e) {
+            failure = e;
+            throw new UncheckedIOException(e);
+        } catch (final RuntimeException | Error e) {
+            failure = e;
+            throw e;
+        } finally {
+            Utils.recycle(bw, failure);
+        }
     }
 
     /**
@@ -153,7 +194,7 @@ public class IndexedType<T> extends AbstractType<Indexed<T>> {
      * @throws ParsingException if the value token is not valid JSON for the declared value type
      * @throws NumberFormatException if the index slot is not an integer literal (fractional or scientific notation, or an
      *         empty or blank string), or a value token cannot be converted to the declared value type
-     * @throws ArithmeticException if the index does not fit in a {@code long}
+     * @throws ArithmeticException if the index does not fit in a {@code long}, or a numeric value token is outside the range accepted by the declared value type
      * @see #valueOf(Object)
      * @see #stringOf(Indexed)
      */
@@ -166,14 +207,14 @@ public class IndexedType<T> extends AbstractType<Indexed<T>> {
         }
 
         // Keep the decoded metadata text: ordinary numeric payload coercion may truncate a fraction.
-        final Object[] a = Utils.parseTupleElements(str, name(), List.of(TypeFactory.getType(String.class), valueType));
+        final Object[] a = Utils.parseTupleElements(str, name(), parseTypes);
 
         // Only a JSON null index means zero; the Long parser would read "" as null (blank text gets the same message here).
         if (a[0] != null && Strings.isBlank((String) a[0])) {
             throw new NumberFormatException("Index of " + name() + " must be an integer, but was: \"" + EscapeUtil.escapeJava((String) a[0]) + "\"");
         }
 
-        final Long parsedIndex = (Long) TypeFactory.getType(Long.class).valueOf((String) a[0]);
+        final Long parsedIndex = LONG_TYPE.valueOf((String) a[0]);
         final long index = parsedIndex == null ? 0 : parsedIndex;
         final T value = (T) a[1];
 
@@ -213,6 +254,39 @@ public class IndexedType<T> extends AbstractType<Indexed<T>> {
     public void appendTo(final Appendable appendable, final Indexed<T> x) throws NullPointerException, IOException, RuntimeException {
         if (x == null) {
             appendable.append(NULL_STRING);
+        } else if (appendable instanceof Writer writer) {
+            final boolean isBufferedWriter = IOUtil.isBufferedWriter(writer);
+            final Writer bw = isBufferedWriter ? writer : Objectory.createBufferedWriter(writer); //NOSONAR
+            Throwable failure = null;
+
+            try {
+                bw.write(SK._BRACKET_L);
+
+                bw.write(N.stringOf(x.longIndex()));
+                bw.write(ELEMENT_SEPARATOR_CHAR_ARRAY);
+                AbstractTupleType.appendElement(bw, valueType, x.value());
+
+                bw.write(SK._BRACKET_R);
+
+                if (!isBufferedWriter) {
+                    bw.flush();
+                }
+            } catch (final IOException | RuntimeException | Error e) {
+                failure = e;
+                throw e;
+            } finally {
+                if (!isBufferedWriter) {
+                    Utils.recycle((BufferedWriter) bw, failure);
+                }
+            }
+        } else if (appendable instanceof StringBuilder sb) {
+            sb.append(SK._BRACKET_L);
+
+            sb.append(x.longIndex());
+            sb.append(ELEMENT_SEPARATOR);
+            AbstractTupleType.appendElement(sb, valueType, x.value());
+
+            sb.append(SK._BRACKET_R);
         } else {
             appendable.append(SK._BRACKET_L);
 
@@ -238,8 +312,11 @@ public class IndexedType<T> extends AbstractType<Indexed<T>> {
      * ({@code ["7", "v"]}) so indexes beyond 2<sup>53</sup> survive JavaScript consumers; {@link #valueOf(String)}
      * accepts the quoted form. The value slot is written by its declared type handler; when the declared value type is
      * {@code Object} the handler of the value's runtime class is used instead, and a value whose handler is not
-     * {@linkplain Type#isSerializable() serializable} (bean, map, {@code List<Object>}) is written as embedded JSON
-     * under a {@code JsonSerConfig} rather than as a quoted JSON string. A {@code null} value is written by its declared
+     * {@linkplain Type#isSerializable() serializable} delegates via
+     * {@code AbstractTupleType.serializeSlot(CharacterWriter, Type, Object, JsonXmlSerConfig)} (writing compact embedded
+     * JSON under {@code JsonSerConfig}, character-escaped embedded JSON using XML defaults under {@code XmlSerConfig},
+     * and escaped {@code stringOf} text otherwise; {@link SerializationType#UNKNOWN} handlers keep their own
+     * {@code serializeTo} form). A {@code null} value is written by its declared
      * handler, so that handler's null-substitution flags apply.
      * <p>
      * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and escaped),

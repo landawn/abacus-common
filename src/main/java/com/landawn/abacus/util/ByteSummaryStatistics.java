@@ -29,9 +29,11 @@ import com.landawn.abacus.util.function.ByteConsumer;
  * proper synchronization or thread-safe alternatives should be used.</p>
  *
  * <p>Values are treated as <b>signed</b> bytes throughout: {@code accept((byte) 200)} records {@code -56}.
- * {@link #getMin()} and {@link #getMax()} are {@code byte}s and therefore always lie in -128..127; so does
- * {@link #getAverage()} for a statistic built only from {@link #accept(byte)} calls and
- * {@link #combine(ByteSummaryStatistics)} of such statistics, while {@link #getSum()} is the {@code long}
+ * {@link #getMin()} and {@link #getMax()} are {@code byte}s and therefore always lie in -128..127; so does the
+ * exact mathematical mean for a statistic built only from {@link #accept(byte)} calls and
+ * {@link #combine(ByteSummaryStatistics)} of such statistics (though IEEE-754 rounding of
+ * {@code (double) sum / count} when {@code count > 2^53} can push {@link #getAverage()} slightly past an
+ * endpoint, e.g. {@code 127.00000000000001}), while {@link #getSum()} is the {@code long}
  * total of those signed values and may fall outside that range. The
  * {@linkplain #ByteSummaryStatistics(long, byte, byte, long) four-argument constructor} does not cross-check
  * {@code sum} against {@code count}, so a statistic created that way can report any {@code double} average. To

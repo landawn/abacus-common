@@ -15,8 +15,6 @@
 package com.landawn.abacus.util;
 
 import java.util.Calendar;
-import java.util.HashMap;
-import java.util.Map;
 
 /**
  * An enumeration representing the various calendar fields used for date and time manipulation.
@@ -159,12 +157,25 @@ public enum CalendarField {
      */
     YEAR(Calendar.YEAR);
 
-    private static final Map<Integer, CalendarField> m = new HashMap<>();
+    private static final CalendarField[] VALUE_MAP;
 
     static {
-        for (final CalendarField value : CalendarField.values()) {
-            m.put(value.value, value);
+        final CalendarField[] fields = CalendarField.values();
+        int maxValue = 0;
+
+        for (final CalendarField field : fields) {
+            if (field.value > maxValue) {
+                maxValue = field.value;
+            }
         }
+
+        final CalendarField[] map = new CalendarField[maxValue + 1];
+
+        for (final CalendarField field : fields) {
+            map[field.value] = field;
+        }
+
+        VALUE_MAP = map;
     }
 
     private final int value;
@@ -190,7 +201,7 @@ public enum CalendarField {
      *   <li>{@link Calendar#SECOND} - maps to {@link #SECOND}</li>
      *   <li>{@link Calendar#MINUTE} - maps to {@link #MINUTE}</li>
      *   <li>{@link Calendar#HOUR_OF_DAY} - maps to {@link #HOUR_OF_DAY}</li>
-     *   <li>{@link Calendar#DAY_OF_MONTH} - maps to {@link #DAY_OF_MONTH}</li>
+     *   <li>{@link Calendar#DAY_OF_MONTH} (and {@link Calendar#DATE}) - maps to {@link #DAY_OF_MONTH}</li>
      *   <li>{@link Calendar#WEEK_OF_YEAR} - maps to {@link #WEEK_OF_YEAR}</li>
      *   <li>{@link Calendar#MONTH} - maps to {@link #MONTH}</li>
      *   <li>{@link Calendar#YEAR} - maps to {@link #YEAR}</li>
@@ -221,7 +232,7 @@ public enum CalendarField {
      * @see #valueOf(int)
      */
     public static CalendarField of(final int intValue) throws IllegalArgumentException {
-        final CalendarField result = m.get(intValue);
+        final CalendarField result = intValue >= 0 && intValue < VALUE_MAP.length ? VALUE_MAP[intValue] : null;
 
         if (result == null) {
             throw new IllegalArgumentException("No defined CalendarField mapping to value: " + intValue);
@@ -295,6 +306,25 @@ public enum CalendarField {
      * @see #of(int)
      */
     public int value() {
+        return value;
+    }
+
+    /**
+     * Returns the {@link Calendar} field constant integer for this {@code CalendarField},
+     * matching {@link #value()} and enabling {@link EnumType#CODE} serialization across numeric
+     * enums in {@code com.landawn.abacus.util}.
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * int monthCode = CalendarField.MONTH.intValue();   // returns Calendar.MONTH (2)
+     * CalendarField restored = CalendarField.of(monthCode);
+     * }</pre>
+     *
+     * @return the {@link Calendar} field constant integer corresponding to this enum constant
+     * @see #value()
+     * @see #of(int)
+     */
+    public int intValue() {
         return value;
     }
 }

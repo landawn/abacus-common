@@ -2795,4 +2795,155 @@ public class FuturesTest extends TestBase {
         final String result = composed.get(5, TimeUnit.SECONDS);
         assertEquals("3|" + f2.toString(), result);
     }
+
+    @Test
+    @Timeout(10)
+    public void testMaxTimeoutDoesNotOverflowRemainingNanos() throws Exception {
+        final CompletableFuture<Integer> f1 = CompletableFuture.completedFuture(10);
+        final CompletableFuture<Integer> f2 = CompletableFuture.completedFuture(20);
+
+        assertEquals(Arrays.asList(10, 20), Futures.allOf(f1, f2).get(Long.MAX_VALUE, TimeUnit.DAYS));
+        assertEquals(Integer.valueOf(10), Futures.anyOf(f1, f2).get(Long.MAX_VALUE, TimeUnit.DAYS));
+        assertEquals(Integer.valueOf(30), Futures.compose(f1, f2, (a, b) -> a.get() + b.get()).get(Long.MAX_VALUE, TimeUnit.DAYS));
+
+        final ObjIterator<Integer> it = Futures.iterate(Arrays.asList(f1, f2), Long.MAX_VALUE, TimeUnit.NANOSECONDS);
+        final List<Integer> collected = new ArrayList<>();
+        while (it.hasNext()) {
+            collected.add(it.next());
+        }
+        Collections.sort(collected);
+        assertEquals(Arrays.asList(10, 20), collected);
+    }
+
+    @Test
+    @Timeout(10)
+    public void testAnyOfIsDoneWithPartialFailureAndPendingInput() {
+        final IllegalStateException firstFailure = new IllegalStateException("first failed");
+        final IllegalArgumentException secondFailure = new IllegalArgumentException("second failed");
+        final CompletableFuture<String> failed = CompletableFuture.failedFuture(firstFailure);
+        final CompletableFuture<String> pending = new CompletableFuture<>();
+
+        final ContinuableFuture<String> any = Futures.anyOf(failed, pending);
+        assertFalse(any.isDone());
+
+        pending.completeExceptionally(secondFailure);
+        assertTrue(any.isDone());
+
+        final ExecutionException thrown = assertThrows(ExecutionException.class, any::get);
+        Assertions.assertSame(firstFailure, thrown.getCause());
+        assertEquals(1, thrown.getCause().getSuppressed().length);
+        Assertions.assertSame(secondFailure, thrown.getCause().getSuppressed()[0]);
+    }
+
+    @Test
+    public void testDuplicateHandleCancelPostCompletionAnyOfCancelAndIterateInterruptedWorker() throws Exception {
+        // 1. Duplicate Future handles in allOf / anyOf (<= 8 linear scan and > 8 IdentityHashMap paths) still return true on cancel.
+        final java.util.concurrent.CompletableFuture<String> pendingSmall = new java.util.concurrent.CompletableFuture<>();
+        final ContinuableFuture<List<String>> allDupSmall = Futures.allOf(Arrays.asList(pendingSmall, pendingSmall, pendingSmall));
+        assertTrue(allDupSmall.cancel(true));
+        assertTrue(pendingSmall.isCancelled());
+
+        final java.util.concurrent.CompletableFuture<String> pendingLarge = new java.util.concurrent.CompletableFuture<>();
+        final ContinuableFuture<Object> anyDupLarge = Futures.anyOf(Collections.nCopies(10, pendingLarge));
+        assertTrue(anyDupLarge.cancel(true));
+        assertTrue(pendingLarge.isCancelled());
+
+        // 2. Calling cancel on an already-completed anyOf returns false and leaves isCancelled() == false.
+        final java.util.concurrent.CompletableFuture<String> winner = java.util.concurrent.CompletableFuture.completedFuture("ok");
+        final java.util.concurrent.CompletableFuture<String> bystander = new java.util.concurrent.CompletableFuture<>();
+        final ContinuableFuture<String> completedAny = Futures.anyOf(winner, bystander);
+        assertEquals("ok", completedAny.get());
+        assertFalse(completedAny.cancel(true));
+        assertFalse(completedAny.isCancelled());
+        assertTrue(bystander.isCancelled());
+
+        // 3. Futures.iterate worker failing with InterruptedException must not set consumer thread's interrupt status.
+        final ExecutorService pool = java.util.concurrent.Executors.newSingleThreadExecutor();
+        Thread.interrupted();
+        try {
+            final ContinuableFuture<String> failingWorker = ContinuableFuture.call(() -> {
+                throw new InterruptedException("worker interrupted");
+            }, pool);
+            final ObjIterator<String> iter = Futures.iterate(List.of(failingWorker));
+            assertTrue(iter.hasNext());
+            assertThrows(RuntimeException.class, iter::next);
+            assertFalse(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testSuppressionCyclePreventionCancellationDeduplicationRelayPriorityAndIsDoneFailure() throws Exception {
+        // 1. Opposite-order anyOf combinations must not close a suppressed-exception cycle.
+        final IllegalStateException exA = new IllegalStateException("A");
+        final IllegalArgumentException exB = new IllegalArgumentException("B");
+        final java.util.concurrent.CompletableFuture<String> fA = java.util.concurrent.CompletableFuture.failedFuture(exA);
+        final java.util.concurrent.CompletableFuture<String> fB = java.util.concurrent.CompletableFuture.failedFuture(exB);
+
+        assertThrows(ExecutionException.class, () -> Futures.anyOf(fA, fB).get());
+        assertThrows(ExecutionException.class, () -> Futures.anyOf(fB, fA).get());
+        assertFalse(ContinuableFuture.reachesThroughSuppressed(exA, exB) && ContinuableFuture.reachesThroughSuppressed(exB, exA));
+
+        // 2. Repeated anyOf with a cancelled FutureTask deduplicates CancellationException once by type.
+        final IllegalStateException exPrimary = new IllegalStateException("primary");
+        final java.util.concurrent.CompletableFuture<String> failedPrimary = java.util.concurrent.CompletableFuture.failedFuture(exPrimary);
+        final java.util.concurrent.FutureTask<String> cancelledTask = new java.util.concurrent.FutureTask<>(() -> "never");
+        cancelledTask.cancel(true);
+        for (int i = 0; i < 4; i++) {
+            assertThrows(ExecutionException.class, () -> Futures.anyOf(failedPrimary, cancelledTask).get());
+        }
+        assertEquals(1, exPrimary.getSuppressed().length);
+        Assertions.assertInstanceOf(CancellationException.class, exPrimary.getSuppressed()[0]);
+
+        // 3. RELAY_EXECUTOR normalizes worker thread priority to NORM_PRIORITY even when started from MAX_PRIORITY.
+        final java.util.concurrent.atomic.AtomicInteger relayPriority = new java.util.concurrent.atomic.AtomicInteger(-1);
+        final java.util.concurrent.atomic.AtomicReference<Throwable> threadErr = new java.util.concurrent.atomic.AtomicReference<>();
+        final Thread maxPriorityCaller = new Thread(() -> {
+            try {
+                final ContinuableFuture<Integer> mapped = ContinuableFuture.completed(1).map(v -> Thread.currentThread().getPriority());
+                final java.util.concurrent.CompletableFuture<Integer> never = new java.util.concurrent.CompletableFuture<>();
+                relayPriority.set(Futures.anyOf(mapped, never).get(5, TimeUnit.SECONDS));
+            } catch (final Throwable t) {
+                threadErr.set(t);
+            }
+        });
+        maxPriorityCaller.setPriority(Thread.MAX_PRIORITY);
+        maxPriorityCaller.start();
+        maxPriorityCaller.join(5000);
+        Assertions.assertNull(threadErr.get());
+        assertEquals(Thread.NORM_PRIORITY, relayPriority.get());
+
+        // 4. A broken custom Future whose isDone() throws CancellationException propagates instead of falsely returning true.
+        final Future<String> brokenIsDone = new Future<>() {
+            @Override
+            public boolean cancel(final boolean mayInterruptIfRunning) {
+                return false;
+            }
+
+            @Override
+            public boolean isCancelled() {
+                return false;
+            }
+
+            @Override
+            public boolean isDone() {
+                throw new CancellationException("broken isDone");
+            }
+
+            @Override
+            public String get() {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public String get(final long timeout, final TimeUnit unit) {
+                throw new UnsupportedOperationException();
+            }
+        };
+        final java.util.concurrent.CompletableFuture<String> pending = new java.util.concurrent.CompletableFuture<>();
+        final ContinuableFuture<String> composite = Futures.anyOf(pending, brokenIsDone);
+        assertThrows(CancellationException.class, composite::isDone);
+    }
 }

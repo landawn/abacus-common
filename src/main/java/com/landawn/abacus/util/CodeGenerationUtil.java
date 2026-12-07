@@ -30,6 +30,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BiFunction;
+import java.util.regex.Pattern;
 
 import javax.tools.Diagnostic;
 import javax.tools.DiagnosticCollector;
@@ -37,18 +38,20 @@ import javax.tools.JavaFileObject;
 import javax.tools.SimpleJavaFileObject;
 import javax.tools.ToolProvider;
 
-import com.sun.source.tree.ClassTree;
-import com.sun.source.tree.CompilationUnitTree;
-import com.sun.source.tree.Tree;
-import com.sun.source.util.JavacTask;
-import com.sun.source.util.SourcePositions;
-import com.sun.source.util.Trees;
-
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.util.Tuple.Tuple2;
 import com.landawn.abacus.util.function.TriFunction;
 import com.landawn.abacus.util.stream.Stream;
+import com.sun.source.tree.ClassTree;
+import com.sun.source.tree.CompilationUnitTree;
+import com.sun.source.tree.IdentifierTree;
+import com.sun.source.tree.MemberSelectTree;
+import com.sun.source.tree.Tree;
+import com.sun.source.tree.VariableTree;
+import com.sun.source.util.JavacTask;
+import com.sun.source.util.SourcePositions;
+import com.sun.source.util.Trees;
 
 import lombok.AllArgsConstructor;
 import lombok.Builder;
@@ -59,9 +62,9 @@ import lombok.experimental.Accessors;
  * Utilities for generating property-name table interfaces from entity classes.
  *
  * <p>The generated source defines constants for bean properties so callers can avoid hard-coded
- * string literals when building queries, projections, or sort clauses.
+ * string literals when building queries, projections, or sort clauses.</p>
  *
- * <p>This utility supports:
+ * <p>This utility supports:</p>
  * <ul>
  *   <li>Generating an inner interface for a single entity (typically {@value #X})</li>
  *   <li>Generating a standalone interface for multiple entities</li>
@@ -81,12 +84,12 @@ import lombok.experimental.Accessors;
  *
  * <p>To include extra fields that are not declared directly on the target entities, provide a
  * synthetic helper type (e.g. {@code DummyEntity}) in {@code entityClasses}, or add shared members through
- * {@link PropNameTableCodeConfig#extendedInterfaces}.
+ * {@code PropNameTableCodeConfig.extendedInterfaces}.</p>
  *
  * <p>Every generated class or interface name must be a valid Java <i>type</i> name, which is narrower than a
  * valid Java identifier: the JLS restricted identifiers {@code permits}, {@code record}, {@code sealed},
  * {@code var} and {@code yield} cannot name a type and are rejected. Generated <i>field</i> names are ordinary
- * identifiers, so those five words remain legal there and only true keywords are prefixed with an underscore.
+ * identifiers, so those five words remain legal there and only true keywords are prefixed with an underscore.</p>
  */
 public final class CodeGenerationUtil {
 
@@ -97,7 +100,7 @@ public final class CodeGenerationUtil {
      * Suggested top-level interface name ({@code "s"}) for standalone property-name tables.
      *
      * <p>Note: the default value used by {@link #generatePropNameTableClasses(Collection)} is
-     * {@link #X}, not {@code S}. Pass {@code S} explicitly when a distinct name is desired.
+     * {@link #X}, not {@code S}. Pass {@code S} explicitly when a distinct name is desired.</p>
      */
     public static final String S = "s";
 
@@ -115,7 +118,7 @@ public final class CodeGenerationUtil {
      *
      * <p>Primitive property types are evaluated through their wrapper types. Returns {@code null}
      * for non-{@link Comparable} property types so those properties are skipped during
-     * function-name generation.
+     * function-name generation.</p>
      */
     public static final TriFunction<Class<?>, Class<?>, String, String> MIN_FUNC = (entityClass, propClass, propName) -> {
         if (Comparable.class.isAssignableFrom(ClassUtil.wrap(propClass))) {
@@ -130,7 +133,7 @@ public final class CodeGenerationUtil {
      *
      * <p>Primitive property types are evaluated through their wrapper types. Returns {@code null}
      * for non-{@link Comparable} property types so those properties are skipped during
-     * function-name generation.
+     * function-name generation.</p>
      */
     public static final TriFunction<Class<?>, Class<?>, String, String> MAX_FUNC = (entityClass, propClass, propName) -> {
         if (Comparable.class.isAssignableFrom(ClassUtil.wrap(propClass))) {
@@ -167,6 +170,10 @@ public final class CodeGenerationUtil {
 
     /** First line of the Javadoc emitted above a generated inner property-name interface. */
     private static final String GENERATED_DOC_LINE = "* Auto-generated class for property(field) name table.";
+
+    // JLS 3.3: only an odd run of contiguous backslashes before u+XXXX starts a raw Unicode escape;
+    // an even run (e.g. "\\u0020" in a Java regex/string literal) is escaped backslashes, not a Unicode escape.
+    private static final Pattern RAW_UNICODE_ESCAPE_PATTERN = Pattern.compile("(?<!\\\\)(?:\\\\\\\\)*\\\\u+[0-9a-fA-F]{4}");
 
     private CodeGenerationUtil() {
         // Utility class - prevent instantiation
@@ -207,6 +214,12 @@ public final class CodeGenerationUtil {
 
     private static String addUniqueGeneratedFieldName(final Set<String> generatedFieldNames, final String requestedFieldName) {
         String fieldName = toGeneratedFieldName(requestedFieldName);
+
+        // Strings.toCamelCase strips leading underscores, so a valid class name such as "_1" yields "1PropNameList".
+        if (!Strings.isValidJavaIdentifier(fieldName)) {
+            fieldName = "_" + fieldName;
+            N.checkArgument(Strings.isValidJavaIdentifier(fieldName), "Invalid generated Java field name: %s", requestedFieldName);
+        }
 
         while (!generatedFieldNames.add(fieldName)) {
             fieldName = "_" + fieldName;
@@ -265,6 +278,7 @@ public final class CodeGenerationUtil {
                 .replace("<", "&lt;")
                 .replace(">", "&gt;")
                 .replace("\"", "&quot;")
+                .replace("{@", "&#123;@")
                 .replace("*/", "*&#47;")
                 .replace('\r', ' ')
                 .replace('\n', ' ');
@@ -286,7 +300,7 @@ public final class CodeGenerationUtil {
     /**
      * Generates source for an inner property-name interface in the target entity.
      *
-     * <p>The generated interface name defaults to {@value #X}.
+     * <p>The generated interface name defaults to {@value #X}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -337,11 +351,11 @@ public final class CodeGenerationUtil {
      *
      * <p>The generated source is bracketed by
      * <code>// &lt;auto-generated-prop-name-table:<i>name</i>&gt;</code> and
-     * <code>// &lt;/auto-generated-prop-name-table:<i>name</i>&gt;</code> marker comments.
+     * <code>// &lt;/auto-generated-prop-name-table:<i>name</i>&gt;</code> marker comments.</p>
      *
      * <p>When {@code sourceDirectory} is not empty, this method loads the entity source file, removes the
      * previously generated interface of the same name, and inserts the new one before the entity's
-     * closing brace. Removal only ever deletes:
+     * closing brace. Removal only ever deletes:</p>
      * <ul>
      *   <li>everything between a matching marker pair for <i>this</i> interface name, when markers
      *       are present; or</li>
@@ -350,12 +364,12 @@ public final class CodeGenerationUtil {
      *       {@code " // NOSONAR"}) through the next line consisting solely of {@code '}'}, plus the
      *       generated Javadoc immediately above it.</li>
      * </ul>
-     * Hand-written declarations whose names merely <i>start with</i> {@code propNameTableClassName}
+     * <p>Hand-written declarations whose names merely <i>start with</i> {@code propNameTableClassName}
      * are never matched, and no other content is touched. The file is replaced through a temporary
-     * sibling file, so a failure part-way through cannot truncate it.
+     * sibling file, so a failure part-way through cannot truncate it.</p>
      *
      * <p>If the entity source file does not exist, the source is returned without any file being
-     * written.
+     * written.</p>
      *
      * <p>Source write-back requires a JDK compiler. The source is parsed without annotation processing
      * to locate the named top-level entity and its direct members, and the proposed result is parsed
@@ -547,7 +561,7 @@ public final class CodeGenerationUtil {
             final List<String> lines = declaration.lines().toList();
             final String expected = "public interface " + tableName + " {";
             if (lines.size() < 2 || !(lines.get(0).strip().equals(expected) || lines.get(0).strip().equals(expected + NOSONAR_COMMENTS))
-                    || !isGeneratedBlockBody(lines, 0, lines.size() - 1)) {
+                    || !lines.get(lines.size() - 1).strip().equals("}") || !layout.legacyGeneratedTable || !isGeneratedBlockBody(lines, 0, lines.size() - 1)) {
                 throw new IllegalStateException("Interface is not a generated property-name table in " + file);
             }
             from = lineStart(source, layout.table[0]);
@@ -572,7 +586,7 @@ public final class CodeGenerationUtil {
         return updated;
     }
 
-    private record SourceLayout(int start, int end, List<int[]> members, int[] table) {
+    private record SourceLayout(int start, int end, List<int[]> members, int[] table, boolean legacyGeneratedTable) {
     }
 
     /**
@@ -588,7 +602,7 @@ public final class CodeGenerationUtil {
         }
         // Raw Unicode escapes are translated before tokenization and can disguise comments or braces.
         // Refuse that unsupported spelling rather than apply positions from a different lexical input.
-        if (java.util.regex.Pattern.compile("\\\\u+[0-9a-fA-F]{4}").matcher(source).find()) {
+        if (RAW_UNICODE_ESCAPE_PATTERN.matcher(source).find()) {
             throw new IllegalStateException("Raw Unicode escapes are unsupported for source write-back: " + file);
         }
         final DiagnosticCollector<JavaFileObject> diagnostics = new DiagnosticCollector<>();
@@ -624,6 +638,7 @@ public final class CodeGenerationUtil {
             }
             final List<int[]> members = new ArrayList<>();
             int[] table = null;
+            boolean legacyGeneratedTable = false;
             for (final Tree member : owner.getMembers()) {
                 final int[] range = { (int) positions.getStartPosition(unit, member), (int) positions.getEndPosition(unit, member) };
                 if (range[0] < 0 || range[1] < range[0]) {
@@ -635,10 +650,33 @@ public final class CodeGenerationUtil {
                         throw new IllegalStateException("Conflicting property table declaration: " + file);
                     }
                     table = range;
+                    legacyGeneratedTable = isLegacyGeneratedTableMembers(type);
                 }
             }
-            return new SourceLayout(start, end, members, table);
+            return new SourceLayout(start, end, members, table, legacyGeneratedTable);
         }
+    }
+
+    private static boolean isLegacyGeneratedTableMembers(final ClassTree table) {
+        if (!table.getModifiers().getAnnotations().isEmpty() || !table.getTypeParameters().isEmpty() || !table.getImplementsClause().isEmpty()) {
+            return false;
+        }
+
+        for (final Tree member : table.getMembers()) {
+            if (!(member instanceof VariableTree field) || !field.getModifiers().getAnnotations().isEmpty()) {
+                return false;
+            }
+
+            final Tree fieldType = field.getType();
+            final boolean isStringType = (fieldType instanceof IdentifierTree id && id.getName().contentEquals("String"))
+                    || (fieldType instanceof MemberSelectTree ms && "java.lang.String".equals(ms.toString()));
+
+            if (!isStringType || field.getInitializer() == null || field.getInitializer().getKind() != Tree.Kind.STRING_LITERAL) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static boolean insideMember(final int offset, final List<int[]> members) {
@@ -722,7 +760,8 @@ public final class CodeGenerationUtil {
         for (int i = start + 1; i < end; i++) {
             final String trimmed = lines.get(i).trim();
 
-            if (trimmed.isEmpty() || (trimmed.startsWith("/**") && trimmed.endsWith("*/")) || (trimmed.startsWith("String ") && trimmed.endsWith(";"))) {
+            if (trimmed.isEmpty() || (trimmed.startsWith("/**") && trimmed.endsWith("*/") && trimmed.indexOf("*/") == trimmed.length() - 2)
+                    || ((trimmed.startsWith("String ") || trimmed.startsWith("java.lang.String ")) && trimmed.endsWith(";"))) {
                 continue;
             }
 
@@ -769,7 +808,7 @@ public final class CodeGenerationUtil {
     /**
      * Generates a standalone property-name table for multiple entity classes.
      *
-     * <p>The generated top-level interface name defaults to {@value #X} for compatibility.
+     * <p>The generated top-level interface name defaults to {@value #X} for compatibility.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -848,7 +887,7 @@ public final class CodeGenerationUtil {
      *
      * <p>This overload supports property-name remapping, optional case-specific nested interfaces,
      * function-based property constants, class-level property lists, inherited interfaces, and
-     * optional write-to-file behavior.
+     * optional write-to-file behavior.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -884,7 +923,10 @@ public final class CodeGenerationUtil {
             N.checkArgNotNull(cls, "entity class");
         }
 
-        final List<Class<?>> entityClassesToUse = Stream.of(entityClasses).filter(cls -> {
+        // Bug fix: the same entity class passed twice is de-duplicated (by identity) up front. It used to be kept twice,
+        // so generateClassPropNameList rejected it as a "duplicate simple class name". Two DIFFERENT classes sharing a
+        // simple name are still rejected below.
+        final List<Class<?>> entityClassesToUse = Stream.of(entityClasses).distinct().filter(cls -> {
             if (cls.isInterface()) {
                 return false;
             }
@@ -916,11 +958,18 @@ public final class CodeGenerationUtil {
             for (final Class<?> extendedInterface : extendedInterfaces) {
                 N.checkArgNotNull(extendedInterface, "extended interface");
                 N.checkArgument(extendedInterface.isInterface(), "extendedInterfaces must contain only interfaces: %s", extendedInterface);
+                N.checkArgument(extendedInterface.getCanonicalName() != null, "extendedInterfaces must have a canonical name: %s", extendedInterface);
+
+                final String extendedInterfacePackageName = ClassUtil.getPackageName(extendedInterface);
+                if (Strings.isNotEmpty(packageName)) {
+                    N.checkArgument(Strings.isNotEmpty(extendedInterfacePackageName), "Unnamed-package interface cannot be extended from package %s: %s",
+                            packageName, extendedInterface);
+                }
 
                 final String extendedInterfaceName = ClassUtil.getCanonicalClassName(extendedInterface);
                 N.checkArgument(!generatedCanonicalName.equals(extendedInterfaceName), "Generated interface cannot extend itself: %s", generatedCanonicalName);
                 N.checkArgument(uniqueExtendedInterfaceNames.add(extendedInterfaceName), "Duplicate extended interface: %s", extendedInterfaceName);
-                extendedInterfaceNames.add(Strings.isNotEmpty(packageName) && packageName.equals(ClassUtil.getPackageName(extendedInterface))
+                extendedInterfaceNames.add(Strings.isNotEmpty(packageName) && packageName.equals(extendedInterfacePackageName)
                         ? extendedInterfaceName.substring(packageName.length() + 1)
                         : extendedInterfaceName);
             }
@@ -949,16 +998,36 @@ public final class CodeGenerationUtil {
             N.checkArgument(generatedNestedTypeNames.add(functionClassName), "Generated interface names must be unique: %s", functionClassName);
         }
 
-        // Member types, including inherited ones, shadow imported types throughout the enclosing interface.
+        // Member types (including inherited ones) and same-package top-level types shadow imported/java.lang types.
         final Set<String> visibleTypeNames = N.newHashSet(generatedNestedTypeNames);
         if (extendedInterfaces != null) {
             final Set<Class<?>> interfacesWithMembers = N.newHashSet(extendedInterfaces);
             for (final Class<?> extendedInterface : extendedInterfaces) {
                 interfacesWithMembers.addAll(ClassUtil.getAllInterfaces(extendedInterface));
+
+                Class<?> top = extendedInterface;
+                while (top.getEnclosingClass() != null) {
+                    top = top.getEnclosingClass();
+                }
+                if (packageName.equals(ClassUtil.getPackageName(top))) {
+                    visibleTypeNames.add(top.getSimpleName());
+                }
             }
             for (final Class<?> extendedInterface : interfacesWithMembers) {
                 for (final Class<?> memberType : extendedInterface.getClasses()) {
                     visibleTypeNames.add(memberType.getSimpleName());
+                }
+            }
+        }
+        for (final Class<?> cls : entityClassesToUse) {
+            Class<?> top = cls;
+            while (top.getEnclosingClass() != null) {
+                top = top.getEnclosingClass();
+            }
+            if (packageName.equals(ClassUtil.getPackageName(top))) {
+                final String topSimpleName = top.getSimpleName();
+                if ("String".equals(topSimpleName) || "java".equals(topSimpleName)) {
+                    visibleTypeNames.add(topSimpleName);
                 }
             }
         }
@@ -991,32 +1060,39 @@ public final class CodeGenerationUtil {
                     "Duplicate simple class names found: " + allClassName + ". It's not supported when generateClassPropNameList is true");
         }
 
+        record ConvertedProp(Class<?> entityClass, String simpleClassName, String propName, String newPropName) {
+        }
+
+        final List<ConvertedProp> convertedProps = new ArrayList<>();
+
+        for (final Class<?> cls : entityClassesToUse) {
+            final String simpleClassName = ClassUtil.getSimpleClassName(cls);
+
+            for (final String propName : Beans.getPropNameList(cls)) {
+                final String newPropName = propNameConverter.apply(cls, propName);
+
+                if (Strings.isEmpty(newPropName)) {
+                    continue;
+                }
+
+                checkGeneratedFieldName(newPropName, cs.propNameConverter);
+                convertedProps.add(new ConvertedProp(cls, simpleClassName, propName, newPropName));
+            }
+        }
+
         {
             final ListMultimap<String, String> propNameMap = N.newListMultimap();
-            final ListMultimap<String, String> classPropNameListMap = N.newListMultimap();
+            final ListMultimap<String, String> classPropNameListMap = N.newLinkedListMultimap();
 
-            for (final Class<?> cls : entityClassesToUse) {
-                final String simpleClassName = ClassUtil.getSimpleClassName(cls);
-                String newPropName = null;
+            for (final ConvertedProp prop : convertedProps) {
+                if (prop.newPropName.equals(prop.propName)) {
+                    propNameMap.put(prop.newPropName, prop.simpleClassName);
+                } else {
+                    propNameMap.put(prop.newPropName, prop.simpleClassName + "." + prop.propName);
+                }
 
-                for (final String propName : Beans.getPropNameList(cls)) {
-                    newPropName = propNameConverter.apply(cls, propName);
-
-                    if (Strings.isEmpty(newPropName)) {
-                        continue;
-                    }
-
-                    checkGeneratedFieldName(newPropName, cs.propNameConverter);
-
-                    if (newPropName.equals(propName)) {
-                        propNameMap.put(newPropName, simpleClassName);
-                    } else {
-                        propNameMap.put(newPropName, simpleClassName + "." + propName);
-                    }
-
-                    if (generateClassPropNameList) {
-                        classPropNameListMap.put(simpleClassName, newPropName);
-                    }
+                if (generateClassPropNameList) {
+                    classPropNameListMap.put(prop.simpleClassName, prop.newPropName);
                 }
             }
 
@@ -1044,7 +1120,7 @@ public final class CodeGenerationUtil {
             final Set<String> generatedFieldNames = N.newHashSet();
 
             for (final String propName : propNames) {
-                final String clsNameList = Stream.of(propNameMap.get(propName)).sorted().join(", ", "{@code [", "]}");
+                final String clsNameList = Stream.of(propNameMap.get(propName)).distinct().sorted().join(", ", "{@code [", "]}");
                 final String generatedFieldName = toGeneratedFieldName(propName);
                 addGeneratedFieldName(generatedFieldNames, generatedFieldName, "propNameConverter");
 
@@ -1089,7 +1165,8 @@ public final class CodeGenerationUtil {
                             .append(fieldNameForPropNameList)
                             .append(" = ")
                             .append(listFactory)
-                            .append(Stream.of(classPropNameListEntry.getValue()).sorted().map(CodeGenerationUtil::toGeneratedFieldName).join(", "))
+                            // distinct(): a converter mapping several properties to one name must not repeat it in the list.
+                            .append(Stream.of(classPropNameListEntry.getValue()).distinct().sorted().map(CodeGenerationUtil::toGeneratedFieldName).join(", "))
                             .append(");")
                             .append(LINE_SEPARATOR);
                 }
@@ -1099,39 +1176,25 @@ public final class CodeGenerationUtil {
         {
             if (codeConfig.isGenerateSnakeCase()) {
                 final ListMultimap<Tuple2<String, String>, String> propNameMap = N.newListMultimap();
-                final ListMultimap<String, String> classPropNameListMap = N.newListMultimap();
+                final ListMultimap<String, String> classPropNameListMap = N.newLinkedListMultimap();
                 final BiFunction<Class<?>, String, String> propNameConverterForSnakeCase = CommonUtil
                         .defaultIfNull(codeConfig.getPropNameConverterForSnakeCase(), (cls, propName) -> Strings.toSnakeCase(propName));
 
-                for (final Class<?> cls : entityClassesToUse) {
-                    final String simpleClassName = ClassUtil.getSimpleClassName(cls);
-                    String newPropName = null;
-                    String propNameInSnakeCase = null;
+                for (final ConvertedProp prop : convertedProps) {
+                    final String propNameInSnakeCase = propNameConverterForSnakeCase.apply(prop.entityClass, prop.newPropName);
 
-                    for (final String propName : Beans.getPropNameList(cls)) {
-                        newPropName = propNameConverter.apply(cls, propName);
+                    if (Strings.isEmpty(propNameInSnakeCase)) {
+                        continue;
+                    }
 
-                        if (Strings.isEmpty(newPropName)) {
-                            continue;
-                        }
+                    if (prop.newPropName.equals(prop.propName)) {
+                        propNameMap.put(Tuple.of(prop.newPropName, propNameInSnakeCase), prop.simpleClassName);
+                    } else {
+                        propNameMap.put(Tuple.of(prop.newPropName, propNameInSnakeCase), prop.simpleClassName + "." + prop.propName);
+                    }
 
-                        checkGeneratedFieldName(newPropName, cs.propNameConverter);
-
-                        propNameInSnakeCase = propNameConverterForSnakeCase.apply(cls, newPropName);
-
-                        if (Strings.isEmpty(propNameInSnakeCase)) {
-                            continue;
-                        }
-
-                        if (newPropName.equals(propName)) {
-                            propNameMap.put(Tuple.of(newPropName, propNameInSnakeCase), simpleClassName);
-                        } else {
-                            propNameMap.put(Tuple.of(newPropName, propNameInSnakeCase), simpleClassName + "." + propName);
-                        }
-
-                        if (generateClassPropNameList) {
-                            classPropNameListMap.put(simpleClassName, newPropName);
-                        }
+                    if (generateClassPropNameList) {
+                        classPropNameListMap.put(prop.simpleClassName, prop.newPropName);
                     }
                 }
 
@@ -1161,7 +1224,7 @@ public final class CodeGenerationUtil {
                 final Set<String> generatedFieldNames = N.newHashSet();
 
                 for (final Tuple2<String, String> propNameTP : propNameTPs) {
-                    final String clsNameList = Stream.of(propNameMap.get(propNameTP)).sorted().join(", ", "{@code [", "]}");
+                    final String clsNameList = Stream.of(propNameMap.get(propNameTP)).distinct().sorted().join(", ", "{@code [", "]}");
                     final String generatedFieldName = toGeneratedFieldName(propNameTP._1);
                     addGeneratedFieldName(generatedFieldNames, generatedFieldName, "snake-case property names");
 
@@ -1208,7 +1271,12 @@ public final class CodeGenerationUtil {
                                 .append(fieldNameForPropNameList)
                                 .append(" = ")
                                 .append(listFactory)
-                                .append(Stream.of(classPropNameListEntry.getValue()).sorted().map(CodeGenerationUtil::toGeneratedFieldName).join(", "))
+                                // distinct(): a converter mapping several properties to one name must not repeat it in the list.
+                                .append(Stream.of(classPropNameListEntry.getValue())
+                                        .distinct()
+                                        .sorted()
+                                        .map(CodeGenerationUtil::toGeneratedFieldName)
+                                        .join(", "))
                                 .append(");")
                                 .append(LINE_SEPARATOR);
                     }
@@ -1222,39 +1290,25 @@ public final class CodeGenerationUtil {
         {
             if (codeConfig.isGenerateScreamingSnakeCase()) {
                 final ListMultimap<Tuple2<String, String>, String> propNameMap = N.newListMultimap();
-                final ListMultimap<String, String> classPropNameListMap = N.newListMultimap();
+                final ListMultimap<String, String> classPropNameListMap = N.newLinkedListMultimap();
                 final BiFunction<Class<?>, String, String> propNameConverterForScreamingSnakeCase = CommonUtil
                         .defaultIfNull(codeConfig.getPropNameConverterForScreamingSnakeCase(), (cls, propName) -> Strings.toScreamingSnakeCase(propName));
 
-                for (final Class<?> cls : entityClassesToUse) {
-                    final String simpleClassName = ClassUtil.getSimpleClassName(cls);
-                    String newPropName = null;
-                    String propNameInScreamingSnakeCase = null;
+                for (final ConvertedProp prop : convertedProps) {
+                    final String propNameInScreamingSnakeCase = propNameConverterForScreamingSnakeCase.apply(prop.entityClass, prop.newPropName);
 
-                    for (final String propName : Beans.getPropNameList(cls)) {
-                        newPropName = propNameConverter.apply(cls, propName);
+                    if (Strings.isEmpty(propNameInScreamingSnakeCase)) {
+                        continue;
+                    }
 
-                        if (Strings.isEmpty(newPropName)) {
-                            continue;
-                        }
+                    if (prop.newPropName.equals(prop.propName)) {
+                        propNameMap.put(Tuple.of(prop.newPropName, propNameInScreamingSnakeCase), prop.simpleClassName);
+                    } else {
+                        propNameMap.put(Tuple.of(prop.newPropName, propNameInScreamingSnakeCase), prop.simpleClassName + "." + prop.propName);
+                    }
 
-                        checkGeneratedFieldName(newPropName, cs.propNameConverter);
-
-                        propNameInScreamingSnakeCase = propNameConverterForScreamingSnakeCase.apply(cls, newPropName);
-
-                        if (Strings.isEmpty(propNameInScreamingSnakeCase)) {
-                            continue;
-                        }
-
-                        if (newPropName.equals(propName)) {
-                            propNameMap.put(Tuple.of(newPropName, propNameInScreamingSnakeCase), simpleClassName);
-                        } else {
-                            propNameMap.put(Tuple.of(newPropName, propNameInScreamingSnakeCase), simpleClassName + "." + propName);
-                        }
-
-                        if (generateClassPropNameList) {
-                            classPropNameListMap.put(simpleClassName, newPropName);
-                        }
+                    if (generateClassPropNameList) {
+                        classPropNameListMap.put(prop.simpleClassName, prop.newPropName);
                     }
                 }
 
@@ -1284,7 +1338,7 @@ public final class CodeGenerationUtil {
                 final Set<String> generatedFieldNames = N.newHashSet();
 
                 for (final Tuple2<String, String> propNameTP : propNameTPs) {
-                    final String clsNameList = Stream.of(propNameMap.get(propNameTP)).sorted().join(", ", "{@code [", "]}");
+                    final String clsNameList = Stream.of(propNameMap.get(propNameTP)).distinct().sorted().join(", ", "{@code [", "]}");
                     final String generatedFieldName = toGeneratedFieldName(propNameTP._1);
                     addGeneratedFieldName(generatedFieldNames, generatedFieldName, "screaming-snake-case property names");
 
@@ -1331,7 +1385,12 @@ public final class CodeGenerationUtil {
                                 .append(fieldNameForPropNameList)
                                 .append(" = ")
                                 .append(listFactory)
-                                .append(Stream.of(classPropNameListEntry.getValue()).sorted().map(CodeGenerationUtil::toGeneratedFieldName).join(", "))
+                                // distinct(): a converter mapping several properties to one name must not repeat it in the list.
+                                .append(Stream.of(classPropNameListEntry.getValue())
+                                        .distinct()
+                                        .sorted()
+                                        .map(CodeGenerationUtil::toGeneratedFieldName)
+                                        .join(", "))
                                 .append(");")
                                 .append(LINE_SEPARATOR);
                     }
@@ -1344,8 +1403,28 @@ public final class CodeGenerationUtil {
         {
             if (codeConfig.isGenerateFunctionPropName()) {
                 final Map<String, TriFunction<Class<?>, Class<?>, String, String>> propFuncMap = N.nullToEmpty(codeConfig.getPropFunctions());
+                final List<ListMultimap<Tuple2<String, String>, String>> funcPropNameMapList = new ArrayList<>(propFuncMap.size());
 
-                final List<ListMultimap<Tuple2<String, String>, String>> funcPropNameMapList = new ArrayList<>();
+                final Class<?>[] propClasses = propFuncMap.isEmpty() ? null : new Class<?>[convertedProps.size()];
+
+                if (propClasses != null) {
+                    for (int i = 0, len = convertedProps.size(); i < len; i++) {
+                        final ConvertedProp prop = convertedProps.get(i);
+                        final Method propGetMethod = Beans.getPropGetter(prop.entityClass, prop.propName);
+
+                        if (propGetMethod != null) {
+                            propClasses[i] = propGetMethod.getReturnType();
+                        } else {
+                            // Public field-only properties are already included in the ordinary table.
+                            // They must also reach configured functions, using the field's declared type.
+                            final Field propField = Beans.getPropField(prop.entityClass, prop.propName);
+
+                            if (propField != null) {
+                                propClasses[i] = propField.getType();
+                            }
+                        }
+                    }
+                }
 
                 for (final Map.Entry<String, TriFunction<Class<?>, Class<?>, String, String>> propFuncEntry : propFuncMap.entrySet()) {
                     final String funcName = N.checkArgNotEmpty(propFuncEntry.getKey(), "propFunctions key");
@@ -1353,45 +1432,23 @@ public final class CodeGenerationUtil {
                     checkGeneratedFieldName(funcName + "_property", "propFunctions key");
                     final ListMultimap<Tuple2<String, String>, String> funcPropNameMap = N.newListMultimap();
 
-                    for (final Class<?> cls : entityClassesToUse) {
-                        final String simpleClassName = ClassUtil.getSimpleClassName(cls);
-                        String newPropName = null;
-                        String funcPropName = null;
+                    for (int i = 0, len = convertedProps.size(); i < len; i++) {
+                        final Class<?> propClass = propClasses[i];
 
-                        for (final String propName : Beans.getPropNameList(cls)) {
-                            newPropName = propNameConverter.apply(cls, propName);
-
-                            if (Strings.isEmpty(newPropName)) {
-                                continue;
-                            }
-
-                            checkGeneratedFieldName(newPropName, cs.propNameConverter);
-
-                            final Method propGetMethod = Beans.getPropGetter(cls, propName);
-                            final Class<?> propClass;
-
-                            if (propGetMethod != null) {
-                                propClass = propGetMethod.getReturnType();
-                            } else {
-                                // Public field-only properties are already included in the ordinary table.
-                                // They must also reach configured functions, using the field's declared type.
-                                final Field propField = Beans.getPropField(cls, propName);
-                                if (propField == null) {
-                                    continue;
-                                }
-                                propClass = propField.getType();
-                            }
-
-                            funcPropName = propFunc.apply(cls, propClass, newPropName);
-
-                            if (Strings.isEmpty(funcPropName)) {
-                                continue;
-                            }
-
-                            final String generatedFieldName = funcName + "_" + newPropName;
-                            checkGeneratedFieldName(generatedFieldName, "propFunctions key");
-                            funcPropNameMap.put(Tuple.of(toGeneratedFieldName(generatedFieldName), funcPropName), simpleClassName);
+                        if (propClass == null) {
+                            continue;
                         }
+
+                        final ConvertedProp prop = convertedProps.get(i);
+                        final String funcPropName = propFunc.apply(prop.entityClass, propClass, prop.newPropName);
+
+                        if (Strings.isEmpty(funcPropName)) {
+                            continue;
+                        }
+
+                        final String generatedFieldName = funcName + "_" + prop.newPropName;
+                        checkGeneratedFieldName(generatedFieldName, "propFunctions key");
+                        funcPropNameMap.put(Tuple.of(toGeneratedFieldName(generatedFieldName), funcPropName), prop.simpleClassName);
                     }
 
                     funcPropNameMapList.add(funcPropNameMap);
@@ -1418,7 +1475,7 @@ public final class CodeGenerationUtil {
                         .append("public interface ")
                         .append(functionClassName)
                         .append(" {")
-                        .append(Character.isLowerCase(functionClassName.charAt(0)) ? " // NOSONAR" : "")
+                        .append(Character.isLowerCase(functionClassName.charAt(0)) ? NOSONAR_COMMENTS : "")
                         .append(LINE_SEPARATOR); //
 
                 final Set<String> generatedFieldNames = N.newHashSet();
@@ -1428,7 +1485,7 @@ public final class CodeGenerationUtil {
                     N.sortBy(propNameTPs, it -> it._1);
 
                     for (final Tuple2<String, String> propNameTP : propNameTPs) {
-                        final String clsNameList = Stream.of(funcPropNameMap.get(propNameTP)).sorted().join(", ", "{@code [", "]}");
+                        final String clsNameList = Stream.of(funcPropNameMap.get(propNameTP)).distinct().sorted().join(", ", "{@code [", "]}");
                         addGeneratedFieldName(generatedFieldNames, propNameTP._1, "propFunctions");
 
                         sb.append(LINE_SEPARATOR)
@@ -1503,7 +1560,7 @@ public final class CodeGenerationUtil {
      *
      * <p>Use the Lombok-generated builder to enable only the features you need.
      * Typical options include class/package output, property-name conversion, case-specific nested
-     * interfaces, function-based constants, and per-class property-name lists.
+     * interfaces, function-based constants, and per-class property-name lists.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1557,7 +1614,7 @@ public final class CodeGenerationUtil {
          *
          * <p>The function receives {@code (entityClass, propName)}. Return {@code null} or empty
          * to skip a property. A non-empty result must be a Java identifier (Java keywords are
-         * accepted and emitted with an underscore prefix). If {@code null}, identity mapping is used.
+         * accepted and emitted with an underscore prefix). If {@code null}, identity mapping is used.</p>
          */
         private BiFunction<Class<?>, String, String> propNameConverter;
 
@@ -1565,7 +1622,7 @@ public final class CodeGenerationUtil {
          * Whether to generate a {@code List<String>} constant per entity class. Default is {@code false}.
          *
          * <p><b>Note:</b> The property names in each generated {@code xxxPropNameList} constant are emitted in
-         * alphabetically sorted order, not bean-declaration order.
+         * alphabetically sorted order, not bean-declaration order.</p>
          */
         private boolean generateClassPropNameList;
 
@@ -1578,7 +1635,7 @@ public final class CodeGenerationUtil {
         /**
          * Converts property names to snake_case constant values.
          *
-         * <p>If {@code null}, {@link Strings#toSnakeCase(String)} is used.
+         * <p>If {@code null}, {@link Strings#toSnakeCase(String)} is used.</p>
          */
         private BiFunction<Class<?>, String, String> propNameConverterForSnakeCase;
 
@@ -1591,7 +1648,7 @@ public final class CodeGenerationUtil {
         /**
          * Converts property names to SCREAMING_SNAKE_CASE constant values.
          *
-         * <p>If {@code null}, {@link Strings#toScreamingSnakeCase(String)} is used.
+         * <p>If {@code null}, {@link Strings#toScreamingSnakeCase(String)} is used.</p>
          */
         private BiFunction<Class<?>, String, String> propNameConverterForScreamingSnakeCase;
 
@@ -1602,13 +1659,13 @@ public final class CodeGenerationUtil {
         private String functionClassName;
 
         /**
-         * Function definitions used when {@link #generateFunctionPropName} is enabled.
+         * Function definitions used when {@code generateFunctionPropName} is enabled.
          *
          * <p>Map key is a non-empty constant prefix (for example {@code min}); function input is
          * {@code (entityClass, propertyType, convertedPropertyName)}. The property type comes from its
          * getter, or its backing field when no getter exists. Returning {@code null} or
          * empty skips the property. Each key, when combined with an underscore and a converted
-         * property name, must form a valid Java identifier.
+         * property name, must form a valid Java identifier.</p>
          */
         private Map<String, TriFunction<Class<?>, Class<?>, String, String>> propFunctions;
 

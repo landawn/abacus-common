@@ -121,6 +121,9 @@ public class ServiceStatusTest extends TestBase {
     @Test
     public void testValueOf_negative() {
         assertThrows(IllegalArgumentException.class, () -> ServiceStatus.fromCode(-1));
+        assertThrows(IllegalArgumentException.class, () -> ServiceStatus.fromCode(8));
+        assertThrows(IllegalArgumentException.class, () -> ServiceStatus.fromCode(Integer.MIN_VALUE));
+        assertThrows(IllegalArgumentException.class, () -> ServiceStatus.fromCode(Integer.MAX_VALUE));
     }
 
     @Test

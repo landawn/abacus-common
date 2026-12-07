@@ -27,7 +27,6 @@ import java.util.Collection;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Random;
-import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.IntFunction;
 
@@ -50,9 +49,9 @@ import com.landawn.abacus.util.stream.FloatStream;
  * The implementation uses a compact float array as the underlying storage mechanism, providing
  * direct primitive access without wrapper object allocation.</p>
  *
- * <p><b>Key Features:</b>
+ * <p><b>Key Features:</b></p>
  * <ul>
- *   <li><b>Zero-Boxing Overhead:</b> Direct float primitive storage without Float wrapper allocation</li>
+ *   <li><b>Primitive Storage:</b> Direct float storage; operations returning or backed by {@link java.util.Set Set}, {@link Multiset}, or {@link Collection} may box values</li>
  *   <li><b>Memory Efficiency:</b> Compact float array storage with minimal memory overhead</li>
  *   <li><b>Single-Precision Arithmetic:</b> Full support for IEEE 754 single-precision operations</li>
  *   <li><b>Rich Mathematical API:</b> Statistical operations {@code min()}, {@code max()} and {@code lowerMedian()}; sum and average via {@link #stream()}</li>
@@ -62,7 +61,7 @@ import com.landawn.abacus.util.stream.FloatStream;
  *   <li><b>Type Conversions:</b> Seamless conversion to other numeric primitive lists</li>
  * </ul>
  *
- * <p><b>Common Use Cases:</b>
+ * <p><b>Common Use Cases:</b></p>
  * <ul>
  *   <li><b>Graphics Programming:</b> 3D coordinates, vertices, color values, texture coordinates</li>
  *   <li><b>Audio Processing:</b> Digital signal processing, audio samples, frequency analysis</li>
@@ -113,7 +112,7 @@ import com.landawn.abacus.util.stream.FloatStream;
  * List<Float> boxedList = coordinates.boxed();     // to boxed collection
  * }</pre>
  *
- * <p><b>Performance Characteristics:</b>
+ * <p><b>Performance Characteristics:</b></p>
  * <ul>
  *   <li><b>Element Access:</b> O(1) for get/set operations by index</li>
  *   <li><b>Insertion:</b> O(1) amortized for append, O(n) for middle insertion</li>
@@ -125,7 +124,7 @@ import com.landawn.abacus.util.stream.FloatStream;
  *   <li><b>Mathematical Operations:</b> O(n) for statistical calculations</li>
  * </ul>
  *
- * <p><b>Memory Efficiency:</b>
+ * <p><b>Memory Efficiency:</b></p>
  * <ul>
  *   <li><b>Storage:</b> 4 bytes per element (32 bits) with no object overhead</li>
  *   <li><b>vs List&lt;Float&gt;:</b> Avoids one wrapper object per stored element; exact savings are JVM-dependent</li>
@@ -133,7 +132,7 @@ import com.landawn.abacus.util.stream.FloatStream;
  *   <li><b>Maximum Size:</b> Limited by {@code MAX_ARRAY_SIZE} (typically Integer.MAX_VALUE - 8)</li>
  * </ul>
  *
- * <p><b>Floating-Point Considerations:</b>
+ * <p><b>Floating-Point Considerations:</b></p>
  * <ul>
  *   <li><b>IEEE 754 Compliance:</b> Full support for single-precision floating-point standard</li>
  *   <li><b>Special Values:</b> Proper handling of NaN, positive/negative infinity</li>
@@ -144,7 +143,7 @@ import com.landawn.abacus.util.stream.FloatStream;
  *       orders NaN after finite and infinite values</li>
  * </ul>
  *
- * <p><b>Float-Specific Operations:</b>
+ * <p><b>Float-Specific Operations:</b></p>
  * <ul>
  *   <li><b>Mathematical Functions:</b> {@code min()}, {@code max()}, {@code lowerMedian()}</li>
  *   <li><b>Type Conversions:</b> {@code toDoubleList()} widens each float to double (same value; no extra precision)</li>
@@ -152,7 +151,7 @@ import com.landawn.abacus.util.stream.FloatStream;
  *   <li><b>Parallel Operations:</b> {@code parallelSort()} for large dataset optimization</li>
  * </ul>
  *
- * <p><b>Factory Methods:</b>
+ * <p><b>Factory Methods:</b></p>
  * <ul>
  *   <li><b>{@code of(float...)}:</b> Create from varargs array</li>
  *   <li><b>{@code copyOf(float[])}:</b> Create defensive copy of array</li>
@@ -160,7 +159,7 @@ import com.landawn.abacus.util.stream.FloatStream;
  *   <li><b>{@code random(int)}:</b> Create with random float values</li>
  * </ul>
  *
- * <p><b>Conversion Methods:</b>
+ * <p><b>Conversion Methods:</b></p>
  * <ul>
  *   <li><b>{@code toArray()}:</b> Convert to primitive float array</li>
  *   <li><b>{@code toDoubleList()}:</b> Convert to DoubleList (widening; no extra precision)</li>
@@ -168,7 +167,7 @@ import com.landawn.abacus.util.stream.FloatStream;
  *   <li><b>{@code stream()}:</b> Convert to FloatStream for functional processing</li>
  * </ul>
  *
- * <p><b>Deque-like Operations:</b>
+ * <p><b>Deque-like Operations:</b></p>
  * <ul>
  *   <li><b>{@code addFirst(float)}:</b> Insert at beginning (O(n) operation)</li>
  *   <li><b>{@code addLast(float)}:</b> Insert at end (O(1) amortized)</li>
@@ -178,7 +177,7 @@ import com.landawn.abacus.util.stream.FloatStream;
  *   <li><b>{@code getLast()}:</b> Access last element (O(1) operation)</li>
  * </ul>
  *
- * <p><b>Thread Safety:</b>
+ * <p><b>Thread Safety:</b></p>
  * <ul>
  *   <li><b>Not Thread-Safe:</b> This implementation is not synchronized</li>
  *   <li><b>External Synchronization:</b> Required when any thread may mutate the list</li>
@@ -186,7 +185,7 @@ import com.landawn.abacus.util.stream.FloatStream;
  *   <li><b>Read-Only Access:</b> Concurrent reads require safe publication and no concurrent mutation</li>
  * </ul>
  *
- * <p><b>Capacity Management:</b>
+ * <p><b>Capacity Management:</b></p>
  * <ul>
  *   <li><b>Initial Capacity:</b> The no-argument constructor starts with shared zero-length storage; first growth allocates at least 10 elements</li>
  *   <li><b>Growth Strategy:</b> 1.75x expansion when capacity exceeded</li>
@@ -194,7 +193,7 @@ import com.landawn.abacus.util.stream.FloatStream;
  *   <li><b>Trimming:</b> {@code trimToSize()} to reduce memory footprint</li>
  * </ul>
  *
- * <p><b>Error Handling:</b>
+ * <p><b>Error Handling:</b></p>
  * <ul>
  *   <li><b>IndexOutOfBoundsException:</b> For invalid index access</li>
  *   <li><b>NoSuchElementException:</b> For operations on empty lists</li>
@@ -202,7 +201,7 @@ import com.landawn.abacus.util.stream.FloatStream;
  *   <li><b>OutOfMemoryError:</b> When capacity exceeds available memory</li>
  * </ul>
  *
- * <p><b>Serialization Support:</b>
+ * <p><b>Serialization Support:</b></p>
  * <ul>
  *   <li><b>Serializable:</b> Implements {@link java.io.Serializable}</li>
  *   <li><b>Version Identifier:</b> Declares a fixed {@code serialVersionUID}</li>
@@ -211,7 +210,7 @@ import com.landawn.abacus.util.stream.FloatStream;
  *       {@code size} does not fit its {@code elementData}</li>
  * </ul>
  *
- * <p><b>Integration with Collections Framework:</b>
+ * <p><b>Integration with Collections Framework:</b></p>
  * <ul>
  *   <li><b>RandomAccess:</b> Indicates efficient random access capabilities</li>
  *   <li><b>Collection Compatibility:</b> Seamless conversion to standard collections</li>
@@ -219,7 +218,7 @@ import com.landawn.abacus.util.stream.FloatStream;
  *   <li><b>Stream API:</b> Full integration with FloatStream for functional processing</li>
  * </ul>
  *
- * <p><b>Mathematical and Statistical Operations:</b>
+ * <p><b>Mathematical and Statistical Operations:</b></p>
  * <ul>
  *   <li><b>Aggregation:</b> {@code min()} and {@code max()} are direct methods; sum is available via the stream API</li>
  *   <li><b>Central Tendency:</b> {@code lowerMedian()} selects the lower median without sorting or otherwise modifying the list</li>
@@ -227,7 +226,7 @@ import com.landawn.abacus.util.stream.FloatStream;
  *   <li><b>Duplicate Detection:</b> {@code containsDuplicates()}, {@code removeDuplicates()}</li>
  * </ul>
  *
- * <p><b>Comparison with Alternatives:</b>
+ * <p><b>Comparison with Alternatives:</b></p>
  * <ul>
  *   <li><b>vs List&lt;Float&gt;:</b> Avoids boxed element storage</li>
  *   <li><b>vs float[]:</b> Dynamic sizing, rich API, set operations, statistical functions</li>
@@ -235,7 +234,7 @@ import com.landawn.abacus.util.stream.FloatStream;
  *   <li><b>vs ArrayList&lt;Float&gt;:</b> No boxing overhead, primitive-specific methods</li>
  * </ul>
  *
- * <p><b>Best Practices:</b>
+ * <p><b>Best Practices:</b></p>
  * <ul>
  *   <li>Use {@code FloatList} when single-precision is sufficient for your application</li>
  *   <li>Specify initial capacity for known data sizes to avoid resizing</li>
@@ -244,7 +243,7 @@ import com.landawn.abacus.util.stream.FloatStream;
  *   <li>Be aware of floating-point precision limitations in comparisons</li>
  * </ul>
  *
- * <p><b>Performance Tips:</b>
+ * <p><b>Performance Tips:</b></p>
  * <ul>
  *   <li>Pre-size lists with known capacity using the {@code FloatList(int)} constructor</li>
  *   <li>Use {@code addLast()} instead of {@code addFirst()} for better performance</li>
@@ -253,7 +252,7 @@ import com.landawn.abacus.util.stream.FloatStream;
  *   <li>Consider {@code stream()} API for complex transformations and filtering</li>
  * </ul>
  *
- * <p><b>Common Patterns:</b>
+ * <p><b>Common Patterns:</b></p>
  * <ul>
  *   <li><b>3D Graphics:</b> {@code FloatList vertices = FloatList.of(x1, y1, z1, x2, y2, z2);}</li>
  *   <li><b>Audio Processing:</b> {@code FloatList samples = new FloatList(sampleRate);}</li>
@@ -261,7 +260,7 @@ import com.landawn.abacus.util.stream.FloatStream;
  *   <li><b>Scientific Data:</b> {@code FloatList measurements = FloatList.random(count);}</li>
  * </ul>
  *
- * <p><b>Related Classes:</b>
+ * <p><b>Related Classes:</b></p>
  * <ul>
  *   <li><b>{@link PrimitiveList}:</b> Abstract base class for all primitive list types</li>
  *   <li><b>{@link DoubleList}:</b> Higher precision floating-point list implementation</li>
@@ -270,7 +269,7 @@ import com.landawn.abacus.util.stream.FloatStream;
  *   <li><b>{@link FloatStream}:</b> Functional processing of float sequences</li>
  * </ul>
  *
- * <p><b>Usage Examples: Graphics Programming</b>
+ * <p><b>Usage Examples: Graphics Programming</b></p>
  * <pre>{@code
  * // Define 3D vertex data for a triangle
  * FloatList vertices = new FloatList(9);   // capacity for 3 vertices × 3 coordinates
@@ -565,6 +564,10 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
      * @throws NegativeArraySizeException if {@code length} is negative
      */
     public static FloatList random(final int length) throws NegativeArraySizeException {
+        if (length == 0) {
+            return new FloatList();
+        }
+
         final float[] a = new float[length];
         final ThreadLocalRandom random = ThreadLocalRandom.current();
 
@@ -728,9 +731,16 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
 
         final int numNew = c.size();
 
-        ensureCapacity(size + numNew);
+        // Same overflow report as addAll(index, ...): the int sum would wrap negative.
+        final long newSizeLong = (long) size + numNew;
 
-        N.copy(c.internalArray(), 0, elementData, size, numNew);
+        if (newSizeLong > MAX_ARRAY_SIZE) {
+            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
+        }
+
+        ensureCapacity((int) newSizeLong);
+
+        N.copy(c.elementData, 0, elementData, size, numNew);
 
         size += numNew;
 
@@ -746,7 +756,7 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
      * @param index the index at which to insert the first element from the specified list. Must be between 0 and size (inclusive).
      * @param c the FloatList containing elements to be inserted into this list. May be {@code null} or empty.
      * @return {@code true} if this list changed as a result of the call (i.e., if {@code c} was not {@code null} or empty)
-     * @throws IndexOutOfBoundsException if the index is out of range (index &lt; 0 || index &gt; size())
+     * @throws IndexOutOfBoundsException if the index is out of range ({@code index < 0 || index > size()})
      * @throws OutOfMemoryError if the required capacity exceeds the maximum supported array size or the backing array cannot be enlarged
      */
     @Override
@@ -758,18 +768,40 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
         }
 
         final int numNew = c.size();
+        final long newSizeLong = (long) size + numNew;
 
-        ensureCapacity(size + numNew);
-
-        final int numMoved = size - index;
-
-        if (numMoved > 0) {
-            N.copy(elementData, index, elementData, index + numNew, numMoved);
+        if (newSizeLong > MAX_ARRAY_SIZE) {
+            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
         }
 
-        N.copy(c.internalArray(), 0, elementData, index, numNew);
+        final int newSize = (int) newSizeLong;
+        final int numMoved = size - index;
 
-        size += numNew;
+        // Review 2026-11-28: when the array grows, build it in one pass (prefix, inserted, suffix), as Short/Byte/Boolean/
+        // CharList do, instead of ensureCapacity's copy followed by an in-place shift.
+        if (elementData.length < newSize) {
+            final float[] newData = new float[calNewCapacity(newSize, elementData.length)];
+
+            if (index > 0) {
+                N.copy(elementData, 0, newData, 0, index);
+            }
+
+            N.copy(c.elementData, 0, newData, index, numNew);
+
+            if (numMoved > 0) {
+                N.copy(elementData, index, newData, index + numNew, numMoved);
+            }
+
+            elementData = newData;
+        } else {
+            if (numMoved > 0) {
+                N.copy(elementData, index, elementData, index + numNew, numMoved);
+            }
+
+            N.copy(c.elementData, 0, elementData, index, numNew);
+        }
+
+        size = newSize;
 
         return true;
     }
@@ -795,7 +827,7 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
      * @param index the index at which to insert the first element from the specified array. Must be between 0 and size (inclusive).
      * @param a the array containing elements to be inserted into this list. May be {@code null} or empty.
      * @return {@code true} if this list changed as a result of the call (i.e., if the array was not {@code null} or empty)
-     * @throws IndexOutOfBoundsException if the index is out of range (index &lt; 0 || index &gt; size())
+     * @throws IndexOutOfBoundsException if the index is out of range ({@code index < 0 || index > size()})
      * @throws OutOfMemoryError if the required capacity exceeds the maximum supported array size or the backing array cannot be enlarged
      */
     @Override
@@ -807,18 +839,40 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
         }
 
         final int numNew = a.length;
+        final long newSizeLong = (long) size + numNew;
 
-        ensureCapacity(size + numNew);
-
-        final int numMoved = size - index;
-
-        if (numMoved > 0) {
-            N.copy(elementData, index, elementData, index + numNew, numMoved);
+        if (newSizeLong > MAX_ARRAY_SIZE) {
+            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
         }
 
-        N.copy(a, 0, elementData, index, numNew);
+        final int newSize = (int) newSizeLong;
+        final int numMoved = size - index;
 
-        size += numNew;
+        // Review 2026-11-28: when the array grows, build it in one pass (prefix, inserted, suffix), as Short/Byte/Boolean/
+        // CharList do, instead of ensureCapacity's copy followed by an in-place shift.
+        if (elementData.length < newSize) {
+            final float[] newData = new float[calNewCapacity(newSize, elementData.length)];
+
+            if (index > 0) {
+                N.copy(elementData, 0, newData, 0, index);
+            }
+
+            N.copy(a, 0, newData, index, numNew);
+
+            if (numMoved > 0) {
+                N.copy(elementData, index, newData, index + numNew, numMoved);
+            }
+
+            elementData = newData;
+        } else {
+            if (numMoved > 0) {
+                N.copy(elementData, index, elementData, index + numNew, numMoved);
+            }
+
+            N.copy(a, 0, elementData, index, numNew);
+        }
+
+        size = newSize;
 
         return true;
     }
@@ -882,23 +936,22 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
      * @return {@code true} if this list contained one or more occurrences of the specified element
      */
     public boolean removeAllOccurrences(final float e) {
-        int w = 0;
+        int w = indexOf(e);
 
-        for (int i = 0; i < size; i++) {
+        if (w < 0) {
+            return false;
+        }
+
+        for (int i = w + 1; i < size; i++) {
             if (!N.equals(elementData[i], e)) {
                 elementData[w++] = elementData[i];
             }
         }
 
-        final int numRemoved = size - w;
+        N.fill(elementData, w, size, 0);
+        size = w;
 
-        if (numRemoved > 0) {
-            N.fill(elementData, w, size, 0);
-
-            size = w;
-        }
-
-        return numRemoved > 0;
+        return true;
     }
 
     /**
@@ -1036,12 +1089,12 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
             }
 
         } else {
-            // Membership only: the kept order comes from the in-place compaction, so a plain HashSet suffices.
-            final Set<Float> set = N.newHashSet(size);
-            set.add(elementData[0]);
+            // floatToIntBits matches Float.compare == 0 (canonical NaN, -0.0f != +0.0f) without boxing.
+            final N.IntKeySet set = new N.IntKeySet(Math.min(64, size));
+            set.add(Float.floatToIntBits(elementData[0]));
 
             for (int i = 1; i < size; i++) {
-                if (set.add(elementData[i])) {
+                if (set.add(Float.floatToIntBits(elementData[i]))) {
                     elementData[++idx] = elementData[i];
                 }
             }
@@ -1115,17 +1168,82 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
      * @return the number of elements removed
      */
     private int batchRemove(final FloatList c, final boolean complement) {
+        if (size == 0) {
+            return 0;
+        }
+
+        if (this == c) {
+            if (complement) {
+                return 0;
+            }
+
+            final int removed = size;
+            clear();
+            return removed;
+        }
+
         final float[] elementData = this.elementData;//NOSONAR
 
         int w = 0;
 
         // Compaction must not change membership when another list wraps the same array.
         if (elementData == c.elementData || needToSet(size(), c.size())) {
-            final Set<Float> set = c.toSet();
+            if (size < c.size) {
+                // Hash the smaller list (this) and tick off hits while reading c before mutating elementData.
+                final N.IntKeySet unmatched = new N.IntKeySet(Math.min(64, size));
 
-            for (int i = 0; i < size; i++) {
-                if (set.contains(elementData[i]) == complement) {
-                    elementData[w++] = elementData[i];
+                for (int i = 0; i < size; i++) {
+                    unmatched.add(Float.floatToIntBits(elementData[i]));
+                }
+
+                boolean anyMatched = false;
+
+                for (int i = 0, len = c.size; i < len; i++) {
+                    if (unmatched.remove(Float.floatToIntBits(c.elementData[i]))) {
+                        anyMatched = true;
+
+                        if (unmatched.isEmpty()) {
+                            break;
+                        }
+                    }
+                }
+
+                if (!anyMatched) {
+                    if (!complement) {
+                        return 0;
+                    }
+
+                    final int removed = size;
+                    clear();
+                    return removed;
+                }
+
+                if (unmatched.isEmpty()) {
+                    if (complement) {
+                        return 0;
+                    }
+
+                    final int removed = size;
+                    clear();
+                    return removed;
+                }
+
+                for (int i = 0; i < size; i++) {
+                    if (unmatched.contains(Float.floatToIntBits(elementData[i])) != complement) {
+                        elementData[w++] = elementData[i];
+                    }
+                }
+            } else {
+                final N.IntKeySet set = new N.IntKeySet(Math.min(64, c.size));
+
+                for (int i = 0, len = c.size; i < len; i++) {
+                    set.add(Float.floatToIntBits(c.elementData[i]));
+                }
+
+                for (int i = 0; i < size; i++) {
+                    if (set.contains(Float.floatToIntBits(elementData[i])) == complement) {
+                        elementData[w++] = elementData[i];
+                    }
                 }
             }
         } else {
@@ -1189,7 +1307,7 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
      *
      * @param indices the array of indices at which elements should be removed. May be {@code null} or empty.
      *                Duplicate indices are handled correctly.
-     * @throws IndexOutOfBoundsException if any index is out of range (index &lt; 0 || index &gt;= size())
+     * @throws IndexOutOfBoundsException if any index is out of range ({@code index < 0 || index >= size()})
      * @see #removeAt(int)
      */
     @Override
@@ -1289,21 +1407,33 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
         }
 
         final int newSize = (int) newSizeLong;
+        final int replacementSize = replacement.size();
 
         if (elementData.length < newSize) {
-            // Grow with the same amortized policy ensureCapacity uses. Sizing the array to exactly
-            // newSize would make a loop of growing replaceRange calls reallocate and copy every time.
-            elementData = N.copyOf(elementData, calNewCapacity(newSize, elementData.length));
-        }
+            // Grow with the same amortized policy ensureCapacity uses, copying prefix/replacement/suffix once.
+            final float[] newData = new float[calNewCapacity(newSize, elementData.length)];
 
-        if (toIndex - fromIndex != replacement.size() && toIndex != size) {
-            N.copy(elementData, toIndex, elementData, fromIndex + replacement.size(), size - toIndex);
-        }
+            if (fromIndex > 0) {
+                N.copy(elementData, 0, newData, 0, fromIndex);
+            }
 
-        N.copy(replacement.elementData, 0, elementData, fromIndex, replacement.size());
+            N.copy(replacement.elementData, 0, newData, fromIndex, replacementSize);
 
-        if (newSize < size) {
-            N.fill(elementData, newSize, size, 0F);
+            if (toIndex < size) {
+                N.copy(elementData, toIndex, newData, fromIndex + replacementSize, size - toIndex);
+            }
+
+            elementData = newData;
+        } else {
+            if (toIndex - fromIndex != replacementSize && toIndex != size) {
+                N.copy(elementData, toIndex, elementData, fromIndex + replacementSize, size - toIndex);
+            }
+
+            N.copy(replacement.elementData, 0, elementData, fromIndex, replacementSize);
+
+            if (newSize < size) {
+                N.fill(elementData, newSize, size, 0F);
+            }
         }
 
         this.size = newSize;
@@ -1341,19 +1471,30 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
         final int newSize = (int) newSizeLong;
 
         if (elementData.length < newSize) {
-            // Grow with the same amortized policy ensureCapacity uses. Sizing the array to exactly
-            // newSize would make a loop of growing replaceRange calls reallocate and copy every time.
-            elementData = N.copyOf(elementData, calNewCapacity(newSize, elementData.length));
-        }
+            // Grow with the same amortized policy ensureCapacity uses, copying prefix/replacement/suffix once.
+            final float[] newData = new float[calNewCapacity(newSize, elementData.length)];
 
-        if (toIndex - fromIndex != replacement.length && toIndex != size) {
-            N.copy(elementData, toIndex, elementData, fromIndex + replacement.length, size - toIndex);
-        }
+            if (fromIndex > 0) {
+                N.copy(elementData, 0, newData, 0, fromIndex);
+            }
 
-        N.copy(replacement, 0, elementData, fromIndex, replacement.length);
+            N.copy(replacement, 0, newData, fromIndex, replacement.length);
 
-        if (newSize < size) {
-            N.fill(elementData, newSize, size, 0F);
+            if (toIndex < size) {
+                N.copy(elementData, toIndex, newData, fromIndex + replacement.length, size - toIndex);
+            }
+
+            elementData = newData;
+        } else {
+            if (toIndex - fromIndex != replacement.length && toIndex != size) {
+                N.copy(elementData, toIndex, elementData, fromIndex + replacement.length, size - toIndex);
+            }
+
+            N.copy(replacement, 0, elementData, fromIndex, replacement.length);
+
+            if (newSize < size) {
+                N.fill(elementData, newSize, size, 0F);
+            }
         }
 
         this.size = newSize;
@@ -1377,6 +1518,12 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
     public int replaceAll(final float oldVal, final float newVal) {
         if (size() == 0) {
             return 0;
+        }
+
+        // Require !isNaN and raw-bit identity so replaceAll(-0.0f, +0.0f) still replaces -0.0f with +0.0f
+        // and replaceAll(NaN, NaN) still overwrites non-canonical NaN bit payloads with newVal.
+        if (!Float.isNaN(oldVal) && Float.floatToRawIntBits(oldVal) == Float.floatToRawIntBits(newVal)) {
+            return frequency(oldVal);
         }
 
         int result = 0;
@@ -1501,7 +1648,7 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
      * at least one element {@code e} such that {@code Float.compare(e, valueToFind) == 0}.
      * This comparison method correctly handles NaN and signed zero values.
      *
-     * <p>This method performs a linear search through the list.
+     * <p>This method performs a linear search through the list.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1564,7 +1711,7 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
      */
     @Override
     public boolean containsAll(final FloatList c) {
-        if (N.isEmpty(c)) {
+        if (N.isEmpty(c) || c == this) {
             return true;
         } else if (isEmpty()) {
             return false;
@@ -1572,12 +1719,15 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
 
         if (needToSet(size(), c.size())) {
             if (size > c.size()) {
-                // Hash the smaller argument and tick its values off while scanning this list once,
-                // instead of hashing every element of this (larger) list.
-                final Set<Float> remaining = c.toSet();
+                // Hash the smaller argument and tick its values off while scanning this list once.
+                final N.IntKeySet remaining = new N.IntKeySet(Math.min(64, c.size));
+
+                for (int i = 0, len = c.size; i < len; i++) {
+                    remaining.add(Float.floatToIntBits(c.elementData[i]));
+                }
 
                 for (int i = 0; i < size; i++) {
-                    if (remaining.remove(elementData[i]) && remaining.isEmpty()) {
+                    if (remaining.remove(Float.floatToIntBits(elementData[i])) && remaining.isEmpty()) {
                         return true;
                     }
                 }
@@ -1585,10 +1735,14 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
                 return false;
             }
 
-            final Set<Float> set = this.toSet();
+            final N.IntKeySet set = new N.IntKeySet(Math.min(64, size));
+
+            for (int i = 0; i < size; i++) {
+                set.add(Float.floatToIntBits(elementData[i]));
+            }
 
             for (int i = 0, len = c.size(); i < len; i++) {
-                if (!set.contains(c.elementData[i])) {
+                if (!set.contains(Float.floatToIntBits(c.elementData[i]))) {
                     return false;
                 }
             }
@@ -1632,7 +1786,7 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
      *
      * @param c the FloatList to be checked for disjointness with this list. May be {@code null} or empty.
      * @return {@code true} if this list has no elements in common with the specified FloatList,
-     *         {@code false} if they share at least one element. Returns {@code true} if either list is empty.
+     *         {@code false} if they share at least one element. Returns {@code true} if either list is empty or {@code c} is {@code null}.
      */
     @Override
     public boolean disjoint(final FloatList c) {
@@ -1640,30 +1794,29 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
             return true;
         }
 
-        if (needToSet(size(), c.size())) {
-            if (size > c.size()) {
-                // Hash the smaller argument and probe it with this (larger) list.
-                final Set<Float> set = c.toSet();
+        if (c == this) {
+            return false;
+        }
 
-                for (int i = 0; i < size; i++) {
-                    if (set.contains(elementData[i])) {
-                        return false;
-                    }
-                }
+        final FloatList smaller = size <= c.size() ? this : c;
+        final FloatList larger = smaller == this ? c : this;
 
-                return true;
+        if (needToSet(smaller.size, larger.size)) {
+            // Hash the smaller list and probe it with the larger one.
+            final N.IntKeySet set = new N.IntKeySet(Math.min(64, smaller.size));
+
+            for (int i = 0, len = smaller.size; i < len; i++) {
+                set.add(Float.floatToIntBits(smaller.elementData[i]));
             }
 
-            final Set<Float> set = this.toSet();
-
-            for (int i = 0, len = c.size(); i < len; i++) {
-                if (set.contains(c.elementData[i])) {
+            for (int i = 0, len = larger.size; i < len; i++) {
+                if (set.contains(Float.floatToIntBits(larger.elementData[i]))) {
                     return false;
                 }
             }
         } else {
-            for (int i = 0, len = c.size(); i < len; i++) {
-                if (contains(c.elementData[i])) {
+            for (int i = 0, len = larger.size; i < len; i++) {
+                if (smaller.contains(larger.elementData[i])) {
                     return false;
                 }
             }
@@ -1716,7 +1869,7 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
      * @param b the list to find common elements with this list. May be {@code null} or empty.
      * @return a new FloatList containing elements present in both this list and the specified list,
      *         considering the minimum number of occurrences in either list.
-     *         Returns an empty list if either list is empty.
+     *         Returns an empty list if either list is empty or {@code b} is {@code null}.
      * @see #intersection(float[])
      * @see #difference(FloatList)
      * @see #symmetricDifference(FloatList)
@@ -1724,21 +1877,76 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
      */
     @Override
     public FloatList intersection(final FloatList b) {
-        if (isEmpty()) {
+        if (isEmpty() || N.isEmpty(b)) {
             return new FloatList();
         }
 
-        if (N.isEmpty(b)) {
-            return new FloatList();
+        if (b == this) {
+            return copy();
         }
 
-        final Multiset<Float> bOccurrences = b.toMultiset();
+        if (size < b.size) {
+            // Hash the smaller operand (this) to bound auxiliary memory to O(min(|this|, |b|)).
+            final IntList.IntCountMap remaining = new IntList.IntCountMap(Math.min(64, size));
+
+            for (int i = 0; i < size; i++) {
+                remaining.increment(Float.floatToIntBits(elementData[i]));
+            }
+
+            final IntList.IntCountMap matched = new IntList.IntCountMap(remaining.distinctSize());
+
+            for (int i = 0, len = b.size; i < len; i++) {
+                final int bits = Float.floatToIntBits(b.elementData[i]);
+
+                if (remaining.decrementIfPositive(bits)) {
+                    matched.increment(bits);
+
+                    if (remaining.totalCount() == 0) {
+                        return copy();
+                    }
+                }
+            }
+
+            final int matchedCount = (int) matched.totalCount();
+
+            if (matchedCount == 0) {
+                return new FloatList();
+            }
+
+            final FloatList c = new FloatList(matchedCount);
+
+            for (int i = 0, len = size; i < len; i++) {
+                final float v = elementData[i];
+
+                if (matched.decrementIfPositive(Float.floatToIntBits(v))) {
+                    c.add(v);
+
+                    if (matched.totalCount() == 0) {
+                        break;
+                    }
+                }
+            }
+
+            return c;
+        }
+
+        final IntList.IntCountMap bOccurrences = new IntList.IntCountMap(Math.min(64, b.size));
+
+        for (int i = 0, len = b.size; i < len; i++) {
+            bOccurrences.increment(Float.floatToIntBits(b.elementData[i]));
+        }
 
         final FloatList c = new FloatList(N.min(9, size(), b.size()));
 
         for (int i = 0, len = size(); i < len; i++) {
-            if (bOccurrences.remove(elementData[i])) {
-                c.add(elementData[i]);
+            final float v = elementData[i];
+
+            if (bOccurrences.decrementIfPositive(Float.floatToIntBits(v))) {
+                c.add(v);
+
+                if (bOccurrences.totalCount() == 0) {
+                    break;
+                }
             }
         }
 
@@ -1768,7 +1976,7 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
      * @param b the array to find common elements with this list. May be {@code null} or empty.
      * @return a new FloatList containing elements present in both this list and the specified array,
      *         considering the minimum number of occurrences in either source.
-     *         Returns an empty list if the array is {@code null} or empty.
+     *         Returns an empty list if this list is empty or the array is {@code null} or empty.
      * @see #intersection(FloatList)
      * @see #difference(float[])
      * @see #symmetricDifference(float[])
@@ -1826,13 +2034,84 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
             return of(N.copyOfRange(elementData, 0, size()));
         }
 
-        final Multiset<Float> bOccurrences = b.toMultiset();
+        if (b == this) {
+            return new FloatList();
+        }
+
+        if (size < b.size) {
+            // Hash the smaller operand (this) to bound auxiliary memory to O(min(|this|, |b|)).
+            final IntList.IntCountMap remaining = new IntList.IntCountMap(Math.min(64, size));
+
+            for (int i = 0; i < size; i++) {
+                remaining.increment(Float.floatToIntBits(elementData[i]));
+            }
+
+            final IntList.IntCountMap cancelled = new IntList.IntCountMap(remaining.distinctSize());
+
+            for (int i = 0, len = b.size; i < len; i++) {
+                final int bits = Float.floatToIntBits(b.elementData[i]);
+
+                if (remaining.decrementIfPositive(bits)) {
+                    cancelled.increment(bits);
+
+                    if (remaining.totalCount() == 0) {
+                        return new FloatList();
+                    }
+                }
+            }
+
+            final int cancelledCount = (int) cancelled.totalCount();
+
+            if (cancelledCount == 0) {
+                return copy();
+            }
+
+            final FloatList c = new FloatList(size - cancelledCount);
+
+            for (int i = 0, len = size; i < len; i++) {
+                final float v = elementData[i];
+
+                if (!cancelled.decrementIfPositive(Float.floatToIntBits(v))) {
+                    c.add(v);
+                } else if (cancelled.totalCount() == 0) {
+                    final int tailLen = len - i - 1;
+
+                    if (tailLen > 0) {
+                        c.ensureCapacity(c.size + tailLen);
+                        N.copy(elementData, i + 1, c.elementData, c.size, tailLen);
+                        c.size += tailLen;
+                    }
+
+                    break;
+                }
+            }
+
+            return c;
+        }
+
+        final IntList.IntCountMap bOccurrences = new IntList.IntCountMap(Math.min(64, b.size));
+
+        for (int i = 0, len = b.size; i < len; i++) {
+            bOccurrences.increment(Float.floatToIntBits(b.elementData[i]));
+        }
 
         final FloatList c = new FloatList(N.min(size(), N.max(9, size() - b.size())));
 
         for (int i = 0, len = size(); i < len; i++) {
-            if (!bOccurrences.remove(elementData[i])) {
-                c.add(elementData[i]);
+            final float v = elementData[i];
+
+            if (!bOccurrences.decrementIfPositive(Float.floatToIntBits(v))) {
+                c.add(v);
+            } else if (bOccurrences.totalCount() == 0) {
+                final int tailLen = len - i - 1;
+
+                if (tailLen > 0) {
+                    c.ensureCapacity(c.size + tailLen);
+                    N.copy(elementData, i + 1, c.elementData, c.size, tailLen);
+                    c.size += tailLen;
+                }
+
+                break;
             }
         }
 
@@ -1891,7 +2170,7 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
      * {@code -0.0f} does not match {@code 0.0f}.</p>
      *
      * <p>The order of elements is preserved, with elements from this list appearing first,
-     * followed by elements from the specified list.
+     * followed by elements from the specified list.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1920,6 +2199,7 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
      * @return a new FloatList containing elements that are present in either this list or the specified list,
      *         but not in both, considering the number of occurrences.
      *         Returns a copy of this list if {@code b} is {@code null} or empty, or a copy of {@code b} if this list is empty.
+     * @throws OutOfMemoryError if the resulting list length exceeds the maximum supported array size
      * @see #symmetricDifference(float[])
      * @see #difference(FloatList)
      * @see #intersection(FloatList)
@@ -1931,24 +2211,131 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
             return this.copy();
         } else if (isEmpty()) {
             return b.copy();
+        } else if (b == this) {
+            return new FloatList();
         }
 
-        final Multiset<Float> bOccurrences = b.toMultiset();
-        final FloatList c = new FloatList(N.max(9, Math.abs(size() - b.size())));
+        if (size < b.size) {
+            // Hash only this list's distinct elements to bound auxiliary memory to O(min(|this|, |b|)):
+            // values absent from this list survive in b unconditionally, and for values in this list the
+            // earliest max(0, count_b - count_a) positions in b survive in index order.
+            final IntList.IntCountMap bCountsForA = new IntList.IntCountMap(Math.min(64, size));
+
+            for (int i = 0; i < size; i++) {
+                bCountsForA.putZeroIfAbsent(Float.floatToIntBits(elementData[i]));
+            }
+
+            for (int i = 0, len = b.size; i < len; i++) {
+                bCountsForA.incrementIfPresent(Float.floatToIntBits(b.elementData[i]));
+            }
+
+            if (bCountsForA.totalCount() == 0) {
+                final long totalLen = (long) size + b.size;
+
+                if (totalLen > MAX_ARRAY_SIZE) {
+                    throw new OutOfMemoryError("Required capacity is too large: " + totalLen + " > " + MAX_ARRAY_SIZE);
+                }
+
+                final float[] res = new float[(int) totalLen];
+                N.copy(elementData, 0, res, 0, size);
+                N.copy(b.elementData, 0, res, size, b.size);
+                return of(res);
+            }
+
+            // Not presized for size: most elements may cancel, and the result keeps this array (review 2026-11-28: a
+            // size-long array was retained for a one-element result). ensureCapacity below sizes it for the final length.
+            final FloatList c = new FloatList(Math.min(size, 9));
+            int cancelledCount = 0;
+
+            for (int i = 0; i < size; i++) {
+                final float v = elementData[i];
+
+                if (bCountsForA.decrementIfPositive(Float.floatToIntBits(v))) {
+                    cancelledCount++;
+                } else {
+                    c.add(v);
+                }
+            }
+
+            final long totalLen = (long) size + b.size - 2L * cancelledCount;
+
+            if (totalLen > MAX_ARRAY_SIZE) {
+                throw new OutOfMemoryError("Required capacity is too large: " + totalLen + " > " + MAX_ARRAY_SIZE);
+            }
+
+            c.ensureCapacity((int) totalLen);
+            final float[] res = c.elementData;
+            int w = c.size;
+            int skipped = 0;
+
+            for (int i = 0, bLen = b.size; i < bLen; i++) {
+                final float v = b.elementData[i];
+
+                if (bCountsForA.decrementOrAbsent(Float.floatToIntBits(v))) {
+                    res[w++] = v;
+                } else if (++skipped == cancelledCount) {
+                    final int tailLen = bLen - i - 1;
+
+                    if (tailLen > 0) {
+                        N.copy(b.elementData, i + 1, res, w, tailLen);
+                        w += tailLen;
+                    }
+
+                    break;
+                }
+            }
+
+            c.size = w;
+            return c;
+        }
+
+        final IntList.IntCountMap bOccurrences = new IntList.IntCountMap(Math.min(64, b.size));
+
+        for (int i = 0, len = b.size; i < len; i++) {
+            bOccurrences.increment(Float.floatToIntBits(b.elementData[i]));
+        }
+
+        final FloatList c = new FloatList(N.max(9, size - b.size));
 
         for (int i = 0, len = size(); i < len; i++) {
-            if (!bOccurrences.remove(elementData[i])) {
-                c.add(elementData[i]);
+            final float v = elementData[i];
+
+            if (!bOccurrences.decrementIfPositive(Float.floatToIntBits(v))) {
+                c.add(v);
+            } else if (bOccurrences.totalCount() == 0) {
+                final int tailLen = len - i - 1;
+
+                if (tailLen > 0) {
+                    c.ensureCapacity(c.size + tailLen);
+                    N.copy(elementData, i + 1, c.elementData, c.size, tailLen);
+                    c.size += tailLen;
+                }
+
+                return c;
             }
         }
 
-        for (int i = 0, len = b.size(); i < len; i++) {
-            if (bOccurrences.remove(b.elementData[i])) {
-                c.add(b.elementData[i]);
+        final long remaining = bOccurrences.totalCount();
+
+        if (remaining > 0) {
+            final long totalLen = c.size + remaining;
+
+            if (totalLen > MAX_ARRAY_SIZE) {
+                throw new OutOfMemoryError("Required capacity is too large: " + totalLen + " > " + MAX_ARRAY_SIZE);
             }
 
-            if (bOccurrences.isEmpty()) {
-                break;
+            c.ensureCapacity((int) totalLen);
+
+            for (int i = 0, len = b.size(); i < len; i++) {
+                final float v = b.elementData[i];
+
+                if (bOccurrences.decrementIfPositive(Float.floatToIntBits(v))) {
+                    c.add(v);
+
+                    if (bOccurrences.totalCount() == 0) {
+                        break;
+                    }
+                }
             }
         }
 
@@ -1965,7 +2352,7 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
      * {@code -0.0f} does not match {@code 0.0f}.</p>
      *
      * <p>The order of elements is preserved, with elements from this list appearing first,
-     * followed by elements from the specified array.
+     * followed by elements from the specified array.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1985,8 +2372,8 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
      * that value's <i>earliest</i> positions in the second operand and emitted in index order. The portion emitted
      * from the second operand is therefore a subsequence of it by value, but the complete result is not necessarily equal to
      * {@code difference(b)}
-     * followed by {@code b.difference(this)} when the second operand holds duplicates of a partially
-     * cancelled value. For example {@code FloatList.of(2f).symmetricDifference(FloatList.of(2f, 1f, 2f))}
+     * followed by {@code FloatList.of(b).difference(this)} when the second operand holds duplicates of a partially
+     * cancelled value. For example {@code FloatList.of(2f).symmetricDifference(new float[] {2f, 1f, 2f})}
      * returns {@code [2.0, 1.0]}, whereas concatenating the two differences would give {@code [1.0, 2.0]};
      * both contain the same elements.</p>
      *
@@ -1994,6 +2381,7 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
      * @return a new FloatList containing elements that are present in either this list or the specified array,
      *         but not in both, considering the number of occurrences.
      *         Returns a copy of this list if {@code b} is {@code null} or empty, or a copy of {@code b} if this list is empty.
+     * @throws OutOfMemoryError if the resulting list length exceeds the maximum supported array size
      * @see #symmetricDifference(FloatList)
      * @see #difference(float[])
      * @see #intersection(float[])
@@ -2650,7 +3038,11 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
         rangeCheck(i);
         rangeCheck(j);
 
-        set(i, set(j, elementData[i]));
+        if (i != j) {
+            final float tmp = elementData[i];
+            elementData[i] = elementData[j];
+            elementData[j] = tmp;
+        }
     }
 
     /**
@@ -2731,12 +3123,20 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
     @Override
     public List<FloatList> split(final int fromIndex, final int toIndex, final int chunkSize) throws IndexOutOfBoundsException, IllegalArgumentException {
         checkFromToIndex(fromIndex, toIndex);
+        N.checkArgPositive(chunkSize, cs.chunkSize);
 
-        final List<float[]> arrays = N.split(elementData, fromIndex, toIndex, chunkSize);
-        final List<FloatList> result = new ArrayList<>(arrays.size());
+        final int len = toIndex - fromIndex;
 
-        for (final float[] array : arrays) {
-            result.add(of(array));
+        if (len == 0) {
+            return new ArrayList<>();
+        }
+
+        final List<FloatList> result = new ArrayList<>((len - 1) / chunkSize + 1);
+
+        for (int i = fromIndex; i < toIndex;) {
+            final int end = (toIndex - i) <= chunkSize ? toIndex : i + chunkSize;
+            result.add(of(N.copyOfRange(elementData, i, end)));
+            i = end;
         }
 
         return result;
@@ -2752,7 +3152,7 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
     @Override
     public FloatList trimToSize() {
         if (elementData.length > size) {
-            elementData = N.copyOfRange(elementData, 0, size);
+            elementData = size == 0 ? N.EMPTY_FLOAT_ARRAY : N.copyOfRange(elementData, 0, size);
         }
 
         return this;
@@ -2848,6 +3248,10 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
      * @return a new DoubleList containing all elements from this list converted to double values
      */
     public DoubleList toDoubleList() {
+        if (size == 0) {
+            return new DoubleList();
+        }
+
         final double[] a = new double[size];
 
         for (int i = 0; i < size; i++) {
@@ -3099,7 +3503,9 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
     public float removeLast() throws NoSuchElementException {
         throwNoSuchElementExceptionIfEmpty();
 
-        return removeAt(size - 1);
+        final float oldValue = elementData[--size];
+        elementData[size] = 0;
+        return oldValue;
     }
 
     /**
@@ -3217,7 +3623,7 @@ public final class FloatList extends PrimitiveList<Float, float[], FloatList> {
                     "Invalid serialized FloatList: size=" + sz + ", elementData=" + (a == null ? "null" : a.getClass().getSimpleName()));
         }
 
-        elementData = array;
+        elementData = array.length == 0 ? N.EMPTY_FLOAT_ARRAY : array;
         size = sz;
     }
 }

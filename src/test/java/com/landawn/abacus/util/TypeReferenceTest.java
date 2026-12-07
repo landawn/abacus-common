@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.reflect.GenericArrayType;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.WildcardType;
 import java.util.ArrayList;
@@ -32,6 +33,9 @@ public class TypeReferenceTest extends TestBase {
     }
 
     private abstract static class GenericArrayTypeReference<T> extends TypeReference<T[]> {
+    }
+
+    private abstract static class TwoDimGenericArrayReference<T> extends TypeReference<T[][]> {
     }
 
     private abstract static class WildcardTypeReference<T> extends TypeReference<List<? extends T>> {
@@ -456,6 +460,63 @@ public class TypeReferenceTest extends TestBase {
     @SuppressWarnings({ "rawtypes", "unchecked" })
     public void testUnresolvedVariableInOwnerTypeRejected() {
         assertThrows(IllegalArgumentException.class, () -> new OwnerVar() {
+        });
+    }
+
+    @Test
+    public void testResolvesMultiDimensionalGenericArraysAndRecursiveOwnerTypes() {
+        final TypeReference<String[][]> twoDimStringArray = new TwoDimGenericArrayReference<>() {
+        };
+        final TypeReference<String[][]> directTwoDimStringArray = new TypeReference<>() {
+        };
+        assertEquals(String[][].class, twoDimStringArray.javaType());
+        assertEquals(directTwoDimStringArray, twoDimStringArray);
+        assertEquals(directTwoDimStringArray.hashCode(), twoDimStringArray.hashCode());
+        assertEquals(directTwoDimStringArray.toString(), twoDimStringArray.toString());
+
+        final TypeReference<List<String>[][]> twoDimGenericArray = new TwoDimGenericArrayReference<>() {
+        };
+        final TypeReference<List<String>[][]> directTwoDimGenericArray = new TypeReference<>() {
+        };
+        assertTrue(twoDimGenericArray.javaType() instanceof GenericArrayType);
+        assertEquals(directTwoDimGenericArray, twoDimGenericArray);
+        assertEquals(directTwoDimGenericArray.hashCode(), twoDimGenericArray.hashCode());
+        assertEquals("java.util.List<java.lang.String>[][]", twoDimGenericArray.toString());
+
+        final ReferenceOwner<String, Number> owner = new ReferenceOwner<>();
+        final TypeReference<Map<List<String>, List<? extends Number[]>>> recursive = owner.new RecursiveReference(new ReferenceOwner<>()) {
+        };
+        final TypeReference<Map<List<String>, List<? extends Number[]>>> expectedRecursive = new TypeReference<>() {
+        };
+        assertEquals(expectedRecursive, recursive);
+        assertEquals(expectedRecursive.hashCode(), recursive.hashCode());
+        assertEquals(expectedRecursive.javaType(), recursive.javaType());
+        assertEquals(expectedRecursive.type(), recursive.type());
+    }
+
+    abstract static class TwoArgTypeRefBase<A, B> extends TypeReference<Map<A, B>> {
+    }
+
+    abstract static class ReboundSingleHop<A> extends TwoArgTypeRefBase<String, A> {
+    }
+
+    @SuppressWarnings("rawtypes")
+    abstract static class RawIntermediateHop extends TwoArgTypeRefBase {
+    }
+
+    abstract static class PostRawParameterizedHop<A> extends RawIntermediateHop {
+    }
+
+    @Test
+    public void testMultiHopAndRawIntermediateSupertypeDoNotLeakTypeVariables() {
+        final TypeReference<Map<String, Integer>> rebound = new ReboundSingleHop<Integer>() {
+        };
+        final TypeReference<Map<String, Integer>> expected = new TypeReference<>() {
+        };
+        assertEquals(expected, rebound);
+        assertEquals(expected.javaType(), rebound.javaType());
+
+        assertThrows(IllegalArgumentException.class, () -> new PostRawParameterizedHop<Integer>() {
         });
     }
 }

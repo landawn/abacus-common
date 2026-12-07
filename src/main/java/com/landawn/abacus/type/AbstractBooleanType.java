@@ -92,8 +92,8 @@ public abstract class AbstractBooleanType extends AbstractPrimaryType<Boolean> {
      *       {@code true}; {@code "0"}, {@code "-1"}, {@code "n"}, {@code "N"} and {@code "false"} (any case) return
      *       {@code false}; any other text is rejected.</li>
      * </ul>
-     * <p><b>Note:</b> unlike {@link #valueOf(String)}, this method does not special-case blank text: an empty or
-     * whitespace-only string form yields {@link Boolean#FALSE} rather than the default value.</p>
+     * <p><b>Note:</b> unlike {@link #valueOf(String)}, blank (empty or whitespace-only) text yields
+     * {@link Boolean#FALSE} rather than {@link #defaultValue()}.</p>
      *
      * @param obj the source object to convert, may be {@code null}
      * @return the corresponding {@code Boolean} value, or the default value if the input is {@code null}
@@ -178,7 +178,7 @@ public abstract class AbstractBooleanType extends AbstractPrimaryType<Boolean> {
      * @param cbuf the character array to convert, may be {@code null}
      * @param offset the starting position in the array (0-based)
      * @param length the number of characters to read
-     * @return the corresponding {@code Boolean} value, or the default value if {@code cbuf} is {@code null} or {@code length} is 0
+     * @return the corresponding {@code Boolean} value, or the default value if {@code cbuf} is {@code null}, {@code length} is 0, or the region is blank
      * @throws IndexOutOfBoundsException if the requested nonempty region is read outside {@code cbuf}; a {@code null} buffer or zero length returns the default value without reading.
      * @throws IllegalArgumentException if the region is not blank and, without its padding, is none of the accepted texts
      */
@@ -219,7 +219,7 @@ public abstract class AbstractBooleanType extends AbstractPrimaryType<Boolean> {
     /**
      * Retrieves a boolean value from the specified {@code ResultSet} at the given column index.
      * Uses {@link java.sql.ResultSet#getBoolean(int)} which returns {@code false} for SQL {@code NULL} values.
-     * Therefore, SQL {@code NULL} values are converted to {@code false}, not {@code null}.
+     * Subclasses may override this to return {@code null} for SQL {@code NULL} values.
      *
      * @param rs the {@code ResultSet} to read from
      * @param columnIndex the column index (1-based)
@@ -235,7 +235,7 @@ public abstract class AbstractBooleanType extends AbstractPrimaryType<Boolean> {
     /**
      * Retrieves a boolean value from the specified {@code ResultSet} using the given column label.
      * Uses {@link java.sql.ResultSet#getBoolean(String)} which returns {@code false} for SQL {@code NULL} values.
-     * Therefore, SQL {@code NULL} values are converted to {@code false}, not {@code null}.
+     * Subclasses may override this to return {@code null} for SQL {@code NULL} values.
      *
      * @param rs the {@code ResultSet} to read from
      * @param columnName the column label

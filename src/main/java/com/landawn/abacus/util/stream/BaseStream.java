@@ -27,6 +27,7 @@ import java.util.function.Supplier;
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.annotation.IntermediateOp;
 import com.landawn.abacus.annotation.LazyEvaluation;
+import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.annotation.ParallelSupported;
 import com.landawn.abacus.annotation.SequentialOnly;
 import com.landawn.abacus.annotation.TerminalOp;
@@ -60,18 +61,33 @@ import lombok.experimental.Accessors;
  * <em>terminal</em> operations (which produce a result or side-effect). Most intermediate operations are
  * lazy; executing an operation such as {@code filter()} does not actually perform any filtering, but instead
  * creates a new stream that applies the filter when traversed. Operations marked with
- * {@link TerminalOpTriggered} are the exception: they may consume and materialize the upstream while creating
- * the returned stream.
+ * {@link TerminalOpTriggered} are the exception: they materialize the upstream before emitting results,
+ * typically on first traversal.
  *
  * <p><b>Key Features:</b>
  * <ul>
  *   <li><b>Lazy Evaluation:</b> Most intermediate operations are deferred until traversal; materializing
  *       operations are identified by {@link TerminalOpTriggered}</li>
- *   <li><b>Auto-closeable:</b> Streams are automatically closed after terminal operations complete</li>
+ *   <li><b>Auto-closeable:</b> Streams are automatically closed after terminal operations complete, whether normally
+ *       or exceptionally</li>
  *   <li><b>Parallel Support:</b> Supports both sequential and parallel execution modes</li>
  *   <li><b>Resource Management:</b> Proper resource cleanup through close handlers</li>
  *   <li><b>Type Safety:</b> Strongly typed with generic parameters for different stream aspects</li>
  * </ul>
+ *
+ * <p><b>⚠️ IMPORTANT - one thread, one pipeline:</b></p>
+ * <ol>
+ *   <li><b>A stream must not be used by more than one thread.</b> {@code BaseStream} is not thread-safe: create it,
+ *       call its operations and consume it on a single thread. A parallel stream ({@code parallel(..)}) runs its stages
+ *       on worker threads. That concurrency is internal to the stream; it does not make the stream itself safe to be
+ *       called from several threads. The one exception is {@code close()}, which may be called from another thread to
+ *       stop a traversal under way.</li>
+ *   <li><b>A stream is a one-off data pipeline.</b> It must not be reused, and it must not be used to create more than
+ *       one downstream branch: call at most one intermediate or terminal operation on a stream, and continue with the
+ *       stream that operation returns. (Calling {@code close()} on it afterwards, as try-with-resources does, is always
+ *       allowed.) Two streams derived from the same stream share its one source, so what either of them sees is
+ *       undefined; create a new stream for each pipeline.</li>
+ * </ol>
  *
  * <p><b>Stream Lifecycle:</b>
  * <ol>
@@ -117,6 +133,9 @@ import lombok.experimental.Accessors;
  *   <li>Stream instances are stateful, single-use lifecycle objects. They are neither immutable nor generally thread-safe.</li>
  *   <li>Most stream operations accept functional interfaces as parameters, enabling lambda expressions</li>
  *   <li>Operations should be non-interfering and stateless for predictable behavior</li>
+ *   <li>Unless an operation documents a snapshot, keep its source and input collections, arrays, and iterables
+ *       unchanged from the time the operation is called until traversal finishes or the stream is closed.
+ *       This includes the interval before a terminal operation starts.</li>
  * </ul>
  *
  * <p><b>Reading the per-operation characteristics:</b> each operation below carries a one-line
@@ -188,8 +207,8 @@ import lombok.experimental.Accessors;
  *     <tr>
  *       <td>{@code iterator()}</td>
  *       <td><b><i>abacus</i></b>: returns an extended iterator ({@code ObjIterator}/{@code IntIterator}/&hellip;); on
- *           {@code Stream} and the primitive streams it is also marked {@code @Deprecated} (advisory only - it nudges
- *           callers toward auto-closing usage), while {@code EntryStream.iterator()} is not deprecated
+ *           {@code Stream}, {@code EntryStream} and the primitive streams it is also marked {@code @Deprecated}
+ *           (advisory only - it nudges callers toward auto-closing usage)
  *           &middot; &#9888;&#65039; <b><i>JDK</i></b>: returns a plain
  *           {@code java.util.Iterator} (or {@code PrimitiveIterator}). In neither library does iterating to the
  *           end close the stream - close it yourself, e.g. with try-with-resources.</td>
@@ -197,8 +216,45 @@ import lombok.experimental.Accessors;
  *   </tbody>
  * </table>
  *
- * <br />
- * <br />
+ * <p>A {@code Collector} without {@code IDENTITY_FINISH} whose {@code finisher()} returns {@code null} makes the
+ * operation that finishes with it ({@code collect(Collector)}, {@code groupTo}/{@code toMap} downstreams,
+ * collector-based {@code split}, {@code sliding}, {@code collapse}, {@code window}, {@code groupJoin},
+ * {@code joinByRange}) throw {@link NullPointerException}, as {@code java.util.stream} does; the raw accumulation
+ * container is never returned in its place.</p>
+ *
+ * <p><b>Known limitations</b> (closing a stream while it is still being traversed):</p>
+ * <ul>
+ *   <li>{@link #close()} does not, in general, stop an iterator obtained before it: the iterator of an array,
+ *       collection or iterator source, and of per-element stages such as {@code map} / {@code filter} /
+ *       {@code step}, may keep returning the remaining elements ({@code filter}, {@code dropWhile} /
+ *       {@code skipUntil}, {@code mapPartial}, {@code intersection}, {@code difference},
+ *       {@code symmetricDifference} and {@code debounce} stop, though, once they have skipped 1,024 elements in a
+ *       row without returning one - except a {@code filter} or {@code dropWhile} / {@code skipUntil} applied
+ *       directly to an array-backed stream (and, on a {@code Stream}, an {@code intersection} / {@code difference}
+ *       built on it), whose scan is bounded by the array -; {@code skip} / {@code step} stop within the next 1,024
+ *       elements of a run they skip - within more for a {@code step} gap of over a million elements -, and
+ *       {@code skipRange} within the next 1,024 elements of the range it skips element by element). Behind the
+ *       following sequential stages it stops instead, returning at most the element {@code hasNext()} had already
+ *       reported and reading no further source element: on every stream type that has them, the {@code flatMap}
+ *       family ({@code flatMap}, {@code flatmap}, {@code flatMapArray}, {@code flattMap}, {@code flatMapTo*},
+ *       {@code flatmapTo*}, {@code flatMapArrayTo*}, {@code flatMapToObj}, {@code flatmapToObj},
+ *       {@code flatMapArrayToObj}), {@code mapMulti} and {@code mapMultiTo*}, {@code distinct()}, {@code top(..)},
+ *       {@code append}, {@code prepend} and {@code concat}; on a {@code Stream} also {@code distinct(merge)},
+ *       {@code distinctBy(keyMapper)}, {@code distinctBy(keyMapper, merge)}, {@code rollup()},
+ *       {@code combinations(length, true)}, {@code cartesianProduct(..)}, the {@code onEachSave(..)} overloads and
+ *       the lazy {@code groupBy} / {@code partitionBy} / {@code countBy}; and on an iterator-backed stream also
+ *       {@code split}, {@code splitAt} (the stream of the two parts, not the second part itself), {@code sliding},
+ *       {@code slidingMap}, {@code takeLast}, {@code skipLast}, {@code appendIfEmpty}, {@code defaultIfEmpty},
+ *       {@code ifEmpty} and {@code throwIfEmpty} (on an array-backed stream these keep returning the remaining
+ *       elements). {@code buffered()} (unless the stream is array-backed) and the parallel stages stop too, but their
+ *       threads may have read ahead, and a parallel stage that returns a primitive stream may first return the values
+ *       its worker threads had already produced; see {@link #iterator()}.</li>
+ *   <li>Closing a parallel stream - also implicitly, when a short-circuiting terminal such as {@code findFirst},
+ *       {@code anyMatch} or a downstream {@code limit} finishes - signals its workers to stop before upstream
+ *       {@code onClose} handlers run, but does not wait for already in-flight predicate, mapper, or action calls to
+ *       return (see {@link #close()}). Parallel stage callbacks should therefore not rely on resources that upstream
+ *       {@code onClose} handlers release.</li>
+ * </ul>
  *
  * @param <T> the type of elements in this stream
  * @param <A> the type of array that {@link #toArray()} returns for this stream type
@@ -603,11 +659,11 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      *       .toList();   // returns ["apple", null, "banana"]
      * }</pre>
      *
-     * <p>This method only runs sequentially, even in parallel streams, as noted by the
-     * {@code @SequentialOnly} annotation. The internal state required to track duplicates
-     * makes this operation less suitable for parallel processing.
+     * <p>Only the deduplication stage itself runs sequentially, as noted by the {@code @SequentialOnly}
+     * annotation; if invoked on a parallel stream, the returned stream remains parallel for downstream
+     * operations.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; buffers all elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; retains the distinct elements seen so far in memory (a primitive stream that is already sorted keeps only the previous element; object streams always keep the seen elements, because a {@code Comparable} ordering may be inconsistent with {@code equals}).
      *
      * @return a new stream consisting of the distinct elements of this stream
      * @throws IllegalStateException if the stream is already closed
@@ -632,8 +688,10 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * // Two occurrences of 2 (minimum count in both sources) and one occurrence of 3
      * }</pre>
      *
-     * <p>The order of elements in the resulting stream is determined by their order in the original stream.
-     * This method only runs sequentially, even in a parallel stream.
+     * <p>The order of elements in the resulting stream is determined by their order in the original stream
+     * on a sequential pipeline. Only the intersection stage itself runs sequentially, as noted by the
+     * {@code @SequentialOnly} annotation; if invoked on a parallel stream, the returned stream remains parallel
+     * for downstream operations.
      *
      * <p><b>Matching</b> uses {@code equals} on the (boxed) elements. For a primitive stream this means the
      * collection must hold the stream's own wrapper type:
@@ -642,9 +700,9 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * {@code Collection<Long>}, etc. Array elements are compared by identity, not by content as {@link #distinct()}
      * does. A {@code null} collection is treated as empty.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer this stream's elements, but copies the given collection into an internal multiset.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer this stream's elements, but copies the given collection into an internal multiset when this method is called (not on first traversal).
      *
-     * @param c the collection to find common elements with this stream
+     * @param c the collection to find common elements with this stream; a {@code null} collection is treated as empty
      * @return a new stream containing elements present in both this stream and the specified collection,
      *         considering the minimum number of occurrences in either source
      * @throws IllegalStateException if the stream is already closed
@@ -675,6 +733,10 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * // No '2' appears in the result because collection2 has more occurrences than stream2
      * }</pre>
      *
+     * <p>Only the difference stage itself runs sequentially, as noted by the {@code @SequentialOnly}
+     * annotation; if invoked on a parallel stream, the returned stream remains parallel for downstream
+     * operations.
+     *
      * <p><b>Matching</b> uses {@code equals} on the (boxed) elements. For a primitive stream this means the
      * collection must hold the stream's own wrapper type:
      * {@code ShortStream.of((short) 1, (short) 2).difference(Arrays.asList(1, 2))} compares {@code Short} with {@code Integer}, and {@code LongStream.of(1, 2).difference(List.of(1, 2))} compares
@@ -682,9 +744,9 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * {@code Collection<Long>}, etc. Array elements are compared by identity, not by content as {@link #distinct()}
      * does. A {@code null} collection is treated as empty.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer this stream's elements, but copies the given collection into an internal multiset.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer this stream's elements, but copies the given collection into an internal multiset when this method is called (not on first traversal).
      *
-     * @param c the collection to compare against this stream
+     * @param c the collection to compare against this stream; a {@code null} collection is treated as empty
      * @return a new stream containing the elements that are present in this stream but not in the specified collection,
      *         considering the number of occurrences.
      * @throws IllegalStateException if the stream is already closed
@@ -706,8 +768,9 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * after removing the minimum number of shared occurrences from both sources.
      *
      * <p>The order of elements from the original stream is preserved first, followed by
-     * the remaining elements from the collection.
-     * This method only runs sequentially, even in a parallel stream.
+     * the remaining elements from the collection, on a sequential pipeline. Only the symmetric-difference
+     * stage itself runs sequentially, as noted by the {@code @SequentialOnly} annotation; if invoked on a
+     * parallel stream, the returned stream remains parallel for downstream operations.
      *
      * <p><b>Note:</b> unlike {@link #intersection(Collection)} and {@link #difference(Collection)}, which accept a
      * {@code Collection<?>} (they only retain/remove this stream's own elements), this method accepts a
@@ -736,7 +799,7 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * {@code '\0'}): {@code IntStream.of(0).symmetricDifference(Arrays.asList((Integer) null))} yields
      * {@code [0, 0]}.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer this stream's elements, but copies the given collection into an internal multiset.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer this stream's elements, but counts the given collection's elements in an internal multiset when this method is called; the collection itself is read once more, after this stream's own elements, to emit its unmatched elements, so it must stay unchanged until then.
      *
      * @param c the collection to compare with this stream for symmetric difference
      * @return a new stream containing elements that are present in either this stream or the collection,
@@ -774,9 +837,10 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      *       .toList();   // returns ["cherry", "banana", "apple"]
      * }</pre>
      *
-     * <p>This method only runs sequentially, even in parallel streams, as noted by the
-     * {@code @SequentialOnly} annotation. Additionally, it triggers a terminal operation
-     * internally to collect all elements before reversing them.
+     * <p>Only the reversal stage itself runs sequentially, as noted by the {@code @SequentialOnly}
+     * annotation; if invoked on a parallel stream, the returned stream remains parallel for downstream
+     * operations. Upstream elements are materialized lazily on first traversal before emitting the first
+     * reversed element.
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation that {@link TerminalOpTriggered materializes the upstream before emitting results, possibly on first traversal}; {@link SequentialOnly always sequential}; buffers all elements in memory.
      *
@@ -818,15 +882,18 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      *       .toList();   // returns [4, 5, 1, 2, 3] - same as rotated(2) due to modulo operation
      * }</pre>
      *
-     * <p>This method only runs sequentially, even in parallel streams, as noted by the
-     * {@code @SequentialOnly} annotation. Additionally, it triggers a terminal operation
-     * internally to collect all elements before rotating them.
+     * <p>Only the rotation stage itself runs sequentially, as noted by the {@code @SequentialOnly}
+     * annotation; if invoked on a parallel stream, the returned stream remains parallel for downstream
+     * operations. Upstream elements are materialized lazily on first traversal before emitting the first
+     * rotated element &mdash; except for a distance of {@code 0}, which returns this stream itself without
+     * reading anything.
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation that {@link TerminalOpTriggered materializes the upstream before emitting results, possibly on first traversal}; {@link SequentialOnly always sequential}; buffers all elements in memory.
      *
      * @param distance the number of positions to rotate the elements; positive values rotate
      *                 elements to the right, negative values rotate elements to the left
-     * @return a new stream consisting of the elements of this stream rotated by the specified distance
+     * @return a new stream consisting of the elements of this stream rotated by the specified distance, or this
+     *         stream itself if {@code distance} is {@code 0}
      * @throws IllegalStateException if the stream is already closed
      * @see #reversed()
      * @see #shuffled()
@@ -860,9 +927,10 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      *       .toList();   // returns elements in random order, e.g., ["cherry", "apple", "date", "banana"]
      * }</pre>
      *
-     * <p>This method only runs sequentially, even in parallel streams, as noted by the
-     * {@code @SequentialOnly} annotation. Additionally, it triggers a terminal operation
-     * internally to collect all elements before shuffling them.
+     * <p>Only the shuffle stage itself runs sequentially, as noted by the {@code @SequentialOnly}
+     * annotation; if invoked on a parallel stream, the returned stream remains parallel for downstream
+     * operations. Upstream elements are materialized and shuffled lazily on first traversal before emitting
+     * the first element.
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation that {@link TerminalOpTriggered materializes the upstream before emitting results, possibly on first traversal}; {@link SequentialOnly always sequential}; buffers all elements in memory.
      *
@@ -902,9 +970,10 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      *       .toList();   // returns elements in deterministic random order
      * }</pre>
      *
-     * <p>This method only runs sequentially, even in parallel streams, as noted by the
-     * {@code @SequentialOnly} annotation. Additionally, it triggers a terminal operation
-     * internally to collect all elements before shuffling them.
+     * <p>Only the shuffle stage itself runs sequentially, as noted by the {@code @SequentialOnly}
+     * annotation; if invoked on a parallel stream, the returned stream remains parallel for downstream
+     * operations. Upstream elements are materialized and shuffled lazily on first traversal before emitting
+     * the first element.
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation that {@link TerminalOpTriggered materializes the upstream before emitting results, possibly on first traversal}; {@link SequentialOnly always sequential}; buffers all elements in memory.
      *
@@ -944,9 +1013,10 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      *       .toList();   // returns ["apple", "banana", "cherry", "date"]
      * }</pre>
      *
-     * <p>This method triggers a terminal operation internally to collect all elements before sorting them.
-     * Although this method is marked as {@code @ParallelSupported}, the sorting operation itself
-     * may not be performed in parallel depending on the stream implementation.
+     * <p>Upstream elements are materialized and sorted lazily on first traversal before emitting the first
+     * element (or this stream itself may be returned immediately if it is already sorted in natural order).
+     * Although this method is marked as {@code @ParallelSupported}, the sorting step itself may or may not
+     * run in parallel depending on the stream implementation.
      *
      * <p><b>&#9888;&#65039; Not supported by every stream type.</b> This operation is only meaningful when the
      * element type has a natural order. {@link EntryStream#sorted()} always throws
@@ -957,8 +1027,9 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation that {@link TerminalOpTriggered materializes the upstream before emitting results, possibly on first traversal}; {@link ParallelSupported parallel-supported}; buffers all elements in memory.
      *
-     * <p>For object streams, comparison during terminal traversal throws {@link ClassCastException}
-     * if the elements are not mutually {@link Comparable}.</p>
+     * <p>For {@link Stream}, {@code null} elements are ordered first (before any non-null element), and
+     * comparison during terminal traversal throws {@link ClassCastException} if the non-null elements are not
+     * mutually {@link Comparable}.</p>
      *
      * @return a new stream consisting of the elements of this stream in sorted order
      * @throws IllegalStateException if the stream is already closed
@@ -994,9 +1065,10 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      *       .toList();   // returns ["date", "cherry", "banana", "apple"]
      * }</pre>
      *
-     * <p>This method triggers a terminal operation internally to collect all elements before sorting them.
-     * Although this method is marked as {@code @ParallelSupported}, the sorting operation itself
-     * may not be performed in parallel depending on the stream implementation.
+     * <p>Upstream elements are materialized and sorted lazily on first traversal before emitting the first
+     * element (or this stream itself may be returned immediately if it is already sorted in reverse natural
+     * order). Although this method is marked as {@code @ParallelSupported}, the sorting step itself may or
+     * may not run in parallel depending on the stream implementation.
      *
      * <p><b>&#9888;&#65039; Not supported by every stream type.</b> This operation is only meaningful when the
      * element type has a natural order. {@link EntryStream#reverseSorted()} always throws
@@ -1006,8 +1078,9 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation that {@link TerminalOpTriggered materializes the upstream before emitting results, possibly on first traversal}; {@link ParallelSupported parallel-supported}; buffers all elements in memory.
      *
-     * <p>For object streams, comparison during terminal traversal throws {@link ClassCastException}
-     * if the elements are not mutually {@link Comparable}.</p>
+     * <p>For {@link Stream}, {@code null} elements are ordered last (after any non-null element), and
+     * comparison during terminal traversal throws {@link ClassCastException} if the non-null elements are not
+     * mutually {@link Comparable}.</p>
      *
      * @return a new stream consisting of the elements of this stream in reverse sorted order
      * @throws IllegalStateException if the stream is already closed
@@ -1095,12 +1168,18 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * original count multiplied by the specified number of rounds. A zero round count produces
      * an empty stream even for an unbounded source.
      *
+     * <p>Counting the returned stream of an array-backed source ({@code count()}) is computed in O(1) rather than iterated;
+     * if the total exceeds {@code Long.MAX_VALUE} it throws {@code ArithmeticException} and closes the stream as with any
+     * failed terminal operation, whereas calling {@code count()} directly on a manually obtained {@link #iterator()} leaves
+     * that iterator unconsumed on overflow.
+     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily;
      * {@link SequentialOnly always sequential}; retains elements for replay when more than one round is requested.
      *
      * @param rounds the number of times to repeat the elements of this stream; must be non-negative.
      *               A value of {@code 0} produces an empty stream.
-     * @return a new stream consisting of the elements of this stream repeated for the specified number of rounds
+     * @return a new stream consisting of the elements of this stream repeated for the specified number of rounds; may be
+     *         this stream itself (for example when {@code rounds} is {@code 1})
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code rounds} is negative.
      * @see #cycled()
@@ -1185,7 +1264,7 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      *
      * @param n the number of leading elements to skip
      * @return a new stream consisting of the remaining elements of this stream after discarding
-     *         the first n elements
+     *         the first n elements; may be this stream itself (for example when {@code n} is {@code 0})
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code n} is negative.
      * @see #limit(long)
@@ -1237,7 +1316,7 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * @param n the number of leading elements to skip
      * @param onSkip the action to perform on each skipped element
      * @return a new stream consisting of the remaining elements of this stream after skipping
-     *         the first n elements
+     *         the first n elements; may be this stream itself (for example when {@code n} is {@code 0})
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code n} is negative or {@code onSkip} is {@code null}.
      * @see #skip(long)
@@ -1284,7 +1363,8 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
      * @param maxSize the maximum number of elements to include in the new stream
-     * @return a new stream consisting of at most maxSize elements from this stream
+     * @return a new stream consisting of at most maxSize elements from this stream; may be this stream itself (for
+     *         example when an array-backed stream has no more than {@code maxSize} elements)
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code maxSize} is negative.
      * @see #skip(long)
@@ -1305,7 +1385,7 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * but may be more efficient as it can be optimized internally.
      * {@link Long#MAX_VALUE} is still a finite limit; it does not disable limiting for an unbounded source.
      *
-     * <p>Example usage:
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Get elements 3, 4, 5 from a stream of 1-10
      * Stream.of(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
@@ -1383,10 +1463,23 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * element is requested, so {@code step(1000).limit(2)} reads 1,001 elements, not 2,000, and a short-circuiting
      * terminal never reads the gap after the last element it takes.
      *
+     * <p>During manual iteration, if {@code hasNext()} or {@code next()} encounters a source failure while the gap after
+     * a selected element is skipped, the next such call resumes the unfinished gap, as {@code Seq.step} does (an element
+     * whose read failed counts as not skipped), in the object and the primitive streams alike. An upstream that skips
+     * with an {@code advance} of its own and has no resumable one is still skipped by it, one call per gap, and an
+     * interrupted skip behind it counts as complete unless that advance is failure-atomic, as before: for example the
+     * streams returned by {@code split(int, ..)}, {@code sliding(..)}, {@code splitAt(..)}, {@code cycled()} (in its
+     * first round), {@code combinations(int, true)}, {@code cartesianProduct(..)}, {@code rollup()}, the
+     * {@code mapFirst}/{@code mapLast} and the {@code appendIfEmpty(Supplier)} of an array-backed stream,
+     * {@code Stream.from(..)} and the {@code from(..)} of the primitive streams, the {@code boxed()}/{@code indexed()}
+     * streams and the conversions such as {@code asLongStream()} of the primitive streams, and the streams of
+     * {@code Dataset}, {@code Sheet} and {@code Seq.stream()}.
+     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
      * @param step the interval between selected elements; must be positive (greater than 0)
-     * @return a new stream consisting of every 'step'th element of this stream
+     * @return a new stream consisting of every 'step'th element of this stream; may be this stream itself (for example
+     *         when {@code step} is {@code 1})
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code step} is less than 1.
      * @see #limit(long)
@@ -1418,9 +1511,9 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      *       .forEach(request -> makeApiCall(request));
      * }</pre>
      *
-     * <p>This method only runs sequentially, even in parallel streams, as noted by the
-     * {@code @SequentialOnly} annotation. Rate limiting requires sequential processing to maintain
-     * the proper rate of element emission.
+     * <p>Only the rate-limiting stage itself runs sequentially, as noted by the {@code @SequentialOnly}
+     * annotation; if invoked on a parallel stream, the returned stream remains parallel for downstream
+     * operations.
      *
      * <p><b>Interruption.</b> Each permit is taken with {@link RateLimiter#acquire()}, whose wait is uninterruptible:
      * interrupting the consuming thread (for example through {@code Future.cancel(true)} or
@@ -1461,7 +1554,8 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * @param permitsPerSecond the rate limit, specified as permits per second. Must be positive.
      * @return a new stream with the rate limit applied.
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code permitsPerSecond} is negative, zero, or NaN.
+     * @throws IllegalArgumentException if {@code permitsPerSecond} is negative, zero, or NaN; the stream is closed
+     *         before the exception propagates
      * @see #rateLimited(RateLimiter)
      * @see #delay(Duration)
      * @see #debounce(Duration)
@@ -1470,7 +1564,23 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
     @SequentialOnly
     @IntermediateOp
     default S rateLimited(final double permitsPerSecond) throws IllegalStateException, IllegalArgumentException {
-        return rateLimited(RateLimiter.create(permitsPerSecond));
+        final RateLimiter rateLimiter;
+
+        try {
+            rateLimiter = RateLimiter.create(permitsPerSecond);
+        } catch (final IllegalArgumentException e) {
+            try {
+                close();
+            } catch (final Throwable e2) {
+                if (e2 != e) {
+                    e.addSuppressed(e2);
+                }
+            }
+
+            throw e;
+        }
+
+        return rateLimited(rateLimiter);
     }
 
     /**
@@ -1496,9 +1606,9 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * // Both streams share the same 10 permits per second limit
      * }</pre>
      *
-     * <p>This method only runs sequentially, even in parallel streams, as noted by the
-     * {@code @SequentialOnly} annotation. Rate limiting requires sequential processing to maintain
-     * the proper rate of element emission.
+     * <p>Only the rate-limiting stage itself runs sequentially, as noted by the {@code @SequentialOnly}
+     * annotation; if invoked on a parallel stream, the returned stream remains parallel for downstream
+     * operations.
      *
      * <p><b>Interruption.</b> Each permit is taken with {@link RateLimiter#acquire()}, whose wait is uninterruptible:
      * interrupting the consuming thread (for example through {@code Future.cancel(true)} or
@@ -1596,9 +1706,9 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * // Completes immediately as there are no elements
      * }</pre>
      *
-     * <p>This method only runs sequentially, even in parallel streams, as noted by the
-     * {@code @SequentialOnly} annotation. The delay mechanism requires sequential processing
-     * to maintain the proper timing between elements.
+     * <p>Only the delay stage itself runs sequentially, as noted by the {@code @SequentialOnly}
+     * annotation; if invoked on a parallel stream, the returned stream remains parallel for downstream
+     * operations.
      *
      * <p><b>Interruption.</b> The pause before each element is an uninterruptible sleep:
      * interrupting the consuming thread (for example through {@code Future.cancel(true)} or
@@ -1637,10 +1747,11 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
      * @param duration the duration to delay each element in the stream (except the first element).
-     *                 Must not be {@code null}.
-     * @return a new stream with the delay applied to each element.
+     *                 Must not be {@code null} or negative; a zero duration delays nothing.
+     * @return a new stream with the delay applied to each element, or this stream itself if the duration is zero.
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code duration} is {@code null}.
+     * @throws IllegalArgumentException if {@code duration} is {@code null} or negative; the stream is closed before the
+     *         exception propagates
      * @see #debounce(Duration)
      * @see #rateLimited(double)
      * @see #rateLimited(RateLimiter)
@@ -1663,11 +1774,12 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * <p><b>&#9888;&#65039; Millisecond resolution.</b> The conversion truncates toward zero, so a positive
      * duration shorter than one millisecond becomes {@code 0} and this operation applies <i>no delay at all</i>
      * &mdash; {@code delay(java.time.Duration.ofNanos(500_000))} is silently a no-op. Sub-millisecond pacing is
-     * not supported; round up to at least {@code ofMillis(1)} if any delay is required. A negative duration
-     * likewise produces no delay.
+     * not supported; round up to at least {@code ofMillis(1)} if any delay is required. A negative duration is
+     * rejected before the conversion, also one shorter than one millisecond.
      *
-     * <p>This method only runs sequentially, even in parallel streams, as noted by the
-     * {@code @SequentialOnly} annotation.
+     * <p>Only the delay stage itself runs sequentially, as noted by the {@code @SequentialOnly}
+     * annotation; if invoked on a parallel stream, the returned stream remains parallel for downstream
+     * operations.
      *
      * <p><b>Interruption.</b> As for {@link #delay(Duration)}, the pause before each element is an uninterruptible sleep:
      * interrupting the consuming thread (for example through {@code Future.cancel(true)} or
@@ -1679,10 +1791,13 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
      * @param duration the duration to delay each element in the stream (except the first element). Must not be
-     *                 {@code null}. Truncated to whole milliseconds; anything under one millisecond means no delay.
-     * @return a new stream with the delay applied to each element.
+     *                 {@code null} or negative. Truncated to whole milliseconds; a duration from zero up to (not
+     *                 including) one millisecond means no delay.
+     * @return a new stream with the delay applied to each element, or this stream itself if {@code duration} is at least
+     *         zero and shorter than one millisecond.
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code duration} is {@code null}.
+     * @throws IllegalArgumentException if {@code duration} is {@code null} or negative; the stream is closed before the
+     *         exception propagates
      * @throws ArithmeticException if the duration is too large to be represented in milliseconds; the stream is
      *         closed before the exception propagates
      * @see #delay(Duration)
@@ -1696,14 +1811,22 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
 
         if (duration != null) {
             try {
+                if (duration.isNegative()) {
+                    // deep review 2026-11-30 (round 12, D6): rejected before the conversion, with the message of
+                    // StreamBase.delay(java.time.Duration) and Seq: toMillis() turns a value between -1 ms and 0 into 0.
+                    throw new IllegalArgumentException("'duration' cannot be negative: " + duration);
+                }
+
                 durationToUse = Duration.ofMillis(duration.toMillis());
-            } catch (final ArithmeticException e) {
-                // An unrepresentable duration is an argument failure: release this stream like the null check does.
-                // Any close failure (Errors included) is suppressed onto e, as in StreamBase.delay(java.time.Duration).
+            } catch (final IllegalArgumentException | ArithmeticException e) {
+                // A negative or unrepresentable duration is an argument failure: release this stream like the null check
+                // does. Any close failure (Errors included) is suppressed onto e, as in StreamBase.delay(java.time.Duration).
                 try {
                     close();
                 } catch (final Throwable e2) {
-                    e.addSuppressed(e2);
+                    if (e2 != e) {
+                        e.addSuppressed(e2);
+                    }
                 }
 
                 throw e;
@@ -1722,10 +1845,10 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * {@code duration} after the previous one &mdash; all but the most recent element of the burst are
      * discarded; the most recent element survives. It is emitted when a later pull observes a gap of at least
      * {@code duration}, or when the upstream is exhausted. The final element of the stream is always emitted
-     * without waiting for an additional timer. Arrival time is measured with
-     * {@link System#currentTimeMillis()} at the moment each element is pulled from the upstream &mdash; the same
-     * clock the {@code window(...)} operators use &mdash; so this operator is only meaningful for streams
-     * whose upstream produces elements over time. For a stream that produces all of its elements immediately
+     * without waiting for an additional timer. Arrival time is measured with the monotonic
+     * {@link System#nanoTime()} at the moment each element is pulled from the upstream (the time-based
+     * {@code window(...)} operators use {@link System#currentTimeMillis()} instead), so this operator is only
+     * meaningful for streams whose upstream produces elements over time. For a stream that produces all of its elements immediately
      * (e.g. a stream over an in-memory collection), every gap is effectively zero, so only the single last
      * element is emitted.
      *
@@ -1749,9 +1872,12 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      *   <li>Within a burst (consecutive elements less than {@code duration} apart), only the most recent
      *       element survives; the earlier ones are silently discarded.</li>
      *   <li>The relative order of the surviving elements is preserved.</li>
-     *   <li>Arrival time is tracked with the wall-clock {@link System#currentTimeMillis()} at pull time, so a
-     *       backward or forward system-clock adjustment during traversal can make a gap look shorter or longer
-     *       than it really was.</li>
+     *   <li>Arrival time is tracked with the monotonic {@link System#nanoTime()} at pull time, so a backward or
+     *       forward system-clock (wall-clock) adjustment during traversal does not make a gap look shorter or
+     *       longer than it really was.</li>
+     *   <li>Closing the returned stream stops a burst that is being read: the read of the upstream ends within the
+     *       next 1,024 superseded elements, and the pending element is dropped (see "Known limitations" in the class
+     *       documentation).</li>
      * </ul>
      *
      * <p>Only the debounce step itself is forced sequential, as noted by the {@code @SequentialOnly} annotation.
@@ -1785,7 +1911,7 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      *   </tr>
      * </table>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; keeps at most one pending element in memory.
      *
      * @param duration the quiet period used to decide whether a pending element has been superseded.
      *                 Must not be {@code null} and must have a positive millisecond value.
@@ -1805,8 +1931,7 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * Performs the given action on the elements pulled by downstream/terminal operation.
      * This is an intermediate operation.
      *
-     * <br />
-     * Same as {@code onEach}.
+     * <p>Same as {@code onEach}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1921,31 +2046,34 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * Prepends the element of the provided optional to this stream.
      * If the optional is present, its element will appear before the elements of this stream in the resulting stream.
      *
+     * <p>The concrete optional type {@code OT} follows the stream type: {@link u.Optional}{@code <T>} for object streams
+     * and the corresponding primitive optional (e.g., {@link u.OptionalInt} for {@link IntStream}, not {@code java.util.OptionalInt}) for primitive streams.
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Prepend a default value if available
-     * Optional<String> defaultValue = Optional.of("Default");
+     * // Prepend a default value if available (using com.landawn.abacus.util.u.Optional)
+     * u.Optional<String> defaultValue = u.Optional.of("Default");
      * Stream<String> data = Stream.of("A", "B", "C");
      * data.prepend(defaultValue).toList();
      * // Returns ["Default", "A", "B", "C"]
      *
      * // Empty optional has no effect
-     * Optional<Integer> empty = Optional.empty();
-     * Stream<Integer> numbers = Stream.of(1, 2, 3);
+     * u.OptionalInt empty = u.OptionalInt.empty();
+     * IntStream numbers = IntStream.of(1, 2, 3);
      * numbers.prepend(empty).toList();
      * // Returns [1, 2, 3]
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @param operator the optional whose element should be prepended to this stream.
-     * @return a new stream consisting of the element of the provided optional (if present) followed by the elements of this stream.
+     * @param optional the optional whose element should be prepended to this stream.
+     * @return a stream consisting of the element of the provided optional (if present) followed by the elements of this stream, or this stream itself if {@code optional} is empty.
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code operator} is {@code null}
+     * @throws IllegalArgumentException if {@code optional} is {@code null}
      */
     @SequentialOnly
     @IntermediateOp
-    S prepend(OT operator) throws IllegalStateException, IllegalArgumentException;
+    S prepend(OT optional) throws IllegalStateException, IllegalArgumentException;
 
     /**
      * Appends the elements of the provided stream to this stream.
@@ -1981,31 +2109,34 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * Appends the element of the provided optional to this stream.
      * If the optional is present, its element will appear after the elements of this stream in the resulting stream.
      *
+     * <p>The concrete optional type {@code OT} follows the stream type: {@link u.Optional}{@code <T>} for object streams
+     * and the corresponding primitive optional (e.g., {@link u.OptionalInt} for {@link IntStream}, not {@code java.util.OptionalInt}) for primitive streams.
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Append an optional suffix value
+     * // Append an optional suffix value (using com.landawn.abacus.util.u.Optional)
      * Stream<String> data = Stream.of("A", "B", "C");
-     * Optional<String> suffix = Optional.of("END");
+     * u.Optional<String> suffix = u.Optional.of("END");
      * data.append(suffix).toList();
      * // Returns ["A", "B", "C", "END"]
      *
      * // Empty optional has no effect
-     * Stream<Integer> numbers = Stream.of(1, 2, 3);
-     * Optional<Integer> empty = Optional.empty();
+     * IntStream numbers = IntStream.of(1, 2, 3);
+     * u.OptionalInt empty = u.OptionalInt.empty();
      * numbers.append(empty).toList();
      * // Returns [1, 2, 3]
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @param operator the optional whose element should be appended to this stream.
-     * @return a new stream consisting of the elements of this stream followed by the element of the provided optional (if present).
+     * @param optional the optional whose element should be appended to this stream.
+     * @return a stream consisting of the elements of this stream followed by the element of the provided optional (if present), or this stream itself if {@code optional} is empty.
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code operator} is {@code null}
+     * @throws IllegalArgumentException if {@code optional} is {@code null}
      */
     @SequentialOnly
     @IntermediateOp
-    S append(OT operator) throws IllegalStateException, IllegalArgumentException;
+    S append(OT optional) throws IllegalStateException, IllegalArgumentException;
 
     /**
      * Returns a stream consisting of the elements of this stream if it is not empty, or the elements
@@ -2036,6 +2167,11 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
+     *
+     * <p>The supplier is invoked at most once, lazily, when the returned stream is first consumed and this stream turns
+     * out to be empty. If the supplier (or obtaining the supplied stream's elements) fails, that same exception is
+     * thrown again by every later attempt to consume the returned stream, until that stream is closed: an iterator
+     * obtained before the close reports no further elements afterwards (see {@link #iterator()}).
      *
      * @param supplier the supplier that provides an alternative stream if this stream is empty.
      * @return a new stream consisting of the elements of this stream if not empty, or the elements from the supplied stream if this stream was empty.
@@ -2319,7 +2455,8 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * All elements will be loaded into memory and sorted if not yet.
      * The returned map contains the percentile values as keys and the corresponding elements as values.
      *
-     * <p>This is a terminal operation and can only be processed sequentially.
+     * <p>This is a terminal operation. The elements are collected sequentially; a parallel stream then sorts them with a
+     * parallel sort.
      *
      * <p>This method uses predefined {@link Percentage} enum values to compute percentiles.
      * The available percentiles include common values such as:
@@ -2354,17 +2491,19 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * use {@link EntryStream#percentiles(java.util.Comparator)} there. Code written against {@code BaseStream}
      * rather than a concrete stream type must allow for that.
      *
-     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; buffers all elements in memory.
+     * <p>For {@link Stream}, {@code null} elements are ordered first (before any non-null element) when sorting.
+     *
+     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported} (sorts in parallel when the stream is parallel); buffers all elements in memory.
      *
      * @return an Optional containing a Map of Percentages to elements if the stream is not empty, otherwise an empty Optional.
      * @throws IllegalStateException if the stream is already closed
      * @throws UnsupportedOperationException always for {@link EntryStream}, whose entries have no natural order
      * @throws ClassCastException if the elements are not mutually {@link Comparable}; raised on the first comparison,
      *         when the terminal operation runs
-     * @see N#percentilesOfSorted(int[])
+     * @see N#percentilesOfSorted(Object[])
      * @see Percentage
      */
-    @SequentialOnly
+    @ParallelSupported
     @TerminalOp
     u.Optional<Map<Percentage, T>> percentiles() throws IllegalStateException, UnsupportedOperationException, ClassCastException;
 
@@ -2515,8 +2654,7 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * Returns an {@code Optional} containing the only element of this stream if it contains exactly one element, or an empty {@code Optional} if the stream is empty.
      * If the stream contains more than one element, an exception is thrown.
      *
-     * <br />
-     * This is a terminal operation and will close the stream.
+     * <p>This is a terminal operation and will close the stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2559,7 +2697,7 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      *
      * <p>This is a terminal operation that closes the stream after execution.
      * For primitive streams (IntStream, LongStream, etc.), this returns a primitive array.
-     * For object streams ({@link Stream}), this returns an {@code Object[]} array.
+     * For object streams ({@link Stream}) and {@link EntryStream}, this returns an {@code Object[]} array.
      * Use {@link Stream#toArray(java.util.function.IntFunction)} to get a typed array for object streams.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2576,7 +2714,7 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; buffers all elements in memory.
      *
      * @return an array containing the elements of this stream; the concrete type depends on the stream type
-     *         (e.g., {@code int[]} for {@link IntStream}, {@code Object[]} for {@link Stream})
+     *         (e.g., {@code int[]} for {@link IntStream}, {@code Object[]} for {@link Stream} and {@link EntryStream})
      * @throws IllegalStateException if the stream is already closed
      * @see #toList()
      * @see #toSet()
@@ -2848,9 +2986,9 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * @return a Multiset of the desired type containing the elements of this stream.
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code supplier} is {@code null}, or adding an element would overflow its
-     *         existing count in the supplied multiset
+     *         existing count in the supplied multiset; the stream is closed
      * @throws NullPointerException if {@code supplier} returns {@code null} (checked once, before any element is
-     *         added, so an empty stream is rejected too), or if the supplied multiset rejects a null element
+     *         added, so an empty stream is rejected too; the stream is closed), or if the supplied multiset rejects a null element
      * @see #toMultiset()
      * @see Multiset
      */
@@ -2913,6 +3051,31 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      *     }
      * } // closes the stream automatically
      * }</pre>
+     *
+     * <p><b>Do not iterate the returned iterator after this stream is closed.</b> Closing this stream may not stop the
+     * iteration on the returned iterator (see below), but once the stream has been closed, the iterator SHOULD NOT be
+     * iterated any further: call neither {@code hasNext()} nor {@code next()} on it again. The elements it may still
+     * return are not part of the stream's contract, and the resources behind them may already have been released.
+     *
+     * <p><b>After {@link #close()}:</b> closing the stream runs its close handlers but does not, in general, stop an
+     * iterator obtained from it earlier. The iterator of an array, collection, iterator, {@code iterate}/{@code generate}
+     * or {@code EntryStream} source, and of stages that only map, filter or reorder elements (such as {@code map},
+     * {@code filter} or {@code sorted}), may keep returning the remaining elements ({@code filter}, {@code dropWhile} /
+     * {@code skipUntil}, {@code mapPartial}, {@code intersection}, {@code difference}, {@code symmetricDifference} and
+     * {@code debounce} stop, though, once they have skipped 1,024 elements in a row without returning one - except a
+     * {@code filter} or {@code dropWhile} / {@code skipUntil} applied directly to an array-backed stream (and, on a
+     * {@code Stream}, an {@code intersection} / {@code difference} built on it), whose scan is bounded by the array -;
+     * {@code skip} / {@code step} stop within the next 1,024 elements of a run they skip - within more for a
+     * {@code step} gap of over a million elements -, and {@code skipRange} within the next 1,024 elements of the range
+     * it skips element by element: a reader thread of a downstream {@code buffered} or parallel stage could otherwise
+     * not be stopped inside such a scan of an endless source). Other stages, for example
+     * {@code distinct}, {@code flatmap}, {@code concat}/{@code append}, {@code buffered} (unless the stream is array-backed:
+     * its elements are already in memory, so {@code buffered} is then a plain view of the array) and the parallel stages,
+     * report no further elements instead (on a best-effort basis when {@code close()} runs on another thread; a parallel stage
+     * that returns a primitive stream may first return the values its worker threads had already produced). Behind a sequential
+     * {@code flatMap} / {@code flatMapTo*} / {@code flatMapToObj} stage the iterator stops too: it returns at most the
+     * element {@code hasNext()} reported before {@code close()} ran, and neither pulls another source element nor calls the
+     * mapper again.
      *
      * <p><b>Operation characteristics:</b> {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
@@ -2992,7 +3155,7 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return a new stream that is identical to this stream, but in sequential mode.
+     * @return a sequential stream with the same elements; may be this stream itself
      * @throws IllegalStateException if the stream is already closed
      * @see #parallel()
      * @see #isParallel()
@@ -3034,8 +3197,8 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * When to use parallel Streams?
      * <ul>
      * <li>First, do NOT and should NOT use parallel Streams if you don't have any problem with sequential Streams, because using parallel Streams has extra cost.</li>
-     * <li>Consider using parallel Streams only when <a href="http://gee.cs.oswego.edu/dl/html/StreamParallelGuidance.html">N(the number of elements) * Q(cost per element of F, the per-element function (usually a lambda)) is big enough(e.g., IO involved. Network: DB/web service request..., Reading/Writing file...)</a>.</li>
-     * <li>It's easy to test out the differences of performance by sequential Streams and parallel Streams with <a href="http://www.landawn.com/api-docs/com/landawn/abacus/util/Profiler.html">Profiler</a>.</li>
+     * <li>Consider using parallel Streams only when <a href="https://gee.cs.oswego.edu/dl/html/StreamParallelGuidance.html">N(the number of elements) * Q(cost per element of F, the per-element function (usually a lambda)) is big enough(e.g., IO involved. Network: DB/web service request..., Reading/Writing file...)</a>.</li>
+     * <li>It's easy to test out the differences of performance by sequential Streams and parallel Streams with {@link com.landawn.abacus.util.Profiler}.</li>
      * </ul>
      *
      * <p><b>Usage Examples:</b></p>
@@ -3111,7 +3274,7 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * <b>Comparison:</b>
      * <ul>
      * <li>Again, do NOT and should NOT use parallel Streams if you don't have any performance problem with sequential Streams, because using parallel Streams has extra cost.</li>
-     * <li>Again, consider using parallel Streams only when <a href="http://gee.cs.oswego.edu/dl/html/StreamParallelGuidance.html">N(the number of elements) * Q(cost per element of F, the per-element function (usually a lambda)) is big enough</a>.</li>
+     * <li>Again, consider using parallel Streams only when <a href="https://gee.cs.oswego.edu/dl/html/StreamParallelGuidance.html">N(the number of elements) * Q(cost per element of F, the per-element function (usually a lambda)) is big enough</a>.</li>
      * <li>The implementation of parallel Streams in abacus-core is more than 10 times slower than parallel Streams in JDK when Q is tiny (here is less than 0.0002 milliseconds by the test):
      *      <ul>
      *      <li>The implementation of parallel Streams in JDK still can beat the sequential/for loop when Q is tiny (Here is 0.00002 milliseconds by the test).
@@ -3129,8 +3292,7 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * <li>All primitive types are supported by Stream APIs in abacus-core except boolean</li>
      * </ul>
      *
-     * <br />
-     * A bit more about Lambdas/Stream APIs, you may hear that Lambdas/Stream APIs are <a href="http://blog.takipi.com/benchmark-how-java-8-lambdas-and-streams-can-make-your-code-5-times-slower/">5 times slower than imperative programming</a>.
+     * <p>A bit more about Lambdas/Stream APIs, you may hear that Lambdas/Stream APIs are <a href="http://blog.takipi.com/benchmark-how-java-8-lambdas-and-streams-can-make-your-code-5-times-slower/">5 times slower than imperative programming</a>.
      * It's {@code true} when Q and F are VERY, VERY tiny, like <code>f = (int a, int b) -> a + b;</code>.
      * But if we look into the samples in the article and think about it, it just takes less than 1 millisecond to get the max value in 100k numbers.
      * There is a potential performance issue only if the "get the max value in 100K numbers" is called many, many times in your API or single request.
@@ -3138,12 +3300,11 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * Usually we meet performance issue only if Q and F are big enough. However, the performance of Lambdas/Streams APIs is close to for loop when Q and F are big enough.
      * No matter in which scenario, we don't need to and should not be concerned about the performance of Lambdas/Stream APIs.
      *
-     * <br />
-     * Although it's in parallel Streams, it doesn't mean all the methods are executed in parallel.
+     * <p>Although it's in parallel Streams, it doesn't mean all the methods are executed in parallel.
      * Because the sequential way is as fast, or even faster than the parallel way for some methods, or is pretty challenging, if not possible, to implement the method by parallel approach.
      * Methods annotated with {@code @SequentialOnly} are executed in sequential way even in parallel Streams. For example:
-     * <br />
-     * <i>splitXXX/splitAt/splitBy/slidingXXX/collapse, distinct, reverse, rotate, shuffle, indexed, cached, top, kthLargest, count, toArray, toList, toSet, toMultiset...</i>
+     * <br>
+     * <i>split/splitAt/sliding/collapse, distinct, reversed, rotated, shuffled, indexed, top, kthLargest, count, toArray, toList, toSet, toMultiset...</i>
      *
      * <p><b>&#9888;&#65039; Encounter order is not preserved.</b> Unlike
      * {@link java.util.stream.BaseStream#parallel() the JDK}, a parallel stream here hands elements to
@@ -3162,8 +3323,10 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @return a new stream that is identical to this stream but configured for parallel execution
-     *         using the default thread count ({@code min(cpu_cores, 64)}, i.e. the CPU core count capped by the maximum allowed thread number per operation)
+     * @return a stream configured for parallel execution using the default thread count
+     *         ({@code min(cpu_cores, 16)} on Android, {@code min(cpu_cores, 64)} otherwise, i.e. the CPU core count capped
+     *         by the maximum allowed thread number per operation); always a new stream, also when this stream is already
+     *         parallel
      * @throws IllegalStateException if the stream is already closed
      * @see #sps(Function)
      * @see #sps(int, Function)
@@ -3173,7 +3336,7 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * @see com.landawn.abacus.util.Profiler#run(int, int, int, com.landawn.abacus.util.Throwables.Runnable)
      * @see <a href="https://www.infoq.com/presentations/parallel-java-se-8#downloadPdf">Understanding Parallel Stream Performance in Java SE 8</a>
      * @see <a href="https://www.baeldung.com/java-when-to-use-parallel-stream">When to Use a Parallel Stream in Java</a>
-     * @see <a href="http://gee.cs.oswego.edu/dl/html/StreamParallelGuidance.html">When to use parallel Streams</a>
+     * @see <a href="https://gee.cs.oswego.edu/dl/html/StreamParallelGuidance.html">When to use parallel Streams</a>
      */
     @SequentialOnly
     @IntermediateOp
@@ -3187,10 +3350,10 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * parallelized, or call {@link #sequential()} after that operation.
      *
      * <p>The actual number of threads used may be limited by the system. If the specified value is bigger than
-     * the maximum allowed thread number per operation ({@code min(64, cpu_cores * 8)}), the maximum allowed
-     * thread number per operation will be used. To parallelize this Stream with thread number bigger than
-     * {@code min(64, cpu_cores * 8)}, please specify {@code executor} by calling {@link #parallel(int, Executor)}
-     * or {@link #parallel(ParallelSettings)}.
+     * the maximum allowed thread number per operation ({@code min(16, cpu_cores)} on Android,
+     * {@code min(64, cpu_cores * 8)} otherwise), the maximum allowed thread number per operation will be used. To
+     * parallelize this Stream with a bigger thread number, please specify {@code executor} by calling
+     * {@link #parallel(int, Executor)} or {@link #parallel(ParallelSettings)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3210,10 +3373,11 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
      * @param maxThreadNum the maximum number of threads to use for parallel operations. If the specified value is
-     *        bigger than the maximum allowed thread number per operation ({@code min(64, cpu_cores * 8)}),
-     *        maximum allowed thread number per operation will be used. A value of {@code 0} uses the default
-     *        thread count of {@link #parallel()}.
-     * @return a new stream configured for parallel execution with the specified maximum thread count
+     *        bigger than the maximum allowed thread number per operation ({@code min(16, cpu_cores)} on Android,
+     *        {@code min(64, cpu_cores * 8)} otherwise), the maximum allowed thread number per operation will be used.
+     *        A value of {@code 0} uses the default thread count of {@link #parallel()}.
+     * @return a stream configured for parallel execution with the specified maximum thread count; always a new stream,
+     *         also when this stream is already parallel with the same thread count
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code maxThreadNum} is negative.
      * @see #sps(Function)
@@ -3285,10 +3449,11 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * @param executor the Executor to use for parallel operations. It must be large enough for the whole
      *          pipeline - see the pool-sizing note above. A virtual-thread executor may be used for a
      *          <i>single</i> parallel stage; see the warning above before sharing it across several stages.
-     *          This overload runs {@code min(min(64, cpu_cores * 8), cpu_cores)} threads per stage whatever the
-     *          executor's own size; use {@link #parallel(int, Executor)} to raise that, which is the overload
-     *          that can exceed the per-operation maximum.
-     * @return a new stream configured for parallel execution with the specified executor
+     *          This overload runs {@code min(cpu_cores, 16)} threads per stage on Android ({@code min(cpu_cores, 64)}
+     *          otherwise) whatever the executor's own size; use {@link #parallel(int, Executor)} to raise that, which is
+     *          the overload that can exceed the per-operation maximum.
+     * @return a stream configured for parallel execution with the specified executor; always a new stream, also when
+     *         this stream is already parallel
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code executor} is {@code null}.
      * @see #sps(Function)
@@ -3309,8 +3474,9 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * to be parallelized, or call {@link #sequential()} after that operation.
      *
      * <p>Unlike {@link #parallel(int)}, the specified {@code maxThreadNum} is not capped by the maximum
-     * allowed thread number per operation ({@code min(64, cpu_cores * 8)}) when an {@code executor} is
-     * specified, so this overload can be used to parallelize this Stream with a bigger thread number.
+     * allowed thread number per operation ({@code min(16, cpu_cores)} on Android, {@code min(64, cpu_cores * 8)}
+     * otherwise) when an {@code executor} is specified, so this overload can be used to parallelize this Stream
+     * with a bigger thread number.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3355,8 +3521,10 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      *          stage</i> - see the pool-sizing note above. A value of {@code 0} uses the default thread count
      *          of {@link #parallel()}.
      * @param executor the Executor to use for parallel operations.
-     *          {@code Executor} can be specified for bigger thread number than the maximum allowed thread number per operation ({@code min(64, cpu_cores * 8)}) or virtual thread.
-     * @return a new stream configured for parallel execution with the specified parameters
+     *          {@code Executor} can be specified for bigger thread number than the maximum allowed thread number per
+     *          operation ({@code min(16, cpu_cores)} on Android, {@code min(64, cpu_cores * 8)} otherwise) or virtual thread.
+     * @return a stream configured for parallel execution with the specified parameters; always a new stream, also when
+     *         this stream is already parallel with the same parameters
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code maxThreadNum} is negative, or if {@code executor} is {@code null}.
      * @see #sps(Function)
@@ -3398,7 +3566,8 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      *
      * @param parallelSettings the ParallelSettings object containing configuration for parallel execution,
      *        including maximum thread number, split strategy and executor
-     * @return a new stream configured for parallel execution with the specified settings
+     * @return a stream configured for parallel execution with the specified settings; always a new stream, also when
+     *         this stream is already parallel with the same settings
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code parallelSettings} is {@code null} or {@code parallelSettings.maxThreadNum()} is negative.
      * @see #sps(Function)
@@ -3422,10 +3591,11 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * On a stream that is already parallel, {@code operation} receives this stream unchanged: its current thread count,
      * split strategy and executor are kept (not reset to the defaults of {@link #parallel()}).
      *
-     * <p><b>&#9888;&#65039; Output order is not the source order.</b> The work runs on a parallel
-     * stream, so results are emitted in completion order; the trailing {@code sequential()} only
-     * affects later stages and does not restore it. Sort the result, or keep the pipeline
-     * sequential, if order matters.
+     * <p><b>&#9888;&#65039; Output order may differ from the source order.</b> {@code operation} runs on a
+     * parallel stream, so a parallel stage it applies (such as {@code map} or {@code filter}) can emit its results in
+     * completion order; an operation that adds no such stage ({@code s -> s}) keeps the source order. The trailing
+     * {@code sequential()} only affects later stages and does not restore the order. Sort the result, or keep the
+     * pipeline sequential, if order matters.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3437,7 +3607,7 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      *       .toList();
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation; invokes {@code operation} immediately (the returned pipeline is lazy only if {@code operation} returns a lazy stream); mode switching is {@link SequentialOnly always sequential}; buffering depends on {@code operation}.
      *
      * @param <SS> the type of the stream returned by the operation
      * @param operation the function that defines the operations to be performed in parallel mode
@@ -3468,6 +3638,12 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * defaults of {@link #parallel(int)}), and with a custom executor {@code maxThreadNum} is not capped the way
      * {@link #parallel(int)} caps it for the default executor.
      *
+     * <p><b>&#9888;&#65039; Output order may differ from the source order.</b> {@code operation} runs on a
+     * parallel stream, so a parallel stage it applies (such as {@code map} or {@code filter}) can emit its results in
+     * completion order; an operation that adds no such stage ({@code s -> s}) keeps the source order. The trailing
+     * {@code sequential()} only affects later stages and does not restore the order. Sort the result, or keep the
+     * pipeline sequential, if order matters.
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Parallelize only the expensive map operation with 8 threads
@@ -3478,7 +3654,7 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      *       .toList();
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation; invokes {@code operation} immediately (the returned pipeline is lazy only if {@code operation} returns a lazy stream); mode switching is {@link SequentialOnly always sequential}; buffering depends on {@code operation}.
      *
      * @param <SS> the type of the stream returned by the operation
      * @param maxThreadNum the maximum number of threads to use for the parallel operation;
@@ -3507,12 +3683,16 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * operation and then switches back to sequential mode.
      * This provides maximum control over the parallel execution of a specific operation.
      *
-     * <p>This method is equivalent to: {@code stream.parallel(maxThreadNum, executor).ops(map/filter/...).sequential()}
+     * <p>On a sequential stream this method is equivalent to:
+     * {@code stream.parallel(maxThreadNum, executor).ops(map/filter/...).sequential()}. On a stream that is already
+     * parallel, the stream's current split strategy is kept (not reset to the default of
+     * {@link #parallel(int, Executor)}) while the thread count and executor are updated.
      *
-     * <p><b>&#9888;&#65039; Output order is not the source order.</b> The work runs on a parallel
-     * stream, so results are emitted in completion order; the trailing {@code sequential()} only
-     * affects later stages and does not restore it. Sort the result, or keep the pipeline
-     * sequential, if order matters.
+     * <p><b>&#9888;&#65039; Output order may differ from the source order.</b> {@code operation} runs on a
+     * parallel stream, so a parallel stage it applies (such as {@code map} or {@code filter}) can emit its results in
+     * completion order; an operation that adds no such stage ({@code s -> s}) keeps the source order. The trailing
+     * {@code sequential()} only affects later stages and does not restore the order. Sort the result, or keep the
+     * pipeline sequential, if order matters.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3533,7 +3713,7 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * {@code executor} must be sized for all of them - see {@link #parallel(int, Executor)}. A single
      * parallel stage is safe with a pool of {@code maxThreadNum}.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation; invokes {@code operation} immediately (the returned pipeline is lazy only if {@code operation} returns a lazy stream); mode switching is {@link SequentialOnly always sequential}; buffering depends on {@code operation}.
      *
      * @param <SS> the type of the stream returned by the operation
      * @param maxThreadNum the maximum number of threads to use for the parallel operation;
@@ -3570,13 +3750,13 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * // In a parallel stream, execute a stateful operation sequentially
      * Stream.of(data)
      *       .parallel(8)
-     *       .map(expensiveOperation)  // processes in parallel
-     *       .psp(s -> s.sorted())     // sorts sequentially
-     *       .map(anotherOperation)    // switches back to parallel with same settings
+     *       .map(expensiveOperation)          // processes in parallel
+     *       .psp(s -> s.sorted().limit(10))   // sorts and takes top 10 sequentially
+     *       .map(anotherOperation)            // switches back to parallel with same settings
      *       .toList();
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation; invokes {@code operation} immediately (the returned pipeline is lazy only if {@code operation} returns a lazy stream); mode switching is {@link SequentialOnly always sequential}; buffering depends on {@code operation}.
      *
      * @param <SS> the type of the stream returned by the operation
      * @param operation the function that defines the operations to be performed in sequential mode
@@ -3602,12 +3782,11 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * <p>The transformation function receives the current stream and can apply any sequence of operations to it,
      * returning a potentially different type of stream. This provides maximum flexibility for stream manipulation.
      * The input retains its current execution mode, and the result uses the mode selected by the transfer function.
-     * Closing a non-null result also closes this stream.
+     * Closing the result also closes this stream.
      *
      * <p>If {@code transfer} throws, this stream is closed before the exception propagates. If it returns
-     * {@code null}, this stream is closed and {@code null} is returned - unlike {@link #sps(Function)} and
-     * {@link #psp(Function)}, which must call a method on the result and therefore reject a {@code null} result with
-     * {@code NullPointerException}. If it returns a stream that is already closed - including this stream
+     * {@code null}, this stream is closed and {@code NullPointerException} is thrown, as by {@link #sps(Function)} and
+     * {@link #psp(Function)}. If it returns a stream that is already closed - including this stream
      * itself, closed by {@code transfer} (e.g. {@code s -> { s.close(); return s; }}) - the result cannot be linked
      * to this stream's lifecycle: this stream is closed and {@code IllegalStateException} is thrown.
      *
@@ -3639,17 +3818,18 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      *
      * @param <RS> the type of the new stream
      * @param transfer the transformation function that takes the current stream and returns a new stream
-     * @return a new stream transformed by the provided function, or {@code null} if {@code transfer} returned
-     *         {@code null}
+     * @return a new stream transformed by the provided function
      * @throws IllegalStateException if the stream is already closed, or if {@code transfer} returns a stream that is
      *         already closed (this stream is then closed too)
-     * @throws IllegalArgumentException if {@code transfer} is {@code null}.
+     * @throws IllegalArgumentException if {@code transfer} is {@code null}; this stream is closed
+     * @throws NullPointerException if {@code transfer} returns {@code null}; this stream is closed
      */
     @Beta
     @ParallelSupported
     @IntermediateOp
     @SuppressWarnings("rawtypes")
-    <RS extends BaseStream> RS transform(Function<? super S, ? extends RS> transfer) throws IllegalStateException, IllegalArgumentException; //NOSONAR
+    <RS extends BaseStream> RS transform(Function<? super S, ? extends RS> transfer)
+            throws IllegalStateException, IllegalArgumentException, NullPointerException; //NOSONAR
 
     /**
      * Applies the provided function to the stream if it is not empty.
@@ -3771,12 +3951,18 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * <p>Streams are automatically closed when a terminal operation completes, so explicit closing
      * is typically not necessary. However, if a stream may be abandoned before a terminal operation
      * (e.g., due to an exception), it should be closed explicitly to ensure proper resource cleanup.
+     * A {@code buffered(..)} or parallel stream on the default executor that is abandoned without being closed can
+     * leave its worker threads blocked, and at JVM exit a shutdown hook waits up to 120 seconds for them to finish.
      *
      * <p>All registered close handlers (added via {@link #onClose(Runnable)}) are invoked when
      * this method is called, in the order they were registered.
      *
      * <p>Closing a stream is idempotent: calling {@code close()} multiple times has the same
-     * effect as calling it once.
+     * effect as calling it once. A concurrent closer waits for the owning thread's handlers. A reentrant close
+     * or a close selected to break a cycle involving stream closers, {@code Seq} closers or in-flight JDBC rows returns so
+     * cleanup can proceed.
+     * A parallel stream closes its cached sequential view after its own handlers finish. JDBC row callbacks
+     * retain their separate row-completion and deferral rules.
      *
      * <p><b>&#9888;&#65039; Closing does not wait for reader threads.</b> Operations that read their upstream on
      * other threads - {@code buffered(..)}, parallel stages, and the {@code parallelZip}/{@code parallelMerge}/
@@ -3850,8 +4036,8 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
      * }</pre>
      *
      * @see BaseStream#parallel(ParallelSettings)
-     * @see Stream#sps(Function)
-     * @see Stream#sps(int, Function)
+     * @see BaseStream#sps(Function)
+     * @see BaseStream#sps(int, Function)
      */
     enum SplitStrategy {
         /**
@@ -3877,6 +4063,15 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
          * their current element can immediately fetch the next one. However, the synchronization
          * overhead can become significant for very fast operations.
          *
+         * <p>The terminal operations of an array-backed parallel stream ({@code forEach}, {@code reduce},
+         * {@code collect}, {@code toMap}, the match and find operations, ...) reduce that overhead by letting a thread
+         * take a small run of consecutive elements at a time instead of a single one once the array is large: one
+         * element while a thread's share is below 256 elements, otherwise 1/128 of that share and never more than
+         * 1024 elements. A thread that is slow on one element therefore keeps back less than 1% of its share, and
+         * short arrays, where the elements are the expensive part, are still handed out one by one.
+         * {@code filter} takes the same small runs. {@code takeWhile}, {@code dropWhile}, {@code forEachUntil} and the
+         * other intermediate operations always take one element at a time.
+         *
          * <p>Best used when:
          * <ul>
          *   <li>Operations on each element take variable time</li>
@@ -3884,8 +4079,8 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
          *   <li>The stream is not backed by an array</li>
          * </ul>
          *
-         * @see Stream#sps(Function)
-         * @see Stream#sps(int, Function)
+         * @see BaseStream#sps(Function)
+         * @see BaseStream#sps(int, Function)
          */
         ITERATOR,
 
@@ -3908,6 +4103,14 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
          * <p>If stream elements are not stored in an array, {@code ARRAY} behaves the same
          * as {@code ITERATOR}, falling back to synchronized element-by-element processing.
          *
+         * <p>Intermediate operations such as {@code filter}, {@code map} and {@code flatMap} on an array-backed
+         * parallel stream also process fixed slices ({@code takeWhile} and {@code dropWhile} always pull from one
+         * shared cursor). Each worker publishes its results one by one as it goes through its own slice, so the
+         * next step sees elements of different slices interleaved rather than close to encounter order, and a
+         * short-circuiting step such as {@code limit(n)}, {@code first()} or {@code anyMatch} may receive elements
+         * from later slices while every slice keeps being processed.
+         * Prefer {@code ITERATOR} for short-circuiting pipelines with expensive per-element work.
+         *
          * <p>Best used when:
          * <ul>
          *   <li>The stream is backed by an array</li>
@@ -3916,8 +4119,8 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
          *   <li>The array is large enough to benefit from splitting</li>
          * </ul>
          *
-         * @see Stream#sps(Function)
-         * @see Stream#sps(int, Function)
+         * @see BaseStream#sps(Function)
+         * @see BaseStream#sps(int, Function)
          */
         ARRAY
     }
@@ -3977,6 +4180,28 @@ public interface BaseStream<T, A, P, C, OT, IT, ITER extends Iterator<T>, S exte
             this.maxThreadNum = maxThreadNum;
             this.splitStrategy = splitStrategy;
             this.executor = executor;
+        }
+
+        /**
+         * Returns the configured work-splitting strategy, or {@code null} if the stream default should be used.
+         *
+         * @return the configured split strategy, or {@code null}
+         * @deprecated by design — discouraged internal tuning hint; prefer {@code maxThreadNum}/{@code executor}.
+         */
+        @Deprecated
+        @MayReturnNull
+        public SplitStrategy splitStrategy() {
+            return splitStrategy;
+        }
+
+        /**
+         * Returns the configured executor for parallel tasks, or {@code null} if the stream default should be used.
+         *
+         * @return the configured executor, or {@code null}
+         */
+        @MayReturnNull
+        public Executor executor() {
+            return executor;
         }
     }
 }

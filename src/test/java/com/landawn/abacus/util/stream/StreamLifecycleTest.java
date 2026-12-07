@@ -549,7 +549,8 @@ public class StreamLifecycleTest extends StreamTestSupport {
             return s1[0];
         });
         assertDoesNotThrow(() -> s1[0].close());
-        assertEquals(1, calls.get());
+        // deep review 2026-11-30 (round 5, S-11): closing before any traversal no longer calls the supplier (was 1).
+        assertEquals(0, calls.get());
 
         calls.set(0);
         final AtomicInteger closes = new AtomicInteger();
@@ -576,6 +577,18 @@ public class StreamLifecycleTest extends StreamTestSupport {
         });
 
         stream.close();
+
+        // deep review 2026-11-30 (round 5, S-11): closing an untraversed deferred stream no longer calls the supplier
+        // (was 1 / 1), as Seq.defer; once the traversal has started, close() closes the supplied stream as before.
+        assertEquals(0, calls.get());
+        assertEquals(0, closed.get());
+
+        final Stream<Integer> started = Stream.defer(() -> {
+            calls.incrementAndGet();
+            return Stream.of(1).onClose(closed::incrementAndGet);
+        });
+        assertTrue(started.iterator().hasNext());
+        started.close();
 
         assertEquals(1, calls.get());
         assertEquals(1, closed.get());

@@ -17,9 +17,11 @@ package com.landawn.abacus.http;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.File;
+import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.PushbackInputStream;
 import java.io.Reader;
 import java.io.Writer;
 import java.net.HttpURLConnection;
@@ -41,8 +43,8 @@ import javax.net.ssl.SSLSocketFactory;
 import com.landawn.abacus.exception.HttpResponseException;
 import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.http.HttpHeaders.Names;
-import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.AsyncExecutor;
+import com.landawn.abacus.util.Beans;
 import com.landawn.abacus.util.ContinuableFuture;
 import com.landawn.abacus.util.ExceptionUtil;
 import com.landawn.abacus.util.IOUtil;
@@ -893,7 +895,8 @@ public final class HttpClient implements AutoCloseable {
      * String response = client.get();
      * }</pre>
      *
-     * @return The response body as a String
+     * @return The response body as a String, or {@code null} when the effective settings mark the
+     *         request as one-way ({@link HttpSettings#setOneWayRequest(boolean)})
      * @throws RejectedExecutionException if this client already has {@code maxConnection} requests in flight
      * @throws UncheckedIOException if opening the connection, transmitting the request, or reading or writing the response fails
      * @throws HttpResponseException if the response status code is not 2xx
@@ -913,7 +916,8 @@ public final class HttpClient implements AutoCloseable {
      * }</pre>
      *
      * @param settings Additional HTTP settings for this request (headers, timeouts, etc.)
-     * @return The response body as a String
+     * @return The response body as a String, or {@code null} when the effective settings mark the
+     *         request as one-way ({@link HttpSettings#setOneWayRequest(boolean)})
      * @throws RejectedExecutionException if this client already has {@code maxConnection} requests in flight
      * @throws UncheckedIOException if opening the connection, transmitting the request, or reading or writing the response fails
      * @throws HttpResponseException if the response status code is not 2xx
@@ -933,7 +937,8 @@ public final class HttpClient implements AutoCloseable {
      *
      * @param queryParameters Query parameters appended to the URL: a pre-encoded query
      *        {@code String}, a {@code Map}, or a bean. UTF-8 percent-encoded. May be {@code null}
-     * @return The response body as a String
+     * @return The response body as a String, or {@code null} when the effective settings mark the
+     *         request as one-way ({@link HttpSettings#setOneWayRequest(boolean)})
      * @throws IllegalArgumentException if {@code queryParameters} cannot be encoded as a query
      *         (a pre-encoded {@code String} that is not valid URI syntax, or a {@code Map} with a
      *         {@code null} key); the in-flight slot is not consumed
@@ -961,7 +966,8 @@ public final class HttpClient implements AutoCloseable {
      * @param queryParameters Query parameters appended to the URL: a pre-encoded query
      *        {@code String}, a {@code Map}, or a bean. UTF-8 percent-encoded. May be {@code null}
      * @param settings Additional HTTP settings for this request (headers, timeouts, etc.)
-     * @return The response body as a String
+     * @return The response body as a String, or {@code null} when the effective settings mark the
+     *         request as one-way ({@link HttpSettings#setOneWayRequest(boolean)})
      * @throws IllegalArgumentException if {@code queryParameters} cannot be encoded as a query
      *         (a pre-encoded {@code String} that is not valid URI syntax, or a {@code Map} with a
      *         {@code null} key); the in-flight slot is not consumed
@@ -986,7 +992,9 @@ public final class HttpClient implements AutoCloseable {
      *
      * @param <T> The type of the response object
      * @param resultClass The class of the expected response object
-     * @return The deserialized response object
+     * @return The deserialized response object, or {@code null} if {@code resultClass} is {@code null},
+     *         {@code Void.class}, or {@code void.class}, or if the effective settings mark the request as one-way
+     *         ({@link HttpSettings#setOneWayRequest(boolean)})
      * @throws RejectedExecutionException if this client already has {@code maxConnection} requests in flight
      * @throws UncheckedIOException if opening the connection, transmitting the request, or reading or writing the response fails
      * @throws HttpResponseException if the response status code is not 2xx and {@code resultClass}
@@ -1008,7 +1016,9 @@ public final class HttpClient implements AutoCloseable {
      * @param <T> The type of the response object
      * @param settings Additional HTTP settings for this request (headers, timeouts, etc.)
      * @param resultClass The class of the expected response object (for deserialization)
-     * @return The deserialized response object
+     * @return The deserialized response object, or {@code null} if {@code resultClass} is {@code null},
+     *         {@code Void.class}, or {@code void.class}, or if the effective settings mark the request as one-way
+     *         ({@link HttpSettings#setOneWayRequest(boolean)})
      * @throws RejectedExecutionException if this client already has {@code maxConnection} requests in flight
      * @throws UncheckedIOException if opening the connection, transmitting the request, or reading or writing the response fails
      * @throws HttpResponseException if the response status code is not 2xx and {@code resultClass}
@@ -1031,7 +1041,9 @@ public final class HttpClient implements AutoCloseable {
      * @param queryParameters Query parameters appended to the URL: a pre-encoded query
      *        {@code String}, a {@code Map}, or a bean. UTF-8 percent-encoded. May be {@code null}
      * @param resultClass The class of the expected response object (for deserialization)
-     * @return The deserialized response object
+     * @return The deserialized response object, or {@code null} if {@code resultClass} is {@code null},
+     *         {@code Void.class}, or {@code void.class}, or if the effective settings mark the request as one-way
+     *         ({@link HttpSettings#setOneWayRequest(boolean)})
      * @throws IllegalArgumentException if {@code queryParameters} cannot be encoded as a query
      *         (a pre-encoded {@code String} that is not valid URI syntax, or a {@code Map} with a
      *         {@code null} key); the in-flight slot is not consumed
@@ -1062,7 +1074,9 @@ public final class HttpClient implements AutoCloseable {
      *        {@code String}, a {@code Map}, or a bean. UTF-8 percent-encoded. May be {@code null}
      * @param settings Additional HTTP settings for this request (headers, timeouts, etc.)
      * @param resultClass The class of the expected response object (for deserialization)
-     * @return The deserialized response object
+     * @return The deserialized response object, or {@code null} if {@code resultClass} is {@code null},
+     *         {@code Void.class}, or {@code void.class}, or if the effective settings mark the request as one-way
+     *         ({@link HttpSettings#setOneWayRequest(boolean)})
      * @throws IllegalArgumentException if {@code queryParameters} cannot be encoded as a query
      *         (a pre-encoded {@code String} that is not valid URI syntax, or a {@code Map} with a
      *         {@code null} key); the in-flight slot is not consumed
@@ -1086,7 +1100,8 @@ public final class HttpClient implements AutoCloseable {
      * String response = client.delete();
      * }</pre>
      *
-     * @return The response body as a String
+     * @return The response body as a String, or {@code null} when the effective settings mark the
+     *         request as one-way ({@link HttpSettings#setOneWayRequest(boolean)})
      * @throws RejectedExecutionException if this client already has {@code maxConnection} requests in flight
      * @throws UncheckedIOException if opening the connection, transmitting the request, or reading or writing the response fails
      * @throws HttpResponseException if the response status code is not 2xx
@@ -1105,7 +1120,8 @@ public final class HttpClient implements AutoCloseable {
      * }</pre>
      *
      * @param settings Additional HTTP settings for this request (headers, timeouts, etc.)
-     * @return The response body as a String
+     * @return The response body as a String, or {@code null} when the effective settings mark the
+     *         request as one-way ({@link HttpSettings#setOneWayRequest(boolean)})
      * @throws RejectedExecutionException if this client already has {@code maxConnection} requests in flight
      * @throws UncheckedIOException if opening the connection, transmitting the request, or reading or writing the response fails
      * @throws HttpResponseException if the response status code is not 2xx
@@ -1125,7 +1141,8 @@ public final class HttpClient implements AutoCloseable {
      *
      * @param queryParameters Query parameters appended to the URL: a pre-encoded query
      *        {@code String}, a {@code Map}, or a bean. UTF-8 percent-encoded. May be {@code null}
-     * @return The response body as a String
+     * @return The response body as a String, or {@code null} when the effective settings mark the
+     *         request as one-way ({@link HttpSettings#setOneWayRequest(boolean)})
      * @throws IllegalArgumentException if {@code queryParameters} cannot be encoded as a query
      *         (a pre-encoded {@code String} that is not valid URI syntax, or a {@code Map} with a
      *         {@code null} key); the in-flight slot is not consumed
@@ -1153,7 +1170,8 @@ public final class HttpClient implements AutoCloseable {
      * @param queryParameters Query parameters appended to the URL: a pre-encoded query
      *        {@code String}, a {@code Map}, or a bean. UTF-8 percent-encoded. May be {@code null}
      * @param settings Additional HTTP settings for this request (headers, timeouts, etc.)
-     * @return The response body as a String
+     * @return The response body as a String, or {@code null} when the effective settings mark the
+     *         request as one-way ({@link HttpSettings#setOneWayRequest(boolean)})
      * @throws IllegalArgumentException if {@code queryParameters} cannot be encoded as a query
      *         (a pre-encoded {@code String} that is not valid URI syntax, or a {@code Map} with a
      *         {@code null} key); the in-flight slot is not consumed
@@ -1178,7 +1196,9 @@ public final class HttpClient implements AutoCloseable {
      *
      * @param <T> The type of the response object
      * @param resultClass The class of the expected response object (for deserialization)
-     * @return The deserialized response object
+     * @return The deserialized response object, or {@code null} if {@code resultClass} is {@code null},
+     *         {@code Void.class}, or {@code void.class}, or if the effective settings mark the request as one-way
+     *         ({@link HttpSettings#setOneWayRequest(boolean)})
      * @throws RejectedExecutionException if this client already has {@code maxConnection} requests in flight
      * @throws UncheckedIOException if opening the connection, transmitting the request, or reading or writing the response fails
      * @throws HttpResponseException if the response status code is not 2xx and {@code resultClass}
@@ -1200,7 +1220,9 @@ public final class HttpClient implements AutoCloseable {
      * @param <T> The type of the response object
      * @param settings Additional HTTP settings for this request (headers, timeouts, etc.)
      * @param resultClass The class of the expected response object (for deserialization)
-     * @return The deserialized response object
+     * @return The deserialized response object, or {@code null} if {@code resultClass} is {@code null},
+     *         {@code Void.class}, or {@code void.class}, or if the effective settings mark the request as one-way
+     *         ({@link HttpSettings#setOneWayRequest(boolean)})
      * @throws RejectedExecutionException if this client already has {@code maxConnection} requests in flight
      * @throws UncheckedIOException if opening the connection, transmitting the request, or reading or writing the response fails
      * @throws HttpResponseException if the response status code is not 2xx and {@code resultClass}
@@ -1224,7 +1246,9 @@ public final class HttpClient implements AutoCloseable {
      * @param queryParameters Query parameters appended to the URL: a pre-encoded query
      *        {@code String}, a {@code Map}, or a bean. UTF-8 percent-encoded. May be {@code null}
      * @param resultClass The class of the expected response object (for deserialization)
-     * @return The deserialized response object
+     * @return The deserialized response object, or {@code null} if {@code resultClass} is {@code null},
+     *         {@code Void.class}, or {@code void.class}, or if the effective settings mark the request as one-way
+     *         ({@link HttpSettings#setOneWayRequest(boolean)})
      * @throws IllegalArgumentException if {@code queryParameters} cannot be encoded as a query
      *         (a pre-encoded {@code String} that is not valid URI syntax, or a {@code Map} with a
      *         {@code null} key); the in-flight slot is not consumed
@@ -1255,7 +1279,9 @@ public final class HttpClient implements AutoCloseable {
      *        {@code String}, a {@code Map}, or a bean. UTF-8 percent-encoded. May be {@code null}
      * @param settings Additional HTTP settings for this request (headers, timeouts, etc.)
      * @param resultClass The class of the expected response object (for deserialization)
-     * @return The deserialized response object
+     * @return The deserialized response object, or {@code null} if {@code resultClass} is {@code null},
+     *         {@code Void.class}, or {@code void.class}, or if the effective settings mark the request as one-way
+     *         ({@link HttpSettings#setOneWayRequest(boolean)})
      * @throws IllegalArgumentException if {@code queryParameters} cannot be encoded as a query
      *         (a pre-encoded {@code String} that is not valid URI syntax, or a {@code Map} with a
      *         {@code null} key); the in-flight slot is not consumed
@@ -1281,10 +1307,12 @@ public final class HttpClient implements AutoCloseable {
      * }</pre>
      *
      * @param request The request body (can be String, byte[], File, InputStream, Reader, or any object for JSON/XML serialization)
-     * @return The response body as a String
+     * @return The response body as a String, or {@code null} when the effective settings mark the
+     *         request as one-way ({@link HttpSettings#setOneWayRequest(boolean)})
      * @throws IllegalArgumentException if the effective settings declare a {@code Content-Encoding}
      *         that conflicts with the compression the active content format applies; the in-flight
      *         slot is not consumed
+     * @throws UnsupportedOperationException if a request body is configured with Brotli compression, or a character-encoded request body is configured with a decode-only charset
      * @throws RejectedExecutionException if this client already has {@code maxConnection} requests in flight
      * @throws UncheckedIOException if opening the connection, transmitting the request, or reading or writing the response fails
      * @throws HttpResponseException if the response status code is not 2xx
@@ -1305,10 +1333,13 @@ public final class HttpClient implements AutoCloseable {
      * @param <T> The type of the response object
      * @param request The request body
      * @param resultClass The class of the expected response object
-     * @return The deserialized response object
+     * @return The deserialized response object, or {@code null} if {@code resultClass} is {@code null},
+     *         {@code Void.class}, or {@code void.class}, or if the effective settings mark the request as one-way
+     *         ({@link HttpSettings#setOneWayRequest(boolean)})
      * @throws IllegalArgumentException if the effective settings declare a {@code Content-Encoding}
      *         that conflicts with the compression the active content format applies; the in-flight
      *         slot is not consumed
+     * @throws UnsupportedOperationException if a request body is configured with Brotli compression, or a character-encoded request body is configured with a decode-only charset
      * @throws RejectedExecutionException if this client already has {@code maxConnection} requests in flight
      * @throws UncheckedIOException if opening the connection, transmitting the request, or reading or writing the response fails
      * @throws HttpResponseException if the response status code is not 2xx and {@code resultClass}
@@ -1331,10 +1362,12 @@ public final class HttpClient implements AutoCloseable {
      *
      * @param request The request body (can be String, byte[], File, InputStream, Reader, or any object for serialization)
      * @param settings Additional HTTP settings for this request (headers, timeouts, etc.)
-     * @return The response body as a String
+     * @return The response body as a String, or {@code null} when the effective settings mark the
+     *         request as one-way ({@link HttpSettings#setOneWayRequest(boolean)})
      * @throws IllegalArgumentException if the effective settings declare a {@code Content-Encoding}
      *         that conflicts with the compression the active content format applies; the in-flight
      *         slot is not consumed
+     * @throws UnsupportedOperationException if a request body is configured with Brotli compression, or a character-encoded request body is configured with a decode-only charset
      * @throws RejectedExecutionException if this client already has {@code maxConnection} requests in flight
      * @throws UncheckedIOException if opening the connection, transmitting the request, or reading or writing the response fails
      * @throws HttpResponseException if the response status code is not 2xx
@@ -1358,10 +1391,13 @@ public final class HttpClient implements AutoCloseable {
      * @param request The request body (can be String, byte[], File, InputStream, Reader, or any object for serialization)
      * @param settings Additional HTTP settings for this request (headers, timeouts, etc.)
      * @param resultClass The class of the expected response object (for deserialization)
-     * @return The deserialized response object
+     * @return The deserialized response object, or {@code null} if {@code resultClass} is {@code null},
+     *         {@code Void.class}, or {@code void.class}, or if the effective settings mark the request as one-way
+     *         ({@link HttpSettings#setOneWayRequest(boolean)})
      * @throws IllegalArgumentException if the effective settings declare a {@code Content-Encoding}
      *         that conflicts with the compression the active content format applies; the in-flight
      *         slot is not consumed
+     * @throws UnsupportedOperationException if a request body is configured with Brotli compression, or a character-encoded request body is configured with a decode-only charset
      * @throws RejectedExecutionException if this client already has {@code maxConnection} requests in flight
      * @throws UncheckedIOException if opening the connection, transmitting the request, or reading or writing the response fails
      * @throws HttpResponseException if the response status code is not 2xx and {@code resultClass}
@@ -1382,10 +1418,12 @@ public final class HttpClient implements AutoCloseable {
      * }</pre>
      *
      * @param request The request body
-     * @return The response body as a String
+     * @return The response body as a String, or {@code null} when the effective settings mark the
+     *         request as one-way ({@link HttpSettings#setOneWayRequest(boolean)})
      * @throws IllegalArgumentException if the effective settings declare a {@code Content-Encoding}
      *         that conflicts with the compression the active content format applies; the in-flight
      *         slot is not consumed
+     * @throws UnsupportedOperationException if a request body is configured with Brotli compression, or a character-encoded request body is configured with a decode-only charset
      * @throws RejectedExecutionException if this client already has {@code maxConnection} requests in flight
      * @throws UncheckedIOException if opening the connection, transmitting the request, or reading or writing the response fails
      * @throws HttpResponseException if the response status code is not 2xx
@@ -1406,10 +1444,13 @@ public final class HttpClient implements AutoCloseable {
      * @param <T> The type of the response object
      * @param request The request body (can be String, byte[], File, InputStream, Reader, or any object for serialization)
      * @param resultClass The class of the expected response object (for deserialization)
-     * @return The deserialized response object
+     * @return The deserialized response object, or {@code null} if {@code resultClass} is {@code null},
+     *         {@code Void.class}, or {@code void.class}, or if the effective settings mark the request as one-way
+     *         ({@link HttpSettings#setOneWayRequest(boolean)})
      * @throws IllegalArgumentException if the effective settings declare a {@code Content-Encoding}
      *         that conflicts with the compression the active content format applies; the in-flight
      *         slot is not consumed
+     * @throws UnsupportedOperationException if a request body is configured with Brotli compression, or a character-encoded request body is configured with a decode-only charset
      * @throws RejectedExecutionException if this client already has {@code maxConnection} requests in flight
      * @throws UncheckedIOException if opening the connection, transmitting the request, or reading or writing the response fails
      * @throws HttpResponseException if the response status code is not 2xx and {@code resultClass}
@@ -1432,10 +1473,12 @@ public final class HttpClient implements AutoCloseable {
      *
      * @param request The request body (can be String, byte[], File, InputStream, Reader, or any object for serialization)
      * @param settings Additional HTTP settings for this request (headers, timeouts, etc.)
-     * @return The response body as a String
+     * @return The response body as a String, or {@code null} when the effective settings mark the
+     *         request as one-way ({@link HttpSettings#setOneWayRequest(boolean)})
      * @throws IllegalArgumentException if the effective settings declare a {@code Content-Encoding}
      *         that conflicts with the compression the active content format applies; the in-flight
      *         slot is not consumed
+     * @throws UnsupportedOperationException if a request body is configured with Brotli compression, or a character-encoded request body is configured with a decode-only charset
      * @throws RejectedExecutionException if this client already has {@code maxConnection} requests in flight
      * @throws UncheckedIOException if opening the connection, transmitting the request, or reading or writing the response fails
      * @throws HttpResponseException if the response status code is not 2xx
@@ -1459,10 +1502,13 @@ public final class HttpClient implements AutoCloseable {
      * @param request The request body (can be String, byte[], File, InputStream, Reader, or any object for serialization)
      * @param settings Additional HTTP settings for this request (headers, timeouts, etc.)
      * @param resultClass The class of the expected response object (for deserialization)
-     * @return The deserialized response object
+     * @return The deserialized response object, or {@code null} if {@code resultClass} is {@code null},
+     *         {@code Void.class}, or {@code void.class}, or if the effective settings mark the request as one-way
+     *         ({@link HttpSettings#setOneWayRequest(boolean)})
      * @throws IllegalArgumentException if the effective settings declare a {@code Content-Encoding}
      *         that conflicts with the compression the active content format applies; the in-flight
      *         slot is not consumed
+     * @throws UnsupportedOperationException if a request body is configured with Brotli compression, or a character-encoded request body is configured with a decode-only charset
      * @throws RejectedExecutionException if this client already has {@code maxConnection} requests in flight
      * @throws UncheckedIOException if opening the connection, transmitting the request, or reading or writing the response fails
      * @throws HttpResponseException if the response status code is not 2xx and {@code resultClass}
@@ -1517,7 +1563,7 @@ public final class HttpClient implements AutoCloseable {
     }
 
     /**
-     * Executes an HTTP request with the specified method and request body.
+     * Executes an HTTP request with the specified method and request payload.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1528,14 +1574,16 @@ public final class HttpClient implements AutoCloseable {
      * @param request The payload: the request body for POST/PUT/OPTIONS, or query
      *        parameters appended to the URL (pre-encoded {@code String}, {@code Map} or bean) for
      *        every other method. May be {@code null} for no payload
-     * @return The response body as a String
+     * @return The response body as a String, or {@code null} when the effective settings mark the
+     *         request as one-way ({@link HttpSettings#setOneWayRequest(boolean)})
      * @throws IllegalArgumentException if {@code httpMethod} is {@code null}, the payload is routed
      *         to the URL and cannot be encoded as a query (a pre-encoded {@code String} that is not
      *         valid URI syntax, or a {@code Map} with a {@code null} key), or the effective settings
      *         declare a {@code Content-Encoding} that conflicts with the compression the active
      *         content format applies; the in-flight slot is not consumed
      * @throws UnsupportedOperationException if {@code httpMethod} is {@link HttpMethod#PATCH} or
-     *         {@link HttpMethod#CONNECT}, which {@link HttpURLConnection} cannot issue
+     *         {@link HttpMethod#CONNECT}, which {@link HttpURLConnection} cannot issue, or if a
+     *         request body is configured with Brotli compression, or a character-encoded request body is configured with a decode-only charset
      * @throws RejectedExecutionException if this client already has {@code maxConnection} requests in flight
      * @throws ClassCastException if the payload is routed to the URL as query parameters and is a {@code Map} with a non-{@code String}
      *         key, or an {@code Object[]} with a non-{@code String} name element
@@ -1563,14 +1611,17 @@ public final class HttpClient implements AutoCloseable {
      *        parameters appended to the URL (pre-encoded {@code String}, {@code Map} or bean) for
      *        every other method. May be {@code null} for no payload
      * @param resultClass The class of the expected response object (for deserialization)
-     * @return The deserialized response object
+     * @return The deserialized response object, or {@code null} if {@code resultClass} is {@code null},
+     *         {@code Void.class}, or {@code void.class}, or if the effective settings mark the request as one-way
+     *         ({@link HttpSettings#setOneWayRequest(boolean)})
      * @throws IllegalArgumentException if {@code httpMethod} is {@code null}, the payload is routed
      *         to the URL and cannot be encoded as a query (a pre-encoded {@code String} that is not
      *         valid URI syntax, or a {@code Map} with a {@code null} key), or the effective settings
      *         declare a {@code Content-Encoding} that conflicts with the compression the active
      *         content format applies; the in-flight slot is not consumed
      * @throws UnsupportedOperationException if {@code httpMethod} is {@link HttpMethod#PATCH} or
-     *         {@link HttpMethod#CONNECT}, which {@link HttpURLConnection} cannot issue
+     *         {@link HttpMethod#CONNECT}, which {@link HttpURLConnection} cannot issue, or if a
+     *         request body is configured with Brotli compression, or a character-encoded request body is configured with a decode-only charset
      * @throws RejectedExecutionException if this client already has {@code maxConnection} requests in flight
      * @throws ClassCastException if the payload is routed to the URL as query parameters and is a {@code Map} with a non-{@code String}
      *         key, or an {@code Object[]} with a non-{@code String} name element
@@ -1599,14 +1650,16 @@ public final class HttpClient implements AutoCloseable {
      *        parameters appended to the URL (pre-encoded {@code String}, {@code Map} or bean) for
      *        every other method. May be {@code null} for no payload
      * @param settings Additional HTTP settings for this request (headers, timeouts, etc.)
-     * @return The response body as a String
+     * @return The response body as a String, or {@code null} when the effective settings mark the
+     *         request as one-way ({@link HttpSettings#setOneWayRequest(boolean)})
      * @throws IllegalArgumentException if {@code httpMethod} is {@code null}, the payload is routed
      *         to the URL and cannot be encoded as a query (a pre-encoded {@code String} that is not
      *         valid URI syntax, or a {@code Map} with a {@code null} key), or the effective settings
      *         declare a {@code Content-Encoding} that conflicts with the compression the active
      *         content format applies; the in-flight slot is not consumed
      * @throws UnsupportedOperationException if {@code httpMethod} is {@link HttpMethod#PATCH} or
-     *         {@link HttpMethod#CONNECT}, which {@link HttpURLConnection} cannot issue
+     *         {@link HttpMethod#CONNECT}, which {@link HttpURLConnection} cannot issue, or if a
+     *         request body is configured with Brotli compression, or a character-encoded request body is configured with a decode-only charset
      * @throws RejectedExecutionException if this client already has {@code maxConnection} requests in flight
      * @throws ClassCastException if the payload is routed to the URL as query parameters and is a {@code Map} with a non-{@code String}
      *         key, or an {@code Object[]} with a non-{@code String} name element
@@ -1637,8 +1690,8 @@ public final class HttpClient implements AutoCloseable {
      *        every other method. May be {@code null} for no payload
      * @param settings Additional HTTP settings for this request (headers, timeouts, etc.)
      * @param resultClass The class of the expected response object (for deserialization)
-     * @return The deserialized response object, or {@code null} if {@code resultClass} is {@code Void}
-     *         or the effective settings mark the request as one-way
+     * @return The deserialized response object, or {@code null} if {@code resultClass} is {@code null},
+     *         {@code Void.class}, or {@code void.class}, or the effective settings mark the request as one-way
      *         ({@link HttpSettings#setOneWayRequest(boolean)}) - this applies even when
      *         {@code resultClass} is {@link HttpResponse}
      * @throws IllegalArgumentException if {@code httpMethod} is {@code null}, the payload is routed
@@ -1647,7 +1700,8 @@ public final class HttpClient implements AutoCloseable {
      *         declare a {@code Content-Encoding} that conflicts with the compression the active
      *         content format applies; the in-flight slot is not consumed
      * @throws UnsupportedOperationException if {@code httpMethod} is {@link HttpMethod#PATCH} or
-     *         {@link HttpMethod#CONNECT}, which {@link HttpURLConnection} cannot issue
+     *         {@link HttpMethod#CONNECT}, which {@link HttpURLConnection} cannot issue, or if a
+     *         request body is configured with Brotli compression, or a character-encoded request body is configured with a decode-only charset
      * @throws RejectedExecutionException if this client already has {@code maxConnection} requests in flight
      * @throws ClassCastException if the payload is routed to the URL as query parameters and is a {@code Map} with a non-{@code String}
      *         key, or an {@code Object[]} with a non-{@code String} name element
@@ -1666,7 +1720,8 @@ public final class HttpClient implements AutoCloseable {
      * DELETE body from the query parameters accepted by the public DELETE convenience methods.
      * Package-private for {@link HttpRequest}, which tracks that distinction explicitly.
      * @throws IllegalArgumentException if the HTTP method is null or the request content encoding conflicts with its content format
-     * @throws UnsupportedOperationException if the method is PATCH or CONNECT, which HttpURLConnection does not support
+     * @throws UnsupportedOperationException if the method is PATCH or CONNECT, which HttpURLConnection does not support, or if a
+     *         request body is configured with Brotli compression, or a character-encoded request body is configured with a decode-only charset
      * @throws RejectedExecutionException if the maximum number of concurrent in-flight requests has been reached
      * @throws UncheckedIOException if opening the connection, transmitting the request, or reading or writing the response fails
      * @throws HttpResponseException if the response status is not 2xx and the requested result type is not HttpResponse
@@ -1699,7 +1754,8 @@ public final class HttpClient implements AutoCloseable {
      *         or the effective settings declare a {@code Content-Encoding} that conflicts with the
      *         compression the active content format applies
      * @throws UnsupportedOperationException if {@code httpMethod} is {@link HttpMethod#PATCH} or
-     *         {@link HttpMethod#CONNECT}, which {@link HttpURLConnection} cannot issue
+     *         {@link HttpMethod#CONNECT}, which {@link HttpURLConnection} cannot issue, or if a
+     *         request body is configured with Brotli compression, or a character-encoded request body is configured with a decode-only charset
      * @throws RejectedExecutionException if this client already has {@code maxConnection} requests in flight
      * @throws ClassCastException if the payload is routed to the URL as query parameters and is a {@code Map} with a non-{@code String}
      *         key, or an {@code Object[]} with a non-{@code String} name element
@@ -1716,7 +1772,8 @@ public final class HttpClient implements AutoCloseable {
 
     /**
      * @throws IllegalArgumentException if output or the HTTP method is null, or the request content encoding conflicts with its content format
-     * @throws UnsupportedOperationException if the method is PATCH or CONNECT, which HttpURLConnection does not support
+     * @throws UnsupportedOperationException if the method is PATCH or CONNECT, which HttpURLConnection does not support, or if a
+     *         request body is configured with Brotli compression, or a character-encoded request body is configured with a decode-only charset
      * @throws RejectedExecutionException if the maximum number of concurrent in-flight requests has been reached
      * @throws UncheckedIOException if opening the connection, transmitting the request, or reading or writing the response fails
      * @throws HttpResponseException if the response status is not 2xx
@@ -1754,7 +1811,8 @@ public final class HttpClient implements AutoCloseable {
      *         or the effective settings declare a {@code Content-Encoding} that conflicts with the
      *         compression the active content format applies
      * @throws UnsupportedOperationException if {@code httpMethod} is {@link HttpMethod#PATCH} or
-     *         {@link HttpMethod#CONNECT}, which {@link HttpURLConnection} cannot issue
+     *         {@link HttpMethod#CONNECT}, which {@link HttpURLConnection} cannot issue, or if a
+     *         request body is configured with Brotli compression, or a character-encoded request body is configured with a decode-only charset
      * @throws RejectedExecutionException if this client already has {@code maxConnection} requests in flight
      * @throws ClassCastException if the payload is routed to the URL as query parameters and is a {@code Map} with a non-{@code String}
      *         key, or an {@code Object[]} with a non-{@code String} name element
@@ -1772,7 +1830,8 @@ public final class HttpClient implements AutoCloseable {
 
     /**
      * @throws IllegalArgumentException if output or the HTTP method is null, or the request content encoding conflicts with its content format
-     * @throws UnsupportedOperationException if the method is PATCH or CONNECT, which HttpURLConnection does not support
+     * @throws UnsupportedOperationException if the method is PATCH or CONNECT, which HttpURLConnection does not support, or if a
+     *         request body is configured with Brotli compression, or a character-encoded request body is configured with a decode-only charset
      * @throws RejectedExecutionException if the maximum number of concurrent in-flight requests has been reached
      * @throws UncheckedIOException if opening the connection, transmitting the request, or reading or writing the response fails
      * @throws HttpResponseException if the response status is not 2xx
@@ -1810,7 +1869,8 @@ public final class HttpClient implements AutoCloseable {
      *         or the effective settings declare a {@code Content-Encoding} that conflicts with the
      *         compression the active content format applies
      * @throws UnsupportedOperationException if {@code httpMethod} is {@link HttpMethod#PATCH} or
-     *         {@link HttpMethod#CONNECT}, which {@link HttpURLConnection} cannot issue
+     *         {@link HttpMethod#CONNECT}, which {@link HttpURLConnection} cannot issue, or if a
+     *         request body is configured with Brotli compression, or a character-encoded request body is configured with a decode-only charset
      * @throws RejectedExecutionException if this client already has {@code maxConnection} requests in flight
      * @throws ClassCastException if the payload is routed to the URL as query parameters and is a {@code Map} with a non-{@code String}
      *         key, or an {@code Object[]} with a non-{@code String} name element
@@ -1827,7 +1887,8 @@ public final class HttpClient implements AutoCloseable {
 
     /**
      * @throws IllegalArgumentException if output or the HTTP method is null, or the request content encoding conflicts with its content format
-     * @throws UnsupportedOperationException if the method is PATCH or CONNECT, which HttpURLConnection does not support
+     * @throws UnsupportedOperationException if the method is PATCH or CONNECT, which HttpURLConnection does not support, or if a
+     *         request body is configured with Brotli compression, or a character-encoded request body is configured with a decode-only charset
      * @throws RejectedExecutionException if the maximum number of concurrent in-flight requests has been reached
      * @throws UncheckedIOException if opening the connection, transmitting the request, or reading or writing the response fails
      * @throws HttpResponseException if the response status is not 2xx
@@ -1856,7 +1917,8 @@ public final class HttpClient implements AutoCloseable {
      * @return the response parsed as the specified result class, or {@code null} for one-way
      *         requests or when the response is written to an output target.
      * @throws IllegalArgumentException if the HTTP method is null, query parameters cannot be encoded in the URL, or request content encoding conflicts with its content format
-     * @throws UnsupportedOperationException if the method is PATCH or CONNECT, which HttpURLConnection does not support
+     * @throws UnsupportedOperationException if the method is PATCH or CONNECT, which HttpURLConnection does not support, or if a
+     *         request body is configured with Brotli compression, or a character-encoded request body is configured with a decode-only charset
      * @throws RejectedExecutionException if the maximum number of concurrent in-flight requests has been reached
      * @throws ClassCastException if query parameters are a {@code Map} with a non-{@code String} key, or an {@code Object[]} with a non-{@code String} name element
      * @throws UncheckedIOException if opening the connection, transmitting the request, or reading or writing the response fails
@@ -1866,13 +1928,17 @@ public final class HttpClient implements AutoCloseable {
             final OutputStream outputStream, final Writer outputWriter, final boolean requestIsBody) throws IllegalArgumentException,
             UnsupportedOperationException, RejectedExecutionException, ClassCastException, UncheckedIOException, HttpResponseException {
         N.checkArgNotNull(httpMethod, cs.httpMethod);
+        // Keep this first (openConnection checks again later): PATCH/CONNECT must fail with UnsupportedOperationException
+        // before the content-format/encoding validation below can throw a misleading IllegalArgumentException instead.
+        checkSupportedMethod(httpMethod);
 
         // The payload is routed by HTTP method, not by argument type: body methods take it as a
         // request body, every other method appends it to the URL as query parameters. Previously
         // anything that was neither (HEAD/TRACE/CONNECT) was silently discarded.
         final boolean payloadIsBody = requestIsBody || isRequestBodyMethod(httpMethod);
         final Object queryParameters = payloadIsBody ? null : request;
-        final boolean doOutput = request != null && payloadIsBody;
+        final boolean doOutput = request != null && payloadIsBody
+                && resolveFlag(settings == null ? null : settings.doOutputOrNull(), _settings.doOutputOrNull(), HttpSettings.DEFAULT_DO_OUTPUT);
 
         final String settingsContentType = getContentType(settings);
         final Charset requestCharset = HttpUtil.getCharset(settingsContentType);
@@ -1892,9 +1958,8 @@ public final class HttpClient implements AutoCloseable {
 
         try { //NOSONAR
             if (doOutput && connection.getDoOutput()) {
-                final Type<Object> type = Type.of(request.getClass());
-                final boolean isRawText = request instanceof String || type.isReader();
-                final boolean isRawBinary = request instanceof File || request.getClass().equals(byte[].class) || type.isInputStream();
+                final boolean isRawText = request instanceof String || request instanceof Reader;
+                final boolean isRawBinary = request instanceof File || request instanceof byte[] || request instanceof InputStream;
 
                 // The Content-Type on the wire must describe the bytes that are actually written.
                 // With nothing declaring one, HttpURLConnection supplies its legacy
@@ -1903,18 +1968,17 @@ public final class HttpClient implements AutoCloseable {
                         ? defaultRequestContentType(requestContentFormat, isRawText, isRawBinary, requestCharset)
                         : settingsContentType;
 
-                // A String body is encoded once, up front: its encoded length then selects fixed-length streaming
-                // below, so it is not sent chunked to servers or HTTP/1.0 proxies that reject chunked uploads.
-                final byte[] stringBytes = request instanceof String str ? str.getBytes(requestCharset) : null;
-
                 final boolean streamRequestBody = resolveFlag(settings == null ? null : settings.streamRequestBodyOrNull(), _settings.streamRequestBodyOrNull(),
                         HttpSettings.DEFAULT_STREAM_REQUEST_BODY);
+                final boolean compressed = requestContentFormat != ContentFormat.KRYO && Strings.isNotEmpty(HttpUtil.getContentEncoding(requestContentFormat));
+
+                // Only materialize a String body as byte[] when fixed-length streaming can actually use its byte length;
+                // buffered and compressed paths stream directly through a pooled BufferedWriter.
+                final byte[] stringBytes = streamRequestBody && !compressed && request instanceof String str ? str.getBytes(requestCharset) : null;
 
                 if (streamRequestBody) {
                     // Set the mode before getOutputStream connects. Compressed sizes and serialized/streamed
                     // bodies are unknown without buffering or consuming them a second time.
-                    final boolean compressed = requestContentFormat != ContentFormat.KRYO
-                            && Strings.isNotEmpty(HttpUtil.getContentEncoding(requestContentFormat));
                     final long length = compressed ? -1
                             : request instanceof File file ? file.length()
                                     : request instanceof byte[] bytes ? bytes.length : stringBytes != null ? stringBytes.length : -1;
@@ -1933,57 +1997,52 @@ public final class HttpClient implements AutoCloseable {
 
                     if (fileInputStream != null) {
                         IOUtil.write(fileInputStream, os);
-                    } else if (type.isInputStream()) {
-                        IOUtil.write((InputStream) request, os);
-                    } else if (type.isReader()) {
-                        final BufferedWriter bw = Objectory.createBufferedWriter(IOUtil.newOutputStreamWriter(os, requestCharset));
-
-                        try {
-                            IOUtil.write((Reader) request, bw);
-
-                            bw.flush();
-                        } finally {
-                            Objectory.recycle(bw);
-                        }
+                    } else if (request instanceof InputStream inputStream) {
+                        IOUtil.write(inputStream, os);
+                    } else if (request instanceof Reader reader) {
+                        writeEncodedRequestBody(bw -> IOUtil.write(reader, bw), requestCharset, os);
                     } else {
                         if (stringBytes != null) {
                             IOUtil.write(stringBytes, os);
-                        } else if (request.getClass().equals(byte[].class)) {
-                            IOUtil.write((byte[]) request, os);
+                        } else if (request instanceof String str) {
+                            writeEncodedRequestBody(bw -> bw.write(str), requestCharset, os);
+                        } else if (request instanceof byte[] bytes) {
+                            IOUtil.write(bytes, os);
                         } else {
-                            if (requestContentFormat == ContentFormat.KRYO && HttpUtil.kryoParser != null) {
-                                HttpUtil.kryoParser.serialize(request, os);
-                            } else if (requestContentFormat == ContentFormat.FORM_URL_ENCODED) {
-                                IOUtil.write(URLEncodedUtil.encode(request, requestCharset).getBytes(requestCharset), os);
-                            } else {
-                                final BufferedWriter bw = Objectory.createBufferedWriter(IOUtil.newOutputStreamWriter(os, requestCharset));
-
-                                try {
-                                    HttpUtil.getParser(requestContentFormat).serialize(request, bw);
-
-                                    bw.flush();
-                                } finally {
-                                    Objectory.recycle(bw);
+                            // For compression-only formats (GZIP/LZ4/SNAPPY) paired with a Content-Type that has no
+                            // compressed ContentFormat enum (e.g. FORM_URL_ENCODED or KRYO), derive the media serializer
+                            // from requestContentType so the serialized bytes match the wire Content-Type header.
+                            ContentFormat serializationFormat = requestContentFormat;
+                            if (requestContentFormat != ContentFormat.KRYO && Strings.isEmpty(HttpUtil.getContentType(requestContentFormat))) {
+                                final ContentFormat mediaFormat = HttpUtil.getContentFormat(requestContentType, null);
+                                if (mediaFormat != ContentFormat.NONE) {
+                                    serializationFormat = mediaFormat;
                                 }
+                            }
+
+                            if (serializationFormat == ContentFormat.KRYO && HttpUtil.kryoParser != null) {
+                                HttpUtil.kryoParser.serialize(request, os);
+                            } else if (serializationFormat == ContentFormat.FORM_URL_ENCODED) {
+                                writeEncodedRequestBody(bw -> URLEncodedUtil.encode(request, requestCharset, bw), requestCharset, os);
+                            } else {
+                                final ContentFormat parserFormat = serializationFormat;
+                                writeEncodedRequestBody(bw -> HttpUtil.getParser(parserFormat).serialize(request, bw), requestCharset, os);
                             }
                         }
                     }
 
                     HttpUtil.flush(os);
-
-                    if (streamRequestBody) {
-                        // Finish and close the encoder before getResponseCode closes the underlying JDK stream.
-                        // Closing it afterwards can flush into a closed stream (Snappy), and would only log a failure
-                        // instead of reporting that the request body could not be completed.
-                        os.close();
-                        os = null;
-                    }
+                    // Finish and close the request/compression stream before getResponseCode() closes the underlying
+                    // JDK stream and waits on the network: this releases codec buffers immediately and prevents
+                    // encoders such as Snappy from flushing into a closed stream in the outer finally block.
+                    os.close();
+                    os = null;
                 } catch (final IOException | RuntimeException | Error e) {
-                    if (streamRequestBody) {
-                        // A streamed body is already (partly) on the wire: closing its stream normally would terminate it
-                        // (the final chunk) as if it were complete, and the server would process a truncated request.
-                        // Drop the connection first. The default buffered mode has sent nothing yet, so it is left as is.
-                        abortStreamedRequestBody(connection, os);
+                    if (streamRequestBody || os != null) {
+                        // In streaming mode, disconnect before closing so a truncated body is not terminated as complete;
+                        // in default buffered mode, getOutputStream() has already connected/dequeued a TCP/TLS socket
+                        // that closing PosterOutputStream alone will not release, so disconnect to prevent a socket leak.
+                        abortRequestBody(connection, os);
                         os = null;
                     }
 
@@ -1995,6 +2054,25 @@ public final class HttpClient implements AutoCloseable {
             final Map<String, List<String>> respHeaders = connection.getHeaderFields();
             final Charset respCharset = HttpUtil.getResponseCharset(respHeaders, requestCharset);
             final ContentFormat respContentFormat = HttpUtil.getResponseContentFormat(respHeaders, requestContentFormat);
+            final String respContentEncoding = HttpUtil.getContentEncoding(respHeaders);
+            // Media types without a compressed ContentFormat enum (FORM_URL_ENCODED, KRYO) return NONE
+            // when paired with gzip/br/snappy/lz4; resolve decompression and payload format separately.
+            final ContentFormat respDecompressionFormat = respContentFormat == ContentFormat.NONE && Strings.isNotEmpty(respContentEncoding)
+                    ? HttpUtil.getContentFormat(null, respContentEncoding)
+                    : respContentFormat;
+            final ContentFormat respMediaFormat;
+            if (respContentFormat == ContentFormat.NONE && Strings.isNotEmpty(respContentEncoding)) {
+                final String respContentType = HttpUtil.getContentType(respHeaders);
+                // Fix (review 2026-11-26): a KRYO request has no settings Content-Type (KRYO.contentType() is ""), so a
+                // compressed reply without Content-Type fell back to the JSON parser; use the request's Kryo media type
+                // as HttpUtil.getResponseContentFormat and OkHttpRequest do.
+                final String fallbackContentType = Strings.isEmpty(settingsContentType) && requestContentFormat == ContentFormat.KRYO
+                        ? HttpHeaders.Values.APPLICATION_KRYO
+                        : settingsContentType;
+                respMediaFormat = HttpUtil.getContentFormat(Strings.isEmpty(respContentType) ? fallbackContentType : respContentType, null);
+            } else {
+                respMediaFormat = respContentFormat;
+            }
 
             if (!HttpUtil.isSuccessfulResponseCode(statusCode) && (resultClass == null || !resultClass.equals(HttpResponse.class))) {
                 String errorBody = Strings.EMPTY;
@@ -2006,7 +2084,7 @@ public final class HttpClient implements AutoCloseable {
                         }
                         // Keep the raw stream in 'is' until wrapping succeeds, so the outer finally
                         // still closes it if a malformed compression header prevents construction.
-                        is = HttpUtil.wrapInputStream(is, respContentFormat);
+                        is = HttpUtil.wrapInputStream(is, respDecompressionFormat);
                         errorBody = readBoundedErrorBody(is, respCharset);
                     }
                 } catch (final IOException | RuntimeException e) {
@@ -2024,9 +2102,21 @@ public final class HttpClient implements AutoCloseable {
             final boolean oneWayRequest = isOneWayRequest(settings, resultClass, outputFile, outputStream, outputWriter);
             // An ignored response still needs its transport stream closed, but constructing a decoder
             // would read its header and could fail on a body the caller never requested.
-            is = HttpUtil.hasResponseBody(httpMethod.name(), statusCode) && (statusCode < 400 || connection.getErrorStream() != null)
-                    ? HttpUtil.getInputStream(connection, oneWayRequest ? ContentFormat.NONE : respContentFormat)
-                    : N.emptyInputStream();
+            if (!HttpUtil.hasResponseBody(httpMethod.name(), statusCode)) {
+                is = N.emptyInputStream();
+            } else if (statusCode >= 400) {
+                final InputStream errorStream = connection.getErrorStream();
+                if (errorStream == null) {
+                    is = N.emptyInputStream();
+                } else {
+                    is = errorStream;
+                    if (!oneWayRequest) {
+                        is = HttpUtil.wrapInputStream(errorStream, respDecompressionFormat);
+                    }
+                }
+            } else {
+                is = HttpUtil.getInputStream(connection, oneWayRequest ? ContentFormat.NONE : respDecompressionFormat);
+            }
 
             if (oneWayRequest) {
                 return null;
@@ -2056,22 +2146,46 @@ public final class HttpClient implements AutoCloseable {
             } else {
                 if (resultClass.equals(HttpResponse.class)) {
                     return (T) HttpResponse.withOwnedBody(connection.getURL().toString(), sentRequestAtMillis, System.currentTimeMillis(), statusCode,
-                            connection.getResponseMessage(), respHeaders, IOUtil.readAllBytes(is), respContentFormat, respCharset);
+                            connection.getResponseMessage(), respHeaders, IOUtil.readAllBytes(is), respMediaFormat, respCharset);
                 } else {
                     if (resultClass.equals(String.class)) {
                         return (T) IOUtil.readAllToString(is, respCharset);
                     } else if (byte[].class.equals(resultClass)) {
                         return (T) IOUtil.readAllBytes(is);
                     } else {
-                        if (respContentFormat == ContentFormat.KRYO && HttpUtil.kryoParser != null) {
-                            return HttpUtil.kryoParser.deserialize(is, resultClass);
-                        } else if (respContentFormat == ContentFormat.FORM_URL_ENCODED) {
+                        if (respMediaFormat == ContentFormat.KRYO && HttpUtil.kryoParser != null) {
+                            // Peek one byte so an empty stream (e.g. 204/HEAD or empty 200) returns the type's
+                            // default value instead of failing inside Kryo's stream deserializer, matching HttpResponse.body(...).
+                            final PushbackInputStream pb = new PushbackInputStream(is, 1);
+                            final int firstByte = pb.read();
+
+                            if (firstByte < 0) {
+                                return N.defaultValueOf(resultClass);
+                            }
+
+                            pb.unread(firstByte);
+                            return HttpUtil.kryoParser.deserialize(pb, resultClass);
+                        } else if (respMediaFormat == ContentFormat.FORM_URL_ENCODED) {
                             return URLEncodedUtil.decode(IOUtil.readAllToString(is, respCharset), respCharset, resultClass);
+                        } else if (HttpResponse.isUntypedFormat(respMediaFormat) && !Beans.isBeanClass(resultClass) && !Map.class.isAssignableFrom(resultClass)
+                                && !HttpResponse.isArrayOrCollection(resultClass)) {
+                            return HttpResponse.decodeUntypedBody(IOUtil.readAllToString(is, respCharset), respMediaFormat, resultClass);
                         } else {
-                            final BufferedReader br = Objectory.createBufferedReader(IOUtil.newInputStreamReader(is, respCharset));
+                            final var parser = HttpUtil.getParser(respMediaFormat);
+                            // Peek one byte so an empty stream (e.g. 204/HEAD or empty 200) delegates to deserialize("", resultClass)
+                            // rather than Reader-based XML/JSON deserializers, which fail on empty streams instead of returning defaults.
+                            final PushbackInputStream pb = new PushbackInputStream(is, 1);
+                            final int firstByte = pb.read();
+
+                            if (firstByte < 0) {
+                                return parser.deserialize(Strings.EMPTY, resultClass);
+                            }
+
+                            pb.unread(firstByte);
+                            final BufferedReader br = Objectory.createBufferedReader(IOUtil.newInputStreamReader(pb, respCharset));
 
                             try {
-                                return HttpUtil.getParser(respContentFormat).deserialize(br, resultClass);
+                                return parser.deserialize(br, resultClass);
                             } finally {
                                 Objectory.recycle(br);
                             }
@@ -2105,9 +2219,9 @@ public final class HttpClient implements AutoCloseable {
         }
     }
 
-    // Disconnecting closes the socket, so the following close can no longer complete the streamed body on the wire; it only
-    // releases the encoder (if any) and is expected to fail. The caller rethrows the original failure.
-    private static void abortStreamedRequestBody(final HttpURLConnection connection, final OutputStream os) {
+    // Disconnecting closes the socket so a streamed body cannot terminate as complete and a buffered
+    // connection's live socket does not leak; closing os afterwards releases encoder buffers.
+    private static void abortRequestBody(final HttpURLConnection connection, final OutputStream os) {
         connection.disconnect();
 
         if (os != null) {
@@ -2202,28 +2316,105 @@ public final class HttpClient implements AutoCloseable {
      */
     boolean isOneWayRequest(final HttpSettings settings, final Class<?> resultClass, final File outputFile, final OutputStream outputStream,
             final Writer outputWriter) {
-        return (resultClass == null || Void.class.equals(resultClass) || resolveFlag(settings == null ? null : settings.isOneWayRequestOrNull(),
-                _settings.isOneWayRequestOrNull(), HttpSettings.DEFAULT_ONE_WAY_REQUEST)) && outputFile == null && outputStream == null && outputWriter == null;
+        return (resultClass == null || Void.class.equals(resultClass) || void.class.equals(resultClass) || resolveFlag(
+                settings == null ? null : settings.isOneWayRequestOrNull(), _settings.isOneWayRequestOrNull(), HttpSettings.DEFAULT_ONE_WAY_REQUEST))
+                && outputFile == null && outputStream == null && outputWriter == null;
+    }
+
+    /** Writes character content to a {@link Writer}; used by {@link #writeEncodedRequestBody}. */
+    @FunctionalInterface
+    private interface RequestTextBody {
+        void writeTo(Writer writer) throws IOException;
     }
 
     /**
-     * Resolves the effective content format, preferring per-request settings over client defaults.
+     * Encodes a character request body onto {@code os} with {@code charset}, completing the encoding without closing
+     * {@code os}.
+     *
+     * <p>Bug fix: an {@link java.io.OutputStreamWriter} only finishes its charset encoding on {@code close()}; flushing it
+     * leaves the encoder without its end-of-input signal. A stateful charset then omitted its final shift sequence
+     * ({@code "日"} in ISO-2022-JP lost the trailing {@code ESC ( B}) and a trailing unpaired surrogate lost its
+     * replacement byte. The writer is now closed over a non-closing view of {@code os}, so the caller still finishes
+     * and closes the request (or compression) stream itself.</p>
+     * @param body writes the characters
+     * @param charset the request charset
+     * @param os the request (or compression) stream; left open
+     *
+     * @throws IOException if writing fails
+     */
+    private static void writeEncodedRequestBody(final RequestTextBody body, final Charset charset, final OutputStream os) throws IOException {
+        @SuppressWarnings("resource")
+        final Writer encoder = IOUtil.newOutputStreamWriter(new FilterOutputStream(os) {
+            @Override
+            public void write(final byte[] b, final int off, final int len) throws IOException {
+                out.write(b, off, len);
+            }
+
+            @Override
+            public void close() {
+                // Keep os open: it is finished and closed by the caller.
+            }
+        }, charset);
+
+        final BufferedWriter bw = Objectory.createBufferedWriter(encoder);
+        boolean flushed = false;
+
+        try {
+            body.writeTo(bw);
+            bw.flush();
+            flushed = true;
+            encoder.close();
+        } finally {
+            // Only recycle after bw.flush() succeeds: Objectory.recycle(bw) flushes uncommitted characters
+            // and wraps I/O failures into UncheckedIOException, which would push partial data and mask the primary exception.
+            if (flushed) {
+                Objectory.recycle(bw);
+            }
+        }
+    }
+
+    /**
+     * Resolves the effective content format, preferring per-request settings over client defaults
+     * while combining complementary type/encoding layers and honoring per-request media-type opt-outs.
      *
      * @param settings the per-request settings, or {@code null} to use client defaults
      * @return the resolved content format
      */
     ContentFormat getContentFormat(final HttpSettings settings) {
-        ContentFormat contentFormat = null;
-
-        if (settings != null) {
-            contentFormat = settings.getContentFormat();
+        if (settings == null || settings == _settings) {
+            return _settings.getContentFormat();
         }
 
-        if (contentFormat == null || contentFormat == ContentFormat.NONE) {
-            contentFormat = _settings.getContentFormat();
+        final ContentFormat explicit = settings.contentFormatOrNull();
+
+        if (explicit != null && explicit != ContentFormat.NONE) {
+            // KRYO is excluded: it declares no media type and carries its identity in Content-Encoding, so it looks
+            // compression-only, but combining it with a Content-Type would replace the Kryo serializer.
+            if (explicit != ContentFormat.KRYO && Strings.isEmpty(HttpUtil.getContentType(explicit))
+                    && Strings.isNotEmpty(HttpUtil.getContentEncoding(explicit))) {
+                // Bug fix: a compression-only format (GZIP, BR, ...) is combined with the request's own Content-Type
+                // when it declares one, else with the client's. Returning the bare compression format when the request
+                // declared e.g. "application/xml" selected the JSON serializer and sent JSON under an XML header.
+                final String reqType = HttpUtil.getContentType(settings.headersOrNull());
+                final String mediaType = Strings.isNotEmpty(reqType) ? reqType : _settings.getContentType();
+                final ContentFormat combined = HttpUtil.getContentFormat(mediaType, HttpUtil.getContentEncoding(explicit));
+                return combined != ContentFormat.NONE ? combined : explicit;
+            }
+
+            return explicit;
         }
 
-        return contentFormat;
+        final HttpHeaders reqHeaders = settings.headersOrNull();
+        final String reqType = HttpUtil.getContentType(reqHeaders);
+        final String reqEnc = HttpUtil.getContentEncoding(reqHeaders);
+
+        if (Strings.isNotEmpty(reqType) || Strings.isNotEmpty(reqEnc)) {
+            final String effectiveType = Strings.isNotEmpty(reqType) ? reqType : _settings.getContentType();
+            final String effectiveEnc = Strings.isNotEmpty(reqEnc) ? reqEnc : HttpUtil.getContentEncoding(_settings.headersOrNull());
+            return HttpUtil.getContentFormat(effectiveType, effectiveEnc);
+        }
+
+        return _settings.getContentFormat();
     }
 
     /**
@@ -2237,6 +2428,12 @@ public final class HttpClient implements AutoCloseable {
 
         if (settings != null) {
             contentType = settings.getContentType();
+
+            // ContentFormat.KRYO declares an empty contentType(), so an explicit per-request KRYO override
+            // must not inherit an unrelated client-level Content-Type (such as application/json).
+            if (Strings.isEmpty(contentType) && settings != _settings && settings.contentFormatOrNull() == ContentFormat.KRYO) {
+                return null;
+            }
         }
 
         if (Strings.isEmpty(contentType)) {
@@ -2277,28 +2474,25 @@ public final class HttpClient implements AutoCloseable {
      * @return the resolved content encoding
      */
     private String getContentEncoding(final HttpSettings settings) {
-        String contentEncoding = null;
-
-        if (settings != null) {
-            contentEncoding = settings.getContentEncoding();
-
-            if (Strings.isEmpty(contentEncoding)) {
-                final ContentFormat requestContentFormat = settings.getContentFormat();
-
-                if (requestContentFormat != null && requestContentFormat != ContentFormat.NONE) {
-                    // The request chose the format, and with it the compression. Do not pull in the
-                    // client's format-derived encoding (e.g. gzip from JSON_GZIP); a literal client
-                    // header still goes on the wire via setHttpProperties, so keep it for the check.
-                    return HttpUtil.getContentEncoding(_settings.headersOrNull());
-                }
-            }
+        if (settings == null || settings == _settings) {
+            return _settings.getContentEncoding();
         }
 
-        if (Strings.isEmpty(contentEncoding)) {
-            contentEncoding = _settings.getContentEncoding();
+        final String contentEncoding = settings.getContentEncoding();
+
+        if (Strings.isNotEmpty(contentEncoding)) {
+            return contentEncoding;
         }
 
-        return contentEncoding;
+        final ContentFormat explicit = settings.contentFormatOrNull();
+        if ((explicit != null && explicit != ContentFormat.NONE) || Strings.isNotEmpty(HttpUtil.getContentType(settings.headersOrNull()))) {
+            // The request explicitly selected a non-compressing format or media type without compression.
+            // Do not pull in the client's format-derived encoding (e.g. gzip from JSON_GZIP); a literal
+            // client Content-Encoding header still goes on the wire via setHttpProperties, so keep it.
+            return HttpUtil.getContentEncoding(_settings.headersOrNull());
+        }
+
+        return _settings.getContentEncoding();
     }
 
     /**
@@ -2415,26 +2609,42 @@ public final class HttpClient implements AutoCloseable {
             final boolean trackConnectionLimit)
             throws IllegalArgumentException, UnsupportedOperationException, RejectedExecutionException, ClassCastException, UncheckedIOException {
         N.checkArgNotNull(httpMethod, cs.httpMethod);
-        // Validated before the in-flight slot is taken, so a method this client can never issue costs
-        // neither a slot nor a socket. Every execute/asyncExecute route funnels through here.
+        // Validated before the in-flight slot is taken, so a method this client can never issue or a
+        // malformed query parameter costs neither a slot nor a socket.
         checkSupportedMethod(httpMethod);
 
-        if (trackConnectionLimit && _activeConnectionCounter.incrementAndGet() > _maxConnection) {
-            _activeConnectionCounter.decrementAndGet();
-            throw new RejectedExecutionException("Cannot execute request: " + _maxConnection + " concurrent in-flight requests already active for: " + _url);
+        URL netURL = _netURL;
+
+        if (queryParameters != null) {
+            try {
+                // Explicit UTF-8 (HttpUtil.DEFAULT_CHARSET, like the form-body path). The 2-arg overload uses the
+                // library default, which is UTF-8 as well, not the JVM platform charset.
+                final String encodedUrl = URLEncodedUtil.encode(_url, queryParameters, HttpUtil.DEFAULT_CHARSET);
+                if (!encodedUrl.equals(_url)) {
+                    netURL = URI.create(encodedUrl).toURL();
+                }
+            } catch (final MalformedURLException e) {
+                throw new UncheckedIOException(e);
+            }
+        }
+
+        if (trackConnectionLimit) {
+            while (true) {
+                final int current = _activeConnectionCounter.get();
+                if (current >= _maxConnection) {
+                    throw new RejectedExecutionException(
+                            "Cannot execute request: " + _maxConnection + " concurrent in-flight requests already active for: " + _url);
+                }
+                if (_activeConnectionCounter.compareAndSet(current, current + 1)) {
+                    break;
+                }
+            }
         }
 
         HttpURLConnection connection = null;
         boolean success = false;
 
         try {
-            URL netURL = _netURL;
-
-            if (queryParameters != null) {
-                // Explicit UTF-8 (HttpUtil.DEFAULT_CHARSET, like the form-body path). The 2-arg overload uses the
-                // library default, which is UTF-8 as well, not the JVM platform charset.
-                netURL = URI.create(URLEncodedUtil.encode(_url, queryParameters, HttpUtil.DEFAULT_CHARSET)).toURL();
-            }
 
             // Per-request settings are layered on top of the client's defaults (the same
             // rule used for headers, timeouts and content metadata). A request settings
@@ -2548,9 +2758,8 @@ public final class HttpClient implements AutoCloseable {
         final HttpHeaders headers = settings.headersOrNull();
 
         if (headers != null) {
-            Object headerValue = null;
-
-            for (final String headerName : headers.headerNames()) {
+            for (final Map.Entry<String, Object> entry : headers.map.entrySet()) {
+                final String headerName = entry.getKey();
                 // lazy set content-encoding
                 // because if content-encoding(lz4/snappy/kryo...) is set but no parameter/result write to OutputStream,
                 // error may happen when read the input stream in sever side.
@@ -2559,9 +2768,7 @@ public final class HttpClient implements AutoCloseable {
                     continue;
                 }
 
-                headerValue = headers.get(headerName);
-
-                connection.setRequestProperty(headerName, HttpHeaders.valueOf(headerName, headerValue));
+                connection.setRequestProperty(headerName, HttpHeaders.valueOf(headerName, entry.getValue()));
             }
         }
     }
@@ -3159,7 +3366,7 @@ public final class HttpClient implements AutoCloseable {
     }
 
     /**
-     * Executes an asynchronous HTTP request with the specified method and request body, returning the response as a String.
+     * Executes an asynchronous HTTP request with the specified method and request payload, returning the response as a String.
      * The request is submitted to the configured executor, which controls whether it runs on another thread or inline.
      *
      * <p><b>Usage Examples:</b></p>
@@ -3173,7 +3380,8 @@ public final class HttpClient implements AutoCloseable {
      * @param request The payload: the request body for POST/PUT/OPTIONS, or query
      *        parameters appended to the URL (pre-encoded {@code String}, {@code Map} or bean) for
      *        every other method. May be {@code null} for no payload
-     * @return A ContinuableFuture that will complete with the response body as a String
+     * @return A ContinuableFuture that will complete with the response body as a String, or {@code null}
+     *         when the effective settings mark the request as one-way ({@link HttpSettings#setOneWayRequest(boolean)})
      * @throws RejectedExecutionException if this client's asynchronous executor refuses the task, for example a bounded executor whose queue is
      *         full; exceeding {@code maxConnection} is instead reported through the returned future
      */
@@ -3198,7 +3406,8 @@ public final class HttpClient implements AutoCloseable {
      *        parameters appended to the URL (pre-encoded {@code String}, {@code Map} or bean) for
      *        every other method. May be {@code null} for no payload
      * @param resultClass The class of the expected response object (for deserialization)
-     * @return A ContinuableFuture that will complete with the deserialized response
+     * @return A ContinuableFuture that will complete with the deserialized response, or {@code null}
+     *         when {@code resultClass} is {@code null}/{@code Void.class}/{@code void.class} or one-way mode is enabled
      * @throws RejectedExecutionException if this client's asynchronous executor refuses the task, for example a bounded executor whose queue is
      *         full; exceeding {@code maxConnection} is instead reported through the returned future
      */
@@ -3225,7 +3434,8 @@ public final class HttpClient implements AutoCloseable {
      *        parameters appended to the URL (pre-encoded {@code String}, {@code Map} or bean) for
      *        every other method. May be {@code null} for no payload
      * @param settings Additional HTTP settings for this request (headers, timeouts, etc.)
-     * @return A ContinuableFuture that will complete with the response body as a String
+     * @return A ContinuableFuture that will complete with the response body as a String, or {@code null}
+     *         when the effective settings mark the request as one-way ({@link HttpSettings#setOneWayRequest(boolean)})
      * @throws RejectedExecutionException if this client's asynchronous executor refuses the task, for example a bounded executor whose queue is
      *         full; exceeding {@code maxConnection} is instead reported through the returned future
      */
@@ -3237,7 +3447,7 @@ public final class HttpClient implements AutoCloseable {
     /**
      * Executes an asynchronous HTTP request with all options and deserializes the response to the specified type.
      * This is the core async method that all other async request methods delegate to. Provides full control
-     * over the HTTP method, request body, settings, and response deserialization type.
+     * over the HTTP method, request payload, settings, and response deserialization type.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3254,7 +3464,8 @@ public final class HttpClient implements AutoCloseable {
      *        every other method. May be {@code null} for no payload
      * @param settings Additional HTTP settings for this request (headers, timeouts, etc.)
      * @param resultClass The class of the expected response object (for deserialization)
-     * @return A ContinuableFuture that will complete with the deserialized response
+     * @return A ContinuableFuture that will complete with the deserialized response, or {@code null}
+     *         when {@code resultClass} is {@code null}/{@code Void.class}/{@code void.class} or one-way mode is enabled
      * @throws RejectedExecutionException if this client's asynchronous executor refuses the task, for example a bounded executor whose queue is
      *         full; exceeding {@code maxConnection} is instead reported through the returned future
      */

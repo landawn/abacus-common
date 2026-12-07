@@ -44,8 +44,8 @@ abstract class AbstractIndexed implements Immutable {
     }
 
     /**
-     * Mixes both halves of a long while preserving the historical hash value for values that fit
-     * in an int.
+     * Mixes both halves of a {@code long} while preserving the historical hash value for values that fit
+     * in an {@code int}.
      *
      * @param value the {@code long} value to hash
      * @return {@code (int) value} when the value fits in an {@code int}; otherwise a hash that

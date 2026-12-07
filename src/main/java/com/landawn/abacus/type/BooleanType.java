@@ -17,6 +17,7 @@ package com.landawn.abacus.type;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 
+import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.util.N;
 
 /**
@@ -93,6 +94,7 @@ public final class BooleanType extends AbstractBooleanType {
      * @throws IllegalArgumentException if the column holds any other value, a number of any class other than
      *         {@code Integer}, {@code Short} or {@code Byte} included (blank text reads as {@code false})
      */
+    @MayReturnNull
     @Override
     public Boolean get(final ResultSet rs, final int columnIndex) throws NullPointerException, SQLException, IllegalArgumentException {
         final Object result = rs.getObject(columnIndex);
@@ -122,6 +124,7 @@ public final class BooleanType extends AbstractBooleanType {
      * @throws IllegalArgumentException if the column holds any other value, a number of any class other than
      *         {@code Integer}, {@code Short} or {@code Byte} included (blank text reads as {@code false})
      */
+    @MayReturnNull
     @Override
     public Boolean get(final ResultSet rs, final String columnName) throws NullPointerException, SQLException, IllegalArgumentException {
         final Object result = rs.getObject(columnName);

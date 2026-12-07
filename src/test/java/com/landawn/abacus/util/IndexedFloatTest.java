@@ -293,4 +293,22 @@ public class IndexedFloatTest extends TestBase {
         assertEquals("[2]=-Infinity", negInfIndexed.toString());
     }
 
+    @Test
+    public void testIndexOverflowThrowsArithmeticException() {
+        IndexedFloat indexed = IndexedFloat.of(1.0f, (long) Integer.MAX_VALUE + 1L);
+        assertThrows(ArithmeticException.class, indexed::index);
+    }
+
+    @Test
+    public void testNonCanonicalNaNEqualsAndHashCodeConsistency() {
+        float nanA = Float.intBitsToFloat(0x7fc00001);
+        float nanB = Float.intBitsToFloat(0x7fc00002);
+        IndexedFloat idxA = IndexedFloat.of(nanA, 3);
+        IndexedFloat idxB = IndexedFloat.of(nanB, 3);
+
+        assertEquals(idxA, idxB);
+        assertEquals(idxA.hashCode(), idxB.hashCode());
+        assertNotEquals(IndexedFloat.of(1.0f, 3L).hashCode(), IndexedFloat.of(1.0f, (1L << 32) + 3L).hashCode());
+    }
+
 }

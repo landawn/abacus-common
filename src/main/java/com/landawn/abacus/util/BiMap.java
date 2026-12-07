@@ -16,20 +16,23 @@
 
 package com.landawn.abacus.util;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.AbstractSet;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Objects;
 import java.util.SortedMap;
 import java.util.Spliterator;
 import java.util.Spliterators;
 import java.util.TreeMap;
-import java.util.Objects;
 import java.util.concurrent.ConcurrentNavigableMap;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.function.BiConsumer;
@@ -209,8 +212,9 @@ import com.landawn.abacus.annotation.Internal;
  *       backing maps: with the default {@link HashMap} backing they return {@code null}/{@code false},
  *       while a backing map that rejects {@code null} keys (such as {@link java.util.TreeMap}) throws
  *       {@link NullPointerException}.</li>
- *   <li>{@link Map#merge(Object, Object, java.util.function.BiFunction)} throws
- *       {@link NullPointerException} for a {@code null} value, as its own contract requires.</li>
+ *   <li>{@link Map#merge(Object, Object, java.util.function.BiFunction)} and
+ *       {@link #replaceAll(BiFunction)} throw {@link NullPointerException} for a {@code null} value or
+ *       replacement value, as their contracts require.</li>
  *   <li>A BiMap's values are the keys of its reverse map, so a stored value must not be mutated in a way
  *       that changes its equality, {@code hashCode} or ordering while it is in the map, exactly as for a
  *       {@link HashMap} key, and a supplied backing map must not drop entries of its own accord (a
@@ -226,7 +230,7 @@ import com.landawn.abacus.annotation.Internal;
  * <p><b>Error Conditions:</b>
  * <ul>
  *   <li><b>Duplicate Values:</b> {@code put()} throws {@link IllegalArgumentException} if the value is already mapped to a different key (use {@link #forcePut} to override)</li>
- *   <li><b>Builder Validation:</b> Builder throws {@code IllegalArgumentException} for duplicates</li>
+ *   <li><b>Builder Validation:</b> Builder throws {@code IllegalArgumentException} for duplicate values</li>
  *   <li><b>Null Arguments:</b> Factory methods validate {@code non-null} arguments</li>
  *   <li><b>Backing-map write failures:</b> a mutator writes the forward and reverse maps in sequence. If a
  *       user-supplied backing map rejects a write - a comparator-backed {@link java.util.TreeMap} that
@@ -363,6 +367,16 @@ public final class BiMap<K, V> implements Map<K, V> {
      */
     static final float DEFAULT_LOAD_FACTOR = 0.75f;
 
+    private static final VarHandle INVERTED_VIEW;
+
+    static {
+        try {
+            INVERTED_VIEW = MethodHandles.lookup().findVarHandle(BiMap.class, "invertedView", BiMap.class);
+        } catch (final ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
     /** Supplier used by {@link #copy()} and {@link #inverse()} to recreate an empty key-to-value backing map of the same kind. */
     final Supplier<? extends Map<K, V>> keyMapSupplier;
 
@@ -375,7 +389,7 @@ public final class BiMap<K, V> implements Map<K, V> {
     /** The reverse backing map holding the value-to-key mappings; always the exact inverse of {@link #keyMap}. */
     final Map<V, K> valueMap;
 
-    private transient BiMap<V, K> invertedView; //NOSONAR
+    private transient volatile BiMap<V, K> invertedView; //NOSONAR
 
     // The three collection views are stateless wrappers over the live backing maps, so - as in the JDK's
     // own map implementations - one instance each is created lazily and reused.
@@ -512,10 +526,27 @@ public final class BiMap<K, V> implements Map<K, V> {
      */
     @Internal
     BiMap(final Map<K, V> keyMap, final Map<V, K> valueMap) {
-        keyMapSupplier = Suppliers.ofMap(keyMap.getClass());
-        valueMapSupplier = Suppliers.ofMap(valueMap.getClass());
+        keyMapSupplier = supplierOfBackingMap(keyMap);
+        valueMapSupplier = supplierOfBackingMap(valueMap);
         this.keyMap = keyMap;
         this.valueMap = valueMap;
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private static <A, B> Supplier<? extends Map<A, B>> supplierOfBackingMap(final Map<A, B> map) {
+        if (map instanceof ConcurrentNavigableMap cnm) {
+            final Comparator<?> cmp = cnm.comparator();
+            return () -> new ConcurrentSkipListMap(cmp);
+        } else if (map instanceof SortedMap sm) {
+            final Comparator<?> cmp = sm.comparator();
+            return () -> new TreeMap(cmp);
+        } else if (map instanceof EnumMap enumMap) {
+            final EnumMap template = new EnumMap(enumMap);
+            template.clear();
+            return () -> new EnumMap(template);
+        }
+
+        return Suppliers.ofMap(map.getClass());
     }
 
     /**
@@ -1036,8 +1067,8 @@ public final class BiMap<K, V> implements Map<K, V> {
      * maps is reproduced exactly rather than being rebuilt through {@link HashMap}.</p>
      *
      * <p><b>Iteration order is best-effort, not guaranteed.</b> For any other source this method mirrors the
-     * source's runtime map class, so a {@link java.util.LinkedHashMap} or {@link java.util.SortedMap} source
-     * does keep its order (a {@code SortedMap}'s comparator included; a
+     * source's runtime map class, so a {@link java.util.LinkedHashMap}, {@link java.util.EnumMap}, or
+     * {@link java.util.SortedMap} source does keep its order (a {@code SortedMap}'s comparator included; a
      * {@link java.util.concurrent.ConcurrentNavigableMap} source yields a
      * {@link java.util.concurrent.ConcurrentSkipListMap}, in the copy's key map and in every {@link #copy()}
      * and {@link #inverse()} made from it). When an empty key-to-value backing map cannot be recreated, the fallback
@@ -1063,7 +1094,7 @@ public final class BiMap<K, V> implements Map<K, V> {
      * @throws IllegalArgumentException if {@code map}, any key, or any value is {@code null}; if a value is
      *         bound to more than one key; or if {@code map} is a {@code BiMap} whose map suppliers do not
      *         return a new, empty, distinct map on each call, as required by the delegated {@link #copy()} operation.
-     * @throws NullPointerException if {@code map} is a {@code BiMap} whose map suppliers return {@code null}.
+     * @throws NullPointerException if {@code map} is a {@code BiMap} or {@code ImmutableBiMap} whose map suppliers return {@code null}.
      */
     @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <K, V> BiMap<K, V> copyOf(final Map<? extends K, ? extends V> map) throws IllegalArgumentException, NullPointerException {
@@ -1079,6 +1110,10 @@ public final class BiMap<K, V> implements Map<K, V> {
             // one, and two identity-distinct but equal values are rejected as a duplicate. The source's own
             // copy() already reproduces it faithfully through its own suppliers.
             return ((BiMap<K, V>) map).copy();
+        } else if (map instanceof ImmutableBiMap) {
+            // ImmutableBiMap extends AbstractImmutableMap rather than BiMap; copy its backing BiMap directly
+            // so custom key/value suppliers (IdentityHashMap, comparator-backed TreeMap, EnumMap) survive.
+            return ((ImmutableBiMap<K, V>) map).biMap.copy();
         }
 
         Map<K, V> keyMap = Maps.newTargetMap(map);
@@ -1099,6 +1134,11 @@ public final class BiMap<K, V> implements Map<K, V> {
             keyMapSupplier = () -> new ConcurrentSkipListMap(sourceComparator);
         } else if (map instanceof SortedMap) {
             keyMapSupplier = () -> new TreeMap(sourceComparator);
+        } else if (map instanceof EnumMap) {
+            // keyMap is already an empty EnumMap carrying the source's enum key type; copy it into an
+            // independent empty template so copy(), inverse().copy(), and replaceAll() preserve EnumMap.
+            final EnumMap enumTemplate = new EnumMap((EnumMap) keyMap);
+            keyMapSupplier = () -> new EnumMap(enumTemplate);
         } else {
             try {
                 keyMapSupplier = Suppliers.ofMap(keyMap.getClass());
@@ -1248,7 +1288,7 @@ public final class BiMap<K, V> implements Map<K, V> {
      * Each key-value pair in the provided map is inserted into this BiMap using {@link #put}.
      * If a key in the provided map is already present in this BiMap, the associated value is replaced.
      *
-     * <p><b>Warning:</b> The results of calling this method may vary depending on the iteration order of {@code map}.
+     * <p><b>Warning:</b> The results of calling this method may vary depending on the iteration order of {@code m}.
      * If the operation fails, some entries may have already been added to the BiMap before the exception was thrown.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1429,10 +1469,9 @@ public final class BiMap<K, V> implements Map<K, V> {
                 }
             }
 
-            displacedReverseRemovalAttempted = displacedKey != null;
-            valueMap.remove(value);
-
             if (displacedKey != null) {
+                displacedReverseRemovalAttempted = true;
+                valueMap.remove(value);
                 displacedForwardRemovalAttempted = true;
                 keyMap.remove(displacedKey);
             }
@@ -1589,6 +1628,8 @@ public final class BiMap<K, V> implements Map<K, V> {
      *
      * @param key the key whose mapping is to be removed from the BiMap.
      * @return The previous value associated with the key, or {@code null} if there was no mapping for the key.
+     * @throws NullPointerException if {@code key} is {@code null} and the backing key map does not permit {@code null} keys
+     *         (for example a {@code TreeMap} with natural ordering)
      */
     @Override
     public V remove(final Object key) {
@@ -1599,6 +1640,40 @@ public final class BiMap<K, V> implements Map<K, V> {
         }
 
         return removedValue;
+    }
+
+    /**
+     * Removes the mapping for the specified key only if the key is currently mapped to the specified value.
+     * This operation also removes the inverted mapping from value to key.
+     * If the key is absent, or is mapped to a value that is not equal to the specified value, this BiMap is left unchanged;
+     * a {@code null} value never matches, because a BiMap holds no {@code null} values.
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * BiMap<String, Integer> map = BiMap.of("one", 1);
+     * map.remove("one", 2);    // returns false, mapping unchanged: "one" -> 1
+     * map.remove("two", 1);    // returns false, mapping unchanged: "one" -> 1
+     * map.remove("one", 1);    // returns true, removes the mapping; map.getByValue(1) now returns null
+     * }</pre>
+     *
+     * @param key the key whose mapping is to be removed from the BiMap.
+     * @param value the value expected to be associated with the specified key.
+     * @return {@code true} if the mapping was removed, {@code false} if the key was absent or mapped to a different value.
+     * @throws NullPointerException if {@code key} is {@code null} and the backing key map does not permit {@code null} keys
+     *         (for example a {@code TreeMap} with natural ordering)
+     * @see #remove(Object)
+     * @see #removeByValue(Object)
+     */
+    @Override
+    public boolean remove(final Object key, final Object value) {
+        final V curValue = keyMap.get(key);
+
+        if (curValue == null || !curValue.equals(value)) {
+            return false;
+        }
+
+        remove(key);
+        return true;
     }
 
     /**
@@ -1911,33 +1986,50 @@ public final class BiMap<K, V> implements Map<K, V> {
 
         // Constructing a temporary BiMap validates that both user-supplied factories still return
         // non-null, empty, distinct maps. It also lets all key/value constraints be exercised before
-        // either live backing map is touched.
-        final BiMap<K, V> staged = new BiMap<>(keyMapSupplier, valueMapSupplier);
-        final int size = keyMap.size();
-        final List<ImmutableEntry<K, V>> entries = new ArrayList<>(size);
+        // either live backing map is touched. Pre-size the temporary scratch maps for built-in HashMap
+        // and LinkedHashMap suppliers to avoid O(log n) reallocations/rehashes on large BiMaps.
+        final int expectedSize = keyMap.size();
+        final Object hashMapSupplier = Suppliers.ofMap();
+        final Object linkedHashMapSupplier = Suppliers.ofLinkedHashMap();
+        final BiMap<K, V> staged;
+
+        if (expectedSize > DEFAULT_INITIAL_CAPACITY * DEFAULT_LOAD_FACTOR && (keyMapSupplier == hashMapSupplier || keyMapSupplier == linkedHashMapSupplier)
+                && (valueMapSupplier == hashMapSupplier || valueMapSupplier == linkedHashMapSupplier)) {
+            final Map<K, V> stagedKeyMap = keyMapSupplier == linkedHashMapSupplier ? LinkedHashMap.newLinkedHashMap(expectedSize)
+                    : HashMap.newHashMap(expectedSize);
+            final Map<V, K> stagedValueMap = valueMapSupplier == linkedHashMapSupplier ? LinkedHashMap.newLinkedHashMap(expectedSize)
+                    : HashMap.newHashMap(expectedSize);
+            staged = new BiMap<>(keyMapSupplier, valueMapSupplier, stagedKeyMap, stagedValueMap);
+        } else {
+            staged = new BiMap<>(keyMapSupplier, valueMapSupplier);
+        }
+        final List<K> keys = new ArrayList<>(expectedSize);
+        final List<V> values = new ArrayList<>(expectedSize);
 
         for (final Map.Entry<K, V> entry : keyMap.entrySet()) {
-            entries.add(ImmutableEntry.copyOf(entry));
+            keys.add(entry.getKey());
+            values.add(entry.getValue());
         }
 
         // Compute all replacement values before mutating this BiMap, so a failing function leaves
         // the map unchanged.
-        final List<V> newValues = new ArrayList<>(size);
+        final int entryCount = keys.size();
 
-        for (ImmutableEntry<K, V> entry : entries) {
-            final V newValue = function.apply(entry.getKey(), entry.getValue());
+        for (int i = 0; i < entryCount; i++) {
+            final K key = keys.get(i);
+            final V newValue = function.apply(key, values.get(i));
 
             if (newValue == null) {
-                throw new NullPointerException("function returned null for key: " + entry.getKey());
+                throw new NullPointerException("function returned null for key: " + key);
             }
 
-            newValues.add(newValue);
+            values.set(i, newValue);
         }
 
         // put() validates each result with both staged backing maps, including comparator- or
         // identity-based value equivalence. A complete staging pass also permits swaps and cycles.
-        for (int i = 0; i < size; i++) {
-            staged.put(entries.get(i).getKey(), newValues.get(i));
+        for (int i = 0; i < entryCount; i++) {
+            staged.put(keys.get(i), values.get(i));
 
             if (staged.size() != i + 1) {
                 throw new IllegalArgumentException("The key map supplier does not preserve the live key map's equivalence semantics");
@@ -1946,8 +2038,8 @@ public final class BiMap<K, V> implements Map<K, V> {
 
         // Keys do not change, so update their values without clearing keyMap. This preserves
         // canonical key objects and avoids structural churn in insertion-ordered backing maps.
-        for (int i = 0; i < size; i++) {
-            keyMap.put(entries.get(i).getKey(), newValues.get(i));
+        for (int i = 0; i < entryCount; i++) {
+            keyMap.put(keys.get(i), values.get(i));
         }
 
         valueMap.clear();
@@ -1975,8 +2067,18 @@ public final class BiMap<K, V> implements Map<K, V> {
      *
      * @return the inverse view of this BiMap where keys and values are swapped.
      */
+    @SuppressWarnings("unchecked")
     public BiMap<V, K> inverse() {
-        return (invertedView == null) ? invertedView = new BiMap<>(valueMap, keyMap, this) : invertedView;
+        BiMap<V, K> view = invertedView;
+
+        if (view == null) {
+            final BiMap<V, K> candidate = new BiMap<>(valueMap, keyMap, this);
+            // Publish safely via CAS so concurrent readers observe a fully initialized, single inverse instance.
+            final BiMap<V, K> existing = (BiMap<V, K>) INVERTED_VIEW.compareAndExchange(this, null, candidate);
+            view = existing == null ? candidate : existing;
+        }
+
+        return view;
     }
 
     /**
@@ -2127,9 +2229,15 @@ public final class BiMap<K, V> implements Map<K, V> {
      */
     @Override
     public String toString() {
+        if (keyMap.isEmpty()) {
+            return "{}";
+        }
+
         // The backing map cannot recognize this wrapper as its own self-reference.
         // Identity-based backing maps can contain this BiMap as either a key or a value.
-        final StringBuilder result = new StringBuilder("{");
+        final int size = keyMap.size();
+        final StringBuilder result = new StringBuilder(size <= 0 ? 16 : (size >= 64 ? 1024 : size * 16 + 2));
+        result.append('{');
         final Iterator<Map.Entry<K, V>> iter = keyMap.entrySet().iterator();
 
         while (iter.hasNext()) {
@@ -2183,9 +2291,9 @@ public final class BiMap<K, V> implements Map<K, V> {
      * @param map the map whose entries are to be placed into the new BiMap, must not be {@code null}.
      * @return a new Builder instance for a BiMap with the specified map as its initial data.
      * @throws IllegalArgumentException if {@code map} is {@code null}, or if any key or value in {@code map} is
-     *         {@code null}, or if {@code map} contains duplicate values, or if {@code map} is a {@code BiMap} whose
-     *         map suppliers do not return a new, empty, distinct map on each call.
-     * @throws NullPointerException if {@code map} is a {@code BiMap} whose map suppliers return {@code null}.
+     *         {@code null}, or if {@code map} contains duplicate values, or if {@code map} is a {@code BiMap} or
+     *         {@code ImmutableBiMap} whose map suppliers do not return a new, empty, distinct map on each call.
+     * @throws NullPointerException if {@code map} is a {@code BiMap} or {@code ImmutableBiMap} whose map suppliers return {@code null}.
      */
     public static <K, V> Builder<K, V> builder(final Map<K, V> map) throws IllegalArgumentException, NullPointerException {
         N.checkArgNotNull(map, cs.map);
@@ -2217,9 +2325,9 @@ public final class BiMap<K, V> implements Map<K, V> {
          * @param backedMap the map whose entries seed the BiMap being built; it is copied, not wrapped.
          * @throws IllegalArgumentException if {@code backedMap} is {@code null}, if any key or value in
          *         {@code backedMap} is {@code null}, if {@code backedMap} contains a duplicated value (bound to more
-         *         than one key), or if {@code backedMap} is a {@code BiMap} whose map suppliers do not return a new,
-         *         empty, distinct map on each call.
-         * @throws NullPointerException if {@code backedMap} is a {@code BiMap} whose map suppliers return {@code null}.
+         *         than one key), or if {@code backedMap} is a {@code BiMap} or {@code ImmutableBiMap} whose map
+         *         suppliers do not return a new, empty, distinct map on each call.
+         * @throws NullPointerException if {@code backedMap} is a {@code BiMap} or {@code ImmutableBiMap} whose map suppliers return {@code null}.
          */
         Builder(final Map<K, V> backedMap) throws IllegalArgumentException, NullPointerException {
             biMap = BiMap.copyOf(backedMap);

@@ -100,6 +100,20 @@ public class DurationTest extends TestBase {
     }
 
     @Test
+    public void testInstantIntervalsAtMillisecondLimits() {
+        final Instant min = Instant.ofEpochMilli(Long.MIN_VALUE);
+        final Instant start = Instant.ofEpochSecond(0, 999_000_000);
+        final Instant max = start.plusMillis(Long.MAX_VALUE);
+
+        assertEquals(Long.MIN_VALUE, Duration.between(Instant.EPOCH, min).toMillis());
+        assertEquals(Long.MIN_VALUE, Duration.between(Instant.EPOCH, min.minusNanos(999_999)).toMillis());
+        assertEquals(Long.MAX_VALUE, Duration.between(start, max.atOffset(java.time.ZoneOffset.UTC)).toMillis());
+        assertEquals(Long.MAX_VALUE, Duration.between(start, max.plusNanos(999_999)).toMillis());
+        assertThrows(ArithmeticException.class, () -> Duration.between(Instant.EPOCH, min.minusMillis(1)));
+        assertThrows(ArithmeticException.class, () -> Duration.between(start, max.plusMillis(1)));
+    }
+
+    @Test
     public void testIsZeroAndNegative() {
         assertTrue(Duration.ZERO.isZero());
         assertTrue(Duration.ofMillis(0).isZero());
@@ -288,5 +302,49 @@ public class DurationTest extends TestBase {
             String text = Duration.ofMillis(value).toString();
             assertEquals(value, java.time.Duration.parse(text).toMillis(), text);
         }
+    }
+
+    @Test
+    public void testAddUnitsZeroAndIntermediateOverflow() {
+        Duration d = Duration.ofHours(3);
+        assertSame(d, d.plusDays(0));
+        assertSame(d, d.minusDays(0));
+        assertSame(d, d.plusHours(0));
+        assertSame(d, d.minusHours(0));
+        assertSame(d, d.plusMinutes(0));
+        assertSame(d, d.minusMinutes(0));
+        assertSame(d, d.plusSeconds(0));
+        assertSame(d, d.minusSeconds(0));
+        assertSame(Duration.ZERO, Duration.ZERO.negated());
+
+        // Intermediate (seconds * 1000) overflows long, while (milliseconds + seconds * 1000) fits in long
+        long nearMin = Long.MIN_VALUE + 1000L;
+        long largePositiveSeconds = (Long.MAX_VALUE / 1000L) + 1L;
+        Duration cancelled = Duration.ofMillis(nearMin).plusSeconds(largePositiveSeconds);
+        assertEquals(nearMin + (largePositiveSeconds - 2L) * 1000L + 2000L, cancelled.toMillis());
+
+        // True total overflow when scaled fits in long must still throw ArithmeticException
+        assertThrows(ArithmeticException.class, () -> Duration.ofMillis(Long.MAX_VALUE - 500L).plusSeconds(1));
+        assertThrows(ArithmeticException.class, () -> Duration.ofMillis(Long.MIN_VALUE + 500L).minusSeconds(1));
+    }
+
+    @Test
+    public void testToPartsAndMaxValueIsoString() {
+        Duration pos = Duration.ofDays(2).plusHours(3).plusMinutes(4).plusSeconds(5).plusMillis(678);
+        assertEquals(2L, pos.toDaysPart());
+        assertEquals(3, pos.toHoursPart());
+        assertEquals(4, pos.toMinutesPart());
+        assertEquals(5, pos.toSecondsPart());
+        assertEquals(678, pos.toMillisPart());
+
+        Duration neg = pos.negated();
+        assertEquals(-2L, neg.toDaysPart());
+        assertEquals(-3, neg.toHoursPart());
+        assertEquals(-4, neg.toMinutesPart());
+        assertEquals(-5, neg.toSecondsPart());
+        assertEquals(-678, neg.toMillisPart());
+
+        String maxText = Duration.ofMillis(Long.MAX_VALUE).toString();
+        assertEquals(Long.MAX_VALUE, java.time.Duration.parse(maxText).toMillis());
     }
 }

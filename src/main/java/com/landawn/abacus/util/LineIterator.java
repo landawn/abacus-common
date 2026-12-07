@@ -29,13 +29,13 @@ import com.landawn.abacus.util.stream.Stream;
 
 /**
  * An Iterator over the lines in a {@code Reader}.
- * <p>
- * {@code LineIterator} holds a reference to an open {@code Reader}.
+ *
+ * <p>{@code LineIterator} holds a reference to an open {@code Reader}.
  * When you have finished with the iterator, you should close the reader
  * to free internal resources. This can be done by closing the reader directly,
  * by calling {@link #close()} on the iterator, by closing the {@link #stream()} built from it,
  * or by passing the iterator to {@link IOUtil#closeQuietly(AutoCloseable)}.
- * The iterator is stateful and is not safe for concurrent traversal without external synchronization.
+ * The iterator is stateful and is not safe for concurrent traversal without external synchronization.</p>
  *
  * <p><b>Reading every line does not close anything.</b> Reaching end-of-stream only marks the iterator
  * finished; the {@code Reader} stays open until one of the actions above is taken. Draining the iterator
@@ -73,8 +73,8 @@ import com.landawn.abacus.util.stream.Stream;
  *   }
  * }
  * }</pre>
- * <p>
- * This class was copied from Apache Commons IO and may be modified.
+ *
+ * <p>This class was copied from Apache Commons IO and may be modified.</p>
  *
  * @see java.io.BufferedReader
  */
@@ -90,11 +90,11 @@ public final class LineIterator extends ObjIterator<String> implements AutoClose
 
     /**
      * Constructs an iterator of the lines for a {@code Reader}.
-     * <p>
-     * The reader will be wrapped in a {@link BufferedReader} if it's not already one.
+     *
+     * <p>The reader will be wrapped in a {@link BufferedReader} if it's not already one.
      * This constructor does not close the reader automatically; it is the caller's
      * responsibility to close the reader or call {@link #close()} on this iterator
-     * to release resources.
+     * to release resources.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -121,11 +121,11 @@ public final class LineIterator extends ObjIterator<String> implements AutoClose
 
     /**
      * Returns an Iterator for the lines in a {@code File} using the library default UTF-8 encoding.
-     * <p>
-     * This method opens an {@code InputStream} for the file and wraps it in a {@code Reader}
+     *
+     * <p>This method opens an {@code InputStream} for the file and wraps it in a {@code Reader}
      * using UTF-8. When you have finished with the iterator,
      * you should close it to free internal resources. This can be done by calling the
-     * {@link #close()} method or by using try-with-resources.
+     * {@link #close()} method or by using try-with-resources.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -137,9 +137,8 @@ public final class LineIterator extends ObjIterator<String> implements AutoClose
      * }
      * }</pre>
      *
-     * <p>
-     * If an exception occurs during the creation of the iterator, the underlying stream
-     * is automatically closed.
+     * <p>If an exception occurs during the creation of the iterator, the underlying stream
+     * is automatically closed.</p>
      *
      * @param file the file to open for input, must not be {@code null}
      * @return an Iterator of the lines in the file, never {@code null}
@@ -153,11 +152,11 @@ public final class LineIterator extends ObjIterator<String> implements AutoClose
 
     /**
      * Returns an Iterator for the lines in a {@code File} using the specified character encoding.
-     * <p>
-     * This method opens an {@code InputStream} for the file and wraps it in a {@code Reader}
+     *
+     * <p>This method opens an {@code InputStream} for the file and wraps it in a {@code Reader}
      * using the specified character encoding. When you have finished with the iterator,
      * you should close it to free internal resources. This can be done by calling the
-     * {@link #close()} method or by using try-with-resources.
+     * {@link #close()} method or by using try-with-resources.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -166,9 +165,8 @@ public final class LineIterator extends ObjIterator<String> implements AutoClose
      * }
      * }</pre>
      *
-     * <p>
-     * If an exception occurs during the creation of the iterator, the underlying stream
-     * is automatically closed to prevent resource leaks.
+     * <p>If an exception occurs during the creation of the iterator, the underlying stream
+     * is automatically closed to prevent resource leaks.</p>
      *
      * @param file the file to open for input; must not be {@code null}
      * @param encoding the character encoding to use; must not be {@code null}
@@ -202,11 +200,11 @@ public final class LineIterator extends ObjIterator<String> implements AutoClose
     /**
      * Returns an Iterator for the lines in an {@code InputStream}, using the library default
      * UTF-8 encoding.
-     * <p>
-     * {@code LineIterator} holds a reference to the open {@code InputStream} specified here.
+     *
+     * <p>{@code LineIterator} holds a reference to the open {@code InputStream} specified here.
      * When you have finished with the iterator, you should close it to free internal resources.
      * This can be done by calling {@link #close()} or by using try-with-resources.
-     * Note that closing the iterator will also close the underlying input stream.
+     * Note that closing the iterator will also close the underlying input stream.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -229,11 +227,11 @@ public final class LineIterator extends ObjIterator<String> implements AutoClose
     /**
      * Returns an Iterator for the lines in an {@code InputStream}, using the specified
      * character encoding.
-     * <p>
-     * {@code LineIterator} holds a reference to the open {@code InputStream} specified here.
+     *
+     * <p>{@code LineIterator} holds a reference to the open {@code InputStream} specified here.
      * When you have finished with the iterator, you should close it to free internal resources.
      * This can be done by calling {@link #close()} or by using try-with-resources.
-     * Note that closing the iterator will also close the underlying input stream.
+     * Note that closing the iterator will also close the underlying input stream.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -257,11 +255,11 @@ public final class LineIterator extends ObjIterator<String> implements AutoClose
 
     /**
      * Returns an Iterator for the lines in a {@code Reader}.
-     * <p>
-     * {@code LineIterator} holds a reference to the open {@code Reader} specified here.
+     *
+     * <p>{@code LineIterator} holds a reference to the open {@code Reader} specified here.
      * When you have finished with the iterator, you should close it to free internal resources.
      * This can be done by calling {@link #close()} or by using try-with-resources.
-     * Note that closing the iterator will also close the underlying reader.
+     * Note that closing the iterator will also close the underlying reader.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -284,15 +282,15 @@ public final class LineIterator extends ObjIterator<String> implements AutoClose
 
     /**
      * Indicates whether the {@code Reader} has more lines available to read.
-     * <p>
-     * This method checks if there are more lines in the underlying reader by attempting
+     *
+     * <p>This method checks if there are more lines in the underlying reader by attempting
      * to read the next line and caching it. If an {@code IOException} occurs during this
      * operation, {@link #close()} will be automatically called on this instance to release
      * resources, and the exception will be wrapped in an {@link UncheckedIOException}.
-     * Any failure escaping cleanup is suppressed on that wrapper.
-     * <p>
-     * Once this method returns {@code false}, subsequent calls will continue to return
-     * {@code false}, and calls to {@link #next()} will throw {@link NoSuchElementException}.
+     * Any failure escaping cleanup is suppressed on that wrapper.</p>
+     *
+     * <p>Once this method returns {@code false}, subsequent calls will continue to return
+     * {@code false}, and calls to {@link #next()} will throw {@link NoSuchElementException}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -338,16 +336,16 @@ public final class LineIterator extends ObjIterator<String> implements AutoClose
 
     /**
      * Returns the next line in the wrapped {@code Reader}.
-     * <p>
-     * This method retrieves the next line from the underlying reader. It returns the line
+     *
+     * <p>This method retrieves the next line from the underlying reader. It returns the line
      * that was previously cached by {@link #hasNext()}, or attempts to read a new line if
      * {@code hasNext()} hasn't been called. The returned line does not include any
-     * line-termination characters (such as {@code \n} or {@code \r\n}).
-     * <p>
-     * Calling {@link #hasNext()} first is not required, since this method invokes it
+     * line-termination characters (such as {@code \n} or {@code \r\n}).</p>
+     *
+     * <p>Calling {@link #hasNext()} first is not required, since this method invokes it
      * internally; however, if no more lines are available a {@link NoSuchElementException}
      * is thrown, so either guard the call with {@link #hasNext()} or be prepared to handle
-     * that exception.
+     * that exception.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -377,10 +375,10 @@ public final class LineIterator extends ObjIterator<String> implements AutoClose
      * Returns a {@link Stream} over the remaining lines that <b>owns this iterator</b>: closing the
      * stream (or letting a terminal operation close it) also calls {@link #close()} on this iterator,
      * releasing the underlying {@code Reader} and any file handle behind it.
-     * <p>
-     * This overrides {@link ObjIterator#stream()}, whose stream would leave the reader open. Either of
+     *
+     * <p>This overrides {@link ObjIterator#stream()}, whose stream would leave the reader open. Either of
      * the following therefore releases the file; nesting both is harmless because {@code close()} is
-     * idempotent.
+     * idempotent.</p>
      *
      * <p><b>API Note:</b> a terminal stream operation closes the stream, and therefore closes this
      * iterator as well - even a short-circuiting one such as {@code stream().limit(5).count()}. Do not
@@ -413,23 +411,23 @@ public final class LineIterator extends ObjIterator<String> implements AutoClose
 
     /**
      * Closes the underlying {@code Reader} and releases all associated resources.
-     * <p>
-     * This method closes the {@link BufferedReader} that wraps the underlying reader,
+     *
+     * <p>This method closes the {@link BufferedReader} that wraps the underlying reader,
      * which in turn closes the original reader and any associated input streams or files.
      * After calling this method, the iterator becomes unusable - {@link #hasNext()} will
-     * return {@code false} and {@link #next()} will throw {@link NoSuchElementException}.
-     * <p>
-     * This method is useful if you only want to process the first few lines of a larger
+     * return {@code false} and {@link #next()} will throw {@link NoSuchElementException}.</p>
+     *
+     * <p>This method is useful if you only want to process the first few lines of a larger
      * file and want to release resources early. If you do not close the iterator explicitly,
-     * the {@code Reader} remains open, potentially causing resource leaks.
-     * <p>
-     * This method can safely be called multiple times; subsequent calls have no effect.
-     * <p>
-     * Although {@code close()} is {@code synchronized}, {@link #hasNext()} and {@link #next()}
+     * the {@code Reader} remains open, potentially causing resource leaks.</p>
+     *
+     * <p>This method can safely be called multiple times; subsequent calls have no effect.</p>
+     *
+     * <p>Although {@code close()} is {@code synchronized}, {@link #hasNext()} and {@link #next()}
      * are not, and the internal state is not {@code volatile}. This class is therefore
      * <b>not</b> thread-safe: {@code close()} is intended to be called from the same thread
      * that performs the iteration (for example in a {@code finally} block or via
-     * try-with-resources), not concurrently from another thread while iteration is in progress.
+     * try-with-resources), not concurrently from another thread while iteration is in progress.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

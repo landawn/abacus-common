@@ -23,7 +23,7 @@ import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
-import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -76,16 +76,19 @@ import com.landawn.abacus.util.cs;
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
  * // Create a keyed pool for database connections by schema
- * KeyedObjectPool<String, DBConnection> pool = PoolFactory.createKeyedObjectPool(
- *     100, 300000, EvictionPolicy.LAST_ACCESS_TIME
- * );
+ * try (KeyedObjectPool<String, DBConnection> pool = PoolFactory.createKeyedObjectPool(
+ *         100, 300000, EvictionPolicy.LAST_ACCESS_TIME)) {
+ *     pool.put("schema1", new DBConnection("schema1"));
  *
- * // Store connections
- * pool.put("schema1", new DBConnection("schema1"));
- * pool.put("schema2", new DBConnection("schema2"));
- *
- * // Retrieve connections
- * DBConnection conn = pool.get("schema1");
+ *     DBConnection conn = pool.remove("schema1");
+ *     if (conn != null) {
+ *         try {
+ *             // use conn exclusively
+ *         } finally {
+ *             pool.put("schema1", conn, true);
+ *         }
+ *     }
+ * }
  * }</pre>
  *
  * @param <K> the type of keys maintained by this pool
@@ -100,14 +103,11 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
     private static final long serialVersionUID = 4137548490922758243L;
 
     /** A detached entry whose accounting is complete and whose user callback awaits lock release. */
-    private static final class DestroyTask<K, E extends Poolable> {
-        @SuppressWarnings("unused")
-        final K key;
+    private static final class DestroyTask<E extends Poolable> {
         final E value;
         final Caller caller;
 
-        DestroyTask(final K key, final E value, final Caller caller) {
-            this.key = key;
+        DestroyTask(final E value, final Caller caller) {
             this.value = value;
             this.caller = caller;
         }
@@ -118,8 +118,17 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
      */
     private final KeyedObjectPool.MemoryMeasure<K, E> memoryMeasure;
 
-    /** Retain the charge of each admitted mapping; removal must not remeasure a mutable value. */
-    private Map<K, Long> memoryCharges = new HashMap<>();
+    /**
+     * Retain the charge of each admitted mapping; removal must not remeasure a mutable value.
+     *
+     * <p>Insertion-ordered like {@link #pool}, so the charges of the oldest mappings come first. Eviction removes
+     * charges by key identity (a mutated key must not take another key's charge), and that scan stops once every
+     * victim is found: FIFO vacate, whose victims are the oldest mappings, finds them in about {@code k} steps
+     * instead of scanning every charge. A rejected same-instance re-put leaves its existing charge entry in place
+     * under the pool's own key instance (temporarily adjusting only {@link #totalDataSize}), so neither key identity
+     * nor FIFO order is disturbed; deserialization rebuilds the charges in pool order under the pool's key instances.</p>
+     */
+    private Map<K, Long> memoryCharges = new LinkedHashMap<>();
 
     /**
      * Internal storage for key-value mappings.
@@ -134,7 +143,7 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
     /**
      * Future representing the scheduled eviction task, {@code null} if eviction is disabled.
      */
-    transient ScheduledFuture<?> scheduleFuture;
+    volatile transient ScheduledFuture<?> scheduleFuture;
 
     /**
      * Constructs a new GenericKeyedObjectPool with basic configuration.
@@ -220,14 +229,19 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
         }
 
         this.memoryMeasure = memoryMeasure;
-        pool = new LinkedHashMap<>(Math.min(capacity, 1000));
+        pool = N.newLinkedHashMap(Math.min(capacity, 1000));
 
         cmp = createComparator();
-        scheduleEvictionTask();
 
-        // Register shutdown hook AFTER subclass init completes; otherwise a JVM shutdown racing
-        // the constructor would invoke close() with a null pool/cmp.
-        registerShutdownHookOrCancelEviction();
+        // Synchronize lifecycle startup on 'this' to match close() and prevent interleaving
+        // between eviction scheduling and shutdown-hook registration.
+        synchronized (this) {
+            scheduleEvictionTask();
+
+            // Register shutdown hook AFTER subclass init completes; otherwise a JVM shutdown racing
+            // the constructor would invoke close() with a null pool/cmp.
+            registerShutdownHookOrCancelEviction();
+        }
     }
 
     /**
@@ -347,8 +361,8 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
      * }
      * }</pre>
      *
-     * @param key the key with which the specified value is to be associated
-     * @param value the value to be associated with the specified key
+     * @param key the key with which the specified value is to be associated, must not be {@code null}
+     * @param value the value to be associated with the specified key, must not be {@code null}
      * @return {@code true} if the mapping was successfully added, {@code false} otherwise
      * @throws IllegalStateException if the pool has been closed
      * @throws IllegalArgumentException if the key or value is null.
@@ -368,7 +382,7 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
 
         boolean valueStored = false;
         E removedValue = null;
-        List<DestroyTask<K, E>> pendingDestroys = null;
+        List<DestroyTask<E>> pendingDestroys = null;
         boolean rePoolingSameInstance = false;
         long sameInstanceMemorySubtracted = 0L;
 
@@ -399,8 +413,16 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
             if (oldValue != null && oldValue != value) {
                 pendingDestroys = appendPendingDestroy(pendingDestroys, key, oldValue, Caller.REMOVE_REPLACE_CLEAR);
             } else if (rePoolingSameInstance && memoryMeasure != null) {
-                // Preserve the original admission charge if this same-instance replacement fails.
-                sameInstanceMemorySubtracted = removeMemoryCharge(key);
+                // Keep the existing (poolKey, charge) entry in memoryCharges until admission succeeds so a
+                // rejected caller key neither replaces poolKey nor moves the charge to the newest FIFO slot.
+                sameInstanceMemorySubtracted = peekMemoryCharge(key);
+                totalDataSize.addAndGet(-sameInstanceMemorySubtracted);
+            }
+
+            // Re-check expiry before auto-balancing so a value that expired during measurement or
+            // lock contention does not evict and destroy unrelated live pooled entries.
+            if (value.activityPrint().isExpired()) {
+                return false;
             }
 
             if (pool.size() >= capacity && !rePoolingSameInstance) {
@@ -456,6 +478,7 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
 
                 if (rePoolingSameInstance) {
                     pool.remove(key);
+                    dropMemoryChargeEntry(key);
                 }
                 oldValue = pool.put(key, value);
 
@@ -473,6 +496,7 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
 
                 if (rePoolingSameInstance) {
                     pool.remove(key);
+                    dropMemoryChargeEntry(key);
                 }
                 oldValue = pool.put(key, value);
 
@@ -499,10 +523,10 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
             try {
                 if (rePoolingSameInstance && !valueStored && removedValue != null) {
                     if (memoryMeasure != null) {
-                        recordMemoryCharge(key, sameInstanceMemorySubtracted);
+                        totalDataSize.addAndGet(sameInstanceMemorySubtracted);
                     }
                 } else if (removedValue != null && !valueStored) {
-                    // Freed a different-key slot up-front but never stored the new value — wake notFull waiters.
+                    // Freed a same-key (different-value) slot up-front but never stored the new value — wake notFull waiters.
                     notFull.signalAll();
                 }
             } finally {
@@ -525,8 +549,8 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
      * under any key at the cleanup check. See {@link KeyedObjectPool#put(Object, Poolable, boolean)}
      * for the concurrency rules.</p>
      *
-     * @param key the key with which the specified value is to be associated
-     * @param value the value to be associated with the specified key
+     * @param key the key with which the specified value is to be associated, must not be {@code null}
+     * @param value the value to be associated with the specified key, must not be {@code null}
      * @param autoDestroyOnFailedToPut if {@code true}, calls {@code value.destroy(PUT_ADD_FAILURE)} when put fails,
      *        unless the same instance remains pooled at the cleanup check
      * @return {@code true} if the mapping was successfully added, {@code false} otherwise
@@ -536,16 +560,17 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
     @Override
     public boolean put(final K key, final E value, final boolean autoDestroyOnFailedToPut) throws IllegalStateException, IllegalArgumentException {
         boolean success = false;
+        Throwable primary = null;
 
         try {
             success = put(key, value);
+            return success;
+        } catch (final Throwable t) {
+            primary = t;
+            throw t;
         } finally {
-            if (autoDestroyOnFailedToPut && !success && value != null && !containsSameInstance(value)) {
-                value.destroy(Caller.PUT_ADD_FAILURE);
-            }
+            cleanupFailedPut(value, autoDestroyOnFailedToPut, success, primary);
         }
-
-        return success;
     }
 
     /**
@@ -601,7 +626,7 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
         // must be woken (see the finally block).
         E oldValue = null;
         boolean valueStored = false;
-        List<DestroyTask<K, E>> pendingDestroys = null;
+        List<DestroyTask<E>> pendingDestroys = null;
         boolean rePoolingSameInstance = false;
         long sameInstanceMemorySubtracted = 0L;
 
@@ -611,7 +636,7 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
             return false;
         }
         // Initial lock contention consumes the same waiting budget as the condition wait.
-        nanos = Math.max(0, nanos - (System.nanoTime() - lockStart));
+        nanos = subtractElapsedNanos(nanos, lockStart);
 
         try {
             // Re-check closed-state inside the lock; a concurrent close() between an unlocked
@@ -643,8 +668,15 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
                 if (oldValue != null && oldValue != value) {
                     pendingDestroys = appendPendingDestroy(pendingDestroys, key, oldValue, Caller.REMOVE_REPLACE_CLEAR);
                 } else if (rePoolingSameInstance && memoryMeasure != null) {
-                    // Preserve the original admission charge if this same-instance replacement fails.
-                    sameInstanceMemorySubtracted = removeMemoryCharge(key);
+                    // Keep the existing (poolKey, charge) entry in memoryCharges until admission succeeds.
+                    sameInstanceMemorySubtracted = peekMemoryCharge(key);
+                    totalDataSize.addAndGet(-sameInstanceMemorySubtracted);
+                }
+
+                // Re-check expiry before auto-balancing so a value that expired during measurement or
+                // lock contention does not evict and destroy unrelated live pooled entries.
+                if (value.activityPrint().isExpired()) {
+                    return false;
                 }
 
                 if ((pool.size() >= capacity) && !rePoolingSameInstance && autoBalance) {
@@ -695,6 +727,7 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
 
                         if (rePoolingSameInstance) {
                             pool.remove(key);
+                            dropMemoryChargeEntry(key);
                         }
                         final E displacedValue = pool.put(key, value);
 
@@ -706,6 +739,7 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
                     } else {
                         if (rePoolingSameInstance) {
                             pool.remove(key);
+                            dropMemoryChargeEntry(key);
                         }
                         final E displacedValue = pool.put(key, value);
 
@@ -738,7 +772,7 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
             try {
                 if (rePoolingSameInstance && !valueStored && oldValue != null) {
                     if (memoryMeasure != null) {
-                        recordMemoryCharge(key, sameInstanceMemorySubtracted);
+                        totalDataSize.addAndGet(sameInstanceMemorySubtracted);
                     }
                 } else if (oldValue != null && !valueStored) {
                     notFull.signalAll();
@@ -778,16 +812,39 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
     public boolean put(final K key, final E value, final long timeout, final TimeUnit unit, final boolean autoDestroyOnFailedToPut)
             throws IllegalStateException, IllegalArgumentException, InterruptedException {
         boolean success = false;
+        Throwable primary = null;
 
         try {
             success = put(key, value, timeout, unit);
+            return success;
+        } catch (final Throwable t) {
+            primary = t;
+            throw t;
         } finally {
-            if (autoDestroyOnFailedToPut && !success && value != null && !containsSameInstance(value)) {
-                value.destroy(Caller.PUT_ADD_FAILURE);
-            }
+            cleanupFailedPut(value, autoDestroyOnFailedToPut, success, primary);
+        }
+    }
+
+    // Preserves any primary exception (e.g. InterruptedException after awaitNanos cleared the interrupt flag)
+    // as the thrown failure if the user's PUT_ADD_FAILURE destroy callback also throws.
+    private void cleanupFailedPut(final E value, final boolean autoDestroyOnFailedToPut, final boolean success, final Throwable primary) {
+        if (!autoDestroyOnFailedToPut || success || value == null) {
+            return;
         }
 
-        return success;
+        try {
+            if (!containsSameInstance(value)) {
+                value.destroy(Caller.PUT_ADD_FAILURE);
+            }
+        } catch (final Throwable cleanupEx) {
+            if (primary == null) {
+                throw cleanupEx; // a plain 'false' result has no primary failure to preserve
+            }
+
+            if (cleanupEx != primary) {
+                primary.addSuppressed(cleanupEx);
+            }
+        }
     }
 
     /**
@@ -829,7 +886,7 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
         assertNotClosed();
 
         E element = null;
-        List<DestroyTask<K, E>> pendingDestroys = null;
+        List<DestroyTask<E>> pendingDestroys = null;
 
         lock.lock();
 
@@ -900,7 +957,7 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
         N.checkArgNotNull(unit, cs.unit);
 
         E element = null;
-        List<DestroyTask<K, E>> pendingDestroys = null;
+        List<DestroyTask<E>> pendingDestroys = null;
         long nanos = Math.max(0, unit.toNanos(timeout));
 
         final long lockStart = System.nanoTime();
@@ -910,7 +967,7 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
             return null;
         }
         // Initial lock contention consumes the same waiting budget as the condition wait.
-        nanos = Math.max(0, nanos - (System.nanoTime() - lockStart));
+        nanos = subtractElapsedNanos(nanos, lockStart);
         boolean locked = true;
 
         try {
@@ -956,13 +1013,13 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
                         pendingDestroys = null;
                     }
 
-                    final long remaining = Math.max(0, nanos - (System.nanoTime() - cleanupStart));
+                    final long remaining = subtractElapsedNanos(nanos, cleanupStart);
                     if (!lock.tryLock(remaining, TimeUnit.NANOSECONDS)) {
                         assertNotClosed();
                         break getLoop;
                     }
                     locked = true;
-                    nanos = Math.max(0, nanos - (System.nanoTime() - cleanupStart));
+                    nanos = subtractElapsedNanos(nanos, cleanupStart);
                     // Callbacks may populate this key or close the pool while unlocked.
                     continue;
                 }
@@ -1037,13 +1094,14 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
             element = pool.remove(key);
 
             if (element != null) {
+                // Release memory accounting and signal capacity waiters before calling user code element.activityPrint()
+                // so a null return or exception cannot permanently corrupt memoryCharges/totalDataSize or lose a wakeup.
+                removeMemoryCharge(key);
+                notFull.signal();
+
                 final ActivityPrint activityPrint = element.activityPrint();
                 activityPrint.updateLastAccessTime();
                 activityPrint.updateAccessCount();
-
-                removeMemoryCharge(key);
-
-                notFull.signal();
             }
 
             return element;
@@ -1094,7 +1152,7 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
         assertNotClosed();
 
         E element = null;
-        List<DestroyTask<K, E>> pendingDestroys = null;
+        List<DestroyTask<E>> pendingDestroys = null;
 
         lock.lock();
 
@@ -1162,7 +1220,8 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
     /**
      * Returns a snapshot of the keys contained in this pool.
      * The returned set is a copy and will not reflect subsequent changes to the pool. Keys of
-     * expired mappings that have not yet been evicted are included.
+     * expired mappings that have not yet been evicted are included. The set iterates in insertion
+     * order, oldest mapping first.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1180,14 +1239,18 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
     public Set<K> keySet() throws IllegalStateException {
         assertNotClosed();
 
+        final List<K> keys;
         lock.lock();
-
         try {
             assertNotClosed();
-            return N.newHashSet(pool.keySet());
+            // Copy without hashing under the lock; building the set calls the keys' hashCode/equals,
+            // which are user code and must not run while the pool lock blocks every other operation.
+            keys = new ArrayList<>(pool.keySet());
         } finally {
             lock.unlock();
         }
+
+        return N.newLinkedHashSet(keys);
     }
 
     /**
@@ -1231,9 +1294,23 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
      */
     @Override
     public void clear() throws IllegalStateException {
-        assertNotClosed();
+        // Snapshot, clear, and account under lock; invoke only user callbacks outside. Only notFull
+        // is signalled here because the pool remains open and has just become empty.
+        final List<E> doomed;
+        lock.lock();
+        try {
+            assertNotClosed();
 
-        removeAll(Caller.REMOVE_REPLACE_CLEAR, true);
+            doomed = new ArrayList<>(pool.values());
+            pool.clear();
+            memoryCharges.clear();
+            totalDataSize.set(0);
+            notFull.signalAll();
+        } finally {
+            lock.unlock();
+        }
+
+        invokeDestroyCallbacks(doomed, Caller.REMOVE_REPLACE_CLEAR);
     }
 
     /**
@@ -1245,6 +1322,7 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
      */
     @Override
     public synchronized void close() {
+        final List<E> doomed;
         lock.lock();
 
         try {
@@ -1252,19 +1330,31 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
                 return;
             }
 
+            // Mark closed, snapshot/clear entries, reset accounting, and wake waiters atomically under lock
+            // so concurrent serialization/equals/hashCode never observe a closed non-empty pool.
             isClosed = true;
+            doomed = new ArrayList<>(pool.values());
+            pool.clear();
+            memoryCharges.clear();
+            totalDataSize.set(0);
+            notFull.signalAll();
+            notEmpty.signalAll();
         } finally {
             lock.unlock();
         }
 
-        removeShutdownHook();
-
         try {
-            if (scheduleFuture != null) {
-                scheduleFuture.cancel(true);
-            }
+            removeShutdownHook();
         } finally {
-            removeAll(Caller.CLOSE);
+            try {
+                if (scheduleFuture != null) {
+                    // Do not interrupt an in-flight eviction sweep: Phase 1 lock acquisition is uninterruptible,
+                    // and interrupting Phase 2 can abort user Poolable.destroy(EVICT) I/O cleanup mid-handshake.
+                    scheduleFuture.cancel(false);
+                }
+            } finally {
+                invokeDestroyCallbacks(doomed, Caller.CLOSE);
+            }
         }
     }
 
@@ -1280,7 +1370,7 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
     public void evict() throws IllegalStateException {
         assertNotClosed();
 
-        final Map<K, E> removingObjects;
+        final List<E> removingObjects;
         lock.lock();
         try {
             assertNotClosed();
@@ -1433,7 +1523,7 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
      * @throws IllegalStateException if this pool is closed
      */
     protected void vacate(final int numberToEvict) throws IllegalStateException {
-        Map<K, E> removingObjects = null;
+        List<E> removingObjects = null;
 
         lock.lock();
         try {
@@ -1447,9 +1537,8 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
     }
 
     /** Detaches and accounts vacate victims, and signals capacity waiters. The caller must hold {@link #lock}. */
-    private Map<K, E> prepareVacateUnderLock(final int numberToEvict) {
-        final Map<K, E> removingObjects = detachForVacateUnderLock(numberToEvict);
-        accountDestroyAll(removingObjects, Caller.VACATE);
+    private List<E> prepareVacateUnderLock(final int numberToEvict) {
+        final List<E> removingObjects = detachAndAccountVacateUnderLock(numberToEvict, null);
 
         if (N.notEmpty(removingObjects)) {
             notFull.signalAll();
@@ -1459,71 +1548,183 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
     }
 
     /**
-     * Selects and detaches vacate victims. The caller must hold {@link #lock}; this method never
-     * invokes a destruction callback and does not update destruction statistics or memory accounting.
-     * Key hashing/equality and activity metadata access can still invoke user-defined methods.
+     * Selects, detaches, and accounts vacate victims without re-hashing pooled keys (so mutated key
+     * {@code hashCode}/{@code equals} implementations cannot collapse victims or leave stale entries
+     * in {@link #pool}). The caller must hold {@link #lock}.
      */
-    private Map<K, E> detachForVacateUnderLock(final int numberToEvict) {
-        return detachForVacateUnderLock(numberToEvict, null);
-    }
-
-    /**
-     * Selects and detaches victims while leaving a same-instance admission in its original position.
-     * The caller must hold {@link #lock}; accounting and destruction are handled by the caller.
-     *
-     * @param numberToEvict the maximum number of eligible entries to detach
-     * @param retainedKey the admission key to exclude, or {@code null} to consider every entry
-     * @return the detached entries; may be empty or {@code null} when no entries were selected
-     */
-    private Map<K, E> detachForVacateUnderLock(final int numberToEvict, final K retainedKey) {
+    private List<E> detachAndAccountVacateUnderLock(final int numberToEvict, final K retainedKey) {
         final int size = pool.size();
-        Map<K, E> removingObjects = null;
+
+        if (numberToEvict <= 0 || size == 0) {
+            return null;
+        }
 
         if (numberToEvict >= size && retainedKey == null) {
-            removingObjects = new HashMap<>(pool);
+            final List<E> removingObjects = new ArrayList<>(pool.values());
             pool.clear();
-        } else if (numberToEvict > 0) {
-            if (evictionPolicy == EvictionPolicy.FIFO || (retainedKey != null && numberToEvict >= size - 1)) {
-                // Removing every eligible entry needs no heap, even when one retained key stays.
-                removingObjects = new LinkedHashMap<>(numberToEvict);
-                final Iterator<Map.Entry<K, E>> it = pool.entrySet().iterator();
+            evictionCount.addAndGet(removingObjects.size());
+            memoryCharges.clear();
+            totalDataSize.set(0);
+            return removingObjects;
+        }
 
-                while (it.hasNext() && removingObjects.size() < numberToEvict) {
-                    final Map.Entry<K, E> entry = it.next();
-                    if (retainedKey != null && retainedKey.equals(entry.getKey())) {
-                        continue;
-                    }
-                    removingObjects.put(entry.getKey(), entry.getValue());
-                    it.remove();
-                }
-            } else {
-                final Comparator<Map.Entry<K, E>> reversedCmp = cmp.reversed();
-                final Queue<Map.Entry<K, E>> heap = new PriorityQueue<>(numberToEvict, reversedCmp);
+        if (evictionPolicy == EvictionPolicy.FIFO || (retainedKey != null && numberToEvict >= size - 1)) {
+            if (retainedKey != null) {
+                // Select all victim keys before mutating the pool so an exception from retainedKey.equals(...)
+                // after an earlier match never leaves already-detached entries uncharged or undestroyed.
+                final IdentityHashMap<K, Boolean> victimKeys = new IdentityHashMap<>(Math.min(numberToEvict, size));
+                int selected = 0;
 
                 for (final Map.Entry<K, E> entry : pool.entrySet()) {
-                    if (retainedKey != null && retainedKey.equals(entry.getKey())) {
+                    if (selected >= numberToEvict) {
+                        break;
+                    }
+                    final K key = entry.getKey();
+                    if (retainedKey == key || retainedKey.equals(key)) {
                         continue;
                     }
-                    if (heap.size() < numberToEvict) {
-                        heap.offer(entry);
-                    } else if (cmp.compare(entry, heap.peek()) < 0) {
-                        heap.poll();
-                        heap.offer(entry);
+                    victimKeys.put(key, Boolean.TRUE);
+                    selected++;
+                }
+
+                if (victimKeys.isEmpty()) {
+                    return null;
+                }
+
+                final List<E> removingObjects = new ArrayList<>(selected);
+                IdentityHashMap<K, Boolean> removedKeys = null;
+                final Iterator<Map.Entry<K, E>> it = pool.entrySet().iterator();
+
+                while (it.hasNext() && !victimKeys.isEmpty()) {
+                    final Map.Entry<K, E> entry = it.next();
+                    final K key = entry.getKey();
+                    if (victimKeys.remove(key) != null) {
+                        final E value = entry.getValue();
+                        it.remove();
+                        evictionCount.incrementAndGet();
+                        if (memoryMeasure != null && value != null) {
+                            if (removedKeys == null) {
+                                removedKeys = new IdentityHashMap<>(selected);
+                            }
+                            removedKeys.put(key, Boolean.TRUE);
+                        }
+                        removingObjects.add(value);
                     }
                 }
 
-                removingObjects = N.newHashMap(heap.size());
-
-                for (final Map.Entry<K, E> entry : heap) {
-                    final K key = entry.getKey();
-                    final E value = entry.getValue();
-                    pool.remove(key);
-                    removingObjects.put(key, value);
+                if (removedKeys != null) {
+                    removeMemoryChargesByKeyIdentity(removedKeys);
                 }
+
+                return removingObjects;
+            }
+
+            // Removing in insertion order via Iterator.remove() avoids re-hashing pooled keys.
+            final List<E> removingObjects = new ArrayList<>(Math.min(numberToEvict, size));
+            IdentityHashMap<K, Boolean> removedKeys = null;
+            final Iterator<Map.Entry<K, E>> it = pool.entrySet().iterator();
+
+            while (it.hasNext() && removingObjects.size() < numberToEvict) {
+                final Map.Entry<K, E> entry = it.next();
+                final K key = entry.getKey();
+                final E value = entry.getValue();
+                it.remove();
+                evictionCount.incrementAndGet();
+                if (memoryMeasure != null && value != null) {
+                    if (removedKeys == null) {
+                        removedKeys = new IdentityHashMap<>(Math.min(numberToEvict, size));
+                    }
+                    removedKeys.put(key, Boolean.TRUE);
+                }
+                removingObjects.add(value);
+            }
+
+            if (removedKeys != null) {
+                removeMemoryChargesByKeyIdentity(removedKeys);
+            }
+
+            return removingObjects;
+        }
+
+        if (numberToEvict == 1) {
+            Map.Entry<K, E> minEntry = null;
+            for (final Map.Entry<K, E> entry : pool.entrySet()) {
+                if (retainedKey != null && (retainedKey == entry.getKey() || retainedKey.equals(entry.getKey()))) {
+                    continue;
+                }
+                if (minEntry == null || cmp.compare(entry, minEntry) < 0) {
+                    minEntry = entry;
+                }
+            }
+            if (minEntry == null) {
+                return null;
+            }
+            final K victimKey = minEntry.getKey();
+            final E victimValue = minEntry.getValue();
+            removeEntryByKeyIdentity(victimKey);
+            accountDestroyByKeyIdentity(victimKey, victimValue, Caller.VACATE);
+            final List<E> single = new ArrayList<>(1);
+            single.add(victimValue);
+            return single;
+        }
+
+        final Comparator<Map.Entry<K, E>> reversedCmp = cmp.reversed();
+        final Queue<Map.Entry<K, E>> heap = new PriorityQueue<>(numberToEvict, reversedCmp);
+
+        for (final Map.Entry<K, E> entry : pool.entrySet()) {
+            if (retainedKey != null && (retainedKey == entry.getKey() || retainedKey.equals(entry.getKey()))) {
+                continue;
+            }
+            if (heap.size() < numberToEvict) {
+                heap.offer(entry);
+            } else if (cmp.compare(entry, heap.peek()) < 0) {
+                heap.poll();
+                heap.offer(entry);
             }
         }
 
+        if (heap.isEmpty()) {
+            return null;
+        }
+
+        final IdentityHashMap<K, Boolean> victimKeys = new IdentityHashMap<>(heap.size());
+        for (final Map.Entry<K, E> entry : heap) {
+            victimKeys.put(entry.getKey(), Boolean.TRUE);
+        }
+
+        final List<E> removingObjects = new ArrayList<>(heap.size());
+        IdentityHashMap<K, Boolean> chargeKeys = null;
+        for (final Iterator<Map.Entry<K, E>> it = pool.entrySet().iterator(); it.hasNext() && !victimKeys.isEmpty();) {
+            final Map.Entry<K, E> entry = it.next();
+            if (victimKeys.remove(entry.getKey()) != null) {
+                final K key = entry.getKey();
+                final E value = entry.getValue();
+                it.remove();
+                evictionCount.incrementAndGet();
+                if (memoryMeasure != null && value != null) {
+                    if (chargeKeys == null) {
+                        chargeKeys = new IdentityHashMap<>(heap.size());
+                    }
+                    chargeKeys.put(key, Boolean.TRUE);
+                }
+                removingObjects.add(value);
+            }
+        }
+
+        if (chargeKeys != null) {
+            removeMemoryChargesByKeyIdentity(chargeKeys);
+        }
+
         return removingObjects;
+    }
+
+    private void removeEntryByKeyIdentity(final K targetKey) {
+        for (final Iterator<Map.Entry<K, E>> it = pool.entrySet().iterator(); it.hasNext();) {
+            if (it.next().getKey() == targetKey) {
+                it.remove();
+                return;
+            }
+        }
     }
 
     private int numberToAutoBalance() {
@@ -1541,36 +1742,59 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
      */
     @SuppressWarnings({ "null", "deprecation" })
     protected void removeExpired() {
-        // Phase 1: under the lock, collect expired entries and remove them from the pool.
-        Map<K, E> removingObjects = null;
+        // Phase 1: under the lock, unlink expired entries directly via Iterator.remove() (no key rehashing).
+        List<E> removingObjects = null;
+        IdentityHashMap<K, Boolean> removedKeys = null;
         lock.lock();
         try {
-            for (final Map.Entry<K, E> entry : pool.entrySet()) {
-                if (entry.getValue().activityPrint().isExpired()) {
-                    if (removingObjects == null) {
-                        removingObjects = Objectory.createMap();
+            try {
+                if (isClosed) {
+                    return;
+                }
+
+                final Iterator<Map.Entry<K, E>> it = pool.entrySet().iterator();
+                while (it.hasNext()) {
+                    final Map.Entry<K, E> entry = it.next();
+                    final E value = entry.getValue();
+                    if (value.activityPrint().isExpired()) {
+                        final K key = entry.getKey();
+                        it.remove();
+                        evictionCount.incrementAndGet();
+                        if (memoryMeasure != null) {
+                            if (removedKeys == null) {
+                                removedKeys = new IdentityHashMap<>();
+                            }
+                            removedKeys.put(key, Boolean.TRUE);
+                        }
+                        if (removingObjects == null) {
+                            removingObjects = Objectory.createList();
+                        }
+                        removingObjects.add(value);
                     }
-
-                    removingObjects.put(entry.getKey(), entry.getValue());
+                }
+            } finally {
+                // Complete memory accounting and wake waiters for entries already unlinked above,
+                // even if a subsequent entry's activityPrint() returns null or throws.
+                try {
+                    if (removedKeys != null) {
+                        removeMemoryChargesByKeyIdentity(removedKeys);
+                    }
+                    if (N.notEmpty(removingObjects)) {
+                        notFull.signalAll();
+                    }
+                } finally {
+                    lock.unlock();
                 }
             }
-
-            if (N.notEmpty(removingObjects)) {
-                for (final K key : removingObjects.keySet()) {
-                    pool.remove(key);
-                }
-                accountDestroyAll(removingObjects, Caller.EVICT);
-                notFull.signalAll();
+        } finally {
+            // Phase 2: only user callbacks remain; detachment and accounting are already complete.
+            // Always run Phase 2 and recycle the buffer even if Phase 1 threw partway through, so
+            // already-detached expired entries are never leaked without destroy(Caller.EVICT).
+            try {
+                invokeDestroyCallbacks(removingObjects, Caller.EVICT);
+            } finally {
+                Objectory.recycle(removingObjects);
             }
-        } finally {
-            lock.unlock();
-        }
-
-        // Phase 2: only user callbacks remain; detachment and accounting are already complete.
-        try {
-            invokeDestroyCallbacks(removingObjects, Caller.EVICT);
-        } finally {
-            Objectory.recycle(removingObjects);
         }
     }
 
@@ -1588,7 +1812,7 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
      * Calling it for a key still mapped strips that mapping's admission charge. This legacy hook
      * invokes the callback under the caller's synchronization.</p>
      *
-     * @param key the key part of the entry (used for memory calculation if memoryMeasure is configured)
+     * @param key the key part of the entry (used to look up and remove its retained admission charge if memoryMeasure is configured)
      * @param value the value of the entry to destroy
      * @param caller the reason for destruction (determines whether eviction count is incremented)
      */
@@ -1599,13 +1823,28 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
 
     /** Updates pool-owned accounting without invoking the pooled object's destruction callback. */
     private void accountDestroy(final K key, final E value, final Caller caller) {
+        if (value == null) {
+            return;
+        }
+
         if (caller == Caller.EVICT || caller == Caller.VACATE) {
             evictionCount.incrementAndGet();
         }
 
-        if (value != null) {
-            removeMemoryCharge(key);
+        removeMemoryCharge(key);
+    }
+
+    /** Updates pool-owned accounting for an entry key reference without rehashing mutable keys. */
+    private void accountDestroyByKeyIdentity(final K key, final E value, final Caller caller) {
+        if (value == null) {
+            return;
         }
+
+        if (caller == Caller.EVICT || caller == Caller.VACATE) {
+            evictionCount.incrementAndGet();
+        }
+
+        removeMemoryChargeByKeyIdentity(key);
     }
 
     // Measure before admission acquires the pool lock: callbacks can reenter or close the pool.
@@ -1635,20 +1874,149 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
         totalDataSize.addAndGet(charge);
     }
 
-    private long removeMemoryCharge(final K key) {
-        final Long charge = memoryCharges.remove(key);
-        if (charge == null) {
+    private long peekMemoryCharge(final K key) {
+        if (memoryMeasure == null) {
             return 0;
         }
-        totalDataSize.addAndGet(-charge);
-        return charge;
+        Long charge = null;
+        try {
+            charge = memoryCharges.get(key);
+        } catch (final RuntimeException ignored) {
+            // Mutated key may throw from hashCode/equals; fall back to reference-identity scan below.
+        }
+        if (charge != null) {
+            return charge;
+        }
+        for (final Map.Entry<K, Long> entry : memoryCharges.entrySet()) {
+            if (entry.getKey() == key) {
+                return entry.getValue();
+            }
+        }
+        return 0;
+    }
+
+    private void dropMemoryChargeEntry(final K key) {
+        if (memoryMeasure == null) {
+            return;
+        }
+        try {
+            if (memoryCharges.remove(key) != null) {
+                return;
+            }
+        } catch (final RuntimeException ignored) {
+            // Mutated key may throw from hashCode/equals; fall back to reference-identity scan below.
+        }
+        for (final Iterator<Map.Entry<K, Long>> it = memoryCharges.entrySet().iterator(); it.hasNext();) {
+            if (it.next().getKey() == key) {
+                it.remove();
+                return;
+            }
+        }
+    }
+
+    private long removeMemoryCharge(final K key) {
+        if (memoryMeasure == null) {
+            return 0;
+        }
+        Long charge = null;
+        try {
+            charge = memoryCharges.remove(key);
+        } catch (final RuntimeException ignored) {
+            // Mutated key may throw from hashCode/equals; fall back to reference-identity scan below.
+        }
+        if (charge != null) {
+            totalDataSize.addAndGet(-charge);
+            return charge;
+        }
+        // Fallback by key identity if a mutable key's hashCode/equals changed after admission.
+        for (final Iterator<Map.Entry<K, Long>> it = memoryCharges.entrySet().iterator(); it.hasNext();) {
+            final Map.Entry<K, Long> entry = it.next();
+            if (entry.getKey() == key) {
+                final long fallbackCharge = entry.getValue();
+                it.remove();
+                totalDataSize.addAndGet(-fallbackCharge);
+                return fallbackCharge;
+            }
+        }
+        return 0;
+    }
+
+    private long removeMemoryChargeByKeyIdentity(final K key) {
+        if (memoryMeasure == null) {
+            return 0;
+        }
+        // Match by key reference identity without invoking hashCode/equals: a mutated key could
+        // otherwise rehash into another live key's bucket and steal its admission charge.
+        for (final Iterator<Map.Entry<K, Long>> it = memoryCharges.entrySet().iterator(); it.hasNext();) {
+            final Map.Entry<K, Long> entry = it.next();
+            if (entry.getKey() == key) {
+                final long charge = entry.getValue();
+                it.remove();
+                totalDataSize.addAndGet(-charge);
+                return charge;
+            }
+        }
+        // Fallback only if pool and memoryCharges hold distinct equals-equal key instances.
+        try {
+            final Long charge = memoryCharges.remove(key);
+            if (charge != null) {
+                totalDataSize.addAndGet(-charge);
+                return charge;
+            }
+        } catch (final RuntimeException ignored) {
+            // Mutated key may throw from hashCode/equals; nothing more to remove if absent by identity.
+        }
+        return 0;
+    }
+
+    private void removeMemoryChargesByKeyIdentity(final IdentityHashMap<K, Boolean> keysToRemove) {
+        if (memoryMeasure == null || N.isEmpty(keysToRemove)) {
+            return;
+        }
+        // Match by key reference identity in a single scan without invoking hashCode/equals:
+        // a mutated key could otherwise rehash into another live key's bucket and steal its charge.
+        long removedTotal = 0;
+        for (final Iterator<Map.Entry<K, Long>> it = memoryCharges.entrySet().iterator(); it.hasNext() && !keysToRemove.isEmpty();) {
+            final Map.Entry<K, Long> entry = it.next();
+            if (keysToRemove.remove(entry.getKey()) != null) {
+                removedTotal += entry.getValue();
+                it.remove();
+            }
+        }
+        if (removedTotal != 0) {
+            totalDataSize.addAndGet(-removedTotal);
+        }
+        // Fallback only for any key whose charge entry used a distinct equals-equal key instance.
+        if (!keysToRemove.isEmpty()) {
+            for (final K remainingKey : keysToRemove.keySet()) {
+                try {
+                    final Long charge = memoryCharges.remove(remainingKey);
+                    if (charge != null) {
+                        totalDataSize.addAndGet(-charge);
+                    }
+                } catch (final RuntimeException ignored) {
+                    // Mutated key may throw from hashCode/equals; nothing more to remove if absent by identity.
+                }
+            }
+        }
     }
 
     /** Invokes the pooled object's destruction callback. Normal pool operations release {@link #lock} first; legacy protected destruction hooks retain caller-managed synchronization. */
     private void invokeDestroyCallback(final E value, final Caller caller) {
         if (value != null) {
             if (logger.isDebugEnabled()) {
-                logger.debug("Destroying cached object " + ClassUtil.getSimpleClassName(value.getClass()) + " with activity print: " + value.activityPrint());
+                // The element may be destroyed BECAUSE its activityPrint() fails: reading it for the log line must not
+                // throw before destroy() runs (that leaked the element and the rest of the batch under DEBUG logging).
+                String activityPrint;
+
+                try {
+                    activityPrint = String.valueOf(value.activityPrint());
+                } catch (final Throwable e) { // NOSONAR - logging only
+                    rethrowIfFatal(e);
+                    activityPrint = "<unavailable: " + e + ">";
+                }
+
+                logger.debug("Destroying cached object " + ClassUtil.getSimpleClassName(value.getClass()) + " with activity print: " + activityPrint);
             }
 
             try {
@@ -1663,23 +2031,15 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
         }
     }
 
-    private void accountDestroyAll(final Map<K, E> map, final Caller caller) {
-        if (N.notEmpty(map)) {
-            for (final Map.Entry<K, E> entry : map.entrySet()) {
-                accountDestroy(entry.getKey(), entry.getValue(), caller);
+    private void invokeDestroyCallbacks(final Collection<E> values, final Caller caller) {
+        if (N.notEmpty(values)) {
+            for (final E value : values) {
+                invokeDestroyCallback(value, caller);
             }
         }
     }
 
-    private void invokeDestroyCallbacks(final Map<K, E> map, final Caller caller) {
-        if (N.notEmpty(map)) {
-            for (final Map.Entry<K, E> entry : map.entrySet()) {
-                invokeDestroyCallback(entry.getValue(), caller);
-            }
-        }
-    }
-
-    private List<DestroyTask<K, E>> appendPendingDestroy(List<DestroyTask<K, E>> pendingDestroys, final K key, final E value, final Caller caller) {
+    private List<DestroyTask<E>> appendPendingDestroy(List<DestroyTask<E>> pendingDestroys, final K key, final E value, final Caller caller) {
         accountDestroy(key, value, caller);
 
         if (value != null) {
@@ -1687,43 +2047,35 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
                 pendingDestroys = new ArrayList<>();
             }
 
-            pendingDestroys.add(new DestroyTask<>(key, value, caller));
+            pendingDestroys.add(new DestroyTask<>(value, caller));
         }
 
         return pendingDestroys;
     }
 
-    private List<DestroyTask<K, E>> appendPendingDestroy(List<DestroyTask<K, E>> pendingDestroys, final Map<K, E> values, final Caller caller) {
-        if (N.notEmpty(values)) {
-            if (pendingDestroys == null) {
-                pendingDestroys = new ArrayList<>(values.size());
-            }
-
-            for (final Map.Entry<K, E> entry : values.entrySet()) {
-                accountDestroy(entry.getKey(), entry.getValue(), caller);
-
-                if (entry.getValue() != null) {
-                    pendingDestroys.add(new DestroyTask<>(entry.getKey(), entry.getValue(), caller));
-                }
-            }
-
-            notFull.signalAll();
-        }
-
-        return pendingDestroys;
-    }
-
-    private List<DestroyTask<K, E>> appendAutoBalanceVictimsUnderLock(final List<DestroyTask<K, E>> pendingDestroys, final K retainedKey) {
+    private List<DestroyTask<E>> appendAutoBalanceVictimsUnderLock(List<DestroyTask<E>> pendingDestroys, final K retainedKey) {
         // Match the victim count from the former detach-first admission path without moving a
         // retained mapping or scanning the insertion order on every successful re-pool.
         final int eligibleSize = pool.size() - (retainedKey == null ? 0 : 1);
         final int numberToEvict = eligibleSize == 0 ? 0 : Math.max(1, (int) (eligibleSize * balanceFactor));
-        return appendPendingDestroy(pendingDestroys, detachForVacateUnderLock(numberToEvict, retainedKey), Caller.VACATE);
+        final List<E> victims = detachAndAccountVacateUnderLock(numberToEvict, retainedKey);
+        if (N.notEmpty(victims)) {
+            if (pendingDestroys == null) {
+                pendingDestroys = new ArrayList<>(victims.size());
+            }
+            for (final E victim : victims) {
+                if (victim != null) {
+                    pendingDestroys.add(new DestroyTask<>(victim, Caller.VACATE));
+                }
+            }
+            notFull.signalAll();
+        }
+        return pendingDestroys;
     }
 
-    private void invokeDestroyCallbacks(final List<DestroyTask<K, E>> pendingDestroys) {
+    private void invokeDestroyCallbacks(final List<DestroyTask<E>> pendingDestroys) {
         if (N.notEmpty(pendingDestroys)) {
-            for (final DestroyTask<K, E> task : pendingDestroys) {
+            for (final DestroyTask<E> task : pendingDestroys) {
                 invokeDestroyCallback(task.value, task.caller);
             }
         }
@@ -1746,46 +2098,6 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
             for (final Map.Entry<K, E> entry : map.entrySet()) {
                 destroy(entry.getKey(), entry.getValue(), caller);
             }
-        }
-    }
-
-    private void removeAll(final Caller caller) {
-        removeAll(caller, false);
-    }
-
-    /**
-     * @throws IllegalStateException if {@code requireOpen} is {@code true} and this pool is closed
-     */
-    private void removeAll(final Caller caller, final boolean requireOpen) throws IllegalStateException {
-        // Snapshot, clear, and account under lock; invoke only user callbacks outside. See
-        // GenericObjectPool.removeAll for the concurrency rationale.
-        final List<E> doomed;
-        lock.lock();
-        try {
-            if (requireOpen) {
-                assertNotClosed();
-            }
-
-            // Cleanup needs only values. Copying a map allocates a node per entry and invokes
-            // user key hashCode/equals methods, whose failure could prevent close() from releasing resources.
-            doomed = new ArrayList<>(pool.values());
-            pool.clear();
-            // Complete accounting before exposing the newly-empty pool to another put(). If this
-            // were deferred with the callbacks, maxMemorySize checks could observe stale usage.
-            memoryCharges.clear();
-            totalDataSize.set(0);
-            // Wake BOTH condition queues: notFull for parked put(...) waiters AND notEmpty for
-            // parked timed get(key, timeout) waiters. The timed-get loop re-checks assertNotClosed()
-            // only when woken, so without notEmpty.signalAll() a get(key, longTimeout) thread would
-            // block until its full timeout after close()/clear() instead of failing fast. Mirrors
-            // GenericObjectPool.removeAll(), which signals both conditions for the same reason.
-            notFull.signalAll();
-            notEmpty.signalAll();
-        } finally {
-            lock.unlock();
-        }
-        for (final E value : doomed) {
-            invokeDestroyCallback(value, caller);
         }
     }
 
@@ -1835,35 +2147,75 @@ public class GenericKeyedObjectPool<K, E extends Poolable> extends AbstractPool 
         is.registerValidation(this::restoreTransientLifecycle, 0);
     }
 
-    private void restoreTransientLifecycle() {
-        scheduleEvictionTask();
-
-        if (!isClosed) {
-            initShutdownHook();
-            registerShutdownHookOrCancelEviction();
+    private synchronized void restoreTransientLifecycle() {
+        if (isClosed) {
+            return;
         }
+
+        scheduleEvictionTask();
+        registerShutdownHookOrCancelEviction(); // creates the transient hook, which deserialization left null
     }
 
     /**
-     * @throws InvalidObjectException if a nonempty measured pool has no serialized admission charges,
-     *         a charge is negative or the total overflows a long, or the charge keys differ from the keys of a measured pool
+     * Validates the deserialized pool and rebuilds its memory usage from the serialized admission charges.
+     *
+     * @throws InvalidObjectException if a setting or counter is invalid (see
+     *         {@link AbstractPool#validateDeserializedBaseState(boolean)}), the pool map is {@code null} or holds more
+     *         entries than {@code capacity}, a closed pool still contains entries or admission charges, a key or value is {@code null},
+     *         a nonempty measured pool has no serialized admission charges, an unmeasured pool has charges, a charge is {@code null}
+     *         or negative or the total overflows a long or exceeds {@code maxMemorySize}, or the charge keys differ from the keys of a measured pool
      */
     private void restoreMemoryAccounting() throws InvalidObjectException {
+        validateDeserializedBaseState(memoryMeasure != null);
+
+        if (pool == null || pool.size() > capacity) {
+            throw new InvalidObjectException("Invalid serialized pool state");
+        }
+        if (isClosed && (!pool.isEmpty() || (memoryCharges != null && !memoryCharges.isEmpty()))) {
+            throw new InvalidObjectException("Closed serialized pool must be empty");
+        }
+        for (final Map.Entry<K, E> entry : pool.entrySet()) {
+            if (entry.getKey() == null || entry.getValue() == null) {
+                throw new InvalidObjectException("Serialized pool contains null key or value");
+            }
+        }
+
         if (memoryCharges == null) {
             if (memoryMeasure != null && !pool.isEmpty()) {
                 throw new InvalidObjectException("Serialized measured pool has no admission charges; recreate the pool");
             }
-            memoryCharges = new HashMap<>();
+            memoryCharges = new LinkedHashMap<>();
+        } else if (memoryMeasure == null && !memoryCharges.isEmpty()) {
+            throw new InvalidObjectException("Unmeasured pool contains serialized admission charges");
         }
         if (memoryMeasure != null && !memoryCharges.keySet().equals(pool.keySet())) {
             throw new InvalidObjectException("Serialized admission charges do not match pool keys");
         }
         long total = 0;
-        for (final long charge : memoryCharges.values()) {
+        for (final Long boxedCharge : memoryCharges.values()) {
+            if (boxedCharge == null) {
+                throw new InvalidObjectException("Null serialized admission charge");
+            }
+            final long charge = boxedCharge;
             if (charge < 0 || charge > Long.MAX_VALUE - total) {
                 throw new InvalidObjectException("Invalid serialized admission charge: " + charge);
             }
             total += charge;
+        }
+        if (maxMemorySize > 0 && total > maxMemorySize) {
+            throw new InvalidObjectException("Serialized admission charges exceed maxMemorySize: " + total + " > " + maxMemorySize);
+        }
+        if (memoryMeasure != null) {
+            // Rebuild in pool order under the pool's own key instances (see memoryCharges): a stream written before
+            // charges were insertion-ordered, or after a rejected same-instance re-put, may hold them in another order
+            // or under an equal but distinct key instance, which the identity-based removals would then scan past.
+            final Map<K, Long> ordered = N.newLinkedHashMap(pool.size());
+            for (final K key : pool.keySet()) {
+                ordered.put(key, memoryCharges.get(key));
+            }
+            memoryCharges = ordered;
+        } else if (!(memoryCharges instanceof LinkedHashMap)) {
+            memoryCharges = new LinkedHashMap<>();
         }
         // Superclass counters are serialized before this class locks its mapping snapshot.
         totalDataSize.set(total);

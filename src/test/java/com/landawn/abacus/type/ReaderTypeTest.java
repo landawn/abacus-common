@@ -519,4 +519,94 @@ public class ReaderTypeTest extends TestBase {
     }
     // ---- bug review 2026-09-30 G145 end ----
 
+    // Fix: a custom Appendable gets its own copy of each chunk. CharBuffer.wrap handed it the pooled buffer, which the
+    // next read refills, so an Appendable keeping the CharSequence saw overwritten text.
+    @Test
+    public void testAppendTo_customAppendableKeepingSequencesGetsStableText() throws IOException {
+        final String text = multiChunkText();
+        final RetainingAppendable appendable = new RetainingAppendable();
+
+        TypeFactory.getType(Reader.class).appendTo(appendable, new StringReader(text));
+
+        assertTrue(appendable.parts.size() > 1, "the text should arrive in several chunks");
+        assertEquals(text, appendable.text());
+    }
+
+    /** An Appendable that keeps the CharSequence it receives instead of copying it. */
+    private static final class RetainingAppendable implements Appendable {
+        private final java.util.List<CharSequence> parts = new java.util.ArrayList<>();
+
+        @Override
+        public Appendable append(final CharSequence csq) {
+            parts.add(csq);
+            return this;
+        }
+
+        @Override
+        public Appendable append(final CharSequence csq, final int start, final int end) {
+            parts.add(csq.subSequence(start, end));
+            return this;
+        }
+
+        @Override
+        public Appendable append(final char c) {
+            parts.add(String.valueOf(c));
+            return this;
+        }
+
+        String text() {
+            final StringBuilder sb = new StringBuilder();
+            for (final CharSequence part : parts) {
+                sb.append(part);
+            }
+            return sb.toString();
+        }
+    }
+
+    private static String multiChunkText() {
+        final StringBuilder sb = new StringBuilder();
+        for (int i = 0; sb.length() < 50_000; i++) {
+            sb.append("line-").append(i).append(';');
+        }
+        return sb.toString();
+    }
+
+    @Test
+    public void testValueOfCharArrayClonesInputAndRejectsNonTextConstructibleSubtype() throws Exception {
+        final char[] chars = { 'a', 'b', 'c' };
+        final java.io.CharArrayReader car = Type.of(java.io.CharArrayReader.class).valueOf((Object) chars);
+        chars[0] = 'z';
+        assertEquals('a', car.read());
+
+        assertThrows(UnsupportedOperationException.class, () -> Type.of(java.io.PipedReader.class).valueOf((Object) new char[] { 'x' }));
+
+        final Reader anon = new Reader() {
+            @Override
+            public int read(final char[] cbuf, final int off, final int len) {
+                return -1;
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        assertFalse(Type.of(anon.getClass()).name().isEmpty());
+    }
+
+    @Test
+    public void testSerializeTo_customSubclassHonorsOverriddenStringOf() throws IOException {
+        final ReaderType upperReaderType = new ReaderType("UpperReader") {
+            @Override
+            public String stringOf(final Reader x) {
+                return x == null ? null : super.stringOf(x).toUpperCase();
+            }
+        };
+        final com.landawn.abacus.util.BufferedJsonWriter jsonWriter = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            upperReaderType.serializeTo(jsonWriter, new StringReader("hello"), com.landawn.abacus.parser.JsonSerConfig.create());
+            assertEquals("\"HELLO\"", jsonWriter.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(jsonWriter);
+        }
+    }
 }

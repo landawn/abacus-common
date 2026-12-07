@@ -16,6 +16,7 @@ import org.apache.poi.ss.usermodel.Sheet;
 import org.apache.poi.ss.usermodel.Workbook;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 
 import com.landawn.abacus.TestBase;
@@ -24,6 +25,25 @@ import com.landawn.abacus.poi.ExcelUtil.RowExtractors;
 import com.landawn.abacus.util.Dataset;
 
 public class ExcelUtilDatasetWidthTest extends TestBase {
+    @ParameterizedTest
+    @CsvSource({ "XLS, RETURN_BLANK_AS_NULL", "XLS, CREATE_NULL_AS_BLANK", "XLSX, RETURN_BLANK_AS_NULL", "XLSX, CREATE_NULL_AS_BLANK" })
+    public void sparseRowMappersPreserveMissingAndExplicitBlankCells(final ExcelFormat format, final Row.MissingCellPolicy policy) throws Exception {
+        try (Workbook workbook = format == ExcelFormat.XLS ? new HSSFWorkbook() : new XSSFWorkbook()) {
+            workbook.setMissingCellPolicy(policy);
+            final Row row = workbook.createSheet("Data").createRow(0);
+            row.createCell(1).setBlank();
+            row.createCell(3).setCellValue("end");
+            final List<Object> expected = Arrays.asList(null, "", null, "end");
+
+            assertEquals(expected, ExcelUtil.RowMappers.DEFAULT.apply(row));
+            assertEquals("|BLANK||STRING", ExcelUtil.RowMappers.toDelimitedString("|", cell -> cell.getCellType().name()).apply(row));
+            final Object[] extracted = new Object[5];
+            RowExtractors.DEFAULT.accept(new String[5], row, extracted);
+            assertEquals(Arrays.asList(null, "", null, "end", null), Arrays.asList(extracted));
+            assertEquals(2, row.getPhysicalNumberOfCells());
+        }
+    }
+
     private byte[] workbook(final ExcelFormat format, final Consumer<Sheet> populate) throws Exception {
         final ByteArrayOutputStream output = new ByteArrayOutputStream();
         try (Workbook workbook = format == ExcelFormat.XLS ? new HSSFWorkbook() : new XSSFWorkbook()) {

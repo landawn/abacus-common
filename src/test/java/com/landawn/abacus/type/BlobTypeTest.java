@@ -27,6 +27,9 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.parser.JsonSerConfig;
+import com.landawn.abacus.util.BufferedJsonWriter;
+import com.landawn.abacus.util.Objectory;
 
 public class BlobTypeTest extends TestBase {
 
@@ -246,6 +249,96 @@ public class BlobTypeTest extends TestBase {
         verify(foreign, never()).free();
         verify(foreign, never()).length();
         assertEquals(2L, sb.length());
+    }
+
+    @Test
+    public void testAppendToAndSerializeTo_NullSinkThrowsNpeBeforeStringOf() {
+        final Blob blob = mock(Blob.class);
+
+        assertThrows(NullPointerException.class, () -> type.appendTo(null, null));
+        assertThrows(NullPointerException.class, () -> type.appendTo(null, blob));
+        assertThrows(NullPointerException.class, () -> type.serializeTo(null, null, null));
+        assertThrows(NullPointerException.class, () -> type.serializeTo(null, blob, null));
+        assertThrows(NullPointerException.class, () -> type.serializeTo(null, blob, JsonSerConfig.create()));
+    }
+
+    @Test
+    public void testAppendToAndSerializeTo_BaseAndSubclass() throws IOException {
+        final Blob blob = mock(Blob.class);
+
+        // Base BlobType throws UnsupportedOperationException without mutating the sink
+        final StringBuilder sb = new StringBuilder();
+        assertThrows(UnsupportedOperationException.class, () -> type.appendTo(sb, blob));
+        assertEquals("", sb.toString());
+
+        final BufferedJsonWriter bw = Objectory.createBufferedJsonWriter();
+        try {
+            type.serializeTo(bw, null, JsonSerConfig.create());
+            assertEquals("null", bw.toString());
+        } finally {
+            Objectory.recycle(bw);
+        }
+
+        final BufferedJsonWriter failWriter = Objectory.createBufferedJsonWriter();
+        try {
+            assertThrows(UnsupportedOperationException.class, () -> type.serializeTo(failWriter, blob, JsonSerConfig.create()));
+            assertEquals("", failWriter.toString());
+        } finally {
+            Objectory.recycle(failWriter);
+        }
+
+        // Subclass overriding stringOf(Blob) must emit the returned string in both appendTo and serializeTo
+        final BlobType customBlobType = new BlobType() {
+            @Override
+            public String stringOf(final Blob x) {
+                return x == null ? null : "blob\"val";
+            }
+        };
+
+        final StringBuilder subSb = new StringBuilder();
+        customBlobType.appendTo(subSb, blob);
+        assertEquals("blob\"val", subSb.toString());
+
+        final BufferedJsonWriter unquotedWriter = Objectory.createBufferedJsonWriter();
+        try {
+            customBlobType.serializeTo(unquotedWriter, blob, null);
+            assertEquals("blob\\\"val", unquotedWriter.toString());
+        } finally {
+            Objectory.recycle(unquotedWriter);
+        }
+
+        final BufferedJsonWriter quotedWriter = Objectory.createBufferedJsonWriter();
+        try {
+            customBlobType.serializeTo(quotedWriter, blob, JsonSerConfig.create());
+            assertEquals("\"blob\\\"val\"", quotedWriter.toString());
+        } finally {
+            Objectory.recycle(quotedWriter);
+        }
+
+        final BlobType nullStringBlobType = new BlobType() {
+            @Override
+            public String stringOf(final Blob x) {
+                return null;
+            }
+        };
+        final BufferedJsonWriter nullStrWriter = Objectory.createBufferedJsonWriter();
+        try {
+            nullStringBlobType.serializeTo(nullStrWriter, blob, JsonSerConfig.create());
+            assertEquals("null", nullStrWriter.toString());
+        } finally {
+            Objectory.recycle(nullStrWriter);
+        }
+
+        final Blob anonBlob = (Blob) java.lang.reflect.Proxy.newProxyInstance(Blob.class.getClassLoader(), new Class<?>[] { Blob.class }, (p, m, a) -> null);
+        final Blob anonSubclass;
+        try {
+            anonSubclass = new javax.sql.rowset.serial.SerialBlob(new byte[] { 1 }) {
+            };
+        } catch (final java.sql.SQLException e) {
+            throw new RuntimeException(e);
+        }
+        assertFalse(Type.of(anonBlob.getClass()).name().isEmpty());
+        assertFalse(Type.of(anonSubclass.getClass()).name().isEmpty());
     }
 
 }

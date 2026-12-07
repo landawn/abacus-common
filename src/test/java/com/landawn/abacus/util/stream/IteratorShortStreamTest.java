@@ -14,6 +14,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
@@ -590,5 +591,247 @@ public class IteratorShortStreamTest extends TestBase {
     public void testIsEmpty() {
         assertTrue(it().isEmpty());
         assertFalse(it((short) 1).isEmpty());
+    }
+
+    @Test
+    public void testKthLargestUnsortedFastPathHistogramSpillAndSortedLargeKFallback() {
+        // Normal non-empty unsorted k == 1 fast path with Short.MIN_VALUE and Short.MAX_VALUE
+        assertEquals((short) 7, it((short) 7).kthLargest(1).get());
+        assertEquals(Short.MAX_VALUE, it(Short.MIN_VALUE, (short) 0, Short.MAX_VALUE, (short) -1).kthLargest(1).get());
+        assertEquals(Short.MIN_VALUE, it(Short.MIN_VALUE).kthLargest(1).get());
+
+        // Small unsorted input, k > size
+        assertFalse(it((short) 3, (short) 1, (short) 2).kthLargest(4).isPresent());
+
+        // Larger unsorted input (1500 elements): primitive min-heap path, including k > 512 below the 4096-element
+        // histogram spill (see testKthLargestHeapAndHistogramThresholdsMatchFullSort for the spill itself)
+        final int total = 1500;
+        final short[] data = new short[total];
+        data[0] = Short.MIN_VALUE;
+        data[1] = Short.MAX_VALUE;
+        data[2] = Short.MAX_VALUE;
+        data[3] = Short.MIN_VALUE;
+        for (int i = 4; i < total; i++) {
+            data[i] = (short) ((i * 7919) - 32768);
+        }
+        final short[] sorted = data.clone();
+        Arrays.sort(sorted);
+
+        assertEquals(sorted[total - 1], it(data).kthLargest(1).get());
+        assertEquals(Short.MAX_VALUE, it(data).kthLargest(2).get());
+        assertEquals(sorted[total - 3], it(data).kthLargest(3).get());
+        assertEquals(sorted[total - 500], it(data).kthLargest(500).get());
+        assertEquals(Short.MIN_VALUE, it(data).kthLargest(total).get());
+        assertEquals(Short.MIN_VALUE, it(data).kthLargest(total - 1).get());
+        assertFalse(it(data).kthLargest(total + 1).isPresent());
+
+        // Sorted stream with k > 262144 falls back to the non-ring-buffer path and returns empty when size < k
+        assertFalse(new IteratorShortStream(ShortIterator.of((short) -5, (short) 0, (short) 5), true, null).kthLargest(300_000).isPresent());
+    }
+
+    @Test
+    public void testFlatMapArrayCloseResourceAndParallelEarlyClose() {
+        try (final ShortStream stream = it((short) 1, (short) 2, (short) 3).flatMapArray(v -> new short[] { v, (short) (v * 10) })) {
+            final ShortIteratorEx iter = stream.iteratorEx();
+            assertEquals((short) 1, iter.nextShort());
+            stream.close();
+            assertFalse(iter.hasNext());
+            assertThrows(java.util.NoSuchElementException.class, iter::nextShort);
+        }
+
+        final short[] data = new short[120];
+        for (int i = 0; i < data.length; i++) {
+            data[i] = (short) i;
+        }
+        for (int round = 0; round < 10; round++) {
+            final short[] res = it(data).flatMapArray(v -> new short[] { v, (short) (v + 1), (short) (v + 2) })
+                    .parallel(4)
+                    .filter(v -> v >= 0)
+                    .limit(1)
+                    .toArray();
+            assertEquals(1, res.length);
+
+            final short[] resIndirect = it(data).flatMapArray(v -> new short[] { v, (short) (v + 1) })
+                    .map(v -> (short) (v + 10))
+                    .parallel(4)
+                    .filter(v -> v >= 10)
+                    .limit(1)
+                    .toArray();
+            assertEquals(1, resIndirect.length);
+        }
+    }
+
+    @Test
+    public void testTopCloseResourceAndParallelEarlyClose() {
+        try (final ShortStream stream = it((short) 5, (short) 1, (short) 4, (short) 2, (short) 3).top(3)) {
+            final ShortIteratorEx iter = stream.iteratorEx();
+            assertTrue(iter.hasNext());
+            iter.nextShort();
+            stream.close();
+            assertFalse(iter.hasNext());
+            assertThrows(java.util.NoSuchElementException.class, iter::nextShort);
+            assertEquals(0L, iter.count());
+            assertArrayEquals(new short[0], iter.toArray());
+            assertTrue(iter.toList().isEmpty());
+            iter.advance(1);
+        }
+
+        final short[] data = new short[150];
+        for (int i = 0; i < data.length; i++) {
+            data[i] = (short) i;
+        }
+        for (int round = 0; round < 10; round++) {
+            final short[] parallelTopRes = it(data).parallel(4).top(100).filter(v -> v >= 0).limit(1).toArray();
+            assertEquals(1, parallelTopRes.length);
+
+            final short[] seqThenParallelRes = it(data).top(100).parallel(4).filter(v -> v >= 0).limit(1).toArray();
+            assertEquals(1, seqThenParallelRes.length);
+        }
+    }
+
+    /**
+     * Round 3 (owner-approved revert to r144): on a sorted stream, {@code top(n, Comparator.naturalOrder())} takes the
+     * same heap path as any other non-default comparator, so its element order equals that of an equivalent custom
+     * comparator (the pre-round-3 WC returned the sorted tail instead, e.g. [9, 11, 12, 14, 16]).
+     */
+    @Test
+    public void testTopJdkNaturalOrderOnSortedStreamMatchesEquivalentComparatorOrder() {
+        final short[] sortedValues = { (short) 1, (short) 1, (short) 2, (short) 4, (short) 6, (short) 6, (short) 8, (short) 9, (short) 9, (short) 9, (short) 11,
+                (short) 12, (short) 14, (short) 16 };
+
+        for (int n = 1; n <= sortedValues.length + 1; n++) {
+            final short[] expected = new IteratorShortStream(ShortIterator.of(sortedValues), true, null).top(n, (a, b) -> Short.compare(a, b)).toArray();
+            final short[] actual = new IteratorShortStream(ShortIterator.of(sortedValues), true, null).top(n, java.util.Comparator.naturalOrder()).toArray();
+
+            assertArrayEquals(expected, actual, "n=" + n);
+        }
+
+        assertArrayEquals(new short[] { (short) 9, (short) 11, (short) 14, (short) 12, (short) 16 },
+                new IteratorShortStream(ShortIterator.of(sortedValues), true, null).top(5, java.util.Comparator.naturalOrder()).toArray());
+    }
+
+    /**
+     * Round 3: the unsorted {@code kthLargest} uses a primitive min-heap and switches to the 65536-bin histogram only for
+     * {@code k > 512} after 4096 elements. Every case around both thresholds must equal a full sort.
+     */
+    @Test
+    public void testKthLargestHeapAndHistogramThresholdsMatchFullSort() {
+        final java.util.Random rnd = new java.util.Random(20261124L);
+
+        for (final int n : new int[] { 511, 512, 513, 4095, 4096, 4097, 4098, 9000 }) {
+            for (final int range : new int[] { 65536, 5, 700 }) {
+                final short[] data = new short[n];
+
+                for (int i = 0; i < n; i++) {
+                    data[i] = (short) (rnd.nextInt(range) - (range == 65536 ? 32768 : range / 2));
+                }
+
+                if (range == 700) {
+                    // ascending prefix: every element replaces the heap minimum
+                    Arrays.sort(data, 0, n / 2);
+                }
+
+                final short[] sorted = data.clone();
+                Arrays.sort(sorted);
+
+                for (final int k : new int[] { 1, 2, 10, 511, 512, 513, 514, 4095, 4096, 4097, n / 2, n - 1, n }) {
+                    if (k > n) {
+                        continue;
+                    }
+
+                    assertEquals(sorted[n - k], it(data).kthLargest(k).get(), "n=" + n + ", range=" + range + ", k=" + k);
+                }
+
+                assertFalse(it(data).kthLargest(n + 1).isPresent());
+                assertFalse(it(data).kthLargest(Integer.MAX_VALUE).isPresent());
+            }
+        }
+    }
+
+    /**
+     * Round 3: an unsorted {@code kthLargest} over a small input no longer allocates the 512 KB histogram (the
+     * pre-round-3 WC allocated it for any input above 1024 elements, e.g. kthLargest(10) of 1025 elements).
+     */
+    // Tagged "slow-test": memory-tuning regressions stay out of the regular suite (AbacusCoreTestSuite excludes
+    // "slow-test"). Run this method directly when changing kthLargest.
+    @Tag("slow-test")
+    @Test
+    public void testKthLargestSmallInputDoesNotAllocateHistogram() {
+        final java.lang.management.ThreadMXBean bean = java.lang.management.ManagementFactory.getThreadMXBean();
+        org.junit.jupiter.api.Assumptions.assumeTrue(bean instanceof com.sun.management.ThreadMXBean);
+        final com.sun.management.ThreadMXBean mx = (com.sun.management.ThreadMXBean) bean;
+        org.junit.jupiter.api.Assumptions.assumeTrue(mx.isThreadAllocatedMemorySupported() && mx.isThreadAllocatedMemoryEnabled());
+
+        final short[] small = new short[1025];
+        final short[] medium = new short[4096];
+
+        for (int i = 0; i < medium.length; i++) {
+            medium[i] = (short) (i * 7919);
+
+            if (i < small.length) {
+                small[i] = medium[i];
+            }
+        }
+
+        for (final int[] c : new int[][] { { 0, 10 }, { 0, 1000 }, { 1, 10 }, { 1, 513 }, { 1, 4096 } }) {
+            final short[] data = c[0] == 0 ? small : medium;
+            final int k = c[1];
+            final short[] sorted = data.clone();
+            Arrays.sort(sorted);
+
+            // warm up (class loading / lambda linkage allocate on the first call)
+            assertEquals(sorted[data.length - k], it(data).kthLargest(k).get());
+
+            long minAllocated = Long.MAX_VALUE;
+
+            for (int round = 0; round < 5; round++) {
+                final long before = mx.getCurrentThreadAllocatedBytes();
+                assertEquals(sorted[data.length - k], it(data).kthLargest(k).get());
+                minAllocated = Math.min(minAllocated, mx.getCurrentThreadAllocatedBytes() - before);
+            }
+
+            // the histogram alone is 512 KB; r144's boxed queue needs ~200 KB for k = 4096
+            assertTrue(minAllocated < 256 * 1024, "n=" + data.length + ", k=" + k + " allocated " + minAllocated + " bytes");
+        }
+    }
+
+    @Test
+    public void testSortedToSetFastPathDeduplicatesAndHandlesExtremes() {
+        assertTrue(it(new short[0]).sorted().toSet().isEmpty());
+        assertEquals(java.util.Set.of((short) 42), it((short) 42).sorted().toSet());
+
+        final java.util.Set<Short> set = it(Short.MAX_VALUE, (short) 0, Short.MIN_VALUE, (short) 0, Short.MAX_VALUE, Short.MIN_VALUE, (short) -1, (short) -1)
+                .sorted()
+                .toSet();
+        assertEquals(java.util.Set.of(Short.MIN_VALUE, (short) -1, (short) 0, Short.MAX_VALUE), set);
+        assertEquals(4, set.size());
+    }
+
+    @Test
+    public void testTopZeroSortedTopPartialAndToMultisetSpill() {
+        try (ShortStream emptyTop = it((short) 3, (short) 1).top(0)) {
+            assertTrue(emptyTop.isSorted());
+            assertEquals(0, emptyTop.count());
+        }
+
+        assertArrayEquals(new short[] { 1, 2, 3 }, new IteratorShortStream(ShortIterator.of((short) 1, (short) 2, (short) 3), true, null).top(10).toArray());
+        assertEquals(3L, it((short) 3, (short) 1, (short) 2).top(10).count());
+
+        final Multiset<Short> sortedMs = new IteratorShortStream(
+                ShortIterator.of(Short.MIN_VALUE, Short.MIN_VALUE, (short) -200, (short) 300, (short) 300, Short.MAX_VALUE), true, null).toMultiset();
+        assertEquals(2, sortedMs.getCount(Short.MIN_VALUE));
+        assertEquals(1, sortedMs.getCount((short) -200));
+        assertEquals(2, sortedMs.getCount((short) 300));
+        assertEquals(1, sortedMs.getCount(Short.MAX_VALUE));
+
+        final short[] data = new short[6000];
+        for (int i = 0; i < data.length; i++) {
+            data[i] = i < 4096 ? (short) (-500 + (i % 60)) : (short) (-470 + (i % 90));
+        }
+
+        final Multiset<Short> actual = it(data).toMultiset();
+        final Multiset<Short> expected = it(data).toMultiset(com.landawn.abacus.util.Suppliers.ofMultiset());
+        assertEquals(expected, actual);
+        assertEquals(new java.util.ArrayList<>(expected.entrySet()), new java.util.ArrayList<>(actual.entrySet()));
     }
 }

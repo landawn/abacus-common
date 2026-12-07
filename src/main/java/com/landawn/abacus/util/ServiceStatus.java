@@ -120,9 +120,9 @@ public enum ServiceStatus {
     }
 
     /**
-     * Returns the ServiceStatus corresponding to the specified integer value.
+     * Returns the {@code ServiceStatus} corresponding to the specified integer value.
      *
-     * <p>This method provides a way to reconstruct a ServiceStatus from its
+     * <p>This method provides a way to reconstruct a {@code ServiceStatus} from its
      * integer representation, useful when retrieving status values from storage
      * or network protocols.</p>
      *

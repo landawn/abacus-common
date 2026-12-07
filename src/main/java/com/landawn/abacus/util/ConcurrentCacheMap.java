@@ -20,6 +20,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 
@@ -42,18 +43,27 @@ import com.landawn.abacus.annotation.MayReturnNull;
  * Write operations ({@link #put}, {@link #putAll}) throw {@link NullPointerException} for
  * {@code null} keys or values, consistent with the underlying {@link ConcurrentHashMap}.
  * Read and query operations are null-safe: {@link #get(Object)} and {@link #remove(Object)}
- * return {@code null}, while {@link #containsKey(Object)}, {@link #containsValue(Object)}, and
+ * return {@code null}, {@link #getOrDefault(Object, Object)} returns {@code defaultValue} for a
+ * {@code null} key, while {@link #containsKey(Object)}, {@link #containsValue(Object)}, and
  * {@link #remove(Object, Object)} return {@code false} for {@code null} arguments instead of throwing.
- * The compound update operations ({@link #replace(Object, Object, Object)}, {@link #replace(Object, Object)},
- * {@link #computeIfAbsent(Object, Function)}, {@link #computeIfPresent(Object, BiFunction)},
- * {@link #compute(Object, BiFunction)}, {@link #merge(Object, Object, BiFunction)} and
- * {@link #replaceAll(BiFunction)}) are not null-tolerant: like the write operations they throw
+ * The compound update and bulk traversal operations ({@link #putIfAbsent(Object, Object)},
+ * {@link #replace(Object, Object, Object)},
+ * {@link #replace(Object, Object)}, {@link #computeIfAbsent(Object, Function)},
+ * {@link #computeIfPresent(Object, BiFunction)}, {@link #compute(Object, BiFunction)},
+ * {@link #merge(Object, Object, BiFunction)}, {@link #replaceAll(BiFunction)}, and
+ * {@link #forEach(BiConsumer)}) are not null-tolerant: like the write operations they throw
  * {@link NullPointerException}, so {@link #remove(Object, Object)} is the only conditional method
  * that accepts {@code null} arguments.</p>
  *
  * <p><b>View collections:</b> The {@link #keySet()}, {@link #values()}, and {@link #entrySet()}
- * methods return live views backed by the underlying map. Changes to the map are reflected
- * in the views, and vice versa where supported.</p>
+ * methods return live views backed directly by the underlying {@link ConcurrentHashMap}. Changes
+ * to the map are reflected in the views, and vice versa where supported. Because these views
+ * delegate directly to {@link ConcurrentHashMap}, they do not inherit this map's null-tolerant
+ * query/remove behavior: {@code keySet().contains(null)}, {@code keySet().remove(null)} and
+ * {@code values().contains(null)} throw {@link NullPointerException}, and {@code keySet().removeAll(c)} may throw it
+ * when {@code c} contains {@code null}: {@link ConcurrentHashMap} removes {@code c}'s elements one by one, which throws
+ * at the {@code null}, unless no entry has ever been stored (its table is not allocated yet) or {@code c} is a
+ * {@link Set} larger than its internal table, where it tests each key with {@code c.contains} instead.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -133,6 +143,38 @@ public final class ConcurrentCacheMap<K, V> extends AbstractMap<K, V> implements
         }
 
         return map.get(key);
+    }
+
+    /**
+     * Returns the value to which the specified key is mapped, or {@code defaultValue}
+     * if this map contains no mapping for the key.
+     *
+     * <p>Unlike {@link ConcurrentHashMap#getOrDefault(Object, Object)}, this method returns
+     * {@code defaultValue} for a {@code null} key instead of throwing
+     * {@link NullPointerException}.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * ConcurrentCacheMap<String, Integer> cache = new ConcurrentCacheMap<>(16);
+     * cache.put("answer", 42);
+     * Integer hit = cache.getOrDefault("answer", 0);   // returns 42
+     * Integer miss = cache.getOrDefault("absent", 0);  // returns 0
+     * Integer nil = cache.getOrDefault(null, 0);       // returns 0 instead of throwing
+     * }</pre>
+     *
+     * @param key the key whose associated value is to be returned
+     * @param defaultValue the default mapping of the key, which may be {@code null}
+     * @return the value mapped to {@code key}, or {@code defaultValue} if the key is {@code null}
+     *         or no mapping exists
+     */
+    @MayReturnNull
+    @Override
+    public V getOrDefault(final Object key, final V defaultValue) {
+        if (key == null) {
+            return defaultValue;
+        }
+
+        return map.getOrDefault(key, defaultValue);
     }
 
     /**
@@ -397,6 +439,20 @@ public final class ConcurrentCacheMap<K, V> extends AbstractMap<K, V> implements
     }
 
     /**
+     * Performs the given action for each key-value mapping in this map until all entries
+     * have been processed or the action throws an exception. Delegates directly to
+     * {@link ConcurrentHashMap#forEach(BiConsumer)} to traverse the backing table without
+     * allocating intermediate {@link Map.Entry} objects.
+     *
+     * @param action the action to be performed for each entry
+     * @throws NullPointerException if the specified action is {@code null}
+     */
+    @Override
+    public void forEach(final BiConsumer<? super K, ? super V> action) throws NullPointerException {
+        map.forEach(action);
+    }
+
+    /**
      * Returns {@code true} if this map contains a mapping for the specified key.
      *
      * <p>Unlike {@link ConcurrentHashMap#containsKey(Object)}, this method
@@ -458,8 +514,12 @@ public final class ConcurrentCacheMap<K, V> extends AbstractMap<K, V> implements
 
     /**
      * Returns a {@link Set} view of the keys contained in this map.
-     * The set is backed by the map, so changes to the map are
-     * reflected in the set, and vice versa.
+     * The set is backed directly by the underlying {@link ConcurrentHashMap}, so changes to the map are
+     * reflected in the set, and vice versa. Unlike {@link #containsKey(Object)} and {@link #remove(Object)},
+     * this view does not accept {@code null} arguments: {@code contains(null)} and {@code remove(null)} throw
+     * {@link NullPointerException}, and {@code removeAll(c)} may throw it when {@code c} contains {@code null} - it does
+     * unless no entry has ever been stored in this map or {@code c} is a {@link Set} larger than the underlying
+     * {@link ConcurrentHashMap}'s internal table (which then tests each key with {@code c.contains}).
      *
      * @return a set view of the keys contained in this map
      * @see ConcurrentHashMap#keySet()
@@ -471,8 +531,9 @@ public final class ConcurrentCacheMap<K, V> extends AbstractMap<K, V> implements
 
     /**
      * Returns a {@link Collection} view of the values contained in this map.
-     * The collection is backed by the map, so changes to the map are
-     * reflected in the collection, and vice versa.
+     * The collection is backed directly by the underlying {@link ConcurrentHashMap}, so changes to the map are
+     * reflected in the collection, and vice versa. Unlike {@link #containsValue(Object)},
+     * {@code contains(null)} on this view throws {@link NullPointerException}.
      *
      * @return a collection view of the values contained in this map
      * @see ConcurrentHashMap#values()
@@ -557,7 +618,12 @@ public final class ConcurrentCacheMap<K, V> extends AbstractMap<K, V> implements
             return map.equals(op.map);
         }
 
-        return map.equals(other);
+        // ConcurrentHashMap.equals does not catch ClassCastException when other is a sorted Map with incompatible keys.
+        try {
+            return map.equals(other);
+        } catch (final ClassCastException unused) {
+            return false;
+        }
     }
 
     /**

@@ -178,6 +178,9 @@ public class ResultTest extends TestBase {
         });
         assertFalse(supplierCalled.get());
         assertThrows(IllegalArgumentException.class, () -> Result.of("value", (Exception) null).orElseThrow((Supplier<RuntimeException>) null));
+        assertThrows(IllegalArgumentException.class, () -> Result.of(null, new Exception()).orElseThrow((Supplier<RuntimeException>) null));
+        assertThrows(NullPointerException.class, () -> Result.of(null, new IOException("err")).orElseThrow(e -> (RuntimeException) null));
+        assertThrows(NullPointerException.class, () -> Result.of(null, new IOException("err")).orElseThrow(() -> (RuntimeException) null));
     }
 
     @Test
@@ -278,7 +281,9 @@ public class ResultTest extends TestBase {
         assertNotEquals(success1, failure1);
         assertEquals(Result.of(null, (Exception) null), Result.of(null, (Exception) null));
         assertEquals(Result.of("value", ex1), Result.of("value", ex1));
-        assertNotNull(Result.of(null, (Exception) null).hashCode());
+        assertNotEquals(Result.of("value1", ex1), Result.of("value2", ex1));
+        assertEquals(Result.of("value1", ex1).hashCode(), Result.of("value2", ex1).hashCode());
+        assertEquals(0, Result.of(null, (Exception) null).hashCode());
 
         Result.RR<String> r1 = Result.RR.of("value", null);
         Result.RR<String> r2 = Result.RR.of("value", null);
@@ -302,5 +307,13 @@ public class ResultTest extends TestBase {
         assertEquals(listResult.hashCode(), equalListResult.hashCode());
         assertNotEquals(listResult, Result.success(List.of(1, 2, 4)));
         assertEquals("{value=[1, 2, 3], exception=null}", listResult.toString());
+    }
+
+    @Test
+    public void testOrElseThrowAcceptsCovariantExceptionMapper() {
+        final Result<String, IOException> failure = Result.failure(new IOException("boom"));
+        final Function<Throwable, IllegalArgumentException> mapper = IllegalArgumentException::new;
+        final RuntimeException thrown = assertThrows(IllegalArgumentException.class, () -> failure.<RuntimeException> orElseThrow(mapper));
+        assertEquals("boom", thrown.getCause().getMessage());
     }
 }

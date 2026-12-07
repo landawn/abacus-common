@@ -25,26 +25,26 @@ import com.landawn.abacus.util.SmoothRateLimiter.SmoothWarmingUp;
 /**
  * <p>Note: It's copied from Google Guava under Apache License 2.0 and may be modified.</p>
  *
- * A rate limiter. Conceptually, a rate limiter distributes permits at a configurable rate. Each
+ * <p>A rate limiter. Conceptually, a rate limiter distributes permits at a configurable rate. Each
  * {@link #acquire()} blocks if necessary until a permit is available, and then takes it. Once
- * acquired, permits need not be released.
+ * acquired, permits need not be released.</p>
  *
  * <p>Rate limiters are often used to restrict the rate at which some physical or logical resource
  * is accessed. This is in contrast to {@link java.util.concurrent.Semaphore} which restricts the
  * number of concurrent accesses instead of the rate (note though that concurrency and rate are
  * closely related, e.g., see <a href="http://en.wikipedia.org/wiki/Little%27s_law">Little's
- * Law</a>).
+ * Law</a>).</p>
  *
  * <p>A {@code RateLimiter} is defined primarily by the rate at which permits are issued. Absent
  * additional configuration, permits will be distributed at a fixed rate, defined in terms of
  * permits per second. Permits will be distributed smoothly, with the delay between individual
- * permits being adjusted to ensure that the configured rate is maintained.
+ * permits being adjusted to ensure that the configured rate is maintained.</p>
  *
  * <p>It is possible to configure a {@code RateLimiter} to have a warmup period during which time
- * the permits issued each second steadily increase until it hits the stable rate.
+ * the permits issued each second steadily increase until it hits the stable rate.</p>
  *
  * <p>As an example, imagine that we have a list of tasks to execute, but we don't want to submit
- * more than 2 per second:
+ * more than 2 per second:</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -59,7 +59,8 @@ import com.landawn.abacus.util.SmoothRateLimiter.SmoothWarmingUp;
  *
  * <p>As another example, imagine that we produce a stream of data, and we want to cap it at 5 kB per
  * second. This could be accomplished by requiring a permit per byte, and specifying a rate of 5000
- * permits per second: <pre>{@code
+ * permits per second:</p>
+ * <pre>{@code
  * RateLimiter rateLimiter = RateLimiter.create(5000.0);   // rate = 5000 permits per second
  * Consumer<byte[]> networkSender = bytes -> System.out.println("Sending " + bytes.length + " bytes");
  * byte[] packet = "payload".getBytes(StandardCharsets.UTF_8);
@@ -72,9 +73,9 @@ import com.landawn.abacus.util.SmoothRateLimiter.SmoothWarmingUp;
  * {@code acquire(1000)} will result in exactly the same throttling, if any), but it affects the
  * throttling of the <i>next</i> request. I.e., if an expensive task arrives at an idle RateLimiter,
  * it will be granted immediately, but it is the <i>next</i> request that will experience extra
- * throttling, thus paying for the cost of the expensive task.
+ * throttling, thus paying for the cost of the expensive task.</p>
  *
- * <p>Note: {@code RateLimiter} does not provide fairness guarantees.
+ * <p>Note: {@code RateLimiter} does not provide fairness guarantees.</p>
  *
  * @author Dimitris Andreou
  */
@@ -93,12 +94,12 @@ public abstract class RateLimiter {
      * <p>The returned limiter regulates a sustained average rate, not a strict quota in each
      * one-second window. Idle permits allow bursts. A request may acquire more than the stored
      * burst capacity immediately when no earlier debt is due; the cost of the additional permits
-     * delays subsequent requests at the stable rate of {@code permitsPerSecond}.
+     * delays subsequent requests at the stable rate of {@code permitsPerSecond}.</p>
      *
      * <p><b>Thread Safety:</b> This method is thread-safe. The returned {@code RateLimiter} instance
      * is also thread-safe and can be safely shared across multiple threads. All permit acquisition
      * methods ({@link #acquire}, {@link #tryAcquire}, etc.) are synchronized internally to ensure
-     * consistent behavior when accessed concurrently.
+     * consistent behavior when accessed concurrently.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -159,10 +160,10 @@ public abstract class RateLimiter {
      *
      * <p>The returned {@code RateLimiter} is intended for cases where the resource that actually
      * fulfills the requests (e.g., a remote server) needs "warmup" time, rather than being
-     * immediately accessed at the stable (maximum) rate.
+     * immediately accessed at the stable (maximum) rate.</p>
      *
      * <p>The returned {@code RateLimiter} starts in a "cold" state (i.e., the warmup period will
-     * follow), and if it is left unused for long enough, it will return to that state.
+     * follow), and if it is left unused for long enough, it will return to that state.</p>
      *
      * <p><b>Sub-microsecond warmup periods:</b> this class measures time in microseconds, so a
      * {@code warmupPeriod} that converts to {@code 0} microseconds &mdash; a zero period, or any value
@@ -170,12 +171,12 @@ public abstract class RateLimiter {
      * warmup to ramp through. Such a call returns the same bursty limiter as {@link #create(double)},
      * which allows a burst of up to one second's worth of accumulated permits; it does <em>not</em>
      * return a warming-up limiter with a zero-length warmup. This diverges from Guava, which always
-     * builds a warming-up limiter here and whose ramp arithmetic degenerates for a zero warmup.
+     * builds a warming-up limiter here and whose ramp arithmetic degenerates for a zero warmup.</p>
      *
      * <p><b>Thread Safety:</b> This method is thread-safe. The returned {@code RateLimiter} instance
      * is also thread-safe and can be safely shared across multiple threads. All permit acquisition
      * methods ({@link #acquire}, {@link #tryAcquire}, etc.) are synchronized internally to ensure
-     * consistent behavior when accessed concurrently.
+     * consistent behavior when accessed concurrently.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -209,19 +210,23 @@ public abstract class RateLimiter {
      *
      * <p>A {@code warmupPeriod} that converts to {@code 0} microseconds yields a {@code SmoothBursty}
      * limiter rather than a {@code SmoothWarmingUp} one: with no warmup interval, {@code SmoothWarmingUp}
-     * derives {@code maxPermits == thresholdPermits == 0} and its ramp slope becomes a division by zero.
+     * derives {@code maxPermits == thresholdPermits == 0} and its ramp slope becomes a division by zero.</p>
      *
      * @param permitsPerSecond the rate of permits per second
-     * @param warmupPeriod the duration of the warmup period
-     * @param unit the time unit for the warmup period
-     * @param coldFactor the cold factor for warmup behavior
-     * @param stopwatch the stopwatch to use for timing
+     * @param warmupPeriod the duration of the warmup period; must be non-negative
+     * @param unit the time unit for the warmup period; must not be {@code null}
+     * @param coldFactor the cold factor for warmup behavior; must be positive and finite
+     * @param stopwatch the stopwatch to use for timing; must not be {@code null}
      * @return a newly created {@code RateLimiter} with the specified rate and warmup behavior
-     * @throws IllegalArgumentException if {@code unit} is {@code null}, or if {@code stopwatch} is null, or {@code permitsPerSecond} is zero, negative, or NaN
+     * @throws IllegalArgumentException if {@code warmupPeriod} is negative, {@code unit} is {@code null},
+     *         {@code coldFactor} is not positive and finite, {@code stopwatch} is {@code null},
+     *         or {@code permitsPerSecond} is zero, negative, or NaN
      */
     static RateLimiter create(final double permitsPerSecond, final long warmupPeriod, final TimeUnit unit, final double coldFactor,
             final SleepingStopwatch stopwatch) throws IllegalArgumentException {
+        N.checkArgument(warmupPeriod >= 0, "warmupPeriod must not be negative: %s", warmupPeriod);
         N.checkArgNotNull(unit, cs.unit);
+        N.checkArgument(coldFactor > 0.0 && Double.isFinite(coldFactor), "coldFactor must be positive and finite: %s", coldFactor);
 
         final RateLimiter rateLimiter = unit.toMicros(warmupPeriod) == 0L ? new SmoothBursty(stopwatch, 1.0 /* maxBurstSeconds */)
                 : new SmoothWarmingUp(stopwatch, warmupPeriod, unit, coldFactor);
@@ -268,16 +273,16 @@ public abstract class RateLimiter {
      * allows dynamic adjustment of the rate limiter's throughput without creating a new instance.
      *
      * <p>Currently throttled threads will <b>not</b> be awakened as a result of this invocation,
-     * thus they do not observe the new rate; only subsequent requests will.
+     * thus they do not observe the new rate; only subsequent requests will.</p>
      *
      * <p>Note though that, since each request repays (by waiting, if necessary) the cost of the
      * <i>previous</i> request, this means that the very next request after an invocation to
      * {@code setRate} will not be affected by the new rate; it will pay the cost of the previous
-     * request, which is in terms of the previous rate.
+     * request, which is in terms of the previous rate.</p>
      *
      * <p>The behavior of the {@code RateLimiter} is not modified in any other way, e.g., if the
      * {@code RateLimiter} was configured with a warmup period of 20 seconds, it still has a warmup
-     * period of 20 seconds after this method invocation.
+     * period of 20 seconds after this method invocation.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -310,7 +315,7 @@ public abstract class RateLimiter {
      * extended from within this package, so the requirements below address the in-package
      * implementations (see {@code SmoothRateLimiter}), not external subclasses.</p>
      *
-     * <p><b>Implementation Requirements:</b>
+     * <p><b>Implementation Requirements:</b></p>
      * <ul>
      * <li>This method is called while holding the internal mutex lock, so implementations do not
      *     need to provide additional synchronization.</li>
@@ -333,7 +338,7 @@ public abstract class RateLimiter {
      * passed in the factory method that produced this {@code RateLimiter}, and it is only updated
      * after invocations to {@linkplain #setRate}.
      *
-     * <p>This method is thread-safe and can be called concurrently with other rate limiter operations.
+     * <p>This method is thread-safe and can be called concurrently with other rate limiter operations.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -371,7 +376,7 @@ public abstract class RateLimiter {
      * Internal method to get the rate. Subclasses must implement this to return the current
      * rate configuration.
      *
-     * <p><b>Implementation Requirements:</b>
+     * <p><b>Implementation Requirements:</b></p>
      * <ul>
      * <li>This method is called while holding the internal mutex lock, ensuring thread-safe
      *     access to the rate value.</li>
@@ -389,13 +394,14 @@ public abstract class RateLimiter {
 
     /**
      * Acquires a single permit from this {@code RateLimiter}, blocking until the request can be
-     * granted. Waiting is uninterruptible. The returned duration is the requested sleep time,
-     * which can differ from actual elapsed time because of scheduling and timer overhead.
+     * granted. Waiting is uninterruptible; if the calling thread is interrupted while waiting,
+     * its interrupt status is restored before returning. The returned duration is the requested
+     * sleep time, which can differ from actual elapsed time because of scheduling and timer overhead.
      *
-     * <p>This method is equivalent to {@code acquire(1)}.
+     * <p>This method is equivalent to {@code acquire(1)}.</p>
      *
      * <p>If the rate limiter has unused permits available, this method will return immediately
-     * with a return value of 0.0. Otherwise, it will sleep until a permit becomes available.
+     * with a return value of 0.0. Otherwise, it will sleep until a permit becomes available.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -420,12 +426,13 @@ public abstract class RateLimiter {
 
     /**
      * Acquires the given number of permits from this {@code RateLimiter}, blocking until the request
-     * can be granted. Waiting is uninterruptible. The returned duration is the requested sleep time,
-     * which can differ from actual elapsed time because of scheduling and timer overhead.
+     * can be granted. Waiting is uninterruptible; if the calling thread is interrupted while waiting,
+     * its interrupt status is restored before returning. The returned duration is the requested sleep
+     * time, which can differ from actual elapsed time because of scheduling and timer overhead.
      *
      * <p>Note that the number of permits requested affects the throttling of the <i>next</i> request,
      * not the current one. If this method is called on an idle rate limiter, it will return immediately
-     * (even for a large number of permits), but subsequent requests will be throttled to compensate.
+     * (even for a large number of permits), but subsequent requests will be throttled to compensate.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -474,7 +481,7 @@ public abstract class RateLimiter {
      * delay exceeds the timeout. Actual elapsed time may exceed the timeout because of scheduling
      * and timer overhead.
      *
-     * <p>This method is equivalent to {@code tryAcquire(1, timeout, unit)}.
+     * <p>This method is equivalent to {@code tryAcquire(1, timeout, unit)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -509,7 +516,7 @@ public abstract class RateLimiter {
      * immediately without any delay. This is a non-blocking operation that returns immediately.
      *
      * <p>This method is equivalent to {@code tryAcquire(permits, 0, TimeUnit.MICROSECONDS)} (with a
-     * zero timeout, the time unit has no effect).
+     * zero timeout, the time unit has no effect).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -542,10 +549,10 @@ public abstract class RateLimiter {
      * Acquires a single permit from this {@link RateLimiter} if it can be acquired immediately without
      * any delay. This is a non-blocking operation that returns immediately.
      *
-     * <p>This method is equivalent to {@code tryAcquire(1)}.
+     * <p>This method is equivalent to {@code tryAcquire(1)}.</p>
      *
      * <p>This is useful for operations that should only proceed if resources are immediately available,
-     * without waiting or queueing.
+     * without waiting or queueing.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -584,9 +591,9 @@ public abstract class RateLimiter {
      * waiting) if that delay exceeds the timeout.
      *
      * <p>If the calculated delay fits within the timeout, the permits are reserved and the method
-     * sleeps uninterruptibly before returning {@code true}. Scheduling and timer overhead can make
-     * actual elapsed time exceed the timeout. Otherwise it returns {@code false} without sleeping
-     * or acquiring any permits.
+     * sleeps uninterruptibly before returning {@code true} (restoring the thread's interrupt status if
+     * interrupted while waiting). Scheduling and timer overhead can make actual elapsed time exceed the
+     * timeout. Otherwise it returns {@code false} without sleeping or acquiring any permits.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -641,7 +648,7 @@ public abstract class RateLimiter {
      * @return {@code true} if permits can be acquired within the timeout, {@code false} otherwise
      */
     private boolean canAcquire(final long nowMicros, final long timeoutMicros) {
-        return queryEarliestAvailable(nowMicros) - timeoutMicros <= nowMicros;
+        return Numbers.saturatedSubtract(queryEarliestAvailable(nowMicros), timeoutMicros) <= nowMicros;
     }
 
     /**
@@ -653,13 +660,13 @@ public abstract class RateLimiter {
      */
     final long reserveAndGetWaitLength(final int permits, final long nowMicros) {
         final long momentAvailable = reserveEarliestAvailable(permits, nowMicros);
-        return max(momentAvailable - nowMicros, 0);
+        return max(Numbers.saturatedSubtract(momentAvailable, nowMicros), 0);
     }
 
     /**
      * Returns the earliest time that permits are available (with one caveat).
      *
-     * <p><b>Implementation Requirements:</b>
+     * <p><b>Implementation Requirements:</b></p>
      * <ul>
      * <li>This method is called while holding the internal mutex lock, so implementations do not
      *     need to provide additional synchronization.</li>
@@ -684,7 +691,7 @@ public abstract class RateLimiter {
      * Reserves the requested number of permits and returns the time that those permits can be used
      * (with one caveat).
      *
-     * <p><b>Implementation Requirements:</b>
+     * <p><b>Implementation Requirements:</b></p>
      * <ul>
      * <li>This method is called while holding the internal mutex lock, so implementations do not
      *     need to provide additional synchronization.</li>
@@ -714,13 +721,13 @@ public abstract class RateLimiter {
      * The format is {@code "RateLimiter[stableRate=" + rate + "qps]"}, where the rate is the current
      * number of queries per second rendered by {@link Double#toString(double)}.
      *
-     * <p>Example output: {@code RateLimiter[stableRate=5.0qps]}
+     * <p>Example output: {@code RateLimiter[stableRate=5.0qps]}</p>
      *
      * <p>{@link Double#toString(double)} keeps as many digits as are needed to identify the value, so
      * small and fractional rates survive the round trip - a fixed one-decimal format printed
      * {@code create(0.05)} as {@code 0.1qps}. It also means a large or very small rate is rendered in
      * scientific notation: {@code RateLimiter.create(1e7).toString()} returns
-     * {@code RateLimiter[stableRate=1.0E7qps]}.
+     * {@code RateLimiter[stableRate=1.0E7qps]}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -744,14 +751,14 @@ public abstract class RateLimiter {
      *
      * <p>The primary purpose of this abstraction is to separate time measurement and thread sleeping
      * from the core rate limiting logic, making it possible to test {@code RateLimiter} with simulated
-     * or accelerated time without actual thread sleep delays.
+     * or accelerated time without actual thread sleep delays.</p>
      *
      * <p><b>Thread Safety:</b> {@link #readMicros()} is normally called while the rate limiter holds
      * its internal mutex, but {@link #sleepMicrosUninterruptibly(long)} is deliberately called after
      * releasing that mutex and may therefore run concurrently in multiple acquiring threads.
-     * Implementations must support that usage.
+     * Implementations must support that usage.</p>
      *
-     * <p>Concrete implementations must provide:
+     * <p>Concrete implementations must provide:</p>
      * <ul>
      * <li>{@link #readMicros()} - Returns the elapsed time in microseconds since the stopwatch started</li>
      * <li>{@link #sleepMicrosUninterruptibly(long)} - Sleeps for a specified duration without being interrupted</li>
@@ -772,7 +779,7 @@ public abstract class RateLimiter {
          * Returns the elapsed time in microseconds since this stopwatch was created or started.
          * This method is used by {@code RateLimiter} to track time for permit distribution and throttling.
          *
-         * <p><b>Implementation Requirements:</b>
+         * <p><b>Implementation Requirements:</b></p>
          * <ul>
          * <li>Implementations must return a monotonically increasing value representing elapsed time
          *     in microseconds.</li>
@@ -794,9 +801,9 @@ public abstract class RateLimiter {
          * Sleeps for the specified duration in microseconds without being interrupted.
          *
          * <p>Implementations must not return early due to an {@link InterruptedException}. If the
-         * thread is interrupted during sleep, the interrupt must either be suppressed or the sleep
-         * must be restarted for the remaining duration. If {@code micros} is zero or negative,
-         * implementations should return immediately without sleeping.
+         * thread is interrupted during sleep, the sleep must continue for the remaining duration and
+         * restore the thread's interrupt status (via {@link Thread#interrupt()}) before returning.
+         * If {@code micros} is zero or negative, implementations should return immediately without sleeping.</p>
          *
          * @param micros the duration to sleep in microseconds; non-positive values should be ignored
          */
@@ -808,7 +815,7 @@ public abstract class RateLimiter {
          * {@code RateLimiter} for production use.
          *
          * <p>The returned stopwatch starts measuring elapsed time immediately from the moment of creation.
-         * Time is measured in microseconds using a {@link Stopwatch} instance.
+         * Time is measured in microseconds using a {@link Stopwatch} instance.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -842,6 +849,9 @@ public abstract class RateLimiter {
     }
 
     /**
+     * Validates that the requested number of permits is strictly positive.
+     *
+     * @param permits the number of permits to validate
      * @throws IllegalArgumentException if {@code permits} is zero or negative
      */
     private static void checkPermits(final int permits) throws IllegalArgumentException {

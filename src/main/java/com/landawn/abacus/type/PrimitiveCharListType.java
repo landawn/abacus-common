@@ -76,7 +76,7 @@ public final class PrimitiveCharListType extends AbstractPrimitiveListType<CharL
     /**
      * Returns the Type object for the char element type.
      *
-     * @return the Type object representing Character/char elements
+     * @return the Type object representing primitive {@code char} elements
      */
     @Override
     public Type<Character> elementType() {
@@ -86,7 +86,7 @@ public final class PrimitiveCharListType extends AbstractPrimitiveListType<CharL
     /**
      * Returns the parameter types associated with this list type.
      *
-     * @return an immutable list containing the Character Type that describes the elements of this list type
+     * @return an immutable list containing the primitive {@code char} Type that describes the elements of this list type
      * @see #elementType()
      */
     @Override
@@ -150,6 +150,29 @@ public final class PrimitiveCharListType extends AbstractPrimitiveListType<CharL
     }
 
     /**
+     * Converts an object to a {@link CharList}, copying an existing {@code CharList} when using the built-in
+     * {@code char[]} handler and delegating other inputs (including {@code char[]}, {@link java.io.Reader},
+     * and {@link java.sql.Clob}) to {@code arrayType.valueOf(obj)}.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return the converted {@code CharList}, or {@code null} if {@code obj} is {@code null}
+     */
+    @MayReturnNull
+    @Override
+    public CharList valueOf(final Object obj) {
+        if (obj == null) {
+            return null;
+        } else if (obj instanceof CharList list && arrayType instanceof PrimitiveCharArrayType) {
+            return list.copy();
+        } else if (obj instanceof String str) {
+            return valueOf(str);
+        }
+
+        final char[] array = arrayType.valueOf(obj);
+        return array == null ? null : CharList.of(array);
+    }
+
+    /**
      * Appends the logical elements of a {@link CharList} to the destination using the array-type text format.
      * With the built-in handler, elements are separated by a comma and a space and enclosed in square brackets.
      * An empty list produces {@code []}; a {@code null} list produces the literal {@code "null"}.
@@ -163,10 +186,9 @@ public final class PrimitiveCharListType extends AbstractPrimitiveListType<CharL
      * @param x the list to append; may be {@code null}
      * @throws NullPointerException if {@code appendable} is {@code null}
      * @throws IOException if writing to the destination fails
-     * @implNote With the built-in array handler and a destination known not to invoke application callbacks,
-     * this method reads the backing array directly up to {@code x.size()}. Otherwise, it delegates to the cached
-     * array handler with a snapshot of the logical elements, taken before invoking destination or handler callbacks.
-     * Neither path trims the list or includes unused backing-array capacity.
+     * @implNote With the built-in array handler, this method reads the backing array directly up to {@code x.size()}.
+     * A custom cached array handler instead receives a copy containing only the logical elements. Neither path trims
+     * the list or includes unused backing-array capacity. The list must not be modified during this call.
      * @see #arrayType()
      * @see #serializeTo(CharacterWriter, CharList, JsonXmlSerConfig)
      */
@@ -175,7 +197,7 @@ public final class PrimitiveCharListType extends AbstractPrimitiveListType<CharL
     public void appendTo(final Appendable appendable, final CharList x) throws NullPointerException, IOException {
         if (x == null) {
             appendable.append(NULL_STRING);
-        } else if (arrayType instanceof PrimitiveCharArrayType && canWriteDirectly(appendable)) {
+        } else if (arrayType instanceof PrimitiveCharArrayType) {
             appendTo(appendable, x.internalArray(), x.size());
         } else {
             arrayType.appendTo(appendable, x.toArray());
@@ -184,11 +206,12 @@ public final class PrimitiveCharListType extends AbstractPrimitiveListType<CharL
 
     /**
      * Writes the logical elements of a {@link CharList} using primitive-array serialization.
-     * With the built-in handler, a {@link com.landawn.abacus.util.BufferedXmlWriter} receives the single-quoted,
-     * escaped array representation as XML text. Other writers separate characters by a comma and a space, enclose
-     * the list in square brackets, and escape characters for the destination. Element quotation follows
-     * {@link JsonXmlSerConfig#getCharQuotation()}; a {@code null} configuration or zero quotation character
-     * disables element quotation for these writers.
+     * With the built-in handler, a non-JSON writer ({@link com.landawn.abacus.util.BufferedXmlWriter} or
+     * {@link com.landawn.abacus.util.BufferedCsvWriter}) receives the single-quoted, escaped array representation as
+     * text, independently of {@code config}, so array delimiters and control characters round-trip. A
+     * {@link com.landawn.abacus.util.BufferedJsonWriter} gets the characters separated by a comma and a space, enclosed
+     * in square brackets, and escaped for JSON. Element quotation follows {@link JsonXmlSerConfig#getCharQuotation()};
+     * a {@code null} configuration or zero quotation character disables element quotation for the JSON writer.
      * The built-in handler writes {@code []} for an empty list; a {@code null} list produces the literal {@code "null"}.
      *
      * <p>This method does not flush or close the writer.</p>
@@ -198,11 +221,9 @@ public final class PrimitiveCharListType extends AbstractPrimitiveListType<CharL
      * @param config the serialization configuration; may be {@code null} and is passed unchanged when delegating to the array handler
      * @throws NullPointerException if {@code writer} is {@code null}
      * @throws IOException if writing to the destination fails
-     * @implNote With the built-in array handler, a writer known not to invoke application callbacks, and either
-     * a {@code null} configuration or an unextended built-in JSON/XML configuration, this method reads the backing
-     * array directly up to {@code x.size()}. Otherwise, it delegates to the cached array handler with a snapshot of
-     * the logical elements, taken before invoking writer, configuration, or handler callbacks. Neither path trims
-     * the list or includes unused backing-array capacity.
+     * @implNote With the built-in array handler, this method reads the backing array directly up to {@code x.size()}.
+     * A custom cached array handler instead receives a copy containing only the logical elements. Neither path trims
+     * the list or includes unused backing-array capacity. The list must not be modified during this call.
      * @see #arrayType()
      * @see #appendTo(Appendable, CharList)
      */
@@ -211,7 +232,7 @@ public final class PrimitiveCharListType extends AbstractPrimitiveListType<CharL
     public void serializeTo(final CharacterWriter writer, final CharList x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
-        } else if (arrayType instanceof PrimitiveCharArrayType && canWriteDirectly(writer, config)) {
+        } else if (arrayType instanceof PrimitiveCharArrayType) {
             serializeTo(writer, x.internalArray(), x.size(), config);
         } else {
             arrayType.serializeTo(writer, x.toArray(), config);

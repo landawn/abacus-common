@@ -904,13 +904,15 @@ public class IntFunctionsTest extends TestBase {
     @Test
     public void testOfCollectionFailingIntConstructor() {
         final com.landawn.abacus.util.function.IntFunction<?> f = IntFunctions.ofCollection(FailingCapacityList.class);
-        assertThrows(IllegalArgumentException.class, () -> f.apply(3));
+        final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> f.apply(3));
+        assertTrue(ex.getCause() instanceof IllegalStateException, String.valueOf(ex.getCause()));
     }
 
     @Test
     public void testOfMapFailingIntConstructor() {
         final com.landawn.abacus.util.function.IntFunction<?> f = IntFunctions.ofMap(FailingCapacityMap.class);
-        assertThrows(IllegalArgumentException.class, () -> f.apply(3));
+        final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> f.apply(3));
+        assertTrue(ex.getCause() instanceof IllegalStateException, String.valueOf(ex.getCause()));
     }
 
     @Test
@@ -936,5 +938,138 @@ public class IntFunctionsTest extends TestBase {
     public void testOfMapFailingNoArgConstructor() {
         final com.landawn.abacus.util.function.IntFunction<?> f = IntFunctions.ofMap(FailingNoArgMap.class);
         assertThrows(IllegalArgumentException.class, () -> f.apply(3));
+    }
+
+    @Test
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public void testRegisteredCreatorRejectsWrongRuntimeType() {
+        // Fresh proxy types, not shared library classes (GrowthList/Flat3Map stayed registered with a wrong creator for
+        // the rest of the JVM, and a re-run failed on the first assertTrue).
+        final Class<? extends Collection> collectionType = (Class) freshProxyType(List.class);
+        final Class<? extends Map> mapType = (Class) freshProxyType(Map.class);
+
+        assertTrue(IntFunctions.registerForCollection((Class) collectionType, size -> new ArrayList<>(size)));
+        assertFalse(IntFunctions.registerForCollection((Class) collectionType, size -> new ArrayList<>(size)));
+        assertTrue(IntFunctions.registerForMap((Class) mapType, size -> new HashMap<>(size)));
+        assertFalse(IntFunctions.registerForMap((Class) mapType, size -> new HashMap<>(size)));
+
+        assertThrows(ClassCastException.class, () -> IntFunctions.ofCollection(collectionType).apply(4));
+        assertThrows(ClassCastException.class, () -> IntFunctions.ofMap(mapType).apply(4));
+    }
+
+    /**
+     * Returns a proxy class implementing {@code type}, defined by a new class loader on every call. A registration on it
+     * is invisible to every other test and dies with the loader, so the JVM-global supplier pools are left untouched and
+     * the test can be re-run in the same JVM.
+     */
+    @SuppressWarnings("deprecation")
+    private static Class<?> freshProxyType(final Class<?> type) {
+        return java.lang.reflect.Proxy.getProxyClass(new ClassLoader(IntFunctionsTest.class.getClassLoader()) {
+        }, type);
+    }
+
+    @Test
+    public void testOfCollectionAndOfMapReuseBuiltInSingletons() {
+        assertSame(IntFunctions.ofTreeSet(), IntFunctions.ofCollection(TreeSet.class));
+        assertSame(IntFunctions.ofArrayDeque(), IntFunctions.ofCollection(ArrayDeque.class));
+        assertSame(IntFunctions.ofMultiset(), IntFunctions.ofCollection(Multiset.class));
+        assertSame(IntFunctions.ofTreeMap(), IntFunctions.ofMap(TreeMap.class));
+        assertSame(IntFunctions.ofMap(java.util.concurrent.ConcurrentNavigableMap.class), IntFunctions.ofMap(ConcurrentSkipListMap.class));
+    }
+
+    static final class NoDefaultCtorCollection extends AbstractCollection<String> {
+        NoDefaultCtorCollection(final String requiredTag) {
+            N.requireNonNull(requiredTag);
+        }
+
+        @Override
+        public java.util.Iterator<String> iterator() {
+            return Collections.emptyIterator();
+        }
+
+        @Override
+        public int size() {
+            return 0;
+        }
+    }
+
+    static final class NoDefaultCtorMap extends AbstractMap<String, Integer> {
+        NoDefaultCtorMap(final String requiredTag) {
+            N.requireNonNull(requiredTag);
+        }
+
+        @Override
+        public Set<Entry<String, Integer>> entrySet() {
+            return Collections.emptySet();
+        }
+    }
+
+    interface UnlistedMapInterface<K, V> extends Map<K, V> {
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testOfImmutableFactoriesIncludeDescriptiveMessages() {
+        final UnsupportedOperationException listEx = assertThrows(UnsupportedOperationException.class, IntFunctions::ofImmutableList);
+        final UnsupportedOperationException setEx = assertThrows(UnsupportedOperationException.class, IntFunctions::ofImmutableSet);
+        final UnsupportedOperationException mapEx = assertThrows(UnsupportedOperationException.class, IntFunctions::ofImmutableMap);
+
+        assertNotNull(listEx.getMessage());
+        assertTrue(listEx.getMessage().contains("ImmutableList"));
+        assertNotNull(setEx.getMessage());
+        assertTrue(setEx.getMessage().contains("ImmutableSet"));
+        assertNotNull(mapEx.getMessage());
+        assertTrue(mapEx.getMessage().contains("ImmutableMap"));
+    }
+
+    @Test
+    public void testOfCollectionAndOfMapRejectUninstantiableSubtypes() {
+        assertEquals(HashMap.class, IntFunctions.ofMap(java.util.EnumMap.class).apply(8).getClass());
+        assertThrows(IllegalArgumentException.class, () -> IntFunctions.ofMap(ImmutableBiMap.class));
+        assertThrows(IllegalArgumentException.class, () -> IntFunctions.ofMap(UnlistedMapInterface.class));
+        assertThrows(IllegalArgumentException.class, () -> IntFunctions.ofCollection(NoDefaultCtorCollection.class));
+        assertThrows(IllegalArgumentException.class, () -> IntFunctions.ofMap(NoDefaultCtorMap.class));
+    }
+
+    private static final Error CTOR_ERROR = new AssertionError("simulated constructor error");
+
+    public static class ErrorCapacityList extends ArrayList<String> {
+        private static final long serialVersionUID = 1L;
+
+        public ErrorCapacityList(final int capacity) {
+            throw CTOR_ERROR;
+        }
+    }
+
+    public static class ErrorNoArgList extends ArrayList<String> {
+        private static final long serialVersionUID = 1L;
+
+        public ErrorNoArgList() {
+            throw CTOR_ERROR;
+        }
+    }
+
+    public static class ErrorCapacityMap extends HashMap<String, Integer> {
+        private static final long serialVersionUID = 1L;
+
+        public ErrorCapacityMap(final int capacity) {
+            throw CTOR_ERROR;
+        }
+    }
+
+    public static class ErrorNoArgMap extends HashMap<String, Integer> {
+        private static final long serialVersionUID = 1L;
+
+        public ErrorNoArgMap() {
+            throw CTOR_ERROR;
+        }
+    }
+
+    @Test
+    public void testOfCollectionAndOfMapPropagateConstructorErrorsUnwrapped() {
+        assertSame(CTOR_ERROR, assertThrows(AssertionError.class, () -> IntFunctions.ofCollection(ErrorCapacityList.class).apply(4)));
+        assertSame(CTOR_ERROR, assertThrows(AssertionError.class, () -> IntFunctions.ofCollection(ErrorNoArgList.class).apply(4)));
+        assertSame(CTOR_ERROR, assertThrows(AssertionError.class, () -> IntFunctions.ofMap(ErrorCapacityMap.class).apply(4)));
+        assertSame(CTOR_ERROR, assertThrows(AssertionError.class, () -> IntFunctions.ofMap(ErrorNoArgMap.class).apply(4)));
     }
 }

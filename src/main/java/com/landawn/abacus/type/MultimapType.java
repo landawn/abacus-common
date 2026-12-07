@@ -14,8 +14,11 @@
 
 package com.landawn.abacus.type;
 
+import java.util.AbstractMap;
+import java.util.AbstractSet;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -27,6 +30,7 @@ import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.parser.JsonDeserConfig;
 import com.landawn.abacus.util.ClassUtil;
+import com.landawn.abacus.util.ImmutableCollection;
 import com.landawn.abacus.util.ListMultimap;
 import com.landawn.abacus.util.Multimap;
 import com.landawn.abacus.util.N;
@@ -60,6 +64,12 @@ public class MultimapType<K, E, V extends Collection<E>, T extends Multimap<K, E
      */
     protected final JsonDeserConfig jdc;
 
+    private final boolean useSet;
+
+    private final boolean useList;
+
+    private final Supplier<? extends Collection<E>> valueSupplier;
+
     /**
      * Package-private constructor for {@code MultimapType}.
      * This constructor is called by the {@code TypeFactory} (and by {@link ListMultimapType}/
@@ -72,7 +82,7 @@ public class MultimapType<K, E, V extends Collection<E>, T extends Multimap<K, E
      * @param valueTypeName the name of the value collection type parameter; may be empty
      *        when the element type is specified instead
      * @throws IllegalArgumentException if {@code typeClass} is {@code null}, a supplied type name is {@code null}, blank, or
-     *         structurally invalid, a supplied value collection type is not a collection type, or if only the
+     *         structurally invalid, a supplied value collection type is not a mutable collection type, or if only the
      *         element type is given and {@code typeClass} is neither a {@link ListMultimap} nor a {@link SetMultimap}.
      */
     MultimapType(final Class<?> typeClass, final String keyTypeName, final String valueElementTypeName, final String valueTypeName)
@@ -93,12 +103,14 @@ public class MultimapType<K, E, V extends Collection<E>, T extends Multimap<K, E
         jdc = JsonDeserConfig.create().setMapKeyType(parameterTypes.get(0)).setMapInstanceType(LinkedHashMap.class);
 
         if (Strings.isEmpty(valueElementTypeName)) {
-            if (!(parameterTypes.get(1) instanceof CollectionType)) {
+            final Type<?> valColType = parameterTypes.get(1);
+
+            if (!valColType.isCollection() || (valColType.isImmutable() && valColType.javaType() != ImmutableCollection.class)) {
                 throw new IllegalArgumentException("The value type of Multimap must be a collection type: " + valueTypeName);
             }
 
-            jdc.setMapValueType(parameterTypes.get(1));
-            jdc.setElementType(parameterTypes.get(1).elementType());
+            jdc.setMapValueType(valColType);
+            jdc.setElementType(valColType.elementType());
         } else if (Strings.isEmpty(valueTypeName)) {
             if (ListMultimap.class.isAssignableFrom(typeClass)) {
                 jdc.setMapValueType(TypeFactory.getType("List<" + parameterTypes.get(1).name() + ">"));
@@ -110,13 +122,24 @@ public class MultimapType<K, E, V extends Collection<E>, T extends Multimap<K, E
 
             jdc.setElementType(parameterTypes.get(1));
         } else {
-            if (!(parameterTypes.get(2) instanceof CollectionType)) {
+            final Type<?> valColType = parameterTypes.get(2);
+
+            if (!valColType.isCollection() || (valColType.isImmutable() && valColType.javaType() != ImmutableCollection.class)) {
                 throw new IllegalArgumentException("The value type of Multimap must be a collection type: " + valueTypeName);
             }
 
-            jdc.setMapValueType(parameterTypes.get(2));
+            jdc.setMapValueType(valColType);
             jdc.setElementType(parameterTypes.get(1));
         }
+
+        final Class<?> valueClass = jdc.getMapValueType().javaType();
+        this.useSet = Set.class.isAssignableFrom(valueClass);
+        this.useList = List.class.isAssignableFrom(valueClass);
+        // The default LinkedHashSet/ArrayList values are kept whenever they are instances of the declared value collection.
+        // Otherwise (TreeSet, SortedSet, LinkedList, a Queue, a custom class, ...) they would break a typed get() and the
+        // ordering/queue behaviour of later puts, so the declared class's own factory creates the values of every key; a
+        // declared class without a factory (ImmutableCollection, which the reader builds through a converter) keeps them.
+        this.valueSupplier = valueClass.isAssignableFrom(useSet ? LinkedHashSet.class : ArrayList.class) ? null : getDeclaredValueSupplier(valueClass);
     }
 
     /**
@@ -189,9 +212,9 @@ public class MultimapType<K, E, V extends Collection<E>, T extends Multimap<K, E
 
     /**
      * Converts a {@link Multimap} object to its JSON string representation.
-     * The {@code Multimap} is first converted to a regular {@link java.util.Map} via
-     * {@link Multimap#toMap()}, where each key maps to its collection of values,
-     * and the resulting map is then serialized as JSON. When the multimap is nested inside a bean, map or collection,
+     * The {@code Multimap} is exposed through a lightweight read-only {@link java.util.Map} view
+     * where each key maps to its collection of values,
+     * and that map view is serialized as JSON. When the multimap is nested inside a bean, map or collection,
      * this string is what the JSON/XML serializers embed (as a quoted, escaped string value; see {@link #isSerializable()}).
      *
      * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
@@ -210,7 +233,60 @@ public class MultimapType<K, E, V extends Collection<E>, T extends Multimap<K, E
      */
     @Override
     public String stringOf(final T x) throws RuntimeException {
-        return (x == null) ? null : Utils.jsonParser.serialize(x.toMap(), Utils.jsc);
+        if (x == null) {
+            return null;
+        } else if (x.isEmpty()) {
+            return "{}";
+        }
+
+        return Utils.jsonParser.serialize(asReadOnlyMapView(x), Utils.jsc);
+    }
+
+    /**
+     * Wraps a {@link Multimap} in a lightweight read-only {@link Map} view for JSON serialization without
+     * deep-copying its backing map and value collections via {@link Multimap#toMap()}.
+     */
+    static <K, E, V extends Collection<E>> Map<K, V> asReadOnlyMapView(final Multimap<K, E, V> multimap) {
+        return new MultimapMapView<>(multimap);
+    }
+
+    private static final class MultimapMapView<K, E, V extends Collection<E>> extends AbstractMap<K, V> {
+
+        private final Multimap<K, E, V> multimap;
+        private Set<Entry<K, V>> entrySet;
+
+        MultimapMapView(final Multimap<K, E, V> multimap) {
+            this.multimap = multimap;
+        }
+
+        @Override
+        public int size() {
+            return multimap.keyCount();
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return multimap.isEmpty();
+        }
+
+        @Override
+        public Set<Entry<K, V>> entrySet() {
+            if (entrySet == null) {
+                entrySet = new AbstractSet<>() {
+                    @Override
+                    public Iterator<Entry<K, V>> iterator() {
+                        return multimap.iterator();
+                    }
+
+                    @Override
+                    public int size() {
+                        return multimap.keyCount();
+                    }
+                };
+            }
+
+            return entrySet;
+        }
     }
 
     /**
@@ -250,8 +326,12 @@ public class MultimapType<K, E, V extends Collection<E>, T extends Multimap<K, E
     @MayReturnNull
     @Override
     public T valueOf(final String str) throws ParsingException, RuntimeException {
-        if (Strings.isEmpty(str) || Strings.isBlank(str)) {
+        if (Strings.isBlank(str)) {
             return null; // NOSONAR
+        }
+
+        if ("{}".equals(str)) {
+            return (T) createMultimap(0);
         }
 
         // jdc targets a LinkedHashMap (see the constructor), so the entries below are in document order.
@@ -261,31 +341,26 @@ public class MultimapType<K, E, V extends Collection<E>, T extends Multimap<K, E
             return null; // NOSONAR
         }
 
-        final Class<?> valueClass = jdc.getMapValueType().javaType();
-        final boolean useSet = Set.class.isAssignableFrom(valueClass);
-        // The default LinkedHashSet/ArrayList values are kept whenever they are instances of the declared value collection.
-        // Otherwise (TreeSet, SortedSet, LinkedList, a Queue, a custom class, ...) they would break a typed get() and the
-        // ordering/queue behaviour of later puts, so the declared class's own factory creates the values of every key; a
-        // declared class without a factory (ImmutableCollection, which the reader builds through a converter) keeps them.
-        final Supplier<? extends Collection<E>> valueSupplier = valueClass.isAssignableFrom(useSet ? LinkedHashSet.class : ArrayList.class) ? null
-                : getDeclaredValueSupplier(valueClass);
-        final Multimap<K, E, V> multiMap;
-
-        if (valueSupplier == null) {
-            multiMap = useSet ? (Multimap<K, E, V>) N.newLinkedSetMultimap(map.size()) : (Multimap<K, E, V>) N.newLinkedListMultimap(map.size());
-        } else if (useSet) {
-            multiMap = (Multimap<K, E, V>) N.newSetMultimap(LinkedHashMap::new, (Supplier<? extends Set<E>>) valueSupplier);
-        } else if (List.class.isAssignableFrom(valueClass)) {
-            multiMap = (Multimap<K, E, V>) N.newListMultimap(LinkedHashMap::new, (Supplier<? extends List<E>>) valueSupplier);
-        } else {
-            multiMap = N.newMultimap(LinkedHashMap::new, (Supplier<? extends V>) valueSupplier);
-        }
+        final Multimap<K, E, V> multiMap = createMultimap(map.size());
 
         for (final Map.Entry<K, Collection<E>> entry : map.entrySet()) {
             multiMap.putValues(entry.getKey(), entry.getValue());
         }
 
         return (T) multiMap;
+    }
+
+    @SuppressWarnings("unchecked")
+    private Multimap<K, E, V> createMultimap(final int size) {
+        if (valueSupplier == null) {
+            return useSet ? (Multimap<K, E, V>) N.newLinkedSetMultimap(size) : (Multimap<K, E, V>) N.newLinkedListMultimap(size);
+        } else if (useSet) {
+            return (Multimap<K, E, V>) N.newSetMultimap(LinkedHashMap::new, (Supplier<? extends Set<E>>) valueSupplier);
+        } else if (useList) {
+            return (Multimap<K, E, V>) N.newListMultimap(LinkedHashMap::new, (Supplier<? extends List<E>>) valueSupplier);
+        } else {
+            return N.newMultimap(LinkedHashMap::new, (Supplier<? extends V>) valueSupplier);
+        }
     }
 
     @SuppressWarnings({ "rawtypes", "unchecked" })

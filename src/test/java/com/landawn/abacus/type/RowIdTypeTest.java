@@ -157,4 +157,68 @@ public class RowIdTypeTest extends TestBase {
         // the String overload is unchanged
         assertThrows(UnsupportedOperationException.class, () -> rowIdType.valueOf("x"));
     }
+
+    private interface RowIdSubtypeA extends RowId {
+    }
+
+    private interface RowIdSubtypeB extends RowId {
+    }
+
+    @Test
+    public void testAppendToAndSerializeToGuards() throws IOException {
+        final RowId failingToString = new RowId() {
+            @Override
+            public byte[] getBytes() {
+                return new byte[0];
+            }
+
+            @Override
+            public String toString() {
+                throw new AssertionError("toString must not be called for null destination");
+            }
+        };
+        assertThrows(NullPointerException.class, () -> rowIdType.appendTo(null, failingToString));
+        assertThrows(NullPointerException.class, () -> rowIdType.serializeTo(null, failingToString, null));
+
+        final StringBuilder sb = new StringBuilder();
+        rowIdType.appendTo(sb, null);
+        assertEquals("null", sb.toString());
+
+        final RowId rowId = mock(RowId.class);
+        when(rowId.toString()).thenReturn("rowid-abc");
+        sb.setLength(0);
+        rowIdType.appendTo(sb, rowId);
+        assertEquals("rowid-abc", sb.toString());
+
+        final RowId nullToStringRowId = new RowId() {
+            @Override
+            public byte[] getBytes() {
+                return new byte[0];
+            }
+
+            @Override
+            public String toString() {
+                return null;
+            }
+        };
+        sb.setLength(0);
+        rowIdType.appendTo(sb, nullToStringRowId);
+        assertEquals("null", sb.toString());
+
+        final CharacterWriter writer = createCharacterWriter();
+        rowIdType.serializeTo(writer, nullToStringRowId, null);
+        verify(writer).write(NULL_CHAR_ARRAY);
+    }
+
+    @Test
+    public void testSubtypeSpecificValueOfObjectRejectsSiblingRowId() {
+        final Type<RowIdSubtypeA> typeA = TypeFactory.getType(RowIdSubtypeA.class);
+        final RowIdSubtypeA rowIdA = mock(RowIdSubtypeA.class);
+        final RowIdSubtypeB rowIdB = mock(RowIdSubtypeB.class);
+
+        assertSame(rowIdA, typeA.valueOf((Object) rowIdA));
+        assertNull(typeA.valueOf((Object) null));
+        assertThrows(UnsupportedOperationException.class, () -> typeA.valueOf((Object) rowIdB));
+        verifyNoInteractions(rowIdA, rowIdB);
+    }
 }

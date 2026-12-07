@@ -67,7 +67,7 @@ public abstract class SerializationConfig<C extends SerializationConfig<C>> exte
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * KryoSerConfig config = new KryoSerConfig();
+     * JsonSerConfig config = new JsonSerConfig();
      * Exclusion current = config.getExclusion();  // returns null (default, no exclusion set)
      *
      * config.setExclusion(Exclusion.NULL);
@@ -112,7 +112,7 @@ public abstract class SerializationConfig<C extends SerializationConfig<C>> exte
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * KryoSerConfig config = new KryoSerConfig();
+     * JsonSerConfig config = new JsonSerConfig();
      * boolean skips = config.isSkipTransientField();  // returns true (default)
      *
      * config.setSkipTransientField(false);
@@ -166,8 +166,9 @@ public abstract class SerializationConfig<C extends SerializationConfig<C>> exte
     /**
      * Determines whether this configuration is equal to another object.
      *
-     * <p>Two SerializationConfig instances are considered equal if they have the same
-     * ignored property names, exclusion strategy, and skipTransientField setting.</p>
+     * <p>Two SerializationConfig instances are considered equal only if they are of the exact same
+     * runtime class and have the same ignored property names, exclusion strategy, and
+     * {@code skipTransientField} setting.</p>
      *
      * @param obj the object to compare with
      * @return {@code true} if the configurations are equal, {@code false} otherwise
@@ -178,12 +179,10 @@ public abstract class SerializationConfig<C extends SerializationConfig<C>> exte
             return true;
         }
 
-        // Require exact same class to keep equals symmetric. A subclass that does not override equals
-        // (JsonXmlSerConfig, and any user subclass) inherits this method; comparing by `instanceof
-        // SerializationConfig` would make such an instance equal to an instance of a different subclass whose
-        // own override answers false in the other direction - AvroSerConfig and KryoSerConfig narrow with
-        // `instanceof <OwnType> && super.equals`, while JsonSerConfig and XmlSerConfig apply this same
-        // exact-class rule - violating the Object.equals contract. Mirrors DeserializationConfig#equals.
+        // Require exact same class to keep equals symmetric. A user subclass that inherits this method without
+        // overriding equals (as well as AvroSerConfig and KryoSerConfig, which narrow with
+        // `instanceof <OwnType> && super.equals`, while JsonSerConfig and XmlSerConfig enforce the same
+        // exact-class rule directly) relies on this exact-class check. Mirrors DeserializationConfig#equals.
         if (obj == null || obj.getClass() != getClass()) {
             return false;
         }

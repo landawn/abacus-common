@@ -1739,4 +1739,109 @@ public class OkHttpRequestTest extends TestBase {
         assertTrue(result.startsWith("caf"), result);
         assertTrue(curl.get() != null && curl.get().contains("caf"), String.valueOf(curl.get()));
     }
+
+    @Test
+    public void testUrlRejectsBlankAndHeadOrNullBodyAllowedAndFormBodyEncodesCharset() {
+        assertThrows(IllegalArgumentException.class, () -> OkHttpRequest.url(""));
+        assertThrows(IllegalArgumentException.class, () -> OkHttpRequest.url("   ").get());
+
+        final String echoed = OkHttpRequest.url(base2 + "/echo")
+                .header("Content-Type", "application/x-www-form-urlencoded; charset=ISO-8859-1")
+                .formBody(Map.of("k", "v"))
+                .post(String.class);
+        assertEquals("k=v", echoed);
+
+        try (okhttp3.Response headResp = OkHttpRequest.url(base2 + "/echo").execute(HttpMethod.HEAD, okhttp3.Response.class)) {
+            assertEquals(200, headResp.code());
+        }
+        assertEquals("", OkHttpRequest.url(base2 + "/echo").post(String.class));
+    }
+
+    @Test
+    public void testAsyncExecuteRejectsNullHttpMethodSynchronously() {
+        final boolean[] submitted = { false };
+        final java.util.concurrent.Executor trackingExecutor = task -> {
+            submitted[0] = true;
+            task.run();
+        };
+
+        assertThrows(IllegalArgumentException.class, () -> OkHttpRequest.url(baseUrl).asyncExecute(null));
+        assertThrows(IllegalArgumentException.class, () -> OkHttpRequest.url(baseUrl).asyncExecute(null, trackingExecutor));
+        assertThrows(IllegalArgumentException.class, () -> OkHttpRequest.url(baseUrl).asyncExecute(null, String.class));
+        assertThrows(IllegalArgumentException.class, () -> OkHttpRequest.url(baseUrl).asyncExecute(null, String.class, trackingExecutor));
+        assertFalse(submitted[0], "Null httpMethod must fail synchronously before submitting to executor");
+    }
+
+    @Test
+    public void testSetHeadersHttpHeadersRejectsNullKey() {
+        final Map<String, Object> rawHeaders = new HashMap<>();
+        rawHeaders.put(null, "value");
+        final HttpHeaders wrapped = HttpHeaders.wrap(rawHeaders);
+
+        final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> OkHttpRequest.url(baseUrl).setHeaders(wrapped));
+        assertTrue(ex.getMessage().contains("'name'"), ex.getMessage());
+    }
+
+    @Test
+    public void testVoidPrimitiveDuplicateContentTypeEmptyKryoAndInvalidEmptyCollectionHeader() throws Exception {
+        // void.class must discard response body and return null (matching Void.class).
+        server.enqueue(new MockResponse().setHeader("Content-Type", "application/json").setBody("{\"ignored\":true}"));
+        assertNull(OkHttpRequest.url(baseUrl).get(void.class));
+
+        // Duplicate Content-Type response headers must not be comma-joined into an unrecognized MIME type.
+        server.enqueue(new MockResponse().addHeader("Content-Type", "application/json")
+                .addHeader("Content-Type", "application/json; charset=UTF-8")
+                .setBody("{\"name\":\"dup\",\"value\":\"ok\"}"));
+        final TestBean dupBean = OkHttpRequest.url(baseUrl).get(TestBean.class);
+        assertEquals("dup", dupBean.getName());
+        assertEquals("ok", dupBean.getValue());
+
+        // setHeaders(HttpHeaders) must still validate header name when mapped to an empty Collection.
+        final HttpHeaders badEmptyCollection = HttpHeaders.create().set("Bad\r\nHeader", java.util.Collections.emptyList());
+        assertThrows(IllegalArgumentException.class, () -> OkHttpRequest.url(baseUrl).setHeaders(badEmptyCollection));
+
+        if (HttpUtil.kryoParser != null) {
+            // Request with application/kryo header drives fallback for Content-Type-less Kryo response.
+            final ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            HttpUtil.kryoParser.serialize(kryoValue, bos);
+            server.enqueue(new MockResponse().setBody(new Buffer().write(bos.toByteArray())));
+            final LinkedHashMap<?, ?> fallbackKryo = OkHttpRequest.url(baseUrl).header("Content-Type", "application/kryo").get(LinkedHashMap.class);
+            assertEquals(kryoValue, fallbackKryo);
+
+            // Empty 200 and 204 Kryo responses return default values instead of throwing KryoException.
+            server.enqueue(new MockResponse().setResponseCode(200).setHeader("Content-Type", "application/kryo"));
+            assertNull(OkHttpRequest.url(baseUrl).get(LinkedHashMap.class));
+            server.enqueue(new MockResponse().setResponseCode(204).setHeader("Content-Type", "application/kryo"));
+            assertEquals(0, OkHttpRequest.url(baseUrl).get(int.class));
+        }
+    }
+
+    @Test
+    public void testUntypedPlainTextDecodingBodylessEncodedErrorAndPostRedirectErrorUrl() {
+        // Untyped plain-text response decoded as Object.class and scalar Integer.class.
+        server.enqueue(new MockResponse().setHeader("Content-Type", "text/plain; charset=UTF-8").setBody("hello world"));
+        assertEquals("hello world", OkHttpRequest.url(baseUrl).get(Object.class));
+
+        server.enqueue(new MockResponse().setHeader("Content-Type", "text/plain; charset=UTF-8").setBody("42"));
+        assertEquals(Integer.valueOf(42), OkHttpRequest.url(baseUrl).get(Integer.class));
+
+        // HEAD 404 with Content-Encoding: br and GET 304 with Content-Encoding: gzip have no wire body and must throw HttpResponseException cleanly.
+        server.enqueue(new MockResponse().setResponseCode(404).setHeader("Content-Encoding", "br"));
+        final com.landawn.abacus.exception.HttpResponseException head404 = assertThrows(com.landawn.abacus.exception.HttpResponseException.class,
+                () -> OkHttpRequest.url(baseUrl).execute(HttpMethod.HEAD, String.class));
+        assertEquals(404, head404.statusCode());
+
+        server.enqueue(new MockResponse().setResponseCode(304).setHeader("Content-Encoding", "gzip"));
+        final com.landawn.abacus.exception.HttpResponseException get304 = assertThrows(com.landawn.abacus.exception.HttpResponseException.class,
+                () -> OkHttpRequest.url(baseUrl).get(String.class));
+        assertEquals(304, get304.statusCode());
+
+        // Post-redirect error must report the redirected target URL rather than the initial request URL.
+        server.enqueue(new MockResponse().setResponseCode(302).setHeader("Location", server.url("/final-missing").toString()));
+        server.enqueue(new MockResponse().setResponseCode(404).setBody("missing target"));
+        final com.landawn.abacus.exception.HttpResponseException redirErr = assertThrows(com.landawn.abacus.exception.HttpResponseException.class,
+                () -> OkHttpRequest.url(server.url("/initial-hop").toString()).get(String.class));
+        assertEquals(404, redirErr.statusCode());
+        assertTrue(redirErr.requestUrl().contains("/final-missing"), redirErr.requestUrl());
+    }
 }

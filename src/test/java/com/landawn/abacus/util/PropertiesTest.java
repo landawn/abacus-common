@@ -11,6 +11,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.File;
 import java.io.FileReader;
 import java.io.Reader;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
@@ -18,6 +20,7 @@ import java.util.Set;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import com.landawn.abacus.AbstractTest;
 import com.landawn.abacus.util.PropertiesUtil.ConfigBean;
@@ -688,61 +691,51 @@ public class PropertiesTest extends AbstractTest {
     }
 
     @Test
-    public void test_xmlToJava() throws Exception {
-        N.println(int.class);
+    public void test_xmlToJava(@TempDir final Path outputDir) throws Exception {
+        final File input = new File("./src/test/resources/myProperties.xml");
+        PropertiesUtil.xmlToJava(input, outputDir.toString(), "testfixtures.properties", "MyProperties", false);
 
-        File file = new File("./src/test/resources/myProperties.xml");
-        final String srcPath = "./src/test/java";
-        final String packageName = "testfixtures.properties";
-        final String className = "MyProperties";
-        PropertiesUtil.xmlToJava(file, srcPath, packageName, className, false);
-        final MyProperties myProperties = PropertiesUtil.loadFromXml(file, MyProperties.class);
+        final Path relativeSource = Path.of("testfixtures", "properties", "MyProperties.java");
+        assertEquals(Files.readAllLines(Path.of("src/test/java").resolve(relativeSource)), Files.readAllLines(outputDir.resolve(relativeSource)));
 
-        N.println(myProperties);
-
-        file = new File("./src/test/resources/myProperties2.xml");
-        if (file.exists()) {
-            file.delete();
-        }
-
-        PropertiesUtil.storeToXml(myProperties, "myPropertiesNew", false, file);
-
-        N.println(IOUtil.readAllToString(file));
-
-        final Properties<String, Object> myProperties2 = PropertiesUtil.loadFromXml(file, Properties.class);
-        N.println(myProperties2);
-        assertNotNull(myProperties2);
+        final MyProperties properties = PropertiesUtil.loadFromXml(input, MyProperties.class);
+        final File output = outputDir.resolve("myProperties2.xml").toFile();
+        PropertiesUtil.storeToXml(properties, "myPropertiesNew", false, output);
+        assertEquals(properties, PropertiesUtil.loadFromXml(output, Properties.class));
     }
 
     @Test
-    public void test_autoRefresh() throws Exception {
-        N.println(int.class);
+    public void test_autoRefresh(@TempDir final Path outputDir) throws Exception {
+        final File file = Files.copy(Path.of("src/test/resources/myProperties.xml"), outputDir.resolve("myProperties.xml")).toFile();
 
-        final File file = new File("./src/test/resources/myProperties.xml");
-        final MyProperties myProperties = PropertiesUtil.loadFromXml(file, true, MyProperties.class);
+        try {
+            final MyProperties myProperties = PropertiesUtil.loadFromXml(file, true, MyProperties.class);
 
-        N.println(myProperties);
+            N.println(myProperties);
 
-        final String oldValue = myProperties.getMProps4().getStrProp();
-        N.println(oldValue);
+            final String oldValue = myProperties.getMProps4().getStrProp();
+            N.println(oldValue);
 
-        final String newValue = Strings.uuid();
-        myProperties.getMProps4().setStrProp(newValue);
+            final String newValue = Strings.uuid();
+            myProperties.getMProps4().setStrProp(newValue);
 
-        N.sleep(1000);
+            N.sleep(1000);
 
-        PropertiesUtil.storeToXml(myProperties, "MyProperties", false, file);
-        myProperties.getMProps4().setStrProp(oldValue);
+            PropertiesUtil.storeToXml(myProperties, "MyProperties", false, file);
+            myProperties.getMProps4().setStrProp(oldValue);
 
-        awaitRefresh(() -> newValue.equals(myProperties.getMProps4().getStrProp()));
+            awaitRefresh(() -> newValue.equals(myProperties.getMProps4().getStrProp()));
 
-        assertEquals(newValue, myProperties.getMProps4().getStrProp());
+            assertEquals(newValue, myProperties.getMProps4().getStrProp());
 
-        myProperties.getMProps4().setStrProp(oldValue);
-        PropertiesUtil.storeToXml(myProperties, "MyProperties", false, file);
-        awaitRefresh(() -> oldValue.equals(myProperties.getMProps4().getStrProp()));
+            myProperties.getMProps4().setStrProp(oldValue);
+            PropertiesUtil.storeToXml(myProperties, "MyProperties", false, file);
+            awaitRefresh(() -> oldValue.equals(myProperties.getMProps4().getStrProp()));
 
-        assertEquals(oldValue, myProperties.getMProps4().getStrProp());
+            assertEquals(oldValue, myProperties.getMProps4().getStrProp());
+        } finally {
+            PropertiesUtil.stopAutoRefresh(file);
+        }
     }
 
     @Test
@@ -757,6 +750,59 @@ public class PropertiesTest extends AbstractTest {
 
     }
 
+    @Test
+    public void testToStringSelfReferenceKeyAndValue() {
+        final Properties<Object, Object> props = new Properties<>();
+        props.put("self", props);
+        assertEquals("{self=(this Map)}", props.toString());
+
+        final Properties<Object, Object> keySelf = new Properties<>();
+        keySelf.put(keySelf, "val");
+        assertEquals("{(this Map)=val}", keySelf.toString());
+    }
+
+    @Test
+    public void testCopyPreservesOrderAndNullValues() {
+        final Properties<String, Object> original = new Properties<>();
+        for (int i = 0; i < 32; i++) {
+            original.put("k" + i, i % 5 == 0 ? null : i);
+        }
+
+        final Properties<String, Object> copy = original.copy();
+        assertEquals(original, copy);
+        assertEquals(new java.util.ArrayList<>(original.keySet()), new java.util.ArrayList<>(copy.keySet()));
+        assertTrue(copy.containsKey("k0"));
+        assertNull(copy.get("k0"));
+    }
+
+    @Test
+    public void testViewsReflectMutationsAndDetachOnReset() {
+        final Properties<String, Integer> props = new Properties<>();
+        props.set("a", 1).set("b", 2);
+
+        final Set<String> keys = props.keySet();
+        final Collection<Integer> vals = props.values();
+        final Set<Map.Entry<String, Integer>> entries = props.entrySet();
+
+        props.put("c", 3);
+        assertEquals(3, keys.size());
+        assertEquals(3, vals.size());
+        assertEquals(3, entries.size());
+
+        keys.remove("b");
+        assertFalse(props.containsKey("b"));
+        assertEquals(2, props.size());
+
+        final Map<String, Integer> replacement = new java.util.LinkedHashMap<>();
+        replacement.put("x", 99);
+        props.reset(replacement);
+
+        assertEquals(1, props.size());
+        assertEquals(99, props.get("x"));
+        assertEquals(2, keys.size());
+        assertTrue(keys.contains("a"));
+    }
+
     /** Polls the 1-second auto-refresh until {@code refreshed} holds, instead of sleeping a fixed multiple of it. */
     private static void awaitRefresh(final java.util.function.BooleanSupplier refreshed) {
         final long deadline = System.currentTimeMillis() + 10_000;
@@ -764,5 +810,12 @@ public class PropertiesTest extends AbstractTest {
         while (!refreshed.getAsBoolean() && System.currentTimeMillis() < deadline) {
             N.sleep(50);
         }
+    }
+
+    @Test
+    public void testTypedGettersHaveMayReturnNullAnnotation() throws Exception {
+        assertTrue(Properties.class.getMethod("get", Object.class, Class.class).isAnnotationPresent(com.landawn.abacus.annotation.MayReturnNull.class));
+        assertTrue(Properties.class.getMethod("getOrDefault", Object.class, Object.class, Class.class)
+                .isAnnotationPresent(com.landawn.abacus.annotation.MayReturnNull.class));
     }
 }

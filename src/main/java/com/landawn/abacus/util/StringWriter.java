@@ -14,15 +14,17 @@
 
 package com.landawn.abacus.util;
 
+import java.util.Objects;
+
 /**
  * An unsynchronized string writer implementation backed by a {@link StringBuilder}.
  * Unlike {@link java.io.StringWriter}, this implementation is not thread-safe.
  *
  * <p>This class extends {@link AppendableWriter} and uses a StringBuilder as its
  * internal buffer. It provides all standard Writer operations plus additional
- * methods for efficient string building.
+ * methods for efficient string building.</p>
  *
- * <p>Implementation features:
+ * <p>Implementation features:</p>
  * <ul>
  *   <li>Not thread-safe (no synchronization overhead)</li>
  *   <li>Built on {@link StringBuilder} rather than a synchronized buffer</li>
@@ -108,7 +110,7 @@ public final class StringWriter extends AppendableWriter {
      * This allows direct manipulation of the buffer when needed.
      *
      * <p>Note: Modifying the returned StringBuilder will affect the
-     * content of this StringWriter.
+     * content of this StringWriter.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -183,7 +185,11 @@ public final class StringWriter extends AppendableWriter {
      */
     @Override
     public StringWriter append(final CharSequence csq, final int start, final int end) throws IndexOutOfBoundsException {
-        buf.append(csq, start, end);
+        // Resolve null to "null" and validate the range here, per the Appendable contract. Previously the arguments went
+        // straight to buf.append(csq, start, end), leaving null handling and the bounds failure to StringBuilder.
+        final CharSequence seq = csq == null ? Strings.NULL : csq;
+        Objects.checkFromToIndex(start, end, seq.length());
+        buf.append(seq, start, end);
 
         return this;
     }
@@ -244,6 +250,9 @@ public final class StringWriter extends AppendableWriter {
      */
     @Override
     public void write(final char[] cbuf, final int off, final int length) throws NullPointerException, IndexOutOfBoundsException {
+        // Explicit range check (also the documented NullPointerException for a null cbuf). Previously the range was not
+        // checked here and any failure was left to buf.append(cbuf, off, length).
+        Objects.checkFromIndexSize(off, length, cbuf.length);
         buf.append(cbuf, off, length);
     }
 
@@ -284,7 +293,12 @@ public final class StringWriter extends AppendableWriter {
      */
     @Override
     public void write(final String str, final int off, final int length) throws IndexOutOfBoundsException {
-        buf.append(str, off, off + length);
+        // Resolve null to "null" and validate off/length before computing off + length. Previously the call was
+        // buf.append(str, off, off + length) with no explicit check: validation was left to StringBuilder and ran
+        // only after off + length (which can overflow) had been computed.
+        final CharSequence csq = str == null ? Strings.NULL : str;
+        Objects.checkFromIndexSize(off, length, csq.length());
+        buf.append(csq, off, off + length);
     }
 
     /**
@@ -305,7 +319,7 @@ public final class StringWriter extends AppendableWriter {
      * continue to be used after calling close().
      *
      * <p>This method is provided only for compatibility with the
-     * Writer interface.
+     * Writer interface.</p>
      */
     @Override
     public void close() { //NOSONAR

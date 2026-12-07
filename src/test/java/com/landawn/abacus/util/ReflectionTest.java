@@ -1134,4 +1134,307 @@ public class ReflectionTest extends TestBase {
         }
         assertEquals("boom", t.getMessage());
     }
+
+    public interface GenericConsumer<T> {
+        String accept(T value);
+    }
+
+    public static class StringAndLongConsumer implements GenericConsumer<String> {
+        @Override
+        public String accept(final String value) {
+            return "str:" + value;
+        }
+
+        public String accept(final long value) {
+            return "long:" + value;
+        }
+    }
+
+    public static class GenericBox<T> {
+        public String accept(final T value) {
+            return "generic:" + value;
+        }
+    }
+
+    public static class StringAndLongBox extends GenericBox<String> {
+        @Override
+        public String accept(final String value) {
+            return "str:" + value;
+        }
+
+        public String accept(final long value) {
+            return "long:" + value;
+        }
+    }
+
+    public static class OnlyStringBox extends GenericBox<String> {
+        @Override
+        public String accept(final String value) {
+            return "str:" + value;
+        }
+    }
+
+    public interface GenericMaker<T> {
+        Number make(T input);
+    }
+
+    public static class ObjectAndStringMaker implements GenericMaker<Object> {
+        @Override
+        public Integer make(final Object input) {
+            return 2;
+        }
+
+        public Integer make(final String input) {
+            return 1;
+        }
+    }
+
+    private static class PrivateOuter {
+        public static class PublicInner {
+            public String label = "init";
+
+            public String describe(final String suffix) {
+                return label + ":" + suffix;
+            }
+        }
+    }
+
+    @Test
+    public void testGenericBridgeMethodsDoNotPoisonPrimitiveOverloadResolution() {
+        final Reflection<StringAndLongConsumer> consumerRef = Reflection.on(new StringAndLongConsumer());
+        assertEquals("str:abc", consumerRef.invoke("accept", "abc"));
+        assertEquals("long:42", consumerRef.invoke("accept", 42));
+        assertEquals("long:7", consumerRef.invoke("accept", (short) 7));
+
+        final Reflection<StringAndLongBox> boxRef = Reflection.on(new StringAndLongBox());
+        assertEquals("str:xyz", boxRef.invoke("accept", "xyz"));
+        assertEquals("long:99", boxRef.invoke("accept", 99));
+
+        final Reflection<OnlyStringBox> onlyStringRef = Reflection.on(new OnlyStringBox());
+        assertEquals("str:ok", onlyStringRef.invoke("accept", "ok"));
+        assertThrows(RuntimeException.class, () -> onlyStringRef.invoke("accept", new Object()));
+        assertThrows(RuntimeException.class, () -> onlyStringRef.invoke("accept", 123));
+
+        final Reflection<ObjectAndStringMaker> makerRef = Reflection.on(new ObjectAndStringMaker());
+        assertEquals(Integer.valueOf(1), makerRef.invoke("make", "hi"));
+        assertEquals(Integer.valueOf(2), makerRef.invoke("make", 42));
+        assertEquals(Integer.valueOf(2), makerRef.invoke("make", new Object()));
+    }
+
+    @Test
+    public void testVisibilityBridgesJpmsTypesAndNestedInPrivateOuter() {
+        // Visibility bridges on StringBuilder (delegating to package-private AbstractStringBuilder in java.base) must remain callable.
+        final StringBuilder sb = new StringBuilder("hello");
+        final Reflection<StringBuilder> sbRef = Reflection.on(sb);
+        assertEquals(Character.valueOf('e'), sbRef.invoke("charAt", 1));
+        assertEquals(Integer.valueOf(5), sbRef.invoke("length"));
+
+        // Public constructor and methods on exported non-java.base JPMS module (java.sql).
+        final java.sql.Timestamp ts = Reflection.on(java.sql.Timestamp.class).newInstance(1000L).instance();
+        assertEquals(1000L, (long) Reflection.on(ts).<Long> invoke("getTime"));
+
+        // Public nested class inside a private enclosing class safely uses standard reflection.
+        final PrivateOuter.PublicInner inner = new PrivateOuter.PublicInner();
+        final Reflection<PrivateOuter.PublicInner> innerRef = Reflection.on(inner);
+        assertEquals("init", innerRef.get("label"));
+        innerRef.set("label", "updated");
+        assertEquals("updated:ok", innerRef.invoke("describe", "ok"));
+    }
+
+    static class PackageVisibilityBase {
+        public String format(final CharSequence value) {
+            return "base:" + value;
+        }
+
+        public CharSequence measure(final CharSequence value) {
+            return "len:" + value.length();
+        }
+    }
+
+    public static class PublicVisibilitySubWithNarrowerOverload extends PackageVisibilityBase {
+        public String format(final String value) {
+            return "sub:" + value;
+        }
+
+        public int measure(final String value) {
+            return value.length();
+        }
+    }
+
+    static class PackageGenericBase<T extends CharSequence> {
+        public String format(final T value) {
+            return "generic-base:" + value;
+        }
+    }
+
+    public static class PublicGenericOverrideSub extends PackageGenericBase<String> {
+        @Override
+        public String format(final String value) {
+            return "generic-override:" + value;
+        }
+    }
+
+    public static class PublicGenericOverloadSub extends PackageGenericBase<CharSequence> {
+        public String format(final String value) {
+            return "generic-overload:" + value;
+        }
+    }
+
+    public interface MultiLevelRoot<A> {
+        String accept(A value);
+    }
+
+    public abstract static class MultiLevelMid<B> implements MultiLevelRoot<B> {
+    }
+
+    public static class MultiLevelLeaf extends MultiLevelMid<String> {
+        @Override
+        public String accept(final String value) {
+            return "leaf:" + value;
+        }
+
+        public String accept(final long value) {
+            return "leaf-long:" + value;
+        }
+    }
+
+    public static class GenericArrayBase<T> {
+        public String accept(final T[] values) {
+            return "base-arr:" + values.length;
+        }
+    }
+
+    public static class StringArraySub extends GenericArrayBase<String> {
+        @Override
+        public String accept(final String[] values) {
+            return "str-arr:" + values.length;
+        }
+    }
+
+    @Test
+    public void testVisibilityBridgeWithNarrowerOverloadPreservesInheritedMethod() {
+        final Reflection<PublicVisibilitySubWithNarrowerOverload> subRef = Reflection.on(new PublicVisibilitySubWithNarrowerOverload());
+        assertEquals("sub:hi", subRef.invoke("format", "hi"));
+        assertEquals("base:hi", subRef.invoke("format", new StringBuilder("hi")));
+        assertEquals("sub:null", subRef.invoke("format", (Object) null));
+
+        // Unrelated return type on narrower overload must also preserve visibility bridge.
+        assertEquals(Integer.valueOf(2), subRef.invoke("measure", "hi"));
+        assertEquals("len:3", subRef.invoke("measure", new StringBuilder("hey")));
+
+        // Real generic parameter-erasure bridge on a non-public generic superclass is still suppressed.
+        final Reflection<PublicGenericOverrideSub> overrideRef = Reflection.on(new PublicGenericOverrideSub());
+        assertEquals("generic-override:hi", overrideRef.invoke("format", "hi"));
+        assertThrows(RuntimeException.class, () -> overrideRef.invoke("format", new StringBuilder("hi")));
+
+        // Visibility bridge on a non-public generic superclass whose type argument matches the erased type is preserved.
+        final Reflection<PublicGenericOverloadSub> overloadRef = Reflection.on(new PublicGenericOverloadSub());
+        assertEquals("generic-overload:hi", overloadRef.invoke("format", "hi"));
+        assertEquals("generic-base:hi", overloadRef.invoke("format", new StringBuilder("hi")));
+
+        // Multi-level generic erasure bridge and generic-array erasure bridge remain properly suppressed.
+        final Reflection<MultiLevelLeaf> leafRef = Reflection.on(new MultiLevelLeaf());
+        assertEquals("leaf:abc", leafRef.invoke("accept", "abc"));
+        assertEquals("leaf-long:42", leafRef.invoke("accept", 42));
+        assertThrows(RuntimeException.class, () -> leafRef.invoke("accept", new Object()));
+
+        final Reflection<StringArraySub> arrRef = Reflection.on(new StringArraySub());
+        assertEquals("str-arr:2", arrRef.invoke("accept", (Object) new String[] { "a", "b" }));
+        assertThrows(RuntimeException.class, () -> arrRef.invoke("accept", (Object) new Integer[] { 1, 2 }));
+    }
+
+    public interface PlainGreetInterface {
+        String greet();
+    }
+
+    interface BoundA {
+    }
+
+    interface BoundB {
+    }
+
+    static final class DualBoundItem implements BoundA, BoundB {
+    }
+
+    public static class IntersectionBase<T extends BoundA & BoundB> {
+        public String handle(final T item) {
+            return "base";
+        }
+    }
+
+    public static class IntersectionSub<U extends BoundB & BoundA> extends IntersectionBase<U> {
+        @Override
+        public String handle(final U item) {
+            return "sub";
+        }
+    }
+
+    public static class AmbiguousPrimitiveRefOverloads {
+        public String pick(final int a, final Object b) {
+            return "prim-obj";
+        }
+
+        public String pick(final Integer a, final int b) {
+            return "box-prim";
+        }
+    }
+
+    @Test
+    public void testInterfaceObjectMethodsIntersectionBridgeAndMixedOverloadAmbiguity() {
+        final PlainGreetInterface proxy = () -> "hello";
+        // Invoke Object methods via interface-typed Reflection
+        final Reflection<PlainGreetInterface> intfRef = new Reflection<>(PlainGreetInterface.class, proxy);
+        assertEquals(proxy.toString(), intfRef.invoke("toString"));
+        assertEquals(proxy.hashCode(), (Integer) intfRef.invoke("hashCode"));
+        assertEquals(Boolean.TRUE, intfRef.invoke("equals", proxy));
+
+        // Multi-bound generic override bridge suppression
+        assertEquals("sub", Reflection.on(new IntersectionSub<>()).invoke("handle", new DualBoundItem()));
+
+        // Mixed primitive/wrapper overload ambiguity must throw RuntimeException rather than picking arbitrarily
+        assertThrows(RuntimeException.class, () -> Reflection.on(new AmbiguousPrimitiveRefOverloads()).invoke("pick", Integer.valueOf(1), Integer.valueOf(2)));
+    }
+
+    public static class ThrowableParityTarget {
+        public String throwPublicError() {
+            throw new AssertionError("public-error");
+        }
+
+        private String throwPrivateError() {
+            throw new AssertionError("private-error");
+        }
+
+        public String throwPublicUndeclaredIo() {
+            throw new java.lang.reflect.UndeclaredThrowableException(new java.io.IOException("public-io"));
+        }
+
+        private String throwPrivateUndeclaredIo() {
+            throw new java.lang.reflect.UndeclaredThrowableException(new java.io.IOException("private-io"));
+        }
+    }
+
+    @Test
+    public void testInvokeErrorAndUndeclaredThrowableParityAndMayReturnNullAnnotations() throws Exception {
+        final ThrowableParityTarget target = new ThrowableParityTarget();
+
+        assertEquals("public-error", assertThrows(AssertionError.class, () -> Reflection.on(target).invoke("throwPublicError")).getMessage());
+        assertEquals("private-error", assertThrows(AssertionError.class, () -> Reflection.on(target).invoke("throwPrivateError")).getMessage());
+
+        final com.landawn.abacus.exception.UncheckedIOException pubIo = assertThrows(com.landawn.abacus.exception.UncheckedIOException.class,
+                () -> Reflection.on(target).invoke("throwPublicUndeclaredIo"));
+        assertEquals("public-io", pubIo.getCause().getMessage());
+
+        final com.landawn.abacus.exception.UncheckedIOException privIo = assertThrows(com.landawn.abacus.exception.UncheckedIOException.class,
+                () -> Reflection.on(target).invoke("throwPrivateUndeclaredIo"));
+        assertEquals("private-io", privIo.getCause().getMessage());
+
+        final com.landawn.abacus.exception.UncheckedIOException asmDirectIo = assertThrows(com.landawn.abacus.exception.UncheckedIOException.class,
+                () -> ReflectASM.on(target).invoke("throwPublicUndeclaredIo"));
+        assertEquals("public-io", asmDirectIo.getCause().getMessage());
+
+        assertTrue(Reflection.class.getMethod("get", String.class).isAnnotationPresent(com.landawn.abacus.annotation.MayReturnNull.class));
+        assertTrue(Reflection.class.getMethod("invoke", String.class, Object[].class).isAnnotationPresent(com.landawn.abacus.annotation.MayReturnNull.class));
+        assertTrue(ReflectASM.class.getMethod("get", String.class).isAnnotationPresent(com.landawn.abacus.annotation.MayReturnNull.class));
+        assertTrue(ReflectASM.class.getMethod("invoke", String.class, Object[].class).isAnnotationPresent(com.landawn.abacus.annotation.MayReturnNull.class));
+    }
 }

@@ -159,4 +159,32 @@ public class MutableFloatTest extends TestBase {
         assertTrue(MutableFloat.of(3.14f).toString().contains("3.14"));
         assertTrue(MutableFloat.of(100.0f).toString().contains("100"));
     }
+
+    @Test
+    public void testNaNPayloadsSignedZeroAndEdgeConversions() {
+        final MutableFloat canonicalNaN = MutableFloat.of(Float.NaN);
+        final MutableFloat payloadNaN = MutableFloat.of(Float.intBitsToFloat(0x7fc00001));
+        assertEquals(canonicalNaN, payloadNaN);
+        assertEquals(canonicalNaN.hashCode(), payloadNaN.hashCode());
+        assertEquals(0, canonicalNaN.compareTo(payloadNaN));
+        assertEquals(0, canonicalNaN.intValue());
+        assertEquals(0L, canonicalNaN.longValue());
+        assertEquals((byte) 0, canonicalNaN.byteValue());
+        assertEquals((short) 0, canonicalNaN.shortValue());
+
+        final MutableFloat posZero = MutableFloat.of(0.0f);
+        final MutableFloat negZero = MutableFloat.of(-0.0f);
+        assertNotEquals(posZero, negZero);
+        assertNotEquals(posZero.hashCode(), negZero.hashCode());
+        assertTrue(negZero.compareTo(posZero) < 0);
+
+        assertEquals(Integer.MAX_VALUE, MutableFloat.of(Float.POSITIVE_INFINITY).intValue());
+        assertEquals(Integer.MIN_VALUE, MutableFloat.of(Float.NEGATIVE_INFINITY).intValue());
+        assertEquals(Long.MAX_VALUE, MutableFloat.of(Float.POSITIVE_INFINITY).longValue());
+        assertEquals(Long.MIN_VALUE, MutableFloat.of(Float.NEGATIVE_INFINITY).longValue());
+
+        final MutableFloat mf = MutableFloat.of(10.5f);
+        assertThrows(IllegalArgumentException.class, () -> mf.setIf(null, 20.0f));
+        assertEquals(10.5f, mf.value());
+    }
 }

@@ -37,6 +37,7 @@ package com.landawn.abacus.util;
  * // Custom ticker for testing
  * Ticker testTicker = new Ticker() {
  *     private long time = 0;
+ *     @Override
  *     public long read() { return time += 1000000; }
  * };
  * }</pre>

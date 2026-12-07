@@ -1,6 +1,7 @@
 package com.landawn.abacus.util;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import org.junit.jupiter.api.Test;
 
@@ -38,5 +39,11 @@ public class ThreadModeTest extends TestBase {
     public void testOrdinal() {
         assertEquals(0, ThreadMode.DEFAULT.ordinal());
         assertEquals(1, ThreadMode.THREAD_POOL_EXECUTOR.ordinal());
+    }
+
+    @Test
+    public void testValueOf_invalidName() {
+        assertThrows(IllegalArgumentException.class, () -> ThreadMode.valueOf("UNKNOWN"));
+        assertThrows(NullPointerException.class, () -> ThreadMode.valueOf(null));
     }
 }

@@ -107,7 +107,7 @@ public class PrimitiveLongListTypeTest extends TestBase {
         type.serializeTo(writer, list, config);
         verify(writer).write('[');
         verify(writer).write(1L);
-        verify(writer).write(", ");
+        verify(writer).write(new char[] { ',', ' ' });
         verify(writer).write(2L);
         verify(writer).write(']');
     }

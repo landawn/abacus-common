@@ -631,6 +631,8 @@ public class NoCachingNoUpdatingTest extends NoCachingNoUpdatingTestSupport {
         assertSame(f, DisposableFloatArray.wrap(f).values());
         final double[] d = { 6 };
         assertSame(d, DisposableDoubleArray.wrap(d).values());
+        final Deque<String> dq = new ArrayDeque<>(List.of("a"));
+        assertSame(dq, DisposableDeque.wrap(dq).values());
     }
 
     @Test
@@ -641,5 +643,108 @@ public class NoCachingNoUpdatingTest extends NoCachingNoUpdatingTestSupport {
         assertFalse(e.equals("not an entry"));
         final Map.Entry<String, Integer> other = new AbstractMap.SimpleEntry<>(null, null);
         assertTrue(e.equals(other));
+    }
+
+    @Test
+    public void testDisposableArrayCreateRejectsVoidAndPrimitivesWithDistinctMessages() {
+        final IllegalArgumentException voidEx = assertThrows(IllegalArgumentException.class, () -> DisposableArray.create(void.class, 0));
+        assertEquals("'componentType' cannot be void", voidEx.getMessage());
+        assertFalse(voidEx.getMessage().contains("Disposable*Array"));
+
+        final IllegalArgumentException primEx = assertThrows(IllegalArgumentException.class, () -> DisposableArray.create(int.class, 0));
+        assertTrue(primEx.getMessage().contains("Disposable*Array"));
+    }
+
+    @Test
+    public void testDisposableArrayToArraySelfTargetEmptyAndIncompatibleTargets() {
+        final String[] empty = new String[0];
+        final String[] emptyCopy = DisposableArray.wrap(empty).toArray(empty);
+        assertNotSame(empty, emptyCopy);
+        assertEquals(0, emptyCopy.length);
+
+        final String[] scratch = { "p", "q" };
+        assertSame(scratch, DisposableArray.wrap(new String[0]).toArray(scratch));
+        assertArrayEquals(new String[] { null, "q" }, scratch);
+
+        assertThrows(ArrayStoreException.class, () -> DisposableObjArray.wrap(new Object[] { "a", 1 }).toArray(new String[0]));
+    }
+
+    @Test
+    public void testCreateZeroSharesEmptyBackingArrayWhilePreservingIndependentCopies() {
+        assertSame(N.EMPTY_OBJECT_ARRAY, DisposableObjArray.create(0).values());
+        assertSame(N.EMPTY_BOOLEAN_ARRAY, DisposableBooleanArray.create(0).values());
+        assertSame(N.EMPTY_CHAR_ARRAY, DisposableCharArray.create(0).values());
+        assertSame(N.EMPTY_BYTE_ARRAY, DisposableByteArray.create(0).values());
+        assertSame(N.EMPTY_SHORT_ARRAY, DisposableShortArray.create(0).values());
+        assertSame(N.EMPTY_INT_ARRAY, DisposableIntArray.create(0).values());
+        assertSame(N.EMPTY_LONG_ARRAY, DisposableLongArray.create(0).values());
+        assertSame(N.EMPTY_FLOAT_ARRAY, DisposableFloatArray.create(0).values());
+        assertSame(N.EMPTY_DOUBLE_ARRAY, DisposableDoubleArray.create(0).values());
+
+        assertNotSame(DisposableObjArray.create(0).copy(), DisposableObjArray.create(0).copy());
+        assertNotSame(DisposableBooleanArray.create(0).copy(), DisposableBooleanArray.create(0).copy());
+        assertNotSame(DisposableCharArray.create(0).copy(), DisposableCharArray.create(0).copy());
+        assertNotSame(DisposableByteArray.create(0).copy(), DisposableByteArray.create(0).copy());
+        assertNotSame(DisposableShortArray.create(0).copy(), DisposableShortArray.create(0).copy());
+        assertNotSame(DisposableIntArray.create(0).copy(), DisposableIntArray.create(0).copy());
+        assertNotSame(DisposableLongArray.create(0).copy(), DisposableLongArray.create(0).copy());
+        assertNotSame(DisposableFloatArray.create(0).copy(), DisposableFloatArray.create(0).copy());
+        assertNotSame(DisposableDoubleArray.create(0).copy(), DisposableDoubleArray.create(0).copy());
+
+        assertEquals("'length' cannot be negative: -1", assertThrows(IllegalArgumentException.class, () -> DisposableObjArray.create(-1)).getMessage());
+        assertEquals("'length' cannot be negative: -1", assertThrows(IllegalArgumentException.class, () -> DisposableIntArray.create(-1)).getMessage());
+        assertEquals("'length' cannot be negative: -1", assertThrows(IllegalArgumentException.class, () -> DisposableDeque.create(-1)).getMessage());
+    }
+
+    @Test
+    public void testDisposableDequeValuesAccessorPopulatesAndReusesCreatedDeque() {
+        final DisposableDeque<String> created = DisposableDeque.create(4);
+        assertEquals(0, created.size());
+
+        created.values().addLast("a");
+        created.values().addLast("b");
+        assertEquals(2, created.size());
+        assertEquals("a", created.getFirst());
+        assertEquals("b", created.getLast());
+        assertEquals(List.of("a", "b"), created.toList());
+
+        created.values().clear();
+        created.values().addFirst("reused");
+        assertEquals(1, created.size());
+        assertEquals("reused", created.getFirst());
+
+        assertNotSame(DisposableDeque.create(0).values(), DisposableDeque.create(0).values());
+    }
+
+    @Test
+    public void testDisposableDequeEmptyToListAndToSetAreMutableSnapshots() {
+        final DisposableDeque<String> empty = DisposableDeque.wrap(new ArrayDeque<>());
+        final List<String> list = empty.toList();
+        assertTrue(list.isEmpty());
+        list.add("x");
+        assertEquals(List.of("x"), list);
+        assertEquals(0, empty.size());
+
+        final Set<String> set = empty.toSet();
+        assertTrue(set.isEmpty());
+        set.add("x");
+        assertEquals(Set.of("x"), set);
+        assertEquals(0, empty.size());
+    }
+
+    @Test
+    public void testJoinTreatsNullDelimiterPrefixAndSuffixAsEmptyString() {
+        assertEquals("ab", DisposableArray.wrap(new String[] { "a", "b" }).join(null));
+        assertEquals("anullb", DisposableArray.wrap(new String[] { "a", null, "b" }).join(null, null, null));
+        assertEquals("truefalse", DisposableBooleanArray.wrap(new boolean[] { true, false }).join(null, null, null));
+        assertEquals("ab", DisposableCharArray.wrap(new char[] { 'a', 'b' }).join(null, null, null));
+        assertEquals("12", DisposableByteArray.wrap(new byte[] { 1, 2 }).join(null, null, null));
+        assertEquals("12", DisposableShortArray.wrap(new short[] { 1, 2 }).join(null, null, null));
+        assertEquals("12", DisposableIntArray.wrap(new int[] { 1, 2 }).join(null, null, null));
+        assertEquals("12", DisposableLongArray.wrap(new long[] { 1L, 2L }).join(null, null, null));
+        assertEquals("1.02.0", DisposableFloatArray.wrap(new float[] { 1.0f, 2.0f }).join(null, null, null));
+        assertEquals("1.02.0", DisposableDoubleArray.wrap(new double[] { 1.0, 2.0 }).join(null, null, null));
+        assertEquals("anullb", DisposableDeque.wrap(new java.util.LinkedList<>(Arrays.asList("a", null, "b"))).join(null, null, null));
+        assertFalse(DisposableArray.class.isAnnotationPresent(com.landawn.abacus.annotation.SuppressFBWarnings.class));
     }
 }

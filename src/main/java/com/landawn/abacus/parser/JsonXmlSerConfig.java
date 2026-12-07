@@ -493,9 +493,13 @@ public abstract class JsonXmlSerConfig<C extends JsonXmlSerConfig<C>> extends Se
     /**
      * Checks if {@code null} string values should be written as empty strings.
      *
-     * <p>See {@link #setWriteNullStringAsEmpty(boolean)} for the exact scope of this flag: JSON only,
+     * <p>See {@link #setWriteNullStringAsEmpty(boolean)} for the exact scope of this flag: in JSON,
      * {@code null} {@code String}/{@code CharSequence} bean properties that survive the exclusion strategy and
-     * {@code null} elements of typed collections/arrays - never {@code null} map values.</p>
+     * {@code null} elements of typed collections/arrays (never {@code null} map values); in XML, {@code null} elements of a typed array
+     * written as embedded JSON - a typed-array bean property or map value in both XML parsers, and a root or
+     * {@code Object}-held typed array in {@code XmlParserImpl} only ({@code AbacusXmlParserImpl} writes those element by
+     * element, a {@code null} element as {@code <e isNull="true" />}); never {@code null} bean properties, nor
+     * elements of collections.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -504,7 +508,7 @@ public abstract class JsonXmlSerConfig<C extends JsonXmlSerConfig<C>> extends Se
      * config.setWriteNullStringAsEmpty(true).isWriteNullStringAsEmpty();  // returns true
      * }</pre>
      *
-     * @return {@code true} if {@code null} string bean properties and typed string elements are written as {@code ""} in JSON, {@code false} otherwise
+     * @return {@code true} if {@code null} string slots in scope are written as {@code ""}, {@code false} otherwise
      */
     public boolean isWriteNullStringAsEmpty() {
         return writeNullStringAsEmpty;
@@ -529,8 +533,9 @@ public abstract class JsonXmlSerConfig<C extends JsonXmlSerConfig<C>> extends Se
      * {@code null} {@code CharSequence} property even when this flag is off, so the two agree on {@code ""}
      * for strings. In XML a {@code null} bean property is written as an empty element with
      * {@code isNull="true"} whatever this flag says; a {@code null} element inside a typed <i>array</i>
-     * property is still written as {@code ""}, because the array is rendered through its
-     * {@link com.landawn.abacus.type.Type}.</p>
+     * property (or map value) is still written as {@code ""}, because the array is rendered through its
+     * {@link com.landawn.abacus.type.Type}; {@code AbacusXmlParserImpl} writes a root typed array element by element,
+     * a {@code null} element as {@code <e isNull="true" />} whatever this flag says.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -557,9 +562,13 @@ public abstract class JsonXmlSerConfig<C extends JsonXmlSerConfig<C>> extends Se
     /**
      * Checks if {@code null} number values should be written as zero.
      *
-     * <p>See {@link #setWriteNullNumberAsZero(boolean)} for the exact scope of this flag: JSON only,
+     * <p>See {@link #setWriteNullNumberAsZero(boolean)} for the exact scope of this flag: in JSON,
      * {@code null} numeric bean properties that survive the exclusion strategy and {@code null} elements of
-     * typed collections/arrays - never {@code null} map values.</p>
+     * typed collections/arrays (never {@code null} map values); in XML, {@code null} elements of a typed array
+     * written as embedded JSON - a typed-array bean property or map value in both XML parsers, and a root or
+     * {@code Object}-held typed array in {@code XmlParserImpl} only ({@code AbacusXmlParserImpl} writes those element by
+     * element, a {@code null} element as {@code <e isNull="true" />}); never {@code null} bean properties, nor
+     * elements of collections.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -568,7 +577,7 @@ public abstract class JsonXmlSerConfig<C extends JsonXmlSerConfig<C>> extends Se
      * config.setWriteNullNumberAsZero(true).isWriteNullNumberAsZero();  // returns true
      * }</pre>
      *
-     * @return {@code true} if {@code null} numeric bean properties and typed numeric elements are written as zero in JSON, {@code false} otherwise
+     * @return {@code true} if {@code null} numeric slots in scope are written as zero, {@code false} otherwise
      */
     public boolean isWriteNullNumberAsZero() {
         return writeNullNumberAsZero;
@@ -594,8 +603,9 @@ public abstract class JsonXmlSerConfig<C extends JsonXmlSerConfig<C>> extends Se
      * this flag: a numeric slot has no empty form, so a {@code null} number property is still written as
      * {@code 0} when both are on. In XML a {@code null} bean property is written as an empty element with
      * {@code isNull="true"} whatever this flag says; a {@code null} element inside a typed <i>array</i>
-     * property is still written as {@code 0}, because the array is rendered through its
-     * {@link com.landawn.abacus.type.Type}.</p>
+     * property (or map value) is still written as {@code 0}, because the array is rendered through its
+     * {@link com.landawn.abacus.type.Type}; {@code AbacusXmlParserImpl} writes a root typed array element by element,
+     * a {@code null} element as {@code <e isNull="true" />} whatever this flag says.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -622,9 +632,13 @@ public abstract class JsonXmlSerConfig<C extends JsonXmlSerConfig<C>> extends Se
     /**
      * Checks if {@code null} boolean values should be written as {@code false}.
      *
-     * <p>See {@link #setWriteNullBooleanAsFalse(boolean)} for the exact scope of this flag: JSON only,
+     * <p>See {@link #setWriteNullBooleanAsFalse(boolean)} for the exact scope of this flag: in JSON,
      * {@code null} {@code Boolean} bean properties that survive the exclusion strategy and {@code null} elements
-     * of typed collections/arrays - never {@code null} map values.</p>
+     * of typed collections/arrays (never {@code null} map values); in XML, {@code null} elements of a typed array
+     * written as embedded JSON - a typed-array bean property or map value in both XML parsers, and a root or
+     * {@code Object}-held typed array in {@code XmlParserImpl} only ({@code AbacusXmlParserImpl} writes those element by
+     * element, a {@code null} element as {@code <e isNull="true" />}); never {@code null} bean properties, nor
+     * elements of collections.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -633,7 +647,7 @@ public abstract class JsonXmlSerConfig<C extends JsonXmlSerConfig<C>> extends Se
      * config.setWriteNullBooleanAsFalse(true).isWriteNullBooleanAsFalse();  // returns true
      * }</pre>
      *
-     * @return {@code true} if {@code null} boolean bean properties and typed boolean elements are written as {@code false} in JSON, {@code false} otherwise
+     * @return {@code true} if {@code null} boolean slots in scope are written as {@code false}, {@code false} otherwise
      */
     public boolean isWriteNullBooleanAsFalse() {
         return writeNullBooleanAsFalse;
@@ -658,8 +672,9 @@ public abstract class JsonXmlSerConfig<C extends JsonXmlSerConfig<C>> extends Se
      * this flag: a {@code Boolean} slot has no empty form, so a {@code null} boolean property is still written
      * as {@code false} when both are on. In XML a {@code null} bean property is written as an empty element
      * with {@code isNull="true"} whatever this flag says; a {@code null} element inside a typed <i>array</i>
-     * property is still written as {@code false}, because the array is rendered through its
-     * {@link com.landawn.abacus.type.Type}.</p>
+     * property (or map value) is still written as {@code false}, because the array is rendered through its
+     * {@link com.landawn.abacus.type.Type}; {@code AbacusXmlParserImpl} writes a root typed array element by element,
+     * a {@code null} element as {@code <e isNull="true" />} whatever this flag says.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -803,6 +818,72 @@ public abstract class JsonXmlSerConfig<C extends JsonXmlSerConfig<C>> extends Se
      */
     static String quotationToString(final char quotation) {
         return quotation == SK.CHAR_ZERO ? "\\u0000" : String.valueOf(quotation);
+    }
+
+    /**
+     * Computes a hash code for this configuration based on all inherited and declared settings.
+     *
+     * @return a hash code value for this configuration
+     */
+    @Override
+    public int hashCode() {
+        int h = super.hashCode();
+        h = 31 * h + N.hashCode(charQuotation);
+        h = 31 * h + N.hashCode(stringQuotation);
+        h = 31 * h + N.hashCode(dateTimeFormat);
+        h = 31 * h + N.hashCode(prettyFormat);
+        h = 31 * h + N.hashCode(writeLongAsString);
+        h = 31 * h + N.hashCode(writeNullStringAsEmpty);
+        h = 31 * h + N.hashCode(writeNullNumberAsZero);
+        h = 31 * h + N.hashCode(writeNullBooleanAsFalse);
+        h = 31 * h + N.hashCode(writeBigDecimalAsPlain);
+        h = 31 * h + N.hashCode(failOnEmptyBean);
+        h = 31 * h + N.hashCode(circularReferenceSupported);
+        h = 31 * h + N.hashCode(indentation);
+        return 31 * h + N.hashCode(propNamingPolicy);
+    }
+
+    /**
+     * Determines whether this configuration is equal to another object.
+     * Two configurations are equal when they have the exact same runtime class and matching settings.
+     *
+     * @param obj the object to compare with
+     * @return {@code true} if equal, {@code false} otherwise
+     */
+    @Override
+    public boolean equals(final Object obj) {
+        if (this == obj) {
+            return true;
+        }
+
+        if (!super.equals(obj)) {
+            return false;
+        }
+
+        final JsonXmlSerConfig<?> other = (JsonXmlSerConfig<?>) obj;
+        return charQuotation == other.charQuotation && stringQuotation == other.stringQuotation && N.equals(dateTimeFormat, other.dateTimeFormat)
+                && prettyFormat == other.prettyFormat && writeLongAsString == other.writeLongAsString && writeNullStringAsEmpty == other.writeNullStringAsEmpty
+                && writeNullNumberAsZero == other.writeNullNumberAsZero && writeNullBooleanAsFalse == other.writeNullBooleanAsFalse
+                && writeBigDecimalAsPlain == other.writeBigDecimalAsPlain && failOnEmptyBean == other.failOnEmptyBean
+                && circularReferenceSupported == other.circularReferenceSupported && N.equals(indentation, other.indentation)
+                && N.equals(propNamingPolicy, other.propNamingPolicy);
+    }
+
+    /**
+     * Returns a string representation of this configuration.
+     *
+     * @return a string representation of all configuration settings
+     */
+    @Override
+    public String toString() {
+        return "{ignoredPropNames=" + N.toString(getIgnoredPropNames()) + ", charQuotation=" + quotationToString(charQuotation) + ", stringQuotation="
+                + quotationToString(stringQuotation) + ", dateTimeFormat=" + N.toString(dateTimeFormat) + ", exclusion=" + N.toString(exclusion)
+                + ", skipTransientField=" + N.toString(skipTransientField) + ", prettyFormat=" + N.toString(prettyFormat) + ", writeLongAsString="
+                + N.toString(writeLongAsString) + ", writeNullStringAsEmpty=" + N.toString(writeNullStringAsEmpty) + ", writeNullNumberAsZero="
+                + N.toString(writeNullNumberAsZero) + ", writeNullBooleanAsFalse=" + N.toString(writeNullBooleanAsFalse) + ", writeBigDecimalAsPlain="
+                + N.toString(writeBigDecimalAsPlain) + ", failOnEmptyBean=" + N.toString(failOnEmptyBean) + ", circularReferenceSupported="
+                + N.toString(circularReferenceSupported) + ", indentation=" + N.toString(indentation) + ", propNamingPolicy=" + N.toString(propNamingPolicy)
+                + "}";
     }
 
 }

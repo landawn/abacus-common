@@ -2605,4 +2605,420 @@ public class ShortListTest extends ShortListTestSupport {
     public void testReplaceAllOnEmptyList() {
         assertEquals(0, new ShortList().replaceAll((short) 1, (short) 2));
     }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testEmptyBackingArrayReuse() throws Exception {
+        assertSame(N.EMPTY_SHORT_ARRAY, ShortList.random(0).internalArray());
+        assertThrows(NegativeArraySizeException.class, () -> ShortList.random(-1));
+
+        final ShortList trimmedEmpty = new ShortList(16);
+        trimmedEmpty.trimToSize();
+        assertSame(N.EMPTY_SHORT_ARRAY, trimmedEmpty.internalArray());
+
+        final java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+        try (java.io.ObjectOutputStream oos = new java.io.ObjectOutputStream(baos)) {
+            oos.writeObject(new ShortList(8));
+        }
+        final ShortList deserialized;
+        try (java.io.ObjectInputStream ois = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(baos.toByteArray()))) {
+            deserialized = (ShortList) ois.readObject();
+        }
+        assertSame(N.EMPTY_SHORT_ARRAY, deserialized.internalArray());
+
+        final ShortList empty = new ShortList();
+        assertSame(N.EMPTY_INT_ARRAY, empty.toIntList().internalArray());
+    }
+
+    @Test
+    public void testReplaceAllSameValueCountOnly() {
+        final ShortList target = ShortList.of((short) 1, (short) 2, (short) 2, (short) 3, (short) 2);
+        assertEquals(3, target.replaceAll((short) 2, (short) 2));
+        assertEquals(0, target.replaceAll((short) 9, (short) 9));
+        assertEquals(ShortList.of((short) 1, (short) 2, (short) 2, (short) 3, (short) 2), target);
+    }
+
+    @Test
+    public void testDisjointSizeSymmetry() {
+        // Linear-scan branch (min size <= 3)
+        final ShortList small = ShortList.of((short) 7, (short) 8);
+        final ShortList largeDisjoint = ShortList.range((short) 10, (short) 200);
+        final ShortList largeOverlap = ShortList.range((short) 5, (short) 200);
+
+        assertTrue(small.disjoint(largeDisjoint));
+        assertTrue(largeDisjoint.disjoint(small));
+        assertFalse(small.disjoint(largeOverlap));
+        assertFalse(largeOverlap.disjoint(small));
+
+        // Hash-set branch (3 < smaller.size <= 64, max size > 9)
+        final ShortList medium = ShortList.of((short) 1000, (short) 1001, (short) 1002, (short) 1003);
+        assertTrue(medium.disjoint(largeDisjoint));
+        assertTrue(largeDisjoint.disjoint(medium));
+
+        final ShortList mediumOverlap = ShortList.of((short) 1000, (short) 1001, (short) 1002, (short) 15);
+        assertFalse(mediumOverlap.disjoint(largeDisjoint));
+        assertFalse(largeDisjoint.disjoint(mediumOverlap));
+
+        // Bit-set branch (smaller.size > 64)
+        final ShortList bigA = ShortList.range((short) -500, (short) -400);
+        final ShortList bigBDisjoint = ShortList.range((short) 100, (short) 400);
+        final ShortList bigBOverlap = ShortList.range((short) -405, (short) 400);
+        assertTrue(bigA.disjoint(bigBDisjoint));
+        assertTrue(bigBDisjoint.disjoint(bigA));
+        assertFalse(bigA.disjoint(bigBOverlap));
+        assertFalse(bigBOverlap.disjoint(bigA));
+    }
+
+    @Test
+    public void testSwapSameAndDistinctIndices() {
+        final ShortList target = ShortList.of((short) 10, (short) 20, (short) 30);
+        target.swap(1, 1);
+        assertEquals(ShortList.of((short) 10, (short) 20, (short) 30), target);
+
+        target.swap(0, 2);
+        assertEquals(ShortList.of((short) 30, (short) 20, (short) 10), target);
+
+        assertThrows(IndexOutOfBoundsException.class, () -> target.swap(-1, 0));
+        assertThrows(IndexOutOfBoundsException.class, () -> target.swap(0, 3));
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testRemoveLastClearsSlotAndPops() {
+        final ShortList target = ShortList.of((short) 4, (short) 5, (short) 6);
+        final short[] raw = target.internalArray();
+        assertEquals((short) 6, target.removeLast());
+        assertEquals(2, target.size());
+        assertEquals((short) 0, raw[2]);
+        assertEquals((short) 5, target.removeLast());
+        assertEquals((short) 4, target.removeLast());
+        assertTrue(target.isEmpty());
+        assertThrows(NoSuchElementException.class, target::removeLast);
+    }
+
+    // disjoint picks linear scan / hash set / bit set from both sizes (bit set once the smaller side has more
+    // than 64 elements or the larger side more than 256). Every path must give the brute-force answer, in both
+    // call orders, for sizes on each side of those thresholds.
+    @Test
+    public void testDisjointMatchesBruteForceAroundThresholds() {
+        final int[] smallSizes = { 1, 3, 4, 10, 63, 64, 65, 66 };
+        final int[] largeSizes = { 9, 10, 64, 65, 255, 256, 257, 300, 1000 };
+
+        for (final int smallSize : smallSizes) {
+            for (final int largeSize : largeSizes) {
+                if (smallSize > largeSize) {
+                    continue;
+                }
+
+                // Negative, cached-box and out-of-cache values; 3 * i - 200 stays within [-200, 2797].
+                final short[] large = new short[largeSize];
+                for (int i = 0; i < largeSize; i++) {
+                    large[i] = (short) (3 * i - 200);
+                }
+
+                // No common element: values of the form 3 * k - 199 never equal 3 * i - 200.
+                final short[] disjointSmall = new short[smallSize];
+                for (int i = 0; i < smallSize; i++) {
+                    disjointSmall[i] = (short) (3 * (i * 7 % 900) - 199);
+                }
+                assertDisjointBothOrders(disjointSmall, large, "disjoint " + smallSize + "/" + largeSize);
+
+                // Exactly one common element, at the first, the last and a middle position of the large list.
+                for (final int hitIndex : new int[] { 0, largeSize - 1, largeSize / 2 }) {
+                    for (final int slot : new int[] { 0, smallSize - 1 }) {
+                        final short[] overlapSmall = disjointSmall.clone();
+                        overlapSmall[slot] = large[hitIndex];
+                        assertDisjointBothOrders(overlapSmall, large, "overlap " + smallSize + "/" + largeSize + " hit=" + hitIndex + " slot=" + slot);
+                    }
+                }
+
+                // Duplicates on the small side only.
+                final short[] duplicatedSmall = new short[smallSize];
+                N.fill(duplicatedSmall, (short) -199);
+                assertDisjointBothOrders(duplicatedSmall, large, "duplicates " + smallSize + "/" + largeSize);
+            }
+        }
+
+        // Extreme values on the bit-set path for the "large list vs small list" shape.
+        final short[] extremes = { Short.MIN_VALUE, Short.MAX_VALUE, -1, 0, 1 };
+        final short[] wide = new short[2000];
+        for (int i = 0; i < wide.length; i++) {
+            wide[i] = (short) (i * 31 + 2);
+        }
+        assertDisjointBothOrders(extremes, wide, "extremes");
+        wide[1999] = Short.MIN_VALUE;
+        assertDisjointBothOrders(extremes, wide, "extremes overlap MIN_VALUE");
+        wide[1999] = Short.MAX_VALUE;
+        assertDisjointBothOrders(extremes, wide, "extremes overlap MAX_VALUE");
+    }
+
+    private static void assertDisjointBothOrders(final short[] a, final short[] b, final String message) {
+        boolean expected = true;
+
+        outer: for (final short x : a) {
+            for (final short y : b) {
+                if (x == y) {
+                    expected = false;
+                    break outer;
+                }
+            }
+        }
+
+        final ShortList listA = ShortList.of(a.clone());
+        final ShortList listB = ShortList.of(b.clone());
+
+        assertEquals(expected, listA.disjoint(listB), message + " (small.disjoint(large))");
+        assertEquals(expected, listB.disjoint(listA), message + " (large.disjoint(small))");
+        assertEquals(expected, listA.disjoint(b), message + " (small.disjoint(large[]))");
+        assertEquals(expected, listB.disjoint(a), message + " (large.disjoint(small[]))");
+        // disjoint never modifies either operand.
+        assertArrayEquals(a, listA.toArray(), message);
+        assertArrayEquals(b, listB.toArray(), message);
+    }
+
+    @Test
+    public void testRemoveAllOccurrences_EarlyExitEdgeCases() {
+        final ShortList absent = ShortList.of((short) 1, (short) 1, (short) 1);
+        assertFalse(absent.removeAllOccurrences((short) 2));
+        assertArrayEquals(new short[] { (short) 1, (short) 1, (short) 1 }, absent.toArray());
+
+        final ShortList prefixKept = ShortList.of((short) 1, (short) 1, (short) 2, (short) 3, (short) 2);
+        assertTrue(prefixKept.removeAllOccurrences((short) 2));
+        assertArrayEquals(new short[] { (short) 1, (short) 1, (short) 3 }, prefixKept.toArray());
+
+        final ShortList allRemoved = ShortList.of((short) 2, (short) 2);
+        assertTrue(allRemoved.removeAllOccurrences((short) 2));
+        assertTrue(allRemoved.isEmpty());
+
+        assertFalse(new ShortList().removeAllOccurrences((short) 2));
+    }
+
+    @Test
+    public void testRemoveAllAndRetainAll_EmptyReceiverOrArgumentEarlyExit() {
+        // Empty receiver with a non-empty argument: batchRemove returns 0 before looking at the argument.
+        final ShortList empty = new ShortList();
+        assertFalse(empty.removeAll(ShortList.of((short) 1, (short) 2)));
+        assertFalse(empty.retainAll(ShortList.of((short) 1, (short) 2)));
+        assertFalse(empty.removeAll(new short[] { (short) 1, (short) 2 }));
+        assertFalse(empty.retainAll(new short[] { (short) 1, (short) 2 }));
+        assertFalse(empty.removeAll(empty));
+        assertFalse(empty.retainAll(empty));
+        assertFalse(empty.removeAll((ShortList) null));
+        assertFalse(empty.retainAll((ShortList) null));
+        assertFalse(empty.removeAll((short[]) null));
+        assertFalse(empty.retainAll((short[]) null));
+        assertTrue(empty.isEmpty());
+        empty.add((short) 1);
+        assertArrayEquals(new short[] { (short) 1 }, empty.toArray());
+
+        // Empty or null argument: removeAll leaves the list unchanged; retainAll removes every element.
+        final ShortList list = ShortList.of((short) 1, (short) 2, (short) 2);
+        assertFalse(list.removeAll(new ShortList()));
+        assertFalse(list.removeAll((ShortList) null));
+        assertFalse(list.removeAll(new short[0]));
+        assertFalse(list.removeAll((short[]) null));
+        assertArrayEquals(new short[] { (short) 1, (short) 2, (short) 2 }, list.toArray());
+
+        assertTrue(list.retainAll(new ShortList()));
+        assertTrue(list.isEmpty());
+        assertFalse(list.retainAll(new ShortList()));
+
+        assertTrue(ShortList.of((short) 1, (short) 2).retainAll((ShortList) null));
+        assertTrue(ShortList.of((short) 1, (short) 2).retainAll(new short[0]));
+        assertTrue(ShortList.of((short) 1, (short) 2).retainAll((short[]) null));
+
+        final ShortList cleared = ShortList.of((short) 1, (short) 2);
+        assertTrue(cleared.retainAll(new short[0]));
+        assertEquals(0, cleared.size());
+        cleared.add((short) 2);
+        assertArrayEquals(new short[] { (short) 2 }, cleared.toArray());
+    }
+
+    @Test
+    public void testSelfReferenceAndIntKeySetMediumPaths() {
+        final ShortList self = ShortList.of((short) -500, Short.MIN_VALUE, Short.MAX_VALUE, (short) -500);
+        assertFalse(self.disjoint(self));
+        assertFalse(self.retainAll(self));
+        assertArrayEquals(new short[] { -500, Short.MIN_VALUE, Short.MAX_VALUE, -500 }, self.toArray());
+        assertTrue(self.removeAll(self));
+        assertTrue(self.isEmpty());
+        assertFalse(self.removeAll(self));
+        assertTrue(self.disjoint(self));
+
+        // Exercise medium-size unboxed N.IntKeySet path with values outside [-128, 127].
+        final ShortList larger = new ShortList(24);
+        for (int i = 0; i < 20; i++) {
+            larger.add((short) (-1000 + i * 100));
+        }
+        final ShortList subset = ShortList.of((short) -1000, (short) -500, (short) 0, (short) 400, (short) 900);
+        final ShortList disjointMedium = ShortList.of((short) 2001, (short) -2001, Short.MIN_VALUE, Short.MAX_VALUE);
+
+        assertFalse(larger.disjoint(subset));
+        assertFalse(subset.disjoint(larger));
+        assertTrue(larger.disjoint(disjointMedium));
+        assertTrue(disjointMedium.disjoint(larger));
+
+        final ShortList toRemove = larger.copy();
+        assertTrue(toRemove.removeAll(subset));
+        assertEquals(15, toRemove.size());
+        assertTrue(toRemove.disjoint(subset));
+
+        final ShortList toRetain = larger.copy();
+        assertTrue(toRetain.retainAll(subset));
+        assertArrayEquals(subset.toArray(), toRetain.toArray());
+    }
+
+    @Test
+    public void testAddAllReplaceRangeGrowthAndSinglePassSplit() {
+        final ShortList grownViaList = new ShortList(2);
+        grownViaList.add((short) 10);
+        grownViaList.add((short) 90);
+        assertTrue(grownViaList.addAll(1, ShortList.of((short) 20, (short) 30, (short) 40, (short) 50)));
+        assertArrayEquals(new short[] { 10, 20, 30, 40, 50, 90 }, grownViaList.toArray());
+
+        final ShortList grownViaArray = new ShortList(2);
+        grownViaArray.add((short) -1);
+        grownViaArray.add((short) -5);
+        assertTrue(grownViaArray.addAll(1, new short[] { -2, -3, -4 }));
+        assertArrayEquals(new short[] { -1, -2, -3, -4, -5 }, grownViaArray.toArray());
+
+        final ShortList replacedList = new ShortList(3);
+        replacedList.add((short) 1);
+        replacedList.add((short) 2);
+        replacedList.add((short) 3);
+        replacedList.replaceRange(1, 2, ShortList.of((short) 100, (short) 200, (short) 300, (short) 400));
+        assertArrayEquals(new short[] { 1, 100, 200, 300, 400, 3 }, replacedList.toArray());
+
+        final ShortList replacedArray = new ShortList(3);
+        replacedArray.add((short) 5);
+        replacedArray.add((short) 6);
+        replacedArray.add((short) 7);
+        replacedArray.replaceRange(0, 2, new short[] { -10, -20, -30, -40, -50 });
+        assertArrayEquals(new short[] { -10, -20, -30, -40, -50, 7 }, replacedArray.toArray());
+
+        final ShortList toSplit = ShortList.of((short) 1, (short) 2, (short) 3, (short) 4, (short) 5, (short) 6, (short) 7);
+        assertThrows(IllegalArgumentException.class, () -> toSplit.split(0, 5, 0));
+        assertTrue(toSplit.split(4, 4, 2).isEmpty());
+
+        final List<ShortList> chunks = toSplit.split(1, 6, 2);
+        assertEquals(3, chunks.size());
+        assertArrayEquals(new short[] { 2, 3 }, chunks.get(0).toArray());
+        assertArrayEquals(new short[] { 4, 5 }, chunks.get(1).toArray());
+        assertArrayEquals(new short[] { 6 }, chunks.get(2).toArray());
+    }
+
+    @Test
+    public void testToSetBitsetAndToMultisetCountTable() {
+        final ShortList small = ShortList.of(Short.MIN_VALUE, (short) -1, (short) 0, Short.MAX_VALUE, (short) -1);
+        assertEquals(java.util.Set.of(Short.MIN_VALUE, (short) -1, (short) 0, Short.MAX_VALUE), small.toSet(0, small.size()));
+
+        final ShortList largeForSet = new ShortList(160);
+        largeForSet.add((short) 9999);
+        for (int i = 0; i < 150; i++) {
+            largeForSet.add((short) (-300 + (i % 6) * 100));
+        }
+        largeForSet.add((short) -9999);
+        final java.util.Set<Short> subSet = largeForSet.toSet(1, 151);
+        assertEquals(6, subSet.size());
+        assertFalse(subSet.contains((short) 9999));
+        assertFalse(subSet.contains((short) -9999));
+
+        final short[] allShorts = new short[65536];
+        for (int i = 0; i < 65536; i++) {
+            allShorts[i] = (short) (i - 32768);
+        }
+        final ShortList fullDomain = new ShortList(65540);
+        fullDomain.addAll(allShorts);
+        fullDomain.add(Short.MIN_VALUE);
+        fullDomain.add(Short.MAX_VALUE);
+        assertEquals(65536, fullDomain.toSet(0, fullDomain.size()).size());
+
+        // toMultiset: len > 1024 subrange preserving first-seen distinct order including negative values
+        final ShortList msSource = new ShortList(1100);
+        msSource.add((short) 7777);
+        for (int i = 0; i < 1050; i++) {
+            final int mod = i % 3;
+            msSource.add(mod == 0 ? Short.MIN_VALUE : (mod == 1 ? (short) -1 : Short.MAX_VALUE));
+        }
+        msSource.add((short) 0);
+        msSource.add((short) -7777);
+
+        final Multiset<Short> ms = msSource.toMultiset(1, 1052, cap -> new Multiset<>(new java.util.LinkedHashMap<>(cap)));
+        assertEquals(List.of(Short.MIN_VALUE, (short) -1, Short.MAX_VALUE, (short) 0), new ArrayList<>(ms.elementSet()));
+        assertEquals(350, ms.getCount(Short.MIN_VALUE));
+        assertEquals(350, ms.getCount((short) -1));
+        assertEquals(350, ms.getCount(Short.MAX_VALUE));
+        assertEquals(1, ms.getCount((short) 0));
+        assertEquals(0, ms.getCount((short) 7777));
+        assertEquals(0, ms.getCount((short) -7777));
+    }
+
+    @Test
+    public void testToMultisetWithSuppliedIdentityMultisetAddsEveryElementPastTheBatchThreshold() {
+        // 777 is outside the box cache, so every element boxes to a distinct instance: an identity-keyed multiset holds one
+        // key per element whatever the length (it used to collapse into one key past 1,024 elements).
+        for (final int n : new int[] { 1024, 1025, 5000 }) {
+            final short[] a = new short[n];
+            java.util.Arrays.fill(a, (short) 777);
+            final com.landawn.abacus.util.Multiset<Short> ms = ShortList.of(a)
+                    .toMultiset(len -> new com.landawn.abacus.util.Multiset<>(java.util.IdentityHashMap.class));
+            assertEquals(n, ms.countOfDistinctElements(), "n=" + n);
+            assertEquals(n, ms.size(), "n=" + n);
+        }
+
+        // The default multiset still groups by value.
+        final short[] a = new short[5000];
+        java.util.Arrays.fill(a, (short) 777);
+        assertEquals(1, ShortList.of(a).toMultiset().countOfDistinctElements());
+        assertEquals(5000, ShortList.of(a).toMultiset().count(Short.valueOf((short) 777)));
+    }
+
+    // Review 2026-11-28: toMultiset() and toMultiset(int, int) pass one shared default supplier, which the 3-arg overload
+    // recognises, so the batched-count path is reachable (a fresh lambda per call never matched IntFunctions.ofMultiset()).
+    @Test
+    public void testToMultisetDefaultSupplierIsSharedAndBatchedCountsMatchPerElementAdds() {
+        final ShortList list = new ShortList();
+        org.junit.jupiter.api.Assertions.assertTrue(ShortList.isDefaultMultisetSupplier(list.createMultisetSupplier()));
+        org.junit.jupiter.api.Assertions.assertTrue(ShortList.isDefaultMultisetSupplier(IntFunctions.ofMultiset()));
+        org.junit.jupiter.api.Assertions.assertFalse(ShortList.isDefaultMultisetSupplier(size -> N.newMultiset(Math.min(size, 65536))));
+        assertSame(list.createMultisetSupplier(), list.createMultisetSupplier());
+        assertSame(list.createMultisetSupplier(), new ShortList().createMultisetSupplier());
+
+        final java.util.Random random = new java.util.Random(20261128);
+        final short[] a = new short[6000];
+        for (int i = 0; i < a.length; i++) {
+            a[i] = (short) (i % 7 == 0 ? Short.MIN_VALUE + random.nextInt(3) : random.nextInt(600) - 300);
+        }
+        a[0] = Short.MAX_VALUE;
+        a[a.length - 1] = -1;
+        final ShortList big = ShortList.of(a);
+
+        for (final int[] range : new int[][] { { 0, a.length }, { 37, a.length - 11 }, { 100, 1125 }, { 100, 1124 } }) {
+            // Same capacity as the default supplier (HashMap-backed iteration order depends on it), but a different
+            // supplier instance, so this one takes the per-element path.
+            final Multiset<Short> perElement = big.toMultiset(range[0], range[1], size -> N.newMultiset(Math.min(size, 65536)));
+            final Multiset<Short> batched = range[0] == 0 && range[1] == a.length ? big.toMultiset() : big.toMultiset(range[0], range[1]);
+            final Multiset<Short> ofMultiset = big.toMultiset(range[0], range[1], IntFunctions.ofMultiset());
+
+            assertEquals(perElement, batched, java.util.Arrays.toString(range));
+            assertEquals(perElement, ofMultiset, java.util.Arrays.toString(range));
+            assertEquals(new java.util.ArrayList<>(perElement.elementSet()), new java.util.ArrayList<>(batched.elementSet()), "iteration order");
+            assertEquals(range[1] - range[0], batched.sumOfOccurrences());
+        }
+    }
+
+    @Test
+    public void testContainsAllLargeProbedSideUsesPresenceBits() {
+        final ShortList smallSet = ShortList.of(Short.MIN_VALUE, (short) -1, (short) 0, (short) 7, Short.MAX_VALUE);
+        final ShortList largeProbed = new ShortList(300);
+        for (int i = 0; i < 300; i++) {
+            largeProbed.add(smallSet.get(i % smallSet.size()));
+        }
+        assertTrue(smallSet.containsAll(largeProbed));
+        assertTrue(smallSet.containsAll(largeProbed.toArray()));
+
+        largeProbed.set(299, (short) 42);
+        assertFalse(smallSet.containsAll(largeProbed));
+        assertFalse(smallSet.containsAll(largeProbed.toArray()));
+    }
 }

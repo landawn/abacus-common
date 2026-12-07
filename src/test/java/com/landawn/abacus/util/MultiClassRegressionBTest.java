@@ -27,8 +27,8 @@ import com.landawn.abacus.TestBase;
  *   <li>{@code copyOfRange(..., step)} rejects an out-of-range {@code fromIndex} for a descending range instead of
  *       silently clamping it and returning a shorter result,</li>
  *   <li>{@code mutabilityOf} classifies containers without changing their contents or invalidating iterators,</li>
- *   <li>{@code reverse}/{@code rotate}/{@code shuffle} on a non-{@code List} {@code Collection} restore the original
- *       content when re-populating fails, rather than leaving the collection emptied,</li>
+ *   <li>{@code reverse}/{@code rotate}/{@code shuffle} on a non-{@code List} {@code Collection} propagate a
+ *       re-population failure without restoring the original content (the rollback was removed 2026-11-27),</li>
  *   <li>{@code format(String, Object...)} returns its pooled buffer even when an argument's {@code toString()} throws,</li>
  *   <li>{@code getDescendingIteratorIfPossible} finds an inherited {@code descendingIterator()}.</li>
  * </ul>
@@ -188,9 +188,13 @@ public class MultiClassRegressionBTest extends TestBase {
         Assertions.assertEquals(Mutability.KNOWN_MUTABLE, CommonUtil.mutabilityOf(new java.util.TreeMap<>()));
     }
 
-    // ------------------------------------------------------------------ reverse/rotate/shuffle rollback
+    // ------------------------------------------------------------------ reverse/rotate/shuffle: no rollback
 
-    /** A non-{@code List} collection whose {@code add} fails once, {@code failAfter} successful adds in. */
+    /**
+     * A non-{@code List} collection whose {@code add} fails once, {@code failAfter} successful adds in. It is not one of
+     * the exact classes {@code mutabilityOf} knows, so {@code replaceElements} first probes it with {@code add}: that
+     * probe is the first of the counted adds.
+     */
     private static final class FailOnceSet<T> extends LinkedHashSet<T> {
         private static final long serialVersionUID = 1L;
 
@@ -209,7 +213,7 @@ public class MultiClassRegressionBTest extends TestBase {
         @Override
         public boolean add(final T e) {
             if (failAfter == 0) {
-                failAfter = -1; // fail exactly once so the rollback itself can succeed
+                failAfter = -1; // fail exactly once
                 throw new IllegalStateException("rejected: " + e);
             }
 
@@ -222,41 +226,47 @@ public class MultiClassRegressionBTest extends TestBase {
     }
 
     @Test
-    public void testReverseCollection_restoresContentWhenRepopulationFails() {
+    public void testReverseCollection_doesNotRestoreContentWhenRepopulationFails() {
+        // probe add("a") + re-add "c" succeed, re-adding "b" fails: only the re-added prefix of [c, b, a] is left
         final FailOnceSet<String> set = new FailOnceSet<>(Arrays.asList("a", "b", "c"));
         set.armAfter(2);
 
         Assertions.assertThrows(IllegalStateException.class, () -> CommonUtil.reverse(set));
-        Assertions.assertEquals(Arrays.asList("a", "b", "c"), new ArrayList<>(set));
+        Assertions.assertEquals(Arrays.asList("c"), new ArrayList<>(set));
     }
 
     @Test
-    public void testRotateCollection_restoresContentWhenRepopulationFails() {
+    public void testRotateCollection_doesNotRestoreContentWhenRepopulationFails() {
+        // rotated order is [c, a, b]: probe + "c" succeed, "a" fails
         final FailOnceSet<String> set = new FailOnceSet<>(Arrays.asList("a", "b", "c"));
         set.armAfter(2);
 
         Assertions.assertThrows(IllegalStateException.class, () -> CommonUtil.rotate(set, 1));
-        Assertions.assertEquals(Arrays.asList("a", "b", "c"), new ArrayList<>(set));
+        Assertions.assertEquals(Arrays.asList("c"), new ArrayList<>(set));
     }
 
     @Test
-    public void testShuffleCollection_restoresContentWhenRepopulationFails() {
+    public void testShuffleCollection_doesNotRestoreContentWhenRepopulationFails() {
+        // probe + the first shuffled element succeed, the second fails: exactly one original element is left
         final FailOnceSet<String> set = new FailOnceSet<>(Arrays.asList("a", "b", "c"));
         set.armAfter(2);
 
         Assertions.assertThrows(IllegalStateException.class, () -> CommonUtil.shuffle(set));
-        Assertions.assertEquals(Arrays.asList("a", "b", "c"), new ArrayList<>(set));
+        Assertions.assertEquals(1, set.size());
+        Assertions.assertTrue(Arrays.asList("a", "b", "c").containsAll(set));
 
         final FailOnceSet<String> set2 = new FailOnceSet<>(Arrays.asList("a", "b", "c"));
         set2.armAfter(2);
 
         Assertions.assertThrows(IllegalStateException.class, () -> CommonUtil.shuffle(set2, new Random(1)));
-        Assertions.assertEquals(Arrays.asList("a", "b", "c"), new ArrayList<>(set2));
+        Assertions.assertEquals(1, set2.size());
+        Assertions.assertTrue(Arrays.asList("a", "b", "c").containsAll(set2));
     }
 
     @Test
-    public void testReverseCollection_restoreFailureIsSuppressedOntoTheOriginal() {
-        // When the rollback fails too, the original failure still propagates and carries the restore failure.
+    public void testReverseCollection_repopulationFailurePropagatesWithoutRestoreAttempt() {
+        // There is no rollback: the first failing re-add propagates as is, with nothing suppressed, and the
+        // collection is left as clear() emptied it.
         final LinkedHashSet<String> set = new LinkedHashSet<>(Arrays.asList("a", "b", "c")) {
             private static final long serialVersionUID = 1L;
 
@@ -280,9 +290,9 @@ public class MultiClassRegressionBTest extends TestBase {
         };
 
         final IllegalStateException ex = Assertions.assertThrows(IllegalStateException.class, () -> CommonUtil.reverse(set));
-        Assertions.assertTrue(ex.getMessage().startsWith("always rejected"));
-        Assertions.assertEquals(1, ex.getSuppressed().length);
-        Assertions.assertInstanceOf(IllegalStateException.class, ex.getSuppressed()[0]);
+        Assertions.assertEquals("always rejected: c", ex.getMessage());
+        Assertions.assertEquals(0, ex.getSuppressed().length);
+        Assertions.assertTrue(set.isEmpty());
     }
 
     @Test

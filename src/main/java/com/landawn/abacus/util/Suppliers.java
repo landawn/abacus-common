@@ -208,6 +208,10 @@ public final class Suppliers {
     @SuppressWarnings("rawtypes")
     private static final Supplier<? super TreeSet> TREE_SET = TreeSet::new;
 
+    /** Shared supplier that creates a new empty {@link ConcurrentSkipListSet} on every call. */
+    @SuppressWarnings("rawtypes")
+    private static final Supplier<? super ConcurrentSkipListSet> CONCURRENT_SKIP_LIST_SET = ConcurrentSkipListSet::new;
+
     /** Shared supplier that creates a new empty {@link LinkedList} typed as a {@link Queue} on every call. */
     @SuppressWarnings("rawtypes")
     private static final Supplier<? super Queue> QUEUE = LinkedList::new;
@@ -317,6 +321,11 @@ public final class Suppliers {
                 || (!Modifier.isStatic(targetType.getModifiers()) && ClassUtil.isAnonymousOrMemberClass(targetType));
     }
 
+    /**
+     * Wraps a caller-registered supplier so a {@code null} result fails at the factory with a
+     * {@code NullPointerException} and a result not assignable to {@code targetClass} fails with a
+     * {@code ClassCastException}, matching {@code IntFunctions}' registered creators.
+     */
     private static <T> Supplier<T> registeredSupplier(final Class<T> targetClass, final java.util.function.Supplier<? extends T> supplier) {
         return () -> targetClass.cast(N.requireNonNull(supplier.get(), "The registered supplier returned null"));
     }
@@ -342,7 +351,7 @@ public final class Suppliers {
      * @throws IllegalArgumentException if {@code supplier} is {@code null}.
      * @see #of(Object, Function)
      * @see Fn#s(Supplier)
-     * @see Fn#s(Object, Function)
+     * @see Fn#s(Object, java.util.function.Function)
      * @see Fn#ss(com.landawn.abacus.util.Throwables.Supplier)
      * @see Fn#ss(Object, com.landawn.abacus.util.Throwables.Function)
      * @see IntFunctions#of(IntFunction)
@@ -379,7 +388,7 @@ public final class Suppliers {
      * @throws IllegalArgumentException if {@code function} is {@code null}.
      * @see #of(Supplier)
      * @see Fn#s(Supplier)
-     * @see Fn#s(Object, Function)
+     * @see Fn#s(Object, java.util.function.Function)
      * @see Fn#ss(com.landawn.abacus.util.Throwables.Supplier)
      * @see Fn#ss(Object, com.landawn.abacus.util.Throwables.Function)
      * @see IntFunctions#of(IntFunction)
@@ -1273,7 +1282,7 @@ public final class Suppliers {
      * Multiset<String> multiset = supplier.get();
      * multiset.add("apple");
      * multiset.add("apple");
-     * int count = multiset.count("apple");   // returns 2
+     * int count = multiset.getCount("apple");   // returns 2
      * }</pre>
      *
      * @param <T> the type of elements in the multiset
@@ -1295,7 +1304,7 @@ public final class Suppliers {
      * Supplier<Multiset<String>> supplier = Suppliers.ofMultiset(LinkedHashMap.class);
      * Multiset<String> multiset = supplier.get();   // returns a new empty Multiset backed by a LinkedHashMap
      * multiset.add("apple");
-     * int count = multiset.count("apple");   // returns 1
+     * int count = multiset.getCount("apple");   // returns 1
      * }</pre>
      *
      * @param <T> the type of elements in the multiset
@@ -1334,7 +1343,7 @@ public final class Suppliers {
      * Multiset<String> multiset = supplier.get();   // returns a new empty Multiset backed by a TreeMap
      * multiset.add("apple");
      * multiset.add("apple");
-     * int count = multiset.count("apple");   // returns 2
+     * int count = multiset.getCount("apple");   // returns 2
      * }</pre>
      *
      * @param <T> the type of elements in the multiset
@@ -1429,15 +1438,13 @@ public final class Suppliers {
     public static <K, E> Supplier<ListMultimap<K, E>> ofListMultimap(final Class<? extends Map> mapType, final Class<? extends List> valueType)
             throws IllegalArgumentException {
         N.checkArgNotNull(mapType, cs.mapType);
-
-        final java.util.function.Supplier<? extends Map<K, List<E>>> mapSupplier = (java.util.function.Supplier) ofMap(mapType);
-
         N.checkArgNotNull(valueType, cs.valueType);
         N.checkArgument(List.class.isAssignableFrom(valueType), "'valueType': {} is not a List class", valueType);
 
+        final java.util.function.Supplier<? extends Map<K, List<E>>> mapSupplier = (java.util.function.Supplier) ofMap(mapType);
         final java.util.function.Supplier<? extends List<E>> valueSupplier = (java.util.function.Supplier) ofCollection(valueType);
 
-        return ofListMultimap(mapSupplier, valueSupplier);
+        return () -> N.newListMultimap(mapSupplier, valueSupplier);
     }
 
     /**
@@ -1467,7 +1474,8 @@ public final class Suppliers {
      * @return a Supplier that creates new ListMultimap instances using the provided suppliers
      * @throws IllegalArgumentException if {@code mapSupplier} or {@code valueSupplier} is {@code null}; also thrown by the
      *         returned supplier if an invocation of {@code mapSupplier} returns a non-empty map
-     * @throws NullPointerException (from the returned supplier) if an invocation of {@code mapSupplier} returns {@code null}
+     * @throws NullPointerException (from the returned supplier or multimap) if an invocation of {@code mapSupplier} or
+     *         {@code valueSupplier} returns {@code null}
      */
     public static <K, E> Supplier<ListMultimap<K, E>> ofListMultimap(final java.util.function.Supplier<? extends Map<K, List<E>>> mapSupplier,
             final java.util.function.Supplier<? extends List<E>> valueSupplier) throws IllegalArgumentException {
@@ -1557,15 +1565,13 @@ public final class Suppliers {
     public static <K, E> Supplier<SetMultimap<K, E>> ofSetMultimap(final Class<? extends Map> mapType, final Class<? extends Set> valueType)
             throws IllegalArgumentException {
         N.checkArgNotNull(mapType, cs.mapType);
-
-        final java.util.function.Supplier<? extends Map<K, Set<E>>> mapSupplier = (java.util.function.Supplier) ofMap(mapType);
-
         N.checkArgNotNull(valueType, cs.valueType);
         N.checkArgument(Set.class.isAssignableFrom(valueType), "'valueType': {} is not a Set class", valueType);
 
+        final java.util.function.Supplier<? extends Map<K, Set<E>>> mapSupplier = (java.util.function.Supplier) ofMap(mapType);
         final java.util.function.Supplier<? extends Set<E>> valueSupplier = (java.util.function.Supplier) ofCollection(valueType);
 
-        return ofSetMultimap(mapSupplier, valueSupplier);
+        return () -> N.newSetMultimap(mapSupplier, valueSupplier);
     }
 
     /**
@@ -1595,7 +1601,8 @@ public final class Suppliers {
      * @return a Supplier that creates new SetMultimap instances using the provided suppliers
      * @throws IllegalArgumentException if {@code mapSupplier} or {@code valueSupplier} is {@code null}; also thrown by the
      *         returned supplier if an invocation of {@code mapSupplier} returns a non-empty map
-     * @throws NullPointerException (from the returned supplier) if an invocation of {@code mapSupplier} returns {@code null}
+     * @throws NullPointerException (from the returned supplier or multimap) if an invocation of {@code mapSupplier} or
+     *         {@code valueSupplier} returns {@code null}
      */
     public static <K, E> Supplier<SetMultimap<K, E>> ofSetMultimap(final java.util.function.Supplier<? extends Map<K, Set<E>>> mapSupplier,
             final java.util.function.Supplier<? extends Set<E>> valueSupplier) throws IllegalArgumentException {
@@ -1636,7 +1643,8 @@ public final class Suppliers {
      * @return a Supplier that creates new Multimap instances using the provided suppliers
      * @throws IllegalArgumentException if {@code mapSupplier} or {@code valueSupplier} is {@code null}; also thrown by the
      *         returned supplier if an invocation of {@code mapSupplier} returns a non-empty map
-     * @throws NullPointerException (from the returned supplier) if an invocation of {@code mapSupplier} returns {@code null}
+     * @throws NullPointerException (from the returned supplier or multimap) if an invocation of {@code mapSupplier} or
+     *         {@code valueSupplier} returns {@code null}
      */
     public static <K, E, V extends Collection<E>> Supplier<Multimap<K, E, V>> ofMultimap(final java.util.function.Supplier<? extends Map<K, V>> mapSupplier,
             final java.util.function.Supplier<? extends V> valueSupplier) throws IllegalArgumentException {
@@ -1698,12 +1706,14 @@ public final class Suppliers {
      *   <li>{@code Set}, {@code HashSet}, {@code AbstractSet} - returns HashSet supplier</li>
      *   <li>{@code LinkedHashSet} - returns LinkedHashSet supplier</li>
      *   <li>{@code ConcurrentSkipListSet} - returns ConcurrentSkipListSet supplier</li>
-     *   <li>{@code SortedSet}, {@code NavigableSet} interfaces - returns TreeSet supplier; a concrete sorted-set subtype is instantiated as its own runtime type</li>
+     *   <li>{@code SortedSet}, {@code NavigableSet}, {@code TreeSet} - returns TreeSet supplier; any other concrete sorted-set subtype is instantiated as its own runtime type</li>
      *   <li>{@code Queue}, {@code Deque}, {@code AbstractQueue} - returns LinkedList supplier (as Deque)</li>
+     *   <li>{@code ArrayDeque} - returns ArrayDeque supplier</li>
      *   <li>{@code BlockingQueue}, {@code LinkedBlockingQueue} - returns LinkedBlockingQueue supplier</li>
      *   <li>{@code BlockingDeque}, {@code LinkedBlockingDeque} - returns LinkedBlockingDeque supplier</li>
      *   <li>{@code ConcurrentLinkedQueue} - returns ConcurrentLinkedQueue supplier</li>
      *   <li>{@code PriorityQueue} - returns PriorityQueue supplier</li>
+     *   <li>{@code Multiset} - returns Multiset supplier</li>
      *   <li>{@code ImmutableList} (and subtypes) - returns ArrayList supplier</li>
      *   <li>{@code ImmutableSortedSet}, {@code ImmutableNavigableSet} (and subtypes) - returns TreeSet supplier</li>
      *   <li>{@code ImmutableSet} (and other subtypes) - returns HashSet supplier</li>
@@ -1753,20 +1763,24 @@ public final class Suppliers {
             } else if (ConcurrentSkipListSet.class.equals(targetType)) {
                 // Must precede the SortedSet branch (like ConcurrentSkipListMap in ofMap):
                 // downgrading to TreeSet would silently lose thread-safety.
-                ret = Fn.s(ConcurrentSkipListSet::new);
-            } else if (SortedSet.class.equals(targetType) || NavigableSet.class.equals(targetType)) {
+                ret = CONCURRENT_SKIP_LIST_SET;
+            } else if (SortedSet.class.equals(targetType) || NavigableSet.class.equals(targetType) || TreeSet.class.equals(targetType)) {
                 // Arbitrary sorted subtypes may require semantics that TreeSet cannot provide.
                 ret = ofSortedSet();
             } else if (Queue.class.equals(targetType) || AbstractQueue.class.equals(targetType) || Deque.class.equals(targetType)) {
-                return ofDeque();
+                ret = ofDeque();
+            } else if (ArrayDeque.class.equals(targetType)) {
+                ret = ofArrayDeque();
             } else if (BlockingQueue.class.equals(targetType) || LinkedBlockingQueue.class.equals(targetType)) {
-                return ofLinkedBlockingQueue();
+                ret = ofLinkedBlockingQueue();
             } else if (BlockingDeque.class.equals(targetType) || LinkedBlockingDeque.class.equals(targetType)) {
-                return ofLinkedBlockingDeque();
+                ret = ofLinkedBlockingDeque();
             } else if (ConcurrentLinkedQueue.class.equals(targetType)) {
-                return ofConcurrentLinkedQueue();
+                ret = ofConcurrentLinkedQueue();
             } else if (PriorityQueue.class.equals(targetType)) {
-                return ofPriorityQueue();
+                ret = ofPriorityQueue();
+            } else if (Multiset.class.equals(targetType)) {
+                ret = ofMultiset();
             } else if (ImmutableList.class.isAssignableFrom(targetType)) {
                 ret = ofList();
             } else if (ImmutableSortedSet.class.isAssignableFrom(targetType)) {
@@ -1784,20 +1798,8 @@ public final class Suppliers {
                 // consulting any factory, so it is no workaround for deserializing into an anonymous class.
                 if (canInstantiateWithoutProbe(targetType)) {
                     ret = () -> N.newInstance(targetType);
-                }
-
-                if (ret == null) {
-                    if (targetType.isAssignableFrom(LinkedHashSet.class)) {
-                        ret = ofLinkedHashSet();
-                    } else if (targetType.isAssignableFrom(HashSet.class)) {
-                        ret = ofSet();
-                    } else if (targetType.isAssignableFrom(LinkedList.class)) {
-                        ret = ofLinkedList();
-                    } else if (targetType.isAssignableFrom(ArrayList.class)) {
-                        ret = ofList();
-                    } else {
-                        throw new IllegalArgumentException("Not able to create instance for collection: " + ClassUtil.getCanonicalClassName(targetType));
-                    }
+                } else {
+                    throw new IllegalArgumentException("Not able to create instance for collection: " + ClassUtil.getCanonicalClassName(targetType));
                 }
             }
 
@@ -1841,7 +1843,7 @@ public final class Suppliers {
      *   <li>{@code ConcurrentMap} - returns ConcurrentHashMap supplier</li>
      *   <li>{@code LinkedHashMap} - returns LinkedHashMap supplier</li>
      *   <li>{@code ConcurrentNavigableMap}, {@code ConcurrentSkipListMap} - returns ConcurrentSkipListMap supplier</li>
-     *   <li>{@code SortedMap}, {@code NavigableMap} interfaces - returns TreeMap supplier; a concrete sorted-map subtype is instantiated as its own runtime type</li>
+     *   <li>{@code SortedMap}, {@code NavigableMap}, {@code TreeMap} - returns TreeMap supplier; any other concrete sorted-map subtype is instantiated as its own runtime type</li>
      *   <li>{@code IdentityHashMap} - returns IdentityHashMap supplier</li>
      *   <li>{@code ConcurrentHashMap} - returns ConcurrentHashMap supplier</li>
      *   <li>{@code BiMap} - returns BiMap supplier</li>
@@ -1893,7 +1895,7 @@ public final class Suppliers {
                 ret = ofLinkedHashMap();
             } else if (ConcurrentNavigableMap.class.equals(targetType) || ConcurrentSkipListMap.class.equals(targetType)) {
                 ret = ofConcurrentNavigableMap();
-            } else if (SortedMap.class.equals(targetType) || NavigableMap.class.equals(targetType)) {
+            } else if (SortedMap.class.equals(targetType) || NavigableMap.class.equals(targetType) || TreeMap.class.equals(targetType)) {
                 // Preserve custom subtype contracts, including concurrency, instead of silently downgrading.
                 ret = ofSortedMap();
             } else if (IdentityHashMap.class.equals(targetType)) {
@@ -1917,18 +1919,8 @@ public final class Suppliers {
                 // consulting any factory, so it is no workaround for deserializing into an anonymous class.
                 if (canInstantiateWithoutProbe(targetType)) {
                     ret = () -> N.newInstance(targetType);
-                }
-
-                if (ret == null) {
-                    if (targetType.isAssignableFrom(TreeMap.class)) {
-                        ret = ofTreeMap();
-                    } else if (targetType.isAssignableFrom(LinkedHashMap.class)) {
-                        ret = ofLinkedHashMap();
-                    } else if (targetType.isAssignableFrom(HashMap.class)) {
-                        ret = ofMap();
-                    } else {
-                        throw new IllegalArgumentException("Not able to create instance for Map: " + targetType);
-                    }
+                } else {
+                    throw new IllegalArgumentException("Not able to create instance for Map: " + targetType);
                 }
             }
 
@@ -1967,9 +1959,14 @@ public final class Suppliers {
      * @param <T> the Collection type
      * @param targetClass the Class object of the Collection implementation to register
      * @param supplier the Supplier that creates instances of the target class
-     * @return {@code true} if the registration was successful, {@code false} if a supplier was already cached or registered for this class
+     * @return {@code true} if the registration was successful, {@code false} if a supplier was already cached or registered
+     *         for this class (a previous {@link #ofCollection(Class)} call for {@code targetClass} caches the supplier it
+     *         discovers, so a later registration is rejected)
      * @throws IllegalArgumentException if either argument is {@code null}, if {@code targetClass} is not a
      *         Collection class, or if {@code targetClass} is a built-in class.
+     *         A {@code null} result of {@code supplier} is reported later, when the registered supplier is used, as a
+     *         {@code NullPointerException} ("The registered supplier returned null"), and a result that is not an
+     *         instance of {@code targetClass} is reported as a {@code ClassCastException}.
      * @see #ofCollection(Class)
      */
     @SuppressWarnings("rawtypes")
@@ -2014,9 +2011,14 @@ public final class Suppliers {
      * @param <T> the Map type
      * @param targetClass the Class object of the Map implementation to register
      * @param supplier the Supplier that creates instances of the target class
-     * @return {@code true} if the registration was successful, {@code false} if a supplier was already cached or registered for this class
+     * @return {@code true} if the registration was successful, {@code false} if a supplier was already cached or registered
+     *         for this class (a previous {@link #ofMap(Class)} call for {@code targetClass} caches the supplier it
+     *         discovers, so a later registration is rejected)
      * @throws IllegalArgumentException if either argument is {@code null}, if {@code targetClass} is not a Map
      *         class, or if {@code targetClass} is a built-in class.
+     *         A {@code null} result of {@code supplier} is reported later, when the registered supplier is used, as a
+     *         {@code NullPointerException} ("The registered supplier returned null"), and a result that is not an
+     *         instance of {@code targetClass} is reported as a {@code ClassCastException}.
      * @see #ofMap(Class)
      */
     @SuppressWarnings("rawtypes")

@@ -20,6 +20,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -156,17 +157,25 @@ class StreamFlatMapCleanupReview20261009Test extends TestBase {
         }
     }
 
+    // Deep review 2026-11-30 (round 18): the pipeline's close waits for a close of the child that the reader has already
+    // started, and returns after the child's close handlers (child first, as for the parallel flatMap since round 17).
+    // This test used to pin the opposite (pipelineCloseDoesNotWaitForAChildCallbackAlreadyClaimedByTheReader): such a
+    // close returned at once, before the child's handlers had run. A child close handler that waits for the pipeline's
+    // own consumer to finish therefore now holds that consumer up: here the handler's gate is opened only after the
+    // check that first(), which closes the pipeline, is still waiting.
     @ParameterizedTest(name = "{0}")
     @MethodSource("ownershipPaths")
-    void pipelineCloseDoesNotWaitForAChildCallbackAlreadyClaimedByTheReader(final FlatMapPath path) throws Exception {
+    void pipelineCloseWaitsForAChildCallbackAlreadyClaimedByTheReader(final FlatMapPath path) throws Exception {
         final CountDownLatch childCloseStarted = new CountDownLatch(1);
         final CountDownLatch releaseChildClose = new CountDownLatch(1);
         final CountDownLatch childCloseCompleted = new CountDownLatch(1);
         final AtomicInteger mapperCalls = new AtomicInteger();
+        final AtomicInteger childCloses = new AtomicInteger();
         final Stream<?> flattened = flatten(path, value -> {
             mapperCalls.incrementAndGet();
             return child(path.method().getReturnType(), number(value), () -> {
             }, () -> {
+                childCloses.incrementAndGet();
                 childCloseStarted.countDown();
                 await(releaseChildClose, 15);
                 childCloseCompleted.countDown();
@@ -176,9 +185,13 @@ class StreamFlatMapCleanupReview20261009Test extends TestBase {
                 () -> number(flattened.buffered(1).onEach(ignored -> await(childCloseStarted)).first().orElseThrow()));
 
         try {
-            // A second child.close() would block behind the reader's callback and prevent first() from completing.
-            assertEquals(1, terminal.get(5, TimeUnit.SECONDS));
+            // first() closes the pipeline while the reader is inside the child's close handler, and waits for it.
+            assertThrows(TimeoutException.class, () -> terminal.get(300, TimeUnit.MILLISECONDS));
             assertEquals(1, childCloseCompleted.getCount());
+
+            releaseChildClose.countDown();
+            assertEquals(1, terminal.get(5, TimeUnit.SECONDS));
+            assertEquals(0, childCloseCompleted.getCount(), "first() returned before the child's close handler had finished");
         } finally {
             releaseChildClose.countDown();
             finish(terminal);
@@ -187,6 +200,7 @@ class StreamFlatMapCleanupReview20261009Test extends TestBase {
         }
 
         assertEquals(1, mapperCalls.get());
+        assertEquals(1, childCloses.get());
     }
 
     @ParameterizedTest(name = "{0}")

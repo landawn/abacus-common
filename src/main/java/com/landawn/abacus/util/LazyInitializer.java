@@ -50,11 +50,11 @@ final class LazyInitializer<T> implements com.landawn.abacus.util.function.Suppl
     /**
      * Constructs a new {@code LazyInitializer} with the specified supplier.
      *
-     * @param supplier the supplier used to produce the value on first access
+     * @param supplier the supplier used to produce the value on first access; must not be {@code null}
+     * @throws IllegalArgumentException if {@code supplier} is {@code null}
      */
-    LazyInitializer(final Supplier<T> supplier) {
-
-        this.supplier = supplier;
+    LazyInitializer(final Supplier<T> supplier) throws IllegalArgumentException {
+        this.supplier = N.checkArgNotNull(supplier, cs.supplier);
     }
 
     /**

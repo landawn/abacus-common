@@ -2759,4 +2759,378 @@ public class LongListTest extends LongListTestSupport {
         assertArrayEquals(new long[] { 1L, 2L, 3L, 4L, 5L }, sorted);
         assertTrue(list.equals(list));
     }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testEmptyBackingArrayReuse() throws Exception {
+        assertSame(N.EMPTY_LONG_ARRAY, LongList.random(0).internalArray());
+        assertThrows(NegativeArraySizeException.class, () -> LongList.random(-1));
+
+        final LongList trimmedEmpty = new LongList(16);
+        trimmedEmpty.trimToSize();
+        assertSame(N.EMPTY_LONG_ARRAY, trimmedEmpty.internalArray());
+
+        final java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+        try (java.io.ObjectOutputStream oos = new java.io.ObjectOutputStream(baos)) {
+            oos.writeObject(new LongList(8));
+        }
+        final LongList deserialized;
+        try (java.io.ObjectInputStream ois = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(baos.toByteArray()))) {
+            deserialized = (LongList) ois.readObject();
+        }
+        assertSame(N.EMPTY_LONG_ARRAY, deserialized.internalArray());
+
+        final LongList empty = new LongList();
+        assertSame(N.EMPTY_FLOAT_ARRAY, empty.toFloatList().internalArray());
+        assertSame(N.EMPTY_DOUBLE_ARRAY, empty.toDoubleList().internalArray());
+    }
+
+    @Test
+    public void testReplaceAllSameValueCountOnly() {
+        final LongList target = LongList.of(1L, 2L, 2L, 3L, 2L);
+        assertEquals(3, target.replaceAll(2L, 2L));
+        assertEquals(0, target.replaceAll(9L, 9L));
+        assertEquals(LongList.of(1L, 2L, 2L, 3L, 2L), target);
+    }
+
+    @Test
+    public void testDisjointSizeSymmetry() {
+        final LongList small = LongList.of(7L, 8L);
+        final LongList largeDisjoint = LongList.range(10L, 30L);
+        final LongList largeOverlap = LongList.range(5L, 25L);
+
+        assertTrue(small.disjoint(largeDisjoint));
+        assertTrue(largeDisjoint.disjoint(small));
+        assertFalse(small.disjoint(largeOverlap));
+        assertFalse(largeOverlap.disjoint(small));
+
+        final LongList medium = LongList.of(100L, 101L, 102L, 103L);
+        assertTrue(medium.disjoint(largeDisjoint));
+        assertTrue(largeDisjoint.disjoint(medium));
+
+        final LongList mediumOverlap = LongList.of(100L, 101L, 102L, 15L);
+        assertFalse(mediumOverlap.disjoint(largeDisjoint));
+        assertFalse(largeDisjoint.disjoint(mediumOverlap));
+    }
+
+    @Test
+    public void testSwapSameAndDistinctIndices() {
+        final LongList target = LongList.of(10L, 20L, 30L);
+        target.swap(1, 1);
+        assertEquals(LongList.of(10L, 20L, 30L), target);
+
+        target.swap(0, 2);
+        assertEquals(LongList.of(30L, 20L, 10L), target);
+
+        assertThrows(IndexOutOfBoundsException.class, () -> target.swap(-1, 0));
+        assertThrows(IndexOutOfBoundsException.class, () -> target.swap(0, 3));
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testRemoveLastClearsSlotAndPops() {
+        final LongList target = LongList.of(4L, 5L, 6L);
+        final long[] raw = target.internalArray();
+        assertEquals(6L, target.removeLast());
+        assertEquals(2, target.size());
+        assertEquals(0L, raw[2]);
+        assertEquals(5L, target.removeLast());
+        assertEquals(4L, target.removeLast());
+        assertTrue(target.isEmpty());
+        assertThrows(NoSuchElementException.class, target::removeLast);
+    }
+
+    @Test
+    public void testRemoveAllOccurrences_EarlyExitEdgeCases() {
+        final LongList absent = LongList.of(1L, 1L, 1L);
+        assertFalse(absent.removeAllOccurrences(2L));
+        assertArrayEquals(new long[] { 1L, 1L, 1L }, absent.toArray());
+
+        final LongList prefixKept = LongList.of(1L, 1L, 2L, 3L, 2L);
+        assertTrue(prefixKept.removeAllOccurrences(2L));
+        assertArrayEquals(new long[] { 1L, 1L, 3L }, prefixKept.toArray());
+
+        final LongList allRemoved = LongList.of(2L, 2L);
+        assertTrue(allRemoved.removeAllOccurrences(2L));
+        assertTrue(allRemoved.isEmpty());
+
+        assertFalse(new LongList().removeAllOccurrences(2L));
+    }
+
+    @Test
+    public void testRemoveAllAndRetainAll_EmptyReceiverOrArgumentEarlyExit() {
+        // Empty receiver with a non-empty argument: batchRemove returns 0 before looking at the argument.
+        final LongList empty = new LongList();
+        assertFalse(empty.removeAll(LongList.of(1L, 2L)));
+        assertFalse(empty.retainAll(LongList.of(1L, 2L)));
+        assertFalse(empty.removeAll(new long[] { 1L, 2L }));
+        assertFalse(empty.retainAll(new long[] { 1L, 2L }));
+        assertFalse(empty.removeAll(empty));
+        assertFalse(empty.retainAll(empty));
+        assertFalse(empty.removeAll((LongList) null));
+        assertFalse(empty.retainAll((LongList) null));
+        assertFalse(empty.removeAll((long[]) null));
+        assertFalse(empty.retainAll((long[]) null));
+        assertTrue(empty.isEmpty());
+        empty.add(1L);
+        assertArrayEquals(new long[] { 1L }, empty.toArray());
+
+        // Empty or null argument: removeAll leaves the list unchanged; retainAll removes every element.
+        final LongList list = LongList.of(1L, 2L, 2L);
+        assertFalse(list.removeAll(new LongList()));
+        assertFalse(list.removeAll((LongList) null));
+        assertFalse(list.removeAll(new long[0]));
+        assertFalse(list.removeAll((long[]) null));
+        assertArrayEquals(new long[] { 1L, 2L, 2L }, list.toArray());
+
+        assertTrue(list.retainAll(new LongList()));
+        assertTrue(list.isEmpty());
+        assertFalse(list.retainAll(new LongList()));
+
+        assertTrue(LongList.of(1L, 2L).retainAll((LongList) null));
+        assertTrue(LongList.of(1L, 2L).retainAll(new long[0]));
+        assertTrue(LongList.of(1L, 2L).retainAll((long[]) null));
+
+        final LongList cleared = LongList.of(1L, 2L);
+        assertTrue(cleared.retainAll(new long[0]));
+        assertEquals(0, cleared.size());
+        cleared.add(2L);
+        assertArrayEquals(new long[] { 2L }, cleared.toArray());
+    }
+
+    @Test
+    public void testSmallReceiverAgainstLargerArgumentSetOps() {
+        final LongList large = LongList.of(10L, 20L, 30L, 40L, 50L, 60L, 70L, 80L, 90L, 100L, 20L, 40L);
+
+        final LongList disjointRem = LongList.of(1L, 2L, 3L, 4L, 5L);
+        assertFalse(disjointRem.removeAll(large));
+        assertArrayEquals(new long[] { 1L, 2L, 3L, 4L, 5L }, disjointRem.toArray());
+
+        final LongList allRem = LongList.of(20L, 40L, 60L, 20L);
+        assertTrue(allRem.removeAll(large));
+        assertTrue(allRem.isEmpty());
+
+        final LongList partRem = LongList.of(1L, 20L, 2L, 20L, 40L, 3L);
+        assertTrue(partRem.removeAll(large));
+        assertArrayEquals(new long[] { 1L, 2L, 3L }, partRem.toArray());
+
+        final LongList disjointRet = LongList.of(1L, 2L, 3L, 4L);
+        assertTrue(disjointRet.retainAll(large));
+        assertTrue(disjointRet.isEmpty());
+
+        final LongList allRet = LongList.of(20L, 40L, 60L, 20L);
+        assertFalse(allRet.retainAll(large));
+
+        final LongList partRet = LongList.of(1L, 20L, 2L, 20L, 40L, 3L);
+        assertTrue(partRet.retainAll(large));
+        assertArrayEquals(new long[] { 20L, 20L, 40L }, partRet.toArray());
+
+        assertArrayEquals(new long[0], LongList.of(1L, 2L, 3L, 4L).intersection(large).toArray());
+        assertArrayEquals(new long[] { 20L, 20L, 40L, 60L }, LongList.of(20L, 20L, 40L, 60L).intersection(large).toArray());
+        assertArrayEquals(new long[] { 20L, 20L, 10L }, LongList.of(20L, 20L, 20L, 99L, 10L).intersection(large).toArray());
+
+        assertArrayEquals(new long[] { 1L, 2L, 3L, 4L }, LongList.of(1L, 2L, 3L, 4L).difference(large).toArray());
+        assertArrayEquals(new long[0], LongList.of(20L, 20L, 40L, 60L).difference(large).toArray());
+        assertArrayEquals(new long[] { 20L, 99L }, LongList.of(20L, 20L, 20L, 99L, 10L).difference(large).toArray());
+    }
+
+    @Test
+    public void testReplaceRangeGrowthAndSinglePassSplit() {
+        final LongList mid = new LongList(3);
+        mid.add(10L);
+        mid.add(99L);
+        mid.add(50L);
+        mid.replaceRange(1, 2, LongList.of(20L, 30L, 40L, 45L));
+        assertArrayEquals(new long[] { 10L, 20L, 30L, 40L, 45L, 50L }, mid.toArray());
+
+        final LongList prefix = new LongList(2);
+        prefix.add(1L);
+        prefix.add(2L);
+        prefix.replaceRange(0, 1, new long[] { -3L, -2L, -1L, 0L, 1L });
+        assertArrayEquals(new long[] { -3L, -2L, -1L, 0L, 1L, 2L }, prefix.toArray());
+
+        final LongList toSplit = LongList.of(10L, 20L, 30L, 40L, 50L, 60L, 70L);
+        assertThrows(IllegalArgumentException.class, () -> toSplit.split(0, 5, 0));
+        assertTrue(toSplit.split(3, 3, 2).isEmpty());
+
+        final List<LongList> chunks = toSplit.split(1, 6, 2);
+        assertEquals(3, chunks.size());
+        assertArrayEquals(new long[] { 20L, 30L }, chunks.get(0).toArray());
+        assertArrayEquals(new long[] { 40L, 50L }, chunks.get(1).toArray());
+        assertArrayEquals(new long[] { 60L }, chunks.get(2).toArray());
+    }
+
+    @Test
+    public void testPrimitiveCountMapMultisetOpsAndBoundedSymmetricDifference() {
+        final long base = 1L << 40;
+        assertArrayEquals(new long[] { base + 9, base + 1, base + 2, base + 3, base + 2 },
+                LongList.of(base + 1, base + 9).symmetricDifference(LongList.of(base + 1, base + 2, base + 1, base + 3, base + 2)).toArray());
+        assertArrayEquals(new long[] { base + 2, base + 1, base + 5, base + 3 },
+                LongList.of(base + 2).symmetricDifference(LongList.of(base + 2, base + 1, base + 2, base + 5, base + 3)).toArray());
+        assertArrayEquals(new long[] { Long.MIN_VALUE, Long.MAX_VALUE, base + 1, base + 2 },
+                LongList.of(Long.MIN_VALUE).symmetricDifference(LongList.of(Long.MAX_VALUE, base + 1, base + 2)).toArray());
+
+        final LongList aLarge = new LongList(200);
+        final LongList bMedium = new LongList(150);
+        for (int i = 0; i < 160; i++) {
+            aLarge.add(base + i);
+        }
+        for (int i = 40; i < 180; i++) {
+            bMedium.add(base + i);
+        }
+        assertEquals(120, aLarge.intersection(bMedium).size());
+        assertEquals(40, aLarge.difference(bMedium).size());
+        assertEquals(60, aLarge.symmetricDifference(bMedium).size());
+
+        // Exercise LongCountMap probe-budget fallback to boxed HashMap via 64-bit Fibonacci-colliding keys (shift = 52 for expectedSize = 2000).
+        final LongList.LongCountMap collidingMap = new LongList.LongCountMap(2000);
+        final long[] collidingKeys = new long[140];
+        int found = 0;
+        for (long candidate = 1L; found < collidingKeys.length; candidate++) {
+            if (((candidate * 0x9E3779B97F4A7C15L) >>> 52) == 0L) {
+                collidingKeys[found++] = candidate;
+            }
+        }
+        for (final long k : collidingKeys) {
+            collidingMap.increment(k);
+            collidingMap.increment(k);
+        }
+        assertEquals(collidingKeys.length, collidingMap.distinctSize());
+        assertEquals(collidingKeys.length * 2L, collidingMap.totalCount());
+        assertTrue(collidingMap.decrementIfPositive(collidingKeys[0]));
+        assertTrue(collidingMap.decrementOrAbsent(collidingKeys[0]));
+        assertFalse(collidingMap.decrementOrAbsent(collidingKeys[0]));
+        assertTrue(collidingMap.decrementOrAbsent(-1L));
+    }
+
+    @Test
+    public void testCountMapFallbackWithCollidingKeysMatchesReference() {
+        // Keys x * inverse(GOLDEN) all hash to slot 0 of the open-addressing count map, which forces the boxed fallback.
+        final int n = 300;
+        final long[] a = new long[n + 50];
+        final long[] b = new long[n];
+        long inverse = 0x9E3779B97F4A7C15L;
+
+        for (int i = 0; i < 6; i++) {
+            inverse *= 2 - 0x9E3779B97F4A7C15L * inverse;
+        }
+
+        for (int i = 0; i < n; i++) {
+            a[i] = (long) ((i + 1) * inverse);
+            b[i] = (long) (((i % 200) + 1) * inverse);
+        }
+
+        for (int i = n; i < a.length; i++) {
+            a[i] = a[i - n];
+        }
+
+        final LongList listA = LongList.of(a);
+        final LongList listB = LongList.of(b);
+
+        final java.util.List<Long> expectedIntersection = new java.util.ArrayList<>();
+        final java.util.List<Long> expectedDifference = new java.util.ArrayList<>();
+        final java.util.Map<Long, Integer> bCounts = new java.util.HashMap<>();
+
+        for (final long v : b) {
+            bCounts.merge(v, 1, Integer::sum);
+        }
+
+        final java.util.Map<Long, Integer> remaining = new java.util.HashMap<>(bCounts);
+
+        for (final long v : a) {
+            final Integer c = remaining.get(v);
+
+            if (c != null && c > 0) {
+                remaining.put(v, c - 1);
+                expectedIntersection.add(v);
+            } else {
+                expectedDifference.add(v);
+            }
+        }
+
+        assertEquals(expectedIntersection, listA.intersection(listB).boxed());
+        assertEquals(expectedDifference, listA.difference(listB).boxed());
+
+        // symmetricDifference: the occurrences left over on either side, as multisets.
+        final java.util.Map<Long, Integer> expectedSym = new java.util.HashMap<>();
+        final java.util.Map<Long, Integer> aCounts = new java.util.HashMap<>();
+
+        for (final long v : a) {
+            aCounts.merge(v, 1, Integer::sum);
+        }
+
+        for (final Long k : aCounts.keySet()) {
+            final int d = aCounts.get(k) - bCounts.getOrDefault(k, 0);
+
+            if (d != 0) {
+                expectedSym.put(k, Math.abs(d));
+            }
+        }
+
+        for (final Long k : bCounts.keySet()) {
+            if (!aCounts.containsKey(k)) {
+                expectedSym.put(k, bCounts.get(k));
+            }
+        }
+
+        final java.util.Map<Long, Integer> actualSym = new java.util.HashMap<>();
+
+        for (final Long v : listA.symmetricDifference(listB).boxed()) {
+            actualSym.merge(v, 1, Integer::sum);
+        }
+
+        assertEquals(expectedSym, actualSym);
+        assertEquals(expectedSym, countsOf(listB.symmetricDifference(listA).boxed()));
+    }
+
+    private static java.util.Map<Long, Integer> countsOf(final java.util.List<Long> values) {
+        final java.util.Map<Long, Integer> counts = new java.util.HashMap<>();
+
+        for (final Long v : values) {
+            counts.merge(v, 1, Integer::sum);
+        }
+
+        return counts;
+    }
+
+    @Test
+    public void testReplaceRangeSelfAliasAndGrowthAtEnd() {
+        // Self-alias: replacing [1, 2) with the list itself, with and without growth.
+        final LongList self = LongList.of(1L, 2L, 3L);
+        self.replaceRange(1, 2, self);
+        assertEquals(LongList.of(1L, 1L, 2L, 3L, 3L), self);
+
+        final LongList roomy = new LongList(16);
+        roomy.addAll(LongList.of(1L, 2L, 3L));
+        roomy.replaceRange(1, 2, roomy);
+        assertEquals(LongList.of(1L, 1L, 2L, 3L, 3L), roomy);
+
+        // Growth with toIndex == size: there is no suffix to move.
+        final LongList tail = LongList.of(1L, 2L);
+        tail.replaceRange(1, 2, LongList.of(3L, 3L, 3L, 3L));
+        assertEquals(LongList.of(1L, 3L, 3L, 3L, 3L), tail);
+        tail.add(2L);
+        assertEquals(6, tail.size());
+        assertEquals(2L, tail.get(5));
+    }
+
+    @Test
+    public void testAddAllAtIndexGrowsInOnePassAndHandlesSelf() {
+        // Growth path (array full) and in-place path (spare capacity) give the same result, including inserting the list itself.
+        final LongList full = LongList.of(1L, 2L, 3L);
+        full.addAll(1, full);
+        assertEquals(LongList.of(1L, 1L, 2L, 3L, 2L, 3L), full);
+
+        final LongList roomy = new LongList(32);
+        roomy.addAll(LongList.of(1L, 2L, 3L));
+        roomy.addAll(1, roomy);
+        assertEquals(LongList.of(1L, 1L, 2L, 3L, 2L, 3L), roomy);
+
+        final LongList arr = LongList.of(1L, 2L);
+        arr.addAll(0, new long[] { 3L, 3L, 3L });
+        assertEquals(LongList.of(3L, 3L, 3L, 1L, 2L), arr);
+        arr.addAll(arr.size(), new long[] { 1L });
+        assertEquals(LongList.of(3L, 3L, 3L, 1L, 2L, 1L), arr);
+        assertThrows(IndexOutOfBoundsException.class, () -> arr.addAll(arr.size() + 1, new long[] { 1L }));
+    }
 }

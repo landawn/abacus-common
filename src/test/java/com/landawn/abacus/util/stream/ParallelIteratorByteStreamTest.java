@@ -6,16 +6,27 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiConsumer;
+import java.util.function.BinaryOperator;
+import java.util.function.Function;
+import java.util.function.Supplier;
+import java.util.stream.Collector;
 import java.util.stream.Collectors;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -23,7 +34,9 @@ import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.util.ByteIterator;
+import com.landawn.abacus.util.IntIterator;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.u.OptionalByte;
 import com.landawn.abacus.util.stream.BaseStream.ParallelSettings;
 import com.landawn.abacus.util.stream.BaseStream.SplitStrategy;
@@ -966,5 +979,434 @@ public class ParallelIteratorByteStreamTest extends TestBase {
                 seq1((byte) 1, (byte) 2)
                         .zipWith(ByteStream.of((byte) 10), ByteStream.of((byte) 100), (byte) 0, (byte) 7, (byte) 9, (a, b, c) -> (byte) (a + b + c))
                         .toArray());
+    }
+
+    @Test
+    public void testFlatMapArrayEarlyCloseWhileWorkersActive() {
+        final byte[] source = new byte[40];
+        for (int i = 0; i < source.length; i++) {
+            source[i] = (byte) (i + 1);
+        }
+
+        for (int round = 0; round < 20; round++) {
+            final AtomicBoolean closed = new AtomicBoolean(false);
+            final ByteStream stream = new ParallelIteratorByteStream(ByteIterator.of(source), false, 4, SplitStrategy.ITERATOR, null, true, null)
+                    .onClose(() -> closed.set(true))
+                    .flatMapArray(v -> {
+                        final byte[] arr = new byte[128];
+                        Arrays.fill(arr, v);
+                        return arr;
+                    });
+
+            final ByteIterator iter = stream.iterator();
+            assertTrue(iter.hasNext());
+            iter.nextByte();
+            stream.close();
+
+            while (iter.hasNext()) {
+                iter.nextByte();
+            }
+
+            assertTrue(closed.get());
+        }
+    }
+
+    // A constructor that rejects its arguments must still run the close handlers it was given; nothing else ever would.
+    @Test
+    public void testConstructorFailuresRunCloseHandlers() {
+        final AtomicInteger ctorClosed = new AtomicInteger();
+        final Runnable onCtorClose = ctorClosed::incrementAndGet;
+
+        final Deque<StreamBase.LocalRunnable> nullIteratorHandlers = new StreamBase.LocalArrayDeque<>(1);
+        nullIteratorHandlers.add(StreamBase.LocalRunnable.wrap(onCtorClose));
+        assertThrows(IllegalArgumentException.class,
+                () -> new ParallelIteratorByteStream((ByteIterator) null, false, 2, SplitStrategy.ITERATOR, null, false, nullIteratorHandlers));
+        assertEquals(1, ctorClosed.get());
+
+        final Deque<StreamBase.LocalRunnable> negativeThreadHandlers = new StreamBase.LocalArrayDeque<>(1);
+        negativeThreadHandlers.add(StreamBase.LocalRunnable.wrap(onCtorClose));
+        assertThrows(IllegalArgumentException.class, () -> new ParallelIteratorByteStream(ByteIterator.of((byte) 1, (byte) 2), false, -1,
+                SplitStrategy.ITERATOR, null, false, negativeThreadHandlers));
+        assertEquals(2, ctorClosed.get());
+
+        final ByteStream closedSource = ByteStream.of((byte) 1, (byte) 2);
+        closedSource.close();
+        final Deque<StreamBase.LocalRunnable> closedSourceHandlers = new StreamBase.LocalArrayDeque<>(1);
+        closedSourceHandlers.add(StreamBase.LocalRunnable.wrap(onCtorClose));
+        assertThrows(IllegalStateException.class,
+                () -> new ParallelIteratorByteStream(closedSource, false, 2, SplitStrategy.ITERATOR, null, false, closedSourceHandlers));
+        assertEquals(3, ctorClosed.get());
+
+        final Stream<Byte> closedBoxedSource = Stream.of((byte) 1, (byte) 2);
+        closedBoxedSource.close();
+        final Deque<StreamBase.LocalRunnable> closedBoxedSourceHandlers = new StreamBase.LocalArrayDeque<>(1);
+        closedBoxedSourceHandlers.add(StreamBase.LocalRunnable.wrap(onCtorClose));
+        assertThrows(IllegalStateException.class,
+                () -> new ParallelIteratorByteStream(closedBoxedSource, false, 2, SplitStrategy.ITERATOR, null, false, closedBoxedSourceHandlers));
+        assertEquals(4, ctorClosed.get());
+
+        // Negative maxThreadNum with a stream source: the handlers run and the (still open) source stream is closed too.
+        final AtomicBoolean sourceClosed = new AtomicBoolean(false);
+        final ByteStream openSource = ByteStream.of((byte) 1, (byte) 2).onClose(() -> sourceClosed.set(true));
+        final Deque<StreamBase.LocalRunnable> openSourceHandlers = new StreamBase.LocalArrayDeque<>(1);
+        openSourceHandlers.add(StreamBase.LocalRunnable.wrap(onCtorClose));
+        assertThrows(IllegalArgumentException.class,
+                () -> new ParallelIteratorByteStream(openSource, false, -1, SplitStrategy.ITERATOR, null, false, openSourceHandlers));
+        assertEquals(5, ctorClosed.get());
+        assertTrue(sourceClosed.get());
+    }
+
+    // mode 0: mapped.iteratorEx() throws; mode 1: the mapped iterator's hasNext() throws; mode 2: its nextXxx() throws.
+    // In every case the worker must close the mapped stream at once instead of leaving it to the outer close().
+    @Test
+    public void testFlatMapAndFlatMapToIntObjCloseMappedStreamOnFailure() {
+        for (final int mode : new int[] { 0, 1, 2 }) {
+            {
+                final AtomicBoolean innerClosed = new AtomicBoolean(false);
+                final IllegalStateException primary = new IllegalStateException("byte flatMap boom mode=" + mode);
+                final ByteStream outer = new ParallelIteratorByteStream(ByteIterator.of((byte) 1, (byte) 2), false, 2, SplitStrategy.ITERATOR, null, false,
+                        null).flatMap(v -> {
+                            if (v != 1) {
+                                return ByteStream.empty();
+                            }
+
+                            final ByteStream child;
+                            if (mode == 0) {
+                                child = new IteratorByteStream(ByteIterator.of((byte) 10)) {
+                                    @Override
+                                    ByteIteratorEx iteratorEx() {
+                                        throw primary;
+                                    }
+                                };
+                            } else {
+                                child = ByteStream.of(new ByteIterator() {
+                                    @Override
+                                    public boolean hasNext() {
+                                        if (mode == 1) {
+                                            throw primary;
+                                        }
+                                        return true;
+                                    }
+
+                                    @Override
+                                    public byte nextByte() {
+                                        throw primary;
+                                    }
+                                });
+                            }
+
+                            return child.onClose(() -> innerClosed.set(true));
+                        });
+
+                assertMappedStreamClosedOnFailure("flatMap mode=" + mode, primary, innerClosed, () -> {
+                    final ByteIterator it = outer.iterator();
+                    while (it.hasNext()) {
+                        it.nextByte();
+                    }
+                }, outer::close);
+            }
+
+            {
+                final AtomicBoolean innerClosed = new AtomicBoolean(false);
+                final IllegalStateException primary = new IllegalStateException("byte flatMapToInt boom mode=" + mode);
+                final IntStream outer = new ParallelIteratorByteStream(ByteIterator.of((byte) 1, (byte) 2), false, 2, SplitStrategy.ITERATOR, null, false, null)
+                        .flatMapToInt(v -> {
+                            if (v != 1) {
+                                return IntStream.empty();
+                            }
+
+                            final IntStream child;
+                            if (mode == 0) {
+                                child = new IteratorIntStream(IntIterator.of(10)) {
+                                    @Override
+                                    IntIteratorEx iteratorEx() {
+                                        throw primary;
+                                    }
+                                };
+                            } else {
+                                child = IntStream.of(new IntIterator() {
+                                    @Override
+                                    public boolean hasNext() {
+                                        if (mode == 1) {
+                                            throw primary;
+                                        }
+                                        return true;
+                                    }
+
+                                    @Override
+                                    public int nextInt() {
+                                        throw primary;
+                                    }
+                                });
+                            }
+
+                            return child.onClose(() -> innerClosed.set(true));
+                        });
+
+                assertMappedStreamClosedOnFailure("flatMapToInt mode=" + mode, primary, innerClosed, () -> {
+                    final IntIterator it = outer.iterator();
+                    while (it.hasNext()) {
+                        it.nextInt();
+                    }
+                }, outer::close);
+            }
+
+            if (mode != 0) {
+                final AtomicBoolean innerClosed = new AtomicBoolean(false);
+                final IllegalStateException primary = new IllegalStateException("byte flatMapToObj boom mode=" + mode);
+                final Stream<String> outer = new ParallelIteratorByteStream(ByteIterator.of((byte) 1, (byte) 2), false, 2, SplitStrategy.ITERATOR, null, false,
+                        null).flatMapToObj(v -> {
+                            if (v != 1) {
+                                return Stream.<String> empty();
+                            }
+
+                            return Stream.of(new Iterator<String>() {
+                                @Override
+                                public boolean hasNext() {
+                                    if (mode == 1) {
+                                        throw primary;
+                                    }
+                                    return true;
+                                }
+
+                                @Override
+                                public String next() {
+                                    throw primary;
+                                }
+                            }).onClose(() -> innerClosed.set(true));
+                        });
+
+                assertMappedStreamClosedOnFailure("flatMapToObj mode=" + mode, primary, innerClosed, () -> {
+                    final Iterator<String> it = outer.iterator();
+                    while (it.hasNext()) {
+                        it.next();
+                    }
+                }, outer::close);
+            }
+        }
+    }
+
+    private static void assertMappedStreamClosedOnFailure(final String label, final RuntimeException primary, final AtomicBoolean innerClosed,
+            final Runnable drain, final Runnable closeOuter) {
+        try {
+            final RuntimeException thrown = assertThrows(RuntimeException.class, drain::run);
+            assertTrue(primary == thrown, label);
+            // Checked before the outer stream is closed: the failing worker itself must have closed the mapped stream.
+            assertTrue(innerClosed.get(), "Mapped stream must be closed immediately on failure: " + label);
+        } finally {
+            closeOuter.run();
+        }
+    }
+
+    /**
+     * Closing the parallel stream also closes its cached {@code sequential()} view: a handler registered on that view runs
+     * when a terminal operation closes the parallel stream, and the view rejects further use after an explicit
+     * {@code close()} of the parallel stream.
+     */
+    @Test
+    public void testCloseAlsoClosesCachedSequentialView() {
+        final AtomicBoolean parallelHandler = new AtomicBoolean(false);
+        final AtomicBoolean sequentialHandler = new AtomicBoolean(false);
+        final ByteStream par = ByteStream.of(ByteIterator.of((byte) 1, (byte) 2, (byte) 3, (byte) 4)).parallel(2).onClose(() -> parallelHandler.set(true));
+        final ByteStream seq = par.sequential().onClose(() -> sequentialHandler.set(true));
+
+        assertEquals(4L, par.count());
+        assertTrue(parallelHandler.get());
+        assertTrue(sequentialHandler.get(), "A handler registered on the sequential() view must run when the parallel stream is closed");
+        assertThrows(IllegalStateException.class, seq::count);
+
+        final ByteStream par2 = ByteStream.of(ByteIterator.of((byte) 1, (byte) 2, (byte) 3)).parallel(2);
+        final ByteStream seq2 = par2.sequential();
+        par2.close();
+        assertThrows(IllegalStateException.class, seq2::count, "The sequential() view must be closed together with the parallel stream");
+    }
+
+    @Test
+    public void testToMapParallelErrorPathsAndCheckedExceptions() {
+        final AtomicBoolean closedOnKeyEx = new AtomicBoolean(false);
+        final Throwables.ByteFunction<String, IOException> failingKeyMapper = v -> {
+            if (v == (byte) 3) {
+                throw new IOException("key io failure");
+            }
+            return "k" + v;
+        };
+        final IOException keyEx = assertThrows(IOException.class,
+                () -> createStream((byte) 1, (byte) 2, (byte) 3, (byte) 4).onClose(() -> closedOnKeyEx.set(true))
+                        .toMap(failingKeyMapper, v -> (int) v, Integer::sum, HashMap::new));
+        assertEquals("key io failure", keyEx.getMessage());
+        assertTrue(closedOnKeyEx.get());
+
+        final AtomicBoolean closedOnValueEx = new AtomicBoolean(false);
+        final Throwables.ByteFunction<Integer, IOException> failingValueMapper = v -> {
+            if (v == (byte) 2) {
+                throw new IOException("value io failure");
+            }
+            return (int) v;
+        };
+        final IOException valueEx = assertThrows(IOException.class,
+                () -> createStream((byte) 1, (byte) 2, (byte) 3, (byte) 4).onClose(() -> closedOnValueEx.set(true))
+                        .toMap(v -> "k" + v, failingValueMapper, Integer::sum, HashMap::new));
+        assertEquals("value io failure", valueEx.getMessage());
+        assertTrue(closedOnValueEx.get());
+
+        final AtomicBoolean closedOnNullMap = new AtomicBoolean(false);
+        assertThrows(NullPointerException.class, () -> createStream((byte) 1, (byte) 2, (byte) 3, (byte) 4).onClose(() -> closedOnNullMap.set(true))
+                .toMap(v -> "k" + v, v -> (int) v, Integer::sum, () -> (HashMap<String, Integer>) null));
+        assertTrue(closedOnNullMap.get());
+    }
+
+    @Test
+    public void testGroupToParallelErrorPaths() {
+        final AtomicBoolean closedOnAccessor = new AtomicBoolean(false);
+        final Collector<Byte, Object, Object> throwingCollector = new Collector<>() {
+            @Override
+            public Supplier<Object> supplier() {
+                throw new IllegalStateException("supplier accessor failure");
+            }
+
+            @Override
+            public BiConsumer<Object, Byte> accumulator() {
+                return (a, b) -> {
+                };
+            }
+
+            @Override
+            public BinaryOperator<Object> combiner() {
+                return (a, b) -> a;
+            }
+
+            @Override
+            public Function<Object, Object> finisher() {
+                return Function.identity();
+            }
+
+            @Override
+            public Set<Characteristics> characteristics() {
+                return Collections.emptySet();
+            }
+        };
+
+        final IllegalStateException accessorEx = assertThrows(IllegalStateException.class,
+                () -> createStream((byte) 1, (byte) 2, (byte) 3, (byte) 4).onClose(() -> closedOnAccessor.set(true))
+                        .groupTo(v -> "k" + v, throwingCollector, HashMap::new));
+        assertEquals("supplier accessor failure", accessorEx.getMessage());
+        assertTrue(closedOnAccessor.get());
+
+        final AtomicBoolean closedOnNullMap = new AtomicBoolean(false);
+        assertThrows(NullPointerException.class, () -> createStream((byte) 1, (byte) 2, (byte) 3, (byte) 4).onClose(() -> closedOnNullMap.set(true))
+                .groupTo(v -> "k" + v, Collectors.toList(), () -> (HashMap<String, List<Byte>>) null));
+        assertTrue(closedOnNullMap.get());
+
+        final AtomicBoolean closedOnNullKey = new AtomicBoolean(false);
+        // (round 12, D1): a null key is permitted now (was NullPointerException); the source stream is still closed.
+        final Map<String, List<Byte>> nullKeyGroups = createStream((byte) 1, (byte) 2, (byte) 3, (byte) 4).onClose(() -> closedOnNullKey.set(true))
+                .groupTo(v -> v == (byte) 2 ? null : "k" + v, Collectors.toList(), HashMap::new);
+        assertEquals(Arrays.asList((byte) 2), nullKeyGroups.get(null));
+        assertEquals(4, nullKeyGroups.size());
+        assertTrue(closedOnNullKey.get());
+
+        final AtomicBoolean closedOnCheckedEx = new AtomicBoolean(false);
+        final Throwables.ByteFunction<String, IOException> checkedKeyMapper = v -> {
+            if (v == (byte) 3) {
+                throw new IOException("groupTo key io failure");
+            }
+            return "k" + v;
+        };
+        final IOException checkedEx = assertThrows(IOException.class,
+                () -> createStream((byte) 1, (byte) 2, (byte) 3, (byte) 4).onClose(() -> closedOnCheckedEx.set(true))
+                        .groupTo(checkedKeyMapper, Collectors.toList(), HashMap::new));
+        assertEquals("groupTo key io failure", checkedEx.getMessage());
+        assertTrue(closedOnCheckedEx.get());
+    }
+
+    /**
+     * zipWith must hand this stream's cancelUncompletedThreads setting to parallelZip, so closing the zipped stream
+     * interrupts a zip worker that is still inside the zip function (all four overloads).
+     */
+    @Test
+    public void testZipWithPropagatesCancelUncompletedThreads() throws InterruptedException {
+        assertZipWithCancelsBlockedWorker(0);
+        assertZipWithCancelsBlockedWorker(1);
+        assertZipWithCancelsBlockedWorker(2);
+        assertZipWithCancelsBlockedWorker(3);
+    }
+
+    private static void assertZipWithCancelsBlockedWorker(final int overload) throws InterruptedException {
+        final CountDownLatch workerBlocked = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final CountDownLatch workerInterrupted = new CountDownLatch(1);
+
+        final ByteStream a = new ParallelIteratorByteStream(ByteIterator.of((byte) 1, (byte) 2), false, 2, SplitStrategy.ITERATOR, null, true, null);
+        final ByteStream zipped;
+
+        if (overload == 0) {
+            zipped = a.zipWith(ByteStream.of((byte) 10, (byte) 20), (x, y) -> blockOnSecondByte(x, (byte) (x + y), workerBlocked, release, workerInterrupted));
+        } else if (overload == 1) {
+            zipped = a.zipWith(ByteStream.of((byte) 10, (byte) 20), ByteStream.of((byte) 30, (byte) 40),
+                    (x, y, z) -> blockOnSecondByte(x, (byte) (x + y + z), workerBlocked, release, workerInterrupted));
+        } else if (overload == 2) {
+            zipped = a.zipWith(ByteStream.of((byte) 10), (byte) 0, (byte) 99,
+                    (x, y) -> blockOnSecondByte(x, (byte) (x + y), workerBlocked, release, workerInterrupted));
+        } else {
+            zipped = a.zipWith(ByteStream.of((byte) 10), ByteStream.of((byte) 30), (byte) 0, (byte) 99, (byte) 98,
+                    (x, y, z) -> blockOnSecondByte(x, (byte) (x + y + z), workerBlocked, release, workerInterrupted));
+        }
+
+        try {
+            final ByteIterator iter = zipped.iterator();
+            assertTrue(iter.hasNext());
+            iter.nextByte();
+            assertTrue(workerBlocked.await(5, TimeUnit.SECONDS), "Timed out waiting for blocked zip worker (overload " + overload + ")");
+
+            zipped.close();
+            assertTrue(workerInterrupted.await(5, TimeUnit.SECONDS), "Blocked zip worker should be interrupted on close (overload " + overload + ")");
+        } finally {
+            release.countDown();
+            zipped.close();
+        }
+    }
+
+    private static byte blockOnSecondByte(final byte x, final byte result, final CountDownLatch workerBlocked, final CountDownLatch release,
+            final CountDownLatch workerInterrupted) {
+        if (x == (byte) 2) {
+            workerBlocked.countDown();
+            try {
+                release.await(10, TimeUnit.SECONDS);
+            } catch (final InterruptedException e) {
+                workerInterrupted.countDown();
+                Thread.currentThread().interrupt();
+            }
+        }
+        return result;
+    }
+
+    @Test
+    public void testFlatMapArrayToObjDirectIndexingAndFailureStop() {
+        final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean();
+        final java.util.List<String> res = ByteStream.of(ByteIterator.of((byte) 1, (byte) 2, (byte) 3, (byte) 4))
+                .onClose(() -> closed.set(true))
+                .parallel(3)
+                .flatMapArrayToObj(b -> b == 2 ? null : (b == 3 ? new String[0] : new String[] { "a" + b, "b" + b }))
+                .toList();
+        java.util.Collections.sort(res);
+        assertEquals(java.util.Arrays.asList("a1", "a4", "b1", "b4"), res);
+        assertTrue(closed.get());
+
+        final java.util.concurrent.atomic.AtomicInteger seq = new java.util.concurrent.atomic.AtomicInteger();
+        // Review 2026-11-28: the mapper fails exactly once, so the other workers stop only because that failure stops them;
+        // a broken stop would drain the bounded source (1,000,000 mapper calls) instead of returning promptly.
+        final java.util.concurrent.atomic.AtomicBoolean failed = new java.util.concurrent.atomic.AtomicBoolean();
+        final java.util.concurrent.atomic.AtomicInteger callsAfterFailure = new java.util.concurrent.atomic.AtomicInteger();
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                () -> ByteStream.generate(() -> (byte) (seq.incrementAndGet() & 0x7F)).limit(1_000_000).parallel(3).flatMapArrayToObj(b -> {
+                    if (failed.get()) {
+                        callsAfterFailure.incrementAndGet();
+                    } else if (seq.get() >= 10 && failed.compareAndSet(false, true)) {
+                        throw new IllegalStateException("boom");
+                    }
+                    return new String[0];
+                }).toList());
+        org.junit.jupiter.api.Assertions.assertTrue(failed.get());
+        org.junit.jupiter.api.Assertions.assertTrue(callsAfterFailure.get() < 1000, "mapper calls after the failure: " + callsAfterFailure.get());
     }
 }

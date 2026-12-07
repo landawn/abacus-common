@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -139,7 +140,8 @@ public class PrimitiveLongArrayTypeTest extends TestBase {
 
         long[] arr = new long[] { 1L, 2L };
         type.serializeTo(writer, arr, config);
-        verify(writer, atLeastOnce()).write(any(String.class));
+        verify(writer).write(1L);
+        verify(writer).write(2L);
 
         reset(writer);
         type.serializeTo(writer, null, config);
@@ -160,7 +162,7 @@ public class PrimitiveLongArrayTypeTest extends TestBase {
         type.serializeTo(writer, new long[] { 1L, 2L }, null);
         verify(writer).write('[');
         verify(writer).write(1L);
-        verify(writer).write(", ");
+        verify(writer).write(new char[] { ',', ' ' });
         verify(writer).write(2L);
         verify(writer).write(']');
     }
@@ -320,5 +322,79 @@ public class PrimitiveLongArrayTypeTest extends TestBase {
         assertThrows(NumberFormatException.class, () -> type.valueOf("[\"null\"]"));
         assertThrows(NumberFormatException.class, () -> type.valueOf("[\"\\\\u0031\"]"));
         assertEquals(IllegalArgumentException.class, assertThrows(IllegalArgumentException.class, () -> type.valueOf("[1,,2]")).getClass());
+    }
+
+    @Test
+    public void testValueOfObjectClonesLongArrayAndHandlesNullAndFallback() {
+        assertNull(type.valueOf((Object) null));
+
+        final long[] source = new long[] { 10L, 20L, 30L };
+        final long[] cloned = type.valueOf((Object) source);
+        assertArrayEquals(source, cloned);
+        assertNotSame(source, cloned);
+
+        source[0] = 999L;
+        assertEquals(10L, cloned[0]);
+
+        final long[] empty = new long[0];
+        final long[] emptyClone = type.valueOf((Object) empty);
+        assertArrayEquals(empty, emptyClone);
+        assertNotSame(empty, emptyClone);
+
+        assertArrayEquals(new long[] { 1L, 2L }, type.valueOf((Object) "[1, 2]"));
+        assertArrayEquals(new long[] { 3L, 4L }, type.valueOf((Object) new Long[] { 3L, 4L }));
+    }
+
+    @Test
+    public void testSerializeToNonJsonWritersEscapesQuotationWhenWriteLongAsString() throws IOException {
+        final long[] values = new long[] { 9007199254740993L, -2L };
+        final com.landawn.abacus.parser.JsonSerConfig doubleQuoteConfig = com.landawn.abacus.parser.JsonSerConfig.create().setWriteLongAsString(true);
+        final com.landawn.abacus.parser.JsonSerConfig singleQuoteConfig = com.landawn.abacus.parser.JsonSerConfig.create()
+                .setWriteLongAsString(true)
+                .setStringQuotation('\'');
+
+        final com.landawn.abacus.util.BufferedXmlWriter xmlDouble = com.landawn.abacus.util.Objectory.createBufferedXmlWriter();
+        try {
+            type.serializeTo(xmlDouble, values, doubleQuoteConfig);
+            assertEquals("[&quot;9007199254740993&quot;, &quot;-2&quot;]", xmlDouble.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(xmlDouble);
+        }
+
+        final com.landawn.abacus.util.BufferedXmlWriter xmlSingle = com.landawn.abacus.util.Objectory.createBufferedXmlWriter();
+        try {
+            type.serializeTo(xmlSingle, values, singleQuoteConfig);
+            assertEquals("[&apos;9007199254740993&apos;, &apos;-2&apos;]", xmlSingle.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(xmlSingle);
+        }
+
+        final com.landawn.abacus.util.BufferedXmlWriter xmlDefaultZero = com.landawn.abacus.util.Objectory.createBufferedXmlWriter();
+        try {
+            type.serializeTo(xmlDefaultZero, values, new com.landawn.abacus.parser.XmlSerConfig().setWriteLongAsString(true));
+            assertEquals("[9007199254740993, -2]", xmlDefaultZero.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(xmlDefaultZero);
+        }
+
+        final com.landawn.abacus.util.BufferedCsvWriter csvDouble = com.landawn.abacus.util.Objectory.createBufferedCsvWriter();
+        final com.landawn.abacus.util.BufferedCsvWriter csvQuoteProbe = com.landawn.abacus.util.Objectory.createBufferedCsvWriter();
+        try {
+            type.serializeTo(csvDouble, values, doubleQuoteConfig);
+            csvQuoteProbe.writeCharacter('"');
+            final String escapedQuote = csvQuoteProbe.toString();
+            assertEquals("[" + escapedQuote + "9007199254740993" + escapedQuote + ", " + escapedQuote + "-2" + escapedQuote + "]", csvDouble.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(csvDouble);
+            com.landawn.abacus.util.Objectory.recycle(csvQuoteProbe);
+        }
+
+        final com.landawn.abacus.util.BufferedCsvWriter csvSingle = com.landawn.abacus.util.Objectory.createBufferedCsvWriter();
+        try {
+            type.serializeTo(csvSingle, values, singleQuoteConfig);
+            assertEquals("['9007199254740993', '-2']", csvSingle.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(csvSingle);
+        }
     }
 }

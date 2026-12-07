@@ -14,7 +14,9 @@
 
 package com.landawn.abacus.type;
 
+import java.io.BufferedWriter;
 import java.io.IOException;
+import java.io.Writer;
 import java.lang.reflect.Modifier;
 import java.util.EnumMap;
 import java.util.List;
@@ -24,7 +26,11 @@ import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.parser.JsonDeserConfig;
 import com.landawn.abacus.util.ClassUtil;
+import com.landawn.abacus.util.IOUtil;
+import com.landawn.abacus.util.Immutable;
+import com.landawn.abacus.util.ImmutableBiMap;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.Objectory;
 import com.landawn.abacus.util.SK;
 import com.landawn.abacus.util.Strings;
 
@@ -43,6 +49,44 @@ import com.landawn.abacus.util.Strings;
 @SuppressWarnings("java:S2160")
 public class MapType<K, V, T extends Map<K, V>> extends AbstractType<T> {
 
+    private static final Class<?> SPRING_MULTI_VALUE_MAP_CLASS;
+
+    @SuppressWarnings("rawtypes")
+    private static final Class<? extends Map> SPRING_LINKED_MULTI_VALUE_MAP_CLASS;
+
+    private static final Class<?> GUAVA_IMMUTABLE_MAP_CLASS;
+
+    static {
+        Class<?> multiValueMapClass = null;
+        @SuppressWarnings("rawtypes")
+        Class<? extends Map> linkedMultiValueMapClass = null;
+        Class<?> guavaImmutableMapClass = null;
+
+        try {
+            multiValueMapClass = Class.forName("org.springframework.util.MultiValueMap");
+        } catch (final ClassNotFoundException | LinkageError e) {
+            // Spring is optional on the classpath.
+        }
+
+        if (multiValueMapClass != null) {
+            try {
+                linkedMultiValueMapClass = Class.forName("org.springframework.util.LinkedMultiValueMap").asSubclass(Map.class);
+            } catch (final ClassNotFoundException | LinkageError e) {
+                // ignore
+            }
+        }
+
+        try {
+            guavaImmutableMapClass = Class.forName("com.google.common.collect.ImmutableMap");
+        } catch (final ClassNotFoundException | LinkageError e) {
+            // Guava is optional on the classpath.
+        }
+
+        SPRING_MULTI_VALUE_MAP_CLASS = multiValueMapClass;
+        SPRING_LINKED_MULTI_VALUE_MAP_CLASS = linkedMultiValueMapClass;
+        GUAVA_IMMUTABLE_MAP_CLASS = guavaImmutableMapClass;
+    }
+
     private final String declaringName;
 
     private final Class<T> typeClass;
@@ -55,6 +99,11 @@ public class MapType<K, V, T extends Map<K, V>> extends AbstractType<T> {
     private final Type<?> mapValueType;
 
     private final JsonDeserConfig jdc;
+
+    /** Whether {@link #typeClass} is a Spring {@code MultiValueMap}, whose second parameter type is stored as {@code List<V>}. */
+    private final boolean springMultiValueMap;
+
+    private final boolean isImmutable;
 
     /**
      * Package-private constructor for {@code MapType}.
@@ -74,13 +123,7 @@ public class MapType<K, V, T extends Map<K, V>> extends AbstractType<T> {
 
         this.typeClass = typeClass;
 
-        boolean isSpringMultiValueMap = false;
-
-        try {
-            isSpringMultiValueMap = ClassUtil.forName("org.springframework.util.MultiValueMap").isAssignableFrom(typeClass);
-        } catch (final Throwable e) {
-            // ignore
-        }
+        final boolean isSpringMultiValueMap = SPRING_MULTI_VALUE_MAP_CLASS != null && SPRING_MULTI_VALUE_MAP_CLASS.isAssignableFrom(typeClass);
 
         Class<? extends Map> deserializationClass = typeClass;
 
@@ -91,12 +134,9 @@ public class MapType<K, V, T extends Map<K, V>> extends AbstractType<T> {
             parameterTypes = List.of(TypeFactory.getType(keyTypeName), TypeFactory.getType("List<" + valueTypeName + ">"));
             mapValueType = parameterTypes.get(1);
 
-            if (typeClass.isInterface() || Modifier.isAbstract(typeClass.getModifiers())) {
-                final Class<? extends Map> linkedMultiValueMapClass = ClassUtil.forName("org.springframework.util.LinkedMultiValueMap");
-
-                if (typeClass.isAssignableFrom(linkedMultiValueMapClass)) {
-                    deserializationClass = linkedMultiValueMapClass;
-                }
+            if ((typeClass.isInterface() || Modifier.isAbstract(typeClass.getModifiers())) && SPRING_LINKED_MULTI_VALUE_MAP_CLASS != null
+                    && typeClass.isAssignableFrom(SPRING_LINKED_MULTI_VALUE_MAP_CLASS)) {
+                deserializationClass = SPRING_LINKED_MULTI_VALUE_MAP_CLASS;
             }
         } else {
             parameterTypes = List.of(TypeFactory.getType(keyTypeName), TypeFactory.getType(valueTypeName));
@@ -104,8 +144,21 @@ public class MapType<K, V, T extends Map<K, V>> extends AbstractType<T> {
         }
 
         mapImplClass = deserializationClass;
+        springMultiValueMap = isSpringMultiValueMap;
+        isImmutable = Immutable.class.isAssignableFrom(this.typeClass)
+                || (GUAVA_IMMUTABLE_MAP_CLASS != null && GUAVA_IMMUTABLE_MAP_CLASS.isAssignableFrom(this.typeClass));
 
         jdc = JsonDeserConfig.create().setMapKeyType(parameterTypes.get(0)).setMapValueType(mapValueType);
+    }
+
+    /**
+     * Returns whether this handler describes a Spring {@code MultiValueMap}. Its {@link #parameterTypes()} are
+     * {@code [K, List<V>]} (the map's value type), while the Java declaration's type arguments are {@code <K, V>}.
+     *
+     * @return {@code true} for a Spring {@code MultiValueMap} type
+     */
+    boolean isSpringMultiValueMap() {
+        return springMultiValueMap;
     }
 
     /**
@@ -154,6 +207,17 @@ public class MapType<K, V, T extends Map<K, V>> extends AbstractType<T> {
     @Override
     public boolean isMap() {
         return true;
+    }
+
+    /**
+     * Indicates whether maps handled by this type are immutable (e.g., {@link ImmutableBiMap}
+     * or Guava {@code ImmutableMap} subtypes).
+     *
+     * @return {@code true} if {@link #javaType()} is a known immutable map type, {@code false} otherwise
+     */
+    @Override
+    public boolean isImmutable() {
+        return isImmutable;
     }
 
     /**
@@ -252,12 +316,15 @@ public class MapType<K, V, T extends Map<K, V>> extends AbstractType<T> {
     @MayReturnNull
     @Override
     public T valueOf(final String str) throws ParsingException, IllegalArgumentException, NumberFormatException, RuntimeException {
-        if (Strings.isEmpty(str) || Strings.isBlank(str)) {
+        if (Strings.isBlank(str)) {
             return null; // NOSONAR
-        } else if ("{}".equals(str) && !(mapImplClass == EnumMap.class && parameterTypes.get(0).javaType().isEnum())) {
-            // An enum-keyed EnumMap is left to the parser below: N.newMap(EnumMap.class) returns a HashMap (EnumMap has no
-            // no-arg constructor), whereas the parser creates an EnumMap of the declared key enum, as for any other text.
-            return (T) N.newMap(mapImplClass);
+        } else if ("{}".equals(str) && !EnumMap.class.isAssignableFrom(mapImplClass) && !ImmutableBiMap.class.isAssignableFrom(mapImplClass)
+                && !mapImplClass.isAnonymousClass()) {
+            // Delegate EnumMap (N.newMap falls back to HashMap), ImmutableBiMap (N.newMap throws while jsonParser
+            // returns ImmutableBiMap.empty()), and anonymous classes (rejected by N.newMap) to jsonParser.
+            // Also check isInstance because N.newMap returns a mutable fallback for ImmutableMap/ImmutableSortedMap.
+            final Map<?, ?> result = N.newMap(mapImplClass);
+            return mapImplClass.isInstance(result) ? (T) result : (T) Utils.jsonParser.deserialize(str, jdc, mapImplClass);
         } else {
             return (T) Utils.jsonParser.deserialize(str, jdc, mapImplClass);
         }
@@ -301,6 +368,51 @@ public class MapType<K, V, T extends Map<K, V>> extends AbstractType<T> {
     public void appendTo(final Appendable appendable, final T x) throws NullPointerException, IOException, RuntimeException {
         if (x == null) {
             appendable.append(NULL_STRING);
+        } else if (appendable instanceof Writer writer) {
+            final boolean isBufferedWriter = IOUtil.isBufferedWriter(writer);
+            final Writer bw = isBufferedWriter ? writer : Objectory.createBufferedWriter(writer); //NOSONAR
+            Throwable failure = null;
+
+            try {
+                final Type keyType = parameterTypes.get(0);
+                final Type valueType = mapValueType;
+
+                bw.write(SK._BRACE_L);
+
+                int i = 0;
+                for (final Map.Entry<K, V> entry : x.entrySet()) {
+                    if (i++ > 0) {
+                        bw.write(ELEMENT_SEPARATOR_CHAR_ARRAY);
+                    }
+
+                    if (entry.getKey() == null) {
+                        bw.write(NULL_CHAR_ARRAY);
+                    } else {
+                        AbstractTupleType.appendElement(bw, keyType, entry.getKey());
+                    }
+
+                    bw.write(SK._COLON);
+
+                    if (entry.getValue() == null) {
+                        bw.write(NULL_CHAR_ARRAY);
+                    } else {
+                        AbstractTupleType.appendElement(bw, valueType, entry.getValue());
+                    }
+                }
+
+                bw.write(SK._BRACE_R);
+
+                if (!isBufferedWriter) {
+                    bw.flush();
+                }
+            } catch (final IOException | RuntimeException | Error e) {
+                failure = e;
+                throw e;
+            } finally {
+                if (!isBufferedWriter) {
+                    Utils.recycle((BufferedWriter) bw, failure);
+                }
+            }
         } else {
             final Type keyType = parameterTypes.get(0);
             final Type valueType = mapValueType;

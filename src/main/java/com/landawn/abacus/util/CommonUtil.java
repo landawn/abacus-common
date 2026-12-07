@@ -18,6 +18,7 @@ package com.landawn.abacus.util;
 
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.Reader;
 import java.io.StringReader;
 import java.lang.reflect.Constructor;
@@ -74,6 +75,8 @@ import java.util.TreeSet;
 import java.util.Vector;
 import java.util.WeakHashMap;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingDeque;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -634,40 +637,17 @@ sealed class CommonUtil permits N {
     // Sentinel used where a real null cannot be stored.
     static final Object NULL_SENTINEL = ClassUtil.newNullSentinel();
 
-    // Reusable empty arrays by component type.
-    static final Map<Class<?>, Object> CLASS_EMPTY_ARRAY = new ConcurrentHashMap<>();
-
-    static {
-        CLASS_EMPTY_ARRAY.put(boolean.class, EMPTY_BOOLEAN_ARRAY);
-        CLASS_EMPTY_ARRAY.put(Boolean.class, EMPTY_BOOLEAN_OBJ_ARRAY);
-
-        CLASS_EMPTY_ARRAY.put(char.class, EMPTY_CHAR_ARRAY);
-        CLASS_EMPTY_ARRAY.put(Character.class, EMPTY_CHAR_OBJ_ARRAY);
-
-        CLASS_EMPTY_ARRAY.put(byte.class, EMPTY_BYTE_ARRAY);
-        CLASS_EMPTY_ARRAY.put(Byte.class, EMPTY_BYTE_OBJ_ARRAY);
-
-        CLASS_EMPTY_ARRAY.put(short.class, EMPTY_SHORT_ARRAY);
-        CLASS_EMPTY_ARRAY.put(Short.class, EMPTY_SHORT_OBJ_ARRAY);
-
-        CLASS_EMPTY_ARRAY.put(int.class, EMPTY_INT_ARRAY);
-        CLASS_EMPTY_ARRAY.put(Integer.class, EMPTY_INT_OBJ_ARRAY);
-
-        CLASS_EMPTY_ARRAY.put(long.class, EMPTY_LONG_ARRAY);
-        CLASS_EMPTY_ARRAY.put(Long.class, EMPTY_LONG_OBJ_ARRAY);
-
-        CLASS_EMPTY_ARRAY.put(float.class, EMPTY_FLOAT_ARRAY);
-        CLASS_EMPTY_ARRAY.put(Float.class, EMPTY_FLOAT_OBJ_ARRAY);
-
-        CLASS_EMPTY_ARRAY.put(double.class, EMPTY_DOUBLE_ARRAY);
-        CLASS_EMPTY_ARRAY.put(Double.class, EMPTY_DOUBLE_OBJ_ARRAY);
-
-        CLASS_EMPTY_ARRAY.put(String.class, EMPTY_STRING_ARRAY);
-        CLASS_EMPTY_ARRAY.put(Object.class, EMPTY_OBJECT_ARRAY);
-    }
+    // Reusable empty arrays by component type (immutable to prevent accidental ClassLoader-leaking puts).
+    static final Map<Class<?>, Object> CLASS_EMPTY_ARRAY = Map.ofEntries(Map.entry(boolean.class, EMPTY_BOOLEAN_ARRAY),
+            Map.entry(Boolean.class, EMPTY_BOOLEAN_OBJ_ARRAY), Map.entry(char.class, EMPTY_CHAR_ARRAY), Map.entry(Character.class, EMPTY_CHAR_OBJ_ARRAY),
+            Map.entry(byte.class, EMPTY_BYTE_ARRAY), Map.entry(Byte.class, EMPTY_BYTE_OBJ_ARRAY), Map.entry(short.class, EMPTY_SHORT_ARRAY),
+            Map.entry(Short.class, EMPTY_SHORT_OBJ_ARRAY), Map.entry(int.class, EMPTY_INT_ARRAY), Map.entry(Integer.class, EMPTY_INT_OBJ_ARRAY),
+            Map.entry(long.class, EMPTY_LONG_ARRAY), Map.entry(Long.class, EMPTY_LONG_OBJ_ARRAY), Map.entry(float.class, EMPTY_FLOAT_ARRAY),
+            Map.entry(Float.class, EMPTY_FLOAT_OBJ_ARRAY), Map.entry(double.class, EMPTY_DOUBLE_ARRAY), Map.entry(Double.class, EMPTY_DOUBLE_OBJ_ARRAY),
+            Map.entry(String.class, EMPTY_STRING_ARRAY), Map.entry(Object.class, EMPTY_OBJECT_ARRAY));
 
     // Compact internal type identifiers for primitive and wrapper classes.
-    static final Map<Class<?>, Integer> CLASS_TYPE_ENUM = new HashMap<>();
+    static final Map<Class<?>, Integer> CLASS_TYPE_ENUM = new HashMap<>(64);
 
     static {
         CLASS_TYPE_ENUM.put(boolean.class, 1);
@@ -702,7 +682,9 @@ sealed class CommonUtil permits N {
     private static final ClassValue<ImmutableList<? extends Enum<?>>> enumListPool = new ClassValue<>() {
         @Override
         protected ImmutableList<? extends Enum<?>> computeValue(final Class<?> enumClass) {
-            return ImmutableList.wrap(toList((Enum<?>[]) enumClass.getEnumConstants()));
+            final Enum<?>[] enums = (Enum<?>[]) enumClass.getEnumConstants();
+
+            return isEmpty(enums) ? ImmutableList.empty() : ImmutableList.create(Array.asList(enums), false, true);
         }
     };
 
@@ -712,23 +694,29 @@ sealed class CommonUtil permits N {
         protected ImmutableSet<? extends Enum<?>> computeValue(final Class<?> enumClass) {
             // EnumSet.allOf needs a Class<E extends Enum<E>>, which cannot be recovered from Class<?> without a raw
             // cast. Kept over a LinkedHashSet built from getEnumConstants() so the wrapped set stays bitmask-backed.
-            return ImmutableSet.wrap(EnumSet.allOf((Class) enumClass));
+            return new ImmutableSet<>(EnumSet.allOf((Class) enumClass), false, true);
         }
     };
 
     private static final ClassValue<ImmutableBiMap<? extends Enum<?>, String>> enumMapPool = new ClassValue<>() {
+        @SuppressWarnings({ "unchecked", "rawtypes" })
         @Override
         protected ImmutableBiMap<? extends Enum<?>, String> computeValue(final Class<?> enumClass) {
-            @SuppressWarnings({ "unchecked", "rawtypes" })
-            final Map<Enum<?>, String> keyMap = new EnumMap(enumClass);
-            final Map<String, Enum<?>> valueMap = new HashMap<>();
+            final Enum<?>[] enums = (Enum<?>[]) enumClass.getEnumConstants();
 
-            for (final Enum<?> e : (Enum<?>[]) enumClass.getEnumConstants()) {
+            if (isEmpty(enums)) {
+                return ImmutableBiMap.empty();
+            }
+
+            final Map<Enum<?>, String> keyMap = new EnumMap(enumClass);
+            final Map<String, Enum<?>> valueMap = newLinkedHashMap(enums.length);
+
+            for (final Enum<?> e : enums) {
                 keyMap.put(e, e.name());
                 valueMap.put(e.name(), e);
             }
 
-            return ImmutableBiMap.wrap(new BiMap<>(keyMap, valueMap));
+            return new ImmutableBiMap<>(new BiMap<>(() -> new EnumMap(enumClass), Suppliers.ofLinkedHashMap(), keyMap, valueMap), true);
         }
     };
 
@@ -740,7 +728,7 @@ sealed class CommonUtil permits N {
 
     static final String[] intStringCache = new String[intStringCacheHigh - intStringCacheLow];
 
-    static final Map<String, Integer> stringIntCache = new HashMap<>((int) (intStringCache.length * 1.5));
+    static final Map<String, Integer> stringIntCache = HashMap.newHashMap(intStringCache.length);
 
     static {
         for (int i = 0, j = intStringCacheLow, len = intStringCache.length; i < len; i++, j++) {
@@ -2118,6 +2106,32 @@ sealed class CommonUtil permits N {
         }
     }
 
+    private static boolean isNullElementForbiddingCollection(final Collection<?> c) {
+        if (c instanceof EnumSet) {
+            return true;
+        }
+
+        final Class<?> cls = c.getClass();
+
+        return cls == ConcurrentSkipListSet.class || cls == ArrayDeque.class || cls == PriorityQueue.class || cls == ConcurrentLinkedQueue.class
+                || cls == ConcurrentLinkedDeque.class || cls == ArrayBlockingQueue.class || cls == LinkedBlockingQueue.class || cls == LinkedBlockingDeque.class
+                || cls == PriorityBlockingQueue.class || cls == LinkedTransferQueue.class;
+    }
+
+    private static boolean isNullKeyForbiddingMap(final Map<?, ?> m) {
+        final Class<?> cls = m.getClass();
+
+        return cls == ConcurrentHashMap.class || cls == Hashtable.class || cls == EnumMap.class || cls == ConcurrentSkipListMap.class || cls == BiMap.class
+                || cls == ImmutableBiMap.class;
+    }
+
+    private static boolean isNullValueForbiddingMap(final Map<?, ?> m) {
+        final Class<?> cls = m.getClass();
+
+        return cls == ConcurrentHashMap.class || cls == Hashtable.class || cls == ConcurrentSkipListMap.class || cls == BiMap.class
+                || cls == ImmutableBiMap.class;
+    }
+
     /**
      * Checks if the specified {@code Collection} does not contain any {@code null} element, and throws {@code IllegalArgumentException} if it does.
      *
@@ -2136,7 +2150,17 @@ sealed class CommonUtil permits N {
      * @throws IllegalArgumentException if {@code c} contains a {@code null} element.
      */
     public static void checkElementNotNull(final Collection<?> c) throws IllegalArgumentException {
-        if (isEmpty(c)) {
+        if (isEmpty(c) || isNullElementForbiddingCollection(c)) {
+            return;
+        }
+
+        final Class<?> cls = c.getClass();
+
+        if (cls == HashSet.class || cls == LinkedHashSet.class) {
+            if (c.contains(null)) {
+                throw new IllegalArgumentException("null element is found in collection");
+            }
+
             return;
         }
 
@@ -2166,7 +2190,21 @@ sealed class CommonUtil permits N {
      * @throws IllegalArgumentException if {@code c} contains a {@code null} element.
      */
     public static void checkElementNotNull(final Collection<?> c, final String argNameOrErrorMsg) throws IllegalArgumentException {
-        if (isEmpty(c)) {
+        if (isEmpty(c) || isNullElementForbiddingCollection(c)) {
+            return;
+        }
+
+        final Class<?> cls = c.getClass();
+
+        if (cls == HashSet.class || cls == LinkedHashSet.class) {
+            if (c.contains(null)) {
+                if (isArgNameOnly(argNameOrErrorMsg)) {
+                    throw new IllegalArgumentException("null element is found in " + argNameOrErrorMsg);
+                } else {
+                    throw new IllegalArgumentException(argNameOrErrorMsg);
+                }
+            }
+
             return;
         }
 
@@ -2201,7 +2239,17 @@ sealed class CommonUtil permits N {
      * @throws IllegalArgumentException if {@code m} contains a {@code null} key.
      */
     public static void checkKeyNotNull(final Map<?, ?> m) throws IllegalArgumentException {
-        if (isEmpty(m)) {
+        if (isEmpty(m) || isNullKeyForbiddingMap(m)) {
+            return;
+        }
+
+        final Class<?> cls = m.getClass();
+
+        if (cls == HashMap.class || cls == LinkedHashMap.class || cls == IdentityHashMap.class || cls == WeakHashMap.class) {
+            if (m.containsKey(null)) {
+                throw new IllegalArgumentException("null key is found in Map");
+            }
+
             return;
         }
 
@@ -2233,7 +2281,21 @@ sealed class CommonUtil permits N {
      * @throws IllegalArgumentException if {@code m} contains a {@code null} key.
      */
     public static void checkKeyNotNull(final Map<?, ?> m, final String argNameOrErrorMsg) throws IllegalArgumentException {
-        if (isEmpty(m)) {
+        if (isEmpty(m) || isNullKeyForbiddingMap(m)) {
+            return;
+        }
+
+        final Class<?> cls = m.getClass();
+
+        if (cls == HashMap.class || cls == LinkedHashMap.class || cls == IdentityHashMap.class || cls == WeakHashMap.class) {
+            if (m.containsKey(null)) {
+                if (isArgNameOnly(argNameOrErrorMsg)) {
+                    throw new IllegalArgumentException("null key is found in " + argNameOrErrorMsg);
+                } else {
+                    throw new IllegalArgumentException(argNameOrErrorMsg);
+                }
+            }
+
             return;
         }
 
@@ -2268,7 +2330,7 @@ sealed class CommonUtil permits N {
      * @throws IllegalArgumentException if {@code m} contains a {@code null} value.
      */
     public static void checkValueNotNull(final Map<?, ?> m) throws IllegalArgumentException {
-        if (isEmpty(m)) {
+        if (isEmpty(m) || isNullValueForbiddingMap(m)) {
             return;
         }
 
@@ -2300,7 +2362,7 @@ sealed class CommonUtil permits N {
      * @throws IllegalArgumentException if {@code m} contains a {@code null} value.
      */
     public static void checkValueNotNull(final Map<?, ?> m, final String argNameOrErrorMsg) throws IllegalArgumentException {
-        if (isEmpty(m)) {
+        if (isEmpty(m) || isNullValueForbiddingMap(m)) {
             return;
         }
 
@@ -3207,6 +3269,12 @@ sealed class CommonUtil permits N {
         }
     }
 
+    // The text a format(..) placeholder receives for an argument: "null" also when toString() returns null.
+    private static String toNonNullString(final Object arg) {
+        final String s = toString(arg);
+        return s == null ? Strings.NULL : s;
+    }
+
     /**
      * Formats a template string by substituting the first {@code {}} placeholder with the provided argument - or,
      * only if the template contains no {@code {}} at all, the first {@code %s} placeholder.
@@ -3218,30 +3286,31 @@ sealed class CommonUtil permits N {
      */
     static String format(String template, final Object arg) {
         template = String.valueOf(template); // null -> "null"
-        final String stringArg = toString(arg);
+        final String stringArg = toNonNullString(arg);
 
         // start substituting the arguments into the '%s' placeholders
-        final StringBuilder sb = Objectory.createStringBuilder(template.length() + stringArg.length() + 4);
+        final StringBuilder sb = Objectory.createStringBuilder((int) Math.min((long) template.length() + stringArg.length() + 4, MAX_ARRAY_SIZE));
 
-        String placeholder = "{}";
-        int placeholderStart = template.indexOf(placeholder);
+        try {
+            String placeholder = "{}";
+            int placeholderStart = template.indexOf(placeholder);
 
-        if (placeholderStart < 0) {
-            placeholder = "%s";
-            placeholderStart = template.indexOf(placeholder);
+            if (placeholderStart < 0) {
+                placeholder = "%s";
+                placeholderStart = template.indexOf(placeholder);
+            }
+
+            if (placeholderStart >= 0) {
+                sb.append(template, 0, placeholderStart).append(stringArg).append(template, placeholderStart + 2, template.length());
+            } else {
+                sb.append(template).append(": [").append(stringArg).append(']');
+            }
+
+            return sb.toString();
+        } finally {
+            // Keep Objectory.recycle(sb) in finally so the pooled builder is always returned even on failure.
+            Objectory.recycle(sb);
         }
-
-        if (placeholderStart >= 0) {
-            sb.append(template, 0, placeholderStart).append(stringArg).append(template, placeholderStart + 2, template.length());
-        } else {
-            sb.append(template).append(": [").append(stringArg).append(']');
-        }
-
-        final String result = sb.toString();
-
-        Objectory.recycle(sb);
-
-        return result;
     }
 
     /**
@@ -3257,59 +3326,61 @@ sealed class CommonUtil permits N {
      */
     static String format(String template, final Object arg1, final Object arg2) {
         template = String.valueOf(template); // null -> "null"
-        final String stringArg1 = toString(arg1);
-        final String stringArg2 = toString(arg2);
+        final String stringArg1 = toNonNullString(arg1);
+        final String stringArg2 = toNonNullString(arg2);
 
         // start substituting the arguments into the '%s' placeholders
-        final StringBuilder sb = Objectory.createStringBuilder(template.length() + (stringArg1.length() + stringArg2.length()) + 8);
+        final StringBuilder sb = Objectory
+                .createStringBuilder((int) Math.min((long) template.length() + stringArg1.length() + stringArg2.length() + 8, MAX_ARRAY_SIZE));
 
-        String placeholder = "{}";
-        int placeholderStart = template.indexOf(placeholder);
+        try {
+            String placeholder = "{}";
+            int placeholderStart = template.indexOf(placeholder);
 
-        if (placeholderStart < 0) {
-            placeholder = "%s";
-            placeholderStart = template.indexOf(placeholder);
-        }
+            if (placeholderStart < 0) {
+                placeholder = "%s";
+                placeholderStart = template.indexOf(placeholder);
+            }
 
-        int templateStart = 0;
-        int placeholderCount = 0;
-
-        if (placeholderStart >= 0) {
-            placeholderCount++;
-            sb.append(template, templateStart, placeholderStart);
-            sb.append(stringArg1);
-            templateStart = placeholderStart + 2;
-            placeholderStart = template.indexOf(placeholder, templateStart);
+            int templateStart = 0;
+            int placeholderCount = 0;
 
             if (placeholderStart >= 0) {
                 placeholderCount++;
                 sb.append(template, templateStart, placeholderStart);
-                sb.append(stringArg2);
+                sb.append(stringArg1);
                 templateStart = placeholderStart + 2;
+                placeholderStart = template.indexOf(placeholder, templateStart);
+
+                if (placeholderStart >= 0) {
+                    placeholderCount++;
+                    sb.append(template, templateStart, placeholderStart);
+                    sb.append(stringArg2);
+                    templateStart = placeholderStart + 2;
+                }
+
+                sb.append(template, templateStart, template.length());
+            } else {
+                sb.append(template);
             }
 
-            sb.append(template, templateStart, template.length());
-        } else {
-            sb.append(template);
+            if (placeholderCount == 0) {
+                sb.append(": [");
+                sb.append(stringArg1);
+                sb.append(", ");
+                sb.append(stringArg2);
+                sb.append(']');
+            } else if (placeholderCount == 1) {
+                sb.append(": [");
+                sb.append(stringArg2);
+                sb.append(']');
+            }
+
+            return sb.toString();
+        } finally {
+            // Keep Objectory.recycle(sb) in finally so the pooled builder is always returned even on failure.
+            Objectory.recycle(sb);
         }
-
-        if (placeholderCount == 0) {
-            sb.append(": [");
-            sb.append(stringArg1);
-            sb.append(", ");
-            sb.append(stringArg2);
-            sb.append(']');
-        } else if (placeholderCount == 1) {
-            sb.append(": [");
-            sb.append(stringArg2);
-            sb.append(']');
-        }
-
-        final String result = sb.toString();
-
-        Objectory.recycle(sb);
-
-        return result;
     }
 
     /**
@@ -3326,76 +3397,78 @@ sealed class CommonUtil permits N {
      */
     static String format(String template, final Object arg1, final Object arg2, final Object arg3) {
         template = String.valueOf(template); // null -> "null"
-        String stringArg1 = toString(arg1);
-        String stringArg2 = toString(arg2);
-        String stringArg3 = toString(arg3);
+        final String stringArg1 = toNonNullString(arg1);
+        final String stringArg2 = toNonNullString(arg2);
+        final String stringArg3 = toNonNullString(arg3);
 
         // start substituting the arguments into the '%s' placeholders
-        final StringBuilder sb = Objectory.createStringBuilder(template.length() + (stringArg1.length() + stringArg2.length() + stringArg3.length()) + 12);
+        final StringBuilder sb = Objectory.createStringBuilder(
+                (int) Math.min((long) template.length() + stringArg1.length() + stringArg2.length() + stringArg3.length() + 12, MAX_ARRAY_SIZE));
 
-        String placeholder = "{}";
-        int placeholderStart = template.indexOf(placeholder);
+        try {
+            String placeholder = "{}";
+            int placeholderStart = template.indexOf(placeholder);
 
-        if (placeholderStart < 0) {
-            placeholder = "%s";
-            placeholderStart = template.indexOf(placeholder);
-        }
+            if (placeholderStart < 0) {
+                placeholder = "%s";
+                placeholderStart = template.indexOf(placeholder);
+            }
 
-        int templateStart = 0;
-        int placeholderCount = 0;
-
-        if (placeholderStart >= 0) {
-            placeholderCount++;
-            sb.append(template, templateStart, placeholderStart);
-            sb.append(stringArg1);
-            templateStart = placeholderStart + 2;
-            placeholderStart = template.indexOf(placeholder, templateStart);
+            int templateStart = 0;
+            int placeholderCount = 0;
 
             if (placeholderStart >= 0) {
                 placeholderCount++;
                 sb.append(template, templateStart, placeholderStart);
-                sb.append(stringArg2);
+                sb.append(stringArg1);
                 templateStart = placeholderStart + 2;
                 placeholderStart = template.indexOf(placeholder, templateStart);
 
                 if (placeholderStart >= 0) {
                     placeholderCount++;
                     sb.append(template, templateStart, placeholderStart);
-                    sb.append(stringArg3);
+                    sb.append(stringArg2);
                     templateStart = placeholderStart + 2;
+                    placeholderStart = template.indexOf(placeholder, templateStart);
+
+                    if (placeholderStart >= 0) {
+                        placeholderCount++;
+                        sb.append(template, templateStart, placeholderStart);
+                        sb.append(stringArg3);
+                        templateStart = placeholderStart + 2;
+                    }
                 }
+
+                sb.append(template, templateStart, template.length());
+            } else {
+                sb.append(template);
             }
 
-            sb.append(template, templateStart, template.length());
-        } else {
-            sb.append(template);
+            if (placeholderCount == 0) {
+                sb.append(": [");
+                sb.append(stringArg1);
+                sb.append(", ");
+                sb.append(stringArg2);
+                sb.append(", ");
+                sb.append(stringArg3);
+                sb.append(']');
+            } else if (placeholderCount == 1) {
+                sb.append(": [");
+                sb.append(stringArg2);
+                sb.append(", ");
+                sb.append(stringArg3);
+                sb.append(']');
+            } else if (placeholderCount == 2) {
+                sb.append(": [");
+                sb.append(stringArg3);
+                sb.append(']');
+            }
+
+            return sb.toString();
+        } finally {
+            // Keep Objectory.recycle(sb) in finally so the pooled builder is always returned even on failure.
+            Objectory.recycle(sb);
         }
-
-        if (placeholderCount == 0) {
-            sb.append(": [");
-            sb.append(stringArg1);
-            sb.append(", ");
-            sb.append(stringArg2);
-            sb.append(", ");
-            sb.append(stringArg3);
-            sb.append(']');
-        } else if (placeholderCount == 1) {
-            sb.append(": [");
-            sb.append(stringArg2);
-            sb.append(", ");
-            sb.append(stringArg3);
-            sb.append(']');
-        } else if (placeholderCount == 2) {
-            sb.append(": [");
-            sb.append(stringArg3);
-            sb.append(']');
-        }
-
-        final String result = sb.toString();
-
-        Objectory.recycle(sb);
-
-        return result;
     }
 
     /**
@@ -3412,14 +3485,19 @@ sealed class CommonUtil permits N {
      */
     // Note that this is somewhat-improperly used from Verify.java as well.
     static String format(String template, final Object... arguments) {
+        if (arguments == null) {
+            // Uncast null or null reference array binds to Object... instead of Object; format it as a single null arg.
+            return format(template, (Object) null);
+        }
+
         template = String.valueOf(template); // null -> "null"
 
-        if (isEmpty(arguments)) {
+        if (arguments.length == 0) {
             return template;
         }
 
         // start substituting the arguments into the '%s' placeholders
-        final StringBuilder sb = Objectory.createStringBuilder(template.length() + 16 * arguments.length);
+        final StringBuilder sb = Objectory.createStringBuilder((int) Math.min(template.length() + 16L * arguments.length, MAX_ARRAY_SIZE));
 
         try {
             int templateStart = 0;
@@ -3460,8 +3538,7 @@ sealed class CommonUtil permits N {
 
             return sb.toString();
         } finally {
-            // Unlike the fixed-arity overloads, this one calls toString(...) while the pooled builder is
-            // checked out, so a throwing element toString() would otherwise leak it out of the pool.
+            // Keep Objectory.recycle(sb) in finally so the pooled builder is always returned even on failure.
             Objectory.recycle(sb);
         }
     }
@@ -4746,14 +4823,14 @@ sealed class CommonUtil permits N {
      * N.equals(a, 0, b, 0, 3);  // returns false
      * }</pre>
      *
-     * @param a the first boolean array; may be {@code null} (accepted only when {@code length} is 0)
+     * @param a the first boolean array; may be {@code null} (accepted only when {@code fromIndexA} and {@code length} are 0)
      * @param fromIndexA the starting index in the first array, inclusive
-     * @param b the second boolean array; may be {@code null} (accepted only when {@code length} is 0)
+     * @param b the second boolean array; may be {@code null} (accepted only when {@code fromIndexB} and {@code length} are 0)
      * @param fromIndexB the starting index in the second array, inclusive
      * @param length the number of elements to compare
      * @return {@code true} if the specified range of elements in both arrays are equal, {@code false} otherwise
      * @throws IllegalArgumentException if {@code length} is negative.
-     * @throws IndexOutOfBoundsException if {@code fromIndexA} or {@code fromIndexB} is negative, or {@code fromIndexA + length} exceeds the length of {@code a}, or {@code fromIndexB + length} exceeds the length of {@code b}
+     * @throws IndexOutOfBoundsException if {@code fromIndexA} or {@code fromIndexB} is negative, or {@code fromIndexA + length} exceeds the length of {@code a}, or {@code fromIndexB + length} exceeds the length of {@code b}, treating a {@code null} array as length zero.
      * @see Arrays#equals(boolean[], boolean[])
      */
     public static boolean equals(final boolean[] a, final int fromIndexA, final boolean[] b, final int fromIndexB, final int length)
@@ -4800,14 +4877,14 @@ sealed class CommonUtil permits N {
      * N.equals(a, 0, b, 0, 3);  // returns false
      * }</pre>
      *
-     * @param a the first char array; may be {@code null} (accepted only when {@code length} is 0)
+     * @param a the first char array; may be {@code null} (accepted only when {@code fromIndexA} and {@code length} are 0)
      * @param fromIndexA the starting index in the first array, inclusive
-     * @param b the second char array; may be {@code null} (accepted only when {@code length} is 0)
+     * @param b the second char array; may be {@code null} (accepted only when {@code fromIndexB} and {@code length} are 0)
      * @param fromIndexB the starting index in the second array, inclusive
      * @param length the number of elements to compare
      * @return {@code true} if the specified range of elements in both arrays are equal, {@code false} otherwise
      * @throws IllegalArgumentException if {@code length} is negative.
-     * @throws IndexOutOfBoundsException if {@code fromIndexA} or {@code fromIndexB} is negative, or {@code fromIndexA + length} exceeds the length of {@code a}, or {@code fromIndexB + length} exceeds the length of {@code b}
+     * @throws IndexOutOfBoundsException if {@code fromIndexA} or {@code fromIndexB} is negative, or {@code fromIndexA + length} exceeds the length of {@code a}, or {@code fromIndexB + length} exceeds the length of {@code b}, treating a {@code null} array as length zero.
      * @see Arrays#equals(char[], char[])
      */
     public static boolean equals(final char[] a, final int fromIndexA, final char[] b, final int fromIndexB, final int length)
@@ -4854,14 +4931,14 @@ sealed class CommonUtil permits N {
      * N.equals(a, 0, b, 0, 3);  // returns false
      * }</pre>
      *
-     * @param a the first byte array; may be {@code null} (accepted only when {@code length} is 0)
+     * @param a the first byte array; may be {@code null} (accepted only when {@code fromIndexA} and {@code length} are 0)
      * @param fromIndexA the starting index in the first array, inclusive
-     * @param b the second byte array; may be {@code null} (accepted only when {@code length} is 0)
+     * @param b the second byte array; may be {@code null} (accepted only when {@code fromIndexB} and {@code length} are 0)
      * @param fromIndexB the starting index in the second array, inclusive
      * @param length the number of elements to compare
      * @return {@code true} if the specified range of elements in both arrays are equal, {@code false} otherwise
      * @throws IllegalArgumentException if {@code length} is negative.
-     * @throws IndexOutOfBoundsException if {@code fromIndexA} or {@code fromIndexB} is negative, or {@code fromIndexA + length} exceeds the length of {@code a}, or {@code fromIndexB + length} exceeds the length of {@code b}
+     * @throws IndexOutOfBoundsException if {@code fromIndexA} or {@code fromIndexB} is negative, or {@code fromIndexA + length} exceeds the length of {@code a}, or {@code fromIndexB + length} exceeds the length of {@code b}, treating a {@code null} array as length zero.
      * @see Arrays#equals(byte[], byte[])
      */
     public static boolean equals(final byte[] a, final int fromIndexA, final byte[] b, final int fromIndexB, final int length)
@@ -4908,14 +4985,14 @@ sealed class CommonUtil permits N {
      * N.equals(a, 0, b, 0, 3);  // returns false
      * }</pre>
      *
-     * @param a the first short array; may be {@code null} (accepted only when {@code length} is 0)
+     * @param a the first short array; may be {@code null} (accepted only when {@code fromIndexA} and {@code length} are 0)
      * @param fromIndexA the starting index in the first array, inclusive
-     * @param b the second short array; may be {@code null} (accepted only when {@code length} is 0)
+     * @param b the second short array; may be {@code null} (accepted only when {@code fromIndexB} and {@code length} are 0)
      * @param fromIndexB the starting index in the second array, inclusive
      * @param length the number of elements to compare
      * @return {@code true} if the specified range of elements in both arrays are equal, {@code false} otherwise
      * @throws IllegalArgumentException if {@code length} is negative.
-     * @throws IndexOutOfBoundsException if {@code fromIndexA} or {@code fromIndexB} is negative, or {@code fromIndexA + length} exceeds the length of {@code a}, or {@code fromIndexB + length} exceeds the length of {@code b}
+     * @throws IndexOutOfBoundsException if {@code fromIndexA} or {@code fromIndexB} is negative, or {@code fromIndexA + length} exceeds the length of {@code a}, or {@code fromIndexB + length} exceeds the length of {@code b}, treating a {@code null} array as length zero.
      * @see Arrays#equals(short[], short[])
      */
     public static boolean equals(final short[] a, final int fromIndexA, final short[] b, final int fromIndexB, final int length)
@@ -4962,14 +5039,14 @@ sealed class CommonUtil permits N {
      * N.equals(a, 0, b, 0, 3);  // returns false
      * }</pre>
      *
-     * @param a the first int array; may be {@code null} (accepted only when {@code length} is 0)
+     * @param a the first int array; may be {@code null} (accepted only when {@code fromIndexA} and {@code length} are 0)
      * @param fromIndexA the starting index in the first array, inclusive
-     * @param b the second int array; may be {@code null} (accepted only when {@code length} is 0)
+     * @param b the second int array; may be {@code null} (accepted only when {@code fromIndexB} and {@code length} are 0)
      * @param fromIndexB the starting index in the second array, inclusive
      * @param length the number of elements to compare
      * @return {@code true} if the specified range of elements in both arrays are equal, {@code false} otherwise
      * @throws IllegalArgumentException if {@code length} is negative.
-     * @throws IndexOutOfBoundsException if {@code fromIndexA} or {@code fromIndexB} is negative, or {@code fromIndexA + length} exceeds the length of {@code a}, or {@code fromIndexB + length} exceeds the length of {@code b}
+     * @throws IndexOutOfBoundsException if {@code fromIndexA} or {@code fromIndexB} is negative, or {@code fromIndexA + length} exceeds the length of {@code a}, or {@code fromIndexB + length} exceeds the length of {@code b}, treating a {@code null} array as length zero.
      * @see Arrays#equals(int[], int[])
      */
     public static boolean equals(final int[] a, final int fromIndexA, final int[] b, final int fromIndexB, final int length)
@@ -5016,14 +5093,14 @@ sealed class CommonUtil permits N {
      * N.equals(a, 0, b, 0, 3);  // returns false
      * }</pre>
      *
-     * @param a the first long array; may be {@code null} (accepted only when {@code length} is 0)
+     * @param a the first long array; may be {@code null} (accepted only when {@code fromIndexA} and {@code length} are 0)
      * @param fromIndexA the starting index in the first array, inclusive
-     * @param b the second long array; may be {@code null} (accepted only when {@code length} is 0)
+     * @param b the second long array; may be {@code null} (accepted only when {@code fromIndexB} and {@code length} are 0)
      * @param fromIndexB the starting index in the second array, inclusive
      * @param length the number of elements to compare
      * @return {@code true} if the specified range of elements in both arrays are equal, {@code false} otherwise
      * @throws IllegalArgumentException if {@code length} is negative.
-     * @throws IndexOutOfBoundsException if {@code fromIndexA} or {@code fromIndexB} is negative, or {@code fromIndexA + length} exceeds the length of {@code a}, or {@code fromIndexB + length} exceeds the length of {@code b}
+     * @throws IndexOutOfBoundsException if {@code fromIndexA} or {@code fromIndexB} is negative, or {@code fromIndexA + length} exceeds the length of {@code a}, or {@code fromIndexB + length} exceeds the length of {@code b}, treating a {@code null} array as length zero.
      * @see Arrays#equals(long[], long[])
      */
     public static boolean equals(final long[] a, final int fromIndexA, final long[] b, final int fromIndexB, final int length)
@@ -5070,14 +5147,14 @@ sealed class CommonUtil permits N {
      * N.equals(a, 0, b, 0, 3);  // returns false
      * }</pre>
      *
-     * @param a the first float array; may be {@code null} (accepted only when {@code length} is 0)
+     * @param a the first float array; may be {@code null} (accepted only when {@code fromIndexA} and {@code length} are 0)
      * @param fromIndexA the starting index in the first array, inclusive
-     * @param b the second float array; may be {@code null} (accepted only when {@code length} is 0)
+     * @param b the second float array; may be {@code null} (accepted only when {@code fromIndexB} and {@code length} are 0)
      * @param fromIndexB the starting index in the second array, inclusive
      * @param length the number of elements to compare
      * @return {@code true} if the specified range of elements in both arrays are equal, {@code false} otherwise
      * @throws IllegalArgumentException if {@code length} is negative.
-     * @throws IndexOutOfBoundsException if {@code fromIndexA} or {@code fromIndexB} is negative, or {@code fromIndexA + length} exceeds the length of {@code a}, or {@code fromIndexB + length} exceeds the length of {@code b}
+     * @throws IndexOutOfBoundsException if {@code fromIndexA} or {@code fromIndexB} is negative, or {@code fromIndexA + length} exceeds the length of {@code a}, or {@code fromIndexB + length} exceeds the length of {@code b}, treating a {@code null} array as length zero.
      * @see Arrays#equals(float[], float[])
      */
     public static boolean equals(final float[] a, final int fromIndexA, final float[] b, final int fromIndexB, final int length)
@@ -5161,16 +5238,16 @@ sealed class CommonUtil permits N {
      * N.equals(a, 0, b, 0, 3, 0.02f);  // returns false
      * }</pre>
      *
-     * @param a the first float array; may be {@code null} (accepted only when {@code length} is 0)
+     * @param a the first float array; may be {@code null} (accepted only when {@code fromIndexA} and {@code length} are 0)
      * @param fromIndexA the starting index in the first array, inclusive
-     * @param b the second float array; may be {@code null} (accepted only when {@code length} is 0)
+     * @param b the second float array; may be {@code null} (accepted only when {@code fromIndexB} and {@code length} are 0)
      * @param fromIndexB the starting index in the second array, inclusive
      * @param length the number of elements to compare
      * @param delta the maximum difference allowed for equality; must not be negative or NaN
      * @return {@code true} if the specified range of elements in both arrays are equal within the specified delta, {@code false} otherwise
      * @throws IllegalArgumentException if {@code length} is negative, or if {@code delta} is negative or NaN (checked right after the range,
      *         whatever the arrays hold).
-     * @throws IndexOutOfBoundsException if {@code fromIndexA} or {@code fromIndexB} is negative, or {@code fromIndexA + length} exceeds the length of {@code a}, or {@code fromIndexB + length} exceeds the length of {@code b}
+     * @throws IndexOutOfBoundsException if {@code fromIndexA} or {@code fromIndexB} is negative, or {@code fromIndexA + length} exceeds the length of {@code a}, or {@code fromIndexB + length} exceeds the length of {@code b}, treating a {@code null} array as length zero.
      */
     public static boolean equals(final float[] a, final int fromIndexA, final float[] b, final int fromIndexB, final int length, final float delta)
             throws IllegalArgumentException, IndexOutOfBoundsException {
@@ -5223,14 +5300,14 @@ sealed class CommonUtil permits N {
      * N.equals(a, 0, b, 0, 3);  // returns false
      * }</pre>
      *
-     * @param a the first double array; may be {@code null} (accepted only when {@code length} is 0)
+     * @param a the first double array; may be {@code null} (accepted only when {@code fromIndexA} and {@code length} are 0)
      * @param fromIndexA the starting index in the first array, inclusive
-     * @param b the second double array; may be {@code null} (accepted only when {@code length} is 0)
+     * @param b the second double array; may be {@code null} (accepted only when {@code fromIndexB} and {@code length} are 0)
      * @param fromIndexB the starting index in the second array, inclusive
      * @param length the number of elements to compare
      * @return {@code true} if the specified range of elements in both arrays are equal, {@code false} otherwise
      * @throws IllegalArgumentException if {@code length} is negative.
-     * @throws IndexOutOfBoundsException if {@code fromIndexA} or {@code fromIndexB} is negative, or {@code fromIndexA + length} exceeds the length of {@code a}, or {@code fromIndexB + length} exceeds the length of {@code b}
+     * @throws IndexOutOfBoundsException if {@code fromIndexA} or {@code fromIndexB} is negative, or {@code fromIndexA + length} exceeds the length of {@code a}, or {@code fromIndexB + length} exceeds the length of {@code b}, treating a {@code null} array as length zero.
      * @see Arrays#equals(double[], double[])
      */
     public static boolean equals(final double[] a, final int fromIndexA, final double[] b, final int fromIndexB, final int length)
@@ -5312,9 +5389,9 @@ sealed class CommonUtil permits N {
      * N.equals(a, 0, b, 0, 3, 0.02);  // returns false
      * }</pre>
      *
-     * @param a the first double array; may be {@code null} (accepted only when {@code length} is 0)
+     * @param a the first double array; may be {@code null} (accepted only when {@code fromIndexA} and {@code length} are 0)
      * @param fromIndexA the starting index in the first array, inclusive
-     * @param b the second double array; may be {@code null} (accepted only when {@code length} is 0)
+     * @param b the second double array; may be {@code null} (accepted only when {@code fromIndexB} and {@code length} are 0)
      * @param fromIndexB the starting index in the second array, inclusive
      * @param length the number of elements to compare
      * @param delta the maximum difference allowed for equality; must not be negative or NaN
@@ -5386,9 +5463,9 @@ sealed class CommonUtil permits N {
      * N.equals(new String[] {"a", "b"}, 0, new String[] {"a", "c"}, 0, 2);  // returns false
      * }</pre>
      *
-     * @param a the first array; may be {@code null} (accepted only when {@code length} is 0)
+     * @param a the first array; may be {@code null} (accepted only when {@code fromIndexA} and {@code length} are 0)
      * @param fromIndexA the starting index in the first array, inclusive
-     * @param b the second array; may be {@code null} (accepted only when {@code length} is 0)
+     * @param b the second array; may be {@code null} (accepted only when {@code fromIndexB} and {@code length} are 0)
      * @param fromIndexB the starting index in the second array, inclusive
      * @param length the number of elements to compare
      * @return {@code true} if the specified range of elements in both arrays are equal, {@code false} otherwise
@@ -5520,9 +5597,9 @@ sealed class CommonUtil permits N {
      * N.deepEquals(a, 0, b, 0, 2);  // returns false
      * }</pre>
      *
-     * @param a the first array; may be {@code null} (accepted only when {@code length} is 0)
+     * @param a the first array; may be {@code null} (accepted only when {@code fromIndexA} and {@code length} are 0)
      * @param fromIndexA the starting index in the first array, inclusive
-     * @param b the second array; may be {@code null} (accepted only when {@code length} is 0)
+     * @param b the second array; may be {@code null} (accepted only when {@code fromIndexB} and {@code length} are 0)
      * @param fromIndexB the starting index in the second array, inclusive
      * @param length the number of elements to compare
      * @return {@code true} if the specified range of elements in both arrays are equal, {@code false} otherwise
@@ -5576,9 +5653,9 @@ sealed class CommonUtil permits N {
      * N.equalsIgnoreCase(new String[] {"Abc", "Def"}, 0, new String[] {"abc", "xyz"}, 0, 2);  // returns false
      * }</pre>
      *
-     * @param a the first array of Strings to compare; may be {@code null} (accepted only when {@code length} is 0)
+     * @param a the first array of Strings to compare; may be {@code null} (accepted only when {@code fromIndexA} and {@code length} are 0)
      * @param fromIndexA the starting index in the first array, inclusive
-     * @param b the second array of Strings to compare; may be {@code null} (accepted only when {@code length} is 0)
+     * @param b the second array of Strings to compare; may be {@code null} (accepted only when {@code fromIndexB} and {@code length} are 0)
      * @param fromIndexB the starting index in the second array, inclusive
      * @param length the number of elements to compare
      * @return {@code true} if the specified range of elements in both arrays are equal, ignoring case considerations; {@code false} otherwise
@@ -5648,13 +5725,15 @@ sealed class CommonUtil permits N {
 
         final Iterator<?> iterB = b.iterator();
 
-        for (Object element : a) {
-            if (!equals(element, iterB.next())) {
+        // Keep the hasNext() checks: size() can disagree with what the iterators actually yield (e.g. a concurrent
+        // collection modified in between); a length mismatch must return false, not throw NoSuchElementException.
+        for (final Object element : a) {
+            if (!iterB.hasNext() || !equals(element, iterB.next())) {
                 return false;
             }
         }
 
-        return true;
+        return !iterB.hasNext();
     }
 
     /**
@@ -5710,7 +5789,9 @@ sealed class CommonUtil permits N {
         Map.Entry<?, ?> entryA = null;
         Map.Entry<?, ?> entryB = null;
 
-        while (iterA.hasNext()) {
+        // Keep checking both iterators: size() can disagree with the entries actually iterated (e.g. a concurrent
+        // map modified in between); a length mismatch must return false, not throw NoSuchElementException.
+        while (iterA.hasNext() && iterB.hasNext()) {
             entryA = iterA.next();
             entryB = iterB.next();
 
@@ -5719,7 +5800,7 @@ sealed class CommonUtil permits N {
             }
         }
 
-        return true;
+        return iterA.hasNext() == iterB.hasNext();
     }
 
     /**
@@ -5744,13 +5825,13 @@ sealed class CommonUtil permits N {
      * @param <K> the type of keys in the maps
      * @param map1 the first map to compare, it can be {@code null}
      * @param map2 the second map to compare, it can be {@code null}
-     * @param keysToCompare the collection of keys to compare, it must not be {@code null}
+     * @param keysToCompare the collection of keys to compare, it must not be {@code null} or empty
      * @return {@code true} if the values associated with the specified keys in both maps are equal, {@code false} otherwise
      * @throws IllegalArgumentException if the {@code keysToCompare} is {@code null} or empty.
      * @see #equals(Object, Object)
      * @see Difference.MapDifference#of(Map, Map, Collection)
      */
-    public static <K> boolean equalsByKeys(final Map<? extends K, ?> map1, final Map<? extends K, ?> map2, final Collection<K> keysToCompare)
+    public static <K> boolean equalsByKeys(final Map<? extends K, ?> map1, final Map<? extends K, ?> map2, final Collection<? extends K> keysToCompare)
             throws IllegalArgumentException {
         N.checkArgNotEmpty(keysToCompare, cs.keysToCompare);
 
@@ -5763,7 +5844,7 @@ sealed class CommonUtil permits N {
         Object value1 = null;
         Object value2 = null;
 
-        for (K key : keysToCompare) {
+        for (final K key : keysToCompare) {
             value1 = map1.get(key);
             value2 = map2.get(key);
 
@@ -5888,17 +5969,60 @@ sealed class CommonUtil permits N {
     public static boolean equalsByCommonProps(@NotNull final Object bean1, @NotNull final Object bean2) throws IllegalArgumentException, RuntimeException {
         checkArgNotNull(bean1, cs.bean1);
         checkArgNotNull(bean2, cs.bean2);
-        checkBeanClass(bean1.getClass());
-        checkBeanClass(bean2.getClass());
 
-        final List<String> propNamesToCompare = new ArrayList<>(Beans.getPropNameList(bean1.getClass()));
-        propNamesToCompare.retainAll(Beans.getPropNameList(bean2.getClass()));
+        final Class<?> cls1 = bean1.getClass();
+        final Class<?> cls2 = bean2.getClass();
+        checkBeanClass(cls1);
 
-        if (isEmpty(propNamesToCompare)) {
-            throw new IllegalArgumentException("No common property found in class: " + bean1.getClass() + " and class: " + bean2.getClass());
+        if (cls1 == cls2) {
+            final List<PropInfo> propInfoList = ParserUtil.getBeanInfo(cls1).propInfoList;
+
+            if (propInfoList.isEmpty()) {
+                throw new IllegalArgumentException("No common property found in class: " + cls1 + " and class: " + cls2);
+            }
+
+            for (int i = 0, size = propInfoList.size(); i < size; i++) {
+                final PropInfo propInfo = propInfoList.get(i);
+
+                if (!equals((Object) propInfo.getPropValue(bean1), (Object) propInfo.getPropValue(bean2))) {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
-        return equalsByProps(bean1, bean2, propNamesToCompare);
+        checkBeanClass(cls2);
+
+        final List<String> propNames1 = Beans.getPropNameList(cls1);
+        final List<String> propNames2 = Beans.getPropNameList(cls2);
+
+        if (propNames1.isEmpty() || propNames2.isEmpty()) {
+            throw new IllegalArgumentException("No common property found in class: " + cls1 + " and class: " + cls2);
+        }
+
+        final BeanInfo beanInfo1 = ParserUtil.getBeanInfo(cls1);
+        final BeanInfo beanInfo2 = ParserUtil.getBeanInfo(cls2);
+        final Collection<String> lookup2 = propNames2.size() > 8 ? newHashSet(propNames2) : propNames2;
+        boolean hasCommonProp = false;
+
+        for (int i = 0, size = propNames1.size(); i < size; i++) {
+            final String propName = propNames1.get(i);
+
+            if (lookup2.contains(propName)) {
+                hasCommonProp = true;
+
+                if (!equals((Object) beanInfo1.getPropInfo(propName).getPropValue(bean1), (Object) beanInfo2.getPropInfo(propName).getPropValue(bean2))) {
+                    return false;
+                }
+            }
+        }
+
+        if (!hasCommonProp) {
+            throw new IllegalArgumentException("No common property found in class: " + cls1 + " and class: " + cls2);
+        }
+
+        return true;
     }
 
     /**
@@ -5941,8 +6065,12 @@ sealed class CommonUtil permits N {
      *       with its own {@code equals}, because the properties discovered on such classes do not capture their state.</li>
      *   <li>{@link java.nio.file.Path}: treated as a leaf value and delegated to {@link #equals(Object, Object)}, although
      *       it is an {@link Iterable} (its name elements are themselves {@code Path}s)</li>
-     *   <li>Other objects: delegated to {@link #equals(Object, Object)}</li>
+     *   <li>Other objects (neither argument is of any kind above): delegated to {@link #equals(Object, Object)}</li>
      * </ul>
+     * <p>The kinds are checked in the order {@code Path}, {@code Iterable}, {@code Map}, array, {@code Iterator},
+     * JavaBean, and the first kind that <i>either</i> argument belongs to decides: if the other argument is not of that
+     * kind too, the result is {@code false} without calling {@code equals} - for example a {@code List} is never equal
+     * to a non-{@code Iterable}, and a {@code Path} is never equal to a non-{@code Path} {@code Iterable}.</p>
      * <p>Two {@code null} arguments are considered equal; if exactly one is {@code null} the result is {@code false}.
      * This is more exhaustive than {@link #equals(Object, Object)} or {@link #deepEquals(Object, Object)} but can be
      * expensive for large or deeply nested structures.</p>
@@ -5981,11 +6109,18 @@ sealed class CommonUtil permits N {
         if (a instanceof java.nio.file.Path || b instanceof java.nio.file.Path) {
             // A Path is an Iterable of its name elements, and each name element is itself a Path that iterates to
             // an equal Path, so the element-wise Iterable walk below would recurse until StackOverflowError.
-            // Treat Path as a leaf value (keep in sync with hashCodeEverything).
-            return equals(a, b);
+            // Treat Path as a leaf value, and require both sides to be Path so Path vs Iterable stays disjoint.
+            return a instanceof java.nio.file.Path && b instanceof java.nio.file.Path && equals(a, b);
         }
 
-        if (a instanceof Iterable && b instanceof Iterable) {
+        // Guard each container bucket with || rather than && so a dual-role type (e.g. an Iterable bean/record, or a
+        // bean registered via Beans.registerNonBeanClass) never falls through to a lower bucket and breaks transitivity
+        // or hashCodeEverything consistency.
+        if (a instanceof Iterable || b instanceof Iterable) {
+            if (!(a instanceof Iterable && b instanceof Iterable)) {
+                return false;
+            }
+
             final Iterator<?> iterA = ((Iterable<?>) a).iterator();
             final Iterator<?> iterB = ((Iterable<?>) b).iterator();
 
@@ -5996,7 +6131,11 @@ sealed class CommonUtil permits N {
             }
 
             return iterA.hasNext() == iterB.hasNext();
-        } else if (a instanceof Map && b instanceof Map) {
+        } else if (a instanceof Map || b instanceof Map) {
+            if (!(a instanceof Map && b instanceof Map)) {
+                return false;
+            }
+
             final Map<Object, Object> mapA = (Map) a;
             final Map<Object, Object> mapB = (Map) b;
 
@@ -6016,8 +6155,12 @@ sealed class CommonUtil permits N {
                 }
             }
 
-            return true;
-        } else if (a.getClass().isArray() && b.getClass().isArray()) {
+            return iterA.hasNext() == iterB.hasNext();
+        } else if (a.getClass().isArray() || b.getClass().isArray()) {
+            if (!(a.getClass().isArray() && b.getClass().isArray())) {
+                return false;
+            }
+
             if (a instanceof Object[] && b instanceof Object[]) {
                 final Object[] arrA = (Object[]) a;
                 final Object[] arrB = (Object[]) b;
@@ -6036,7 +6179,11 @@ sealed class CommonUtil permits N {
             }
 
             return deepEquals(a, b);
-        } else if (a instanceof Iterator && b instanceof Iterator) {
+        } else if (a instanceof Iterator || b instanceof Iterator) {
+            if (!(a instanceof Iterator && b instanceof Iterator)) {
+                return false;
+            }
+
             final Iterator<?> iterA = (Iterator) a;
             final Iterator<?> iterB = (Iterator) b;
 
@@ -6047,7 +6194,11 @@ sealed class CommonUtil permits N {
             }
 
             return iterA.hasNext() == iterB.hasNext();
-        } else if (isTraversableBean(a.getClass()) && isTraversableBean(b.getClass())) {
+        } else if (isTraversableBean(a.getClass()) || isTraversableBean(b.getClass())) {
+            if (!(isTraversableBean(a.getClass()) && isTraversableBean(b.getClass()))) {
+                return false;
+            }
+
             final BeanInfo beanInfoA = ParserUtil.getBeanInfo(a.getClass());
             final BeanInfo beanInfoB = ParserUtil.getBeanInfo(b.getClass());
             final int size = beanInfoA.propInfoList.size();
@@ -6892,7 +7043,7 @@ sealed class CommonUtil permits N {
      * other - recurses until it throws {@link StackOverflowError}. Only pass structures known to be acyclic. The same
      * happens for a bean whose getter returns a new bean of a traversed type on every call (for example {@code getCopy()}
      * or {@code getNormalized()}): the graph is acyclic but unbounded. Register such a class with
-     * {@link Beans#registerNonBeanClass(Class)} to compare it as a leaf value instead.</p>
+     * {@link Beans#registerNonBeanClass(Class)} to hash it as a leaf value instead.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7149,8 +7300,25 @@ sealed class CommonUtil permits N {
         }
 
         if (obj.getClass().isArray()) {
-            // The value is known to have exactly the runtime class used for this descriptor.
-            return ((Type<Object>) typeOf(obj.getClass())).toString(obj);
+            if (obj instanceof final Object[] a) {
+                return toString(a);
+            } else if (obj instanceof final boolean[] a) {
+                return toString(a);
+            } else if (obj instanceof final char[] a) {
+                return toString(a);
+            } else if (obj instanceof final byte[] a) {
+                return toString(a);
+            } else if (obj instanceof final short[] a) {
+                return toString(a);
+            } else if (obj instanceof final int[] a) {
+                return toString(a);
+            } else if (obj instanceof final long[] a) {
+                return toString(a);
+            } else if (obj instanceof final float[] a) {
+                return toString(a);
+            } else if (obj instanceof final double[] a) {
+                return toString(a);
+            }
         }
 
         if (obj instanceof final Collection<?> c) { // NOSONAR
@@ -7202,6 +7370,7 @@ sealed class CommonUtil permits N {
      * @param defaultIfNull the default value to be returned if the object is {@code null}
      * @return the String representation of the object, or {@code defaultIfNull} if the object is {@code null} (which may itself be {@code null} if {@code defaultIfNull} is {@code null})
      */
+    @MayReturnNull
     public static String toString(final Object obj, final String defaultIfNull) {
         return obj == null ? defaultIfNull : toString(obj);
     }
@@ -7238,10 +7407,10 @@ sealed class CommonUtil permits N {
      * N.toString(array, 0, 2);   // returns "[true, false]"
      * }</pre>
      *
-     * @param a the boolean array to be represented as a string
+     * @param a the boolean array to be represented as a string; may be {@code null} (accepted only when {@code fromIndex} and {@code toIndex} are 0)
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
-     * @return the String representation of the specified range of the boolean array
+     * @return the String representation of the specified range of the boolean array, or {@code "null"} if {@code a} is {@code null}
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex} exceeds the array length,
      *         treating a {@code null} array as length zero.
      */
@@ -7250,7 +7419,7 @@ sealed class CommonUtil permits N {
 
         if (a == null) {
             return Strings.NULL;
-        } else if (a.length == 0) {
+        } else if (fromIndex == toIndex) {
             return Strings.STR_FOR_EMPTY_ARRAY;
         }
 
@@ -7329,10 +7498,10 @@ sealed class CommonUtil permits N {
      * N.toString(array, 0, 2);   // returns "[a, b]"
      * }</pre>
      *
-     * @param a the char array to be represented as a string
+     * @param a the char array to be represented as a string; may be {@code null} (accepted only when {@code fromIndex} and {@code toIndex} are 0)
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
-     * @return the String representation of the specified range of the char array
+     * @return the String representation of the specified range of the char array, or {@code "null"} if {@code a} is {@code null}
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex} exceeds the array length,
      *         treating a {@code null} array as length zero.
      */
@@ -7341,7 +7510,7 @@ sealed class CommonUtil permits N {
 
         if (a == null) {
             return Strings.NULL;
-        } else if (a.length == 0) {
+        } else if (fromIndex == toIndex) {
             return Strings.STR_FOR_EMPTY_ARRAY;
         }
 
@@ -7422,10 +7591,10 @@ sealed class CommonUtil permits N {
      * N.toString(array, 0, 2);   // returns "[1, 2]"
      * }</pre>
      *
-     * @param a the byte array to be represented as a string
+     * @param a the byte array to be represented as a string; may be {@code null} (accepted only when {@code fromIndex} and {@code toIndex} are 0)
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
-     * @return the String representation of the specified range of the byte array
+     * @return the String representation of the specified range of the byte array, or {@code "null"} if {@code a} is {@code null}
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex} exceeds the array length,
      *         treating a {@code null} array as length zero.
      */
@@ -7434,7 +7603,7 @@ sealed class CommonUtil permits N {
 
         if (a == null) {
             return Strings.NULL;
-        } else if (a.length == 0) {
+        } else if (fromIndex == toIndex) {
             return Strings.STR_FOR_EMPTY_ARRAY;
         }
 
@@ -7513,10 +7682,10 @@ sealed class CommonUtil permits N {
      * N.toString(array, 0, 2);   // returns "[1, 2]"
      * }</pre>
      *
-     * @param a the short array to be represented as a string
+     * @param a the short array to be represented as a string; may be {@code null} (accepted only when {@code fromIndex} and {@code toIndex} are 0)
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
-     * @return the String representation of the specified range of the short array
+     * @return the String representation of the specified range of the short array, or {@code "null"} if {@code a} is {@code null}
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex} exceeds the array length,
      *         treating a {@code null} array as length zero.
      */
@@ -7525,7 +7694,7 @@ sealed class CommonUtil permits N {
 
         if (a == null) {
             return Strings.NULL;
-        } else if (a.length == 0) {
+        } else if (fromIndex == toIndex) {
             return Strings.STR_FOR_EMPTY_ARRAY;
         }
 
@@ -7604,10 +7773,10 @@ sealed class CommonUtil permits N {
      * N.toString(array, 0, 2);   // returns "[1, 2]"
      * }</pre>
      *
-     * @param a the int array to be represented as a string
+     * @param a the int array to be represented as a string; may be {@code null} (accepted only when {@code fromIndex} and {@code toIndex} are 0)
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
-     * @return the String representation of the specified range of the int array
+     * @return the String representation of the specified range of the int array, or {@code "null"} if {@code a} is {@code null}
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex} exceeds the array length,
      *         treating a {@code null} array as length zero.
      */
@@ -7616,7 +7785,7 @@ sealed class CommonUtil permits N {
 
         if (a == null) {
             return Strings.NULL;
-        } else if (a.length == 0) {
+        } else if (fromIndex == toIndex) {
             return Strings.STR_FOR_EMPTY_ARRAY;
         }
 
@@ -7695,10 +7864,10 @@ sealed class CommonUtil permits N {
      * N.toString(array, 0, 2);   // returns "[1, 2]"
      * }</pre>
      *
-     * @param a the long array to be represented as a string
+     * @param a the long array to be represented as a string; may be {@code null} (accepted only when {@code fromIndex} and {@code toIndex} are 0)
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
-     * @return the String representation of the specified range of the long array
+     * @return the String representation of the specified range of the long array, or {@code "null"} if {@code a} is {@code null}
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex} exceeds the array length,
      *         treating a {@code null} array as length zero.
      */
@@ -7707,7 +7876,7 @@ sealed class CommonUtil permits N {
 
         if (a == null) {
             return Strings.NULL;
-        } else if (a.length == 0) {
+        } else if (fromIndex == toIndex) {
             return Strings.STR_FOR_EMPTY_ARRAY;
         }
 
@@ -7786,10 +7955,10 @@ sealed class CommonUtil permits N {
      * N.toString(array, 0, 2);   // returns "[1.0, 2.0]"
      * }</pre>
      *
-     * @param a the float array to be represented as a string
+     * @param a the float array to be represented as a string; may be {@code null} (accepted only when {@code fromIndex} and {@code toIndex} are 0)
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
-     * @return the String representation of the specified range of the float array
+     * @return the String representation of the specified range of the float array, or {@code "null"} if {@code a} is {@code null}
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex} exceeds the array length,
      *         treating a {@code null} array as length zero.
      */
@@ -7798,7 +7967,7 @@ sealed class CommonUtil permits N {
 
         if (a == null) {
             return Strings.NULL;
-        } else if (a.length == 0) {
+        } else if (fromIndex == toIndex) {
             return Strings.STR_FOR_EMPTY_ARRAY;
         }
 
@@ -7877,10 +8046,10 @@ sealed class CommonUtil permits N {
      * N.toString(array, 0, 2);   // returns "[1.0, 2.0]"
      * }</pre>
      *
-     * @param a the double array to be represented as a string
+     * @param a the double array to be represented as a string; may be {@code null} (accepted only when {@code fromIndex} and {@code toIndex} are 0)
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
-     * @return the String representation of the specified range of the double array
+     * @return the String representation of the specified range of the double array, or {@code "null"} if {@code a} is {@code null}
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex} exceeds the array length,
      *         treating a {@code null} array as length zero.
      */
@@ -7889,7 +8058,7 @@ sealed class CommonUtil permits N {
 
         if (a == null) {
             return Strings.NULL;
-        } else if (a.length == 0) {
+        } else if (fromIndex == toIndex) {
             return Strings.STR_FOR_EMPTY_ARRAY;
         }
 
@@ -7981,10 +8150,10 @@ sealed class CommonUtil permits N {
      * N.toString(array, 0, 2);   // returns "[a, b]"
      * }</pre>
      *
-     * @param a the Object array to be represented as a string
+     * @param a the Object array to be represented as a string; may be {@code null} (accepted only when {@code fromIndex} and {@code toIndex} are 0)
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
-     * @return the String representation of the specified range of the Object array
+     * @return the String representation of the specified range of the Object array, or {@code "null"} if {@code a} is {@code null}
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex} exceeds the array length,
      *         treating a {@code null} array as length zero.
      * @see #deepToString(Object[])
@@ -7994,7 +8163,7 @@ sealed class CommonUtil permits N {
 
         if (a == null) {
             return Strings.NULL;
-        } else if (a.length == 0) {
+        } else if (fromIndex == toIndex) {
             return Strings.STR_FOR_EMPTY_ARRAY;
         }
 
@@ -8163,10 +8332,10 @@ sealed class CommonUtil permits N {
      * N.deepToString(new Object[] {new int[] {1, 2}, "a", "b"}, 0, 2); // returns "[[1, 2], a]"
      * }</pre>
      *
-     * @param a the Object array to be represented as a string
+     * @param a the Object array to be represented as a string; may be {@code null} (accepted only when {@code fromIndex} and {@code toIndex} are 0)
      * @param fromIndex the starting index (inclusive)
      * @param toIndex the ending index (exclusive)
-     * @return the String representation of the specified range of the Object array
+     * @return the String representation of the specified range of the Object array, or {@code "null"} if {@code a} is {@code null}
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex} exceeds the array length,
      *         treating a {@code null} array as length zero.
      * @see Arrays#deepToString(Object[])
@@ -8176,19 +8345,16 @@ sealed class CommonUtil permits N {
 
         if (a == null) {
             return Strings.NULL;
-        } else if (a.length == 0) {
+        } else if (fromIndex == toIndex) {
             return Strings.STR_FOR_EMPTY_ARRAY;
         }
 
         // Element count cannot predict nested output size. Bound the initial estimate and grow with the rendered text.
         final StringBuilder sb = Objectory.createStringBuilder(Strings.calculateBufferSize(toIndex - fromIndex, 32, 0, 1, 1));
-        // Not pre-sized: this set only ever holds the arrays on the current recursion path (the nesting depth),
-        // never one entry per element. Sizing it by the array length made a one-element range over a large array
-        // allocate - and zero-fill - a table proportional to the whole array.
-        final Set<Object> set = newSetFromMap(newIdentityHashMap());
 
         try {
-            deepToString(sb, a, fromIndex, toIndex, set);
+            // Lazily allocate the cycle-tracking set only if a nested non-String[] Object[] is encountered.
+            deepToString(sb, a, fromIndex, toIndex, null);
 
             return sb.toString();
         } finally {
@@ -8220,8 +8386,10 @@ sealed class CommonUtil permits N {
      * @param toIndex the ending index (exclusive) of the range to convert
      * @param processedElements the identity set of arrays on the current recursion path, used to detect array cycles
      */
-    static void deepToString(final StringBuilder sb, final Object[] a, final int fromIndex, final int toIndex, final Set<Object> processedElements) {
-        processedElements.add(a);
+    static void deepToString(final StringBuilder sb, final Object[] a, final int fromIndex, final int toIndex, Set<Object> processedElements) {
+        if (processedElements != null) {
+            processedElements.add(a);
+        }
 
         sb.append(SK._BRACKET_L);
 
@@ -8285,6 +8453,11 @@ sealed class CommonUtil permits N {
                         break;
 
                     default:
+                        if (processedElements == null) {
+                            processedElements = newSetFromMap(new IdentityHashMap<>(4));
+                            processedElements.add(a);
+                        }
+
                         if (processedElements.contains(element)) {
                             sb.append("[...]");
                         } else {
@@ -8299,7 +8472,9 @@ sealed class CommonUtil permits N {
 
         sb.append(SK._BRACKET_R);
 
-        processedElements.remove(a);
+        if (processedElements != null) {
+            processedElements.remove(a);
+        }
     }
 
     /**
@@ -8316,6 +8491,7 @@ sealed class CommonUtil permits N {
      * @return the deep String representation of the array, or {@code defaultIfNull} if the array is {@code null} (which may itself be {@code null} if {@code defaultIfNull} is {@code null})
      * @see Arrays#deepToString(Object[])
      */
+    @MayReturnNull
     public static String deepToString(final Object[] a, final String defaultIfNull) {
         return a == null ? defaultIfNull : deepToString(a);
     }
@@ -9458,7 +9634,7 @@ sealed class CommonUtil permits N {
      *
      * @param a the first CharSequence to check
      * @param b the second CharSequence to check
-     * @return {@code true} if any of the CharSequences is empty, otherwise {@code false}
+     * @return {@code true} if any of the CharSequences is empty or {@code null}, otherwise {@code false}
      * @see Strings#isAnyEmpty(CharSequence, CharSequence)
      */
     public static boolean anyEmpty(final CharSequence a, final CharSequence b) {
@@ -9477,7 +9653,7 @@ sealed class CommonUtil permits N {
      * @param a the first CharSequence to check
      * @param b the second CharSequence to check
      * @param c the third CharSequence to check
-     * @return {@code true} if any of the CharSequences is empty, otherwise {@code false}
+     * @return {@code true} if any of the CharSequences is empty or {@code null}, otherwise {@code false}
      * @see Strings#isAnyEmpty(CharSequence, CharSequence, CharSequence)
      */
     public static boolean anyEmpty(final CharSequence a, final CharSequence b, final CharSequence c) {
@@ -9494,7 +9670,7 @@ sealed class CommonUtil permits N {
      * }</pre>
      *
      * @param css the CharSequences to check, may be {@code null} or empty
-     * @return {@code true} if any of the CharSequences are empty or {@code null}
+     * @return {@code true} if any of the CharSequences is empty or {@code null}; {@code false} if the array is {@code null}, empty, or contains only non-empty elements
      * @see Strings#isAnyEmpty(CharSequence...)
      */
     @SafeVarargs
@@ -9503,7 +9679,7 @@ sealed class CommonUtil permits N {
     }
 
     /**
-     * Checks if any of the specified CharSequence objects in the collection is empty.
+     * Checks if any of the specified CharSequence objects in the iterable is empty ("") or {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9512,8 +9688,8 @@ sealed class CommonUtil permits N {
      * N.anyEmpty(Collections.emptyList());  // returns false
      * }</pre>
      *
-     * @param css the collection of CharSequence objects to check
-     * @return {@code true} if any of the CharSequence objects is empty, otherwise {@code false}
+     * @param css the iterable of CharSequence objects to check, may be {@code null} or empty
+     * @return {@code true} if any of the CharSequence objects is empty or {@code null}; {@code false} if the iterable is {@code null}, empty, or contains only non-empty elements
      * @see Strings#isAnyEmpty(Iterable)
      */
     public static boolean anyEmpty(final Iterable<? extends CharSequence> css) {
@@ -9665,7 +9841,7 @@ sealed class CommonUtil permits N {
     /**
      * <p>Checks if any of the CharSequences are empty ("") or {@code null} or whitespace only.</p>
      *
-     * <p>Whitespace is defined by {@link Character#isWhitespace(char)}.</p>
+     * <p>Whitespace is defined per Unicode code point by {@link Character#isWhitespace(int)} (consistent with {@link String#isBlank()}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9683,7 +9859,7 @@ sealed class CommonUtil permits N {
      * }</pre>
      *
      * @param css the CharSequences to check, may be {@code null} or empty
-     * @return {@code true} if any of the CharSequences are empty or {@code null} or whitespace only
+     * @return {@code true} if any of the CharSequences is empty, {@code null}, or whitespace only; {@code false} if the array is {@code null}, empty, or contains only non-blank elements
      * @see Strings#isAnyBlank(CharSequence...)
      */
     @SafeVarargs
@@ -9702,7 +9878,7 @@ sealed class CommonUtil permits N {
     }
 
     /**
-     * Checks if any of the specified CharSequences in the collection is blank.
+     * Checks if any of the specified CharSequences in the iterable is blank.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9711,8 +9887,8 @@ sealed class CommonUtil permits N {
      * N.anyBlank(Collections.emptyList());      // returns false
      * }</pre>
      *
-     * @param css the collection of CharSequences to check
-     * @return {@code true} if any of the CharSequences is blank, otherwise {@code false}
+     * @param css the iterable of CharSequences to check, may be {@code null} or empty
+     * @return {@code true} if any of the CharSequences is blank; {@code false} if the iterable is {@code null}, empty, or contains only non-blank elements
      * @see Strings#isAnyBlank(Iterable)
      */
     public static boolean anyBlank(final Iterable<? extends CharSequence> css) {
@@ -9831,7 +10007,7 @@ sealed class CommonUtil permits N {
      *
      * @param a the first CharSequence to check
      * @param b the second CharSequence to check
-     * @return {@code true} if both CharSequences are empty, otherwise {@code false}
+     * @return {@code true} if both CharSequences are empty or {@code null}, otherwise {@code false}
      * @see Strings#isAllEmpty(CharSequence, CharSequence)
      */
     public static boolean allEmpty(final CharSequence a, final CharSequence b) {
@@ -9850,7 +10026,7 @@ sealed class CommonUtil permits N {
      * @param a the first CharSequence to check
      * @param b the second CharSequence to check
      * @param c the third CharSequence to check
-     * @return {@code true} if all the CharSequences are empty, otherwise {@code false}
+     * @return {@code true} if all the CharSequences are empty or {@code null}, otherwise {@code false}
      * @see Strings#isAllEmpty(CharSequence, CharSequence, CharSequence)
      */
     public static boolean allEmpty(final CharSequence a, final CharSequence b, final CharSequence c) {
@@ -9874,7 +10050,7 @@ sealed class CommonUtil permits N {
      * }</pre>
      *
      * @param css the CharSequences to check, may be {@code null} or empty
-     * @return {@code true} if all the CharSequences are empty or {@code null}
+     * @return {@code true} if all the CharSequences are empty or {@code null}, or if the array is {@code null} or empty; {@code false} otherwise
      * @see Strings#isAllEmpty(CharSequence...)
      */
     @SafeVarargs
@@ -9893,7 +10069,7 @@ sealed class CommonUtil permits N {
     }
 
     /**
-     * Checks if all specified CharSequences in the collection are empty or {@code null}.
+     * Checks if all specified CharSequences in the iterable are empty or {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9902,8 +10078,8 @@ sealed class CommonUtil permits N {
      * N.allEmpty(Collections.emptyList());  // returns true
      * }</pre>
      *
-     * @param css the collection of CharSequences to check, may be {@code null} or empty
-     * @return {@code true} if all CharSequences in the collection are empty or {@code null}, otherwise {@code false}
+     * @param css the iterable of CharSequences to check, may be {@code null} or empty
+     * @return {@code true} if all CharSequences in the iterable are empty or {@code null}, or if the iterable is {@code null} or empty; {@code false} otherwise
      */
     public static boolean allEmpty(final Iterable<? extends CharSequence> css) {
         if (css == null) {
@@ -10064,7 +10240,7 @@ sealed class CommonUtil permits N {
     /**
      * <p>Checks if all the CharSequences are empty (""), {@code null} or whitespace only.</p>
      *
-     * <p>Whitespace is defined by {@link Character#isWhitespace(char)}.</p>
+     * <p>Whitespace is defined per Unicode code point by {@link Character#isWhitespace(int)} (consistent with {@link String#isBlank()}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -10080,7 +10256,7 @@ sealed class CommonUtil permits N {
      * }</pre>
      *
      * @param css the CharSequences to check, may be {@code null} or empty
-     * @return {@code true} if all the CharSequences are empty or {@code null} or whitespace only
+     * @return {@code true} if all the CharSequences are empty, {@code null}, or whitespace only, or if the array is {@code null} or empty; {@code false} otherwise
      * @see Strings#isAllBlank(CharSequence...)
      */
     @SafeVarargs
@@ -10099,7 +10275,7 @@ sealed class CommonUtil permits N {
     }
 
     /**
-     * Checks if all specified CharSequences in the collection are blank.
+     * Checks if all specified CharSequences in the iterable are blank.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -10108,8 +10284,8 @@ sealed class CommonUtil permits N {
      * N.allBlank(Collections.emptyList());    // returns true
      * }</pre>
      *
-     * @param css the collection of CharSequences to check
-     * @return {@code true} if all CharSequences in the collection are blank, otherwise {@code false}
+     * @param css the iterable of CharSequences to check, may be {@code null} or empty
+     * @return {@code true} if all CharSequences in the iterable are blank, or if the iterable is {@code null} or empty; {@code false} otherwise
      * @see Strings#isAllBlank(Iterable)
      */
     public static boolean allBlank(final Iterable<? extends CharSequence> css) {
@@ -10670,30 +10846,16 @@ sealed class CommonUtil permits N {
      * One {@code nullToEmpty(null, MyDto[].class)} call was enough to leak a web application's classloader on
      * every redeploy. Allocating a zero-length array on a miss costs far less than that.</p>
      */
-    private static final Map<Class<?>, Object> EMPTY_ARRAY_POOL = new ConcurrentHashMap<>();
-
-    static {
-        EMPTY_ARRAY_POOL.put(Boolean[].class, EMPTY_BOOLEAN_OBJ_ARRAY);
-        EMPTY_ARRAY_POOL.put(Character[].class, EMPTY_CHAR_OBJ_ARRAY);
-        EMPTY_ARRAY_POOL.put(Byte[].class, EMPTY_BYTE_OBJ_ARRAY);
-        EMPTY_ARRAY_POOL.put(Short[].class, EMPTY_SHORT_OBJ_ARRAY);
-        EMPTY_ARRAY_POOL.put(Integer[].class, EMPTY_INT_OBJ_ARRAY);
-        EMPTY_ARRAY_POOL.put(Long[].class, EMPTY_LONG_OBJ_ARRAY);
-        EMPTY_ARRAY_POOL.put(Float[].class, EMPTY_FLOAT_OBJ_ARRAY);
-        EMPTY_ARRAY_POOL.put(Double[].class, EMPTY_DOUBLE_OBJ_ARRAY);
-        EMPTY_ARRAY_POOL.put(BigInteger[].class, EMPTY_BIG_INTEGER_ARRAY);
-        EMPTY_ARRAY_POOL.put(BigDecimal[].class, EMPTY_BIG_DECIMAL_ARRAY);
-        EMPTY_ARRAY_POOL.put(String[].class, EMPTY_STRING_ARRAY);
-        EMPTY_ARRAY_POOL.put(java.util.Date[].class, EMPTY_JU_DATE_ARRAY);
-        EMPTY_ARRAY_POOL.put(java.sql.Date[].class, EMPTY_DATE_ARRAY);
-        EMPTY_ARRAY_POOL.put(java.sql.Time[].class, EMPTY_TIME_ARRAY);
-        EMPTY_ARRAY_POOL.put(java.sql.Timestamp[].class, EMPTY_TIMESTAMP_ARRAY);
-        EMPTY_ARRAY_POOL.put(Calendar[].class, EMPTY_CALENDAR_ARRAY);
-        EMPTY_ARRAY_POOL.put(LocalDate[].class, EMPTY_LOCAL_DATE_ARRAY);
-        EMPTY_ARRAY_POOL.put(LocalTime[].class, EMPTY_LOCAL_TIME_ARRAY);
-        EMPTY_ARRAY_POOL.put(LocalDateTime[].class, EMPTY_LOCAL_DATE_TIME_ARRAY);
-        EMPTY_ARRAY_POOL.put(Object[].class, EMPTY_OBJECT_ARRAY);
-    }
+    private static final Map<Class<?>, Object> EMPTY_ARRAY_POOL = Map.ofEntries(Map.entry(Boolean[].class, EMPTY_BOOLEAN_OBJ_ARRAY),
+            Map.entry(Character[].class, EMPTY_CHAR_OBJ_ARRAY), Map.entry(Byte[].class, EMPTY_BYTE_OBJ_ARRAY), Map.entry(Short[].class, EMPTY_SHORT_OBJ_ARRAY),
+            Map.entry(Integer[].class, EMPTY_INT_OBJ_ARRAY), Map.entry(Long[].class, EMPTY_LONG_OBJ_ARRAY), Map.entry(Float[].class, EMPTY_FLOAT_OBJ_ARRAY),
+            Map.entry(Double[].class, EMPTY_DOUBLE_OBJ_ARRAY), Map.entry(BigInteger[].class, EMPTY_BIG_INTEGER_ARRAY),
+            Map.entry(BigDecimal[].class, EMPTY_BIG_DECIMAL_ARRAY), Map.entry(String[].class, EMPTY_STRING_ARRAY),
+            Map.entry(java.util.Date[].class, EMPTY_JU_DATE_ARRAY), Map.entry(java.sql.Date[].class, EMPTY_DATE_ARRAY),
+            Map.entry(java.sql.Time[].class, EMPTY_TIME_ARRAY), Map.entry(java.sql.Timestamp[].class, EMPTY_TIMESTAMP_ARRAY),
+            Map.entry(Calendar[].class, EMPTY_CALENDAR_ARRAY), Map.entry(LocalDate[].class, EMPTY_LOCAL_DATE_ARRAY),
+            Map.entry(LocalTime[].class, EMPTY_LOCAL_TIME_ARRAY), Map.entry(LocalDateTime[].class, EMPTY_LOCAL_DATE_TIME_ARRAY),
+            Map.entry(Object[].class, EMPTY_OBJECT_ARRAY));
 
     /**
      * Returns an empty array of the specified type if the given array is {@code null}, otherwise returns the original array.
@@ -10711,12 +10873,13 @@ sealed class CommonUtil permits N {
      *
      * @param <T> the component type of the array
      * @param a the array to check
-     * @param arrayType the class of the array type; must not be {@code null}, even when {@code a} is not {@code null}
+     * @param arrayType the class of the Object array type; must not be {@code null} and must represent an Object array type, even when {@code a} is not {@code null}
      * @return an empty array of the specified type if the given array is {@code null}, otherwise the original array
-     * @throws IllegalArgumentException if {@code arrayType} is {@code null}.
+     * @throws IllegalArgumentException if {@code arrayType} is {@code null} or is not an Object array class.
      */
     public static <T> T[] nullToEmpty(final T[] a, final Class<T[]> arrayType) throws IllegalArgumentException {
         checkArgNotNull(arrayType, cs.arrayType);
+        checkArgument(Object[].class.isAssignableFrom(arrayType), "'arrayType' must be an array class of reference elements: %s", arrayType);
 
         if (a != null) {
             return a;
@@ -11440,6 +11603,7 @@ sealed class CommonUtil permits N {
      * @return the default value of the given class type. For example, for the primitive {@code int} class type, it will return 0; for a wrapper class type such as {@code Integer}, it will return {@code null}.
      * @throws IllegalArgumentException if the specified class type is {@code null}.
      */
+    @MayReturnNull
     @SuppressWarnings("unchecked")
     public static <T> T defaultValueOf(final Class<T> targetClass) throws IllegalArgumentException {
         return typeOf(targetClass).defaultValue();
@@ -11462,6 +11626,7 @@ sealed class CommonUtil permits N {
      * @return the default value of the given class type. For example, for an Integer class type, it will return 0 if {@code nonNullForPrimitiveWrapper} is {@code true}, otherwise {@code null}.
      * @throws IllegalArgumentException if the specified class type is {@code null}.
      */
+    @MayReturnNull
     @SuppressWarnings("unchecked")
     public static <T> T defaultValueOf(final Class<T> targetClass, final boolean nonNullForPrimitiveWrapper) throws IllegalArgumentException {
         if (nonNullForPrimitiveWrapper) {
@@ -11743,10 +11908,10 @@ sealed class CommonUtil permits N {
      * Registers a converter for a specific source class. The converter is a function that takes an object of the source class
      * and a target class, and converts the source object into an instance of the target class.
      *
-     * <p>This is a delegating facade for {@link Converters#register(Class, BiFunction)}, which is the canonical
+     * <p>This is a delegating facade for {@code Converters.register(Class, BiFunction)}, which is the canonical
      * home of the converter registry consulted by {@link #convert(Object, Class)}. A converter registered
      * for a class is also applied to instances of its subclasses (nearest registered superclass wins;
-     * interfaces are not searched).
+     * interfaces are not searched).</p>
      *
      * <p>Registration is first-wins: registering a second converter for the same {@code sourceClass} is a no-op that returns
      * {@code false}, and the existing converter keeps being used.</p>
@@ -11773,7 +11938,7 @@ sealed class CommonUtil permits N {
      *         {@code "java."}, {@code "javax."}, or {@code "com.landawn.abacus."}, or a class of a JDK module - a {@code java.*}/{@code jdk.*}
      *         module of the boot layer, which covers JDK implementation classes such as {@code sun.util.calendar.ZoneInfo},
      *         {@code sun.nio.fs.WindowsPath} or {@code sun.misc.Unsafe}; dynamic proxy classes stay registrable).
-     * @see Converters#register(Class, BiFunction)
+     * @see #convert(Object, Class)
      */
     public static <S> boolean registerConverter(@NotNull final Class<S> sourceClass, final BiFunction<? super S, Class<?>, ?> converter)
             throws IllegalArgumentException {
@@ -11849,11 +12014,14 @@ sealed class CommonUtil permits N {
      *   <li>an {@code Immutable*} target - {@code ImmutableList}/{@code ImmutableCollection}, {@code ImmutableSet},
      *       {@code ImmutableSortedSet}/{@code ImmutableNavigableSet}, {@code ImmutableMap}, {@code ImmutableSortedMap}/{@code ImmutableNavigableMap},
      *       {@code ImmutableBiMap} - is filled into a fresh {@code ArrayList}, {@code LinkedHashSet}, {@code TreeSet},
-     *       {@code LinkedHashMap}, {@code TreeMap} or {@code BiMap} that is then wrapped - the {@code TreeSet}/{@code TreeMap}
+     *       {@code LinkedHashMap}, {@code TreeMap} or insertion-ordered {@code BiMap} that is then wrapped - the {@code TreeSet}/{@code TreeMap}
      *       stand-ins follow the comparator rule of the last bullet;</li>
      *   <li>an {@code EnumSet}/{@code EnumMap} target needs its enum element/key type argument (a raw one is rejected with
      *       {@code IllegalArgumentException});</li>
-     *   <li>a target of exactly {@code Map}/{@code Set} is a {@code LinkedHashMap}/{@code LinkedHashSet}, so the source order is kept;</li>
+     *   <li>a target of exactly {@code Map}/{@code Set} is a {@code LinkedHashMap}/{@code LinkedHashSet}, so the source order is kept;
+     *       {@code BlockingQueue}/{@code LinkedBlockingQueue} and {@code BlockingDeque}/{@code LinkedBlockingDeque} targets are
+     *       unbounded {@code LinkedBlockingQueue}/{@code LinkedBlockingDeque} instances, {@code PriorityQueue}/{@code PriorityBlockingQueue}
+     *       use default initial capacity when empty, and {@code ArrayBlockingQueue} uses capacity {@code Math.max(1, size)};</li>
      *   <li>a {@code TreeMap}/{@code SortedMap}/{@code NavigableMap} (or {@code TreeSet}/{@code SortedSet}/{@code NavigableSet}) target,
      *       and likewise an {@code ImmutableSortedMap}/{@code ImmutableNavigableMap} (or {@code ImmutableSortedSet}/{@code ImmutableNavigableSet})
      *       target, keeps a sorted source's comparator when every non-null key/element already has the target type and any
@@ -12010,11 +12178,14 @@ sealed class CommonUtil permits N {
      *   <li>an {@code Immutable*} target - {@code ImmutableList}/{@code ImmutableCollection}, {@code ImmutableSet},
      *       {@code ImmutableSortedSet}/{@code ImmutableNavigableSet}, {@code ImmutableMap}, {@code ImmutableSortedMap}/{@code ImmutableNavigableMap},
      *       {@code ImmutableBiMap} - is filled into a fresh {@code ArrayList}, {@code LinkedHashSet}, {@code TreeSet},
-     *       {@code LinkedHashMap}, {@code TreeMap} or {@code BiMap} that is then wrapped - the {@code TreeSet}/{@code TreeMap}
+     *       {@code LinkedHashMap}, {@code TreeMap} or insertion-ordered {@code BiMap} that is then wrapped - the {@code TreeSet}/{@code TreeMap}
      *       stand-ins follow the comparator rule of the last bullet;</li>
      *   <li>an {@code EnumSet}/{@code EnumMap} target needs its enum element/key type argument (a raw one is rejected with
      *       {@code IllegalArgumentException});</li>
-     *   <li>a target of exactly {@code Map}/{@code Set} is a {@code LinkedHashMap}/{@code LinkedHashSet}, so the source order is kept;</li>
+     *   <li>a target of exactly {@code Map}/{@code Set} is a {@code LinkedHashMap}/{@code LinkedHashSet}, so the source order is kept;
+     *       {@code BlockingQueue}/{@code LinkedBlockingQueue} and {@code BlockingDeque}/{@code LinkedBlockingDeque} targets are
+     *       unbounded {@code LinkedBlockingQueue}/{@code LinkedBlockingDeque} instances, {@code PriorityQueue}/{@code PriorityBlockingQueue}
+     *       use default initial capacity when empty, and {@code ArrayBlockingQueue} uses capacity {@code Math.max(1, size)};</li>
      *   <li>a {@code TreeMap}/{@code SortedMap}/{@code NavigableMap} (or {@code TreeSet}/{@code SortedSet}/{@code NavigableSet}) target,
      *       and likewise an {@code ImmutableSortedMap}/{@code ImmutableNavigableMap} (or {@code ImmutableSortedSet}/{@code ImmutableNavigableSet})
      *       target, keeps a sorted source's comparator when every non-null key/element already has the target type and any
@@ -12137,6 +12308,9 @@ sealed class CommonUtil permits N {
         final BiFunction<Object, Class<?>, Object> converter = Converters.getConverter(source.getClass());
         // An unparameterized descriptor that the value already satisfies skips the converter (the Maps.getAs(Type) guard); a
         // parameterized descriptor (e.g. Generic<String>) still consults it.
+        // Owner decision 2026-11-28 (do not change): keep the plain parameterTypes().isEmpty() test, the same as Maps.getAs.
+        // A raw container/array/wrapper descriptor (typeOf(List.class)) carries default parameters, so a registered source
+        // converter still runs for it; an isUnparameterizedType(target) normalization that skipped it was rolled back.
         if (converter != null && !(target.parameterTypes().isEmpty() && target.javaType().isInstance(source))) {
             // Normalize a converter's result without applying that same root converter a second time.
             return finishStructured(converter.apply(source, target.javaType()), target, checkedGraphs);
@@ -12191,19 +12365,46 @@ sealed class CommonUtil permits N {
         }
     }
 
+    private static Type<?> unwrapContainerTarget(final Type<?> target) {
+        Type<?> current = target;
+
+        // Unwrap JSON<...>/XML<...> wrapper descriptors (which preserve javaType via a single parameterType)
+        // so Collection/Map/array structural conversion and cycle checks apply to the wrapped container type.
+        while (!current.isCollection() && !current.isMap() && current.elementType() == null) {
+            final List<Type<?>> parameterTypes = current.parameterTypes();
+
+            if (parameterTypes.size() != 1) {
+                break;
+            }
+
+            final Type<?> wrapped = parameterTypes.get(0);
+
+            if (wrapped == current || wrapped.javaType() != current.javaType()) {
+                break;
+            }
+
+            current = wrapped;
+        }
+
+        return current;
+    }
+
     private static boolean canConvertStructure(final Object value, final Type<?> target) {
-        return target.isMap() && value instanceof Map
-                || (target.isCollection() || target.javaType().isArray()) && (value instanceof Collection || value.getClass().isArray());
+        final Type<?> unwrapped = unwrapContainerTarget(target);
+        return unwrapped.isMap() && value instanceof Map
+                || (unwrapped.isCollection() || unwrapped.javaType().isArray()) && (value instanceof Collection || value.getClass().isArray());
     }
 
     private static boolean hasContainerConstraints(final Type<?> target) {
-        if (target.isCollection()) {
-            return target.elementType().javaType() != Object.class;
+        final Type<?> unwrapped = unwrapContainerTarget(target);
+
+        if (unwrapped.isCollection()) {
+            return unwrapped.elementType().javaType() != Object.class;
         }
-        if (target.isMap()) {
-            return target.parameterTypes().get(0).javaType() != Object.class || target.parameterTypes().get(1).javaType() != Object.class;
+        if (unwrapped.isMap()) {
+            return unwrapped.parameterTypes().get(0).javaType() != Object.class || unwrapped.parameterTypes().get(1).javaType() != Object.class;
         }
-        return target.javaType().isArray() && hasContainerConstraints(arrayElementType(target));
+        return unwrapped.javaType().isArray() && hasContainerConstraints(arrayElementType(unwrapped));
     }
 
     /**
@@ -12212,19 +12413,10 @@ sealed class CommonUtil permits N {
      * ({@code List<Integer>}, not the erased {@code List}); Bytes and Base64Encoded fall back to the component class, as byte[] does.
      */
     private static Type<?> arrayElementType(final Type<?> target) {
-        final Type<?> elementType = target.elementType();
+        final Type<?> unwrapped = unwrapContainerTarget(target);
+        final Type<?> elementType = unwrapped.elementType();
 
-        if (elementType != null) {
-            return elementType;
-        }
-
-        final List<Type<?>> parameterTypes = target.parameterTypes();
-
-        if (parameterTypes.size() == 1 && parameterTypes.get(0).javaType() == target.javaType() && parameterTypes.get(0).elementType() != null) {
-            return parameterTypes.get(0).elementType();
-        }
-
-        return typeOf(target.javaType().getComponentType());
+        return elementType != null ? elementType : typeOf(unwrapped.javaType().getComponentType());
     }
 
     /**
@@ -12233,8 +12425,10 @@ sealed class CommonUtil permits N {
      * @throws RuntimeException if a nested converter, container factory, or destination insertion fails
      */
     @SuppressWarnings({ "rawtypes", "unchecked" })
-    private static Object convertStructure(final Object source, final Type<?> target, IdentityHashMap<Object, Boolean> checkedGraphs)
+    private static Object convertStructure(final Object source, Type<?> target, IdentityHashMap<Object, Boolean> checkedGraphs)
             throws IllegalArgumentException, RuntimeException {
+        target = unwrapContainerTarget(target);
+
         if (target.javaType().isInstance(source) && !hasContainerConstraints(target)) {
             return source;
         }
@@ -12422,18 +12616,18 @@ sealed class CommonUtil permits N {
 
                 return new EnumMap(keyClass);
             } else if (ImmutableBiMap.class.isAssignableFrom(cls)) {
-                return new BiMap<>();
+                return new BiMap<>(Suppliers.ofLinkedHashMap(), Suppliers.ofLinkedHashMap(), newLinkedHashMap(size), newLinkedHashMap(size));
             } else if (ImmutableSortedMap.class.isAssignableFrom(cls)) {
                 // the immutable sorted stand-ins follow the same comparator rule as the
                 // TreeMap/SortedMap/NavigableMap targets below (C-172); ImmutableSortedMap.wrap keeps the backing comparator.
-                final Comparator<?> cmp = conformingComparator(source, target.parameterTypes().get(0));
+                final Comparator<?> cmp = conformingComparator(source, target.parameterTypes().get(0), true);
                 return cmp == null ? new TreeMap<>() : new TreeMap<>(cmp);
             } else if (ImmutableMap.class.isAssignableFrom(cls)) {
                 return new LinkedHashMap<>(initHashCapacity(size));
             } else if (Map.class.equals(cls)) {
                 return new LinkedHashMap<>(initHashCapacity(size));
             } else if (TreeMap.class.equals(cls) || SortedMap.class.equals(cls) || NavigableMap.class.equals(cls)) {
-                final Comparator<?> cmp = conformingComparator(source, target.parameterTypes().get(0));
+                final Comparator<?> cmp = conformingComparator(source, target.parameterTypes().get(0), true);
                 return cmp == null ? null : new TreeMap<>(cmp);
             }
 
@@ -12450,7 +12644,7 @@ sealed class CommonUtil permits N {
             return EnumSet.noneOf((Class) elementClass);
         } else if (ImmutableSortedSet.class.isAssignableFrom(cls)) {
             // same comparator rule as the TreeSet/SortedSet/NavigableSet targets below (C-172).
-            final Comparator<?> cmp = conformingComparator(source, target.elementType());
+            final Comparator<?> cmp = conformingComparator(source, target.elementType(), false);
             return cmp == null ? new TreeSet<>() : new TreeSet<>(cmp);
         } else if (ImmutableSet.class.isAssignableFrom(cls)) {
             return new LinkedHashSet<>(initHashCapacity(size));
@@ -12459,21 +12653,48 @@ sealed class CommonUtil permits N {
         } else if (Set.class.equals(cls)) {
             return new LinkedHashSet<>(initHashCapacity(size));
         } else if (TreeSet.class.equals(cls) || SortedSet.class.equals(cls) || NavigableSet.class.equals(cls)) {
-            final Comparator<?> cmp = conformingComparator(source, target.elementType());
+            final Comparator<?> cmp = conformingComparator(source, target.elementType(), false);
             return cmp == null ? null : new TreeSet<>(cmp);
+        } else if (BlockingQueue.class.equals(cls) || LinkedBlockingQueue.class.equals(cls)) {
+            // Avoid LinkedBlockingQueue(size), which caps max capacity at size instead of Integer.MAX_VALUE and rejects 0.
+            return new LinkedBlockingQueue<>();
+        } else if (BlockingDeque.class.equals(cls) || LinkedBlockingDeque.class.equals(cls)) {
+            return new LinkedBlockingDeque<>();
+        } else if (PriorityQueue.class.equals(cls)) {
+            return size == 0 ? new PriorityQueue<>() : new PriorityQueue<>(size);
+        } else if (PriorityBlockingQueue.class.equals(cls)) {
+            return size == 0 ? new PriorityBlockingQueue<>() : new PriorityBlockingQueue<>(size);
+        } else if (ArrayBlockingQueue.class.equals(cls)) {
+            return new ArrayBlockingQueue<>(Math.max(1, size));
         }
 
         return null;
     }
 
     /**
-     * The comparator of a sorted source map/set, if every non-null key/element is already an instance of the target
-     * key/element class and any null key/element remains null (the target type's {@link Type#defaultValue() default value}
-     * is {@code null}); otherwise {@code null} (natural order).
+     * The comparator of a sorted source map/set matching {@code mapTarget}, if every non-null key/element is already an
+     * instance of the target key/element class and any null key/element remains null (the target type's
+     * {@link Type#defaultValue() default value} is {@code null}); otherwise {@code null} (natural order).
      */
-    private static Comparator<?> conformingComparator(final Object source, final Type<?> keyType) {
-        final Comparator<?> cmp = source instanceof SortedMap<?, ?> sortedMap ? sortedMap.comparator()
-                : source instanceof SortedSet<?> sortedSet ? sortedSet.comparator() : null;
+    private static Comparator<?> conformingComparator(final Object source, final Type<?> keyType, final boolean mapTarget) {
+        final Comparator<?> cmp;
+        final Iterable<?> keys;
+
+        if (mapTarget) {
+            if (!(source instanceof final SortedMap<?, ?> sortedMap)) {
+                return null;
+            }
+
+            cmp = sortedMap.comparator();
+            keys = sortedMap.keySet();
+        } else {
+            if (!(source instanceof final SortedSet<?> sortedSet)) {
+                return null;
+            }
+
+            cmp = sortedSet.comparator();
+            keys = sortedSet;
+        }
 
         if (cmp == null) {
             return null;
@@ -12481,7 +12702,7 @@ sealed class CommonUtil permits N {
 
         final Class<?> keyClass = keyType.javaType();
 
-        for (final Object key : source instanceof SortedMap<?, ?> sortedMap ? sortedMap.keySet() : (SortedSet<?>) source) {
+        for (final Object key : keys) {
             // A null-aware comparator stays valid when null remains null. Primitive and wrapper defaults
             // such as Optional.empty() change that value, so those conversions still need natural ordering.
             if (key == null ? keyType.defaultValue() != null : !keyClass.isInstance(key)) {
@@ -12494,7 +12715,8 @@ sealed class CommonUtil permits N {
 
     /**
      * Turns a filled stand-in from {@link #newConversionStandIn(Type, Object, int)} into the target type: returned as is if it
-     * already is one, otherwise wrapped by the matching {@code Immutable*.wrap} (the stand-in never escapes, so no copy is needed).
+     * already is one, otherwise wrapped in an owning {@code Immutable*} instance (or the shared {@code empty()} singleton when
+     * empty and naturally ordered), since the stand-in never escapes.
      *
      * @throws IllegalArgumentException if the target is a type the wrap cannot produce (for example a user subclass of an
      *         {@code Immutable*} type)
@@ -12510,20 +12732,24 @@ sealed class CommonUtil permits N {
         final Object result;
 
         if (filled instanceof BiMap biMap) {
-            result = ImmutableBiMap.wrap(biMap);
+            result = biMap.isEmpty() ? ImmutableBiMap.empty() : new ImmutableBiMap<>(biMap, true);
         } else if (filled instanceof NavigableMap navigableMap) {
-            result = ImmutableNavigableMap.class.isAssignableFrom(cls) ? ImmutableNavigableMap.wrap(navigableMap)
-                    : ImmutableSortedMap.wrap((SortedMap) navigableMap);
+            final boolean emptyNatural = navigableMap.isEmpty() && navigableMap.comparator() == null;
+            result = ImmutableNavigableMap.class.isAssignableFrom(cls)
+                    ? (emptyNatural ? ImmutableNavigableMap.empty() : new ImmutableNavigableMap<>(navigableMap, true))
+                    : (emptyNatural ? ImmutableSortedMap.empty() : new ImmutableSortedMap<>(navigableMap, true));
         } else if (filled instanceof Map map) {
-            result = ImmutableMap.wrap(map);
+            result = map.isEmpty() ? ImmutableMap.empty() : new ImmutableMap<>(map, false, true);
         } else if (filled instanceof NavigableSet navigableSet) {
-            // the SortedSet cast selects wrap(SortedSet); the inherited wrap(Set) overload throws UnsupportedOperationException
-            result = ImmutableNavigableSet.class.isAssignableFrom(cls) ? ImmutableNavigableSet.wrap(navigableSet)
-                    : ImmutableSortedSet.wrap((SortedSet) navigableSet);
+            final boolean emptyNatural = navigableSet.isEmpty() && navigableSet.comparator() == null;
+            result = ImmutableNavigableSet.class.isAssignableFrom(cls)
+                    ? (emptyNatural ? ImmutableNavigableSet.empty() : new ImmutableNavigableSet<>(navigableSet, true))
+                    : (emptyNatural ? ImmutableSortedSet.empty() : new ImmutableSortedSet<>(navigableSet, true));
         } else if (filled instanceof Set set) {
-            result = ImmutableSet.wrap(set);
+            result = set.isEmpty() ? ImmutableSet.empty() : new ImmutableSet<>(set, false, true);
         } else {
-            result = ImmutableList.wrap((List) filled);
+            final List list = (List) filled;
+            result = list.isEmpty() ? ImmutableList.empty() : ImmutableList.create(list, false, true);
         }
 
         if (!cls.isInstance(result)) {
@@ -12943,21 +13169,87 @@ sealed class CommonUtil permits N {
      * @throws RuntimeException if conversion fails, or closing a consumed stream fails without an earlier conversion failure
      */
     private static <T> T valueOfAndCloseConsumedSource(final Type<? extends T> targetType, final Object srcObj) throws RuntimeException {
-        if (!(srcObj instanceof InputStream || srcObj instanceof Reader)) {
+        if (!(srcObj instanceof InputStream || srcObj instanceof Reader) || rejectsStreamSourceWithoutConsuming(targetType, srcObj)) {
             return targetType.valueOf(srcObj);
         }
 
         final AutoCloseable closeable = (AutoCloseable) srcObj; // both InputStream and Reader implement Closeable
         Throwable primaryException = null;
+        boolean shouldClose = true;
 
         try {
-            return targetType.valueOf(srcObj);
+            final T result = targetType.valueOf(srcObj);
+
+            // Conversion paths that wrap the live stream without consuming it (e.g. Optional/Nullable/Holder) must leave it open.
+            if (wrapsSameReference(result, srcObj)) {
+                shouldClose = false;
+            }
+
+            return result;
         } catch (final RuntimeException | Error e) {
             primaryException = e;
             throw e;
         } finally {
-            closeAfterConversion(closeable, primaryException);
+            if (shouldClose) {
+                closeAfterConversion(closeable, primaryException);
+            }
         }
+    }
+
+    private static boolean wrapsSameReference(Object result, final Object srcObj) {
+        while (true) {
+            if (result == srcObj) {
+                return true;
+            } else if (result instanceof final Optional<?> opt) {
+                result = opt.orElseNull();
+            } else if (result instanceof final java.util.Optional<?> opt) {
+                result = opt.orElse(null);
+            } else if (result instanceof final Nullable<?> nullable) {
+                result = nullable.orElseNull();
+            } else if (result instanceof final Holder<?> holder) {
+                result = holder.value();
+            } else {
+                return false;
+            }
+        }
+    }
+
+    private static boolean rejectsStreamSourceWithoutConsuming(Type<?> targetType, final Object srcObj) {
+        // Unwrap single-value container targets whose valueOf delegates to their element type.
+        while (targetType != null) {
+            final Class<?> cls = targetType.javaType();
+
+            if (cls == Optional.class || cls == java.util.Optional.class || cls == Nullable.class || cls == Holder.class) {
+                final Type<?> elementType = targetType.elementType();
+
+                if (elementType == null || elementType == targetType) {
+                    return false;
+                }
+
+                targetType = elementType;
+                continue;
+            }
+
+            if (Blob.class.isAssignableFrom(cls) || Clob.class.isAssignableFrom(cls) || java.sql.Ref.class.isAssignableFrom(cls)
+                    || java.sql.RowId.class.isAssignableFrom(cls) || java.sql.Array.class.isAssignableFrom(cls) || java.sql.SQLXML.class.isAssignableFrom(cls)
+                    || java.sql.Struct.class.isAssignableFrom(cls)) {
+                return true;
+            }
+
+            if (InputStream.class.isAssignableFrom(cls) && !cls.isInstance(srcObj)) {
+                return cls != InputStream.class && cls != ByteArrayInputStream.class && cls != java.io.BufferedInputStream.class
+                        && cls != java.io.FilterInputStream.class && cls != java.io.DataInputStream.class && cls != java.io.PushbackInputStream.class;
+            }
+
+            if (Reader.class.isAssignableFrom(cls) && !cls.isInstance(srcObj)) {
+                return cls != Reader.class && cls != StringReader.class && cls != java.io.CharArrayReader.class && cls != java.io.BufferedReader.class
+                        && cls != java.io.PushbackReader.class && cls != java.io.FilterReader.class;
+            }
+
+            return false;
+        }
+
+        return false;
     }
 
     /**
@@ -12981,9 +13273,9 @@ sealed class CommonUtil permits N {
             return true;
         }
 
-        // any other Number: integral only if its double value is a whole number that its long value reproduces
+        // any other Number: integral only if its double value is a whole number in the long range that its long value reproduces
         final double d = n.doubleValue();
-        return Double.isFinite(d) && d == Math.rint(d) && n.longValue() == d;
+        return Double.isFinite(d) && d == Math.rint(d) && d >= -0x1p63 && d < 0x1p63 && n.longValue() == d;
     }
 
     /**
@@ -13025,9 +13317,9 @@ sealed class CommonUtil permits N {
     /**
      * Casts the given object to the specified target type if possible.
      * If the object cannot be assigned to the target type, an empty {@code Nullable} is returned.
-     * Note that {@code null} can be assigned to any Object type except primitive types: boolean/char/byte/short/int/long/float/double.
+     * Note that {@code null} can be assigned to any Object type except primitive types: boolean/char/byte/short/int/long/float/double/void.
      * So a {@code null} input returns a <i>present</i> {@code Nullable} containing {@code null} when the target type is not primitive,
-     * and an empty {@code Nullable} only when the target type is primitive.
+     * and an empty {@code Nullable} only when the target type is primitive (including {@code void.class}).
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -13049,19 +13341,19 @@ sealed class CommonUtil permits N {
     public static <T> Nullable<T> castIfAssignable(final Object value, final Class<? extends T> targetType) throws IllegalArgumentException {
         N.checkArgNotNull(targetType, cs.targetType);
 
-        if (ClassUtil.isPrimitiveType(targetType)) {
-            return value != null && ClassUtil.wrap(targetType).isAssignableFrom(value.getClass()) ? Nullable.of((T) value) : Nullable.empty();
+        if (targetType.isPrimitive()) {
+            return value != null && ClassUtil.wrap(targetType).isInstance(value) ? Nullable.of((T) value) : Nullable.empty();
         }
 
-        return value == null || targetType.isAssignableFrom(value.getClass()) ? Nullable.of((T) value) : Nullable.empty();
+        return value == null || targetType.isInstance(value) ? Nullable.of((T) value) : Nullable.empty();
     }
 
     /**
      * Casts the given object to the specified target type if possible using the provided Type instance.
      * If the object cannot be assigned to the target type, an empty {@code Nullable} is returned.
-     * Note that {@code null} can be assigned to any Object type except primitive types: boolean/char/byte/short/int/long/float/double.
+     * Note that {@code null} can be assigned to any Object type except primitive types: boolean/char/byte/short/int/long/float/double/void.
      * So a {@code null} input returns a <i>present</i> {@code Nullable} containing {@code null} when the target type is not primitive,
-     * and an empty {@code Nullable} only when the target type is primitive.
+     * and an empty {@code Nullable} only when the target type is primitive (including {@code void.class}).
      *
      * <p>Only the erased class {@code targetType.javaType()} is checked; type arguments are ignored, so
      * {@code castIfAssignable(List.of(1), <a List<String> type>)} returns a present (heap-polluted) {@code Nullable}.</p>
@@ -13877,13 +14169,33 @@ sealed class CommonUtil permits N {
         N.checkArgNotEmpty(interfaceClasses, cs.interfaceClasses);
         N.checkArgNotNull(h, cs.h);
 
-        ClassLoader classLoader = interfaceClasses[0].getClassLoader();
+        // Select the most specific (descendant) non-bootstrap class loader so interfaces loaded by child loaders stay visible.
+        ClassLoader classLoader = null;
+
+        for (final Class<?> intf : interfaceClasses) {
+            Objects.requireNonNull(intf);
+            final ClassLoader intfLoader = intf.getClassLoader();
+
+            if (intfLoader != null && (classLoader == null || isAncestorClassLoader(classLoader, intfLoader))) {
+                classLoader = intfLoader;
+            }
+        }
 
         if (classLoader == null) {
             classLoader = N.class.getClassLoader();
         }
 
         return (T) Proxy.newProxyInstance(classLoader, interfaceClasses, h); // NOSONAR
+    }
+
+    private static boolean isAncestorClassLoader(final ClassLoader ancestor, final ClassLoader descendant) {
+        for (ClassLoader cur = descendant; cur != null; cur = cur.getParent()) {
+            if (cur == ancestor) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -14054,14 +14366,25 @@ sealed class CommonUtil permits N {
 
                 reverse(toInstantiate);
 
-                Object instance = null;
-                for (final Class<?> current : toInstantiate) {
-                    instance = instance == null ? invoke(declaredConstructorOrThrow(current))
-                            : invoke(declaredConstructorOrThrow(current, instance.getClass()), instance);
+                // Resolve every required constructor before invoking any, so a missing constructor never runs outer constructors.
+                final int enclosingCount = toInstantiate.size();
+                final Constructor<?>[] enclosingConstructors = new Constructor<?>[enclosingCount];
+                enclosingConstructors[0] = declaredConstructorOrThrow(toInstantiate.get(0));
+
+                for (int i = 1; i < enclosingCount; i++) {
+                    enclosingConstructors[i] = declaredConstructorOrThrow(toInstantiate.get(i), toInstantiate.get(i - 1));
+                }
+
+                final Constructor<? extends T> targetConstructor = declaredConstructorOrThrow(targetClass, toInstantiate.get(enclosingCount - 1));
+
+                Object instance = invoke(enclosingConstructors[0]);
+
+                for (int i = 1; i < enclosingCount; i++) {
+                    instance = invoke(enclosingConstructors[i], instance);
                 }
 
                 //noinspection DataFlowIssue
-                return invoke(declaredConstructorOrThrow(targetClass, instance.getClass()), instance);
+                return invoke(targetConstructor, instance);
             } catch (InstantiationException | IllegalAccessException | IllegalArgumentException | InvocationTargetException e) {
                 throw ExceptionUtil.toRuntimeException(e, true);
             }
@@ -14086,7 +14409,7 @@ sealed class CommonUtil permits N {
      *
      * <p>The result is not always an instance of {@code targetType}: an {@code AbstractQueue} target yields a {@code LinkedList},
      * and an {@code Immutable*} target yields the plain mutable JDK collection its registered factory creates (for example
-     * {@code ImmutableList} -> {@code ArrayList}), meant to be populated and then wrapped; see {@link IntFunctions#ofCollection(Class)}.</p>
+     * {@code ImmutableList -> ArrayList}), meant to be populated and then wrapped; see {@link IntFunctions#ofCollection(Class)}.</p>
      *
      * <p>Unless a factory is registered for it or a built-in mapping applies (an anonymous {@code ImmutableSet} subclass
      * yields a {@code HashSet}), an anonymous target class is rejected with an {@code IllegalArgumentException}; use a
@@ -14118,7 +14441,7 @@ sealed class CommonUtil permits N {
      *
      * <p>The result is not always an instance of {@code targetType}: an {@code AbstractQueue} target yields a {@code LinkedList},
      * and an {@code Immutable*} target yields the plain mutable JDK collection its registered factory creates (for example
-     * {@code ImmutableList} -> {@code ArrayList}), meant to be populated and then wrapped; see {@link IntFunctions#ofCollection(Class)}.
+     * {@code ImmutableList -> ArrayList}), meant to be populated and then wrapped; see {@link IntFunctions#ofCollection(Class)}.
      * The {@code (int)} constructor of an anonymous class, or of a local class with detected captured variables, is not used
      * as a capacity constructor. Some Eclipse-compiled local captures cannot be detected and still receive {@code size};
      * see the detection limits and explicit-creator alternative in {@link IntFunctions#ofCollection(Class)}.</p>
@@ -14269,8 +14592,8 @@ sealed class CommonUtil permits N {
 
     /**
      * Returns the initial capacity to use when creating a hash-based collection that is expected to hold
-     * {@code expectedSize} entries without resizing, computed as {@code expectedSize / 0.75 + 1} and capped at the maximum
-     * supported array size.
+     * {@code expectedSize} entries without resizing, computed as {@code (int) (expectedSize / 0.75) + 1} and capped at the
+     * maximum supported array size.
      *
      * @param expectedSize the expected number of entries; must not be negative
      * @return {@code 0} if {@code expectedSize} is 0; otherwise the initial capacity to use
@@ -14288,6 +14611,10 @@ sealed class CommonUtil permits N {
             return 0;
         }
 
+        // Keeps r148's `(int) (n / 0.75) + 1`, not ceil(n / 0.75): for n = 3 * 4^k (3, 12, 48, ...) ceil gives exactly a
+        // power of two, so HashMap/HashSet tables came out half the size and their iteration order changed (e.g.
+        // Maps.unflatten({a.b=1, a.c=2, d=3}) answered {d=3, a=...} instead of {a=..., d=3}). The MAX_HASH_LENGTH cap
+        // keeps the int cast and the + 1 from overflowing.
         return expectedSize < MAX_HASH_LENGTH ? (int) (expectedSize / 0.75) + 1 : MAX_ARRAY_SIZE;
     }
 
@@ -15974,7 +16301,7 @@ sealed class CommonUtil permits N {
      * @see Dataset#empty()
      */
     public static Dataset newEmptyDataset() {
-        return new RowDataset(new ArrayList<>(), new ArrayList<>());
+        return new RowDataset(new ArrayList<>(), new ArrayList<>(), null, true);
     }
 
     /**
@@ -15988,7 +16315,7 @@ sealed class CommonUtil permits N {
      * @see Dataset#empty()
      */
     static Dataset newEmptyDataset(final Map<String, Object> properties) {
-        return new RowDataset(new ArrayList<>(), new ArrayList<>(), properties);
+        return new RowDataset(new ArrayList<>(), new ArrayList<>(), properties, true);
     }
 
     /**
@@ -16120,8 +16447,13 @@ sealed class CommonUtil permits N {
 
         final Class<?> cls = firstElement.getClass();
 
-        if (Beans.isBeanClass(cls)) {
+        if (typeOf(cls).isBean()) {
             final List<String> columnNames = Beans.getPropNameList(cls);
+
+            if (isEmpty(columnNames)) {
+                throw new IllegalArgumentException("No bean properties found on row type: " + cls.getName());
+            }
+
             return newDataset(columnNames, rows, properties);
         } else if (firstElement instanceof Map) {
             final Set<?> keys = ((Map<?, ?>) firstElement).keySet();
@@ -16233,8 +16565,14 @@ sealed class CommonUtil permits N {
 
         // final int rowCount = rows.size() - startRowIndex;
         final int rowCount = rows.size();
-        final int columnCount = columnNames.size();
         final List<String> columnNameList = new ArrayList<>(columnNames);
+        // Bug fix: the column names are validated before any row is read. r141 left that to the RowDataset
+        // constructor, after the rows had been read with those names, so a null column name failed first with
+        // NullPointerException when a row was an immutable Map (Map.of(..).get(null)) instead of the documented
+        // IllegalArgumentException.
+        checkArgument(!anyEmpty(columnNameList), "Empty column name found in: {}", columnNameList);
+        checkArgument(!N.containsDuplicates(columnNameList), "Duplicated column names found in: {}", columnNameList);
+        final int columnCount = columnNameList.size();
         final List<List<Object>> columnList = new ArrayList<>(columnCount);
 
         for (int i = 0; i < columnCount; i++) {
@@ -16324,7 +16662,7 @@ sealed class CommonUtil permits N {
                 for (int i = 0; i < columnCount; i++) {
                     columnList.get(i).add(it.next());
                 }
-            } else if (columnNames.size() == 1) {
+            } else if (columnCount == 1) {
                 columnList.get(0).add(row); // single column case
             } else {
                 throw new IllegalArgumentException(
@@ -16479,28 +16817,26 @@ sealed class CommonUtil permits N {
             return newEmptyDataset();
         }
 
+        final int mapSize = map.size();
+        final List<String> columnNameList = new ArrayList<>(mapSize);
+        final List<List<Object>> columnList = new ArrayList<>(mapSize);
         int maxColumnLen = 0;
 
-        for (final Collection<?> v : map.values()) {
-            maxColumnLen = N.max(maxColumnLen, size(v));
+        for (final Map.Entry<String, ? extends Collection<?>> entry : map.entrySet()) {
+            columnNameList.add(entry.getKey());
+            final Collection<?> v = entry.getValue();
+            final List<Object> column = isEmpty(v) ? new ArrayList<>() : new ArrayList<>(v);
+            maxColumnLen = N.max(maxColumnLen, column.size());
+            columnList.add(column);
         }
 
-        final List<String> columnNameList = new ArrayList<>(map.keySet());
-        final List<List<Object>> columnList = new ArrayList<>(columnNameList.size());
-        List<Object> column = null;
-
-        for (final Collection<?> v : map.values()) {
-            column = new ArrayList<>(maxColumnLen);
-
-            if (notEmpty(v)) {
-                column.addAll(v);
-            }
+        for (int i = 0, colCount = columnList.size(); i < colCount; i++) {
+            final List<Object> column = columnList.get(i);
 
             if (column.size() < maxColumnLen) {
+                ((ArrayList<Object>) column).ensureCapacity(maxColumnLen);
                 fill(column, column.size(), maxColumnLen, null);
             }
-
-            columnList.add(column);
         }
 
         return new RowDataset(columnNameList, columnList, null, true); // freshly built lists: skip the defensive copy
@@ -16560,15 +16896,13 @@ sealed class CommonUtil permits N {
      * @param b the second Dataset to be merged.
      * @return a new Dataset which is the result of merging Dataset <i>a</i> and Dataset <i>b</i> (see {@link #merge(Collection, boolean)} for
      *         the column, cell, property and frozen-state rules).
-     * @throws IllegalArgumentException if either <i>a</i> or <i>b</i> is {@code null}.
+     * @throws IllegalArgumentException if either <i>a</i> or <i>b</i> is {@code null}, or if the combined row count exceeds {@link Integer#MAX_VALUE}.
      */
     public static Dataset merge(@NotNull final Dataset a, @NotNull final Dataset b) throws IllegalArgumentException {
         checkArgNotNull(a, cs.a);
         checkArgNotNull(b, cs.b);
 
-        final Dataset ret = a.copy();
-        ret.merge(b);
-        return ret;
+        return mergeDatasets(Arrays.asList(a, b), false);
     }
 
     /**
@@ -16587,14 +16921,14 @@ sealed class CommonUtil permits N {
      * @param c the third Dataset to be merged.
      * @return a new Dataset which is the result of merging Dataset <i>a</i>, <i>b</i> and <i>c</i> (see {@link #merge(Collection, boolean)} for
      *         the column, cell, property and frozen-state rules).
-     * @throws IllegalArgumentException if either <i>a</i>, <i>b</i> or <i>c</i> is {@code null}.
+     * @throws IllegalArgumentException if either <i>a</i>, <i>b</i> or <i>c</i> is {@code null}, or if the combined row count exceeds {@link Integer#MAX_VALUE}.
      */
     public static Dataset merge(@NotNull final Dataset a, @NotNull final Dataset b, @NotNull final Dataset c) throws IllegalArgumentException {
         checkArgNotNull(a, cs.a);
         checkArgNotNull(b, cs.b);
         checkArgNotNull(c, cs.c);
 
-        return merge(asList(a, b, c));
+        return mergeDatasets(Arrays.asList(a, b, c), false);
     }
 
     /**
@@ -16610,7 +16944,7 @@ sealed class CommonUtil permits N {
      * @return a new Dataset which is the result of merging all the Datasets in the provided collection (see
      *         {@link #merge(Collection, boolean)} for the column, cell, property and frozen-state rules); an empty Dataset if {@code datasets} is
      *         {@code null} or empty.
-     * @throws IllegalArgumentException if any supplied Dataset is {@code null}, or accumulated row capacity overflows to a negative value
+     * @throws IllegalArgumentException if any supplied Dataset is {@code null}, or if the combined row count exceeds {@link Integer#MAX_VALUE}
      */
     public static Dataset merge(final Collection<? extends Dataset> datasets) throws IllegalArgumentException {
         return merge(datasets, false);
@@ -16630,9 +16964,13 @@ sealed class CommonUtil permits N {
      *
      * <p><b>Merge rules</b> (shared by every {@code merge} overload): the rows of the datasets are appended in iteration order; the
      * result's columns are the union of the input column names in first-seen order; a cell of a column that a dataset lacks is
-     * {@code null}; the properties are merged into one map with later datasets winning on equal keys; and the result is a new,
-     * modifiable (never frozen) dataset, even if an input is frozen. With {@code requiresSameColumns}, the column-name <i>sets</i>
-     * must be equal - a different column order is accepted and the rows are aligned by name.</p>
+     * {@code null}; the properties are merged into one map with later datasets winning on equal keys - that map is of the same
+     * kind (for a {@code SortedMap}, with the same comparator) as the properties of the first dataset that has any, so key
+     * equality and order follow that dataset; and the result is a new, modifiable (never frozen) dataset, even if an input is
+     * frozen. The result does not inherit a {@link Dataset.MissingPropertyPolicy} from any input: it always uses the default
+     * {@code IGNORE}, even when the inputs were obtained with {@link Dataset#withMissingPropertyPolicy(Dataset.MissingPropertyPolicy)}.
+     * With {@code requiresSameColumns}, the column-name <i>sets</i> must be equal - a different column order is accepted and the
+     * rows are aligned by name.</p>
      *
      * @param datasets the collection of Datasets to be merged.
      * @param requiresSameColumns a boolean flag that indicates whether the Datasets in the collection should have the same columns.
@@ -16640,71 +16978,93 @@ sealed class CommonUtil permits N {
      *                            If set to {@code false}, the Datasets in the collection can have different columns.
      * @return a new Dataset which is the result of merging all the Datasets in the provided collection; an empty Dataset if {@code datasets} is {@code null} or empty.
      * @throws IllegalArgumentException if any supplied Dataset is {@code null}, if {@code requiresSameColumns} is {@code true} and the
-     *         column-name sets differ, or if accumulated row capacity overflows to a negative value
+     *         column-name sets differ, or if the combined row count exceeds {@link Integer#MAX_VALUE}
      */
     public static Dataset merge(final Collection<? extends Dataset> datasets, final boolean requiresSameColumns) throws IllegalArgumentException {
         checkElementNotNull(datasets, cs.datasets);
 
         if (isEmpty(datasets)) {
             return newEmptyDataset();
-        } else if (datasets.size() == 1) {
-            return datasets.iterator().next().copy();
         }
 
+        return mergeDatasets(datasets, requiresSameColumns);
+    }
+
+    private static Dataset mergeDatasets(final Collection<? extends Dataset> datasets, final boolean requiresSameColumns) throws IllegalArgumentException {
         if (requiresSameColumns) {
             final Iterator<? extends Dataset> iter = datasets.iterator();
-            final Dataset firstDataset = iter.next();
 
-            while (iter.hasNext()) {
-                checkIfColumnNamesAreSame(firstDataset, iter.next());
+            if (iter.hasNext()) {
+                final Dataset firstDataset = iter.next();
+
+                while (iter.hasNext()) {
+                    checkIfColumnNamesAreSame(firstDataset, iter.next());
+                }
             }
         }
 
-        if (datasets.size() == 2) {
-            final Iterator<? extends Dataset> iter = datasets.iterator();
-            return merge(iter.next(), iter.next());
-        } else {
-            final Set<String> columnNameSet = newLinkedHashSet();
-            final Map<String, Object> props = new HashMap<>();
-            int totalSize = 0;
+        final Set<String> columnNameSet = newLinkedHashSet();
+        Map<String, Object> props = null;
+        long totalRows = 0;
 
-            for (final Dataset ds : datasets) {
-                columnNameSet.addAll(ds.columnNames());
-                totalSize += ds.size();
+        for (final Dataset ds : datasets) {
+            columnNameSet.addAll(ds.columnNames());
+            // Query ds.size() unconditionally so an invalidated zero-column slice still fails fast.
+            totalRows += ds.size();
 
-                if (notEmpty(ds.getProperties())) {
-                    props.putAll(ds.getProperties());
-                }
+            if (totalRows > Integer.MAX_VALUE) {
+                throw new IllegalArgumentException("Combined row count exceeds Integer.MAX_VALUE: " + totalRows);
             }
 
-            final int newColumnCount = columnNameSet.size();
-            final List<String> newColumnNameList = new ArrayList<>(columnNameSet);
-            final List<List<Object>> newColumnList = new ArrayList<>(newColumnCount);
+            final Map<String, Object> dsProps = ds.getProperties();
+
+            if (notEmpty(dsProps)) {
+                if (props == null) {
+                    // r141 merged two datasets through a.copy(), which kept the kind of a's properties map, but collected
+                    // the properties of three or more datasets in a new HashMap, which silently replaced it: a
+                    // TreeMap(String.CASE_INSENSITIVE_ORDER) of properties lost its comparator (key lookup, ordering,
+                    // collapsing of case-variant keys of later datasets). getProperties() only exposes a read-only view
+                    // that hides the stored map's kind, so for any number of datasets the first non-empty properties
+                    // map is copied by RowDataset itself, which keeps kind and comparator.
+                    props = RowDataset.copyPropertiesOf(ds);
+                } else {
+                    props.putAll(dsProps);
+                }
+            }
+        }
+
+        final int totalSize = (int) totalRows;
+        final int newColumnCount = columnNameSet.size();
+        final List<String> newColumnNameList = new ArrayList<>(columnNameSet);
+        final List<List<Object>> newColumnList = new ArrayList<>(newColumnCount);
+
+        for (int i = 0; i < newColumnCount; i++) {
+            newColumnList.add(new ArrayList<>(totalSize));
+        }
+
+        for (final Dataset ds : datasets) {
+            final int dsSize = ds.size();
+
+            if (dsSize == 0) {
+                continue;
+            }
 
             for (int i = 0; i < newColumnCount; i++) {
-                newColumnList.add(new ArrayList<>(totalSize));
-            }
+                final List<Object> column = newColumnList.get(i);
+                final String colName = newColumnNameList.get(i);
 
-            for (final Dataset ds : datasets) {
-                if (ds.isEmpty()) {
-                    continue;
-                }
-
-                List<Object> column = null;
-
-                for (int i = 0; i < newColumnCount; i++) {
-                    column = newColumnList.get(i);
-
-                    if (ds.containsColumn(newColumnNameList.get(i))) {
-                        column.addAll(ds.getColumn(newColumnNameList.get(i)));
-                    } else {
-                        fill(column, column.size(), column.size() + ds.size(), null);
-                    }
+                if (ds.containsColumn(colName)) {
+                    column.addAll(ds.getColumn(colName));
+                } else {
+                    fill(column, column.size(), column.size() + dsSize, null);
                 }
             }
-
-            return new RowDataset(newColumnNameList, newColumnList, props, true); // freshly built lists: skip the defensive copy
         }
+
+        // The result is always a freshly built dataset, never a copy() of an input, so its missing-property policy is the
+        // default MissingPropertyPolicy.IGNORE whatever policy the inputs carry (merge(a, b) used to be a.copy() + merge(b)
+        // and inherited a's policy; all overloads now behave alike - see the "Merge rules" Javadoc).
+        return new RowDataset(newColumnNameList, newColumnList, props, true); // freshly built lists: skip the defensive copy
     }
 
     /**
@@ -16739,7 +17099,7 @@ sealed class CommonUtil permits N {
 
     /**
      * Returns an immutable slice of the array from the specified range [fromIndex, toIndex).
-     * Returns ImmutableList.empty() if the array is {@code null} or empty.
+     * Returns {@code ImmutableList.empty()} if {@code fromIndex == toIndex} (including {@code (0, 0)} on a {@code null} or empty array).
      *
      * <p>Note: the returned list is a <i>view</i> backed by the specified array (no elements are copied);
      * subsequent changes to the array's elements in the sliced range are visible through the returned list.
@@ -16755,7 +17115,7 @@ sealed class CommonUtil permits N {
      * @param a the array to slice
      * @param fromIndex the start index (inclusive)
      * @param toIndex the end index (exclusive)
-     * @return an immutable list containing the slice, or ImmutableList.empty() if the array is {@code null} or empty
+     * @return an immutable list containing the slice, or {@code ImmutableList.empty()} if {@code fromIndex == toIndex} (including {@code (0, 0)} on a {@code null} or empty array)
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code toIndex} exceeds the array's length (zero for a {@code null}
      *         array), or {@code fromIndex > toIndex}
      * @see #slice(List, int, int)
@@ -16767,7 +17127,7 @@ sealed class CommonUtil permits N {
     public static <T> ImmutableList<T> slice(final T[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         checkFromToIndex(fromIndex, toIndex, len(a)); // NOSONAR
 
-        if (isEmpty(a)) {
+        if (fromIndex == toIndex) {
             return ImmutableList.empty();
         }
 
@@ -16776,7 +17136,7 @@ sealed class CommonUtil permits N {
 
     /**
      * Returns an immutable slice of the list from the specified range [fromIndex, toIndex).
-     * Returns ImmutableList.empty() if the list is {@code null} or empty.
+     * Returns {@code ImmutableList.empty()} if {@code fromIndex == toIndex} (including {@code (0, 0)} on a {@code null} or empty list).
      * Uses List.subList() for O(1) view creation without copying elements.
      * The returned object disallows mutation through its own API but remains backed by the input list;
      * element replacements are visible through the slice, and structural changes can invalidate the view.
@@ -16792,7 +17152,7 @@ sealed class CommonUtil permits N {
      * @param c the list to slice
      * @param fromIndex the start index (inclusive)
      * @param toIndex the end index (exclusive)
-     * @return an immutable list containing the slice, or ImmutableList.empty() if the list is {@code null} or empty
+     * @return an immutable list containing the slice, or {@code ImmutableList.empty()} if {@code fromIndex == toIndex} (including {@code (0, 0)} on a {@code null} or empty list)
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code toIndex} exceeds the list's size (zero for a {@code null}
      *         list), or {@code fromIndex > toIndex}
      * @see #slice(Object[], int, int)
@@ -16802,11 +17162,12 @@ sealed class CommonUtil permits N {
      * @see List#subList(int, int)
      */
     public static <T> ImmutableList<T> slice(final List<? extends T> c, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
-        checkFromToIndex(fromIndex, toIndex, size(c));
+        final int size = size(c);
+        checkFromToIndex(fromIndex, toIndex, size);
 
-        if (isEmpty(c)) {
+        if (fromIndex == toIndex) {
             return ImmutableList.empty();
-        } else if (fromIndex == 0 && toIndex == size(c)) {
+        } else if (fromIndex == 0 && toIndex == size) {
             return ImmutableList.wrap(c);
         }
 
@@ -16815,15 +17176,16 @@ sealed class CommonUtil permits N {
 
     /**
      * Returns an immutable slice of the collection from the specified range [fromIndex, toIndex).
-     * Returns ImmutableList.empty() if the collection is {@code null} or empty.
+     * Returns {@code ImmutableList.empty()} if {@code fromIndex == toIndex} (including {@code (0, 0)} on a {@code null} or empty collection).
      * For List collections, uses List.subList() for O(1) view creation.
      * The result is a read-only view rather than a defensive copy, so subsequent changes to the source
      * collection can be reflected in the slice.
      *
-     * <p><b>Equality depends on the runtime type of {@code c}.</b> A {@code null}/empty {@code c}, or one that is a
-     * {@code List} at runtime, yields an {@link ImmutableList}, which has {@code List} value equality. Any other
-     * non-empty {@code Collection} yields a plain {@link ImmutableCollection}, and {@code Collection} defines no
-     * value equality, so that result compares by <i>identity</i>:
+     * <p><b>Equality depends on the runtime type of {@code c}.</b> An empty range ({@code fromIndex == toIndex}, including
+     * {@code (0, 0)} on a {@code null}/empty {@code c}), or a {@code c} that is a {@code List} at runtime yields an {@link ImmutableList},
+     * which has {@code List} value equality. Any other non-empty {@code Collection} with a non-empty range yields a
+     * plain {@link ImmutableCollection}, and {@code Collection} defines no value equality, so that result compares by
+     * <i>identity</i>:
      * <pre>{@code
      * List<String> list = new ArrayList<>(Arrays.asList("a", "b", "c"));
      * N.slice(list, 0, 2).equals(N.slice(list, 0, 2));   // true  - both are ImmutableList
@@ -16844,29 +17206,31 @@ sealed class CommonUtil permits N {
      * @param c the collection to slice
      * @param fromIndex the start index (inclusive)
      * @param toIndex the end index (exclusive)
-     * @return an immutable collection containing the slice, or ImmutableList.empty() if the collection is {@code null} or empty.
+     * @return an immutable collection containing the slice, or {@code ImmutableList.empty()} if {@code fromIndex == toIndex} (including {@code (0, 0)} on a {@code null} or empty collection).
      *         It compares by value only when it is an {@link ImmutableList} - see the equality note above
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code toIndex} exceeds the collection's size (zero for a {@code null}
      *         collection), or {@code fromIndex > toIndex}
      * @see #slice(List, int, int)
      */
     public static <T> ImmutableCollection<T> slice(final Collection<? extends T> c, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
-        checkFromToIndex(fromIndex, toIndex, size(c));
-
-        if (isEmpty(c)) {
-            return ImmutableList.empty();
-        }
-
         if (c instanceof List) {
             return slice((List<T>) c, fromIndex, toIndex);
         }
 
-        return new Slice<>(c, fromIndex, toIndex);
+        checkFromToIndex(fromIndex, toIndex, size(c));
+
+        if (fromIndex == toIndex) {
+            return ImmutableList.empty();
+        }
+
+        // The range was validated against size(c) above: skip Slice's own validation, which would call size(c) again
+        // (O(n) for e.g. ConcurrentLinkedQueue).
+        return Slice.ofValidatedRange(c, fromIndex, toIndex);
     }
 
     /**
      * Returns a slice of the iterator from the specified range [fromIndex, toIndex).
-     * Returns an empty iterator if iter is {@code null} or fromIndex equals toIndex.
+     * Returns an empty iterator if {@code iterator} is {@code null} or {@code fromIndex} equals {@code toIndex}.
      * <br />
      * The returned iterator is lazy: nothing is read from the source until it is advanced, and the source is only
      * consumed as far as the caller iterates. A source that runs out before {@code fromIndex}/{@code toIndex} is not
@@ -16883,7 +17247,7 @@ sealed class CommonUtil permits N {
      * @param iterator the iterator to slice
      * @param fromIndex the start index (inclusive)
      * @param toIndex the end index (exclusive)
-     * @return a lazy iterator over the slice, or an empty iterator if iter is {@code null} or fromIndex equals toIndex
+     * @return a lazy iterator over the slice, or an empty iterator if {@code iterator} is {@code null} or {@code fromIndex} equals {@code toIndex}
      * @throws IndexOutOfBoundsException if {@code fromIndex} is negative or greater than {@code toIndex}. The source's
      *         length is not known in advance and is never checked: a range beyond the end of the source is clamped,
      *         not rejected.
@@ -16922,7 +17286,7 @@ sealed class CommonUtil permits N {
             return EMPTY_OBJECT_ARRAY;
         }
 
-        return c.toArray(new Object[0]);
+        return c.toArray(EMPTY_OBJECT_ARRAY);
     }
 
     /**
@@ -16943,12 +17307,13 @@ sealed class CommonUtil permits N {
      */
     @SuppressWarnings("rawtypes")
     public static Object[] toArray(final Collection<?> c, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
-        checkFromToIndex(fromIndex, toIndex, size(c));
+        final int cSize = size(c);
+        checkFromToIndex(fromIndex, toIndex, cSize);
 
-        if (isEmpty(c)) {
+        if (fromIndex == toIndex) {
             return EMPTY_OBJECT_ARRAY;
-        } else if (fromIndex == 0 && toIndex == c.size()) {
-            return c.toArray(new Object[0]);
+        } else if (fromIndex == 0 && toIndex == cSize) {
+            return c.toArray(EMPTY_OBJECT_ARRAY);
         } else if (c instanceof List) {
             return ((List) c).subList(fromIndex, toIndex).toArray(new Object[toIndex - fromIndex]);
         } else {
@@ -17025,16 +17390,17 @@ sealed class CommonUtil permits N {
      */
     public static <A> A[] toArray(final Collection<? extends A> c, final int fromIndex, final int toIndex, @NotNull final A[] a)
             throws IndexOutOfBoundsException, IllegalArgumentException, ArrayStoreException {
-        checkFromToIndex(fromIndex, toIndex, size(c));
+        final int cSize = size(c);
+        checkFromToIndex(fromIndex, toIndex, cSize);
         checkArgNotNull(a, cs.a);
 
-        if (isEmpty(c)) {
+        if (fromIndex == toIndex) {
             if (a.length > 0) {
                 a[0] = null;
             }
 
             return a;
-        } else if (fromIndex == 0 && toIndex == c.size()) {
+        } else if (fromIndex == 0 && toIndex == cSize) {
             return c.toArray(a);
         } else if (c instanceof List) {
             return ((List<A>) c).subList(fromIndex, toIndex).toArray(a);
@@ -17091,7 +17457,7 @@ sealed class CommonUtil permits N {
             return toArray(c, requireNonNull(arraySupplier.apply(0), "arraySupplier returned null"));
         }
 
-        return toArray(c, 0, c.size(), arraySupplier);
+        return c.toArray(requireNonNull(arraySupplier.apply(c.size()), "arraySupplier returned null"));
     }
 
     /**
@@ -17120,14 +17486,21 @@ sealed class CommonUtil permits N {
      */
     public static <A> A[] toArray(final Collection<? extends A> c, final int fromIndex, final int toIndex, final IntFunction<A[]> arraySupplier)
             throws IndexOutOfBoundsException, IllegalArgumentException, NullPointerException, ArrayStoreException {
-        checkFromToIndex(fromIndex, toIndex, size(c));
+        final int cSize = size(c);
+        checkFromToIndex(fromIndex, toIndex, cSize);
         N.checkArgNotNull(arraySupplier, cs.arraySupplier);
 
         // a null array from the supplier is a NullPointerException (callback-returned-null house rule) at every site, checked even for an empty input
-        if (isEmpty(c)) {
-            return toArray(c, requireNonNull(arraySupplier.apply(0), "arraySupplier returned null"));
-        } else if (fromIndex == 0 && toIndex == c.size()) {
-            return c.toArray(requireNonNull(arraySupplier.apply(c.size()), "arraySupplier returned null"));
+        if (fromIndex == toIndex) {
+            final A[] res = requireNonNull(arraySupplier.apply(0), "arraySupplier returned null");
+
+            if (res.length > 0) {
+                res[0] = null;
+            }
+
+            return res;
+        } else if (fromIndex == 0 && toIndex == cSize) {
+            return c.toArray(requireNonNull(arraySupplier.apply(cSize), "arraySupplier returned null"));
         } else if (c instanceof List) {
             return ((List<A>) c).subList(fromIndex, toIndex).toArray(requireNonNull(arraySupplier.apply(toIndex - fromIndex), "arraySupplier returned null"));
         } else {
@@ -17174,11 +17547,12 @@ sealed class CommonUtil permits N {
      * @param c the collection to be converted into an array.
      * @param targetType the Class object representing the type of the array to be returned.
      * @return the array containing the elements of the collection.
-     * @throws IllegalArgumentException if {@code targetType} is {@code null}.
+     * @throws IllegalArgumentException if {@code targetType} is {@code null} or is not an Object array class.
      * @throws ArrayStoreException if a selected element is incompatible with the runtime component type of the destination array
      */
     public static <A> A[] toArray(final Collection<? extends A> c, @NotNull final Class<A[]> targetType) throws IllegalArgumentException, ArrayStoreException {
         checkArgNotNull(targetType, cs.targetType);
+        checkArgument(Object[].class.isAssignableFrom(targetType), "'targetType' must be an array class of reference elements: %s", targetType);
 
         if (isEmpty(c)) {
             return newArray(targetType.getComponentType(), 0);
@@ -17204,19 +17578,21 @@ sealed class CommonUtil permits N {
      * @return the array containing the elements of the specified portion of the collection.
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex} exceeds the collection size,
      *         treating a {@code null} collection as size zero.
-     * @throws IllegalArgumentException if {@code targetType} is {@code null}.
+     * @throws IllegalArgumentException if {@code targetType} is {@code null} or is not an Object array class.
      * @throws ArrayStoreException if a selected element is incompatible with the runtime component type of the destination array
      */
     public static <A> A[] toArray(final Collection<? extends A> c, final int fromIndex, final int toIndex, @NotNull final Class<A[]> targetType)
             throws IndexOutOfBoundsException, IllegalArgumentException, ArrayStoreException {
-        checkFromToIndex(fromIndex, toIndex, size(c));
+        final int cSize = size(c);
+        checkFromToIndex(fromIndex, toIndex, cSize);
         checkArgNotNull(targetType, cs.targetType);
+        checkArgument(Object[].class.isAssignableFrom(targetType), "'targetType' must be an array class of reference elements: %s", targetType);
 
         final A[] res = newArray(targetType.getComponentType(), toIndex - fromIndex);
 
-        if (isEmpty(c)) {
+        if (fromIndex == toIndex) {
             return res;
-        } else if (fromIndex == 0 && toIndex == c.size()) {
+        } else if (fromIndex == 0 && toIndex == cSize) {
             return c.toArray(res);
         } else if (c instanceof List) {
             return ((List<A>) c).subList(fromIndex, toIndex).toArray(res);
@@ -17298,7 +17674,8 @@ sealed class CommonUtil permits N {
      * @return a boolean array containing the primitive boolean values from the collection, or an empty array if {@code c} is {@code null} or empty
      */
     public static boolean[] toBooleanArray(final Collection<Boolean> c, final boolean defaultForNull) {
-        return toBooleanArray(c, 0, size(c), defaultForNull);
+        final int size = size(c);
+        return size == 0 ? EMPTY_BOOLEAN_ARRAY : toBooleanArrayUnchecked(c, 0, size, defaultForNull);
     }
 
     /**
@@ -17326,7 +17703,13 @@ sealed class CommonUtil permits N {
             return EMPTY_BOOLEAN_ARRAY;
         }
 
+        return toBooleanArrayUnchecked(c, fromIndex, toIndex, defaultForNull);
+    }
+
+    private static boolean[] toBooleanArrayUnchecked(final Collection<Boolean> c, final int fromIndex, final int toIndex, final boolean defaultForNull) {
         final int len = toIndex - fromIndex;
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         final boolean[] result = new boolean[len];
 
         if (c instanceof final List<Boolean> list && c instanceof RandomAccess) {
@@ -17340,13 +17723,19 @@ sealed class CommonUtil permits N {
                 }
             }
         } else {
-            final Iterator<Boolean> iter = c.iterator();
+            final Iterator<Boolean> iter;
 
-            if (fromIndex > 0) {
-                int offset = 0;
+            if (c instanceof List) {
+                iter = ((List<Boolean>) c).listIterator(fromIndex);
+            } else {
+                iter = c.iterator();
 
-                while (offset++ < fromIndex) {
-                    iter.next();
+                if (fromIndex > 0) {
+                    int offset = 0;
+
+                    while (offset++ < fromIndex) {
+                        iter.next();
+                    }
                 }
             }
 
@@ -17488,7 +17877,8 @@ sealed class CommonUtil permits N {
      * @return a char array containing the primitive char values from the collection
      */
     public static char[] toCharArray(final Collection<Character> c, final char defaultForNull) {
-        return toCharArray(c, 0, size(c), defaultForNull);
+        final int size = size(c);
+        return size == 0 ? EMPTY_CHAR_ARRAY : toCharArrayUnchecked(c, 0, size, defaultForNull);
     }
 
     /**
@@ -17516,7 +17906,13 @@ sealed class CommonUtil permits N {
             return EMPTY_CHAR_ARRAY;
         }
 
+        return toCharArrayUnchecked(c, fromIndex, toIndex, defaultForNull);
+    }
+
+    private static char[] toCharArrayUnchecked(final Collection<Character> c, final int fromIndex, final int toIndex, final char defaultForNull) {
         final int len = toIndex - fromIndex;
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         final char[] result = new char[len];
 
         if (c instanceof final List<Character> list && c instanceof RandomAccess) {
@@ -17530,13 +17926,19 @@ sealed class CommonUtil permits N {
                 }
             }
         } else {
-            final Iterator<Character> iter = c.iterator();
+            final Iterator<Character> iter;
 
-            if (fromIndex > 0) {
-                int offset = 0;
+            if (c instanceof List) {
+                iter = ((List<Character>) c).listIterator(fromIndex);
+            } else {
+                iter = c.iterator();
 
-                while (offset++ < fromIndex) {
-                    iter.next();
+                if (fromIndex > 0) {
+                    int offset = 0;
+
+                    while (offset++ < fromIndex) {
+                        iter.next();
+                    }
                 }
             }
 
@@ -17626,7 +18028,8 @@ sealed class CommonUtil permits N {
      * @return a byte array containing the primitive byte values from the collection
      */
     public static byte[] toByteArray(final Collection<? extends Number> c, final byte defaultForNull) {
-        return toByteArray(c, 0, size(c), defaultForNull);
+        final int size = size(c);
+        return size == 0 ? EMPTY_BYTE_ARRAY : toByteArrayUnchecked(c, 0, size, defaultForNull);
     }
 
     /**
@@ -17654,7 +18057,13 @@ sealed class CommonUtil permits N {
             return EMPTY_BYTE_ARRAY;
         }
 
+        return toByteArrayUnchecked(c, fromIndex, toIndex, defaultForNull);
+    }
+
+    private static byte[] toByteArrayUnchecked(final Collection<? extends Number> c, final int fromIndex, final int toIndex, final byte defaultForNull) {
         final int len = toIndex - fromIndex;
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         final byte[] result = new byte[len];
 
         if (c instanceof final List<? extends Number> list && c instanceof RandomAccess) {
@@ -17668,13 +18077,19 @@ sealed class CommonUtil permits N {
                 }
             }
         } else {
-            final Iterator<? extends Number> iter = c.iterator();
+            final Iterator<? extends Number> iter;
 
-            if (fromIndex > 0) {
-                int offset = 0;
+            if (c instanceof List) {
+                iter = ((List<? extends Number>) c).listIterator(fromIndex);
+            } else {
+                iter = c.iterator();
 
-                while (offset++ < fromIndex) {
-                    iter.next();
+                if (fromIndex > 0) {
+                    int offset = 0;
+
+                    while (offset++ < fromIndex) {
+                        iter.next();
+                    }
                 }
             }
 
@@ -17798,7 +18213,8 @@ sealed class CommonUtil permits N {
      * @return a short array containing the primitive short values from the collection
      */
     public static short[] toShortArray(final Collection<? extends Number> c, final short defaultForNull) {
-        return toShortArray(c, 0, size(c), defaultForNull);
+        final int size = size(c);
+        return size == 0 ? EMPTY_SHORT_ARRAY : toShortArrayUnchecked(c, 0, size, defaultForNull);
     }
 
     /**
@@ -17826,7 +18242,13 @@ sealed class CommonUtil permits N {
             return EMPTY_SHORT_ARRAY;
         }
 
+        return toShortArrayUnchecked(c, fromIndex, toIndex, defaultForNull);
+    }
+
+    private static short[] toShortArrayUnchecked(final Collection<? extends Number> c, final int fromIndex, final int toIndex, final short defaultForNull) {
         final int len = toIndex - fromIndex;
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         final short[] result = new short[len];
 
         if (c instanceof final List<? extends Number> list && c instanceof RandomAccess) {
@@ -17840,13 +18262,19 @@ sealed class CommonUtil permits N {
                 }
             }
         } else {
-            final Iterator<? extends Number> iter = c.iterator();
+            final Iterator<? extends Number> iter;
 
-            if (fromIndex > 0) {
-                int offset = 0;
+            if (c instanceof List) {
+                iter = ((List<? extends Number>) c).listIterator(fromIndex);
+            } else {
+                iter = c.iterator();
 
-                while (offset++ < fromIndex) {
-                    iter.next();
+                if (fromIndex > 0) {
+                    int offset = 0;
+
+                    while (offset++ < fromIndex) {
+                        iter.next();
+                    }
                 }
             }
 
@@ -17935,7 +18363,8 @@ sealed class CommonUtil permits N {
      * @return an int array containing the primitive int values from the collection
      */
     public static int[] toIntArray(final Collection<? extends Number> c, final int defaultForNull) {
-        return toIntArray(c, 0, size(c), defaultForNull);
+        final int size = size(c);
+        return size == 0 ? EMPTY_INT_ARRAY : toIntArrayUnchecked(c, 0, size, defaultForNull);
     }
 
     /**
@@ -17963,7 +18392,13 @@ sealed class CommonUtil permits N {
             return EMPTY_INT_ARRAY;
         }
 
+        return toIntArrayUnchecked(c, fromIndex, toIndex, defaultForNull);
+    }
+
+    private static int[] toIntArrayUnchecked(final Collection<? extends Number> c, final int fromIndex, final int toIndex, final int defaultForNull) {
         final int len = toIndex - fromIndex;
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         final int[] result = new int[len];
 
         if (c instanceof final List<? extends Number> list && c instanceof RandomAccess) {
@@ -17977,13 +18412,19 @@ sealed class CommonUtil permits N {
                 }
             }
         } else {
-            final Iterator<? extends Number> iter = c.iterator();
+            final Iterator<? extends Number> iter;
 
-            if (fromIndex > 0) {
-                int offset = 0;
+            if (c instanceof List) {
+                iter = ((List<? extends Number>) c).listIterator(fromIndex);
+            } else {
+                iter = c.iterator();
 
-                while (offset++ < fromIndex) {
-                    iter.next();
+                if (fromIndex > 0) {
+                    int offset = 0;
+
+                    while (offset++ < fromIndex) {
+                        iter.next();
+                    }
                 }
             }
 
@@ -18137,7 +18578,8 @@ sealed class CommonUtil permits N {
      * @return a long array containing the primitive long values from the collection
      */
     public static long[] toLongArray(final Collection<? extends Number> c, final long defaultForNull) {
-        return toLongArray(c, 0, size(c), defaultForNull);
+        final int size = size(c);
+        return size == 0 ? EMPTY_LONG_ARRAY : toLongArrayUnchecked(c, 0, size, defaultForNull);
     }
 
     /**
@@ -18165,7 +18607,13 @@ sealed class CommonUtil permits N {
             return EMPTY_LONG_ARRAY;
         }
 
+        return toLongArrayUnchecked(c, fromIndex, toIndex, defaultForNull);
+    }
+
+    private static long[] toLongArrayUnchecked(final Collection<? extends Number> c, final int fromIndex, final int toIndex, final long defaultForNull) {
         final int len = toIndex - fromIndex;
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         final long[] result = new long[len];
 
         if (c instanceof final List<? extends Number> list && c instanceof RandomAccess) {
@@ -18179,13 +18627,19 @@ sealed class CommonUtil permits N {
                 }
             }
         } else {
-            final Iterator<? extends Number> iter = c.iterator();
+            final Iterator<? extends Number> iter;
 
-            if (fromIndex > 0) {
-                int offset = 0;
+            if (c instanceof List) {
+                iter = ((List<? extends Number>) c).listIterator(fromIndex);
+            } else {
+                iter = c.iterator();
 
-                while (offset++ < fromIndex) {
-                    iter.next();
+                if (fromIndex > 0) {
+                    int offset = 0;
+
+                    while (offset++ < fromIndex) {
+                        iter.next();
+                    }
                 }
             }
 
@@ -18273,7 +18727,8 @@ sealed class CommonUtil permits N {
      * @return a float array containing the primitive float values from the collection
      */
     public static float[] toFloatArray(final Collection<? extends Number> c, final float defaultForNull) {
-        return toFloatArray(c, 0, size(c), defaultForNull);
+        final int size = size(c);
+        return size == 0 ? EMPTY_FLOAT_ARRAY : toFloatArrayUnchecked(c, 0, size, defaultForNull);
     }
 
     /**
@@ -18301,7 +18756,13 @@ sealed class CommonUtil permits N {
             return EMPTY_FLOAT_ARRAY;
         }
 
+        return toFloatArrayUnchecked(c, fromIndex, toIndex, defaultForNull);
+    }
+
+    private static float[] toFloatArrayUnchecked(final Collection<? extends Number> c, final int fromIndex, final int toIndex, final float defaultForNull) {
         final int len = toIndex - fromIndex;
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         final float[] result = new float[len];
 
         if (c instanceof final List<? extends Number> list && c instanceof RandomAccess) {
@@ -18315,13 +18776,19 @@ sealed class CommonUtil permits N {
                 }
             }
         } else {
-            final Iterator<? extends Number> iter = c.iterator();
+            final Iterator<? extends Number> iter;
 
-            if (fromIndex > 0) {
-                int offset = 0;
+            if (c instanceof List) {
+                iter = ((List<? extends Number>) c).listIterator(fromIndex);
+            } else {
+                iter = c.iterator();
 
-                while (offset++ < fromIndex) {
-                    iter.next();
+                if (fromIndex > 0) {
+                    int offset = 0;
+
+                    while (offset++ < fromIndex) {
+                        iter.next();
+                    }
                 }
             }
 
@@ -18424,7 +18891,8 @@ sealed class CommonUtil permits N {
      * @return a double array containing the primitive double values from the collection
      */
     public static double[] toDoubleArray(final Collection<? extends Number> c, final double defaultForNull) {
-        return toDoubleArray(c, 0, size(c), defaultForNull);
+        final int size = size(c);
+        return size == 0 ? EMPTY_DOUBLE_ARRAY : toDoubleArrayUnchecked(c, 0, size, defaultForNull);
     }
 
     /**
@@ -18457,7 +18925,13 @@ sealed class CommonUtil permits N {
             return EMPTY_DOUBLE_ARRAY;
         }
 
+        return toDoubleArrayUnchecked(c, fromIndex, toIndex, defaultForNull);
+    }
+
+    private static double[] toDoubleArrayUnchecked(final Collection<? extends Number> c, final int fromIndex, final int toIndex, final double defaultForNull) {
         final int len = toIndex - fromIndex;
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         final double[] result = new double[len];
 
         if (c instanceof final List<? extends Number> list && c instanceof RandomAccess) {
@@ -18471,13 +18945,19 @@ sealed class CommonUtil permits N {
                 }
             }
         } else {
-            final Iterator<? extends Number> iter = c.iterator();
+            final Iterator<? extends Number> iter;
 
-            if (fromIndex > 0) {
-                int offset = 0;
+            if (c instanceof List) {
+                iter = ((List<? extends Number>) c).listIterator(fromIndex);
+            } else {
+                iter = c.iterator();
 
-                while (offset++ < fromIndex) {
-                    iter.next();
+                if (fromIndex > 0) {
+                    int offset = 0;
+
+                    while (offset++ < fromIndex) {
+                        iter.next();
+                    }
                 }
             }
 
@@ -18928,7 +19408,41 @@ sealed class CommonUtil permits N {
             return new ArrayList<>();
         }
 
-        return new ArrayList<>(Array.asList(a));
+        // One array copy (2026-11-27 review): new ArrayList<>(Array.asList(a)) copied twice - Arrays.asList(a).toArray() and
+        // then the constructor's own copy for an argument that is not an ArrayList - and measured 2x (1024 elements) to 6x
+        // (1M elements) slower. ArrayList.addAll copies the view's toArray() result into its own array and keeps no
+        // reference to it, so the view can hand over the input array itself.
+        final List<T> result = new ArrayList<>(a.length);
+        result.addAll(new ArrayCopySource<>(a));
+        return result;
+    }
+
+    /**
+     * A collection view of an array for {@link ArrayList#addAll(Collection)} only: {@link #toArray()} returns the array
+     * itself (not a copy), which {@code ArrayList.addAll} only reads. Never hand it to code that may keep or modify the
+     * array returned by {@code toArray()}.
+     */
+    private static final class ArrayCopySource<T> extends java.util.AbstractCollection<T> {
+        private final T[] a;
+
+        ArrayCopySource(final T[] a) {
+            this.a = a;
+        }
+
+        @Override
+        public Object[] toArray() {
+            return a;
+        }
+
+        @Override
+        public Iterator<T> iterator() {
+            return Arrays.asList(a).iterator();
+        }
+
+        @Override
+        public int size() {
+            return a.length;
+        }
     }
 
     /**
@@ -19030,11 +19544,15 @@ sealed class CommonUtil permits N {
     @SafeVarargs
     @NullSafe
     public static <T> LinkedList<T> toLinkedList(final T... a) { //NOSONAR
-        if (isEmpty(a)) {
-            return new LinkedList<>();
+        final LinkedList<T> result = new LinkedList<>();
+
+        if (notEmpty(a)) {
+            for (final T e : a) {
+                result.add(e);
+            }
         }
 
-        return new LinkedList<>(Array.asList(a));
+        return result;
     }
 
     /**
@@ -19474,11 +19992,7 @@ sealed class CommonUtil permits N {
     @SafeVarargs
     @NullSafe
     public static <T> Set<T> toSet(@NullSafe final T... a) {
-        if (isEmpty(a)) {
-            return newHashSet();
-        }
-
-        return new HashSet<>(Array.asList(a));
+        return isEmpty(a) ? newHashSet() : toSet(a, 0, a.length);
     }
 
     /**
@@ -19575,7 +20089,14 @@ sealed class CommonUtil permits N {
             return newLinkedHashSet();
         }
 
-        return new LinkedHashSet<>(Array.asList(a));
+        final Set<T> result = newLinkedHashSet(a.length);
+
+        //noinspection ManualArrayToCollectionCopy
+        for (final T e : a) {
+            result.add(e); //NOSONAR
+        }
+
+        return result;
     }
 
     /**
@@ -19684,20 +20205,15 @@ sealed class CommonUtil permits N {
             return new ArrayBlockingQueue<>(1);
         }
 
-        final ArrayBlockingQueue<T> queue = new ArrayBlockingQueue<>(a.length);
-
-        queue.addAll(Array.asList(a));
-
-        return queue;
+        return new ArrayBlockingQueue<>(a.length, false, Array.asList(a));
     }
 
     /**
      * Returns a modifiable {@code LinkedBlockingQueue} with specified elements. And it's not backed by the specified array.
      * If the specified array is {@code null} or empty, an empty {@code LinkedBlockingQueue} is returned.
      *
-     * <p><b>Capacity note:</b> the queue is created with the no-arg {@code LinkedBlockingQueue}
-     * constructor, so it is unbounded (capacity {@code Integer.MAX_VALUE}) whether the input is empty
-     * or non-empty.
+     * <p><b>Capacity note:</b> the queue is created with unbounded capacity ({@code Integer.MAX_VALUE})
+     * whether the input is empty or non-empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -19716,11 +20232,7 @@ sealed class CommonUtil permits N {
             return new LinkedBlockingQueue<>();
         }
 
-        final LinkedBlockingQueue<T> queue = new LinkedBlockingQueue<>();
-
-        queue.addAll(Array.asList(a));
-
-        return queue;
+        return new LinkedBlockingQueue<>(Array.asList(a));
     }
 
     /**
@@ -20621,8 +21133,8 @@ sealed class CommonUtil permits N {
 
             return ret;
         } else {
-            final Iterator<? extends T> iter = c.iterator();
             final C ret = requireNonNull(supplier.apply(0), "supplier returned null");
+            final Iterator<? extends T> iter = c.iterator();
 
             while (iter.hasNext()) {
                 ret.add(iter.next());
@@ -20740,10 +21252,10 @@ sealed class CommonUtil permits N {
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
 
         if (isEmptyCollection(c)) {
-            return new HashMap<>(0);
+            return new HashMap<>();
         }
 
-        final Map<K, T> result = newHashMap(c instanceof Collection ? ((Collection<T>) c).size() : 0);
+        final Map<K, T> result = c instanceof Collection ? newHashMap(((Collection<T>) c).size()) : newHashMap();
 
         for (final T e : c) {
             result.put(keyExtractor.apply(e), e);
@@ -20779,10 +21291,10 @@ sealed class CommonUtil permits N {
         N.checkArgNotNull(valueExtractor, cs.valueExtractor);
 
         if (isEmptyCollection(c)) {
-            return new HashMap<>(0);
+            return new HashMap<>();
         }
 
-        final Map<K, V> result = newHashMap(c instanceof Collection ? ((Collection<T>) c).size() : 0);
+        final Map<K, V> result = c instanceof Collection ? newHashMap(((Collection<T>) c).size()) : newHashMap();
 
         for (final T e : c) {
             result.put(keyExtractor.apply(e), valueExtractor.apply(e));
@@ -20885,23 +21397,33 @@ sealed class CommonUtil permits N {
         }
 
         final M result = requireNonNull(mapSupplier.apply(c instanceof Collection ? ((Collection<T>) c).size() : 0), "mapSupplier returned null");
-        K key = null;
+        boolean mayContainNullValue = !result.isEmpty();
 
         for (final T e : c) {
-            key = keyExtractor.apply(e);
+            final K key = keyExtractor.apply(e);
+            final V value = valueExtractor.apply(e);
 
-            final V oldValue = result.get(key);
-
-            if (oldValue == null && !result.containsKey(key)) {
-                result.put(key, valueExtractor.apply(e));
+            if (!mayContainNullValue && value != null) {
+                // Fast path: 1 lookup per key when no null values are stored yet.
+                result.merge(key, value, mergeFunction);
             } else {
-                // Same contract as Map.merge (and Stream/Seq.toMap): a null merge result removes the mapping.
-                final V newValue = mergeFunction.apply(oldValue, valueExtractor.apply(e));
+                final V oldValue = result.get(key);
 
-                if (newValue == null) {
-                    result.remove(key);
+                if (oldValue == null && !result.containsKey(key)) {
+                    result.put(key, value);
+
+                    if (value == null) {
+                        mayContainNullValue = true;
+                    }
                 } else {
-                    result.put(key, newValue);
+                    // Same contract as Map.merge (and Stream/Seq.toMap): a null merge result removes the mapping.
+                    final V newValue = mergeFunction.apply(oldValue, value);
+
+                    if (newValue == null) {
+                        result.remove(key);
+                    } else {
+                        result.put(key, newValue);
+                    }
                 }
             }
         }
@@ -21091,25 +21613,34 @@ sealed class CommonUtil permits N {
         }
 
         final M result = requireNonNull(mapSupplier.get(), "mapSupplier returned null");
-        T e = null;
-        K key = null;
+        boolean mayContainNullValue = !result.isEmpty();
 
         while (iterator.hasNext()) {
-            e = iterator.next();
-            key = keyExtractor.apply(e);
+            final T e = iterator.next();
+            final K key = keyExtractor.apply(e);
+            final V value = valueExtractor.apply(e);
 
-            final V oldValue = result.get(key);
-
-            if (oldValue == null && !result.containsKey(key)) {
-                result.put(key, valueExtractor.apply(e));
+            if (!mayContainNullValue && value != null) {
+                // Fast path: 1 lookup per key when no null values are stored yet.
+                result.merge(key, value, mergeFunction);
             } else {
-                // Same contract as Map.merge (and Stream/Seq.toMap): a null merge result removes the mapping.
-                final V newValue = mergeFunction.apply(oldValue, valueExtractor.apply(e));
+                final V oldValue = result.get(key);
 
-                if (newValue == null) {
-                    result.remove(key);
+                if (oldValue == null && !result.containsKey(key)) {
+                    result.put(key, value);
+
+                    if (value == null) {
+                        mayContainNullValue = true;
+                    }
                 } else {
-                    result.put(key, newValue);
+                    // Same contract as Map.merge (and Stream/Seq.toMap): a null merge result removes the mapping.
+                    final V newValue = mergeFunction.apply(oldValue, value);
+
+                    if (newValue == null) {
+                        result.remove(key);
+                    } else {
+                        result.put(key, newValue);
+                    }
                 }
             }
         }
@@ -21136,7 +21667,7 @@ sealed class CommonUtil permits N {
      */
     @Beta
     public static <K, V> Map<K, V> toMap(final K k1, final V v1) {
-        final Map<K, V> map = new HashMap<>();
+        final Map<K, V> map = newHashMap(1);
         map.put(k1, v1);
         return map;
     }
@@ -21164,7 +21695,7 @@ sealed class CommonUtil permits N {
      */
     @Beta
     public static <K, V> Map<K, V> toMap(final K k1, final V v1, final K k2, final V v2) {
-        final Map<K, V> map = new HashMap<>();
+        final Map<K, V> map = newHashMap(2);
         map.put(k1, v1);
         map.put(k2, v2);
         return map;
@@ -21195,7 +21726,7 @@ sealed class CommonUtil permits N {
      */
     @Beta
     public static <K, V> Map<K, V> toMap(final K k1, final V v1, final K k2, final V v2, final K k3, final V v3) {
-        final Map<K, V> map = new HashMap<>();
+        final Map<K, V> map = newHashMap(3);
         map.put(k1, v1);
         map.put(k2, v2);
         map.put(k3, v3);
@@ -21268,7 +21799,7 @@ sealed class CommonUtil permits N {
      */
     @Beta
     public static <K, V> Map<K, V> toLinkedHashMap(final K k1, final V v1) {
-        final Map<K, V> map = new LinkedHashMap<>();
+        final Map<K, V> map = newLinkedHashMap(1);
         map.put(k1, v1);
         return map;
     }
@@ -21298,7 +21829,7 @@ sealed class CommonUtil permits N {
      */
     @Beta
     public static <K, V> Map<K, V> toLinkedHashMap(final K k1, final V v1, final K k2, final V v2) {
-        final Map<K, V> map = new LinkedHashMap<>();
+        final Map<K, V> map = newLinkedHashMap(2);
         map.put(k1, v1);
         map.put(k2, v2);
         return map;
@@ -21331,7 +21862,7 @@ sealed class CommonUtil permits N {
      */
     @Beta
     public static <K, V> Map<K, V> toLinkedHashMap(final K k1, final V v1, final K k2, final V v2, final K k3, final V v3) {
-        final Map<K, V> map = new LinkedHashMap<>();
+        final Map<K, V> map = newLinkedHashMap(3);
         map.put(k1, v1);
         map.put(k2, v2);
         map.put(k3, v3);
@@ -22633,7 +23164,74 @@ sealed class CommonUtil permits N {
         return EMPTY_LIST_ITERATOR;
     }
 
-    private static final ByteArrayInputStream EMPTY_INPUT_STREAM = new ByteArrayInputStream(EMPTY_BYTE_ARRAY);
+    // Stateless, unsynchronized empty stream so concurrent reads across threads do not contend on ByteArrayInputStream's monitor.
+    private static final InputStream EMPTY_INPUT_STREAM = new InputStream() {
+        @Override
+        public int read() {
+            return -1;
+        }
+
+        @Override
+        public int read(final byte[] b, final int off, final int len) {
+            Objects.checkFromIndexSize(off, len, b.length);
+            return len == 0 ? 0 : -1;
+        }
+
+        @Override
+        public byte[] readAllBytes() {
+            return EMPTY_BYTE_ARRAY;
+        }
+
+        @Override
+        public byte[] readNBytes(final int len) {
+            if (len < 0) {
+                throw new IllegalArgumentException("len < 0");
+            }
+            return EMPTY_BYTE_ARRAY;
+        }
+
+        @Override
+        public int readNBytes(final byte[] b, final int off, final int len) {
+            Objects.checkFromIndexSize(off, len, b.length);
+            return 0;
+        }
+
+        @Override
+        public long transferTo(final OutputStream out) {
+            Objects.requireNonNull(out, "out");
+            return 0;
+        }
+
+        @Override
+        public long skip(final long n) {
+            return 0;
+        }
+
+        @Override
+        public int available() {
+            return 0;
+        }
+
+        @Override
+        public boolean markSupported() {
+            return true;
+        }
+
+        @Override
+        public void mark(final int readAheadLimit) {
+            // Stateless empty stream.
+        }
+
+        @Override
+        public void reset() {
+            // Stateless empty stream.
+        }
+
+        @Override
+        public void close() {
+            // Shared singleton: close is a no-op.
+        }
+    };
 
     /**
      * Returns an immutable empty {@code InputStream}.
@@ -22645,7 +23243,7 @@ sealed class CommonUtil permits N {
      * }</pre>
      *
      * @return an immutable empty input stream
-     * @see ByteArrayInputStream
+     * @see InputStream#nullInputStream()
      */
     @com.landawn.abacus.annotation.Immutable
     public static InputStream emptyInputStream() {
@@ -22948,7 +23546,7 @@ sealed class CommonUtil permits N {
      * @see Builder#compare(Comparable, Comparable)
      */
     @Beta
-    public static <T1 extends Comparable<T1>, T2 extends Comparable<T2>> int compare(final T1 a1, final T1 b1, final T2 a2, final T2 b2) {
+    public static <T1 extends Comparable<? super T1>, T2 extends Comparable<? super T2>> int compare(final T1 a1, final T1 b1, final T2 a2, final T2 b2) {
         final int ret = compare(a1, b1);
 
         return ret == 0 ? compare(a2, b2) : ret;
@@ -22978,8 +23576,8 @@ sealed class CommonUtil permits N {
      */
     @Beta
     @SuppressWarnings("java:S1871")
-    public static <T1 extends Comparable<T1>, T2 extends Comparable<T2>, T3 extends Comparable<T3>> int compare(final T1 a1, final T1 b1, final T2 a2,
-            final T2 b2, final T3 a3, final T3 b3) {
+    public static <T1 extends Comparable<? super T1>, T2 extends Comparable<? super T2>, T3 extends Comparable<? super T3>> int compare(final T1 a1,
+            final T1 b1, final T2 a2, final T2 b2, final T3 a3, final T3 b3) {
         int ret = 0;
 
         if (((ret = compare(a1, b1)) != 0) || ((ret = compare(a2, b2)) != 0)) {
@@ -23017,8 +23615,8 @@ sealed class CommonUtil permits N {
      */
     @Deprecated
     @SuppressWarnings("java:S1871")
-    public static <T1 extends Comparable<T1>, T2 extends Comparable<T2>, T3 extends Comparable<T3>, T4 extends Comparable<T4>> int compare(final T1 a1,
-            final T1 b1, final T2 a2, final T2 b2, final T3 a3, final T3 b3, final T4 a4, final T4 b4) {
+    public static <T1 extends Comparable<? super T1>, T2 extends Comparable<? super T2>, T3 extends Comparable<? super T3>, T4 extends Comparable<? super T4>> int compare(
+            final T1 a1, final T1 b1, final T2 a2, final T2 b2, final T3 a3, final T3 b3, final T4 a4, final T4 b4) {
         int ret = 0;
 
         if (((ret = compare(a1, b1)) != 0) || ((ret = compare(a2, b2)) != 0) || ((ret = compare(a3, b3)) != 0)) {
@@ -23059,7 +23657,7 @@ sealed class CommonUtil permits N {
      */
     @Deprecated
     @SuppressWarnings("java:S1871")
-    public static <T1 extends Comparable<T1>, T2 extends Comparable<T2>, T3 extends Comparable<T3>, T4 extends Comparable<T4>, T5 extends Comparable<T5>> int compare(
+    public static <T1 extends Comparable<? super T1>, T2 extends Comparable<? super T2>, T3 extends Comparable<? super T3>, T4 extends Comparable<? super T4>, T5 extends Comparable<? super T5>> int compare(
             final T1 a1, final T1 b1, final T2 a2, final T2 b2, final T3 a3, final T3 b3, final T4 a4, final T4 b4, final T5 a5, final T5 b5) {
         int ret = 0;
 
@@ -23104,7 +23702,7 @@ sealed class CommonUtil permits N {
      */
     @Deprecated
     @SuppressWarnings("java:S1871")
-    public static <T1 extends Comparable<T1>, T2 extends Comparable<T2>, T3 extends Comparable<T3>, T4 extends Comparable<T4>, T5 extends Comparable<T5>, T6 extends Comparable<T6>> int compare(
+    public static <T1 extends Comparable<? super T1>, T2 extends Comparable<? super T2>, T3 extends Comparable<? super T3>, T4 extends Comparable<? super T4>, T5 extends Comparable<? super T5>, T6 extends Comparable<? super T6>> int compare(
             final T1 a1, final T1 b1, final T2 a2, final T2 b2, final T3 a3, final T3 b3, final T4 a4, final T4 b4, final T5 a5, final T5 b5, final T6 a6,
             final T6 b6) {
         int ret = 0;
@@ -23154,7 +23752,7 @@ sealed class CommonUtil permits N {
      */
     @Deprecated
     @SuppressWarnings("java:S1871")
-    public static <T1 extends Comparable<T1>, T2 extends Comparable<T2>, T3 extends Comparable<T3>, T4 extends Comparable<T4>, T5 extends Comparable<T5>, T6 extends Comparable<T6>, T7 extends Comparable<T7>> int compare(
+    public static <T1 extends Comparable<? super T1>, T2 extends Comparable<? super T2>, T3 extends Comparable<? super T3>, T4 extends Comparable<? super T4>, T5 extends Comparable<? super T5>, T6 extends Comparable<? super T6>, T7 extends Comparable<? super T7>> int compare(
             final T1 a1, final T1 b1, final T2 a2, final T2 b2, final T3 a3, final T3 b3, final T4 a4, final T4 b4, final T5 a5, final T5 b5, final T6 a6,
             final T6 b6, final T7 a7, final T7 b7) {
         int ret = 0;
@@ -23191,7 +23789,9 @@ sealed class CommonUtil permits N {
      * @return a negative integer, zero, or a positive integer as the first array is less than, equal to, or greater than the second
      */
     public static int compare(final boolean[] a, final boolean[] b) {
-        if (isEmpty(a)) {
+        if (a == b) {
+            return 0;
+        } else if (isEmpty(a)) {
             return isEmpty(b) ? 0 : -1;
         } else if (isEmpty(b)) {
             return 1;
@@ -23271,7 +23871,9 @@ sealed class CommonUtil permits N {
      * @return a negative integer, zero, or a positive integer as the first array is less than, equal to, or greater than the second
      */
     public static int compare(final char[] a, final char[] b) {
-        if (isEmpty(a)) {
+        if (a == b) {
+            return 0;
+        } else if (isEmpty(a)) {
             return isEmpty(b) ? 0 : -1;
         } else if (isEmpty(b)) {
             return 1;
@@ -23351,7 +23953,9 @@ sealed class CommonUtil permits N {
      * @return a negative integer, zero, or a positive integer as the first array is less than, equal to, or greater than the second
      */
     public static int compare(final byte[] a, final byte[] b) {
-        if (isEmpty(a)) {
+        if (a == b) {
+            return 0;
+        } else if (isEmpty(a)) {
             return isEmpty(b) ? 0 : -1;
         } else if (isEmpty(b)) {
             return 1;
@@ -23468,7 +24072,7 @@ sealed class CommonUtil permits N {
         checkFromIndexSize(fromIndexA, length, len(a)); // NOSONAR
         checkFromIndexSize(fromIndexB, length, len(b));
 
-        if (length == 0) {
+        if ((fromIndexA == fromIndexB && a == b) || length == 0) {
             return 0;
         }
 
@@ -23493,7 +24097,9 @@ sealed class CommonUtil permits N {
      * @return a negative integer, zero, or a positive integer as the first array is less than, equal to, or greater than the second
      */
     public static int compare(final short[] a, final short[] b) {
-        if (isEmpty(a)) {
+        if (a == b) {
+            return 0;
+        } else if (isEmpty(a)) {
             return isEmpty(b) ? 0 : -1;
         } else if (isEmpty(b)) {
             return 1;
@@ -23610,7 +24216,7 @@ sealed class CommonUtil permits N {
         checkFromIndexSize(fromIndexA, length, len(a)); // NOSONAR
         checkFromIndexSize(fromIndexB, length, len(b));
 
-        if (length == 0) {
+        if ((fromIndexA == fromIndexB && a == b) || length == 0) {
             return 0;
         }
 
@@ -23635,7 +24241,9 @@ sealed class CommonUtil permits N {
      * @return a negative integer, zero, or a positive integer as the first array is less than, equal to, or greater than the second
      */
     public static int compare(final int[] a, final int[] b) {
-        if (isEmpty(a)) {
+        if (a == b) {
+            return 0;
+        } else if (isEmpty(a)) {
             return isEmpty(b) ? 0 : -1;
         } else if (isEmpty(b)) {
             return 1;
@@ -23752,7 +24360,7 @@ sealed class CommonUtil permits N {
         checkFromIndexSize(fromIndexA, length, len(a)); // NOSONAR
         checkFromIndexSize(fromIndexB, length, len(b));
 
-        if (length == 0) {
+        if ((fromIndexA == fromIndexB && a == b) || length == 0) {
             return 0;
         }
 
@@ -23777,7 +24385,9 @@ sealed class CommonUtil permits N {
      * @return a negative integer, zero, or a positive integer as the first array is less than, equal to, or greater than the second
      */
     public static int compare(final long[] a, final long[] b) {
-        if (isEmpty(a)) {
+        if (a == b) {
+            return 0;
+        } else if (isEmpty(a)) {
             return isEmpty(b) ? 0 : -1;
         } else if (isEmpty(b)) {
             return 1;
@@ -23894,7 +24504,7 @@ sealed class CommonUtil permits N {
         checkFromIndexSize(fromIndexA, length, len(a)); // NOSONAR
         checkFromIndexSize(fromIndexB, length, len(b));
 
-        if (length == 0) {
+        if ((fromIndexA == fromIndexB && a == b) || length == 0) {
             return 0;
         }
 
@@ -23921,7 +24531,9 @@ sealed class CommonUtil permits N {
      * @return a negative integer, zero, or a positive integer as the first array is less than, equal to, or greater than the second
      */
     public static int compare(final float[] a, final float[] b) {
-        if (isEmpty(a)) {
+        if (a == b) {
+            return 0;
+        } else if (isEmpty(a)) {
             return isEmpty(b) ? 0 : -1;
         } else if (isEmpty(b)) {
             return 1;
@@ -24007,7 +24619,9 @@ sealed class CommonUtil permits N {
      * @return a negative integer, zero, or a positive integer as the first array is less than, equal to, or greater than the second
      */
     public static int compare(final double[] a, final double[] b) {
-        if (isEmpty(a)) {
+        if (a == b) {
+            return 0;
+        } else if (isEmpty(a)) {
             return isEmpty(b) ? 0 : -1;
         } else if (isEmpty(b)) {
             return 1;
@@ -24151,7 +24765,11 @@ sealed class CommonUtil permits N {
     public static <T> int compare(final T[] a, final T[] b, Comparator<? super T> comparator) throws IllegalArgumentException {
         N.checkArgNotNull(comparator, cs.comparator);
 
-        if (isEmpty(a)) {
+        // Keep: the same array is equal without consulting the comparator, so an array holding nulls compared
+        // with itself returns 0 instead of throwing NPE from a null-hostile comparator.
+        if (a == b) {
+            return 0;
+        } else if (isEmpty(a)) {
             return isEmpty(b) ? 0 : -1;
         } else if (isEmpty(b)) {
             return 1;
@@ -24230,8 +24848,8 @@ sealed class CommonUtil permits N {
      * @throws IndexOutOfBoundsException if {@code fromIndexA} or {@code fromIndexB} is negative, or if {@code fromIndexA + length} exceeds the size of {@code a} or {@code fromIndexB + length} exceeds the size of {@code b} (a {@code null} collection has size 0)
      * @throws ClassCastException if two compared elements cannot be compared to each other
      */
-    public static <T extends Comparable<? super T>> int compare(final Collection<T> a, final int fromIndexA, final Collection<T> b, final int fromIndexB,
-            final int length) throws IllegalArgumentException, IndexOutOfBoundsException, ClassCastException {
+    public static <T extends Comparable<? super T>> int compare(final Collection<? extends T> a, final int fromIndexA, final Collection<? extends T> b,
+            final int fromIndexB, final int length) throws IllegalArgumentException, IndexOutOfBoundsException, ClassCastException {
 
         return compare(a, fromIndexA, b, fromIndexB, length, NATURAL_COMPARATOR);
     }
@@ -24258,7 +24876,7 @@ sealed class CommonUtil permits N {
      * @param b the second iterable to compare
      * @return a negative integer, zero, or a positive integer as the first iterable is less than, equal to, or greater than the second iterable
      */
-    public static <T extends Comparable<? super T>> int compare(final Iterable<T> a, final Iterable<T> b) {
+    public static <T extends Comparable<? super T>> int compare(final Iterable<? extends T> a, final Iterable<? extends T> b) {
         final Comparator<T> cmp = NATURAL_COMPARATOR;
 
         return compare(a, b, cmp);
@@ -24280,7 +24898,7 @@ sealed class CommonUtil permits N {
      * @param b the second iterator to compare
      * @return a negative integer, zero, or a positive integer as the first iterator is less than, equal to, or greater than the second iterator
      */
-    public static <T extends Comparable<? super T>> int compare(final Iterator<T> a, final Iterator<T> b) {
+    public static <T extends Comparable<? super T>> int compare(final Iterator<? extends T> a, final Iterator<? extends T> b) {
         final Comparator<T> cmp = NATURAL_COMPARATOR;
 
         return compare(a, b, cmp);
@@ -24306,7 +24924,7 @@ sealed class CommonUtil permits N {
      * @throws IllegalArgumentException if {@code length} is negative, or if {@code comparator} is {@code null}.
      * @throws IndexOutOfBoundsException if {@code fromIndexA} or {@code fromIndexB} is negative, or if {@code fromIndexA + length} exceeds the size of {@code a} or {@code fromIndexB + length} exceeds the size of {@code b} (a {@code null} collection has size 0)
      */
-    public static <T> int compare(final Collection<T> a, int fromIndexA, final Collection<T> b, int fromIndexB, final int length,
+    public static <T> int compare(final Collection<? extends T> a, int fromIndexA, final Collection<? extends T> b, int fromIndexB, final int length,
             Comparator<? super T> comparator) throws IllegalArgumentException, IndexOutOfBoundsException {
         checkArgNotNegative(length, cs.length);
         checkFromIndexSize(fromIndexA, length, size(a));
@@ -24317,9 +24935,24 @@ sealed class CommonUtil permits N {
             return 0;
         }
 
+        int ret = 0;
+
+        if (a instanceof List && a instanceof RandomAccess && b instanceof List && b instanceof RandomAccess) {
+            final List<? extends T> listA = (List<? extends T>) a;
+            final List<? extends T> listB = (List<? extends T>) b;
+
+            for (int i = 0; i < length; i++) {
+                if ((ret = comparator.compare(listA.get(fromIndexA + i), listB.get(fromIndexB + i))) != 0) {
+                    return ret;
+                }
+            }
+
+            return 0;
+        }
+
         // A List positions its iterator directly instead of walking the prefix.
-        final Iterator<T> iterA = a instanceof List ? ((List<T>) a).listIterator(fromIndexA) : a.iterator();
-        final Iterator<T> iterB = b instanceof List ? ((List<T>) b).listIterator(fromIndexB) : b.iterator();
+        final Iterator<? extends T> iterA = a instanceof List ? ((List<? extends T>) a).listIterator(fromIndexA) : a.iterator();
+        final Iterator<? extends T> iterB = b instanceof List ? ((List<? extends T>) b).listIterator(fromIndexB) : b.iterator();
 
         if (!(a instanceof List)) {
             while (fromIndexA-- > 0) {
@@ -24332,8 +24965,6 @@ sealed class CommonUtil permits N {
                 iterB.next();
             }
         }
-
-        int ret = 0;
 
         for (int i = 0; i < length; i++) {
             if ((ret = comparator.compare(iterA.next(), iterB.next())) != 0) {
@@ -24368,15 +24999,16 @@ sealed class CommonUtil permits N {
      * @return a negative integer, zero, or a positive integer as the first iterable is less than, equal to, or greater than the second iterable
      * @throws IllegalArgumentException if {@code comparator} is {@code null}.
      */
-    public static <T> int compare(final Iterable<T> a, final Iterable<T> b, Comparator<? super T> comparator) throws IllegalArgumentException {
+    public static <T> int compare(final Iterable<? extends T> a, final Iterable<? extends T> b, Comparator<? super T> comparator)
+            throws IllegalArgumentException {
         N.checkArgNotNull(comparator, cs.comparator);
 
         if (a == b) { // the mismatch siblings carry the same guard; also keeps the single-iteration note true for self-compare.
             return 0;
         }
 
-        final Iterator<T> iterA = a == null ? null : a.iterator();
-        final Iterator<T> iterB = b == null ? null : b.iterator();
+        final Iterator<? extends T> iterA = a == null ? null : a.iterator();
+        final Iterator<? extends T> iterB = b == null ? null : b.iterator();
 
         if (iterA == null) {
             return iterB == null || !iterB.hasNext() ? 0 : -1;
@@ -24409,15 +25041,16 @@ sealed class CommonUtil permits N {
      * @return a negative integer, zero, or a positive integer as the first iterator is less than, equal to, or greater than the second iterator
      * @throws IllegalArgumentException if {@code comparator} is {@code null}.
      */
-    public static <T> int compare(final Iterator<T> a, final Iterator<T> b, Comparator<? super T> comparator) throws IllegalArgumentException {
+    public static <T> int compare(final Iterator<? extends T> a, final Iterator<? extends T> b, Comparator<? super T> comparator)
+            throws IllegalArgumentException {
         N.checkArgNotNull(comparator, cs.comparator);
 
         if (a == b) { // without this, a self-compare would pair consecutive elements of the same iterator.
             return 0;
         }
 
-        final Iterator<T> iterA = a == null ? ObjIterator.empty() : a;
-        final Iterator<T> iterB = b == null ? ObjIterator.empty() : b;
+        final Iterator<? extends T> iterA = a == null ? ObjIterator.empty() : a;
+        final Iterator<? extends T> iterB = b == null ? ObjIterator.empty() : b;
         int ret = 0;
 
         while (iterA.hasNext() && iterB.hasNext()) {
@@ -24513,33 +25146,49 @@ sealed class CommonUtil permits N {
         checkArgNotNull(bean1, cs.bean1);
         checkArgNotNull(bean2, cs.bean2);
         checkArgNotEmpty(propNamesToCompare, cs.propNamesToCompare);
-        checkBeanClass(bean1.getClass());
-        checkBeanClass(bean2.getClass());
 
-        final BeanInfo beanInfo1 = ParserUtil.getBeanInfo(bean1.getClass());
-        final BeanInfo beanInfo2 = ParserUtil.getBeanInfo(bean2.getClass());
+        final Class<?> cls1 = bean1.getClass();
+        final Class<?> cls2 = bean2.getClass();
+        checkBeanClass(cls1);
 
+        final BeanInfo beanInfo1 = ParserUtil.getBeanInfo(cls1);
         final List<PropInfo> props1 = new ArrayList<>(propNamesToCompare.size());
-        final List<PropInfo> props2 = new ArrayList<>(propNamesToCompare.size());
-        PropInfo propInfo1 = null;
-        PropInfo propInfo2 = null;
+        final List<PropInfo> props2;
         int ret = 0;
 
-        for (final String propName : propNamesToCompare) {
-            propInfo1 = beanInfo1.getPropInfo(propName);
+        if (cls1 == cls2) {
+            for (final String propName : propNamesToCompare) {
+                final PropInfo propInfo = beanInfo1.getPropInfo(propName);
 
-            if (propInfo1 == null) {
-                throw new IllegalArgumentException("No field found in class: " + bean1.getClass() + " by name: " + propName);
+                if (propInfo == null) {
+                    throw new IllegalArgumentException("No field found in class: " + cls1 + " by name: " + propName);
+                }
+
+                props1.add(propInfo);
             }
 
-            propInfo2 = beanInfo2.getPropInfo(propName);
+            props2 = props1;
+        } else {
+            checkBeanClass(cls2);
+            final BeanInfo beanInfo2 = ParserUtil.getBeanInfo(cls2);
+            props2 = new ArrayList<>(propNamesToCompare.size());
 
-            if (propInfo2 == null) {
-                throw new IllegalArgumentException("No field found in class: " + bean2.getClass() + " by name: " + propName);
+            for (final String propName : propNamesToCompare) {
+                final PropInfo propInfo1 = beanInfo1.getPropInfo(propName);
+
+                if (propInfo1 == null) {
+                    throw new IllegalArgumentException("No field found in class: " + cls1 + " by name: " + propName);
+                }
+
+                final PropInfo propInfo2 = beanInfo2.getPropInfo(propName);
+
+                if (propInfo2 == null) {
+                    throw new IllegalArgumentException("No field found in class: " + cls2 + " by name: " + propName);
+                }
+
+                props1.add(propInfo1);
+                props2.add(propInfo2);
             }
-
-            props1.add(propInfo1);
-            props2.add(propInfo2);
         }
 
         for (int i = 0, size = props1.size(); i < size; i++) {
@@ -25149,6 +25798,8 @@ sealed class CommonUtil permits N {
     /**
      * Retrieves the element at the specified position in the given Iterable.
      *
+     * <p>For a {@link List}, an index below its reported size is retrieved using {@link List#get(int)}.</p>
+     *
      * <p><b>Note:</b> this throws {@link IndexOutOfBoundsException} when {@code index} is out of range; the related
      * {@link #getOnlyElement(Iterable)} instead returns an empty {@link u.Nullable} for the absent case.</p>
      *
@@ -25172,12 +25823,21 @@ sealed class CommonUtil permits N {
         checkArgNotNull(c, cs.c);
         N.checkArgNotNegative(index, cs.index);
 
-        if (c instanceof Collection) {
-            checkElementIndex(index, ((Collection<T>) c).size());
+        if (c instanceof Multiset) {
+            return getElementFromMultiset((Multiset<? extends T>) c, index);
         }
 
-        if (c instanceof List) {
-            return ((List<T>) c).get(index);
+        if (c instanceof Collection<?> collection) {
+            final int size = collection.size();
+
+            // A saturated size still guarantees that every smaller index exists.
+            if (index < size && c instanceof final List<? extends T> list) {
+                return list.get(index);
+            }
+
+            if (size < Integer.MAX_VALUE) {
+                checkElementIndex(index, size);
+            }
         }
 
         return getElement(c.iterator(), index);
@@ -25187,7 +25847,8 @@ sealed class CommonUtil permits N {
      * Retrieves the element at the specified position in the given Iterable.
      *
      * <p>This {@code long}-index overload mirrors {@link #getElement(Iterator, long)} for symmetry; it is
-     * primarily useful when forwarding an index that is naturally a {@code long}.
+     * primarily useful when forwarding an index that is naturally a {@code long}. A {@link List} is
+     * accessed directly when the index is below its reported size.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -25207,20 +25868,40 @@ sealed class CommonUtil permits N {
         checkArgNotNull(c, cs.c);
         N.checkArgNotNegative(index, cs.index);
 
-        if (c instanceof Collection) {
-            final Collection<T> coll = (Collection<T>) c;
+        if (c instanceof Multiset) {
+            return getElementFromMultiset((Multiset<? extends T>) c, index);
+        }
 
-            if (index >= coll.size()) {
-                // same wording as checkElementIndex in the int overload
-                throw new IndexOutOfBoundsException("index (" + index + ") must be less than size (" + coll.size() + ")");
+        if (c instanceof Collection<?> collection) {
+            final int size = collection.size();
+
+            if (index < size && c instanceof final List<? extends T> list) {
+                return list.get((int) index);
             }
 
-            if (c instanceof List) {
-                return ((List<T>) c).get((int) index); // safe: index < size, which is an int
+            if (size < Integer.MAX_VALUE && index >= size) {
+                // same wording as checkElementIndex in the int overload
+                throw new IndexOutOfBoundsException("index (" + index + ") must be less than size (" + size + ")");
             }
         }
 
         return getElement(c.iterator(), index);
+    }
+
+    private static <T> T getElementFromMultiset(final Multiset<? extends T> multiset, final long index) {
+        long remaining = index;
+
+        for (final Multiset.Entry<? extends T> entry : multiset.entrySet()) {
+            final int count = entry.count();
+
+            if (remaining < count) {
+                return entry.element();
+            }
+
+            remaining -= count;
+        }
+
+        throw new IndexOutOfBoundsException("Index: " + index + " is bigger than the maximum index of the specified Iterable or Iterator");
     }
 
     /**
@@ -25292,13 +25973,6 @@ sealed class CommonUtil permits N {
             return Nullable.empty();
         }
 
-        if (c instanceof Collection && ((Collection<T>) c).size() > 1) {
-            final Iterator<? extends T> iter = c.iterator();
-
-            throw new TooManyElementsException("Expected at most one element but was: ["
-                    + Strings.concat(iter.next(), ", ", iter.next(), ((Collection<T>) c).size() > 2 ? ", ...]" : "]"));
-        }
-
         return getOnlyElement(c.iterator());
     }
 
@@ -25364,7 +26038,7 @@ sealed class CommonUtil permits N {
             return Nullable.empty();
         }
 
-        if (c instanceof List && c instanceof RandomAccess) {
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
             return Nullable.of(((List<T>) c).get(0));
         } else {
             final Iterator<? extends T> iter = c.iterator();
@@ -25415,7 +26089,7 @@ sealed class CommonUtil permits N {
             return Nullable.empty();
         }
 
-        if (c instanceof List && c instanceof RandomAccess) {
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
             final List<T> list = (List<T>) c;
 
             return Nullable.of(list.get(list.size() - 1));
@@ -25428,6 +26102,21 @@ sealed class CommonUtil permits N {
                 return Nullable.of(descendingIterator.next());
             } else {
                 return Nullable.empty();
+            }
+        }
+
+        if (c instanceof List) {
+            final List<T> list = (List<T>) c;
+            ListIterator<T> iter = null;
+
+            try {
+                iter = list.listIterator(list.size());
+            } catch (final IndexOutOfBoundsException | UnsupportedOperationException ex) {
+                // Fall through to forward iteration (e.g. a concurrently shrinking CopyOnWriteArrayList).
+            }
+
+            if (iter != null) {
+                return iter.hasPrevious() ? Nullable.of(iter.previous()) : Nullable.empty();
             }
         }
 
@@ -26092,39 +26781,76 @@ sealed class CommonUtil permits N {
      * @see #lastNonNullOrDefault(Iterable, Object)
      */
     public static <T> Optional<T> lastNonNull(final Iterable<? extends T> c) {
+        return Optional.ofNullable(lastNonNullOrNull(c));
+    }
+
+    private static <T> T lastNonNullOrNull(final Iterable<? extends T> c) {
         if (isEmptyCollection(c)) {
-            return Optional.empty();
+            return null;
         }
 
-        if (c instanceof List && c instanceof RandomAccess) {
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
             final List<T> list = (List<T>) c;
 
             T e = null;
 
             for (int i = list.size() - 1; i >= 0; i--) {
                 if ((e = list.get(i)) != null) {
-                    return Optional.of(e);
+                    return e;
                 }
             }
 
-            return Optional.empty();
+            return null;
         }
 
-        final Iterator<T> descendingIterator = N.getDescendingIteratorIfPossible(c);
+        final Iterator<T> descendingIterator = getDescendingIteratorIfPossible(c);
 
         if (descendingIterator != null) {
             T next = null;
 
             while (descendingIterator.hasNext()) {
                 if ((next = descendingIterator.next()) != null) {
-                    return Optional.of(next);
+                    return next;
                 }
             }
 
-            return Optional.empty();
+            return null;
         }
 
-        return lastNonNull(c.iterator());
+        if (c instanceof List) {
+            final List<T> list = (List<T>) c;
+            ListIterator<T> iter = null;
+
+            try {
+                iter = list.listIterator(list.size());
+            } catch (final IndexOutOfBoundsException | UnsupportedOperationException ex) {
+                // Fall through to forward iteration (e.g. a concurrently shrinking CopyOnWriteArrayList).
+            }
+
+            if (iter != null) {
+                T prev = null;
+
+                while (iter.hasPrevious()) {
+                    if ((prev = iter.previous()) != null) {
+                        return prev;
+                    }
+                }
+
+                return null;
+            }
+        }
+
+        final Iterator<? extends T> iterator = c.iterator();
+        T e = null;
+        T lastNonNull = null;
+
+        while (iterator.hasNext()) {
+            if ((e = iterator.next()) != null) {
+                lastNonNull = e;
+            }
+        }
+
+        return lastNonNull;
     }
 
     /**
@@ -26213,7 +26939,7 @@ sealed class CommonUtil permits N {
     public static <T> T lastNonNullOrDefault(final Iterable<? extends T> c, T defaultValue) throws IllegalArgumentException {
         checkArgNotNull(defaultValue, cs.defaultValue);
 
-        final T ret = Nulls.lastNonNull(c);
+        final T ret = lastNonNullOrNull(c);
 
         return ret == null ? defaultValue : ret;
     }
@@ -26748,7 +27474,10 @@ sealed class CommonUtil permits N {
             return Optional.empty();
         }
 
-        return Optional.of(map.entrySet().iterator().next());
+        final Iterator<Map.Entry<K, V>> iter = map.entrySet().iterator();
+
+        // Keep the hasNext() guard: a concurrent map can become empty after the isEmpty() check above.
+        return iter.hasNext() ? Optional.of(iter.next()) : Optional.empty();
     }
 
     /**
@@ -26786,7 +27515,10 @@ sealed class CommonUtil permits N {
         if (map instanceof NavigableMap) {
             // Avoid a full scan when navigation is available. Use the entry-set iterator rather than lastEntry(),
             // so maps such as TreeMap retain their supported write-through setValue behavior.
-            return Optional.of(((NavigableMap<K, V>) map).descendingMap().entrySet().iterator().next());
+            final Iterator<Map.Entry<K, V>> iter = ((NavigableMap<K, V>) map).descendingMap().entrySet().iterator();
+
+            // Keep the hasNext() guard: a concurrent map (e.g. ConcurrentSkipListMap) can become empty after isEmpty().
+            return iter.hasNext() ? Optional.of(iter.next()) : Optional.empty();
         }
 
         // The Iterable overload reads the entry set backwards when it can (e.g. LinkedHashMap: O(1) instead of a full scan).
@@ -26851,7 +27583,10 @@ sealed class CommonUtil permits N {
     }
 
     /**
-     * Returns the first element of the given array if it is not empty, otherwise returns the specified default value.
+     * Returns the first element of the given array if it is not {@code null} or empty, otherwise returns the specified default value.
+     *
+     * <p>Note: {@code defaultValueForEmpty} is returned only when {@code a} is {@code null} or empty; if {@code a} is non-empty
+     * and {@code a[0]} is {@code null}, {@code null} is returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -26863,15 +27598,18 @@ sealed class CommonUtil permits N {
      *
      * @param <T> the type of the elements in the array
      * @param a the array to check, may be {@code null} or empty
-     * @param defaultValueForEmpty the default value to return if the array is empty or {@code null}
-     * @return the first element of the array if it is not empty, otherwise the specified default value
+     * @param defaultValueForEmpty the default value to return if the array is {@code null} or empty
+     * @return the first element of the array if it is not {@code null} or empty, otherwise the specified default value
      */
     public static <T> T firstOrDefaultIfEmpty(final T[] a, final T defaultValueForEmpty) {
         return a == null || a.length == 0 ? defaultValueForEmpty : a[0];
     }
 
     /**
-     * Returns the first element of the given iterable if it is not empty, otherwise returns the specified default value.
+     * Returns the first element of the given iterable if it is not {@code null} or empty, otherwise returns the specified default value.
+     *
+     * <p>Note: {@code defaultValueForEmpty} is returned only when {@code c} is {@code null} or empty; if {@code c} is non-empty
+     * and its first element is {@code null}, {@code null} is returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -26883,16 +27621,16 @@ sealed class CommonUtil permits N {
      * }</pre>
      *
      * @param <T> the type of the elements in the iterable
-     * @param c the iterable to check
-     * @param defaultValueForEmpty the default value to return if the iterable is empty
-     * @return the first element of the iterable if it is not empty, otherwise the specified default value
+     * @param c the iterable to check, may be {@code null} or empty
+     * @param defaultValueForEmpty the default value to return if the iterable is {@code null} or empty
+     * @return the first element of the iterable if it is not {@code null} or empty, otherwise the specified default value
      */
     public static <T> T firstOrDefaultIfEmpty(final Iterable<? extends T> c, final T defaultValueForEmpty) {
         if (isEmptyCollection(c)) {
             return defaultValueForEmpty;
         }
 
-        if (c instanceof List && c instanceof RandomAccess) {
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
             return ((List<T>) c).get(0);
         } else {
             final Iterator<? extends T> iter = c.iterator();
@@ -26902,7 +27640,10 @@ sealed class CommonUtil permits N {
     }
 
     /**
-     * Returns the first element of the given iterator if it is not empty, otherwise returns the specified default value.
+     * Returns the first element of the given iterator if it is not {@code null} or empty, otherwise returns the specified default value.
+     *
+     * <p>Note: {@code defaultValueForEmpty} is returned only when {@code iterator} is {@code null} or has no elements; if {@code iterator}
+     * has elements and its first element is {@code null}, {@code null} is returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -26912,9 +27653,9 @@ sealed class CommonUtil permits N {
      * }</pre>
      *
      * @param <T> the type of the elements in the iterator
-     * @param iterator the iterator to check
-     * @param defaultValueForEmpty the default value to return if the iterator is empty
-     * @return the first element of the iterator if it is not empty, otherwise the specified default value
+     * @param iterator the iterator to check, may be {@code null} or empty
+     * @param defaultValueForEmpty the default value to return if the iterator is {@code null} or empty
+     * @return the first element of the iterator if it is not {@code null} or empty, otherwise the specified default value
      */
     public static <T> T firstOrDefaultIfEmpty(final Iterator<? extends T> iterator, final T defaultValueForEmpty) {
         if (iterator == null || !iterator.hasNext()) {
@@ -26944,7 +27685,7 @@ sealed class CommonUtil permits N {
     }
 
     /**
-     * Returns the last element of the given iterable if it is not empty, otherwise returns {@code null}.
+     * Returns the last element of the given iterable if it is not {@code null} or empty, otherwise returns {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -26956,8 +27697,8 @@ sealed class CommonUtil permits N {
      * }</pre>
      *
      * @param <T> the type of the elements in the iterable
-     * @param c the iterable to check
-     * @return the last element of the iterable if it is not empty, otherwise null
+     * @param c the iterable to check, may be {@code null} or empty
+     * @return the last element of the iterable if it is not {@code null} or empty, otherwise {@code null}
      */
     public static <T> T lastOrNullIfEmpty(final Iterable<? extends T> c) {
         return lastOrDefaultIfEmpty(c, null);
@@ -26982,7 +27723,10 @@ sealed class CommonUtil permits N {
     }
 
     /**
-     * Returns the last element of the given array if it is not empty, otherwise returns the specified default value.
+     * Returns the last element of the given array if it is not {@code null} or empty, otherwise returns the specified default value.
+     *
+     * <p>Note: {@code defaultValueForEmpty} is returned only when {@code a} is {@code null} or empty; if {@code a} is non-empty
+     * and its last element is {@code null}, {@code null} is returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -26992,16 +27736,19 @@ sealed class CommonUtil permits N {
      * }</pre>
      *
      * @param <T> the type of the elements in the array
-     * @param a the array to check
-     * @param defaultValueForEmpty the default value to return if the array is empty
-     * @return the last element of the array if it is not empty, otherwise the specified default value
+     * @param a the array to check, may be {@code null} or empty
+     * @param defaultValueForEmpty the default value to return if the array is {@code null} or empty
+     * @return the last element of the array if it is not {@code null} or empty, otherwise the specified default value
      */
     public static <T> T lastOrDefaultIfEmpty(final T[] a, final T defaultValueForEmpty) {
         return a == null || a.length == 0 ? defaultValueForEmpty : a[a.length - 1];
     }
 
     /**
-     * Returns the last element of the given iterable if it is not empty, otherwise returns the specified default value.
+     * Returns the last element of the given iterable if it is not {@code null} or empty, otherwise returns the specified default value.
+     *
+     * <p>Note: {@code defaultValueForEmpty} is returned only when {@code c} is {@code null} or empty; if {@code c} is non-empty
+     * and its last element is {@code null}, {@code null} is returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -27013,16 +27760,16 @@ sealed class CommonUtil permits N {
      * }</pre>
      *
      * @param <T> the type of the elements in the iterable
-     * @param c the iterable to check
-     * @param defaultValueForEmpty the default value to return if the iterable is empty
-     * @return the last element of the iterable if it is not empty, otherwise the specified default value
+     * @param c the iterable to check, may be {@code null} or empty
+     * @param defaultValueForEmpty the default value to return if the iterable is {@code null} or empty
+     * @return the last element of the iterable if it is not {@code null} or empty, otherwise the specified default value
      */
     public static <T> T lastOrDefaultIfEmpty(final Iterable<? extends T> c, final T defaultValueForEmpty) {
         if (isEmptyCollection(c)) {
             return defaultValueForEmpty;
         }
 
-        if (c instanceof List && c instanceof RandomAccess) {
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
             final List<T> list = (List<T>) c;
 
             return list.get(list.size() - 1);
@@ -27038,11 +27785,29 @@ sealed class CommonUtil permits N {
             }
         }
 
+        if (c instanceof List) {
+            final List<T> list = (List<T>) c;
+            ListIterator<T> iter = null;
+
+            try {
+                iter = list.listIterator(list.size());
+            } catch (final IndexOutOfBoundsException | UnsupportedOperationException ex) {
+                // Fall through to forward iteration (e.g. a concurrently shrinking CopyOnWriteArrayList).
+            }
+
+            if (iter != null) {
+                return iter.hasPrevious() ? iter.previous() : defaultValueForEmpty;
+            }
+        }
+
         return lastOrDefaultIfEmpty(c.iterator(), defaultValueForEmpty);
     }
 
     /**
-     * Returns the last element of the given iterator if it is not empty, otherwise returns the specified default value.
+     * Returns the last element of the given iterator if it is not {@code null} or empty, otherwise returns the specified default value.
+     *
+     * <p>Note: {@code defaultValueForEmpty} is returned only when {@code iterator} is {@code null} or has no elements; if {@code iterator}
+     * has elements and its last element is {@code null}, {@code null} is returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -27052,9 +27817,9 @@ sealed class CommonUtil permits N {
      * }</pre>
      *
      * @param <T> the type of the elements in the iterator
-     * @param iterator the iterator to check
-     * @param defaultValueForEmpty the default value to return if the iterator is empty
-     * @return the last element of the iterator if it is not empty, otherwise the specified default value
+     * @param iterator the iterator to check, may be {@code null} or empty
+     * @param defaultValueForEmpty the default value to return if the iterator is {@code null} or empty
+     * @return the last element of the iterator if it is not {@code null} or empty, otherwise the specified default value
      */
     public static <T> T lastOrDefaultIfEmpty(final Iterator<? extends T> iterator, final T defaultValueForEmpty) {
         if (iterator == null || !iterator.hasNext()) {
@@ -27281,14 +28046,13 @@ sealed class CommonUtil permits N {
      * @param predicate the predicate to apply to elements of the iterable
      * @param isForNonNull if {@code true}, only {@code non-null} elements are considered and an Optional is returned; if {@code false}, a {@code Nullable} is returned
      * @return an Optional or {@code Nullable} (depending on isForNonNull) containing the last element that matches the predicate, or empty if no such element is found
-     * @implNote every path applies the predicate in reverse and short-circuits at the first match; the three
-     *           differ only in how they get to the last element. A {@link java.util.RandomAccess} {@link List}
+     * @implNote every path applies the predicate in reverse and short-circuits at the first match; they
+     *           differ only in how they get to the last element. An index-readable {@link List}
      *           is indexed backwards, a container that can supply a descending iterator (a {@link java.util.Deque},
      *           a {@link java.util.NavigableSet}, any other non-{@code List} {@link java.util.SequencedCollection} such
      *           as a {@code LinkedHashSet} or a {@code LinkedHashMap} key set, or a class exposing an accessible public
-     *           {@code descendingIterator()}) uses that, and anything else - including a non-{@code RandomAccess}
-     *           {@code List} that is not a {@code Deque} - is materialised into an array first, so only the third path
-     *           copies the input.
+     *           {@code descendingIterator()}) uses that, any other {@link List} traverses backwards via
+     *           {@link List#listIterator(int)}, and only the remaining iterables are materialised into an array or list first.
      */
     private static <T> Object findLast(final Iterable<? extends T> c, final Predicate<? super T> predicate, final boolean isForNonNull) {
         if (isEmptyCollection(c)) {
@@ -27297,7 +28061,7 @@ sealed class CommonUtil permits N {
 
         T e = null;
 
-        if (c instanceof List && c instanceof RandomAccess) {
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
             final List<T> list = (List<T>) c;
 
             for (int i = list.size() - 1; i >= 0; i--) {
@@ -27325,11 +28089,40 @@ sealed class CommonUtil permits N {
             return isForNonNull ? Optional.empty() : Nullable.empty();
         }
 
-        T[] a = null;
+        if (c instanceof List) {
+            final List<T> list = (List<T>) c;
+            ListIterator<T> iter = null;
+
+            try {
+                iter = list.listIterator(list.size());
+            } catch (final IndexOutOfBoundsException | UnsupportedOperationException ex) {
+                // Fall through to toArray() copy below.
+            }
+
+            if (iter != null) {
+                while (iter.hasPrevious()) {
+                    e = iter.previous();
+
+                    if ((!isForNonNull || e != null) && predicate.test(e)) {
+                        return isForNonNull ? Optional.of(e) : Nullable.of(e);
+                    }
+                }
+
+                return isForNonNull ? Optional.empty() : Nullable.empty();
+            }
+        }
 
         if (c instanceof Collection) {
-            final Collection<T> coll = (Collection<T>) c;
-            a = coll.toArray((T[]) new Object[coll.size()]);
+            // Use no-arg toArray() rather than new Object[coll.size()] so a concurrent shrink cannot leave phantom trailing nulls.
+            final Object[] a = ((Collection<?>) c).toArray();
+
+            for (int i = a.length - 1; i >= 0; i--) {
+                e = (T) a[i];
+
+                if ((!isForNonNull || e != null) && predicate.test(e)) {
+                    return isForNonNull ? Optional.of(e) : Nullable.of(e);
+                }
+            }
         } else {
             final List<T> tmp = new ArrayList<>();
 
@@ -27337,12 +28130,12 @@ sealed class CommonUtil permits N {
                 tmp.add(t);
             }
 
-            a = tmp.toArray((T[]) new Object[tmp.size()]);
-        }
+            for (int i = tmp.size() - 1; i >= 0; i--) {
+                e = tmp.get(i);
 
-        for (int i = a.length - 1; i >= 0; i--) {
-            if ((!isForNonNull || a[i] != null) && predicate.test(a[i])) {
-                return isForNonNull ? Optional.of(a[i]) : Nullable.of(a[i]);
+                if ((!isForNonNull || e != null) && predicate.test(e)) {
+                    return isForNonNull ? Optional.of(e) : Nullable.of(e);
+                }
             }
         }
 
@@ -27986,13 +28779,16 @@ sealed class CommonUtil permits N {
 
         final int len = len(a);
 
-        if (len(b) != len) {
+        if (len == 0 || len(b) != len) {
             return false;
         }
 
+        // Pre-size for up to len distinct elements so the backing map is not rehashed while a is counted.
         final Multiset<Object> multiset = newMultiset(len);
 
-        multiset.addAll(Arrays.asList(a));
+        for (final Object e : a) {
+            multiset.add(e);
+        }
 
         for (int i = 0; i < len; i++) {
             if (!multiset.remove(b[i])) {
@@ -28041,21 +28837,154 @@ sealed class CommonUtil permits N {
             return true;
         }
 
-        final int len = size(a);
+        // Multiset.size() saturates at Integer.MAX_VALUE; sumOfOccurrences() returns the exact long total in O(distinct).
+        final long lenA = a instanceof Multiset<?> msA ? msA.sumOfOccurrences() : size(a);
+        final long lenB = b instanceof Multiset<?> msB ? msB.sumOfOccurrences() : size(b);
 
-        if (size(b) != len) {
+        if (lenA == 0 || lenB == 0) {
             return false;
         }
 
-        final Multiset<Object> multiset = newMultiset(a);
+        // Bug fix: Collection.size() saturates at Integer.MAX_VALUE, so that value reported by anything other than
+        // this library's Multiset only means "at least 2^31-1 elements". r141 treated two saturated sizes as equal
+        // totals and returned true once every element of b had been found in a, even when a held more (a Multiset
+        // of 2^31 occurrences equalled a count-based collection holding 2^31-1 of them). An exact total must not be
+        // compared with a saturated one either: that rejects equal contents (2^31 occurrences on both sides).
+        // Totals now reject only when both are exact, or when an exact one is below the other's lower bound;
+        // otherwise the occurrences themselves are compared, with counts that cannot overflow.
+        final boolean isExactLenA = lenA < Integer.MAX_VALUE || a instanceof Multiset;
+        final boolean isExactLenB = lenB < Integer.MAX_VALUE || b instanceof Multiset;
 
-        for (Object e : b) {
-            if (!multiset.remove(e)) {
+        if (!(isExactLenA && isExactLenB)) {
+            if ((isExactLenA && lenA < Integer.MAX_VALUE) || (isExactLenB && lenB < Integer.MAX_VALUE)) {
                 return false;
+            }
+
+            return containsSameOccurrences(a, b);
+        } else if (lenA != lenB) {
+            return false;
+        }
+
+        // Merging equals-colliding entries in a Multiset whose total exceeds Integer.MAX_VALUE can overflow int counts.
+        if (lenA > Integer.MAX_VALUE) {
+            return containsSameOccurrences(a, b);
+        }
+
+        final Collection<?> counted = b instanceof Multiset<?> msB
+                && (!(a instanceof Multiset<?> msA) || msB.countOfDistinctElements() < msA.countOfDistinctElements()) ? b : a;
+        final Collection<?> other = counted == a ? b : a;
+        final Multiset<Object> multiset = newMultiset(counted);
+
+        if (other instanceof Multiset<?> otherMs) {
+            for (final Multiset.Entry<?> entry : otherMs.entrySet()) {
+                final int count = entry.count();
+
+                if (multiset.remove(entry.element(), count) < count) {
+                    return false;
+                }
+            }
+        } else {
+            for (final Object e : other) {
+                if (!multiset.remove(e)) {
+                    return false;
+                }
             }
         }
 
-        return true;
+        return multiset.isEmpty();
+    }
+
+    /**
+     * Compares the occurrences of two collections when at least one of them reports a saturated {@code size()} of
+     * {@code Integer.MAX_VALUE} and is not a {@link Multiset}, or when an exact {@code Multiset} total exceeds
+     * {@code Integer.MAX_VALUE} (so merging {@code equals}-colliding entries in an {@code int}-counted {@code Multiset}
+     * could overflow).
+     *
+     * <p>Occurrences are counted in {@code long}s per distinct element ({@code equals}/{@code hashCode}), which
+     * needs memory proportional to the number of distinct elements only. A {@code Multiset} side is read from its
+     * entries; every other side has to be iterated element by element - there is no cheaper way to read a
+     * collection of an unknown type, so a huge count-based collection from another library costs one step per
+     * occurrence. The second iteration stops at the first element that the first collection does not have often
+     * enough.</p>
+     *
+     * @param a the first collection, not {@code null}
+     * @param b the second collection, not {@code null}
+     * @return {@code true} if both collections hold the same elements with the same frequencies
+     */
+    private static boolean containsSameOccurrences(final Collection<?> a, final Collection<?> b) {
+        // Count the Multiset side (or the one with fewer distinct entries): O(distinct) setup lets the other side stop early.
+        final Collection<?> counted = b instanceof Multiset<?> msB
+                && (!(a instanceof Multiset<?> msA) || msB.countOfDistinctElements() < msA.countOfDistinctElements()) ? b : a;
+        final Collection<?> other = counted == a ? b : a;
+        final Map<Object, MutableLong> counts = counted instanceof Multiset<?> ms ? newHashMap(ms.countOfDistinctElements()) : new HashMap<>();
+        long remaining = 0;
+
+        if (counted instanceof Multiset<?> multiset) {
+            MutableLong count = null;
+
+            for (final Multiset.Entry<?> entry : multiset.entrySet()) {
+                final Object element = entry.element();
+                final int entryCount = entry.count();
+                count = counts.get(element);
+
+                if (count == null) {
+                    counts.put(element, MutableLong.of(entryCount));
+                } else {
+                    count.add(entryCount);
+                }
+
+                remaining += entryCount;
+            }
+        } else {
+            MutableLong count = null;
+
+            for (final Object e : counted) {
+                count = counts.get(e);
+
+                if (count == null) {
+                    counts.put(e, MutableLong.of(1));
+                } else {
+                    count.increment();
+                }
+
+                remaining++;
+            }
+        }
+
+        MutableLong count = null;
+
+        if (other instanceof Multiset<?> otherMs) {
+            for (final Multiset.Entry<?> entry : otherMs.entrySet()) {
+                final int entryCount = entry.count();
+                count = counts.get(entry.element());
+
+                if (count == null) {
+                    return false;
+                }
+
+                final long cur = count.value();
+
+                if (cur < entryCount) {
+                    return false;
+                }
+
+                count.setValue(cur - entryCount);
+                remaining -= entryCount;
+            }
+        } else {
+            for (final Object e : other) {
+                count = counts.get(e);
+
+                if (count == null || count.value() == 0) {
+                    return false;
+                }
+
+                count.decrement();
+                remaining--;
+            }
+        }
+
+        return remaining == 0;
     }
 
     /**
@@ -28777,7 +29706,17 @@ sealed class CommonUtil permits N {
      * @see Arrays#mismatch(Object[], Object[])
      */
     public static int mismatch(final Object[] a, final Object[] b) {
-        return mismatch(a, b, Fn.IDENTITY);
+        if (a == b) {
+            return -1;
+        }
+
+        if (isEmpty(a)) {
+            return isEmpty(b) ? -1 : 0;
+        } else if (isEmpty(b)) {
+            return 0;
+        }
+
+        return Arrays.mismatch(a, b);
     }
 
     /**
@@ -28805,8 +29744,15 @@ sealed class CommonUtil permits N {
      */
     public static int mismatch(final Object[] a, final int fromIndexA, final Object[] b, final int fromIndexB, final int length)
             throws IllegalArgumentException, IndexOutOfBoundsException {
+        checkArgNotNegative(length, cs.length);
+        checkFromIndexSize(fromIndexA, length, len(a));
+        checkFromIndexSize(fromIndexB, length, len(b));
 
-        return mismatch(a, fromIndexA, b, fromIndexB, length, Fn.IDENTITY);
+        if ((fromIndexA == fromIndexB && a == b) || length == 0) {
+            return -1;
+        }
+
+        return Arrays.mismatch(a, fromIndexA, fromIndexA + length, b, fromIndexB, fromIndexB + length);
     }
 
     /**
@@ -28924,8 +29870,8 @@ sealed class CommonUtil permits N {
      * @throws IndexOutOfBoundsException if {@code fromIndexA < 0}, {@code fromIndexB < 0}, {@code fromIndexA + length > a.size()} or {@code fromIndexB + length > b.size()}, treating a {@code null} collection as size zero.
      * @see Arrays#mismatch(Object[], int, int, Object[], int, int)
      */
-    public static <T> int mismatch(final Collection<T> a, final int fromIndexA, final Collection<T> b, final int fromIndexB, final int length)
-            throws IllegalArgumentException, IndexOutOfBoundsException {
+    public static <T> int mismatch(final Collection<? extends T> a, final int fromIndexA, final Collection<? extends T> b, final int fromIndexB,
+            final int length) throws IllegalArgumentException, IndexOutOfBoundsException {
 
         return mismatch(a, fromIndexA, b, fromIndexB, length, Fn.<T> identity());
     }
@@ -28951,7 +29897,7 @@ sealed class CommonUtil permits N {
      * @throws ArithmeticException if the index of the first mismatch exceeds {@link Integer#MAX_VALUE}
      * @see Arrays#mismatch(Object[], Object[])
      */
-    public static <T> int mismatch(final Iterable<T> a, final Iterable<T> b) throws ArithmeticException {
+    public static <T> int mismatch(final Iterable<? extends T> a, final Iterable<? extends T> b) throws ArithmeticException {
 
         return mismatch(a, b, Fn.<T> identity());
     }
@@ -28975,7 +29921,7 @@ sealed class CommonUtil permits N {
      * @throws ArithmeticException if the index of the first mismatch exceeds {@link Integer#MAX_VALUE}
      * @see Arrays#mismatch(Object[], Object[])
      */
-    public static <T> int mismatch(final Iterator<T> a, final Iterator<T> b) throws ArithmeticException {
+    public static <T> int mismatch(final Iterator<? extends T> a, final Iterator<? extends T> b) throws ArithmeticException {
 
         return mismatch(a, b, Fn.<T> identity());
     }
@@ -29006,7 +29952,7 @@ sealed class CommonUtil permits N {
      * @throws IndexOutOfBoundsException if {@code fromIndexA < 0}, {@code fromIndexB < 0}, {@code fromIndexA + length > a.size()} or {@code fromIndexB + length > b.size()}, treating a {@code null} collection as size zero.
      * @see Arrays#mismatch(Object[], int, int, Object[], int, int)
      */
-    public static <T> int mismatch(final Collection<T> a, int fromIndexA, final Collection<T> b, int fromIndexB, final int length,
+    public static <T> int mismatch(final Collection<? extends T> a, int fromIndexA, final Collection<? extends T> b, int fromIndexB, final int length,
             final Function<? super T, ?> keyExtractor) throws IllegalArgumentException, IndexOutOfBoundsException {
         checkArgNotNegative(length, cs.length);
         checkFromIndexSize(fromIndexA, length, size(a));
@@ -29017,8 +29963,8 @@ sealed class CommonUtil permits N {
             return -1;
         }
 
-        final Iterator<T> iterA = a instanceof List ? ((List<T>) a).listIterator(fromIndexA) : a.iterator();
-        final Iterator<T> iterB = b instanceof List ? ((List<T>) b).listIterator(fromIndexB) : b.iterator();
+        final Iterator<? extends T> iterA = a instanceof List ? ((List<? extends T>) a).listIterator(fromIndexA) : a.iterator();
+        final Iterator<? extends T> iterB = b instanceof List ? ((List<? extends T>) b).listIterator(fromIndexB) : b.iterator();
 
         if (!(a instanceof List)) {
             while (fromIndexA-- > 0) {
@@ -29063,7 +30009,7 @@ sealed class CommonUtil permits N {
      * @throws ArithmeticException if the index of the first mismatch exceeds {@link Integer#MAX_VALUE}
      * @see Arrays#mismatch(Object[], Object[])
      */
-    public static <T> int mismatch(final Iterable<T> a, final Iterable<T> b, final Function<? super T, ?> keyExtractor)
+    public static <T> int mismatch(final Iterable<? extends T> a, final Iterable<? extends T> b, final Function<? super T, ?> keyExtractor)
             throws IllegalArgumentException, ArithmeticException {
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
 
@@ -29071,8 +30017,8 @@ sealed class CommonUtil permits N {
             return -1;
         }
 
-        final Iterator<T> iterA = a == null ? null : a.iterator();
-        final Iterator<T> iterB = b == null ? null : b.iterator();
+        final Iterator<? extends T> iterA = a == null ? null : a.iterator();
+        final Iterator<? extends T> iterB = b == null ? null : b.iterator();
 
         if (iterA == null) {
             return iterB == null || !iterB.hasNext() ? -1 : 0;
@@ -29104,7 +30050,7 @@ sealed class CommonUtil permits N {
      * @throws ArithmeticException if the index of the first mismatch exceeds {@link Integer#MAX_VALUE}
      * @see Arrays#mismatch(Object[], Object[])
      */
-    public static <T> int mismatch(final Iterator<T> a, final Iterator<T> b, final Function<? super T, ?> keyExtractor)
+    public static <T> int mismatch(final Iterator<? extends T> a, final Iterator<? extends T> b, final Function<? super T, ?> keyExtractor)
             throws IllegalArgumentException, ArithmeticException {
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
 
@@ -29180,7 +30126,8 @@ sealed class CommonUtil permits N {
      * @param a the boolean array containing the range to be reversed
      * @param fromIndex the starting index of the range (inclusive). Must be non-negative.
      * @param toIndex the ending index of the range (exclusive). Must be greater than or equal to {@code fromIndex}.
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see #reverse(boolean[])
      */
     public static void reverse(final boolean[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
@@ -29243,7 +30190,8 @@ sealed class CommonUtil permits N {
      * @param a the char array containing the range to be reversed
      * @param fromIndex the starting index of the range (inclusive). Must be non-negative.
      * @param toIndex the ending index of the range (exclusive). Must be greater than or equal to {@code fromIndex}.
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see #reverse(char[])
      */
     public static void reverse(final char[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
@@ -29306,7 +30254,8 @@ sealed class CommonUtil permits N {
      * @param a the byte array containing the range to be reversed
      * @param fromIndex the starting index of the range (inclusive). Must be non-negative.
      * @param toIndex the ending index of the range (exclusive). Must be greater than or equal to {@code fromIndex}.
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see #reverse(byte[])
      */
     public static void reverse(final byte[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
@@ -29369,7 +30318,8 @@ sealed class CommonUtil permits N {
      * @param a the short array containing the range to be reversed
      * @param fromIndex the starting index of the range (inclusive). Must be non-negative.
      * @param toIndex the ending index of the range (exclusive). Must be greater than or equal to {@code fromIndex}.
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see #reverse(short[])
      */
     public static void reverse(final short[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
@@ -29432,7 +30382,8 @@ sealed class CommonUtil permits N {
      * @param a the int array containing the range to be reversed
      * @param fromIndex the starting index of the range (inclusive). Must be non-negative.
      * @param toIndex the ending index of the range (exclusive). Must be greater than or equal to {@code fromIndex}.
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see #reverse(int[])
      */
     public static void reverse(final int[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
@@ -29495,7 +30446,8 @@ sealed class CommonUtil permits N {
      * @param a the long array containing the range to be reversed
      * @param fromIndex the starting index of the range (inclusive). Must be non-negative.
      * @param toIndex the ending index of the range (exclusive). Must be greater than or equal to {@code fromIndex}.
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see #reverse(long[])
      */
     public static void reverse(final long[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
@@ -29558,7 +30510,8 @@ sealed class CommonUtil permits N {
      * @param a the float array containing the range to be reversed
      * @param fromIndex the starting index of the range (inclusive). Must be non-negative.
      * @param toIndex the ending index of the range (exclusive). Must be greater than or equal to {@code fromIndex}.
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see #reverse(float[])
      */
     public static void reverse(final float[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
@@ -29621,7 +30574,8 @@ sealed class CommonUtil permits N {
      * @param a the double array containing the range to be reversed
      * @param fromIndex the starting index of the range (inclusive). Must be non-negative.
      * @param toIndex the ending index of the range (exclusive). Must be greater than or equal to {@code fromIndex}.
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see #reverse(double[])
      */
     public static void reverse(final double[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
@@ -29684,7 +30638,8 @@ sealed class CommonUtil permits N {
      * @param a the object array containing the range to be reversed
      * @param fromIndex the starting index of the range (inclusive). Must be non-negative.
      * @param toIndex the ending index of the range (exclusive). Must be greater than or equal to {@code fromIndex}.
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see #reverse(Object[])
      */
     public static void reverse(final Object[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
@@ -29743,8 +30698,8 @@ sealed class CommonUtil permits N {
      * between {@code fromIndex} (inclusive) and {@code toIndex} (exclusive).
      * Elements outside this range remain unchanged.</p>
      *
-     * <p>For {@link RandomAccess} lists or small ranges, elements are swapped directly using index access.
-     * For non-RandomAccess lists with larger ranges, {@link ListIterator}s are used for efficient reversal.</p>
+     * <p>For {@link RandomAccess} lists or small lists, elements are swapped directly using index access.
+     * For larger non-RandomAccess lists, {@link ListIterator}s are used for efficient reversal.</p>
      *
      * <p>For example, reversing the range [1, 4) in the list {@code ["a", "b", "c", "d", "e"]}
      * results in {@code ["a", "d", "c", "b", "e"]}.</p>
@@ -29759,7 +30714,7 @@ sealed class CommonUtil permits N {
      * @param list the list containing the range to be reversed
      * @param fromIndex the starting index of the range (inclusive). Must be non-negative.
      * @param toIndex the ending index of the range (exclusive). Must be greater than or equal to {@code fromIndex}.
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > list.size()} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > list.size()} or {@code fromIndex > toIndex}, treating a {@code null} list as size zero
      * @throws UnsupportedOperationException if updating the selected elements requires a replacement, insertion, or removal that the supplied
      *         collection does not support
      * @see #reverse(List)
@@ -29775,7 +30730,7 @@ sealed class CommonUtil permits N {
 
         final List<Object> l = (List<Object>) list;
 
-        if (toIndex - fromIndex < REVERSE_THRESHOLD || list instanceof RandomAccess) {
+        if (list.size() < REVERSE_THRESHOLD || list instanceof RandomAccess) {
             for (int i = fromIndex, j = toIndex - 1; i < j; i++, j--) {
                 l.set(i, l.set(j, l.get(i)));
             }
@@ -29792,20 +30747,18 @@ sealed class CommonUtil permits N {
     }
 
     /**
-     * Replaces the whole content of {@code c} with {@code newElements}, restoring {@code snapshot} if the
-     * re-population fails part-way.
+     * Replaces the whole content of {@code c} with {@code newElements}.
      *
      * <p>A {@code Collection} that is not a {@code List} can only be re-ordered by emptying it and adding the
-     * elements back in the new order. Without the rollback below, a container that rejects an element mid-{@code addAll}
-     * (a bounded queue, a collection with a runtime element check, ...) would leave the caller holding a collection
-     * that the already-executed {@code clear()} had emptied. The restore is best-effort: if it fails too, that failure
-     * is attached to the original one as a suppressed exception unless it is the same exception instance.</p>
+     * elements back in the new order. There is no rollback: if {@code addAll} fails part-way (a container that
+     * rejects an element, an {@code Error} while it grows, ...), the failure propagates and {@code c} keeps only the
+     * elements added before the failure, which may be none.</p>
      *
-     * <p>Before {@code clear()}, a collection not known to be mutable is probed with {@code add(snapshot[0])}. A
+     * <p>Before {@code clear()}, a non-empty collection not known to be mutable is probed with {@code add(probeElement)}. A
      * {@code Map}'s {@code keySet()}/{@code values()}/{@code entrySet()} view supports {@code clear()} but not {@code add}:
-     * without the probe, {@code clear()} erased the whole BACKING map and neither the re-population nor the rollback could
-     * put anything back. The probe is harmless otherwise: a {@code Set} already holds the element, and for any other
-     * collection the extra element is removed by the {@code clear()} that follows - unless {@code clear()} itself throws
+     * without the probe, {@code clear()} erased the whole BACKING map and the re-population could put nothing back. The
+     * probe is harmless otherwise: a {@code Set} already holds the element, and for any other collection the extra
+     * element is removed by the {@code clear()} that follows - unless {@code clear()} itself throws
      * {@code UnsupportedOperationException}: a non-{@code Set} that accepts {@code add} but not {@code clear()} (an append-only
      * collection) then keeps the probe element. A non-{@code UnsupportedOperationException}
      * failure of the probe (a bounded queue at capacity throws {@code IllegalStateException}) is ignored, and the normal
@@ -29814,15 +30767,16 @@ sealed class CommonUtil permits N {
      *
      * @param c the collection to re-populate
      * @param newElements the elements to put into {@code c}, in their new order
-     * @param snapshot the elements {@code c} held before the call, in their original order
+     * @param probeElement the element used for the {@code add} probe: the first element {@code c} held before the call
+     *        (ignored when {@code c} is empty)
      * @throws UnsupportedOperationException if {@code c} does not support {@code clear()}, {@code add} or {@code addAll(Collection)};
      *         when {@code add} is unsupported, {@code c} is left unchanged
      */
     @SuppressWarnings({ "rawtypes", "unchecked" })
-    static void replaceElements(final Collection c, final Object[] newElements, final Object[] snapshot) throws UnsupportedOperationException {
-        if (snapshot.length > 0 && mutabilityOf(c) != Mutability.KNOWN_MUTABLE) {
+    static void replaceElements(final Collection c, final Object[] newElements, final Object probeElement) throws UnsupportedOperationException {
+        if (!c.isEmpty() && mutabilityOf(c) != Mutability.KNOWN_MUTABLE) {
             try {
-                c.add(snapshot[0]);
+                c.add(probeElement);
             } catch (final UnsupportedOperationException e) {
                 throw e;
             } catch (final RuntimeException e) {
@@ -29831,21 +30785,7 @@ sealed class CommonUtil permits N {
         }
 
         c.clear();
-
-        try {
-            c.addAll(Arrays.asList(newElements));
-        } catch (final RuntimeException | Error e) {
-            try {
-                c.clear();
-                c.addAll(Arrays.asList(snapshot));
-            } catch (final RuntimeException | Error restoreFailure) {
-                if (restoreFailure != e) {
-                    e.addSuppressed(restoreFailure);
-                }
-            }
-
-            throw e;
-        }
+        c.addAll(Arrays.asList(newElements));
     }
 
     // replaced by SequencedCollection in JDK 21?
@@ -29866,9 +30806,8 @@ sealed class CommonUtil permits N {
      * {@code entrySet()} view, which supports {@code clear()} but not {@code add} - throws
      * {@code UnsupportedOperationException} before anything is removed, so the backing map is left unchanged.</p>
      *
-     * <p>If re-populating a non-{@code List} collection fails part-way, the original content is restored on a
-     * best-effort basis before the original failure propagates. If restoration also fails, the collection may be
-     * empty or partially restored; a distinct restoration failure is attached as a suppressed exception.</p>
+     * <p>If re-populating a non-{@code List} collection fails part-way, the failure propagates and the original
+     * content is not restored: the collection keeps only the elements re-added before the failure, which may be none.</p>
      *
      * <p>If the collection is {@code null}, empty, or contains only one element,
      * this method does nothing.</p>
@@ -29903,10 +30842,16 @@ sealed class CommonUtil permits N {
         } else if (c instanceof SortedSet) {
             // its comparator fixes the iteration order: clear() + addAll() could only restore the same order
         } else {
-            final Object[] snapshot = c.toArray();
-            final Object[] tmp = snapshot.clone();
-            reverse(tmp);
-            replaceElements(c, tmp, snapshot);
+            final Object[] elements = c.toArray();
+
+            if (elements.length <= 1) {
+                return;
+            }
+
+            final Object probe = elements[0];
+            reverse(elements);
+            // Deliberately no rollback: if re-populating fails part-way, c is not restored to its original content.
+            replaceElements(c, elements, probe);
         }
     }
 
@@ -29955,7 +30900,8 @@ sealed class CommonUtil permits N {
      * @param fromIndex the starting index of the range (inclusive). Must be non-negative.
      * @param toIndex the ending index of the range (exclusive). Must be greater than or equal to {@code fromIndex}.
      * @param distance the distance to rotate. Positive values rotate right, negative values rotate left.
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see #rotate(boolean[], int)
      */
     public static void rotate(final boolean[] a, int fromIndex, int toIndex, int distance) throws IndexOutOfBoundsException {
@@ -30035,7 +30981,8 @@ sealed class CommonUtil permits N {
      * @param fromIndex the starting index of the range (inclusive). Must be non-negative.
      * @param toIndex the ending index of the range (exclusive). Must be greater than or equal to {@code fromIndex}.
      * @param distance the distance to rotate. Positive values rotate right, negative values rotate left.
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see #rotate(char[], int)
      */
     public static void rotate(final char[] a, int fromIndex, int toIndex, int distance) throws IndexOutOfBoundsException {
@@ -30115,7 +31062,8 @@ sealed class CommonUtil permits N {
      * @param fromIndex the starting index of the range (inclusive). Must be non-negative.
      * @param toIndex the ending index of the range (exclusive). Must be greater than or equal to {@code fromIndex}.
      * @param distance the distance to rotate. Positive values rotate right, negative values rotate left.
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see #rotate(byte[], int)
      */
     public static void rotate(final byte[] a, int fromIndex, int toIndex, int distance) throws IndexOutOfBoundsException {
@@ -30195,7 +31143,8 @@ sealed class CommonUtil permits N {
      * @param fromIndex the starting index of the range (inclusive). Must be non-negative.
      * @param toIndex the ending index of the range (exclusive). Must be greater than or equal to {@code fromIndex}.
      * @param distance the distance to rotate. Positive values rotate right, negative values rotate left.
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see #rotate(short[], int)
      */
     public static void rotate(final short[] a, int fromIndex, int toIndex, int distance) throws IndexOutOfBoundsException {
@@ -30275,7 +31224,8 @@ sealed class CommonUtil permits N {
      * @param fromIndex the starting index of the range (inclusive). Must be non-negative.
      * @param toIndex the ending index of the range (exclusive). Must be greater than or equal to {@code fromIndex}.
      * @param distance the distance to rotate. Positive values rotate right, negative values rotate left.
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see #rotate(int[], int)
      */
     public static void rotate(final int[] a, int fromIndex, int toIndex, int distance) throws IndexOutOfBoundsException {
@@ -30355,7 +31305,8 @@ sealed class CommonUtil permits N {
      * @param fromIndex the starting index of the range (inclusive). Must be non-negative.
      * @param toIndex the ending index of the range (exclusive). Must be greater than or equal to {@code fromIndex}.
      * @param distance the distance to rotate. Positive values rotate right, negative values rotate left.
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see #rotate(long[], int)
      */
     public static void rotate(final long[] a, int fromIndex, int toIndex, int distance) throws IndexOutOfBoundsException {
@@ -30435,7 +31386,8 @@ sealed class CommonUtil permits N {
      * @param fromIndex the starting index of the range (inclusive). Must be non-negative.
      * @param toIndex the ending index of the range (exclusive). Must be greater than or equal to {@code fromIndex}.
      * @param distance the distance to rotate. Positive values rotate right, negative values rotate left.
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see #rotate(float[], int)
      */
     public static void rotate(final float[] a, int fromIndex, int toIndex, int distance) throws IndexOutOfBoundsException {
@@ -30515,7 +31467,8 @@ sealed class CommonUtil permits N {
      * @param fromIndex the starting index of the range (inclusive). Must be non-negative.
      * @param toIndex the ending index of the range (exclusive). Must be greater than or equal to {@code fromIndex}.
      * @param distance the distance to rotate. Positive values rotate right, negative values rotate left.
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see #rotate(double[], int)
      */
     public static void rotate(final double[] a, int fromIndex, int toIndex, int distance) throws IndexOutOfBoundsException {
@@ -30595,7 +31548,8 @@ sealed class CommonUtil permits N {
      * @param fromIndex the starting index of the range (inclusive). Must be non-negative.
      * @param toIndex the ending index of the range (exclusive). Must be greater than or equal to {@code fromIndex}.
      * @param distance the distance to rotate. Positive values rotate right, negative values rotate left.
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see #rotate(Object[], int)
      */
     public static void rotate(final Object[] a, int fromIndex, int toIndex, int distance) throws IndexOutOfBoundsException {
@@ -30656,7 +31610,9 @@ sealed class CommonUtil permits N {
      * @see Collections#rotate(List, int)
      */
     public static void rotate(final List<?> list, final int distance) throws UnsupportedOperationException {
-        if (list == null || list.size() <= 1 || distance % list.size() == 0) {
+        final int size = size(list);
+
+        if (size <= 1 || distance % size == 0) {
             return;
         }
 
@@ -30679,9 +31635,8 @@ sealed class CommonUtil permits N {
      * {@code entrySet()} view, which supports {@code clear()} but not {@code add} - throws
      * {@code UnsupportedOperationException} before anything is removed, so the backing map is left unchanged.</p>
      *
-     * <p>If re-populating a non-{@code List} collection fails part-way, the original content is restored on a
-     * best-effort basis before the original failure propagates. If restoration also fails, the collection may be
-     * empty or partially restored; a distinct restoration failure is attached as a suppressed exception.</p>
+     * <p>If re-populating a non-{@code List} collection fails part-way, the failure propagates and the original
+     * content is not restored: the collection keeps only the elements re-added before the failure, which may be none.</p>
      *
      * <p>If the collection is {@code null}, has fewer than 2 elements, or the effective rotation
      * distance is 0, this method does nothing.</p>
@@ -30708,24 +31663,40 @@ sealed class CommonUtil permits N {
     @Beta
     @SuppressWarnings("rawtypes")
     public static void rotate(final Collection<?> c, final int distance) throws UnsupportedOperationException {
-        // `distance % c.size() == 0` mirrors the List overload. Without it a no-op rotation still ran
-        // clear()+addAll() on a non-List collection: it threw UnsupportedOperationException on an unmodifiable
-        // one where the List overload returns quietly, and on a modifiable one it bumped modCount (so an
-        // outstanding iterator failed) and cost O(n) for nothing.
-        if (isEmpty(c) || c.size() < 2 || distance % c.size() == 0) {
+        if (c == null) {
             return;
         }
 
         if (c instanceof List) {
             rotate((List) c, distance);
-        } else if (c instanceof SortedSet) {
-            // its comparator fixes the iteration order: clear() + addAll() could only restore the same order
-        } else {
-            final Object[] snapshot = c.toArray();
-            final Object[] tmp = snapshot.clone();
-            rotate(tmp, distance);
-            replaceElements(c, tmp, snapshot);
+            return;
         }
+
+        if (c instanceof SortedSet) {
+            // its comparator fixes the iteration order: clear() + addAll() could only restore the same order
+            return;
+        }
+
+        // `distance % size == 0` mirrors the List overload. Without it a no-op rotation still ran
+        // clear()+addAll() on a non-List collection: it threw UnsupportedOperationException on an unmodifiable
+        // one where the List overload returns quietly, and on a modifiable one it bumped modCount (so an
+        // outstanding iterator failed) and cost O(n) for nothing.
+        final int size = c.size();
+
+        if (size < 2 || distance % size == 0) {
+            return;
+        }
+
+        final Object[] elements = c.toArray();
+
+        if (elements.length < 2 || distance % elements.length == 0) {
+            return;
+        }
+
+        final Object probe = elements[0];
+        rotate(elements, distance);
+        // Deliberately no rollback: if re-populating fails part-way, c is not restored to its original content.
+        replaceElements(c, elements, probe);
     }
 
     /**
@@ -30774,7 +31745,8 @@ sealed class CommonUtil permits N {
      * @param a the boolean array containing the range to be shuffled
      * @param fromIndex the starting index of the range (inclusive). Must be non-negative.
      * @param toIndex the ending index of the range (exclusive). Must be greater than or equal to {@code fromIndex}.
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see #shuffle(boolean[], int, int, Random)
      */
     public static void shuffle(final boolean[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
@@ -30817,6 +31789,10 @@ sealed class CommonUtil permits N {
      *
      * <p>If the validated range contains at most one element, no elements are shuffled; {@code random} is still validated.</p>
      *
+     * <p>A range of {@code n} elements calls {@code random.nextInt} exactly {@code n - 1} times, as
+     * {@link java.util.Collections#shuffle(List, Random)} does, so the same seed yields the same permutation as
+     * shuffling a list of the same elements.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * boolean[] values = new boolean[] {true, false};
@@ -30841,7 +31817,8 @@ sealed class CommonUtil permits N {
             return;
         }
 
-        for (int i = toIndex, n = toIndex - fromIndex; i > fromIndex; i--, n--) {
+        // Like Collections.shuffle: no draw for the last position (nextInt(1) is always 0).
+        for (int i = toIndex, n = toIndex - fromIndex; i > fromIndex + 1; i--, n--) {
             swap(a, i - 1, random.nextInt(n) + fromIndex);
         }
     }
@@ -30883,7 +31860,8 @@ sealed class CommonUtil permits N {
      * @param a the char array to be shuffled
      * @param fromIndex the starting index (inclusive) of the range to shuffle
      * @param toIndex the ending index (exclusive) of the range to shuffle
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see #shuffle(char[], int, int, Random)
      */
     public static void shuffle(final char[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
@@ -30918,6 +31896,10 @@ sealed class CommonUtil permits N {
      * The shuffling is performed in-place, meaning the original array is modified.
      * Only elements from {@code fromIndex} (inclusive) to {@code toIndex} (exclusive) are shuffled.
      *
+     * <p>A range of {@code n} elements calls {@code random.nextInt} exactly {@code n - 1} times, as
+     * {@link java.util.Collections#shuffle(List, Random)} does, so the same seed yields the same permutation as
+     * shuffling a list of the same elements.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * char[] values = new char[] {'a', 'b'};
@@ -30941,7 +31923,8 @@ sealed class CommonUtil permits N {
             return;
         }
 
-        for (int i = toIndex, n = toIndex - fromIndex; i > fromIndex; i--, n--) {
+        // Like Collections.shuffle: no draw for the last position (nextInt(1) is always 0).
+        for (int i = toIndex, n = toIndex - fromIndex; i > fromIndex + 1; i--, n--) {
             swap(a, i - 1, random.nextInt(n) + fromIndex);
         }
     }
@@ -30983,7 +31966,8 @@ sealed class CommonUtil permits N {
      * @param a the byte array to be shuffled
      * @param fromIndex the starting index (inclusive) of the range to shuffle
      * @param toIndex the ending index (exclusive) of the range to shuffle
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see #shuffle(byte[], int, int, Random)
      */
     public static void shuffle(final byte[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
@@ -31018,6 +32002,10 @@ sealed class CommonUtil permits N {
      * The shuffling is performed in-place, meaning the original array is modified.
      * Only elements from {@code fromIndex} (inclusive) to {@code toIndex} (exclusive) are shuffled.
      *
+     * <p>A range of {@code n} elements calls {@code random.nextInt} exactly {@code n - 1} times, as
+     * {@link java.util.Collections#shuffle(List, Random)} does, so the same seed yields the same permutation as
+     * shuffling a list of the same elements.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * byte[] values = new byte[] {1, 2};
@@ -31041,7 +32029,8 @@ sealed class CommonUtil permits N {
             return;
         }
 
-        for (int i = toIndex, n = toIndex - fromIndex; i > fromIndex; i--, n--) {
+        // Like Collections.shuffle: no draw for the last position (nextInt(1) is always 0).
+        for (int i = toIndex, n = toIndex - fromIndex; i > fromIndex + 1; i--, n--) {
             swap(a, i - 1, random.nextInt(n) + fromIndex);
         }
     }
@@ -31083,7 +32072,8 @@ sealed class CommonUtil permits N {
      * @param a the short array to be shuffled
      * @param fromIndex the starting index (inclusive) of the range to shuffle
      * @param toIndex the ending index (exclusive) of the range to shuffle
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see #shuffle(short[], int, int, Random)
      */
     public static void shuffle(final short[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
@@ -31118,6 +32108,10 @@ sealed class CommonUtil permits N {
      * The shuffling is performed in-place, meaning the original array is modified.
      * Only elements from {@code fromIndex} (inclusive) to {@code toIndex} (exclusive) are shuffled.
      *
+     * <p>A range of {@code n} elements calls {@code random.nextInt} exactly {@code n - 1} times, as
+     * {@link java.util.Collections#shuffle(List, Random)} does, so the same seed yields the same permutation as
+     * shuffling a list of the same elements.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * short[] values = new short[] {1, 2};
@@ -31141,7 +32135,8 @@ sealed class CommonUtil permits N {
             return;
         }
 
-        for (int i = toIndex, n = toIndex - fromIndex; i > fromIndex; i--, n--) {
+        // Like Collections.shuffle: no draw for the last position (nextInt(1) is always 0).
+        for (int i = toIndex, n = toIndex - fromIndex; i > fromIndex + 1; i--, n--) {
             swap(a, i - 1, random.nextInt(n) + fromIndex);
         }
     }
@@ -31183,7 +32178,8 @@ sealed class CommonUtil permits N {
      * @param a the int array to be shuffled
      * @param fromIndex the starting index (inclusive) of the range to shuffle
      * @param toIndex the ending index (exclusive) of the range to shuffle
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see #shuffle(int[], int, int, Random)
      */
     public static void shuffle(final int[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
@@ -31218,6 +32214,10 @@ sealed class CommonUtil permits N {
      * The shuffling is performed in-place, meaning the original array is modified.
      * Only elements from {@code fromIndex} (inclusive) to {@code toIndex} (exclusive) are shuffled.
      *
+     * <p>A range of {@code n} elements calls {@code random.nextInt} exactly {@code n - 1} times, as
+     * {@link java.util.Collections#shuffle(List, Random)} does, so the same seed yields the same permutation as
+     * shuffling a list of the same elements.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * int[] values = new int[] {1, 2};
@@ -31241,7 +32241,8 @@ sealed class CommonUtil permits N {
             return;
         }
 
-        for (int i = toIndex, n = toIndex - fromIndex; i > fromIndex; i--, n--) {
+        // Like Collections.shuffle: no draw for the last position (nextInt(1) is always 0).
+        for (int i = toIndex, n = toIndex - fromIndex; i > fromIndex + 1; i--, n--) {
             swap(a, i - 1, random.nextInt(n) + fromIndex);
         }
     }
@@ -31283,7 +32284,8 @@ sealed class CommonUtil permits N {
      * @param a the long array to be shuffled
      * @param fromIndex the starting index (inclusive) of the range to shuffle
      * @param toIndex the ending index (exclusive) of the range to shuffle
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see #shuffle(long[], int, int, Random)
      */
     public static void shuffle(final long[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
@@ -31318,6 +32320,10 @@ sealed class CommonUtil permits N {
      * The shuffling is performed in-place, meaning the original array is modified.
      * Only elements from {@code fromIndex} (inclusive) to {@code toIndex} (exclusive) are shuffled.
      *
+     * <p>A range of {@code n} elements calls {@code random.nextInt} exactly {@code n - 1} times, as
+     * {@link java.util.Collections#shuffle(List, Random)} does, so the same seed yields the same permutation as
+     * shuffling a list of the same elements.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * long[] values = new long[] {1L, 2L};
@@ -31341,7 +32347,8 @@ sealed class CommonUtil permits N {
             return;
         }
 
-        for (int i = toIndex, n = toIndex - fromIndex; i > fromIndex; i--, n--) {
+        // Like Collections.shuffle: no draw for the last position (nextInt(1) is always 0).
+        for (int i = toIndex, n = toIndex - fromIndex; i > fromIndex + 1; i--, n--) {
             swap(a, i - 1, random.nextInt(n) + fromIndex);
         }
     }
@@ -31383,7 +32390,8 @@ sealed class CommonUtil permits N {
      * @param a the float array to be shuffled
      * @param fromIndex the starting index (inclusive) of the range to shuffle
      * @param toIndex the ending index (exclusive) of the range to shuffle
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see #shuffle(float[], int, int, Random)
      */
     public static void shuffle(final float[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
@@ -31418,6 +32426,10 @@ sealed class CommonUtil permits N {
      * The shuffling is performed in-place, meaning the original array is modified.
      * Only elements from {@code fromIndex} (inclusive) to {@code toIndex} (exclusive) are shuffled.
      *
+     * <p>A range of {@code n} elements calls {@code random.nextInt} exactly {@code n - 1} times, as
+     * {@link java.util.Collections#shuffle(List, Random)} does, so the same seed yields the same permutation as
+     * shuffling a list of the same elements.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * float[] values = new float[] {1.0f, 2.0f};
@@ -31441,7 +32453,8 @@ sealed class CommonUtil permits N {
             return;
         }
 
-        for (int i = toIndex, n = toIndex - fromIndex; i > fromIndex; i--, n--) {
+        // Like Collections.shuffle: no draw for the last position (nextInt(1) is always 0).
+        for (int i = toIndex, n = toIndex - fromIndex; i > fromIndex + 1; i--, n--) {
             swap(a, i - 1, random.nextInt(n) + fromIndex);
         }
     }
@@ -31483,7 +32496,8 @@ sealed class CommonUtil permits N {
      * @param a the double array to be shuffled
      * @param fromIndex the starting index (inclusive) of the range to shuffle
      * @param toIndex the ending index (exclusive) of the range to shuffle
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see #shuffle(double[], int, int, Random)
      */
     public static void shuffle(final double[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
@@ -31518,6 +32532,10 @@ sealed class CommonUtil permits N {
      * The shuffling is performed in-place, meaning the original array is modified.
      * Only elements from {@code fromIndex} (inclusive) to {@code toIndex} (exclusive) are shuffled.
      *
+     * <p>A range of {@code n} elements calls {@code random.nextInt} exactly {@code n - 1} times, as
+     * {@link java.util.Collections#shuffle(List, Random)} does, so the same seed yields the same permutation as
+     * shuffling a list of the same elements.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * double[] values = new double[] {1.0d, 2.0d};
@@ -31541,7 +32559,8 @@ sealed class CommonUtil permits N {
             return;
         }
 
-        for (int i = toIndex, n = toIndex - fromIndex; i > fromIndex; i--, n--) {
+        // Like Collections.shuffle: no draw for the last position (nextInt(1) is always 0).
+        for (int i = toIndex, n = toIndex - fromIndex; i > fromIndex + 1; i--, n--) {
             swap(a, i - 1, random.nextInt(n) + fromIndex);
         }
     }
@@ -31583,7 +32602,8 @@ sealed class CommonUtil permits N {
      * @param a the object array to be shuffled
      * @param fromIndex the starting index (inclusive) of the range to shuffle
      * @param toIndex the ending index (exclusive) of the range to shuffle
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see #shuffle(Object[], int, int, Random)
      */
     public static void shuffle(final Object[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
@@ -31618,6 +32638,10 @@ sealed class CommonUtil permits N {
      * The shuffling is performed in-place, meaning the original array is modified.
      * Only elements from {@code fromIndex} (inclusive) to {@code toIndex} (exclusive) are shuffled.
      *
+     * <p>A range of {@code n} elements calls {@code random.nextInt} exactly {@code n - 1} times, as
+     * {@link java.util.Collections#shuffle(List, Random)} does, so the same seed yields the same permutation as
+     * shuffling a list of the same elements.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Object[] values = new String[] {"a", "b"};
@@ -31641,7 +32665,8 @@ sealed class CommonUtil permits N {
             return;
         }
 
-        for (int i = toIndex, n = toIndex - fromIndex; i > fromIndex; i--, n--) {
+        // Like Collections.shuffle: no draw for the last position (nextInt(1) is always 0).
+        for (int i = toIndex, n = toIndex - fromIndex; i > fromIndex + 1; i--, n--) {
             swap(a, i - 1, random.nextInt(n) + fromIndex);
         }
     }
@@ -31722,9 +32747,8 @@ sealed class CommonUtil permits N {
      * {@code entrySet()} view, which supports {@code clear()} but not {@code add} - throws
      * {@code UnsupportedOperationException} before anything is removed, so the backing map is left unchanged.</p>
      *
-     * <p>If re-populating a non-{@code List} collection fails part-way, the original content is restored on a
-     * best-effort basis before the original failure propagates. If restoration also fails, the collection may be
-     * empty or partially restored; a distinct restoration failure is attached as a suppressed exception.</p>
+     * <p>If re-populating a non-{@code List} collection fails part-way, the failure propagates and the original
+     * content is not restored: the collection keeps only the elements re-added before the failure, which may be none.</p>
      *
      * <p><b>Note:</b> This method is marked as {@code @Beta} and may be subject to change in future versions.</p>
      *
@@ -31758,10 +32782,16 @@ sealed class CommonUtil permits N {
         } else if (c instanceof SortedSet) {
             // its comparator fixes the iteration order: clear() + addAll() could only restore the same order
         } else {
-            final Object[] snapshot = c.toArray();
-            final Object[] tmp = snapshot.clone();
-            shuffle(tmp);
-            replaceElements(c, tmp, snapshot);
+            final Object[] elements = c.toArray();
+
+            if (elements.length < 2) {
+                return;
+            }
+
+            final Object probe = elements[0];
+            shuffle(elements);
+            // Deliberately no rollback: if re-populating fails part-way, c is not restored to its original content.
+            replaceElements(c, elements, probe);
         }
     }
 
@@ -31782,9 +32812,8 @@ sealed class CommonUtil permits N {
      * {@code entrySet()} view, which supports {@code clear()} but not {@code add} - throws
      * {@code UnsupportedOperationException} before anything is removed, so the backing map is left unchanged.</p>
      *
-     * <p>If re-populating a non-{@code List} collection fails part-way, the original content is restored on a
-     * best-effort basis before the original failure propagates. If restoration also fails, the collection may be
-     * empty or partially restored; a distinct restoration failure is attached as a suppressed exception.</p>
+     * <p>If re-populating a non-{@code List} collection fails part-way, the failure propagates and the original
+     * content is not restored: the collection keeps only the elements re-added before the failure, which may be none.</p>
      *
      * <p><b>Note:</b> This method is marked as {@code @Beta} and may be subject to change in future versions.</p>
      *
@@ -31823,10 +32852,16 @@ sealed class CommonUtil permits N {
         } else if (c instanceof SortedSet) {
             // its comparator fixes the iteration order: clear() + addAll() could only restore the same order
         } else {
-            final Object[] snapshot = c.toArray();
-            final Object[] tmp = snapshot.clone();
-            shuffle(tmp, random);
-            replaceElements(c, tmp, snapshot);
+            final Object[] elements = c.toArray();
+
+            if (elements.length < 2) {
+                return;
+            }
+
+            final Object probe = elements[0];
+            shuffle(elements, random);
+            // Deliberately no rollback: if re-populating fails part-way, c is not restored to its original content.
+            replaceElements(c, elements, probe);
         }
     }
 
@@ -32100,11 +33135,11 @@ sealed class CommonUtil permits N {
      * }</pre>
      *
      * @param <T> the type of the elements in the pair
-     * @param pair the pair whose elements are to be swapped
+     * @param pair the pair whose elements are to be swapped (a {@code null} reference is passed directly to {@code predicate})
      * @param predicate the predicate to determine if the elements should be swapped
      * @return {@code true} if the left and right elements are swapped, otherwise {@code false}
      * @throws IllegalArgumentException if {@code predicate} is {@code null}.
-     * @throws NullPointerException if {@code pair} is null and {@code predicate} returns true for it
+     * @throws NullPointerException if {@code pair} is {@code null} and either {@code predicate} does not accept {@code null} or {@code predicate} returns {@code true}
      * @see #swap(Pair)
      * @see Pair#copy()
      */
@@ -32163,11 +33198,11 @@ sealed class CommonUtil permits N {
      *
      * @param <T> the type of the left and right elements in the triple
      * @param <M> the type of the middle element in the triple
-     * @param triple the triple whose elements are to be swapped
+     * @param triple the triple whose elements are to be swapped (a {@code null} reference is passed directly to {@code predicate})
      * @param predicate the predicate to determine if the elements should be swapped
      * @return {@code true} if the left and right elements are swapped, otherwise {@code false}
      * @throws IllegalArgumentException if {@code predicate} is {@code null}.
-     * @throws NullPointerException if {@code triple} is null and {@code predicate} returns true for it
+     * @throws NullPointerException if {@code triple} is {@code null} and either {@code predicate} does not accept {@code null} or {@code predicate} returns {@code true}
      * @see #swap(Triple)
      * @see Triple#copy()
      */
@@ -32220,7 +33255,8 @@ sealed class CommonUtil permits N {
      * @param fromIndex the index to start filling (inclusive)
      * @param toIndex the index to stop filling (exclusive)
      * @param value the boolean value to fill the array with
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see Arrays#fill(boolean[], int, int, boolean)
      */
     public static void fill(final boolean[] a, final int fromIndex, final int toIndex, final boolean value) throws IndexOutOfBoundsException {
@@ -32267,7 +33303,8 @@ sealed class CommonUtil permits N {
      * @param fromIndex the index to start filling (inclusive)
      * @param toIndex the index to stop filling (exclusive)
      * @param value the char value to fill the array with
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see Arrays#fill(char[], int, int, char)
      */
     public static void fill(final char[] a, final int fromIndex, final int toIndex, final char value) throws IndexOutOfBoundsException {
@@ -32314,7 +33351,8 @@ sealed class CommonUtil permits N {
      * @param fromIndex the index to start filling (inclusive)
      * @param toIndex the index to stop filling (exclusive)
      * @param value the byte value to fill the array with
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see Arrays#fill(byte[], int, int, byte)
      */
     public static void fill(final byte[] a, final int fromIndex, final int toIndex, final byte value) throws IndexOutOfBoundsException {
@@ -32361,7 +33399,8 @@ sealed class CommonUtil permits N {
      * @param fromIndex the index to start filling (inclusive)
      * @param toIndex the index to stop filling (exclusive)
      * @param value the short value to fill the array with
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see Arrays#fill(short[], int, int, short)
      */
     public static void fill(final short[] a, final int fromIndex, final int toIndex, final short value) throws IndexOutOfBoundsException {
@@ -32408,7 +33447,8 @@ sealed class CommonUtil permits N {
      * @param fromIndex the index to start filling (inclusive)
      * @param toIndex the index to stop filling (exclusive)
      * @param value the int value to fill the array with
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see Arrays#fill(int[], int, int, int)
      */
     public static void fill(final int[] a, final int fromIndex, final int toIndex, final int value) throws IndexOutOfBoundsException {
@@ -32455,7 +33495,8 @@ sealed class CommonUtil permits N {
      * @param fromIndex the index to start filling (inclusive)
      * @param toIndex the index to stop filling (exclusive)
      * @param value the long value to fill the array with
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see Arrays#fill(long[], int, int, long)
      */
     public static void fill(final long[] a, final int fromIndex, final int toIndex, final long value) throws IndexOutOfBoundsException {
@@ -32502,7 +33543,8 @@ sealed class CommonUtil permits N {
      * @param fromIndex the index to start filling (inclusive)
      * @param toIndex the index to stop filling (exclusive)
      * @param value the float value to fill the array with
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see Arrays#fill(float[], int, int, float)
      */
     public static void fill(final float[] a, final int fromIndex, final int toIndex, final float value) throws IndexOutOfBoundsException {
@@ -32549,7 +33591,8 @@ sealed class CommonUtil permits N {
      * @param fromIndex the index to start filling (inclusive)
      * @param toIndex the index to stop filling (exclusive)
      * @param value the double value to fill the array with
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @see Arrays#fill(double[], int, int, double)
      */
     public static void fill(final double[] a, final int fromIndex, final int toIndex, final double value) throws IndexOutOfBoundsException {
@@ -32605,7 +33648,8 @@ sealed class CommonUtil permits N {
      * @param fromIndex the index to start filling (inclusive)
      * @param toIndex the index to stop filling (exclusive)
      * @param value the Object value to fill the array with
-     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex}
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} or {@code fromIndex > toIndex},
+     *         treating a {@code null} array as length zero
      * @throws ArrayStoreException if at least one element is assigned and {@code value} is incompatible with the runtime component type of {@code a}
      * @see Arrays#fill(Object[], int, int, Object)
      * @see Iterables#fill(Object[], Supplier)
@@ -32660,7 +33704,9 @@ sealed class CommonUtil permits N {
      *
      * <p><b>&#9888;&#65039; Warning - this method GROWS the list.</b> Unlike the array {@code fill(...,fromIndex,toIndex,...)}
      * overloads (which throw {@code IndexOutOfBoundsException} when {@code toIndex} exceeds the array length), this
-     * List overload silently extends the list so it reaches {@code toIndex}. Moreover, if {@code fromIndex} is greater
+     * List overload silently extends the list so it reaches {@code toIndex} whenever {@code size < toIndex}
+     * (including when {@code fromIndex == toIndex} and {@code fromIndex > size}, padding the gap with {@code null}s);
+     * an empty range within the current size ({@code fromIndex == toIndex && fromIndex <= size}) is a no-op. Moreover, if {@code fromIndex} is greater
      * than the current size, the gap {@code [size, fromIndex)} is padded with {@code null} elements (NOT with
      * {@code value}); only the range {@code [fromIndex, toIndex)} is filled with {@code value}. If you do not want the
      * list to grow, use {@link #fill(List, Object)} (which fills only the existing {@code [0, size)} range).
@@ -32674,7 +33720,7 @@ sealed class CommonUtil permits N {
      * N.fill(list, 3, 5, "z"); // list is now [a, null, null, z, z]
      * }</pre>
      *
-     * <p>Large ranges in sequential lists use a list iterator, including when filling grows the list. When the list must grow,
+     * <p>Larger sequential lists use a list iterator, including when filling grows the list. When the list must grow,
      * the new elements are appended before any existing element is overwritten, so a list that cannot grow (such as
      * {@code Arrays.asList(..)}) throws {@code UnsupportedOperationException} with its content unchanged.</p>
      *
@@ -32705,7 +33751,15 @@ sealed class CommonUtil permits N {
 
         final int size = list.size();
 
+        if (fromIndex == toIndex && size >= fromIndex) {
+            return;
+        }
+
         if (size < toIndex) {
+            if (list.getClass() == ArrayList.class) {
+                ((ArrayList<?>) list).ensureCapacity(toIndex);
+            }
+
             // Grow first, then overwrite [fromIndex, size): a list that cannot grow (e.g. Arrays.asList) then fails on the
             // first add() before any existing element has been changed.
             for (int i = size; i < fromIndex; i++) {
@@ -32721,7 +33775,7 @@ sealed class CommonUtil permits N {
                 fill(list, fromIndex, size, value);
             }
         } else {
-            if (toIndex - fromIndex < FILL_THRESHOLD || list instanceof RandomAccess) {
+            if (toIndex - fromIndex == 1 || size < FILL_THRESHOLD || list instanceof RandomAccess) {
                 for (int i = fromIndex; i < toIndex; i++) {
                     list.set(i, value);
                 }
@@ -32765,22 +33819,14 @@ sealed class CommonUtil permits N {
      * @see Strings#padStart(String, int)
      * @see Strings#padStart(String, int, char)
      */
-    @SuppressWarnings("rawtypes")
     public static <T> boolean padLeft(final List<T> list, final int minSize, final T objToAdd) throws IllegalArgumentException, UnsupportedOperationException {
         checkArgNotNull(list, cs.list);
         checkArgNotNegative(minSize, cs.minSize);
 
-        final int size = size(list);
+        final int size = list.size();
 
         if (size < minSize) {
-            final int elementCountToAdd = minSize - size;
-            final Object[] a = new Object[elementCountToAdd];
-
-            if (objToAdd != null) {
-                fill(a, objToAdd);
-            }
-
-            list.addAll(0, (List) Arrays.asList(a));
+            list.addAll(0, Collections.nCopies(minSize - size, objToAdd));
 
             return true;
         }
@@ -32790,6 +33836,7 @@ sealed class CommonUtil permits N {
 
     /**
      * Appends the provided object to the end of the list until the list has at least the specified minimum size.
+     * For a {@link CopyOnWriteArrayList}, the padding is appended in one bulk operation.
      *
      * <p>This is the {@code List} analog of {@link Strings#padEnd(String, int)}; note the deliberate naming
      * difference between the two families - {@code pad{Left,Right}} for lists/collections vs {@code pad{Start,End}}
@@ -32822,10 +33869,18 @@ sealed class CommonUtil permits N {
         checkArgNotNull(list, cs.list);
         checkArgNotNegative(minSize, cs.minSize);
 
-        final int size = size(list);
+        final int size = list.size();
 
         if (size < minSize) {
             final int elementCountToAdd = minSize - size;
+            if (list instanceof CopyOnWriteArrayList<?>) {
+                // Separate appends would copy the growing backing array once per padding element.
+                return list.addAll(Collections.nCopies(elementCountToAdd, objToAdd));
+            }
+
+            if (list.getClass() == ArrayList.class) {
+                ((ArrayList<T>) list).ensureCapacity(minSize);
+            }
 
             for (int i = 0; i < elementCountToAdd; i++) {
                 list.add(objToAdd);
@@ -32859,8 +33914,16 @@ sealed class CommonUtil permits N {
     public static <T> List<T> repeat(final T value, final int n) throws IllegalArgumentException {
         checkArgNotNegative(n, cs.n);
 
+        if (n == 0) {
+            return new ArrayList<>(0);
+        }
+
         final List<T> res = new ArrayList<>(n);
-        fill(res, 0, n, value);
+
+        for (int i = 0; i < n; i++) {
+            res.add(value);
+        }
+
         return res;
     }
 
@@ -32877,7 +33940,7 @@ sealed class CommonUtil permits N {
      * @param c the collection whose elements are to be repeated; may be {@code null} or empty
      * @param n the number of times to repeat the elements; must not be negative
      * @return a list containing the repeated elements; an empty list if {@code n == 0} or the collection is {@code null} or empty
-     * @throws IllegalArgumentException if the specified number of repetitions is negative.
+     * @throws IllegalArgumentException if the specified number of repetitions is negative, or if {@code (long) c.size() * n > Integer.MAX_VALUE}.
      * @see Iterators#repeatElements(Iterable, long)
      */
     public static <T> List<T> repeatElements(final Collection<? extends T> c, final int n) throws IllegalArgumentException {
@@ -32887,7 +33950,12 @@ sealed class CommonUtil permits N {
             return new ArrayList<>();
         }
 
-        final List<T> result = new ArrayList<>((int) Math.min((long) c.size() * n, Integer.MAX_VALUE));
+        final long totalSize = (long) c.size() * n;
+        checkArgument(totalSize <= Integer.MAX_VALUE, "The resulting list size (%s * %s = %s) exceeds Integer.MAX_VALUE", c.size(), n, totalSize);
+
+        // Owner decision 2026-11-28 (do not change): r162 behaviour. A collection whose size() disagrees with its iterator
+        // (modified during the call) is unsupported caller misuse (input-stability contract); guards for it were rolled back.
+        final List<T> result = new ArrayList<>((int) totalSize);
 
         for (final T e : c) {
             for (int i = 0; i < n; i++) {
@@ -32926,6 +33994,8 @@ sealed class CommonUtil permits N {
         final int n = size / c.size();
         int mod = size % c.size();
 
+        // Owner decision 2026-11-28 (do not change): r162 behaviour. A collection whose size() disagrees with its iterator
+        // (modified during the call) is unsupported caller misuse (input-stability contract); guards for it were rolled back.
         final List<T> result = new ArrayList<>(size);
 
         for (final T e : c) {
@@ -32954,7 +34024,7 @@ sealed class CommonUtil permits N {
      * @param c the collection whose elements are to be repeated; may be {@code null} or empty
      * @param n the number of times to repeat the elements; must not be negative
      * @return a list containing the repeated elements; an empty list if {@code n == 0} or the collection is {@code null} or empty
-     * @throws IllegalArgumentException if the specified number of repetitions is negative.
+     * @throws IllegalArgumentException if the specified number of repetitions is negative, or if {@code (long) c.size() * n > Integer.MAX_VALUE}.
      * @see Iterators#cycle(Iterable, long)
      */
     public static <T> List<T> cycle(final Collection<? extends T> c, final int n) throws IllegalArgumentException {
@@ -32964,10 +34034,39 @@ sealed class CommonUtil permits N {
             return new ArrayList<>();
         }
 
-        final List<T> result = new ArrayList<>((int) Math.min((long) c.size() * n, Integer.MAX_VALUE));
+        final int cSize = c.size();
+        final long totalSize = (long) cSize * n;
 
-        for (int i = 0; i < n; i++) {
-            result.addAll(c);
+        if (totalSize > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException(format("The resulting list size (%s * %s = %s) exceeds Integer.MAX_VALUE", cSize, n, totalSize));
+        }
+
+        final ArrayList<T> result = new ArrayList<>((int) totalSize);
+
+        for (final T e : c) {
+            result.add(e);
+        }
+
+        final int cycleLen = result.size();
+
+        if (cycleLen == 0) {
+            return result;
+        }
+
+        if (cycleLen > cSize) {
+            final long actualTotalSize = (long) cycleLen * n;
+
+            if (actualTotalSize > Integer.MAX_VALUE) {
+                throw new IllegalArgumentException(format("The resulting list size (%s * %s = %s) exceeds Integer.MAX_VALUE", cycleLen, n, actualTotalSize));
+            }
+
+            result.ensureCapacity((int) actualTotalSize);
+        }
+
+        for (int i = 1; i < n; i++) {
+            for (int j = 0; j < cycleLen; j++) {
+                result.add(result.get(j));
+            }
         }
 
         return result;
@@ -32992,23 +34091,31 @@ sealed class CommonUtil permits N {
      */
     public static <T> List<T> cycleToSize(final Collection<? extends T> c, final int size) throws IllegalArgumentException {
         checkArgNotNegative(size, cs.size);
-        checkArgument(size == 0 || notEmpty(c), "Collection cannot be empty or null when size > 0");
 
-        if (size == 0 || isEmpty(c)) {
+        if (size == 0) {
             return new ArrayList<>();
         }
 
+        checkArgument(notEmpty(c), "Collection cannot be empty or null when size > 0");
+
         final List<T> result = new ArrayList<>(size);
 
-        while (result.size() < size) {
-            if (c.size() <= size - result.size()) {
-                result.addAll(c);
-            } else {
-                final Iterator<? extends T> iter = c.iterator();
+        for (final T e : c) {
+            result.add(e);
 
-                for (int i = 0, cnt = size - result.size(); i < cnt; i++) {
-                    result.add(iter.next());
-                }
+            if (result.size() == size) {
+                return result;
+            }
+        }
+
+        final int cycleLen = result.size();
+        checkArgument(cycleLen > 0, "Collection cannot be empty or null when size > 0");
+
+        for (int i = cycleLen, j = 0; i < size; i++) {
+            result.add(result.get(j));
+
+            if (++j == cycleLen) {
+                j = 0;
             }
         }
 
@@ -33806,7 +34913,8 @@ sealed class CommonUtil permits N {
      * @param newLength the length of the copy to be returned
      * @param newType the class of the copy to be returned
      * @return a new array containing a copy of the original array
-     * @throws IllegalArgumentException if {@code newLength} is negative or {@code newType} is {@code null}.
+     * @throws IllegalArgumentException if {@code newLength} is negative, or {@code newType} is {@code null} or not an array class of reference elements
+     *         (possible only through a raw {@code Class}).
      * @throws ArrayStoreException if a copied element is incompatible with the component type of {@code newType}
      * @see Arrays#copyOf(Object[], int, Class)
      */
@@ -33814,9 +34922,10 @@ sealed class CommonUtil permits N {
             throws IllegalArgumentException, ArrayStoreException {
         checkArgNotNegative(newLength, cs.newLength);
         checkArgNotNull(newType, cs.newType);
+        checkArgument(Object[].class.isAssignableFrom(newType), "'newType' must be an array class of reference elements: %s", newType);
 
         final T[] copy = Object[].class.equals(newType) ? (T[]) new Object[newLength] : (T[]) newArray(newType.getComponentType(), newLength);
-        final int originalLength = original == null ? 0 : Array.getLength(original);
+        final int originalLength = original == null ? 0 : original.length;
 
         if (originalLength > 0) {
             copy(original, 0, copy, 0, Math.min(originalLength, newLength));
@@ -33884,10 +34993,8 @@ sealed class CommonUtil permits N {
      * @param step the interval between elements to be copied
      * @return a new boolean array containing the specified range from the original array
      * @throws IllegalArgumentException if {@code original} is {@code null}, or {@code step} is zero.
-     * @throws IndexOutOfBoundsException if the resolved range end points fall outside {@code [0, original.length]} (note that for a negative {@code
-     *         step}, {@code fromIndex} may legally be greater than {@code toIndex}), or if {@code step} is negative and {@code fromIndex} is not a
-     *         valid element index ({@code fromIndex >= original.length}) for a non-empty result; the sentinel {@code toIndex == -1} (with any {@code fromIndex}
-     *         in range for a negative {@code step}, or with {@code fromIndex == -1} as an empty range for any non-zero {@code step}) is accepted
+     * @throws IndexOutOfBoundsException if {@code fromIndex < -1} (or {@code fromIndex == -1} when {@code toIndex != -1}), {@code toIndex < -1},
+     *         {@code Math.max(fromIndex, toIndex) > original.length}, or {@code fromIndex > toIndex && step < 0 && fromIndex >= original.length}
      * @see #copyOfRange(int[], int, int, int)
      */
     public static boolean[] copyOfRange(final boolean[] original, int fromIndex, final int toIndex, final int step)
@@ -33983,10 +35090,8 @@ sealed class CommonUtil permits N {
      * @param step the interval between elements to be copied
      * @return a new char array containing the specified range from the original array
      * @throws IllegalArgumentException if {@code original} is {@code null}, or {@code step} is zero.
-     * @throws IndexOutOfBoundsException if the resolved range end points fall outside {@code [0, original.length]} (note that for a negative {@code
-     *         step}, {@code fromIndex} may legally be greater than {@code toIndex}), or if {@code step} is negative and {@code fromIndex} is not a
-     *         valid element index ({@code fromIndex >= original.length}) for a non-empty result; the sentinel {@code toIndex == -1} (with any {@code fromIndex}
-     *         in range for a negative {@code step}, or with {@code fromIndex == -1} as an empty range for any non-zero {@code step}) is accepted
+     * @throws IndexOutOfBoundsException if {@code fromIndex < -1} (or {@code fromIndex == -1} when {@code toIndex != -1}), {@code toIndex < -1},
+     *         {@code Math.max(fromIndex, toIndex) > original.length}, or {@code fromIndex > toIndex && step < 0 && fromIndex >= original.length}
      * @see #copyOfRange(int[], int, int, int)
      */
     public static char[] copyOfRange(final char[] original, int fromIndex, final int toIndex, final int step)
@@ -34082,10 +35187,8 @@ sealed class CommonUtil permits N {
      * @param step the interval between elements to be copied
      * @return a new byte array containing the specified range from the original array
      * @throws IllegalArgumentException if {@code original} is {@code null}, or {@code step} is zero.
-     * @throws IndexOutOfBoundsException if the resolved range end points fall outside {@code [0, original.length]} (note that for a negative {@code
-     *         step}, {@code fromIndex} may legally be greater than {@code toIndex}), or if {@code step} is negative and {@code fromIndex} is not a
-     *         valid element index ({@code fromIndex >= original.length}) for a non-empty result; the sentinel {@code toIndex == -1} (with any {@code fromIndex}
-     *         in range for a negative {@code step}, or with {@code fromIndex == -1} as an empty range for any non-zero {@code step}) is accepted
+     * @throws IndexOutOfBoundsException if {@code fromIndex < -1} (or {@code fromIndex == -1} when {@code toIndex != -1}), {@code toIndex < -1},
+     *         {@code Math.max(fromIndex, toIndex) > original.length}, or {@code fromIndex > toIndex && step < 0 && fromIndex >= original.length}
      * @see #copyOfRange(int[], int, int, int)
      */
     public static byte[] copyOfRange(final byte[] original, int fromIndex, final int toIndex, final int step)
@@ -34182,10 +35285,8 @@ sealed class CommonUtil permits N {
      * @param step the interval between elements to be copied
      * @return a new short array containing the specified range from the original array
      * @throws IllegalArgumentException if {@code original} is {@code null}, or {@code step} is zero.
-     * @throws IndexOutOfBoundsException if the resolved range end points fall outside {@code [0, original.length]} (note that for a negative {@code
-     *         step}, {@code fromIndex} may legally be greater than {@code toIndex}), or if {@code step} is negative and {@code fromIndex} is not a
-     *         valid element index ({@code fromIndex >= original.length}) for a non-empty result; the sentinel {@code toIndex == -1} (with any {@code fromIndex}
-     *         in range for a negative {@code step}, or with {@code fromIndex == -1} as an empty range for any non-zero {@code step}) is accepted
+     * @throws IndexOutOfBoundsException if {@code fromIndex < -1} (or {@code fromIndex == -1} when {@code toIndex != -1}), {@code toIndex < -1},
+     *         {@code Math.max(fromIndex, toIndex) > original.length}, or {@code fromIndex > toIndex && step < 0 && fromIndex >= original.length}
      * @see #copyOfRange(int[], int, int, int)
      */
     public static short[] copyOfRange(final short[] original, int fromIndex, final int toIndex, final int step)
@@ -34281,9 +35382,8 @@ sealed class CommonUtil permits N {
      * @param step the interval between elements to be copied
      * @return a new int array containing the specified range from the original array
      * @throws IllegalArgumentException if {@code original} is {@code null}, or {@code step} is zero.
-     * @throws IndexOutOfBoundsException if the resolved range end points fall outside {@code [0, original.length]}, or if {@code step} is negative
-     *         and {@code fromIndex} is not a valid element index ({@code fromIndex >= original.length}) for a non-empty result; the sentinel {@code toIndex == -1} (with any {@code fromIndex}
-     *         in range for a negative {@code step}, or with {@code fromIndex == -1} as an empty range for any non-zero {@code step}) is accepted
+     * @throws IndexOutOfBoundsException if {@code fromIndex < -1} (or {@code fromIndex == -1} when {@code toIndex != -1}), {@code toIndex < -1},
+     *         {@code Math.max(fromIndex, toIndex) > original.length}, or {@code fromIndex > toIndex && step < 0 && fromIndex >= original.length}
      */
     public static int[] copyOfRange(final int[] original, int fromIndex, final int toIndex, final int step)
             throws IllegalArgumentException, IndexOutOfBoundsException {
@@ -34378,10 +35478,8 @@ sealed class CommonUtil permits N {
      * @param step the interval between elements to be copied
      * @return a new long array containing the specified range from the original array
      * @throws IllegalArgumentException if {@code original} is {@code null}, or {@code step} is zero.
-     * @throws IndexOutOfBoundsException if the resolved range end points fall outside {@code [0, original.length]} (note that for a negative {@code
-     *         step}, {@code fromIndex} may legally be greater than {@code toIndex}), or if {@code step} is negative and {@code fromIndex} is not a
-     *         valid element index ({@code fromIndex >= original.length}) for a non-empty result; the sentinel {@code toIndex == -1} (with any {@code fromIndex}
-     *         in range for a negative {@code step}, or with {@code fromIndex == -1} as an empty range for any non-zero {@code step}) is accepted
+     * @throws IndexOutOfBoundsException if {@code fromIndex < -1} (or {@code fromIndex == -1} when {@code toIndex != -1}), {@code toIndex < -1},
+     *         {@code Math.max(fromIndex, toIndex) > original.length}, or {@code fromIndex > toIndex && step < 0 && fromIndex >= original.length}
      * @see #copyOfRange(int[], int, int, int)
      */
     public static long[] copyOfRange(final long[] original, int fromIndex, final int toIndex, final int step)
@@ -34478,10 +35576,8 @@ sealed class CommonUtil permits N {
      * @param step the interval between elements to be copied
      * @return a new float array containing the specified range from the original array
      * @throws IllegalArgumentException if {@code original} is {@code null}, or {@code step} is zero.
-     * @throws IndexOutOfBoundsException if the resolved range end points fall outside {@code [0, original.length]} (note that for a negative {@code
-     *         step}, {@code fromIndex} may legally be greater than {@code toIndex}), or if {@code step} is negative and {@code fromIndex} is not a
-     *         valid element index ({@code fromIndex >= original.length}) for a non-empty result; the sentinel {@code toIndex == -1} (with any {@code fromIndex}
-     *         in range for a negative {@code step}, or with {@code fromIndex == -1} as an empty range for any non-zero {@code step}) is accepted
+     * @throws IndexOutOfBoundsException if {@code fromIndex < -1} (or {@code fromIndex == -1} when {@code toIndex != -1}), {@code toIndex < -1},
+     *         {@code Math.max(fromIndex, toIndex) > original.length}, or {@code fromIndex > toIndex && step < 0 && fromIndex >= original.length}
      * @see #copyOfRange(int[], int, int, int)
      */
     public static float[] copyOfRange(final float[] original, int fromIndex, final int toIndex, final int step)
@@ -34578,10 +35674,8 @@ sealed class CommonUtil permits N {
      * @param step the interval between elements to be copied
      * @return a new double array containing the specified range from the original array
      * @throws IllegalArgumentException if {@code original} is {@code null}, or {@code step} is zero.
-     * @throws IndexOutOfBoundsException if the resolved range end points fall outside {@code [0, original.length]} (note that for a negative {@code
-     *         step}, {@code fromIndex} may legally be greater than {@code toIndex}), or if {@code step} is negative and {@code fromIndex} is not a
-     *         valid element index ({@code fromIndex >= original.length}) for a non-empty result; the sentinel {@code toIndex == -1} (with any {@code fromIndex}
-     *         in range for a negative {@code step}, or with {@code fromIndex == -1} as an empty range for any non-zero {@code step}) is accepted
+     * @throws IndexOutOfBoundsException if {@code fromIndex < -1} (or {@code fromIndex == -1} when {@code toIndex != -1}), {@code toIndex < -1},
+     *         {@code Math.max(fromIndex, toIndex) > original.length}, or {@code fromIndex > toIndex && step < 0 && fromIndex >= original.length}
      * @see #copyOfRange(int[], int, int, int)
      */
     public static double[] copyOfRange(final double[] original, int fromIndex, final int toIndex, final int step)
@@ -34676,10 +35770,8 @@ sealed class CommonUtil permits N {
      * @param step the interval between elements to be copied
      * @return a new array containing the specified range from the original array
      * @throws IllegalArgumentException if {@code original} is {@code null}, or {@code step} is zero.
-     * @throws IndexOutOfBoundsException if the resolved range end points fall outside {@code [0, original.length]} (note that for a negative {@code
-     *         step}, {@code fromIndex} may legally be greater than {@code toIndex}), or if {@code step} is negative and {@code fromIndex} is not a
-     *         valid element index ({@code fromIndex >= original.length}) for a non-empty result; the sentinel {@code toIndex == -1} (with any {@code fromIndex}
-     *         in range for a negative {@code step}, or with {@code fromIndex == -1} as an empty range for any non-zero {@code step}) is accepted
+     * @throws IndexOutOfBoundsException if {@code fromIndex < -1} (or {@code fromIndex == -1} when {@code toIndex != -1}), {@code toIndex < -1},
+     *         {@code Math.max(fromIndex, toIndex) > original.length}, or {@code fromIndex > toIndex && step < 0 && fromIndex >= original.length}
      * @see #copyOfRange(int[], int, int, int)
      */
     public static <T> T[] copyOfRange(final T[] original, final int fromIndex, final int toIndex, final int step)
@@ -34705,7 +35797,7 @@ sealed class CommonUtil permits N {
      * @param newType the class of the new array
      * @return a new array containing the specified range from the original array
      * @throws IllegalArgumentException if {@code original} is {@code null}, or if, after the range is validated, {@code newType} is {@code null} or
-     *         not an array class (possible only through a raw {@code Class})
+     *         not an array class of reference elements (possible only through a raw {@code Class})
      * @throws IndexOutOfBoundsException if fromIndex is negative or larger than toIndex, or toIndex is larger than the length of array
      * @throws ArrayStoreException if a copied element is incompatible with the component type of {@code newType}
      * @see Arrays#copyOfRange(Object[], int, int, Class)
@@ -34715,7 +35807,7 @@ sealed class CommonUtil permits N {
         checkArgNotNull(original, cs.original);
         checkFromToIndex(fromIndex, toIndex, original.length);
         checkArgNotNull(newType, cs.newType);
-        checkArgument(newType.isArray(), "'newType' must be an array class: %s", newType);
+        checkArgument(Object[].class.isAssignableFrom(newType), "'newType' must be an array class of reference elements: %s", newType);
 
         final int newLength = toIndex - fromIndex;
         final T[] copy = Object[].class.equals(newType) ? (T[]) new Object[newLength] : (T[]) newArray(newType.getComponentType(), newLength);
@@ -34751,11 +35843,9 @@ sealed class CommonUtil permits N {
      * @param newType the class of the new array
      * @return a new array containing the specified range from the original array
      * @throws IllegalArgumentException if {@code original} is {@code null}, or, after the range is validated, {@code step} is zero or {@code newType} is {@code null}
-     *         or not an array class (possible only through a raw {@code Class})
-     * @throws IndexOutOfBoundsException if the resolved range end points fall outside {@code [0, original.length]} (note that for a negative {@code
-     *         step}, {@code fromIndex} may legally be greater than {@code toIndex}), or if {@code step} is negative and {@code fromIndex} is not a
-     *         valid element index ({@code fromIndex >= original.length}) for a non-empty result; the sentinel {@code toIndex == -1} (with any {@code fromIndex}
-     *         in range for a negative {@code step}, or with {@code fromIndex == -1} as an empty range for any non-zero {@code step}) is accepted
+     *         or not an array class of reference elements (possible only through a raw {@code Class})
+     * @throws IndexOutOfBoundsException if {@code fromIndex < -1} (or {@code fromIndex == -1} when {@code toIndex != -1}), {@code toIndex < -1},
+     *         {@code Math.max(fromIndex, toIndex) > original.length}, or {@code fromIndex > toIndex && step < 0 && fromIndex >= original.length}
      * @throws ArrayStoreException if a copied element is incompatible with the component type of {@code newType}
      * @see #copyOfRange(int[], int, int, int)
      */
@@ -34769,7 +35859,7 @@ sealed class CommonUtil permits N {
         }
 
         checkArgNotNull(newType, cs.newType);
-        checkArgument(newType.isArray(), "'newType' must be an array class: %s", newType);
+        checkArgument(Object[].class.isAssignableFrom(newType), "'newType' must be an array class of reference elements: %s", newType);
 
         if (fromIndex == toIndex || fromIndex < toIndex != step > 0) {
             return Object[].class.equals(newType) ? (T[]) new Object[0] : (T[]) newArray(newType.getComponentType(), 0);
@@ -34817,10 +35907,33 @@ sealed class CommonUtil permits N {
     public static <T> List<T> copyOfRange(final List<T> c, final int fromIndex, final int toIndex) throws IllegalArgumentException, IndexOutOfBoundsException {
         checkArgNotNull(c, cs.c);
 
-        checkFromToIndex(fromIndex, toIndex, c.size());
+        final int size = c.size();
+        checkFromToIndex(fromIndex, toIndex, size);
 
-        final List<T> result = new ArrayList<>(toIndex - fromIndex);
-        result.addAll(c.subList(fromIndex, toIndex));
+        final int len = toIndex - fromIndex;
+
+        if (len == 0) {
+            return new ArrayList<>();
+        }
+
+        if (fromIndex == 0 && toIndex == size && c.getClass() == ArrayList.class) {
+            return new ArrayList<>(c);
+        }
+
+        final List<T> result = new ArrayList<>(len);
+
+        if (InternalUtil.isIndexReadable(c)) {
+            for (int i = fromIndex; i < toIndex; i++) {
+                result.add(c.get(i));
+            }
+        } else {
+            final ListIterator<T> iter = c.listIterator(fromIndex);
+
+            for (int i = 0; i < len; i++) {
+                result.add(iter.next());
+            }
+        }
+
         return result;
     }
 
@@ -34851,16 +35964,15 @@ sealed class CommonUtil permits N {
      * @param step the interval between elements to be copied
      * @return a new list containing the specified range from the original list
      * @throws IllegalArgumentException if {@code c} is {@code null}, or {@code step} is zero.
-     * @throws IndexOutOfBoundsException if the resolved range end points fall outside {@code [0, c.size()]} (note that for a negative {@code step},
-     *         {@code fromIndex} may legally be greater than {@code toIndex}), or if {@code step} is negative and {@code fromIndex} is not a valid
-     *         element index ({@code fromIndex >= c.size()}) for a non-empty result; the sentinel {@code toIndex == -1} (with any {@code fromIndex}
-     *         in range for a negative {@code step}, or with {@code fromIndex == -1} as an empty range for any non-zero {@code step}) is accepted
+     * @throws IndexOutOfBoundsException if {@code fromIndex < -1} (or {@code fromIndex == -1} when {@code toIndex != -1}), {@code toIndex < -1},
+     *         {@code Math.max(fromIndex, toIndex) > c.size()}, or {@code fromIndex > toIndex && step < 0 && fromIndex >= c.size()}
      * @see #copyOfRange(int[], int, int, int)
      */
     public static <T> List<T> copyOfRange(final List<T> c, int fromIndex, final int toIndex, final int step)
             throws IllegalArgumentException, IndexOutOfBoundsException {
         checkArgNotNull(c, cs.c);
-        checkFromToIndex(fromIndex < toIndex ? fromIndex : (toIndex == -1 ? 0 : toIndex), Math.max(fromIndex, toIndex == -1 ? 0 : toIndex), c.size());
+        final int size = c.size();
+        checkFromToIndex(fromIndex < toIndex ? fromIndex : (toIndex == -1 ? 0 : toIndex), Math.max(fromIndex, toIndex == -1 ? 0 : toIndex), size);
 
         if (step == 0) {
             throw new IllegalArgumentException("The input parameter 'step' cannot be zero");
@@ -34883,6 +35995,8 @@ sealed class CommonUtil permits N {
         }
 
         final int len = (toIndex - fromIndex) / step + ((toIndex - fromIndex) % step == 0 ? 0 : 1);
+        // Owner decision 2026-11-28 (do not change): r162 behaviour - index any RandomAccess list. A collection modified during
+        // the call is unsupported caller misuse (input-stability contract): no allow-list switch or shrink handling here (rolled back).
         List<T> result = null;
 
         if (c instanceof RandomAccess) {
@@ -34980,10 +36094,9 @@ sealed class CommonUtil permits N {
      * @param step the interval between characters to be copied
      * @return the specified substring; a {@code null} string is treated exactly like {@code ""}, so it only accepts an empty range
      *         (such as {@code (0, 0)} or {@code (-1, -1)}) and then returns {@code ""}
-     * @throws IndexOutOfBoundsException if the resolved range end points fall outside {@code [0, str.length()]} (note that for a negative {@code
-     *         step}, {@code fromIndex} may legally be greater than {@code toIndex}), or if {@code step} is negative and {@code fromIndex} is not a
-     *         valid element index ({@code fromIndex >= str.length()}) for a non-empty result; the sentinel {@code toIndex == -1} (with any {@code fromIndex}
-     *         in range for a negative {@code step}, or with {@code fromIndex == -1} as an empty range for any non-zero {@code step}) is accepted
+     * @throws IndexOutOfBoundsException if {@code fromIndex < -1} (or {@code fromIndex == -1} when {@code toIndex != -1}), {@code toIndex < -1},
+     *         {@code Math.max(fromIndex, toIndex) > len}, or {@code fromIndex > toIndex && step < 0 && fromIndex >= len}, where {@code len} is
+     *         {@code str == null ? 0 : str.length()}
      * @throws IllegalArgumentException if {@code step} is zero.
      * @see #copyOfRange(int[], int, int, int)
      */
@@ -37318,17 +38431,8 @@ sealed class CommonUtil permits N {
             return;
         }
 
-        @SuppressWarnings("deprecation")
-        final T[] a = (T[]) InternalUtil.getInternalArray(list);
-
-        if (a != null) {
-            sort(a, fromIndex, toIndex, comparator);
-
-            return;
-        }
-
-        // The subList view sorts only the range and writes it back in bulk: one array copy on a CopyOnWriteArrayList,
-        // where a set(i) per element copied the whole backing array each time (quadratic).
+        // The subList view sorts only the range and writes it back in bulk (in-place on ArrayList with modCount
+        // tracking, and one array copy on CopyOnWriteArrayList).
         ((List<T>) list).subList(fromIndex, toIndex).sort(comparator);
     }
 
@@ -38310,7 +39414,10 @@ sealed class CommonUtil permits N {
      * <p>The sort is stable: equal elements keep their relative order. A list holding fewer than two elements to sort is
      * returned untouched, even when it is unmodifiable.</p>
      * <p><b>Implementation Note:</b> a range of at most 2000 elements (a tuning threshold that may change), or any range on a
-     * single-CPU machine, is sorted sequentially; larger ranges use {@link Arrays#parallelSort(Object[], int, int, Comparator)}.</p>
+     * single-CPU machine, is sorted sequentially with {@link List#sort(Comparator)} on the list (or on its {@code subList} view
+     * for a partial range); a larger range is copied to an array, sorted with {@link Arrays#parallelSort(Object[], Comparator)}
+     * and written back with {@link List#replaceAll}. Sorting the whole of an {@code ArrayList} therefore increments its
+     * {@code modCount} in both cases, so an iterator opened before the call fails fast, as with {@code ArrayList.sort}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -38347,7 +39454,10 @@ sealed class CommonUtil permits N {
      * <p>The sort is stable: equal elements keep their relative order. A list holding fewer than two elements to sort is
      * returned untouched, even when it is unmodifiable.</p>
      * <p><b>Implementation Note:</b> a range of at most 2000 elements (a tuning threshold that may change), or any range on a
-     * single-CPU machine, is sorted sequentially; larger ranges use {@link Arrays#parallelSort(Object[], int, int, Comparator)}.</p>
+     * single-CPU machine, is sorted sequentially with {@link List#sort(Comparator)} on the list (or on its {@code subList} view
+     * for a partial range); a larger range is copied to an array, sorted with {@link Arrays#parallelSort(Object[], Comparator)}
+     * and written back with {@link List#replaceAll}. Sorting the whole of an {@code ArrayList} therefore increments its
+     * {@code modCount} in both cases, so an iterator opened before the call fails fast, as with {@code ArrayList.sort}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -38384,7 +39494,10 @@ sealed class CommonUtil permits N {
      * <p>The sort is stable: equal elements keep their relative order. A list holding fewer than two elements to sort is
      * returned untouched, even when it is unmodifiable.</p>
      * <p><b>Implementation Note:</b> a range of at most 2000 elements (a tuning threshold that may change), or any range on a
-     * single-CPU machine, is sorted sequentially; larger ranges use {@link Arrays#parallelSort(Object[], int, int, Comparator)}.</p>
+     * single-CPU machine, is sorted sequentially with {@link List#sort(Comparator)} on the list (or on its {@code subList} view
+     * for a partial range); a larger range is copied to an array, sorted with {@link Arrays#parallelSort(Object[], Comparator)}
+     * and written back with {@link List#replaceAll}. Sorting the whole of an {@code ArrayList} therefore increments its
+     * {@code modCount} in both cases, so an iterator opened before the call fails fast, as with {@code ArrayList.sort}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -38423,7 +39536,10 @@ sealed class CommonUtil permits N {
      * <p>The sort is stable: equal elements keep their relative order. A list holding fewer than two elements to sort is
      * returned untouched, even when it is unmodifiable.</p>
      * <p><b>Implementation Note:</b> a range of at most 2000 elements (a tuning threshold that may change), or any range on a
-     * single-CPU machine, is sorted sequentially; larger ranges use {@link Arrays#parallelSort(Object[], int, int, Comparator)}.</p>
+     * single-CPU machine, is sorted sequentially with {@link List#sort(Comparator)} on the list (or on its {@code subList} view
+     * for a partial range); a larger range is copied to an array, sorted with {@link Arrays#parallelSort(Object[], Comparator)}
+     * and written back with {@link List#replaceAll}. Sorting the whole of an {@code ArrayList} therefore increments its
+     * {@code modCount} in both cases, so an iterator opened before the call fails fast, as with {@code ArrayList.sort}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -38451,7 +39567,8 @@ sealed class CommonUtil permits N {
      */
     public static <T> void parallelSort(final List<? extends T> list, final int fromIndex, final int toIndex, final Comparator<? super T> comparator)
             throws IndexOutOfBoundsException, IllegalArgumentException, UnsupportedOperationException {
-        checkFromToIndex(fromIndex, toIndex, size(list));
+        final int size = size(list);
+        checkFromToIndex(fromIndex, toIndex, size);
         N.checkArgNotNull(comparator, cs.comparator);
 
         // Fewer than two elements never move: return before list.sort(), which an unmodifiable list rejects even then.
@@ -38459,22 +39576,16 @@ sealed class CommonUtil permits N {
             return;
         }
 
-        if ((fromIndex == 0 && toIndex == list.size()) && (toIndex - fromIndex <= DOUBLE_PIPE_SORT_OBJECT_THRESHOLD || InternalUtil.CPU_CORES == 1)) {
-            list.sort(comparator);
+        final List<T> range = (fromIndex == 0 && toIndex == size) ? (List<T>) list : ((List<T>) list).subList(fromIndex, toIndex);
+
+        if (toIndex - fromIndex <= DOUBLE_PIPE_SORT_OBJECT_THRESHOLD || InternalUtil.CPU_CORES == 1) {
+            range.sort(comparator);
         } else {
-            @SuppressWarnings("deprecation")
-            final T[] a = (T[]) InternalUtil.getInternalArray(list);
-
-            if (a != null) {
-                parallelSort(a, fromIndex, toIndex, comparator);
-
-                return;
-            }
-
             // Copy only the range, sort the copy in parallel, then write it back in one bulk replaceAll (a single array
             // copy on a CopyOnWriteArrayList instead of one per element). replaceAll visits the elements in index order
-            // (every JDK list does), so the cursor hands each position its sorted element.
-            final List<T> range = (List<T>) list.subList(fromIndex, toIndex);
+            // (every JDK list does), so the cursor hands each position its sorted element. On a whole ArrayList, replaceAll
+            // increments modCount like ArrayList.sort does; a subList range does not change the parent's modCount.
+            // Owner decision 2026-11-28: kept - no reflective in-place write into ArrayList.elementData (r162 did that).
             final T[] array = (T[]) range.toArray();
 
             parallelSort(array, comparator);
@@ -40888,6 +41999,7 @@ sealed class CommonUtil permits N {
      * @param valueToFind the value to be searched for
      * @return the index of the first occurrence of the specified value in the collection,
      *         or -1 if the collection is {@code null} or empty or does not contain the value
+     * @throws ArithmeticException if a matching element is found at an index exceeding {@link Integer#MAX_VALUE}
      * @see Iterables#indexOf(Collection, Object)
      * @see Iterators#indexOf(Iterator, Object)
      */
@@ -40908,39 +42020,56 @@ sealed class CommonUtil permits N {
      * @param fromIndex the index to start the search from (inclusive); a negative value is treated as {@code 0}, and a value at or beyond the end returns {@code -1}
      * @return the index of the first occurrence of the specified value in the collection,
      *         or -1 if the collection is {@code null} or empty or does not contain the value
+     * @throws ArithmeticException if a matching element is found at an index exceeding {@link Integer#MAX_VALUE}
      */
     public static int indexOf(final Collection<?> c, final Object valueToFind, final int fromIndex) {
-        final int len = size(c);
-
-        if (len == 0 || fromIndex >= len) {
+        if (c == null) {
             return INDEX_NOT_FOUND;
         }
 
-        if (c instanceof final List<?> list && c instanceof RandomAccess) {
-            for (int i = N.max(fromIndex, 0); i < len; i++) {
-                if (equals(list.get(i), valueToFind)) {
-                    return i;
+        if (c instanceof final List<?> list && InternalUtil.isIndexReadable(c)) {
+            final int len = list.size();
+
+            if (len < Integer.MAX_VALUE) {
+                if (len == 0 || fromIndex >= len) {
+                    return INDEX_NOT_FOUND;
                 }
+
+                for (int i = N.max(fromIndex, 0); i < len; i++) {
+                    if (equals(list.get(i), valueToFind)) {
+                        return i;
+                    }
+                }
+
+                return INDEX_NOT_FOUND;
             }
+        }
+
+        // Positioned at fromIndex directly when size is exact (see InternalUtil.iteratorFrom); when size()
+        // saturates at Integer.MAX_VALUE, walk c.iterator() so AbstractList.listIterator does not truncate or OOB.
+        final int start = N.max(fromIndex, 0);
+        final Iterator<?> iter;
+        long index;
+
+        if (c.size() < Integer.MAX_VALUE) {
+            iter = InternalUtil.iteratorFrom(c, start);
+            index = start;
         } else {
-            final Iterator<?> iter = c.iterator();
+            iter = c.iterator();
+            index = 0;
 
-            int index = 0;
-
-            if (fromIndex > 0) {
-                while (index < fromIndex && iter.hasNext()) {
-                    iter.next();
-                    index++;
-                }
-            }
-
-            while (iter.hasNext()) {
-                if (equals(iter.next(), valueToFind)) {
-                    return index;
-                }
-
+            while (index < start && iter.hasNext()) {
+                iter.next();
                 index++;
             }
+        }
+
+        while (iter.hasNext()) {
+            if (equals(iter.next(), valueToFind)) {
+                return Numbers.toIntExact(index);
+            }
+
+            index++;
         }
 
         return INDEX_NOT_FOUND;
@@ -41007,24 +42136,15 @@ sealed class CommonUtil permits N {
      * @param sourceList the list to search within - may be {@code null}
      * @param subListToFind the sublist to search for - may be {@code null}
      * @return the starting position of the first occurrence of the specified sublist, or -1 if there is no such occurrence
-     * @see java.util.Collections#indexOfSubList(List, List)
+     * @see Index#ofSubList(List, List)
      * @see #indexOfSubList(List, List, int)
      * @see #lastIndexOfSubList(List, List)
      */
     public static int indexOfSubList(final List<?> sourceList, final List<?> subListToFind) {
-        if (sourceList == null || subListToFind == null) {
-            return INDEX_NOT_FOUND;
-        }
-
-        if (subListToFind.isEmpty()) {
-            return 0;
-        }
-
-        if (sourceList.isEmpty()) {
-            return INDEX_NOT_FOUND;
-        }
-
-        return Collections.indexOfSubList(sourceList, subListToFind);
+        // The same engine as indexOfSubList(.., fromIndex) and lastIndexOfSubList: elements are compared with
+        // Objects.equals(sourceElement, subListElement); Collections.indexOfSubList called subListElement.equals(sourceElement),
+        // which differs only for an asymmetric equals() (review 2026-11-26 nit I5d). The null/empty cases are unchanged.
+        return Index.ofSubList(sourceList, 0, subListToFind).orElse(INDEX_NOT_FOUND);
     }
 
     /**
@@ -41683,13 +42803,29 @@ sealed class CommonUtil permits N {
      * @param c the collection to search within
      * @param valueToFind the value to search for
      * @return the index of the last occurrence of the specified value, or -1 if there is no such occurrence
+     * @throws ArithmeticException if the last matching element is at an index exceeding {@link Integer#MAX_VALUE}
      */
     public static int lastIndexOf(final Collection<?> c, final Object valueToFind) {
         if (isEmpty(c)) {
             return INDEX_NOT_FOUND;
         }
 
-        return lastIndexOf(c, valueToFind, c.size() - 1);
+        if (c.size() < Integer.MAX_VALUE) {
+            return lastIndexOf(c, valueToFind, Integer.MAX_VALUE);
+        }
+
+        long lastIdx = INDEX_NOT_FOUND;
+        long idx = 0;
+
+        for (final Object e : c) {
+            if (equals(e, valueToFind)) {
+                lastIdx = idx;
+            }
+
+            idx++;
+        }
+
+        return lastIdx < 0 ? INDEX_NOT_FOUND : Numbers.toIntExact(lastIdx);
     }
 
     /**
@@ -41706,41 +42842,87 @@ sealed class CommonUtil permits N {
      * @return the index of the last occurrence of the specified value, or -1 if there is no such occurrence
      */
     public static int lastIndexOf(final Collection<?> c, final Object valueToFind, final int startIndexFromBack) {
-        final int size = size(c);
-
-        if (size == 0 || startIndexFromBack < 0) {
+        if (startIndexFromBack < 0 || isEmpty(c)) {
             return INDEX_NOT_FOUND;
         }
 
-        if (c instanceof List && c instanceof RandomAccess) {
-            final List<Object> list = (List<Object>) c;
+        // Only trust size()-based reverse traversal when size() has not saturated at Integer.MAX_VALUE.
+        if (c.size() < Integer.MAX_VALUE) {
+            if (c instanceof final List<?> list && InternalUtil.isIndexReadable(c)) {
+                final int size = list.size();
 
-            for (int i = N.min(startIndexFromBack, size - 1); i >= 0; i--) {
-                if (equals(list.get(i), valueToFind)) {
-                    return i;
+                for (int i = N.min(startIndexFromBack, size - 1); i >= 0; i--) {
+                    if (equals(list.get(i), valueToFind)) {
+                        return i;
+                    }
                 }
+
+                return INDEX_NOT_FOUND;
             }
 
-            return INDEX_NOT_FOUND;
-        }
+            final Iterator<Object> descendingIterator = getDescendingIteratorIfPossible(c);
 
-        final Iterator<Object> descendingIterator = getDescendingIteratorIfPossible(c);
+            if (descendingIterator != null) {
+                final int size = c.size();
 
-        if (descendingIterator != null) {
-            for (int i = size - 1; descendingIterator.hasNext(); i--) {
-                if (i > startIndexFromBack) {
-                    descendingIterator.next();
-                } else if (equals(descendingIterator.next(), valueToFind)) {
-                    return i;
+                // Bug fix: `i >= 0`. A collection whose descending iterator yields more elements than the size() read
+                // above (it grew in between) made r141 count on below zero and report a negative index for a match
+                // found there (-2, OptionalInt[-1]) instead of "not found".
+                for (int i = size - 1; descendingIterator.hasNext() && i >= 0; i--) {
+                    if (i > startIndexFromBack) {
+                        descendingIterator.next();
+                    } else if (equals(descendingIterator.next(), valueToFind)) {
+                        return i;
+                    }
                 }
+
+                return INDEX_NOT_FOUND;
             }
 
-            return INDEX_NOT_FOUND;
+            if (c instanceof List) {
+                final List<?> list = (List<?>) c;
+                final int startIdx = N.min(startIndexFromBack, list.size() - 1);
+
+                if (startIdx < 0) {
+                    return INDEX_NOT_FOUND;
+                }
+
+                ListIterator<?> iter = null;
+
+                try {
+                    iter = list.listIterator(startIdx + 1);
+                } catch (final IndexOutOfBoundsException | UnsupportedOperationException ex) {
+                    // Fall through to forward scan below (e.g. a concurrently shrinking CopyOnWriteArrayList).
+                }
+
+                if (iter != null) {
+                    for (int i = startIdx; iter.hasPrevious() && i >= 0; i--) {
+                        if (equals(iter.previous(), valueToFind)) {
+                            return i;
+                        }
+                    }
+
+                    return INDEX_NOT_FOUND;
+                }
+            }
         }
 
-        final Object[] a = c.toArray();
+        int lastIdx = INDEX_NOT_FOUND;
+        int i = 0;
 
-        return lastIndexOf(a, valueToFind, startIndexFromBack);
+        for (final Object e : c) {
+            if (equals(e, valueToFind)) {
+                lastIdx = i;
+            }
+
+            if (i == startIndexFromBack) {
+                break;
+            }
+
+            i++;
+        }
+
+        return lastIdx;
     }
 
     /**
@@ -41763,19 +42945,7 @@ sealed class CommonUtil permits N {
      * @see #indexOfSubList(List, List)
      */
     public static int lastIndexOfSubList(final List<?> sourceList, final List<?> subListToFind) {
-        if (sourceList == null || subListToFind == null) {
-            return INDEX_NOT_FOUND;
-        }
-
-        if (subListToFind.isEmpty()) {
-            return sourceList.size();
-        }
-
-        if (sourceList.isEmpty()) {
-            return INDEX_NOT_FOUND;
-        }
-
-        return Collections.lastIndexOfSubList(sourceList, subListToFind);
+        return Index.lastOfSubList(sourceList, subListToFind).orElse(INDEX_NOT_FOUND);
     }
 
     /**
@@ -41933,6 +43103,7 @@ sealed class CommonUtil permits N {
      * @param predicate the predicate to apply to elements of the collection
      * @return an OptionalInt containing the index of the first matching element, or an empty OptionalInt if no match is found
      * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @throws ArithmeticException if the first matching element's index exceeds {@link Integer#MAX_VALUE}
      */
     public static <T> OptionalInt findFirstIndex(final Collection<? extends T> c, final Predicate<? super T> predicate) throws IllegalArgumentException {
         N.checkArgNotNull(predicate, cs.predicate);
@@ -41941,11 +43112,11 @@ sealed class CommonUtil permits N {
             return OptionalInt.empty();
         }
 
-        int idx = 0;
+        long idx = 0;
 
         for (final T e : c) {
             if (predicate.test(e)) {
-                return OptionalInt.of(idx);
+                return OptionalInt.of(Numbers.toIntExact(idx));
             }
 
             idx++;
@@ -41970,6 +43141,7 @@ sealed class CommonUtil permits N {
      * @param predicate the predicate to apply to elements of the collection
      * @return an OptionalInt containing the index of the first matching element, or an empty OptionalInt if no match is found
      * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @throws ArithmeticException if the first matching element's index exceeds {@link Integer#MAX_VALUE}
      */
     @Beta
     public static <T, U> OptionalInt findFirstIndex(final Collection<? extends T> c, final U valueToFind, final BiPredicate<? super T, ? super U> predicate)
@@ -41980,11 +43152,11 @@ sealed class CommonUtil permits N {
             return OptionalInt.empty();
         }
 
-        int idx = 0;
+        long idx = 0;
 
         for (final T e : c) {
             if (predicate.test(e, valueToFind)) {
-                return OptionalInt.of(idx);
+                return OptionalInt.of(Numbers.toIntExact(idx));
             }
 
             idx++;
@@ -42074,49 +43246,12 @@ sealed class CommonUtil permits N {
      * @param predicate the predicate to apply to elements of the collection
      * @return an OptionalInt containing the index of the last matching element, or an empty OptionalInt if no match is found
      * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @throws ArithmeticException if the last matching element's index exceeds {@link Integer#MAX_VALUE}
      */
     public static <T> OptionalInt findLastIndex(final Collection<? extends T> c, final Predicate<? super T> predicate) throws IllegalArgumentException {
         N.checkArgNotNull(predicate, cs.predicate);
 
-        if (isEmpty(c)) {
-            return OptionalInt.empty();
-        }
-
-        final int size = c.size();
-
-        if (c instanceof List && c instanceof RandomAccess) {
-            final List<T> list = (List<T>) c;
-
-            for (int i = size - 1; i >= 0; i--) {
-                if (predicate.test(list.get(i))) {
-                    return OptionalInt.of(i);
-                }
-            }
-
-            return OptionalInt.empty();
-        }
-
-        final Iterator<T> descendingIterator = getDescendingIteratorIfPossible(c);
-
-        if (descendingIterator != null) {
-            for (int i = size - 1; descendingIterator.hasNext(); i--) {
-                if (predicate.test(descendingIterator.next())) {
-                    return OptionalInt.of(i);
-                }
-            }
-
-            return OptionalInt.empty();
-        }
-
-        final T[] a = c.toArray((T[]) new Object[c.size()]);
-
-        for (int i = a.length - 1; i >= 0; i--) {
-            if (predicate.test(a[i])) {
-                return OptionalInt.of(i);
-            }
-        }
-
-        return OptionalInt.empty();
+        return findLastIndex(c, predicate, (e, p) -> p.test(e));
     }
 
     /**
@@ -42135,6 +43270,7 @@ sealed class CommonUtil permits N {
      * @param predicate the predicate to apply to elements of the collection
      * @return an OptionalInt containing the index of the last matching element, or an empty OptionalInt if no match is found
      * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @throws ArithmeticException if the last matching element's index exceeds {@link Integer#MAX_VALUE}
      */
     @Beta
     public static <T, U> OptionalInt findLastIndex(final Collection<? extends T> c, final U valueToFind, final BiPredicate<? super T, ? super U> predicate)
@@ -42145,9 +43281,82 @@ sealed class CommonUtil permits N {
             return OptionalInt.empty();
         }
 
-        final Predicate<? super T> predicate2 = t -> predicate.test(t, valueToFind);
+        // Only use reverse size()-based or toArray() paths when size() has not saturated at Integer.MAX_VALUE.
+        if (c.size() < Integer.MAX_VALUE) {
+            if (c instanceof final List<?> list && InternalUtil.isIndexReadable(c)) {
+                final List<T> typedList = (List<T>) list;
 
-        return findLastIndex(c, predicate2);
+                for (int i = typedList.size() - 1; i >= 0; i--) {
+                    if (predicate.test(typedList.get(i), valueToFind)) {
+                        return OptionalInt.of(i);
+                    }
+                }
+
+                return OptionalInt.empty();
+            }
+
+            final Iterator<T> descendingIterator = getDescendingIteratorIfPossible(c);
+
+            if (descendingIterator != null) {
+                final int size = c.size();
+
+                // Bug fix: `i >= 0`. A collection whose descending iterator yields more elements than the size() read
+                // above (it grew in between) made r141 count on below zero and report a negative index for a match
+                // found there (-2, OptionalInt[-1]) instead of "not found".
+                for (int i = size - 1; descendingIterator.hasNext() && i >= 0; i--) {
+                    if (predicate.test(descendingIterator.next(), valueToFind)) {
+                        return OptionalInt.of(i);
+                    }
+                }
+
+                return OptionalInt.empty();
+            }
+
+            if (c instanceof List) {
+                final List<T> list = (List<T>) c;
+                final int size = list.size();
+                ListIterator<T> iter = null;
+
+                try {
+                    iter = list.listIterator(size);
+                } catch (final IndexOutOfBoundsException | UnsupportedOperationException ex) {
+                    // Fall through to toArray() copy below.
+                }
+
+                if (iter != null) {
+                    for (int i = size - 1; iter.hasPrevious() && i >= 0; i--) {
+                        if (predicate.test(iter.previous(), valueToFind)) {
+                            return OptionalInt.of(i);
+                        }
+                    }
+
+                    return OptionalInt.empty();
+                }
+            }
+
+            final Object[] a = c.toArray();
+
+            for (int i = a.length - 1; i >= 0; i--) {
+                if (predicate.test((T) a[i], valueToFind)) {
+                    return OptionalInt.of(i);
+                }
+            }
+
+            return OptionalInt.empty();
+        }
+
+        long lastIdx = INDEX_NOT_FOUND;
+        long idx = 0;
+
+        for (final T e : c) {
+            if (predicate.test(e, valueToFind)) {
+                lastIdx = idx;
+            }
+
+            idx++;
+        }
+
+        return lastIdx < 0 ? OptionalInt.empty() : OptionalInt.of(Numbers.toIntExact(lastIdx));
     }
 
     /**
@@ -42220,26 +43429,34 @@ sealed class CommonUtil permits N {
             return EMPTY_INT_ARRAY;
         }
 
-        final IntList result = new IntList();
-        final int len = len(a);
+        final int len = a.length;
+        int bestIdx = 0;
+        IntList ties = null;
         T candidate = a[0];
-        int cp = 0;
-
-        result.add(0);
 
         for (int idx = 1; idx < len; idx++) {
-            cp = comparator.compare(a[idx], candidate);
+            final int cp = comparator.compare(a[idx], candidate);
 
             if (cp == 0) {
-                result.add(idx);
+                if (ties == null) {
+                    ties = new IntList(4);
+                    ties.add(bestIdx);
+                } else if (ties.isEmpty()) {
+                    ties.add(bestIdx);
+                }
+
+                ties.add(idx);
             } else if (cp < 0) {
-                result.clear();
-                result.add(idx);
+                bestIdx = idx;
                 candidate = a[idx];
+
+                if (ties != null) {
+                    ties.clear();
+                }
             }
         }
 
-        return result.toArray();
+        return ties == null || ties.isEmpty() ? new int[] { bestIdx } : ties.toArray();
     }
 
     /**
@@ -42260,6 +43477,7 @@ sealed class CommonUtil permits N {
      * @return an array of indices of all minimum elements, in ascending order.
      *         Returns an empty array if the input collection is {@code null} or empty.
      * @throws ClassCastException if elements in the collection are not mutually comparable using their natural ordering
+     * @throws ArithmeticException if a minimum element's index exceeds {@link Integer#MAX_VALUE}
      * @see #indicesOfMin(Collection, Comparator)
      * @see #indicesOfMax(Collection)
      */
@@ -42309,6 +43527,7 @@ sealed class CommonUtil permits N {
      *         The indices are in ascending order.
      * @throws IllegalArgumentException if {@code comparator} is {@code null}.
      * @throws ClassCastException if elements are not mutually comparable using the comparator
+     * @throws ArithmeticException if a minimum element's index exceeds {@link Integer#MAX_VALUE}
      * @see #indicesOfMin(Collection)
      * @see #indicesOfMax(Collection, Comparator)
      * @see #indicesOfMin(Object[], Comparator)
@@ -42321,32 +43540,47 @@ sealed class CommonUtil permits N {
             return EMPTY_INT_ARRAY;
         }
 
-        final IntList result = new IntList();
         final Iterator<? extends T> iter = c.iterator();
 
-        T candidate = iter.next();
-        T next = null;
-        int cp = 0;
-        int idx = 0;
+        // Bug fix: a collection that is not empty by size() but whose iterator has no element (emptied in between)
+        // made r141 throw NoSuchElementException from iter.next() below; it is treated as empty.
+        if (!iter.hasNext()) {
+            return EMPTY_INT_ARRAY;
+        }
 
-        result.add(idx++);
+        T candidate = iter.next();
+        int bestIdx = 0;
+        IntList ties = null;
+        long idx = 1;
 
         while (iter.hasNext()) {
-            next = iter.next();
-            cp = comparator.compare(next, candidate);
+            final T next = iter.next();
+            final int cp = comparator.compare(next, candidate);
 
             if (cp == 0) {
-                result.add(idx);
+                final int intIdx = Numbers.toIntExact(idx);
+
+                if (ties == null) {
+                    ties = new IntList(4);
+                    ties.add(bestIdx);
+                } else if (ties.isEmpty()) {
+                    ties.add(bestIdx);
+                }
+
+                ties.add(intIdx);
             } else if (cp < 0) {
-                result.clear();
-                result.add(idx);
+                bestIdx = Numbers.toIntExact(idx);
                 candidate = next;
+
+                if (ties != null) {
+                    ties.clear();
+                }
             }
 
             idx++;
         }
 
-        return result.toArray();
+        return ties == null || ties.isEmpty() ? new int[] { bestIdx } : ties.toArray();
     }
 
     /**
@@ -42435,26 +43669,34 @@ sealed class CommonUtil permits N {
             return EMPTY_INT_ARRAY;
         }
 
-        final IntList result = new IntList();
-        final int len = len(a);
+        final int len = a.length;
+        int bestIdx = 0;
+        IntList ties = null;
         T candidate = a[0];
-        int cp = 0;
-
-        result.add(0);
 
         for (int idx = 1; idx < len; idx++) {
-            cp = comparator.compare(a[idx], candidate);
+            final int cp = comparator.compare(a[idx], candidate);
 
             if (cp == 0) {
-                result.add(idx);
+                if (ties == null) {
+                    ties = new IntList(4);
+                    ties.add(bestIdx);
+                } else if (ties.isEmpty()) {
+                    ties.add(bestIdx);
+                }
+
+                ties.add(idx);
             } else if (cp > 0) {
-                result.clear();
-                result.add(idx);
+                bestIdx = idx;
                 candidate = a[idx];
+
+                if (ties != null) {
+                    ties.clear();
+                }
             }
         }
 
-        return result.toArray();
+        return ties == null || ties.isEmpty() ? new int[] { bestIdx } : ties.toArray();
     }
 
     /**
@@ -42475,6 +43717,7 @@ sealed class CommonUtil permits N {
      * @return an array of indices of all maximum elements, in ascending order.
      *         Returns an empty array if the input collection is {@code null} or empty.
      * @throws ClassCastException if elements in the collection are not mutually comparable using their natural ordering
+     * @throws ArithmeticException if a maximum element's index exceeds {@link Integer#MAX_VALUE}
      * @see #indicesOfMax(Collection, Comparator)
      * @see #indicesOfMin(Collection)
      */
@@ -42524,6 +43767,7 @@ sealed class CommonUtil permits N {
      *         The indices are in ascending order.
      * @throws IllegalArgumentException if {@code comparator} is {@code null}.
      * @throws ClassCastException if elements are not mutually comparable using the comparator
+     * @throws ArithmeticException if a maximum element's index exceeds {@link Integer#MAX_VALUE}
      * @see #indicesOfMax(Collection)
      * @see #indicesOfMin(Collection, Comparator)
      * @see #indicesOfMax(Object[], Comparator)
@@ -42536,32 +43780,47 @@ sealed class CommonUtil permits N {
             return EMPTY_INT_ARRAY;
         }
 
-        final IntList result = new IntList();
         final Iterator<? extends T> iter = c.iterator();
 
-        T candidate = iter.next();
-        T next = null;
-        int cp = 0;
-        int idx = 0;
+        // Bug fix: a collection that is not empty by size() but whose iterator has no element (emptied in between)
+        // made r141 throw NoSuchElementException from iter.next() below; it is treated as empty.
+        if (!iter.hasNext()) {
+            return EMPTY_INT_ARRAY;
+        }
 
-        result.add(idx++);
+        T candidate = iter.next();
+        int bestIdx = 0;
+        IntList ties = null;
+        long idx = 1;
 
         while (iter.hasNext()) {
-            next = iter.next();
-            cp = comparator.compare(next, candidate);
+            final T next = iter.next();
+            final int cp = comparator.compare(next, candidate);
 
             if (cp == 0) {
-                result.add(idx);
+                final int intIdx = Numbers.toIntExact(idx);
+
+                if (ties == null) {
+                    ties = new IntList(4);
+                    ties.add(bestIdx);
+                } else if (ties.isEmpty()) {
+                    ties.add(bestIdx);
+                }
+
+                ties.add(intIdx);
             } else if (cp > 0) {
-                result.clear();
-                result.add(idx);
+                bestIdx = Numbers.toIntExact(idx);
                 candidate = next;
+
+                if (ties != null) {
+                    ties.clear();
+                }
             }
 
             idx++;
         }
 
-        return result.toArray();
+        return ties == null || ties.isEmpty() ? new int[] { bestIdx } : ties.toArray();
     }
 
     /**
@@ -42694,6 +43953,7 @@ sealed class CommonUtil permits N {
      * @param valueToFind the value to find in the collection - may be {@code null}
      * @return an array of indices of all occurrences of the specified value, in ascending order.
      *         Returns an empty array if no occurrences are found or if the collection is {@code null} or empty.
+     * @throws ArithmeticException if a matching element's index exceeds {@link Integer#MAX_VALUE}
      * @see #indicesOfAll(Collection, Object, int)
      * @see #indicesOfAll(Object[], Object)
      * @see #indexOf(Collection, Object)
@@ -42726,20 +43986,25 @@ sealed class CommonUtil permits N {
      * @param fromIndex the index to start the search from (inclusive); negative values are treated as {@code 0}
      * @return an array of indices of all occurrences of the specified value at or after {@code fromIndex}, in ascending order.
      *         Returns an empty array if no occurrences are found, the collection is {@code null}/empty, or {@code fromIndex} is beyond the collection size.
+     * @throws ArithmeticException if a matching element's index exceeds {@link Integer#MAX_VALUE}
      * @see #indicesOfAll(Collection, Object)
      * @see #indicesOfAll(Object[], Object, int)
      * @see #indexOf(Collection, Object, int)
      */
     public static int[] indicesOfAll(final Collection<?> c, final Object valueToFind, final int fromIndex) {
+        // Owner decision 2026-11-28 (do not change): r162 structure - indexed access for any RandomAccess list and the size()
+        // early exit. A collection modified during the call is unsupported caller misuse (input-stability contract), so no
+        // allow-list / shrink handling here. Only the long index (an index past Integer.MAX_VALUE throws) is kept, so a
+        // size() saturated at Integer.MAX_VALUE takes neither the early exit nor the indexed loop, as in indexOf.
         final int size = size(c);
 
-        if (size == 0 || fromIndex >= size) {
+        if (size == 0 || (size < Integer.MAX_VALUE && fromIndex >= size)) {
             return EMPTY_INT_ARRAY;
         }
 
         final IntList result = new IntList();
 
-        if (c instanceof final List<?> list && c instanceof RandomAccess) {
+        if (size < Integer.MAX_VALUE && c instanceof final List<?> list && c instanceof RandomAccess) {
 
             for (int idx = N.max(fromIndex, 0); idx < size; idx++) {
                 if (equals(list.get(idx), valueToFind)) {
@@ -42749,7 +44014,7 @@ sealed class CommonUtil permits N {
         } else {
             final Iterator<?> iter = c.iterator();
 
-            int idx = 0;
+            long idx = 0;
 
             while (idx < fromIndex && iter.hasNext()) {
                 iter.next();
@@ -42758,7 +44023,7 @@ sealed class CommonUtil permits N {
 
             while (iter.hasNext()) {
                 if (equals(iter.next(), valueToFind)) {
-                    result.add(idx);
+                    result.add(Numbers.toIntExact(idx));
                 }
 
                 idx++;
@@ -42854,6 +44119,7 @@ sealed class CommonUtil permits N {
      * @return an array of indices (positions in iteration order) of all elements that match the predicate, in ascending order.
      *         Returns an empty array if no element matches or if the collection is {@code null} or empty.
      * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @throws ArithmeticException if a matching element's index exceeds {@link Integer#MAX_VALUE}
      * @see #indicesOfAll(Collection, Predicate, int)
      * @see #indicesOfAll(Object[], Predicate)
      * @see #findFirstIndex(Collection, Predicate)
@@ -42903,6 +44169,7 @@ sealed class CommonUtil permits N {
      * @return an array of indices where elements satisfy the predicate. Returns an empty array if no matches are found,
      *         the collection is {@code null}/empty, or {@code fromIndex} is beyond the collection size. The indices are in ascending order.
      * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @throws ArithmeticException if a matching element's index exceeds {@link Integer#MAX_VALUE}
      * @see #indicesOfAll(Collection, Predicate)
      * @see #indicesOfAll(Object[], Predicate, int)
      * @see #findFirstIndex(Collection, Predicate)
@@ -42912,15 +44179,19 @@ sealed class CommonUtil permits N {
             throws IllegalArgumentException {
         N.checkArgNotNull(predicate, cs.predicate);
 
+        // Owner decision 2026-11-28 (do not change): r162 structure - indexed access for any RandomAccess list and the size()
+        // early exit. A collection modified during the call is unsupported caller misuse (input-stability contract), so no
+        // allow-list / shrink handling here. Only the long index (an index past Integer.MAX_VALUE throws) is kept, so a
+        // size() saturated at Integer.MAX_VALUE takes neither the early exit nor the indexed loop, as in indexOf.
         final int size = size(c);
 
-        if (size == 0 || fromIndex >= size) {
+        if (size == 0 || (size < Integer.MAX_VALUE && fromIndex >= size)) {
             return EMPTY_INT_ARRAY;
         }
 
         final IntList result = new IntList();
 
-        if (c instanceof final List<? extends T> list && c instanceof RandomAccess) {
+        if (size < Integer.MAX_VALUE && c instanceof final List<? extends T> list && c instanceof RandomAccess) {
 
             for (int i = N.max(fromIndex, 0); i < size; i++) {
                 if (predicate.test(list.get(i))) {
@@ -42930,7 +44201,7 @@ sealed class CommonUtil permits N {
         } else {
             final Iterator<? extends T> iter = c.iterator();
 
-            int idx = 0;
+            long idx = 0;
 
             while (idx < fromIndex && iter.hasNext()) {
                 iter.next();
@@ -42939,7 +44210,7 @@ sealed class CommonUtil permits N {
 
             while (iter.hasNext()) {
                 if (predicate.test(iter.next())) {
-                    result.add(idx);
+                    result.add(Numbers.toIntExact(idx));
                 }
 
                 idx++;
@@ -43006,7 +44277,9 @@ sealed class CommonUtil permits N {
             return ((Deque<T>) c).descendingIterator();
         } else if (c instanceof NavigableSet) {
             return ((NavigableSet<T>) c).descendingIterator();
-        } else if (c instanceof SequencedCollection && !(c instanceof List)) {
+        } else if (c instanceof List) {
+            return null; // NOSONAR
+        } else if (c instanceof SequencedCollection) {
             return ((SequencedCollection<T>) c).reversed().iterator();
         }
 
@@ -43033,27 +44306,96 @@ sealed class CommonUtil permits N {
     }
 
     /**
-     * Finds the public no-arg {@code descendingIterator()} declared by {@code targetClass} or by one of its superclasses.
-     * The superclass walk matters because {@code getDeclaredMethod} only sees declared methods, so a subclass of a
-     * type that provides one (for example a subclass of {@code TreeSet}) would otherwise be treated as having none.
+     * Finds the public instance no-arg {@code descendingIterator()} declared by {@code targetClass}, one of its
+     * superclasses, or one of its implemented interfaces, preferring a method declared on a {@code public} type so
+     * reflective invocation succeeds across package boundaries.
+     *
+     * <p>Only {@link #getDescendingIteratorIfPossible(Iterable)} reaches this lookup (through
+     * {@code descendingIteratorMethodPool}), and only for a class it does not resolve by type: not a {@code Deque},
+     * {@code NavigableSet}, {@code List} or {@code SequencedCollection}. A {@code List} class is therefore never probed
+     * here, even one declaring a public {@code descendingIterator()}; a {@code List} that is not a {@code Deque}
+     * always yields {@code null}.</p>
      *
      * @param targetClass the concrete class to inspect
      * @return the {@code Method} wrapped in a {@link DescendingIteratorMethod}, or {@link #NO_DESCENDING_ITERATOR} if the class has no usable one
      */
     private static Object lookupDescendingIterator(final Class<?> targetClass) {
-        for (Class<?> current = targetClass; current != null; current = current.getSuperclass()) {
-            try {
-                final Method m = ClassUtil.getDeclaredMethod(current, "descendingIterator");
+        Method fallback = null;
 
-                if (m != null && Modifier.isPublic(m.getModifiers()) && Iterator.class.isAssignableFrom(m.getReturnType())) {
+        for (Class<?> current = targetClass; current != null && current != Object.class; current = current.getSuperclass()) {
+            final Method m = findDeclaredDescendingIterator(current);
+
+            if (m != null) {
+                if (Modifier.isPublic(current.getModifiers())) {
                     return new DescendingIteratorMethod(m);
                 }
-            } catch (final Exception e) {
-                // Not usable on this level; keep walking up.
+
+                if (fallback == null) {
+                    fallback = m;
+                }
+            }
+
+            final Method ifaceMethod = findInterfaceDescendingIterator(current.getInterfaces());
+
+            if (ifaceMethod != null) {
+                if (Modifier.isPublic(ifaceMethod.getDeclaringClass().getModifiers())) {
+                    return new DescendingIteratorMethod(ifaceMethod);
+                }
+
+                if (fallback == null) {
+                    fallback = ifaceMethod;
+                }
             }
         }
 
-        return NO_DESCENDING_ITERATOR;
+        return fallback != null ? new DescendingIteratorMethod(fallback) : NO_DESCENDING_ITERATOR;
+    }
+
+    private static Method findDeclaredDescendingIterator(final Class<?> type) {
+        try {
+            final Method m = type.getDeclaredMethod("descendingIterator");
+            final int modifiers = m.getModifiers();
+
+            if (Modifier.isPublic(modifiers) && !Modifier.isStatic(modifiers) && Iterator.class.isAssignableFrom(m.getReturnType())) {
+                return m;
+            }
+        } catch (final NoSuchMethodException | SecurityException e) {
+            // Not declared or not inspectable on this level; keep searching.
+        }
+
+        return null;
+    }
+
+    private static Method findInterfaceDescendingIterator(final Class<?>[] interfaces) {
+        Method fallback = null;
+
+        for (final Class<?> iface : interfaces) {
+            final Method m = findDeclaredDescendingIterator(iface);
+
+            if (m != null) {
+                if (Modifier.isPublic(iface.getModifiers())) {
+                    return m;
+                }
+
+                if (fallback == null) {
+                    fallback = m;
+                }
+            }
+
+            final Method superMethod = findInterfaceDescendingIterator(iface.getInterfaces());
+
+            if (superMethod != null) {
+                if (Modifier.isPublic(superMethod.getDeclaringClass().getModifiers())) {
+                    return superMethod;
+                }
+
+                if (fallback == null) {
+                    fallback = superMethod;
+                }
+            }
+        }
+
+        return fallback;
     }
 
     // ================================ isSorted/sort/sortBy/parallelSort/reverseSort/binarySearch/Index... =============

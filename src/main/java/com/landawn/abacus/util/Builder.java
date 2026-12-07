@@ -611,7 +611,7 @@ public class Builder<T> {
     }
 
     @SuppressWarnings("rawtypes")
-    private static final Map<Class<?>, Function<Object, Builder>> creatorMap = new HashMap<>();
+    private static final Map<Class<?>, Function<Object, Builder>> creatorMap = N.newHashMap(20);
 
     static {
         initCreatorMap();
@@ -663,11 +663,12 @@ public class Builder<T> {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * String result = Builder.of("hello").val();    // returns "hello"
+     * String result = Builder.of(new StringBuilder("hello"))
+     *     .accept(sb -> sb.append(" world"))
+     *     .apply(StringBuilder::toString);            // returns "hello world"
      *
-     * List<String> list = Builder.of(new ArrayList<String>())
-     *     .add("a").add("b")
-     *     .val();                                     // returns [a, b]
+     * Object rawList = new ArrayList<String>();
+     * Builder<?> detected = Builder.of(rawList);      // runtime class is ListBuilder
      *
      * try {
      *     Builder.of((Object) null);
@@ -2561,7 +2562,7 @@ public class Builder<T> {
          * <pre>{@code
          * ListBuilder<String, ArrayList<String>> lb = Builder.of(new ArrayList<String>());
          * lb.addAll(Arrays.asList("Alice", "Bob")).val();  // returns [Alice, Bob]
-         * lb.addAll((Collection<String>) null).val();      // returns no change - null is ignored
+         * lb.addAll((Collection<String>) null).val();      // returns [Alice, Bob] (null is ignored)
          * }</pre>
          *
          * @param c the collection containing elements to be added to the list
@@ -2585,7 +2586,7 @@ public class Builder<T> {
          * <pre>{@code
          * ListBuilder<String, ArrayList<String>> lb = Builder.of(new ArrayList<String>());
          * lb.addAll("Alice", "Bob").val();   // returns [Alice, Bob]
-         * lb.addAll((String[]) null).val();  // returns no change - null is ignored
+         * lb.addAll((String[]) null).val();  // returns [Alice, Bob] (null is ignored)
          * }</pre>
          *
          * @param a the array containing elements to be added to the list
@@ -2610,14 +2611,14 @@ public class Builder<T> {
          * ListBuilder<String, ArrayList<String>> lb = Builder.of(new ArrayList<>());
          * lb.add("Alice").add("Bob");
          * lb.remove("Alice").val();  // returns [Bob]
-         * lb.remove("Zed").val();    // returns no change - not present
+         * lb.remove("Zed").val();    // returns [Bob] (not present)
          * }</pre>
          *
          * <p><b>Note:</b> for a list of boxed integers this overload competes with
          * {@link #remove(int)}, exactly as {@link List#remove(Object)} competes with
          * {@link List#remove(int)}. An {@code int} argument always selects the index-based overload:
          * {@code Builder.of(intList).remove(1)} removes the element <i>at index 1</i>. Write
-         * {@code remove((Object) 1)} - or {@code remove(Integer.valueOf(1))} - to remove by value.
+         * {@code remove((Object) 1)} - or {@code remove(Integer.valueOf(1))} - to remove by value.</p>
          *
          * @param e the element to be removed from the list, if present
          * @return this builder instance for method chaining
@@ -2640,7 +2641,7 @@ public class Builder<T> {
          * ListBuilder<String, ArrayList<String>> lb = Builder.of(new ArrayList<>());
          * lb.addAll("Alice", "Bob", "Charlie");
          * lb.removeAll(Arrays.asList("Alice", "Charlie")).val();  // returns [Bob]
-         * lb.removeAll((Collection<?>) null).val();               // returns no change - null is ignored
+         * lb.removeAll((Collection<?>) null).val();               // returns [Bob] (null is ignored)
          * }</pre>
          *
          * @param c the collection containing elements to be removed from the list
@@ -2665,7 +2666,7 @@ public class Builder<T> {
          * ListBuilder<String, ArrayList<String>> lb = Builder.of(new ArrayList<>());
          * lb.addAll("Alice", "Bob", "Charlie");
          * lb.removeAll("Alice", "Charlie").val();  // returns [Bob]
-         * lb.removeAll((String[]) null).val();     // returns no change - null is ignored
+         * lb.removeAll((String[]) null).val();     // returns [Bob] (null is ignored)
          * }</pre>
          *
          * @param a the array containing elements to be removed from the list
@@ -2856,7 +2857,7 @@ public class Builder<T> {
          * <pre>{@code
          * CollectionBuilder<String, LinkedHashSet<String>> cb = Builder.of(new LinkedHashSet<String>());
          * cb.addAll(Arrays.asList("apple", "banana")).val();  // returns [apple, banana]
-         * cb.addAll((Collection<String>) null).val();         // returns no change - null is ignored
+         * cb.addAll((Collection<String>) null).val();         // returns [apple, banana] (null is ignored)
          * }</pre>
          *
          * @param c the collection containing elements to be added to this collection
@@ -2878,7 +2879,7 @@ public class Builder<T> {
          * <pre>{@code
          * CollectionBuilder<String, LinkedHashSet<String>> cb = Builder.of(new LinkedHashSet<String>());
          * cb.addAll("apple", "banana").val();  // returns [apple, banana]
-         * cb.addAll((String[]) null).val();    // returns no change - null is ignored
+         * cb.addAll((String[]) null).val();    // returns [apple, banana] (null is ignored)
          * }</pre>
          *
          * @param a the array containing elements to be added to this collection
@@ -2902,7 +2903,7 @@ public class Builder<T> {
          * CollectionBuilder<String, LinkedHashSet<String>> cb = Builder.of(new LinkedHashSet<String>());
          * cb.add("apple").add("banana");
          * cb.remove("apple").val();  // returns [banana]
-         * cb.remove("nope").val();   // returns no change - not present
+         * cb.remove("nope").val();   // returns [banana] (not present)
          * }</pre>
          *
          * @param e the element to be removed from this collection, if present
@@ -2926,7 +2927,7 @@ public class Builder<T> {
          * CollectionBuilder<String, LinkedHashSet<String>> cb = Builder.of(new LinkedHashSet<String>());
          * cb.add("apple").add("banana").add("cherry");
          * cb.removeAll(Arrays.asList("apple", "cherry")).val();  // returns [banana]
-         * cb.removeAll((Collection<?>) null).val();              // returns no change - null is ignored
+         * cb.removeAll((Collection<?>) null).val();              // returns [banana] (null is ignored)
          * }</pre>
          *
          * @param c the collection containing elements to be removed from this collection
@@ -2950,7 +2951,7 @@ public class Builder<T> {
          * CollectionBuilder<String, LinkedHashSet<String>> cb = Builder.of(new LinkedHashSet<String>());
          * cb.add("apple").add("banana").add("cherry");
          * cb.removeAll("apple", "cherry").val();  // returns [banana]
-         * cb.removeAll((String[]) null).val();    // returns no change - null is ignored
+         * cb.removeAll((String[]) null).val();    // returns [banana] (null is ignored)
          * }</pre>
          *
          * @param a the array containing elements to be removed from this collection
@@ -3021,9 +3022,9 @@ public class Builder<T> {
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * MultisetBuilder<String> mb = Builder.of(new Multiset<String>());
-         * Multiset<String> result = mb.setCount("apple", 3).val();  // returns count of apple = 3
-         * mb.setCount("banana", 0).val();                           // removes banana entirely
-         * mb.setCount("banana", 1).val();                           // adds banana
+         * Multiset<String> result = mb.setCount("apple", 3).val();  // returns {apple=3}
+         * mb.setCount("banana", 1).val();                           // adds banana ({apple=3, banana=1})
+         * mb.setCount("banana", 0).val();                           // removes banana ({apple=3})
          * try {
          *     mb.setCount("apple", -1);
          * } catch (IllegalArgumentException e) {
@@ -3049,7 +3050,7 @@ public class Builder<T> {
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * MultisetBuilder<String> mb = Builder.of(new Multiset<String>());
-         * mb.add("apple").add("apple").add("banana").val();  // returns apple count=2, banana count=1
+         * mb.add("apple").add("apple").add("banana").val();  // multiset has apple=2, banana=1
          * mb.add(null).val();                                // null counted like any other element (default backing map allows it)
          * }</pre>
          *
@@ -3071,8 +3072,8 @@ public class Builder<T> {
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * MultisetBuilder<String> mb = Builder.of(new Multiset<String>());
-         * mb.add("apple", 3).val();  // returns apple count = 3
-         * mb.add("apple", 0).val();  // returns no change - zero occurrences
+         * mb.add("apple", 3).val();  // returns {apple=3}
+         * mb.add("apple", 0).val();  // returns {apple=3} (zero occurrences added)
          * try {
          *     mb.add("apple", -1);
          * } catch (IllegalArgumentException e) {
@@ -3100,8 +3101,8 @@ public class Builder<T> {
          * <pre>{@code
          * MultisetBuilder<String> mb = Builder.of(new Multiset<String>());
          * mb.add("apple", 3);
-         * mb.remove("apple").val();   // returns apple count = 2
-         * mb.remove("banana").val();  // returns no change - not present
+         * mb.remove("apple").val();   // returns {apple=2}
+         * mb.remove("banana").val();  // returns {apple=2} (not present)
          * }</pre>
          *
          * @param e the element to remove one occurrence of
@@ -3123,8 +3124,8 @@ public class Builder<T> {
          * <pre>{@code
          * MultisetBuilder<String> mb = Builder.of(new Multiset<String>());
          * mb.add("apple", 5);
-         * mb.remove("apple", 2).val();   // returns apple count = 3
-         * mb.remove("apple", 10).val();  // returns apple removed entirely
+         * mb.remove("apple", 2).val();   // returns {apple=3}
+         * mb.remove("apple", 10).val();  // returns {} (apple removed entirely)
          * try {
          *     mb.remove("apple", -1);
          * } catch (IllegalArgumentException e) {
@@ -3151,8 +3152,8 @@ public class Builder<T> {
          * <pre>{@code
          * MultisetBuilder<String> mb = Builder.of(new Multiset<String>());
          * mb.add("apple", 2).add("banana", 3).add("cherry", 1);
-         * mb.removeAll(Arrays.asList("apple", "banana")).val();  // returns all apple+banana removed
-         * mb.removeAll(Arrays.asList()).val();                   // returns no change - empty collection
+         * mb.removeAll(Arrays.asList("apple", "banana")).val();  // returns {cherry=1}
+         * mb.removeAll(Arrays.asList()).val();                   // returns {cherry=1} (empty collection)
          * }</pre>
          *
          * @param c the collection of elements to remove all occurrences of
@@ -3172,8 +3173,8 @@ public class Builder<T> {
          * <pre>{@code
          * MultisetBuilder<String> mb = Builder.of(new Multiset<String>());
          * mb.add("apple", 3).add("banana", 2);
-         * mb.removeAllOccurrencesOf("apple").val();  // returns apple removed entirely
-         * mb.removeAllOccurrencesOf("nope").val();   // returns no change - not present
+         * mb.removeAllOccurrencesOf("apple").val();  // returns {banana=2}
+         * mb.removeAllOccurrencesOf("nope").val();   // returns {banana=2} (not present)
          * }</pre>
          *
          * @param e the element to remove all occurrences of; the whole object is the element, even when it
@@ -3195,16 +3196,16 @@ public class Builder<T> {
          * <p>The name distinguishes this from {@link #removeAllOccurrencesOf(Object)}, which removes the
          * argument itself. Overloading both on {@code Object} and on {@code Collection<?>} silently
          * mis-resolves for a multiset whose element type <i>is</i> a collection: for a
-         * {@code Multiset<List<String>>}, {@code removeAllOccurrences(someList)} would bind to the bulk
+         * {@code Multiset<List<String>>}, {@code removeAllOccurrencesOf(someList)} would bind to the bulk
          * overload and try to remove the list's <i>elements</i>, which are not members, leaving the
-         * multiset untouched.
+         * multiset untouched.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * MultisetBuilder<String> mb = Builder.of(new Multiset<String>());
          * mb.add("apple", 2).add("banana", 3).add("cherry", 1);
-         * mb.removeAllOccurrencesOfAll(Arrays.asList("apple", "banana")).val();  // returns both removed
-         * mb.removeAllOccurrencesOfAll(Arrays.asList()).val();                   // returns no change - empty collection
+         * mb.removeAllOccurrencesOfAll(Arrays.asList("apple", "banana")).val();  // returns {cherry=1}
+         * mb.removeAllOccurrencesOfAll(Arrays.asList()).val();                   // returns {cherry=1} (empty collection)
          * }</pre>
          *
          * @param c the collection whose elements should each have all their occurrences removed; may be
@@ -3278,7 +3279,7 @@ public class Builder<T> {
          * <pre>{@code
          * MapBuilder<String, Integer, LinkedHashMap<String, Integer>> mb = Builder.of(new LinkedHashMap<>());
          * mb.put("Alice", 95).put("Bob", 87).val();  // returns {Alice=95, Bob=87}
-         * mb.put("Alice", 100).val();                // replaces Alice -> 100
+         * mb.put("Alice", 100).val();                // returns {Alice=100, Bob=87} (replaces Alice)
          * }</pre>
          *
          * @param k the key with which the specified value is to be associated
@@ -3304,7 +3305,7 @@ public class Builder<T> {
          * data.put("Alice", 95);
          * data.put("Bob", 87);
          * mb.putAll(data).val();  // returns {Alice=95, Bob=87}
-         * mb.putAll(null).val();  // returns no change - null is ignored
+         * mb.putAll(null).val();  // returns {Alice=95, Bob=87} (null is ignored)
          * }</pre>
          *
          * @param m the mappings to be stored in this map
@@ -3322,8 +3323,7 @@ public class Builder<T> {
          * Associates the specified value with the specified key in this map if the key
          * is not already associated with a value or is associated with {@code null}.
          *
-         * <br />
-         * Absent -> key is not found in this map or found with {@code null} value.
+         * <p>Here, absent means the key is not found in this map or is mapped to {@code null}.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -3351,15 +3351,14 @@ public class Builder<T> {
          * if the key is not already associated with a value or is associated with {@code null}.
          * The supplier is only invoked if the value needs to be added.
          *
-         * <br />
-         * Absent -> key is not found in this map or found with {@code null} value.
+         * <p>Here, absent means the key is not found in this map or is mapped to {@code null}.</p>
          *
          * <p>The name differs from {@link #putIfAbsent(Object, Object)} on purpose. Overloading on
          * {@code V} and {@code Supplier<? extends V>} is a trap once {@code V} is wide enough to hold a
          * supplier: in a {@code MapBuilder<String, Object, ?>} the supplier overload is the more specific
          * one, so {@code putIfAbsent(key, someSupplier)} would silently store the supplier's <i>result</i>
          * instead of the supplier. Naming the two apart makes the intent explicit at the call site.
-         * The corresponding Maps utility is {@link Maps#putIfAbsent(Map, Object, Supplier)}.
+         * The corresponding Maps utility is {@link Maps#putIfAbsent(Map, Object, Supplier)}.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -3396,7 +3395,7 @@ public class Builder<T> {
          * MapBuilder<String, Integer, LinkedHashMap<String, Integer>> mb = Builder.of(new LinkedHashMap<>());
          * mb.put("Alice", 95).put("Bob", 87);
          * mb.remove("Alice").val();    // returns {Bob=87}
-         * mb.remove("Charlie").val();  // returns no change - not present
+         * mb.remove("Charlie").val();  // returns {Bob=87} (not present)
          * }</pre>
          *
          * @param k the key whose mapping is to be removed from the map
@@ -3426,7 +3425,7 @@ public class Builder<T> {
          * MapBuilder<String, Integer, LinkedHashMap<String, Integer>> mb = Builder.of(new LinkedHashMap<>());
          * mb.put("Alice", 95).put("Bob", 87).put("Charlie", 92);
          * mb.removeAll(Arrays.asList("Alice", "Charlie")).val();  // returns {Bob=87}
-         * mb.removeAll(null).val();                               // returns no change - null is ignored
+         * mb.removeAll(null).val();                               // returns {Bob=87} (null is ignored)
          * }</pre>
          *
          * @param keysToRemove the collection containing keys to be removed from the map
@@ -3437,7 +3436,10 @@ public class Builder<T> {
         public MapBuilder<K, V, M> removeAll(final Collection<?> keysToRemove) {
             if (N.notEmpty(keysToRemove)) {
                 // A key or value view of this map changes as entries are removed.
-                for (final Object k : new ArrayList<>(keysToRemove)) {
+                // Multiset.toArray() expands every occurrence, which can OOM or throw on huge counts.
+                final Object[] keys = keysToRemove instanceof Multiset<?> multiset ? multiset.elementSet().toArray() : keysToRemove.toArray();
+
+                for (final Object k : keys) {
                     //noinspection SuspiciousMethodCalls
                     val.remove(k);
                 }
@@ -3512,6 +3514,7 @@ public class Builder<T> {
          * @param key the key to map
          * @param e the value to add to the collection for this key
          * @return this builder instance for method chaining
+         * @throws NullPointerException if a new value collection is needed and the wrapped multimap's value supplier returns {@code null}
          */
         public MultimapBuilder<K, E, V, M> put(final K key, final E e) {
             val.put(key, e);
@@ -3532,6 +3535,7 @@ public class Builder<T> {
          *
          * @param m the map containing key-value pairs to add
          * @return this builder instance for method chaining
+         * @throws NullPointerException if a new value collection is needed and the wrapped multimap's value supplier returns {@code null}
          */
         public MultimapBuilder<K, E, V, M> put(final Map<? extends K, ? extends E> m) {
             val.putAll(m);
@@ -3552,6 +3556,7 @@ public class Builder<T> {
          * @param k the key to map
          * @param c the collection of values to add for this key
          * @return this builder instance for method chaining
+         * @throws NullPointerException if a new value collection is needed and the wrapped multimap's value supplier returns {@code null}
          */
         public MultimapBuilder<K, E, V, M> putMany(final K k, final Collection<? extends E> c) {
             val.putValues(k, c);
@@ -3561,7 +3566,8 @@ public class Builder<T> {
 
         /**
          * Adds multiple key-collection mappings from the specified map to the multimap.
-         * Each key is mapped to all values in its corresponding collection.
+         * Each key with a non-empty collection is mapped to all values in its corresponding collection;
+         * entries whose value collection is {@code null} or empty are skipped and do not create a key.
          * Does nothing if the map is {@code null} or empty.
          *
          * <p><b>Usage Examples:</b></p>
@@ -3573,8 +3579,9 @@ public class Builder<T> {
          * multimapBuilder.putMany(map);
          * }</pre>
          *
-         * @param m the map containing key-collection pairs to add
+         * @param m the map containing key-collection pairs to add; entries with a {@code null} or empty collection are skipped
          * @return this builder instance for method chaining
+         * @throws NullPointerException if a new value collection is needed and the wrapped multimap's value supplier returns {@code null}
          */
         public MultimapBuilder<K, E, V, M> putMany(final Map<? extends K, ? extends Collection<? extends E>> m) {
             val.putValues(m);
@@ -3584,7 +3591,7 @@ public class Builder<T> {
 
         /**
          * Adds all key-value mappings from another multimap to this multimap.
-         * All associations from the source multimap are copied.
+         * Keys in the source multimap whose value collection is empty are skipped and do not create a key.
          * Does nothing if the multimap is {@code null} or empty.
          *
          * <p>The source multimap's value-collection type is independent of this one's, so, for example, a
@@ -3596,8 +3603,9 @@ public class Builder<T> {
          * multimapBuilder.putMany(source);
          * }</pre>
          *
-         * @param m the multimap whose mappings should be added
+         * @param m the multimap whose mappings should be added; keys mapped to an empty collection are skipped
          * @return this builder instance for method chaining
+         * @throws NullPointerException if a new value collection is needed and the wrapped multimap's value supplier returns {@code null}
          * @see Multimap#putValues(Multimap)
          */
         public MultimapBuilder<K, E, V, M> putMany(final Multimap<? extends K, ? extends E, ? extends Collection<? extends E>> m) {
@@ -3798,9 +3806,9 @@ public class Builder<T> {
          * @param newColumnName the new name for the column
          * @return this builder instance for method chaining
          * @throws IllegalStateException if the wrapped Dataset is frozen
-         * @throws IllegalArgumentException if {@code columnName} is not a column of the wrapped Dataset, or
-         *         {@code newColumnName} is {@code null} or empty, or already is one (renaming a column to its own
-         *         name is a no-op)
+         * @throws IllegalArgumentException if {@code columnName} is not a column of the wrapped Dataset, or if
+         *         {@code newColumnName} is {@code null}, empty, or already a column of the wrapped Dataset (unless
+         *         equal to {@code columnName}, in which case the call is a no-op)
          */
         public DatasetBuilder renameColumn(final String columnName, final String newColumnName) throws IllegalStateException, IllegalArgumentException {
             val.renameColumn(columnName, newColumnName);
@@ -3846,17 +3854,15 @@ public class Builder<T> {
          * @param columnNames the collection of column names to rename
          * @param function the function that transforms old names to new names
          * @return this builder instance for method chaining
+         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws IllegalArgumentException if {@code function} is {@code null}, if {@code columnNames} is {@code null}
          *         or is empty while the wrapped Dataset has at least one column, or lists a column the wrapped
          *         Dataset does not have or lists the same column twice, if {@code function} returns a {@code null} or
          *         empty name, or if the renamed Dataset would have duplicated column names
-         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws RuntimeException if {@code function} throws while mapping a selected column name
          */
         public DatasetBuilder renameColumns(final Collection<String> columnNames, final Function<? super String, String> function)
-                throws IllegalArgumentException, IllegalStateException, RuntimeException {
-            N.checkArgNotNull(function, cs.function);
-
+                throws IllegalStateException, IllegalArgumentException, RuntimeException {
             val.renameColumns(columnNames, function);
 
             return this;
@@ -3872,15 +3878,13 @@ public class Builder<T> {
          *
          * @param function the function that transforms old names to new names
          * @return this builder instance for method chaining
+         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws IllegalArgumentException if {@code function} is {@code null}, if {@code function} returns a {@code null}
          *         or empty name, or if the renamed Dataset would have duplicated column names
-         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws RuntimeException if {@code function} throws while mapping a selected column name
          */
         public DatasetBuilder renameColumns(final Function<? super String, String> function)
-                throws IllegalArgumentException, IllegalStateException, RuntimeException {
-            N.checkArgNotNull(function, cs.function);
-
+                throws IllegalStateException, IllegalArgumentException, RuntimeException {
             val.renameColumns(function);
 
             return this;
@@ -3958,16 +3962,14 @@ public class Builder<T> {
          * @param fromColumnName the name of the source column
          * @param function the function to transform values from the source column
          * @return this builder instance for method chaining
+         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws IllegalArgumentException if {@code function} is {@code null}, if {@code newColumnName} is
          *         {@code null} or empty or is already a column of the wrapped Dataset, or if
          *         {@code fromColumnName} is not a column of the wrapped Dataset
-         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws RuntimeException if {@code function} throws while processing selected cell values
          */
         public DatasetBuilder addColumn(final String newColumnName, final String fromColumnName, final Function<?, ?> function)
-                throws IllegalArgumentException, IllegalStateException, RuntimeException {
-            N.checkArgNotNull(function, cs.function);
-
+                throws IllegalStateException, IllegalArgumentException, RuntimeException {
             val.addColumn(newColumnName, fromColumnName, function);
 
             return this;
@@ -3987,17 +3989,15 @@ public class Builder<T> {
          * @param fromColumnName the name of the source column
          * @param function the function to transform values from the source column
          * @return this builder instance for method chaining
+         * @throws IllegalStateException if the wrapped Dataset is frozen
+         * @throws IndexOutOfBoundsException if {@code columnIndex} is negative or greater than the column count
          * @throws IllegalArgumentException if {@code function} is {@code null}, if {@code newColumnName} is
          *         {@code null} or empty or is already a column of the wrapped Dataset, or if
          *         {@code fromColumnName} is not a column of the wrapped Dataset
-         * @throws IllegalStateException if the wrapped Dataset is frozen
-         * @throws IndexOutOfBoundsException if {@code columnIndex} is negative or greater than the column count
          * @throws RuntimeException if {@code function} throws while processing selected cell values
          */
         public DatasetBuilder addColumn(final int columnIndex, final String newColumnName, final String fromColumnName, final Function<?, ?> function)
-                throws IllegalArgumentException, IllegalStateException, IndexOutOfBoundsException, RuntimeException {
-            N.checkArgNotNull(function, cs.function);
-
+                throws IllegalStateException, IndexOutOfBoundsException, IllegalArgumentException, RuntimeException {
             val.addColumn(columnIndex, newColumnName, fromColumnName, function);
 
             return this;
@@ -4006,7 +4006,7 @@ public class Builder<T> {
         /**
          * Adds a new column by applying a function to values from multiple existing columns.
          * The function receives a reused {@link DisposableObjArray} view of the selected values for each row;
-         * it must not retain that view.
+         * it must not retain or return that view.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -4018,17 +4018,15 @@ public class Builder<T> {
          * @param fromColumnNames the names of the source columns
          * @param function the function that combines values from source columns
          * @return this builder instance for method chaining
+         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws IllegalArgumentException if {@code function} is {@code null}, if {@code newColumnName} is
          *         {@code null} or empty or is already a column of the wrapped Dataset, or if
          *         {@code fromColumnNames} is {@code null} or is empty while the wrapped Dataset has at least one
          *         column, or lists a column the wrapped Dataset does not have or lists the same column twice
-         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws RuntimeException if {@code function} throws while processing selected cell values
          */
         public DatasetBuilder addColumn(final String newColumnName, final Collection<String> fromColumnNames,
-                final Function<? super DisposableObjArray, ?> function) throws IllegalArgumentException, IllegalStateException, RuntimeException {
-            N.checkArgNotNull(function, cs.function);
-
+                final Function<? super DisposableObjArray, ?> function) throws IllegalStateException, IllegalArgumentException, RuntimeException {
             val.addColumn(newColumnName, fromColumnNames, function);
 
             return this;
@@ -4036,6 +4034,8 @@ public class Builder<T> {
 
         /**
          * Adds a new column at a specific position by applying a function to values from multiple columns.
+         * The function receives a reused {@link DisposableObjArray} view of the selected values for each row;
+         * it must not retain or return that view.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -4048,19 +4048,17 @@ public class Builder<T> {
          * @param fromColumnNames the names of the source columns
          * @param function the function that combines values from source columns
          * @return this builder instance for method chaining
+         * @throws IllegalStateException if the wrapped Dataset is frozen
+         * @throws IndexOutOfBoundsException if {@code columnIndex} is negative or greater than the column count
          * @throws IllegalArgumentException if {@code function} is {@code null}, if {@code newColumnName} is
          *         {@code null} or empty or is already a column of the wrapped Dataset, or if
          *         {@code fromColumnNames} is {@code null} or is empty while the wrapped Dataset has at least one
          *         column, or lists a column the wrapped Dataset does not have or lists the same column twice
-         * @throws IllegalStateException if the wrapped Dataset is frozen
-         * @throws IndexOutOfBoundsException if {@code columnIndex} is negative or greater than the column count
          * @throws RuntimeException if {@code function} throws while processing selected cell values
          */
         public DatasetBuilder addColumn(final int columnIndex, final String newColumnName, final Collection<String> fromColumnNames,
                 final Function<? super DisposableObjArray, ?> function)
-                throws IllegalArgumentException, IllegalStateException, IndexOutOfBoundsException, RuntimeException {
-            N.checkArgNotNull(function, cs.function);
-
+                throws IllegalStateException, IndexOutOfBoundsException, IllegalArgumentException, RuntimeException {
             val.addColumn(columnIndex, newColumnName, fromColumnNames, function);
 
             return this;
@@ -4079,16 +4077,14 @@ public class Builder<T> {
          * @param fromColumnNames a tuple containing the names of two source columns
          * @param function the binary function to combine values from the two columns
          * @return this builder instance for method chaining
+         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws IllegalArgumentException if {@code function} is {@code null}, if {@code newColumnName} is
          *         {@code null} or empty or is already a column of the wrapped Dataset, or if
          *         {@code fromColumnNames} is {@code null} or names a column the wrapped Dataset does not have
-         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws RuntimeException if {@code function} throws while processing selected cell values
          */
         public DatasetBuilder addColumn(final String newColumnName, final Tuple2<String, String> fromColumnNames, final BiFunction<?, ?, ?> function)
-                throws IllegalArgumentException, IllegalStateException, RuntimeException {
-            N.checkArgNotNull(function, cs.function);
-
+                throws IllegalStateException, IllegalArgumentException, RuntimeException {
             val.addColumn(newColumnName, fromColumnNames, function);
 
             return this;
@@ -4108,17 +4104,15 @@ public class Builder<T> {
          * @param fromColumnNames a tuple containing the names of two source columns
          * @param function the binary function to combine values from the two columns
          * @return this builder instance for method chaining
+         * @throws IllegalStateException if the wrapped Dataset is frozen
+         * @throws IndexOutOfBoundsException if {@code columnIndex} is negative or greater than the column count
          * @throws IllegalArgumentException if {@code function} is {@code null}, if {@code newColumnName} is
          *         {@code null} or empty or is already a column of the wrapped Dataset, or if
          *         {@code fromColumnNames} is {@code null} or names a column the wrapped Dataset does not have
-         * @throws IllegalStateException if the wrapped Dataset is frozen
-         * @throws IndexOutOfBoundsException if {@code columnIndex} is negative or greater than the column count
          * @throws RuntimeException if {@code function} throws while processing selected cell values
          */
         public DatasetBuilder addColumn(final int columnIndex, final String newColumnName, final Tuple2<String, String> fromColumnNames,
-                final BiFunction<?, ?, ?> function) throws IllegalArgumentException, IllegalStateException, IndexOutOfBoundsException, RuntimeException {
-            N.checkArgNotNull(function, cs.function);
-
+                final BiFunction<?, ?, ?> function) throws IllegalStateException, IndexOutOfBoundsException, IllegalArgumentException, RuntimeException {
             val.addColumn(columnIndex, newColumnName, fromColumnNames, function);
 
             return this;
@@ -4137,16 +4131,14 @@ public class Builder<T> {
          * @param fromColumnNames a tuple containing the names of three source columns
          * @param function the ternary function to combine values from the three columns
          * @return this builder instance for method chaining
+         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws IllegalArgumentException if {@code function} is {@code null}, if {@code newColumnName} is
          *         {@code null} or empty or is already a column of the wrapped Dataset, or if
          *         {@code fromColumnNames} is {@code null} or names a column the wrapped Dataset does not have
-         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws RuntimeException if {@code function} throws while processing selected cell values
          */
         public DatasetBuilder addColumn(final String newColumnName, final Tuple3<String, String, String> fromColumnNames,
-                final TriFunction<?, ?, ?, ?> function) throws IllegalArgumentException, IllegalStateException, RuntimeException {
-            N.checkArgNotNull(function, cs.function);
-
+                final TriFunction<?, ?, ?, ?> function) throws IllegalStateException, IllegalArgumentException, RuntimeException {
             val.addColumn(newColumnName, fromColumnNames, function);
 
             return this;
@@ -4166,17 +4158,15 @@ public class Builder<T> {
          * @param fromColumnNames a tuple containing the names of three source columns
          * @param function the ternary function to combine values from the three columns
          * @return this builder instance for method chaining
+         * @throws IllegalStateException if the wrapped Dataset is frozen
+         * @throws IndexOutOfBoundsException if {@code columnIndex} is negative or greater than the column count
          * @throws IllegalArgumentException if {@code function} is {@code null}, if {@code newColumnName} is
          *         {@code null} or empty or is already a column of the wrapped Dataset, or if
          *         {@code fromColumnNames} is {@code null} or names a column the wrapped Dataset does not have
-         * @throws IllegalStateException if the wrapped Dataset is frozen
-         * @throws IndexOutOfBoundsException if {@code columnIndex} is negative or greater than the column count
          * @throws RuntimeException if {@code function} throws while processing selected cell values
          */
         public DatasetBuilder addColumn(final int columnIndex, final String newColumnName, final Tuple3<String, String, String> fromColumnNames,
-                final TriFunction<?, ?, ?, ?> function) throws IllegalArgumentException, IllegalStateException, IndexOutOfBoundsException, RuntimeException {
-            N.checkArgNotNull(function, cs.function);
-
+                final TriFunction<?, ?, ?, ?> function) throws IllegalStateException, IndexOutOfBoundsException, IllegalArgumentException, RuntimeException {
             val.addColumn(columnIndex, newColumnName, fromColumnNames, function);
 
             return this;
@@ -4232,14 +4222,12 @@ public class Builder<T> {
          *
          * @param filter the predicate to test column names; columns returning {@code true} are removed
          * @return this builder instance for method chaining
+         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws IllegalArgumentException if {@code filter} is {@code null}, or if it selects every column while the
          *         wrapped Dataset still has rows
-         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws RuntimeException if {@code filter} throws while testing a column name
          */
-        public DatasetBuilder removeColumns(final Predicate<? super String> filter) throws IllegalArgumentException, IllegalStateException, RuntimeException {
-            N.checkArgNotNull(filter, cs.filter);
-
+        public DatasetBuilder removeColumns(final Predicate<? super String> filter) throws IllegalStateException, IllegalArgumentException, RuntimeException {
             val.removeColumns(filter);
 
             return this;
@@ -4257,16 +4245,14 @@ public class Builder<T> {
          * @param columnName the name of the column to update
          * @param function the function to transform each value in the column
          * @return this builder instance for method chaining
+         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws IllegalArgumentException if {@code function} is {@code null}, or if {@code columnName} is not a
          *         column of the wrapped Dataset
-         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws RuntimeException if {@code function} throws while processing selected cell values; the update is in
          *         place and not all-or-nothing, so cells already updated keep their new values
          */
         public DatasetBuilder updateColumn(final String columnName, final Function<?, ?> function)
-                throws IllegalArgumentException, IllegalStateException, RuntimeException {
-            N.checkArgNotNull(function, cs.function);
-
+                throws IllegalStateException, IllegalArgumentException, RuntimeException {
             val.updateColumn(columnName, function);
 
             return this;
@@ -4277,7 +4263,7 @@ public class Builder<T> {
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
-         * // func receives the row index, the column name and the current value (typed as Object)
+         * // function receives the row index, the column name and the current value (typed as Object)
          * datasetBuilder.updateColumns(Arrays.asList("price", "cost"), (i, c, v) -> ((Double) v) * 1.1);
          * }</pre>
          *
@@ -4285,17 +4271,15 @@ public class Builder<T> {
          * @param function the function to transform values in the specified columns; it receives the row index,
          *             the column name and the current value
          * @return this builder instance for method chaining
+         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws IllegalArgumentException if {@code function} is {@code null}, if {@code columnNames} is {@code null},
          *         or if it lists a column the wrapped Dataset does not have or lists the same column twice
-         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws RuntimeException if {@code function} throws while processing selected cell values; the update is in
          *         place and not all-or-nothing, so cells already updated keep their new values
          * @see Dataset#updateColumns(Collection, IntBiObjFunction)
          */
         public DatasetBuilder updateColumns(final Collection<String> columnNames, final IntBiObjFunction<String, ?, ?> function)
-                throws IllegalArgumentException, IllegalStateException, RuntimeException {
-            N.checkArgNotNull(function, cs.function);
-
+                throws IllegalStateException, IllegalArgumentException, RuntimeException {
             val.updateColumns(columnNames, function);
 
             return this;
@@ -4406,6 +4390,8 @@ public class Builder<T> {
 
         /**
          * Combines multiple columns into a single new column using a custom combine function.
+         * The function receives a reused {@link DisposableObjArray} view of the selected values for each row;
+         * it must not retain or return that view.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -4417,17 +4403,15 @@ public class Builder<T> {
          * @param newColumnName the name of the resulting combined column
          * @param combineFunction the function that combines values from the source columns
          * @return this builder instance for method chaining
+         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws IllegalArgumentException if {@code combineFunction} is {@code null}, if {@code columnNames} is
          *         {@code null} or empty or lists a column the wrapped Dataset does not have or lists the same
          *         column twice, or if {@code newColumnName} is {@code null} or empty or is already a column of the
          *         wrapped Dataset
-         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws RuntimeException if {@code combineFunction} throws while processing selected cell values
          */
         public DatasetBuilder combineColumns(final Collection<String> columnNames, final String newColumnName,
-                final Function<? super DisposableObjArray, ?> combineFunction) throws IllegalArgumentException, IllegalStateException, RuntimeException {
-            N.checkArgNotNull(combineFunction, cs.combineFunction);
-
+                final Function<? super DisposableObjArray, ?> combineFunction) throws IllegalStateException, IllegalArgumentException, RuntimeException {
             val.combineColumns(columnNames, newColumnName, combineFunction);
 
             return this;
@@ -4446,16 +4430,14 @@ public class Builder<T> {
          * @param newColumnName the name of the resulting combined column
          * @param combineFunction the binary function to combine values from the two columns
          * @return this builder instance for method chaining
+         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws IllegalArgumentException if {@code columnNames} or {@code combineFunction} is {@code null}, if {@code columnNames} names a
          *         column the wrapped Dataset does not have or names the same column twice, or if
          *         {@code newColumnName} is {@code null} or empty or is already a column of the wrapped Dataset
-         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws RuntimeException if {@code combineFunction} throws while processing selected cell values
          */
         public DatasetBuilder combineColumns(final Tuple2<String, String> columnNames, final String newColumnName, final BiFunction<?, ?, ?> combineFunction)
-                throws IllegalArgumentException, IllegalStateException, RuntimeException {
-            N.checkArgNotNull(combineFunction, cs.combineFunction);
-
+                throws IllegalStateException, IllegalArgumentException, RuntimeException {
             val.combineColumns(columnNames, newColumnName, combineFunction);
 
             return this;
@@ -4474,16 +4456,14 @@ public class Builder<T> {
          * @param newColumnName the name of the resulting combined column
          * @param combineFunction the ternary function to combine values from the three columns
          * @return this builder instance for method chaining
+         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws IllegalArgumentException if {@code columnNames} or {@code combineFunction} is {@code null}, if {@code columnNames} names a
          *         column the wrapped Dataset does not have or names the same column twice, or if
          *         {@code newColumnName} is {@code null} or empty or is already a column of the wrapped Dataset
-         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws RuntimeException if {@code combineFunction} throws while processing selected cell values
          */
         public DatasetBuilder combineColumns(final Tuple3<String, String, String> columnNames, final String newColumnName,
-                final TriFunction<?, ?, ?, ?> combineFunction) throws IllegalArgumentException, IllegalStateException, RuntimeException {
-            N.checkArgNotNull(combineFunction, cs.combineFunction);
-
+                final TriFunction<?, ?, ?, ?> combineFunction) throws IllegalStateException, IllegalArgumentException, RuntimeException {
             val.combineColumns(columnNames, newColumnName, combineFunction);
 
             return this;
@@ -4503,18 +4483,17 @@ public class Builder<T> {
          * @param newColumnNames the names of the new columns to create
          * @param divideFunction the function that splits a value into multiple values
          * @return this builder instance for method chaining
+         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws IllegalArgumentException if {@code divideFunction} is {@code null}, if {@code columnName} is not a
          *         column of the wrapped Dataset, if {@code newColumnNames} is {@code null} or empty or holds a
          *         duplicate, a {@code null} or empty name, or a name that is already a column of the wrapped Dataset,
          *         or if {@code divideFunction} returns a list whose size differs from the size of {@code newColumnNames}
          * @throws NullPointerException if {@code divideFunction} returns {@code null}
-         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws RuntimeException if {@code divideFunction} throws while processing selected cell values
          */
         public DatasetBuilder divideColumn(final String columnName, final Collection<String> newColumnNames,
-                final Function<?, ? extends List<?>> divideFunction) throws IllegalArgumentException, IllegalStateException, RuntimeException {
-            N.checkArgNotNull(divideFunction, cs.divideFunction);
-
+                final Function<?, ? extends List<?>> divideFunction)
+                throws IllegalStateException, IllegalArgumentException, NullPointerException, RuntimeException {
             val.divideColumn(columnName, newColumnNames, divideFunction);
 
             return this;
@@ -4522,7 +4501,8 @@ public class Builder<T> {
 
         /**
          * Divides a single column into multiple new columns using a consumer that populates an array.
-         * The consumer receives the source value and an output array to fill.
+         * The consumer receives the source value and a reused output array (cleared to {@code null} before each row)
+         * to fill; it must not retain that array.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -4539,16 +4519,14 @@ public class Builder<T> {
          * @param newColumnNames the names of the new columns to create
          * @param output the consumer that populates the output array with divided values
          * @return this builder instance for method chaining
+         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws IllegalArgumentException if {@code output} is {@code null}, if {@code columnName} is not a
          *         column of the wrapped Dataset, or if {@code newColumnNames} is {@code null} or empty or holds a
          *         duplicate, a {@code null} or empty name, or a name that is already a column of the wrapped Dataset
-         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws RuntimeException if {@code output} throws while processing selected cell values
          */
         public DatasetBuilder divideColumn(final String columnName, final Collection<String> newColumnNames, final BiConsumer<?, Object[]> output)
-                throws IllegalArgumentException, IllegalStateException, RuntimeException {
-            N.checkArgNotNull(output, cs.output);
-
+                throws IllegalStateException, IllegalArgumentException, RuntimeException {
             val.divideColumn(columnName, newColumnNames, output);
 
             return this;
@@ -4556,6 +4534,8 @@ public class Builder<T> {
 
         /**
          * Divides a single column into two new columns using a consumer that populates a Pair.
+         * The consumer receives the source value and a reused {@link Pair} (reset to {@code null} elements before
+         * each row) to populate; it must not retain that {@code Pair}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -4571,16 +4551,14 @@ public class Builder<T> {
          * @param newColumnNames a tuple containing the names of two new columns
          * @param output the consumer that populates the output pair
          * @return this builder instance for method chaining
+         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws IllegalArgumentException if {@code newColumnNames} or {@code output} is {@code null}, if {@code columnName} is not a
          *         column of the wrapped Dataset, or if {@code newColumnNames} holds a duplicate, a {@code null} or
          *         empty name, or a name that is already a column of the wrapped Dataset
-         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws RuntimeException if {@code output} throws while processing selected cell values
          */
         public DatasetBuilder divideColumn(final String columnName, final Tuple2<String, String> newColumnNames,
-                final BiConsumer<?, Pair<Object, Object>> output) throws IllegalArgumentException, IllegalStateException, RuntimeException {
-            N.checkArgNotNull(output, cs.output);
-
+                final BiConsumer<?, Pair<Object, Object>> output) throws IllegalStateException, IllegalArgumentException, RuntimeException {
             val.divideColumn(columnName, newColumnNames, output);
 
             return this;
@@ -4588,6 +4566,8 @@ public class Builder<T> {
 
         /**
          * Divides a single column into three new columns using a consumer that populates a Triple.
+         * The consumer receives the source value and a reused {@link Triple} (reset to {@code null} elements before
+         * each row) to populate; it must not retain that {@code Triple}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -4604,16 +4584,14 @@ public class Builder<T> {
          * @param newColumnNames a tuple containing the names of three new columns
          * @param output the consumer that populates the output triple
          * @return this builder instance for method chaining
+         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws IllegalArgumentException if {@code newColumnNames} or {@code output} is {@code null}, if {@code columnName} is not a
          *         column of the wrapped Dataset, or if {@code newColumnNames} holds a duplicate, a {@code null} or
          *         empty name, or a name that is already a column of the wrapped Dataset
-         * @throws IllegalStateException if the wrapped Dataset is frozen
          * @throws RuntimeException if {@code output} throws while processing selected cell values
          */
         public DatasetBuilder divideColumn(final String columnName, final Tuple3<String, String, String> newColumnNames,
-                final BiConsumer<?, Triple<Object, Object, Object>> output) throws IllegalArgumentException, IllegalStateException, RuntimeException {
-            N.checkArgNotNull(output, cs.output);
-
+                final BiConsumer<?, Triple<Object, Object, Object>> output) throws IllegalStateException, IllegalArgumentException, RuntimeException {
             val.divideColumn(columnName, newColumnNames, output);
 
             return this;
@@ -4630,14 +4608,12 @@ public class Builder<T> {
          *
          * @param function the function to transform all values in the dataset
          * @return this builder instance for method chaining
-         * @throws IllegalArgumentException if {@code function} is {@code null}.
          * @throws IllegalStateException if the wrapped Dataset is frozen
+         * @throws IllegalArgumentException if {@code function} is {@code null}.
          * @throws RuntimeException if {@code function} throws while processing selected cell values; the update is in
          *         place and not all-or-nothing, so cells already updated keep their new values
          */
-        public DatasetBuilder updateAll(final Function<?, ?> function) throws IllegalArgumentException, IllegalStateException, RuntimeException {
-            N.checkArgNotNull(function, cs.function);
-
+        public DatasetBuilder updateAll(final Function<?, ?> function) throws IllegalStateException, IllegalArgumentException, RuntimeException {
             val.updateAll(function);
 
             return this;
@@ -4660,16 +4636,14 @@ public class Builder<T> {
          * @param function the function applied to each cell; receives the row index, column name, and
          *             current value, and returns the new value
          * @return this builder instance for method chaining
-         * @throws IllegalArgumentException if {@code function} is {@code null}.
          * @throws IllegalStateException if the wrapped Dataset is frozen
+         * @throws IllegalArgumentException if {@code function} is {@code null}.
          * @throws RuntimeException if {@code function} throws while processing selected cell values; the update is in
          *         place and not all-or-nothing, so cells already updated keep their new values
          * @see Dataset#updateAll(IntBiObjFunction)
          */
         public DatasetBuilder updateAll(final IntBiObjFunction<String, ?, ?> function)
-                throws IllegalArgumentException, IllegalStateException, RuntimeException {
-            N.checkArgNotNull(function, cs.function);
-
+                throws IllegalStateException, IllegalArgumentException, RuntimeException {
             val.updateAll(function);
 
             return this;
@@ -4686,15 +4660,13 @@ public class Builder<T> {
          * @param predicate the condition to test each value
          * @param newValue the replacement value for matching elements
          * @return this builder instance for method chaining
-         * @throws IllegalArgumentException if {@code predicate} is {@code null}.
          * @throws IllegalStateException if the wrapped Dataset is frozen
+         * @throws IllegalArgumentException if {@code predicate} is {@code null}.
          * @throws RuntimeException if {@code predicate} throws; the replacement is in place and not all-or-nothing,
          *         so cells already replaced keep {@code newValue}
          */
         public DatasetBuilder replaceIf(final Predicate<?> predicate, final Object newValue)
-                throws IllegalArgumentException, IllegalStateException, RuntimeException {
-            N.checkArgNotNull(predicate, cs.predicate);
-
+                throws IllegalStateException, IllegalArgumentException, RuntimeException {
             val.replaceIf(predicate, newValue);
 
             return this;
@@ -4715,16 +4687,14 @@ public class Builder<T> {
          *                  should be replaced
          * @param newValue the replacement value for cells satisfying the predicate
          * @return this builder instance for method chaining
-         * @throws IllegalArgumentException if {@code predicate} is {@code null}.
          * @throws IllegalStateException if the wrapped Dataset is frozen
+         * @throws IllegalArgumentException if {@code predicate} is {@code null}.
          * @throws RuntimeException if {@code predicate} throws; the replacement is in place and not all-or-nothing,
          *         so cells already replaced keep {@code newValue}
          * @see Dataset#replaceIf(IntBiObjPredicate, Object)
          */
         public DatasetBuilder replaceIf(final IntBiObjPredicate<String, ?> predicate, final Object newValue)
-                throws IllegalArgumentException, IllegalStateException, RuntimeException {
-            N.checkArgNotNull(predicate, cs.predicate);
-
+                throws IllegalStateException, IllegalArgumentException, RuntimeException {
             val.replaceIf(predicate, newValue);
 
             return this;
@@ -4832,8 +4802,6 @@ public class Builder<T> {
      */
     public static <T> ComparisonBuilder compare(final T left, final T right, final Comparator<? super T> comparator)
             throws IllegalArgumentException, NullPointerException {
-        N.checkArgNotNull(comparator, cs.comparator);
-
         return new ComparisonBuilder().compare(left, right, comparator);
     }
 
@@ -5155,8 +5123,6 @@ public class Builder<T> {
      */
     public static <T> EquivalenceBuilder equals(final T left, final T right, final BiPredicate<? super T, ? super T> predicate)
             throws IllegalArgumentException {
-        N.checkArgNotNull(predicate, cs.predicate);
-
         return new EquivalenceBuilder().equals(left, right, predicate);
     }
 
@@ -5412,8 +5378,6 @@ public class Builder<T> {
      *         propagates unchanged
      */
     public static <T> HashCodeBuilder hash(final T value, final ToIntFunction<? super T> function) throws IllegalArgumentException, NullPointerException {
-        N.checkArgNotNull(function, cs.function);
-
         return new HashCodeBuilder().hash(value, function);
     }
 
@@ -6623,7 +6587,7 @@ public class Builder<T> {
          * Object.hashCode() method.
          *
          * <p>The hash code is updated using the formula:
-         * {@code result = result * 31 + func.applyAsInt(value)}</p>
+         * {@code result = result * 31 + function.applyAsInt(value)}</p>
          *
          * <p><b>The function receives {@code value} unchanged, {@code null} included.</b> Unlike
          * {@link #hash(Object)}, no null-handling is applied before the call, so a function that dereferences

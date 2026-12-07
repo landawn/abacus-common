@@ -2,6 +2,7 @@ package com.landawn.abacus.util;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.Test;
@@ -199,5 +200,19 @@ public class MutableByteTest extends TestBase {
         assertEquals(0, m.value());
         m.setValue((byte) 5);
         assertEquals(5, m.value());
+    }
+
+    @Test
+    public void testSetIfNullAndExceptionAndCompareToNull() {
+        final MutableByte m = MutableByte.of((byte) 10);
+        assertThrows(IllegalArgumentException.class, () -> m.setIf(null, (byte) 20));
+        assertEquals((byte) 10, m.value());
+
+        assertThrows(IllegalStateException.class, () -> m.setIf(v -> {
+            throw new IllegalStateException("boom");
+        }, (byte) 20));
+        assertEquals((byte) 10, m.value());
+
+        assertThrows(NullPointerException.class, () -> m.compareTo(null));
     }
 }

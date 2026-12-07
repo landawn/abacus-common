@@ -17,6 +17,7 @@ package com.landawn.abacus.util;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.Provider;
+import java.util.Base64;
 import java.util.Objects;
 
 import com.landawn.abacus.annotation.MayReturnNull;
@@ -123,8 +124,8 @@ public final class Password {
      * Digests the given password string with the configured algorithm and returns
      * the resulting digest encoded in Base64 format. The input is encoded as UTF-8 without
      * Unicode normalization, so canonically equivalent strings may have different digests.
-     * This method is synchronized because
-     * the underlying {@link MessageDigest} instance is reused.
+     * Access to the underlying {@link MessageDigest} instance is synchronized on this
+     * {@code Password} instance so that it may be safely shared across threads.
      *
      * <p><b>&#9888;&#65039; Password storage:</b> The returned value is a fast unsalted digest,
      * not a password-storage hash.</p>
@@ -141,17 +142,25 @@ public final class Password {
      * @throws IllegalArgumentException if {@code x} contains an unpaired UTF-16 surrogate
      */
     @MayReturnNull
-    public synchronized String digest(final String x) throws IllegalArgumentException {
+    public String digest(final String x) throws IllegalArgumentException {
         if (x == null) {
             return null;
         }
 
+        return Strings.base64Encode(digestBytes(x));
+    }
+
+    private byte[] digestBytes(final String x) {
         // Replacing malformed UTF-16 with '?' would make distinct passwords share a digest.
         Utf8.encodedLength(x);
-        try {
-            return Strings.base64Encode(msgDigest.digest(x.getBytes(Charsets.UTF_8)));
-        } finally {
-            msgDigest.reset();
+        final byte[] inputBytes = x.getBytes(Charsets.UTF_8);
+
+        synchronized (this) {
+            try {
+                return msgDigest.digest(inputBytes);
+            } finally {
+                msgDigest.reset();
+            }
         }
     }
 
@@ -189,9 +198,9 @@ public final class Password {
             return false;
         }
 
-        final String digest = digest(plainPassword);
+        final byte[] rawDigest = digestBytes(plainPassword);
 
-        return MessageDigest.isEqual(digest.getBytes(Charsets.UTF_8), encodedDigest.getBytes(Charsets.UTF_8));
+        return MessageDigest.isEqual(Base64.getEncoder().encode(rawDigest), encodedDigest.getBytes(Charsets.UTF_8));
     }
 
     /**
@@ -202,7 +211,7 @@ public final class Password {
      */
     @Override
     public int hashCode() {
-        return Objects.hash(algorithm);
+        return 31 + Objects.hashCode(algorithm);
     }
 
     /**

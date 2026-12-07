@@ -807,4 +807,56 @@ public class HttpHeadersTest extends TestBase {
         assertEquals(Arrays.asList("a=1", "b=2"), headers.get("Cookie"));
     }
 
+    @Test
+    public void testValueOfInstantMatchesHttpDateAndRejectsOverflow() {
+        final java.time.Instant epoch = java.time.Instant.EPOCH;
+        assertEquals("Thu, 01 Jan 1970 00:00:00 GMT", HttpHeaders.valueOf(epoch));
+        assertEquals(HttpHeaders.valueOf(new Date(1700000000000L)), HttpHeaders.valueOf(java.time.Instant.ofEpochMilli(1700000000000L)));
+        assertEquals(HttpHeaders.valueOf(new Date(-1000L)), HttpHeaders.valueOf(java.time.Instant.ofEpochMilli(-1000L)));
+        assertThrows(ArithmeticException.class, () -> HttpHeaders.valueOf(java.time.Instant.MAX));
+    }
+
+    @Test
+    public void testSetAllRejectsNullKeyAtomically() {
+        final HttpHeaders headers = HttpHeaders.create().set("Existing", "1");
+        final Map<String, Object> invalid = new LinkedHashMap<>();
+        invalid.put("Added", "2");
+        invalid.put(null, "3");
+
+        assertThrows(IllegalArgumentException.class, () -> headers.setAll(invalid));
+        assertEquals("1", headers.get("Existing"));
+        assertNull(headers.get("Added"));
+    }
+
+    @Test
+    public void testEqualsFastPathsAndCaseVariantDuplicates() {
+        assertEquals(HttpHeaders.create(), HttpHeaders.create());
+        assertEquals(HttpHeaders.wrap(Map.of()), HttpHeaders.create());
+
+        // Exact-key fast path (including null values)
+        final HttpHeaders exactA = HttpHeaders.create().set("A", "1").set("B", null).set("C", "3");
+        final HttpHeaders exactB = HttpHeaders.create().set("C", "3").set("B", null).set("A", "1");
+        final HttpHeaders exactDiffVal = HttpHeaders.create().set("A", "1").set("B", "not-null").set("C", "3");
+        assertEquals(exactA, exactB);
+        assertFalse(exactA.equals(exactDiffVal));
+
+        // Case-variant with multiple wrapped duplicate keys (exercises swap-with-last fallback)
+        final Map<String, Object> m1 = new LinkedHashMap<>();
+        m1.put("X-Dup", 1);
+        m1.put("x-dup", 2);
+        m1.put("X-DUP", 3);
+        m1.put("Other", null);
+        final Map<String, Object> m2 = new LinkedHashMap<>();
+        m2.put("other", null);
+        m2.put("x-DUP", 3);
+        m2.put("X-dup", 1);
+        m2.put("x-DuP", 2);
+        assertEquals(HttpHeaders.wrap(m1), HttpHeaders.wrap(m2));
+        assertEquals(HttpHeaders.wrap(m2), HttpHeaders.wrap(m1));
+        assertEquals(HttpHeaders.wrap(m1).hashCode(), HttpHeaders.wrap(m2).hashCode());
+
+        m2.put("x-DuP", 99);
+        assertFalse(HttpHeaders.wrap(m1).equals(HttpHeaders.wrap(m2)));
+    }
+
 }

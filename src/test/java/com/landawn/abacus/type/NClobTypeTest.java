@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import java.io.IOException;
 import java.lang.reflect.Proxy;
 import java.sql.CallableStatement;
 import java.sql.Clob;
@@ -26,6 +27,11 @@ import org.mockito.Mockito;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.exception.UncheckedSQLException;
+import com.landawn.abacus.parser.JsonSerConfig;
+import com.landawn.abacus.parser.XmlSerConfig;
+import com.landawn.abacus.util.BufferedJsonWriter;
+import com.landawn.abacus.util.BufferedXmlWriter;
+import com.landawn.abacus.util.Objectory;
 
 public class NClobTypeTest extends TestBase {
 
@@ -348,5 +354,106 @@ public class NClobTypeTest extends TestBase {
 
         final IllegalStateException ex = assertThrows(IllegalStateException.class, () -> new NClobType().stringOf(nclob));
         assertEquals("free failed", ex.getMessage());
+    }
+
+    @Test
+    public void testSerializeTo_nullWriterFailsFastWithoutTouchingNClob() throws SQLException {
+        assertThrows(NullPointerException.class, () -> nClobType.serializeTo(null, mockNClob, JsonSerConfig.create()));
+        Mockito.verify(mockNClob, Mockito.never()).free();
+        Mockito.verify(mockNClob, Mockito.never()).length();
+        Mockito.verify(mockNClob, Mockito.never()).getSubString(ArgumentMatchers.anyLong(), ArgumentMatchers.anyInt());
+
+        assertThrows(NullPointerException.class, () -> nClobType.serializeTo(null, null, null));
+    }
+
+    @Test
+    public void testSerializeTo_readFailureDoesNotWriteOpeningQuote() throws SQLException {
+        Mockito.when(mockNClob.length()).thenReturn(3L);
+        Mockito.when(mockNClob.getSubString(1, 3)).thenThrow(new SQLException("read failed"));
+
+        final BufferedJsonWriter writer = Objectory.createBufferedJsonWriter();
+        try {
+            assertThrows(UncheckedSQLException.class, () -> nClobType.serializeTo(writer, mockNClob, JsonSerConfig.create()));
+            assertEquals("", writer.toString());
+            Mockito.verify(mockNClob).free();
+        } finally {
+            Objectory.recycle(writer);
+        }
+    }
+
+    @Test
+    public void testSerializeTo_nullNormalQuotedXmlAndNullStringOf() throws SQLException, IOException {
+        // null NClob -> "null"
+        final BufferedJsonWriter nullWriter = Objectory.createBufferedJsonWriter();
+        try {
+            nClobType.serializeTo(nullWriter, null, null);
+            assertEquals("null", nullWriter.toString());
+        } finally {
+            Objectory.recycle(nullWriter);
+        }
+
+        // config == null -> unquoted content and frees NClob
+        final BufferedJsonWriter unquotedWriter = Objectory.createBufferedJsonWriter();
+        try {
+            final SerialClob delegate = new SerialClob("hello".toCharArray());
+            nClobType.serializeTo(unquotedWriter, nclobOver(delegate), null);
+            assertEquals("hello", unquotedWriter.toString());
+            assertThrows(SerialException.class, delegate::length);
+        } finally {
+            Objectory.recycle(unquotedWriter);
+        }
+
+        // JsonSerConfig -> double-quoted and escaped
+        final BufferedJsonWriter jsonWriter = Objectory.createBufferedJsonWriter();
+        try {
+            final SerialClob delegate = new SerialClob("a\"b".toCharArray());
+            nClobType.serializeTo(jsonWriter, nclobOver(delegate), JsonSerConfig.create());
+            assertEquals("\"a\\\"b\"", jsonWriter.toString());
+            assertThrows(SerialException.class, delegate::length);
+        } finally {
+            Objectory.recycle(jsonWriter);
+        }
+
+        // JsonSerConfig with single quote
+        final BufferedJsonWriter singleQuoteWriter = Objectory.createBufferedJsonWriter();
+        try {
+            nClobType.serializeTo(singleQuoteWriter, nclobOver(new SerialClob("a'b".toCharArray())), JsonSerConfig.create().setStringQuotation('\''));
+            assertEquals("'a\\'b'", singleQuoteWriter.toString());
+        } finally {
+            Objectory.recycle(singleQuoteWriter);
+        }
+
+        // Empty NClob -> "" under JsonSerConfig
+        final BufferedJsonWriter emptyWriter = Objectory.createBufferedJsonWriter();
+        try {
+            nClobType.serializeTo(emptyWriter, nclobOver(new SerialClob(new char[0])), JsonSerConfig.create());
+            assertEquals("\"\"", emptyWriter.toString());
+        } finally {
+            Objectory.recycle(emptyWriter);
+        }
+
+        // XmlSerConfig (stringQuotation == 0) -> XML-escaped content
+        final BufferedXmlWriter xmlWriter = Objectory.createBufferedXmlWriter();
+        try {
+            nClobType.serializeTo(xmlWriter, nclobOver(new SerialClob("a<b&c".toCharArray())), XmlSerConfig.create());
+            assertEquals("a&lt;b&amp;c", xmlWriter.toString());
+        } finally {
+            Objectory.recycle(xmlWriter);
+        }
+
+        // Subclass whose stringOf returns null -> writes "null"
+        final NClobType nullStringOfType = new NClobType() {
+            @Override
+            public String stringOf(final NClob x) {
+                return null;
+            }
+        };
+        final BufferedJsonWriter nullStrWriter = Objectory.createBufferedJsonWriter();
+        try {
+            nullStringOfType.serializeTo(nullStrWriter, mockNClob, JsonSerConfig.create());
+            assertEquals("null", nullStrWriter.toString());
+        } finally {
+            Objectory.recycle(nullStrWriter);
+        }
     }
 }

@@ -284,5 +284,14 @@ public class JodaMutableDateTimeTypeTest extends TestBase {
         assertNull(mutableDateTimeType.valueOf((Object) null));
         assertEquals(new MutableDateTime(1700000000123L), mutableDateTimeType.valueOf(1700000000123L));
         assertEquals(new MutableDateTime(1700000000123L), mutableDateTimeType.valueOf(new Date(1700000000123L)));
+
+        final java.util.Calendar cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC"));
+        cal.setTimeInMillis(1703502645123L);
+        assertEquals(1703502645123L, mutableDateTimeType.valueOf((Object) cal).getMillis());
+
+        final DateTime year10000 = new DateTime(10000, 1, 1, 0, 0, DateTimeZone.UTC);
+        final MutableDateTime converted = mutableDateTimeType.valueOf((Object) year10000);
+        assertEquals(year10000.getMillis(), converted.getMillis());
+        assertEquals(DateTimeZone.UTC, converted.getZone());
     }
 }

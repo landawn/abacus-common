@@ -42,7 +42,7 @@ import com.landawn.abacus.annotation.Beta;
  * method pattern, defining the contract and common functionality while allowing concrete implementations
  * to optimize type-specific operations.</p>
  *
- * <p><b>Key Features:</b>
+ * <p><b>Key Features:</b></p>
  * <ul>
  *   <li><b>Primitive Storage:</b> Direct primitive storage; conversion methods such as {@link #boxed()} box elements</li>
  *   <li><b>Memory Efficiency:</b> Compact array-based storage with intelligent capacity management</li>
@@ -54,14 +54,14 @@ import com.landawn.abacus.annotation.Beta;
  *   <li><b>Random Access:</b> O(1) element access by index through RandomAccess interface</li>
  * </ul>
  *
- * <p><b>Generic Type Parameters:</b>
+ * <p><b>Generic Type Parameters:</b></p>
  * <ul>
  *   <li><b>B:</b> The boxed wrapper type (e.g., Integer for int, Double for double, Boolean for boolean)</li>
  *   <li><b>A:</b> The primitive array type (e.g., int[] for int, double[] for double, boolean[] for boolean)</li>
  *   <li><b>L:</b> The concrete list type extending this class (enabling fluent method chaining)</li>
  * </ul>
  *
- * <p><b>Common Use Cases:</b>
+ * <p><b>Common Use Cases:</b></p>
  * <ul>
  *   <li><b>High-Performance Computing:</b> Numerical computations requiring minimal memory overhead</li>
  *   <li><b>Large Dataset Processing:</b> Efficient storage and manipulation of primitive arrays</li>
@@ -101,7 +101,7 @@ import com.landawn.abacus.annotation.Beta;
  * int[] primitiveArray = numbers.toArray();
  * }</pre>
  *
- * <p><b>Core Operations Categories:</b>
+ * <p><b>Core Operations Categories:</b></p>
  * <ul>
  *   <li><b>Basic Operations:</b> add, remove, get, set, size, isEmpty, clear</li>
  *   <li><b>Bulk Operations:</b> addAll, removeAll, retainAll, containsAll</li>
@@ -115,16 +115,16 @@ import com.landawn.abacus.annotation.Beta;
  * </ul>
  *
  * <p><b>Empty-list access style (first/last vs getFirst/getLast):</b>
- * Concrete subclasses expose two complementary pairs for end-element access:
+ * Concrete subclasses expose two complementary pairs for end-element access:</p>
  * <ul>
  *   <li><b>{@code first()}/{@code last()}:</b> return an {@code Optional*} (empty list → empty optional)</li>
  *   <li><b>{@code getFirst()}/{@code getLast()}:</b> return the primitive value, or throw
  *       {@link NoSuchElementException} if the list is empty (JDK {@code SequencedCollection} style)</li>
  * </ul>
- * Prefer {@code first()}/{@code last()} when absence is expected; prefer {@code getFirst()}/{@code getLast()}
- * when the list is known non-empty and a missing element should fail fast.
+ * <p>Prefer {@code first()}/{@code last()} when absence is expected; prefer {@code getFirst()}/{@code getLast()}
+ * when the list is known non-empty and a missing element should fail fast.</p>
  *
- * <p><b>Performance Characteristics:</b>
+ * <p><b>Performance Characteristics:</b></p>
  * <ul>
  *   <li><b>Access:</b> O(1) random access by index</li>
  *   <li><b>Insertion:</b> O(1) amortized for append, O(n) for middle insertion</li>
@@ -134,7 +134,7 @@ import com.landawn.abacus.annotation.Beta;
  *   <li><b>Set Operations:</b> Complexity depends on the concrete implementation and input sizes</li>
  * </ul>
  *
- * <p><b>Memory Management:</b>
+ * <p><b>Memory Management:</b></p>
  * <ul>
  *   <li><b>Dynamic Capacity:</b> Automatic resizing with 1.75x growth factor</li>
  *   <li><b>Memory Efficiency:</b> Primitive arrays avoid object header overhead</li>
@@ -142,7 +142,7 @@ import com.landawn.abacus.annotation.Beta;
  *   <li><b>Maximum Size:</b> Limited by {@code MAX_ARRAY_SIZE} for platform compatibility</li>
  * </ul>
  *
- * <p><b>Thread Safety:</b>
+ * <p><b>Thread Safety:</b></p>
  * <ul>
  *   <li><b>Not Thread-Safe:</b> Implementations are not synchronized by default</li>
  *   <li><b>External Synchronization:</b> Required for concurrent access (e.g., synchronize on the list instance)</li>
@@ -150,14 +150,14 @@ import com.landawn.abacus.annotation.Beta;
  *   <li><b>Read-Only Access:</b> Concurrent reads require safe publication and no concurrent mutation</li>
  * </ul>
  *
- * <p><b>Serialization Support:</b>
+ * <p><b>Serialization Support:</b></p>
  * <ul>
  *   <li><b>Serializable Interface:</b> Implements {@link java.io.Serializable} for persistence</li>
  *   <li><b>Versioning:</b> This base class declares a {@code serialVersionUID}; subclasses may declare their own</li>
  *   <li><b>Serialized Form:</b> Compatibility depends on the concrete subclass and its fields</li>
  * </ul>
  *
- * <p><b>Integration with Java Collections Framework:</b>
+ * <p><b>Integration with Java Collections Framework:</b></p>
  * <ul>
  *   <li><b>RandomAccess:</b> Indicates efficient random access capabilities</li>
  *   <li><b>Boxed Conversion:</b> Seamless conversion to standard List&lt;B&gt;</li>
@@ -165,7 +165,7 @@ import com.landawn.abacus.annotation.Beta;
  *   <li><b>Stream Integration:</b> Concrete subclasses expose type-specific stream methods</li>
  * </ul>
  *
- * <p><b>Advanced Set Operations:</b>
+ * <p><b>Advanced Set Operations:</b></p>
  * <ul>
  *   <li><b>Multiset Semantics:</b> intersection, difference and symmetric difference match up
  *       occurrences rather than distinct values; there is no {@code union} method (append with
@@ -175,7 +175,7 @@ import com.landawn.abacus.annotation.Beta;
  *   <li><b>Duplicate Handling:</b> Detection and removal of duplicate elements</li>
  * </ul>
  *
- * <p><b>Range Operations:</b>
+ * <p><b>Range Operations:</b></p>
  * <ul>
  *   <li><b>Subrange Processing:</b> Operations on specified index ranges</li>
  *   <li><b>Range Deletion:</b> Efficient bulk removal of elements</li>
@@ -183,7 +183,7 @@ import com.landawn.abacus.annotation.Beta;
  *   <li><b>Range Movement:</b> Efficient reordering of list segments</li>
  * </ul>
  *
- * <p><b>Error Handling:</b>
+ * <p><b>Error Handling:</b></p>
  * <ul>
  *   <li><b>IndexOutOfBoundsException:</b> For invalid index access</li>
  *   <li><b>NoSuchElementException:</b> For operations on empty lists</li>
@@ -191,7 +191,7 @@ import com.landawn.abacus.annotation.Beta;
  *   <li><b>OutOfMemoryError:</b> For capacity exceeding available memory</li>
  * </ul>
  *
- * <p><b>Capacity Management:</b>
+ * <p><b>Capacity Management:</b></p>
  * <ul>
  *   <li><b>Initial Growth:</b> Empty storage grows to at least 10 elements on its first required allocation</li>
  *   <li><b>Growth Strategy:</b> 1.75x expansion factor for balanced performance</li>
@@ -199,7 +199,7 @@ import com.landawn.abacus.annotation.Beta;
  *   <li><b>Trimming:</b> Ability to reduce capacity to actual size</li>
  * </ul>
  *
- * <p><b>Comparison with Standard Collections:</b>
+ * <p><b>Comparison with Standard Collections:</b></p>
  * <ul>
  *   <li><b>Performance:</b> Primitive storage avoids per-element wrapper allocation</li>
  *   <li><b>Memory Usage:</b> Primitive arrays generally use less storage than individually boxed elements</li>
@@ -207,7 +207,7 @@ import com.landawn.abacus.annotation.Beta;
  *   <li><b>Functionality:</b> Additional primitive-specific operations</li>
  * </ul>
  *
- * <p><b>Best Practices:</b>
+ * <p><b>Best Practices:</b></p>
  * <ul>
  *   <li>Use primitive lists when working primarily with primitive data</li>
  *   <li>Consider initial capacity hints for known data sizes</li>
@@ -219,7 +219,7 @@ import com.landawn.abacus.annotation.Beta;
  * <p><b>Extension Points:</b> the {@code protected} members below exist for a subclass of this class.
  * <b>Every primitive list shipped with the library ({@code IntList}, {@code ByteList}, …) is
  * {@code final}</b>, so none of them can be customized this way; a caller who needs different behaviour
- * has to subclass {@code PrimitiveList} directly and implement its abstract contract.
+ * has to subclass {@code PrimitiveList} directly and implement its abstract contract.</p>
  * <ul>
  *   <li><b>Algorithm Tuning:</b> {@link #needToSet(int, int)} is the size heuristic the shipped lists other than
  *       {@code BooleanList} use to choose between the linear and the hash-based path in {@code containsAll},
@@ -233,7 +233,7 @@ import com.landawn.abacus.annotation.Beta;
  *       to each concrete class and cannot be overridden</li>
  * </ul>
  *
- * <p><b>Related Classes:</b>
+ * <p><b>Related Classes:</b></p>
  * <ul>
  *   <li><b>Concrete Implementations:</b> IntList, DoubleList, LongList, BooleanList, etc.</li>
  *   <li><b>Utility Classes:</b> Primitive arrays utilities and conversion helpers</li>
@@ -322,6 +322,7 @@ public abstract class PrimitiveList<B, A, L extends PrimitiveList<B, A, L>> impl
      *          If {@code null} or empty, this list remains unchanged.
      * @return {@code true} if this list changed as a result of the call (i.e., if {@code other} was not empty),
      *         {@code false} otherwise
+     * @throws OutOfMemoryError if the combined list size exceeds the maximum supported array size
      */
     public abstract boolean addAll(L other);
 
@@ -351,6 +352,7 @@ public abstract class PrimitiveList<B, A, L extends PrimitiveList<B, A, L>> impl
      *         {@code false} otherwise
      * @throws IndexOutOfBoundsException if the index is out of range
      *         ({@code index < 0 || index > size()})
+     * @throws OutOfMemoryError if the combined list size exceeds the maximum supported array size
      */
     public abstract boolean addAll(int index, L other) throws IndexOutOfBoundsException;
 
@@ -374,6 +376,7 @@ public abstract class PrimitiveList<B, A, L extends PrimitiveList<B, A, L>> impl
      *          If {@code null} or empty, this list remains unchanged.
      * @return {@code true} if this list changed as a result of the call (i.e., if the array was not empty),
      *         {@code false} otherwise
+     * @throws OutOfMemoryError if the combined list size exceeds the maximum supported array size
      */
     public abstract boolean addAll(A values);
 
@@ -403,6 +406,7 @@ public abstract class PrimitiveList<B, A, L extends PrimitiveList<B, A, L>> impl
      *         {@code false} otherwise
      * @throws IndexOutOfBoundsException if the index is out of range
      *         ({@code index < 0 || index > size()})
+     * @throws OutOfMemoryError if the combined list size exceeds the maximum supported array size
      */
     public abstract boolean addAll(int index, A values) throws IndexOutOfBoundsException;
 
@@ -937,6 +941,7 @@ public abstract class PrimitiveList<B, A, L extends PrimitiveList<B, A, L>> impl
      *          If {@code null} or empty, returns a copy of this list.
      * @return a new list containing elements that are present in either this list or the specified list,
      *         but not in both, considering the number of occurrences
+     * @throws OutOfMemoryError if the resulting list length exceeds the maximum supported array size
      * @see IntList#symmetricDifference(IntList)
      * @see N#symmetricDifference(int[], int[])
      */
@@ -973,6 +978,7 @@ public abstract class PrimitiveList<B, A, L extends PrimitiveList<B, A, L>> impl
      *          If {@code null} or empty, returns a copy of this list.
      * @return a new list containing elements that are present in either this list or the specified array,
      *         but not in both, considering the number of occurrences
+     * @throws OutOfMemoryError if the resulting list length exceeds the maximum supported array size
      * @see IntList#symmetricDifference(int[])
      * @see N#symmetricDifference(int[], int[])
      */
@@ -1467,7 +1473,7 @@ public abstract class PrimitiveList<B, A, L extends PrimitiveList<B, A, L>> impl
      * <p>This method is equivalent to calling {@code boxed(0, size())}.</p>
      *
      * <p>This method is useful when you need to work with APIs that require
-     * List&lt;Integer&gt; rather than primitive arrays.</p>
+     * {@code List<B>} rather than primitive arrays.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1795,8 +1801,10 @@ public abstract class PrimitiveList<B, A, L extends PrimitiveList<B, A, L>> impl
      * @throws IndexOutOfBoundsException if index &lt; 0 or index &gt;= size()
      */
     protected void rangeCheck(final int index) throws IndexOutOfBoundsException {
-        if (index < 0 || index >= size()) {
-            throw new IndexOutOfBoundsException("Index: " + index + ", Size: " + size());
+        final int size = size();
+
+        if (index < 0 || index >= size) {
+            throw new IndexOutOfBoundsException("Index: " + index + ", Size: " + size);
         }
     }
 
@@ -1805,20 +1813,34 @@ public abstract class PrimitiveList<B, A, L extends PrimitiveList<B, A, L>> impl
      * Duplicate and unsorted indices are supported. All indices are validated before the array
      * is modified, so an invalid request leaves the list unchanged.
      *
-     * @param elementData a primitive backing array
+     * @param elementData a backing array
      * @param size the logical number of elements in the array
      * @param indices the logical indices to remove
      * @return the new logical size
-     * @throws IllegalArgumentException if {@code elementData} or {@code indices} is {@code null}
-     * @throws IndexOutOfBoundsException if any index is outside {@code [0, size)}
+     * @throws IllegalArgumentException if {@code elementData} or {@code indices} is {@code null},
+     *         {@code elementData} is not an array, or {@code size} is negative
+     * @throws IndexOutOfBoundsException if {@code size} exceeds {@code elementData}'s length,
+     *         or if any index is outside {@code [0, size)}
      */
     protected static int compactAfterRemovingIndices(final Object elementData, final int size, final int[] indices)
             throws IllegalArgumentException, IndexOutOfBoundsException {
         N.checkArgNotNull(elementData, cs.elementData);
         N.checkArgNotNull(indices, cs.indices);
+        N.checkFromIndexSize(0, size, java.lang.reflect.Array.getLength(elementData));
 
         if (indices.length == 0) {
             return size;
+        }
+
+        if (indices.length == 1) {
+            final int index = N.checkElementIndex(indices[0], size);
+            final int numMoved = size - index - 1;
+
+            if (numMoved > 0) {
+                System.arraycopy(elementData, index + 1, elementData, index, numMoved);
+            }
+
+            return size - 1;
         }
 
         final int[] sortedIndices = indices.clone();
@@ -1838,7 +1860,10 @@ public abstract class PrimitiveList<B, A, L extends PrimitiveList<B, A, L>> impl
             final int length = index - sourceStart;
 
             if (length > 0) {
-                System.arraycopy(elementData, sourceStart, elementData, destinationStart, length);
+                if (sourceStart != destinationStart) {
+                    System.arraycopy(elementData, sourceStart, elementData, destinationStart, length);
+                }
+
                 destinationStart += length;
             }
 
@@ -1857,19 +1882,31 @@ public abstract class PrimitiveList<B, A, L extends PrimitiveList<B, A, L>> impl
 
     /**
      * Calculates a new capacity for the internal array when it needs to grow.
-     * The new capacity is typically 1.75 times the current length, but is capped at MAX_ARRAY_SIZE.
-     * If the calculated capacity is less than the minimum required capacity, the minimum is used.
+     * Empty storage ({@code curLen == 0}) grows to at least {@code DEFAULT_CAPACITY} when a positive
+     * capacity is requested. Non-empty storage grows to 1.75 times the current length, capped at
+     * {@code MAX_ARRAY_SIZE}, or {@code minCapacity} when larger.
      *
-     * @param minCapacity the minimum capacity required
-     * @param curLen the current length of the internal array
-     * @return the new capacity to use, which is at least {@code minCapacity}; the growth-based value
-     *         is capped at {@code MAX_ARRAY_SIZE}, though the returned value can exceed it when
-     *         {@code minCapacity} itself is larger than {@code MAX_ARRAY_SIZE}
+     * @param minCapacity the minimum capacity required (a negative value indicates {@code int} capacity overflow)
+     * @param curLen the current non-negative length of the internal array
+     * @return the new capacity to use, in {@code [minCapacity, MAX_ARRAY_SIZE]}
+     * @throws IllegalArgumentException if {@code curLen} is negative
+     * @throws OutOfMemoryError if {@code minCapacity} is negative or exceeds {@code MAX_ARRAY_SIZE}
      */
-    protected int calNewCapacity(final int minCapacity, final int curLen) {
+    protected int calNewCapacity(final int minCapacity, final int curLen) throws IllegalArgumentException, OutOfMemoryError {
+        N.checkArgNotNegative(curLen, "curLen");
+
+        if (minCapacity < 0 || minCapacity > MAX_ARRAY_SIZE) {
+            throw new OutOfMemoryError(
+                    "Required capacity is too large: " + (minCapacity < 0 ? "it overflowed the int range" : minCapacity + " > " + MAX_ARRAY_SIZE));
+        }
+
+        if (curLen == 0) {
+            return minCapacity == 0 ? 0 : Math.max(DEFAULT_CAPACITY, minCapacity);
+        }
+
         int newCapacity = (int) (curLen * 1.75);
 
-        if (newCapacity < 0 || newCapacity > MAX_ARRAY_SIZE) {
+        if (newCapacity > MAX_ARRAY_SIZE) {
             newCapacity = MAX_ARRAY_SIZE;
         }
 

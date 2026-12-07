@@ -16,11 +16,13 @@ package com.landawn.abacus.type;
 
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.math.MathContext;
 import java.sql.CallableStatement;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.Objects;
 
 import com.landawn.abacus.parser.JsonXmlSerConfig;
 import com.landawn.abacus.util.CharacterWriter;
@@ -111,6 +113,30 @@ public final class BigDecimalType extends NumberType<BigDecimal> {
     }
 
     /**
+     * Converts an object to a {@link BigDecimal}, returning an exact {@code BigDecimal} instance directly.
+     *
+     * @param obj the object to convert, may be {@code null}
+     * @return the {@code BigDecimal} value, or {@code null} if {@code obj} is {@code null} or converts to an empty string
+     * @throws NumberFormatException if the string representation of {@code obj} is whitespace-only or cannot be parsed as a valid {@code BigDecimal}
+     */
+    @Override
+    public BigDecimal valueOf(final Object obj) throws NumberFormatException {
+        if (obj == null) {
+            return null;
+        }
+        final Class<?> cls = obj.getClass();
+        if (cls == BigDecimal.class) {
+            return (BigDecimal) obj;
+        } else if (cls == BigInteger.class) {
+            return new BigDecimal((BigInteger) obj);
+        } else if (obj instanceof Long || obj instanceof Integer || obj instanceof Short || obj instanceof Byte) {
+            return BigDecimal.valueOf(((Number) obj).longValue());
+        }
+
+        return super.valueOf(obj);
+    }
+
+    /**
      * Parses a sub-sequence of a character array and returns a new {@link java.math.BigDecimal}
      * with unlimited precision ({@link java.math.MathContext#UNLIMITED}).
      * Leading and trailing whitespace within the range is ignored, using the same rule as
@@ -130,6 +156,8 @@ public final class BigDecimalType extends NumberType<BigDecimal> {
         if (cbuf == null || length == 0) {
             return null;
         }
+
+        Objects.checkFromIndexSize(offset, length, cbuf.length);
 
         // Same trimming rule as String.trim() (used by valueOf(String)), applied without copying.
         int from = offset;

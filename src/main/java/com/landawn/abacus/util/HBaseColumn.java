@@ -15,7 +15,6 @@
 package com.landawn.abacus.util;
 
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -90,7 +89,6 @@ public final class HBaseColumn<T> implements Comparable<HBaseColumn<T>> {
         emptyColumnPool.put(long.class, EMPTY_LONG_COLUMN);
         emptyColumnPool.put(float.class, EMPTY_FLOAT_COLUMN);
         emptyColumnPool.put(double.class, EMPTY_DOUBLE_COLUMN);
-        emptyColumnPool.put(String.class, EMPTY_OBJECT_COLUMN);
     }
 
     /**
@@ -105,7 +103,7 @@ public final class HBaseColumn<T> implements Comparable<HBaseColumn<T>> {
     };
 
     /** Comparator that sorts version numbers ({@code Long}) in descending order. */
-    public static final Comparator<Long> DESC_HBASE_VERSION_COMPARATOR = Comparator.comparing(Long::longValue).reversed();
+    public static final Comparator<Long> DESC_HBASE_VERSION_COMPARATOR = Comparator.reverseOrder();
 
     @SuppressWarnings({ "rawtypes", "unchecked" })
     private static int compareByValue(final HBaseColumn<?> o1, final HBaseColumn<?> o2) {
@@ -381,7 +379,7 @@ public final class HBaseColumn<T> implements Comparable<HBaseColumn<T>> {
         final HBaseColumn<T> hbaseColumn = HBaseColumn.valueOf(value);
 
         // return N.toMap(hbaseColumn.version(), hbaseColumn);
-        final Map<Long, HBaseColumn<T>> map = new HashMap<>();
+        final Map<Long, HBaseColumn<T>> map = N.newHashMap(1);
         map.put(hbaseColumn.version(), hbaseColumn);
         return map;
     }
@@ -403,7 +401,7 @@ public final class HBaseColumn<T> implements Comparable<HBaseColumn<T>> {
     public static <T> Map<Long, HBaseColumn<T>> asMap(final T value, final long version) {
         final HBaseColumn<T> hbaseColumn = HBaseColumn.valueOf(value, version);
 
-        final Map<Long, HBaseColumn<T>> map = new HashMap<>();
+        final Map<Long, HBaseColumn<T>> map = N.newHashMap(1);
         map.put(hbaseColumn.version(), hbaseColumn);
         return map;
     }
@@ -563,7 +561,7 @@ public final class HBaseColumn<T> implements Comparable<HBaseColumn<T>> {
      * @return {@code true} if this column is null/empty; {@code false} otherwise
      */
     public boolean isNull() {
-        return (value == null && version == 0) || emptyColumnPool.containsValue(this);
+        return version == 0 && (value == null || emptyColumnPool.containsValue(this));
     }
 
     /**
@@ -632,13 +630,16 @@ public final class HBaseColumn<T> implements Comparable<HBaseColumn<T>> {
 
         // Class name first: the natural-order term below applies to one runtime class only, so every later
         // term has to be reached by both sides of a comparison for the chain to stay transitive.
-        result = value.getClass().getName().compareTo(o.value.getClass().getName());
+        final Class<?> thisClass = value.getClass();
+        final Class<?> otherClass = o.value.getClass();
 
-        if (result != 0) {
-            return result;
-        }
+        if (thisClass != otherClass) {
+            result = thisClass.getName().compareTo(otherClass.getName());
 
-        if ((value instanceof Comparable<?>) && value.getClass() == o.value.getClass()) {
+            if (result != 0) {
+                return result;
+            }
+        } else if (value instanceof Comparable<?>) {
             result = ((Comparable<Object>) value).compareTo(o.value);
 
             if (result != 0) {
@@ -652,7 +653,7 @@ public final class HBaseColumn<T> implements Comparable<HBaseColumn<T>> {
             return result;
         }
 
-        return N.toString(value).compareTo(N.toString(o.value));
+        return Comparators.NULL_FIRST_COMPARATOR.compare(N.toString(value), N.toString(o.value));
     }
 
     /**
@@ -664,7 +665,7 @@ public final class HBaseColumn<T> implements Comparable<HBaseColumn<T>> {
     @Override
     public int hashCode() {
         int h = 17;
-        h = 31 * h + N.hashCode(version);
+        h = 31 * h + Long.hashCode(version);
         return 31 * h + N.hashCode(value);
     }
 
@@ -681,10 +682,8 @@ public final class HBaseColumn<T> implements Comparable<HBaseColumn<T>> {
             return true;
         }
 
-        if (obj instanceof HBaseColumn) {
-            final HBaseColumn<T> other = (HBaseColumn<T>) obj;
-
-            return N.equals(version, other.version) && N.equals(value, other.value);
+        if (obj instanceof HBaseColumn<?> other) {
+            return version == other.version && N.equals(value, other.value);
         }
 
         return false;

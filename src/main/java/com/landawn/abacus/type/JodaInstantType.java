@@ -26,7 +26,6 @@ import org.joda.time.Instant;
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
 import com.landawn.abacus.util.CharacterWriter;
-import com.landawn.abacus.util.DateTimeFormat;
 import com.landawn.abacus.util.Dates;
 
 /**
@@ -101,9 +100,11 @@ public class JodaInstantType extends AbstractJodaDateTimeType<Instant> {
      *   <li>{@link Number}: treated as milliseconds since the epoch</li>
      *   <li>{@link java.util.Date} (including its SQL subclasses): converted from its epoch-millisecond value, so
      *       the milliseconds are kept</li>
+     *   <li>{@link Instant}: returned unchanged</li>
+     *   <li>Other {@link org.joda.time.ReadableInstant} (such as {@code DateTime} and {@code MutableDateTime}) and
+     *       {@link java.util.Calendar}: converted from their epoch-millisecond value</li>
      *   <li>{@code null}: returns {@code null}</li>
-     *   <li>Any other type (including Joda date-time values and {@link java.util.Calendar}): converted to its
-     *       string form by its own type handler, then parsed via {@link #valueOf(String)}</li>
+     *   <li>Any other type: converted to its string form by its own type handler, then parsed via {@link #valueOf(String)}</li>
      * </ul>
      *
      * @param obj the object to convert; may be {@code null}
@@ -120,6 +121,18 @@ public class JodaInstantType extends AbstractJodaDateTimeType<Instant> {
             // Not through the text form: a plain java.util.Date is formatted at second precision, which would drop
             // the milliseconds (and a short Number such as 1234 would be rejected as ambiguous date text).
             return Instant.ofEpochMilli(((java.util.Date) obj).getTime());
+        } else if (obj instanceof Instant instant) {
+            return instant;
+        } else if (obj instanceof org.joda.time.ReadableInstant readableInstant) {
+            return Instant.ofEpochMilli(readableInstant.getMillis());
+        } else if (obj instanceof java.util.Calendar cal) {
+            return Instant.ofEpochMilli(cal.getTimeInMillis());
+        } else if (obj instanceof java.time.Instant ji) {
+            return Instant.ofEpochMilli(Utils.toEpochMilli(ji, obj));
+        } else if (obj instanceof java.time.OffsetDateTime odt) {
+            return Instant.ofEpochMilli(Utils.toEpochMilli(odt.toInstant(), obj));
+        } else if (obj instanceof java.time.ZonedDateTime zdt) {
+            return Instant.ofEpochMilli(Utils.toEpochMilli(zdt.toInstant(), obj));
         }
 
         return obj == null ? null : super.valueOf(obj);
@@ -325,7 +338,7 @@ public class JodaInstantType extends AbstractJodaDateTimeType<Instant> {
         if (x == null) {
             appendable.append(NULL_STRING);
         } else {
-            appendable.append(stringOf(x));
+            jodaISO8601TimestampFT.printTo(appendable, x);
         }
     }
 
@@ -336,7 +349,7 @@ public class JodaInstantType extends AbstractJodaDateTimeType<Instant> {
      *   <li>{@code LONG}: writes epoch milliseconds as an unquoted number</li>
      *   <li>{@code ISO_8601_DATE_TIME}: writes in {@code "yyyy-MM-dd'T'HH:mm:ss'Z'"} format</li>
      *   <li>{@code ISO_8601_TIMESTAMP}: writes in {@code "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'"} format</li>
-     *   <li>No config / {@code null} format: uses {@link #stringOf(Instant)}</li>
+     *   <li>No config / {@code null} format: writes in {@code "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'"} format</li>
      * </ul>
      * Non-{@code LONG} formats are quoted when {@code config} specifies a string quotation character.
      * If {@code x} is {@code null}, the literal {@code null} is written.
@@ -356,45 +369,8 @@ public class JodaInstantType extends AbstractJodaDateTimeType<Instant> {
      * @throws NullPointerException if {@code writer} is {@code null}.
      * @throws IOException if writing the selected date/time representation, quotation marks or null literal to {@code writer} fails
      */
-    @SuppressWarnings("null")
     @Override
     public void serializeTo(final CharacterWriter writer, final Instant x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
-        if (x == null) {
-            writer.write(NULL_CHAR_ARRAY);
-        } else {
-            final boolean isQuote = (config != null) && (config.getStringQuotation() != 0) && (config.getDateTimeFormat() != DateTimeFormat.LONG);
-
-            if (isQuote) {
-                writer.write(config.getStringQuotation());
-            }
-
-            if ((config == null) || (config.getDateTimeFormat() == null)) {
-                writer.write(stringOf(x));
-            } else {
-                switch (config.getDateTimeFormat()) {
-                    case LONG:
-                        writer.write(x.getMillis());
-
-                        break;
-
-                    case ISO_8601_DATE_TIME:
-                        writer.write(x.toString(jodaISO8601DateTimeFT));
-
-                        break;
-
-                    case ISO_8601_TIMESTAMP:
-                        writer.write(x.toString(jodaISO8601TimestampFT));
-
-                        break;
-
-                    default:
-                        throw new RuntimeException("Unsupported DateTimeFormat: " + config.getDateTimeFormat());
-                }
-            }
-
-            if (isQuote) {
-                writer.write(config.getStringQuotation());
-            }
-        }
+        super.serializeTo(writer, x, config);
     }
 }

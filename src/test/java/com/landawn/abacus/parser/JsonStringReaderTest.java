@@ -981,4 +981,77 @@ public class JsonStringReaderTest extends TestBase {
         final List<?> list2 = parser2.deserialize("[a\\u0020]", List.class);
         assertEquals(List.of("a"), list2);
     }
+
+    private static final class CustomBigIntegerType extends com.landawn.abacus.type.AbstractType<java.math.BigInteger> {
+        CustomBigIntegerType() {
+            super("CustomBigInteger");
+        }
+
+        @Override
+        public Class<java.math.BigInteger> javaType() {
+            return java.math.BigInteger.class;
+        }
+
+        @Override
+        public String stringOf(final java.math.BigInteger x) {
+            return x == null ? null : x.toString();
+        }
+
+        @Override
+        public java.math.BigInteger valueOf(final String str) {
+            return str == null ? null : new java.math.BigInteger(str.trim()).add(java.math.BigInteger.TEN);
+        }
+    }
+
+    @Test
+    public void testReadValue_customBigIntegerTypeUsesItsOwnValueOf() {
+        final CustomBigIntegerType customBigInt = new CustomBigIntegerType();
+
+        // Built-in BigIntegerType still takes the fast path
+        assertEquals(java.math.BigInteger.valueOf(7), g15_read("7", N.typeOf(int.class), N.typeOf(java.math.BigInteger.class)));
+        assertEquals(java.math.BigInteger.valueOf(7), g15_read("7", N.typeOf(Object.class), N.typeOf(java.math.BigInteger.class)));
+
+        // Custom Type<BigInteger> must invoke its own valueOf(String) rather than BigInteger.valueOf(long)
+        assertEquals(java.math.BigInteger.valueOf(17), g15_read("7", N.typeOf(int.class), customBigInt));
+        assertEquals(java.math.BigInteger.valueOf(17), g15_read("7", N.typeOf(Object.class), customBigInt));
+        assertEquals(java.math.BigInteger.valueOf(133), g15_read("123L", N.typeOf(long.class), customBigInt));
+    }
+
+    @Test
+    public void testReadValue_integralZeroFastPathAndNullTokenValueType() {
+        assertEquals(Integer.valueOf(0), g15_read("0", N.typeOf(Object.class), N.typeOf(Object.class)));
+        assertEquals(Integer.valueOf(0), g15_read("0", N.typeOf(Integer.class), N.typeOf(Integer.class)));
+        assertEquals(Long.valueOf(0L), g15_read("0L", N.typeOf(Object.class), N.typeOf(Object.class)));
+        assertEquals(Long.valueOf(0L), g15_read("0", N.typeOf(Long.class), N.typeOf(Long.class)));
+        assertEquals(Float.valueOf(0.0f), g15_read("0f", N.typeOf(Object.class), N.typeOf(Object.class)));
+        assertEquals(Double.valueOf(0.0d), g15_read("0d", N.typeOf(Object.class), N.typeOf(Object.class)));
+
+        // Calling nextToken(null) with suffixed numeric tokens must not NPE on nextTokenValueType == null.
+        for (final String token : new String[] { "0L", "42L", "1.5f", "2.5d" }) {
+            final JsonReader reader = JsonStringReader.parse(token, new char[64]);
+            reader.nextToken(null);
+            final Object val = reader.readValue(N.typeOf(Object.class));
+            assertNotNull(val, token);
+        }
+    }
+
+    @Test
+    public void testOffsetParseAndSuffixedBigNumberTokens() {
+        final char[] numPrefixed = "xx123".toCharArray();
+        final JsonReader numReader = new JsonStringReader(numPrefixed, 2, numPrefixed.length, new char[32], null);
+        numReader.nextToken();
+        assertEquals("123", numReader.getText());
+
+        final char[] prefixed = "xxabc".toCharArray();
+        final JsonStringReader offsetReader = new JsonStringReader(prefixed, 2, prefixed.length, new char[32], null);
+        final ParsingException ex = assertThrows(ParsingException.class, offsetReader::throwExceptionDueToUnexpectedNonStringToken);
+        assertTrue(ex.getMessage().endsWith("\"abc\""), ex.getMessage());
+
+        assertEquals(new java.math.BigDecimal("123456789012345678901234567890"),
+                g15_read("123456789012345678901234567890L", N.typeOf(long.class), N.typeOf(java.math.BigDecimal.class)));
+        assertEquals(new java.math.BigInteger("123456789012345678901234567890"),
+                g15_read("123456789012345678901234567890L", N.typeOf(long.class), N.typeOf(java.math.BigInteger.class)));
+        assertEquals(new java.math.BigDecimal("1.5"), g15_read("1.5d", N.typeOf(double.class), N.typeOf(java.math.BigDecimal.class)));
+        assertEquals(new java.math.BigDecimal("2.5"), g15_read("2.5f", N.typeOf(float.class), N.typeOf(java.math.BigDecimal.class)));
+    }
 }

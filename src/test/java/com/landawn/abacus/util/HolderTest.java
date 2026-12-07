@@ -226,4 +226,21 @@ public class HolderTest extends TestBase {
         assertEquals("missing", assertThrows(java.util.NoSuchElementException.class, () -> Holder.of(null).orElseThrowIfNull("missing")).getMessage());
         assertTrue(Holder.of(null).isNull());
     }
+
+    @Test
+    public void testMapToNonNullAndEagerValidation() {
+        assertThrows(NullPointerException.class, () -> Holder.of("test").mapToNonNullIfNotNull(v -> null));
+        assertFalse(Holder.of((String) null).mapToNonNullIfNotNull(v -> null).isPresent());
+
+        assertThrows(IllegalArgumentException.class, () -> Holder.of("present").orElseGetIfNull(null));
+        assertThrows(IllegalArgumentException.class, () -> Holder.of("present").orElseThrowIfNull((Supplier<RuntimeException>) null));
+        assertThrows(NullPointerException.class, () -> Holder.of((String) null).orElseThrowIfNull(() -> null));
+
+        assertEquals("User 42 not found",
+                assertThrows(NoSuchElementException.class, () -> Holder.of((String) null).orElseThrowIfNull("User {} not found", 42)).getMessage());
+        assertEquals("not found: [42]",
+                assertThrows(NoSuchElementException.class, () -> Holder.of((String) null).orElseThrowIfNull("not found", 42)).getMessage());
+        assertEquals("The mapping function must not return null",
+                assertThrows(NullPointerException.class, () -> Holder.of("test").mapToNonNullIfNotNull(v -> null)).getMessage());
+    }
 }

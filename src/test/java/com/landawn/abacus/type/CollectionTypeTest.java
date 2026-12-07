@@ -578,4 +578,93 @@ public class CollectionTypeTest extends TestBase {
         // a config that is not pretty is passed straight through
         assertEquals(json, serializeToJson(objList, mixed, com.landawn.abacus.parser.JsonSerConfig.create()));
     }
+
+    @Test
+    public void testCollectionTypeWithElementTypeDoesNotReResolveThroughTypeFactory() {
+        // 1. Unpooled custom element type must not pollute TypeFactory's pool
+        final String uniqueName = "UnpooledCustomElem_C089";
+        Assertions.assertNull(TypeFactory.getTypeIfPresent(uniqueName));
+
+        final AbstractType<String> unpooledType = new AbstractType<>(uniqueName) {
+            @Override
+            public String declaringName() {
+                return "CustomDecl_C089";
+            }
+
+            @Override
+            public Class<String> javaType() {
+                return String.class;
+            }
+
+            @Override
+            public String stringOf(final String x) {
+                return x == null ? null : "pref:" + x;
+            }
+
+            @Override
+            public String valueOf(final String str) {
+                return str == null ? null : str.replaceFirst("^pref:", "");
+            }
+        };
+
+        @SuppressWarnings("unchecked")
+        final Class<List<String>> listClass = (Class<List<String>>) (Class<?>) List.class;
+
+        final CollectionType<String, List<String>> unpooledListType = new CollectionType<>(listClass, unpooledType);
+        assertSame(unpooledType, unpooledListType.elementType());
+        assertEquals("List<" + uniqueName + ">", unpooledListType.name());
+        assertEquals("List<CustomDecl_C089>", unpooledListType.declaringName());
+        Assertions.assertNull(TypeFactory.getTypeIfPresent(uniqueName));
+
+        // 2. Custom element type whose name is rejected by TypeAttrParser (unbalanced generic) must still construct cleanly
+        final AbstractType<String> unparseableNameType = new AbstractType<>("Bad<Unclosed") {
+            @Override
+            public Class<String> javaType() {
+                return String.class;
+            }
+
+            @Override
+            public String stringOf(final String x) {
+                return x;
+            }
+
+            @Override
+            public String valueOf(final String str) {
+                return str;
+            }
+        };
+        final CollectionType<String, List<String>> unparseableListType = new CollectionType<>(listClass, unparseableNameType);
+        assertSame(unparseableNameType, unparseableListType.elementType());
+        assertEquals("List<Bad<Unclosed>", unparseableListType.name());
+
+        // 3. Name colliding with a pooled Type must keep the custom handler's own declaringName()
+        final AbstractType<String> collidingType = new AbstractType<>("String") {
+            @Override
+            public String declaringName() {
+                return "CustomCollidingString";
+            }
+
+            @Override
+            public Class<String> javaType() {
+                return String.class;
+            }
+
+            @Override
+            public String stringOf(final String x) {
+                return x;
+            }
+
+            @Override
+            public String valueOf(final String str) {
+                return str;
+            }
+        };
+        final CollectionType<String, List<String>> collidingListType = new CollectionType<>(listClass, collidingType);
+        assertSame(collidingType, collidingListType.elementType());
+        assertEquals("List<CustomCollidingString>", collidingListType.declaringName());
+
+        // 4. Null guards
+        assertThrows(IllegalArgumentException.class, () -> new CollectionType<>(listClass, (Type<String>) null));
+        assertThrows(IllegalArgumentException.class, () -> new CollectionType<>(null, Type.of(String.class)));
+    }
 }

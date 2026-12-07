@@ -445,6 +445,34 @@ public class ObjListIteratorTest extends TestBase {
     }
 
     @Test
+    public void testArrayIteratorToArrayStoreFailureDoesNotConsumeAndNextPastEndThrows() {
+        // r141 had consumed every remaining element (toList().toArray(..)) when the ArrayStoreException was thrown.
+        final ObjListIterator<Object> iter = ObjListIterator.of(new Object[] { "a", 1 });
+        assertThrows(ArrayStoreException.class, () -> iter.toArray(new String[0]));
+        assertTrue(iter.hasNext());
+        assertFalse(iter.hasPrevious());
+        assertEquals(0, iter.nextIndex());
+        assertThrows(ArrayStoreException.class, () -> iter.toArray(new String[5]));
+        assertEquals(0, iter.nextIndex());
+        assertEquals("a", iter.next());
+        assertEquals(1, iter.next());
+        assertFalse(iter.hasNext());
+        assertThrows(NoSuchElementException.class, iter::next);
+        assertEquals(2, iter.nextIndex());
+        assertEquals(1, iter.previous());
+
+        final ObjListIterator<Object> ranged = ObjListIterator.of(new Object[] { "x", "a", 1, "y" }, 1, 3);
+        assertEquals("a", ranged.next());
+        assertThrows(ArrayStoreException.class, () -> ranged.toArray(new String[0]));
+        assertTrue(ranged.hasNext());
+        assertEquals(1, ranged.nextIndex());
+        assertArrayEquals(new Object[] { 1 }, ranged.toArray(new Object[0]));
+        assertFalse(ranged.hasNext());
+        assertThrows(NoSuchElementException.class, ranged::next);
+        assertEquals(2, ranged.nextIndex());
+    }
+
+    @Test
     public void testSkipThenIndexes() {
         final ObjListIterator<String> skippedForPrev = ObjListIterator.of(List.of("a", "b", "c")).skip(2);
         assertEquals(1, skippedForPrev.previousIndex());
@@ -452,5 +480,118 @@ public class ObjListIteratorTest extends TestBase {
         final ObjListIterator<String> skippedForNext = ObjListIterator.of(List.of("a", "b", "c")).skip(1);
         assertEquals(1, skippedForNext.nextIndex());
         assertEquals("b", skippedForNext.next());
+    }
+
+    @Test
+    public void testEmptyAndArrayFastPathsAndBidirectionalAfterDrain() {
+        final ObjListIterator<String> empty = ObjListIterator.empty();
+        assertSame(N.EMPTY_OBJECT_ARRAY, empty.toArray());
+        final String[] padded = { "a", "b" };
+        assertSame(padded, empty.toArray(padded));
+        assertNull(padded[0]);
+        assertEquals("b", padded[1]);
+        assertSame(empty, empty.skip(3));
+        assertSame(empty, empty.limit(3));
+
+        final Integer[] arr = { 10, 20, 30, 40, 50 };
+        final ObjListIterator<Integer> slice = ObjListIterator.of(arr, 1, 4);
+        assertEquals("'a' cannot be null", assertThrows(NullPointerException.class, () -> slice.toArray((Integer[]) null)).getMessage());
+        assertEquals(20, slice.next());
+        assertEquals(1, slice.nextIndex());
+        assertEquals(0, slice.previousIndex());
+        assertEquals(2, slice.count());
+        assertFalse(slice.hasNext());
+        assertEquals(3, slice.nextIndex());
+        assertEquals(2, slice.previousIndex());
+        assertSame(N.EMPTY_OBJECT_ARRAY, slice.toArray());
+        assertTrue(slice.toList().isEmpty());
+
+        // Bidirectional traversal remains intact after forward terminal operations advance cursor to toIndex.
+        assertTrue(slice.hasPrevious());
+        assertEquals(40, slice.previous());
+        assertEquals(30, slice.previous());
+        assertEquals(20, slice.previous());
+        assertFalse(slice.hasPrevious());
+        assertThrows(NoSuchElementException.class, slice::previous);
+
+        assertArrayEquals(new Object[] { 20, 30, 40 }, ObjListIterator.of(arr, 1, 4).toArray());
+        final Integer[] target = { 1, 2, 3, 4, 5 };
+        assertSame(target, ObjListIterator.of(arr, 1, 4).toArray(target));
+        assertEquals(20, target[0]);
+        assertEquals(30, target[1]);
+        assertEquals(40, target[2]);
+        assertNull(target[3]);
+        assertEquals(5, target[4]);
+    }
+
+    @Test
+    public void testSkipArrayFastPathBidirectionalAndBulkDelegation() {
+        assertSame(ObjListIterator.empty(), ObjListIterator.empty().skip(5));
+
+        final Integer[] arr = { 10, 20, 30, 40, 50 };
+        final ObjListIterator<Integer> base = ObjListIterator.of(arr, 1, 5);
+        final ObjListIterator<Integer> skipped = base.skip(2);
+
+        // Skip remains lazy until first traversal/terminal operation, and null checks precede skipping
+        assertEquals(0, base.nextIndex());
+        assertThrows(NullPointerException.class, () -> skipped.toArray((Integer[]) null));
+        assertThrows(IllegalArgumentException.class, () -> skipped.foreachRemaining(null));
+        assertThrows(IllegalArgumentException.class, () -> skipped.foreachIndexed(null));
+        assertEquals(0, base.nextIndex());
+
+        assertEquals(2, skipped.nextIndex());
+        assertEquals(40, skipped.next());
+        assertEquals(40, skipped.previous());
+        assertEquals(30, skipped.previous());
+        assertEquals(20, skipped.previous());
+        assertFalse(skipped.hasPrevious());
+        assertEquals(20, skipped.next());
+
+        assertEquals(2L, ObjListIterator.of(arr, 1, 5).skip(2).count());
+        assertArrayEquals(new Object[] { 40, 50 }, ObjListIterator.of(arr, 1, 5).skip(2).toArray());
+        assertArrayEquals(new Integer[] { 40, 50 }, ObjListIterator.of(arr, 1, 5).skip(2).toArray(new Integer[0]));
+        assertEquals(List.of(40, 50), ObjListIterator.of(arr, 1, 5).skip(2).toList());
+
+        final List<String> nonArrIndexed = new ArrayList<>();
+        final ObjListIterator<String> nonArrSkipped = ObjListIterator.of(Arrays.asList("a", "b", "c", "d")).skip(2);
+        assertThrows(NullPointerException.class, () -> nonArrSkipped.toArray((String[]) null));
+        nonArrSkipped.foreachIndexed((idx, val) -> nonArrIndexed.add(idx + ":" + val));
+        assertEquals(List.of("2:c", "3:d"), nonArrIndexed);
+        assertEquals(2L, ObjListIterator.of(Arrays.asList("a", "b", "c", "d")).skip(2).count());
+
+        final ObjListIterator<String> customReadOnly = new ObjListIterator<>() {
+            @Override
+            public boolean hasNext() {
+                return false;
+            }
+
+            @Override
+            public String next() {
+                throw new NoSuchElementException();
+            }
+
+            @Override
+            public boolean hasPrevious() {
+                return false;
+            }
+
+            @Override
+            public String previous() {
+                throw new NoSuchElementException();
+            }
+
+            @Override
+            public int nextIndex() {
+                return 0;
+            }
+
+            @Override
+            public int previousIndex() {
+                return -1;
+            }
+        };
+        assertThrows(UnsupportedOperationException.class, customReadOnly::remove);
+        assertThrows(UnsupportedOperationException.class, () -> customReadOnly.set("x"));
+        assertThrows(UnsupportedOperationException.class, () -> customReadOnly.add("x"));
     }
 }

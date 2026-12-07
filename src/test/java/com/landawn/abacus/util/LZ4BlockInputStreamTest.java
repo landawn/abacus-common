@@ -264,4 +264,35 @@ public class LZ4BlockInputStreamTest extends TestBase {
             assertEquals(buffer.length, lz4In.read(buffer));
         }
     }
+
+    @Test
+    public void testOperationsAfterMidBlockClose() throws IOException {
+        final byte[] raw = new byte[64];
+        for (int i = 0; i < raw.length; i++) {
+            raw[i] = (byte) (0x80 + i);
+        }
+        final int[] underlyingCloses = { 0 };
+        final ByteArrayInputStream underlying = new ByteArrayInputStream(compress(raw)) {
+            @Override
+            public void close() throws IOException {
+                underlyingCloses[0]++;
+                super.close();
+            }
+        };
+
+        final LZ4BlockInputStream in = new LZ4BlockInputStream(underlying);
+        assertEquals(0x80, in.read());
+        assertEquals(raw.length - 1, in.available());
+
+        in.close();
+        in.close();
+        assertEquals(1, underlyingCloses[0]);
+        assertEquals(0, in.available());
+
+        assertThrows(IOException.class, in::read);
+        assertThrows(IOException.class, () -> in.read(new byte[4]));
+        assertThrows(IOException.class, () -> in.read(new byte[4], 0, 2));
+        assertThrows(IOException.class, () -> in.skip(4));
+        assertThrows(IllegalArgumentException.class, () -> in.skip(-1));
+    }
 }

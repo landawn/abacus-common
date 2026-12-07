@@ -675,4 +675,41 @@ public class MedianTest extends TestBase {
         assertEquals(2, mm.get("a").size());
         assertTrue(mm.get("a").contains(2));
     }
+
+    @Test
+    public void testThreeElementObjectMedianMatchesStableSortAcrossPermutationsAndNulls() {
+        final Comparator<String> byLength = Comparator.nullsFirst(Comparator.comparingInt(String::length));
+        final String[][] cases = { { "a", "bb", "ccc" }, { "a", "ccc", "bb" }, { "bb", "a", "ccc" }, { "bb", "ccc", "a" }, { "ccc", "a", "bb" },
+                { "ccc", "bb", "a" }, { new String("aa"), new String("bb"), new String("ccc") }, { new String("aa"), new String("ccc"), new String("bb") },
+                { new String("ccc"), new String("aa"), new String("bb") }, { new String("aa"), new String("bb"), new String("c") },
+                { new String("aa"), new String("c"), new String("bb") }, { new String("c"), new String("aa"), new String("bb") },
+                { new String("aa"), new String("bb"), new String("cc") }, { null, "a", "bb" }, { "bb", null, "a" }, { "bb", null, null } };
+
+        for (final String[] input : cases) {
+            final String[] sorted = input.clone();
+            Arrays.sort(sorted, byLength);
+
+            final Pair<String, Nullable<String>> arrayResult = Median.of(input, byLength);
+            assertTrue(sorted[1] == arrayResult.left());
+            assertFalse(arrayResult.right().isPresent());
+
+            final Pair<String, Nullable<String>> listResult = Median.of(Arrays.asList(input), byLength);
+            assertTrue(sorted[1] == listResult.left());
+            assertFalse(listResult.right().isPresent());
+        }
+    }
+
+    @Test
+    public void testOfCollectionRangeNonRandomAccessAndSetSources() {
+        final java.util.LinkedList<Integer> linked = new java.util.LinkedList<>(Arrays.asList(100, 50, 75, 25, 90));
+        assertEquals(Pair.of(50, Nullable.empty()), Median.of(linked, 1, 4));
+        assertEquals(Pair.of(50, Nullable.of(75)), Median.of(linked, 1, 5, Comparator.naturalOrder()));
+
+        final java.util.concurrent.CopyOnWriteArrayList<Integer> cow = new java.util.concurrent.CopyOnWriteArrayList<>(Arrays.asList(100, 50, 75, 25, 90));
+        assertEquals(Pair.of(50, Nullable.empty()), Median.of(cow, 1, 4));
+
+        final java.util.LinkedHashSet<Integer> set = new java.util.LinkedHashSet<>(Arrays.asList(100, 50, 75, 25, 90));
+        assertEquals(Pair.of(50, Nullable.empty()), Median.of(set, 1, 4));
+        assertEquals(Pair.of(50, Nullable.of(75)), Median.of(set, 1, 5, Comparator.naturalOrder()));
+    }
 }

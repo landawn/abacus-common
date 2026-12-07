@@ -29,6 +29,14 @@ import java.io.Serial;
  * MutableByte instance concurrently, and at least one thread modifies it, external
  * synchronization is required.</p>
  *
+ * <p><strong>Note:</strong> This class has value-based {@code equals}/{@code hashCode} but is
+ * mutable. Do not mutate an instance while it is in use as a key in a hash-based collection or as
+ * an element of a hash set; changing the value can make the entry unreachable in its current
+ * bucket.</p>
+ *
+ * <p>Arithmetic methods use standard Java {@code byte} narrowing conversions; overflow and
+ * underflow wrap around rather than throwing.</p>
+ *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
  * byte[] values = { 1, 2, 3 };
@@ -41,7 +49,6 @@ import java.io.Serial;
  *
  * <p>Note: This class is adapted from Apache Commons Lang.</p>
  *
- * @version $Id: MutableByte.java 1669791 2015-03-28 15:22:59Z britter $
  * @see Byte
  * @see Number
  * @see Comparable
@@ -191,7 +198,7 @@ public final class MutableByte extends Number implements Comparable<MutableByte>
      */
     public byte setAndGet(final byte newValue) {
         this.value = newValue;
-        return this.value;
+        return newValue;
     }
 
     /**
@@ -547,22 +554,21 @@ public final class MutableByte extends Number implements Comparable<MutableByte>
      */
     @Override
     public boolean equals(final Object obj) {
-        if (obj instanceof MutableByte) {
-            return value == ((MutableByte) obj).value;
-        }
-        return false;
+        return obj instanceof MutableByte other && value == other.value;
     }
 
     /**
      * Returns a hash code for this MutableByte consistent with the {@link #equals(Object)} method.
-     * The hash code is equal to the int value of the byte represented by this object.
+     * The hash code is computed using {@link Byte#hashCode(byte)} (equal to the {@code int} value
+     * of the wrapped {@code byte}).
      *
-     * <p>This implementation ensures that two MutableByte objects with equal values
-     * will have equal hash codes, satisfying the general contract of {@link Object#hashCode()}.</p>
+     * <p>Note, however, that the value is mutable: do not mutate an instance while it is in use as a
+     * key in a hash-based collection, because changing the value can make the entry unreachable in
+     * its current bucket (see {@link Mutable}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableByte num = MutableByte.of((byte)42);
+     * MutableByte num = MutableByte.of((byte) 42);
      * int hash = num.hashCode();   // returns 42
      * }</pre>
      *
@@ -570,7 +576,7 @@ public final class MutableByte extends Number implements Comparable<MutableByte>
      */
     @Override
     public int hashCode() {
-        return value;
+        return Byte.hashCode(value);
     }
 
     //-----------------------------------------------------------------------

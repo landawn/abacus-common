@@ -21,6 +21,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Types;
 
+import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.Duration;
@@ -103,6 +104,92 @@ public class DurationType extends AbstractType<Duration> {
     @Override
     public String stringOf(final Duration x) {
         return (x == null) ? null : N.stringOf(x.toMillis());
+    }
+
+    /**
+     * Converts an arbitrary object to a {@link Duration} instance.
+     * <ul>
+     *   <li>{@code null}: returns {@code null}</li>
+     *   <li>{@link Duration}: returned unchanged</li>
+     *   <li>{@link Number}: treated as milliseconds; a fractional value is truncated toward zero</li>
+     *   <li>{@link java.time.Duration}: converted via {@link java.time.Duration#toMillis()} if exact to milliseconds</li>
+     *   <li>Any other non-null object: delegated to {@link AbstractType#valueOf(Object)}</li>
+     * </ul>
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return the corresponding {@link Duration}, or {@code null} if {@code obj} is {@code null}
+     * @throws NumberFormatException if the string representation of {@code obj} is not a parsable {@code long}
+     * @throws ArithmeticException if a {@link java.time.Duration} has sub-millisecond precision or overflows {@code long} milliseconds,
+     *         if a {@link Number} is outside the {@code long} range or not finite, or if numeric text overflows {@code long}
+     */
+    @MayReturnNull
+    @Override
+    public Duration valueOf(final Object obj) throws NumberFormatException, ArithmeticException {
+        if (obj == null) {
+            return null;
+        } else if (obj instanceof Duration d) {
+            return d;
+        } else if (obj instanceof Number num) {
+            return Duration.ofMillis(toMillis(num));
+        } else if (obj instanceof java.time.Duration jdkDuration) {
+            if (jdkDuration.getNano() % 1_000_000 != 0) {
+                throw new ArithmeticException("Duration cannot be represented exactly in milliseconds: " + jdkDuration);
+            }
+
+            return Duration.ofMillis(jdkDuration.toMillis());
+        }
+
+        return super.valueOf(obj);
+    }
+
+    /**
+     * Converts a millisecond count to a {@code long}, truncating a fractional value toward zero.
+     *
+     * <p>Behavior change: a {@code Number} used to be converted through its text, so a fractional value such as
+     * {@code 1500.9} threw {@link NumberFormatException}; it is now truncated toward zero ({@code 1500} ms). A value outside
+     * the {@code long} range or a non-finite value throws {@link ArithmeticException}: this method does not use
+     * {@link Number#longValue()} for such values because it would silently wrap or truncate them ({@code 2^63} would become
+     * a large negative duration and {@code 2^70} zero). Shared with {@link JdkDurationType}.</p>
+     *
+     * <p>Integral types, including the JDK's {@code AtomicInteger}, {@code AtomicLong}, {@code LongAdder} and
+     * {@code LongAccumulator} and the abacus {@code MutableLong}/{@code MutableInt}/{@code MutableShort}/{@code MutableByte},
+     * convert exactly through {@code longValue()}. {@code Double}, {@code Float}, {@code DoubleAdder},
+     * {@code DoubleAccumulator}, {@code MutableDouble} and {@code MutableFloat} are read once through {@code doubleValue()}, range-checked,
+     * and truncated toward zero, so every finite in-range value keeps its exact value
+     * ({@code Math.nextUp(1e18)} stays {@code 1000000000000000128}, and {@code -2^63} is accepted). {@code BigInteger},
+     * {@code BigDecimal} and any other {@code Number} go through {@link Numbers#toLong(Object)}, which range-checks a
+     * {@code BigDecimal} by comparison (so a tiny value such as {@code 1E-2147483647} truncates to {@code 0} instead of
+     * failing while its scale is evaluated) and range-checks an unrecognized implementation instead of trusting
+     * {@code longValue()}.</p>
+     *
+     * @param num the millisecond count
+     * @return the millisecond count as a {@code long}
+     * @throws ArithmeticException if {@code num} is outside the {@code long} range or is not finite
+     */
+    static long toMillis(final Number num) throws ArithmeticException {
+        if (num instanceof Long || num instanceof Integer || num instanceof Short || num instanceof Byte
+                || num instanceof java.util.concurrent.atomic.AtomicLong || num instanceof java.util.concurrent.atomic.AtomicInteger
+                || num instanceof java.util.concurrent.atomic.LongAdder || num instanceof java.util.concurrent.atomic.LongAccumulator
+                || num instanceof com.landawn.abacus.util.MutableLong || num instanceof com.landawn.abacus.util.MutableInt
+                || num instanceof com.landawn.abacus.util.MutableShort || num instanceof com.landawn.abacus.util.MutableByte) {
+            return num.longValue();
+        } else if (num instanceof Double || num instanceof Float || num instanceof java.util.concurrent.atomic.DoubleAdder
+                || num instanceof java.util.concurrent.atomic.DoubleAccumulator || num instanceof com.landawn.abacus.util.MutableDouble
+                || num instanceof com.landawn.abacus.util.MutableFloat) {
+            // Bug fix: Numbers.toLong reads an unrecognized Number from its toString() text, which for a DoubleAdder or a
+            // MutableDouble/MutableFloat is a rounded decimal ("1.0000000000000001E18" lost 28 ms; -2^63 was rejected, or
+            // became -9223372000000000000 from a float). Use the exact double.
+            final double value = num.doubleValue();
+
+            // [-2^63, 2^63) is exactly the range a double truncates into a long without clamping.
+            if (!(value >= -0x1p63 && value < 0x1p63)) {
+                throw new ArithmeticException("Millisecond value out of long range: " + value);
+            }
+
+            return (long) value;
+        }
+
+        return Numbers.toLong(num);
     }
 
     /**
@@ -232,6 +319,8 @@ public class DurationType extends AbstractType<Duration> {
     public void appendTo(final Appendable appendable, final Duration x) throws NullPointerException, IOException {
         if (x == null) {
             appendable.append(NULL_STRING);
+        } else if (appendable instanceof StringBuilder sb) {
+            sb.append(x.toMillis());
         } else {
             appendable.append(N.stringOf(x.toMillis()));
         }

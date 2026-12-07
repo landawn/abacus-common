@@ -662,4 +662,51 @@ public class SplitterTest extends AbstractTest {
         it.next();
         assertThrows(NoSuchElementException.class, it::next);
     }
+
+    @Test
+    public void testLongMultiCharDelimiterKmpMatching() {
+        final String delimiter = "ababaca_ababaca!"; // 16 chars -> exercises KMP failure table
+        final Splitter splitter = Splitter.with(delimiter);
+        final String partial = "ababaca_ababaca";
+        final String source = partial + delimiter + "mid_" + "ababaca_ababaca_ababaca!" + "_tail" + delimiter;
+
+        final List<String> expected = Arrays.asList(partial, "mid_ababaca_", "_tail", "");
+        assertEquals(expected, splitter.split(source));
+        assertEquals(expected, splitter.split(new StringBuilder(source)));
+    }
+
+    @Test
+    public void testZeroWidthLookaroundWithOmitEmptyAndLimit() {
+        assertEquals(Arrays.asList("a", "a"), Splitter.with(Pattern.compile("(?<=a)")).omitEmptyStrings().limit(2).split("aa"));
+        assertEquals(Arrays.asList("a,a"), Splitter.with(Pattern.compile("(?=a)")).omitEmptyStrings().limit(1).split("a,a"));
+        assertEquals(Arrays.asList("a,", "a"), Splitter.with(Pattern.compile("(?=a)")).omitEmptyStrings().limit(2).split("a,a"));
+    }
+
+    @Test
+    public void testNullSourceFastPaths() {
+        final Splitter splitter = Splitter.with(',');
+        assertTrue(splitter.splitToImmutableList(null).isEmpty());
+        assertEquals(0, splitter.splitToArray(null).length);
+        assertEquals(0, splitter.splitToArray(null, String::toUpperCase).length);
+
+        final MapSplitter mapSplitter = MapSplitter.with(",", "=");
+        assertTrue(mapSplitter.splitToImmutableMap(null).isEmpty());
+        assertTrue(mapSplitter.split(null, String.class, Integer.class).isEmpty());
+        assertEquals(0, mapSplitter.splitToStream(null).count());
+    }
+
+    @Test
+    public void testZeroWidthTrailingLookbehindAndMapSplitterCovariantTypes() {
+        assertEquals(Arrays.asList("a", "", ""), Splitter.with(Pattern.compile("b|(?<=b)")).split("ab"));
+        assertEquals(Arrays.asList("a"), Splitter.with(Pattern.compile("b|(?<=b)")).omitEmptyStrings().split("ab"));
+        assertEquals(Arrays.asList(""), Splitter.with(Pattern.compile("b|(?<=b)")).split(""));
+
+        final Map<Number, CharSequence> target = new java.util.LinkedHashMap<>();
+        MapSplitter.with(",", ":").splitInto("1:a,2:b", Integer.class, String.class, target);
+        assertEquals(Map.of(1, "a", 2, "b"), target);
+
+        final Map<Number, CharSequence> created = MapSplitter.with(",", ":")
+                .splitToMap("3:c", Integer.class, String.class, java.util.LinkedHashMap<Number, CharSequence>::new);
+        assertEquals(Map.of(3, "c"), created);
+    }
 }

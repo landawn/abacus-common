@@ -307,4 +307,50 @@ public class LineIteratorTest extends TestBase {
         final IllegalArgumentException ex2 = assertThrows(IllegalArgumentException.class, () -> LineIterator.of((InputStream) null));
         assertEquals("'input' cannot be null", ex2.getMessage());
     }
+
+    @Test
+    public void testHasNextFailureClosesUnderlyingReader() {
+        final boolean[] closed = { false };
+        final Reader failingReader = new Reader() {
+            @Override
+            public int read(final char[] cbuf, final int off, final int len) throws IOException {
+                throw new IOException("boom");
+            }
+
+            @Override
+            public void close() {
+                closed[0] = true;
+            }
+        };
+
+        final LineIterator iterator = LineIterator.of(failingReader);
+        assertThrows(UncheckedIOException.class, iterator::hasNext);
+        assertTrue(closed[0]);
+        assertFalse(iterator.hasNext());
+        assertThrows(NoSuchElementException.class, iterator::next);
+    }
+
+    @Test
+    public void testOfFileRejectsDirectory() {
+        assertThrows(IllegalArgumentException.class, () -> LineIterator.of(tempDir));
+        assertThrows(IllegalArgumentException.class, () -> LineIterator.of(tempDir, StandardCharsets.UTF_8));
+    }
+
+    @Test
+    public void testStreamClosesUnderlyingReaderOnClose() {
+        final boolean[] closed = { false };
+        final Reader trackingReader = new StringReader("a\nb") {
+            @Override
+            public void close() {
+                closed[0] = true;
+                super.close();
+            }
+        };
+
+        final LineIterator iterator = LineIterator.of(trackingReader);
+        try (var stream = iterator.stream()) {
+            assertEquals(List.of("a", "b"), stream.toList());
+        }
+        assertTrue(closed[0]);
+    }
 }

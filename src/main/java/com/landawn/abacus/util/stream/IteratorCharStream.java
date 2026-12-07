@@ -15,6 +15,7 @@
 package com.landawn.abacus.util.stream;
 
 import java.math.BigInteger;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collection;
 import java.util.Iterator;
@@ -34,13 +35,13 @@ import com.landawn.abacus.util.CharIterator;
 import com.landawn.abacus.util.CharList;
 import com.landawn.abacus.util.CharSummaryStatistics;
 import com.landawn.abacus.util.IntIterator;
+import com.landawn.abacus.util.IntList;
 import com.landawn.abacus.util.Multiset;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Numbers;
 import com.landawn.abacus.util.Suppliers;
 import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.cs;
-import com.landawn.abacus.util.u.Optional;
 import com.landawn.abacus.util.u.OptionalChar;
 import com.landawn.abacus.util.u.OptionalDouble;
 import com.landawn.abacus.util.function.CharBinaryOperator;
@@ -63,6 +64,14 @@ import com.landawn.abacus.util.function.ObjCharConsumer;
  * @see CharIteratorEx
  */
 class IteratorCharStream extends AbstractCharStream {
+
+    // deep review 2026-11-30 G42 (stop-flag standard): a scan loop that runs without emitting (flatmap, flatmapToObj)
+    // reads its volatile closeRequested flag once per SCAN_CLOSE_CHECK_MASK + 1 consecutive source pulls.
+    // The plain closed flag it reads on every pull may be read only once for the whole loop by the JIT once the source
+    // and the callback are inlined, so a close() from another thread (the consumer of a downstream buffered(), say) was
+    // never seen by a producer scanning an endless source. Counting in a local keeps the per-element path free of
+    // volatile reads. flatMapArray is left with its plain flag: every form of this check slowed its scan loop measurably.
+    private static final int SCAN_CLOSE_CHECK_MASK = 1023;
     /** The backing iterator supplying this stream's elements; it is consumed lazily as the stream is traversed. */
     final CharIteratorEx elements;
 
@@ -83,7 +92,8 @@ class IteratorCharStream extends AbstractCharStream {
      * stream.forEach(System.out::println);   // prints a, b, c, d, e
      * }</pre>
      *
-     * @param values the char iterator to wrap as a stream
+     * @param values the char iterator to wrap as a stream; must not be {@code null}
+     * @throws IllegalArgumentException if {@code values} is {@code null}.
      */
     IteratorCharStream(final CharIterator values) {
         this(values, null);
@@ -99,7 +109,7 @@ class IteratorCharStream extends AbstractCharStream {
      * <pre>{@code
      * CharIterator iterator = CharIterator.of('a', 'b', 'c', 'd', 'e');
      * List<LocalRunnable> closeHandlers = new ArrayList<>();
-     * closeHandlers.add(() -> System.out.println("Stream closed"));
+     * closeHandlers.add(LocalRunnable.wrap((Runnable) () -> System.out.println("Stream closed")));
      * IteratorCharStream stream = new IteratorCharStream(iterator, closeHandlers);
      * try {
      *     stream.forEach(System.out::println);
@@ -108,8 +118,9 @@ class IteratorCharStream extends AbstractCharStream {
      * }
      * }</pre>
      *
-     * @param values the char iterator to wrap as a stream
-     * @param closeHandlers collection of close handlers to execute when the stream is closed, may be null
+     * @param values the char iterator to wrap as a stream; must not be {@code null}
+     * @param closeHandlers collection of close handlers to execute when the stream is closed, may be {@code null}
+     * @throws IllegalArgumentException if {@code values} is {@code null}.
      */
     IteratorCharStream(final CharIterator values, final Collection<LocalRunnable> closeHandlers) {
         this(values, false, closeHandlers);
@@ -126,43 +137,28 @@ class IteratorCharStream extends AbstractCharStream {
      * // Create a sorted stream with close handlers
      * CharIterator sortedIterator = CharIterator.of('a', 'b', 'c', 'd', 'e');
      * List<LocalRunnable> closeHandlers = new ArrayList<>();
-     * closeHandlers.add(() -> System.out.println("Cleanup complete"));
+     * closeHandlers.add(LocalRunnable.wrap((Runnable) () -> System.out.println("Cleanup complete")));
      *
      * IteratorCharStream stream = new IteratorCharStream(sortedIterator, true, closeHandlers);
      * try {
      *     OptionalChar min = stream.min();          // returns the first element (optimized for sorted input)
-     *     System.out.println("Min: " + min.get());  // prints a
+     *     System.out.println("Min: " + min.get());  // prints Min: a
      * } finally {
      *     stream.close();
      * }
      * }</pre>
      *
-     * @param values the char iterator to wrap as a stream
+     * @param values the char iterator to wrap as a stream; must not be {@code null}
      * @param sorted {@code true} if the elements are already sorted in natural order, {@code false} otherwise
-     * @param closeHandlers collection of close handlers to execute when the stream is closed, may be null
+     * @param closeHandlers collection of close handlers to execute when the stream is closed, may be {@code null}
+     * @throws IllegalArgumentException if {@code values} is {@code null}.
      */
     IteratorCharStream(final CharIterator values, final boolean sorted, final Collection<LocalRunnable> closeHandlers) {
         super(sorted, closeHandlers);
 
-        CharIteratorEx tmp = null;
+        checkArgNotNull(values, cs.values);
 
-        if (values instanceof CharIteratorEx) {
-            tmp = (CharIteratorEx) values;
-        } else {
-            tmp = new CharIteratorEx() {
-                @Override
-                public boolean hasNext() {
-                    return values.hasNext();
-                }
-
-                @Override
-                public char nextChar() throws NoSuchElementException {
-                    return values.nextChar();
-                }
-            };
-        }
-
-        elements = tmp;
+        elements = CharIteratorEx.of(values);
     }
 
     /**
@@ -186,18 +182,40 @@ class IteratorCharStream extends AbstractCharStream {
 
             @Override
             public boolean hasNext() {
-                if (!hasNext) {
-                    while (elements.hasNext()) {
-                        next = elements.nextChar();
+                if (!hasNext && elements.hasNext()) {
+                    next = elements.nextChar();
 
-                        if (predicate.test(next)) {
-                            hasNext = true;
-                            break;
-                        }
+                    if (predicate.test(next)) {
+                        hasNext = true;
+                    } else {
+                        return scan();
                     }
                 }
 
                 return hasNext;
+            }
+
+            // The rest of a run of rejected elements. Deep review 2026-11-30 (round 19): stop once the stream is closed
+            // - a reader thread of a downstream buffered() or parallel stage runs this scan, where nothing else stops
+            // it. The first element is tested in hasNext() itself, without the counter, so that a filter that passes
+            // most elements pays nothing for it.
+            private boolean scan() {
+                int fruitless = 1;
+
+                while (elements.hasNext()) {
+                    next = elements.nextChar();
+
+                    if (predicate.test(next)) {
+                        hasNext = true;
+                        return true;
+                    }
+
+                    if ((++fruitless & (SCAN_CLOSED_CHECK_INTERVAL - 1)) == 0 && IteratorCharStream.this.isClosed()) {
+                        return false;
+                    }
+                }
+
+                return false;
             }
 
             @Override
@@ -209,6 +227,29 @@ class IteratorCharStream extends AbstractCharStream {
                 hasNext = false;
 
                 return next;
+            }
+
+            // deep review 2026-11-30 G42: bulk count() with a loop of its own instead of the inherited loop over this
+            // iterator's hasNext()/nextChar(), whose call sites are shared by every char iterator. Same source reads and
+            // predicate calls in the same order; when the predicate throws, only the failing element has been consumed
+            // beyond the ones already counted. (A toList() override was measured too: 1.2-1.5x, not distinguishable from
+            // the noise of an unchanged control, so toList()/toArray() keep the inherited loop.)
+            @Override
+            public long count() {
+                long result = 0;
+
+                if (hasNext) {
+                    hasNext = false;
+                    result++;
+                }
+
+                while (elements.hasNext()) {
+                    if (predicate.test(elements.nextChar())) {
+                        result++;
+                    }
+                }
+
+                return result;
             }
         }, isSorted());
     }
@@ -260,6 +301,51 @@ class IteratorCharStream extends AbstractCharStream {
                 return next;
             }
 
+            // deep review 2026-11-30 G42: bulk count()/toList() (and toArray(), which is built on toList()) with a loop of
+            // their own, as in filter(..) above: the same source reads and predicate calls in the same order, and the
+            // element that fails the predicate is consumed as before.
+            @Override
+            public long count() {
+                long result = 0;
+
+                if (hasNext) {
+                    hasNext = false;
+                    result++;
+                }
+
+                while (hasMore && elements.hasNext()) {
+                    if (predicate.test(elements.nextChar())) {
+                        result++;
+                    } else {
+                        hasMore = false;
+                    }
+                }
+
+                return result;
+            }
+
+            @Override
+            public CharList toList() {
+                final CharList result = new CharList();
+
+                if (hasNext) {
+                    hasNext = false;
+                    result.add(next);
+                }
+
+                while (hasMore && elements.hasNext()) {
+                    final char e = elements.nextChar();
+
+                    if (predicate.test(e)) {
+                        result.add(e);
+                    } else {
+                        hasMore = false;
+                    }
+                }
+
+                return result;
+            }
+
         }, isSorted());
     }
 
@@ -285,35 +371,44 @@ class IteratorCharStream extends AbstractCharStream {
 
             @Override
             public boolean hasNext() {
-                if (!hasNext) {
-                    if (!dropped) {
-                        while (elements.hasNext()) {
-                            next = elements.nextChar();
+                if (!dropped) {
+                    int fruitless = 0;
 
-                            if (!predicate.test(next)) {
-                                hasNext = true;
-                                break;
-                            }
-                        }
-                        dropped = true;
-                    } else if (elements.hasNext()) {
+                    while (elements.hasNext()) {
                         next = elements.nextChar();
-                        hasNext = true;
+
+                        if (!predicate.test(next)) {
+                            hasNext = true;
+                            break;
+                        }
+
+                        // Nothing to emit yet. Deep review 2026-11-30 (round 19): stop once the stream is closed - a
+                        // reader thread of a downstream buffered() or parallel stage runs this scan, where nothing else
+                        // stops it.
+                        if ((++fruitless & (SCAN_CLOSED_CHECK_INTERVAL - 1)) == 0 && IteratorCharStream.this.isClosed()) {
+                            return false;
+                        }
                     }
+
+                    dropped = true;
+                    return hasNext;
                 }
 
-                return hasNext;
+                return hasNext || elements.hasNext();
             }
 
             @Override
             public char nextChar() throws NoSuchElementException {
-                if (!hasNext && !hasNext()) {
+                if (!dropped && !hasNext()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                hasNext = false;
+                if (hasNext) {
+                    hasNext = false;
+                    return next;
+                }
 
-                return next;
+                return elements.nextChar();
             }
 
         }, isSorted());
@@ -410,7 +505,7 @@ class IteratorCharStream extends AbstractCharStream {
     /**
      * Returns a stream consisting of the results of replacing each element of this stream
      * with the contents of a mapped stream. Lazily iterates the underlying iterator;
-     * each mapped stream is closed after its contents are consumed.
+     * each mapped stream is closed after its contents are consumed. {@code null} mapped streams are treated as empty.
      *
      * @param mapper a non-interfering, stateless function mapping each element to a {@code CharStream}
      * @return a new {@code CharStream} formed by concatenating the mapped streams
@@ -427,9 +522,21 @@ class IteratorCharStream extends AbstractCharStream {
             private CharIterator cur = null;
             private boolean hasMappedStream;
             private final SequentialMappedStreamHolder mappedStream = new SequentialMappedStreamHolder();
+            // deep review 2026-11-27 G36: set by closeResource() so an iterator obtained before close() stops instead of
+            // emitting the rest of the current (already closed) mapped stream, as flatMapArray/flatmap do. A plain field
+            // (no per-element volatile read): a close() from another thread is seen on a best-effort basis, and cur stays
+            // producer-owned (only hasNext() clears it), as SequentialMappedStreamHolder requires. Only hasNext() checks it:
+            // an element hasNext() reported before close() is still returned by nextChar() (pinned by
+            // StreamFlatMapCleanupReview20261009Test).
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() {
+                if (closed) {
+                    cur = null;
+                    return false;
+                }
+
                 if (cur == null || !cur.hasNext()) {
                     return advanceMapped();
                 }
@@ -448,17 +555,33 @@ class IteratorCharStream extends AbstractCharStream {
                     if (elements.hasNext()) {
                         final CharStream s = mapper.apply(elements.nextChar());
 
+                        // deep review 2026-11-30 (round 8, F-2): as IteratorStream.flatMap (round 5, S-1) and Seq.flatMap. The upstream
+                        // itself would be drained and closed by its own flatMap stage (the result silently lost the elements read so far),
+                        // and the returned stream itself - the stream whose iterator is this one - would make cur this iterator, so
+                        // cur.hasNext() recursed until StackOverflowError. Checked once per mapped stream, before it is adopted: this stage
+                        // must not close the stream it is part of.
+                        if (s == IteratorCharStream.this || (s instanceof final IteratorCharStream mapped && mapped.elements == this)) {
+                            throw new IllegalStateException("Cannot flatMap a stream into itself");
+                        }
+
                         if (!mappedStream.adoptOrClose(s)) {
                             cur = null;
                             break;
                         }
 
-                        hasMappedStream = s != null;
-
                         if (s == null) {
+                            hasMappedStream = false;
                             cur = null;
                         } else {
-                            cur = s.iteratorEx();
+                            hasMappedStream = true;
+
+                            try {
+                                cur = s.iteratorEx();
+                            } catch (final Throwable e) {
+                                hasMappedStream = false;
+                                mappedStream.releaseOnFailure(e);
+                                throw e;
+                            }
                         }
                     } else {
                         cur = null;
@@ -480,6 +603,7 @@ class IteratorCharStream extends AbstractCharStream {
 
             @Override
             public void closeResource() throws IllegalStateException {
+                closed = true;
                 mappedStream.close();
             }
 
@@ -493,12 +617,15 @@ class IteratorCharStream extends AbstractCharStream {
             }
         };
 
-        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers())); //NOSONAR
+        // Child first (review 2026-11-26): close the current mapped stream before the upstream onClose handlers, as java.util.stream does.
+        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
     }
 
     /**
      * Returns a stream consisting of the results of replacing each element with the contents
-     * of a mapped {@code Collection<Character>}. Lazily iterates the underlying iterator.
+     * of a mapped {@code Collection<Character>}. {@code null} or empty collections contribute no elements.
+     * A {@code null} {@link Character} element inside a returned collection is emitted as {@code '\0'}.
+     * Lazily iterates the underlying iterator.
      *
      * @param mapper a non-interfering, stateless function mapping each element to a collection of chars
      * @return a new {@code CharStream} formed by concatenating the mapped collections
@@ -511,45 +638,106 @@ class IteratorCharStream extends AbstractCharStream {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        return newStream(new CharIteratorEx() { //NOSONAR
+        final CharIteratorEx iter = new CharIteratorEx() { //NOSONAR
             private Iterator<Character> cur = null;
+            private boolean closed = false;
+            // deep review 2026-11-30 G42: volatile copy of closed, read by the scan loop of hasNext() only and only once
+            // per SCAN_CLOSE_CHECK_MASK + 1 pulls. closeResource() writes it last, so a reader that sees it also sees closed.
+            private volatile boolean closeRequested = false;
 
             @Override
             public boolean hasNext() {
-                while (cur == null || !cur.hasNext()) {
+                if (closed) {
+                    cur = null;
+                    return false;
+                }
+
+                int scanned = 0;
+
+                // cur is read once per check: closeResource() may clear it at any time.
+                for (Iterator<Character> curIt = cur; curIt == null || !curIt.hasNext(); curIt = cur) {
                     // Release the exhausted collection even if querying the outer source fails.
                     cur = null;
-                    if (!elements.hasNext()) {
-                        break;
+
+                    // deep review 2026-11-30 G42 (hint S14): closed is re-checked after elements.hasNext() too (as distinct()
+                    // does): an upstream callback may close this stream there, and no element is read after that.
+                    if (closed || ((++scanned & SCAN_CLOSE_CHECK_MASK) == 0 && closeRequested) || !elements.hasNext() || closed) {
+                        return false;
                     }
-                    final Collection<Character> c = mapper.apply(elements.nextChar());
-                    cur = N.isEmpty(c) ? null : c.iterator();
+
+                    final char nextElement = elements.nextChar();
+
+                    if (closed) {
+                        return false;
+                    }
+
+                    final Collection<Character> c = mapper.apply(nextElement);
+
+                    if (closed) {
+                        return false;
+                    }
+
+                    final boolean nonEmpty = N.notEmpty(c);
+
+                    // deep review 2026-11-30 G42 (hint S14): the mapped collection's isEmpty() and iterator() are user code
+                    // too and may close this stream: its iterator is then neither obtained nor polled, and a closeResource()
+                    // that already cleared cur is not undone by the assignment below.
+                    if (closed) {
+                        return false;
+                    }
+
+                    if (nonEmpty) {
+                        cur = c.iterator();
+
+                        if (closed) {
+                            cur = null;
+                            return false;
+                        }
+                    }
                 }
 
-                if (cur != null && cur.hasNext()) {
-                    return true;
+                // Review 2026-11-28: as Array*Stream.flatmap - the mapped iterator's hasNext() may itself close this stream.
+                if (closed) {
+                    cur = null;
+                    return false;
                 }
 
-                // An exhausted iterator can retain the entire mapped collection.
-                cur = null;
-                return false;
+                return true;
             }
 
             @Override
             public char nextChar() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
+                Iterator<Character> c = cur;
+
+                if (closed || ((c == null || !c.hasNext()) && !hasNext())) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final Character v = cur.next();
+                c = cur;
+
+                if (closed || c == null) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                final Character v = c.next();
                 return v == null ? (char) 0 : v;
             }
-        }, false);
+
+            @Override
+            public void closeResource() {
+                closed = true;
+                cur = null;
+                closeRequested = true;
+            }
+        };
+
+        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
     }
 
     /**
      * Returns a stream formed by replacing each element of this stream with the contents
-     * of a mapped {@code char[]} array. Lazily iterates the underlying iterator.
+     * of a mapped {@code char[]} array. {@code null} or empty arrays contribute no elements.
+     * Lazily iterates the underlying iterator.
      *
      * @param mapper a non-interfering, stateless function mapping each element to a {@code char[]}
      * @return a new {@code CharStream} formed by concatenating the mapped arrays
@@ -562,46 +750,94 @@ class IteratorCharStream extends AbstractCharStream {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        if (isParallel()) {
-            return super.flatMapArray(mapper);
-        }
-
-        return newStream(new CharIteratorEx() { //NOSONAR
+        final CharIteratorEx iter = new CharIteratorEx() { //NOSONAR
             private char[] cur = null;
             private int len = 0;
             private int idx = 0;
+            // Plain field so sequential traversal pays no volatile read per element; nextChar() captures cur locally before bounds checks.
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() {
-                while (idx >= len) {
-                    if (elements.hasNext()) {
-                        cur = mapper.apply(elements.nextChar());
-                        len = N.len(cur);
-                        idx = 0;
-                    } else {
-                        cur = null;
-                        break;
-                    }
+                if (closed) {
+                    cur = null;
+                    idx = 0;
+                    len = 0;
+                    return false;
                 }
 
-                return idx < len;
+                while (idx >= len) {
+                    cur = null;
+                    idx = 0;
+                    len = 0;
+
+                    // deep review 2026-11-30 G42: closed is re-checked after elements.hasNext() too (as distinct() and
+                    // Seq.flatMapArray do): an upstream callback may close this stream there, and no element is read after that.
+                    if (closed || !elements.hasNext() || closed) {
+                        return false;
+                    }
+
+                    final char nextElement = elements.nextChar();
+
+                    if (closed) {
+                        return false;
+                    }
+
+                    final char[] mapped = mapper.apply(nextElement);
+
+                    if (closed) {
+                        return false;
+                    }
+
+                    cur = mapped;
+                    len = N.len(mapped);
+                    idx = 0;
+                }
+
+                return true;
             }
 
             @Override
             public char nextChar() throws NoSuchElementException {
-                if (idx >= len && !hasNext()) {
+                if (closed || (idx >= len && !hasNext())) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return cur[idx++];
+                final char[] a = cur;
+                final int i = idx;
+
+                if (closed || a == null || i >= a.length) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                idx = i + 1;
+                final char ret = a[i];
+
+                if (i + 1 >= a.length) {
+                    cur = null;
+                    len = 0;
+                    idx = 0;
+                }
+
+                return ret;
             }
-        }, false);
+
+            @Override
+            public void closeResource() {
+                closed = true;
+                cur = null;
+                len = 0;
+                // idx is left as is: a close() racing with next() must not reset it and make next() re-emit element 0.
+            }
+        };
+
+        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
     }
 
     /**
      * Returns an {@code IntStream} formed by replacing each element of this stream with the contents
      * of a mapped {@code IntStream}. Lazily iterates the underlying iterator;
-     * each mapped stream is closed after its contents are consumed.
+     * each mapped stream is closed after its contents are consumed. {@code null} mapped streams are treated as empty.
      *
      * @param mapper a non-interfering, stateless function mapping each element to an {@code IntStream}
      * @return a new {@code IntStream} formed by concatenating the mapped streams
@@ -618,9 +854,16 @@ class IteratorCharStream extends AbstractCharStream {
             private IntIterator cur = null;
             private boolean hasMappedStream;
             private final SequentialMappedStreamHolder mappedStream = new SequentialMappedStreamHolder();
+            // deep review 2026-11-27 G36: stops this iterator after close(), as in flatMap(CharFunction) above.
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() {
+                if (closed) {
+                    cur = null;
+                    return false;
+                }
+
                 if (cur == null || !cur.hasNext()) {
                     return advanceMapped();
                 }
@@ -639,17 +882,31 @@ class IteratorCharStream extends AbstractCharStream {
                     if (elements.hasNext()) {
                         final IntStream s = mapper.apply(elements.nextChar());
 
+                        // deep review 2026-11-30 (round 8, F-2): the returned stream itself - the stream whose iterator is this one - would
+                        // make cur this iterator, so cur.hasNext() recursed until StackOverflowError. Checked as in flatMap above; a mapped
+                        // stream of another type cannot be the upstream.
+                        if (s instanceof final IteratorIntStream mapped && mapped.elements == this) {
+                            throw new IllegalStateException("Cannot flatMap a stream into itself");
+                        }
+
                         if (!mappedStream.adoptOrClose(s)) {
                             cur = null;
                             break;
                         }
 
-                        hasMappedStream = s != null;
-
                         if (s == null) {
+                            hasMappedStream = false;
                             cur = null;
                         } else {
-                            cur = s.iteratorEx();
+                            hasMappedStream = true;
+
+                            try {
+                                cur = s.iteratorEx();
+                            } catch (final Throwable e) {
+                                hasMappedStream = false;
+                                mappedStream.releaseOnFailure(e);
+                                throw e;
+                            }
                         }
                     } else {
                         cur = null;
@@ -671,6 +928,7 @@ class IteratorCharStream extends AbstractCharStream {
 
             @Override
             public void closeResource() {
+                closed = true;
                 mappedStream.close();
             }
 
@@ -684,13 +942,14 @@ class IteratorCharStream extends AbstractCharStream {
             }
         };
 
-        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers())); //NOSONAR
+        // Child first (review 2026-11-26): close the current mapped stream before the upstream onClose handlers, as java.util.stream does.
+        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
     }
 
     /**
      * Returns a {@code Stream} formed by replacing each element of this stream with the contents
      * of a mapped {@code Stream<T>}. Lazily iterates the underlying iterator;
-     * each mapped stream is closed after its contents are consumed.
+     * each mapped stream is closed after its contents are consumed. {@code null} mapped streams are treated as empty.
      *
      * @param <T> the type of elements in the resulting stream
      * @param mapper a non-interfering, stateless function mapping each element to a {@code Stream<T>}
@@ -710,6 +969,14 @@ class IteratorCharStream extends AbstractCharStream {
 
             @Override
             public boolean hasNext() {
+                // deep review 2026-11-27 G36: stop after close() instead of emitting the rest of the current (already closed)
+                // mapped stream, as flatmapToObj/flatMapArrayToObj do. closeResource() is final in SequentialFlatMapObjIterator,
+                // so its own closed flag is read here; cur stays producer-owned (only this method clears it).
+                if (isClosed()) {
+                    cur = null;
+                    return false;
+                }
+
                 if (cur == null || !cur.hasNext()) {
                     return advanceMapped();
                 }
@@ -728,17 +995,31 @@ class IteratorCharStream extends AbstractCharStream {
                     if (elements.hasNext()) {
                         final Stream<? extends T> s = mapper.apply(elements.nextChar());
 
+                        // deep review 2026-11-30 (round 8, F-2): the returned stream itself - the stream whose iterator is this one - would
+                        // make cur this iterator, so cur.hasNext() recursed until StackOverflowError. Checked as in flatMap above; a mapped
+                        // stream of another type cannot be the upstream.
+                        if (s instanceof final IteratorStream<?> mapped && mapped.elements == this) {
+                            throw new IllegalStateException("Cannot flatMap a stream into itself");
+                        }
+
                         if (!adoptOrClose(s)) {
                             cur = null;
                             break;
                         }
 
-                        hasMappedStream = s != null;
-
                         if (s == null) {
+                            hasMappedStream = false;
                             cur = null;
                         } else {
-                            cur = s.iteratorEx();
+                            hasMappedStream = true;
+
+                            try {
+                                cur = s.iteratorEx();
+                            } catch (final Throwable e) {
+                                hasMappedStream = false;
+                                releaseOnFailure(e);
+                                throw e;
+                            }
                         }
                     } else {
                         cur = null;
@@ -768,12 +1049,14 @@ class IteratorCharStream extends AbstractCharStream {
             }
         };
 
-        return newStream(iter, false, null, mergeCloseHandlers(iter::closeResource, closeHandlers())); //NOSONAR
+        // Child first (review 2026-11-26): close the current mapped stream before the upstream onClose handlers, as java.util.stream does.
+        return newStream(iter, false, null, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
     }
 
     /**
      * Returns a {@code Stream} formed by replacing each element of this stream with the contents
-     * of a mapped {@code Collection<T>}. Lazily iterates the underlying iterator.
+     * of a mapped {@code Collection<T>}. {@code null} or empty collections contribute no elements.
+     * Lazily iterates the underlying iterator.
      *
      * @param <T> the type of elements in the resulting stream
      * @param mapper a non-interfering, stateless function mapping each element to a collection of objects
@@ -787,39 +1070,97 @@ class IteratorCharStream extends AbstractCharStream {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        return newStream(new ObjIteratorEx<>() { //NOSONAR
+        final ObjIteratorEx<T> iter = new ObjIteratorEx<>() { //NOSONAR
             private Iterator<? extends T> cur = null;
+            private boolean closed = false;
+            // deep review 2026-11-30 G42: volatile copy of closed for the scan loop of hasNext() only, as in flatmap above.
+            private volatile boolean closeRequested = false;
 
             @Override
             public boolean hasNext() {
-                while (cur == null || !cur.hasNext()) {
+                if (closed) {
+                    cur = null;
+                    return false;
+                }
+
+                int scanned = 0;
+
+                // cur is read once per check: closeResource() may clear it at any time.
+                for (Iterator<? extends T> curIt = cur; curIt == null || !curIt.hasNext(); curIt = cur) {
                     // Release the exhausted collection even if querying the outer source fails.
                     cur = null;
-                    if (!elements.hasNext()) {
-                        break;
+
+                    // deep review 2026-11-30 G42 (hint S14): closed is re-checked after elements.hasNext() too (as distinct()
+                    // does): an upstream callback may close this stream there, and no element is read after that.
+                    if (closed || ((++scanned & SCAN_CLOSE_CHECK_MASK) == 0 && closeRequested) || !elements.hasNext() || closed) {
+                        return false;
                     }
-                    final Collection<? extends T> c = mapper.apply(elements.nextChar());
-                    cur = N.isEmpty(c) ? null : c.iterator();
+
+                    final char nextElement = elements.nextChar();
+
+                    if (closed) {
+                        return false;
+                    }
+
+                    final Collection<? extends T> c = mapper.apply(nextElement);
+
+                    if (closed) {
+                        return false;
+                    }
+
+                    final boolean nonEmpty = N.notEmpty(c);
+
+                    // deep review 2026-11-30 G42 (hint S14): isEmpty()/iterator() of the mapped collection may close this
+                    // stream, as in flatmap(CharFunction) above.
+                    if (closed) {
+                        return false;
+                    }
+
+                    if (nonEmpty) {
+                        cur = c.iterator();
+
+                        if (closed) {
+                            cur = null;
+                            return false;
+                        }
+                    }
                 }
 
-                if (cur != null && cur.hasNext()) {
-                    return true;
+                // Review 2026-11-28: as Array*Stream.flatmap - the mapped iterator's hasNext() may itself close this stream.
+                if (closed) {
+                    cur = null;
+                    return false;
                 }
 
-                // An exhausted iterator can retain the entire mapped collection.
-                cur = null;
-                return false;
+                return true;
             }
 
             @Override
             public T next() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
+                Iterator<? extends T> c = cur;
+
+                if (closed || ((c == null || !c.hasNext()) && !hasNext())) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return cur.next();
+                c = cur;
+
+                if (closed || c == null) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                return c.next();
             }
-        }, false, null);
+
+            @Override
+            public void closeResource() {
+                closed = true;
+                cur = null;
+                closeRequested = true;
+            }
+        };
+
+        return newStream(iter, false, null, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
     }
 
     /**
@@ -836,17 +1177,34 @@ class IteratorCharStream extends AbstractCharStream {
         assertNotClosed();
 
         if (isSorted()) {
-            return newStream(new CharIteratorEx() { //NOSONAR
+            final CharIteratorEx iter = new CharIteratorEx() { //NOSONAR
+                private boolean closed = false;
                 private boolean hasNext = false;
+                // Latched once the source reports no more elements, like the unsorted branch below: a source that
+                // yields more elements later is not read again.
+                private boolean exhausted = false;
                 private char prev = 0;
                 private char next = 0;
                 private boolean isFirst = true;
 
                 @Override
                 public boolean hasNext() {
-                    if (!hasNext) {
-                        while (elements.hasNext()) {
+                    if (closed) {
+                        hasNext = false;
+                        return false;
+                    }
+
+                    if (!hasNext && !exhausted) {
+                        while (!closed && elements.hasNext()) {
+                            if (closed) {
+                                return false;
+                            }
+
                             next = elements.nextChar();
+
+                            if (closed) {
+                                return false;
+                            }
 
                             if (isFirst) {
                                 isFirst = false;
@@ -857,6 +1215,10 @@ class IteratorCharStream extends AbstractCharStream {
                                 break;
                             }
                         }
+
+                        if (!hasNext && !closed) {
+                            exhausted = true;
+                        }
                     }
 
                     return hasNext;
@@ -864,7 +1226,8 @@ class IteratorCharStream extends AbstractCharStream {
 
                 @Override
                 public char nextChar() throws NoSuchElementException {
-                    if (!hasNext && !hasNext()) {
+                    if (closed || (!hasNext && !hasNext())) {
+                        hasNext = false;
                         throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                     }
 
@@ -873,22 +1236,99 @@ class IteratorCharStream extends AbstractCharStream {
 
                     return next;
                 }
-            }, isSorted());
+
+                @Override
+                public void closeResource() {
+                    closed = true;
+                    hasNext = false;
+                }
+            };
+
+            return newStream(iter, isSorted(), mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
         } else {
             // A char has only 65536 possible values: a BitSet (at most 8 KB, grown only up to the largest char seen)
             // replaces a boxed HashSet, which costs a hash lookup and (for a char above 127) a Character allocation per
             // element, plus a node per distinct value.
-            final BitSet seen = new BitSet();
+            final CharIteratorEx iter = new CharIteratorEx() { //NOSONAR
+                private BitSet seen;
+                private boolean exhausted = false;
+                // Set by closeResource(). Deliberately a plain field (no per-element volatile read): a close() from another
+                // thread is seen on a best-effort basis.
+                private boolean closed = false;
+                private boolean hasNext = false;
+                private char next = 0;
 
-            // noinspection resource
-            return newStream(sequential().filter(ch -> {
-                if (seen.get(ch)) {
-                    return false;
+                @Override
+                public boolean hasNext() {
+                    if (closed) {
+                        hasNext = false;
+                        seen = null;
+                        return false;
+                    }
+
+                    if (!hasNext && !exhausted) {
+                        BitSet s = seen;
+
+                        while (elements.hasNext()) {
+                            if (closed) {
+                                seen = null;
+                                return false;
+                            }
+
+                            final char ch = elements.nextChar();
+
+                            if (closed) {
+                                seen = null;
+                                return false;
+                            }
+
+                            if (s == null) {
+                                s = new BitSet();
+                                seen = s;
+                            }
+
+                            if (!s.get(ch)) {
+                                s.set(ch);
+                                next = ch;
+
+                                if (closed) {
+                                    seen = null;
+                                    return false;
+                                }
+
+                                hasNext = true;
+                                return true;
+                            }
+                        }
+
+                        exhausted = true;
+                        seen = null;
+                    }
+
+                    return hasNext;
                 }
 
-                seen.set(ch);
-                return true;
-            }).iteratorEx(), isSorted());
+                @Override
+                public char nextChar() throws NoSuchElementException {
+                    if (closed || (!hasNext && !hasNext())) {
+                        hasNext = false;
+                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                    }
+
+                    hasNext = false;
+
+                    return next;
+                }
+
+                @Override
+                public void closeResource() {
+                    closed = true;
+                    hasNext = false;
+                    seen = null;
+                }
+            };
+
+            return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
         }
     }
 
@@ -905,6 +1345,10 @@ class IteratorCharStream extends AbstractCharStream {
     public CharStream limit(final long maxSize) throws IllegalStateException, IllegalArgumentException {
         assertNotClosed();
         checkArgNotNegative(maxSize, cs.maxSize);
+
+        if (maxSize == 0) {
+            return newStream(CharIteratorEx.empty(), isSorted());
+        }
 
         return newStream(new CharIteratorEx() { //NOSONAR
             private long cnt = 0;
@@ -945,6 +1389,58 @@ class IteratorCharStream extends AbstractCharStream {
 
                 cnt = n >= maxSize - cnt ? maxSize : cnt + n;
             }
+
+            // deep review 2026-11-30 (round 8, T-2): exactly advance(n), counted, as IteratorStream.limit (round 7, step):
+            // over a failure-atomic upstream its one bulk advance (which consumes nothing if it throws); over any other
+            // this iterator read element by element, in this class's own loop (hasNext()/nextChar() are bound
+            // statically), as super.advance(n) reads it. The loop has the shape of CharIteratorEx.advanceResumably's.
+            @Override
+            void advanceResumably(final long n, final long[] left) {
+                if (n <= 0 || cnt >= maxSize) {
+                    return;
+                }
+
+                if (elements.supportsFailureAtomicAdvance()) {
+                    try {
+                        advance(n);
+                    } catch (final Throwable e) {
+                        left[0] = n;
+                        throw e;
+                    }
+
+                    return;
+                }
+
+                if (n == 1) {
+                    try {
+                        if (hasNext()) {
+                            nextChar();
+                        }
+                    } catch (final Throwable e) {
+                        left[0] = 1;
+                        throw e;
+                    }
+
+                    return;
+                }
+
+                long rest = n;
+
+                while (rest > 0) {
+                    try {
+                        if (!hasNext()) {
+                            return;
+                        }
+
+                        nextChar();
+                    } catch (final Throwable e) {
+                        left[0] = rest;
+                        throw e;
+                    }
+
+                    rest--;
+                }
+            }
         }, isSorted());
     }
 
@@ -973,6 +1469,12 @@ class IteratorCharStream extends AbstractCharStream {
         return newStream(new CharIteratorEx() { //NOSONAR
             private long remainingToSkip = n;
 
+            // deep review 2026-11-30 (round 21): remainingToSkip is -1 once the skip has ended without reaching its
+            // count, because the source ended inside it or this stream was closed while it was being read (a reader
+            // thread of a downstream buffered() or parallel stage runs this walk, where nothing else stops it: skip(n)
+            // with a huge n over an endless source read on for ever after close()). The stream has then ended, and the
+            // source is not asked again, as in Stream.skip (round 16). A bulk advance of a failure-atomic source does
+            // not tell where it stopped: the source is asked as before after it.
             private void skipElements() {
                 if (remainingToSkip > 0) {
                     if (elements.supportsFailureAtomicAdvance()) {
@@ -981,6 +1483,27 @@ class IteratorCharStream extends AbstractCharStream {
                         while (remainingToSkip > 0 && elements.hasNext()) {
                             elements.nextChar();
                             remainingToSkip--;
+
+                            // Re-check every 1024 elements: a source can become failure-atomic part-way (cycled() once its first
+                            // round is cached), and the rest is then skipped by one advance() instead of element by element.
+                            // Round 21: and whether this stream has been closed.
+                            if ((remainingToSkip & 1023) == 0 && remainingToSkip > 0) {
+                                if (elements.supportsFailureAtomicAdvance()) {
+                                    elements.advance(remainingToSkip);
+                                    remainingToSkip = 0;
+                                    break;
+                                }
+
+                                if (IteratorCharStream.this.isClosed()) {
+                                    remainingToSkip = -1;
+                                    return;
+                                }
+                            }
+                        }
+
+                        if (remainingToSkip > 0) {
+                            remainingToSkip = -1; // the source has ended inside the skip
+                            return;
                         }
                     }
                     remainingToSkip = 0;
@@ -989,14 +1512,26 @@ class IteratorCharStream extends AbstractCharStream {
 
             @Override
             public boolean hasNext() {
-                skipElements();
+                if (remainingToSkip != 0) {
+                    skipElements();
+
+                    if (remainingToSkip < 0) {
+                        return false;
+                    }
+                }
 
                 return elements.hasNext();
             }
 
             @Override
             public char nextChar() throws NoSuchElementException {
-                skipElements();
+                if (remainingToSkip != 0) {
+                    skipElements();
+
+                    if (remainingToSkip < 0) {
+                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                    }
+                }
 
                 return elements.nextChar();
             }
@@ -1005,7 +1540,7 @@ class IteratorCharStream extends AbstractCharStream {
             public long count() {
                 skipElements();
 
-                return elements.count();
+                return remainingToSkip < 0 ? 0 : elements.count();
             }
 
             @Override
@@ -1021,14 +1556,56 @@ class IteratorCharStream extends AbstractCharStream {
 
                 skipElements();
 
+                if (remainingToSkip < 0) { // round 21: the skip has ended (see skipElements())
+                    return;
+                }
+
                 elements.advance(n2);
+            }
+
+            // deep review 2026-11-30 (round 8, T-2): as advance(n2), as IteratorStream.skip (round 7, step): the rest of the
+            // prefix first, then the upstream's own skip - its resumable skip, or its own advance(n) as before if it has
+            // one and no resumable one (see ObjIteratorEx.skipKind). upstreamKind: 0 until looked up.
+            private int upstreamKind = 0;
+
+            @Override
+            void advanceResumably(final long n2, final long[] left) {
+                if (n2 <= 0) {
+                    return;
+                }
+
+                if (remainingToSkip > 0) {
+                    left[0] = n2; // a failure while the prefix is skipped skipped nothing of n2
+                    skipElements();
+                }
+
+                if (remainingToSkip < 0) { // round 21: the skip has ended (see skipElements())
+                    return;
+                }
+
+                if (upstreamKind == 0) {
+                    upstreamKind = ObjIteratorEx.skipKind(elements);
+                }
+
+                if (upstreamKind == ObjIteratorEx.SKIP_BY_OWN_ADVANCE) {
+                    ObjIteratorEx.advanceAsBefore(elements, n2, left);
+                } else {
+                    elements.advanceResumably(n2, left);
+                }
             }
 
             @Override
             public char[] toArray() {
                 skipElements();
 
-                return elements.toArray();
+                return remainingToSkip < 0 ? N.EMPTY_CHAR_ARRAY : elements.toArray();
+            }
+
+            @Override
+            public CharList toList() {
+                skipElements();
+
+                return remainingToSkip < 0 ? new CharList() : elements.toList();
             }
         }, isSorted());
     }
@@ -1161,7 +1738,43 @@ class IteratorCharStream extends AbstractCharStream {
     public Set<Character> toSet() throws IllegalStateException {
         assertNotClosed();
 
-        return toCollection(Suppliers.ofSet());
+        try {
+            final Set<Character> result = Suppliers.<Character> ofSet().get();
+
+            if (elements.hasNext()) {
+                if (isSorted()) {
+                    char prev = elements.nextChar();
+                    result.add(prev);
+
+                    while (elements.hasNext()) {
+                        final char ch = elements.nextChar();
+
+                        if (ch != prev) {
+                            prev = ch;
+                            result.add(ch);
+                        }
+                    }
+                } else {
+                    final BitSet seen = new BitSet();
+
+                    do {
+                        final char ch = elements.nextChar();
+
+                        if (!seen.get(ch)) {
+                            seen.set(ch);
+                            result.add(ch);
+                        }
+                    } while (elements.hasNext());
+                }
+            }
+
+            return result;
+        } catch (final Throwable e) {
+            closeAfterFailure(e);
+            throw e;
+        } finally {
+            close();
+        }
     }
 
     /**
@@ -1197,6 +1810,8 @@ class IteratorCharStream extends AbstractCharStream {
         }
     }
 
+    private static final int TO_MULTISET_HISTOGRAM_SPILL = 4096;
+
     /**
      * Collects all elements of this stream into a {@code Multiset<Character>} and closes the stream.
      * Elements with equal values will have their counts incremented accordingly.
@@ -1208,7 +1823,96 @@ class IteratorCharStream extends AbstractCharStream {
     public Multiset<Character> toMultiset() throws IllegalStateException {
         assertNotClosed();
 
-        return toMultiset(Suppliers.ofMultiset());
+        try {
+            if (!elements.hasNext()) {
+                return N.newMultiset();
+            }
+
+            final Multiset<Character> result = N.newMultiset();
+
+            if (isSorted()) {
+                char runVal = elements.nextChar();
+                int runLen = 1;
+
+                while (elements.hasNext()) {
+                    final char next = elements.nextChar();
+
+                    if (next == runVal) {
+                        if (runLen == Integer.MAX_VALUE) {
+                            result.add(runVal, Integer.MAX_VALUE);
+                            result.add(runVal);
+                        } else {
+                            runLen++;
+                        }
+                    } else {
+                        result.add(runVal, runLen);
+                        runVal = next;
+                        runLen = 1;
+                    }
+                }
+
+                result.add(runVal, runLen);
+                return result;
+            }
+
+            for (int i = 0; i < TO_MULTISET_HISTOGRAM_SPILL; i++) {
+                result.add(elements.nextChar());
+
+                if (!elements.hasNext()) {
+                    return result;
+                }
+            }
+
+            // Spill remaining elements into a 65536-slot frequency table seeded from the prefix so small inputs avoid the
+            // 256 KB array while large inputs avoid per-element boxing and hash lookups, preserving first-occurrence order.
+            final char[] prefixKeys = new char[result.countOfDistinctElements()];
+            final int[] counts = new int[65536];
+            int prefixIdx = 0;
+
+            for (final Multiset.Entry<Character> entry : result.entrySet()) {
+                final char ch = entry.element();
+                prefixKeys[prefixIdx++] = ch;
+                counts[ch] = entry.count();
+            }
+
+            char[] firstOccurrenceOrder = new char[64];
+            int distinctCount = 0;
+
+            do {
+                final char ch = elements.nextChar();
+
+                if (counts[ch] == 0) {
+                    if (distinctCount == firstOccurrenceOrder.length) {
+                        firstOccurrenceOrder = Arrays.copyOf(firstOccurrenceOrder, Math.min(65536, distinctCount << 1));
+                    }
+
+                    firstOccurrenceOrder[distinctCount++] = ch;
+                    counts[ch] = 1;
+                } else if (counts[ch] == Integer.MAX_VALUE) {
+                    result.setCount(ch, Integer.MAX_VALUE);
+                    result.add(ch);
+                } else {
+                    counts[ch]++;
+                }
+            } while (elements.hasNext());
+
+            for (int i = 0; i < prefixIdx; i++) {
+                final char ch = prefixKeys[i];
+                result.setCount(ch, counts[ch]);
+            }
+
+            for (int i = 0; i < distinctCount; i++) {
+                final char ch = firstOccurrenceOrder[i];
+                result.add(ch, counts[ch]);
+            }
+
+            return result;
+        } catch (final Throwable e) {
+            closeAfterFailure(e);
+            throw e;
+        } finally {
+            close();
+        }
     }
 
     /**
@@ -1301,13 +2005,14 @@ class IteratorCharStream extends AbstractCharStream {
      * @param <D> the type of downstream reduction result
      * @param <M> the type of the resulting map
      * @param <E> the exception type that {@code keyMapper} may throw
-     * @param keyMapper function to classify each element into a group key
+     * @param keyMapper function to classify each element into a group key; a {@code null} key is allowed
+     *        when the map created by {@code mapFactory} permits it
      * @param downstream collector for aggregating elements within each group
      * @param mapFactory supplier that creates a new, empty map of the desired type
      * @return a map from group key to downstream collection result
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code keyMapper}, {@code downstream} or {@code mapFactory} is {@code null}.
-     * @throws NullPointerException if {@code mapFactory} returns {@code null} or {@code keyMapper} returns a {@code null} key.
+     * @throws NullPointerException if {@code mapFactory} returns {@code null}.
      * @throws E if {@code keyMapper} throws
      */
     @Override
@@ -1325,7 +2030,8 @@ class IteratorCharStream extends AbstractCharStream {
 
             final Supplier<Object> downstreamSupplier = (Supplier<Object>) downstream.supplier();
             final BiConsumer<Object, ? super Character> downstreamAccumulator = (BiConsumer<Object, ? super Character>) downstream.accumulator();
-            final Function<Object, D> downstreamFinisher = (Function<Object, D>) downstream.finisher();
+            final boolean identityFinish = isIdentityFinish(downstream);
+            final Function<Object, D> downstreamFinisher = identityFinish ? null : (Function<Object, D>) downstream.finisher();
 
             final Map<K, Object> intermediate = (Map<K, Object>) result;
             K key = null;
@@ -1334,7 +2040,8 @@ class IteratorCharStream extends AbstractCharStream {
 
             while (elements.hasNext()) {
                 next = elements.nextChar();
-                key = N.requireNonNull(keyMapper.apply(next), "element cannot be mapped to a null key");
+                // deep review 2026-11-30 (round 12, D1): a null key is an ordinary key, as in Seq.groupTo.
+                key = keyMapper.apply(next);
 
                 if ((v = intermediate.get(key)) == null) {
                     v = downstreamSupplier.get();
@@ -1344,9 +2051,13 @@ class IteratorCharStream extends AbstractCharStream {
                 downstreamAccumulator.accept(v, next);
             }
 
-            final BiFunction<? super K, Object, Object> function = (k, v1) -> downstreamFinisher.apply(v1);
+            // A non-identity collector whose finisher() returned null must fail when applied (NPE), not silently
+            // return the raw containers: test the characteristic, not the finisher reference.
+            if (!identityFinish) {
+                final BiFunction<? super K, Object, Object> function = (k, v1) -> downstreamFinisher.apply(v1);
 
-            Collectors.replaceAll(intermediate, function);
+                Collectors.replaceAll(intermediate, function);
+            }
 
             return result;
         } catch (final Throwable e) {
@@ -1569,10 +2280,16 @@ class IteratorCharStream extends AbstractCharStream {
         assertNotClosed();
         checkArgPositive(k, cs.k);
 
+        // k == 1 is answered here, so the code below never sees k == 1 (its former k == 1 branch was dead).
+        if (k == 1) {
+            return max();
+        }
+
         try {
-            if (isSorted()) {
+            if (isSorted() && k <= 65536 * Long.BYTES / Character.BYTES) {
                 // For sorted ascending, kthLargest = (k-1)th from the end.
-                // Use a ring buffer of size k while draining the iterator.
+                // Use a ring buffer of size k while draining the iterator. The bound keeps the ring (2 bytes per slot) no larger
+                // than the 512 KB histogram that a larger k uses below.
                 char[] window = null;
                 int idx = 0;
                 int size = 0;
@@ -1583,7 +2300,14 @@ class IteratorCharStream extends AbstractCharStream {
                     }
                     if (size < k) {
                         if (size == window.length) {
-                            window = java.util.Arrays.copyOf(window, (int) Math.min(k, (long) window.length * 2));
+                            // Same growth clamp as IteratorIntStream.kthLargest (review 2026-11-28).
+                            final int newLength = (int) Math.min(Math.min(k, (long) window.length << 1), Integer.MAX_VALUE - 8);
+
+                            if (newLength <= window.length) {
+                                throw new OutOfMemoryError("Required array size too large");
+                            }
+
+                            window = Arrays.copyOf(window, newLength);
                         }
 
                         window[size++] = v;
@@ -1605,16 +2329,135 @@ class IteratorCharStream extends AbstractCharStream {
                 return OptionalChar.empty();
             }
 
-            @SuppressWarnings("resource")
-            final Optional<Character> optional = boxed().kthLargest(k, CHAR_COMPARATOR);
+            // Primitive min-heap of the k largest values seen so far: the r144 algorithm (a PriorityQueue of the k largest)
+            // without boxing, so it is never slower than r144 and allocates O(min(k, n)). Its cost grows with log k, so for
+            // k > KTH_LARGEST_HEAP_ONLY_K the first KTH_LARGEST_HISTOGRAM_SPILL elements go through the heap and the rest
+            // is counted in a 65536-bin histogram (see kthLargestByHistogram). Thresholds from an A/B benchmark over
+            // n = 100..1M and k = 1, 10, 257, 513, 1024, n/2: no measured case slower than r144.
+            final char[][] heapHolder = { new char[Math.min(k, 16)] };
+            final int size = offerLargest(elements, heapHolder, 0, k, k <= KTH_LARGEST_HEAP_ONLY_K ? Long.MAX_VALUE : KTH_LARGEST_HISTOGRAM_SPILL);
 
-            return optional.isPresent() ? OptionalChar.of(optional.get()) : OptionalChar.empty();
+            if (!elements.hasNext()) {
+                return size < k ? OptionalChar.empty() : OptionalChar.of(heapHolder[0][0]);
+            }
+
+            return kthLargestByHistogram(elements, heapHolder[0], size, k);
         } catch (final Throwable e) {
             closeAfterFailure(e);
             throw e;
         } finally {
             close();
         }
+    }
+
+    /**
+     * Above this {@code k}, {@link #kthLargest(int)} spills its heap to a histogram once
+     * {@link #KTH_LARGEST_HISTOGRAM_SPILL} elements have been read; up to it the heap alone is faster.
+     */
+    private static final int KTH_LARGEST_HEAP_ONLY_K = 512;
+
+    /**
+     * Number of elements {@link #kthLargest(int)} offers to its heap before a large {@code k} switches to the
+     * 65536-bin histogram (512 KB), so inputs up to this size never allocate the histogram.
+     */
+    private static final long KTH_LARGEST_HISTOGRAM_SPILL = 4096;
+
+    /**
+     * Offers up to {@code limit} further elements of {@code iter} to the min-heap {@code heapHolder[0]}, whose first
+     * {@code size} slots hold the {@code k} largest values seen so far, and returns the new size. The heap array may be
+     * replaced by a larger one. Kept out of {@link #kthLargest(int)} so this loop is compiled on its own profile.
+     */
+    private static int offerLargest(final CharIteratorEx iter, final char[][] heapHolder, int size, final int k, long limit) {
+        char[] heap = heapHolder[0];
+        final int half = k >>> 1;
+
+        while (limit-- > 0 && iter.hasNext()) {
+            final char v = iter.nextChar();
+
+            if (size < k) {
+                if (size == heap.length) {
+                    // Same growth clamp as IteratorIntStream.kthLargest (review 2026-11-28).
+                    final int newLength = (int) Math.min(Math.min(k, (long) heap.length << 1), Integer.MAX_VALUE - 8);
+
+                    if (newLength <= heap.length) {
+                        throw new OutOfMemoryError("Required array size too large");
+                    }
+
+                    heap = Arrays.copyOf(heap, newLength);
+                }
+
+                int i = size++;
+
+                while (i > 0) {
+                    final int parent = (i - 1) >>> 1;
+                    final char pVal = heap[parent];
+
+                    if (v >= pVal) {
+                        break;
+                    }
+
+                    heap[i] = pVal;
+                    i = parent;
+                }
+
+                heap[i] = v;
+            } else if (v > heap[0]) {
+                int i = 0;
+
+                while (i < half) {
+                    int child = (i << 1) + 1;
+                    char cVal = heap[child];
+                    final int right = child + 1;
+
+                    if (right < k && heap[right] < cVal) {
+                        child = right;
+                        cVal = heap[right];
+                    }
+
+                    if (v <= cVal) {
+                        break;
+                    }
+
+                    heap[i] = cVal;
+                    i = child;
+                }
+
+                heap[i] = v;
+            }
+        }
+
+        heapHolder[0] = heap;
+        return size;
+    }
+
+    /**
+     * Returns the {@code k}-th largest of the first {@code size} values of {@code heap} plus every remaining element of
+     * {@code iter}, counted in a 65536-bin histogram. The heap holds the {@code k} largest values read so far, and
+     * every value it rejected is not greater than any of the {@code k} retained ones (ties are rejected too), so
+     * dropping it cannot change the k-th largest value.
+     */
+    private static OptionalChar kthLargestByHistogram(final CharIteratorEx iter, final char[] heap, final int size, final int k) {
+        final long[] counts = new long[65536];
+
+        for (int i = 0; i < size; i++) {
+            counts[heap[i]]++;
+        }
+
+        while (iter.hasNext()) {
+            counts[iter.nextChar()]++;
+        }
+
+        long remaining = k;
+
+        for (int slot = counts.length - 1; slot >= 0; slot--) {
+            remaining -= counts[slot];
+
+            if (remaining <= 0) {
+                return OptionalChar.of((char) slot);
+            }
+        }
+
+        return OptionalChar.empty();
     }
 
     /**
@@ -1631,7 +2474,7 @@ class IteratorCharStream extends AbstractCharStream {
 
         try {
             long sum = 0;
-            long carry = 0; // number of times 'sum' wrapped, in units of 2^64 (signed)
+            long carry = 0; // number of times 'sum' wrapped, in units of 2^64 (char values are non-negative, so it only increments)
 
             while (elements.hasNext()) {
                 // An iterator-backed stream can hold more than 2^47 elements, so the long accumulator itself can wrap.
@@ -1644,7 +2487,7 @@ class IteratorCharStream extends AbstractCharStream {
                 final long r = sum + value;
 
                 if (((sum ^ r) & (value ^ r)) < 0) {
-                    carry += value < 0 ? -1 : 1;
+                    carry++;
                 }
 
                 sum = r;
@@ -1667,9 +2510,12 @@ class IteratorCharStream extends AbstractCharStream {
     }
 
     /**
-     * Returns the arithmetic average of the elements in this stream as an {@code OptionalDouble},
-     * or an empty optional if the stream is empty.
-     * The underlying iterator is fully consumed. Closes the stream.
+     * Returns the arithmetic mean of the elements in this stream as an {@code OptionalDouble}, or an empty
+     * {@code OptionalDouble} if the stream is empty. The underlying iterator is fully consumed. Closes the stream.
+     *
+     * <p>The elements are summed exactly: the {@code long} accumulator's wraps are counted, so the total
+     * {@code carry * 2^64 + sum} cannot overflow however many elements there are (a wrap needs more than about
+     * 2^47 {@code char} elements). The exact total is then converted to {@code double} and divided by the element count.</p>
      *
      * @return an {@code OptionalDouble} containing the average, or empty if the stream is empty
      * @throws IllegalStateException if the stream is already closed
@@ -1688,8 +2534,9 @@ class IteratorCharStream extends AbstractCharStream {
             long count = 0;
 
             do {
-                // Same wrap-safe accumulation as IteratorIntStream.average(): detect a long wrap with the addExact bit
-                // test (no exception, no allocation per element); the exact total is carry * 2^64 + sum.
+                // Detect a long wrap with Math.addExact's bit test (no exception, no allocation per element) and count it,
+                // so the exact total is carry * 2^64 + sum. A try/catch around Math.addExact cannot be used: the
+                // iterator itself may throw ArithmeticException.
                 final char value = elements.nextChar();
                 final long r = sum + value;
 
@@ -1701,6 +2548,10 @@ class IteratorCharStream extends AbstractCharStream {
                 count++;
             } while (elements.hasNext());
 
+            // Owner decision 2026-11-27 (do not change): keep this rounding - the exact BigInteger total rounded to double, then
+            // divided. Routing this overflow path through StreamBase.exactMean (as IteratorLongStream.average() does) was
+            // applied in review and rolled back on 2026-11-28; it changes the last bit of some overflowed results.
+            // This method is kept identical in IteratorIntStream, IteratorShortStream, IteratorCharStream and IteratorByteStream.
             if (carry == 0) {
                 return OptionalDouble.of(((double) sum) / count);
             }
@@ -1918,10 +2769,6 @@ class IteratorCharStream extends AbstractCharStream {
         checkArgNotNull(predicate, cs.predicate);
 
         try {
-            if (!elements.hasNext()) {
-                return OptionalChar.empty();
-            }
-
             boolean hasResult = false;
             char element = 0;
             char result = 0;
@@ -1981,6 +2828,32 @@ class IteratorCharStream extends AbstractCharStream {
             public void advance(final long n) {
                 elements.advance(n);
             }
+
+            // deep review 2026-11-30 G42: widen the source's own bulk toArray() into one exactly sized int[] instead of
+            // growing an IntList element by element and trimming it. This stage runs no callback, so the order of the
+            // upstream side effects is unchanged.
+            @Override
+            public int[] toArray() {
+                final char[] a = elements.toArray();
+                final int len = a.length;
+
+                if (len == 0) {
+                    return N.EMPTY_INT_ARRAY;
+                }
+
+                final int[] ret = new int[len];
+
+                for (int i = 0; i < len; i++) {
+                    ret[i] = a[i];
+                }
+
+                return ret;
+            }
+
+            @Override
+            public IntList toList() {
+                return IntList.of(toArray());
+            }
         }, isSorted());
     }
 
@@ -2016,30 +2889,62 @@ class IteratorCharStream extends AbstractCharStream {
 
         final MappedStreamHolder holder = new MappedStreamHolder();
 
-        return newStream(new CharIteratorEx() { //NOSONAR
+        final CharIteratorEx appendIter = new CharIteratorEx() { //NOSONAR
             private CharIteratorEx iter;
+            private Throwable initFailure;
+            // Set by closeResource(). Deliberately a plain field (no per-element volatile read): a close() from another
+            // thread is seen on a best-effort basis. Only init() asks the holder, which guards adopting the supplied stream.
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() {
+                if (closed) {
+                    iter = CharIteratorEx.empty();
+                    return false;
+                }
+
                 if (iter == null) {
                     init();
                 }
 
-                return iter.hasNext();
+                return !closed && iter.hasNext();
             }
 
             @Override
             public char nextChar() throws NoSuchElementException {
+                if (closed) {
+                    iter = CharIteratorEx.empty();
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
                 if (iter == null) {
                     init();
+                }
+
+                if (closed) {
+                    iter = CharIteratorEx.empty();
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
                 return iter.nextChar();
             }
 
             @Override
+            boolean supportsFailureAtomicAdvance() {
+                if (closed) {
+                    return true;
+                }
+
+                if (iter == null) {
+                    init();
+                }
+
+                return closed || iter.supportsFailureAtomicAdvance();
+            }
+
+            @Override
             public void advance(final long n) {
-                if (n <= 0) {
+                if (n <= 0 || closed) {
                     return;
                 }
 
@@ -2047,39 +2952,163 @@ class IteratorCharStream extends AbstractCharStream {
                     init();
                 }
 
-                iter.advance(n);
+                if (!closed) {
+                    iter.advance(n);
+                }
+            }
+
+            // deep review 2026-11-30 (round 8, T-2): as advance(n), as IteratorStream.appendIfEmpty (round 7, step): the
+            // skip of the iterator read (the upstream, or the supplied stream's) - its resumable skip, or its own
+            // advance(n) as before if it has one and no resumable one (see ObjIteratorEx.skipKind). iterKind: 0 until
+            // looked up; iter does not change once it is set (but to the empty iterator after a close, see above).
+            private int iterKind = 0;
+
+            @Override
+            void advanceResumably(final long n, final long[] left) {
+                if (n <= 0 || closed) {
+                    return;
+                }
+
+                if (iter == null) {
+                    left[0] = n; // a failing initialization skipped nothing
+                    init();
+                }
+
+                if (closed) {
+                    return;
+                }
+
+                final CharIteratorEx it = iter;
+
+                if (iterKind == 0) {
+                    iterKind = ObjIteratorEx.skipKind(it);
+                }
+
+                if (iterKind == ObjIteratorEx.SKIP_BY_OWN_ADVANCE) {
+                    ObjIteratorEx.advanceAsBefore(it, n, left);
+                } else {
+                    it.advanceResumably(n, left);
+                }
             }
 
             @Override
             public long count() {
+                if (closed) {
+                    iter = CharIteratorEx.empty();
+                    return 0;
+                }
+
                 if (iter == null) {
                     init();
                 }
 
-                return iter.count();
+                return closed ? 0 : iter.count();
+            }
+
+            @Override
+            public char[] toArray() {
+                if (closed) {
+                    iter = CharIteratorEx.empty();
+                    return N.EMPTY_CHAR_ARRAY;
+                }
+
+                if (iter == null) {
+                    init();
+                }
+
+                return closed ? N.EMPTY_CHAR_ARRAY : iter.toArray();
+            }
+
+            @Override
+            public CharList toList() {
+                if (closed) {
+                    iter = CharIteratorEx.empty();
+                    return new CharList();
+                }
+
+                if (iter == null) {
+                    init();
+                }
+
+                return closed ? new CharList() : iter.toList();
             }
 
             private void init() {
                 if (iter == null) {
-                    if (elements.hasNext()) {
+                    if (initFailure != null) {
+                        throw rethrowCachedFailure(initFailure);
+                    }
+
+                    // Check closed state before probing upstream so closing an unconsumed stream never polls closed resources.
+                    if (holder.isClosed()) {
+                        iter = CharIteratorEx.empty();
+                        return;
+                    }
+
+                    final boolean nonEmpty = elements.hasNext();
+
+                    // deep review 2026-11-30 G42 (as Seq.appendIfEmpty): an upstream callback may have re-entered this iterator
+                    // during that probe and initialized it already. Keep that result, so the supplier is still invoked at
+                    // most once and the fallback it supplied is not replaced (and left unclosed) by a second one.
+                    if (iter != null) {
+                        return;
+                    } else if (initFailure != null) {
+                        throw rethrowCachedFailure(initFailure);
+                    }
+
+                    // The probe may also have closed this stream (as ifEmpty() checks): the supplier is not asked for a
+                    // fallback that could only be closed again at once.
+                    if (holder.isClosed()) {
+                        iter = CharIteratorEx.empty();
+                    } else if (nonEmpty) {
                         iter = elements;
                     } else {
+                        // Pre-assign so a supplier that re-enters this iterator sees it empty; the supplier is invoked at most once.
+                        iter = CharIteratorEx.empty();
                         @SuppressWarnings("resource")
-                        final CharStream s = supplier.get();
+                        CharStream s = null;
+                        final CharIteratorEx suppliedIter;
                         try {
-                            iter = s == null ? CharIteratorEx.empty() : s.iteratorEx(); // a null result appends nothing, like defer
-                        } catch (final RuntimeException | Error e) {
+                            s = supplier.get();
+
+                            if (s == null || holder.isClosed()) {
+                                suppliedIter = CharIteratorEx.empty(); // a null result appends nothing, like defer
+                            } else {
+                                suppliedIter = s.iteratorEx();
+
+                                if (suppliedIter == this) {
+                                    s = null;
+                                    throw new IllegalStateException("Stream supplier returned the appendIfEmpty stream itself");
+                                }
+                            }
+                        } catch (final Throwable e) {
+                            // Cache the failure and rethrow it on every later call, as defer does: keeping the pre-assigned empty
+                            // iterator would make a failed append indistinguishable from a successfully empty stream.
+                            iter = null;
+                            initFailure = e;
                             closeOpenedSource(s, e);
                             throw e;
                         }
 
-                        if (!holder.adoptOrClose(s)) {
-                            iter = CharIteratorEx.empty();
+                        if (holder.adoptOrClose(s)) {
+                            iter = suppliedIter;
                         }
                     }
                 }
             }
-        }, false).onClose(holder::close);
+
+            @Override
+            public void closeResource() {
+                closed = true;
+            }
+        };
+
+        // Child first, as the other appendIfEmpty implementations and flatMap: the supplied stream is closed before the
+        // upstream onClose handlers (review 2026-11-27).
+        return newStream(appendIter, false, mergeCloseHandlers(() -> {
+            appendIter.closeResource();
+            holder.close();
+        }, closeHandlers(), true));
     }
 
     /**
@@ -2097,30 +3126,57 @@ class IteratorCharStream extends AbstractCharStream {
 
         checkArgNotNull(action, cs.action);
 
-        return newStream(new CharIteratorEx() { //NOSONAR
+        final CharIteratorEx resultIter = new CharIteratorEx() { //NOSONAR
             private CharIteratorEx iter;
+            private boolean closed = false;
+            private volatile boolean closeRequested = false;
 
             @Override
             public boolean hasNext() {
+                if (closed) {
+                    return false;
+                }
+
                 if (iter == null) {
                     init();
                 }
 
-                return iter.hasNext();
+                return !closed && iter.hasNext();
             }
 
             @Override
             public char nextChar() throws NoSuchElementException {
+                if (closed) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
                 if (iter == null) {
                     init();
+                }
+
+                if (closed) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
                 return iter.nextChar();
             }
 
             @Override
+            boolean supportsFailureAtomicAdvance() {
+                if (closed) {
+                    return true;
+                }
+
+                if (iter == null) {
+                    init();
+                }
+
+                return closed || iter.supportsFailureAtomicAdvance();
+            }
+
+            @Override
             public void advance(final long n) {
-                if (n <= 0) {
+                if (n <= 0 || closed) {
                     return;
                 }
 
@@ -2128,29 +3184,115 @@ class IteratorCharStream extends AbstractCharStream {
                     init();
                 }
 
-                iter.advance(n);
+                if (!closed) {
+                    iter.advance(n);
+                }
+            }
+
+            // deep review 2026-11-30 (round 8, T-2): as advance(n), as IteratorStream.ifEmpty (round 7, step): the
+            // upstream's own skip - its resumable skip, or its own advance(n) as before if it has one and no resumable one
+            // (see ObjIteratorEx.skipKind). iterKind: 0 until looked up.
+            private int iterKind = 0;
+
+            @Override
+            void advanceResumably(final long n, final long[] left) {
+                if (n <= 0 || closed) {
+                    return;
+                }
+
+                if (iter == null) {
+                    left[0] = n; // a failing first look at the upstream skipped nothing
+                    init();
+                }
+
+                if (closed) {
+                    return;
+                }
+
+                final CharIteratorEx it = iter;
+
+                if (iterKind == 0) {
+                    iterKind = ObjIteratorEx.skipKind(it);
+                }
+
+                if (iterKind == ObjIteratorEx.SKIP_BY_OWN_ADVANCE) {
+                    ObjIteratorEx.advanceAsBefore(it, n, left);
+                } else {
+                    it.advanceResumably(n, left);
+                }
             }
 
             @Override
             public long count() {
+                if (closed) {
+                    return 0;
+                }
+
                 if (iter == null) {
                     init();
                 }
 
-                return iter.count();
+                return closed ? 0 : iter.count();
+            }
+
+            @Override
+            public char[] toArray() {
+                if (closed) {
+                    return N.EMPTY_CHAR_ARRAY;
+                }
+
+                if (iter == null) {
+                    init();
+                }
+
+                return closed ? N.EMPTY_CHAR_ARRAY : iter.toArray();
+            }
+
+            @Override
+            public CharList toList() {
+                if (closed) {
+                    return new CharList();
+                }
+
+                if (iter == null) {
+                    init();
+                }
+
+                return closed ? new CharList() : iter.toList();
             }
 
             private void init() {
                 if (iter == null) {
+                    if (closed || closeRequested) {
+                        closed = true;
+                        iter = CharIteratorEx.empty();
+                        return;
+                    }
+
                     final boolean empty = !elements.hasNext();
-                    iter = elements;
+
+                    if (closed || closeRequested) {
+                        closed = true;
+                        iter = CharIteratorEx.empty();
+                        return;
+                    }
+
+                    iter = empty ? CharIteratorEx.empty() : elements;
 
                     if (empty) {
                         action.run();
                     }
                 }
             }
-        }, isSorted());
+
+            @Override
+            public void closeResource() {
+                closed = true;
+                closeRequested = true;
+            }
+        };
+
+        return newStream(resultIter, isSorted(), mergeCloseHandlers(resultIter::closeResource, closeHandlers(), true)); //NOSONAR
     }
 
     /**
@@ -2160,7 +3302,8 @@ class IteratorCharStream extends AbstractCharStream {
      * @param maxThreadNum the maximum number of threads to use
      * @param splitStrategy the strategy for splitting the work among threads
      * @param asyncExecutor the executor for asynchronous parallel tasks
-     * @param cancelUncompletedThreads whether to cancel incomplete threads when the stream is closed
+     * @param cancelUncompletedThreads whether a short-circuiting terminal operation should try to cancel the workers that are
+     *        still running
      * @return a parallel {@code CharStream} backed by the same iterator
      * @throws IllegalStateException if the stream is already closed
      */

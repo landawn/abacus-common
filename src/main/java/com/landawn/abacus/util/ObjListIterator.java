@@ -82,8 +82,33 @@ public abstract class ObjListIterator<T> extends ImmutableIterator<T> implements
     protected ObjListIterator() {
     }
 
-    @SuppressWarnings("rawtypes")
-    private static final ObjListIterator EMPTY = new ObjListIterator() {
+    /**
+     * Operation not supported.
+     *
+     * @param e the element argument (not used because this operation is unsupported)
+     * @throws UnsupportedOperationException always
+     * @deprecated Unsupported operation; always throws {@link UnsupportedOperationException}.
+     */
+    @Deprecated
+    @Override
+    public void set(final T e) throws UnsupportedOperationException {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Operation not supported.
+     *
+     * @param e the element argument (not used because this operation is unsupported)
+     * @throws UnsupportedOperationException always
+     * @deprecated Unsupported operation; always throws {@link UnsupportedOperationException}.
+     */
+    @Deprecated
+    @Override
+    public void add(final T e) throws UnsupportedOperationException {
+        throw new UnsupportedOperationException();
+    }
+
+    private static final ObjListIterator<?> EMPTY = new ObjListIterator<>() {
         @Override
         public boolean hasNext() {
             return false;
@@ -122,30 +147,30 @@ public abstract class ObjListIterator<T> extends ImmutableIterator<T> implements
             return -1;
         }
 
-        /**
-         * Operation not supported.
-         *
-         * @param e the element argument (not used because this operation is unsupported)
-         * @throws UnsupportedOperationException always
-         * @deprecated Unsupported operation; always throws {@link UnsupportedOperationException}.
-         */
-        @Deprecated
         @Override
-        public void set(final Object e) throws UnsupportedOperationException {
-            throw new UnsupportedOperationException();
+        public Object[] toArray() {
+            return N.EMPTY_OBJECT_ARRAY;
         }
 
-        /**
-         * Operation not supported.
-         *
-         * @param e the element argument (not used because this operation is unsupported)
-         * @throws UnsupportedOperationException always
-         * @deprecated Unsupported operation; always throws {@link UnsupportedOperationException}.
-         */
-        @Deprecated
         @Override
-        public void add(final Object e) throws UnsupportedOperationException {
-            throw new UnsupportedOperationException();
+        public <A> A[] toArray(final A[] a) throws NullPointerException {
+            N.requireNonNull(a, cs.a);
+
+            if (a.length > 0) {
+                a[0] = null;
+            }
+
+            return a;
+        }
+
+        @Override
+        public List<Object> toList() {
+            return new ArrayList<>(0);
+        }
+
+        @Override
+        public long count() {
+            return 0;
         }
     };
 
@@ -167,8 +192,9 @@ public abstract class ObjListIterator<T> extends ImmutableIterator<T> implements
      * @param <T> the type of elements (not) returned by the iterator
      * @return an empty {@code ObjListIterator}
      */
+    @SuppressWarnings("unchecked")
     public static <T> ObjListIterator<T> empty() {
-        return EMPTY;
+        return (ObjListIterator<T>) EMPTY;
     }
 
     /**
@@ -198,7 +224,8 @@ public abstract class ObjListIterator<T> extends ImmutableIterator<T> implements
      * Returns an {@code ObjListIterator} over the specified array.
      * The iterator traverses all elements of the array in order, and supports
      * bidirectional iteration. If the array is {@code null} or empty, an empty
-     * iterator is returned. {@code null} elements are permitted.
+     * iterator is returned. {@code null} elements are permitted. A non-empty iterator reads
+     * elements directly from the supplied array, so updates to array slots are visible during traversal.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -212,14 +239,7 @@ public abstract class ObjListIterator<T> extends ImmutableIterator<T> implements
      */
     @SafeVarargs
     public static <T> ObjListIterator<T> of(final T... a) {
-        if (N.isEmpty(a)) {
-            return empty();
-        }
-
-        // Use Arrays.asList instead of List.of: List.of rejects null elements with NPE,
-        // which is inconsistent with the array-backed of(T[], int, int) overload that
-        // accepts nulls.
-        return of(Arrays.asList(a));
+        return N.isEmpty(a) ? empty() : of(a, 0, a.length);
     }
 
     /**
@@ -228,7 +248,8 @@ public abstract class ObjListIterator<T> extends ImmutableIterator<T> implements
      * {@code toIndex} (exclusive) and supports bidirectional iteration. If the
      * array is empty or the range is empty, an empty iterator is returned. A
      * {@code null} array is treated as length 0 for range validation, so only
-     * {@code fromIndex == toIndex == 0} is valid.
+     * {@code fromIndex == toIndex == 0} is valid. A non-empty iterator reads elements directly
+     * from the supplied array, so updates to array slots within the range are visible during traversal.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -250,11 +271,226 @@ public abstract class ObjListIterator<T> extends ImmutableIterator<T> implements
 
         if (N.isEmpty(a) || fromIndex == toIndex) {
             return empty();
-        } else if (fromIndex == 0 && toIndex == a.length) {
-            return of(Arrays.asList(a));
-        } else {
-            return of(Arrays.asList(a).subList(fromIndex, toIndex));
         }
+
+        final class ArrayObjListIterator extends ObjListIterator<T> {
+            private int cursor = fromIndex;
+
+            @Override
+            public boolean hasNext() {
+                return cursor < toIndex;
+            }
+
+            /**
+             * {@inheritDoc}
+             * @throws NoSuchElementException if this iterator has no remaining element
+             */
+            @Override
+            public T next() throws NoSuchElementException {
+                if (cursor >= toIndex) {
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                return a[cursor++];
+            }
+
+            @Override
+            public boolean hasPrevious() {
+                return cursor > fromIndex;
+            }
+
+            /**
+             * {@inheritDoc}
+             * @throws NoSuchElementException if there is no element before the current cursor
+             */
+            @Override
+            public T previous() throws NoSuchElementException {
+                if (cursor <= fromIndex) {
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                return a[--cursor];
+            }
+
+            @Override
+            public int nextIndex() {
+                return cursor - fromIndex;
+            }
+
+            @Override
+            public int previousIndex() {
+                return cursor - fromIndex - 1;
+            }
+
+            @Override
+            public ObjListIterator<T> skip(final long n) throws IllegalArgumentException {
+                N.checkArgNotNegative(n, cs.n);
+
+                if (n == 0) {
+                    return this;
+                }
+
+                final ArrayObjListIterator parent = this;
+
+                return new ObjListIterator<>() {
+                    private boolean skipped = false;
+
+                    private void skipOnce() {
+                        if (!skipped) {
+                            final int avail = toIndex - parent.cursor;
+
+                            if (avail > 0) {
+                                parent.cursor += (int) Math.min(n, avail);
+                            }
+
+                            skipped = true;
+                        }
+                    }
+
+                    @Override
+                    public boolean hasNext() {
+                        skipOnce();
+                        return parent.hasNext();
+                    }
+
+                    @Override
+                    public T next() throws NoSuchElementException {
+                        skipOnce();
+                        return parent.next();
+                    }
+
+                    @Override
+                    public boolean hasPrevious() {
+                        skipOnce();
+                        return parent.hasPrevious();
+                    }
+
+                    @Override
+                    public T previous() throws NoSuchElementException {
+                        skipOnce();
+                        return parent.previous();
+                    }
+
+                    @Override
+                    public int nextIndex() {
+                        skipOnce();
+                        return parent.nextIndex();
+                    }
+
+                    @Override
+                    public int previousIndex() {
+                        skipOnce();
+                        return parent.previousIndex();
+                    }
+
+                    @Override
+                    public Object[] toArray() {
+                        skipOnce();
+                        return parent.toArray();
+                    }
+
+                    @Override
+                    public <A> A[] toArray(final A[] output) throws NullPointerException, ArrayStoreException {
+                        N.requireNonNull(output, cs.a);
+                        skipOnce();
+                        return parent.toArray(output);
+                    }
+
+                    @Override
+                    public List<T> toList() {
+                        skipOnce();
+                        return parent.toList();
+                    }
+
+                    @Override
+                    public long count() {
+                        skipOnce();
+                        return parent.count();
+                    }
+
+                    @Override
+                    public <E extends Exception> void foreachRemaining(final Throwables.Consumer<? super T, E> action) throws IllegalArgumentException, E {
+                        N.checkArgNotNull(action, cs.action);
+                        skipOnce();
+                        parent.foreachRemaining(action);
+                    }
+
+                    @Override
+                    public <E extends Exception> void foreachIndexed(final Throwables.IntObjConsumer<? super T, E> action)
+                            throws IllegalArgumentException, IllegalStateException, E {
+                        N.checkArgNotNull(action, cs.action);
+                        skipOnce();
+                        parent.foreachIndexed(action);
+                    }
+                };
+            }
+
+            @Override
+            public Object[] toArray() {
+                if (cursor >= toIndex) {
+                    return N.EMPTY_OBJECT_ARRAY;
+                }
+
+                final Object[] ret = Arrays.copyOfRange(a, cursor, toIndex, Object[].class);
+                cursor = toIndex;
+                return ret;
+            }
+
+            // The cursor moves only after the copy has succeeded, so an ArrayStoreException (an element that does
+            // not fit the component type of `output`) leaves this iterator where it was. r141 iterated an
+            // Arrays.asList(..) view here and went through toList().toArray(output), which had already consumed
+            // every remaining element when that exception was thrown.
+            @Override
+            public <A> A[] toArray(A[] output) throws NullPointerException, ArrayStoreException {
+                N.requireNonNull(output, cs.a);
+
+                final int remaining = toIndex - cursor;
+
+                if (remaining == 0) {
+                    if (output.length > 0) {
+                        output[0] = null;
+                    }
+
+                    return output;
+                }
+
+                if (output.length < remaining) {
+                    @SuppressWarnings("unchecked")
+                    final A[] ret = (A[]) Arrays.copyOfRange(a, cursor, toIndex, output.getClass());
+                    cursor = toIndex;
+                    return ret;
+                }
+
+                N.copy(a, cursor, output, 0, remaining);
+
+                if (output.length > remaining) {
+                    output[remaining] = null;
+                }
+
+                cursor = toIndex;
+                return output;
+            }
+
+            @Override
+            public List<T> toList() {
+                if (cursor >= toIndex) {
+                    return new ArrayList<>(0);
+                }
+
+                final List<T> ret = N.toList(a, cursor, toIndex);
+                cursor = toIndex;
+                return ret;
+            }
+
+            @Override
+            public long count() {
+                final int ret = toIndex - cursor;
+                cursor = toIndex;
+                return ret;
+            }
+        }
+
+        return new ArrayObjListIterator();
     }
 
     /**
@@ -352,32 +588,6 @@ public abstract class ObjListIterator<T> extends ImmutableIterator<T> implements
             public int previousIndex() {
                 return iterator.previousIndex();
             }
-
-            /**
-             * Operation not supported.
-             *
-             * @param e the element argument (not used because this operation is unsupported)
-             * @throws UnsupportedOperationException always
-             * @deprecated Unsupported operation; always throws {@link UnsupportedOperationException}.
-             */
-            @Deprecated
-            @Override
-            public void set(final T e) throws UnsupportedOperationException {
-                throw new UnsupportedOperationException();
-            }
-
-            /**
-             * Operation not supported.
-             *
-             * @param e the element argument (not used because this operation is unsupported)
-             * @throws UnsupportedOperationException always
-             * @deprecated Unsupported operation; always throws {@link UnsupportedOperationException}.
-             */
-            @Deprecated
-            @Override
-            public void add(final T e) throws UnsupportedOperationException {
-                throw new UnsupportedOperationException();
-            }
         };
     }
 
@@ -406,7 +616,7 @@ public abstract class ObjListIterator<T> extends ImmutableIterator<T> implements
     public ObjListIterator<T> skip(final long n) throws IllegalArgumentException {
         N.checkArgNotNegative(n, cs.n);
 
-        if (n <= 0) {
+        if (n == 0 || this == EMPTY) {
             return this;
         }
 
@@ -478,30 +688,65 @@ public abstract class ObjListIterator<T> extends ImmutableIterator<T> implements
                 return iter.previousIndex();
             }
 
-            /**
-             * Operation not supported.
-             *
-             * @param e the element argument (not used because this operation is unsupported)
-             * @throws UnsupportedOperationException always
-             * @deprecated Unsupported operation; always throws {@link UnsupportedOperationException}.
-             */
-            @Deprecated
             @Override
-            public void set(final T e) throws UnsupportedOperationException {
-                throw new UnsupportedOperationException();
+            public Object[] toArray() {
+                if (!skipped) {
+                    skip();
+                }
+
+                return iter.toArray();
             }
 
-            /**
-             * Operation not supported.
-             *
-             * @param e the element argument (not used because this operation is unsupported)
-             * @throws UnsupportedOperationException always
-             * @deprecated Unsupported operation; always throws {@link UnsupportedOperationException}.
-             */
-            @Deprecated
             @Override
-            public void add(final T e) throws UnsupportedOperationException {
-                throw new UnsupportedOperationException();
+            public <A> A[] toArray(final A[] output) throws NullPointerException, ArrayStoreException {
+                N.requireNonNull(output, cs.a);
+
+                if (!skipped) {
+                    skip();
+                }
+
+                return iter.toArray(output);
+            }
+
+            @Override
+            public List<T> toList() {
+                if (!skipped) {
+                    skip();
+                }
+
+                return iter.toList();
+            }
+
+            @Override
+            public long count() {
+                if (!skipped) {
+                    skip();
+                }
+
+                return iter.count();
+            }
+
+            @Override
+            public <E extends Exception> void foreachRemaining(final Throwables.Consumer<? super T, E> action) throws IllegalArgumentException, E {
+                N.checkArgNotNull(action, cs.action);
+
+                if (!skipped) {
+                    skip();
+                }
+
+                iter.foreachRemaining(action);
+            }
+
+            @Override
+            public <E extends Exception> void foreachIndexed(final Throwables.IntObjConsumer<? super T, E> action)
+                    throws IllegalArgumentException, IllegalStateException, E {
+                N.checkArgNotNull(action, cs.action);
+
+                if (!skipped) {
+                    skip();
+                }
+
+                iter.foreachIndexed(action);
             }
 
             private void skip() {
@@ -544,7 +789,7 @@ public abstract class ObjListIterator<T> extends ImmutableIterator<T> implements
     public ObjListIterator<T> limit(final long count) throws IllegalArgumentException {
         N.checkArgNotNegative(count, cs.count);
 
-        if (count == 0) {
+        if (count == 0 || this == EMPTY) {
             return ObjListIterator.empty();
         }
 
@@ -603,32 +848,6 @@ public abstract class ObjListIterator<T> extends ImmutableIterator<T> implements
             @Override
             public int previousIndex() {
                 return iter.previousIndex();
-            }
-
-            /**
-             * Operation not supported.
-             *
-             * @param e the element argument (not used because this operation is unsupported)
-             * @throws UnsupportedOperationException always
-             * @deprecated Unsupported operation; always throws {@link UnsupportedOperationException}.
-             */
-            @Deprecated
-            @Override
-            public void set(final T e) throws UnsupportedOperationException {
-                throw new UnsupportedOperationException();
-            }
-
-            /**
-             * Operation not supported.
-             *
-             * @param e the element argument (not used because this operation is unsupported)
-             * @throws UnsupportedOperationException always
-             * @deprecated Unsupported operation; always throws {@link UnsupportedOperationException}.
-             */
-            @Deprecated
-            @Override
-            public void add(final T e) throws UnsupportedOperationException {
-                throw new UnsupportedOperationException();
             }
         };
     }

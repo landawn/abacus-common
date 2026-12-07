@@ -435,4 +435,218 @@ public class DifferenceTest extends DifferenceTestSupport {
         assertEquals(map("shared", "s"), diff.common());
         assertTrue(diff.differentValues().isEmpty());
     }
+
+    @Test
+    public void testBeanDifferenceRejectsAnonymousNonBeanWithClassName() {
+        final Object anonNonBean = new Object() {
+        };
+        assertNull(anonNonBean.getClass().getCanonicalName());
+
+        final IllegalArgumentException exLeft = assertThrows(IllegalArgumentException.class, () -> BeanDifference.of(anonNonBean, (Object) null));
+        assertTrue(exLeft.getMessage().contains(anonNonBean.getClass().getName()));
+        assertFalse(exLeft.getMessage().startsWith("null "));
+
+        final IllegalArgumentException exRight = assertThrows(IllegalArgumentException.class, () -> BeanDifference.of((Object) null, anonNonBean));
+        assertTrue(exRight.getMessage().contains(anonNonBean.getClass().getName()));
+        assertFalse(exRight.getMessage().startsWith("null "));
+
+        final IllegalArgumentException exColl = assertThrows(IllegalArgumentException.class,
+                () -> BeanDifference.of(Collections.singletonList(anonNonBean), Collections.emptyList(), Fn.identity()));
+        assertTrue(exColl.getMessage().contains(anonNonBean.getClass().getName()));
+        assertFalse(exColl.getMessage().startsWith("null "));
+    }
+
+    @Test
+    public void testBeanDifferenceRejectsNullPropNameInSelection() {
+        final List<String> propsWithNull = Arrays.asList("shared", null);
+
+        assertThrows(IllegalArgumentException.class, () -> BeanDifference.of(null, null, Collections.singletonList((String) null)));
+        assertThrows(IllegalArgumentException.class, () -> BeanDifference.of(new LeftBean(), null, propsWithNull));
+        assertThrows(IllegalArgumentException.class, () -> BeanDifference.of(null, new RightBean(), propsWithNull));
+        assertThrows(IllegalArgumentException.class, () -> BeanDifference.of(new LeftBean(), new RightBean(), propsWithNull));
+        assertThrows(IllegalArgumentException.class,
+                () -> BeanDifference.of(Collections.<LeftBean> emptyList(), Collections.<LeftBean> emptyList(), propsWithNull, LeftBean::getShared));
+    }
+
+    @Test
+    public void testBeanDifferenceOfByPropsSinglePassAndDuplicatePropNames() {
+        final LeftBean left = new LeftBean();
+        left.setValue("v1");
+        left.setShared("same");
+        final RightBean right = new RightBean();
+        right.setName("n1");
+        right.setShared("same");
+
+        final int[] predicateCalls = { 0 };
+        final BeanDifference<Map<String, Object>, Map<String, Object>, Map<String, Pair<Object, Object>>> diff = BeanDifference.ofByProps(left, right,
+                Arrays.asList("shared", "value", "name", "shared", "name"), (prop, x, y) -> predicateCalls[0]++ == 0 && N.equals(x, y));
+
+        assertEquals(1, predicateCalls[0]);
+        assertEquals(map("shared", "same"), diff.common());
+        assertEquals(map("value", "v1"), diff.onlyOnLeft());
+        assertEquals(map("name", "n1"), diff.onlyOnRight());
+        assertTrue(diff.differentValues().isEmpty());
+
+        final BeanDifference<List<LeftBean>, List<RightBean>, Map<String, BeanDifference<Map<String, Object>, Map<String, Object>, Map<String, Pair<Object, Object>>>>> collDiff = BeanDifference
+                .of(Collections.singletonList(left), Collections.singletonList(right), Arrays.asList("shared", "shared"), LeftBean::getShared,
+                        RightBean::getShared);
+        assertEquals(1, collDiff.common().size());
+        assertTrue(collDiff.differentValues().isEmpty());
+
+        // Identity-backed Set holding two distinct String objects with equal characters must still deduplicate by equals.
+        final java.util.Set<String> identitySet = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        identitySet.add(new String("shared"));
+        identitySet.add(new String("shared"));
+        assertEquals(2, identitySet.size());
+
+        final int[] identityCalls = { 0 };
+        final BeanDifference<Map<String, Object>, Map<String, Object>, Map<String, Pair<Object, Object>>> identityDiff = BeanDifference.ofByProps(left, right,
+                identitySet, (prop, x, y) -> identityCalls[0]++ == 0 && N.equals(x, y));
+
+        assertEquals(1, identityCalls[0]);
+        assertEquals(map("shared", "same"), identityDiff.common());
+        assertTrue(identityDiff.differentValues().isEmpty());
+    }
+
+    @Test
+    public void testBeanDifferenceOfByPropsDeduplicatesWrappedNonEqualsBasedSets() {
+        final LeftBean left = new LeftBean();
+        left.setValue("v1");
+        left.setShared("same");
+        final RightBean right = new RightBean();
+        right.setName("n1");
+        right.setShared("same");
+
+        // A wrapper does not make the wrapped Set equals-based.
+        final java.util.Set<String> identitySet = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        identitySet.add(new String("shared"));
+        identitySet.add(new String("shared"));
+
+        for (final Collection<String> propNames : Arrays.<Collection<String>> asList(ImmutableSet.wrap(identitySet),
+                Collections.unmodifiableSet(identitySet))) {
+            assertEquals(2, propNames.size());
+
+            final int[] calls = { 0 };
+            final BeanDifference<Map<String, Object>, Map<String, Object>, Map<String, Pair<Object, Object>>> diff = BeanDifference.ofByProps(left, right,
+                    propNames, (prop, x, y) -> calls[0]++ == 0 && N.equals(x, y));
+
+            assertEquals(1, calls[0]);
+            assertEquals(map("shared", "same"), diff.common());
+            assertTrue(diff.differentValues().isEmpty());
+            assertTrue(diff.areEqual());
+        }
+
+        // Equals-based selections give the same result whichever Set class carries them.
+        for (final Collection<String> propNames : Arrays.<Collection<String>> asList(new java.util.HashSet<>(Arrays.asList("shared", "value", "name")),
+                new LinkedHashSet<>(Arrays.asList("shared", "value", "name")), java.util.Set.of("shared", "value", "name"),
+                ImmutableSet.of("shared", "value", "name"), new TreeSet<>(Arrays.asList("shared", "value", "name")))) {
+            final int[] calls = { 0 };
+            final BeanDifference<Map<String, Object>, Map<String, Object>, Map<String, Pair<Object, Object>>> diff = BeanDifference.ofByProps(left, right,
+                    propNames, (prop, x, y) -> calls[0]++ == 0 && N.equals(x, y));
+
+            assertEquals(1, calls[0]);
+            assertEquals(map("shared", "same"), diff.common());
+            assertEquals(map("value", "v1"), diff.onlyOnLeft());
+            assertEquals(map("name", "n1"), diff.onlyOnRight());
+            assertTrue(diff.differentValues().isEmpty());
+        }
+    }
+
+    @Test
+    public void testDifferenceOfCollectionEmptyFastPath() {
+        final List<String> source = new ArrayList<>(Arrays.asList("a", "b"));
+
+        final Difference<List<String>, List<String>> rightOnly = Difference.of(Collections.<String> emptyList(), source);
+        assertTrue(rightOnly.common().isEmpty());
+        assertTrue(rightOnly.onlyOnLeft().isEmpty());
+        assertEquals(Arrays.asList("a", "b"), rightOnly.onlyOnRight());
+        rightOnly.onlyOnRight().add("c");
+        assertEquals(Arrays.asList("a", "b"), source);
+
+        final Difference<List<String>, List<String>> leftOnly = Difference.of(source, null);
+        assertTrue(leftOnly.common().isEmpty());
+        assertEquals(Arrays.asList("a", "b"), leftOnly.onlyOnLeft());
+        assertTrue(leftOnly.onlyOnRight().isEmpty());
+        leftOnly.onlyOnLeft().add("c");
+        assertEquals(Arrays.asList("a", "b"), source);
+    }
+
+    @Test
+    public void testPrimitiveCounterRehashSparseCharShortAndSignedZeros() {
+        final IntList intA = new IntList(260);
+        final IntList intB = new IntList(260);
+        final LongList longA = new LongList(260);
+        final LongList longB = new LongList(260);
+        final FloatList floatA = new FloatList(260);
+        final FloatList floatB = new FloatList(260);
+        final DoubleList doubleA = new DoubleList(260);
+        final DoubleList doubleB = new DoubleList(260);
+
+        intA.add(0);
+        intB.add(0);
+        longA.add(0L);
+        longB.add(0L);
+        floatA.add(+0.0f);
+        floatA.add(-0.0f);
+        floatA.add(Float.NaN);
+        floatB.add(+0.0f);
+        floatB.add(Float.NaN);
+        doubleA.add(+0.0d);
+        doubleA.add(-0.0d);
+        doubleA.add(Double.NaN);
+        doubleB.add(+0.0d);
+        doubleB.add(Double.NaN);
+
+        for (int i = 1; i <= 220; i++) {
+            intA.add(i);
+            longA.add(i * 1000L);
+            floatA.add(i * 1.5f);
+            doubleA.add(i * 1.5d);
+            if (i <= 200) {
+                intB.add(i);
+                longB.add(i * 1000L);
+                floatB.add(i * 1.5f);
+                doubleB.add(i * 1.5d);
+            } else {
+                intB.add(i + 1000);
+                longB.add((i + 1000) * 1000L);
+                floatB.add((i + 1000) * 1.5f);
+                doubleB.add((i + 1000) * 1.5d);
+            }
+        }
+
+        final Difference<IntList, IntList> intDiff = Difference.of(intA, intB);
+        assertEquals(201, intDiff.common().size());
+        assertEquals(20, intDiff.onlyOnLeft().size());
+        assertEquals(20, intDiff.onlyOnRight().size());
+
+        final Difference<LongList, LongList> longDiff = Difference.of(longA, longB);
+        assertEquals(201, longDiff.common().size());
+        assertEquals(20, longDiff.onlyOnLeft().size());
+        assertEquals(20, longDiff.onlyOnRight().size());
+
+        final Difference<FloatList, FloatList> floatDiff = Difference.of(floatA, floatB);
+        assertEquals(202, floatDiff.common().size());
+        assertEquals(21, floatDiff.onlyOnLeft().size()); // -0.0f + 20 unmatched
+        assertEquals(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(floatDiff.onlyOnLeft().get(0)));
+
+        final Difference<DoubleList, DoubleList> doubleDiff = Difference.of(doubleA, doubleB);
+        assertEquals(202, doubleDiff.common().size());
+        assertEquals(21, doubleDiff.onlyOnLeft().size()); // -0.0d + 20 unmatched
+        assertEquals(Double.doubleToRawLongBits(-0.0d), Double.doubleToRawLongBits(doubleDiff.onlyOnLeft().get(0)));
+
+        // Sparse wide-range CharList & ShortList hitting IntCounter + rehash
+        final CharList charA = CharList.of('\u0000', '\uFFFF');
+        final CharList charB = CharList.of('\u0000');
+        final ShortList shortA = ShortList.of(Short.MIN_VALUE, Short.MAX_VALUE);
+        final ShortList shortB = ShortList.of(Short.MIN_VALUE);
+        for (int i = 1; i <= 210; i++) {
+            charA.add((char) (i * 250));
+            charB.add((char) (i * 250));
+            shortA.add((short) (i * 120));
+            shortB.add((short) (i * 120));
+        }
+        assertEquals(CharList.of('\uFFFF'), Difference.of(charA, charB).onlyOnLeft());
+        assertEquals(ShortList.of(Short.MAX_VALUE), Difference.of(shortA, shortB).onlyOnLeft());
+    }
 }

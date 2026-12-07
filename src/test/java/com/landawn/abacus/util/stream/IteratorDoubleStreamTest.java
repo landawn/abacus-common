@@ -549,4 +549,112 @@ public class IteratorDoubleStreamTest extends TestBase {
         assertFalse(it2.hasNext());
         assertEquals(0, calls.get());
     }
+
+    @Test
+    public void testKthLargestMinHeapEdgeCases() {
+        // Primitive min-heap (k >= 2) total ordering with NaN, +/-Infinity, +0.0d, and -0.0d
+        final double[] special = { -0.0d, 1.0d, Double.NEGATIVE_INFINITY, Double.NaN, 0.0d, Double.POSITIVE_INFINITY, Double.NaN };
+        // Sorted by Double.compare ascending: [-Inf, -0.0, +0.0, 1.0, +Inf, NaN, NaN]
+        assertTrue(Double.isNaN(of2(special).kthLargest(1).get()));
+        assertTrue(Double.isNaN(of2(special).kthLargest(2).get()));
+        assertEquals(Double.POSITIVE_INFINITY, of2(special).kthLargest(3).get(), 0.0);
+        assertEquals(1.0d, of2(special).kthLargest(4).get(), 0.0);
+        assertEquals(Double.doubleToRawLongBits(0.0d), Double.doubleToRawLongBits(of2(special).kthLargest(5).get()));
+        assertEquals(Double.doubleToRawLongBits(-0.0d), Double.doubleToRawLongBits(of2(special).kthLargest(6).get()));
+        assertEquals(Double.NEGATIVE_INFINITY, of2(special).kthLargest(7).get(), 0.0);
+        assertFalse(of2(special).kthLargest(8).isPresent());
+
+        // Heap array growth past initial capacity 16 (k > 16) with duplicates and negative values
+        final int n = 80;
+        final double[] values = new double[n];
+        for (int i = 0; i < n; i++) {
+            values[i] = ((i * 37) % n) - 40.5;
+        }
+        final double[] sorted = values.clone();
+        java.util.Arrays.sort(sorted);
+
+        assertEquals(sorted[n - 25], of2(values).kthLargest(25).get(), 0.0);
+        assertEquals(sorted[n - 17], of2(values).kthLargest(17).get(), 0.0);
+        assertEquals(sorted[0], of2(values).kthLargest(n).get(), 0.0);
+
+        // Unsorted size < k (both size < 16 and size > 16)
+        assertFalse(of2(3.0, 1.0, 2.0).kthLargest(5).isPresent());
+        assertFalse(of2(values).kthLargest(n + 1).isPresent());
+    }
+
+    @Test
+    public void testFlatMapArrayAndTopCloseResourceAndParallelEarlyClose() {
+        try (final DoubleStream stream = of2(1.0, 2.0, 3.0).flatMapArray(d -> new double[] { d, d * 10.0 })) {
+            final DoubleIteratorEx iter = stream.iteratorEx();
+            assertEquals(1.0, iter.nextDouble(), 0.0);
+            stream.close();
+            assertFalse(iter.hasNext());
+            assertThrows(java.util.NoSuchElementException.class, iter::nextDouble);
+        }
+
+        try (final DoubleStream stream = of2(5.0, 1.0, 4.0, 2.0, 3.0).top(3)) {
+            final DoubleIteratorEx iter = stream.iteratorEx();
+            assertTrue(iter.hasNext());
+            iter.nextDouble();
+            stream.close();
+            assertFalse(iter.hasNext());
+            assertThrows(java.util.NoSuchElementException.class, iter::nextDouble);
+            assertEquals(0L, iter.count());
+            assertArrayEquals(new double[0], iter.toArray(), 0.0);
+            assertTrue(iter.toList().isEmpty());
+            iter.advance(1);
+        }
+
+        final double[] data = new double[120];
+        for (int i = 0; i < data.length; i++) {
+            data[i] = i;
+        }
+        // Stress loop: an early close (limit(1)) with parallel workers downstream must neither throw nor hang; the
+        // element returned is whichever a worker delivered first, so only the count is asserted.
+        for (int round = 0; round < 10; round++) {
+            final double[] fmRes = of2(data).flatMapArray(d -> new double[] { d, d + 0.5, d + 1.0 }).parallel(4).filter(d -> d >= 0).limit(1).toArray();
+            assertEquals(1, fmRes.length);
+
+            final double[] topRes = of2(data).top(60).parallel(4).filter(d -> d >= 0).limit(1).toArray();
+            assertEquals(1, topRes.length);
+        }
+    }
+
+    /**
+     * Round 3 (owner-approved revert to r144): on a sorted stream, {@code top(n, Comparator.naturalOrder())} takes the
+     * same heap path as any other non-default comparator, so its element order equals that of an equivalent custom
+     * comparator (the pre-round-3 WC returned the sorted tail instead, e.g. [9, 11, 12, 14, 16]).
+     */
+    @Test
+    public void testTopJdkNaturalOrderOnSortedStreamMatchesEquivalentComparatorOrder() {
+        final double[] sortedValues = { 1d, 1d, 2d, 4d, 6d, 6d, 8d, 9d, 9d, 9d, 11d, 12d, 14d, 16d };
+
+        for (int n = 1; n <= sortedValues.length + 1; n++) {
+            final double[] expected = new IteratorDoubleStream(DoubleIterator.of(sortedValues), true, null).top(n, (a, b) -> Double.compare(a, b)).toArray();
+            final double[] actual = new IteratorDoubleStream(DoubleIterator.of(sortedValues), true, null).top(n, java.util.Comparator.naturalOrder()).toArray();
+
+            assertArrayEquals(expected, actual, 0.0d, "n=" + n);
+        }
+
+        assertArrayEquals(new double[] { 9d, 11d, 14d, 12d, 16d },
+                new IteratorDoubleStream(DoubleIterator.of(sortedValues), true, null).top(5, java.util.Comparator.naturalOrder()).toArray(), 0.0d);
+    }
+
+    @Test
+    public void testTopZeroSortedTopPartialSortedToSetAndKthLargestMax() {
+        try (DoubleStream emptyTop = new IteratorDoubleStream(DoubleIterator.of(3d, 1d), false, null).top(0)) {
+            assertTrue(emptyTop.isSorted());
+            assertEquals(0, emptyTop.count());
+        }
+
+        assertArrayEquals(new double[] { 1d, 2d, 3d }, new IteratorDoubleStream(DoubleIterator.of(1d, 2d, 3d), true, null).top(10).toArray(), 0.0d);
+        assertEquals(3L, new IteratorDoubleStream(DoubleIterator.of(3d, 1d, 2d), false, null).top(10).count());
+
+        final Set<Double> set = new IteratorDoubleStream(DoubleIterator.of(-1.5d, -1.5d, -0.0d, -0.0d, 0.0d, 0.0d, 2.5d, Double.NaN, Double.NaN), true, null)
+                .toSet();
+        assertEquals(Set.of(-1.5d, -0.0d, 0.0d, 2.5d, Double.NaN), set);
+
+        assertFalse(new IteratorDoubleStream(DoubleIterator.of(1d, 2d), true, null).kthLargest(Integer.MAX_VALUE).isPresent());
+        assertFalse(new IteratorDoubleStream(DoubleIterator.of(2d, 1d), false, null).kthLargest(Integer.MAX_VALUE).isPresent());
+    }
 }

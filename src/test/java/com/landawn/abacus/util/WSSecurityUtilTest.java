@@ -24,10 +24,12 @@ public class WSSecurityUtilTest extends TestBase {
         assertEquals(16, nonce16.length);
         assertFalse(Arrays.equals(nonce16, WSSecurityUtil.generateNonce(16)));
         assertEquals(32, WSSecurityUtil.generateNonce(32).length);
+        assertEquals(1024, WSSecurityUtil.generateNonce(1024).length);
         assertEquals(0, WSSecurityUtil.generateNonce(0).length);
         assertEquals(1, WSSecurityUtil.generateNonce(1).length);
         assertThrows(IllegalArgumentException.class, () -> WSSecurityUtil.generateNonce(-1));
         assertThrows(IllegalArgumentException.class, () -> WSSecurityUtil.generateNonce(-100));
+        assertThrows(IllegalArgumentException.class, () -> WSSecurityUtil.generateNonce(1025));
 
         Thread[] threads = new Thread[10];
         for (int i = 0; i < threads.length; i++) {
@@ -133,5 +135,24 @@ public class WSSecurityUtilTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> WSSecurityUtil.computePasswordDigest(nonce, created, null, "SHA-256"));
         assertThrows(IllegalArgumentException.class, () -> WSSecurityUtil.computePasswordDigest(nonce, created, password, (String) null));
         assertThrows(IllegalArgumentException.class, () -> WSSecurityUtil.computePasswordDigest(nonce, created, password, "INVALID-ALG"));
+
+        String utf8Nonce = "nonce-Café";
+        String utf8Created = "2024-01-01T12:00:00Z";
+        String utf8Password = "pässwörd-中文-👋";
+        assertEquals(WSSecurityUtil.computePasswordDigest(utf8Nonce.getBytes(StandardCharsets.UTF_8), utf8Created.getBytes(StandardCharsets.UTF_8),
+                utf8Password.getBytes(StandardCharsets.UTF_8)), WSSecurityUtil.computePasswordDigest(utf8Nonce, utf8Created, utf8Password));
+        assertEquals(
+                WSSecurityUtil.computePasswordDigest(utf8Nonce.getBytes(StandardCharsets.UTF_8), utf8Created.getBytes(StandardCharsets.UTF_8),
+                        utf8Password.getBytes(StandardCharsets.UTF_8), "SHA-256"),
+                WSSecurityUtil.computePasswordDigest(utf8Nonce, utf8Created, utf8Password, "SHA-256"));
+
+        String unpairedHigh = "bad\uD800text";
+        String unpairedLow = "bad\uDC00text";
+        assertThrows(IllegalArgumentException.class, () -> WSSecurityUtil.computePasswordDigest(unpairedHigh, created, password));
+        assertThrows(IllegalArgumentException.class, () -> WSSecurityUtil.computePasswordDigest(nonce, unpairedLow, password));
+        assertThrows(IllegalArgumentException.class, () -> WSSecurityUtil.computePasswordDigest(nonce, created, unpairedHigh));
+        assertThrows(IllegalArgumentException.class, () -> WSSecurityUtil.computePasswordDigest(unpairedHigh, created, password, "SHA-256"));
+        assertThrows(IllegalArgumentException.class, () -> WSSecurityUtil.computePasswordDigest(nonce, unpairedLow, password, "SHA-256"));
+        assertThrows(IllegalArgumentException.class, () -> WSSecurityUtil.computePasswordDigest(nonce, created, unpairedHigh, "SHA-256"));
     }
 }

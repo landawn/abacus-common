@@ -61,7 +61,7 @@ import java.util.function.ToIntFunction;
  * created by {@link #of(Object)} use the built-in deep strategy and compare with one another.
  * Custom wrappers compare only when they were created with the same hash-function and
  * equality-function instances. Keeping incompatible strategies separate preserves the symmetry,
- * transitivity, and equal-hash requirements of {@link Object#equals(Object)}.
+ * transitivity, and equal-hash requirements of {@link Object#equals(Object)}.</p>
  *
  * @param <T> the type of the object that this wrapper will hold.
  * @see Keyed
@@ -69,10 +69,6 @@ import java.util.function.ToIntFunction;
  */
 @com.landawn.abacus.annotation.Immutable
 public abstract class Wrapper<T> implements Immutable {
-
-    static final ToIntFunction<Object> arrayHashFunction = N::deepHashCode;
-
-    static final BiPredicate<Object, Object> arrayEqualsFunction = N::deepEquals;
 
     static final Function<Object, String> defaultToStringFunction = N::toString;
 
@@ -131,7 +127,6 @@ public abstract class Wrapper<T> implements Immutable {
             return (Wrapper<T>) ArrayWrapper.WRAPPER_POOL.get(value.getClass().getComponentType());
         }
 
-        // return new Wrapper<T>(checkArray(value), arrayHashFunction, arrayEqualsFunction);
         return new ArrayWrapper<>(value);
     }
 
@@ -366,9 +361,9 @@ public abstract class Wrapper<T> implements Immutable {
         AnyWrapper(final T value, final ToIntFunction<? super T> hashFunction, final BiPredicate<? super T, ? super T> equalsFunction,
                 final Function<? super T, String> toStringFunction) {
             super(value);
-            this.hashFunction = hashFunction;
-            this.equalsFunction = equalsFunction;
-            this.toStringFunction = toStringFunction;
+            this.hashFunction = N.checkArgNotNull(hashFunction, cs.hashFunction);
+            this.equalsFunction = N.checkArgNotNull(equalsFunction, cs.equalsFunction);
+            this.toStringFunction = N.checkArgNotNull(toStringFunction, cs.toStringFunction);
         }
 
         @Override
@@ -430,7 +425,7 @@ public abstract class Wrapper<T> implements Immutable {
 
         @Override
         public int hashCode() {
-            return arrayHashFunction.applyAsInt(value);
+            return N.deepHashCode(value);
         }
 
         @Override
@@ -440,7 +435,7 @@ public abstract class Wrapper<T> implements Immutable {
             }
 
             if (obj instanceof ArrayWrapper<?> other) {
-                return arrayEqualsFunction.test(value, other.value);
+                return N.deepEquals(value, other.value);
             }
 
             return false;
@@ -448,7 +443,7 @@ public abstract class Wrapper<T> implements Immutable {
 
         @Override
         public String toString() {
-            return "Wrapper[" + defaultToStringFunction.apply(value) + "]";
+            return "Wrapper[" + N.toString(value) + "]";
         }
     }
 

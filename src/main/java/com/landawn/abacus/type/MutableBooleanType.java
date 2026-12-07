@@ -127,20 +127,37 @@ public class MutableBooleanType extends AbstractType<MutableBoolean> {
      * is rejected. Any other object is converted through its string form, read by {@link #valueOf(String)}.
      *
      * @param obj the object to convert; may be {@code null}
-     * @return the converted value, or {@code null} if {@code obj} is {@code null}
-     * @throws IllegalArgumentException if {@code obj} is an {@code Integer}, {@code Short} or {@code Byte} other than
-     *         {@code -1}, {@code 0} or {@code 1}, a {@code Number} of any other class, or an object whose string form is
-     *         not blank and is none of the texts {@link #valueOf(String)} accepts
+     * @return the converted value, or {@code null} if {@code obj} is {@code null}, an empty optional/nullable, a wrapper
+     *         holding {@code null}, or converts to an empty or blank string
+     * @throws IllegalArgumentException if {@code obj} (or its unwrapped value) is an {@code Integer}, {@code Short} or
+     *         {@code Byte} other than {@code -1}, {@code 0} or {@code 1}, a {@code Number} of any other class, or an
+     *         object whose string form is not blank and is none of the texts {@link #valueOf(String)} accepts
      */
     @Override
     public MutableBoolean valueOf(final Object obj) throws IllegalArgumentException {
-        if (obj instanceof Number number) {
+        if (obj == null) {
+            return null;
+        }
+
+        final Object val = Utils.unwrapValue(obj);
+
+        if (val == Utils.EMPTY_WRAPPER || val == null) {
+            return null;
+        }
+
+        final Object unwrapped = val == Utils.NOT_A_WRAPPER ? obj : val;
+
+        if (unwrapped instanceof Boolean b) {
+            return MutableBoolean.of(b);
+        } else if (unwrapped instanceof MutableBoolean mb) {
+            return MutableBoolean.of(mb.value());
+        } else if (unwrapped instanceof Number number) {
             // Read the Number itself, as Boolean does: through its string form a Long 1 would pass as the text "1",
             // though Boolean rejects a Long, and every rejection would be reported as text.
             return MutableBoolean.of(booleanOf(number));
         }
 
-        return super.valueOf(obj);
+        return super.valueOf(unwrapped);
     }
 
     /**
@@ -250,7 +267,7 @@ public class MutableBooleanType extends AbstractType<MutableBoolean> {
 
     /**
      * Writes the character representation of a {@link MutableBoolean} to a {@link CharacterWriter}.
-     * Writes the pre-allocated {@code TRUE_CHAR_ARRAY}, {@code FALSE_CHAR_ARRAY}, or {@code NULL_CHAR_ARRAY}.
+     * Writes {@code "true"}, {@code "false"}, or {@code "null"}.
      * When configured with {@link JsonXmlSerConfig#isWriteNullBooleanAsFalse()}, a {@code null}
      * wrapper is written as {@code false}; otherwise it is written as {@code null}.
      * <p>

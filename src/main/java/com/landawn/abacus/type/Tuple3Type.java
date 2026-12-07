@@ -43,10 +43,17 @@ public class Tuple3Type<T1, T2, T3> extends AbstractTupleType<Tuple3<T1, T2, T3>
      * @param t3TypeName the name of the third element type
      * @throws IllegalArgumentException if a supplied type name is {@code null}, blank, or structurally invalid.
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     Tuple3Type(final String t1TypeName, final String t2TypeName, final String t3TypeName) throws IllegalArgumentException {
-        super(getTypeName(t1TypeName, t2TypeName, t3TypeName, false), getTypeName(t1TypeName, t2TypeName, t3TypeName, true), (Class) Tuple3.class,
-                List.of(TypeFactory.getType(t1TypeName), TypeFactory.getType(t2TypeName), TypeFactory.getType(t3TypeName)));
+        this(TypeFactory.getType(t1TypeName), TypeFactory.getType(t2TypeName), TypeFactory.getType(t3TypeName));
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private Tuple3Type(final Type<T1> t1Type, final Type<T2> t2Type, final Type<T3> t3Type) {
+        super(ClassUtil.getCanonicalClassName(Tuple3.class) + SK.LESS_THAN + t1Type.name() + SK.COMMA_SPACE + t2Type.name() + SK.COMMA_SPACE + t3Type.name()
+                + SK.GREATER_THAN,
+                ClassUtil.getSimpleClassName(Tuple3.class) + SK.LESS_THAN + t1Type.declaringName() + SK.COMMA_SPACE + t2Type.declaringName() + SK.COMMA_SPACE
+                        + t3Type.declaringName() + SK.GREATER_THAN,
+                (Class) Tuple3.class, List.of(t1Type, t2Type, t3Type));
     }
 
     /**
@@ -70,8 +77,8 @@ public class Tuple3Type<T1, T2, T3> extends AbstractTupleType<Tuple3<T1, T2, T3>
      * @param t1TypeName the type name of the first element
      * @param t2TypeName the type name of the second element
      * @param t3TypeName the type name of the third element
-     * @param isDeclaringName if {@code true}, returns the declaring name (simple class names);
-     *                        if {@code false}, returns the full canonical name
+     * @param isDeclaringName if {@code true}, formats {@code Tuple3<t1Type.declaringName(), ...>};
+     *                        if {@code false}, formats {@code com.landawn.abacus.util.Tuple.Tuple3<t1Type.name(), ...>}
      * @return the formatted type name string
      * @throws IllegalArgumentException if a supplied type name is {@code null}, blank, or structurally invalid.
      */

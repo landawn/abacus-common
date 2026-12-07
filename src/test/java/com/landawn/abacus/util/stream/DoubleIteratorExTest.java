@@ -401,4 +401,46 @@ public class DoubleIteratorExTest extends TestBase {
         iter.closeResource();
         assertEquals(6d, iter.nextDouble());
     }
+
+    @Test
+    public void testOfDoubleIteratorDelegatesCount() {
+        final int[] countCalls = { 0 };
+        final int[] nextCalls = { 0 };
+        final DoubleIterator delegate = new DoubleIterator() {
+            private int remaining = 5;
+
+            @Override
+            public boolean hasNext() {
+                return remaining > 0;
+            }
+
+            @Override
+            public double nextDouble() {
+                nextCalls[0]++;
+                remaining--;
+                return remaining;
+            }
+
+            @Override
+            public long count() {
+                countCalls[0]++;
+                final long r = remaining;
+                remaining = 0;
+                return r;
+            }
+        };
+
+        final DoubleIteratorEx wrapped = DoubleIteratorEx.of(delegate);
+        assertEquals(5L, wrapped.count());
+        assertEquals(1, countCalls[0]);
+        assertEquals(0, nextCalls[0]);
+        assertFalse(wrapped.hasNext());
+        assertEquals(0L, wrapped.count());
+
+        final DoubleIterator arrayIter = DoubleIterator.of(1.0, 2.0, 3.0, 4.0);
+        final DoubleIteratorEx fromWrapped = DoubleIteratorEx.from(arrayIter);
+        assertEquals(1.0, fromWrapped.nextDouble());
+        assertEquals(3L, fromWrapped.count());
+        assertFalse(fromWrapped.hasNext());
+    }
 }

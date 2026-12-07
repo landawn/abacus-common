@@ -53,17 +53,34 @@ public class AvroSerConfig extends SerializationConfig<AvroSerConfig> {
     private boolean ignoreUnknownFields;
 
     /**
-     * Returns whether source bean/map fields absent from the Avro record schema may be discarded.
-     * @return true for explicit projection mode; false (the default) for strict field validation
+     * Returns whether source bean/map fields absent from the Avro record schema, and excess positional
+     * elements when serializing a {@link java.util.Collection} onto a record schema, may be discarded.
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * AvroSerConfig config = AvroSerConfig.create().setIgnoreUnknownFields(true);
+     * boolean ignored = config.isIgnoreUnknownFields();   // true
+     * }</pre>
+     *
+     * @return {@code true} for explicit projection mode; {@code false} (the default) for strict field validation
      */
     public boolean isIgnoreUnknownFields() {
         return ignoreUnknownFields;
     }
 
     /**
-     * Enables explicit projection of source beans/maps onto the record schema, including nested records.
-     * By default, unknown fields fail serialization with the field and schema names, even when their values are null.
-     * @param ignoreUnknownFields whether to discard source fields absent from the schema
+     * Enables explicit projection of source beans, maps, and positional collections onto the record schema,
+     * including nested records. By default, unknown bean/map fields (even when their values are {@code null})
+     * and excess positional collection elements fail serialization with an {@link IllegalArgumentException}.
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * AvroSerConfig config = AvroSerConfig.create()
+     *     .setSchema(schema)
+     *     .setIgnoreUnknownFields(true);
+     * }</pre>
+     *
+     * @param ignoreUnknownFields whether to discard source bean/map fields absent from the schema and excess positional collection elements
      * @return this configuration
      */
     public AvroSerConfig setIgnoreUnknownFields(final boolean ignoreUnknownFields) {

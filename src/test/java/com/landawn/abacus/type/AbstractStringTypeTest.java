@@ -294,6 +294,18 @@ public class AbstractStringTypeTest extends TestBase {
     }
 
     @Test
+    public void testClobNegativeLengthThrowsUncheckedSQLExceptionAndFrees() throws Exception {
+        final Clob clob = mock(Clob.class);
+        when(clob.length()).thenReturn(-1L);
+
+        final UncheckedSQLException thrown = assertThrows(UncheckedSQLException.class, () -> stringType.valueOf((Object) clob));
+        assertTrue(thrown.getCause() instanceof SQLException);
+        assertEquals("Negative Clob length: -1", thrown.getCause().getMessage());
+        verify(clob, never()).getSubString(anyLong(), anyInt());
+        verify(clob, times(1)).free();
+    }
+
+    @Test
     public void testClobFreeFailsWithoutPrimaryFailure() throws Exception {
         final Clob clob = mock(Clob.class);
         when(clob.length()).thenReturn(2L);

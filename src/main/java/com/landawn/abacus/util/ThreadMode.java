@@ -41,7 +41,6 @@ package com.landawn.abacus.util;
  *     }
  * }
  * }</pre>
- *
  */
 public enum ThreadMode {
 

@@ -497,6 +497,9 @@ public class JsonUtilTest extends TestBase {
         assertEquals(List.of(1, 2), m.get("a"));
     }
 
+    public record PrimitiveRecord(String label, int code, long count, double ratio) {
+    }
+
     @Test
     public void testUnwrapObjectArrayWithNestedContainersAndNull() {
         final Map<String, Integer>[] maps = JsonUtil.unwrap(new JSONArray("[{\"x\":1}, null]"), Type.<Map<String, Integer>[]> of("Map<String, Integer>[]"));
@@ -507,5 +510,129 @@ public class JsonUtilTest extends TestBase {
         final List<Integer>[] lists = JsonUtil.unwrap(new JSONArray("[[1,2],[3]]"), Type.<List<Integer>[]> of("List<Integer>[]"));
         assertEquals(List.of(1, 2), lists[0]);
         assertEquals(List.of(3), lists[1]);
+    }
+
+    @Test
+    public void testUnwrapImmutableRecordWithPrimitiveComponentsAndCharacterWidening() {
+        final JSONObject recordJson = new JSONObject();
+        recordJson.put("label", "alpha");
+        recordJson.put("code", Character.valueOf('A'));
+        recordJson.put("count", "42");
+        recordJson.put("ratio", "3.5");
+
+        final PrimitiveRecord record = JsonUtil.unwrap(recordJson, PrimitiveRecord.class);
+        assertEquals(new PrimitiveRecord("alpha", 65, 42L, 3.5), record);
+
+        final JSONObject mutableJson = new JSONObject();
+        mutableJson.put("name", "alpha");
+        mutableJson.put("age", Character.valueOf('A'));
+        mutableJson.put("active", "true");
+
+        final SimpleBean mutable = JsonUtil.unwrap(mutableJson, SimpleBean.class);
+        assertEquals("alpha", mutable.getName());
+        assertEquals(65, mutable.getAge());
+        assertTrue(mutable.isActive());
+    }
+
+    @Test
+    public void testToListRejectsRootSelfCycle() {
+        final JSONArray directCycle = new JSONArray();
+        directCycle.put(directCycle);
+        assertThrows(IllegalArgumentException.class, () -> JsonUtil.toList(directCycle, List.class));
+
+        final JSONArray indirectCycle = new JSONArray();
+        final List<Object> bridge = new ArrayList<>();
+        indirectCycle.put((Object) bridge);
+        bridge.add(indirectCycle);
+        assertThrows(IllegalArgumentException.class, () -> JsonUtil.toList(indirectCycle, List.class));
+    }
+
+    @Test
+    public void testUnwrapJavaContainersInsideJsonObject() {
+        final JSONObject json = new JSONObject();
+        json.put("fromObjArray", new Object[] { "10", "20" });
+        json.put("fromPrimArray", new int[] { 3, 4 });
+
+        final Map<String, int[]> toPrimArrays = JsonUtil.unwrap(json, Type.<Map<String, int[]>> of("Map<String, int[]>"));
+        assertArrayEquals(new int[] { 10, 20 }, toPrimArrays.get("fromObjArray"));
+        assertArrayEquals(new int[] { 3, 4 }, toPrimArrays.get("fromPrimArray"));
+
+        final Map<String, Integer[]> toBoxedArrays = JsonUtil.unwrap(json, Type.<Map<String, Integer[]>> of("Map<String, Integer[]>"));
+        assertArrayEquals(new Integer[] { 10, 20 }, toBoxedArrays.get("fromObjArray"));
+        assertArrayEquals(new Integer[] { 3, 4 }, toBoxedArrays.get("fromPrimArray"));
+
+        final JSONObject mapContainerJson = new JSONObject();
+        mapContainerJson.put("nested", Map.of(1, "100", 2, "200"));
+        final Map<String, Map<String, Integer>> convertedMaps = JsonUtil.unwrap(mapContainerJson,
+                Type.<Map<String, Map<String, Integer>>> of("Map<String, Map<String, Integer>>"));
+        assertEquals(Map.of("1", 100, "2", 200), convertedMaps.get("nested"));
+    }
+
+    @Test
+    public void testUnwrapRejectsNonMapBeanOrCollectionTargetAndHandlesJsonNullInContainers() {
+        assertThrows(IllegalArgumentException.class, () -> JsonUtil.unwrap(new JSONObject(), Runnable.class));
+        assertThrows(IllegalArgumentException.class, () -> JsonUtil.unwrap(new JSONObject(), Comparable.class));
+        assertThrows(IllegalArgumentException.class, () -> JsonUtil.unwrap(new JSONArray(), Runnable.class));
+        assertThrows(IllegalArgumentException.class, () -> JsonUtil.unwrap(new JSONArray(), Comparable.class));
+
+        final JSONObject withNulls = new JSONObject();
+        withNulls.put("optList", Arrays.asList(JSONObject.NULL, "val"));
+        withNulls.put("primList", Arrays.asList(JSONObject.NULL, 7));
+
+        final Map<String, List<com.landawn.abacus.util.u.Optional<String>>> optMap = JsonUtil.unwrap(
+                new JSONObject().put("optList", Arrays.asList(JSONObject.NULL, "val")),
+                Type.<Map<String, List<com.landawn.abacus.util.u.Optional<String>>>> of("Map<String, List<Optional<String>>>"));
+        assertEquals(2, optMap.get("optList").size());
+        assertNull(optMap.get("optList").get(0));
+        assertEquals(com.landawn.abacus.util.u.Optional.of("val"), optMap.get("optList").get(1));
+
+        final Map<String, int[]> primMap = JsonUtil.unwrap(new JSONObject().put("primList", Arrays.asList(JSONObject.NULL, 7)),
+                Type.<Map<String, int[]>> of("Map<String, int[]>"));
+        assertArrayEquals(new int[] { 0, 7 }, primMap.get("primList"));
+
+        final JSONArray nullableArr = new JSONArray();
+        nullableArr.put(JSONObject.NULL);
+        nullableArr.put(42);
+        final List<com.landawn.abacus.util.u.Nullable<Integer>> unwrappedList = JsonUtil.toList(nullableArr,
+                Type.<com.landawn.abacus.util.u.Nullable<Integer>> of("Nullable<Integer>"));
+        assertEquals(2, unwrappedList.size());
+        assertNull(unwrappedList.get(0));
+        assertEquals(com.landawn.abacus.util.u.Nullable.of(42), unwrappedList.get(1));
+    }
+
+    public record ImmutableContainerRecord(ImmutableList<String> tags, ImmutableMap<String, Integer> scores) {
+    }
+
+    @Test
+    public void testUnwrapSupportsImmutableCollectionsMapsAndBeanProperties() {
+        final ImmutableList<Integer> immList = JsonUtil.unwrap(new JSONArray("[1, 2, 3]"), Type.<ImmutableList<Integer>> of("ImmutableList<Integer>"));
+        assertEquals(List.of(1, 2, 3), immList);
+
+        final ImmutableSet<String> immSet = JsonUtil.unwrap(new JSONArray("[\"a\", \"b\"]"), Type.<ImmutableSet<String>> of("ImmutableSet<String>"));
+        assertEquals(java.util.Set.of("a", "b"), immSet);
+
+        final ImmutableSortedSet<String> immSortedSet = JsonUtil.unwrap(new JSONArray("[\"b\", \"a\"]"),
+                Type.<ImmutableSortedSet<String>> of("ImmutableSortedSet<String>"));
+        assertEquals(List.of("a", "b"), new ArrayList<>(immSortedSet));
+
+        final ImmutableCollection<String> immColl = JsonUtil.unwrap(new JSONArray("[\"x\"]"),
+                Type.<ImmutableCollection<String>> of("ImmutableCollection<String>"));
+        assertEquals(List.of("x"), new ArrayList<>(immColl));
+
+        final ImmutableMap<String, Integer> immMap = JsonUtil.unwrap(new JSONObject("{\"k\": 9}"),
+                Type.<ImmutableMap<String, Integer>> of("ImmutableMap<String, Integer>"));
+        assertEquals(Map.of("k", 9), immMap);
+
+        final ImmutableBiMap<String, Integer> immBiMap = JsonUtil.unwrap(new JSONObject("{\"k\": 9}"),
+                Type.<ImmutableBiMap<String, Integer>> of("ImmutableBiMap<String, Integer>"));
+        assertEquals("k", immBiMap.getByValue(9));
+
+        final ImmutableSortedMap<String, Integer> immSortedMap = JsonUtil.unwrap(new JSONObject("{\"b\": 2, \"a\": 1}"),
+                Type.<ImmutableSortedMap<String, Integer>> of("ImmutableSortedMap<String, Integer>"));
+        assertEquals(List.of("a", "b"), new ArrayList<>(immSortedMap.keySet()));
+
+        final ImmutableContainerRecord rec = new ImmutableContainerRecord(ImmutableList.of("t1", "t2"), ImmutableMap.of("s1", 10));
+        final ImmutableContainerRecord roundTripped = JsonUtil.unwrap(JsonUtil.wrap(rec), ImmutableContainerRecord.class);
+        assertEquals(rec, roundTripped);
     }
 }

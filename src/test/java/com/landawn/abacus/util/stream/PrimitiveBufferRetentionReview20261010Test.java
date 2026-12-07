@@ -105,15 +105,21 @@ class PrimitiveBufferRetentionReview20261010Test extends TestBase {
 
     @Test
     void drainingAfterCloseReleasesTheBufferWithoutLosingPublishedValues() throws Exception {
-        final LongIteratorEx ring = ring(List.of(LongIterator.of(1, 2, 3)), false, Runnable::run);
+        // A real worker thread publishes the three values and finishes before the ring is closed. (An inline executor
+        // no longer publishes anything during start(): its source is pulled on demand by the consumer.)
+        final java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newSingleThreadExecutor();
+        final LongIteratorEx ring = ring(List.of(LongIterator.of(1, 2, 3)), false, pool);
         try {
             start(ring);
+            pool.shutdown();
+            assertTrue(pool.awaitTermination(10, java.util.concurrent.TimeUnit.SECONDS));
             assertTrue(retainedCapacity(ring) > 0);
             ring.closeResource();
             assertArrayEquals(new long[] { 1, 2, 3 }, ring.toArray());
             assertEquals(0, retainedCapacity(ring));
         } finally {
             ring.closeResource();
+            pool.shutdownNow();
         }
     }
 

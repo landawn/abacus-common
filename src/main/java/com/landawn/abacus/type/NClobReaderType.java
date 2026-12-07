@@ -90,7 +90,7 @@ public class NClobReaderType extends ReaderType {
      *
      * @param statement the {@code PreparedStatement} to set the parameter on
      * @param columnIndex the 1-based index of the parameter to set
-     * @param x the {@code Reader} containing the character data to be stored as {@code NCLOB}
+     * @param x the {@code Reader} containing the character data to be stored as {@code NCLOB}; may be {@code null}
      * @throws NullPointerException if {@code statement} is {@code null}.
      * @throws SQLException if the statement is closed, the parameter is invalid, or the JDBC bind fails.
      */
@@ -105,7 +105,7 @@ public class NClobReaderType extends ReaderType {
      *
      * @param statement the {@code CallableStatement} to set the parameter on
      * @param parameterName the name of the parameter to set
-     * @param x the {@code Reader} containing the character data to be stored as {@code NCLOB}
+     * @param x the {@code Reader} containing the character data to be stored as {@code NCLOB}; may be {@code null}
      * @throws NullPointerException if {@code statement} is {@code null}.
      * @throws SQLException if the statement is closed, the parameter is invalid, or the JDBC bind fails.
      */
@@ -120,7 +120,7 @@ public class NClobReaderType extends ReaderType {
      *
      * @param statement the {@code PreparedStatement} to set the parameter on
      * @param columnIndex the 1-based index of the parameter to set
-     * @param x the {@code Reader} containing the character data to be stored as {@code NCLOB}
+     * @param x the {@code Reader} containing the character data to be stored as {@code NCLOB}; may be {@code null}
      * @param sqlTypeOrLength the declared number of characters in the stream
      * @throws NullPointerException if {@code statement} is {@code null}.
      * @throws SQLException if the statement is closed, the parameter is invalid, or the JDBC bind fails.
@@ -137,7 +137,7 @@ public class NClobReaderType extends ReaderType {
      *
      * @param statement the {@code CallableStatement} to set the parameter on
      * @param parameterName the name of the parameter to set
-     * @param x the {@code Reader} containing the character data to be stored as {@code NCLOB}
+     * @param x the {@code Reader} containing the character data to be stored as {@code NCLOB}; may be {@code null}
      * @param sqlTypeOrLength the declared number of characters in the stream
      * @throws NullPointerException if {@code statement} is {@code null}.
      * @throws SQLException if the statement is closed, the parameter is invalid, or the JDBC bind fails.

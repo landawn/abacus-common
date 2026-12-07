@@ -438,4 +438,263 @@ public class TriIteratorTest extends TestBase {
                         .toList()
                         .size());
     }
+
+    @Test
+    public void testZipWithDefaultsLatchesEachIteratorAndProbesOncePerStep() {
+        assertSame(TriIterator.empty(), TriIterator.zip((Iterator<String>) null, (Iterator<Integer>) null, (Iterator<Boolean>) null, "x", 0, false));
+
+        final AtomicInteger leftHasNextCalls = new AtomicInteger();
+        final AtomicInteger middleHasNextCalls = new AtomicInteger();
+        final AtomicInteger rightHasNextCalls = new AtomicInteger();
+
+        final Iterator<String> left = new Iterator<>() {
+            private int idx = 0;
+
+            @Override
+            public boolean hasNext() {
+                leftHasNextCalls.incrementAndGet();
+                return idx < 1;
+            }
+
+            @Override
+            public String next() {
+                if (idx >= 1) {
+                    throw new NoSuchElementException();
+                }
+                idx++;
+                return "L0";
+            }
+        };
+
+        final Iterator<Integer> middle = new Iterator<>() {
+            private int idx = 0;
+
+            @Override
+            public boolean hasNext() {
+                middleHasNextCalls.incrementAndGet();
+                return idx < 2;
+            }
+
+            @Override
+            public Integer next() {
+                if (idx >= 2) {
+                    throw new NoSuchElementException();
+                }
+                return ++idx;
+            }
+        };
+
+        final Iterator<Boolean> right = new Iterator<>() {
+            private int idx = 0;
+
+            @Override
+            public boolean hasNext() {
+                rightHasNextCalls.incrementAndGet();
+                return idx < 3;
+            }
+
+            @Override
+            public Boolean next() {
+                if (idx >= 3) {
+                    throw new NoSuchElementException();
+                }
+                idx++;
+                return idx % 2 == 1;
+            }
+        };
+
+        final TriIterator<String, Integer, Boolean> zipped = TriIterator.zip(left, middle, right, "NONE", -1, false);
+        assertTrue(zipped.hasNext());
+        assertTrue(zipped.hasNext());
+        assertEquals(Triple.of("L0", 1, true), zipped.next());
+        assertEquals(1, leftHasNextCalls.get());
+        assertEquals(1, middleHasNextCalls.get());
+        assertEquals(1, rightHasNextCalls.get());
+
+        assertTrue(zipped.hasNext());
+        assertTrue(zipped.hasNext());
+        assertEquals(Triple.of("NONE", 2, false), zipped.next());
+        assertEquals(2, leftHasNextCalls.get());
+        assertEquals(2, middleHasNextCalls.get());
+        assertEquals(2, rightHasNextCalls.get());
+
+        assertEquals(Triple.of("NONE", -1, true), zipped.next());
+        assertEquals(2, leftHasNextCalls.get());
+        assertEquals(3, middleHasNextCalls.get());
+        assertEquals(3, rightHasNextCalls.get());
+
+        assertFalse(zipped.hasNext());
+        assertFalse(zipped.hasNext());
+        assertThrows(NoSuchElementException.class, zipped::next);
+        assertEquals(2, leftHasNextCalls.get());
+        assertEquals(3, middleHasNextCalls.get());
+        assertEquals(4, rightHasNextCalls.get());
+    }
+
+    @Test
+    public void testZipIterablesDoesNotAcquireIteratorWhenOtherIsNull() {
+        final AtomicInteger iteratorAcquisitions = new AtomicInteger();
+        final Iterable<String> oneShot = () -> {
+            iteratorAcquisitions.incrementAndGet();
+            return List.of("a", "b").iterator();
+        };
+
+        assertSame(TriIterator.empty(), TriIterator.zip(oneShot, oneShot, (Iterable<Integer>) null));
+        assertSame(TriIterator.empty(), TriIterator.zip(oneShot, (Iterable<Integer>) null, oneShot));
+        assertSame(TriIterator.empty(), TriIterator.zip((Iterable<Integer>) null, oneShot, oneShot));
+        assertEquals(0, iteratorAcquisitions.get());
+
+        assertSame(TriIterator.empty(), TriIterator.zip((Iterable<String>) null, (Iterable<Integer>) null, (Iterable<Boolean>) null, "a", 1, true));
+    }
+
+    @Test
+    public void testZipArraysDirectIndexingLazyReadAndPreSizedToList() throws Exception {
+        assertSame(TriIterator.empty(), TriIterator.zip((String[]) null, new Integer[] { 1 }, new Boolean[] { true }));
+        assertSame(TriIterator.empty(), TriIterator.zip(new String[0], new Integer[] { 1 }, new Boolean[] { true }));
+        assertSame(TriIterator.empty(), TriIterator.zip((String[]) null, (Integer[]) null, (Boolean[]) null, "a", 1, true));
+        assertSame(TriIterator.empty(), TriIterator.zip(new String[0], new Integer[0], new Boolean[0], "a", 1, true));
+        assertSame(TriIterator.empty(), TriIterator.generate(3, 3, (i, t) -> t.set(i, i, i)));
+
+        final String[] names = { "Alice", "Bob", "Charlie" };
+        final Integer[] ages = { 20, 30 };
+        final Boolean[] active = { true, false, true };
+        final TriIterator<String, Integer, Boolean> iter = TriIterator.zip(names, ages, active);
+        names[1] = "Bobby";
+        assertEquals(Triple.of("Alice", 20, true), iter.next());
+        assertEquals(List.of(Triple.of("Bobby", 30, false)), iter.toList());
+        assertFalse(iter.hasNext());
+        assertTrue(iter.toList().isEmpty());
+
+        final TriIterator<String, Integer, Boolean> padded = TriIterator.zip(new String[] { "x" }, new Integer[] { 1, 2, 3 }, new Boolean[] { true, false },
+                "def", -1, false);
+        final List<String> collected = new ArrayList<>();
+        padded.next((s, i, b) -> collected.add(s + ":" + i + ":" + b));
+        assertEquals(List.of("x:1:true"), collected);
+        assertEquals(List.of(Triple.of("def", 2, false), Triple.of("def", 3, false)), padded.toList());
+        assertFalse(padded.hasNext());
+        assertTrue(padded.toList().isEmpty());
+
+        final List<String> checkedOut = new ArrayList<>();
+        TriIterator.zip((String[]) null, new Integer[] { 7, 8 }, new Boolean[] { true }, "nil", 0, false)
+                .foreachRemaining((s, i, b) -> checkedOut.add(s + i + b));
+        assertEquals(List.of("nil7true", "nil8false"), checkedOut);
+
+        assertEquals(List.of("a=1=true", "def=2=false"),
+                TriIterator.zip(new String[] { "a" }, new Integer[] { 1, 2 }, new Boolean[] { true }, "def", 0, false)
+                        .map((s, i, b) -> s + "=" + i + "=" + b)
+                        .toList());
+    }
+
+    @Test
+    public void testUnzipValidatesSuppliersBeforeAcquiringIteratorAndRejectsAliasing() {
+        final AtomicInteger iteratorAcquisitions = new AtomicInteger();
+        final Iterable<String> oneShot = () -> {
+            iteratorAcquisitions.incrementAndGet();
+            return List.of("a:1:true").iterator();
+        };
+
+        assertThrows(NullPointerException.class,
+                () -> TriIterator.unzip(oneShot, (s, out) -> out.set(s, 1, true), size -> null, ArrayList::new, ArrayList::new));
+        final List<Object> shared = new ArrayList<>();
+        assertThrows(IllegalArgumentException.class,
+                () -> TriIterator.unzip(oneShot, (s, out) -> out.set(s, s, s), size -> shared, size -> shared, ArrayList::new));
+        assertEquals(0, iteratorAcquisitions.get());
+
+        final Triple<List<String>, List<Integer>, List<Boolean>> fromNullIter = TriIterator.unzip((Iterator<String>) null, (s, out) -> out.set(s, 1, true),
+                ArrayList::new, ArrayList::new, ArrayList::new);
+        assertTrue(fromNullIter.left().isEmpty());
+        assertTrue(fromNullIter.middle().isEmpty());
+        assertTrue(fromNullIter.right().isEmpty());
+    }
+
+    @Test
+    public void testGenerateWithBooleanSupplierConsumesSlotWhenOutputThrows() {
+        final AtomicInteger hasNextCalls = new AtomicInteger();
+        final AtomicInteger outputCalls = new AtomicInteger();
+        final TriIterator<Integer, String, Boolean> iter = TriIterator.generate(() -> hasNextCalls.incrementAndGet() <= 2, triple -> {
+            if (outputCalls.incrementAndGet() == 1) {
+                throw new IllegalStateException("first");
+            }
+
+            triple.set(outputCalls.get(), "ok", true);
+        });
+
+        assertThrows(IllegalStateException.class, iter::next);
+        assertEquals(1, hasNextCalls.get());
+        // The failed slot is consumed: hasNext is asked again instead of re-running output for the cached slot.
+        assertTrue(iter.hasNext());
+        assertEquals(2, hasNextCalls.get());
+        assertEquals(Triple.of(2, "ok", true), iter.next());
+        assertFalse(iter.hasNext());
+        assertEquals(2, outputCalls.get());
+
+        final TriIterator<String, Integer, Boolean> unzipped = TriIterator.unzip(List.of("a", "bad").iterator(), (str, triple) -> {
+            if ("bad".equals(str)) {
+                throw new IllegalArgumentException(str);
+            }
+
+            triple.set(str, str.length(), true);
+        });
+
+        assertEquals(Triple.of("a", 1, true), unzipped.next());
+        assertThrows(IllegalArgumentException.class, unzipped::next);
+        assertFalse(unzipped.hasNext());
+        assertThrows(NoSuchElementException.class, unzipped::next);
+    }
+
+    @Test
+    public void testGenerateWithIndexRangeRetriesIndexWhenOutputThrows() {
+        final AtomicInteger outputCalls = new AtomicInteger();
+        final List<Integer> indexes = new ArrayList<>();
+        final TriIterator<Integer, String, Boolean> iter = TriIterator.generate(0, 2, (index, triple) -> {
+            indexes.add(index);
+
+            if (outputCalls.incrementAndGet() == 1) {
+                throw new IllegalStateException("first");
+            }
+
+            triple.set(index, "ok", true);
+        });
+
+        assertThrows(IllegalStateException.class, iter::next);
+        // Unlike generate(hasNext, output), the failed index is not consumed and is run again.
+        assertEquals(Triple.of(0, "ok", true), iter.next());
+        assertEquals(Triple.of(1, "ok", true), iter.next());
+        assertFalse(iter.hasNext());
+        assertEquals(List.of(0, 0, 1), indexes);
+    }
+
+    @Test
+    public void testCount_arrayBackedZipAndRemaining() {
+        final TriIterator<Integer, String, Boolean> zip = TriIterator.zip(new Integer[] { 1, 2, 3 }, new String[] { "a", "b", "c", "d" },
+                new Boolean[] { true, false, true });
+        assertEquals(Triple.of(1, "a", true), zip.next());
+        assertEquals(2L, zip.count());
+        assertFalse(zip.hasNext());
+        assertEquals(0L, zip.count());
+
+        final TriIterator<Integer, String, Boolean> padded = TriIterator.zip(new Integer[] { 1 }, new String[] { "a", "b", "c" }, new Boolean[] {}, 0, "",
+                false);
+        assertEquals(3L, padded.count());
+        assertFalse(padded.hasNext());
+
+        final TriIterator<Integer, Integer, Integer> generated = TriIterator.generate(0, 5, (i, t) -> t.set(i, i + 1, i + 2));
+        assertEquals(Triple.of(0, 1, 2), generated.next());
+        assertEquals(4L, generated.count());
+        assertFalse(generated.hasNext());
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testEmptyTypedToArray() {
+        assertThrows(NullPointerException.class, () -> TriIterator.empty().toArray((Object[]) null));
+
+        final Object[] emptyArr = new Object[0];
+        assertSame(emptyArr, TriIterator.empty().toArray(emptyArr));
+
+        final Object[] populated = new Object[] { "keep0", "keep1" };
+        assertSame(populated, TriIterator.empty().toArray(populated));
+        assertNull(populated[0]);
+        assertEquals("keep1", populated[1]);
+    }
 }

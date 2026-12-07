@@ -306,4 +306,38 @@ public class AvroDeserConfigTest extends TestBase {
         assertFalse(a.equals(anonymous));
     }
 
+    public static class GenericValueBean<T> {
+        private T value;
+
+        public T getValue() {
+            return value;
+        }
+
+        public void setValue(final T value) {
+            this.value = value;
+        }
+    }
+
+    @Test
+    public void testToStringRetainsParameterizedBeanTypeForValueTypes() {
+        final AvroDeserConfig stringConfig = AvroDeserConfig.create()
+                .setValueTypesByBeanClass(new com.landawn.abacus.util.TypeReference<GenericValueBean<String>>() {
+                }.javaType());
+        final AvroDeserConfig intConfig = AvroDeserConfig.create()
+                .setValueTypesByBeanClass(new com.landawn.abacus.util.TypeReference<GenericValueBean<Integer>>() {
+                }.javaType());
+
+        final String strText = stringConfig.toString();
+        final String intText = intConfig.toString();
+        assertTrue(strText.contains("beanInfoForValueTypes="), strText);
+        assertTrue(strText.contains("java.lang.String"), strText);
+        assertTrue(intText.contains("java.lang.Integer"), intText);
+        assertNotEquals(strText, intText);
+    }
+
+    @Test
+    public void testPublicNoArgConstructorMatchesCreate() {
+        assertEquals(AvroDeserConfig.create(), new AvroDeserConfig());
+    }
+
 }

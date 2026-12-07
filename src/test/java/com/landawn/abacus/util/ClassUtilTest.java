@@ -2353,4 +2353,190 @@ public class ClassUtilTest extends TestBase {
         assertNotNull(new ClassUtil.SentinelClass());
         assertEquals("SENTINEL_FIELD", ClassUtil.SentinelClass.SENTINEL_FIELD);
     }
+
+    interface CovariantComputation<R> {
+        R compute(int x);
+    }
+
+    static class IntCovariantComputation implements CovariantComputation<Integer>, Callable<String> {
+        @Override
+        public Integer compute(final int x) {
+            return x + 1;
+        }
+
+        @Override
+        public String call() {
+            return "ok";
+        }
+    }
+
+    interface DiamondRoot {
+    }
+
+    interface DiamondLeft extends DiamondRoot {
+    }
+
+    interface DiamondRight extends DiamondRoot {
+    }
+
+    static class DiamondLeaf implements DiamondLeft, DiamondRight {
+    }
+
+    @Test
+    public void testForNameJavaLangDotSpelledNestedClasses() {
+        assertEquals(Thread.State.class, ClassUtil.forName("Thread.State"));
+        assertEquals(ProcessBuilder.Redirect.Type.class, ClassUtil.forName("ProcessBuilder.Redirect.Type"));
+        assertEquals(Thread.State[].class, ClassUtil.forName("Thread.State[]"));
+        assertEquals(Thread.State[][].class, ClassUtil.forName("Thread.State[][]"));
+        assertEquals(Runtime[].class, ClassUtil.forName("Runtime[]"));
+
+        assertThrows(IllegalArgumentException.class, () -> ClassUtil.forName(".Thread.State"));
+        assertThrows(IllegalArgumentException.class, () -> ClassUtil.forName("[]"));
+    }
+
+    @Test
+    public void testFormatParameterizedTypeNameMultiDimensionalAndRawArrays() {
+        assertEquals("String[][]", ClassUtil.formatParameterizedTypeName("class [[Ljava.lang.String;"));
+        assertEquals("String[][]", ClassUtil.formatParameterizedTypeName("[[Ljava.lang.String;"));
+        assertEquals("java.util.Date[]", ClassUtil.formatParameterizedTypeName("[Ljava.util.Date;"));
+        assertEquals("Comparable[][]", ClassUtil.formatParameterizedTypeName("interface [[Ljava.lang.Comparable;"));
+        assertEquals("int[][]", ClassUtil.formatParameterizedTypeName("[[I"));
+        assertEquals("byte[][][]", ClassUtil.formatParameterizedTypeName("class [[[B"));
+    }
+
+    @Test
+    public void testGetDeclaredMethodCaseInsensitivePrefersNonBridgeMethod() {
+        final Method callMethod = ClassUtil.getDeclaredMethod(IntCovariantComputation.class, "CALL");
+        assertNotNull(callMethod);
+        assertFalse(callMethod.isBridge());
+        assertEquals(String.class, callMethod.getReturnType());
+
+        final Method computeMethod = ClassUtil.getDeclaredMethod(IntCovariantComputation.class, "COMPUTE", int.class);
+        assertNotNull(computeMethod);
+        assertFalse(computeMethod.isBridge());
+        assertEquals(Integer.class, computeMethod.getReturnType());
+    }
+
+    @Test
+    public void testHierarchyNullAndDiamondInterfaces() {
+        final ObjIterator<Class<?>> emptyNoIntf = ClassUtil.hierarchy(null, false);
+        assertFalse(emptyNoIntf.hasNext());
+        assertThrows(java.util.NoSuchElementException.class, emptyNoIntf::next);
+
+        final ObjIterator<Class<?>> emptyWithIntf = ClassUtil.hierarchy(null, true);
+        assertFalse(emptyWithIntf.hasNext());
+        assertThrows(java.util.NoSuchElementException.class, emptyWithIntf::next);
+
+        final List<Class<?>> visited = ClassUtil.hierarchy(DiamondLeaf.class, true).toList();
+        assertEquals(List.of(DiamondLeaf.class, DiamondLeft.class, DiamondRoot.class, DiamondRight.class, Object.class), visited);
+    }
+
+    @Test
+    public void testFormatParameterizedTypeNameCollapsesDuplicatedJavaLangAndCustomOwnerPrefixes() {
+        assertEquals("Thread$State", ClassUtil.formatParameterizedTypeName("java.lang.Thread.java.lang.Thread$State"));
+        assertEquals("java.util.List<Thread$State>", ClassUtil.formatParameterizedTypeName("java.util.List<java.lang.Thread.java.lang.Thread$State>"));
+        assertEquals("com.x.Outer$Inner", ClassUtil.formatParameterizedTypeName("com.x.Outer.com.x.Outer$Inner"));
+        assertEquals("java.lang.reflect.Type", ClassUtil.formatParameterizedTypeName("interface java.lang.reflect.Type"));
+    }
+
+    @Test
+    public void testFindClassesInPackageNormalizesSeparatorsAndRejectsEmptySegments() {
+        final List<Class<?>> canonical = ClassUtil.findClassesInPackage("com.landawn.abacus.exception", false, false);
+        assertFalse(canonical.isEmpty());
+        assertEquals(canonical, ClassUtil.findClassesInPackage("com/landawn/abacus/exception", false, false));
+        assertEquals(canonical, ClassUtil.findClassesInPackage("com.landawn.abacus.exception.", false, false));
+        assertEquals(canonical, ClassUtil.findClassesInPackage("com/landawn/abacus/exception/", false, false));
+        // A backslash-separated name passes the same validation and is looked up as the same resource path.
+        assertEquals(canonical, ClassUtil.findClassesInPackage("com\\landawn\\abacus\\exception", false, false));
+        assertThrows(IllegalArgumentException.class, () -> ClassUtil.findClassesInPackage("com\\\\landawn", false, false));
+
+        assertThrows(IllegalArgumentException.class, () -> ClassUtil.findClassesInPackage(".", false, false));
+        assertThrows(IllegalArgumentException.class, () -> ClassUtil.findClassesInPackage("/", false, false));
+        assertThrows(IllegalArgumentException.class, () -> ClassUtil.findClassesInPackage("com..landawn", false, false));
+        assertThrows(IllegalArgumentException.class, () -> ClassUtil.findClassesInPackage("com.landawn..", false, false));
+        assertThrows(IllegalArgumentException.class, () -> ClassUtil.findClassesInPackage(".com.landawn", false, false));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testForNameBuiltInTypesBypassClsNamePoolAndMayReturnNullAnnotations() throws Exception {
+        final Field builtInField = ClassUtil.class.getDeclaredField("BUILT_IN_TYPE");
+        builtInField.setAccessible(true);
+        final Map<String, Class<?>> builtInMap = (Map<String, Class<?>>) builtInField.get(null);
+        assertEquals(HashMap.class, builtInMap.getClass());
+        final int builtInSizeBefore = builtInMap.size();
+
+        final Field poolField = ClassUtil.class.getDeclaredField("clsNamePool");
+        poolField.setAccessible(true);
+        final Map<String, Class<?>> pool = (Map<String, Class<?>>) poolField.get(null);
+        pool.remove("int");
+        pool.remove("String");
+
+        assertEquals(int.class, ClassUtil.forName("int"));
+        assertEquals(String.class, ClassUtil.forName("String"));
+        assertFalse(pool.containsKey("int"));
+        assertFalse(pool.containsKey("String"));
+
+        assertEquals(Runtime.class, ClassUtil.forName("Runtime"));
+        assertEquals(builtInSizeBefore, builtInMap.size());
+        assertEquals(Runtime.class, pool.get("Runtime"));
+
+        assertTrue(
+                ClassUtil.class.getMethod("formatParameterizedTypeName", String.class).isAnnotationPresent(com.landawn.abacus.annotation.MayReturnNull.class));
+        assertTrue(
+                ClassUtil.class.getMethod("invokeMethod", Method.class, Object[].class).isAnnotationPresent(com.landawn.abacus.annotation.MayReturnNull.class));
+        assertTrue(ClassUtil.class.getMethod("invokeMethod", Object.class, Method.class, Object[].class)
+                .isAnnotationPresent(com.landawn.abacus.annotation.MayReturnNull.class));
+    }
+
+    @Test
+    public void testFormatParameterizedTypeNameBoundaryAndJarRecursiveDottedSubdirSkip() throws Exception {
+        assertEquals("T extends Superclass & Comparable<Superclass>",
+                ClassUtil.formatParameterizedTypeName("T extends Superclass & Comparable<java.lang.Superclass>"));
+        assertEquals("Subinterface []", ClassUtil.formatParameterizedTypeName("Subinterface []"));
+        assertEquals("java.util.Map<String, java.util.List>",
+                ClassUtil.formatParameterizedTypeName("interface java.util.Map<class java.lang.String, interface java.util.List>"));
+
+        final Path root = Files.createTempDirectory("classutil-jar-scan");
+        final Path compileDir = root.resolve("classes");
+        final Path keepSrc = root.resolve("src/zzscan/pkg/sub/Keep.java");
+        Files.createDirectories(keepSrc.getParent());
+        Files.createDirectories(compileDir);
+        Files.writeString(keepSrc, "package zzscan.pkg.sub;\npublic class Keep {}\n");
+
+        try {
+            assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null, "-d", compileDir.toString(), keepSrc.toString()));
+            final byte[] keepBytes = Files.readAllBytes(compileDir.resolve("zzscan/pkg/sub/Keep.class"));
+            final Path jarPath = root.resolve("scan-test.jar");
+            try (java.util.jar.JarOutputStream jos = new java.util.jar.JarOutputStream(Files.newOutputStream(jarPath))) {
+                jos.putNextEntry(new java.util.jar.JarEntry("zzscan/pkg/"));
+                jos.closeEntry();
+                jos.putNextEntry(new java.util.jar.JarEntry("zzscan/pkg/sub/Keep.class"));
+                jos.write(keepBytes);
+                jos.closeEntry();
+                jos.putNextEntry(new java.util.jar.JarEntry("zzscan/pkg/v1.2/Fixture.class"));
+                jos.write(keepBytes);
+                jos.closeEntry();
+            }
+
+            final List<URL> urls = new ArrayList<>();
+            urls.add(jarPath.toUri().toURL());
+            urls.add(ClassUtil.class.getProtectionDomain().getCodeSource().getLocation());
+            for (final String entry : System.getProperty("java.class.path").split(File.pathSeparator)) {
+                if (!entry.isEmpty()) {
+                    urls.add(new File(entry).toURI().toURL());
+                }
+            }
+
+            try (URLClassLoader loader = new URLClassLoader(urls.toArray(new URL[0]), ClassLoader.getPlatformClassLoader())) {
+                final Class<?> isolatedClassUtil = Class.forName(ClassUtil.class.getName(), true, loader);
+                final Method find = isolatedClassUtil.getMethod("findClassesInPackage", String.class, boolean.class, boolean.class);
+                final List<?> found = (List<?>) find.invoke(null, "zzscan.pkg", true, false);
+                assertEquals(1, found.size(), String.valueOf(found));
+                assertEquals("zzscan.pkg.sub.Keep", ((Class<?>) found.get(0)).getName());
+            }
+        } finally {
+            IOUtil.deleteRecursivelyIfExists(root.toFile());
+        }
+    }
 }

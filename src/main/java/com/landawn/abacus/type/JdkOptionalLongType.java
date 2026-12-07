@@ -152,6 +152,43 @@ public class JdkOptionalLongType extends AbstractOptionalType<OptionalLong> {
     }
 
     /**
+     * Converts an object to an {@link OptionalLong}, converting date/time objects ({@code Date}, {@code Calendar},
+     * {@code Instant}, {@code ZonedDateTime}, {@code OffsetDateTime}, {@code LocalDateTime}) to epoch milliseconds
+     * consistently with {@link LongType#valueOf(Object)}.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return an {@code OptionalLong} containing the converted value, or {@link OptionalLong#empty()} if {@code obj} is
+     *         {@code null}, an empty optional/nullable, a wrapper holding {@code null}, or converts to an empty string
+     * @throws NumberFormatException if the string representation of {@code obj} is not a valid integer token
+     * @throws ArithmeticException if a date/time epoch-millisecond value or integer token is outside the {@code long} range
+     */
+    @Override
+    public OptionalLong valueOf(final Object obj) throws NumberFormatException, ArithmeticException {
+        if (obj == null) {
+            return OptionalLong.empty();
+        } else if (obj instanceof OptionalLong opt) {
+            return opt;
+        }
+
+        final Object val = Utils.unwrapValue(obj);
+
+        if (val == Utils.EMPTY_WRAPPER || val == null) {
+            return OptionalLong.empty();
+        }
+
+        final Object unwrapped = val == Utils.NOT_A_WRAPPER ? obj : val;
+        final Long converted = Utils.tryConvertToLong(unwrapped);
+
+        if (converted != null) {
+            return OptionalLong.of(converted);
+        } else if (unwrapped instanceof String str) {
+            return valueOf(str);
+        }
+
+        return super.valueOf(unwrapped);
+    }
+
+    /**
      * Retrieves an OptionalLong value from the specified column in a ResultSet.
      * If the column value is {@code null}, returns an empty OptionalLong.
      * Otherwise, converts the value to long and wraps it in OptionalLong.

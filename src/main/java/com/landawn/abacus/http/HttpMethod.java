@@ -45,7 +45,7 @@ package com.landawn.abacus.http;
  *     .post(String.class);
  * }</pre>
  *
- * <p>Note: The {@link #PATCH} method is not supported by {@link java.net.HttpURLConnection}
+ * <p>Note: The {@link #PATCH} and {@link #CONNECT} methods are not supported by {@link java.net.HttpURLConnection}
  * in the standard Java HTTP client implementation. See the {@link #PATCH} Javadoc for workarounds.</p>
  */
 public enum HttpMethod {
@@ -113,10 +113,11 @@ public enum HttpMethod {
      *
      * <p><b>Workarounds:</b></p>
      * <ol>
-     *   <li><b>Use OkHttpClient:</b> Switch to OkHttp library which fully supports PATCH
+     *   <li><b>Use {@link com.landawn.abacus.http.v2.HttpRequest} or {@link OkHttpRequest}:</b> Both support PATCH natively
      *       <pre>{@code
-     * OkHttpClient client = new OkHttpClient();
-     * // OkHttp natively supports PATCH method
+     * String response = com.landawn.abacus.http.v2.HttpRequest.url("http://localhost:18080/users/1")
+     *     .jsonBody("{\"name\":\"Updated Name\"}")
+     *     .patch(String.class);
      *       }</pre>
      *   </li>
      *   <li><b>Use POST with X-HTTP-Method-Override header:</b> Some servers support method tunneling

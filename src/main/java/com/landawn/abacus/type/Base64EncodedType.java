@@ -14,6 +14,7 @@
 
 package com.landawn.abacus.type;
 
+import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Strings;
 
 /**
@@ -25,10 +26,12 @@ import com.landawn.abacus.util.Strings;
  * encoding, this type is registered under the name {@code "Base64Encoded"} and treats a
  * {@code null} input to {@link #stringOf(byte[])} as an empty string rather than {@code null}.</p>
  *
- * <p>The JDBC methods are inherited from {@link AbstractType}, which binds {@code stringOf(x)} as a
- * {@code VARCHAR} and reads the column back through {@link #valueOf(String)}. Consequently a {@code null}
- * array is bound as an empty string, <em>not</em> as SQL {@code NULL}, and a SQL {@code NULL} column is read
- * back as an empty array, not {@code null}.</p>
+ * <p>The JDBC, {@code appendTo}, and {@code serializeTo} methods are inherited from {@link AbstractType}.
+ * In JDBC, {@code stringOf(x)} is bound as a {@code VARCHAR} and read back through {@link #valueOf(String)}:
+ * consequently a {@code null} array is bound as an empty string (<em>not</em> SQL {@code NULL}), and a SQL
+ * {@code NULL} column is read back as an empty array (not {@code null}). By contrast,
+ * {@code appendTo(appendable, null)} and {@code serializeTo(writer, null, config)} check {@code x == null}
+ * directly and emit {@code "null"}.</p>
  *
  * @see BytesType
  */
@@ -122,5 +125,28 @@ public class Base64EncodedType extends AbstractType<byte[]> {
         }
 
         return super.valueOf(obj);
+    }
+
+    /**
+     * Computes a content-based hash code for the given {@code byte[]} value.
+     *
+     * @param x the byte array to hash; may be {@code null}
+     * @return the content-based hash code of {@code x}
+     */
+    @Override
+    public int hashCode(final byte[] x) {
+        return N.hashCode(x);
+    }
+
+    /**
+     * Compares two {@code byte[]} values for content equality.
+     *
+     * @param x the first byte array; may be {@code null}
+     * @param y the second byte array; may be {@code null}
+     * @return {@code true} if both arrays are {@code null} or have equal length and elements
+     */
+    @Override
+    public boolean equals(final byte[] x, final byte[] y) {
+        return N.equals(x, y);
     }
 }

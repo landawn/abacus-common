@@ -441,4 +441,46 @@ public class ShortIteratorExTest extends TestBase {
         iter.closeResource();
         assertTrue(src.closed.get());
     }
+
+    @Test
+    public void testOfShortIteratorDelegatesCount() {
+        final int[] countCalls = { 0 };
+        final int[] nextCalls = { 0 };
+        final ShortIterator delegate = new ShortIterator() {
+            private int remaining = 5;
+
+            @Override
+            public boolean hasNext() {
+                return remaining > 0;
+            }
+
+            @Override
+            public short nextShort() {
+                nextCalls[0]++;
+                remaining--;
+                return (short) remaining;
+            }
+
+            @Override
+            public long count() {
+                countCalls[0]++;
+                final long r = remaining;
+                remaining = 0;
+                return r;
+            }
+        };
+
+        final ShortIteratorEx wrapped = ShortIteratorEx.of(delegate);
+        assertEquals(5L, wrapped.count());
+        assertEquals(1, countCalls[0]);
+        assertEquals(0, nextCalls[0]);
+        assertFalse(wrapped.hasNext());
+        assertEquals(0L, wrapped.count());
+
+        final ShortIterator arrayIter = ShortIterator.of((short) 1, (short) 2, (short) 3, (short) 4);
+        final ShortIteratorEx fromWrapped = ShortIteratorEx.from(arrayIter);
+        assertEquals((short) 1, fromWrapped.nextShort());
+        assertEquals(3L, fromWrapped.count());
+        assertFalse(fromWrapped.hasNext());
+    }
 }

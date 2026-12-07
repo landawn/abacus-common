@@ -50,9 +50,9 @@ import com.landawn.abacus.util.BiConsumers;
 import com.landawn.abacus.util.CharIterator;
 import com.landawn.abacus.util.CharList;
 import com.landawn.abacus.util.CharSummaryStatistics;
+import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.Fn;
 import com.landawn.abacus.util.Fn.FC;
-import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.IOUtil;
 import com.landawn.abacus.util.IndexedChar;
 import com.landawn.abacus.util.MergeResult;
@@ -118,11 +118,26 @@ import com.landawn.abacus.util.function.ToCharFunction;
  *   <li><b>Resource Management:</b> Automatic resource cleanup and proper stream lifecycle management</li>
  * </ul>
  *
+ * <p><b>IMPORTANT - one thread, one pipeline:</b></p>
+ * <ol>
+ *   <li><b>A stream must not be used by more than one thread.</b> {@code CharStream} is not thread-safe: create it,
+ *       call its operations and consume it on a single thread. A parallel {@code CharStream} ({@code parallel(..)})
+ *       runs its stages on worker threads. That concurrency is internal to the stream; it does not make the stream
+ *       itself safe to be called from several threads. The one exception is {@code close()}, which may be called from
+ *       another thread to stop a traversal under way.</li>
+ *   <li><b>A stream is a one-off data pipeline.</b> It must not be reused, and it must not be used to create more than
+ *       one downstream branch: call at most one intermediate or terminal operation on a stream, and continue with the
+ *       stream that operation returns. (Calling {@code close()} on it afterwards, as try-with-resources does, is always
+ *       allowed.) Two streams derived from the same stream share its one source, so what either of them sees is
+ *       undefined; create a new stream for each pipeline.</li>
+ * </ol>
+ *
  * <p><b>IMPORTANT - Stream Lifecycle:</b>
  * <ul>
  *   <li>A stream can only be consumed <b>ONCE</b> - after a terminal operation, the stream is closed</li>
  *   <li>Attempting to reuse a closed stream throws {@code IllegalStateException}</li>
  *   <li>Streams are automatically closed after terminal operations complete</li>
+ *   <li>Underlying sources and input collections or arrays passed to stream operations should not be modified during stream construction or traversal; otherwise, unexpected behavior or results may occur</li>
  *   <li>Use try-with-resources for streams created from I/O sources</li>
  * </ul>
  *
@@ -311,8 +326,8 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * operation that preserves encounter order in sequential streams.
      *
      * <p><b>Notes on parallel streams:</b> The initial matching prefix is determined in the order this
-     * operation's <i>immediate upstream</i> hands it elements: the predicate checks are serialized under
-     * the source iterator's lock, so exactly the leading run of that arrival order is dropped. That is
+     * operation's <i>immediate upstream</i> hands it elements: the predicate checks are serialized (made one
+     * at a time, in the order the elements are taken), so exactly the leading run of that arrival order is dropped. That is
      * source encounter order only when no parallel stage precedes this one. An upstream parallel stage
      * merges its workers' output in completion order, so the prefix dropped here can differ from the
      * source-order prefix, and elements that follow the source-order boundary can be dropped with it.
@@ -485,7 +500,8 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *
      * @param mapper a non-interfering, stateless function that transforms each element to a CharStream
      * @return a new {@link CharStream} consisting of the flattened contents of the mapped streams
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns this stream or the returned stream itself.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see Stream#flatMap(Function)
      */
@@ -572,6 +588,8 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
+     * <p>A {@code null} mapped array is treated as empty.
+     *
      * @param mapper a non-interfering, stateless function that transforms each element to a char array
      * @return a new {@code CharStream} consisting of the flattened contents of the arrays produced by the mapper
      * @throws IllegalStateException if the stream is already closed
@@ -612,7 +630,8 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *
      * @param mapper a non-interfering, stateless function that transforms each element to an IntStream
      * @return a new {@link IntStream} consisting of the flattened contents of the mapped streams
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns the returned stream itself.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      */
     @ParallelSupported
@@ -647,7 +666,8 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * @param <T> the element type of the new stream
      * @param mapper a non-interfering, stateless function that transforms each element to a Stream
      * @return a new object-valued {@link Stream} consisting of the flattened contents of the mapped streams
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns the returned stream itself.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      */
     @ParallelSupported
@@ -675,6 +695,8 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * <p>This is an intermediate operation.
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     *
+     * <p>A {@code null} mapped collection is treated as empty.
      *
      * @param <T> the element type of the new stream
      * @param mapper a non-interfering, stateless function that transforms each element to a Collection
@@ -707,6 +729,8 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * <p>This is an intermediate operation.
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     *
+     * <p>A {@code null} mapped array is treated as empty.
      *
      * @param <T> the element type of the new stream
      * @param mapper a non-interfering, stateless function that transforms each element to an array
@@ -782,7 +806,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * the grouping predicate throws.</p>
      *
      * @param sameRange a predicate that determines if the next element belongs to the same range as the first element of the current range.
-     *              The first argument tested by sameRange is the first(not the last) element of the current range, and the second argument is the next element to check.
+     *              The first argument tested by sameRange is the first (not the last) element of the current range, and the second argument is the next element to check.
      *              If {@code true} is returned, the next element belongs to the same range as the first element.
      * @param mapper a function that maps a range (defined by its first and last element) to an output element
      * @return a new stream consisting of the results of applying the mapper function to each range of elements
@@ -814,7 +838,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *         (first, last) -> first + "-" + last);
      * ranges.toList();   // returns ["a-b", "c-c", "j-k", "t-u"]
      *
-     * // Map consecutive digit characters to Integer ranges
+     * // Map digit characters within distance 1 of each range start to String labels
      * Stream<String> digitRanges = CharStream.of('0', '1', '2', '5', '6', '9')
      *     .rangeMapToObj(
      *         (first, next) -> next - first <= 1,
@@ -835,7 +859,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *
      * @param <T> the element type of the new stream
      * @param sameRange a predicate that determines if the next element belongs to the same range as the first element of the current range.
-     *              The first argument tested by sameRange is the first(not the last) element of the current range, and the second argument is the next element to check.
+     *              The first argument tested by sameRange is the first (not the last) element of the current range, and the second argument is the next element to check.
      *              If {@code true} is returned, the next element belongs to the same range as the first element.
      * @param mapper a function that maps a range (defined by its first and last element) to an output object of type T
      * @return a new stream consisting of the results of applying the mapper function to each range of elements
@@ -881,7 +905,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * the grouping predicate throws.</p>
      *
      * @param collapsible a predicate that determines if two consecutive elements should be collapsed into the same group.
-     *        The first parameter is the last(not the first) element of the current group, and the second parameter is the next element to check.
+     *        The first parameter is the last (not the first) element of the current group, and the second parameter is the next element to check.
      * @return a stream of lists, each containing a sequence of consecutive elements that are collapsible with each other
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code collapsible} is {@code null}
@@ -929,7 +953,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * the grouping predicate throws.</p>
      *
      * @param collapsible a predicate that determines if two consecutive elements should be collapsed into the same group.
-     *        The first parameter is the last(not the first) element of the current group, and the second parameter is the next element to check.
+     *        The first parameter is the last (not the first) element of the current group, and the second parameter is the next element to check.
      * @param mergeFunction a function to merge two collapsible elements into one
      * @return a stream of merged elements
      * @throws IllegalStateException if the stream is already closed
@@ -974,8 +998,8 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * replay elements already incorporated into the unfinished group; a successfully read candidate remains cached if
      * the grouping predicate throws.</p>
      *
-     * @param collapsible a predicate that determines if the next element from this stream should be collapsed with the first and last elements of current group
-     *          The collapsible predicate takes three elements: the first and last elements of current group, and the next element to check.
+     * @param collapsible a predicate that determines if the next element from this stream should be collapsed with the first and last elements of the current group.
+     *          The collapsible predicate takes three elements: the first and last elements of the current group, and the next element to check.
      * @param mergeFunction a function to merge two collapsible elements into one
      * @return a stream of merged elements
      * @throws IllegalStateException if the stream is already closed
@@ -1115,10 +1139,10 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * CharStream.of('c', 'd').prepend('a', 'b').toArray();   // returns ['a', 'b', 'c', 'd']
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly sequential} source pull (preserves parallel mode for downstream stages); does not buffer elements in memory.
      *
      * @param a the elements to prepend to this stream
-     * @return a new stream with the specified elements prepended
+     * @return a stream with the specified elements prepended, or this stream itself if {@code a} is {@code null} or empty
      * @throws IllegalStateException if the stream is already closed
      */
     @SequentialOnly
@@ -1135,10 +1159,10 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * CharStream.of('a', 'b').append('c', 'd').toArray();   // returns ['a', 'b', 'c', 'd']
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly sequential} source pull (preserves parallel mode for downstream stages); does not buffer elements in memory.
      *
      * @param a the elements to append to this stream
-     * @return a new stream with the specified elements appended
+     * @return a stream with the specified elements appended, or this stream itself if {@code a} is {@code null} or empty
      * @throws IllegalStateException if the stream is already closed
      */
     @SequentialOnly
@@ -1159,7 +1183,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
      * @param a the elements to append if this stream is empty
-     * @return a stream containing this stream's elements if it is non-empty, otherwise the specified elements
+     * @return a stream containing this stream's elements if it is non-empty, otherwise the specified elements; this stream itself if {@code a} is {@code null} or empty
      * @throws IllegalStateException if the stream is already closed
      */
     @SequentialOnly
@@ -1296,6 +1320,10 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * the value mapping function is applied to each equal element, and the results are merged
      * using the provided merging function.
      *
+     * <p>On a parallel stream the values of a key reach {@code mergeFunction} in an unspecified order, so an
+     * order-sensitive merge function (such as keeping the first value, as in the sequential examples below) can give a
+     * different result.
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Count character occurrences using merge function
@@ -1344,6 +1372,9 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * the value mapping function is applied to each equal element, and the results are merged
      * using the provided merging function. The Map is created by a provided supplier function.
      *
+     * <p>On a parallel stream the values of a key reach {@code mergeFunction} in an unspecified order, so an
+     * order-sensitive merge function (such as keeping the first value) can give a different result.
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Count character occurrences in a LinkedHashMap
@@ -1387,6 +1418,9 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * performs a reduction operation on the values associated with each key using
      * the specified downstream Collector.
      *
+     * <p>On a parallel stream the downstream collector receives the elements of a key in an unspecified order, so an
+     * order-sensitive downstream such as {@code toList()} holds a permutation of them.
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Group characters by type (letter vs digit)
@@ -1411,25 +1445,27 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * @param <K> the type of the keys
      * @param <D> the result type of the downstream reduction
      * @param <E> the type of exception that the classification function may throw
-     * @param keyMapper a classifier function mapping input elements to keys
+     * @param keyMapper a classifier function mapping input elements to keys; {@code null} keys are permitted
      * @param downstream a Collector implementing the downstream reduction
      * @return a Map containing the results of the group-by operation
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code keyMapper} or {@code downstream} is {@code null}
-     * @throws NullPointerException if {@code keyMapper} returns a {@code null} key
      * @throws E if the classification function throws an exception
      * @see Collectors#groupingBy(Function, Collector)
      */
     @ParallelSupported
     @TerminalOp
     public abstract <K, D, E extends Exception> Map<K, D> groupTo(Throwables.CharFunction<? extends K, E> keyMapper,
-            final Collector<? super Character, ?, D> downstream) throws IllegalStateException, IllegalArgumentException, NullPointerException, E;
+            final Collector<? super Character, ?, D> downstream) throws IllegalStateException, IllegalArgumentException, E;
 
     /**
      * Groups the elements of this stream according to a classification function and
      * performs a reduction operation on the values associated with each key using
      * the specified downstream Collector. The Map produced by the Collector is created
      * with the supplied factory function.
+     *
+     * <p>On a parallel stream the downstream collector receives the elements of a key in an unspecified order, so an
+     * order-sensitive downstream such as {@code toList()} holds a permutation of them.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1453,13 +1489,14 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * @param <D> the result type of the downstream reduction
      * @param <M> the type of the resulting Map
      * @param <E> the type of exception that the classification function may throw
-     * @param keyMapper a classifier function mapping input elements to keys
+     * @param keyMapper a classifier function mapping input elements to keys; a {@code null} key is allowed
+     *        when the map created by {@code mapFactory} permits it
      * @param downstream a Collector implementing the downstream reduction
      * @param mapFactory a supplier providing a new empty Map into which the results will be inserted
      * @return a Map containing the results of the group-by operation
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code keyMapper}, {@code downstream}, or {@code mapFactory} is {@code null}
-     * @throws NullPointerException if {@code mapFactory} returns {@code null}, or if {@code keyMapper} returns a {@code null} key
+     * @throws NullPointerException if {@code mapFactory} returns {@code null}
      * @throws E if the classification function throws an exception
      * @see Collectors#groupingBy(Function, Collector, Supplier)
      */
@@ -1473,18 +1510,22 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * Performs a reduction on the elements of this stream, using the provided identity value and
      * an associative accumulation function, and returns the reduced value.
      *
-     * <p>This is a terminal operation.
+     * <p>The {@code identity} value must be an identity for the {@code accumulator} function, meaning that for all
+     * {@code c}, {@code accumulator.applyAsChar(identity, c) == c} (and {@code accumulator.applyAsChar(c, identity) == c}
+     * for parallel streams), because parallel execution seeds each active worker with {@code identity} (and returns
+     * {@code identity} when the stream is empty). The {@code accumulator} function must be associative (and commutative
+     * on parallel streams).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Find the maximum character
      * char max = CharStream.of("hello")
-     *     .reduce('a', (a, b) -> a > b ? a : b);
+     *     .reduce(Character.MIN_VALUE, (a, b) -> a > b ? a : b);
      * // Result: 'o'
      *
      * // Find the minimum character
      * char min = CharStream.of("hello")
-     *     .reduce('z', (a, b) -> a < b ? a : b);
+     *     .reduce(Character.MAX_VALUE, (a, b) -> a < b ? a : b);
      * // Result: 'e'
      *
      * // Sum code-unit values (with identity)
@@ -1495,8 +1536,8 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param identity the identity value for the accumulating function
-     * @param accumulator an associative, non-interfering, stateless function for combining two values
+     * @param identity the identity value for the accumulating function (and the value returned when the stream is empty)
+     * @param accumulator an associative (and, for parallel streams, commutative), non-interfering, stateless function for combining two values
      * @return the result of the reduction
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code accumulator} is {@code null}
@@ -1714,14 +1755,16 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * @param action a non-interfering action to perform on the elements, taking both index and element
      *        &#9888;&#65039; On a parallel stream that index is an invocation counter shared by the
      *        workers, not the element's position; only sequential execution pairs an element with its
-     *        true index. It is an {@code int} and wraps past {@code Integer.MAX_VALUE}.
+     *        true index. It is an {@code int}; an {@link ArithmeticException} is thrown if it exceeds {@code Integer.MAX_VALUE}.
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code action} is {@code null}
+     * @throws ArithmeticException if the index exceeds {@code Integer.MAX_VALUE}
      * @throws E if the action throws an exception
      */
     @ParallelSupported
     @TerminalOp
-    public abstract <E extends Exception> void forEachIndexed(Throwables.IntCharConsumer<E> action) throws IllegalStateException, IllegalArgumentException, E;
+    public abstract <E extends Exception> void forEachIndexed(Throwables.IntCharConsumer<E> action)
+            throws IllegalStateException, IllegalArgumentException, ArithmeticException, E;
 
     /**
      * Returns whether any elements of this stream match the provided predicate.
@@ -1858,7 +1901,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * OptionalChar none = CharStream.empty().findFirst();             // returns OptionalChar.empty()
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential} (an alias of {@link #first()}); does not buffer elements in memory.
      *
      * @return an {@code OptionalChar} containing the first element of the stream, or an empty {@code OptionalChar} if the stream is empty
      * @throws IllegalStateException if the stream is already closed
@@ -1868,7 +1911,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * @see #findAny(Throwables.CharPredicate)
      * @see #last()
      */
-    @ParallelSupported
+    @SequentialOnly
     @TerminalOp
     public OptionalChar findFirst() throws IllegalStateException {
         assertNotClosed();
@@ -1883,7 +1926,8 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *
      * <p>This method is an alias of {@link #first()} even in parallel: it reads the first element
      * from the current pipeline iterator. Sequential streams preserve encounter order; parallel
-     * intermediate operations may already have reordered the original source. The {@code findAny} name is kept to align with the standard Stream API naming conventions.</p>
+     * intermediate operations may already have reordered the original source. Use {@link #findAny(Throwables.CharPredicate)} for an
+     * unordered parallel search. The {@code findAny} name is kept to align with the standard Stream API naming conventions.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1891,7 +1935,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * OptionalChar none = CharStream.empty().findAny();           // returns OptionalChar.empty()
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential} (an alias of {@link #first()}); does not buffer elements in memory.
      *
      * @return an {@code OptionalChar} containing the first element of the stream, or an empty {@code OptionalChar} if the stream is empty
      * @throws IllegalStateException if the stream is already closed
@@ -1901,7 +1945,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * @see #findAny(Throwables.CharPredicate)
      * @see #last()
      */
-    @ParallelSupported
+    @SequentialOnly
     @TerminalOp
     public OptionalChar findAny() throws IllegalStateException {
         assertNotClosed();
@@ -2089,13 +2133,16 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * }</pre>
      *
      * <p><b>Note:</b> {@code CharStream} (like {@code ByteStream}) intentionally omits the {@code top(n)} /
-     * {@code top(n, Comparator)} family that {@code ShortStream}/{@code IntStream} provide — for the small
+     * {@code top(n, Comparator)} family that the other primitive streams ({@code ShortStream}, {@code IntStream},
+     * {@code LongStream}, {@code FloatStream}, {@code DoubleStream}) provide — for the small
      * {@code char} domain the n largest elements are easily obtained otherwise: use {@code sorted()}
      * (ascending) and take the tail, or {@code boxed().top(n)} on the resulting {@code Stream<Character>}.
      * This is by design.
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; buffers up to {@code k} elements in memory,
-     * except that an unsorted array-backed stream may sort a copy of all its elements.
+     * except that an unsorted array-backed stream may sort a copy of all its elements, and an iterator-backed stream that is
+     * unsorted (or sorted with {@code k > 262144}) and has {@code k > 512} counts the elements after the first 4096 in a fixed
+     * 512 KB histogram.
      *
      * @param k the position of the element to find (1-based, so k=1 returns the largest element,
      *          k=2 returns the second-largest, etc.)
@@ -2205,9 +2252,10 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
     /**
      * Returns a pair consisting of CharSummaryStatistics for the elements of this stream,
      * and an Optional containing a map of percentiles if the stream is not empty.
-     * To calculate the percentiles of the elements in the stream, all elements will be loaded into memory and sorted if not already sorted.
+     * To calculate the percentiles of the elements in the stream, all elements will be loaded into memory and sorted
+     * (using parallel sort when this stream is parallel) if not already sorted.
      *
-     * <p>This is a terminal operation and can only be processed sequentially.
+     * <p>This is a terminal operation.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2237,14 +2285,14 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * // emptyResult.right() is Optional.empty()
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; buffers all elements in memory.
+     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; buffers all elements in memory.
      *
      * @return a Pair containing CharSummaryStatistics and an Optional map of percentile values.
      *         The map's keys are Percentage values and the values are the corresponding percentile values.
      *         The Optional is empty if the stream is empty.
      * @throws IllegalStateException if the stream is already closed
      */
-    @SequentialOnly
+    @ParallelSupported
     @TerminalOp
     public abstract Pair<CharSummaryStatistics, Optional<Map<Percentage, Character>>> summaryStatisticsAndPercentiles() throws IllegalStateException;
 
@@ -2252,7 +2300,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * Merges this stream with another stream, selecting elements based on the provided selector function.
      * The selector function determines which stream's next element to choose when both streams have elements available.
      *
-     * <p>This is an intermediate operation and the stream is sequential only.
+     * <p>This is an intermediate operation. The merge itself pulls elements sequentially, while preserving parallel mode if this stream is parallel.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2261,15 +2309,16 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *       .toArray();   // returns ['a', 'b', 'c', 'd', 'e', 'f']
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; merge step is sequential, while preserving parallel mode if this stream is parallel; does not buffer elements in memory.
      *
-     * @param b the other stream to merge with
+     * @param b the other stream to merge with ({@code null} is treated as an empty stream); closed when the returned stream is closed
      * @param nextSelector a function to determine which element should be selected as the next element.
      *                     Takes elements from both streams and returns {@code MergeResult.TAKE_FIRST} to select
      *                     the element from this stream, or {@code MergeResult.TAKE_SECOND} to select from stream b
      * @return a new stream containing elements merged from both streams
      * @throws IllegalStateException if this stream or {@code b} is already closed
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      */
     @SequentialOnly
     @IntermediateOp
@@ -2295,7 +2344,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param b the CharStream to be combined with the current CharStream. Must be {@code non-null}.
+     * @param b the CharStream to be combined with the current CharStream. Must be {@code non-null}. Will be closed along with this CharStream.
      * @param zipFunction a CharBinaryOperator that determines the combination of elements in the combined CharStream.
      * @return a new CharStream that is the result of combining the current CharStream with the given CharStream
      * @throws IllegalStateException if this stream or {@code b} is already closed
@@ -2440,6 +2489,55 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
     public abstract Stream<Character> boxed() throws IllegalStateException;
 
     /**
+     * Returns an iterator over the elements of this stream.
+     *
+     * <p><b>Warning:</b> this method does not close the stream. Close it once the iteration is done - with
+     * try-with-resources, as below - or the resources behind it may leak; a warning is logged when the stream has
+     * close handlers. Prefer an eager terminal operation such as {@link #toArray()} when lazy pulling is not needed.
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * try (CharStream stream = CharStream.of('a', 'b', 'c')) {
+     *     CharIterator iter = stream.iterator();
+     *
+     *     while (iter.hasNext()) {
+     *         char value = iter.nextChar();
+     *         // process value
+     *     }
+     * } // closes the stream
+     * }</pre>
+     *
+     * <p><b>Do not iterate the returned iterator after this stream is closed.</b> Closing this stream may not stop the
+     * iteration on the returned iterator, but once the stream has been closed, the iterator SHOULD NOT be iterated any
+     * further. See {@link BaseStream#iterator()} for how an iterator obtained before {@link #close()} behaves
+     * afterwards, including the known limitation behind a {@code flatMap} stage.</p>
+     *
+     * <p><b>Operation characteristics:</b> {@link SequentialOnly always sequential}; does not buffer elements in memory.
+     *
+     * @return an iterator over the elements of this stream
+     * @throws IllegalStateException if the stream is already closed
+     * @deprecated advisory only and by design, as {@link BaseStream#iterator()} - this method is fully supported and is
+     *             NOT slated for removal. The returned iterator does not auto-close the stream, so it may leak resources
+     *             if you forget to close it. Use the try-with-resources form shown above, or prefer an eager terminal
+     *             such as {@link #toArray()} when lazy pull semantics are not required. It is intentionally kept
+     *             {@code @Deprecated} to nudge callers toward auto-closing usage.
+     * @see BaseStream#iterator()
+     * @see #toArray()
+     */
+    @Deprecated
+    @SequentialOnly
+    @Override
+    public CharIterator iterator() throws IllegalStateException {
+        assertNotClosed();
+
+        if (!isEmptyCloseHandlers(closeHandlers()) && logger.isWarnEnabled()) {
+            logger.warn("Remember to close {} after iteration because it has close handlers", ClassUtil.getSimpleClassName(getClass()));
+        }
+
+        return iteratorEx();
+    }
+
+    /**
      * @throws IllegalStateException if the stream is already closed.
      */
     abstract CharIteratorEx iteratorEx() throws IllegalStateException;
@@ -2483,14 +2581,19 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
 
     /**
      * Returns a CharStream that is lazily populated by an input supplier.
-     * This is a static factory method that defers stream creation until the returned stream is first traversed or closed.
+     * This is a static factory method that defers stream creation until the returned stream is first traversed.
      *
      * <p>The supplier is invoked at most once, and its outcome is memoized: a successful result is reused, and a failure
-     * is final - a later traversal rethrows it, and closing the returned stream (as a terminal operation does, even when
-     * it fails) does not invoke the supplier again. Closing the returned stream closes the stream the supplier returned,
-     * if any; a {@code null} result is treated as an empty stream. Closing the returned stream before any traversal
-     * invokes the supplier once so that the stream it supplies can be closed; a failure of that call propagates from
-     * {@code close()}.
+     * is final - a later traversal rethrows it. Closing the returned stream never invokes the supplier: it closes the
+     * stream the supplier returned, if any, and if the returned stream is closed without ever being traversed (by
+     * {@code close()}, or by a terminal operation that needs no element, such as {@code limit(0).toArray()}), the
+     * supplier is not invoked at all, so a supplier that opens a resource (a file, a JDBC cursor, &hellip;) opens nothing
+     * in that case. Once the returned stream is closed, an iterator obtained from it before reports no further
+     * elements, whether or not it had been traversed. A {@code null} result is treated as an empty stream.
+     *
+     * <p>The returned stream is sequential, also when the supplied stream is parallel: the stages already attached to the
+     * supplied stream keep running in parallel, but operations added to the returned stream run sequentially unless
+     * {@code parallel()} is called on it.
      *
      * <p><b>Implementation Note:</b> a supplier that returns the deferred stream itself fails with {@code IllegalStateException}
      * instead of {@code StackOverflowError}; a stream derived from the deferred stream (for example {@code self.map(f)}) is
@@ -2503,7 +2606,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *     System.out.println("Stream created");
      *     return CharStream.of("expensive computation result");
      * });
-     * // "Stream created" is not printed until the stream is consumed or closed
+     * // "Stream created" is not printed until the stream is consumed (closing it unused prints nothing)
      * deferred.forEach(System.out::print);   // prints "Stream created", then the result
      *
      * // Conditional stream creation
@@ -2519,24 +2622,31 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * @throws IllegalArgumentException if {@code supplier} is {@code null}.
      * @see Stream#defer(Supplier)
      */
-    public static CharStream defer(final Supplier<CharStream> supplier) throws IllegalArgumentException {
+    public static CharStream defer(final Supplier<? extends CharStream> supplier) throws IllegalArgumentException {
         N.checkArgNotNull(supplier, cs.supplier);
 
-        final Supplier<CharStream> s = deferredSupplier(supplier);
-        // The returned stream: a supplier returning it would make the traversal delegate to itself forever.
-        final Holder<CharStream> deferred = new Holder<>();
+        // deep review 2026-11-30 (round 6, primitive defer): as Stream.defer (round 5, S-11) - the close handler never
+        // invokes the supplier. Closing an untraversed deferred stream (close(), or an ordinary limit(0).toArray()) used
+        // to call the supplier only to close what it returned, and a failing supplier made close() throw.
+        final DeferredSupplier<CharStream> deferred = deferredSupplier(supplier);
 
-        final CharStream result = CharStream.of(CharIterator.defer(() -> {
-            final CharStream source = s.get();
+        final CharIteratorEx.DeferredIterator iter = CharIteratorEx.deferEx(() -> {
+            final CharStream source = deferred.get(); // null also when the deferred stream is already closed
 
-            if (source != null && source == deferred.value()) {
-                throw new IllegalStateException("Stream supplier returned the deferred stream itself");
-            }
+            return source == null ? CharIteratorEx.empty() : source.iteratorEx();
+        });
 
-            return source == null ? CharIterator.empty() : source.iteratorEx();
-        })).onClose(newCloseHandler(s));
+        // deep review 2026-11-30 (round 6, primitive defer): as Stream.defer (round 5, S-12) - the handler also stops the
+        // iterator, first, so that it is stopped even if closing the supplied stream fails. An iterator obtained before
+        // close() went on delivering the elements of the closed supplied stream (or, first asked after the close, failed
+        // with IllegalStateException); it now reports no further elements. Run-once: a derived stage reaches the handler
+        // both through its inherited handlers and through the deferred stream's own close().
+        final CharStream result = CharStream.of(iter).onClose(newCloseHandler((Runnable) () -> {
+            iter.stop();
+            deferred.closeSupplied();
+        }));
 
-        deferred.setValue(result);
+        deferred.setDeferredStream(result);
 
         return result;
     }
@@ -2799,6 +2909,8 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
     public static CharStream of(final CharSequence str, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         N.checkFromToIndex(fromIndex, toIndex, N.len(str));
 
+        // Only an empty CharSequence short-circuits, as in r148: an empty range of a non-empty one goes through the
+        // CharSequence stream, whose toArray() returns the shared empty array (pinned by CharStreamPerformanceMemoryTest G092).
         if (Strings.isEmpty(str)) {
             return empty();
         }
@@ -2930,7 +3042,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * @see #of(Collection)
      */
     public static CharStream of(final Character[] a) {
-        return Stream.of(a).mapToChar(FC.unbox());
+        return N.isEmpty(a) ? empty() : Stream.of(a).mapToChar(FC.unbox());
     }
 
     /**
@@ -2976,7 +3088,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * @see #of(char[], int, int)
      */
     public static CharStream of(final Character[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
-        return Stream.of(a, fromIndex, toIndex).mapToChar(FC.unbox());
+        return isEmptyRange(N.len(a), fromIndex, toIndex) ? empty() : Stream.of(a, fromIndex, toIndex).mapToChar(FC.unbox());
     }
 
     /**
@@ -3026,8 +3138,8 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * @see #of(char...)
      * @see Stream#of(Collection)
      */
-    public static CharStream of(final Collection<Character> c) {
-        return Stream.of(c).mapToChar(FC.unbox());
+    public static CharStream of(final Collection<? extends Character> c) {
+        return N.isEmpty(c) ? empty() : Stream.of(c).mapToChar(FC.unbox());
     }
 
     /**
@@ -3152,33 +3264,34 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
             return of(buf.array(), offset + buf.position(), offset + buf.limit());
         }
 
+        if (!buf.hasRemaining()) {
+            // An empty window keeps the original empty stream (its toArray() returns a new empty array) without pinning buf.
+            //noinspection resource
+            return IntStream.empty().mapToChar(i -> 0);
+        }
+
         // Read through a duplicate taken now: it shares the content (so the stream stays a live view) but has its own
         // position and limit, so a later limit(n)/flip()/clear() on the caller's buffer cannot shrink the window under
         // the stream - get(int) checks the CURRENT limit and would throw mid-traversal. The array path above is immune.
         final CharBuffer view = buf.duplicate();
 
-        if (!view.hasRemaining()) {
-            // An empty window keeps the original empty stream (its toArray() returns a new empty array).
-            //noinspection resource
-            return IntStream.range(view.position(), view.limit()).mapToChar(view::get);
-        }
-
-        // Every element it returns is read by the same get(i), in the same order, as IntStream.range(position, limit).mapToChar(view::get).
-        // count() and advance() move the cursor without reading the skipped elements (an absolute get(i) inside the fixed
-        // window has no side effect and cannot fail), and toArray()/toList() fill an exactly sized array instead of
-        // growing a list one element at a time through two iterator layers.
-        final int toIndex = view.limit();
-
-        // IntStream.range(..).mapToChar(view::get) gave its stream exactly one close handler: the run-once link to its
-        // internal range stream, whose close() releases nothing. Keep that shape (one run-once no-op handler, not
-        // EMPTY_CLOSE_HANDLER, which counts as none) so that iterator()'s close warning and the onClose()/close()
-        // behaviour stay as they were.
+        // Keep one run-once no-op close handler (not EMPTY_CLOSE_HANDLER, which counts as none) so iterator()'s close
+        // warning and onClose()/close() behaviour stay consistent with the original range().map*(view::get) shape.
         final Collection<LocalRunnable> closeHandlers = mergeCloseHandlers(() -> {
             // the internal range stream's close(): nothing to release
         }, null);
 
-        return new IteratorCharStream(new CharIteratorEx() {
-            private int cursor = view.position();
+        // Local class avoids capturing view/buf in synthetic final fields so the buffer is released on exhaustion.
+        final class BufferIterator extends CharIteratorEx {
+            private CharBuffer buffer;
+            private int cursor;
+            private final int toIndex;
+
+            BufferIterator(final CharBuffer buffer) {
+                this.buffer = buffer;
+                this.cursor = buffer.position();
+                this.toIndex = buffer.limit();
+            }
 
             @Override
             public boolean hasNext() {
@@ -3191,7 +3304,13 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return view.get(cursor++);
+                final char ret = buffer.get(cursor++);
+
+                if (cursor == toIndex) {
+                    buffer = null;
+                }
+
+                return ret;
             }
 
             @Override
@@ -3206,12 +3325,17 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
                 }
 
                 cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
+
+                if (cursor == toIndex) {
+                    buffer = null;
+                }
             }
 
             @Override
             public long count() {
                 final long ret = toIndex - cursor;
                 cursor = toIndex;
+                buffer = null;
                 return ret;
             }
 
@@ -3222,11 +3346,9 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
                 }
 
                 final char[] result = new char[toIndex - cursor];
-
-                for (int i = 0; i < result.length; i++) {
-                    result[i] = view.get(cursor++);
-                }
-
+                buffer.get(cursor, result);
+                cursor = toIndex;
+                buffer = null;
                 return result;
             }
 
@@ -3234,7 +3356,9 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
             public CharList toList() {
                 return CharList.of(toArray());
             }
-        }, closeHandlers);
+        }
+
+        return new IteratorCharStream(new BufferIterator(view), closeHandlers);
     }
 
     /**
@@ -3245,7 +3369,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * when the stream is created and should be properly closed after use, preferably using a
      * try-with-resources statement.
      *
-     * <p>The returned stream is automatically configured to close the underlying {@code FileReader}
+     * <p>The returned stream is automatically configured to close the underlying {@code Reader}
      * when the stream is closed, ensuring proper resource cleanup.
      *
      * <p><b>Important:</b> Always use try-with-resources or explicitly close the stream to prevent
@@ -3296,7 +3420,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * @throws UncheckedIOException if the file cannot be opened for reading
      * @see #of(Reader)
      * @see #of(Reader, boolean)
-     * @see java.io.FileReader
+     * @see java.io.Reader
      */
     public static CharStream of(final File file) throws IllegalArgumentException, UncheckedIOException {
         return of(IOUtil.newFileReader(file), true);
@@ -3421,8 +3545,8 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
             return empty();
         }
 
-        final CharIterator iter = new CharIteratorEx() {
-            private final char[] buf = new char[8192];
+        final CharIteratorEx iter = new CharIteratorEx() {
+            private char[] buf = null;
             private boolean isEnd = false;
             private int count = 0;
             private int idx = 0;
@@ -3433,10 +3557,17 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
             @Override
             public boolean hasNext() throws UncheckedIOException {
                 if (idx >= count && !isEnd) {
+                    if (buf == null) {
+                        buf = new char[8192];
+                    }
+
                     try {
                         count = reader.read(buf);
                         idx = 0;
-                        isEnd = count <= 0;
+                        if (count <= 0) {
+                            isEnd = true;
+                            buf = null;
+                        }
                     } catch (final IOException e) {
                         throw new UncheckedIOException(e);
                     }
@@ -3459,11 +3590,25 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
             }
 
             /*
-             * count() and toList() (which the inherited toArray() uses) consume the buffer a chunk at a time instead of
-             * element by element. They go through hasNext(), so they issue exactly the same read(buf) calls, in the same
-             * order, as iteration does. Short chunks, and any chunk that would push the list past the maximum array size,
-             * are still added element by element (the size limit keeps the same OutOfMemoryError).
+             * advance(), count() and toList() (which the inherited toArray() uses) consume the buffer a chunk at a time
+             * instead of element by element. They go through hasNext(), so they issue exactly the same read(buf) calls, in
+             * the same order, as iteration does. Short chunks, and any chunk that would push the list past the maximum array
+             * size, are still added element by element (the size limit keeps the same OutOfMemoryError).
              */
+
+            /**
+             * @throws UncheckedIOException if reading from the source fails.
+             */
+            @Override
+            public void advance(final long n) throws UncheckedIOException {
+                long remaining = n;
+
+                while (remaining > 0 && hasNext()) {
+                    final int step = (int) Math.min(remaining, count - idx);
+                    idx += step;
+                    remaining -= step;
+                }
+            }
 
             /**
              * @throws UncheckedIOException if reading from the source fails.
@@ -3494,8 +3639,14 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
                         for (int i = idx; i < count; i++) {
                             result.add(buf[i]);
                         }
+                    } else if (idx == 0) {
+                        if (count == buf.length) {
+                            result.addAll(buf);
+                        } else {
+                            result.addAll(CharList.of(buf, count));
+                        }
                     } else {
-                        result.addAll(idx == 0 && count == buf.length ? buf : N.copyOfRange(buf, idx, count));
+                        result.addAll(N.copyOfRange(buf, idx, count));
                     }
 
                     idx = count;
@@ -3512,8 +3663,6 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
             return of(iter);
         }
     }
-
-    private static final Function<char[], CharStream> flatMapper = CharStream::of;
 
     private static final Function<char[][], CharStream> flattMapper = CharStream::flatten;
 
@@ -3575,7 +3724,11 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * @see #flatten(char[][][])
      */
     public static CharStream flatten(final char[][] a) {
-        return N.isEmpty(a) ? empty() : Stream.of(a).flatMapToChar(flatMapper);
+        if (N.isEmpty(a)) {
+            return empty();
+        }
+
+        return concat(a);
     }
 
     /**
@@ -3630,7 +3783,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *     .collect(Collectors.joining(","));  // "1,3,2,4"
      * }</pre>
      *
-     * @param a the two-dimensional char array to flatten; may be {@code null} or empty
+     * @param a the two-dimensional char array to flatten; may be {@code null} or empty; {@code null} rows are skipped
      * @param vertically if {@code true}, flatten column by column (column-major order);
      *                   if {@code false}, flatten row by row (row-major order)
      * @return a sequential {@code CharStream} containing all characters from the array in the specified order,
@@ -3641,21 +3794,28 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
     public static CharStream flatten(final char[][] a, final boolean vertically) {
         if (N.isEmpty(a)) {
             return empty();
-        } else if (a.length == 1) {
-            return of(a[0]);
         } else if (!vertically) {
-            return Stream.of(a).flatMapToChar(flatMapper);
+            return concat(a);
+        } else if (a.length == 1) {
+            // The vertical walk below sizes itself from the rows at this call, so a single row is taken here too: a row
+            // replaced before traversal could otherwise disagree with that size (wrong output, or a walk that never ends).
+            return of(a[0]);
         }
 
         long n = 0;
         int maxLen = 0;
+        int nonEmptyRows = 0;
 
         for (final char[] e : a) {
             final int len = N.len(e);
-            n += len;
 
-            if (len > maxLen) {
-                maxLen = len;
+            if (len > 0) {
+                n += len;
+                nonEmptyRows++;
+
+                if (len > maxLen) {
+                    maxLen = len;
+                }
             }
         }
 
@@ -3663,14 +3823,17 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
             return empty();
         }
 
+        // No of(row) shortcut for a single non-empty row (review 2026-11-26): the walks below read the rows when they
+        // are traversed, as in r148, so a row replaced in the outer array before traversal is the one returned.
+
         final int rows = N.len(a);
         final long count = n;
 
         // The walk below checks about rows * maxLen positions, rescanning null or too short rows in every later column.
         // It is the fastest per element, so it is kept unless most of those positions are empty (jagged input such as
         // one long row among many short ones), where it would be up to 'rows' times slower than the elements it returns.
-        if ((long) rows * maxLen > 4 * n) {
-            return of(flattenJaggedVertically(a, count));
+        if (((long) rows * maxLen) >>> 2 > n) {
+            return of(flattenJaggedVertically(a, count, nonEmptyRows));
         }
 
         final CharIterator iter = new CharIteratorEx() {
@@ -3685,9 +3848,11 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
 
             @Override
             public char nextChar() throws NoSuchElementException {
-                if (cnt++ >= count) {
+                if (cnt >= count) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+
+                cnt++;
 
                 if (rowNum == rows) {
                     rowNum = 0;
@@ -3706,14 +3871,25 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
                 return a[rowNum++][colNum];
             }
 
+            @Override
+            public long count() {
+                final long ret = count - cnt;
+                cnt = count;
+                return ret;
+            }
+
             // The remaining size is known: fill an exactly sized list with the same nextChar() calls instead of growing
             // one element by element. The inherited toArray() uses this, and its trimToSize() then copies nothing.
             @Override
             public CharList toList() {
                 final long remaining = count - cnt;
 
-                if (remaining <= 0 || remaining > Integer.MAX_VALUE - 8) {
-                    return super.toList();
+                if (remaining <= 0) {
+                    return new CharList();
+                }
+
+                if (remaining > Integer.MAX_VALUE - 8) {
+                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + remaining);
                 }
 
                 final char[] result = new char[(int) remaining];
@@ -3735,7 +3911,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * current column. A row that is too short for one column is too short for every later one, so it is dropped once
      * instead of being rescanned for every column: O(count + rows) in total instead of O(rows * longest row).
      */
-    private static CharIterator flattenJaggedVertically(final char[][] a, final long count) {
+    private static CharIterator flattenJaggedVertically(final char[][] a, final long count, final int nonEmptyRows) {
         return new CharIteratorEx() {
             private int[] activeRows = null;
             private int activeCount = 0;
@@ -3750,24 +3926,36 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
 
             @Override
             public char nextChar() throws NoSuchElementException {
-                if (cnt++ >= count) {
+                if (cnt >= count) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+
+                cnt++;
 
                 if (activeIndex == activeCount) {
                     nextColumn();
                 }
 
-                return a[activeRows[activeIndex++]][colNum];
+                final char ret = a[activeRows[activeIndex++]][colNum];
+
+                if (cnt == count) {
+                    activeRows = null;
+                }
+
+                return ret;
             }
 
             // Moves to the next column (the first one on the first call), keeping only the rows that have an element in it.
             private void nextColumn() {
                 if (activeRows == null) {
-                    activeRows = new int[a.length];
+                    activeRows = new int[nonEmptyRows];
 
                     for (int rowNum = 0; rowNum < a.length; rowNum++) {
                         if (a[rowNum] != null && a[rowNum].length > 0) {
+                            if (activeCount == activeRows.length) {
+                                activeRows = Arrays.copyOf(activeRows, Math.max(activeRows.length * 2, 16));
+                            }
+
                             activeRows[activeCount++] = rowNum;
                         }
                     }
@@ -3788,14 +3976,26 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
                 activeIndex = 0;
             }
 
+            @Override
+            public long count() {
+                final long ret = count - cnt;
+                cnt = count;
+                activeRows = null;
+                return ret;
+            }
+
             // The remaining size is known: fill an exactly sized list with the same nextChar() calls instead of growing
             // one element by element. The inherited toArray() uses this, and its trimToSize() then copies nothing.
             @Override
             public CharList toList() {
                 final long remaining = count - cnt;
 
-                if (remaining <= 0 || remaining > Integer.MAX_VALUE - 8) {
-                    return super.toList();
+                if (remaining <= 0) {
+                    return new CharList();
+                }
+
+                if (remaining > Integer.MAX_VALUE - 8) {
+                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + remaining);
                 }
 
                 final char[] result = new char[(int) remaining];
@@ -3881,6 +4081,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
         if (N.isEmpty(a)) {
             return empty();
         } else if (a.length == 1) {
+            // Sized from the rows at this call, like the vertical walk: a single row is taken here, as is.
             return of(a[0]);
         }
 
@@ -3914,9 +4115,11 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
 
                 @Override
                 public char nextChar() throws NoSuchElementException {
-                    if (cnt++ >= count) {
+                    if (cnt >= count) {
                         throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                     }
+
+                    cnt++;
 
                     if (rowNum == rows) {
                         rowNum = 0;
@@ -3931,14 +4134,45 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
                     }
                 }
 
+                @Override
+                boolean supportsFailureAtomicAdvance() {
+                    return true;
+                }
+
+                @Override
+                public void advance(final long n) {
+                    if (n <= 0 || cnt >= count) {
+                        return;
+                    }
+
+                    if (n >= count - cnt) {
+                        cnt = count;
+                    } else {
+                        cnt += n;
+                        colNum = (int) (cnt / rows);
+                        rowNum = (int) (cnt % rows);
+                    }
+                }
+
+                @Override
+                public long count() {
+                    final long ret = count - cnt;
+                    cnt = count;
+                    return ret;
+                }
+
                 // The remaining size is known: fill an exactly sized list with the same nextChar() calls instead of
                 // growing one element by element. The inherited toArray() uses this, and its trimToSize() then copies nothing.
                 @Override
                 public CharList toList() {
                     final long remaining = count - cnt;
 
-                    if (remaining <= 0 || remaining > Integer.MAX_VALUE - 8) {
-                        return super.toList();
+                    if (remaining <= 0) {
+                        return new CharList();
+                    }
+
+                    if (remaining > Integer.MAX_VALUE - 8) {
+                        throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + remaining);
                     }
 
                     final char[] result = new char[(int) remaining];
@@ -3964,9 +4198,11 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
 
                 @Override
                 public char nextChar() throws NoSuchElementException {
-                    if (cnt++ >= count) {
+                    if (cnt >= count) {
                         throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                     }
+
+                    cnt++;
 
                     if (colNum >= cols) {
                         colNum = 0;
@@ -3981,21 +4217,85 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
                     }
                 }
 
-                // The remaining size is known: fill an exactly sized list with the same nextChar() calls instead of
+                @Override
+                boolean supportsFailureAtomicAdvance() {
+                    return true;
+                }
+
+                @Override
+                public void advance(final long n) {
+                    if (n <= 0 || cnt >= count) {
+                        return;
+                    }
+
+                    if (n >= count - cnt) {
+                        cnt = count;
+                    } else {
+                        cnt += n;
+                        rowNum = (int) (cnt / cols);
+                        colNum = (int) (cnt % cols);
+                    }
+                }
+
+                @Override
+                public long count() {
+                    final long ret = count - cnt;
+                    cnt = count;
+                    return ret;
+                }
+
+                // The remaining size is known: fill row-by-row with System.arraycopy and Arrays.fill instead of
                 // growing one element by element. The inherited toArray() uses this, and its trimToSize() then copies nothing.
                 @Override
                 public CharList toList() {
                     final long remaining = count - cnt;
 
-                    if (remaining <= 0 || remaining > Integer.MAX_VALUE - 8) {
-                        return super.toList();
+                    if (remaining <= 0) {
+                        return new CharList();
+                    }
+
+                    if (remaining > Integer.MAX_VALUE - 8) {
+                        throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + remaining);
                     }
 
                     final char[] result = new char[(int) remaining];
+                    final boolean fillPadding = valueForAlignment != 0;
 
-                    for (int i = 0; i < result.length; i++) {
-                        result[i] = nextChar();
+                    if (colNum >= cols) {
+                        colNum = 0;
+                        rowNum++;
                     }
+
+                    int pos = 0;
+                    int r = rowNum;
+                    int startCol = colNum;
+
+                    while (r < rows) {
+                        final char[] row = a[r++];
+                        final int rowLen = N.len(row);
+                        final int copyLen = rowLen > startCol ? Math.min(rowLen, cols) - startCol : 0;
+
+                        if (copyLen > 0) {
+                            System.arraycopy(row, startCol, result, pos, copyLen);
+                            pos += copyLen;
+                        }
+
+                        final int padLen = cols - startCol - copyLen;
+
+                        if (padLen > 0) {
+                            if (fillPadding) {
+                                Arrays.fill(result, pos, pos + padLen, valueForAlignment);
+                            }
+
+                            pos += padLen;
+                        }
+
+                        startCol = 0;
+                    }
+
+                    cnt = count;
+                    rowNum = rows;
+                    colNum = 0;
 
                     return CharList.of(result);
                 }
@@ -4228,10 +4528,10 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
         }
 
         // An ascending range (by > 0) is flagged sorted so the sorted fast paths apply; a descending one is not.
+        // |by| is taken in long only for clarity: the int form already gave the same counts (|end - start| <= 65535).
         return new IteratorCharStream(new CharIteratorEx() {
             private char next = startInclusive;
-            private final int diff = endExclusive - startInclusive;
-            private int cnt = Math.abs(diff) / Math.abs(by) + (Math.abs(diff) % Math.abs(by) == 0 ? 0 : 1);
+            private int cnt = (int) ((Math.abs(endExclusive - startInclusive) - 1) / Math.abs((long) by)) + 1;
 
             @Override
             public boolean hasNext() {
@@ -4499,7 +4799,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
         // An ascending range (by > 0) is flagged sorted so the sorted fast paths apply; a descending one is not.
         return new IteratorCharStream(new CharIteratorEx() {
             private char next = startInclusive;
-            private int cnt = Math.abs((endInclusive - startInclusive) / by) + 1;
+            private int cnt = (int) (Math.abs(endInclusive - startInclusive) / Math.abs((long) by)) + 1;
 
             @Override
             public boolean hasNext() {
@@ -4570,6 +4870,10 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
     /**
      * Creates a CharStream that repeats the specified element for the given number of times.
      *
+     * <p>{@code n} may exceed {@code Integer.MAX_VALUE}: traversal, {@code skip}, {@code limit} and {@code count()} handle
+     * that exactly, but {@code toArray()} and {@code toCharList()} throw {@link IllegalStateException} up front, without
+     * allocating, when more than {@code Integer.MAX_VALUE - 8} (the maximum array size) elements remain.
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Repeat a character 5 times
@@ -4598,7 +4902,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
         if (n == 0) {
             return empty();
         } else if (n < 10) {
-            return of(Array.repeat(element, (int) n));
+            return new ArrayCharStream(Array.repeat(element, (int) n), true, null);
         }
 
         return new IteratorCharStream(new CharIteratorEx() {
@@ -4641,23 +4945,38 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
             }
 
             /**
-             * @throws IllegalStateException if the number of remaining elements exceeds {@link Integer#MAX_VALUE}.
+             * @throws IllegalStateException if the number of remaining elements exceeds {@code Integer.MAX_VALUE - 8} ({@code MAX_ARRAY_SIZE}).
              */
             @Override
             public char[] toArray() throws IllegalStateException {
-                if (cnt > Integer.MAX_VALUE) {
-                    throw new IllegalStateException("Cannot create array larger than Integer.MAX_VALUE: " + cnt);
+                if (cnt == 0) {
+                    return N.EMPTY_CHAR_ARRAY;
+                }
+
+                if (cnt > Integer.MAX_VALUE - 8) {
+                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + cnt);
                 }
 
                 final char[] result = new char[(int) cnt];
 
-                Arrays.fill(result, element);
+                if (element != 0) {
+                    Arrays.fill(result, element);
+                }
 
                 cnt = 0;
 
                 return result;
             }
-        });
+
+            @Override
+            public CharList toList() throws IllegalStateException {
+                if (cnt <= 0) {
+                    return new CharList();
+                }
+
+                return CharList.of(toArray());
+            }
+        }, true, null);
     }
 
     /**
@@ -4907,6 +5226,8 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
     /**
      * Creates a CharStream that starts with an initial value and iterates by applying a function,
      * continuing as long as the hasNext predicate returns {@code true} for the current value.
+     * After the {@code hasNext} predicate first returns {@code false}, the stream remains exhausted
+     * and neither {@code hasNext} nor {@code f} is invoked again.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5096,17 +5417,125 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *     .forEach(System.out::print);   // prints xyz
      * }</pre>
      *
-     * @param a the arrays of chars to concatenate
+     * @param a the arrays of chars to concatenate; a {@code null} array is treated as empty
      * @return a CharStream containing all the chars from the input arrays in order
      * @see Stream#concat(Object[][])
      */
     @SafeVarargs
     public static CharStream concat(final char[]... a) {
+        // No of(a[0]) shortcut for a single row (review 2026-11-26): rows are read when they are traversed, as in
+        // r148, so a row replaced in the outer array before traversal is the one returned.
         if (N.isEmpty(a)) {
             return empty();
         }
 
-        return concat(Arrays.asList(a));
+        return of(new CharIteratorEx() {
+            private int rowIndex = 0;
+            private char[] cur = null;
+            private int cursor = 0;
+
+            @Override
+            public boolean hasNext() {
+                while (cur == null || cursor >= cur.length) {
+                    if (rowIndex >= a.length) {
+                        cur = null;
+                        cursor = 0;
+                        return false;
+                    }
+
+                    cur = a[rowIndex++];
+                    cursor = 0;
+                }
+
+                return true;
+            }
+
+            @Override
+            public char nextChar() throws NoSuchElementException {
+                if ((cur == null || cursor >= cur.length) && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                return cur[cursor++];
+            }
+
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
+            }
+
+            @Override
+            public void advance(final long n) {
+                long remaining = n;
+
+                while (remaining > 0 && hasNext()) {
+                    final int step = (int) Math.min(remaining, cur.length - cursor);
+                    cursor += step;
+                    remaining -= step;
+                }
+            }
+
+            @Override
+            public long count() {
+                long result = cur == null ? 0 : cur.length - cursor;
+                cur = null;
+                cursor = 0;
+
+                while (rowIndex < a.length) {
+                    result += N.len(a[rowIndex++]);
+                }
+
+                return result;
+            }
+
+            @Override
+            public char[] toArray() {
+                long total = cur == null ? 0 : cur.length - cursor;
+
+                for (int i = rowIndex; i < a.length; i++) {
+                    total += N.len(a[i]);
+                }
+
+                if (total == 0) {
+                    cur = null;
+                    cursor = 0;
+                    rowIndex = a.length;
+                    return N.EMPTY_CHAR_ARRAY;
+                }
+
+                if (total > Integer.MAX_VALUE - 8) {
+                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + total);
+                }
+
+                final char[] result = new char[(int) total];
+                int pos = 0;
+
+                if (cur != null && cursor < cur.length) {
+                    final int len = cur.length - cursor;
+                    System.arraycopy(cur, cursor, result, 0, len);
+                    pos = len;
+                }
+
+                while (rowIndex < a.length) {
+                    final char[] row = a[rowIndex++];
+                    final int len = N.len(row);
+
+                    if (len > 0) {
+                        System.arraycopy(row, 0, result, pos, len);
+                        pos += len;
+                    }
+                }
+
+                cur = null;
+                cursor = 0;
+                return result;
+            }
+
+            @Override
+            public CharList toList() {
+                return CharList.of(toArray());
+            }
+        });
     }
 
     /**
@@ -5122,7 +5551,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *     .forEach(System.out::print);   // prints abcd
      * }</pre>
      *
-     * @param a the CharIterators to concatenate
+     * @param a the CharIterators to concatenate; a {@code null} iterator is treated as empty
      * @return a CharStream containing all the chars from the input iterators in order
      * @see Stream#concat(Iterator[])
      */
@@ -5141,9 +5570,14 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *
      * <p>The resulting stream will automatically close all input streams when it is closed.
      * As each input stream is exhausted during iteration, it is immediately closed before moving to the next stream
-     * (the last one is closed when the resulting stream is closed). A failure thrown while closing an exhausted input
-     * therefore ends the traversal: it is thrown by the resulting stream's iteration, and the elements of the remaining
-     * inputs are not delivered.
+     * (the last one included). A failure thrown while closing an exhausted input
+     * is thrown by the resulting stream's iteration, so a terminal operation ends there; a manual traversal that
+     * catches it and continues goes on with the next input.
+     *
+     * <p>The inputs are opened lazily, one after the other: an input stream that is already closed is not rejected by
+     * this method but fails with {@code IllegalStateException} when the traversal reaches it (unlike {@code zip} and
+     * {@code merge}, which open their inputs when they are called). The returned stream is sequential, also when an
+     * input stream is parallel.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5158,7 +5592,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * ).forEach(System.out::print);   // prints helloWORLD
      * }</pre>
      *
-     * @param a the CharStreams to concatenate
+     * @param a the CharStreams to concatenate; a {@code null} stream is treated as empty
      * @return a CharStream containing all the chars from the input streams in order
      * @see Stream#concat(Stream[])
      */
@@ -5175,6 +5609,11 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * Concatenates a list of char arrays into a single CharStream.
      * The arrays are processed in the order they appear in the list.
      *
+     * <p>The list is not copied: it is read, while the stream is traversed, through an iterator obtained when this
+     * method is called. It must therefore not be structurally modified between this call and the end of the traversal
+     * (a change in between may fail the traversal with {@code ConcurrentModificationException}, or be seen by it: an
+     * {@code ArrayList} cleared before the traversal gives an empty stream).
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Concatenate a list of char arrays
@@ -5187,7 +5626,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *     .forEach(System.out::print);   // prints abcdef
      * }</pre>
      *
-     * @param c the list of char arrays to concatenate
+     * @param c the list of char arrays to concatenate; a {@code null} array is treated as empty
      * @return a CharStream containing all the chars from the input arrays in order
      * @see #concat(char[]...)
      * @see #concat(Collection)
@@ -5205,12 +5644,18 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
 
             @Override
             public boolean hasNext() {
-                while ((N.isEmpty(cur) || cursor >= cur.length) && iter.hasNext()) {
-                    cur = iter.next();
+                while (N.isEmpty(cur) || cursor >= cur.length) {
+                    cur = null;
                     cursor = 0;
+
+                    if (!iter.hasNext()) {
+                        return false;
+                    }
+
+                    cur = iter.next();
                 }
 
-                return cur != null && cursor < cur.length;
+                return true;
             }
 
             @Override
@@ -5222,55 +5667,71 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
                 return cur[cursor++];
             }
 
-            /*
-             * count() and toList() (which the inherited toArray() uses) read the remaining array segments directly
-             * instead of pulling every element through hasNext()/nextChar(). The list iterator is consumed in the
-             * same order and no caller-supplied code runs per element, so the results are identical. Short segments,
-             * and any segment that would push the list past the maximum array size, are still added element by element
-             * (bulk copying does not pay off for a few elements; the size limit keeps the same OutOfMemoryError).
-             */
+            // Do not override supportsFailureAtomicAdvance(): c.iterator() is caller-supplied and may throw
+            // on a later chunk after earlier chunks have already been consumed.
+            @Override
+            public void advance(final long n) {
+                long remaining = n;
+
+                while (remaining > 0 && hasNext()) {
+                    final int step = (int) Math.min(remaining, cur.length - cursor);
+                    cursor += step;
+                    remaining -= step;
+                }
+            }
+
             @Override
             public long count() {
                 long result = cur == null ? 0 : cur.length - cursor;
+                cur = null;
+                cursor = 0;
 
                 while (iter.hasNext()) {
-                    cur = iter.next();
-                    result += N.len(cur);
+                    result += N.len(iter.next());
                 }
-
-                cursor = N.len(cur);
 
                 return result;
             }
 
             @Override
             public CharList toList() {
-                final CharList result = new CharList();
+                CharList result = null;
 
                 while (true) {
                     final int len = N.len(cur);
 
                     if (cursor < len) {
-                        if (len - cursor < 16 || len - cursor > Integer.MAX_VALUE - 8 - result.size()) {
-                            for (int i = cursor; i < len; i++) {
-                                result.add(cur[i]);
-                            }
+                        if (result == null && cursor > 0 && len - cursor >= 16 && len - cursor <= Integer.MAX_VALUE - 8) {
+                            result = CharList.of(N.copyOfRange(cur, cursor, len));
                         } else {
-                            result.addAll(cursor == 0 ? cur : N.copyOfRange(cur, cursor, len));
+                            if (result == null) {
+                                result = new CharList();
+                            }
+
+                            if (len - cursor < 16 || len - cursor > Integer.MAX_VALUE - 8 - result.size()) {
+                                for (int i = cursor; i < len; i++) {
+                                    result.add(cur[i]);
+                                }
+                            } else {
+                                result.addAll(cur);
+                            }
                         }
 
                         cursor = len;
                     }
 
                     if (!iter.hasNext()) {
+                        cur = null;
+                        cursor = 0;
                         break;
                     }
 
-                    cur = iter.next();
+                    cur = null;
                     cursor = 0;
+                    cur = iter.next();
                 }
 
-                return result;
+                return result == null ? new CharList() : result;
             }
         });
     }
@@ -5282,9 +5743,14 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * Closing the returned stream closes every snapshotted input stream.
      *
      * <p>As each input stream is exhausted during iteration, it is immediately closed before moving to the next stream
-     * (the last one is closed when the resulting stream is closed). A failure thrown while closing an exhausted input
-     * therefore ends the traversal: it is thrown by the resulting stream's iteration, and the elements of the remaining
-     * inputs are not delivered.
+     * (the last one included). A failure thrown while closing an exhausted input
+     * is thrown by the resulting stream's iteration, so a terminal operation ends there; a manual traversal that
+     * catches it and continues goes on with the next input.
+     *
+     * <p>The inputs are opened lazily, one after the other: an input stream that is already closed is not rejected by
+     * this method but fails with {@code IllegalStateException} when the traversal reaches it (unlike {@code zip} and
+     * {@code merge}, which open their inputs when they are called). The returned stream is sequential, also when an
+     * input stream is parallel.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5309,45 +5775,149 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
 
         final List<? extends CharStream> sources = new ArrayList<>(streams);
 
-        return new IteratorCharStream(new CharIteratorEx() { //NOSONAR
+        // deep review 2026-11-30 G41: a named local class instead of an anonymous one, so that count()/toList() below can
+        // recognize the iterator of a nested concat (a.append(b).append(c) is concat(concat(a, b), c)).
+        final class ConcatIterator extends CharIteratorEx {
             private final ListIterator<? extends CharStream> iterators = sources.listIterator();
             private CharStream cur;
             private CharIterator iter;
+            private boolean hasNextVal = false;
+            // Set by closeResource(), first among the close handlers: once the combined stream is closed - also from a callback
+            // of one of its inputs - this iterator reports no further elements instead of opening the next, already closed,
+            // input (previously IllegalStateException "already terminated"; review 2026-11-26 #15). A plain field, as in the
+            // other closed flags: a close() from another thread is seen on a best-effort basis.
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() {
-                while ((iter == null || !iter.hasNext()) && iterators.hasNext()) {
+                if (closed) {
+                    return false;
+                }
+
+                // Cache availability so nested concat/append chains probe each child once (O(d), not O(2^d)).
+                while (!hasNextVal && (iter == null || !iter.hasNext())) {
+                    if (closed) {
+                        return false; // closed by a callback of the input just polled
+                    }
+
                     if (cur != null) {
-                        // The slot is taken before close(): a close handler that re-enters this iterator moves it on.
+                        // deep review 2026-11-30 (round 12, D4a): the last input is closed when it is exhausted too, as the
+                        // earlier ones are (and as Seq.concat does), not only when this stream is closed; the loop then
+                        // finds no further input and returns false.
+
+                        // Clear cur/iter and snapshot slot before close(): a close handler that re-enters this
+                        // iterator may advance iterators onto a later stream, which the loop must re-check.
                         final int index = iterators.previousIndex();
-                        cur.close();
+                        final CharStream toClose = cur;
+                        cur = null;
+                        iter = null;
                         // Drop the closed input from the private snapshot (the close handler skips a closed stream anyway):
                         // otherwise it keeps whatever the exhausted input still references, such as the array of a
                         // sorted() input, reachable until this stream itself is unreachable.
                         sources.set(index, null);
+                        toClose.close();
+                        continue;
+                    }
+
+                    if (!iterators.hasNext()) {
+                        return false;
                     }
 
                     cur = iterators.next();
                     iter = cur == null ? null : cur.iteratorEx();
                 }
 
-                return iter != null && iter.hasNext();
+                if (closed) {
+                    return false; // closed by the callback that produced this element
+                }
+
+                hasNextVal = true;
+                return true;
             }
 
             @Override
             public char nextChar() throws NoSuchElementException {
-                if ((iter == null || !iter.hasNext()) && !hasNext()) {
+                if (closed || (!hasNextVal && !hasNext())) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
+                hasNextVal = false;
                 return iter.nextChar();
             }
-        }).onClose(newCloseHandler(sources));
+
+            // deep review 2026-11-30 G41 (as IntStream.concat): count() and toList() (which the inherited toArray() uses) take
+            // the rest of an array-backed input in one step - an O(1) count or one array copy - instead of one
+            // hasNext()/nextChar() pair per element. Only two kinds of input are taken that way, because for them the
+            // result is exactly the element-wise one: an array-backed stream, whose iterator runs no callback (so nothing
+            // can close this stream in the middle of the step), and a nested concat without further stages, whose own
+            // count()/toList() follow this same rule and which is closed, and so stopped, together with this stream.
+            // Every other input is still read element by element, with the same hasNext()/nextChar() calls as the
+            // inherited implementations: an input whose callback closes this stream still ends it with that element.
+            private boolean isBulkInput() {
+                return cur instanceof ArrayCharStream || iter instanceof ConcatIterator;
+            }
+
+            @Override
+            public long count() {
+                long result = 0;
+
+                while (hasNext()) {
+                    if (isBulkInput()) {
+                        hasNextVal = false;
+                        result += iter.count();
+                    } else {
+                        nextChar();
+                        result++;
+                    }
+                }
+
+                return result;
+            }
+
+            @Override
+            public CharList toList() {
+                CharList result = null;
+
+                while (hasNext()) {
+                    if (isBulkInput()) {
+                        hasNextVal = false;
+                        final char[] part = iter.toArray(); // a new array, never the array of the input
+
+                        if (result == null) {
+                            result = CharList.of(part);
+                        } else {
+                            result.addAll(part);
+                        }
+                    } else {
+                        if (result == null) {
+                            result = new CharList();
+                        }
+
+                        result.add(nextChar());
+                    }
+                }
+
+                return result == null ? new CharList() : result;
+            }
+
+            @Override
+            public void closeResource() {
+                closed = true;
+            }
+        }
+
+        final ConcatIterator concatIter = new ConcatIterator();
+
+        return new IteratorCharStream(concatIter).onClose(concatIter::closeResource).onClose(newCloseHandler(sources));
     }
 
     /**
      * Concatenates a collection of CharIterators into a single CharStream.
      * The iterators are processed in the order they appear in the collection.
+     *
+     * <p>The collection's membership and encounter order are snapshotted when this method is called, so later
+     * changes to the collection are not seen by the returned stream. Snapshotting does not traverse the supplied
+     * iterators or modify the supplied collection.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5369,7 +5939,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *     .collect(Collectors.joining());   // "HelloWorld"
      * }</pre>
      *
-     * @param charIterators the collection of CharIterators to concatenate
+     * @param charIterators the collection of CharIterators to concatenate; a {@code null} iterator is treated as empty
      * @return a CharStream containing all the chars from the input iterators in order
      * @see Stream#concatIterators(Collection)
      */
@@ -5379,25 +5949,46 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
             return empty();
         }
 
+        // Snapshot the collection now: it used to be iterated lazily, so a later change by the caller either
+        // leaked into the stream or raised ConcurrentModificationException during traversal.
+        final List<CharIterator> sources = new ArrayList<>(charIterators);
+
+        if (sources.isEmpty()) {
+            return empty();
+        }
+
         return new IteratorCharStream(new CharIteratorEx() {
-            private final Iterator<? extends CharIterator> iter = charIterators.iterator();
+            private final ListIterator<CharIterator> iter = sources.listIterator();
             private CharIterator cur;
+            private boolean hasNext;
 
             @Override
             public boolean hasNext() {
-                while ((cur == null || !cur.hasNext()) && iter.hasNext()) {
-                    cur = iter.next();
+                if (hasNext) {
+                    return true;
                 }
 
-                return cur != null && cur.hasNext();
+                while (cur == null || !cur.hasNext()) {
+                    if (!iter.hasNext()) {
+                        cur = null;
+                        return false;
+                    }
+
+                    cur = iter.next();
+                    iter.set(null);
+                }
+
+                hasNext = true;
+                return true;
             }
 
             @Override
             public char nextChar() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
+                if (!hasNext && !hasNext()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
+                hasNext = false;
                 return cur.nextChar();
             }
         });
@@ -5416,8 +6007,8 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *         .toArray();   // returns ['x', 'z', '|']
      * }</pre>
      *
-     * @param a the first char array
-     * @param b the second char array
+     * @param a the first char array ({@code null} is treated as empty)
+     * @param b the second char array ({@code null} is treated as empty)
      * @param zipFunction the function to combine elements from both arrays.
      * @return a stream of combined values, or an empty stream if either input array is {@code null} or empty
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
@@ -5489,9 +6080,9 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *         .toArray();   // returns array of combined characters
      * }</pre>
      *
-     * @param a the first char array
-     * @param b the second char array
-     * @param c the third char array
+     * @param a the first char array ({@code null} is treated as empty)
+     * @param b the second char array ({@code null} is treated as empty)
+     * @param c the third char array ({@code null} is treated as empty)
      * @param zipFunction the function to combine elements from all three arrays.
      * @return a stream of combined values, or an empty stream if any input array is {@code null} or empty
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
@@ -5574,14 +6165,26 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
         return new IteratorCharStream(new CharIteratorEx() {
             private final CharIterator iterA = a == null ? CharIterator.empty() : a;
             private final CharIterator iterB = b == null ? CharIterator.empty() : b;
+            // Cache the hasNext() result and guard nextChar() with it: without the guard, nextChar() on an exhausted
+            // zip consumed an element of the longer iterator before the shorter one threw NoSuchElementException.
+            private boolean hasNext = false;
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() && iterB.hasNext();
+                if (!hasNext) {
+                    hasNext = iterA.hasNext() && iterB.hasNext();
+                }
+
+                return hasNext;
             }
 
             @Override
             public char nextChar() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 return zipFunction.applyAsChar(iterA.nextChar(), iterB.nextChar());
             }
         });
@@ -5616,14 +6219,26 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
             private final CharIterator iterA = a == null ? CharIterator.empty() : a;
             private final CharIterator iterB = b == null ? CharIterator.empty() : b;
             private final CharIterator iterC = c == null ? CharIterator.empty() : c;
+            // Cache the hasNext() result and guard nextChar() with it: without the guard, nextChar() on an exhausted
+            // zip consumed an element of the longer iterator before the shorter one threw NoSuchElementException.
+            private boolean hasNext = false;
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() && iterB.hasNext() && iterC.hasNext();
+                if (!hasNext) {
+                    hasNext = iterA.hasNext() && iterB.hasNext() && iterC.hasNext();
+                }
+
+                return hasNext;
             }
 
             @Override
             public char nextChar() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 return zipFunction.applyAsChar(iterA.nextChar(), iterB.nextChar(), iterC.nextChar());
             }
         });
@@ -5633,6 +6248,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * Zips two char streams into a single stream until one of them runs out of values.
      * This is a static factory method that combines elements from two char streams element-by-element
      * using the provided zip function. The stream ends when either stream runs out of values.
+     * Input streams are closed when the returned stream is closed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5642,8 +6258,8 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *         .toArray();   // returns ['x', 'z', '|']
      * }</pre>
      *
-     * @param a the first char stream
-     * @param b the second char stream
+     * @param a the first char stream ({@code null} is treated as an empty stream)
+     * @param b the second char stream ({@code null} is treated as an empty stream)
      * @param zipFunction the function to combine elements from both streams.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
@@ -5661,6 +6277,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * Zips three char streams into a single stream until one of them runs out of values.
      * This is a static factory method that combines elements from three char streams element-by-element
      * using the provided zip function. The stream ends when any stream runs out of values.
+     * Input streams are closed when the returned stream is closed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5671,13 +6288,14 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *         .toArray();   // returns array of combined characters
      * }</pre>
      *
-     * @param a the first char stream
-     * @param b the second char stream
-     * @param c the third char stream
+     * @param a the first char stream ({@code null} is treated as an empty stream)
+     * @param b the second char stream ({@code null} is treated as an empty stream)
+     * @param c the third char stream ({@code null} is treated as an empty stream)
      * @param zipFunction the function to combine elements from all three streams.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
+     *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      */
     public static CharStream zip(final CharStream a, final CharStream b, final CharStream c, final CharTernaryOperator zipFunction)
             throws IllegalArgumentException, IllegalStateException {
@@ -5706,7 +6324,8 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws NullPointerException if {@code zipFunction} returns {@code null} (thrown lazily, when that element is reached).
      * @throws IllegalStateException if any stream in {@code streams} is already closed
-     * @see Stream#zip(Collection, Function)
+     *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
+     * @see Stream#zip(Collection, CharNFunction)
      */
     public static CharStream zip(final Collection<? extends CharStream> streams, final CharNFunction<Character> zipFunction)
             throws IllegalArgumentException, NullPointerException, IllegalStateException {
@@ -5730,8 +6349,10 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *         .toArray();   // returns ['x', 'z', 'I']
      * }</pre>
      *
-     * @param a the first char array
-     * @param b the second char array
+     * <p>A pair on which {@code zipFunction} throws is consumed: a retried {@code next()} returns the following pair.
+     *
+     * @param a the first char array ({@code null} is treated as empty)
+     * @param b the second char array ({@code null} is treated as empty)
      * @param valueForNoneA the default value to use when the first array runs out of values
      * @param valueForNoneB the default value to use when the second array runs out of values
      * @param zipFunction the function to combine elements from both arrays.
@@ -5750,7 +6371,6 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
         return new IteratorCharStream(new CharIteratorEx() {
             private final int aLen = N.len(a), bLen = N.len(b), len = N.max(aLen, bLen);
             private int cursor = 0;
-            private char ret = 0;
 
             @Override
             public boolean hasNext() {
@@ -5763,9 +6383,11 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                ret = zipFunction.applyAsChar(cursor < aLen ? a[cursor] : valueForNoneA, cursor < bLen ? b[cursor] : valueForNoneB);
-                cursor++;
-                return ret;
+                // deep review 2026-12-04 coordinator (from G21): the cursor moves first, so a pair on which zipFunction
+                // throws is dropped, as in every other zip of Stream and Seq (it used to be retried by the next call).
+                final int idx = cursor++;
+
+                return zipFunction.applyAsChar(idx < aLen ? a[idx] : valueForNoneA, idx < bLen ? b[idx] : valueForNoneB);
             }
 
             // The remaining size is known: fill an exactly sized list with the same hasNext()/nextChar() calls instead of
@@ -5809,9 +6431,11 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *         .toArray();   // returns array of combined characters
      * }</pre>
      *
-     * @param a the first char array
-     * @param b the second char array
-     * @param c the third char array
+     * <p>A triple on which {@code zipFunction} throws is consumed: a retried {@code next()} returns the following triple.
+     *
+     * @param a the first char array ({@code null} is treated as empty)
+     * @param b the second char array ({@code null} is treated as empty)
+     * @param c the third char array ({@code null} is treated as empty)
      * @param valueForNoneA the default value to use when the first array runs out of values
      * @param valueForNoneB the default value to use when the second array runs out of values
      * @param valueForNoneC the default value to use when the third array runs out of values
@@ -5830,7 +6454,6 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
         return new IteratorCharStream(new CharIteratorEx() {
             private final int aLen = N.len(a), bLen = N.len(b), cLen = N.len(c), len = N.max(aLen, bLen, cLen);
             private int cursor = 0;
-            private char ret = 0;
 
             @Override
             public boolean hasNext() {
@@ -5843,10 +6466,11 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                ret = zipFunction.applyAsChar(cursor < aLen ? a[cursor] : valueForNoneA, cursor < bLen ? b[cursor] : valueForNoneB,
-                        cursor < cLen ? c[cursor] : valueForNoneC);
-                cursor++;
-                return ret;
+                // deep review 2026-12-04 coordinator (from G21): the cursor moves first, so a triple on which zipFunction
+                // throws is dropped, as in every other zip of Stream and Seq (it used to be retried by the next call).
+                final int idx = cursor++;
+
+                return zipFunction.applyAsChar(idx < aLen ? a[idx] : valueForNoneA, idx < bLen ? b[idx] : valueForNoneB, idx < cLen ? c[idx] : valueForNoneC);
             }
 
             // The remaining size is known: fill an exactly sized list with the same hasNext()/nextChar() calls instead of
@@ -5889,6 +6513,10 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *         .toArray();   // returns ['x', 'z', 'I']
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current pair are kept: the next call completes that pair from the failed input on,
+     * so no element is lost and the later pairs are not shifted.</p>
+     *
      * @param a the first char iterator, may be {@code null} (treated as empty)
      * @param b the second char iterator, may be {@code null} (treated as empty)
      * @param valueForNoneA the default value to use when the first iterator runs out of values
@@ -5903,7 +6531,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
         return new IteratorCharStream(new CharIteratorEx() {
-            private final CharIterator iterA = a == null ? CharIterator.empty() : a;
+            private CharIterator iterA = a == null ? CharIterator.empty() : a; // not final: see pushBackA
             private final CharIterator iterB = b == null ? CharIterator.empty() : b;
 
             @Override
@@ -5913,11 +6541,52 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
 
             @Override
             public char nextChar() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order (iterA, then
+                // iterB). If iterB fails after iterA was read, that element is pushed back in front of iterA
+                // (pushBackA) and the exception is passed on: the next call reads it again, asks iterB again and so
+                // completes the interrupted pair, so no element is lost and the later pairs are not shifted (the result
+                // after a retry is that of Seq.zip). The normal path is the r169 code: a try/catch costs nothing until
+                // something throws, whereas a per-tuple test of an "interrupted" field measured up to +20% per tuple in
+                // the N-ary zip. An element whose next() failed counts as not read, and the number of hasNext() calls
+                // is unchanged.
                 if (iterA.hasNext()) {
-                    return zipFunction.applyAsChar(iterA.nextChar(), iterB.hasNext() ? iterB.nextChar() : valueForNoneB);
-                } else {
+                    final char nextA = iterA.nextChar();
+                    final char nextB;
+
+                    try {
+                        nextB = iterB.hasNext() ? iterB.nextChar() : valueForNoneB;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        throw e;
+                    }
+
+                    return zipFunction.applyAsChar(nextA, nextB);
+                } else if (iterB.hasNext()) {
                     return zipFunction.applyAsChar(valueForNoneA, iterB.nextChar());
+                } else {
+                    // All inputs exhausted: this branch used to delegate to the last iterator's nextChar(), so the
+                    // outcome depended on that iterator instead of always being NoSuchElementException.
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+            }
+
+            // Puts the element read from iterA for a pair that a failure of iterB interrupted back in front of iterA:
+            // the next call reads it again.
+            private void pushBackA(final char element) {
+                final CharIterator input = iterA;
+
+                iterA = new CharIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public char nextChar() {
+                        iterA = input;
+                        return element;
+                    }
+                };
             }
         });
     }
@@ -5937,6 +6606,10 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *         .toArray();   // returns array of combined characters
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current triple are kept: the next call completes that triple from the failed input
+     * on, so no element is lost and the later triples are not shifted.</p>
+     *
      * @param a the first char iterator, may be {@code null} (treated as empty)
      * @param b the second char iterator, may be {@code null} (treated as empty)
      * @param c the third char iterator, may be {@code null} (treated as empty)
@@ -5952,8 +6625,8 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
         return new IteratorCharStream(new CharIteratorEx() {
-            private final CharIterator iterA = a == null ? CharIterator.empty() : a;
-            private final CharIterator iterB = b == null ? CharIterator.empty() : b;
+            private CharIterator iterA = a == null ? CharIterator.empty() : a; // not final: see pushBackA
+            private CharIterator iterB = b == null ? CharIterator.empty() : b; // not final: see pushBackB
             private final CharIterator iterC = c == null ? CharIterator.empty() : c;
 
             @Override
@@ -5963,14 +6636,93 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
 
             @Override
             public char nextChar() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order (iterA, iterB,
+                // iterC). If a later input fails after earlier ones were read, their elements are pushed back in front
+                // of their inputs (pushBackA, pushBackB) and the exception is passed on: the next call reads them
+                // again, asks the failed input again and so completes the interrupted triple, so no element is lost and
+                // the later triples are not shifted (the result after a retry is that of Seq.zip). The normal path is
+                // the r169 code: a try/catch costs nothing until something throws, whereas a per-tuple test of an
+                // "interrupted" field measured up to +20% per tuple in the N-ary zip. An element whose next() failed
+                // counts as not read, and the number of hasNext() calls is unchanged.
                 if (iterA.hasNext()) {
-                    return zipFunction.applyAsChar(iterA.nextChar(), iterB.hasNext() ? iterB.nextChar() : valueForNoneB,
-                            iterC.hasNext() ? iterC.nextChar() : valueForNoneC);
+                    final char nextA = iterA.nextChar();
+                    final char nextB;
+
+                    try {
+                        nextB = iterB.hasNext() ? iterB.nextChar() : valueForNoneB;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        throw e;
+                    }
+
+                    final char nextC;
+
+                    try {
+                        nextC = iterC.hasNext() ? iterC.nextChar() : valueForNoneC;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        pushBackB(nextB);
+                        throw e;
+                    }
+
+                    return zipFunction.applyAsChar(nextA, nextB, nextC);
                 } else if (iterB.hasNext()) {
-                    return zipFunction.applyAsChar(valueForNoneA, iterB.nextChar(), iterC.hasNext() ? iterC.nextChar() : valueForNoneC);
-                } else {
+                    final char nextB = iterB.nextChar();
+                    final char nextC;
+
+                    try {
+                        nextC = iterC.hasNext() ? iterC.nextChar() : valueForNoneC;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackB(nextB);
+                        throw e;
+                    }
+
+                    return zipFunction.applyAsChar(valueForNoneA, nextB, nextC);
+                } else if (iterC.hasNext()) {
                     return zipFunction.applyAsChar(valueForNoneA, valueForNoneB, iterC.nextChar());
+                } else {
+                    // All inputs exhausted: this branch used to delegate to the last iterator's nextChar(), so the
+                    // outcome depended on that iterator instead of always being NoSuchElementException.
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+            }
+
+            // Puts the element read from iterA for a triple that a failure of iterB or iterC interrupted back in front of iterA:
+            // the next call reads it again.
+            private void pushBackA(final char element) {
+                final CharIterator input = iterA;
+
+                iterA = new CharIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public char nextChar() {
+                        iterA = input;
+                        return element;
+                    }
+                };
+            }
+
+            // Puts the element read from iterB for a triple that a failure of iterC interrupted back in front of iterB:
+            // the next call reads it again.
+            private void pushBackB(final char element) {
+                final CharIterator input = iterB;
+
+                iterB = new CharIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public char nextChar() {
+                        iterB = input;
+                        return element;
+                    }
+                };
             }
         });
     }
@@ -5980,6 +6732,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * This is a static factory method that combines elements from two char streams element-by-element
      * using the provided zip function. The stream ends when both streams run out of values.
      * When a stream runs out of values, the provided default value is used for that stream.
+     * Input streams are closed when the returned stream is closed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5989,8 +6742,12 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *         .toArray();   // returns ['x', 'z', 'I']
      * }</pre>
      *
-     * @param a the first char stream
-     * @param b the second char stream
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current pair are kept: the next call completes that pair from the failed input on,
+     * so no element is lost and the later pairs are not shifted.</p>
+     *
+     * @param a the first char stream ({@code null} is treated as an empty stream)
+     * @param b the second char stream ({@code null} is treated as an empty stream)
      * @param valueForNoneA the default value to use when the first stream runs out of values
      * @param valueForNoneB the default value to use when the second stream runs out of values
      * @param zipFunction the function to combine elements from both streams.
@@ -6012,6 +6769,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * This is a static factory method that combines elements from three char streams element-by-element
      * using the provided zip function. The stream ends when all streams run out of values.
      * When a stream runs out of values, the provided default value is used for that stream.
+     * Input streams are closed when the returned stream is closed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6022,9 +6780,13 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *         .toArray();   // returns array of combined characters
      * }</pre>
      *
-     * @param a the first char stream
-     * @param b the second char stream
-     * @param c the third char stream
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current triple are kept: the next call completes that triple from the failed input
+     * on, so no element is lost and the later triples are not shifted.</p>
+     *
+     * @param a the first char stream ({@code null} is treated as an empty stream)
+     * @param b the second char stream ({@code null} is treated as an empty stream)
+     * @param c the third char stream ({@code null} is treated as an empty stream)
      * @param valueForNoneA the default value to use when the first stream runs out of values
      * @param valueForNoneB the default value to use when the second stream runs out of values
      * @param valueForNoneC the default value to use when the third stream runs out of values
@@ -6032,6 +6794,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
+     *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      */
     public static CharStream zip(final CharStream a, final CharStream b, final CharStream c, final char valueForNoneA, final char valueForNoneB,
             final char valueForNoneC, final CharTernaryOperator zipFunction) throws IllegalArgumentException, IllegalStateException {
@@ -6056,14 +6819,20 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *         .toArray();   // returns ['x', 'z', 'I']
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current tuple are kept: the next call completes that tuple from the failed input
+     * on, so no element is lost and the later tuples are not shifted.</p>
+     *
      * @param streams the collection of character streams to zip; its contents are snapshotted, and {@code null} streams are treated as empty
-     * @param valuesForNone array of default values to use when the corresponding stream runs out of values, must have the same size as the streams collection
+     * @param valuesForNone array of default values to use when the corresponding stream runs out of values, must have the same size as the streams collection.
+     *        It is copied when this method is called; later changes to it are not seen
      * @param zipFunction the function to combine elements from all streams; it must not return {@code null}
      * @return a stream of combined values. Empty if the collection is {@code null} or empty
      * @throws IllegalArgumentException if the size of {@code valuesForNone} doesn't match the size of the streams
      *         collection, or if {@code zipFunction} is {@code null}.
      * @throws NullPointerException if {@code zipFunction} returns {@code null} (thrown lazily, when that element is reached).
      * @throws IllegalStateException if any stream in {@code streams} is already closed
+     *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
      * @see Stream#zip(Collection, char[], CharNFunction)
      */
     public static CharStream zip(final Collection<? extends CharStream> streams, final char[] valuesForNone, final CharNFunction<Character> zipFunction)
@@ -6089,13 +6858,14 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *     .forEach(System.out::print);   // prints acebdf
      * }</pre>
      *
-     * @param a the first char array
-     * @param b the second char array
+     * @param a the first char array ({@code null} is treated as empty)
+     * @param b the second char array ({@code null} is treated as empty)
      * @param nextSelector a function to determine which element should be selected next.
      *                     Returns MergeResult.TAKE_FIRST to select from the first array,
      *                     or MergeResult.TAKE_SECOND to select from the second array.
      * @return a CharStream containing the merged elements
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Object[], Object[], BiFunction)
      */
     public static CharStream merge(final char[] a, final char[] b, final CharBiFunction<MergeResult> nextSelector) throws IllegalArgumentException {
@@ -6121,10 +6891,18 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
             @Override
             public char nextChar() throws NoSuchElementException {
                 if (cursorA < lenA) {
-                    if ((cursorB >= lenB) || (nextSelector.apply(a[cursorA], b[cursorB]) == MergeResult.TAKE_FIRST)) {
+                    if (cursorB >= lenB) {
                         return a[cursorA++];
+                    }
+
+                    final char aVal = a[cursorA];
+                    final char bVal = b[cursorB];
+
+                    // Re-check bounds after nextSelector.apply(...), which may re-entrantly advance or drain this iterator.
+                    if (N.requireNonNull(nextSelector.apply(aVal, bVal), "nextSelector returned null") == MergeResult.TAKE_FIRST) {
+                        return cursorA < lenA ? a[cursorA++] : aVal;
                     } else {
-                        return b[cursorB++];
+                        return cursorB < lenB ? b[cursorB++] : bVal;
                     }
                 } else if (cursorB < lenB) {
                     return b[cursorB++];
@@ -6173,12 +6951,13 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *     .forEach(System.out::print);   // prints abcdefghi
      * }</pre>
      *
-     * @param a the first char array
-     * @param b the second char array
-     * @param c the third char array
+     * @param a the first char array ({@code null} is treated as empty)
+     * @param b the second char array ({@code null} is treated as empty)
+     * @param c the third char array ({@code null} is treated as empty)
      * @param nextSelector a function to determine which element should be selected next
      * @return a CharStream containing the merged elements
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Object[], Object[], Object[], BiFunction)
      */
     public static CharStream merge(final char[] a, final char[] b, final char[] c, final CharBiFunction<MergeResult> nextSelector)
@@ -6186,7 +6965,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
         N.checkArgNotNull(nextSelector, cs.nextSelector);
 
         //noinspection resource
-        return merge(merge(a, b, nextSelector).iteratorEx(), CharStream.of(c).iteratorEx(), nextSelector);
+        return merge(merge(a, b, nextSelector).iteratorEx(), CharIteratorEx.of(c), nextSelector);
     }
 
     /**
@@ -6202,45 +6981,82 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *     .forEach(System.out::print);   // prints abcdef
      * }</pre>
      *
-     * @param a the first CharIterator
-     * @param b the second CharIterator
+     * @param a the first CharIterator ({@code null} is treated as empty)
+     * @param b the second CharIterator ({@code null} is treated as empty)
      * @param nextSelector a function to determine which element should be selected next.
      *                     Returns MergeResult.TAKE_FIRST to select from the first iterator,
      *                     or MergeResult.TAKE_SECOND to select from the second iterator.
      * @return a CharStream containing the merged elements
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Iterator, Iterator, BiFunction)
      */
     public static CharStream merge(final CharIterator a, final CharIterator b, final CharBiFunction<MergeResult> nextSelector) throws IllegalArgumentException {
         N.checkArgNotNull(nextSelector, cs.nextSelector);
 
-        return new IteratorCharStream(new CharIteratorEx() {
-            private final CharIterator iterA = a == null ? CharIterator.empty() : a;
-            private final CharIterator iterB = b == null ? CharIterator.empty() : b;
+        // Local class avoids capturing a/b in synthetic final fields so exhausted subtrees can be collected and pruned in O(1).
+        final class MergeIterator extends CharIteratorEx {
+            private CharIterator iterA;
+            private CharIterator iterB;
             private char nextA = 0;
             private char nextB = 0;
             private boolean hasNextA = false;
             private boolean hasNextB = false;
 
+            MergeIterator(final CharIterator iterA, final CharIterator iterB) {
+                this.iterA = iterA;
+                this.iterB = iterB;
+            }
+
             @Override
             public boolean hasNext() {
-                // A buffered head already proves availability; probing its source can evaluate an unneeded tail.
-                return hasNextA || hasNextB || iterA.hasNext() || iterB.hasNext();
+                // A buffered head already proves availability; latch exhausted inputs to prune subtrees in k-way merge.
+                if (hasNextA || hasNextB) {
+                    return true;
+                }
+
+                if (iterA != null) {
+                    if (iterA.hasNext()) {
+                        return true;
+                    }
+
+                    iterA = null;
+                }
+
+                if (iterB != null) {
+                    if (iterB.hasNext()) {
+                        return true;
+                    }
+
+                    iterB = null;
+                }
+
+                return false;
             }
 
             @Override
             public char nextChar() throws NoSuchElementException {
-                if (!hasNextA && iterA.hasNext()) {
-                    nextA = iterA.nextChar();
-                    hasNextA = true;
+                // Peek both heads before calling the selector so a throwing selector retries the same values.
+                if (!hasNextA && iterA != null) {
+                    if (iterA.hasNext()) {
+                        nextA = iterA.nextChar();
+                        hasNextA = true;
+                    } else {
+                        iterA = null;
+                    }
                 }
-                if (!hasNextB && iterB.hasNext()) {
-                    nextB = iterB.nextChar();
-                    hasNextB = true;
+
+                if (!hasNextB && iterB != null) {
+                    if (iterB.hasNext()) {
+                        nextB = iterB.nextChar();
+                        hasNextB = true;
+                    } else {
+                        iterB = null;
+                    }
                 }
 
                 if (hasNextA && hasNextB) {
-                    if (nextSelector.apply(nextA, nextB) == MergeResult.TAKE_FIRST) {
+                    if (N.requireNonNull(nextSelector.apply(nextA, nextB), "nextSelector returned null") == MergeResult.TAKE_FIRST) {
                         hasNextA = false;
                         return nextA;
                     } else {
@@ -6257,7 +7073,9 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
             }
-        });
+        }
+
+        return new IteratorCharStream(new MergeIterator(a, b));
     }
 
     /**
@@ -6274,12 +7092,13 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *     .forEach(System.out::print);   // prints abcdefghi
      * }</pre>
      *
-     * @param a the first CharIterator
-     * @param b the second CharIterator
-     * @param c the third CharIterator
+     * @param a the first CharIterator ({@code null} is treated as empty)
+     * @param b the second CharIterator ({@code null} is treated as empty)
+     * @param c the third CharIterator ({@code null} is treated as empty)
      * @param nextSelector a function to determine which element should be selected next
      * @return a CharStream containing the merged elements
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Iterator, Iterator, Iterator, BiFunction)
      */
     public static CharStream merge(final CharIterator a, final CharIterator b, final CharIterator c, final CharBiFunction<MergeResult> nextSelector)
@@ -6293,6 +7112,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
     /**
      * Merges two CharStreams into a single CharStream based on a selector function.
      * The selector determines which element to choose when both streams have remaining elements.
+     * Input streams are closed when the returned stream is closed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6310,14 +7130,15 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * ).forEach(System.out::print);   // prints 135246
      * }</pre>
      *
-     * @param a the first CharStream
-     * @param b the second CharStream
+     * @param a the first CharStream ({@code null} is treated as an empty stream)
+     * @param b the second CharStream ({@code null} is treated as an empty stream)
      * @param nextSelector a function to determine which element should be selected next.
      *                     Returns MergeResult.TAKE_FIRST to select from the first stream,
      *                     or MergeResult.TAKE_SECOND to select from the second stream.
      * @return a CharStream containing the merged elements
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Stream, Stream, BiFunction)
      */
     public static CharStream merge(final CharStream a, final CharStream b, final CharBiFunction<MergeResult> nextSelector)
@@ -6330,6 +7151,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
     /**
      * Merges three CharStreams into a single CharStream based on a selector function.
      * The selector determines which element to choose when multiple streams have remaining elements.
+     * Input streams are closed when the returned stream is closed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6342,13 +7164,15 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      *     .forEach(System.out::print);   // prints abcdefghi
      * }</pre>
      *
-     * @param a the first CharStream
-     * @param b the second CharStream
-     * @param c the third CharStream
+     * @param a the first CharStream ({@code null} is treated as an empty stream)
+     * @param b the second CharStream ({@code null} is treated as an empty stream)
+     * @param c the third CharStream ({@code null} is treated as an empty stream)
      * @param nextSelector a function to determine which element should be selected next
      * @return a CharStream containing the merged elements
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
+     *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Stream, Stream, Stream, BiFunction)
      */
     public static CharStream merge(final CharStream a, final CharStream b, final CharStream c, final CharBiFunction<MergeResult> nextSelector)
@@ -6363,8 +7187,9 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * The selector determines which element to choose when multiple streams have remaining elements.
      *
      * <p>The streams are merged lazily as a balanced tree of pairwise merges of <i>adjacent</i> streams, so each
-     * element passes through about {@code log2(k)} selector calls for {@code k} streams (the tree is built, and every
-     * stream is opened, when this method is called). All streams should provide elements in pre-sorted order
+     * element passes through about {@code log2(k)} selector calls for {@code k} streams (when more than one stream is
+     * supplied, the tree is built and every stream is opened when this method is called; a single stream is returned as-is).
+     * All streams should provide elements in pre-sorted order
      * according to the same ordering that the nextSelector function expects; for a {@code nextSelector} that returns
      * {@code TAKE_FIRST} on ties, elements it treats as equal keep their source order, and the result is the same as
      * merging the streams one after another from left to right.
@@ -6400,6 +7225,7 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
      * @return a CharStream containing the merged elements
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
      * @throws IllegalStateException if {@code streams} contains more than one stream and any of them is already closed
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Collection, BiFunction)
      */
     public static CharStream merge(final Collection<? extends CharStream> streams, final CharBiFunction<MergeResult> nextSelector)
@@ -6408,12 +7234,28 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
 
         if (N.isEmpty(streams)) {
             return empty();
-        } else if (streams.size() == 1) {
-            final CharStream stream = streams.iterator().next();
+        }
+
+        // The pairs are taken straight from the collection's iterator - no up-front copy: the collection must not
+        // change during this call.
+        Iterator<? extends CharStream> iter = streams.iterator();
+        int size = streams.size();
+
+        if (size == 1) {
+            final CharStream stream = iter.next();
             return stream == null ? empty() : stream;
-        } else if (streams.size() == 2) {
-            final Iterator<? extends CharStream> iter = streams.iterator();
-            return merge(iter.next(), iter.next(), nextSelector);
+        } else if (size == 2) {
+            final CharStream a = iter.next();
+            final CharStream b;
+
+            try {
+                b = iter.next();
+            } catch (final RuntimeException | Error e) {
+                closeOpenedSource(a, e);
+                throw e;
+            }
+
+            return merge(a, b, nextSelector);
         }
 
         // Merge adjacent pairs level by level - a balanced tree, as Stream.merge(Collection) does (C-104) - instead of
@@ -6422,25 +7264,34 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
         // recursed through all levels (StackOverflowError, with sources left open, at about 2,000 sources). The tree is
         // ceil(log2(k)) deep. Merging adjacent runs keeps elements that a TAKE_FIRST-on-ties selector treats as equal in
         // source order, so for such a selector the result is exactly the left fold's.
-        List<CharStream> level = new ArrayList<>(streams);
-        final List<CharStream> created = new ArrayList<>(level.size() - 1);
+        final List<CharStream> created = new ArrayList<>(size - 1);
 
         try {
-            while (level.size() > 1) {
-                final int size = level.size();
+            while (size > 1) {
                 final List<CharStream> nextLevel = new ArrayList<>((size + 1) / 2);
 
                 for (int i = 0; i + 1 < size; i += 2) {
-                    final CharStream merged = merge(level.get(i), level.get(i + 1), nextSelector);
+                    final CharStream a = iter.next();
+                    final CharStream b;
+
+                    try {
+                        b = iter.next();
+                    } catch (final RuntimeException | Error e) {
+                        closeOpenedSource(a, e);
+                        throw e;
+                    }
+
+                    final CharStream merged = merge(a, b, nextSelector);
                     created.add(merged);
                     nextLevel.add(merged);
                 }
 
                 if (size % 2 == 1) {
-                    nextLevel.add(level.get(size - 1));
+                    nextLevel.add(iter.next());
                 }
 
-                level = nextLevel;
+                iter = nextLevel.iterator();
+                size = nextLevel.size();
             }
         } catch (final RuntimeException | Error e) {
             // As in each pairwise merge, close only what has been opened: every merge created so far (which closes
@@ -6452,12 +7303,14 @@ public abstract class CharStream extends StreamBase<Character, char[], CharPredi
             throw e;
         }
 
-        return level.get(0);
+        return iter.next();
     }
 
     /**
-     * Abstract extension of {@code CharStream}.
-     * This class is intended for internal use by the stream framework.
+     * Abstract extension of {@code CharStream}, reserved for internal use by the stream framework.
+     *
+     * <p>Its only constructor is private, so it cannot be subclassed outside {@code CharStream}; it currently has no
+     * subclasses (the internal implementations extend {@code CharStream} through {@code AbstractCharStream}).
      */
     public abstract static class CharStreamEx extends CharStream {
         /**

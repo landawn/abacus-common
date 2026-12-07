@@ -309,4 +309,31 @@ public class TripleTest extends TestBase {
         assertEquals(first, sameRefs);
         assertEquals(first.hashCode(), sameRefs.hashCode());
     }
+
+    @Test
+    public void testValidationAndToArrayEdgeCases() {
+        Triple<String, Integer, Boolean> triple = Triple.of("Hello", 42, true);
+        assertThrows(IllegalArgumentException.class, () -> triple.setLeftIf(null, "x"));
+        assertThrows(IllegalArgumentException.class, () -> triple.setMiddleIf(null, 0));
+        assertThrows(IllegalArgumentException.class, () -> triple.setRightIf(null, false));
+        assertThrows(IllegalArgumentException.class, () -> triple.setIf(null, "x", 0, false));
+        assertThrows(IllegalArgumentException.class, () -> triple.forEach(null));
+        assertThrows(IllegalArgumentException.class, () -> triple.accept((Throwables.TriConsumer<String, Integer, Boolean, RuntimeException>) null));
+        assertThrows(IllegalArgumentException.class, () -> triple.accept((Throwables.Consumer<Triple<String, Integer, Boolean>, RuntimeException>) null));
+        assertThrows(IllegalArgumentException.class, () -> triple.map((Throwables.TriFunction<String, Integer, Boolean, String, RuntimeException>) null));
+        assertThrows(IllegalArgumentException.class, () -> triple.map((Throwables.Function<Triple<String, Integer, Boolean>, String, RuntimeException>) null));
+        assertThrows(IllegalArgumentException.class, () -> triple.filter((Throwables.TriPredicate<String, Integer, Boolean, RuntimeException>) null));
+        assertThrows(IllegalArgumentException.class, () -> triple.filter((Throwables.Predicate<Triple<String, Integer, Boolean>, RuntimeException>) null));
+
+        assertThrows(NullPointerException.class, () -> triple.toArray((Object[]) null));
+        assertThrows(ArrayStoreException.class, () -> triple.toArray(new String[3]));
+
+        Triple<String, String, String> strTriple = Triple.of("A", "B", "C");
+        String[] oversized = { "old0", "old1", "old2", "untouched" };
+        assertSame(oversized, strTriple.toArray(oversized));
+        assertEquals("A", oversized[0]);
+        assertEquals("B", oversized[1]);
+        assertEquals("C", oversized[2]);
+        assertEquals("untouched", oversized[3]);
+    }
 }

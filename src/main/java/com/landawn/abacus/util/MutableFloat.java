@@ -29,6 +29,11 @@ import java.io.Serial;
  * MutableFloat instance concurrently, and at least one thread modifies it, external
  * synchronization is required.</p>
  *
+ * <p><strong>Note:</strong> This class has value-based {@code equals}/{@code hashCode} but is
+ * mutable. Do not mutate an instance while it is in use as a key in a hash-based collection or as
+ * an element of a hash set; changing the value can make the entry unreachable in its current
+ * bucket.</p>
+ *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
  * MutableFloat sum = MutableFloat.of(0.0f);
@@ -38,7 +43,6 @@ import java.io.Serial;
  *
  * <p>Note: This class is adapted from Apache Commons Lang.</p>
  *
- * @version $Id: MutableFloat.java 1669791 2015-03-28 15:22:59Z britter $
  * @see Float
  * @see Number
  * @see Comparable
@@ -174,8 +178,8 @@ public final class MutableFloat extends Number implements Comparable<MutableFloa
      * float old = num.getAndSet(20.7f);   // returns 10.5f, value is now 20.7f
      *
      * // Useful for tracking changes
-     * MutableFloat temperature = MutableFloat.of(98.6f);
-     * float previousTemp = temperature.getAndSet(99.1f);
+     * MutableFloat temperature = MutableFloat.of(98.5f);
+     * float previousTemp = temperature.getAndSet(99.0f);
      * float delta = temperature.value() - previousTemp;  // delta is 0.5f
      * }</pre>
      *
@@ -210,7 +214,7 @@ public final class MutableFloat extends Number implements Comparable<MutableFloa
      */
     public float setAndGet(final float newValue) {
         this.value = newValue;
-        return this.value;
+        return newValue;
     }
 
     /**
@@ -655,13 +659,17 @@ public final class MutableFloat extends Number implements Comparable<MutableFloa
      */
     @Override
     public boolean equals(final Object obj) {
-        return obj instanceof MutableFloat && Float.compare(((MutableFloat) obj).value, value) == 0;
+        return obj instanceof MutableFloat other && Float.compare(other.value, value) == 0;
     }
 
     /**
      * Returns a hash code for this MutableFloat.
-     * The hash code is computed using Float.hashCode() to ensure consistency
-     * with equals() method and modern Java best practices.
+     * The hash code is computed using {@link Float#hashCode(float)} to ensure consistency
+     * with {@link #equals(Object)}.
+     *
+     * <p>Note, however, that the value is mutable: do not mutate an instance while it is in use as a
+     * key in a hash-based collection, because changing the value can make the entry unreachable in
+     * its current bucket (see {@link Mutable}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

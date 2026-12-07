@@ -266,8 +266,28 @@ public class DatasetPerformanceMemoryTest extends TestBase {
                     shortAfterLong.toXml());
         }
 
-        // G060-02: a cell that fails validation after earlier non-simple cells fails at the same cell with the same
-        // partial output (the failing cell's text is never written).
+        /**
+         * Checks what a failed export left in the caller's writer. Output still buffered when the export fails is
+         * discarded; only output that had already overflowed the export buffer was written through, so the writer
+         * holds a leading part of the text before the failing cell and never the failing cell's own text.
+         */
+        private void assertWrittenThroughBeforeFailure(final String textBeforeFailingCell, final String written) {
+            assertFalse(written.isEmpty(), "the rows before the failing one overflow the export buffer");
+            assertTrue(textBeforeFailingCell.startsWith(written), "written " + written.length() + " of " + textBeforeFailingCell.length());
+        }
+
+        /** {@code goodRowCount} copies of {@code goodRow} followed by {@code failingRow}. */
+        private Dataset rowsThenFailingRow(final int goodRowCount, final Object[] goodRow, final Object[] failingRow) {
+            final Object[][] rows = new Object[goodRowCount + 1][];
+            Arrays.fill(rows, 0, goodRowCount, goodRow);
+            rows[goodRowCount] = failingRow;
+
+            return Dataset.rows(Arrays.asList("a", "b"), rows);
+        }
+
+        // G060-02: a cell that fails validation after earlier non-simple cells fails at the same cell and its text is
+        // never written. The output buffered so far is discarded with the failed export (it is not flushed to the
+        // caller's writer); output that had already overflowed the buffer stays.
         @Test
         void testToJsonToXml_validationFailureAfterReusedScratch() {
             final Dataset nan = Dataset.rows(Arrays.asList("a", "b"),
@@ -275,14 +295,34 @@ public class DatasetPerformanceMemoryTest extends TestBase {
             final java.io.StringWriter jsonWriter = new java.io.StringWriter();
             IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> nan.toJson(jsonWriter));
             assertEquals("Cannot export JSON: invalid value at row 1, column 'b'", e.getMessage());
-            assertEquals("[{\"a\":[1.0], \"b\":\"x\"}, {\"a\":[2.0], \"b\":", jsonWriter.toString());
+            assertEquals("", jsonWriter.toString());
 
             final Dataset bad = Dataset.rows(Arrays.asList("a", "b"),
                     new Object[][] { { Arrays.asList("ok"), "x" }, { Arrays.asList("y"), Collections.singletonMap("nested", "\u0000") } });
             final java.io.StringWriter xmlWriter = new java.io.StringWriter();
             e = assertThrows(IllegalArgumentException.class, () -> bad.toXml(xmlWriter));
             assertEquals("Cannot export XML: invalid value at row 1, column 'b'", e.getMessage());
-            assertEquals("<dataset><row><a><list>[&quot;ok&quot;]</list></a><b>x</b></row><row><a><list>[&quot;y&quot;]</list></a><b>", xmlWriter.toString());
+            assertEquals("", xmlWriter.toString());
+
+            // Enough rows before the failing cell to overflow the export buffer: what was written through is the
+            // text of those rows, each non-simple cell serialized through the reused scratch writer.
+            final int goodRowCount = 3000;
+            final String goodJsonRow = "{\"a\":[1.0], \"b\":\"x\"}, ";
+            final Dataset longNan = rowsThenFailingRow(goodRowCount, new Object[] { Arrays.asList(1.0), "x" },
+                    new Object[] { Arrays.asList(2.0), Arrays.asList(Double.NaN) });
+            final java.io.StringWriter longJsonWriter = new java.io.StringWriter();
+            e = assertThrows(IllegalArgumentException.class, () -> longNan.toJson(longJsonWriter));
+            assertEquals("Cannot export JSON: invalid value at row " + goodRowCount + ", column 'b'", e.getMessage());
+            assertWrittenThroughBeforeFailure("[" + goodJsonRow.repeat(goodRowCount) + "{\"a\":[2.0], \"b\":", longJsonWriter.toString());
+
+            final String goodXmlRow = "<row><a><list>[&quot;ok&quot;]</list></a><b>x</b></row>";
+            final Dataset longBad = rowsThenFailingRow(goodRowCount, new Object[] { Arrays.asList("ok"), "x" },
+                    new Object[] { Arrays.asList("y"), Collections.singletonMap("nested", "\u0000") });
+            final java.io.StringWriter longXmlWriter = new java.io.StringWriter();
+            e = assertThrows(IllegalArgumentException.class, () -> longBad.toXml(longXmlWriter));
+            assertEquals("Cannot export XML: invalid value at row " + goodRowCount + ", column 'b'", e.getMessage());
+            assertWrittenThroughBeforeFailure("<dataset>" + goodXmlRow.repeat(goodRowCount) + "<row><a><list>[&quot;y&quot;]</list></a><b>",
+                    longXmlWriter.toString());
 
             // The export after a failed one is unaffected.
             assertEquals("[{\"c\":[\"a\", \"b\"]}]", oneCell().toJson());
@@ -315,7 +355,20 @@ public class DatasetPerformanceMemoryTest extends TestBase {
                 final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> ds.toXml(writer));
 
                 assertEquals("Cannot export XML: invalid value at row 1, column 'b'", e.getMessage());
-                assertEquals("<dataset><row><a><map><k>fine-text</k></map></a><b>1</b></row><row><a>2</a><b>", writer.toString());
+                // The failed export's buffered output is discarded, so nothing reaches the caller's writer.
+                assertEquals("", writer.toString());
+
+                // With the accepted text scanned often enough to overflow the export buffer, the part written through
+                // before the failure is that text; the rejected cell contributes nothing.
+                final int goodRowCount = 3000;
+                final Dataset longDs = rowsThenFailingRow(goodRowCount, new Object[] { Collections.singletonMap("k", "fine-text"), 1 },
+                        new Object[] { 2, Collections.singletonMap("k", bad) });
+                final java.io.StringWriter longWriter = new java.io.StringWriter();
+                final IllegalArgumentException longError = assertThrows(IllegalArgumentException.class, () -> longDs.toXml(longWriter));
+
+                assertEquals("Cannot export XML: invalid value at row " + goodRowCount + ", column 'b'", longError.getMessage());
+                assertWrittenThroughBeforeFailure(
+                        "<dataset>" + "<row><a><map><k>fine-text</k></map></a><b>1</b></row>".repeat(goodRowCount) + "<row><a>2</a><b>", longWriter.toString());
             }
         }
 

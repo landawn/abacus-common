@@ -24,7 +24,7 @@ import java.io.OutputStream;
  *
  * <p>Snappy is a compression/decompression library that aims for very high speeds
  * and reasonable compression ratios. This wrapper emits Xerial's Snappy stream format,
- * which can be read by {@link SnappyInputStream}; it is not the raw or framed Snappy format.
+ * which can be read by {@link SnappyInputStream}; it is not the raw or framed Snappy format.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -34,7 +34,7 @@ import java.io.OutputStream;
  * }
  * }</pre>
  *
- * <p>Note: This class requires the Xerial Snappy library to be on the classpath.
+ * <p>Note: This class requires the Xerial Snappy library to be on the classpath.</p>
  *
  * @see SnappyInputStream
  * @see java.io.OutputStream
@@ -124,7 +124,7 @@ public final class SnappyOutputStream extends OutputStream {
      * Only the low-order byte of the integer value is used.
      *
      * <p>Note: Writing single bytes is generally less efficient than writing
-     * arrays of bytes due to compression overhead.
+     * arrays of bytes due to compression overhead.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -132,7 +132,7 @@ public final class SnappyOutputStream extends OutputStream {
      * }</pre>
      *
      * @param b the byte to write (as an integer, where only the low-order byte is used)
-     * @throws IOException if compressing the bytes or writing compressed data to the underlying stream fails
+     * @throws IOException if this stream is closed, or if compressing the bytes or writing compressed data to the underlying stream fails
      */
     @Override
     public void write(final int b) throws IOException {
@@ -152,13 +152,20 @@ public final class SnappyOutputStream extends OutputStream {
      *
      * @param b the byte array to write
      * @throws NullPointerException if {@code b} is {@code null}
-     * @throws IOException if compressing the bytes or writing compressed data to the underlying stream fails
+     * @throws IOException if this stream is closed, or if compressing the bytes or writing compressed data to the underlying stream fails
      * @see #write(byte[], int, int)
      */
     @Override
     public void write(final byte[] b) throws NullPointerException, IOException {
+        // Null check first (documented NullPointerException even on a closed stream), and skip empty arrays.
+        // Previously this was assertNotClosed() followed by out.write(b): null was only detected by the delegate
+        // after the closed check, and a zero-length array was still handed to the compressor.
+        N.requireNonNull(b, cs.b);
         assertNotClosed();
-        out.write(b);
+
+        if (b.length > 0) {
+            out.write(b, 0, b.length);
+        }
     }
 
     /**
@@ -180,7 +187,7 @@ public final class SnappyOutputStream extends OutputStream {
      * @throws NullPointerException if {@code b} is {@code null}
      * @throws IndexOutOfBoundsException if {@code off} is negative, {@code length} is negative,
      *         or {@code length} is greater than {@code b.length - off}
-     * @throws IOException if compressing the bytes or writing compressed data to the underlying stream fails
+     * @throws IOException if this stream is closed, or if compressing the bytes or writing compressed data to the underlying stream fails
      */
     @Override
     public void write(final byte[] b, final int off, final int length) throws NullPointerException, IndexOutOfBoundsException, IOException {
@@ -193,6 +200,11 @@ public final class SnappyOutputStream extends OutputStream {
         }
 
         assertNotClosed();
+
+        if (length == 0) {
+            return;
+        }
+
         out.write(b, off, length);
     }
 
@@ -202,7 +214,7 @@ public final class SnappyOutputStream extends OutputStream {
      *
      * <p>Note: Calling flush() frequently may reduce compression efficiency as it forces
      * the compressor to output data that might otherwise be further compressed with
-     * subsequent writes.
+     * subsequent writes.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -210,7 +222,7 @@ public final class SnappyOutputStream extends OutputStream {
      * snappyOut.flush();   // Force compression and output
      * }</pre>
      *
-     * @throws IOException if compressing buffered bytes or flushing the underlying stream fails
+     * @throws IOException if this stream is closed, or if compressing buffered bytes or flushing the underlying stream fails
      */
     @Override
     public void flush() throws IOException {
@@ -224,10 +236,10 @@ public final class SnappyOutputStream extends OutputStream {
      * blocks before closing the underlying output stream.
      *
      * <p>Once closed, this stream cannot be used for further write operations.
-     * Calling write methods after close() results in an IOException.
+     * Calling write methods after close() results in an IOException.</p>
      *
      * <p>This method is idempotent: multiple calls to {@code close()} have no additional effect, even if the first
-     * close fails. The underlying stream is closed once, and further writes and flushes are rejected.
+     * close fails. The underlying stream is closed once, and further writes and flushes are rejected.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

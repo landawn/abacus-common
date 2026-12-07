@@ -24,17 +24,18 @@ import com.landawn.abacus.annotation.Internal;
 
 /**
  * Utility class providing access to Android-specific executors or fallback executors
- * for non-Android environments.
+ * when Android's {@code AsyncTask} executors are unavailable.
  *
  * <p>This class automatically detects whether it is running on Android and provides
  * access to Android's {@code AsyncTask} executors if available. On non-Android platforms,
- * it provides equivalent fallback executors using standard Java concurrency utilities:
- * a single-threaded executor for serial execution and a fixed-size thread pool
- * (sized to {@link IOUtil#CPU_CORES CPU_CORES}) for parallel execution. The fallback
- * executors use daemon worker threads so that idle framework executors do not keep an
- * otherwise-finished JVM alive.</p>
+ * or on Android platforms where {@code android.os.AsyncTask} or its {@code SERIAL_EXECUTOR} /
+ * {@code THREAD_POOL_EXECUTOR} fields are unavailable or {@code null}, it provides equivalent
+ * fallback executors using standard Java concurrency utilities: a single-threaded executor for
+ * serial execution and a fixed-size thread pool (sized to {@link IOUtil#CPU_CORES CPU_CORES})
+ * for parallel execution. The fallback executors use daemon worker threads so that idle
+ * framework executors do not keep an otherwise-finished JVM alive.</p>
  *
- * <p>On non-Android platforms a JVM shutdown hook is registered to gracefully
+ * <p>When fallback executors are created, a JVM shutdown hook is registered to gracefully
  * terminate the created executors on JVM exit. If this class is first initialized during
  * JVM shutdown, registration is no longer possible and the daemon executors remain usable
  * without a hook. A shutdown hook submitting work must await it before returning, since
@@ -50,63 +51,69 @@ public final class AndroidUtil {
 
     private static final Executor TP_EXECUTOR;
 
-    /**
-     * Wraps a single default factory instead of creating one per thread: every
-     * {@link Executors#defaultThreadFactory()} call allocates a fresh factory that takes the next
-     * JVM-wide pool number and starts its own thread counter, which would name every worker
-     * {@code pool-N-thread-1} under a different {@code N} and shift the names of unrelated pools.
-     */
-    private static final ThreadFactory DAEMON_THREAD_FACTORY = new ThreadFactory() {
-        private final ThreadFactory delegate = Executors.defaultThreadFactory();
-
-        @Override
-        public Thread newThread(final Runnable runnable) {
-            final Thread thread = delegate.newThread(runnable);
-            thread.setDaemon(true);
-            return thread;
-        }
-    };
-
     static {
+        Executor serial = null;
+        Executor tp = null;
+
         if (IOUtil.IS_PLATFORM_ANDROID) {
-            Class<?> asyncTaskClass;
             try {
-                asyncTaskClass = Class.forName("android.os.AsyncTask");
-                SERIAL_EXECUTOR = (Executor) asyncTaskClass.getField("SERIAL_EXECUTOR").get(null); // android.os.AsyncTask.SERIAL_EXECUTOR;
-                TP_EXECUTOR = (Executor) asyncTaskClass.getField("THREAD_POOL_EXECUTOR").get(null); // android.os.AsyncTask.THREAD_POOL_EXECUTOR;
-            } catch (ClassNotFoundException | IllegalArgumentException | IllegalAccessException | NoSuchFieldException | SecurityException e) {
-                throw ExceptionUtil.toRuntimeException(e, true);
+                final Class<?> asyncTaskClass = Class.forName("android.os.AsyncTask");
+                serial = (Executor) asyncTaskClass.getField("SERIAL_EXECUTOR").get(null); // android.os.AsyncTask.SERIAL_EXECUTOR;
+                tp = (Executor) asyncTaskClass.getField("THREAD_POOL_EXECUTOR").get(null); // android.os.AsyncTask.THREAD_POOL_EXECUTOR;
+            } catch (final ClassNotFoundException | IllegalArgumentException | IllegalAccessException | NoSuchFieldException | SecurityException ignored) {
+                // Fall back to standard daemon executors if android.os.AsyncTask is unavailable.
             }
+        }
+
+        if (serial != null && tp != null) {
+            SERIAL_EXECUTOR = serial;
+            TP_EXECUTOR = tp;
         } else {
-            final ExecutorService serialExecutor = Executors.newSingleThreadExecutor(DAEMON_THREAD_FACTORY);
-            final ExecutorService tpExecutor = Executors.newFixedThreadPool(IOUtil.CPU_CORES, DAEMON_THREAD_FACTORY);
+            // Wrap a single default factory instead of creating one per thread: every
+            // Executors.defaultThreadFactory() call allocates a fresh factory that takes the next
+            // JVM-wide pool number and starts its own thread counter, which would name every worker
+            // pool-N-thread-1 under a different N and shift the names of unrelated pools.
+            final ThreadFactory daemonThreadFactory = new ThreadFactory() {
+                private final ThreadFactory delegate = Executors.defaultThreadFactory();
+
+                @Override
+                public Thread newThread(final Runnable runnable) {
+                    final Thread thread = delegate.newThread(runnable);
+                    thread.setDaemon(true);
+                    return thread;
+                }
+            };
+            final ExecutorService serialExecutor = Executors.newSingleThreadExecutor(daemonThreadFactory);
+            final ExecutorService tpExecutor = Executors.newFixedThreadPool(Math.max(1, IOUtil.CPU_CORES), daemonThreadFactory);
 
             SERIAL_EXECUTOR = serialExecutor;
             TP_EXECUTOR = tpExecutor;
 
             final Thread shutdownHook = new Thread(() -> {
-                if (serialExecutor != null) {
-                    serialExecutor.shutdown();
-                    try {
-                        if (!serialExecutor.awaitTermination(5, TimeUnit.SECONDS)) {
-                            serialExecutor.shutdownNow();
-                        }
-                    } catch (final InterruptedException e) {
-                        Thread.currentThread().interrupt();
+                serialExecutor.shutdown();
+                tpExecutor.shutdown();
+
+                boolean interrupted = false;
+                try {
+                    if (!serialExecutor.awaitTermination(5, TimeUnit.SECONDS)) {
                         serialExecutor.shutdownNow();
                     }
+                } catch (final InterruptedException e) {
+                    interrupted = true;
+                    serialExecutor.shutdownNow();
                 }
 
-                if (tpExecutor != null) {
-                    tpExecutor.shutdown();
-                    try {
-                        if (!tpExecutor.awaitTermination(5, TimeUnit.SECONDS)) {
-                            tpExecutor.shutdownNow();
-                        }
-                    } catch (final InterruptedException e) {
-                        Thread.currentThread().interrupt();
+                try {
+                    if (interrupted || !tpExecutor.awaitTermination(5, TimeUnit.SECONDS)) {
                         tpExecutor.shutdownNow();
                     }
+                } catch (final InterruptedException e) {
+                    interrupted = true;
+                    tpExecutor.shutdownNow();
+                }
+
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
                 }
             });
 
@@ -129,8 +136,10 @@ public final class AndroidUtil {
     /**
      * Returns a serial executor that executes tasks one at a time in serial order.
      *
-     * <p>On Android platforms, this returns {@code AsyncTask.SERIAL_EXECUTOR}.
-     * On non-Android platforms, this returns a single-threaded executor whose worker is a daemon thread.</p>
+     * <p>On Android platforms where {@code android.os.AsyncTask} and its executor fields are available,
+     * this returns {@code AsyncTask.SERIAL_EXECUTOR}. Otherwise (on non-Android platforms, or on Android
+     * when {@code AsyncTask} is unavailable), this returns a single-threaded fallback executor whose
+     * worker is a daemon thread.</p>
      *
      * <p>This executor is useful when tasks must be executed sequentially and
      * thread safety is a concern.</p>
@@ -153,9 +162,10 @@ public final class AndroidUtil {
     /**
      * Returns a thread pool executor suitable for parallel task execution.
      *
-     * <p>On Android platforms, this returns {@code AsyncTask.THREAD_POOL_EXECUTOR}.
-     * On non-Android platforms, this returns a fixed thread pool with size equal
-     * to the number of available CPU cores and whose workers are daemon threads.</p>
+     * <p>On Android platforms where {@code android.os.AsyncTask} and its executor fields are available,
+     * this returns {@code AsyncTask.THREAD_POOL_EXECUTOR}. Otherwise (on non-Android platforms, or on
+     * Android when {@code AsyncTask} is unavailable), this returns a fixed-size fallback thread pool
+     * with one daemon worker thread per available CPU core ({@code IOUtil.CPU_CORES}), and at least one thread.</p>
      *
      * <p>This executor is suitable for CPU-bound parallel tasks that can benefit
      * from multi-core execution.</p>

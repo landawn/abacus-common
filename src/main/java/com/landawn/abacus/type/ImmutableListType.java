@@ -205,7 +205,7 @@ public class ImmutableListType<E> extends AbstractType<ImmutableList<E>> {
      * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
      * @param str the string to parse; may be {@code null} or blank
-     * @return a new {@link ImmutableList} containing the parsed elements,
+     * @return an {@link ImmutableList} containing the parsed elements (the shared empty instance for {@code "[]"}),
      *         or {@code null} if {@code str} is {@code null} or blank
      * @throws RuntimeException if parsing the array or converting a contained value using the declared element type fails.
      * @see #valueOf(Object)
@@ -214,6 +214,10 @@ public class ImmutableListType<E> extends AbstractType<ImmutableList<E>> {
     @MayReturnNull
     @Override
     public ImmutableList<E> valueOf(final String str) throws RuntimeException {
+        if (STR_FOR_EMPTY_ARRAY.equals(str)) {
+            return ImmutableList.empty();
+        }
+
         final List<E> list = listType.valueOf(str);
 
         return list == null ? null : ImmutableList.wrap(list);

@@ -14,6 +14,9 @@
 
 package com.landawn.abacus.exception;
 
+import java.io.IOException;
+import java.io.InvalidObjectException;
+import java.io.ObjectInputStream;
 import java.io.Serial;
 
 /**
@@ -131,5 +134,21 @@ public class UncheckedInterruptedException extends UncheckedException {
     @Override
     public synchronized InterruptedException getCause() {
         return (InterruptedException) super.getCause();
+    }
+
+    /**
+     * Deserializes this exception and validates that its wrapped cause is an {@link InterruptedException}.
+     *
+     * @param in the stream from which to read this exception
+     * @throws IOException if an I/O error occurs or the deserialized cause is not an {@link InterruptedException}
+     * @throws ClassNotFoundException if the class of a serialized object cannot be found
+     */
+    @Serial
+    private void readObject(final ObjectInputStream in) throws IOException, ClassNotFoundException {
+        in.defaultReadObject();
+
+        if (!(super.getCause() instanceof InterruptedException)) {
+            throw new InvalidObjectException("Cause must be an InterruptedException");
+        }
     }
 }

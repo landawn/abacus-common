@@ -29,6 +29,14 @@ import java.io.Serial;
  * MutableShort instance concurrently, and at least one thread modifies it, external
  * synchronization is required.</p>
  *
+ * <p><strong>Note:</strong> This class has value-based {@code equals}/{@code hashCode} but is
+ * mutable. Do not mutate an instance while it is in use as a key in a hash-based collection or as
+ * an element of a hash set; changing the value can make the entry unreachable in its current
+ * bucket.</p>
+ *
+ * <p>Arithmetic methods use standard Java {@code short} narrowing conversions; overflow and
+ * underflow wrap around rather than throwing.</p>
+ *
  * <p><b>Note:</b> {@code byteValue()} is inherited from {@link Number} and performs a narrowing
  * primitive conversion {@code (byte) intValue()}. For wrapped values outside the range
  * {@code [-128, 127]} the high-order bits are silently discarded, consistent with
@@ -46,7 +54,6 @@ import java.io.Serial;
  *
  * <p>Note: This class is adapted from Apache Commons Lang.</p>
  *
- * @version $Id: MutableShort.java 1669791 2015-03-28 15:22:59Z britter $
  * @see Short
  * @see Number
  * @see Comparable
@@ -196,7 +203,7 @@ public final class MutableShort extends Number implements Comparable<MutableShor
      */
     public short setAndGet(final short newValue) {
         this.value = newValue;
-        return this.value;
+        return newValue;
     }
 
     /**
@@ -534,19 +541,21 @@ public final class MutableShort extends Number implements Comparable<MutableShor
      */
     @Override
     public boolean equals(final Object obj) {
-        if (obj instanceof MutableShort) {
-            return value == ((MutableShort) obj).value;
-        }
-        return false;
+        return obj instanceof MutableShort other && value == other.value;
     }
 
     /**
      * Returns a hash code for this MutableShort.
-     * The hash code is equal to the short value (widened to int).
+     * The hash code is computed using {@link Short#hashCode(short)} (equal to the wrapped
+     * {@code short} value widened to {@code int}).
+     *
+     * <p>Note, however, that the value is mutable: do not mutate an instance while it is in use as a
+     * key in a hash-based collection, because changing the value can make the entry unreachable in
+     * its current bucket (see {@link Mutable}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MutableShort num = MutableShort.of((short)42);
+     * MutableShort num = MutableShort.of((short) 42);
      * int hash = num.hashCode();   // returns 42
      * }</pre>
      *
@@ -554,7 +563,7 @@ public final class MutableShort extends Number implements Comparable<MutableShor
      */
     @Override
     public int hashCode() {
-        return value;
+        return Short.hashCode(value);
     }
 
     //-----------------------------------------------------------------------

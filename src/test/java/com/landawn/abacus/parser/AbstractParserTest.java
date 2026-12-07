@@ -573,4 +573,170 @@ public abstract class AbstractParserTest extends AbstractTest {
         // No type attribute: there is no failure to report as the cause.
         org.junit.jupiter.api.Assertions.assertNull(assertThrows(ParsingException.class, () -> AbstractParser.newPropInstance(null, null)).getCause());
     }
+
+    public enum PrimaryEnumMapKey {
+        RED, GREEN
+    }
+
+    public enum SecondaryEnumMapKey {
+        CYAN, MAGENTA
+    }
+
+    public static class PrimaryColorEnumMap extends java.util.EnumMap<PrimaryEnumMapKey, String> {
+        private static final long serialVersionUID = 1L;
+
+        public PrimaryColorEnumMap() {
+            super(PrimaryEnumMapKey.class);
+        }
+    }
+
+    public static class ConcreteSubColorEnumMap extends PrimaryColorEnumMap {
+        private static final long serialVersionUID = 1L;
+
+        public ConcreteSubColorEnumMap() {
+            super();
+        }
+    }
+
+    public static class GenericMidEnumMap<K extends Enum<K>> extends java.util.EnumMap<K, String> {
+        private static final long serialVersionUID = 1L;
+
+        public GenericMidEnumMap(final Class<K> keyType) {
+            super(keyType);
+        }
+    }
+
+    public static class ConcreteFromGenericMidEnumMap extends GenericMidEnumMap<PrimaryEnumMapKey> {
+        private static final long serialVersionUID = 1L;
+
+        public ConcreteFromGenericMidEnumMap() {
+            super(PrimaryEnumMapKey.class);
+        }
+    }
+
+    public static class SubConcreteFromGenericMidEnumMap extends ConcreteFromGenericMidEnumMap {
+        private static final long serialVersionUID = 1L;
+
+        public SubConcreteFromGenericMidEnumMap() {
+            super();
+        }
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public static class RawEnumMapSubclass extends java.util.EnumMap {
+        private static final long serialVersionUID = 1L;
+
+        public RawEnumMapSubclass() {
+            super(PrimaryEnumMapKey.class);
+        }
+    }
+
+    @Test
+    public void testNewEnumMapDetectsKeyMismatchThroughConcreteSubclassHierarchy() {
+        // Matching key enum succeeds for multi-level concrete subclasses of EnumMap subclasses.
+        final Map<?, ?> subMap = AbstractParser.newEnumMap(ConcreteSubColorEnumMap.class, Type.of(PrimaryEnumMapKey.class), JsonDeserConfig.class);
+        assertTrue(subMap instanceof ConcreteSubColorEnumMap);
+
+        final Map<?, ?> genericSubMap = AbstractParser.newEnumMap(SubConcreteFromGenericMidEnumMap.class, Type.of(PrimaryEnumMapKey.class),
+                JsonDeserConfig.class);
+        assertTrue(genericSubMap instanceof SubConcreteFromGenericMidEnumMap);
+
+        // Mismatched key enum must be detected by walking past non-parameterized concrete intermediate superclasses.
+        final ParsingException ex1 = assertThrows(ParsingException.class,
+                () -> AbstractParser.newEnumMap(ConcreteSubColorEnumMap.class, Type.of(SecondaryEnumMapKey.class), JsonDeserConfig.class));
+        assertTrue(ex1.getMessage().contains(PrimaryEnumMapKey.class.getName()), ex1.getMessage());
+
+        final ParsingException ex2 = assertThrows(ParsingException.class,
+                () -> AbstractParser.newEnumMap(SubConcreteFromGenericMidEnumMap.class, Type.of(SecondaryEnumMapKey.class), JsonDeserConfig.class));
+        assertTrue(ex2.getMessage().contains(PrimaryEnumMapKey.class.getName()), ex2.getMessage());
+
+        // Raw EnumMap subclass has no declared key class, so construction still succeeds for enum keys.
+        final Map<Object, Object> rawMap = AbstractParser.newEnumMap(RawEnumMapSubclass.class, Type.of(PrimaryEnumMapKey.class), JsonDeserConfig.class);
+        assertTrue(rawMap instanceof RawEnumMapSubclass);
+    }
+
+    static class SwappedGenericEnumMap<V, K extends Enum<K>> extends java.util.EnumMap<K, V> {
+        private static final long serialVersionUID = 1L;
+
+        public SwappedGenericEnumMap(final Class<K> keyType) {
+            super(keyType);
+        }
+    }
+
+    static class ShadowedKeyEnumMap<K extends Enum<K>, V> extends SwappedGenericEnumMap<V, K> {
+        private static final long serialVersionUID = 1L;
+
+        public ShadowedKeyEnumMap(final Class<K> keyType) {
+            super(keyType);
+        }
+    }
+
+    static class BoundShadowedEnumMap extends ShadowedKeyEnumMap<PrimaryEnumMapKey, String> {
+        private static final long serialVersionUID = 1L;
+
+        public BoundShadowedEnumMap() {
+            super(PrimaryEnumMapKey.class);
+        }
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    static class EnclosingGenericEnumMap<K extends Enum<K>> extends java.util.EnumMap<K, String> {
+        private static final long serialVersionUID = 1L;
+
+        public EnclosingGenericEnumMap() {
+            super((Class) PrimaryEnumMapKey.class);
+        }
+
+        // An inner class extending its enclosing generic class with the enclosing K: the walk binds K to K itself.
+        class SelfBoundInnerEnumMap extends EnclosingGenericEnumMap<K> {
+            private static final long serialVersionUID = 1L;
+        }
+    }
+
+    // SEPARATE_THREAD: the old key-class walk spun forever on the self-binding K -> K, so a same-thread timeout
+    // would never fire.
+    @Test
+    @org.junit.jupiter.api.Timeout(value = 10, unit = java.util.concurrent.TimeUnit.SECONDS, threadMode = org.junit.jupiter.api.Timeout.ThreadMode.SEPARATE_THREAD)
+    public void testNewEnumMap_shadowedTypeVariablesDoNotLoop() {
+        final Map<?, ?> map = AbstractParser.newEnumMap(BoundShadowedEnumMap.class, Type.of(PrimaryEnumMapKey.class), JsonDeserConfig.class);
+        assertTrue(map instanceof BoundShadowedEnumMap);
+
+        assertThrows(ParsingException.class,
+                () -> AbstractParser.newEnumMap(BoundShadowedEnumMap.class, Type.of(SecondaryEnumMapKey.class), JsonDeserConfig.class));
+
+        // The declared key is the unresolved type variable K, so no key enum is known and no mismatch is reported.
+        final Map<?, ?> inner = AbstractParser.newEnumMap(EnclosingGenericEnumMap.SelfBoundInnerEnumMap.class, Type.of(SecondaryEnumMapKey.class),
+                JsonDeserConfig.class);
+        assertTrue(inner instanceof EnclosingGenericEnumMap.SelfBoundInnerEnumMap);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testCollectionCreatorAndConverter_copyOnWriteArraySet() {
+        final var pair = AbstractParser.collectionCreatorAndConverter(java.util.concurrent.CopyOnWriteArraySet.class, true);
+        assertNotNull(pair);
+        assertNull(AbstractParser.collectionCreatorAndConverter(java.util.concurrent.CopyOnWriteArraySet.class, false));
+
+        final Collection<Object> staging = (Collection<Object>) pair._1.apply(java.util.concurrent.CopyOnWriteArraySet.class);
+        assertFalse(staging instanceof java.util.concurrent.CopyOnWriteArraySet);
+        staging.add("a");
+        staging.add("b");
+        staging.add("a");
+
+        final Object converted = pair._2.apply(staging);
+        assertTrue(converted instanceof java.util.concurrent.CopyOnWriteArraySet);
+        assertEquals(Set.of("a", "b"), converted);
+    }
+
+    @Test
+    public void testCollectionToArray_fastPathAndMismatchFallback() {
+        final String[] strings = AbstractParser.collectionToArray(List.of("a", "b"), Type.of(String[].class));
+        assertArrayEquals(new String[] { "a", "b" }, strings);
+
+        final Number[] numbers = AbstractParser.collectionToArray(Arrays.asList(1, 2L, null), Type.of(Number[].class));
+        assertArrayEquals(new Number[] { 1, 2L, null }, numbers);
+
+        // Incompatible element fails cleanly with ParsingException (wrapping ArrayStoreException).
+        assertThrows(ParsingException.class, () -> AbstractParser.collectionToArray(List.of("10", "20"), Type.of(Integer[].class)));
+    }
 }

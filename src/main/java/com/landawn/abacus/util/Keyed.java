@@ -211,7 +211,7 @@ public sealed class Keyed<K, T> implements Immutable permits IndexedKeyed {
             return true;
         }
 
-        if (obj != null && this.getClass().equals(obj.getClass())) {
+        if (obj != null && this.getClass() == obj.getClass()) {
             return N.equals(((Keyed<?, ?>) obj).key, key);
         }
 

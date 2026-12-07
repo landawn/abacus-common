@@ -22,6 +22,13 @@ import com.landawn.abacus.annotation.Beta;
  * A conservative classification of a collection or map based on its implementation, without trial mutations.
  * This classification does not describe deep immutability, thread safety, or ownership of backing storage.
  *
+ * <p><b>Usage Examples:</b></p>
+ * <pre>{@code
+ * Mutability m1 = N.mutabilityOf(List.of("a", "b"));       // KNOWN_UNMODIFIABLE
+ * Mutability m2 = N.mutabilityOf(new ArrayList<>());       // KNOWN_MUTABLE
+ * Mutability m3 = N.mutabilityOf(Arrays.asList("a", "b")); // UNKNOWN
+ * }</pre>
+ *
  * @see N#mutabilityOf(java.util.Collection)
  * @see N#mutabilityOf(java.util.Map)
  */

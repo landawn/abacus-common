@@ -188,7 +188,10 @@ public class StreamBaseVerify20261027G145Test extends TestBase {
                 return null;
             });
             assertDoesNotThrow(() -> untraversed.close(), variant);
-            assertEquals(1, calls.get(), variant);
+            // deep review 2026-11-30 (round 5, S-11): closing an untraversed Stream.defer (and EntryStream.defer, which is
+            // built on it) no longer calls the supplier, as Seq.defer; round 6 (primitive defer): nor do the primitive
+            // defer factories, which until then called it once.
+            assertEquals(0, calls.get(), variant);
         }
     }
 
@@ -248,8 +251,10 @@ public class StreamBaseVerify20261027G145Test extends TestBase {
             deferred.close();
             traverser.join();
 
-            assertEquals(1, calls.get());
-            assertEquals(1, closes.get());
+            // deep review 2026-11-30 (round 5, S-11): when the close wins the race the supplier is not called at all any
+            // more (it used to be called by the close); whatever was supplied is still closed exactly once.
+            assertTrue(calls.get() <= 1, "supplier calls: " + calls.get());
+            assertEquals(calls.get(), closes.get());
         }
     }
 

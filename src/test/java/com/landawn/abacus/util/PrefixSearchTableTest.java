@@ -404,4 +404,72 @@ public class PrefixSearchTableTest extends TestBase {
             }
         }
     }
+
+    @Test
+    public void testAddAndLookupUseConsistentSnapshotOnConcurrentlyChangingList() {
+        // Simulates a list whose size() reports 2 before shrinking to empty or growing to 3 at snapshot time.
+        final List<String> shrinkingKey = new java.util.AbstractList<>() {
+            @Override
+            public String get(int index) {
+                throw new IndexOutOfBoundsException();
+            }
+
+            @Override
+            public int size() {
+                return 2;
+            }
+
+            @Override
+            public Object[] toArray() {
+                return new Object[0];
+            }
+        };
+
+        PrefixSearchTable.Builder<String, String> builder = PrefixSearchTable.builder();
+        assertThrows(IllegalArgumentException.class, () -> builder.add(shrinkingKey, "val"));
+        assertEquals("{}", builder.build().toString());
+
+        PrefixSearchTable<String, String> table = PrefixSearchTable.<String, String> builder().add(List.of("a"), "v").build();
+        assertThrows(IllegalArgumentException.class, () -> table.get(shrinkingKey));
+        assertThrows(IllegalArgumentException.class, () -> table.getAll(shrinkingKey));
+
+        final List<String> growingKey = new java.util.AbstractList<>() {
+            @Override
+            public String get(int index) {
+                return List.of("a", "b", "c").get(index);
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+
+            @Override
+            public Object[] toArray() {
+                return new Object[] { "a", "b", "c" };
+            }
+        };
+
+        PrefixSearchTable<String, String> grown = PrefixSearchTable.<String, String> builder().add(growingKey, "full").build();
+        assertTrue(grown.get(List.of("a")).isEmpty());
+        assertEquals("full", grown.get(List.of("a", "b", "c")).get());
+    }
+
+    @Test
+    public void testEmptyStringElementAndToBuilderIndependence() {
+        PrefixSearchTable<String, String> original = PrefixSearchTable.<String, String> builder()
+                .addAll(null)
+                .add(List.of(""), "emptyElement")
+                .add(List.of("", "x"), "extended")
+                .build();
+
+        assertEquals("emptyElement", original.get(List.of("")).get());
+        assertEquals("extended", original.get(List.of("", "x", "y")).get());
+
+        PrefixSearchTable<String, String> extended = original.toBuilder().add(List.of("", "x", "y"), "deeper").build();
+
+        assertEquals("extended", original.get(List.of("", "x", "y")).get());
+        assertEquals("deeper", extended.get(List.of("", "x", "y")).get());
+        assertTrue(original instanceof Immutable);
+    }
 }

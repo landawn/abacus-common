@@ -52,9 +52,9 @@ import com.landawn.abacus.util.stream.CharStream;
  * character storage. The implementation uses a compact char array as the underlying storage
  * mechanism, providing direct primitive access without wrapper object allocation.</p>
  *
- * <p><b>Key Features:</b>
+ * <p><b>Key Features:</b></p>
  * <ul>
- *   <li><b>Zero-Boxing Overhead:</b> Direct char primitive storage without Character wrapper allocation</li>
+ *   <li><b>Primitive Storage:</b> Direct char storage; operations returning or backed by {@link java.util.Set Set}, {@link Multiset}, or {@link java.util.Collection Collection} may box values</li>
  *   <li><b>Memory Efficiency:</b> Compact char array storage with minimal memory overhead</li>
  *   <li><b>UTF-16 Storage:</b> Stores Java {@code char} code units; supplementary characters occupy two entries</li>
  *   <li><b>High Performance:</b> Optimized algorithms for character-specific operations</li>
@@ -66,7 +66,7 @@ import com.landawn.abacus.util.stream.CharStream;
  *   <li><b>String Integration:</b> Construction from {@code String#toCharArray()} and bracketed text representation</li>
  * </ul>
  *
- * <p><b>Common Use Cases:</b>
+ * <p><b>Common Use Cases:</b></p>
  * <ul>
  *   <li><b>Text Processing:</b> Document parsing, text analysis, natural language processing</li>
  *   <li><b>String Building:</b> Efficient string construction, character buffer management</li>
@@ -124,7 +124,7 @@ import com.landawn.abacus.util.stream.CharStream;
  * String sentence = builder.toString();   // Bracketed form: "[T, h, e,  , q, u, i, c, k, ...]"
  * }</pre>
  *
- * <p><b>Performance Characteristics:</b>
+ * <p><b>Performance Characteristics:</b></p>
  * <ul>
  *   <li><b>Element Access:</b> O(1) for get/set operations by index</li>
  *   <li><b>Insertion:</b> O(1) amortized for append, O(n) for middle insertion</li>
@@ -132,10 +132,10 @@ import com.landawn.abacus.util.stream.CharStream;
  *   <li><b>Search:</b> O(n) for contains/indexOf, O(log n) for binary search on sorted data</li>
  *   <li><b>Sorting:</b> O(n log n) using optimized primitive sorting algorithms</li>
  *   <li><b>Array and Text Representation:</b> O(n) conversion to a char array or bracketed string</li>
- *   <li><b>Set Operations:</b> O(n) to O(n²) depending on algorithm selection and data size</li>
+ *   <li><b>Set Operations:</b> O(n + m) using hash-set or 65,536-bit presence bit-set lookups when beneficial, or O(n * m) for tiny inputs</li>
  * </ul>
  *
- * <p><b>Memory Efficiency:</b>
+ * <p><b>Memory Efficiency:</b></p>
  * <ul>
  *   <li><b>Storage:</b> Each array slot stores a 16-bit code unit, plus normal list and array overhead</li>
  *   <li><b>vs List&lt;Character&gt;:</b> Avoids per-element references and boxing; savings depend on the JVM and values</li>
@@ -145,7 +145,7 @@ import com.landawn.abacus.util.stream.CharStream;
  *   <li><b>Maximum Size:</b> Limited by {@code MAX_ARRAY_SIZE} (typically Integer.MAX_VALUE - 8)</li>
  * </ul>
  *
- * <p><b>Character-Specific Operations:</b>
+ * <p><b>Character-Specific Operations:</b></p>
  * <ul>
  *   <li><b>Range Generation:</b> {@code range()}, {@code rangeClosed()} for character sequences</li>
  *   <li><b>Text Representation:</b> {@code toString()} returns the list-style bracketed representation</li>
@@ -154,7 +154,7 @@ import com.landawn.abacus.util.stream.CharStream;
  *   <li><b>Searching:</b> Linear and binary search for individual {@code char} values</li>
  * </ul>
  *
- * <p><b>Factory Methods:</b>
+ * <p><b>Factory Methods:</b></p>
  * <ul>
  *   <li><b>{@code of(char...)}:</b> Create from varargs array</li>
  *   <li><b>{@code copyOf(char[])}:</b> Create defensive copy of array</li>
@@ -164,7 +164,7 @@ import com.landawn.abacus.util.stream.CharStream;
  *   <li><b>{@code random(int)}:</b> Create with random characters</li>
  * </ul>
  *
- * <p><b>Conversion Methods:</b>
+ * <p><b>Conversion Methods:</b></p>
  * <ul>
  *   <li><b>{@code toArray()}:</b> Convert to primitive char array</li>
  *   <li><b>{@code toString()}:</b> Produce a bracketed list representation</li>
@@ -172,7 +172,7 @@ import com.landawn.abacus.util.stream.CharStream;
  *   <li><b>{@code stream()}:</b> Convert to CharStream for functional processing</li>
  * </ul>
  *
- * <p><b>Deque-like Operations:</b>
+ * <p><b>Deque-like Operations:</b></p>
  * <ul>
  *   <li><b>{@code addFirst(char)}:</b> Insert at beginning (O(n) operation)</li>
  *   <li><b>{@code addLast(char)}:</b> Insert at end (O(1) amortized)</li>
@@ -182,7 +182,7 @@ import com.landawn.abacus.util.stream.CharStream;
  *   <li><b>{@code getLast()}:</b> Access last character (O(1) operation)</li>
  * </ul>
  *
- * <p><b>Thread Safety:</b>
+ * <p><b>Thread Safety:</b></p>
  * <ul>
  *   <li><b>Not Thread-Safe:</b> This implementation is not synchronized</li>
  *   <li><b>External Synchronization:</b> Required for concurrent access</li>
@@ -190,7 +190,7 @@ import com.landawn.abacus.util.stream.CharStream;
  *   <li><b>Read-Only Access:</b> Concurrent reads require safe publication and no concurrent mutation, including through a shared backing array</li>
  * </ul>
  *
- * <p><b>Capacity Management:</b>
+ * <p><b>Capacity Management:</b></p>
  * <ul>
  *   <li><b>Initial Capacity:</b> The no-argument constructor starts with shared zero-length storage;
  *       first growth allocates at least 10 elements</li>
@@ -199,7 +199,7 @@ import com.landawn.abacus.util.stream.CharStream;
  *   <li><b>Trimming:</b> {@code trimToSize()} to reduce memory footprint</li>
  * </ul>
  *
- * <p><b>Error Handling:</b>
+ * <p><b>Error Handling:</b></p>
  * <ul>
  *   <li><b>IndexOutOfBoundsException:</b> For invalid index access</li>
  *   <li><b>NoSuchElementException:</b> For operations on empty lists</li>
@@ -207,7 +207,7 @@ import com.landawn.abacus.util.stream.CharStream;
  *   <li><b>OutOfMemoryError:</b> When capacity exceeds available memory</li>
  * </ul>
  *
- * <p><b>Serialization Support:</b>
+ * <p><b>Serialization Support:</b></p>
  * <ul>
  *   <li><b>Serializable:</b> Implements {@link java.io.Serializable}</li>
  *   <li><b>Version Compatibility:</b> Stable serialVersionUID for version compatibility</li>
@@ -217,7 +217,7 @@ import com.landawn.abacus.util.stream.CharStream;
  *   <li><b>Cross-Platform:</b> Platform-independent serialized format</li>
  * </ul>
  *
- * <p><b>Integration with Collections Framework:</b>
+ * <p><b>Integration with Collections Framework:</b></p>
  * <ul>
  *   <li><b>RandomAccess:</b> Indicates efficient random access capabilities</li>
  *   <li><b>Collection Compatibility:</b> Seamless conversion to standard collections</li>
@@ -225,7 +225,7 @@ import com.landawn.abacus.util.stream.CharStream;
  *   <li><b>Stream API:</b> Full integration with CharStream for functional processing</li>
  * </ul>
  *
- * <p><b>Text Processing Operations:</b>
+ * <p><b>Text Processing Operations:</b></p>
  * <ul>
  *   <li><b>Character Counting:</b> {@code frequency()} for frequency analysis</li>
  *   <li><b>Case Analysis:</b> Integration with Character.isUpperCase(), isLowerCase()</li>
@@ -233,7 +233,7 @@ import com.landawn.abacus.util.stream.CharStream;
  *   <li><b>Duplicate Detection:</b> {@code containsDuplicates()}, {@code removeDuplicates()}</li>
  * </ul>
  *
- * <p><b>Comparison with Alternatives:</b>
+ * <p><b>Comparison with Alternatives:</b></p>
  * <ul>
  *   <li><b>vs List&lt;Character&gt;:</b> Direct primitive storage and access without per-element references</li>
  *   <li><b>vs char[]:</b> Dynamic sizing, rich API, set operations, text functions</li>
@@ -241,7 +241,7 @@ import com.landawn.abacus.util.stream.CharStream;
  *   <li><b>vs StringBuilder:</b> Primitive operations, set operations, statistical functions</li>
  * </ul>
  *
- * <p><b>Best Practices:</b>
+ * <p><b>Best Practices:</b></p>
  * <ul>
  *   <li>Use {@code CharList} for mutable character sequences requiring set operations</li>
  *   <li>Specify initial capacity for known text sizes to avoid resizing</li>
@@ -251,7 +251,7 @@ import com.landawn.abacus.util.stream.CharStream;
  *   <li>Sort character data before using binary search operations</li>
  * </ul>
  *
- * <p><b>Performance Tips:</b>
+ * <p><b>Performance Tips:</b></p>
  * <ul>
  *   <li>Pre-size lists with known capacity using the {@code CharList(int)} constructor</li>
  *   <li>Use {@code addLast()} instead of {@code addFirst()} for better performance</li>
@@ -260,7 +260,7 @@ import com.landawn.abacus.util.stream.CharStream;
  *   <li>Consider {@code StringBuilder} for simple string building without set operations</li>
  * </ul>
  *
- * <p><b>Common Patterns:</b>
+ * <p><b>Common Patterns:</b></p>
  * <ul>
  *   <li><b>Text Building:</b> {@code CharList buffer = new CharList(expectedLength);}</li>
  *   <li><b>Character Analysis:</b> {@code CharList chars = CharList.of(text.toCharArray());}</li>
@@ -268,7 +268,7 @@ import com.landawn.abacus.util.stream.CharStream;
  *   <li><b>Character Filtering:</b> {@code CharList filtered = CharList.of('a', '1', 'b').stream().filter(Character::isLetter).toCharList();}</li>
  * </ul>
  *
- * <p><b>Related Classes:</b>
+ * <p><b>Related Classes:</b></p>
  * <ul>
  *   <li><b>{@link PrimitiveList}:</b> Abstract base class for all primitive list types</li>
  *   <li><b>{@link String}:</b> Immutable character sequence</li>
@@ -304,7 +304,7 @@ import com.landawn.abacus.util.stream.CharStream;
  * result.addAll("Processed: ".toCharArray());
  * result.addAll(lowercase);
  * result.add('!');
- * String processed = result.toString();
+ * String processed = new String(result.toArray());
  *
  * // Pattern matching
  * CharList vowels = CharList.of("aeiou".toCharArray());
@@ -334,8 +334,9 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
     static final int BOUND = Character.MAX_VALUE + 1;
 
     /**
-     * Above this many elements, value-membership work uses a fixed 8 KB bit set over all {@link #BOUND} char values
-     * instead of a boxed hash set (the bit set's fixed allocation costs more than a hash set for tiny inputs).
+     * When the set side of value-membership work has more than this many elements (or the probed side more than four
+     * times as many), it uses a fixed 8 KB bit set over all {@link #BOUND} char values instead of a primitive
+     * {@code N.IntKeySet} hash set (the bit set's fixed allocation costs more than a hash set for tiny inputs).
      */
     private static final int BIT_SET_THRESHOLD = 64;
 
@@ -344,6 +345,13 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
      * instead of a boxed {@link Multiset}.
      */
     private static final int COUNT_TABLE_THRESHOLD = 1024;
+
+    /**
+     * The supplier {@link #toMultiset()} and {@link #toMultiset(int, int)} use (via {@link #createMultisetSupplier()}): one
+     * shared instance, so {@code toMultiset(int, int, IntFunction)} can recognise it and fill the multiset from batched
+     * counts. Caps the expected size at the {@link #BOUND} distinct values.
+     */
+    private static final IntFunction<Multiset<Object>> DEFAULT_MULTISET_SUPPLIER = size -> N.newMultiset(Math.min(size, BOUND));
 
     /**
      * Above this many elements in the probed list, occurrence counting uses the same table even when the counted operand is
@@ -547,7 +555,7 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
     /**
      * Creates a CharList containing a sequence of char values from startInclusive (inclusive) to endExclusive (exclusive).
      *
-     * <p>For example, {@code range('a', 'd')} returns a list containing ['a', 'b', 'c'].
+     * <p>For example, {@code range('a', 'd')} returns a list containing ['a', 'b', 'c'].</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -568,7 +576,7 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
      * Creates a CharList containing a sequence of char values from startInclusive (inclusive) to endExclusive (exclusive),
      * incrementing by the specified step.
      *
-     * <p>For example, {@code range('a', 'g', 2)} returns a list containing ['a', 'c', 'e'].
+     * <p>For example, {@code range('a', 'g', 2)} returns a list containing ['a', 'c', 'e'].</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -590,7 +598,7 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
     /**
      * Creates a CharList containing a sequence of char values from startInclusive to endInclusive (both inclusive).
      *
-     * <p>For example, {@code rangeClosed('a', 'd')} returns a list containing ['a', 'b', 'c', 'd'].
+     * <p>For example, {@code rangeClosed('a', 'd')} returns a list containing ['a', 'b', 'c', 'd'].</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -611,7 +619,7 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
      * Creates a CharList containing a sequence of char values from startInclusive to endInclusive (both inclusive),
      * incrementing by the specified step.
      *
-     * <p>For example, {@code rangeClosed('a', 'g', 2)} returns a list containing ['a', 'c', 'e', 'g'].
+     * <p>For example, {@code rangeClosed('a', 'g', 2)} returns a list containing ['a', 'c', 'e', 'g'].</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -633,7 +641,7 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
     /**
      * Creates a CharList containing the specified element repeated {@code length} times.
      *
-     * <p>For example, {@code repeat('a', 3)} returns a list containing ['a', 'a', 'a'].
+     * <p>For example, {@code repeat('a', 3)} returns a list containing ['a', 'a', 'a'].</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -672,6 +680,10 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
      * @throws NegativeArraySizeException if {@code length} is negative
      */
     public static CharList random(final int length) throws NegativeArraySizeException {
+        if (length == 0) {
+            return new CharList();
+        }
+
         final char[] a = new char[length];
         final ThreadLocalRandom random = ThreadLocalRandom.current();
 
@@ -709,6 +721,10 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
             throws IllegalArgumentException, NegativeArraySizeException {
         if (startInclusive >= endExclusive) {
             throw new IllegalArgumentException("'startInclusive' (" + startInclusive + ") must be less than 'endExclusive' (" + endExclusive + ")");
+        }
+
+        if (length == 0) {
+            return new CharList();
         }
 
         final char[] a = new char[length];
@@ -762,6 +778,10 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
             }
 
             return repeat(candidates[0], length);
+        }
+
+        if (length == 0) {
+            return new CharList();
         }
 
         final int n = candidates.length;
@@ -921,9 +941,16 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
 
         final int numNew = c.size();
 
-        ensureCapacity(size + numNew);
+        // Same overflow report as addAll(index, ...): the int sum would wrap negative.
+        final long newSizeLong = (long) size + numNew;
 
-        N.copy(c.internalArray(), 0, elementData, size, numNew);
+        if (newSizeLong > MAX_ARRAY_SIZE) {
+            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
+        }
+
+        ensureCapacity((int) newSizeLong);
+
+        N.copy(c.elementData, 0, elementData, size, numNew);
 
         size += numNew;
 
@@ -950,18 +977,38 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
         }
 
         final int numNew = c.size();
+        final long newSizeLong = (long) size + numNew;
 
-        ensureCapacity(size + numNew);
-
-        final int numMoved = size - index;
-
-        if (numMoved > 0) {
-            N.copy(elementData, index, elementData, index + numNew, numMoved);
+        if (newSizeLong > MAX_ARRAY_SIZE) {
+            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
         }
 
-        N.copy(c.internalArray(), 0, elementData, index, numNew);
+        final int newSize = (int) newSizeLong;
+        final int numMoved = size - index;
 
-        size += numNew;
+        if (elementData.length < newSize) {
+            final char[] newData = new char[calNewCapacity(newSize, elementData.length)];
+
+            if (index > 0) {
+                N.copy(elementData, 0, newData, 0, index);
+            }
+
+            N.copy(c.elementData, 0, newData, index, numNew);
+
+            if (numMoved > 0) {
+                N.copy(elementData, index, newData, index + numNew, numMoved);
+            }
+
+            elementData = newData;
+        } else {
+            if (numMoved > 0) {
+                N.copy(elementData, index, elementData, index + numNew, numMoved);
+            }
+
+            N.copy(c.elementData, 0, elementData, index, numNew);
+        }
+
+        size = newSize;
 
         return true;
     }
@@ -999,18 +1046,38 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
         }
 
         final int numNew = a.length;
+        final long newSizeLong = (long) size + numNew;
 
-        ensureCapacity(size + numNew);
-
-        final int numMoved = size - index;
-
-        if (numMoved > 0) {
-            N.copy(elementData, index, elementData, index + numNew, numMoved);
+        if (newSizeLong > MAX_ARRAY_SIZE) {
+            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
         }
 
-        N.copy(a, 0, elementData, index, numNew);
+        final int newSize = (int) newSizeLong;
+        final int numMoved = size - index;
 
-        size += numNew;
+        if (elementData.length < newSize) {
+            final char[] newData = new char[calNewCapacity(newSize, elementData.length)];
+
+            if (index > 0) {
+                N.copy(elementData, 0, newData, 0, index);
+            }
+
+            N.copy(a, 0, newData, index, numNew);
+
+            if (numMoved > 0) {
+                N.copy(elementData, index, newData, index + numNew, numMoved);
+            }
+
+            elementData = newData;
+        } else {
+            if (numMoved > 0) {
+                N.copy(elementData, index, elementData, index + numNew, numMoved);
+            }
+
+            N.copy(a, 0, elementData, index, numNew);
+        }
+
+        size = newSize;
 
         return true;
     }
@@ -1070,23 +1137,22 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
      * @return {@code true} if this list was modified (at least one element was removed)
      */
     public boolean removeAllOccurrences(final char e) {
-        int w = 0;
+        int w = indexOf(e);
 
-        for (int i = 0; i < size; i++) {
+        if (w < 0) {
+            return false;
+        }
+
+        for (int i = w + 1; i < size; i++) {
             if (elementData[i] != e) {
                 elementData[w++] = elementData[i];
             }
         }
 
-        final int numRemoved = size - w;
+        N.fill(elementData, w, size, (char) 0);
+        size = w;
 
-        if (numRemoved > 0) {
-            N.fill(elementData, w, size, (char) 0);
-
-            size = w;
-        }
-
-        return numRemoved > 0;
+        return true;
     }
 
     /**
@@ -1252,6 +1318,12 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
                 if ((seen[ch >>> 6] & mask) == 0) {
                     seen[ch >>> 6] |= mask;
                     elementData[++idx] = ch;
+
+                    // review 2026-11-26 nit I5e: all BOUND char values are kept, so every later element is a
+                    // duplicate; stop scanning, as ByteList/ShortList do.
+                    if (idx == BOUND - 1) {
+                        break;
+                    }
                 }
             }
         }
@@ -1318,6 +1390,20 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
      * @return the number of elements removed
      */
     private int batchRemove(final CharList c, final boolean complement) {
+        if (size == 0) {
+            return 0;
+        }
+
+        if (this == c) {
+            if (complement) {
+                return 0;
+            }
+
+            final int removed = size;
+            clear();
+            return removed;
+        }
+
         final char[] elementData = this.elementData;//NOSONAR
 
         int w = 0;
@@ -1335,7 +1421,11 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
                     }
                 }
             } else {
-                final Set<Character> set = c.toSet();
+                final N.IntKeySet set = new N.IntKeySet(c.size());
+
+                for (int i = 0, len = c.size(); i < len; i++) {
+                    set.add(c.elementData[i]);
+                }
 
                 for (int i = 0; i < size; i++) {
                     if (set.contains(elementData[i]) == complement) {
@@ -1526,21 +1616,33 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
         }
 
         final int newSize = (int) newSizeLong;
+        final int repLen = replacement.size();
 
         if (elementData.length < newSize) {
-            // Grow with the same amortized policy ensureCapacity uses. Sizing the array to exactly
-            // newSize would make a loop of growing replaceRange calls reallocate and copy every time.
-            elementData = N.copyOf(elementData, calNewCapacity(newSize, elementData.length));
-        }
+            // Grow with the same amortized policy ensureCapacity uses, copying prefix, replacement, and tail once.
+            final char[] newData = new char[calNewCapacity(newSize, elementData.length)];
 
-        if (toIndex - fromIndex != replacement.size() && toIndex != size) {
-            N.copy(elementData, toIndex, elementData, fromIndex + replacement.size(), size - toIndex);
-        }
+            if (fromIndex > 0) {
+                N.copy(elementData, 0, newData, 0, fromIndex);
+            }
 
-        N.copy(replacement.elementData, 0, elementData, fromIndex, replacement.size());
+            N.copy(replacement.elementData, 0, newData, fromIndex, repLen);
 
-        if (newSize < size) {
-            N.fill(elementData, newSize, size, (char) 0);
+            if (toIndex < size) {
+                N.copy(elementData, toIndex, newData, fromIndex + repLen, size - toIndex);
+            }
+
+            elementData = newData;
+        } else {
+            if (toIndex - fromIndex != repLen && toIndex != size) {
+                N.copy(elementData, toIndex, elementData, fromIndex + repLen, size - toIndex);
+            }
+
+            N.copy(replacement.elementData, 0, elementData, fromIndex, repLen);
+
+            if (newSize < size) {
+                N.fill(elementData, newSize, size, (char) 0);
+            }
         }
 
         this.size = newSize;
@@ -1586,21 +1688,33 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
         }
 
         final int newSize = (int) newSizeLong;
+        final int repLen = replacement.length;
 
         if (elementData.length < newSize) {
-            // Grow with the same amortized policy ensureCapacity uses. Sizing the array to exactly
-            // newSize would make a loop of growing replaceRange calls reallocate and copy every time.
-            elementData = N.copyOf(elementData, calNewCapacity(newSize, elementData.length));
-        }
+            // Grow with the same amortized policy ensureCapacity uses, copying prefix, replacement, and tail once.
+            final char[] newData = new char[calNewCapacity(newSize, elementData.length)];
 
-        if (toIndex - fromIndex != replacement.length && toIndex != size) {
-            N.copy(elementData, toIndex, elementData, fromIndex + replacement.length, size - toIndex);
-        }
+            if (fromIndex > 0) {
+                N.copy(elementData, 0, newData, 0, fromIndex);
+            }
 
-        N.copy(replacement, 0, elementData, fromIndex, replacement.length);
+            N.copy(replacement, 0, newData, fromIndex, repLen);
 
-        if (newSize < size) {
-            N.fill(elementData, newSize, size, (char) 0);
+            if (toIndex < size) {
+                N.copy(elementData, toIndex, newData, fromIndex + repLen, size - toIndex);
+            }
+
+            elementData = newData;
+        } else {
+            if (toIndex - fromIndex != repLen && toIndex != size) {
+                N.copy(elementData, toIndex, elementData, fromIndex + repLen, size - toIndex);
+            }
+
+            N.copy(replacement, 0, elementData, fromIndex, repLen);
+
+            if (newSize < size) {
+                N.fill(elementData, newSize, size, (char) 0);
+            }
         }
 
         this.size = newSize;
@@ -1623,6 +1737,10 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
     public int replaceAll(final char oldVal, final char newVal) {
         if (size() == 0) {
             return 0;
+        }
+
+        if (oldVal == newVal) {
+            return frequency(oldVal);
         }
 
         int result = 0;
@@ -1733,7 +1851,7 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
      * More formally, returns {@code true} if and only if this list contains
      * at least one element {@code e} such that {@code e == valueToFind}.
      *
-     * <p>This method performs a linear search through the list.
+     * <p>This method performs a linear search through the list.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1812,15 +1930,15 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
      */
     @Override
     public boolean containsAll(final CharList c) {
-        if (N.isEmpty(c)) {
+        if (N.isEmpty(c) || c == this) {
             return true;
         } else if (isEmpty()) {
             return false;
         }
 
         if (needToSet(size(), c.size())) {
-            // Decided by the table side only: the probe loop below may stop at its first element.
-            if (size > BIT_SET_THRESHOLD) {
+            // Match batchRemove/disjoint: also use the unboxed presence bit set when the probed side is large.
+            if (size > BIT_SET_THRESHOLD || c.size() > 4 * BIT_SET_THRESHOLD) {
                 final long[] bits = presenceBits(this);
 
                 for (int i = 0, len = c.size(); i < len; i++) {
@@ -1829,7 +1947,11 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
                     }
                 }
             } else {
-                final Set<Character> set = this.toSet();
+                final N.IntKeySet set = new N.IntKeySet(size);
+
+                for (int i = 0; i < size; i++) {
+                    set.add(elementData[i]);
+                }
 
                 for (int i = 0, len = c.size(); i < len; i++) {
                     if (!set.contains(c.elementData[i])) {
@@ -1888,28 +2010,41 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
             return true;
         }
 
-        if (needToSet(size(), c.size())) {
-            // Decided by the table side only: the probe loop below may stop at its first element.
-            if (size > BIT_SET_THRESHOLD) {
-                final long[] bits = presenceBits(this);
+        if (c == this) {
+            return false;
+        }
 
-                for (int i = 0, len = c.size(); i < len; i++) {
-                    if (isPresent(bits, c.elementData[i])) {
+        final CharList smaller = size <= c.size() ? this : c;
+        final CharList larger = smaller == this ? c : this;
+
+        if (needToSet(smaller.size, larger.size)) {
+            // The table side alone used to decide this, which sent "large list vs 4..64-element list" to the
+            // IntKeySet hash-set path below for every element of the large list. Like removeAll/retainAll, also take the
+            // primitive bit set once the probed side is large; the result is the same on either path.
+            if (smaller.size > BIT_SET_THRESHOLD || larger.size > 4 * BIT_SET_THRESHOLD) {
+                final long[] bits = presenceBits(smaller);
+
+                for (int i = 0, len = larger.size; i < len; i++) {
+                    if (isPresent(bits, larger.elementData[i])) {
                         return false;
                     }
                 }
             } else {
-                final Set<Character> set = this.toSet();
+                final N.IntKeySet set = new N.IntKeySet(smaller.size);
 
-                for (int i = 0, len = c.size(); i < len; i++) {
-                    if (set.contains(c.elementData[i])) {
+                for (int i = 0, len = smaller.size; i < len; i++) {
+                    set.add(smaller.elementData[i]);
+                }
+
+                for (int i = 0, len = larger.size; i < len; i++) {
+                    if (set.contains(larger.elementData[i])) {
                         return false;
                     }
                 }
             }
         } else {
-            for (int i = 0, len = c.size(); i < len; i++) {
-                if (contains(c.elementData[i])) {
+            for (int i = 0, len = larger.size; i < len; i++) {
+                if (smaller.contains(larger.elementData[i])) {
                     return false;
                 }
             }
@@ -1962,12 +2097,10 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
      */
     @Override
     public CharList intersection(final CharList b) {
-        if (isEmpty()) {
+        if (isEmpty() || N.isEmpty(b)) {
             return new CharList();
-        }
-
-        if (N.isEmpty(b)) {
-            return new CharList();
+        } else if (b == this) {
+            return copy();
         }
 
         final CharList c = new CharList(N.min(9, size(), b.size()));
@@ -1981,6 +2114,10 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
         for (int i = 0, len = size(); i < len; i++) {
             if (bOccurrences.remove(elementData[i])) {
                 c.add(elementData[i]);
+
+                if (bOccurrences.isEmpty()) {
+                    break;
+                }
             }
         }
 
@@ -2054,7 +2191,7 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
      */
     @Override
     public CharList difference(final CharList b) {
-        if (isEmpty()) {
+        if (isEmpty() || b == this) {
             return new CharList();
         }
 
@@ -2073,6 +2210,16 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
         for (int i = 0, len = size(); i < len; i++) {
             if (!bOccurrences.remove(elementData[i])) {
                 c.add(elementData[i]);
+            } else if (bOccurrences.isEmpty()) {
+                final int tailLen = len - i - 1;
+
+                if (tailLen > 0) {
+                    c.ensureCapacity(c.size + tailLen);
+                    N.copy(elementData, i + 1, c.elementData, c.size, tailLen);
+                    c.size += tailLen;
+                }
+
+                break;
             }
         }
 
@@ -2144,6 +2291,7 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
      * @return a new CharList containing elements that are in either list but not in both,
      *         considering the number of occurrences.
      *         Returns a copy of this list if {@code b} is {@code null} or empty, or a copy of {@code b} if this list is empty
+     * @throws OutOfMemoryError if the resulting list length exceeds the maximum supported array size
      * @see #symmetricDifference(char[])
      * @see #difference(CharList)
      * @see #intersection(CharList)
@@ -2154,6 +2302,8 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
             return this.copy();
         } else if (isEmpty()) {
             return b.copy();
+        } else if (b == this) {
+            return new CharList();
         }
 
         final CharList c = new CharList(N.max(9, Math.abs(size() - b.size())));
@@ -2167,16 +2317,28 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
         for (int i = 0, len = size(); i < len; i++) {
             if (!bOccurrences.remove(elementData[i])) {
                 c.add(elementData[i]);
+            } else if (bOccurrences.isEmpty()) {
+                final int tailLen = len - i - 1;
+
+                if (tailLen > 0) {
+                    c.ensureCapacity(c.size + tailLen);
+                    N.copy(elementData, i + 1, c.elementData, c.size, tailLen);
+                    c.size += tailLen;
+                }
+
+                return c;
             }
         }
 
-        for (int i = 0, len = b.size(); i < len; i++) {
-            if (bOccurrences.remove(b.elementData[i])) {
-                c.add(b.elementData[i]);
-            }
+        if (!bOccurrences.isEmpty()) {
+            for (int i = 0, len = b.size(); i < len; i++) {
+                if (bOccurrences.remove(b.elementData[i])) {
+                    c.add(b.elementData[i]);
 
-            if (bOccurrences.isEmpty()) {
-                break;
+                    if (bOccurrences.isEmpty()) {
+                        break;
+                    }
+                }
             }
         }
 
@@ -2200,8 +2362,8 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
      * that value's <i>earliest</i> positions in the second operand and emitted in index order. The suffix
      * contributed by the second operand is therefore a subsequence of it by value. The whole result is not necessarily equal to
      * {@code difference(b)}
-     * followed by {@code b.difference(this)} when the second operand holds duplicates of a partially
-     * cancelled value. For example {@code CharList.of('b').symmetricDifference(CharList.of('b', 'a', 'b'))}
+     * followed by {@code CharList.of(b).difference(this)} when the second operand holds duplicates of a partially
+     * cancelled value. For example {@code CharList.of('b').symmetricDifference(new char[] {'b', 'a', 'b'})}
      * returns {@code [b, a]}, whereas concatenating the two differences would give {@code [a, b]};
      * both contain the same elements.</p>
      *
@@ -2209,6 +2371,7 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
      * @return a new CharList containing elements that are in either the list or array but not in both,
      *         considering the number of occurrences.
      *         Returns a copy of this list if {@code b} is {@code null} or empty, or a copy of {@code b} if this list is empty
+     * @throws OutOfMemoryError if the resulting list length exceeds the maximum supported array size
      * @see #symmetricDifference(CharList)
      * @see #difference(char[])
      * @see #intersection(char[])
@@ -2437,7 +2600,7 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * CharList list = CharList.of('e', 'b', 'h', 'a', 'i');
-     * OptionalChar median = list.lowerMedian();  // returns sorted: ['a', 'b', 'e', 'h', 'i']; median = OptionalChar['e']
+     * OptionalChar median = list.lowerMedian();  // sorted order would be ['a', 'b', 'e', 'h', 'i']; returns OptionalChar['e'] without reordering the list
      * }</pre>
      *
      * @return an OptionalChar containing the median value if the list is non-empty, or an empty OptionalChar if the list is empty
@@ -2887,7 +3050,11 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
         rangeCheck(i);
         rangeCheck(j);
 
-        set(i, set(j, elementData[i]));
+        if (i != j) {
+            final char tmp = elementData[i];
+            elementData[i] = elementData[j];
+            elementData[j] = tmp;
+        }
     }
 
     /**
@@ -2940,11 +3107,10 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
      * defined by the step parameter. Starting from {@code fromIndex}, it includes every
      * {@code step}-th element until reaching {@code toIndex}.</p>
      *
-     * <p>Special cases:</p>
+     * <p>Direction and stride:</p>
      * <ul>
-     * <li>If {@code step > 0}: iterates forward from fromIndex to toIndex</li>
-     * <li>If {@code step < 0}: iterates backward from fromIndex to toIndex</li>
-     * <li>If {@code fromIndex > toIndex} and {@code step < 0}: creates a reversed copy</li>
+     * <li>If {@code step > 0} and {@code fromIndex < toIndex}: iterates forward from {@code fromIndex} toward {@code toIndex} (exclusive)</li>
+     * <li>If {@code step < 0} and {@code fromIndex > toIndex}: iterates backward from {@code fromIndex} (or {@code size() - 1} when {@code fromIndex == size()}) toward {@code toIndex} (exclusive; {@code -1} includes index {@code 0})</li>
      * </ul>
      *
      * <p><b>Usage Examples:</b></p>
@@ -3003,12 +3169,19 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
     @Override
     public List<CharList> split(final int fromIndex, final int toIndex, final int chunkSize) throws IndexOutOfBoundsException, IllegalArgumentException {
         checkFromToIndex(fromIndex, toIndex);
+        N.checkArgPositive(chunkSize, cs.chunkSize);
 
-        final List<char[]> arrays = N.split(elementData, fromIndex, toIndex, chunkSize);
-        final List<CharList> result = new ArrayList<>(arrays.size());
+        if (fromIndex == toIndex) {
+            return new ArrayList<>();
+        }
 
-        for (final char[] array : arrays) {
-            result.add(of(array));
+        final int count = (toIndex - fromIndex - 1) / chunkSize + 1;
+        final List<CharList> result = new ArrayList<>(count);
+
+        for (int i = fromIndex; i < toIndex;) {
+            final int end = i <= toIndex - chunkSize ? i + chunkSize : toIndex;
+            result.add(of(N.copyOfRange(elementData, i, end)));
+            i = end;
         }
 
         return result;
@@ -3028,7 +3201,7 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
     @Override
     public CharList trimToSize() {
         if (elementData.length > size) {
-            elementData = N.copyOfRange(elementData, 0, size);
+            elementData = size == 0 ? N.EMPTY_CHAR_ARRAY : N.copyOfRange(elementData, 0, size);
         }
 
         return this;
@@ -3152,6 +3325,10 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
      * @return a new IntList containing the numeric UTF-16 code-unit values of all elements in this list
      */
     public IntList toIntList() {
+        if (size == 0) {
+            return new IntList();
+        }
+
         final int[] a = new int[size];
 
         for (int i = 0; i < size; i++) {
@@ -3192,6 +3369,57 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
     }
 
     /**
+     * Returns a Set containing all distinct elements from the specified range converted to their boxed {@code Character} type.
+     *
+     * @param fromIndex the starting index (inclusive) of elements to include
+     * @param toIndex the ending index (exclusive) of elements to include
+     * @return a new Set containing the distinct elements from the specified range
+     * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code fromIndex > toIndex}, or {@code toIndex > size()}
+     */
+    @Override
+    public Set<Character> toSet(final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
+        checkFromToIndex(fromIndex, toIndex);
+
+        final int len = toIndex - fromIndex;
+
+        if (len <= BIT_SET_THRESHOLD) {
+            final Set<Character> set = N.newHashSet(len);
+
+            for (int i = fromIndex; i < toIndex; i++) {
+                set.add(elementData[i]);
+            }
+
+            return set;
+        }
+
+        final long[] seen = new long[BOUND >>> 6];
+        final char[] values = new char[Math.min(len, BOUND)];
+        int distinct = 0;
+
+        for (int i = fromIndex; i < toIndex; i++) {
+            final char v = elementData[i];
+            final long mask = 1L << v;
+
+            if ((seen[v >>> 6] & mask) == 0) {
+                seen[v >>> 6] |= mask;
+                values[distinct++] = v;
+
+                if (distinct == BOUND) {
+                    break;
+                }
+            }
+        }
+
+        final Set<Character> set = N.newHashSet(distinct);
+
+        for (int i = 0; i < distinct; i++) {
+            set.add(values[i]);
+        }
+
+        return set;
+    }
+
+    /**
      * Returns a Multiset containing all elements from specified range converted to their boxed type.
      * The type of Multiset returned is determined by the provided supplier function.
      * A Multiset is a collection that allows duplicate elements and provides occurrence counting.
@@ -3210,13 +3438,43 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
         checkFromToIndex(fromIndex, toIndex);
         N.checkArgNotNull(supplier, cs.supplier);
 
-        final Multiset<Character> multiset = N.requireNonNull(supplier.apply(toIndex - fromIndex), "supplier returned null");
+        final int len = toIndex - fromIndex;
+        final Multiset<Character> multiset = N.requireNonNull(supplier.apply(len), "supplier returned null");
 
-        for (int i = fromIndex; i < toIndex; i++) {
-            multiset.add(elementData[i]);
+        // Review 2026-11-28: the batched counts group by primitive value, which only the default multisets agree with
+        // (DEFAULT_MULTISET_SUPPLIER, which toMultiset() and toMultiset(int, int) pass, and IntFunctions.ofMultiset()). A
+        // caller-supplied multiset may key on identity (an IdentityHashMap-backed one keeps every uncached box apart), so
+        // it receives every element, one boxed add per element, as in r162.
+        if (len <= COUNT_TABLE_THRESHOLD || !isDefaultMultisetSupplier(supplier)) {
+            for (int i = fromIndex; i < toIndex; i++) {
+                multiset.add(elementData[i]);
+            }
+        } else {
+            // Batch counts across the 65,536-value char domain while preserving first-seen insertion order.
+            final int[] counts = new int[BOUND];
+            final char[] order = new char[Math.min(len, BOUND)];
+            int distinct = 0;
+
+            for (int i = fromIndex; i < toIndex; i++) {
+                final char v = elementData[i];
+
+                if (counts[v]++ == 0) {
+                    order[distinct++] = v;
+                }
+            }
+
+            for (int i = 0; i < distinct; i++) {
+                final char v = order[i];
+                multiset.add(v, counts[v]);
+            }
         }
 
         return multiset;
+    }
+
+    // Package-private for tests: whether toMultiset(int, int, IntFunction) takes the batched-count path for this supplier.
+    static boolean isDefaultMultisetSupplier(final IntFunction<?> supplier) {
+        return supplier == DEFAULT_MULTISET_SUPPLIER || supplier == IntFunctions.ofMultiset();
     }
 
     /**
@@ -3433,7 +3691,9 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
     public char removeLast() throws NoSuchElementException {
         throwNoSuchElementExceptionIfEmpty();
 
-        return removeAt(size - 1);
+        final char oldValue = elementData[--size];
+        elementData[size] = 0;
+        return oldValue;
     }
 
     /**
@@ -3553,18 +3813,8 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
                     "Invalid serialized CharList: size=" + sz + ", elementData=" + (a == null ? "null" : a.getClass().getSimpleName()));
         }
 
-        elementData = array;
+        elementData = array.length == 0 ? N.EMPTY_CHAR_ARRAY : array;
         size = sz;
-    }
-
-    /**
-     * {@inheritDoc}
-     *
-     * <p>Caps the expected set size at the 65,536 distinct values representable by this primitive type.</p>
-     */
-    @Override
-    protected <T> IntFunction<Set<T>> createSetSupplier() {
-        return size -> N.newHashSet(Math.min(size, 65536));
     }
 
     /**
@@ -3573,8 +3823,9 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
      * <p>Caps the expected multiset size at the 65,536 distinct values representable by this primitive type.</p>
      */
     @Override
+    @SuppressWarnings({ "rawtypes", "unchecked" })
     protected <T> IntFunction<Multiset<T>> createMultisetSupplier() {
-        return size -> N.newMultiset(Math.min(size, 65536));
+        return (IntFunction) DEFAULT_MULTISET_SUPPLIER;
     }
 
     /**
@@ -3624,6 +3875,7 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
      */
     private CharList intersectionByCountTable(final CharList b, final CharList c) {
         final int[] bOccurrences = occurrenceTable(b);
+        final int bLen = b.size();
 
         for (int i = 0, len = size(); i < len; i++) {
             final char key = elementData[i];
@@ -3631,6 +3883,10 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
             if (bOccurrences[key] > 0) {
                 bOccurrences[key]--;
                 c.add(key);
+
+                if (c.size == bLen) {
+                    break;
+                }
             }
         }
 
@@ -3647,12 +3903,25 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
      */
     private CharList differenceByCountTable(final CharList b, final CharList c) {
         final int[] bOccurrences = occurrenceTable(b);
+        int remainingOccurrences = b.size();
 
         for (int i = 0, len = size(); i < len; i++) {
             final char key = elementData[i];
 
             if (bOccurrences[key] > 0) {
                 bOccurrences[key]--;
+
+                if (--remainingOccurrences == 0) {
+                    final int tailLen = len - i - 1;
+
+                    if (tailLen > 0) {
+                        c.ensureCapacity(c.size + tailLen);
+                        N.copy(elementData, i + 1, c.elementData, c.size, tailLen);
+                        c.size += tailLen;
+                    }
+
+                    break;
+                }
             } else {
                 c.add(key);
             }
@@ -3679,7 +3948,18 @@ public final class CharList extends PrimitiveList<Character, char[], CharList> {
 
             if (bOccurrences[key] > 0) {
                 bOccurrences[key]--;
-                remainingOccurrences--;
+
+                if (--remainingOccurrences == 0) {
+                    final int tailLen = len - i - 1;
+
+                    if (tailLen > 0) {
+                        c.ensureCapacity(c.size + tailLen);
+                        N.copy(elementData, i + 1, c.elementData, c.size, tailLen);
+                        c.size += tailLen;
+                    }
+
+                    return c;
+                }
             } else {
                 c.add(key);
             }

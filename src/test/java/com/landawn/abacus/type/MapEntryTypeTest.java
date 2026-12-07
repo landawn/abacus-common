@@ -700,4 +700,163 @@ public class MapEntryTypeTest extends TestBase {
         assertNull(type.valueOf("{ }"));
         assertEquals("{null:1}", serialize2(type, new AbstractMap.SimpleEntry<>(null, 1)));
     }
+
+    public static class StructuredKeyBean {
+        private String name;
+        private int id;
+
+        public StructuredKeyBean() {
+        }
+
+        public StructuredKeyBean(final String name, final int id) {
+            this.name = name;
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public int getId() {
+            return id;
+        }
+
+        public void setId(final int id) {
+            this.id = id;
+        }
+    }
+
+    @Test
+    public void testSerializeTo_declaredNonSerializableStructuredKeyUsesSerializeSlot() throws IOException {
+        // Declared Map key: embedded structural JSON under JsonSerConfig, XML-escaped JSON under XmlSerConfig
+        final Type<Map.Entry<Map<String, Integer>, Integer>> mapKeyType = Type.of("Map.Entry<Map<String, Integer>, Integer>");
+        final Map<String, Integer> mapKey = new LinkedHashMap<>();
+        mapKey.put("a", 1);
+        final Map.Entry<Map<String, Integer>, Integer> mapEntry = new AbstractMap.SimpleEntry<>(mapKey, 2);
+
+        assertEquals("{{\"a\": 1}:2}", serializeEntryG121(mapKeyType, mapEntry, JsonSerConfig.create()));
+        assertEquals("{{\"a\": 1}:2}", serializeEntryG121(mapKeyType, mapEntry, JsonSerConfig.create().setPrettyFormat(true)));
+        assertEquals("{{&quot;a&quot;: 1}:2}", serializeEntryG121(mapKeyType, mapEntry, com.landawn.abacus.parser.XmlSerConfig.create()));
+
+        // Declared Bean key
+        final Type<Map.Entry<StructuredKeyBean, Integer>> beanKeyType = Type.of("Map.Entry<" + StructuredKeyBean.class.getCanonicalName() + ", Integer>");
+        final Map.Entry<StructuredKeyBean, Integer> beanEntry = new AbstractMap.SimpleEntry<>(new StructuredKeyBean("k", 7), 3);
+
+        assertEquals("{{\"name\": \"k\", \"id\": 7}:3}", serializeEntryG121(beanKeyType, beanEntry, JsonSerConfig.create()));
+        assertEquals("{{&quot;name&quot;: &quot;k&quot;, &quot;id&quot;: 7}:3}",
+                serializeEntryG121(beanKeyType, beanEntry, com.landawn.abacus.parser.XmlSerConfig.create()));
+
+        // Declared non-serializable List<Object> key
+        final Type<Map.Entry<List<Object>, Integer>> listKeyType = Type.of("Map.Entry<List<Object>, Integer>");
+        final Map.Entry<List<Object>, Integer> listEntry = new AbstractMap.SimpleEntry<>(List.of("x", 1), 4);
+
+        assertEquals("{[\"x\", 1]:4}", serializeEntryG121(listKeyType, listEntry, JsonSerConfig.create()));
+        assertEquals("{[&quot;x&quot;, 1]:4}", serializeEntryG121(listKeyType, listEntry, com.landawn.abacus.parser.XmlSerConfig.create()));
+
+        // XML present-null rejection propagates into structured keys via AbstractTupleType.serializeSlot
+        final Type<Map.Entry<Map<String, com.landawn.abacus.util.u.Nullable<Integer>>, Integer>> nullableMapKeyType = Type
+                .of("Map.Entry<Map<String, Nullable<Integer>>, Integer>");
+        final Map<String, com.landawn.abacus.util.u.Nullable<Integer>> presentNullKey = new LinkedHashMap<>();
+        presentNullKey.put("p", com.landawn.abacus.util.u.Nullable.of((Integer) null));
+        assertThrows(ParsingException.class, () -> serializeEntryG121(nullableMapKeyType, new AbstractMap.SimpleEntry<>(presentNullKey, 5),
+                com.landawn.abacus.parser.XmlSerConfig.create()));
+    }
+
+    @Test
+    public void testStringOfAndEnumKeyAndXmlQuoteEscaping() throws IOException {
+        // stringOf goes through the map serializer, which dispatches on the runtime key/value classes (r162 behaviour):
+        // a declared BooleanInt value still renders as a JSON boolean, and a runtime/declared mismatch does not throw.
+        final Type<Map.Entry<String, Boolean>> boolIntEntryType = Type.of("Map.Entry<String, BooleanInt>");
+        assertEquals("{\"flag\": true}", boolIntEntryType.stringOf(new AbstractMap.SimpleEntry<>("flag", Boolean.TRUE)));
+
+        @SuppressWarnings({ "rawtypes", "unchecked" })
+        final Type<Map.Entry> stringStringEntryType = (Type) Type.of("Map.Entry<String, String>");
+        assertEquals("{\"k\": 1}", stringStringEntryType.stringOf(new AbstractMap.SimpleEntry<>("k", 1)));
+
+        // Enum keys follow JSON map-key quoting rules under null, XmlSerConfig, and EnumType.ORDINAL
+        final Type<Map.Entry<java.time.DayOfWeek, Integer>> enumEntryType = Type.of("Map.Entry<java.time.DayOfWeek, Integer>");
+        assertEquals("{\"MONDAY\":1}", serializeEntryG121(enumEntryType, new AbstractMap.SimpleEntry<>(java.time.DayOfWeek.MONDAY, 1), null));
+        assertEquals("{\"MONDAY\":1}", serializeEntryG121(enumEntryType, new AbstractMap.SimpleEntry<>(java.time.DayOfWeek.MONDAY, 1),
+                com.landawn.abacus.parser.XmlSerConfig.create()));
+
+        final Type<Map.Entry<java.time.DayOfWeek, Integer>> ordinalEnumEntryType = Type.of("Map.Entry<java.time.DayOfWeek(ORDINAL), Integer>");
+        assertEquals("{\"0\":5}",
+                serializeEntryG121(ordinalEnumEntryType, new AbstractMap.SimpleEntry<>(java.time.DayOfWeek.MONDAY, 5), JsonSerConfig.create()));
+        assertEquals("{0:5}", serializeEntryG121(ordinalEnumEntryType, new AbstractMap.SimpleEntry<>(java.time.DayOfWeek.MONDAY, 5),
+                JsonSerConfig.create().setQuoteMapKey(false)));
+
+        // Key containing '"' on BufferedXmlWriter escapes interior quote for JSON so XML-decoded text remains valid JSON
+        assertEquals("{\"a\\&quot;b\":1}",
+                serializeEntryG121(mapEntryType, new AbstractMap.SimpleEntry<>("a\"b", 1), com.landawn.abacus.parser.XmlSerConfig.create()));
+    }
+
+    public enum BackslashNamedKey {
+        @com.landawn.abacus.annotation.JsonXmlField(name = "a\\b")
+        A, B
+    }
+
+    @Test
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public void testEnumKeyIsEscapedOnceAndQuotedUnderEveryConfig() throws IOException {
+        for (final String typeName : new String[] { "Map.Entry", "Map.ImmutableEntry" }) {
+            // noStringQuotation(): the key text is JSON-escaped once (its JSON name is a\b) and still quoted as a map key.
+            final Type entryType = Type.of(typeName + "<" + BackslashNamedKey.class.getCanonicalName() + ", Integer>");
+            final Object entry = typeName.equals("Map.Entry") ? new AbstractMap.SimpleEntry<>(BackslashNamedKey.A, 5)
+                    : new AbstractMap.SimpleImmutableEntry<>(BackslashNamedKey.A, 5);
+            final String json = serializeEntryG121(entryType, entry, JsonSerConfig.create().noStringQuotation());
+            assertEquals("{\"a\\\\b\":5}", json, typeName);
+            assertEquals(BackslashNamedKey.A, ((Map.Entry) entryType.valueOf(json)).getKey(), typeName);
+
+            // A null config quotes an ORDINAL enum key as documented ({"2":5}), like the default JsonSerConfig.
+            final Type ordinalType = Type.of(typeName + "<java.time.DayOfWeek(ORDINAL), Integer>");
+            final Object ordinalEntry = typeName.equals("Map.Entry") ? new AbstractMap.SimpleEntry<>(java.time.DayOfWeek.WEDNESDAY, 5)
+                    : new AbstractMap.SimpleImmutableEntry<>(java.time.DayOfWeek.WEDNESDAY, 5);
+            final BufferedJsonWriter writer = Objectory.createBufferedJsonWriter();
+
+            try {
+                ordinalType.serializeTo(writer, ordinalEntry, null);
+                assertEquals("{\"2\":5}", writer.toString(), typeName);
+            } finally {
+                Objectory.recycle(writer);
+            }
+
+            assertEquals("{2:5}", serializeEntryG121(ordinalType, ordinalEntry, JsonSerConfig.create().setQuoteMapKey(false)), typeName);
+        }
+    }
+
+    @Test
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public void testOrdinalEnumKeyRoundTripsThroughSerializeToAndValueOf() throws IOException {
+        // An ORDINAL enum key is written as a quoted ordinal ({"0":5}) and reads back as the same constant.
+        final Type<Map.Entry<java.time.DayOfWeek, Integer>> ordinalEnumEntryType = Type.of("Map.Entry<java.time.DayOfWeek(ORDINAL), Integer>");
+        final String json = serializeEntryG121(ordinalEnumEntryType, new AbstractMap.SimpleEntry<>(java.time.DayOfWeek.WEDNESDAY, 5), JsonSerConfig.create());
+        assertEquals("{\"2\":5}", json);
+
+        final Map.Entry<java.time.DayOfWeek, Integer> back = ordinalEnumEntryType.valueOf(json);
+        assertEquals(java.time.DayOfWeek.WEDNESDAY, back.getKey());
+        assertEquals(Integer.valueOf(5), back.getValue());
+    }
+
+    @Test
+    public void testAppendToDispatchesObjectKeyOnRuntimeClass() throws IOException {
+        final Type<Map.Entry<Object, Object>> entryType = Type.of("Map.Entry<Object, Object>");
+        final Map.Entry<Object, Object> mapKeyEntry = new AbstractMap.SimpleEntry<>(Map.of("k", 1), Map.of("v", 2));
+        final StringBuilder sb = new StringBuilder();
+        entryType.appendTo(sb, mapKeyEntry);
+        assertEquals("{{k:1}:{v:2}}", sb.toString());
+
+        final java.io.StringWriter sw = new java.io.StringWriter();
+        entryType.appendTo(sw, mapKeyEntry);
+        assertEquals("{{k:1}:{v:2}}", sw.toString());
+
+        final Type<AbstractMap.SimpleImmutableEntry<Object, Object>> immEntryType = Type.of("Map.ImmutableEntry<Object, Object>");
+        final AbstractMap.SimpleImmutableEntry<Object, Object> listKeyEntry = new AbstractMap.SimpleImmutableEntry<>(List.of("a", "b"), List.of("c", "d"));
+        final StringBuilder sbImm = new StringBuilder();
+        immEntryType.appendTo(sbImm, listKeyEntry);
+        assertEquals("{[a, b]:[c, d]}", sbImm.toString());
+    }
 }

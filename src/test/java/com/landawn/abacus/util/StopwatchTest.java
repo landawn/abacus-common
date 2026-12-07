@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.Duration;
+import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
@@ -239,5 +240,54 @@ public class StopwatchTest extends TestBase {
         assertTrue(sw.isRunning());
         assertSame(sw, sw.stop());
         assertSame(sw, sw.reset());
+    }
+
+    @Test
+    public void testNegativeDeltaChooseUnitAndTickerWraparound() {
+        MockTicker ticker = new MockTicker();
+        ticker.advance(10_000_000L);
+        Stopwatch sw = Stopwatch.createStarted(ticker);
+        ticker.advance(-5_000_000L);
+        assertEquals(-5L, sw.elapsed(TimeUnit.MILLISECONDS));
+        assertEquals(Duration.ofMillis(-5), sw.elapsed());
+        assertEquals("-5.000 ms", sw.toString());
+
+        sw.reset().start();
+        ticker.advance(-1_234L);
+        assertEquals("-1.234 \u03bcs", sw.toString());
+
+        sw.reset().start();
+        ticker.advance(Long.MIN_VALUE);
+        assertTrue(sw.toString().endsWith(" d"));
+
+        // Verify System.nanoTime()-style wraparound across Long.MAX_VALUE -> Long.MIN_VALUE
+        long[] readings = { Long.MAX_VALUE - 500_000L, Long.MIN_VALUE + 499_999L };
+        int[] idx = { 0 };
+        Ticker wrappingTicker = new Ticker() {
+            @Override
+            public long read() {
+                return readings[idx[0]++];
+            }
+        };
+        Stopwatch wrapped = Stopwatch.createStarted(wrappingTicker);
+        wrapped.stop();
+        assertEquals(1_000_000L, wrapped.elapsed(TimeUnit.NANOSECONDS));
+        assertEquals(1L, wrapped.elapsed(TimeUnit.MILLISECONDS));
+
+        assertThrows(IllegalArgumentException.class, () -> wrapped.elapsed(null));
+    }
+
+    @Test
+    public void testToStringUsesRootLocaleDecimalSeparator() {
+        Locale previous = Locale.getDefault();
+        try {
+            Locale.setDefault(Locale.FRANCE);
+            MockTicker ticker = new MockTicker();
+            Stopwatch sw = Stopwatch.createStarted(ticker);
+            ticker.advance(1_234_000L);
+            assertEquals("1.234 ms", sw.toString());
+        } finally {
+            Locale.setDefault(previous);
+        }
     }
 }

@@ -1091,4 +1091,143 @@ public class ExcelUtilTest extends TestBase {
         assertFalse(missing.exists());
         assertThrows(UncheckedException.class, () -> ExcelUtil.readRowsFromSheet(missing));
     }
+
+    // Fix: a sheet with no rows returned the shared, frozen Dataset.empty(); every other read returns a new,
+    // mutable Dataset (as CsvUtil does for an empty source).
+    @Test
+    public void testReadDatasetFromZeroRowSheetReturnsNewMutableDataset() throws IOException {
+        final File zeroRowFile = tempDir2.resolve("zero-row.xlsx").toFile();
+        try (Workbook wb = new XSSFWorkbook();
+             OutputStream os = new FileOutputStream(zeroRowFile)) {
+            wb.createSheet("Empty");
+            wb.write(os);
+        }
+
+        final Dataset first = ExcelUtil.readDatasetFromSheet(zeroRowFile);
+        final Dataset second = ExcelUtil.readDatasetFromSheet(zeroRowFile);
+
+        assertTrue(first.isEmpty());
+        assertTrue(first.columnNames().isEmpty());
+        assertFalse(first.isFrozen());
+        assertFalse(first == Dataset.empty());
+        assertFalse(first == second);
+
+        first.addColumn("added", new ArrayList<>());
+        assertEquals(List.of("added"), first.columnNames());
+        assertTrue(second.columnNames().isEmpty());
+        assertTrue(Dataset.empty().columnNames().isEmpty());
+    }
+
+    // Fix: column names are copied before the extractor runs. A rename written into the headers array used to
+    // rename the column, and a null made List.of throw NullPointerException after every row had been read.
+    @Test
+    public void testRowExtractorHeaderChangesDoNotRenameColumns() throws IOException {
+        final File file = writeSheet("Data", List.of("colA", "colB"), List.of(List.of("v1", "v2"), List.of("v3", "v4")));
+        final List<String> secondColumnHeaderSeen = new ArrayList<>();
+
+        final Dataset renamed = ExcelUtil.readDatasetFromSheet(file, 0, (headers, row, out) -> {
+            secondColumnHeaderSeen.add(headers[1]);
+            out[0] = row.getCell(0).getStringCellValue();
+            out[1] = row.getCell(1).getStringCellValue();
+            headers[1] = "renamed";
+        });
+
+        assertEquals(List.of("colA", "colB"), renamed.columnNames());
+        assertEquals(List.of("v1", "v3"), renamed.getColumn("colA"));
+        assertEquals(List.of("v2", "v4"), renamed.getColumn("colB"));
+        // Later calls still receive the array as the extractor left it.
+        assertEquals(Arrays.asList("colB", "renamed"), secondColumnHeaderSeen);
+
+        final Dataset nulled = ExcelUtil.readDatasetFromSheet(file, 0, (headers, row, out) -> {
+            out[0] = row.getCell(0).getStringCellValue();
+            headers[0] = null;
+        });
+
+        assertEquals(List.of("colA", "colB"), nulled.columnNames());
+        assertEquals(List.of("v1", "v3"), nulled.getColumn("colA"));
+        assertEquals(Arrays.asList(null, null), nulled.getColumn("colB"));
+    }
+
+    // Fix: a null element of rows threw NullPointerException; it is now written as an empty physical row.
+    @Test
+    public void testWriteRowsToSheetNullRowWritesEmptyRow() throws IOException {
+        final List<List<Object>> rows = Arrays.asList(List.of("v1", "v2"), null, List.of("v3", "v4"), null);
+
+        for (final String suffix : List.of(".xls", ".xlsx")) {
+            final File file = createTempFile(suffix);
+            ExcelUtil.writeRowsToSheet("Data", List.of("a", "b"), rows, file);
+
+            assertEquals(Arrays.asList(List.of("a", "b"), List.of("v1", "v2"), List.of(), List.of("v3", "v4"), List.of()), ExcelUtil.readRowsFromSheet(file),
+                    suffix);
+
+            final Dataset dataset = ExcelUtil.readDatasetFromSheet(file);
+            assertEquals(4, dataset.size(), suffix);
+            assertEquals(Arrays.asList(null, null), dataset.getRow(1), suffix);
+            assertEquals(Arrays.asList(null, null), dataset.getRow(3), suffix);
+        }
+
+        final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        ExcelUtil.writeRowsToSheet("Data", List.of("a"), Arrays.asList((List<Object>) null, List.of("x")), sheet -> {
+        }, bytes, ExcelFormat.XLS);
+
+        final List<List<Object>> streamed = ExcelUtil.readRowsFromSheet(new ByteArrayInputStream(bytes.toByteArray()), 0, false, RowMappers.DEFAULT);
+        assertEquals(Arrays.asList(List.of("a"), List.of(), List.of("x")), streamed);
+
+        final File withOptions = createTempFile(".xlsx");
+        ExcelUtil.writeRowsToSheet("Data", List.of("a"), Arrays.asList((List<Object>) null), SheetCreateOptions.builder().autoSizeColumn(true).build(),
+                withOptions);
+        assertEquals(Arrays.asList(List.of("a"), List.of()), ExcelUtil.readRowsFromSheet(withOptions));
+    }
+
+    // Fix: a null separator was appended as the text "null" ("anullb"); it now joins the cells with nothing.
+    @Test
+    public void testToDelimitedStringNullSeparatorJoinsWithoutSeparator() throws IOException {
+        final File file = writeSheet("Data", List.of("a", "b", "c"), List.of(List.of("x", "y", "z")));
+
+        assertEquals(List.of("abc", "xyz"), ExcelUtil.readRowsFromSheet(file, 0, false, RowMappers.toDelimitedString(null)));
+        assertEquals(List.of("abc", "xyz"), ExcelUtil.readRowsFromSheet(file, 0, false, RowMappers.toDelimitedString(null, ExcelUtil.CELL_TO_STRING)));
+        assertEquals(List.of("a|b|c", "x|y|z"), ExcelUtil.readRowsFromSheet(file, 0, false, RowMappers.toDelimitedString("|")));
+    }
+
+    // Fix: a null cellMapper result was appended as the text "null"; it is now an empty field.
+    @Test
+    public void testToDelimitedStringNullMapperResultIsEmptyField() throws IOException {
+        final File file = writeSheet("Data", List.of("a", "b"), List.of(List.of("x", "y")));
+
+        assertEquals(List.of("|", "|"), ExcelUtil.readRowsFromSheet(file, 0, false, RowMappers.toDelimitedString("|", cell -> null)));
+        assertEquals(List.of("A|", "X|"), ExcelUtil.readRowsFromSheet(file, 0, false,
+                RowMappers.toDelimitedString("|", cell -> cell.getColumnIndex() == 0 ? cell.getStringCellValue().toUpperCase() : null)));
+        assertEquals(List.of("", ""), ExcelUtil.readRowsFromSheet(file, 0, false, RowMappers.toDelimitedString(null, cell -> null)));
+    }
+
+    @Test
+    public void testWriteSqlTimeAsNumericDateTimeCell() throws IOException {
+        // A java.sql.Time is a java.util.Date, so it is written as a numeric (styled) date-time cell, keeping Excel time
+        // arithmetic and the millisecond part - not as "HH:mm:ss" text.
+        final java.sql.Time sqlTime = new java.sql.Time(java.sql.Time.valueOf("14:30:15").getTime() + 123);
+        final double expectedSerial = 25569 + (14 * 3600 + 30 * 60 + 15.123) / 86400.0;
+
+        for (final String suffix : List.of(".xls", ".xlsx")) {
+            final File file = createTempFile(suffix);
+            ExcelUtil.writeRowsToSheet("Data", List.of("t"), List.of(List.of(sqlTime)), file);
+            final Object cellValue = ExcelUtil.readRowsFromSheet(file).get(1).get(0);
+            assertTrue(cellValue instanceof Number, suffix + ": " + cellValue);
+            assertEquals(expectedSerial, ((Number) cellValue).doubleValue(), 1e-9, suffix);
+        }
+    }
+
+    @Test
+    public void testRowMappersAndRowExtractorsAcceptContravariantAndCovariantCallbacks() throws IOException {
+        final File file = writeSheet("Data", List.of("h1", "h2"), List.of(List.of("a", "b")));
+        final java.util.function.Function<Object, String> anyToStr = obj -> ((Cell) obj).getStringCellValue().toUpperCase();
+        final java.util.function.Function<Object, CharSequence> anyToCs = obj -> "[" + ((Cell) obj).getStringCellValue() + "]";
+
+        assertEquals(List.of("H1|H2", "A|B"), ExcelUtil.readRowsFromSheet(file, 0, false, RowMappers.toDelimitedString("|", anyToStr)));
+        final List<List<CharSequence>> mappedRows = ExcelUtil.readRowsFromSheet(file, 0, true, RowMappers.<CharSequence> toList(anyToStr));
+        assertEquals(List.of(List.of("A", "B")), mappedRows);
+
+        final Dataset ds = ExcelUtil.readDatasetFromSheet(file, 0, RowExtractors.create(anyToCs));
+        assertEquals(List.of("[a]"), ds.getColumn("h1"));
+        assertEquals(List.of("[b]"), ds.getColumn("h2"));
+    }
 }

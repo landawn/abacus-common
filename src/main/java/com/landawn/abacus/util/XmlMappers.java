@@ -27,6 +27,7 @@ import java.util.Map;
 
 import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLOutputFactory;
+import javax.xml.stream.XMLResolver;
 import javax.xml.stream.XMLStreamException;
 
 import com.ctc.wstx.api.WstxOutputProperties;
@@ -39,6 +40,7 @@ import com.fasterxml.jackson.databind.ObjectWriter;
 import com.fasterxml.jackson.databind.SerializationConfig;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.dataformat.xml.XmlMapper;
+import com.landawn.abacus.annotation.MayReturnNull;
 
 /**
  * A high-performance utility class for XML serialization and deserialization based on Jackson's {@code XmlMapper}.
@@ -90,8 +92,10 @@ import com.fasterxml.jackson.dataformat.xml.XmlMapper;
  * gives {@code <EmptyMap/>}. Swapping one {@code Map} implementation for another therefore changes the wire
  * format, and JDK-internal names such as {@code Map1} and {@code List12} leak into it. Reading back into
  * {@code Map.class} accepts any root name, so this only bites consumers that care about it - a schema, an
- * XPath expression, or a parser in another language. Pin the name when it matters, by wrapping a mapper and
- * writing through {@code mapper.writer().withRootName("root")}, or by annotating the type. {@link JsonMappers}
+ * XPath expression, or a parser in another language. Pin the name when it matters, by passing
+ * {@code XmlMappers.createSerializationConfig().withRootName("root")}, by using a caller-owned
+ * {@code XmlMapper} via {@code mapper.writer().withRootName("root")}, or by annotating the type with
+ * {@code @JacksonXmlRootElement}. {@link JsonMappers}
  * has no equivalent leak: a JSON object has no root name.</p>
  *
  * <p><b>Namespace prefixes are discarded on read.</b> Reading into an untyped {@code Map} strips the prefix
@@ -151,13 +155,15 @@ import com.fasterxml.jackson.dataformat.xml.XmlMapper;
  */
 public final class XmlMappers {
     private static final int POOL_SIZE = 128;
-    private static final Map<SerializationConfig, XmlMapper> serializationMapperPool = new LinkedHashMap<>(POOL_SIZE, 0.75f, true) {
+    @SuppressWarnings("deprecation")
+    private static final Map<SerializationConfig, XmlMapper> serializationMapperPool = new LinkedHashMap<>(N.initHashCapacity(POOL_SIZE + 1), 0.75f, true) {
         @Override
         protected boolean removeEldestEntry(final Map.Entry<SerializationConfig, XmlMapper> eldest) {
             return size() > POOL_SIZE;
         }
     };
-    private static final Map<DeserializationConfig, XmlMapper> deserializationMapperPool = new LinkedHashMap<>(POOL_SIZE, 0.75f, true) {
+    @SuppressWarnings("deprecation")
+    private static final Map<DeserializationConfig, XmlMapper> deserializationMapperPool = new LinkedHashMap<>(N.initHashCapacity(POOL_SIZE + 1), 0.75f, true) {
         @Override
         protected boolean removeEldestEntry(final Map.Entry<DeserializationConfig, XmlMapper> eldest) {
             return size() > POOL_SIZE;
@@ -216,14 +222,17 @@ public final class XmlMappers {
 
         // Validate in the writer because Jackson's name processor does not cover root names.
         // Read back the required property so an unsupported provider cannot silently emit invalid XML.
+        final Object configuredValue;
+
         try {
             factory.setProperty(WstxOutputProperties.P_OUTPUT_VALIDATE_NAMES, true);
-
-            if (!Boolean.TRUE.equals(factory.getProperty(WstxOutputProperties.P_OUTPUT_VALIDATE_NAMES))) {
-                throw new IllegalStateException("XMLOutputFactory ignored required XML name validation");
-            }
+            configuredValue = factory.getProperty(WstxOutputProperties.P_OUTPUT_VALIDATE_NAMES);
         } catch (final RuntimeException e) {
             throw new IllegalStateException("XMLOutputFactory must support XML name validation: " + WstxOutputProperties.P_OUTPUT_VALIDATE_NAMES, e);
+        }
+
+        if (!Boolean.TRUE.equals(configuredValue)) {
+            throw new IllegalStateException("XMLOutputFactory ignored required XML name validation");
         }
 
         return factory;
@@ -238,17 +247,36 @@ public final class XmlMappers {
      *         the platform's factory, or if the factory rejects the resolver
      */
     private static XMLInputFactory newSecureXmlInputFactory() throws IllegalStateException {
-        final XMLInputFactory factory = XMLInputFactory.newFactory();
+        return configureSecureXmlInputFactory(XMLInputFactory.newFactory());
+    }
 
+    /**
+     * Applies the required XXE-hardening properties and rejecting {@link XMLResolver} to the given factory
+     * and verifies that the factory honored each setting.
+     *
+     * @param factory the factory to harden
+     * @return {@code factory}, after hardening
+     * @throws IllegalStateException if a required security property cannot be set or is ignored,
+     *         or if the factory rejects or ignores the resolver
+     */
+    static XMLInputFactory configureSecureXmlInputFactory(final XMLInputFactory factory) throws IllegalStateException {
         setRequiredXmlInputFactoryProperty(factory, XMLInputFactory.SUPPORT_DTD, false);
         setRequiredXmlInputFactoryProperty(factory, XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
+
+        final XMLResolver installedResolver;
 
         try {
             factory.setXMLResolver((publicId, systemId, baseUri, namespace) -> {
                 throw new XMLStreamException("External XML entity resolution is disabled");
             });
+            installedResolver = factory.getXMLResolver();
         } catch (final RuntimeException e) {
             throw new IllegalStateException("The XMLInputFactory does not support a rejecting XMLResolver", e);
+        }
+
+        // Verify outside the try block so our own IllegalStateException is not caught and double-wrapped.
+        if (installedResolver == null) {
+            throw new IllegalStateException("XMLInputFactory ignored required XMLResolver");
         }
 
         return factory;
@@ -266,14 +294,18 @@ public final class XmlMappers {
      */
     private static void setRequiredXmlInputFactoryProperty(final XMLInputFactory factory, final String propertyName, final boolean propertyValue)
             throws IllegalStateException {
+        final Object configuredValue;
+
         try {
             factory.setProperty(propertyName, propertyValue);
-
-            if (!Boolean.valueOf(propertyValue).equals(factory.getProperty(propertyName))) {
-                throw new IllegalStateException("XMLInputFactory ignored required security property: " + propertyName);
-            }
+            configuredValue = factory.getProperty(propertyName);
         } catch (final RuntimeException e) {
             throw new IllegalStateException("Failed to configure required XMLInputFactory security property: " + propertyName, e);
+        }
+
+        // Verify outside the try block so our own IllegalStateException is not caught and double-wrapped.
+        if (!Boolean.valueOf(propertyValue).equals(configuredValue)) {
+            throw new IllegalStateException("XMLInputFactory ignored required security property: " + propertyName);
         }
     }
 
@@ -352,7 +384,7 @@ public final class XmlMappers {
      * @param first the first serialization feature to enable
      * @param features additional serialization features to enable
      * @return the XML string representation of the object
-     * @throws IllegalArgumentException if {@code first} or the {@code features} array is {@code null}.
+     * @throws IllegalArgumentException if {@code first}, the {@code features} array, or any element of {@code features} is {@code null}.
      * @throws RuntimeException if the configured mapper cannot serialize the object as XML
      * @see #toXml(Object, SerializationConfig)
      */
@@ -361,6 +393,9 @@ public final class XmlMappers {
             throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(first, cs.first);
         N.checkArgNotNull(features, cs.features);
+        for (final SerializationFeature feature : features) {
+            N.checkArgNotNull(feature, cs.features);
+        }
 
         // Uses an ObjectWriter rather than a feature-derived SerializationConfig: SerializationConfig does not
         // override equals/hashCode, so a config built here can never be found again in the mapper cache and every
@@ -420,6 +455,8 @@ public final class XmlMappers {
      * @throws RuntimeException if the object cannot be serialized as XML, or opening, writing, flushing, or closing the output file fails
      */
     public static void toXml(final Object obj, final File output) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(output, cs.output);
+
         try {
             defaultXmlMapper.writeValue(output, obj);
         } catch (final IOException e) {
@@ -444,6 +481,8 @@ public final class XmlMappers {
      * @throws RuntimeException if the object cannot be serialized as XML, or opening, writing, flushing, or closing the output file fails
      */
     public static void toXml(final Object obj, final File output, final SerializationConfig config) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(output, cs.output);
+
         final XmlMapper xmlMapper = getXmlMapper(config);
 
         try {
@@ -474,6 +513,8 @@ public final class XmlMappers {
      * @throws RuntimeException if the object cannot be serialized as XML, or writing, flushing, or closing {@code output} fails
      */
     public static void toXml(final Object obj, final OutputStream output) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(output, cs.output);
+
         try {
             defaultXmlMapper.writeValue(output, obj);
         } catch (final IOException e) {
@@ -501,6 +542,8 @@ public final class XmlMappers {
      * @throws RuntimeException if the object cannot be serialized as XML, or writing, flushing, or closing {@code output} fails
      */
     public static void toXml(final Object obj, final OutputStream output, final SerializationConfig config) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(output, cs.output);
+
         final XmlMapper xmlMapper = getXmlMapper(config);
 
         try {
@@ -532,6 +575,8 @@ public final class XmlMappers {
      * @throws RuntimeException if the object cannot be serialized as XML, or writing, flushing, or closing {@code output} fails
      */
     public static void toXml(final Object obj, final Writer output) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(output, cs.output);
+
         try {
             defaultXmlMapper.writeValue(output, obj);
         } catch (final IOException e) {
@@ -559,6 +604,8 @@ public final class XmlMappers {
      * @throws RuntimeException if the object cannot be serialized as XML, or writing, flushing, or closing {@code output} fails
      */
     public static void toXml(final Object obj, final Writer output, final SerializationConfig config) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(output, cs.output);
+
         final XmlMapper xmlMapper = getXmlMapper(config);
 
         try {
@@ -588,6 +635,8 @@ public final class XmlMappers {
      * @throws RuntimeException if the object cannot be serialized as XML or writing the XML to {@code output} fails
      */
     public static void toXml(final Object obj, final DataOutput output) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(output, cs.output);
+
         try {
             defaultXmlMapper.writeValue(output, obj);
         } catch (final IOException e) {
@@ -614,6 +663,8 @@ public final class XmlMappers {
      * @throws RuntimeException if the object cannot be serialized as XML or writing the XML to {@code output} fails
      */
     public static void toXml(final Object obj, final DataOutput output, final SerializationConfig config) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(output, cs.output);
+
         final XmlMapper xmlMapper = getXmlMapper(config);
 
         try {
@@ -637,12 +688,16 @@ public final class XmlMappers {
      * @param <T> the type of the object to return
      * @param xml the XML byte array to deserialize
      * @param targetType the class of the object to deserialize to
-     * @return the deserialized object
+     * @return the deserialized object, or {@code null} if the XML content represents {@code null}
      * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}
      * @throws RuntimeException if the XML cannot be parsed or its content cannot be converted to the requested target type
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
+    @MayReturnNull
     public static <T> T fromXml(final byte[] xml, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(xml, cs.xml);
+        N.checkArgNotNull(targetType, cs.targetType);
+
         try {
             return defaultXmlMapper.readValue(xml, targetType);
         } catch (final IOException e) {
@@ -665,15 +720,17 @@ public final class XmlMappers {
      * @param offset the start offset in the array
      * @param length the number of bytes to read
      * @param targetType the class of the object to deserialize to
-     * @return the deserialized object
+     * @return the deserialized object, or {@code null} if the XML content represents {@code null}
      * @throws IllegalArgumentException if {@code xml} is {@code null}, {@code length} is negative, or {@code targetType} is {@code null}.
      * @throws IndexOutOfBoundsException if the requested segment is outside {@code xml}
      * @throws RuntimeException if the XML cannot be parsed or its content cannot be converted to the requested target type
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
+    @MayReturnNull
     public static <T> T fromXml(final byte[] xml, final int offset, final int length, final Class<? extends T> targetType)
             throws IllegalArgumentException, IndexOutOfBoundsException, RuntimeException {
         checkByteRange(xml, offset, length);
+        N.checkArgNotNull(targetType, cs.targetType);
 
         try {
             return defaultXmlMapper.readValue(xml, offset, length, targetType);
@@ -695,12 +752,16 @@ public final class XmlMappers {
      * @param <T> the type of the object to return
      * @param xml the XML string to deserialize
      * @param targetType the class of the object to deserialize to
-     * @return the deserialized object
+     * @return the deserialized object, or {@code null} if the XML content represents {@code null}
      * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}
      * @throws RuntimeException if the XML cannot be parsed or its content cannot be converted to the requested target type
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
+    @MayReturnNull
     public static <T> T fromXml(final String xml, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(xml, cs.xml);
+        N.checkArgNotNull(targetType, cs.targetType);
+
         try {
             return defaultXmlMapper.readValue(xml, targetType);
         } catch (final JsonProcessingException e) {
@@ -728,18 +789,23 @@ public final class XmlMappers {
      * @param targetType the class of the object to deserialize to
      * @param first the first deserialization feature to enable
      * @param features additional deserialization features to enable
-     * @return the deserialized object
-     * @throws IllegalArgumentException if {@code xml} is {@code null}, or {@code targetType}, {@code first} or the {@code features} array is {@code null}.
+     * @return the deserialized object, or {@code null} if the XML content represents {@code null}
+     * @throws IllegalArgumentException if {@code xml}, {@code targetType}, {@code first}, the {@code features} array, or any element of {@code features} is {@code null}.
      * @throws RuntimeException if the XML cannot be parsed or its content cannot be converted to the requested target type
      * @see #fromXml(String, Class, DeserializationConfig)
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
+    @MayReturnNull
     @SafeVarargs
     public static <T> T fromXml(final String xml, final Class<? extends T> targetType, final DeserializationFeature first,
             final DeserializationFeature... features) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(xml, cs.xml);
         N.checkArgNotNull(targetType, cs.targetType);
         N.checkArgNotNull(first, cs.first);
         N.checkArgNotNull(features, cs.features);
+        for (final DeserializationFeature feature : features) {
+            N.checkArgNotNull(feature, cs.features);
+        }
 
         // See toXml(Object, SerializationFeature, SerializationFeature...) for why this uses an ObjectReader
         // instead of a feature-derived DeserializationConfig.
@@ -765,13 +831,17 @@ public final class XmlMappers {
      * @param xml the XML string to deserialize
      * @param targetType the class of the object to deserialize to
      * @param config the deserialization configuration to use; if {@code null}, uses default configuration
-     * @return the deserialized object
+     * @return the deserialized object, or {@code null} if the XML content represents {@code null}
      * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}
      * @throws RuntimeException if the XML cannot be parsed or its content cannot be converted to the requested target type
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
+    @MayReturnNull
     public static <T> T fromXml(final String xml, final Class<? extends T> targetType, final DeserializationConfig config)
             throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(xml, cs.xml);
+        N.checkArgNotNull(targetType, cs.targetType);
+
         final XmlMapper xmlMapper = getXmlMapper(config);
 
         try {
@@ -795,13 +865,15 @@ public final class XmlMappers {
      * @param <T> the type of the object to return
      * @param xml the XML file to read from
      * @param targetType the class of the object to deserialize to
-     * @return the deserialized object
+     * @return the deserialized object, or {@code null} if the XML content represents {@code null}
      * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}
      * @throws RuntimeException if the XML input cannot be opened, read, or closed, the XML cannot be parsed, or its content cannot be converted to the
      *         requested target type
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
+    @MayReturnNull
     public static <T> T fromXml(final File xml, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(xml, cs.xml);
         N.checkArgNotNull(targetType, cs.targetType);
 
         try {
@@ -826,14 +898,16 @@ public final class XmlMappers {
      * @param xml the XML file to read from
      * @param targetType the class of the object to deserialize to
      * @param config the deserialization configuration to use; if {@code null}, uses default configuration
-     * @return the deserialized object
+     * @return the deserialized object, or {@code null} if the XML content represents {@code null}
      * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}
      * @throws RuntimeException if the XML input cannot be opened, read, or closed, the XML cannot be parsed, or its content cannot be converted to the
      *         requested target type
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
+    @MayReturnNull
     public static <T> T fromXml(final File xml, final Class<? extends T> targetType, final DeserializationConfig config)
             throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(xml, cs.xml);
         N.checkArgNotNull(targetType, cs.targetType);
 
         final XmlMapper xmlMapper = getXmlMapper(config);
@@ -862,13 +936,17 @@ public final class XmlMappers {
      * @param <T> the type of the object to return
      * @param xml the input stream containing XML data
      * @param targetType the class of the object to deserialize to
-     * @return the deserialized object
+     * @return the deserialized object, or {@code null} if the XML content represents {@code null}
      * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}
      * @throws RuntimeException if reading or closing {@code xml} fails, the XML cannot be parsed, or its content cannot be converted to the requested
      *         target type
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
+    @MayReturnNull
     public static <T> T fromXml(final InputStream xml, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(xml, cs.xml);
+        N.checkArgNotNull(targetType, cs.targetType);
+
         try {
             return defaultXmlMapper.readValue(xml, targetType);
         } catch (final IOException e) {
@@ -894,14 +972,18 @@ public final class XmlMappers {
      * @param xml the input stream containing XML data
      * @param targetType the class of the object to deserialize to
      * @param config the deserialization configuration to use; if {@code null}, uses default configuration
-     * @return the deserialized object
+     * @return the deserialized object, or {@code null} if the XML content represents {@code null}
      * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}
      * @throws RuntimeException if reading or closing {@code xml} fails, the XML cannot be parsed, or its content cannot be converted to the requested
      *         target type
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
+    @MayReturnNull
     public static <T> T fromXml(final InputStream xml, final Class<? extends T> targetType, final DeserializationConfig config)
             throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(xml, cs.xml);
+        N.checkArgNotNull(targetType, cs.targetType);
+
         final XmlMapper xmlMapper = getXmlMapper(config);
 
         try {
@@ -928,13 +1010,17 @@ public final class XmlMappers {
      * @param <T> the type of the object to return
      * @param xml the reader containing XML data
      * @param targetType the class of the object to deserialize to
-     * @return the deserialized object
+     * @return the deserialized object, or {@code null} if the XML content represents {@code null}
      * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}
      * @throws RuntimeException if reading or closing {@code xml} fails, the XML cannot be parsed, or its content cannot be converted to the requested
      *         target type
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
+    @MayReturnNull
     public static <T> T fromXml(final Reader xml, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(xml, cs.xml);
+        N.checkArgNotNull(targetType, cs.targetType);
+
         try {
             return defaultXmlMapper.readValue(xml, targetType);
         } catch (final IOException e) {
@@ -960,14 +1046,18 @@ public final class XmlMappers {
      * @param xml the reader containing XML data
      * @param targetType the class of the object to deserialize to
      * @param config the deserialization configuration to use; if {@code null}, uses default configuration
-     * @return the deserialized object
+     * @return the deserialized object, or {@code null} if the XML content represents {@code null}
      * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}
      * @throws RuntimeException if reading or closing {@code xml} fails, the XML cannot be parsed, or its content cannot be converted to the requested
      *         target type
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
+    @MayReturnNull
     public static <T> T fromXml(final Reader xml, final Class<? extends T> targetType, final DeserializationConfig config)
             throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(xml, cs.xml);
+        N.checkArgNotNull(targetType, cs.targetType);
+
         final XmlMapper xmlMapper = getXmlMapper(config);
 
         try {
@@ -992,12 +1082,13 @@ public final class XmlMappers {
      * @param <T> the type of the object to return
      * @param xml the URL pointing to XML data
      * @param targetType the class of the object to deserialize to
-     * @return the deserialized object
+     * @return the deserialized object, or {@code null} if the XML content represents {@code null}
      * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}.
      * @throws RuntimeException if the XML input cannot be opened, read, or closed, the XML cannot be parsed, or its content cannot be converted to the
      *         requested target type
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
+    @MayReturnNull
     public static <T> T fromXml(final URL xml, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(xml, cs.xml);
         N.checkArgNotNull(targetType, cs.targetType);
@@ -1024,12 +1115,13 @@ public final class XmlMappers {
      * @param xml the URL pointing to XML data
      * @param targetType the class of the object to deserialize to
      * @param config the deserialization configuration to use; if {@code null}, uses default configuration
-     * @return the deserialized object
+     * @return the deserialized object, or {@code null} if the XML content represents {@code null}
      * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}.
      * @throws RuntimeException if the XML input cannot be opened, read, or closed, the XML cannot be parsed, or its content cannot be converted to the
      *         requested target type
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
+    @MayReturnNull
     public static <T> T fromXml(final URL xml, final Class<? extends T> targetType, final DeserializationConfig config)
             throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(xml, cs.xml);
@@ -1063,12 +1155,15 @@ public final class XmlMappers {
      * @param xml the DataInput containing XML data
      * @param targetType the class of the object to deserialize to
      * @return never returns normally
-     * @throws IllegalArgumentException if {@code xml} is {@code null}
-     * @throws UnsupportedOperationException if {@code xml} is non-null; Jackson's XML backend cannot read from a {@code DataInput}
+     * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}
+     * @throws UnsupportedOperationException if both arguments are non-null; Jackson's XML backend cannot read from a {@code DataInput}
      *         source. Use the {@code InputStream}, {@code Reader}, {@code byte[]} or {@code String} overloads instead.
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
     public static <T> T fromXml(final DataInput xml, final Class<? extends T> targetType) throws IllegalArgumentException, UnsupportedOperationException {
+        N.checkArgNotNull(targetType, cs.targetType);
+        N.checkArgNotNull(xml, cs.xml);
+
         try {
             return defaultXmlMapper.readValue(xml, targetType);
         } catch (final IOException e) {
@@ -1095,22 +1190,17 @@ public final class XmlMappers {
      * @param targetType the class of the object to deserialize to
      * @param config the deserialization configuration to use; if {@code null}, uses default configuration
      * @return never returns normally
-     * @throws IllegalArgumentException if {@code xml} is {@code null}
-     * @throws UnsupportedOperationException if {@code xml} is non-null; Jackson's XML backend cannot read from a {@code DataInput}
+     * @throws IllegalArgumentException if {@code targetType} or {@code xml} is {@code null}
+     * @throws UnsupportedOperationException if both arguments are non-null; Jackson's XML backend cannot read from a {@code DataInput}
      *         source. Use the {@code InputStream}, {@code Reader}, {@code byte[]} or {@code String} overloads instead.
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
-    public static <T> T fromXml(final DataInput xml, final Class<? extends T> targetType, final DeserializationConfig config)
+    public static <T> T fromXml(final DataInput xml, final Class<? extends T> targetType, @SuppressWarnings("unused") final DeserializationConfig config)
             throws IllegalArgumentException, UnsupportedOperationException {
-        final XmlMapper xmlMapper = getXmlMapper(config);
+        N.checkArgNotNull(targetType, cs.targetType);
+        N.checkArgNotNull(xml, cs.xml);
 
-        try {
-            return xmlMapper.readValue(xml, targetType);
-        } catch (final IOException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(xmlMapper);
-        }
+        throw new UnsupportedOperationException("DataInput source is not supported for XML deserialization");
     }
 
     /**
@@ -1126,12 +1216,14 @@ public final class XmlMappers {
      * @param <T> the type of the object to return
      * @param xml the XML byte array to deserialize
      * @param targetType the type reference describing the target type
-     * @return the deserialized object
+     * @return the deserialized object, or {@code null} if the XML content represents {@code null}
      * @throws IllegalArgumentException if {@code xml} is {@code null}, or {@code targetType} is {@code null}
      * @throws RuntimeException if the XML cannot be parsed or its content cannot be converted to the requested target type
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
+    @MayReturnNull
     public static <T> T fromXml(final byte[] xml, final TypeReference<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(xml, cs.xml);
         N.checkArgNotNull(targetType, cs.targetType);
 
         try {
@@ -1157,12 +1249,13 @@ public final class XmlMappers {
      * @param offset the start offset in the array
      * @param length the number of bytes to read
      * @param targetType the type reference describing the target type
-     * @return the deserialized object
+     * @return the deserialized object, or {@code null} if the XML content represents {@code null}
      * @throws IllegalArgumentException if {@code xml} is {@code null}, {@code length} is negative, or {@code targetType} is {@code null}.
      * @throws IndexOutOfBoundsException if the requested segment is outside {@code xml}
      * @throws RuntimeException if the XML cannot be parsed or its content cannot be converted to the requested target type
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
+    @MayReturnNull
     public static <T> T fromXml(final byte[] xml, final int offset, final int length, final TypeReference<? extends T> targetType)
             throws IllegalArgumentException, IndexOutOfBoundsException, RuntimeException {
         checkByteRange(xml, offset, length);
@@ -1189,12 +1282,14 @@ public final class XmlMappers {
      * @param <T> the type of the object to return
      * @param xml the XML string to deserialize
      * @param targetType the type reference describing the target type, can be the {@code Type} of {@code Bean/Array/Collection/Map}
-     * @return the deserialized object
+     * @return the deserialized object, or {@code null} if the XML content represents {@code null}
      * @throws IllegalArgumentException if {@code xml} is {@code null}, or {@code targetType} is {@code null}
      * @throws RuntimeException if the XML cannot be parsed or its content cannot be converted to the requested target type
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
+    @MayReturnNull
     public static <T> T fromXml(final String xml, final TypeReference<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(xml, cs.xml);
         N.checkArgNotNull(targetType, cs.targetType);
 
         try {
@@ -1224,17 +1319,22 @@ public final class XmlMappers {
      * @param targetType the type reference describing the target type
      * @param first the first deserialization feature to enable
      * @param features additional deserialization features to enable
-     * @return the deserialized object
-     * @throws IllegalArgumentException if {@code xml} is {@code null}, or {@code targetType}, {@code first} or the {@code features} array is {@code null}.
+     * @return the deserialized object, or {@code null} if the XML content represents {@code null}
+     * @throws IllegalArgumentException if {@code xml}, {@code targetType}, {@code first}, the {@code features} array, or any element of {@code features} is {@code null}.
      * @throws RuntimeException if the XML cannot be parsed or its content cannot be converted to the requested target type
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
+    @MayReturnNull
     @SafeVarargs
     public static <T> T fromXml(final String xml, final TypeReference<? extends T> targetType, final DeserializationFeature first,
             final DeserializationFeature... features) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(xml, cs.xml);
         N.checkArgNotNull(targetType, cs.targetType);
         N.checkArgNotNull(first, cs.first);
         N.checkArgNotNull(features, cs.features);
+        for (final DeserializationFeature feature : features) {
+            N.checkArgNotNull(feature, cs.features);
+        }
 
         // See toXml(Object, SerializationFeature, SerializationFeature...) for why this uses an ObjectReader
         // instead of a feature-derived DeserializationConfig.
@@ -1259,13 +1359,15 @@ public final class XmlMappers {
      * @param xml the XML string to deserialize
      * @param targetType the type reference describing the target type, can be the {@code Type} of {@code Bean/Array/Collection/Map}
      * @param config the deserialization configuration to use; if {@code null}, uses default configuration
-     * @return the deserialized object
+     * @return the deserialized object, or {@code null} if the XML content represents {@code null}
      * @throws IllegalArgumentException if {@code xml} is {@code null}, or {@code targetType} is {@code null}
      * @throws RuntimeException if the XML cannot be parsed or its content cannot be converted to the requested target type
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
+    @MayReturnNull
     public static <T> T fromXml(final String xml, final TypeReference<? extends T> targetType, final DeserializationConfig config)
             throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(xml, cs.xml);
         N.checkArgNotNull(targetType, cs.targetType);
 
         final XmlMapper xmlMapper = getXmlMapper(config);
@@ -1291,13 +1393,15 @@ public final class XmlMappers {
      * @param <T> the type of the object to return
      * @param xml the XML file to read from
      * @param targetType the type reference describing the target type, can be the {@code Type} of {@code Bean/Array/Collection/Map}
-     * @return the deserialized object
+     * @return the deserialized object, or {@code null} if the XML content represents {@code null}
      * @throws IllegalArgumentException if {@code xml} is {@code null}, or {@code targetType} is {@code null}
      * @throws RuntimeException if the XML input cannot be opened, read, or closed, the XML cannot be parsed, or its content cannot be converted to the
      *         requested target type
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
+    @MayReturnNull
     public static <T> T fromXml(final File xml, final TypeReference<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(xml, cs.xml);
         N.checkArgNotNull(targetType, cs.targetType);
 
         try {
@@ -1321,14 +1425,16 @@ public final class XmlMappers {
      * @param xml the XML file to read from
      * @param targetType the type reference describing the target type, can be the {@code Type} of {@code Bean/Array/Collection/Map}
      * @param config the deserialization configuration to use; if {@code null}, uses default configuration
-     * @return the deserialized object
+     * @return the deserialized object, or {@code null} if the XML content represents {@code null}
      * @throws IllegalArgumentException if {@code xml} is {@code null}, or {@code targetType} is {@code null}
      * @throws RuntimeException if the XML input cannot be opened, read, or closed, the XML cannot be parsed, or its content cannot be converted to the
      *         requested target type
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
+    @MayReturnNull
     public static <T> T fromXml(final File xml, final TypeReference<? extends T> targetType, final DeserializationConfig config)
             throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(xml, cs.xml);
         N.checkArgNotNull(targetType, cs.targetType);
 
         final XmlMapper xmlMapper = getXmlMapper(config);
@@ -1357,13 +1463,15 @@ public final class XmlMappers {
      * @param <T> the type of the object to return
      * @param xml the input stream containing XML data
      * @param targetType the type reference describing the target type, can be the {@code Type} of {@code Bean/Array/Collection/Map}
-     * @return the deserialized object
+     * @return the deserialized object, or {@code null} if the XML content represents {@code null}
      * @throws IllegalArgumentException if {@code xml} is {@code null}, or {@code targetType} is {@code null}
      * @throws RuntimeException if reading or closing {@code xml} fails, the XML cannot be parsed, or its content cannot be converted to the requested
      *         target type
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
+    @MayReturnNull
     public static <T> T fromXml(final InputStream xml, final TypeReference<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(xml, cs.xml);
         N.checkArgNotNull(targetType, cs.targetType);
 
         try {
@@ -1391,14 +1499,16 @@ public final class XmlMappers {
      * @param xml the input stream containing XML data
      * @param targetType the type reference describing the target type, can be the {@code Type} of {@code Bean/Array/Collection/Map}
      * @param config the deserialization configuration to use; if {@code null}, uses default configuration
-     * @return the deserialized object
+     * @return the deserialized object, or {@code null} if the XML content represents {@code null}
      * @throws IllegalArgumentException if {@code xml} is {@code null}, or {@code targetType} is {@code null}
      * @throws RuntimeException if reading or closing {@code xml} fails, the XML cannot be parsed, or its content cannot be converted to the requested
      *         target type
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
+    @MayReturnNull
     public static <T> T fromXml(final InputStream xml, final TypeReference<? extends T> targetType, final DeserializationConfig config)
             throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(xml, cs.xml);
         N.checkArgNotNull(targetType, cs.targetType);
 
         final XmlMapper xmlMapper = getXmlMapper(config);
@@ -1427,13 +1537,15 @@ public final class XmlMappers {
      * @param <T> the type of the object to return
      * @param xml the reader containing XML data
      * @param targetType the type reference describing the target type, can be the {@code Type} of {@code Bean/Array/Collection/Map}
-     * @return the deserialized object
+     * @return the deserialized object, or {@code null} if the XML content represents {@code null}
      * @throws IllegalArgumentException if {@code xml} is {@code null}, or {@code targetType} is {@code null}
      * @throws RuntimeException if reading or closing {@code xml} fails, the XML cannot be parsed, or its content cannot be converted to the requested
      *         target type
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
+    @MayReturnNull
     public static <T> T fromXml(final Reader xml, final TypeReference<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(xml, cs.xml);
         N.checkArgNotNull(targetType, cs.targetType);
 
         try {
@@ -1461,14 +1573,16 @@ public final class XmlMappers {
      * @param xml the reader containing XML data
      * @param targetType the type reference describing the target type, can be the {@code Type} of {@code Bean/Array/Collection/Map}
      * @param config the deserialization configuration to use; if {@code null}, uses default configuration
-     * @return the deserialized object
+     * @return the deserialized object, or {@code null} if the XML content represents {@code null}
      * @throws IllegalArgumentException if {@code xml} is {@code null}, or {@code targetType} is {@code null}
      * @throws RuntimeException if reading or closing {@code xml} fails, the XML cannot be parsed, or its content cannot be converted to the requested
      *         target type
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
+    @MayReturnNull
     public static <T> T fromXml(final Reader xml, final TypeReference<? extends T> targetType, final DeserializationConfig config)
             throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(xml, cs.xml);
         N.checkArgNotNull(targetType, cs.targetType);
 
         final XmlMapper xmlMapper = getXmlMapper(config);
@@ -1495,12 +1609,13 @@ public final class XmlMappers {
      * @param <T> the type of the object to return
      * @param xml the URL pointing to XML data
      * @param targetType the type reference describing the target type
-     * @return the deserialized object
+     * @return the deserialized object, or {@code null} if the XML content represents {@code null}
      * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}.
      * @throws RuntimeException if the XML input cannot be opened, read, or closed, the XML cannot be parsed, or its content cannot be converted to the
      *         requested target type
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
+    @MayReturnNull
     public static <T> T fromXml(final URL xml, final TypeReference<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(xml, cs.xml);
         N.checkArgNotNull(targetType, cs.targetType);
@@ -1527,12 +1642,13 @@ public final class XmlMappers {
      * @param xml the URL pointing to XML data
      * @param targetType the type reference describing the target type
      * @param config the deserialization configuration to use; if {@code null}, uses default configuration
-     * @return the deserialized object
+     * @return the deserialized object, or {@code null} if the XML content represents {@code null}
      * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}.
      * @throws RuntimeException if the XML input cannot be opened, read, or closed, the XML cannot be parsed, or its content cannot be converted to the
      *         requested target type
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
+    @MayReturnNull
     public static <T> T fromXml(final URL xml, final TypeReference<? extends T> targetType, final DeserializationConfig config)
             throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(xml, cs.xml);
@@ -1574,6 +1690,7 @@ public final class XmlMappers {
     public static <T> T fromXml(final DataInput xml, final TypeReference<? extends T> targetType)
             throws IllegalArgumentException, UnsupportedOperationException {
         N.checkArgNotNull(targetType, cs.targetType);
+        N.checkArgNotNull(xml, cs.xml);
 
         try {
             return defaultXmlMapper.readValue(xml, defaultXmlMapper.constructType(targetType));
@@ -1606,19 +1723,12 @@ public final class XmlMappers {
      *         source. Use the {@code InputStream}, {@code Reader}, {@code byte[]} or {@code String} overloads instead.
      * @see com.fasterxml.jackson.core.type.TypeReference
      */
-    public static <T> T fromXml(final DataInput xml, final TypeReference<? extends T> targetType, final DeserializationConfig config)
-            throws IllegalArgumentException, UnsupportedOperationException {
+    public static <T> T fromXml(final DataInput xml, final TypeReference<? extends T> targetType,
+            @SuppressWarnings("unused") final DeserializationConfig config) throws IllegalArgumentException, UnsupportedOperationException {
         N.checkArgNotNull(targetType, cs.targetType);
+        N.checkArgNotNull(xml, cs.xml);
 
-        final XmlMapper xmlMapper = getXmlMapper(config);
-
-        try {
-            return xmlMapper.readValue(xml, xmlMapper.constructType(targetType));
-        } catch (final IOException e) {
-            throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(xmlMapper);
-        }
+        throw new UnsupportedOperationException("DataInput source is not supported for XML deserialization");
     }
 
     /**
@@ -1704,6 +1814,11 @@ public final class XmlMappers {
                 // preserves the configured factory properties without repeating provider lookup while the
                 // pool monitor is held.
                 mapper = defaultXmlMapper.copy();
+                // ObjectMapper.setConfig does not update its _typeFactory field, so apply any custom TypeFactory first
+                // (as JsonMappers does).
+                if (config.getTypeFactory() != null) {
+                    mapper.setTypeFactory(config.getTypeFactory());
+                }
                 mapper.setConfig(config);
                 serializationMapperPool.put(config, mapper);
             }
@@ -1732,6 +1847,11 @@ public final class XmlMappers {
                 // preserves the configured factory properties without repeating provider lookup while the
                 // pool monitor is held.
                 mapper = defaultXmlMapper.copy();
+                // ObjectMapper.setConfig does not update its _typeFactory field, so apply any custom TypeFactory first
+                // (as JsonMappers does).
+                if (config.getTypeFactory() != null) {
+                    mapper.setTypeFactory(config.getTypeFactory());
+                }
                 mapper.setConfig(config);
                 deserializationMapperPool.put(config, mapper);
             }
@@ -1900,6 +2020,8 @@ public final class XmlMappers {
          * @throws RuntimeException if the object cannot be serialized as XML, or opening, writing, flushing, or closing the output file fails
          */
         public void toXml(final Object obj, final File output) throws IllegalArgumentException, RuntimeException {
+            N.checkArgNotNull(output, cs.output);
+
             try {
                 xmlMapper.writeValue(output, obj);
             } catch (final IOException e) {
@@ -1925,6 +2047,8 @@ public final class XmlMappers {
          * @throws RuntimeException if the object cannot be serialized as XML, or writing, flushing, or closing {@code output} fails
          */
         public void toXml(final Object obj, final OutputStream output) throws IllegalArgumentException, RuntimeException {
+            N.checkArgNotNull(output, cs.output);
+
             try {
                 xmlMapper.writeValue(output, obj);
             } catch (final IOException e) {
@@ -1950,6 +2074,8 @@ public final class XmlMappers {
          * @throws RuntimeException if the object cannot be serialized as XML, or writing, flushing, or closing {@code output} fails
          */
         public void toXml(final Object obj, final Writer output) throws IllegalArgumentException, RuntimeException {
+            N.checkArgNotNull(output, cs.output);
+
             try {
                 xmlMapper.writeValue(output, obj);
             } catch (final IOException e) {
@@ -1974,6 +2100,8 @@ public final class XmlMappers {
          * @throws RuntimeException if the object cannot be serialized as XML or writing the XML to {@code output} fails
          */
         public void toXml(final Object obj, final DataOutput output) throws IllegalArgumentException, RuntimeException {
+            N.checkArgNotNull(output, cs.output);
+
             try {
                 xmlMapper.writeValue(output, obj);
             } catch (final IOException e) {
@@ -1995,12 +2123,16 @@ public final class XmlMappers {
          * @param <T> the type of the object to return
          * @param xml the XML byte array to deserialize
          * @param targetType the class of the object to deserialize to
-         * @return the deserialized object
+         * @return the deserialized object, or {@code null} if the XML content represents {@code null}
          * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}
          * @throws RuntimeException if the XML cannot be parsed or its content cannot be converted to the requested target type
          * @see com.fasterxml.jackson.core.type.TypeReference
          */
+        @MayReturnNull
         public <T> T fromXml(final byte[] xml, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+            N.checkArgNotNull(xml, cs.xml);
+            N.checkArgNotNull(targetType, cs.targetType);
+
             try {
                 return xmlMapper.readValue(xml, targetType);
             } catch (final IOException e) {
@@ -2024,15 +2156,17 @@ public final class XmlMappers {
          * @param offset the start offset in the array
          * @param length the number of bytes to read
          * @param targetType the class of the object to deserialize to
-         * @return the deserialized object
+         * @return the deserialized object, or {@code null} if the XML content represents {@code null}
          * @throws IllegalArgumentException if {@code xml} is {@code null}, {@code length} is negative, or {@code targetType} is {@code null}.
          * @throws IndexOutOfBoundsException if the requested segment is outside {@code xml}
          * @throws RuntimeException if the XML cannot be parsed or its content cannot be converted to the requested target type
          * @see com.fasterxml.jackson.core.type.TypeReference
          */
+        @MayReturnNull
         public <T> T fromXml(final byte[] xml, final int offset, final int length, final Class<? extends T> targetType)
                 throws IllegalArgumentException, IndexOutOfBoundsException, RuntimeException {
             checkByteRange(xml, offset, length);
+            N.checkArgNotNull(targetType, cs.targetType);
 
             try {
                 return xmlMapper.readValue(xml, offset, length, targetType);
@@ -2054,12 +2188,16 @@ public final class XmlMappers {
          * @param <T> the type of the object to return
          * @param xml the XML string to deserialize
          * @param targetType the class of the object to deserialize to
-         * @return the deserialized object
+         * @return the deserialized object, or {@code null} if the XML content represents {@code null}
          * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}
          * @throws RuntimeException if the XML cannot be parsed or its content cannot be converted to the requested target type
          * @see com.fasterxml.jackson.core.type.TypeReference
          */
+        @MayReturnNull
         public <T> T fromXml(final String xml, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+            N.checkArgNotNull(xml, cs.xml);
+            N.checkArgNotNull(targetType, cs.targetType);
+
             try {
                 return xmlMapper.readValue(xml, targetType);
             } catch (final JsonProcessingException e) {
@@ -2081,13 +2219,15 @@ public final class XmlMappers {
          * @param <T> the type of the object to return
          * @param xml the XML file to read from
          * @param targetType the class of the object to deserialize to
-         * @return the deserialized object
+         * @return the deserialized object, or {@code null} if the XML content represents {@code null}
          * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}
          * @throws RuntimeException if the XML input cannot be opened, read, or closed, the XML cannot be parsed, or its content cannot be converted to the
          *         requested target type
          * @see com.fasterxml.jackson.core.type.TypeReference
          */
+        @MayReturnNull
         public <T> T fromXml(final File xml, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+            N.checkArgNotNull(xml, cs.xml);
             N.checkArgNotNull(targetType, cs.targetType);
 
             try {
@@ -2114,13 +2254,17 @@ public final class XmlMappers {
          * @param <T> the type of the object to return
          * @param xml the input stream containing XML data
          * @param targetType the class of the object to deserialize to
-         * @return the deserialized object
+         * @return the deserialized object, or {@code null} if the XML content represents {@code null}
          * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}
          * @throws RuntimeException if reading or closing {@code xml} fails, the XML cannot be parsed, or its content cannot be converted to the requested
          *         target type
          * @see com.fasterxml.jackson.core.type.TypeReference
          */
+        @MayReturnNull
         public <T> T fromXml(final InputStream xml, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+            N.checkArgNotNull(xml, cs.xml);
+            N.checkArgNotNull(targetType, cs.targetType);
+
             try {
                 return xmlMapper.readValue(xml, targetType);
             } catch (final IOException e) {
@@ -2145,13 +2289,17 @@ public final class XmlMappers {
          * @param <T> the type of the object to return
          * @param xml the reader containing XML data
          * @param targetType the class of the object to deserialize to
-         * @return the deserialized object
+         * @return the deserialized object, or {@code null} if the XML content represents {@code null}
          * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}
          * @throws RuntimeException if reading or closing {@code xml} fails, the XML cannot be parsed, or its content cannot be converted to the requested
          *         target type
          * @see com.fasterxml.jackson.core.type.TypeReference
          */
+        @MayReturnNull
         public <T> T fromXml(final Reader xml, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+            N.checkArgNotNull(xml, cs.xml);
+            N.checkArgNotNull(targetType, cs.targetType);
+
             try {
                 return xmlMapper.readValue(xml, targetType);
             } catch (final IOException e) {
@@ -2174,12 +2322,13 @@ public final class XmlMappers {
          * @param <T> the type of the object to return
          * @param xml the URL pointing to XML data
          * @param targetType the class of the object to deserialize to
-         * @return the deserialized object
+         * @return the deserialized object, or {@code null} if the XML content represents {@code null}
          * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}.
          * @throws RuntimeException if the XML input cannot be opened, read, or closed, the XML cannot be parsed, or its content cannot be converted to the
          *         requested target type
          * @see com.fasterxml.jackson.core.type.TypeReference
          */
+        @MayReturnNull
         public <T> T fromXml(final URL xml, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
             N.checkArgNotNull(xml, cs.xml);
             N.checkArgNotNull(targetType, cs.targetType);
@@ -2208,12 +2357,15 @@ public final class XmlMappers {
          * @param xml the DataInput containing XML data
          * @param targetType the class of the object to deserialize to
          * @return never returns normally
-         * @throws IllegalArgumentException if {@code xml} is {@code null}
-         * @throws UnsupportedOperationException if {@code xml} is non-null; Jackson's XML backend cannot read from a {@code DataInput}
+         * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}
+         * @throws UnsupportedOperationException if both arguments are non-null; Jackson's XML backend cannot read from a {@code DataInput}
          *         source. Use the {@code InputStream}, {@code Reader}, {@code byte[]} or {@code String} overloads instead.
          * @see com.fasterxml.jackson.core.type.TypeReference
          */
         public <T> T fromXml(final DataInput xml, final Class<? extends T> targetType) throws IllegalArgumentException, UnsupportedOperationException {
+            N.checkArgNotNull(targetType, cs.targetType);
+            N.checkArgNotNull(xml, cs.xml);
+
             try {
                 return xmlMapper.readValue(xml, targetType);
             } catch (final IOException e) {
@@ -2235,12 +2387,14 @@ public final class XmlMappers {
          * @param <T> the type of the object to return
          * @param xml the XML byte array to deserialize
          * @param targetType the type reference describing the target type
-         * @return the deserialized object
+         * @return the deserialized object, or {@code null} if the XML content represents {@code null}
          * @throws IllegalArgumentException if {@code xml} is {@code null}, or {@code targetType} is {@code null}
          * @throws RuntimeException if the XML cannot be parsed or its content cannot be converted to the requested target type
          * @see com.fasterxml.jackson.core.type.TypeReference
          */
+        @MayReturnNull
         public <T> T fromXml(final byte[] xml, final TypeReference<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+            N.checkArgNotNull(xml, cs.xml);
             N.checkArgNotNull(targetType, cs.targetType);
 
             try {
@@ -2267,12 +2421,13 @@ public final class XmlMappers {
          * @param offset the start offset in the array
          * @param length the number of bytes to read
          * @param targetType the type reference describing the target type
-         * @return the deserialized object
+         * @return the deserialized object, or {@code null} if the XML content represents {@code null}
          * @throws IllegalArgumentException if {@code xml} is {@code null}, {@code length} is negative, or {@code targetType} is {@code null}.
          * @throws IndexOutOfBoundsException if the requested segment is outside {@code xml}
          * @throws RuntimeException if the XML cannot be parsed or its content cannot be converted to the requested target type
          * @see com.fasterxml.jackson.core.type.TypeReference
          */
+        @MayReturnNull
         public <T> T fromXml(final byte[] xml, final int offset, final int length, final TypeReference<? extends T> targetType)
                 throws IllegalArgumentException, IndexOutOfBoundsException, RuntimeException {
             checkByteRange(xml, offset, length);
@@ -2299,12 +2454,14 @@ public final class XmlMappers {
          * @param <T> the type of the object to return
          * @param xml the XML string to deserialize
          * @param targetType the type reference describing the target type, can be the {@code Type} of {@code Bean/Array/Collection/Map}
-         * @return the deserialized object
+         * @return the deserialized object, or {@code null} if the XML content represents {@code null}
          * @throws IllegalArgumentException if {@code xml} is {@code null}, or {@code targetType} is {@code null}
          * @throws RuntimeException if the XML cannot be parsed or its content cannot be converted to the requested target type
          * @see com.fasterxml.jackson.core.type.TypeReference
          */
+        @MayReturnNull
         public <T> T fromXml(final String xml, final TypeReference<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+            N.checkArgNotNull(xml, cs.xml);
             N.checkArgNotNull(targetType, cs.targetType);
 
             try {
@@ -2328,13 +2485,15 @@ public final class XmlMappers {
          * @param <T> the type of the object to return
          * @param xml the XML file to read from
          * @param targetType the type reference describing the target type, can be the {@code Type} of {@code Bean/Array/Collection/Map}
-         * @return the deserialized object
+         * @return the deserialized object, or {@code null} if the XML content represents {@code null}
          * @throws IllegalArgumentException if {@code xml} is {@code null}, or {@code targetType} is {@code null}
          * @throws RuntimeException if the XML input cannot be opened, read, or closed, the XML cannot be parsed, or its content cannot be converted to the
          *         requested target type
          * @see com.fasterxml.jackson.core.type.TypeReference
          */
+        @MayReturnNull
         public <T> T fromXml(final File xml, final TypeReference<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+            N.checkArgNotNull(xml, cs.xml);
             N.checkArgNotNull(targetType, cs.targetType);
 
             try {
@@ -2361,13 +2520,15 @@ public final class XmlMappers {
          * @param <T> the type of the object to return
          * @param xml the input stream containing XML data
          * @param targetType the type reference describing the target type, can be the {@code Type} of {@code Bean/Array/Collection/Map}
-         * @return the deserialized object
+         * @return the deserialized object, or {@code null} if the XML content represents {@code null}
          * @throws IllegalArgumentException if {@code xml} is {@code null}, or {@code targetType} is {@code null}
          * @throws RuntimeException if reading or closing {@code xml} fails, the XML cannot be parsed, or its content cannot be converted to the requested
          *         target type
          * @see com.fasterxml.jackson.core.type.TypeReference
          */
+        @MayReturnNull
         public <T> T fromXml(final InputStream xml, final TypeReference<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+            N.checkArgNotNull(xml, cs.xml);
             N.checkArgNotNull(targetType, cs.targetType);
 
             try {
@@ -2394,13 +2555,15 @@ public final class XmlMappers {
          * @param <T> the type of the object to return
          * @param xml the reader containing XML data
          * @param targetType the type reference describing the target type, can be the {@code Type} of {@code Bean/Array/Collection/Map}
-         * @return the deserialized object
+         * @return the deserialized object, or {@code null} if the XML content represents {@code null}
          * @throws IllegalArgumentException if {@code xml} is {@code null}, or {@code targetType} is {@code null}
          * @throws RuntimeException if reading or closing {@code xml} fails, the XML cannot be parsed, or its content cannot be converted to the requested
          *         target type
          * @see com.fasterxml.jackson.core.type.TypeReference
          */
+        @MayReturnNull
         public <T> T fromXml(final Reader xml, final TypeReference<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+            N.checkArgNotNull(xml, cs.xml);
             N.checkArgNotNull(targetType, cs.targetType);
 
             try {
@@ -2425,12 +2588,13 @@ public final class XmlMappers {
          * @param <T> the type of the object to return
          * @param xml the URL pointing to XML data
          * @param targetType the type reference describing the target type, can be the {@code Type} of {@code Bean/Array/Collection/Map}
-         * @return the deserialized object
+         * @return the deserialized object, or {@code null} if the XML content represents {@code null}
          * @throws IllegalArgumentException if {@code xml} or {@code targetType} is {@code null}.
          * @throws RuntimeException if the XML input cannot be opened, read, or closed, the XML cannot be parsed, or its content cannot be converted to the
          *         requested target type
          * @see com.fasterxml.jackson.core.type.TypeReference
          */
+        @MayReturnNull
         public <T> T fromXml(final URL xml, final TypeReference<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
             N.checkArgNotNull(xml, cs.xml);
             N.checkArgNotNull(targetType, cs.targetType);
@@ -2466,6 +2630,7 @@ public final class XmlMappers {
          */
         public <T> T fromXml(final DataInput xml, final TypeReference<? extends T> targetType) throws IllegalArgumentException, UnsupportedOperationException {
             N.checkArgNotNull(targetType, cs.targetType);
+            N.checkArgNotNull(xml, cs.xml);
 
             try {
                 return xmlMapper.readValue(xml, xmlMapper.constructType(targetType));

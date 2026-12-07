@@ -27,7 +27,6 @@ import java.util.Collection;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Random;
-import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.IntConsumer;
 import java.util.function.IntFunction;
@@ -52,9 +51,9 @@ import com.landawn.abacus.util.stream.IntStream;
  * int array as the underlying storage mechanism, providing direct primitive access without
  * wrapper object allocation.</p>
  *
- * <p><b>Key Features:</b>
+ * <p><b>Key Features:</b></p>
  * <ul>
- *   <li><b>Zero-Boxing Overhead:</b> Direct int primitive storage without Integer wrapper allocation</li>
+ *   <li><b>Primitive Storage:</b> Direct int storage; operations returning or backed by {@link java.util.Set Set}, {@link Multiset}, or {@link Collection} may box values</li>
  *   <li><b>Memory Efficiency:</b> Compact int array storage with minimal memory overhead</li>
  *   <li><b>High Performance:</b> Optimized algorithms for integer-specific operations</li>
  *   <li><b>Rich Mathematical API:</b> Statistical operations like min, max, median, sum</li>
@@ -65,7 +64,7 @@ import com.landawn.abacus.util.stream.IntStream;
  *   <li><b>Type Conversions:</b> Seamless conversion to other numeric primitive lists</li>
  * </ul>
  *
- * <p><b>Common Use Cases:</b>
+ * <p><b>Common Use Cases:</b></p>
  * <ul>
  *   <li><b>Numerical Computing:</b> Mathematical calculations and algorithms</li>
  *   <li><b>Data Analysis:</b> Statistical computations on large integer datasets</li>
@@ -117,7 +116,7 @@ import com.landawn.abacus.util.stream.IntStream;
  * List<Integer> boxedList = numbers.boxed();          // To boxed collection
  * }</pre>
  *
- * <p><b>Performance Characteristics:</b>
+ * <p><b>Performance Characteristics:</b></p>
  * <ul>
  *   <li><b>Element Access:</b> O(1) for get/set operations by index</li>
  *   <li><b>Insertion:</b> O(1) amortized for append, O(n) for middle insertion</li>
@@ -128,7 +127,7 @@ import com.landawn.abacus.util.stream.IntStream;
  *   <li><b>Mathematical Operations:</b> O(n) for statistical calculations</li>
  * </ul>
  *
- * <p><b>Memory Efficiency:</b>
+ * <p><b>Memory Efficiency:</b></p>
  * <ul>
  *   <li><b>Storage:</b> 4 bytes per backing-array slot, plus list/array headers, alignment, and any spare capacity</li>
  *   <li><b>vs List&lt;Integer&gt;:</b> Typically lower memory use because values need no {@code Integer} wrapper objects</li>
@@ -136,7 +135,7 @@ import com.landawn.abacus.util.stream.IntStream;
  *   <li><b>Maximum Size:</b> Limited by {@code MAX_ARRAY_SIZE} (typically Integer.MAX_VALUE - 8)</li>
  * </ul>
  *
- * <p><b>Integer-Specific Operations:</b>
+ * <p><b>Integer-Specific Operations:</b></p>
  * <ul>
  *   <li><b>Range Generation:</b> {@code range()}, {@code rangeClosed()} for arithmetic sequences</li>
  *   <li><b>Mathematical Functions:</b> {@code min()}, {@code max()}, {@code lowerMedian()}</li>
@@ -145,7 +144,7 @@ import com.landawn.abacus.util.stream.IntStream;
  *   <li><b>Bulk Updates:</b> {@code replaceAll()}, {@code replaceIf()} for value transformations</li>
  * </ul>
  *
- * <p><b>Factory Methods:</b>
+ * <p><b>Factory Methods:</b></p>
  * <ul>
  *   <li><b>{@code of(int...)}:</b> Create from varargs array</li>
  *   <li><b>{@code copyOf(int[])}:</b> Create defensive copy of array</li>
@@ -155,7 +154,7 @@ import com.landawn.abacus.util.stream.IntStream;
  *   <li><b>{@code random(int)}:</b> Create with random integer values</li>
  * </ul>
  *
- * <p><b>Conversion Methods:</b>
+ * <p><b>Conversion Methods:</b></p>
  * <ul>
  *   <li><b>{@code toArray()}:</b> Convert to primitive int array</li>
  *   <li><b>{@code toLongList()}:</b> Convert to LongList with promoted values</li>
@@ -165,7 +164,7 @@ import com.landawn.abacus.util.stream.IntStream;
  *   <li><b>{@code stream()}:</b> Convert to IntStream for functional processing</li>
  * </ul>
  *
- * <p><b>Deque-like Operations:</b>
+ * <p><b>Deque-like Operations:</b></p>
  * <ul>
  *   <li><b>{@code addFirst(int)}:</b> Insert at beginning (O(n) operation)</li>
  *   <li><b>{@code addLast(int)}:</b> Insert at end (O(1) amortized)</li>
@@ -175,7 +174,7 @@ import com.landawn.abacus.util.stream.IntStream;
  *   <li><b>{@code getLast()}:</b> Access last element (O(1) operation)</li>
  * </ul>
  *
- * <p><b>Thread Safety:</b>
+ * <p><b>Thread Safety:</b></p>
  * <ul>
  *   <li><b>Not Thread-Safe:</b> This implementation is not synchronized</li>
  *   <li><b>External Synchronization:</b> Required for concurrent access</li>
@@ -184,7 +183,7 @@ import com.landawn.abacus.util.stream.IntStream;
  *       including mutation through an aliased backing array</li>
  * </ul>
  *
- * <p><b>Capacity Management:</b>
+ * <p><b>Capacity Management:</b></p>
  * <ul>
  *   <li><b>Initial Capacity:</b> The no-argument constructor starts with shared zero-length storage;
  *       first growth allocates at least 10 elements</li>
@@ -193,7 +192,7 @@ import com.landawn.abacus.util.stream.IntStream;
  *   <li><b>Trimming:</b> {@code trimToSize()} to reduce memory footprint</li>
  * </ul>
  *
- * <p><b>Error Handling:</b>
+ * <p><b>Error Handling:</b></p>
  * <ul>
  *   <li><b>IndexOutOfBoundsException:</b> For invalid index access</li>
  *   <li><b>NoSuchElementException:</b> For operations on empty lists</li>
@@ -201,7 +200,7 @@ import com.landawn.abacus.util.stream.IntStream;
  *   <li><b>OutOfMemoryError:</b> When capacity exceeds available memory</li>
  * </ul>
  *
- * <p><b>Serialization Support:</b>
+ * <p><b>Serialization Support:</b></p>
  * <ul>
  *   <li><b>Serializable:</b> Implements {@link java.io.Serializable}</li>
  *   <li><b>Version Identification:</b> A fixed {@code serialVersionUID} identifies this serialized form</li>
@@ -211,7 +210,7 @@ import com.landawn.abacus.util.stream.IntStream;
  *   <li><b>Cross-Platform:</b> Platform-independent serialized format</li>
  * </ul>
  *
- * <p><b>Integration with Collections Framework:</b>
+ * <p><b>Integration with Collections Framework:</b></p>
  * <ul>
  *   <li><b>RandomAccess:</b> Indicates efficient random access capabilities</li>
  *   <li><b>Collection Compatibility:</b> Seamless conversion to standard collections</li>
@@ -219,7 +218,7 @@ import com.landawn.abacus.util.stream.IntStream;
  *   <li><b>Stream API:</b> Full integration with IntStream for functional processing</li>
  * </ul>
  *
- * <p><b>Mathematical and Statistical Operations:</b>
+ * <p><b>Mathematical and Statistical Operations:</b></p>
  * <ul>
  *   <li><b>Aggregation:</b> Sum, min, max operations via stream API</li>
  *   <li><b>Central Tendency:</b> Median selection without reordering this list</li>
@@ -227,7 +226,7 @@ import com.landawn.abacus.util.stream.IntStream;
  *   <li><b>Duplicate Detection:</b> {@code containsDuplicates()}, {@code removeDuplicates()}</li>
  * </ul>
  *
- * <p><b>Comparison with Alternatives:</b>
+ * <p><b>Comparison with Alternatives:</b></p>
  * <ul>
  *   <li><b>vs List&lt;Integer&gt;:</b> Typically lower memory use and no boxing for primitive operations</li>
  *   <li><b>vs int[]:</b> Dynamic sizing, rich API, set operations, statistical functions</li>
@@ -235,7 +234,7 @@ import com.landawn.abacus.util.stream.IntStream;
  *   <li><b>vs Vector&lt;Integer&gt;:</b> Not synchronized, better performance, modern API</li>
  * </ul>
  *
- * <p><b>Best Practices:</b>
+ * <p><b>Best Practices:</b></p>
  * <ul>
  *   <li>Use {@code IntList} when working primarily with int primitives</li>
  *   <li>Specify initial capacity for known data sizes to avoid resizing</li>
@@ -245,7 +244,7 @@ import com.landawn.abacus.util.stream.IntStream;
  *   <li>Use set operations instead of manual intersection/difference calculations</li>
  * </ul>
  *
- * <p><b>Performance Tips:</b>
+ * <p><b>Performance Tips:</b></p>
  * <ul>
  *   <li>Pre-size lists with known capacity using the {@code IntList(int)} constructor</li>
  *   <li>Use {@code addLast()} instead of {@code addFirst()} for better performance</li>
@@ -254,7 +253,7 @@ import com.landawn.abacus.util.stream.IntStream;
  *   <li>Consider {@code parallelSort()} for large datasets</li>
  * </ul>
  *
- * <p><b>Common Patterns:</b>
+ * <p><b>Common Patterns:</b></p>
  * <ul>
  *   <li><b>Index Collections:</b> {@code IntList indices = IntList.range(0, array.length);}</li>
  *   <li><b>Random Sampling:</b> {@code IntList sample = IntList.random(0, population, sampleSize);}</li>
@@ -262,7 +261,7 @@ import com.landawn.abacus.util.stream.IntStream;
  *   <li><b>Data Transformation:</b> {@code IntList doubled = IntList.of(1, 2, 3).stream().map(value -> value * 2).toIntList();}</li>
  * </ul>
  *
- * <p><b>Related Classes:</b>
+ * <p><b>Related Classes:</b></p>
  * <ul>
  *   <li><b>{@link PrimitiveList}:</b> Abstract base class for all primitive list types</li>
  *   <li><b>{@link LongList}:</b> Similar implementation for long primitives</li>
@@ -368,7 +367,7 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
      * length of the array.
      *
      * <p><b>Note:</b> Since the array is used directly, any external modifications to the
-     * array will affect this list and vice versa until an operation replaces the backing array.
+     * array will affect this list and vice versa until an operation replaces the backing array.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -391,7 +390,7 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
      * The list will contain the first <i>size</i> elements from the array.
      *
      * <p><b>Note:</b> Since the array is used directly, any external modifications to the
-     * array will affect this list and vice versa until an operation replaces the backing array.
+     * array will affect this list and vice versa until an operation replaces the backing array.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -536,7 +535,7 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
      * Creates a new IntList containing a sequence of integers from startInclusive (inclusive)
      * to endExclusive (exclusive), incremented by the specified step value.
      *
-     * <p>Examples:
+     * <p>Examples:</p>
      * <ul>
      * <li>range(0, 10, 2) returns [0, 2, 4, 6, 8]</li>
      * <li>range(10, 0, -2) returns [10, 8, 6, 4, 2]</li>
@@ -587,7 +586,7 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
      * Creates a new IntList containing a sequence of integers from startInclusive
      * to endInclusive (both inclusive), incremented by the specified step value.
      *
-     * <p>Examples:
+     * <p>Examples:</p>
      * <ul>
      * <li>rangeClosed(0, 10, 2) returns [0, 2, 4, 6, 8, 10]</li>
      * <li>rangeClosed(10, 0, -2) returns [10, 8, 6, 4, 2, 0]</li>
@@ -635,13 +634,13 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
 
     /**
      * Creates a new IntList filled with random int values. Each element is generated
-     * using {@link Random#nextInt()}, which produces values across the entire range of int
+     * using {@link ThreadLocalRandom#nextInt()}, which produces values across the entire range of int
      * (from {@link Integer#MIN_VALUE} to {@link Integer#MAX_VALUE}).
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * IntList a = IntList.random(5);  // size 5, each element a random int
-     * IntList b = IntList.random(0);  // empty list (len is 0)
+     * IntList b = IntList.random(0);  // empty list (length is 0)
      * }</pre>
      *
      * <p>Randomness comes from {@link java.util.concurrent.ThreadLocalRandom#current()}, the calling thread's
@@ -652,9 +651,13 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
      * @param length the number of random elements to generate. Must be non-negative.
      * @return a new IntList containing random int values
      * @throws NegativeArraySizeException if {@code length} is negative
-     * @see Random#nextInt()
+     * @see ThreadLocalRandom#nextInt()
      */
     public static IntList random(final int length) throws NegativeArraySizeException {
+        if (length == 0) {
+            return new IntList();
+        }
+
         final int[] a = new int[length];
         final ThreadLocalRandom random = ThreadLocalRandom.current();
 
@@ -670,12 +673,12 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
      * Each element is randomly generated to be greater than or equal to startInclusive
      * and less than endExclusive.
      *
-     * <p>The distribution of values is uniform across the specified range.
+     * <p>The distribution of values is uniform across the specified range.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * IntList a = IntList.random(0, 10, 5);  // size 5, each element in [0, 10)
-     * IntList b = IntList.random(0, 10, 0);  // empty list (len is 0)
+     * IntList b = IntList.random(0, 10, 0);  // empty list (length is 0)
      * IntList.random(5, 5, 3);               // throws IllegalArgumentException (start >= end)
      * }</pre>
      *
@@ -690,7 +693,7 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
      * @return a new IntList containing random values within the specified range
      * @throws IllegalArgumentException if {@code startInclusive >= endExclusive}.
      * @throws NegativeArraySizeException if {@code length} is negative
-     * @see Random#nextInt(int)
+     * @see ThreadLocalRandom#nextInt(int)
      */
     public static IntList random(final int startInclusive, final int endExclusive, final int length)
             throws IllegalArgumentException, NegativeArraySizeException {
@@ -698,11 +701,15 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
             throw new IllegalArgumentException("'startInclusive' (" + startInclusive + ") must be less than 'endExclusive' (" + endExclusive + ")");
         }
 
+        if (length == 0) {
+            return new IntList();
+        }
+
         final int[] a = new int[length];
         final ThreadLocalRandom random = ThreadLocalRandom.current();
         final long mod = (long) endExclusive - (long) startInclusive;
 
-        if (mod < Integer.MAX_VALUE) {
+        if (mod <= Integer.MAX_VALUE) {
             final int n = (int) mod;
 
             for (int i = 0; i < length; i++) {
@@ -867,9 +874,16 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
 
         final int numNew = c.size();
 
-        ensureCapacity(size + numNew);
+        // Same overflow report as addAll(index, ...): the int sum would wrap negative.
+        final long newSizeLong = (long) size + numNew;
 
-        N.copy(c.internalArray(), 0, elementData, size, numNew);
+        if (newSizeLong > MAX_ARRAY_SIZE) {
+            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
+        }
+
+        ensureCapacity((int) newSizeLong);
+
+        N.copy(c.elementData, 0, elementData, size, numNew);
 
         size += numNew;
 
@@ -897,18 +911,40 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
         }
 
         final int numNew = c.size();
+        final long newSizeLong = (long) size + numNew;
 
-        ensureCapacity(size + numNew);
-
-        final int numMoved = size - index;
-
-        if (numMoved > 0) {
-            N.copy(elementData, index, elementData, index + numNew, numMoved);
+        if (newSizeLong > MAX_ARRAY_SIZE) {
+            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
         }
 
-        N.copy(c.internalArray(), 0, elementData, index, numNew);
+        final int newSize = (int) newSizeLong;
+        final int numMoved = size - index;
 
-        size += numNew;
+        // Review 2026-11-28: when the array grows, build it in one pass (prefix, inserted, suffix), as Short/Byte/Boolean/
+        // CharList do, instead of ensureCapacity's copy followed by an in-place shift.
+        if (elementData.length < newSize) {
+            final int[] newData = new int[calNewCapacity(newSize, elementData.length)];
+
+            if (index > 0) {
+                N.copy(elementData, 0, newData, 0, index);
+            }
+
+            N.copy(c.elementData, 0, newData, index, numNew);
+
+            if (numMoved > 0) {
+                N.copy(elementData, index, newData, index + numNew, numMoved);
+            }
+
+            elementData = newData;
+        } else {
+            if (numMoved > 0) {
+                N.copy(elementData, index, elementData, index + numNew, numMoved);
+            }
+
+            N.copy(c.elementData, 0, elementData, index, numNew);
+        }
+
+        size = newSize;
 
         return true;
     }
@@ -947,18 +983,40 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
         }
 
         final int numNew = a.length;
+        final long newSizeLong = (long) size + numNew;
 
-        ensureCapacity(size + numNew);
-
-        final int numMoved = size - index;
-
-        if (numMoved > 0) {
-            N.copy(elementData, index, elementData, index + numNew, numMoved);
+        if (newSizeLong > MAX_ARRAY_SIZE) {
+            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
         }
 
-        N.copy(a, 0, elementData, index, numNew);
+        final int newSize = (int) newSizeLong;
+        final int numMoved = size - index;
 
-        size += numNew;
+        // Review 2026-11-28: when the array grows, build it in one pass (prefix, inserted, suffix), as Short/Byte/Boolean/
+        // CharList do, instead of ensureCapacity's copy followed by an in-place shift.
+        if (elementData.length < newSize) {
+            final int[] newData = new int[calNewCapacity(newSize, elementData.length)];
+
+            if (index > 0) {
+                N.copy(elementData, 0, newData, 0, index);
+            }
+
+            N.copy(a, 0, newData, index, numNew);
+
+            if (numMoved > 0) {
+                N.copy(elementData, index, newData, index + numNew, numMoved);
+            }
+
+            elementData = newData;
+        } else {
+            if (numMoved > 0) {
+                N.copy(elementData, index, elementData, index + numNew, numMoved);
+            }
+
+            N.copy(a, 0, elementData, index, numNew);
+        }
+
+        size = newSize;
 
         return true;
     }
@@ -1023,23 +1081,22 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
      *         {@code false} otherwise
      */
     public boolean removeAllOccurrences(final int e) {
-        int w = 0;
+        int w = indexOf(e);
 
-        for (int i = 0; i < size; i++) {
+        if (w < 0) {
+            return false;
+        }
+
+        for (int i = w + 1; i < size; i++) {
             if (elementData[i] != e) {
                 elementData[w++] = elementData[i];
             }
         }
 
-        final int numRemoved = size - w;
+        N.fill(elementData, w, size, 0);
+        size = w;
 
-        if (numRemoved > 0) {
-            N.fill(elementData, w, size, 0);
-
-            size = w;
-        }
-
-        return numRemoved > 0;
+        return true;
     }
 
     /**
@@ -1181,8 +1238,7 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
             if (lastKept >= 0) {
                 idx = lastKept;
             } else {
-                // Membership only: the kept order comes from the in-place compaction, so a plain HashSet suffices.
-                final Set<Integer> set = N.newHashSet(size);
+                final N.IntKeySet set = new N.IntKeySet(Math.min(64, size));
                 set.add(elementData[0]);
 
                 for (int i = 1; i < size; i++) {
@@ -1294,17 +1350,82 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
     }
 
     private int batchRemove(final IntList c, final boolean complement) {
+        if (size == 0) {
+            return 0;
+        }
+
+        if (this == c) {
+            if (complement) {
+                return 0;
+            }
+
+            final int removed = size;
+            clear();
+            return removed;
+        }
+
         final int[] elementData = this.elementData;//NOSONAR
 
         int w = 0;
 
         // Compaction must not change membership when another list wraps the same array.
         if (elementData == c.elementData || needToSet(size(), c.size())) {
-            final Set<Integer> set = c.toSet();
+            if (size < c.size) {
+                // Hash the smaller list (this) and tick off hits while reading c before mutating elementData.
+                final N.IntKeySet unmatched = new N.IntKeySet(Math.min(64, size));
 
-            for (int i = 0; i < size; i++) {
-                if (set.contains(elementData[i]) == complement) {
-                    elementData[w++] = elementData[i];
+                for (int i = 0; i < size; i++) {
+                    unmatched.add(elementData[i]);
+                }
+
+                boolean anyMatched = false;
+
+                for (int i = 0, len = c.size; i < len; i++) {
+                    if (unmatched.remove(c.elementData[i])) {
+                        anyMatched = true;
+
+                        if (unmatched.isEmpty()) {
+                            break;
+                        }
+                    }
+                }
+
+                if (!anyMatched) {
+                    if (!complement) {
+                        return 0;
+                    }
+
+                    final int removed = size;
+                    clear();
+                    return removed;
+                }
+
+                if (unmatched.isEmpty()) {
+                    if (complement) {
+                        return 0;
+                    }
+
+                    final int removed = size;
+                    clear();
+                    return removed;
+                }
+
+                for (int i = 0; i < size; i++) {
+                    if (unmatched.contains(elementData[i]) != complement) {
+                        elementData[w++] = elementData[i];
+                    }
+                }
+            } else {
+                final N.IntKeySet set = new N.IntKeySet(Math.min(64, c.size));
+
+                for (int i = 0, len = c.size; i < len; i++) {
+                    set.add(c.elementData[i]);
+                }
+
+                for (int i = 0; i < size; i++) {
+                    if (set.contains(elementData[i]) == complement) {
+                        elementData[w++] = elementData[i];
+                    }
                 }
             }
         } else {
@@ -1443,7 +1564,7 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
      * is removed and replaced with all elements from the replacement list.
      *
      * <p>If the replacement list has a different size than the range being replaced,
-     * the list will grow or shrink accordingly.
+     * the list will grow or shrink accordingly.</p>
      *
      * @param fromIndex the starting index (inclusive) of the range to replace
      * @param toIndex the ending index (exclusive) of the range to replace
@@ -1470,21 +1591,33 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
         }
 
         final int newSize = (int) newSizeLong;
+        final int replacementSize = replacement.size();
 
         if (elementData.length < newSize) {
-            // Grow with the same amortized policy ensureCapacity uses. Sizing the array to exactly
-            // newSize would make a loop of growing replaceRange calls reallocate and copy every time.
-            elementData = N.copyOf(elementData, calNewCapacity(newSize, elementData.length));
-        }
+            // Grow with the same amortized policy ensureCapacity uses, copying prefix/replacement/suffix once.
+            final int[] newData = new int[calNewCapacity(newSize, elementData.length)];
 
-        if (toIndex - fromIndex != replacement.size() && toIndex != size) {
-            N.copy(elementData, toIndex, elementData, fromIndex + replacement.size(), size - toIndex);
-        }
+            if (fromIndex > 0) {
+                N.copy(elementData, 0, newData, 0, fromIndex);
+            }
 
-        N.copy(replacement.elementData, 0, elementData, fromIndex, replacement.size());
+            N.copy(replacement.elementData, 0, newData, fromIndex, replacementSize);
 
-        if (newSize < size) {
-            N.fill(elementData, newSize, size, 0);
+            if (toIndex < size) {
+                N.copy(elementData, toIndex, newData, fromIndex + replacementSize, size - toIndex);
+            }
+
+            elementData = newData;
+        } else {
+            if (toIndex - fromIndex != replacementSize && toIndex != size) {
+                N.copy(elementData, toIndex, elementData, fromIndex + replacementSize, size - toIndex);
+            }
+
+            N.copy(replacement.elementData, 0, elementData, fromIndex, replacementSize);
+
+            if (newSize < size) {
+                N.fill(elementData, newSize, size, 0);
+            }
         }
 
         this.size = newSize;
@@ -1496,7 +1629,7 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
      * is removed and replaced with all elements from the replacement array.
      *
      * <p>If the replacement array has a different length than the range being replaced,
-     * the list will grow or shrink accordingly.
+     * the list will grow or shrink accordingly.</p>
      *
      * @param fromIndex the starting index (inclusive) of the range to replace
      * @param toIndex the ending index (exclusive) of the range to replace
@@ -1525,19 +1658,30 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
         final int newSize = (int) newSizeLong;
 
         if (elementData.length < newSize) {
-            // Grow with the same amortized policy ensureCapacity uses. Sizing the array to exactly
-            // newSize would make a loop of growing replaceRange calls reallocate and copy every time.
-            elementData = N.copyOf(elementData, calNewCapacity(newSize, elementData.length));
-        }
+            // Grow with the same amortized policy ensureCapacity uses, copying prefix/replacement/suffix once.
+            final int[] newData = new int[calNewCapacity(newSize, elementData.length)];
 
-        if (toIndex - fromIndex != replacement.length && toIndex != size) {
-            N.copy(elementData, toIndex, elementData, fromIndex + replacement.length, size - toIndex);
-        }
+            if (fromIndex > 0) {
+                N.copy(elementData, 0, newData, 0, fromIndex);
+            }
 
-        N.copy(replacement, 0, elementData, fromIndex, replacement.length);
+            N.copy(replacement, 0, newData, fromIndex, replacement.length);
 
-        if (newSize < size) {
-            N.fill(elementData, newSize, size, 0);
+            if (toIndex < size) {
+                N.copy(elementData, toIndex, newData, fromIndex + replacement.length, size - toIndex);
+            }
+
+            elementData = newData;
+        } else {
+            if (toIndex - fromIndex != replacement.length && toIndex != size) {
+                N.copy(elementData, toIndex, elementData, fromIndex + replacement.length, size - toIndex);
+            }
+
+            N.copy(replacement, 0, elementData, fromIndex, replacement.length);
+
+            if (newSize < size) {
+                N.fill(elementData, newSize, size, 0);
+            }
         }
 
         this.size = newSize;
@@ -1562,6 +1706,10 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
     public int replaceAll(final int oldVal, final int newVal) {
         if (size() == 0) {
             return 0;
+        }
+
+        if (oldVal == newVal) {
+            return frequency(oldVal);
         }
 
         int result = 0;
@@ -1679,7 +1827,7 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
      * More formally, returns {@code true} if and only if this list contains
      * at least one element {@code e} such that {@code e == valueToFind}.
      *
-     * <p>This method performs a linear search through the list.
+     * <p>This method performs a linear search through the list.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1773,7 +1921,7 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
      */
     @Override
     public boolean containsAll(final IntList c) {
-        if (N.isEmpty(c)) {
+        if (N.isEmpty(c) || c == this) {
             return true;
         } else if (isEmpty()) {
             return false;
@@ -1781,9 +1929,12 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
 
         if (needToSet(size(), c.size())) {
             if (size() > c.size()) {
-                // Hash the smaller operand: tick off c's distinct values during one scan of this list,
-                // instead of boxing every element of the larger list into a set.
-                final Set<Integer> set = c.toSet();
+                // Hash the smaller operand: tick off c's distinct values during one scan of this list.
+                final N.IntKeySet set = new N.IntKeySet(Math.min(64, c.size));
+
+                for (int i = 0, len = c.size; i < len; i++) {
+                    set.add(c.elementData[i]);
+                }
 
                 for (int i = 0; i < size; i++) {
                     if (set.remove(elementData[i]) && set.isEmpty()) {
@@ -1794,7 +1945,11 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
                 return false;
             }
 
-            final Set<Integer> set = this.toSet();
+            final N.IntKeySet set = new N.IntKeySet(Math.min(64, size));
+
+            for (int i = 0; i < size; i++) {
+                set.add(elementData[i]);
+            }
 
             for (int i = 0, len = c.size(); i < len; i++) {
                 if (!set.contains(c.elementData[i])) {
@@ -1856,30 +2011,28 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
             return true;
         }
 
-        if (needToSet(size(), c.size())) {
-            if (size() > c.size()) {
-                // Hash the smaller operand and probe it with the larger one.
-                final Set<Integer> set = c.toSet();
+        if (c == this) {
+            return false;
+        }
 
-                for (int i = 0; i < size; i++) {
-                    if (set.contains(elementData[i])) {
-                        return false;
-                    }
-                }
+        final IntList smaller = size <= c.size() ? this : c;
+        final IntList larger = smaller == this ? c : this;
 
-                return true;
+        if (needToSet(smaller.size, larger.size)) {
+            final N.IntKeySet set = new N.IntKeySet(Math.min(64, smaller.size));
+
+            for (int i = 0, len = smaller.size; i < len; i++) {
+                set.add(smaller.elementData[i]);
             }
 
-            final Set<Integer> set = this.toSet();
-
-            for (int i = 0, len = c.size(); i < len; i++) {
-                if (set.contains(c.elementData[i])) {
+            for (int i = 0, len = larger.size; i < len; i++) {
+                if (set.contains(larger.elementData[i])) {
                     return false;
                 }
             }
         } else {
-            for (int i = 0, len = c.size(); i < len; i++) {
-                if (contains(c.elementData[i])) {
+            for (int i = 0, len = larger.size; i < len; i++) {
+                if (smaller.contains(larger.elementData[i])) {
                     return false;
                 }
             }
@@ -1928,21 +2081,76 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
      */
     @Override
     public IntList intersection(final IntList b) {
-        if (isEmpty()) {
+        if (isEmpty() || N.isEmpty(b)) {
             return new IntList();
         }
 
-        if (N.isEmpty(b)) {
-            return new IntList();
+        if (b == this) {
+            return copy();
         }
 
-        final Multiset<Integer> bOccurrences = b.toMultiset();
+        if (size < b.size) {
+            // Hash the smaller operand (this) to bound auxiliary memory to O(min(|this|, |b|)).
+            final IntCountMap remaining = new IntCountMap(Math.min(64, size));
+
+            for (int i = 0; i < size; i++) {
+                remaining.increment(elementData[i]);
+            }
+
+            final IntCountMap matched = new IntCountMap(remaining.distinctSize());
+
+            for (int i = 0, len = b.size; i < len; i++) {
+                final int v = b.elementData[i];
+
+                if (remaining.decrementIfPositive(v)) {
+                    matched.increment(v);
+
+                    if (remaining.totalCount() == 0) {
+                        return copy();
+                    }
+                }
+            }
+
+            final int matchedCount = (int) matched.totalCount();
+
+            if (matchedCount == 0) {
+                return new IntList();
+            }
+
+            final IntList c = new IntList(matchedCount);
+
+            for (int i = 0, len = size; i < len; i++) {
+                final int v = elementData[i];
+
+                if (matched.decrementIfPositive(v)) {
+                    c.add(v);
+
+                    if (matched.totalCount() == 0) {
+                        break;
+                    }
+                }
+            }
+
+            return c;
+        }
+
+        final IntCountMap bOccurrences = new IntCountMap(Math.min(64, b.size));
+
+        for (int i = 0, len = b.size; i < len; i++) {
+            bOccurrences.increment(b.elementData[i]);
+        }
 
         final IntList c = new IntList(N.min(9, size(), b.size()));
 
         for (int i = 0, len = size(); i < len; i++) {
-            if (bOccurrences.remove(elementData[i])) {
-                c.add(elementData[i]);
+            final int v = elementData[i];
+
+            if (bOccurrences.decrementIfPositive(v)) {
+                c.add(v);
+
+                if (bOccurrences.totalCount() == 0) {
+                    break;
+                }
             }
         }
 
@@ -2013,13 +2221,84 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
             return of(N.copyOfRange(elementData, 0, size()));
         }
 
-        final Multiset<Integer> bOccurrences = b.toMultiset();
+        if (b == this) {
+            return new IntList();
+        }
+
+        if (size < b.size) {
+            // Hash the smaller operand (this) to bound auxiliary memory to O(min(|this|, |b|)).
+            final IntCountMap remaining = new IntCountMap(Math.min(64, size));
+
+            for (int i = 0; i < size; i++) {
+                remaining.increment(elementData[i]);
+            }
+
+            final IntCountMap cancelled = new IntCountMap(remaining.distinctSize());
+
+            for (int i = 0, len = b.size; i < len; i++) {
+                final int v = b.elementData[i];
+
+                if (remaining.decrementIfPositive(v)) {
+                    cancelled.increment(v);
+
+                    if (remaining.totalCount() == 0) {
+                        return new IntList();
+                    }
+                }
+            }
+
+            final int cancelledCount = (int) cancelled.totalCount();
+
+            if (cancelledCount == 0) {
+                return copy();
+            }
+
+            final IntList c = new IntList(size - cancelledCount);
+
+            for (int i = 0, len = size; i < len; i++) {
+                final int v = elementData[i];
+
+                if (!cancelled.decrementIfPositive(v)) {
+                    c.add(v);
+                } else if (cancelled.totalCount() == 0) {
+                    final int tailLen = len - i - 1;
+
+                    if (tailLen > 0) {
+                        c.ensureCapacity(c.size + tailLen);
+                        N.copy(elementData, i + 1, c.elementData, c.size, tailLen);
+                        c.size += tailLen;
+                    }
+
+                    break;
+                }
+            }
+
+            return c;
+        }
+
+        final IntCountMap bOccurrences = new IntCountMap(Math.min(64, b.size));
+
+        for (int i = 0, len = b.size; i < len; i++) {
+            bOccurrences.increment(b.elementData[i]);
+        }
 
         final IntList c = new IntList(N.min(size(), N.max(9, size() - b.size())));
 
         for (int i = 0, len = size(); i < len; i++) {
-            if (!bOccurrences.remove(elementData[i])) {
-                c.add(elementData[i]);
+            final int v = elementData[i];
+
+            if (!bOccurrences.decrementIfPositive(v)) {
+                c.add(v);
+            } else if (bOccurrences.totalCount() == 0) {
+                final int tailLen = len - i - 1;
+
+                if (tailLen > 0) {
+                    c.ensureCapacity(c.size + tailLen);
+                    N.copy(elementData, i + 1, c.elementData, c.size, tailLen);
+                    c.size += tailLen;
+                }
+
+                break;
             }
         }
 
@@ -2066,7 +2345,7 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
      * in the number of occurrences.
      *
      * <p>The order of elements is preserved, with elements from this list appearing first,
-     * followed by elements from the specified list.
+     * followed by elements from the specified list.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2095,6 +2374,7 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
      * @return a new IntList containing elements that are in either list but not in both,
      *         considering the number of occurrences.
      *         Returns a copy of this list if {@code b} is {@code null} or empty, or a copy of {@code b} if this list is empty
+     * @throws OutOfMemoryError if the resulting list length exceeds the maximum supported array size
      * @see #symmetricDifference(int[])
      * @see #difference(IntList)
      * @see #intersection(IntList)
@@ -2105,24 +2385,131 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
             return this.copy();
         } else if (isEmpty()) {
             return b.copy();
+        } else if (b == this) {
+            return new IntList();
         }
 
-        final Multiset<Integer> bOccurrences = b.toMultiset();
-        final IntList c = new IntList(N.max(9, Math.abs(size() - b.size())));
+        if (size < b.size) {
+            // Hash only this list's distinct elements to bound auxiliary memory to O(min(|this|, |b|)):
+            // values absent from this list survive in b unconditionally, and for values in this list the
+            // earliest max(0, count_b - count_a) positions in b survive in index order.
+            final IntCountMap bCountsForA = new IntCountMap(Math.min(64, size));
+
+            for (int i = 0; i < size; i++) {
+                bCountsForA.putZeroIfAbsent(elementData[i]);
+            }
+
+            for (int i = 0, len = b.size; i < len; i++) {
+                bCountsForA.incrementIfPresent(b.elementData[i]);
+            }
+
+            if (bCountsForA.totalCount() == 0) {
+                final long totalLen = (long) size + b.size;
+
+                if (totalLen > MAX_ARRAY_SIZE) {
+                    throw new OutOfMemoryError("Required capacity is too large: " + totalLen + " > " + MAX_ARRAY_SIZE);
+                }
+
+                final int[] res = new int[(int) totalLen];
+                N.copy(elementData, 0, res, 0, size);
+                N.copy(b.elementData, 0, res, size, b.size);
+                return of(res);
+            }
+
+            // Not presized for size: most elements may cancel, and the result keeps this array (review 2026-11-28: a
+            // size-long array was retained for a one-element result). ensureCapacity below sizes it for the final length.
+            final IntList c = new IntList(Math.min(size, 9));
+            int cancelledCount = 0;
+
+            for (int i = 0; i < size; i++) {
+                final int v = elementData[i];
+
+                if (bCountsForA.decrementIfPositive(v)) {
+                    cancelledCount++;
+                } else {
+                    c.add(v);
+                }
+            }
+
+            final long totalLen = (long) size + b.size - 2L * cancelledCount;
+
+            if (totalLen > MAX_ARRAY_SIZE) {
+                throw new OutOfMemoryError("Required capacity is too large: " + totalLen + " > " + MAX_ARRAY_SIZE);
+            }
+
+            c.ensureCapacity((int) totalLen);
+            final int[] res = c.elementData;
+            int w = c.size;
+            int skipped = 0;
+
+            for (int i = 0, bLen = b.size; i < bLen; i++) {
+                final int v = b.elementData[i];
+
+                if (bCountsForA.decrementOrAbsent(v)) {
+                    res[w++] = v;
+                } else if (++skipped == cancelledCount) {
+                    final int tailLen = bLen - i - 1;
+
+                    if (tailLen > 0) {
+                        N.copy(b.elementData, i + 1, res, w, tailLen);
+                        w += tailLen;
+                    }
+
+                    break;
+                }
+            }
+
+            c.size = w;
+            return c;
+        }
+
+        final IntCountMap bOccurrences = new IntCountMap(Math.min(64, b.size));
+
+        for (int i = 0, len = b.size; i < len; i++) {
+            bOccurrences.increment(b.elementData[i]);
+        }
+
+        final IntList c = new IntList(N.max(9, size - b.size));
 
         for (int i = 0, len = size(); i < len; i++) {
-            if (!bOccurrences.remove(elementData[i])) {
-                c.add(elementData[i]);
+            final int v = elementData[i];
+
+            if (!bOccurrences.decrementIfPositive(v)) {
+                c.add(v);
+            } else if (bOccurrences.totalCount() == 0) {
+                final int tailLen = len - i - 1;
+
+                if (tailLen > 0) {
+                    c.ensureCapacity(c.size + tailLen);
+                    N.copy(elementData, i + 1, c.elementData, c.size, tailLen);
+                    c.size += tailLen;
+                }
+
+                return c;
             }
         }
 
-        for (int i = 0, len = b.size(); i < len; i++) {
-            if (bOccurrences.remove(b.elementData[i])) {
-                c.add(b.elementData[i]);
+        final long remaining = bOccurrences.totalCount();
+
+        if (remaining > 0) {
+            final long totalLen = c.size + remaining;
+
+            if (totalLen > MAX_ARRAY_SIZE) {
+                throw new OutOfMemoryError("Required capacity is too large: " + totalLen + " > " + MAX_ARRAY_SIZE);
             }
 
-            if (bOccurrences.isEmpty()) {
-                break;
+            c.ensureCapacity((int) totalLen);
+
+            for (int i = 0, len = b.size(); i < len; i++) {
+                final int v = b.elementData[i];
+
+                if (bOccurrences.decrementIfPositive(v)) {
+                    c.add(v);
+
+                    if (bOccurrences.totalCount() == 0) {
+                        break;
+                    }
+                }
             }
         }
 
@@ -2149,8 +2536,8 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
      * the result is a subsequence of the second operand by value. The complete result also includes the
      * first operand's unmatched occurrences and is not necessarily equal to
      * {@code difference(b)}
-     * followed by {@code b.difference(this)} when the second operand holds duplicates of a partially
-     * cancelled value. For example {@code IntList.of(2).symmetricDifference(IntList.of(2, 1, 2))}
+     * followed by {@code IntList.of(b).difference(this)} when the second operand holds duplicates of a partially
+     * cancelled value. For example {@code IntList.of(2).symmetricDifference(new int[] {2, 1, 2})}
      * returns {@code [2, 1]}, whereas concatenating the two differences would give {@code [1, 2]};
      * both contain the same elements.</p>
      *
@@ -2158,6 +2545,7 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
      * @return a new IntList containing elements that are in either this list or the array but not in both,
      *         considering the number of occurrences.
      *         Returns a copy of this list if {@code b} is {@code null} or empty, or a copy of {@code b} if this list is empty
+     * @throws OutOfMemoryError if the resulting list length exceeds the maximum supported array size
      * @see #symmetricDifference(IntList)
      * @see #difference(int[])
      * @see #intersection(int[])
@@ -2857,7 +3245,11 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
         rangeCheck(i);
         rangeCheck(j);
 
-        set(i, set(j, elementData[i]));
+        if (i != j) {
+            final int tmp = elementData[i];
+            elementData[i] = elementData[j];
+            elementData[j] = tmp;
+        }
     }
 
     /**
@@ -2969,12 +3361,20 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
     @Override
     public List<IntList> split(final int fromIndex, final int toIndex, final int chunkSize) throws IndexOutOfBoundsException, IllegalArgumentException {
         checkFromToIndex(fromIndex, toIndex);
+        N.checkArgPositive(chunkSize, cs.chunkSize);
 
-        final List<int[]> arrays = N.split(elementData, fromIndex, toIndex, chunkSize);
-        final List<IntList> result = new ArrayList<>(arrays.size());
+        final int len = toIndex - fromIndex;
 
-        for (final int[] array : arrays) {
-            result.add(of(array));
+        if (len == 0) {
+            return new ArrayList<>();
+        }
+
+        final List<IntList> result = new ArrayList<>((len - 1) / chunkSize + 1);
+
+        for (int i = fromIndex; i < toIndex;) {
+            final int end = (toIndex - i) <= chunkSize ? toIndex : i + chunkSize;
+            result.add(of(N.copyOfRange(elementData, i, end)));
+            i = end;
         }
 
         return result;
@@ -2994,7 +3394,7 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
     @Override
     public IntList trimToSize() {
         if (elementData.length > size) {
-            elementData = N.copyOfRange(elementData, 0, size);
+            elementData = size == 0 ? N.EMPTY_INT_ARRAY : N.copyOfRange(elementData, 0, size);
         }
 
         return this;
@@ -3115,6 +3515,10 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
      * @return a new LongList containing all elements from this list converted to long values
      */
     public LongList toLongList() {
+        if (size == 0) {
+            return new LongList();
+        }
+
         final long[] a = new long[size];
 
         for (int i = 0; i < size; i++) {
@@ -3139,6 +3543,10 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
      * @return a new FloatList containing all elements from this list converted to float values
      */
     public FloatList toFloatList() {
+        if (size == 0) {
+            return new FloatList();
+        }
+
         final float[] a = new float[size];
 
         for (int i = 0; i < size; i++) {
@@ -3162,6 +3570,10 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
      * @return a new DoubleList containing all elements from this list converted to double values
      */
     public DoubleList toDoubleList() {
+        if (size == 0) {
+            return new DoubleList();
+        }
+
         final double[] a = new double[size];
 
         for (int i = 0; i < size; i++) {
@@ -3409,7 +3821,9 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
     public int removeLast() throws NoSuchElementException {
         throwNoSuchElementExceptionIfEmpty();
 
-        return removeAt(size - 1);
+        final int oldValue = elementData[--size];
+        elementData[size] = 0;
+        return oldValue;
     }
 
     /**
@@ -3532,7 +3946,299 @@ public final class IntList extends PrimitiveList<Integer, int[], IntList> {
             throw new InvalidObjectException("Invalid serialized IntList: size=" + sz + ", elementData=" + (a == null ? "null" : a.getClass().getSimpleName()));
         }
 
-        elementData = array;
+        elementData = array.length == 0 ? N.EMPTY_INT_ARRAY : array;
         size = sz;
+    }
+
+    /**
+     * Open-addressing (linear-probing) {@code int -> int} occurrence map, shared with {@link FloatList}.
+     * Falls back to a boxed {@link java.util.Map} if probe chains exceed the linear budget or table size exceeds {@code 1 << 30}.
+     */
+    static final class IntCountMap {
+        private static final int MAX_BITS = 30;
+        private static final int FREE_PROBES = 64;
+        private static final int PROBE_SLACK = 1024;
+
+        private int[] keys;
+        private int[] counts;
+        private boolean[] used;
+        private int shift;
+        private int size;
+        private long totalCount;
+        private int chargedProbes;
+        private java.util.Map<Integer, int[]> boxed;
+
+        IntCountMap(final int expectedSize) {
+            allocate(Math.min(MAX_BITS, 33 - Integer.numberOfLeadingZeros(Math.max(expectedSize, 2) - 1)));
+        }
+
+        private void allocate(final int bits) {
+            final int cap = 1 << bits;
+            keys = new int[cap];
+            counts = new int[cap];
+            used = new boolean[cap];
+            shift = 32 - bits;
+        }
+
+        int distinctSize() {
+            return boxed != null ? boxed.size() : size;
+        }
+
+        long totalCount() {
+            return totalCount;
+        }
+
+        void increment(final int key) {
+            if (boxed != null) {
+                final int[] holder = boxed.get(key);
+
+                if (holder != null) {
+                    holder[0]++;
+                } else {
+                    boxed.put(key, new int[] { 1 });
+                }
+
+                totalCount++;
+                return;
+            }
+
+            final int mask = keys.length - 1;
+            int slot = (key * 0x9E3779B9) >>> shift;
+            int probes = 0;
+
+            while (used[slot]) {
+                if (keys[slot] == key) {
+                    counts[slot]++;
+                    totalCount++;
+                    return;
+                }
+
+                if (++probes > FREE_PROBES && ++chargedProbes > size + PROBE_SLACK) {
+                    moveToBoxed(keys, counts, used);
+                    increment(key);
+                    return;
+                }
+
+                slot = (slot + 1) & mask;
+            }
+
+            used[slot] = true;
+            keys[slot] = key;
+            counts[slot] = 1;
+            totalCount++;
+
+            if (++size > (keys.length >>> 1)) {
+                grow();
+            }
+        }
+
+        void putZeroIfAbsent(final int key) {
+            if (boxed != null) {
+                boxed.computeIfAbsent(key, k -> new int[1]);
+                return;
+            }
+
+            final int mask = keys.length - 1;
+            int slot = (key * 0x9E3779B9) >>> shift;
+            int probes = 0;
+
+            while (used[slot]) {
+                if (keys[slot] == key) {
+                    return;
+                }
+
+                if (++probes > FREE_PROBES && ++chargedProbes > size + PROBE_SLACK) {
+                    moveToBoxed(keys, counts, used);
+                    boxed.computeIfAbsent(key, k -> new int[1]);
+                    return;
+                }
+
+                slot = (slot + 1) & mask;
+            }
+
+            used[slot] = true;
+            keys[slot] = key;
+            counts[slot] = 0;
+
+            if (++size > (keys.length >>> 1)) {
+                grow();
+            }
+        }
+
+        void incrementIfPresent(final int key) {
+            if (boxed != null) {
+                final int[] holder = boxed.get(key);
+
+                if (holder != null) {
+                    holder[0]++;
+                    totalCount++;
+                }
+
+                return;
+            }
+
+            if (size == 0) {
+                return;
+            }
+
+            final int mask = keys.length - 1;
+            int slot = (key * 0x9E3779B9) >>> shift;
+            int probes = 0;
+
+            while (used[slot]) {
+                if (keys[slot] == key) {
+                    counts[slot]++;
+                    totalCount++;
+                    return;
+                }
+
+                if (++probes > FREE_PROBES && ++chargedProbes > size + PROBE_SLACK) {
+                    moveToBoxed(keys, counts, used);
+                    incrementIfPresent(key);
+                    return;
+                }
+
+                slot = (slot + 1) & mask;
+            }
+        }
+
+        boolean decrementIfPositive(final int key) {
+            if (totalCount == 0) {
+                return false;
+            }
+
+            if (boxed != null) {
+                final int[] holder = boxed.get(key);
+
+                if (holder != null && holder[0] > 0) {
+                    holder[0]--;
+                    totalCount--;
+                    return true;
+                }
+
+                return false;
+            }
+
+            final int mask = keys.length - 1;
+            int slot = (key * 0x9E3779B9) >>> shift;
+            int probes = 0;
+
+            while (used[slot]) {
+                if (keys[slot] == key) {
+                    if (counts[slot] > 0) {
+                        counts[slot]--;
+                        totalCount--;
+                        return true;
+                    }
+
+                    return false;
+                }
+
+                if (++probes > FREE_PROBES && ++chargedProbes > size + PROBE_SLACK) {
+                    moveToBoxed(keys, counts, used);
+                    return decrementIfPositive(key);
+                }
+
+                slot = (slot + 1) & mask;
+            }
+
+            return false;
+        }
+
+        boolean decrementOrAbsent(final int key) {
+            if (boxed != null) {
+                final int[] holder = boxed.get(key);
+
+                if (holder == null) {
+                    return true;
+                }
+
+                if (holder[0] > 0) {
+                    holder[0]--;
+                    totalCount--;
+                    return true;
+                }
+
+                return false;
+            }
+
+            if (size == 0) {
+                return true;
+            }
+
+            final int mask = keys.length - 1;
+            int slot = (key * 0x9E3779B9) >>> shift;
+            int probes = 0;
+
+            while (used[slot]) {
+                if (keys[slot] == key) {
+                    if (counts[slot] > 0) {
+                        counts[slot]--;
+                        totalCount--;
+                        return true;
+                    }
+
+                    return false;
+                }
+
+                if (++probes > FREE_PROBES && ++chargedProbes > size + PROBE_SLACK) {
+                    moveToBoxed(keys, counts, used);
+                    return decrementOrAbsent(key);
+                }
+
+                slot = (slot + 1) & mask;
+            }
+
+            return true;
+        }
+
+        private void grow() {
+            final int[] oldKeys = keys;
+            final int[] oldCounts = counts;
+            final boolean[] oldUsed = used;
+            final int bits = 33 - shift;
+
+            if (bits > MAX_BITS) {
+                moveToBoxed(oldKeys, oldCounts, oldUsed);
+                return;
+            }
+
+            allocate(bits);
+            final int mask = keys.length - 1;
+
+            for (int i = 0; i < oldKeys.length; i++) {
+                if (oldUsed[i]) {
+                    int slot = (oldKeys[i] * 0x9E3779B9) >>> shift;
+                    int probes = 0;
+
+                    while (used[slot]) {
+                        if (++probes > FREE_PROBES && ++chargedProbes > size + PROBE_SLACK) {
+                            moveToBoxed(oldKeys, oldCounts, oldUsed);
+                            return;
+                        }
+
+                        slot = (slot + 1) & mask;
+                    }
+
+                    used[slot] = true;
+                    keys[slot] = oldKeys[i];
+                    counts[slot] = oldCounts[i];
+                }
+            }
+        }
+
+        private void moveToBoxed(final int[] oldKeys, final int[] oldCounts, final boolean[] oldUsed) {
+            boxed = N.newHashMap(size);
+
+            for (int i = 0; i < oldKeys.length; i++) {
+                if (oldUsed[i]) {
+                    boxed.put(oldKeys[i], new int[] { oldCounts[i] });
+                }
+            }
+
+            keys = null;
+            counts = null;
+            used = null;
+        }
     }
 }

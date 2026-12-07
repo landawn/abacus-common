@@ -161,9 +161,13 @@ public class JodaInstantTypeTest extends TestBase {
     @Test
     public void testSerializeTo_NoConfig() throws IOException {
         Instant instant = new Instant(1703502645123L);
-
-        instantType.serializeTo(characterWriter, instant, null);
-        verify(characterWriter).write(anyString());
+        final com.landawn.abacus.util.BufferedJsonWriter writer = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            instantType.serializeTo(writer, instant, null);
+            assertEquals("2023-12-25T11:10:45.123Z", writer.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(writer);
+        }
     }
 
     @Test
@@ -184,8 +188,13 @@ public class JodaInstantTypeTest extends TestBase {
         when(config.getDateTimeFormat()).thenReturn(DateTimeFormat.ISO_8601_DATE_TIME);
         when(config.getStringQuotation()).thenReturn((char) 0);
 
-        instantType.serializeTo(characterWriter, instant, config);
-        verify(characterWriter).write(anyString());
+        final com.landawn.abacus.util.BufferedJsonWriter writer = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            instantType.serializeTo(writer, instant, config);
+            assertEquals("2023-12-25T11:10:45Z", writer.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(writer);
+        }
     }
 
     @Test
@@ -195,8 +204,13 @@ public class JodaInstantTypeTest extends TestBase {
         when(config.getDateTimeFormat()).thenReturn(DateTimeFormat.ISO_8601_TIMESTAMP);
         when(config.getStringQuotation()).thenReturn((char) 0);
 
-        instantType.serializeTo(characterWriter, instant, config);
-        verify(characterWriter).write(anyString());
+        final com.landawn.abacus.util.BufferedJsonWriter writer = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            instantType.serializeTo(writer, instant, config);
+            assertEquals("2023-12-25T11:10:45.123Z", writer.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(writer);
+        }
     }
 
     @Test
@@ -206,9 +220,13 @@ public class JodaInstantTypeTest extends TestBase {
         when(config.getDateTimeFormat()).thenReturn(DateTimeFormat.ISO_8601_TIMESTAMP);
         when(config.getStringQuotation()).thenReturn('"');
 
-        instantType.serializeTo(characterWriter, instant, config);
-        verify(characterWriter, times(2)).write('"');
-        verify(characterWriter).write(anyString());
+        final com.landawn.abacus.util.BufferedJsonWriter writer = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            instantType.serializeTo(writer, instant, config);
+            assertEquals("\"2023-12-25T11:10:45.123Z\"", writer.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(writer);
+        }
     }
 
     // --- regression tests for 2026-06-10 deep-review fixes ---
@@ -343,5 +361,18 @@ public class JodaInstantTypeTest extends TestBase {
         final StringBuilder sb = new StringBuilder();
         type.appendTo(sb, null);
         assertEquals("null", sb.toString());
+    }
+
+    @Test
+    public void testValueOfObjectAcceptsCalendarAndOutOfRangeReadableInstantDirectly() {
+        final java.util.Calendar cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC"));
+        cal.setTimeInMillis(1703502645123L);
+        assertEquals(1703502645123L, instantType.valueOf((Object) cal).getMillis());
+
+        final DateTime year10000 = new DateTime(10000, 1, 1, 0, 0, DateTimeZone.UTC);
+        assertEquals(year10000.getMillis(), instantType.valueOf((Object) year10000).getMillis());
+
+        final Instant same = new Instant(42L);
+        org.junit.jupiter.api.Assertions.assertSame(same, instantType.valueOf((Object) same));
     }
 }

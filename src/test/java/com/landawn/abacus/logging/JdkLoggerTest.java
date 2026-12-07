@@ -3,6 +3,7 @@ package com.landawn.abacus.logging;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Field;
@@ -354,4 +355,24 @@ public class JdkLoggerTest extends TestBase {
         }
     }
     // ---- perf review 2026-09-26 G005 end ----
+
+    @Test
+    public void testConstructorRejectsNullNameAndPackageLogPreservesCaller() {
+        assertThrows(IllegalArgumentException.class, () -> new JdkLogger(null));
+
+        jdkLogger.setLevel(Level.ALL);
+        final RuntimeException ex = new RuntimeException("pkg");
+        logger.log(AbstractLogger.LogLevel.INFO, "pkg-msg");
+        logger.log(AbstractLogger.LogLevel.ERROR, "pkg-err", ex);
+
+        assertEquals(2, testHandler.records.size());
+        assertEquals(Level.INFO, testHandler.records.get(0).getLevel());
+        assertEquals("pkg-msg", testHandler.records.get(0).getMessage());
+        assertEquals(JdkLoggerTest.class.getName(), testHandler.records.get(0).getSourceClassName());
+        assertEquals("testConstructorRejectsNullNameAndPackageLogPreservesCaller", testHandler.records.get(0).getSourceMethodName());
+
+        assertEquals(Level.SEVERE, testHandler.records.get(1).getLevel());
+        assertSame(ex, testHandler.records.get(1).getThrown());
+        assertEquals(JdkLoggerTest.class.getName(), testHandler.records.get(1).getSourceClassName());
+    }
 }

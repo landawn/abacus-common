@@ -1795,4 +1795,102 @@ public class SuppliersTest extends TestBase {
     }
     // ---- bug review 2026-09-30 G144 end ----
 
+    @Test
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public void testRegisteredSupplierRejectsWrongRuntimeType() {
+        // Fresh proxy types, not shared library classes (HashBag/LRUMap stayed registered with a wrong supplier for the
+        // rest of the JVM, and a re-run failed on the first assertTrue).
+        final Class<? extends Collection> collectionType = (Class) freshProxyType(List.class);
+        final Class<? extends Map> mapType = (Class) freshProxyType(Map.class);
+
+        Assertions.assertTrue(Suppliers.registerForCollection((Class) collectionType, ArrayList::new));
+        Assertions.assertFalse(Suppliers.registerForCollection((Class) collectionType, ArrayList::new));
+        Assertions.assertTrue(Suppliers.registerForMap((Class) mapType, HashMap::new));
+        Assertions.assertFalse(Suppliers.registerForMap((Class) mapType, HashMap::new));
+
+        Assertions.assertThrows(ClassCastException.class, () -> Suppliers.ofCollection(collectionType).get());
+        Assertions.assertThrows(ClassCastException.class, () -> Suppliers.ofMap(mapType).get());
+    }
+
+    /**
+     * Returns a proxy class implementing {@code type}, defined by a new class loader on every call. A registration on it
+     * is invisible to every other test and dies with the loader, so the JVM-global supplier pools are left untouched and
+     * the test can be re-run in the same JVM.
+     */
+    @SuppressWarnings("deprecation")
+    private static Class<?> freshProxyType(final Class<?> type) {
+        return java.lang.reflect.Proxy.getProxyClass(new ClassLoader(SuppliersTest.class.getClassLoader()) {
+        }, type);
+    }
+
+    @Test
+    public void testOfCollectionAndOfMapReuseBuiltInSingletons() {
+        Assertions.assertSame(Suppliers.ofTreeSet(), Suppliers.ofCollection(TreeSet.class));
+        Assertions.assertSame(Suppliers.ofArrayDeque(), Suppliers.ofCollection(ArrayDeque.class));
+        Assertions.assertSame(Suppliers.ofMultiset(), Suppliers.ofCollection(Multiset.class));
+        Assertions.assertSame(Suppliers.ofDeque(), Suppliers.ofCollection(Queue.class));
+        Assertions.assertSame(Suppliers.ofDeque(), Suppliers.ofCollection(Deque.class));
+        Assertions.assertSame(Suppliers.ofDeque(), Suppliers.ofCollection(java.util.AbstractQueue.class));
+        Assertions.assertSame(Suppliers.ofLinkedBlockingQueue(), Suppliers.ofCollection(java.util.concurrent.BlockingQueue.class));
+        Assertions.assertSame(Suppliers.ofLinkedBlockingQueue(), Suppliers.ofCollection(LinkedBlockingQueue.class));
+        Assertions.assertSame(Suppliers.ofLinkedBlockingDeque(), Suppliers.ofCollection(java.util.concurrent.BlockingDeque.class));
+        Assertions.assertSame(Suppliers.ofLinkedBlockingDeque(), Suppliers.ofCollection(LinkedBlockingDeque.class));
+        Assertions.assertSame(Suppliers.ofConcurrentLinkedQueue(), Suppliers.ofCollection(ConcurrentLinkedQueue.class));
+        Assertions.assertSame(Suppliers.ofPriorityQueue(), Suppliers.ofCollection(PriorityQueue.class));
+        Assertions.assertSame(Suppliers.ofCollection(java.util.concurrent.ConcurrentSkipListSet.class),
+                Suppliers.ofCollection(java.util.concurrent.ConcurrentSkipListSet.class));
+        Assertions.assertEquals(java.util.concurrent.ConcurrentSkipListSet.class,
+                Suppliers.ofCollection(java.util.concurrent.ConcurrentSkipListSet.class).get().getClass());
+        Assertions.assertEquals(Multiset.class, Suppliers.ofCollection(Multiset.class).get().getClass());
+
+        Assertions.assertSame(Suppliers.ofTreeMap(), Suppliers.ofMap(TreeMap.class));
+        Assertions.assertSame(Suppliers.ofConcurrentNavigableMap(), Suppliers.ofMap(ConcurrentSkipListMap.class));
+        Assertions.assertSame(Suppliers.ofMap(ConcurrentNavigableMap.class), Suppliers.ofMap(ConcurrentSkipListMap.class));
+    }
+
+    @Test
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public void testOfMultimapValidatesValueTypeBeforeCachingMapType() {
+        final Class<? extends Map> listMapType = (Class) freshProxyType(Map.class);
+        Assertions.assertThrows(IllegalArgumentException.class, () -> Suppliers.ofListMultimap(listMapType, null));
+        Assertions.assertTrue(Suppliers.registerForMap((Class) listMapType, HashMap::new));
+
+        final Class<? extends Map> setMapType = (Class) freshProxyType(Map.class);
+        Assertions.assertThrows(IllegalArgumentException.class, () -> Suppliers.ofSetMultimap(setMapType, null));
+        Assertions.assertTrue(Suppliers.registerForMap((Class) setMapType, HashMap::new));
+    }
+
+    static final class NoNoArgCollection extends java.util.AbstractCollection<String> {
+        NoNoArgCollection(final String requiredTag) {
+            N.requireNonNull(requiredTag);
+        }
+
+        @Override
+        public java.util.Iterator<String> iterator() {
+            return java.util.Collections.emptyIterator();
+        }
+
+        @Override
+        public int size() {
+            return 0;
+        }
+    }
+
+    static final class NoNoArgMap extends java.util.AbstractMap<String, Integer> {
+        NoNoArgMap(final String requiredTag) {
+            N.requireNonNull(requiredTag);
+        }
+
+        @Override
+        public Set<Entry<String, Integer>> entrySet() {
+            return java.util.Collections.emptySet();
+        }
+    }
+
+    @Test
+    public void testOfCollectionAndOfMapRejectUninstantiableConcreteSubtypes() {
+        Assertions.assertThrows(IllegalArgumentException.class, () -> Suppliers.ofCollection(NoNoArgCollection.class));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> Suppliers.ofMap(NoNoArgMap.class));
+    }
+
 }

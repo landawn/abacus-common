@@ -18,8 +18,6 @@ import java.io.IOException;
 import java.io.Reader;
 import java.math.BigDecimal;
 import java.math.BigInteger;
-import java.util.HashMap;
-import java.util.Map;
 
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.exception.UncheckedIOException;
@@ -27,6 +25,7 @@ import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
 import com.landawn.abacus.parser.ParserUtil.PropInfo;
 import com.landawn.abacus.type.BigDecimalType;
+import com.landawn.abacus.type.BigIntegerType;
 import com.landawn.abacus.type.DoubleType;
 import com.landawn.abacus.type.FloatType;
 import com.landawn.abacus.type.IntegerType;
@@ -41,16 +40,6 @@ import com.landawn.abacus.util.Numbers;
 import com.landawn.abacus.util.SK;
 import com.landawn.abacus.util.Strings;
 import com.landawn.abacus.util.cs;
-import com.landawn.abacus.util.u.Nullable;
-import com.landawn.abacus.util.u.Optional;
-import com.landawn.abacus.util.u.OptionalBoolean;
-import com.landawn.abacus.util.u.OptionalByte;
-import com.landawn.abacus.util.u.OptionalChar;
-import com.landawn.abacus.util.u.OptionalDouble;
-import com.landawn.abacus.util.u.OptionalFloat;
-import com.landawn.abacus.util.u.OptionalInt;
-import com.landawn.abacus.util.u.OptionalLong;
-import com.landawn.abacus.util.u.OptionalShort;
 
 /**
  * Internal implementation of {@link JsonReader} for parsing JSON from string sources.
@@ -70,29 +59,6 @@ import com.landawn.abacus.util.u.OptionalShort;
  */
 class JsonStringReader extends AbstractJsonReader {
     private static final Logger logger = LoggerFactory.getLogger(JsonStringReader.class);
-
-    /**
-     * Default empty optional instances for various types.
-     */
-    static final Map<Class<?>, Object> defaultOptionals = new HashMap<>(16);
-
-    static {
-        defaultOptionals.put(OptionalBoolean.class, OptionalBoolean.empty());
-        defaultOptionals.put(OptionalChar.class, OptionalChar.empty());
-        defaultOptionals.put(OptionalByte.class, OptionalByte.empty());
-        defaultOptionals.put(OptionalShort.class, OptionalShort.empty());
-        defaultOptionals.put(OptionalInt.class, OptionalInt.empty());
-        defaultOptionals.put(OptionalLong.class, OptionalLong.empty());
-        defaultOptionals.put(OptionalFloat.class, OptionalFloat.empty());
-        defaultOptionals.put(OptionalDouble.class, OptionalDouble.empty());
-        defaultOptionals.put(Optional.class, Optional.empty());
-        defaultOptionals.put(Nullable.class, Nullable.empty());
-
-        defaultOptionals.put(java.util.Optional.class, java.util.Optional.empty());
-        defaultOptionals.put(java.util.OptionalInt.class, java.util.OptionalInt.empty());
-        defaultOptionals.put(java.util.OptionalLong.class, java.util.OptionalLong.empty());
-        defaultOptionals.put(java.util.OptionalDouble.class, java.util.OptionalDouble.empty());
-    }
 
     /** The underlying reader, if any. */
     final Reader reader;
@@ -166,10 +132,12 @@ class JsonStringReader extends AbstractJsonReader {
             throw new IllegalArgumentException("Invalid beginIndex or toIndex: " + beginIndex + ", " + toIndex);
         }
 
-        final char[] result = new char[toIndex - beginIndex];
-        if (result.length > 0) {
-            str.getChars(beginIndex, toIndex, result, 0);
+        if (toIndex == beginIndex) {
+            return N.EMPTY_CHAR_ARRAY;
         }
+
+        final char[] result = new char[toIndex - beginIndex];
+        str.getChars(beginIndex, toIndex, result, 0);
         return result;
     }
 
@@ -199,6 +167,8 @@ class JsonStringReader extends AbstractJsonReader {
         this.strValue = strValue;
         strBeginIndex = beginIndex;
         strEndIndex = toIndex;
+        startIndexForText = beginIndex;
+        endIndexForText = beginIndex;
         this.cbuf = cbuf;
         cbufLen = this.cbuf.length;
     }
@@ -428,6 +398,7 @@ class JsonStringReader extends AbstractJsonReader {
     protected void readNumber(final int firstChar, final Type<?> nextTokenValueType) throws UncheckedIOException, ParsingException {
         final boolean negative = firstChar == '-';
         long ret = firstChar == '-' || firstChar == '+' ? 0 : (firstChar - '0');
+        boolean hasDigit = firstChar >= '0' && firstChar <= '9';
 
         int pointPosition = -1;
         int digitCount = ret == 0 ? 0 : 1;
@@ -438,6 +409,7 @@ class JsonStringReader extends AbstractJsonReader {
             ch = strValue[strBeginIndex++];
 
             if (ch >= '0' && ch <= '9') {
+                hasDigit = true;
                 if (digitCount < MAX_PARSABLE_NUM_LEN || (digitCount == MAX_PARSABLE_NUM_LEN && ret <= (Long.MAX_VALUE - (ch - '0')) / 10)) {
                     ret = ret * 10 + (ch - '0');
 
@@ -515,29 +487,30 @@ class JsonStringReader extends AbstractJsonReader {
 
         // The decimal fast path divides (double) ret by a power of ten, which is only correctly
         // rounded when ret converts to double exactly (<= 2^53): 17+-digit mantissas (e.g.
-        // Double.toString output) would mis-parse by 1 ulp, and "-0.0" cannot survive the long
-        // negation - both must fall back to the exact parser. digitCount > 0 rejects bare "-"/"+"
-        // tokens, which previously parsed as a fabricated 0.
-        final boolean exactDecimalFastPath = ret <= (1L << 53) && !(negative && ret == 0);
+        // Double.toString output) would mis-parse by 1 ulp, and "-0"/"-0.0" cannot survive the long
+        // negation - both must fall back to the exact parser. hasDigit distinguishes real integral
+        // zeros ("0", "0L", "0f", "0d", which keep digitCount == 0) from bare "-"/"+" tokens.
+        final boolean exactDecimalFastPath = ret <= (1L << 53);
 
-        if (digitCount > 0 && digitCount <= MAX_PARSABLE_NUM_LEN + 1 && pointPosition != digitCount && (pointPosition <= 0 || exactDecimalFastPath)) {
+        if (hasDigit && digitCount >= 0 && digitCount <= MAX_PARSABLE_NUM_LEN + 1 && pointPosition != digitCount && !(negative && ret == 0)
+                && (pointPosition <= 0 || exactDecimalFastPath)) {
             if (negative) {
                 ret = -ret;
             }
 
-            if (nextTokenValueType != null && (nextTokenValueType.isNumber() || typeFlag > 0)) {
+            if ((nextTokenValueType != null && nextTokenValueType.isNumber()) || typeFlag > 0) {
                 if (pointPosition > 0) {
-                    if (nextTokenValueType.isFloat() || typeFlag == 'f' || typeFlag == 'F') {
+                    if ((nextTokenValueType != null && nextTokenValueType.isFloat()) || typeFlag == 'f' || typeFlag == 'F') {
                         // Rounding through double can land on a float midpoint and round a second time in the wrong direction.
                         numValue = BigDecimal.valueOf(ret, digitCount - pointPosition).floatValue();
                     } else { // ignore 'l' or 'L' if it's specified.
                         numValue = ((double) ret) / POWERS_OF_TEN[digitCount - pointPosition];
                     }
-                } else if (nextTokenValueType.isFloat() || typeFlag == 'f' || typeFlag == 'F') {
+                } else if ((nextTokenValueType != null && nextTokenValueType.isFloat()) || typeFlag == 'f' || typeFlag == 'F') {
                     numValue = (float) ret;
-                } else if (nextTokenValueType.isDouble() || typeFlag == 'd' || typeFlag == 'D') {
+                } else if ((nextTokenValueType != null && nextTokenValueType.isDouble()) || typeFlag == 'd' || typeFlag == 'D') {
                     numValue = (double) ret;
-                } else { // typeFlag == 'l' or 'L'.
+                } else {
                     numValue = ret;
                 }
             } else {
@@ -634,7 +607,13 @@ class JsonStringReader extends AbstractJsonReader {
                 ch = readEscapeCharacter();
 
                 if (ch < 33) {
-                    whitespaceAfterText = true;
+                    if (nextChar == 0) {
+                        // A leading escape that decodes to whitespace leaves nextChar == 0; advance startIndexForText
+                        // past the consumed escape so the raw escape sequence is not exposed as zero-copy token text.
+                        startIndexForText = strBeginIndex;
+                    } else {
+                        whitespaceAfterText = true;
+                    }
                 } else {
                     checkNoTextAfterWhitespace();
                     cbuf[nextChar++] = (char) ch;
@@ -677,9 +656,10 @@ class JsonStringReader extends AbstractJsonReader {
      * @throws ParsingException always thrown
      */
     protected void throwExceptionDueToUnexpectedNonStringToken() throws ParsingException {
-        throw new ParsingException(
-                "\"false\", \"true\", \"null\" or a number is expected in or before \"" + (nextChar > 0 ? String.valueOf(cbuf, 0, N.min(32, nextChar))
-                        : String.valueOf(strValue, Math.max(0, strBeginIndex - 1), N.min(32, strEndIndex - Math.max(0, strBeginIndex - 1)))));
+        final int from = Math.max(startIndexForText, strBeginIndex - 1);
+        throw new ParsingException("\"false\", \"true\", \"null\" or a number is expected in or before \""
+                + (nextChar > 0 ? String.valueOf(cbuf, 0, N.min(32, nextChar)) : String.valueOf(strValue, from, N.min(32, Math.max(0, strEndIndex - from))))
+                + "\"");
     }
 
     /**
@@ -771,21 +751,23 @@ class JsonStringReader extends AbstractJsonReader {
                     }
                 }
 
+                // Only the built-in BigIntegerType takes this fast path so custom Type<BigInteger>
+                // subclasses keep their own valueOf(String) parsing semantics below.
+                if (typeClass == BigIntegerType.class && (numValue instanceof Integer || numValue instanceof Long)) {
+                    return (T) BigInteger.valueOf(numValue.longValue());
+                }
+
                 // The final target may only become known after nextToken() cached a floating value.
                 // Reusing that approximation would lose BigDecimal digits/scale or round a float twice.
                 if (type.javaType() == BigDecimal.class || type.javaType() == BigInteger.class
                         || (type.isNumber() && ((numValue instanceof Float && !type.isFloat()) || (numValue instanceof Double && !type.isDouble())))) {
+                    if (isIntegralNumberClass(type.javaType()) && hasDecimalPointInCurrentToken()) {
+                        return (T) Numbers.convert(numValue, (Type<Number>) type);
+                    }
+
                     // The tokenizer accepts Java type suffixes (123L, 1.5f), but exact
                     // BigInteger/BigDecimal parsers require the bare token.
                     final String token = stripNumberTypeSuffix(getText());
-
-                    // A fractional token has no integral spelling, so an integral target can only throw below.
-                    // Answered here rather than through the catch: a NumberFormatException fills in a stack
-                    // trace per value, and "1.0" into an int slot is an ordinary shape, not a malformed one -
-                    // measured ~40x the cost of the same list of integral tokens.
-                    if (token.indexOf('.') >= 0 && isIntegralNumberClass(type.javaType())) {
-                        return (T) Numbers.convert(numValue, (Type<Number>) type);
-                    }
 
                     try {
                         return type.valueOf(token);
@@ -817,11 +799,9 @@ class JsonStringReader extends AbstractJsonReader {
                 }
             } else if (text != null) {
                 if (text.equals(NULL)) {
-                    // JSON null for Optional/Nullable/Holder → empty; for primitives → type default
-                    // (e.g. 0/false) so primitive arrays unbox without NPE; for others → null.
-                    if (type.isOptionalOrNullable()) {
-                        return (T) defaultOptionals.get(type.javaType());
-                    } else if (type.isPrimitive()) {
+                    // JSON null for Optional/Nullable -> empty; for primitives -> type default
+                    // (e.g. 0/false) so primitive arrays unbox without NPE; for others -> null.
+                    if (type.isOptionalOrNullable() || type.isPrimitive()) {
                         return (T) type.defaultValue();
                     } else {
                         return null;
@@ -864,11 +844,24 @@ class JsonStringReader extends AbstractJsonReader {
             }
         }
 
-        if (nextChar > 0) {
-            return type.valueOf(cbuf, 0, nextChar);
-        } else {
-            return type.valueOf(strValue, startIndexForText, endIndexForText - startIndexForText);
+        final char[] chars = nextChar > 0 ? cbuf : strValue;
+        final int offset = nextChar > 0 ? 0 : startIndexForText;
+        int len = nextChar > 0 ? nextChar : endIndexForText - startIndexForText;
+
+        if (nextEvent != END_DOUBLE_QUOTE && nextEvent != END_SINGLE_QUOTE && len > 1
+                && (type.javaType() == BigDecimal.class || type.javaType() == BigInteger.class)) {
+            final char suffix = chars[offset + len - 1];
+            final char prev = chars[offset + len - 2];
+
+            // Unquoted numeric tokens that miss the readNumber fast path (-9223372036854775808L, -0.0f,
+            // 1e2f, >19-digit L, >53-bit d) may still carry a single Java numeric type suffix.
+            if ((suffix == 'l' || suffix == 'L' || suffix == 'f' || suffix == 'F' || suffix == 'd' || suffix == 'D') && prev > ' ' && prev != 'l' && prev != 'L'
+                    && prev != 'f' && prev != 'F' && prev != 'd' && prev != 'D') {
+                len--;
+            }
         }
+
+        return type.valueOf(chars, offset, len);
     }
 
     /**
@@ -909,6 +902,21 @@ class JsonStringReader extends AbstractJsonReader {
                 || targetClass == Short.class || targetClass == byte.class || targetClass == Byte.class || targetClass == BigInteger.class;
     }
 
+    private boolean hasDecimalPointInCurrentToken() {
+        if (text != null) {
+            return text.indexOf('.') >= 0;
+        }
+        final char[] chars = nextChar > 0 ? cbuf : strValue;
+        final int from = nextChar > 0 ? 0 : startIndexForText;
+        final int to = nextChar > 0 ? nextChar : endIndexForText;
+        for (int i = from; i < to; i++) {
+            if (chars[i] == '.') {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * Reads property information from the current token using the provided {@code symbolReader}.
      *
@@ -927,6 +935,12 @@ class JsonStringReader extends AbstractJsonReader {
      */
     @Override
     public void close() throws UncheckedIOException {
+        cbuf = N.EMPTY_CHAR_ARRAY;
+        cbufLen = 0;
+        nextChar = 0;
+        text = null;
+        numValue = null;
+
         if (reader != null) {
             try {
                 reader.close();
@@ -964,6 +978,8 @@ class JsonStringReader extends AbstractJsonReader {
         ensureCharBufferCapacity((long) cbufLen + 1);
     }
 
+    private static final int MAX_ARRAY_SIZE = Integer.MAX_VALUE - 8;
+
     /**
      * Ensures room for known token text without copying through intermediate geometric capacities.
      *
@@ -975,12 +991,12 @@ class JsonStringReader extends AbstractJsonReader {
             return;
         }
 
-        if (requiredCapacity > Integer.MAX_VALUE) {
+        if (requiredCapacity > MAX_ARRAY_SIZE) {
             throw new ParsingException("Character buffer size exceeded maximum capacity");
         }
 
         final long newCapacityLong = Math.max(requiredCapacity, (long) (cbufLen * 1.75));
-        final int newCapacity = (int) Math.min(newCapacityLong, Integer.MAX_VALUE);
+        final int newCapacity = (int) Math.min(newCapacityLong, MAX_ARRAY_SIZE);
 
         if (newCapacity <= cbufLen) {
             throw new ParsingException("Character buffer size exceeded maximum capacity");

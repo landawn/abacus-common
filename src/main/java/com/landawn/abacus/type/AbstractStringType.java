@@ -121,12 +121,18 @@ public abstract class AbstractStringType extends AbstractCharSequenceType<String
      * @param offset the starting position in the array (0-based)
      * @param length the number of characters to include
      * @return a new {@code String} from the specified characters, {@code null} if {@code cbuf} is
-     *         {@code null}, or an empty string if {@code cbuf} is empty or {@code length} is {@code 0}
-     * @throws IndexOutOfBoundsException if {@code cbuf} is nonempty, {@code length} is nonzero, and the requested region is outside the buffer.
+     *         {@code null}, or an empty string if {@code length} is {@code 0}
+     * @throws IndexOutOfBoundsException if {@code cbuf} is non-null and {@code offset} or {@code length} is negative,
+     *         or {@code offset + length > cbuf.length}
      */
     @Override
     public String valueOf(final char[] cbuf, final int offset, final int length) throws IndexOutOfBoundsException {
-        return cbuf == null ? null : ((cbuf.length == 0 || length == 0) ? Strings.EMPTY : String.valueOf(cbuf, offset, length));
+        if (cbuf == null) {
+            return null;
+        }
+
+        Objects.checkFromIndexSize(offset, length, cbuf.length);
+        return length == 0 ? Strings.EMPTY : String.valueOf(cbuf, offset, length);
     }
 
     /**
@@ -136,7 +142,9 @@ public abstract class AbstractStringType extends AbstractCharSequenceType<String
      * </p>
      * <ul>
      *   <li>{@code null} — returns {@code null}</li>
-     *   <li>{@link java.io.Reader} — reads all content and returns it as a {@code String}</li>
+     *   <li>{@link String} — delegates directly to {@link #valueOf(String)}</li>
+     *   <li>{@link java.io.Reader} — reads all remaining content to EOF and returns it as a {@code String}
+     *       without closing the {@code Reader}</li>
      *   <li>{@link java.sql.Clob} — extracts character data via {@link java.sql.Clob#getSubString} (a zero-length
      *       {@code Clob} yields an empty string without calling {@code getSubString}) and always calls
      *       {@link java.sql.Clob#free()}; supplying a {@code Clob} transfers ownership to this method</li>
@@ -157,6 +165,8 @@ public abstract class AbstractStringType extends AbstractCharSequenceType<String
     public String valueOf(final Object obj) throws UncheckedIOException, UncheckedSQLException, UnsupportedOperationException {
         if (obj == null) {
             return null; // NOSONAR
+        } else if (obj instanceof String str) {
+            return valueOf(str);
         } else if (obj instanceof Reader reader) {
             return IOUtil.readAllToString(reader);
         } else if (obj instanceof Clob clob) {
@@ -164,6 +174,9 @@ public abstract class AbstractStringType extends AbstractCharSequenceType<String
 
             try {
                 final long len = clob.length();
+                if (len < 0) {
+                    throw new SQLException("Negative Clob length: " + len);
+                }
                 if (len > Integer.MAX_VALUE) {
                     throw new UnsupportedOperationException("Clob too large to convert to String: " + len + " characters");
                 }

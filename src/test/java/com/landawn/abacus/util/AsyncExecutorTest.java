@@ -79,6 +79,124 @@ public class AsyncExecutorTest extends TestBase {
     }
 
     @Test
+    public void reclaimsDroppedSubmissionsFromEachSelectedExecutor() {
+        final AtomicReference<ExecutorService> firstPolled = new AtomicReference<>();
+        class QueuingPool extends ThreadPoolExecutor {
+            QueuingPool() {
+                super(0, 1, 1, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
+            }
+
+            @Override
+            public void execute(final Runnable task) {
+                getQueue().add(task);
+            }
+
+            @Override
+            public boolean isTerminated() {
+                firstPolled.compareAndSet(null, this);
+                return super.isTerminated();
+            }
+        }
+
+        try (QueuingPool left = new QueuingPool();
+             QueuingPool right = new QueuingPool()) {
+            final AtomicReference<Executor> selected = new AtomicReference<>(left);
+            final AsyncExecutor executor = new AsyncExecutor(left) {
+                @Override
+                public Executor getExecutor() {
+                    return selected.get();
+                }
+            };
+            try {
+                final ContinuableFuture<Integer> a = executor.execute(() -> 1);
+                selected.set(right);
+                final ContinuableFuture<Integer> b = executor.execute(() -> 2);
+                executor.shutdown();
+                assertFalse(executor.isTerminated());
+
+                // Terminate the delegate missed by a first-task-only check, regardless of set iteration order.
+                final boolean leftWasFirst = firstPolled.get() == left;
+                (leftWasFirst ? right : left).shutdownNow();
+                assertFalse(executor.isTerminated());
+                assertTrue((leftWasFirst ? b : a).isCancelled());
+                assertFalse((leftWasFirst ? a : b).isDone());
+            } finally {
+                left.shutdownNow();
+                right.shutdownNow();
+                executor.shutdown();
+            }
+        }
+    }
+
+    @Test
+    public void subclassInheritingGetExecutorKeepsSingleDelegateScan() {
+        class CountingPool extends ThreadPoolExecutor {
+            final AtomicInteger terminationQueries = new AtomicInteger();
+
+            CountingPool() {
+                super(0, 1, 1, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
+            }
+
+            @Override
+            public void execute(final Runnable task) {
+                getQueue().add(task); // Held, never run: every submission stays reserved.
+            }
+
+            @Override
+            public boolean isTerminated() {
+                terminationQueries.incrementAndGet();
+                return super.isTerminated();
+            }
+        }
+
+        final int taskCount = 1_000;
+        final CountingPool basePool = new CountingPool();
+        final CountingPool inheritingPool = new CountingPool();
+        final CountingPool overridingPool = new CountingPool();
+        final AsyncExecutor base = new AsyncExecutor(basePool);
+        final AsyncExecutor inheriting = new AsyncExecutor(inheritingPool) {
+            @Override
+            public String toString() {
+                return "inheriting";
+            }
+        };
+        final AsyncExecutor overriding = new AsyncExecutor(overridingPool) {
+            @Override
+            public Executor getExecutor() {
+                return overridingPool;
+            }
+        };
+
+        try {
+            for (int i = 0; i < taskCount; i++) {
+                base.execute(() -> 1);
+                inheriting.execute(() -> 1);
+                overriding.execute(() -> 1);
+            }
+
+            for (final CountingPool pool : List.of(basePool, inheritingPool, overridingPool)) {
+                pool.terminationQueries.set(0);
+            }
+
+            assertFalse(base.isTerminated());
+            assertFalse(inheriting.isTerminated());
+            assertFalse(overriding.isTerminated());
+
+            assertEquals(1, basePool.terminationQueries.get());
+            assertEquals(1, inheritingPool.terminationQueries.get());
+            // An override may pick a different delegate per submission, so every reservation is checked.
+            assertEquals(taskCount, overridingPool.terminationQueries.get());
+        } finally {
+            for (final CountingPool pool : List.of(basePool, inheritingPool, overridingPool)) {
+                pool.shutdownNow();
+            }
+            base.shutdown();
+            inheriting.shutdown();
+            overriding.shutdown();
+        }
+    }
+
+    @Test
     public void testConstructors() {
         AsyncExecutor def = new AsyncExecutor();
         assertNotNull(def.getExecutor());
@@ -1154,5 +1272,260 @@ public class AsyncExecutorTest extends TestBase {
             release.countDown();
             pool.shutdownNow();
         }
+    }
+
+    @Test
+    public void testConstructorWithZeroReportingThreadPoolExecutorSubclass() throws Exception {
+        final ThreadPoolExecutor customPool = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>()) {
+            @Override
+            public int getCorePoolSize() {
+                return 0;
+            }
+
+            @Override
+            public int getMaximumPoolSize() {
+                return 0;
+            }
+        };
+
+        try {
+            final AsyncExecutor executor = new AsyncExecutor(customPool);
+            assertTrue(executor.toString().contains("coreThreadPoolSize: 0"));
+            assertTrue(executor.toString().contains("maxThreadPoolSize: 0"));
+            assertEquals("ok", executor.execute(() -> "ok").get(5, TimeUnit.SECONDS));
+            executor.shutdownAndAwait(5, TimeUnit.SECONDS);
+            assertTrue(executor.isTerminated());
+            assertFalse(customPool.isShutdown());
+        } finally {
+            customPool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testConstructorWithNegativeReportingThreadPoolExecutorSubclass() throws Exception {
+        // r141 passed the reported sizes to the validating constructor: IllegalArgumentException for a negative one.
+        final ThreadPoolExecutor customPool = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>()) {
+            @Override
+            public int getCorePoolSize() {
+                return -3;
+            }
+
+            @Override
+            public int getMaximumPoolSize() {
+                return -1;
+            }
+        };
+
+        try {
+            final AsyncExecutor executor = new AsyncExecutor(customPool);
+            assertTrue(executor.toString().contains("coreThreadPoolSize: 0"), executor.toString());
+            assertTrue(executor.toString().contains("maxThreadPoolSize: 0"), executor.toString());
+            assertSame(customPool, executor.getExecutor());
+            assertEquals("ok", executor.execute(() -> "ok").get(5, TimeUnit.SECONDS));
+            executor.shutdownAndAwait(5, TimeUnit.SECONDS);
+            assertTrue(executor.isTerminated());
+            assertFalse(customPool.isShutdown());
+        } finally {
+            customPool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testWorkerThreadsRunAtNormPriorityWhateverTheCreatingThreadPriority() throws Exception {
+        // A new Thread inherits its creator's priority; r141 left the worker at it (MAX_PRIORITY here).
+        final AtomicInteger creatorPriority = new AtomicInteger(-1);
+        final AtomicInteger workerPriority = new AtomicInteger(-1);
+        final AtomicReference<String> workerName = new AtomicReference<>();
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
+
+        // The executor is created and used from a dedicated thread, so the test thread's priority is never touched.
+        final Thread creator = new Thread(() -> {
+            AsyncExecutor executor = null;
+            try {
+                creatorPriority.set(Thread.currentThread().getPriority());
+                executor = new AsyncExecutor(1, 1, 60, TimeUnit.SECONDS);
+                executor.execute(() -> {
+                    workerName.set(Thread.currentThread().getName());
+                    workerPriority.set(Thread.currentThread().getPriority());
+                }).get(10, TimeUnit.SECONDS);
+            } catch (final Throwable e) {
+                failure.set(e);
+            } finally {
+                if (executor != null) {
+                    executor.shutdownAndAwait(10, TimeUnit.SECONDS);
+                }
+            }
+        }, "AsyncExecutorTest-max-priority-creator");
+        creator.setPriority(Thread.MAX_PRIORITY);
+        creator.start();
+        creator.join();
+
+        assertNull(failure.get());
+        assertEquals(Thread.MAX_PRIORITY, creatorPriority.get());
+        assertTrue(workerName.get().startsWith("abacus-async-"), workerName.get());
+        assertEquals(Thread.NORM_PRIORITY, workerPriority.get());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <E extends Throwable> void sneakyThrow(final Throwable t) throws E {
+        throw (E) t;
+    }
+
+    @Test
+    public void testFinallyActionSneakyCheckedExceptionSuppressedOnPrimary() throws Exception {
+        final ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            final AsyncExecutor executor = new AsyncExecutor(pool);
+
+            final IOException primaryRun = new IOException("primary-run");
+            final IOException cleanupRun = new IOException("cleanup-run");
+            final ExecutionException runEx = assertThrows(ExecutionException.class, () -> executor.execute((Throwables.Runnable<Exception>) () -> {
+                throw primaryRun;
+            }, () -> sneakyThrow(cleanupRun)).get(5, TimeUnit.SECONDS));
+            assertSame(primaryRun, runEx.getCause());
+            assertEquals(1, primaryRun.getSuppressed().length);
+            assertSame(cleanupRun, primaryRun.getSuppressed()[0]);
+
+            final IOException primaryCall = new IOException("primary-call");
+            final IOException cleanupCall = new IOException("cleanup-call");
+            final ExecutionException callEx = assertThrows(ExecutionException.class, () -> executor.execute((Callable<String>) () -> {
+                throw primaryCall;
+            }, () -> sneakyThrow(cleanupCall)).get(5, TimeUnit.SECONDS));
+            assertSame(primaryCall, callEx.getCause());
+            assertEquals(1, primaryCall.getSuppressed().length);
+            assertSame(cleanupCall, primaryCall.getSuppressed()[0]);
+
+            final IOException cleanupOnly = new IOException("cleanup-only");
+            final ExecutionException cleanupOnlyEx = assertThrows(ExecutionException.class,
+                    () -> executor.execute(() -> "value", () -> sneakyThrow(cleanupOnly)).get(5, TimeUnit.SECONDS));
+            assertSame(cleanupOnly, cleanupOnlyEx.getCause());
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testShutdownAndAwaitInterruptedDuringActiveTaskWait() throws Exception {
+        final AsyncExecutor executor = new AsyncExecutor(1, 1, 1L, TimeUnit.SECONDS);
+        final CountDownLatch started = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+
+        try {
+            final ContinuableFuture<Void> task = executor.execute(() -> {
+                started.countDown();
+                release.await(10, TimeUnit.SECONDS);
+            });
+            assertTrue(started.await(5, TimeUnit.SECONDS));
+
+            final AtomicBoolean interruptRestored = new AtomicBoolean();
+            final Thread waiter = new Thread(() -> {
+                executor.shutdownAndAwait(30, TimeUnit.SECONDS);
+                interruptRestored.set(Thread.currentThread().isInterrupted());
+            });
+            waiter.start();
+            Thread.sleep(50);
+            waiter.interrupt();
+            waiter.join(5_000);
+            assertFalse(waiter.isAlive());
+            assertTrue(interruptRestored.get());
+            assertFalse(executor.isTerminated());
+
+            release.countDown();
+            task.get(5, TimeUnit.SECONDS);
+            awaitTerminated(executor);
+        } finally {
+            release.countDown();
+            executor.shutdown();
+        }
+    }
+
+    @Test
+    public void testReclaimAbandonedTasksIsolatesThrowingCancelAndNotifiesTermination() throws Exception {
+        final class DroppingTerminableExecutor extends java.util.concurrent.AbstractExecutorService {
+            private final List<Runnable> dropped = new ArrayList<>();
+            private volatile boolean shutdown;
+
+            @Override
+            public void shutdown() {
+                shutdown = true;
+            }
+
+            @Override
+            public List<Runnable> shutdownNow() {
+                shutdown = true;
+                final List<Runnable> copy = new ArrayList<>(dropped);
+                dropped.clear();
+                return copy;
+            }
+
+            @Override
+            public boolean isShutdown() {
+                return shutdown;
+            }
+
+            @Override
+            public boolean isTerminated() {
+                return shutdown;
+            }
+
+            @Override
+            public boolean awaitTermination(final long timeout, final TimeUnit unit) {
+                return shutdown;
+            }
+
+            @Override
+            public void execute(final Runnable command) {
+                dropped.add(command);
+            }
+        }
+
+        final DroppingTerminableExecutor delegate = new DroppingTerminableExecutor();
+        final AsyncExecutor executor = new AsyncExecutor(delegate);
+
+        final java.util.concurrent.FutureTask<String> throwingCancelTask = new java.util.concurrent.FutureTask<>(() -> "never") {
+            @Override
+            protected void done() {
+                throw new IllegalStateException("done hook failure");
+            }
+        };
+        final java.util.concurrent.FutureTask<String> normalTask = new java.util.concurrent.FutureTask<>(() -> "never-2");
+
+        final ContinuableFuture<String> f1 = executor.execute(throwingCancelTask);
+        final ContinuableFuture<String> f2 = executor.execute(normalTask);
+        assertFalse(executor.isTerminated());
+
+        delegate.shutdownNow();
+        executor.shutdownAndAwait(5, TimeUnit.SECONDS);
+        assertTrue(executor.isTerminated());
+        assertTrue(f1.isCancelled());
+        assertTrue(f2.isCancelled());
+    }
+
+    @Test
+    public void testShutdownAndAwaitWithMaxTimeoutWaitsForActiveTask() throws Exception {
+        final AsyncExecutor executor = new AsyncExecutor(1, 1, 60L, TimeUnit.SECONDS);
+        final CountDownLatch started = new CountDownLatch(1);
+        final AtomicBoolean taskCompleted = new AtomicBoolean();
+
+        try {
+            final ContinuableFuture<String> future = executor.execute(() -> {
+                started.countDown();
+                Thread.sleep(80);
+                taskCompleted.set(true);
+                return "done";
+            });
+            assertTrue(started.await(5, TimeUnit.SECONDS));
+
+            executor.shutdownAndAwait(Long.MAX_VALUE, TimeUnit.SECONDS);
+
+            assertTrue(taskCompleted.get());
+            assertTrue(executor.isTerminated());
+            assertEquals("done", future.get(2, TimeUnit.SECONDS));
+        } finally {
+            executor.shutdown();
+        }
+
+        // Negative nanoTime skew with saturated Long.MAX_VALUE budget must clamp to Long.MAX_VALUE rather than overflowing negative.
+        assertEquals(Long.MAX_VALUE, Futures.remainingNanos(System.nanoTime() + TimeUnit.SECONDS.toNanos(10), Long.MAX_VALUE));
     }
 }

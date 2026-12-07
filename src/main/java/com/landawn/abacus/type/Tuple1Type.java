@@ -38,9 +38,14 @@ public class Tuple1Type<T1> extends AbstractTupleType<Tuple1<T1>> {
      * @param t1TypeName the name of the element type
      * @throws IllegalArgumentException if a supplied type name is {@code null}, blank, or structurally invalid.
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     Tuple1Type(final String t1TypeName) throws IllegalArgumentException {
-        super(getTypeName(t1TypeName, false), getTypeName(t1TypeName, true), (Class) Tuple1.class, List.of(TypeFactory.getType(t1TypeName)));
+        this(TypeFactory.getType(t1TypeName));
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private Tuple1Type(final Type<T1> t1Type) {
+        super(ClassUtil.getCanonicalClassName(Tuple1.class) + SK.LESS_THAN + t1Type.name() + SK.GREATER_THAN,
+                ClassUtil.getSimpleClassName(Tuple1.class) + SK.LESS_THAN + t1Type.declaringName() + SK.GREATER_THAN, (Class) Tuple1.class, List.of(t1Type));
     }
 
     /**
@@ -62,8 +67,8 @@ public class Tuple1Type<T1> extends AbstractTupleType<Tuple1<T1>> {
      * Generates the type name for a Tuple1 with the specified element type name.
      *
      * @param t1TypeName the type name of the single element
-     * @param isDeclaringName if {@code true}, returns the declaring name (simple class names);
-     *                        if {@code false}, returns the full canonical name
+     * @param isDeclaringName if {@code true}, formats {@code Tuple1<t1Type.declaringName()>};
+     *                        if {@code false}, formats {@code com.landawn.abacus.util.Tuple.Tuple1<t1Type.name()>}
      * @return the formatted type name string
      * @throws IllegalArgumentException if a supplied type name is {@code null}, blank, or structurally invalid.
      */

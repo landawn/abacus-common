@@ -68,7 +68,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  * operations. All methods are static and designed to handle common edge cases (such as {@code null}
  * or empty maps) gracefully while maintaining good performance for large-scale map operations.</p>
  *
- * <p><b>Key Features:</b>
+ * <p><b>Key Features:</b></p>
  * <ul>
  *   <li><b>Comprehensive Map Operations:</b> Broad set of operations for all Map types and implementations</li>
  *   <li><b>Optional/Nullable Returns:</b> Value-retrieval methods return {@link Optional}, {@link Nullable},
@@ -83,7 +83,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  *   <li><b>Restructuring Support:</b> Key replacement, inversion, flattening, and unflattening operations</li>
  * </ul>
  *
- * <p><b>Core Design Principles:</b>
+ * <p><b>Core Design Principles:</b></p>
  * <ul>
  *   <li><b>Present vs. Absent:</b> For methods whose names use {@code IfPresent}/{@code IfAbsent},
  *       "present" means a key is found with a non-{@code null} value; "absent" means the key is missing
@@ -143,7 +143,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  * <p><b>{@code Maps} vs. related map APIs:</b> {@code Maps} provides <em>static utility methods</em> that operate
  * on existing {@link Map} instances. When you instead need a specialized map-like <em>data structure</em>, reach
  * for one of the dedicated types:</p>
- * <table border="1">
+ * <table>
  *   <caption>When to use Maps versus related map utilities and data structures</caption>
  *   <tr>
  *     <th>API</th>
@@ -183,7 +183,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  * </table>
  *
  * <p><b>Value Retrieval Method Groups:</b>
- * <br>The {@code get*} methods are organized into five families, each with distinct null-handling and return-type contracts:
+ * <br>The {@code get*} methods are organized into five families, each with distinct null-handling and return-type contracts:</p>
  * <ul>
  *   <li><b>Existence-aware ({@code getIfExists}, {@code getByPathIfExists}):</b>
  *       Returns {@link Nullable} - distinguishes between "key/path exists with {@code null}"
@@ -210,8 +210,8 @@ import com.landawn.abacus.util.u.OptionalShort;
  *
  * <p><b>Terminology - {@code Exists} vs. {@code Present} vs. {@code Absent}:</b>
  * <br>The suffixes {@code IfExists}, {@code IfPresent}, and {@code IfAbsent} are <em>not</em> interchangeable
- * spellings of one idea; each encodes a distinct null-handling contract:
- * <table border="1">
+ * spellings of one idea; each encodes a distinct null-handling contract:</p>
+ * <table>
  *   <caption>Meaning of the IfExists / IfPresent / IfAbsent suffixes</caption>
  *   <tr>
  *     <th>Term</th>
@@ -240,8 +240,8 @@ import com.landawn.abacus.util.u.OptionalShort;
  *   </tr>
  * </table>
  *
- * <p><b>Comparison of the flagship value-retrieval methods:</b>
- * <table border="1">
+ * <p><b>Comparison of the flagship value-retrieval methods:</b></p>
+ * <table>
  *   <caption>How each retrieval method treats a missing key/path vs. a {@code null} value</caption>
  *   <tr>
  *     <th>Method</th>
@@ -313,7 +313,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  * {@link Beans} uses {@code *IfPresent} (e.g.&nbsp;{@code getPropValueIfPresent}), while plain {@code get*}
  * methods return a default or throw.</p>
  *
- * <p><b>Core Functional Categories:</b>
+ * <p><b>Core Functional Categories:</b></p>
  * <ul>
  *   <li><b>Map Creation:</b> {@code zip} for combining separate key/value collections</li>
  *   <li><b>Access Operations:</b> {@code getIfExists}, {@code getOrDefaultIfAbsent}, {@code getByPath*},
@@ -360,15 +360,15 @@ import com.landawn.abacus.util.u.OptionalShort;
  * Collection<Integer> mapValues = Maps.values(map);
  * }</pre>
  *
- * <p><b>Map Creation Utilities:</b>
+ * <p><b>Map Creation Utilities:</b></p>
  * <ul>
- *   <li><b>Zip Operations:</b> {@code zip()} for combining separate key/value collections,
- *       with optional merge functions, default values, and a custom map supplier</li>
+ *   <li><b>Zip Operations:</b> {@code zip()} for combining separate key/value iterables,
+ *       with an optional merge function and custom map supplier</li>
  *   <li><b>Get-or-create:</b> {@code getOrPutIfAbsent()}, {@code getOrPutListIfAbsent()},
  *       {@code getOrPutSetIfAbsent()}, {@code getOrPutMapIfAbsent()} for multimap-style construction</li>
  * </ul>
  *
- * <p><b>Value Retrieval Access:</b>
+ * <p><b>Value Retrieval Access:</b></p>
  * <ul>
  *   <li><b>Existence-aware:</b> {@code getIfExists()} returning {@link Nullable} - preserves {@code null} values</li>
  *   <li><b>Null-as-absent:</b> {@code getOrDefaultIfAbsent()}, {@code getOrEmpty*IfAbsent()} with fallback values</li>
@@ -377,7 +377,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  *   <li><b>Path-based:</b> {@code getByPath*()}, {@code getByPathIfExists()} for nested map navigation</li>
  * </ul>
  *
- * <p><b>Functional Transformations:</b>
+ * <p><b>Functional Transformations:</b></p>
  * <ul>
  *   <li><b>Key Replacement:</b> {@code replaceKeys()}</li>
  *   <li><b>Value Replacement:</b> {@code replaceAll()}</li>
@@ -387,7 +387,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  *   <li><b>Flattening:</b> {@code flatten()}, {@code unflatten()}; <b>Transposition:</b> {@code transpose()}</li>
  * </ul>
  *
- * <p><b>Performance Characteristics:</b>
+ * <p><b>Performance Characteristics:</b></p>
  * <ul>
  *   <li><b>Memory Efficient:</b> Minimal object allocation and copying in operations</li>
  *   <li><b>Eager Evaluation:</b> Operations are performed immediately and return concrete results</li>
@@ -421,13 +421,13 @@ import com.landawn.abacus.util.u.OptionalShort;
  *       keyed by the input's <em>values</em> ({@code invert}, {@code flatInvert}) cannot reuse the input's key
  *       handling at all: it is a {@link java.util.HashMap} for a {@code HashMap} input, a {@code BiMap} for a
  *       {@code BiMap} input to {@code invert}, and a {@code LinkedHashMap} in the input's encounter order for
- *       every other input. {@code transpose}, {@code flatInvert} and {@code symmetricDifference} do not mirror a
- *       {@code BiMap} input, whose value uniqueness their new values need not satisfy, and {@code transpose} does
- *       not mirror a {@code ConcurrentMap} or {@code Hashtable} input, whose rows may hold {@code null}
- *       values</li>
+ *       every other input. {@code transpose}, {@code flatInvert}, {@code difference} and
+ *       {@code symmetricDifference} do not mirror a {@code BiMap} input, whose value uniqueness their new values
+ *       need not satisfy, and {@code transpose} does not mirror a {@code ConcurrentMap} or {@code Hashtable} input,
+ *       whose rows may hold {@code null} values</li>
  * </ul>
  *
- * <p><b>Thread Safety:</b>
+ * <p><b>Thread Safety:</b></p>
  * <ul>
  *   <li><b>Static Design:</b> All operations are exposed as static methods. The only shared mutable
  *       state is an internal concurrent cache of map classes that cannot be reflectively constructed.</li>
@@ -441,7 +441,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  *       is concurrent, so compound access must be coordinated by the caller.</li>
  * </ul>
  *
- * <p><b>Integration with Java Maps:</b>
+ * <p><b>Integration with Java Maps:</b></p>
  * <ul>
  *   <li><b>Standard Map Interface:</b> Full compatibility with java.util.Map implementations</li>
  *   <li><b>Specialized Maps:</b> Support for SortedMap, NavigableMap, ConcurrentMap</li>
@@ -449,7 +449,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  *   <li><b>Collection Framework:</b> Seamless integration with Java Collections</li>
  * </ul>
  *
- * <p><b>Null Handling Strategy:</b>
+ * <p><b>Null Handling Strategy:</b></p>
  * <ul>
  *   <li><b>Present/Absent Model:</b> Clear distinction between missing keys and {@code null} values</li>
  *   <li><b>Graceful Degradation:</b> The non-mutating methods handle a {@code null} map gracefully,
@@ -465,7 +465,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  *   <li><b>Null Value Support:</b> Proper handling of {@code null} values within map operations</li>
  * </ul>
  *
- * <p><b>Error Handling Strategy:</b>
+ * <p><b>Error Handling Strategy:</b></p>
  * <ul>
  *   <li><b>Contract Preservation:</b> Exceptions thrown only when method contracts are violated</li>
  *   <li><b>Edge Case Handling:</b> Graceful handling of empty maps, {@code null} inputs, missing keys</li>
@@ -482,7 +482,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  * different keys or may produce null values use compatible result types instead; see {@link #invert(Map)} and
  * {@link #transpose(Map)}.</p>
  *
- * <p><b>Best Practices:</b>
+ * <p><b>Best Practices:</b></p>
  * <ul>
  *   <li>Use Optional-returning methods to avoid {@code null} pointer exceptions</li>
  *   <li>Leverage the present/absent model for clear {@code null} value handling</li>
@@ -492,7 +492,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  *   <li>Use functional operations for complex map processing pipelines</li>
  * </ul>
  *
- * <p><b>Performance Tips:</b>
+ * <p><b>Performance Tips:</b></p>
  * <ul>
  *   <li>Choose appropriate Map implementations based on access patterns</li>
  *   <li>Use bulk operations for better performance with large maps</li>
@@ -500,7 +500,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  *   <li>Use primitive-specific methods when working with numeric values</li>
  * </ul>
  *
- * <p><b>Common Patterns:</b>
+ * <p><b>Common Patterns:</b></p>
  * <ul>
  *   <li><b>Safe Access:</b> {@code Nullable<V> value = Maps.getIfExists(map, key);}</li>
  *   <li><b>Filtering:</b> {@code Map<K, V> filtered = Maps.filter(map, predicate);}</li>
@@ -508,7 +508,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  *   <li><b>Zipping:</b> {@code Map<K, V> zipped = Maps.zip(keys, values);}</li>
  * </ul>
  *
- * <p><b>Related Utility Classes:</b>
+ * <p><b>Related Utility Classes:</b></p>
  * <ul>
  *   <li><b>{@link com.landawn.abacus.util.N}:</b> General utility class with map operations</li>
  *   <li><b>{@link com.landawn.abacus.util.Iterables}:</b> Iterable utilities for map processing</li>
@@ -615,7 +615,7 @@ public final class Maps {
      *
      * <p>This method generates a new entry using the provided key and value.
      * The created entry is mutable, meaning that its value can be changed after creation
-     * via {@link java.util.Map.Entry#setValue(Object)}.
+     * via {@link java.util.Map.Entry#setValue(Object)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -641,7 +641,7 @@ public final class Maps {
      *
      * <p>This method generates a new immutable entry (key-value pair) using the provided key and value.
      * The created entry is shallowly immutable: its key and value references cannot be replaced,
-     * but the referenced objects are not copied or frozen.
+     * but the referenced objects are not copied or frozen.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -703,16 +703,8 @@ public final class Maps {
     }
 
     /**
-     * Map classes whose {@code int} constructor is known to take a <em>capacity</em>, so they may be given a
-     * mere estimate of the result size. Exact classes only: a subclass is free to give its {@code int}
-     * constructor any other meaning.
-     */
-    private static final Set<Class<?>> CAPACITY_SIZED_MAP_CLASSES = Set.of(HashMap.class, LinkedHashMap.class, IdentityHashMap.class, ConcurrentHashMap.class,
-            Hashtable.class, WeakHashMap.class, BiMap.class);
-
-    /**
-     * Creates an empty map for a result that keeps {@code m}'s <em>keys</em> (the filter family,
-     * {@link #intersection(Map, Map)}, {@link #difference(Map, Map)}, the scratch map of
+     * Creates an empty map for a result that keeps {@code m}'s <em>keys</em> and values compatible with {@code m}
+     * (the filter family, {@link #intersection(Map, Map)}, the scratch map of
      * {@link #replaceKeys(Map, Function)}, and same-key copies elsewhere in the library). It mirrors
      * {@code m}'s type - and with it the key semantics and encounter order - as far as that type can be
      * reproduced:
@@ -734,8 +726,14 @@ public final class Maps {
      *       wrapper's own key semantics are out of reach through the wrapper: the result for
      *       {@code Collections.synchronizedMap(new TreeMap<>(String.CASE_INSENSITIVE_ORDER))} is an
      *       equals-keyed {@code LinkedHashMap};</li>
-     *   <li>any other class is instantiated reflectively. The JDK hash-map classes and {@link BiMap} (exact
-     *       classes, see {@link #CAPACITY_SIZED_MAP_CLASSES}) receive {@code expectedSize} as a capacity hint.
+     *   <li>a {@link BiMap} yields a new {@code BiMap} whose key and value maps come from the template's own
+     *       map suppliers, as for {@link BiMap#copy()}, so the result's maps and suppliers agree (including a supplier
+     *       building a wrapper such as the one above); a {@code BiMap} backed by two {@code HashMap}s, or one whose
+     *       suppliers fail or return the template's own maps, yields a {@code HashMap}-backed {@code BiMap} that
+     *       receives {@code expectedSize} as a capacity hint;</li>
+     *   <li>any other class is instantiated reflectively. The exact classes {@link HashMap}, {@link LinkedHashMap},
+     *       {@link IdentityHashMap}, {@link ConcurrentHashMap}, {@link WeakHashMap} and {@link Hashtable}
+     *       are created directly and receive {@code expectedSize} as a capacity hint.
      *       <b>Any other class's {@code int} constructor receives {@code maxSize}</b>, never an estimate: its
      *       {@code int} need not be a capacity - an LRU map's eviction cap, for one - and an estimate below the
      *       real result size made such a map evict result entries while it was being filled. The mirrored class
@@ -748,7 +746,7 @@ public final class Maps {
      * @param maxSize an upper bound of the number of entries the result will receive
      * @return a new, empty map of the same kind as {@code m}, as described above
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
+    @SuppressWarnings({ "rawtypes", "unchecked", "deprecation" })
     static Map newTargetMap(final Map<?, ?> m, final int expectedSize, final int maxSize) {
         // N.newHashMap, not new HashMap<>(size): `expectedSize` is an expected entry count, and N.newHashMap
         // converts it to a capacity (size / 0.75 + 1). Passing it straight to the HashMap constructor -
@@ -786,18 +784,51 @@ public final class Maps {
 
         final Class<? extends Map> cls = m.getClass();
 
+        if (cls == IdentityHashMap.class) {
+            return N.newIdentityHashMap(expectedSize);
+        } else if (cls == ConcurrentHashMap.class) {
+            return N.newConcurrentHashMap(expectedSize);
+        } else if (cls == WeakHashMap.class) {
+            return new WeakHashMap<>(N.initHashCapacity(expectedSize));
+        } else if (cls == Hashtable.class) {
+            //noinspection UseOfObsoleteCollectionType
+            return new Hashtable<>(N.initHashCapacity(expectedSize));
+        } else if (cls == BiMap.class) {
+            final BiMap<?, ?> biMap = (BiMap<?, ?>) m;
+
+            if (biMap.keyMap.getClass() == HashMap.class && biMap.valueMap.getClass() == HashMap.class) {
+                return N.newBiMap(expectedSize);
+            }
+
+            // review 2026-11-26: build the key/value maps with the template's own suppliers, as copy() does. Mirroring
+            // biMap.keyMap/valueMap fell back to a LinkedHashMap for a map newTargetMap cannot reproduce (a
+            // synchronizedMap(new TreeMap<>(CASE_INSENSITIVE_ORDER)), say) while the result kept the template's
+            // suppliers, so the result's copy() merged keys its own maps kept apart and replaceAll threw.
+            // A supplier that fails, or hands back one of the template's own maps (an alias, which the constructor
+            // cannot detect while the template is empty), yields the hash-based BiMap of r148 instead.
+            try {
+                final BiMap result = new BiMap(biMap.keyMapSupplier, biMap.valueMapSupplier);
+
+                if (result.keyMap != biMap.keyMap && result.keyMap != biMap.valueMap && result.valueMap != biMap.keyMap && result.valueMap != biMap.valueMap) {
+                    return result;
+                }
+            } catch (final RuntimeException ignored) {
+                // fall through to the hash-based BiMap
+            }
+
+            return N.newBiMap(expectedSize);
+        }
+
         // ImmutableMap: N.newMap answers a plain HashMap for it, which dropped the template's order.
         if (m instanceof ImmutableMap || UNABLE_CREATED_MAP_CLASS_NAMES.contains(cls.getName())) {
             return newFallbackMap(m, expectedSize);
         }
 
-        // An estimate only for a class whose int constructor is KNOWN to be a capacity. Any other class may
-        // read the int as something else - an LRU subclass as its eviction cap - so it gets the upper bound:
-        // intersection/difference used to pass size/2 here, and such a map evicted half of the result.
-        final int size = CAPACITY_SIZED_MAP_CLASSES.contains(cls) ? expectedSize : maxSize;
-
         try {
-            final Map result = N.newMap(cls, size);
+            // Every capacity-sized exact class (HashMap, LinkedHashMap, IdentityHashMap, ConcurrentHashMap,
+            // WeakHashMap, Hashtable, BiMap) is handled directly above; any other class may read
+            // its int constructor as something else (e.g. an LRU eviction cap), so pass maxSize.
+            final Map result = N.newMap(cls, maxSize);
 
             // A named class or an explicit creator can return a pre-filled map. Anonymous classes without a registered
             // creator are rejected by N.newInstance and fall back in the catch below. Every caller
@@ -883,8 +914,12 @@ public final class Maps {
 
         final Class<? extends Map> cls = m.getClass();
 
-        if (cls == HashMap.class || cls == BiMap.class) {
-            return N.newMap(cls, m.size());
+        if (cls == HashMap.class) {
+            return N.newHashMap(m.size());
+        } else if (cls == BiMap.class) {
+            // A hash/equals-based BiMap, as in r148, whatever map kinds back the input BiMap: invert(..) merges values that
+            // are equal (pinned by MapsPerformanceMemoryTest G043).
+            return N.newBiMap(m.size());
         }
 
         return N.newLinkedHashMap(m.size());
@@ -892,8 +927,8 @@ public final class Maps {
 
     /**
      * Like {@link #newTargetMap(Map, int, int)}, but for results whose <i>values</i> are created by the operation
-     * ({@link #transpose(Map)} rows, {@link #symmetricDifference(Map, Map)} {@link Pair}s) rather than copied
-     * from {@code m}. A {@link BiMap} template yields a
+     * ({@link #transpose(Map)} rows, {@link #difference(Map, Map)} and {@link #symmetricDifference(Map, Map)}
+     * {@link Pair}s) rather than copied from {@code m}. A {@link BiMap} template yields a
      * {@link LinkedHashMap} instead of a {@code BiMap}: its value-uniqueness constraint holds only for values
      * taken from the template itself, so mirroring it made such an operation throw on - or silently corrupt the
      * inverse index of - perfectly ordinary results. When the new values may be {@code null}, a template that
@@ -1159,7 +1194,8 @@ public final class Maps {
      * @return a Map where each key from {@code keys} is associated with the corresponding value from {@code values};
      *         an empty map (from {@code mapSupplier.apply(0)}) if either input is {@code null} or empty.
      * @throws IllegalArgumentException if {@code mergeFunction} or {@code mapSupplier} is {@code null}.
-     * @throws NullPointerException if {@code mapSupplier} returns {@code null}.
+     * @throws NullPointerException if {@code mapSupplier} returns {@code null}, if any paired element in {@code values}
+     *         is {@code null}, or if a paired key is {@code null} and the supplied map does not permit {@code null} keys.
      * @see N#zip(Iterable, Iterable, BiFunction)
      * @see Iterators#zip(Iterator, Iterator, BiFunction)
      */
@@ -1190,7 +1226,7 @@ public final class Maps {
 
     /**
      * Retrieves the value associated with the specified key, wrapped in a {@link Nullable}.
-     * <p>This method distinguishes between a key that maps to {@code null} and a key that is missing:
+     * <p>This method distinguishes between a key that maps to {@code null} and a key that is missing:</p>
      * <ul>
      * <li>If the key exists and maps to a value, returns {@code Nullable.of(value)}.</li>
      * <li>If the key exists and maps to {@code null}, returns {@code Nullable.of(null)}.</li>
@@ -1564,13 +1600,17 @@ public final class Maps {
     public static OptionalInt getByPathAsInt(final Map<String, ?> map, final String path) throws NumberFormatException, ArithmeticException {
         final Object val = resolveByPath(map, path, null);
 
-        if (val == NONE || val == null || isEmptyText(val)) {
+        if (val == NONE || val == null) {
             return OptionalInt.empty();
-        } else {
+        } else if (val instanceof Number) {
             // One range-checked conversion for both Number and String values. The Number branch used
             // Number.intValue(), which narrows out-of-range values silently, while the String branch
             // already range-checked - so the same logical value behaved differently by storage type.
             return OptionalInt.of(Numbers.toInt(val));
+        } else {
+            final String str = val instanceof String ? (String) val : val.toString();
+
+            return Strings.isEmpty(str) ? OptionalInt.empty() : OptionalInt.of(Numbers.toInt(str));
         }
     }
 
@@ -1612,11 +1652,11 @@ public final class Maps {
             throws NumberFormatException, ArithmeticException {
         final Object val = resolveByPath(map, path, null);
 
-        if (val == NONE || val == null || isEmptyText(val)) {
+        if (val == NONE || val == null) {
             return defaultValue;
         } else {
             // See getByPathAsInt(Map, String): range-checked for Number values too.
-            return Numbers.toInt(val);
+            return Numbers.toInt(val, defaultValue);
         }
     }
 
@@ -1625,8 +1665,8 @@ public final class Maps {
      * and converts it to {@code String} if present.
      *
      * <p>The path syntax is the same as for {@link #getByPath(Map, String)}. If the path
-     * cannot be resolved, or if it resolves to {@code null}, this method returns
-     * {@link Optional#empty()}.</p>
+     * cannot be resolved, if it resolves to {@code null}, or if {@link N#stringOf(Object)} returns {@code null},
+     * this method returns {@link Optional#empty()}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1640,7 +1680,8 @@ public final class Maps {
      * @param map  the root map to traverse, may be {@code null}
      * @param path the dot-separated path with optional {@code [index]} segments
      * @return an {@code Optional<String>} containing the resolved string value, converted if
-     *         necessary; otherwise empty if the path cannot be resolved or resolves to {@code null}
+     *         necessary; otherwise empty if the path cannot be resolved, resolves to {@code null},
+     *         or {@link N#stringOf(Object)} returns {@code null}
      * @see #getAsString(Map, Object)
      * @see #getByPathAsStringOrDefaultIfAbsent(Map, String, String)
      * @see #getByPathAsInt(Map, String)
@@ -1654,14 +1695,14 @@ public final class Maps {
         } else if (val instanceof String) {
             return Optional.of((String) val);
         } else {
-            return Optional.of(N.stringOf(val));
+            return Optional.ofNullable(N.stringOf(val));
         }
     }
 
     /**
      * Retrieves a value from a nested map/collection structure using a dot-separated path,
      * converts it to {@code String} if present, or returns {@code defaultValue} if the
-     * path is absent or resolves to {@code null}.
+     * path is absent, resolves to {@code null}, or {@link N#stringOf(Object)} returns {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1674,9 +1715,9 @@ public final class Maps {
      *
      * @param map          the root map to traverse, may be {@code null}
      * @param path         the dot-separated path with optional {@code [index]} segments
-     * @param defaultValue the default value to return if the path cannot be resolved or resolves to {@code null}; must not be {@code null}
+     * @param defaultValue the default value to return if the path cannot be resolved, resolves to {@code null}, or converts to {@code null}; must not be {@code null}
      * @return the resolved string value, or {@code defaultValue} if the path cannot be
-     *         resolved or resolves to {@code null}
+     *         resolved, resolves to {@code null}, or {@link N#stringOf(Object)} returns {@code null}
      * @throws IllegalArgumentException if {@code defaultValue} is {@code null}.
      * @see #getAsStringOrDefaultIfAbsent(Map, Object, String)
      * @see #getByPathAsString(Map, String)
@@ -1692,7 +1733,8 @@ public final class Maps {
         } else if (val instanceof String) {
             return (String) val;
         } else {
-            return N.stringOf(val);
+            final String str = N.stringOf(val);
+            return str == null ? defaultValue : str;
         }
     }
 
@@ -1750,7 +1792,7 @@ public final class Maps {
     /**
      * Resolves a value from a nested map/collection structure using a dot-separated path,
      * converts it to the specified target type if necessary, and returns {@code defaultValue}
-     * if the path cannot be resolved or resolves to {@code null}.
+     * if the path cannot be resolved, resolves to {@code null}, or converts to {@code null}.
      *
      * <p>This method uses the same null-as-absent rule as
      * {@link #getOrDefaultIfAbsent(Map, Object, Object)}: a resolved {@code null} value is
@@ -1758,8 +1800,9 @@ public final class Maps {
      * is not assignable to {@code targetType}, the value is converted using
      * {@link N#convert(Object, Class)}.</p>
      *
-     * <p><b>Note:</b> {@code defaultValue} is returned as-is when the path is absent or resolves
-     * to {@code null}; it is not used to determine the conversion target and must not be {@code null}.</p>
+     * <p><b>Note:</b> {@code defaultValue} is returned as-is when the path is absent, resolves
+     * to {@code null}, or converts to {@code null}; it is not used to determine the conversion
+     * target and must not be {@code null}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1775,7 +1818,8 @@ public final class Maps {
      * @param <T>          the type of the value to be returned
      * @param map          the map to query, may be {@code null}
      * @param path         the dot-separated path to the value
-     * @param defaultValue the default value to return if the path cannot be resolved or resolves to {@code null}; must not be {@code null}
+     * @param defaultValue the default value to return if the path cannot be resolved, resolves to {@code null},
+     *                     or converts to {@code null}; must not be {@code null}
      * @param targetType   the class of the type to which a found, non-{@code null} value should be converted; must not be {@code null}
      * @return the resolved value converted to {@code targetType} if necessary; otherwise {@code defaultValue}
      *         if the root map is {@code null}/empty, the path cannot be resolved, the resolved value is
@@ -1831,12 +1875,30 @@ public final class Maps {
             return ret == NONE ? NONE : convertIfNecessary(ret, targetType);
         }
 
-        final String[] keys = Strings.split(path, '.');
-        Map intermediateMap = map;
-        String key = null;
+        final int pathLen = path.length();
+        int segStart = 0;
 
-        for (int i = 0, len = keys.length; i < len; i++) {
-            key = keys[i];
+        while (segStart < pathLen && path.charAt(segStart) == '.') {
+            segStart++;
+        }
+
+        if (segStart >= pathLen) {
+            return NONE;
+        }
+
+        Map intermediateMap = map;
+
+        while (true) {
+            final int dot = path.indexOf('.', segStart);
+            final String key = (segStart == 0 && dot < 0) ? path : (dot < 0 ? path.substring(segStart) : path.substring(segStart, dot));
+
+            int nextStart = dot < 0 ? pathLen : dot + 1;
+
+            while (nextStart < pathLen && path.charAt(nextStart) == '.') {
+                nextStart++;
+            }
+
+            final boolean isLast = nextStart >= pathLen;
 
             if (N.isEmpty(intermediateMap)) {
                 return NONE;
@@ -1869,49 +1931,56 @@ public final class Maps {
 
                     if (element == NONE) {
                         return NONE;
-                    } else {
-                        if (j == idxLen - 1) {
-                            if (i == len - 1) {
-                                return convertIfNecessary(element, targetType);
-                            } else {
-                                if (!(element instanceof Map)) {
-                                    return NONE;
-                                }
-
-                                intermediateMap = (Map) element;
-                            }
+                    } else if (j == idxLen - 1) {
+                        if (isLast) {
+                            return convertIfNecessary(element, targetType);
+                        } else if (!(element instanceof Map)) {
+                            return NONE;
                         } else {
-                            if (!(element instanceof Collection)) {
-                                return NONE;
-                            }
-
-                            intermediateColl = (Collection) element;
+                            intermediateMap = (Map) element;
                         }
-                    }
-                }
-            } else {
-                if (i == len - 1) {
-                    final Object ret = getOrDefaultByPresence(intermediateMap, key);
-
-                    return ret == NONE ? NONE : convertIfNecessary(ret, targetType);
-                } else {
-                    final Object nextMap = getIfKeySupported(intermediateMap, key);
-
-                    if (!(nextMap instanceof Map)) {
+                    } else if (!(element instanceof Collection)) {
                         return NONE;
+                    } else {
+                        intermediateColl = (Collection) element;
                     }
-
-                    intermediateMap = (Map) nextMap;
                 }
-            }
-        }
+            } else if (isLast) {
+                final Object ret = getOrDefaultByPresence(intermediateMap, key);
 
-        return NONE;
+                return ret == NONE ? NONE : convertIfNecessary(ret, targetType);
+            } else {
+                final Object nextMap = getIfKeySupported(intermediateMap, key);
+
+                if (!(nextMap instanceof Map)) {
+                    return NONE;
+                }
+
+                intermediateMap = (Map) nextMap;
+            }
+
+            if (isLast) {
+                return NONE;
+            }
+
+            segStart = nextStart;
+        }
     }
 
     private static Object getIndexedElement(final Collection<?> collection, final int index) {
         if (collection instanceof List) {
-            return N.isEmpty(collection) || collection.size() <= index ? NONE : N.getElement(collection, index);
+            final List<?> list = (List<?>) collection;
+
+            if (index >= list.size()) {
+                return NONE;
+            }
+
+            try {
+                return list.get(index);
+            } catch (final IndexOutOfBoundsException e) {
+                // Concurrent shrink after the size check above.
+                return NONE;
+            }
         }
 
         // The first element needs no size computation, which can require a full traversal for some collections.
@@ -2054,7 +2123,12 @@ public final class Maps {
         // See wrapNumericPrimitive: int.class must not turn "" into a fabricated 0.
         final Class<?> convType = wrapNumericPrimitive(targetType);
 
-        return convType.isAssignableFrom(value.getClass()) ? value : N.convert(value, convType);
+        return isInstanceOfConvertedType(convType, value) ? value : N.convert(value, convType);
+    }
+
+    private static boolean isInstanceOfConvertedType(final Class<?> convType, final Object value) {
+        return convType.isAssignableFrom(value.getClass()) || (convType == boolean.class && value instanceof Boolean)
+                || (convType == char.class && value instanceof Character);
     }
 
     /**
@@ -2076,42 +2150,10 @@ public final class Maps {
     }
 
     /**
-     * Answers whether a non-{@code null} map value is empty text - an empty {@link CharSequence}, or any
-     * other non-{@link Number} value whose {@code toString()} is empty or {@code null} - which the numeric
-     * type-converting accessors treat as carrying no value at all.
-     *
-     * <p>{@link Numbers#toInt(Object)} and its siblings convert a non-{@code Number} value from its
-     * {@code toString()}, and fall back to their {@code defaultValue} (zero, as these accessors call them)
-     * when that text is {@code null} or empty. The {@code getAs*} methods have already excluded a
-     * {@code null} value by the time they convert, so that fallback fires only for a value whose text is
-     * empty - silently reporting it as a parsed {@code 0} while {@code " "} threw
-     * {@code NumberFormatException}. Treating such a value as absent instead agrees with
-     * {@link N#convert(Object, Class)}, which answers {@code null} for empty text to every numeric wrapper
-     * type, and so keeps {@code getAsInt} and {@code getAs(map, key, Integer.class)} consistent.</p>
-     *
-     * <p>The check used to test only {@code CharSequence}, which left the fallback reachable for any other
-     * type with an empty string form (an empty {@link java.util.StringJoiner}, a value type whose
-     * {@code toString()} is {@code ""}): {@code getAsInt} answered {@code 0} where {@code getAs(map, key,
-     * Integer.class)} answered empty. A {@code Number} is never empty text - it is converted numerically,
-     * not from its string form.</p>
-     */
-    private static boolean isEmptyText(final Object value) {
-        if (value instanceof CharSequence) {
-            return ((CharSequence) value).isEmpty();
-        } else if (value instanceof Number) {
-            return false;
-        } else {
-            final String str = value.toString();
-
-            return str == null || str.isEmpty();
-        }
-    }
-
-    /**
      * Returns the value associated with the specified key, or {@code defaultValue} if the key is
      * considered <em>absent</em>.
      *
-     * <p>A key is treated as absent if:
+     * <p>A key is treated as absent if:</p>
      * <ul>
      *   <li>the map is {@code null} or empty, or</li>
      *   <li>the map does not contain the key, or</li>
@@ -2170,13 +2212,13 @@ public final class Maps {
      * Returns the value from a two-level nested map structure, or {@code defaultValue} if the value
      * is considered <em>absent</em>.
      *
-     * <p>The lookup proceeds as follows:
+     * <p>The lookup proceeds as follows:</p>
      * <ol>
      *   <li>Retrieve the inner map associated with {@code key}</li>
      *   <li>Retrieve the value associated with {@code k2} from the inner map</li>
      * </ol>
      *
-     * <p>The value is considered absent if:
+     * <p>The value is considered absent if:</p>
      * <ul>
      *   <li>the outer map is {@code null} or empty, or</li>
      *   <li>no inner map is associated with {@code key}, or</li>
@@ -2407,7 +2449,7 @@ public final class Maps {
      * otherwise puts a new value obtained from {@code defaultValueSupplier} and returns it.
      *
      * <p>Here, absent means the key is missing from the specified map or maps to {@code null}.
-     * The supplier is invoked exactly once per call when the key is absent.
+     * The supplier is invoked exactly once per call when the key is absent.</p>
      *
      * <p><b>Note:</b> The supplier must return a non-{@code null} value. If it returns {@code null},
      * a {@link NullPointerException} is thrown and the map is left unchanged - consistent with
@@ -2462,7 +2504,7 @@ public final class Maps {
      * Returns the value associated with the specified {@code key} if it exists and is not {@code null} in the specified {@code map},
      * otherwise puts a new {@code List} and returns it.
      *
-     * <p>Here, absent means the key is missing from the specified map or maps to {@code null}.
+     * <p>Here, absent means the key is missing from the specified map or maps to {@code null}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2502,7 +2544,7 @@ public final class Maps {
      * Returns the value associated with the specified {@code key} if it exists and is not {@code null} in the specified {@code map},
      * otherwise puts a new {@code Set} and returns it.
      *
-     * <p>Here, absent means the key is missing from the specified map or maps to {@code null}.
+     * <p>Here, absent means the key is missing from the specified map or maps to {@code null}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2541,7 +2583,7 @@ public final class Maps {
      * Returns the value associated with the specified {@code key} if it exists and is not {@code null} in the specified {@code map},
      * otherwise puts a new {@code LinkedHashSet} and returns it.
      *
-     * <p>Here, absent means the key is missing from the specified map or maps to {@code null}.
+     * <p>Here, absent means the key is missing from the specified map or maps to {@code null}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2578,7 +2620,7 @@ public final class Maps {
      * Returns the value associated with the specified {@code key} if it exists and is not {@code null} in the specified {@code map},
      * otherwise puts a new {@code Map} and returns it.
      *
-     * <p>Here, absent means the key is missing from the specified map or maps to {@code null}.
+     * <p>Here, absent means the key is missing from the specified map or maps to {@code null}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2618,7 +2660,7 @@ public final class Maps {
      * Returns the value associated with the specified {@code key} if it exists and is not {@code null} in the specified {@code map},
      * otherwise puts a new {@code LinkedHashMap} and returns it.
      *
-     * <p>Here, absent means the key is missing from the specified map or maps to {@code null}.
+     * <p>Here, absent means the key is missing from the specified map or maps to {@code null}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2655,7 +2697,7 @@ public final class Maps {
     /**
      * Returns the mapped boolean value wrapped in {@code OptionalBoolean}.
      * Returns {@code OptionalBoolean.empty()} if the map is {@code null}/empty, the key is absent,
-     * or the mapped value is {@code null}. Non-{@code null} values that are not {@link Boolean}
+     * or the mapped value is {@code null} or converts to {@code null}. Non-{@code null} values that are not {@link Boolean}
      * are converted with {@link N#convert(Object, Class)}, the same conversion used by
      * {@link #getAs(Map, Object, Class)}: an {@code Integer}, {@code Short} or {@code Byte} is read by its value -
      * {@code 1} is {@code true}, {@code 0} and {@code -1} are {@code false}, and any other value ({@code 2}) is rejected
@@ -2692,7 +2734,7 @@ public final class Maps {
      * @param map the map from which to retrieve the value.
      * @param key the key whose associated value is to be returned.
      * @return an {@code OptionalBoolean} containing the boolean value, or empty if the map is
-     *         {@code null}/empty, the key is absent, or the value is {@code null}.
+     *         {@code null}/empty, the key is absent, or the value is {@code null} or converts to {@code null}.
      * @throws IllegalArgumentException if a non-{@code Boolean} value is rejected by
      *         {@link N#convert(Object, Class)} - notably an {@code Integer}, {@code Short} or {@code Byte} other than
      *         {@code -1}, {@code 0} or {@code 1}, a {@code Number} of any other class, text that is none of the accepted
@@ -2714,13 +2756,15 @@ public final class Maps {
             // Route non-Boolean values through the same conversion as getAs(map, key, Boolean.class).
             // Boolean.parseBoolean answers false for 1, "1" and 'Y', which contradicted the typed accessor
             // for the very values (numeric/String flags) this method exists to read.
-            return OptionalBoolean.of(N.convert(val, Boolean.class));
+            final Boolean b = N.convert(val, Boolean.class);
+            // Keep the null check: the conversion can map a non-null value to null, and OptionalBoolean.of(null) would NPE.
+            return b == null ? OptionalBoolean.empty() : OptionalBoolean.of(b);
         }
     }
 
     /**
      * Returns the mapped boolean value, or {@code defaultValue} if the map is {@code null}/empty,
-     * the key is absent, or the mapped value is {@code null}.
+     * the key is absent, or the mapped value is {@code null} or converts to {@code null}.
      * Non-{@code null} values that are not {@link Boolean} are converted with {@link N#convert(Object, Class)},
      * the same conversion used by {@link #getAs(Map, Object, Class)}, with exactly the rules spelled out on
      * {@link #getAsBoolean(Map, Object)}: an {@code Integer}, {@code Short} or {@code Byte} is {@code true} when it is
@@ -2744,8 +2788,9 @@ public final class Maps {
      * @param <K> the type of keys in the map.
      * @param map the map from which to retrieve the value.
      * @param key the key whose associated value is to be returned.
-     * @param defaultValue the value to return if the map is {@code null}/empty, the key is absent, or the value is {@code null}
-     * @return the mapped boolean value, or {@code defaultValue} if the key is absent or mapped to {@code null}
+     * @param defaultValue the value to return if the map is {@code null}/empty, the key is absent, or the value is {@code null} or converts to {@code null}
+     * @return the mapped boolean value, or {@code defaultValue} if the map is {@code null}/empty, the key is absent,
+     *         or the value is {@code null} or converts to {@code null}
      * @throws IllegalArgumentException if a non-{@code Boolean} value is rejected by
      *         {@link N#convert(Object, Class)} - notably an {@code Integer}, {@code Short} or {@code Byte} other than
      *         {@code -1}, {@code 0} or {@code 1}, a {@code Number} of any other class, text that is none of the accepted
@@ -2764,7 +2809,9 @@ public final class Maps {
             return (Boolean) val;
         } else {
             // See getAsBoolean(Map, Object): same conversion as getAs(map, key, Boolean.class).
-            return N.convert(val, Boolean.class);
+            final Boolean b = N.convert(val, Boolean.class);
+            // Keep the null check: the conversion can map a non-null value to null, which would NPE on unboxing.
+            return b == null ? defaultValue : b;
         }
     }
 
@@ -2794,10 +2841,12 @@ public final class Maps {
      * unit with an optional sign ({@code "+65"} is {@code 'A'} in both). This method additionally accepts any
      * grammar {@link Numbers#toLong(String)} understands - {@code "0x41"} is {@code 'A'} here and a
      * {@link NumberFormatException} there - and truncates a fractional {@link Number}, so {@code 65.9} is
-     * {@code 'A'} here and throws there. For an integral-valued {@code Number} the two agree: both map it to the
-     * code unit ({@code 65}, {@code 65L} and {@code 65.0} are {@code 'A'}) and both reject a value outside
-     * {@code [0, 65535]} with an {@link IllegalArgumentException}. And an empty string is {@code U+0000} here but
-     * {@link Optional#empty()} there.</p>
+     * {@code 'A'} here and throws there. For an integral-valued {@code Number} within the {@code long} range
+     * the two agree: both map it to the code unit ({@code 65}, {@code 65L} and {@code 65.0} are {@code 'A'})
+     * and both reject a value outside {@code [0, 65535]} with an {@link IllegalArgumentException}; beyond the
+     * {@code long} range, this method throws {@link ArithmeticException} while
+     * {@code getAs(map, key, Character.class)} throws {@link NumberFormatException}. And an empty string is
+     * {@code U+0000} here but {@link Optional#empty()} there.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2847,7 +2896,8 @@ public final class Maps {
             // left 65.0 unparseable while 65 worked.
             return OptionalChar.of(toCodeUnit((Number) val));
         } else {
-            return OptionalChar.of(parseChar(N.toString(val)));
+            final String str = val instanceof String ? (String) val : val.toString();
+            return str == null ? OptionalChar.empty() : OptionalChar.of(parseChar(str));
         }
     }
 
@@ -2874,7 +2924,8 @@ public final class Maps {
      * @param map the map from which to retrieve the value.
      * @param key the key whose associated value is to be returned.
      * @param defaultValue the value to return if the map is {@code null}/empty, the key is absent, or the value is {@code null}
-     * @return the mapped character value, or {@code defaultValue} if the key is absent or mapped to {@code null}
+     * @return the mapped character value, or {@code defaultValue} if the map is {@code null}/empty, the key is absent,
+     *         or the value is {@code null}
      * @throws IllegalArgumentException if the value resolves to a code-unit value outside {@code [0, 65535]} -
      *         for a {@code Number} and for a multi-character {@code String} alike.
      * @throws NumberFormatException if the value is a multi-character {@code String} that cannot be parsed as a
@@ -2903,7 +2954,8 @@ public final class Maps {
             // See getAsChar(Map, Object): a Number is a code unit, not the text of one.
             return toCodeUnit((Number) val);
         } else {
-            return parseChar(N.toString(val));
+            final String str = val instanceof String ? (String) val : val.toString();
+            return str == null ? defaultValue : parseChar(str);
         }
     }
 
@@ -3034,21 +3086,24 @@ public final class Maps {
 
         final Object val = map.get(key);
 
-        // isEmptyText: "" carries no value, so it is absent rather than a parsed 0. See isEmptyText(Object).
-        if (val == null || isEmptyText(val)) {
+        if (val == null) {
             return OptionalByte.empty();
-        } else {
+        } else if (val instanceof Number) {
             // One range-checked conversion for both Number and String values. The Number branch used
             // Number.byteValue(), which narrows out-of-range values silently, while the String branch
             // already range-checked - so the same logical value behaved differently by storage type.
             return OptionalByte.of(Numbers.toByte(val));
+        } else {
+            final String str = val instanceof String ? (String) val : val.toString();
+
+            return Strings.isEmpty(str) ? OptionalByte.empty() : OptionalByte.of(Numbers.toByte(str));
         }
     }
 
     /**
      * Returns the mapped byte value, or {@code defaultValue} if the map is {@code null}/empty,
-     * the key is absent, the mapped value is {@code null}, or the mapped value is an empty
-     * {@link CharSequence}.
+     * the key is absent, the mapped value is {@code null}, or the mapped value is empty text (an empty
+     * {@link CharSequence}, or any non-{@link Number} value whose string form is empty).
      * Non-{@code null} values - {@link Number} and {@link String} alike - are converted with
      * {@link Numbers#toByte(Object)}, and a value outside the target range is rejected rather than
      * silently narrowed. A fractional {@code Number} is truncated toward zero; a fractional
@@ -3072,9 +3127,9 @@ public final class Maps {
      * @param defaultValue the value to return if the map is {@code null}/empty, the key is absent, the value is
      *        {@code null}, or the value is empty text (an empty {@code CharSequence}, or any
      *        non-{@code Number} value whose string form is empty)
-     * @return the mapped byte value, or {@code defaultValue} if the key is absent, mapped to {@code null},
-     *         or mapped to empty text (an empty {@code CharSequence}, or any non-{@code Number} value whose string
-     *         form is empty)
+     * @return the mapped byte value, or {@code defaultValue} if the map is {@code null}/empty, the key is absent,
+     *         the value is {@code null}, or the value is empty text (an empty {@code CharSequence}, or any
+     *         non-{@code Number} value whose string form is empty)
      * @throws NumberFormatException if the value is neither a {@code Number} nor text that parses as a number. A value
      *         of any other type (a {@code Boolean} or a {@code Character}, say) is read from its string form, so
      *         {@code Boolean.TRUE} fails exactly like the text {@code "true"}. Note that empty text is treated as
@@ -3089,13 +3144,7 @@ public final class Maps {
 
         final Object val = map.get(key);
 
-        // isEmptyText: "" carries no value, so it is absent rather than a parsed 0. See isEmptyText(Object).
-        if (val == null || isEmptyText(val)) {
-            return defaultValue;
-        } else {
-            // See getAsByte(Map, Object): range-checked for Number values too.
-            return Numbers.toByte(val);
-        }
+        return val == null ? defaultValue : Numbers.toByte(val, defaultValue);
     }
 
     /**
@@ -3140,21 +3189,24 @@ public final class Maps {
 
         final Object val = map.get(key);
 
-        // isEmptyText: "" carries no value, so it is absent rather than a parsed 0. See isEmptyText(Object).
-        if (val == null || isEmptyText(val)) {
+        if (val == null) {
             return OptionalShort.empty();
-        } else {
+        } else if (val instanceof Number) {
             // One range-checked conversion for both Number and String values. The Number branch used
             // Number.shortValue(), which narrows out-of-range values silently, while the String branch
             // already range-checked - so the same logical value behaved differently by storage type.
             return OptionalShort.of(Numbers.toShort(val));
+        } else {
+            final String str = val instanceof String ? (String) val : val.toString();
+
+            return Strings.isEmpty(str) ? OptionalShort.empty() : OptionalShort.of(Numbers.toShort(str));
         }
     }
 
     /**
      * Returns the mapped short value, or {@code defaultValue} if the map is {@code null}/empty,
-     * the key is absent, the mapped value is {@code null}, or the mapped value is an empty
-     * {@link CharSequence}.
+     * the key is absent, the mapped value is {@code null}, or the mapped value is empty text (an empty
+     * {@link CharSequence}, or any non-{@link Number} value whose string form is empty).
      * Non-{@code null} values - {@link Number} and {@link String} alike - are converted with
      * {@link Numbers#toShort(Object)}, and a value outside the target range is rejected rather than
      * silently narrowed. A fractional {@code Number} is truncated toward zero; a fractional
@@ -3178,9 +3230,9 @@ public final class Maps {
      * @param defaultValue the value to return if the map is {@code null}/empty, the key is absent, the value is
      *        {@code null}, or the value is empty text (an empty {@code CharSequence}, or any
      *        non-{@code Number} value whose string form is empty)
-     * @return the mapped short value, or {@code defaultValue} if the key is absent, mapped to {@code null},
-     *         or mapped to empty text (an empty {@code CharSequence}, or any non-{@code Number} value whose string
-     *         form is empty)
+     * @return the mapped short value, or {@code defaultValue} if the map is {@code null}/empty, the key is absent,
+     *         the value is {@code null}, or the value is empty text (an empty {@code CharSequence}, or any
+     *         non-{@code Number} value whose string form is empty)
      * @throws NumberFormatException if the value is neither a {@code Number} nor text that parses as a number. A value
      *         of any other type (a {@code Boolean} or a {@code Character}, say) is read from its string form, so
      *         {@code Boolean.TRUE} fails exactly like the text {@code "true"}. Note that empty text is treated as
@@ -3195,13 +3247,7 @@ public final class Maps {
 
         final Object val = map.get(key);
 
-        // isEmptyText: "" carries no value, so it is absent rather than a parsed 0. See isEmptyText(Object).
-        if (val == null || isEmptyText(val)) {
-            return defaultValue;
-        } else {
-            // See getAsShort(Map, Object): range-checked for Number values too.
-            return Numbers.toShort(val);
-        }
+        return val == null ? defaultValue : Numbers.toShort(val, defaultValue);
     }
 
     /**
@@ -3246,21 +3292,24 @@ public final class Maps {
 
         final Object val = map.get(key);
 
-        // isEmptyText: "" carries no value, so it is absent rather than a parsed 0. See isEmptyText(Object).
-        if (val == null || isEmptyText(val)) {
+        if (val == null) {
             return OptionalInt.empty();
-        } else {
+        } else if (val instanceof Number) {
             // One range-checked conversion for both Number and String values. The Number branch used
             // Number.intValue(), which narrows out-of-range values silently, while the String branch
             // already range-checked - so the same logical value behaved differently by storage type.
             return OptionalInt.of(Numbers.toInt(val));
+        } else {
+            final String str = val instanceof String ? (String) val : val.toString();
+
+            return Strings.isEmpty(str) ? OptionalInt.empty() : OptionalInt.of(Numbers.toInt(str));
         }
     }
 
     /**
      * Returns the mapped integer value, or {@code defaultValue} if the map is {@code null}/empty,
-     * the key is absent, the mapped value is {@code null}, or the mapped value is an empty
-     * {@link CharSequence}.
+     * the key is absent, the mapped value is {@code null}, or the mapped value is empty text (an empty
+     * {@link CharSequence}, or any non-{@link Number} value whose string form is empty).
      * Non-{@code null} values - {@link Number} and {@link String} alike - are converted with
      * {@link Numbers#toInt(Object)}, and a value outside the target range is rejected rather than
      * silently narrowed. A fractional {@code Number} is truncated toward zero; a fractional
@@ -3284,9 +3333,9 @@ public final class Maps {
      * @param defaultValue the value to return if the map is {@code null}/empty, the key is absent, the value is
      *        {@code null}, or the value is empty text (an empty {@code CharSequence}, or any
      *        non-{@code Number} value whose string form is empty)
-     * @return the mapped integer value, or {@code defaultValue} if the key is absent, mapped to {@code null},
-     *         or mapped to empty text (an empty {@code CharSequence}, or any non-{@code Number} value whose string
-     *         form is empty)
+     * @return the mapped integer value, or {@code defaultValue} if the map is {@code null}/empty, the key is absent,
+     *         the value is {@code null}, or the value is empty text (an empty {@code CharSequence}, or any
+     *         non-{@code Number} value whose string form is empty)
      * @throws NumberFormatException if the value is neither a {@code Number} nor text that parses as a number. A value
      *         of any other type (a {@code Boolean} or a {@code Character}, say) is read from its string form, so
      *         {@code Boolean.TRUE} fails exactly like the text {@code "true"}. Note that empty text is treated as
@@ -3301,13 +3350,7 @@ public final class Maps {
 
         final Object val = map.get(key);
 
-        // isEmptyText: "" carries no value, so it is absent rather than a parsed 0. See isEmptyText(Object).
-        if (val == null || isEmptyText(val)) {
-            return defaultValue;
-        } else {
-            // See getAsInt(Map, Object): range-checked for Number values too.
-            return Numbers.toInt(val);
-        }
+        return val == null ? defaultValue : Numbers.toInt(val, defaultValue);
     }
 
     /**
@@ -3355,21 +3398,24 @@ public final class Maps {
 
         final Object val = map.get(key);
 
-        // isEmptyText: "" carries no value, so it is absent rather than a parsed 0. See isEmptyText(Object).
-        if (val == null || isEmptyText(val)) {
+        if (val == null) {
             return OptionalLong.empty();
-        } else {
+        } else if (val instanceof Number) {
             // One range-checked conversion for both Number and String values. The Number branch used
             // Number.longValue(), which narrows out-of-range values silently, while the String branch
             // already range-checked - so the same logical value behaved differently by storage type.
             return OptionalLong.of(Numbers.toLong(val));
+        } else {
+            final String str = val instanceof String ? (String) val : val.toString();
+
+            return Strings.isEmpty(str) ? OptionalLong.empty() : OptionalLong.of(Numbers.toLong(str));
         }
     }
 
     /**
      * Returns the mapped long value, or {@code defaultValue} if the map is {@code null}/empty,
-     * the key is absent, the mapped value is {@code null}, or the mapped value is an empty
-     * {@link CharSequence}.
+     * the key is absent, the mapped value is {@code null}, or the mapped value is empty text (an empty
+     * {@link CharSequence}, or any non-{@link Number} value whose string form is empty).
      * Non-{@code null} values - {@link Number} and {@link String} alike - are converted with
      * {@link Numbers#toLong(Object)}, and a value outside the target range is rejected rather than
      * silently narrowed. A fractional {@code Number} is truncated toward zero; a fractional
@@ -3398,9 +3444,9 @@ public final class Maps {
      * @param defaultValue the value to return if the map is {@code null}/empty, the key is absent, the value is
      *        {@code null}, or the value is empty text (an empty {@code CharSequence}, or any
      *        non-{@code Number} value whose string form is empty)
-     * @return the mapped long value, or {@code defaultValue} if the key is absent, mapped to {@code null},
-     *         or mapped to empty text (an empty {@code CharSequence}, or any non-{@code Number} value whose string
-     *         form is empty)
+     * @return the mapped long value, or {@code defaultValue} if the map is {@code null}/empty, the key is absent,
+     *         the value is {@code null}, or the value is empty text (an empty {@code CharSequence}, or any
+     *         non-{@code Number} value whose string form is empty)
      * @throws NumberFormatException if the value is neither a {@code Number} nor text that parses as a number. A value
      *         of any other type (a {@code Boolean} or a {@code Character}, say) is read from its string form, so
      *         {@code Boolean.TRUE} fails exactly like the text {@code "true"}. Note that empty text is treated as
@@ -3415,13 +3461,7 @@ public final class Maps {
 
         final Object val = map.get(key);
 
-        // isEmptyText: "" carries no value, so it is absent rather than a parsed 0. See isEmptyText(Object).
-        if (val == null || isEmptyText(val)) {
-            return defaultValue;
-        } else {
-            // See getAsLong(Map, Object): range-checked for Number values too.
-            return Numbers.toLong(val);
-        }
+        return val == null ? defaultValue : Numbers.toLong(val, defaultValue);
     }
 
     /**
@@ -3470,18 +3510,21 @@ public final class Maps {
 
         final Object val = map.get(key);
 
-        // isEmptyText: "" carries no value, so it is absent rather than a parsed 0. See isEmptyText(Object).
-        if (val == null || isEmptyText(val)) {
+        if (val == null) {
             return OptionalFloat.empty();
-        } else {
+        } else if (val instanceof Number) {
             return OptionalFloat.of(Numbers.toFloat(val));
+        } else {
+            final String str = val instanceof String ? (String) val : val.toString();
+
+            return Strings.isEmpty(str) ? OptionalFloat.empty() : OptionalFloat.of(Numbers.toFloat(str));
         }
     }
 
     /**
      * Returns the mapped float value, or {@code defaultValue} if the map is {@code null}/empty,
-     * the key is absent, the mapped value is {@code null}, or the mapped value is an empty
-     * {@link CharSequence}.
+     * the key is absent, the mapped value is {@code null}, or the mapped value is empty text (an empty
+     * {@link CharSequence}, or any non-{@link Number} value whose string form is empty).
      * Non-{@code null} values are converted with {@link Numbers#toFloat(Object)} when necessary.
      *
      * <p><b>No range check, unlike the integral accessors:</b> a magnitude beyond {@code float} saturates to
@@ -3511,9 +3554,9 @@ public final class Maps {
      * @param defaultValue the value to return if the map is {@code null}/empty, the key is absent, the value is
      *        {@code null}, or the value is empty text (an empty {@code CharSequence}, or any
      *        non-{@code Number} value whose string form is empty)
-     * @return the mapped float value, or {@code defaultValue} if the key is absent, mapped to {@code null},
-     *         or mapped to empty text (an empty {@code CharSequence}, or any non-{@code Number} value whose string
-     *         form is empty)
+     * @return the mapped float value, or {@code defaultValue} if the map is {@code null}/empty, the key is absent,
+     *         the value is {@code null}, or the value is empty text (an empty {@code CharSequence}, or any
+     *         non-{@code Number} value whose string form is empty)
      * @throws NumberFormatException if the value is neither a {@code Number} nor text that parses as a number. A value
      *         of any other type (a {@code Boolean} or a {@code Character}, say) is read from its string form, so
      *         {@code Boolean.TRUE} fails exactly like the text {@code "true"}. Note that empty text is treated as
@@ -3526,12 +3569,7 @@ public final class Maps {
 
         final Object val = map.get(key);
 
-        // isEmptyText: "" carries no value, so it is absent rather than a parsed 0. See isEmptyText(Object).
-        if (val == null || isEmptyText(val)) {
-            return defaultValue;
-        } else {
-            return Numbers.toFloat(val);
-        }
+        return val == null ? defaultValue : Numbers.toFloat(val, defaultValue);
     }
 
     /**
@@ -3580,18 +3618,21 @@ public final class Maps {
 
         final Object val = map.get(key);
 
-        // isEmptyText: "" carries no value, so it is absent rather than a parsed 0. See isEmptyText(Object).
-        if (val == null || isEmptyText(val)) {
+        if (val == null) {
             return OptionalDouble.empty();
-        } else {
+        } else if (val instanceof Number) {
             return OptionalDouble.of(Numbers.toDouble(val));
+        } else {
+            final String str = val instanceof String ? (String) val : val.toString();
+
+            return Strings.isEmpty(str) ? OptionalDouble.empty() : OptionalDouble.of(Numbers.toDouble(str));
         }
     }
 
     /**
      * Returns the mapped double value, or {@code defaultValue} if the map is {@code null}/empty,
-     * the key is absent, the mapped value is {@code null}, or the mapped value is an empty
-     * {@link CharSequence}.
+     * the key is absent, the mapped value is {@code null}, or the mapped value is empty text (an empty
+     * {@link CharSequence}, or any non-{@link Number} value whose string form is empty).
      * Non-{@code null} values are converted with {@link Numbers#toDouble(Object)} when necessary.
      *
      * <p><b>No range check, unlike the integral accessors:</b> a magnitude beyond {@code double} saturates to
@@ -3621,9 +3662,9 @@ public final class Maps {
      * @param defaultValue the value to return if the map is {@code null}/empty, the key is absent, the value is
      *        {@code null}, or the value is empty text (an empty {@code CharSequence}, or any
      *        non-{@code Number} value whose string form is empty)
-     * @return the mapped double value, or {@code defaultValue} if the key is absent, mapped to {@code null},
-     *         or mapped to empty text (an empty {@code CharSequence}, or any non-{@code Number} value whose string
-     *         form is empty)
+     * @return the mapped double value, or {@code defaultValue} if the map is {@code null}/empty, the key is absent,
+     *         the value is {@code null}, or the value is empty text (an empty {@code CharSequence}, or any
+     *         non-{@code Number} value whose string form is empty)
      * @throws NumberFormatException if the value is neither a {@code Number} nor text that parses as a number. A value
      *         of any other type (a {@code Boolean} or a {@code Character}, say) is read from its string form, so
      *         {@code Boolean.TRUE} fails exactly like the text {@code "true"}. Note that empty text is treated as
@@ -3636,19 +3677,14 @@ public final class Maps {
 
         final Object val = map.get(key);
 
-        // isEmptyText: "" carries no value, so it is absent rather than a parsed 0. See isEmptyText(Object).
-        if (val == null || isEmptyText(val)) {
-            return defaultValue;
-        } else {
-            return Numbers.toDouble(val);
-        }
+        return val == null ? defaultValue : Numbers.toDouble(val, defaultValue);
     }
 
     /**
      * Returns the mapped string value wrapped in {@code Optional<String>}.
-     * Returns {@code Optional.empty()} if the map is {@code null}/empty, the key is absent, or the
-     * mapped value is {@code null}. Non-{@code null} values that are not {@link String} are converted
-     * with {@link N#stringOf(Object)}.
+     * Returns {@code Optional.empty()} if the map is {@code null}/empty, the key is absent, the
+     * mapped value is {@code null}, or {@link N#stringOf(Object)} returns {@code null}. Non-{@code null} values
+     * that are not {@link String} are converted with {@link N#stringOf(Object)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3671,7 +3707,7 @@ public final class Maps {
      * @param key the key whose associated value is to be returned.
      * @return an {@code Optional<String>} containing the mapped string value, converted if necessary;
      *         otherwise {@code Optional.empty()} if the map is {@code null}/empty, the key is absent,
-     *         or the value is {@code null}.
+     *         the value is {@code null}, or {@link N#stringOf(Object)} returns {@code null}.
      */
     public static <K> Optional<String> getAsString(final Map<K, ?> map, final K key) {
         if (N.isEmpty(map)) {
@@ -3685,13 +3721,13 @@ public final class Maps {
         } else if (val instanceof String) {
             return Optional.of((String) val);
         } else {
-            return Optional.of(N.stringOf(val));
+            return Optional.ofNullable(N.stringOf(val));
         }
     }
 
     /**
      * Returns the mapped string value, or {@code defaultValue} if the map is {@code null}/empty,
-     * the key is absent, or the mapped value is {@code null}.
+     * the key is absent, the mapped value is {@code null}, or {@link N#stringOf(Object)} returns {@code null}.
      * Non-{@code null} values that are not {@link String} are converted with {@link N#stringOf(Object)}.
      *
      * <p><b>Usage Examples:</b></p>
@@ -3713,10 +3749,11 @@ public final class Maps {
      * @param <K> the type of keys maintained by the map.
      * @param map the map from which to retrieve the value.
      * @param key the key whose associated value is to be returned.
-     * @param defaultValue the default value to return if the map is {@code null}/empty, the key is absent, or the value
-     *        is {@code null}; must not be {@code null}.
+     * @param defaultValue the default value to return if the map is {@code null}/empty, the key is absent, the value
+     *        is {@code null}, or {@link N#stringOf(Object)} returns {@code null}; must not be {@code null}.
      * @return the value mapped by the specified key (converted to {@code String} via {@code N.stringOf} if
-     *         necessary), or {@code defaultValue} if the map is {@code null}/empty, the key is absent, or the value is {@code null}.
+     *         necessary), or {@code defaultValue} if the map is {@code null}/empty, the key is absent, the value
+     *         is {@code null}, or {@link N#stringOf(Object)} returns {@code null}.
      * @throws IllegalArgumentException if {@code defaultValue} is {@code null}.
      */
     public static <K> String getAsStringOrDefaultIfAbsent(final Map<K, ?> map, final K key, final String defaultValue) throws IllegalArgumentException {
@@ -3733,7 +3770,8 @@ public final class Maps {
         } else if (val instanceof String) {
             return (String) val;
         } else {
-            return N.stringOf(val);
+            final String str = N.stringOf(val);
+            return str == null ? defaultValue : str;
         }
     }
 
@@ -3795,12 +3833,15 @@ public final class Maps {
         }
 
         final Object val = map.get(key);
-        // See wrapNumericPrimitive: int.class must not turn "" into a fabricated 0.
-        final Class<?> convType = wrapNumericPrimitive(targetType);
 
         if (val == null) {
             return Optional.empty();
-        } else if (convType.isAssignableFrom(val.getClass())) {
+        }
+
+        // See wrapNumericPrimitive: int.class must not turn "" into a fabricated 0.
+        final Class<?> convType = wrapNumericPrimitive(targetType);
+
+        if (isInstanceOfConvertedType(convType, val)) {
             return Optional.of((T) val);
         } else {
             // ofNullable, not of: N.convert legitimately answers null when the value carries nothing
@@ -3815,7 +3856,7 @@ public final class Maps {
      * when necessary. Returns {@code Optional.empty()} if the map is {@code null}/empty, the key is
      * absent, the mapped value is {@code null}, or the conversion answers {@code null}.
      *
-     * <p><b>A {@code null} conversion result is absent.</b> {@link N#convert(Object, Class)} answers
+     * <p><b>A {@code null} conversion result is absent.</b> {@link N#convert(Object, Type)} answers
      * {@code null} when the value carries nothing convertible - notably for an empty {@code String} to any
      * numeric wrapper type - so that result is reported the same way a {@code null} value is, rather than
      * being wrapped. This keeps {@code getAs(map, key, Integer.class)} consistent with
@@ -3871,14 +3912,17 @@ public final class Maps {
         }
 
         final Object val = map.get(key);
+
+        if (val == null) {
+            return Optional.empty();
+        }
+
         // See wrapNumericPrimitive: a Type of int.class must not turn "" into a fabricated 0.
         final Class<?> javaType = targetType.javaType();
         final Class<?> convClass = wrapNumericPrimitive(javaType);
         final Type<?> convType = convClass == javaType ? targetType : Type.of(convClass);
 
-        if (val == null) {
-            return Optional.empty();
-        } else if (convType.parameterTypes().isEmpty() && convClass.isAssignableFrom(val.getClass())) {
+        if (convType.parameterTypes().isEmpty() && isInstanceOfConvertedType(convClass, val)) {
             // The identity fast path is taken only for a descriptor that is no more informative than its
             // erasure: javaType() ERASES the Type's parameters, so a Type<List<String>> answers
             // isAssignableFrom(ArrayList.class) for a stored List<Integer> and the caller got that list back
@@ -3896,7 +3940,8 @@ public final class Maps {
 
     /**
      * Returns the mapped value converted to {@code targetType}, or {@code defaultValue}
-     * if the map is {@code null}/empty, the key is absent, or the mapped value is {@code null}.
+     * if the map is {@code null}/empty, the key is absent, the mapped value is {@code null},
+     * or the conversion answers {@code null}.
      *
      * <p><b>Note:</b> Like {@link #getByPathAsOrDefaultIfAbsent(Map, String, Object, Class)} and the rest of the
      * {@code getAs*OrDefaultIfAbsent} family, a present {@code null} value is replaced by the default
@@ -3930,8 +3975,8 @@ public final class Maps {
      * @param <T> the type of the value.
      * @param map the map from which to retrieve the value.
      * @param key the key whose associated value is to be returned.
-     * @param defaultValue the default value to return if the map is {@code null}/empty, the key is absent, or the value
-     *        is {@code null}; returned as-is and must not be {@code null}.
+     * @param defaultValue the default value to return if the map is {@code null}/empty, the key is absent, the value
+     *        is {@code null}, or the conversion answers {@code null}; returned as-is and must not be {@code null}.
      * @param targetType the class of the type to which a found, non-{@code null} value should be converted; must not be {@code null}.
      * @return the value to which the specified key is mapped (converted to {@code targetType} if necessary),
      *         or {@code defaultValue} if the map is {@code null}/empty, the key is absent, the value is
@@ -3959,12 +4004,14 @@ public final class Maps {
 
         final Object val = map.get(key);
 
+        if (val == null) {
+            return defaultValue;
+        }
+
         // See wrapNumericPrimitive: int.class must not turn "" into a fabricated 0 in place of the default.
         final Class<?> convType = wrapNumericPrimitive(targetType);
 
-        if (val == null) {
-            return defaultValue;
-        } else if (convType.isAssignableFrom(val.getClass())) {
+        if (isInstanceOfConvertedType(convType, val)) {
             return (T) val;
         }
 
@@ -4109,12 +4156,12 @@ public final class Maps {
      *
      * <p>Values are compared with {@link N#deepEquals(Object, Object)}, so array-valued entries are
      * matched by content (including nested arrays) rather than by reference. This is the same value
-     * equality used by {@link #difference(Map, Map)} and {@link #symmetricDifference(Map, Map)}.
+     * equality used by {@link #difference(Map, Map)} and {@link #symmetricDifference(Map, Map)}.</p>
      *
      * <p>A {@code null} or empty second map yields an empty result, since no entry can be common to it.
      * Like {@code difference} and {@code symmetricDifference}, the result mirrors the first map's runtime
      * type - and therefore its key semantics - where that type can be instantiated. Whether a key of
-     * {@code map} is shared is decided by {@code map2}'s own lookup ({@code get}/{@code containsKey}).
+     * {@code map} is shared is decided by {@code map2}'s own lookup ({@code get}/{@code containsKey}).</p>
      *
      * @param <K> the type of keys in the map.
      * @param <V> the type of values in the map.
@@ -4138,9 +4185,11 @@ public final class Maps {
             return newTargetMap(map, 0, N.size(map));
         }
 
-        // The smaller input is useful as a capacity hint, but differing key-equivalence rules can let
-        // one map2 key match several map keys. size(map) remains the true upper bound for custom maps.
-        final Map<K, V> result = Maps.newTargetMap(map, Math.min(N.size(map) / 2, N.size(map2)), N.size(map));
+        // Cap the speculative expected-size hint at 16 (matching difference and filter) while preserving
+        // size(map) as the true upper bound for custom constructors.
+        final int mapSize = N.size(map);
+        final int expectedSize = Math.min(Math.min(mapSize / 2, N.size(map2)), 16);
+        final Map<K, V> result = Maps.newTargetMap(map, expectedSize, mapSize);
         Object val = null;
 
         for (final Map.Entry<K, V> entry : map.entrySet()) {
@@ -4161,10 +4210,10 @@ public final class Maps {
      * {@link Pair} where the left element is the value from the first map and the right element
      * is a {@link Nullable} holding the value from the second map (empty {@code Nullable} when
      * the key is not present in the second map).
-     * <p>Entries whose key-value pair is equal in both maps are <i>not</i> included in the result.
+     * <p>Entries whose key-value pair is equal in both maps are <i>not</i> included in the result.</p>
      * <p>Values are compared with {@link N#deepEquals(Object, Object)}, so array-valued entries are
      * matched by content (including nested arrays) rather than by reference; two entries holding
-     * equal-content arrays are therefore treated as unchanged and excluded from the result.
+     * equal-content arrays are therefore treated as unchanged and excluded from the result.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4180,12 +4229,15 @@ public final class Maps {
      *
      * <p>Note that this method only returns keys from the first map. Keys that exist only in the second map
      * are not included in the result. If you need to identify keys that are unique to each map,
-     * use {@link #symmetricDifference(Map, Map)} instead.
+     * use {@link #symmetricDifference(Map, Map)} instead.</p>
      *
-     * <p>If the first map is {@code null}, an empty map is returned. If the second map is {@code null},
+     * <p>If the first map is {@code null}, an empty {@code HashMap} is returned. Otherwise the result mirrors the
+     * first map's runtime type - and therefore its key semantics - where that type can be instantiated, except that a
+     * {@link BiMap} yields a {@link LinkedHashMap} because its value-uniqueness and value-map constraints need not
+     * accept {@link Pair} values. If the second map is {@code null},
      * all values from the first map will be paired with empty {@code Nullable} objects. Whether a key of
      * {@code map} is present in {@code map2} is decided by {@code map2}'s own lookup
-     * ({@code get}/{@code containsKey}).
+     * ({@code get}/{@code containsKey}).</p>
      *
      * @param <K> the type of keys in the maps.
      * @param <V> the type of values in the maps.
@@ -4203,11 +4255,12 @@ public final class Maps {
             return new HashMap<>();
         }
 
-        // An empty map2 means every entry differs. Otherwise keep standard maps' speculative storage
-        // small, as filter does; a custom constructor must still receive the original maximum size.
+        // An empty map2 means every entry differs. Otherwise keep speculative hash-table storage small
+        // while custom constructors still receive mapSize; newTargetMapForNewValues avoids inserting
+        // Pair values into a BiMap whose valueMap may be a TreeMap or IdentityHashMap.
         final int mapSize = N.size(map);
-        final int expectedSize = N.isEmpty(map2) ? mapSize : CAPACITY_SIZED_MAP_CLASSES.contains(map.getClass()) ? Math.min(mapSize / 2, 16) : mapSize / 2;
-        final Map<K, Pair<V, Nullable<V>>> result = newTargetMap(map, expectedSize, mapSize);
+        final int expectedSize = N.isEmpty(map2) ? mapSize : Math.min(mapSize / 2, 16);
+        final Map<K, Pair<V, Nullable<V>>> result = newTargetMapForNewValues(map, expectedSize, mapSize, false);
 
         if (N.isEmpty(map2)) {
             for (final Map.Entry<K, V> entry : map.entrySet()) {
@@ -4235,7 +4288,7 @@ public final class Maps {
      * The symmetric difference includes entries whose keys are present in only one of the maps
      * or entries with the same key but different values in both maps.
      *
-     * <p>For each key in the result map, the value is a pair where:
+     * <p>For each key in the result map, the value is a pair where:</p>
      * <ul>
      * <li>If the key exists only in the first map, the pair contains the value from the first map and an empty Nullable</li>
      * <li>If the key exists only in the second map, the pair contains an empty {@code Nullable} and the value from the second map</li>
@@ -4255,19 +4308,18 @@ public final class Maps {
      * // Note: "b" is not included because it has identical values in both maps
      * }</pre>
      *
-     * <p>If either input map is {@code null}, it is treated as an empty map.
+     * <p>If either input map is {@code null}, it is treated as an empty map.</p>
      *
      * <p>The result mirrors the first map's runtime type - and therefore its key semantics - where that type
      * can be instantiated, falling back to the second map's type when the first is {@code null} or empty (every
      * key then comes from the second map, and a {@code null} first map is indistinguishable from an empty one).
-     * This matches
-     * {@link #difference(Map, Map)} and {@link #intersection(Map, Map)}. The one exception is a {@link BiMap}
-     * template, which yields a {@link LinkedHashMap}: two keys found only in the second map with equal values
-     * produce equal {@code Pair}s, which a {@code BiMap} would reject.
+     * As in {@link #difference(Map, Map)}, a {@link BiMap} template yields a {@link LinkedHashMap} (unlike
+     * {@link #intersection(Map, Map)}, whose values come straight from the template): two keys found only in the
+     * second map with equal values produce equal {@code Pair}s, which a {@code BiMap} would reject.</p>
      *
      * <p>Values are compared with {@link N#deepEquals(Object, Object)}, so array-valued entries are
      * matched by content (including nested arrays) rather than by reference; two entries holding
-     * equal-content arrays are therefore treated as unchanged and excluded from the result.
+     * equal-content arrays are therefore treated as unchanged and excluded from the result.</p>
      *
      * <p><b>Key equivalence:</b> the keys of {@code map} are looked up in {@code map2} with {@code map2}'s own
      * lookup, and the keys of {@code map2} in {@code map} with {@code map}'s lookup. When the two maps use
@@ -4300,15 +4352,14 @@ public final class Maps {
         final Map<?, ?> template = N.isEmpty(map) && map2 != null ? map2 : map;
         final int mapSize = N.size(map);
         final int map2Size = N.size(map2);
-        // With one empty input the output size is known. Otherwise use filter's modest initial hint
-        // for standard capacity-based maps; preserve custom constructors' maximum-size contract below.
-        final int expectedSize = mapSize > 0 && map2Size > 0 && CAPACITY_SIZED_MAP_CLASSES.contains(template.getClass())
-                ? Math.min(Math.max(mapSize, map2Size), 16)
-                : Math.max(mapSize, map2Size);
+        // With one empty input the output size is known. Otherwise keep speculative hash-table storage small;
+        // custom constructors still receive the saturated sum as maxSize below.
+        final int expectedSize = mapSize > 0 && map2Size > 0 ? Math.min(Math.max(mapSize, map2Size), 16) : Math.max(mapSize, map2Size);
         // newTargetMapForNewValues: a BiMap template would reject two map2-only keys with equal values,
         // whose result Pairs are equal.
-        // The upper bound is the SUM of the sizes (every key of both maps can differ), not the max.
-        final Map<K, Pair<Nullable<V>, Nullable<V>>> result = newTargetMapForNewValues(template, expectedSize, mapSize + map2Size, false);
+        // The upper bound is the saturated SUM of the sizes (every key of both maps can differ), not the max.
+        final int maxSize = (int) Math.min((long) mapSize + map2Size, Integer.MAX_VALUE);
+        final Map<K, Pair<Nullable<V>, Nullable<V>>> result = newTargetMapForNewValues(template, expectedSize, maxSize, false);
 
         if (N.notEmpty(map)) {
             if (N.isEmpty(map2)) {
@@ -4442,7 +4493,7 @@ public final class Maps {
     /**
      * Puts if the specified key is not already associated with a value (or is mapped to {@code null}).
      *
-     * <p>Here, absent means the key is missing from the specified map or maps to {@code null}.
+     * <p>Here, absent means the key is missing from the specified map or maps to {@code null}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4503,14 +4554,14 @@ public final class Maps {
      * <p>Here, absent means the key is missing from the specified map or maps to {@code null}.
      * The {@code supplier} is invoked exactly once per call when the key is absent. This behaves
      * uniformly for every map type (including a {@link java.util.concurrent.ConcurrentMap}): it
-     * always returns the <em>previous</em> value, never the newly created one.
+     * always returns the <em>previous</em> value, never the newly created one.</p>
      *
      * <p>Pass the supplier as a typed {@code Supplier} local variable or wrap it with
      * {@code Fn.s(...)}. A bare lambda or inexact method reference such as {@code ArrayList::new}
      * can be ambiguous: {@code putIfAbsent(map, key, () -> v)} is an
      * ambiguous method call against {@link #putIfAbsent(Map, Object, Object)}. On a
-     * {@code Map<K, Object>} a {@code Supplier<Object>} is itself a valid value, so even a typed
-     * variable stays ambiguous; use a narrower map value type or perform the lookup and insertion explicitly.
+     * {@code Map<K, Object>} any {@code Supplier<?>} is itself a valid value, so even a typed
+     * variable stays ambiguous; use a narrower map value type or perform the lookup and insertion explicitly.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4559,7 +4610,7 @@ public final class Maps {
      * @see #getOrPutIfAbsent(Map, Object, Supplier)
      */
     @MayReturnNull
-    public static <K, V> V putIfAbsent(final Map<K, V> map, final K key, final Supplier<V> supplier) throws IllegalArgumentException {
+    public static <K, V> V putIfAbsent(final Map<K, V> map, final K key, final Supplier<? extends V> supplier) throws IllegalArgumentException {
         N.checkArgNotNull(map, cs.map);
         N.checkArgNotNull(supplier, cs.supplier);
 
@@ -4857,23 +4908,32 @@ public final class Maps {
             return false;
         }
 
-        final int originalSize = map.size();
-
-        final List<Map.Entry<?, ?>> entries = new ArrayList<>(entriesToRemove.size());
+        final int removeSize = entriesToRemove.size();
+        final List<Object> keys = new ArrayList<>(removeSize);
+        final List<Object> values = new ArrayList<>(removeSize);
 
         for (final Map.Entry<?, ?> entry : entriesToRemove.entrySet()) {
-            entries.add(N.newImmutableEntry(entry.getKey(), entry.getValue()));
+            keys.add(entry.getKey());
+            values.add(entry.getValue());
         }
 
-        for (final Map.Entry<?, ?> entry : entries) {
-            final Object curValue = map.get(entry.getKey());
+        // Track removals directly rather than comparing map.size() before/after: size() can change without this call
+        // removing anything (e.g. a WeakHashMap expunging cleared keys). This is not an atomicity guarantee for maps
+        // modified concurrently. A null return still counts when the key was present with a null value.
+        boolean removed = false;
+
+        for (int i = 0, len = keys.size(); i < len; i++) {
+            final Object key = keys.get(i);
+            final Object curValue = map.get(key);
             // deepEquals: see containsEntry(Map, Object, Object).
-            if (N.deepEquals(curValue, entry.getValue()) && (curValue != null || map.containsKey(entry.getKey()))) {
-                map.remove(entry.getKey());
+            if (N.deepEquals(curValue, values.get(i)) && (curValue != null || map.containsKey(key))) {
+                if (map.remove(key) != null || curValue == null) {
+                    removed = true;
+                }
             }
         }
 
-        return map.size() < originalSize;
+        return removed;
     }
 
     /**
@@ -4905,13 +4965,21 @@ public final class Maps {
             return false;
         }
 
-        final int originalSize = map.size();
+        // Track removals directly rather than comparing map.size() before/after (see removeEntries); containsKey is
+        // consulted only until the first removal, so a present key mapped to null still reports true.
+        boolean removed = false;
+        final Object[] keys = keysToRemove instanceof Multiset<?> multiset ? multiset.elementSet().toArray() : keysToRemove.toArray();
 
-        for (final Object key : new ArrayList<>(keysToRemove)) {
-            map.remove(key);
+        for (final Object key : keys) {
+            if (removed) {
+                map.remove(key);
+            } else if (map.containsKey(key)) {
+                map.remove(key);
+                removed = true;
+            }
         }
 
-        return map.size() < originalSize;
+        return removed;
     }
 
     /**
@@ -5117,13 +5185,13 @@ public final class Maps {
         // Collect-then-remove - see removeIf(Map, Predicate) for why this is not a view removeIf.
         List<K> keysToRemove = null;
 
-        for (final Map.Entry<K, ?> entry : map.entrySet()) {
-            if (filter.test(entry.getKey())) {
+        for (final K key : map.keySet()) {
+            if (filter.test(key)) {
                 if (keysToRemove == null) {
                     keysToRemove = new ArrayList<>(REMOVAL_KEYS_INIT_CAPACITY);
                 }
 
-                keysToRemove.add(entry.getKey());
+                keysToRemove.add(key);
             }
         }
 
@@ -5866,6 +5934,10 @@ public final class Maps {
             maxValueSize = N.max(maxValueSize, N.size(v));
         }
 
+        if (maxValueSize == 0) {
+            return new ArrayList<>();
+        }
+
         final List<Map<K, V>> result = new ArrayList<>(maxValueSize);
 
         for (int i = 0; i < maxValueSize; i++) {
@@ -6128,6 +6200,9 @@ public final class Maps {
      * Delimiters in keys are always interpreted as path separators; there is no escape syntax.
      * Map-valued input entries remain leaf values and are not merged with entries whose keys extend
      * the same path; such a leaf/prefix conflict is rejected regardless of input order.
+     * Two flat keys never silently overwrite each other: if a flat key resolves to a leaf key the result map
+     * already holds (for example two keys that are equal strings in an {@code IdentityHashMap} input), an
+     * {@link IllegalArgumentException} is thrown.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6144,7 +6219,7 @@ public final class Maps {
      * @param map the flattened map to be unflattened; may be {@code null}, which yields an empty result.
      * @return a new map which is the unflattened version of the input map.
      * @throws IllegalArgumentException if a key is {@code null} or flat keys conflict (for example, both {@code "a"}
-     *         and {@code "a.b"} are present).
+     *         and {@code "a.b"} are present, or two flat keys resolve to the same leaf key).
      */
     public static Map<String, Object> unflatten(final Map<String, Object> map) throws IllegalArgumentException {
         return unflatten(map, IntFunctions.ofMap());
@@ -6152,11 +6227,15 @@ public final class Maps {
 
     /**
      * Unflattens the given map using a provided map supplier.
-     * This method takes a flattened map where keys are concatenated with a delimiter and returns a new map where all keys are nested as per their original structure.
+     * This method takes a flattened map where keys are concatenated with a dot ({@code '.'}) and returns a new map where all keys are nested as per their original structure.
      * Note: This method does not modify the original map.
      * Delimiters in keys are always interpreted as path separators; there is no escape syntax.
      * Map-valued input entries remain leaf values and are not merged with entries whose keys extend
      * the same path; such a leaf/prefix conflict is rejected regardless of input order.
+     * Two flat keys never silently overwrite each other: if a flat key resolves to a leaf key that the target map
+     * already holds - because the supplied maps treat two keys as equal (a {@code TreeMap} ordered by
+     * {@link String#CASE_INSENSITIVE_ORDER} given {@code {a=1, A=2}}), or because {@code mapSupplier} returns a
+     * map pre-populated with that key - an {@link IllegalArgumentException} is thrown instead of keeping the last value.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6175,8 +6254,11 @@ public final class Maps {
      *        it must return a distinct map on every invocation.
      * @return a new map which is the unflattened version of the input map.
      * @throws IllegalArgumentException if {@code mapSupplier} is {@code null} or does not return a distinct new map on every invocation, or if a key
-     *         is {@code null}, or flat keys conflict (for example, both {@code "a"} and {@code "a.b"} are present).
+     *         is {@code null}, or flat keys conflict (for example, both {@code "a"} and {@code "a.b"} are present), or a flat key resolves to a
+     *         leaf key the target map already holds (an equal key under the supplied map's key equality, or a key pre-populated by
+     *         {@code mapSupplier}).
      * @throws NullPointerException if {@code mapSupplier} returns {@code null}.
+     * @see #unflatten(Map, String, IntFunction)
      */
     public static <M extends Map<String, Object>> M unflatten(final Map<String, Object> map, final IntFunction<? extends M> mapSupplier)
             throws IllegalArgumentException, NullPointerException {
@@ -6192,6 +6274,10 @@ public final class Maps {
      * Delimiters in keys are always interpreted as path separators; there is no escape syntax.
      * Map-valued input entries remain leaf values and are not merged with entries whose keys extend
      * the same path; such a leaf/prefix conflict is rejected regardless of input order.
+     * Two flat keys never silently overwrite each other: if a flat key resolves to a leaf key that the target map
+     * already holds - because the supplied maps treat two keys as equal (a {@code TreeMap} ordered by
+     * {@link String#CASE_INSENSITIVE_ORDER} given {@code {a=1, A=2}}), or because {@code mapSupplier} returns a
+     * map pre-populated with that key - an {@link IllegalArgumentException} is thrown instead of keeping the last value.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6213,7 +6299,8 @@ public final class Maps {
      *         are copied as-is; no error is raised when the delimiter is absent.
      * @throws IllegalArgumentException if {@code mapSupplier} is {@code null} or does not return a distinct new map on every invocation, or if
      *         {@code delimiter} is {@code null} or empty, a key is {@code null}, or flat keys conflict (for example, both {@code "a"} and
-     *         {@code "a.b"} are present).
+     *         {@code "a.b"} are present), or a flat key resolves to a leaf key the target map already holds (an equal key under the
+     *         supplied map's key equality, or a key pre-populated by {@code mapSupplier}).
      * @throws NullPointerException if {@code mapSupplier} returns {@code null}.
      */
     public static <M extends Map<String, Object>> M unflatten(final Map<String, Object> map, final String delimiter, final IntFunction<? extends M> mapSupplier)
@@ -6229,9 +6316,11 @@ public final class Maps {
 
         final M result = newUnflattenMap(mapSupplier, N.size(map), suppliedMaps);
 
-        final Splitter keySplitter = Splitter.with(delimiter);
-
         if (N.notEmpty(map)) {
+            final int delimLen = delimiter.length();
+            final boolean singleCharDelim = delimLen == 1;
+            final char delimChar = singleCharDelim ? delimiter.charAt(0) : 0;
+
             for (final Map.Entry<String, Object> entry : map.entrySet()) {
                 final String flatKey = entry.getKey();
 
@@ -6239,36 +6328,45 @@ public final class Maps {
                     throw new IllegalArgumentException("Map keys must not be null");
                 }
 
-                if (flatKey.contains(delimiter)) {
-                    final String[] keys = keySplitter.splitToArray(flatKey);
+                int sep = singleCharDelim ? flatKey.indexOf(delimChar) : flatKey.indexOf(delimiter);
+
+                if (sep >= 0) {
                     Map<String, Object> lastMap = result;
+                    int start = 0;
 
-                    for (int i = 0, to = keys.length - 1; i < to; i++) {
-                        final Object existingValue = lastMap.get(keys[i]);
-                        Map<String, Object> tmp;
+                    do {
+                        final String segment = flatKey.substring(start, sep);
+                        final Object existingValue = lastMap.get(segment);
+                        final Map<String, Object> tmp;
 
-                        if (existingValue == null && !lastMap.containsKey(keys[i])) {
+                        if (existingValue == null && !lastMap.containsKey(segment)) {
                             tmp = newUnflattenMap(mapSupplier, 0, suppliedMaps);
-                            lastMap.put(keys[i], tmp);
+                            lastMap.put(segment, tmp);
                         } else if (existingValue instanceof Map && existingValue != map && suppliedMaps.containsKey(existingValue)) {
                             // Only maps created for path prefixes are branches; a map-valued input leaf still conflicts.
                             tmp = (Map<String, Object>) existingValue;
                         } else {
-                            throw new IllegalArgumentException("Conflicting flat key prefix: " + keys[i]);
+                            throw new IllegalArgumentException("Conflicting flat key prefix: " + segment);
                         }
 
                         lastMap = tmp;
-                    }
+                        start = sep + delimLen;
+                        sep = singleCharDelim ? flatKey.indexOf(delimChar, start) : flatKey.indexOf(delimiter, start);
+                    } while (sep >= 0);
 
-                    final String lastKey = keys[keys.length - 1];
+                    final String lastKey = flatKey.substring(start);
 
-                    if (lastMap.get(lastKey) instanceof Map) {
+                    // Bug fix: any existing leaf key is a conflict. Only a Map-valued one used to be rejected, so a key the
+                    // target map already held - pre-populated by mapSupplier, or equal under its ordering (a case-insensitive
+                    // TreeMap given "a.b" and "a.B") - was silently overwritten by the later value.
+                    if (lastMap.containsKey(lastKey)) {
                         throw new IllegalArgumentException("Conflicting flat key: " + flatKey);
                     }
 
                     lastMap.put(lastKey, entry.getValue());
                 } else {
-                    if (result.get(flatKey) instanceof Map) {
+                    // Bug fix: same as above - TreeMap(CASE_INSENSITIVE_ORDER) given {a=1, A=2} used to yield {a=2}; now it throws.
+                    if (result.containsKey(flatKey)) {
                         throw new IllegalArgumentException("Conflicting flat key: " + flatKey);
                     }
 
@@ -6298,7 +6396,7 @@ public final class Maps {
     /**
      * Replaces (renames) the keys in the specified map by applying the given converter to each existing key.
      *
-     * <p>When a faithful scratch map can be built, this method operates in two phases:
+     * <p>When a faithful scratch map can be built, this method operates in two phases:</p>
      * <ol>
      *   <li><b>Validation phase:</b> Computes the converted key for every current key and validates that no duplicates
      *       would be produced. If duplicates are detected, throws {@link IllegalStateException} before modifying the map.</li>
@@ -6442,7 +6540,19 @@ public final class Maps {
 
         if (faithful) {
             mapToUse.clear();
-            mapToUse.putAll(newMap);
+
+            if (newMap.getClass() != mapToUse.getClass()) {
+                // Range-bounded SortedMap views (subMap/headMap/tailMap) and checked/custom SortedMaps can
+                // reject converted keys that the unbounded scratch TreeMap accepted; restore on failure.
+                try {
+                    mapToUse.putAll(newMap);
+                } catch (final RuntimeException | Error e) {
+                    restoreSnapshot(mapToUse, keys, values, e);
+                    throw e;
+                }
+            } else {
+                mapToUse.putAll(newMap);
+            }
         } else {
             rekeyInPlace(mapToUse, keys, values, convertedKeys);
         }
@@ -6504,6 +6614,10 @@ public final class Maps {
             for (int i = 0, size = convertedKeys.size(); i < size; i++) {
                 final K newKey = convertedKeys.get(i);
 
+                if (map instanceof BiMap && (newKey == null || values.get(i) == null)) {
+                    throw new IllegalArgumentException("Key and value cannot be null");
+                }
+
                 if (map.containsKey(newKey)) {
                     duplicate = "Duplicate new key: " + newKey + " - produced by both '" + findEarlierSourceKey(map, keys, values, convertedKeys, newKey)
                             + "' and '" + keys.get(i) + "'";
@@ -6524,32 +6638,53 @@ public final class Maps {
     }
 
     /**
-     * Decides what {@code rekeyInPlace} throws for a map that could not be cleared: the first collision among
-     * {@code convertedKeys} under {@code equals}, if any, is a certain duplicate when the two converted keys are
-     * the same reference (or both {@code null}) - {@code compare(x, x) == 0}, {@code x.equals(x)} and
-     * {@code x == x} hold under every key equivalence - and is then reported as the documented
-     * {@link IllegalStateException} with {@code unsupported} as its cause; an {@code equals}-only collision is
-     * attached to {@code unsupported} as a suppressed {@code IllegalStateException}, because the map's own key
-     * equivalence (identity, a comparator hidden behind the wrapper) may keep the two keys apart. The message
-     * identifies both source keys without invoking the converter again.
+     * Decides what {@code rekeyInPlace} throws for a map that could not be cleared. First scans all
+     * {@code convertedKeys} for any certain duplicate - two converted keys that are the same reference or both
+     * {@code null}, where {@code compare(x, x) == 0}, {@code x.equals(x)} and {@code x == x} hold under every key
+     * equivalence - so an earlier {@code equals}-only collision cannot mask a later certain duplicate; if one is
+     * found, it is reported as the documented {@link IllegalStateException} with {@code unsupported} as its cause.
+     * Otherwise, a second pass checks for an {@code equals}-only collision and attaches the first one, if any, to
+     * {@code unsupported} as a suppressed {@code IllegalStateException}, because the map's own key equivalence
+     * (identity, a comparator hidden behind the wrapper) may keep the two keys apart. The message identifies both
+     * source keys without invoking the converter again.
      *
      * @return the exception to throw: {@code unsupported} itself, or the certain duplicate
      */
     private static <K> RuntimeException unsupportedOrCertainDuplicate(final List<K> keys, final List<K> convertedKeys,
             final UnsupportedOperationException unsupported) {
-        final Map<K, Integer> firstIndexByKey = N.newLinkedHashMap(convertedKeys.size());
+        final int size = convertedKeys.size();
+        // Scan for a reference-identical (or both-null) collision first: an earlier equals-only pair must not
+        // mask a later certain duplicate that collides under every key equivalence.
+        final Map<K, Integer> firstIndexByIdentity = new IdentityHashMap<>(size);
+        int firstNullIndex = -1;
 
-        for (int i = 0, size = convertedKeys.size(); i < size; i++) {
+        for (int i = 0; i < size; i++) {
+            final K newKey = convertedKeys.get(i);
+            final Integer earlier;
+
+            if (newKey == null) {
+                earlier = firstNullIndex < 0 ? null : firstNullIndex;
+                if (firstNullIndex < 0) {
+                    firstNullIndex = i;
+                }
+            } else {
+                earlier = firstIndexByIdentity.putIfAbsent(newKey, i);
+            }
+
+            if (earlier != null) {
+                final String duplicate = "Duplicate new key: " + newKey + " - produced by both '" + keys.get(earlier) + "' and '" + keys.get(i) + "'";
+                return new IllegalStateException(duplicate, unsupported);
+            }
+        }
+
+        final Map<K, Integer> firstIndexByKey = N.newLinkedHashMap(size);
+
+        for (int i = 0; i < size; i++) {
             final K newKey = convertedKeys.get(i);
             final Integer earlier = firstIndexByKey.putIfAbsent(newKey, i);
 
             if (earlier != null) {
                 final String duplicate = "Duplicate new key: " + newKey + " - produced by both '" + keys.get(earlier) + "' and '" + keys.get(i) + "'";
-
-                if (convertedKeys.get(earlier) == newKey) {
-                    return new IllegalStateException(duplicate, unsupported);
-                }
-
                 unsupported.addSuppressed(new IllegalStateException(
                         duplicate + " (decided on an equals-keyed copy; the map could not be modified to check under its own key equivalence)"));
 
@@ -6622,11 +6757,13 @@ public final class Maps {
      * followed by a {@link Map#putAll(Map)}; see {@link #replaceKeys(Map, Function)} for what a concurrent
      * reader or writer can observe in between.</p>
      *
-     * <p>Collisions are decided by a scratch map of the same kind as {@code map}. When no faithful scratch map
-     * can be built (a {@code Collections.synchronizedMap} wrapper or a {@link BiMap}, for example), the keys are
-     * converted first and the entries are then folded directly into the cleared {@code map}, under its own key
-     * equivalence; any failure while folding - {@code mergeFunction} throwing included - puts the original
-     * entries back before the exception propagates. See {@link #replaceKeys(Map, Function)}.</p>
+     * <p>Collisions are decided by a scratch map with {@code map}'s own key equivalence (for a {@link BiMap}, its
+     * forward key map supplier so intermediate merged values do not collide prematurely with unmerged entries).
+     * When no faithful scratch map can be built (a {@code Collections.synchronizedMap} wrapper, for example), the
+     * keys are converted first and the entries are then folded directly into the cleared {@code map}, under its own
+     * key equivalence; any failure while folding or applying to a {@code BiMap} - {@code mergeFunction} throwing
+     * or a final duplicate {@code BiMap} value included - puts the original entries back before the exception
+     * propagates. See {@link #replaceKeys(Map, Function)}.</p>
      *
      * <p><b>Notes:</b></p>
      * <ul>
@@ -6718,23 +6855,48 @@ public final class Maps {
         // Rebuilding in encounter order is important: an unchanged target must not be seeded ahead
         // of an earlier entry that converts to that target. When a faithful temporary map can be built, it applies
         // the same comparator/identity key semantics as the original map and validates keys before mutation;
-        // otherwise (a BiMap, or a synchronized/checked wrapper) keys are folded into the cleared map itself below.
-        final Map<K, V> newMap = newFaithfulScratch(map, map.size());
+        // for a BiMap, staging in its forward key map supplier avoids spurious failures when an intermediate
+        // merged value transiently equals an unmerged entry's value.
+        final boolean isBiMap = map instanceof BiMap;
+        final int size = keys.size();
+        Map<K, V> newMap = null;
+
+        if (isBiMap) {
+            final BiMap<K, V> biMap = (BiMap<K, V>) map;
+
+            try {
+                final Map<K, V> candidate = biMap.keyMapSupplier.get();
+
+                if (candidate != null && candidate != biMap.keyMap && candidate != biMap.valueMap && candidate.isEmpty()) {
+                    newMap = candidate;
+                }
+            } catch (final RuntimeException ignored) {
+                // Fall back to in-place folding below if a custom supplier cannot create a second map.
+            }
+        } else {
+            newMap = newFaithfulScratch(map, size);
+        }
 
         if (newMap == null) {
             // See replaceKeys(Map, Function): a scratch map with other key semantics would merge (or keep apart)
             // keys differently than `map` - synchronizedMap(TreeMap CI) lost the merge and a value. Convert
             // first (a converter failure leaves the map untouched), then fold into the map itself.
-            final List<K> convertedKeys = new ArrayList<>(keys.size());
+            final List<K> convertedKeys = new ArrayList<>(size);
 
-            for (final K key : keys) {
-                convertedKeys.add(keyConverter.apply(key));
+            for (int i = 0; i < size; i++) {
+                final K convertedKey = keyConverter.apply(keys.get(i));
+
+                if (isBiMap && (convertedKey == null || values.get(i) == null)) {
+                    throw new IllegalArgumentException("Key and value cannot be null");
+                }
+
+                convertedKeys.add(convertedKey);
             }
 
             map.clear();
 
             try {
-                for (int i = 0, size = convertedKeys.size(); i < size; i++) {
+                for (int i = 0; i < size; i++) {
                     final K convertedKey = convertedKeys.get(i);
                     final V value = values.get(i);
 
@@ -6760,9 +6922,13 @@ public final class Maps {
 
         K newKey = null;
 
-        for (int i = 0, size = keys.size(); i < size; i++) {
+        for (int i = 0; i < size; i++) {
             newKey = keyConverter.apply(keys.get(i));
             final V value = values.get(i);
+
+            if (isBiMap && (newKey == null || value == null)) {
+                throw new IllegalArgumentException("Key and value cannot be null");
+            }
 
             if (newMap.containsKey(newKey)) {
                 final V merged = mergeFunction.apply(newMap.get(newKey), value);
@@ -6778,7 +6944,17 @@ public final class Maps {
         }
 
         map.clear();
-        map.putAll(newMap);
+
+        if (isBiMap || newMap.getClass() != map.getClass()) {
+            try {
+                map.putAll(newMap);
+            } catch (final RuntimeException | Error e) {
+                restoreSnapshot(map, keys, values, e);
+                throw e;
+            }
+        } else {
+            map.putAll(newMap);
+        }
     }
 
     /**

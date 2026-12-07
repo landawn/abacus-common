@@ -15,34 +15,41 @@ package com.landawn.abacus.util.stream;
 
 import static com.landawn.abacus.util.stream.StreamBase.ERROR_MSG_FOR_NO_SUCH_EX;
 
+import java.lang.reflect.Array;
 import java.util.AbstractCollection;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
-import java.util.Iterator;
+import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.function.Consumer;
 import java.util.function.DoubleConsumer;
 import java.util.function.IntConsumer;
 import java.util.function.LongConsumer;
+import java.util.function.Predicate;
 
-import com.landawn.abacus.util.DoubleIterator;
-import com.landawn.abacus.util.IntIterator;
-import com.landawn.abacus.util.LongIterator;
+import com.landawn.abacus.util.DoubleList;
+import com.landawn.abacus.util.IntList;
+import com.landawn.abacus.util.LongList;
 import com.landawn.abacus.util.N;
-import com.landawn.abacus.util.ObjIterator;
 import com.landawn.abacus.util.cs;
 
 /**
  * A dynamically growing append-only buffer that uses a spine-and-chunk layout instead of a single
- * resizable backing array. The first chunk has size {@code initialCapacity}; subsequent chunks
- * grow geometrically up to a bounded size and are tracked by a spine (an array of chunk arrays) which itself grows by
+ * resizable backing array. The first chunk has size {@code initialCapacity}; each subsequent chunk is twice as large
+ * as the one before it until a chunk reaches half of the 65,536-element cap, after which every chunk has exactly
+ * 65,536 elements (also when the first chunk is larger than the cap). The chunks are tracked by a spine (an array of
+ * chunk arrays) which itself grows by
  * doubling its number of chunk slots. This avoids the O(n) copy cost of a doubling {@code ArrayList}-style buffer while
- * keeping per-element access cheap.
+ * keeping appends and sequential iteration cheap. There is no random access by index; elements are read through
+ * {@link #iterator()} or {@link #toArray()}.
  *
  * <p>It implements {@link Consumer} so it can be passed directly as the accumulator for stream
  * collection operations.
  *
- * <p><b>Note:</b> This buffer is append-only — {@link #remove(Object)} and
- * {@link #removeAll(Collection)} both throw {@link UnsupportedOperationException}.
+ * <p><b>Note:</b> This buffer is append-only — removal operations ({@link #remove(Object)},
+ * {@link #removeAll(Collection)}, {@link #retainAll(Collection)}, {@link #removeIf(Predicate)}, and
+ * {@link #clear()}) all throw {@link UnsupportedOperationException}.
  *
  * @param <E> the type of elements in this buffer
  */
@@ -131,9 +138,14 @@ final class SpinedBuffer<E> extends AbstractCollection<E> implements Consumer<E>
      *
      * @param e the element to be appended
      * @return {@code true} always
+     * @throws OutOfMemoryError if the buffer already contains {@link Integer#MAX_VALUE} elements
      */
     @Override
     public boolean add(final E e) {
+        if (size == Integer.MAX_VALUE) {
+            throw new OutOfMemoryError("Required buffer size too large");
+        }
+
         if (curChunk.length == 0) {
             curChunk = (E[]) new Object[initialCapacity];
         } else if (elementIndex == curChunk.length) {
@@ -184,45 +196,307 @@ final class SpinedBuffer<E> extends AbstractCollection<E> implements Consumer<E>
     }
 
     /**
+     * This operation is not supported.
+     *
+     * @param c the collection of elements to retain (not used)
+     * @return never returns normally
+     * @throws UnsupportedOperationException always
+     * @deprecated Unsupported operation.
+     */
+    @Deprecated
+    @Override
+    public boolean retainAll(final Collection<?> c) throws UnsupportedOperationException {
+        throw new UnsupportedOperationException("SpinedBuffer does not support element removal");
+    }
+
+    /**
+     * This operation is not supported.
+     *
+     * @param filter the predicate for elements to remove (not used)
+     * @return never returns normally
+     * @throws UnsupportedOperationException always
+     * @deprecated Unsupported operation.
+     */
+    @Deprecated
+    @Override
+    public boolean removeIf(final Predicate<? super E> filter) throws UnsupportedOperationException {
+        throw new UnsupportedOperationException("SpinedBuffer does not support element removal");
+    }
+
+    /**
+     * This operation is not supported.
+     *
+     * @throws UnsupportedOperationException always
+     * @deprecated Unsupported operation.
+     */
+    @Deprecated
+    @Override
+    public void clear() throws UnsupportedOperationException {
+        throw new UnsupportedOperationException("SpinedBuffer does not support element removal");
+    }
+
+    /**
      * Returns an iterator over the elements in this buffer in proper sequence.
      * The returned iterator covers the elements present at the time of this call; elements appended
      * afterwards are not visible to it.
      *
-     * @return an iterator over the elements in this buffer
+     * @return an {@link ObjIteratorEx} over the elements in this buffer
      */
     @Override
-    public Iterator<E> iterator() {
-        if (N.isEmpty(spine)) {
-            return ObjIterator.of(curChunk, 0, size);
+    public ObjIteratorEx<E> iterator() {
+        if (size == 0) {
+            return ObjIteratorEx.empty();
+        } else if (spine == null) {
+            return ObjIteratorEx.of(curChunk, 0, size);
         } else {
-            final int localSize = size();
+            return new ObjSpineIterator<>(spine, size);
+        }
+    }
 
-            return new ObjIterator<>() {
-                private final E[][] chunks = spine;
-                private int cursor;
-                private int chunk;
-                private int offset;
+    @Override
+    public Object[] toArray() {
+        if (size == 0) {
+            return N.EMPTY_OBJECT_ARRAY;
+        } else if (spine == null) {
+            return Arrays.copyOfRange(curChunk, 0, size, Object[].class);
+        }
 
-                @Override
-                public boolean hasNext() {
-                    return cursor < localSize;
+        final Object[] result = new Object[size];
+        copyAllTo(result);
+        return result;
+    }
+
+    @SuppressWarnings("unchecked")
+    @Override
+    public <T> T[] toArray(final T[] a) {
+        N.requireNonNull(a, cs.a);
+
+        if (size == 0) {
+            if (a.length > 0) {
+                a[0] = null;
+            }
+
+            return a;
+        }
+
+        if (spine == null) {
+            if (a.length < size) {
+                return (T[]) Arrays.copyOfRange(curChunk, 0, size, a.getClass());
+            }
+
+            System.arraycopy(curChunk, 0, a, 0, size);
+
+            if (a.length > size) {
+                a[size] = null;
+            }
+
+            return a;
+        }
+
+        final T[] result = a.length >= size ? a : (T[]) Array.newInstance(a.getClass().getComponentType(), size);
+        copyAllTo(result);
+
+        if (result.length > size) {
+            result[size] = null;
+        }
+
+        return result;
+    }
+
+    private void copyAllTo(final Object[] result) {
+        int pos = 0;
+
+        for (int i = 0; i < chunkIndex; i++) {
+            final E[] chunk = spine[i];
+            System.arraycopy(chunk, 0, result, pos, chunk.length);
+            pos += chunk.length;
+        }
+
+        System.arraycopy(curChunk, 0, result, pos, elementIndex);
+    }
+
+    private static final class ObjSpineIterator<E> extends ObjIteratorEx<E> {
+        private E[][] chunks;
+        private E[] cur;
+        private final int end;
+        private int cursor;
+        private int chunk;
+        private int offset;
+
+        ObjSpineIterator(final E[][] spine, final int size) {
+            chunks = spine;
+            cur = spine[0];
+            end = size;
+        }
+
+        @Override
+        public boolean hasNext() {
+            return cursor < end;
+        }
+
+        @Override
+        public E next() throws NoSuchElementException {
+            if (cursor >= end) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            if (offset == cur.length) {
+                cur = chunks[++chunk];
+                offset = 0;
+            }
+
+            final E ret = cur[offset++];
+
+            if (++cursor == end) {
+                chunks = null;
+                cur = null;
+            }
+
+            return ret;
+        }
+
+        @Override
+        boolean supportsFailureAtomicAdvance() {
+            return true;
+        }
+
+        @Override
+        public void advance(final long n) {
+            if (n <= 0 || cursor >= end) {
+                return;
+            }
+
+            final int rem = end - cursor;
+            if (n >= rem) {
+                cursor = end;
+                chunks = null;
+                cur = null;
+                return;
+            }
+
+            int toSkip = (int) n;
+            cursor += toSkip;
+
+            while (toSkip > 0) {
+                if (offset == cur.length) {
+                    cur = chunks[++chunk];
+                    offset = 0;
                 }
 
-                @Override
-                public E next() throws NoSuchElementException {
-                    if (cursor >= localSize) {
-                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                    }
-
-                    if (offset == chunks[chunk].length) {
-                        chunk++;
-                        offset = 0;
-                    }
-
-                    cursor++;
-                    return chunks[chunk][offset++];
+                final int avail = cur.length - offset;
+                if (toSkip < avail) {
+                    offset += toSkip;
+                    return;
                 }
-            };
+
+                toSkip -= avail;
+                offset = cur.length;
+            }
+        }
+
+        @Override
+        public long count() {
+            final long ret = end - cursor;
+            cursor = end;
+            chunks = null;
+            cur = null;
+            return ret;
+        }
+
+        @Override
+        public Object[] toArray() {
+            final int rem = end - cursor;
+
+            if (rem <= 0) {
+                return N.EMPTY_OBJECT_ARRAY;
+            }
+
+            final Object[] result = new Object[rem];
+            copyRemaining(result, rem);
+            cursor = end;
+            chunks = null;
+            cur = null;
+            return result;
+        }
+
+        @Override
+        public <A> A[] toArray(final A[] a) {
+            N.requireNonNull(a, cs.a);
+
+            final int rem = end - cursor;
+            final A[] result = a.length >= rem ? a : (A[]) Array.newInstance(a.getClass().getComponentType(), rem);
+
+            if (rem > 0) {
+                copyRemaining(result, rem);
+                cursor = end;
+                chunks = null;
+                cur = null;
+            }
+
+            if (result.length > rem) {
+                result[rem] = null;
+            }
+
+            return result;
+        }
+
+        @Override
+        public List<E> toList() {
+            final int rem = end - cursor;
+
+            if (rem <= 0) {
+                return new ArrayList<>(0);
+            }
+
+            // deep review 2026-11-27 G18: fill one presized list straight from the chunks. N.toList(toArray()) copied the
+            // remaining elements three times (toArray, Arrays.asList(..).toArray() and the ArrayList constructor's copy).
+            final List<E> result = new ArrayList<>(rem);
+            int remaining = rem;
+            int c = chunk;
+            int off = offset;
+            E[] active = cur;
+
+            while (remaining > 0) {
+                if (off == active.length) {
+                    active = chunks[++c];
+                    off = 0;
+                }
+
+                final int len = Math.min(remaining, active.length - off);
+
+                for (int i = off, to = off + len; i < to; i++) {
+                    result.add(active[i]);
+                }
+
+                remaining -= len;
+                off += len;
+            }
+
+            cursor = end;
+            chunks = null;
+            cur = null;
+            return result;
+        }
+
+        private void copyRemaining(final Object[] result, final int rem) {
+            int pos = 0;
+            int remaining = rem;
+            int c = chunk;
+            int off = offset;
+            E[] active = cur;
+
+            while (remaining > 0) {
+                if (off == active.length) {
+                    active = chunks[++c];
+                    off = 0;
+                }
+
+                final int len = Math.min(remaining, active.length - off);
+                System.arraycopy(active, off, result, pos, len);
+                pos += len;
+                remaining -= len;
+                off += len;
+            }
         }
     }
 
@@ -242,7 +516,7 @@ final class SpinedBuffer<E> extends AbstractCollection<E> implements Consumer<E>
      * Similar to the generic SpinedBuffer, it uses a spine-and-chunk structure
      * for efficient memory management.
      */
-    static class OfInt implements IntConsumer {
+    static final class OfInt implements IntConsumer {
         private final int initialCapacity;
         private int[][] spine = null;
         private int[] curChunk = N.EMPTY_INT_ARRAY;
@@ -326,9 +600,14 @@ final class SpinedBuffer<E> extends AbstractCollection<E> implements Consumer<E>
          *
          * @param e the int value to be added
          * @return {@code true} always
+         * @throws OutOfMemoryError if the buffer already contains {@link Integer#MAX_VALUE} elements
          */
         @SuppressWarnings("SameReturnValue")
         public boolean add(final int e) {
+            if (size == Integer.MAX_VALUE) {
+                throw new OutOfMemoryError("Required buffer size too large");
+            }
+
             if (curChunk.length == 0) {
                 curChunk = new int[initialCapacity];
             } else if (elementIndex == curChunk.length) {
@@ -369,40 +648,144 @@ final class SpinedBuffer<E> extends AbstractCollection<E> implements Consumer<E>
          * }
          * }</pre>
          *
-         * @return an IntIterator over the int values in this buffer
+         * @return an {@link IntIteratorEx} over the int values in this buffer
          */
-        public IntIterator iterator() {
-            if (N.isEmpty(spine)) {
-                return IntIterator.of(curChunk, 0, size);
+        public IntIteratorEx iterator() {
+            if (size == 0) {
+                return IntIteratorEx.empty();
+            } else if (spine == null) {
+                return IntIteratorEx.of(curChunk, 0, size);
             } else {
-                final int localSize = size();
+                return new IntSpineIterator(spine, size);
+            }
+        }
 
-                return new IntIterator() {
-                    private final int[][] chunks = spine;
-                    private int cursor;
-                    private int chunk;
-                    private int offset;
+        private static final class IntSpineIterator extends IntIteratorEx {
+            private int[][] chunks;
+            private int[] cur;
+            private final int end;
+            private int cursor;
+            private int chunk;
+            private int offset;
 
-                    @Override
-                    public boolean hasNext() {
-                        return cursor < localSize;
+            IntSpineIterator(final int[][] spine, final int size) {
+                chunks = spine;
+                cur = spine[0];
+                end = size;
+            }
+
+            @Override
+            public boolean hasNext() {
+                return cursor < end;
+            }
+
+            @Override
+            public int nextInt() throws NoSuchElementException {
+                if (cursor >= end) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                if (offset == cur.length) {
+                    cur = chunks[++chunk];
+                    offset = 0;
+                }
+
+                final int ret = cur[offset++];
+
+                if (++cursor == end) {
+                    chunks = null;
+                    cur = null;
+                }
+
+                return ret;
+            }
+
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
+            }
+
+            @Override
+            public void advance(final long n) {
+                if (n <= 0 || cursor >= end) {
+                    return;
+                }
+
+                final int rem = end - cursor;
+                if (n >= rem) {
+                    cursor = end;
+                    chunks = null;
+                    cur = null;
+                    return;
+                }
+
+                int toSkip = (int) n;
+                cursor += toSkip;
+
+                while (toSkip > 0) {
+                    if (offset == cur.length) {
+                        cur = chunks[++chunk];
+                        offset = 0;
                     }
 
-                    @Override
-                    public int nextInt() throws NoSuchElementException {
-                        if (cursor >= localSize) {
-                            throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                        }
-
-                        if (offset == chunks[chunk].length) {
-                            chunk++;
-                            offset = 0;
-                        }
-
-                        cursor++;
-                        return chunks[chunk][offset++];
+                    final int avail = cur.length - offset;
+                    if (toSkip < avail) {
+                        offset += toSkip;
+                        return;
                     }
-                };
+
+                    toSkip -= avail;
+                    offset = cur.length;
+                }
+            }
+
+            @Override
+            public long count() {
+                final long ret = end - cursor;
+                cursor = end;
+                chunks = null;
+                cur = null;
+                return ret;
+            }
+
+            @Override
+            public int[] toArray() {
+                final int rem = end - cursor;
+
+                if (rem <= 0) {
+                    return N.EMPTY_INT_ARRAY;
+                }
+
+                final int[] result = new int[rem];
+                int pos = 0;
+                int remaining = rem;
+
+                while (remaining > 0) {
+                    if (offset == cur.length) {
+                        cur = chunks[++chunk];
+                        offset = 0;
+                    }
+
+                    final int len = Math.min(remaining, cur.length - offset);
+                    System.arraycopy(cur, offset, result, pos, len);
+                    pos += len;
+                    remaining -= len;
+                    offset += len;
+                }
+
+                cursor = end;
+                chunks = null;
+                cur = null;
+                return result;
+            }
+
+            @Override
+            public IntList toList() {
+                if (cursor >= end) {
+                    return new IntList();
+                }
+
+                return IntList.of(toArray());
             }
         }
 
@@ -432,7 +815,7 @@ final class SpinedBuffer<E> extends AbstractCollection<E> implements Consumer<E>
      * Similar to the generic SpinedBuffer, it uses a spine-and-chunk structure
      * for efficient memory management.
      */
-    static class OfLong implements LongConsumer {
+    static final class OfLong implements LongConsumer {
         private final int initialCapacity;
         private long[][] spine = null;
         private long[] curChunk = N.EMPTY_LONG_ARRAY;
@@ -516,9 +899,14 @@ final class SpinedBuffer<E> extends AbstractCollection<E> implements Consumer<E>
          *
          * @param e the long value to be added
          * @return {@code true} always
+         * @throws OutOfMemoryError if the buffer already contains {@link Integer#MAX_VALUE} elements
          */
         @SuppressWarnings("SameReturnValue")
         public boolean add(final long e) {
+            if (size == Integer.MAX_VALUE) {
+                throw new OutOfMemoryError("Required buffer size too large");
+            }
+
             if (curChunk.length == 0) {
                 curChunk = new long[initialCapacity];
             } else if (elementIndex == curChunk.length) {
@@ -559,40 +947,144 @@ final class SpinedBuffer<E> extends AbstractCollection<E> implements Consumer<E>
          * }
          * }</pre>
          *
-         * @return a LongIterator over the long values in this buffer
+         * @return a {@link LongIteratorEx} over the long values in this buffer
          */
-        public LongIterator iterator() {
-            if (N.isEmpty(spine)) {
-                return LongIterator.of(curChunk, 0, size);
+        public LongIteratorEx iterator() {
+            if (size == 0) {
+                return LongIteratorEx.empty();
+            } else if (spine == null) {
+                return LongIteratorEx.of(curChunk, 0, size);
             } else {
-                final int localSize = size();
+                return new LongSpineIterator(spine, size);
+            }
+        }
 
-                return new LongIterator() {
-                    private final long[][] chunks = spine;
-                    private int cursor;
-                    private int chunk;
-                    private int offset;
+        private static final class LongSpineIterator extends LongIteratorEx {
+            private long[][] chunks;
+            private long[] cur;
+            private final int end;
+            private int cursor;
+            private int chunk;
+            private int offset;
 
-                    @Override
-                    public boolean hasNext() {
-                        return cursor < localSize;
+            LongSpineIterator(final long[][] spine, final int size) {
+                chunks = spine;
+                cur = spine[0];
+                end = size;
+            }
+
+            @Override
+            public boolean hasNext() {
+                return cursor < end;
+            }
+
+            @Override
+            public long nextLong() throws NoSuchElementException {
+                if (cursor >= end) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                if (offset == cur.length) {
+                    cur = chunks[++chunk];
+                    offset = 0;
+                }
+
+                final long ret = cur[offset++];
+
+                if (++cursor == end) {
+                    chunks = null;
+                    cur = null;
+                }
+
+                return ret;
+            }
+
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
+            }
+
+            @Override
+            public void advance(final long n) {
+                if (n <= 0 || cursor >= end) {
+                    return;
+                }
+
+                final int rem = end - cursor;
+                if (n >= rem) {
+                    cursor = end;
+                    chunks = null;
+                    cur = null;
+                    return;
+                }
+
+                int toSkip = (int) n;
+                cursor += toSkip;
+
+                while (toSkip > 0) {
+                    if (offset == cur.length) {
+                        cur = chunks[++chunk];
+                        offset = 0;
                     }
 
-                    @Override
-                    public long nextLong() throws NoSuchElementException {
-                        if (cursor >= localSize) {
-                            throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                        }
-
-                        if (offset == chunks[chunk].length) {
-                            chunk++;
-                            offset = 0;
-                        }
-
-                        cursor++;
-                        return chunks[chunk][offset++];
+                    final int avail = cur.length - offset;
+                    if (toSkip < avail) {
+                        offset += toSkip;
+                        return;
                     }
-                };
+
+                    toSkip -= avail;
+                    offset = cur.length;
+                }
+            }
+
+            @Override
+            public long count() {
+                final long ret = end - cursor;
+                cursor = end;
+                chunks = null;
+                cur = null;
+                return ret;
+            }
+
+            @Override
+            public long[] toArray() {
+                final int rem = end - cursor;
+
+                if (rem <= 0) {
+                    return N.EMPTY_LONG_ARRAY;
+                }
+
+                final long[] result = new long[rem];
+                int pos = 0;
+                int remaining = rem;
+
+                while (remaining > 0) {
+                    if (offset == cur.length) {
+                        cur = chunks[++chunk];
+                        offset = 0;
+                    }
+
+                    final int len = Math.min(remaining, cur.length - offset);
+                    System.arraycopy(cur, offset, result, pos, len);
+                    pos += len;
+                    remaining -= len;
+                    offset += len;
+                }
+
+                cursor = end;
+                chunks = null;
+                cur = null;
+                return result;
+            }
+
+            @Override
+            public LongList toList() {
+                if (cursor >= end) {
+                    return new LongList();
+                }
+
+                return LongList.of(toArray());
             }
         }
 
@@ -622,7 +1114,7 @@ final class SpinedBuffer<E> extends AbstractCollection<E> implements Consumer<E>
      * Similar to the generic SpinedBuffer, it uses a spine-and-chunk structure
      * for efficient memory management.
      */
-    static class OfDouble implements DoubleConsumer {
+    static final class OfDouble implements DoubleConsumer {
         private final int initialCapacity;
         private double[][] spine = null;
         private double[] curChunk = N.EMPTY_DOUBLE_ARRAY;
@@ -706,9 +1198,14 @@ final class SpinedBuffer<E> extends AbstractCollection<E> implements Consumer<E>
          *
          * @param e the double value to be added
          * @return {@code true} always
+         * @throws OutOfMemoryError if the buffer already contains {@link Integer#MAX_VALUE} elements
          */
         @SuppressWarnings("SameReturnValue")
         public boolean add(final double e) {
+            if (size == Integer.MAX_VALUE) {
+                throw new OutOfMemoryError("Required buffer size too large");
+            }
+
             if (curChunk.length == 0) {
                 curChunk = new double[initialCapacity];
             } else if (elementIndex == curChunk.length) {
@@ -749,40 +1246,144 @@ final class SpinedBuffer<E> extends AbstractCollection<E> implements Consumer<E>
          * }
          * }</pre>
          *
-         * @return a DoubleIterator over the double values in this buffer
+         * @return a {@link DoubleIteratorEx} over the double values in this buffer
          */
-        public DoubleIterator iterator() {
-            if (N.isEmpty(spine)) {
-                return DoubleIterator.of(curChunk, 0, size);
+        public DoubleIteratorEx iterator() {
+            if (size == 0) {
+                return DoubleIteratorEx.empty();
+            } else if (spine == null) {
+                return DoubleIteratorEx.of(curChunk, 0, size);
             } else {
-                final int localSize = size();
+                return new DoubleSpineIterator(spine, size);
+            }
+        }
 
-                return new DoubleIterator() {
-                    private final double[][] chunks = spine;
-                    private int cursor;
-                    private int chunk;
-                    private int offset;
+        private static final class DoubleSpineIterator extends DoubleIteratorEx {
+            private double[][] chunks;
+            private double[] cur;
+            private final int end;
+            private int cursor;
+            private int chunk;
+            private int offset;
 
-                    @Override
-                    public boolean hasNext() {
-                        return cursor < localSize;
+            DoubleSpineIterator(final double[][] spine, final int size) {
+                chunks = spine;
+                cur = spine[0];
+                end = size;
+            }
+
+            @Override
+            public boolean hasNext() {
+                return cursor < end;
+            }
+
+            @Override
+            public double nextDouble() throws NoSuchElementException {
+                if (cursor >= end) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                if (offset == cur.length) {
+                    cur = chunks[++chunk];
+                    offset = 0;
+                }
+
+                final double ret = cur[offset++];
+
+                if (++cursor == end) {
+                    chunks = null;
+                    cur = null;
+                }
+
+                return ret;
+            }
+
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
+            }
+
+            @Override
+            public void advance(final long n) {
+                if (n <= 0 || cursor >= end) {
+                    return;
+                }
+
+                final int rem = end - cursor;
+                if (n >= rem) {
+                    cursor = end;
+                    chunks = null;
+                    cur = null;
+                    return;
+                }
+
+                int toSkip = (int) n;
+                cursor += toSkip;
+
+                while (toSkip > 0) {
+                    if (offset == cur.length) {
+                        cur = chunks[++chunk];
+                        offset = 0;
                     }
 
-                    @Override
-                    public double nextDouble() throws NoSuchElementException {
-                        if (cursor >= localSize) {
-                            throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                        }
-
-                        if (offset == chunks[chunk].length) {
-                            chunk++;
-                            offset = 0;
-                        }
-
-                        cursor++;
-                        return chunks[chunk][offset++];
+                    final int avail = cur.length - offset;
+                    if (toSkip < avail) {
+                        offset += toSkip;
+                        return;
                     }
-                };
+
+                    toSkip -= avail;
+                    offset = cur.length;
+                }
+            }
+
+            @Override
+            public long count() {
+                final long ret = end - cursor;
+                cursor = end;
+                chunks = null;
+                cur = null;
+                return ret;
+            }
+
+            @Override
+            public double[] toArray() {
+                final int rem = end - cursor;
+
+                if (rem <= 0) {
+                    return N.EMPTY_DOUBLE_ARRAY;
+                }
+
+                final double[] result = new double[rem];
+                int pos = 0;
+                int remaining = rem;
+
+                while (remaining > 0) {
+                    if (offset == cur.length) {
+                        cur = chunks[++chunk];
+                        offset = 0;
+                    }
+
+                    final int len = Math.min(remaining, cur.length - offset);
+                    System.arraycopy(cur, offset, result, pos, len);
+                    pos += len;
+                    remaining -= len;
+                    offset += len;
+                }
+
+                cursor = end;
+                chunks = null;
+                cur = null;
+                return result;
+            }
+
+            @Override
+            public DoubleList toList() {
+                if (cursor >= end) {
+                    return new DoubleList();
+                }
+
+                return DoubleList.of(toArray());
             }
         }
 

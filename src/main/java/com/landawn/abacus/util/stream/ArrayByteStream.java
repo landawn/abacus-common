@@ -34,6 +34,7 @@ import com.landawn.abacus.util.ByteIterator;
 import com.landawn.abacus.util.ByteList;
 import com.landawn.abacus.util.ByteSummaryStatistics;
 import com.landawn.abacus.util.IntIterator;
+import com.landawn.abacus.util.IntList;
 import com.landawn.abacus.util.Multiset;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Strings;
@@ -125,7 +126,7 @@ class ArrayByteStream extends AbstractByteStream {
      * <pre>{@code
      * byte[] data = {1, 2, 3, 4, 5};
      * List<LocalRunnable> handlers = new ArrayList<>();
-     * handlers.add(() -> System.out.println("Stream closed"));
+     * handlers.add(LocalRunnable.wrap((Runnable) () -> System.out.println("Stream closed")));
      * ByteStream stream = new ArrayByteStream(data, handlers);
      * }</pre>
      *
@@ -134,7 +135,7 @@ class ArrayByteStream extends AbstractByteStream {
      * @throws NullPointerException if {@code values} is {@code null}
      */
     ArrayByteStream(final byte[] values, final Collection<LocalRunnable> closeHandlers) throws NullPointerException {
-        this(values, 0, values.length, closeHandlers);
+        this(values, false, closeHandlers);
     }
 
     /**
@@ -155,7 +156,17 @@ class ArrayByteStream extends AbstractByteStream {
      * @throws NullPointerException if {@code values} is {@code null}
      */
     ArrayByteStream(final byte[] values, final boolean sorted, final Collection<LocalRunnable> closeHandlers) throws NullPointerException {
-        this(values, 0, values.length, sorted, closeHandlers);
+        super(sorted, closeHandlers);
+
+        if (values == null) {
+            final NullPointerException e = new NullPointerException();
+            closeAfterFailure(e);
+            throw e;
+        }
+
+        elements = values.length == 0 ? N.EMPTY_BYTE_ARRAY : values;
+        fromIndex = 0;
+        toIndex = values.length;
     }
 
     /**
@@ -174,7 +185,7 @@ class ArrayByteStream extends AbstractByteStream {
      * @param fromIndex the start index (inclusive) of the range to stream
      * @param toIndex the end index (exclusive) of the range to stream
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code toIndex > values.length},
-     *         or {@code fromIndex > toIndex}
+     *         or {@code fromIndex > toIndex}; a {@code null} array is treated as having length zero
      */
     ArrayByteStream(final byte[] values, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         this(values, fromIndex, toIndex, null);
@@ -188,7 +199,7 @@ class ArrayByteStream extends AbstractByteStream {
      * <pre>{@code
      * byte[] data = {1, 2, 3, 4, 5, 6, 7, 8};
      * List<LocalRunnable> handlers = new ArrayList<>();
-     * handlers.add(() -> System.out.println("Stream closed"));
+     * handlers.add(LocalRunnable.wrap((Runnable) () -> System.out.println("Stream closed")));
      * // Stream over elements from index 2 to 5 with close handlers
      * ByteStream stream = new ArrayByteStream(data, 2, 5, handlers);
      * }</pre>
@@ -198,7 +209,7 @@ class ArrayByteStream extends AbstractByteStream {
      * @param toIndex the end index (exclusive) of the range to stream
      * @param closeHandlers handlers to execute when the stream is closed, can be null
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code toIndex > values.length},
-     *         or {@code fromIndex > toIndex}
+     *         or {@code fromIndex > toIndex}; a {@code null} array is treated as having length zero
      */
     ArrayByteStream(final byte[] values, final int fromIndex, final int toIndex, final Collection<LocalRunnable> closeHandlers)
             throws IndexOutOfBoundsException {
@@ -207,14 +218,13 @@ class ArrayByteStream extends AbstractByteStream {
 
     /**
      * Constructs an ArrayByteStream from a range within the byte array with all configuration options.
-     * This is the primary constructor that all other constructors delegate to. It provides full
-     * control over the stream configuration including range, sorting state, and close handlers.
+     * It provides full control over the stream configuration including range, sorting state, and close handlers.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * byte[] sortedData = {1, 2, 3, 4, 5, 6, 7, 8};
      * List<LocalRunnable> handlers = new ArrayList<>();
-     * handlers.add(() -> System.out.println("Stream closed"));
+     * handlers.add(LocalRunnable.wrap((Runnable) () -> System.out.println("Stream closed")));
      * // Stream over sorted elements from index 2 to 6 with close handlers
      * ByteStream stream = new ArrayByteStream(sortedData, 2, 6, true, handlers);
      * }</pre>
@@ -225,7 +235,7 @@ class ArrayByteStream extends AbstractByteStream {
      * @param sorted whether the array elements in the range are in sorted order
      * @param closeHandlers handlers to execute when the stream is closed, can be null
      * @throws IndexOutOfBoundsException if {@code fromIndex < 0}, {@code toIndex > values.length},
-     *         or {@code fromIndex > toIndex}
+     *         or {@code fromIndex > toIndex}; a {@code null} array is treated as having length zero
      */
     ArrayByteStream(final byte[] values, final int fromIndex, final int toIndex, final boolean sorted, final Collection<LocalRunnable> closeHandlers)
             throws IndexOutOfBoundsException {
@@ -233,9 +243,15 @@ class ArrayByteStream extends AbstractByteStream {
 
         checkFromToIndex(fromIndex, toIndex, N.len(values));
 
-        elements = values;
-        this.fromIndex = fromIndex;
-        this.toIndex = toIndex;
+        if (values == null || fromIndex == toIndex) {
+            elements = N.EMPTY_BYTE_ARRAY;
+            this.fromIndex = 0;
+            this.toIndex = 0;
+        } else {
+            elements = values;
+            this.fromIndex = fromIndex;
+            this.toIndex = toIndex;
+        }
     }
 
     /**
@@ -256,17 +272,21 @@ class ArrayByteStream extends AbstractByteStream {
 
         return newStream(new ByteIteratorEx() { //NOSONAR
             private boolean hasNext = false;
+            private byte next;
             private int cursor = fromIndex;
 
             @Override
             public boolean hasNext() {
-                if (!hasNext && cursor < toIndex) {
-                    do {
-                        if (predicate.test(elements[cursor])) {
+                if (!hasNext) {
+                    while (cursor < toIndex) {
+                        final byte candidate = elements[cursor++];
+
+                        if (predicate.test(candidate)) {
+                            next = candidate;
                             hasNext = true;
                             break;
                         }
-                    } while (++cursor < toIndex);
+                    }
                 }
 
                 return hasNext;
@@ -280,7 +300,61 @@ class ArrayByteStream extends AbstractByteStream {
 
                 hasNext = false;
 
-                return elements[cursor++];
+                return next;
+            }
+
+            // deep review 2026-11-30 G45: bulk count()/toArray()/toList() scan the backing array in a loop of their own.
+            // The inherited loops call hasNext()/nextByte() through ByteIterator's shared (megamorphic) call sites,
+            // which costs two virtual calls per element. Same elements, same predicate calls in the same order, and the
+            // same cursor position if the predicate throws.
+            @Override
+            public long count() {
+                long ret = 0;
+
+                if (hasNext) {
+                    hasNext = false;
+                    ret = 1;
+                }
+
+                while (cursor < toIndex) {
+                    if (predicate.test(elements[cursor++])) {
+                        ret++;
+                    }
+                }
+
+                return ret;
+            }
+
+            @Override
+            public byte[] toArray() {
+                // (toIndex - cursor) + (hasNext ? 1 : 0) is the largest possible result, so the buffer never grows past it.
+                final int maxLen = toIndex - cursor + (hasNext ? 1 : 0);
+                byte[] a = maxLen == 0 ? N.EMPTY_BYTE_ARRAY : new byte[Math.min(maxLen, 16)];
+                int len = 0;
+
+                if (hasNext) {
+                    hasNext = false;
+                    a[len++] = next;
+                }
+
+                while (cursor < toIndex) {
+                    final byte candidate = elements[cursor++];
+
+                    if (predicate.test(candidate)) {
+                        if (len == a.length) {
+                            a = N.copyOf(a, (int) Math.min(maxLen, (long) len << 1));
+                        }
+
+                        a[len++] = candidate;
+                    }
+                }
+
+                return len == a.length ? a : N.copyOfRange(a, 0, len);
+            }
+
+            @Override
+            public ByteList toList() {
+                return ByteList.of(toArray());
             }
         }, isSorted());
     }
@@ -304,12 +378,16 @@ class ArrayByteStream extends AbstractByteStream {
         return newStream(new ByteIteratorEx() { //NOSONAR
             private boolean hasMore = true;
             private boolean hasNext = false;
+            private byte next;
             private int cursor = fromIndex;
 
             @Override
             public boolean hasNext() {
                 if (!hasNext && hasMore && cursor < toIndex) {
-                    if (predicate.test(elements[cursor])) {
+                    final byte candidate = elements[cursor++];
+
+                    if (predicate.test(candidate)) {
+                        next = candidate;
                         hasNext = true;
                     } else {
                         hasMore = false;
@@ -327,7 +405,61 @@ class ArrayByteStream extends AbstractByteStream {
 
                 hasNext = false;
 
-                return elements[cursor++];
+                return next;
+            }
+
+            // deep review 2026-11-30 G45: bulk count()/toArray()/toList() with a loop of their own, as in filter(..) above.
+            @Override
+            public long count() {
+                long ret = 0;
+
+                if (hasNext) {
+                    hasNext = false;
+                    ret = 1;
+                }
+
+                while (hasMore && cursor < toIndex) {
+                    if (predicate.test(elements[cursor++])) {
+                        ret++;
+                    } else {
+                        hasMore = false;
+                    }
+                }
+
+                return ret;
+            }
+
+            @Override
+            public byte[] toArray() {
+                final int maxLen = (hasMore ? toIndex - cursor : 0) + (hasNext ? 1 : 0);
+                byte[] a = maxLen == 0 ? N.EMPTY_BYTE_ARRAY : new byte[Math.min(maxLen, 16)];
+                int len = 0;
+
+                if (hasNext) {
+                    hasNext = false;
+                    a[len++] = next;
+                }
+
+                while (hasMore && cursor < toIndex) {
+                    final byte candidate = elements[cursor++];
+
+                    if (predicate.test(candidate)) {
+                        if (len == a.length) {
+                            a = N.copyOf(a, (int) Math.min(maxLen, (long) len << 1));
+                        }
+
+                        a[len++] = candidate;
+                    } else {
+                        hasMore = false;
+                    }
+                }
+
+                return len == a.length ? a : N.copyOfRange(a, 0, len);
+            }
+
+            @Override
+            public ByteList toList() {
+                return ByteList.of(toArray());
             }
         }, isSorted());
     }
@@ -358,12 +490,15 @@ class ArrayByteStream extends AbstractByteStream {
             public boolean hasNext() {
                 if (!hasNext && cursor < toIndex) {
                     if (!dropped) {
-                        do {
-                            if (!predicate.test(elements[cursor])) {
+                        while (cursor < toIndex) {
+                            final int idx = cursor++;
+
+                            if (!predicate.test(elements[idx])) {
+                                cursor = idx;
                                 hasNext = true;
                                 break;
                             }
-                        } while (++cursor < toIndex);
+                        }
                         dropped = true;
                     } else {
                         hasNext = true;
@@ -383,6 +518,54 @@ class ArrayByteStream extends AbstractByteStream {
 
                 return elements[cursor++];
             }
+
+            @Override
+            public long count() {
+                if (!hasNext()) {
+                    return 0L;
+                }
+
+                final long ret = toIndex - cursor;
+                cursor = toIndex;
+                hasNext = false;
+                return ret;
+            }
+
+            @Override
+            public byte[] toArray() {
+                if (!hasNext()) {
+                    return N.EMPTY_BYTE_ARRAY;
+                }
+
+                final byte[] ret = N.copyOfRange(elements, cursor, toIndex);
+                cursor = toIndex;
+                hasNext = false;
+                return ret;
+            }
+
+            @Override
+            public ByteList toList() {
+                return ByteList.of(toArray());
+            }
+
+            // deep review 2026-11-30 G45: bulk advance, completing the bulk paths above (count/toArray/toList). Only hasNext()
+            // runs the predicate, and it consumes nothing of this stage's output, so a failing predicate leaves the position
+            // where the element-by-element default would; once the prefix is dropped the rest is a plain index move, which
+            // lets a downstream skip(n)/step(n) jump instead of reading every skipped element.
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
+            }
+
+            @Override
+            public void advance(final long n) {
+                if (n <= 0 || !hasNext()) {
+                    return;
+                }
+
+                cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
+                hasNext = false;
+            }
         }, isSorted());
     }
 
@@ -398,7 +581,7 @@ class ArrayByteStream extends AbstractByteStream {
      * }</pre>
      *
      * @param step the distance between successive elements; must be positive
-     * @return a new {@code ByteStream} containing every {@code step}-th element
+     * @return a {@code ByteStream} containing every {@code step}-th element; this stream itself if {@code step} is 1 or the stream is empty
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code step} is less than 1.
      */
@@ -466,6 +649,11 @@ class ArrayByteStream extends AbstractByteStream {
 
                 return a;
             }
+
+            @Override
+            public ByteList toList() {
+                return ByteList.of(toArray());
+            }
         }, isSorted());
     }
 
@@ -504,13 +692,20 @@ class ArrayByteStream extends AbstractByteStream {
 
             @Override
             public byte[] toArray() {
-                final byte[] a = new byte[toIndex - cursor];
+                final int len = toIndex - cursor;
+                final byte[] a = new byte[len];
+                int i = 0;
 
-                for (int i = 0, len = toIndex - cursor; i < len; i++) {
-                    a[i] = mapper.applyAsByte(elements[cursor++]);
+                while (cursor < toIndex) {
+                    a[i++] = mapper.applyAsByte(elements[cursor++]);
                 }
 
-                return a;
+                return i == len ? a : N.copyOfRange(a, 0, i);
+            }
+
+            @Override
+            public ByteList toList() {
+                return ByteList.of(toArray());
             }
         }, false);
     }
@@ -549,13 +744,20 @@ class ArrayByteStream extends AbstractByteStream {
 
             @Override
             public int[] toArray() {
-                final int[] a = new int[toIndex - cursor];
+                final int len = toIndex - cursor;
+                final int[] a = new int[len];
+                int i = 0;
 
-                for (int i = 0, len = toIndex - cursor; i < len; i++) {
-                    a[i] = mapper.applyAsInt(elements[cursor++]);
+                while (cursor < toIndex) {
+                    a[i++] = mapper.applyAsInt(elements[cursor++]);
                 }
 
-                return a;
+                return i == len ? a : N.copyOfRange(a, 0, i);
+            }
+
+            @Override
+            public IntList toList() {
+                return IntList.of(toArray());
             }
         }, false);
     }
@@ -595,18 +797,47 @@ class ArrayByteStream extends AbstractByteStream {
 
             @Override
             public <A> A[] toArray(A[] a) {
+                N.requireNonNull(a, cs.a);
+
                 final int len = toIndex - cursor;
-                a = a.length >= len ? a : (A[]) N.newArray(a.getClass().getComponentType(), len);
+                final A[] out = a.length >= len ? a : (A[]) N.newArray(a.getClass().getComponentType(), len);
+                int i = 0;
 
-                for (int i = 0; i < len; i++) {
-                    a[i] = (A) mapper.apply(elements[cursor++]);
+                while (cursor < toIndex) {
+                    out[i++] = (A) mapper.apply(elements[cursor++]);
                 }
 
-                if (a.length > len) {
-                    a[len] = null;
+                if (i == len) {
+                    if (out.length > len) {
+                        out[len] = null;
+                    }
+
+                    return out;
+                } else if (a.length >= i) {
+                    if (out != a) {
+                        N.copy(out, 0, a, 0, i);
+                    }
+
+                    if (a.length > i) {
+                        a[i] = null;
+                    }
+
+                    return a;
+                } else {
+                    return N.copyOfRange(out, 0, i);
+                }
+            }
+
+            @Override
+            public List<T> toList() {
+                final int len = toIndex - cursor;
+                final List<T> list = new ArrayList<>(len);
+
+                while (cursor < toIndex) {
+                    list.add(mapper.apply(elements[cursor++]));
                 }
 
-                return a;
+                return list;
             }
         }, false, null);
     }
@@ -633,9 +864,20 @@ class ArrayByteStream extends AbstractByteStream {
             private ByteIterator cur = null;
             private boolean hasMappedStream;
             private final SequentialMappedStreamHolder mappedStream = new SequentialMappedStreamHolder();
+            // deep review 2026-11-27 G39: set by closeResource() so an iterator obtained before close() stops instead of
+            // emitting the rest of the current (already closed) mapped stream, as flatMapArray/flatmap do. A plain field
+            // (no per-element volatile read): a close() from another thread is seen on a best-effort basis, and cur stays
+            // producer-owned (only hasNext() clears it), as SequentialMappedStreamHolder requires. Only hasNext() reads it: an
+            // element hasNext() already reported before close() is still returned by nextByte() (StreamFlatMapCleanupReview20261009Test).
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() {
+                if (closed) {
+                    cur = null;
+                    return false;
+                }
+
                 if (cur == null || !cur.hasNext()) {
                     return advanceMapped();
                 }
@@ -652,19 +894,36 @@ class ArrayByteStream extends AbstractByteStream {
                     }
 
                     if (cursor < toIndex) {
+                        @SuppressWarnings("resource")
                         final ByteStream s = mapper.apply(elements[cursor++]);
+
+                        // deep review 2026-11-30 (round 8, F-2): as ArrayStream.flatMap (round 5, S-1) and Seq.flatMap. This stream itself
+                        // would be closed by its own flatMap stage after the first mapped round (opening it again for the next element then
+                        // failed as "already terminated"), and the returned stream itself - the stream whose iterator is this one - would
+                        // make cur this iterator, so cur.hasNext() recursed until StackOverflowError. Checked once per mapped stream,
+                        // before it is adopted: this stage must not close the stream it is part of.
+                        if (s == ArrayByteStream.this || (s instanceof final IteratorByteStream mapped && mapped.elements == this)) {
+                            throw new IllegalStateException("Cannot flatMap a stream into itself");
+                        }
 
                         if (!mappedStream.adoptOrClose(s)) {
                             cur = null;
                             break;
                         }
 
-                        hasMappedStream = s != null;
-
                         if (s == null) {
+                            hasMappedStream = false;
                             cur = null;
                         } else {
-                            cur = s.iteratorEx();
+                            hasMappedStream = true;
+
+                            try {
+                                cur = s.iteratorEx();
+                            } catch (final Throwable e) {
+                                hasMappedStream = false;
+                                mappedStream.releaseOnFailure(e);
+                                throw e;
+                            }
                         }
                     } else {
                         cur = null;
@@ -686,6 +945,7 @@ class ArrayByteStream extends AbstractByteStream {
 
             @Override
             public void closeResource() throws IllegalStateException {
+                closed = true;
                 mappedStream.close();
             }
 
@@ -699,7 +959,8 @@ class ArrayByteStream extends AbstractByteStream {
             }
         };
 
-        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers())); //NOSONAR
+        // Child first (review 2026-11-26): close the current mapped stream before the upstream onClose handlers, as java.util.stream does.
+        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
     }
 
     /**
@@ -720,44 +981,91 @@ class ArrayByteStream extends AbstractByteStream {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        return newStream(new ByteIteratorEx() { //NOSONAR
+        // Review 2026-11-27 (I4d, as IteratorByteStream.flatmap): closed flag + closeResource(), so an iterator obtained before
+        // close() stops instead of mapping and emitting the remaining elements after the stream is closed.
+        final ByteIteratorEx iter = new ByteIteratorEx() { //NOSONAR
             private int cursor = fromIndex;
             private Iterator<Byte> cur = null;
+            // Set by closeResource(). Deliberately a plain field (no per-element volatile read): a close() from another
+            // thread is seen on a best-effort basis.
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() {
-                while ((cur == null || !cur.hasNext()) && cursor < toIndex) {
+                if (closed) {
                     cur = null;
+                    return false;
+                }
+
+                Iterator<Byte> it = cur;
+
+                while (it == null || !it.hasNext()) {
+                    // An exhausted iterator can retain the entire mapped collection.
+                    cur = null;
+
+                    if (closed || cursor >= toIndex) {
+                        return false;
+                    }
+
                     final Collection<Byte> c = mapper.apply(elements[cursor++]);
-                    cur = N.isEmpty(c) ? null : c.iterator();
+
+                    if (closed) { // the mapper closed this stream
+                        cur = null;
+                        return false;
+                    }
+
+                    it = N.isEmpty(c) ? null : c.iterator();
+                    cur = it;
                 }
 
-                if (cur != null && cur.hasNext()) {
-                    return true;
+                if (closed) {
+                    cur = null;
+                    return false;
                 }
 
-                // An exhausted iterator can retain the entire mapped collection.
-                cur = null;
-                return false;
+                return true;
             }
 
             @Override
             public byte nextByte() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
+                if (closed) {
+                    cur = null;
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                final Byte v = cur.next();
+                Iterator<Byte> it = cur;
+
+                // The mapped iterator's hasNext() may itself close this stream: then hasNext() below reports the end.
+                if (it == null || !it.hasNext() || closed) {
+                    if (!hasNext()) {
+                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                    }
+
+                    it = cur;
+
+                    if (it == null) {
+                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                    }
+                }
+
+                final Byte v = it.next();
                 return v == null ? (byte) 0 : v;
             }
-        }, false);
+
+            @Override
+            public void closeResource() {
+                closed = true;
+                cur = null;
+            }
+        };
+
+        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
     }
 
     /**
      * Returns a stream formed by replacing each element with the elements of a mapped
      * {@code byte[]} array. This is a convenience variant of {@link #flatMap} that
      * accepts an array-returning function. {@code null} or empty arrays contribute no elements.
-     * For parallel streams the superclass implementation is used.
      *
      * @param mapper the non-interfering, stateless function returning a {@code byte[]} for each element
      * @return a new {@code ByteStream} consisting of the concatenated array elements
@@ -770,27 +1078,38 @@ class ArrayByteStream extends AbstractByteStream {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        if (isParallel()) {
-            return super.flatMapArray(mapper);
-        }
-
-        return newStream(new ByteIteratorEx() { //NOSONAR
+        // Review 2026-11-26 (I4d): closed flag + closeResource() as in ArrayIntStream.distinct(), so an iterator obtained
+        // before close() stops instead of mapping and emitting the remaining elements after the stream is closed.
+        final ByteIteratorEx iter = new ByteIteratorEx() { //NOSONAR
             private int cursor = fromIndex;
             private byte[] cur = null;
             private int len = 0;
             private int idx = 0;
+            // Set by closeResource(). Deliberately a plain field (no per-element volatile read): a close() from another
+            // thread is seen on a best-effort basis.
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() {
-                while (idx >= len) {
+                while (idx >= len && !closed) {
+                    cur = null;
+
                     if (cursor < toIndex) {
-                        cur = mapper.apply(elements[cursor++]);
-                        len = N.len(cur);
+                        final byte[] a = mapper.apply(elements[cursor++]);
+                        cur = a;
+                        len = N.len(a);
                         idx = 0;
                     } else {
-                        cur = null;
                         break;
                     }
+                }
+
+                if (closed) {
+                    // Closed before this call or by the mapper: drop the mapped array and stop.
+                    cur = null;
+                    idx = 0;
+                    len = 0;
+                    return false;
                 }
 
                 return idx < len;
@@ -798,13 +1117,30 @@ class ArrayByteStream extends AbstractByteStream {
 
             @Override
             public byte nextByte() throws NoSuchElementException {
-                if (idx >= len && !hasNext()) {
+                if (closed || (idx >= len && !hasNext())) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return cur[idx++];
+                final byte[] a = cur;
+                final int i = idx;
+                if (a == null || i >= a.length) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                idx = i + 1;
+                return a[i];
             }
-        }, false);
+
+            @Override
+            public void closeResource() {
+                closed = true;
+                cur = null;
+                len = 0;
+                // idx is left as is: a close() racing with next() must not reset it and make next() re-emit element 0.
+            }
+        };
+
+        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
     }
 
     /**
@@ -828,9 +1164,16 @@ class ArrayByteStream extends AbstractByteStream {
             private IntIterator cur = null;
             private boolean hasMappedStream;
             private final SequentialMappedStreamHolder mappedStream = new SequentialMappedStreamHolder();
+            // deep review 2026-11-27 G39: stops this iterator after close(), as in flatMap(ByteFunction) above.
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() {
+                if (closed) {
+                    cur = null;
+                    return false;
+                }
+
                 if (cur == null || !cur.hasNext()) {
                     return advanceMapped();
                 }
@@ -847,19 +1190,34 @@ class ArrayByteStream extends AbstractByteStream {
                     }
 
                     if (cursor < toIndex) {
+                        @SuppressWarnings("resource")
                         final IntStream s = mapper.apply(elements[cursor++]);
+
+                        // deep review 2026-11-30 (round 8, F-2): the returned stream itself - the stream whose iterator is this one - would
+                        // make cur this iterator, so cur.hasNext() recursed until StackOverflowError. Checked as in flatMap above; a mapped
+                        // stream of another type cannot be the upstream.
+                        if (s instanceof final IteratorIntStream mapped && mapped.elements == this) {
+                            throw new IllegalStateException("Cannot flatMap a stream into itself");
+                        }
 
                         if (!mappedStream.adoptOrClose(s)) {
                             cur = null;
                             break;
                         }
 
-                        hasMappedStream = s != null;
-
                         if (s == null) {
+                            hasMappedStream = false;
                             cur = null;
                         } else {
-                            cur = s.iteratorEx();
+                            hasMappedStream = true;
+
+                            try {
+                                cur = s.iteratorEx();
+                            } catch (final Throwable e) {
+                                hasMappedStream = false;
+                                mappedStream.releaseOnFailure(e);
+                                throw e;
+                            }
                         }
                     } else {
                         cur = null;
@@ -881,6 +1239,7 @@ class ArrayByteStream extends AbstractByteStream {
 
             @Override
             public void closeResource() {
+                closed = true;
                 mappedStream.close();
             }
 
@@ -894,7 +1253,8 @@ class ArrayByteStream extends AbstractByteStream {
             }
         };
 
-        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers())); //NOSONAR
+        // Child first (review 2026-11-26): close the current mapped stream before the upstream onClose handlers, as java.util.stream does.
+        return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
     }
 
     /**
@@ -921,6 +1281,14 @@ class ArrayByteStream extends AbstractByteStream {
 
             @Override
             public boolean hasNext() {
+                // deep review 2026-11-27 G39: stop after close() instead of emitting the rest of the current (already closed)
+                // mapped stream, as flatmapToObj/flatMapArrayToObj do. closeResource() is final in SequentialFlatMapObjIterator,
+                // so its own closed flag is read here; cur stays producer-owned (only this method clears it).
+                if (isClosed()) {
+                    cur = null;
+                    return false;
+                }
+
                 if (cur == null || !cur.hasNext()) {
                     return advanceMapped();
                 }
@@ -937,19 +1305,34 @@ class ArrayByteStream extends AbstractByteStream {
                     }
 
                     if (cursor < toIndex) {
+                        @SuppressWarnings("resource")
                         final Stream<? extends T> s = mapper.apply(elements[cursor++]);
+
+                        // deep review 2026-11-30 (round 8, F-2): the returned stream itself - the stream whose iterator is this one - would
+                        // make cur this iterator, so cur.hasNext() recursed until StackOverflowError. Checked as in flatMap above; a mapped
+                        // stream of another type cannot be the upstream.
+                        if (s instanceof final IteratorStream<?> mapped && mapped.elements == this) {
+                            throw new IllegalStateException("Cannot flatMap a stream into itself");
+                        }
 
                         if (!adoptOrClose(s)) {
                             cur = null;
                             break;
                         }
 
-                        hasMappedStream = s != null;
-
                         if (s == null) {
+                            hasMappedStream = false;
                             cur = null;
                         } else {
-                            cur = s.iteratorEx();
+                            hasMappedStream = true;
+
+                            try {
+                                cur = s.iteratorEx();
+                            } catch (final Throwable e) {
+                                hasMappedStream = false;
+                                releaseOnFailure(e);
+                                throw e;
+                            }
                         }
                     } else {
                         cur = null;
@@ -979,7 +1362,8 @@ class ArrayByteStream extends AbstractByteStream {
             }
         };
 
-        return newStream(iter, false, null, mergeCloseHandlers(iter::closeResource, closeHandlers())); //NOSONAR
+        // Child first (review 2026-11-26): close the current mapped stream before the upstream onClose handlers, as java.util.stream does.
+        return newStream(iter, false, null, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
     }
 
     /**
@@ -1000,36 +1384,84 @@ class ArrayByteStream extends AbstractByteStream {
 
         checkArgNotNull(mapper, cs.mapper);
 
-        return newStream(new ObjIteratorEx<>() { //NOSONAR
+        // Review 2026-11-27 (I4d, as IteratorByteStream.flatmapToObj): closed flag + closeResource(), so an iterator obtained before
+        // close() stops instead of mapping and emitting the remaining elements after the stream is closed.
+        final ObjIteratorEx<T> iter = new ObjIteratorEx<>() { //NOSONAR
             private int cursor = fromIndex;
             private Iterator<? extends T> cur = null;
+            // Set by closeResource(). Deliberately a plain field (no per-element volatile read): a close() from another
+            // thread is seen on a best-effort basis.
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() {
-                while ((cur == null || !cur.hasNext()) && cursor < toIndex) {
+                if (closed) {
                     cur = null;
+                    return false;
+                }
+
+                Iterator<? extends T> it = cur;
+
+                while (it == null || !it.hasNext()) {
+                    // An exhausted iterator can retain the entire mapped collection.
+                    cur = null;
+
+                    if (closed || cursor >= toIndex) {
+                        return false;
+                    }
+
                     final Collection<? extends T> c = mapper.apply(elements[cursor++]);
-                    cur = N.isEmpty(c) ? null : c.iterator();
+
+                    if (closed) { // the mapper closed this stream
+                        cur = null;
+                        return false;
+                    }
+
+                    it = N.isEmpty(c) ? null : c.iterator();
+                    cur = it;
                 }
 
-                if (cur != null && cur.hasNext()) {
-                    return true;
+                if (closed) {
+                    cur = null;
+                    return false;
                 }
 
-                // An exhausted iterator can retain the entire mapped collection.
-                cur = null;
-                return false;
+                return true;
             }
 
             @Override
             public T next() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
+                if (closed) {
+                    cur = null;
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return cur.next();
+                Iterator<? extends T> it = cur;
+
+                // The mapped iterator's hasNext() may itself close this stream: then hasNext() below reports the end.
+                if (it == null || !it.hasNext() || closed) {
+                    if (!hasNext()) {
+                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                    }
+
+                    it = cur;
+
+                    if (it == null) {
+                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                    }
+                }
+
+                return it.next();
             }
-        }, false, null);
+
+            @Override
+            public void closeResource() {
+                closed = true;
+                cur = null;
+            }
+        };
+
+        return newStream(iter, false, null, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
     }
 
     /**
@@ -1045,49 +1477,162 @@ class ArrayByteStream extends AbstractByteStream {
     public ByteStream distinct() throws IllegalStateException {
         assertNotClosed();
 
+        if (toIndex - fromIndex <= 1) {
+            return newStream(elements, fromIndex, toIndex, true);
+        }
+
         if (isSorted()) {
-            return newStream(new ByteIteratorEx() { //NOSONAR
+            // Review 2026-11-26 (I4d sibling): closed flag + closeResource() as in the unsorted branch below and the sorted
+            // branch of IteratorByteStream.distinct(), so an iterator obtained before close() reports no further elements.
+            final ByteIteratorEx iter = new ByteIteratorEx() { //NOSONAR
                 private int prev = -1;
                 private int cur = fromIndex;
+                // Set by closeResource(). Deliberately a plain field (no per-element volatile read): a close() from another
+                // thread is seen on a best-effort basis.
+                private boolean closed = false;
 
                 @Override
                 public boolean hasNext() {
-                    if (cur > fromIndex && cur < toIndex && elements[cur] == elements[prev]) {
-                        //noinspection StatementWithEmptyBody
-                        while (++cur < toIndex && elements[cur] == elements[prev]) {
-                            // do nothing
-                        }
+                    if (closed) {
+                        return false;
                     }
 
-                    return cur < toIndex;
+                    int c = cur;
+                    final int p = prev;
+
+                    if (c > fromIndex && c < toIndex && elements[c] == elements[p]) {
+                        //noinspection StatementWithEmptyBody
+                        while (++c < toIndex && elements[c] == elements[p]) {
+                            // do nothing
+                        }
+
+                        cur = c;
+                    }
+
+                    return !closed && c < toIndex;
                 }
 
                 @Override
                 public byte nextByte() throws NoSuchElementException {
-                    if (!hasNext()) {
+                    final int c;
+
+                    if (!hasNext() || (c = cur) >= toIndex) {
                         throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                     }
 
-                    prev = cur;
-                    return elements[cur++];
+                    prev = c;
+                    cur = c + 1;
+                    return elements[c];
                 }
-            }, isSorted());
+
+                @Override
+                public void closeResource() {
+                    closed = true;
+                    cur = toIndex;
+                }
+            };
+
+            return newStream(iter, true, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
         } else {
             /*
              * Tracks seen values in a 256-entry presence table instead of a HashSet of boxed Bytes:
              * no hashing per element and a fixed 256-byte footprint.
              */
-            final boolean[] seen = new boolean[256];
+            // Review 2026-11-26 (I4d): closed flag + closeResource() as in ArrayIntStream.distinct(), so an iterator
+            // obtained before close() stops instead of emitting the remaining distinct elements after the stream is closed.
+            final ByteIteratorEx iter = new ByteIteratorEx() { //NOSONAR
+                private boolean[] seen = null;
+                private int distinctCount = 0;
+                private boolean hasNext = false;
+                // Set by closeResource(). Deliberately a plain field (no per-element volatile read): a close() from another
+                // thread is seen on a best-effort basis.
+                private boolean closed = false;
+                private int cursor = fromIndex;
 
-            // noinspection resource
-            return newStream(sequential().filter(value -> {
-                if (seen[value & 0xFF]) {
-                    return false;
+                @Override
+                public boolean hasNext() {
+                    if (closed) {
+                        hasNext = false;
+                        seen = null;
+                        return false;
+                    }
+
+                    int c = cursor;
+
+                    if (!hasNext && c < toIndex) {
+                        if (distinctCount == 256) {
+                            cursor = toIndex;
+                            seen = null;
+                            return false;
+                        }
+
+                        boolean[] s = seen;
+
+                        if (s == null) {
+                            s = new boolean[256];
+                            seen = s;
+                        }
+
+                        do {
+                            if (closed) {
+                                seen = null;
+                                return false;
+                            }
+
+                            final int idx = elements[c] & 0xFF;
+
+                            if (!s[idx]) {
+                                s[idx] = true;
+                                distinctCount++;
+
+                                if (closed) {
+                                    seen = null;
+                                    return false;
+                                }
+
+                                cursor = c;
+                                hasNext = true;
+                                break;
+                            }
+                        } while (++c < toIndex);
+
+                        if (!hasNext) {
+                            cursor = c;
+                            seen = null;
+                        }
+                    }
+
+                    return hasNext;
                 }
 
-                seen[value & 0xFF] = true;
-                return true;
-            }).iteratorEx(), isSorted());
+                @Override
+                public byte nextByte() throws NoSuchElementException {
+                    final int c;
+
+                    if (closed || (!hasNext && !hasNext()) || (c = cursor) >= toIndex) {
+                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                    }
+
+                    hasNext = false;
+                    final byte ret = elements[c];
+                    cursor = c + 1;
+
+                    if (c + 1 == toIndex) {
+                        seen = null;
+                    }
+
+                    return ret;
+                }
+
+                @Override
+                public void closeResource() {
+                    closed = true;
+                    cursor = toIndex;
+                    seen = null;
+                }
+            };
+
+            return newStream(iter, false, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)); //NOSONAR
         }
     }
 
@@ -1098,7 +1643,8 @@ class ArrayByteStream extends AbstractByteStream {
      * with no additional iteration cost.
      *
      * @param maxSize the maximum number of elements the returned stream may contain; must be &gt;= 0
-     * @return a new {@code ByteStream} truncated to at most {@code maxSize} elements
+     * @return a {@code ByteStream} truncated to at most {@code maxSize} elements; this stream itself if it has no more than
+     *         {@code maxSize} elements
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code maxSize} is negative.
      */
@@ -1111,7 +1657,11 @@ class ArrayByteStream extends AbstractByteStream {
             return this;
         }
 
-        return newStream(elements, fromIndex, maxSize < toIndex - fromIndex ? (int) (fromIndex + maxSize) : toIndex, isSorted());
+        if (maxSize == 0) {
+            return newStream(N.EMPTY_BYTE_ARRAY, 0, 0, true);
+        }
+
+        return newStream(elements, fromIndex, (int) (fromIndex + maxSize), isSorted());
     }
 
     /**
@@ -1120,7 +1670,8 @@ class ArrayByteStream extends AbstractByteStream {
      * For array-backed streams this is implemented as a range offset with no iteration cost.
      *
      * @param n the number of leading elements to skip; must be &gt;= 0
-     * @return a new {@code ByteStream} with the first {@code n} elements omitted
+     * @return a {@code ByteStream} with the first {@code n} elements omitted; this stream itself if {@code n} is zero or
+     *         the stream is empty
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code n} is negative.
      */
@@ -1134,7 +1685,7 @@ class ArrayByteStream extends AbstractByteStream {
         }
 
         if (n >= toIndex - fromIndex) {
-            return newStream(elements, toIndex, toIndex, isSorted());
+            return newStream(N.EMPTY_BYTE_ARRAY, 0, 0, true);
         } else {
             return newStream(elements, (int) (fromIndex + n), toIndex, isSorted());
         }
@@ -1170,22 +1721,31 @@ class ArrayByteStream extends AbstractByteStream {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                action.accept(elements[cursor]);
+                final byte next = elements[cursor++];
+                action.accept(next);
 
-                return elements[cursor++];
+                return next;
             }
 
             @Override
             public byte[] toArray() {
-                final byte[] a = new byte[toIndex - cursor];
+                final int len = toIndex - cursor;
+                final byte[] a = new byte[len];
+                int i = 0;
 
-                for (int i = 0, len = toIndex - cursor; i < len; i++) {
-                    action.accept(elements[cursor]);
+                while (cursor < toIndex) {
+                    final byte next = elements[cursor++];
+                    action.accept(next);
 
-                    a[i] = elements[cursor++];
+                    a[i++] = next;
                 }
 
-                return a;
+                return i == len ? a : N.copyOfRange(a, 0, i);
+            }
+
+            @Override
+            public ByteList toList() {
+                return ByteList.of(toArray());
             }
         }, isSorted());
     }
@@ -1308,16 +1868,36 @@ class ArrayByteStream extends AbstractByteStream {
             // Repeated input values cannot exceed the primitive type's finite distinct-value domain.
             final Set<Byte> result = N.newHashSet(Math.min(toIndex - fromIndex, 256));
 
-            if (toIndex - fromIndex > 512) {
+            if (isSorted()) {
+                if (fromIndex < toIndex) {
+                    byte prev = elements[fromIndex];
+                    result.add(prev);
+
+                    for (int i = fromIndex + 1; i < toIndex; i++) {
+                        final byte val = elements[i];
+
+                        if (val != prev) {
+                            result.add(prev = val);
+                        }
+                    }
+                }
+            } else if (toIndex - fromIndex > 512) {
                 // Skip repeated values before the boxed hash lookup: adding a value that is already present
                 // leaves a HashSet unchanged, so the result (content, capacity, iteration order) is identical.
                 // Above 512 elements at least half of them are repeats (only 256 distinct bytes), so this always pays off.
                 final boolean[] seen = new boolean[256];
+                int distinctCount = 0;
 
                 for (int i = fromIndex; i < toIndex; i++) {
-                    if (!seen[elements[i] & 0xFF]) {
-                        seen[elements[i] & 0xFF] = true;
+                    final int idx = elements[i] & 0xFF;
+
+                    if (!seen[idx]) {
+                        seen[idx] = true;
                         result.add(elements[i]);
+
+                        if (++distinctCount == 256) {
+                            break;
+                        }
                     }
                 }
             } else {
@@ -1381,7 +1961,7 @@ class ArrayByteStream extends AbstractByteStream {
         assertNotClosed();
 
         try {
-            final Multiset<Byte> result = N.newMultiset(N.min(64, (toIndex - fromIndex) / 2));
+            final Multiset<Byte> result;
 
             if (toIndex - fromIndex > 1024) {
                 // Count in a 256-entry table first, then add each distinct value once with its count, in first-occurrence
@@ -1398,10 +1978,17 @@ class ArrayByteStream extends AbstractByteStream {
                     }
                 }
 
+                // Same initial capacity as the per-element path uses above 128 elements (min(64, size / 2) == 64): a table
+                // sized to distinctCount alone can be smaller than 128 slots, which reorders byte keys in iteration.
+                result = N.newMultiset(64);
+
                 for (int i = 0; i < distinctCount; i++) {
                     result.add(firstOccurrenceOrder[i], counts[firstOccurrenceOrder[i] & 0xFF]);
                 }
             } else {
+                // Same small bounded initial capacity as the table path above.
+                result = N.newMultiset(N.min(64, (toIndex - fromIndex) / 2));
+
                 for (int i = fromIndex; i < toIndex; i++) {
                     result.add(elements[i]);
                 }
@@ -1436,6 +2023,8 @@ class ArrayByteStream extends AbstractByteStream {
         try {
             final Multiset<Byte> result = N.requireNonNull(supplier.get(), "supplier returned null");
 
+            // One add per element, as in r144: the counting table of toMultiset() adds each distinct value once, which a
+            // supplied multiset backed by an access-ordered map would show as a different element order.
             for (int i = fromIndex; i < toIndex; i++) {
                 result.add(elements[i]);
             }
@@ -1503,7 +2092,7 @@ class ArrayByteStream extends AbstractByteStream {
      * downstream collector to each group, and closes the stream. The result is a map from
      * each key to the collected value for that group.
      *
-     * <p>Keys must not be {@code null}; a {@code null} key causes a {@code NullPointerException}.
+     * <p>A {@code null} key is allowed when the map created by {@code mapFactory} permits it.
      *
      * @param <K> the type of map keys
      * @param <D> the type of downstream reduction result
@@ -1515,7 +2104,7 @@ class ArrayByteStream extends AbstractByteStream {
      * @return a map from group key to downstream collection result
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code keyMapper}, {@code downstream} or {@code mapFactory} is {@code null}.
-     * @throws NullPointerException if {@code mapFactory} returns {@code null} or {@code keyMapper} returns a {@code null} key.
+     * @throws NullPointerException if {@code mapFactory} returns {@code null}.
      * @throws E if {@code keyMapper} throws
      */
     @Override
@@ -1533,14 +2122,16 @@ class ArrayByteStream extends AbstractByteStream {
 
             final Supplier<Object> downstreamSupplier = (Supplier<Object>) downstream.supplier();
             final BiConsumer<Object, ? super Byte> downstreamAccumulator = (BiConsumer<Object, ? super Byte>) downstream.accumulator();
-            final Function<Object, D> downstreamFinisher = (Function<Object, D>) downstream.finisher();
+            final boolean identityFinish = isIdentityFinish(downstream);
+            final Function<Object, D> downstreamFinisher = identityFinish ? null : (Function<Object, D>) downstream.finisher();
 
             final Map<K, Object> intermediate = (Map<K, Object>) result;
             K key = null;
             Object v = null;
 
             for (int i = fromIndex; i < toIndex; i++) {
-                key = N.requireNonNull(keyMapper.apply(elements[i]), "element cannot be mapped to a null key");
+                // deep review 2026-11-30 (round 12, D1): a null key is an ordinary key, as in Seq.groupTo.
+                key = keyMapper.apply(elements[i]);
 
                 if ((v = intermediate.get(key)) == null) {
                     v = downstreamSupplier.get();
@@ -1550,9 +2141,13 @@ class ArrayByteStream extends AbstractByteStream {
                 downstreamAccumulator.accept(v, elements[i]);
             }
 
-            final BiFunction<? super K, Object, Object> function = (k, v1) -> downstreamFinisher.apply(v1);
+            // A non-identity collector whose finisher() returned null must fail when applied (NPE), not silently
+            // return the raw containers: test the characteristic, not the finisher reference.
+            if (!identityFinish) {
+                final BiFunction<? super K, Object, Object> function = (k, v1) -> downstreamFinisher.apply(v1);
 
-            Collectors.replaceAll(intermediate, function);
+                Collectors.replaceAll(intermediate, function);
+            }
 
             return result;
         } catch (final Throwable e) {
@@ -1840,7 +2435,8 @@ class ArrayByteStream extends AbstractByteStream {
     /**
      * Returns the k-th largest element of this stream, or an empty optional if the stream
      * contains fewer than {@code k} elements. If the stream is already sorted, the result is
-     * obtained by direct index access; otherwise a partial-sort algorithm is used. Closes the stream.
+     * obtained by direct index access; otherwise large slices use a 256-bucket counting pass and
+     * small slices delegate to {@code N.kthLargest}. Closes the stream.
      *
      * @param k the rank of the desired element (1 = largest, 2 = second largest, etc.); must be positive
      * @return an {@code OptionalByte} containing the k-th largest element, or empty if not enough elements
@@ -1853,10 +2449,32 @@ class ArrayByteStream extends AbstractByteStream {
         checkArgPositive(k, cs.k);
 
         try {
-            if (k > toIndex - fromIndex) {
+            final int len = toIndex - fromIndex;
+
+            if (k > len) {
                 return OptionalByte.empty();
             } else if (isSorted()) {
                 return OptionalByte.of(elements[toIndex - k]);
+            } else if (k == 1) {
+                return OptionalByte.of(N.max(elements, fromIndex, toIndex));
+            } else if (k == len) {
+                return OptionalByte.of(N.min(elements, fromIndex, toIndex));
+            } else if (len > 64) {
+                final int[] counts = new int[256];
+
+                for (int i = fromIndex; i < toIndex; i++) {
+                    counts[elements[i] + 128]++;
+                }
+
+                int remaining = k;
+
+                for (int v = 255; v >= 0; v--) {
+                    remaining -= counts[v];
+
+                    if (remaining <= 0) {
+                        return OptionalByte.of((byte) (v - 128));
+                    }
+                }
             }
 
             return OptionalByte.of(N.kthLargest(elements, fromIndex, toIndex, k));
@@ -1881,7 +2499,7 @@ class ArrayByteStream extends AbstractByteStream {
         assertNotClosed();
 
         try {
-            return sum(elements, fromIndex, toIndex);
+            return N.sum(elements, fromIndex, toIndex);
         } catch (final Throwable e) {
             closeAfterFailure(e);
             throw e;
@@ -1906,16 +2524,9 @@ class ArrayByteStream extends AbstractByteStream {
                 return OptionalDouble.empty();
             }
 
-            // Accumulate into a long: sum() narrows via Numbers.toIntExact and would throw on a
-            // large byte stream whose sum exceeds Integer.MAX_VALUE, even though the average is
-            // well-defined (matches IteratorByteStream.average and summaryStatistics).
-            long sum = 0;
-
-            for (int i = fromIndex; i < toIndex; i++) {
-                sum += elements[i];
-            }
-
-            return OptionalDouble.of(((double) sum) / (toIndex - fromIndex));
+            // N.average accumulates into a long, so a large byte stream whose sum exceeds Integer.MAX_VALUE (where sum()
+            // throws) still has its well-defined average (matches IteratorByteStream.average and summaryStatistics).
+            return OptionalDouble.of(N.average(elements, fromIndex, toIndex));
         } catch (final Throwable e) {
             closeAfterFailure(e);
             throw e;
@@ -1957,13 +2568,42 @@ class ArrayByteStream extends AbstractByteStream {
         assertNotClosed();
 
         try {
-            final ByteSummaryStatistics result = new ByteSummaryStatistics();
+            final int count = toIndex - fromIndex;
 
-            for (int i = fromIndex; i < toIndex; i++) {
-                result.accept(elements[i]);
+            if (count == 0) {
+                return new ByteSummaryStatistics();
             }
 
-            return result;
+            long sum = 0;
+            byte min;
+            byte max;
+
+            if (isSorted()) {
+                min = elements[fromIndex];
+                max = elements[toIndex - 1];
+
+                for (int i = fromIndex; i < toIndex; i++) {
+                    sum += elements[i];
+                }
+            } else {
+                min = Byte.MAX_VALUE;
+                max = Byte.MIN_VALUE;
+
+                for (int i = fromIndex; i < toIndex; i++) {
+                    final byte v = elements[i];
+                    sum += v;
+
+                    if (v < min) {
+                        min = v;
+                    }
+
+                    if (v > max) {
+                        max = v;
+                    }
+                }
+            }
+
+            return new ByteSummaryStatistics(count, min, max, sum);
         } catch (final Throwable e) {
             closeAfterFailure(e);
             throw e;
@@ -2194,17 +2834,165 @@ class ArrayByteStream extends AbstractByteStream {
                 cursor = n < remaining ? (int) (cursor + Math.min(n, Integer.MAX_VALUE - cursor)) : toIndex;
             }
 
+            // deep review 2026-12-04 G45 (as G23, ArrayIntStream.asLongStream()): the copy loop runs on locals and moves the
+            // cursor once at the end (it wrote the cursor field per element), so the JIT can vectorize the widening copy.
+            // This stage runs no callback, so nothing can observe the cursor during the loop.
             @Override
             public int[] toArray() {
-                final int[] a = new int[toIndex - cursor];
+                final byte[] src = elements;
+                final int from = cursor;
+                final int len = toIndex - from;
+                final int[] a = new int[len];
 
-                for (int i = 0, len = toIndex - cursor; i < len; i++) {
-                    a[i] = elements[cursor++];
+                for (int i = 0; i < len; i++) {
+                    a[i] = src[from + i];
+                }
+
+                cursor = toIndex;
+                return a;
+            }
+
+            @Override
+            public IntList toList() {
+                return IntList.of(toArray());
+            }
+        }, isSorted());
+    }
+
+    /**
+     * Returns a {@code Stream<Byte>} of the boxed elements of this stream's backing array range, in encounter order.
+     * Nothing is copied or boxed until the returned stream is traversed. The sorted state is kept: a sorted stream yields
+     * a stream sorted by natural order.
+     *
+     * @return a {@code Stream<Byte>} of the boxed elements
+     * @throws IllegalStateException if the stream is already closed
+     */
+    @Override
+    public Stream<Byte> boxed() throws IllegalStateException {
+        assertNotClosed();
+
+        // deep review 2026-11-30 G45 (sibling of G23's ArrayIntStream.boxed()): array-specific boxed(). The inherited
+        // AbstractByteStream.boxed() hands iteratorEx() to the object stream as a plain Iterator<Byte>, so
+        // boxed().toList() / toArray() went through the generic adapter (ObjIteratorEx.of(Iterator)) and filled an unsized
+        // ArrayList element by element, although the remaining size is known here. Same elements, order, sorted
+        // flag/comparator, close-handler chain, O(1) count()/advance() and release of the array on exhaustion as before;
+        // only the bulk operations are presized.
+        return newStream(new BoxedIterator(elements, fromIndex, toIndex), isSorted(), isSorted() ? BYTE_COMPARATOR : null);
+    }
+
+    // Static, with its own array reference (not an anonymous class reading the stream's fields): like the array iterator
+    // of iteratorEx(), an exhausted iterator then retains neither the backing array nor this stream.
+    private static final class BoxedIterator extends ObjIteratorEx<Byte> {
+        private byte[] arr;
+        private int cursor;
+        private final int endIndex;
+
+        BoxedIterator(final byte[] array, final int startIndex, final int endIndex) {
+            arr = array;
+            cursor = startIndex;
+            this.endIndex = endIndex;
+        }
+
+        @Override
+        public boolean hasNext() {
+            if (cursor < endIndex) {
+                return true;
+            }
+
+            arr = null;
+            return false;
+        }
+
+        @Override
+        public Byte next() throws NoSuchElementException {
+            if (cursor >= endIndex) {
+                arr = null;
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            return arr[cursor++];
+        }
+
+        @Override
+        boolean supportsFailureAtomicAdvance() {
+            // advance(n) is O(1) index arithmetic and runs no callbacks, so a downstream skip()/limit() may call it in bulk.
+            return true;
+        }
+
+        @Override
+        public void advance(final long n) {
+            if (n <= 0 || cursor >= endIndex) {
+                return;
+            }
+
+            cursor = n < endIndex - cursor ? cursor + (int) n : endIndex;
+
+            if (cursor == endIndex) {
+                arr = null;
+            }
+        }
+
+        @Override
+        public long count() {
+            final long ret = endIndex - cursor;
+            cursor = endIndex;
+            arr = null;
+            return ret;
+        }
+
+        @Override
+        public <A> A[] toArray(final A[] a) {
+            N.requireNonNull(a, cs.a);
+
+            final int len = endIndex - cursor;
+
+            if (len <= 0) {
+                arr = null;
+
+                if (a.length > 0) {
+                    a[0] = null;
                 }
 
                 return a;
             }
-        }, isSorted());
+
+            final A[] out = a.length >= len ? a : (A[]) N.newArray(a.getClass().getComponentType(), len);
+            final byte[] src = arr;
+
+            // An array that cannot hold Byte fails on the first store (ArrayStoreException), as Collection.toArray(T[]) does.
+            for (int i = 0, j = cursor; i < len; i++, j++) {
+                out[i] = (A) (Byte) src[j];
+            }
+
+            if (out.length > len) {
+                out[len] = null;
+            }
+
+            cursor = endIndex;
+            arr = null;
+            return out;
+        }
+
+        @Override
+        public List<Byte> toList() {
+            final int len = endIndex - cursor;
+
+            if (len <= 0) {
+                arr = null;
+                return new ArrayList<>(0);
+            }
+
+            final List<Byte> result = new ArrayList<>(len);
+            final byte[] src = arr;
+
+            for (int i = cursor; i < endIndex; i++) {
+                result.add(src[i]);
+            }
+
+            cursor = endIndex;
+            arr = null;
+            return result;
+        }
     }
 
     /**
@@ -2222,14 +3010,13 @@ class ArrayByteStream extends AbstractByteStream {
     }
 
     /**
-     * Returns this stream if it is non-empty, or the stream produced by the given supplier
-     * if this stream is empty. The supplier is only invoked if this stream is empty, and then lazily,
-     * when the returned stream is first consumed; a {@code null} result contributes no elements.
-     * The returned stream carries a close handler that closes the supplier's stream when the returned
-     * stream is closed.
+     * Returns this stream if it is non-empty; otherwise a new stream of the elements of the stream produced by the given
+     * supplier. The supplier is only invoked if this stream is empty, and then lazily, when the returned stream is first
+     * consumed; a {@code null} result contributes no elements. The returned stream carries a close handler that closes
+     * the supplier's stream when the returned stream is closed.
      *
      * @param supplier a supplier of a fallback {@code ByteStream} to use if this stream is empty
-     * @return this stream if non-empty, or the fallback stream otherwise
+     * @return this stream if non-empty; otherwise a stream of the fallback stream's elements
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code supplier} is {@code null}.
      */
@@ -2242,30 +3029,62 @@ class ArrayByteStream extends AbstractByteStream {
         if (fromIndex == toIndex) {
             final MappedStreamHolder holder = new MappedStreamHolder();
 
-            return newStream(new ByteIteratorEx() { //NOSONAR
+            final ByteIteratorEx appendIter = new ByteIteratorEx() { //NOSONAR
                 private ByteIteratorEx iter;
+                private Throwable initFailure;
+                // Set by closeResource(). Deliberately a plain field (no per-element volatile read): a close() from another
+                // thread is seen on a best-effort basis. Only init() asks the holder, which guards adopting the supplied stream.
+                private boolean closed = false;
 
                 @Override
                 public boolean hasNext() {
+                    if (closed) {
+                        iter = ByteIteratorEx.empty();
+                        return false;
+                    }
+
                     if (iter == null) {
                         init();
                     }
 
-                    return iter.hasNext();
+                    return !closed && iter.hasNext();
                 }
 
                 @Override
                 public byte nextByte() throws NoSuchElementException {
+                    if (closed) {
+                        iter = ByteIteratorEx.empty();
+                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                    }
+
                     if (iter == null) {
                         init();
+                    }
+
+                    if (closed) {
+                        iter = ByteIteratorEx.empty();
+                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                     }
 
                     return iter.nextByte();
                 }
 
                 @Override
+                boolean supportsFailureAtomicAdvance() {
+                    if (closed) {
+                        return true;
+                    }
+
+                    if (iter == null) {
+                        init();
+                    }
+
+                    return closed || iter.supportsFailureAtomicAdvance();
+                }
+
+                @Override
                 public void advance(final long n) {
-                    if (n <= 0) {
+                    if (n <= 0 || closed) {
                         return;
                     }
 
@@ -2273,35 +3092,145 @@ class ArrayByteStream extends AbstractByteStream {
                         init();
                     }
 
-                    iter.advance(n);
+                    if (!closed) {
+                        iter.advance(n);
+                    }
+                }
+
+                // deep review 2026-12-04 G45 (as G28-1, ArrayLongStream; as IteratorByteStream.appendIfEmpty, round 8, T-2): the
+                // supplied stream's own skip - its resumable skip, or its own advance(n) as before if it has one and no
+                // resumable one (see ObjIteratorEx.skipKind). Without it this class counted as SKIP_BY_OWN_ADVANCE, so a
+                // step(n) whose gap failed inside a supplied stream that is not failure-atomic (a map, say) dropped the rest
+                // of the gap, and every later element came from a shifted stride, unlike the iterator-backed appendIfEmpty
+                // and the supplied stream on its own. iterKind: 0 until looked up; iter does not change once it is set (but
+                // to the empty iterator after a close, which is checked first).
+                private int iterKind = 0;
+
+                @Override
+                void advanceResumably(final long n, final long[] left) {
+                    if (n <= 0 || closed) {
+                        return;
+                    }
+
+                    if (iter == null) {
+                        left[0] = n; // a failing initialization skipped nothing
+                        init();
+                    }
+
+                    if (closed) {
+                        return;
+                    }
+
+                    final ByteIteratorEx it = iter;
+
+                    if (iterKind == 0) {
+                        iterKind = ObjIteratorEx.skipKind(it);
+                    }
+
+                    if (iterKind == ObjIteratorEx.SKIP_BY_OWN_ADVANCE) {
+                        ObjIteratorEx.advanceAsBefore(it, n, left);
+                    } else {
+                        it.advanceResumably(n, left);
+                    }
                 }
 
                 @Override
                 public long count() {
+                    if (closed) {
+                        iter = ByteIteratorEx.empty();
+                        return 0;
+                    }
+
                     if (iter == null) {
                         init();
                     }
 
-                    return iter.count();
+                    return closed ? 0 : iter.count();
+                }
+
+                @Override
+                public byte[] toArray() {
+                    if (closed) {
+                        iter = ByteIteratorEx.empty();
+                        return N.EMPTY_BYTE_ARRAY;
+                    }
+
+                    if (iter == null) {
+                        init();
+                    }
+
+                    return closed ? N.EMPTY_BYTE_ARRAY : iter.toArray();
+                }
+
+                @Override
+                public ByteList toList() {
+                    if (closed) {
+                        iter = ByteIteratorEx.empty();
+                        return new ByteList();
+                    }
+
+                    if (iter == null) {
+                        init();
+                    }
+
+                    return closed ? new ByteList() : iter.toList();
                 }
 
                 private void init() {
                     if (iter == null) {
+                        if (initFailure != null) {
+                            throw rethrowCachedFailure(initFailure);
+                        }
+
+                        if (holder.isClosed()) {
+                            iter = ByteIteratorEx.empty();
+                            return;
+                        }
+
+                        // Pre-assign so a supplier that re-enters this iterator sees it empty; the supplier is invoked at most once.
+                        iter = ByteIteratorEx.empty();
                         @SuppressWarnings("resource")
-                        final ByteStream s = supplier.get();
+                        ByteStream s = null;
+                        final ByteIteratorEx suppliedIter;
                         try {
-                            iter = s == null ? ByteIteratorEx.empty() : s.iteratorEx(); // a null result appends nothing, like defer
-                        } catch (final RuntimeException | Error e) {
+                            s = supplier.get();
+                            if (s == null || holder.isClosed()) {
+                                suppliedIter = ByteIteratorEx.empty(); // a null result appends nothing, like defer
+                            } else {
+                                suppliedIter = s.iteratorEx();
+
+                                if (suppliedIter == this) {
+                                    s = null;
+                                    throw new IllegalStateException("Stream supplier returned the appendIfEmpty stream itself");
+                                }
+                            }
+                        } catch (final Throwable e) {
+                            // Cache the failure and rethrow it on every later call, as defer does: keeping the pre-assigned empty
+                            // iterator would make a failed append indistinguishable from a successfully empty stream.
+                            iter = null;
+                            initFailure = e;
                             closeOpenedSource(s, e);
                             throw e;
                         }
 
-                        if (!holder.adoptOrClose(s)) {
-                            iter = ByteIteratorEx.empty();
+                        if (holder.adoptOrClose(s)) {
+                            iter = suppliedIter;
                         }
                     }
                 }
-            }, false).onClose(holder::close);
+
+                @Override
+                public void closeResource() {
+                    closed = true;
+                }
+            };
+
+            // Review 2026-11-27 (I4d, as IteratorByteStream.appendIfEmpty): an iterator obtained before close() stops after
+            // close(); child first: the supplied stream is closed before the upstream onClose handlers.
+            return newStream(appendIter, false, mergeCloseHandlers(() -> {
+                appendIter.closeResource();
+                holder.close();
+            }, closeHandlers(), true));
         } else {
             return this;
         }
@@ -2324,41 +3253,56 @@ class ArrayByteStream extends AbstractByteStream {
         checkArgNotNull(action, cs.action);
 
         if (fromIndex == toIndex) {
-            return newStream(new ByteIteratorEx() { //NOSONAR
+            final ByteIteratorEx iter = new ByteIteratorEx() { //NOSONAR
                 private boolean executed = false;
+                // Set by closeResource(). Deliberately a plain field (no per-element volatile read): a close() from another
+                // thread is seen on a best-effort basis.
+                private boolean closed = false;
 
-                @Override
-                public boolean hasNext() {
-                    if (!executed) {
+                private void runAction() {
+                    // As in r156 and Iterator*Stream.ifEmpty: executed is set first, so a failing action is reported once and
+                    // later calls see the empty stream as exhausted instead of rethrowing (review 2026-11-27).
+                    if (!executed && !closed) {
                         executed = true;
                         action.run();
                     }
+                }
 
+                @Override
+                public boolean hasNext() {
+                    if (closed) {
+                        return false;
+                    }
+
+                    runAction();
                     return false;
                 }
 
                 @Override
                 public byte nextByte() throws NoSuchElementException {
-                    if (!executed) {
-                        executed = true;
-                        action.run();
+                    if (!closed) {
+                        runAction();
                     }
 
-                    throw new NoSuchElementException("No more elements available in stream iterator");
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
                 @Override
                 public void advance(final long n) {
-                    if (n <= 0) {
+                    if (n <= 0 || closed) {
                         return;
                     }
 
-                    if (!executed) {
-                        executed = true;
-                        action.run();
-                    }
+                    runAction();
                 }
-            });
+
+                @Override
+                public void closeResource() {
+                    closed = true;
+                }
+            };
+
+            return newStream(iter, true, mergeCloseHandlers(iter::closeResource, closeHandlers(), true));
         } else {
             return this;
         }
@@ -2386,7 +3330,8 @@ class ArrayByteStream extends AbstractByteStream {
      * @param maxThreadNum the maximum number of threads to use for parallel execution
      * @param splitStrategy the strategy for splitting work across threads
      * @param asyncExecutor the executor to use for parallel tasks
-     * @param cancelUncompletedThreads whether to cancel uncompleted threads when the stream is closed
+     * @param cancelUncompletedThreads whether a short-circuiting terminal operation should try to cancel the workers that are
+     *        still running
      * @return a parallel {@code ByteStream} backed by the same array range
      * @throws IllegalStateException if the stream is already closed
      */
@@ -2417,33 +3362,48 @@ class ArrayByteStream extends AbstractByteStream {
     public ByteStream cycled() throws IllegalStateException {
         assertNotClosed();
 
-        return newStream(new ByteIterator() { //NOSONAR
+        if (fromIndex == toIndex) {
+            return limit(0);
+        }
+
+        return newStream(new ByteIteratorEx() { //NOSONAR
             private int cursor = fromIndex;
 
             @Override
             public boolean hasNext() {
-                return fromIndex < toIndex;
+                return true;
             }
 
             @Override
             public byte nextByte() throws NoSuchElementException {
-                if (fromIndex >= toIndex) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
                 if (cursor >= toIndex) {
                     cursor = fromIndex;
                 }
 
                 return elements[cursor++];
             }
-        }, false);
+
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
+            }
+
+            @Override
+            public void advance(final long n) {
+                if (n <= 0) {
+                    return;
+                }
+
+                final int len = toIndex - fromIndex;
+                cursor = fromIndex + (int) (((cursor - fromIndex) + (n % len)) % len);
+            }
+        }, toIndex - fromIndex <= 1);
     }
 
     /**
      * Returns a stream that cycles through the elements of this stream exactly {@code rounds} times.
-     * The total number of elements in the returned stream equals
-     * {@code (toIndex - fromIndex) * rounds}. If {@code rounds} is 0 an empty stream is returned.
+     * The total number of elements in the returned stream equals this stream's element count multiplied by {@code rounds}.
+     * If {@code rounds} is 0 an empty stream is returned.
      *
      * <pre>{@code
      * byte[] data = {1, 2, 3};
@@ -2461,19 +3421,19 @@ class ArrayByteStream extends AbstractByteStream {
         assertNotClosed();
         checkArgNotNegative(rounds, cs.rounds);
 
-        if (rounds == 0) {
+        if (rounds == 0 || fromIndex == toIndex) {
             return limit(0);
         } else if (rounds == 1) {
             return skip(0);
         }
 
-        return newStream(new ByteIterator() { //NOSONAR
+        return newStream(new ByteIteratorEx() { //NOSONAR
             private int cursor = fromIndex;
             private long roundsCompleted = 0;
 
             @Override
             public boolean hasNext() {
-                return fromIndex < toIndex && roundsCompleted < rounds && (cursor < toIndex || rounds - roundsCompleted > 1);
+                return roundsCompleted < rounds && (cursor < toIndex || rounds - roundsCompleted > 1);
             }
 
             @Override
@@ -2489,7 +3449,121 @@ class ArrayByteStream extends AbstractByteStream {
 
                 return elements[cursor++];
             }
-        }, rounds <= 1 && isSorted());
+
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
+            }
+
+            @Override
+            public void advance(final long n) {
+                if (n <= 0 || !hasNext()) {
+                    return;
+                }
+
+                if (cursor >= toIndex) {
+                    cursor = fromIndex;
+                    roundsCompleted++;
+                }
+
+                final int remInCurRound = toIndex - cursor;
+
+                if (n < remInCurRound) {
+                    cursor += (int) n;
+                    return;
+                }
+
+                final long afterCurRound = n - remInCurRound;
+                final int len = toIndex - fromIndex;
+                final long extraRounds = afterCurRound / len;
+                final long remRounds = rounds - 1 - roundsCompleted;
+
+                if (extraRounds >= remRounds) {
+                    cursor = toIndex;
+                    roundsCompleted = rounds;
+                } else {
+                    roundsCompleted += 1 + extraRounds;
+                    cursor = fromIndex + (int) (afterCurRound % len);
+                }
+            }
+
+            @Override
+            public long count() {
+                if (!hasNext()) {
+                    return 0L;
+                }
+
+                final int len = toIndex - fromIndex;
+                final long remInCurRound = toIndex - cursor;
+                final long fullRoundsRemaining = rounds - roundsCompleted - 1;
+                // Fail fast on long overflow instead of falling back to element-by-element super.count().
+                // Compute before consuming, so an overflow leaves the iterator untouched.
+                final long total = Math.addExact(remInCurRound, Math.multiplyExact(fullRoundsRemaining, (long) len));
+                cursor = toIndex;
+                roundsCompleted = rounds;
+                return total;
+            }
+
+            @Override
+            public byte[] toArray() {
+                if (!hasNext()) {
+                    return N.EMPTY_BYTE_ARRAY;
+                }
+
+                final int len = toIndex - fromIndex;
+                final int remInCurRound = toIndex - cursor;
+                final long fullRoundsRemaining = rounds - roundsCompleted - 1;
+                final long totalLong;
+
+                // deep review 2026-11-27 (owner decision): the size is checked before allocating, so an over-limit result
+                // throws the IllegalStateException of repeat(..)/range(..).toArray() (was OutOfMemoryError).
+                try {
+                    totalLong = Math.addExact(remInCurRound, Math.multiplyExact(fullRoundsRemaining, (long) len));
+                } catch (final ArithmeticException e) {
+                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: the element count exceeds Long.MAX_VALUE", e);
+                }
+
+                if (totalLong > Integer.MAX_VALUE - 8) {
+                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + totalLong);
+                }
+
+                final int total = (int) totalLong;
+                final byte[] result = new byte[total];
+                int pos = 0;
+
+                if (remInCurRound > 0) {
+                    System.arraycopy(elements, cursor, result, 0, remInCurRound);
+                    pos = remInCurRound;
+                }
+
+                if (pos < total) {
+                    System.arraycopy(elements, fromIndex, result, pos, len);
+                    final int patternStart = pos;
+                    int copied = len;
+                    pos += len;
+
+                    while (pos < total) {
+                        final int chunk = Math.min(copied, total - pos);
+                        System.arraycopy(result, patternStart, result, pos, chunk);
+                        pos += chunk;
+                        copied += chunk;
+                    }
+                }
+
+                cursor = toIndex;
+                roundsCompleted = rounds;
+                return result;
+            }
+
+            @Override
+            public ByteList toList() {
+                if (!hasNext()) {
+                    return new ByteList();
+                }
+
+                return ByteList.of(toArray());
+            }
+        }, toIndex - fromIndex <= 1);
     }
 
     /**

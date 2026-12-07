@@ -22,8 +22,8 @@ import java.util.List;
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.util.EscapeUtil;
 import com.landawn.abacus.util.N;
-import com.landawn.abacus.util.cs;
 import com.landawn.abacus.util.SK;
+import com.landawn.abacus.util.cs;
 
 /**
  * The abstract base class for array types in the type system.
@@ -68,6 +68,17 @@ public abstract class AbstractArrayType<T> extends AbstractType<T> {
     @Override
     public boolean isArray() {
         return true;
+    }
+
+    /**
+     * Returns {@code false} because Java array types are not parameterized generic types,
+     * even though {@link #parameterTypes()} exposes the component type handler.
+     *
+     * @return {@code false}
+     */
+    @Override
+    public boolean isParameterizedType() {
+        return false;
     }
 
     /**
@@ -146,7 +157,7 @@ public abstract class AbstractArrayType<T> extends AbstractType<T> {
         }
 
         // Always use the comma itself: choosing a delimiter from the first separator loses mixed-space elements.
-        return source.isEmpty() ? N.EMPTY_STRING_ARRAY : splitElements(source, String.valueOf(SK._COMMA));
+        return source.isEmpty() ? N.EMPTY_STRING_ARRAY : splitElements(source);
     }
 
     /**
@@ -256,7 +267,21 @@ public abstract class AbstractArrayType<T> extends AbstractType<T> {
 
         // Bulk searches let quote handling stay invariant throughout the loop for ordinary unquoted arrays.
         final boolean quotedElements = str.indexOf('"', first) >= 0 || str.indexOf('\'', first) >= 0;
-        final Object result = Array.newInstance(componentType, count);
+        final Object result = switch (kind) {
+            case 0 -> new int[count];
+            case 1 -> new long[count];
+            case 2 -> new byte[count];
+            case 3 -> new short[count];
+            case 4 -> new float[count];
+            case 5 -> new double[count];
+            case 6 -> new Integer[count];
+            case 7 -> new Long[count];
+            case 8 -> new Byte[count];
+            case 9 -> new Short[count];
+            case 10 -> new Float[count];
+            case 11 -> new Double[count];
+            default -> Array.newInstance(componentType, count);
+        };
         pos = first;
 
         // One pass reads and converts each element. Unlike split, it does not check the whole input before the
@@ -677,26 +702,22 @@ public abstract class AbstractArrayType<T> extends AbstractType<T> {
     }
 
     /**
-     * Splits the given string on the specified delimiter, ignoring any delimiter that occurs
-     * inside a quoted element.
+     * Splits the given string on unquoted commas, ignoring commas inside quoted elements.
      * <p>
      * An element is treated as quoted when a single-quote ({@code '}) or double-quote ({@code "})
      * character appears as its first non-whitespace character and has a matching closing quote
-     * followed by the delimiter or the end of the string (see
-     * {@link #isQuotedElementStart(String, int, StringBuilder, String)}). Within a quoted region the
-     * delimiter and the opposite quote character are treated literally, and a backslash ({@code \})
-     * escapes the following character. The surrounding quote characters are retained in the returned
-     * substrings.
+     * followed by a comma or the end of the string. Within a quoted region commas and the opposite
+     * quote character are treated literally, and a backslash ({@code \}) escapes the following character.
+     * The surrounding quote characters are retained in the returned substrings.
      * </p>
      *
      * @param str the string to split
-     * @param delimiter the delimiter to split on
-     * @return the array of element substrings separated by unquoted occurrences of {@code delimiter}
-     * @throws IllegalArgumentException if an unquoted element before, between, or after delimiters is empty or contains only whitespace
+     * @return the array of element substrings separated by unquoted commas
+     * @throws IllegalArgumentException if an unquoted element before, between, or after commas is empty or contains only whitespace
      */
-    private static String[] splitElements(final String str, final String delimiter) throws IllegalArgumentException {
+    private static String[] splitElements(final String str) throws IllegalArgumentException {
         final List<String> result = new ArrayList<>();
-        final StringBuilder sb = new StringBuilder();
+        int elemStart = 0;
         char quoteChar = 0;
         boolean escaped = false;
 
@@ -704,26 +725,13 @@ public abstract class AbstractArrayType<T> extends AbstractType<T> {
             final char ch = str.charAt(i);
 
             if (quoteChar == 0) {
-                if (startsWithDelimiter(str, i, delimiter)) {
-                    final String element = sb.toString().strip();
-
-                    if (element.isEmpty()) {
-                        throw new IllegalArgumentException("Missing array element at index " + result.size());
-                    }
-
-                    result.add(element);
-                    sb.setLength(0);
-                    i += delimiter.length() - 1;
-                } else {
-                    sb.append(ch);
-
-                    if ((ch == '\'' || ch == '"') && isQuotedElementStart(str, i, sb, delimiter)) {
-                        quoteChar = ch;
-                    }
+                if (ch == SK._COMMA) {
+                    addTrimmedElement(str, elemStart, i, result);
+                    elemStart = i + 1;
+                } else if ((ch == '\'' || ch == '"') && isQuotedElementStart(str, elemStart, i)) {
+                    quoteChar = ch;
                 }
             } else {
-                sb.append(ch);
-
                 if (escaped) {
                     escaped = false;
                 } else if (ch == '\\') {
@@ -734,15 +742,59 @@ public abstract class AbstractArrayType<T> extends AbstractType<T> {
             }
         }
 
-        final String element = sb.toString().strip();
+        addTrimmedElement(str, elemStart, str.length(), result);
 
-        if (element.isEmpty()) {
+        return result.toArray(new String[result.size()]);
+    }
+
+    private static void addTrimmedElement(final String str, int start, int end, final List<String> result) {
+        while (start < end && Character.isWhitespace(str.charAt(start))) {
+            start++;
+        }
+
+        while (end > start && Character.isWhitespace(str.charAt(end - 1))) {
+            end--;
+        }
+
+        if (start == end) {
             throw new IllegalArgumentException("Missing array element at index " + result.size());
         }
 
-        result.add(element);
+        result.add(str.substring(start, end));
+    }
 
-        return result.toArray(new String[result.size()]);
+    /**
+     * Returns {@code true} if {@code element} is enclosed in matching single or double quotes, with no unescaped
+     * occurrence of that quote inside {@code element} and with the closing quote itself unescaped.
+     */
+    static boolean isQuotedElement(final String element) {
+        final int len = element.length();
+
+        if (len < 2) {
+            return false;
+        }
+
+        final char quoteChar = element.charAt(0);
+
+        if ((quoteChar != SK._SINGLE_QUOTE && quoteChar != SK._DOUBLE_QUOTE) || element.charAt(len - 1) != quoteChar) {
+            return false;
+        }
+
+        boolean escaped = false;
+
+        for (int i = 1, limit = len - 1; i < limit; i++) {
+            final char ch = element.charAt(i);
+
+            if (escaped) {
+                escaped = false;
+            } else if (ch == '\\') {
+                escaped = true;
+            } else if (ch == quoteChar) {
+                return false;
+            }
+        }
+
+        return !escaped;
     }
 
     /**
@@ -755,6 +807,8 @@ public abstract class AbstractArrayType<T> extends AbstractType<T> {
      *
      * @param element one element substring from {@link #split(String)}
      * @return the element content for the element type's codec, or {@code null} for a bare JSON null token
+     * @throws NullPointerException if {@code element} is {@code null}
+     * @throws IllegalArgumentException if {@code element} is a quoted element containing a malformed Unicode escape sequence
      * @see #jsonElementContent(String, boolean)
      */
     protected static String jsonElementContent(final String element) {
@@ -771,6 +825,8 @@ public abstract class AbstractArrayType<T> extends AbstractType<T> {
      * @param emptyQuotedIsDefault {@code true} to return the empty content of an empty quoted element (the element
      *        type's default then applies); {@code false} to return the element still quoted so it fails as malformed
      * @return the element content for the element type's codec, or {@code null} for a bare JSON null token
+     * @throws NullPointerException if {@code element} is {@code null}
+     * @throws IllegalArgumentException if {@code element} is a quoted element containing a malformed Unicode escape sequence
      */
     protected static String jsonElementContent(final String element, final boolean emptyQuotedIsDefault) {
         final int len = element.length();
@@ -781,59 +837,29 @@ public abstract class AbstractArrayType<T> extends AbstractType<T> {
 
         // The PrimitiveLongArrayType guard: unless the caller asks otherwise, an empty quoted element is left quoted so
         // it fails as a malformed number instead of becoming the element type's default.
-        if (len >= (emptyQuotedIsDefault ? 2 : 3)) {
-            final char quoteChar = element.charAt(0);
+        if (len >= (emptyQuotedIsDefault ? 2 : 3) && isQuotedElement(element)) {
+            final String content = element.substring(1, len - 1);
 
-            if ((quoteChar == SK._DOUBLE_QUOTE || quoteChar == SK._SINGLE_QUOTE) && element.charAt(len - 1) == quoteChar) {
-                final String content = element.substring(1, len - 1);
-
-                // Unescaping only rewrites backslash sequences, so content without a backslash is already its own
-                // unescaped form; the guard spares the translator's writer and scan for the common escape-free element
-                // (code review 2026-10-05).
-                return content.indexOf('\\') < 0 ? content : EscapeUtil.unescapeEcmaScript(content);
-            }
+            // Unescaping only rewrites backslash sequences, so content without a backslash is already its own
+            // unescaped form; the guard spares the translator's writer and scan for the common escape-free element
+            // (code review 2026-10-05).
+            return content.indexOf('\\') < 0 ? content : EscapeUtil.unescapeEcmaScript(content);
         }
 
         return element;
     }
 
     /**
-     * Tests whether the specified delimiter occurs in {@code str} starting exactly at {@code index}.
-     *
-     * @param str the string to test
-     * @param index the position at which to look for the delimiter
-     * @param delimiter the delimiter to match
-     * @return {@code true} if {@code str} contains {@code delimiter} starting at {@code index};
-     *         {@code false} otherwise, including when the delimiter would extend past the end of {@code str}
-     */
-    private static boolean startsWithDelimiter(final String str, final int index, final String delimiter) {
-        final int delimiterLength = delimiter.length();
-
-        return index + delimiterLength <= str.length() && str.regionMatches(index, delimiter, 0, delimiterLength);
-    }
-
-    /**
      * Determines whether the quote character at {@code quoteIndex} opens a quoted element.
-     * <p>
-     * The quote is treated as an element-opening quote only when both of the following hold: every
-     * character accumulated for the current element before this quote (the characters in {@code sb}
-     * up to, but not including, the just-appended quote) is whitespace, and a matching unescaped
-     * closing quote exists later such that the next non-whitespace position after it is either the
-     * end of the string or the start of {@code delimiter}. This prevents a quote character that
-     * appears in the middle of an element (for example an apostrophe within an unquoted word) from
-     * being misinterpreted as the start of a quoted element.
-     * </p>
      *
      * @param str the full string being split
+     * @param elemStart the start index of the current element slice
      * @param quoteIndex the index in {@code str} of the candidate opening quote character
-     * @param sb the buffer holding the characters accumulated for the current element,
-     *           ending with the candidate quote character
-     * @param delimiter the element delimiter being used for the current split
      * @return {@code true} if the quote at {@code quoteIndex} begins a quoted element; {@code false} otherwise
      */
-    private static boolean isQuotedElementStart(final String str, final int quoteIndex, final StringBuilder sb, final String delimiter) {
-        for (int i = 0, len = sb.length() - 1; i < len; i++) {
-            if (!Character.isWhitespace(sb.charAt(i))) {
+    private static boolean isQuotedElementStart(final String str, final int elemStart, final int quoteIndex) {
+        for (int i = elemStart; i < quoteIndex; i++) {
+            if (!Character.isWhitespace(str.charAt(i))) {
                 return false;
             }
         }
@@ -855,7 +881,7 @@ public abstract class AbstractArrayType<T> extends AbstractType<T> {
                     next++;
                 }
 
-                return next == len || startsWithDelimiter(str, next, delimiter);
+                return next == len || str.charAt(next) == SK._COMMA;
             }
         }
 

@@ -279,4 +279,78 @@ public class FloatSummaryStatisticsTest extends TestBase {
     public void testFloatSummaryStatisticsNegativeCount() {
         assertThrows(IllegalArgumentException.class, () -> new FloatSummaryStatistics(-1, 0f, 0f, 0d));
     }
+
+    @Test
+    public void testSignedZeroMinAndMax() {
+        final FloatSummaryStatistics posThenNeg = new FloatSummaryStatistics();
+        posThenNeg.accept(0.0f);
+        posThenNeg.accept(-0.0f);
+        assertEquals(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(posThenNeg.getMin()));
+        assertEquals(Float.floatToRawIntBits(0.0f), Float.floatToRawIntBits(posThenNeg.getMax()));
+
+        final FloatSummaryStatistics negThenPos = new FloatSummaryStatistics();
+        negThenPos.accept(-0.0f);
+        negThenPos.accept(0.0f);
+        assertEquals(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(negThenPos.getMin()));
+        assertEquals(Float.floatToRawIntBits(0.0f), Float.floatToRawIntBits(negThenPos.getMax()));
+
+        final FloatSummaryStatistics onlyNeg = new FloatSummaryStatistics();
+        onlyNeg.accept(-0.0f);
+        final FloatSummaryStatistics onlyPos = new FloatSummaryStatistics();
+        onlyPos.accept(0.0f);
+        onlyPos.combine(onlyNeg);
+        assertEquals(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(onlyPos.getMin()));
+        assertEquals(Float.floatToRawIntBits(0.0f), Float.floatToRawIntBits(onlyPos.getMax()));
+    }
+
+    @Test
+    public void testNaNPropagationAndCombineEdgeCases() {
+        final FloatSummaryStatistics stats = new FloatSummaryStatistics();
+        stats.accept(1.5f);
+        stats.accept(Float.NaN);
+        stats.accept(3.5f);
+        assertEquals(3L, stats.getCount());
+        assertTrue(Float.isNaN(stats.getMin()));
+        assertTrue(Float.isNaN(stats.getMax()));
+        assertTrue(Double.isNaN(stats.getSum()));
+        assertTrue(Double.isNaN(stats.getAverage()));
+
+        final FloatSummaryStatistics selfStats = new FloatSummaryStatistics();
+        selfStats.accept(2.0f);
+        selfStats.accept(4.0f);
+        selfStats.combine(new FloatSummaryStatistics());
+        assertEquals(2L, selfStats.getCount());
+        assertEquals(2.0f, selfStats.getMin());
+        assertEquals(4.0f, selfStats.getMax());
+
+        selfStats.combine(selfStats);
+        assertEquals(4L, selfStats.getCount());
+        assertEquals(12.0, selfStats.getSum(), 0.0001);
+        assertEquals(2.0f, selfStats.getMin());
+        assertEquals(4.0f, selfStats.getMax());
+
+        assertThrows(IllegalArgumentException.class, () -> selfStats.combine(null));
+    }
+
+    @Test
+    public void testCountOverflowLeavesInstanceUnchanged() {
+        final FloatSummaryStatistics atMax = new FloatSummaryStatistics(Long.MAX_VALUE, 1.0f, 2.0f, 3.0);
+
+        assertThrows(ArithmeticException.class, () -> atMax.accept(10.0f));
+        assertEquals(Long.MAX_VALUE, atMax.getCount());
+        assertEquals(1.0f, atMax.getMin());
+        assertEquals(2.0f, atMax.getMax());
+        assertEquals(3.0, atMax.getSum());
+
+        final FloatSummaryStatistics oneMore = new FloatSummaryStatistics();
+        oneMore.accept(10.0f);
+        assertThrows(ArithmeticException.class, () -> atMax.combine(oneMore));
+        assertEquals(Long.MAX_VALUE, atMax.getCount());
+        assertEquals(1.0f, atMax.getMin());
+        assertEquals(2.0f, atMax.getMax());
+        assertEquals(3.0, atMax.getSum());
+
+        atMax.combine(new FloatSummaryStatistics());
+        assertEquals(Long.MAX_VALUE, atMax.getCount());
+    }
 }

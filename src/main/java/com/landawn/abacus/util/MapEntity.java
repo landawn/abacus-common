@@ -67,7 +67,7 @@ public final class MapEntity implements Serializable {
     /**
      * The key-value pairs representing the properties and their values for this entity.
      */
-    private final Map<String, Object> values = new HashMap<>();
+    private final Map<String, Object> values;
 
     /**
      * Constructor for Kryo serialization.
@@ -89,6 +89,7 @@ public final class MapEntity implements Serializable {
      */
     public MapEntity(final String entityName) {
         this.entityName = entityName == null ? Strings.EMPTY : entityName;
+        this.values = new HashMap<>();
     }
 
     /**
@@ -102,12 +103,15 @@ public final class MapEntity implements Serializable {
      * MapEntity product = new MapEntity("Product", props);
      * }</pre>
      *
-     * @param entityName the name of the entity
+     * @param entityName the name of the entity; if {@code null}, an empty string is used instead
      * @param properties the initial properties to set
      * @throws IllegalArgumentException if {@code properties} is {@code null} or contains a {@code null} property name
      */
     public MapEntity(final String entityName, final Map<String, Object> properties) throws IllegalArgumentException {
-        this(entityName);
+        N.checkArgNotNull(properties, cs.properties);
+
+        this.entityName = entityName == null ? Strings.EMPTY : entityName;
+        this.values = N.newHashMap(properties.size());
 
         set(properties);
     }
@@ -125,6 +129,23 @@ public final class MapEntity implements Serializable {
      */
     public String entityName() {
         return entityName;
+    }
+
+    /**
+     * Returns the key under which {@code propName} is stored: its simple name when it is qualified by this entity's
+     * name ({@code "Account.id"} for entity {@code "Account"}), otherwise {@code propName} itself.
+     *
+     * <p>Bug fix: with an empty entity name, a single-segment name with a leading dot ({@code ".id"}) is shortened
+     * to {@code "id"}, as it always was. {@link NameUtil#isCanonicalName(String, String)} no longer accepts an empty
+     * parent, so {@code new MapEntity("").set(".id", 1)} had started storing the key {@code ".id"}, and
+     * {@code get("id")} returned {@code null}. {@link Seid} keeps the same rule.</p>
+     */
+    private String toSimplePropName(final String propName) {
+        if (entityName.isEmpty()) {
+            return !propName.isEmpty() && propName.charAt(0) == SK._PERIOD && propName.indexOf(SK._PERIOD, 1) < 0 ? NameUtil.getSimpleName(propName) : propName;
+        }
+
+        return NameUtil.isCanonicalName(entityName, propName) ? NameUtil.getSimpleName(propName) : propName;
     }
 
     /**
@@ -150,20 +171,17 @@ public final class MapEntity implements Serializable {
     public <T> T get(final String propName) throws IllegalArgumentException {
         N.checkArgNotNull(propName, cs.propName);
 
-        if (NameUtil.isCanonicalName(entityName, propName)) {
-            return (T) values.get(NameUtil.getSimpleName(propName));
-        } else {
-            return (T) values.get(propName);
-        }
+        return (T) values.get(toSimplePropName(propName));
     }
 
     /**
      * Gets the value of the specified property and converts it to the target type.
      * If the property value is {@code null} (or the property is absent), the target type's
      * default value is returned (for example, {@code 0} for primitive types such as
-     * {@code int.class}, {@code false} for {@code boolean.class}, and {@code null} for
-     * reference types including the primitive wrapper types such as {@code Integer.class}
-     * and {@code Boolean.class}).
+     * {@code int.class}, {@code false} for {@code boolean.class}, {@code null} for most
+     * reference types including wrapper types such as {@code Integer.class} and
+     * {@code Boolean.class}, and empty instances for types that define one such as
+     * {@code Optional}, {@code Nullable}, and {@code Holder}).
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -178,7 +196,8 @@ public final class MapEntity implements Serializable {
      * @param propName the property name (can be simple or canonical)
      * @param targetType the class of the target type to convert to
      * @return the property value converted to the target type, or the target type's default value
-     *         (which is {@code null} for reference types) if the property is absent or {@code null}
+     *         (which is {@code null} for most reference types, or an empty instance for types such as
+     *         {@code Optional}, {@code Nullable}, and {@code Holder}) if the property is absent or {@code null}
      * @throws IllegalArgumentException if {@code propName} is {@code null},
      *         or if {@code targetType} is {@code null}
      * @throws RuntimeException if the stored value cannot be converted to {@code targetType}; the concrete type
@@ -192,17 +211,12 @@ public final class MapEntity implements Serializable {
      *         integral {@code targetType} raises {@link ArithmeticException}
      * @see #get(String)
      */
+    @MayReturnNull
     public <T> T get(final String propName, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(propName, cs.propName);
         N.checkArgNotNull(targetType, cs.targetType);
 
-        Object propValue = get(propName);
-
-        if (propValue == null) {
-            propValue = N.defaultValueOf(targetType);
-        }
-
-        return N.convert(propValue, targetType);
+        return N.convert(values.get(toSimplePropName(propName)), targetType);
     }
 
     /**
@@ -225,11 +239,7 @@ public final class MapEntity implements Serializable {
     public MapEntity set(String propName, final Object propValue) throws IllegalArgumentException {
         N.checkArgNotNull(propName, cs.propName);
 
-        if (NameUtil.isCanonicalName(entityName, propName)) {
-            propName = NameUtil.getSimpleName(propName);
-        }
-
-        values.put(propName, propValue);
+        values.put(toSimplePropName(propName), propValue);
 
         return this;
     }
@@ -248,6 +258,12 @@ public final class MapEntity implements Serializable {
      * user.set(props);
      * }</pre>
      *
+     * <p>{@code nameValues} should be a map of its own. Passing a live view of this entity's {@link #props()} (for
+     * example an unmodifiable wrapper), or {@code props()} itself after canonical names were written into it directly,
+     * is not supported: the entries are read while properties are being written, so a value may be read after it was
+     * overwritten, or a {@code ConcurrentModificationException} may be thrown after some properties were set. Pass a
+     * copy instead.</p>
+     *
      * @param nameValues a map of property names to values
      * @throws IllegalArgumentException if {@code nameValues} is {@code null} or contains a {@code null} property name
      * @see #set(String, Object)
@@ -255,8 +271,17 @@ public final class MapEntity implements Serializable {
     public void set(final Map<String, Object> nameValues) throws IllegalArgumentException {
         N.checkArgNotNull(nameValues, cs.nameValues);
 
-        for (final Map.Entry<String, Object> entry : nameValues.entrySet()) {
-            set(entry.getKey(), entry.getValue());
+        if (nameValues == values) {
+            // Snapshot when passed props() so canonical-key normalization cannot mutate values mid-iteration.
+            // Deliberately no more than that: the snapshot holds live entries, and a view of props() is not
+            // recognized here. Those inputs are documented as unsupported.
+            for (final Map.Entry<String, Object> entry : new ArrayList<>(nameValues.entrySet())) {
+                set(entry.getKey(), entry.getValue());
+            }
+        } else {
+            for (final Map.Entry<String, Object> entry : nameValues.entrySet()) {
+                set(entry.getKey(), entry.getValue());
+            }
         }
     }
 
@@ -282,19 +307,12 @@ public final class MapEntity implements Serializable {
 
         // No isEmpty() short-circuit: it let a null propName return quietly from an empty entity while the
         // same call failed once any property was set. Every accessor validates the property name.
-        if (NameUtil.isCanonicalName(entityName, propName)) {
-            propName = NameUtil.getSimpleName(propName);
-        }
-
-        return values.remove(propName);
+        return values.remove(toSimplePropName(propName));
     }
 
     /**
      * Removes all specified properties from this entity.
      * Property names may be simple or canonical (e.g., "EntityName.propertyName").
-     *
-     * <p>The collection may be a live view of this entity, such as {@link #keySet()}; it is
-     * snapshotted before any removal so that such a view is not modified while it is being read.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -337,12 +355,7 @@ public final class MapEntity implements Serializable {
         N.checkArgNotNull(propName, cs.propName);
 
         // See remove(String): the isEmpty() short-circuit made a null propName state-dependent.
-        if (NameUtil.isCanonicalName(entityName, propName)) {
-            return values.containsKey(NameUtil.getSimpleName(propName));
-
-        } else {
-            return values.containsKey(propName);
-        }
+        return values.containsKey(toSimplePropName(propName));
     }
 
     /**
@@ -442,7 +455,7 @@ public final class MapEntity implements Serializable {
      * @return {@code true} if this entity has no properties, {@code false} otherwise
      */
     public boolean isEmpty() {
-        return size() == 0;
+        return values.isEmpty();
     }
 
     /**
@@ -477,8 +490,8 @@ public final class MapEntity implements Serializable {
     @Override
     public int hashCode() {
         int h = 17;
-        h = (h * 31) + entityName.hashCode();
-        return (h * 31) + values.hashCode();
+        h = (h * 31) + N.hashCode(entityName);
+        return (h * 31) + N.hashCode(values);
     }
 
     /**
@@ -546,7 +559,7 @@ public final class MapEntity implements Serializable {
      *     .build();
      * }</pre>
      *
-     * @param entityName the name of the entity
+     * @param entityName the name of the entity; if {@code null}, an empty string is used instead
      * @return a new MapEntityBuilder instance
      * @see MapEntityBuilder
      */
@@ -567,7 +580,6 @@ public final class MapEntity implements Serializable {
      *     .put("price", 19.99)
      *     .build();
      * }</pre>
-     *
      */
     public static class MapEntityBuilder {
         private final MapEntity mapEntity;
@@ -575,7 +587,7 @@ public final class MapEntity implements Serializable {
         /**
          * Constructs a new builder for the specified entity name.
          *
-         * @param entityName the name of the entity
+         * @param entityName the name of the entity; if {@code null}, an empty string is used instead
          */
         MapEntityBuilder(final String entityName) {
             mapEntity = new MapEntity(entityName);
@@ -590,29 +602,30 @@ public final class MapEntity implements Serializable {
          *        .put("age", 30);
          * }</pre>
          *
-         * @param idPropName the name of the property to set
-         * @param idPropVal the value to associate with the property
+         * @param propName the name of the property to set
+         * @param propVal the value to associate with the property
          * @return this builder instance for method chaining
-         * @throws IllegalArgumentException if {@code idPropName} is {@code null}
+         * @throws IllegalArgumentException if {@code propName} is {@code null}
          */
-        public MapEntityBuilder put(final String idPropName, final Object idPropVal) throws IllegalArgumentException {
-            mapEntity.set(idPropName, idPropVal);
+        public MapEntityBuilder put(final String propName, final Object propVal) throws IllegalArgumentException {
+            mapEntity.set(propName, propVal);
 
             return this;
         }
 
         /**
-         * Builds and returns the MapEntity instance.
+         * Builds and returns an independent {@code MapEntity} snapshot of the properties accumulated so far.
+         * Subsequent {@link #put(String, Object)} calls on this builder do not affect previously built instances.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * MapEntity entity = builder.build();
          * }</pre>
          *
-         * @return the constructed MapEntity instance
+         * @return a new {@code MapEntity} instance containing the accumulated properties
          */
         public MapEntity build() {
-            return mapEntity;
+            return mapEntity.copy();
         }
     }
 }

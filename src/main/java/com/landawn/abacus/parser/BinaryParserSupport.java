@@ -68,6 +68,8 @@ final class BinaryParserSupport {
         final int groupsLength = size - tailLength;
         final byte[] encoded = new byte[GROUPS_PER_CHUNK * 4];
         final char[] chars = new char[GROUPS_PER_CHUNK * 4];
+        final ByteBuffer encodedBuf = ByteBuffer.wrap(encoded);
+        final CharBuffer charsBuf = CharBuffer.wrap(chars);
         final CharsetDecoder widener = StandardCharsets.ISO_8859_1.newDecoder();
         byte[] slice = null;
 
@@ -83,8 +85,10 @@ final class BinaryParserSupport {
 
             final int encodedLength = BASE64_ENCODER.encode(slice, encoded);
 
+            encodedBuf.limit(encodedLength).position(0);
+            charsBuf.clear();
             widener.reset();
-            widener.decode(ByteBuffer.wrap(encoded, 0, encodedLength), CharBuffer.wrap(chars), true);
+            widener.decode(encodedBuf, charsBuf, true);
 
             output.write(chars, 0, encodedLength);
             offset += sliceLength;

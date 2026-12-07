@@ -49,8 +49,10 @@ public class SeqZipTest extends SeqTestSupport {
         final Throwables.Iterator<String, RuntimeException> iter = seq.iteratorEx();
         assertEquals("1a", iter.next());
         assertThrows(IllegalArgumentException.class, iter::next);
-        assertEquals("2b", iter.next());
+        // deep review 2026-11-30 (round 12, D5): the pair the zip function failed on is dropped, as in the iterator zips and
+        // Stream's zips: the retry continues with the next pair. It used to apply the function to the same pair again ("2b").
         assertEquals("3c", iter.next());
+        assertThrows(java.util.NoSuchElementException.class, iter::next);
         seq.close();
     }
 
@@ -130,7 +132,9 @@ public class SeqZipTest extends SeqTestSupport {
         final Throwables.Iterator<String, RuntimeException> iter = seq.iteratorEx();
         assertEquals("1atrue", iter.next());
         assertThrows(IllegalArgumentException.class, iter::next);
-        assertEquals("2bfalse", iter.next());
+        // deep review 2026-11-30 (round 12, D5): the failed triple is dropped; it was the last one. It used to be retried
+        // ("2bfalse").
+        assertThrows(java.util.NoSuchElementException.class, iter::next);
         seq.close();
     }
 

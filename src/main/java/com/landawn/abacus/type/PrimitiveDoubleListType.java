@@ -76,7 +76,7 @@ public final class PrimitiveDoubleListType extends AbstractPrimitiveListType<Dou
     /**
      * Returns the Type object for the double element type.
      *
-     * @return the Type object representing Double/double elements
+     * @return the Type object representing primitive {@code double} elements
      */
     @Override
     public Type<Double> elementType() {
@@ -86,7 +86,7 @@ public final class PrimitiveDoubleListType extends AbstractPrimitiveListType<Dou
     /**
      * Returns the parameter types associated with this list type.
      *
-     * @return an immutable list containing the Double Type that describes the elements of this list type
+     * @return an immutable list containing the primitive {@code double} Type that describes the elements of this list type
      * @see #elementType()
      */
     @Override
@@ -131,8 +131,10 @@ public final class PrimitiveDoubleListType extends AbstractPrimitiveListType<Dou
      *
      * @param str the string to parse
      * @return a DoubleList created from the parsed values, or {@code null} if input is {@code null}, empty or blank
-     * @throws IllegalArgumentException if an unquoted element is empty or whitespace-only.
-     * @throws NumberFormatException if any element in the string cannot be parsed as a double
+     * @throws IllegalArgumentException if an unquoted element is empty or whitespace-only, or a quoted element
+     *         contains a malformed Unicode escape.
+     * @throws NumberFormatException if an element, read by its content when quoted, cannot be parsed as a double (an
+     *         empty quoted element included)
      * @see #valueOf(Object)
      * @see #stringOf(DoubleList)
      */
@@ -148,6 +150,28 @@ public final class PrimitiveDoubleListType extends AbstractPrimitiveListType<Dou
     }
 
     /**
+     * Converts an object to a {@link DoubleList}, copying an existing {@code DoubleList} or {@code double[]}
+     * directly when using the built-in {@code double[]} handler.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return the converted {@code DoubleList}, or {@code null} if {@code obj} is {@code null}
+     */
+    @MayReturnNull
+    @Override
+    public DoubleList valueOf(final Object obj) {
+        if (obj == null) {
+            return null;
+        } else if (obj instanceof DoubleList list && arrayType instanceof PrimitiveDoubleArrayType) {
+            return list.copy();
+        } else if (obj instanceof String str) {
+            return valueOf(str);
+        }
+
+        final double[] array = arrayType.valueOf(obj);
+        return array == null ? null : DoubleList.of(array);
+    }
+
+    /**
      * Appends the logical elements of a {@link DoubleList} to the destination using the array-type text format.
      * With the built-in handler, elements are separated by a comma and a space and enclosed in square brackets.
      * An empty list produces {@code []}; a {@code null} list produces the literal {@code "null"}.
@@ -159,10 +183,9 @@ public final class PrimitiveDoubleListType extends AbstractPrimitiveListType<Dou
      * @param x the list to append; may be {@code null}
      * @throws NullPointerException if {@code appendable} is {@code null}
      * @throws IOException if writing to the destination fails
-     * @implNote With the built-in array handler and a destination known not to invoke application callbacks,
-     * this method reads the backing array directly up to {@code x.size()}. Otherwise, it delegates to the cached
-     * array handler with a snapshot of the logical elements, taken before invoking destination or handler callbacks.
-     * Neither path trims the list or includes unused backing-array capacity.
+     * @implNote With the built-in array handler, this method reads the backing array directly up to {@code x.size()}.
+     * A custom cached array handler instead receives a copy containing only the logical elements. Neither path trims
+     * the list or includes unused backing-array capacity. The list must not be modified during this call.
      * @see #arrayType()
      * @see #serializeTo(CharacterWriter, DoubleList, JsonXmlSerConfig)
      */
@@ -171,7 +194,7 @@ public final class PrimitiveDoubleListType extends AbstractPrimitiveListType<Dou
     public void appendTo(final Appendable appendable, final DoubleList x) throws NullPointerException, IOException {
         if (x == null) {
             appendable.append(NULL_STRING);
-        } else if (arrayType instanceof PrimitiveDoubleArrayType && canWriteDirectly(appendable)) {
+        } else if (arrayType instanceof PrimitiveDoubleArrayType) {
             appendTo(appendable, x.internalArray(), x.size());
         } else {
             arrayType.appendTo(appendable, x.toArray());
@@ -191,11 +214,9 @@ public final class PrimitiveDoubleListType extends AbstractPrimitiveListType<Dou
      * @param config the serialization configuration; may be {@code null} and is passed unchanged when delegating to the array handler
      * @throws NullPointerException if {@code writer} is {@code null}
      * @throws IOException if writing to the destination fails
-     * @implNote With the built-in array handler, a writer known not to invoke application callbacks, and either
-     * a {@code null} configuration or an unextended built-in JSON/XML configuration, this method reads the backing
-     * array directly up to {@code x.size()}. Otherwise, it delegates to the cached array handler with a snapshot of
-     * the logical elements, taken before invoking writer, configuration, or handler callbacks. Neither path trims
-     * the list or includes unused backing-array capacity.
+     * @implNote With the built-in array handler, this method reads the backing array directly up to {@code x.size()}.
+     * A custom cached array handler instead receives a copy containing only the logical elements. Neither path trims
+     * the list or includes unused backing-array capacity. The list must not be modified during this call.
      * @see #arrayType()
      * @see #appendTo(Appendable, DoubleList)
      */
@@ -204,7 +225,7 @@ public final class PrimitiveDoubleListType extends AbstractPrimitiveListType<Dou
     public void serializeTo(final CharacterWriter writer, final DoubleList x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
-        } else if (arrayType instanceof PrimitiveDoubleArrayType && canWriteDirectly(writer, config)) {
+        } else if (arrayType instanceof PrimitiveDoubleArrayType) {
             serializeTo(writer, x.internalArray(), x.size());
         } else {
             arrayType.serializeTo(writer, x.toArray(), config);

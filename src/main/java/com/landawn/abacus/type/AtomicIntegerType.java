@@ -122,6 +122,42 @@ public class AtomicIntegerType extends AbstractAtomicType<AtomicInteger> {
     }
 
     /**
+     * Converts an object to a new {@link AtomicInteger}.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return a new {@code AtomicInteger} containing the converted value, or {@code null} if {@code obj} is
+     *         {@code null}, an empty optional/nullable, a wrapper holding {@code null}, or converts to an empty string
+     * @throws NumberFormatException if the string representation of {@code obj} is not a valid integer token
+     * @throws ArithmeticException if the string representation of {@code obj} is outside the {@code int} range
+     */
+    @Override
+    public AtomicInteger valueOf(final Object obj) throws NumberFormatException, ArithmeticException {
+        if (obj == null) {
+            return null;
+        } else if (obj instanceof AtomicInteger ai) {
+            return new AtomicInteger(ai.get());
+        }
+
+        final Object val = Utils.unwrapValue(obj);
+
+        if (val == Utils.EMPTY_WRAPPER || val == null) {
+            return null;
+        }
+
+        final Object unwrapped = val == Utils.NOT_A_WRAPPER ? obj : val;
+
+        if (unwrapped instanceof AtomicInteger ai) {
+            return new AtomicInteger(ai.get());
+        } else if (unwrapped instanceof Integer || unwrapped instanceof Short || unwrapped instanceof Byte) {
+            return new AtomicInteger(((Number) unwrapped).intValue());
+        } else if (unwrapped instanceof String str) {
+            return valueOf(str);
+        }
+
+        return super.valueOf(unwrapped);
+    }
+
+    /**
      * Retrieves an {@link java.util.concurrent.atomic.AtomicInteger} from a {@link java.sql.ResultSet}
      * at the specified column index.
      * The column value is read as a SQL {@code INTEGER} and wrapped in a new {@code AtomicInteger}.
@@ -226,8 +262,10 @@ public class AtomicIntegerType extends AbstractAtomicType<AtomicInteger> {
     public void appendTo(final Appendable appendable, final AtomicInteger x) throws NullPointerException, IOException {
         if (x == null) {
             appendable.append(NULL_STRING);
+        } else if (appendable instanceof StringBuilder sb) {
+            sb.append(x.get());
         } else {
-            appendable.append(x.toString());
+            appendable.append(N.stringOf(x.get()));
         }
     }
 
@@ -248,7 +286,7 @@ public class AtomicIntegerType extends AbstractAtomicType<AtomicInteger> {
      * @param x the {@code AtomicInteger} value to write; may be {@code null}
      * @param config the serialization configuration; may be {@code null}
      * @throws NullPointerException if {@code writer} is {@code null}.
-     * @throws IOException if writing the current numeric value, configured null representation or quotation marks to {@code writer}
+     * @throws IOException if writing the current numeric value or configured null representation to {@code writer}
      *         fails
      */
     @Override

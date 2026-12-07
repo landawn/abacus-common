@@ -7,10 +7,13 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.ConcurrentModificationException;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -18,9 +21,14 @@ import java.util.LinkedHashSet;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.BiPredicate;
+import java.util.function.Function;
+import java.util.function.Predicate;
+import java.util.function.ToIntFunction;
 
 import org.junit.jupiter.api.Test;
 
@@ -38,6 +46,9 @@ import com.landawn.abacus.util.Builder.MapBuilder;
 import com.landawn.abacus.util.Builder.MultimapBuilder;
 import com.landawn.abacus.util.Builder.MultisetBuilder;
 import com.landawn.abacus.util.Builder.ShortListBuilder;
+import com.landawn.abacus.util.NoCachingNoUpdating.DisposableObjArray;
+import com.landawn.abacus.util.function.IntBiObjFunction;
+import com.landawn.abacus.util.function.IntBiObjPredicate;
 import com.landawn.abacus.util.function.TriFunction;
 
 public class BuilderTest extends BuilderTestSupport {
@@ -248,6 +259,129 @@ public class BuilderTest extends BuilderTestSupport {
         assertEquals(Arrays.asList("n", "age"), Builder.of(reviewFixes20260906Dataset()).renameColumn("name", "n").val().columnNames());
         assertEquals(Arrays.asList("name", "age", "x"), Builder.of(reviewFixes20260906Dataset()).addColumn("x", Arrays.asList(1, 2)).val().columnNames());
         assertEquals(Arrays.asList("name"), Builder.of(reviewFixes20260906Dataset()).removeColumn("age").val().columnNames());
+    }
+
+    @Test
+    public void testMapBuilderRemoveAllLiveKeySetAndCollection() {
+        final MapBuilder<String, Integer, Map<String, Integer>> liveBuilder = Builder.of(new LinkedHashMap<>());
+        liveBuilder.put("a", 1).put("b", 2).put("c", 3);
+        assertSame(liveBuilder, liveBuilder.removeAll(liveBuilder.val().keySet()));
+        assertTrue(liveBuilder.val().isEmpty());
+
+        final MapBuilder<String, Integer, Map<String, Integer>> mapBuilder = Builder.of(new LinkedHashMap<>());
+        mapBuilder.put("a", 1).put("b", 2).put("c", 3).put("d", 4);
+        mapBuilder.removeAll(Set.of("a", "c")).removeAll(Arrays.asList("d", "d", "missing")).removeAll(Collections.emptyList()).removeAll(null);
+        assertEquals(Map.of("b", 2), mapBuilder.val());
+    }
+
+    @Test
+    public void testDatasetBuilderFrozenDatasetPrecedenceOverNullCallbacks() {
+        final Dataset frozen = Dataset.rows(Arrays.asList("a", "b", "c"), new Object[][] { { 1, 2, 3 } });
+        frozen.freeze();
+
+        for (final Dataset target : Arrays.asList(frozen, Dataset.empty())) {
+            final DatasetBuilder db = Builder.of(target);
+            assertThrows(IllegalStateException.class, () -> db.renameColumns(List.of("a"), (Function<String, String>) null));
+            assertThrows(IllegalStateException.class, () -> db.renameColumns((Function<String, String>) null));
+            assertThrows(IllegalStateException.class, () -> db.addColumn("x", "a", (Function<Object, Object>) null));
+            assertThrows(IllegalStateException.class, () -> db.addColumn(0, "x", "a", (Function<Object, Object>) null));
+            assertThrows(IllegalStateException.class, () -> db.addColumn("x", List.of("a"), (Function<DisposableObjArray, Object>) null));
+            assertThrows(IllegalStateException.class, () -> db.addColumn(0, "x", List.of("a"), (Function<DisposableObjArray, Object>) null));
+            assertThrows(IllegalStateException.class, () -> db.addColumn("x", Tuple.of("a", "b"), (BiFunction<Object, Object, Object>) null));
+            assertThrows(IllegalStateException.class, () -> db.addColumn(0, "x", Tuple.of("a", "b"), (BiFunction<Object, Object, Object>) null));
+            assertThrows(IllegalStateException.class, () -> db.addColumn("x", Tuple.of("a", "b", "c"), (TriFunction<Object, Object, Object, Object>) null));
+            assertThrows(IllegalStateException.class, () -> db.addColumn(0, "x", Tuple.of("a", "b", "c"), (TriFunction<Object, Object, Object, Object>) null));
+            assertThrows(IllegalStateException.class, () -> db.removeColumns((Predicate<String>) null));
+            assertThrows(IllegalStateException.class, () -> db.updateColumn("a", (Function<Object, Object>) null));
+            assertThrows(IllegalStateException.class, () -> db.updateColumns(List.of("a"), (IntBiObjFunction<String, Object, Object>) null));
+            assertThrows(IllegalStateException.class, () -> db.combineColumns(List.of("a", "b"), "x", (Function<DisposableObjArray, Object>) null));
+            assertThrows(IllegalStateException.class, () -> db.combineColumns(Tuple.of("a", "b"), "x", (BiFunction<Object, Object, Object>) null));
+            assertThrows(IllegalStateException.class,
+                    () -> db.combineColumns(Tuple.of("a", "b", "c"), "x", (TriFunction<Object, Object, Object, Object>) null));
+            assertThrows(IllegalStateException.class, () -> db.divideColumn("a", List.of("x", "y"), (Function<Object, List<Object>>) null));
+            assertThrows(IllegalStateException.class, () -> db.divideColumn("a", List.of("x", "y"), (BiConsumer<Object, Object[]>) null));
+            assertThrows(IllegalStateException.class, () -> db.divideColumn("a", Tuple.of("x", "y"), (BiConsumer<Object, Pair<Object, Object>>) null));
+            assertThrows(IllegalStateException.class,
+                    () -> db.divideColumn("a", Tuple.of("x", "y", "z"), (BiConsumer<Object, Triple<Object, Object, Object>>) null));
+            assertThrows(IllegalStateException.class, () -> db.updateAll((Function<Object, Object>) null));
+            assertThrows(IllegalStateException.class, () -> db.updateAll((IntBiObjFunction<String, Object, Object>) null));
+            assertThrows(IllegalStateException.class, () -> db.replaceIf((Predicate<Object>) null, "N/A"));
+            assertThrows(IllegalStateException.class, () -> db.replaceIf((IntBiObjPredicate<String, Object>) null, "N/A"));
+        }
+    }
+
+    @Test
+    public void testDatasetBuilderIndexOutOfBoundsPrecedenceOverNullCallbacks() {
+        final Dataset ds = Dataset.rows(Arrays.asList("a", "b", "c"), new Object[][] { { 1, 2, 3 } });
+        final DatasetBuilder db = Builder.of(ds);
+
+        for (final int invalidIndex : new int[] { -1, 4 }) {
+            assertThrows(IndexOutOfBoundsException.class, () -> db.addColumn(invalidIndex, "x", "a", (Function<Object, Object>) null));
+            assertThrows(IndexOutOfBoundsException.class, () -> db.addColumn(invalidIndex, "x", List.of("a"), (Function<DisposableObjArray, Object>) null));
+            assertThrows(IndexOutOfBoundsException.class, () -> db.addColumn(invalidIndex, "x", Tuple.of("a", "b"), (BiFunction<Object, Object, Object>) null));
+            assertThrows(IndexOutOfBoundsException.class,
+                    () -> db.addColumn(invalidIndex, "x", Tuple.of("a", "b", "c"), (TriFunction<Object, Object, Object, Object>) null));
+        }
+
+        final Dataset emptyRows = Dataset.rows(Arrays.asList("a", "b", "c"), new Object[0][]);
+        for (final Dataset mutable : Arrays.asList(ds, emptyRows)) {
+            final DatasetBuilder mdb = Builder.of(mutable);
+            assertThrows(IllegalArgumentException.class, () -> mdb.renameColumns(List.of("a"), (Function<String, String>) null));
+            assertThrows(IllegalArgumentException.class, () -> mdb.renameColumns((Function<String, String>) null));
+            assertThrows(IllegalArgumentException.class, () -> mdb.addColumn("x", "a", (Function<Object, Object>) null));
+            assertThrows(IllegalArgumentException.class, () -> mdb.addColumn(0, "x", "a", (Function<Object, Object>) null));
+            assertThrows(IllegalArgumentException.class, () -> mdb.addColumn("x", List.of("a"), (Function<DisposableObjArray, Object>) null));
+            assertThrows(IllegalArgumentException.class, () -> mdb.addColumn(0, "x", List.of("a"), (Function<DisposableObjArray, Object>) null));
+            assertThrows(IllegalArgumentException.class, () -> mdb.addColumn("x", Tuple.of("a", "b"), (BiFunction<Object, Object, Object>) null));
+            assertThrows(IllegalArgumentException.class, () -> mdb.addColumn(0, "x", Tuple.of("a", "b"), (BiFunction<Object, Object, Object>) null));
+            assertThrows(IllegalArgumentException.class, () -> mdb.addColumn("x", Tuple.of("a", "b", "c"), (TriFunction<Object, Object, Object, Object>) null));
+            assertThrows(IllegalArgumentException.class,
+                    () -> mdb.addColumn(0, "x", Tuple.of("a", "b", "c"), (TriFunction<Object, Object, Object, Object>) null));
+            assertThrows(IllegalArgumentException.class, () -> mdb.removeColumns((Predicate<String>) null));
+            assertThrows(IllegalArgumentException.class, () -> mdb.updateColumn("a", (Function<Object, Object>) null));
+            assertThrows(IllegalArgumentException.class, () -> mdb.updateColumns(List.of("a"), (IntBiObjFunction<String, Object, Object>) null));
+            assertThrows(IllegalArgumentException.class, () -> mdb.combineColumns(List.of("a", "b"), "x", (Function<DisposableObjArray, Object>) null));
+            assertThrows(IllegalArgumentException.class, () -> mdb.combineColumns(Tuple.of("a", "b"), "x", (BiFunction<Object, Object, Object>) null));
+            assertThrows(IllegalArgumentException.class,
+                    () -> mdb.combineColumns(Tuple.of("a", "b", "c"), "x", (TriFunction<Object, Object, Object, Object>) null));
+            assertThrows(IllegalArgumentException.class, () -> mdb.divideColumn("a", List.of("x", "y"), (Function<Object, List<Object>>) null));
+            assertThrows(IllegalArgumentException.class, () -> mdb.divideColumn("a", List.of("x", "y"), (BiConsumer<Object, Object[]>) null));
+            assertThrows(IllegalArgumentException.class, () -> mdb.divideColumn("a", Tuple.of("x", "y"), (BiConsumer<Object, Pair<Object, Object>>) null));
+            assertThrows(IllegalArgumentException.class,
+                    () -> mdb.divideColumn("a", Tuple.of("x", "y", "z"), (BiConsumer<Object, Triple<Object, Object, Object>>) null));
+            assertThrows(IllegalArgumentException.class, () -> mdb.updateAll((Function<Object, Object>) null));
+            assertThrows(IllegalArgumentException.class, () -> mdb.updateAll((IntBiObjFunction<String, Object, Object>) null));
+            assertThrows(IllegalArgumentException.class, () -> mdb.replaceIf((Predicate<Object>) null, "N/A"));
+            assertThrows(IllegalArgumentException.class, () -> mdb.replaceIf((IntBiObjPredicate<String, Object>) null, "N/A"));
+        }
+    }
+
+    @Test
+    public void testStaticCompareEqualsHashNullCallbackThrowsIae() {
+        assertThrows(IllegalArgumentException.class, () -> Builder.compare("a", "b", (Comparator<String>) null));
+        assertThrows(IllegalArgumentException.class, () -> Builder.equals("a", "b", (BiPredicate<String, String>) null));
+        assertThrows(IllegalArgumentException.class, () -> Builder.hash("a", (ToIntFunction<String>) null));
+    }
+
+    @Test
+    public void testMapBuilderRemoveAllHighCountMultiset() {
+        final Map<String, Integer> map = new LinkedHashMap<>();
+        map.put("a", 1);
+        map.put("b", 2);
+        final Multiset<String> keys = new Multiset<>();
+        keys.add("a", 1_000_000_000);
+        Builder.of(map).removeAll(keys);
+        assertEquals(Map.of("b", 2), map);
+    }
+
+    @Test
+    public void testDatasetBuilderMethodsDoNotDeclareConcurrentModificationException() {
+        for (final Method method : DatasetBuilder.class.getDeclaredMethods()) {
+            for (final Class<?> exceptionType : method.getExceptionTypes()) {
+                assertFalse(ConcurrentModificationException.class.equals(exceptionType),
+                        () -> method.toGenericString() + " should not declare ConcurrentModificationException");
+            }
+        }
     }
 
 }

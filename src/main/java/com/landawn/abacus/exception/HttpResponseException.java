@@ -17,14 +17,16 @@
 package com.landawn.abacus.exception;
 
 import java.io.IOException;
+import java.io.InvalidObjectException;
+import java.io.ObjectInputStream;
 import java.io.Serial;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.http.HttpClient;
 import com.landawn.abacus.http.HttpResponse;
 import com.landawn.abacus.http.HttpUtil;
@@ -94,13 +96,13 @@ public class HttpResponseException extends UncheckedIOException {
      * <p>Java serialization preserves both the raw prefix and the decoding failure. As with other exceptions
      * that retain a cause, serialization requires the supplied failure's reachable state to be serializable.</p>
      *
-     * @param requestUrl request URL, or null when unavailable
+     * @param requestUrl request URL, or {@code null} when unavailable
      * @param statusCode HTTP status
-     * @param responseMessage reason phrase, or null
-     * @param headers response headers, copied
-     * @param responseBody best-effort text, or null
-     * @param rawResponseBody raw bytes, or null when unavailable
-     * @param decodingFailure failure while decoding the body, or null
+     * @param responseMessage reason phrase, or {@code null}
+     * @param headers response headers, copied along with their value lists; may be {@code null} (yielding an empty map)
+     * @param responseBody best-effort text, or {@code null} (stored as an empty string)
+     * @param rawResponseBody raw bytes, or {@code null} when unavailable
+     * @param decodingFailure failure while decoding the body, or {@code null}
      */
     public HttpResponseException(final String requestUrl, final int statusCode, final String responseMessage, final Map<String, List<String>> headers,
             final String responseBody, final byte[] rawResponseBody, final Throwable decodingFailure) {
@@ -113,8 +115,9 @@ public class HttpResponseException extends UncheckedIOException {
      *
      * @return a defensive copy of at most {@link HttpUtil#MAX_ERROR_BODY_SIZE} bytes, or {@code null} when unavailable
      */
+    @MayReturnNull
     public byte[] rawResponseBody() {
-        return rawResponseBody == null ? null : rawResponseBody.clone();
+        return rawResponseBody == null ? null : (rawResponseBody.length == 0 ? N.EMPTY_BYTE_ARRAY : rawResponseBody.clone());
     }
 
     /**
@@ -123,6 +126,7 @@ public class HttpResponseException extends UncheckedIOException {
      *
      * @return the body decoding failure, or {@code null} when none was recorded
      */
+    @MayReturnNull
     public Throwable responseBodyDecodingFailure() {
         return responseBodyDecodingFailure;
     }
@@ -169,7 +173,9 @@ public class HttpResponseException extends UncheckedIOException {
             final String responseBody, final IOException cause, final byte[] rawResponseBody, final Throwable decodingFailure) {
         super(cause.getMessage(), cause);
 
-        this.rawResponseBody = rawResponseBody == null ? null : Arrays.copyOf(rawResponseBody, Math.min(rawResponseBody.length, HttpUtil.MAX_ERROR_BODY_SIZE));
+        this.rawResponseBody = rawResponseBody == null ? null
+                : (rawResponseBody.length == 0 ? N.EMPTY_BYTE_ARRAY
+                        : Arrays.copyOf(rawResponseBody, Math.min(rawResponseBody.length, HttpUtil.MAX_ERROR_BODY_SIZE)));
         responseBodyDecodingFailure = decodingFailure;
         this.requestUrl = requestUrl;
         this.statusCode = statusCode;
@@ -179,7 +185,7 @@ public class HttpResponseException extends UncheckedIOException {
         } else {
             // Capture diagnostics independently of connection-owned maps and mutable caller lists.
             // JDK wrappers also preserve the snapshot when this exception is serialized.
-            final Map<String, List<String>> snapshot = new LinkedHashMap<>();
+            final Map<String, List<String>> snapshot = N.newLinkedHashMap(headers.size());
             for (final Map.Entry<String, List<String>> entry : headers.entrySet()) {
                 snapshot.put(entry.getKey(), entry.getValue() == null ? null : Collections.unmodifiableList(new ArrayList<>(entry.getValue())));
             }
@@ -242,6 +248,7 @@ public class HttpResponseException extends UncheckedIOException {
      *
      * @return the HTTP status message, for example {@code "Not Found"}; may be {@code null}
      */
+    @MayReturnNull
     public String responseMessage() {
         return responseMessage;
     }
@@ -251,6 +258,7 @@ public class HttpResponseException extends UncheckedIOException {
      *
      * @return the request URL, or {@code null} if it was not available
      */
+    @MayReturnNull
     public String requestUrl() {
         return requestUrl;
     }
@@ -273,6 +281,7 @@ public class HttpResponseException extends UncheckedIOException {
      * @param name the header name to look up; {@code null} matches nothing and yields {@code null}
      * @return the first value of the header, or {@code null} if the header is absent or has no value
      */
+    @MayReturnNull
     public String header(final String name) {
         final List<String> values = findHeaderValues(name);
 
@@ -319,5 +328,24 @@ public class HttpResponseException extends UncheckedIOException {
      */
     public String responseBody() {
         return responseBody;
+    }
+
+    /**
+     * Deserializes this exception and validates its non-null response body and body-size invariants.
+     *
+     * @param in the stream from which to read this exception
+     * @throws IOException if an I/O error occurs or the deserialized state is invalid
+     * @throws ClassNotFoundException if the class of a serialized object cannot be found
+     */
+    @Serial
+    private void readObject(final ObjectInputStream in) throws IOException, ClassNotFoundException {
+        in.defaultReadObject();
+
+        if (responseBody == null) {
+            throw new InvalidObjectException("responseBody must not be null");
+        }
+        if (rawResponseBody != null && rawResponseBody.length > HttpUtil.MAX_ERROR_BODY_SIZE) {
+            throw new InvalidObjectException("rawResponseBody length exceeds MAX_ERROR_BODY_SIZE: " + rawResponseBody.length);
+        }
     }
 }

@@ -77,8 +77,8 @@ public final class FloatType extends AbstractFloatType {
     /**
      * Retrieves a {@link Float} value from a {@link java.sql.ResultSet} at the specified column index.
      * The column is read via {@link java.sql.ResultSet#getObject(int)} to preserve SQL {@code NULL}.
-     * If the returned object is already a {@link Float} it is returned directly; any other numeric
-     * type is converted via {@link com.landawn.abacus.util.Numbers#toFloat(Object)}.
+     * If the returned object is already a {@link Float} it is returned directly; any other non-null
+     * value is converted via {@link com.landawn.abacus.util.Numbers#toFloat(Object)}.
      *
      * @param rs          the {@link java.sql.ResultSet} to read from; must not be {@code null}
      * @param columnIndex the 1-based column index
@@ -104,8 +104,8 @@ public final class FloatType extends AbstractFloatType {
     /**
      * Retrieves a {@link Float} value from a {@link java.sql.ResultSet} using the specified column label.
      * The column is read via {@link java.sql.ResultSet#getObject(String)} to preserve SQL {@code NULL}.
-     * If the returned object is already a {@link Float} it is returned directly; any other numeric
-     * type is converted via {@link com.landawn.abacus.util.Numbers#toFloat(Object)}.
+     * If the returned object is already a {@link Float} it is returned directly; any other non-null
+     * value is converted via {@link com.landawn.abacus.util.Numbers#toFloat(Object)}.
      *
      * @param rs         the {@link java.sql.ResultSet} to read from; must not be {@code null}
      * @param columnName the label of the column to retrieve

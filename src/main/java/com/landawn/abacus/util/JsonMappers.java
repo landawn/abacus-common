@@ -35,6 +35,7 @@ import com.fasterxml.jackson.databind.ObjectWriter;
 import com.fasterxml.jackson.databind.SerializationConfig;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.databind.json.JsonMapper;
+import com.landawn.abacus.annotation.MayReturnNull;
 
 /**
  * A high-performance utility class for JSON serialization and deserialization operations using Jackson's JsonMapper.
@@ -158,14 +159,20 @@ import com.fasterxml.jackson.databind.json.JsonMapper;
  * @see JsonUtil
  */
 public final class JsonMappers {
+    // Each cached mapper keeps one configuration for its lifetime so Jackson can reuse its codecs safely.
     private static final int POOL_SIZE = 128;
-    private static final Map<SerializationConfig, JsonMapper> serializationMapperPool = new LinkedHashMap<>(POOL_SIZE, 0.75f, true) {
+    // review 2026-11-26 nit I5e: sized for POOL_SIZE + 1 entries (removeEldestEntry runs after the put that reaches
+    // POOL_SIZE + 1), as XmlMappers does. Capacity 128 at load factor 0.75 rehashed once, at the 97th entry.
+    @SuppressWarnings("deprecation")
+    private static final Map<SerializationConfig, JsonMapper> serializationMapperPool = new LinkedHashMap<>(N.initHashCapacity(POOL_SIZE + 1), 0.75f, true) {
         @Override
         protected boolean removeEldestEntry(final Map.Entry<SerializationConfig, JsonMapper> eldest) {
             return size() > POOL_SIZE;
         }
     };
-    private static final Map<DeserializationConfig, JsonMapper> deserializationMapperPool = new LinkedHashMap<>(POOL_SIZE, 0.75f, true) {
+    @SuppressWarnings("deprecation")
+    private static final Map<DeserializationConfig, JsonMapper> deserializationMapperPool = new LinkedHashMap<>(N.initHashCapacity(POOL_SIZE + 1), 0.75f,
+            true) {
         @Override
         protected boolean removeEldestEntry(final Map.Entry<DeserializationConfig, JsonMapper> eldest) {
             return size() > POOL_SIZE;
@@ -297,7 +304,7 @@ public final class JsonMappers {
      * @param first the first serialization feature to apply (required to ensure at least one feature)
      * @param features additional serialization features to apply; may be empty but not {@code null}
      * @return a JSON string representation of the object
-     * @throws IllegalArgumentException if {@code first} or the {@code features} array is {@code null}.
+     * @throws IllegalArgumentException if {@code first}, the {@code features} array, or any element of {@code features} is {@code null}.
      * @throws RuntimeException if serialization fails due to invalid object structure or configuration
      * @see SerializationFeature
      * @see #toJson(Object, SerializationConfig)
@@ -307,6 +314,9 @@ public final class JsonMappers {
             throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(first, cs.first);
         N.checkArgNotNull(features, cs.features);
+        for (final SerializationFeature feature : features) {
+            N.checkArgNotNull(feature, cs.features);
+        }
 
         // Uses an ObjectWriter rather than a feature-derived SerializationConfig: SerializationConfig does not
         // override equals/hashCode, so a config built here can never be found again in the mapper cache and every
@@ -352,8 +362,6 @@ public final class JsonMappers {
             return jsonMapper.writeValueAsString(obj);
         } catch (final JsonProcessingException e) {
             throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(jsonMapper);
         }
     }
 
@@ -374,10 +382,13 @@ public final class JsonMappers {
      *
      * @param obj the object to serialize; can be {@code null} (produces "null")
      * @param output the file to write the JSON to; the parent directory must already exist
+     * @throws IllegalArgumentException if {@code output} is {@code null}
      * @throws RuntimeException if serialization fails or file cannot be written
      * @see #toJson(Object, File, SerializationConfig)
      */
-    public static void toJson(final Object obj, final File output) throws RuntimeException {
+    public static void toJson(final Object obj, final File output) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(output, cs.output);
+
         try {
             defaultJsonMapper.writeValue(output, obj);
         } catch (final IOException e) {
@@ -403,19 +414,20 @@ public final class JsonMappers {
      * @param obj the object to serialize; can be {@code null} (produces "null")
      * @param output the file to write the JSON to; the parent directory must already exist
      * @param config the custom serialization configuration to use; if {@code null}, uses default configuration
+     * @throws IllegalArgumentException if {@code output} is {@code null}
      * @throws RuntimeException if serialization fails or file cannot be written
      * @see #toJson(Object, File)
      * @see SerializationConfig
      */
-    public static void toJson(final Object obj, final File output, final SerializationConfig config) throws RuntimeException {
+    public static void toJson(final Object obj, final File output, final SerializationConfig config) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(output, cs.output);
+
         final JsonMapper jsonMapper = getJsonMapper(config);
 
         try {
             jsonMapper.writeValue(output, obj);
         } catch (final IOException e) {
             throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(jsonMapper);
         }
     }
 
@@ -439,10 +451,13 @@ public final class JsonMappers {
      *
      * @param obj the object to serialize; can be {@code null} (produces "null")
      * @param output the output stream to write the JSON to; closed after writing by Jackson's default auto-close behavior
+     * @throws IllegalArgumentException if {@code output} is {@code null}
      * @throws RuntimeException if serialization fails or writing to stream fails
      * @see #toJson(Object, OutputStream, SerializationConfig)
      */
-    public static void toJson(final Object obj, final OutputStream output) throws RuntimeException {
+    public static void toJson(final Object obj, final OutputStream output) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(output, cs.output);
+
         try {
             defaultJsonMapper.writeValue(output, obj);
         } catch (final IOException e) {
@@ -470,19 +485,20 @@ public final class JsonMappers {
      * @param obj the object to serialize; can be {@code null} (produces "null")
      * @param output the output stream to write the JSON to; closed after writing by Jackson's default auto-close behavior
      * @param config the custom serialization configuration to use; if {@code null}, uses default configuration
+     * @throws IllegalArgumentException if {@code output} is {@code null}
      * @throws RuntimeException if serialization fails or writing to stream fails
      * @see #toJson(Object, OutputStream)
      * @see SerializationConfig
      */
-    public static void toJson(final Object obj, final OutputStream output, final SerializationConfig config) throws RuntimeException {
+    public static void toJson(final Object obj, final OutputStream output, final SerializationConfig config) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(output, cs.output);
+
         final JsonMapper jsonMapper = getJsonMapper(config);
 
         try {
             jsonMapper.writeValue(output, obj);
         } catch (final IOException e) {
             throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(jsonMapper);
         }
     }
 
@@ -511,10 +527,13 @@ public final class JsonMappers {
      *
      * @param obj the object to serialize; can be {@code null} (produces "null")
      * @param output the writer to write the JSON to; closed after writing by Jackson's default auto-close behavior
+     * @throws IllegalArgumentException if {@code output} is {@code null}
      * @throws RuntimeException if serialization fails or writing fails
      * @see #toJson(Object, Writer, SerializationConfig)
      */
-    public static void toJson(final Object obj, final Writer output) throws RuntimeException {
+    public static void toJson(final Object obj, final Writer output) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(output, cs.output);
+
         try {
             defaultJsonMapper.writeValue(output, obj);
         } catch (final IOException e) {
@@ -542,19 +561,20 @@ public final class JsonMappers {
      * @param obj the object to serialize; can be {@code null} (produces "null")
      * @param output the writer to write the JSON to; closed after writing by Jackson's default auto-close behavior
      * @param config the custom serialization configuration to use; if {@code null}, uses default configuration
+     * @throws IllegalArgumentException if {@code output} is {@code null}
      * @throws RuntimeException if serialization fails or writing fails
      * @see #toJson(Object, Writer)
      * @see SerializationConfig
      */
-    public static void toJson(final Object obj, final Writer output, final SerializationConfig config) throws RuntimeException {
+    public static void toJson(final Object obj, final Writer output, final SerializationConfig config) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(output, cs.output);
+
         final JsonMapper jsonMapper = getJsonMapper(config);
 
         try {
             jsonMapper.writeValue(output, obj);
         } catch (final IOException e) {
             throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(jsonMapper);
         }
     }
 
@@ -578,11 +598,14 @@ public final class JsonMappers {
      *
      * @param obj the object to serialize; can be {@code null} (produces "null")
      * @param output the DataOutput to write the JSON to
+     * @throws IllegalArgumentException if {@code output} is {@code null}
      * @throws RuntimeException if serialization fails or writing fails
      * @see #toJson(Object, DataOutput, SerializationConfig)
      * @see DataOutput
      */
-    public static void toJson(final Object obj, final DataOutput output) throws RuntimeException {
+    public static void toJson(final Object obj, final DataOutput output) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(output, cs.output);
+
         try {
             defaultJsonMapper.writeValue(output, obj);
         } catch (final IOException e) {
@@ -610,20 +633,21 @@ public final class JsonMappers {
      * @param obj the object to serialize; can be {@code null} (produces "null")
      * @param output the DataOutput to write the JSON to
      * @param config the custom serialization configuration to use; if {@code null}, uses default configuration
+     * @throws IllegalArgumentException if {@code output} is {@code null}
      * @throws RuntimeException if serialization fails or writing fails
      * @see #toJson(Object, DataOutput)
      * @see SerializationConfig
      * @see DataOutput
      */
-    public static void toJson(final Object obj, final DataOutput output, final SerializationConfig config) throws RuntimeException {
+    public static void toJson(final Object obj, final DataOutput output, final SerializationConfig config) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(output, cs.output);
+
         final JsonMapper jsonMapper = getJsonMapper(config);
 
         try {
             jsonMapper.writeValue(output, obj);
         } catch (final IOException e) {
             throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(jsonMapper);
         }
     }
 
@@ -648,11 +672,16 @@ public final class JsonMappers {
      * @param json the JSON content as a UTF-8 encoded byte array
      * @param targetType the class of the object to deserialize to
      * @return the deserialized object; {@code null} if JSON contains "null"
+     * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}
      * @throws RuntimeException if deserialization fails due to invalid JSON or type mismatch
      * @see #fromJson(byte[], int, int, Class)
      * @see #fromJson(byte[], TypeReference)
      */
-    public static <T> T fromJson(final byte[] json, final Class<? extends T> targetType) throws RuntimeException {
+    @MayReturnNull
+    public static <T> T fromJson(final byte[] json, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(json, cs.json);
+        N.checkArgNotNull(targetType, cs.targetType);
+
         try {
             return defaultJsonMapper.readValue(json, targetType);
         } catch (final IOException e) {
@@ -683,14 +712,16 @@ public final class JsonMappers {
      * @param length the number of bytes to read from the offset
      * @param targetType the class of the object to deserialize to
      * @return the deserialized object; {@code null} if JSON contains "null"
-     * @throws IllegalArgumentException if {@code json} is {@code null} or {@code length} is negative.
+     * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}, or {@code length} is negative.
      * @throws IndexOutOfBoundsException if the requested segment is outside {@code json}
      * @throws RuntimeException if deserialization fails or the JSON is invalid
      * @see #fromJson(byte[], Class)
      */
+    @MayReturnNull
     public static <T> T fromJson(final byte[] json, final int offset, final int length, final Class<? extends T> targetType)
             throws IllegalArgumentException, IndexOutOfBoundsException, RuntimeException {
         checkByteRange(json, offset, length);
+        N.checkArgNotNull(targetType, cs.targetType);
 
         try {
             return defaultJsonMapper.readValue(json, offset, length, targetType);
@@ -726,11 +757,16 @@ public final class JsonMappers {
      * @param json the JSON content as a string
      * @param targetType the class of the object to deserialize to
      * @return the deserialized object; {@code null} if JSON string is "null"
+     * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}
      * @throws RuntimeException if deserialization fails due to invalid JSON or type mismatch
      * @see #fromJson(String, TypeReference)
      * @see #fromJson(String, Class, DeserializationFeature, DeserializationFeature...)
      */
-    public static <T> T fromJson(final String json, final Class<? extends T> targetType) throws RuntimeException {
+    @MayReturnNull
+    public static <T> T fromJson(final String json, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(json, cs.json);
+        N.checkArgNotNull(targetType, cs.targetType);
+
         try {
             return defaultJsonMapper.readValue(json, targetType);
         } catch (final JsonProcessingException e) {
@@ -774,17 +810,22 @@ public final class JsonMappers {
      * @param first the first deserialization feature to apply (required)
      * @param features additional deserialization features to apply; may be empty but not {@code null}
      * @return the deserialized object; {@code null} if JSON string is "null"
-     * @throws IllegalArgumentException if {@code targetType}, {@code first} or the {@code features} array is {@code null}.
+     * @throws IllegalArgumentException if {@code json}, {@code targetType}, {@code first}, the {@code features} array, or any element of {@code features} is {@code null}.
      * @throws RuntimeException if deserialization fails
      * @see DeserializationFeature
      * @see #fromJson(String, Class, DeserializationConfig)
      */
+    @MayReturnNull
     @SafeVarargs
     public static <T> T fromJson(final String json, final Class<? extends T> targetType, final DeserializationFeature first,
             final DeserializationFeature... features) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(json, cs.json);
         N.checkArgNotNull(targetType, cs.targetType);
         N.checkArgNotNull(first, cs.first);
         N.checkArgNotNull(features, cs.features);
+        for (final DeserializationFeature feature : features) {
+            N.checkArgNotNull(feature, cs.features);
+        }
 
         // See toJson(Object, SerializationFeature, SerializationFeature...) for why this uses an ObjectReader
         // instead of a feature-derived DeserializationConfig.
@@ -819,19 +860,23 @@ public final class JsonMappers {
      * @param targetType the class of the object to deserialize to
      * @param config the custom deserialization configuration; if {@code null}, uses default
      * @return the deserialized object; {@code null} if JSON string is "null"
+     * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}
      * @throws RuntimeException if deserialization fails
      * @see #createDeserializationConfig()
      * @see DeserializationConfig
      */
-    public static <T> T fromJson(final String json, final Class<? extends T> targetType, final DeserializationConfig config) throws RuntimeException {
+    @MayReturnNull
+    public static <T> T fromJson(final String json, final Class<? extends T> targetType, final DeserializationConfig config)
+            throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(json, cs.json);
+        N.checkArgNotNull(targetType, cs.targetType);
+
         final JsonMapper jsonMapper = getJsonMapper(config);
 
         try {
             return jsonMapper.readValue(json, targetType);
         } catch (final IOException e) {
             throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(jsonMapper);
         }
     }
 
@@ -859,12 +904,14 @@ public final class JsonMappers {
      * @param json the file containing JSON content
      * @param targetType the class of the object to deserialize to
      * @return the deserialized object; {@code null} if JSON contains "null"
-     * @throws IllegalArgumentException if {@code targetType} is {@code null}
+     * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}
      * @throws RuntimeException if file cannot be read or JSON is invalid
      * @see #fromJson(File, Class, DeserializationConfig)
      * @see #fromJson(File, TypeReference)
      */
+    @MayReturnNull
     public static <T> T fromJson(final File json, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(json, cs.json);
         N.checkArgNotNull(targetType, cs.targetType);
 
         try {
@@ -896,13 +943,15 @@ public final class JsonMappers {
      * @param targetType the class of the object to deserialize to
      * @param config the custom deserialization configuration; if {@code null}, uses default
      * @return the deserialized object; {@code null} if JSON contains "null"
-     * @throws IllegalArgumentException if {@code targetType} is {@code null}
+     * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}
      * @throws RuntimeException if file cannot be read or JSON is invalid
      * @see #fromJson(File, Class)
      * @see DeserializationConfig
      */
+    @MayReturnNull
     public static <T> T fromJson(final File json, final Class<? extends T> targetType, final DeserializationConfig config)
             throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(json, cs.json);
         N.checkArgNotNull(targetType, cs.targetType);
 
         final JsonMapper jsonMapper = getJsonMapper(config);
@@ -911,8 +960,6 @@ public final class JsonMappers {
             return jsonMapper.readValue(json, targetType);
         } catch (final IOException e) {
             throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(jsonMapper);
         }
     }
 
@@ -946,11 +993,16 @@ public final class JsonMappers {
      * @param json the input stream containing JSON content
      * @param targetType the class of the object to deserialize to
      * @return the deserialized object; {@code null} if JSON contains "null"
+     * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}
      * @throws RuntimeException if reading fails or JSON is invalid
      * @see #fromJson(InputStream, Class, DeserializationConfig)
      * @see #fromJson(InputStream, TypeReference)
      */
-    public static <T> T fromJson(final InputStream json, final Class<? extends T> targetType) throws RuntimeException {
+    @MayReturnNull
+    public static <T> T fromJson(final InputStream json, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(json, cs.json);
+        N.checkArgNotNull(targetType, cs.targetType);
+
         try {
             return defaultJsonMapper.readValue(json, targetType);
         } catch (final IOException e) {
@@ -982,19 +1034,23 @@ public final class JsonMappers {
      * @param targetType the class of the object to deserialize to
      * @param config the custom deserialization configuration; if {@code null}, uses default
      * @return the deserialized object; {@code null} if JSON contains "null"
+     * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}
      * @throws RuntimeException if reading fails or JSON is invalid
      * @see #fromJson(InputStream, Class)
      * @see DeserializationConfig
      */
-    public static <T> T fromJson(final InputStream json, final Class<? extends T> targetType, final DeserializationConfig config) throws RuntimeException {
+    @MayReturnNull
+    public static <T> T fromJson(final InputStream json, final Class<? extends T> targetType, final DeserializationConfig config)
+            throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(json, cs.json);
+        N.checkArgNotNull(targetType, cs.targetType);
+
         final JsonMapper jsonMapper = getJsonMapper(config);
 
         try {
             return jsonMapper.readValue(json, targetType);
         } catch (final IOException e) {
             throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(jsonMapper);
         }
     }
 
@@ -1026,11 +1082,16 @@ public final class JsonMappers {
      * @param json the reader containing JSON content
      * @param targetType the class of the object to deserialize to
      * @return the deserialized object; {@code null} if JSON contains "null"
+     * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}
      * @throws RuntimeException if reading fails or JSON is invalid
      * @see #fromJson(Reader, Class, DeserializationConfig)
      * @see #fromJson(Reader, TypeReference)
      */
-    public static <T> T fromJson(final Reader json, final Class<? extends T> targetType) throws RuntimeException {
+    @MayReturnNull
+    public static <T> T fromJson(final Reader json, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(json, cs.json);
+        N.checkArgNotNull(targetType, cs.targetType);
+
         try {
             return defaultJsonMapper.readValue(json, targetType);
         } catch (final IOException e) {
@@ -1061,19 +1122,23 @@ public final class JsonMappers {
      * @param targetType the class of the object to deserialize to
      * @param config the custom deserialization configuration; if {@code null}, uses default
      * @return the deserialized object; {@code null} if JSON contains "null"
+     * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}
      * @throws RuntimeException if reading fails or JSON is invalid
      * @see #fromJson(Reader, Class)
      * @see DeserializationConfig
      */
-    public static <T> T fromJson(final Reader json, final Class<? extends T> targetType, final DeserializationConfig config) throws RuntimeException {
+    @MayReturnNull
+    public static <T> T fromJson(final Reader json, final Class<? extends T> targetType, final DeserializationConfig config)
+            throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(json, cs.json);
+        N.checkArgNotNull(targetType, cs.targetType);
+
         final JsonMapper jsonMapper = getJsonMapper(config);
 
         try {
             return jsonMapper.readValue(json, targetType);
         } catch (final IOException e) {
             throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(jsonMapper);
         }
     }
 
@@ -1105,6 +1170,7 @@ public final class JsonMappers {
      * @see #fromJson(URL, Class, DeserializationConfig)
      * @see #fromJson(URL, TypeReference)
      */
+    @MayReturnNull
     public static <T> T fromJson(final URL json, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(json, cs.json);
         N.checkArgNotNull(targetType, cs.targetType);
@@ -1142,6 +1208,7 @@ public final class JsonMappers {
      * @see #fromJson(URL, Class)
      * @see DeserializationConfig
      */
+    @MayReturnNull
     public static <T> T fromJson(final URL json, final Class<? extends T> targetType, final DeserializationConfig config)
             throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(json, cs.json);
@@ -1153,8 +1220,6 @@ public final class JsonMappers {
             return jsonMapper.readValue(is, targetType);
         } catch (final IOException e) {
             throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(jsonMapper);
         }
     }
 
@@ -1180,12 +1245,17 @@ public final class JsonMappers {
      * @param json the DataInput containing JSON content
      * @param targetType the class of the object to deserialize to
      * @return the deserialized object; {@code null} if JSON contains "null"
+     * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}
      * @throws RuntimeException if reading fails or JSON is invalid
      * @see #fromJson(DataInput, Class, DeserializationConfig)
      * @see #fromJson(DataInput, TypeReference)
      * @see DataInput
      */
-    public static <T> T fromJson(final DataInput json, final Class<? extends T> targetType) throws RuntimeException {
+    @MayReturnNull
+    public static <T> T fromJson(final DataInput json, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(json, cs.json);
+        N.checkArgNotNull(targetType, cs.targetType);
+
         try {
             return defaultJsonMapper.readValue(json, targetType);
         } catch (final IOException e) {
@@ -1216,20 +1286,24 @@ public final class JsonMappers {
      * @param targetType the class of the object to deserialize to
      * @param config the custom deserialization configuration; if {@code null}, uses default
      * @return the deserialized object; {@code null} if JSON contains "null"
+     * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}
      * @throws RuntimeException if reading fails or JSON is invalid
      * @see #fromJson(DataInput, Class)
      * @see DeserializationConfig
      * @see DataInput
      */
-    public static <T> T fromJson(final DataInput json, final Class<? extends T> targetType, final DeserializationConfig config) throws RuntimeException {
+    @MayReturnNull
+    public static <T> T fromJson(final DataInput json, final Class<? extends T> targetType, final DeserializationConfig config)
+            throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(json, cs.json);
+        N.checkArgNotNull(targetType, cs.targetType);
+
         final JsonMapper jsonMapper = getJsonMapper(config);
 
         try {
             return jsonMapper.readValue(json, targetType);
         } catch (final IOException e) {
             throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(jsonMapper);
         }
     }
 
@@ -1262,12 +1336,14 @@ public final class JsonMappers {
      * @param json the JSON content as a UTF-8 encoded byte array
      * @param targetType TypeReference capturing the generic type information
      * @return the deserialized object; {@code null} if JSON contains "null"
-     * @throws IllegalArgumentException if {@code targetType} is {@code null}.
+     * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}.
      * @throws RuntimeException if deserialization fails or type doesn't match
      * @see TypeReference
      * @see #fromJson(byte[], Class)
      */
+    @MayReturnNull
     public static <T> T fromJson(final byte[] json, final TypeReference<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(json, cs.json);
         N.checkArgNotNull(targetType, cs.targetType);
 
         try {
@@ -1308,6 +1384,7 @@ public final class JsonMappers {
      * @see TypeReference
      * @see #fromJson(byte[], int, int, Class)
      */
+    @MayReturnNull
     public static <T> T fromJson(final byte[] json, final int offset, final int length, final TypeReference<? extends T> targetType)
             throws IllegalArgumentException, IndexOutOfBoundsException, RuntimeException {
         checkByteRange(json, offset, length);
@@ -1349,13 +1426,15 @@ public final class JsonMappers {
      * @param json the JSON content as a string
      * @param targetType TypeReference capturing the generic type information
      * @return the deserialized object; {@code null} if JSON contains "null"
-     * @throws IllegalArgumentException if {@code targetType} is {@code null}.
+     * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}.
      * @throws RuntimeException if deserialization fails or JSON is invalid
      * @see TypeReference
      * @see #fromJson(String, Class)
      * @see #fromJson(String, TypeReference, DeserializationFeature, DeserializationFeature...)
      */
+    @MayReturnNull
     public static <T> T fromJson(final String json, final TypeReference<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(json, cs.json);
         N.checkArgNotNull(targetType, cs.targetType);
 
         try {
@@ -1395,18 +1474,23 @@ public final class JsonMappers {
      * @param first the first deserialization feature to apply (required)
      * @param features additional deserialization features to apply; may be empty but not {@code null}
      * @return the deserialized object; {@code null} if JSON contains "null"
-     * @throws IllegalArgumentException if {@code targetType}, {@code first} or the {@code features} array is {@code null}.
+     * @throws IllegalArgumentException if {@code json}, {@code targetType}, {@code first}, the {@code features} array, or any element of {@code features} is {@code null}.
      * @throws RuntimeException if deserialization fails
      * @see TypeReference
      * @see DeserializationFeature
      * @see #fromJson(String, TypeReference, DeserializationConfig)
      */
+    @MayReturnNull
     @SafeVarargs
     public static <T> T fromJson(final String json, final TypeReference<? extends T> targetType, final DeserializationFeature first,
             final DeserializationFeature... features) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(json, cs.json);
         N.checkArgNotNull(targetType, cs.targetType);
         N.checkArgNotNull(first, cs.first);
         N.checkArgNotNull(features, cs.features);
+        for (final DeserializationFeature feature : features) {
+            N.checkArgNotNull(feature, cs.features);
+        }
 
         // See toJson(Object, SerializationFeature, SerializationFeature...) for why this uses an ObjectReader
         // instead of a feature-derived DeserializationConfig.
@@ -1421,9 +1505,9 @@ public final class JsonMappers {
      * Deserializes JSON from a string using TypeReference with custom configuration.
      * This method provides maximum flexibility for deserializing generic types.
      *
-     * <p>Use this method when you need complex configuration for generic types,
-     * such as custom deserializers for collection elements or special date handling
-     * in maps.</p>
+     * <p>Use this method when you need custom {@link DeserializationConfig} settings for generic types,
+     * such as feature toggles, date formats, or property naming. For custom deserializers or modules,
+     * configure a Jackson {@link ObjectMapper} and wrap it with {@link #wrap(ObjectMapper)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1442,14 +1526,16 @@ public final class JsonMappers {
      * @param targetType TypeReference capturing the generic type information
      * @param config the custom deserialization configuration; if {@code null}, uses default
      * @return the deserialized object; {@code null} if JSON contains "null"
-     * @throws IllegalArgumentException if {@code targetType} is {@code null}.
+     * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}.
      * @throws RuntimeException if deserialization fails
      * @see TypeReference
      * @see DeserializationConfig
      * @see #createDeserializationConfig()
      */
+    @MayReturnNull
     public static <T> T fromJson(final String json, final TypeReference<? extends T> targetType, final DeserializationConfig config)
             throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(json, cs.json);
         N.checkArgNotNull(targetType, cs.targetType);
 
         final JsonMapper jsonMapper = getJsonMapper(config);
@@ -1458,8 +1544,6 @@ public final class JsonMappers {
             return jsonMapper.readValue(json, targetType);
         } catch (final IOException e) {
             throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(jsonMapper);
         }
     }
 
@@ -1488,13 +1572,15 @@ public final class JsonMappers {
      * @param json the file containing JSON content
      * @param targetType TypeReference capturing the generic type information
      * @return the deserialized object; {@code null} if JSON contains "null"
-     * @throws IllegalArgumentException if {@code targetType} is {@code null}.
+     * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}.
      * @throws RuntimeException if file cannot be read or JSON is invalid
      * @see TypeReference
      * @see #fromJson(File, Class)
      * @see #fromJson(File, TypeReference, DeserializationConfig)
      */
+    @MayReturnNull
     public static <T> T fromJson(final File json, final TypeReference<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(json, cs.json);
         N.checkArgNotNull(targetType, cs.targetType);
 
         try {
@@ -1528,14 +1614,16 @@ public final class JsonMappers {
      * @param targetType TypeReference capturing the generic type information
      * @param config the custom deserialization configuration; if {@code null}, uses default
      * @return the deserialized object; {@code null} if JSON contains "null"
-     * @throws IllegalArgumentException if {@code targetType} is {@code null}.
+     * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}.
      * @throws RuntimeException if file cannot be read or JSON is invalid
      * @see TypeReference
      * @see DeserializationConfig
      * @see #fromJson(File, TypeReference)
      */
+    @MayReturnNull
     public static <T> T fromJson(final File json, final TypeReference<? extends T> targetType, final DeserializationConfig config)
             throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(json, cs.json);
         N.checkArgNotNull(targetType, cs.targetType);
 
         final JsonMapper jsonMapper = getJsonMapper(config);
@@ -1544,8 +1632,6 @@ public final class JsonMappers {
             return jsonMapper.readValue(json, targetType);
         } catch (final IOException e) {
             throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(jsonMapper);
         }
     }
 
@@ -1575,13 +1661,15 @@ public final class JsonMappers {
      * @param json the input stream containing JSON content
      * @param targetType TypeReference capturing the generic type information
      * @return the deserialized object; {@code null} if JSON contains "null"
-     * @throws IllegalArgumentException if {@code targetType} is {@code null}.
+     * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}.
      * @throws RuntimeException if reading fails or JSON is invalid
      * @see TypeReference
      * @see #fromJson(InputStream, Class)
      * @see #fromJson(InputStream, TypeReference, DeserializationConfig)
      */
+    @MayReturnNull
     public static <T> T fromJson(final InputStream json, final TypeReference<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(json, cs.json);
         N.checkArgNotNull(targetType, cs.targetType);
 
         try {
@@ -1612,14 +1700,16 @@ public final class JsonMappers {
      * @param targetType TypeReference capturing the generic type information
      * @param config the custom deserialization configuration; if {@code null}, uses default
      * @return the deserialized object; {@code null} if JSON contains "null"
-     * @throws IllegalArgumentException if {@code targetType} is {@code null}.
+     * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}.
      * @throws RuntimeException if reading fails or the JSON is invalid
      * @see TypeReference
      * @see DeserializationConfig
      * @see #fromJson(InputStream, TypeReference)
      */
+    @MayReturnNull
     public static <T> T fromJson(final InputStream json, final TypeReference<? extends T> targetType, final DeserializationConfig config)
             throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(json, cs.json);
         N.checkArgNotNull(targetType, cs.targetType);
 
         final JsonMapper jsonMapper = getJsonMapper(config);
@@ -1628,8 +1718,6 @@ public final class JsonMappers {
             return jsonMapper.readValue(json, targetType);
         } catch (final IOException e) {
             throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(jsonMapper);
         }
     }
 
@@ -1650,13 +1738,15 @@ public final class JsonMappers {
      * @param json the reader containing JSON content; closed after reading by Jackson's default auto-close behavior
      * @param targetType TypeReference capturing the generic type information
      * @return the deserialized object; {@code null} if JSON contains "null"
-     * @throws IllegalArgumentException if {@code targetType} is {@code null}.
+     * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}.
      * @throws RuntimeException if reading fails or the JSON is invalid
      * @see TypeReference
      * @see #fromJson(Reader, TypeReference, DeserializationConfig)
      * @see #fromJson(Reader, Class)
      */
+    @MayReturnNull
     public static <T> T fromJson(final Reader json, final TypeReference<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(json, cs.json);
         N.checkArgNotNull(targetType, cs.targetType);
 
         try {
@@ -1687,14 +1777,16 @@ public final class JsonMappers {
      * @param targetType TypeReference capturing the generic type information
      * @param config the custom deserialization configuration; if {@code null}, uses default
      * @return the deserialized object; {@code null} if JSON contains "null"
-     * @throws IllegalArgumentException if {@code targetType} is {@code null}.
+     * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}.
      * @throws RuntimeException if reading fails or the JSON is invalid
      * @see TypeReference
      * @see DeserializationConfig
      * @see #fromJson(Reader, TypeReference)
      */
+    @MayReturnNull
     public static <T> T fromJson(final Reader json, final TypeReference<? extends T> targetType, final DeserializationConfig config)
             throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(json, cs.json);
         N.checkArgNotNull(targetType, cs.targetType);
 
         final JsonMapper jsonMapper = getJsonMapper(config);
@@ -1703,8 +1795,6 @@ public final class JsonMappers {
             return jsonMapper.readValue(json, targetType);
         } catch (final IOException e) {
             throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(jsonMapper);
         }
     }
 
@@ -1733,6 +1823,7 @@ public final class JsonMappers {
      * @see #fromJson(URL, TypeReference, DeserializationConfig)
      * @see #fromJson(URL, Class)
      */
+    @MayReturnNull
     public static <T> T fromJson(final URL json, final TypeReference<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(json, cs.json);
         N.checkArgNotNull(targetType, cs.targetType);
@@ -1769,6 +1860,7 @@ public final class JsonMappers {
      * @see DeserializationConfig
      * @see #fromJson(URL, TypeReference)
      */
+    @MayReturnNull
     public static <T> T fromJson(final URL json, final TypeReference<? extends T> targetType, final DeserializationConfig config)
             throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(json, cs.json);
@@ -1780,8 +1872,6 @@ public final class JsonMappers {
             return jsonMapper.readValue(is, targetType);
         } catch (final IOException e) {
             throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(jsonMapper);
         }
     }
 
@@ -1801,14 +1891,16 @@ public final class JsonMappers {
      * @param json the DataInput containing JSON content
      * @param targetType TypeReference capturing the generic type information
      * @return the deserialized object; {@code null} if JSON contains "null"
-     * @throws IllegalArgumentException if {@code targetType} is {@code null}.
+     * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}.
      * @throws RuntimeException if reading fails or the JSON is invalid
      * @see TypeReference
      * @see #fromJson(DataInput, TypeReference, DeserializationConfig)
      * @see #fromJson(DataInput, Class)
      * @see DataInput
      */
+    @MayReturnNull
     public static <T> T fromJson(final DataInput json, final TypeReference<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(json, cs.json);
         N.checkArgNotNull(targetType, cs.targetType);
 
         try {
@@ -1838,15 +1930,17 @@ public final class JsonMappers {
      * @param targetType TypeReference capturing the generic type information
      * @param config the custom deserialization configuration; if {@code null}, uses default
      * @return the deserialized object; {@code null} if JSON contains "null"
-     * @throws IllegalArgumentException if {@code targetType} is {@code null}.
+     * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}.
      * @throws RuntimeException if reading fails or the JSON is invalid
      * @see TypeReference
      * @see DeserializationConfig
      * @see #fromJson(DataInput, TypeReference)
      * @see DataInput
      */
+    @MayReturnNull
     public static <T> T fromJson(final DataInput json, final TypeReference<? extends T> targetType, final DeserializationConfig config)
             throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(json, cs.json);
         N.checkArgNotNull(targetType, cs.targetType);
 
         final JsonMapper jsonMapper = getJsonMapper(config);
@@ -1855,8 +1949,6 @@ public final class JsonMappers {
             return jsonMapper.readValue(json, jsonMapper.constructType(targetType));
         } catch (final IOException e) {
             throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            recycle(jsonMapper);
         }
     }
 
@@ -1933,6 +2025,10 @@ public final class JsonMappers {
             JsonMapper mapper = serializationMapperPool.get(config);
             if (mapper == null) {
                 mapper = new JsonMapper();
+                // ObjectMapper.setConfig does not update its _typeFactory field, so apply any custom TypeFactory first.
+                if (config.getTypeFactory() != null) {
+                    mapper.setTypeFactory(config.getTypeFactory());
+                }
                 mapper.setConfig(config);
                 serializationMapperPool.put(config, mapper);
             }
@@ -1950,17 +2046,16 @@ public final class JsonMappers {
             JsonMapper mapper = deserializationMapperPool.get(config);
             if (mapper == null) {
                 mapper = new JsonMapper();
+                // ObjectMapper.setConfig does not update its _typeFactory field, so apply any custom TypeFactory first.
+                if (config.getTypeFactory() != null) {
+                    mapper.setTypeFactory(config.getTypeFactory());
+                }
                 mapper.setConfig(config);
                 deserializationMapperPool.put(config, mapper);
             }
 
             return mapper;
         }
-    }
-
-    private static void recycle(@SuppressWarnings("unused") final JsonMapper mapper) {
-        // Configuration-bound mappers are retained in the bounded caches above. Reconfiguring a
-        // mapper after use is unsafe because Jackson retains serializers and root deserializers.
     }
 
     /**
@@ -2124,9 +2219,12 @@ public final class JsonMappers {
          * @param obj the object to serialize; can be {@code null} (produces {@code "null"})
          * @param output the file to write the JSON to; created or overwritten as needed, but its
          *               parent directory must already exist
+         * @throws IllegalArgumentException if {@code output} is {@code null}
          * @throws RuntimeException if serialization fails or the file cannot be written
          */
-        public void toJson(final Object obj, final File output) throws RuntimeException {
+        public void toJson(final Object obj, final File output) throws IllegalArgumentException, RuntimeException {
+            N.checkArgNotNull(output, cs.output);
+
             try {
                 jsonMapper.writeValue(output, obj);
             } catch (final IOException e) {
@@ -2149,9 +2247,12 @@ public final class JsonMappers {
          *
          * @param obj the object to serialize; can be {@code null} (produces {@code "null"})
          * @param output the output stream to write the JSON to; closed after writing by Jackson's default auto-close behavior
+         * @throws IllegalArgumentException if {@code output} is {@code null}
          * @throws RuntimeException if serialization fails or writing to the stream fails
          */
-        public void toJson(final Object obj, final OutputStream output) throws RuntimeException {
+        public void toJson(final Object obj, final OutputStream output) throws IllegalArgumentException, RuntimeException {
+            N.checkArgNotNull(output, cs.output);
+
             try {
                 jsonMapper.writeValue(output, obj);
             } catch (final IOException e) {
@@ -2176,9 +2277,12 @@ public final class JsonMappers {
          *
          * @param obj the object to serialize; can be {@code null} (produces {@code "null"})
          * @param output the writer to write the JSON to; closed after writing by Jackson's default auto-close behavior
+         * @throws IllegalArgumentException if {@code output} is {@code null}
          * @throws RuntimeException if serialization fails or writing fails
          */
-        public void toJson(final Object obj, final Writer output) throws RuntimeException {
+        public void toJson(final Object obj, final Writer output) throws IllegalArgumentException, RuntimeException {
+            N.checkArgNotNull(output, cs.output);
+
             try {
                 jsonMapper.writeValue(output, obj);
             } catch (final IOException e) {
@@ -2199,10 +2303,13 @@ public final class JsonMappers {
          *
          * @param obj the object to serialize; can be {@code null} (produces {@code "null"})
          * @param output the DataOutput to write the JSON to
+         * @throws IllegalArgumentException if {@code output} is {@code null}
          * @throws RuntimeException if serialization fails or writing fails
          * @see DataOutput
          */
-        public void toJson(final Object obj, final DataOutput output) throws RuntimeException {
+        public void toJson(final Object obj, final DataOutput output) throws IllegalArgumentException, RuntimeException {
+            N.checkArgNotNull(output, cs.output);
+
             try {
                 jsonMapper.writeValue(output, obj);
             } catch (final IOException e) {
@@ -2224,9 +2331,14 @@ public final class JsonMappers {
          * @param json byte array containing JSON data
          * @param targetType the class of the target object
          * @return the deserialized object; {@code null} if JSON contains "null"
+         * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}
          * @throws RuntimeException wrapping any IOException that occurs during deserialization
          */
-        public <T> T fromJson(final byte[] json, final Class<? extends T> targetType) throws RuntimeException {
+        @MayReturnNull
+        public <T> T fromJson(final byte[] json, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+            N.checkArgNotNull(json, cs.json);
+            N.checkArgNotNull(targetType, cs.targetType);
+
             try {
                 return jsonMapper.readValue(json, targetType);
             } catch (final IOException e) {
@@ -2250,13 +2362,15 @@ public final class JsonMappers {
          * @param length the number of bytes to read
          * @param targetType the class of the target object
          * @return the deserialized object; {@code null} if JSON contains "null"
-         * @throws IllegalArgumentException if {@code json} is {@code null} or {@code length} is negative.
+         * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}, or {@code length} is negative.
          * @throws IndexOutOfBoundsException if the requested segment is outside {@code json}
          * @throws RuntimeException wrapping any IOException that occurs during deserialization
          */
+        @MayReturnNull
         public <T> T fromJson(final byte[] json, final int offset, final int length, final Class<? extends T> targetType)
                 throws IllegalArgumentException, IndexOutOfBoundsException, RuntimeException {
             checkByteRange(json, offset, length);
+            N.checkArgNotNull(targetType, cs.targetType);
 
             try {
                 return jsonMapper.readValue(json, offset, length, targetType);
@@ -2279,9 +2393,14 @@ public final class JsonMappers {
          * @param json JSON string to deserialize
          * @param targetType the class of the target object
          * @return the deserialized object; {@code null} if JSON contains "null"
+         * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}
          * @throws RuntimeException wrapping any JsonProcessingException that occurs during deserialization
          */
-        public <T> T fromJson(final String json, final Class<? extends T> targetType) throws RuntimeException {
+        @MayReturnNull
+        public <T> T fromJson(final String json, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+            N.checkArgNotNull(json, cs.json);
+            N.checkArgNotNull(targetType, cs.targetType);
+
             try {
                 return jsonMapper.readValue(json, targetType);
             } catch (final JsonProcessingException e) {
@@ -2303,10 +2422,12 @@ public final class JsonMappers {
          * @param json the file containing JSON data
          * @param targetType the class of the target object
          * @return the deserialized object; {@code null} if JSON contains "null"
-         * @throws IllegalArgumentException if {@code targetType} is {@code null}
+         * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}
          * @throws RuntimeException wrapping any IOException that occurs during file reading or deserialization
          */
+        @MayReturnNull
         public <T> T fromJson(final File json, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+            N.checkArgNotNull(json, cs.json);
             N.checkArgNotNull(targetType, cs.targetType);
 
             try {
@@ -2332,9 +2453,14 @@ public final class JsonMappers {
          * @param json the InputStream containing JSON data; closed after reading by Jackson's default auto-close behavior
          * @param targetType the class of the target object
          * @return the deserialized object; {@code null} if JSON contains "null"
+         * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}
          * @throws RuntimeException wrapping any IOException that occurs during deserialization
          */
-        public <T> T fromJson(final InputStream json, final Class<? extends T> targetType) throws RuntimeException {
+        @MayReturnNull
+        public <T> T fromJson(final InputStream json, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+            N.checkArgNotNull(json, cs.json);
+            N.checkArgNotNull(targetType, cs.targetType);
+
             try {
                 return jsonMapper.readValue(json, targetType);
             } catch (final IOException e) {
@@ -2359,9 +2485,14 @@ public final class JsonMappers {
          * @param json the Reader containing JSON data; closed after reading by Jackson's default auto-close behavior
          * @param targetType the class of the target object
          * @return the deserialized object; {@code null} if JSON contains "null"
+         * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}
          * @throws RuntimeException wrapping any IOException that occurs during deserialization
          */
-        public <T> T fromJson(final Reader json, final Class<? extends T> targetType) throws RuntimeException {
+        @MayReturnNull
+        public <T> T fromJson(final Reader json, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+            N.checkArgNotNull(json, cs.json);
+            N.checkArgNotNull(targetType, cs.targetType);
+
             try {
                 return jsonMapper.readValue(json, targetType);
             } catch (final IOException e) {
@@ -2386,6 +2517,7 @@ public final class JsonMappers {
          * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}.
          * @throws RuntimeException if opening, reading, or closing the URL stream fails, or its JSON cannot be deserialized to {@code targetType}
          */
+        @MayReturnNull
         public <T> T fromJson(final URL json, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
             N.checkArgNotNull(json, cs.json);
             N.checkArgNotNull(targetType, cs.targetType);
@@ -2411,10 +2543,15 @@ public final class JsonMappers {
          * @param json the DataInput containing JSON data
          * @param targetType the class of the target object
          * @return the deserialized object; {@code null} if JSON contains "null"
+         * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}
          * @throws RuntimeException wrapping any IOException that occurs during deserialization
          * @see DataInput
          */
-        public <T> T fromJson(final DataInput json, final Class<? extends T> targetType) throws RuntimeException {
+        @MayReturnNull
+        public <T> T fromJson(final DataInput json, final Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+            N.checkArgNotNull(json, cs.json);
+            N.checkArgNotNull(targetType, cs.targetType);
+
             try {
                 return jsonMapper.readValue(json, targetType);
             } catch (final IOException e) {
@@ -2437,11 +2574,13 @@ public final class JsonMappers {
          * @param json byte array containing JSON data
          * @param targetType TypeReference describing the target type
          * @return the deserialized object; {@code null} if JSON contains "null"
-         * @throws IllegalArgumentException if {@code targetType} is {@code null}.
+         * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}.
          * @throws RuntimeException wrapping any IOException that occurs during deserialization
          * @see TypeReference
          */
+        @MayReturnNull
         public <T> T fromJson(final byte[] json, final TypeReference<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+            N.checkArgNotNull(json, cs.json);
             N.checkArgNotNull(targetType, cs.targetType);
 
             try {
@@ -2475,6 +2614,7 @@ public final class JsonMappers {
          * @throws RuntimeException wrapping any IOException that occurs during deserialization
          * @see TypeReference
          */
+        @MayReturnNull
         public <T> T fromJson(final byte[] json, final int offset, final int length, final TypeReference<? extends T> targetType)
                 throws IllegalArgumentException, IndexOutOfBoundsException, RuntimeException {
             checkByteRange(json, offset, length);
@@ -2507,11 +2647,13 @@ public final class JsonMappers {
          * @param json JSON string to deserialize
          * @param targetType TypeReference describing the target type, can be Bean/Array/Collection/Map
          * @return the deserialized object; {@code null} if JSON contains "null"
-         * @throws IllegalArgumentException if {@code targetType} is {@code null}.
+         * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}.
          * @throws RuntimeException wrapping any IOException that occurs during deserialization
          * @see TypeReference
          */
+        @MayReturnNull
         public <T> T fromJson(final String json, final TypeReference<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+            N.checkArgNotNull(json, cs.json);
             N.checkArgNotNull(targetType, cs.targetType);
 
             try {
@@ -2536,11 +2678,13 @@ public final class JsonMappers {
          * @param json the file containing JSON data
          * @param targetType TypeReference describing the target type, can be Bean/Array/Collection/Map
          * @return the deserialized object; {@code null} if JSON contains "null"
-         * @throws IllegalArgumentException if {@code targetType} is {@code null}.
+         * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}.
          * @throws RuntimeException wrapping any IOException that occurs during file reading or deserialization
          * @see TypeReference
          */
+        @MayReturnNull
         public <T> T fromJson(final File json, final TypeReference<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+            N.checkArgNotNull(json, cs.json);
             N.checkArgNotNull(targetType, cs.targetType);
 
             try {
@@ -2568,11 +2712,13 @@ public final class JsonMappers {
          * @param json the InputStream containing JSON data; closed after reading by Jackson's default auto-close behavior
          * @param targetType TypeReference describing the target type, can be Bean/Array/Collection/Map
          * @return the deserialized object; {@code null} if JSON contains "null"
-         * @throws IllegalArgumentException if {@code targetType} is {@code null}.
+         * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}.
          * @throws RuntimeException wrapping any IOException that occurs during deserialization
          * @see TypeReference
          */
+        @MayReturnNull
         public <T> T fromJson(final InputStream json, final TypeReference<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+            N.checkArgNotNull(json, cs.json);
             N.checkArgNotNull(targetType, cs.targetType);
 
             try {
@@ -2599,11 +2745,13 @@ public final class JsonMappers {
          * @param json the Reader containing JSON data; closed after reading by Jackson's default auto-close behavior
          * @param targetType TypeReference describing the target type, can be Bean/Array/Collection/Map
          * @return the deserialized object; {@code null} if JSON contains "null"
-         * @throws IllegalArgumentException if {@code targetType} is {@code null}.
+         * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}.
          * @throws RuntimeException wrapping any IOException that occurs during deserialization
          * @see TypeReference
          */
+        @MayReturnNull
         public <T> T fromJson(final Reader json, final TypeReference<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+            N.checkArgNotNull(json, cs.json);
             N.checkArgNotNull(targetType, cs.targetType);
 
             try {
@@ -2632,6 +2780,7 @@ public final class JsonMappers {
          * @throws RuntimeException if opening, reading, or closing the URL stream fails, or its JSON cannot be deserialized to {@code targetType}
          * @see TypeReference
          */
+        @MayReturnNull
         public <T> T fromJson(final URL json, final TypeReference<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
             N.checkArgNotNull(json, cs.json);
             N.checkArgNotNull(targetType, cs.targetType);
@@ -2658,12 +2807,14 @@ public final class JsonMappers {
          * @param json the DataInput containing JSON data
          * @param targetType TypeReference describing the target type
          * @return the deserialized object; {@code null} if JSON contains "null"
-         * @throws IllegalArgumentException if {@code targetType} is {@code null}.
+         * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}.
          * @throws RuntimeException wrapping any IOException that occurs during deserialization
          * @see TypeReference
          * @see DataInput
          */
+        @MayReturnNull
         public <T> T fromJson(final DataInput json, final TypeReference<? extends T> targetType) throws IllegalArgumentException, RuntimeException {
+            N.checkArgNotNull(json, cs.json);
             N.checkArgNotNull(targetType, cs.targetType);
 
             try {

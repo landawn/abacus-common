@@ -272,7 +272,7 @@ public abstract class Observer<T> {
                         dispatcher.onError(error);
                     }
                 }
-            } catch (final RuntimeException | Error failure) {
+            } catch (final Throwable failure) {
                 abortSubscription(failure);
                 throw failure;
             } finally {
@@ -282,7 +282,7 @@ public abstract class Observer<T> {
                     }
                     terminationActions.clear();
                     cancelScheduledFutures();
-                } catch (final RuntimeException | Error failure) {
+                } catch (final Throwable failure) {
                     abortSubscription(failure);
                     throw failure;
                 }
@@ -327,7 +327,7 @@ public abstract class Observer<T> {
     private void startSource(final Runnable submission) {
         try {
             submission.run();
-        } catch (final RuntimeException | Error failure) {
+        } catch (final Throwable failure) {
             abortSubscription(failure);
             throw failure;
         }
@@ -525,12 +525,14 @@ public abstract class Observer<T> {
      * @throws IllegalStateException if this stage is stale or the pipeline has already been subscribed
      * @throws IllegalArgumentException if {@code action} is {@code null}
      */
-    protected final synchronized void addSubscriptionAction(final Runnable action) throws IllegalStateException, IllegalArgumentException {
-        N.checkState(
-                pipelineOwner.currentStage == this
-                        || (pipelineOwner.currentStage != null && pipelineOwner.subscriptionDelegate.get() == pipelineOwner.currentStage),
-                "This Observer stage was replaced");
-        addSubscriptionActionInternal(action);
+    protected final void addSubscriptionAction(final Runnable action) throws IllegalStateException, IllegalArgumentException {
+        synchronized (pipelineOwner) {
+            N.checkState(
+                    pipelineOwner.currentStage == this
+                            || (pipelineOwner.currentStage != null && pipelineOwner.subscriptionDelegate.get() == pipelineOwner.currentStage),
+                    "This Observer stage was replaced");
+            pipelineOwner.addSubscriptionActionInternal(action);
+        }
     }
 
     /**
@@ -561,7 +563,7 @@ public abstract class Observer<T> {
                     }
                 }
             }
-        } catch (final RuntimeException | Error e) {
+        } catch (final Throwable e) {
             abortSubscription(e);
             throw e;
         }
@@ -948,6 +950,9 @@ public abstract class Observer<T> {
                     try {
                         downDispatcher.onNext(pending);
                     } catch (final Exception e) {
+                        if (terminalDelivered) {
+                            throw ExceptionUtil.toRuntimeException(e, true);
+                        }
                         super.onError(e);
                         return;
                     }
@@ -983,6 +988,9 @@ public abstract class Observer<T> {
                 }
 
                 if (failure != null) {
+                    if (terminalDelivered) {
+                        throw ExceptionUtil.toRuntimeException(failure, true);
+                    }
                     super.onError(failure);
                 }
             }
@@ -1033,7 +1041,7 @@ public abstract class Observer<T> {
      * <p>Accepted items and terminal signals are delivered in reservation order by one drain, outside the
      * throttle state monitor. Reentrant or concurrent signals are queued behind the current callback; under
      * contention, a queued item runs on the active drain's thread rather than necessarily its producer's
-     * thread, and its producer may return before delivery. A {@code RuntimeException} from a nonterminal
+     * thread, and its producer may return before delivery. An {@code Exception} from a nonterminal
      * downstream callback discards queued signals and is sent to {@code onError}. An {@code Error}, or an
      * exception from a terminal callback, propagates on the drain thread. These rules apply when throttling
      * is enabled; a zero interval leaves the pipeline unchanged.</p>
@@ -1073,7 +1081,7 @@ public abstract class Observer<T> {
      *
      * <p>Delivery follows the same ordered-drain, callback-thread and failure rules as
      * {@link #throttleFirst(long)}: callbacks run outside the throttle state monitor, queued signals may
-     * run on another producer's active drain thread, and nonterminal callback {@code RuntimeException}s
+     * run on another producer's active drain thread, and nonterminal callback {@code Exception}s
      * are routed to {@code onError}. Terminal callback failures and {@code Error}s propagate on that thread.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -1114,9 +1122,15 @@ public abstract class Observer<T> {
             private long lastEmissionTime;
             private boolean hasEmitted;
             private boolean terminated;
+            private volatile boolean failed;
             private boolean draining;
             private final ArrayDeque<Runnable> signals = new ArrayDeque<>();
             private Runnable terminalSignal;
+
+            @Override
+            boolean isLimitReached() {
+                return failed || super.isLimitReached();
+            }
 
             @Override
             public void onNext(final Object param) {
@@ -1179,20 +1193,36 @@ public abstract class Observer<T> {
                     }
                     try {
                         signal.run();
-                    } catch (final RuntimeException | Error failure) {
+                    } catch (final Error fatal) {
                         synchronized (holder) {
-                            // Fail the current drain permanently before notifying downstream. Accepted items
-                            // and a queued terminal signal must not follow a failed onNext callback.
                             signals.clear();
                             draining = false;
                             terminated = true;
+                            failed = true;
+                            hasMore = false;
+                        }
+                        throw fatal;
+                    } catch (final Exception exception) {
+                        synchronized (holder) {
+                            // Fail the current drain permanently before notifying downstream. Accepted items
+                            // and a queued terminal signal must not follow a failed onNext callback, including
+                            // when a downstream callback sneaky-throws a checked Exception.
+                            signals.clear();
+                            draining = false;
+                            terminated = true;
+                            failed = true;
+                            hasMore = false;
                         }
                         // A terminal callback's own failure must propagate, never trigger a second onError.
-                        if (failure instanceof RuntimeException exception && signal != terminalSignal) {
+                        // Review 2026-11-26 (B14): that includes a terminal callback that already ran further
+                        // downstream - e.g. the user's onError throwing inside a second throttleFirst stage. Without the
+                        // terminalDelivered check this stage routed that failure to onError, where the already
+                        // terminated downstream dropped it; debounce/throttleLast/buffer already check it the same way.
+                        if (signal != terminalSignal && !terminalDelivered) {
                             super.onError(exception);
                             return;
                         }
-                        throw failure;
+                        throw ExceptionUtil.toRuntimeException(exception, true);
                     }
                 }
             }
@@ -1353,6 +1383,9 @@ public abstract class Observer<T> {
                 }
 
                 if (failure != null) {
+                    if (terminalDelivered) {
+                        throw ExceptionUtil.toRuntimeException(failure, true);
+                    }
                     super.onError(failure);
                 }
             }
@@ -1596,7 +1629,7 @@ public abstract class Observer<T> {
 
                 @Override
                 public void onNext(final Object param) {
-                    if (downDispatcher != null && counter.getAndUpdate(count -> count < n ? count + 1 : count) >= n) {
+                    if (downDispatcher != null && (counter.get() >= n || counter.getAndUpdate(count -> count < n ? count + 1 : count) >= n)) {
                         downDispatcher.onNext(param);
                     }
                 }
@@ -1637,6 +1670,20 @@ public abstract class Observer<T> {
 
         if (maxSize == 0) {
             hasMore = false;
+            // hasMore = false alone only stops sources that poll the flag. Nothing used to be appended here, so an
+            // item pushed straight into the dispatcher chain (custom sources) still flowed downstream past
+            // limit(0). This dispatcher swallows every item and reports the limit as reached.
+            dispatcher.append(new Dispatcher<>() {
+                @Override
+                boolean isLimitReached() {
+                    return true;
+                }
+
+                @Override
+                public void onNext(final Object param) {
+                    hasMore = false;
+                }
+            });
             return this;
         }
 
@@ -1698,15 +1745,49 @@ public abstract class Observer<T> {
             private Set<T> set = N.newHashSet();
 
             {
-                // Terminal cleanup holds eventGate, after the last delivery has finished using the set.
-                terminationActions.add(() -> set = null);
+                // Guard set cleanup against concurrent custom-source onNext calls that do not hold eventGate.
+                terminationActions.add(() -> {
+                    synchronized (holder) {
+                        set = null;
+                    }
+                });
             }
 
             @Override
             public void onNext(final Object param) {
-                if (downDispatcher != null && set.add((T) param)) {
+                if (downDispatcher == null) {
+                    return;
+                }
+
+                final boolean added;
+                synchronized (holder) {
+                    if (set == null) {
+                        return;
+                    }
+                    added = set.add((T) param);
+                }
+
+                if (added) {
                     downDispatcher.onNext(param);
                 }
+            }
+
+            @Override
+            public void onError(final Exception error) {
+                synchronized (holder) {
+                    set = null;
+                }
+
+                super.onError(error);
+            }
+
+            @Override
+            public void onComplete() {
+                synchronized (holder) {
+                    set = null;
+                }
+
+                super.onComplete();
             }
         });
 
@@ -1744,18 +1825,53 @@ public abstract class Observer<T> {
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
 
         dispatcher.append(new Dispatcher<>() {
-            private Set<Object> set = N.newHashSet();
+            private volatile Set<Object> set = N.newHashSet();
 
             {
                 // Release the backing table as well as its keys when this single-use pipeline finishes.
-                terminationActions.add(() -> set = null);
+                terminationActions.add(() -> {
+                    synchronized (holder) {
+                        set = null;
+                    }
+                });
             }
 
             @Override
             public void onNext(final Object param) {
-                if (downDispatcher != null && set.add(keyExtractor.apply((T) param))) { // onError if keyExtractor.apply throws exception?
+                if (downDispatcher == null || set == null) {
+                    return;
+                }
+
+                final Object key = keyExtractor.apply((T) param);
+                final boolean added;
+                synchronized (holder) {
+                    if (set == null) {
+                        return;
+                    }
+                    added = set.add(key);
+                }
+
+                if (added) {
                     downDispatcher.onNext(param);
                 }
+            }
+
+            @Override
+            public void onError(final Exception error) {
+                synchronized (holder) {
+                    set = null;
+                }
+
+                super.onError(error);
+            }
+
+            @Override
+            public void onComplete() {
+                synchronized (holder) {
+                    set = null;
+                }
+
+                super.onComplete();
             }
         });
 
@@ -1793,7 +1909,7 @@ public abstract class Observer<T> {
         dispatcher.append(new Dispatcher<>() {
             @Override
             public void onNext(final Object param) {
-                if (downDispatcher != null && filter.test((T) param)) { // onError if filter.test throws exception?
+                if (downDispatcher != null && filter.test((T) param)) {
                     downDispatcher.onNext(param);
                 }
             }
@@ -1836,7 +1952,7 @@ public abstract class Observer<T> {
             @Override
             public void onNext(final Object param) {
                 if (downDispatcher != null) {
-                    downDispatcher.onNext(mapper.apply((T) param)); // onError if map.apply throws exception?
+                    downDispatcher.onNext(mapper.apply((T) param));
                 }
             }
         });
@@ -1883,13 +1999,13 @@ public abstract class Observer<T> {
         dispatcher.append(new Dispatcher<>() {
             @Override
             public void onNext(final Object param) {
-                if (downDispatcher != null && !downDispatcher.isLimitReached()) {
+                if (downDispatcher != null && !terminalDelivered && !downDispatcher.isLimitReached()) {
                     final Collection<? extends R> c = mapper.apply((T) param);
 
                     if (N.notEmpty(c)) {
                         final Iterator<? extends R> iter = c.iterator();
 
-                        while (!downDispatcher.isLimitReached() && iter.hasNext()) {
+                        while (!terminalDelivered && !downDispatcher.isLimitReached() && iter.hasNext()) {
                             downDispatcher.onNext(iter.next());
                         }
                     }
@@ -2009,7 +2125,7 @@ public abstract class Observer<T> {
                         final List<T> list = new ArrayList<>(queue);
                         queue.clear();
 
-                        if (downDispatcher != null) {
+                        if (downDispatcher != null && !isLimitReached()) {
                             // Serialize count-triggered delivery with terminal signals.
                             downDispatcher.onNext(list);
                         }
@@ -2036,6 +2152,9 @@ public abstract class Observer<T> {
                     try {
                         downDispatcher.onNext(pending);
                     } catch (final Exception e) {
+                        if (terminalDelivered) {
+                            throw ExceptionUtil.toRuntimeException(e, true);
+                        }
                         super.onError(e);
                         return;
                     }
@@ -2057,7 +2176,7 @@ public abstract class Observer<T> {
                     final List<T> list = new ArrayList<>(queue);
                     queue.clear();
 
-                    if (downDispatcher != null) {
+                    if (downDispatcher != null && !isLimitReached()) {
                         try {
                             // Serialize scheduled delivery with terminal signals.
                             downDispatcher.onNext(list);
@@ -2072,6 +2191,9 @@ public abstract class Observer<T> {
 
                 if (failure != null) {
                     cancelScheduledFuture();
+                    if (terminalDelivered) {
+                        throw ExceptionUtil.toRuntimeException(failure, true);
+                    }
                     super.onError(failure);
                 }
             }
@@ -2263,8 +2385,8 @@ public abstract class Observer<T> {
                     if (fullWindows != null && downDispatcher != null) {
                         // Serialize count-triggered delivery with scheduled and terminal signals.
                         for (final List<T> window : fullWindows) {
-                            // One input may complete several windows; a limit can be reached by the first one.
-                            if (isLimitReached()) {
+                            // One input may complete several windows; a limit or terminal failure can stop delivery early.
+                            if (terminalDelivered || isLimitReached()) {
                                 break;
                             }
                             downDispatcher.onNext(window);
@@ -2291,12 +2413,15 @@ public abstract class Observer<T> {
                 if (downDispatcher != null) {
                     try {
                         for (final List<T> window : pending) {
-                            if (isLimitReached()) {
+                            if (terminalDelivered || isLimitReached()) {
                                 break;
                             }
                             downDispatcher.onNext(window);
                         }
                     } catch (final Exception e) {
+                        if (terminalDelivered) {
+                            throw ExceptionUtil.toRuntimeException(e, true);
+                        }
                         super.onError(e);
                         return;
                     }
@@ -2335,14 +2460,28 @@ public abstract class Observer<T> {
                 Exception failure = null;
 
                 synchronized (windows) {
-                    // Equal contents do not identify the same overlapping window or scheduled callback.
-                    if (terminated || !windows.removeIf(activeWindow -> activeWindow == window)) {
+                    if (terminated) {
                         return;
                     }
 
+                    // Equal contents do not identify the same overlapping window or scheduled callback.
+                    int windowIndex = -1;
+                    for (int i = 0, len = windows.size(); i < len; i++) {
+                        if (windows.get(i) == window) {
+                            windowIndex = i;
+                            break;
+                        }
+                    }
+
+                    if (windowIndex < 0) {
+                        return;
+                    }
+
+                    windows.remove(windowIndex);
+
                     windowFutures.remove(window);
 
-                    if (downDispatcher != null) {
+                    if (downDispatcher != null && !isLimitReached()) {
                         try {
                             // Serialize scheduled delivery with source and terminal signals.
                             downDispatcher.onNext(window);
@@ -2355,6 +2494,9 @@ public abstract class Observer<T> {
                 }
 
                 if (failure != null) {
+                    if (terminalDelivered) {
+                        throw ExceptionUtil.toRuntimeException(failure, true);
+                    }
                     super.onError(failure);
                 }
             }
@@ -2799,7 +2941,7 @@ public abstract class Observer<T> {
                 if (hasMore) {
                     ((Observer<?>) this).publishSourceFuture(schedulerForObserveOp.schedule(task, delay, unit));
                 } else {
-                    asyncExecutor.execute(task);
+                    schedulerForObserveOp.execute(task);
                 }
             });
         }
@@ -2859,7 +3001,7 @@ public abstract class Observer<T> {
 
             ((Observer<?>) this).startSource(() -> {
                 if (!hasMore) {
-                    asyncExecutor.execute(() -> ((Observer<?>) this).finishSubscription(null));
+                    schedulerForObserveOp.execute(() -> ((Observer<?>) this).finishSubscription(null));
                     return;
                 }
                 final AtomicLong value = new AtomicLong();

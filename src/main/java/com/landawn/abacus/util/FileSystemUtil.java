@@ -44,7 +44,7 @@ import java.util.concurrent.TimeUnit;
  * <p>The class works by executing platform-specific commands:</p>
  * <ul>
  * <li>Windows: uses 'dir /a /-c' command</li>
- * <li>Unix/Linux/macOS: uses 'df -k' command</li>
+ * <li>Unix/Linux/macOS/BSD: uses 'df -k' command</li>
  * <li>AIX/HP-UX: uses 'df -kP' command</li>
  * <li>Solaris: uses '/usr/xpg4/bin/df -kP' command</li>
  * </ul>
@@ -103,8 +103,9 @@ final class FileSystemUtil {
             // match
             if (osName.contains("windows")) {
                 os = WINDOWS;
-            } else if (osName.contains("linux") || osName.contains("mpe/ix") || osName.contains("freebsd") || osName.contains("irix")
-                    || osName.contains("digital unix") || osName.contains("unix") || osName.contains("mac os x")) {
+            } else if (osName.contains("linux") || osName.contains("mpe/ix") || osName.contains("freebsd") || osName.contains("openbsd")
+                    || osName.contains("netbsd") || osName.contains("irix") || osName.contains("digital unix") || osName.contains("unix")
+                    || osName.contains("mac os x")) {
                 os = UNIX;
             } else if (osName.contains("sun os") || osName.contains("sunos") || osName.contains("solaris")) {
                 os = POSIX_UNIX;
@@ -135,7 +136,7 @@ final class FileSystemUtil {
      * <p>Platform-specific behavior:</p>
      * <ul>
      * <li>Windows: uses 'dir /a /-c' on the specified path</li>
-     * <li>Unix/Linux/macOS: uses 'df -k' on the specified path</li>
+     * <li>Unix/Linux/macOS/BSD: uses 'df -k' on the specified path</li>
      * <li>AIX/HP-UX: uses 'df -kP' on the specified path</li>
      * <li>Solaris: uses '/usr/xpg4/bin/df -kP' on the specified path</li>
      * </ul>
@@ -157,7 +158,7 @@ final class FileSystemUtil {
      * @param path the path to get free space for, not {@code null}, not empty on Unix
      * @return the amount of free space in kilobytes
      * @throws IllegalArgumentException if {@code path} is {@code null}, is empty on a Unix-like system, or contains
-     *         a null byte or double-quote character on Windows
+     *         a null byte, double-quote, or line-break ({@code '\r'} / {@code '\n'}) character on Windows
      * @throws IllegalStateException if the operating system is not Windows, Unix/Linux/macOS, AIX/HP-UX or Solaris, or the {@code os.name}
      *         system property was unavailable when this class was initialized
      * @throws IOException if a Windows path cannot be normalized, the disk-space command cannot start,
@@ -191,7 +192,7 @@ final class FileSystemUtil {
      * @param timeout the timeout in milliseconds, or 0 or negative for no timeout
      * @return the amount of free space in kilobytes
      * @throws IllegalArgumentException if {@code path} is {@code null}, is empty on a Unix-like system, or contains
-     *         a null byte or double-quote character on Windows
+     *         a null byte, double-quote, or line-break ({@code '\r'} / {@code '\n'}) character on Windows
      * @throws IllegalStateException if the operating system is not Windows, Unix/Linux/macOS, AIX/HP-UX or Solaris, or the {@code os.name}
      *         system property was unavailable when this class was initialized
      * @throws IOException if a Windows path cannot be normalized, the disk-space command cannot start,
@@ -273,7 +274,7 @@ final class FileSystemUtil {
      *  is zero or less; a positive timeout covers both process exit and reading its output
      * @return the amount of free space in kilobytes if {@code kb} is {@code true}; otherwise in bytes on Windows, or in the df command's default block units on Unix
      * @throws IllegalArgumentException if {@code path} is {@code null}, is empty on a Unix-like system, or contains
-     *         a null byte or double-quote character on Windows
+     *         a null byte, double-quote, or line-break ({@code '\r'} / {@code '\n'}) character on Windows
      * @throws IllegalStateException if {@code os} is {@code OTHER} (not Windows, Unix/Linux/macOS, AIX/HP-UX or Solaris)
      *         or {@code INIT_PROBLEM} (the {@code os.name} system property was unavailable when this class was initialized)
      * @throws IOException if a Windows path cannot be normalized, the disk-space command cannot start,
@@ -308,7 +309,7 @@ final class FileSystemUtil {
      * @param timeout the timeout amount in milliseconds or no timeout if the value
      *  is zero or less
      * @return the amount of free disk space in bytes
-     * @throws IllegalArgumentException if {@code path} contains a null byte or double-quote character
+     * @throws IllegalArgumentException if {@code path} contains a null byte, double-quote, or line-break ({@code '\r'} / {@code '\n'}) character
      * @throws IOException if {@code path} cannot be normalized, the command cannot start, its output cannot be read
      *         or parsed as a non-negative long, it exits unsuccessfully, the wait is interrupted, or a positive timeout expires
      */
@@ -319,8 +320,8 @@ final class FileSystemUtil {
             throw new IOException("Invalid path: unable to normalize");
         }
 
-        if (path.indexOf('"') >= 0) {
-            throw new IllegalArgumentException("Path must not contain quote characters: " + path);
+        if (path.indexOf('"') >= 0 || path.indexOf('\r') >= 0 || path.indexOf('\n') >= 0) {
+            throw new IllegalArgumentException("Path must not contain quote or line-break characters: " + path);
         }
 
         // Expand one child-process variable inside quotes. Its value is not recursively expanded by cmd.
@@ -390,13 +391,19 @@ final class FileSystemUtil {
         }
 
         // remove commas and dots in the bytes count
-        final StringBuilder buf = new StringBuilder(line.substring(bytesStart, bytesEnd));
-        for (int k = 0; k < buf.length(); k++) {
-            if (buf.charAt(k) == ',' || buf.charAt(k) == '.') {
-                buf.deleteCharAt(k--);
+        StringBuilder buf = null;
+        for (int k = bytesStart; k < bytesEnd; k++) {
+            final char c = line.charAt(k);
+            if (c == ',' || c == '.') {
+                if (buf == null) {
+                    buf = new StringBuilder(bytesEnd - bytesStart - 1);
+                    buf.append(line, bytesStart, k);
+                }
+            } else if (buf != null) {
+                buf.append(c);
             }
         }
-        return parseBytes(buf.toString(), path);
+        return parseBytes(buf != null ? buf.toString() : line.substring(bytesStart, bytesEnd), path);
     }
 
     //-----------------------------------------------------------------------
@@ -421,17 +428,11 @@ final class FileSystemUtil {
             throw new IllegalArgumentException("Path must not be empty");
         }
 
-        // build and run the 'dir' command
-        String flags = "-";
-        if (kb) {
-            flags += "k";
-        }
-        if (posix) {
-            flags += "P";
-        }
+        // build and run the 'df' command
+        final String flags = kb ? (posix ? "-kP" : "-k") : (posix ? "-P" : null);
         // An absolute operand cannot be mistaken for a df option, even if the supplied name starts with '-'.
         final String operand = new File(path).getAbsolutePath();
-        final String[] cmdAttrs = flags.length() > 1 ? new String[] { DF, flags, operand } : new String[] { DF, operand };
+        final String[] cmdAttrs = flags != null ? new String[] { DF, flags, operand } : new String[] { DF, operand };
 
         // perform the command, asking for up to 3 lines (header, interesting, overflow)
         final List<String> lines = performCommand(cmdAttrs, 3, timeout);
@@ -511,6 +512,12 @@ final class FileSystemUtil {
      * In tail mode, all-blank output is represented by one empty string so the caller can distinguish it from no output.
      * Both output pipes are fully drained in either mode to avoid blocking the subprocess.
      *
+     * @param cmdAttrs the command line parameters
+     * @param max the maximum limit for the lines returned when {@code lastNonBlankLineOnly} is {@code false}
+     * @param timeout the timeout amount in milliseconds, or zero or negative for no timeout
+     * @param environment optional extra environment variables for the child process
+     * @param lastNonBlankLineOnly whether to retain only the final non-blank line
+     * @return the collected normalized output lines
      * @throws IOException if the process cannot start, standard output cannot be read or is empty, the exit status is nonzero, waiting is interrupted, or
      *         the process/output-reader deadline expires
      */
@@ -519,7 +526,7 @@ final class FileSystemUtil {
 
         final long startNanos = System.nanoTime();
         final long timeoutNanos = timeout > 0 ? TimeUnit.MILLISECONDS.toNanos(timeout) : 0;
-        final List<String> lines = new ArrayList<>(20);
+        final List<String> lines = new ArrayList<>(lastNonBlankLineOnly ? 1 : Math.min(Math.max(max, 0), 20));
         Process proc = null;
         InputStream in = null;
         OutputStream out = null;
@@ -545,20 +552,27 @@ final class FileSystemUtil {
             outputGobbler = new Thread(() -> {
                 try (BufferedReader reader = new BufferedReader(IOUtil.newInputStreamReader(outputStream, Charset.defaultCharset()))) {
                     String line;
-
-                    while ((line = reader.readLine()) != null) {
-                        if (lastNonBlankLineOnly) {
-                            final String normalized = line.toLowerCase(Locale.ENGLISH).trim();
-                            // Keep an initial blank marker for freeSpaceWindows' existing all-blank diagnostic.
-                            if (!normalized.isEmpty() || lines.isEmpty()) {
-                                if (lines.isEmpty()) {
-                                    lines.add(normalized);
-                                } else {
-                                    lines.set(0, normalized);
-                                }
+                    if (lastNonBlankLineOnly) {
+                        // Normalize only the final non-blank line instead of lowercasing/trimming every directory entry.
+                        String lastNonBlank = null;
+                        boolean sawAnyLine = false;
+                        while ((line = reader.readLine()) != null) {
+                            sawAnyLine = true;
+                            if (!isTrimEmpty(line)) {
+                                lastNonBlank = line;
                             }
-                        } else if (lines.size() < max) {
-                            lines.add(line.toLowerCase(Locale.ENGLISH).trim());
+                        }
+                        if (lastNonBlank != null) {
+                            lines.add(lastNonBlank.toLowerCase(Locale.ENGLISH).trim());
+                        } else if (sawAnyLine) {
+                            // Keep an initial blank marker for freeSpaceWindows' existing all-blank diagnostic.
+                            lines.add(Strings.EMPTY);
+                        }
+                    } else {
+                        while ((line = reader.readLine()) != null) {
+                            if (lines.size() < max) {
+                                lines.add(line.toLowerCase(Locale.ENGLISH).trim());
+                            }
                         }
                     }
                 } catch (final IOException e) {
@@ -656,7 +670,23 @@ final class FileSystemUtil {
         }
     }
 
+    private static boolean isTrimEmpty(final String s) {
+        for (int i = 0, len = s.length(); i < len; i++) {
+            if (s.charAt(i) > ' ') {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /**
+     * Joins a stream-draining thread within the remaining command deadline.
+     *
+     * @param gobbler the thread to join
+     * @param startNanos the command start timestamp in nanoseconds
+     * @param timeoutNanos the command timeout budget in nanoseconds
+     * @param timeout the command timeout in milliseconds
+     * @param cmdAttrs the command line parameters for timeout diagnostics
      * @throws InterruptedException if the calling thread is interrupted while joining {@code gobbler}
      * @throws IOException if {@code gobbler} remains alive after the positive command timeout expires
      */

@@ -14,6 +14,7 @@
 
 package com.landawn.abacus.parser;
 
+import java.io.CharConversionException;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -26,6 +27,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
@@ -52,8 +54,6 @@ import com.landawn.abacus.annotation.JsonXmlConfig;
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.exception.UncheckedException;
 import com.landawn.abacus.exception.UncheckedIOException;
-import com.landawn.abacus.logging.Logger;
-import com.landawn.abacus.logging.LoggerFactory;
 import com.landawn.abacus.parser.ParserUtil.PropInfo;
 import com.landawn.abacus.parser.ParserUtil.XmlEmbeddedJsonConfig;
 import com.landawn.abacus.type.ObjectType;
@@ -67,7 +67,9 @@ import com.landawn.abacus.util.BufferedXmlWriter;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.IOUtil;
+import com.landawn.abacus.util.IdentityHashSet;
 import com.landawn.abacus.util.Indexed;
+import com.landawn.abacus.util.MutableChar;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.NamingPolicy;
 import com.landawn.abacus.util.Objectory;
@@ -110,8 +112,6 @@ import com.landawn.abacus.util.u;
  * @see XmlDeserConfig
  */
 abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserConfig> implements XmlParser {
-
-    private static final Logger logger = LoggerFactory.getLogger(AbstractXmlParser.class);
 
     /**
      * Former process-wide switch, retained as an internal name for compatibility tests. It no longer
@@ -166,9 +166,15 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
         // These library values have intrinsic short names in the XML writer. Both spellings also remain
         // available to explicitly restricted parsers, independently of application type registrations.
         for (final String name : List.of("BooleanList", "CharList", "ByteList", "ShortList", "IntList", "LongList", "FloatList", "DoubleList", "MutableBoolean",
-                "MutableChar", "MutableByte", "MutableShort", "MutableInt", "MutableLong", "MutableFloat", "MutableDouble")) {
+                "MutableChar", "MutableByte", "MutableShort", "MutableInt", "MutableLong", "MutableFloat", "MutableDouble", "Holder")) {
             result.add(name);
             result.add("com.landawn.abacus.util." + name);
+        }
+
+        for (final String name : List.of("Nullable", "OptionalBoolean", "OptionalChar", "OptionalByte", "OptionalShort", "OptionalFloat")) {
+            result.add(name);
+            result.add("com.landawn.abacus.util.u." + name);
+            result.add("com.landawn.abacus.util.u$" + name);
         }
 
         // Collection writers preserve runtime type names. Discover the exact JDK classes from trusted
@@ -292,19 +298,23 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
             // An enum constant's class resolves to its declaring enum. Approve that resolved class,
             // while retaining only the supplied class's names as permitted document spellings below.
             resolvedClasses.add(type.javaType());
-            approved.put(cls.getName(), type);
+            putApprovedXmlType(approved, cls.getName(), type);
             if (cls.getCanonicalName() != null) {
-                approved.put(cls.getCanonicalName(), type);
+                putApprovedXmlType(approved, cls.getCanonicalName(), type);
             }
             if (cls.getSimpleName().equals(type.name())) {
-                final Type<?> previous = approved.putIfAbsent(type.name(), type);
-                N.checkArgument(previous == null || previous.javaType() == cls, "Ambiguous approved XML type name: " + type.name());
+                putApprovedXmlType(approved, type.name(), type);
             }
         }
         approvedXmlTypes = Map.copyOf(approved);
         approvedXmlClasses = Set.copyOf(resolvedClasses);
         defaultXmlSerConfig = xsc != null ? xsc : new XmlSerConfig();
         defaultXmlDeserConfig = xdc != null ? xdc : new XmlDeserConfig();
+    }
+
+    private static void putApprovedXmlType(final Map<String, Type<?>> approved, final String name, final Type<?> type) {
+        final Type<?> previous = approved.putIfAbsent(name, type);
+        N.checkArgument(previous == null || previous.javaType() == type.javaType(), "Ambiguous approved XML type name: " + name);
     }
 
     /**
@@ -489,7 +499,17 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
     // failure (UncheckedIOException, whose cause is the IOException) and anything else are rethrown unchanged.
     static XMLStreamReader createFilteredXMLStreamReader(final Reader br, final StreamFilter filter) {
         try {
-            return XmlUtil.createFilteredStreamReader(XmlUtil.createXMLStreamReader(br), filter);
+            final XMLStreamReader reader = XmlUtil.createXMLStreamReader(br);
+            try {
+                return XmlUtil.createFilteredStreamReader(reader, filter);
+            } catch (final Throwable t) {
+                try {
+                    reader.close();
+                } catch (final Throwable suppressed) {
+                    t.addSuppressed(suppressed);
+                }
+                throw t;
+            }
         } catch (final UncheckedException e) {
             throw streamReaderCreationFailure(e);
         }
@@ -497,7 +517,17 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
 
     static XMLStreamReader createFilteredXMLStreamReader(final InputStream is, final StreamFilter filter) {
         try {
-            return XmlUtil.createFilteredStreamReader(XmlUtil.createXMLStreamReader(is), filter);
+            final XMLStreamReader reader = XmlUtil.createXMLStreamReader(is);
+            try {
+                return XmlUtil.createFilteredStreamReader(reader, filter);
+            } catch (final Throwable t) {
+                try {
+                    reader.close();
+                } catch (final Throwable suppressed) {
+                    t.addSuppressed(suppressed);
+                }
+                throw t;
+            }
         } catch (final UncheckedException e) {
             throw streamReaderCreationFailure(e);
         }
@@ -505,6 +535,40 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
 
     private static RuntimeException streamReaderCreationFailure(final UncheckedException e) {
         return e.getCause() instanceof final XMLStreamException cause ? new ParsingException(cause) : e;
+    }
+
+    /**
+     * Maps a StAX failure to {@link UncheckedIOException} when an underlying stream or reader {@link IOException}
+     * caused it, keeping {@link CharConversionException} (undecodable byte sequences reported by Xerces) and all
+     * other XML stream errors as {@link ParsingException}.
+     *
+     * @param e the StAX failure
+     * @return the runtime exception to throw
+     */
+    protected static RuntimeException toParsingOrIoException(final XMLStreamException e) {
+        final Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        final List<Throwable> pending = new ArrayList<>(4);
+        visited.add(e);
+        pending.add(e);
+
+        for (int i = 0; i < pending.size(); i++) {
+            final Throwable cur = pending.get(i);
+            if (cur instanceof IOException ioe && !(ioe instanceof CharConversionException)) {
+                return new UncheckedIOException(ioe);
+            }
+            if (cur instanceof XMLStreamException xse) {
+                final Throwable nested = xse.getNestedException();
+                if (nested != null && visited.add(nested)) {
+                    pending.add(nested);
+                }
+            }
+            final Throwable cause = cur.getCause();
+            if (cause != null && visited.add(cause)) {
+                pending.add(cause);
+            }
+        }
+
+        return new ParsingException(e);
     }
 
     // Use only between structural wrappers; scalar readers must retain whitespace events.
@@ -602,7 +666,7 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
         checkXmlText(text, what, null);
     }
 
-    private static void checkXmlText(final CharSequence text, final String what, final String propName) throws ParsingException {
+    static void checkXmlText(final CharSequence text, final String what, final String propName) throws ParsingException {
         if (text == null) {
             return;
         }
@@ -959,8 +1023,8 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
             writer.write(IOUtil.LINE_SEPARATOR_UNIX);
             writer.write(indentation);
         }
+        tag.checkXmlName(config.isTagByPropertyName(), "Class name");
         if (config.isTagByPropertyName()) {
-            tag.checkXmlName(true, "Class name");
             writer.write(config.isWriteTypeInfo() ? tag.namedStartWithType : tag.namedStart);
             writer.write(tag.namedEnd);
         } else {
@@ -1018,19 +1082,35 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
         }
 
         Object scalar = value;
+        IdentityHashSet<Object> visitedHolders = null;
         while (scalar != null) {
-            final Object unwrapped = unwrapOptional(scalar);
-            if (unwrapped == scalar) {
-                break;
+            if (scalar instanceof Holder<?> holder) {
+                if (visitedHolders == null) {
+                    visitedHolders = new IdentityHashSet<>(4);
+                }
+                // Check cycle membership before advancing; a self-referential Holder has holder.value() == scalar.
+                if (!visitedHolders.add(scalar)) {
+                    throw new ParsingException(
+                            "Circular reference detected in Holder while serializing " + what + (propName == null ? "" : " '" + propName + "'"));
+                }
+                scalar = holder.value();
+            } else {
+                final Object unwrapped = unwrapOptional(scalar);
+                if (unwrapped == scalar) {
+                    break;
+                }
+                scalar = unwrapped;
             }
-            scalar = unwrapped;
         }
-        if (scalar instanceof CharSequence) {
-            checkXmlText(scalar.toString(), what, propName);
-        } else if (scalar instanceof Character) {
-            final char ch = (Character) scalar;
+        if (scalar instanceof CharSequence csValue) {
+            checkXmlText(csValue, what, propName);
+        } else if (scalar instanceof Character ch) {
             if (!isXmlCharacter(ch)) {
                 checkXmlText(scalar.toString(), what, propName);
+            }
+        } else if (scalar instanceof MutableChar mc) {
+            if (!isXmlCharacter(mc.value())) {
+                checkXmlText(String.valueOf(mc.value()), what, propName);
             }
         }
         ((Type<Object>) type).serializeTo(bw, value, config);
@@ -1224,7 +1304,7 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
      */
     protected Object getPropValue(final String propName, final Type<?> propType, final PropInfo propInfo, final Node propNode) throws ParsingException {
         // Declared/configured scalar types and null markers do not waive type-attribute approval.
-        return getPropValue(propName, propType, propInfo, propNode, resolvePresentTypeAttribute(XmlUtil.getAttribute(propNode, XmlConstants.TYPE)));
+        return getPropValue(propName, propType, propInfo, propNode, resolvePresentTypeAttribute(XmlUtil.getAttribute(propNode, XmlConstants.TYPE), propType));
     }
 
     /**
@@ -1243,7 +1323,7 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
     static Object getPropValue(final String propName, final Type<?> propType, final PropInfo propInfo, final Node propNode, final Type<?> attributeType)
             throws ParsingException {
         // The null marker wins over any text, as it does in the SAX and StAX readers.
-        final NamedNodeMap attributes = propNode.getAttributes();
+        final NamedNodeMap attributes = propNode.hasAttributes() ? propNode.getAttributes() : null;
 
         if (attributes != null) {
             final Node attributeNode = attributes.getNamedItem(XmlConstants.IS_NULL);
@@ -1285,11 +1365,13 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
         try {
             return type.valueOf(text);
         } catch (final UnsupportedOperationException e) {
-            if (attributeType == null || attributeType.javaType() != type.javaType()) {
+            final Type<?> effectiveType = optionalPayload(type);
+            final Type<?> effectiveAttr = optionalPayload(attributeType);
+            if (effectiveAttr == null || effectiveType == null || effectiveAttr.javaType() != effectiveType.javaType()) {
                 throw e;
             }
 
-            throw new ParsingException("XML type attribute '" + attributeType.name() + "' names " + ClassUtil.getCanonicalClassName(type.javaType())
+            throw new ParsingException("XML type attribute '" + attributeType.name() + "' names " + ClassUtil.getCanonicalClassName(effectiveType.javaType())
                     + ", whose values cannot be read from element text", e);
         }
     }
@@ -1458,7 +1540,7 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
         }
         final Type<?> declared = optionalPayload(declaredSlot);
         final Type<?> declaredElement = declared != null && declared.isCollection() ? declared.elementType() : null;
-        if (declaredElement != null && (declaredElement.isArray() || declaredElement.isCollection())) {
+        if (declaredElement != null && isContainerArgument(declaredElement)) {
             return refinedItemType(declaredElement, payload, configuredElementType);
         }
         return arrayComponentOverride(declaredSlot, payload, configuredElementType);
@@ -1488,8 +1570,9 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
     }
 
     /**
-     * Reads the JSON text of a collection with the element type the reader resolved, through
-     * {@link #readContainerText}, so that the open components nested in that element ({@code List<Object[]>} with a
+     * Reads the JSON text of a collection with the element type the reader resolved via
+     * {@code CompactJsonParser.withConfiguredComponent} and {@link #typeNestedOpenComponents}, so that the open
+     * components nested in that element ({@code List<Object[]>} or {@code List<Map<String, Object[]>>} with a
      * configured {@code Long}) are typed as they are for child elements.
      *
      * @param text the collection's JSON text
@@ -1510,7 +1593,7 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
         // The resolved element is the JSON reader's element configuration (an open element stays open: a configured
         // item's own elements are never typed again); the configured component reaches the open elements nested in
         // the element at parse time (see CompactJsonParser.nestedElementType), as it does for child elements.
-        final Type<?> schema = Type.of(construction.getCanonicalName() + "<" + elementType.name() + ">");
+        final Type<?> schema = Type.of(typeClassName(construction) + "<" + elementType.name() + ">");
         final Type<?> configuredComponent = config != null && config.getElementType() != null && !config.getElementType().isObject()
                 && hasNestedOpenComponent(schema) ? config.getElementType() : null;
         return CompactJsonParser.withConfiguredComponent(configuredComponent, schema,
@@ -1624,7 +1707,8 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
         }
         final Type<?> nested = payload.isArray() || payload.isCollection() ? payload.elementType()
                 : payload.isMap() && payload.parameterTypes().size() == 2 ? payload.parameterTypes().get(1) : null;
-        return nested != null && (nested.isArray() || nested.isCollection()) && hasConfigurableComponent(nested, payload.isCollection());
+        return nested != null && (nested.isArray() || nested.isCollection() || ((payload.isArray() || payload.isCollection()) && nested.isMap()))
+                && hasConfigurableComponent(nested, payload.isCollection());
     }
 
     /**
@@ -1633,8 +1717,11 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
      * pass remains for a configured component below the root (the elements of {@code Object[][]},
      * {@code List<Object[]>} or {@code Map<String, Object[]>}) in a container the reader built without it, converting
      * as the child-element readers convert each scalar child: a JSON-native token becomes the configured type's value
-     * of its text. Elements already of the configured type are left alone. Arrays and lists are updated in place; the
-     * structure and its runtime classes are unchanged.
+     * of its text. Elements already of the configured type are left alone. Arrays and lists are updated in place,
+     * element by element. Any other collection (a set, a queue) is left untouched when no element needs converting;
+     * otherwise it is emptied with {@code clear()} and refilled with {@code addAll} of the typed elements in its
+     * iteration order, so it must be modifiable, and a set may end up smaller if two elements convert to equal
+     * values. The structure and its runtime classes are unchanged.
      *
      * @param value the decoded container, possibly wrapped, possibly {@code null}
      * @param schema the slot schema the text was decoded with
@@ -1678,8 +1765,38 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
                                 iterator.set(typedValue);
                             }
                         }
+                    } else {
+                        // Bug fix: only List elements were typed; the open elements of a Set, Queue or other non-List
+                        // collection kept their JSON-native values. Such a collection has no positional set, so the
+                        // typed elements are gathered in iteration order and, only if at least one element actually
+                        // changed, the collection is refilled through clear() + addAll() (the same instance is kept).
+                        List<Object> converted = null;
+                        int idx = 0;
+                        for (final Object elementValue : collection) {
+                            final Object typedValue = typedComponent(elementValue, component);
+                            if (converted != null) {
+                                converted.add(typedValue);
+                            } else if (typedValue != elementValue) {
+                                converted = new ArrayList<>(collection.size());
+                                int copyIdx = 0;
+                                for (final Object prev : collection) {
+                                    if (copyIdx++ == idx) {
+                                        break;
+                                    }
+                                    converted.add(prev);
+                                }
+                                converted.add(typedValue);
+                            }
+                            idx++;
+                        }
+                        if (converted != null) {
+                            @SuppressWarnings("unchecked")
+                            final Collection<Object> mutable = (Collection<Object>) collection;
+                            mutable.clear();
+                            mutable.addAll(converted);
+                        }
                     }
-                } else if (element.isArray() || element.isOptionalOrNullable()) {
+                } else if (element.isArray() || element.isMap() || element.isOptionalOrNullable()) {
                     // A collection nested in a collection keeps its own element declaration and metadata refinement.
                     for (final Object e : collection) {
                         typeNestedOpenComponents(e, element, component);
@@ -1737,7 +1854,7 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
         if (schema.isOptionalOrNullable() && schema.elementType() != null) {
             final Type<?> payload = schema.elementType();
             final Type<?> replaced = replaceSlotComponent(declaredPayload, payload, component, false);
-            return replaced == payload ? schema : Type.of(schema.javaType().getCanonicalName() + "<" + replaced.name() + ">");
+            return replaced == payload ? schema : Type.of(typeClassName(schema.javaType()) + "<" + replaced.name() + ">");
         }
         return replaceSlotComponent(declaredPayload, schema, component, false);
     }
@@ -1776,13 +1893,13 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
         if (schema.isOptionalOrNullable() && schema.elementType() != null) {
             final Type<?> payload = schema.elementType();
             final Type<?> filled = withSlotMapTypes(declared, payload, config);
-            return filled == payload ? schema : Type.of(schema.javaType().getCanonicalName() + "<" + filled.name() + ">");
+            return filled == payload ? schema : Type.of(typeClassName(schema.javaType()) + "<" + filled.name() + ">");
         }
         if (!schema.isMap()) {
             return schema;
         }
         // The filled declaration is refined again by the schema, which then supplies only what is still open.
-        return refineDeclaredSchema(Type.of(declared.javaType().getCanonicalName() + "<" + key.name() + ", " + value.name() + ">"), schema);
+        return refineDeclaredSchema(Type.of(typeClassName(declared.javaType()) + "<" + key.name() + ", " + value.name() + ">"), schema);
     }
 
     /**
@@ -1804,8 +1921,9 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
         if (schema.isCollection() && schema.elementType() != null) {
             final Type<?> declaredElement = declared != null && declared.isCollection() ? declared.elementType() : null;
             final Type<?> element = declaredElement == null || declaredElement.javaType() == Object.class ? component
-                    : declaredElement.isArray() ? replaceSlotComponent(declaredElement, schema.elementType(), component, true) : schema.elementType();
-            return schema.elementType().equals(element) ? schema : Type.of(schema.javaType().getCanonicalName() + "<" + element.name() + ">");
+                    : (declaredElement.isArray() || declaredElement.isMap()) ? replaceSlotComponent(declaredElement, schema.elementType(), component, true)
+                            : schema.elementType();
+            return schema.elementType().equals(element) ? schema : Type.of(typeClassName(schema.javaType()) + "<" + element.name() + ">");
         }
         if (schema.isArray()) {
             // An array keeps its declared runtime class: configuration types its elements at read time (an Object[] of
@@ -1821,7 +1939,7 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
             if ((declaredValue.isArray() || declaredValue.isCollection()) && hasConfigurableComponent(declaredValue, false)) {
                 final Type<?> value = replaceSlotComponent(declaredValue, schema.parameterTypes().get(1), component, true);
                 if (!schema.parameterTypes().get(1).equals(value)) {
-                    return Type.of(schema.javaType().getCanonicalName() + "<" + schema.parameterTypes().get(0).name() + ", " + value.name() + ">");
+                    return Type.of(typeClassName(schema.javaType()) + "<" + schema.parameterTypes().get(0).name() + ", " + value.name() + ">");
                 }
             }
         }
@@ -1882,7 +2000,13 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
             return readCompactJson(json, config, arrayType);
         }
         final Type<?> declaredComponent = arrayType.elementType();
-        if (componentOverride != null && declaredComponent != null && declaredComponent.javaType() != Object.class
+        // Fix (review 2026-11-26): only a configured component is meant for the open elements nested in the items
+        // (Map<String, Object[]>[] under setElementType(Long)). A metadata-refined item (TreeMap<String, Long[]> for a
+        // declared Map<String, Object[]>[]) is still read as a list of that item, as in r148; applying it as the
+        // nested component tried to read each value element as a TreeMap ("Can't parse: 1").
+        final boolean configuredNestedComponent = componentOverride != null && config != null && sameType(componentOverride, config.getElementType())
+                && hasNestedOpenComponent(arrayType);
+        if (componentOverride != null && !configuredNestedComponent && declaredComponent != null && declaredComponent.javaType() != Object.class
                 && !declaredComponent.javaType().isPrimitive() && !declaredComponent.equals(componentOverride)
                 && declaredComponent.javaType().isAssignableFrom(element.javaType())) {
             // A declared reference component refined by metadata (Long for Number[], a specialized map for Map[]): the
@@ -2050,22 +2174,6 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
     }
 
     /**
-     * Returns the type a container's declared argument is read with when the container's refined schema narrows it: an
-     * element or map value declared as an abstract scalar ({@code Number} in {@code List<Number>} or
-     * {@code Map<String, Number>}) adopts the concrete scalar the container's metadata named for it ({@code Long} from
-     * {@code ArrayList<Long>} or {@code HashMap<String, Long>}, see {@link #refineDeclaredSchema}), since it cannot
-     * read the children's text itself; any other declared argument is kept, as before.
-     *
-     * @param declaredArgument the argument of the declared container schema
-     * @param refinedArgument the same argument of the refined container schema, possibly {@code null}
-     * @return the type to read the children with
-     */
-    protected static Type<?> narrowedArgument(final Type<?> declaredArgument, final Type<?> refinedArgument) {
-        return refinedArgument != null && refinedArgument != declaredArgument && adoptsScalarMetadata(declaredArgument, refinedArgument) ? refinedArgument
-                : declaredArgument;
-    }
-
-    /**
      * Returns whether a declared slot that the readers treat as scalar text, a "serializable" scalar or an array or
      * collection of scalars written as compact text, ignores its {@code type} attribute as before: a declared
      * {@code Long} is read as {@code Long} whatever the attribute says. An array or collection whose component is an
@@ -2080,8 +2188,33 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
         return declaredType.isSerializable() && !hasAbstractComponent(declaredType);
     }
 
-    private static boolean hasAbstractComponent(final Type<?> type) {
+    /**
+     * Whether {@code type} (or its {@code Optional}/{@code Nullable} payload) is an array, a collection or a map whose
+     * element - or, for a map, key or value - type is an abstract scalar such as {@code Number}, directly or nested. A {@code type}
+     * attribute on such a slot is honoured even when type information is otherwise ignored, since the declaration alone
+     * cannot read the elements' text.
+     *
+     * @param type the declared slot type, or {@code null}
+     * @return {@code true} if the slot has an abstract component
+     */
+    protected static boolean hasAbstractComponent(final Type<?> type) {
         final Type<?> payload = optionalPayload(type);
+
+        if (payload != null && payload.isMap()) {
+            // Review 2026-11-28: a Map<String, List<Number>> slot is treated like a List<Number> one, so the std DOM/SAX
+            // readers honour its type attribute the way the StAX reader (and every Abacus backend) already did.
+            // A Map<Number, String> (or Map<List<Number>, String>) key is read from text the same way, so its key type counts too.
+            final List<Type<?>> parameterTypes = payload.parameterTypes();
+
+            if (parameterTypes.size() != 2) {
+                return false;
+            }
+
+            final Type<?> keyType = parameterTypes.get(0);
+            final Type<?> valueType = parameterTypes.get(1);
+            return isAbstractScalar(keyType) || hasAbstractComponent(keyType) || isAbstractScalar(valueType) || hasAbstractComponent(valueType);
+        }
+
         if (payload == null || !(payload.isArray() || payload.isCollection())) {
             return false;
         }
@@ -2119,14 +2252,14 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
      * @param nested whether the type is an argument or array component rather than the outer parsing schema
      * @return the refined type, retaining specific declared arguments and usable nested implementations
      */
-    private static Type<?> refineDeclaredSchema(final Type<?> declaredType, final Type<?> metadata, final boolean nested) {
+    static Type<?> refineDeclaredSchema(final Type<?> declaredType, final Type<?> metadata, final boolean nested) {
         if (metadata == null || declaredType == metadata || metadata.javaType() == Object.class) {
             return declaredType;
         }
         if (declaredType.isOptionalOrNullable() && declaredType.elementType() != null) {
             final Type<?> payload = refineDeclaredSchema(declaredType.elementType(),
                     metadata.isOptionalOrNullable() && metadata.elementType() != null ? metadata.elementType() : metadata, nested);
-            return payload == declaredType.elementType() ? declaredType : Type.of(declaredType.javaType().getCanonicalName() + "<" + payload.name() + ">");
+            return payload == declaredType.elementType() ? declaredType : Type.of(typeClassName(declaredType.javaType()) + "<" + payload.name() + ">");
         }
         if (declaredType.isObject()) {
             // Object-like handlers can also describe interfaces. Keep compatibility and mutable-container fallbacks.
@@ -2201,10 +2334,16 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
             namedParameters = TypeAttrParser.parse(constructionType.name()).getTypeParameters();
             if (constructionType != declaredType) {
                 for (int i = 0, size = declaredParameters.size(); i < size; i++) {
-                    final Type<?> named = Type.of(namedParameters[i]);
                     final Type<?> original = constructionType.parameterTypes().get(i);
                     final Type<?> parameter = refined == null ? declaredParameters.get(i) : refined[i];
-                    if (original != named && original.isCollection() && original.elementType().equals(named) && parameter.javaType() != original.javaType()) {
+                    final boolean isWrappedListSlot;
+                    if (namedParameters.length == size) {
+                        final Type<?> named = Type.of(namedParameters[i]);
+                        isWrappedListSlot = original != named && original.isCollection() && original.elementType().equals(named);
+                    } else {
+                        isWrappedListSlot = i == 1 && isListValuedMap(constructionType.javaType()) && original.isCollection();
+                    }
+                    if (isWrappedListSlot && parameter.javaType() != original.javaType()) {
                         // A MultiValueMap can represent List<V> values, but must not change a declared scalar or concrete list slot.
                         constructionType = declaredType;
                         namedParameters = TypeAttrParser.parse(declaredType.name()).getTypeParameters();
@@ -2219,21 +2358,27 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
 
         final String constructionName = constructionType.name();
         final int argumentsStart = constructionName.indexOf('<');
-        int nameLength = argumentsStart + 2 + (declaredParameters.size() - 1) * 2;
+        final int prefixEnd = argumentsStart >= 0 ? argumentsStart : constructionName.length();
+        int nameLength = prefixEnd + 2 + (declaredParameters.size() - 1) * 2;
         for (int i = 0, size = declaredParameters.size(); i < size; i++) {
             nameLength += (refined == null ? declaredParameters.get(i) : refined[i]).name().length();
         }
-        final StringBuilder result = new StringBuilder(nameLength).append(constructionName, 0, argumentsStart).append('<');
+        final StringBuilder result = new StringBuilder(nameLength).append(constructionName, 0, prefixEnd).append('<');
         for (int i = 0, size = declaredParameters.size(); i < size; i++) {
             if (i > 0) {
                 result.append(", ");
             }
             final Type<?> parameter = refined == null ? declaredParameters.get(i) : refined[i];
             if (namedParameters != null) {
-                // MultiValueMap<K,V> exposes Map<K,List<V>> slots. Its name still takes V, not List<V>.
-                final Type<?> named = Type.of(namedParameters[i]);
-                final Type<?> original = constructionType.parameterTypes().get(i);
-                if (original != named && original.isCollection() && original.elementType().equals(named)) {
+                if (namedParameters.length == size) {
+                    // MultiValueMap<K,V> exposes Map<K,List<V>> slots. Its name still takes V, not List<V>.
+                    final Type<?> named = Type.of(namedParameters[i]);
+                    final Type<?> original = constructionType.parameterTypes().get(i);
+                    if (original != named && original.isCollection() && original.elementType().equals(named)) {
+                        result.append(parameter.elementType().name());
+                        continue;
+                    }
+                } else if (i == 1 && isListValuedMap(constructionType.javaType()) && parameter.isCollection() && parameter.elementType() != null) {
                     result.append(parameter.elementType().name());
                     continue;
                 }
@@ -2266,9 +2411,10 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
     }
 
     /**
-     * Creates a new instance of a property class, using type information from an XML node's attributes if needed.
-     * This method attempts to instantiate the property class directly. If instantiation fails or
-     * the property class is abstract, it falls back to the type specified in the node's {@code type} attribute.
+     * Creates a new instance of a property class, preferring a compatible approved {@code type} attribute of the XML
+     * node and falling back to {@code propClass}. The attribute's class is instantiated first when it is assignable to
+     * {@code propClass} (or {@code propClass} is {@code null}); if it is absent, incompatible, or cannot be instantiated,
+     * {@code propClass} is instantiated instead.
      *
      * @param <T> the type of the property instance to create
      * @param propClass the class to instantiate, or {@code null} to use type from the node attribute
@@ -2278,26 +2424,14 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
      */
     @SuppressWarnings("unchecked")
     protected <T> T newPropInstance(final Class<?> propClass, final Node node) throws ParsingException {
-        if ((propClass != null) && !Modifier.isAbstract(propClass.getModifiers())) {
-            try {
-                return (T) N.newInstance(propClass);
-            } catch (final Exception e) {
-                // One line, no stack trace: this method then falls back to the type attribute or retries the class,
-                // which rethrows this failure when nothing else works.
-                if (logger.isWarnEnabled()) {
-                    logger.warn("Failed to new instance by class: " + propClass.getName() + " - " + e);
-                }
-            }
-        }
-
         final Class<?> attributeTypeClass = getAttributeTypeClass(node);
 
         return newPropInstance(propClass, attributeTypeClass);
     }
 
     /**
-     * Creates a new instance of a property class, using type information from XML attributes if needed.
-     * This method attempts to instantiate the property class directly, falling back to type attribute information.
+     * Creates a new instance of a property class, preferring a compatible approved {@code type} attribute from
+     * XML attributes and falling back to {@code propClass}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2313,18 +2447,6 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
      */
     @SuppressWarnings("unchecked")
     protected <T> T newPropInstance(final Class<?> propClass, final Attributes attrs) throws ParsingException {
-        if ((propClass != null) && !Modifier.isAbstract(propClass.getModifiers())) {
-            try {
-                return (T) N.newInstance(propClass);
-            } catch (final Exception e) {
-                // One line, no stack trace: this method then falls back to the type attribute or retries the class,
-                // which rethrows this failure when nothing else works.
-                if (logger.isWarnEnabled()) {
-                    logger.warn("Failed to new instance by class: " + propClass.getName() + " - " + e);
-                }
-            }
-        }
-
         final Class<?> attributeTypeClass = getAttributeTypeClass(attrs);
 
         return newPropInstance(propClass, attributeTypeClass);
@@ -2372,6 +2494,10 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
      * @throws ParsingException if a nonblank type attribute is not allowed
      */
     protected Class<?> getAttributeTypeClass(final Node node) throws ParsingException {
+        if (node == null || !node.hasAttributes()) {
+            return null;
+        }
+
         final String typeAttr = XmlUtil.getAttribute(node, XmlConstants.TYPE);
         final Type<?> type = resolvePresentTypeAttribute(typeAttr);
 
@@ -2429,6 +2555,9 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
         return type == null ? null : type.javaType();
     }
 
+    private static final int MAX_XML_TYPE_ARRAY_DIMENSIONS = 16;
+    private static final int MAX_XML_TYPE_AST_NODES = 32;
+
     /**
      * Resolves an XML type attribute using built-ins and the application classes explicitly approved
      * for this parser. Ordinary factories also accept intrinsic names of already-registered classes,
@@ -2451,15 +2580,32 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
             return null;
         }
 
-        if (isAllowedXmlTypeAttributeName(typeName)) {
+        if (isPlainXmlTypeName(typeName)) {
             final Type<?> approved = approvedXmlTypes.get(typeName);
+            if (approved != null) {
+                return isApprovedResolvedType(approved) ? approved : null;
+            }
+            if (!isAllowedPlainXmlClassName(typeName)) {
+                return null;
+            }
+            try {
+                final Type<?> resolved = Type.of(typeName);
+                return isApprovedResolvedType(resolved) ? resolved : null;
+            } catch (final IllegalArgumentException e) {
+                return null;
+            }
+        }
+
+        final String canonicalTypeName = normalizeAndValidateXmlTypeAttribute(typeName, new int[1], MAX_XML_TYPE_ARRAY_DIMENSIONS);
+        if (canonicalTypeName != null) {
+            final Type<?> approved = approvedXmlTypes.get(canonicalTypeName);
             final Type<?> resolved;
 
             if (approved != null) {
                 resolved = approved;
             } else {
                 try {
-                    resolved = Type.of(typeName);
+                    resolved = Type.of(canonicalTypeName);
                 } catch (final IllegalArgumentException e) {
                     // Allowed class names with arguments their handler cannot take (Map<String>, String(1)) are a
                     // document error like malformed syntax: not allowed, so readers report a ParsingException, not IAE.
@@ -2482,13 +2628,49 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
      * @throws ParsingException if a nonblank attribute is not allowed
      */
     protected final Type<?> resolvePresentTypeAttribute(final String typeAttr) throws ParsingException {
+        return resolvePresentTypeAttribute(typeAttr, null);
+    }
+
+    /**
+     * Resolves a type attribute that was read from XML, allowing an explicitly requested array {@code expectedType}
+     * (including high-dimensional arrays exceeding {@link #MAX_XML_TYPE_ARRAY_DIMENSIONS} that the writers emit with
+     * {@code writeTypeInfo}) to round-trip when its component type is approved, while keeping the 16-dimension DoS cap
+     * for untrusted XML attributes that do not match the caller's declared array type.
+     *
+     * @param typeAttr the decoded attribute value, or {@code null}
+     * @param expectedType the caller-declared target or slot type, or {@code null}
+     * @return the resolved type, or {@code null} when the attribute is absent or blank
+     * @throws ParsingException if a nonblank attribute is not allowed
+     */
+    protected final Type<?> resolvePresentTypeAttribute(final String typeAttr, final Type<?> expectedType) throws ParsingException {
         final Type<?> type = resolveTypeAttribute(typeAttr);
 
-        if (type == null && Strings.isNotBlank(typeAttr)) {
-            throw new ParsingException("XML type attribute is not allowed: " + typeAttr.trim());
+        if (type != null) {
+            return type;
         }
 
-        return type;
+        if (Strings.isNotBlank(typeAttr)) {
+            final String trimmed = typeAttr.trim();
+            final Type<?> unwrappedExpected = expectedType != null && expectedType.isOptionalOrNullable() && expectedType.elementType() != null
+                    ? expectedType.elementType()
+                    : expectedType;
+            if (unwrappedExpected != null && unwrappedExpected.isArray() && matchesExpectedArrayTypeAttribute(trimmed, unwrappedExpected)
+                    && isApprovedResolvedType(unwrappedExpected)) {
+                return unwrappedExpected;
+            }
+
+            throw new ParsingException("XML type attribute is not allowed: " + trimmed);
+        }
+
+        return null;
+    }
+
+    private static boolean matchesExpectedArrayTypeAttribute(final String trimmed, final Type<?> expectedType) {
+        if (trimmed.equals(expectedType.name()) || trimmed.equals(expectedType.xmlName())) {
+            return true;
+        }
+        final Class<?> javaType = expectedType.javaType();
+        return trimmed.equals(javaType.getName()) || trimmed.equals(javaType.getCanonicalName());
     }
 
     // A global alias must not turn an allowed built-in name into permission for an application class.
@@ -2498,9 +2680,10 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
             cls = cls.getComponentType();
         }
         // Check class membership once rather than scanning each approved class's binary/canonical aliases.
-        final boolean allowed = approvedXmlClasses.contains(cls) || SAFE_XML_TYPE_ATTRIBUTE_NAMES.contains(cls.getName())
-                || acceptRegisteredTypes && isRegisteredXmlTypeName(cls.getCanonicalName());
-        if (!allowed) {
+        if (!isApprovedXmlClass(cls)) {
+            return false;
+        }
+        if (type.reflectType() instanceof java.lang.reflect.ParameterizedType pt && !isApprovedOwnerType(pt.getOwnerType())) {
             return false;
         }
         for (final Type<?> parameter : type.parameterTypes()) {
@@ -2511,44 +2694,280 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
         return true;
     }
 
-    private boolean isAllowedXmlTypeAttributeName(String typeName) {
-        int end = typeName.length();
-        while (end >= 2 && typeName.charAt(end - 2) == '[' && typeName.charAt(end - 1) == ']') {
+    private boolean isApprovedXmlClass(final Class<?> cls) {
+        return approvedXmlClasses.contains(cls) || SAFE_XML_TYPE_ATTRIBUTE_NAMES.contains(cls.getName())
+                || acceptRegisteredTypes && (isRegisteredXmlClass(cls, cls.getCanonicalName()) || isRegisteredXmlClass(cls, cls.getName())
+                        || isRegisteredXmlClass(cls, cls.getSimpleName()));
+    }
+
+    private static boolean isRegisteredXmlClass(final Class<?> cls, final String name) {
+        if (name == null) {
+            return false;
+        }
+        final Type<?> registered = TypeFactory.getTypeIfPresent(name);
+        if (registered == null || registered.javaType() != cls) {
+            return false;
+        }
+        return name.equals(cls.getCanonicalName()) || name.equals(cls.getName()) || (name.equals(cls.getSimpleName()) && name.equals(registered.name()));
+    }
+
+    protected final boolean allowsDiscoveredBeanClass(final Class<?> cls) {
+        return acceptRegisteredTypes || isApprovedXmlClass(cls);
+    }
+
+    private boolean isApprovedOwnerType(final java.lang.reflect.Type ownerType) {
+        if (ownerType == null) {
+            return true;
+        }
+        if (ownerType instanceof java.lang.reflect.ParameterizedType pt) {
+            if (pt.getRawType() instanceof Class<?> rawOwner && !isApprovedXmlClass(rawOwner)) {
+                return false;
+            }
+            if (!isApprovedOwnerType(pt.getOwnerType())) {
+                return false;
+            }
+            for (final java.lang.reflect.Type arg : pt.getActualTypeArguments()) {
+                if (!isApprovedReflectionTypeArgument(arg)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private boolean isApprovedReflectionTypeArgument(final java.lang.reflect.Type arg) {
+        if (arg instanceof Class<?> cls) {
+            while (cls.isArray()) {
+                cls = cls.getComponentType();
+            }
+            return isApprovedXmlClass(cls);
+        }
+        if (arg instanceof java.lang.reflect.ParameterizedType pt) {
+            if (!(pt.getRawType() instanceof Class<?> raw) || !isApprovedXmlClass(raw) || !isApprovedOwnerType(pt.getOwnerType())) {
+                return false;
+            }
+            for (final java.lang.reflect.Type nested : pt.getActualTypeArguments()) {
+                if (!isApprovedReflectionTypeArgument(nested)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (arg instanceof java.lang.reflect.GenericArrayType gat) {
+            return isApprovedReflectionTypeArgument(gat.getGenericComponentType());
+        }
+        return false;
+    }
+
+    private static boolean isPlainXmlTypeName(final String typeName) {
+        for (int i = 0, len = typeName.length(); i < len; i++) {
+            final char ch = typeName.charAt(i);
+            if (ch == '<' || ch == '>' || ch == '(' || ch == ')' || ch == '[' || ch == ']' || ch <= ' ') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean isAllowedPlainXmlClassName(final String className) {
+        if (acceptRegisteredTypes && SAFE_XML_TYPE_ATTRIBUTE_NAMES.contains(className)) {
+            final Type<?> registered = TypeFactory.getTypeIfPresent(className);
+            if (registered != null && !SAFE_XML_TYPE_ATTRIBUTE_NAMES.contains(registered.javaType().getName())) {
+                return false;
+            }
+        }
+        return SAFE_XML_TYPE_ATTRIBUTE_NAMES.contains(className) || approvedXmlTypes.containsKey(className)
+                || (acceptRegisteredTypes && isRegisteredXmlTypeName(className));
+    }
+
+    /**
+     * Checks whether {@code typeName} is permitted by the XML type allowlist without imposing an array-dimension cap.
+     */
+    @SuppressWarnings("unused")
+    private boolean isAllowedXmlTypeAttributeName(final String typeName) {
+        return typeName != null && normalizeAndValidateXmlTypeAttribute(typeName, new int[1], Integer.MAX_VALUE) != null;
+    }
+
+    /**
+     * Validates {@code rawTypeName} against the XML type allowlist (including enclosing owner type arguments,
+     * rejecting constructor parameters {@code (...)} and excessive array dimensions) and returns a whitespace-normalized
+     * canonical type string so untrusted padding variants cannot flood {@code TypeFactory.typePool}.
+     */
+    private String normalizeAndValidateXmlTypeAttribute(final String rawTypeName, final int[] nodeCount, final int maxArrayDimensions) {
+        if (++nodeCount[0] > MAX_XML_TYPE_AST_NODES) {
+            return null;
+        }
+
+        final String trimmed = rawTypeName.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+
+        // Only contiguous "[]" suffixes directly attached to the base type are valid (matching XmlUtil and TypeFactory);
+        // whitespace inside brackets ("String[ ]") or before brackets ("String []") is rejected.
+        int end = trimmed.length();
+        int dims = 0;
+        while (end >= 2 && trimmed.charAt(end - 2) == '[' && trimmed.charAt(end - 1) == ']') {
+            if (++dims > maxArrayDimensions) {
+                return null;
+            }
             end -= 2;
         }
-        if (end != typeName.length()) {
-            typeName = typeName.substring(0, end);
+        if (dims > 0 && (end == 0 || Character.isWhitespace(trimmed.charAt(end - 1)))) {
+            return null;
+        }
+
+        final String baseName = dims == 0 ? trimmed : trimmed.substring(0, end);
+        if (baseName.isEmpty()) {
+            return null;
+        }
+
+        // Locate the last top-level owner generic clause (e.g., pkg.Owner<Arg>.Member or
+        // pkg.A<X>.B<Y>.Member<Z>) before TypeAttrParser strips it, then validate and normalize
+        // that prefix once using the shared AST node budget.
+        int angleDepth = 0;
+        int parenDepth = 0;
+        boolean hasParentheses = false;
+        int ownerOpenIdx = -1;
+        int lastOwnerGt = -1;
+        int memberOpen = -1;
+        for (int i = 0, len = baseName.length(); i < len; i++) {
+            final char ch = baseName.charAt(i);
+            if (ch == '(') {
+                if (angleDepth == 0) {
+                    hasParentheses = true;
+                    if (++parenDepth > 1) {
+                        return null;
+                    }
+                }
+            } else if (ch == ')') {
+                if (angleDepth == 0 && --parenDepth < 0) {
+                    return null;
+                }
+            } else if (ch == '<') {
+                if (parenDepth != 0) {
+                    return null;
+                }
+                if (angleDepth++ == 0) {
+                    ownerOpenIdx = i;
+                }
+            } else if (ch == '>') {
+                if (--angleDepth < 0) {
+                    return null;
+                }
+                if (angleDepth == 0) {
+                    int nextNonWs = i + 1;
+                    while (nextNonWs < len && Character.isWhitespace(baseName.charAt(nextNonWs))) {
+                        nextNonWs++;
+                    }
+                    if (nextNonWs < len && baseName.charAt(nextNonWs) != '(') {
+                        // A generic clause followed by '.Member' or '$Member'.
+                        lastOwnerGt = i;
+                    } else {
+                        memberOpen = ownerOpenIdx;
+                    }
+                    ownerOpenIdx = -1;
+                }
+            }
+        }
+        if (angleDepth != 0 || parenDepth != 0 || ownerOpenIdx >= 0) {
+            return null;
+        }
+
+        final String normalizedOwner;
+        if (lastOwnerGt >= 0) {
+            normalizedOwner = normalizeAndValidateXmlTypeAttribute(baseName.substring(0, lastOwnerGt + 1), nodeCount, maxArrayDimensions);
+            if (normalizedOwner == null) {
+                return null;
+            }
+        } else {
+            normalizedOwner = null;
         }
 
         try {
-            final TypeAttrParser typeAttr = TypeAttrParser.parse(typeName);
+            final TypeAttrParser typeAttr = TypeAttrParser.parse(baseName);
+            final String[] ctorParams = typeAttr.getParameters();
+            final String[] typeParams = typeAttr.getTypeParameters();
+            final int firstLt = baseName.indexOf('<');
+            if ((hasParentheses || ctorParams.length > 0) && !(ctorParams.length == 1 && typeParams.length == 0 && firstLt < 0 && dims == 0
+                    && ("NAME".equals(ctorParams[0]) || "ORDINAL".equals(ctorParams[0]) || "CODE".equals(ctorParams[0])))) {
+                return null;
+            }
 
             final String className = typeAttr.getClassName();
+            if (!isAllowedPlainXmlClassName(className)) {
+                return null;
+            }
+            if (ctorParams.length == 1 && !Type.of(className).javaType().isEnum()) {
+                return null;
+            }
 
-            if (acceptRegisteredTypes && SAFE_XML_TYPE_ATTRIBUTE_NAMES.contains(className)) {
-                // Compatibility with registered classes must not let an application alias hijack a built-in name.
-                final Type<?> registered = TypeFactory.getTypeIfPresent(className);
-                if (registered != null && !SAFE_XML_TYPE_ATTRIBUTE_NAMES.contains(registered.javaType().getName())) {
-                    return false;
+            final StringBuilder canonical = new StringBuilder(trimmed.length());
+            // Reuse the already validated/normalized owner generic prefix if present, otherwise use className.
+            if (normalizedOwner != null) {
+                canonical.append(normalizedOwner);
+                if (typeParams.length == 0) {
+                    appendNormalizedMemberSuffix(canonical, baseName, lastOwnerGt + 1, baseName.length());
+                } else {
+                    if (memberOpen <= lastOwnerGt) {
+                        return null;
+                    }
+                    appendNormalizedMemberSuffix(canonical, baseName, lastOwnerGt + 1, memberOpen);
                 }
+            } else {
+                canonical.append(XML_SHORT_TYPE_NAMES.getOrDefault(className, className));
             }
 
-            if (!SAFE_XML_TYPE_ATTRIBUTE_NAMES.contains(className) && !approvedXmlTypes.containsKey(className)
-                    && !(acceptRegisteredTypes && isRegisteredXmlTypeName(className))) {
-                return false;
-            }
-
-            for (final String typeParameter : typeAttr.getTypeParameters()) {
-                if (!isAllowedXmlTypeAttributeName(typeParameter)) {
-                    return false;
+            if (typeParams.length > 0) {
+                canonical.append('<');
+                for (int i = 0; i < typeParams.length; i++) {
+                    if (i > 0) {
+                        canonical.append(", ");
+                    }
+                    final String normalizedParam = normalizeAndValidateXmlTypeAttribute(typeParams[i], nodeCount, maxArrayDimensions);
+                    if (normalizedParam == null) {
+                        return null;
+                    }
+                    canonical.append(normalizedParam);
                 }
+                canonical.append('>');
             }
 
-            return true;
+            if (ctorParams.length == 1) {
+                canonical.append('(').append(ctorParams[0]).append(')');
+            }
+
+            for (int d = 0; d < dims; d++) {
+                canonical.append("[]");
+            }
+
+            return canonical.toString();
         } catch (final IllegalArgumentException e) {
-            return false;
+            return null;
         }
     }
+
+    private static void appendNormalizedMemberSuffix(final StringBuilder sb, final String s, final int from, final int to) {
+        // Strip padding whitespace around '.'/'$' separators in qualified member names so whitespace variants
+        // normalize to a single canonical TypeFactory.typePool key.
+        for (int i = from; i < to; i++) {
+            final char ch = s.charAt(i);
+            if (!Character.isWhitespace(ch)) {
+                sb.append(ch);
+            }
+        }
+    }
+
+    private static final Map<String, String> XML_SHORT_TYPE_NAMES = Map.ofEntries(Map.entry("MonthDay", "java.time.MonthDay"),
+            Map.entry("Period", "java.time.Period"), Map.entry("ZoneId", "java.time.ZoneId"), Map.entry("ZoneOffset", "java.time.ZoneOffset"),
+            Map.entry("Locale", "java.util.Locale"), Map.entry("AtomicReference", "java.util.concurrent.atomic.AtomicReference"),
+            Map.entry("CopyOnWriteArrayList", "java.util.concurrent.CopyOnWriteArrayList"),
+            Map.entry("CopyOnWriteArraySet", "java.util.concurrent.CopyOnWriteArraySet"),
+            Map.entry("PriorityBlockingQueue", "java.util.concurrent.PriorityBlockingQueue"),
+            Map.entry("ConcurrentSkipListSet", "java.util.concurrent.ConcurrentSkipListSet"), Map.entry("Hashtable", "java.util.Hashtable"),
+            Map.entry("WeakHashMap", "java.util.WeakHashMap"), Map.entry("Properties", "java.util.Properties"),
+            Map.entry("ConcurrentNavigableMap", "java.util.concurrent.ConcurrentNavigableMap"),
+            Map.entry("ConcurrentSkipListMap", "java.util.concurrent.ConcurrentSkipListMap"));
 
     private static boolean isRegisteredXmlTypeName(final String name) {
         if (name == null) {
@@ -2667,7 +3086,10 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
                 final Type<?> key = schema.parameterTypes().size() == 2 ? schema.parameterTypes().get(0) : objType;
                 final Type<?> element = effectiveValueType.isCollection() && effectiveValueType.elementType() != null ? effectiveValueType.elementType()
                         : objType;
-                return jsonParser.deserialize(json, jdc, Type.of(construction.getCanonicalName() + "<" + key.name() + ", " + element.name() + ">"));
+                final Type<?> configuredComponent = jdc.getElementType() != null && hasNestedOpenComponent(schema) ? jdc.getElementType() : null;
+                return typeNestedOpenComponents(
+                        jsonParser.deserialize(json, jdc, Type.of(typeClassName(construction) + "<" + key.name() + ", " + element.name() + ">")), schema,
+                        configuredComponent);
             }
         }
         final Type<?> configuredComponent = jdc.getElementType() != null && hasNestedOpenComponent(schema) ? jdc.getElementType() : null;
@@ -2685,16 +3107,19 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
             if (configuredComponent != null) {
                 // A nested open component keeps its declared, open element while the configured type reaches its
                 // innermost elements; the JSON reader's element configuration would type every open level instead.
-                return typeNestedOpenComponents(jsonParser.deserialize(json, jdc, Type.of(construction.getCanonicalName() + "<" + element.name() + ">")),
-                        schema, configuredComponent);
+                return typeNestedOpenComponents(jsonParser.deserialize(json, jdc, Type.of(typeClassName(construction) + "<" + element.name() + ">")), schema,
+                        configuredComponent);
             }
             return jsonParser.deserialize(json, jdc.setElementType(element), construction);
         } else if (schema.isMap()) {
             final List<Type<?>> parameters = schema.parameterTypes();
             if (parameters.size() == 2 && !java.util.EnumMap.class.isAssignableFrom(construction)) {
-                // The schema's arguments type this map's keys and values; the global map types stay in the configuration
-                // for the open arguments of the maps nested inside (CompactJsonParser.nestedMapType), as for child elements.
-                final Type<?> typed = Type.of(construction.getCanonicalName() + "<" + parameters.get(0).name() + ", " + parameters.get(1).name() + ">");
+                // When both schema and construction are list-valued maps (e.g., MultiValueMap<K, V> with LinkedMultiValueMap),
+                // parameters.get(1) is already List<V>; unwrap to V so LinkedMultiValueMap<K, V> does not double-wrap List<List<V>>.
+                final Type<?> valueParam = isListValuedMap(construction) && parameters.get(1).isCollection() && parameters.get(1).elementType() != null
+                        ? parameters.get(1).elementType()
+                        : parameters.get(1);
+                final Type<?> typed = Type.of(typeClassName(construction) + "<" + parameters.get(0).name() + ", " + valueParam.name() + ">");
                 return typeNestedOpenComponents(jsonParser.deserialize(json, jdc, typed), schema, configuredComponent);
             }
             if (parameters.size() == 2) {
@@ -2782,6 +3207,10 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
         if (config.beanInfoForValueTypes != null) {
             jdc.beanInfoForValueTypes = config.beanInfoForValueTypes;
         }
+        jdc.setIgnoreUnmatchedProperty(config.isIgnoreUnmatchedProperty());
+        if (config.ignoredBeanPropNameMap != null && !config.ignoredBeanPropNameMap.isEmpty()) {
+            jdc.ignoredBeanPropNameMap = config.ignoredBeanPropNameMap;
+        }
         return jdc;
     }
 
@@ -2808,7 +3237,7 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
             return configured;
         }
         return declaredValueType.isArray() ? Type.of(configured.name() + "[]")
-                : Type.of(declaredValueType.javaType().getCanonicalName() + "<" + configured.name() + ">");
+                : Type.of(typeClassName(declaredValueType.javaType()) + "<" + configured.name() + ">");
     }
 
     private static boolean isScalarType(final Type<?> type) {
@@ -2848,8 +3277,11 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
                 || containerType.elementType() == null || containerType.elementType() == declaredElement) {
             return declaredElement;
         }
-        if (configuredElementType != null && !configuredElementType.isObject() && (declaredElement.isArray() || declaredElement.isCollection())
+        if (configuredElementType != null && !configuredElementType.isObject() && isContainerArgument(declaredElement)
                 && hasConfigurableComponent(declaredElement, false)) {
+            if (declaredElement.isMap()) {
+                return withSlotComponent(declaredElement, refineDeclaredSchema(declaredElement, containerType.elementType(), true), configuredElementType);
+            }
             // Configuration owns the item's open component: the item keeps its declared, open form (an Object[] of the
             // configured elements), which the nested reader types; metadata may not narrow it to Long[].
             return declaredElement;
@@ -2872,9 +3304,12 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
     protected static Type<?> arrayItemType(final Type<?> declaredSlot, final Type<?> schema, final Type<?> configuredElementType) {
         final Type<?> declaredPayload = optionalPayload(declaredSlot);
         final Type<?> declaredComponent = declaredPayload != null && declaredPayload.isArray() ? declaredPayload.elementType() : null;
-        if (declaredComponent != null && (declaredComponent.isArray() || declaredComponent.isCollection())) {
-            final Type<?> destination = openArrayDestination(declaredSlot, schema, configuredElementType);
-            return destination != null && destination.isArray() ? destination.elementType() : null;
+        if (declaredComponent != null && isContainerArgument(declaredComponent)) {
+            if (declaredComponent.isArray()) {
+                final Type<?> destination = openArrayDestination(declaredSlot, schema, configuredElementType);
+                return destination != null && destination.isArray() ? destination.elementType() : null;
+            }
+            return refinedItemType(declaredComponent, schema, configuredElementType);
         }
         return arrayComponentOverride(declaredSlot, schema, configuredElementType);
     }
@@ -2966,7 +3401,7 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
      * @return the lookup, or {@code null}
      */
     protected static Function<Object, Type<?>> scalarOverrides(final DeserializationConfig<?> config) {
-        return config == null || !config.hasValueTypes() ? null : key -> config.getValueType(N.toString(key));
+        return config == null || !config.hasValueTypes() ? null : key -> key == null ? null : config.getValueType(N.toString(key));
     }
 
     /**
@@ -3192,7 +3627,7 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
             if (declaredValueType.isArray()) {
                 return Type.of(configured.name() + "[]");
             }
-            return declaredValueType.isCollection() ? Type.of(declaredValueType.javaType().getCanonicalName() + "<" + configured.name() + ">") : configured;
+            return declaredValueType.isCollection() ? Type.of(typeClassName(declaredValueType.javaType()) + "<" + configured.name() + ">") : configured;
         }
 
         @Override
@@ -3312,7 +3747,7 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
      *         because it holds a present {@code Nullable} whose value is {@code null}
      * @throws IOException if writing to {@code bw} fails
      */
-    protected void writeEmbeddedJson(final BufferedXmlWriter bw, final Object value, final XmlSerConfig config) throws IOException {
+    protected void writeEmbeddedJson(final BufferedXmlWriter bw, final Object value, final XmlSerConfig config) throws ParsingException, IOException {
         writeEmbeddedJson(bw, value, config, false);
     }
 
@@ -3329,7 +3764,7 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
      *         {@code value} cannot be serialized as JSON under the XML embedding policy
      * @throws IOException if writing to {@code bw} fails
      */
-    protected void writeEmbeddedRawJson(final BufferedXmlWriter bw, final Object value, final XmlSerConfig config) throws IOException {
+    protected void writeEmbeddedRawJson(final BufferedXmlWriter bw, final Object value, final XmlSerConfig config) throws ParsingException, IOException {
         writeEmbeddedJson(bw, value, config, true);
     }
 
@@ -3345,6 +3780,7 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
             if (raw) {
                 writeRawJson(bw, json);
             } else {
+                checkXmlText(json, "Embedded JSON value");
                 strType.serializeTo(bw, json, config);
             }
         } else {
@@ -3362,14 +3798,42 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
         }
 
         if (valueType == null) {
-            jsonParser.serialize(value, getJSC(config), output);
+            try {
+                jsonParser.serialize(value, getJSC(config), output);
+            } catch (final UncheckedIOException e) {
+                if (e.getCause() instanceof IOException ioe) {
+                    throw ioe;
+                }
+                throw e;
+            }
         } else {
             // The wrapper/tuple value writer preserves declared slot types and the XML embedding policy.
             final BufferedJsonWriter jsonWriter = Objectory.createBufferedJsonWriter(output);
+            Throwable primaryFailure = null;
             try {
                 ((Type<Object>) valueType).serializeTo(jsonWriter, value, getJSC(config));
+                jsonWriter.flush();
+            } catch (final Throwable t) {
+                primaryFailure = t;
+                throw t;
             } finally {
-                Objectory.recycle(jsonWriter);
+                // Keep Objectory.recycle(jsonWriter) in finally: moving it out of finally leaks the pooled writer/buffers
+                // on failure without preventing partial output (large payloads already flush once the buffer fills).
+                try {
+                    Objectory.recycle(jsonWriter);
+                } catch (final Throwable recycleFailure) {
+                    if (primaryFailure != null) {
+                        // A writer that throws the same exception instance again during cleanup would make addSuppressed throw
+                        // IllegalArgumentException ("Self-suppression not permitted") instead of the original failure.
+                        if (recycleFailure != primaryFailure) {
+                            primaryFailure.addSuppressed(recycleFailure);
+                        }
+                    } else if (recycleFailure instanceof UncheckedIOException uioe && uioe.getCause() instanceof IOException ioe) {
+                        throw ioe;
+                    } else {
+                        throw recycleFailure;
+                    }
+                }
             }
         }
 
@@ -3448,11 +3912,11 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
                         continue;
                     }
                 } else if (!isJsonEscapedInXml(ch)) {
+                    if (!isXmlCharacter(ch)) {
+                        throw notXmlCharacter(raw ? "JSON raw value" : "Embedded JSON value", ch);
+                    }
                     if (!raw) {
                         continue;
-                    }
-                    if (!isXmlCharacter(ch)) {
-                        throw notXmlCharacter("JSON raw value", ch);
                     }
                     final String replacement = rawJsonEntity(ch);
                     if (replacement == null) {
@@ -3621,7 +4085,7 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
 
         // The common XML settings already match the shared embedding configuration. Avoid
         // cloning it for every scalar collection/property; neither writer mutates it.
-        if (config.getIgnoredPropNames() == null && config.getExclusion() == baseConfig.getExclusion()
+        if (N.isEmpty(config.getIgnoredPropNames()) && config.getExclusion() == baseConfig.getExclusion()
                 && config.isSkipTransientField() == baseConfig.isSkipTransientField() && config.getDateTimeFormat() == baseConfig.getDateTimeFormat()
                 && config.getPropNamingPolicy() == baseConfig.getPropNamingPolicy() && config.isWriteLongAsString() == baseConfig.isWriteLongAsString()
                 && config.isWriteNullStringAsEmpty() == baseConfig.isWriteNullStringAsEmpty()
@@ -3647,6 +4111,11 @@ abstract class AbstractXmlParser extends AbstractParser<XmlSerConfig, XmlDeserCo
                 .setWriteNullNumberAsZero(config.isWriteNullNumberAsZero())
                 .setWriteNullBooleanAsFalse(config.isWriteNullBooleanAsFalse())
                 .setWriteBigDecimalAsPlain(config.isWriteBigDecimalAsPlain());
+    }
+
+    private static String typeClassName(final Class<?> cls) {
+        final String canonical = cls.getCanonicalName();
+        return canonical != null ? canonical : cls.getName();
     }
 
     /**

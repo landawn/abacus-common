@@ -1260,4 +1260,158 @@ public class AbstractLongStreamTest extends TestBase {
         assertEquals(15, sp.left().getSum());
         assertEquals(p.get(), sp.right().get());
     }
+
+    @Test
+    public void testCycledRoundsEndsOnFinalElement() {
+        final LongIterator iter = LongStream.of(LongIterator.of(10L, 20L)).cycled(2).iterator();
+
+        assertEquals(10L, iter.nextLong());
+        assertEquals(20L, iter.nextLong());
+        assertEquals(10L, iter.nextLong());
+        assertEquals(20L, iter.nextLong());
+
+        assertFalse(iter.hasNext());
+        assertThrows(NoSuchElementException.class, iter::nextLong);
+
+        final LongIterator emptyIter = LongStream.of(LongIterator.of(new long[0])).cycled(3).iterator();
+        assertFalse(emptyIter.hasNext());
+    }
+
+    @Test
+    public void testSetOpsCloseStreamOnFailingCollection() {
+        final RuntimeException boom = new RuntimeException("collection boom");
+        final java.util.Collection<Long> failing = new java.util.AbstractCollection<>() {
+            @Override
+            public java.util.Iterator<Long> iterator() {
+                throw boom;
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+        };
+
+        final java.util.concurrent.atomic.AtomicBoolean closed1 = new java.util.concurrent.atomic.AtomicBoolean();
+        final LongStream s1 = createLongStream(10L, 20L).onClose(() -> closed1.set(true));
+        org.junit.jupiter.api.Assertions.assertSame(boom, assertThrows(RuntimeException.class, () -> s1.intersection(failing)));
+        assertTrue(closed1.get());
+        assertTrue(s1.isClosed());
+
+        final java.util.concurrent.atomic.AtomicBoolean closed2 = new java.util.concurrent.atomic.AtomicBoolean();
+        final LongStream s2 = createLongStream(10L, 20L).onClose(() -> closed2.set(true));
+        org.junit.jupiter.api.Assertions.assertSame(boom, assertThrows(RuntimeException.class, () -> s2.difference(failing)));
+        assertTrue(closed2.get());
+        assertTrue(s2.isClosed());
+
+        final java.util.concurrent.atomic.AtomicBoolean closed3 = new java.util.concurrent.atomic.AtomicBoolean();
+        final LongStream s3 = createLongStream(10L, 20L).onClose(() -> closed3.set(true));
+        org.junit.jupiter.api.Assertions.assertSame(boom, assertThrows(RuntimeException.class, () -> s3.symmetricDifference(failing)));
+        assertTrue(closed3.get());
+        assertTrue(s3.isClosed());
+    }
+
+    @Test
+    public void testWave6DelayZeroRotatedZeroSymmetricDifferenceAndMapMultiMidIterationClose() {
+        try (LongStream s = createLongStream(1L, 2L, 3L)) {
+            org.junit.jupiter.api.Assertions.assertSame(s, s.delay(java.time.Duration.ZERO));
+            org.junit.jupiter.api.Assertions.assertSame(s, s.rotated(0));
+        }
+
+        final List<Long> right = Arrays.asList(2L, null, 4L);
+        final java.util.concurrent.atomic.AtomicBoolean parentClosed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        try (LongStream sym = createLongStream(1L, 2L, 0L).onClose(() -> parentClosed.set(true)).symmetricDifference(right)) {
+            final LongIteratorEx it = sym.iteratorEx();
+            assertEquals(1L, it.nextLong());
+            assertEquals(0L, it.nextLong());
+            assertFalse(parentClosed.get());
+            assertEquals(0L, it.nextLong());
+            assertEquals(4L, it.nextLong());
+            assertFalse(it.hasNext());
+        }
+        assertTrue(parentClosed.get());
+
+        // mapMulti mid-iteration close clears buffered elements and halts upstream pulls
+        final java.util.concurrent.atomic.AtomicInteger upstreamPulls = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.atomic.AtomicBoolean mapMultiParentClosed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final LongStream upstream = LongStream.of(new com.landawn.abacus.util.LongIterator() {
+            @Override
+            public boolean hasNext() {
+                return upstreamPulls.get() < 5;
+            }
+
+            @Override
+            public long nextLong() {
+                return upstreamPulls.incrementAndGet();
+            }
+        }).onClose(() -> mapMultiParentClosed.set(true));
+
+        final LongStream mapped = upstream.mapMulti((v, c) -> {
+            c.accept(v);
+            c.accept(v + 10L);
+            c.accept(v + 20L);
+        });
+        final LongIteratorEx iter = mapped.iteratorEx();
+        assertTrue(iter.hasNext());
+        assertEquals(1L, iter.nextLong());
+        assertEquals(1, upstreamPulls.get());
+
+        mapped.close();
+        assertTrue(mapMultiParentClosed.get());
+        assertFalse(iter.hasNext());
+        assertThrows(java.util.NoSuchElementException.class, iter::nextLong);
+        assertEquals(1, upstreamPulls.get());
+    }
+
+    @Test
+    public void testEmptyVarargsPrependAppendAndLongCountMapSetOps() {
+        final LongStream sorted = createLongStream(1L, 2L, 3L).sorted();
+        org.junit.jupiter.api.Assertions.assertSame(sorted, sorted.prepend());
+        org.junit.jupiter.api.Assertions.assertSame(sorted, sorted.prepend((long[]) null));
+        org.junit.jupiter.api.Assertions.assertSame(sorted, sorted.append());
+        org.junit.jupiter.api.Assertions.assertSame(sorted, sorted.append((long[]) null));
+        org.junit.jupiter.api.Assertions.assertSame(sorted, sorted.appendIfEmpty());
+        org.junit.jupiter.api.Assertions.assertSame(sorted, sorted.appendIfEmpty((long[]) null));
+        org.junit.jupiter.api.Assertions.assertSame(sorted, sorted.sorted());
+        assertArrayEquals(new long[] { 1L, 2L, 3L }, sorted.toArray());
+
+        try (LongStream par = createLongStream(1L, 2L).parallel(2)) {
+            org.junit.jupiter.api.Assertions.assertSame(par, par.prepend());
+            org.junit.jupiter.api.Assertions.assertSame(par, par.append());
+            org.junit.jupiter.api.Assertions.assertSame(par, par.appendIfEmpty());
+            assertTrue(par.isParallel());
+        }
+
+        final LongStream closed = createLongStream(1L);
+        closed.close();
+        assertThrows(IllegalStateException.class, () -> closed.prepend());
+        assertThrows(IllegalStateException.class, () -> closed.append());
+        assertThrows(IllegalStateException.class, () -> closed.appendIfEmpty());
+
+        final LongStream diffSorted = createLongStream(1L, 2L, 3L).sorted().difference(Arrays.asList(null, "str", 1, 1.0));
+        org.junit.jupiter.api.Assertions.assertSame(diffSorted, diffSorted.sorted());
+        assertArrayEquals(new long[] { 1L, 2L, 3L }, diffSorted.toArray());
+
+        final java.util.concurrent.atomic.AtomicInteger drained = new java.util.concurrent.atomic.AtomicInteger();
+        assertEquals(0, createLongStream(1L, 2L).peek(v -> drained.incrementAndGet()).intersection(Arrays.asList(null, "str", 1, 1.0)).toArray().length);
+        assertEquals(2, drained.get());
+
+        final com.landawn.abacus.util.Multiset<Long> ms = new com.landawn.abacus.util.Multiset<>(LinkedHashMap.class);
+        ms.add(0L, 2);
+        ms.add(Long.MIN_VALUE, 1);
+        ms.add(null, 1);
+        for (int i = 1; i <= 400; i++) {
+            ms.add(i * 1_000_000_007L, 1);
+        }
+
+        assertArrayEquals(new long[] { 0L, Long.MIN_VALUE, 0L, 200L * 1_000_000_007L },
+                createLongStream(0L, 7L, Long.MIN_VALUE, 0L, 0L, 200L * 1_000_000_007L).intersection(ms).toArray());
+        assertArrayEquals(new long[] { 7L, 0L }, createLongStream(0L, 7L, Long.MIN_VALUE, 0L, 0L, 200L * 1_000_000_007L).difference(ms).toArray());
+
+        final com.landawn.abacus.util.Multiset<Long> symMs = new com.landawn.abacus.util.Multiset<>(LinkedHashMap.class);
+        symMs.add(0L, 2);
+        symMs.add(null, 1);
+        symMs.add(Long.MAX_VALUE, 1);
+        assertArrayEquals(new long[] { -5L, 0L, 0L, Long.MAX_VALUE }, createLongStream(0L, -5L).symmetricDifference(symMs).toArray());
+    }
 }

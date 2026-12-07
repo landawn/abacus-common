@@ -58,7 +58,7 @@ public abstract class AbstractPrimitiveArrayType<T> extends AbstractArrayType<T>
      * </p>
      *
      * @param x the primitive array
-     * @return the hash code of the array
+     * @return the hash code of the array, or {@code 0} if the array is {@code null}
      */
     @Override
     public int deepHashCode(final T x) {
@@ -89,7 +89,7 @@ public abstract class AbstractPrimitiveArrayType<T> extends AbstractArrayType<T>
      * </p>
      *
      * @param x the primitive array
-     * @return the string representation of the array
+     * @return the string representation of the array, or {@code "null"} if the array is {@code null}
      */
     @Override
     public String toString(final T x) {
@@ -108,7 +108,7 @@ public abstract class AbstractPrimitiveArrayType<T> extends AbstractArrayType<T>
      * </p>
      *
      * @param x the primitive array
-     * @return the string representation of the array
+     * @return the string representation of the array, or {@code "null"} if the array is {@code null}
      */
     @Override
     public String deepToString(final T x) {

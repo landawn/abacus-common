@@ -17,11 +17,13 @@
 package com.landawn.abacus.util;
 
 import java.io.Serializable;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
 import java.util.function.ToDoubleFunction;
@@ -477,8 +479,14 @@ public final class Comparators {
      * @see Arrays#compare(Comparable[], Comparable[])
      */
     public static final Comparator<Object[]> OBJECT_ARRAY_COMPARATOR = (a, b) -> {
+        // Keep this shortcut (also in the other array/collection comparators below): it is what makes two nulls equal,
+        // and the same instance is equal without consulting the element comparator, which may reject its elements.
+        if (a == b) {
+            return 0;
+        }
+
         if (a == null) {
-            return b == null ? 0 : -1;
+            return -1;
         } else if (b == null) {
             return 1;
         }
@@ -508,8 +516,12 @@ public final class Comparators {
      */
     @SuppressWarnings("rawtypes")
     public static final Comparator<Collection> COLLECTION_COMPARATOR = (a, b) -> {
+        if (a == b) {
+            return 0;
+        }
+
         if (a == null) {
-            return b == null ? 0 : -1;
+            return -1;
         } else if (b == null) {
             return 1;
         }
@@ -788,6 +800,14 @@ public final class Comparators {
         return NULLS_LAST_OR_ELSE_EQUAL;
     }
 
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private static final Comparator<u.Optional> EMPTIES_FIRST = (a, b) -> a == null || a.isEmpty() ? (b == null || b.isEmpty() ? 0 : -1)
+            : (b == null || b.isEmpty() ? 1 : NATURAL_ORDER.compare(a.get(), b.get()));
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private static final Comparator<u.Optional> EMPTIES_LAST = (a, b) -> a == null || a.isEmpty() ? (b == null || b.isEmpty() ? 0 : 1)
+            : (b == null || b.isEmpty() ? -1 : NATURAL_ORDER.compare(a.get(), b.get()));
+
     /**
      * Returns a comparator for {@link u.Optional} that considers empty optionals to be less than
      * present optionals. When both optionals are present, their values are compared using
@@ -802,13 +822,14 @@ public final class Comparators {
      * // Result: [Optional.empty(), Optional.of("a"), Optional.of("b")]
      * }</pre>
      *
-     * @param <T> the type of the optional value, must extend Comparable
+     * @param <T> the type of the optional value, must be mutually comparable through {@code Comparable<? super T>}
      * @return a comparator that treats empty optionals as less than present optionals
      * @see #emptiesLast()
      * @see #emptiesFirst(Comparator)
      */
+    @SuppressWarnings("unchecked")
     public static <T extends Comparable<? super T>> Comparator<u.Optional<T>> emptiesFirst() {
-        return emptiesFirst(naturalOrder());
+        return (Comparator<u.Optional<T>>) (Comparator<?>) EMPTIES_FIRST;
     }
 
     /**
@@ -831,8 +852,13 @@ public final class Comparators {
      * @return a comparator that treats empty optionals as less than present optionals
      * @throws IllegalArgumentException if {@code comparator} is {@code null}.
      */
+    @SuppressWarnings("unchecked")
     public static <T> Comparator<u.Optional<T>> emptiesFirst(final Comparator<? super T> comparator) throws IllegalArgumentException {
         N.checkArgNotNull(comparator, cs.comparator);
+
+        if (comparator == NATURAL_ORDER) { // NOSONAR
+            return (Comparator<u.Optional<T>>) (Comparator<?>) EMPTIES_FIRST;
+        }
 
         // return Comparators.<u.Optional<T>, T> comparingBy(o -> o.orElse(null), Comparator.nullsFirst(cmp));
 
@@ -853,13 +879,14 @@ public final class Comparators {
      * // Result: [Optional.of(1), Optional.of(2), Optional.empty()]
      * }</pre>
      *
-     * @param <T> the type of the optional value, must extend Comparable
+     * @param <T> the type of the optional value, must be mutually comparable through {@code Comparable<? super T>}
      * @return a comparator that treats empty optionals as greater than present optionals
      * @see #emptiesFirst()
      * @see #emptiesLast(Comparator)
      */
+    @SuppressWarnings("unchecked")
     public static <T extends Comparable<? super T>> Comparator<u.Optional<T>> emptiesLast() {
-        return emptiesLast(naturalOrder());
+        return (Comparator<u.Optional<T>>) (Comparator<?>) EMPTIES_LAST;
     }
 
     /**
@@ -882,8 +909,13 @@ public final class Comparators {
      * @return a comparator that treats empty optionals as greater than present optionals
      * @throws IllegalArgumentException if {@code comparator} is {@code null}.
      */
+    @SuppressWarnings("unchecked")
     public static <T> Comparator<u.Optional<T>> emptiesLast(final Comparator<? super T> comparator) throws IllegalArgumentException {
         N.checkArgNotNull(comparator, cs.comparator);
+
+        if (comparator == NATURAL_ORDER) { // NOSONAR
+            return (Comparator<u.Optional<T>>) (Comparator<?>) EMPTIES_LAST;
+        }
 
         // return Comparators.<u.Optional<T>, T> comparingBy(o -> o.orElse(null), Comparator.nullsLast(cmp));
 
@@ -1013,6 +1045,11 @@ public final class Comparators {
      * Returns a comparator that compares objects by extracting a key using the provided function
      * and comparing the keys with the specified comparator. This provides full control over
      * both the key extraction and the comparison logic.
+     *
+     * <p><b>Note:</b> The key extractor is applied to both objects regardless of whether those objects are
+     * {@code null}. If the objects themselves may be {@code null}, use
+     * {@link #comparingByIfNotNullOrElseNullsFirst(Function, Comparator)} or
+     * {@link #comparingByIfNotNullOrElseNullsLast(Function, Comparator)} instead.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1382,7 +1419,8 @@ public final class Comparators {
 
     /**
      * Returns a comparator that compares objects by extracting a String value using the provided function
-     * and comparing them ignoring case differences. Null values are considered less than {@code non-null} values.
+     * and comparing them ignoring case differences. Null extracted strings are considered less than
+     * {@code non-null} strings.
      *
      * <p><b>Note:</b> The key extractor is applied to both objects regardless of whether those objects are
      * {@code null}; only the extracted strings are compared null-safely. Wrap the result in
@@ -1688,8 +1726,9 @@ public final class Comparators {
      * @param <T> the type of Comparable elements in the arrays
      * @return a comparator that performs lexicographic comparison using natural ordering
      */
+    @SuppressWarnings("unchecked")
     public static <T extends Comparable<? super T>> Comparator<T[]> comparingArray() {
-        return comparingArray(NATURAL_ORDER);
+        return (Comparator<T[]>) (Comparator<?>) OBJECT_ARRAY_COMPARATOR;
     }
 
     /**
@@ -1718,12 +1757,21 @@ public final class Comparators {
      * @return a comparator that performs lexicographic comparison of arrays
      * @throws IllegalArgumentException if {@code comparator} is {@code null}.
      */
+    @SuppressWarnings("unchecked")
     public static <T> Comparator<T[]> comparingArray(final Comparator<? super T> comparator) throws IllegalArgumentException {
         N.checkArgNotNull(comparator, cs.comparator);
 
+        if (comparator == NATURAL_ORDER) { // NOSONAR
+            return (Comparator<T[]>) (Comparator<?>) OBJECT_ARRAY_COMPARATOR;
+        }
+
         return (a, b) -> {
+            if (a == b) {
+                return 0;
+            }
+
             if (a == null) {
-                return b == null ? 0 : -1;
+                return -1;
             } else if (b == null) {
                 return 1;
             }
@@ -1765,8 +1813,9 @@ public final class Comparators {
      * @param <C> the type of Collection containing those elements
      * @return a comparator that performs lexicographic comparison using natural ordering
      */
+    @SuppressWarnings("unchecked")
     public static <T extends Comparable<? super T>, C extends Collection<? extends T>> Comparator<C> comparingCollection() {
-        return comparingCollection(NATURAL_ORDER);
+        return (Comparator<C>) (Comparator<?>) COLLECTION_COMPARATOR;
     }
 
     /**
@@ -1799,20 +1848,30 @@ public final class Comparators {
      * @return a comparator that performs lexicographic comparison of collections
      * @throws IllegalArgumentException if {@code comparator} is {@code null}.
      */
-    public static <T, C extends Collection<T>> Comparator<C> comparingCollection(final Comparator<? super T> comparator) throws IllegalArgumentException {
+    @SuppressWarnings("unchecked")
+    public static <T, C extends Collection<? extends T>> Comparator<C> comparingCollection(final Comparator<? super T> comparator)
+            throws IllegalArgumentException {
         N.checkArgNotNull(comparator, cs.comparator);
 
+        if (comparator == NATURAL_ORDER) { // NOSONAR
+            return (Comparator<C>) (Comparator<?>) COLLECTION_COMPARATOR;
+        }
+
         return (a, b) -> {
+            if (a == b) {
+                return 0;
+            }
+
             if (a == null) {
-                return b == null ? 0 : -1;
+                return -1;
             } else if (b == null) {
                 return 1;
             }
 
             // Driven by the iterators rather than by size(): a collection whose size() disagrees with what
             // its iterator yields must not make this throw NoSuchElementException.
-            final Iterator<T> iterA = a.iterator();
-            final Iterator<T> iterB = b.iterator();
+            final Iterator<? extends T> iterA = a.iterator();
+            final Iterator<? extends T> iterB = b.iterator();
             int result = 0;
 
             while (iterA.hasNext() && iterB.hasNext()) {
@@ -1826,6 +1885,33 @@ public final class Comparators {
             return iterA.hasNext() ? 1 : (iterB.hasNext() ? -1 : 0);
         };
     }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private static final Comparator<Iterable> ITERABLE_COMPARATOR = (a, b) -> {
+        if (a == b) {
+            return 0;
+        }
+
+        if (a == null) {
+            return -1;
+        } else if (b == null) {
+            return 1;
+        }
+
+        final Iterator<Object> iterA = a.iterator();
+        final Iterator<Object> iterB = b.iterator();
+        int result = 0;
+
+        while (iterA.hasNext() && iterB.hasNext()) {
+            result = NATURAL_ORDER.compare(iterA.next(), iterB.next());
+
+            if (result != 0) {
+                return result;
+            }
+        }
+
+        return iterA.hasNext() ? 1 : (iterB.hasNext() ? -1 : 0);
+    };
 
     /**
      * Returns a comparator that compares {@link Iterable} objects containing {@link Comparable}
@@ -1848,8 +1934,9 @@ public final class Comparators {
      * @param <C> the type of Iterable containing those elements
      * @return a comparator that performs lexicographic comparison using natural ordering
      */
+    @SuppressWarnings("unchecked")
     public static <T extends Comparable<? super T>, C extends Iterable<? extends T>> Comparator<C> comparingIterable() {
-        return comparingIterable(NATURAL_ORDER);
+        return (Comparator<C>) (Comparator<?>) ITERABLE_COMPARATOR;
     }
 
     /**
@@ -1886,8 +1973,13 @@ public final class Comparators {
      * @return a comparator that performs lexicographic comparison of iterables
      * @throws IllegalArgumentException if {@code comparator} is {@code null}.
      */
-    public static <T, C extends Iterable<T>> Comparator<C> comparingIterable(final Comparator<? super T> comparator) throws IllegalArgumentException {
+    @SuppressWarnings("unchecked")
+    public static <T, C extends Iterable<? extends T>> Comparator<C> comparingIterable(final Comparator<? super T> comparator) throws IllegalArgumentException {
         N.checkArgNotNull(comparator, cs.comparator);
+
+        if (comparator == NATURAL_ORDER) { // NOSONAR
+            return (Comparator<C>) (Comparator<?>) ITERABLE_COMPARATOR;
+        }
 
         return (a, b) -> {
             if (a == b) {
@@ -1901,8 +1993,8 @@ public final class Comparators {
                 return 1;
             }
 
-            final Iterator<T> iterA = N.iterate(a);
-            final Iterator<T> iterB = N.iterate(b);
+            final Iterator<? extends T> iterA = a.iterator();
+            final Iterator<? extends T> iterB = b.iterator();
             int result = 0;
 
             while (iterA.hasNext() && iterB.hasNext()) {
@@ -1916,6 +2008,31 @@ public final class Comparators {
             return iterA.hasNext() ? 1 : (iterB.hasNext() ? -1 : 0);
         };
     }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private static final Comparator<Iterator> ITERATOR_COMPARATOR = (a, b) -> {
+        if (a == b) {
+            return 0;
+        }
+
+        if (a == null) {
+            return -1;
+        } else if (b == null) {
+            return 1;
+        }
+
+        int result = 0;
+
+        while (a.hasNext() && b.hasNext()) {
+            result = NATURAL_ORDER.compare(a.next(), b.next());
+
+            if (result != 0) {
+                return result;
+            }
+        }
+
+        return a.hasNext() ? 1 : (b.hasNext() ? -1 : 0);
+    };
 
     /**
      * Returns a comparator that compares {@link Iterator} objects containing {@link Comparable}
@@ -1940,8 +2057,9 @@ public final class Comparators {
      * @param <C> the type of Iterator containing those elements
      * @return a comparator that performs lexicographic comparison using natural ordering
      */
+    @SuppressWarnings("unchecked")
     public static <T extends Comparable<? super T>, C extends Iterator<? extends T>> Comparator<C> comparingIterator() {
-        return comparingIterator(NATURAL_ORDER);
+        return (Comparator<C>) (Comparator<?>) ITERATOR_COMPARATOR;
     }
 
     /**
@@ -1978,8 +2096,13 @@ public final class Comparators {
      * @return a comparator that performs lexicographic comparison of iterators
      * @throws IllegalArgumentException if {@code comparator} is {@code null}.
      */
-    public static <T, C extends Iterator<T>> Comparator<C> comparingIterator(final Comparator<? super T> comparator) throws IllegalArgumentException {
+    @SuppressWarnings("unchecked")
+    public static <T, C extends Iterator<? extends T>> Comparator<C> comparingIterator(final Comparator<? super T> comparator) throws IllegalArgumentException {
         N.checkArgNotNull(comparator, cs.comparator);
+
+        if (comparator == NATURAL_ORDER) { // NOSONAR
+            return (Comparator<C>) (Comparator<?>) ITERATOR_COMPARATOR;
+        }
 
         return (a, b) -> {
             if (a == b) {
@@ -2006,6 +2129,33 @@ public final class Comparators {
             return a.hasNext() ? 1 : (b.hasNext() ? -1 : 0);
         };
     }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private static final Comparator<Map> MAP_BY_KEY_COMPARATOR = (a, b) -> {
+        if (a == b) {
+            return 0;
+        }
+
+        if (a == null) {
+            return -1;
+        } else if (b == null) {
+            return 1;
+        }
+
+        final Iterator<Object> iterA = a.keySet().iterator();
+        final Iterator<Object> iterB = b.keySet().iterator();
+        int result = 0;
+
+        while (iterA.hasNext() && iterB.hasNext()) {
+            result = NATURAL_ORDER.compare(iterA.next(), iterB.next());
+
+            if (result != 0) {
+                return result;
+            }
+        }
+
+        return iterA.hasNext() ? 1 : (iterB.hasNext() ? -1 : 0);
+    };
 
     /**
      * Returns a comparator that compares {@link Map} objects by their keys using the natural
@@ -2034,8 +2184,9 @@ public final class Comparators {
      * @param <M> the type of Map with Comparable keys
      * @return a comparator that compares maps by their keys using natural ordering
      */
+    @SuppressWarnings("unchecked")
     public static <K extends Comparable<? super K>, M extends Map<? extends K, ?>> Comparator<M> comparingMapByKey() {
-        return comparingMapByKey(NATURAL_ORDER);
+        return (Comparator<M>) (Comparator<?>) MAP_BY_KEY_COMPARATOR;
     }
 
     /**
@@ -2072,20 +2223,29 @@ public final class Comparators {
      * @return a comparator that compares maps by their keys
      * @throws IllegalArgumentException if {@code comparator} is {@code null}.
      */
-    public static <K, M extends Map<K, ?>> Comparator<M> comparingMapByKey(final Comparator<? super K> comparator) throws IllegalArgumentException {
+    @SuppressWarnings("unchecked")
+    public static <K, M extends Map<? extends K, ?>> Comparator<M> comparingMapByKey(final Comparator<? super K> comparator) throws IllegalArgumentException {
         N.checkArgNotNull(comparator, cs.comparator);
 
+        if (comparator == NATURAL_ORDER) { // NOSONAR
+            return (Comparator<M>) (Comparator<?>) MAP_BY_KEY_COMPARATOR;
+        }
+
         return (a, b) -> {
+            if (a == b) {
+                return 0;
+            }
+
             if (a == null) {
-                return b == null ? 0 : -1;
+                return -1;
             } else if (b == null) {
                 return 1;
             }
 
             // Driven by the iterators rather than by size(), so a map whose size() disagrees with what its
             // keySet() view yields cannot make this throw NoSuchElementException.
-            final Iterator<K> iterA = a.keySet().iterator();
-            final Iterator<K> iterB = b.keySet().iterator();
+            final Iterator<? extends K> iterA = a.keySet().iterator();
+            final Iterator<? extends K> iterB = b.keySet().iterator();
             int result = 0;
 
             while (iterA.hasNext() && iterB.hasNext()) {
@@ -2099,6 +2259,33 @@ public final class Comparators {
             return iterA.hasNext() ? 1 : (iterB.hasNext() ? -1 : 0);
         };
     }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private static final Comparator<Map> MAP_BY_VALUE_COMPARATOR = (a, b) -> {
+        if (a == b) {
+            return 0;
+        }
+
+        if (a == null) {
+            return -1;
+        } else if (b == null) {
+            return 1;
+        }
+
+        final Iterator<Object> iterA = a.values().iterator();
+        final Iterator<Object> iterB = b.values().iterator();
+        int result = 0;
+
+        while (iterA.hasNext() && iterB.hasNext()) {
+            result = NATURAL_ORDER.compare(iterA.next(), iterB.next());
+
+            if (result != 0) {
+                return result;
+            }
+        }
+
+        return iterA.hasNext() ? 1 : (iterB.hasNext() ? -1 : 0);
+    };
 
     /**
      * Returns a comparator that compares {@link Map} objects by their values using the natural
@@ -2127,8 +2314,9 @@ public final class Comparators {
      * @param <M> the type of Map with Comparable values
      * @return a comparator that compares maps by their values using natural ordering
      */
+    @SuppressWarnings("unchecked")
     public static <V extends Comparable<? super V>, M extends Map<?, ? extends V>> Comparator<M> comparingMapByValue() {
-        return comparingMapByValue(NATURAL_ORDER);
+        return (Comparator<M>) (Comparator<?>) MAP_BY_VALUE_COMPARATOR;
     }
 
     /**
@@ -2156,20 +2344,29 @@ public final class Comparators {
      * @return a comparator that compares maps by their values
      * @throws IllegalArgumentException if {@code comparator} is {@code null}.
      */
-    public static <V, M extends Map<?, V>> Comparator<M> comparingMapByValue(final Comparator<? super V> comparator) throws IllegalArgumentException {
+    @SuppressWarnings("unchecked")
+    public static <V, M extends Map<?, ? extends V>> Comparator<M> comparingMapByValue(final Comparator<? super V> comparator) throws IllegalArgumentException {
         N.checkArgNotNull(comparator, cs.comparator);
 
+        if (comparator == NATURAL_ORDER) { // NOSONAR
+            return (Comparator<M>) (Comparator<?>) MAP_BY_VALUE_COMPARATOR;
+        }
+
         return (a, b) -> {
+            if (a == b) {
+                return 0;
+            }
+
             if (a == null) {
-                return b == null ? 0 : -1;
+                return -1;
             } else if (b == null) {
                 return 1;
             }
 
             // Driven by the iterators rather than by size(), so a map whose size() disagrees with what its
             // values() view yields cannot make this throw NoSuchElementException.
-            final Iterator<V> iterA = a.values().iterator();
-            final Iterator<V> iterB = b.values().iterator();
+            final Iterator<? extends V> iterA = a.values().iterator();
+            final Iterator<? extends V> iterB = b.values().iterator();
             int result = 0;
 
             while (iterA.hasNext() && iterB.hasNext()) {
@@ -2187,7 +2384,8 @@ public final class Comparators {
     /**
      * Returns a comparator that compares Java beans by extracting and comparing the specified
      * properties using reflection. Properties are compared in the order they appear in the
-     * collection, using their natural ordering.
+     * collection, using their natural ordering. The supplied collection is defensively copied,
+     * so subsequent changes to {@code propNamesToCompare} do not affect the returned comparator.
      *
      * <p><strong>Performance Warning:</strong> This method uses reflection to access properties,
      * which can significantly impact performance. For better performance, use explicit comparators
@@ -2225,7 +2423,10 @@ public final class Comparators {
     public static <T> Comparator<T> comparingBeanByProps(final Collection<String> propNamesToCompare) throws IllegalArgumentException {
         N.checkArgNotEmpty(propNamesToCompare, cs.propNamesToCompare);
 
-        return (a, b) -> N.compareByProps(a, b, propNamesToCompare);
+        final List<String> propNames = new ArrayList<>(propNamesToCompare);
+        N.checkArgNotEmpty(propNames, cs.propNamesToCompare);
+
+        return (a, b) -> N.compareByProps(a, b, propNames);
     }
 
     /**
@@ -2524,7 +2725,10 @@ public final class Comparators {
      * are compared using their natural ordering in reverse. {@code null} keys are treated as
      * greater than any {@code non-null} key (nulls last in the reversed ordering).
      *
-     * <p>This is a general-purpose method for reversing any Comparable key extraction.</p>
+     * <p><b>Note:</b> The key extractor is applied to both objects regardless of whether those objects are
+     * {@code null}. If the objects themselves may be {@code null}, use
+     * {@link #reversedComparingByIfNotNullOrElseNullsFirst(Function)} or
+     * {@link #reversedComparingByIfNotNullOrElseNullsLast(Function)} instead.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2557,6 +2761,10 @@ public final class Comparators {
      * twin of {@link #comparingBy(Function, Comparator)}: it is equivalent to
      * {@code comparingBy(keyExtractor, keyComparator).reversed()} but documents the reversed intent
      * directly.
+     *
+     * <p><b>Note:</b> The key extractor is applied to both objects regardless of whether those objects are
+     * {@code null}. Wrap the result in {@link #nullsFirst(Comparator)} or {@link #nullsLast(Comparator)} if
+     * the objects themselves may be {@code null}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2733,7 +2941,7 @@ public final class Comparators {
      * @param <K> the key type
      * @param <V> the value type
      * @param comparator the comparator to use for comparing keys (will be reversed)
-     * @return a comparator that compares entries by key using reversed cmp
+     * @return a comparator that compares entries by key using the reversed {@code comparator}
      * @throws IllegalArgumentException if {@code comparator} is {@code null}.
      */
     public static <K, V> Comparator<Map.Entry<K, V>> reversedComparingByKey(final Comparator<? super K> comparator) throws IllegalArgumentException {
@@ -2769,7 +2977,7 @@ public final class Comparators {
      * @param <K> the key type
      * @param <V> the value type
      * @param comparator the comparator to use for comparing values (will be reversed)
-     * @return a comparator that compares entries by value using reversed cmp
+     * @return a comparator that compares entries by value using the reversed {@code comparator}
      * @throws IllegalArgumentException if {@code comparator} is {@code null}.
      */
     public static <K, V> Comparator<Map.Entry<K, V>> reversedComparingByValue(final Comparator<? super V> comparator) throws IllegalArgumentException {

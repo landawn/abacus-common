@@ -952,4 +952,51 @@ public class ImmutableCollectionTest extends TestBase {
         Assertions.assertFalse(reversed.equals(Arrays.asList(1, 2, 3)));
         Assertions.assertFalse(Arrays.asList(1, 2, 3).equals(reversed));
     }
+
+    @Test
+    public void testIsEmpty_DelegatesDirectlyWithoutCallingSize() {
+        final boolean[] emptyFlag = { true };
+        final Collection<String> custom = new AbstractCollection<>() {
+            @Override
+            public boolean isEmpty() {
+                return emptyFlag[0];
+            }
+
+            @Override
+            public int size() {
+                throw new AssertionError("size() should not be called by ImmutableCollection.isEmpty()");
+            }
+
+            @Override
+            public Iterator<String> iterator() {
+                return Collections.emptyIterator();
+            }
+        };
+
+        final ImmutableCollection<String> view = ImmutableCollection.wrap(custom);
+        Assertions.assertTrue(view.isEmpty());
+        emptyFlag[0] = false;
+        Assertions.assertFalse(view.isEmpty());
+    }
+
+    @Test
+    public void testContainsAll_DelegatesDirectlyAndRejectsNull() {
+        final int[] containsAllCalls = { 0 };
+        final Set<String> backing = new HashSet<>(Arrays.asList("a", "b", "c")) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public boolean containsAll(final Collection<?> c) {
+                containsAllCalls[0]++;
+                return super.containsAll(c);
+            }
+        };
+
+        final ImmutableCollection<String> view = ImmutableCollection.wrap(backing);
+        Assertions.assertTrue(view.containsAll(Arrays.asList("a", "c")));
+        Assertions.assertFalse(view.containsAll(Arrays.asList("a", "z")));
+        Assertions.assertEquals(2, containsAllCalls[0]);
+        Assertions.assertThrows(NullPointerException.class, () -> view.containsAll(null));
+        Assertions.assertThrows(NullPointerException.class, () -> ImmutableList.empty().containsAll(null));
+    }
 }

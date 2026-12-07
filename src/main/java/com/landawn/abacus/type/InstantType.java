@@ -29,12 +29,12 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeParseException;
+import java.util.Objects;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.DateTimeFormat;
-import com.landawn.abacus.util.Dates;
 import com.landawn.abacus.util.N;
 
 /**
@@ -140,11 +140,10 @@ public class InstantType extends AbstractTemporalType<Instant> {
      *   <li>Numeric strings of more than four characters (an optional sign followed by ASCII decimal digits only; no {@code 0x} hex, no {@code L} suffix): parsed as
      *       milliseconds since the epoch (shorter numeric strings such as {@code "1234"} are handed to the ISO parser
      *       and rejected)</li>
-     *   <li>20-character strings ending in {@code 'Z'}: parsed as ISO-8601 date-time</li>
-     *   <li>24-character strings ending in {@code 'Z'}: parsed as ISO-8601 timestamp with milliseconds</li>
+     *   <li>Canonical {@code yyyy-MM-dd'T'HH:mm:ss[.fraction]Z} strings (years {@code 0000..9999}): parsed directly</li>
      *   <li>All other values: parsed via {@link Instant#parse(CharSequence)}</li>
      * </ul>
-     * The two fixed-length forms are resolved strictly: an impossible calendar date ({@code 2023-02-30},
+     * The direct canonical {@code 'Z'} form is resolved strictly: an impossible calendar date ({@code 2023-02-30},
      * {@code 2023-04-31}, {@code 2023-02-29}) is rejected. Note that {@code 24:00:00} in a {@code 'Z'}-suffixed
      * string is still accepted as next-day midnight, because the general {@link Instant#parse(CharSequence)} path
      * ({@code ISO_INSTANT}) accepts it by JDK design.
@@ -189,24 +188,13 @@ public class InstantType extends AbstractTemporalType<Instant> {
 
         // The yyyy-MM-dd'T'HH:mm:ss[.fraction]Z text stringOf/serializeTo write (years 0000-9999) is read directly:
         // every java.time path below yields exactly this instant for it, at many times the cost. Any other text (a
-        // lower-case 'z', 24:00, a leap second, ...), and every failure, is left to the parsers below.
+        // lower-case 'z', 24:00, a leap second, ...), and every failure, is left to Instant.parse below.
         if (len >= 20 && str.charAt(len - 1) == 'Z' && str.charAt(10) == 'T') {
             final LocalDate date = LocalDateType.parseIsoLocalDate(str);
             final LocalTime time = date == null ? null : LocalTimeType.parseIsoLocalTime(str, 11, len - 1, true);
 
             if (time != null) {
                 return LocalDateTime.of(date, time).toInstant(ZoneOffset.UTC);
-            }
-        }
-
-        // Fast path for the two most common ISO-8601 UTC forms produced by stringOf/serializeTo. If the fast-path
-        // formatter rejects the input, fall back to the general parser below so that every Instant.toString()
-        // form remains parseable.
-        if ((len == 20 && str.charAt(19) == 'Z') || (len == 24 && str.charAt(23) == 'Z')) {
-            try {
-                return (len == 20 ? iso8601DateTimeDTF : iso8601TimestampDTF).parse(str, Instant::from);
-            } catch (final DateTimeParseException e) {
-                // fall through to the general parser below.
             }
         }
 
@@ -218,7 +206,8 @@ public class InstantType extends AbstractTemporalType<Instant> {
     /**
      * Converts a region of a character array to an {@link Instant} instance.
      * If the character sequence has more than four characters and consists of an optional sign followed only by
-     * ASCII decimal digits, it is parsed as epoch milliseconds (no hexadecimal prefix or type suffix); otherwise
+     * ASCII decimal digits, it is parsed as epoch milliseconds (no hexadecimal prefix or type suffix); canonical
+     * {@code yyyy-MM-dd'T'HH:mm:ss[.fraction]Z} regions are parsed directly from {@code cbuf}; otherwise
      * the characters are converted to a {@link String} and delegated to {@link #valueOf(String)}, so both overloads
      * give the same answer for the same text.
      *
@@ -245,6 +234,15 @@ public class InstantType extends AbstractTemporalType<Instant> {
                 return Instant.ofEpochMilli(parseLong(cbuf, offset, length));
             } catch (final NumberFormatException | ArithmeticException e) {
                 // ignore;
+            }
+        }
+
+        if (length >= 20 && offset >= 0 && offset <= cbuf.length - length && cbuf[offset + length - 1] == 'Z' && cbuf[offset + 10] == 'T') {
+            final LocalDate date = LocalDateType.parseIsoLocalDate(cbuf, offset);
+            final LocalTime time = date == null ? null : LocalTimeType.parseIsoLocalTime(cbuf, offset + 11, offset + length - 1, true);
+
+            if (time != null) {
+                return LocalDateTime.of(date, time).toInstant(ZoneOffset.UTC);
             }
         }
 
@@ -391,41 +389,47 @@ public class InstantType extends AbstractTemporalType<Instant> {
     @Override
     public void serializeTo(final CharacterWriter writer, final Instant x, final JsonXmlSerConfig<?> config)
             throws NullPointerException, IOException, ArithmeticException, DateTimeException {
+        Objects.requireNonNull(writer);
+
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
         } else {
-            final boolean isQuote = (config != null) && (config.getStringQuotation() != 0) && (config.getDateTimeFormat() != DateTimeFormat.LONG);
+            final DateTimeFormat dateTimeFormat = config == null ? null : config.getDateTimeFormat();
 
-            if (isQuote) {
-                writer.write(config.getStringQuotation());
+            if (dateTimeFormat == DateTimeFormat.LONG) {
+                writer.write(x.toEpochMilli());
+                return;
             }
 
-            if ((config == null) || (config.getDateTimeFormat() == null)) {
-                writer.write(stringOf(x));
+            // Format before writing any quotation character so out-of-range Instants (e.g. Instant.MAX/MIN)
+            // cannot leave an unmatched opening quote in the writer buffer on DateTimeException.
+            final String text;
+
+            if (dateTimeFormat == null) {
+                text = stringOf(x);
             } else {
-                switch (config.getDateTimeFormat()) {
-                    case LONG:
-                        writer.write(x.toEpochMilli());
-
-                        break;
-
+                switch (dateTimeFormat) {
                     case ISO_8601_DATE_TIME:
-                        writer.write(iso8601DateTimeDTF.format(x.atZone(Dates.UTC_ZONE_ID)));
-
+                        text = iso8601DateTimeDTF.format(x.atOffset(ZoneOffset.UTC));
                         break;
 
                     case ISO_8601_TIMESTAMP:
-                        writer.write(iso8601TimestampDTF.format(x.atZone(Dates.UTC_ZONE_ID)));
-
+                        text = iso8601TimestampDTF.format(x.atOffset(ZoneOffset.UTC));
                         break;
 
                     default:
-                        throw new RuntimeException("Unsupported DateTimeFormat: " + config.getDateTimeFormat());
+                        throw new RuntimeException("Unsupported DateTimeFormat: " + dateTimeFormat);
                 }
             }
 
-            if (isQuote) {
-                writer.write(config.getStringQuotation());
+            final char quotation = config == null ? 0 : config.getStringQuotation();
+
+            if (quotation != 0) {
+                writer.write(quotation);
+                writer.write(text);
+                writer.write(quotation);
+            } else {
+                writer.write(text);
             }
         }
     }

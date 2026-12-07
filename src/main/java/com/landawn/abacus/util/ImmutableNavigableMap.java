@@ -33,7 +33,9 @@ import com.landawn.abacus.annotation.Beta;
  *
  * <p>All mutating operations throw {@link UnsupportedOperationException}. The map maintains
  * elements in sorted order according to their natural ordering or by a Comparator provided
- * at creation time.</p>
+ * at creation time. Instances created via {@code of(...)} or {@link #copyOf(Map)} own independent
+ * backing storage, whereas {@link #wrap(NavigableMap)} creates a read-only live view whose contents
+ * reflect subsequent mutations to the wrapped map.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -554,12 +556,13 @@ public class ImmutableNavigableMap<K, V> extends ImmutableSortedMap<K, V> implem
      * If the provided Map is already an instance of ImmutableNavigableMap that owns its backing storage
      * (one produced by {@code of(...)}, {@code copyOf(...)} or {@link #empty()}), it is directly returned;
      * a {@link #wrap(NavigableMap)}-created view is copied like any other map.
-     * If the provided Map is {@code null}, or is empty and not a {@link SortedMap}, an empty
-     * ImmutableNavigableMap is returned.
+     * If the provided Map is {@code null}, empty and not a {@link SortedMap}, or an empty natural-order
+     * {@link SortedMap}, the shared empty ImmutableNavigableMap is returned.
      * Otherwise, a new ImmutableNavigableMap is created with the elements of the provided Map.
      *
      * <p>If the source is a {@link SortedMap}, the returned map uses the same {@link java.util.Comparator}
-     * (or natural ordering) as the source, even when the source is empty. Otherwise, the entries are
+     * (or natural ordering) as the source, even when the source is empty. Empty non-sorted sources and empty
+     * natural-order {@code SortedMap} sources return the shared empty map. Otherwise, the entries are
      * inserted into a new {@link TreeMap} using the natural ordering of the keys.</p>
      *
      * <p><b>Note:</b> a returned same instance is independent of further <i>modification</i>, not of the
@@ -587,7 +590,8 @@ public class ImmutableNavigableMap<K, V> extends ImmutableSortedMap<K, V> implem
      * @return an {@code ImmutableNavigableMap} containing the same mappings as the provided map, or the
      *         same instance if it is already an {@code ImmutableNavigableMap} that owns its backing storage.
      *         The comparator of a {@code SortedMap} source is retained even when the source is empty; a
-     *         {@code null} or empty non-sorted source returns the shared empty instance.
+     *         {@code null} or empty non-sorted source, or an empty {@code SortedMap} with natural ordering,
+     *         returns the shared empty instance.
      * @throws NullPointerException if the map contains a {@code null} key and natural ordering is used
      * @throws ClassCastException if the keys are not mutually comparable (when the source map is not a {@code SortedMap})
      * @see #wrap(NavigableMap)
@@ -596,7 +600,9 @@ public class ImmutableNavigableMap<K, V> extends ImmutableSortedMap<K, V> implem
         if (map instanceof ImmutableNavigableMap && ((ImmutableNavigableMap<K, V>) map).ownsBacking) {
             return (ImmutableNavigableMap<K, V>) map;
         } else if (map instanceof SortedMap sortedMap) {
-            return new ImmutableNavigableMap<>(new TreeMap<>(sortedMap), true);
+            // An empty natural-order source shares the empty instance, as ImmutableNavigableSet.copyOf does; a comparator
+            // is still retained by a fresh copy (review 2026-11-26 nit I5e).
+            return sortedMap.isEmpty() && sortedMap.comparator() == null ? empty() : new ImmutableNavigableMap<>(new TreeMap<>(sortedMap), true);
         } else if (N.isEmpty(map)) {
             return empty();
         } else {
@@ -662,6 +668,10 @@ public class ImmutableNavigableMap<K, V> extends ImmutableSortedMap<K, V> implem
         throw new UnsupportedOperationException();
     }
 
+    private static <K, V> ImmutableEntry<K, V> toImmutableEntry(final Entry<K, V> entry) {
+        return entry == null ? null : (entry instanceof ImmutableEntry<K, V> ie ? ie : ImmutableEntry.copyOf(entry));
+    }
+
     /**
      * Returns a key-value mapping associated with the greatest key strictly less than the given key,
      * or {@code null} if there is no such key. The returned entry is immutable and does not support
@@ -684,9 +694,7 @@ public class ImmutableNavigableMap<K, V> extends ImmutableSortedMap<K, V> implem
      */
     @Override
     public ImmutableEntry<K, V> lowerEntry(final K key) throws NullPointerException, ClassCastException {
-        final Entry<K, V> lowerEntry = navigableMap.lowerEntry(key);
-
-        return lowerEntry == null ? null : ImmutableEntry.copyOf(lowerEntry);
+        return toImmutableEntry(navigableMap.lowerEntry(key));
     }
 
     /**
@@ -734,9 +742,7 @@ public class ImmutableNavigableMap<K, V> extends ImmutableSortedMap<K, V> implem
      */
     @Override
     public ImmutableEntry<K, V> floorEntry(final K key) throws NullPointerException, ClassCastException {
-        final Entry<K, V> floorEntry = navigableMap.floorEntry(key);
-
-        return floorEntry == null ? null : ImmutableEntry.copyOf(floorEntry);
+        return toImmutableEntry(navigableMap.floorEntry(key));
     }
 
     /**
@@ -784,9 +790,7 @@ public class ImmutableNavigableMap<K, V> extends ImmutableSortedMap<K, V> implem
      */
     @Override
     public ImmutableEntry<K, V> ceilingEntry(final K key) throws NullPointerException, ClassCastException {
-        final Entry<K, V> ceilingEntry = navigableMap.ceilingEntry(key);
-
-        return ceilingEntry == null ? null : ImmutableEntry.copyOf(ceilingEntry);
+        return toImmutableEntry(navigableMap.ceilingEntry(key));
     }
 
     /**
@@ -834,9 +838,7 @@ public class ImmutableNavigableMap<K, V> extends ImmutableSortedMap<K, V> implem
      */
     @Override
     public ImmutableEntry<K, V> higherEntry(final K key) throws NullPointerException, ClassCastException {
-        final Entry<K, V> higherEntry = navigableMap.higherEntry(key);
-
-        return higherEntry == null ? null : ImmutableEntry.copyOf(higherEntry);
+        return toImmutableEntry(navigableMap.higherEntry(key));
     }
 
     /**
@@ -878,9 +880,7 @@ public class ImmutableNavigableMap<K, V> extends ImmutableSortedMap<K, V> implem
      */
     @Override
     public ImmutableEntry<K, V> firstEntry() {
-        final Entry<K, V> firstEntry = navigableMap.firstEntry();
-
-        return firstEntry == null ? null : ImmutableEntry.copyOf(firstEntry);
+        return toImmutableEntry(navigableMap.firstEntry());
     }
 
     /**
@@ -899,9 +899,7 @@ public class ImmutableNavigableMap<K, V> extends ImmutableSortedMap<K, V> implem
      */
     @Override
     public ImmutableEntry<K, V> lastEntry() {
-        final Entry<K, V> lastEntry = navigableMap.lastEntry();
-
-        return lastEntry == null ? null : ImmutableEntry.copyOf(lastEntry);
+        return toImmutableEntry(navigableMap.lastEntry());
     }
 
     /**
@@ -1042,7 +1040,7 @@ public class ImmutableNavigableMap<K, V> extends ImmutableSortedMap<K, V> implem
      * backed by this map. Since this map is immutable, the returned view is also immutable.
      *
      * <p>This method throws an {@code IllegalArgumentException} if the starting key is greater
-     * than the ending key according to this map's ordering.
+     * than the ending key according to this map's ordering.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1230,6 +1228,43 @@ public class ImmutableNavigableMap<K, V> extends ImmutableSortedMap<K, V> implem
     @Override
     public ImmutableNavigableMap<K, V> tailMap(final K fromKey) throws NullPointerException, ClassCastException, IllegalArgumentException {
         return tailMap(fromKey, true);
+    }
+
+    /**
+     * This method is deprecated and will always throw an {@link UnsupportedOperationException}.
+     *
+     * <p>{@code ImmutableMap.builder()} is a static method reachable through this subclass's name, where
+     * {@code ImmutableNavigableMap.builder().build()} would silently produce an unsorted {@link ImmutableMap}.
+     * Build entries into a {@link java.util.TreeMap} and pass it to {@link #copyOf(Map)}, or use an
+     * {@code of(...)} factory.</p>
+     *
+     * @param <K> the key type
+     * @param <V> the value type
+     * @return never returns normally
+     * @throws UnsupportedOperationException always
+     * @deprecated use {@link #copyOf(Map)} over a {@link java.util.TreeMap}, or an {@code of(...)} factory.
+     */
+    @Deprecated
+    public static <K, V> ImmutableMap.Builder<K, V> builder() throws UnsupportedOperationException {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * This method is deprecated and will always throw an {@link UnsupportedOperationException}.
+     *
+     * <p>See {@link #builder()}: the inherited {@code ImmutableMap.builder(Map)} would silently produce an
+     * unsorted {@link ImmutableMap}.</p>
+     *
+     * @param <K> the key type
+     * @param <V> the value type
+     * @param backedMap ignored
+     * @return never returns normally
+     * @throws UnsupportedOperationException always
+     * @deprecated use {@link #copyOf(Map)} over a {@link java.util.TreeMap}.
+     */
+    @Deprecated
+    public static <K, V> ImmutableMap.Builder<K, V> builder(final Map<K, V> backedMap) throws UnsupportedOperationException {
+        throw new UnsupportedOperationException();
     }
 
     /**

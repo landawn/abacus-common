@@ -113,4 +113,12 @@ public class UnaryOperatorTest extends TestBase {
         org.junit.jupiter.api.Assertions.assertThrows(NullPointerException.class, () -> operator.compose((java.util.function.UnaryOperator<String>) null));
         org.junit.jupiter.api.Assertions.assertThrows(NullPointerException.class, () -> operator.andThen((java.util.function.UnaryOperator<String>) null));
     }
+
+    @Test
+    public void testDeclaredApplyMethod() throws Exception {
+        java.lang.reflect.Method applyMethod = UnaryOperator.class.getDeclaredMethod("apply", Object.class);
+        assertNotNull(applyMethod);
+        UnaryOperator<String> op = String::trim;
+        assertEquals("abc", applyMethod.invoke(op, "  abc  "));
+    }
 }

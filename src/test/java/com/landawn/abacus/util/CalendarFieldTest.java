@@ -221,4 +221,34 @@ public class CalendarFieldTest extends TestBase {
         assertEquals(7, CalendarField.YEAR.ordinal());
         assertEquals(Calendar.DAY_OF_WEEK, CalendarField.YEAR.ordinal());
     }
+
+    @Test
+    public void testOfCalendarDateAliasAndOutOfRangeBounds() {
+        assertEquals(CalendarField.DAY_OF_MONTH, CalendarField.of(Calendar.DATE));
+        assertThrows(IllegalArgumentException.class, () -> CalendarField.of(0));
+        assertThrows(IllegalArgumentException.class, () -> CalendarField.of(Calendar.MILLISECOND + 1));
+        assertThrows(IllegalArgumentException.class, () -> CalendarField.of(Dates.SEMI_MONTH));
+        assertThrows(IllegalArgumentException.class, () -> CalendarField.of(Integer.MIN_VALUE));
+        assertThrows(IllegalArgumentException.class, () -> CalendarField.of(Integer.MAX_VALUE));
+    }
+
+    @Test
+    public void testIntValueAndEnumTypeCodeRoundTrip() throws Exception {
+        final com.landawn.abacus.type.Type<CalendarField> codeType = com.landawn.abacus.type.TypeFactory.getType(CalendarField.class.getName() + "(CODE)");
+        assertEquals(EnumType.CODE, ((com.landawn.abacus.type.EnumType<CalendarField>) codeType).enumerated());
+        for (final CalendarField field : CalendarField.values()) {
+            assertEquals(field.value(), field.intValue());
+            assertEquals(field, codeType.valueOf(field.intValue()));
+            assertEquals(field, codeType.valueOf(String.valueOf(field.intValue())));
+            final StringWriter sw = new StringWriter();
+            final CharacterWriter cw = Objectory.createBufferedJsonWriter(sw);
+            try {
+                codeType.serializeTo(cw, field, null);
+                cw.flush();
+            } finally {
+                Objectory.recycle(cw);
+            }
+            assertEquals(String.valueOf(field.intValue()), sw.toString());
+        }
+    }
 }

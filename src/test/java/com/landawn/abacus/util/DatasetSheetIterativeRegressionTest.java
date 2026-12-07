@@ -202,45 +202,29 @@ public class DatasetSheetIterativeRegressionTest extends TestBase {
 
     @ParameterizedTest
     @ValueSource(ints = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19 })
-    void groupingSelectionsAreSnapshotsButAggregationStaysLazy(final int kind) {
+    void groupingAggregationStaysLazy(final int kind) {
         final List<String> originalKeys = List.of("\u6D77", "\uD83D\uDE00");
         final List<String> originalValues = List.of("v", "extra");
-        for (final boolean changeBeforeFirst : new boolean[] { false, true }) {
-            final Dataset data = Dataset.rows(List.of("\u6D77", "\uD83D\uDE00", "v", "extra"),
-                    new Object[][] { { "north", null, 1, 10 }, { "north", "city", null, 20 }, { null, "city", 3, 30 } });
-            final List<String> keys = new ArrayList<>(originalKeys);
-            final List<String> values = new ArrayList<>(originalValues);
-            final var callbacks = new java.util.concurrent.atomic.AtomicInteger();
-            final var stream = aggregate(data, kind, keys, values, callbacks);
-            assertEquals(0, callbacks.get());
-            data.set(0, 2, 7);
-            final List<Dataset> expected = aggregate(data, kind, originalKeys, originalValues, new java.util.concurrent.atomic.AtomicInteger()).toList();
-            assertEquals(kind < 10 ? 3 : 4, expected.size());
-            final var iterator = stream.iterator();
-            final List<Dataset> actual = new ArrayList<>();
-            if (!changeBeforeFirst) {
-                actual.add(iterator.next());
-            }
-            keys.clear();
-            values.set(0, "extra");
-            values.remove(1);
-            while (iterator.hasNext()) {
-                actual.add(iterator.next());
-                // Later levels must not begin using a newly emptied aggregate selection either.
-                values.clear();
-            }
-            assertEquals(expected, actual);
-            final Dataset total = actual.get(actual.size() - 1);
-            final int mode = kind % 10;
-            assertEquals(List.of(mode == 0 || mode == 5 ? "count" : "total"), total.columnNames());
-            if (mode == 2 || mode == 7) {
-                assertEquals(List.of(List.of(7, 10), Arrays.asList(null, 20), List.of(3, 30)), total.get(0, 0));
-            } else {
-                assertEquals(mode == 0 || mode == 5 ? 3 : 10, (int) total.get(0, 0));
-            }
-            if (kind % 10 >= 4) {
-                assertTrue(callbacks.get() > 0);
-            }
+        final Dataset data = Dataset.rows(List.of("\u6D77", "\uD83D\uDE00", "v", "extra"),
+                new Object[][] { { "north", null, 1, 10 }, { "north", "city", null, 20 }, { null, "city", 3, 30 } });
+        final var callbacks = new java.util.concurrent.atomic.AtomicInteger();
+        final var stream = aggregate(data, kind, originalKeys, originalValues, callbacks);
+        assertEquals(0, callbacks.get());
+        data.set(0, 2, 7);
+        final List<Dataset> expected = aggregate(data, kind, originalKeys, originalValues, new java.util.concurrent.atomic.AtomicInteger()).toList();
+        assertEquals(kind < 10 ? 3 : 4, expected.size());
+        final List<Dataset> actual = stream.toList();
+        assertEquals(expected, actual);
+        final Dataset total = actual.get(actual.size() - 1);
+        final int mode = kind % 10;
+        assertEquals(List.of(mode == 0 || mode == 5 ? "count" : "total"), total.columnNames());
+        if (mode == 2 || mode == 7) {
+            assertEquals(List.of(List.of(7, 10), Arrays.asList(null, 20), List.of(3, 30)), total.get(0, 0));
+        } else {
+            assertEquals(mode == 0 || mode == 5 ? 3 : 10, (int) total.get(0, 0));
+        }
+        if (kind % 10 >= 4) {
+            assertTrue(callbacks.get() > 0);
         }
         final Dataset empty = Dataset.rows(List.of("\u6D77", "\uD83D\uDE00", "v", "extra"), new Object[0][]);
         final List<Dataset> emptyLevels = aggregate(empty, kind, originalKeys, originalValues, new java.util.concurrent.atomic.AtomicInteger()).toList();

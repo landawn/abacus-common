@@ -30,6 +30,7 @@ import java.util.function.Supplier;
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
+import com.landawn.abacus.parser.ParserUtil.PropInfo;
 import com.landawn.abacus.util.u.Optional;
 
 /**
@@ -47,7 +48,7 @@ import com.landawn.abacus.util.u.Optional;
  * HTML/XML, or SQL. Use a format-aware encoder, and use parameterized statements for SQL, whenever
  * input may contain delimiters, markup, or untrusted data.</p>
  *
- * <p><b>Key Features:</b>
+ * <p><b>Key Features:</b></p>
  * <ul>
  *   <li><b>Fluent Interface:</b> Method chaining for readable and concise string building</li>
  *   <li><b>Flexible Separators:</b> Custom delimiters between elements and key-value pairs</li>
@@ -59,7 +60,7 @@ import com.landawn.abacus.util.u.Optional;
  *   <li><b>Resource Management:</b> Implements {@link Closeable} for proper resource cleanup</li>
  * </ul>
  *
- * <p><b>IMPORTANT - Final Class &amp; Resource Management:</b>
+ * <p><b>IMPORTANT - Final Class &amp; Resource Management:</b></p>
  * <ul>
  *   <li>This is a <b>final class</b> that cannot be extended for API stability</li>
  *   <li>Implements {@link Closeable} - should be closed when buffer reuse is enabled</li>
@@ -67,7 +68,7 @@ import com.landawn.abacus.util.u.Optional;
  *   <li>Internal buffer is recycled after {@link #toString()} when reuse is enabled</li>
  * </ul>
  *
- * <p><b>Common Use Cases:</b>
+ * <p><b>Common Use Cases:</b></p>
  * <ul>
  *   <li><b>Logging &amp; Debug Output:</b> Formatted object representation for debugging</li>
  *   <li><b>Delimited Text:</b> Joining fields that are already quoted or escaped by a format-aware encoder</li>
@@ -127,7 +128,7 @@ import com.landawn.abacus.util.u.Optional;
  * }
  * }</pre>
  *
- * <p><b>Factory Methods:</b>
+ * <p><b>Factory Methods:</b></p>
  * <ul>
  *   <li>{@link #withDefault()} - Default configuration with comma separator</li>
  *   <li>{@link #with(CharSequence)} - Simple separator configuration</li>
@@ -136,7 +137,7 @@ import com.landawn.abacus.util.u.Optional;
  *   <li>{@link #with(CharSequence, CharSequence, CharSequence, CharSequence)} - Full configuration</li>
  * </ul>
  *
- * <p><b>Configuration Methods:</b>
+ * <p><b>Configuration Methods:</b></p>
  * <ul>
  *   <li>{@link #setEmptyValue(CharSequence)} - Value returned when no elements are appended</li>
  *   <li>{@link #trimBeforeAppend()} - Remove leading and trailing characters handled by {@link String#trim()}</li>
@@ -146,7 +147,7 @@ import com.landawn.abacus.util.u.Optional;
  *   <li>{@link #reuseBuffer()} - Enable buffer reuse for performance optimization</li>
  * </ul>
  *
- * <p><b>Append Operations:</b>
+ * <p><b>Append Operations:</b></p>
  * <ul>
  *   <li><b>Primitives:</b> {@code append(boolean/char/int/long/float/double)}</li>
  *   <li><b>Objects:</b> {@code append(Object)}, {@code appendIfNotNull(Object)}</li>
@@ -156,7 +157,7 @@ import com.landawn.abacus.util.u.Optional;
  *   <li><b>Java Beans:</b> {@code appendBean(Object)} with property filtering options</li>
  * </ul>
  *
- * <p><b>Performance Characteristics:</b>
+ * <p><b>Performance Characteristics:</b></p>
  * <ul>
  *   <li>Element appending: amortized time proportional to the appended text and separator lengths, plus rendering costs</li>
  *   <li>Collection appending: O(n + L), plus rendering costs, for n elements and L appended characters</li>
@@ -165,7 +166,7 @@ import com.landawn.abacus.util.u.Optional;
  * </ul>
  *
  * <p><b>Thread Safety:</b>
- * Joiner instances are <b>not thread-safe</b>:
+ * Joiner instances are <b>not thread-safe</b>:</p>
  * <ul>
  *   <li>Each thread should use separate Joiner instances</li>
  *   <li>Concurrent access requires external synchronization</li>
@@ -174,7 +175,7 @@ import com.landawn.abacus.util.u.Optional;
  *   <li>{@link #reuseBuffer()} returns builders to an internal pool after {@link #toString()} or {@link #close()}, but does not make instances thread-safe</li>
  * </ul>
  *
- * <p><b>Memory Management:</b>
+ * <p><b>Memory Management:</b></p>
  * <ul>
  *   <li>Use {@link #reuseBuffer()} for high-frequency operations</li>
  *   <li>Call {@link #close()} or use try-with-resources when buffer reuse is enabled</li>
@@ -182,7 +183,7 @@ import com.landawn.abacus.util.u.Optional;
  *   <li>Consider buffer reuse for operations with many small strings</li>
  * </ul>
  *
- * <p><b>Comparison with Alternatives:</b>
+ * <p><b>Comparison with Alternatives:</b></p>
  * <ul>
  *   <li><b>vs Java 8 Collectors.joining():</b> More flexible with prefix/suffix and {@code null} handling</li>
  *   <li><b>vs StringBuilder:</b> Higher-level API with automatic separator management</li>
@@ -190,7 +191,7 @@ import com.landawn.abacus.util.u.Optional;
  *   <li><b>vs Google Guava Joiner:</b> Similar API with additional bean and map support</li>
  * </ul>
  *
- * <p><b>Integration Points:</b>
+ * <p><b>Integration Points:</b></p>
  * <ul>
  *   <li><b>{@link Splitter}:</b> Complementary class for string splitting operations</li>
  *   <li><b>{@link com.landawn.abacus.util.stream.Stream}:</b> Works with stream collectors and terminal operations</li>
@@ -198,7 +199,7 @@ import com.landawn.abacus.util.u.Optional;
  *   <li><b>Collections Framework:</b> Full compatibility with all collection types</li>
  * </ul>
  *
- * <p><b>Best Practices:</b>
+ * <p><b>Best Practices:</b></p>
  * <ul>
  *   <li>Use try-with-resources when enabling buffer reuse for automatic cleanup</li>
  *   <li>Configure {@code null} handling and trimming before appending elements</li>
@@ -207,7 +208,7 @@ import com.landawn.abacus.util.u.Optional;
  *   <li>Create a fresh instance for each result; a Joiner is a mutable accumulator, not a reusable configuration template</li>
  * </ul>
  *
- * <p><b>Advanced Features:</b>
+ * <p><b>Advanced Features:</b></p>
  * <ul>
  *   <li><b>Conditional Appending:</b> {@code appendIf(boolean, Supplier)} for dynamic content</li>
  *   <li><b>String Repetition:</b> {@code repeat(String, int)} for pattern generation</li>
@@ -216,7 +217,7 @@ import com.landawn.abacus.util.u.Optional;
  *   <li><b>Bean Filtering:</b> Property selection and filtering for bean serialization</li>
  * </ul>
  *
- * <p><b>Error Handling:</b>
+ * <p><b>Error Handling:</b></p>
  * <ul>
  *   <li>Throws {@link IllegalArgumentException} for {@code null} factory method parameters</li>
  *   <li>Throws {@link IllegalStateException} when an append or configuration operation is called after the Joiner is closed</li>
@@ -224,7 +225,7 @@ import com.landawn.abacus.util.u.Optional;
  *   <li>Propagates {@link IOException} from {@link #appendTo(Appendable)} operations</li>
  * </ul>
  *
- * <p><b>Constants:</b>
+ * <p><b>Constants:</b></p>
  * <ul>
  *   <li>{@link #DEFAULT_DELIMITER} - Default element separator (", ")</li>
  *   <li>{@link #DEFAULT_KEY_VALUE_DELIMITER} - Default key-value separator ("=")</li>
@@ -338,7 +339,7 @@ public final class Joiner implements Closeable {
         this.separator = separator.toString();
         this.keyValueDelimiter = keyValueDelimiter.toString();
         this.suffix = suffix.toString();
-        emptyValue = this.prefix + this.suffix;
+        emptyValue = this.prefix.isEmpty() ? this.suffix : (this.suffix.isEmpty() ? this.prefix : this.prefix.concat(this.suffix));
         // Derive from the snapshotted fields, not from the caller's (possibly mutable) CharSequence arguments,
         // so these flags can never disagree with the strings this Joiner actually uses.
         isEmptySeparator = this.separator.isEmpty();
@@ -816,10 +817,15 @@ public final class Joiner implements Closeable {
                 // separator plus a partial element behind. Copying the sub-range first keeps the buffer consistent.
                 N.checkFromToIndex(start, end, element.length());
 
-                final CharSequence subSequence = element.subSequence(start, end);
-                final String rendered = trimBeforeAppend || stripBeforeAppend ? format(subSequence) : subSequence.toString();
+                if (!trimBeforeAppend && !stripBeforeAppend && (element instanceof String || element instanceof StringBuilder)) {
+                    // Final JDK types cannot throw mid-copy once bounds are checked; append directly without substring allocation.
+                    prepareBuilder().append(element, start, end);
+                } else {
+                    final CharSequence subSequence = element.subSequence(start, end);
+                    final String rendered = trimBeforeAppend || stripBeforeAppend ? format(subSequence) : subSequence.toString();
 
-                prepareBuilder().append(rendered);
+                    prepareBuilder().append(rendered);
+                }
             }
         }
 
@@ -1004,17 +1010,16 @@ public final class Joiner implements Closeable {
             return this;
         }
 
-        StringBuilder sb = null;
+        final StringBuilder sb = prepareBuilder();
+        sb.append(a[fromIndex]);
 
-        for (int i = fromIndex; i < toIndex; i++) {
-            if (sb == null) {
-                sb = prepareBuilder().append(a[i]);
-            } else {
-                if (isEmptySeparator) {
-                    sb.append(a[i]);
-                } else {
-                    sb.append(separator).append(a[i]);
-                }
+        if (isEmptySeparator) {
+            for (int i = fromIndex + 1; i < toIndex; i++) {
+                sb.append(a[i]);
+            }
+        } else {
+            for (int i = fromIndex + 1; i < toIndex; i++) {
+                sb.append(separator).append(a[i]);
             }
         }
 
@@ -1072,17 +1077,15 @@ public final class Joiner implements Closeable {
             return this;
         }
 
-        StringBuilder sb = null;
+        final StringBuilder sb = prepareBuilder();
 
-        for (int i = fromIndex; i < toIndex; i++) {
-            if (sb == null) {
-                sb = prepareBuilder().append(a[i]);
-            } else {
-                if (isEmptySeparator) {
-                    sb.append(a[i]);
-                } else {
-                    sb.append(separator).append(a[i]);
-                }
+        if (isEmptySeparator) {
+            sb.append(a, fromIndex, toIndex - fromIndex);
+        } else {
+            sb.append(a[fromIndex]);
+
+            for (int i = fromIndex + 1; i < toIndex; i++) {
+                sb.append(separator).append(a[i]);
             }
         }
 
@@ -1140,17 +1143,16 @@ public final class Joiner implements Closeable {
             return this;
         }
 
-        StringBuilder sb = null;
+        final StringBuilder sb = prepareBuilder();
+        sb.append(a[fromIndex]);
 
-        for (int i = fromIndex; i < toIndex; i++) {
-            if (sb == null) {
-                sb = prepareBuilder().append(a[i]);
-            } else {
-                if (isEmptySeparator) {
-                    sb.append(a[i]);
-                } else {
-                    sb.append(separator).append(a[i]);
-                }
+        if (isEmptySeparator) {
+            for (int i = fromIndex + 1; i < toIndex; i++) {
+                sb.append(a[i]);
+            }
+        } else {
+            for (int i = fromIndex + 1; i < toIndex; i++) {
+                sb.append(separator).append(a[i]);
             }
         }
 
@@ -1208,17 +1210,16 @@ public final class Joiner implements Closeable {
             return this;
         }
 
-        StringBuilder sb = null;
+        final StringBuilder sb = prepareBuilder();
+        sb.append(a[fromIndex]);
 
-        for (int i = fromIndex; i < toIndex; i++) {
-            if (sb == null) {
-                sb = prepareBuilder().append(a[i]);
-            } else {
-                if (isEmptySeparator) {
-                    sb.append(a[i]);
-                } else {
-                    sb.append(separator).append(a[i]);
-                }
+        if (isEmptySeparator) {
+            for (int i = fromIndex + 1; i < toIndex; i++) {
+                sb.append(a[i]);
+            }
+        } else {
+            for (int i = fromIndex + 1; i < toIndex; i++) {
+                sb.append(separator).append(a[i]);
             }
         }
 
@@ -1276,17 +1277,16 @@ public final class Joiner implements Closeable {
             return this;
         }
 
-        StringBuilder sb = null;
+        final StringBuilder sb = prepareBuilder();
+        sb.append(a[fromIndex]);
 
-        for (int i = fromIndex; i < toIndex; i++) {
-            if (sb == null) {
-                sb = prepareBuilder().append(a[i]);
-            } else {
-                if (isEmptySeparator) {
-                    sb.append(a[i]);
-                } else {
-                    sb.append(separator).append(a[i]);
-                }
+        if (isEmptySeparator) {
+            for (int i = fromIndex + 1; i < toIndex; i++) {
+                sb.append(a[i]);
+            }
+        } else {
+            for (int i = fromIndex + 1; i < toIndex; i++) {
+                sb.append(separator).append(a[i]);
             }
         }
 
@@ -1344,17 +1344,16 @@ public final class Joiner implements Closeable {
             return this;
         }
 
-        StringBuilder sb = null;
+        final StringBuilder sb = prepareBuilder();
+        sb.append(a[fromIndex]);
 
-        for (int i = fromIndex; i < toIndex; i++) {
-            if (sb == null) {
-                sb = prepareBuilder().append(a[i]);
-            } else {
-                if (isEmptySeparator) {
-                    sb.append(a[i]);
-                } else {
-                    sb.append(separator).append(a[i]);
-                }
+        if (isEmptySeparator) {
+            for (int i = fromIndex + 1; i < toIndex; i++) {
+                sb.append(a[i]);
+            }
+        } else {
+            for (int i = fromIndex + 1; i < toIndex; i++) {
+                sb.append(separator).append(a[i]);
             }
         }
 
@@ -1412,17 +1411,16 @@ public final class Joiner implements Closeable {
             return this;
         }
 
-        StringBuilder sb = null;
+        final StringBuilder sb = prepareBuilder();
+        sb.append(a[fromIndex]);
 
-        for (int i = fromIndex; i < toIndex; i++) {
-            if (sb == null) {
-                sb = prepareBuilder().append(a[i]);
-            } else {
-                if (isEmptySeparator) {
-                    sb.append(a[i]);
-                } else {
-                    sb.append(separator).append(a[i]);
-                }
+        if (isEmptySeparator) {
+            for (int i = fromIndex + 1; i < toIndex; i++) {
+                sb.append(a[i]);
+            }
+        } else {
+            for (int i = fromIndex + 1; i < toIndex; i++) {
+                sb.append(separator).append(a[i]);
             }
         }
 
@@ -1480,17 +1478,16 @@ public final class Joiner implements Closeable {
             return this;
         }
 
-        StringBuilder sb = null;
+        final StringBuilder sb = prepareBuilder();
+        sb.append(a[fromIndex]);
 
-        for (int i = fromIndex; i < toIndex; i++) {
-            if (sb == null) {
-                sb = prepareBuilder().append(a[i]);
-            } else {
-                if (isEmptySeparator) {
-                    sb.append(a[i]);
-                } else {
-                    sb.append(separator).append(a[i]);
-                }
+        if (isEmptySeparator) {
+            for (int i = fromIndex + 1; i < toIndex; i++) {
+                sb.append(a[i]);
+            }
+        } else {
+            for (int i = fromIndex + 1; i < toIndex; i++) {
+                sb.append(separator).append(a[i]);
             }
         }
 
@@ -2036,7 +2033,7 @@ public final class Joiner implements Closeable {
         assertNotClosed();
 
         if (N.notEmpty(c)) {
-            return appendAll(c, 0, c.size());
+            return appendAll((Iterable<?>) c);
         }
 
         return this;
@@ -2076,10 +2073,22 @@ public final class Joiner implements Closeable {
 
         StringBuilder sb = null;
 
+        if (c instanceof List<?> list && InternalUtil.isIndexReadable(c)) {
+            for (int i = fromIndex; i < toIndex; i++) {
+                final Object e = list.get(i);
+
+                if (e != null || !skipNulls) {
+                    sb = appendRendered(sb, toString(e));
+                }
+            }
+
+            return this;
+        }
+
         final Iterator<?> iter;
 
         if (c instanceof List) {
-            // Positioned directly: O(1) for a RandomAccess list, and LinkedList walks from the nearer end.
+            // LinkedList walks from the nearer end.
             iter = ((List<?>) c).listIterator(fromIndex);
         } else {
             // A general Collection has no positional access, so the leading `fromIndex` elements must be walked over.
@@ -2121,7 +2130,20 @@ public final class Joiner implements Closeable {
     public Joiner appendAll(final Iterable<?> c) throws IllegalStateException {
         assertNotClosed();
 
-        if (c != null) {
+        // Index fast path only for the list classes InternalUtil.isIndexReadable allows (no iterator allocation);
+        // every other Iterable, including other RandomAccess lists and ArrayList subclasses, is iterated without
+        // calling size().
+        if (c instanceof List<?> list && InternalUtil.isIndexReadable(c)) {
+            StringBuilder sb = null;
+
+            for (int i = 0, len = list.size(); i < len; i++) {
+                final Object e = list.get(i);
+
+                if (e != null || !skipNulls) {
+                    sb = appendRendered(sb, toString(e));
+                }
+            }
+        } else if (c != null) {
             StringBuilder sb = null;
 
             for (final Object e : c) {
@@ -2157,7 +2179,17 @@ public final class Joiner implements Closeable {
 
         N.checkArgNotNull(filter, cs.filter);
 
-        if (c != null) {
+        if (c instanceof List<? extends T> list && InternalUtil.isIndexReadable(c)) {
+            StringBuilder sb = null;
+
+            for (int i = 0, len = list.size(); i < len; i++) {
+                final T e = list.get(i);
+
+                if (filter.test(e)) {
+                    sb = appendRendered(sb, toString(e));
+                }
+            }
+        } else if (c != null) {
             StringBuilder sb = null;
 
             for (final T e : c) {
@@ -2389,7 +2421,7 @@ public final class Joiner implements Closeable {
     /**
      * Appends a key-value pair with a String value to the joiner.
      * The key and value are separated by the configured keyValueDelimiter.
-     * Both key and value are formatted according to the trimBeforeAppend, stripBeforeAppend, and nullText settings.
+     * Both key and value are formatted according to the trimBeforeAppend, stripBeforeAppend, and {@link #useForNull(String)} settings (never skipped).
      * If multiple entries are appended, they are separated by the configured separator.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2419,7 +2451,7 @@ public final class Joiner implements Closeable {
     /**
      * Appends a key-value pair with a CharSequence value to the joiner.
      * The key and value are separated by the configured keyValueDelimiter.
-     * Both key and value are formatted according to the trimBeforeAppend, stripBeforeAppend, and nullText settings.
+     * Both key and value are formatted according to the trimBeforeAppend, stripBeforeAppend, and {@link #useForNull(String)} settings (never skipped).
      * If multiple entries are appended, they are separated by the configured separator.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2447,7 +2479,7 @@ public final class Joiner implements Closeable {
     /**
      * Appends a key-value pair with a StringBuilder value to the joiner.
      * The key and value are separated by the configured keyValueDelimiter.
-     * Both key and value are formatted according to the trimBeforeAppend, stripBeforeAppend, and nullText settings.
+     * Both key and value are formatted according to the trimBeforeAppend, stripBeforeAppend, and {@link #useForNull(String)} settings (never skipped).
      * If multiple entries are appended, they are separated by the configured separator.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2512,8 +2544,8 @@ public final class Joiner implements Closeable {
     /**
      * Appends a {@code Map.Entry} to the joiner.
      * The entry's key and value are separated by the configured key-value separator.
-     * A {@code null} entry is appended as the configured {@code null} text. A {@code null} key or
-     * value is rendered using the configured {@code null} text.
+     * A {@code null} entry is appended as the configured {@code null} text (see {@link #useForNull(String)}), never skipped.
+     * A {@code null} key or value is likewise rendered using the configured {@code null} text, never skipped.
      * If multiple entries are appended, they are separated by the configured separator.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2563,7 +2595,11 @@ public final class Joiner implements Closeable {
         assertNotClosed();
 
         if (N.notEmpty(m)) {
-            return appendEntries(m, 0, m.size());
+            StringBuilder sb = null;
+
+            for (final Map.Entry<?, ?> entry : m.entrySet()) {
+                sb = appendRenderedEntry(sb, toString(entry.getKey()), toString(entry.getValue()));
+            }
         }
 
         return this;
@@ -2756,7 +2792,7 @@ public final class Joiner implements Closeable {
      * and the property value as the value, separated by the configured key-value separator.
      * Properties with {@code null} values are skipped.
      * If {@code bean} is {@code null}, this Joiner is returned unchanged.
-     * The bean's class must be a valid JavaBean with getter/setter methods defined.
+     * The bean's class must be a valid bean class recognized by {@link Beans#isBeanClass(Class)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2775,8 +2811,8 @@ public final class Joiner implements Closeable {
      * @param bean the bean object whose properties to append; may be {@code null}
      * @return this Joiner instance for method chaining
      * @throws IllegalStateException if this Joiner has been closed. Checked before argument validation.
-     * @throws IllegalArgumentException if {@code bean} is not {@code null} and its class is not a valid JavaBean
-     *         (i.e., does not have proper getter/setter methods).
+     * @throws IllegalArgumentException if {@code bean} is not {@code null} and its class is not a valid bean class
+     *         recognized by {@link Beans#isBeanClass(Class)}.
      * @see #appendBean(Object, Collection)
      * @see #appendBean(Object, boolean, Set)
      */
@@ -2789,8 +2825,8 @@ public final class Joiner implements Closeable {
      * <p>
      * This method extracts and appends only the properties whose names are included in the
      * {@code selectPropNames} collection. Each property is formatted as a key-value pair
-     * using the configured separators. The bean object must be a valid JavaBean with
-     * proper getter/setter methods.
+     * using the configured separators. The bean's class must be a valid bean class recognized by
+     * {@link Beans#isBeanClass(Class)}.
      * If {@code selectPropNames} is {@code null} or empty, no properties are appended.
      * </p>
      *
@@ -2844,8 +2880,8 @@ public final class Joiner implements Closeable {
      *            any property values are read or appended.
      * @return this Joiner instance for method chaining
      * @throws IllegalStateException if this Joiner has been closed. Checked before argument validation.
-     * @throws IllegalArgumentException if {@code bean} is not {@code null} and its class is not a valid JavaBean
-     *         (i.e., doesn't have proper getter/setter methods), or if {@code selectPropNames} contains a name that
+     * @throws IllegalArgumentException if {@code bean} is not {@code null} and its class is not a valid bean class
+     *         recognized by {@link Beans#isBeanClass(Class)}, or if {@code selectPropNames} contains a name that
      *         is not a readable property of that class.
      * @see #appendBean(Object)
      * @see #appendBean(Object, boolean, Set)
@@ -2859,7 +2895,7 @@ public final class Joiner implements Closeable {
 
         final Class<?> cls = bean.getClass();
 
-        N.checkArgument(Beans.isBeanClass(cls), "'bean' must be bean class with getter/setter methods"); //NOSONAR
+        N.checkArgument(Beans.isBeanClass(cls), "'bean' must be a valid bean class: %s", cls); //NOSONAR
 
         if (N.isEmpty(selectPropNames)) {
             return this;
@@ -2867,23 +2903,30 @@ public final class Joiner implements Closeable {
 
         final BeanInfo beanInfo = ParserUtil.getBeanInfo(cls);
 
-        final List<String> validatedPropNames = new ArrayList<>(selectPropNames.size());
+        final int propCount = selectPropNames.size();
+        final List<String> validatedPropNames = new ArrayList<>(propCount);
+        final List<PropInfo> resolvedPropInfos = new ArrayList<>(propCount);
 
         for (final String propName : selectPropNames) {
-            if (beanInfo.getPropInfo(propName) == null && beanInfo.getPropInfoChain(propName).isEmpty()) {
+            final PropInfo propInfo = beanInfo.getPropInfo(propName);
+
+            if (propInfo == null && beanInfo.getPropInfoChain(propName).isEmpty()) {
                 throw new IllegalArgumentException("No getter method found with property name: " + propName + " in class: " + cls.getCanonicalName());
             }
 
             validatedPropNames.add(propName);
+            resolvedPropInfos.add(propInfo);
         }
 
         StringBuilder sb = null;
         Object propValue = null;
 
-        for (final String propName : validatedPropNames) {
-            propValue = beanInfo.getPropValue(bean, propName);
+        for (int i = 0, len = validatedPropNames.size(); i < len; i++) {
+            final String propName = validatedPropNames.get(i);
+            final PropInfo propInfo = resolvedPropInfos.get(i);
+            propValue = propInfo != null ? propInfo.getPropValue(bean) : beanInfo.getPropValue(bean, propName);
 
-            sb = appendRenderedEntry(sb, propName, toString(propValue));
+            sb = appendRenderedEntry(sb, format(propName), toString(propValue));
         }
 
         return this;
@@ -2918,12 +2961,13 @@ public final class Joiner implements Closeable {
      * <p>If {@code bean} is {@code null}, this Joiner is returned unchanged.</p>
      *
      * @param bean the bean object whose properties to append; may be {@code null}
-     * @param ignoreNullProperty if {@code true}, properties with {@code null} values are skipped
+     * @param ignoreNullProperty if {@code true}, properties with {@code null} values are skipped; if {@code false},
+     *        {@code null} property values are rendered using the configured {@code null} text (see {@link #useForNull(String)})
      * @param ignoredPropNames set of property names to exclude from appending; may be {@code null} or empty
      * @return this Joiner instance for method chaining
      * @throws IllegalStateException if this Joiner has been closed. Checked before argument validation.
-     * @throws IllegalArgumentException if {@code bean} is not {@code null} and its class is not a valid JavaBean with
-     *         getter/setter methods.
+     * @throws IllegalArgumentException if {@code bean} is not {@code null} and its class is not a valid bean class
+     *         recognized by {@link Beans#isBeanClass(Class)}.
      * @see #appendBean(Object)
      * @see #appendBean(Object, Collection)
      */
@@ -2937,22 +2981,34 @@ public final class Joiner implements Closeable {
 
         final Class<?> cls = bean.getClass();
 
-        N.checkArgument(Beans.isBeanClass(cls), "'bean' must be bean class with getter/setter methods");
+        N.checkArgument(Beans.isBeanClass(cls), "'bean' must be a valid bean class: %s", cls);
 
-        final boolean hasIgnoredPropNames = N.notEmpty(ignoredPropNames);
         final BeanInfo beanInfo = ParserUtil.getBeanInfo(cls);
+        Set<String> canonicalIgnored = null;
+
+        if (N.notEmpty(ignoredPropNames)) {
+            canonicalIgnored = N.newHashSet(ignoredPropNames.size());
+
+            for (final String name : ignoredPropNames) {
+                if (name != null) {
+                    final PropInfo pi = beanInfo.getPropInfo(name);
+                    canonicalIgnored.add(pi != null ? pi.name : name);
+                }
+            }
+        }
+
         StringBuilder sb = null;
         Object propValue = null;
 
-        for (final String propName : Beans.getPropNameList(cls)) {
-            if (hasIgnoredPropNames && ignoredPropNames.contains(propName)) {
+        for (final PropInfo propInfo : beanInfo.propInfoList) {
+            if (canonicalIgnored != null && canonicalIgnored.contains(propInfo.name)) {
                 continue;
             }
 
-            propValue = beanInfo.getPropValue(bean, propName);
+            propValue = propInfo.getPropValue(bean);
 
             if (propValue != null || !ignoreNullProperty) {
-                sb = appendRenderedEntry(sb, propName, toString(propValue));
+                sb = appendRenderedEntry(sb, propInfo.name, toString(propValue));
             }
         }
 
@@ -2991,8 +3047,8 @@ public final class Joiner implements Closeable {
      * @param filter the bi-predicate to test property names and values; only properties that pass are appended
      * @return this Joiner instance for method chaining
      * @throws IllegalStateException if this Joiner has been closed. Checked before argument validation.
-     * @throws IllegalArgumentException if {@code bean} is not {@code null} and its class is not a valid JavaBean with
-     *         getter/setter methods, or if {@code filter} is {@code null}.
+     * @throws IllegalArgumentException if {@code bean} is not {@code null} and its class is not a valid bean class
+     *         recognized by {@link Beans#isBeanClass(Class)}, or if {@code filter} is {@code null}.
      * @see #appendBean(Object)
      */
     public Joiner appendBean(final Object bean, final BiPredicate<? super String, ? super Object> filter)
@@ -3000,7 +3056,7 @@ public final class Joiner implements Closeable {
         assertNotClosed();
 
         if (bean != null) {
-            N.checkArgument(Beans.isBeanClass(bean.getClass()), "'bean' must be bean class with getter/setter methods");
+            N.checkArgument(Beans.isBeanClass(bean.getClass()), "'bean' must be a valid bean class: %s", bean.getClass());
         }
 
         N.checkArgNotNull(filter, cs.filter);
@@ -3015,14 +3071,14 @@ public final class Joiner implements Closeable {
         StringBuilder sb = null;
         Object propValue = null;
 
-        for (final String propName : Beans.getPropNameList(cls)) {
-            propValue = beanInfo.getPropValue(bean, propName);
+        for (final PropInfo propInfo : beanInfo.propInfoList) {
+            propValue = propInfo.getPropValue(bean);
 
-            if (!filter.test(propName, propValue)) {
+            if (!filter.test(propInfo.name, propValue)) {
                 continue;
             }
 
-            sb = appendRenderedEntry(sb, propName, toString(propValue));
+            sb = appendRenderedEntry(sb, propInfo.name, toString(propValue));
         }
 
         return this;
@@ -3059,11 +3115,8 @@ public final class Joiner implements Closeable {
         N.checkArgNotNegative(n, cs.n);
 
         if (n > 0) {
-            // Format exactly once, as append(String) would. In particular, a configured null token
-            // is literal text and must not be trimmed on one repeat path but preserved on another.
-            final String repeated = Strings.repeat(format(str), n, separator);
-
-            prepareBuilder().append(repeated);
+            // Format once, as append(String) would, so a configured null token is preserved literally.
+            appendRepeated(format(str), n);
         }
 
         return this;
@@ -3105,9 +3158,7 @@ public final class Joiner implements Closeable {
 
         if (n > 0) {
             // Render before prepareBuilder() - see append(Object).
-            final String repeated = Strings.repeat(toString(obj), n, separator);
-
-            prepareBuilder().append(repeated);
+            appendRepeated(toString(obj), n);
         }
 
         return this;
@@ -3128,7 +3179,7 @@ public final class Joiner implements Closeable {
      * Joiner.with(", ").append("a").merge(Joiner.with(", ").append("")).toString();  // "a, "  - other holds one empty element
      * }</pre>
      *
-     * <p>Remember to close {@code other} Joiner if {@code reuseBuffer} is set to {@code true}.
+     * <p>Remember to close {@code other} Joiner if {@code reuseBuffer} is set to {@code true}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3168,11 +3219,27 @@ public final class Joiner implements Closeable {
                 // append(CharSequence, int, int) copies a StringBuilder source one char at a time; the whole-builder
                 // append below is a bulk array copy.
                 builder.append(other.buffer);
-            } else {
-                // Bulk-copy the whole content, then drop the other Joiner's prefix (another bulk move).
-                final int start = builder.length();
-                builder.append(other.buffer);
-                builder.delete(start, start + prefixLength);
+            } else if (length > prefixLength) {
+                boolean latin1Prefix = true;
+
+                for (int i = 0; i < prefixLength; i++) {
+                    if (other.prefix.charAt(i) > 0xFF) {
+                        latin1Prefix = false;
+                        break;
+                    }
+                }
+
+                if (latin1Prefix) {
+                    // Bulk-copy the whole content, then drop the other Joiner's prefix (another bulk move).
+                    // append(CharSequence, int, int) would copy a StringBuilder source one char at a time.
+                    final int start = builder.length();
+                    builder.append(other.buffer);
+                    builder.delete(start, start + prefixLength);
+                } else {
+                    // A non-Latin-1 prefix must not be copied at all: it would inflate a Latin-1 builder to UTF-16
+                    // even though it is deleted right after. substring() is a bulk copy that compresses the payload.
+                    builder.append(other.buffer.substring(prefixLength, length));
+                }
             }
         } else if (other.latestToStringValue != null) {
             // Once the other Joiner's pooled builder has been released -- by a reuse-mode toString(), or by
@@ -3222,7 +3289,7 @@ public final class Joiner implements Closeable {
      * <p>The underlying {@code StringBuilder} is recycled after this method is called when
      * {@code reuseBuffer} is enabled. The materialized content is retained, so later calls remain
      * stable and additional elements can still be appended. Buffer reuse is one-shot; call
-     * {@link #reuseBuffer()} again before a later append to pool that later builder as well.
+     * {@link #reuseBuffer()} again before a later append to pool that later builder as well.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3239,7 +3306,7 @@ public final class Joiner implements Closeable {
             // Once the pooled builder has been released -- by an earlier reuse-mode toString(), or by close() --
             // the content lives on in latestToStringValue (appending continues from it), so report that.
             if (latestToStringValue != null) {
-                return suffix.isEmpty() ? latestToStringValue : latestToStringValue + suffix;
+                return suffix.isEmpty() ? latestToStringValue : latestToStringValue.concat(suffix);
             }
 
             return emptyValue;
@@ -3268,7 +3335,7 @@ public final class Joiner implements Closeable {
      * is appended when it is not empty; otherwise nothing is appended.
      *
      * <p>The underlying {@code StringBuilder} will be recycled after this method is called
-     * if {@code reuseBuffer} is set to {@code true} (via the internal {@link #toString()} call).</p>
+     * if {@code reuseBuffer} is set to {@code true}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3289,6 +3356,39 @@ public final class Joiner implements Closeable {
         // Without it a null appendable was rejected or accepted depending on the Joiner's own state: a fresh
         // Joiner with an empty emptyValue never touched it and quietly returned null.
         N.checkArgNotNull(appendable, cs.appendable);
+
+        if (appendable instanceof StringBuilder target) {
+            // Bulk-copy directly from buffer when reuseBuffer is off to avoid materializing intermediate Strings.
+            synchronized (this) {
+                if (buffer != null) {
+                    try {
+                        if (reuseBuffer) {
+                            latestToStringValue = buffer.toString();
+                            target.append(latestToStringValue);
+                        } else {
+                            target.append(buffer);
+                            latestToStringValue = null;
+                        }
+
+                        if (!suffix.isEmpty()) {
+                            target.append(suffix);
+                        }
+                    } finally {
+                        recycleBuffer();
+                    }
+                } else if (latestToStringValue != null) {
+                    target.append(latestToStringValue);
+
+                    if (!suffix.isEmpty()) {
+                        target.append(suffix);
+                    }
+                } else if (Strings.isNotEmpty(emptyValue)) {
+                    target.append(emptyValue);
+                }
+            }
+
+            return appendable;
+        }
 
         // latestToStringValue carries the content after a reuse-mode toString(); route it through
         // toString() below instead of falling into the empty-value branch.
@@ -3393,11 +3493,99 @@ public final class Joiner implements Closeable {
 
         isClosed = true;
 
-        if (reuseBuffer && buffer != null) {
-            latestToStringValue = buffer.toString();
+        try {
+            if (reuseBuffer && buffer != null) {
+                latestToStringValue = buffer.toString();
+            }
+        } finally {
+            recycleBuffer();
+        }
+    }
+
+    private void appendRepeated(final String rendered, final int n) {
+        assertNotClosed();
+
+        if (rendered.isEmpty() && isEmptySeparator) {
+            prepareBuilder();
+            return;
         }
 
-        recycleBuffer();
+        final long addedLen = (long) rendered.length() * n + (long) separator.length() * (n - 1);
+        // Include existing buffer/snapshot or prefix length plus the separator prepareBuilder() will append,
+        // so an overflowing repeat fails fast, before this joiner is touched.
+        final long baseLen = buffer != null ? (long) buffer.length() + separator.length()
+                : (latestToStringValue != null ? (long) latestToStringValue.length() + separator.length() : prefix.length());
+        final long requiredLen = baseLen + addedLen;
+
+        if (requiredLen > Integer.MAX_VALUE - 8) {
+            throw new OutOfMemoryError("Required length exceeds implementation limit: " + requiredLen);
+        }
+
+        // A real allocation failure (legal length, heap exhausted) must leave this joiner as it was, like the
+        // length overflow above. prepareBuilder() commits the separator (or the prefix of a joiner with no
+        // element yet), so the capacity for separator + repeated content is reserved on an existing buffer
+        // before prepareBuilder() runs: if that reservation fails, nothing has been written. A reservation
+        // cannot rule out every later failure - a builder created by this call has to exist before it can be
+        // sized, and a Latin-1 builder is re-allocated once more when the appended text is not Latin-1 - so the
+        // catch block rolls back whatever was written: without it "ok" + failed repeat would read "ok,", and a
+        // joiner with no element yet would hold the bare prefix (toString() giving prefix + suffix instead of
+        // the emptyValue).
+        final StringBuilder oldBuffer = buffer;
+        final int oldLen = oldBuffer == null ? 0 : oldBuffer.length();
+        final int oldCapacity = oldBuffer == null ? 0 : oldBuffer.capacity();
+        final String oldSnapshot = latestToStringValue;
+
+        try {
+            if (oldBuffer != null && addedLen > 0) {
+                oldBuffer.ensureCapacity((int) requiredLen);
+            }
+
+            final StringBuilder sb = prepareBuilder();
+
+            if (oldBuffer == null && addedLen > 0) {
+                sb.ensureCapacity((int) requiredLen);
+            }
+
+            if (isEmptySeparator) {
+                sb.repeat(rendered, n);
+            } else {
+                sb.append(rendered);
+
+                if (n > 1) {
+                    if (rendered.isEmpty()) {
+                        sb.repeat(separator, n - 1);
+                    } else if (n >= 4 && (long) separator.length() + rendered.length() <= 1024) {
+                        sb.repeat(separator.concat(rendered), n - 1);
+                    } else {
+                        for (int i = 1; i < n; i++) {
+                            sb.append(separator).append(rendered);
+                        }
+                    }
+                }
+            }
+        } catch (final OutOfMemoryError e) {
+            if (oldBuffer != null) {
+                oldBuffer.setLength(oldLen); // shrinking never allocates
+
+                if (oldBuffer.capacity() > oldCapacity) {
+                    // Give back the capacity reserved for the failed repeat as well: kept, it would pin that
+                    // memory and make the next append that has to re-encode the builder fail in turn.
+                    oldBuffer.trimToSize();
+                }
+            } else if (buffer != null) {
+                // The builder was created by this call: drop it again (back to the pool in reuse mode).
+                final StringBuilder newBuffer = buffer;
+                buffer = null;
+
+                if (reuseBuffer) {
+                    Objectory.recycle(newBuffer);
+                }
+            }
+
+            latestToStringValue = oldSnapshot;
+
+            throw e;
+        }
     }
 
     private String format(final String text) {
@@ -3520,11 +3708,10 @@ public final class Joiner implements Closeable {
     // concurrent appending is still unsupported.
     private synchronized void recycleBuffer() {
         if (reuseBuffer) {
-            Objectory.recycle(buffer);
+            final StringBuilder sb = buffer;
             buffer = null;
-
-            // reset reuseBuffer.
             reuseBuffer = false;
+            Objectory.recycle(sb);
         }
     }
 

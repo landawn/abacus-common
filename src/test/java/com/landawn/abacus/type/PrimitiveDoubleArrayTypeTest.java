@@ -267,4 +267,20 @@ public class PrimitiveDoubleArrayTypeTest extends TestBase {
         assertThrows(NumberFormatException.class, () -> type.valueOf("[\"\\\\u0031\"]"));
         assertEquals(IllegalArgumentException.class, assertThrows(IllegalArgumentException.class, () -> type.valueOf("[1,,2]")).getClass());
     }
+
+    @Test
+    public void testAppendToStringBufferAndCharacterWriter() throws Exception {
+        final double[] arr = { 1.5d, -2.25d };
+        final StringBuffer sbuf = new StringBuffer();
+        type.appendTo(sbuf, arr);
+        assertEquals("[1.5, -2.25]", sbuf.toString());
+
+        final com.landawn.abacus.util.BufferedJsonWriter bw = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            type.appendTo(bw, arr);
+            assertEquals("[1.5, -2.25]", bw.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(bw);
+        }
+    }
 }

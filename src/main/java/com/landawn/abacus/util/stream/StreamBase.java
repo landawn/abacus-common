@@ -18,27 +18,35 @@ import java.io.Serial;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.lang.reflect.Array;
+import java.math.BigInteger;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Random;
+import java.util.Set;
 import java.util.Spliterator;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Function;
@@ -47,10 +55,10 @@ import java.util.function.Supplier;
 import com.landawn.abacus.annotation.Internal;
 import com.landawn.abacus.annotation.LazyEvaluation;
 import com.landawn.abacus.annotation.SuppressFBWarnings;
+import com.landawn.abacus.exception.UncheckedInterruptedException;
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
 import com.landawn.abacus.util.AsyncExecutor;
-import com.landawn.abacus.util.BiMap;
 import com.landawn.abacus.util.BooleanList;
 import com.landawn.abacus.util.ByteIterator;
 import com.landawn.abacus.util.ByteList;
@@ -97,8 +105,8 @@ import com.landawn.abacus.util.Tuple;
 import com.landawn.abacus.util.Tuple.Tuple3;
 import com.landawn.abacus.util.Wrapper;
 import com.landawn.abacus.util.cs;
-import com.landawn.abacus.util.function.TriFunction;
 import com.landawn.abacus.util.u.Optional;
+import com.landawn.abacus.util.function.TriFunction;
 
 /**
  * Abstract base class for stream implementations, providing common functionality and utilities
@@ -115,6 +123,10 @@ import com.landawn.abacus.util.u.Optional;
  * <p>Element processing is generally deferred until traversal; individual operations document
  * any eager behavior. It supports both sequential and parallel execution modes, with sophisticated
  * thread pool management to avoid deadlocks and optimize resource usage.
+ *
+ * <p>Stream sources and input collections, arrays, or iterables passed to stream operations are not
+ * defensively snapshotted against external mutation and should not be modified while the stream is
+ * being constructed or traversed; otherwise, unexpected behavior or results may occur.
  *
  * <p>Thread Pool Management:
  * This class maintains a shared thread pool for parallel operations. The pool is sized based
@@ -162,12 +174,27 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     static final int MAX_BUFFERED_SIZE = 10240;
     static final int DEFAULT_BUFFERED_SIZE_PER_ITERATOR = 64;
 
+    /**
+     * Largest capacity for which {@code buffered(int)} and {@code Stream.newBoundedQueue(int)} use an
+     * {@code ArrayBlockingQueue}, which allocates its whole backing array up front; a larger capacity gets a
+     * {@code LinkedBlockingQueue} with the same capacity, which allocates per element, so a large bound is a limit
+     * rather than an eager allocation. The same threshold as {@code Seq}'s constant of this name, and deliberately above
+     * {@link #MAX_BUFFERED_SIZE}, which used to be the threshold and still sizes other buffers: with a
+     * {@code LinkedBlockingQueue}, {@code buffered(20_000)} and {@code buffered(60_000)} over 2,000,000 elements took
+     * about 1.5 times as long in Stream and twice as long in Seq (deep review 2026-11-30, round 11 E8 and round 12 D7).
+     */
+    static final int MAX_ARRAY_BLOCKING_QUEUE_CAPACITY = 1 << 16;
+
     // Largest array the sequential primitive mapMulti buffers may grow to (the usual VM array-size headroom).
     private static final int MAX_MAP_MULTI_BUFFER_SIZE = Integer.MAX_VALUE - 8;
 
     static final int BATCH_SIZE_FOR_FLUSH = 1000;
 
     static final int MAX_SIZE_FOR_PRINTLN = 1000;
+
+    // deep review 2026-11-30 (round 11, E3): the longest text of one element in an exception message, as in Seq: an
+    // element's toString() is arbitrary user data and may be huge or multi-line.
+    static final int MAX_ELEMENT_LENGTH_IN_ERROR_MSG = 128;
 
     @SuppressWarnings("rawtypes")
     static final Comparator NULL_MIN_COMPARATOR = Comparators.nullsFirst();
@@ -211,41 +238,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
 
     static final Comparator<Indexed<?>> INDEXED_COMPARATOR = (a, b) -> N.compare(a.longIndex(), b.longIndex());
 
-    static final BiMap<Class<?>, Comparator<?>> DEFAULT_COMPARATOR_MAP = new BiMap<>();
-
-    static {
-        DEFAULT_COMPARATOR_MAP.put(char.class, CHAR_COMPARATOR);
-        DEFAULT_COMPARATOR_MAP.put(byte.class, BYTE_COMPARATOR);
-        DEFAULT_COMPARATOR_MAP.put(short.class, SHORT_COMPARATOR);
-        DEFAULT_COMPARATOR_MAP.put(int.class, INT_COMPARATOR);
-        DEFAULT_COMPARATOR_MAP.put(long.class, LONG_COMPARATOR);
-        DEFAULT_COMPARATOR_MAP.put(float.class, FLOAT_COMPARATOR);
-        DEFAULT_COMPARATOR_MAP.put(double.class, DOUBLE_COMPARATOR);
-        DEFAULT_COMPARATOR_MAP.put(Object.class, NATURAL_COMPARATOR);
-    }
-
-    static final Map<Class<?>, Integer> CLS_SEQ_MAP = new BiMap<>();
-
-    static {
-        int idx = 0;
-        CLS_SEQ_MAP.put(boolean[].class, idx++); // 0
-        CLS_SEQ_MAP.put(char[].class, idx++);
-        CLS_SEQ_MAP.put(byte[].class, idx++);
-        CLS_SEQ_MAP.put(short[].class, idx++);
-        CLS_SEQ_MAP.put(int[].class, idx++);
-        CLS_SEQ_MAP.put(long[].class, idx++);
-        CLS_SEQ_MAP.put(float[].class, idx++);
-        CLS_SEQ_MAP.put(double[].class, idx++); // 7
-        CLS_SEQ_MAP.put(BooleanList.class, idx++); // 8
-        CLS_SEQ_MAP.put(CharList.class, idx++);
-        CLS_SEQ_MAP.put(ByteList.class, idx++);
-        CLS_SEQ_MAP.put(ShortList.class, idx++);
-        CLS_SEQ_MAP.put(IntList.class, idx++);
-        CLS_SEQ_MAP.put(LongList.class, idx++);
-        CLS_SEQ_MAP.put(FloatList.class, idx++);
-        CLS_SEQ_MAP.put(DoubleList.class, idx++); // 15
-    }
-
     static final LocalRunnable EMPTY_CLOSE_HANDLER = () -> {
         // do nothing.
     };
@@ -270,11 +262,14 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
 
     static final SplitStrategy DEFAULT_SPLIT_STRATEGY = SplitStrategy.ITERATOR;
 
-    static final int MAX_POOLED_EXECUTOR_SIZE_FOR_VIRTUAL_THREAD = IOUtil.CPU_CORES;
-
     private static final AtomicInteger ACTIVE_THREAD_NUM = new AtomicInteger();
 
+    private static final ThreadPoolExecutor DEFAULT_THREAD_POOL_EXECUTOR;
+
     static final AsyncExecutor DEFAULT_ASYNC_EXECUTOR;
+
+    // The shared pool, with each task counted in ACTIVE_THREAD_NUM: see executor().
+    private static final Executor COUNTED_DEFAULT_EXECUTOR = StreamBase::executeCounted;
 
     static {
         // TODO dead lock if the total thread number started by this stream and its upstream is bigger than CORE_THREAD_POOL_SIZE(or CORE_THREAD_POOL_SIZE_FOR_ANDROID for Android).
@@ -303,169 +298,131 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
                 });
 
         threadPoolExecutor.setRejectedExecutionHandler((r, executor) -> {
-            //    // This should not be called.
-            //    if (activeThreadNum.get() > 0) {
-            //        activeThreadNum.decrementAndGet();
-            //    }
+            // deep review 2026-11-27 G17: the queue is unbounded, so a rejection means the pool was shut down - by the JVM
+            // shutdown hook below, for a stream still running in another hook or a daemon thread. Say so.
+            if (executor.isShutdown()) {
+                throw new RejectedExecutionException("The shared stream thread pool has been shut down (JVM shutdown in progress)");
+            }
 
-            // Since it should not happen, throw exception.
-            throw new RuntimeException("No task should be rejected by thread pool. This is an unexpected behavior");
+            // Otherwise it should not happen, throw exception.
+            throw new RejectedExecutionException("No task should be rejected by thread pool. This is an unexpected behavior");
         });
 
         threadPoolExecutor.allowCoreThreadTimeOut(true);
 
+        DEFAULT_THREAD_POOL_EXECUTOR = threadPoolExecutor;
+
         DEFAULT_ASYNC_EXECUTOR = new AsyncExecutor(threadPoolExecutor) {
             @Override
-            public ContinuableFuture<Void> execute(final Throwables.Runnable<? extends Exception> command)
+            protected <R> ContinuableFuture<R> execute(final FutureTask<? extends R> futureTask)
                     throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
-                N.checkArgNotNull(command, cs.command);
-
-                //    if (threadPoolExecutor.getActiveCount() >= MAX_THREAD_POOL_SIZE) {
-                //        throw new RejectedExecutionException("Task is rejected due to exceed max thread pool size: " + MAX_THREAD_POOL_SIZE);
-                //    }
-
-                //    if (logger.isDebugEnabled()) {
-                //        logger.debug("######: ActiveTaskCount-Executor: {}", activeThreadNum.get());
-                //    }
+                N.checkArgNotNull(futureTask, cs.futureTask);
 
                 ACTIVE_THREAD_NUM.incrementAndGet();
-
-                return super.execute(new FutureTask<>(() -> {
-                    try {
-                        command.run();
-                        return null;
-                    } finally {
-                        ACTIVE_THREAD_NUM.decrementAndGet();
-
-                        //    if (logger.isDebugEnabled()) {
-                        //        logger.debug("======: ActiveTaskCount-Pool: {}", threadPoolExecutor.getActiveCount());
-                        //    }
-                    }
-                }) {
-                    @Override
-                    public boolean cancel(final boolean mayInterruptIfRunning) {
-
-                        // Since it should not happen, throw exception.
-                        throw new RuntimeException("No task should be canceled if there is no call Future.cancel. This is an unexpected behavior");
-                    }
-                });
+                return submitReservedFutureTask(futureTask);
             }
 
             @Override
-            public <R> ContinuableFuture<R> execute(final Callable<? extends R> command)
-                    throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
-                N.checkArgNotNull(command, cs.command);
+            public void shutdown() {
+                throw new UnsupportedOperationException("Cannot shut down the shared default stream executor");
+            }
 
-                //    if (threadPoolExecutor.getActiveCount() >= MAX_THREAD_POOL_SIZE) {
-                //        throw new RejectedExecutionException("Task is rejected due to exceed max thread pool size: " + MAX_THREAD_POOL_SIZE);
-                //    }
-
-                //    if (logger.isDebugEnabled()) {
-                //        logger.debug("######: ActiveTaskCount-Executor: {}", activeThreadNum.get());
-                //    }
-
-                ACTIVE_THREAD_NUM.incrementAndGet();
-
-                return super.execute(new FutureTask<R>(() -> {
-                    try {
-                        return command.call();
-                    } finally {
-                        ACTIVE_THREAD_NUM.decrementAndGet();
-
-                        //    if (logger.isDebugEnabled()) {
-                        //        logger.debug("======: ActiveTaskCount-Pool: {}", threadPoolExecutor.getActiveCount());
-                        //    }
-                    }
-                }) {
-                    @Override
-                    public boolean cancel(final boolean mayInterruptIfRunning) {
-
-                        // Since it should not happen, throw exception.
-                        throw new RuntimeException("No task should be canceled if there is no call Future.cancel. This is an unexpected behavior");
-                    }
-                });
+            @Override
+            public void shutdownAndAwait(final long terminationTimeout, final TimeUnit timeUnit) {
+                throw new UnsupportedOperationException("Cannot shut down the shared default stream executor");
             }
         };
 
-        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+        try {
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
 
-            logger.info("Starting Stream shutdown");
+                logger.info("Starting Stream shutdown");
 
-            try {
-                threadPoolExecutor.shutdown();
+                try {
+                    threadPoolExecutor.shutdown();
 
-                //noinspection ResultOfMethodCallIgnored
-                threadPoolExecutor.awaitTermination(120, TimeUnit.SECONDS);
-            } catch (final InterruptedException e) {
-                Thread.currentThread().interrupt();
-                logger.warn("Not all Stream tasks completed successfully before shutdown");
-            } finally {
-                logger.info("Stream shutdown completed");
-            }
-        }));
+                    // deep review 2026-12-04 G18: wait, without shutdownNow(), so that work still in flight at exit (a
+                    // parallel or buffered stage, an async task) can finish rather than be interrupted. An abandoned
+                    // (never closed) parallel or buffered stage whose workers are blocked, e.g. on a full queue that is
+                    // no longer drained, keeps the pool from terminating, so this wait runs out and JVM exit is delayed
+                    // by up to 120 seconds (the workers are daemons and end with the JVM).
+                    //noinspection ResultOfMethodCallIgnored
+                    threadPoolExecutor.awaitTermination(120, TimeUnit.SECONDS);
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    logger.warn("Not all Stream tasks completed successfully before shutdown");
+                } finally {
+                    logger.info("Stream shutdown completed");
+                }
+            }));
+        } catch (final IllegalStateException | SecurityException e) {
+            // Worker threads are already daemons; allow StreamBase to initialize cleanly if loaded during JVM shutdown.
+            logger.warn("Failed to register Stream shutdown hook", e);
+        }
     }
 
     @SuppressWarnings("rawtypes")
     static final BiConsumer collectingCombiner = (t, u) -> {
+        // A Multiset is a Collection, handled by the first branch: Multiset.addAll(Collection) adds a Multiset argument's
+        // counts (deep review 2026-11-27 G17: a separate, unreachable Multiset branch followed the Map/StringBuilder ones).
         if (t instanceof Collection coll) {
             coll.addAll((Collection) u);
         } else if (t instanceof Map map) {
             map.putAll((Map) u);
         } else if (t instanceof StringBuilder sb) {
             sb.append((StringBuilder) u);
-        } else //noinspection ConstantValue
-        if (t instanceof Multiset multiset) {
-            multiset.addAll((Multiset) u);
         } else if (t instanceof Multimap multimap) {
             multimap.putValues((Multimap) u);
+        } else if (t instanceof IntList list) {
+            list.addAll((IntList) u);
+        } else if (t instanceof LongList list) {
+            list.addAll((LongList) u);
+        } else if (t instanceof DoubleList list) {
+            list.addAll((DoubleList) u);
+        } else if (t instanceof BooleanList list) {
+            list.addAll((BooleanList) u);
+        } else if (t instanceof CharList list) {
+            list.addAll((CharList) u);
+        } else if (t instanceof ByteList list) {
+            list.addAll((ByteList) u);
+        } else if (t instanceof ShortList list) {
+            list.addAll((ShortList) u);
+        } else if (t instanceof FloatList list) {
+            list.addAll((FloatList) u);
         } else {
-            final Class<?> cls = t.getClass();
-            final Integer num = CLS_SEQ_MAP.get(cls);
-
-            if (num == null) {
-                // Same type as the default branch below: every unsupported container type is an IllegalArgumentException.
-                throw new IllegalArgumentException(ClassUtil.getCanonicalClassName(cls)
-                        + " cannot be combined by default. Only Collection/Map/StringBuilder/Multiset/Multimap/BooleanList/IntList/.../DoubleList are supported");
-            }
-
-            switch (num) {
-                case 8:
-                    ((BooleanList) t).addAll((BooleanList) u);
-                    break;
-                case 9:
-                    ((CharList) t).addAll((CharList) u);
-                    break;
-                case 10:
-                    ((ByteList) t).addAll((ByteList) u);
-                    break;
-                case 11:
-                    ((ShortList) t).addAll((ShortList) u);
-                    break;
-                case 12:
-                    ((IntList) t).addAll((IntList) u);
-                    break;
-                case 13:
-                    ((LongList) t).addAll((LongList) u);
-                    break;
-                case 14:
-                    ((FloatList) t).addAll((FloatList) u);
-                    break;
-                case 15:
-                    ((DoubleList) t).addAll((DoubleList) u);
-                    break;
-
-                default:
-                    throw new IllegalArgumentException(ClassUtil.getCanonicalClassName(cls)
-                            + " cannot be combined by default. Only Collection/Map/StringBuilder/Multiset/Multimap/BooleanList/IntList/.../DoubleList are supported");
-            }
+            throw new IllegalArgumentException(ClassUtil.getCanonicalClassName(t.getClass())
+                    + " cannot be combined by default. Only Collection/Map/StringBuilder/Multiset/Multimap/BooleanList/IntList/.../DoubleList are supported");
         }
     };
 
     private final boolean sorted;
     private final Comparator<? super T> cmp;
     private Deque<LocalRunnable> closeHandlers;
-    // Default initialization avoids a redundant volatile write on every stream allocation.
-    private volatile boolean isClosed;
+    // An open stream needs no extra allocation. Registration and cached-view creation install a private
+    // lock only when needed. Closing replaces either open state with a row reservation or the owning thread.
+    // deep review 2026-11-30 (round 13, F1): a contended close holds the record of the close (InternalUtil.newCloseWait)
+    // here. The closers that wait are recorded in one place for streams and Seq (com.landawn.abacus.util.CloseWaits,
+    // reached through the @Internal bridge methods of InternalUtil), so that a close cycle through a stream and a
+    // sequence is recognised; it used to be a wait-for graph of StreamBase's own, which Seq's did not see.
+    private volatile Object closeState;
+    private static final Object HANDLERS_DONE = new Object();
+    private static final VarHandle CLOSE_STATE;
+
+    static {
+        try {
+            CLOSE_STATE = MethodHandles.lookup().findVarHandle(StreamBase.class, "closeState", Object.class);
+        } catch (final ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    static final class RegistrationLock {
+        private volatile JdbcRowClose[] rows;
+
+        private RegistrationLock(final JdbcRowClose[] rows) {
+            this.rows = rows;
+        }
+    }
 
     /**
      * Creates a stream carrying the given sortedness hint and close handlers.
@@ -482,6 +439,13 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         this.closeHandlers = isEmptyCloseHandlers(closeHandlers) ? null
                 : (closeHandlers instanceof LocalArrayDeque ? (LocalArrayDeque<LocalRunnable>) closeHandlers : new LocalArrayDeque<>(closeHandlers));
 
+        if (this.closeHandlers != null) {
+            final JdbcRowClose[] rows = jdbcRowsIn(this.closeHandlers);
+            if (rows != null) {
+                closeState = new RegistrationLock(rows);
+            }
+        }
+
         this.sorted = sorted;
         this.cmp = comparator;
     }
@@ -490,7 +454,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
      * {@inheritDoc}
      *
      * @throws IllegalStateException if this stream is already closed
-     * @throws IllegalArgumentException if {@code permitsPerSecond} is negative, zero, or NaN
+     * @throws IllegalArgumentException if {@code permitsPerSecond} is negative, zero, or NaN; this stream is closed
      */
     @Override
     public S rateLimited(final double permitsPerSecond) throws IllegalStateException, IllegalArgumentException {
@@ -506,7 +470,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
      * {@inheritDoc}
      *
      * @throws IllegalStateException if this stream is already closed
-     * @throws IllegalArgumentException if {@code duration} is {@code null}
+     * @throws IllegalArgumentException if {@code duration} is {@code null} or negative; this stream is closed
      * @throws ArithmeticException if {@code duration} cannot be represented as a {@code long} number of milliseconds;
      *         the stream is closed before the exception propagates
      */
@@ -515,6 +479,13 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         assertNotClosed();
         checkArgNotNull(duration, cs.duration);
 
+        if (duration.isNegative()) {
+            // deep review 2026-11-30 (round 12, D6): a negative duration is rejected, as Seq.delay(java.time.Duration)
+            // rejects it and with its message, before any conversion: toMillis() turns a value between -1 ms and 0 into 0
+            // and overflows for a huge one. The check closes this stream, as every argument check here does.
+            checkArgument(false, "'" + cs.duration + "' cannot be negative: " + duration);
+        }
+
         final long millis;
 
         try {
@@ -522,11 +493,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         } catch (final ArithmeticException e) {
             // An unrepresentable duration is an argument failure like delay(null): release this stream (and its
             // source) as every other argument check here does, but keep the documented ArithmeticException type.
-            try {
-                close();
-            } catch (final Throwable e2) {
-                e.addSuppressed(e2);
-            }
+            closeAfterFailure(e);
 
             throw e;
         }
@@ -535,14 +502,8 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     }
 
     /**
-     * Returns a stream consisting of the elements of this stream in a random order,
-     * using a new, unseeded {@link Random} created for this call.
+     * {@inheritDoc}
      *
-     * <p>This is a stateful intermediate operation. The generator is fast but <i>not</i> cryptographically
-     * secure; pass a {@link java.security.SecureRandom} to {@link #shuffled(Random)} when unpredictability matters.
-     *
-     * @return a new stream with elements in a randomly shuffled order
-     * @throws IllegalStateException if the stream is already closed
      * @see #shuffled(Random)
      */
     @Override
@@ -557,22 +518,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     }
 
     /**
-     * Returns a stream consisting of elements from this stream, skipping the first {@code offset}
-     * elements and then limiting the result to at most {@code maxSize} elements.
-     *
-     * <p>This is a short-circuit stateful intermediate operation equivalent to
-     * {@code skip(offset).limit(maxSize)}.
-     *
-     * <pre>{@code
-     * // Get elements 10 through 19 (0-based):
-     * stream.skipAndLimit(10, 10);
-     * }</pre>
-     *
-     * @param offset the number of leading elements to skip; must be non-negative
-     * @param maxSize the maximum number of elements to include; must be non-negative
-     * @return a new stream with at most {@code maxSize} elements, starting after skipping {@code offset} elements
-     * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code offset} or {@code maxSize} is negative.
+     * {@inheritDoc}
      */
     @Override
     public S skipAndLimit(final long offset, final long maxSize) throws IllegalStateException, IllegalArgumentException {
@@ -589,19 +535,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     }
 
     /**
-     * Returns an Optional containing the element at the given zero-based {@code position}
-     * in encounter order, or an empty Optional if the stream has fewer than
-     * {@code position + 1} elements. For an object stream, selecting a {@code null} element
-     * throws a {@link NullPointerException}.
-     *
-     * <p>This is a terminal short-circuit operation. The stream is closed after this call.
-     *
-     * @param position the zero-based index of the element to retrieve; must be non-negative
-     * @return an Optional containing the element at {@code position}, or an empty Optional
-     *         if the stream has fewer elements
-     * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code position} is negative.
-     * @throws NullPointerException if this is an object stream and the selected element is {@code null}
+     * {@inheritDoc}
      */
     @Override
     public OT elementAt(final long position) throws IllegalStateException, IllegalArgumentException, NullPointerException {
@@ -617,12 +551,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     }
 
     /**
-     * Collects all elements of this stream into an {@link ImmutableList}.
-     *
-     * <p>This is a terminal operation. The stream is closed after this call.
-     *
-     * @return an {@link ImmutableList} containing all stream elements in encounter order
-     * @throws IllegalStateException if the stream is already closed
+     * {@inheritDoc}
      */
     @Override
     public ImmutableList<T> toImmutableList() throws IllegalStateException {
@@ -632,14 +561,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     }
 
     /**
-     * Collects all elements of this stream into an {@link ImmutableSet}.
-     *
-     * <p>This is a terminal operation. The stream is closed after this call.
-     * Duplicate elements are silently discarded; the iteration order of the returned
-     * set is unspecified.
-     *
-     * @return an {@link ImmutableSet} containing the distinct elements of this stream
-     * @throws IllegalStateException if the stream is already closed
+     * {@inheritDoc}
      */
     @Override
     public ImmutableSet<T> toImmutableSet() throws IllegalStateException {
@@ -649,12 +571,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     }
 
     /**
-     * Returns an array containing all elements of this stream.
-     *
-     * <p>This is a terminal operation. The stream is closed after this call.
-     *
-     * @return an array of type {@code A} containing all stream elements
-     * @throws IllegalStateException if the stream is already closed
+     * {@inheritDoc}
      */
     @Override
     public A toArray() throws IllegalStateException {
@@ -714,15 +631,8 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     protected abstract boolean isEmpty();
 
     /**
-     * Returns a stream with the same elements as this stream, but if the stream is empty,
-     * a {@link java.util.NoSuchElementException} will be thrown when traversal first checks this source.
-     * Downstream operations that do not traverse the source, such as {@code limit(0)}, do not trigger the check.
+     * {@inheritDoc}
      *
-     * <p>This is an intermediate operation.
-     *
-     * @return a stream with the same elements, with an empty-check guard that throws when
-     *         traversal first checks the empty source
-     * @throws IllegalStateException if the stream is already closed
      * @see #throwIfEmpty(Supplier)
      */
     @Override
@@ -733,20 +643,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     }
 
     /**
-     * Returns a stream with the same elements as this stream, but if the stream is empty,
-     * the exception produced by {@code exceptionSupplier} will be thrown when traversal first checks this source.
-     * Downstream operations that do not traverse the source, such as {@code limit(0)}, do not trigger the check.
-     *
-     * <p>This is an intermediate operation.
-     *
-     * <p>If {@code exceptionSupplier} returns {@code null}, a {@code NullPointerException}
-     * ("exceptionSupplier returned null") is thrown by that traversal instead.
-     *
-     * @param exceptionSupplier a supplier that produces the exception to throw if the stream is empty
-     * @return a stream with the same elements, with an empty-check guard that throws when
-     *         traversal first checks the empty source
-     * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code exceptionSupplier} is {@code null}.
+     * {@inheritDoc}
      */
     @Override
     public S throwIfEmpty(final Supplier<? extends RuntimeException> exceptionSupplier) throws IllegalStateException, IllegalArgumentException {
@@ -760,25 +657,10 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     }
 
     /**
-     * Applies the given function to this stream if it is not empty, and returns an Optional
-     * containing the result. If the stream is empty, returns an empty Optional.
-     * If the function returns {@code null}, a {@link NullPointerException} is thrown.
+     * {@inheritDoc}
      *
-     * <p>This is a terminal operation. The stream is always closed after this call.
-     *
-     * <pre>{@code
-     * Optional<Long> count = stream.applyIfNotEmpty(Stream::count);
-     * }</pre>
-     *
-     * @param <R> the type of the result produced by the function
-     * @param <E> the type of exception that the function may throw
-     * @param function the function to apply to this stream if it is non-empty
-     * @return an Optional containing the result of applying {@code function} to this stream,
-     *         or an empty Optional if the stream is empty
-     * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code function} is {@code null}.
-     * @throws E if {@code function} throws while processing this nonempty stream
-     * @throws NullPointerException if {@code function} returns {@code null} for this nonempty stream
+     * <p>This stream is closed after this call in every case: when it is empty, after {@code function} has run, and when
+     * {@code function} fails.
      */
     @Override
     public <R, E extends Exception> Optional<R> applyIfNotEmpty(final Throwables.Function<? super S, ? extends R, E> function)
@@ -802,24 +684,10 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     }
 
     /**
-     * Passes this stream to the given consumer action if the stream is not empty,
-     * returning {@link OrElse#TRUE}. If the stream is empty, the action is not executed
-     * and {@link OrElse#FALSE} is returned, allowing optional chaining with {@code orElse(...)}.
+     * {@inheritDoc}
      *
-     * <p>This is a terminal operation. The stream is always closed after this call.
-     *
-     * <pre>{@code
-     * stream.acceptIfNotEmpty(s -> s.forEach(System.out::println))
-     *       .orElse(() -> System.out.println("Stream was empty"));
-     * }</pre>
-     *
-     * @param <E> the type of exception that the action may throw
-     * @param action the consumer to invoke with this stream if it is non-empty
-     * @return {@link OrElse#TRUE} if the stream was non-empty and the action was executed,
-     *         {@link OrElse#FALSE} otherwise
-     * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code action} is {@code null}.
-     * @throws E if the action throws a checked exception
+     * <p>This stream is closed after this call in every case: when it is empty, after {@code action} has run, and when
+     * {@code action} fails.
      */
     @Override
     public <E extends Exception> OrElse acceptIfNotEmpty(final Throwables.Consumer<? super S, E> action)
@@ -844,15 +712,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     }
 
     /**
-     * Prints the elements of this stream to standard output in a comma-separated, bracket-enclosed format.
-     * If the stream contains more than {@value #MAX_SIZE_FOR_PRINTLN} elements, the output is truncated
-     * and a trailing {@code ", ..."} suffix is appended.
-     *
-     * <p>This is a terminal operation. The stream is closed after this call.
-     *
-     * <p>Example output for a stream of {@code [1, 2, 3]}: {@code [1, 2, 3]}
-     *
-     * @throws IllegalStateException if the stream is already closed
+     * {@inheritDoc}
      */
     @Override
     public void println() throws IllegalStateException {
@@ -868,37 +728,27 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     }
 
     /**
-     * Returns {@code false}, indicating that this stream executes sequentially.
-     * Parallel stream implementations override this to return {@code true}.
-     *
-     * @return {@code false}
+     * {@inheritDoc}
      */
     @Override
     public boolean isParallel() {
+        // The sequential implementation; the parallel stream classes override it.
         return false;
     }
 
     /**
-     * Returns this stream as a sequential stream.
-     * Because this base implementation is already sequential, this method returns {@code this}.
-     *
-     * @return this stream
-     * @throws IllegalStateException if the stream is already closed
+     * {@inheritDoc}
      */
     @Override
     public S sequential() throws IllegalStateException {
         assertNotClosed();
 
+        // The sequential implementation returns this stream itself; the parallel stream classes override it.
         return (S) this;
     }
 
     /**
-     * Returns an equivalent parallel stream using the default maximum thread count.
-     *
-     * @return a parallel stream equivalent to this stream
-     * @throws IllegalStateException if the stream is already closed
-     * @see #parallel(int)
-     * @see #parallel(Executor)
+     * {@inheritDoc}
      */
     @Override
     public S parallel() throws IllegalStateException {
@@ -908,14 +758,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     }
 
     /**
-     * Returns an equivalent parallel stream using at most {@code maxThreadNum} threads,
-     * with the default executor.
-     *
-     * @param maxThreadNum the maximum number of threads to use for parallel execution;
-     *                     must be non-negative. A value of {@code 0} uses the default thread count.
-     * @return a parallel stream equivalent to this stream
-     * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code maxThreadNum} is negative.
+     * {@inheritDoc}
      */
     @Override
     public S parallel(final int maxThreadNum) throws IllegalStateException, IllegalArgumentException {
@@ -927,13 +770,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     }
 
     /**
-     * Returns an equivalent parallel stream using the default maximum thread count
-     * and the specified executor.
-     *
-     * @param executor the executor to use for parallel task submission
-     * @return a parallel stream equivalent to this stream
-     * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code executor} is {@code null}.
+     * {@inheritDoc}
      */
     @Override
     public S parallel(final Executor executor) throws IllegalStateException, IllegalArgumentException {
@@ -945,15 +782,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     }
 
     /**
-     * Returns an equivalent parallel stream using at most {@code maxThreadNum} threads
-     * and the given executor.
-     *
-     * @param maxThreadNum the maximum number of threads to use for parallel execution;
-     *                     must be non-negative. A value of {@code 0} uses the default thread count.
-     * @param executor the executor to use for parallel task submission
-     * @return a parallel stream equivalent to this stream
-     * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code maxThreadNum} is negative, or if {@code executor} is {@code null}.
+     * {@inheritDoc}
      */
     @Override
     public S parallel(final int maxThreadNum, final Executor executor) throws IllegalStateException, IllegalArgumentException {
@@ -967,16 +796,8 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         return parallel(checkMaxThreadNum(maxThreadNum, asyncExecutor), DEFAULT_SPLIT_STRATEGY, asyncExecutor, false);
     }
 
-    //    @Override
-
     /**
-     * Returns an equivalent parallel stream configured according to the given {@link ParallelSettings}.
-     * The settings specify the maximum thread count, split strategy, and executor to use.
-     *
-     * @param parallelSettings the parallel settings to apply; must not be {@code null}
-     * @return a parallel stream configured according to {@code parallelSettings}
-     * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code parallelSettings} is {@code null} or {@code parallelSettings.maxThreadNum()} is negative.
+     * {@inheritDoc}
      */
     @SuppressWarnings("deprecation")
     @Override
@@ -1003,17 +824,13 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
      * @param maxThreadNum the number of worker threads to use; already resolved to a positive value
      * @param splitStrategy how the source is split among the workers; never {@code null}
      * @param asyncExecutor the executor the workers are submitted to; never {@code null}
-     * @param cancelUncompletedThreads whether a short-circuiting terminal operation should try to
-     *        cancel the workers that are still running
+     * @param cancelUncompletedThreads whether to request cancellation of unfinished worker threads when a buffered
+     *        parallel stage stops early or closes
      * @return an equivalent parallel stream
      * @throws IllegalStateException if the stream is already closed.
      */
     protected abstract S parallel(final int maxThreadNum, final SplitStrategy splitStrategy, final AsyncExecutor asyncExecutor,
             final boolean cancelUncompletedThreads) throws IllegalStateException;
-
-    // protected abstract S parallel(final int maxThreadNum, final SplitStrategy splitStrategy, final AsyncExecutor asyncExecutor, final boolean cancelUncompletedThreads);
-
-    // protected abstract S parallel(final int maxThreadNum, final SplitStrategy splitStrategy, final AsyncExecutor asyncExecutor, final boolean cancelUncompletedThreads);
 
     /**
      * Resolves a requested thread count into the count that will actually be used.
@@ -1043,24 +860,33 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     }
 
     /**
-     * Applies the given stream operations switching to parallel mode if this stream is sequential,
-     * or staying parallel if it already is, and then switches back to sequential.
-     * This is a shorthand for "sequential-to-parallel-to-sequential" transformation.
+     * Returns {@code (carry * 2^64 + sum) / count}, correctly rounded to {@code double} (round half to even).
      *
-     * <p>On a sequential stream the parallel execution uses the default thread count and executor;
-     * a stream that is already parallel keeps its current thread count, split strategy and executor.
+     * <p>The quotient is computed with at least 55 significant bits and a non-zero remainder is folded into its lowest
+     * bit as a sticky bit, so the single correctly rounded {@link BigInteger#doubleValue()} rounds the exact mean. Runs
+     * once per {@code average()} call, only after an overflow.</p>
      *
-     * <pre>{@code
-     * // Apply expensive mapping in parallel, then continue sequentially:
-     * stream.sps(s -> s.map(expensiveMapper)).forEach(consumer);
-     * }</pre>
-     *
-     * @param <SS> the type of the resulting stream
-     * @param operation the stream operations to apply
-     * @return a sequential stream that is the result of applying {@code operation} in parallel
-     * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code operation} is {@code null}; this stream is closed
-     * @throws NullPointerException if {@code operation} returns {@code null}; this stream is closed
+     * @param carry the signed number of 2^64 wraps of {@code sum}
+     * @param sum the wrapped low 64 bits of the total, as a signed {@code long}
+     * @param count the number of elements, positive
+     * @return the correctly rounded mean
+     */
+    protected static double exactMean(final long carry, final long sum, final long count) {
+        final BigInteger total = BigInteger.valueOf(carry).shiftLeft(Long.SIZE).add(BigInteger.valueOf(sum));
+        final BigInteger magnitude = total.abs();
+        final BigInteger divisor = BigInteger.valueOf(count);
+        // magnitude / divisor > 2^(magnitude.bitLength() - divisor.bitLength() - 1), so this shift gives a quotient >= 2^54.
+        final int shift = Math.max(0, 55 - (magnitude.bitLength() - divisor.bitLength()));
+        final BigInteger[] quotientAndRemainder = magnitude.shiftLeft(shift).divideAndRemainder(divisor);
+        final BigInteger quotient = quotientAndRemainder[1].signum() == 0 ? quotientAndRemainder[0] : quotientAndRemainder[0].setBit(0);
+        // |mean| >= 2^-64 here (or 0), so the power-of-two scaling is exact.
+        final double mean = Math.scalb(quotient.doubleValue(), -shift);
+
+        return total.signum() < 0 ? -mean : mean;
+    }
+
+    /**
+     * {@inheritDoc}
      */
     @SuppressWarnings("rawtypes")
     @Override
@@ -1078,19 +904,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     }
 
     /**
-     * Applies the given stream operations in parallel using at most {@code maxThreadNum} threads,
-     * then switches the resulting stream back to sequential mode.
-     *
-     * @param <SS> the type of the resulting stream
-     * @param maxThreadNum the maximum number of threads to use for parallel execution;
-     *                     must be non-negative. A value of {@code 0} uses the default thread count.
-     * @param operation the stream operations to apply
-     * @return a sequential stream that is the result of applying {@code operation} with the specified
-     *         parallelism
-     * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code maxThreadNum} is negative, or if {@code operation} is {@code null}; this
-     *         stream is closed in either case
-     * @throws NullPointerException if {@code operation} returns {@code null}; this stream is closed
+     * {@inheritDoc}
      */
     @SuppressWarnings("rawtypes")
     @Override
@@ -1101,10 +915,11 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         checkArgNotNegative(maxThreadNum, cs.maxThreadNum);
         checkArgNotNull(operation, cs.operation);
 
-        if (isParallel() && maxThreadNum == maxThreadNum()) {
+        final int checkedMaxThreadNum = checkMaxThreadNum(maxThreadNum, asyncExecutor());
+
+        if (isParallel() && checkedMaxThreadNum == maxThreadNum()) {
             return linkCloseToThisAfter(() -> (SS) checkOpsResult(operation.apply((S) this)).sequential());
         } else {
-            final int checkedMaxThreadNum = checkMaxThreadNum(maxThreadNum, asyncExecutor());
             // final int checkedVirtualTaskNum = checkExecutorNumForVirtualThread(checkedMaxThreadNum);
 
             return linkCloseToThisAfter(
@@ -1114,20 +929,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     }
 
     /**
-     * Applies the given stream operations in parallel using at most {@code maxThreadNum} threads
-     * and the given executor, then switches the resulting stream back to sequential mode.
-     *
-     * @param <SS> the type of the resulting stream
-     * @param maxThreadNum the maximum number of threads to use for parallel execution;
-     *                     must be non-negative. A value of {@code 0} uses the default thread count.
-     * @param executor the executor to use for parallel task submission
-     * @param operation the stream operations to apply
-     * @return a sequential stream that is the result of applying {@code operation} with the specified
-     *         parallelism and executor
-     * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code maxThreadNum} is negative, or if {@code executor} or {@code operation} is
-     *         {@code null}; this stream is closed in each case
-     * @throws NullPointerException if {@code operation} returns {@code null}; this stream is closed
+     * {@inheritDoc}
      */
     @SuppressWarnings("rawtypes")
     @Override
@@ -1147,19 +949,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     }
 
     /**
-     * Applies the given stream operations switching to sequential mode if this stream is parallel,
-     * or staying sequential if it already is, and then switches back to parallel.
-     * This is a shorthand for "parallel-to-sequential-to-parallel" transformation.
-     *
-     * <p>Useful when a portion of the pipeline must run sequentially (e.g., order-sensitive
-     * operations) while surrounding stages benefit from parallelism.
-     *
-     * @param <SS> the type of the resulting stream
-     * @param operation the stream operations to apply
-     * @return a parallel stream that is the result of applying {@code operation} sequentially
-     * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code operation} is {@code null}; this stream is closed
-     * @throws NullPointerException if {@code operation} returns {@code null}; this stream is closed
+     * {@inheritDoc}
      */
     @SuppressWarnings("rawtypes")
     @Override
@@ -1170,37 +960,26 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         checkArgNotNull(operation, cs.operation);
 
         if (isParallel()) {
-            return linkCloseToThisAfter(() -> (SS) ((StreamBase) checkOpsResult(operation.apply(this.sequential()))).parallel(maxThreadNum(), splitStrategy(),
-                    asyncExecutor(), cancelUncompletedThreads()));
+            return linkCloseToThisAfter(() -> {
+                final SS res = checkOpsResult(operation.apply(this.sequential()));
+                if (res instanceof StreamBase sb) {
+                    return (SS) sb.parallel(maxThreadNum(), splitStrategy(), asyncExecutor(), cancelUncompletedThreads());
+                }
+                final Executor exec = asyncExecutor() == DEFAULT_ASYNC_EXECUTOR ? null : asyncExecutor().getExecutor();
+                return (SS) res.parallel(new ParallelSettings(maxThreadNum(), splitStrategy(), exec));
+            });
         } else {
             return linkCloseToThisAfter(() -> (SS) checkOpsResult(operation.apply((S) this)).parallel());
         }
     }
 
     /**
-     * Transforms this stream into a different stream type by applying the given transfer function.
-     * This allows arbitrary conversions between stream types in a pipeline.
-     *
-     * <p>{@code transfer} is invoked immediately. Closing the returned stream also closes this stream.
-     * If {@code transfer} throws, this stream is closed before the exception propagates; if it returns
-     * {@code null}, this stream is closed and {@code null} is returned; if it returns a stream that is already
-     * closed - including this stream itself, closed by {@code transfer} - this stream is closed and
-     * {@code IllegalStateException} is thrown.
-     *
-     * <pre>{@code
-     * IntStream intStream = stream.transform(s -> s.mapToInt(String::length));
-     * }</pre>
-     *
-     * @param <RS> the type of the resulting stream
-     * @param transfer a function that converts this stream to the target stream type
-     * @return the result of applying {@code transfer} to this stream, or {@code null} if it returned {@code null}
-     * @throws IllegalStateException if the stream is already closed, or if {@code transfer} returns a stream that is
-     *         already closed
-     * @throws IllegalArgumentException if {@code transfer} is {@code null}.
+     * {@inheritDoc}
      */
     @SuppressWarnings("rawtypes")
     @Override
-    public <RS extends BaseStream> RS transform(final Function<? super S, ? extends RS> transfer) throws IllegalStateException, IllegalArgumentException {
+    public <RS extends BaseStream> RS transform(final Function<? super S, ? extends RS> transfer)
+            throws IllegalStateException, IllegalArgumentException, NullPointerException {
         assertNotClosed();
 
         checkArgNotNull(transfer, cs.transfer);
@@ -1209,7 +988,10 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         //
         // Stream.defer(delayInitializer)... to RS
 
-        return linkCloseToThisAfter(() -> transfer.apply((S) this)); // TODO not lazy evaluation?
+        // deep review 2026-11-30 (round 12, D3): a null result is a NullPointerException, thrown inside
+        // linkCloseToThisAfter so that this stream is closed first, as on any failure of transfer (and as Seq.transform).
+        // It used to close this stream and return null.
+        return linkCloseToThisAfter(() -> N.requireNonNull(transfer.apply((S) this), "transfer returned null")); // TODO not lazy evaluation?
     }
 
     /**
@@ -1269,14 +1051,14 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             // A function that closed and returned its own argument: nothing to link, but a closed result is rejected
             // here, as for any other closed result, instead of failing only at its next use.
             if (isClosed()) {
-                throw new IllegalStateException("This stream is already terminated.");
+                throw new IllegalStateException("This stream is already closed.");
             }
 
             return result;
         }
 
         try {
-            return (RS) result.onClose(this::close);
+            return (RS) result.onClose(newCloseHandler(this));
         } catch (final Throwable e) {
             // The link failed (typically: the function returned a stream that is already closed, so onClose throws
             // IllegalStateException). Nothing owns this stream now, so release it before the failure propagates.
@@ -1304,7 +1086,9 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
      */
     @SuppressWarnings("rawtypes")
     static <SS extends BaseStream> SS checkOpsResult(final SS result) throws NullPointerException {
-        return N.requireNonNull(result, "ops returned null");
+        // deep review 2026-11-30 (round 13, F8): the message names the parameter (operation), as Seq.sps does since
+        // round 12 (was "ops returned null").
+        return N.requireNonNull(result, "operation returned null");
     }
 
     /**
@@ -1382,18 +1166,47 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     }
 
     /**
-     * Returns the {@link Executor} backing the shared default async executor used by parallel streams
-     * that were not given an executor of their own.
+     * Returns an {@link Executor} that runs tasks on the shared default thread pool used by parallel streams that
+     * were not given an executor of their own. Every task is counted as an active task of that pool while it is
+     * queued or running, as the parallel stages' own submissions are, so a parallel stage started meanwhile falls
+     * back to a temporary pool rather than queueing behind it when the shared pool is too busy.
      *
-     * @return the shared default executor
+     * @return an executor for the shared default thread pool
      */
     protected static Executor executor() {
-        return DEFAULT_ASYNC_EXECUTOR.getExecutor();
+        // deep review 2026-11-27 G17: was the raw pool (DEFAULT_ASYNC_EXECUTOR.getExecutor()). Stream.addSubscriber runs its
+        // subscriber - a task that may block for the whole life of the main stream - through it, and that occupied a pool
+        // thread without being counted in ACTIVE_THREAD_NUM, so the busy-pool fallback of execute(..) could not see it.
+        return COUNTED_DEFAULT_EXECUTOR;
+    }
+
+    private static void executeCounted(final Runnable command) {
+        // NullPointerException, as java.util.concurrent.Executor#execute specifies (and ThreadPoolExecutor throws).
+        N.requireNonNull(command, cs.command);
+
+        ACTIVE_THREAD_NUM.incrementAndGet();
+        boolean submitted = false;
+
+        try {
+            DEFAULT_THREAD_POOL_EXECUTOR.execute(() -> {
+                try {
+                    command.run();
+                } finally {
+                    ACTIVE_THREAD_NUM.decrementAndGet();
+                }
+            });
+
+            submitted = true;
+        } finally {
+            if (!submitted) {
+                ACTIVE_THREAD_NUM.decrementAndGet();
+            }
+        }
     }
 
     /**
-     * Returns whether a short-circuiting terminal operation should try to cancel worker threads that
-     * are still running. Parallel implementations override this; a sequential stream reports
+     * Returns whether unfinished worker threads should be cancelled when a buffered parallel stage stops early or
+     * closes. Parallel implementations override this; a sequential stream reports
      * {@code false} because it has no workers to cancel.
      *
      * @return {@code true} if uncompleted worker threads should be cancelled
@@ -1417,31 +1230,57 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     }
 
     /**
-     * Returns whether {@link #close()} has already run on this stream. Once closed, operations
-     * requiring an open stream fail with an {@code IllegalStateException}.
+     * Returns whether {@link #close()} has been called on this stream: its close handlers have run, are running, or
+     * have been deferred to the end of an in-flight JDBC row. Once closed, operations requiring an open stream fail
+     * with an {@code IllegalStateException}.
      *
      * @return {@code true} if this stream has been closed
      */
     protected boolean isClosed() {
-        return isClosed;
+        final Object state = closeState;
+        return state != null && !(state instanceof RegistrationLock);
+    }
+
+    /** Serializes registration and cached-view publication with the initial close claim. */
+    final RegistrationLock closeRegistrationLock() {
+        Object state = closeState;
+        if (state == null) {
+            final RegistrationLock lock = new RegistrationLock(null);
+            state = CLOSE_STATE.compareAndExchange(this, null, lock);
+            if (state == null) {
+                return lock;
+            }
+        }
+        if (state instanceof RegistrationLock lock) {
+            return lock;
+        }
+        throw new IllegalStateException("This stream is already closed.");
+    }
+
+    JdbcRowClose[] jdbcRows() {
+        final Object state = closeState;
+        return state instanceof RegistrationLock lock ? lock.rows : (state instanceof JdbcRowClose[] rows ? rows : null);
     }
 
     /**
-     * Registers a close handler to be executed when this stream is closed.
-     * Multiple close handlers may be registered; they are executed in the order they were added.
+     * Detaches and returns any cached sequential view owned by a parallel stream so {@link #close()} can close it
+     * after any {@link JdbcRowClose} wait/deferral and this stream's own handlers. Only the close owner
+     * invokes this after closing registration, so a new view cannot be published during detachment.
+     * An overriding stream must publish its view while holding {@link #closeRegistrationLock()}: {@link #close()} does
+     * not call this method for a stream that has neither close handlers nor that lock.
      *
-     * <p>This is an intermediate operation. The handler is wrapped so it runs at most once.
-     * The empty marker handler is silently ignored, but a {@code null} handler is rejected.</p>
+     * @return the cached sequential stream, which the close owner closes after this stream's own handlers have run
+     *         and the waiting closers have been released, or {@code null} if there is none
+     */
+    protected BaseStream<?, ?, ?, ?, ?, ?, ?, ?> detachSequentialForClose() {
+        return null;
+    }
+
+    /**
+     * {@inheritDoc}
      *
-     * <pre>{@code
-     * Stream<String> stream = Stream.of("a", "b")
-     *     .onClose(() -> System.out.println("Stream closed"));
-     * }</pre>
-     *
-     * @param closeHandler the handler to execute when this stream is closed; must not be {@code null}
-     * @return this stream
-     * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code closeHandler} is {@code null}.
+     * <p>This implementation registers the handler on this stream and returns this stream. Each registration runs at
+     * most once, however often this stream (or a stream derived from it) is closed.
      */
     @Override
     public S onClose(final Runnable closeHandler) throws IllegalStateException, IllegalArgumentException {
@@ -1453,56 +1292,162 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             return (S) this;
         }
 
-        this.closeHandlers = mergeCloseHandler(closeHandler);
+        final RegistrationLock lock = closeRegistrationLock();
+        synchronized (lock) {
+            assertNotClosed();
+
+            this.closeHandlers = mergeCloseHandler(closeHandler);
+            if (closeHandler instanceof JdbcRowClose || (closeHandler instanceof CloseHandlerGroup group && group.jdbcRows != null)) {
+                lock.rows = jdbcRowsIn(this.closeHandlers);
+            }
+        }
 
         return (S) this;
     }
 
     /**
-     * Closes this stream and all registered close handlers.
+     * {@inheritDoc}
      *
-     * <p>If the stream has already been closed, this method is a no-op.
-     * Close handlers are invoked in the order they were registered. If a close handler
-     * throws an exception, the remaining handlers are still executed and distinct exceptions
-     * are suppressed into the first one thrown. If multiple handlers throw the same exception
-     * instance, that instance is retained only once because Java forbids self-suppression.
+     * <p>If a close handler throws, the remaining handlers still run and distinct later failures are suppressed on the
+     * first one; a failure thrown by several handlers (the same instance) is reported once, as Java forbids
+     * self-suppression. A cycle of concurrent closes may also run through a {@code com.landawn.abacus.util.Seq}, whose
+     * closes record their waiting closers in the same place. When an in-flight JDBC row participates, its owner's nested
+     * close can return so the row finishes before downstream cleanup; a close of the JDBC stream from the row-owning
+     * callback (or one interrupted while it waits for an in-flight row) defers the handlers to the row's end. A parallel
+     * stream closes its cached sequential view after completing its own handlers, so a concurrent close of the parallel
+     * stream may return during that phase; the closer responsible for the view waits for its handlers.
      *
-     * <p>This method is thread-safe; concurrent calls are serialized.
+     * @throws RuntimeException {@inheritDoc}
      */
     @Override
-    public synchronized void close() {
-        if (isClosed) {
-            return;
-        }
-
-        if (isEmptyCloseHandlers(closeHandlers)) {
-            if (N.notEmpty(closeHandlers)) {
-                closeHandlers.clear();
+    public void close() {
+        final Thread me = Thread.currentThread();
+        while (true) {
+            final Object state = closeState;
+            if (state == HANDLERS_DONE || state == me) {
+                return;
             }
 
-            isClosed = true;
-            return;
+            final JdbcRowClose[] rows;
+            if (state == null) {
+                if (closeHandlers == null) {
+                    // deep review 2026-12-04 G18: nothing was ever registered on this stream - no handler, and no
+                    // registration lock, so no cached sequential view either (the parallel streams publish theirs under
+                    // that lock) - so there is nothing to run: one CAS publishes the end state. Such a stream is typically
+                    // one of the many short-lived children of a flatMap, each closed once.
+                    if (CLOSE_STATE.compareAndSet(this, null, HANDLERS_DONE)) {
+                        return;
+                    }
+                } else if (CLOSE_STATE.compareAndSet(this, null, me)) {
+                    break;
+                }
+                continue;
+            } else if (state instanceof RegistrationLock lock) {
+                synchronized (lock) {
+                    if (closeState != lock) {
+                        continue;
+                    }
+                    rows = lock.rows;
+                    closeState = rows == null ? me : rows;
+                }
+                if (rows == null) {
+                    break;
+                }
+            } else if (state instanceof JdbcRowClose[] pending) {
+                rows = pending;
+            } else {
+                awaitCloseOwner(me);
+                return;
+            }
+
+            // The row array itself is the reservation: registration is closed, but cleanup is still unclaimed.
+            // A setter or an interrupted waiter may defer it, and row completion must be able to claim it.
+            for (final JdbcRowClose row : rows) {
+                if (row.deferIfOwner(this)) {
+                    return;
+                }
+            }
+            for (final JdbcRowClose row : rows) {
+                if (row.awaitOrDefer(this)) {
+                    return;
+                }
+            }
+            if (CLOSE_STATE.compareAndSet(this, rows, me)) {
+                break;
+            }
         }
 
-        //    // Only mark the stream closed if closeHandlers are not empty.
-        //    if (isClosed || isEmptyCloseHandlers(closeHandlers)) {
-        //        return;
-        //    }
+        closeOwned(me);
+    }
 
-        isClosed = true;
+    private void awaitCloseOwner(final Thread me) {
+        // deep review 2026-11-30 (round 13, F1): the record of the contended close is exchanged into closeState without
+        // holding the lock of the waiting closers, which is no longer StreamBase's own (it is taken by awaitCloseWait).
+        // The owner may finish in between: it then marks the record finished, and awaitCloseWait returns at once. A
+        // failed exchange means that another waiter installed its record first (wait for that one) or that the owner
+        // has finished (HANDLERS_DONE). This method runs only for a Thread other than `me` or a record in closeState;
+        // neither changes back to an open or reserved state.
+        final Object state = closeState;
+        final Object target;
 
-        if (logger.isDebugEnabled()) {
-            logger.debug("Closing {}", ClassUtil.getSimpleClassName(getClass()));
+        if (state instanceof Thread owner) {
+            final Object created = InternalUtil.newCloseWait(owner, false);
+            final Object witness = CLOSE_STATE.compareAndExchange(this, owner, created);
+            target = witness == owner ? created : witness;
+        } else {
+            target = state;
         }
 
+        if (target != HANDLERS_DONE) {
+            InternalUtil.awaitCloseWait(me, target);
+        }
+    }
+
+    @SuppressWarnings("resource") // the owning closer closes the detached view after its own handlers
+    private void closeOwned(final Thread me) {
+        BaseStream<?, ?, ?, ?, ?, ?, ?, ?> detachedSequential = null;
+        Throwable primary = null;
         try {
-            close(closeHandlers);
-        } finally {
-            // The stream is already closed even when a handler fails. Release references held by
-            // one-shot handlers in that case as well.
-            if (N.notEmpty(closeHandlers)) {
-                closeHandlers.clear();
+            detachedSequential = detachSequentialForClose();
+            if (!isEmptyCloseHandlers(closeHandlers)) {
+                if (logger.isDebugEnabled()) {
+                    logger.debug("Closing {}", ClassUtil.getSimpleClassName(getClass()));
+                }
+                close(closeHandlers);
             }
+        } catch (final Throwable e) {
+            primary = e;
+        } finally {
+            try {
+                if (N.notEmpty(closeHandlers)) {
+                    closeHandlers.clear();
+                }
+            } finally {
+                if (!CLOSE_STATE.compareAndSet(this, me, HANDLERS_DONE)) {
+                    // A waiter has exchanged its record (InternalUtil.newCloseWait) for `me`; nobody else changes it.
+                    // deep review 2026-11-30 (round 13, F1): published before the waiters are released, as before.
+                    final Object target = closeState;
+                    closeState = HANDLERS_DONE;
+                    InternalUtil.finishCloseWait(target);
+                }
+            }
+        }
+
+        // Parent waiters may return now. The owner still joins the cached view and preserves both failures.
+        if (detachedSequential != null) {
+            try {
+                detachedSequential.close();
+            } catch (final Throwable e) {
+                if (primary == null) {
+                    primary = e;
+                } else {
+                    addSuppressedIfDistinct(primary, e);
+                }
+            }
+        }
+
+        if (primary != null) {
+            throw toRuntimeException(primary, true);
         }
     }
 
@@ -1554,25 +1499,41 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
 
     static void close(final Collection<? extends Runnable> closeHandlers) {
         Throwable ex = null;
-        CloseHandlerFrame frame = new CloseHandlerFrame(null, closeHandlers.toArray(new Runnable[0]), null);
+        // deep review 2026-11-30 G18: the snapshot being run is kept in locals, and a frame is allocated only to remember
+        // where to resume in the enclosing snapshot when a group is entered. Every close() call used to allocate a frame
+        // for its own handlers as well, also the (usual) one of a stage whose handlers a derived stage has run already.
+        Runnable[] handlers = closeHandlers.toArray(new Runnable[0]);
+        int index = 0;
+        CloseHandlerGroup group = null; // the group whose snapshot is being run; null for the handlers passed in
+        CloseHandlerFrame enclosing = null;
 
         // Flatten shared snapshots explicitly: deep pipelines must not recurse through their ancestors.
         // Complete a group only after all its callbacks, so a callback can still close an upstream stage reentrantly.
-        while (frame != null) {
-            if (frame.index == frame.handlers.length) {
-                if (frame.group != null) {
-                    frame.group.handlers = null;
+        while (true) {
+            if (index == handlers.length) {
+                if (group != null) {
+                    group.handlers = null;
                 }
 
-                frame = frame.parent;
+                if (enclosing == null) {
+                    break;
+                }
+
+                group = enclosing.group;
+                handlers = enclosing.handlers;
+                index = enclosing.index;
+                enclosing = enclosing.parent;
                 continue;
             }
 
-            final Runnable closeHandler = frame.handlers[frame.index++];
-            if (closeHandler instanceof CloseHandlerGroup group) {
-                final Runnable[] snapshot = group.handlers;
+            final Runnable closeHandler = handlers[index++];
+            if (closeHandler instanceof CloseHandlerGroup nested) {
+                final Runnable[] snapshot = nested.handlers;
                 if (snapshot != null) {
-                    frame = new CloseHandlerFrame(group, snapshot, frame);
+                    enclosing = new CloseHandlerFrame(group, handlers, index, enclosing);
+                    group = nested;
+                    handlers = snapshot;
+                    index = 0;
                 }
                 continue;
             }
@@ -1614,11 +1575,14 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     }
 
     /**
-     * @throws IllegalStateException if the stream has already been terminated.
+     * @throws IllegalStateException if the stream is already closed.
      */
     final void assertNotClosed() throws IllegalStateException {
         if (isClosed()) {
-            throw new IllegalStateException("This stream is already terminated.");
+            // deep review 2026-11-30 (round 11, E4): the message was "This stream is already terminated." (here, in
+            // closeRegistrationLock and in linkCloseToThis); it now says what the @throws lines say, as Seq's
+            // "This sequence is already closed." does.
+            throw new IllegalStateException("This stream is already closed.");
         }
     }
 
@@ -1632,8 +1596,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             } catch (final Throwable e) {
                 closeAfterFailure(e);
                 throw e;
-            } finally {
-                close();
             }
         }
     }
@@ -1648,8 +1610,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             } catch (final Throwable e) {
                 closeAfterFailure(e);
                 throw e;
-            } finally {
-                close();
             }
         }
     }
@@ -1659,15 +1619,13 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
      * @throws IndexOutOfBoundsException if {@code size} and {@code length} are non-negative and the range starting at
      *         {@code fromIndex} with {@code size} elements is outside {@code [0, length)}.
      */
-    final void checkFromIndexSize(final int fromIndex, final int size, final int length) throws IndexOutOfBoundsException {
+    final void checkFromIndexSize(final int fromIndex, final int size, final int length) throws IllegalArgumentException, IndexOutOfBoundsException {
         if ((length | fromIndex | size) < 0 || size > length - fromIndex) {
             try {
                 N.checkFromIndexSize(fromIndex, size, length);
             } catch (final Throwable e) {
                 closeAfterFailure(e);
                 throw e;
-            } finally {
-                close();
             }
         }
     }
@@ -1682,8 +1640,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             } catch (final Throwable e) {
                 closeAfterFailure(e);
                 throw e;
-            } finally {
-                close();
             }
         }
     }
@@ -1698,8 +1654,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             } catch (final Throwable e) {
                 closeAfterFailure(e);
                 throw e;
-            } finally {
-                close();
             }
         }
     }
@@ -1714,8 +1668,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             } catch (final Throwable e) {
                 closeAfterFailure(e);
                 throw e;
-            } finally {
-                close();
             }
         }
     }
@@ -1730,8 +1682,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             } catch (final Throwable e) {
                 closeAfterFailure(e);
                 throw e;
-            } finally {
-                close();
             }
         }
     }
@@ -1748,8 +1698,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             } catch (final Throwable e) {
                 closeAfterFailure(e);
                 throw e;
-            } finally {
-                close();
             }
         }
 
@@ -1768,8 +1716,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             } catch (final Throwable e) {
                 closeAfterFailure(e);
                 throw e;
-            } finally {
-                close();
             }
         }
 
@@ -1780,15 +1726,15 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
      * @throws IllegalArgumentException if {@code c} is {@code null} or empty.
      */
     final void checkArgNotEmpty(final Collection<?> c, final String errorMessage) throws IllegalArgumentException {
-        if (c == null || c.size() == 0) {
-            try {
+        // deep review 2026-11-30 Coord: isEmpty() is inside the guard, as in Seq: a broken collection (an invalidated
+        // subList, say) can throw from it, and that failure must close this stream as well.
+        try {
+            if (c == null || c.isEmpty()) {
                 N.checkArgNotEmpty(c, errorMessage);
-            } catch (final Throwable e) {
-                closeAfterFailure(e);
-                throw e;
-            } finally {
-                close();
             }
+        } catch (final Throwable e) {
+            closeAfterFailure(e);
+            throw e;
         }
     }
 
@@ -1803,8 +1749,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             } catch (final Throwable e) {
                 closeAfterFailure(e);
                 throw e;
-            } finally {
-                close();
             }
         }
     }
@@ -1820,8 +1764,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             } catch (final Throwable e) {
                 closeAfterFailure(e);
                 throw e;
-            } finally {
-                close();
             }
         }
     }
@@ -1837,8 +1779,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             } catch (final Throwable e) {
                 closeAfterFailure(e);
                 throw e;
-            } finally {
-                close();
             }
         }
     }
@@ -1854,8 +1794,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             } catch (final Throwable e) {
                 closeAfterFailure(e);
                 throw e;
-            } finally {
-                close();
             }
         }
     }
@@ -1871,8 +1809,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             } catch (final Throwable e) {
                 closeAfterFailure(e);
                 throw e;
-            } finally {
-                close();
             }
         }
     }
@@ -1888,8 +1824,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             } catch (final Throwable e) {
                 closeAfterFailure(e);
                 throw e;
-            } finally {
-                close();
             }
         }
     }
@@ -1905,8 +1839,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             } catch (final Throwable e) {
                 closeAfterFailure(e);
                 throw e;
-            } finally {
-                close();
             }
         }
     }
@@ -1923,9 +1855,16 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             } catch (final Throwable e) {
                 closeAfterFailure(e);
                 throw e;
-            } finally {
-                close();
             }
+        }
+    }
+
+    final Multiset<?> createMultiset(final Collection<?> c) {
+        try {
+            return Multiset.create(c);
+        } catch (final Throwable e) {
+            closeAfterFailure(e);
+            throw e;
         }
     }
 
@@ -1940,8 +1879,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             } catch (final Throwable e) {
                 closeAfterFailure(e);
                 throw e;
-            } finally {
-                close();
             }
         }
     }
@@ -1957,8 +1894,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             } catch (final Throwable e) {
                 closeAfterFailure(e);
                 throw e;
-            } finally {
-                close();
             }
         }
     }
@@ -1974,8 +1909,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             } catch (final Throwable e) {
                 closeAfterFailure(e);
                 throw e;
-            } finally {
-                close();
             }
         }
     }
@@ -1991,8 +1924,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             } catch (final Throwable e) {
                 closeAfterFailure(e);
                 throw e;
-            } finally {
-                close();
             }
         }
     }
@@ -2008,8 +1939,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             } catch (final Throwable e) {
                 closeAfterFailure(e);
                 throw e;
-            } finally {
-                close();
             }
         }
     }
@@ -2025,8 +1954,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             } catch (final Throwable e) {
                 closeAfterFailure(e);
                 throw e;
-            } finally {
-                close();
             }
         }
     }
@@ -2042,8 +1969,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             } catch (final Throwable e) {
                 closeAfterFailure(e);
                 throw e;
-            } finally {
-                close();
             }
         }
     }
@@ -2059,8 +1984,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             } catch (final Throwable e) {
                 closeAfterFailure(e);
                 throw e;
-            } finally {
-                close();
             }
         }
     }
@@ -2076,8 +1999,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             } catch (final Throwable e) {
                 closeAfterFailure(e);
                 throw e;
-            } finally {
-                close();
             }
         }
     }
@@ -2094,7 +2015,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         // Closing the derived stream must close the parent, not merely mark it closed. In addition to
         // propagating the lifecycle state, close() clears the parent's deque so handlers (and anything
         // captured by them) are not retained for as long as the parent stream remains reachable.
-        return mergeCloseHandlers(this::close, closeHandlers);
+        return mergeCloseHandlers(new ParentCloseHandler(this), closeHandlers);
     }
 
     /**
@@ -2107,7 +2028,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         // resource handler (for example, flatMap's current mapped stream). Those handlers used to be
         // passed straight through, so closing the child ran shared handlers but never closed the parent
         // stage itself. Always link the parent here as well.
-        return mergeCloseHandlers(this::close, handlers);
+        return mergeCloseHandlers(new ParentCloseHandler(this), handlers);
     }
 
     static boolean isEmptyCloseHandler(final Runnable closeHandler) {
@@ -2132,7 +2053,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             return EMPTY_CLOSE_HANDLER;
         }
 
-        return s::close;
+        return CloseHandlerGroup.withJdbcRows(s::close, s.jdbcRows());
     }
 
     @SuppressWarnings("rawtypes")
@@ -2140,9 +2061,11 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         if (a == null && b == null) {
             return EMPTY_CLOSE_HANDLER;
         } else if (a == null) {
-            return b::close;
+            return newCloseHandler(b);
         } else if (b == null) {
-            return a::close;
+            return newCloseHandler(a);
+        } else if (a.jdbcRows() != null || b.jdbcRows() != null) {
+            return new CloseHandlerGroup(List.of(newCloseHandler(a), newCloseHandler(b)));
         } else {
             return () -> {
                 Throwable throwable = null;
@@ -2176,11 +2099,25 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             return EMPTY_CLOSE_HANDLER;
         }
 
-        return () -> {
+        // A combined stream may be closed by one of its inputs' JDBC setters. Carry those rows into the
+        // combined pipeline so every downstream handler waits for that setter and its partial batch.
+        LinkedHashSet<JdbcRowClose> rows = null;
+        for (final StreamBase source : c) {
+            final JdbcRowClose[] sourceRows = source == null ? null : source.jdbcRows();
+            if (sourceRows != null) {
+                if (rows == null) {
+                    rows = new LinkedHashSet<>();
+                }
+                Collections.addAll(rows, sourceRows);
+            }
+        }
+
+        // Join each source's ongoing cleanup before downstream handlers run. close() handles a cycle.
+        final LocalRunnable closeSources = () -> {
             Throwable throwable = null;
 
             for (final StreamBase s : c) {
-                if (s == null || s.isClosed) {
+                if (s == null) {
                     continue;
                 }
 
@@ -2199,6 +2136,8 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
                 throw toRuntimeException(throwable, true);
             }
         };
+
+        return rows == null ? closeSources : CloseHandlerGroup.withJdbcRows(closeSources, rows.toArray(new JdbcRowClose[0]));
     }
 
     static Deque<LocalRunnable> mergeCloseHandlers(final Runnable newCloseHandlerToAdd, final Deque<LocalRunnable> closeHandlers) {
@@ -2211,13 +2150,15 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             return closeHandlers;
         }
 
-        final Deque<LocalRunnable> newCloseHandlers = new LocalArrayDeque<>(2);
+        // Sized exactly: the first stage derived from a source without close handlers holds the new handler only.
+        final boolean hasInheritedHandlers = !isEmptyCloseHandlers(closeHandlers);
+        final Deque<LocalRunnable> newCloseHandlers = new LocalArrayDeque<>(hasInheritedHandlers ? 2 : 1);
 
         if (closeNewHandlerFirst) {
             newCloseHandlers.add(newCloseHandler(newCloseHandlerToAdd));
         }
 
-        if (!isEmptyCloseHandlers(closeHandlers)) {
+        if (hasInheritedHandlers) {
             newCloseHandlers.add(new CloseHandlerGroup(closeHandlers));
         }
 
@@ -2229,52 +2170,37 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     }
 
     static Deque<LocalRunnable> mergeCloseHandlers(final Deque<LocalRunnable> closeHandlersA, final Deque<LocalRunnable> closeHandlersB) {
-        if (isEmptyCloseHandlers(closeHandlersA) && closeHandlersB instanceof LocalArrayDeque) {
-            return closeHandlersB;
-        } else if (closeHandlersA instanceof LocalArrayDeque && isEmptyCloseHandlers(closeHandlersB)) {
-            return closeHandlersA;
-        } else if (isEmptyCloseHandlers(closeHandlersA) && isEmptyCloseHandlers(closeHandlersB)) {
+        final boolean emptyA = isEmptyCloseHandlers(closeHandlersA);
+        final boolean emptyB = isEmptyCloseHandlers(closeHandlersB);
+
+        if (emptyA && emptyB) {
             return null; // NOSONAR
+        } else if (emptyA) {
+            return closeHandlersB instanceof LocalArrayDeque ? closeHandlersB : new LocalArrayDeque<>(closeHandlersB);
+        } else if (emptyB) {
+            return closeHandlersA instanceof LocalArrayDeque ? closeHandlersA : new LocalArrayDeque<>(closeHandlersA);
         }
 
-        final Deque<LocalRunnable> newCloseHandlers = new LocalArrayDeque<>();
+        final Deque<LocalRunnable> newCloseHandlers = new LocalArrayDeque<>(closeHandlersA);
 
-        if (!isEmptyCloseHandlers(closeHandlersA)) {
-            newCloseHandlers.addAll(closeHandlersA);
-        }
-
-        if (!isEmptyCloseHandlers(closeHandlersB)) {
-            for (final LocalRunnable h : closeHandlersB) {
-                if (!newCloseHandlers.contains(h)) {
-                    newCloseHandlers.add(h);
-                }
+        for (final LocalRunnable h : closeHandlersB) {
+            if (!newCloseHandlers.contains(h)) {
+                newCloseHandlers.add(h);
             }
         }
 
         return newCloseHandlers;
     }
 
-    @SuppressWarnings("rawtypes")
-    static LocalRunnable newCloseHandler(final Supplier<? extends StreamBase> streamSupplier) {
-        if (streamSupplier == null) {
-            return LocalRunnable.wrap((Runnable) () -> {
-                // nothing was supplied
-            });
-        }
-
-        // The defer factories pass the DeferredSupplier their traversal uses, so a failed traversal is not retried here;
-        // any other supplier gets one of its own and is invoked at most once, by this handler.
-        final DeferredSupplier<? extends StreamBase> deferred = streamSupplier instanceof DeferredSupplier<? extends StreamBase> d ? d
-                : new DeferredSupplier<>(streamSupplier);
-
-        // Run-once (wrap, not a bare LocalRunnable): a derived stage reaches this handler both through its inherited handler
-        // group and through the deferred stream's own close().
-        return LocalRunnable.wrap((Runnable) deferred::closeSupplied);
-    }
+    // Removed (deep review 2026-11-30, round 6, primitive defer): newCloseHandler(Supplier<? extends StreamBase>). Its
+    // only callers were the primitive defer factories, where the handler invoked a supplier that had never been called
+    // just to close the stream it returned. They now close through DeferredSupplier.closeSupplied() in a handler of their
+    // own, as Stream.defer does (Seq's newCloseHandler(Supplier) was removed for the same reason).
 
     /**
-     * Returns the supplier a {@code defer} factory traverses and hands to {@link #newCloseHandler(Supplier)}: it invokes
-     * {@code supplier} at most once and memoizes the outcome, a failure included.
+     * Returns the supplier a {@code defer} factory traverses and closes, through {@link DeferredSupplier#closeSupplied()},
+     * in its close handler: it invokes {@code supplier} at most once - never from the close handler - and memoizes the
+     * outcome, a failure included.
      *
      * @param <S> the type of the supplied stream
      * @param supplier the user's stream supplier
@@ -2287,7 +2213,12 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
 
     @SuppressWarnings("rawtypes")
     static Deque<LocalRunnable> mergeCloseHandlers(final Deque<LocalRunnable> newCloseHandlers, final StreamBase s) {
-        return mergeCloseHandlers(s == null ? null : s.closeHandlers, newCloseHandlers);
+        // Link s::close (not just s.closeHandlers) because s.iteratorEx() does not mark s closed on its own; copy when s is null
+        // so passing an active stream's closeHandlers() as newCloseHandlers never aliases its live deque.
+        if (s == null) {
+            return isEmptyCloseHandlers(newCloseHandlers) ? null : new LocalArrayDeque<>(newCloseHandlers);
+        }
+        return mergeCloseHandlers(s.closeHandlersForNewStream(), newCloseHandlers);
     }
 
     static void setError(final Holder<Throwable> errorHolder, final Throwable e) {
@@ -2301,7 +2232,23 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         }
     }
 
-    private static void addSuppressedIfDistinct(final Throwable primary, final Throwable suppressed) {
+    // The converted exception is often the caller's own cause object: converting the same wrapper again (e.g. a cached
+    // failure that is rethrown on every call) must not attach the same suppressed exception to it once more each time.
+    private static void addSuppressedIfAbsent(final Throwable primary, final Throwable suppressed) {
+        if (suppressed == null || primary == suppressed) {
+            return;
+        }
+
+        for (final Throwable existing : primary.getSuppressed()) {
+            if (existing == suppressed) {
+                return;
+            }
+        }
+
+        primary.addSuppressed(suppressed);
+    }
+
+    static void addSuppressedIfDistinct(final Throwable primary, final Throwable suppressed) {
         if (suppressed != null && primary != suppressed) {
             primary.addSuppressed(suppressed);
         }
@@ -2736,6 +2683,59 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         return s == null ? ObjIteratorEx.empty() : (ObjIteratorEx<T>) s.iteratorEx();
     }
 
+    private static <S extends StreamBase<?, ?, ?, ?, ?, ?, ?, ?>, I> I iterateClosingOnFailureImpl(final S s,
+            final Function<? super S, ? extends I> iteratorExtractor, final Collection<? extends Runnable> closeHandlers) {
+        try {
+            return iteratorExtractor.apply(s);
+        } catch (final Throwable e) {
+            if (s != null && !s.isClosed()) {
+                closeOpenedSource(s, e);
+            }
+
+            if (!isEmptyCloseHandlers(closeHandlers)) {
+                try {
+                    close(closeHandlers);
+                } catch (final Throwable ce) {
+                    addSuppressedIfDistinct(e, ce);
+                }
+            }
+
+            throw e;
+        }
+    }
+
+    static ByteIteratorEx iterateClosingOnFailure(final ByteStream s, final Collection<? extends Runnable> closeHandlers) {
+        return iterateClosingOnFailureImpl(s, StreamBase::iterate, closeHandlers);
+    }
+
+    static CharIteratorEx iterateClosingOnFailure(final CharStream s, final Collection<? extends Runnable> closeHandlers) {
+        return iterateClosingOnFailureImpl(s, StreamBase::iterate, closeHandlers);
+    }
+
+    static ShortIteratorEx iterateClosingOnFailure(final ShortStream s, final Collection<? extends Runnable> closeHandlers) {
+        return iterateClosingOnFailureImpl(s, StreamBase::iterate, closeHandlers);
+    }
+
+    static IntIteratorEx iterateClosingOnFailure(final IntStream s, final Collection<? extends Runnable> closeHandlers) {
+        return iterateClosingOnFailureImpl(s, StreamBase::iterate, closeHandlers);
+    }
+
+    static LongIteratorEx iterateClosingOnFailure(final LongStream s, final Collection<? extends Runnable> closeHandlers) {
+        return iterateClosingOnFailureImpl(s, StreamBase::iterate, closeHandlers);
+    }
+
+    static FloatIteratorEx iterateClosingOnFailure(final FloatStream s, final Collection<? extends Runnable> closeHandlers) {
+        return iterateClosingOnFailureImpl(s, StreamBase::iterate, closeHandlers);
+    }
+
+    static DoubleIteratorEx iterateClosingOnFailure(final DoubleStream s, final Collection<? extends Runnable> closeHandlers) {
+        return iterateClosingOnFailureImpl(s, StreamBase::iterate, closeHandlers);
+    }
+
+    static <T> ObjIteratorEx<T> iterateClosingOnFailure(final Stream<? extends T> s, final Collection<? extends Runnable> closeHandlers) {
+        return iterateClosingOnFailureImpl(s, StreamBase::iterate, closeHandlers);
+    }
+
     static <T> List<ObjIteratorEx<T>> iterateAll(final Collection<? extends Stream<? extends T>> streams) {
         if (N.isEmpty(streams)) {
             return new ArrayList<>(0);
@@ -2831,6 +2831,9 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             try {
                 source.close();
             } catch (final Throwable ce) {
+                if (ce instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
                 addSuppressedIfDistinct(e, ce);
             }
         }
@@ -3051,7 +3054,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
 
     static double sum(final float[] a, final int fromIndex, final int toIndex) {
         //noinspection resource
-        return N.sum(a, fromIndex, toIndex);
+        return N.sumToDouble(a, fromIndex, toIndex);
     }
 
     static double sum(final double[] a) {
@@ -3070,7 +3073,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     }
 
     static void complete(final List<ContinuableFuture<Void>> futureList, final Holder<Throwable> eHolder) {
-        final Throwable completionFailure = awaitAll(futureList);
+        final Throwable completionFailure = awaitAll(futureList, eHolder);
 
         if (eHolder.value() != null) {
             addSuppressedIfDistinct(eHolder.value(), completionFailure);
@@ -3084,7 +3087,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
 
     static <E extends Exception> void complete(final List<ContinuableFuture<Void>> futureList, final Holder<Throwable> eHolder, final E throwableTypeToNotUse)
             throws E {
-        final Throwable completionFailure = awaitAll(futureList);
+        final Throwable completionFailure = awaitAll(futureList, eHolder);
 
         if (eHolder.value() != null) {
             addSuppressedIfDistinct(eHolder.value(), completionFailure);
@@ -3102,13 +3105,16 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
      * sibling task is still using it.
      *
      * <p>If more than one task fails, the first failure is returned and the later ones are attached
-     * to it as suppressed exceptions. If the current thread is interrupted while waiting, its
-     * interrupt status is restored before this method returns.
+     * to it as suppressed exceptions. If the current thread is interrupted while waiting, the interrupt is
+     * recorded in {@code eHolder} so that the workers stop (see
+     * {@link #stopWorkersOnInterrupt(Holder, Throwable, InterruptedException)}), this method keeps waiting until
+     * they have, and the interrupt status is restored before it returns.
      *
      * @param futureList the futures to wait for
-     * @return the first failure observed, or {@code null} if every task completed normally
+     * @param eHolder the operation's shared worker-failure holder
+     * @return the first failure observed that is not recorded in {@code eHolder}, or {@code null} if there is none
      */
-    private static Throwable awaitAll(final List<? extends ContinuableFuture<?>> futureList) {
+    private static Throwable awaitAll(final List<? extends ContinuableFuture<?>> futureList, final Holder<Throwable> eHolder) {
         Throwable failure = null;
         boolean interrupted = false;
 
@@ -3121,7 +3127,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
                     completed = true;
                 } catch (final InterruptedException e) {
                     interrupted = true;
-                    failure = mergeFailure(failure, e);
+                    failure = stopWorkersOnInterrupt(eHolder, failure, e);
                 } catch (final ExecutionException e) {
                     failure = mergeFailure(failure, e);
                     completed = true;
@@ -3149,6 +3155,38 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         return primary;
     }
 
+    /**
+     * Handles an interrupt of the thread that waits for the workers of a parallel terminal operation.
+     *
+     * <p>The caller still has to wait for every worker (the stream and a temporary executor are released only after
+     * they are quiescent), but the operation is going to fail with this interrupt whatever the workers do from now on.
+     * So the interrupt is recorded in {@code eHolder}, the flag every worker loop checks before it takes its next
+     * element: the workers stop after the element they are processing instead of consuming the rest of the stream.
+     * It is recorded as the {@code UncheckedInterruptedException} the operation would throw anyway. When a worker
+     * failure is already recorded (the workers are stopping already), the interrupt is merged into
+     * {@code completionFailure} instead, which the callers suppress on that failure.</p>
+     *
+     * @param eHolder the operation's shared worker-failure holder
+     * @param completionFailure the failure collected so far while waiting, may be {@code null}
+     * @param e the interrupt
+     * @return the failure collected so far while waiting, may be {@code null}
+     */
+    // deep review 2026-11-30 G18: an interrupted caller of a parallel forEach/reduce/collect/... used to wait until the
+    // workers had processed the whole remaining stream (for ever, on an infinite one) and only then got the
+    // UncheckedInterruptedException; the interrupt never reached the workers.
+    private static Throwable stopWorkersOnInterrupt(final Holder<Throwable> eHolder, final Throwable completionFailure, final InterruptedException e) {
+        //noinspection SynchronizationOnLocalVariableOrMethodParameter
+        synchronized (eHolder) { //NOSONAR
+            if (eHolder.value() == null) {
+                eHolder.setValue(new UncheckedInterruptedException(e));
+
+                return completionFailure;
+            }
+        }
+
+        return mergeFailure(completionFailure, e);
+    }
+
     static Deque<LocalRunnable> completeToClose(final MutableBoolean onGoing, final Holder<AsyncExecutor> holderForAsyncExecutorUsed) {
         final Deque<LocalRunnable> closeHandlers = new LocalArrayDeque<>(1);
 
@@ -3174,12 +3212,10 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         }
 
         try {
-            try {
-                if (eHolder.value() != null) {
-                    IOUtil.closeAllQuietly(streams);
+            if (failure != null && streams != null) {
+                for (final BaseStream<?, ?, ?, ?, ?, ?, ?, ?> s : streams) {
+                    closeOpenedSource(s, failure);
                 }
-            } catch (final Throwable e) { // NOSONAR
-                failure = mergeFailure(failure, e);
             }
         } finally {
             try {
@@ -3315,7 +3351,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
                         completed = true;
                     } catch (final InterruptedException e) {
                         interrupted = true;
-                        completionFailure = mergeFailure(completionFailure, e);
+                        completionFailure = stopWorkersOnInterrupt(eHolder, completionFailure, e);
                     } catch (final ExecutionException e) {
                         completionFailure = mergeFailure(completionFailure, e);
                         completed = true;
@@ -3335,24 +3371,31 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
                 }
             }
         } finally {
+            if (eHolder.value() != null && completionFailure != null) {
+                addSuppressedIfDistinct(eHolder.value(), completionFailure);
+                completionFailure = null;
+            }
+
+            final Throwable primaryFailure = eHolder.value() != null ? eHolder.value() : finisherFailure;
+
             try {
                 try {
                     shutdownTempExecutor(asyncExecutorToUse, specifiedAsyncExecutor);
                 } catch (final Throwable e) { // NOSONAR
-                    if (finisherFailure == null) {
+                    if (primaryFailure == null) {
                         completionFailure = mergeFailure(completionFailure, e);
                     } else {
-                        addSuppressedIfDistinct(finisherFailure, e);
+                        addSuppressedIfDistinct(primaryFailure, e);
                     }
                 }
             } finally {
                 try {
                     stream.close();
                 } catch (final Throwable e) { // NOSONAR
-                    if (finisherFailure == null) {
+                    if (primaryFailure == null) {
                         completionFailure = mergeFailure(completionFailure, e);
                     } else {
-                        addSuppressedIfDistinct(finisherFailure, e);
+                        addSuppressedIfDistinct(primaryFailure, e);
                     }
                 }
             }
@@ -3383,6 +3426,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             final BiConsumer<R, R> combiner, @SuppressWarnings("rawtypes") final BaseStream stream, final AsyncExecutor specifiedAsyncExecutor,
             final AsyncExecutor asyncExecutorToUse) {
         R container = (R) NONE;
+        Throwable finisherFailure = null;
         Throwable completionFailure = null;
         boolean interrupted = false;
 
@@ -3397,7 +3441,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
                         completed = true;
                     } catch (final InterruptedException e) {
                         interrupted = true;
-                        completionFailure = mergeFailure(completionFailure, e);
+                        completionFailure = stopWorkersOnInterrupt(eHolder, completionFailure, e);
                     } catch (final ExecutionException e) {
                         completionFailure = mergeFailure(completionFailure, e);
                         completed = true;
@@ -3420,18 +3464,41 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
                     }
                 }
             }
+
+            if (container == NONE && completionFailure == null && eHolder.value() == null) {
+                try {
+                    container = N.requireNonNull(supplier.get(), "supplier returned null");
+                } catch (final Throwable e) { // NOSONAR
+                    finisherFailure = e;
+                }
+            }
         } finally {
+            if (eHolder.value() != null && completionFailure != null) {
+                addSuppressedIfDistinct(eHolder.value(), completionFailure);
+                completionFailure = null;
+            }
+
+            final Throwable primaryFailure = eHolder.value() != null ? eHolder.value() : finisherFailure;
+
             try {
                 try {
                     shutdownTempExecutor(asyncExecutorToUse, specifiedAsyncExecutor);
                 } catch (final Throwable e) { // NOSONAR
-                    completionFailure = mergeFailure(completionFailure, e);
+                    if (primaryFailure == null) {
+                        completionFailure = mergeFailure(completionFailure, e);
+                    } else {
+                        addSuppressedIfDistinct(primaryFailure, e);
+                    }
                 }
             } finally {
                 try {
                     stream.close();
                 } catch (final Throwable e) { // NOSONAR
-                    completionFailure = mergeFailure(completionFailure, e);
+                    if (primaryFailure == null) {
+                        completionFailure = mergeFailure(completionFailure, e);
+                    } else {
+                        addSuppressedIfDistinct(primaryFailure, e);
+                    }
                 }
             }
 
@@ -3440,16 +3507,23 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             }
         }
 
+        // deep review 2026-11-30 (round 2): a checked exception that a collect callback threw without declaring it (a
+        // sneaky throw; the functional interfaces declare none) is rethrown as it is, as the sequential collect and every
+        // other parallel terminal operation do (completeAndFinishResult). Only here it used to arrive wrapped.
         if (eHolder.value() != null) {
             addSuppressedIfDistinct(eHolder.value(), completionFailure);
-            throwRuntimeException(eHolder);
+            throwException(eHolder, (RuntimeException) null);
+        }
+
+        if (finisherFailure != null) {
+            throwException(Holder.of(finisherFailure), (RuntimeException) null);
         }
 
         if (completionFailure != null) {
             throw toRuntimeException(completionFailure);
         }
 
-        return container == NONE ? N.requireNonNull(supplier.get(), "supplier returned null") : container;
+        return container;
     }
 
     static int calculateBufferedSize(final int length, final int readThreadNum) {
@@ -3475,10 +3549,42 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
 
         //noinspection SynchronizationOnLocalVariableOrMethodParameter
         synchronized (errorHolder) { //NOSONAR
-            if (errorHolder.value() != null) {
-                throw toRuntimeException(errorHolder.getAndSet(null), true);
+            final Throwable e = errorHolder.getAndSet(null);
+
+            if (e != null) {
+                // deep review 2026-12-04 G18 (reported by G16): a checked exception that a callback of a parallel or
+                // buffered stage threw without declaring it (a sneaky throw) is rethrown as it is, as the sequential
+                // stages and every parallel terminal operation (throwException) rethrow it; it used to reach the caller
+                // wrapped (an IOException as UncheckedIOException). Still converted as before: the reader's own interrupt
+                // (InterruptedException from its queue poll: UncheckedInterruptedException, interrupt status restored)
+                // and a worker's interrupt, which the workers record wrapped in an ExecutionException so that the
+                // consumer thread does not interrupt itself (the wrapper is unwrapped, as any reflective wrapper).
+                throw workerFailureToThrow(e);
             }
         }
+    }
+
+    /**
+     * Returns the exception to throw for a failure recorded by a worker or reader thread of a parallel or buffered stage
+     * (see {@link #setStopFlagAndThrowException(Holder, MutableBoolean)}), or throws it right away: a checked exception
+     * that a callback threw without declaring it is thrown as it is; an {@code InterruptedException}, an
+     * {@code ExecutionException} (a worker's interrupt, recorded wrapped) and an {@code InvocationTargetException} are
+     * converted by {@link #toRuntimeException(Throwable, boolean)}, which also throws an {@code Error} as it is.
+     *
+     * @param e the recorded failure
+     * @return the runtime exception to throw
+     */
+    static RuntimeException workerFailureToThrow(final Throwable e) {
+        // deep review 2026-12-04 coordinator (T8, after G18): one rule for setStopFlagAndThrowException and the start()
+        // failure path of ParallelPrimitiveBuffer's ring, which still wrapped the recorded worker failure: a sneaky
+        // IOException arrived raw when every worker had been submitted, but as UncheckedIOException when a later
+        // submission was rejected.
+        if (e instanceof Exception && !(e instanceof RuntimeException) && !(e instanceof InterruptedException) && !(e instanceof ExecutionException)
+                && !(e instanceof java.lang.reflect.InvocationTargetException)) {
+            throw StreamBase.<RuntimeException> sneakyThrow(e);
+        }
+
+        return toRuntimeException(e, true);
     }
 
     static void throwRuntimeException(final Holder<Throwable> eHolder) {
@@ -3506,7 +3612,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     }
 
     static RuntimeException toRuntimeException(final Exception e) {
-        return ExceptionUtil.toRuntimeException(e, true);
+        return toRuntimeException(e, true);
     }
 
     static RuntimeException toRuntimeException(final Throwable e) {
@@ -3514,22 +3620,113 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         // worker must reach the caller AS an Error. Wrapping it in a RuntimeException lets an ordinary
         // `catch (Exception)` swallow it and silently truncate the stream. ExceptionUtil's 2-arg overload
         // defaults this to false, so it has to be spelled out here.
-        return ExceptionUtil.toRuntimeException(e, true, true);
+        return toRuntimeException(e, true);
     }
 
     static RuntimeException toRuntimeException(final Throwable e, final boolean throwIfItIsError) {
-        return ExceptionUtil.toRuntimeException(e, true, throwIfItIsError);
+        // Collect suppressed exceptions attached to any ExecutionException / InvocationTargetException /
+        // UndeclaredThrowableException wrapper before ExceptionUtil unwraps and discards it.
+        List<Throwable> wrapperSuppressed = null;
+        Throwable cursor = e;
+
+        // 100 = ExceptionUtil's unwrap limit (MAX_DEPTH_FOR_LOOP_CAUSE): stopping earlier (64, review 2026-11-26) lost the
+        // suppressed exceptions of the wrappers ExceptionUtil still unwraps and discards.
+        for (int depth = 0; depth < 100 && (cursor instanceof ExecutionException || cursor instanceof java.lang.reflect.InvocationTargetException
+                || cursor instanceof java.lang.reflect.UndeclaredThrowableException) && cursor.getCause() != null; depth++) {
+            final Throwable[] suppressed = cursor.getSuppressed();
+
+            if (suppressed.length > 0) {
+                if (wrapperSuppressed == null) {
+                    wrapperSuppressed = new ArrayList<>(suppressed.length);
+                }
+
+                Collections.addAll(wrapperSuppressed, suppressed);
+            }
+
+            cursor = cursor.getCause();
+        }
+
+        try {
+            final RuntimeException runtimeException = ExceptionUtil.toRuntimeException(e, true, throwIfItIsError);
+
+            if (wrapperSuppressed != null) {
+                for (final Throwable suppressed : wrapperSuppressed) {
+                    addSuppressedIfAbsent(runtimeException, suppressed);
+                }
+            }
+
+            return runtimeException;
+        } catch (final Error error) {
+            if (wrapperSuppressed != null) {
+                for (final Throwable suppressed : wrapperSuppressed) {
+                    addSuppressedIfAbsent(error, suppressed);
+                }
+            }
+
+            throw error;
+        }
+    }
+
+    /**
+     * Returns {@code true} if the collector declares {@code IDENTITY_FINISH}, so its finisher can be skipped.
+     * A {@code null} characteristics set is treated as empty (the finisher is applied), as the parallel
+     * collect/groupTo paths already did, instead of failing with {@code NullPointerException}.
+     *
+     * @param collector the collector to inspect
+     * @return whether the collector's finisher is the identity function
+     */
+    static boolean isIdentityFinish(final java.util.stream.Collector<?, ?, ?> collector) {
+        final java.util.Set<java.util.stream.Collector.Characteristics> characteristics = collector.characteristics();
+
+        return characteristics != null && characteristics.contains(java.util.stream.Collector.Characteristics.IDENTITY_FINISH);
+    }
+
+    /**
+     * Rethrows a failure cached by a lazily initialized iterator: an {@link Error} is thrown directly, a
+     * {@link RuntimeException} is returned so callers can write {@code throw rethrowCachedFailure(failure)}, and a
+     * checked exception (one a callback threw without declaring it) is rethrown as it is.
+     *
+     * @param failure the cached failure
+     * @return the failure, if it is a {@code RuntimeException}
+     * @throws Error if {@code failure} is an {@code Error}
+     */
+    static RuntimeException rethrowCachedFailure(final Throwable failure) throws Error {
+        if (failure instanceof Error) {
+            throw (Error) failure;
+        } else if (failure instanceof RuntimeException) {
+            return (RuntimeException) failure;
+        }
+
+        // A checked exception thrown "sneakily" by a callback: rethrow it as it is.
+        throw StreamBase.<RuntimeException> sneakyThrow(failure);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <E extends Throwable> E sneakyThrow(final Throwable e) throws E {
+        throw (E) e;
+    }
+
+    private static boolean isPrimitiveDefaultComparator(final Comparator<?> cmp) {
+        return cmp == INT_COMPARATOR || cmp == LONG_COMPARATOR || cmp == DOUBLE_COMPARATOR || cmp == CHAR_COMPARATOR || cmp == BYTE_COMPARATOR
+                || cmp == SHORT_COMPARATOR || cmp == FLOAT_COMPARATOR;
+    }
+
+    private static boolean isDefaultComparator(final Comparator<?> cmp) {
+        return cmp == NATURAL_COMPARATOR || isPrimitiveDefaultComparator(cmp);
     }
 
     static boolean isSameComparator(final Comparator<?> a, final Comparator<?> b) {
         if (a == b) { // NOSONAR
             return true;
         } else if (a == null) {
-            return DEFAULT_COMPARATOR_MAP.containsValue(b);
+            return isDefaultComparator(b);
         } else if (b == null) {
-            return DEFAULT_COMPARATOR_MAP.containsValue(a);
+            return isDefaultComparator(a);
         } else {
-            return (a == NATURAL_COMPARATOR && DEFAULT_COMPARATOR_MAP.containsValue(b)) || (b == NATURAL_COMPARATOR && DEFAULT_COMPARATOR_MAP.containsValue(a)); // NOSONAR
+            // NATURAL_COMPARATOR is null-first whereas Comparator.naturalOrder() rejects nulls, so they are equivalent
+            // only when paired with a non-null primitive default comparator (e.g. boxed primitive streams).
+            return ((a == NATURAL_COMPARATOR || a == Comparator.naturalOrder()) && isPrimitiveDefaultComparator(b))
+                    || ((b == NATURAL_COMPARATOR || b == Comparator.naturalOrder()) && isPrimitiveDefaultComparator(a)); // NOSONAR
         }
     }
 
@@ -3557,6 +3754,118 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         return N.slice(a, fromIndex, toIndex);
     }
 
+    private static void submitReservedFireAndForget(final Callable<?> command) {
+        boolean submitted = false;
+
+        try {
+            DEFAULT_THREAD_POOL_EXECUTOR.execute(() -> {
+                try {
+                    command.call();
+                } catch (final Throwable ignored) { // NOSONAR: preserves pool worker thread when fire-and-forget caller discards Future
+                    // Worker errors of interest are already captured in eHolder by the stream caller.
+                } finally {
+                    ACTIVE_THREAD_NUM.decrementAndGet();
+                }
+            });
+            submitted = true;
+        } finally {
+            if (!submitted) {
+                ACTIVE_THREAD_NUM.decrementAndGet();
+            }
+        }
+    }
+
+    /**
+     * Submits {@code futureTask} to the shared default pool under a reservation the caller has already taken in
+     * {@code ACTIVE_THREAD_NUM}, and returns its {@code ContinuableFuture}, whose continuations run on the default pool
+     * (as in r156). The future is bound to the default pool directly (review 2026-11-27): {@code ContinuableFuture.wrap}
+     * would take the lock of the library-wide {@code N.ASYNC_EXECUTOR} for every submission, create that pool and its
+     * shutdown hook on first use, and fail once it has been shut down. A failed submission releases the reservation.
+     */
+    private static <R> ContinuableFuture<R> submitReservedFutureTask(final FutureTask<? extends R> futureTask) {
+        final TrackedDefaultFuture<R> tracked = new TrackedDefaultFuture<>(futureTask);
+        final ContinuableFuture<R> result = InternalUtil.newContinuableFuture(tracked, DEFAULT_THREAD_POOL_EXECUTOR);
+
+        try {
+            DEFAULT_THREAD_POOL_EXECUTOR.execute(tracked);
+            return result;
+        } catch (final Throwable e) {
+            if (tracked.releaseIfQueued()) {
+                ACTIVE_THREAD_NUM.decrementAndGet();
+            }
+
+            throw e;
+        }
+    }
+
+    private static final class TrackedDefaultFuture<R> implements Runnable, Future<R> {
+        private static final int STATE_QUEUED = 0;
+        private static final int STATE_RUNNING = 1;
+        private static final int STATE_RELEASED = 2;
+
+        private final FutureTask<? extends R> futureTask;
+        // Count each active/queued submission once using 3 states (QUEUED/RUNNING/RELEASED) so cancelling an
+        // already-running FutureTask (whose JDK state stays NEW during execution) does not decrement
+        // ACTIVE_THREAD_NUM while the worker thread is still occupied.
+        private final AtomicInteger state = new AtomicInteger(STATE_QUEUED);
+
+        TrackedDefaultFuture(final FutureTask<? extends R> futureTask) {
+            this.futureTask = futureTask;
+        }
+
+        boolean releaseIfQueued() {
+            return state.compareAndSet(STATE_QUEUED, STATE_RELEASED);
+        }
+
+        @Override
+        public void run() {
+            if (!state.compareAndSet(STATE_QUEUED, STATE_RUNNING)) {
+                // Already released by a pre-run cancel(); delegate so FutureTask observes cancelled state.
+                futureTask.run();
+                return;
+            }
+
+            try {
+                futureTask.run();
+            } finally {
+                if (state.compareAndSet(STATE_RUNNING, STATE_RELEASED)) {
+                    ACTIVE_THREAD_NUM.decrementAndGet();
+                }
+            }
+        }
+
+        @Override
+        public boolean cancel(final boolean mayInterruptIfRunning) {
+            final boolean canceled = futureTask.cancel(mayInterruptIfRunning);
+
+            if (canceled && state.compareAndSet(STATE_QUEUED, STATE_RELEASED)) {
+                ACTIVE_THREAD_NUM.decrementAndGet();
+            }
+
+            return canceled;
+        }
+
+        @Override
+        public boolean isCancelled() {
+            return futureTask.isCancelled();
+        }
+
+        @Override
+        public boolean isDone() {
+            return futureTask.isDone();
+        }
+
+        @Override
+        public R get() throws InterruptedException, ExecutionException {
+            return futureTask.get();
+        }
+
+        @Override
+        public R get(final long timeout, final TimeUnit unit) throws InterruptedException, ExecutionException, TimeoutException {
+            return futureTask.get(timeout, unit);
+        }
+    }
+
     /**
      * Selects the supplied executor, or uses the shared executor when it has room for the
      * requested workers. If the shared executor is too busy, creates an owned temporary executor
@@ -3569,16 +3878,10 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
     @SuppressFBWarnings("NP_LOAD_OF_KNOWN_NULL_VALUE")
     protected static AsyncExecutor checkAsyncExecutor(AsyncExecutor asyncExecutor, final int threadNum) {
         if (asyncExecutor == null || asyncExecutor == DEFAULT_ASYNC_EXECUTOR) {
+            final int activeCount = ACTIVE_THREAD_NUM.get();
 
-            int activeCount = 0;
-
-            synchronized (DEFAULT_ASYNC_EXECUTOR) {
-                activeCount = ACTIVE_THREAD_NUM.get();
-                final boolean canUseDefaultAsyncExecutor = CORE_THREAD_POOL_SIZE - activeCount - threadNum > RESERVED_POOL_SIZE;
-
-                if (canUseDefaultAsyncExecutor) {
-                    return DEFAULT_ASYNC_EXECUTOR;
-                }
+            if (CORE_THREAD_POOL_SIZE - activeCount - threadNum > RESERVED_POOL_SIZE) {
+                return DEFAULT_ASYNC_EXECUTOR;
             }
 
             logActiveThreads(activeCount);
@@ -3658,17 +3961,24 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             asyncExecutorToUse = DEFAULT_ASYNC_EXECUTOR;
         }
 
-        if (asyncExecutorToUse == DEFAULT_ASYNC_EXECUTOR) {
-            int activeCount = 0;
+        boolean createdTempExecutor = false;
 
-            synchronized (DEFAULT_ASYNC_EXECUTOR) {
+        if (asyncExecutorToUse == DEFAULT_ASYNC_EXECUTOR) {
+            N.checkArgNotNull(command, cs.command);
+
+            int activeCount;
+            while (true) {
                 activeCount = ACTIVE_THREAD_NUM.get();
 
-                if (CORE_THREAD_POOL_SIZE - activeCount > RESERVED_POOL_SIZE) {
+                if (CORE_THREAD_POOL_SIZE - activeCount <= RESERVED_POOL_SIZE) {
+                    break;
+                }
+
+                if (ACTIVE_THREAD_NUM.compareAndSet(activeCount, activeCount + 1)) {
                     if (futureList == null) {
-                        asyncExecutorToUse.execute(command);
+                        submitReservedFireAndForget(command);
                     } else {
-                        futureList.add(asyncExecutorToUse.execute(command));
+                        futureList.add(submitReservedFutureTask(new FutureTask<>(command::call)));
                     }
 
                     return asyncExecutorToUse;
@@ -3684,12 +3994,21 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             // scheduling identical to a fixed pool (keepAliveTime is inert with no excess threads).
             asyncExecutorToUse = new AsyncExecutor(maxThreadNum - taskIndex + 1, maxThreadNum - taskIndex + 1, TEMP_EXECUTOR_KEEP_ALIVE_SECONDS,
                     TimeUnit.SECONDS); // + 1, just in case.
+            createdTempExecutor = true;
         }
 
-        if (futureList == null) {
-            asyncExecutorToUse.execute(command);
-        } else {
-            futureList.add(asyncExecutorToUse.execute(command));
+        try {
+            if (futureList == null) {
+                asyncExecutorToUse.execute(command);
+            } else {
+                futureList.add(asyncExecutorToUse.execute(command));
+            }
+        } catch (final Throwable e) {
+            if (createdTempExecutor) {
+                shutdownTempExecutor(asyncExecutorToUse);
+            }
+
+            throw e;
         }
 
         return asyncExecutorToUse;
@@ -3776,6 +4095,9 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
      * call, so a mapper that opens a real resource leaks on almost every early close while a trivial one
      * almost never does. The field cannot be plain either: workers write it and the closing thread reads it.
      *
+     * <p>A worker done with the stream it holds closes it while still holding it, and lets go of it only then
+     * ({@link #close(boolean)}): a close of the pipeline that comes meanwhile waits for that close.
+     *
      * <p>{@code iteratorEx()} and {@code close()} are deliberately left outside the monitor - holding it
      * across foreign code would turn a close that never blocks into one that can.
      *
@@ -3784,8 +4106,14 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
      * One-shot suppliers ({@code appendIfEmpty}, {@code deferTail}) use this holder.
      */
     static final class MappedStreamHolder {
-        private BaseStream<?, ?, ?, ?, ?, ?, ?, ?> current;
-        private boolean closed;
+        // volatile (deep review 2026-11-30, round 17): the owning worker reads and clears it outside the monitor in
+        // close(false); adopt and detach write it under the monitor, together with closed.
+        private volatile BaseStream<?, ?, ?, ?, ?, ?, ?, ?> current;
+        private volatile boolean closed;
+
+        boolean isClosed() {
+            return closed;
+        }
 
         /**
          * Takes ownership of {@code mapped}.
@@ -3830,7 +4158,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
          */
         @SuppressWarnings("resource")
         void close() {
-            final BaseStream<?, ?, ?, ?, ?, ?, ?, ?> mapped = detach(true);
+            final BaseStream<?, ?, ?, ?, ?, ?, ?, ?> mapped = detach();
 
             if (mapped != null) {
                 mapped.close();
@@ -3838,20 +4166,52 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         }
 
         /**
-         * Hands back the stream being held, if any, for the caller to close outside the monitor.
+         * Closes the held stream, if any: for good when {@code noMoreAdoptions} is {@code true} (as {@link #close()}:
+         * the iterator that owns this holder is being closed, on whichever thread closes the pipeline), otherwise for
+         * the owning worker, which is done with the stream it holds (drained, or its iteration failed) and may adopt
+         * the next one.
+         *
+         * <p>Deep review 2026-11-30 (round 17): the worker closes the stream while it still holds it, and lets go of it
+         * only then. A close of the pipeline from another thread that comes meanwhile therefore still finds the stream
+         * and closes it too, and {@code StreamBase.close()} makes that second close wait until the worker's has run the
+         * stream's handlers (once): the pipeline's close returns after them, and runs the upstream onClose handlers after
+         * them (child first). The worker used to let go first (r169): the pipeline's close then found nothing to close,
+         * ran the upstream handlers and returned while the mapped stream's handlers were still running on the worker.
+         *
+         * @param noMoreAdoptions {@code true} when the owning iterator is being closed for good
+         */
+        @SuppressWarnings("resource")
+        void close(final boolean noMoreAdoptions) {
+            if (noMoreAdoptions) {
+                close();
+                return;
+            }
+
+            final BaseStream<?, ?, ?, ?, ?, ?, ?, ?> mapped = current;
+
+            if (mapped != null) {
+                try {
+                    mapped.close();
+                } finally {
+                    // Only the owning worker stores a stream here (adopt), so this never drops a newer one; a close for
+                    // good may have cleared it already.
+                    current = null;
+                }
+            }
+        }
+
+        /**
+         * Hands back the stream being held, if any, for the caller to close outside the monitor, and rejects every
+         * later adoption: the owning iterator is being closed for good.
          *
          * <p>Note what this deliberately does <i>not</i> do: it never clears the caller's {@code cur}
          * iterator field. Only the worker that owns an iterator may write {@code cur} - {@code closeResource()}
          * runs on whichever thread called {@code close()}, and clearing {@code cur} from there would be a
          * cross-thread write that the worker double-reads in {@code hasNext()}/{@code next()}. It is also
-         * unnecessary: after {@code detach(true)} the next {@code adopt} fails, and that is what stops the worker.
-         *
-         * @param noMoreAdoptions {@code true} when the owning iterator is being closed for good
+         * unnecessary: after {@code detach()} the next {@code adopt} fails, and that is what stops the worker.
          */
-        synchronized BaseStream<?, ?, ?, ?, ?, ?, ?, ?> detach(final boolean noMoreAdoptions) {
-            if (noMoreAdoptions) {
-                closed = true;
-            }
+        private synchronized BaseStream<?, ?, ?, ?, ?, ?, ?, ?> detach() {
+            closed = true;
 
             final BaseStream<?, ?, ?, ?, ?, ?, ?, ?> tmp = current;
             current = null;
@@ -3861,7 +4221,15 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
 
     /**
      * Owns a sequential flatMap child when a buffered or parallel reader races pipeline closure.
-     * Only the producer publishes children; either thread may atomically claim one for closing.
+     * Only the producer publishes children; either thread may close the one held.
+     *
+     * <p>Deep review 2026-11-30 (round 18): a child is closed while it is still held, and let go of only then - by the
+     * producer when it is done with it ({@code release()}), by the pipeline's close otherwise. Both may close the same
+     * child at once; {@code StreamBase.close()} runs its handlers once and makes the second close wait until the first
+     * has run them. A close of the pipeline from another thread therefore returns after the handlers of a child the
+     * producer is closing, and runs the upstream onClose handlers after them (child first). The child used to be
+     * claimed (cleared) before it was closed, so that no close would wait behind a child's handlers: such a close found
+     * nothing to close, ran the upstream handlers and returned while the child's handlers were still running.
      *
      * <p>Callers isolate child advancement from the small per-element {@code hasNext} path so resource
      * coordination does not prevent that frequently called path from being inlined.
@@ -3877,7 +4245,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             }
         }
 
-        @SuppressWarnings("unused")
         private volatile BaseStream<?, ?, ?, ?, ?, ?, ?, ?> current;
         private volatile boolean closed;
 
@@ -3891,7 +4258,8 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             }
 
             // Full volatile publication must precede the closed check. Together with close's flag write before
-            // its atomic claim, this prevents both threads from missing a child returned during cancellation.
+            // its (volatile) read of the child, this prevents both threads from missing a child returned during
+            // cancellation.
             current = mapped;
 
             if (!closed) {
@@ -3902,27 +4270,62 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             return false;
         }
 
+        /** For the producer, done with its child: closes it, then lets go of it (see the class documentation). */
         @SuppressWarnings("resource")
         void release() {
-            final BaseStream<?, ?, ?, ?, ?, ?, ?, ?> mapped = (BaseStream<?, ?, ?, ?, ?, ?, ?, ?>) CURRENT.getAndSet(this, null);
+            final BaseStream<?, ?, ?, ?, ?, ?, ?, ?> mapped = current;
 
-            // Claim before invoking foreign code: competing close calls must not wait behind a child's callback.
-            // The iterator's cur field remains producer-owned and is never cleared by the closing thread.
             if (mapped != null) {
-                mapped.close();
+                try {
+                    mapped.close();
+                } finally {
+                    // Only the producer stores a child, so there is nothing newer to keep: no atomic operation needed.
+                    CURRENT.setRelease(this, null);
+                }
             }
         }
 
+        /** As {@link #release()}, attaching a failure of the child's close to {@code failure}. */
+        @SuppressWarnings("resource")
+        void releaseOnFailure(final Throwable failure) {
+            final BaseStream<?, ?, ?, ?, ?, ?, ?, ?> mapped = current;
+
+            if (mapped != null) {
+                try {
+                    closeOpenedSource(mapped, failure);
+                } finally {
+                    CURRENT.setRelease(this, null);
+                }
+            }
+        }
+
+        /**
+         * For the pipeline's close, on any thread: rejects later children, closes the one held (waiting for a close of it
+         * by the producer that is under way), then lets go of it. The iterator's cur field remains producer-owned and is
+         * never cleared by the closing thread.
+         */
+        @SuppressWarnings("resource")
         void close() {
             closed = true;
-            release();
+
+            final BaseStream<?, ?, ?, ?, ?, ?, ?, ?> mapped = current;
+
+            if (mapped != null) {
+                try {
+                    mapped.close();
+                } finally {
+                    // Not a child the producer adopted meanwhile: the producer closes that one itself (adoptOrClose).
+                    CURRENT.compareAndSet(this, mapped, null);
+                }
+            }
         }
     }
 
     /**
      * The same single-producer ownership protocol as {@link SequentialMappedStreamHolder}, embedded in
      * object-output iterators to avoid an extra holder lookup and generic stream-close dispatch per child.
-     * The current element iterator remains producer-owned; cancellation only claims the child stream.
+     * The current element iterator remains producer-owned; cancellation only closes the child stream (round 18: a
+     * close of the pipeline waits for a close of the child by the producer that is under way).
      *
      * <p>Callers keep child advancement separate from their small per-element {@code hasNext} path so
      * ownership coordination does not prevent that frequently called path from being inlined.
@@ -3938,7 +4341,6 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             }
         }
 
-        @SuppressWarnings("unused")
         private volatile Stream<?> current;
         private volatile boolean closed;
 
@@ -3951,8 +4353,8 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
                 return !closed;
             }
 
-            // Full volatile publication precedes the closed check. Close publishes its flag before the
-            // atomic claim, so either the producer or the closer must reclaim a child returned during cancellation.
+            // Full volatile publication precedes the closed check. Close publishes its flag before its (volatile)
+            // read of the child, so either the producer or the closer must close a child returned during cancellation.
             current = mapped;
 
             if (!closed) {
@@ -3963,20 +4365,54 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             return false;
         }
 
+        /** For the producer, done with its child: closes it, then lets go of it (as the holder's). */
         @SuppressWarnings("resource")
         final void release() {
-            // Claim before foreign code; a competing close must not wait behind this child's callback.
-            final Stream<?> mapped = (Stream<?>) CURRENT.getAndSet(this, null);
+            final Stream<?> mapped = current;
 
             if (mapped != null) {
-                mapped.close();
+                try {
+                    mapped.close();
+                } finally {
+                    // Only the producer stores a child, so there is nothing newer to keep: no atomic operation needed.
+                    CURRENT.setRelease(this, null);
+                }
             }
         }
 
+        /** As {@link #release()}, attaching a failure of the child's close to {@code failure}. */
+        @SuppressWarnings("resource")
+        final void releaseOnFailure(final Throwable failure) {
+            final Stream<?> mapped = current;
+
+            if (mapped != null) {
+                try {
+                    closeOpenedSource(mapped, failure);
+                } finally {
+                    CURRENT.setRelease(this, null);
+                }
+            }
+        }
+
+        /**
+         * For the pipeline's close, on any thread: rejects later children, closes the one held (waiting for a close of it
+         * by the producer that is under way), then lets go of it.
+         */
+        @SuppressWarnings("resource")
         @Override
         public final void closeResource() {
             closed = true;
-            release();
+
+            final Stream<?> mapped = current;
+
+            if (mapped != null) {
+                try {
+                    mapped.close();
+                } finally {
+                    // Not a child the producer adopted meanwhile: the producer closes that one itself (adoptOrClose).
+                    CURRENT.compareAndSet(this, mapped, null);
+                }
+            }
         }
     }
 
@@ -3986,10 +4422,44 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
                 CORE_THREAD_POOL_SIZE, activeCount);
     }
 
+    /**
+     * A stage that reads its source without emitting - {@code filter}, {@code dropWhile}/{@code skipUntil}, the
+     * sequential {@code mapPartial*}, {@code symmetricDifference} - checks once per this many elements in a row whether
+     * its stream has been closed (deep review 2026-11-30, round 19), so that a reader thread of a downstream
+     * {@code buffered()} or parallel stage stops after the pipeline is closed. {@code step(n)} skips a longer gap over an
+     * upstream that reads the skipped elements in parts of (at first) this many elements and checks between them (round
+     * 21); {@code skip(n)} checks at its own 1024-element re-check point. Must be a power of 2.
+     */
+    static final int SCAN_CLOSED_CHECK_INTERVAL = 1024;
+
+    static final int ITERATOR_SPLIT_MAX_CHUNK_SIZE = 1024;
+
+    static final int ITERATOR_SPLIT_MIN_CLAIMS_PER_THREAD = 128;
+
     static int arraySliceBoundary(final int fromIndex, final int toIndex, final int sliceIndex, final int sliceSize) {
         // Rounded-up slice sizes can place extra workers past the array end. Widen before
         // multiplying, then clamp the offset so those workers get an empty, valid slice.
         return fromIndex + (int) Math.min((long) sliceIndex * sliceSize, toIndex - fromIndex);
+    }
+
+    /**
+     * Returns the number of consecutive indices that a worker of an array-backed parallel terminal operation claims per
+     * step from the shared cursor under {@link BaseStream.SplitStrategy#ITERATOR}.
+     *
+     * <p>Claiming one index per step costs one contended atomic update per element, which made the default strategy
+     * 7 to 50 times slower than the sequential stream for cheap callbacks (deep review 2026-11-30). The chunk is
+     * {@code 1/}{@value #ITERATOR_SPLIT_MIN_CLAIMS_PER_THREAD} of a thread's share, rounded down, and at most
+     * {@value #ITERATOR_SPLIT_MAX_CHUNK_SIZE}: it stays {@code 1} while that share is below
+     * {@code 2 * }{@value #ITERATOR_SPLIT_MIN_CLAIMS_PER_THREAD} elements, so a short range (where the elements are the
+     * expensive part) is still balanced element by element. A worker that is slow on one element therefore holds
+     * back fewer than 1% of a thread's share, while the cost of the claims disappears.</p>
+     *
+     * @param elementCount the number of elements of the range, {@code toIndex - fromIndex}
+     * @param threadNum the number of worker threads; positive
+     * @return the chunk size, between {@code 1} and {@value #ITERATOR_SPLIT_MAX_CHUNK_SIZE}
+     */
+    static int iteratorSplitChunkSize(final int elementCount, final int threadNum) {
+        return Math.max(1, Math.min(ITERATOR_SPLIT_MAX_CHUNK_SIZE, elementCount / threadNum / ITERATOR_SPLIT_MIN_CLAIMS_PER_THREAD));
     }
 
     static boolean canBeSequential(final int maxThreadNum) {
@@ -4000,12 +4470,165 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         return maxThreadNum <= 1 || toIndex - fromIndex <= 1;
     }
 
+    // Inherited handler groups carry the same JDBC gates as their parent, without walking the entire pipeline
+    // each time a stage is added. Ordinary pipelines allocate no gate or gate collection.
+    private static JdbcRowClose[] jdbcRowsIn(final Collection<? extends Runnable> handlers) {
+        if (handlers == null) {
+            return null;
+        }
+
+        LinkedHashSet<JdbcRowClose> rows = null;
+        for (final Runnable handler : handlers) {
+            if (handler instanceof JdbcRowClose row) {
+                if (rows == null) {
+                    rows = new LinkedHashSet<>();
+                }
+                rows.add(row);
+            } else if (handler instanceof CloseHandlerGroup group && group.jdbcRows != null) {
+                if (rows == null) {
+                    rows = new LinkedHashSet<>();
+                }
+                Collections.addAll(rows, group.jdbcRows);
+            }
+        }
+
+        return rows == null ? null : rows.toArray(new JdbcRowClose[0]);
+    }
+
+    /** Orders JDBC cleanup and subsequent pipeline handlers after the outermost in-flight row. */
+    static final class JdbcRowClose implements LocalRunnable {
+        private final LocalRunnable release;
+        private Thread owner;
+        private int depth;
+        // deep review 2026-11-30 (round 13, F1): the record (InternalUtil.newCloseWait) of the in-flight row while other
+        // threads wait for it, in the record of waiting closers that streams share with Seq.
+        private Object rowWait;
+        private volatile boolean closed;
+        private LinkedHashMap<Object, Runnable> deferred;
+
+        JdbcRowClose(final Runnable release) {
+            this.release = newCloseHandler(release);
+        }
+
+        boolean isClosed() {
+            return closed;
+        }
+
+        synchronized void begin() {
+            if (closed) {
+                throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+            if (depth++ == 0) {
+                owner = Thread.currentThread();
+            }
+        }
+
+        synchronized boolean deferIfOwner(final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> stream) {
+            if (owner != Thread.currentThread()) {
+                return false;
+            }
+            closed = true;
+            defer(stream);
+            return true;
+        }
+
+        synchronized boolean awaitOrDefer(final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> stream) {
+            closed = true;
+            if (depth > 0) {
+                final Thread me = Thread.currentThread();
+                if (owner == me || me.isInterrupted()) {
+                    defer(stream);
+                    return true;
+                }
+                if (rowWait == null) {
+                    rowWait = InternalUtil.newCloseWait(owner, true);
+                }
+                if (!InternalUtil.registerCloseWait(me, rowWait)) {
+                    defer(stream);
+                    return true;
+                }
+                try {
+                    while (depth > 0) {
+                        wait();
+                    }
+                } catch (final InterruptedException e) {
+                    me.interrupt();
+                    if (depth > 0) {
+                        defer(stream);
+                        return true;
+                    }
+                } finally {
+                    InternalUtil.unregisterCloseWait(me);
+                }
+            }
+            return false;
+        }
+
+        private void defer(final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> stream) {
+            if (deferred == null) {
+                deferred = new LinkedHashMap<>();
+            }
+            if (stream == null) {
+                deferred.putIfAbsent(this, this);
+            } else {
+                deferred.putIfAbsent(stream, stream::close);
+            }
+        }
+
+        void end(final Throwable primary) {
+            final LinkedHashMap<Object, Runnable> pending;
+            synchronized (this) {
+                if (--depth != 0) {
+                    return;
+                }
+                if (rowWait != null) {
+                    InternalUtil.finishCloseWait(rowWait);
+                    rowWait = null;
+                }
+                owner = null;
+                pending = deferred;
+                deferred = null;
+                notifyAll();
+            }
+
+            if (pending != null) {
+                try {
+                    close(pending.values());
+                } catch (final Throwable failure) {
+                    if (primary == null) {
+                        throw failure;
+                    }
+                    addSuppressedIfDistinct(primary, failure);
+                }
+            }
+        }
+
+        @Override
+        public synchronized void run() {
+            if (!awaitOrDefer(null)) {
+                release.run();
+            }
+        }
+    }
+
     /** A shared inherited-handler snapshot; its completed contents are released after closing. */
     private static final class CloseHandlerGroup implements LocalRunnable {
         private volatile Runnable[] handlers;
 
+        private final JdbcRowClose[] jdbcRows;
+
         CloseHandlerGroup(final Collection<? extends Runnable> handlers) {
             this.handlers = handlers.toArray(new Runnable[0]);
+            jdbcRows = jdbcRowsIn(Arrays.asList(this.handlers));
+        }
+
+        private CloseHandlerGroup(final LocalRunnable handler, final JdbcRowClose[] jdbcRows) {
+            handlers = new Runnable[] { handler };
+            this.jdbcRows = jdbcRows;
+        }
+
+        static LocalRunnable withJdbcRows(final LocalRunnable handler, final JdbcRowClose[] jdbcRows) {
+            return jdbcRows == null ? handler : new CloseHandlerGroup(handler, jdbcRows);
         }
 
         @Override
@@ -4014,27 +4637,40 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         }
     }
 
-    /** Iterative traversal frame, keeping failure suppression flat across inherited groups. */
+    /**
+     * Iterative traversal frame, keeping failure suppression flat across inherited groups: the snapshot (and its group,
+     * if any) that {@link #close(Collection)} resumes at {@code index} once the group it entered from there is done.
+     */
     private static final class CloseHandlerFrame {
         private final CloseHandlerGroup group;
         private final Runnable[] handlers;
+        private final int index;
         private final CloseHandlerFrame parent;
-        private int index;
 
-        CloseHandlerFrame(final CloseHandlerGroup group, final Runnable[] handlers, final CloseHandlerFrame parent) {
+        CloseHandlerFrame(final CloseHandlerGroup group, final Runnable[] handlers, final int index, final CloseHandlerFrame parent) {
             this.group = group;
             this.handlers = handlers;
+            this.index = index;
             this.parent = parent;
         }
     }
 
     /**
-     * The memoized stream supplier of the {@code defer} factories. The user's supplier is invoked at most once, and the
-     * outcome is remembered: not called yet, succeeded (the supplied stream, possibly {@code null}) or failed. Traversal
-     * ({@link #get()}) gets the supplied stream or the failure; the close handler ({@link #closeSupplied()}) closes the
-     * supplied stream and invokes the supplier first only if it has never been called. After a failed call it never
-     * invokes the supplier again: retrying a failed supplier at close time would repeat its side effects - for example
-     * read further from a caller's {@code Reader} - and attach that retry's failure as a bogus suppressed exception.
+     * The memoized stream supplier of the {@code defer} factories. The user's supplier is invoked at most once, by a
+     * traversal, and the outcome is remembered: not called yet, succeeded (the supplied stream, possibly {@code null}),
+     * failed or closed. Traversal ({@link #get()}) gets the supplied stream or the failure, and {@code null} (no
+     * elements) once this supplier is closed. The close handler ({@link #closeSupplied()}) closes the supplied stream
+     * and never invokes the supplier, as in {@code Seq.defer}: closing before any traversal only records that this
+     * supplier is closed, so a supplier that opens a resource opens nothing then and a failing supplier cannot make
+     * {@code close()} fail. After a failed call the supplier is not invoked again either: retrying a failed supplier at
+     * close time would repeat its side effects - for example read further from a caller's {@code Reader} - and attach
+     * that retry's failure as a bogus suppressed exception.
+     *
+     * <p>This is the one behaviour of all {@code defer} factories: of {@code Stream.defer} and {@code EntryStream.defer}
+     * since round 5 of the deep review 2026-11-30 (S-11/S-12), and of the seven primitive factories since round 6
+     * (primitive defer). Until then the primitive factories used a second mode ({@code supplyAtClose}), in which the
+     * close handler invoked a supplier that had never been called, so that the stream it supplied could be closed, and
+     * a traversal that started after the close failed with {@code IllegalStateException}; that mode is gone.
      *
      * @param <S> the type of the supplied stream
      */
@@ -4043,14 +4679,23 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         private static final int NOT_CALLED = 0;
         private static final int SUCCEEDED = 1;
         private static final int FAILED = 2;
+        // The supplied stream was closed by closeSupplied() and released, or closeSupplied() came before any traversal
+        // and nothing was ever supplied. A traversal that starts afterwards, through an iterator obtained before close(),
+        // gets null: no elements, as in Seq.defer (deep review 2026-11-30: round 5, S-11/S-12, for Stream.defer; round 6,
+        // primitive defer, for the primitive factories, where it had failed with IllegalStateException since the review
+        // of 2026-11-27).
+        private static final int CLOSED = 3;
 
         private final Object lock = new Object();
         private Supplier<? extends S> supplier;
+        private volatile StreamBase<?, ?, ?, ?, ?, ?, ?, ?> deferredStream;
         private volatile int state = NOT_CALLED;
         // The stream the supplier returned. Also kept when that call is failed for re-entering this supplier (a supplier
         // that catches the recursion failure still returns a stream), so that closing still closes what was opened -
         // unless that call closes it itself (closedWhileRunning), which leaves nothing for a later close.
-        private S supplied;
+        // Volatile, and published before / cleared after the state change, so the lock-free read in supply() never takes
+        // a cleared reference for a supplier that returned null (review 2026-11-27).
+        private volatile S supplied;
         private Throwable failure;
         private boolean running;
         private IllegalStateException recursiveFailure;
@@ -4062,9 +4707,14 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             this.supplier = supplier;
         }
 
+        void setDeferredStream(final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> deferredStream) {
+            this.deferredStream = deferredStream;
+        }
+
         /**
          * Returns the supplied stream, invoking the supplier on the first call; a failure of that call is rethrown on
-         * every call.
+         * every call. A call that comes after {@link #closeSupplied()} closed the supplied stream, or marked a supplier
+         * closed that had never been called, returns {@code null} and does not invoke the supplier.
          *
          * @return the supplied stream, possibly {@code null}
          */
@@ -4074,26 +4724,46 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         }
 
         /**
-         * Closes the supplied stream if there is one and it is still open. The supplier is invoked first, once, only if it
-         * has never been called (a failure of that call propagates); after a failed call it is never invoked again. A
+         * Closes the supplied stream, joining an ongoing close when necessary. The supplier is never invoked here: if it
+         * has never been called, there is nothing to close and this supplier is just marked closed, and after a failed
+         * call it is not invoked again. A
          * failed call leaves a stream to close only when it failed for re-entering this supplier although the supplier
-         * still returned a stream: that stream is closed here, or as soon as the supplier returns it if this handler is
-         * the re-entry (the deferred stream was closed while its supplier was running). In that second case the stream is
-         * closed by the failing call after its failure is recorded and outside the lock, as {@code ObjIteratorEx.defer}
-         * closes a rejected iterator: a failure of that close is suppressed on the recursion failure, except that
-         * {@link ThreadDeath} and {@link VirtualMachineError} propagate with the recursion failure suppressed on them.
+         * still returned a stream: that stream is closed here, or immediately by the failing call when this handler is
+         * already running or was re-entered while the supplier was running (in both cases no later close will run). In
+         * those immediate-close cases the stream is closed after the failure is recorded and outside the lock, as
+         * {@code ObjIteratorEx.defer} closes a rejected iterator: a failure of that close is suppressed on the recursion
+         * failure, except that {@link ThreadDeath} and {@link VirtualMachineError} propagate with the recursion failure
+         * suppressed on them.
          */
         void closeSupplied() {
+            @SuppressWarnings("resource") // closed below
             final StreamBase s = supply(false);
 
-            if (s != null && !s.isClosed) {
-                s.close();
+            try {
+                if (s != null) {
+                    s.close();
+                }
+            } finally {
+                synchronized (lock) {
+                    if (state == SUCCEEDED) {
+                        state = CLOSED; // before clearing supplied, see supply()
+                    }
+
+                    supplied = null;
+                }
             }
         }
 
+        @SuppressWarnings("removal") // ThreadDeath: a fatal error, as VirtualMachineError
         private S supply(final boolean rethrowFailure) {
             if (state == SUCCEEDED) {
-                return supplied;
+                final S s = supplied;
+
+                // A null s is a supplier's null result only while the state is still SUCCEEDED: a concurrent closeSupplied()
+                // sets CLOSED before it clears supplied, so a cleared reference is seen with CLOSED and handled below.
+                if (s != null || state == SUCCEEDED) {
+                    return s;
+                }
             }
 
             StreamBase rejected = null;
@@ -4102,6 +4772,11 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
             synchronized (lock) {
                 if (state == SUCCEEDED) {
                     return supplied;
+                } else if (state == CLOSED) {
+                    // deep review 2026-11-30 (round 5, S-12; round 6, primitive defer): a traversal that starts after
+                    // close() - through an iterator obtained before it - reports no elements, as Seq.defer, instead of
+                    // failing with IllegalStateException("This stream is already terminated.").
+                    return null;
                 } else if (state == FAILED) {
                     if (rethrowFailure) {
                         throw DeferredSupplier.<RuntimeException> rethrow(failure);
@@ -4124,17 +4799,35 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
                     throw recursiveFailure;
                 }
 
+                if (!rethrowFailure) {
+                    // deep review 2026-11-30 (round 5, S-11; round 6, primitive defer): closed before any traversal.
+                    // Nothing was supplied, so there is nothing to close: the supplier is not called just to close what
+                    // it would open (and a failing supplier cannot fail close() any more), as Seq.defer and
+                    // ObjIteratorEx.defer.closeResource() do. CLOSED also keeps a traversal that starts later from
+                    // calling it: see the CLOSED branch above.
+                    state = CLOSED;
+                    supplier = null; // the outcome is final: release what the supplier captured
+                    deferredStream = null;
+
+                    return null;
+                }
+
+                // Only a traversal (rethrowFailure) gets here: the close handler never invokes the supplier.
                 running = true;
 
                 try {
                     final S result = supplier.get();
+                    if (result != null && result == deferredStream) {
+                        throw new IllegalStateException("Stream supplier returned the deferred stream itself");
+                    }
+
                     final StreamBase returned = result;
 
                     if (recursiveFailure == null) {
                         supplied = result;
                         state = SUCCEEDED;
                         return result;
-                    } else if (!closedWhileRunning || returned == null || returned.isClosed) {
+                    } else if (!closedWhileRunning || returned == null || returned == deferredStream) {
                         supplied = result; // a later closeSupplied() closes it
                         throw recursiveFailure;
                     }
@@ -4147,6 +4840,26 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
                     rejected = returned;
                     rejection = recursiveFailure;
                 } catch (final Throwable e) { // NOSONAR: the outcome is final whatever the supplier threw.
+                    // First failure wins, as in ObjIteratorEx.defer (review 2026-11-27): a recursion failure the supplier
+                    // caught before failing otherwise stays the cached failure, with the later one suppressed on it - except
+                    // that a fatal error (VirtualMachineError, ThreadDeath) is never buried as suppressed.
+                    final IllegalStateException recursion = recursiveFailure;
+
+                    if (recursion != null && e != recursion && !(e instanceof VirtualMachineError || e instanceof ThreadDeath)) {
+                        addSuppressedIfDistinct(recursion, e);
+                        failure = recursion;
+                        state = FAILED;
+                        throw recursion;
+                    }
+
+                    if (recursion != null && e != recursion) {
+                        try {
+                            e.addSuppressed(recursion); // a fatal error: the recursion failure is kept as context
+                        } catch (final Throwable ignored) { //NOSONAR
+                            // Recording context must not replace the fatal error, even if it runs out of memory.
+                        }
+                    }
+
                     failure = e;
                     state = FAILED;
                     throw e;
@@ -4155,6 +4868,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
                     recursiveFailure = null;
                     closedWhileRunning = false;
                     supplier = null; // the outcome is final: release what the supplier captured
+                    deferredStream = null;
                 }
             }
 
@@ -4233,16 +4947,7 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
                 return (LocalRunnable) closeHandler;
             }
 
-            return new LocalRunnable() {
-                private final AtomicBoolean isClosed = new AtomicBoolean(false);
-
-                @Override
-                public void run() {
-                    if (isClosed.compareAndSet(false, true)) {
-                        closeHandler.run();
-                    }
-                }
-            };
+            return new RunOnceHandler(closeHandler);
         }
 
         /**
@@ -4260,16 +4965,94 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
          * @return a one-time runnable wrapper that closes the given resource
          */
         static LocalRunnable wrap(final AutoCloseable closeable) {
-            return new LocalRunnable() {
-                private final AtomicBoolean isClosed = new AtomicBoolean(false);
+            if (closeable == null) {
+                return EMPTY_CLOSE_HANDLER;
+            }
 
+            // Created outside the anonymous class so javac does not also capture closeable in a synthetic field.
+            final AtomicReference<AutoCloseable> ref = new AtomicReference<>(closeable);
+
+            return new LocalRunnable() {
                 @Override
                 public void run() {
-                    if (isClosed.compareAndSet(false, true)) {
-                        IOUtil.close(closeable);
+                    final AutoCloseable c = ref.getAndSet(null);
+
+                    if (c != null) {
+                        IOUtil.close(c);
                     }
                 }
             };
+        }
+    }
+
+    /**
+     * The run-once handler created by {@link LocalRunnable#wrap(Runnable)}. The first {@code run()} atomically claims
+     * the wrapped handler, releases the reference to it (and to everything it captured) and runs it; every later call,
+     * from any thread, does nothing.
+     */
+    // deep review 2026-11-30 G18: one object with a volatile field instead of an AtomicReference plus an anonymous
+    // wrapper. Every derived stage registers such a handler for its parent, so this saves 16 bytes per pipeline stage.
+    private static final class RunOnceHandler implements LocalRunnable {
+        private static final VarHandle HANDLER;
+
+        static {
+            try {
+                HANDLER = MethodHandles.lookup().findVarHandle(RunOnceHandler.class, "handler", Runnable.class);
+            } catch (final ReflectiveOperationException e) {
+                throw new ExceptionInInitializerError(e);
+            }
+        }
+
+        @SuppressWarnings("unused") // read and cleared through HANDLER
+        private volatile Runnable handler;
+
+        RunOnceHandler(final Runnable handler) {
+            this.handler = handler;
+        }
+
+        @Override
+        public void run() {
+            final Runnable r = (Runnable) HANDLER.getAndSet(this, null);
+
+            if (r != null) {
+                r.run();
+            }
+        }
+    }
+
+    /**
+     * The run-once handler a derived stage registers to close the stage it was derived from: what
+     * {@link LocalRunnable#wrap(Runnable)} makes of {@code parent::close}, without the method-reference object.
+     * The first {@code run()} atomically claims the parent, releases the reference to it and closes it; every later
+     * call, from any thread, does nothing.
+     */
+    // deep review 2026-11-30 G18: saves another 16 bytes per pipeline stage (see RunOnceHandler).
+    private static final class ParentCloseHandler implements LocalRunnable {
+        private static final VarHandle PARENT;
+
+        static {
+            try {
+                PARENT = MethodHandles.lookup().findVarHandle(ParentCloseHandler.class, "parent", StreamBase.class);
+            } catch (final ReflectiveOperationException e) {
+                throw new ExceptionInInitializerError(e);
+            }
+        }
+
+        @SuppressWarnings("unused") // read and cleared through PARENT
+        private volatile StreamBase<?, ?, ?, ?, ?, ?, ?, ?> parent;
+
+        ParentCloseHandler(final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> parent) {
+            this.parent = parent;
+        }
+
+        @SuppressWarnings("resource") // closed right below; a false positive, as in SequentialMappedStreamHolder.release()
+        @Override
+        public void run() {
+            final StreamBase<?, ?, ?, ?, ?, ?, ?, ?> s = (StreamBase<?, ?, ?, ?, ?, ?, ?, ?>) PARENT.getAndSet(this, null);
+
+            if (s != null) {
+                s.close();
+            }
         }
     }
 
@@ -4331,6 +5114,12 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         public LocalArrayDeque(final Collection<? extends T> c) throws NullPointerException {
             super(c);
         }
+
+        static <T> LocalArrayDeque<T> of(final T element) {
+            final LocalArrayDeque<T> deque = new LocalArrayDeque<>(1);
+            deque.add(element);
+            return deque;
+        }
     }
 
     /**
@@ -4375,5 +5164,271 @@ abstract class StreamBase<T, A, P, C, OT, IT, ITER extends Iterator<T>, S extend
         }
 
         return length == 0 ? 10 : (int) Math.min(MAX_MAP_MULTI_BUFFER_SIZE, Math.max(length + 1L, (long) (length * 1.75)));
+    }
+
+    // Boxing-free primitive open-addressing distinct sets shared by Array/Iterator Int/Float/Long/Double streams,
+    // with a bounded probe fallback to HashSet on adversarial hash collisions.
+    static final class IntDistinctSet {
+        private static final int MAX_TABLE_CAPACITY = 1 << 29;
+        private static final int MAX_PROBES = 64;
+
+        private boolean hasZero;
+        private int[] table;
+        private int size;
+        private int threshold;
+        private Set<Integer> fallback;
+
+        IntDistinctSet(final int expectedSize) {
+            final int cap = tableSizeFor(expectedSize);
+            table = new int[cap];
+            threshold = (cap >> 1) + (cap >> 2);
+        }
+
+        private static int tableSizeFor(final int expectedSize) {
+            // Review 2026-11-28: no lower clamp (as the Abstract*Stream count maps), so up to 12 expected keys get the
+            // 16-slot table (a clamp of 16 always grew it to 32, since 16 slots hold at most 12 before the 3/4 threshold).
+            final int clamped = Math.min(expectedSize, 256);
+            int cap = 16;
+
+            while (cap < MAX_TABLE_CAPACITY && (cap >> 1) + (cap >> 2) < clamped) {
+                cap <<= 1;
+            }
+
+            return cap;
+        }
+
+        private static int mix(int x) {
+            x ^= x >>> 16;
+            x *= 0x7feb352d;
+            x ^= x >>> 15;
+            x *= 0x846ca68b;
+            return x ^ (x >>> 16);
+        }
+
+        boolean add(final int value) {
+            if (value == 0) {
+                if (hasZero) {
+                    return false;
+                }
+
+                hasZero = true;
+                return true;
+            }
+
+            if (fallback != null) {
+                return fallback.add(value);
+            }
+
+            final int[] t = table;
+            final int mask = t.length - 1;
+            int slot = mix(value) & mask;
+            int probes = 0;
+
+            while (true) {
+                final int existing = t[slot];
+
+                if (existing == 0) {
+                    t[slot] = value;
+
+                    if (++size >= threshold) {
+                        grow();
+                    }
+
+                    return true;
+                }
+
+                if (existing == value) {
+                    return false;
+                }
+
+                if (++probes >= MAX_PROBES) {
+                    // A 64-slot run is statistically expected on ordinary data once a linear-probing table at load
+                    // 0.5..0.75 holds a few thousand values (cluster length grows with log n), so grow first. Only a
+                    // long run in a sparse table (load < 1/4) indicates adversarial collisions -> HashSet fallback.
+                    if (size >= (t.length >> 2) && t.length < MAX_TABLE_CAPACITY) {
+                        grow();
+                        return add(value);
+                    }
+
+                    migrateToFallback();
+                    return fallback.add(value);
+                }
+
+                slot = (slot + 1) & mask;
+            }
+        }
+
+        private void grow() {
+            final int[] old = table;
+
+            if (old.length >= MAX_TABLE_CAPACITY) {
+                migrateToFallback();
+                return;
+            }
+
+            final int newCap = old.length << 1;
+            final int[] next = new int[newCap];
+            final int mask = newCap - 1;
+
+            for (final int v : old) {
+                if (v != 0) {
+                    int slot = mix(v) & mask;
+
+                    while (next[slot] != 0) {
+                        slot = (slot + 1) & mask;
+                    }
+
+                    next[slot] = v;
+                }
+            }
+
+            table = next;
+            threshold = (newCap >> 1) + (newCap >> 2);
+        }
+
+        private void migrateToFallback() {
+            final Set<Integer> set = N.newHashSet(size + 16);
+
+            for (final int v : table) {
+                if (v != 0) {
+                    set.add(v);
+                }
+            }
+
+            table = null;
+            fallback = set;
+        }
+    }
+
+    static final class LongDistinctSet {
+        private static final int MAX_TABLE_CAPACITY = 1 << 29;
+        private static final int MAX_PROBES = 64;
+
+        private boolean hasZero;
+        private long[] table;
+        private int size;
+        private int threshold;
+        private Set<Long> fallback;
+
+        LongDistinctSet(final int expectedSize) {
+            final int cap = tableSizeFor(expectedSize);
+            table = new long[cap];
+            threshold = (cap >> 1) + (cap >> 2);
+        }
+
+        private static int tableSizeFor(final int expectedSize) {
+            // Review 2026-11-28: no lower clamp (as the Abstract*Stream count maps), so up to 12 expected keys get the
+            // 16-slot table (a clamp of 16 always grew it to 32, since 16 slots hold at most 12 before the 3/4 threshold).
+            final int clamped = Math.min(expectedSize, 256);
+            int cap = 16;
+
+            while (cap < MAX_TABLE_CAPACITY && (cap >> 1) + (cap >> 2) < clamped) {
+                cap <<= 1;
+            }
+
+            return cap;
+        }
+
+        private static int mix(long x) {
+            x ^= x >>> 33;
+            x *= 0xff51afd7ed558ccdL;
+            x ^= x >>> 33;
+            x *= 0xc4ceb9fe1a85ec53L;
+            return (int) (x ^ (x >>> 33));
+        }
+
+        boolean add(final long value) {
+            if (value == 0L) {
+                if (hasZero) {
+                    return false;
+                }
+
+                hasZero = true;
+                return true;
+            }
+
+            if (fallback != null) {
+                return fallback.add(value);
+            }
+
+            final long[] t = table;
+            final int mask = t.length - 1;
+            int slot = mix(value) & mask;
+            int probes = 0;
+
+            while (true) {
+                final long existing = t[slot];
+
+                if (existing == 0L) {
+                    t[slot] = value;
+
+                    if (++size >= threshold) {
+                        grow();
+                    }
+
+                    return true;
+                }
+
+                if (existing == value) {
+                    return false;
+                }
+
+                if (++probes >= MAX_PROBES) {
+                    // A 64-slot run is statistically expected on ordinary data once a linear-probing table at load
+                    // 0.5..0.75 holds a few thousand values (cluster length grows with log n), so grow first. Only a
+                    // long run in a sparse table (load < 1/4) indicates adversarial collisions -> HashSet fallback.
+                    if (size >= (t.length >> 2) && t.length < MAX_TABLE_CAPACITY) {
+                        grow();
+                        return add(value);
+                    }
+
+                    migrateToFallback();
+                    return fallback.add(value);
+                }
+
+                slot = (slot + 1) & mask;
+            }
+        }
+
+        private void grow() {
+            final long[] old = table;
+
+            if (old.length >= MAX_TABLE_CAPACITY) {
+                migrateToFallback();
+                return;
+            }
+
+            final int newCap = old.length << 1;
+            final long[] next = new long[newCap];
+            final int mask = newCap - 1;
+
+            for (final long v : old) {
+                if (v != 0L) {
+                    int slot = mix(v) & mask;
+
+                    while (next[slot] != 0L) {
+                        slot = (slot + 1) & mask;
+                    }
+
+                    next[slot] = v;
+                }
+            }
+
+            table = next;
+            threshold = (newCap >> 1) + (newCap >> 2);
+        }
+
+        private void migrateToFallback() {
+            final Set<Long> set = N.newHashSet(size + 16);
+
+            for (final long v : table) {
+                if (v != 0L) {
+                    set.add(v);
+                }
+            }
+
+            table = null;
+            fallback = set;
+        }
     }
 }

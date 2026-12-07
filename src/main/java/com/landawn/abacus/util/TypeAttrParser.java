@@ -33,14 +33,14 @@ import com.landawn.abacus.exception.ParsingException;
  * type declarations. Parsing is syntactic: names are not resolved and constructor arguments
  * remain strings.
  *
- * <p>The parser handles three main components:
+ * <p>The parser handles three main components:</p>
  * <ul>
  *   <li><b>Class name</b>: The base type name (e.g., "HashMap")</li>
  *   <li><b>Type parameters</b>: Generic type arguments in angle brackets (e.g., "&lt;String, Integer&gt;")</li>
  *   <li><b>Constructor parameters</b>: Arguments in parentheses (e.g., "(16, 0.75f)")</li>
  * </ul>
  *
- * <p>Example type attribute strings:
+ * <p>Example type attribute strings:</p>
  * <ul>
  *   <li>{@code "String"} - Simple class name</li>
  *   <li>{@code "List<String>"} - Generic type with one parameter</li>
@@ -77,18 +77,8 @@ public final class TypeAttrParser {
      */
     private TypeAttrParser(final String className, final String[] typeParameters, final String[] parameters) {
         this.className = className;
-
-        if (typeParameters == null) {
-            this.typeParameters = new String[0];
-        } else {
-            this.typeParameters = typeParameters;
-        }
-
-        if (parameters == null) {
-            this.parameters = new String[0];
-        } else {
-            this.parameters = parameters;
-        }
+        this.typeParameters = typeParameters == null ? N.EMPTY_STRING_ARRAY : typeParameters;
+        this.parameters = parameters == null ? N.EMPTY_STRING_ARRAY : parameters;
     }
 
     /**
@@ -121,7 +111,7 @@ public final class TypeAttrParser {
      * @return an array of generic type parameter strings, never null
      */
     public String[] getTypeParameters() {
-        return typeParameters.clone();
+        return typeParameters.length == 0 ? N.EMPTY_STRING_ARRAY : typeParameters.clone();
     }
 
     /**
@@ -148,7 +138,7 @@ public final class TypeAttrParser {
      * @return an array of constructor parameter strings, never null
      */
     public String[] getParameters() {
-        return parameters.clone();
+        return parameters.length == 0 ? N.EMPTY_STRING_ARRAY : parameters.clone();
     }
 
     /**
@@ -156,7 +146,7 @@ public final class TypeAttrParser {
      * generic type parameters, and constructor parameters. This method handles
      * nested generic types and properly balances angle brackets.
      *
-     * <p>The parser recognizes:
+     * <p>The parser recognizes:</p>
      * <ul>
      *   <li>Generic type parameters enclosed in angle brackets: {@code <...>}</li>
      *   <li>Constructor parameters enclosed in parentheses: {@code (...)}</li>
@@ -235,16 +225,9 @@ public final class TypeAttrParser {
             componentEnd -= 2;
             arrayDimensions++;
 
-            int previousDimensionEnd = componentEnd;
-            while (previousDimensionEnd > 0 && Character.isWhitespace(attribute.charAt(previousDimensionEnd - 1))) {
-                previousDimensionEnd--;
+            while (componentEnd > 0 && Character.isWhitespace(attribute.charAt(componentEnd - 1))) {
+                componentEnd--;
             }
-
-            if (previousDimensionEnd < 2 || attribute.charAt(previousDimensionEnd - 2) != '[' || attribute.charAt(previousDimensionEnd - 1) != ']') {
-                break;
-            }
-
-            componentEnd = previousDimensionEnd;
         }
 
         if (arrayDimensions > 0) {
@@ -269,8 +252,8 @@ public final class TypeAttrParser {
 
         final int firstParenthesisIndex = attribute.indexOf(_PARENTHESIS_L);
         final int classSyntaxEndIndex = firstParenthesisIndex < 0 ? attribute.length() : firstParenthesisIndex;
-        int beginIndex = attribute.substring(0, classSyntaxEndIndex).indexOf('<');
-        final int firstClosingGenericIndex = attribute.substring(0, classSyntaxEndIndex).indexOf('>');
+        int beginIndex = firstIndexBefore(attribute, '<', classSyntaxEndIndex);
+        final int firstClosingGenericIndex = firstIndexBefore(attribute, '>', classSyntaxEndIndex);
 
         if (firstClosingGenericIndex >= 0 && (beginIndex < 0 || firstClosingGenericIndex < beginIndex)) {
             throw new IllegalArgumentException("Malformed type attribute: unexpected closing '>' in: " + attribute);
@@ -359,7 +342,7 @@ public final class TypeAttrParser {
                 parse(typeParameter, depth + 1, root);
             }
 
-            typeParameters = typeParameterList.toArray(new String[0]);
+            typeParameters = typeParameterList.toArray(N.EMPTY_STRING_ARRAY);
 
             beginIndex = endIndex;
         }
@@ -368,7 +351,7 @@ public final class TypeAttrParser {
         beginIndex = attribute.indexOf(_PARENTHESIS_L, N.max(0, beginIndex));
 
         if (beginIndex >= 0) {
-            if (className != null && endIndex >= 0 && N.notEmpty(attribute.substring(endIndex + 1, beginIndex).trim())) {
+            if (className != null && endIndex >= 0 && hasNonTrimmedText(attribute, endIndex + 1, beginIndex)) {
                 throw new IllegalArgumentException("Malformed type attribute: unexpected trailing text in: " + attribute);
             }
 
@@ -378,7 +361,7 @@ public final class TypeAttrParser {
 
             endIndex = findClosingParenthesis(attribute, beginIndex);
 
-            final String str = attribute.substring(beginIndex + 1, endIndex).trim();
+            final String str = attribute.substring(beginIndex + 1, endIndex).strip();
 
             try {
                 parameters = str.isEmpty() ? N.EMPTY_STRING_ARRAY : (COMMA.equals(str) ? new String[] { COMMA } : ARGUMENT_PARSER.parseLineToArray(str));
@@ -392,7 +375,7 @@ public final class TypeAttrParser {
             throw new IllegalArgumentException("Malformed type attribute: unexpected closing ')' in: " + attribute);
         }
 
-        if (endIndex >= 0 && N.notEmpty(attribute.substring(endIndex + 1).trim())) {
+        if (endIndex >= 0 && hasNonTrimmedText(attribute, endIndex + 1, attribute.length())) {
             throw new IllegalArgumentException("Malformed type attribute: unexpected trailing text in: " + attribute);
         }
 
@@ -428,6 +411,21 @@ public final class TypeAttrParser {
         return end == className.length() ? className : className.substring(0, end).trim();
     }
 
+    private static int firstIndexBefore(final String str, final char ch, final int endIndex) {
+        final int idx = str.indexOf(ch);
+        return idx >= 0 && idx < endIndex ? idx : -1;
+    }
+
+    private static boolean hasNonTrimmedText(final String str, final int fromIndex, final int toIndex) {
+        for (int i = fromIndex; i < toIndex; i++) {
+            if (str.charAt(i) > ' ') {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /**
      * Removes generic clauses from owner segments while retaining the final member's own generic
      * clause. For example, {@code Owner<String>.Member<Integer>} becomes
@@ -440,7 +438,7 @@ public final class TypeAttrParser {
     private static String normalizeQualifiedMemberType(final String attribute, final int depth, final String root) throws IllegalArgumentException {
         final int firstParenthesisIndex = attribute.indexOf(_PARENTHESIS_L);
         final int classSyntaxEndIndex = firstParenthesisIndex < 0 ? attribute.length() : firstParenthesisIndex;
-        final int firstGenericStart = attribute.substring(0, classSyntaxEndIndex).indexOf('<');
+        final int firstGenericStart = firstIndexBefore(attribute, '<', classSyntaxEndIndex);
 
         if (firstGenericStart < 0) {
             return null;
@@ -471,7 +469,8 @@ public final class TypeAttrParser {
             while (cursor < attribute.length()) {
                 final char ch = attribute.charAt(cursor);
 
-                if (ch == '<' || ch == '.' || ch == '$' || ch == _PARENTHESIS_L || ch == _PARENTHESIS_R || ch == '>' || Character.isWhitespace(ch)) {
+                if (ch == '<' || ch == '>' || ch == '.' || ch == '$' || ch == _PARENTHESIS_L || ch == _PARENTHESIS_R || ch == '[' || ch == ']' || ch == ','
+                        || ch == SK._DOUBLE_QUOTE || Character.isWhitespace(ch)) {
                     break;
                 }
 
@@ -638,7 +637,7 @@ public final class TypeAttrParser {
      * <p>The method attempts to find a constructor that matches the combined type
      * parameters and constructor parameters. If no exact match is found, it tries
      * alternative constructor signatures, including one that accepts type parameters
-     * as individual strings and constructor parameters as a string array.
+     * as individual strings and constructor parameters as a string array.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -650,7 +649,7 @@ public final class TypeAttrParser {
      * <p>All parsed type parameters and constructor parameters are passed to the constructor
      * as {@code String} values, so a matching constructor must accept {@code String} (or, in the
      * fallback signature, a trailing {@code String[]}) arguments. If the attribute string declares
-     * no type or constructor parameters, the no-argument constructor is used.
+     * no type or constructor parameters, the no-argument constructor is used.</p>
      *
      * <p>A non-null class token determines the result type. With a null token, the class name is resolved dynamically;
      * the caller is responsible for choosing a compatible result type.</p>
@@ -667,72 +666,9 @@ public final class TypeAttrParser {
      *         constructor throws an exception
      * @see #parse(String)
      */
-    @SuppressWarnings("unchecked")
     @Internal
-    static <T> T newInstance(Class<T> targetClass, final String attribute) throws IllegalArgumentException, RuntimeException {
-        final TypeAttrParser attrResult = TypeAttrParser.parse(attribute);
-        final String className = attrResult.getClassName();
-        final String[] attrTypeParameters = attrResult.getTypeParameters();
-        final String[] attrParameters = attrResult.getParameters();
-
-        if (targetClass == null) {
-            targetClass = ClassUtil.forName(className);
-        }
-
-        int parameterLength = attrTypeParameters.length + attrParameters.length;
-
-        if (parameterLength > 0) {
-            Class<?>[] parameterTypes = new Class<?>[parameterLength];
-            Object[] parameters = new Object[parameterLength];
-
-            for (int i = 0; i < attrTypeParameters.length; i++) {
-                parameterTypes[i] = String.class;
-                parameters[i] = attrTypeParameters[i];
-            }
-
-            for (int i = 0; i < attrParameters.length; i++) {
-                parameterTypes[i + attrTypeParameters.length] = String.class;
-                parameters[i + attrTypeParameters.length] = attrParameters[i];
-            }
-
-            Constructor<?> constructor = ClassUtil.getDeclaredConstructor(targetClass, parameterTypes);
-            // Keep the signature that was tried FIRST: the fallback below overwrites parameterTypes, and a
-            // failure message naming only the String[] fallback hides the arity the caller actually wrote.
-            final Class<?>[] primaryParameterTypes = parameterTypes;
-
-            if (constructor == null && attrParameters.length > 0) {
-                parameterLength = attrTypeParameters.length + 1;
-
-                if (parameterLength > 0) {
-                    parameterTypes = new Class<?>[parameterLength];
-                    parameters = new Object[parameterLength];
-
-                    for (int i = 0; i < attrTypeParameters.length; i++) {
-                        parameterTypes[i] = String.class;
-                        parameters[i] = attrTypeParameters[i];
-                    }
-
-                    if (attrParameters.length > 0) {
-                        parameterTypes[parameterTypes.length - 1] = String[].class;
-                        parameters[parameters.length - 1] = attrParameters;
-                    }
-                }
-
-                constructor = ClassUtil.getDeclaredConstructor(targetClass, parameterTypes);
-            }
-
-            if (constructor == null) {
-                throw new IllegalArgumentException("No constructor found with parameters: " + N.toString(primaryParameterTypes)
-                        + (parameterTypes == primaryParameterTypes ? "" : " or " + N.toString(parameterTypes)) + ". in class: "
-                        + targetClass.getCanonicalName());
-            }
-
-            ClassUtil.setAccessibleQuietly(constructor, true);
-
-            return (T) ClassUtil.invokeConstructor(constructor, parameters);
-        } else {
-            return (T) N.newInstance(targetClass);
-        }
+    static <T> T newInstance(final Class<T> targetClass, final String attribute) throws IllegalArgumentException, RuntimeException {
+        return newInstance(targetClass, attribute, N.EMPTY_OBJECT_ARRAY);
     }
 
     /**
@@ -773,7 +709,7 @@ public final class TypeAttrParser {
 
         final TypeAttrParser attrResult = TypeAttrParser.parse(attribute);
         final String className = attrResult.getClassName();
-        final String[] attrTypeParameters = attrResult.getTypeParameters();
+        final String[] attrTypeParameters = attrResult.typeParameters;
         final String[] attrParameters = attrResult.getParameters();
 
         if (targetClass == null) {
@@ -790,7 +726,8 @@ public final class TypeAttrParser {
             }
         }
 
-        int parameterLength = attrTypeParameters.length + attrParameters.length + (arguments.length / 2);
+        final int explicitArgCount = arguments.length / 2;
+        int parameterLength = attrTypeParameters.length + attrParameters.length + explicitArgCount;
 
         if (parameterLength > 0) {
             Class<?>[] parameterTypes = new Class<?>[parameterLength];
@@ -802,13 +739,13 @@ public final class TypeAttrParser {
             }
 
             for (int i = 0; i < attrTypeParameters.length; i++) {
-                parameterTypes[i + (arguments.length / 2)] = String.class;
-                parameters[i + (arguments.length / 2)] = attrTypeParameters[i];
+                parameterTypes[i + explicitArgCount] = String.class;
+                parameters[i + explicitArgCount] = attrTypeParameters[i];
             }
 
             for (int i = 0; i < attrParameters.length; i++) {
-                parameterTypes[i + (arguments.length / 2) + attrTypeParameters.length] = String.class;
-                parameters[i + (arguments.length / 2) + attrTypeParameters.length] = attrParameters[i];
+                parameterTypes[i + explicitArgCount + attrTypeParameters.length] = String.class;
+                parameters[i + explicitArgCount + attrTypeParameters.length] = attrParameters[i];
             }
 
             Constructor<?> constructor = ClassUtil.getDeclaredConstructor(targetClass, parameterTypes);
@@ -817,27 +754,22 @@ public final class TypeAttrParser {
             final Class<?>[] primaryParameterTypes = parameterTypes;
 
             if (constructor == null && attrParameters.length > 0) {
-                parameterLength = attrTypeParameters.length + 1 + (arguments.length / 2);
+                parameterLength = attrTypeParameters.length + 1 + explicitArgCount;
+                parameterTypes = new Class<?>[parameterLength];
+                parameters = new Object[parameterLength];
 
-                if (parameterLength > 0) {
-                    parameterTypes = new Class<?>[parameterLength];
-                    parameters = new Object[parameterLength];
-
-                    for (int i = 0; i < arguments.length; i += 2) {
-                        parameterTypes[i / 2] = (Class<?>) arguments[i];
-                        parameters[i / 2] = arguments[i + 1];
-                    }
-
-                    for (int i = 0; i < attrTypeParameters.length; i++) {
-                        parameterTypes[i + (arguments.length / 2)] = String.class;
-                        parameters[i + (arguments.length / 2)] = attrTypeParameters[i];
-                    }
-
-                    if (attrParameters.length > 0) {
-                        parameterTypes[parameterTypes.length - 1] = String[].class;
-                        parameters[parameters.length - 1] = attrParameters;
-                    }
+                for (int i = 0; i < arguments.length; i += 2) {
+                    parameterTypes[i / 2] = (Class<?>) arguments[i];
+                    parameters[i / 2] = arguments[i + 1];
                 }
+
+                for (int i = 0; i < attrTypeParameters.length; i++) {
+                    parameterTypes[i + explicitArgCount] = String.class;
+                    parameters[i + explicitArgCount] = attrTypeParameters[i];
+                }
+
+                parameterTypes[parameterLength - 1] = String[].class;
+                parameters[parameterLength - 1] = attrParameters;
 
                 constructor = ClassUtil.getDeclaredConstructor(targetClass, parameterTypes);
             }
@@ -845,7 +777,7 @@ public final class TypeAttrParser {
             if (constructor == null) {
                 throw new IllegalArgumentException("No constructor found with parameters: " + N.toString(primaryParameterTypes)
                         + (parameterTypes == primaryParameterTypes ? "" : " or " + N.toString(parameterTypes)) + ". in class: "
-                        + targetClass.getCanonicalName());
+                        + ClassUtil.getCanonicalClassName(targetClass));
             }
 
             ClassUtil.setAccessibleQuietly(constructor, true);
@@ -860,7 +792,7 @@ public final class TypeAttrParser {
      * Returns a string representation of this parser instance showing all parsed components.
      * The format is: {@code {className=X, typeParameters=[...], parameters=[...]}}.
      *
-     * <p>Example output:
+     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * TypeAttrParser parser = TypeAttrParser.parse("HashMap<K, V>(16, 0.75f)");
      * System.out.println(parser);

@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -27,8 +28,14 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collector;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -408,8 +415,12 @@ public class SeqTest extends SeqTestSupport {
             return iterSelf[0];
         });
         final Throwables.Iterator<Object, RuntimeException> iter = iterSelf[0].iteratorEx();
-        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, iter::hasNext);
-        org.junit.jupiter.api.Assertions.assertFalse(iter.hasNext());
+        final IllegalStateException iterFirst = org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, iter::hasNext);
+        // deep review 2026-11-30 (round 5, Q-13): the failure is remembered and thrown again by a retried hasNext(), as
+        // Stream.defer does. This asserted hasNext() == false before: defer was just(supplier).flatMap(..), whose one-element
+        // source was consumed by then, so a failed sequence looked like an empty one. The supplier is still invoked only once.
+        final IllegalStateException iterSecond = org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, iter::hasNext);
+        org.junit.jupiter.api.Assertions.assertSame(iterFirst, iterSecond);
         org.junit.jupiter.api.Assertions.assertEquals(1, iterCalls[0]);
 
         org.junit.jupiter.api.Assertions.assertEquals(0, Seq.<Object, RuntimeException> defer(() -> null).count());
@@ -986,7 +997,8 @@ public class SeqTest extends SeqTestSupport {
             assertThrows(NoSuchElementException.class, iter::next);
         }
 
-        // a mapper that fails after emitting: the emitted element is still delivered afterwards
+        // a mapper that fails after emitting: what it emitted in that call is discarded, as in Stream.mapMulti
+        // (2026-11-29 alignment; r168 still delivered 20 afterwards)
         final AtomicBoolean failed = new AtomicBoolean();
         try (Seq<Integer, Exception> seq = Seq.<Integer, Exception> of(1, 2, 3).<Integer> mapMulti((e, consumer) -> {
             consumer.accept(e * 10);
@@ -999,7 +1011,6 @@ public class SeqTest extends SeqTestSupport {
             assertEquals(10, iter.next());
             assertThrows(IllegalStateException.class, iter::hasNext);
             assertTrue(iter.hasNext());
-            assertEquals(20, iter.next());
             assertEquals(30, iter.next());
             assertFalse(iter.hasNext());
         }
@@ -1959,5 +1970,1535 @@ public class SeqTest extends SeqTestSupport {
         assertThrows(IOException.class, iter2::count);
 
         assertThrows(IOException.class, () -> failing(new AtomicInteger()).transformViaStream(s -> s.skip(2), false).toList());
+    }
+
+    @Test
+    public void testConcatClosesFinalChildOnExhaustionAndPreservesElementsOnReentrantClose() throws Exception {
+        final AtomicBoolean lastClosed = new AtomicBoolean();
+        final Seq<Integer, RuntimeException> s1 = Seq.of(1);
+        final Seq<Integer, RuntimeException> s2 = Seq.<Integer, RuntimeException> of(2).onClose(() -> lastClosed.set(true));
+        final Seq<Integer, RuntimeException> concatenated = Seq.concat(Arrays.asList(s1, s2));
+        final Throwables.Iterator<Integer, RuntimeException> iter = concatenated.iteratorEx();
+
+        assertEquals(1, iter.next());
+        assertEquals(2, iter.next());
+        assertFalse(lastClosed.get());
+        assertFalse(iter.hasNext());
+        assertTrue(lastClosed.get(), "final child sequence must be closed as soon as iteration exhausts it");
+        concatenated.close();
+
+        // Re-entrant close handler calling outer iterator.hasNext() must not skip the next child's elements.
+        final List<String> log = new ArrayList<>();
+        final Throwables.Iterator<Integer, RuntimeException>[] outerRef = new Throwables.Iterator[1];
+        final Seq<Integer, RuntimeException> a = Seq.<Integer, RuntimeException> of(10).onClose(() -> {
+            log.add("closeA");
+            log.add("reenter=" + outerRef[0].hasNext());
+        });
+        final Seq<Integer, RuntimeException> b = Seq.<Integer, RuntimeException> of(20).onClose(() -> log.add("closeB"));
+        final Seq<Integer, RuntimeException> c = Seq.<Integer, RuntimeException> of(30).onClose(() -> log.add("closeC"));
+
+        try (Seq<Integer, RuntimeException> reentrantSeq = Seq.concat(Arrays.asList(a, b, c))) {
+            final Throwables.Iterator<Integer, RuntimeException> it = reentrantSeq.iteratorEx();
+            outerRef[0] = it;
+            final List<Integer> elements = new ArrayList<>();
+            while (it.hasNext()) {
+                elements.add(it.next());
+            }
+            assertEquals(Arrays.asList(10, 20, 30), elements);
+        }
+        assertEquals(Arrays.asList("closeA", "reenter=true", "closeB", "closeC"), log);
+    }
+
+    @Test
+    public void testZipNonPaddingDoesNotAdvanceLongerInputOnExhaustedNext() throws Exception {
+        final Iterator<Integer> iterA2 = Arrays.asList(1, 2, 3).iterator();
+        final Iterator<String> iterB2 = Collections.<String> emptyList().iterator();
+        try (Seq<String, RuntimeException> zipped = Seq.zip(iterA2, iterB2, (x, y) -> x + y)) {
+            assertThrows(NoSuchElementException.class, () -> zipped.iteratorEx().next());
+        }
+        assertEquals(1, iterA2.next(), "longer first iterator must not be advanced when shorter iterator is exhausted");
+
+        final Iterator<Integer> iterA3 = Arrays.asList(10, 20).iterator();
+        final Iterator<String> iterB3 = Arrays.asList("a", "b").iterator();
+        final Iterator<Boolean> iterC3 = Collections.<Boolean> emptyList().iterator();
+        try (Seq<String, RuntimeException> zipped = Seq.zip(iterA3, iterB3, iterC3, (x, y, z) -> x + y + z)) {
+            assertThrows(NoSuchElementException.class, () -> zipped.iteratorEx().next());
+        }
+        assertEquals(10, iterA3.next());
+        assertEquals("a", iterB3.next());
+
+        final AtomicInteger pulledFromSeqA = new AtomicInteger();
+        try (Seq<Integer, RuntimeException> zippedSeq2 = Seq.zip(Seq.<Integer, RuntimeException> of(1, 2).onEach(v -> pulledFromSeqA.incrementAndGet()),
+                Seq.<Integer, RuntimeException> empty(), Integer::sum)) {
+            assertThrows(NoSuchElementException.class, () -> zippedSeq2.iteratorEx().next());
+        }
+        assertEquals(0, pulledFromSeqA.get());
+
+        try (Seq<Integer, RuntimeException> zippedSeq3 = Seq.zip(Seq.<Integer, RuntimeException> of(1, 2).onEach(v -> pulledFromSeqA.incrementAndGet()),
+                Seq.<Integer, RuntimeException> of(3, 4).onEach(v -> pulledFromSeqA.incrementAndGet()), Seq.<Integer, RuntimeException> empty(),
+                (x, y, z) -> x + y + z)) {
+            assertThrows(NoSuchElementException.class, () -> zippedSeq3.iteratorEx().next());
+        }
+        assertEquals(0, pulledFromSeqA.get());
+    }
+
+    @Test
+    public void testZipPaddingProbesAllInputsBeforeAdvancingOnHasNextFailure() throws Exception {
+        final AtomicBoolean failOnce = new AtomicBoolean(true);
+        final Throwables.Iterator<Integer, IOException> failingSecond = new Throwables.Iterator<>() {
+            private boolean consumed = false;
+
+            @Override
+            public boolean hasNext() throws IOException {
+                if (failOnce.getAndSet(false)) {
+                    throw new IOException("probe failed");
+                }
+                return !consumed;
+            }
+
+            @Override
+            public Integer next() {
+                if (consumed) {
+                    throw new NoSuchElementException();
+                }
+                consumed = true;
+                return 20;
+            }
+        };
+
+        try (Seq<String, IOException> zipped2 = Seq.zip(Seq.<Integer, IOException> of(1, 2), Seq.of(failingSecond), -1, -2, (x, y) -> x + ":" + y)) {
+            final Throwables.Iterator<String, IOException> it = zipped2.iteratorEx();
+            assertThrows(IOException.class, it::next);
+            assertEquals("1:20", it.next(), "first sequence must not lose element 1 when second sequence's hasNext() fails");
+            assertEquals("2:-2", it.next());
+            assertFalse(it.hasNext());
+        }
+
+        final AtomicBoolean failThirdOnce = new AtomicBoolean(true);
+        final Throwables.Iterator<Integer, IOException> failingThird = new Throwables.Iterator<>() {
+            private boolean consumed = false;
+
+            @Override
+            public boolean hasNext() throws IOException {
+                if (failThirdOnce.getAndSet(false)) {
+                    throw new IOException("third probe failed");
+                }
+                return !consumed;
+            }
+
+            @Override
+            public Integer next() {
+                if (consumed) {
+                    throw new NoSuchElementException();
+                }
+                consumed = true;
+                return 300;
+            }
+        };
+
+        try (Seq<String, IOException> zipped3 = Seq.zip(Seq.<Integer, IOException> of(1, 2), Seq.<Integer, IOException> of(10), Seq.of(failingThird), -1, -2,
+                -3, (x, y, z) -> x + ":" + y + ":" + z)) {
+            final Throwables.Iterator<String, IOException> it = zipped3.iteratorEx();
+            assertThrows(IOException.class, it::next);
+            assertEquals("1:10:300", it.next());
+            assertEquals("2:-2:-3", it.next());
+            assertFalse(it.hasNext());
+        }
+    }
+
+    @Test
+    public void testMapLastOnLastAndMapLastOrElseClearLookaheadOnSourceFailure() throws Exception {
+        for (final int mode : new int[] { 0, 1 }) {
+            final Throwables.Iterator<Integer, IOException> flakyTail = new Throwables.Iterator<>() {
+                private int state = 0;
+
+                @Override
+                public boolean hasNext() {
+                    return state < 2;
+                }
+
+                @Override
+                public Integer next() throws IOException {
+                    if (state == 0) {
+                        state = 1;
+                        return 1;
+                    }
+                    if (state == 1) {
+                        state = 2;
+                        throw new IOException("tail read failed");
+                    }
+                    throw new NoSuchElementException();
+                }
+            };
+
+            try (Seq<Integer, IOException> seq = mode == 0 ? Seq.of(flakyTail).mapLast(x -> x * 10) : Seq.of(flakyTail).onLast(x -> {
+            })) {
+                final Throwables.Iterator<Integer, IOException> it = seq.iteratorEx();
+                assertEquals(1, it.next());
+                assertThrows(IOException.class, it::next);
+                assertFalse(it.hasNext(), "stale lookahead flag must be cleared before elements.next()");
+            }
+        }
+
+        final AtomicInteger hasNextCalls = new AtomicInteger();
+        final Throwables.Iterator<Integer, RuntimeException> countingSource = new Throwables.Iterator<>() {
+            private int idx = 0;
+
+            @Override
+            public boolean hasNext() {
+                hasNextCalls.incrementAndGet();
+                return idx < 3;
+            }
+
+            @Override
+            public Integer next() {
+                if (idx >= 3) {
+                    throw new NoSuchElementException();
+                }
+                return ++idx;
+            }
+        };
+
+        assertEquals(Arrays.asList("else:1", "else:2", "last:3"), Seq.of(countingSource).mapLastOrElse(x -> "last:" + x, x -> "else:" + x).toList());
+        assertEquals(4, hasNextCalls.get(), "mapLastOrElse should cache lookahead hasNext() instead of polling twice per element");
+    }
+
+    @Test
+    public void testFlatMapAndAppendIfEmptyRejectSelfReturningSequence() {
+        final Seq<Integer, Exception> src1 = Seq.of(1, 2);
+        assertThrows(IllegalStateException.class, () -> src1.flatMap(x -> src1).toList());
+
+        @SuppressWarnings("unchecked")
+        final Seq<Integer, Exception>[] flatRef = new Seq[1];
+        flatRef[0] = Seq.<Integer, Exception> of(1).flatMap(x -> flatRef[0]);
+        assertThrows(IllegalStateException.class, () -> flatRef[0].toList());
+
+        final Seq<Integer, Exception> src2 = Seq.empty();
+        assertThrows(IllegalStateException.class, () -> src2.appendIfEmpty(() -> src2).toList());
+
+        @SuppressWarnings("unchecked")
+        final Seq<Integer, Exception>[] fallbackRef = new Seq[1];
+        fallbackRef[0] = Seq.<Integer, Exception> empty().appendIfEmpty(() -> fallbackRef[0]);
+        assertThrows(IllegalStateException.class, () -> fallbackRef[0].toList());
+    }
+
+    @Test
+    public void testSlidingMapPreservesWindowStateOnMidWindowFailureAndSkipsPostEofHasNext() throws Exception {
+        // 2-element slidingMap: mid-window source read failure must not drop buffered first element.
+        final AtomicBoolean failSecondOnce = new AtomicBoolean(true);
+        try (Seq<String, IOException> pairSeq = Seq.<Integer, IOException> of(1, 2, 3).map(x -> {
+            if (x == 2 && failSecondOnce.getAndSet(false)) {
+                throw new IOException("fail@2");
+            }
+            return x;
+        }).slidingMap(2, false, (a, b) -> a + ":" + b)) {
+            final Throwables.Iterator<String, IOException> it = pairSeq.iteratorEx();
+            assertThrows(IOException.class, it::next);
+            assertEquals("1:3", it.next());
+            assertFalse(it.hasNext());
+        }
+
+        // 2-element slidingMap with ignoreNotPaired=true and increment=2: mapper failure must not leak prev into next window.
+        try (Seq<String, IOException> pairMapperFail = Seq.<Integer, IOException> of(1, 2, 3, 4).slidingMap(2, true, (a, b) -> {
+            if (a == 1) {
+                throw new IOException("mapper boom");
+            }
+            return a + ":" + b;
+        })) {
+            final Throwables.Iterator<String, IOException> it = pairMapperFail.iteratorEx();
+            assertThrows(IOException.class, it::next);
+            assertEquals("3:4", it.next());
+            assertFalse(it.hasNext());
+        }
+
+        // 3-element slidingMap: mid-window source read failure and post-EOF hasNext check.
+        final AtomicBoolean failThirdElemOnce = new AtomicBoolean(true);
+        try (Seq<String, IOException> tripleSeq = Seq.<Integer, IOException> of(1, 2, 3, 4).map(x -> {
+            if (x == 3 && failThirdElemOnce.getAndSet(false)) {
+                throw new IOException("fail@3");
+            }
+            return x;
+        }).slidingMap(3, false, (a, b, c) -> a + ":" + b + ":" + c)) {
+            final Throwables.Iterator<String, IOException> it = tripleSeq.iteratorEx();
+            assertThrows(IOException.class, it::next);
+            assertEquals("1:2:4", it.next());
+            assertFalse(it.hasNext());
+        }
+
+        // Strict iterator that forbids hasNext() after returning false once.
+        for (final boolean useForEachTriple : new boolean[] { false, true }) {
+            final Throwables.Iterator<Integer, RuntimeException> strictSingle = new Throwables.Iterator<>() {
+                private int step = 0;
+                private boolean exhaustedReported = false;
+
+                @Override
+                public boolean hasNext() {
+                    if (step == 0) {
+                        return true;
+                    }
+                    if (exhaustedReported) {
+                        throw new AssertionError("redundant hasNext() after exhaustion");
+                    }
+                    exhaustedReported = true;
+                    return false;
+                }
+
+                @Override
+                public Integer next() {
+                    if (step++ == 0) {
+                        return 42;
+                    }
+                    throw new NoSuchElementException();
+                }
+            };
+
+            if (useForEachTriple) {
+                final List<String> triples = new ArrayList<>();
+                Seq.of(strictSingle).forEachTriple(3, (a, b, c) -> triples.add(a + ":" + b + ":" + c));
+                assertEquals(Collections.singletonList("42:null:null"), triples);
+            } else {
+                assertEquals(Collections.singletonList("42:null:null"), Seq.of(strictSingle).slidingMap(3, false, (a, b, c) -> a + ":" + b + ":" + c).toList());
+            }
+        }
+    }
+
+    // ---- split(predicate ...): the group in progress survives a failure; a retry of next() continues the same group ----
+
+    /**
+     * A source that throws once at each of the given call indexes (hasNext() and next() calls are counted together)
+     * without consuming anything, so no element is lost by the source itself.
+     */
+    private static Throwables.Iterator<Integer, IOException> flakySplitSource(final List<Integer> values, final int... failAtCalls) {
+        return new Throwables.Iterator<>() {
+            private int cursor = 0;
+            private int calls = 0;
+
+            private void tick() throws IOException {
+                final int call = calls++;
+
+                for (final int failAt : failAtCalls) {
+                    if (call == failAt) {
+                        throw new IOException("boom@" + call);
+                    }
+                }
+            }
+
+            @Override
+            public boolean hasNext() throws IOException {
+                tick();
+                return cursor < values.size();
+            }
+
+            @Override
+            public Integer next() throws IOException {
+                tick();
+
+                if (cursor >= values.size()) {
+                    throw new NoSuchElementException();
+                }
+
+                return values.get(cursor++);
+            }
+        };
+    }
+
+    /** overload 0: split(predicate); 1: split(predicate, collectionSupplier); 2: split(predicate, collector). */
+    private static Seq<List<Integer>, IOException> splitByOverload(final int overload, final Seq<Integer, IOException> seq,
+            final Throwables.Predicate<Integer, IOException> predicate, final AtomicInteger supplierCalls, final AtomicInteger accumulatorCalls,
+            final AtomicInteger finisherCalls) {
+        switch (overload) {
+            case 0:
+                return seq.split(predicate);
+            case 1:
+                return seq.<List<Integer>> split(predicate, () -> {
+                    supplierCalls.incrementAndGet();
+                    return new ArrayList<>();
+                });
+            default:
+                return seq.split(predicate, Collector.<Integer, List<Integer>, List<Integer>> of(() -> {
+                    supplierCalls.incrementAndGet();
+                    return new ArrayList<>();
+                }, (list, e) -> {
+                    accumulatorCalls.incrementAndGet();
+                    list.add(e);
+                }, (a, b) -> {
+                    a.addAll(b);
+                    return a;
+                }, list -> {
+                    finisherCalls.incrementAndGet();
+                    return Collections.unmodifiableList(list);
+                }));
+        }
+    }
+
+    /** Drains the iterator, retrying after every failure; returns the number of failures seen. */
+    private static <X extends Exception> int drainSplitWithRetry(final Throwables.Iterator<List<Integer>, IOException> it, final List<List<Integer>> out,
+            final Class<X> expectedFailure) {
+        int failures = 0;
+
+        for (int guard = 0; guard < 200; guard++) {
+            try {
+                if (!it.hasNext()) {
+                    return failures;
+                }
+
+                out.add(new ArrayList<>(it.next()));
+            } catch (final Exception e) {
+                assertTrue(expectedFailure.isInstance(e), () -> "unexpected " + e);
+                failures++;
+            }
+        }
+
+        throw new AssertionError("iterator did not terminate");
+    }
+
+    @Test
+    public void testSplitByPredicateKeepsSingleElementGroupOnSourceFailure() throws Exception {
+        // The hasNext() issued after element 0 was read fails once: 0 used to be lost (r141 still returned [0]).
+        for (int overload = 0; overload < 3; overload++) {
+            final AtomicInteger supplierCalls = new AtomicInteger();
+            final AtomicInteger accumulatorCalls = new AtomicInteger();
+            final AtomicInteger finisherCalls = new AtomicInteger();
+            final List<Integer> tested = new ArrayList<>();
+
+            try (Seq<List<Integer>, IOException> groups = splitByOverload(overload, Seq.of(flakySplitSource(Arrays.asList(0), 2)), x -> {
+                tested.add(x);
+                return x % 3 == 0;
+            }, supplierCalls, accumulatorCalls, finisherCalls)) {
+                final Throwables.Iterator<List<Integer>, IOException> it = groups.iteratorEx();
+                assertThrows(IOException.class, it::next);
+                assertTrue(it.hasNext(), "overload " + overload);
+                assertEquals(Arrays.asList(0), it.next(), "overload " + overload);
+                assertFalse(it.hasNext());
+                assertThrows(NoSuchElementException.class, it::next);
+            }
+
+            assertEquals(Arrays.asList(0), tested);
+
+            if (overload > 0) {
+                assertEquals(1, supplierCalls.get(), "overload " + overload);
+            }
+
+            if (overload == 2) {
+                assertEquals(1, accumulatorCalls.get());
+                assertEquals(1, finisherCalls.get());
+            }
+        }
+    }
+
+    @Test
+    public void testSplitByPredicateContinuesGroupAfterMidGroupAndBoundarySourceFailure() throws Exception {
+        final List<Integer> values = Arrays.asList(1, 3, 5, 2, 4);
+        // source calls made by the first next(): h0 n1(1) h2 n3(3) h4 n5(5) h6 n7(2 = boundary)
+        final int[][] failAtCalls = { { 3 }, { 4 }, { 5 }, { 6 }, { 7 }, { 3, 4, 5, 6, 7 } };
+
+        for (int overload = 0; overload < 3; overload++) {
+            for (final int[] failAt : failAtCalls) {
+                final String msg = "overload " + overload + ", failAt " + Arrays.toString(failAt);
+                final AtomicInteger supplierCalls = new AtomicInteger();
+                final AtomicInteger accumulatorCalls = new AtomicInteger();
+                final AtomicInteger finisherCalls = new AtomicInteger();
+                final List<Integer> tested = new ArrayList<>();
+
+                try (Seq<List<Integer>, IOException> groups = splitByOverload(overload, Seq.of(flakySplitSource(values, failAt)), x -> {
+                    tested.add(x);
+                    return x % 2 == 0;
+                }, supplierCalls, accumulatorCalls, finisherCalls)) {
+                    final Throwables.Iterator<List<Integer>, IOException> it = groups.iteratorEx();
+
+                    for (int i = 0; i < failAt.length; i++) {
+                        assertThrows(IOException.class, it::next, msg);
+                    }
+
+                    assertEquals(Arrays.asList(1, 3, 5), it.next(), msg);
+                    assertEquals(Arrays.asList(2, 4), it.next(), msg);
+                    assertFalse(it.hasNext(), msg);
+                }
+
+                assertEquals(values, tested, msg + ": predicate must run exactly once per element");
+
+                if (overload > 0) {
+                    assertEquals(2, supplierCalls.get(), msg);
+                }
+
+                if (overload == 2) {
+                    assertEquals(5, accumulatorCalls.get(), msg);
+                    assertEquals(2, finisherCalls.get(), msg);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testSplitByPredicateSourceFailureAtEveryCallLosesNothing() throws Exception {
+        final List<Throwables.Predicate<Integer, IOException>> predicates = new ArrayList<>();
+        predicates.add(x -> x == null);
+        predicates.add(x -> x != null && x % 3 == 0);
+        predicates.add(x -> x != null && x > 2);
+        predicates.add(x -> true);
+
+        for (int n = 0; n <= 7; n++) {
+            final List<Integer> values = new ArrayList<>();
+
+            for (int i = 0; i < n; i++) {
+                values.add(i % 4 == 2 || i == 3 ? null : i); // null elements, also adjacent ones
+            }
+
+            for (int p = 0; p < predicates.size(); p++) {
+                final Throwables.Predicate<Integer, IOException> predicate = predicates.get(p);
+
+                for (int overload = 0; overload < 3; overload++) {
+                    final List<List<Integer>> expected = new ArrayList<>();
+                    final AtomicInteger ignored = new AtomicInteger();
+
+                    try (Seq<List<Integer>, IOException> groups = splitByOverload(overload, Seq.of(flakySplitSource(values)), predicate, ignored, ignored,
+                            ignored)) {
+                        assertEquals(0, drainSplitWithRetry(groups.iteratorEx(), expected, IOException.class));
+                    }
+
+                    final List<Integer> flat = new ArrayList<>();
+                    expected.forEach(flat::addAll);
+                    assertEquals(values, flat);
+
+                    for (int failAt = 0; failAt <= 2 * n + 2; failAt++) {
+                        final String msg = "n=" + n + ", predicate " + p + ", overload " + overload + ", failAt " + failAt;
+                        final AtomicInteger supplierCalls = new AtomicInteger();
+                        final AtomicInteger accumulatorCalls = new AtomicInteger();
+                        final AtomicInteger finisherCalls = new AtomicInteger();
+                        final List<Integer> tested = new ArrayList<>();
+                        final List<List<Integer>> actual = new ArrayList<>();
+                        final int failures;
+
+                        try (Seq<List<Integer>, IOException> groups = splitByOverload(overload, Seq.of(flakySplitSource(values, failAt)), x -> {
+                            tested.add(x);
+                            return predicate.test(x);
+                        }, supplierCalls, accumulatorCalls, finisherCalls)) {
+                            failures = drainSplitWithRetry(groups.iteratorEx(), actual, IOException.class);
+                        }
+
+                        assertTrue(failures <= 1, msg);
+                        assertEquals(expected, actual, msg);
+                        assertEquals(values, tested, msg);
+
+                        if (overload > 0) {
+                            assertEquals(expected.size(), supplierCalls.get(), msg);
+                        }
+
+                        if (overload == 2) {
+                            assertEquals(n, accumulatorCalls.get(), msg);
+                            assertEquals(expected.size(), finisherCalls.get(), msg);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testSplitByPredicateKeepsElementWhenPredicateFails() throws Exception {
+        final List<Integer> values = Arrays.asList(1, 3, null, 2, 4, 7);
+        final List<List<Integer>> expected = Arrays.asList(Arrays.asList(1, 3, null), Arrays.asList(2, 4), Arrays.asList(7));
+
+        // failIndex 0: first element of the first group; 1, 2: inside a group; 3, 5: boundary elements; 4: inside the second group
+        for (int overload = 0; overload < 3; overload++) {
+            for (int failIndex = 0; failIndex < values.size(); failIndex++) {
+                final String msg = "overload " + overload + ", failIndex " + failIndex;
+                final int failOn = failIndex;
+                final AtomicInteger supplierCalls = new AtomicInteger();
+                final AtomicInteger accumulatorCalls = new AtomicInteger();
+                final AtomicInteger finisherCalls = new AtomicInteger();
+                final List<Integer> tested = new ArrayList<>();
+                final List<List<Integer>> actual = new ArrayList<>();
+                final int failures;
+
+                try (Seq<List<Integer>, IOException> groups = splitByOverload(overload, Seq.of(flakySplitSource(values)), x -> {
+                    tested.add(x);
+
+                    if (tested.size() == failOn + 1) {
+                        throw new IOException("predicate failed on " + x);
+                    }
+
+                    return x != null && x % 2 == 0;
+                }, supplierCalls, accumulatorCalls, finisherCalls)) {
+                    failures = drainSplitWithRetry(groups.iteratorEx(), actual, IOException.class);
+                }
+
+                assertEquals(1, failures, msg);
+                assertEquals(expected, actual, msg);
+
+                // Only the element whose test did not complete is tested again.
+                final List<Integer> expectedTested = new ArrayList<>(values);
+                expectedTested.add(failIndex, values.get(failIndex));
+                assertEquals(expectedTested, tested, msg);
+
+                if (overload > 0) {
+                    assertEquals(3, supplierCalls.get(), msg);
+                }
+
+                if (overload == 2) {
+                    assertEquals(values.size(), accumulatorCalls.get(), msg);
+                    assertEquals(3, finisherCalls.get(), msg);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testSplitByPredicateKeepsElementWhenAccumulationFails() throws Exception {
+        final List<Integer> values = Arrays.asList(1, 3, null, 2, 4, 7);
+        final List<List<Integer>> expected = Arrays.asList(Arrays.asList(1, 3, null), Arrays.asList(2, 4), Arrays.asList(7));
+
+        for (final boolean useCollector : new boolean[] { false, true }) {
+            for (int failIndex = 0; failIndex < values.size(); failIndex++) {
+                final String msg = "useCollector " + useCollector + ", failIndex " + failIndex;
+                final int failOn = failIndex;
+                final AtomicInteger addCalls = new AtomicInteger();
+                final AtomicInteger supplierCalls = new AtomicInteger();
+                final List<Integer> tested = new ArrayList<>();
+                final List<List<Integer>> actual = new ArrayList<>();
+                final Throwables.Predicate<Integer, IOException> predicate = x -> {
+                    tested.add(x);
+                    return x != null && x % 2 == 0;
+                };
+                final Seq<Integer, IOException> source = Seq.of(flakySplitSource(values));
+                final int failures;
+
+                try (Seq<List<Integer>, IOException> groups = useCollector ? source.split(predicate, Collector.<Integer, List<Integer>> of(() -> {
+                    supplierCalls.incrementAndGet();
+                    return new ArrayList<>();
+                }, (list, e) -> {
+                    if (addCalls.getAndIncrement() == failOn) {
+                        throw new IllegalStateException("accumulator failed on " + e);
+                    }
+
+                    list.add(e);
+                }, (a, b) -> a)) : source.<List<Integer>> split(predicate, () -> {
+                    supplierCalls.incrementAndGet();
+
+                    return new ArrayList<>() {
+                        @Override
+                        public boolean add(final Integer e) {
+                            if (addCalls.getAndIncrement() == failOn) {
+                                throw new IllegalStateException("add failed on " + e);
+                            }
+
+                            return super.add(e);
+                        }
+                    };
+                })) {
+                    failures = drainSplitWithRetry(groups.iteratorEx(), actual, IllegalStateException.class);
+                }
+
+                assertEquals(1, failures, msg);
+                assertEquals(expected, actual, msg);
+                assertEquals(values, tested, msg + ": a completed test is never repeated");
+                assertEquals(3, supplierCalls.get(), msg);
+                assertEquals(values.size() + 1, addCalls.get(), msg);
+            }
+        }
+    }
+
+    @Test
+    public void testSplitByPredicateDoesNotDuplicateElementOrRetestOnMidGroupSourceFailure() throws Exception {
+        // Here the source itself consumes element 5 when it fails, so 5 is gone for good; the elements already read
+        // for the group (1, 3) must still be returned (they used to be dropped), without being tested again.
+        for (final boolean useCollector : new boolean[] { false, true }) {
+            final AtomicBoolean failOnce = new AtomicBoolean(true);
+            final List<Integer> tested = new ArrayList<>();
+            final Seq<Integer, IOException> base = Seq.<Integer, IOException> of(1, 3, 5, 2, 4).map(x -> {
+                if (x == 5 && failOnce.getAndSet(false)) {
+                    throw new IOException("boom@5");
+                }
+                return x;
+            });
+
+            try (Seq<List<Integer>, IOException> groups = useCollector ? base.split(x -> {
+                tested.add(x);
+                return x % 2 == 0;
+            }, Collectors.toList()) : base.split(x -> {
+                tested.add(x);
+                return x % 2 == 0;
+            }, ArrayList::new)) {
+                final Throwables.Iterator<List<Integer>, IOException> it = groups.iteratorEx();
+                assertThrows(IOException.class, it::next);
+                assertEquals(Arrays.asList(1, 3), it.next());
+                assertEquals(Arrays.asList(2, 4), it.next());
+                assertFalse(it.hasNext());
+            }
+            assertEquals(Arrays.asList(1, 3, 2, 4), tested, "predicate must be evaluated exactly once per successfully read element");
+        }
+    }
+
+    @Test
+    public void testSplitByPredicateDropsOnlyTheGroupWhoseFinisherFailsAtBoundary() throws Exception {
+        // The finisher of one group fails when the following group's first element (the boundary element) is already
+        // read and tested. The retried next() must start the following group with that element: the failed group is
+        // dropped, and groups are never mixed.
+        final List<Integer> values = Arrays.asList(1, 3, 2, 4, 7);
+
+        for (int failCall = 0; failCall < 2; failCall++) {
+            final String msg = "failCall " + failCall;
+            final int failOn = failCall;
+            final AtomicInteger finisherCalls = new AtomicInteger();
+            final AtomicInteger supplierCalls = new AtomicInteger();
+            final List<Integer> tested = new ArrayList<>();
+            final List<Integer> accumulated = new ArrayList<>();
+            final List<String> actual = new ArrayList<>();
+
+            try (Seq<String, IOException> groups = Seq.<Integer, IOException> of(values).split(x -> {
+                tested.add(x);
+                return x % 2 == 0;
+            }, Collector.<Integer, List<Integer>, String> of(() -> {
+                supplierCalls.incrementAndGet();
+                return new ArrayList<>();
+            }, (list, e) -> {
+                accumulated.add(e);
+                list.add(e);
+            }, (a, b) -> a, list -> {
+                if (finisherCalls.getAndIncrement() == failOn) {
+                    throw new IllegalStateException("finisher failed on " + list);
+                }
+
+                return Strings.join(list, "+");
+            }))) {
+                final Throwables.Iterator<String, IOException> it = groups.iteratorEx();
+
+                while (it.hasNext()) {
+                    try {
+                        actual.add(it.next());
+                    } catch (final IllegalStateException e) {
+                        actual.add("failed");
+                    }
+                }
+            }
+
+            assertEquals(failCall == 0 ? Arrays.asList("failed", "2+4", "7") : Arrays.asList("1+3", "failed", "7"), actual, msg);
+            assertEquals(values, tested, msg + ": the boundary element is not tested again");
+            assertEquals(values, accumulated, msg + ": every element is accumulated exactly once");
+            assertEquals(3, supplierCalls.get(), msg);
+            assertEquals(3, finisherCalls.get(), msg);
+        }
+    }
+
+    @Test
+    public void testSplitByPredicateDropsLastGroupWhenItsFinisherFails() throws Exception {
+        final AtomicInteger finisherCalls = new AtomicInteger();
+
+        try (Seq<String, IOException> groups = Seq.<Integer, IOException> of(1, 3, 2, 4, 7)
+                .split(x -> x % 2 == 0, Collector.<Integer, List<Integer>, String> of(ArrayList::new, List::add, (a, b) -> a, list -> {
+                    if (finisherCalls.getAndIncrement() == 2) {
+                        throw new IllegalStateException("finisher failed on " + list);
+                    }
+
+                    return Strings.join(list, "+");
+                }))) {
+            final Throwables.Iterator<String, IOException> it = groups.iteratorEx();
+
+            assertEquals("1+3", it.next());
+            assertEquals("2+4", it.next());
+            assertTrue(it.hasNext());
+            assertThrows(IllegalStateException.class, it::next);
+            // The failed group is dropped, it is not finished a second time.
+            assertFalse(it.hasNext());
+            assertThrows(NoSuchElementException.class, it::next);
+            assertEquals(3, finisherCalls.get());
+        }
+    }
+
+    @Test
+    public void testSplitByPredicateAddsFirstElementBeforeTestingIt() throws Exception {
+        // The first element of the sequence is added to its group and then tested; every later element is tested and
+        // then added. When the test of the first element fails, a retried next() does not add the element again.
+        for (final boolean useCollector : new boolean[] { false, true }) {
+            for (final boolean failFirstTest : new boolean[] { false, true }) {
+                final String msg = "useCollector " + useCollector + ", failFirstTest " + failFirstTest;
+                final List<String> calls = new ArrayList<>();
+                final AtomicBoolean failOnce = new AtomicBoolean(failFirstTest);
+                final List<List<Integer>> actual = new ArrayList<>();
+                final Throwables.Predicate<Integer, IOException> predicate = x -> {
+                    calls.add("test " + x);
+
+                    if (failOnce.getAndSet(false)) {
+                        throw new IllegalStateException("predicate failed on " + x);
+                    }
+
+                    return x % 2 == 0;
+                };
+                final Seq<Integer, IOException> source = Seq.<Integer, IOException> of(1, 3, 2);
+                final int failures;
+
+                try (Seq<List<Integer>, IOException> groups = useCollector
+                        ? source.split(predicate, Collector.<Integer, List<Integer>> of(ArrayList::new, (list, e) -> {
+                            calls.add("add " + e);
+                            list.add(e);
+                        }, (a, b) -> a))
+                        : source.<List<Integer>> split(predicate, () -> new ArrayList<>() {
+                            @Override
+                            public boolean add(final Integer e) {
+                                calls.add("add " + e);
+                                return super.add(e);
+                            }
+                        })) {
+                    failures = drainSplitWithRetry(groups.iteratorEx(), actual, IllegalStateException.class);
+                }
+
+                assertEquals(failFirstTest ? 1 : 0, failures, msg);
+                assertEquals(Arrays.asList(Arrays.asList(1, 3), Arrays.asList(2)), actual, msg);
+                assertEquals(failFirstTest ? Arrays.asList("add 1", "test 1", "test 1", "test 3", "add 3", "test 2", "add 2")
+                        : Arrays.asList("add 1", "test 1", "test 3", "add 3", "test 2", "add 2"), calls, msg);
+            }
+        }
+    }
+
+    @Test
+    public void testSplitAtRemainderSupportsBulkAdvanceAndCountAndHugeSourceAdvance() throws Exception {
+        try (Seq<Seq<Integer, RuntimeException>, RuntimeException> parts = Seq.<RuntimeException> rangeClosed(Integer.MIN_VALUE, Integer.MAX_VALUE)
+                .splitAt(x -> x == Integer.MIN_VALUE + 2)) {
+            final Throwables.Iterator<Seq<Integer, RuntimeException>, RuntimeException> outer = parts.iteratorEx();
+            assertEquals(Arrays.asList(Integer.MIN_VALUE, Integer.MIN_VALUE + 1), outer.next().toList());
+            final Seq<Integer, RuntimeException> tail = outer.next();
+            assertEquals(4_294_967_294L, tail.count());
+        }
+
+        try (Seq<Seq<Integer, RuntimeException>, RuntimeException> parts = Seq.<RuntimeException> rangeClosed(Integer.MIN_VALUE, Integer.MAX_VALUE)
+                .splitAt(x -> x == Integer.MIN_VALUE + 2)) {
+            final Throwables.Iterator<Seq<Integer, RuntimeException>, RuntimeException> outer = parts.iteratorEx();
+            outer.next().close();
+            final Seq<Integer, RuntimeException> tail = outer.next();
+            assertEquals(Arrays.asList(Integer.MAX_VALUE - 1, Integer.MAX_VALUE), tail.skip(4_294_967_292L).toList());
+        }
+
+        // Source with > Long.MAX_VALUE elements (2 * Long.MAX_VALUE) must be fully drained by splitAt(..).skip(2).
+        for (final boolean byPredicate : new boolean[] { false, true }) {
+            final long[] remainingChunks = { Long.MAX_VALUE, Long.MAX_VALUE };
+            final Throwables.Iterator<Integer, RuntimeException> ultraSource = new Throwables.Iterator<>() {
+                @Override
+                public boolean hasNext() {
+                    return remainingChunks[0] > 0 || remainingChunks[1] > 0;
+                }
+
+                @Override
+                public Integer next() {
+                    if (remainingChunks[0] > 0) {
+                        remainingChunks[0]--;
+                        return 1;
+                    }
+                    if (remainingChunks[1] > 0) {
+                        remainingChunks[1]--;
+                        return 1;
+                    }
+                    throw new NoSuchElementException();
+                }
+
+                @Override
+                public void advance(final long n) {
+                    if (n <= 0) {
+                        return;
+                    }
+                    final long take0 = Math.min(n, remainingChunks[0]);
+                    remainingChunks[0] -= take0;
+                    final long left = n - take0;
+                    if (left > 0) {
+                        remainingChunks[1] -= Math.min(left, remainingChunks[1]);
+                    }
+                }
+            };
+
+            try (Seq<Seq<Integer, RuntimeException>, RuntimeException> splitSeq = byPredicate ? Seq.of(ultraSource).splitAt(x -> false)
+                    : Seq.of(ultraSource).splitAt(2)) {
+                final Throwables.Iterator<Seq<Integer, RuntimeException>, RuntimeException> splitIter = splitSeq.iteratorEx();
+                splitIter.advance(2);
+                assertEquals(0L, splitIter.count());
+            }
+            assertEquals(0L, remainingChunks[0]);
+            assertEquals(0L, remainingChunks[1]);
+        }
+    }
+
+    @Test
+    public void testBufferedQueueRejectsAlreadyClosedSequence() {
+        final Seq<Integer, RuntimeException> seq = Seq.of(1, 2, 3);
+        seq.close();
+
+        final ArrayBlockingQueue<Integer> nonEmptyQueue = new ArrayBlockingQueue<>(4);
+        nonEmptyQueue.add(99);
+        assertThrows(IllegalStateException.class, () -> seq.buffered(nonEmptyQueue));
+    }
+
+    @Test
+    public void testCollectorIdentityFinishAndNullContainerInCollectGroupToPartitionToSplitSliding() throws Exception {
+        final Collector<Integer, List<Integer>, List<Integer>> strictIdentityFinish = new Collector<>() {
+            @Override
+            public java.util.function.Supplier<List<Integer>> supplier() {
+                return ArrayList::new;
+            }
+
+            @Override
+            public java.util.function.BiConsumer<List<Integer>, Integer> accumulator() {
+                return List::add;
+            }
+
+            @Override
+            public java.util.function.BinaryOperator<List<Integer>> combiner() {
+                return (left, right) -> {
+                    left.addAll(right);
+                    return left;
+                };
+            }
+
+            @Override
+            public java.util.function.Function<List<Integer>, List<Integer>> finisher() {
+                throw new UnsupportedOperationException("IDENTITY_FINISH collector finisher() must not be called");
+            }
+
+            @Override
+            public Set<Characteristics> characteristics() {
+                return EnumSet.of(Characteristics.IDENTITY_FINISH);
+            }
+        };
+
+        assertEquals(Arrays.asList(1, 2, 3), Seq.<Integer, Exception> of(1, 2, 3).collect(strictIdentityFinish));
+        assertEquals(Collections.singletonMap(1, Arrays.asList(10, 11)), Seq.<Integer, Exception> of(10, 11).groupTo(x -> 1, strictIdentityFinish));
+        final Map<Boolean, List<Integer>> partitioned = Seq.<Integer, Exception> of(1, 2, 3).partitionTo(x -> x % 2 == 0, strictIdentityFinish);
+        assertEquals(Arrays.asList(1, 3), partitioned.get(Boolean.FALSE));
+        assertEquals(Collections.singletonList(2), partitioned.get(Boolean.TRUE));
+        assertEquals(Arrays.asList(Arrays.asList(1, 2), Collections.singletonList(3)),
+                Seq.<Integer, Exception> of(1, 2, 3).split(2, strictIdentityFinish).toList());
+        assertEquals(Arrays.asList(Arrays.asList(1, 3), Collections.singletonList(2)),
+                Seq.<Integer, Exception> of(1, 3, 2).split(x -> x % 2 == 0, strictIdentityFinish).toList());
+        assertEquals(Arrays.asList(Arrays.asList(1, 2), Arrays.asList(2, 3)),
+                Seq.<Integer, Exception> of(1, 2, 3).sliding(2, 1, strictIdentityFinish).toList());
+
+        // Collector with null mutable container: supplier() must only be called once per distinct key in groupTo.
+        final AtomicInteger supplierCalls = new AtomicInteger();
+        final AtomicInteger accCalls = new AtomicInteger();
+        final Collector<String, Void, Integer> nullContainerCollector = Collector.of(() -> {
+            supplierCalls.incrementAndGet();
+            return null;
+        }, (c, v) -> accCalls.incrementAndGet(), (a, b) -> null, c -> accCalls.get());
+
+        final Map<Integer, Integer> nullAccResult = Seq.<String, Exception> of("a", "b", "c").groupTo(String::length, nullContainerCollector);
+        assertEquals(1, supplierCalls.get(), "supplier() must not be re-invoked for an existing key whose container is null");
+        assertEquals(3, nullAccResult.get(1));
+
+        // partitionTo finisher failure must suppress a failing close handler rather than being replaced by or losing it.
+        final IllegalStateException finisherBoom = new IllegalStateException("finisher boom");
+        final RuntimeException closeBoom = new RuntimeException("close boom");
+        final Collector<Integer, List<Integer>, String> failingFinisher = Collector.of(ArrayList::new, List::add, (a, b) -> a, list -> {
+            throw finisherBoom;
+        });
+        final IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> Seq.<Integer, Exception> of(1).onClose(() -> {
+            throw closeBoom;
+        }).partitionTo(x -> x > 0, failingFinisher));
+        assertSame(finisherBoom, thrown);
+        assertEquals(1, thrown.getSuppressed().length);
+        assertSame(closeBoom, thrown.getSuppressed()[0]);
+    }
+
+    @Test
+    public void testOnCloseConcurrentWithCloseAndSharedLocalRunnableAtomicity() throws Exception {
+        final ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            for (int i = 0; i < 100; i++) {
+                final Seq<Integer, RuntimeException> seq = Seq.of(1, 2, 3);
+                final AtomicInteger handlerRuns = new AtomicInteger();
+                final CountDownLatch start = new CountDownLatch(1);
+
+                final Future<Boolean> regFuture = pool.submit(() -> {
+                    start.await();
+                    try {
+                        seq.onClose(handlerRuns::incrementAndGet);
+                        return true;
+                    } catch (final IllegalStateException closed) {
+                        return false;
+                    }
+                });
+                final Future<?> closeFuture = pool.submit(() -> {
+                    start.countDown();
+                    seq.close();
+                });
+
+                final boolean registered = regFuture.get();
+                closeFuture.get();
+                assertEquals(registered ? 1 : 0, handlerRuns.get(), "registered close handler must never be stranded unexecuted");
+            }
+
+            // Shared inherited close handler across two derived sequences must run at most once under concurrent close().
+            for (int i = 0; i < 100; i++) {
+                final AtomicInteger sharedRuns = new AtomicInteger();
+                final Seq<Integer, RuntimeException> base = Seq.<Integer, RuntimeException> of(1, 2).onClose(sharedRuns::incrementAndGet);
+                final Seq<Integer, RuntimeException> branch1 = base.map(x -> x + 1);
+                final Seq<Integer, RuntimeException> branch2 = base.map(x -> x + 2);
+                final CountDownLatch start = new CountDownLatch(1);
+
+                final Future<?> f1 = pool.submit(() -> {
+                    try {
+                        start.await();
+                    } catch (final InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    branch1.close();
+                });
+                final Future<?> f2 = pool.submit(() -> {
+                    start.countDown();
+                    branch2.close();
+                });
+                f1.get();
+                f2.get();
+                assertEquals(1, sharedRuns.get(), "LocalRunnable must execute wrapped closeHandler at most once");
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testDefaultIfEmptySupplierRejectsSelfReturningSequence() throws Exception {
+        final Seq<Integer, Exception> src = Seq.empty();
+        final IllegalStateException sourceEx = assertThrows(IllegalStateException.class, () -> src.defaultIfEmpty(() -> src).toList());
+        assertEquals("Cannot use a sequence as its own fallback", sourceEx.getMessage());
+
+        @SuppressWarnings("unchecked")
+        final Seq<Integer, Exception>[] resultRef = new Seq[1];
+        resultRef[0] = Seq.<Integer, Exception> empty().defaultIfEmpty(() -> resultRef[0]);
+        assertThrows(IllegalStateException.class, () -> resultRef[0].toList());
+
+        // A non-empty source never asks the supplier, so a self-returning supplier is never seen there.
+        final Seq<Integer, Exception> nonEmpty = Seq.of(1, 2);
+        assertEquals(Arrays.asList(1, 2), nonEmpty.defaultIfEmpty(() -> nonEmpty).toList());
+    }
+
+    @Test
+    public void testFlatMapAndAppendIfEmptySelfReferenceMessagesAndSourceClosed() {
+        final AtomicInteger sourceClosed = new AtomicInteger();
+        final Seq<Integer, Exception> src = Seq.<Integer, Exception> of(1, 2).onClose(sourceClosed::incrementAndGet);
+        final IllegalStateException flatEx = assertThrows(IllegalStateException.class, () -> src.flatMap(x -> src).toList());
+        assertEquals("Cannot flatMap a sequence into itself", flatEx.getMessage());
+        assertEquals(1, sourceClosed.get(), "the failed terminal operation must close the source exactly once");
+
+        final AtomicInteger emptyClosed = new AtomicInteger();
+        final Seq<Integer, Exception> empty = Seq.<Integer, Exception> empty().onClose(emptyClosed::incrementAndGet);
+        final IllegalStateException fallbackEx = assertThrows(IllegalStateException.class, () -> empty.appendIfEmpty(() -> empty).toList());
+        assertEquals("Cannot use a sequence as its own fallback", fallbackEx.getMessage());
+        assertEquals(1, emptyClosed.get());
+    }
+
+    @Test
+    public void testConcatClosesEveryChildOnceInOrderAcrossExhaustionAndOuterClose() {
+        final List<String> log = new ArrayList<>();
+        final Seq<Integer, RuntimeException> a = Seq.<Integer, RuntimeException> of(1).onClose(() -> log.add("closeA"));
+        final Seq<Integer, RuntimeException> b = Seq.<Integer, RuntimeException> of(2).onClose(() -> log.add("closeB"));
+        final Seq<Integer, RuntimeException> c = Seq.<Integer, RuntimeException> of(3).onClose(() -> log.add("closeC"));
+        final Seq<Integer, RuntimeException> concatenated = Seq.concat(Arrays.asList(a, b, c));
+        final Throwables.Iterator<Integer, RuntimeException> it = concatenated.iteratorEx();
+
+        assertEquals(1, it.next());
+        assertTrue(log.isEmpty());
+        assertEquals(2, it.next());
+        assertEquals(Arrays.asList("closeA"), log);
+        assertEquals(3, it.next());
+        assertEquals(Arrays.asList("closeA", "closeB"), log);
+        assertFalse(it.hasNext());
+        assertEquals(Arrays.asList("closeA", "closeB", "closeC"), log);
+
+        // The final child was closed by hasNext(); neither the outer close nor a repeated probe closes it again.
+        concatenated.close();
+        concatenated.close();
+        assertFalse(it.hasNext());
+        assertEquals(Arrays.asList("closeA", "closeB", "closeC"), log);
+
+        // Terminal operation: the terminal's own close of the outer sequence must not re-run the final child's handler.
+        final AtomicInteger lastCloses = new AtomicInteger();
+        final List<Integer> collected = Seq
+                .concat(Seq.<Integer, RuntimeException> of(1, 2), Seq.<Integer, RuntimeException> of(3).onClose(lastCloses::incrementAndGet))
+                .toList();
+        assertEquals(Arrays.asList(1, 2, 3), collected);
+        assertEquals(1, lastCloses.get());
+
+        // Early outer close: the active child and every pending child are closed once, in input order.
+        final List<String> earlyLog = new ArrayList<>();
+        final Seq<Integer, RuntimeException> concatenated2 = Seq.concat(Arrays.asList( //
+                Seq.<Integer, RuntimeException> of(1, 2).onClose(() -> earlyLog.add("closeA")), //
+                Seq.<Integer, RuntimeException> of(3).onClose(() -> earlyLog.add("closeB")), //
+                Seq.<Integer, RuntimeException> of(4).onClose(() -> earlyLog.add("closeC"))));
+        assertEquals(1, concatenated2.iteratorEx().next());
+        concatenated2.close();
+        concatenated2.close();
+        assertEquals(Arrays.asList("closeA", "closeB", "closeC"), earlyLog);
+    }
+
+    @Test
+    public void testConcatFinalChildCloseFailureSurfacesFromHasNextAndTerminalOp() {
+        final RuntimeException boom = new RuntimeException("final child close failed");
+        final AtomicInteger finalCloses = new AtomicInteger();
+        final Seq<Integer, RuntimeException> concatenated = Seq
+                .concat(Arrays.asList(Seq.<Integer, RuntimeException> of(1), Seq.<Integer, RuntimeException> of(2).onClose(() -> {
+                    finalCloses.incrementAndGet();
+                    throw boom;
+                })));
+        final Throwables.Iterator<Integer, RuntimeException> it = concatenated.iteratorEx();
+
+        assertEquals(1, it.next());
+        assertEquals(2, it.next());
+        assertSame(boom, assertThrows(RuntimeException.class, it::hasNext), "the final child's close failure must surface from hasNext()");
+        assertEquals(1, finalCloses.get());
+
+        // The failed close is not retried, neither by a later probe nor by the outer close.
+        assertFalse(it.hasNext());
+        concatenated.close();
+        assertEquals(1, finalCloses.get());
+
+        // Through a terminal operation the failure propagates to the caller instead of being swallowed.
+        final RuntimeException boom2 = new RuntimeException("final child close failed (terminal)");
+        final AtomicInteger finalCloses2 = new AtomicInteger();
+        final AtomicInteger firstCloses2 = new AtomicInteger();
+        final Seq<Integer, RuntimeException> concatenated2 = Seq.concat(Seq.<Integer, RuntimeException> of(1).onClose(firstCloses2::incrementAndGet),
+                Seq.<Integer, RuntimeException> of(2).onClose(() -> {
+                    finalCloses2.incrementAndGet();
+                    throw boom2;
+                }));
+        assertSame(boom2, assertThrows(RuntimeException.class, concatenated2::toList));
+        assertEquals(1, firstCloses2.get());
+        assertEquals(1, finalCloses2.get());
+    }
+
+    @Test
+    public void testWave9Regression_zipEmptyNoProbeMapLastSymmetricDiffBufferedAndStreamCount() throws Exception {
+        // Non-padded zip must not probe the earlier iterator when a later Seq is empty.
+        final AtomicInteger probes = new AtomicInteger();
+        final Iterator<Integer> probingIter = new Iterator<>() {
+            @Override
+            public boolean hasNext() {
+                probes.incrementAndGet();
+                return true;
+            }
+
+            @Override
+            public Integer next() {
+                return 1;
+            }
+        };
+        assertEquals(Collections.emptyList(), Seq.zip(Seq.of(probingIter), Seq.<Integer, RuntimeException> empty(), (a, b) -> a + b).toList());
+        assertEquals(0, probes.get());
+
+        // mapLast must not re-probe upstream after EOF and must throw NSEE past EOF.
+        final AtomicInteger hasNextAfterEof = new AtomicInteger();
+        final Iterator<String> eofSensitive = new Iterator<>() {
+            private int idx = 0;
+
+            @Override
+            public boolean hasNext() {
+                if (idx >= 2) {
+                    hasNextAfterEof.incrementAndGet();
+                    return false;
+                }
+                return true;
+            }
+
+            @Override
+            public String next() {
+                return "v" + (idx++);
+            }
+        };
+        final Seq<String, RuntimeException> mappedLast = Seq.<String, RuntimeException> of(eofSensitive).mapLast(s -> s + "!");
+        final var mlIter = mappedLast.iteratorEx();
+        assertEquals("v0", mlIter.next());
+        assertEquals("v1!", mlIter.next());
+        assertFalse(mlIter.hasNext());
+        assertThrows(java.util.NoSuchElementException.class, mlIter::next);
+        assertEquals(1, hasNextAfterEof.get());
+
+        // symmetricDifference must not close receiver prematurely mid-traversal.
+        final AtomicBoolean closedEarly = new AtomicBoolean(false);
+        final List<String> right = Arrays.asList("b", "c");
+        final Seq<String, RuntimeException> sym = Seq.<String, RuntimeException> of("a", "b").onClose(() -> closedEarly.set(true)).symmetricDifference(right);
+        final var symIter = sym.iteratorEx();
+        assertTrue(symIter.hasNext());
+        assertEquals("a", symIter.next());
+        assertTrue(symIter.hasNext());
+        assertFalse(closedEarly.get());
+        assertEquals("c", symIter.next());
+        assertFalse(symIter.hasNext());
+        assertFalse(closedEarly.get());
+        sym.close();
+        assertTrue(closedEarly.get());
+
+        // buffered() closes the source once its elements are exhausted (as r148 did), so iterating without close()
+        // does not leak it; close() afterwards is a no-op for the source.
+        final AtomicBoolean bufferedClosed = new AtomicBoolean(false);
+        final Seq<Integer, RuntimeException> bufSeq = Seq.<Integer, RuntimeException> of(1, 2).onClose(() -> bufferedClosed.set(true)).buffered(4);
+        final var bufIter = bufSeq.iteratorEx();
+        assertEquals(1, bufIter.next());
+        assertFalse(bufferedClosed.get(), "closed before exhaustion");
+        assertEquals(2, bufIter.next());
+        assertFalse(bufIter.hasNext());
+        assertTrue(bufferedClosed.get(), "not closed on exhaustion");
+        bufSeq.close();
+        assertTrue(bufferedClosed.get());
+
+        // hasMatchCountBetween must not overflow at Long.MAX_VALUE.
+        assertTrue(Seq.of(1, 2, 3).hasMatchCountBetween(1, Long.MAX_VALUE, x -> x > 0));
+
+        // Stream-backed iterator count() must mark iterator exhausted so later hasNext() returns false cleanly.
+        final Seq<Integer, RuntimeException> fromStream = Seq.<Integer, RuntimeException> empty()
+                .transformViaStream(s -> com.landawn.abacus.util.stream.Stream.of(1, 2, 3));
+        final var sIter = fromStream.iteratorEx();
+        assertEquals(3L, sIter.count());
+        assertFalse(sIter.hasNext());
+        assertEquals(0L, sIter.count());
+    }
+
+    @Test
+    public void testWave10_countExhaustionMapLastRetrySetOpCloseAndConcurrentOfLinesClose() throws Exception {
+        // 1. Partial next() + count() on skipLast, takeLast, reversed, rotated, and O(1) Seq.range count()
+        final var skipIter = Seq.<Integer, RuntimeException> of(1, 2, 3, 4, 5).skipLast(2).iteratorEx();
+        assertEquals(1, skipIter.next());
+        assertEquals(2L, skipIter.count());
+        assertFalse(skipIter.hasNext());
+
+        final var takeIter = Seq.<Integer, RuntimeException> of(1, 2, 3, 4, 5).takeLast(3).iteratorEx();
+        assertEquals(3, takeIter.next());
+        assertEquals(2L, takeIter.count());
+        assertFalse(takeIter.hasNext());
+
+        final var takeDirectCount = Seq.<Integer, RuntimeException> of(1, 2, 3, 4).takeLast(2).iteratorEx();
+        assertEquals(2L, takeDirectCount.count());
+        assertFalse(takeDirectCount.hasNext());
+
+        final var revIter = Seq.<Integer, RuntimeException> of(1, 2, 3, 4).reversed().iteratorEx();
+        assertEquals(4, revIter.next());
+        assertEquals(3L, revIter.count());
+        assertFalse(revIter.hasNext());
+
+        final var rotIter = Seq.<Integer, RuntimeException> of(1, 2, 3, 4).rotated(1).iteratorEx();
+        assertEquals(4, rotIter.next());
+        assertEquals(3L, rotIter.count());
+        assertFalse(rotIter.hasNext());
+
+        assertEquals(1_000_000_000L, Seq.range(0, 1_000_000_000).iteratorEx().count());
+
+        // 2. mapLast / mapLastOrElse lookahead retry preserving pending (including null element)
+        final java.util.concurrent.atomic.AtomicBoolean failOnce = new java.util.concurrent.atomic.AtomicBoolean(true);
+        final Iterator<String> flakyIter = new Iterator<>() {
+            int pos = 0;
+            final String[] data = { null, "tail" };
+
+            @Override
+            public boolean hasNext() {
+                if (pos == 1 && failOnce.compareAndSet(true, false)) {
+                    throw new IllegalStateException("transient hasNext failure");
+                }
+                return pos < data.length;
+            }
+
+            @Override
+            public String next() {
+                return data[pos++];
+            }
+        };
+        final var mapLastIter = Seq.<String, RuntimeException> of(flakyIter).mapLastOrElse(s -> "LAST:" + s, s -> "INIT:" + s).iteratorEx();
+        assertTrue(mapLastIter.hasNext());
+        assertThrows(IllegalStateException.class, mapLastIter::next);
+        assertEquals("INIT:null", mapLastIter.next());
+        assertEquals("LAST:tail", mapLastIter.next());
+        assertFalse(mapLastIter.hasNext());
+
+        // 3. Eager collection setup failure closes this Seq, and ordered Multiset preserved in symmetricDifference
+        final java.util.Collection<Integer> throwingCol = new java.util.AbstractCollection<Integer>() {
+            @Override
+            public Iterator<Integer> iterator() {
+                throw new IllegalStateException("iter boom");
+            }
+
+            @Override
+            public int size() {
+                return 2;
+            }
+        };
+        for (final int opIdx : new int[] { 0, 1, 2, 3, 4 }) {
+            final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean(false);
+            final Seq<Integer, RuntimeException> base = Seq.<Integer, RuntimeException> of(1, 2).onClose(() -> closed.set(true));
+            assertThrows(IllegalStateException.class, () -> {
+                switch (opIdx) {
+                    case 0 -> base.intersection(throwingCol);
+                    case 1 -> base.difference(throwingCol);
+                    case 2 -> base.symmetricDifference(throwingCol);
+                    case 3 -> base.prepend(throwingCol);
+                    default -> base.append(throwingCol);
+                }
+            });
+            assertTrue(closed.get(), "opIdx=" + opIdx);
+        }
+
+        final Multiset<Integer> orderedMs = new Multiset<>(java.util.LinkedHashMap.class);
+        orderedMs.add(9, 2);
+        orderedMs.add(1, 1);
+        orderedMs.add(5, 2);
+        assertEquals(List.of(3, 9, 9, 5), Seq.<Integer, RuntimeException> of(1, 3, 5).symmetricDifference(orderedMs).toList());
+
+        // 4. Pre-open and concurrent close() on Seq.ofLines(Path)
+        final java.nio.file.Path tmpFile = java.nio.file.Files.createTempFile("seq-oflines-", ".txt");
+        try {
+            java.nio.file.Files.writeString(tmpFile, "l1\nl2\nl3\n");
+            final Seq<String, java.io.IOException> linesSeq = Seq.ofLines(tmpFile);
+            linesSeq.close();
+            assertThrows(IllegalStateException.class, linesSeq::toList);
+        } finally {
+            java.nio.file.Files.deleteIfExists(tmpFile);
+        }
+    }
+
+    @Test
+    public void testTransformViaStreamDeferredExceptionUnwrapInputStreamCloseIdentityMultisetAndEmptySortPreservation(@TempDir final Path tempDir)
+            throws Exception {
+        // 1. Deferred transformViaStream unwraps source checked IOException when transfer consumes input stream eagerly
+        final Seq<Long, IOException> deferredCount = Seq.ofLines(tempDir.resolve("missing.txt").toFile())
+                .transformViaStream(s -> com.landawn.abacus.util.stream.Stream.of(s.count()), true);
+        assertThrows(IOException.class, deferredCount::toList);
+
+        // 2. Input Stream close handlers are closed when callback fails in transformViaStream (deferred & eager) and sps
+        final AtomicBoolean deferredStreamClosed = new AtomicBoolean(false);
+        final AtomicBoolean deferredSeqClosed = new AtomicBoolean(false);
+        final Seq<Integer, IOException> deferredFail = Seq.<Integer, IOException> of(1, 2).onClose(() -> deferredSeqClosed.set(true)).transformViaStream(s -> {
+            s.onClose(() -> deferredStreamClosed.set(true));
+            throw new IllegalStateException("deferred boom");
+        }, true);
+        assertFalse(deferredStreamClosed.get());
+        assertThrows(IllegalStateException.class, deferredFail::toList);
+        assertTrue(deferredStreamClosed.get());
+        assertTrue(deferredSeqClosed.get());
+
+        for (int mode = 0; mode < 4; mode++) {
+            final int m = mode;
+            final AtomicBoolean inClosed = new AtomicBoolean(false);
+            final AtomicBoolean seqClosed = new AtomicBoolean(false);
+            final Seq<Integer, RuntimeException> base = Seq.<Integer, RuntimeException> of(1, 2).onClose(() -> seqClosed.set(true));
+            assertThrows(IllegalStateException.class, () -> {
+                switch (m) {
+                    case 0 -> base.transformViaStream(s -> {
+                        s.onClose(() -> inClosed.set(true));
+                        throw new IllegalStateException("eager boom");
+                    }, false);
+                    case 1 -> base.sps(s -> {
+                        s.onClose(() -> inClosed.set(true));
+                        throw new IllegalStateException("sps boom");
+                    });
+                    case 2 -> base.sps(2, s -> {
+                        s.onClose(() -> inClosed.set(true));
+                        throw new IllegalStateException("sps2 boom");
+                    });
+                    default -> base.sps(2, Runnable::run, s -> {
+                        s.onClose(() -> inClosed.set(true));
+                        throw new IllegalStateException("sps3 boom");
+                    });
+                }
+            });
+            assertTrue(inClosed.get(), "mode=" + m);
+            assertTrue(seqClosed.get(), "mode=" + m);
+        }
+
+        // 3. IdentityHashMap-backed Multiset preserves distinct identity elements in symmetricDifference
+        final String s1 = new String("a");
+        final String s2 = new String("a");
+        final Multiset<String> identityMs = new Multiset<>(java.util.IdentityHashMap.class);
+        identityMs.add(s1);
+        identityMs.add(s2);
+        final List<String> symDiff = Seq.<String, RuntimeException> of("x").symmetricDifference(identityMs).toList();
+        assertEquals(3, symDiff.size());
+        assertEquals("x", symDiff.get(0));
+        assertTrue((symDiff.get(1) == s1 && symDiff.get(2) == s2) || (symDiff.get(1) == s2 && symDiff.get(2) == s1));
+
+        // 4. Empty symmetricDifference, prepend, and append preserve sort metadata; Seq.of(T...) bulk toArray/toList
+        final AtomicInteger compares = new AtomicInteger();
+        final Comparator<Integer> countingCmp = (a, b) -> {
+            compares.incrementAndGet();
+            return Integer.compare(a, b);
+        };
+        final List<Integer> firstSorted = Seq.<Integer, RuntimeException> of(3, 1, 2).sorted(countingCmp).toList();
+        assertEquals(List.of(1, 2, 3), firstSorted);
+        final int baselineCompares = compares.get();
+        compares.set(0);
+        final List<Integer> preservedSorted = Seq.<Integer, RuntimeException> of(3, 1, 2)
+                .sorted(countingCmp)
+                .symmetricDifference(List.of())
+                .prepend()
+                .prepend(List.of())
+                .append()
+                .append(List.of())
+                .sorted(countingCmp)
+                .toList();
+        assertEquals(List.of(1, 2, 3), preservedSorted);
+        assertEquals(baselineCompares, compares.get());
+
+        assertArrayEquals(new String[] { "a", "b", "c" }, Seq.<String, RuntimeException> of("a", "b", "c").toArray(String[]::new));
+        assertEquals(List.of("a", "b", "c"), Seq.<String, RuntimeException> of("a", "b", "c").toList());
+    }
+
+    @Test
+    public void testDeepReview20261205Fixes() throws Exception {
+        // S31-01 & S31-07: concat count() overflow + rangeSeq CallbackFreeSource fast paths
+        assertThrows(ArithmeticException.class, () -> Seq.<String, RuntimeException> repeat("a", Long.MAX_VALUE).append("b").count());
+        assertEquals(Long.MAX_VALUE, Seq.<String, RuntimeException> repeat("a", Long.MAX_VALUE - 1).append("b").count());
+        assertEquals(4_294_967_297L, Seq.<RuntimeException> rangeClosed(Integer.MIN_VALUE, Integer.MAX_VALUE).append(0).count());
+        assertThrows(IllegalStateException.class, () -> Seq.<RuntimeException> rangeClosed(Integer.MIN_VALUE, Integer.MAX_VALUE).toList());
+        assertThrows(IllegalStateException.class, () -> Seq.<RuntimeException> rangeClosed(Integer.MIN_VALUE, Integer.MAX_VALUE).toArray());
+        assertEquals(List.of(10, 12, 14), Seq.<RuntimeException> range(10, 16, 2).toList());
+        assertArrayEquals(new Object[] { 10, 12, 14 }, Seq.<RuntimeException> range(10, 16, 2).toArray());
+
+        // S31-02: splitAt(Predicate) second-part count overflow & failure-atomicity
+        assertThrows(ArithmeticException.class,
+                () -> Seq.concat(Seq.<Integer, RuntimeException> of(1), Seq.repeat(1, Long.MAX_VALUE)).splitAt(x -> x > 0).toList().get(1).count());
+        final AtomicBoolean failOnce = new AtomicBoolean(true);
+        final Throwables.Iterator<Integer, IOException> shakyTail = new Throwables.Iterator<>() {
+            private int idx = 0;
+
+            @Override
+            public boolean hasNext() throws IOException {
+                if (idx == 1 && failOnce.getAndSet(false)) {
+                    throw new IOException("tail count boom");
+                }
+                return idx < 3;
+            }
+
+            @Override
+            public Integer next() throws IOException {
+                if (!hasNext()) {
+                    throw new java.util.NoSuchElementException();
+                }
+                return ++idx;
+            }
+        };
+        final List<Seq<Integer, IOException>> splitParts = Seq.of(shakyTail).splitAt(x -> x == 1).toList();
+        final Throwables.Iterator<Integer, IOException> secondPartIt = splitParts.get(1).iteratorEx();
+        assertThrows(IOException.class, secondPartIt::count);
+        assertEquals(List.of(1, 2, 3), secondPartIt.toList());
+
+        // S31-03: filter / dropWhile / mapPartial* latch stopped after close checkpoint
+        final Seq<Integer, RuntimeException> filteredSeq = Seq.concat(Seq.<Integer, RuntimeException> repeat(0, 1024), Seq.of(1)).filter(x -> x > 0);
+        final Throwables.Iterator<Integer, RuntimeException> filterIt = filteredSeq.iteratorEx();
+        filteredSeq.close();
+        assertFalse(filterIt.hasNext());
+        assertFalse(filterIt.hasNext());
+
+        final Seq<Integer, RuntimeException> dropWhileSeq = Seq.concat(Seq.<Integer, RuntimeException> repeat(0, 1024), Seq.of(1)).dropWhile(x -> x == 0);
+        final Throwables.Iterator<Integer, RuntimeException> dropIt = dropWhileSeq.iteratorEx();
+        dropWhileSeq.close();
+        assertFalse(dropIt.hasNext());
+        assertFalse(dropIt.hasNext());
+
+        final Seq<Integer, RuntimeException> partialSeq = Seq.concat(Seq.<Integer, RuntimeException> repeat(0, 1024), Seq.of(1))
+                .mapPartialToInt(x -> x > 0 ? u.OptionalInt.of(x) : u.OptionalInt.empty());
+        final Throwables.Iterator<Integer, RuntimeException> partialIt = partialSeq.iteratorEx();
+        partialSeq.close();
+        assertFalse(partialIt.hasNext());
+        assertFalse(partialIt.hasNext());
+
+        // S31-04: AppendIfEmptyIterator delegates supportsFailureAtomicAdvance
+        assertEquals(List.of(7), Seq.<Integer, RuntimeException> repeat(7, Long.MAX_VALUE).defaultIfEmpty(0).skip(Long.MAX_VALUE - 1).toList());
+
+        // S31-05 & S32-01: split & sliding advanceSource EOF latching and remainingGap preservation
+        final AtomicBoolean postEofPolled = new AtomicBoolean(false);
+        final Iterator<Integer> strictIter = new Iterator<>() {
+            private int idx = 0;
+            private boolean ended = false;
+
+            @Override
+            public boolean hasNext() {
+                if (idx < 3) {
+                    return true;
+                }
+                if (ended) {
+                    postEofPolled.set(true);
+                }
+                ended = true;
+                return false;
+            }
+
+            @Override
+            public Integer next() {
+                return ++idx;
+            }
+        };
+        final Throwables.Iterator<List<Integer>, RuntimeException> splitAdvIt = Seq.<Integer, RuntimeException> of(strictIter).split(2).iteratorEx();
+        splitAdvIt.advance(2);
+        assertFalse(splitAdvIt.hasNext());
+        assertFalse(postEofPolled.get());
+
+        final AtomicBoolean failFifth = new AtomicBoolean(true);
+        final Throwables.Iterator<Integer, IOException> gapFailSrc = new Throwables.Iterator<>() {
+            private final int[] vals = { 1, 2, 3, 4, 5, 6 };
+            private int idx = 0;
+
+            @Override
+            public boolean hasNext() throws IOException {
+                if (idx == 4 && failFifth.getAndSet(false)) {
+                    throw new IOException("gap advance boom");
+                }
+                return idx < vals.length;
+            }
+
+            @Override
+            public Integer next() throws IOException {
+                if (!hasNext()) {
+                    throw new java.util.NoSuchElementException();
+                }
+                return vals[idx++];
+            }
+        };
+        final Throwables.Iterator<List<Integer>, IOException> slidingIt = Seq.of(gapFailSrc).sliding(2, 3).iteratorEx();
+        assertEquals(List.of(1, 2), slidingIt.next());
+        assertThrows(IOException.class, () -> slidingIt.advance(1));
+        assertEquals(List.of(List.of(5, 6)), slidingIt.toList());
+
+        // S32-02: debounce observes close and latches ended. The producer must really be inside the debounce loop when the
+        // sequence is closed: every element arrives within one 30 s quiet window, so it never leaves the loop on its own.
+        // (limit(0) never pulled, so the producer never started and the test passed whatever debounce did.)
+        final java.util.concurrent.atomic.AtomicLong debounceVisits = new java.util.concurrent.atomic.AtomicLong();
+        final Seq<Integer, RuntimeException> debounced = Seq.<Integer, RuntimeException> repeat(1, Long.MAX_VALUE)
+                .onEach(x -> debounceVisits.incrementAndGet())
+                .debounce(Duration.ofSeconds(30))
+                .buffered(1);
+        final Thread debounceConsumer = new Thread(() -> {
+            try {
+                debounced.first();
+            } catch (final RuntimeException ignored) {
+                // closed under it
+            }
+        }, "SeqTest-debounce-consumer");
+        debounceConsumer.setDaemon(true);
+        debounceConsumer.start();
+
+        long debounceDeadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
+        while (debounceVisits.get() < 100_000 && System.nanoTime() < debounceDeadline) {
+            Thread.sleep(5);
+        }
+        assertTrue(debounceVisits.get() >= 100_000, "the debounce producer never started: " + debounceVisits.get());
+
+        debounced.close();
+
+        boolean debounceStopped = false;
+        debounceDeadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
+        while (!debounceStopped && System.nanoTime() < debounceDeadline) {
+            final long before = debounceVisits.get();
+            Thread.sleep(200);
+            debounceStopped = debounceVisits.get() == before;
+        }
+        assertTrue(debounceStopped, "the debounce producer ignored close(): " + debounceVisits.get());
+        debounceConsumer.join(5_000);
+        assertFalse(debounceConsumer.isAlive());
+
+        // S32-03: transformViaStream(..., true) latches callback failure and preserves Stream bulk skip/count
+        final Throwables.Iterator<Object, RuntimeException> nullXformIt = Seq.<Integer, RuntimeException> of(1, 2)
+                .transformViaStream(s -> null, true)
+                .iteratorEx();
+        assertThrows(NullPointerException.class, nullXformIt::hasNext);
+        assertThrows(NullPointerException.class, nullXformIt::hasNext);
+
+        final AtomicInteger seen = new AtomicInteger();
+        final long xformCount = Seq.<Integer, RuntimeException> of(1, 2, 3, 4, 5)
+                .transformViaStream(s -> com.landawn.abacus.util.stream.Stream.of(10, 20, 30, 40, 50).onEach(x -> seen.incrementAndGet()), true)
+                .skip(2)
+                .count();
+        assertEquals(3L, xformCount);
     }
 }

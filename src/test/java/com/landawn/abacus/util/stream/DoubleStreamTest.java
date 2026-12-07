@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Random;
@@ -1849,6 +1850,26 @@ public class DoubleStreamTest extends DoubleStreamTestSupport {
     }
 
     @Test
+    public void testConcatIteratorsSnapshotAndNullEntries() {
+        final List<DoubleIterator> mutable = new ArrayList<>();
+        mutable.add(null);
+        mutable.add(DoubleIterator.of(1d, 2d));
+        mutable.add(null);
+        mutable.add(DoubleIterator.of(3d));
+        mutable.add(null);
+
+        final DoubleStream stream = DoubleStream.concatIterators(mutable);
+        // Mutating/clearing the source collection after stream creation must not affect traversal
+        mutable.clear();
+        mutable.add(DoubleIterator.of(99d));
+
+        assertArrayEquals(new double[] { 1d, 2d, 3d }, stream.toArray());
+
+        // Collection containing only null iterators yields empty stream
+        assertArrayEquals(new double[0], DoubleStream.concatIterators(Arrays.<DoubleIterator> asList(null, null)).toArray());
+    }
+
+    @Test
     public void testZipEmptyAndExhaustedToList() {
         assertEquals(0, DoubleStream.zip(new double[0], new double[] { 1 }, (x, y) -> x + y).count());
         assertEquals(0, DoubleStream.zip(new double[] { 1 }, new double[0], new double[] { 1 }, (x, y, z) -> x + y + z).count());
@@ -1946,5 +1967,134 @@ public class DoubleStreamTest extends DoubleStreamTestSupport {
     @Test
     public void testCycledZero() {
         assertEquals(0, new ArrayDoubleStream(new double[] { 1, 2 }).cycled(0).count());
+    }
+
+    @Test
+    public void testConcatListFailureRecoveryOnSkip() {
+        final List<double[]> flaky = new ArrayList<double[]>() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public Iterator<double[]> iterator() {
+                return new Iterator<double[]>() {
+                    private int step = 0;
+                    private boolean failedOnce = false;
+
+                    @Override
+                    public boolean hasNext() {
+                        if (step == 1 && !failedOnce) {
+                            failedOnce = true;
+                            throw new IllegalStateException("chunk 2 unavailable");
+                        }
+                        return step < 2;
+                    }
+
+                    @Override
+                    public double[] next() {
+                        if (!hasNext()) {
+                            throw new NoSuchElementException();
+                        }
+                        return step++ == 0 ? new double[] { 1.0, 2.0 } : new double[] { 3.0, 4.0, 5.0 };
+                    }
+                };
+            }
+        };
+        flaky.add(new double[] { 1.0, 2.0 });
+        flaky.add(new double[] { 3.0, 4.0, 5.0 });
+
+        final DoubleIterator iter = DoubleStream.concat(flaky).skip(3).iterator();
+        assertThrows(IllegalStateException.class, iter::hasNext);
+        assertTrue(iter.hasNext());
+        assertEquals(4.0, iter.nextDouble(), 0.0);
+        assertEquals(5.0, iter.nextDouble(), 0.0);
+        assertFalse(iter.hasNext());
+
+        final DoubleIteratorEx direct = DoubleStream.concat(Arrays.asList(new double[] { 1.0, 2.0 }, new double[] { 3.0, 4.0, 5.0 })).iteratorEx();
+        assertFalse(direct.supportsFailureAtomicAdvance());
+        direct.advance(3);
+        assertArrayEquals(new double[] { 4.0, 5.0 }, direct.toArray(), 0.0);
+
+        // advance() itself (used by step() and by direct callers, not by skip()) consumes whole chunks: when fetching
+        // the next chunk fails, the position stays after the chunks already consumed and the next pull resumes there.
+        final DoubleIteratorEx flakyAdvance = DoubleStream.concat(flaky).iteratorEx();
+        assertThrows(IllegalStateException.class, () -> flakyAdvance.advance(3));
+        assertEquals(3.0, flakyAdvance.nextDouble(), 0.0);
+    }
+
+    // Tagged "slow-test": this is a complexity check on a timer (an element-by-element advance would need minutes
+    // and, being a CPU loop, cannot be interrupted by the timeout), so it stays out of the regular suite
+    // (AbacusCoreTestSuite excludes "slow-test"). Run it directly when changing concat(List).
+    @org.junit.jupiter.api.Tag("slow-test")
+    @Test
+    public void testConcatListBulkAdvanceSkipsWholeChunks() {
+        // advance() skips the rest of a chunk in one step instead of pulling it element by element: 10^11 elements
+        // (one shared row repeated 10^6 times) are skipped in milliseconds, while an element-by-element advance (the
+        // r144 behaviour) needs minutes. step() reaches the same advance() for its gap.
+        final double[] row = new double[100_000];
+        for (int i = 0; i < row.length; i++) {
+            row[i] = i;
+        }
+        final List<double[]> rows = java.util.Collections.nCopies(1_000_000, row);
+        final long total = (long) row.length * rows.size();
+        org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(10), () -> {
+            final DoubleIteratorEx bulk = DoubleStream.concat(rows).iteratorEx();
+            bulk.advance(total - 2);
+            assertArrayEquals(new double[] { row[row.length - 2], row[row.length - 1] }, bulk.toArray());
+            assertArrayEquals(new double[] { row[0], row[row.length - 1] }, DoubleStream.concat(rows).step(total - 1).toArray());
+        });
+    }
+
+    @Test
+    public void testConcatCollectionReentrantCloseWithThreeStreams() {
+        final DoubleIterator[] iterHolder = new DoubleIterator[1];
+        final AtomicInteger s1CloseCount = new AtomicInteger();
+        final AtomicInteger s2CloseCount = new AtomicInteger();
+        final AtomicInteger s3CloseCount = new AtomicInteger();
+
+        final DoubleStream s1 = DoubleStream.of(1.0).onClose(() -> {
+            s1CloseCount.incrementAndGet();
+            iterHolder[0].hasNext();
+        });
+        final DoubleStream s2 = DoubleStream.of(2.0, 3.0).onClose(s2CloseCount::incrementAndGet);
+        final DoubleStream s3 = DoubleStream.of(4.0, 5.0).onClose(s3CloseCount::incrementAndGet);
+
+        try (DoubleStream concat = DoubleStream.concat(Arrays.asList(s1, s2, s3))) {
+            final DoubleIterator iter = concat.iterator();
+            iterHolder[0] = iter;
+
+            assertEquals(1.0, iter.nextDouble(), 0.0);
+            assertTrue(iter.hasNext());
+            assertEquals(1, s1CloseCount.get());
+            assertEquals(0, s2CloseCount.get());
+            assertEquals(2.0, iter.nextDouble(), 0.0);
+            assertEquals(3.0, iter.nextDouble(), 0.0);
+            assertTrue(iter.hasNext());
+            assertEquals(1, s2CloseCount.get());
+            assertEquals(4.0, iter.nextDouble(), 0.0);
+            assertEquals(5.0, iter.nextDouble(), 0.0);
+            assertFalse(iter.hasNext());
+        }
+        assertEquals(1, s1CloseCount.get());
+        assertEquals(1, s2CloseCount.get());
+        assertEquals(1, s3CloseCount.get());
+
+        final DoubleIterator[] iterHolder2 = new DoubleIterator[1];
+        final double[] reentrantVal = new double[1];
+        final AtomicInteger s2CloseCount2 = new AtomicInteger();
+        final DoubleStream a1 = DoubleStream.of(10.0).onClose(() -> reentrantVal[0] = iterHolder2[0].nextDouble());
+        final DoubleStream a2 = DoubleStream.of(20.0).onClose(s2CloseCount2::incrementAndGet);
+        final DoubleStream a3 = DoubleStream.of(30.0);
+
+        try (DoubleStream concat2 = DoubleStream.concat(Arrays.asList(a1, a2, a3))) {
+            final DoubleIterator iter2 = concat2.iterator();
+            iterHolder2[0] = iter2;
+
+            assertEquals(10.0, iter2.nextDouble(), 0.0);
+            assertTrue(iter2.hasNext());
+            assertEquals(20.0, reentrantVal[0], 0.0);
+            assertEquals(1, s2CloseCount2.get());
+            assertEquals(30.0, iter2.nextDouble(), 0.0);
+            assertFalse(iter2.hasNext());
+        }
     }
 }

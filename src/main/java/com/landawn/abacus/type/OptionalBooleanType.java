@@ -178,20 +178,37 @@ public class OptionalBooleanType extends AbstractOptionalType<OptionalBoolean> {
      * is rejected. Any other object is converted through its string form, read by {@link #valueOf(String)}.
      *
      * @param obj the object to convert; may be {@code null}
-     * @return the converted value, or {@code OptionalBoolean.empty()} if {@code obj} is {@code null}
-     * @throws IllegalArgumentException if {@code obj} is an {@code Integer}, {@code Short} or {@code Byte} other than
-     *         {@code -1}, {@code 0} or {@code 1}, a {@code Number} of any other class, or an object whose string form is
-     *         not blank and is none of the texts {@link #valueOf(String)} accepts
+     * @return the converted value, or {@code OptionalBoolean.empty()} if {@code obj} is {@code null}, an empty
+     *         optional/nullable, a wrapper holding {@code null}, or converts to an empty or blank string
+     * @throws IllegalArgumentException if {@code obj} (or its unwrapped value) is an {@code Integer}, {@code Short} or
+     *         {@code Byte} other than {@code -1}, {@code 0} or {@code 1}, a {@code Number} of any other class, or an
+     *         object whose string form is not blank and is none of the texts {@link #valueOf(String)} accepts
      */
     @Override
     public OptionalBoolean valueOf(final Object obj) throws IllegalArgumentException {
-        if (obj instanceof Number number) {
+        if (obj == null) {
+            return OptionalBoolean.empty();
+        } else if (obj instanceof OptionalBoolean opt) {
+            return opt;
+        }
+
+        final Object val = Utils.unwrapValue(obj);
+
+        if (val == Utils.EMPTY_WRAPPER || val == null) {
+            return OptionalBoolean.empty();
+        }
+
+        final Object unwrapped = val == Utils.NOT_A_WRAPPER ? obj : val;
+
+        if (unwrapped instanceof Boolean b) {
+            return OptionalBoolean.of(b);
+        } else if (unwrapped instanceof Number number) {
             // Read the Number itself, as Boolean does: through its string form a Long 1 would pass as the text "1",
             // though Boolean rejects a Long, and every rejection would be reported as text.
             return OptionalBoolean.of(booleanOf(number));
         }
 
-        return super.valueOf(obj);
+        return super.valueOf(unwrapped);
     }
 
     /**

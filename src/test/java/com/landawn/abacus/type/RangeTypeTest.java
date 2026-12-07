@@ -300,4 +300,57 @@ public class RangeTypeTest extends TestBase {
         assertNotEquals(range.toString(), sb.toString());
         assertEquals(range, type.valueOf(sb.toString()));
     }
+
+    @Test
+    public void testEnumLowerWildcardPasswordEndpointsAndWhitespace() {
+        final Type<Range<java.time.DayOfWeek>> enumRangeType = TypeFactory.getType("Range<java.time.DayOfWeek>");
+        final Range<java.time.DayOfWeek> enumRange = Range.closed(java.time.DayOfWeek.MONDAY, java.time.DayOfWeek.FRIDAY);
+        assertEquals(enumRange, enumRangeType.valueOf(enumRangeType.stringOf(enumRange)));
+
+        final Type<Range<Comparable<Object>>> lowerWildcardRange = TypeFactory.getType("Range<? super Integer>");
+        final Range<Comparable<Object>> parsedLower = lowerWildcardRange.valueOf("[1, 5]");
+        assertEquals(1, parsedLower.lowerEndpoint());
+        assertEquals(5, parsedLower.upperEndpoint());
+
+        final Type<Range<String>> passwordRange = TypeFactory.getType("Range<Password(MD5)>");
+        assertNotNull(passwordRange.valueOf("[\"abc\", \"xyz\"]"));
+
+        // trim() as in r148: Unicode spaces are not removed, leading/trailing control characters are.
+        assertThrows(IllegalArgumentException.class, () -> rangeType.valueOf("\u3000"));
+        assertEquals(1, rangeType.valueOf("\u0001[1, 5]\u0007").lowerEndpoint());
+        assertEquals(5, rangeType.valueOf("\u0001[1, 5]\u0007").upperEndpoint());
+    }
+
+    public static class ComparableNullableBean implements Comparable<ComparableNullableBean> {
+        public int id;
+        public com.landawn.abacus.util.u.Nullable<String> note = com.landawn.abacus.util.u.Nullable.of(null);
+
+        public ComparableNullableBean() {
+        }
+
+        public ComparableNullableBean(final int id) {
+            this.id = id;
+        }
+
+        @Override
+        public int compareTo(final ComparableNullableBean o) {
+            return Integer.compare(id, o.id);
+        }
+    }
+
+    @Test
+    public void testXmlSerializeRejectsPresentNullNullableInsideRangeEndpoint() {
+        final Type<Range<ComparableNullableBean>> beanRangeType = TypeFactory.getType("Range<" + ComparableNullableBean.class.getCanonicalName() + ">");
+        final Range<ComparableNullableBean> range = Range.closed(new ComparableNullableBean(1), new ComparableNullableBean(2));
+
+        assertNotNull(beanRangeType.stringOf(range));
+
+        final com.landawn.abacus.util.BufferedXmlWriter xmlWriter = com.landawn.abacus.util.Objectory.createBufferedXmlWriter();
+        try {
+            assertThrows(com.landawn.abacus.exception.ParsingException.class,
+                    () -> beanRangeType.serializeTo(xmlWriter, range, com.landawn.abacus.parser.XmlSerConfig.create()));
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(xmlWriter);
+        }
+    }
 }

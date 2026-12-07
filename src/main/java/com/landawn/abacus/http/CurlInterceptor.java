@@ -47,8 +47,12 @@ import okio.Buffer;
  * {@code logHandler} destination is trusted before logging requests that carry credentials.</p>
  *
  * <p>One-shot and duplex request bodies are not rendered (reading them would consume the request),
- * and every other body is decoded as text in the declared charset (UTF-8 by default), so binary
- * payloads are not reproduced faithfully by the generated command.</p>
+ * and recognized binary media types ({@code image/*}, {@code audio/*}, {@code video/*},
+ * {@code multipart/*}, and {@code application/octet-stream}, {@code pdf}, {@code zip}, {@code gzip},
+ * {@code kryo}, {@code protobuf}) as well as bodies with a non-{@code identity} {@code Content-Encoding}
+ * header are omitted rather than decoded as text. Any other body is decoded
+ * as text in the declared charset (UTF-8 by default), so unrecognized binary payloads are not
+ * reproduced faithfully by the generated command.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -57,7 +61,7 @@ import okio.Buffer;
  *     curl -> System.out.println(curl)
  * );
  *
- * request.get();
+ * String body = request.get(String.class);
  * }</pre>
  *
  * @see WebUtil#createCurlLoggingOkHttpRequest(String, Consumer)
@@ -148,24 +152,29 @@ class CurlInterceptor implements Interceptor {
         final RequestBody requestBody = request.body();
 
         if (requestBody != null) {
-            Charset charset = Charsets.UTF_8;
             final String contentType = headers.get(HttpHeaders.Names.CONTENT_TYPE);
             final MediaType requestBodyContentType = requestBody.contentType();
             bodyContentType = requestBodyContentType == null ? null : requestBodyContentType.toString();
 
-            if (Strings.isNotEmpty(bodyContentType) && Strings.containsIgnoreCase(bodyContentType, "charset")) {
-                charset = HttpUtil.getCharset(bodyContentType, charset);
-            } else if (Strings.isNotEmpty(contentType) && Strings.containsIgnoreCase(contentType, "charset")) {
-                charset = HttpUtil.getCharset(contentType, charset);
-            }
-
             // A one-shot or duplex body can be written only once, and that single write must be the
             // actual network transmission. Reading it here to render the cURL body would consume it and
             // corrupt (or fail) the request, so omit the body content in that case. This mirrors OkHttp's
-            // own HttpLoggingInterceptor, which skips logging one-shot/duplex bodies.
-            if (requestBody.isDuplex() || requestBody.isOneShot()) {
+            // own HttpLoggingInterceptor, which skips logging one-shot/duplex bodies. Recognized binary
+            // media types and non-identity Content-Encoding bodies are also omitted so raw binary or
+            // compressed bytes are not decoded as garbled text.
+            if (requestBody.isDuplex() || requestBody.isOneShot() || hasNonIdentityContentEncoding(headers)
+                    || isBinaryMediaType(requestBodyContentType, contentType)) {
                 // bodyString = null;
             } else {
+                Charset charset = Charsets.UTF_8;
+                Charset resolvedCharset = HttpUtil.getCharset(bodyContentType, null);
+                if (resolvedCharset == null) {
+                    resolvedCharset = HttpUtil.getCharset(contentType, null);
+                }
+                if (resolvedCharset != null) {
+                    charset = resolvedCharset;
+                }
+
                 final Buffer buffer = new Buffer();
                 try {
                     requestBody.writeTo(buffer);
@@ -180,6 +189,58 @@ class CurlInterceptor implements Interceptor {
         final String curl = WebUtil.buildCurlByMethodName(httpMethod, url, httpHeaders, bodyString, bodyContentType, quoteChar);
 
         logHandler.accept(curl);
+    }
+
+    private static boolean hasNonIdentityContentEncoding(final Headers headers) {
+        final List<String> encodings = headers.values(HttpHeaders.Names.CONTENT_ENCODING);
+
+        for (final String headerValue : encodings) {
+            if (Strings.isEmpty(headerValue)) {
+                continue;
+            }
+
+            int start = 0;
+            final int len = headerValue.length();
+
+            while (start < len) {
+                int end = headerValue.indexOf(',', start);
+                if (end < 0) {
+                    end = len;
+                }
+
+                int tokenStart = start;
+                int tokenEnd = end;
+                while (tokenStart < tokenEnd && headerValue.charAt(tokenStart) <= ' ') {
+                    tokenStart++;
+                }
+                while (tokenEnd > tokenStart && headerValue.charAt(tokenEnd - 1) <= ' ') {
+                    tokenEnd--;
+                }
+
+                if (tokenEnd > tokenStart && !(tokenEnd - tokenStart == 8 && headerValue.regionMatches(true, tokenStart, "identity", 0, 8))) {
+                    return true;
+                }
+
+                start = end + 1;
+            }
+        }
+
+        return false;
+    }
+
+    private static boolean isBinaryMediaType(final MediaType bodyMediaType, final String headerContentType) {
+        final MediaType mt = bodyMediaType != null ? bodyMediaType : (Strings.isEmpty(headerContentType) ? null : MediaType.parse(headerContentType));
+        if (mt == null) {
+            return false;
+        }
+        final String type = mt.type();
+        final String subtype = mt.subtype();
+        if ("image".equalsIgnoreCase(type) || "audio".equalsIgnoreCase(type) || "video".equalsIgnoreCase(type) || "multipart".equalsIgnoreCase(type)) {
+            return true;
+        }
+        return "application".equalsIgnoreCase(type)
+                && ("octet-stream".equalsIgnoreCase(subtype) || "pdf".equalsIgnoreCase(subtype) || "zip".equalsIgnoreCase(subtype)
+                        || "gzip".equalsIgnoreCase(subtype) || "kryo".equalsIgnoreCase(subtype) || "protobuf".equalsIgnoreCase(subtype));
     }
 
 }

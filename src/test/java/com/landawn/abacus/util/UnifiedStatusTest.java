@@ -138,4 +138,29 @@ public class UnifiedStatusTest extends TestBase {
         assertEquals("READ_ONLY", UnifiedStatus.READ_ONLY.toString());
         assertEquals("DESTROYED", UnifiedStatus.DESTROYED.toString());
     }
+
+    @Test
+    public void testFromCodeAndFromCodeOrNullBoundariesAndRoundTrip() {
+        final boolean[] assigned = new boolean[128];
+
+        for (final UnifiedStatus status : UnifiedStatus.values()) {
+            assigned[status.code()] = true;
+            assertEquals(status, UnifiedStatus.fromCode(status.code()));
+            assertEquals(status, UnifiedStatus.fromCodeOrNull(status.code()));
+            assertEquals(status, UnifiedStatus.valueOf(status.name()));
+        }
+
+        for (int code = 0; code < assigned.length; code++) {
+            if (!assigned[code]) {
+                final int unmapped = code;
+                assertNull(UnifiedStatus.fromCodeOrNull(unmapped));
+                assertThrows(IllegalArgumentException.class, () -> UnifiedStatus.fromCode(unmapped));
+            }
+        }
+
+        for (final int outOfBounds : new int[] { Integer.MIN_VALUE, -2, -1, 128, 129, Integer.MAX_VALUE }) {
+            assertNull(UnifiedStatus.fromCodeOrNull(outOfBounds));
+            assertThrows(IllegalArgumentException.class, () -> UnifiedStatus.fromCode(outOfBounds));
+        }
+    }
 }

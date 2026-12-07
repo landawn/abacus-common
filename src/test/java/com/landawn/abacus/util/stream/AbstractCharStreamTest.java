@@ -1786,4 +1786,138 @@ public class AbstractCharStreamTest extends TestBase {
         assertEquals(3, stats.left().getCount());
         assertEquals(Character.valueOf('a'), stats.right().get().get(Percentage._0_0001));
     }
+
+    @Test
+    public void testCycledRoundsEndsOnFinalElement() {
+        final CharIterator iter = CharStream.of(CharIterator.of('a', 'b')).cycled(2).iterator();
+
+        assertEquals('a', iter.nextChar());
+        assertEquals('b', iter.nextChar());
+        assertEquals('a', iter.nextChar());
+        assertEquals('b', iter.nextChar());
+
+        assertFalse(iter.hasNext());
+        assertThrows(NoSuchElementException.class, iter::nextChar);
+
+        final CharIterator emptyIter = CharStream.of(CharIterator.of(new char[0])).cycled(3).iterator();
+        assertFalse(emptyIter.hasNext());
+    }
+
+    @Test
+    public void testSetOpsCloseStreamOnFailingCollection() {
+        final RuntimeException boom = new RuntimeException("collection boom");
+        final Collection<Character> failing = new java.util.AbstractCollection<>() {
+            @Override
+            public java.util.Iterator<Character> iterator() {
+                throw boom;
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+        };
+
+        final java.util.concurrent.atomic.AtomicBoolean closed1 = new java.util.concurrent.atomic.AtomicBoolean();
+        final CharStream s1 = CharStream.of(CharIterator.of('a', 'b')).onClose(() -> closed1.set(true));
+        org.junit.jupiter.api.Assertions.assertSame(boom, assertThrows(RuntimeException.class, () -> s1.intersection(failing)));
+        assertTrue(closed1.get());
+        assertTrue(s1.isClosed());
+
+        final java.util.concurrent.atomic.AtomicBoolean closed2 = new java.util.concurrent.atomic.AtomicBoolean();
+        final CharStream s2 = CharStream.of(CharIterator.of('a', 'b')).onClose(() -> closed2.set(true));
+        org.junit.jupiter.api.Assertions.assertSame(boom, assertThrows(RuntimeException.class, () -> s2.difference(failing)));
+        assertTrue(closed2.get());
+        assertTrue(s2.isClosed());
+
+        final java.util.concurrent.atomic.AtomicBoolean closed3 = new java.util.concurrent.atomic.AtomicBoolean();
+        final CharStream s3 = CharStream.of(CharIterator.of('a', 'b')).onClose(() -> closed3.set(true));
+        org.junit.jupiter.api.Assertions.assertSame(boom, assertThrows(RuntimeException.class, () -> s3.symmetricDifference(failing)));
+        assertTrue(closed3.get());
+        assertTrue(s3.isClosed());
+    }
+
+    @Test
+    public void testWave6DelayRotatedFlatMapArraySetOpsAndReverseSorted() {
+        final CharStream base = CharStream.of(CharIterator.of('a', 'b', 'c'));
+        org.junit.jupiter.api.Assertions.assertSame(base, base.delay(Duration.ZERO));
+        org.junit.jupiter.api.Assertions.assertSame(base, base.rotated(0));
+        assertArrayEquals(new char[] { 'a', 'b', 'c' }, base.toArray());
+
+        try (CharStream s = CharStream.of(CharIterator.of('a', 'b')).flatMapArray(c -> new char[] { c, Character.toUpperCase(c) })) {
+            final CharIteratorEx it = s.iteratorEx();
+            assertEquals('a', it.nextChar());
+            s.close();
+            assertFalse(it.hasNext());
+            assertThrows(NoSuchElementException.class, it::nextChar);
+        }
+
+        // Empty intersection still drains upstream; ASCII + non-ASCII + null -> '\0'
+        final java.util.concurrent.atomic.AtomicInteger drained = new java.util.concurrent.atomic.AtomicInteger(0);
+        assertArrayEquals(new char[0],
+                CharStream.of(CharIterator.of('a', '中')).peek(c -> drained.incrementAndGet()).intersection(java.util.Collections.emptyList()).toArray());
+        assertEquals(2, drained.get());
+
+        assertArrayEquals(new char[] { 'a', '中', Character.MAX_VALUE },
+                CharStream.of(CharIterator.of('\0', 'a', 'b', '中', Character.MAX_VALUE))
+                        .intersection(Arrays.asList(null, 'a', '中', Character.MAX_VALUE))
+                        .toArray());
+        assertArrayEquals(new char[] { '\0', 'b' }, CharStream.of(CharIterator.of('\0', 'a', 'b', '中')).difference(Arrays.asList(null, 'a', '中')).toArray());
+
+        final List<Character> right = Arrays.asList('a', null, 'Ω');
+        final java.util.concurrent.atomic.AtomicBoolean parentClosed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        try (CharStream sym = CharStream.of(CharIterator.of('a', '\0', 'x')).onClose(() -> parentClosed.set(true)).symmetricDifference(right)) {
+            final CharIteratorEx it = sym.iteratorEx();
+            assertEquals('\0', it.nextChar());
+            assertEquals('x', it.nextChar());
+            assertFalse(parentClosed.get());
+            assertEquals('\0', it.nextChar());
+            assertEquals('Ω', it.nextChar());
+            assertFalse(it.hasNext());
+        }
+        assertTrue(parentClosed.get());
+
+        assertArrayEquals(new char[] { 'z', 'm', 'a' }, CharStream.of(CharIterator.of('m', 'a', 'z')).reverseSorted().toArray());
+        try (CharStream rs = CharStream.of(CharIterator.of('m', 'a', 'z')).reverseSorted()) {
+            final CharIteratorEx it = rs.iteratorEx();
+            assertEquals('z', it.nextChar());
+            assertArrayEquals(new char[] { 'm', 'a' }, it.toArray());
+        }
+    }
+
+    @Test
+    public void testEmptyVarargsPrependAppendAndNonAsciiMultisetSetOps() {
+        final CharStream sorted = CharStream.of(CharIterator.of('a', 'b', 'c')).sorted();
+        org.junit.jupiter.api.Assertions.assertSame(sorted, sorted.prepend());
+        org.junit.jupiter.api.Assertions.assertSame(sorted, sorted.prepend((char[]) null));
+        org.junit.jupiter.api.Assertions.assertSame(sorted, sorted.append());
+        org.junit.jupiter.api.Assertions.assertSame(sorted, sorted.append((char[]) null));
+        org.junit.jupiter.api.Assertions.assertSame(sorted, sorted.appendIfEmpty());
+        org.junit.jupiter.api.Assertions.assertSame(sorted, sorted.appendIfEmpty((char[]) null));
+        org.junit.jupiter.api.Assertions.assertSame(sorted, sorted.sorted());
+        assertArrayEquals(new char[] { 'a', 'b', 'c' }, sorted.toArray());
+
+        try (CharStream par = CharStream.of(CharIterator.of('a', 'b')).parallel(2)) {
+            org.junit.jupiter.api.Assertions.assertSame(par, par.prepend());
+            org.junit.jupiter.api.Assertions.assertSame(par, par.append());
+            org.junit.jupiter.api.Assertions.assertSame(par, par.appendIfEmpty());
+            assertTrue(par.isParallel());
+        }
+
+        final CharStream closed = CharStream.of(CharIterator.of('a'));
+        closed.close();
+        assertThrows(IllegalStateException.class, () -> closed.prepend());
+        assertThrows(IllegalStateException.class, () -> closed.append());
+        assertThrows(IllegalStateException.class, () -> closed.appendIfEmpty());
+
+        final List<Object> mixedTarget = Arrays.asList('中', '中', 'a', "notAChar", null);
+        assertArrayEquals(new char[] { '中', 'a', '中' }, CharStream.of(CharIterator.of('中', 'x', 'a', '中', '中', 'Ω')).intersection(mixedTarget).toArray());
+        assertArrayEquals(new char[] { 'x', '中', 'Ω' }, CharStream.of(CharIterator.of('中', 'x', 'a', '中', '中', 'Ω')).difference(mixedTarget).toArray());
+
+        final com.landawn.abacus.util.Multiset<Character> rightMs = new com.landawn.abacus.util.Multiset<>(LinkedHashMap.class);
+        rightMs.add('中', 2);
+        rightMs.add('Ω', 2);
+        rightMs.add('a', 1);
+        assertArrayEquals(new char[] { 'x', '中', 'Ω' }, CharStream.of(CharIterator.of('中', 'x', 'a', '中', '中', 'Ω')).symmetricDifference(rightMs).toArray());
+    }
 }

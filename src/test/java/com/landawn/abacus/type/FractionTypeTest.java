@@ -3,6 +3,7 @@ package com.landawn.abacus.type;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -150,5 +151,24 @@ public class FractionTypeTest extends TestBase {
         } finally {
             Objectory.recycle(writer);
         }
+    }
+
+    @Test
+    public void testValueOf_Object() {
+        assertNull(fractionType.valueOf((Object) null));
+
+        final Fraction f = Fraction.of(3, 4);
+        assertSame(f, fractionType.valueOf((Object) f));
+
+        assertEquals(Fraction.of(3, 4), fractionType.valueOf((Object) "3/4"));
+        assertNull(fractionType.valueOf((Object) ""));
+
+        // Non-String object conversion fallback via super.valueOf(obj)
+        assertEquals(Fraction.of(5, 1), fractionType.valueOf((Object) Integer.valueOf(5)));
+        assertEquals(Fraction.of(1, 2), fractionType.valueOf((Object) Double.valueOf(0.5)));
+        assertEquals(Fraction.of(3, 2), fractionType.valueOf((Object) new StringBuilder("1 1/2")));
+
+        assertThrows(NumberFormatException.class, () -> fractionType.valueOf((Object) "not-a-fraction"));
+        assertThrows(ArithmeticException.class, () -> fractionType.valueOf((Object) "1/0"));
     }
 }

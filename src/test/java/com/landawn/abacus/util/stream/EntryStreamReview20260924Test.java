@@ -398,12 +398,17 @@ public class EntryStreamReview20260924Test extends TestBase {
         source.put(null, 1);
         source.put("b", 2);
 
+        // (round 12, D1): a null key is now grouped like any other key, as in Seq (these threw NullPointerException).
+        final Map<String, List<Integer>> expected = new HashMap<>();
+        expected.put(null, Arrays.asList(1));
+        expected.put("b", Arrays.asList(2));
+
         final AtomicInteger closed = new AtomicInteger();
-        assertThrows(NullPointerException.class, () -> EntryStream.of(source).onClose(closed::incrementAndGet).groupTo());
+        assertEquals(expected, EntryStream.of(source).onClose(closed::incrementAndGet).groupTo());
         assertEquals(1, closed.get());
 
-        assertThrows(NullPointerException.class, () -> EntryStream.of(source).groupBy().toMap());
-        assertThrows(NullPointerException.class, () -> EntryStream.of("a", 1).groupBy(e -> (String) null, Map.Entry::getValue).toMap());
+        assertEquals(expected, EntryStream.of(source).groupBy().toMap());
+        assertEquals(Collections.singletonMap(null, Arrays.asList(1)), EntryStream.of("a", 1).groupBy(e -> (String) null, Map.Entry::getValue).toMap());
     }
 
     @Test

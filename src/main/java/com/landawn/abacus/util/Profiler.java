@@ -16,7 +16,6 @@
 
 package com.landawn.abacus.util;
 
-import com.landawn.abacus.exception.UncheckedInterruptedException;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.io.PrintWriter;
@@ -27,15 +26,19 @@ import java.sql.Timestamp;
 import java.text.DecimalFormat;
 import java.text.DecimalFormatSymbols;
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import com.landawn.abacus.exception.UncheckedInterruptedException;
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
 
@@ -55,7 +58,7 @@ import com.landawn.abacus.logging.LoggerFactory;
  * testing, implement internal loops within test methods rather than using high loop parameters to
  * minimize memory overhead while maintaining measurement precision.</p>
  *
- * <p><b>Key Features and Capabilities:</b>
+ * <p><b>Key Features and Capabilities:</b></p>
  * <ul>
  *   <li><b>Multi-Threaded Performance Testing:</b> Configurable concurrent execution using an internal fixed thread pool</li>
  *   <li><b>Statistical Summaries:</b> Minimum, maximum, average, and selected distribution thresholds</li>
@@ -66,7 +69,7 @@ import com.landawn.abacus.logging.LoggerFactory;
  *   <li><b>Per-Invocation Data:</b> Retains each timing sample so callers can inspect failures and distributions</li>
  * </ul>
  *
- * <p><b>Design Philosophy:</b>
+ * <p><b>Design Philosophy:</b></p>
  * <ul>
  *   <li><b>Convenience:</b> A small programmatic API for coarse timing checks and concurrency experiments</li>
  *   <li><b>Configurable Load:</b> Support for several thread counts, loop counts, and optional delays</li>
@@ -75,13 +78,13 @@ import com.landawn.abacus.logging.LoggerFactory;
  *   <li><b>Failure Capture:</b> Exceptions from the profiled invocation are retained in the result statistics</li>
  * </ul>
  *
- * <p><b>Statistical Metrics Provided:</b>
+ * <p><b>Statistical Metrics Provided:</b></p>
  * <ul>
  *   <li><b>Basic Metrics:</b> Minimum, maximum, average, and total execution times</li>
  *   <li><b>Percentile Analysis:</b> Execution time percentiles (0.01%, 0.1%, 1%, 10%, 20%, 50%, 80%, 90%, 99%, 99.9%, 99.99%)</li>
  * </ul>
  *
- * <p><b>Common Usage Patterns:</b>
+ * <p><b>Common Usage Patterns:</b></p>
  * <pre>{@code
  * // Basic single-threaded performance test
  * Profiler.run(1, 1000, 3, "String concatenation", () -> {
@@ -101,7 +104,7 @@ import com.landawn.abacus.logging.LoggerFactory;
  * });
  * }</pre>
  *
- * <p><b>Profiler Configuration and Control:</b>
+ * <p><b>Profiler Configuration and Control:</b></p>
  * <ul>
  *   <li><b>Thread Count:</b> Each run creates and shuts down its own fixed-size executor</li>
  *   <li><b>Suspension Control:</b> {@code suspend()}/{@code resume()} for debugging and conditional execution</li>
@@ -110,7 +113,7 @@ import com.landawn.abacus.logging.LoggerFactory;
  *   <li><b>Error Handling:</b> Profiled-invocation failures are captured; setup and teardown failures are logged</li>
  * </ul>
  *
- * <p><b>Measurement Limitations:</b>
+ * <p><b>Measurement Limitations:</b></p>
  * <ul>
  *   <li><b>JVM Warmup:</b> Every round is measured; the API has no separate warmup phase</li>
  *   <li><b>Garbage Collection:</b> A full-GC request and a one-second pause occur before each round</li>
@@ -119,7 +122,7 @@ import com.landawn.abacus.logging.LoggerFactory;
  *   <li><b>Optimization:</b> The profiler does not prevent dead-code elimination or control JVM compilation</li>
  * </ul>
  *
- * <p><b>Memory Management Strategies:</b>
+ * <p><b>Memory Management Strategies:</b></p>
  * <ul>
  *   <li><b>Optimal Loop Sizes:</b> Recommend loop counts under 10,000 for memory efficiency</li>
  *   <li><b>Internal Iteration:</b> Use internal loops within test methods for high-iteration testing</li>
@@ -127,7 +130,7 @@ import com.landawn.abacus.logging.LoggerFactory;
  *   <li><b>Resource Cleanup:</b> Automatic cleanup of profiling resources and thread pools</li>
  * </ul>
  *
- * <p><b>Integration with Testing Frameworks:</b>
+ * <p><b>Integration with Testing Frameworks:</b></p>
  * <ul>
  *   <li><b>JUnit Integration:</b> Use in @Test methods for performance regression testing</li>
  *   <li><b>TestNG Support:</b> Compatible with TestNG performance testing annotations</li>
@@ -136,7 +139,7 @@ import com.landawn.abacus.logging.LoggerFactory;
  *   <li><b>Monitoring Systems:</b> Export results to monitoring and alerting systems</li>
  * </ul>
  *
- * <p><b>Output and Reporting Options:</b>
+ * <p><b>Output and Reporting Options:</b></p>
  * <ul>
  *   <li><b>Console Output:</b> Formatted console output with tabular statistical summaries</li>
  *   <li><b>Plain Text:</b> Write results to any OutputStream or Writer</li>
@@ -144,7 +147,7 @@ import com.landawn.abacus.logging.LoggerFactory;
  *   <li><b>XML Export:</b> XML-formatted results for integration with automated systems</li>
  * </ul>
  *
- * <p><b>Best Practices and Recommendations:</b>
+ * <p><b>Best Practices and Recommendations:</b></p>
  * <ul>
  *   <li>Use multiple rounds (3-5) to account for JVM warmup and obtain stable measurements</li>
  *   <li>Implement internal loops for high-iteration testing to minimize memory overhead</li>
@@ -157,9 +160,9 @@ import com.landawn.abacus.logging.LoggerFactory;
  *   <li>Implement proper exception handling within profiled code blocks</li>
  * </ul>
  *
- * <p><b>Common Anti-Patterns to Avoid:</b>
+ * <p><b>Common Anti-Patterns to Avoid:</b></p>
  * <ul>
- *   <li>Using extremely high loop counts (>100,000) that consume excessive memory</li>
+ *   <li>Using extremely high loop counts (&gt;100,000) that consume excessive memory</li>
  *   <li>Ignoring JVM warmup effects in performance measurements</li>
  *   <li>Running performance tests on systems with inconsistent load</li>
  *   <li>Not handling exceptions properly within profiled code blocks</li>
@@ -168,7 +171,7 @@ import com.landawn.abacus.logging.LoggerFactory;
  *   <li>Not considering garbage collection impact on measurement accuracy</li>
  * </ul>
  *
- * <p><b>Performance Testing Methodologies:</b>
+ * <p><b>Performance Testing Methodologies:</b></p>
  * <ul>
  *   <li><b>Baseline Testing:</b> Establish performance baselines for regression detection</li>
  *   <li><b>Load Testing:</b> Validate performance under expected production loads</li>
@@ -177,7 +180,7 @@ import com.landawn.abacus.logging.LoggerFactory;
  *   <li><b>Regression Testing:</b> Validate that changes don't degrade performance</li>
  * </ul>
  *
- * <p><b>Statistical Analysis Capabilities:</b>
+ * <p><b>Statistical Analysis Capabilities:</b></p>
  * <ul>
  *   <li><b>Central Tendency:</b> Average execution time calculation</li>
  *   <li><b>Range:</b> Minimum and maximum execution times</li>
@@ -189,7 +192,7 @@ import com.landawn.abacus.logging.LoggerFactory;
  * Running benchmarks concurrently therefore affects measurement quality. Returned statistics objects are
  * mutable and are not thread-safe.</p>
  *
- * <p><b>Comparison with Alternative Profiling Tools:</b>
+ * <p><b>Comparison with Alternative Profiling Tools:</b></p>
  * <ul>
  *   <li><b>vs. JMH (Java Microbenchmark Harness):</b> Simplified API vs. annotation-based comprehensive framework</li>
  *   <li><b>vs. VisualVM:</b> Programmatic profiling vs. GUI-based application profiling</li>
@@ -228,7 +231,7 @@ public final class Profiler {
      * thread executes a given command multiple times across multiple test rounds. This is the primary
      * entry point for basic performance profiling scenarios without custom labels or timing delays.
      *
-     * <p>The test execution follows this pattern:
+     * <p>The test execution follows this pattern:</p>
      * <ol>
      *   <li>Creates a thread pool with {@code threadNum} threads</li>
      *   <li>Each thread executes {@code command} for {@code loopNum} iterations</li>
@@ -241,9 +244,9 @@ public final class Profiler {
      * guarantee stable or statistically significant results. Intermediate rounds' results
      * are printed automatically to the console; the final round's statistics are returned for
      * further analysis (and are NOT auto-printed — call {@code printResult()} on the returned
-     * object if needed).
+     * object if needed).</p>
      *
-     * <p><b>Performance Considerations:</b>
+     * <p><b>Performance Considerations:</b></p>
      * <ul>
      *   <li>Memory usage scales with threadNum * loopNum (stores individual execution times)</li>
      *   <li>For loop counts exceeding 100,000, consider using internal loops within the command</li>
@@ -251,7 +254,7 @@ public final class Profiler {
      *   <li>Thread synchronization overhead is minimized through careful implementation</li>
      * </ul>
      *
-     * <p><b>Typical Use Cases:</b>
+     * <p><b>Typical Use Cases:</b></p>
      * <ul>
      *   <li>Database query performance testing under concurrent load</li>
      *   <li>API endpoint response time measurement</li>
@@ -317,7 +320,7 @@ public final class Profiler {
      * specify a meaningful label that appears in the performance statistics output, making it easier to
      * identify and distinguish between different test scenarios when running multiple benchmarks.
      *
-     * <p>The custom label is particularly useful when:
+     * <p>The custom label is particularly useful when:</p>
      * <ul>
      *   <li>Running multiple performance tests in sequence and comparing results</li>
      *   <li>Generating reports that need clear identification of each test case</li>
@@ -328,9 +331,9 @@ public final class Profiler {
      *
      * <p>The label appears in all output formats (console, HTML, XML) and helps distinguish between
      * different methods or scenarios being tested. Without a label, the default "run" identifier is used,
-     * which can make it difficult to differentiate between multiple tests in the output.
+     * which can make it difficult to differentiate between multiple tests in the output.</p>
      *
-     * <p><b>Best Practices for Labels:</b>
+     * <p><b>Best Practices for Labels:</b></p>
      * <ul>
      *   <li>Use descriptive names that clearly indicate what is being tested (e.g., "StringConcatenation", "DatabaseQuery")</li>
      *   <li>Keep labels concise but meaningful (avoid overly long labels that clutter output)</li>
@@ -398,7 +401,7 @@ public final class Profiler {
      *
      * <p>This method provides the most comprehensive control over test execution timing and is designed
      * for advanced profiling scenarios where precise control over concurrency patterns and execution
-     * timing is required. The delay parameters allow you to:
+     * timing is required. The delay parameters allow you to:</p>
      * <ul>
      *   <li><b>Stagger thread startup:</b> Gradually ramp up load instead of sudden concurrent bursts</li>
      *   <li><b>Simulate rate limiting:</b> Add delays between iterations to mimic throttled operations</li>
@@ -407,7 +410,7 @@ public final class Profiler {
      *   <li><b>Avoid overwhelming systems:</b> Prevent test load from exceeding system capacity</li>
      * </ul>
      *
-     * <p><b>Thread Delay Use Cases:</b>
+     * <p><b>Thread Delay Use Cases:</b></p>
      * <ul>
      *   <li>Gradual ramp-up testing: Start threads progressively to observe system behavior under increasing load</li>
      *   <li>Connection pool testing: Avoid simultaneous connection attempts that might overwhelm pools</li>
@@ -415,7 +418,7 @@ public final class Profiler {
      *   <li>Resource acquisition testing: Test systems with limited resources (file handles, ports)</li>
      * </ul>
      *
-     * <p><b>Loop Delay Use Cases:</b>
+     * <p><b>Loop Delay Use Cases:</b></p>
      * <ul>
      *   <li>API rate limiting: Respect rate limits by adding delays between requests</li>
      *   <li>Database throttling: Prevent overwhelming database connections with continuous queries</li>
@@ -428,7 +431,7 @@ public final class Profiler {
      * Each operation's execution time is measured independently, excluding delay periods. Because worker
      * threads overlap, total duration depends on the staggered starts and the slowest worker; it is not the
      * sum of every thread's operation and loop-delay time. Delays are applied only between starts or iterations,
-     * never after the last one.
+     * never after the last one.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -506,6 +509,12 @@ public final class Profiler {
 
     /**
      * Runs a performance test for the specified method with the given number of threads, loops, and rounds.
+     *
+     * <p>The no-argument method is resolved by name in this order: the public method of that exact name that a
+     * normal call on {@code instance} would run (including an inherited interface {@code default} method); otherwise
+     * the first method declared by the instance's class or, most-derived first, one of its superclasses (any
+     * visibility, exact name preferred over a name differing only by case); otherwise an inherited public
+     * method whose name differs only by case.</p>
      *
      * @param instance the instance on which the method is invoked
      * @param method the name of the method to be tested
@@ -691,7 +700,7 @@ public final class Profiler {
         // It takes about 250MB memory to save 1 million test results.
         // Use long arithmetic: threadNum * loopNum can overflow int (e.g. 100 threads * 21,474,837 loops),
         // wrapping negative and silently suppressing this very warning for large runs.
-        if ((long) threadNum * loopNum > (long) IOUtil.MAX_MEMORY_IN_MB * 1000) {
+        if (!suspended && (long) threadNum * loopNum > (long) IOUtil.MAX_MEMORY_IN_MB * 1000) {
             if (IOUtil.MAX_MEMORY_IN_MB < 1024) {
                 logger.warn(
                         "Saving big number loop result in small memory may slow down the performance of target method. Consider increasing the maximum JVM memory size.");
@@ -702,9 +711,11 @@ public final class Profiler {
             }
         }
 
+        final String normalizedMethodName = String.valueOf(methodName);
+
         if (actualRoundNum == 1) {
-            return run(instance, methodName, method, invocationFactory, arguments, setUpForMethod, tearDownForMethod, setUpForLoop, tearDownForLoop, threadNum,
-                    threadDelay, loopNum, loopDelay);
+            return run(instance, normalizedMethodName, method, invocationFactory, arguments, setUpForMethod, tearDownForMethod, setUpForLoop, tearDownForLoop,
+                    threadNum, threadDelay, loopNum, loopDelay);
         } else {
             MultiLoopsStatistics result = null;
             final int roundsToRun = suspended ? 1 : actualRoundNum;
@@ -715,8 +726,8 @@ public final class Profiler {
                     result = null; //NOSONAR
                 }
 
-                result = run(instance, methodName, method, invocationFactory, arguments, setUpForMethod, tearDownForMethod, setUpForLoop, tearDownForLoop,
-                        threadNum, threadDelay, loopNum, loopDelay);
+                result = run(instance, normalizedMethodName, method, invocationFactory, arguments, setUpForMethod, tearDownForMethod, setUpForLoop,
+                        tearDownForLoop, threadNum, threadDelay, loopNum, loopDelay);
             }
 
             return result;
@@ -728,7 +739,6 @@ public final class Profiler {
      * @throws IllegalArgumentException if the reflective method is null and no invocation factory is supplied
      * @throws UncheckedInterruptedException if the calling thread is interrupted during the preparation delay, an inter-thread delay, or while awaiting workers
      */
-    @SuppressWarnings("deprecation")
     private static MultiLoopsStatistics run(final Object instance, final String methodName, final Method method, final InvocationFactory invocationFactory,
             final List<?> arguments, final Method setUpForMethod, final Method tearDownForMethod, final Method setUpForLoop, final Method tearDownForLoop,
             final int threadNum, final long threadDelay, final int loopNum, final long loopDelay)
@@ -739,13 +749,17 @@ public final class Profiler {
             invocationFactoryToUse = invocationFactory;
         } else {
             N.checkArgNotNull(method, cs.method);
-
-            if (!method.isAccessible()) {
-                ClassUtil.setAccessibleQuietly(method, true);
-            }
+            setAccessibleIfNeeded(method);
 
             invocationFactoryToUse = reflectiveInvocation(instance, method);
         }
+
+        // Bug fix: only the profiled method used to be made accessible, so a private (or otherwise inaccessible)
+        // setup/teardown hook failed with IllegalAccessException when invoked. The hooks are now made accessible too.
+        setAccessibleIfNeeded(setUpForMethod);
+        setAccessibleIfNeeded(tearDownForMethod);
+        setAccessibleIfNeeded(setUpForLoop);
+        setAccessibleIfNeeded(tearDownForLoop);
 
         gc();
 
@@ -770,16 +784,19 @@ public final class Profiler {
         boolean completed = false;
 
         try {
-            // MXBean mxBean = new MXBean();
-            final List<LoopStatistics> loopStatisticsList = Collections.synchronizedList(new ArrayList<>());
+            @SuppressWarnings("unchecked")
+            final List<LoopStatistics>[] perThreadResults = new List[actualThreadNum];
+            final int perThreadInitialCapacity = Math.min(actualLoopNum, 65_536);
             final PrintStream ps = System.out; //NOSONAR
             final long startTimeInMillis = System.currentTimeMillis();
             final long startTimeInNano = System.nanoTime();
 
             for (int threadIndex = 0; threadIndex < actualThreadNum; threadIndex++) {
+                final List<LoopStatistics> threadLoopStatisticsList = new ArrayList<>(perThreadInitialCapacity);
+                perThreadResults[threadIndex] = threadLoopStatisticsList;
                 final Object arg = (N.isEmpty(arguments)) ? null : ((arguments.size() == 1) ? arguments.get(0) : arguments.get(threadIndex));
                 asyncExecutor.execute(() -> runLoops(instance, methodName, invocationFactoryToUse, invocationFactory == null, arg, setUpForMethod,
-                        tearDownForMethod, setUpForLoop, tearDownForLoop, actualLoopNum, loopDelay, cancelled, loopStatisticsList, ps));
+                        tearDownForMethod, setUpForLoop, tearDownForLoop, actualLoopNum, loopDelay, cancelled, threadLoopStatisticsList, ps));
 
                 if (threadIndex + 1 < actualThreadNum) {
                     sleep(threadDelay);
@@ -800,6 +817,22 @@ public final class Profiler {
 
             final long endTimeInNano = System.nanoTime();
             final long endTimeInMillis = System.currentTimeMillis();
+
+            final List<LoopStatistics> loopStatisticsList;
+            if (actualThreadNum == 1) {
+                loopStatisticsList = perThreadResults[0];
+            } else {
+                int totalSize = 0;
+                for (final List<LoopStatistics> threadResults : perThreadResults) {
+                    totalSize += threadResults.size();
+                }
+
+                loopStatisticsList = new ArrayList<>(totalSize);
+                for (final List<LoopStatistics> threadResults : perThreadResults) {
+                    loopStatisticsList.addAll(threadResults);
+                }
+            }
+
             completed = true;
             return new MultiLoopsStatistics(startTimeInMillis, endTimeInMillis, startTimeInNano, endTimeInNano, actualThreadNum, loopStatisticsList);
         } finally {
@@ -954,20 +987,79 @@ public final class Profiler {
     }
 
     /**
+     * Marks the given {@code method} accessible when it is non-{@code null} and not already accessible,
+     * suppressing any accessibility failure.
+     *
+     * @param method the method to make accessible; ignored if {@code null}
+     */
+    @SuppressWarnings("deprecation")
+    private static void setAccessibleIfNeeded(final Method method) {
+        if (method != null && !method.isAccessible()) {
+            ClassUtil.setAccessibleQuietly(method, true);
+        }
+    }
+
+    /**
      * Performs getMethod using the configured resource or operation.
      * @throws IllegalArgumentException if {@code instance} or {@code methodName} is {@code null}, or if no method with the specified name can be found
      */
-    @SuppressWarnings("deprecation")
     private static Method getMethod(final Object instance, final String methodName) throws IllegalArgumentException {
         N.checkArgNotNull(instance, cs.instance);
         N.checkArgNotNull(methodName, cs.methodName);
 
-        final Method method = ClassUtil.getDeclaredMethod(instance.getClass(), methodName);
+        final Class<?> instanceClass = instance.getClass();
+        Method method = null;
+
+        // Bug fix: only the methods DECLARED by instance.getClass() used to be searched, so a method the instance
+        // merely inherits as an interface default method was rejected with "No method found by name" (see below for
+        // methods inherited from a superclass). The public no-argument method of that exact name is now resolved
+        // first: it is the method a normal (virtual) call on the instance runs, wherever it is declared.
+        // It must be resolved BEFORE the declared-method walk: when a superclass declares a private method of the
+        // same name beside an interface default method, the walk alone would pick that private method, which no
+        // virtual call on the instance reaches.
+        try {
+            method = instanceClass.getMethod(methodName);
+        } catch (final NoSuchMethodException e) {
+            // ignore: no public method by that exact name. Fall back to the declared-method walk.
+        }
+
+        // Walk up the superclass chain: ClassUtil.getDeclaredMethod only sees methods DECLARED by the given class,
+        // and only instance.getClass() used to be searched, so an inherited method was rejected with
+        // "No method found by name". An exact-name match in a superclass takes precedence over a case-insensitive
+        // match in a subclass, while the most-derived declaration still wins within each precedence level.
+        Method caseInsensitiveMatch = null;
+        for (Class<?> cls = instanceClass; method == null && cls != null; cls = cls.getSuperclass()) {
+            final Method candidate = ClassUtil.getDeclaredMethod(cls, methodName);
+            if (candidate != null) {
+                if (candidate.getName().equals(methodName)) {
+                    method = candidate;
+                } else if (caseInsensitiveMatch == null) {
+                    caseInsensitiveMatch = candidate;
+                }
+            }
+        }
+
+        if (method == null) {
+            method = caseInsensitiveMatch;
+        }
+
+        if (method == null) {
+            // Last resort, same case-insensitive rule ClassUtil.getDeclaredMethod applies to declared methods:
+            // an inherited interface method whose name differs only by case.
+            for (final Method m : instanceClass.getMethods()) {
+                if (m.getParameterCount() == 0 && m.getName().equalsIgnoreCase(methodName)
+                        && (method == null || (method.isBridge() && !m.isBridge()) || (method.isBridge() == m.isBridge()
+                                && !m.getReturnType().equals(method.getReturnType()) && method.getReturnType().isAssignableFrom(m.getReturnType())))) {
+                    method = m;
+                }
+            }
+        }
+
         if (method == null) {
             throw new IllegalArgumentException("No method found by name: " + methodName);
-        } else if (!method.isAccessible()) {
-            ClassUtil.setAccessibleQuietly(method, true);
         }
+
+        setAccessibleIfNeeded(method);
         return method;
     }
 
@@ -1027,7 +1119,7 @@ public final class Profiler {
      * overhead of comprehensive performance testing. Call {@link #resume()} to restore normal operation.
      *
      * <p><b>Suspension Behavior:</b>
-     * When the profiler is suspended:
+     * When the profiler is suspended:</p>
      * <ul>
      *   <li>All tests execute with exactly 1 thread, 1 loop, and 1 round</li>
      *   <li>Thread delays and loop delays are completely bypassed</li>
@@ -1036,7 +1128,7 @@ public final class Profiler {
      *   <li>Statistical analysis still occurs but with minimal data</li>
      * </ul>
      *
-     * <p><b>Primary Use Cases:</b>
+     * <p><b>Primary Use Cases:</b></p>
      * <ul>
      *   <li><b>Development Debugging:</b> Quickly verify that profiled code executes without errors</li>
      *   <li><b>Integration Testing:</b> Test profiler integration without long-running performance tests</li>
@@ -1045,7 +1137,7 @@ public final class Profiler {
      *   <li><b>Exception Testing:</b> Verify error handling in profiled code without waiting</li>
      * </ul>
      *
-     * <p><b>Important Considerations:</b>
+     * <p><b>Important Considerations:</b></p>
      * <ul>
      *   <li>Suspension is a global state affecting all profiler operations across all threads</li>
      *   <li>Statistics from suspended runs are NOT representative of actual performance</li>
@@ -1054,7 +1146,7 @@ public final class Profiler {
      *   <li>This is a volatile variable, so changes are immediately visible across threads</li>
      * </ul>
      *
-     * <p><b>Best Practices:</b>
+     * <p><b>Best Practices:</b></p>
      * <ul>
      *   <li>Use try-finally blocks to ensure the profiler is resumed after debugging sessions</li>
      *   <li>Never leave the profiler suspended in production environments</li>
@@ -1719,9 +1811,25 @@ public final class Profiler {
         public List<String> getMethodNameList() throws NullPointerException {
             final List<String> result = new ArrayList<>();
             if (methodStatisticsList != null) {
+                String firstName = null;
+                boolean hasFirst = false;
+                Set<String> seen = null;
+
                 for (final MethodStatistics methodStatistics : methodStatisticsList) {
-                    if (!result.contains(methodStatistics.getMethodName())) {
-                        result.add(methodStatistics.getMethodName());
+                    final String methodName = methodStatistics.getMethodName();
+                    if (!hasFirst) {
+                        firstName = methodName;
+                        hasFirst = true;
+                        result.add(methodName);
+                    } else if (seen == null) {
+                        if (!Objects.equals(firstName, methodName)) {
+                            seen = new HashSet<>();
+                            seen.add(firstName);
+                            seen.add(methodName);
+                            result.add(methodName);
+                        }
+                    } else if (seen.add(methodName)) {
+                        result.add(methodName);
                     }
                 }
             }
@@ -1762,15 +1870,24 @@ public final class Profiler {
 
         /**
          * {@inheritDoc}
-         * <p>Among all executions recorded in this single loop, returns the one with the largest elapsed time.</p>
-         * @throws NullPointerException if the stored method-statistics list contains a {@code null} entry after a non-null entry
+         * <p>Among all executions recorded in this single loop, returns the one with the largest elapsed time.
+         * An execution whose elapsed time is {@code NaN} is ignored, as if it had not been recorded.</p>
+         * @throws NullPointerException if the stored method-statistics list contains a {@code null} entry
          */
         @Override
         public MethodStatistics getMaxElapsedTimeMethod() throws NullPointerException {
             MethodStatistics result = null;
             if (methodStatisticsList != null) {
                 for (final MethodStatistics methodStatistics : methodStatisticsList) {
-                    if ((result == null) || (methodStatistics.getElapsedTimeInMillis() > result.getElapsedTimeInMillis())) {
+                    // Bug fix: the first entry used to win unconditionally, so a NaN elapsed time was returned when it
+                    // came first ([NaN, 5] -> NaN entry) but lost when it came later ([5, NaN] -> 5 entry). A NaN entry is
+                    // now ignored in every position (an all-NaN list returns null). Once `result` is set it is not NaN,
+                    // and `NaN > x` is false, so only the first-entry case needs the explicit check.
+                    if (result == null) {
+                        if (!Double.isNaN(methodStatistics.getElapsedTimeInMillis())) {
+                            result = methodStatistics;
+                        }
+                    } else if (methodStatistics.getElapsedTimeInMillis() > result.getElapsedTimeInMillis()) {
                         result = methodStatistics;
                     }
                 }
@@ -1780,15 +1897,22 @@ public final class Profiler {
 
         /**
          * {@inheritDoc}
-         * <p>Among all executions recorded in this single loop, returns the one with the smallest elapsed time.</p>
-         * @throws NullPointerException if the stored method-statistics list contains a {@code null} entry after a non-null entry
+         * <p>Among all executions recorded in this single loop, returns the one with the smallest elapsed time.
+         * An execution whose elapsed time is {@code NaN} is ignored, as if it had not been recorded.</p>
+         * @throws NullPointerException if the stored method-statistics list contains a {@code null} entry
          */
         @Override
         public MethodStatistics getMinElapsedTimeMethod() throws NullPointerException {
             MethodStatistics result = null;
             if (methodStatisticsList != null) {
                 for (final MethodStatistics methodStatistics : methodStatisticsList) {
-                    if ((result == null) || (methodStatistics.getElapsedTimeInMillis() < result.getElapsedTimeInMillis())) {
+                    // Bug fix: see getMaxElapsedTimeMethod - a leading NaN entry used to win ([NaN, 5] -> NaN entry,
+                    // [5, NaN] -> 5 entry); a NaN entry is now ignored in every position.
+                    if (result == null) {
+                        if (!Double.isNaN(methodStatistics.getElapsedTimeInMillis())) {
+                            result = methodStatistics;
+                        }
+                    } else if (methodStatistics.getElapsedTimeInMillis() < result.getElapsedTimeInMillis()) {
                         result = methodStatistics;
                     }
                 }
@@ -1798,6 +1922,8 @@ public final class Profiler {
 
         /**
          * Gets the method total elapsed time in millis.
+         *
+         * <p>An execution whose elapsed time is {@code NaN} is ignored, as if it had not been recorded.</p>
          *
          * @param methodName the name of the method
          * @return the total elapsed time in milliseconds
@@ -1809,7 +1935,12 @@ public final class Profiler {
             if (methodStatisticsList != null) {
                 for (final MethodStatistics methodStatistics : methodStatisticsList) {
                     if (methodStatistics.getMethodName().equals(methodName)) {
-                        result += methodStatistics.getElapsedTimeInMillis();
+                        final double elapsedTime = methodStatistics.getElapsedTimeInMillis();
+
+                        // Bug fix: a NaN elapsed time made the total NaN; it is ignored, as the min/max getters ignore it.
+                        if (!Double.isNaN(elapsedTime)) {
+                            result += elapsedTime;
+                        }
                     }
                 }
             }
@@ -1819,31 +1950,49 @@ public final class Profiler {
         /**
          * Gets the method max elapsed time in millis.
          *
+         * <p>An execution whose elapsed time is {@code NaN} is ignored, as if it had not been recorded.</p>
+         *
          * @param methodName the name of the method
          * @return the maximum elapsed time in milliseconds, or {@code 0} if the method was never executed
          * @throws NullPointerException if the stored statistics list contains a {@code null} element
          */
         @Override
         public double getMethodMaxElapsedTimeInMillis(final String methodName) throws NullPointerException {
-            double result = -Double.MAX_VALUE;
-            boolean found = false;
+            final double result = methodMaxElapsedTimeOrNaN(methodName);
+            // Seeding with 0 made a recorded but negative elapsed time indistinguishable from "never executed", so the
+            // ways of asking for the maximum (this method, getMaxElapsedTimeMethod(), and the report's `max time`
+            // column) disagreed for hand-assembled statistics; NaN is the "nothing recorded" marker instead.
+            return Double.isNaN(result) ? 0 : result;
+        }
+
+        /**
+         * Returns the largest non-{@code NaN} elapsed time recorded for {@code methodName}, or {@code NaN} if there is none.
+         *
+         * @param methodName the name of the method
+         * @return the maximum elapsed time in milliseconds, or {@code NaN} if no non-{@code NaN} execution was recorded
+         */
+        private double methodMaxElapsedTimeOrNaN(final String methodName) {
+            double result = Double.NaN;
             if (methodStatisticsList != null) {
                 for (final MethodStatistics methodStatistics : methodStatisticsList) {
-                    if (methodStatistics.getMethodName().equals(methodName) && (!found || methodStatistics.getElapsedTimeInMillis() > result)) {
-                        result = methodStatistics.getElapsedTimeInMillis();
-                        found = true;
+                    if (methodStatistics.getMethodName().equals(methodName)) {
+                        final double elapsedTime = methodStatistics.getElapsedTimeInMillis();
+                        // Bug fix: the first matching entry used to win unconditionally, so a NaN elapsed time was
+                        // reported when it came first ([NaN, 5] -> NaN) but lost when it came later ([5, NaN] -> 5).
+                        // A NaN elapsed time is now ignored in every position ([NaN] alone -> "never executed").
+                        if (!Double.isNaN(elapsedTime) && (Double.isNaN(result) || elapsedTime > result)) {
+                            result = elapsedTime;
+                        }
                     }
                 }
             }
-            // The `found` flag mirrors getMethodMinElapsedTimeInMillis: seeding with 0 made a recorded but
-            // negative elapsed time indistinguishable from "never executed", so the four ways of asking for
-            // the maximum (this method, getMaxElapsedTimeMethod(), and the report's `max time` column)
-            // disagreed for hand-assembled statistics.
-            return found ? result : 0;
+            return result;
         }
 
         /**
          * Gets the method min elapsed time in millis.
+         *
+         * <p>An execution whose elapsed time is {@code NaN} is ignored, as if it had not been recorded.</p>
          *
          * @param methodName the name of the method
          * @return the minimum elapsed time in milliseconds, or {@code 0} if the method was never executed
@@ -1851,21 +2000,41 @@ public final class Profiler {
          */
         @Override
         public double getMethodMinElapsedTimeInMillis(final String methodName) throws NullPointerException {
-            double result = Double.MAX_VALUE;
-            boolean found = false;
+            final double result = methodMinElapsedTimeOrNaN(methodName);
+            return Double.isNaN(result) ? 0 : result;
+        }
+
+        /**
+         * Returns the smallest non-{@code NaN} elapsed time recorded for {@code methodName}, or {@code NaN} if there is none.
+         *
+         * @param methodName the name of the method
+         * @return the minimum elapsed time in milliseconds, or {@code NaN} if no non-{@code NaN} execution was recorded
+         */
+        private double methodMinElapsedTimeOrNaN(final String methodName) {
+            double result = Double.NaN;
             if (methodStatisticsList != null) {
                 for (final MethodStatistics methodStatistics : methodStatisticsList) {
-                    if (methodStatistics.getMethodName().equals(methodName) && (methodStatistics.getElapsedTimeInMillis() < result)) {
-                        result = methodStatistics.getElapsedTimeInMillis();
-                        found = true;
+                    if (methodStatistics.getMethodName().equals(methodName)) {
+                        final double elapsedTime = methodStatistics.getElapsedTimeInMillis();
+                        // Bug fix: with only `elapsed < result` against a Double.MAX_VALUE seed, a recorded elapsed time of
+                        // Double.MAX_VALUE or +Infinity never compared less and the method was reported as 0 ("never
+                        // executed"); NaN as the "nothing yet" marker lets any first non-NaN value win. A NaN elapsed time
+                        // is ignored in every position ([NaN] -> 0, [NaN, 5] and [5, NaN] -> 5), as the seeded comparison
+                        // always did, rather than winning only when it came first.
+                        if (!Double.isNaN(elapsedTime) && (Double.isNaN(result) || elapsedTime < result)) {
+                            result = elapsedTime;
+                        }
                     }
                 }
             }
-            return found ? result : 0;
+            return result;
         }
 
         /**
          * Gets the method average elapsed time in millis.
+         *
+         * <p>An execution whose elapsed time is {@code NaN} is ignored, as if it had not been recorded: the average is
+         * taken over the other executions, and is {@code 0} if there are none.</p>
          *
          * @param methodName the name of the method
          * @return the average elapsed time in milliseconds
@@ -1875,20 +2044,28 @@ public final class Profiler {
         public double getMethodAverageElapsedTimeInMillis(final String methodName) throws NullPointerException {
             double totalTime = 0;
             int methodNum = 0;
+
             if (methodStatisticsList != null) {
                 for (final MethodStatistics methodStatistics : methodStatisticsList) {
                     if (methodStatistics.getMethodName().equals(methodName)) {
-                        totalTime += methodStatistics.getElapsedTimeInMillis();
-                        methodNum++;
+                        final double elapsedTime = methodStatistics.getElapsedTimeInMillis();
+
+                        // Bug fix: a NaN elapsed time made the average NaN; it now counts as not recorded, in the sum and the count.
+                        if (!Double.isNaN(elapsedTime)) {
+                            totalTime += elapsedTime;
+                            methodNum++;
+                        }
                     }
                 }
             }
-            return (methodNum > 0) ? (totalTime / methodNum) : totalTime;
+
+            return (methodNum > 0) ? (totalTime / methodNum) : 0;
         }
 
         /**
          * {@inheritDoc}
-         * <p>Sums the elapsed time of every method execution recorded in this single loop.</p>
+         * <p>Sums the elapsed time of every method execution recorded in this single loop. An execution whose elapsed
+         * time is {@code NaN} is ignored, as if it had not been recorded.</p>
          * @throws NullPointerException if the stored statistics list contains a {@code null} element
          */
         @Override
@@ -1896,7 +2073,12 @@ public final class Profiler {
             double result = 0;
             if (methodStatisticsList != null) {
                 for (final MethodStatistics methodStatistics : methodStatisticsList) {
-                    result += methodStatistics.getElapsedTimeInMillis();
+                    final double elapsedTime = methodStatistics.getElapsedTimeInMillis();
+
+                    // Bug fix: a NaN elapsed time made the total NaN; it is ignored, as the min/max getters ignore it.
+                    if (!Double.isNaN(elapsedTime)) {
+                        result += elapsedTime;
+                    }
                 }
             }
             return result;
@@ -1926,12 +2108,14 @@ public final class Profiler {
          */
         @Override
         public List<MethodStatistics> getMethodStatisticsList(final String methodName) throws NullPointerException {
-            final List<MethodStatistics> result = new ArrayList<>(getMethodInvocationCount(methodName));
-            if (methodStatisticsList != null) {
-                for (final MethodStatistics methodStatistics : methodStatisticsList) {
-                    if (methodStatistics.getMethodName().equals(methodName)) {
-                        result.add(methodStatistics);
-                    }
+            if (N.isEmpty(methodStatisticsList)) {
+                return new ArrayList<>();
+            }
+
+            final List<MethodStatistics> result = new ArrayList<>(Math.min(methodStatisticsList.size(), 8));
+            for (final MethodStatistics methodStatistics : methodStatisticsList) {
+                if (methodStatistics.getMethodName().equals(methodName)) {
+                    result.add(methodStatistics);
                 }
             }
             return result;
@@ -2087,11 +2271,48 @@ public final class Profiler {
         @Override
         public List<String> getMethodNameList() throws NullPointerException {
             final List<String> result = new ArrayList<>();
+            String firstName = null;
+            boolean hasFirst = false;
+            Set<String> seen = null;
 
             for (final LoopStatistics loopStatistics : loopStatisticsList) {
-                for (final String methodName : loopStatistics.getMethodNameList()) {
-                    if (!result.contains(methodName)) {
-                        result.add(methodName);
+                if (loopStatistics.getClass() == SingleLoopStatistics.class) {
+                    final List<MethodStatistics> msList = ((SingleLoopStatistics) loopStatistics).methodStatisticsList;
+                    if (msList != null) {
+                        for (final MethodStatistics ms : msList) {
+                            final String methodName = ms.getMethodName();
+                            if (!hasFirst) {
+                                firstName = methodName;
+                                hasFirst = true;
+                                result.add(methodName);
+                            } else if (seen == null) {
+                                if (!Objects.equals(firstName, methodName)) {
+                                    seen = new HashSet<>();
+                                    seen.add(firstName);
+                                    seen.add(methodName);
+                                    result.add(methodName);
+                                }
+                            } else if (seen.add(methodName)) {
+                                result.add(methodName);
+                            }
+                        }
+                    }
+                } else {
+                    for (final String methodName : loopStatistics.getMethodNameList()) {
+                        if (!hasFirst) {
+                            firstName = methodName;
+                            hasFirst = true;
+                            result.add(methodName);
+                        } else if (seen == null) {
+                            if (!Objects.equals(firstName, methodName)) {
+                                seen = new HashSet<>();
+                                seen.add(firstName);
+                                seen.add(methodName);
+                                result.add(methodName);
+                            }
+                        } else if (seen.add(methodName)) {
+                            result.add(methodName);
+                        }
                     }
                 }
             }
@@ -2171,11 +2392,12 @@ public final class Profiler {
         /**
          * Returns the method execution with the maximum elapsed time across all loops and threads.
          *
-         * <p>Compares each loop's own max-elapsed execution and returns the slowest among them.</p>
+         * <p>Compares each loop's own max-elapsed execution and returns the slowest among them.
+         * An execution whose elapsed time is {@code NaN} is ignored, as if it had not been recorded.</p>
          *
          * @return the {@link MethodStatistics} with the largest elapsed time,
          *         or {@code null} if no method executions have been recorded
-         * @throws NullPointerException if a stored loop-statistics entry is {@code null}, or a loop contains a null method-statistics entry after a non-null entry
+         * @throws NullPointerException if a stored loop-statistics entry is {@code null}, or a loop contains a null method-statistics entry
          */
         @Override
         public MethodStatistics getMaxElapsedTimeMethod() throws NullPointerException {
@@ -2183,7 +2405,10 @@ public final class Profiler {
 
             for (final LoopStatistics loopStatistics : loopStatisticsList) {
                 final MethodStatistics methodStatistics = loopStatistics.getMaxElapsedTimeMethod();
-                if (methodStatistics != null && ((result == null) || (methodStatistics.getElapsedTimeInMillis() > result.getElapsedTimeInMillis()))) {
+                // Bug fix: the first loop's entry used to win unconditionally, so a NaN entry (from a custom
+                // LoopStatistics) was returned only when it came first; it is now ignored in every position.
+                if (methodStatistics != null && ((result == null) ? !Double.isNaN(methodStatistics.getElapsedTimeInMillis())
+                        : (methodStatistics.getElapsedTimeInMillis() > result.getElapsedTimeInMillis()))) {
                     result = methodStatistics;
                 }
             }
@@ -2194,18 +2419,21 @@ public final class Profiler {
         /**
          * Returns the method execution with the minimum elapsed time across all loops and threads.
          *
-         * <p>Compares each loop's own min-elapsed execution and returns the fastest among them.</p>
+         * <p>Compares each loop's own min-elapsed execution and returns the fastest among them.
+         * An execution whose elapsed time is {@code NaN} is ignored, as if it had not been recorded.</p>
          *
          * @return the {@link MethodStatistics} with the smallest elapsed time,
          *         or {@code null} if no method executions have been recorded
-         * @throws NullPointerException if a stored loop-statistics entry is {@code null}, or a loop contains a null method-statistics entry after a non-null entry
+         * @throws NullPointerException if a stored loop-statistics entry is {@code null}, or a loop contains a null method-statistics entry
          */
         @Override
         public MethodStatistics getMinElapsedTimeMethod() throws NullPointerException {
             MethodStatistics result = null;
             for (final LoopStatistics loopStatistics : loopStatisticsList) {
                 final MethodStatistics methodStatistics = loopStatistics.getMinElapsedTimeMethod();
-                if (methodStatistics != null && ((result == null) || (methodStatistics.getElapsedTimeInMillis() < result.getElapsedTimeInMillis()))) {
+                // Bug fix: see getMaxElapsedTimeMethod - a NaN entry is now ignored in every position.
+                if (methodStatistics != null && ((result == null) ? !Double.isNaN(methodStatistics.getElapsedTimeInMillis())
+                        : (methodStatistics.getElapsedTimeInMillis() < result.getElapsedTimeInMillis()))) {
                     result = methodStatistics;
                 }
             }
@@ -2222,6 +2450,8 @@ public final class Profiler {
          * System.out.println("Total time spent in dataQuery: " + totalTime + " ms");
          * }</pre>
          *
+         * <p>An execution whose elapsed time is {@code NaN} is ignored, as if it had not been recorded.</p>
+         *
          * @param methodName the name of the method
          * @return the total elapsed time in milliseconds
          * @throws NullPointerException if a stored loop-statistics entry is {@code null}, or a loop contains a null method-statistics entry
@@ -2230,13 +2460,20 @@ public final class Profiler {
         public double getMethodTotalElapsedTimeInMillis(final String methodName) throws NullPointerException {
             double result = 0;
             for (final LoopStatistics loopStatistics : loopStatisticsList) {
-                result += loopStatistics.getMethodTotalElapsedTimeInMillis(methodName);
+                final double loopMethodTotalTime = loopStatistics.getMethodTotalElapsedTimeInMillis(methodName);
+
+                // Bug fix: a NaN total (only a custom LoopStatistics can still report one) made the total NaN; it is ignored.
+                if (!Double.isNaN(loopMethodTotalTime)) {
+                    result += loopMethodTotalTime;
+                }
             }
             return result;
         }
 
         /**
          * Gets the method max elapsed time in millis.
+         *
+         * <p>An execution whose elapsed time is {@code NaN} is ignored, as if it had not been recorded.</p>
          *
          * <p><b>Usage Example:</b></p>
          * <pre>{@code
@@ -2251,24 +2488,41 @@ public final class Profiler {
          */
         @Override
         public double getMethodMaxElapsedTimeInMillis(final String methodName) throws NullPointerException {
-            double result = -Double.MAX_VALUE;
-            boolean found = false;
-            for (final LoopStatistics loopStatistics : loopStatisticsList) {
-                if (loopStatistics.getMethodInvocationCount(methodName) > 0) {
-                    final double loopMethodMaxTime = loopStatistics.getMethodMaxElapsedTimeInMillis(methodName);
+            final double result = methodMaxElapsedTimeOrNaN(methodName);
+            // See the SingleLoopStatistics sibling: seeding with 0 hid a recorded but negative elapsed time.
+            return Double.isNaN(result) ? 0 : result;
+        }
 
-                    if (!found || loopMethodMaxTime > result) {
-                        result = loopMethodMaxTime;
-                        found = true;
-                    }
+        private double methodMaxElapsedTimeOrNaN(final String methodName) throws NullPointerException {
+            double result = Double.NaN;
+            for (final LoopStatistics loopStatistics : loopStatisticsList) {
+                final double loopMethodMaxTime;
+
+                // Bug fix: the first loop that recorded the method used to win unconditionally, so a loop maximum of NaN
+                // (from a custom LoopStatistics) was reported when it came first but lost when it came later. A NaN is
+                // now ignored in every position. Built-in loops (including nested MultiLoopsStatistics) are asked for their
+                // NaN-marked maximum directly, so a loop holding only NaN elapsed times counts as absent instead of contributing 0.
+                if (loopStatistics.getClass() == SingleLoopStatistics.class) {
+                    loopMethodMaxTime = ((SingleLoopStatistics) loopStatistics).methodMaxElapsedTimeOrNaN(methodName);
+                } else if (loopStatistics.getClass() == MultiLoopsStatistics.class) {
+                    loopMethodMaxTime = ((MultiLoopsStatistics) loopStatistics).methodMaxElapsedTimeOrNaN(methodName);
+                } else if (loopStatistics.getMethodInvocationCount(methodName) > 0) {
+                    loopMethodMaxTime = loopStatistics.getMethodMaxElapsedTimeInMillis(methodName);
+                } else {
+                    continue;
+                }
+
+                if (!Double.isNaN(loopMethodMaxTime) && (Double.isNaN(result) || loopMethodMaxTime > result)) {
+                    result = loopMethodMaxTime;
                 }
             }
-            // See the SingleLoopStatistics sibling: seeding with 0 hid a recorded but negative elapsed time.
-            return found ? result : 0;
+            return result;
         }
 
         /**
          * Gets the method min elapsed time in millis.
+         *
+         * <p>An execution whose elapsed time is {@code NaN} is ignored, as if it had not been recorded.</p>
          *
          * <p><b>Usage Example:</b></p>
          * <pre>{@code
@@ -2283,19 +2537,35 @@ public final class Profiler {
          */
         @Override
         public double getMethodMinElapsedTimeInMillis(final String methodName) throws NullPointerException {
-            double result = Double.MAX_VALUE;
-            boolean found = false;
-            for (final LoopStatistics loopStatistics : loopStatisticsList) {
-                if (loopStatistics.getMethodInvocationCount(methodName) > 0) {
-                    final double loopMethodMinTime = loopStatistics.getMethodMinElapsedTimeInMillis(methodName);
+            final double result = methodMinElapsedTimeOrNaN(methodName);
+            return Double.isNaN(result) ? 0 : result;
+        }
 
-                    if (loopMethodMinTime < result) {
-                        result = loopMethodMinTime;
-                        found = true;
-                    }
+        private double methodMinElapsedTimeOrNaN(final String methodName) throws NullPointerException {
+            double result = Double.NaN;
+            for (final LoopStatistics loopStatistics : loopStatisticsList) {
+                final double loopMethodMinTime;
+
+                // Bug fix: see the SingleLoopStatistics sibling. Against the old Double.MAX_VALUE seed a loop minimum of
+                // Double.MAX_VALUE or +Infinity never compared less and the method was reported as 0. NaN (the "nothing
+                // yet" marker) lets any first non-NaN loop minimum win, and a NaN loop minimum is ignored in every
+                // position. Built-in loops (including nested MultiLoopsStatistics) are asked for their NaN-marked minimum
+                // directly, so a loop holding only NaN elapsed times counts as absent instead of contributing 0.
+                if (loopStatistics.getClass() == SingleLoopStatistics.class) {
+                    loopMethodMinTime = ((SingleLoopStatistics) loopStatistics).methodMinElapsedTimeOrNaN(methodName);
+                } else if (loopStatistics.getClass() == MultiLoopsStatistics.class) {
+                    loopMethodMinTime = ((MultiLoopsStatistics) loopStatistics).methodMinElapsedTimeOrNaN(methodName);
+                } else if (loopStatistics.getMethodInvocationCount(methodName) > 0) {
+                    loopMethodMinTime = loopStatistics.getMethodMinElapsedTimeInMillis(methodName);
+                } else {
+                    continue;
+                }
+
+                if (!Double.isNaN(loopMethodMinTime) && (Double.isNaN(result) || loopMethodMinTime < result)) {
+                    result = loopMethodMinTime;
                 }
             }
-            return found ? result : 0;
+            return result;
         }
 
         /**
@@ -2314,16 +2584,44 @@ public final class Profiler {
          */
         @Override
         public double getMethodAverageElapsedTimeInMillis(final String methodName) throws NullPointerException {
-            double totalTime = 0;
+            final double[] totalTime = new double[1];
             // Review 2026-10-17: Combined loop counts can exceed int even when each loop's count fits.
+            final long methodNum = accumulateMethodTimeAndCount(methodName, totalTime);
+            return (methodNum > 0) ? (totalTime[0] / methodNum) : 0;
+        }
+
+        private long accumulateMethodTimeAndCount(final String methodName, final double[] totalTime) throws NullPointerException {
             long methodNum = 0;
             for (final LoopStatistics loopStatistics : loopStatisticsList) {
-                final double loopMethodTotalTime = loopStatistics.getMethodTotalElapsedTimeInMillis(methodName);
-                final int loopMethodSize = loopStatistics.getMethodInvocationCount(methodName);
-                totalTime += loopMethodTotalTime;
-                methodNum += loopMethodSize;
+                if (loopStatistics.getClass() == SingleLoopStatistics.class) {
+                    final List<MethodStatistics> msList = ((SingleLoopStatistics) loopStatistics).methodStatisticsList;
+                    if (msList != null) {
+                        for (final MethodStatistics ms : msList) {
+                            if (ms.getMethodName().equals(methodName)) {
+                                final double elapsedTime = ms.getElapsedTimeInMillis();
+                                if (!Double.isNaN(elapsedTime)) {
+                                    totalTime[0] += elapsedTime;
+                                    methodNum++;
+                                }
+                            }
+                        }
+                    }
+                } else if (loopStatistics.getClass() == MultiLoopsStatistics.class) {
+                    methodNum += ((MultiLoopsStatistics) loopStatistics).accumulateMethodTimeAndCount(methodName, totalTime);
+                } else {
+                    final double loopMethodTotalTime = loopStatistics.getMethodTotalElapsedTimeInMillis(methodName);
+
+                    // Bug fix: a NaN elapsed time made the average NaN. It now counts as not recorded: built-in loops
+                    // exclude it from their total and count; a custom loop reporting a NaN total is skipped as a whole.
+                    if (Double.isNaN(loopMethodTotalTime)) {
+                        continue;
+                    }
+
+                    totalTime[0] += loopMethodTotalTime;
+                    methodNum += loopStatistics.getMethodInvocationCount(methodName);
+                }
             }
-            return (methodNum > 0) ? (totalTime / methodNum) : totalTime;
+            return methodNum;
         }
 
         /**
@@ -2332,6 +2630,9 @@ public final class Profiler {
          * <p>This is the sum of each loop's {@link LoopStatistics#getTotalElapsedTimeInMillis()},
          * not wall-clock time for the overall test (which may overlap concurrent threads).</p>
          *
+         * <p>An execution whose elapsed time is {@code NaN} is ignored, as if it had not been recorded; so is a loop
+         * whose own total is {@code NaN}.</p>
+         *
          * @return the summed elapsed time in milliseconds, or {@code 0} if nothing was recorded
          * @throws NullPointerException if a stored loop-statistics entry is {@code null}, or a loop contains a null method-statistics entry
          */
@@ -2339,25 +2640,32 @@ public final class Profiler {
         public double getTotalElapsedTimeInMillis() throws NullPointerException {
             double result = 0;
             for (final LoopStatistics loopStatistics : loopStatisticsList) {
-                result += loopStatistics.getTotalElapsedTimeInMillis();
+                final double loopTotalTime = loopStatistics.getTotalElapsedTimeInMillis();
+
+                // Bug fix: a NaN total (only a custom LoopStatistics can still report one) made the grand total NaN; it is ignored.
+                if (!Double.isNaN(loopTotalTime)) {
+                    result += loopTotalTime;
+                }
             }
             return result;
         }
 
         /**
          * Gets the number of times the specified method was invoked across all loops and threads.
+         * If the combined count across loops exceeds {@code int} bounds, the returned value saturates
+         * at {@link Integer#MAX_VALUE} (or {@link Integer#MIN_VALUE}).
          *
          * @param methodName the name of the method
-         * @return the total invocation count, or {@code 0} if the method was never executed
+         * @return the total invocation count (saturated to {@code int} bounds), or {@code 0} if the method was never executed
          * @throws NullPointerException if a stored loop-statistics entry is {@code null}, or a loop contains a null method-statistics entry
          */
         @Override
         public int getMethodInvocationCount(final String methodName) throws NullPointerException {
-            int result = 0;
+            long result = 0;
             for (final LoopStatistics loopStatistics : loopStatisticsList) {
                 result += loopStatistics.getMethodInvocationCount(methodName);
             }
-            return result;
+            return result > Integer.MAX_VALUE ? Integer.MAX_VALUE : (result < Integer.MIN_VALUE ? Integer.MIN_VALUE : (int) result);
         }
 
         /**
@@ -2372,11 +2680,22 @@ public final class Profiler {
          */
         @Override
         public List<MethodStatistics> getMethodStatisticsList(final String methodName) throws NullPointerException {
-            final List<MethodStatistics> methodStatisticsList = new ArrayList<>(getMethodInvocationCount(methodName));
+            final List<MethodStatistics> result = new ArrayList<>(Math.min(loopStatisticsList.size(), 65_536));
             for (final LoopStatistics loopStatistics : loopStatisticsList) {
-                methodStatisticsList.addAll(loopStatistics.getMethodStatisticsList(methodName));
+                if (loopStatistics.getClass() == SingleLoopStatistics.class) {
+                    final List<MethodStatistics> msList = ((SingleLoopStatistics) loopStatistics).methodStatisticsList;
+                    if (msList != null) {
+                        for (final MethodStatistics ms : msList) {
+                            if (ms.getMethodName().equals(methodName)) {
+                                result.add(ms);
+                            }
+                        }
+                    }
+                } else {
+                    result.addAll(loopStatistics.getMethodStatisticsList(methodName));
+                }
             }
-            return methodStatisticsList;
+            return result;
         }
 
         /**
@@ -2393,7 +2712,18 @@ public final class Profiler {
         public List<MethodStatistics> getFailedMethodStatisticsList(final String methodName) throws NullPointerException {
             final List<MethodStatistics> result = new ArrayList<>();
             for (final LoopStatistics loopStatistics : loopStatisticsList) {
-                result.addAll(loopStatistics.getFailedMethodStatisticsList(methodName));
+                if (loopStatistics.getClass() == SingleLoopStatistics.class) {
+                    final List<MethodStatistics> msList = ((SingleLoopStatistics) loopStatistics).methodStatisticsList;
+                    if (msList != null) {
+                        for (final MethodStatistics ms : msList) {
+                            if (ms.isFailed() && ms.getMethodName().equals(methodName)) {
+                                result.add(ms);
+                            }
+                        }
+                    }
+                } else {
+                    result.addAll(loopStatistics.getFailedMethodStatisticsList(methodName));
+                }
             }
             return result;
         }
@@ -2411,7 +2741,18 @@ public final class Profiler {
         public List<MethodStatistics> getAllFailedMethodStatisticsList() throws NullPointerException {
             final List<MethodStatistics> result = new ArrayList<>();
             for (final LoopStatistics loopStatistics : loopStatisticsList) {
-                result.addAll(loopStatistics.getAllFailedMethodStatisticsList());
+                if (loopStatistics.getClass() == SingleLoopStatistics.class) {
+                    final List<MethodStatistics> msList = ((SingleLoopStatistics) loopStatistics).methodStatisticsList;
+                    if (msList != null) {
+                        for (final MethodStatistics ms : msList) {
+                            if (ms.isFailed()) {
+                                result.add(ms);
+                            }
+                        }
+                    }
+                } else {
+                    result.addAll(loopStatistics.getAllFailedMethodStatisticsList());
+                }
             }
             return result;
         }
@@ -2440,35 +2781,44 @@ public final class Profiler {
         }
 
         /**
-         * Summarizes one method's invocations. {@code methodStatisticsList} is sorted in place - descending by
-         * elapsed time - so that {@code percentile p} is the value at index {@code size * p}, i.e. the time
-         * that {@code p} of the invocations met or exceeded. Callers pass a freshly built list.
+         * Summarizes one method's invocations. Non-{@code NaN} elapsed times are extracted into a primitive
+         * array and sorted so that {@code percentile p} is the value at descending index {@code count * p},
+         * i.e. the time that {@code p} of the invocations met or exceeded.
          *
          * @param methodName the method whose average elapsed time is read back from the recorded statistics
-         * @param methodStatisticsList every recorded invocation of {@code methodName}; sorted IN PLACE. An
-         *        empty list summarizes to all zeros instead of throwing
+         * @param methodStatisticsList every recorded invocation of {@code methodName}; invocations with a {@code NaN}
+         *        elapsed time are ignored. A list with no other entries summarizes to all zeros instead of throwing
          * @return the average, fastest and slowest elapsed times plus the {@link #PERCENTILES} cut-offs
          */
         private MethodSummary summarize(final String methodName, final List<MethodStatistics> methodStatisticsList) {
-            methodStatisticsList.sort((o1, o2) -> Double.compare(o2.getElapsedTimeInMillis(), o1.getElapsedTimeInMillis()));
+            final int rawSize = methodStatisticsList.size();
+            final double[] times = new double[rawSize];
+            int count = 0;
 
-            final int size = methodStatisticsList.size();
+            for (int i = 0; i < rawSize; i++) {
+                final double elapsedTime = methodStatisticsList.get(i).getElapsedTimeInMillis();
+                // Bug fix: Double.compare sorts NaN as the largest value, so a NaN sample became the "max time" and shifted
+                // the top percentiles, while the getters ignore it. It is dropped here too, so report and getters agree.
+                if (!Double.isNaN(elapsedTime)) {
+                    times[count++] = elapsedTime;
+                }
+            }
 
-            if (size == 0) {
+            if (count == 0) {
                 // A caller-supplied LoopStatistics may name a method it holds no samples for. The indexing
-                // below would then be get(0) and get(-1) on an empty list, so every report writer would fail
-                // with a bare IndexOutOfBoundsException instead of rendering a zero row.
+                // below would otherwise fail with IndexOutOfBoundsException instead of rendering a zero row.
                 return new MethodSummary(0, 0, 0, new double[PERCENTILES.length]);
             }
+
+            Arrays.sort(times, 0, count);
 
             final double[] percentiles = new double[PERCENTILES.length];
 
             for (int i = 0; i < PERCENTILES.length; i++) {
-                percentiles[i] = methodStatisticsList.get((int) (size * PERCENTILES[i])).getElapsedTimeInMillis();
+                percentiles[i] = times[count - 1 - (int) (count * PERCENTILES[i])];
             }
 
-            return new MethodSummary(getMethodAverageElapsedTimeInMillis(methodName), methodStatisticsList.get(size - 1).getElapsedTimeInMillis(),
-                    methodStatisticsList.get(0).getElapsedTimeInMillis(), percentiles);
+            return new MethodSummary(getMethodAverageElapsedTimeInMillis(methodName), times[0], times[count - 1], percentiles);
         }
 
         /**
@@ -2479,7 +2829,7 @@ public final class Profiler {
          * @return the percentage of failed invocations, or {@code "n/a"} when nothing was recorded
          */
         private String failureRateOf(final int failedCount) {
-            final int totalCall = getTotalCall();
+            final long totalCall = getTotalCall();
 
             return totalCall <= 0 ? "n/a" : errorRateFormat.get().format((failedCount * 100D) / totalCall) + "%";
         }
@@ -2490,11 +2840,24 @@ public final class Profiler {
          * @return the total invocation count
          * @throws NullPointerException if a stored loop-statistics entry is {@code null}, or a loop contains a null method-statistics entry
          */
-        private int getTotalCall() throws NullPointerException {
-            int res = 0;
+        private long getTotalCall() throws NullPointerException {
+            long res = 0;
             for (final LoopStatistics loopStatistics : loopStatisticsList) {
-                for (final String methodName : loopStatistics.getMethodNameList()) {
-                    res += loopStatistics.getMethodInvocationCount(methodName);
+                if (loopStatistics.getClass() == SingleLoopStatistics.class) {
+                    final List<MethodStatistics> msList = ((SingleLoopStatistics) loopStatistics).methodStatisticsList;
+                    if (msList != null) {
+                        for (final MethodStatistics ms : msList) {
+                            // Fail fast with the documented NullPointerException on a null entry; an entry with a null name is still counted.
+                            Objects.requireNonNull(ms);
+                            res++;
+                        }
+                    }
+                } else if (loopStatistics.getClass() == MultiLoopsStatistics.class) {
+                    res += ((MultiLoopsStatistics) loopStatistics).getTotalCall();
+                } else {
+                    for (final String methodName : loopStatistics.getMethodNameList()) {
+                        res += loopStatistics.getMethodInvocationCount(methodName);
+                    }
                 }
             }
             return res;
@@ -2506,7 +2869,7 @@ public final class Profiler {
          * analysis, percentile distributions, and error information. The output is designed for immediate
          * human readability during development, testing, and performance analysis sessions.
          *
-         * <p>The generated report provides a complete performance analysis including:
+         * <p>The generated report provides a complete performance analysis including:</p>
          * <ul>
          *   <li><b>Test Configuration:</b> Thread count, loop iterations per thread, and timing information</li>
          *   <li><b>Time Metrics:</b> Start time, end time, and total elapsed time for the entire test</li>
@@ -2522,13 +2885,13 @@ public final class Profiler {
          * (see the interpretation below), helping identify performance outliers and distribution patterns.
          * The {@code totalElapsedTime} line is the wall-clock duration of the whole run
          * ({@link #getElapsedTimeInMillis()}), not the sum of the individual invocation times
-         * ({@link #getTotalElapsedTimeInMillis()}), which overlapping threads make larger.
+         * ({@link #getTotalElapsedTimeInMillis()}), which overlapping threads make larger.</p>
          *
          * <p><b>Percentile Interpretation:</b>
          * The percentile columns are computed from executions sorted in descending order of elapsed time
          * (slowest first). Each column header {@code X% >=} means "this fraction of executions took
          * <em>at least</em> the displayed time." In other words, higher percentages correspond to
-         * faster (shorter) elapsed times.
+         * faster (shorter) elapsed times.</p>
          * <ul>
          *   <li><b>0.01% &gt;=:</b> The worst-case tail — only the slowest 0.01% of executions were this slow or slower</li>
          *   <li><b>50% &gt;= (median):</b> Half of all executions were at least this slow (the median)</li>
@@ -2536,7 +2899,7 @@ public final class Profiler {
          *   <li><b>99.99% &gt;=:</b> Nearly every execution was at least this long (near the minimum observed time)</li>
          * </ul>
          *
-         * <p><b>Typical Use Cases:</b>
+         * <p><b>Typical Use Cases:</b></p>
          * <ul>
          *   <li>Quick performance validation during development</li>
          *   <li>Console-based performance regression testing</li>
@@ -2604,7 +2967,7 @@ public final class Profiler {
          *
          * <p>This is a convenience method that wraps the OutputStream in a PrintWriter and produces the
          * same output as {@link #writeResult(Writer)}. All performance metrics, statistical data, and error
-         * information are written in the same tabular text format as console output.
+         * information are written in the same tabular text format as console output.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -2645,9 +3008,9 @@ public final class Profiler {
          * <p>The written output includes all performance metrics in a formatted, column-aligned text table
          * with the same structure as console output: test configuration, timing summary, per-method statistics,
          * percentile distributions, and error details. This format is optimized for human readability and can
-         * be easily archived, analyzed, or shared.
+         * be easily archived, analyzed, or shared.</p>
          *
-         * <p><b>Common Use Cases:</b>
+         * <p><b>Common Use Cases:</b></p>
          * <ul>
          *   <li><b>File Archiving:</b> Save performance test results to log files for historical analysis</li>
          *   <li><b>Build Reports:</b> Integrate results into CI/CD build artifacts and reports</li>
@@ -2661,12 +3024,12 @@ public final class Profiler {
          * The output format is identical to {@link #printResult()}, containing separator lines, timing
          * information, statistical tables with percentile data, and error summaries. All timing values
          * are in milliseconds with three decimal places. The Writer is flushed after writing but NOT closed,
-         * allowing the caller to maintain control over resource lifecycle.
+         * allowing the caller to maintain control over resource lifecycle.</p>
          *
          * <p><b>Resource Management:</b>
          * This method does NOT close the provided Writer. The caller is responsible for closing the Writer
          * when appropriate, typically using try-with-resources. The Writer is flushed after writing to
-         * ensure all data is written to the underlying stream.
+         * ensure all data is written to the underlying stream.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -2723,13 +3086,14 @@ public final class Profiler {
          * @param output the PrintWriter to write to
          */
         private void writeResult(final PrintWriter output) {
+            final DecimalFormat timeFormat = elapsedTimeFormat.get();
             output.println();
             output.println(SEPARATOR_LINE);
             output.println("(unit: milliseconds)");
             output.println("threadNum=" + threadNum + "; loops=" + (loopStatisticsList.size() / threadNum));
             output.println("startTime: " + timeToString(getStartTimeInMillis()));
             output.println("endTime:   " + timeToString(getEndTimeInMillis()));
-            output.println("totalElapsedTime: " + elapsedTimeFormat.get().format(getElapsedTimeInMillis()));
+            output.println("totalElapsedTime: " + timeFormat.format(getElapsedTimeInMillis()));
             output.println();
             final String methodNameTitle = "<method name>";
             final List<String> methodNameList = getMethodNameList();
@@ -2749,12 +3113,12 @@ public final class Profiler {
                 final MethodSummary summary = summarize(methodName, getMethodStatisticsList(methodName));
                 final int minLen = 12;
                 final StringBuilder line = new StringBuilder(Strings.padEnd(methodName + ",  ", maxMethodNameLength))
-                        .append(Strings.padEnd(elapsedTimeFormat.get().format(summary.avgTime()) + ",  ", minLen))
-                        .append(Strings.padEnd(elapsedTimeFormat.get().format(summary.minTime()) + ",  ", minLen))
-                        .append(Strings.padEnd(elapsedTimeFormat.get().format(summary.maxTime()) + ",  ", minLen));
+                        .append(Strings.padEnd(timeFormat.format(summary.avgTime()) + ",  ", minLen))
+                        .append(Strings.padEnd(timeFormat.format(summary.minTime()) + ",  ", minLen))
+                        .append(Strings.padEnd(timeFormat.format(summary.maxTime()) + ",  ", minLen));
 
                 for (final double percentile : summary.percentiles()) {
-                    line.append(Strings.padEnd(elapsedTimeFormat.get().format(percentile) + ",  ", minLen));
+                    line.append(Strings.padEnd(timeFormat.format(percentile) + ",  ", minLen));
                 }
 
                 output.println(line);
@@ -2791,7 +3155,7 @@ public final class Profiler {
          *
          * <p>This is a convenience method that wraps the OutputStream in a PrintWriter and produces the
          * same output as {@link #writeHtmlResult(Writer)}. All performance statistics are rendered as HTML
-         * tables with proper formatting suitable for web browsers and HTML-based reporting systems.
+         * tables with proper formatting suitable for web browsers and HTML-based reporting systems.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -2832,9 +3196,9 @@ public final class Profiler {
          * <p>The HTML output includes all performance statistics organized in a well-structured HTML table
          * with proper headers, column alignment, and formatting. Unlike plain text output, the HTML format
          * provides better visual organization, making it easier to scan large datasets and identify
-         * performance trends. The output uses semantic HTML markup suitable for styling with CSS.
+         * performance trends. The output uses semantic HTML markup suitable for styling with CSS.</p>
          *
-         * <p><b>Generated HTML Structure:</b>
+         * <p><b>Generated HTML Structure:</b></p>
          * <ul>
          *   <li><b>Summary Header:</b> Test configuration, timing, and metadata in formatted lines.
          *       {@code totalElapsedTime} is the wall-clock duration of the whole run
@@ -2843,16 +3207,16 @@ public final class Profiler {
          *   <li><b>Statistics Table:</b> HTML table with headers and data rows for each profiled method</li>
          *   <li><b>Table Columns:</b> Method name, avg/min/max times, and all percentile thresholds</li>
          *   <li><b>Error Section:</b> HTML-formatted error details if any method executions failed</li>
-         *   <li><b>HTML Entities:</b> Proper encoding of special characters (e.g., &gt; for >)</li>
+         *   <li><b>HTML Entities:</b> Proper encoding of special characters (e.g., {@code &gt;} for {@code >})</li>
          * </ul>
          *
          * <p><b>Percentile Interpretation:</b>
          * The percentile columns are computed from executions sorted in descending order of elapsed time
          * (slowest first), so a column header {@code X% >=} means "this fraction of executions took
          * <em>at least</em> the displayed time" - higher percentages correspond to faster (shorter) times.
-         * {@code 0.01% >=} is the slow tail and {@code 99.99% >=} is near the minimum observed time.
+         * {@code 0.01% >=} is the slow tail and {@code 99.99% >=} is near the minimum observed time.</p>
          *
-         * <p><b>Common Use Cases:</b>
+         * <p><b>Common Use Cases:</b></p>
          * <ul>
          *   <li><b>Web Reports:</b> Embed results in HTML reports for web browsers</li>
          *   <li><b>Email Notifications:</b> Send HTML-formatted performance reports via email</li>
@@ -2866,12 +3230,12 @@ public final class Profiler {
          * The generated table has a fixed width of 1200 pixels and includes borders for clear visual
          * separation. Each column header uses HTML table header tags (&lt;th&gt;), and data cells use
          * standard table data tags (&lt;td&gt;). The HTML can be easily styled with custom CSS for
-         * corporate branding or specific design requirements.
+         * corporate branding or specific design requirements.</p>
          *
          * <p><b>Resource Management:</b>
          * This method does NOT close the provided Writer. The caller maintains responsibility for proper
          * resource cleanup, typically using try-with-resources. The Writer is flushed after writing to
-         * ensure complete data transfer to the underlying stream.
+         * ensure complete data transfer to the underlying stream.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -2935,12 +3299,13 @@ public final class Profiler {
          * @param output the PrintWriter to write to
          */
         private void writeHtmlResult(final PrintWriter output) {
+            final DecimalFormat timeFormat = elapsedTimeFormat.get();
             output.println("<hr/>");
             output.println("<br/>" + "(unit: milliseconds)"); //NOSONAR
             output.println("<br/>" + "threadNum=" + threadNum + "; loops=" + (loopStatisticsList.size() / threadNum));
             output.println("<br/>" + "startTime: " + timeToString(getStartTimeInMillis()));
             output.println("<br/>" + "endTime:   " + timeToString(getEndTimeInMillis()));
-            output.println("<br/>" + "totalElapsedTime: " + elapsedTimeFormat.get().format(getElapsedTimeInMillis()));
+            output.println("<br/>" + "totalElapsedTime: " + timeFormat.format(getElapsedTimeInMillis()));
             output.println("<br/>"); //NOSONAR
 
             output.println("<br/>");
@@ -2967,12 +3332,12 @@ public final class Profiler {
                 final MethodSummary summary = summarize(methodName, getMethodStatisticsList(methodName));
                 output.println("<tr>");
                 output.println("<td>" + EscapeUtil.escapeHtml4(methodName) + "</td>"); //NOSONAR
-                output.println("<td>" + elapsedTimeFormat.get().format(summary.avgTime()) + "</td>");
-                output.println("<td>" + elapsedTimeFormat.get().format(summary.minTime()) + "</td>");
-                output.println("<td>" + elapsedTimeFormat.get().format(summary.maxTime()) + "</td>");
+                output.println("<td>" + timeFormat.format(summary.avgTime()) + "</td>");
+                output.println("<td>" + timeFormat.format(summary.minTime()) + "</td>");
+                output.println("<td>" + timeFormat.format(summary.maxTime()) + "</td>");
 
                 for (final double percentile : summary.percentiles()) {
-                    output.println("<td>" + elapsedTimeFormat.get().format(percentile) + "</td>");
+                    output.println("<td>" + timeFormat.format(percentile) + "</td>");
                 }
 
                 output.println("</tr>");
@@ -3009,7 +3374,7 @@ public final class Profiler {
          *
          * <p>This is a convenience method that wraps the OutputStream in a PrintWriter and produces the
          * same output as {@link #writeXmlResult(Writer)}. All performance metrics are rendered as well-formed
-         * XML elements in a hierarchical structure suitable for parsing and automated processing.
+         * XML elements in a hierarchical structure suitable for parsing and automated processing.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -3051,9 +3416,9 @@ public final class Profiler {
          * <p>The XML output provides a hierarchical, structured representation of all performance data,
          * making it ideal for integration with automated systems, data warehouses, monitoring platforms,
          * and business intelligence tools. Unlike human-readable formats, XML enables reliable automated
-         * parsing, validation against schemas, and transformation using XSLT or similar technologies.
+         * parsing, validation against schemas, and transformation using XSLT or similar technologies.</p>
          *
-         * <p><b>XML Structure and Elements:</b>
+         * <p><b>XML Structure and Elements:</b></p>
          * <ul>
          *   <li><b>Root Element:</b> {@code <result>} contains all performance test data</li>
          *   <li><b>Metadata:</b> {@code <unit>}, {@code <threadNum>}, {@code <loops>}, timing information.
@@ -3069,7 +3434,7 @@ public final class Profiler {
          *   <li><b>Error Information:</b> {@code <errors>} count and individual {@code <error>} elements</li>
          * </ul>
          *
-         * <p><b>Common Use Cases:</b>
+         * <p><b>Common Use Cases:</b></p>
          * <ul>
          *   <li><b>Automated Processing:</b> Parse results with XML parsers for programmatic analysis</li>
          *   <li><b>Data Integration:</b> Import performance data into databases and data warehouses</li>
@@ -3080,7 +3445,7 @@ public final class Profiler {
          *   <li><b>Business Intelligence:</b> Import into BI tools for executive dashboards</li>
          * </ul>
          *
-         * <p><b>XML Format Features:</b>
+         * <p><b>XML Format Features:</b></p>
          * <ul>
          *   <li>Well-formed XML suitable for standard XML parsers (SAX, DOM, StAX)</li>
          *   <li>All timing values in milliseconds with three decimal places</li>
@@ -3094,7 +3459,7 @@ public final class Profiler {
          * <p><b>Resource Management:</b>
          * This method does NOT close the provided Writer. The caller is responsible for proper resource
          * management, typically using try-with-resources. The Writer is flushed after writing to ensure
-         * all XML data is written to the underlying stream.
+         * all XML data is written to the underlying stream.</p>
          *
          * <p><b>Example XML Output Structure:</b></p>
          * <pre>{@code
@@ -3187,13 +3552,14 @@ public final class Profiler {
          * @param output the PrintWriter to write to
          */
         private void writeXmlResult(final PrintWriter output) {
+            final DecimalFormat timeFormat = elapsedTimeFormat.get();
             output.println("<result>");
             output.println("<unit>milliseconds</unit>");
             output.println("<threadNum>" + threadNum + "</threadNum>");
             output.println("<loops>" + (loopStatisticsList.size() / threadNum) + "</loops>");
             output.println("<startTime>" + timeToString(getStartTimeInMillis()) + "</startTime>");
             output.println("<endTime>" + timeToString(getEndTimeInMillis()) + "</endTime>");
-            output.println("<totalElapsedTime>" + elapsedTimeFormat.get().format(getElapsedTimeInMillis()) + "</totalElapsedTime>");
+            output.println("<totalElapsedTime>" + timeFormat.format(getElapsedTimeInMillis()) + "</totalElapsedTime>");
             output.println();
             final List<String> methodNameList = getMethodNameList();
             for (final String methodName : methodNameList) {
@@ -3205,15 +3571,15 @@ public final class Profiler {
                         .replace("\n", "&#10;")
                         .replace("\r", "&#13;");
                 output.println("<method name=\"" + escapedMethodName + "\">");
-                output.println("<avgTime>" + elapsedTimeFormat.get().format(summary.avgTime()) + "</avgTime>");
-                output.println("<minTime>" + elapsedTimeFormat.get().format(summary.minTime()) + "</minTime>");
-                output.println("<maxTime>" + elapsedTimeFormat.get().format(summary.maxTime()) + "</maxTime>");
+                output.println("<avgTime>" + timeFormat.format(summary.avgTime()) + "</avgTime>");
+                output.println("<minTime>" + timeFormat.format(summary.minTime()) + "</minTime>");
+                output.println("<maxTime>" + timeFormat.format(summary.maxTime()) + "</maxTime>");
 
                 for (int i = 0; i < PERCENTILE_XML_TAGS.length; i++) {
                     // Element names keep their historical "_<cut-off>" spelling so existing consumers of this
                     // report still parse: "_" is a valid XML NameStartChar and "." a valid NameChar.
                     final String tag = PERCENTILE_XML_TAGS[i];
-                    output.println("<" + tag + ">" + elapsedTimeFormat.get().format(summary.percentiles()[i]) + "</" + tag + ">");
+                    output.println("<" + tag + ">" + timeFormat.format(summary.percentiles()[i]) + "</" + tag + ">");
                 }
 
                 output.println("</method>");

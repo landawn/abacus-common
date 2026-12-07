@@ -15,6 +15,8 @@
 package com.landawn.abacus.exception;
 
 import java.io.IOException;
+import java.io.InvalidObjectException;
+import java.io.ObjectInputStream;
 import java.io.Serial;
 
 /**
@@ -114,5 +116,21 @@ public class UncheckedIOException extends UncheckedException {
     @Override
     public synchronized IOException getCause() {
         return (IOException) super.getCause();
+    }
+
+    /**
+     * Deserializes this exception and validates that its wrapped cause is an {@link IOException}.
+     *
+     * @param in the stream from which to read this exception
+     * @throws IOException if an I/O error occurs or the deserialized cause is not an {@link IOException}
+     * @throws ClassNotFoundException if the class of a serialized object cannot be found
+     */
+    @Serial
+    private void readObject(final ObjectInputStream in) throws IOException, ClassNotFoundException {
+        in.defaultReadObject();
+
+        if (!(super.getCause() instanceof IOException)) {
+            throw new InvalidObjectException("Cause must be an IOException");
+        }
     }
 }

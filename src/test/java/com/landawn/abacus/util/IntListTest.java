@@ -1919,4 +1919,396 @@ public class IntListTest extends IntListTestSupport {
         final IntList list = IntList.of(1, 2);
         assertTrue(list.equals(list));
     }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testEmptyBackingArrayReuse() throws Exception {
+        assertSame(N.EMPTY_INT_ARRAY, IntList.random(0).internalArray());
+        assertSame(N.EMPTY_INT_ARRAY, IntList.random(1, 10, 0).internalArray());
+        assertThrows(IllegalArgumentException.class, () -> IntList.random(5, 5, 0));
+        assertThrows(NegativeArraySizeException.class, () -> IntList.random(-1));
+        assertThrows(NegativeArraySizeException.class, () -> IntList.random(1, 10, -1));
+
+        final IntList trimmedEmpty = new IntList(16);
+        trimmedEmpty.trimToSize();
+        assertSame(N.EMPTY_INT_ARRAY, trimmedEmpty.internalArray());
+
+        final java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+        try (java.io.ObjectOutputStream oos = new java.io.ObjectOutputStream(baos)) {
+            oos.writeObject(new IntList(8));
+        }
+        final IntList deserialized;
+        try (java.io.ObjectInputStream ois = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(baos.toByteArray()))) {
+            deserialized = (IntList) ois.readObject();
+        }
+        assertSame(N.EMPTY_INT_ARRAY, deserialized.internalArray());
+
+        final IntList empty = new IntList();
+        assertSame(N.EMPTY_LONG_ARRAY, empty.toLongList().internalArray());
+        assertSame(N.EMPTY_FLOAT_ARRAY, empty.toFloatList().internalArray());
+        assertSame(N.EMPTY_DOUBLE_ARRAY, empty.toDoubleList().internalArray());
+    }
+
+    @Test
+    public void testRandomMaxIntBound() {
+        final IntList values = IntList.random(0, Integer.MAX_VALUE, 10);
+        assertEquals(10, values.size());
+        for (int i = 0; i < values.size(); i++) {
+            assertTrue(values.get(i) >= 0 && values.get(i) < Integer.MAX_VALUE);
+        }
+    }
+
+    @Test
+    public void testReplaceAllSameValueCountOnly() {
+        final IntList target = IntList.of(1, 2, 2, 3, 2);
+        assertEquals(3, target.replaceAll(2, 2));
+        assertEquals(0, target.replaceAll(9, 9));
+        assertEquals(IntList.of(1, 2, 2, 3, 2), target);
+    }
+
+    @Test
+    public void testDisjointSizeSymmetry() {
+        final IntList small = IntList.of(7, 8);
+        final IntList largeDisjoint = IntList.range(10, 30);
+        final IntList largeOverlap = IntList.range(5, 25);
+
+        assertTrue(small.disjoint(largeDisjoint));
+        assertTrue(largeDisjoint.disjoint(small));
+        assertFalse(small.disjoint(largeOverlap));
+        assertFalse(largeOverlap.disjoint(small));
+
+        final IntList medium = IntList.of(100, 101, 102, 103);
+        assertTrue(medium.disjoint(largeDisjoint));
+        assertTrue(largeDisjoint.disjoint(medium));
+
+        final IntList mediumOverlap = IntList.of(100, 101, 102, 15);
+        assertFalse(mediumOverlap.disjoint(largeDisjoint));
+        assertFalse(largeDisjoint.disjoint(mediumOverlap));
+    }
+
+    @Test
+    public void testSwapSameAndDistinctIndices() {
+        final IntList target = IntList.of(10, 20, 30);
+        target.swap(1, 1);
+        assertEquals(IntList.of(10, 20, 30), target);
+
+        target.swap(0, 2);
+        assertEquals(IntList.of(30, 20, 10), target);
+
+        assertThrows(IndexOutOfBoundsException.class, () -> target.swap(-1, 0));
+        assertThrows(IndexOutOfBoundsException.class, () -> target.swap(0, 3));
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testRemoveLastClearsSlotAndPops() {
+        final IntList target = IntList.of(4, 5, 6);
+        final int[] raw = target.internalArray();
+        assertEquals(6, target.removeLast());
+        assertEquals(2, target.size());
+        assertEquals(0, raw[2]);
+        assertEquals(5, target.removeLast());
+        assertEquals(4, target.removeLast());
+        assertTrue(target.isEmpty());
+        assertThrows(NoSuchElementException.class, target::removeLast);
+    }
+
+    @Test
+    public void testRemoveAllOccurrences_EarlyExitEdgeCases() {
+        final IntList absent = IntList.of(1, 1, 1);
+        assertFalse(absent.removeAllOccurrences(2));
+        assertArrayEquals(new int[] { 1, 1, 1 }, absent.toArray());
+
+        final IntList prefixKept = IntList.of(1, 1, 2, 3, 2);
+        assertTrue(prefixKept.removeAllOccurrences(2));
+        assertArrayEquals(new int[] { 1, 1, 3 }, prefixKept.toArray());
+
+        final IntList allRemoved = IntList.of(2, 2);
+        assertTrue(allRemoved.removeAllOccurrences(2));
+        assertTrue(allRemoved.isEmpty());
+
+        assertFalse(new IntList().removeAllOccurrences(2));
+    }
+
+    @Test
+    public void testRemoveAllAndRetainAll_EmptyReceiverOrArgumentEarlyExit() {
+        // Empty receiver with a non-empty argument: batchRemove returns 0 before looking at the argument.
+        final IntList empty = new IntList();
+        assertFalse(empty.removeAll(IntList.of(1, 2)));
+        assertFalse(empty.retainAll(IntList.of(1, 2)));
+        assertFalse(empty.removeAll(new int[] { 1, 2 }));
+        assertFalse(empty.retainAll(new int[] { 1, 2 }));
+        assertFalse(empty.removeAll(empty));
+        assertFalse(empty.retainAll(empty));
+        assertFalse(empty.removeAll((IntList) null));
+        assertFalse(empty.retainAll((IntList) null));
+        assertFalse(empty.removeAll((int[]) null));
+        assertFalse(empty.retainAll((int[]) null));
+        assertTrue(empty.isEmpty());
+        empty.add(1);
+        assertArrayEquals(new int[] { 1 }, empty.toArray());
+
+        // Empty or null argument: removeAll leaves the list unchanged; retainAll removes every element.
+        final IntList list = IntList.of(1, 2, 2);
+        assertFalse(list.removeAll(new IntList()));
+        assertFalse(list.removeAll((IntList) null));
+        assertFalse(list.removeAll(new int[0]));
+        assertFalse(list.removeAll((int[]) null));
+        assertArrayEquals(new int[] { 1, 2, 2 }, list.toArray());
+
+        assertTrue(list.retainAll(new IntList()));
+        assertTrue(list.isEmpty());
+        assertFalse(list.retainAll(new IntList()));
+
+        assertTrue(IntList.of(1, 2).retainAll((IntList) null));
+        assertTrue(IntList.of(1, 2).retainAll(new int[0]));
+        assertTrue(IntList.of(1, 2).retainAll((int[]) null));
+
+        final IntList cleared = IntList.of(1, 2);
+        assertTrue(cleared.retainAll(new int[0]));
+        assertEquals(0, cleared.size());
+        cleared.add(2);
+        assertArrayEquals(new int[] { 2 }, cleared.toArray());
+    }
+
+    @Test
+    public void testSmallReceiverAgainstLargerArgumentSetOps() {
+        final IntList large = IntList.of(10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 20, 40);
+
+        // removeAll & retainAll when 4 <= this.size() < other.size() and other.size() >= 10
+        final IntList disjointRem = IntList.of(1, 2, 3, 4, 5);
+        assertFalse(disjointRem.removeAll(large));
+        assertArrayEquals(new int[] { 1, 2, 3, 4, 5 }, disjointRem.toArray());
+
+        final IntList allRem = IntList.of(20, 40, 60, 20);
+        assertTrue(allRem.removeAll(large));
+        assertTrue(allRem.isEmpty());
+
+        final IntList partRem = IntList.of(1, 20, 2, 20, 40, 3);
+        assertTrue(partRem.removeAll(large));
+        assertArrayEquals(new int[] { 1, 2, 3 }, partRem.toArray());
+
+        final IntList disjointRet = IntList.of(1, 2, 3, 4);
+        assertTrue(disjointRet.retainAll(large));
+        assertTrue(disjointRet.isEmpty());
+
+        final IntList allRet = IntList.of(20, 40, 60, 20);
+        assertFalse(allRet.retainAll(large));
+        assertArrayEquals(new int[] { 20, 40, 60, 20 }, allRet.toArray());
+
+        final IntList partRet = IntList.of(1, 20, 2, 20, 40, 3);
+        assertTrue(partRet.retainAll(large));
+        assertArrayEquals(new int[] { 20, 20, 40 }, partRet.toArray());
+
+        // Shared backing array between small and large
+        final int[] shared = { 10, 20, 30, 40, 50, 60, 70, 80, 90, 100 };
+        final IntList smallShared = new IntList(shared, 4);
+        final IntList largeShared = new IntList(shared, 10);
+        assertTrue(smallShared.removeAll(largeShared));
+        assertTrue(smallShared.isEmpty());
+
+        // intersection & difference when 4 <= this.size() < b.size()
+        assertArrayEquals(new int[0], IntList.of(1, 2, 3, 4).intersection(large).toArray());
+        assertArrayEquals(new int[] { 20, 20, 40, 60 }, IntList.of(20, 20, 40, 60).intersection(large).toArray());
+        assertArrayEquals(new int[] { 20, 20, 10 }, IntList.of(20, 20, 20, 99, 10).intersection(large).toArray());
+
+        assertArrayEquals(new int[] { 1, 2, 3, 4 }, IntList.of(1, 2, 3, 4).difference(large).toArray());
+        assertArrayEquals(new int[0], IntList.of(20, 20, 40, 60).difference(large).toArray());
+        assertArrayEquals(new int[] { 20, 99 }, IntList.of(20, 20, 20, 99, 10).difference(large).toArray());
+    }
+
+    @Test
+    public void testReplaceRangeGrowthWithoutRedundantCopy() {
+        final IntList mid = new IntList(3);
+        mid.add(10);
+        mid.add(99);
+        mid.add(50);
+        mid.replaceRange(1, 2, IntList.of(20, 30, 40, 45));
+        assertArrayEquals(new int[] { 10, 20, 30, 40, 45, 50 }, mid.toArray());
+
+        final IntList prefix = new IntList(2);
+        prefix.add(1);
+        prefix.add(2);
+        prefix.replaceRange(0, 1, new int[] { -3, -2, -1, 0, 1 });
+        assertArrayEquals(new int[] { -3, -2, -1, 0, 1, 2 }, prefix.toArray());
+
+        final IntList self = new IntList(3);
+        self.add(1);
+        self.add(2);
+        self.add(3);
+        self.replaceRange(1, 2, self);
+        assertArrayEquals(new int[] { 1, 1, 2, 3, 3 }, self.toArray());
+    }
+
+    @Test
+    public void testPrimitiveCountMapMultisetOpsAndBoundedSymmetricDifference() {
+        // Verify symmetricDifference when size < b.size (bounded auxiliary map over this's distinct keys)
+        // preserves exact multiset counts and earliest-position b encounter order.
+        assertArrayEquals(new int[] { 9000, 1000, 2000, 3000, 2000 },
+                IntList.of(1000, 9000).symmetricDifference(IntList.of(1000, 2000, 1000, 3000, 2000)).toArray());
+        assertArrayEquals(new int[] { 2000, 1000, 500, 3000 }, IntList.of(2000).symmetricDifference(IntList.of(2000, 1000, 2000, 500, 3000)).toArray());
+        assertArrayEquals(new int[] { 1000, 2000, 3000, 4000, 5000, 6000 },
+                IntList.of(1000, 2000).symmetricDifference(IntList.of(3000, 4000, 5000, 6000)).toArray());
+        assertArrayEquals(new int[] { 7000, 8000 }, IntList.of(1000, 2000, 1000).symmetricDifference(IntList.of(7000, 1000, 8000, 2000, 1000)).toArray());
+
+        // Verify size >= b.size path with grow() across > 64 distinct keys
+        final IntList aLarge = new IntList(200);
+        final IntList bMedium = new IntList(150);
+        for (int i = 0; i < 160; i++) {
+            aLarge.add(10_000 + i);
+        }
+        for (int i = 40; i < 180; i++) {
+            bMedium.add(10_000 + i);
+        }
+        assertEquals(120, aLarge.intersection(bMedium).size());
+        assertEquals(40, aLarge.difference(bMedium).size());
+        final IntList symLarge = aLarge.symmetricDifference(bMedium);
+        assertEquals(60, symLarge.size());
+        assertEquals(10_000, symLarge.get(0));
+        assertEquals(10_039, symLarge.get(39));
+        assertEquals(10_160, symLarge.get(40));
+        assertEquals(10_179, symLarge.get(59));
+
+        // Exercise IntCountMap probe-budget fallback to boxed HashMap via Fibonacci-colliding keys (shift = 20 for expectedSize = 2000).
+        final IntList.IntCountMap collidingMap = new IntList.IntCountMap(2000);
+        final int[] collidingKeys = new int[140];
+        int found = 0;
+        for (int candidate = 1; found < collidingKeys.length; candidate++) {
+            if (((candidate * 0x9E3779B9) >>> 20) == 0) {
+                collidingKeys[found++] = candidate;
+            }
+        }
+        for (final int k : collidingKeys) {
+            collidingMap.increment(k);
+            collidingMap.increment(k);
+        }
+        assertEquals(collidingKeys.length, collidingMap.distinctSize());
+        assertEquals(collidingKeys.length * 2L, collidingMap.totalCount());
+        assertTrue(collidingMap.decrementIfPositive(collidingKeys[0]));
+        assertTrue(collidingMap.decrementOrAbsent(collidingKeys[0]));
+        assertFalse(collidingMap.decrementOrAbsent(collidingKeys[0]));
+        assertTrue(collidingMap.decrementOrAbsent(-1));
+    }
+
+    @Test
+    public void testCountMapFallbackWithCollidingKeysMatchesReference() {
+        // Keys x * inverse(GOLDEN) all hash to slot 0 of the open-addressing count map, which forces the boxed fallback.
+        final int n = 300;
+        final int[] a = new int[n + 50];
+        final int[] b = new int[n];
+        int inverse = 0x9E3779B9;
+
+        for (int i = 0; i < 5; i++) {
+            inverse *= 2 - 0x9E3779B9 * inverse;
+        }
+
+        for (int i = 0; i < n; i++) {
+            a[i] = (int) ((i + 1) * inverse);
+            b[i] = (int) (((i % 200) + 1) * inverse);
+        }
+
+        for (int i = n; i < a.length; i++) {
+            a[i] = a[i - n];
+        }
+
+        final IntList listA = IntList.of(a);
+        final IntList listB = IntList.of(b);
+
+        final java.util.List<Integer> expectedIntersection = new java.util.ArrayList<>();
+        final java.util.List<Integer> expectedDifference = new java.util.ArrayList<>();
+        final java.util.Map<Integer, Integer> bCounts = new java.util.HashMap<>();
+
+        for (final int v : b) {
+            bCounts.merge(v, 1, Integer::sum);
+        }
+
+        final java.util.Map<Integer, Integer> remaining = new java.util.HashMap<>(bCounts);
+
+        for (final int v : a) {
+            final Integer c = remaining.get(v);
+
+            if (c != null && c > 0) {
+                remaining.put(v, c - 1);
+                expectedIntersection.add(v);
+            } else {
+                expectedDifference.add(v);
+            }
+        }
+
+        assertEquals(expectedIntersection, listA.intersection(listB).boxed());
+        assertEquals(expectedDifference, listA.difference(listB).boxed());
+
+        // symmetricDifference: the occurrences left over on either side, as multisets.
+        final java.util.Map<Integer, Integer> expectedSym = new java.util.HashMap<>();
+        final java.util.Map<Integer, Integer> aCounts = new java.util.HashMap<>();
+
+        for (final int v : a) {
+            aCounts.merge(v, 1, Integer::sum);
+        }
+
+        for (final Integer k : aCounts.keySet()) {
+            final int d = aCounts.get(k) - bCounts.getOrDefault(k, 0);
+
+            if (d != 0) {
+                expectedSym.put(k, Math.abs(d));
+            }
+        }
+
+        for (final Integer k : bCounts.keySet()) {
+            if (!aCounts.containsKey(k)) {
+                expectedSym.put(k, bCounts.get(k));
+            }
+        }
+
+        final java.util.Map<Integer, Integer> actualSym = new java.util.HashMap<>();
+
+        for (final Integer v : listA.symmetricDifference(listB).boxed()) {
+            actualSym.merge(v, 1, Integer::sum);
+        }
+
+        assertEquals(expectedSym, actualSym);
+        assertEquals(expectedSym, countsOf(listB.symmetricDifference(listA).boxed()));
+    }
+
+    private static java.util.Map<Integer, Integer> countsOf(final java.util.List<Integer> values) {
+        final java.util.Map<Integer, Integer> counts = new java.util.HashMap<>();
+
+        for (final Integer v : values) {
+            counts.merge(v, 1, Integer::sum);
+        }
+
+        return counts;
+    }
+
+    @Test
+    public void testAddAllAtIndexGrowsInOnePassAndHandlesSelf() {
+        // Growth path (array full) and in-place path (spare capacity) give the same result, including inserting the list itself.
+        final IntList full = IntList.of(1, 2, 3);
+        full.addAll(1, full);
+        assertEquals(IntList.of(1, 1, 2, 3, 2, 3), full);
+
+        final IntList roomy = new IntList(32);
+        roomy.addAll(IntList.of(1, 2, 3));
+        roomy.addAll(1, roomy);
+        assertEquals(IntList.of(1, 1, 2, 3, 2, 3), roomy);
+
+        final IntList arr = IntList.of(1, 2);
+        arr.addAll(0, new int[] { 3, 3, 3 });
+        assertEquals(IntList.of(3, 3, 3, 1, 2), arr);
+        arr.addAll(arr.size(), new int[] { 1 });
+        assertEquals(IntList.of(3, 3, 3, 1, 2, 1), arr);
+        assertThrows(IndexOutOfBoundsException.class, () -> arr.addAll(arr.size() + 1, new int[] { 1 }));
+    }
+
+    @Test
+    public void testSymmetricDifferenceOfMostlyCancellingListsKeepsASmallArray() throws Exception {
+        final IntList a = IntList.of(new int[1_000_000]);
+        final IntList b = IntList.of(new int[1_000_001]);
+        final IntList result = a.symmetricDifference(b);
+        assertEquals(IntList.of(0), result);
+
+        final java.lang.reflect.Field elementData = IntList.class.getDeclaredField("elementData");
+        elementData.setAccessible(true);
+        assertTrue(((int[]) elementData.get(result)).length < 1000, "backing array length " + ((int[]) elementData.get(result)).length);
+    }
 }

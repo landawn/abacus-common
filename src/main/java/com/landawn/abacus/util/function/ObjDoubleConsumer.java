@@ -63,7 +63,7 @@ public interface ObjDoubleConsumer<T> extends Throwables.ObjDoubleConsumer<T, Ru
      *         operation followed by the {@code after} operation
      * @throws IllegalArgumentException if {@code after} is {@code null}.
      */
-    default ObjDoubleConsumer<T> andThen(final ObjDoubleConsumer<? super T> after) throws IllegalArgumentException {
+    default ObjDoubleConsumer<T> andThen(final java.util.function.ObjDoubleConsumer<? super T> after) throws IllegalArgumentException {
         N.checkArgNotNull(after, cs.after);
 
         return (t, value) -> {

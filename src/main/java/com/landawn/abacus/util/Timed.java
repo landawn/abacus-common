@@ -21,7 +21,7 @@ package com.landawn.abacus.util;
  *
  * <p>The timestamp represents milliseconds since the Unix epoch (January 1, 1970 UTC).
  * Once created, the value reference and timestamp are fixed. Mutable value objects are
- * not defensively copied or made immutable by this container.
+ * not defensively copied or made immutable by this container.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -146,7 +146,7 @@ public final class Timed<T> implements Immutable {
      *
      * <p>The hash code is calculated by combining the timestamp's hash code
      * (computed using XOR of its upper and lower 32 bits) with the value's hash code
-     * using the standard multiplier of 31. If the value is {@code null}, its hash code is 0.
+     * using the standard multiplier of 31. If the value is {@code null}, its hash code is 0.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -166,8 +166,8 @@ public final class Timed<T> implements Immutable {
 
     /**
      * Indicates whether some other object is "equal to" this one.
-     * Two Timed instances are considered equal if they have the same timestamp
-     * and their values are equal (or both null).
+     * Two {@code Timed} instances are considered equal if they have the same timestamp
+     * and their values are equal (or both {@code null}).
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -200,7 +200,7 @@ public final class Timed<T> implements Immutable {
      * The string representation consists of the timestamp followed by a colon,
      * a space, and the string representation of the value.
      *
-     * <p>Format: {@code "timestamp: value"}
+     * <p>Format: {@code "timestamp: value"}</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

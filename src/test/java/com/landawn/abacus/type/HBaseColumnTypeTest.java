@@ -120,5 +120,8 @@ public class HBaseColumnTypeTest extends TestBase {
         assertNotNull(typeName);
         assertTrue(typeName.contains("HBaseColumn"));
         assertTrue(typeName.contains("String"));
+
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> new HBaseColumnType<>(null, "String"));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> HBaseColumnType.getTypeName(null, "String", false));
     }
 }

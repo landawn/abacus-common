@@ -35,6 +35,7 @@ import java.net.http.HttpResponse.PushPromiseHandler;
 import java.nio.charset.Charset;
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -42,6 +43,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Flow;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.stream.BaseStream;
@@ -86,10 +88,10 @@ import com.landawn.abacus.util.cs;
  * and {@link HttpResponseException#responseBodyDecodingFailure()}. Custom body handlers retain their own behavior.</p>
  *
  * <p><b>Streaming responses:</b> close returned InputStream bodies to release their request-owned clients.
- * For Java stream and Flow.Publisher bodies (including {@code BodyHandlers.ofLines()} and
- * {@code BodyHandlers.ofPublisher()}), an owned client begins orderly, nonblocking shutdown before
- * delivery. Consume or close streams; consume publishers or subscribe and cancel their subscription
- * to release the exchange. Arbitrary custom containers of streaming resources retain their handler's
+ * For Java stream, Flow.Publisher, and HTTP/2 push-promise bodies (including {@code BodyHandlers.ofLines()},
+ * {@code BodyHandlers.ofPublisher()}, and {@code PushPromiseHandler}), an owned client begins orderly, nonblocking shutdown before
+ * delivery. Consume or close streams, publishers, and accepted push promises (or cancel their subscriptions/futures)
+ * to allow an owned client to terminate. Arbitrary custom containers of streaming resources retain their handler's
  * cleanup responsibilities. Caller-owned clients are left open. An {@code InputStream} obtained through a
  * result {@code Class} ({@code get(InputStream.class)}, {@code asyncGet(InputStream.class)}, or a supertype
  * such as {@code Object.class}) is delivered <i>decoded</i>: a {@code Content-Encoding} the library
@@ -166,6 +168,7 @@ public final class HttpRequest {
 
     private HttpClient.Builder clientBuilder;
     private BodyPublisher bodyPublisher;
+    private String requestContentType;
 
     private boolean requireNewClient = false;
 
@@ -789,11 +792,12 @@ public final class HttpRequest {
      * @return this HttpRequest instance for method chaining
      * @throws IllegalArgumentException if {@code name} is {@code null}, is a restricted header name or {@code name}/{@code value}
      *         contains characters that are illegal in an HTTP header.
+     * @throws ArithmeticException if {@code value} is an {@link java.time.Instant} whose epoch-millisecond value overflows a {@code long}
      * @see HttpHeaders
      * @see HttpHeaders.Names
      * @see HttpHeaders.Values
      */
-    public HttpRequest header(final String name, final Object value) throws IllegalArgumentException {
+    public HttpRequest header(final String name, final Object value) throws IllegalArgumentException, ArithmeticException {
         N.checkArgNotNull(name, cs.name);
 
         // Use setHeader (replace) rather than header (append) so the documented
@@ -803,7 +807,11 @@ public final class HttpRequest {
         // The value is rendered by the field-aware HttpHeaders.valueOf(name, value), so a Collection on a
         // field with its own list grammar - Cookie, whose cookie-pairs RFC 6265 5.4 separates with "; " -
         // is not comma-joined into a malformed header line.
-        requestBuilder.setHeader(name, HttpHeaders.valueOf(name, value));
+        final String formattedValue = HttpHeaders.valueOf(name, value);
+        requestBuilder.setHeader(name, formattedValue);
+        if (HttpHeaders.Names.CONTENT_TYPE.equalsIgnoreCase(name)) {
+            requestContentType = formattedValue;
+        }
 
         return this;
     }
@@ -827,11 +835,16 @@ public final class HttpRequest {
      * @return this HttpRequest instance for method chaining
      * @throws IllegalArgumentException if a name is {@code null} or restricted, or a name/value contains illegal characters;
      *         see {@link #header(String, Object)}
+     * @throws ArithmeticException if a header value is an {@link java.time.Instant} whose epoch-millisecond value overflows a {@code long}
      * @see HttpHeaders
      * @see HttpHeaders.Names
      * @see HttpHeaders.Values
      */
-    public HttpRequest headers(final String name1, final Object value1, final String name2, final Object value2) throws IllegalArgumentException {
+    public HttpRequest headers(final String name1, final Object value1, final String name2, final Object value2)
+            throws IllegalArgumentException, ArithmeticException {
+        N.checkArgNotNull(name1, cs.name1);
+        N.checkArgNotNull(name2, cs.name2);
+
         return header(name1, value1).header(name2, value2);
     }
 
@@ -858,12 +871,17 @@ public final class HttpRequest {
      * @return this HttpRequest instance for method chaining
      * @throws IllegalArgumentException if a name is {@code null} or restricted, or a name/value contains illegal characters;
      *         see {@link #header(String, Object)}
+     * @throws ArithmeticException if a header value is an {@link java.time.Instant} whose epoch-millisecond value overflows a {@code long}
      * @see HttpHeaders
      * @see HttpHeaders.Names
      * @see HttpHeaders.Values
      */
     public HttpRequest headers(final String name1, final Object value1, final String name2, final Object value2, final String name3, final Object value3)
-            throws IllegalArgumentException {
+            throws IllegalArgumentException, ArithmeticException {
+        N.checkArgNotNull(name1, cs.name1);
+        N.checkArgNotNull(name2, cs.name2);
+        N.checkArgNotNull(name3, cs.name3);
+
         return header(name1, value1).header(name2, value2).header(name3, value3);
     }
 
@@ -889,11 +907,13 @@ public final class HttpRequest {
      * @return this HttpRequest instance for method chaining
      * @throws IllegalArgumentException if a name is {@code null} or restricted, or a name/value contains illegal characters;
      *         see {@link #header(String, Object)}. Entries before the offending one have already been applied.
+     * @throws ArithmeticException if a header value is an {@link java.time.Instant} whose epoch-millisecond value overflows a {@code long}.
+     *         Entries before the offending one have already been applied.
      * @see HttpHeaders
      * @see HttpHeaders.Names
      * @see HttpHeaders.Values
      */
-    public HttpRequest headers(final Map<String, ?> headers) throws IllegalArgumentException {
+    public HttpRequest headers(final Map<String, ?> headers) throws IllegalArgumentException, ArithmeticException {
         if (N.notEmpty(headers)) {
             for (final Map.Entry<String, ?> entry : headers.entrySet()) {
                 header(entry.getKey(), entry.getValue());
@@ -960,11 +980,13 @@ public final class HttpRequest {
      *     .post();
      * }</pre>
      *
-     * @param json the JSON string to send as the request body
+     * @param json the JSON string to send as the request body (must not be {@code null})
      * @return this HttpRequest instance for method chaining
+     * @throws IllegalArgumentException if {@code json} is {@code null}
      * @see #jsonBody(Object)
      */
-    public HttpRequest jsonBody(final String json) {
+    public HttpRequest jsonBody(final String json) throws IllegalArgumentException {
+        N.checkArgNotNull(json, cs.json);
         // Build the body first: a serialization/encoding failure must not leave the Content-Type
         // switched while the previously configured body stays in place.
         final BodyPublisher publisher = BodyPublishers.ofString(json);
@@ -990,9 +1012,11 @@ public final class HttpRequest {
      *
      * @param obj the object to serialize to JSON and send as the request body
      * @return this HttpRequest instance for method chaining
+     * @throws com.landawn.abacus.exception.ParsingException if serializing {@code obj} to JSON fails because of unsupported or cyclic content
+     * @throws UncheckedIOException if a value serializer cannot read an underlying stream or reader while serializing {@code obj}
      * @see #jsonBody(String)
      */
-    public HttpRequest jsonBody(final Object obj) {
+    public HttpRequest jsonBody(final Object obj) throws com.landawn.abacus.exception.ParsingException, UncheckedIOException {
         // Build the body first: a serialization/encoding failure must not leave the Content-Type
         // switched while the previously configured body stays in place.
         final BodyPublisher publisher = BodyPublishers.ofString(N.toJson(obj));
@@ -1016,11 +1040,13 @@ public final class HttpRequest {
      *     .post();
      * }</pre>
      *
-     * @param xml the XML string to send as the request body
+     * @param xml the XML string to send as the request body (must not be {@code null})
      * @return this HttpRequest instance for method chaining
+     * @throws IllegalArgumentException if {@code xml} is {@code null}
      * @see #xmlBody(Object)
      */
-    public HttpRequest xmlBody(final String xml) {
+    public HttpRequest xmlBody(final String xml) throws IllegalArgumentException {
+        N.checkArgNotNull(xml, cs.xml);
         // Build the body first: a serialization/encoding failure must not leave the Content-Type
         // switched while the previously configured body stays in place.
         final BodyPublisher publisher = BodyPublishers.ofString(xml);
@@ -1047,9 +1073,11 @@ public final class HttpRequest {
      *
      * @param obj the object to serialize to XML and send as the request body
      * @return this HttpRequest instance for method chaining
+     * @throws com.landawn.abacus.exception.ParsingException if serializing {@code obj} to XML fails because of unsupported or cyclic content
+     * @throws UncheckedIOException if a value serializer cannot read an underlying stream or reader while serializing {@code obj}
      * @see #xmlBody(String)
      */
-    public HttpRequest xmlBody(final Object obj) {
+    public HttpRequest xmlBody(final Object obj) throws com.landawn.abacus.exception.ParsingException, UncheckedIOException {
         // Build the body first: a serialization/encoding failure must not leave the Content-Type
         // switched while the previously configured body stays in place.
         final BodyPublisher publisher = BodyPublishers.ofString(N.toXml(obj));
@@ -1228,18 +1256,18 @@ public final class HttpRequest {
      * }</pre>
      *
      * @param <T> the type of the result
-     * @param resultClass the class of the result type to deserialize the response body into
-     * @return the deserialized response body
-     * @throws IllegalArgumentException if the request URL (with any configured query) is not a valid {@code http} or {@code https} URI.
+     * @param resultClass the class of the result type to deserialize the response body into (may be {@code null}, {@code Void.class}, or
+     *        {@code void.class} to discard the response body)
+     * @return the deserialized response body, or {@code null} if {@code resultClass} is {@code null}, {@code Void.class}, or {@code void.class}
+     * @throws IllegalArgumentException if the request URL (with any configured query) is not a valid {@code http} or {@code https} URI, or a parser
+     *         for the response content format (such as XML or Kryo) is unavailable.
      * @throws UncheckedIOException if sending the request or receiving the response fails with an I/O error, or (as {@link HttpResponseException})
      *         the response status is not 2xx
      * @throws RuntimeException if the request is interrupted (the current thread's interrupt status is restored), or the response body cannot be
      *         converted to {@code resultClass}
      */
     public <T> T get(final Class<T> resultClass) throws IllegalArgumentException, UncheckedIOException, RuntimeException {
-        final BodyHandler<?> responseBodyHandler = createResponseBodyHandler(resultClass);
-
-        return getBody(get(responseBodyHandler), resultClass);
+        return execute(HttpMethod.GET, resultClass);
     }
 
     /**
@@ -1309,18 +1337,18 @@ public final class HttpRequest {
      * }</pre>
      *
      * @param <T> the type of the result
-     * @param resultClass the class of the result type to deserialize the response body into
-     * @return the deserialized response body
-     * @throws IllegalArgumentException if the request URL (with any configured query) is not a valid {@code http} or {@code https} URI.
+     * @param resultClass the class of the result type to deserialize the response body into (may be {@code null}, {@code Void.class}, or
+     *        {@code void.class} to discard the response body)
+     * @return the deserialized response body, or {@code null} if {@code resultClass} is {@code null}, {@code Void.class}, or {@code void.class}
+     * @throws IllegalArgumentException if the request URL (with any configured query) is not a valid {@code http} or {@code https} URI, or a parser
+     *         for the response content format (such as XML or Kryo) is unavailable.
      * @throws UncheckedIOException if sending the request or receiving the response fails with an I/O error, or (as {@link HttpResponseException})
      *         the response status is not 2xx
      * @throws RuntimeException if the request is interrupted (the current thread's interrupt status is restored), or the response body cannot be
      *         converted to {@code resultClass}
      */
     public <T> T post(final Class<T> resultClass) throws IllegalArgumentException, UncheckedIOException, RuntimeException {
-        final BodyHandler<?> responseBodyHandler = createResponseBodyHandler(resultClass);
-
-        return getBody(post(responseBodyHandler), resultClass);
+        return execute(HttpMethod.POST, resultClass);
     }
 
     /**
@@ -1389,18 +1417,18 @@ public final class HttpRequest {
      * }</pre>
      *
      * @param <T> the type of the result
-     * @param resultClass the class of the result type to deserialize the response body into
-     * @return the deserialized response body
-     * @throws IllegalArgumentException if the request URL (with any configured query) is not a valid {@code http} or {@code https} URI.
+     * @param resultClass the class of the result type to deserialize the response body into (may be {@code null}, {@code Void.class}, or
+     *        {@code void.class} to discard the response body)
+     * @return the deserialized response body, or {@code null} if {@code resultClass} is {@code null}, {@code Void.class}, or {@code void.class}
+     * @throws IllegalArgumentException if the request URL (with any configured query) is not a valid {@code http} or {@code https} URI, or a parser
+     *         for the response content format (such as XML or Kryo) is unavailable.
      * @throws UncheckedIOException if sending the request or receiving the response fails with an I/O error, or (as {@link HttpResponseException})
      *         the response status is not 2xx
      * @throws RuntimeException if the request is interrupted (the current thread's interrupt status is restored), or the response body cannot be
      *         converted to {@code resultClass}
      */
     public <T> T put(final Class<T> resultClass) throws IllegalArgumentException, UncheckedIOException, RuntimeException {
-        final BodyHandler<?> responseBodyHandler = createResponseBodyHandler(resultClass);
-
-        return getBody(put(responseBodyHandler), resultClass);
+        return execute(HttpMethod.PUT, resultClass);
     }
 
     /**
@@ -1474,18 +1502,18 @@ public final class HttpRequest {
      * }</pre>
      *
      * @param <T> the type of the result
-     * @param resultClass the class of the result type to deserialize the response body into
-     * @return the deserialized response body
-     * @throws IllegalArgumentException if the request URL (with any configured query) is not a valid {@code http} or {@code https} URI.
+     * @param resultClass the class of the result type to deserialize the response body into (may be {@code null}, {@code Void.class}, or
+     *        {@code void.class} to discard the response body)
+     * @return the deserialized response body, or {@code null} if {@code resultClass} is {@code null}, {@code Void.class}, or {@code void.class}
+     * @throws IllegalArgumentException if the request URL (with any configured query) is not a valid {@code http} or {@code https} URI, or a parser
+     *         for the response content format (such as XML or Kryo) is unavailable.
      * @throws UncheckedIOException if sending the request or receiving the response fails with an I/O error, or (as {@link HttpResponseException})
      *         the response status is not 2xx
      * @throws RuntimeException if the request is interrupted (the current thread's interrupt status is restored), or the response body cannot be
      *         converted to {@code resultClass}
      */
     public <T> T patch(final Class<T> resultClass) throws IllegalArgumentException, UncheckedIOException, RuntimeException {
-        final BodyHandler<?> responseBodyHandler = createResponseBodyHandler(resultClass);
-
-        return getBody(patch(responseBodyHandler), resultClass);
+        return execute(HttpMethod.PATCH, resultClass);
     }
 
     /**
@@ -1547,18 +1575,18 @@ public final class HttpRequest {
      * }</pre>
      *
      * @param <T> the type of the result
-     * @param resultClass the class of the result type to deserialize the response body into
-     * @return the deserialized response body
-     * @throws IllegalArgumentException if the request URL (with any configured query) is not a valid {@code http} or {@code https} URI.
+     * @param resultClass the class of the result type to deserialize the response body into (may be {@code null}, {@code Void.class}, or
+     *        {@code void.class} to discard the response body)
+     * @return the deserialized response body, or {@code null} if {@code resultClass} is {@code null}, {@code Void.class}, or {@code void.class}
+     * @throws IllegalArgumentException if the request URL (with any configured query) is not a valid {@code http} or {@code https} URI, or a parser
+     *         for the response content format (such as XML or Kryo) is unavailable.
      * @throws UncheckedIOException if sending the request or receiving the response fails with an I/O error, or (as {@link HttpResponseException})
      *         the response status is not 2xx
      * @throws RuntimeException if the request is interrupted (the current thread's interrupt status is restored), or the response body cannot be
      *         converted to {@code resultClass}
      */
     public <T> T delete(final Class<T> resultClass) throws IllegalArgumentException, UncheckedIOException, RuntimeException {
-        final BodyHandler<?> responseBodyHandler = createResponseBodyHandler(resultClass);
-
-        return getBody(delete(responseBodyHandler), resultClass);
+        return execute(HttpMethod.DELETE, resultClass);
     }
 
     /**
@@ -1651,21 +1679,27 @@ public final class HttpRequest {
         N.checkArgNotNull(responseBodyHandler, cs.responseBodyHandler);
 
         final HttpClient httpClientToUse = checkUrlAndHttpClient();
+        // Snapshot ownership at launch so later mutations on this mutable builder cannot close a caller-owned client.
+        final boolean ownedClient = closeHttpClientAfterExecution && !isSharedClient(httpClientToUse);
         final HttpResponse<T> response;
 
         try {
-            response = httpClientToUse.send(requestBuilder.method(httpMethod.name(), checkBodyPublisher()).build(), responseBodyHandler);
+            final java.net.http.HttpRequest builtRequest = requestBuilder.method(httpMethod.name(), checkBodyPublisher()).build();
+            if (responseBodyHandler instanceof StringResponseBodyHandler stringHandler && stringHandler.fallbackCharset == null) {
+                stringHandler.fallbackCharset = HttpUtil.getCharset(builtRequest.headers().firstValue(HttpHeaders.Names.CONTENT_TYPE).orElse(null));
+            }
+            response = httpClientToUse.send(builtRequest, responseBodyHandler);
         } catch (final InterruptedException e) {
             Thread.currentThread().interrupt();
             final RuntimeException primary = ExceptionUtil.toRuntimeException(e, true);
-            doAfterExecutionPreservingPrimary(httpClientToUse, primary);
+            doAfterExecutionPreservingPrimary(httpClientToUse, ownedClient, primary);
             throw primary;
         } catch (final IOException e) {
             final RuntimeException primary = ExceptionUtil.toRuntimeException(e, true);
-            doAfterExecutionPreservingPrimary(httpClientToUse, primary);
+            doAfterExecutionPreservingPrimary(httpClientToUse, ownedClient, primary);
             throw primary;
         } catch (final RuntimeException | Error e) {
-            doAfterExecutionPreservingPrimary(httpClientToUse, e);
+            doAfterExecutionPreservingPrimary(httpClientToUse, ownedClient, e);
             throw e;
         }
 
@@ -1677,11 +1711,11 @@ public final class HttpRequest {
             checkStringBodyDecoding(response, responseBodyHandler);
             responseBody = response.body();
         } catch (final RuntimeException | Error e) {
-            doAfterExecutionPreservingPrimary(httpClientToUse, e);
+            doAfterExecutionPreservingPrimary(httpClientToUse, ownedClient, e);
             throw e;
         }
 
-        return prepareResponseForClientCleanup(response, responseBody, httpClientToUse);
+        return prepareResponseForClientCleanup(response, responseBody, httpClientToUse, ownedClient);
     }
 
     /**
@@ -1697,10 +1731,12 @@ public final class HttpRequest {
      *
      * @param <T> the type of the result
      * @param httpMethod the HTTP method to use (GET, POST, PUT, PATCH, DELETE, HEAD)
-     * @param resultClass the class of the result type to deserialize the response body into
-     * @return the deserialized response body
+     * @param resultClass the class of the result type to deserialize the response body into (may be {@code null}, {@code Void.class}, or
+     *        {@code void.class} to discard the response body)
+     * @return the deserialized response body, or {@code null} if {@code resultClass} is {@code null}, {@code Void.class}, or {@code void.class}
      * @throws IllegalArgumentException if {@code httpMethod} is {@code null}, the request URL (with any configured query) is not a valid {@code http}
-     *         or {@code https} URI, or {@code httpMethod} is {@link HttpMethod#CONNECT}, which the JDK client rejects.
+     *         or {@code https} URI, {@code httpMethod} is {@link HttpMethod#CONNECT}, which the JDK client rejects, or a parser for the response
+     *         content format (such as XML or Kryo) is unavailable.
      * @throws UncheckedIOException if sending the request or receiving the response fails with an I/O error, or (as {@link HttpResponseException})
      *         the response status is not 2xx
      * @throws RuntimeException if the request is interrupted (the current thread's interrupt status is restored), or the response body cannot be
@@ -1708,9 +1744,43 @@ public final class HttpRequest {
      */
     @Beta
     public <T> T execute(final HttpMethod httpMethod, final Class<T> resultClass) throws IllegalArgumentException, UncheckedIOException, RuntimeException {
-        final BodyHandler<?> responseBodyHandler = createResponseBodyHandler(resultClass);
+        N.checkArgNotNull(httpMethod, cs.httpMethod);
 
-        return getBody(execute(httpMethod, responseBodyHandler), resultClass);
+        final HttpClient httpClientToUse = checkUrlAndHttpClient();
+        final boolean ownedClient = closeHttpClientAfterExecution && !isSharedClient(httpClientToUse);
+        final HttpResponse<?> response;
+        final String reqContentType;
+
+        try {
+            final java.net.http.HttpRequest builtRequest = requestBuilder.method(httpMethod.name(), checkBodyPublisher()).build();
+            reqContentType = requestContentType != null ? requestContentType : builtRequest.headers().firstValue(HttpHeaders.Names.CONTENT_TYPE).orElse(null);
+            final BodyHandler<?> responseBodyHandler = createResponseBodyHandler(resultClass, reqContentType);
+            response = httpClientToUse.send(builtRequest, responseBodyHandler);
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+            final RuntimeException primary = ExceptionUtil.toRuntimeException(e, true);
+            doAfterExecutionPreservingPrimary(httpClientToUse, ownedClient, primary);
+            throw primary;
+        } catch (final IOException e) {
+            final RuntimeException primary = ExceptionUtil.toRuntimeException(e, true);
+            doAfterExecutionPreservingPrimary(httpClientToUse, ownedClient, primary);
+            throw primary;
+        } catch (final RuntimeException | Error e) {
+            doAfterExecutionPreservingPrimary(httpClientToUse, ownedClient, e);
+            throw e;
+        }
+
+        final Object responseBody;
+
+        try {
+            responseBody = response.body();
+        } catch (final RuntimeException | Error e) {
+            doAfterExecutionPreservingPrimary(httpClientToUse, ownedClient, e);
+            throw e;
+        }
+
+        return getBody(prepareResponseForClientCleanup((HttpResponse<Object>) response, responseBody, httpClientToUse, ownedClient), resultClass,
+                reqContentType);
     }
 
     private HttpClient checkUrlAndHttpClient() {
@@ -1752,16 +1822,20 @@ public final class HttpRequest {
      * @param httpClientUsed the client that executed the request
      */
     void doAfterExecution(final HttpClient httpClientUsed) {
+        doAfterExecution(httpClientUsed, closeHttpClientAfterExecution && !isSharedClient(httpClientUsed));
+    }
+
+    private static void doAfterExecution(final HttpClient httpClientUsed, final boolean ownedClient) {
         try {
-            closeOwnedHttpClient(httpClientUsed);
+            closeOwnedHttpClient(httpClientUsed, ownedClient);
         } catch (final Exception e) {
             // ignore — best effort cleanup
         }
     }
 
-    private void doAfterExecutionPreservingPrimary(final HttpClient httpClientUsed, final Throwable primary) {
+    private static void doAfterExecutionPreservingPrimary(final HttpClient httpClientUsed, final boolean ownedClient, final Throwable primary) {
         try {
-            closeOwnedHttpClient(httpClientUsed);
+            closeOwnedHttpClient(httpClientUsed, ownedClient);
         } catch (final RuntimeException | Error cleanupFailure) {
             if (cleanupFailure != primary) {
                 primary.addSuppressed(cleanupFailure);
@@ -1771,9 +1845,9 @@ public final class HttpRequest {
         }
     }
 
-    private void doAfterExecutionPropagatingUnchecked(final HttpClient httpClientUsed) {
+    private static void doAfterExecutionPropagatingUnchecked(final HttpClient httpClientUsed, final boolean ownedClient) {
         try {
-            closeOwnedHttpClient(httpClientUsed);
+            closeOwnedHttpClient(httpClientUsed, ownedClient);
         } catch (final RuntimeException | Error e) {
             throw e;
         } catch (final Exception e) {
@@ -1784,17 +1858,17 @@ public final class HttpRequest {
     /**
      * @throws Exception if closing an owned HTTP client through {@link AutoCloseable#close()} fails
      */
-    private void closeOwnedHttpClient(final HttpClient httpClientUsed) throws Exception {
+    private static void closeOwnedHttpClient(final HttpClient httpClientUsed, final boolean ownedClient) throws Exception {
         // A shared client (the default one or a per-connect-timeout one) serves other requests and is never closed.
-        if (closeHttpClientAfterExecution && !isSharedClient(httpClientUsed) && httpClientUsed instanceof AutoCloseable ac) {
+        if (ownedClient && httpClientUsed instanceof AutoCloseable ac) {
             // Java 21+ HttpClient implements AutoCloseable; shut it down to release internal executor threads.
             ac.close();
         }
     }
 
-    private void shutdownStreamingClient(final HttpClient httpClientUsed, final Object body) {
+    private static void shutdownStreamingClient(final HttpClient httpClientUsed, final boolean ownedClient, final Object body) {
         try {
-            if (closeHttpClientAfterExecution && !isSharedClient(httpClientUsed)) {
+            if (ownedClient) {
                 // close() waits for consumption, which cannot start until this response is delivered.
                 // Orderly shutdown preserves the in-flight body while rejecting further requests.
                 httpClientUsed.shutdown();
@@ -1869,10 +1943,11 @@ public final class HttpRequest {
      * }</pre>
      *
      * @param <T> the type of the result
-     * @param resultClass the class of the result type to deserialize the response body into
-     * @return a CompletableFuture that completes with the deserialized response body, or exceptionally with
-     *         {@link HttpResponseException} (surfacing as {@code CompletionException}/{@code ExecutionException})
-     *         for a non-2xx status
+     * @param resultClass the class of the result type to deserialize the response body into (may be {@code null}, {@code Void.class}, or
+     *        {@code void.class} to discard the response body)
+     * @return a CompletableFuture that completes with the deserialized response body (or {@code null} when {@code resultClass} is {@code null},
+     *         {@code Void.class}, or {@code void.class}), or exceptionally with {@link HttpResponseException} (surfacing as
+     *         {@code CompletionException}/{@code ExecutionException}) for a non-2xx status
      * @throws IllegalArgumentException if the request URL (with any configured query) is not a valid {@code http} or {@code https} URI.
      */
     public <T> CompletableFuture<T> asyncGet(final Class<T> resultClass) throws IllegalArgumentException {
@@ -1982,10 +2057,11 @@ public final class HttpRequest {
      * }</pre>
      *
      * @param <T> the type of the result
-     * @param resultClass the class of the result type to deserialize the response body into
-     * @return a CompletableFuture that completes with the deserialized response body, or exceptionally with
-     *         {@link HttpResponseException} (surfacing as {@code CompletionException}/{@code ExecutionException})
-     *         for a non-2xx status
+     * @param resultClass the class of the result type to deserialize the response body into (may be {@code null}, {@code Void.class}, or
+     *        {@code void.class} to discard the response body)
+     * @return a CompletableFuture that completes with the deserialized response body (or {@code null} when {@code resultClass} is {@code null},
+     *         {@code Void.class}, or {@code void.class}), or exceptionally with {@link HttpResponseException} (surfacing as
+     *         {@code CompletionException}/{@code ExecutionException}) for a non-2xx status
      * @throws IllegalArgumentException if the request URL (with any configured query) is not a valid {@code http} or {@code https} URI.
      */
     public <T> CompletableFuture<T> asyncPost(final Class<T> resultClass) throws IllegalArgumentException {
@@ -2097,10 +2173,11 @@ public final class HttpRequest {
      * }</pre>
      *
      * @param <T> the type of the result
-     * @param resultClass the class of the result type to deserialize the response body into
-     * @return a CompletableFuture that completes with the deserialized response body, or exceptionally with
-     *         {@link HttpResponseException} (surfacing as {@code CompletionException}/{@code ExecutionException})
-     *         for a non-2xx status
+     * @param resultClass the class of the result type to deserialize the response body into (may be {@code null}, {@code Void.class}, or
+     *        {@code void.class} to discard the response body)
+     * @return a CompletableFuture that completes with the deserialized response body (or {@code null} when {@code resultClass} is {@code null},
+     *         {@code Void.class}, or {@code void.class}), or exceptionally with {@link HttpResponseException} (surfacing as
+     *         {@code CompletionException}/{@code ExecutionException}) for a non-2xx status
      * @throws IllegalArgumentException if the request URL (with any configured query) is not a valid {@code http} or {@code https} URI.
      */
     public <T> CompletableFuture<T> asyncPut(final Class<T> resultClass) throws IllegalArgumentException {
@@ -2222,10 +2299,11 @@ public final class HttpRequest {
      * }</pre>
      *
      * @param <T> the type of the result
-     * @param resultClass the class of the result type to deserialize the response body into
-     * @return a CompletableFuture that completes with the deserialized response body, or exceptionally with
-     *         {@link HttpResponseException} (surfacing as {@code CompletionException}/{@code ExecutionException})
-     *         for a non-2xx status
+     * @param resultClass the class of the result type to deserialize the response body into (may be {@code null}, {@code Void.class}, or
+     *        {@code void.class} to discard the response body)
+     * @return a CompletableFuture that completes with the deserialized response body (or {@code null} when {@code resultClass} is {@code null},
+     *         {@code Void.class}, or {@code void.class}), or exceptionally with {@link HttpResponseException} (surfacing as
+     *         {@code CompletionException}/{@code ExecutionException}) for a non-2xx status
      * @throws IllegalArgumentException if the request URL (with any configured query) is not a valid {@code http} or {@code https} URI.
      */
     public <T> CompletableFuture<T> asyncPatch(final Class<T> resultClass) throws IllegalArgumentException {
@@ -2335,10 +2413,11 @@ public final class HttpRequest {
      * }</pre>
      *
      * @param <T> the type of the result
-     * @param resultClass the class of the result type to deserialize the response body into
-     * @return a CompletableFuture that completes with the deserialized response body, or exceptionally with
-     *         {@link HttpResponseException} (surfacing as {@code CompletionException}/{@code ExecutionException})
-     *         for a non-2xx status
+     * @param resultClass the class of the result type to deserialize the response body into (may be {@code null}, {@code Void.class}, or
+     *        {@code void.class} to discard the response body)
+     * @return a CompletableFuture that completes with the deserialized response body (or {@code null} when {@code resultClass} is {@code null},
+     *         {@code Void.class}, or {@code void.class}), or exceptionally with {@link HttpResponseException} (surfacing as
+     *         {@code CompletionException}/{@code ExecutionException}) for a non-2xx status
      * @throws IllegalArgumentException if the request URL (with any configured query) is not a valid {@code http} or {@code https} URI.
      */
     public <T> CompletableFuture<T> asyncDelete(final Class<T> resultClass) throws IllegalArgumentException {
@@ -2474,14 +2553,17 @@ public final class HttpRequest {
         N.checkArgNotNull(responseBodyHandler, cs.responseBodyHandler);
 
         final HttpClient httpClientToUse = checkUrlAndHttpClient();
-        final ClientCleanup clientCleanup = new ClientCleanup(httpClientToUse);
+        final ClientCleanup clientCleanup = new ClientCleanup(httpClientToUse, closeHttpClientAfterExecution && !isSharedClient(httpClientToUse));
 
         try {
-            return observeAsyncExecution(httpClientToUse.sendAsync(requestBuilder.method(httpMethod.name(), checkBodyPublisher()).build(), responseBodyHandler),
-                    response -> {
-                        checkStringBodyDecoding(response, responseBodyHandler);
-                        return prepareResponseForClientCleanup(response, clientCleanup);
-                    }, clientCleanup);
+            final java.net.http.HttpRequest builtRequest = requestBuilder.method(httpMethod.name(), checkBodyPublisher()).build();
+            if (responseBodyHandler instanceof StringResponseBodyHandler stringHandler && stringHandler.fallbackCharset == null) {
+                stringHandler.fallbackCharset = HttpUtil.getCharset(builtRequest.headers().firstValue(HttpHeaders.Names.CONTENT_TYPE).orElse(null));
+            }
+            return observeAsyncExecution(httpClientToUse.sendAsync(builtRequest, responseBodyHandler), response -> {
+                checkStringBodyDecoding(response, responseBodyHandler);
+                return prepareResponseForClientCleanup(response, clientCleanup);
+            }, clientCleanup);
         } catch (final RuntimeException | Error e) {
             clientCleanup.preservePrimary(e);
             throw e;
@@ -2514,10 +2596,11 @@ public final class HttpRequest {
      *
      * @param <T> the type of the result
      * @param httpMethod the HTTP method to use (GET, POST, PUT, PATCH, DELETE, HEAD)
-     * @param resultClass the class of the result type to deserialize the response body into
-     * @return a CompletableFuture that completes with the deserialized response body, or exceptionally with
-     *         {@link HttpResponseException} (surfacing as {@code CompletionException}/{@code ExecutionException})
-     *         for a non-2xx status
+     * @param resultClass the class of the result type to deserialize the response body into (may be {@code null}, {@code Void.class}, or
+     *        {@code void.class} to discard the response body)
+     * @return a CompletableFuture that completes with the deserialized response body (or {@code null} when {@code resultClass} is {@code null},
+     *         {@code Void.class}, or {@code void.class}), or exceptionally with {@link HttpResponseException} (surfacing as
+     *         {@code CompletionException}/{@code ExecutionException}) for a non-2xx status
      * @throws IllegalArgumentException if {@code httpMethod} is {@code null}, the request URL (with any configured query) is not a valid {@code http}
      *         or {@code https} URI, or {@code httpMethod} is {@link HttpMethod#CONNECT}, which the JDK client rejects.
      */
@@ -2525,15 +2608,18 @@ public final class HttpRequest {
     public <T> CompletableFuture<T> asyncExecute(final HttpMethod httpMethod, final Class<T> resultClass) throws IllegalArgumentException {
         N.checkArgNotNull(httpMethod, cs.httpMethod);
 
-        final BodyHandler<?> responseBodyHandler = createResponseBodyHandler(resultClass);
         final HttpClient httpClientToUse = checkUrlAndHttpClient();
-        final ClientCleanup clientCleanup = new ClientCleanup(httpClientToUse);
+        final ClientCleanup clientCleanup = new ClientCleanup(httpClientToUse, closeHttpClientAfterExecution && !isSharedClient(httpClientToUse));
 
         try {
+            final java.net.http.HttpRequest builtRequest = requestBuilder.method(httpMethod.name(), checkBodyPublisher()).build();
+            final String reqContentType = requestContentType != null ? requestContentType
+                    : builtRequest.headers().firstValue(HttpHeaders.Names.CONTENT_TYPE).orElse(null);
+            final BodyHandler<?> responseBodyHandler = createResponseBodyHandler(resultClass, reqContentType);
             // Typed errors are streamed and read only to a bounded prefix. Move their conversion
             // off the client's I/O executor, which may have only one thread needed to deliver bytes.
-            return observeAsyncExecution(httpClientToUse.sendAsync(requestBuilder.method(httpMethod.name(), checkBodyPublisher()).build(), responseBodyHandler),
-                    response -> getBody(prepareResponseForClientCleanup(response, clientCleanup), resultClass), clientCleanup, true);
+            return observeAsyncExecution(httpClientToUse.sendAsync(builtRequest, responseBodyHandler),
+                    response -> getBody(prepareResponseForClientCleanup(response, clientCleanup), resultClass, reqContentType), clientCleanup, true);
         } catch (final RuntimeException | Error e) {
             clientCleanup.preservePrimary(e);
             throw e;
@@ -2576,12 +2662,17 @@ public final class HttpRequest {
         N.checkArgNotNull(pushPromiseHandler, cs.pushPromiseHandler);
 
         final HttpClient httpClientToUse = checkUrlAndHttpClient();
-        final ClientCleanup clientCleanup = new ClientCleanup(httpClientToUse);
+        final ClientCleanup clientCleanup = new ClientCleanup(httpClientToUse, closeHttpClientAfterExecution && !isSharedClient(httpClientToUse), true);
 
         try {
+            // Accepted HTTP/2 push promises may outlive the main response; orderly non-blocking shutdown()
+            // avoids deadlocking in HttpClient.close() before the caller can observe or consume pushed streams.
             return observeAsyncExecution(
                     httpClientToUse.sendAsync(requestBuilder.method(httpMethod.name(), checkBodyPublisher()).build(), responseBodyHandler, pushPromiseHandler),
-                    response -> prepareResponseForClientCleanup(response, clientCleanup), clientCleanup);
+                    response -> {
+                        clientCleanup.shutdownStreaming(response.body());
+                        return response;
+                    }, clientCleanup);
         } catch (final RuntimeException | Error e) {
             clientCleanup.preservePrimary(e);
             throw e;
@@ -2601,7 +2692,7 @@ public final class HttpRequest {
         // therefore cannot detach cleanup from the request that is still running upstream.
         final BiConsumer<S, Throwable> completion = (upstreamResult, upstreamFailure) -> {
             if (upstreamFailure != null) {
-                clientCleanup.preservePrimary(upstreamFailure);
+                clientCleanup.preservePrimaryAsync(upstreamFailure);
                 result.completeExceptionally(upstreamFailure);
                 return;
             }
@@ -2611,7 +2702,7 @@ public final class HttpRequest {
             try {
                 mappedResult = resultMapper.apply(upstreamResult);
             } catch (final Throwable e) {
-                clientCleanup.preservePrimary(e);
+                clientCleanup.preservePrimaryAsync(e);
                 result.completeExceptionally(e);
                 return;
             }
@@ -2671,57 +2762,90 @@ public final class HttpRequest {
         }
     }
 
-    private final class ClientCleanup {
+    // Static so async callbacks and CleanupInputStream never pin HttpRequest.this (and its BodyPublisher).
+    private static final class ClientCleanup {
         private final HttpClient httpClientUsed;
+        private final boolean ownedClient;
+        private final boolean nonBlockingAsyncCleanup;
         private final AtomicBoolean claimed = new AtomicBoolean();
 
-        private ClientCleanup(final HttpClient httpClientUsed) {
+        private ClientCleanup(final HttpClient httpClientUsed, final boolean ownedClient) {
+            this(httpClientUsed, ownedClient, false);
+        }
+
+        private ClientCleanup(final HttpClient httpClientUsed, final boolean ownedClient, final boolean nonBlockingAsyncCleanup) {
             this.httpClientUsed = httpClientUsed;
+            this.ownedClient = ownedClient;
+            this.nonBlockingAsyncCleanup = nonBlockingAsyncCleanup;
         }
 
         private void bestEffort() {
             if (claimed.compareAndSet(false, true)) {
-                doAfterExecution(httpClientUsed);
+                doAfterExecution(httpClientUsed, ownedClient);
             }
         }
 
         private void preservePrimary(final Throwable primary) {
             if (claimed.compareAndSet(false, true)) {
-                doAfterExecutionPreservingPrimary(httpClientUsed, primary);
+                doAfterExecutionPreservingPrimary(httpClientUsed, ownedClient, primary);
+            }
+        }
+
+        private void preservePrimaryAsync(final Throwable primary) {
+            if (nonBlockingAsyncCleanup) {
+                if (claimed.compareAndSet(false, true) && ownedClient) {
+                    try {
+                        httpClientUsed.shutdown();
+                    } catch (final RuntimeException | Error cleanupFailure) {
+                        if (cleanupFailure != primary) {
+                            primary.addSuppressed(cleanupFailure);
+                        }
+                    }
+                }
+            } else {
+                preservePrimary(primary);
             }
         }
 
         private void propagateUnchecked() {
             if (claimed.compareAndSet(false, true)) {
-                doAfterExecutionPropagatingUnchecked(httpClientUsed);
+                doAfterExecutionPropagatingUnchecked(httpClientUsed, ownedClient);
             }
         }
 
         private void shutdownStreaming(final Object body) {
             if (claimed.compareAndSet(false, true)) {
-                shutdownStreamingClient(httpClientUsed, body);
+                shutdownStreamingClient(httpClientUsed, ownedClient, body);
             }
         }
     }
 
-    private <T> HttpResponse<T> prepareResponseForClientCleanup(final HttpResponse<T> response, final T responseBody, final HttpClient httpClientUsed) {
+    private static <T> HttpResponse<T> prepareResponseForClientCleanup(final HttpResponse<T> response, final T responseBody, final HttpClient httpClientUsed,
+            final boolean ownedClient) {
+        // An InputStream body is always wrapped, as in r148 (pinned by HttpCleanupPerformance20261008Test); for a
+        // caller-owned client the wrapper's cleanup does nothing. Only the non-stream work is skipped for such a client.
         if (responseBody instanceof InputStream inputStream) {
             @SuppressWarnings("unchecked")
-            final T body = (T) new CleanupInputStream(inputStream, inputStream instanceof ParsedBodyInputStream ? () -> doAfterExecution(httpClientUsed)
-                    : () -> doAfterExecutionPropagatingUnchecked(httpClientUsed));
+            final T body = (T) new CleanupInputStream(inputStream,
+                    inputStream instanceof ParsedBodyInputStream ? () -> doAfterExecution(httpClientUsed, ownedClient)
+                            : () -> doAfterExecutionPropagatingUnchecked(httpClientUsed, ownedClient));
 
             return new DelegatingHttpResponse<>(response, body);
         }
 
+        if (!ownedClient) {
+            return response;
+        }
+
         if (responseBody instanceof BaseStream<?, ?> || responseBody instanceof Flow.Publisher<?>) {
-            shutdownStreamingClient(httpClientUsed, responseBody);
+            shutdownStreamingClient(httpClientUsed, true, responseBody);
         } else {
-            doAfterExecution(httpClientUsed);
+            doAfterExecution(httpClientUsed, true);
         }
         return response;
     }
 
-    private <T> HttpResponse<T> prepareResponseForClientCleanup(final HttpResponse<T> response, final ClientCleanup clientCleanup) {
+    private static <T> HttpResponse<T> prepareResponseForClientCleanup(final HttpResponse<T> response, final ClientCleanup clientCleanup) {
         final T responseBody = response.body();
 
         if (responseBody instanceof InputStream inputStream) {
@@ -2730,6 +2854,10 @@ public final class HttpRequest {
                     inputStream instanceof ParsedBodyInputStream ? clientCleanup::bestEffort : clientCleanup::propagateUnchecked);
 
             return new DelegatingHttpResponse<>(response, body);
+        }
+
+        if (!clientCleanup.ownedClient) {
+            return response;
         }
 
         if (responseBody instanceof BaseStream<?, ?> || responseBody instanceof Flow.Publisher<?>) {
@@ -2873,20 +3001,26 @@ public final class HttpRequest {
         return bodyPublisher == null ? BodyPublishers.noBody() : bodyPublisher;
     }
 
+    @SuppressWarnings("unused")
     private BodyHandler<Object> createResponseBodyHandler(final Class<?> resultClass) {
+        return createResponseBodyHandler(resultClass, requestContentType);
+    }
+
+    private BodyHandler<Object> createResponseBodyHandler(final Class<?> resultClass, final String reqContentType) {
+        final ContentFormat reqFormat = HttpUtil.getContentFormat(reqContentType, null);
         return responseInfo -> {
             final BodySubscriber<?> subscriber;
             if (!HttpUtil.isSuccessfulResponseCode(responseInfo.statusCode())) {
                 // Select this before the result type: even Void errors need bounded diagnostics,
                 // and buffering compressed errors first would leave their memory use unbounded.
                 subscriber = BodySubscribers.ofInputStream();
-            } else if (resultClass == null || resultClass.equals(Void.class)) {
+            } else if (resultClass == null || resultClass.equals(Void.class) || resultClass.equals(void.class)) {
                 subscriber = BodySubscribers.discarding();
             } else if (resultClass.isAssignableFrom(InputStream.class)) { // Intentional support for supertypes of InputStream.
                 subscriber = BodySubscribers.ofInputStream();
             } else {
-                final ContentFormat format = HttpUtil.getContentFormat(responseInfo.headers().firstValue(HttpHeaders.Names.CONTENT_TYPE).orElse(null),
-                        responseInfo.headers().firstValue(HttpHeaders.Names.CONTENT_ENCODING).orElse(null));
+                final ContentFormat format = resolveResponseContentFormat(responseInfo.headers().firstValue(HttpHeaders.Names.CONTENT_TYPE).orElse(null),
+                        getContentEncodingHeader(responseInfo.headers()), reqFormat);
                 // Parsers can consume a bounded-buffer Reader directly. Explicit text/byte results and
                 // conversions without a known structured format still need the complete value.
                 // XML is streamed too (lower memory) although its Reader parse, unlike the String parse, does not reject
@@ -2898,6 +3032,60 @@ public final class HttpRequest {
             // Only adapt the subscriber's type here; blocking body reads must happen after delivery.
             return BodySubscribers.mapping(subscriber, body -> body);
         };
+    }
+
+    private static String getContentEncodingHeader(final java.net.http.HttpHeaders headers) {
+        final List<String> values = headers.allValues(HttpHeaders.Names.CONTENT_ENCODING);
+
+        if (values.isEmpty()) {
+            return null;
+        }
+
+        return values.size() == 1 ? values.get(0) : Strings.join(values, ", ");
+    }
+
+    // ContentFormat.KRYO carries "kryo" as its contentEncoding() even though it is a serialization
+    // format rather than a compression coding; exclude it from compression/decompression predicates.
+    private static boolean isCompressedFormat(final ContentFormat format) {
+        return format != null && format != ContentFormat.KRYO && Strings.isNotEmpty(HttpUtil.getContentEncoding(format));
+    }
+
+    private static ContentFormat resolveDecompressionFormat(final String respContentEncoding) {
+        if (Strings.isEmpty(respContentEncoding)) {
+            return ContentFormat.NONE;
+        }
+
+        final ContentFormat format = HttpUtil.getContentFormat(null, respContentEncoding);
+        return isCompressedFormat(format) ? format : ContentFormat.NONE;
+    }
+
+    private static ContentFormat resolveResponseContentFormat(final String respContentType, final String respContentEncoding,
+            final ContentFormat requestContentFormat) {
+        // Fix (review 2026-11-26): ContentFormat.KRYO declares an empty contentType(), so a Content-Type-less reply to
+        // an application/kryo request resolved to NONE and its Kryo bytes were parsed as JSON. Fall back to the
+        // request's "application/kryo" media type, as HttpUtil.getResponseContentFormat (HttpClient) and OkHttpRequest do.
+        final boolean kryoFallback = Strings.isEmpty(respContentType) && requestContentFormat == ContentFormat.KRYO;
+        final String fallbackContentType = kryoFallback ? HttpHeaders.Values.APPLICATION_KRYO
+                : Strings.isEmpty(respContentType) && requestContentFormat != null ? requestContentFormat.contentType() : respContentType;
+        final ContentFormat format = HttpUtil.getContentFormat(fallbackContentType, respContentEncoding);
+
+        if (format == ContentFormat.NONE && Strings.isNotEmpty(respContentEncoding)) {
+            final ContentFormat encodingFormat = resolveDecompressionFormat(respContentEncoding);
+            if (isCompressedFormat(encodingFormat)) {
+                // When the response declared a media type that has no compressed ContentFormat variant
+                // (e.g. FORM_URL_ENCODED or KRYO with gzip), retain the media type for deserialization while
+                // callers decompress via resolveDecompressionFormat(respContentEncoding). When Content-Type
+                // was omitted, fall back to the encoding-only format (matching existing JSON fallback), except
+                // for a Kryo request, whose media type is retained as above.
+                if (Strings.isNotEmpty(respContentType) || kryoFallback) {
+                    final ContentFormat mediaFormat = HttpUtil.getContentFormat(fallbackContentType, null);
+                    return mediaFormat != ContentFormat.NONE ? mediaFormat : encodingFormat;
+                }
+                return encodingFormat;
+            }
+        }
+
+        return format;
     }
 
     // Marks a stream consumed internally, whose client cleanup retains the buffered-result policy.
@@ -2913,42 +3101,46 @@ public final class HttpRequest {
      *
      * @param httpMethod the request method, used to identify responses that cannot carry content
      * @return a body handler that decompresses the response body and decodes it with the charset
-     *         declared by the response {@code Content-Type}
+     *         declared by the response {@code Content-Type} (falling back to the request charset, or UTF-8)
      */
-    private static BodyHandler<String> createStringResponseBodyHandler(final HttpMethod httpMethod) {
+    private BodyHandler<String> createStringResponseBodyHandler(final HttpMethod httpMethod) {
         // Decode diagnostics belong to one execution. Never cache this stateful handler across requests.
-        return new StringResponseBodyHandler(httpMethod);
+        return new StringResponseBodyHandler(httpMethod, requestContentType != null ? HttpUtil.getCharset(requestContentType) : null);
     }
 
     private static final class StringResponseBodyHandler implements BodyHandler<String> {
         private final HttpMethod method;
+        private volatile Charset fallbackCharset;
         // Publishing a failure also publishes its raw prefix and charset to synchronous/async response checks.
         private volatile RuntimeException decodingFailure;
         private byte[] rawBody;
         private Charset charset;
 
-        private StringResponseBodyHandler(final HttpMethod method) {
+        private StringResponseBodyHandler(final HttpMethod method, final Charset fallbackCharset) {
             this.method = method;
+            this.fallbackCharset = fallbackCharset;
         }
 
         @Override
         public HttpResponse.BodySubscriber<String> apply(final HttpResponse.ResponseInfo responseInfo) {
             final String contentType = responseInfo.headers().firstValue(HttpHeaders.Names.CONTENT_TYPE).orElse(null);
-            final String encoding = responseInfo.headers().firstValue(HttpHeaders.Names.CONTENT_ENCODING).orElse(null);
-            charset = HttpUtil.getCharset(contentType);
+            final String encoding = getContentEncodingHeader(responseInfo.headers());
+            final Charset fb = fallbackCharset != null ? fallbackCharset : HttpUtil.DEFAULT_CHARSET;
+            final Charset responseCharset = HttpUtil.getCharset(contentType, fb);
             final ContentFormat format = HttpUtil.hasResponseBody(method == null ? null : method.name(), responseInfo.statusCode())
-                    ? HttpUtil.getContentFormat(contentType, encoding)
+                    ? resolveDecompressionFormat(encoding)
                     : ContentFormat.NONE;
             final boolean error = !HttpUtil.isSuccessfulResponseCode(responseInfo.statusCode());
 
             return BodySubscribers.mapping(BodySubscribers.ofByteArray(), bytes -> {
                 try {
-                    return new String(decompress(bytes, format), charset);
+                    return new String(decompress(bytes, format), responseCharset);
                 } catch (final RuntimeException failure) {
                     if (!error) {
                         throw failure;
                     }
                     rawBody = Arrays.copyOf(bytes, Math.min(bytes.length, HttpUtil.MAX_ERROR_BODY_SIZE));
+                    charset = responseCharset;
                     decodingFailure = failure;
                     // Complete transport first so the exception can retain the actual response URI and headers.
                     // This placeholder is never delivered: checkStringBodyDecoding throws before returning a response.
@@ -2965,27 +3157,41 @@ public final class HttpRequest {
         }
     }
 
-    private <T> T getBody(final HttpResponse<?> httpResponse, final Class<T> resultClass) {
+    private static java.net.http.HttpRequest initialRequest(final HttpResponse<?> httpResponse) {
+        HttpResponse<?> cur = httpResponse;
+        while (cur.previousResponse().isPresent()) {
+            cur = cur.previousResponse().get();
+        }
+        return cur.request();
+    }
+
+    private static <T> T getBody(final HttpResponse<?> httpResponse, final Class<T> resultClass, final String reqContentType) {
         final String contentType = httpResponse.headers().firstValue(HttpHeaders.Names.CONTENT_TYPE).orElse(null);
-        final String contentEncoding = httpResponse.headers().firstValue(HttpHeaders.Names.CONTENT_ENCODING).orElse(null);
+        final String contentEncoding = getContentEncodingHeader(httpResponse.headers());
         final java.net.http.HttpRequest request = httpResponse.request();
-        final ContentFormat responseContentFormat = HttpUtil.hasResponseBody(request == null ? null : request.method(), httpResponse.statusCode())
-                ? HttpUtil.getContentFormat(contentType, contentEncoding)
-                : ContentFormat.NONE;
-        final Charset responseCharset = HttpUtil.getCharset(contentType);
+        final java.net.http.HttpRequest initReq = reqContentType != null ? null : initialRequest(httpResponse);
+        final String effectiveReqContentType = reqContentType != null ? reqContentType
+                : (initReq == null ? null : initReq.headers().firstValue(HttpHeaders.Names.CONTENT_TYPE).orElse(null));
+        final ContentFormat reqFormat = HttpUtil.getContentFormat(effectiveReqContentType, null);
+        final Charset reqCharset = HttpUtil.getCharset(effectiveReqContentType);
+        final boolean hasBody = HttpUtil.hasResponseBody(request == null ? null : request.method(), httpResponse.statusCode());
+        final ContentFormat responseContentFormat = hasBody ? resolveResponseContentFormat(contentType, contentEncoding, reqFormat) : ContentFormat.NONE;
+        final ContentFormat decompressionFormat = hasBody ? resolveDecompressionFormat(contentEncoding) : ContentFormat.NONE;
+        final Charset responseCharset = HttpUtil.getCharset(contentType, reqCharset);
 
         if (!HttpUtil.isSuccessfulResponseCode(httpResponse.statusCode())) {
-            throw readHttpError(httpResponse, responseContentFormat, responseCharset);
+            throw readHttpError(httpResponse, decompressionFormat, responseCharset);
         }
 
-        if (resultClass == null || Void.class.equals(resultClass)) {
+        if (resultClass == null || Void.class.equals(resultClass) || void.class.equals(resultClass)) {
             return null; // refer to isOneWayRequest.
         }
 
         final Object body = httpResponse.body();
 
         if (body instanceof InputStream stream && !resultClass.isAssignableFrom(InputStream.class)) {
-            try (PushbackInputStream input = new PushbackInputStream(new LazyDecodingInputStream(stream, responseContentFormat), 1)) {
+            final InputStream decodedStream = isCompressedFormat(decompressionFormat) ? new LazyDecodingInputStream(stream, decompressionFormat) : stream;
+            try (PushbackInputStream input = new PushbackInputStream(decodedStream, 1)) {
                 if (responseContentFormat == null || responseContentFormat == ContentFormat.NONE || responseContentFormat == ContentFormat.FORM_URL_ENCODED) {
                     // HEAD/204/205 ignore format headers and retain the original direct String conversion.
                     return convertDecodedBody(IOUtil.readAllBytes(input), responseContentFormat, responseCharset, resultClass);
@@ -3013,14 +3219,14 @@ public final class HttpRequest {
         }
 
         if (body instanceof byte[] rawBytes) {
-            return convertDecodedBody(decompress(rawBytes, responseContentFormat), responseContentFormat, responseCharset, resultClass);
+            return convertDecodedBody(decompress(rawBytes, decompressionFormat), responseContentFormat, responseCharset, resultClass);
         }
 
-        if (body instanceof InputStream stream && Strings.isNotEmpty(HttpUtil.getContentEncoding(responseContentFormat))) {
+        if (body instanceof InputStream stream && isCompressedFormat(decompressionFormat)) {
             // Every other result type is delivered decoded; a stream must be too. Decoding is lazy so
             // the async path still completes at header delivery (GZIPInputStream reads its header
             // eagerly) and a stalled server cannot pin the completion thread.
-            return N.convert(new LazyDecodingInputStream(stream, responseContentFormat), resultClass);
+            return N.convert(new LazyDecodingInputStream(stream, decompressionFormat), resultClass);
         }
 
         return N.convert(body, resultClass);
@@ -3036,7 +3242,8 @@ public final class HttpRequest {
         }
 
         if (contentFormat == ContentFormat.KRYO) {
-            return HttpUtil.getParser(contentFormat).deserialize(new ByteArrayInputStream(bytes), resultClass);
+            final var parser = HttpUtil.getParser(contentFormat);
+            return bytes.length == 0 ? N.defaultValueOf(resultClass) : parser.deserialize(new ByteArrayInputStream(bytes), resultClass);
         }
 
         final String text = new String(bytes, charset);
@@ -3056,10 +3263,14 @@ public final class HttpRequest {
      * compressed body - the raw stream is closed before the failure propagates.
      */
     private static final class LazyDecodingInputStream extends InputStream {
+        private static final InputStream CLOSED_SENTINEL = InputStream.nullInputStream();
+
         private final InputStream rawStream;
         private final ContentFormat contentFormat;
         private final AtomicBoolean closed = new AtomicBoolean();
-        private InputStream decoded;
+        // AtomicReference publishes the initialized decoder safely across threads and coordinates concurrent close()
+        // without holding a lock across blocking header reads inside HttpUtil.wrapInputStream.
+        private final AtomicReference<InputStream> decodedRef = new AtomicReference<>();
 
         private LazyDecodingInputStream(final InputStream rawStream, final ContentFormat contentFormat) {
             this.rawStream = rawStream;
@@ -3073,26 +3284,48 @@ public final class HttpRequest {
         private InputStream decoded() throws IOException, UncheckedIOException {
             ensureOpen();
 
-            if (decoded == null) {
-                try {
-                    decoded = HttpUtil.wrapInputStream(rawStream, contentFormat);
-                } catch (final RuntimeException | Error e) {
-                    // Nothing was handed out yet, so the raw stream (and its owned client) would leak.
-                    if (closed.compareAndSet(false, true)) {
-                        try {
-                            rawStream.close();
-                        } catch (final IOException | RuntimeException | Error closeFailure) {
-                            if (closeFailure != e) {
-                                e.addSuppressed(closeFailure);
-                            }
-                        }
-                    }
-
-                    throw e;
+            final InputStream existing = decodedRef.get();
+            if (existing != null) {
+                if (existing == CLOSED_SENTINEL) {
+                    throw new IOException("Stream closed");
                 }
+                return existing;
             }
 
-            return decoded;
+            final InputStream created;
+            try {
+                created = HttpUtil.wrapInputStream(rawStream, contentFormat);
+            } catch (final RuntimeException | Error e) {
+                // Nothing was handed out yet, so the raw stream (and its owned client) would leak.
+                if (closed.compareAndSet(false, true)) {
+                    decodedRef.set(CLOSED_SENTINEL);
+                    try {
+                        rawStream.close();
+                    } catch (final IOException | RuntimeException | Error closeFailure) {
+                        if (closeFailure != e) {
+                            e.addSuppressed(closeFailure);
+                        }
+                    }
+                }
+
+                throw e;
+            }
+
+            if (decodedRef.compareAndSet(null, created)) {
+                return created;
+            }
+
+            // A concurrent close() won the race; release the newly created decoder (and its native resources).
+            // Two threads initializing (reading) at once is NOT supported, like any InputStream: both decoders consume
+            // header bytes from the shared raw stream, and closing this loser's decoder may close that raw stream too.
+            final InputStream winner = decodedRef.get();
+            if (created != rawStream) {
+                IOUtil.closeQuietly(created);
+            }
+            if (winner == CLOSED_SENTINEL || closed.get()) {
+                throw new IOException("Stream closed");
+            }
+            return winner;
         }
 
         /**
@@ -3157,7 +3390,8 @@ public final class HttpRequest {
             ensureOpen();
 
             // Encoded-byte availability cannot predict decoded bytes; probing must not read a decoder header.
-            return decoded == null ? 0 : decoded.available();
+            final InputStream d = decodedRef.get();
+            return d == null || d == CLOSED_SENTINEL ? 0 : d.available();
         }
 
         @Override
@@ -3167,8 +3401,9 @@ public final class HttpRequest {
             }
 
             // The decoder closes the raw stream itself; close whichever one is live, never both.
-            if (decoded != null) {
-                decoded.close();
+            final InputStream d = decodedRef.getAndSet(CLOSED_SENTINEL);
+            if (d != null && d != CLOSED_SENTINEL) {
+                d.close();
             } else {
                 rawStream.close();
             }
@@ -3216,10 +3451,10 @@ public final class HttpRequest {
     }
 
     private static byte[] decompress(final byte[] body, final ContentFormat contentFormat) {
-        // Nothing to remove: HttpUtil.wrapInputStream hands back the stream unchanged for a format that carries
-        // no Content-Encoding (NONE, JSON, XML, ..), so the round trip through a stream would only copy the
+        // Nothing to remove: HttpUtil.wrapInputStream hands back the stream unchanged for non-compressed
+        // formats (NONE, JSON, XML, KRYO, ..), so the round trip through a stream would only copy the
         // whole body. Same predicate getBody applies before it decodes an InputStream result.
-        if (Strings.isEmpty(HttpUtil.getContentEncoding(contentFormat))) {
+        if (!isCompressedFormat(contentFormat)) {
             return body;
         }
 

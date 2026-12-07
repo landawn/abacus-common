@@ -187,4 +187,36 @@ public class IEEE754rUtilTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> IEEE754rUtil.max((double[]) null));
         assertThrows(IllegalArgumentException.class, () -> IEEE754rUtil.max(new double[0]));
     }
+
+    @Test
+    public void testSignedZeroAndAllNaNCombinations() {
+        final int negZeroFloatBits = Float.floatToRawIntBits(-0.0f);
+        final int posZeroFloatBits = Float.floatToRawIntBits(0.0f);
+        assertEquals(negZeroFloatBits, Float.floatToRawIntBits(IEEE754rUtil.min(-0.0f, 0.0f)));
+        assertEquals(negZeroFloatBits, Float.floatToRawIntBits(IEEE754rUtil.min(0.0f, -0.0f)));
+        assertEquals(negZeroFloatBits, Float.floatToRawIntBits(IEEE754rUtil.min(Float.NaN, 0.0f, -0.0f)));
+        assertEquals(negZeroFloatBits, Float.floatToRawIntBits(IEEE754rUtil.min(new float[] { Float.NaN, 0.0f, -0.0f })));
+
+        assertEquals(posZeroFloatBits, Float.floatToRawIntBits(IEEE754rUtil.max(-0.0f, 0.0f)));
+        assertEquals(posZeroFloatBits, Float.floatToRawIntBits(IEEE754rUtil.max(0.0f, -0.0f)));
+        assertEquals(posZeroFloatBits, Float.floatToRawIntBits(IEEE754rUtil.max(Float.NaN, -0.0f, 0.0f)));
+        assertEquals(posZeroFloatBits, Float.floatToRawIntBits(IEEE754rUtil.max(new float[] { Float.NaN, -0.0f, 0.0f })));
+
+        final long negZeroDoubleBits = Double.doubleToRawLongBits(-0.0d);
+        final long posZeroDoubleBits = Double.doubleToRawLongBits(0.0d);
+        assertEquals(negZeroDoubleBits, Double.doubleToRawLongBits(IEEE754rUtil.min(-0.0d, 0.0d)));
+        assertEquals(negZeroDoubleBits, Double.doubleToRawLongBits(IEEE754rUtil.min(0.0d, -0.0d)));
+        assertEquals(negZeroDoubleBits, Double.doubleToRawLongBits(IEEE754rUtil.min(Double.NaN, 0.0d, -0.0d)));
+        assertEquals(negZeroDoubleBits, Double.doubleToRawLongBits(IEEE754rUtil.min(new double[] { Double.NaN, 0.0d, -0.0d })));
+
+        assertEquals(posZeroDoubleBits, Double.doubleToRawLongBits(IEEE754rUtil.max(-0.0d, 0.0d)));
+        assertEquals(posZeroDoubleBits, Double.doubleToRawLongBits(IEEE754rUtil.max(0.0d, -0.0d)));
+        assertEquals(posZeroDoubleBits, Double.doubleToRawLongBits(IEEE754rUtil.max(Double.NaN, -0.0d, 0.0d)));
+        assertEquals(posZeroDoubleBits, Double.doubleToRawLongBits(IEEE754rUtil.max(new double[] { Double.NaN, -0.0d, 0.0d })));
+
+        assertTrue(Float.isNaN(IEEE754rUtil.min(new float[] { Float.NaN, Float.NaN, Float.NaN })));
+        assertTrue(Float.isNaN(IEEE754rUtil.max(new float[] { Float.NaN, Float.NaN, Float.NaN })));
+        assertTrue(Double.isNaN(IEEE754rUtil.min(new double[] { Double.NaN, Double.NaN, Double.NaN })));
+        assertTrue(Double.isNaN(IEEE754rUtil.max(new double[] { Double.NaN, Double.NaN, Double.NaN })));
+    }
 }

@@ -1935,4 +1935,96 @@ public class EscapeUtilTest extends TestBase {
         }
     }
     // ---- deep review 2026-11-02b G041 end ----
+
+    @Test
+    public void testNumericEntityUnescaper_errorIfNoSemiColonIgnoresNonDigits() {
+        final EscapeUtil.NumericEntityUnescaper strict = new EscapeUtil.NumericEntityUnescaper(EscapeUtil.NumericEntityUnescaper.OPTION.errorIfNoSemiColon);
+
+        // Non-numeric sequences after &# or &#x are not numeric entities and must pass through unchanged
+        assertEquals("&#foo", strict.translate("&#foo"));
+        assertEquals("a &# b", strict.translate("a &# b"));
+        assertEquals("&#xgoo", strict.translate("&#xgoo"));
+        assertEquals("&#XGoo", strict.translate("&#XGoo"));
+        assertEquals("&#;", strict.translate("&#;"));
+        assertEquals("&#x;", strict.translate("&#x;"));
+        assertEquals("&#", strict.translate("&#"));
+        assertEquals("&#x", strict.translate("&#x"));
+
+        // Actual numeric entities with digits and no trailing ';' must still throw IllegalArgumentException
+        assertThrows(IllegalArgumentException.class, () -> strict.translate("&#65"));
+        assertThrows(IllegalArgumentException.class, () -> strict.translate("&#65foo"));
+        assertThrows(IllegalArgumentException.class, () -> strict.translate("&#x41"));
+        assertThrows(IllegalArgumentException.class, () -> strict.translate("&#x41foo"));
+
+        // Properly terminated numeric entities still unescape
+        assertEquals("A", strict.translate("&#65;"));
+        assertEquals("A", strict.translate("&#x41;"));
+    }
+
+    @Test
+    public void testUnicodeEscaper_rejectsNegativeCodepoints() throws IOException {
+        final EscapeUtil.UnicodeEscaper escaper = EscapeUtil.UnicodeEscaper.below(32);
+        final StringWriter out = new StringWriter();
+        assertThrows(IllegalArgumentException.class, () -> escaper.translate(-1, out));
+        assertThrows(IllegalArgumentException.class, () -> escaper.translate(Integer.MIN_VALUE, out));
+        assertEquals("", out.toString());
+
+        assertTrue(escaper.translate(0, out));
+        assertEquals("\\u0000", out.toString());
+    }
+
+    @Test
+    public void testPassThroughFastPathsAndMergedTables_matchTranslators() {
+        for (int c = 0; c <= Character.MAX_VALUE; c++) {
+            final String single = String.valueOf((char) c);
+            assertEquals(EscapeUtil.ESCAPE_JAVA.translate(single), EscapeUtil.escapeJava(single), "java " + c);
+            assertEquals(EscapeUtil.ESCAPE_HTML3.translate(single), EscapeUtil.escapeHtml3(single), "html3 " + c);
+            assertEquals(EscapeUtil.ESCAPE_HTML4.translate(single), EscapeUtil.escapeHtml4(single), "html4 " + c);
+            assertEquals(EscapeUtil.ESCAPE_XML10.translate(single), EscapeUtil.escapeXml10(single), "xml10 " + c);
+            assertEquals(EscapeUtil.ESCAPE_XML11.translate(single), EscapeUtil.escapeXml11(single), "xml11 " + c);
+            assertEquals(EscapeUtil.ESCAPE_CSV.translate(single), EscapeUtil.escapeCsv(single), "csv " + c);
+        }
+
+        final String plainAscii = "Plain ASCII text 12345 []{}()+-=*/";
+        assertEquals(plainAscii, EscapeUtil.escapeJava(plainAscii));
+        Assertions.assertNotSame(plainAscii, EscapeUtil.escapeJava(plainAscii));
+        assertEquals(plainAscii, EscapeUtil.escapeHtml3(plainAscii));
+        Assertions.assertNotSame(plainAscii, EscapeUtil.escapeHtml3(plainAscii));
+        assertEquals(plainAscii, EscapeUtil.escapeHtml4(plainAscii));
+        Assertions.assertNotSame(plainAscii, EscapeUtil.escapeHtml4(plainAscii));
+        assertEquals(plainAscii, EscapeUtil.escapeXml10(plainAscii));
+        Assertions.assertNotSame(plainAscii, EscapeUtil.escapeXml10(plainAscii));
+        assertEquals(plainAscii, EscapeUtil.escapeXml11(plainAscii));
+        Assertions.assertNotSame(plainAscii, EscapeUtil.escapeXml11(plainAscii));
+
+        final String noAmpersand = "<p>Plain text without entities</p>";
+        assertEquals(noAmpersand, EscapeUtil.unescapeHtml3(noAmpersand));
+        Assertions.assertNotSame(noAmpersand, EscapeUtil.unescapeHtml3(noAmpersand));
+        assertEquals(noAmpersand, EscapeUtil.unescapeHtml4(noAmpersand));
+        Assertions.assertNotSame(noAmpersand, EscapeUtil.unescapeHtml4(noAmpersand));
+        assertEquals(noAmpersand, EscapeUtil.unescapeXml(noAmpersand));
+        Assertions.assertNotSame(noAmpersand, EscapeUtil.unescapeXml(noAmpersand));
+
+        final String plainCsv = "plain_csv_field";
+        assertEquals(plainCsv, EscapeUtil.escapeCsv(plainCsv));
+        Assertions.assertNotSame(plainCsv, EscapeUtil.escapeCsv(plainCsv));
+        assertEquals(plainCsv, EscapeUtil.unescapeCsv(plainCsv));
+        Assertions.assertNotSame(plainCsv, EscapeUtil.unescapeCsv(plainCsv));
+        assertEquals("", EscapeUtil.escapeCsv(""));
+        assertEquals("", EscapeUtil.unescapeCsv(""));
+        assertEquals("", EscapeUtil.unescapeCsv("\"\""));
+        assertEquals("\"", EscapeUtil.unescapeCsv("\""));
+        assertEquals("a,\"b\"\nc", EscapeUtil.unescapeCsv(EscapeUtil.escapeCsv("a,\"b\"\nc")));
+    }
+
+    @Test
+    public void testEscapeAndUnescapeMethodsHaveMayReturnNullAnnotation() throws Exception {
+        final String[] methodNames = { "escapeJava", "escapeEcmaScript", "escapeJson", "unescapeJava", "unescapeEcmaScript", "unescapeJson", "escapeHtml4",
+                "escapeHtml3", "unescapeHtml4", "unescapeHtml3", "escapeXml10", "escapeXml11", "unescapeXml", "escapeCsv", "unescapeCsv" };
+
+        for (final String methodName : methodNames) {
+            final java.lang.reflect.Method method = EscapeUtil.class.getMethod(methodName, String.class);
+            assertTrue(method.isAnnotationPresent(com.landawn.abacus.annotation.MayReturnNull.class), () -> methodName + " missing @MayReturnNull");
+        }
+    }
 }

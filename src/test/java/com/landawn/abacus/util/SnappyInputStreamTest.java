@@ -230,4 +230,46 @@ public class SnappyInputStreamTest extends TestBase {
             assertThrows(IOException.class, in::reset);
         }
     }
+
+    @Test
+    public void testCorruptChunkHeaderThrowsIOExceptionInsteadOfSnappyError() throws IOException {
+        final byte[] validEmptyStream = compress(new byte[0]);
+        for (final byte[] badChunkSize : new byte[][] { { (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF }, { 0x40, 0x00, 0x00, 0x00 } }) {
+            final byte[] corrupt = new byte[validEmptyStream.length + 4];
+            System.arraycopy(validEmptyStream, 0, corrupt, 0, validEmptyStream.length);
+            System.arraycopy(badChunkSize, 0, corrupt, validEmptyStream.length, 4);
+
+            try (SnappyInputStream in = new SnappyInputStream(new ByteArrayInputStream(corrupt))) {
+                assertThrows(IOException.class, in::read);
+            }
+            try (SnappyInputStream in = new SnappyInputStream(new ByteArrayInputStream(corrupt))) {
+                assertThrows(IOException.class, () -> in.read(new byte[4], 0, 4));
+            }
+            try (SnappyInputStream in = new SnappyInputStream(new ByteArrayInputStream(corrupt))) {
+                assertThrows(IOException.class, () -> in.skip(1));
+            }
+            try (SnappyInputStream in = new SnappyInputStream(new ByteArrayInputStream(corrupt))) {
+                assertThrows(IOException.class, in::available);
+            }
+        }
+    }
+
+    @Test
+    public void testZeroLengthReadAndNullBufferAndOverflowBounds() throws IOException {
+        final byte[] raw = "hello".getBytes();
+        try (SnappyInputStream in = new SnappyInputStream(new ByteArrayInputStream(compress(raw)))) {
+            assertEquals(0, in.read(new byte[0]));
+            assertEquals(0, in.read(new byte[4], 4, 0));
+
+            final NullPointerException npe = assertThrows(NullPointerException.class, () -> in.read((byte[]) null));
+            assertEquals("b", npe.getMessage());
+            assertThrows(IndexOutOfBoundsException.class, () -> in.read(new byte[4], 1, Integer.MAX_VALUE));
+            assertThrows(IndexOutOfBoundsException.class, () -> in.read(new byte[4], 5, 0));
+
+            assertArrayEquals(raw, in.readAllBytes());
+            assertEquals(-1, in.read());
+            assertEquals(0, in.read(new byte[0]));
+            assertEquals(0, in.read(new byte[2], 2, 0));
+        }
+    }
 }

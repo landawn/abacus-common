@@ -9,11 +9,13 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.AbstractCollection;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
@@ -2114,5 +2116,110 @@ public class TupleTest extends TestBase {
             final String[] smaller = t.toArray(new String[0]);
             assertEquals(n, smaller.length);
         }
+    }
+
+    @Test
+    public void testFromCollectionOversizedDoesNotIterate() {
+        final Collection<Object> oversized = new AbstractCollection<>() {
+            @Override
+            public Iterator<Object> iterator() {
+                throw new AssertionError("iterator() should not be called for oversized collection");
+            }
+
+            @Override
+            public int size() {
+                return 10;
+            }
+        };
+
+        final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> Tuple.fromCollection(oversized));
+        assertEquals("Too many elements (10) to fill in Tuple.", ex.getMessage());
+    }
+
+    @Test
+    public void testToArrayTypedUndersizedAndComponentTypeChecks() {
+        assertThrows(NullPointerException.class, () -> Tuple.fromArray(new Object[0]).toArray((Object[]) null));
+
+        for (int n = 1; n <= 9; n++) {
+            final int size = n;
+            final Tuple<?> tuple = Tuple.fromArray(values(n));
+            assertThrows(NullPointerException.class, () -> tuple.toArray((Object[]) null));
+            assertThrows(ArrayStoreException.class, () -> tuple.toArray(new Integer[0]));
+            assertThrows(ArrayStoreException.class, () -> tuple.toArray(new Integer[size + 1]));
+
+            if (n >= 2) {
+                final String[] undersized = new String[] { "keep" };
+                final String[] copied = tuple.toArray(undersized);
+                assertNotSame(undersized, copied);
+                assertEquals(n, copied.length);
+                assertEquals("keep", undersized[0]);
+                assertArrayEquals(values(n), copied);
+            }
+        }
+    }
+
+    @Test
+    public void testFromCollectionHandlesSizeMismatchBetweenSizeAndIterator() {
+        final java.util.Collection<String> shrinksToTwo = new java.util.AbstractCollection<>() {
+            @Override
+            public int size() {
+                return 5;
+            }
+
+            @Override
+            public java.util.Iterator<String> iterator() {
+                return Arrays.asList("x", "y").iterator();
+            }
+        };
+        assertEquals(Tuple.of("x", "y"), Tuple.fromCollection(shrinksToTwo));
+
+        final java.util.Collection<String> shrinksToZero = new java.util.AbstractCollection<>() {
+            @Override
+            public int size() {
+                return 4;
+            }
+
+            @Override
+            public java.util.Iterator<String> iterator() {
+                return java.util.Collections.emptyIterator();
+            }
+        };
+        assertSame(Tuple.fromCollection(java.util.Collections.emptyList()), Tuple.fromCollection(shrinksToZero));
+        assertEquals(0, Tuple.fromCollection(shrinksToZero).arity());
+
+        final java.util.Collection<String> growsPastNine = new java.util.AbstractCollection<>() {
+            @Override
+            public int size() {
+                return 9;
+            }
+
+            @Override
+            public java.util.Iterator<String> iterator() {
+                return Arrays.asList("1", "2", "3", "4", "5", "6", "7", "8", "9", "10").iterator();
+            }
+        };
+        assertThrows(IllegalArgumentException.class, () -> Tuple.fromCollection(growsPastNine));
+    }
+
+    @Test
+    public void testFromAndFlattenAcceptCovariantSubtypes() {
+        final Map.Entry<Integer, String> entry = Map.entry(1, "a");
+        final Tuple2<Number, CharSequence> fromEntry = Tuple.from(entry);
+        assertEquals(1, fromEntry._1);
+        assertEquals("a", fromEntry._2);
+
+        final Tuple2<Tuple2<Integer, String>, StringBuilder> nested2 = Tuple.of(Tuple.of(1, "a"), new StringBuilder("b"));
+        final Tuple.Tuple3<Number, CharSequence, CharSequence> flat3 = Tuple.flatten(nested2);
+        assertEquals(1, flat3._1);
+        assertEquals("a", flat3._2);
+        assertEquals("b", flat3._3.toString());
+
+        final Tuple.Tuple3<Tuple.Tuple3<Integer, String, Long>, Float, Double> nested3 = Tuple.of(Tuple.of(1, "a", 2L), 3.0f, 4.0);
+        final Tuple.Tuple5<Number, CharSequence, Number, Number, Number> flat5 = Tuple.flatten(nested3);
+        assertEquals(1, flat5._1);
+        assertEquals("a", flat5._2);
+        assertEquals(2L, flat5._3);
+        assertEquals(3.0f, flat5._4);
+        assertEquals(4.0, flat5._5);
     }
 }

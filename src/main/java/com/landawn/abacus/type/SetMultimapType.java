@@ -62,8 +62,8 @@ public class SetMultimapType<K, E> extends MultimapType<K, E, Set<E>, SetMultima
 
     /**
      * Converts a SetMultimap to its JSON string representation.
-     * The multimap is first converted to a Map&lt;K, Collection&lt;E&gt;&gt; format where each key
-     * maps to a collection of its associated values, then serialized to JSON.
+     * The multimap is exposed through a lightweight read-only {@code Map<K, Collection<E>>} view where each key
+     * maps to its associated values, then serialized to JSON.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -95,7 +95,13 @@ public class SetMultimapType<K, E> extends MultimapType<K, E, Set<E>, SetMultima
      */
     @Override
     public String stringOf(final SetMultimap<K, E> x) throws RuntimeException {
-        return (x == null) ? null : Utils.jsonParser.serialize(x.toMap(), Utils.jsc);
+        if (x == null) {
+            return null;
+        } else if (x.isEmpty()) {
+            return "{}";
+        }
+
+        return Utils.jsonParser.serialize(asReadOnlyMapView(x), Utils.jsc);
     }
 
     /**
@@ -136,8 +142,10 @@ public class SetMultimapType<K, E> extends MultimapType<K, E, Set<E>, SetMultima
     @SuppressWarnings("unchecked")
     @Override
     public SetMultimap<K, E> valueOf(final String str) throws ParsingException, RuntimeException {
-        if (Strings.isEmpty(str) || Strings.isBlank(str)) {
+        if (Strings.isBlank(str)) {
             return null; // NOSONAR
+        } else if ("{}".equals(str)) {
+            return N.newLinkedSetMultimap();
         }
 
         final Map<K, Collection<E>> map = Utils.jsonParser.deserialize(str, jdc, Map.class);

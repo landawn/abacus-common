@@ -17,14 +17,14 @@ import com.landawn.abacus.TestBase;
 public class IdentityHashSetTest extends TestBase {
 
     @Test
-    public void testRemoveAllWithLiveViewPreservesIdentityMembership() {
+    public void testRemoveAllSelfAndPreservesIdentityMembership() {
         String first = new String("same");
         String second = new String("same");
         IdentityHashSet<String> set = new IdentityHashSet<>(Arrays.asList(first, second, null));
 
-        Assertions.assertTrue(set.removeAll(Collections.unmodifiableSet(set)));
+        Assertions.assertTrue(set.removeAll(set));
         Assertions.assertTrue(set.isEmpty());
-        Assertions.assertFalse(set.removeAll(Collections.unmodifiableSet(set)));
+        Assertions.assertFalse(set.removeAll(set));
 
         set.add(first);
         set.add(second);
@@ -490,5 +490,99 @@ public class IdentityHashSetTest extends TestBase {
             Assertions.assertFalse(set.add(r));
         }
         Assertions.assertEquals(refs.length, set.size());
+    }
+
+    @Test
+    public void testContainsAll_SelfNullAndIdentitySemantics() {
+        String s1 = new String("alpha");
+        String s2 = new String("beta");
+        IdentityHashSet<String> set = new IdentityHashSet<>(Arrays.asList(s1, s2));
+
+        Assertions.assertTrue(set.containsAll(set));
+        Assertions.assertTrue(set.containsAll(null));
+        Assertions.assertFalse(set.containsAll(Arrays.asList(s1, new String("beta"))));
+    }
+
+    @Test
+    public void testRemoveAll_EmptySetNullAndIdentityHashSetFastPaths() {
+        IdentityHashSet<String> empty = new IdentityHashSet<>(Collections.emptyList());
+        Assertions.assertFalse(empty.removeAll(Arrays.asList("a", "b", "c")));
+        Assertions.assertFalse(empty.removeAll(null));
+
+        String s1 = new String("x");
+        String s2 = new String("x");
+        String s3 = new String("y");
+
+        // Larger IdentityHashSet argument path (other.size() > this.size())
+        IdentityHashSet<String> target = new IdentityHashSet<>(Arrays.asList(s1, s2));
+        IdentityHashSet<String> largerOther = new IdentityHashSet<>(Arrays.asList(s1, new String("x"), s3, new String("z")));
+        Assertions.assertTrue(target.removeAll(largerOther));
+        Assertions.assertEquals(1, target.size());
+        Assertions.assertTrue(target.contains(s2));
+        Assertions.assertFalse(target.removeAll(null));
+
+        // Smaller/equal IdentityHashSet argument path with early-empty exit
+        IdentityHashSet<String> smallerOther = new IdentityHashSet<>(Collections.singletonList(s2));
+        Assertions.assertTrue(target.removeAll(smallerOther));
+        Assertions.assertTrue(target.isEmpty());
+    }
+
+    @Test
+    public void testRetainAll_SelfEmptyNullAndIdentitySemantics() {
+        IdentityHashSet<String> empty = new IdentityHashSet<>();
+        Assertions.assertFalse(empty.retainAll(empty));
+        Assertions.assertFalse(empty.retainAll(null));
+        Assertions.assertFalse(empty.retainAll(Arrays.asList("a", "b")));
+
+        String s1 = new String("dup");
+        String s2 = new String("dup");
+        IdentityHashSet<String> set = new IdentityHashSet<>(Arrays.asList(s1, s2));
+
+        Assertions.assertFalse(set.retainAll(set));
+        Assertions.assertEquals(2, set.size());
+
+        // Retaining from a List containing only s1 (and equal-by-value distinct strings) must drop s2
+        Assertions.assertTrue(set.retainAll(Arrays.asList(s1, new String("dup"))));
+        Assertions.assertEquals(1, set.size());
+        Assertions.assertTrue(set.contains(s1));
+        Assertions.assertFalse(set.contains(s2));
+
+        // Retaining from a larger IdentityHashSet (other.size() > this.size())
+        set.add(s2);
+        IdentityHashSet<String> largerOther = new IdentityHashSet<>(Arrays.asList(s2, new String("dup"), new String("extra1"), new String("extra2")));
+        Assertions.assertTrue(set.retainAll(largerOther));
+        Assertions.assertEquals(1, set.size());
+        Assertions.assertTrue(set.contains(s2));
+
+        // Null collection clears non-empty set
+        Assertions.assertTrue(set.retainAll(null));
+        Assertions.assertTrue(set.isEmpty());
+    }
+
+    @Test
+    public void testToString_SelfReference() {
+        IdentityHashSet<Object> selfSet = new IdentityHashSet<>();
+        selfSet.add(selfSet);
+        Assertions.assertEquals("[(this Collection)]", selfSet.toString());
+    }
+
+    @Test
+    public void testSpliteratorPreservesIdentityDistinctElements() {
+        final String s1 = new String("same");
+        final String s2 = new String("same");
+        final IdentityHashSet<String> set = new IdentityHashSet<>(Arrays.asList(s1, s2));
+        final java.util.Spliterator<String> sp = set.spliterator();
+        Assertions.assertTrue(sp.hasCharacteristics(java.util.Spliterator.SIZED));
+        Assertions.assertFalse(sp.hasCharacteristics(java.util.Spliterator.DISTINCT));
+        Assertions.assertEquals(2L, sp.getExactSizeIfKnown());
+        final List<String> collected = new java.util.ArrayList<>();
+        sp.forEachRemaining(collected::add);
+        Assertions.assertEquals(2, collected.size());
+        Assertions.assertTrue(collected.get(0) != collected.get(1));
+        Assertions.assertEquals(1, set.stream().distinct().count());
+        Assertions.assertEquals(1, set.parallelStream().distinct().count());
+        final java.util.Spliterator<String> split = set.spliterator().trySplit();
+        Assertions.assertNotNull(split);
+        Assertions.assertFalse(split.hasCharacteristics(java.util.Spliterator.DISTINCT));
     }
 }

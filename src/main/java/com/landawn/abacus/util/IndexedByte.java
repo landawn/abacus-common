@@ -20,7 +20,9 @@ package com.landawn.abacus.util;
  * <p>This class is a specialized version of {@code Indexed<Byte>} for primitive byte
  * values, providing better performance by avoiding boxing/unboxing overhead.</p>
  *
- * <p>The class is immutable and extends {@link AbstractIndexed}.</p>
+ * <p>This class is immutable. The index is stored as a {@code long}; read it as an {@code int} via
+ * {@link #index()} (which throws {@link ArithmeticException} on overflow) or as a {@code long} via
+ * {@link #longIndex()}.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -38,6 +40,7 @@ package com.landawn.abacus.util;
  * @see IndexedFloat
  * @see IndexedDouble
  */
+@com.landawn.abacus.annotation.Immutable
 public final class IndexedByte extends AbstractIndexed {
 
     /** The byte value associated with the index. */
@@ -99,8 +102,8 @@ public final class IndexedByte extends AbstractIndexed {
     /**
      * Returns the byte value stored in this IndexedByte instance.
      *
-     * <p>The index associated with this value can be retrieved through the {@link #index()}
-     * method inherited from {@link AbstractIndexed}.</p>
+     * <p>The index associated with this value can be retrieved through {@link #index()}
+     * or {@link #longIndex()}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -148,7 +151,7 @@ public final class IndexedByte extends AbstractIndexed {
      */
     @Override
     public boolean equals(final Object obj) {
-        return obj instanceof IndexedByte && ((IndexedByte) obj).index == index && N.equals(((IndexedByte) obj).value, value);
+        return this == obj || (obj instanceof IndexedByte other && other.index == index && other.value == value);
     }
 
     /**

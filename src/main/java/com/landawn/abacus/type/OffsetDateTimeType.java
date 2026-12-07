@@ -21,8 +21,13 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalTime;
 import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.time.format.DateTimeParseException;
+import java.util.Objects;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
@@ -80,8 +85,10 @@ public class OffsetDateTimeType extends AbstractTemporalType<OffsetDateTime> {
 
     /**
      * Converts an object to an {@link OffsetDateTime}.
-     * An {@code OffsetDateTime} is returned unchanged. A {@link Number} or {@link java.util.Date} is
-     * converted from epoch milliseconds in the default zone. A {@link java.util.Calendar} is converted
+     * An {@code OffsetDateTime} is returned unchanged, and a {@link ZonedDateTime} is converted via
+     * {@link ZonedDateTime#toOffsetDateTime()}. An {@link Instant} is converted directly with offset {@code Z} (UTC), and a
+     * {@link Number} or {@link java.util.Date} is converted from epoch milliseconds in the default zone. A
+     * {@link java.util.Calendar} is converted
      * from epoch milliseconds in the calendar's own {@linkplain java.util.Calendar#getTimeZone() time zone}
      * (the default zone if it has none), so the offset the caller supplied survives the conversion. Any
      * other non-null object is converted to a string and parsed by {@link #valueOf(String)}.
@@ -90,6 +97,8 @@ public class OffsetDateTimeType extends AbstractTemporalType<OffsetDateTime> {
      * @param obj the object to convert
      * @return the OffsetDateTime value, or {@code null} if the input is null
      * @throws IllegalArgumentException if the input is a non-lenient calendar containing invalid field values.
+     * @throws java.time.DateTimeException if the input is a {@code Calendar} whose {@code TimeZone} has an unrepresentable zone ID,
+     *         or a temporal value outside the {@code OffsetDateTime} range.
      * @throws DateTimeParseException if the text representation is neither a supported millisecond value nor a valid
      *         ISO-8601 {@code OffsetDateTime} (see {@link #valueOf(String)}).
      */
@@ -100,6 +109,12 @@ public class OffsetDateTimeType extends AbstractTemporalType<OffsetDateTime> {
             return null;
         } else if (obj instanceof OffsetDateTime offsetDateTime) {
             return offsetDateTime;
+        } else if (obj instanceof ZonedDateTime zonedDateTime) {
+            return zonedDateTime.toOffsetDateTime();
+        } else if (obj instanceof Instant instant) {
+            // Owner decision 2026-11-28 (do not change): UTC, so the result equals r162's (which parsed instant.toString(),
+            // offset Z); the default zone, as for the epoch-millisecond Number/Date inputs below, was tried and rolled back.
+            return OffsetDateTime.ofInstant(instant, ZoneOffset.UTC);
         } else if (obj instanceof Number) {
             return OffsetDateTime.ofInstant(Instant.ofEpochMilli(((Number) obj).longValue()), DEFAULT_ZONE_ID);
         } else if (obj instanceof Timestamp timestamp) {
@@ -126,12 +141,11 @@ public class OffsetDateTimeType extends AbstractTemporalType<OffsetDateTime> {
      *   <li>Numeric strings of more than four characters (an optional sign followed by ASCII decimal digits only; no {@code 0x} hex, no {@code L} suffix) are treated as
      *       milliseconds since the epoch, interpreted in the system default zone (shorter numeric strings such as
      *       {@code "1234"} are handed to the ISO parser and rejected)</li>
-     *   <li>ISO-8601 date-time format (20 characters ending with {@code 'Z'})</li>
-     *   <li>ISO-8601 timestamp format (24 characters ending with {@code 'Z'})</li>
+     *   <li>Canonical {@code yyyy-MM-dd'T'HH:mm:ss[.fraction]Z} strings (years {@code 0000..9999}): parsed directly</li>
      *   <li>Any other value is parsed with the default {@link OffsetDateTime#parse(CharSequence)} parser</li>
      * </ul>
      * Invalid calendar values ({@code 2023-02-30}, {@code 2023-04-31}, {@code 2023-02-29}, {@code 24:00}) are
-     * rejected on every path, the two fixed-length forms included.
+     * rejected on every path, the direct canonical {@code 'Z'} form included.
      *
      * <p>Every string produced by {@link OffsetDateTime#toString()} can be parsed back into an equivalent value,
      * including:</p>
@@ -175,14 +189,14 @@ public class OffsetDateTimeType extends AbstractTemporalType<OffsetDateTime> {
 
         final int len = str.length();
 
-        // Fast path for the two most common ISO-8601 UTC forms produced by stringOf/serializeTo. If the fast-path
-        // formatter rejects the input, fall back to the general parser below so that every OffsetDateTime.toString()
-        // form remains parseable.
-        if ((len == 20 && str.charAt(19) == 'Z') || (len == 24 && str.charAt(23) == 'Z')) {
-            try {
-                return OffsetDateTime.parse(str, len == 20 ? iso8601DateTimeDTF : iso8601TimestampDTF);
-            } catch (final DateTimeParseException e) {
-                // fall through to the general parser below.
+        // Direct fast path for canonical yyyy-MM-dd'T'HH:mm:ss[.fraction]Z strings (years 0000-9999) produced by
+        // stringOf/serializeTo. Any other text (e.g., numeric offsets, lower-case 'z', 24:00) falls through to OffsetDateTime.parse.
+        if (len >= 20 && str.charAt(len - 1) == 'Z' && str.charAt(10) == 'T') {
+            final LocalDate date = LocalDateType.parseIsoLocalDate(str);
+            final LocalTime time = date == null ? null : LocalTimeType.parseIsoLocalTime(str, 11, len - 1, true);
+
+            if (time != null) {
+                return OffsetDateTime.of(date, time, ZoneOffset.UTC);
             }
         }
 
@@ -196,7 +210,8 @@ public class OffsetDateTimeType extends AbstractTemporalType<OffsetDateTime> {
      * Converts a character array to an {@link OffsetDateTime} object.
      * This method first checks for more than four characters consisting of an optional sign followed only by
      * ASCII decimal digits. If found, it creates an OffsetDateTime from that epoch-millisecond value;
-     * hexadecimal prefixes and type suffixes are not accepted. Otherwise, it converts the character array to a string and delegates to
+     * hexadecimal prefixes and type suffixes are not accepted. Canonical {@code yyyy-MM-dd'T'HH:mm:ss[.fraction]Z}
+     * regions are parsed directly from {@code cbuf}; otherwise, it converts the character array to a string and delegates to
      * {@link #valueOf(String)}, so both overloads give the same answer for the same text.
      *
      * @param cbuf the character array containing the date-time string
@@ -222,6 +237,15 @@ public class OffsetDateTimeType extends AbstractTemporalType<OffsetDateTime> {
                 return OffsetDateTime.ofInstant(Instant.ofEpochMilli(parseLong(cbuf, offset, length)), DEFAULT_ZONE_ID);
             } catch (final NumberFormatException | ArithmeticException e) {
                 // ignore;
+            }
+        }
+
+        if (length >= 20 && offset >= 0 && offset <= cbuf.length - length && cbuf[offset + length - 1] == 'Z' && cbuf[offset + 10] == 'T') {
+            final LocalDate date = LocalDateType.parseIsoLocalDate(cbuf, offset);
+            final LocalTime time = date == null ? null : LocalTimeType.parseIsoLocalTime(cbuf, offset + 11, offset + length - 1, true);
+
+            if (time != null) {
+                return OffsetDateTime.of(date, time, ZoneOffset.UTC);
             }
         }
 
@@ -361,41 +385,43 @@ public class OffsetDateTimeType extends AbstractTemporalType<OffsetDateTime> {
     @Override
     public void serializeTo(final CharacterWriter writer, final OffsetDateTime x, final JsonXmlSerConfig<?> config)
             throws NullPointerException, IOException, ArithmeticException {
+        Objects.requireNonNull(writer);
+
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
         } else {
-            final boolean isQuote = (config != null) && (config.getStringQuotation() != 0) && (config.getDateTimeFormat() != DateTimeFormat.LONG);
+            final DateTimeFormat dateTimeFormat = config == null ? null : config.getDateTimeFormat();
+            final String text;
 
-            if (isQuote) {
-                writer.write(config.getStringQuotation());
-            }
-
-            if ((config == null) || (config.getDateTimeFormat() == null)) {
-                writer.write(stringOf(x));
+            if (dateTimeFormat == null) {
+                text = stringOf(x);
             } else {
-                switch (config.getDateTimeFormat()) {
+                switch (dateTimeFormat) {
                     case LONG:
                         writer.write(x.toInstant().toEpochMilli());
-
-                        break;
+                        return;
 
                     case ISO_8601_DATE_TIME:
-                        writer.write(iso8601DateTimeDTF.format(x));
-
+                        text = iso8601DateTimeDTF.format(x);
                         break;
 
                     case ISO_8601_TIMESTAMP:
-                        writer.write(iso8601TimestampDTF.format(x));
-
+                        text = iso8601TimestampDTF.format(x);
                         break;
 
                     default:
-                        throw new RuntimeException("Unsupported DateTimeFormat: " + config.getDateTimeFormat());
+                        throw new RuntimeException("Unsupported DateTimeFormat: " + dateTimeFormat);
                 }
             }
 
-            if (isQuote) {
-                writer.write(config.getStringQuotation());
+            final char quotation = config == null ? 0 : config.getStringQuotation();
+
+            if (quotation != 0) {
+                writer.write(quotation);
+                writer.write(text);
+                writer.write(quotation);
+            } else {
+                writer.write(text);
             }
         }
     }

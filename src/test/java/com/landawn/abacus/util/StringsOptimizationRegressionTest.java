@@ -341,7 +341,8 @@ public class StringsOptimizationRegressionTest {
         assertEquals("null", Strings.join(List.of(nullString), ","));
         assertEquals("null", Strings.join(List.of(nullString).iterator(), ","));
         assertEquals("[null]", Strings.join(List.of(nullString), ",", "[", "]"));
-        assertThrows(NullPointerException.class, () -> Strings.join(List.of(nullString), ",", "", "", true));
+        // trim of a null toString() yields "null" like the untrimmed form (B9, review 2026-11-26)
+        assertEquals("null", Strings.join(List.of(nullString), ",", "", "", true));
         final char[] chars = { 'x', '\uD800', '\uDC00', '\uD800', 'y' };
         assertEquals(new String(chars, 1, 3), Strings.join(chars, 1, 4, null, null, ""));
         assertThrows(IndexOutOfBoundsException.class, () -> Strings.join(chars, 0, 6, ""));

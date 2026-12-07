@@ -29,6 +29,32 @@ import com.landawn.abacus.TestBase;
 public class EnumerationsTest extends TestBase {
 
     @Test
+    public void testConcatCanResumeItsLastLiveSource() {
+        for (boolean useCollection : new boolean[] { false, true }) {
+            final ArrayDeque<String> queue = new ArrayDeque<>();
+            final Enumeration<String> live = new Enumeration<>() {
+                @Override
+                public boolean hasMoreElements() {
+                    return !queue.isEmpty();
+                }
+
+                @Override
+                public String nextElement() {
+                    return queue.removeFirst();
+                }
+            };
+
+            final Enumeration<String> result = useCollection ? Enumerations.concat(List.of(live)) : Enumerations.concat(live);
+            assertFalse(result.hasMoreElements());
+            assertThrows(NoSuchElementException.class, result::nextElement);
+            queue.add("late");
+            assertTrue(result.hasMoreElements());
+            assertEquals("late", result.nextElement());
+            assertFalse(result.hasMoreElements());
+        }
+    }
+
+    @Test
     public void testEmptyAndJust() {
         Enumeration<String> empty = Enumerations.empty();
         assertFalse(empty.hasMoreElements());
@@ -290,5 +316,20 @@ public class EnumerationsTest extends TestBase {
         final NullPointerException nullCollection = assertThrows(NullPointerException.class,
                 () -> Enumerations.<String, ArrayList<String>> toCollection(Enumerations.of("a"), () -> null));
         assertEquals("supplier returned null", nullCollection.getMessage());
+    }
+
+    @Test
+    public void testConcatWithNullElementsAndCreateNullIterator() {
+        assertThrows(IllegalArgumentException.class, () -> Enumerations.create((Iterator<String>) null));
+
+        Enumeration<String> varargsWithNulls = Enumerations.concat(null, Enumerations.of("a", "b"), null, Enumerations.empty(), Enumerations.just("c"), null);
+        assertEquals(Arrays.asList("a", "b", "c"), Enumerations.toList(varargsWithNulls));
+
+        Enumeration<String> allNullVarargs = Enumerations.concat(null, null);
+        assertFalse(allNullVarargs.hasMoreElements());
+        assertThrows(NoSuchElementException.class, allNullVarargs::nextElement);
+
+        List<Enumeration<String>> collWithNulls = Arrays.asList(null, Enumerations.of("x"), null, Enumerations.of("y", "z"), null);
+        assertEquals(Arrays.asList("x", "y", "z"), Enumerations.toList(Enumerations.concat(collWithNulls)));
     }
 }

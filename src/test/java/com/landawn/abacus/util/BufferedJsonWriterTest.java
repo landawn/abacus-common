@@ -283,6 +283,10 @@ public class BufferedJsonWriterTest extends TestBase {
             w.flush();
         }
         assertEquals("a\\udc00b", sw.toString());
+
+        // Zero-length slice at end boundary writes nothing without error
+        assertEquals("", reviewFixes20260907R1Via(w -> w.writeCharacter("abc", 3, 0)));
+        assertEquals("", reviewFixes20260907R1Via(w -> w.writeCharacter("abc".toCharArray(), 3, 0)));
     }
 
 }

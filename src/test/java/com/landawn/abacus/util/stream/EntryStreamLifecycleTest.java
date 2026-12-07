@@ -224,9 +224,10 @@ public class EntryStreamLifecycleTest extends EntryStreamTestSupport {
         final AtomicInteger inputClosed = new AtomicInteger();
         final EntryStream<String, Integer> input = EntryStream.of("a", 1, "b", 2).onClose(inputClosed::incrementAndGet);
 
-        final List<Map.Entry<String, Integer>> result = input.<String, Integer> transformViaStream(s -> null, true).toList();
+        // deep review 2026-11-30 (round 12, D3): the deferred null result is a NullPointerException on traversal, the input closed (it used
+        // to be an empty result)
+        assertThrows(NullPointerException.class, () -> input.<String, Integer> transformViaStream(s -> null, true).toList());
 
-        assertTrue(result.isEmpty());
         assertEquals(1, inputClosed.get());
     }
 
@@ -235,9 +236,10 @@ public class EntryStreamLifecycleTest extends EntryStreamTestSupport {
         final AtomicInteger inputClosed = new AtomicInteger();
         final EntryStream<String, Integer> input = EntryStream.of("a", 1, "b", 2).onClose(inputClosed::incrementAndGet);
 
-        final EntryStream<String, Integer> result = input.<String, Integer> transformViaStream(s -> null);
+        // deep review 2026-11-30 (round 12, D3): a null result is a NullPointerException, the input closed first (it used to be an empty
+        // stream)
+        assertThrows(NullPointerException.class, () -> input.<String, Integer> transformViaStream(s -> null));
 
-        assertEquals(0, result.count());
         assertEquals(1, inputClosed.get());
     }
 

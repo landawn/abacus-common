@@ -1,7 +1,9 @@
 package com.landawn.abacus.type;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -143,5 +145,69 @@ public class BigIntegerTypeTest extends TestBase {
         sw = new StringWriter();
         type.appendTo(sw, null);
         assertEquals("null", sw.toString());
+    }
+
+    private static final class CustomBigInteger extends BigInteger {
+        private static final long serialVersionUID = 1L;
+
+        CustomBigInteger(final String val) {
+            super(val);
+        }
+    }
+
+    @Test
+    public void test_valueOf_Object() {
+        assertNull(type.valueOf((Object) null));
+
+        // Exact BigInteger instance is returned unchanged
+        final BigInteger exact = new BigInteger("123456789012345678901234567890");
+        assertSame(exact, type.valueOf((Object) exact));
+
+        // BigInteger subclass delegates to super.valueOf(obj) and returns exact BigInteger.class
+        final BigInteger sub = new CustomBigInteger("987654321");
+        final BigInteger convertedSub = type.valueOf((Object) sub);
+        assertEquals(new BigInteger("987654321"), convertedSub);
+        assertEquals(BigInteger.class, convertedSub.getClass());
+        assertNotSame(sub, convertedSub);
+
+        // Other objects delegate to super.valueOf(obj) or lossless integral fast path
+        assertEquals(new BigInteger("42"), type.valueOf((Object) " 42 "));
+        assertEquals(new BigInteger("-99"), type.valueOf((Object) Long.valueOf(-99L)));
+        assertEquals(BigInteger.valueOf(Byte.MIN_VALUE), type.valueOf((Object) Byte.valueOf(Byte.MIN_VALUE)));
+        assertEquals(BigInteger.valueOf(Short.MAX_VALUE), type.valueOf((Object) Short.valueOf(Short.MAX_VALUE)));
+        assertEquals(BigInteger.valueOf(Integer.MIN_VALUE), type.valueOf((Object) Integer.valueOf(Integer.MIN_VALUE)));
+        assertEquals(BigInteger.valueOf(Long.MIN_VALUE), type.valueOf((Object) Long.valueOf(Long.MIN_VALUE)));
+        assertEquals(BigInteger.valueOf(Long.MAX_VALUE), type.valueOf((Object) Long.valueOf(Long.MAX_VALUE)));
+        assertSame(BigInteger.ZERO, type.valueOf((Object) Integer.valueOf(0)));
+        assertThrows(NumberFormatException.class, () -> type.valueOf((Object) "not-an-int"));
+    }
+
+    @Test
+    public void test_valueOf_charArray() {
+        // Null and zero-length slices return null
+        assertNull(type.valueOf((char[]) null, 0, 0));
+        assertNull(type.valueOf(new char[0], 0, 0));
+        assertNull(type.valueOf("123".toCharArray(), 2, 0));
+
+        // Plain and offset slices
+        final char[] buf = "xx-123456789012345678901234567890yy".toCharArray();
+        assertEquals(new BigInteger("-123456789012345678901234567890"), type.valueOf(buf, 2, buf.length - 4));
+
+        // Leading/trailing ASCII whitespace (<= ' ') is trimmed in-place
+        final char[] padded = "xx \t\r\n\0 987654321 \0\n\r\t yy".toCharArray();
+        assertEquals(new BigInteger("987654321"), type.valueOf(padded, 2, padded.length - 4));
+
+        // Whitespace-only and invalid slices throw NumberFormatException
+        assertThrows(NumberFormatException.class, () -> type.valueOf("   ".toCharArray(), 0, 3));
+        assertThrows(NumberFormatException.class, () -> type.valueOf("12\t \r\n34".toCharArray(), 2, 4));
+        assertThrows(NumberFormatException.class, () -> type.valueOf(" 12a3 ".toCharArray(), 0, 6));
+        assertThrows(NumberFormatException.class, () -> type.valueOf(" 1.5 ".toCharArray(), 0, 5));
+
+        // Out-of-bounds slices throw IndexOutOfBoundsException
+        final char[] shortBuf = "123".toCharArray();
+        assertThrows(IndexOutOfBoundsException.class, () -> type.valueOf(shortBuf, -1, 2));
+        assertThrows(IndexOutOfBoundsException.class, () -> type.valueOf(shortBuf, 0, -1));
+        assertThrows(IndexOutOfBoundsException.class, () -> type.valueOf(shortBuf, 1, 3));
+        assertThrows(IndexOutOfBoundsException.class, () -> type.valueOf(shortBuf, 4, 1));
     }
 }

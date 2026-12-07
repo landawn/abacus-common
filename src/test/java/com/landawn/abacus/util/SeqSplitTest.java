@@ -89,7 +89,9 @@ public class SeqSplitTest extends SeqTestSupport {
             for (final int position : new int[] { 0, 2, 6 }) {
                 final List<Seq<String, IOException>> parts = Seq.ofLines(file).splitAt(position).toList();
                 assertEquals(input.subList(0, Math.min(position, input.size())), parts.get(0).toList());
-                assertTrue(parts.get(1).toList().isEmpty());
+                // Deep review 2026-11-30, round 20: the pulled second part owns the file (as in Stream.splitAt), so it
+                // is still readable after toList() closed the outer sequence (it was empty before).
+                assertEquals(input.subList(Math.min(position, input.size()), input.size()), parts.get(1).toList());
 
                 final List<String> inPlace = new ArrayList<>();
                 Seq.ofLines(file).splitAt(position).forEach(part -> inPlace.addAll(part.toList()));
@@ -98,8 +100,9 @@ public class SeqSplitTest extends SeqTestSupport {
 
             final List<Seq<String, IOException>> parts = Seq.ofLines(file).splitAt("\u00e9"::equals).toList();
             assertEquals(input.isEmpty() ? Collections.emptyList() : Collections.singletonList(""), parts.get(0).toList());
-            // The predicate has already read its matching boundary, but closure exhausts the remaining file iterator.
-            assertEquals(input.isEmpty() ? Collections.emptyList() : Collections.singletonList("\u00e9"), parts.get(1).toList());
+            // Round 20: the second part starts with the matching boundary and owns the rest of the file (before, the
+            // close of the outer sequence had exhausted the file iterator, so only the boundary was left).
+            assertEquals(input.isEmpty() ? Collections.emptyList() : input.subList(1, input.size()), parts.get(1).toList());
             final List<String> inPlace = new ArrayList<>();
             Seq.ofLines(file).splitAt("\u00e9"::equals).forEach(part -> inPlace.addAll(part.toList()));
             assertEquals(input, inPlace);
@@ -112,7 +115,8 @@ public class SeqSplitTest extends SeqTestSupport {
         IOUtil.writeLines(CommonUtil.asList("l1", "l2", "l3", "l4", "l5"), f);
         final List<Seq<String, IOException>> parts = Seq.ofLines(f).splitAt(2).toList();
         assertEquals(CommonUtil.asList("l1", "l2"), parts.get(0).toList());
-        assertTrue(parts.get(1).toList().isEmpty());
+        // Round 20: the pulled second part owns the file, as in Stream.splitAt (it was empty before).
+        assertEquals(CommonUtil.asList("l3", "l4", "l5"), parts.get(1).toList());
         final List<List<String>> collected = new ArrayList<>();
         Seq.ofLines(f).splitAt(2).forEach(part -> collected.add(part.toList()));
         assertEquals(CommonUtil.asList(CommonUtil.asList("l1", "l2"), CommonUtil.asList("l3", "l4", "l5")), collected);

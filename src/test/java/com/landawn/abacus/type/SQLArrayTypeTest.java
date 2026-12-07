@@ -213,4 +213,90 @@ public class SQLArrayTypeTest extends TestBase {
         }
     }
     // ---- deep review 2026-10-27 G135 end ----
+
+    private interface ArraySubtypeA extends Array {
+    }
+
+    private interface ArraySubtypeB extends Array {
+    }
+
+    @Test
+    public void testAppendToAndSerializeToSemantics() throws Exception {
+        final Array untouched = mock(Array.class);
+        assertThrows(NullPointerException.class, () -> sqlArrayType.appendTo(null, untouched));
+        assertThrows(NullPointerException.class, () -> sqlArrayType.serializeTo(null, untouched, null));
+        verifyNoInteractions(untouched);
+
+        final StringBuilder sb = new StringBuilder();
+        sqlArrayType.appendTo(sb, null);
+        assertEquals("null", sb.toString());
+
+        final Array arrayVal = mock(Array.class);
+        when(arrayVal.getArray()).thenReturn(new int[] { 1, 2 });
+        sb.setLength(0);
+        sqlArrayType.appendTo(sb, arrayVal);
+        assertEquals("[1, 2]", sb.toString());
+
+        final Array arrayReturningNull = mock(Array.class);
+        when(arrayReturningNull.getArray()).thenReturn(null);
+        sb.setLength(0);
+        sqlArrayType.appendTo(sb, arrayReturningNull);
+        assertEquals("null", sb.toString());
+
+        final com.landawn.abacus.parser.JsonSerConfig doubleQuoteConfig = com.landawn.abacus.parser.JsonSerConfig.create();
+
+        final com.landawn.abacus.util.BufferedJsonWriter nullWriter = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            sqlArrayType.serializeTo(nullWriter, null, doubleQuoteConfig);
+            assertEquals("null", nullWriter.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(nullWriter);
+        }
+
+        final com.landawn.abacus.util.BufferedJsonWriter nullPayloadWriter = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            sqlArrayType.serializeTo(nullPayloadWriter, arrayReturningNull, doubleQuoteConfig);
+            assertEquals("null", nullPayloadWriter.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(nullPayloadWriter);
+        }
+
+        final com.landawn.abacus.util.BufferedJsonWriter unquotedWriter = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            sqlArrayType.serializeTo(unquotedWriter, arrayVal, null);
+            assertEquals("[1, 2]", unquotedWriter.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(unquotedWriter);
+        }
+
+        final com.landawn.abacus.util.BufferedJsonWriter quotedWriter = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            sqlArrayType.serializeTo(quotedWriter, arrayVal, doubleQuoteConfig);
+            assertEquals("\"[1, 2]\"", quotedWriter.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(quotedWriter);
+        }
+
+        final Array failingArray = mock(Array.class);
+        when(failingArray.getArray()).thenThrow(new SQLException("boom"));
+        final com.landawn.abacus.util.BufferedJsonWriter failingWriter = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            assertThrows(UncheckedSQLException.class, () -> sqlArrayType.serializeTo(failingWriter, failingArray, doubleQuoteConfig));
+            assertEquals("", failingWriter.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(failingWriter);
+        }
+    }
+
+    @Test
+    public void testSubtypeSpecificValueOfObjectRejectsSiblingArray() {
+        final Type<ArraySubtypeA> typeA = TypeFactory.getType(ArraySubtypeA.class);
+        final ArraySubtypeA arrayA = mock(ArraySubtypeA.class);
+        final ArraySubtypeB arrayB = mock(ArraySubtypeB.class);
+
+        assertSame(arrayA, typeA.valueOf((Object) arrayA));
+        assertNull(typeA.valueOf((Object) null));
+        assertThrows(UnsupportedOperationException.class, () -> typeA.valueOf((Object) arrayB));
+        verifyNoInteractions(arrayA, arrayB);
+    }
 }

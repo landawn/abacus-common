@@ -25,6 +25,7 @@ import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.BinaryOperator;
 import java.util.function.Function;
@@ -1438,5 +1439,169 @@ public class CollectorsTest extends CollectorsTestSupport {
         final Collector<Integer, ?, String> c = Collectors.MoreCollectors.combine(Collectors.<Integer> counting(), Collectors.summingInt(x -> x),
                 Collectors.<Integer> toList(), (cnt, sum, list) -> cnt + ":" + sum + ":" + list);
         assertEquals("3:6:[1, 2, 3]", combine2(c, List.of(1), List.of(2, 3)));
+    }
+
+    @Test
+    public void testToBiMapRejectsNullKeyAndNullValueIncludingDuplicateKey() {
+        // Null key rejected upfront
+        assertThrows(IllegalArgumentException.class, () -> Stream.of(Pair.of((String) null, 1)).collect(Collectors.toBiMap(Pair::left, Pair::right)));
+        assertThrows(IllegalArgumentException.class,
+                () -> Stream.of(Pair.of((String) null, 1)).collect(Collectors.toBiMap(Pair::left, Pair::right, (v1, v2) -> v1)));
+
+        // Null value rejected upfront across all overloads
+        assertThrows(IllegalArgumentException.class, () -> Stream.of(Pair.of("a", (Integer) null)).collect(Collectors.toBiMap(Pair::left, Pair::right)));
+        assertThrows(IllegalArgumentException.class,
+                () -> Stream.of(Pair.of("a", (Integer) null)).collect(Collectors.toBiMap(Pair::left, Pair::right, () -> new BiMap<>())));
+        assertThrows(IllegalArgumentException.class,
+                () -> Stream.of(Pair.of("a", (Integer) null)).collect(Collectors.toBiMap(Pair::left, Pair::right, (v1, v2) -> v1)));
+        assertThrows(IllegalArgumentException.class,
+                () -> Stream.of(Pair.of("a", (Integer) null)).parallel(2).collect(Collectors.toBiMap(Pair::left, Pair::right, (v1, v2) -> v1, BiMap::new)));
+
+        // Duplicate key mapped to null value must throw IllegalArgumentException before invoking mergeFunction or throwing IllegalStateException
+        assertThrows(IllegalArgumentException.class,
+                () -> Stream.of(Pair.of("a", 1), Pair.of("a", (Integer) null)).collect(Collectors.toBiMap(Pair::left, Pair::right)));
+        assertThrows(IllegalArgumentException.class,
+                () -> Stream.of(Pair.of("a", 1), Pair.of("a", (Integer) null)).collect(Collectors.toBiMap(Pair::left, Pair::right, () -> new BiMap<>())));
+
+        final AtomicBoolean mergeCalled = new AtomicBoolean(false);
+        assertThrows(IllegalArgumentException.class,
+                () -> Stream.of(Pair.of("a", 1), Pair.of("a", (Integer) null)).collect(Collectors.toBiMap(Pair::left, Pair::right, (v1, v2) -> {
+                    mergeCalled.set(true);
+                    return v1;
+                })));
+        assertFalse(mergeCalled.get());
+
+        assertThrows(IllegalArgumentException.class,
+                () -> Stream.of(Pair.of("a", 1), Pair.of("a", (Integer) null)).parallel(2).collect(Collectors.toBiMap(Pair::left, Pair::right, (v1, v2) -> {
+                    mergeCalled.set(true);
+                    return v1;
+                }, BiMap::new)));
+        assertFalse(mergeCalled.get());
+
+        // Direct package-private merge(BiMap, ...) rejects null value on existing key without mutating the BiMap
+        final BiMap<String, Integer> biMap = new BiMap<>();
+        biMap.put("a", 1);
+        assertThrows(IllegalArgumentException.class, () -> Collectors.merge(biMap, "a", null, (v1, v2) -> {
+            mergeCalled.set(true);
+            return v1;
+        }));
+        assertFalse(mergeCalled.get());
+        assertEquals(1, biMap.get("a"));
+    }
+
+    @Test
+    public void testWave6MultisetMinMaxCopyPartitioningReducingCollectingAndMoreCollectors() {
+        assertTrue(Collectors.toMultiset().characteristics().contains(Characteristics.UNORDERED));
+        assertTrue(Collectors.toMultiset().characteristics().contains(Characteristics.IDENTITY_FINISH));
+        assertFalse(Collectors.toMultiset(Multiset::new).characteristics().contains(Characteristics.UNORDERED));
+        assertTrue(Collectors.toMultiset(Multiset::new).characteristics().contains(Characteristics.IDENTITY_FINISH));
+
+        // minMaxOrElseGet copies non-null fallback into a fresh Pair to avoid aliasing/mutation
+        final Pair<Integer, Integer> fallback1 = Pair.of(10, 20);
+        final Pair<Integer, Integer> res1 = Stream.<Integer> empty().collect(Collectors.minMaxOrElseGet(() -> fallback1));
+        Assertions.assertNotSame(fallback1, res1);
+        assertEquals(fallback1, res1);
+        res1.setLeft(999);
+        assertEquals(10, fallback1.left());
+
+        final Pair<Integer, Integer> fallback2 = Pair.of(30, 40);
+        final Pair<Integer, Integer> res2 = Stream.<Integer> empty().collect(Collectors.minMaxOrElseGet(Comparator.naturalOrder(), () -> fallback2));
+        Assertions.assertNotSame(fallback2, res2);
+        assertEquals(fallback2, res2);
+        res2.setRight(888);
+        assertEquals(40, fallback2.right());
+
+        assertNull(Stream.<Integer> empty().collect(Collectors.minMaxOrElseGet(() -> null)));
+        assertEquals(Pair.of(1, 5), Stream.of(3, 1, 5, 2).collect(Collectors.minMaxOrElseGet(() -> fallback1)));
+
+        // partitioningBy (sequential & parallel)
+        final Map<Boolean, List<Integer>> partSeq = Stream.of(1, 2, 3, 4).collect(Collectors.partitioningBy(x -> x % 2 == 0));
+        assertEquals(Arrays.asList(2, 4), partSeq.get(Boolean.TRUE));
+        assertEquals(Arrays.asList(1, 3), partSeq.get(Boolean.FALSE));
+
+        final Map<Boolean, Integer> partPar = Stream.of(1, 2, 3, 4, 5, 6)
+                .parallel(2)
+                .collect(Collectors.partitioningBy(x -> x % 2 == 0, Collectors.summingInt(Integer::intValue)));
+        assertEquals(12, partPar.get(Boolean.TRUE));
+        assertEquals(9, partPar.get(Boolean.FALSE));
+
+        // reducing(identity, ...) with non-volatile ValueBox
+        assertEquals(10, Stream.of(1, 2, 3, 4).parallel(2).collect(Collectors.reducing(0, Integer::sum)));
+        assertEquals(6, Stream.of("a", "bb", "ccc").parallel(2).collect(Collectors.reducing(0, String::length, Integer::sum)));
+        assertEquals(7, Stream.<Integer> empty().collect(Collectors.reducing(7, Integer::sum)));
+
+        // collectingOrEmpty / collectingOrElseGetIfEmpty (PresenceHolder)
+        assertFalse(Stream.<Integer> empty().collect(Collectors.collectingOrEmpty(Collectors.toList())).isPresent());
+        assertHaveSameElements(Arrays.asList(1, 2), Stream.of(1, 2).parallel(2).collect(Collectors.collectingOrEmpty(Collectors.toList())).orElseThrow());
+        assertEquals(Arrays.asList(-1), Stream.<Integer> empty().collect(Collectors.collectingOrElseGetIfEmpty(Collectors.toList(), () -> Arrays.asList(-1))));
+        assertHaveSameElements(Arrays.asList(1, 2),
+                Stream.of(1, 2).parallel(2).collect(Collectors.collectingOrElseGetIfEmpty(Collectors.toList(), () -> Arrays.asList(-1))));
+
+        // MoreCollectors.averagingInt / averagingLong (long[3]/long[4] accumulators)
+        final Tuple2<Double, Double> avgInt2 = Stream.of(Integer.MAX_VALUE, Integer.MAX_VALUE)
+                .parallel(2)
+                .collect(MoreCollectors.averagingInt(x -> x, x -> x - 2));
+        assertEquals((double) Integer.MAX_VALUE, avgInt2._1, 0.001);
+        assertEquals((double) (Integer.MAX_VALUE - 2), avgInt2._2, 0.001);
+
+        final Tuple3<Double, Double, Double> avgInt3 = Stream.of(10, 20, 30).parallel(2).collect(MoreCollectors.averagingInt(x -> x, x -> x * 2, x -> x * 3));
+        assertEquals(20.0, avgInt3._1, 0.001);
+        assertEquals(40.0, avgInt3._2, 0.001);
+        assertEquals(60.0, avgInt3._3, 0.001);
+
+        final long big = 1L << 40;
+        final Tuple2<Double, Double> avgLong2 = Stream.of(big, big + 4).parallel(2).collect(MoreCollectors.averagingLong(x -> x, x -> x - 2));
+        assertEquals((double) (big + 2), avgLong2._1, 0.001);
+        assertEquals((double) big, avgLong2._2, 0.001);
+
+        final Tuple3<Double, Double, Double> avgLong3 = Stream.of(10L, 20L, 30L)
+                .parallel(2)
+                .collect(MoreCollectors.averagingLong(x -> x, x -> x * 2, x -> x * 3));
+        assertEquals(20.0, avgLong3._1, 0.001);
+        assertEquals(40.0, avgLong3._2, 0.001);
+        assertEquals(60.0, avgLong3._3, 0.001);
+
+        // flatmappingValueToMultimap & throwingMerger duplicate key
+        final ListMultimap<String, Integer> mm = Stream.of("a", "b").collect(Collectors.flatmappingValueToMultimap(Fn.identity(), s -> Arrays.asList(1, 2)));
+        assertEquals(Arrays.asList(1, 2), mm.get("a"));
+        assertEquals(Arrays.asList(1, 2), mm.get("b"));
+
+        assertThrows(IllegalStateException.class, () -> Stream.of(Pair.of("k", 1), Pair.of("k", 2)).collect(Collectors.toMap(Pair::left, Pair::right)));
+    }
+
+    @Test
+    public void testMinAllAndMaxAllDownstreamWithInheritedComparable() {
+        class BaseVal implements Comparable<BaseVal> {
+            final int v;
+
+            BaseVal(final int v) {
+                this.v = v;
+            }
+
+            @Override
+            public int compareTo(final BaseVal o) {
+                return Integer.compare(this.v, o.v);
+            }
+        }
+
+        final class SubVal extends BaseVal {
+            SubVal(final int v) {
+                super(v);
+            }
+        }
+
+        final List<SubVal> input = Arrays.asList(new SubVal(3), new SubVal(1), null, new SubVal(1), new SubVal(3));
+
+        assertEquals(2L, Stream.of(input).collect(Collectors.minAll(Collectors.counting())));
+        final Optional<Pair<SubVal, Long>> minWith = Stream.of(input).collect(Collectors.minAllWith(Collectors.counting()));
+        assertTrue(minWith.isPresent());
+        assertEquals(1, minWith.get().left().v);
+        assertEquals(2L, minWith.get().right());
+
+        assertEquals(2L, Stream.of(input).collect(Collectors.maxAll(Collectors.counting())));
+        final Optional<Pair<SubVal, Long>> maxWith = Stream.of(input).collect(Collectors.maxAllWith(Collectors.counting()));
+        assertTrue(maxWith.isPresent());
+        assertEquals(3, maxWith.get().left().v);
+        assertEquals(2L, maxWith.get().right());
     }
 }

@@ -17,8 +17,8 @@ package com.landawn.abacus.parser;
 /**
  * Configuration class for XML deserialization settings.
  *
- * <p>This class extends {@link DeserializationConfig} to provide XML-specific
- * deserialization options. It inherits all configuration options from its parent
+ * <p>This class extends {@link DeserializationConfig} as the concrete configuration type
+ * for XML deserialization. It inherits all configuration options from its parent
  * class without adding XML-specific settings.</p>
  *
  * <p>At a root collection, a configured element type overrides the target collection's generic element type,
@@ -87,6 +87,32 @@ package com.landawn.abacus.parser;
  * element name in the same way. In Abacus XML, container metadata on the {@code <list>} or {@code <array>} element
  * alone types the items as wrapper metadata does, and a bean-shaped element in an open slot whose name resolves to
  * no bean class is read as a map of its properties, as the standard readers read it.</p>
+ *
+ * <p><b>Note - a value type configured by element name is not applied identically by the two readers of
+ * {@code XmlParserImpl}:</b> {@link #setValueType(String, Class)}, {@link #setValueType(String, com.landawn.abacus.type.Type)},
+ * {@link #setValueType(String, String)} and {@link #setValueTypes(java.util.Map)} register a type under an element
+ * (key) name, and where a structured child element is matched by that name depends on the backend
+ * ({@code XmlParserType.StAX} or {@code XmlParserType.DOM}):</p>
+ * <ul>
+ *   <li>Items of a root collection or array, and open ({@code Object}) slots - an {@code Object} or
+ *       {@code Optional<Object>} property, the items of a {@code List<Object>} or {@code Object[]} at the root or in a
+ *       property: both readers apply the configured type. With {@code setValueType("dog", Dog.class)}, the
+ *       {@code <dog>} items of a root {@code List<Animal>} or {@code Animal[]} are read as {@code Dog} by both.</li>
+ *   <li>Items of a bean property declared as a collection or array of a concrete element type (a
+ *       {@code List<Animal>} or {@code Animal[]} property): the StAX reader reads each {@code <dog>} item as the
+ *       configured {@code Dog}; the DOM reader keeps the declared element type and reads a plain {@code Animal}.</li>
+ *   <li>A single bean-typed property holding a named child (an {@code Animal star} property written as
+ *       {@code <star><dog>...</dog></star>}): the StAX reader reads the child as the configured {@code Dog}; the DOM
+ *       reader does not look the child up by name and keeps the declared property type.</li>
+ *   <li>An item of an open slot that carries both a {@code type} attribute naming a bean class and a configured
+ *       name: on the StAX reader the configured type wins. The DOM reader lets the attribute win when it honours type
+ *       attributes (the root element carries one) and uses the configured type when it ignores them (an untyped
+ *       root).</li>
+ *   <li>A configured name never replaces an explicitly requested root target type: {@code <dog>} read as
+ *       {@code Dog.class} is a {@code Dog} on both readers even with {@code setValueType("dog", Map.class)}.</li>
+ * </ul>
+ * <p>Use the same backend for documents that rely on by-name value types below a typed property, or declare the
+ * slot as {@code Object}, where both readers agree.</p>
  *
  * <p>Compact JSON text accepts JSON string escapes and surrounding Unicode whitespace, for arrays, collections
  * and maps, at the root and inside properties, on every backend. A map written as compact text inside a list

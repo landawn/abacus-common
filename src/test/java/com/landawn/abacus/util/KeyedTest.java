@@ -339,4 +339,18 @@ public class KeyedTest extends TestBase {
         assertEquals("{key=null, val=null}", keyed.toString());
     }
 
+    @Test
+    public void testEqualsSymmetryWithIndexedKeyedSubclass() {
+        final Keyed<String, String> keyed = Keyed.of("k", "v");
+        final IndexedKeyed<String, String> indexedKeyed = IndexedKeyed.of("k", "v", 0);
+
+        assertFalse(keyed.equals(indexedKeyed));
+        assertFalse(indexedKeyed.equals(keyed));
+
+        final java.util.Set<Keyed<String, String>> set = new java.util.HashSet<>();
+        set.add(keyed);
+        set.add(indexedKeyed);
+        assertEquals(2, set.size());
+    }
+
 }

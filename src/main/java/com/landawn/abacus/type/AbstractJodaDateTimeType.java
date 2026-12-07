@@ -15,6 +15,7 @@
 package com.landawn.abacus.type;
 
 import java.io.IOException;
+import java.util.Objects;
 
 import org.joda.time.base.AbstractInstant;
 import org.joda.time.chrono.ISOChronology;
@@ -193,41 +194,43 @@ public abstract class AbstractJodaDateTimeType<T extends AbstractInstant> extend
     @SuppressWarnings("null")
     @Override
     public void serializeTo(final CharacterWriter writer, final T x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
+        Objects.requireNonNull(writer);
+
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
         } else {
-            final boolean isQuote = (config != null) && (config.getStringQuotation() != 0) && (config.getDateTimeFormat() != DateTimeFormat.LONG);
+            final DateTimeFormat dateTimeFormat = config == null ? null : config.getDateTimeFormat();
+            final DateTimeFormatter formatter;
 
-            if (isQuote) {
-                writer.write(config.getStringQuotation());
-            }
-
-            if ((config == null) || (config.getDateTimeFormat() == null)) {
-                jodaISO8601TimestampFT.printTo(writer, x);
+            if (dateTimeFormat == null) {
+                formatter = jodaISO8601TimestampFT;
             } else {
-                switch (config.getDateTimeFormat()) {
+                switch (dateTimeFormat) {
                     case LONG:
                         writer.write(x.getMillis());
-
-                        break;
+                        return;
 
                     case ISO_8601_DATE_TIME:
-                        jodaISO8601DateTimeFT.printTo(writer, x);
-
+                        formatter = jodaISO8601DateTimeFT;
                         break;
 
                     case ISO_8601_TIMESTAMP:
-                        jodaISO8601TimestampFT.printTo(writer, x);
-
+                        formatter = jodaISO8601TimestampFT;
                         break;
 
                     default:
-                        throw new RuntimeException("Unsupported DateTimeFormat: " + config.getDateTimeFormat());
+                        throw new RuntimeException("Unsupported DateTimeFormat: " + dateTimeFormat);
                 }
             }
 
-            if (isQuote) {
-                writer.write(config.getStringQuotation());
+            final char quotation = config == null ? 0 : config.getStringQuotation();
+
+            if (quotation != 0) {
+                writer.write(quotation);
+                formatter.printTo(writer, x);
+                writer.write(quotation);
+            } else {
+                formatter.printTo(writer, x);
             }
         }
     }

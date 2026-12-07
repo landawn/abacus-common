@@ -13,8 +13,10 @@ import static org.junit.jupiter.api.Assertions.fail;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.Reader;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.AbstractList;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -27,6 +29,9 @@ import java.util.Objects;
 import java.util.Random;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiPredicate;
@@ -38,9 +43,13 @@ import org.junit.jupiter.api.io.TempDir;
 import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.util.Array;
 import com.landawn.abacus.util.ByteIterator;
+import com.landawn.abacus.util.CharIterator;
+import com.landawn.abacus.util.DoubleIterator;
 import com.landawn.abacus.util.Duration;
+import com.landawn.abacus.util.FloatIterator;
 import com.landawn.abacus.util.Fn;
 import com.landawn.abacus.util.IntIterator;
+import com.landawn.abacus.util.LongIterator;
 import com.landawn.abacus.util.MergeResult;
 import com.landawn.abacus.util.MutableBoolean;
 import com.landawn.abacus.util.N;
@@ -48,6 +57,7 @@ import com.landawn.abacus.util.ObjIterator;
 import com.landawn.abacus.util.Pair;
 import com.landawn.abacus.util.PermutationIterator;
 import com.landawn.abacus.util.Profiler;
+import com.landawn.abacus.util.ShortIterator;
 import com.landawn.abacus.util.Strings;
 import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.function.BiFunction;
@@ -3682,5 +3692,905 @@ public class StreamTest extends StreamTestSupport {
 
         final java.util.concurrent.BlockingQueue<String> q2 = new java.util.concurrent.LinkedBlockingQueue<>(Arrays.asList("a", "b", "c"));
         drainThenExpectNoSuchElement(Stream.observe(q2, () -> false, 10), 3);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testConcatCollectionReentrantCloseHandlerWithThreeStreams() {
+        // 3 non-empty streams where s1's close handler re-enters hasNext() must not drop s2 or close s1 twice
+        final Iterator<String>[] concatIter = new Iterator[1];
+        final AtomicInteger s1CloseCount = new AtomicInteger();
+        final Stream<String> s1 = Stream.of("a").onClose(() -> {
+            s1CloseCount.incrementAndGet();
+            concatIter[0].hasNext();
+        });
+        final Stream<String> s2 = Stream.of("b", "c");
+        final Stream<String> s3 = Stream.of("d");
+
+        try (Stream<String> concatenated = Stream.concat(Arrays.asList(s1, s2, s3))) {
+            concatIter[0] = concatenated.iterator();
+            assertEquals("a", concatIter[0].next());
+            assertEquals("b", concatIter[0].next());
+            assertEquals("c", concatIter[0].next());
+            assertEquals("d", concatIter[0].next());
+            assertFalse(concatIter[0].hasNext());
+            assertEquals(1, s1CloseCount.get());
+        }
+
+        // 3 streams with empty middle stream [s1, empty, s3] and re-entrant close handler
+        final Iterator<String>[] concatIter2 = new Iterator[1];
+        final AtomicInteger s1CloseCount2 = new AtomicInteger();
+        final Stream<String> a1 = Stream.of("x").onClose(() -> {
+            s1CloseCount2.incrementAndGet();
+            concatIter2[0].hasNext();
+        });
+        final Stream<String> a2 = Stream.empty();
+        final Stream<String> a3 = Stream.of("y");
+
+        try (Stream<String> concatenated2 = Stream.concat(Arrays.asList(a1, a2, a3))) {
+            concatIter2[0] = concatenated2.iterator();
+            assertEquals("x", concatIter2[0].next());
+            assertEquals("y", concatIter2[0].next());
+            assertFalse(concatIter2[0].hasNext());
+            assertEquals(1, s1CloseCount2.get());
+        }
+    }
+
+    @Test
+    @Timeout(10)
+    public void testMaxWaitPromptTerminationAndInterruptRestoration() {
+        // Prompt completion with long timeout (must not wait out the 10-second duration)
+        final long start1 = System.nanoTime();
+        assertEquals(Arrays.asList("a", "b"), Stream.of("a", "b").maxWait(Duration.ofSeconds(10), "def").toList());
+        assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start1) < 3000L);
+
+        final long start2 = System.nanoTime();
+        assertEquals(Arrays.asList("a", "b"), Stream.of("a", "b").maxWait(Duration.ofSeconds(10), () -> "def").toList());
+        assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start2) < 3000L);
+
+        // Prompt upstream failure propagation with long timeout for both overloads
+        final java.util.function.Supplier<Iterator<String>> failingIterSupplier = () -> new Iterator<>() {
+            private int idx = 0;
+
+            @Override
+            public boolean hasNext() {
+                if (idx == 0) {
+                    return true;
+                }
+                throw new IllegalStateException("upstream maxWait boom");
+            }
+
+            @Override
+            public String next() {
+                idx++;
+                return "a";
+            }
+        };
+
+        final long start3 = System.nanoTime();
+        final IllegalStateException ex1 = assertThrows(IllegalStateException.class,
+                () -> Stream.of(failingIterSupplier.get()).maxWait(Duration.ofSeconds(10), "def").toList());
+        assertEquals("upstream maxWait boom", ex1.getMessage());
+        assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start3) < 3000L);
+
+        final long start4 = System.nanoTime();
+        final IllegalStateException ex2 = assertThrows(IllegalStateException.class,
+                () -> Stream.of(failingIterSupplier.get()).maxWait(Duration.ofSeconds(10), () -> "def").toList());
+        assertEquals("upstream maxWait boom", ex2.getMessage());
+        assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start4) < 3000L);
+
+        // Interrupt flag restoration for both overloads
+        for (final boolean useSupplier : new boolean[] { false, true }) {
+            final CountDownLatch releaseSource = new CountDownLatch(1);
+            final Iterator<String> blockingSource = new Iterator<>() {
+                @Override
+                public boolean hasNext() {
+                    try {
+                        releaseSource.await(5, TimeUnit.SECONDS);
+                    } catch (final InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return false;
+                }
+
+                @Override
+                public String next() {
+                    throw new NoSuchElementException();
+                }
+            };
+
+            final Stream<String> s = useSupplier ? Stream.of(blockingSource).maxWait(Duration.ofSeconds(5), () -> "def")
+                    : Stream.of(blockingSource).maxWait(Duration.ofSeconds(5), "def");
+            try {
+                final Iterator<String> it = s.iterator();
+                Thread.currentThread().interrupt();
+                final RuntimeException thrown = assertThrows(RuntimeException.class, it::hasNext);
+                assertTrue(thrown.getCause() instanceof InterruptedException);
+                assertTrue(Thread.currentThread().isInterrupted(), "interrupt flag must be restored");
+            } finally {
+                Thread.interrupted(); // clear interrupt status
+                releaseSource.countDown();
+                s.close();
+            }
+        }
+    }
+
+    @Test
+    @Timeout(10)
+    public void testBufferedWindowWorkerFailurePropagationAndDeadlineUnderflow() {
+        final java.util.function.Supplier<Iterator<Integer>> midWindowFailingIter = () -> new Iterator<>() {
+            private int idx = 0;
+
+            @Override
+            public boolean hasNext() {
+                if (idx == 0) {
+                    return true;
+                }
+                try {
+                    Thread.sleep(30);
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                throw new IllegalStateException("window worker boom");
+            }
+
+            @Override
+            public Integer next() {
+                idx++;
+                return 1;
+            }
+        };
+
+        // Buffered window(Duration): calling next() on the first window must propagate the mid-window failure
+        try (Stream<List<Integer>> w1 = Stream.of(midWindowFailingIter.get()).window(Duration.ofSeconds(2))) {
+            final IllegalStateException ex = assertThrows(IllegalStateException.class, () -> w1.iterator().next());
+            assertEquals("window worker boom", ex.getMessage());
+        }
+
+        // Buffered window(Duration, int): calling next() on the first window must propagate the mid-window failure
+        try (Stream<List<Integer>> w2 = Stream.of(midWindowFailingIter.get()).window(Duration.ofSeconds(2), 10)) {
+            final IllegalStateException ex = assertThrows(IllegalStateException.class, () -> w2.iterator().next());
+            assertEquals("window worker boom", ex.getMessage());
+        }
+
+        // Buffered window(ToLongTriFunction, QuadPredicate): mid-window failure propagation
+        try (Stream<List<Integer>> w3 = Stream.of(midWindowFailingIter.get()).window((first, last, cnt) -> 2000L, (first, last, next, cnt) -> true)) {
+            final IllegalStateException ex = assertThrows(IllegalStateException.class, () -> w3.iterator().next());
+            assertEquals("window worker boom", ex.getMessage());
+        }
+
+        // deadlineForNext underflow guard: negative and Long.MIN_VALUE waits must not underflow or hang
+        for (final long waitMs : new long[] { Long.MIN_VALUE, -100L, 0L }) {
+            final List<List<Integer>> windows = Stream.of(Arrays.asList(1, 2, 3).iterator())
+                    .window((first, last, cnt) -> waitMs, (first, last, next, cnt) -> true)
+                    .toList();
+            final List<Integer> flattened = new ArrayList<>();
+            for (final List<Integer> win : windows) {
+                flattened.addAll(win);
+            }
+            assertEquals(Arrays.asList(1, 2, 3), flattened);
+        }
+    }
+
+    @Test
+    @Timeout(10)
+    public void testObserveNegativeZeroUnboundedAndInterrupted() throws Exception {
+        // Negative duration returns empty stream without consuming from queue
+        final BlockingQueue<String> negQueue = new LinkedBlockingQueue<>(Arrays.asList("a", "b"));
+        assertEquals(Collections.emptyList(), Stream.observe(negQueue, Duration.ofMillis(-1)).toList());
+        assertEquals(2, negQueue.size());
+
+        // Zero duration polls only while less than 1 ms has passed since the factory call, so a pause (class loading,
+        // GC) can end it before or between the polls: assert only an in-order prefix, never the full drain.
+        final BlockingQueue<String> zeroQueue = new LinkedBlockingQueue<>(Arrays.asList("a", "b"));
+        final List<String> zeroDrained = Stream.observe(zeroQueue, Duration.ZERO).toList();
+        assertTrue(zeroDrained.size() <= 2 && zeroDrained.equals(Arrays.asList("a", "b").subList(0, zeroDrained.size())), zeroDrained::toString);
+        assertEquals(2 - zeroDrained.size(), zeroQueue.size());
+        assertEquals(Collections.emptyList(), Stream.observe(new LinkedBlockingQueue<>(), Duration.ZERO).toList());
+
+        // A positive duration drains the immediately available elements deterministically
+        final BlockingQueue<String> shortQueue = new LinkedBlockingQueue<>(Arrays.asList("a", "b"));
+        assertEquals(Arrays.asList("a", "b"), Stream.observe(shortQueue, Duration.ofMillis(200)).toList());
+
+        // Unbounded duration (durationMillis >= Long.MAX_VALUE / 1_000_000L) blocks via queue.take() until offered
+        final BlockingQueue<String> unboundedQueue = new LinkedBlockingQueue<>();
+        unboundedQueue.add("first");
+        final Thread producer = new Thread(() -> {
+            try {
+                Thread.sleep(30);
+                unboundedQueue.put("second");
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        producer.start();
+        try {
+            assertEquals(Arrays.asList("first", "second"), Stream.observe(unboundedQueue, Duration.ofMillis(Long.MAX_VALUE)).limit(2).toList());
+        } finally {
+            producer.join(2000);
+        }
+
+        // Interrupted bounded and unbounded observe restore the thread interrupt flag
+        for (final Duration d : new Duration[] { Duration.ofSeconds(5), Duration.ofMillis(Long.MAX_VALUE) }) {
+            final BlockingQueue<String> emptyQueue = new LinkedBlockingQueue<>();
+            final Iterator<String> iter = Stream.observe(emptyQueue, d).iterator();
+            try {
+                Thread.currentThread().interrupt();
+                final RuntimeException thrown = assertThrows(RuntimeException.class, iter::hasNext);
+                assertTrue(thrown.getCause() instanceof InterruptedException);
+                assertTrue(Thread.currentThread().isInterrupted(), "interrupt flag must be restored");
+            } finally {
+                Thread.interrupted();
+            }
+        }
+    }
+
+    @Test
+    public void testStreamFactoriesFromFlattenOfReversedZipAndOfLines() {
+        // (1) Stream.from(java.util.stream.Stream): parallel-to-sequential execution and toArray((A[]) null) NPE check
+        final Stream<Integer> fromParallel = Stream.from(Arrays.asList(1, 2, 3, 4, 5).parallelStream());
+        assertTrue(fromParallel.isParallel());
+        assertEquals(Arrays.asList(3, 4, 5), fromParallel.sequential().skip(2).toList());
+
+        assertThrows(NullPointerException.class, () -> Stream.from(java.util.stream.Stream.of("a", "b")).iteratorEx().toArray((String[]) null));
+        final String[] oversizedFrom = { "x", "y", "z", "keep" };
+        final String[] fromRes = Stream.from(java.util.stream.Stream.of("a", "b")).iteratorEx().toArray(oversizedFrom);
+        assertSame(oversizedFrom, fromRes);
+        assertArrayEquals(new String[] { "a", "b", null, "keep" }, fromRes);
+        final ObjIteratorEx<String> fromIter = Stream.from(java.util.stream.Stream.of("a", "b", "c")).iteratorEx();
+        fromIter.advance(1);
+        assertEquals(2L, fromIter.count());
+        assertEquals(0L, fromIter.count());
+
+        // (2) Stream.flatten(T[][], T, boolean): O(1) advance/skip, count(), and post-exhaustion cnt safety
+        final String[][] jagged = { { "a", "b", "c" }, null, { "d" } };
+        assertEquals(Arrays.asList("d", "b", "x", "x", "c", "x", "x"), Stream.flatten(jagged, "x", true).skip(2).toList());
+        assertEquals(7L, Stream.flatten(jagged, "x", true).skip(2).count());
+        assertEquals(0L, Stream.flatten(jagged, "x", true).skip(100).count());
+
+        assertEquals(Arrays.asList("c", "x", "x", "x", "d", "x", "x"), Stream.flatten(jagged, "x", false).skip(2).toList());
+        assertEquals(7L, Stream.flatten(jagged, "x", false).skip(2).count());
+        assertEquals(0L, Stream.flatten(jagged, "x", false).skip(100).count());
+
+        for (final boolean vertical : new boolean[] { true, false }) {
+            final ObjIteratorEx<String> flatIter = Stream.flatten(new String[][] { { "a" } }, "x", vertical).iteratorEx();
+            assertEquals("a", flatIter.next());
+            assertThrows(NoSuchElementException.class, flatIter::next);
+            assertEquals(0L, flatIter.count());
+        }
+
+        // (3) Stream.zip for CharIterator / ByteIterator: direct next() without hasNext() and padded exhaustion
+        final CharIterator cA = CharIterator.of('a', 'b');
+        final Iterator<String> cZip2 = Stream.zip(cA, CharIterator.empty(), (char x, char y) -> "" + x + y).iterator();
+        assertThrows(NoSuchElementException.class, cZip2::next);
+        assertTrue(cA.hasNext());
+        assertEquals('a', cA.nextChar());
+
+        final CharIterator cA3 = CharIterator.of('a', 'b');
+        final CharIterator cB3 = CharIterator.of('x', 'y');
+        final Iterator<String> cZip3 = Stream.zip(cA3, cB3, CharIterator.empty(), (char x, char y, char z) -> "" + x + y + z).iterator();
+        assertThrows(NoSuchElementException.class, cZip3::next);
+        assertEquals('a', cA3.nextChar());
+        assertEquals('x', cB3.nextChar());
+
+        final Iterator<String> cPadded2 = Stream.zip(CharIterator.of('a'), CharIterator.empty(), '0', '1', (char x, char y) -> "" + x + y).iterator();
+        assertEquals("a1", cPadded2.next());
+        assertThrows(NoSuchElementException.class, cPadded2::next);
+
+        final Iterator<String> cPadded3 = Stream
+                .zip(CharIterator.of('a'), CharIterator.empty(), CharIterator.empty(), '0', '1', '2', (char x, char y, char z) -> "" + x + y + z)
+                .iterator();
+        assertEquals("a12", cPadded3.next());
+        assertThrows(NoSuchElementException.class, cPadded3::next);
+
+        final ByteIterator bA = ByteIterator.of((byte) 1, (byte) 2);
+        final Iterator<Integer> bZip2 = Stream.zip(bA, ByteIterator.empty(), (byte x, byte y) -> x + y).iterator();
+        assertThrows(NoSuchElementException.class, bZip2::next);
+        assertTrue(bA.hasNext());
+        assertEquals((byte) 1, bA.nextByte());
+
+        final ByteIterator bA3 = ByteIterator.of((byte) 1, (byte) 2);
+        final ByteIterator bB3 = ByteIterator.of((byte) 10, (byte) 20);
+        final Iterator<Integer> bZip3 = Stream.zip(bA3, bB3, ByteIterator.empty(), (byte x, byte y, byte z) -> x + y + z).iterator();
+        assertThrows(NoSuchElementException.class, bZip3::next);
+        assertEquals((byte) 1, bA3.nextByte());
+        assertEquals((byte) 10, bB3.nextByte());
+
+        final Iterator<Integer> bPadded2 = Stream.zip(ByteIterator.of((byte) 1), ByteIterator.empty(), (byte) 0, (byte) 5, (byte x, byte y) -> x + y)
+                .iterator();
+        assertEquals(6, bPadded2.next());
+        assertThrows(NoSuchElementException.class, bPadded2::next);
+
+        final Iterator<Integer> bPadded3 = Stream
+                .zip(ByteIterator.of((byte) 1), ByteIterator.empty(), ByteIterator.empty(), (byte) 0, (byte) 5, (byte) 7, (byte x, byte y, byte z) -> x + y + z)
+                .iterator();
+        assertEquals(13, bPadded3.next());
+        assertThrows(NoSuchElementException.class, bPadded3::next);
+
+        // (4) Stream.ofReversed(T[]): advance(long), count(), toArray(), and toArray(A[])
+        final String[] revArr = { "a", "b", "c", "d" };
+        assertEquals(Arrays.asList("c", "b", "a"), Stream.ofReversed(revArr).skip(1).toList());
+        assertEquals(3L, Stream.ofReversed(revArr).skip(1).count());
+        assertEquals(0L, Stream.ofReversed(revArr).skip(10).count());
+
+        final ObjIteratorEx<String> revIter = Stream.ofReversed(revArr).iteratorEx();
+        revIter.advance(1);
+        assertArrayEquals(new Object[] { "c", "b", "a" }, revIter.toArray());
+        assertEquals(0L, revIter.count());
+
+        assertThrows(NullPointerException.class, () -> Stream.ofReversed(revArr).iteratorEx().toArray((String[]) null));
+        final String[] oversizedRev = { "x", "y", "z", "keep" };
+        final String[] revRes = Stream.ofReversed(new String[] { "a", "b" }).iteratorEx().toArray(oversizedRev);
+        assertSame(oversizedRev, revRes);
+        assertArrayEquals(new String[] { "b", "a", null, "keep" }, revRes);
+        assertArrayEquals(new String[] { "b", "a" }, Stream.ofReversed(new String[] { "a", "b" }).iteratorEx().toArray(new String[1]));
+
+        // (5) Stream.ofLines(Reader, false) leaves caller-owned Reader open on IOException
+        final AtomicBoolean callerReaderClosed = new AtomicBoolean(false);
+        final Reader failingCallerReader = new Reader() {
+            @Override
+            public int read(final char[] cbuf, final int off, final int len) throws IOException {
+                throw new IOException("read boom");
+            }
+
+            @Override
+            public void close() {
+                callerReaderClosed.set(true);
+            }
+        };
+        assertThrows(UncheckedIOException.class, () -> Stream.ofLines(failingCallerReader, false).toList());
+        assertFalse(callerReaderClosed.get(), "caller-owned Reader must stay open on IOException when closeReader=false");
+
+        final AtomicBoolean ownedReaderClosed = new AtomicBoolean(false);
+        final Reader failingOwnedReader = new Reader() {
+            @Override
+            public int read(final char[] cbuf, final int off, final int len) throws IOException {
+                throw new IOException("read boom 2");
+            }
+
+            @Override
+            public void close() {
+                ownedReaderClosed.set(true);
+            }
+        };
+        assertThrows(UncheckedIOException.class, () -> Stream.ofLines(failingOwnedReader, true).toList());
+        assertTrue(ownedReaderClosed.get());
+    }
+
+    @Test
+    public void testZipIteratorsSnapshotsValuesForNoneOnceBeforeSizeCheck() {
+        final AtomicInteger sizeCalls = new AtomicInteger();
+        final AtomicInteger toArrayCalls = new AtomicInteger();
+        final List<Integer> defaults = new AbstractList<>() {
+            private final List<Integer> backing = new ArrayList<>(Arrays.asList(100, 200));
+
+            @Override
+            public Integer get(final int index) {
+                return backing.get(index);
+            }
+
+            @Override
+            public int size() {
+                sizeCalls.incrementAndGet();
+                return backing.size();
+            }
+
+            @Override
+            public Object[] toArray() {
+                toArrayCalls.incrementAndGet();
+                return backing.toArray();
+            }
+
+            @Override
+            public void clear() {
+                backing.clear();
+            }
+        };
+
+        final Stream<List<Integer>> zipped = Stream.zipIterators(Arrays.asList(Arrays.asList(1, 2).iterator(), Arrays.asList(10).iterator()), defaults,
+                ArrayList<Integer>::new);
+        assertEquals(1, toArrayCalls.get());
+        assertEquals(0, sizeCalls.get(), "zipIterators must snapshot valuesForNone once via toArray() instead of separate size() + toArray()");
+
+        // Mutating valuesForNone after stream construction must not affect the snapshotted defaults
+        defaults.clear();
+        assertEquals(Arrays.asList(Arrays.asList(1, 10), Arrays.asList(2, 200)), zipped.toList());
+
+        // Mismatched snapshot length throws IllegalArgumentException
+        assertThrows(IllegalArgumentException.class, () -> Stream.zipIterators(Arrays.asList(Arrays.asList(1).iterator(), Arrays.asList(2).iterator()),
+                Collections.singletonList(0), ArrayList<Integer>::new));
+    }
+
+    @Test
+    public void testZipAndZipIteratorsDirectNextWithoutHasNext() {
+        // Object 2-iterator zip: direct next() does not advance first iterator when second is empty
+        final Iterator<String> objA2 = Arrays.asList("a", "b").iterator();
+        final Iterator<String> objZip2 = Stream.zip(objA2, Collections.<String> emptyIterator(), (a, b) -> a + b).iterator();
+        assertThrows(NoSuchElementException.class, objZip2::next);
+        assertTrue(objA2.hasNext());
+        assertEquals("a", objA2.next());
+
+        // Object 3-iterator zip: direct next() does not advance earlier iterators when third is empty
+        final Iterator<String> objA3 = Arrays.asList("a", "b").iterator();
+        final Iterator<String> objB3 = Arrays.asList("x", "y").iterator();
+        final Iterator<String> objZip3 = Stream.zip(objA3, objB3, Collections.<String> emptyIterator(), (a, b, c) -> a + b + c).iterator();
+        assertThrows(NoSuchElementException.class, objZip3::next);
+        assertEquals("a", objA3.next());
+        assertEquals("x", objB3.next());
+
+        // Object padded 2- and 3-iterator zip throw NoSuchElementException after exhaustion
+        final Iterator<String> objPad2 = Stream.zip(Arrays.asList("a").iterator(), Collections.<String> emptyIterator(), "0", "1", (a, b) -> a + b).iterator();
+        assertEquals("a1", objPad2.next());
+        assertThrows(NoSuchElementException.class, objPad2::next);
+
+        final Iterator<String> objPad3 = Stream
+                .zip(Arrays.asList("a").iterator(), Collections.<String> emptyIterator(), Collections.<String> emptyIterator(), "0", "1", "2",
+                        (a, b, c) -> a + b + c)
+                .iterator();
+        assertEquals("a12", objPad3.next());
+        assertThrows(NoSuchElementException.class, objPad3::next);
+
+        // zipIterators(Collection, Function): direct next() leaves earlier iterators unconsumed
+        final Iterator<Integer> ziA = Arrays.asList(1, 2).iterator();
+        final Iterator<ArrayList<Integer>> zi = Stream.zipIterators(Arrays.asList(ziA, Collections.<Integer> emptyIterator()), ArrayList<Integer>::new)
+                .iterator();
+        assertThrows(NoSuchElementException.class, zi::next);
+        assertEquals(1, ziA.next());
+
+        // zipIterators(Collection, List, Function): direct next() throws NoSuchElementException after exhaustion
+        final Iterator<ArrayList<Integer>> ziPad = Stream
+                .zipIterators(Arrays.asList(Arrays.asList(1).iterator(), Collections.<Integer> emptyIterator()), Arrays.asList(0, 9), ArrayList<Integer>::new)
+                .iterator();
+        assertEquals(Arrays.asList(1, 9), ziPad.next());
+        assertThrows(NoSuchElementException.class, ziPad::next);
+
+        // Primitive iterator overloads on Stream.zip (Short, Int, Long, Float, Double)
+        final ShortIterator shA = ShortIterator.of((short) 1, (short) 2);
+        assertThrows(NoSuchElementException.class, () -> Stream.zip(shA, ShortIterator.empty(), (short a, short b) -> a + b).iterator().next());
+        assertEquals((short) 1, shA.nextShort());
+
+        final IntIterator intA = IntIterator.of(1, 2);
+        assertThrows(NoSuchElementException.class, () -> Stream.zip(intA, IntIterator.empty(), (int a, int b) -> a + b).iterator().next());
+        assertEquals(1, intA.nextInt());
+
+        final LongIterator lngA = LongIterator.of(1L, 2L);
+        assertThrows(NoSuchElementException.class, () -> Stream.zip(lngA, LongIterator.empty(), (long a, long b) -> a + b).iterator().next());
+        assertEquals(1L, lngA.nextLong());
+
+        final FloatIterator fltA = FloatIterator.of(1.0f, 2.0f);
+        assertThrows(NoSuchElementException.class, () -> Stream.zip(fltA, FloatIterator.empty(), (float a, float b) -> a + b).iterator().next());
+        assertEquals(1.0f, fltA.nextFloat());
+
+        final DoubleIterator dblA = DoubleIterator.of(1.0, 2.0);
+        assertThrows(NoSuchElementException.class, () -> Stream.zip(dblA, DoubleIterator.empty(), (double a, double b) -> a + b).iterator().next());
+        assertEquals(1.0, dblA.nextDouble());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testMergeArraysReentrantAndThrowingNextSelector() {
+        // Re-entrant nextSelector draining the iterator must not throw ArrayIndexOutOfBoundsException
+        final Iterator<String>[] iterRef = new Iterator[1];
+        final AtomicBoolean reentered = new AtomicBoolean(false);
+        final List<String> reentrantDrained = new ArrayList<>();
+        final Stream<String> merged = Stream.merge(new String[] { "a1", "a2" }, new String[] { "b1", "b2" }, (a, b) -> {
+            if (reentered.compareAndSet(false, true)) {
+                while (iterRef[0].hasNext()) {
+                    reentrantDrained.add(iterRef[0].next());
+                }
+            }
+            return MergeResult.TAKE_FIRST;
+        });
+
+        iterRef[0] = merged.iterator();
+        assertEquals("a1", iterRef[0].next());
+        assertFalse(iterRef[0].hasNext());
+        assertEquals(4, reentrantDrained.size());
+
+        // Throwing nextSelector must preserve both cursors so subsequent calls do not lose elements
+        final AtomicBoolean shouldThrow = new AtomicBoolean(true);
+        final Iterator<String> iter = Stream.merge(new String[] { "a1", "a2" }, new String[] { "b1", "b2" }, (a, b) -> {
+            if (shouldThrow.compareAndSet(true, false)) {
+                throw new IllegalStateException("selector boom");
+            }
+            return a.compareTo(b) <= 0 ? MergeResult.TAKE_FIRST : MergeResult.TAKE_SECOND;
+        }).iterator();
+
+        final IllegalStateException ex = assertThrows(IllegalStateException.class, iter::next);
+        assertEquals("selector boom", ex.getMessage());
+
+        final List<String> remaining = new ArrayList<>();
+        while (iter.hasNext()) {
+            remaining.add(iter.next());
+        }
+        assertEquals(Arrays.asList("a1", "a2", "b1", "b2"), remaining);
+    }
+
+    @Test
+    @Timeout(10)
+    public void testParallelZipPropagatesCancelUncompletedThreadsOnEarlyClose() throws Exception {
+        // Iterator overload with cancelUncompletedThreads = true
+        {
+            final CountDownLatch workerBlocked = new CountDownLatch(1);
+            final CountDownLatch workerInterrupted = new CountDownLatch(1);
+
+            final Stream<Integer> s = Stream.parallelZip(Arrays.asList(1, 2, 3, 4).iterator(), Arrays.asList(10, 20, 30, 40).iterator(), (a, b) -> {
+                if (a == 1) {
+                    return a + b;
+                }
+                workerBlocked.countDown();
+                try {
+                    Thread.sleep(10_000);
+                } catch (final InterruptedException e) {
+                    workerInterrupted.countDown();
+                    Thread.currentThread().interrupt();
+                }
+                return a + b;
+            }, 2, true, StreamBase.DEFAULT_ASYNC_EXECUTOR);
+
+            try {
+                final Iterator<Integer> it = s.iterator();
+                assertEquals(11, it.next());
+                assertTrue(workerBlocked.await(5, TimeUnit.SECONDS));
+            } finally {
+                s.close();
+            }
+
+            assertTrue(workerInterrupted.await(5, TimeUnit.SECONDS), "early close must interrupt blocked parallelZip worker");
+        }
+
+        // Stream overload with cancelUncompletedThreads = true also cancels workers and closes source streams
+        {
+            final CountDownLatch workerBlocked = new CountDownLatch(1);
+            final CountDownLatch workerInterrupted = new CountDownLatch(1);
+            final AtomicBoolean srcAClosed = new AtomicBoolean(false);
+            final AtomicBoolean srcBClosed = new AtomicBoolean(false);
+
+            final Stream<Integer> s = Stream.parallelZip(Stream.of(1, 2, 3, 4).onClose(() -> srcAClosed.set(true)),
+                    Stream.of(10, 20, 30, 40).onClose(() -> srcBClosed.set(true)), (a, b) -> {
+                        if (a == 1) {
+                            return a + b;
+                        }
+                        workerBlocked.countDown();
+                        try {
+                            Thread.sleep(10_000);
+                        } catch (final InterruptedException e) {
+                            workerInterrupted.countDown();
+                            Thread.currentThread().interrupt();
+                        }
+                        return a + b;
+                    }, 2, true, StreamBase.DEFAULT_ASYNC_EXECUTOR);
+
+            try {
+                final Iterator<Integer> it = s.iterator();
+                assertEquals(11, it.next());
+                assertTrue(workerBlocked.await(5, TimeUnit.SECONDS));
+            } finally {
+                s.close();
+            }
+
+            assertTrue(workerInterrupted.await(5, TimeUnit.SECONDS), "early close must interrupt blocked parallelZip(Stream, Stream) worker");
+            assertTrue(srcAClosed.get());
+            assertTrue(srcBClosed.get());
+        }
+    }
+
+    @Test
+    public void testWave6AwaitSubscriberWindowFactoriesZipParallelConcatAndMerge() {
+        // awaitSubscriber rethrows Error directly (not wrapped in RuntimeException)
+        final AssertionError subscriberErr = new AssertionError("subscriber error");
+        final AssertionError caughtErr = assertThrows(AssertionError.class, () -> {
+            try (Stream<Integer> s = Stream.of(1, 2).addSubscriber(sub -> {
+                sub.count();
+                throw subscriberErr;
+            }, 16, 5_000L, r -> new Thread(r).start())) {
+                assertEquals(Arrays.asList(1, 2), s.toList());
+            }
+        });
+        assertSame(subscriberErr, caughtErr);
+
+        // window init() failure (startTimeSupplier throws on first call) does not corrupt retry; overflow fails cleanly
+        final AtomicInteger startCalls = new AtomicInteger(0);
+        try (Stream<List<Integer>> w = Stream.of(1, 2).window(Duration.ofMillis(20), () -> {
+            if (startCalls.getAndIncrement() == 0) {
+                throw new IllegalStateException("startTime boom");
+            }
+            return System.currentTimeMillis();
+        }, ArrayList::new)) {
+            final Iterator<List<Integer>> it = w.iterator();
+            assertThrows(IllegalStateException.class, it::hasNext);
+            final List<Integer> collected = new ArrayList<>();
+            while (it.hasNext()) {
+                collected.addAll(it.next());
+            }
+            assertEquals(Arrays.asList(1, 2), collected);
+        }
+
+        try (Stream<List<Integer>> overflowWindow = Stream.of(1).window(Duration.ofMillis(10), () -> Long.MAX_VALUE, ArrayList::new)) {
+            assertThrows(ArithmeticException.class, overflowWindow::toList);
+        }
+
+        // of(Collection, i, i) returns empty; primitive-array of(), ofReversed(), repeat() toList()
+        assertTrue(Stream.of(Arrays.asList(1, 2, 3), 1, 1).toList().isEmpty());
+        assertEquals(Arrays.asList(true, false), Stream.of(new boolean[] { false, true, false, true }, 1, 3).toList());
+        assertEquals(Arrays.asList('b', 'c'), Stream.of(new char[] { 'a', 'b', 'c', 'd' }, 1, 3).toList());
+        assertEquals(Arrays.asList((byte) 2, (byte) 3), Stream.of(new byte[] { 1, 2, 3, 4 }, 1, 3).toList());
+        assertEquals(Arrays.asList((short) 2, (short) 3), Stream.of(new short[] { 1, 2, 3, 4 }, 1, 3).toList());
+        assertEquals(Arrays.asList(2, 3), Stream.of(new int[] { 1, 2, 3, 4 }, 1, 3).toList());
+        assertEquals(Arrays.asList(2L, 3L), Stream.of(new long[] { 1L, 2L, 3L, 4L }, 1, 3).toList());
+        assertEquals(Arrays.asList(2.0f, 3.0f), Stream.of(new float[] { 1.0f, 2.0f, 3.0f, 4.0f }, 1, 3).toList());
+        assertEquals(Arrays.asList(2.0, 3.0), Stream.of(new double[] { 1.0, 2.0, 3.0, 4.0 }, 1, 3).toList());
+        assertEquals(Arrays.asList("c", "b", "a"), Stream.ofReversed(new String[] { "a", "b", "c" }).toList());
+        assertEquals(Arrays.asList("x", "x", "x"), Stream.repeat("x", 3).toList());
+
+        // zipIterables & parallelZip validate arguments BEFORE invoking iterable.iterator()
+        final AtomicBoolean iterCalled = new AtomicBoolean(false);
+        final Iterable<Integer> spyingIterable = () -> {
+            iterCalled.set(true);
+            return Arrays.asList(1, 2).iterator();
+        };
+        assertThrows(IllegalArgumentException.class, () -> Stream.zipIterables(Arrays.asList(spyingIterable, spyingIterable), Arrays.asList(0), list -> list));
+        assertFalse(iterCalled.get());
+        assertThrows(IllegalArgumentException.class, () -> Stream.parallelZip(spyingIterable, spyingIterable, Integer::sum, 0));
+        assertFalse(iterCalled.get());
+
+        // parallelConcat early close propagates input stream close failures
+        final IllegalStateException concatCloseErr = new IllegalStateException("concat close boom");
+        final Stream<Integer> concatStream = Stream.parallelConcat(Arrays.asList(Stream.repeat(1, 100_000).onClose(() -> {
+            throw concatCloseErr;
+        }), Stream.repeat(2, 100_000)), 2);
+        final Iterator<Integer> concatIt = concatStream.iterator();
+        assertTrue(concatIt.hasNext());
+        concatIt.next();
+        assertSame(concatCloseErr, assertThrows(IllegalStateException.class, concatStream::close));
+
+        // parallelMerge & parallelMergeIterators with >3 sources preserve total order and tie stability
+        final List<List<Pair<Integer, String>>> runs = Arrays.asList(Arrays.asList(Pair.of(1, "s0"), Pair.of(5, "s0")),
+                Arrays.asList(Pair.of(1, "s1"), Pair.of(4, "s1")), Arrays.asList(Pair.of(2, "s2"), Pair.of(5, "s2")),
+                Arrays.asList(Pair.of(1, "s3"), Pair.of(3, "s3")), Arrays.asList(Pair.of(2, "s4"), Pair.of(6, "s4")));
+        final List<Pair<Integer, String>> expectedMerged = Arrays.asList(Pair.of(1, "s0"), Pair.of(1, "s1"), Pair.of(1, "s3"), Pair.of(2, "s2"),
+                Pair.of(2, "s4"), Pair.of(3, "s3"), Pair.of(4, "s1"), Pair.of(5, "s0"), Pair.of(5, "s2"), Pair.of(6, "s4"));
+
+        final List<Pair<Integer, String>> mergedIterators = Stream
+                .parallelMergeIterators(Stream.of(runs).map(List::iterator).toList(),
+                        (a, b) -> a.left() <= b.left() ? MergeResult.TAKE_FIRST : MergeResult.TAKE_SECOND, 3)
+                .toList();
+        assertEquals(expectedMerged, mergedIterators);
+
+        final List<Pair<Integer, String>> mergedStreams = Stream
+                .parallelMerge(Stream.of(runs).map(Stream::of).toList(), (a, b) -> a.left() <= b.left() ? MergeResult.TAKE_FIRST : MergeResult.TAKE_SECOND, 3)
+                .toList();
+        assertEquals(expectedMerged, mergedStreams);
+    }
+
+    @Test
+    public void testWindowHandlerValidationOrderSingleEvalAndCloseOnFailure() {
+        final RuntimeException cacheBoom = new IllegalStateException("cache boom");
+        final WindowHandler<Integer, List<Integer>> throwingCacheHandler = new WindowHandler<>() {
+            @Override
+            public int cacheSizeForLateData() {
+                throw cacheBoom;
+            }
+        };
+
+        final AtomicBoolean closedSliding = new AtomicBoolean(false);
+        assertSame(cacheBoom,
+                assertThrows(IllegalStateException.class,
+                        () -> Stream.of(1)
+                                .onClose(() -> closedSliding.set(true))
+                                .window(Duration.ofMillis(10), Duration.ofMillis(5), () -> 0L, throwingCacheHandler, Collectors.toList())));
+        assertTrue(closedSliding.get());
+
+        final AtomicBoolean closedBounded = new AtomicBoolean(false);
+        assertSame(cacheBoom,
+                assertThrows(IllegalStateException.class,
+                        () -> Stream.of(1)
+                                .onClose(() -> closedBounded.set(true))
+                                .window(Duration.ofMillis(10), 5, () -> 0L, throwingCacheHandler, Collectors.toList())));
+        assertTrue(closedBounded.get());
+
+        final RuntimeException extractorBoom = new IllegalStateException("extractor boom");
+        final WindowHandler<Integer, List<Integer>> throwingExtractorHandler = new WindowHandler<>() {
+            @Override
+            public java.util.function.ToLongFunction<Integer> timeExtractor() {
+                throw extractorBoom;
+            }
+        };
+
+        final AtomicBoolean closedExtractor = new AtomicBoolean(false);
+        assertSame(extractorBoom,
+                assertThrows(IllegalStateException.class,
+                        () -> Stream.of(1)
+                                .onClose(() -> closedExtractor.set(true))
+                                .window(Duration.ofMillis(10), Duration.ofMillis(5), () -> 0L, throwingExtractorHandler, Collectors.toList())));
+        assertTrue(closedExtractor.get());
+
+        // Package-private window(..., async) validates windowHandler.cacheSizeForLateData() before startTimeSupplier/collector
+        final AtomicBoolean handlerQueried = new AtomicBoolean(false);
+        final WindowHandler<Integer, List<Integer>> spyNegativeCacheHandler = new WindowHandler<>() {
+            @Override
+            public int cacheSizeForLateData() {
+                handlerQueried.set(true);
+                return 0;
+            }
+        };
+        assertThrows(IllegalArgumentException.class,
+                () -> Stream.of(1).window(Duration.ofMillis(10), Duration.ofMillis(5), null, spyNegativeCacheHandler, Collectors.toList(), false));
+        assertTrue(handlerQueried.get());
+        handlerQueried.set(false);
+        assertThrows(IllegalArgumentException.class,
+                () -> Stream.of(1).window(Duration.ofMillis(10), 5, null, spyNegativeCacheHandler, Collectors.toList(), false));
+        assertTrue(handlerQueried.get());
+
+        // Each WindowHandler accessor is evaluated at most once per window(...) setup
+        final AtomicInteger cacheCalls = new AtomicInteger();
+        final AtomicInteger lateActionCalls = new AtomicInteger();
+        final AtomicInteger extractorCalls = new AtomicInteger();
+        final AtomicInteger delayCalls = new AtomicInteger();
+        final AtomicInteger wrapperCalls = new AtomicInteger();
+
+        final WindowHandler<Long, List<Long>> countingHandler = new WindowHandler<>() {
+            @Override
+            public int cacheSizeForLateData() {
+                cacheCalls.incrementAndGet();
+                return 2;
+            }
+
+            @Override
+            public OnLateDataAction<Long, List<Long>> onLateDataAction() {
+                lateActionCalls.incrementAndGet();
+                return (start, end, eventTime, element, container) -> container.add(element);
+            }
+
+            @Override
+            public java.util.function.ToLongFunction<Long> timeExtractor() {
+                extractorCalls.incrementAndGet();
+                return Long::longValue;
+            }
+
+            @Override
+            public boolean delayForLateData() {
+                delayCalls.incrementAndGet();
+                return false;
+            }
+
+            @Override
+            public com.landawn.abacus.util.function.ObjLongFunction<Long, com.landawn.abacus.util.Timed<Long>> timeWrapper() {
+                wrapperCalls.incrementAndGet();
+                return com.landawn.abacus.util.Timed::of;
+            }
+        };
+
+        final List<List<Long>> windows = Stream.of(100L, 105L, 125L)
+                .window(Duration.ofMillis(20), Duration.ofMillis(20), () -> 100L, countingHandler, Collectors.toList(), false)
+                .toList();
+        assertEquals(Arrays.asList(Arrays.asList(100L, 105L), Collections.singletonList(125L)), windows);
+        assertEquals(1, cacheCalls.get());
+        assertEquals(1, lateActionCalls.get());
+        assertEquals(1, extractorCalls.get());
+        assertEquals(1, delayCalls.get());
+        assertEquals(1, wrapperCalls.get());
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    public void testDropWhileAndTakeWhileAddSubscriberCompletionAndCloseRace() {
+        // Full-stream drop completes subscriber without waiting for main stream close()
+        final java.util.concurrent.CompletableFuture<List<Integer>> dropped = new java.util.concurrent.CompletableFuture<>();
+        final List<List<Integer>> appended = Stream.of(1, 2, 3)
+                .dropWhileAddSubscriber(x -> true, sub -> dropped.complete(sub.toList()))
+                .map(Collections::singletonList)
+                .append(Stream.defer(() -> Stream.just(dropped.join())))
+                .toList();
+        assertEquals(Collections.singletonList(Arrays.asList(1, 2, 3)), appended);
+
+        // Early main stream close lets subscriber drain dropped prefix and marks drop completed on exhaustion
+        final AtomicInteger exhaustedHasNextCalls = new AtomicInteger();
+        final Iterator<Integer> rawIter = new Iterator<>() {
+            private int idx = 0;
+
+            @Override
+            public boolean hasNext() {
+                if (idx < 2) {
+                    return true;
+                }
+                exhaustedHasNextCalls.incrementAndGet();
+                return false;
+            }
+
+            @Override
+            public Integer next() {
+                if (idx >= 2) {
+                    throw new NoSuchElementException();
+                }
+                return ++idx;
+            }
+        };
+        final List<Integer> subCollected = Collections.synchronizedList(new ArrayList<>());
+        assertTrue(Stream.of(rawIter).dropWhileAddSubscriber(x -> true, sub -> {
+            final Iterator<Integer> subIt = sub.iterator();
+            while (subIt.hasNext()) {
+                subCollected.add(subIt.next());
+            }
+            assertFalse(subIt.hasNext());
+        }).limit(0).toList().isEmpty());
+        assertEquals(Arrays.asList(1, 2), subCollected);
+        assertEquals(1, exhaustedHasNextCalls.get());
+
+        // takeWhileAddSubscriber when all elements match predicate records take completion on exhaustion
+        final List<Integer> takenRemains = Collections.synchronizedList(new ArrayList<>());
+        final List<Integer> takenMain = Stream.of(10, 20, 30).takeWhileAddSubscriber(x -> true, sub -> takenRemains.addAll(sub.toList())).toList();
+        assertEquals(Arrays.asList(10, 20, 30), takenMain);
+        assertTrue(takenRemains.isEmpty());
+
+        // Review 2026-11-28: once the main stream saw the source exhausted, neither it nor the subscriber asks the source
+        // hasNext() again (the upstream-exhausted latch), and the subscriber's own iterator reports no element.
+        final AtomicInteger takeExhaustedHasNextCalls = new AtomicInteger();
+        final Iterator<Integer> takeRawIter = new Iterator<>() {
+            private int idx = 0;
+
+            @Override
+            public boolean hasNext() {
+                if (idx < 3) {
+                    return true;
+                }
+                takeExhaustedHasNextCalls.incrementAndGet();
+                return false;
+            }
+
+            @Override
+            public Integer next() {
+                if (idx >= 3) {
+                    throw new NoSuchElementException();
+                }
+                return ++idx;
+            }
+        };
+        final List<Integer> takeSubCollected = Collections.synchronizedList(new ArrayList<>());
+        final AtomicInteger subscriberRuns = new AtomicInteger();
+        assertEquals(Arrays.asList(1, 2, 3), Stream.of(takeRawIter).takeWhileAddSubscriber(x -> true, sub -> {
+            subscriberRuns.incrementAndGet();
+            final Iterator<Integer> subIt = sub.iterator();
+            while (subIt.hasNext()) {
+                takeSubCollected.add(subIt.next());
+            }
+            assertFalse(subIt.hasNext());
+        }).toList());
+        assertEquals(1, subscriberRuns.get());
+        assertTrue(takeSubCollected.isEmpty());
+        assertEquals(1, takeExhaustedHasNextCalls.get(), "the exhausted source is asked hasNext() exactly once");
+
+        // Concurrent completion of main stream and short-circuiting subscriber never raises spurious failure
+        for (int i = 0; i < 40; i++) {
+            assertEquals(Arrays.asList(1, 2, 3, 4, 5), Stream.of(1, 2, 3, 4, 5).addSubscriber(s -> s.limit(1).toList()).toList());
+        }
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    public void testCallAsyncAndRunAsyncBindCustomExecutorBeforeSubmission() throws Exception {
+        final AtomicInteger execCount = new AtomicInteger();
+        final java.util.concurrent.Executor directTrackingExecutor = command -> {
+            execCount.incrementAndGet();
+            command.run();
+        };
+
+        final AtomicBoolean closed1 = new AtomicBoolean(false);
+        final Integer size = Stream.of(1, 2, 3)
+                .onClose(() -> closed1.set(true))
+                .callAsync(Stream::toList, directTrackingExecutor)
+                .thenCallAsync((final List<Integer> list) -> list.size())
+                .get();
+        assertEquals(3, size);
+        assertTrue(closed1.get());
+        assertEquals(2, execCount.get());
+
+        final java.util.concurrent.RejectedExecutionException rejected = new java.util.concurrent.RejectedExecutionException("rejected");
+        final AtomicInteger closeCount = new AtomicInteger();
+        assertSame(rejected, assertThrows(java.util.concurrent.RejectedExecutionException.class,
+                () -> Stream.of(1, 2).onClose(closeCount::incrementAndGet).runAsync(Stream::count, command -> {
+                    throw rejected;
+                })));
+        assertEquals(1, closeCount.get());
     }
 }

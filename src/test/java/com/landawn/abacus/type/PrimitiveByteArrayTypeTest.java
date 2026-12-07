@@ -511,4 +511,12 @@ public class PrimitiveByteArrayTypeTest extends TestBase {
         doThrow(freeFailure).when(blob).free();
         assertSame(freeFailure, assertThrows(IllegalStateException.class, () -> bytesType.valueOf(blob)));
     }
+
+    @Test
+    public void testBlobNegativeLengthThrowsUncheckedSQLException() throws Exception {
+        final Blob blob = mock(Blob.class);
+        when(blob.length()).thenReturn(-5L);
+        assertThrows(com.landawn.abacus.exception.UncheckedSQLException.class, () -> bytesType.valueOf(blob));
+        verify(blob).free();
+    }
 }

@@ -218,4 +218,90 @@ public class StructTypeTest extends TestBase {
         assertThrows(com.landawn.abacus.exception.ParsingException.class, () -> type.stringOf(withBlob));
     }
     // ---- deep review 2026-10-27 G135 end ----
+
+    private interface StructSubtypeA extends Struct {
+    }
+
+    private interface StructSubtypeB extends Struct {
+    }
+
+    @Test
+    public void testAppendToAndSerializeToSemantics() throws Exception {
+        final Struct untouched = mock(Struct.class);
+        assertThrows(NullPointerException.class, () -> type.appendTo(null, untouched));
+        assertThrows(NullPointerException.class, () -> type.serializeTo(null, untouched, null));
+        verifyNoInteractions(untouched);
+
+        final StringBuilder sb = new StringBuilder();
+        type.appendTo(sb, null);
+        assertEquals("null", sb.toString());
+
+        final Struct structVal = mock(Struct.class);
+        when(structVal.getAttributes()).thenReturn(new Object[] { "Main St", 123 });
+        sb.setLength(0);
+        type.appendTo(sb, structVal);
+        assertEquals("[\"Main St\", 123]", sb.toString());
+
+        final Struct structReturningNull = mock(Struct.class);
+        when(structReturningNull.getAttributes()).thenReturn(null);
+        sb.setLength(0);
+        type.appendTo(sb, structReturningNull);
+        assertEquals("null", sb.toString());
+
+        final com.landawn.abacus.parser.JsonSerConfig doubleQuoteConfig = com.landawn.abacus.parser.JsonSerConfig.create();
+
+        final com.landawn.abacus.util.BufferedJsonWriter nullWriter = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            type.serializeTo(nullWriter, null, doubleQuoteConfig);
+            assertEquals("null", nullWriter.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(nullWriter);
+        }
+
+        final com.landawn.abacus.util.BufferedJsonWriter nullAttrWriter = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            type.serializeTo(nullAttrWriter, structReturningNull, doubleQuoteConfig);
+            assertEquals("null", nullAttrWriter.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(nullAttrWriter);
+        }
+
+        final com.landawn.abacus.util.BufferedJsonWriter unquotedWriter = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            type.serializeTo(unquotedWriter, structVal, null);
+            assertEquals("[\\\"Main St\\\", 123]", unquotedWriter.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(unquotedWriter);
+        }
+
+        final com.landawn.abacus.util.BufferedJsonWriter quotedWriter = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            type.serializeTo(quotedWriter, structVal, doubleQuoteConfig);
+            assertEquals("\"[\\\"Main St\\\", 123]\"", quotedWriter.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(quotedWriter);
+        }
+
+        final Struct failingStruct = mock(Struct.class);
+        when(failingStruct.getAttributes()).thenThrow(new SQLException("boom"));
+        final com.landawn.abacus.util.BufferedJsonWriter failingWriter = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            assertThrows(UncheckedSQLException.class, () -> type.serializeTo(failingWriter, failingStruct, doubleQuoteConfig));
+            assertEquals("", failingWriter.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(failingWriter);
+        }
+    }
+
+    @Test
+    public void testSubtypeSpecificValueOfObjectRejectsSiblingStruct() {
+        final Type<StructSubtypeA> typeA = TypeFactory.getType(StructSubtypeA.class);
+        final StructSubtypeA structA = mock(StructSubtypeA.class);
+        final StructSubtypeB structB = mock(StructSubtypeB.class);
+
+        assertSame(structA, typeA.valueOf((Object) structA));
+        assertNull(typeA.valueOf((Object) null));
+        assertThrows(UnsupportedOperationException.class, () -> typeA.valueOf((Object) structB));
+        verifyNoInteractions(structA, structB);
+    }
 }

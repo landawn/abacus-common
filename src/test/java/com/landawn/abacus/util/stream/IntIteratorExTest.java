@@ -1,8 +1,10 @@
 package com.landawn.abacus.util.stream;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
@@ -439,5 +441,311 @@ public class IntIteratorExTest extends TestBase {
         assertEquals(1, iter.nextInt());
         iter.closeResource();
         assertEquals(1, src.closed);
+    }
+
+    @Test
+    public void testOfIntIteratorDelegatesCount() {
+        final int[] countCalls = { 0 };
+        final int[] nextCalls = { 0 };
+        final IntIterator delegate = new IntIterator() {
+            private int remaining = 5;
+
+            @Override
+            public boolean hasNext() {
+                return remaining > 0;
+            }
+
+            @Override
+            public int nextInt() {
+                nextCalls[0]++;
+                remaining--;
+                return remaining;
+            }
+
+            @Override
+            public long count() {
+                countCalls[0]++;
+                final long r = remaining;
+                remaining = 0;
+                return r;
+            }
+        };
+
+        final IntIteratorEx wrapped = IntIteratorEx.of(delegate);
+        assertEquals(5L, wrapped.count());
+        assertEquals(1, countCalls[0]);
+        assertEquals(0, nextCalls[0]);
+        assertFalse(wrapped.hasNext());
+        assertEquals(0L, wrapped.count());
+
+        final IntIterator arrayIter = IntIterator.of(1, 2, 3, 4);
+        final IntIteratorEx fromWrapped = IntIteratorEx.from(arrayIter);
+        assertEquals(1, fromWrapped.nextInt());
+        assertEquals(3L, fromWrapped.count());
+        assertFalse(fromWrapped.hasNext());
+    }
+
+    @Test
+    public void testWave7Fixes_fromPrimitiveIteratorCustomIteratorExAndArrayRelease() throws Exception {
+        // PrimitiveIterator.OfInt unboxed fast path
+        final java.util.PrimitiveIterator.OfInt ofInt = java.util.stream.IntStream.range(10, 15).iterator();
+        final IntIteratorEx wrappedPrim = IntIteratorEx.from(ofInt);
+        wrappedPrim.advance(2);
+        assertEquals(12, wrappedPrim.nextInt());
+        assertEquals(2L, wrappedPrim.count());
+
+        // Custom public IteratorEx<Integer> delegates advance/count
+        final int[] advCalls = { 0 };
+        final int[] cntCalls = { 0 };
+        final IteratorEx<Integer> custom = new IteratorEx<>() {
+            private int cur = 0;
+
+            @Override
+            public boolean hasNext() {
+                return cur < 6;
+            }
+
+            @Override
+            public Integer next() {
+                return cur++;
+            }
+
+            @Override
+            public void advance(final long n) {
+                advCalls[0]++;
+                cur = (int) Math.min(6, cur + Math.max(0, n));
+            }
+
+            @Override
+            public long count() {
+                cntCalls[0]++;
+                final int r = 6 - cur;
+                cur = 6;
+                return r;
+            }
+        };
+        final IntIteratorEx fromCustom = IntIteratorEx.from(custom);
+        fromCustom.advance(2);
+        assertEquals(1, advCalls[0]);
+        assertEquals(4L, fromCustom.count());
+        assertEquals(1, cntCalls[0]);
+
+        // of(int[], int, int) releases backing array upon exhaustion
+        final IntIteratorEx arrIter = IntIteratorEx.of(new int[] { 1, 2, 3, 4 }, 1, 3);
+        assertArrayEquals(new int[] { 2, 3 }, arrIter.toArray());
+        assertArrayEquals(new int[0], arrIter.toArray());
+        assertTrue(arrIter.toList().isEmpty());
+        final java.lang.reflect.Field arrField = arrIter.getClass().getDeclaredField("arr");
+        arrField.setAccessible(true);
+        assertNull(arrField.get(arrIter));
+    }
+
+    @Test
+    public void testAllPrimitiveIteratorExFromObjListIteratorOfIteratorExAndDeferExLifecycle() {
+        // 1. from(ObjListIterator).count() across all 7 primitive *IteratorEx types
+        final com.landawn.abacus.util.ObjListIterator<Byte> byteObjIter = com.landawn.abacus.util.ObjListIterator
+                .of(Arrays.asList((byte) 1, (byte) 2, (byte) 3));
+        byteObjIter.next();
+        assertEquals(2L, ByteIteratorEx.from(byteObjIter).count());
+
+        final com.landawn.abacus.util.ObjListIterator<Character> charObjIter = com.landawn.abacus.util.ObjListIterator.of(Arrays.asList('a', 'b', 'c'));
+        charObjIter.next();
+        assertEquals(2L, CharIteratorEx.from(charObjIter).count());
+
+        final com.landawn.abacus.util.ObjListIterator<Short> shortObjIter = com.landawn.abacus.util.ObjListIterator
+                .of(Arrays.asList((short) 1, (short) 2, (short) 3));
+        shortObjIter.next();
+        assertEquals(2L, ShortIteratorEx.from(shortObjIter).count());
+
+        final com.landawn.abacus.util.ObjListIterator<Integer> intObjIter = com.landawn.abacus.util.ObjListIterator.of(Arrays.asList(10, 20, 30, 40));
+        intObjIter.next();
+        assertEquals(3L, IntIteratorEx.from(intObjIter).count());
+
+        final com.landawn.abacus.util.ObjListIterator<Long> longObjIter = com.landawn.abacus.util.ObjListIterator.of(Arrays.asList(10L, 20L, 30L));
+        longObjIter.next();
+        assertEquals(2L, LongIteratorEx.from(longObjIter).count());
+
+        final com.landawn.abacus.util.ObjListIterator<Float> floatObjIter = com.landawn.abacus.util.ObjListIterator.of(Arrays.asList(1f, 2f, 3f));
+        floatObjIter.next();
+        assertEquals(2L, FloatIteratorEx.from(floatObjIter).count());
+
+        final com.landawn.abacus.util.ObjListIterator<Double> doubleObjIter = com.landawn.abacus.util.ObjListIterator.of(Arrays.asList(1d, 2d, 3d));
+        doubleObjIter.next();
+        assertEquals(2L, DoubleIteratorEx.from(doubleObjIter).count());
+
+        // 2. of(*Iterator) where custom *Iterator also implements IteratorEx<?> delegates advance(n) across all 7 types
+        final long[] advances = new long[7];
+        final class DualByte extends com.landawn.abacus.util.ByteIterator implements IteratorEx<Byte> {
+            @Override
+            public boolean hasNext() {
+                return false;
+            }
+
+            @Override
+            public byte nextByte() {
+                throw new java.util.NoSuchElementException();
+            }
+
+            @Override
+            public void advance(final long n) {
+                advances[0] += n;
+            }
+        }
+        final class DualChar extends com.landawn.abacus.util.CharIterator implements IteratorEx<Character> {
+            @Override
+            public boolean hasNext() {
+                return false;
+            }
+
+            @Override
+            public char nextChar() {
+                throw new java.util.NoSuchElementException();
+            }
+
+            @Override
+            public void advance(final long n) {
+                advances[1] += n;
+            }
+        }
+        final class DualShort extends com.landawn.abacus.util.ShortIterator implements IteratorEx<Short> {
+            @Override
+            public boolean hasNext() {
+                return false;
+            }
+
+            @Override
+            public short nextShort() {
+                throw new java.util.NoSuchElementException();
+            }
+
+            @Override
+            public void advance(final long n) {
+                advances[2] += n;
+            }
+        }
+        final class DualInt extends com.landawn.abacus.util.IntIterator implements IteratorEx<Integer> {
+            @Override
+            public boolean hasNext() {
+                return false;
+            }
+
+            @Override
+            public int nextInt() {
+                throw new java.util.NoSuchElementException();
+            }
+
+            @Override
+            public void advance(final long n) {
+                advances[3] += n;
+            }
+        }
+        final class DualLong extends com.landawn.abacus.util.LongIterator implements IteratorEx<Long> {
+            @Override
+            public boolean hasNext() {
+                return false;
+            }
+
+            @Override
+            public long nextLong() {
+                throw new java.util.NoSuchElementException();
+            }
+
+            @Override
+            public void advance(final long n) {
+                advances[4] += n;
+            }
+        }
+        final class DualFloat extends com.landawn.abacus.util.FloatIterator implements IteratorEx<Float> {
+            @Override
+            public boolean hasNext() {
+                return false;
+            }
+
+            @Override
+            public float nextFloat() {
+                throw new java.util.NoSuchElementException();
+            }
+
+            @Override
+            public void advance(final long n) {
+                advances[5] += n;
+            }
+        }
+        final class DualDouble extends com.landawn.abacus.util.DoubleIterator implements IteratorEx<Double> {
+            @Override
+            public boolean hasNext() {
+                return false;
+            }
+
+            @Override
+            public double nextDouble() {
+                throw new java.util.NoSuchElementException();
+            }
+
+            @Override
+            public void advance(final long n) {
+                advances[6] += n;
+            }
+        }
+
+        ByteIteratorEx.of(new DualByte()).advance(2);
+        CharIteratorEx.of(new DualChar()).advance(3);
+        ShortIteratorEx.of(new DualShort()).advance(4);
+        IntIteratorEx.of(new DualInt()).advance(5);
+        LongIteratorEx.of(new DualLong()).advance(6);
+        FloatIteratorEx.of(new DualFloat()).advance(7);
+        DoubleIteratorEx.of(new DualDouble()).advance(8);
+        assertArrayEquals(new long[] { 2, 3, 4, 5, 6, 7, 8 }, advances);
+
+        // 3. deferEx lifecycle and error guards across all 7 types
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> ByteIteratorEx.deferEx(null));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> CharIteratorEx.deferEx(null));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> ShortIteratorEx.deferEx(null));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> IntIteratorEx.deferEx(null));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> LongIteratorEx.deferEx(null));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> FloatIteratorEx.deferEx(null));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> DoubleIteratorEx.deferEx(null));
+
+        final IntIteratorEx nullReturned = IntIteratorEx.deferEx(() -> null);
+        nullReturned.advance(0);
+        nullReturned.closeResource();
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, nullReturned::hasNext);
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, nullReturned::hasNext);
+
+        final java.util.concurrent.atomic.AtomicReference<IntIteratorEx> selfHolder = new java.util.concurrent.atomic.AtomicReference<>();
+        final IntIteratorEx selfReturned = IntIteratorEx.deferEx(selfHolder::get);
+        selfHolder.set(selfReturned);
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, selfReturned::hasNext);
+
+        final java.util.concurrent.atomic.AtomicReference<IntIteratorEx> recHolder = new java.util.concurrent.atomic.AtomicReference<>();
+        final IntIteratorEx recursive = IntIteratorEx.deferEx(() -> {
+            recHolder.get().hasNext();
+            return IntIteratorEx.EMPTY;
+        });
+        recHolder.set(recursive);
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, recursive::hasNext);
+
+        final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean();
+        final IntIteratorEx closeable = IntIteratorEx.deferEx(() -> new IntIteratorEx() {
+            @Override
+            public boolean hasNext() {
+                return false;
+            }
+
+            @Override
+            public int nextInt() {
+                throw new java.util.NoSuchElementException();
+            }
+
+            @Override
+            public void closeResource() {
+                closed.set(true);
+            }
+        });
+        closeable.closeResource();
+        assertFalse(closed.get());
+        assertFalse(closeable.hasNext());
+        closeable.closeResource();
+        assertTrue(closed.get());
     }
 }

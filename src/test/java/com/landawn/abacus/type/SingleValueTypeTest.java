@@ -3,6 +3,7 @@ package com.landawn.abacus.type;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -1274,5 +1275,263 @@ public class SingleValueTypeTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> typeOf(CreatorWrongReturn.class));
         assertThrows(IllegalArgumentException.class, () -> typeOf(CreatorTwoParams.class));
         assertThrows(IllegalArgumentException.class, () -> typeOf(TwoValueMethods.class));
+    }
+
+    public static class SelfReturningJsonXmlValueMethod {
+        @JsonXmlValue
+        public SelfReturningJsonXmlValueMethod value() {
+            return this;
+        }
+
+        @JsonXmlCreator
+        public static SelfReturningJsonXmlValueMethod of(final SelfReturningJsonXmlValueMethod v) {
+            return v;
+        }
+    }
+
+    public static class SelfTypedJsonXmlValueField {
+        @JsonXmlValue
+        public SelfTypedJsonXmlValueField value;
+
+        @JsonXmlCreator
+        public static SelfTypedJsonXmlValueField of(final SelfTypedJsonXmlValueField v) {
+            return v;
+        }
+    }
+
+    public static class SelfReturningJacksonJsonValue {
+        @com.fasterxml.jackson.annotation.JsonValue
+        public SelfReturningJacksonJsonValue value() {
+            return this;
+        }
+
+        @com.fasterxml.jackson.annotation.JsonCreator
+        public static SelfReturningJacksonJsonValue of(final SelfReturningJacksonJsonValue v) {
+            return v;
+        }
+    }
+
+    public static abstract class AbstractConstructorOnlyValue {
+        private String value;
+
+        public AbstractConstructorOnlyValue(final String value) {
+            this.value = value;
+        }
+
+        public String getValue() {
+            return value;
+        }
+    }
+
+    public static abstract class AbstractFactoryValue {
+        private String value;
+
+        public AbstractFactoryValue(final String value) {
+            this.value = value;
+        }
+
+        public String getValue() {
+            return value;
+        }
+
+        public static AbstractFactoryValue of(final String value) {
+            return new AbstractFactoryValue(value) {
+            };
+        }
+    }
+
+    public static class GenericSingleBox<T> {
+        private final T value;
+
+        private GenericSingleBox(final T value) {
+            this.value = value;
+        }
+
+        @JsonXmlValue
+        public T value() {
+            return value;
+        }
+
+        @JsonXmlCreator
+        public static <T> GenericSingleBox<T> of(final T value) {
+            return new GenericSingleBox<>(value);
+        }
+    }
+
+    @Test
+    public void testSelfReturningJsonValueMembersAreRejected() {
+        assertThrows(IllegalArgumentException.class, () -> typeOf(SelfReturningJsonXmlValueMethod.class));
+        assertThrows(IllegalArgumentException.class, () -> typeOf(SelfTypedJsonXmlValueField.class));
+        assertThrows(IllegalArgumentException.class, () -> typeOf(SelfReturningJacksonJsonValue.class));
+    }
+
+    @Test
+    public void testAbstractClassExcludesConstructorButAllowsStaticFactory() {
+        final Tuple3<Type<Object>, Function<String, AbstractConstructorOnlyValue>, Function<AbstractConstructorOnlyValue, Object>> noFactory = SingleValueType
+                .getCreatorAndValueExtractor(AbstractConstructorOnlyValue.class);
+        assertNull(noFactory._1);
+        assertNull(noFactory._2);
+        assertNull(noFactory._3);
+
+        final SingleValueType<AbstractConstructorOnlyValue> ctorOnlyType = typeOf(AbstractConstructorOnlyValue.class);
+        assertTrue(ctorOnlyType.isObject());
+
+        final Tuple3<Type<Object>, Function<String, AbstractFactoryValue>, Function<AbstractFactoryValue, Object>> withFactory = SingleValueType
+                .getCreatorAndValueExtractor(AbstractFactoryValue.class);
+        assertNotNull(withFactory._1);
+        assertNotNull(withFactory._2);
+        assertNotNull(withFactory._3);
+
+        final SingleValueType<AbstractFactoryValue> factoryType = typeOf(AbstractFactoryValue.class);
+        final AbstractFactoryValue created = factoryType.valueOf("hello");
+        assertNotNull(created);
+        assertEquals("hello", created.getValue());
+        assertEquals("hello", factoryType.stringOf(created));
+    }
+
+    @Test
+    public void testGenericSingleValueTypeDoesNotShortcutValueOfObject() {
+        final Type<GenericSingleBox<Integer>> intBoxType = TypeFactory.getType(GenericSingleBox.class.getCanonicalName() + "<Integer>");
+        final GenericSingleBox<String> stringBox = GenericSingleBox.of("42");
+
+        final GenericSingleBox<Integer> converted = intBoxType.valueOf((Object) stringBox);
+        assertNotSame(stringBox, converted);
+        assertEquals(Integer.valueOf(42), converted.value());
+        assertNull(intBoxType.valueOf((Object) null));
+
+        assertThrows(NumberFormatException.class, () -> intBoxType.valueOf((Object) GenericSingleBox.of("not-an-int")));
+
+        final SingleValueType<AnnotatedValue> nonGenericType = typeOf(AnnotatedValue.class);
+        final AnnotatedValue direct = AnnotatedValue.of("keep");
+        assertSame(direct, nonGenericType.valueOf((Object) direct));
+        assertNull(nonGenericType.valueOf((Object) null));
+    }
+
+    public static class IntArrayVsObjectArrayMismatch {
+        private final int[] ints;
+
+        public IntArrayVsObjectArrayMismatch(final Integer[] boxed) {
+            this.ints = new int[boxed.length];
+            for (int i = 0; i < boxed.length; i++) {
+                this.ints[i] = boxed[i];
+            }
+        }
+
+        public int[] getValue() {
+            return ints;
+        }
+    }
+
+    public static class OuterWithNonStaticInner {
+        public class NonStaticInner {
+            public NonStaticInner() {
+            }
+
+            public OuterWithNonStaticInner getOuter() {
+                return OuterWithNonStaticInner.this;
+            }
+        }
+    }
+
+    @Test
+    public void testObjectTypeDispatchPrimitiveArrayMismatchAndNonStaticInner() throws Exception {
+        // ObjectType delegates explicitly @JsonXmlValue-annotated types without infinite recursion
+        final AnnotatedValue av = AnnotatedValue.of("hello");
+        final Type<Object> objectType = TypeFactory.getType(Object.class);
+        assertEquals("hello", objectType.stringOf(av));
+
+        final com.landawn.abacus.util.BufferedJsonWriter writer = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            objectType.serializeTo(writer, av, com.landawn.abacus.parser.JsonSerConfig.create());
+            assertEquals("\"hello\"", writer.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(writer);
+        }
+
+        // int[] extractor must not match Integer[] constructor
+        final Tuple3<Type<Object>, Function<String, IntArrayVsObjectArrayMismatch>, Function<IntArrayVsObjectArrayMismatch, Object>> mismatch = SingleValueType
+                .getCreatorAndValueExtractor(IntArrayVsObjectArrayMismatch.class);
+        assertNull(mismatch._1);
+
+        // Non-static inner class's 0-arg ctor (which compiles to 1 synthetic enclosing-outer param) is excluded
+        final Tuple3<Type<Object>, Function<String, OuterWithNonStaticInner.NonStaticInner>, Function<OuterWithNonStaticInner.NonStaticInner, Object>> inner = SingleValueType
+                .getCreatorAndValueExtractor(OuterWithNonStaticInner.NonStaticInner.class);
+        assertNull(inner._1);
+    }
+
+    public static class GenericDecoyGetterBox<T> {
+        private T v;
+
+        private GenericDecoyGetterBox(final T v) {
+            this.v = v;
+        }
+
+        public static <T> GenericDecoyGetterBox<T> of(final T v) {
+            return new GenericDecoyGetterBox<>(v);
+        }
+
+        public int getValue() {
+            return 0;
+        }
+
+        public T v() {
+            return v;
+        }
+    }
+
+    public static class MismatchedParameterizedGetterBox {
+        private java.util.List<String> items;
+
+        private MismatchedParameterizedGetterBox(final java.util.List<String> items) {
+            this.items = items;
+        }
+
+        public static MismatchedParameterizedGetterBox of(final java.util.List<String> items) {
+            return new MismatchedParameterizedGetterBox(items);
+        }
+
+        public java.util.List<Integer> value() {
+            return java.util.List.of(1);
+        }
+    }
+
+    public static class UnrelatedStaticHelperBox {
+        private String value;
+        private int count;
+
+        private UnrelatedStaticHelperBox(final String value) {
+            this.value = value;
+        }
+
+        public static UnrelatedStaticHelperBox of(final String value) {
+            return new UnrelatedStaticHelperBox(value);
+        }
+
+        public String getValue() {
+            return value;
+        }
+
+        public int getCount() {
+            return count;
+        }
+
+        public static boolean isValid(final int n) {
+            return n >= 0;
+        }
+    }
+
+    @Test
+    public void testGenericGetterReturnCheckAndStaticHelperPreFilter() {
+        final Type<GenericDecoyGetterBox<String>> genericBoxType = TypeFactory.getType(GenericDecoyGetterBox.class.getCanonicalName() + "<String>");
+        assertTrue(genericBoxType instanceof SingleValueType);
+        assertEquals("abc", genericBoxType.stringOf(GenericDecoyGetterBox.of("abc")));
+        assertEquals("xyz", genericBoxType.valueOf("xyz").v());
+
+        assertNull(SingleValueType.getCreatorAndValueExtractor(MismatchedParameterizedGetterBox.class)._1);
+
+        final Type<UnrelatedStaticHelperBox> helperBoxType = TypeFactory.getType(UnrelatedStaticHelperBox.class);
+        assertTrue(helperBoxType instanceof SingleValueType);
+        assertEquals("ok", helperBoxType.stringOf(UnrelatedStaticHelperBox.of("ok")));
+        assertEquals("ok", helperBoxType.valueOf("ok").getValue());
     }
 }

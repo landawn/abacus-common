@@ -151,6 +151,29 @@ public class FractionType extends AbstractType<Fraction> {
     }
 
     /**
+     * Converts an object to a {@link Fraction}, returning an existing {@code Fraction} directly.
+     *
+     * @param obj the object to convert, may be {@code null}
+     * @return the {@code Fraction} value, or {@code null} if {@code obj} is {@code null}
+     */
+    @Override
+    public Fraction valueOf(final Object obj) {
+        if (obj == null) {
+            return null;
+        }
+
+        if (obj instanceof Fraction f) {
+            return f;
+        }
+
+        if (obj instanceof String str) {
+            return valueOf(str);
+        }
+
+        return super.valueOf(obj);
+    }
+
+    /**
      * Serializes a fraction using its string form. A {@code null} fraction is serialized as if it were
      * {@link Fraction#ZERO} (that is, {@code "0/1"}, quoted exactly like any other fraction) when
      * {@code writeNullNumberAsZero} is enabled; otherwise it is written as {@code null}.

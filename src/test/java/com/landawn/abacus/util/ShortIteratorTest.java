@@ -353,4 +353,166 @@ public class ShortIteratorTest extends TestBase {
         assertEquals(0, firstIndex[0]);
         assertThrows(IllegalArgumentException.class, () -> ShortIterator.of((short) 1).foreachIndexed(null));
     }
+
+    @Test
+    public void testEmptyToArrayAndCount() {
+        assertSame(N.EMPTY_SHORT_ARRAY, ShortIterator.EMPTY.toArray());
+        assertEquals(0L, ShortIterator.EMPTY.count());
+        assertFalse(ShortIterator.EMPTY.hasNext());
+    }
+
+    @Test
+    public void testOfRangeCount() {
+        final short[] array = { 10, 20, 30, 40, 50 };
+        final ShortIterator iter = ShortIterator.of(array, 1, 4);
+        assertEquals((short) 20, iter.nextShort());
+        assertEquals(2L, iter.count());
+        assertFalse(iter.hasNext());
+        assertEquals(0L, iter.count());
+    }
+
+    @Test
+    public void testCountDoesNotBox() {
+        final ShortIterator iter = new ShortIterator() {
+            private int remaining = 3;
+
+            @Override
+            public boolean hasNext() {
+                return remaining > 0;
+            }
+
+            @Override
+            public short nextShort() {
+                if (remaining <= 0) {
+                    throw new NoSuchElementException();
+                }
+                return (short) remaining--;
+            }
+
+            @Override
+            @SuppressWarnings("deprecation")
+            public Short next() {
+                throw new AssertionError("count() must not box elements via next()");
+            }
+        };
+
+        assertEquals(3L, iter.count());
+        assertFalse(iter.hasNext());
+        assertEquals(0L, iter.count());
+    }
+
+    @Test
+    public void testDeferDelegatesToArrayToListAndCount() {
+        final AtomicInteger toArrayCalls = new AtomicInteger();
+        final ShortIterator customArrayIter = new ShortIterator() {
+            @Override
+            public boolean hasNext() {
+                return true;
+            }
+
+            @Override
+            public short nextShort() {
+                throw new AssertionError("toArray() should delegate directly");
+            }
+
+            @Override
+            public short[] toArray() {
+                toArrayCalls.incrementAndGet();
+                return new short[] { 7, 8 };
+            }
+        };
+        assertArrayEquals(new short[] { 7, 8 }, ShortIterator.defer(() -> customArrayIter).toArray());
+        assertEquals(1, toArrayCalls.get());
+
+        final AtomicInteger toListCalls = new AtomicInteger();
+        final ShortIterator customListIter = new ShortIterator() {
+            @Override
+            public boolean hasNext() {
+                return true;
+            }
+
+            @Override
+            public short nextShort() {
+                throw new AssertionError("toList() should delegate directly");
+            }
+
+            @Override
+            public ShortList toList() {
+                toListCalls.incrementAndGet();
+                return ShortList.of((short) 9, (short) 10);
+            }
+        };
+        assertEquals(ShortList.of((short) 9, (short) 10), ShortIterator.defer(() -> customListIter).toList());
+        assertEquals(1, toListCalls.get());
+
+        final AtomicInteger countCalls = new AtomicInteger();
+        final ShortIterator customCountIter = new ShortIterator() {
+            @Override
+            public boolean hasNext() {
+                return true;
+            }
+
+            @Override
+            public short nextShort() {
+                throw new AssertionError("count() should delegate directly");
+            }
+
+            @Override
+            public long count() {
+                countCalls.incrementAndGet();
+                return 42L;
+            }
+        };
+        assertEquals(42L, ShortIterator.defer(() -> customCountIter).count());
+        assertEquals(1, countCalls.get());
+    }
+
+    @Test
+    public void testGenerateConditionalSupplierFailurePreservesHasNext() {
+        // A supplier failure must neither discard the approved slot nor re-run the stateful hasNext supplier.
+        final AtomicInteger hasNextCalls = new AtomicInteger();
+        final boolean[] failOnce = { true };
+        final ShortIterator iter = ShortIterator.generate(() -> hasNextCalls.incrementAndGet() <= 2, () -> {
+            if (failOnce[0]) {
+                failOnce[0] = false;
+                throw new IllegalStateException("transient supplier failure");
+            }
+            return (short) (hasNextCalls.get() * 10);
+        });
+
+        assertThrows(IllegalStateException.class, iter::nextShort);
+        assertEquals(1, hasNextCalls.get());
+        assertTrue(iter.hasNext());
+        assertEquals(1, hasNextCalls.get());
+        assertEquals((short) 10, iter.nextShort());
+        assertEquals((short) 20, iter.nextShort());
+        assertFalse(iter.hasNext());
+        assertEquals(3, hasNextCalls.get());
+    }
+
+    @Test
+    public void testFilterLatchesExhaustion() {
+        // A revivable source: its second hasNext() reports exhaustion, later calls would report more elements.
+        // Once the filtered iterator has reported exhaustion it must stay exhausted and not poll the source again.
+        final int[] polls = { 0 };
+        final ShortIterator revivable = new ShortIterator() {
+            @Override
+            public boolean hasNext() {
+                return ++polls[0] != 2;
+            }
+
+            @Override
+            public short nextShort() {
+                return (short) polls[0];
+            }
+        };
+
+        final ShortIterator filtered = revivable.filter(x -> true);
+        assertTrue(filtered.hasNext());
+        assertEquals((short) 1, filtered.nextShort());
+        assertFalse(filtered.hasNext());
+        assertFalse(filtered.hasNext());
+        assertThrows(NoSuchElementException.class, filtered::nextShort);
+        assertEquals(2, polls[0], "the source must not be polled again after it reported exhaustion");
+    }
 }

@@ -18,6 +18,7 @@ import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -968,5 +969,115 @@ public class JsonHttpMessageConverterTest extends TestBase {
         final UncheckedIOException ex = assertThrows(UncheckedIOException.class,
                 () -> converter2.writeInternal(Pair.of(1, 2), Pair.class, new FailingWriter2()));
         assertEquals("writeFail", ex.getCause().getMessage());
+    }
+
+    @Test
+    public void testReadScalarIntoNonDeserializableObjectTypeRejectsNonNullScalars() {
+        assertThrows(ParsingException.class, () -> converter2.readInternal(java.util.Locale.class, new StringReader("\"en_US\"")));
+        assertThrows(ParsingException.class, () -> converter2.readInternal(java.util.Locale.class, new StringReader("123")));
+        assertThrows(ParsingException.class, () -> converter2.readInternal(Runnable.class, new StringReader("true")));
+        assertNull(converter2.readInternal(java.util.Locale.class, new StringReader("null")));
+        assertEquals("en_US", converter2.readInternal(Object.class, new StringReader("\"en_US\"")));
+    }
+
+    // Scalar supertypes (Serializable, Comparable, CharSequence) are ObjectTypes too, but a decoded scalar is an instance of
+    // them, so it must still be returned rather than rejected like Locale/Runnable.
+    @Test
+    public void testReadScalarIntoScalarSupertypeReturnsDecodedValue() {
+        assertEquals("abc", converter2.readInternal(java.io.Serializable.class, new StringReader("\"abc\"")));
+        assertEquals(123, ((Number) converter2.readInternal(Comparable.class, new StringReader("123"))).intValue());
+        assertEquals("abc", converter2.readInternal(CharSequence.class, new StringReader("\"abc\"")));
+        assertEquals(Boolean.TRUE, converter2.readInternal(java.io.Serializable.class, new StringReader("true")));
+        assertNull(converter2.readInternal(java.io.Serializable.class, new StringReader("null")));
+        assertThrows(ParsingException.class, () -> converter2.readInternal(CharSequence.class, new StringReader("123")));
+    }
+
+    @Test
+    public void testNullWriterAndNullReaderThrowIllegalArgumentException() {
+        assertThrows(IllegalArgumentException.class, () -> converter2.writeInternal("hello", String.class, null));
+        assertThrows(IllegalArgumentException.class, () -> converter2.writeInternal(null, Object.class, null));
+        assertThrows(IllegalArgumentException.class, () -> converter2.writeInternal(Pair.of(1, 2), Pair.class, null));
+        assertThrows(IllegalArgumentException.class, () -> converter2.readInternal(String.class, null));
+        assertThrows(IllegalArgumentException.class, () -> converter2.readInternal(null, new StringReader("\"a\"")));
+    }
+
+    @Test
+    public void testWriteNullWrapperFastPathAndStructuredNonfiniteGuard() {
+        final StringWriter nullWriter = new StringWriter();
+        converter2.writeInternal(java.util.Optional.empty(), java.util.Optional.class, nullWriter);
+        assertEquals("null", nullWriter.toString());
+
+        final StringWriter rejected = new StringWriter();
+        assertThrows(ParsingException.class, () -> converter2.writeInternal(Pair.of("a", Double.NaN), Pair.class, rejected));
+        assertEquals("", rejected.toString());
+    }
+
+    // Fix: a null media type was passed on to Spring, which failed later with a message-less NullPointerException.
+    @Test
+    public void testNullMediaTypeElementThrowsIllegalArgumentException() {
+        final JsonSerConfig serConfig = new JsonSerConfig();
+        final JsonDeserConfig deserConfig = new JsonDeserConfig();
+
+        assertThrows(IllegalArgumentException.class, () -> new JsonHttpMessageConverter(new MediaType[] { null }));
+        assertThrows(IllegalArgumentException.class, () -> new JsonHttpMessageConverter(MediaType.APPLICATION_JSON, null));
+        assertThrows(IllegalArgumentException.class, () -> new JsonHttpMessageConverter(serConfig, deserConfig, MediaType.APPLICATION_JSON, null));
+        final IllegalArgumentException listEx = assertThrows(IllegalArgumentException.class,
+                () -> new JsonHttpMessageConverter(serConfig, deserConfig, Arrays.asList(MediaType.APPLICATION_JSON, null)));
+        assertTrue(listEx.getMessage().contains("supportedMediaTypes"), listEx.getMessage());
+
+        // Null or empty input keeps the defaults; an immutable list (whose contains(null) throws) is accepted.
+        assertFalse(new JsonHttpMessageConverter((MediaType[]) null).getSupportedMediaTypes().isEmpty());
+        assertFalse(new JsonHttpMessageConverter(serConfig, deserConfig, (List<MediaType>) null).getSupportedMediaTypes().isEmpty());
+        assertEquals(List.of(MediaType.TEXT_PLAIN),
+                new JsonHttpMessageConverter(serConfig, deserConfig, List.of(MediaType.TEXT_PLAIN)).getSupportedMediaTypes());
+    }
+
+    @Test
+    public void testNullArgumentMessagesNameTheParameters() {
+        final IllegalArgumentException typeEx = assertThrows(IllegalArgumentException.class, () -> converter2.readInternal(null, new StringReader("1")));
+        assertTrue(typeEx.getMessage().contains("resolvedType"), typeEx.getMessage());
+
+        final IllegalArgumentException writerEx = assertThrows(IllegalArgumentException.class, () -> converter2.writeInternal("x", String.class, null));
+        assertTrue(writerEx.getMessage().contains("writer"), writerEx.getMessage());
+    }
+
+    // A valid scalar of the wrong type names the decoded type and the target instead of "Expected one JSON scalar value".
+    @Test
+    public void testScalarTypeMismatchMessageNamesTarget() {
+        final ParsingException ex = assertThrows(ParsingException.class, () -> converter2.readInternal(java.util.Locale.class, new StringReader("\"en\"")));
+        assertTrue(ex.getMessage().contains("String") && ex.getMessage().contains("java.util.Locale"), ex.getMessage());
+
+        assertThrows(ParsingException.class, () -> converter2.readInternal(Iterable.class, new StringReader("\"x\"")));
+    }
+
+    @Test
+    public void testWriteInternalPrimitiveOptionalsRespectEmptyAsNullAndUnwrapPresent() throws IOException {
+        final JsonSerConfig serCfg = new JsonSerConfig().setWriteNullNumberAsZero(true).setWriteNullBooleanAsFalse(true);
+        final JsonHttpMessageConverter configured = new JsonHttpMessageConverter(serCfg, new JsonDeserConfig());
+
+        final Object[] empties = { java.util.OptionalInt.empty(), java.util.OptionalLong.empty(), java.util.OptionalDouble.empty(),
+                com.landawn.abacus.util.u.OptionalBoolean.empty(), com.landawn.abacus.util.u.OptionalByte.empty(),
+                com.landawn.abacus.util.u.OptionalChar.empty(), com.landawn.abacus.util.u.OptionalShort.empty(), com.landawn.abacus.util.u.OptionalInt.empty(),
+                com.landawn.abacus.util.u.OptionalLong.empty(), com.landawn.abacus.util.u.OptionalFloat.empty(),
+                com.landawn.abacus.util.u.OptionalDouble.empty(), java.util.Optional.of(java.util.OptionalInt.empty()),
+                com.landawn.abacus.util.u.Nullable.of(com.landawn.abacus.util.u.OptionalBoolean.empty()) };
+
+        for (final Object emptyVal : empties) {
+            final StringWriter sw = new StringWriter();
+            configured.writeInternal(emptyVal, emptyVal.getClass(), sw);
+            assertEquals("null", sw.toString(), emptyVal.getClass().getName());
+        }
+
+        final StringWriter intSw = new StringWriter();
+        configured.writeInternal(java.util.OptionalInt.of(42), java.util.OptionalInt.class, intSw);
+        assertEquals("42", intSw.toString());
+
+        final StringWriter boolSw = new StringWriter();
+        configured.writeInternal(com.landawn.abacus.util.u.OptionalBoolean.of(true), com.landawn.abacus.util.u.OptionalBoolean.class, boolSw);
+        assertEquals("true", boolSw.toString());
+
+        final StringWriter charSw = new StringWriter();
+        configured.writeInternal(com.landawn.abacus.util.u.OptionalChar.of('Z'), com.landawn.abacus.util.u.OptionalChar.class, charSw);
+        assertEquals("\"Z\"", charSw.toString());
     }
 }

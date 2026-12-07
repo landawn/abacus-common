@@ -18,9 +18,9 @@ package com.landawn.abacus.util;
  * An empty compatibility shell that exposes no script execution functionality.
  *
  * <p>This type does not evaluate, execute, or sandbox scripts and must not be treated as
- * an execution or security API. It is retained as a non-instantiable public type for compatibility.
+ * an execution or security API. It is retained as a non-instantiable public type for compatibility.</p>
  *
- * <p>The class is declared {@code final} to prevent subclassing.
+ * <p>The class is declared {@code final} to prevent subclassing.</p>
  */
 public final class Script { //NOSONAR
 

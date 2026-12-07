@@ -52,9 +52,9 @@ import com.landawn.abacus.util.stream.LongStream;
  * integer precision. The implementation uses a compact long array as the underlying storage
  * mechanism, providing direct primitive access without wrapper object allocation.</p>
  *
- * <p><b>Key Features:</b>
+ * <p><b>Key Features:</b></p>
  * <ul>
- *   <li><b>Primitive Storage:</b> Direct long storage; operations using {@link Set} or {@link Multiset} may still box values</li>
+ *   <li><b>Primitive Storage:</b> Direct long storage; operations returning or backed by {@link Set}, {@link Multiset}, or {@link Collection} may box values</li>
  *   <li><b>Memory Efficiency:</b> Compact long array storage with minimal memory overhead</li>
  *   <li><b>64-bit Precision:</b> Full support for long integer range (-2^63 to 2^63-1)</li>
  *   <li><b>High Performance:</b> Optimized algorithms for long-specific operations</li>
@@ -66,7 +66,7 @@ import com.landawn.abacus.util.stream.LongStream;
  *   <li><b>Type Conversions:</b> Seamless conversion to other numeric primitive lists</li>
  * </ul>
  *
- * <p><b>Common Use Cases:</b>
+ * <p><b>Common Use Cases:</b></p>
  * <ul>
  *   <li><b>Timestamp Management:</b> Storing millisecond timestamps, epoch times, duration values</li>
  *   <li><b>Unique Identifiers:</b> Database IDs, user IDs, transaction IDs, and other large identifiers</li>
@@ -114,7 +114,7 @@ import com.landawn.abacus.util.stream.LongStream;
  * List<Long> boxedList = timestamps.boxed();            // To boxed collection
  * }</pre>
  *
- * <p><b>Performance Characteristics:</b>
+ * <p><b>Performance Characteristics:</b></p>
  * <ul>
  *   <li><b>Element Access:</b> O(1) for get/set operations by index</li>
  *   <li><b>Insertion:</b> O(1) amortized for append, O(n) for middle insertion</li>
@@ -122,11 +122,11 @@ import com.landawn.abacus.util.stream.LongStream;
  *   <li><b>Search:</b> O(n) for contains/indexOf, O(log n) for binary search on sorted data</li>
  *   <li><b>Sorting:</b> O(n log n) using optimized primitive sorting algorithms</li>
  *   <li><b>Parallel Sorting:</b> O(n log n); whether it is faster depends on input size and runtime environment</li>
- *   <li><b>Multiset Operations:</b> Typically O(n) expected time with additional boxed storage</li>
- *   <li><b>Statistical Operations:</b> O(n) for min/max and O(n log n) for the current median implementation</li>
+ *   <li><b>Multiset Operations:</b> Typically O(n) expected time with additional primitive hash-table storage</li>
+ *   <li><b>Statistical Operations:</b> O(n) for min/max and expected O(n) (O(n log n) worst-case, O(n) auxiliary space) for {@code lowerMedian()}</li>
  * </ul>
  *
- * <p><b>Memory Efficiency:</b>
+ * <p><b>Memory Efficiency:</b></p>
  * <ul>
  *   <li><b>Storage:</b> 8 bytes of primitive payload per occupied element, plus the list and backing-array overhead and any unused capacity</li>
  *   <li><b>vs List&lt;Long&gt;:</b> Avoids per-element {@code Long} references and wrapper allocation; actual memory savings are JVM-dependent</li>
@@ -134,7 +134,7 @@ import com.landawn.abacus.util.stream.LongStream;
  *   <li><b>Maximum Size:</b> Limited by {@code MAX_ARRAY_SIZE} (typically Integer.MAX_VALUE - 8)</li>
  * </ul>
  *
- * <p><b>Long-Specific Operations:</b>
+ * <p><b>Long-Specific Operations:</b></p>
  * <ul>
  *   <li><b>Range Generation:</b> {@code range()}, {@code rangeClosed()} for arithmetic sequences</li>
  *   <li><b>Mathematical Functions:</b> {@code min()}, {@code max()}, {@code lowerMedian()}</li>
@@ -143,7 +143,7 @@ import com.landawn.abacus.util.stream.LongStream;
  *   <li><b>Parallel Operations:</b> {@code parallelSort()} for large dataset optimization</li>
  * </ul>
  *
- * <p><b>Factory Methods:</b>
+ * <p><b>Factory Methods:</b></p>
  * <ul>
  *   <li><b>{@code of(long...)}:</b> Create from varargs array</li>
  *   <li><b>{@code copyOf(long[])}:</b> Create defensive copy of array</li>
@@ -153,7 +153,7 @@ import com.landawn.abacus.util.stream.LongStream;
  *   <li><b>{@code random(int)}:</b> Create with random long values</li>
  * </ul>
  *
- * <p><b>Conversion Methods:</b>
+ * <p><b>Conversion Methods:</b></p>
  * <ul>
  *   <li><b>{@code toArray()}:</b> Convert to primitive long array</li>
  *   <li><b>{@code toFloatList()}:</b> Convert to FloatList (potential precision loss)</li>
@@ -162,7 +162,7 @@ import com.landawn.abacus.util.stream.LongStream;
  *   <li><b>{@code stream()}:</b> Convert to LongStream for functional processing</li>
  * </ul>
  *
- * <p><b>Deque-like Operations:</b>
+ * <p><b>Deque-like Operations:</b></p>
  * <ul>
  *   <li><b>{@code addFirst(long)}:</b> Insert at beginning (O(n) operation)</li>
  *   <li><b>{@code addLast(long)}:</b> Insert at end (O(1) amortized)</li>
@@ -172,7 +172,7 @@ import com.landawn.abacus.util.stream.LongStream;
  *   <li><b>{@code getLast()}:</b> Access last element (O(1) operation)</li>
  * </ul>
  *
- * <p><b>Thread Safety:</b>
+ * <p><b>Thread Safety:</b></p>
  * <ul>
  *   <li><b>Not Thread-Safe:</b> This implementation is not synchronized</li>
  *   <li><b>External Synchronization:</b> Required for concurrent access</li>
@@ -180,7 +180,7 @@ import com.landawn.abacus.util.stream.LongStream;
  *   <li><b>Read-Only Access:</b> Concurrent reads require safe publication and no concurrent mutation</li>
  * </ul>
  *
- * <p><b>Capacity Management:</b>
+ * <p><b>Capacity Management:</b></p>
  * <ul>
  *   <li><b>Initial Capacity:</b> The no-argument constructor starts with no allocation; the first growth allocates at least 10 elements</li>
  *   <li><b>Growth Strategy:</b> 1.75x expansion when capacity exceeded</li>
@@ -188,7 +188,7 @@ import com.landawn.abacus.util.stream.LongStream;
  *   <li><b>Trimming:</b> {@code trimToSize()} to reduce memory footprint</li>
  * </ul>
  *
- * <p><b>Error Handling:</b>
+ * <p><b>Error Handling:</b></p>
  * <ul>
  *   <li><b>IndexOutOfBoundsException:</b> For invalid index access</li>
  *   <li><b>NoSuchElementException:</b> For operations on empty lists</li>
@@ -196,7 +196,7 @@ import com.landawn.abacus.util.stream.LongStream;
  *   <li><b>OutOfMemoryError:</b> When capacity exceeds available memory</li>
  * </ul>
  *
- * <p><b>Serialization Support:</b>
+ * <p><b>Serialization Support:</b></p>
  * <ul>
  *   <li><b>Serializable:</b> Implements {@link java.io.Serializable}</li>
  *   <li><b>Version Identifier:</b> Declares a {@code serialVersionUID}; this does not by itself guarantee compatibility with future field changes</li>
@@ -206,7 +206,7 @@ import com.landawn.abacus.util.stream.LongStream;
  *   <li><b>Cross-Platform:</b> Platform-independent serialized format</li>
  * </ul>
  *
- * <p><b>Integration with Collections Framework:</b>
+ * <p><b>Integration with Collections Framework:</b></p>
  * <ul>
  *   <li><b>RandomAccess:</b> Indicates efficient random access capabilities</li>
  *   <li><b>Collection Compatibility:</b> Seamless conversion to standard collections</li>
@@ -214,7 +214,7 @@ import com.landawn.abacus.util.stream.LongStream;
  *   <li><b>Stream API:</b> Full integration with LongStream for functional processing</li>
  * </ul>
  *
- * <p><b>Mathematical and Statistical Operations:</b>
+ * <p><b>Mathematical and Statistical Operations:</b></p>
  * <ul>
  *   <li><b>Aggregation:</b> Sum, min, max via the stream API; {@link LongStream#sum()} accumulates in a {@code long} and wraps silently on overflow</li>
  *   <li><b>Central Tendency:</b> Lower-median calculation</li>
@@ -222,7 +222,7 @@ import com.landawn.abacus.util.stream.LongStream;
  *   <li><b>Duplicate Detection:</b> {@code containsDuplicates()}, {@code removeDuplicates()}</li>
  * </ul>
  *
- * <p><b>Comparison with Alternatives:</b>
+ * <p><b>Comparison with Alternatives:</b></p>
  * <ul>
  *   <li><b>vs List&lt;Long&gt;:</b> Avoids boxing in primitive operations; measure end-to-end performance for the intended workload</li>
  *   <li><b>vs long[]:</b> Dynamic sizing, rich API, set operations, statistical functions</li>
@@ -230,7 +230,7 @@ import com.landawn.abacus.util.stream.LongStream;
  *   <li><b>vs IntList:</b> Twice the bit width, suitable for large identifiers and timestamps</li>
  * </ul>
  *
- * <p><b>Best Practices:</b>
+ * <p><b>Best Practices:</b></p>
  * <ul>
  *   <li>Use {@code LongList} when working primarily with long primitives</li>
  *   <li>Specify initial capacity for known data sizes to avoid resizing</li>
@@ -240,7 +240,7 @@ import com.landawn.abacus.util.stream.LongStream;
  *   <li>Use set operations instead of manual intersection/difference calculations</li>
  * </ul>
  *
- * <p><b>Performance Tips:</b>
+ * <p><b>Performance Tips:</b></p>
  * <ul>
  *   <li>Pre-size lists with known capacity using the {@code LongList(int)} constructor</li>
  *   <li>Use {@code addLast()} instead of {@code addFirst()} for better performance</li>
@@ -249,7 +249,7 @@ import com.landawn.abacus.util.stream.LongStream;
  *   <li>Consider {@code stream()} API for complex transformations and filtering</li>
  * </ul>
  *
- * <p><b>Common Patterns:</b>
+ * <p><b>Common Patterns:</b></p>
  * <ul>
  *   <li><b>Timestamp Collections:</b> {@code LongList timestamps = new LongList(expectedEvents);}</li>
  *   <li><b>ID Management:</b> {@code LongList userIds = LongList.range(1L, maxUsers + 1L);}</li>
@@ -257,7 +257,7 @@ import com.landawn.abacus.util.stream.LongStream;
  *   <li><b>Performance Monitoring:</b> {@code LongList timings = LongList.of(System.nanoTime());}</li>
  * </ul>
  *
- * <p><b>Related Classes:</b>
+ * <p><b>Related Classes:</b></p>
  * <ul>
  *   <li><b>{@link PrimitiveList}:</b> Abstract base class for all primitive list types</li>
  *   <li><b>{@link IntList}:</b> Similar implementation for int primitives</li>
@@ -369,7 +369,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      *
      * <p>Changes to the provided array after construction will be reflected in this list
      * and vice versa while they share the same underlying array. Growing or trimming this list
-     * may replace that array, ending the sharing.
+     * may replace that array, ending the sharing.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -394,11 +394,11 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      * The list will use the provided array directly without copying.
      *
      * <p>This constructor allows creating a list that uses only a portion of the provided array.
-     * The size parameter must not exceed the array length.
+     * The size parameter must not exceed the array length.</p>
      *
      * <p>Changes to the provided array after construction will be reflected in this list
      * and vice versa while they share the same underlying array. Growing or trimming this list
-     * may replace that array, ending the sharing.
+     * may replace that array, ending the sharing.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -528,7 +528,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      * [{@code startInclusive}, {@code endExclusive}).
      *
      * <p>The sequence starts at {@code startInclusive} and increments by 1 up to but not including
-     * {@code endExclusive}. If {@code startInclusive >= endExclusive}, an empty list is returned.
+     * {@code endExclusive}. If {@code startInclusive >= endExclusive}, an empty list is returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -551,7 +551,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      * Creates a LongList containing a sequence of long values in the specified range with the given step.
      *
      * <p>The sequence starts at startInclusive and increments by the step value until the value
-     * would reach or exceed endExclusive (or reach or fall below it if the step is negative).
+     * would reach or exceed endExclusive (or reach or fall below it if the step is negative).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -577,7 +577,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      *
      * <p>The sequence starts at {@code startInclusive} and increments by 1 up to and including
      * {@code endInclusive}. Unlike {@link #range(long, long)}, the end value is included.
-     * If {@code startInclusive > endInclusive}, an empty list is returned.
+     * If {@code startInclusive > endInclusive}, an empty list is returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -601,7 +601,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      *
      * <p>The sequence starts at startInclusive and increments by the step value until the value
      * would exceed endInclusive (or fall below it if step is negative). The end value is included
-     * if it's exactly reachable by the step increments.
+     * if it's exactly reachable by the step increments.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -644,7 +644,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      * Creates a LongList filled with random long values.
      *
      * <p>The random values are generated by {@link java.util.concurrent.ThreadLocalRandom}
-     * and can be any valid long value (positive or negative).
+     * and can be any valid long value (positive or negative).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -664,6 +664,10 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      * @throws NegativeArraySizeException if {@code length} is negative
      */
     public static LongList random(final int length) throws NegativeArraySizeException {
+        if (length == 0) {
+            return new LongList();
+        }
+
         final long[] a = new long[length];
         final ThreadLocalRandom random = ThreadLocalRandom.current();
 
@@ -816,7 +820,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      * Appends all elements from the specified LongList to the end of this list.
      *
      * <p>The elements are appended in the order they appear in the specified list.
-     * This list will grow as necessary to accommodate all new elements.
+     * This list will grow as necessary to accommodate all new elements.</p>
      *
      * @param c the LongList containing elements to be added to this list
      * @return {@code true} if this list changed as a result of the call
@@ -831,9 +835,16 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
 
         final int numNew = c.size();
 
-        ensureCapacity(size + numNew);
+        // Same overflow report as addAll(index, ...): the int sum would wrap negative.
+        final long newSizeLong = (long) size + numNew;
 
-        N.copy(c.internalArray(), 0, elementData, size, numNew);
+        if (newSizeLong > MAX_ARRAY_SIZE) {
+            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
+        }
+
+        ensureCapacity((int) newSizeLong);
+
+        N.copy(c.elementData, 0, elementData, size, numNew);
 
         size += numNew;
 
@@ -845,7 +856,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      *
      * <p>Shifts the element currently at that position (if any) and any subsequent
      * elements to the right (increases their indices). The new elements will appear
-     * in this list in the order they appear in the specified list.
+     * in this list in the order they appear in the specified list.</p>
      *
      * @param index the index at which to insert the first element from the specified list
      * @param c the LongList containing elements to be inserted into this list
@@ -864,18 +875,40 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
         }
 
         final int numNew = c.size();
+        final long newSizeLong = (long) size + numNew;
 
-        ensureCapacity(size + numNew);
-
-        final int numMoved = size - index;
-
-        if (numMoved > 0) {
-            N.copy(elementData, index, elementData, index + numNew, numMoved);
+        if (newSizeLong > MAX_ARRAY_SIZE) {
+            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
         }
 
-        N.copy(c.internalArray(), 0, elementData, index, numNew);
+        final int newSize = (int) newSizeLong;
+        final int numMoved = size - index;
 
-        size += numNew;
+        // Review 2026-11-28: when the array grows, build it in one pass (prefix, inserted, suffix), as Short/Byte/Boolean/
+        // CharList do, instead of ensureCapacity's copy followed by an in-place shift.
+        if (elementData.length < newSize) {
+            final long[] newData = new long[calNewCapacity(newSize, elementData.length)];
+
+            if (index > 0) {
+                N.copy(elementData, 0, newData, 0, index);
+            }
+
+            N.copy(c.elementData, 0, newData, index, numNew);
+
+            if (numMoved > 0) {
+                N.copy(elementData, index, newData, index + numNew, numMoved);
+            }
+
+            elementData = newData;
+        } else {
+            if (numMoved > 0) {
+                N.copy(elementData, index, elementData, index + numNew, numMoved);
+            }
+
+            N.copy(c.elementData, 0, elementData, index, numNew);
+        }
+
+        size = newSize;
 
         return true;
     }
@@ -900,7 +933,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      *
      * <p>Shifts the element currently at that position (if any) and any subsequent
      * elements to the right (increases their indices). The new elements will appear
-     * in this list in the order they appear in the array.
+     * in this list in the order they appear in the array.</p>
      *
      * @param index the index at which to insert the first element from the specified array
      * @param a the array containing elements to be inserted into this list
@@ -919,18 +952,40 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
         }
 
         final int numNew = a.length;
+        final long newSizeLong = (long) size + numNew;
 
-        ensureCapacity(size + numNew);
-
-        final int numMoved = size - index;
-
-        if (numMoved > 0) {
-            N.copy(elementData, index, elementData, index + numNew, numMoved);
+        if (newSizeLong > MAX_ARRAY_SIZE) {
+            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
         }
 
-        N.copy(a, 0, elementData, index, numNew);
+        final int newSize = (int) newSizeLong;
+        final int numMoved = size - index;
 
-        size += numNew;
+        // Review 2026-11-28: when the array grows, build it in one pass (prefix, inserted, suffix), as Short/Byte/Boolean/
+        // CharList do, instead of ensureCapacity's copy followed by an in-place shift.
+        if (elementData.length < newSize) {
+            final long[] newData = new long[calNewCapacity(newSize, elementData.length)];
+
+            if (index > 0) {
+                N.copy(elementData, 0, newData, 0, index);
+            }
+
+            N.copy(a, 0, newData, index, numNew);
+
+            if (numMoved > 0) {
+                N.copy(elementData, index, newData, index + numNew, numMoved);
+            }
+
+            elementData = newData;
+        } else {
+            if (numMoved > 0) {
+                N.copy(elementData, index, elementData, index + numNew, numMoved);
+            }
+
+            N.copy(a, 0, elementData, index, numNew);
+        }
+
+        size = newSize;
 
         return true;
     }
@@ -982,7 +1037,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      * Removes all occurrences of the specified element from this list.
      *
      * <p>This method removes every element in the list that equals the specified value,
-     * not just the first occurrence. The remaining elements are shifted to close any gaps.
+     * not just the first occurrence. The remaining elements are shifted to close any gaps.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -995,23 +1050,22 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      * @return {@code true} if this list was modified (at least one element was removed)
      */
     public boolean removeAllOccurrences(final long e) {
-        int w = 0;
+        int w = indexOf(e);
 
-        for (int i = 0; i < size; i++) {
+        if (w < 0) {
+            return false;
+        }
+
+        for (int i = w + 1; i < size; i++) {
             if (elementData[i] != e) {
                 elementData[w++] = elementData[i];
             }
         }
 
-        final int numRemoved = size - w;
+        N.fill(elementData, w, size, 0);
+        size = w;
 
-        if (numRemoved > 0) {
-            N.fill(elementData, w, size, 0);
-
-            size = w;
-        }
-
-        return numRemoved > 0;
+        return true;
     }
 
     /**
@@ -1070,7 +1124,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      *
      * <p>Each element in the list is tested with the predicate, and elements for which
      * the predicate returns {@code true} are removed. The order of remaining elements
-     * is preserved.
+     * is preserved.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1131,7 +1185,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      *
      * <p>This method preserves the order of elements. If the list is already sorted,
      * the operation is optimized to run in O(n) time. Otherwise, it uses a hash set
-     * internally to track seen elements, resulting in expected O(n) time complexity with O(n) space.
+     * internally to track seen elements, resulting in expected O(n) time complexity with O(n) space.</p>
      *
      * @return {@code true} if any duplicates were removed from this list
      */
@@ -1152,8 +1206,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
             }
 
         } else {
-            // Membership only: the kept order comes from the in-place compaction, so a plain HashSet suffices.
-            final Set<Long> set = N.newHashSet(size);
+            final N.LongKeySet set = new N.LongKeySet(Math.min(64, size));
             set.add(elementData[0]);
 
             for (int i = 1; i < size; i++) {
@@ -1200,7 +1253,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      * Retains only the elements in this list that are contained in the specified array.
      *
      * <p>In other words, removes from this list all of its elements that are not contained
-     * in the specified array. This method preserves the order of retained elements.
+     * in the specified array. This method preserves the order of retained elements.</p>
      *
      * <p>If the specified array is {@code null} or empty, all elements are removed from this list.</p>
      *
@@ -1227,17 +1280,82 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      * @return the number of elements removed
      */
     private int batchRemove(final LongList c, final boolean complement) {
+        if (size == 0) {
+            return 0;
+        }
+
+        if (this == c) {
+            if (complement) {
+                return 0;
+            }
+
+            final int removed = size;
+            clear();
+            return removed;
+        }
+
         final long[] elementData = this.elementData;//NOSONAR
 
         int w = 0;
 
         // Compaction must not change membership when another list wraps the same array.
         if (elementData == c.elementData || needToSet(size(), c.size())) {
-            final Set<Long> set = c.toSet();
+            if (size < c.size) {
+                // Hash the smaller list (this) and tick off hits while reading c before mutating elementData.
+                final N.LongKeySet unmatched = new N.LongKeySet(Math.min(64, size));
 
-            for (int i = 0; i < size; i++) {
-                if (set.contains(elementData[i]) == complement) {
-                    elementData[w++] = elementData[i];
+                for (int i = 0; i < size; i++) {
+                    unmatched.add(elementData[i]);
+                }
+
+                boolean anyMatched = false;
+
+                for (int i = 0, len = c.size; i < len; i++) {
+                    if (unmatched.remove(c.elementData[i])) {
+                        anyMatched = true;
+
+                        if (unmatched.isEmpty()) {
+                            break;
+                        }
+                    }
+                }
+
+                if (!anyMatched) {
+                    if (!complement) {
+                        return 0;
+                    }
+
+                    final int removed = size;
+                    clear();
+                    return removed;
+                }
+
+                if (unmatched.isEmpty()) {
+                    if (complement) {
+                        return 0;
+                    }
+
+                    final int removed = size;
+                    clear();
+                    return removed;
+                }
+
+                for (int i = 0; i < size; i++) {
+                    if (unmatched.contains(elementData[i]) != complement) {
+                        elementData[w++] = elementData[i];
+                    }
+                }
+            } else {
+                final N.LongKeySet set = new N.LongKeySet(Math.min(64, c.size));
+
+                for (int i = 0, len = c.size; i < len; i++) {
+                    set.add(c.elementData[i]);
+                }
+
+                for (int i = 0; i < size; i++) {
+                    if (set.contains(elementData[i]) == complement) {
+                        elementData[w++] = elementData[i];
+                    }
                 }
             }
         } else {
@@ -1296,7 +1414,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      * Removes all elements at the specified indices from this list.
      *
      * <p>The indices array may contain duplicate values and does not need to be sorted.
-     * The remaining elements maintain their relative order.
+     * The remaining elements maintain their relative order.</p>
      *
      * <p><b>Note:</b> this multi-index form removes several elements in place and returns {@code void}; the
      * single-index {@link #removeAt(int)} form returns the removed {@code long} value.</p>
@@ -1320,7 +1438,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      * Removes all elements in the specified range from this list.
      *
      * <p>Removes elements starting at fromIndex (inclusive) up to toIndex (exclusive).
-     * Shifts any subsequent elements to the left to close the gap.
+     * Shifts any subsequent elements to the left to close the gap.</p>
      *
      * @param fromIndex the index of the first element to be removed (inclusive)
      * @param toIndex the index after the last element to be removed (exclusive)
@@ -1378,7 +1496,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      *
      * <p>The elements from fromIndex (inclusive) to toIndex (exclusive) are removed and
      * replaced with all elements from the replacement list. The size of this list may change
-     * if the replacement contains a different number of elements than the replaced range.
+     * if the replacement contains a different number of elements than the replaced range.</p>
      *
      * @param fromIndex the index of the first element to replace (inclusive)
      * @param toIndex the index after the last element to replace (exclusive)
@@ -1405,21 +1523,33 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
         }
 
         final int newSize = (int) newSizeLong;
+        final int replacementSize = replacement.size();
 
         if (elementData.length < newSize) {
-            // Grow with the same amortized policy ensureCapacity uses. Sizing the array to exactly
-            // newSize would make a loop of growing replaceRange calls reallocate and copy every time.
-            elementData = N.copyOf(elementData, calNewCapacity(newSize, elementData.length));
-        }
+            // Grow with the same amortized policy ensureCapacity uses, copying prefix/replacement/suffix once.
+            final long[] newData = new long[calNewCapacity(newSize, elementData.length)];
 
-        if (toIndex - fromIndex != replacement.size() && toIndex != size) {
-            N.copy(elementData, toIndex, elementData, fromIndex + replacement.size(), size - toIndex);
-        }
+            if (fromIndex > 0) {
+                N.copy(elementData, 0, newData, 0, fromIndex);
+            }
 
-        N.copy(replacement.elementData, 0, elementData, fromIndex, replacement.size());
+            N.copy(replacement.elementData, 0, newData, fromIndex, replacementSize);
 
-        if (newSize < size) {
-            N.fill(elementData, newSize, size, 0L);
+            if (toIndex < size) {
+                N.copy(elementData, toIndex, newData, fromIndex + replacementSize, size - toIndex);
+            }
+
+            elementData = newData;
+        } else {
+            if (toIndex - fromIndex != replacementSize && toIndex != size) {
+                N.copy(elementData, toIndex, elementData, fromIndex + replacementSize, size - toIndex);
+            }
+
+            N.copy(replacement.elementData, 0, elementData, fromIndex, replacementSize);
+
+            if (newSize < size) {
+                N.fill(elementData, newSize, size, 0L);
+            }
         }
 
         this.size = newSize;
@@ -1430,7 +1560,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      *
      * <p>The elements from fromIndex (inclusive) to toIndex (exclusive) are removed and
      * replaced with all elements from the replacement array. The size of this list may change
-     * if the replacement contains a different number of elements than the replaced range.
+     * if the replacement contains a different number of elements than the replaced range.</p>
      *
      * @param fromIndex the index of the first element to replace (inclusive)
      * @param toIndex the index after the last element to replace (exclusive)
@@ -1459,19 +1589,30 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
         final int newSize = (int) newSizeLong;
 
         if (elementData.length < newSize) {
-            // Grow with the same amortized policy ensureCapacity uses. Sizing the array to exactly
-            // newSize would make a loop of growing replaceRange calls reallocate and copy every time.
-            elementData = N.copyOf(elementData, calNewCapacity(newSize, elementData.length));
-        }
+            // Grow with the same amortized policy ensureCapacity uses, copying prefix/replacement/suffix once.
+            final long[] newData = new long[calNewCapacity(newSize, elementData.length)];
 
-        if (toIndex - fromIndex != replacement.length && toIndex != size) {
-            N.copy(elementData, toIndex, elementData, fromIndex + replacement.length, size - toIndex);
-        }
+            if (fromIndex > 0) {
+                N.copy(elementData, 0, newData, 0, fromIndex);
+            }
 
-        N.copy(replacement, 0, elementData, fromIndex, replacement.length);
+            N.copy(replacement, 0, newData, fromIndex, replacement.length);
 
-        if (newSize < size) {
-            N.fill(elementData, newSize, size, 0L);
+            if (toIndex < size) {
+                N.copy(elementData, toIndex, newData, fromIndex + replacement.length, size - toIndex);
+            }
+
+            elementData = newData;
+        } else {
+            if (toIndex - fromIndex != replacement.length && toIndex != size) {
+                N.copy(elementData, toIndex, elementData, fromIndex + replacement.length, size - toIndex);
+            }
+
+            N.copy(replacement, 0, elementData, fromIndex, replacement.length);
+
+            if (newSize < size) {
+                N.fill(elementData, newSize, size, 0L);
+            }
         }
 
         this.size = newSize;
@@ -1481,7 +1622,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      * Replaces all occurrences of the specified value with a new value in this list.
      *
      * <p>This method scans through the entire list and replaces every element that
-     * equals oldVal with newVal.
+     * equals oldVal with newVal.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1497,6 +1638,10 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
     public int replaceAll(final long oldVal, final long newVal) {
         if (size() == 0) {
             return 0;
+        }
+
+        if (oldVal == newVal) {
+            return frequency(oldVal);
         }
 
         int result = 0;
@@ -1516,7 +1661,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      * Replaces each element of this list with the result of applying the given operator to that element.
      *
      * <p>This method applies the provided unary operator to each element in the list,
-     * replacing the element with the result of the operation.
+     * replacing the element with the result of the operation.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1540,7 +1685,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      * Replaces all elements in this list that satisfy the given predicate with the specified value.
      *
      * <p>Each element is tested with the predicate, and elements for which the predicate
-     * returns {@code true} are replaced with newValue.
+     * returns {@code true} are replaced with newValue.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1574,7 +1719,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      * Fills the entire list with the specified value.
      *
      * <p>After this operation, every element in the list will have the same value.
-     * The size of the list remains unchanged.
+     * The size of the list remains unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1593,7 +1738,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      * Fills the specified range of this list with the specified value.
      *
      * <p>Elements from fromIndex (inclusive) to toIndex (exclusive) are set to the given value.
-     * Other elements in the list remain unchanged.
+     * Other elements in the list remain unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1618,7 +1763,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      * More formally, returns {@code true} if and only if this list contains
      * at least one element {@code e} such that {@code e == valueToFind}.
      *
-     * <p>This method performs a linear search through the list.
+     * <p>This method performs a linear search through the list.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1638,7 +1783,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      * Tests if this list contains any of the elements in the specified LongList.
      *
      * <p>Returns {@code true} if this list contains at least one element that is also
-     * present in the specified list.
+     * present in the specified list.</p>
      *
      * @param c the LongList to check for common elements.
      *          If {@code null} or empty, {@code false} is returned
@@ -1657,7 +1802,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      * Tests if this list contains any of the elements in the specified array.
      *
      * <p>Returns {@code true} if this list contains at least one element that is also
-     * present in the specified array.
+     * present in the specified array.</p>
      *
      * @param a the array to check for common elements.
      *          If {@code null} or empty, {@code false} is returned
@@ -1686,15 +1831,20 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
     public boolean containsAll(final LongList c) {
         if (N.isEmpty(c)) {
             return true;
+        } else if (c == this) {
+            return true;
         } else if (isEmpty()) {
             return false;
         }
 
         if (needToSet(size(), c.size())) {
             if (size > c.size()) {
-                // Hash the smaller argument and tick its values off while scanning this list once,
-                // instead of hashing every element of this (larger) list.
-                final Set<Long> remaining = c.toSet();
+                // Hash the smaller argument and tick its values off while scanning this list once.
+                final N.LongKeySet remaining = new N.LongKeySet(Math.min(64, c.size));
+
+                for (int i = 0, len = c.size; i < len; i++) {
+                    remaining.add(c.elementData[i]);
+                }
 
                 for (int i = 0; i < size; i++) {
                     if (remaining.remove(elementData[i]) && remaining.isEmpty()) {
@@ -1705,7 +1855,11 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
                 return false;
             }
 
-            final Set<Long> set = this.toSet();
+            final N.LongKeySet set = new N.LongKeySet(Math.min(64, size));
+
+            for (int i = 0; i < size; i++) {
+                set.add(elementData[i]);
+            }
 
             for (int i = 0, len = c.size(); i < len; i++) {
                 if (!set.contains(c.elementData[i])) {
@@ -1748,7 +1902,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      * Tests if this list and the specified LongList have no elements in common.
      *
      * <p>Two lists are disjoint if they share no common elements. Empty lists are
-     * disjoint with all lists (including other empty lists).
+     * disjoint with all lists (including other empty lists).</p>
      *
      * @param c the LongList to check for common elements.
      *          If {@code null} or empty, {@code true} is returned (vacuously)
@@ -1760,20 +1914,28 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
             return true;
         }
 
-        if (needToSet(size(), c.size())) {
-            // Hash the smaller list and probe it with the larger one.
-            final LongList smaller = size <= c.size() ? this : c;
-            final LongList larger = smaller == this ? c : this;
-            final Set<Long> set = smaller.toSet();
+        if (c == this) {
+            return false;
+        }
 
-            for (int i = 0, len = larger.size(); i < len; i++) {
+        final LongList smaller = size <= c.size() ? this : c;
+        final LongList larger = smaller == this ? c : this;
+
+        if (needToSet(smaller.size, larger.size)) {
+            final N.LongKeySet set = new N.LongKeySet(Math.min(64, smaller.size));
+
+            for (int i = 0, len = smaller.size; i < len; i++) {
+                set.add(smaller.elementData[i]);
+            }
+
+            for (int i = 0, len = larger.size; i < len; i++) {
                 if (set.contains(larger.elementData[i])) {
                     return false;
                 }
             }
         } else {
-            for (int i = 0, len = c.size(); i < len; i++) {
-                if (contains(c.elementData[i])) {
+            for (int i = 0, len = larger.size; i < len; i++) {
+                if (smaller.contains(larger.elementData[i])) {
                     return false;
                 }
             }
@@ -1786,7 +1948,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      * Tests if this list and the specified array have no elements in common.
      *
      * <p>This list and the array are disjoint if they share no common elements.
-     * Empty lists are disjoint with all arrays (including empty arrays).
+     * Empty lists are disjoint with all arrays (including empty arrays).</p>
      *
      * @param b the array to check for common elements.
      *          If {@code null} or empty, {@code true} is returned (vacuously)
@@ -1829,21 +1991,76 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      */
     @Override
     public LongList intersection(final LongList b) {
-        if (isEmpty()) {
+        if (isEmpty() || N.isEmpty(b)) {
             return new LongList();
         }
 
-        if (N.isEmpty(b)) {
-            return new LongList();
+        if (b == this) {
+            return copy();
         }
 
-        final Multiset<Long> bOccurrences = b.toMultiset();
+        if (size < b.size) {
+            // Hash the smaller operand (this) to bound auxiliary memory to O(min(|this|, |b|)).
+            final LongCountMap remaining = new LongCountMap(Math.min(64, size));
+
+            for (int i = 0; i < size; i++) {
+                remaining.increment(elementData[i]);
+            }
+
+            final LongCountMap matched = new LongCountMap(remaining.distinctSize());
+
+            for (int i = 0, len = b.size; i < len; i++) {
+                final long v = b.elementData[i];
+
+                if (remaining.decrementIfPositive(v)) {
+                    matched.increment(v);
+
+                    if (remaining.totalCount() == 0) {
+                        return copy();
+                    }
+                }
+            }
+
+            final int matchedCount = (int) matched.totalCount();
+
+            if (matchedCount == 0) {
+                return new LongList();
+            }
+
+            final LongList c = new LongList(matchedCount);
+
+            for (int i = 0, len = size; i < len; i++) {
+                final long v = elementData[i];
+
+                if (matched.decrementIfPositive(v)) {
+                    c.add(v);
+
+                    if (matched.totalCount() == 0) {
+                        break;
+                    }
+                }
+            }
+
+            return c;
+        }
+
+        final LongCountMap bOccurrences = new LongCountMap(Math.min(64, b.size));
+
+        for (int i = 0, len = b.size; i < len; i++) {
+            bOccurrences.increment(b.elementData[i]);
+        }
 
         final LongList c = new LongList(N.min(9, size(), b.size()));
 
         for (int i = 0, len = size(); i < len; i++) {
-            if (bOccurrences.remove(elementData[i])) {
-                c.add(elementData[i]);
+            final long v = elementData[i];
+
+            if (bOccurrences.decrementIfPositive(v)) {
+                c.add(v);
+
+                if (bOccurrences.totalCount() == 0) {
+                    break;
+                }
             }
         }
 
@@ -1925,13 +2142,84 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
             return of(N.copyOfRange(elementData, 0, size()));
         }
 
-        final Multiset<Long> bOccurrences = b.toMultiset();
+        if (b == this) {
+            return new LongList();
+        }
+
+        if (size < b.size) {
+            // Hash the smaller operand (this) to bound auxiliary memory to O(min(|this|, |b|)).
+            final LongCountMap remaining = new LongCountMap(Math.min(64, size));
+
+            for (int i = 0; i < size; i++) {
+                remaining.increment(elementData[i]);
+            }
+
+            final LongCountMap cancelled = new LongCountMap(remaining.distinctSize());
+
+            for (int i = 0, len = b.size; i < len; i++) {
+                final long v = b.elementData[i];
+
+                if (remaining.decrementIfPositive(v)) {
+                    cancelled.increment(v);
+
+                    if (remaining.totalCount() == 0) {
+                        return new LongList();
+                    }
+                }
+            }
+
+            final int cancelledCount = (int) cancelled.totalCount();
+
+            if (cancelledCount == 0) {
+                return copy();
+            }
+
+            final LongList c = new LongList(size - cancelledCount);
+
+            for (int i = 0, len = size; i < len; i++) {
+                final long v = elementData[i];
+
+                if (!cancelled.decrementIfPositive(v)) {
+                    c.add(v);
+                } else if (cancelled.totalCount() == 0) {
+                    final int tailLen = len - i - 1;
+
+                    if (tailLen > 0) {
+                        c.ensureCapacity(c.size + tailLen);
+                        N.copy(elementData, i + 1, c.elementData, c.size, tailLen);
+                        c.size += tailLen;
+                    }
+
+                    break;
+                }
+            }
+
+            return c;
+        }
+
+        final LongCountMap bOccurrences = new LongCountMap(Math.min(64, b.size));
+
+        for (int i = 0, len = b.size; i < len; i++) {
+            bOccurrences.increment(b.elementData[i]);
+        }
 
         final LongList c = new LongList(N.min(size(), N.max(9, size() - b.size())));
 
         for (int i = 0, len = size(); i < len; i++) {
-            if (!bOccurrences.remove(elementData[i])) {
-                c.add(elementData[i]);
+            final long v = elementData[i];
+
+            if (!bOccurrences.decrementIfPositive(v)) {
+                c.add(v);
+            } else if (bOccurrences.totalCount() == 0) {
+                final int tailLen = len - i - 1;
+
+                if (tailLen > 0) {
+                    c.ensureCapacity(c.size + tailLen);
+                    N.copy(elementData, i + 1, c.elementData, c.size, tailLen);
+                    c.size += tailLen;
+                }
+
+                break;
             }
         }
 
@@ -1984,7 +2272,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      * after removing the minimum number of shared occurrences from both lists.
      *
      * <p>The order of elements is preserved, with elements from this list appearing first,
-     * followed by elements from the specified list.
+     * followed by elements from the specified list.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2012,6 +2300,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      * @param b the list to compare with this list for symmetric difference
      * @return a new LongList containing the unmatched occurrences from this list and the specified list.
      *         Returns a copy of this list if {@code b} is {@code null} or empty, or a copy of {@code b} if this list is empty.
+     * @throws OutOfMemoryError if the resulting list length exceeds the maximum supported array size
      * @see #symmetricDifference(long[])
      * @see #difference(LongList)
      * @see #intersection(LongList)
@@ -2024,24 +2313,131 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
             return this.copy();
         } else if (isEmpty()) {
             return b.copy();
+        } else if (b == this) {
+            return new LongList();
         }
 
-        final Multiset<Long> bOccurrences = b.toMultiset();
-        final LongList c = new LongList(N.max(9, Math.abs(size() - b.size())));
+        if (size < b.size) {
+            // Hash only this list's distinct elements to bound auxiliary memory to O(min(|this|, |b|)):
+            // values absent from this list survive in b unconditionally, and for values in this list the
+            // earliest max(0, count_b - count_a) positions in b survive in index order.
+            final LongCountMap bCountsForA = new LongCountMap(Math.min(64, size));
+
+            for (int i = 0; i < size; i++) {
+                bCountsForA.putZeroIfAbsent(elementData[i]);
+            }
+
+            for (int i = 0, len = b.size; i < len; i++) {
+                bCountsForA.incrementIfPresent(b.elementData[i]);
+            }
+
+            if (bCountsForA.totalCount() == 0) {
+                final long totalLen = (long) size + b.size;
+
+                if (totalLen > MAX_ARRAY_SIZE) {
+                    throw new OutOfMemoryError("Required capacity is too large: " + totalLen + " > " + MAX_ARRAY_SIZE);
+                }
+
+                final long[] res = new long[(int) totalLen];
+                N.copy(elementData, 0, res, 0, size);
+                N.copy(b.elementData, 0, res, size, b.size);
+                return of(res);
+            }
+
+            // Not presized for size: most elements may cancel, and the result keeps this array (review 2026-11-28: a
+            // size-long array was retained for a one-element result). ensureCapacity below sizes it for the final length.
+            final LongList c = new LongList(Math.min(size, 9));
+            int cancelledCount = 0;
+
+            for (int i = 0; i < size; i++) {
+                final long v = elementData[i];
+
+                if (bCountsForA.decrementIfPositive(v)) {
+                    cancelledCount++;
+                } else {
+                    c.add(v);
+                }
+            }
+
+            final long totalLen = (long) size + b.size - 2L * cancelledCount;
+
+            if (totalLen > MAX_ARRAY_SIZE) {
+                throw new OutOfMemoryError("Required capacity is too large: " + totalLen + " > " + MAX_ARRAY_SIZE);
+            }
+
+            c.ensureCapacity((int) totalLen);
+            final long[] res = c.elementData;
+            int w = c.size;
+            int skipped = 0;
+
+            for (int i = 0, bLen = b.size; i < bLen; i++) {
+                final long v = b.elementData[i];
+
+                if (bCountsForA.decrementOrAbsent(v)) {
+                    res[w++] = v;
+                } else if (++skipped == cancelledCount) {
+                    final int tailLen = bLen - i - 1;
+
+                    if (tailLen > 0) {
+                        N.copy(b.elementData, i + 1, res, w, tailLen);
+                        w += tailLen;
+                    }
+
+                    break;
+                }
+            }
+
+            c.size = w;
+            return c;
+        }
+
+        final LongCountMap bOccurrences = new LongCountMap(Math.min(64, b.size));
+
+        for (int i = 0, len = b.size; i < len; i++) {
+            bOccurrences.increment(b.elementData[i]);
+        }
+
+        final LongList c = new LongList(N.max(9, size - b.size));
 
         for (int i = 0, len = size(); i < len; i++) {
-            if (!bOccurrences.remove(elementData[i])) {
-                c.add(elementData[i]);
+            final long v = elementData[i];
+
+            if (!bOccurrences.decrementIfPositive(v)) {
+                c.add(v);
+            } else if (bOccurrences.totalCount() == 0) {
+                final int tailLen = len - i - 1;
+
+                if (tailLen > 0) {
+                    c.ensureCapacity(c.size + tailLen);
+                    N.copy(elementData, i + 1, c.elementData, c.size, tailLen);
+                    c.size += tailLen;
+                }
+
+                return c;
             }
         }
 
-        for (int i = 0, len = b.size(); i < len; i++) {
-            if (bOccurrences.remove(b.elementData[i])) {
-                c.add(b.elementData[i]);
+        final long remaining = bOccurrences.totalCount();
+
+        if (remaining > 0) {
+            final long totalLen = c.size + remaining;
+
+            if (totalLen > MAX_ARRAY_SIZE) {
+                throw new OutOfMemoryError("Required capacity is too large: " + totalLen + " > " + MAX_ARRAY_SIZE);
             }
 
-            if (bOccurrences.isEmpty()) {
-                break;
+            c.ensureCapacity((int) totalLen);
+
+            for (int i = 0, len = b.size(); i < len; i++) {
+                final long v = b.elementData[i];
+
+                if (bOccurrences.decrementIfPositive(v)) {
+                    c.add(v);
+
+                    if (bOccurrences.totalCount() == 0) {
+                        break;
+                    }
+                }
             }
         }
 
@@ -2055,7 +2451,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      * after removing the minimum number of shared occurrences from both sources.
      *
      * <p>The order of elements is preserved, with elements from this list appearing first,
-     * followed by elements from the specified array.
+     * followed by elements from the specified array.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2075,14 +2471,15 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      * that value's <i>earliest</i> positions in the second operand and emitted in index order. This appended
      * portion is a subsequence of the second operand by value, but the complete result is not necessarily equal to
      * {@code difference(b)}
-     * followed by {@code b.difference(this)} when the second operand holds duplicates of a partially
-     * cancelled value. For example {@code LongList.of(2L).symmetricDifference(LongList.of(2L, 1L, 2L))}
+     * followed by {@code LongList.of(b).difference(this)} when the second operand holds duplicates of a partially
+     * cancelled value. For example {@code LongList.of(2L).symmetricDifference(new long[] {2L, 1L, 2L})}
      * returns {@code [2, 1]}, whereas concatenating the two differences would give {@code [1, 2]};
      * both contain the same elements.</p>
      *
      * @param b the array to compare with this list for symmetric difference
      * @return a new LongList containing the unmatched occurrences from this list and the specified array.
      *         Returns a copy of this list if {@code b} is {@code null} or empty, or a copy of {@code b} if this list is empty.
+     * @throws OutOfMemoryError if the resulting list length exceeds the maximum supported array size
      * @see #symmetricDifference(LongList)
      * @see #difference(long[])
      * @see #intersection(long[])
@@ -2104,7 +2501,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      * Counts the number of occurrences of the specified value in this list.
      *
      * <p>This method performs a linear scan through the list, counting elements
-     * that are equal to the specified value.
+     * that are equal to the specified value.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2776,7 +3173,11 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
         rangeCheck(i);
         rangeCheck(j);
 
-        set(i, set(j, elementData[i]));
+        if (i != j) {
+            final long tmp = elementData[i];
+            elementData[i] = elementData[j];
+            elementData[j] = tmp;
+        }
     }
 
     /**
@@ -2878,12 +3279,20 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
     @Override
     public List<LongList> split(final int fromIndex, final int toIndex, final int chunkSize) throws IndexOutOfBoundsException, IllegalArgumentException {
         checkFromToIndex(fromIndex, toIndex);
+        N.checkArgPositive(chunkSize, cs.chunkSize);
 
-        final List<long[]> arrays = N.split(elementData, fromIndex, toIndex, chunkSize);
-        final List<LongList> result = new ArrayList<>(arrays.size());
+        final int len = toIndex - fromIndex;
 
-        for (final long[] array : arrays) {
-            result.add(of(array));
+        if (len == 0) {
+            return new ArrayList<>();
+        }
+
+        final List<LongList> result = new ArrayList<>((len - 1) / chunkSize + 1);
+
+        for (int i = fromIndex; i < toIndex;) {
+            final int end = (toIndex - i) <= chunkSize ? toIndex : i + chunkSize;
+            result.add(of(N.copyOfRange(elementData, i, end)));
+            i = end;
         }
 
         return result;
@@ -2903,7 +3312,7 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
     @Override
     public LongList trimToSize() {
         if (elementData.length > size) {
-            elementData = N.copyOfRange(elementData, 0, size);
+            elementData = size == 0 ? N.EMPTY_LONG_ARRAY : N.copyOfRange(elementData, 0, size);
         }
 
         return this;
@@ -3009,6 +3418,10 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      * @return a new {@code FloatList} containing all elements from this list as float values
      */
     public FloatList toFloatList() {
+        if (size == 0) {
+            return new FloatList();
+        }
+
         final float[] a = new float[size];
 
         for (int i = 0; i < size; i++) {
@@ -3035,6 +3448,10 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
      * @return a new {@code DoubleList} containing all elements from this list as double values
      */
     public DoubleList toDoubleList() {
+        if (size == 0) {
+            return new DoubleList();
+        }
+
         final double[] a = new double[size];
 
         for (int i = 0; i < size; i++) {
@@ -3323,7 +3740,9 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
     public long removeLast() throws NoSuchElementException {
         throwNoSuchElementExceptionIfEmpty();
 
-        return removeAt(size - 1);
+        final long oldValue = elementData[--size];
+        elementData[size] = 0;
+        return oldValue;
     }
 
     /**
@@ -3443,7 +3862,299 @@ public final class LongList extends PrimitiveList<Long, long[], LongList> {
                     "Invalid serialized LongList: size=" + sz + ", elementData=" + (a == null ? "null" : a.getClass().getSimpleName()));
         }
 
-        elementData = array;
+        elementData = array.length == 0 ? N.EMPTY_LONG_ARRAY : array;
         size = sz;
+    }
+
+    /**
+     * Open-addressing (linear-probing) {@code long -> int} occurrence map, shared with {@link DoubleList}.
+     * Falls back to a boxed {@link java.util.Map} if probe chains exceed the linear budget or table size exceeds {@code 1 << 30}.
+     */
+    static final class LongCountMap {
+        private static final int MAX_BITS = 30;
+        private static final int FREE_PROBES = 64;
+        private static final int PROBE_SLACK = 1024;
+
+        private long[] keys;
+        private int[] counts;
+        private boolean[] used;
+        private int shift;
+        private int size;
+        private long totalCount;
+        private int chargedProbes;
+        private java.util.Map<Long, int[]> boxed;
+
+        LongCountMap(final int expectedSize) {
+            allocate(Math.min(MAX_BITS, 33 - Integer.numberOfLeadingZeros(Math.max(expectedSize, 2) - 1)));
+        }
+
+        private void allocate(final int bits) {
+            final int cap = 1 << bits;
+            keys = new long[cap];
+            counts = new int[cap];
+            used = new boolean[cap];
+            shift = 64 - bits;
+        }
+
+        int distinctSize() {
+            return boxed != null ? boxed.size() : size;
+        }
+
+        long totalCount() {
+            return totalCount;
+        }
+
+        void increment(final long key) {
+            if (boxed != null) {
+                final int[] holder = boxed.get(key);
+
+                if (holder != null) {
+                    holder[0]++;
+                } else {
+                    boxed.put(key, new int[] { 1 });
+                }
+
+                totalCount++;
+                return;
+            }
+
+            final int mask = keys.length - 1;
+            int slot = (int) ((key * 0x9E3779B97F4A7C15L) >>> shift);
+            int probes = 0;
+
+            while (used[slot]) {
+                if (keys[slot] == key) {
+                    counts[slot]++;
+                    totalCount++;
+                    return;
+                }
+
+                if (++probes > FREE_PROBES && ++chargedProbes > size + PROBE_SLACK) {
+                    moveToBoxed(keys, counts, used);
+                    increment(key);
+                    return;
+                }
+
+                slot = (slot + 1) & mask;
+            }
+
+            used[slot] = true;
+            keys[slot] = key;
+            counts[slot] = 1;
+            totalCount++;
+
+            if (++size > (keys.length >>> 1)) {
+                grow();
+            }
+        }
+
+        void putZeroIfAbsent(final long key) {
+            if (boxed != null) {
+                boxed.computeIfAbsent(key, k -> new int[1]);
+                return;
+            }
+
+            final int mask = keys.length - 1;
+            int slot = (int) ((key * 0x9E3779B97F4A7C15L) >>> shift);
+            int probes = 0;
+
+            while (used[slot]) {
+                if (keys[slot] == key) {
+                    return;
+                }
+
+                if (++probes > FREE_PROBES && ++chargedProbes > size + PROBE_SLACK) {
+                    moveToBoxed(keys, counts, used);
+                    boxed.computeIfAbsent(key, k -> new int[1]);
+                    return;
+                }
+
+                slot = (slot + 1) & mask;
+            }
+
+            used[slot] = true;
+            keys[slot] = key;
+            counts[slot] = 0;
+
+            if (++size > (keys.length >>> 1)) {
+                grow();
+            }
+        }
+
+        void incrementIfPresent(final long key) {
+            if (boxed != null) {
+                final int[] holder = boxed.get(key);
+
+                if (holder != null) {
+                    holder[0]++;
+                    totalCount++;
+                }
+
+                return;
+            }
+
+            if (size == 0) {
+                return;
+            }
+
+            final int mask = keys.length - 1;
+            int slot = (int) ((key * 0x9E3779B97F4A7C15L) >>> shift);
+            int probes = 0;
+
+            while (used[slot]) {
+                if (keys[slot] == key) {
+                    counts[slot]++;
+                    totalCount++;
+                    return;
+                }
+
+                if (++probes > FREE_PROBES && ++chargedProbes > size + PROBE_SLACK) {
+                    moveToBoxed(keys, counts, used);
+                    incrementIfPresent(key);
+                    return;
+                }
+
+                slot = (slot + 1) & mask;
+            }
+        }
+
+        boolean decrementIfPositive(final long key) {
+            if (totalCount == 0) {
+                return false;
+            }
+
+            if (boxed != null) {
+                final int[] holder = boxed.get(key);
+
+                if (holder != null && holder[0] > 0) {
+                    holder[0]--;
+                    totalCount--;
+                    return true;
+                }
+
+                return false;
+            }
+
+            final int mask = keys.length - 1;
+            int slot = (int) ((key * 0x9E3779B97F4A7C15L) >>> shift);
+            int probes = 0;
+
+            while (used[slot]) {
+                if (keys[slot] == key) {
+                    if (counts[slot] > 0) {
+                        counts[slot]--;
+                        totalCount--;
+                        return true;
+                    }
+
+                    return false;
+                }
+
+                if (++probes > FREE_PROBES && ++chargedProbes > size + PROBE_SLACK) {
+                    moveToBoxed(keys, counts, used);
+                    return decrementIfPositive(key);
+                }
+
+                slot = (slot + 1) & mask;
+            }
+
+            return false;
+        }
+
+        boolean decrementOrAbsent(final long key) {
+            if (boxed != null) {
+                final int[] holder = boxed.get(key);
+
+                if (holder == null) {
+                    return true;
+                }
+
+                if (holder[0] > 0) {
+                    holder[0]--;
+                    totalCount--;
+                    return true;
+                }
+
+                return false;
+            }
+
+            if (size == 0) {
+                return true;
+            }
+
+            final int mask = keys.length - 1;
+            int slot = (int) ((key * 0x9E3779B97F4A7C15L) >>> shift);
+            int probes = 0;
+
+            while (used[slot]) {
+                if (keys[slot] == key) {
+                    if (counts[slot] > 0) {
+                        counts[slot]--;
+                        totalCount--;
+                        return true;
+                    }
+
+                    return false;
+                }
+
+                if (++probes > FREE_PROBES && ++chargedProbes > size + PROBE_SLACK) {
+                    moveToBoxed(keys, counts, used);
+                    return decrementOrAbsent(key);
+                }
+
+                slot = (slot + 1) & mask;
+            }
+
+            return true;
+        }
+
+        private void grow() {
+            final long[] oldKeys = keys;
+            final int[] oldCounts = counts;
+            final boolean[] oldUsed = used;
+            final int bits = 65 - shift;
+
+            if (bits > MAX_BITS) {
+                moveToBoxed(oldKeys, oldCounts, oldUsed);
+                return;
+            }
+
+            allocate(bits);
+            final int mask = keys.length - 1;
+
+            for (int i = 0; i < oldKeys.length; i++) {
+                if (oldUsed[i]) {
+                    int slot = (int) ((oldKeys[i] * 0x9E3779B97F4A7C15L) >>> shift);
+                    int probes = 0;
+
+                    while (used[slot]) {
+                        if (++probes > FREE_PROBES && ++chargedProbes > size + PROBE_SLACK) {
+                            moveToBoxed(oldKeys, oldCounts, oldUsed);
+                            return;
+                        }
+
+                        slot = (slot + 1) & mask;
+                    }
+
+                    used[slot] = true;
+                    keys[slot] = oldKeys[i];
+                    counts[slot] = oldCounts[i];
+                }
+            }
+        }
+
+        private void moveToBoxed(final long[] oldKeys, final int[] oldCounts, final boolean[] oldUsed) {
+            boxed = N.newHashMap(size);
+
+            for (int i = 0; i < oldKeys.length; i++) {
+                if (oldUsed[i]) {
+                    boxed.put(oldKeys[i], new int[] { oldCounts[i] });
+                }
+            }
+
+            keys = null;
+            counts = null;
+            used = null;
+        }
     }
 }

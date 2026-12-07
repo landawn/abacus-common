@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -370,5 +371,34 @@ public class ByteArrayOutputStreamTest extends TestBase {
         // A valid write is unaffected.
         baos.write(buf, 1, 2);
         assertEquals(2, baos.size());
+    }
+
+    @Test
+    public void testZeroCapacityLazyAllocationAndGrowth() {
+        final ByteArrayOutputStream baos = new ByteArrayOutputStream(0);
+        assertSame(N.EMPTY_BYTE_ARRAY, baos.array());
+        assertEquals(0, baos.capacity());
+
+        final byte[] sample = { 1, 2, 3, 4 };
+        baos.write(sample, sample.length, 0);
+        assertSame(N.EMPTY_BYTE_ARRAY, baos.array());
+        assertEquals(0, baos.size());
+
+        baos.write((byte) 42);
+        assertEquals(1, baos.size());
+        assertTrue(baos.capacity() >= 32);
+        assertArrayEquals(new byte[] { 42 }, baos.toByteArray());
+    }
+
+    @Test
+    public void testWriteZeroLengthAtEndOffset() {
+        final ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        final byte[] data = "Hello".getBytes(StandardCharsets.UTF_8);
+        baos.write(data, 0, data.length);
+        baos.write(data, data.length, 0);
+
+        assertEquals(5, baos.size());
+        assertEquals("Hello", baos.toString());
+        assertThrows(IndexOutOfBoundsException.class, () -> baos.write(data, data.length + 1, 0));
     }
 }

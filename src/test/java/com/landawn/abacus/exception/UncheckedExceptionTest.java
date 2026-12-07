@@ -5,7 +5,15 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InvalidObjectException;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
+import java.sql.SQLException;
+import java.text.ParseException;
+import java.util.concurrent.ExecutionException;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -180,6 +188,68 @@ public class UncheckedExceptionTest extends TestBase {
         Throwable[] suppressedExceptions = exception.getSuppressed();
         Assertions.assertNotNull(suppressedExceptions);
         Assertions.assertEquals(0, suppressedExceptions.length);
+    }
+
+    private static byte[] serializeReplacingCause(final UncheckedException ex, final Throwable targetCause, final Throwable replacement) throws Exception {
+        final ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (ObjectOutputStream oos = new ObjectOutputStream(baos) {
+            {
+                enableReplaceObject(true);
+            }
+
+            @Override
+            protected Object replaceObject(final Object obj) {
+                return obj == targetCause ? replacement : obj;
+            }
+        }) {
+            oos.writeObject(ex);
+        }
+        return baos.toByteArray();
+    }
+
+    private static Object deserialize(final byte[] bytes) throws Exception {
+        try (ObjectInputStream ois = new ObjectInputStream(new ByteArrayInputStream(bytes))) {
+            return ois.readObject();
+        }
+    }
+
+    @Test
+    public void testDeserializationEnforcesCauseInvariantsAcrossUncheckedHierarchy() throws Exception {
+        final Throwable wrongCause = new RuntimeException("wrong-type");
+
+        final IOException ioCause = new IOException("io");
+        final SQLException sqlCause = new SQLException("sql");
+        final ExecutionException execCause = new ExecutionException("exec", new IOException("inner"));
+        final InterruptedException intCause = new InterruptedException("interrupted");
+        final ParseException parseCause = new ParseException("parse", 0);
+        final ReflectiveOperationException reflCause = new ReflectiveOperationException("refl");
+        final Exception genericCause = new Exception("generic");
+
+        final UncheckedException[] validInstances = { new UncheckedException(genericCause), new UncheckedIOException(ioCause),
+                new UncheckedSQLException(sqlCause), new UncheckedExecutionException(execCause), new UncheckedInterruptedException(intCause),
+                new UncheckedParseException(parseCause), new UncheckedReflectiveOperationException(reflCause) };
+        final Throwable[] causes = { genericCause, ioCause, sqlCause, execCause, intCause, parseCause, reflCause };
+
+        for (int i = 0; i < validInstances.length; i++) {
+            final UncheckedException ex = validInstances[i];
+            final Throwable cause = causes[i];
+
+            // Valid round-trip succeeds.
+            final UncheckedException restored = (UncheckedException) deserialize(serializeReplacingCause(ex, cause, cause));
+            assertEquals(ex.getClass(), restored.getClass());
+            assertNotNull(restored.getCause());
+            assertEquals(cause.getClass(), restored.getCause().getClass());
+
+            // Tampered null cause is rejected by readObject.
+            final byte[] nullCauseBytes = serializeReplacingCause(ex, cause, null);
+            assertThrows(InvalidObjectException.class, () -> deserialize(nullCauseBytes), ex.getClass().getSimpleName() + " null cause");
+
+            // Subclasses with narrowed getCause() reject wrong-typed causes.
+            if (ex.getClass() != UncheckedException.class) {
+                final byte[] wrongTypeBytes = serializeReplacingCause(ex, cause, wrongCause);
+                assertThrows(InvalidObjectException.class, () -> deserialize(wrongTypeBytes), ex.getClass().getSimpleName() + " wrong cause type");
+            }
+        }
     }
 
 }

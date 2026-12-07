@@ -40,10 +40,10 @@ import com.landawn.abacus.annotation.Beta;
  * {@code ImmutableSortedMap} can still resolve to {@link ImmutableMap#of(Object, Object)} and return
  * an unsorted map.</p>
  *
- * <p>This class provides several static factory methods for creating instances:
+ * <p>This class provides several static factory methods for creating instances:</p>
  * <ul>
  * <li>{@link #empty()} - returns an empty immutable sorted map</li>
- * <li>{@link #of(Comparable, Object)} - creates maps with specific key-value pairs</li>
+ * <li>{@link #of(Comparable, Object)} (and arity-overloads up to ten key-value pairs) - creates maps with specific key-value pairs</li>
  * <li>{@link #copyOf(Map)} - creates a defensive copy from another map</li>
  * <li>{@link #wrap(SortedMap)} - wraps an existing sorted map (changes to the underlying map will be reflected)</li>
  * </ul>
@@ -558,8 +558,8 @@ public class ImmutableSortedMap<K, V> extends ImmutableMap<K, V> implements Sort
 
     /**
      * Returns an ImmutableSortedMap containing the same mappings as the provided Map.
-     * If the provided Map is {@code null}, or is empty and not a {@link SortedMap}, an empty
-     * ImmutableSortedMap is returned.
+     * If the provided Map is {@code null}, empty and not a {@link SortedMap}, or an empty
+     * natural-order {@link SortedMap}, the shared empty ImmutableSortedMap is returned.
      * Otherwise, a new ImmutableSortedMap is created with the elements of the provided Map.
      *
      * <p>The copy is skipped only when {@code map} is an {@code ImmutableSortedMap} that already owns its
@@ -575,9 +575,9 @@ public class ImmutableSortedMap<K, V> extends ImmutableMap<K, V> implements Sort
      * ({@code copyOf(new TreeMap<>(view))}) when a small view of a large map must stop retaining it.</p>
      *
      * <p>If the source is a {@link SortedMap}, the returned map uses the same {@link Comparator}
-     * (or natural ordering) as the source, even when the source is empty. Empty non-sorted sources
-     * return the shared empty map. Otherwise, the entries are inserted into a new
-     * {@link TreeMap} using the natural ordering of the keys.</p>
+     * (or natural ordering) as the source, even when the source is empty. Empty non-sorted sources and
+     * empty natural-order {@code SortedMap} sources return the shared empty map. Otherwise, the entries
+     * are inserted into a new {@link TreeMap} using the natural ordering of the keys.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -595,7 +595,8 @@ public class ImmutableSortedMap<K, V> extends ImmutableMap<K, V> implements Sort
      * @return an {@code ImmutableSortedMap} containing the same mappings as the provided map, or the same
      *         instance if it is already an {@code ImmutableSortedMap} that owns its backing storage. The
      *         comparator of a {@code SortedMap} source is retained even when the source is empty; a
-     *         {@code null} or empty non-sorted source returns the shared empty instance.
+     *         {@code null} source, an empty non-sorted source, or an empty natural-order {@code SortedMap}
+     *         returns the shared empty instance.
      * @throws NullPointerException if the map contains a {@code null} key and natural ordering is used
      * @throws ClassCastException if the keys are not mutually comparable (when the source map is not a {@code SortedMap})
      * @see #wrap(SortedMap)
@@ -604,7 +605,7 @@ public class ImmutableSortedMap<K, V> extends ImmutableMap<K, V> implements Sort
         if (map instanceof ImmutableSortedMap && ((ImmutableSortedMap<K, V>) map).ownsBacking) {
             return (ImmutableSortedMap<K, V>) map;
         } else if (map instanceof SortedMap sortedMap) {
-            return new ImmutableSortedMap<>(new TreeMap<>(sortedMap), true);
+            return sortedMap.isEmpty() && sortedMap.comparator() == null ? empty() : new ImmutableSortedMap<>(new TreeMap<>(sortedMap), true);
         } else if (N.isEmpty(map)) {
             return empty();
         } else {
@@ -881,6 +882,45 @@ public class ImmutableSortedMap<K, V> extends ImmutableMap<K, V> implements Sort
         return sortedMap.firstKey();
     }
 
+    /**
+     * Returns a key-value mapping associated with the least key in this map, or {@code null} if the map is empty.
+     * The returned entry is an immutable snapshot and does not support {@link Map.Entry#setValue(Object)}.
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * ImmutableSortedMap<Integer, String> map = ImmutableSortedMap.of(3, "three", 1, "one", 2, "two");
+     * System.out.println(map.firstEntry());   // prints 1=one
+     * }</pre>
+     *
+     * @return an immutable entry with the least key, or {@code null} if this map is empty
+     */
+    @Override
+    public ImmutableEntry<K, V> firstEntry() {
+        final Map.Entry<K, V> entry = sortedMap.firstEntry();
+        // Delegate directly and snapshot into ImmutableEntry: avoids SequencedMap's iterator allocation and blocks
+        // setValue() leaks if wrap() holds a custom SortedMap whose firstEntry() returns a live mutable entry.
+        return entry == null ? null : (entry instanceof ImmutableEntry<K, V> ie ? ie : ImmutableEntry.copyOf(entry));
+    }
+
+    /**
+     * Returns a key-value mapping associated with the greatest key in this map, or {@code null} if the map is empty.
+     * The returned entry is an immutable snapshot and does not support {@link Map.Entry#setValue(Object)}.
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * ImmutableSortedMap<Integer, String> map = ImmutableSortedMap.of(3, "three", 1, "one", 2, "two");
+     * System.out.println(map.lastEntry());   // prints 3=three
+     * }</pre>
+     *
+     * @return an immutable entry with the greatest key, or {@code null} if this map is empty
+     */
+    @Override
+    public ImmutableEntry<K, V> lastEntry() {
+        final Map.Entry<K, V> entry = sortedMap.lastEntry();
+        // Avoids SequencedMap.lastEntry() default (which allocates reversed() + entrySet().iterator()) and blocks setValue() leaks.
+        return entry == null ? null : (entry instanceof ImmutableEntry<K, V> ie ? ie : ImmutableEntry.copyOf(entry));
+    }
+
     // Overrides SortedMap.pollFirstEntry(), whose default returns null on an EMPTY map instead of
     // throwing - the same silent no-op that AbstractImmutableMap.replaceAll() is overridden to block.
     // ImmutableNavigableMap already blocks it unconditionally; this brings ImmutableSortedMap in line.
@@ -910,6 +950,38 @@ public class ImmutableSortedMap<K, V> extends ImmutableMap<K, V> implements Sort
     @Deprecated
     @Override
     public Map.Entry<K, V> pollLastEntry() throws UnsupportedOperationException {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * This operation is not supported by this immutable map.
+     * Attempting to call this method will always throw an {@link UnsupportedOperationException}.
+     *
+     * @param k ignored
+     * @param v ignored
+     * @return never returns normally.
+     * @throws UnsupportedOperationException always, because this immutable map does not support mutation.
+     * @deprecated this immutable map does not support modification operations.
+     */
+    @Deprecated
+    @Override
+    public V putFirst(final K k, final V v) throws UnsupportedOperationException {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * This operation is not supported by this immutable map.
+     * Attempting to call this method will always throw an {@link UnsupportedOperationException}.
+     *
+     * @param k ignored
+     * @param v ignored
+     * @return never returns normally.
+     * @throws UnsupportedOperationException always, because this immutable map does not support mutation.
+     * @deprecated this immutable map does not support modification operations.
+     */
+    @Deprecated
+    @Override
+    public V putLast(final K k, final V v) throws UnsupportedOperationException {
         throw new UnsupportedOperationException();
     }
 

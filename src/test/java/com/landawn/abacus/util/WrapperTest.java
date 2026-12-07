@@ -254,5 +254,36 @@ public class WrapperTest extends TestBase {
         assertTrue(w.equals(w));
         assertEquals(3, w.hashCode());
         assertSame("abc", w.value());
+
+        assertThrows(IllegalArgumentException.class, () -> new Wrapper.AnyWrapper<>("abc", null, String::equalsIgnoreCase));
+        assertThrows(IllegalArgumentException.class, () -> new Wrapper.AnyWrapper<>("abc", String::length, null));
+        assertThrows(IllegalArgumentException.class, () -> new Wrapper.AnyWrapper<>("abc", String::length, String::equalsIgnoreCase, null));
+    }
+
+    @Test
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public void testAnyWrapperClassCastExceptionInEqualsAndFloatingPointArrays() {
+        final ToIntFunction rawHash = obj -> 1;
+        final BiPredicate stringOnlyEquals = (BiPredicate<String, String>) String::equals;
+        final Wrapper<String> strWrapper = Wrapper.of("abc", rawHash, stringOnlyEquals);
+        final Wrapper<Integer> intWrapper = Wrapper.of(123, rawHash, stringOnlyEquals);
+
+        assertFalse(strWrapper.equals(intWrapper));
+        assertFalse(intWrapper.equals(strWrapper));
+
+        final Wrapper<double[]> nanDoubles1 = Wrapper.of(new double[] { Double.NaN, 1.5 });
+        final Wrapper<double[]> nanDoubles2 = Wrapper.of(new double[] { Double.NaN, 1.5 });
+        assertEquals(nanDoubles1, nanDoubles2);
+        assertEquals(nanDoubles1.hashCode(), nanDoubles2.hashCode());
+
+        final Wrapper<double[]> posZero = Wrapper.of(new double[] { 0.0 });
+        final Wrapper<double[]> negZero = Wrapper.of(new double[] { -0.0 });
+        assertNotEquals(posZero, negZero);
+
+        final Wrapper<String[]> strArr = Wrapper.of(new String[] { "x", "y" });
+        final Wrapper<Object[]> objArr = Wrapper.of(new Object[] { "x", "y" });
+        assertEquals(strArr, objArr);
+        assertEquals(objArr, strArr);
+        assertEquals(strArr.hashCode(), objArr.hashCode());
     }
 }

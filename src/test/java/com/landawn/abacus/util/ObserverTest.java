@@ -2212,4 +2212,443 @@ public class ObserverTest extends TestBase {
             throw boom;
         }));
     }
+
+    @Test
+    public void testCustomSourceLimitZeroDropsDirectDispatcherItems() {
+        final Observer<Integer> custom = new Observer<>() {
+            @Override
+            public void observe(final java.util.function.Consumer<? super Integer> action, final java.util.function.Consumer<? super Exception> onError,
+                    final Runnable onComplete) {
+                beginSubscription(action, onError, onComplete);
+                dispatcher.append(new DispatcherBase<>(onError, onComplete) {
+                    @Override
+                    public void onNext(final Object param) {
+                        action.accept((Integer) param);
+                    }
+                });
+                startSubscriptionActions();
+                dispatcher.onNext(1);
+                dispatcher.onNext(2);
+                dispatcher.onComplete();
+            }
+        };
+
+        final List<Integer> received = new ArrayList<>();
+        final AtomicBoolean completed = new AtomicBoolean();
+        custom.limit(0).observe(received::add, Assertions::fail, () -> completed.set(true));
+
+        assertTrue(received.isEmpty());
+        assertTrue(completed.get());
+        Assertions.assertFalse(custom.hasMore);
+    }
+
+    @Test
+    public void testDebounceAndThrottleLastPreserveNullElements() throws Exception {
+        final List<String> debounced = collect(Observer.of(Arrays.asList("a", (String) null)).debounce(20, TimeUnit.MILLISECONDS));
+        assertEquals(Collections.singletonList(null), debounced);
+
+        final LinkedBlockingQueue<Holder<String>> queue = new LinkedBlockingQueue<>();
+        final List<String> throttled = new CopyOnWriteArrayList<>();
+        final CountDownLatch gotNull = new CountDownLatch(1);
+        final CountDownLatch done = new CountDownLatch(1);
+
+        Observer.of(queue).map(Holder::value).throttleLast(20, TimeUnit.MILLISECONDS).observe(x -> {
+            throttled.add(x);
+            gotNull.countDown();
+        }, e -> done.countDown(), done::countDown);
+
+        queue.offer(Holder.of(null));
+        assertTrue(gotNull.await(WAIT_SECONDS, TimeUnit.SECONDS));
+        Observer.complete(queue);
+        assertTrue(done.await(WAIT_SECONDS, TimeUnit.SECONDS));
+        assertEquals(Collections.singletonList(null), throttled);
+    }
+
+    @Test
+    public void testBufferOverloadsThenLimitZeroNeverPullUpstreamOrEmit() throws Exception {
+        final List<java.util.function.Function<Observer<Integer>, Observer<List<Integer>>>> buffers = Arrays.asList( //
+                o -> o.buffer(1, TimeUnit.DAYS), //
+                o -> o.buffer(1, TimeUnit.DAYS, 2), //
+                o -> o.buffer(1, 1, TimeUnit.DAYS), //
+                o -> o.buffer(1, 1, TimeUnit.DAYS, 2));
+
+        for (int i = 0; i < buffers.size(); i++) {
+            final AtomicInteger hasNextCalls = new AtomicInteger();
+            final AtomicInteger nextCalls = new AtomicInteger();
+            final Iterator<Integer> iterator = new Iterator<>() {
+                private int next = 0;
+
+                @Override
+                public boolean hasNext() {
+                    hasNextCalls.incrementAndGet();
+                    return true;
+                }
+
+                @Override
+                public Integer next() {
+                    nextCalls.incrementAndGet();
+                    return next++;
+                }
+            };
+
+            final List<List<Integer>> received = new CopyOnWriteArrayList<>();
+            final List<Exception> errors = new CopyOnWriteArrayList<>();
+            final CountDownLatch done = new CountDownLatch(1);
+
+            buffers.get(i).apply(Observer.of(iterator)).limit(0).observe(received::add, errors::add, done::countDown);
+
+            assertTrue(done.await(WAIT_SECONDS, TimeUnit.SECONDS), "overload #" + i + " must complete");
+            assertTrue(received.isEmpty(), "overload #" + i + " must emit nothing: " + received);
+            assertTrue(errors.isEmpty(), "overload #" + i + " must not fail: " + errors);
+            assertEquals(0, hasNextCalls.get(), "overload #" + i + " must not probe the upstream iterator");
+            assertEquals(0, nextCalls.get(), "overload #" + i + " must not pull upstream elements");
+        }
+
+        final LinkedBlockingQueue<Integer> queue = new LinkedBlockingQueue<>(Arrays.asList(1, 2, 3));
+        final List<List<Integer>> received = new CopyOnWriteArrayList<>();
+        final CountDownLatch done = new CountDownLatch(1);
+        Observer.of(queue).buffer(1, 1, TimeUnit.DAYS, 1).limit(0).observe(received::add, e -> Assertions.fail("Unexpected error: " + e), done::countDown);
+        assertTrue(done.await(WAIT_SECONDS, TimeUnit.SECONDS));
+        assertTrue(received.isEmpty());
+        assertEquals(Arrays.asList(1, 2, 3), new ArrayList<>(queue), "queued elements must not be drained");
+    }
+
+    @Test
+    public void testBufferThenLimitZeroSuppressesCountScheduledAndPendingDeliveries() throws Exception {
+        // Count-triggered delivery, then the scheduled delivery (fired once through the production event gate).
+        {
+            final PushSource<Integer> source = new PushSource<>();
+            final List<List<Integer>> received = new ArrayList<>();
+            final CountDownLatch done = new CountDownLatch(1);
+            source.buffer(1, TimeUnit.DAYS, 2).limit(0).observe(received::add, e -> Assertions.fail("Unexpected error: " + e), done::countDown);
+            source.push(1);
+            source.push(2);
+            source.push(3);
+            assertTrue(received.isEmpty(), "a full buffer must not pass limit(0)");
+            fireOperatorCallback(source, operatorNode(source, "emitPeriodically"), "emitPeriodically");
+            assertTrue(done.await(WAIT_SECONDS, TimeUnit.SECONDS));
+            assertTrue(received.isEmpty(), "a scheduled buffer must not pass limit(0): " + received);
+        }
+
+        // Pending partial buffer flushed on normal completion.
+        {
+            final PushSource<Integer> source = new PushSource<>();
+            final List<List<Integer>> received = new ArrayList<>();
+            final CountDownLatch done = new CountDownLatch(1);
+            source.buffer(1, TimeUnit.DAYS, 2).limit(0).observe(received::add, e -> Assertions.fail("Unexpected error: " + e), done::countDown);
+            source.push(1);
+            source.complete();
+            assertTrue(done.await(WAIT_SECONDS, TimeUnit.SECONDS));
+            assertTrue(received.isEmpty(), "the pending buffer must not pass limit(0): " + received);
+        }
+
+        // Sliding windows: count-triggered delivery, then the scheduled expiry of an active window.
+        {
+            final PushSource<Integer> source = new PushSource<>();
+            final List<List<Integer>> received = new ArrayList<>();
+            final CountDownLatch done = new CountDownLatch(1);
+            source.buffer(1, 1, TimeUnit.DAYS, 2).limit(0).observe(received::add, e -> Assertions.fail("Unexpected error: " + e), done::countDown);
+            source.push(1);
+            source.push(2);
+            assertTrue(received.isEmpty(), "a full window must not pass limit(0)");
+            final Object node = operatorNode(source, "emitWindow");
+            // Open the next window outside the event gate: a gated callback finishes the already-limited lifecycle.
+            invokeOperatorCallback(node, "startWindow");
+            source.push(3);
+            final List<?> window = (List<?>) ((List<?>) declaredField(node, "windows")).get(0);
+            assertEquals(Arrays.asList(3), window);
+            final java.util.concurrent.Future<?> realExpiry = (java.util.concurrent.Future<?>) ((java.util.Map<?, ?>) declaredField(node, "windowFutures"))
+                    .get(window);
+            if (realExpiry != null) {
+                realExpiry.cancel(false);
+            }
+            fireOperatorCallback(source, node, "emitWindow", window);
+            assertTrue(done.await(WAIT_SECONDS, TimeUnit.SECONDS));
+            assertTrue(received.isEmpty(), "an expired window must not pass limit(0): " + received);
+        }
+
+        // Sliding windows: active partial window flushed on normal completion.
+        {
+            final PushSource<Integer> source = new PushSource<>();
+            final List<List<Integer>> received = new ArrayList<>();
+            final CountDownLatch done = new CountDownLatch(1);
+            source.buffer(1, 1, TimeUnit.DAYS, 3).limit(0).observe(received::add, e -> Assertions.fail("Unexpected error: " + e), done::countDown);
+            source.push(1);
+            source.complete();
+            assertTrue(done.await(WAIT_SECONDS, TimeUnit.SECONDS));
+            assertTrue(received.isEmpty(), "a pending window must not pass limit(0): " + received);
+        }
+    }
+
+    /** A source that pushes items straight into the dispatcher chain, as a custom {@link Observer} subclass may. */
+    private static final class PushSource<T> extends Observer<T> {
+        @Override
+        public void observe(final java.util.function.Consumer<? super T> action, final java.util.function.Consumer<? super Exception> onError,
+                final Runnable onComplete) {
+            beginSubscription(action, onError, onComplete);
+            dispatcher.append(new DispatcherBase<>(onError, onComplete) {
+                @SuppressWarnings("unchecked")
+                @Override
+                public void onNext(final Object param) {
+                    action.accept((T) param);
+                }
+            });
+            startSubscriptionActions();
+        }
+
+        void push(final T value) {
+            dispatcher.onNext(value);
+        }
+
+        void complete() {
+            dispatcher.onComplete();
+        }
+    }
+
+    private static Object operatorNode(final Observer<?> owner, final String methodName) throws Exception {
+        final java.lang.reflect.Field downstream = Observer.Dispatcher.class.getDeclaredField("downDispatcher");
+        downstream.setAccessible(true);
+
+        for (Object node = owner.dispatcher; node != null; node = downstream.get(node)) {
+            for (final java.lang.reflect.Method method : node.getClass().getDeclaredMethods()) {
+                if (method.getName().equals(methodName)) {
+                    return node;
+                }
+            }
+        }
+
+        throw new AssertionError("Missing operator callback " + methodName);
+    }
+
+    private static Object declaredField(final Object target, final String name) throws Exception {
+        final java.lang.reflect.Field field = target.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(target);
+    }
+
+    // Runs a scheduled operator callback through the production event gate: no sleeps, no scheduler replacement.
+    private static void fireOperatorCallback(final Observer<?> owner, final Object node, final String methodName, final Object... arguments) throws Exception {
+        final java.lang.reflect.Method runEvent = Observer.class.getDeclaredMethod("runEvent", Runnable.class);
+        runEvent.setAccessible(true);
+
+        runEvent.invoke(owner, (Runnable) () -> invokeOperatorCallback(node, methodName, arguments));
+    }
+
+    private static void invokeOperatorCallback(final Object node, final String methodName, final Object... arguments) {
+        final java.lang.reflect.Method callback = Arrays.stream(node.getClass().getDeclaredMethods())
+                .filter(m -> m.getName().equals(methodName) && m.getParameterCount() == arguments.length)
+                .findFirst()
+                .orElseThrow();
+        callback.setAccessible(true);
+
+        try {
+            callback.invoke(node, arguments);
+        } catch (final java.lang.reflect.InvocationTargetException e) {
+            if (e.getCause() instanceof RuntimeException runtime) {
+                throw runtime;
+            }
+            throw new AssertionError(e.getCause());
+        } catch (final IllegalAccessException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    @Test
+    public void testTypedStageSubscriptionForwardingTerminalOnErrorRethrowAndThrottleFirstFailureStop() throws Exception {
+        // 1. TypedStage (after map) forwards subscription/cancellation actions to pipelineOwner so debounce/buffer work cleanly.
+        {
+            final PushSource<Integer> source = new PushSource<>();
+            final List<String> received = new CopyOnWriteArrayList<>();
+            final CountDownLatch done = new CountDownLatch(1);
+            source.map(i -> "v" + i).debounce(1, TimeUnit.DAYS).observe(received::add, Assertions::fail, done::countDown);
+            source.push(1);
+            source.push(2);
+            source.complete();
+            assertTrue(done.await(5, TimeUnit.SECONDS));
+            assertEquals(List.of("v2"), received);
+        }
+
+        // 2. debounce / throttleLast / timed buffer rethrow an exception thrown by terminal onError callback (terminalDelivered).
+        {
+            final PushSource<Integer> source = new PushSource<>();
+            final IllegalStateException callbackFailure = new IllegalStateException("downstream failed");
+            final IllegalArgumentException onErrorFailure = new IllegalArgumentException("onError rethrow");
+            source.debounce(1, TimeUnit.DAYS).observe(v -> {
+                throw callbackFailure;
+            }, err -> {
+                throw onErrorFailure;
+            });
+            source.push(7);
+            assertSame(onErrorFailure, Assertions.assertThrows(IllegalArgumentException.class, source::complete));
+        }
+
+        // 3. throttleFirst marks failed / isLimitReached() == true after downstream callback throws so upstream stops pulling.
+        {
+            final AtomicInteger upstreamPulls = new AtomicInteger();
+            final Iterator<Integer> countingIter = new Iterator<>() {
+                @Override
+                public boolean hasNext() {
+                    return upstreamPulls.get() < 100;
+                }
+
+                @Override
+                public Integer next() {
+                    return upstreamPulls.incrementAndGet();
+                }
+            };
+            final CountDownLatch errorLatch = new CountDownLatch(1);
+            Observer.of(countingIter).throttleFirst(1, TimeUnit.DAYS).observe(v -> {
+                throw new IllegalStateException("stop now");
+            }, err -> errorLatch.countDown());
+            assertTrue(errorLatch.await(5, TimeUnit.SECONDS));
+            assertEquals(1, upstreamPulls.get());
+        }
+    }
+
+    @Test
+    public void testDelaySynchronizesConcurrentFirstEmissionsAndDistinctClearsSetOnDirectTerminalSignals() throws Exception {
+        {
+            final PushSource<Integer> source = new PushSource<>();
+            final List<Integer> received = new CopyOnWriteArrayList<>();
+            final AtomicReference<Long> firstDeliveredAtNanos = new AtomicReference<>();
+            final CountDownLatch delivered = new CountDownLatch(2);
+            final long startNanos = System.nanoTime();
+
+            source.delay(120, TimeUnit.MILLISECONDS).observe(v -> {
+                firstDeliveredAtNanos.compareAndSet(null, System.nanoTime());
+                received.add(v);
+                delivered.countDown();
+            });
+
+            final Thread first = new Thread(() -> source.push(1));
+            final Thread second = new Thread(() -> {
+                N.sleepUninterruptibly(50, TimeUnit.MILLISECONDS);
+                source.push(2);
+            });
+            first.start();
+            second.start();
+
+            assertTrue(delivered.await(WAIT_SECONDS, TimeUnit.SECONDS));
+            final long totalElapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            first.join(5_000);
+            second.join(5_000);
+
+            assertTrue(TimeUnit.NANOSECONDS.toMillis(firstDeliveredAtNanos.get() - startNanos) >= 90);
+            assertTrue(totalElapsedMillis < 220, "second concurrent item should not sleep a second full delay: " + totalElapsedMillis + "ms");
+            assertEquals(2, received.size());
+            assertTrue(received.containsAll(List.of(1, 2)));
+        }
+
+        {
+            final PushSource<String> distinctComplete = new PushSource<>();
+            distinctComplete.distinct();
+            final Object distinctNode = distinctComplete.dispatcher.downDispatcher;
+            final List<String> received = new ArrayList<>();
+            distinctComplete.observe(received::add);
+            distinctComplete.push("a");
+            distinctComplete.push("a");
+            Assertions.assertNotNull(declaredField(distinctNode, "set"));
+            distinctComplete.complete();
+            Assertions.assertNull(declaredField(distinctNode, "set"));
+            assertEquals(List.of("a"), received);
+        }
+
+        {
+            final PushSource<String> distinctError = new PushSource<>();
+            distinctError.distinct();
+            final Object distinctNode = distinctError.dispatcher.downDispatcher;
+            final AtomicReference<Exception> seenError = new AtomicReference<>();
+            distinctError.observe(v -> {
+            }, seenError::set);
+            distinctError.push("x");
+            Assertions.assertNotNull(declaredField(distinctNode, "set"));
+            final IllegalStateException boom = new IllegalStateException("distinct error");
+            distinctError.dispatcher.onError(boom);
+            assertSame(boom, seenError.get());
+            Assertions.assertNull(declaredField(distinctNode, "set"));
+        }
+
+        {
+            final PushSource<String> distinctByComplete = new PushSource<>();
+            distinctByComplete.distinctBy(String::length);
+            final Object distinctByNode = distinctByComplete.dispatcher.downDispatcher;
+            final List<String> received = new ArrayList<>();
+            distinctByComplete.observe(received::add);
+            distinctByComplete.push("ab");
+            distinctByComplete.push("cd");
+            Assertions.assertNotNull(declaredField(distinctByNode, "set"));
+            distinctByComplete.complete();
+            Assertions.assertNull(declaredField(distinctByNode, "set"));
+            assertEquals(List.of("ab"), received);
+        }
+
+        {
+            final PushSource<String> distinctByError = new PushSource<>();
+            distinctByError.distinctBy(String::length);
+            final Object distinctByNode = distinctByError.dispatcher.downDispatcher;
+            final AtomicReference<Exception> seenError = new AtomicReference<>();
+            distinctByError.observe(v -> {
+            }, seenError::set);
+            distinctByError.push("ab");
+            Assertions.assertNotNull(declaredField(distinctByNode, "set"));
+            final IllegalStateException boom = new IllegalStateException("distinctBy error");
+            distinctByError.dispatcher.onError(boom);
+            assertSame(boom, seenError.get());
+            Assertions.assertNull(declaredField(distinctByNode, "set"));
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <E extends Throwable> void sneakyThrowChecked(final Throwable t) throws E {
+        throw (E) t;
+    }
+
+    @Test
+    public void testThrottleFirstRoutesSneakyCheckedExceptionToOnErrorAndRethrowsTerminalCheckedException() throws Exception {
+        final AtomicInteger pulls = new AtomicInteger();
+        final Iterator<Integer> iter = new Iterator<>() {
+            @Override
+            public boolean hasNext() {
+                return pulls.get() < 5;
+            }
+
+            @Override
+            public Integer next() {
+                return pulls.incrementAndGet();
+            }
+        };
+
+        final java.io.IOException checked = new java.io.IOException("sneaky-downstream");
+        final CountDownLatch errorLatch = new CountDownLatch(1);
+        final AtomicReference<Exception> observedError = new AtomicReference<>();
+        final AtomicBoolean completed = new AtomicBoolean();
+
+        Observer.of(iter).throttleFirst(1, TimeUnit.DAYS).observe(v -> sneakyThrowChecked(checked), err -> {
+            observedError.set(err);
+            errorLatch.countDown();
+        }, () -> completed.set(true));
+
+        assertTrue(errorLatch.await(WAIT_SECONDS, TimeUnit.SECONDS));
+        assertSame(checked, observedError.get());
+        Assertions.assertFalse(completed.get());
+        assertEquals(1, pulls.get());
+
+        // Direct sneaky checked exception from terminal onError propagates directly out of super.onError.
+        final PushSource<Integer> source = new PushSource<>();
+        final java.io.IOException terminalChecked = new java.io.IOException("sneaky-terminal");
+        source.throttleFirst(1, TimeUnit.DAYS).observe(v -> {
+            throw new IllegalStateException("item failed");
+        }, err -> sneakyThrowChecked(terminalChecked));
+
+        assertSame(terminalChecked, Assertions.assertThrows(java.io.IOException.class, () -> source.push(1)));
+
+        // Queued terminalSignal sneaky checked exception inside drain() is converted via ExceptionUtil.toRuntimeException.
+        final PushSource<Integer> queuedSource = new PushSource<>();
+        final java.io.IOException queuedChecked = new java.io.IOException("sneaky-queued-terminal");
+        queuedSource.throttleFirst(1, TimeUnit.DAYS)
+                .observe(v -> queuedSource.dispatcher.onError(new IllegalStateException("queued-err")), err -> sneakyThrowChecked(queuedChecked));
+
+        final RuntimeException wrapped = Assertions.assertThrows(RuntimeException.class, () -> queuedSource.push(1));
+        assertSame(queuedChecked, wrapped.getCause());
+    }
 }

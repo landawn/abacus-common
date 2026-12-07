@@ -722,4 +722,136 @@ public class JsonMappersTest extends TestBase {
         final Map<?, ?> m = JsonMappers.fromJson("{\"a\":1}", Map.class, (DeserializationConfig) null);
         assertEquals(1, m.get("a"));
     }
+
+    @Test
+    public void testNullElementsInFeatureVarargsThrowIllegalArgumentException() {
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> JsonMappers.toJson(new Person(), SerializationFeature.INDENT_OUTPUT, new SerializationFeature[] { null }));
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> JsonMappers.fromJson("{}", Person.class, DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, new DeserializationFeature[] { null }));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson("{}", new TypeReference<Person>() {
+        }, DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, new DeserializationFeature[] { null }));
+    }
+
+    @Test
+    public void testFromJsonNullClassTargetTypeDoesNotConsumeSourcesAndReportsTargetType() {
+        final byte[] bytes = "{\"name\":\"Ada\",\"age\":37}".getBytes(StandardCharsets.UTF_8);
+        final DeserializationConfig config = JsonMappers.createDeserializationConfig();
+        final JsonMappers.One wrapper = one();
+
+        final ByteArrayInputStream bais1 = new ByteArrayInputStream(bytes);
+        Assertions.assertEquals("'targetType' cannot be null",
+                Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson(bais1, (Class<?>) null)).getMessage());
+        Assertions.assertEquals(bytes.length, bais1.available());
+
+        final ByteArrayInputStream bais2 = new ByteArrayInputStream(bytes);
+        Assertions.assertEquals("'targetType' cannot be null",
+                Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson(bais2, (Class<?>) null, config)).getMessage());
+        Assertions.assertEquals(bytes.length, bais2.available());
+
+        final ByteArrayInputStream bais3 = new ByteArrayInputStream(bytes);
+        Assertions.assertEquals("'targetType' cannot be null",
+                Assertions.assertThrows(IllegalArgumentException.class, () -> wrapper.fromJson(bais3, (Class<?>) null)).getMessage());
+        Assertions.assertEquals(bytes.length, bais3.available());
+
+        // Empty DataInput previously threw wrapped EOFException when skipping UTF-8 BOM before checking targetType.
+        Assertions.assertEquals("'targetType' cannot be null",
+                Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson(dataInput(new byte[0]), (Class<?>) null)).getMessage());
+        Assertions.assertEquals("'targetType' cannot be null",
+                Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson(dataInput(new byte[0]), (Class<?>) null, config))
+                        .getMessage());
+        Assertions.assertEquals("'targetType' cannot be null",
+                Assertions.assertThrows(IllegalArgumentException.class, () -> wrapper.fromJson(dataInput(new byte[0]), (Class<?>) null)).getMessage());
+
+        Assertions.assertEquals("'targetType' cannot be null",
+                Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson(bytes, (Class<?>) null)).getMessage());
+        Assertions.assertEquals("'targetType' cannot be null",
+                Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson(bytes, 0, bytes.length, (Class<?>) null)).getMessage());
+        Assertions.assertEquals("'targetType' cannot be null",
+                Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson("{}", (Class<?>) null, config)).getMessage());
+        Assertions.assertEquals("'targetType' cannot be null",
+                Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson(new StringReader("{}"), (Class<?>) null)).getMessage());
+        Assertions.assertEquals("'targetType' cannot be null",
+                Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson(new StringReader("{}"), (Class<?>) null, config))
+                        .getMessage());
+        Assertions.assertEquals("'targetType' cannot be null",
+                Assertions.assertThrows(IllegalArgumentException.class, () -> wrapper.fromJson(bytes, (Class<?>) null)).getMessage());
+        Assertions.assertEquals("'targetType' cannot be null",
+                Assertions.assertThrows(IllegalArgumentException.class, () -> wrapper.fromJson(bytes, 0, bytes.length, (Class<?>) null)).getMessage());
+        Assertions.assertEquals("'targetType' cannot be null",
+                Assertions.assertThrows(IllegalArgumentException.class, () -> wrapper.fromJson("{}", (Class<?>) null)).getMessage());
+        Assertions.assertEquals("'targetType' cannot be null",
+                Assertions.assertThrows(IllegalArgumentException.class, () -> wrapper.fromJson(new StringReader("{}"), (Class<?>) null)).getMessage());
+    }
+
+    @Test
+    public void testNullOutputAndNullJsonArgumentsThrowIllegalArgumentException() {
+        final Person person = new Person("Ada", 37);
+        final SerializationConfig serConfig = JsonMappers.createSerializationConfig();
+        final DeserializationConfig deserConfig = JsonMappers.createDeserializationConfig();
+        final TypeReference<Person> typeRef = new TypeReference<>() {
+        };
+        final JsonMappers.One wrapper = one();
+
+        Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.toJson(person, (File) null));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.toJson(person, (File) null, serConfig));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.toJson(person, (java.io.OutputStream) null));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.toJson(person, (java.io.OutputStream) null, serConfig));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.toJson(person, (java.io.Writer) null));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.toJson(person, (java.io.Writer) null, serConfig));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.toJson(person, (DataOutput) null));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.toJson(person, (DataOutput) null, serConfig));
+
+        Assertions.assertThrows(IllegalArgumentException.class, () -> wrapper.toJson(person, (File) null));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> wrapper.toJson(person, (java.io.OutputStream) null));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> wrapper.toJson(person, (java.io.Writer) null));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> wrapper.toJson(person, (DataOutput) null));
+
+        Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson((byte[]) null, Person.class));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson((String) null, Person.class));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson((String) null, Person.class, deserConfig));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson((File) null, Person.class));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson((File) null, Person.class, deserConfig));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson((java.io.InputStream) null, Person.class));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson((java.io.InputStream) null, Person.class, deserConfig));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson((java.io.Reader) null, Person.class));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson((java.io.Reader) null, Person.class, deserConfig));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson((DataInput) null, Person.class));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson((DataInput) null, Person.class, deserConfig));
+
+        Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson((byte[]) null, typeRef));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson((String) null, typeRef));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson((String) null, typeRef, deserConfig));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson((File) null, typeRef));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson((File) null, typeRef, deserConfig));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson((java.io.InputStream) null, typeRef));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson((java.io.InputStream) null, typeRef, deserConfig));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson((java.io.Reader) null, typeRef));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson((java.io.Reader) null, typeRef, deserConfig));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson((DataInput) null, typeRef));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> JsonMappers.fromJson((DataInput) null, typeRef, deserConfig));
+    }
+
+    @Test
+    public void testAllFromJsonOverloadsHaveMayReturnNullAnnotation() {
+        int staticCount = 0;
+        for (final java.lang.reflect.Method method : JsonMappers.class.getDeclaredMethods()) {
+            if (!method.isSynthetic() && "fromJson".equals(method.getName())) {
+                staticCount++;
+                Assertions.assertTrue(method.isAnnotationPresent(com.landawn.abacus.annotation.MayReturnNull.class),
+                        () -> method.toGenericString() + " missing @MayReturnNull");
+            }
+        }
+        Assertions.assertEquals(30, staticCount);
+
+        int oneCount = 0;
+        for (final java.lang.reflect.Method method : JsonMappers.One.class.getDeclaredMethods()) {
+            if (!method.isSynthetic() && "fromJson".equals(method.getName())) {
+                oneCount++;
+                Assertions.assertTrue(method.isAnnotationPresent(com.landawn.abacus.annotation.MayReturnNull.class),
+                        () -> method.toGenericString() + " missing @MayReturnNull");
+            }
+        }
+        Assertions.assertEquals(16, oneCount);
+    }
 }

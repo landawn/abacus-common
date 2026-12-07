@@ -100,7 +100,7 @@ import com.landawn.abacus.util.stream.Stream;
  * {@code Dataset} instead provides a separate no-argument overload of each operation for the "all columns"
  * case. See the library's null/empty selection convention documentation for the rationale. A {@code Tuple2} or
  * {@code Tuple3} of column names is treated the same way: a {@code null} tuple throws
- * {@link IllegalArgumentException}.
+ * {@link IllegalArgumentException}.</p>
  *
  * <p><a id="bean-conversion"><b>Bean conversion:</b></a> bean conversions map selected columns to
  * matching properties. Unmatched columns are ignored by default, independently of selection collection
@@ -112,7 +112,6 @@ import com.landawn.abacus.util.stream.Stream;
  * and null uses the property type's default (null for references, the Java default for primitives).
  * Class-based conversion supports records, including nested records. Conversion failures propagate.
  * A supplied mutable root bean uses the same nested conversion rules, including construction of nested records.
- * Lazy typed streams snapshot their column selections and prefix mappings when created.
  * A collection-valued nested property (e.g. {@code devices.id} for a {@code List<Device> devices}) is replaced by a
  * new collection holding the row's element, even when the bean's constructor pre-initialises the field; only
  * {@code toMergedEntities} keeps an existing collection and appends to it. {@code toMergedEntities} compares ID
@@ -150,7 +149,7 @@ import com.landawn.abacus.util.stream.Stream;
  * in encounter order, so joins always produce a valid Dataset even when names such as {@code id_2}
  * already exist. Join overloads that place right rows into a new column require a non-null, non-empty,
  * unused column name and a non-null row type representing an Object array, Collection, Map, or bean;
- * these arguments are validated even when the join has no matching rows.
+ * these arguments are validated even when the join has no matching rows.</p>
  *
  * <p><b>Join row order:</b> {@code innerJoin} and {@code leftJoin} list, for each left row in order, its matching right
  * rows in right-row order ({@code leftJoin} keeps an unmatched left row in place, with {@code null} right columns).
@@ -168,12 +167,14 @@ import com.landawn.abacus.util.stream.Stream;
  * and {@code pivot} are compared with {@code Objects.equals} semantics, deeply for arrays. A {@code null} key
  * therefore matches a {@code null} key - unlike SQL, where {@code NULL} never equals {@code NULL} - so rows
  * whose join column is {@code null} on both sides do join, and every row with a {@code null} key lands in the
- * same group. With a {@code keyExtractor}, rows are grouped by the extracted key, but the result's key column(s)
+ * same group (with the exception of {@code pivot}: because {@link Sheet} does not permit {@code null} row or
+ * column keys, {@code pivot} rejects {@code null} values in either the key column or the pivot column with
+ * {@link IllegalArgumentException}). With a {@code keyExtractor}, rows are grouped by the extracted key, but the result's key column(s)
  * hold the original values of each group's first row, not the extracted key. A pivot result retains the first
  * original key for each row/column group. Its returned
  * {@link Sheet} uses standard Java key equality, so access an array-keyed result with those retained
  * key objects (available from its key views), or use {@link Wrapper#of(Object)} keys in the input
- * Dataset when content-based lookup is required on the resulting Sheet.
+ * Dataset when content-based lookup is required on the resulting Sheet.</p>
  *
  * <p><b>Cursor-relative access:</b> all one-coordinate cell methods operate on the row selected by
  * {@link #moveToRow(int)} and reported by {@link #currentRowIndex()}. This family includes
@@ -183,15 +184,14 @@ import com.landawn.abacus.util.stream.Stream;
  * not a row. Use the two-coordinate overloads such as {@link #get(int, int)},
  * {@link #isNull(int, int)}, and {@link #set(int, int, Object)} for stateless row-and-column access.
  * On a Dataset with no rows there is no current row, and every method in this family throws
- * {@link IndexOutOfBoundsException}.
+ * {@link IndexOutOfBoundsException}.</p>
  *
  * <p><a id="view-semantics"><b>View semantics:</b></a> accessors that return a collection or an accessor
  * object fall into four groups by what the returned object stays attached to. {@link Sheet} groups its views
- * differently (keyed, live structural and snapshot); note two differences: {@code Sheet}'s
+ * differently (keyed, live structural and snapshot); note one difference: {@code Sheet}'s
  * {@code rowValues}/{@code columnValues} re-resolve their <i>key</i> on every access, whereas the {@code getColumn}
- * views below latch onto the column they resolved at call time; and this Dataset's lazy sources are fail-fast,
- * whereas {@code Sheet}'s streams are not.</p>
- * <table border="1">
+ * views below latch onto the column they resolved at call time.</p>
+ * <table class="striped">
  *   <caption>What a returned collection or accessor stays attached to</caption>
  *   <tr><th>Group</th><th>Methods</th><th>Behaviour</th></tr>
  *   <tr>
@@ -199,9 +199,8 @@ import com.landawn.abacus.util.stream.Stream;
  *     <td>{@link #getColumn(String)}, {@link #getColumn(int)}, and the elements of {@link #columns()} and
  *         {@link #columnMap()}</td>
  *     <td>Attached to the column resolved at call time, whether it was named or indexed. Value changes to
- *         that column are visible. Removing the column detaches the view without invalidating it (but pulling a
- *         further element out of a {@link #columns()} stream after a structural change throws - see Lazy sources
- *         below). Moving the column keeps the view attached to the same column at its new position.
+ *         that column are visible. Removing the column detaches the view without invalidating it (but a {@link #columns()} stream must not be
+ *         consumed across a structural change - see Lazy sources below). Moving the column keeps the view attached to the same column at its new position.
  *         Use {@link #copyColumn(String)} for an independent copy.</td>
  *   </tr>
  *   <tr>
@@ -209,9 +208,10 @@ import com.landawn.abacus.util.stream.Stream;
  *     <td>{@link #getRow(int)}, {@link #row(int)}, {@link #slice(int, int)} and the other {@code slice}
  *         overloads, {@link #paginate(int)}</td>
  *     <td>Attached to a row <i>position</i>. Adding, removing or reordering rows changes what {@code getRow}
- *         refers to (and can put it out of range); it invalidates {@code row} accessors, {@code slice} and
- *         {@code paginate} views ({@link java.util.ConcurrentModificationException}). Cell edits and cursor
- *         movement do not invalidate {@code row} accessors. Structural column changes (including renaming)
+ *         refers to (and can put it out of range); it invalidates {@code slice} views and the pages already
+ *         returned by {@code paginate} (they throw {@link java.util.ConcurrentModificationException}), and {@code row}
+ *         accessors and the {@code Paginated} view itself, which must not be used afterwards (not checked). Cell
+ *         edits and cursor movement do not invalidate {@code row} accessors. Structural column changes (including renaming)
  *         also invalidate {@code row} accessors. They change the length/index meanings of {@code getRow}.</td>
  *   </tr>
  *   <tr>
@@ -233,13 +233,15 @@ import com.landawn.abacus.util.stream.Stream;
  * <i>names</i>, but each value in it is a column view, so it keeps reporting a column this Dataset has since
  * dropped.</p>
  * <p>Lazy sources - the {@code stream} and {@code iterator} families, {@link #columns()}, {@code split},
- * {@code paginate}, {@code rollup} and {@code cube} - are fail-fast (including counts and traversal checks on invalidated slices) on <i>structural</i> modification: adding, removing or reordering rows or columns, or renaming a
- * column, invalidates any that are already outstanding. Writing a cell value does not; a plain
+ * {@code paginate}, {@code rollup} and {@code cube} - read this Dataset as they are consumed. This Dataset must not be
+ * <i>structurally</i> modified (adding, removing or reordering rows or columns, or renaming a column) while any of them is
+ * outstanding: that is not checked and may produce unexpected behavior or results (only a lazy source over a slice
+ * invalidated by its parent throws {@link java.util.ConcurrentModificationException}). Writing a cell value is not a
+ * structural modification; a plain
  * {@code set(...)}, {@code updateAll(...)} or {@code replaceIf(...)} leaves every live stream and iterator
  * valid, and the new value is simply observed. A mutator that turns out to change nothing - {@code removeRowsAt()}
  * with no index, {@code removeRows(i, i)}, a {@code sortBy} that finds the rows already in order, a
- * {@code moveColumn}/{@code swapColumns} onto a column's own position - is not a structural modification either
- * and leaves outstanding lazy sources valid.</p>
+ * {@code moveColumn}/{@code swapColumns} onto a column's own position - is not a structural modification either.</p>
  *
  * <p><b>Filtering:</b> the {@code filter} family evaluates rows eagerly in encounter order, stopping
  * after the requested maximum number of matches (if supplied). It returns independent row and column
@@ -269,23 +271,26 @@ import com.landawn.abacus.util.stream.Stream;
  * detected (so is one that returns the backing array), and the key is then the row's selected values compared by
  * content, exactly as with {@link Fn#identity()}.</p>
  *
- * <p>No callback may structurally modify this Dataset (add, remove, move, swap or sort rows or columns, or rename a
- * column). {@code forEach}, the lazy sources, the column-building methods ({@code addColumn}, {@code combineColumns},
- * {@code divideColumn}), the in-place update family ({@code updateColumn(s)}, {@code updateRow(s)}, {@code updateAll},
- * {@code replaceIf}; cells written before the modification keep their new values),
- * {@code removeDuplicateRowsBy}/{@code distinctBy} with a {@code keyExtractor} and {@code sortBy}/{@code parallelSortBy}
- * with a {@code comparator} or {@code keyExtractor} detect it and
- * throw {@link java.util.ConcurrentModificationException}; anywhere else (the {@code filter}
- * family, the key extractors and mappers of the grouping and mapping methods) the outcome is undefined, typically an
- * {@link IndexOutOfBoundsException}. Writing cell values from a callback is allowed.</p>
+ * <p><a id="no-modification-during-calls"><b>No modification during a call:</b></a> a {@code Dataset} (and its
+ * default {@link RowDataset} implementation) is not thread-safe, and an instance must not be modified while one of its
+ * instance methods is executing on it - neither re-entrantly from a callback passed to that method nor concurrently
+ * from another thread - nor structurally modified (adding, removing, moving, swapping, or sorting rows or columns, or
+ * renaming a column) while a lazy stream, iterator, {@link #row(int)} accessor or {@code Paginated} view obtained
+ * from it is still in use. Input collections, iterables, or maps passed to its methods are not defensively snapshotted
+ * and must not be modified during the call or while a returned lazy stream/view is traversed. None of this is
+ * checked: otherwise, unexpected behavior or results may happen (corrupted state, skipped or duplicated rows, or
+ * runtime exceptions). The only modifications still detected are a structural row change in the parent of a slice,
+ * which invalidates the slice, and adding, removing or moving a column while {@link #columnNames()} is traversed;
+ * both throw {@link java.util.ConcurrentModificationException}. The one exception to the rule is writing cell values
+ * from a callback (see <a href="#in-place-updates">In-place updates</a>), which is allowed.</p>
  *
  * <p><a id="properties-propagation"><b>Properties propagation:</b></a> the metadata map returned by
  * {@link #getProperties()} is carried into a derived Dataset only when that result is still <i>this</i> table:
  * a row-wise selection or a subset of these columns. {@link #copy()} and its overloads, {@link #slice(int, int)}
  * and its overloads, {@link #split(int)}, {@link #splitToList(int)}, {@link #paginate(int)}, the {@code filter},
  * {@code distinct}/{@code distinctBy} and {@code topBy} families all keep the properties. Operations that build a
- * new column set ({@code groupBy}, {@code rollup}, {@code cube}, {@code pivot}, {@code mapColumn(s)},
- * {@code flatMapColumn(s)}) and operations that combine two Datasets ({@code union}, {@code unionAll},
+ * new column set ({@code groupBy}, {@code mapColumn(s)}, {@code flatMapColumn(s)}, and the Datasets emitted by
+ * {@code rollup} and {@code cube}) and operations that combine two Datasets ({@code union}, {@code unionAll},
  * {@code intersect}/{@code intersectAll}, {@code except}/{@code exceptAll}, {@code semiJoin}/{@code antiJoin},
  * every {@code *Join}, {@code cartesianProduct}) return a Dataset with no properties. The in-place mutators
  * {@link #append(Dataset)}, {@link #prepend(Dataset)} and the {@code merge} family instead <i>merge</i> the other
@@ -318,7 +323,7 @@ import com.landawn.abacus.util.stream.Stream;
  * {@link #copy()} can be used when each thread needs independent storage.</p>
  *
  * <p><b>{@code Dataset} vs. {@code Sheet}:</b> both are tabular, but they are addressed and typed differently:</p>
- * <table border="1">
+ * <table class="striped">
  *   <caption>Choosing between Dataset and Sheet</caption>
  *   <tr>
  *     <th>Type</th>
@@ -356,7 +361,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Returns an immutable empty Dataset.
-     * <br />
+     * <br>
      * This method provides a convenient way to obtain an empty Dataset instance for initialization,
      * comparison purposes, or as a default value. The returned Dataset contains no rows or columns
      * and is immutable, meaning it cannot be modified.
@@ -381,7 +386,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a new Dataset with the specified column names and rows.
-     * <br />
+     * <br>
      * The Dataset is constructed in a row-oriented manner where each element array represents
      * a complete row of data. The order of elements in each row must correspond to the order
      * of column names. This method is useful when data is naturally organized by rows, such as
@@ -415,7 +420,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a new Dataset with the specified column names and rows.
-     * <br />
+     * <br>
      * The Dataset is a data structure that stores data in a tabular format, similar to a table in a database.
      * Each item in the {@code columnNames} collection represents a column in the Dataset.
      * The {@code rows} parameter is a collection of collections where each sub-collection represents a row in the Dataset.
@@ -444,7 +449,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a new Dataset with the specified column names and columns.
-     * <br />
+     * <br>
      * The Dataset is a data structure that stores data in a tabular format, similar to a table in a database.
      * Each item in the {@code columnNames} collection represents a column in the Dataset.
      * The {@code columns} parameter is a two-dimensional array where each subarray represents a column in the Dataset.
@@ -471,34 +476,41 @@ public sealed interface Dataset permits RowDataset {
     static Dataset columns(final Collection<String> columnNames, final Object[][] columns) throws IllegalArgumentException {
         N.checkArgNotNull(columnNames, cs.columnNames);
 
-        if (columnNames.size() != N.len(columns)) {
+        final List<String> columnNameList = N.newArrayList(columnNames);
+        final int columnCount = columnNameList.size();
+        final int columnsLen = N.len(columns);
+
+        if (columnCount != columnsLen) {
             throw new IllegalArgumentException(
-                    "The length of 'columnNames'(" + columnNames.size() + ") is not equal to the number of sub-arrays in 'columns'(" + N.len(columns) + ").");
+                    "The length of 'columnNames'(" + columnCount + ") is not equal to the number of sub-arrays in 'columns'(" + columnsLen + ").");
         }
 
-        final int columnCount = columnNames.size();
-        final List<String> columnNameList = N.newArrayList(columnNames);
-        final List<List<Object>> columnList = new ArrayList<>(columnCount);
-
-        if (columns != null) {
+        if (columnsLen > 0) {
             // A null column is rejected by position. It used to be measured as length 0, so a null FIRST
             // column silently produced a Dataset with zero rows, and a null later column was reported as a
             // length mismatch that blamed the wrong sub-array.
-            final int rowCount = columns.length == 0 ? 0 : checkColumn(columns[0], 0).length;
+            final int rowCount = checkColumn(columns[0], 0).length;
 
-            for (int i = 0; i < columns.length; i++) {
+            for (int i = 1; i < columnsLen; i++) {
                 final Object[] column = checkColumn(columns[i], i);
 
                 if (column.length != rowCount) {
                     throw new IllegalArgumentException(
                             "columns[" + i + "] has length " + column.length + ", but the first column (columns[0]) has length " + rowCount);
                 }
-
-                // Use a modifiable list (N.toList copies into an ArrayList) so the resulting Dataset
-                // supports row mutation (addRow/removeRow/...). Array.asList returns a fixed-size,
-                // array-backed list which throws UnsupportedOperationException on structural changes.
-                columnList.add(N.toList(column));
             }
+        }
+
+        N.checkArgument(!N.anyEmpty(columnNameList), "Empty column name found in: {}", columnNameList);
+        N.checkArgument(!N.containsDuplicates(columnNameList), "Duplicated column names found in: {}", columnNameList);
+
+        final List<List<Object>> columnList = new ArrayList<>(columnCount);
+
+        for (int i = 0; i < columnsLen; i++) {
+            // Use a modifiable list (N.toList copies into an ArrayList) so the resulting Dataset
+            // supports row mutation (addRow/removeRow/...). Array.asList returns a fixed-size,
+            // array-backed list which throws UnsupportedOperationException on structural changes.
+            columnList.add(N.toList(columns[i]));
         }
 
         return new RowDataset(columnNameList, columnList, null, true);
@@ -540,7 +552,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a new Dataset with the specified column names and columns.
-     * <br />
+     * <br>
      * The Dataset is a data structure that stores data in a tabular format, similar to a table in a database.
      * Each item in the {@code columnNames} collection represents a column in the Dataset.
      * The {@code columns} parameter is a collection of collections where each sub-collection represents a column in the Dataset.
@@ -566,33 +578,42 @@ public sealed interface Dataset permits RowDataset {
     static Dataset columns(final Collection<String> columnNames, final Collection<? extends Collection<?>> columns) throws IllegalArgumentException {
         N.checkArgNotNull(columnNames, cs.columnNames);
 
-        if (columnNames.size() != N.size(columns)) {
-            throw new IllegalArgumentException("The length of 'columnNames'(" + columnNames.size()
-                    + ") is not equal to the number of sub-collections in 'columns'(" + N.size(columns) + ").");
+        final List<String> columnNameList = N.newArrayList(columnNames);
+        final int columnCount = columnNameList.size();
+        final int columnsSize = N.size(columns);
+
+        if (columnCount != columnsSize) {
+            throw new IllegalArgumentException(
+                    "The length of 'columnNames'(" + columnCount + ") is not equal to the number of sub-collections in 'columns'(" + columnsSize + ").");
         }
 
-        final int columnCount = columnNames.size();
-        final List<String> columnNameList = N.newArrayList(columnNames);
-        final List<List<Object>> columnList = new ArrayList<>(columnCount);
-
-        if (columns != null) {
+        if (columnsSize > 0) {
             // See columns(Collection, Object[][]): a null column is rejected by position instead of being
             // measured as size 0.
             int rowCount = 0;
             int i = 0;
 
             for (final Collection<?> column : columns) {
-                final Collection<?> checked = checkColumn(column, i);
+                final int colSize = checkColumn(column, i).size();
 
                 if (i == 0) {
-                    rowCount = checked.size();
-                } else if (checked.size() != rowCount) {
-                    throw new IllegalArgumentException(
-                            "columns[" + i + "] has size " + checked.size() + ", but the first column (columns[0]) has size " + rowCount);
+                    rowCount = colSize;
+                } else if (colSize != rowCount) {
+                    throw new IllegalArgumentException("columns[" + i + "] has size " + colSize + ", but the first column (columns[0]) has size " + rowCount);
                 }
 
-                columnList.add(N.newArrayList(checked));
                 i++;
+            }
+        }
+
+        N.checkArgument(!N.anyEmpty(columnNameList), "Empty column name found in: {}", columnNameList);
+        N.checkArgument(!N.containsDuplicates(columnNameList), "Duplicated column names found in: {}", columnNameList);
+
+        final List<List<Object>> columnList = new ArrayList<>(columnCount);
+
+        if (columnsSize > 0) {
+            for (final Collection<?> column : columns) {
+                columnList.add(N.newArrayList(column));
             }
         }
 
@@ -601,7 +622,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Returns an unmodifiable, <i>live</i> list of the column names in this Dataset.
-     * <br />
+     * <br>
      * The order of the column names in the list reflects the order of the columns in the Dataset.
      * The list cannot be modified through itself, but it is a view, not a snapshot: it reflects later column
      * additions, removals, moves and renames. Traversing it (an iterator, a for-each loop, a stream,
@@ -617,6 +638,7 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * @return an unmodifiable live view of the column names
+     * @throws ConcurrentModificationException if this Dataset is a slice invalidated by a structural row change in its parent
      */
     ImmutableList<String> columnNames();
 
@@ -630,12 +652,13 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * @return the count of columns
+     * @throws ConcurrentModificationException if this Dataset is a slice invalidated by a structural row change in its parent
      */
     int columnCount();
 
     /**
      * Returns the column name at the specified index.
-     * <br />
+     * <br>
      * Column indices are zero-based.
      *
      * <p><b>Usage Examples:</b></p>
@@ -647,6 +670,7 @@ public sealed interface Dataset permits RowDataset {
      * @param columnIndex the zero-based index of the column
      * @return the name of the column at the specified index
      * @throws IndexOutOfBoundsException if columnIndex is negative or &gt;= columnCount()
+     * @throws ConcurrentModificationException if this Dataset is a slice invalidated by a structural row change in its parent
      */
     String getColumnName(int columnIndex) throws IndexOutOfBoundsException;
 
@@ -839,7 +863,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Repositions multiple columns within the {@code Dataset} to a specified index.
-     * <br />
+     * <br>
      * The relative order of the given columns is preserved in the move.
      *
      * <p><b>Usage Examples:</b></p>
@@ -895,7 +919,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Repositions a contiguous block of rows within the {@code Dataset} to a new index.
-     * <br />
+     * <br>
      * The block is defined by the range from {@code fromRowIndex} (inclusive) to {@code toRowIndex} (exclusive),
      * and the relative order of rows within the block is preserved.
      *
@@ -933,7 +957,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the value at the specified row and column index in the Dataset.
-     * <br />
+     * <br>
      * There is NO underlying auto-conversion from column value to target type: {@code T}.
      * So the column values must be the type which is assignable to target type.
      *
@@ -946,9 +970,10 @@ public sealed interface Dataset permits RowDataset {
      * @param <T> the type of the value to be returned.
      * @param rowIndex the index of the row.
      * @param columnIndex the index of the column.
-     * @return the value at the specified row and column index.
+     * @return the value at the specified row and column index, or {@code null} if the cell holds {@code null}.
      * @throws IndexOutOfBoundsException if the specified row or column index is out of bounds.
      */
+    @MayReturnNull
     <T> T get(int rowIndex, int columnIndex) throws IndexOutOfBoundsException;
 
     /**
@@ -986,10 +1011,10 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the value at the specified column index in the Dataset for the current row.
-     * <br />
+     * <br>
      * There is NO underlying auto-conversion from column value to target type: {@code T}.
      * So the column values must be the type which is assignable to target type.
-     * <br />
+     * <br>
      * <b>Note:</b> this is a <i>cursor-relative</i> accessor that reads from the <i>current row</i>
      * (see {@link #currentRowIndex()}), <b>not</b> a stateless positional lookup like {@code Map.get}/{@code List.get}.
      * A newly created non-empty Dataset starts at row 0; use {@link #moveToRow(int)} to select another row. Prefer the stateless {@link #get(int, int)} when the row index is known.
@@ -1003,23 +1028,24 @@ public sealed interface Dataset permits RowDataset {
      *
      * @param <T> the type of the value to be returned.
      * @param columnIndex the index of the column.
-     * @return the value at the specified column index.
+     * @return the value at the specified column index for the current row, or {@code null} if the cell holds {@code null}.
      * @throws IndexOutOfBoundsException if the specified column index is out of bounds, or if this Dataset has
      *         no rows (there is no current row).
      * @see #get(int, int)
      * @see #moveToRow(int)
      * @see #currentRowIndex()
      */
+    @MayReturnNull
     <T> T get(int columnIndex) throws IndexOutOfBoundsException;
 
     /**
      * Retrieves the value at the specified column in the Dataset for the current row.
-     * <br />
+     * <br>
      * <b>Note:</b> cursor-relative accessor — reads from the <i>current row</i> (see {@link #currentRowIndex()}), <b>not</b> a stateless positional lookup like {@code List.get}/{@code Map.get}. A newly created non-empty Dataset starts at row 0; use {@link #moveToRow(int)} to select another row. Prefer the stateless {@link #get(int, int)} when the row index is known.
-     * <br />
+     * <br>
      * There is NO underlying auto-conversion from column value to target type: {@code T}.
      * So the column values must be the type which is assignable to target type.
-     * <br />
+     * <br>
      * Using {@code get(int)} for better performance.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1031,22 +1057,23 @@ public sealed interface Dataset permits RowDataset {
      *
      * @param <T> the type of the value to be returned.
      * @param columnName the name of the column.
-     * @return the value at the specified column.
+     * @return the value at the specified column for the current row, or {@code null} if the cell holds {@code null}.
      * @throws IllegalArgumentException if the specified column name does not exist in the Dataset.
      * @throws IndexOutOfBoundsException if this Dataset has no rows (there is no current row).
      * @see #get(int)
      */
+    @MayReturnNull
     <T> T get(String columnName) throws IllegalArgumentException, IndexOutOfBoundsException;
 
     /**
      * Retrieves the boolean value at the specified column index in the Dataset for the current row.
-     * <br />
+     * <br>
      * <b>Note:</b> cursor-relative accessor — reads from the <i>current row</i> (see {@link #currentRowIndex()}), <b>not</b> a stateless positional lookup like {@code List.get}/{@code Map.get}. A newly created non-empty Dataset starts at row 0; use {@link #moveToRow(int)} to select another row. Prefer the stateless {@link #get(int, int)} when the row index is known.
-     * <br />
+     * <br>
      * No conversion is performed: the stored value is cast to {@code Boolean}, so a value of any other type
      * raises {@link ClassCastException}.
-     * <br />
-     * Returns default value (false) if the property is {@code null}.
+     * <br>
+     * Returns {@code false} if the cell is {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1064,14 +1091,14 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the boolean value at the specified column in the Dataset for the current row.
-     * <br />
+     * <br>
      * <b>Note:</b> cursor-relative accessor — reads from the <i>current row</i> (see {@link #currentRowIndex()}), <b>not</b> a stateless positional lookup like {@code List.get}/{@code Map.get}. A newly created non-empty Dataset starts at row 0; use {@link #moveToRow(int)} to select another row. Prefer the stateless {@link #get(int, int)} when the row index is known.
-     * <br />
+     * <br>
      * No conversion is performed: the stored value is cast to {@code Boolean}, so a value of any other type
      * raises {@link ClassCastException}.
-     * <br />
-     * Returns default value (false) if the property is {@code null}.
-     * <br />
+     * <br>
+     * Returns {@code false} if the cell is {@code null}.
+     * <br>
      * Using {@code getBoolean(int)} for better performance.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1092,13 +1119,13 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the char value at the specified column index in the Dataset for the current row.
-     * <br />
+     * <br>
      * <b>Note:</b> cursor-relative accessor — reads from the <i>current row</i> (see {@link #currentRowIndex()}), <b>not</b> a stateless positional lookup like {@code List.get}/{@code Map.get}. A newly created non-empty Dataset starts at row 0; use {@link #moveToRow(int)} to select another row. Prefer the stateless {@link #get(int, int)} when the row index is known.
-     * <br />
+     * <br>
      * No conversion is performed: the stored value is cast to {@code Character}, so a value of any other type
      * raises {@link ClassCastException}.
-     * <br />
-     * Returns default value (0) if the property is {@code null}.
+     * <br>
+     * Returns {@code '\0'} if the cell is {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1116,14 +1143,14 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the char value at the specified column in the Dataset for the current row.
-     * <br />
+     * <br>
      * <b>Note:</b> cursor-relative accessor — reads from the <i>current row</i> (see {@link #currentRowIndex()}), <b>not</b> a stateless positional lookup like {@code List.get}/{@code Map.get}. A newly created non-empty Dataset starts at row 0; use {@link #moveToRow(int)} to select another row. Prefer the stateless {@link #get(int, int)} when the row index is known.
-     * <br />
+     * <br>
      * No conversion is performed: the stored value is cast to {@code Character}, so a value of any other type
      * raises {@link ClassCastException}.
-     * <br />
-     * Returns default value (0) if the property is {@code null}.
-     * <br />
+     * <br>
+     * Returns {@code '\0'} if the cell is {@code null}.
+     * <br>
      * Using {@code getChar(int)} for better performance.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1144,9 +1171,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the byte value at the specified column index in the Dataset for the current row.
-     * <br />
+     * <br>
      * <b>Note:</b> cursor-relative accessor — reads from the <i>current row</i> (see {@link #currentRowIndex()}), <b>not</b> a stateless positional lookup like {@code List.get}/{@code Map.get}. A newly created non-empty Dataset starts at row 0; use {@link #moveToRow(int)} to select another row. Prefer the stateless {@link #get(int, int)} when the row index is known.
-     * <br />
+     * <br>
      * The column value must be a {@link Number}; it is narrowed with {@code Number.byteValue()}, so a value
      * outside {@code byte}'s range is converted <i>silently</i>, following Java's narrowing primitive
      * conversion: an integral value has its high-order bits discarded, a floating-point one saturates at
@@ -1154,8 +1181,8 @@ public sealed interface Dataset permits RowDataset {
      * {@code getByte} on an {@code Integer} of 300 returns 44, and on {@code 1.0e30} returns {@code -1}
      * (the low byte of {@code Integer.MAX_VALUE}). Use {@link #get(int, int)} to read the stored value unchanged, or
      * {@link #convertColumn(String, Class)} for a range-checked conversion; fractional narrowing can truncate.
-     * <br />
-     * Returns default value (0) if the property is {@code null}.
+     * <br>
+     * Returns {@code 0} if the cell is {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1173,9 +1200,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the byte value at the specified column in the Dataset for the current row.
-     * <br />
+     * <br>
      * <b>Note:</b> cursor-relative accessor — reads from the <i>current row</i> (see {@link #currentRowIndex()}), <b>not</b> a stateless positional lookup like {@code List.get}/{@code Map.get}. A newly created non-empty Dataset starts at row 0; use {@link #moveToRow(int)} to select another row. Prefer the stateless {@link #get(int, int)} when the row index is known.
-     * <br />
+     * <br>
      * The column value must be a {@link Number}; it is narrowed with {@code Number.byteValue()}, so a value
      * outside {@code byte}'s range is converted <i>silently</i>, following Java's narrowing primitive
      * conversion: an integral value has its high-order bits discarded, a floating-point one saturates at
@@ -1183,9 +1210,9 @@ public sealed interface Dataset permits RowDataset {
      * {@code getByte} on an {@code Integer} of 300 returns 44, and on {@code 1.0e30} returns {@code -1}
      * (the low byte of {@code Integer.MAX_VALUE}). Use {@link #get(int, int)} to read the stored value unchanged, or
      * {@link #convertColumn(String, Class)} for a range-checked conversion; fractional narrowing can truncate.
-     * <br />
-     * Returns default value (0) if the property is {@code null}.
-     * <br />
+     * <br>
+     * Returns {@code 0} if the cell is {@code null}.
+     * <br>
      * Using {@code getByte(int)} for better performance.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1206,9 +1233,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the short value at the specified column index in the Dataset for the current row.
-     * <br />
+     * <br>
      * <b>Note:</b> cursor-relative accessor — reads from the <i>current row</i> (see {@link #currentRowIndex()}), <b>not</b> a stateless positional lookup like {@code List.get}/{@code Map.get}. A newly created non-empty Dataset starts at row 0; use {@link #moveToRow(int)} to select another row. Prefer the stateless {@link #get(int, int)} when the row index is known.
-     * <br />
+     * <br>
      * The column value must be a {@link Number}; it is narrowed with {@code Number.shortValue()}, so a value
      * outside {@code short}'s range is converted <i>silently</i>, following Java's narrowing primitive
      * conversion: an integral value has its high-order bits discarded, a floating-point one saturates at
@@ -1216,8 +1243,8 @@ public sealed interface Dataset permits RowDataset {
      * {@code getShort} on an {@code Integer} of 70000 returns 4464, and on {@code 1.0e30} returns {@code -1}
      * (the low 16 bits of {@code Integer.MAX_VALUE}). Use {@link #get(int, int)} to read the stored value unchanged, or
      * {@link #convertColumn(String, Class)} for a range-checked conversion; fractional narrowing can truncate.
-     * <br />
-     * Returns default value (0) if the property is {@code null}.
+     * <br>
+     * Returns {@code 0} if the cell is {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1235,9 +1262,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the short value at the specified column in the Dataset for the current row.
-     * <br />
+     * <br>
      * <b>Note:</b> cursor-relative accessor — reads from the <i>current row</i> (see {@link #currentRowIndex()}), <b>not</b> a stateless positional lookup like {@code List.get}/{@code Map.get}. A newly created non-empty Dataset starts at row 0; use {@link #moveToRow(int)} to select another row. Prefer the stateless {@link #get(int, int)} when the row index is known.
-     * <br />
+     * <br>
      * The column value must be a {@link Number}; it is narrowed with {@code Number.shortValue()}, so a value
      * outside {@code short}'s range is converted <i>silently</i>, following Java's narrowing primitive
      * conversion: an integral value has its high-order bits discarded, a floating-point one saturates at
@@ -1245,9 +1272,9 @@ public sealed interface Dataset permits RowDataset {
      * {@code getShort} on an {@code Integer} of 70000 returns 4464, and on {@code 1.0e30} returns {@code -1}
      * (the low 16 bits of {@code Integer.MAX_VALUE}). Use {@link #get(int, int)} to read the stored value unchanged, or
      * {@link #convertColumn(String, Class)} for a range-checked conversion; fractional narrowing can truncate.
-     * <br />
-     * Returns default value (0) if the property is {@code null}.
-     * <br />
+     * <br>
+     * Returns {@code 0} if the cell is {@code null}.
+     * <br>
      * Using {@code getShort(int)} for better performance.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1268,9 +1295,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the integer value at the specified column index in the Dataset for the current row.
-     * <br />
+     * <br>
      * <b>Note:</b> cursor-relative accessor — reads from the <i>current row</i> (see {@link #currentRowIndex()}), <b>not</b> a stateless positional lookup like {@code List.get}/{@code Map.get}. A newly created non-empty Dataset starts at row 0; use {@link #moveToRow(int)} to select another row. Prefer the stateless {@link #get(int, int)} when the row index is known.
-     * <br />
+     * <br>
      * The column value must be a {@link Number}; it is narrowed with {@code Number.intValue()}, so a value
      * outside {@code int}'s range is converted <i>silently</i>, following Java's narrowing primitive
      * conversion: an integral value has its high-order bits discarded, a floating-point one saturates at
@@ -1278,8 +1305,8 @@ public sealed interface Dataset permits RowDataset {
      * {@code getInt} on a {@code Long} of 4294967301 returns 5, and on {@code 1.0e30} returns
      * {@code Integer.MAX_VALUE}. Use {@link #get(int, int)} to read the stored value unchanged, or
      * {@link #convertColumn(String, Class)} for a range-checked conversion; fractional narrowing can truncate.
-     * <br />
-     * Returns default value (0) if the property is {@code null}.
+     * <br>
+     * Returns {@code 0} if the cell is {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1297,9 +1324,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the integer value at the specified column in the Dataset for the current row.
-     * <br />
+     * <br>
      * <b>Note:</b> cursor-relative accessor — reads from the <i>current row</i> (see {@link #currentRowIndex()}), <b>not</b> a stateless positional lookup like {@code List.get}/{@code Map.get}. A newly created non-empty Dataset starts at row 0; use {@link #moveToRow(int)} to select another row. Prefer the stateless {@link #get(int, int)} when the row index is known.
-     * <br />
+     * <br>
      * The column value must be a {@link Number}; it is narrowed with {@code Number.intValue()}, so a value
      * outside {@code int}'s range is converted <i>silently</i>, following Java's narrowing primitive
      * conversion: an integral value has its high-order bits discarded, a floating-point one saturates at
@@ -1307,9 +1334,9 @@ public sealed interface Dataset permits RowDataset {
      * {@code getInt} on a {@code Long} of 4294967301 returns 5, and on {@code 1.0e30} returns
      * {@code Integer.MAX_VALUE}. Use {@link #get(int, int)} to read the stored value unchanged, or
      * {@link #convertColumn(String, Class)} for a range-checked conversion; fractional narrowing can truncate.
-     * <br />
-     * Returns default value (0) if the property is {@code null}.
-     * <br />
+     * <br>
+     * Returns {@code 0} if the cell is {@code null}.
+     * <br>
      * Using {@code getInt(int)} for better performance.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1330,9 +1357,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the long value at the specified column index in the Dataset for the current row.
-     * <br />
+     * <br>
      * <b>Note:</b> cursor-relative accessor — reads from the <i>current row</i> (see {@link #currentRowIndex()}), <b>not</b> a stateless positional lookup like {@code List.get}/{@code Map.get}. A newly created non-empty Dataset starts at row 0; use {@link #moveToRow(int)} to select another row. Prefer the stateless {@link #get(int, int)} when the row index is known.
-     * <br />
+     * <br>
      * The column value must be a {@link Number}; it is narrowed with {@code Number.longValue()}, so a value
      * outside {@code long}'s range is converted <i>silently</i>, following Java's narrowing primitive
      * conversion: an integral value has its high-order bits discarded, a floating-point one saturates at
@@ -1340,8 +1367,8 @@ public sealed interface Dataset permits RowDataset {
      * {@code getLong} on a {@code BigInteger} of 2<sup>64</sup> + 5 returns 5, and on {@code 1.0e30} returns
      * {@code Long.MAX_VALUE}. Use {@link #get(int, int)} to read the stored value unchanged, or
      * {@link #convertColumn(String, Class)} for a range-checked conversion; fractional narrowing can truncate.
-     * <br />
-     * Returns default value (0) if the property is {@code null}.
+     * <br>
+     * Returns {@code 0L} if the cell is {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1359,9 +1386,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the long value at the specified column in the Dataset for the current row.
-     * <br />
+     * <br>
      * <b>Note:</b> cursor-relative accessor — reads from the <i>current row</i> (see {@link #currentRowIndex()}), <b>not</b> a stateless positional lookup like {@code List.get}/{@code Map.get}. A newly created non-empty Dataset starts at row 0; use {@link #moveToRow(int)} to select another row. Prefer the stateless {@link #get(int, int)} when the row index is known.
-     * <br />
+     * <br>
      * The column value must be a {@link Number}; it is narrowed with {@code Number.longValue()}, so a value
      * outside {@code long}'s range is converted <i>silently</i>, following Java's narrowing primitive
      * conversion: an integral value has its high-order bits discarded, a floating-point one saturates at
@@ -1369,9 +1396,9 @@ public sealed interface Dataset permits RowDataset {
      * {@code getLong} on a {@code BigInteger} of 2<sup>64</sup> + 5 returns 5, and on {@code 1.0e30} returns
      * {@code Long.MAX_VALUE}. Use {@link #get(int, int)} to read the stored value unchanged, or
      * {@link #convertColumn(String, Class)} for a range-checked conversion; fractional narrowing can truncate.
-     * <br />
-     * Returns default value (0) if the property is {@code null}.
-     * <br />
+     * <br>
+     * Returns {@code 0L} if the cell is {@code null}.
+     * <br>
      * Using {@code getLong(int)} for better performance.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1392,16 +1419,16 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the float value at the specified column index in the Dataset for the current row.
-     * <br />
+     * <br>
      * <b>Note:</b> cursor-relative accessor — reads from the <i>current row</i> (see {@link #currentRowIndex()}), <b>not</b> a stateless positional lookup like {@code List.get}/{@code Map.get}. A newly created non-empty Dataset starts at row 0; use {@link #moveToRow(int)} to select another row. Prefer the stateless {@link #get(int, int)} when the row index is known.
-     * <br />
+     * <br>
      * The column value must be a {@link Number}; it is narrowed with {@code Number.floatValue()}, so a value
      * outside {@code float}'s range or precision is converted <i>lossily and silently</i> rather than
      * rejected. Use {@link #get(int, int)} to read the stored value unchanged, or
      * {@link #convertColumn(String, Class)} to convert the column; that is not range-checked for a {@code float} or
      * {@code double} target either: an out-of-range value becomes infinite.
-     * <br />
-     * Returns default value (0f) if the property is {@code null}.
+     * <br>
+     * Returns {@code 0f} if the cell is {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1419,17 +1446,17 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the float value at the specified column in the Dataset for the current row.
-     * <br />
+     * <br>
      * <b>Note:</b> cursor-relative accessor — reads from the <i>current row</i> (see {@link #currentRowIndex()}), <b>not</b> a stateless positional lookup like {@code List.get}/{@code Map.get}. A newly created non-empty Dataset starts at row 0; use {@link #moveToRow(int)} to select another row. Prefer the stateless {@link #get(int, int)} when the row index is known.
-     * <br />
+     * <br>
      * The column value must be a {@link Number}; it is narrowed with {@code Number.floatValue()}, so a value
      * outside {@code float}'s range or precision is converted <i>lossily and silently</i> rather than
      * rejected. Use {@link #get(int, int)} to read the stored value unchanged, or
      * {@link #convertColumn(String, Class)} to convert the column; that is not range-checked for a {@code float} or
      * {@code double} target either: an out-of-range value becomes infinite.
-     * <br />
-     * Returns default value (0f) if the property is {@code null}.
-     * <br />
+     * <br>
+     * Returns {@code 0f} if the cell is {@code null}.
+     * <br>
      * Using {@code getFloat(int)} for better performance.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1450,16 +1477,16 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the double value at the specified column index in the Dataset for the current row.
-     * <br />
+     * <br>
      * <b>Note:</b> cursor-relative accessor — reads from the <i>current row</i> (see {@link #currentRowIndex()}), <b>not</b> a stateless positional lookup like {@code List.get}/{@code Map.get}. A newly created non-empty Dataset starts at row 0; use {@link #moveToRow(int)} to select another row. Prefer the stateless {@link #get(int, int)} when the row index is known.
-     * <br />
+     * <br>
      * The column value must be a {@link Number}; it is narrowed with {@code Number.doubleValue()}, so a value
      * outside {@code double}'s range or precision is converted <i>lossily and silently</i> rather than
      * rejected. Use {@link #get(int, int)} to read the stored value unchanged, or
      * {@link #convertColumn(String, Class)} to convert the column; that is not range-checked for a {@code float} or
      * {@code double} target either: an out-of-range value becomes infinite.
-     * <br />
-     * Returns default value (0d) if the property is {@code null}.
+     * <br>
+     * Returns {@code 0d} if the cell is {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1477,17 +1504,17 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the double value at the specified column in the Dataset for the current row.
-     * <br />
+     * <br>
      * <b>Note:</b> cursor-relative accessor — reads from the <i>current row</i> (see {@link #currentRowIndex()}), <b>not</b> a stateless positional lookup like {@code List.get}/{@code Map.get}. A newly created non-empty Dataset starts at row 0; use {@link #moveToRow(int)} to select another row. Prefer the stateless {@link #get(int, int)} when the row index is known.
-     * <br />
+     * <br>
      * The column value must be a {@link Number}; it is narrowed with {@code Number.doubleValue()}, so a value
      * outside {@code double}'s range or precision is converted <i>lossily and silently</i> rather than
      * rejected. Use {@link #get(int, int)} to read the stored value unchanged, or
      * {@link #convertColumn(String, Class)} to convert the column; that is not range-checked for a {@code float} or
      * {@code double} target either: an out-of-range value becomes infinite.
-     * <br />
-     * Returns default value (0d) if the property is {@code null}.
-     * <br />
+     * <br>
+     * Returns {@code 0d} if the cell is {@code null}.
+     * <br>
      * Using {@code getDouble(int)} for better performance.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1508,9 +1535,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Checks if the value at the specified column index in the Dataset for the current row is {@code null}.
-     * <br />
-     * <b>Note:</b> cursor-relative accessor — reads from the <i>current row</i> (see {@link #currentRowIndex()}), <b>not</b> a stateless positional lookup like {@code List.get}/{@code Map.get}. A newly created non-empty Dataset starts at row 0; use {@link #moveToRow(int)} to select another row. Prefer the stateless {@link #get(int, int)} when the row index is known.
-     * <br />
+     * <br>
+     * <b>Note:</b> cursor-relative accessor — reads from the <i>current row</i> (see {@link #currentRowIndex()}), <b>not</b> a stateless positional lookup like {@code List.get}/{@code Map.get}. A newly created non-empty Dataset starts at row 0; use {@link #moveToRow(int)} to select another row. Prefer the stateless {@link #isNull(int, int)} when the row index is known.
+     * <br>
      * This method can be used to validate the data before performing operations that do not support {@code null} values.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1524,16 +1551,17 @@ public sealed interface Dataset permits RowDataset {
      * @return {@code true} if the value at the specified column index is {@code null}, {@code false} otherwise.
      * @throws IndexOutOfBoundsException if the specified column index is out of bounds, or if this Dataset has
      *         no rows (there is no current row).
+     * @see #isNull(int, int)
      */
     boolean isNull(int columnIndex) throws IndexOutOfBoundsException;
 
     /**
      * Checks if the value at the specified column in the Dataset for the current row is {@code null}.
-     * <br />
-     * <b>Note:</b> cursor-relative accessor — reads from the <i>current row</i> (see {@link #currentRowIndex()}), <b>not</b> a stateless positional lookup like {@code List.get}/{@code Map.get}. A newly created non-empty Dataset starts at row 0; use {@link #moveToRow(int)} to select another row. Prefer the stateless {@link #get(int, int)} when the row index is known.
-     * <br />
+     * <br>
+     * <b>Note:</b> cursor-relative accessor — reads from the <i>current row</i> (see {@link #currentRowIndex()}), <b>not</b> a stateless positional lookup like {@code List.get}/{@code Map.get}. A newly created non-empty Dataset starts at row 0; use {@link #moveToRow(int)} to select another row. Prefer the stateless {@link #isNull(int, int)} when the row index is known.
+     * <br>
      * This method can be used to validate the data before performing operations that do not support {@code null} values.
-     * <br />
+     * <br>
      * Using {@code isNull(int)} for better performance.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1553,7 +1581,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Sets the value at the specified column index in the Dataset for the current row.
-     * <br />
+     * <br>
      * <b>Note:</b> this is a <i>cursor-relative</i> mutator that writes to the <i>current row</i>
      * (see {@link #currentRowIndex()}), <b>not</b> a stateless positional {@code set} like {@code List.set}.
      * A newly created non-empty Dataset starts at row 0; use {@link #moveToRow(int)} to select another row. Prefer the stateless {@link #set(int, int, Object)} when the row index is known.
@@ -1577,9 +1605,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Sets the value at the specified column in the Dataset for the current row.
-     * <br />
+     * <br>
      * <b>Note:</b> cursor-relative accessor — writes to the <i>current row</i> (see {@link #currentRowIndex()}), <b>not</b> a stateless positional write like {@code List.set}. A newly created non-empty Dataset starts at row 0; use {@link #moveToRow(int)} to select another row. Prefer the stateless {@link #set(int, int, Object)} when the row index is known.
-     * <br />
+     * <br>
      * Using {@code set(int, Object)} for better performance.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1600,17 +1628,17 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the values of the specified column index in the Dataset as an ImmutableList.
-     * <br />
+     * <br>
      * The returned list is a read-only <i>view</i>: any attempt to modify it results in an
      * {@code UnsupportedOperationException}, but subsequent changes to this column's values are visible
      * through it. The view is bound to the column it resolved, not to this Dataset's column list, so removing
      * or moving that column leaves the view readable and unchanged rather than invalidating it - after
      * {@code removeColumn} it keeps reporting the removed column's values. Use {@link #copyColumn(String)}
      * for an independent snapshot. See <a href="#view-semantics">View semantics</a>.
-     * <br />
+     * <br>
      * The values are returned as stored; no conversion to {@code T} is performed, so the column values must be
      * assignable to {@code T}.
-     * <br />
+     * <br>
      * The order of the values in the list reflects the order of the rows in the Dataset.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1630,17 +1658,17 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the values of the specified column in the Dataset as an ImmutableList.
-     * <br />
+     * <br>
      * The returned list is a read-only <i>view</i>: any attempt to modify it results in an
      * {@code UnsupportedOperationException}, but subsequent changes to this column's values are visible
      * through it. The view is bound to the column it resolved, not to this Dataset's column list, so removing
      * or moving that column leaves the view readable and unchanged rather than invalidating it - after
      * {@code removeColumn} it keeps reporting the removed column's values. Use {@link #copyColumn(String)}
      * for an independent snapshot. See <a href="#view-semantics">View semantics</a>.
-     * <br />
+     * <br>
      * The values are returned as stored; no conversion to {@code T} is performed, so the column values must be
      * assignable to {@code T}.
-     * <br />
+     * <br>
      * The order of the values in the list reflects the order of the rows in the Dataset.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1660,13 +1688,13 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the values of the specified column in the Dataset as a List.
-     * <br />
+     * <br>
      * The returned list is a new, modifiable, shallow copy: structural changes to it do not affect this Dataset
      * (the element references themselves are shared).
-     * <br />
+     * <br>
      * The values are returned as stored; no conversion to {@code T} is performed, so the column values must be
      * assignable to {@code T}.
-     * <br />
+     * <br>
      * The order of the values in the list reflects the order of the rows in the Dataset.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1686,11 +1714,11 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Adds a new column to the Dataset.
-     * <br />
+     * <br>
      * The new column is added at the end of the existing columns.
      * The size of the collection should match the number of rows in the Dataset.
      * Null or empty input fills the new column with nulls. Input values are copied before the schema
-     * changes, so a copy failure does not insert a column; live views of this Dataset are accepted.
+     * changes, so a copy failure does not insert a column.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1712,11 +1740,11 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Adds a new column to the Dataset at the specified position.
-     * <br />
+     * <br>
      * The new column is added at the position specified by newColumnPosition. Existing columns at and after this position are shifted to the right.
      * The size of the provided collection should match the number of rows in the Dataset.
      * Null or empty input fills the new column with nulls. Input values are copied before the schema
-     * changes, so a copy failure does not insert a column; live views of this Dataset are accepted.
+     * changes, so a copy failure does not insert a column.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1738,9 +1766,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Adds a new column to the Dataset.
-     * <br />
+     * <br>
      * The new column is generated by applying a function to an existing column. The function takes the value of the existing column for each row and returns the value for the new column for that row.
-     * <br />
+     * <br>
      * The new column is added at the end of the existing columns.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1754,18 +1782,16 @@ public sealed interface Dataset permits RowDataset {
      * @param function the function to generate the values for the new column. It takes the value of the existing column for each row and returns the value for the new column for that row.
      * @throws IllegalStateException if the Dataset is frozen (read-only).
      * @throws IllegalArgumentException if function is null, newColumnName is null, empty, or already present, fromColumnName does not exist
-     * @throws ConcurrentModificationException if {@code function} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column)
      * @throws RuntimeException if {@code function} throws while processing selected cell values
      */
     void addColumn(String newColumnName, String fromColumnName, Function<?, ?> function)
-            throws IllegalStateException, IllegalArgumentException, ConcurrentModificationException, RuntimeException;
+            throws IllegalStateException, IllegalArgumentException, RuntimeException;
 
     /**
      * Adds a new column to the Dataset at the specified position.
-     * <br />
+     * <br>
      * The new column is generated by applying a function to an existing column. The function takes the value of the existing column for each row and returns the value for the new column for that row.
-     * <br />
+     * <br>
      * The new column is added at the position specified by newColumnPosition. Existing columns at and after this position are shifted to the right.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1781,18 +1807,16 @@ public sealed interface Dataset permits RowDataset {
      * @throws IllegalStateException if the Dataset is frozen (read-only).
      * @throws IndexOutOfBoundsException if {@code newColumnPosition < 0} or {@code newColumnPosition > columnCount()}.
      * @throws IllegalArgumentException if function is null, newColumnName is null, empty, or already present, fromColumnName does not exist
-     * @throws ConcurrentModificationException if {@code function} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column)
      * @throws RuntimeException if {@code function} throws while processing selected cell values
      */
     void addColumn(int newColumnPosition, String newColumnName, String fromColumnName, Function<?, ?> function)
-            throws IllegalStateException, IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, RuntimeException;
+            throws IllegalStateException, IndexOutOfBoundsException, IllegalArgumentException, RuntimeException;
 
     /**
      * Adds a new column to the Dataset.
-     * <br />
+     * <br>
      * The new column is generated by applying a function to multiple existing columns. The function takes the values of the existing columns for each row and returns the value for the new column for that row.
-     * <br />
+     * <br>
      * The new column is added at the end of the existing columns.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1808,18 +1832,16 @@ public sealed interface Dataset permits RowDataset {
      * @throws IllegalStateException if the Dataset is frozen (read-only).
      * @throws IllegalArgumentException if function is null, newColumnName is null, empty, or already present, fromColumnNames is null, a selected name is
      *         missing, the selection repeats a name or is empty while the Dataset has columns
-     * @throws ConcurrentModificationException if {@code function} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column)
      * @throws RuntimeException if {@code function} throws while processing selected cell values
      */
     void addColumn(String newColumnName, Collection<String> fromColumnNames, Function<? super DisposableObjArray, ?> function)
-            throws IllegalStateException, IllegalArgumentException, ConcurrentModificationException, RuntimeException;
+            throws IllegalStateException, IllegalArgumentException, RuntimeException;
 
     /**
      * Adds a new column to the Dataset at the specified position.
-     * <br />
+     * <br>
      * The new column is generated by applying a function to multiple existing columns. The function takes the values of the existing columns for each row and returns the value for the new column for that row.
-     * <br />
+     * <br>
      * The new column is added at the position specified by newColumnPosition. Existing columns at and after this position are shifted to the right.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1837,18 +1859,16 @@ public sealed interface Dataset permits RowDataset {
      * @throws IndexOutOfBoundsException if {@code newColumnPosition < 0} or {@code newColumnPosition > columnCount()}.
      * @throws IllegalArgumentException if function is null, newColumnName is null, empty, or already present, fromColumnNames is null, a selected name is
      *         missing, the selection repeats a name or is empty while the Dataset has columns
-     * @throws ConcurrentModificationException if {@code function} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column)
      * @throws RuntimeException if {@code function} throws while processing selected cell values
      */
     void addColumn(int newColumnPosition, String newColumnName, Collection<String> fromColumnNames, Function<? super DisposableObjArray, ?> function)
-            throws IllegalStateException, IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, RuntimeException;
+            throws IllegalStateException, IndexOutOfBoundsException, IllegalArgumentException, RuntimeException;
 
     /**
      * Adds a new column to the Dataset.
-     * <br />
+     * <br>
      * The new column is generated by applying a BiFunction to two existing columns. The BiFunction takes the values of the existing columns for each row and returns the value for the new column for that row.
-     * <br />
+     * <br>
      * The new column is added at the end of the existing columns.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1864,18 +1884,16 @@ public sealed interface Dataset permits RowDataset {
      * @throws IllegalStateException if the Dataset is frozen (read-only).
      * @throws IllegalArgumentException if function is null, newColumnName is null, empty, or already present, fromColumnNames is null, a selected name is
      *         missing
-     * @throws ConcurrentModificationException if {@code function} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column)
      * @throws RuntimeException if {@code function} throws while processing selected cell values
      */
     void addColumn(String newColumnName, Tuple2<String, String> fromColumnNames, BiFunction<?, ?, ?> function)
-            throws IllegalStateException, IllegalArgumentException, ConcurrentModificationException, RuntimeException;
+            throws IllegalStateException, IllegalArgumentException, RuntimeException;
 
     /**
      * Adds a new column to the Dataset at the specified position.
-     * <br />
+     * <br>
      * The new column is generated by applying a BiFunction to two existing columns. The BiFunction takes the values of the two existing columns for each row and returns the value for the new column for that row.
-     * <br />
+     * <br>
      * The new column is added at the position specified by newColumnPosition. Existing columns at and after this position are shifted to the right.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1893,18 +1911,16 @@ public sealed interface Dataset permits RowDataset {
      * @throws IndexOutOfBoundsException if {@code newColumnPosition < 0} or {@code newColumnPosition > columnCount()}.
      * @throws IllegalArgumentException if function is null, newColumnName is null, empty, or already present, fromColumnNames is null, a selected name is
      *         missing
-     * @throws ConcurrentModificationException if {@code function} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column)
      * @throws RuntimeException if {@code function} throws while processing selected cell values
      */
     void addColumn(int newColumnPosition, String newColumnName, Tuple2<String, String> fromColumnNames, BiFunction<?, ?, ?> function)
-            throws IllegalStateException, IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, RuntimeException;
+            throws IllegalStateException, IndexOutOfBoundsException, IllegalArgumentException, RuntimeException;
 
     /**
      * Adds a new column to the Dataset.
-     * <br />
+     * <br>
      * The new column is generated by applying a TriFunction to three existing columns. The TriFunction takes the values of the three existing columns for each row and returns the value for the new column for that row.
-     * <br />
+     * <br>
      * The new column is added at the end of the existing columns.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1920,18 +1936,16 @@ public sealed interface Dataset permits RowDataset {
      * @throws IllegalStateException if the Dataset is frozen (read-only).
      * @throws IllegalArgumentException if function is null, newColumnName is null, empty, or already present, fromColumnNames is null, a selected name is
      *         missing
-     * @throws ConcurrentModificationException if {@code function} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column)
      * @throws RuntimeException if {@code function} throws while processing selected cell values
      */
     void addColumn(String newColumnName, Tuple3<String, String, String> fromColumnNames, TriFunction<?, ?, ?, ?> function)
-            throws IllegalStateException, IllegalArgumentException, ConcurrentModificationException, RuntimeException;
+            throws IllegalStateException, IllegalArgumentException, RuntimeException;
 
     /**
      * Adds a new column to the Dataset at the specified position.
-     * <br />
+     * <br>
      * The new column is generated by applying a TriFunction to three existing columns. The TriFunction takes the values of the three existing columns for each row and returns the value for the new column for that row.
-     * <br />
+     * <br>
      * The new column is added at the position specified by newColumnPosition. Existing columns at and after this position are shifted to the right.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1949,16 +1963,14 @@ public sealed interface Dataset permits RowDataset {
      * @throws IndexOutOfBoundsException if {@code newColumnPosition < 0} or {@code newColumnPosition > columnCount()}.
      * @throws IllegalArgumentException if function is null, newColumnName is null, empty, or already present, fromColumnNames is null, a selected name is
      *         missing
-     * @throws ConcurrentModificationException if {@code function} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column)
      * @throws RuntimeException if {@code function} throws while processing selected cell values
      */
     void addColumn(int newColumnPosition, String newColumnName, Tuple3<String, String, String> fromColumnNames, TriFunction<?, ?, ?, ?> function)
-            throws IllegalStateException, IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, RuntimeException;
+            throws IllegalStateException, IndexOutOfBoundsException, IllegalArgumentException, RuntimeException;
 
     /**
      * Adds multiple columns to the Dataset.
-     * <br />
+     * <br>
      * The new columns are added at the end of the existing columns.
      * Each collection in the list represents a column, and the size of each collection should match the number of rows in the Dataset.
      *
@@ -1989,7 +2001,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Adds multiple columns to the Dataset at the specified position.
-     * <br />
+     * <br>
      * The new columns are added at the position specified by newColumnPosition. Existing columns at and after this position are shifted to the right.
      * Each collection in the list represents a column, and the size of each collection should match the number of rows in the Dataset.
      *
@@ -2020,9 +2032,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Removes a column from the Dataset.
-     * <br />
+     * <br>
      * The column is identified by its name. All data in the column is removed and returned as a List.
-     * <br />
+     * <br>
      * The order of the values in the returned list reflects the order of the rows in the Dataset.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2049,7 +2061,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Removes multiple columns from the Dataset.
-     * <br />
+     * <br>
      * The columns are identified by their names provided in the collection. All data in these columns are removed.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2072,7 +2084,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Removes multiple columns from the Dataset.
-     * <br />
+     * <br>
      * The columns to be removed are identified by a Predicate function. The function is applied to each column name, and if it returns {@code true}, the column is removed.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2093,7 +2105,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Updates the values in a specified column of the Dataset.
-     * <br />
+     * <br>
      * The update is performed by applying a function to each value in the column one by one. The function takes the current value and returns the new value.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2106,8 +2118,6 @@ public sealed interface Dataset permits RowDataset {
      * @param function the function to be applied to each value in the column. It takes the current value and returns the new value.
      * @throws IllegalStateException if the Dataset is frozen (read-only).
      * @throws IllegalArgumentException if {@code function} is {@code null}, or if the specified column name does not exist in the Dataset.
-     * @throws ConcurrentModificationException if {@code function} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column); cells updated before the modification keep their new values
      * @throws RuntimeException if {@code function} throws while processing selected cell values; the update is in place and not all-or-nothing,
      *         so cells already updated keep their new values (see <a href="#in-place-updates">In-place updates</a>)
      */
@@ -2115,7 +2125,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Updates the values in multiple specified columns of the Dataset.
-     * <br />
+     * <br>
      * The update is performed by applying a function to each value in the specified columns. The function takes the row index, column name, and current value, and returns the new value.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2130,8 +2140,6 @@ public sealed interface Dataset permits RowDataset {
      * @throws IllegalStateException if the Dataset is frozen (read-only).
      * @throws IllegalArgumentException if {@code columnNames} or {@code function} is {@code null}, or any of the specified column names does not exist in
      *         the Dataset, or a column name is listed more than once.
-     * @throws ConcurrentModificationException if {@code function} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column); cells updated before the modification keep their new values
      * @throws RuntimeException if {@code function} throws while processing selected cell values; the update is in place and not all-or-nothing,
      *         so cells already updated keep their new values (see <a href="#in-place-updates">In-place updates</a>)
      */
@@ -2140,7 +2148,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the values in a specified column of the Dataset to a specified target type.
-     * <br />
+     * <br>
      * Each value in the column is converted to the target type using type conversion logic. The conversion modifies the column in place.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2158,6 +2166,9 @@ public sealed interface Dataset permits RowDataset {
      * Non-finite floating values cannot be converted to integral targets. A value outside an integral target's range throws
      * ArithmeticException; a {@code float} or {@code double} target is not range-checked, so an out-of-range value becomes infinite.</p>
      *
+     * <p>Code that runs while the values are converted (a type converter, a value's {@code toString()}) must not freeze or
+     * structurally modify this Dataset. This is not detected for this method, and the result of doing so is unspecified.</p>
+     *
      * @param columnName the name of the column to be converted. It should be a name that exists in the Dataset.
      * @param targetType the Class object representing the target type to which the column values should be converted.
      * @throws IllegalStateException if the Dataset is frozen (read-only).
@@ -2170,7 +2181,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the values in multiple specified columns of the Dataset to their respective target types.
-     * <br />
+     * <br>
      * Each value in the specified columns is converted to its corresponding target type using type conversion logic. The conversion modifies the columns in place.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2203,12 +2214,12 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Combines multiple columns into a new column in the Dataset using a default combining strategy.
-     * <br />
+     * <br>
      * The new column is created by merging the values of the specified columns into the new column for each row.
      * The new column's type must be Object[], Collection, Map, or Bean class. It can't be {@code String} or other types.
-     * <br />
+     * <br>
      * The new column is added at the position of the smallest index among the specified columns.
-     * <br />
+     * <br>
      * The original columns that were combined are removed from the Dataset after the new column is created.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2243,6 +2254,10 @@ public sealed interface Dataset permits RowDataset {
      *
      * }</pre>
      *
+     * <p>Code that runs while the combined values are built (a {@code newColumnType} constructor, a collection's {@code add},
+     * a map's {@code put}, a bean setter) must not freeze or structurally modify this Dataset. This is not detected for this
+     * method, and the result of doing so is unspecified (the combined column may be added before the call fails).</p>
+     *
      * @param columnNames a collection containing the names of the columns to be combined. These should be names that exist in the Dataset and will be removed after combination.
      * @param newColumnName the name of the new column to be created. It should not be a name that already exists in the Dataset.
      * @param newColumnType the Class object representing the type of the new column. It must be Object[], Collection, Map, or a Bean class.
@@ -2265,12 +2280,12 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Combines multiple columns into a new column in the Dataset using a custom combining function.
-     * <br />
+     * <br>
      * The new column is created by applying a function to the values of the specified columns for each row.
      * The function takes a DisposableObjArray of the values in the existing columns for a particular row and returns the value for the new column for that row.
-     * <br />
+     * <br>
      * The new column is added at the position of the smallest index among the specified columns.
-     * <br />
+     * <br>
      * The original columns that were combined are removed from the Dataset after the new column is created.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2288,23 +2303,21 @@ public sealed interface Dataset permits RowDataset {
      * @throws IllegalStateException if the Dataset is frozen (read-only).
      * @throws IllegalArgumentException if combineFunction or columnNames is null, the selection is empty, repeats a name, or selects a missing column, or
      *         newColumnName is null, empty, or already present
-     * @throws ConcurrentModificationException if {@code combineFunction} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column)
      * @throws RuntimeException if {@code combineFunction} throws while processing selected cell values
      * @see #combineColumns(Collection, String, Class)
      * @see #addColumn(String, Collection, Function)
      */
     void combineColumns(Collection<String> columnNames, String newColumnName, Function<? super DisposableObjArray, ?> combineFunction)
-            throws IllegalStateException, IllegalArgumentException, ConcurrentModificationException, RuntimeException;
+            throws IllegalStateException, IllegalArgumentException, RuntimeException;
 
     /**
      * Combines two columns into a new column in the Dataset using a custom BiFunction.
-     * <br />
+     * <br>
      * The new column is created by applying a BiFunction to the values of the specified columns for each row.
      * The BiFunction takes the values of the two existing columns for a particular row and returns the value for the new column for that row.
-     * <br />
+     * <br>
      * The new column is added at the position of the smallest index among the specified columns.
-     * <br />
+     * <br>
      * The original columns that were combined are removed from the Dataset after the new column is created.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2322,24 +2335,22 @@ public sealed interface Dataset permits RowDataset {
      * @throws IllegalStateException if the Dataset is frozen (read-only).
      * @throws IllegalArgumentException if {@code columnNames} or {@code combineFunction} is {@code null}, if either selected column does not exist in the
      *         Dataset, if the two selected names are equal, or if the new column name is {@code null}, empty, or already exists in the Dataset.
-     * @throws ConcurrentModificationException if {@code combineFunction} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column)
      * @throws RuntimeException if {@code combineFunction} throws while processing selected cell values
      * @see #combineColumns(Collection, String, Function)
      * @see #combineColumns(Tuple3, String, TriFunction)
      * @see #addColumn(String, Tuple2, BiFunction)
      */
     void combineColumns(Tuple2<String, String> columnNames, String newColumnName, BiFunction<?, ?, ?> combineFunction)
-            throws IllegalStateException, IllegalArgumentException, ConcurrentModificationException, RuntimeException;
+            throws IllegalStateException, IllegalArgumentException, RuntimeException;
 
     /**
      * Combines three columns into a new column in the Dataset using a custom TriFunction.
-     * <br />
+     * <br>
      * The new column is created by applying a TriFunction to the values of the specified columns for each row.
      * The TriFunction takes the values of the three existing columns for a particular row and returns the value for the new column for that row.
-     * <br />
+     * <br>
      * The new column is added at the position of the smallest index among the specified columns.
-     * <br />
+     * <br>
      * The original columns that were combined are removed from the Dataset after the new column is created.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2359,29 +2370,26 @@ public sealed interface Dataset permits RowDataset {
      * @throws IllegalArgumentException if {@code columnNames} or {@code combineFunction} is {@code null}, if any selected column does not exist in the
      *         Dataset, if two of the three selected names are equal, or if the new column name is {@code null}, empty, or already exists in the
      *         Dataset.
-     * @throws ConcurrentModificationException if {@code combineFunction} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column)
      * @throws RuntimeException if {@code combineFunction} throws while processing selected cell values
      * @see #combineColumns(Collection, String, Function)
      * @see #combineColumns(Tuple2, String, BiFunction)
      * @see #addColumn(String, Tuple3, TriFunction)
      */
     void combineColumns(Tuple3<String, String, String> columnNames, String newColumnName, TriFunction<?, ?, ?, ?> combineFunction)
-            throws IllegalStateException, IllegalArgumentException, ConcurrentModificationException, RuntimeException;
+            throws IllegalStateException, IllegalArgumentException, RuntimeException;
 
     /**
      * Divides a column into multiple new columns in the Dataset.
-     * <br />
+     * <br>
      * The division is performed by applying a function to each value in the specified column.
      * The function takes the current value and returns a List of new values, each of which will be a value in one of the new columns.
-     * <br />
+     * <br>
      * The new columns are added at the position of the original column, and the original column is removed.
      *
-     * <p>The replacement names are copied before validation and callbacks. Changes to the supplied name
-     * collection during a callback do not affect the result. All replacement values are prepared before
-     * this Dataset is changed; a failure while reading names or computing values leaves it unchanged.
-     * Callbacks must not modify this Dataset.
-     *
+     * <p>All replacement values are prepared before this Dataset is changed; a failure while reading names
+     * or computing values leaves it unchanged. Callbacks must not modify this Dataset or {@code newColumnNames}
+     * (see <a href="#no-modification-during-calls">No modification during a call</a>).</p>
+    
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      *  Dataset ds = Dataset.rows(Arrays.asList("fullName"),
@@ -2409,25 +2417,22 @@ public sealed interface Dataset permits RowDataset {
      *         or contains duplicates, or if any of the new column names is {@code null} or empty or already exists in the Dataset, if {@code
      *         divideFunction} is null, or if it returns a list whose size differs from the number of replacement names.
      * @throws NullPointerException if {@code divideFunction} returns {@code null}.
-     * @throws ConcurrentModificationException if {@code divideFunction} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column)
      * @throws RuntimeException if {@code divideFunction} throws while processing selected cell values
      */
     void divideColumn(String columnName, Collection<String> newColumnNames, Function<?, ? extends List<?>> divideFunction)
-            throws IllegalStateException, IllegalArgumentException, NullPointerException, ConcurrentModificationException, RuntimeException;
+            throws IllegalStateException, IllegalArgumentException, NullPointerException, RuntimeException;
 
     /**
      * Divides a column into multiple new columns in the Dataset using a BiConsumer.
-     * <br />
+     * <br>
      * The division is performed by applying a BiConsumer to each value in the specified column.
      * The BiConsumer takes the current value and an Object array, and it should populate the array with the new values for the new columns.
-     * <br />
+     * <br>
      * The new columns are added at the position of the original column, and the original column is removed.
      *
-     * <p>The replacement names are copied before validation and callbacks. Changes to the supplied name
-     * collection during a callback do not affect the result. All replacement values are prepared before
-     * this Dataset is changed; a failure while reading names or computing values leaves it unchanged.
-     * Callbacks must not modify this Dataset.
+     * <p>All replacement values are prepared before this Dataset is changed; a failure while reading names
+     * or computing values leaves it unchanged. Callbacks must not modify this Dataset or {@code newColumnNames}
+     * (see <a href="#no-modification-during-calls">No modification during a call</a>).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2445,26 +2450,24 @@ public sealed interface Dataset permits RowDataset {
      *
      * @param columnName the name of the column to be divided. It should be a name that exists in the Dataset and will be removed after division.
      * @param newColumnNames a collection containing the names of the new columns to be created. These should not be names that already exist in the Dataset. The size of this collection determines the size of the Object array passed to the BiConsumer.
-     * @param output the BiConsumer to be applied to each value in the column. It takes the current value and an Object array, and it should populate the array with the new values for the new columns. The array size matches the copied names. It is reused and cleared to null before each row; do not retain it. Unwritten slots remain null.
+     * @param output the BiConsumer to be applied to each value in the column. It takes the current value and an Object array, and it should populate the array with the new values for the new columns. The array size matches {@code newColumnNames.size()}. It is reused and cleared to null before each row; do not retain it. Unwritten slots remain null.
      * @throws IllegalStateException if the Dataset is frozen (read-only).
      * @throws IllegalArgumentException if the specified column name does not exist in the Dataset, if {@code newColumnNames} is {@code null} or empty
      *         or contains duplicates, or if any of the new column names is {@code null} or empty or already exists in the Dataset, or if {@code
      *         output} is null.
-     * @throws ConcurrentModificationException if {@code output} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column)
      * @throws RuntimeException if {@code output} throws while processing selected cell values
      * @see #divideColumn(String, Collection, Function)
      * @see #combineColumns(Collection, String, Function)
      */
     void divideColumn(String columnName, Collection<String> newColumnNames, BiConsumer<?, Object[]> output)
-            throws IllegalStateException, IllegalArgumentException, ConcurrentModificationException, RuntimeException;
+            throws IllegalStateException, IllegalArgumentException, RuntimeException;
 
     /**
      * Divides a column into two new columns in the Dataset using a BiConsumer.
-     * <br />
+     * <br>
      * The division is performed by applying a BiConsumer to each value in the specified column.
      * The BiConsumer takes the current value and a Pair object, and it should populate the Pair with the new values for the new columns.
-     * <br />
+     * <br>
      * The new columns are added at the position of the original column, and the original column is removed.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2491,22 +2494,20 @@ public sealed interface Dataset permits RowDataset {
      * @throws IllegalArgumentException if the specified column name does not exist in the Dataset, if {@code newColumnNames} or {@code output} is
      *         {@code null}, if either new column name is {@code null} or empty, if the two new column names are equal, or if either already exists in
      *         the Dataset.
-     * @throws ConcurrentModificationException if {@code output} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column)
      * @throws RuntimeException if {@code output} throws while processing selected cell values
      * @see #divideColumn(String, Collection, Function)
      * @see #divideColumn(String, Collection, BiConsumer)
      * @see #combineColumns(Tuple2, String, BiFunction)
      */
     void divideColumn(String columnName, Tuple2<String, String> newColumnNames, BiConsumer<?, Pair<Object, Object>> output)
-            throws IllegalStateException, IllegalArgumentException, ConcurrentModificationException, RuntimeException;
+            throws IllegalStateException, IllegalArgumentException, RuntimeException;
 
     /**
      * Divides a column into three new columns in the Dataset using a BiConsumer.
-     * <br />
+     * <br>
      * The division is performed by applying a BiConsumer to each value in the specified column.
      * The BiConsumer takes the current value and a Triple object, and it should populate the Triple with the new values for the new columns.
-     * <br />
+     * <br>
      * The new columns are added at the position of the original column, and the original column is removed.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2534,8 +2535,6 @@ public sealed interface Dataset permits RowDataset {
      * @throws IllegalArgumentException if the specified column name does not exist in the Dataset, if {@code newColumnNames} or {@code output} is
      *         {@code null}, if any new column name is {@code null} or empty, if two of the three new column names are equal, or if any already exists
      *         in the Dataset.
-     * @throws ConcurrentModificationException if {@code output} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column)
      * @throws RuntimeException if {@code output} throws while processing selected cell values
      * @see #divideColumn(String, Collection, Function)
      * @see #divideColumn(String, Collection, BiConsumer)
@@ -2543,18 +2542,18 @@ public sealed interface Dataset permits RowDataset {
      * @see #combineColumns(Tuple3, String, TriFunction)
      */
     void divideColumn(String columnName, Tuple3<String, String, String> newColumnNames, BiConsumer<?, Triple<Object, Object, Object>> output)
-            throws IllegalStateException, IllegalArgumentException, ConcurrentModificationException, RuntimeException;
+            throws IllegalStateException, IllegalArgumentException, RuntimeException;
 
     /**
      * Retrieves the data of the Dataset as a Stream of ImmutableList.
-     * <br />
+     * <br>
      * Each ImmutableList represents a column of data in the Dataset, streamed in column order. Each list is a
      * read-only <i>view</i> backed by this Dataset (as returned by {@link #getColumn(int)}), not a snapshot.
      * The returned stream does not hold external resources and does not need to be closed.
-     * <br />
-     * Like the other lazy sources, the returned Stream is fail-fast: a structural modification of this Dataset
-     * between this call and traversal throws {@link java.util.ConcurrentModificationException}. Writing a cell
-     * value is not a structural modification and leaves the stream valid.
+     * <br>
+     * Like the other lazy sources, the returned Stream must not be traversed after a structural modification of this
+     * Dataset made after this call: that is not checked. Writing a cell value is not a structural modification and leaves
+     * the stream valid.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2573,9 +2572,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the data of the Dataset as a Map.
-     * <br />
+     * <br>
      * Each entry in the Map represents a column in the Dataset, where the key is the column name and the value is an ImmutableList of objects in that column.
-     * <br />
+     * <br>
      * A new, modifiable map is returned on each call and its iteration order is the Dataset's column order;
      * modifying it does not affect this Dataset. Each value, however, is a read-only <i>view</i> backed by this
      * Dataset (as returned by {@link #getColumn(String)}), not a snapshot.
@@ -2598,7 +2597,7 @@ public sealed interface Dataset permits RowDataset {
     // DatasetBuilder builder();
     /**
      * Adds a new row to the Dataset.
-     * <br />
+     * <br>
      * The row can be represented in various formats such as an Object array, List, Map, or a Bean with getter/setter methods.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2607,26 +2606,25 @@ public sealed interface Dataset permits RowDataset {
      * dataset.addRow(Arrays.asList(101, "John Doe", 30));
      * }</pre>
      *
-     * <p>Adding any row to a Dataset without columns throws IllegalArgumentException. Inputs are read before structural mutation.</p>
+     * <p>Adding any row to a Dataset without columns throws IllegalArgumentException. Inputs are read before structural mutation.
+     * Reading the input (for example a bean getter) must not modify this Dataset other than freezing it; that is not checked
+     * (see <a href="#no-modification-during-calls">No modification during a call</a>).</p>
      *
      * @param row the new row to be added to the Dataset. It can be an Object array, List, Map, or a Bean with getter/setter methods.
      *            A positional row (array or Collection) must hold <i>exactly</i> as many values as this Dataset
      *            has columns; a Map or Bean must supply every column name. A Bean supplies a nested column such as
      *            {@code address.city} through its property chain (as {@code getRow}/{@code toList} with a bean class fill it;
      *            {@code null} when a link is {@code null}); a chain through a collection-valued property is not supported.
-     * @throws IllegalStateException if the Dataset is frozen (read-only).
+     * @throws IllegalStateException if the Dataset is frozen (read-only), or becomes frozen while reading {@code row}.
      * @throws IllegalArgumentException if row is null, uses an unsupported representation, has a positional size different from the column count,
      *         omits a required map key or bean property, or the Dataset has no columns
-     * @throws ConcurrentModificationException if reading an input row (for example a bean getter) adds a column to, removes one
-     *         from, or moves one within this Dataset - including removing a column and adding it back, which keeps the column
-     *         count; no row is added. Renaming a column is allowed: the remaining values are read by its new name
      * @throws RuntimeException if reading a bean property while normalizing an input row fails
      */
-    void addRow(Object row) throws IllegalStateException, IllegalArgumentException, ConcurrentModificationException, RuntimeException;
+    void addRow(Object row) throws IllegalStateException, IllegalArgumentException, RuntimeException;
 
     /**
      * Adds a new row to the Dataset at the specified position.
-     * <br />
+     * <br>
      * The row can be represented in various formats such as an Object array, List, Map, or a Bean with getter/setter methods.
      * Existing rows at and after the new row position are shifted down.
      *
@@ -2636,7 +2634,9 @@ public sealed interface Dataset permits RowDataset {
      * dataset.addRow(0, new Object[] {2, "Bob"});
      * }</pre>
      *
-     * <p>Adding any row to a Dataset without columns throws IllegalArgumentException. Inputs are read before structural mutation.</p>
+     * <p>Adding any row to a Dataset without columns throws IllegalArgumentException. Inputs are read before structural mutation.
+     * Reading the input (for example a bean getter) must not modify this Dataset other than freezing it; that is not checked
+     * (see <a href="#no-modification-during-calls">No modification during a call</a>).</p>
      *
      * @param newRowPosition the position at which the new row should be added. Must be in the range {@code [0, size()]}; passing {@code size()} appends.
      * @param row the new row to be added to the Dataset. It can be an Object array, List, Map, or a Bean with getter/setter methods.
@@ -2644,21 +2644,17 @@ public sealed interface Dataset permits RowDataset {
      *            has columns; a Map or Bean must supply every column name. A Bean supplies a nested column such as
      *            {@code address.city} through its property chain (as {@code getRow}/{@code toList} with a bean class fill it;
      *            {@code null} when a link is {@code null}); a chain through a collection-valued property is not supported.
-     * @throws IllegalStateException if the Dataset is frozen (read-only).
+     * @throws IllegalStateException if the Dataset is frozen (read-only), or becomes frozen while reading {@code row}.
      * @throws IllegalArgumentException if row is null, uses an unsupported representation, has a positional size different from the column count,
      *         omits a required map key or bean property, or the Dataset has no columns
      * @throws IndexOutOfBoundsException if {@code newRowPosition < 0} or {@code newRowPosition > size()}.
-     * @throws ConcurrentModificationException if reading an input row (for example a bean getter) adds a column to, removes one
-     *         from, or moves one within this Dataset - including removing a column and adding it back, which keeps the column
-     *         count; no row is added. Renaming a column is allowed: the remaining values are read by its new name
      * @throws RuntimeException if reading a bean property while normalizing an input row fails
      */
-    void addRow(int newRowPosition, Object row)
-            throws IllegalStateException, IllegalArgumentException, IndexOutOfBoundsException, ConcurrentModificationException, RuntimeException;
+    void addRow(int newRowPosition, Object row) throws IllegalStateException, IllegalArgumentException, IndexOutOfBoundsException, RuntimeException;
 
     /**
      * Adds multiple new rows to the Dataset.
-     * <br />
+     * <br>
      * Each row can be represented as an Object array, Collection, Map, or bean. A batch may mix these
      * representations; every row is interpreted independently and must provide a value for every Dataset column.
      * All rows are validated and converted before insertion begins.
@@ -2673,22 +2669,22 @@ public sealed interface Dataset permits RowDataset {
      * dataset.addRows(newRows);
      * }</pre>
      *
-     * <p>Adding any row to a Dataset without columns throws IllegalArgumentException. Inputs are read before structural mutation.</p>
+     * <p>Adding any row to a Dataset without columns throws IllegalArgumentException. Inputs are read before structural mutation.
+     * Reading the input (for example a bean getter) must not modify this Dataset other than freezing it; that is not checked
+     * (see <a href="#no-modification-during-calls">No modification during a call</a>).</p>
      *
-     * @param rows a collection of new rows to be added to the Dataset. Each row can independently be an Object array, Collection, Map, or bean.
-     * @throws IllegalStateException if the Dataset is frozen (read-only).
+     * @param rows a collection of new rows to be added to the Dataset; may be {@code null} or empty, in which case
+     *        no rows are added (after checking frozen state). Each row can independently be an Object array, Collection, Map, or bean.
+     * @throws IllegalStateException if the Dataset is frozen (read-only), or becomes frozen while reading {@code rows}.
      * @throws IllegalArgumentException if any row is {@code null}, uses an unsupported representation, holds a number of positional values different
      *         from the column count, or does not provide a value for every named column, or rows are added without columns.
-     * @throws ConcurrentModificationException if reading an input row (for example a bean getter) adds a column to, removes one
-     *         from, or moves one within this Dataset - including removing a column and adding it back, which keeps the column
-     *         count; no row is added. Renaming a column is allowed: the remaining values are read by its new name
      * @throws RuntimeException if reading a bean property while normalizing an input row fails
      */
-    void addRows(Collection<?> rows) throws IllegalStateException, IllegalArgumentException, ConcurrentModificationException, RuntimeException;
+    void addRows(Collection<?> rows) throws IllegalStateException, IllegalArgumentException, RuntimeException;
 
     /**
      * Adds multiple new rows to the Dataset at the specified position.
-     * <br />
+     * <br>
      * Each row can be represented as an Object array, Collection, Map, or bean. A batch may mix these
      * representations; every row is interpreted independently and must provide a value for every Dataset column.
      * All rows are validated and converted before insertion begins.
@@ -2700,25 +2696,24 @@ public sealed interface Dataset permits RowDataset {
      * dataset.addRows(1, Arrays.asList(new Object[] {2}, Arrays.asList(3)));
      * }</pre>
      *
-     * <p>Adding any row to a Dataset without columns throws IllegalArgumentException. Inputs are read before structural mutation.</p>
+     * <p>Adding any row to a Dataset without columns throws IllegalArgumentException. Inputs are read before structural mutation.
+     * Reading the input (for example a bean getter) must not modify this Dataset other than freezing it; that is not checked
+     * (see <a href="#no-modification-during-calls">No modification during a call</a>).</p>
      *
      * @param newRowPosition the position at which the new rows should be added. Must be in the range {@code [0, size()]}; passing {@code size()} appends.
-     * @param rows a collection of new rows to be added to the Dataset. Each row can independently be an Object array, Collection, Map, or bean.
-     * @throws IllegalStateException if the Dataset is frozen (read-only).
+     * @param rows a collection of new rows to be added to the Dataset; may be {@code null} or empty, in which case
+     *        no rows are added (after checking frozen state and {@code newRowPosition}). Each row can independently be an Object array, Collection, Map, or bean.
+     * @throws IllegalStateException if the Dataset is frozen (read-only), or becomes frozen while reading {@code rows}.
      * @throws IndexOutOfBoundsException if {@code newRowPosition < 0} or {@code newRowPosition > size()}.
      * @throws IllegalArgumentException if any row is {@code null}, uses an unsupported representation, holds a number of positional values different
      *         from the column count, or does not provide a value for every named column, or rows are added without columns.
-     * @throws ConcurrentModificationException if reading an input row (for example a bean getter) adds a column to, removes one
-     *         from, or moves one within this Dataset - including removing a column and adding it back, which keeps the column
-     *         count; no row is added. Renaming a column is allowed: the remaining values are read by its new name
      * @throws RuntimeException if reading a bean property while normalizing an input row fails
      */
-    void addRows(int newRowPosition, Collection<?> rows)
-            throws IllegalStateException, IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, RuntimeException;
+    void addRows(int newRowPosition, Collection<?> rows) throws IllegalStateException, IndexOutOfBoundsException, IllegalArgumentException, RuntimeException;
 
     /**
      * Removes a row from the Dataset.
-     * <br />
+     * <br>
      * The row is identified by its index. All data in the row is removed.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2739,7 +2734,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Removes multiple rows from the Dataset.
-     * <br />
+     * <br>
      * The rows are identified by their indices, which refer to positions in this Dataset before any removal
      * takes place. All indices are validated before the first row is removed, so the call either removes every
      * listed row or leaves the Dataset unchanged.
@@ -2762,7 +2757,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Removes a range of rows from the Dataset.
-     * <br />
+     * <br>
      * The range is specified by an inclusive start index and an exclusive end index. All rows within this range are removed.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2784,10 +2779,10 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Removes duplicate rows from the Dataset based on values in the specified key column.
-     * <br />
+     * <br>
      * This method identifies rows that have duplicate values in the specified column and removes all but the first occurrence.
      * Key values use object equality, except that arrays use deep content equality; null keys match other null keys.
-     * <br />
+     * <br>
      * The first row encountered with a particular key value is retained, and subsequent rows with the same key value are removed.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2815,10 +2810,10 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Removes duplicate rows from the Dataset based on the key extracted from the specified column by a custom key extractor function.
-     * <br />
+     * <br>
      * This method identifies rows that have duplicate values in the specified column, as determined by the provided key extractor function, and removes all but the first occurrence.
      * Extracted keys use object equality, except that arrays use deep content equality; null keys match other null keys.
-     * <br />
+     * <br>
      * The first row encountered with a particular key value is retained, and subsequent rows with the same key value are removed.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2839,22 +2834,19 @@ public sealed interface Dataset permits RowDataset {
      * @param keyExtractor the function to extract the key from the column value. It takes the column value as input and returns the key used for comparison.
      * @throws IllegalStateException if the Dataset is frozen (read-only).
      * @throws IllegalArgumentException if the specified column name does not exist in the Dataset, or if {@code keyExtractor} is {@code null}.
-     * @throws ConcurrentModificationException if {@code keyExtractor} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column)
      * @throws RuntimeException if {@code keyExtractor} throws while extracting a key from a selected row
      * @see #removeDuplicateRowsBy(String)
      * @see #removeDuplicateRowsBy(Collection)
      * @see #distinctBy(String, Function)
      */
-    void removeDuplicateRowsBy(String keyColumnName, Function<?, ?> keyExtractor)
-            throws IllegalStateException, IllegalArgumentException, ConcurrentModificationException, RuntimeException;
+    void removeDuplicateRowsBy(String keyColumnName, Function<?, ?> keyExtractor) throws IllegalStateException, IllegalArgumentException, RuntimeException;
 
     /**
      * Removes duplicate rows from the Dataset based on values in the specified key columns.
-     * <br />
+     * <br>
      * This method identifies rows that have duplicate values across the specified columns and removes all but the first occurrence.
      * Corresponding key values use object equality, except that arrays use deep content equality; null values match other null values.
-     * <br />
+     * <br>
      * The first row encountered with a particular combination of key values is retained, and subsequent rows with the same combination are removed.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2882,10 +2874,10 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Removes duplicate rows from the Dataset based on the key extracted from the specified columns by a custom key extractor function.
-     * <br />
+     * <br>
      * This method identifies rows that have duplicate values across the specified columns, as determined by the provided key extractor function, and removes all but the first occurrence.
      * Extracted keys use object equality, except that arrays use deep content equality; null keys match other null keys.
-     * <br />
+     * <br>
      * The first row encountered with a particular combination of key values is retained, and subsequent rows with the same combination are removed.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2908,19 +2900,17 @@ public sealed interface Dataset permits RowDataset {
      *            <a href="#reused-row-arguments">Reused row arguments</a>.
      * @throws IllegalStateException if the Dataset is frozen (read-only).
      * @throws IllegalArgumentException if keyColumnNames is null or empty, contains duplicate or missing names, or keyExtractor is null
-     * @throws ConcurrentModificationException if {@code keyExtractor} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column)
      * @throws RuntimeException if {@code keyExtractor} throws while extracting a key from a selected row
      * @see #removeDuplicateRowsBy(Collection)
      * @see #removeDuplicateRowsBy(String)
      * @see #distinctBy(Collection, Function)
      */
     void removeDuplicateRowsBy(Collection<String> keyColumnNames, Function<? super DisposableObjArray, ?> keyExtractor)
-            throws IllegalStateException, IllegalArgumentException, ConcurrentModificationException, RuntimeException;
+            throws IllegalStateException, IllegalArgumentException, RuntimeException;
 
     /**
      * Updates a specific row in the Dataset.
-     * <br />
+     * <br>
      * The update is performed by applying a function to each value in the specified row one by one. The function takes the current value and returns the new value.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2934,8 +2924,6 @@ public sealed interface Dataset permits RowDataset {
      * @throws IllegalStateException if the Dataset is frozen (read-only).
      * @throws IndexOutOfBoundsException if the specified {@code rowIndex} is out of bounds.
      * @throws IllegalArgumentException if {@code function} is {@code null}.
-     * @throws ConcurrentModificationException if {@code function} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column); cells updated before the modification keep their new values
      * @throws RuntimeException if {@code function} throws while processing selected cell values; the update is in place and not all-or-nothing,
      *         so cells already updated keep their new values (see <a href="#in-place-updates">In-place updates</a>)
      */
@@ -2943,7 +2931,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Updates the values in the specified rows of the Dataset.
-     * <br />
+     * <br>
      * The update is performed by applying a function to each value in the specified rows. The function takes the row index, column name, and current value, and returns the new value.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2960,8 +2948,6 @@ public sealed interface Dataset permits RowDataset {
      * @throws IllegalStateException if the Dataset is frozen (read-only).
      * @throws IllegalArgumentException if {@code rowIndexesToUpdate} or {@code function} is {@code null}.
      * @throws IndexOutOfBoundsException if any of the specified indices is out of bounds.
-     * @throws ConcurrentModificationException if {@code function} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column); cells updated before the modification keep their new values
      * @throws RuntimeException if {@code function} throws while processing selected cell values; the update is in place and not all-or-nothing,
      *         so cells already updated keep their new values (see <a href="#in-place-updates">In-place updates</a>)
      */
@@ -2972,7 +2958,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Updates all the values in the Dataset.
-     * <br />
+     * <br>
      * The update is performed by applying a function to each value in the Dataset. The function takes the current value and returns the new value.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2985,8 +2971,6 @@ public sealed interface Dataset permits RowDataset {
      * @param function the function to be applied to each value in the Dataset. It takes the current value and returns the new value.
      * @throws IllegalStateException if the Dataset is frozen (read-only).
      * @throws IllegalArgumentException if {@code function} is {@code null}.
-     * @throws ConcurrentModificationException if {@code function} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column); cells updated before the modification keep their new values
      * @throws RuntimeException if {@code function} throws while processing selected cell values; the update is in place and not all-or-nothing,
      *         so cells already updated keep their new values (see <a href="#in-place-updates">In-place updates</a>)
      */
@@ -2994,7 +2978,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Updates all the values in the Dataset.
-     * <br />
+     * <br>
      * The update is performed by applying a function to each value in the Dataset. The function takes the row index, column name, and current value, and returns the new value.
      *
      * <p><b>Usage Examples:</b></p>
@@ -3011,8 +2995,6 @@ public sealed interface Dataset permits RowDataset {
      * @param function the function to be applied to each value in the Dataset. It takes the row index, column name, and current value, and returns the new value.
      * @throws IllegalStateException if the Dataset is frozen (read-only).
      * @throws IllegalArgumentException if {@code function} is {@code null}.
-     * @throws ConcurrentModificationException if {@code function} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column); cells updated before the modification keep their new values
      * @throws RuntimeException if {@code function} throws while processing selected cell values; the update is in place and not all-or-nothing,
      *         so cells already updated keep their new values (see <a href="#in-place-updates">In-place updates</a>)
      */
@@ -3020,7 +3002,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Replaces values in the Dataset that satisfy a specified condition with a new value.
-     * <br />
+     * <br>
      * The predicate takes each value in the Dataset as input and returns a boolean indicating whether the value should be replaced.
      *
      * <p><b>Usage Examples:</b></p>
@@ -3034,8 +3016,6 @@ public sealed interface Dataset permits RowDataset {
      * @param newValue the new value to replace the values that satisfy the condition.
      * @throws IllegalStateException if the Dataset is frozen (read-only).
      * @throws IllegalArgumentException if {@code predicate} is {@code null}.
-     * @throws ConcurrentModificationException if {@code predicate} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column); cells updated before the modification keep their new values
      * @throws RuntimeException if {@code predicate} throws; the replacement is in place and not all-or-nothing, so cells
      *         already replaced keep {@code newValue} (see <a href="#in-place-updates">In-place updates</a>)
      */
@@ -3043,7 +3023,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Replaces values in the Dataset that satisfy a specified condition with a new value.
-     * <br />
+     * <br>
      * The predicate takes the row index, column name, and each value in the Dataset as input, and returns a boolean indicating whether the value should be replaced.
      *
      * <p><b>Usage Examples:</b></p>
@@ -3056,8 +3036,6 @@ public sealed interface Dataset permits RowDataset {
      * @param newValue the new value to replace the values that satisfy the condition.
      * @throws IllegalStateException if the Dataset is frozen (read-only).
      * @throws IllegalArgumentException if {@code predicate} is {@code null}.
-     * @throws ConcurrentModificationException if {@code predicate} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column); cells updated before the modification keep their new values
      * @throws RuntimeException if {@code predicate} throws; the replacement is in place and not all-or-nothing, so cells
      *         already replaced keep {@code newValue} (see <a href="#in-place-updates">In-place updates</a>)
      */
@@ -3065,7 +3043,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Prepends the provided Dataset to the current Dataset.
-     * <br />
+     * <br>
      * The operation is performed by adding all rows from the provided Dataset to the beginning of the current Dataset.
      * The provided Dataset must have the same column-name set. Column order may differ; values are aligned by name.
      * The properties from the provided Dataset will also be merged into the current Dataset, with the properties from the provided Dataset taking precedence in case of conflicts.
@@ -3102,7 +3080,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Appends the provided Dataset to the current Dataset.
-     * <br />
+     * <br>
      * The operation is performed by adding all rows from the provided Dataset to the end of the current Dataset.
      * The provided Dataset must have the same column-name set. Column order may differ; values are aligned by name.
      * The properties from the provided Dataset will also be merged into the current Dataset, with the properties from the provided Dataset taking precedence in case of conflicts.
@@ -3139,7 +3117,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Merges all the rows and columns from another Dataset into this Dataset.
-     * <br />
+     * <br>
      * If there are columns in the other Dataset that are not present in this Dataset, they will be added to this Dataset with {@code null} values for rows from this Dataset.
      * If there are columns in this Dataset that are not present in the other Dataset, they will also be included with {@code null} values for rows from the other Dataset.
      * Duplicated rows in the resulting Dataset will NOT be eliminated.
@@ -3178,7 +3156,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Merges all the rows and columns from another Dataset into this Dataset with an option to require the same columns.
-     * <br />
+     * <br>
      * If there are columns in the other Dataset that are not present in this Dataset, they will be added to this Dataset with {@code null} values for rows from this Dataset.
      * If there are columns in this Dataset that are not present in the other Dataset, they will also be included with {@code null} values for rows from the other Dataset.
      * Duplicated rows in the resulting Dataset will NOT be eliminated.
@@ -3220,7 +3198,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Merges selected columns from another Dataset into this Dataset.
-     * <br />
+     * <br>
      * If there are selected columns in the other Dataset that are not present in this Dataset, they will be added to this Dataset with {@code null} values for rows from this Dataset.
      * Columns of this Dataset that are not selected (whether or not the other Dataset has them) get {@code null} values for rows from the other Dataset.
      * All rows from the other Dataset will be added to this Dataset, but only with values from the specified columns (other columns will have {@code null} values).
@@ -3264,7 +3242,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Merges selected columns from a specified row range of another Dataset into this Dataset.
-     * <br />
+     * <br>
      * If there are selected columns in the other Dataset that are not present in this Dataset, they will be added to this Dataset with {@code null} values for rows from this Dataset.
      * Columns of this Dataset that are not selected (whether or not the other Dataset has them) get {@code null} values for rows from the other Dataset.
      * Only rows within the specified range from the other Dataset will be added to this Dataset, and only with values from the specified columns (other columns will have {@code null} values).
@@ -3313,12 +3291,12 @@ public sealed interface Dataset permits RowDataset {
     /**
      * Retrieves the current row number in the Dataset.
      * {@code 0} is returned if {@link #moveToRow(int)} has not been called yet.
-     * <br />
+     * <br>
      * Removing rows, or clearing the Dataset, can move the cursor: if it would be left past the last row it is
      * clamped to the last remaining row, and it is reset to {@code 0} when no rows remain. This method can
      * therefore return an index the caller never selected. Reordering rows ({@code sortBy}, {@code moveRow})
      * leaves the index alone but changes which row it designates.
-     * <br />
+     * <br>
      * This method is typically used when iterating over the rows in the Dataset.
      *
      * <p><b>Usage Examples:</b></p>
@@ -3335,9 +3313,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Moves the cursor to the row in this Dataset object specified by the given index.
-     * <br />
+     * <br>
      * This method is typically used when navigating through the rows in the Dataset.
-     * <br />
+     * <br>
      * The position is not pinned to the row's identity: a later row removal can clamp it (see
      * {@link #currentRowIndex()}) and a later reordering can change which row it designates.
      *
@@ -3355,17 +3333,18 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Returns a cursor-free, named accessor for the row at the specified index.
-     * <br />
+     * <br>
      * This is the stateless alternative to {@link #moveToRow(int)} plus the single-argument
      * {@code get}/{@code set}/{@code isNull} family: it names both coordinates explicitly, so it neither
      * reads nor moves the shared cursor and two pieces of code can work on different rows of the same
      * Dataset without interfering with each other.
      *
      * <p>The returned {@link Row} is an <i>indexed</i> view (see <a href="#view-semantics">View semantics</a>):
-     * it holds the row index, not a copy of the row. Adding, removing or reordering rows invalidates the
-     * accessor; subsequent access throws {@link java.util.ConcurrentModificationException}. Reacquire it
-     * after a structural row or column change (including column renaming). Cell edits and cursor movement remain visible without invalidating it.
-     * An invalidated accessor's {@code toString()} returns a diagnostic marker instead of reading its cells.
+     * it holds the row index, not a copy of the row. Adding, removing or reordering rows, or a structural column change (including column
+     * renaming), invalidates the accessor: it must not be used afterwards. That is not checked, except that an accessor of a
+     * slice invalidated by its parent throws {@link java.util.ConcurrentModificationException} (and its {@code toString()}
+     * returns a diagnostic marker instead of reading its cells). Reacquire it after such a change. Cell edits and cursor
+     * movement remain visible without invalidating it.
      * Use {@link #getRow(int, Class)} when an independent snapshot is wanted.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -3396,10 +3375,11 @@ public sealed interface Dataset permits RowDataset {
      *
      * <p>A {@code Row} is a live view bound to a row <i>index</i>, not a snapshot of that row's values: reads
      * see the Dataset's current contents and writes go straight through to it. Adding, removing or reordering
-     * rows invalidates existing accessors: subsequent access throws {@link java.util.ConcurrentModificationException}.
-     * Structural column changes, including renaming, also invalidate the accessor. Reacquire the view with
-     * {@link Dataset#row(int)} after such a change. Cell edits and cursor movement do not invalidate it.
-     * An invalidated view's {@code toString()} returns a diagnostic marker. It is not thread-safe,
+     * rows, and structural column changes including renaming, invalidate existing accessors: an invalidated accessor must
+     * not be used. That is not checked, except that an accessor of a slice invalidated by its parent throws
+     * {@link java.util.ConcurrentModificationException} (and its {@code toString()} returns a diagnostic marker).
+     * Reacquire the view with {@link Dataset#row(int)} after such a change. Cell edits and cursor movement do not
+     * invalidate it. It is not thread-safe,
      * and it holds a reference to its Dataset.</p>
      *
      * <p>Value conversion follows {@link Dataset}'s: {@code getBoolean} expects a {@link Boolean},
@@ -3415,7 +3395,7 @@ public sealed interface Dataset permits RowDataset {
          * Returns the zero-based index of the row this accessor is bound to.
          *
          * @return the bound row index
-         * @throws ConcurrentModificationException if a structural row or column change invalidated this accessor
+         * @throws ConcurrentModificationException if this accessor's Dataset is a slice invalidated by a structural row change in its parent
          */
         int rowIndex() throws ConcurrentModificationException;
 
@@ -3423,7 +3403,7 @@ public sealed interface Dataset permits RowDataset {
          * Returns the number of columns in the underlying Dataset.
          *
          * @return the current column count
-         * @throws ConcurrentModificationException if a structural row or column change invalidated this accessor
+         * @throws ConcurrentModificationException if this accessor's Dataset is a slice invalidated by a structural row change in its parent
          */
         int columnCount() throws ConcurrentModificationException;
 
@@ -3432,7 +3412,7 @@ public sealed interface Dataset permits RowDataset {
          *
          * @param columnName the column name (case-sensitive)
          * @return the zero-based index of that column
-         * @throws ConcurrentModificationException if a structural row or column change invalidated this accessor
+         * @throws ConcurrentModificationException if this accessor's Dataset is a slice invalidated by a structural row change in its parent
          * @throws IllegalArgumentException if the column does not exist in the underlying Dataset
          */
         int columnIndex(String columnName) throws ConcurrentModificationException, IllegalArgumentException;
@@ -3443,7 +3423,7 @@ public sealed interface Dataset permits RowDataset {
          * @param <T> the expected value type; no conversion is performed
          * @param columnIndex the zero-based column index
          * @return the value, possibly {@code null}
-         * @throws ConcurrentModificationException if a structural row or column change invalidated this accessor
+         * @throws ConcurrentModificationException if this accessor's Dataset is a slice invalidated by a structural row change in its parent
          * @throws IndexOutOfBoundsException if {@code columnIndex} is out of bounds
          */
         @MayReturnNull
@@ -3454,7 +3434,7 @@ public sealed interface Dataset permits RowDataset {
          *
          * @param columnIndex the zero-based column index
          * @param value the new value, which may be {@code null}
-         * @throws ConcurrentModificationException if a structural row or column change invalidated this accessor
+         * @throws ConcurrentModificationException if this accessor's Dataset is a slice invalidated by a structural row change in its parent
          * @throws IllegalStateException if the underlying Dataset is frozen
          * @throws IndexOutOfBoundsException if {@code columnIndex} is out of bounds
          */
@@ -3466,7 +3446,7 @@ public sealed interface Dataset permits RowDataset {
          * @param <T> the expected value type; no conversion is performed
          * @param columnName the column name (case-sensitive)
          * @return the value, possibly {@code null}
-         * @throws ConcurrentModificationException if a structural row or column change invalidated this accessor
+         * @throws ConcurrentModificationException if this accessor's Dataset is a slice invalidated by a structural row change in its parent
          * @throws IllegalArgumentException if the column does not exist
          */
         @MayReturnNull
@@ -3479,11 +3459,11 @@ public sealed interface Dataset permits RowDataset {
          *
          * @param columnName the column name (case-sensitive)
          * @param value the new value, which may be {@code null}
-         * @throws ConcurrentModificationException if a structural row or column change invalidated this accessor
-         * @throws IllegalArgumentException if the column does not exist
+         * @throws ConcurrentModificationException if this accessor's Dataset is a slice invalidated by a structural row change in its parent
          * @throws IllegalStateException if the underlying Dataset is frozen
+         * @throws IllegalArgumentException if the column does not exist
          */
-        default void set(final String columnName, final Object value) throws ConcurrentModificationException, IllegalArgumentException, IllegalStateException {
+        default void set(final String columnName, final Object value) throws ConcurrentModificationException, IllegalStateException, IllegalArgumentException {
             set(columnIndex(columnName), value);
         }
 
@@ -3492,7 +3472,7 @@ public sealed interface Dataset permits RowDataset {
          *
          * @param columnIndex the zero-based column index
          * @return whether the cell is {@code null}
-         * @throws ConcurrentModificationException if a structural row or column change invalidated this accessor
+         * @throws ConcurrentModificationException if this accessor's Dataset is a slice invalidated by a structural row change in its parent
          * @throws IndexOutOfBoundsException if the column index is out of bounds
          */
         default boolean isNull(final int columnIndex) throws ConcurrentModificationException, IndexOutOfBoundsException {
@@ -3504,7 +3484,7 @@ public sealed interface Dataset permits RowDataset {
          *
          * @param columnName the column name (case-sensitive)
          * @return whether the cell is {@code null}
-         * @throws ConcurrentModificationException if a structural row or column change invalidated this accessor
+         * @throws ConcurrentModificationException if this accessor's Dataset is a slice invalidated by a structural row change in its parent
          * @throws IllegalArgumentException if the named column does not exist
          */
         default boolean isNull(final String columnName) throws ConcurrentModificationException, IllegalArgumentException {
@@ -3516,7 +3496,7 @@ public sealed interface Dataset permits RowDataset {
          *
          * @param columnIndex the zero-based column index
          * @return the cell's {@code boolean} value, or {@code false} for {@code null}
-         * @throws ConcurrentModificationException if a structural row or column change invalidated this accessor
+         * @throws ConcurrentModificationException if this accessor's Dataset is a slice invalidated by a structural row change in its parent
          * @throws IndexOutOfBoundsException if the column index is out of bounds
          * @throws ClassCastException if a non-null cell is not a {@link Boolean}
          */
@@ -3531,7 +3511,7 @@ public sealed interface Dataset permits RowDataset {
          *
          * @param columnName the column name (case-sensitive)
          * @return the cell's {@code boolean} value, or {@code false} for {@code null}
-         * @throws ConcurrentModificationException if a structural row or column change invalidated this accessor
+         * @throws ConcurrentModificationException if this accessor's Dataset is a slice invalidated by a structural row change in its parent
          * @throws IllegalArgumentException if the named column does not exist
          * @throws ClassCastException if a non-null cell is not a {@link Boolean}
          */
@@ -3540,11 +3520,11 @@ public sealed interface Dataset permits RowDataset {
         }
 
         /**
-         * Returns the {@code char} value in the specified column, or {@code 0} if the cell is {@code null}.
+         * Returns the {@code char} value in the specified column, or {@code '\0'} if the cell is {@code null}.
          *
          * @param columnIndex the zero-based column index
-         * @return the cell's {@code char} value, or {@code 0} for {@code null}
-         * @throws ConcurrentModificationException if a structural row or column change invalidated this accessor
+         * @return the cell's {@code char} value, or {@code '\0'} for {@code null}
+         * @throws ConcurrentModificationException if this accessor's Dataset is a slice invalidated by a structural row change in its parent
          * @throws IndexOutOfBoundsException if the column index is out of bounds
          * @throws ClassCastException if a non-null cell is not a {@link Character}
          */
@@ -3555,11 +3535,11 @@ public sealed interface Dataset permits RowDataset {
         }
 
         /**
-         * Returns the {@code char} value in the named column, or {@code 0} if the cell is {@code null}.
+         * Returns the {@code char} value in the named column, or {@code '\0'} if the cell is {@code null}.
          *
          * @param columnName the column name (case-sensitive)
-         * @return the cell's {@code char} value, or {@code 0} for {@code null}
-         * @throws ConcurrentModificationException if a structural row or column change invalidated this accessor
+         * @return the cell's {@code char} value, or {@code '\0'} for {@code null}
+         * @throws ConcurrentModificationException if this accessor's Dataset is a slice invalidated by a structural row change in its parent
          * @throws IllegalArgumentException if the named column does not exist
          * @throws ClassCastException if a non-null cell is not a {@link Character}
          */
@@ -3572,7 +3552,7 @@ public sealed interface Dataset permits RowDataset {
          *
          * @param columnIndex the zero-based column index
          * @return the cell's {@code byte} value, or {@code 0} for {@code null}
-         * @throws ConcurrentModificationException if a structural row or column change invalidated this accessor
+         * @throws ConcurrentModificationException if this accessor's Dataset is a slice invalidated by a structural row change in its parent
          * @throws IndexOutOfBoundsException if the column index is out of bounds
          * @throws ClassCastException if a non-null cell is not a {@link Number}
          */
@@ -3587,7 +3567,7 @@ public sealed interface Dataset permits RowDataset {
          *
          * @param columnName the column name (case-sensitive)
          * @return the cell's {@code byte} value, or {@code 0} for {@code null}
-         * @throws ConcurrentModificationException if a structural row or column change invalidated this accessor
+         * @throws ConcurrentModificationException if this accessor's Dataset is a slice invalidated by a structural row change in its parent
          * @throws IllegalArgumentException if the named column does not exist
          * @throws ClassCastException if a non-null cell is not a {@link Number}
          */
@@ -3600,7 +3580,7 @@ public sealed interface Dataset permits RowDataset {
          *
          * @param columnIndex the zero-based column index
          * @return the cell's {@code short} value, or {@code 0} for {@code null}
-         * @throws ConcurrentModificationException if a structural row or column change invalidated this accessor
+         * @throws ConcurrentModificationException if this accessor's Dataset is a slice invalidated by a structural row change in its parent
          * @throws IndexOutOfBoundsException if the column index is out of bounds
          * @throws ClassCastException if a non-null cell is not a {@link Number}
          */
@@ -3615,7 +3595,7 @@ public sealed interface Dataset permits RowDataset {
          *
          * @param columnName the column name (case-sensitive)
          * @return the cell's {@code short} value, or {@code 0} for {@code null}
-         * @throws ConcurrentModificationException if a structural row or column change invalidated this accessor
+         * @throws ConcurrentModificationException if this accessor's Dataset is a slice invalidated by a structural row change in its parent
          * @throws IllegalArgumentException if the named column does not exist
          * @throws ClassCastException if a non-null cell is not a {@link Number}
          */
@@ -3628,7 +3608,7 @@ public sealed interface Dataset permits RowDataset {
          *
          * @param columnIndex the zero-based column index
          * @return the cell's {@code int} value, or {@code 0} for {@code null}
-         * @throws ConcurrentModificationException if a structural row or column change invalidated this accessor
+         * @throws ConcurrentModificationException if this accessor's Dataset is a slice invalidated by a structural row change in its parent
          * @throws IndexOutOfBoundsException if the column index is out of bounds
          * @throws ClassCastException if a non-null cell is not a {@link Number}
          */
@@ -3643,7 +3623,7 @@ public sealed interface Dataset permits RowDataset {
          *
          * @param columnName the column name (case-sensitive)
          * @return the cell's {@code int} value, or {@code 0} for {@code null}
-         * @throws ConcurrentModificationException if a structural row or column change invalidated this accessor
+         * @throws ConcurrentModificationException if this accessor's Dataset is a slice invalidated by a structural row change in its parent
          * @throws IllegalArgumentException if the named column does not exist
          * @throws ClassCastException if a non-null cell is not a {@link Number}
          */
@@ -3656,7 +3636,7 @@ public sealed interface Dataset permits RowDataset {
          *
          * @param columnIndex the zero-based column index
          * @return the cell's {@code long} value, or {@code 0} for {@code null}
-         * @throws ConcurrentModificationException if a structural row or column change invalidated this accessor
+         * @throws ConcurrentModificationException if this accessor's Dataset is a slice invalidated by a structural row change in its parent
          * @throws IndexOutOfBoundsException if the column index is out of bounds
          * @throws ClassCastException if a non-null cell is not a {@link Number}
          */
@@ -3671,7 +3651,7 @@ public sealed interface Dataset permits RowDataset {
          *
          * @param columnName the column name (case-sensitive)
          * @return the cell's {@code long} value, or {@code 0} for {@code null}
-         * @throws ConcurrentModificationException if a structural row or column change invalidated this accessor
+         * @throws ConcurrentModificationException if this accessor's Dataset is a slice invalidated by a structural row change in its parent
          * @throws IllegalArgumentException if the named column does not exist
          * @throws ClassCastException if a non-null cell is not a {@link Number}
          */
@@ -3684,7 +3664,7 @@ public sealed interface Dataset permits RowDataset {
          *
          * @param columnIndex the zero-based column index
          * @return the cell's {@code float} value, or {@code 0} for {@code null}
-         * @throws ConcurrentModificationException if a structural row or column change invalidated this accessor
+         * @throws ConcurrentModificationException if this accessor's Dataset is a slice invalidated by a structural row change in its parent
          * @throws IndexOutOfBoundsException if the column index is out of bounds
          * @throws ClassCastException if a non-null cell is not a {@link Number}
          */
@@ -3699,7 +3679,7 @@ public sealed interface Dataset permits RowDataset {
          *
          * @param columnName the column name (case-sensitive)
          * @return the cell's {@code float} value, or {@code 0} for {@code null}
-         * @throws ConcurrentModificationException if a structural row or column change invalidated this accessor
+         * @throws ConcurrentModificationException if this accessor's Dataset is a slice invalidated by a structural row change in its parent
          * @throws IllegalArgumentException if the named column does not exist
          * @throws ClassCastException if a non-null cell is not a {@link Number}
          */
@@ -3712,7 +3692,7 @@ public sealed interface Dataset permits RowDataset {
          *
          * @param columnIndex the zero-based column index
          * @return the cell's {@code double} value, or {@code 0} for {@code null}
-         * @throws ConcurrentModificationException if a structural row or column change invalidated this accessor
+         * @throws ConcurrentModificationException if this accessor's Dataset is a slice invalidated by a structural row change in its parent
          * @throws IndexOutOfBoundsException if the column index is out of bounds
          * @throws ClassCastException if a non-null cell is not a {@link Number}
          */
@@ -3727,7 +3707,7 @@ public sealed interface Dataset permits RowDataset {
          *
          * @param columnName the column name (case-sensitive)
          * @return the cell's {@code double} value, or {@code 0} for {@code null}
-         * @throws ConcurrentModificationException if a structural row or column change invalidated this accessor
+         * @throws ConcurrentModificationException if this accessor's Dataset is a slice invalidated by a structural row change in its parent
          * @throws IllegalArgumentException if the named column does not exist
          * @throws ClassCastException if a non-null cell is not a {@link Number}
          */
@@ -3740,7 +3720,7 @@ public sealed interface Dataset permits RowDataset {
          * the Dataset are not reflected in it.
          *
          * @return a new {@code Object[]} holding this row's current values
-         * @throws ConcurrentModificationException if a structural row or column change invalidated this accessor
+         * @throws ConcurrentModificationException if this accessor's Dataset is a slice invalidated by a structural row change in its parent
          */
         default Object[] toArray() throws ConcurrentModificationException {
             final int columnCount = columnCount();
@@ -3756,9 +3736,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves a row from the Dataset as an immutable List of Objects.
-     * <br />
+     * <br>
      * This method is typically used when accessing the data in a specific row.
-     * <br />
+     * <br>
      * The returned list is a read-only <i>view</i> that lazily reads values by row index and column index; it
      * is bound to the row <i>position</i>, not to the row's identity. Sorting or reordering rows therefore
      * changes what it reports, and removing rows can put it out of range. It is also bound to this Dataset's
@@ -3781,7 +3761,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves a row from the Dataset and converts it to a specific type.
-     * <br />
+     * <br>
      * This method is typically used when accessing the data in a specific row and converting it to a specific type.
      * The type can be an Object[], Collection, Map, or a Bean class. For a bean class, a column that has no
      * matching property follows the configured policy (ignored by default); see <a href="#bean-conversion">Bean conversion</a>.
@@ -3812,7 +3792,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves a row from the Dataset as an instance of the specified type.
-     * <br />
+     * <br>
      * This method is typically used when accessing the data in a specific row and converting it to a specific type.
      * The type can be an Object[], Collection, Map, or a Bean class.
      *
@@ -3849,9 +3829,10 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves a row from the Dataset as an instance of the specified type.
-     * <br />
+     * <br>
      * This method is typically used when accessing the data in a specific row and converting it to a specific type.
-     * The type is determined by the provided IntFunction. It must be Object[], Collection, Map, or Bean class.
+     * The type is determined by the provided IntFunction, which must return a mutable Object[], Collection, Map, or Bean instance
+     * (immutable beans and Java {@code record}s cannot be populated in place; use a {@code Class}-based overload instead).
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3865,7 +3846,9 @@ public sealed interface Dataset permits RowDataset {
      *
      * @param <T> the target type of the row.
      * @param rowIndex the index of the row to retrieve. The first row is 0, the second is 1, and so on.
-     * @param rowSupplier the IntFunction that generates an instance of the target type. It takes an integer as input, which is the number of columns in the row, and returns an instance of the target type.
+     * @param rowSupplier the IntFunction that generates a mutable instance of the target type ({@code Object[]}, mutable {@code Collection},
+     *            mutable {@code Map}, or mutable Bean; immutable beans and Java {@code record}s are not supported). It takes the number of
+     *            selected columns in the row and returns the instance to populate in place.
      * @return an instance of the specified type representing the data in the specified row.
      * @throws IndexOutOfBoundsException if the specified {@code rowIndex} is out of bounds.
      * @throws IllegalArgumentException if rowSupplier is null, or its result is unsupported or an array shorter than the selected column
@@ -3873,7 +3856,7 @@ public sealed interface Dataset permits RowDataset {
      * @throws ArrayStoreException if a selected cell is incompatible with the component type of a destination object array
      * @throws NullPointerException if rowSupplier returns null, or a destination collection or map rejects a null cell value
      * @throws ClassCastException if a destination collection or map rejects the type of a selected value
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or Java {@code record}, a selected read-only property cannot accept its value,
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
      * @throws RuntimeException if rowSupplier, destination construction, bean property conversion, or a reflective bean operation fails while
      *         materializing a row
@@ -3883,9 +3866,10 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves a row from the Dataset as an instance of the specified type.
-     * <br />
+     * <br>
      * This method is typically used when accessing the data in a specific row and converting it to a specific type.
-     * The type is determined by the provided IntFunction. It must be Object[], Collection, Map, or Bean class.
+     * The type is determined by the provided IntFunction, which must return a mutable Object[], Collection, Map, or Bean instance
+     * (immutable beans and Java {@code record}s cannot be populated in place; use a {@code Class}-based overload instead).
      * Only the columns specified in the {@code columnNames} collection will be included in the returned row.
      *
      * <p><b>Usage Examples:</b></p>
@@ -3903,7 +3887,9 @@ public sealed interface Dataset permits RowDataset {
      * @param <T> the target type of the row.
      * @param rowIndex the index of the row to retrieve. The first row is 0, the second is 1, and so on.
      * @param columnNames the collection of column names to be included in the returned row.
-     * @param rowSupplier the IntFunction that generates an instance of the target type. It takes an integer as input, which is the number of columns in the row, and returns an instance of the target type.
+     * @param rowSupplier the IntFunction that generates a mutable instance of the target type ({@code Object[]}, mutable {@code Collection},
+     *            mutable {@code Map}, or mutable Bean; immutable beans and Java {@code record}s are not supported). It takes the number of
+     *            selected columns in the row and returns the instance to populate in place.
      * @return an instance of the specified type representing the data in the specified row.
      * @throws IndexOutOfBoundsException if the specified {@code rowIndex} is out of bounds.
      * @throws IllegalArgumentException if columnNames is null, repeats or contains missing names, or is empty while the Dataset has columns;
@@ -3912,7 +3898,7 @@ public sealed interface Dataset permits RowDataset {
      * @throws ArrayStoreException if a selected cell is incompatible with the component type of a destination object array
      * @throws NullPointerException if rowSupplier returns null, or a destination collection or map rejects a null cell value
      * @throws ClassCastException if a destination collection or map rejects the type of a selected value
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or Java {@code record}, a selected read-only property cannot accept its value,
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
      * @throws RuntimeException if rowSupplier, destination construction, bean property conversion, or a reflective bean operation fails while
      *         materializing a row
@@ -3922,7 +3908,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the first row from the Dataset as an Optional array of Objects.
-     * <br />
+     * <br>
      * This method is typically used when you need to access the first row of data in the Dataset.
      * If the Dataset is empty, the returned Optional will be empty.
      *
@@ -3940,7 +3926,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the first row from the Dataset as an instance of the specified type wrapped in an Optional.
-     * <br />
+     * <br>
      * This method is typically used when you need to access the first row of data in the Dataset and convert it to a specific type.
      * The type can be an Object[], Collection, Map, or a Bean class.
      * If the Dataset is empty, the returned Optional will be empty.
@@ -3974,7 +3960,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the first row from the Dataset as an instance of the specified type wrapped in an Optional.
-     * <br />
+     * <br>
      * This method is typically used when you need to access the first row of data in the Dataset and convert it to a specific type.
      * The type is determined by the provided Class object. It can be an Object[], Collection, Map, or a Bean class.
      * Only the columns specified in the {@code columnNames} collection will be included in the returned row.
@@ -4011,9 +3997,10 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the first row from the Dataset as an instance of the specified type wrapped in an Optional.
-     * <br />
+     * <br>
      * This method is typically used when you need to access the first row of data in the Dataset and convert it to a specific type.
-     * The type is determined by the provided IntFunction. It can be an Object[], Collection, Map, or a Bean class.
+     * The type is determined by the provided IntFunction, which must return a mutable Object[], Collection, Map, or Bean instance
+     * (immutable beans and Java {@code record}s cannot be populated in place; use a {@code Class}-based overload instead).
      * If the Dataset is empty, the returned Optional will be empty.
      *
      * <p><b>Usage Examples:</b></p>
@@ -4028,14 +4015,16 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * @param <T> the target type of the row.
-     * @param rowSupplier the IntFunction that generates an instance of the target type. It takes an integer as input, which is the number of columns in the row, and returns an instance of the target type.
+     * @param rowSupplier the IntFunction that generates a mutable instance of the target type ({@code Object[]}, mutable {@code Collection},
+     *            mutable {@code Map}, or mutable Bean; immutable beans and Java {@code record}s are not supported). It takes the number of
+     *            selected columns in the row and returns the instance to populate in place.
      * @return an Optional instance of the specified type representing the data in the first row. If the Dataset is empty, the Optional will be empty.
      * @throws IllegalArgumentException if rowSupplier is null, or when a row is present, its result is unsupported or an array shorter than
      *         the selected column count, or a required bean property is missing or rejects a converted value
      * @throws ArrayStoreException if a selected cell is incompatible with the component type of a destination object array
      * @throws NullPointerException if rowSupplier returns null when a row is present, or a destination collection or map rejects a null cell value
      * @throws ClassCastException if a destination collection or map rejects the type of a selected value
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or Java {@code record}, a selected read-only property cannot accept its value,
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
      * @throws RuntimeException if rowSupplier, destination construction, bean property conversion, or a reflective bean operation fails while
      *         materializing a row
@@ -4045,9 +4034,10 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the first row from the Dataset as an instance of the specified type wrapped in an Optional.
-     * <br />
+     * <br>
      * This method is typically used when you need to access the first row of data in the Dataset and convert it to a specific type.
-     * The type is determined by the provided IntFunction. It can be an Object[], Collection, Map, or a Bean class.
+     * The type is determined by the provided IntFunction, which must return a mutable Object[], Collection, Map, or Bean instance
+     * (immutable beans and Java {@code record}s cannot be populated in place; use a {@code Class}-based overload instead).
      * Only the columns specified in the {@code columnNames} collection will be included in the returned row.
      * If the Dataset is empty, the returned Optional will be empty.
      *
@@ -4065,7 +4055,9 @@ public sealed interface Dataset permits RowDataset {
      *
      * @param <T> the target type of the row.
      * @param columnNames the collection of column names to be included in the returned row.
-     * @param rowSupplier the IntFunction that generates an instance of the target type. It takes an integer as input, which is the number of columns in the row, and returns an instance of the target type.
+     * @param rowSupplier the IntFunction that generates a mutable instance of the target type ({@code Object[]}, mutable {@code Collection},
+     *            mutable {@code Map}, or mutable Bean; immutable beans and Java {@code record}s are not supported). It takes the number of
+     *            selected columns in the row and returns the instance to populate in place.
      * @return an Optional instance of the specified type representing the data in the first row. If the Dataset is empty, the Optional will be empty.
      * @throws IllegalArgumentException if columnNames is null, repeats or contains missing names, or is empty while the Dataset has columns;
      *         rowSupplier is null, or when a row is present, its result is unsupported or an array shorter than the selected column count, or
@@ -4073,7 +4065,7 @@ public sealed interface Dataset permits RowDataset {
      * @throws ArrayStoreException if a selected cell is incompatible with the component type of a destination object array
      * @throws NullPointerException if rowSupplier returns null when a row is present, or a destination collection or map rejects a null cell value
      * @throws ClassCastException if a destination collection or map rejects the type of a selected value
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or Java {@code record}, a selected read-only property cannot accept its value,
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
      * @throws RuntimeException if rowSupplier, destination construction, bean property conversion, or a reflective bean operation fails while
      *         materializing a row
@@ -4083,7 +4075,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the last row from the Dataset as an Optional array of Objects.
-     * <br />
+     * <br>
      * This method is typically used when you need to access the last row of data in the Dataset.
      * If the Dataset is empty, the returned Optional will be empty.
      *
@@ -4106,7 +4098,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the last row from the Dataset as an instance of the specified type wrapped in an Optional.
-     * <br />
+     * <br>
      * This method is typically used when you need to access the last row of data in the Dataset and convert it to a specific type.
      * The type can be an Object[], Collection, Map, or a Bean class.
      * If the Dataset is empty, the returned Optional will be empty.
@@ -4139,7 +4131,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the last row from the Dataset as an instance of the specified type wrapped in an Optional.
-     * <br />
+     * <br>
      * This method is typically used when you need to access the last row of data in the Dataset and convert it to a specific type.
      * The type can be an Object[], Collection, Map, or a Bean class.
      * Only the columns specified in the {@code columnNames} collection will be included in the returned row.
@@ -4173,9 +4165,10 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the last row from the Dataset as an instance of the specified type wrapped in an Optional.
-     * <br />
+     * <br>
      * This method is typically used when you need to access the last row of data in the Dataset and convert it to a specific type.
-     * The type is determined by the provided IntFunction. It can be an Object[], Collection, Map, or a Bean class.
+     * The type is determined by the provided IntFunction, which must return a mutable Object[], Collection, Map, or Bean instance
+     * (immutable beans and Java {@code record}s cannot be populated in place; use a {@code Class}-based overload instead).
      * If the Dataset is empty, the returned Optional will be empty.
      *
      * <p><b>Usage Examples:</b></p>
@@ -4191,14 +4184,16 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * @param <T> the target type of the row.
-     * @param rowSupplier the IntFunction that generates an instance of the target type. It takes an integer as input, which is the number of columns in the row, and returns an instance of the target type.
+     * @param rowSupplier the IntFunction that generates a mutable instance of the target type ({@code Object[]}, mutable {@code Collection},
+     *            mutable {@code Map}, or mutable Bean; immutable beans and Java {@code record}s are not supported). It takes the number of
+     *            selected columns in the row and returns the instance to populate in place.
      * @return an Optional instance of the specified type representing the data in the last row. If the Dataset is empty, the Optional will be empty.
      * @throws IllegalArgumentException if rowSupplier is null, or when a row is present, its result is unsupported or an array shorter than
      *         the selected column count, or a required bean property is missing or rejects a converted value
      * @throws ArrayStoreException if a selected cell is incompatible with the component type of a destination object array
      * @throws NullPointerException if rowSupplier returns null when a row is present, or a destination collection or map rejects a null cell value
      * @throws ClassCastException if a destination collection or map rejects the type of a selected value
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or Java {@code record}, a selected read-only property cannot accept its value,
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
      * @throws RuntimeException if rowSupplier, destination construction, bean property conversion, or a reflective bean operation fails while
      *         materializing a row
@@ -4208,9 +4203,10 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the last row from the Dataset as an instance of the specified type wrapped in an Optional.
-     * <br />
+     * <br>
      * This method is typically used when you need to access the last row of data in the Dataset and convert it to a specific type.
-     * The type is determined by the provided IntFunction. It can be an Object[], Collection, Map, or a Bean class.
+     * The type is determined by the provided IntFunction, which must return a mutable Object[], Collection, Map, or Bean instance
+     * (immutable beans and Java {@code record}s cannot be populated in place; use a {@code Class}-based overload instead).
      * Only the columns specified in the {@code columnNames} collection will be included in the returned row.
      * If the Dataset is empty, the returned Optional will be empty.
      *
@@ -4226,7 +4222,9 @@ public sealed interface Dataset permits RowDataset {
      *
      * @param <T> the target type of the row.
      * @param columnNames the collection of column names to be included in the returned row.
-     * @param rowSupplier the IntFunction that generates an instance of the target type. It takes an integer as input, which is the number of columns in the row, and returns an instance of the target type.
+     * @param rowSupplier the IntFunction that generates a mutable instance of the target type ({@code Object[]}, mutable {@code Collection},
+     *            mutable {@code Map}, or mutable Bean; immutable beans and Java {@code record}s are not supported). It takes the number of
+     *            selected columns in the row and returns the instance to populate in place.
      * @return an Optional instance of the specified type representing the data in the last row. If the Dataset is empty, the Optional will be empty.
      * @throws IllegalArgumentException if columnNames is null, repeats or contains missing names, or is empty while the Dataset has columns;
      *         rowSupplier is null, or when a row is present, its result is unsupported or an array shorter than the selected column count, or
@@ -4234,7 +4232,7 @@ public sealed interface Dataset permits RowDataset {
      * @throws ArrayStoreException if a selected cell is incompatible with the component type of a destination object array
      * @throws NullPointerException if rowSupplier returns null when a row is present, or a destination collection or map rejects a null cell value
      * @throws ClassCastException if a destination collection or map rejects the type of a selected value
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or Java {@code record}, a selected read-only property cannot accept its value,
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
      * @throws RuntimeException if rowSupplier, destination construction, bean property conversion, or a reflective bean operation fails while
      *         materializing a row
@@ -4244,7 +4242,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs the given action for each row of the Dataset.
-     * <br />
+     * <br>
      * This method is typically used when you need to perform an operation on each row in the Dataset.
      * The action is a Consumer function that takes a DisposableObjArray as input, which represents a row in the Dataset.
      * The action is applied to each row in the Dataset in the order they appear.
@@ -4262,8 +4260,7 @@ public sealed interface Dataset permits RowDataset {
      * @param <E> the type of the exception that the action can throw.
      * @param action the action to be performed on each row. It takes a DisposableObjArray as input, which represents a row in the Dataset. The action should not cache or update the input DisposableObjArray or its values(Array).
      * @throws IllegalArgumentException if action is null
-     * @throws ConcurrentModificationException if the action structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column); writing cell values from the action is allowed.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws E if {@code action} throws while processing a selected row
      */
     <E extends Exception> void forEach(Throwables.Consumer<? super DisposableObjArray, E> action)
@@ -4271,7 +4268,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs the given action for each row of the Dataset.
-     * <br />
+     * <br>
      * This method is typically used when you need to perform an operation on each row in the Dataset.
      * The action is a Consumer function that takes a DisposableObjArray as input, which represents a row in the Dataset.
      * The action is applied to each row in the Dataset in the order they appear.
@@ -4291,8 +4288,7 @@ public sealed interface Dataset permits RowDataset {
      * @param action the action to be performed on each row. It takes a DisposableObjArray as input, which represents a row in the Dataset. The action should not cache or update the input DisposableObjArray or its values(Array).
      * @throws IllegalArgumentException if action or columnNames is null, the selection repeats or contains missing names, or is empty while the
      *         Dataset has columns
-     * @throws ConcurrentModificationException if the action structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column); writing cell values from the action is allowed.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws E if {@code action} throws while processing a selected row
      */
     <E extends Exception> void forEach(Collection<String> columnNames, Throwables.Consumer<? super DisposableObjArray, E> action)
@@ -4300,7 +4296,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs the given action for each row of the Dataset within the specified range.
-     * <br />
+     * <br>
      * This method is typically used when you need to perform an operation on a specific range of rows in the Dataset.
      * The action is a Consumer function that takes a DisposableObjArray as input, which represents a row in the Dataset.
      * The action is applied to each row in the Dataset in the order they appear, starting from the row at the index specified by {@code fromRowIndex} and ending at the row before the index specified by {@code toRowIndex}.
@@ -4323,8 +4319,7 @@ public sealed interface Dataset permits RowDataset {
      * @param action the action to be performed on each row. It takes a DisposableObjArray as input, which represents a row in the Dataset. The action should not cache or update the input DisposableObjArray or its values(Array).
      * @throws IndexOutOfBoundsException if the specified {@code fromRowIndex} or {@code toRowIndex} is out of the range of the Dataset
      * @throws IllegalArgumentException if action is null
-     * @throws ConcurrentModificationException if the action structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column); writing cell values from the action is allowed.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws E if action throws while processing a selected row
      */
     <E extends Exception> void forEach(int fromRowIndex, int toRowIndex, Throwables.Consumer<? super DisposableObjArray, E> action)
@@ -4332,7 +4327,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs the given action for each row of the Dataset within the specified range.
-     * <br />
+     * <br>
      * This method is typically used when you need to perform an operation on a specific range of rows in the Dataset.
      * The action is a Consumer function that takes a DisposableObjArray as input, which represents a row in the Dataset.
      * The action is applied to each row in the Dataset in the order they appear, starting from the row at the index specified by {@code fromRowIndex} and ending at the row before the index specified by {@code toRowIndex}.
@@ -4357,8 +4352,7 @@ public sealed interface Dataset permits RowDataset {
      * @throws IndexOutOfBoundsException if the specified {@code fromRowIndex} or {@code toRowIndex} is out of the range of the Dataset
      * @throws IllegalArgumentException if action or columnNames is null, or a selected column does not exist, the selection repeats a name, or is
      *         empty while the Dataset has columns
-     * @throws ConcurrentModificationException if the action structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column); writing cell values from the action is allowed.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws E if action throws while processing a selected row
      */
     <E extends Exception> void forEach(int fromRowIndex, int toRowIndex, Collection<String> columnNames,
@@ -4367,7 +4361,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs the given action for each row of the Dataset.
-     * <br />
+     * <br>
      * This method is typically used when you need to perform an operation on each row in the Dataset.
      * The action is a BiConsumer function that takes two inputs, which represent the values of the two columns specified in the Tuple {@code columnNames}.
      * The action is applied to each row in the Dataset in the order they appear.
@@ -4386,8 +4380,7 @@ public sealed interface Dataset permits RowDataset {
      * @param columnNames a Tuple2 representing the names of the two columns to be included in the action.
      * @param action the action to be performed on each row. It takes two inputs, which represent the values of the two columns specified in the Tuple {@code columnNames}. The inputs are the stored cell references; retaining them is allowed, and mutating a mutable cell object affects the Dataset.
      * @throws IllegalArgumentException if action or columnNames is null, or a selected column does not exist
-     * @throws ConcurrentModificationException if the action structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column); writing cell values from the action is allowed.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws E if action throws while processing a selected row
      */
     <E extends Exception> void forEach(Tuple2<String, String> columnNames, Throwables.BiConsumer<?, ?, E> action)
@@ -4395,7 +4388,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs the given action for each row of the Dataset within the specified range.
-     * <br />
+     * <br>
      * This method is typically used when you need to perform an operation on a specific range of rows in the Dataset.
      * The action is a BiConsumer function that takes two inputs, which represent the values of the two columns specified in the Tuple {@code columnNames}.
      * The action is applied to each row in the Dataset in the order they appear, starting from the row at the index specified by {@code fromRowIndex} and ending at the row before the index specified by {@code toRowIndex}.
@@ -4419,8 +4412,7 @@ public sealed interface Dataset permits RowDataset {
      * @param action the action to be performed on each row. It takes two inputs, which represent the values of the two columns specified in the Tuple {@code columnNames}. The inputs are the stored cell references; retaining them is allowed, and mutating a mutable cell object affects the Dataset.
      * @throws IndexOutOfBoundsException if the specified {@code fromRowIndex} or {@code toRowIndex} is out of the range of the Dataset
      * @throws IllegalArgumentException if action or columnNames is null, or a selected column does not exist
-     * @throws ConcurrentModificationException if the action structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column); writing cell values from the action is allowed.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws E if action throws while processing a selected row
      */
     <E extends Exception> void forEach(int fromRowIndex, int toRowIndex, Tuple2<String, String> columnNames, Throwables.BiConsumer<?, ?, E> action)
@@ -4428,7 +4420,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs the given action for each row of the Dataset.
-     * <br />
+     * <br>
      * This method is typically used when you need to perform an operation on each row in the Dataset.
      * The action is a TriConsumer function that takes three inputs, which represent the values of the three columns specified in the Tuple {@code columnNames}.
      * The action is applied to each row in the Dataset in the order they appear.
@@ -4448,8 +4440,7 @@ public sealed interface Dataset permits RowDataset {
      * @param columnNames a Tuple3 representing the names of the three columns to be included in the action.
      * @param action the action to be performed on each row. It takes three inputs, which represent the values of the three columns specified in the Tuple {@code columnNames}. The inputs are the stored cell references; retaining them is allowed, and mutating a mutable cell object affects the Dataset.
      * @throws IllegalArgumentException if action or columnNames is null, or a selected column does not exist
-     * @throws ConcurrentModificationException if the action structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column); writing cell values from the action is allowed.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws E if action throws while processing a selected row
      */
     <E extends Exception> void forEach(Tuple3<String, String, String> columnNames, Throwables.TriConsumer<?, ?, ?, E> action)
@@ -4457,7 +4448,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs the given action for each row of the Dataset within the specified range.
-     * <br />
+     * <br>
      * This method is typically used when you need to perform an operation on a specific range of rows in the Dataset.
      * The action is a TriConsumer function that takes three inputs, which represent the values of the three columns specified in the Tuple {@code columnNames}.
      * The action is applied to each row in the Dataset in the order they appear, starting from the row at the index specified by {@code fromRowIndex} and ending at the row before the index specified by {@code toRowIndex}.
@@ -4481,8 +4472,7 @@ public sealed interface Dataset permits RowDataset {
      * @param action the action to be performed on each row. It takes three inputs, which represent the values of the three columns specified in the Tuple {@code columnNames}. The inputs are the stored cell references; retaining them is allowed, and mutating a mutable cell object affects the Dataset.
      * @throws IndexOutOfBoundsException if the specified {@code fromRowIndex} or {@code toRowIndex} is out of the range of the Dataset
      * @throws IllegalArgumentException if action or columnNames is null, or a selected column does not exist
-     * @throws ConcurrentModificationException if the action structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column); writing cell values from the action is allowed.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws E if action throws while processing a selected row
      */
     <E extends Exception> void forEach(int fromRowIndex, int toRowIndex, Tuple3<String, String, String> columnNames, Throwables.TriConsumer<?, ?, ?, E> action)
@@ -4490,7 +4480,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a list of Object arrays.
-     * <br />
+     * <br>
      * This method is typically used when you need to export the data in the Dataset to a different format or system.
      * Each row in the Dataset is converted into an Object array, where each element in the array corresponds to a column in the row.
      * The order of the elements in the array matches the order of the columns in the Dataset.
@@ -4508,7 +4498,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a specified range of the Dataset into a list of Object arrays.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a specific range of data in the Dataset to a different format or system.
      * Each row in the specified range of the Dataset is converted into an Object array, where each element in the array corresponds to a column in the row.
      * The order of the elements in the array matches the order of the columns in the Dataset.
@@ -4529,7 +4519,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a list of instances of the specified type.
-     * <br />
+     * <br>
      * This method is typically used when you need to export the data in the Dataset to a specific type of objects.
      * Each row in the Dataset is converted into an instance of the specified type, where each property in the instance corresponds to a column in the row.
      * Array/list elements follow selection encounter order, or Dataset column order when no selection is given.
@@ -4560,7 +4550,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a specified range of the Dataset into a list of instances of the specified type.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a specific range of data in the Dataset to a specific type of objects.
      * Each row in the specified range of the Dataset is converted into an instance of the specified type, where each property in the instance corresponds to a column in the row.
      * Array/list elements follow selection encounter order, or Dataset column order when no selection is given.
@@ -4593,7 +4583,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a list of instances of the specified type, including only the specified columns.
-     * <br />
+     * <br>
      * This method is typically used when you need to export specific columns of data in the Dataset to a specific type of objects.
      * Each row in the Dataset is converted into an instance of the specified type, where each property in the instance corresponds to a column in the row.
      * Only the columns specified in the {@code columnNames} collection will be included in the instance.
@@ -4627,7 +4617,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a specified range of the Dataset into a list of instances of the specified type, including only the specified columns.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a specific range of data and specific columns of data in the Dataset to a specific type of objects.
      * Each row in the specified range of the Dataset is converted into an instance of the specified type, where each property in the instance corresponds to a column in the row.
      * Only the columns specified in the {@code columnNames} collection will be included in the instance.
@@ -4663,7 +4653,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a list of instances of the specified type - Object[], Collection, Map, or Bean class.
-     * <br />
+     * <br>
      * This method is typically used when you need to export the data in the Dataset to a specific type of objects.
      * Each row in the Dataset is converted into an instance of the specified type, where each property in the instance corresponds to a column in the row.
      * Array/list elements follow selection encounter order, or Dataset column order when no selection is given.
@@ -4677,18 +4667,21 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * @param <T> the target type of the row.
-     * @param rowSupplier the function to create a new instance of the target type. Its argument is the number of <i>selected</i> columns
-     *            (not the Dataset's column count). It is called once up front, even for an empty row range, to learn the row type (so a supplier that returns
-     *            {@code null} or an unsupported type is rejected even when no row is converted), and that first instance becomes the first row.
+     * @param rowSupplier the function to create a new mutable instance of the target type ({@code Object[]}, mutable {@code Collection}, mutable
+     *            {@code Map}, or mutable Bean; immutable beans and Java {@code record}s cannot be populated in place — use a {@code Class}-based
+     *            overload instead). Its argument is the number of <i>selected</i> columns (not the Dataset's column count). It is called once up
+     *            front, even for an empty row range, to learn the row type (so a supplier that returns {@code null} or an unsupported type is
+     *            rejected even when no row is converted), and that first instance becomes the first row.
      * @return a List of instances of the specified type representing the data in the Dataset. Each instance is a row in the Dataset.
      * @throws IllegalArgumentException if rowSupplier is null, returns an unsupported row type, or supplies an array shorter than the selected column
-     *         count when a row is materialized; or a bean property mapping or value conversion is invalid
+     *         count (checked eagerly even for an empty row range); or a bean property mapping or value conversion is invalid
      * @throws ArrayStoreException if a selected cell is incompatible with the runtime component type of a destination object array
      * @throws NullPointerException if rowSupplier returns null, or a destination collection or map rejects a null cell value
      * @throws ClassCastException if a destination collection or map rejects a cell type, or successive supplied rows have incompatible
      *         representations
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
-     *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or Java {@code record} (checked eagerly even for an empty row range),
+     *         a selected read-only property cannot accept its value, a selected nested property has a non-bean parent, or a destination collection or map
+     *         does not support insertion
      * @throws RuntimeException if rowSupplier, row construction, bean property conversion, or a reflective operation fails
      */
     <T> List<T> toList(IntFunction<? extends T> rowSupplier)
@@ -4696,7 +4689,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a specified range of the Dataset into a list of instances of the specified type - Object[], Collection, Map, or Bean class.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a specific range of data in the Dataset to a specific type of objects.
      * Each row in the specified range of the Dataset is converted into an instance of the specified type, where each property in the instance corresponds to a column in the row.
      * Array/list elements follow selection encounter order, or Dataset column order when no selection is given.
@@ -4712,19 +4705,22 @@ public sealed interface Dataset permits RowDataset {
      * @param <T> the target type of the row.
      * @param fromRowIndex the starting index of the range of rows to be converted. The first row is 0, the second is 1, and so on.
      * @param toRowIndex the ending index of the range of rows to be converted. This index is exclusive, meaning the row at this index will not be converted.
-     * @param rowSupplier the function to create a new instance of the target type. Its argument is the number of <i>selected</i> columns
-     *            (not the Dataset's column count). It is called once up front, even for an empty row range, to learn the row type (so a supplier that returns
-     *            {@code null} or an unsupported type is rejected even when no row is converted), and that first instance becomes the first row.
+     * @param rowSupplier the function to create a new mutable instance of the target type ({@code Object[]}, mutable {@code Collection}, mutable
+     *            {@code Map}, or mutable Bean; immutable beans and Java {@code record}s cannot be populated in place — use a {@code Class}-based
+     *            overload instead). Its argument is the number of <i>selected</i> columns (not the Dataset's column count). It is called once up
+     *            front, even for an empty row range, to learn the row type (so a supplier that returns {@code null} or an unsupported type is
+     *            rejected even when no row is converted), and that first instance becomes the first row.
      * @return a List of instances of the specified type representing the data in the specified range of the Dataset. Each instance is a row in the Dataset.
      * @throws IndexOutOfBoundsException if the specified {@code fromRowIndex} or {@code toRowIndex} is out of the range of the Dataset
      * @throws IllegalArgumentException if rowSupplier is null, returns an unsupported row type, or supplies an array shorter than the selected column
-     *         count when a row is materialized; or a bean property mapping or value conversion is invalid
+     *         count (checked eagerly even for an empty row range); or a bean property mapping or value conversion is invalid
      * @throws ArrayStoreException if a selected cell is incompatible with the runtime component type of a destination object array
      * @throws NullPointerException if rowSupplier returns null, or a destination collection or map rejects a null cell value
      * @throws ClassCastException if a destination collection or map rejects a cell type, or successive supplied rows have incompatible
      *         representations
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
-     *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or Java {@code record} (checked eagerly even for an empty row range),
+     *         a selected read-only property cannot accept its value, a selected nested property has a non-bean parent, or a destination collection or map
+     *         does not support insertion
      * @throws RuntimeException if rowSupplier, row construction, bean property conversion, or a reflective operation fails
      */
     <T> List<T> toList(int fromRowIndex, int toRowIndex, IntFunction<? extends T> rowSupplier) throws IndexOutOfBoundsException, IllegalArgumentException,
@@ -4732,7 +4728,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a list of instances of the specified type - Object[], Collection, Map, or Bean class, including only the specified columns.
-     * <br />
+     * <br>
      * This method is typically used when you need to export specific columns of data in the Dataset to a specific type of objects.
      * Each row in the Dataset is converted into an instance of the specified type, where each property in the instance corresponds to a column in the row.
      * Only the columns specified in the {@code columnNames} collection will be included in the instance.
@@ -4748,19 +4744,22 @@ public sealed interface Dataset permits RowDataset {
      *
      * @param <T> the target type of the row.
      * @param columnNames the collection of column names to be included in the instance.
-     * @param rowSupplier the function to create a new instance of the target type. Its argument is the number of <i>selected</i> columns
-     *            (not the Dataset's column count). It is called once up front, even for an empty row range, to learn the row type (so a supplier that returns
-     *            {@code null} or an unsupported type is rejected even when no row is converted), and that first instance becomes the first row.
+     * @param rowSupplier the function to create a new mutable instance of the target type ({@code Object[]}, mutable {@code Collection}, mutable
+     *            {@code Map}, or mutable Bean; immutable beans and Java {@code record}s cannot be populated in place — use a {@code Class}-based
+     *            overload instead). Its argument is the number of <i>selected</i> columns (not the Dataset's column count). It is called once up
+     *            front, even for an empty row range, to learn the row type (so a supplier that returns {@code null} or an unsupported type is
+     *            rejected even when no row is converted), and that first instance becomes the first row.
      * @return a List of instances of the specified type representing the data in the Dataset. Each instance is a row in the Dataset.
      * @throws IllegalArgumentException if columnNames is null, repeats or contains missing names, or is empty while the Dataset has columns;
-     *         rowSupplier is null, returns an unsupported row type, or supplies an array shorter than the selected column count when a row is
-     *         materialized; or a bean property mapping or value conversion is invalid
+     *         rowSupplier is null, returns an unsupported row type, or supplies an array shorter than the selected column count (checked eagerly even
+     *         for an empty row range); or a bean property mapping or value conversion is invalid
      * @throws ArrayStoreException if a selected cell is incompatible with the runtime component type of a destination object array
      * @throws NullPointerException if rowSupplier returns null, or a destination collection or map rejects a null cell value
      * @throws ClassCastException if a destination collection or map rejects a cell type, or successive supplied rows have incompatible
      *         representations
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
-     *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or Java {@code record} (checked eagerly even for an empty row range),
+     *         a selected read-only property cannot accept its value, a selected nested property has a non-bean parent, or a destination collection or map
+     *         does not support insertion
      * @throws RuntimeException if rowSupplier, row construction, bean property conversion, or a reflective operation fails
      */
     <T> List<T> toList(Collection<String> columnNames, IntFunction<? extends T> rowSupplier)
@@ -4768,7 +4767,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a specified range of the Dataset into a list of instances of the specified type - Object[], Collection, Map, or Bean class, including only the specified columns.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a specific range of data and specific columns of data in the Dataset to a specific type of objects.
      * Each row in the specified range of the Dataset is converted into an instance of the specified type, where each property in the instance corresponds to a column in the row.
      * Only the columns specified in the {@code columnNames} collection will be included in the instance.
@@ -4786,20 +4785,23 @@ public sealed interface Dataset permits RowDataset {
      * @param fromRowIndex the starting index of the range of rows to be converted. The first row is 0, the second is 1, and so on.
      * @param toRowIndex the ending index of the range of rows to be converted. This index is exclusive, meaning the row at this index will not be converted.
      * @param columnNames the collection of column names to be included in the instance.
-     * @param rowSupplier the function to create a new instance of the target type. Its argument is the number of <i>selected</i> columns
-     *            (not the Dataset's column count). It is called once up front, even for an empty row range, to learn the row type (so a supplier that returns
-     *            {@code null} or an unsupported type is rejected even when no row is converted), and that first instance becomes the first row.
+     * @param rowSupplier the function to create a new mutable instance of the target type ({@code Object[]}, mutable {@code Collection}, mutable
+     *            {@code Map}, or mutable Bean; immutable beans and Java {@code record}s cannot be populated in place — use a {@code Class}-based
+     *            overload instead). Its argument is the number of <i>selected</i> columns (not the Dataset's column count). It is called once up
+     *            front, even for an empty row range, to learn the row type (so a supplier that returns {@code null} or an unsupported type is
+     *            rejected even when no row is converted), and that first instance becomes the first row.
      * @return a List of instances of the specified type representing the data in the specified range of the Dataset. Each instance is a row in the Dataset.
      * @throws IndexOutOfBoundsException if the specified {@code fromRowIndex} or {@code toRowIndex} is out of the range of the Dataset
      * @throws IllegalArgumentException if columnNames is null, repeats or contains missing names, or is empty while the Dataset has columns;
-     *         rowSupplier is null, returns an unsupported row type, or supplies an array shorter than the selected column count when a row is
-     *         materialized; or a bean property mapping or value conversion is invalid
+     *         rowSupplier is null, returns an unsupported row type, or supplies an array shorter than the selected column count (checked eagerly even
+     *         for an empty row range); or a bean property mapping or value conversion is invalid
      * @throws ArrayStoreException if a selected cell is incompatible with the runtime component type of a destination object array
      * @throws NullPointerException if rowSupplier returns null, or a destination collection or map rejects a null cell value
      * @throws ClassCastException if a destination collection or map rejects a cell type, or successive supplied rows have incompatible
      *         representations
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
-     *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or Java {@code record} (checked eagerly even for an empty row range),
+     *         a selected read-only property cannot accept its value, a selected nested property has a non-bean parent, or a destination collection or map
+     *         does not support insertion
      * @throws RuntimeException if rowSupplier, row construction, bean property conversion, or a reflective operation fails
      */
     <T> List<T> toList(int fromRowIndex, int toRowIndex, Collection<String> columnNames, IntFunction<? extends T> rowSupplier) throws IndexOutOfBoundsException,
@@ -4807,7 +4809,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a list of instances of the specified type - Object[], Collection, Map, or Bean class, including only the columns that pass the specified filter.
-     * <br />
+     * <br>
      * This method is typically used when you need to export specific columns of data in the Dataset to a specific type of objects.
      * Each row in the Dataset is converted into an instance of the specified type, where each property in the instance corresponds to a column in the row.
      * Only the columns that pass the {@code columnNameFilter} will be included in the instance; at least one column
@@ -4815,7 +4817,7 @@ public sealed interface Dataset permits RowDataset {
      * conversion. Unmatched properties follow this Dataset's missing-property policy
      * (see <a href="#bean-conversion">Bean conversion</a>).
      * The names of the properties in the instance are determined by the {@code columnNameConverter}.
-     * Array/list elements follow selection encounter order, or Dataset column order when no selection is given.
+     * Array/list elements follow Dataset column order for the matched columns.
      * Bean properties are mapped by name; sets and maps follow the ordering rules of their requested types.
      * The resulting list of instances is in the same order as the rows in the Dataset.
      *
@@ -4827,6 +4829,7 @@ public sealed interface Dataset permits RowDataset {
      * @throws IllegalArgumentException if columnNameFilter or columnNameConverter is null, no column is selected from a Dataset that has columns, a
      *         converted column name is null, empty, or duplicated; rowType is null or unsupported; or a bean property mapping or value conversion is
      *         invalid
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws ArrayStoreException if a selected cell is incompatible with the runtime component type of a destination object array
      * @throws NullPointerException if a registered row factory returns null when a row is materialized, or a destination collection or map rejects a
      *         null cell value
@@ -4837,11 +4840,12 @@ public sealed interface Dataset permits RowDataset {
      *         operation fails
      */
     <T> List<T> toList(Predicate<? super String> columnNameFilter, Function<? super String, String> columnNameConverter, Class<? extends T> rowType)
-            throws IllegalArgumentException, ArrayStoreException, NullPointerException, ClassCastException, UnsupportedOperationException, RuntimeException;
+            throws IllegalArgumentException, ConcurrentModificationException, ArrayStoreException, NullPointerException, ClassCastException,
+            UnsupportedOperationException, RuntimeException;
 
     /**
      * Converts a specified range of the Dataset into a list of instances of the specified type - Object[], Collection, Map, or Bean class, including only the columns that pass the specified filter.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a specific range of data and specific columns of data in the Dataset to a specific type of objects.
      * Each row in the specified range of the Dataset is converted into an instance of the specified type, where each property in the instance corresponds to a column in the row.
      * Only the columns that pass the {@code columnNameFilter} will be included in the instance; at least one column
@@ -4849,7 +4853,7 @@ public sealed interface Dataset permits RowDataset {
      * conversion. Unmatched properties follow this Dataset's missing-property policy
      * (see <a href="#bean-conversion">Bean conversion</a>).
      * The names of the properties in the instance are determined by the {@code columnNameConverter}.
-     * Array/list elements follow selection encounter order, or Dataset column order when no selection is given.
+     * Array/list elements follow Dataset column order for the matched columns.
      * Bean properties are mapped by name; sets and maps follow the ordering rules of their requested types.
      * The resulting list of instances is in the same order as the rows in the Dataset.
      *
@@ -4864,6 +4868,7 @@ public sealed interface Dataset permits RowDataset {
      * @throws IllegalArgumentException if columnNameFilter or columnNameConverter is null, no column is selected from a Dataset that has columns, a
      *         converted column name is null, empty, or duplicated; rowType is null or unsupported; or a bean property mapping or value conversion is
      *         invalid
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws ArrayStoreException if a selected cell is incompatible with the runtime component type of a destination object array
      * @throws NullPointerException if a registered row factory returns null when a row is materialized, or a destination collection or map rejects a
      *         null cell value
@@ -4874,12 +4879,12 @@ public sealed interface Dataset permits RowDataset {
      *         operation fails
      */
     <T> List<T> toList(int fromRowIndex, int toRowIndex, Predicate<? super String> columnNameFilter, Function<? super String, String> columnNameConverter,
-            Class<? extends T> rowType) throws IndexOutOfBoundsException, IllegalArgumentException, ArrayStoreException, NullPointerException,
-            ClassCastException, UnsupportedOperationException, RuntimeException;
+            Class<? extends T> rowType) throws IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, ArrayStoreException,
+            NullPointerException, ClassCastException, UnsupportedOperationException, RuntimeException;
 
     /**
      * Converts the entire Dataset into a list of instances of the specified type - Object[], Collection, Map, or Bean class, including only the columns that pass the specified filter.
-     * <br />
+     * <br>
      * This method is typically used when you need to export specific columns of data in the Dataset to a specific type of objects.
      * Each row in the Dataset is converted into an instance of the specified type, where each property in the instance corresponds to a column in the row.
      * Only the columns that pass the {@code columnNameFilter} will be included in the instance; at least one column
@@ -4887,35 +4892,40 @@ public sealed interface Dataset permits RowDataset {
      * conversion. Unmatched properties follow this Dataset's missing-property policy
      * (see <a href="#bean-conversion">Bean conversion</a>).
      * The names of the properties in the instance are determined by the {@code columnNameConverter}.
-     * Array/list elements follow selection encounter order, or Dataset column order when no selection is given.
+     * Array/list elements follow Dataset column order for the matched columns.
      * Bean properties are mapped by name; sets and maps follow the ordering rules of their requested types.
      * The resulting list of instances is in the same order as the rows in the Dataset.
      *
      * @param <T> the target type of the row.
      * @param columnNameFilter the predicate to filter the column names. Only the columns that pass this filter will be included in the instance.
      * @param columnNameConverter the function to convert the column names into property names in the instance.
-     * @param rowSupplier the function to create a new instance of the target type. Its argument is the number of <i>selected</i> columns
-     *            (not the Dataset's column count). It is called once up front, even for an empty row range, to learn the row type (so a supplier that returns
-     *            {@code null} or an unsupported type is rejected even when no row is converted), and that first instance becomes the first row.
+     * @param rowSupplier the function to create a new mutable instance of the target type ({@code Object[]}, mutable {@code Collection}, mutable
+     *            {@code Map}, or mutable Bean; immutable beans and Java {@code record}s cannot be populated in place — use a {@code Class}-based
+     *            overload instead). Its argument is the number of <i>selected</i> columns (not the Dataset's column count). It is called once up
+     *            front, even for an empty row range, to learn the row type (so a supplier that returns {@code null} or an unsupported type is
+     *            rejected even when no row is converted), and that first instance becomes the first row.
      * @return a List of instances of the specified type representing the data in the Dataset. Each instance is a row in the Dataset.
      * @throws IllegalArgumentException if columnNameFilter or columnNameConverter is null, no column is selected from a Dataset that has columns, a
      *         converted column name is null, empty, or duplicated; rowSupplier is null, returns an unsupported row type, or supplies an array shorter
-     *         than the selected column count when a row is materialized; or a bean property mapping or value conversion is invalid
+     *         than the selected column count (checked eagerly even for an empty row range); or a bean property mapping or value conversion is invalid
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws ArrayStoreException if a selected cell is incompatible with the runtime component type of a destination object array
      * @throws NullPointerException if rowSupplier returns null, or a destination collection or map rejects a null cell value
      * @throws ClassCastException if a destination collection or map rejects a cell type, or successive supplied rows have incompatible
      *         representations
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
-     *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or Java {@code record} (checked eagerly even for an empty row range),
+     *         a selected read-only property cannot accept its value, a selected nested property has a non-bean parent, or a destination collection or map
+     *         does not support insertion
      * @throws RuntimeException if columnNameFilter or columnNameConverter throws, or rowSupplier, row construction, bean property conversion, or a
      *         reflective operation fails
      */
     <T> List<T> toList(Predicate<? super String> columnNameFilter, Function<? super String, String> columnNameConverter, IntFunction<? extends T> rowSupplier)
-            throws IllegalArgumentException, ArrayStoreException, NullPointerException, ClassCastException, UnsupportedOperationException, RuntimeException;
+            throws IllegalArgumentException, ConcurrentModificationException, ArrayStoreException, NullPointerException, ClassCastException,
+            UnsupportedOperationException, RuntimeException;
 
     /**
      * Converts a specified range of the Dataset into a list of instances of the specified type - Object[], Collection, Map, or Bean class, including only the columns that pass the specified filter.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a specific range of data and specific columns of data in the Dataset to a specific type of objects.
      * Each row in the specified range of the Dataset is converted into an instance of the specified type, where each property in the instance corresponds to a column in the row.
      * Only the columns that pass the {@code columnNameFilter} will be included in the instance; at least one column
@@ -4923,7 +4933,7 @@ public sealed interface Dataset permits RowDataset {
      * conversion. Unmatched properties follow this Dataset's missing-property policy
      * (see <a href="#bean-conversion">Bean conversion</a>).
      * The names of the properties in the instance are determined by the {@code columnNameConverter}.
-     * Array/list elements follow selection encounter order, or Dataset column order when no selection is given.
+     * Array/list elements follow Dataset column order for the matched columns.
      * Bean properties are mapped by name; sets and maps follow the ordering rules of their requested types.
      * The resulting list of instances is in the same order as the rows in the Dataset.
      *
@@ -4932,30 +4942,34 @@ public sealed interface Dataset permits RowDataset {
      * @param toRowIndex the ending index of the range of rows to be converted. This index is exclusive, meaning the row at this index will not be converted.
      * @param columnNameFilter the predicate to filter the column names. Only the columns that pass this filter will be included in the instance.
      * @param columnNameConverter the function to convert the column names into property names in the instance.
-     * @param rowSupplier the function to create a new instance of the target type. Its argument is the number of <i>selected</i> columns
-     *            (not the Dataset's column count). It is called once up front, even for an empty row range, to learn the row type (so a supplier that returns
-     *            {@code null} or an unsupported type is rejected even when no row is converted), and that first instance becomes the first row.
+     * @param rowSupplier the function to create a new mutable instance of the target type ({@code Object[]}, mutable {@code Collection}, mutable
+     *            {@code Map}, or mutable Bean; immutable beans and Java {@code record}s cannot be populated in place — use a {@code Class}-based
+     *            overload instead). Its argument is the number of <i>selected</i> columns (not the Dataset's column count). It is called once up
+     *            front, even for an empty row range, to learn the row type (so a supplier that returns {@code null} or an unsupported type is
+     *            rejected even when no row is converted), and that first instance becomes the first row.
      * @return a List of instances of the specified type representing the data in the specified range of the Dataset. Each instance is a row in the Dataset.
      * @throws IndexOutOfBoundsException if the specified {@code fromRowIndex} or {@code toRowIndex} is out of the range of the Dataset
      * @throws IllegalArgumentException if columnNameFilter or columnNameConverter is null, no column is selected from a Dataset that has columns, a
      *         converted column name is null, empty, or duplicated; rowSupplier is null, returns an unsupported row type, or supplies an array shorter
-     *         than the selected column count when a row is materialized; or a bean property mapping or value conversion is invalid
+     *         than the selected column count (checked eagerly even for an empty row range); or a bean property mapping or value conversion is invalid
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws ArrayStoreException if a selected cell is incompatible with the runtime component type of a destination object array
      * @throws NullPointerException if rowSupplier returns null, or a destination collection or map rejects a null cell value
      * @throws ClassCastException if a destination collection or map rejects a cell type, or successive supplied rows have incompatible
      *         representations
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
-     *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or Java {@code record} (checked eagerly even for an empty row range),
+     *         a selected read-only property cannot accept its value, a selected nested property has a non-bean parent, or a destination collection or map
+     *         does not support insertion
      * @throws RuntimeException if columnNameFilter or columnNameConverter throws, or rowSupplier, row construction, bean property conversion, or a
      *         reflective operation fails
      */
     <T> List<T> toList(int fromRowIndex, int toRowIndex, Predicate<? super String> columnNameFilter, Function<? super String, String> columnNameConverter,
-            IntFunction<? extends T> rowSupplier) throws IndexOutOfBoundsException, IllegalArgumentException, ArrayStoreException, NullPointerException,
-            ClassCastException, UnsupportedOperationException, RuntimeException;
+            IntFunction<? extends T> rowSupplier) throws IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException,
+            ArrayStoreException, NullPointerException, ClassCastException, UnsupportedOperationException, RuntimeException;
 
     /**
      * Converts the entire Dataset into a list of instances of the specified type - Bean class, mapping column names to field names based on the provided map.
-     * <br />
+     * <br>
      * This method is typically used when you need to export data in the Dataset to a specific type of objects (entities), and the column names in the Dataset do not directly match the field names in the entity class.
      * Each row in the Dataset is converted into an instance of the specified type, where each property in the instance corresponds to a column in the row.
      * The mapping between column names and field names is determined by the {@code prefixAndFieldNameMap}.
@@ -5003,7 +5017,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a specified range of the Dataset into a list of instances of the specified type - Bean class, mapping column names to field names based on the provided map.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a specific range of data in the Dataset to a specific type of objects (entities), and the column names in the Dataset do not directly match the field names in the entity class.
      * Each row in the specified range of the Dataset is converted into an instance of the specified type, where each property in the instance corresponds to a column in the row.
      * The mapping between column names and field names is determined by the {@code prefixAndFieldNameMap}.
@@ -5028,7 +5042,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a list of instances of the specified type - Bean class, mapping column names to field names based on the provided map.
-     * <br />
+     * <br>
      * This method is typically used when you need to export specific columns of data in the Dataset to a specific type of objects (entities), and the column names in the Dataset do not directly match the field names in the entity class.
      * Each row in the Dataset is converted into an instance of the specified type, where each property in the instance corresponds to a column in the row.
      * The mapping between column names and field names is determined by the {@code prefixAndFieldNameMap}.
@@ -5052,7 +5066,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a specified range of the Dataset into a list of instances of the specified type - Bean class, including only the specified columns, mapping column names to field names based on the provided map.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a specific range of data and specific columns of data in the Dataset to a specific type of objects (entities), and the column names in the Dataset do not directly match the field names in the entity class.
      * Each row in the specified range of the Dataset is converted into an instance of the specified type, where each property in the instance corresponds to a column in the row.
      * Only the columns specified in the {@code columnNames} collection will be included in the instance.
@@ -5091,7 +5105,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a list of instances of the specified type - Bean class, merging rows with the same ID into a single instance.
-     * <br />
+     * <br>
      * This method is typically used when you need to export data in the Dataset to a specific type of objects (entities), and the rows in the Dataset have duplicate IDs.
      * Each unique ID in the Dataset corresponds to an instance of the specified type, where each property in the instance corresponds to a column in the row.
      * Rows with the same ID are merged into a single instance, with scalar properties taking the values from the last contributing row.
@@ -5123,11 +5137,11 @@ public sealed interface Dataset permits RowDataset {
      * // {"id": 200, "name": "Alice", "devices": [{"id": 3, "model": "Android", "serialNumber": "aaa223"}]}
      * }</pre>
      *
-     * <br />
+     * <br>
      * A row whose ID value is {@code null} - or, for a composite ID, whose ID values are <i>all</i> {@code null} -
      * contributes no entity and is silently dropped, so the result can hold fewer entities than the Dataset has
      * distinct ID values.
-     * <br />
+     * <br>
      * Nested rows whose columns are all null contribute no child. Other nested rows merge by the complete
      * nested ID tuple within each parent. A populated child whose ID components are all null is retained
      * independently for each contributing row. Null/default components in a partly populated ID remain
@@ -5146,23 +5160,23 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a list of instances of the specified type - Bean class, merging rows with the same ID into a single instance.
-     * <br />
+     * <br>
      * This method is typically used when you need to export specific columns of data in the Dataset to a specific type of objects (entities), and the rows in the Dataset have duplicate IDs.
      * Each unique ID in the Dataset corresponds to an instance of the specified type, where each property in the instance corresponds to a column in the row.
      * Rows with the same ID are merged into a single instance, with scalar properties taking the values from the last contributing row.
      * The resulting list of instances is in the same order as the unique IDs in the Dataset.
      *
-     * <br />
+     * <br>
      * A row whose ID value is {@code null} - or, for a composite ID, whose ID values are <i>all</i> {@code null} -
      * contributes no entity and is silently dropped, so the result can hold fewer entities than the Dataset has
      * distinct ID values.
-     * <br />
+     * <br>
      * Nested rows whose columns are all null contribute no child. Other nested rows merge by the complete
      * nested ID tuple within each parent. A populated child whose ID components are all null is retained
      * independently for each contributing row. Null/default components in a partly populated ID remain
      * part of its identity. Rows for unrelated parents cannot change these rules.
      * @param <T> the target type of the row.
-     * @param selectPropNames the collection of property names to be included in the instance.
+     * @param selectPropNames the collection of exact Dataset column names to be included in the instance (mapped to bean properties, including via any prefix mapping).
      * @param beanClass the Class object representing the target type of the row. It must be a Bean class.
      * @return a List of instances of the specified type representing the data in the Dataset. Each instance is a merged entity in the Dataset.
      * @throws IllegalArgumentException if beanClass is null or not a supported bean type, the selected names are null, duplicated, missing from the
@@ -5180,8 +5194,8 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a list of instances of the specified type - Bean class, merging rows with the same ID into a single instance.
-     * <br />
-     * This method is typically used when you need to export specific columns of data in the Dataset to a specific type of objects (entities), and the rows in the Dataset have duplicate IDs.
+     * <br>
+     * This method is typically used when you need to export data in the Dataset to a specific type of objects (entities), and the rows in the Dataset have duplicate IDs.
      * Each unique ID in the Dataset corresponds to an instance of the specified type, where each property in the instance corresponds to a column in the row.
      * Rows with the same ID are merged into a single instance, with scalar properties taking the values from the last contributing row.
      * The resulting list of instances is in the same order as the unique IDs in the Dataset.
@@ -5212,11 +5226,11 @@ public sealed interface Dataset permits RowDataset {
      * // {"id": 200, "name": "Alice", "devices": [{"id": 3, "model": "Android", "serialNumber": "aaa223"}]}
      * }</pre>
      *
-     * <br />
+     * <br>
      * A row whose ID value is {@code null} - or, for a composite ID, whose ID values are <i>all</i> {@code null} -
      * contributes no entity and is silently dropped, so the result can hold fewer entities than the Dataset has
      * distinct ID values.
-     * <br />
+     * <br>
      * Nested rows whose columns are all null contribute no child. Other nested rows merge by the complete
      * nested ID tuple within each parent. A populated child whose ID components are all null is retained
      * independently for each contributing row. Null/default components in a partly populated ID remain
@@ -5237,8 +5251,8 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a list of instances of the specified type - Bean class, merging rows with the same ID into a single instance.
-     * <br />
-     * This method is typically used when you need to export specific columns of data in the Dataset to a specific type of objects (entities), and the rows in the Dataset have duplicate IDs.
+     * <br>
+     * This method is typically used when you need to export data in the Dataset to a specific type of objects (entities), and the rows in the Dataset have duplicate IDs.
      * Each unique ID in the Dataset corresponds to an instance of the specified type, where each property in the instance corresponds to a column in the row.
      * Rows with the same ID are merged into a single instance, with scalar properties taking the values from the last contributing row.
      * The resulting list of instances is in the same order as the unique IDs in the Dataset.
@@ -5269,11 +5283,11 @@ public sealed interface Dataset permits RowDataset {
      * // {"id": 200, "name": "Alice", "devices": [{"id": 3, "model": "Android", "serialNumber": "aaa223"}]}
      * }</pre>
      *
-     * <br />
+     * <br>
      * A row whose ID value is {@code null} - or, for a composite ID, whose ID values are <i>all</i> {@code null} -
      * contributes no entity and is silently dropped, so the result can hold fewer entities than the Dataset has
      * distinct ID values.
-     * <br />
+     * <br>
      * Nested rows whose columns are all null contribute no child. Other nested rows merge by the complete
      * nested ID tuple within each parent. A populated child whose ID components are all null is retained
      * independently for each contributing row. Null/default components in a partly populated ID remain
@@ -5296,24 +5310,24 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a list of instances of the specified type - Bean class, merging rows with the same ID into a single instance.
-     * <br />
+     * <br>
      * This method is typically used when you need to export specific columns of data in the Dataset to a specific type of objects (entities), and the rows in the Dataset have duplicate IDs.
      * Each unique ID in the Dataset corresponds to an instance of the specified type, where each property in the instance corresponds to a column in the row.
      * Rows with the same ID are merged into a single instance, with scalar properties taking the values from the last contributing row.
      * The resulting list of instances is in the same order as the unique IDs in the Dataset.
      *
-     * <br />
+     * <br>
      * A row whose ID value is {@code null} - or, for a composite ID, whose ID values are <i>all</i> {@code null} -
      * contributes no entity and is silently dropped, so the result can hold fewer entities than the Dataset has
      * distinct ID values.
-     * <br />
+     * <br>
      * Nested rows whose columns are all null contribute no child. Other nested rows merge by the complete
      * nested ID tuple within each parent. A populated child whose ID components are all null is retained
      * independently for each contributing row. Null/default components in a partly populated ID remain
      * part of its identity. Rows for unrelated parents cannot change these rules.
      * @param <T> the target type of the row.
      * @param idPropName the property name that is used as the ID for merging rows. Rows with the same ID will be merged into a single instance.
-     * @param selectPropNames the collection of property names to be included in the instance.
+     * @param selectPropNames the collection of exact Dataset column names to be included in the instance (mapped to bean properties, including via any prefix mapping).
      * @param beanClass the Class object representing the target type of the row. It must be a Bean class.
      * @return a List of instances of the specified type representing the data in the Dataset. Each instance is a merged entity in the Dataset.
      * @throws IllegalArgumentException if beanClass is null or not a supported bean type, the selected names are null, duplicated, missing from the
@@ -5331,17 +5345,17 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a list of instances of the specified type - Bean class, merging rows with the same ID into a single instance.
-     * <br />
-     * This method is typically used when you need to export specific columns of data in the Dataset to a specific type of objects (entities), and the rows in the Dataset have duplicate IDs.
+     * <br>
+     * This method is typically used when you need to export data in the Dataset to a specific type of objects (entities), and the rows in the Dataset have duplicate IDs.
      * Each unique ID in the Dataset corresponds to an instance of the specified type, where each property in the instance corresponds to a column in the row.
      * Rows with the same ID are merged into a single instance, with scalar properties taking the values from the last contributing row.
      * The resulting list of instances is in the same order as the unique IDs in the Dataset.
      *
-     * <br />
+     * <br>
      * A row whose ID value is {@code null} - or, for a composite ID, whose ID values are <i>all</i> {@code null} -
      * contributes no entity and is silently dropped, so the result can hold fewer entities than the Dataset has
      * distinct ID values.
-     * <br />
+     * <br>
      * Nested rows whose columns are all null contribute no child. Other nested rows merge by the complete
      * nested ID tuple within each parent. A populated child whose ID components are all null is retained
      * independently for each contributing row. Null/default components in a partly populated ID remain
@@ -5365,24 +5379,24 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a list of instances of the specified type - Bean class, merging rows with the same IDs into a single instance.
-     * <br />
+     * <br>
      * This method is typically used when you need to export specific columns of data in the Dataset to a specific type of objects (entities), and the rows in the Dataset have duplicate IDs.
      * Each unique ID in the Dataset corresponds to an instance of the specified type, where each property in the instance corresponds to a column in the row.
      * Rows with the same IDs are merged into a single instance, with scalar properties taking the values from the last contributing row.
      * The resulting list of instances is in the same order as the unique IDs in the Dataset.
      *
-     * <br />
+     * <br>
      * A row whose ID value is {@code null} - or, for a composite ID, whose ID values are <i>all</i> {@code null} -
      * contributes no entity and is silently dropped, so the result can hold fewer entities than the Dataset has
      * distinct ID values.
-     * <br />
+     * <br>
      * Nested rows whose columns are all null contribute no child. Other nested rows merge by the complete
      * nested ID tuple within each parent. A populated child whose ID components are all null is retained
      * independently for each contributing row. Null/default components in a partly populated ID remain
      * part of its identity. Rows for unrelated parents cannot change these rules.
      * @param <T> the target type of the row.
      * @param idPropNames the collection of property names that are used as the IDs for merging rows. Rows with the same IDs will be merged into a single instance.
-     * @param selectPropNames the collection of property names to be included in the instance.
+     * @param selectPropNames the collection of exact Dataset column names to be included in the instance (mapped to bean properties, including via any prefix mapping).
      * @param beanClass the Class object representing the target type of the row. It must be a Bean class.
      * @return a List of instances of the specified type representing the data in the Dataset. Each instance is a merged entity in the Dataset.
      * @throws IllegalArgumentException if beanClass is null or not a supported bean type, the selected names are null, duplicated, missing from the
@@ -5400,18 +5414,18 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a list of instances of the specified type - Bean class, merging rows with the same IDs into a single instance, mapping column names to field names based on the provided map.
-     * <br />
+     * <br>
      * This method is typically used when you need to export data in the Dataset to a specific type of objects (entities), where rows have duplicate composite IDs and column names don't directly match field names in the entity class.
      * Each unique combination of ID values in the Dataset corresponds to an instance of the specified type, where each property in the instance corresponds to a column in the row.
      * Rows with the same ID values are merged into a single instance, with scalar properties taking the values from the last contributing row.
      * The mapping between column names and field names is determined by the {@code prefixAndFieldNameMap}.
      * The resulting list of instances is in the same order as the unique ID combinations in the Dataset.
      *
-     * <br />
+     * <br>
      * A row whose ID value is {@code null} - or, for a composite ID, whose ID values are <i>all</i> {@code null} -
      * contributes no entity and is silently dropped, so the result can hold fewer entities than the Dataset has
      * distinct ID values.
-     * <br />
+     * <br>
      * Nested rows whose columns are all null contribute no child. Other nested rows merge by the complete
      * nested ID tuple within each parent. A populated child whose ID components are all null is retained
      * independently for each contributing row. Null/default components in a partly populated ID remain
@@ -5435,16 +5449,15 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a list of instances of the specified bean class,
-     * <br />
      * merging rows that share the same ID properties into a single entity.
-     * <p>
-     * This method is commonly used when exporting selected columns from a Dataset into a list of typed objects (entities),
-     * especially when the Dataset contains multiple rows with the same ID values.
-     * <p>
-     * Each unique combination of ID property values results in one merged instance of the target type.
+     *
+     * <p>This method is commonly used when exporting selected columns from a Dataset into a list of typed objects (entities),
+     * especially when the Dataset contains multiple rows with the same ID values.</p>
+     *
+     * <p>Each unique combination of ID property values results in one merged instance of the target type.
      * Scalar properties take values from the last contributing row; nested collections merge within each parent.
      * Mutable nested collections initialized by the bean retain their existing contents, and each merged child is appended once.
-     * The order of the resulting list corresponds to the order of unique IDs in the Dataset.
+     * The order of the resulting list corresponds to the order of unique IDs in the Dataset.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5472,10 +5485,19 @@ public sealed interface Dataset permits RowDataset {
      * // {"id": 200, "name": "Alice", "devices": [{"id": 3, "model": "Android", "serialNumber": "aaa223"}]}
      * }</pre>
      *
+     * <p>A row whose ID value is {@code null} - or, for a composite ID, whose ID values are <i>all</i> {@code null} -
+     * contributes no entity and is silently dropped, so the result can hold fewer entities than the Dataset has
+     * distinct ID values.</p>
+     *
+     * <p>Nested rows whose columns are all null contribute no child. Other nested rows merge by the complete
+     * nested ID tuple within each parent. A populated child whose ID components are all null is retained
+     * independently for each contributing row. Null/default components in a partly populated ID remain
+     * part of its identity. Rows for unrelated parents cannot change these rules.</p>
+     *
      * @param <T> the target bean type.
      * @param idPropNames the collection of property names used to identify and group rows.
      *                    Rows with matching values for these properties will be merged into one instance.
-     * @param selectPropNames the collection of property names to include in the resulting instances.
+     * @param selectPropNames the collection of exact Dataset column names to include in the resulting instances (mapped to bean properties, including via {@code prefixAndFieldNameMap}).
      * @param prefixAndFieldNameMap an optional mapping of column name prefixes to field names in the bean.
      *                               This supports column headers that are prefixed.
      * @param beanClass the class representing the bean type. Must be a valid JavaBean.
@@ -5495,13 +5517,13 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a Map, where each entry in the map corresponds to a row in the Dataset.
-     * <br />
+     * <br>
      * The key of each entry is the value of the specified key column in the row. The value of each entry is the value of the specified value column in the row.
-     * <br />
+     * <br>
      * This method is typically used when you need to export data in the Dataset to a Map, where each key-value pair in the map corresponds to a row in the Dataset.
      * The iteration order of the resulting map follows the encounter order of the rows when the default map type is used (a {@code LinkedHashMap}-backed map);
      * for overloads that accept a map supplier, it depends on the map instance created by the supplier.
-     * <br />
+     * <br>
      * If two rows share a key the later row silently overwrites the earlier one, so the resulting map may hold
      * fewer entries than the Dataset has rows. This differs from {@link java.util.stream.Collectors#toMap},
      * which rejects a duplicate key; use {@link #toMultimap(String, String)} to keep every row.
@@ -5524,13 +5546,13 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a Map, where each entry in the map corresponds to a row in the Dataset.
-     * <br />
+     * <br>
      * The key of each entry is the value of the specified key column in the row. The value of each entry is the value of the specified value column in the row.
-     * <br />
+     * <br>
      * This method is typically used when you need to export data in the Dataset to a Map, where each key-value pair in the map corresponds to a row in the Dataset.
      * The iteration order of the resulting map follows the encounter order of the rows when the default map type is used (a {@code LinkedHashMap}-backed map);
      * for overloads that accept a map supplier, it depends on the map instance created by the supplier.
-     * <br />
+     * <br>
      * If two rows share a key the later row silently overwrites the earlier one, so the resulting map may hold
      * fewer entries than the Dataset has rows. This differs from {@link java.util.stream.Collectors#toMap},
      * which rejects a duplicate key; use {@link #toMultimap(String, String)} to keep every row.
@@ -5547,7 +5569,7 @@ public sealed interface Dataset permits RowDataset {
      * @param <M> the type of the map to be returned.
      * @param keyColumnName the name of the column in the Dataset that will be used as the keys in the resulting map.
      * @param valueColumnName the name of the column in the Dataset that will be used as the values in the resulting map.
-     * @param supplier a function that generates a new map. The function takes an integer argument, which is the initial map capacity.
+     * @param supplier a function that generates a new map. The function takes an integer argument equal to the number of rows in the selected range (an upper bound on the expected entry count, suitable for expected-size factories such as {@code N::newLinkedHashMap}).
      * @return a Map where each key-value pair corresponds to a row in the Dataset. The key of each pair is the value of the specified key column in the row. The value of each pair is the value of the specified value column in the row.
      * @throws IllegalArgumentException if a named column does not exist, or supplier is null, or the supplied destination rejects a mapping, such as
      *         a duplicate value in a BiMap
@@ -5561,13 +5583,13 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into a Map, where each entry in the map corresponds to a row in the Dataset.
-     * <br />
+     * <br>
      * The key of each entry is the value of the specified key column in the row. The value of each entry is the value of the specified value column in the row.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a range of data in the Dataset to a Map, where each key-value pair in the map corresponds to a row in the Dataset.
      * The iteration order of the resulting map follows the encounter order of the rows when the default map type is used (a {@code LinkedHashMap}-backed map);
      * for overloads that accept a map supplier, it depends on the map instance created by the supplier.
-     * <br />
+     * <br>
      * If two rows share a key the later row silently overwrites the earlier one, so the resulting map may hold
      * fewer entries than the Dataset has rows. This differs from {@link java.util.stream.Collectors#toMap},
      * which rejects a duplicate key; use {@link #toMultimap(String, String)} to keep every row.
@@ -5580,8 +5602,8 @@ public sealed interface Dataset permits RowDataset {
      *
      * @param <K> the type of the keys in the resulting map.
      * @param <V> the type of the values in the resulting map.
-     * @param fromRowIndex the starting index of the row range to be included in the map.
-     * @param toRowIndex the ending index of the row range to be included in the map.
+     * @param fromRowIndex the starting index of the row range (inclusive).
+     * @param toRowIndex the ending index of the row range (exclusive).
      * @param keyColumnName the name of the column in the Dataset that will be used as the keys in the resulting map.
      * @param valueColumnName the name of the column in the Dataset that will be used as the values in the resulting map.
      * @return a Map where each key-value pair corresponds to a row in the Dataset. The key of each pair is the value of the specified key column in the row. The value of each pair is the value of the specified value column in the row.
@@ -5593,13 +5615,13 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into a Map, where each entry in the map corresponds to a row in the Dataset.
-     * <br />
+     * <br>
      * The key of each entry is the value of the specified key column in the row. The value of each entry is the value of the specified value column in the row.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a range of data in the Dataset to a Map, where each key-value pair in the map corresponds to a row in the Dataset.
      * The iteration order of the resulting map follows the encounter order of the rows when the default map type is used (a {@code LinkedHashMap}-backed map);
      * for overloads that accept a map supplier, it depends on the map instance created by the supplier.
-     * <br />
+     * <br>
      * If two rows share a key the later row silently overwrites the earlier one, so the resulting map may hold
      * fewer entries than the Dataset has rows. This differs from {@link java.util.stream.Collectors#toMap},
      * which rejects a duplicate key; use {@link #toMultimap(String, String)} to keep every row.
@@ -5618,7 +5640,7 @@ public sealed interface Dataset permits RowDataset {
      * @param toRowIndex the ending index of the row range (exclusive)
      * @param keyColumnName the name of the column in the Dataset that will be used as the keys in the resulting map.
      * @param valueColumnName the name of the column in the Dataset that will be used as the values in the resulting map.
-     * @param supplier a function that generates a new map. The function takes an integer argument, which is the initial map capacity.
+     * @param supplier a function that generates a new map. The function takes an integer argument equal to the number of rows in the selected range (an upper bound on the expected entry count, suitable for expected-size factories such as {@code N::newLinkedHashMap}).
      * @return a Map where each key-value pair corresponds to a row in the Dataset. The key of each pair is the value of the specified key column in the row. The value of each pair is the value of the specified value column in the row.
      * @throws IndexOutOfBoundsException if the specified {@code fromRowIndex} or {@code toRowIndex} is out of the range of the Dataset
      * @throws IllegalArgumentException if a named column does not exist, or supplier is null, or the supplied destination rejects a mapping, such as
@@ -5634,13 +5656,13 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a Map, where each entry in the map corresponds to a row in the Dataset.
-     * <br />
+     * <br>
      * The key of each entry is the value of the specified key column in the row. The values of each entry are the values of the specified value columns in the row, represented as an instance of the specified row type - Object[], Collection, Map, or Bean class.
-     * <br />
+     * <br>
      * This method is typically used when you need to export data in the Dataset to a Map, where each key-value pair in the map corresponds to a row in the Dataset.
      * The iteration order of the resulting map follows the encounter order of the rows when the default map type is used (a {@code LinkedHashMap}-backed map);
      * for overloads that accept a map supplier, it depends on the map instance created by the supplier.
-     * <br />
+     * <br>
      * If two rows share a key the later row silently overwrites the earlier one, so the resulting map may hold
      * fewer entries than the Dataset has rows. This differs from {@link java.util.stream.Collectors#toMap},
      * which rejects a duplicate key; use {@link #toMultimap(String, String)} to keep every row.
@@ -5672,13 +5694,13 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a Map, where each entry in the map corresponds to a row in the Dataset.
-     * <br />
+     * <br>
      * The key of each entry is the value of the specified key column in the row. The values of each entry are the values of the specified value columns in the row, represented as an instance of the specified row type - Object[], Collection, Map, or Bean class.
-     * <br />
+     * <br>
      * This method is typically used when you need to export data in the Dataset to a Map, where each key-value pair in the map corresponds to a row in the Dataset.
      * The iteration order of the resulting map follows the encounter order of the rows when the default map type is used (a {@code LinkedHashMap}-backed map);
      * for overloads that accept a map supplier, it depends on the map instance created by the supplier.
-     * <br />
+     * <br>
      * If two rows share a key the later row silently overwrites the earlier one, so the resulting map may hold
      * fewer entries than the Dataset has rows. This differs from {@link java.util.stream.Collectors#toMap},
      * which rejects a duplicate key; use {@link #toMultimap(String, String)} to keep every row.
@@ -5696,7 +5718,7 @@ public sealed interface Dataset permits RowDataset {
      * @param keyColumnName the name of the column in the Dataset that will be used as the keys in the resulting map.
      * @param valueColumnNames the collection of names of the columns in the Dataset that will be used as the values in the resulting map. Each value in the map is an instance of the specified row type, where each property in the instance corresponds to a column in the row.
      * @param rowType the Class object representing the type of the values in the resulting map. It must be Object[], Collection, Map, or Bean class. For a bean class, see <a href="#bean-conversion">Bean conversion</a>.
-     * @param supplier a function that generates a new map. The function takes an integer argument, which is the initial map capacity.
+     * @param supplier a function that generates a new map. The function takes an integer argument equal to the number of rows in the selected range (an upper bound on the expected entry count, suitable for expected-size factories such as {@code N::newLinkedHashMap}).
      * @return a Map where each key-value pair corresponds to a row in the Dataset. The key of each pair is the value of the specified key column in the row. The value of each pair is an instance of the specified row type, where each property in the instance corresponds to a column in the row.
      * @throws IllegalArgumentException if a named column does not exist, valueColumnNames is null, repeats a name, or is empty while the Dataset has
      *         columns, rowType is null or unsupported, or a required bean property or value conversion is invalid, or supplier is null, or the
@@ -5715,13 +5737,13 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into a Map, where each entry in the map corresponds to a row in the Dataset.
-     * <br />
+     * <br>
      * The key of each entry is the value of the specified key column in the row. The values of each entry are the values of the specified value columns in the row, represented as an instance of the specified row type - Object[], Collection, Map, or Bean class.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a range of data in the Dataset to a Map, where each key-value pair in the map corresponds to a row in the Dataset.
      * The iteration order of the resulting map follows the encounter order of the rows when the default map type is used (a {@code LinkedHashMap}-backed map);
      * for overloads that accept a map supplier, it depends on the map instance created by the supplier.
-     * <br />
+     * <br>
      * If two rows share a key the later row silently overwrites the earlier one, so the resulting map may hold
      * fewer entries than the Dataset has rows. This differs from {@link java.util.stream.Collectors#toMap},
      * which rejects a duplicate key; use {@link #toMultimap(String, String)} to keep every row.
@@ -5735,8 +5757,8 @@ public sealed interface Dataset permits RowDataset {
      *
      * @param <K> the type of the keys in the resulting map.
      * @param <V> the type of the values in the resulting map.
-     * @param fromRowIndex the starting index of the row range to be included in the map.
-     * @param toRowIndex the ending index of the row range to be included in the map.
+     * @param fromRowIndex the starting index of the row range (inclusive).
+     * @param toRowIndex the ending index of the row range (exclusive).
      * @param keyColumnName the name of the column in the Dataset that will be used as the keys in the resulting map.
      * @param valueColumnNames the collection of names of the columns in the Dataset that will be used as the values in the resulting map. Each value in the map is an instance of the specified row type, where each property in the instance corresponds to a column in the row.
      * @param rowType the Class object representing the type of the values in the resulting map. It must be Object[], Collection, Map, or Bean class. For a bean class, see <a href="#bean-conversion">Bean conversion</a>.
@@ -5757,13 +5779,13 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into a Map, where each entry in the map corresponds to a row in the Dataset.
-     * <br />
+     * <br>
      * The key of each entry is the value of the specified key column in the row. The values of each entry are the values of the specified value columns in the row, represented as an instance of the specified row type - Object[], Collection, Map, or Bean class.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a range of data in the Dataset to a Map, where each key-value pair in the map corresponds to a row in the Dataset.
      * The iteration order of the resulting map follows the encounter order of the rows when the default map type is used (a {@code LinkedHashMap}-backed map);
      * for overloads that accept a map supplier, it depends on the map instance created by the supplier.
-     * <br />
+     * <br>
      * If two rows share a key the later row silently overwrites the earlier one, so the resulting map may hold
      * fewer entries than the Dataset has rows. This differs from {@link java.util.stream.Collectors#toMap},
      * which rejects a duplicate key; use {@link #toMultimap(String, String)} to keep every row.
@@ -5778,12 +5800,12 @@ public sealed interface Dataset permits RowDataset {
      * @param <K> the type of the keys in the resulting map.
      * @param <V> the type of the values in the resulting map.
      * @param <M> the type of the map to be returned.
-     * @param fromRowIndex the starting index of the row range to be included in the map.
-     * @param toRowIndex the ending index of the row range to be included in the map.
+     * @param fromRowIndex the starting index of the row range (inclusive).
+     * @param toRowIndex the ending index of the row range (exclusive).
      * @param keyColumnName the name of the column in the Dataset that will be used as the keys in the resulting map.
      * @param valueColumnNames the collection of names of the columns in the Dataset that will be used as the values in the resulting map. Each value in the map is an instance of the specified row type, where each property in the instance corresponds to a column in the row.
      * @param rowType the Class object representing the type of the values in the resulting map. It must be Object[], Collection, Map, or Bean class. For a bean class, see <a href="#bean-conversion">Bean conversion</a>.
-     * @param supplier a function that generates a new map. The function takes an integer argument, which is the initial map capacity.
+     * @param supplier a function that generates a new map. The function takes an integer argument equal to the number of rows in the selected range (an upper bound on the expected entry count, suitable for expected-size factories such as {@code N::newLinkedHashMap}).
      * @return a Map where each key-value pair corresponds to a row in the Dataset. The key of each pair is the value of the specified key column in the row. The value of each pair is an instance of the specified row type, where each property in the instance corresponds to a column in the row.
      * @throws IndexOutOfBoundsException if the specified {@code fromRowIndex} or {@code toRowIndex} is out of the range of the Dataset
      * @throws IllegalArgumentException if a named column does not exist, valueColumnNames is null, repeats a name, or is empty while the Dataset has
@@ -5803,13 +5825,13 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a Map, where each entry in the map corresponds to a row in the Dataset.
-     * <br />
+     * <br>
      * The key of each entry is the value of the specified key column in the row. The values of each entry are the values of the specified value columns in the row, represented as an instance of the specified row type - Object[], Collection, Map, or Bean class.
-     * <br />
+     * <br>
      * This method is typically used when you need to export data in the Dataset to a Map, where each key-value pair in the map corresponds to a row in the Dataset.
      * The iteration order of the resulting map follows the encounter order of the rows when the default map type is used (a {@code LinkedHashMap}-backed map);
      * for overloads that accept a map supplier, it depends on the map instance created by the supplier.
-     * <br />
+     * <br>
      * If two rows share a key the later row silently overwrites the earlier one, so the resulting map may hold
      * fewer entries than the Dataset has rows. This differs from {@link java.util.stream.Collectors#toMap},
      * which rejects a duplicate key; use {@link #toMultimap(String, String)} to keep every row.
@@ -5824,8 +5846,11 @@ public sealed interface Dataset permits RowDataset {
      * @param <V> the type of the values in the resulting map.
      * @param keyColumnName the name of the column in the Dataset that will be used as the keys in the resulting map.
      * @param valueColumnNames the collection of names of the columns in the Dataset that will be used as the values in the resulting map. Each value in the map is an instance of the specified row type, where each property in the instance corresponds to a column in the row.
-     * @param rowSupplier a function that generates a new row. Its argument is the number of selected value columns. It is called once up front, even for an empty row range, to learn the row type (so a supplier that returns
-     *            {@code null} or an unsupported type is rejected even when no row is converted), and that first instance becomes the first row.
+     * @param rowSupplier a function that generates a new mutable row instance ({@code Object[]}, mutable {@code Collection}, mutable {@code Map},
+     *            or mutable Bean; immutable beans and Java {@code record}s cannot be populated in place — use a {@code Class}-based overload
+     *            instead). Its argument is the number of selected value columns. It is called once up front, even for an empty row range, to learn
+     *            the row type (so a supplier that returns {@code null} or an unsupported type is rejected even when no row is converted), and that
+     *            first instance becomes the first row.
      * @return a Map where each key-value pair corresponds to a row in the Dataset. The key of each pair is the value of the specified key column in the row. The value of each pair is an instance of the specified row type, where each property in the instance corresponds to a column in the row.
      * @throws IllegalArgumentException if a named column does not exist, valueColumnNames is null, repeats a name, or is empty while the Dataset has
      *         columns, rowSupplier is null or returns an unsupported representation or an array shorter than the selected column count, or a required
@@ -5833,8 +5858,9 @@ public sealed interface Dataset permits RowDataset {
      * @throws ArrayStoreException if a selected cell is incompatible with the component type of a destination object array
      * @throws NullPointerException if rowSupplier returns null, or a destination container rejects a null key or cell value
      * @throws ClassCastException if a destination rejects a key or value type, or successive supplied rows have incompatible representations
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
-     *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or Java {@code record} (checked eagerly even for an empty row range),
+     *         a selected read-only property cannot accept its value, a selected nested property has a non-bean parent, or a destination collection or map
+     *         does not support insertion
      * @throws RuntimeException if rowSupplier, row construction, bean conversion, or destination insertion fails
      */
     <K, V> Map<K, V> toMap(String keyColumnName, Collection<String> valueColumnNames, IntFunction<? extends V> rowSupplier)
@@ -5842,13 +5868,13 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a Map, where each entry in the map corresponds to a row in the Dataset.
-     * <br />
+     * <br>
      * The key of each entry is the value of the specified key column in the row. The values of each entry are the values of the specified value columns in the row, represented as an instance of the specified row type - Object[], Collection, Map, or Bean class.
-     * <br />
+     * <br>
      * This method is typically used when you need to export data in the Dataset to a Map, where each key-value pair in the map corresponds to a row in the Dataset.
      * The iteration order of the resulting map follows the encounter order of the rows when the default map type is used (a {@code LinkedHashMap}-backed map);
      * for overloads that accept a map supplier, it depends on the map instance created by the supplier.
-     * <br />
+     * <br>
      * If two rows share a key the later row silently overwrites the earlier one, so the resulting map may hold
      * fewer entries than the Dataset has rows. This differs from {@link java.util.stream.Collectors#toMap},
      * which rejects a duplicate key; use {@link #toMultimap(String, String)} to keep every row.
@@ -5865,9 +5891,12 @@ public sealed interface Dataset permits RowDataset {
      * @param <M> the type of the map to be returned.
      * @param keyColumnName the name of the column in the Dataset that will be used as the keys in the resulting map.
      * @param valueColumnNames the collection of names of the columns in the Dataset that will be used as the values in the resulting map. Each value in the map is an instance of the specified row type, where each property in the instance corresponds to a column in the row.
-     * @param rowSupplier a function that generates a new row. Its argument is the number of selected value columns. It is called once up front, even for an empty row range, to learn the row type (so a supplier that returns
-     *            {@code null} or an unsupported type is rejected even when no row is converted), and that first instance becomes the first row.
-     * @param supplier a function that generates a new map. The function takes an integer argument, which is the initial map capacity.
+     * @param rowSupplier a function that generates a new mutable row instance ({@code Object[]}, mutable {@code Collection}, mutable {@code Map},
+     *            or mutable Bean; immutable beans and Java {@code record}s cannot be populated in place — use a {@code Class}-based overload
+     *            instead). Its argument is the number of selected value columns. It is called once up front, even for an empty row range, to learn
+     *            the row type (so a supplier that returns {@code null} or an unsupported type is rejected even when no row is converted), and that
+     *            first instance becomes the first row.
+     * @param supplier a function that generates a new map. The function takes an integer argument equal to the number of rows in the selected range (an upper bound on the expected entry count, suitable for expected-size factories such as {@code N::newLinkedHashMap}).
      * @return a Map where each key-value pair corresponds to a row in the Dataset. The key of each pair is the value of the specified key column in the row. The value of each pair is an instance of the specified row type, where each property in the instance corresponds to a column in the row.
      * @throws IllegalArgumentException if a named column does not exist, valueColumnNames is null, repeats a name, or is empty while the Dataset has
      *         columns, rowSupplier is null or returns an unsupported representation or an array shorter than the selected column count, or supplier
@@ -5876,8 +5905,9 @@ public sealed interface Dataset permits RowDataset {
      * @throws ArrayStoreException if a selected cell is incompatible with the component type of a destination object array
      * @throws NullPointerException if rowSupplier returns null or supplier returns null, or a destination container rejects a null key or cell value
      * @throws ClassCastException if a destination rejects a key or value type, or successive supplied rows have incompatible representations
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
-     *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or Java {@code record} (checked eagerly even for an empty row range),
+     *         a selected read-only property cannot accept its value, a selected nested property has a non-bean parent, or a destination collection or map
+     *         does not support insertion
      * @throws RuntimeException if rowSupplier, supplier, row construction, bean conversion, or destination insertion fails
      */
     <K, V, M extends Map<K, V>> M toMap(String keyColumnName, Collection<String> valueColumnNames, IntFunction<? extends V> rowSupplier,
@@ -5886,13 +5916,13 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into a Map, where each entry in the map corresponds to a row in the Dataset.
-     * <br />
+     * <br>
      * The key of each entry is the value of the specified key column in the row. The values of each entry are the values of the specified value columns in the row, represented as an instance of the specified row type - Object[], Collection, Map, or Bean class.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a range of data in the Dataset to a Map, where each key-value pair in the map corresponds to a row in the Dataset.
      * The iteration order of the resulting map follows the encounter order of the rows when the default map type is used (a {@code LinkedHashMap}-backed map);
      * for overloads that accept a map supplier, it depends on the map instance created by the supplier.
-     * <br />
+     * <br>
      * If two rows share a key the later row silently overwrites the earlier one, so the resulting map may hold
      * fewer entries than the Dataset has rows. This differs from {@link java.util.stream.Collectors#toMap},
      * which rejects a duplicate key; use {@link #toMultimap(String, String)} to keep every row.
@@ -5905,12 +5935,15 @@ public sealed interface Dataset permits RowDataset {
      *
      * @param <K> the type of the keys in the resulting map.
      * @param <V> the type of the values in the resulting map.
-     * @param fromRowIndex the starting index of the row range to be included in the map.
-     * @param toRowIndex the ending index of the row range to be included in the map.
+     * @param fromRowIndex the starting index of the row range (inclusive).
+     * @param toRowIndex the ending index of the row range (exclusive).
      * @param keyColumnName the name of the column in the Dataset that will be used as the keys in the resulting map.
      * @param valueColumnNames the collection of names of the columns in the Dataset that will be used as the values in the resulting map. Each value in the map is an instance of the specified row type, where each property in the instance corresponds to a column in the row.
-     * @param rowSupplier a function that generates a new row. Its argument is the number of selected value columns. It is called once up front, even for an empty row range, to learn the row type (so a supplier that returns
-     *            {@code null} or an unsupported type is rejected even when no row is converted), and that first instance becomes the first row.
+     * @param rowSupplier a function that generates a new mutable row instance ({@code Object[]}, mutable {@code Collection}, mutable {@code Map},
+     *            or mutable Bean; immutable beans and Java {@code record}s cannot be populated in place — use a {@code Class}-based overload
+     *            instead). Its argument is the number of selected value columns. It is called once up front, even for an empty row range, to learn
+     *            the row type (so a supplier that returns {@code null} or an unsupported type is rejected even when no row is converted), and that
+     *            first instance becomes the first row.
      * @return a Map where each key-value pair corresponds to a row in the Dataset. The key of each pair is the value of the specified key column in the row. The value of each pair is an instance of the specified row type, where each property in the instance corresponds to a column in the row.
      * @throws IndexOutOfBoundsException if the specified {@code fromRowIndex} or {@code toRowIndex} is out of the range of the Dataset
      * @throws IllegalArgumentException if a named column does not exist, valueColumnNames is null, repeats a name, or is empty while the Dataset has
@@ -5919,8 +5952,9 @@ public sealed interface Dataset permits RowDataset {
      * @throws ArrayStoreException if a selected cell is incompatible with the component type of a destination object array
      * @throws NullPointerException if rowSupplier returns null, or a destination container rejects a null key or cell value
      * @throws ClassCastException if a destination rejects a key or value type, or successive supplied rows have incompatible representations
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
-     *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or Java {@code record} (checked eagerly even for an empty row range),
+     *         a selected read-only property cannot accept its value, a selected nested property has a non-bean parent, or a destination collection or map
+     *         does not support insertion
      * @throws RuntimeException if rowSupplier, row construction, bean conversion, or destination insertion fails
      */
     <K, V> Map<K, V> toMap(int fromRowIndex, int toRowIndex, String keyColumnName, Collection<String> valueColumnNames, IntFunction<? extends V> rowSupplier)
@@ -5929,13 +5963,13 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into a Map, where each entry in the map corresponds to a row in the Dataset.
-     * <br />
+     * <br>
      * The key of each entry is the value of the specified key column in the row. The values of each entry are the values of the specified value columns in the row, represented as an instance of the specified row type - Object[], Collection, Map, or Bean class.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a range of data in the Dataset to a Map, where each key-value pair in the map corresponds to a row in the Dataset.
      * The iteration order of the resulting map follows the encounter order of the rows when the default map type is used (a {@code LinkedHashMap}-backed map);
      * for overloads that accept a map supplier, it depends on the map instance created by the supplier.
-     * <br />
+     * <br>
      * If two rows share a key the later row silently overwrites the earlier one, so the resulting map may hold
      * fewer entries than the Dataset has rows. This differs from {@link java.util.stream.Collectors#toMap},
      * which rejects a duplicate key; use {@link #toMultimap(String, String)} to keep every row.
@@ -5950,13 +5984,16 @@ public sealed interface Dataset permits RowDataset {
      * @param <K> the type of the keys in the resulting map.
      * @param <V> the type of the values in the resulting map.
      * @param <M> the type of the map to be returned.
-     * @param fromRowIndex the starting index of the row range to be included in the map.
-     * @param toRowIndex the ending index of the row range to be included in the map.
+     * @param fromRowIndex the starting index of the row range (inclusive).
+     * @param toRowIndex the ending index of the row range (exclusive).
      * @param keyColumnName the name of the column in the Dataset that will be used as the keys in the resulting map.
      * @param valueColumnNames the collection of names of the columns in the Dataset that will be used as the values in the resulting map. Each value in the map is an instance of the specified row type, where each property in the instance corresponds to a column in the row.
-     * @param rowSupplier a function that generates a new row. Its argument is the number of selected value columns. It is called once up front, even for an empty row range, to learn the row type (so a supplier that returns
-     *            {@code null} or an unsupported type is rejected even when no row is converted), and that first instance becomes the first row.
-     * @param supplier a function that generates a new map. The function takes an integer argument, which is the initial map capacity.
+     * @param rowSupplier a function that generates a new mutable row instance ({@code Object[]}, mutable {@code Collection}, mutable {@code Map},
+     *            or mutable Bean; immutable beans and Java {@code record}s cannot be populated in place — use a {@code Class}-based overload
+     *            instead). Its argument is the number of selected value columns. It is called once up front, even for an empty row range, to learn
+     *            the row type (so a supplier that returns {@code null} or an unsupported type is rejected even when no row is converted), and that
+     *            first instance becomes the first row.
+     * @param supplier a function that generates a new map. The function takes an integer argument equal to the number of rows in the selected range (an upper bound on the expected entry count, suitable for expected-size factories such as {@code N::newLinkedHashMap}).
      * @return a Map where each key-value pair corresponds to a row in the Dataset. The key of each pair is the value of the specified key column in the row. The value of each pair is an instance of the specified row type, where each property in the instance corresponds to a column in the row.
      * @throws IndexOutOfBoundsException if the specified {@code fromRowIndex} or {@code toRowIndex} is out of the range of the Dataset
      * @throws IllegalArgumentException if a named column does not exist, valueColumnNames is null, repeats a name, or is empty while the Dataset has
@@ -5966,8 +6003,9 @@ public sealed interface Dataset permits RowDataset {
      * @throws ArrayStoreException if a selected cell is incompatible with the component type of a destination object array
      * @throws NullPointerException if rowSupplier returns null or supplier returns null, or a destination container rejects a null key or cell value
      * @throws ClassCastException if a destination rejects a key or value type, or successive supplied rows have incompatible representations
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
-     *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or Java {@code record} (checked eagerly even for an empty row range),
+     *         a selected read-only property cannot accept its value, a selected nested property has a non-bean parent, or a destination collection or map
+     *         does not support insertion
      * @throws RuntimeException if rowSupplier, supplier, row construction, bean conversion, or destination insertion fails
      */
     <K, V, M extends Map<K, V>> M toMap(int fromRowIndex, int toRowIndex, String keyColumnName, Collection<String> valueColumnNames,
@@ -5976,9 +6014,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a ListMultimap, where each entry in the map corresponds to a row in the Dataset.
-     * <br />
+     * <br>
      * The key of each entry is the value of the specified key column in the row. The values of each entry are the values of the specified value column in the row.
-     * <br />
+     * <br>
      * This method is typically used when you need to export data in the Dataset to a ListMultimap, where each key-value pair in the map corresponds to a row in the Dataset.
      * The resulting ListMultimap preserves first encounter order of keys and encounter order of values within each key (it is backed by a {@code LinkedHashMap}).
      *
@@ -5999,9 +6037,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a Multimap, where each entry in the map corresponds to a row in the Dataset.
-     * <br />
+     * <br>
      * The key of each entry is the value of the specified key column in the row. The values of each entry are the values of the specified value column in the row.
-     * <br />
+     * <br>
      * This method is typically used when you need to export data in the Dataset to a Multimap, where each key-value pair in the map corresponds to a row in the Dataset.
      * The iteration order of the resulting Multimap depends on the multimap instance created by the specified supplier.
      * The Multimap is created by a provided supplier function, which allows the user to control the type of the Multimap.
@@ -6018,7 +6056,7 @@ public sealed interface Dataset permits RowDataset {
      * @param <M> the type of the Multimap to be returned.
      * @param keyColumnName the name of the column in the Dataset that will be used as the keys in the resulting map.
      * @param valueColumnName the name of the column in the Dataset that will be used as the values in the resulting map.
-     * @param supplier a function that generates a new Multimap. The function takes an integer argument, which is the initial map capacity.
+     * @param supplier a function that generates a new Multimap. The function takes an integer argument equal to the number of rows in the selected range (an upper bound on the expected key count).
      * @return a Multimap where each key-value pair corresponds to a row in the Dataset. The key of each pair is the value of the specified key column in the row. The value of each pair is the value of the specified value column in the row.
      * @throws IllegalArgumentException if a named column does not exist, or supplier is null, or the supplied destination rejects a mapping
      * @throws NullPointerException if supplier returns null, or the supplied destination rejects a null key or value
@@ -6031,9 +6069,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into a ListMultimap, where each entry in the map corresponds to a row in the Dataset.
-     * <br />
+     * <br>
      * The key of each entry is the value of the specified key column in the row. The values of each entry are the values of the specified value column in the row.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a range of data in the Dataset to a ListMultimap, where each key-value pair in the map corresponds to a row in the Dataset.
      * The resulting ListMultimap preserves first encounter order of keys and encounter order of values within each key (it is backed by a {@code LinkedHashMap}).
      *
@@ -6058,9 +6096,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into a Multimap, where each entry in the map corresponds to a row in the Dataset.
-     * <br />
+     * <br>
      * The key of each entry is the value of the specified key column in the row. The values of each entry are the values of the specified value column in the row.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a range of data in the Dataset to a Multimap, where each key-value pair in the map corresponds to a row in the Dataset.
      * The iteration order of the resulting Multimap depends on the multimap instance created by the specified supplier.
      * The Multimap is created by a provided supplier function, which allows the user to control the type of the Multimap.
@@ -6079,7 +6117,7 @@ public sealed interface Dataset permits RowDataset {
      * @param toRowIndex the ending index of the row range (exclusive).
      * @param keyColumnName the name of the column in the Dataset that will be used as the keys in the resulting map.
      * @param valueColumnName the name of the column in the Dataset that will be used as the values in the resulting map.
-     * @param supplier a function that generates a new Multimap. The function takes an integer argument, which is the initial map capacity.
+     * @param supplier a function that generates a new Multimap. The function takes an integer argument equal to the number of rows in the selected range (an upper bound on the expected key count).
      * @return a Multimap where each key-value pair corresponds to a row in the Dataset. The key of each pair is the value of the specified key column in the row. The value of each pair is the value of the specified value column in the row.
      * @throws IndexOutOfBoundsException if the specified {@code fromRowIndex} or {@code toRowIndex} is out of the range of the Dataset
      * @throws IllegalArgumentException if a named column does not exist, or supplier is null, or the supplied destination rejects a mapping
@@ -6094,9 +6132,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a ListMultimap, where each entry in the map corresponds to a row in the Dataset.
-     * <br />
+     * <br>
      * The key of each entry is the value of the specified key column in the row. The values of each entry are the values of the specified value columns in the row.
-     * <br />
+     * <br>
      * This method is typically used when you need to export data in the Dataset to a ListMultimap, where each key-value pair in the map corresponds to a row in the Dataset.
      * The resulting ListMultimap preserves first encounter order of keys and encounter order of values within each key (it is backed by a {@code LinkedHashMap}).
      *
@@ -6127,9 +6165,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a Multimap, where each entry in the map corresponds to a row in the Dataset.
-     * <br />
+     * <br>
      * The key of each entry is the value of the specified key column in the row. The values of each entry are the values of the specified value columns in the row.
-     * <br />
+     * <br>
      * This method is typically used when you need to export data in the Dataset to a Multimap, where each key-value pair in the map corresponds to a row in the Dataset.
      * The iteration order of the resulting Multimap depends on the multimap instance created by the specified supplier.
      * The Multimap is created by a provided supplier function, which allows the user to control the type of the Multimap.
@@ -6149,7 +6187,7 @@ public sealed interface Dataset permits RowDataset {
      * @param keyColumnName the name of the column in the Dataset that will be used as the keys in the resulting map.
      * @param valueColumnNames the names of the columns in the Dataset that will be used as the values in the resulting map.
      * @param rowType the class of the values in the resulting map. It must be Object[], Collection, Map, or Bean class. For a bean class, see <a href="#bean-conversion">Bean conversion</a>.
-     * @param supplier a function that generates a new Multimap. The function takes an integer argument, which is the initial map capacity.
+     * @param supplier a function that generates a new Multimap. The function takes an integer argument equal to the number of rows in the selected range (an upper bound on the expected key count).
      * @return a Multimap where each key-value pair corresponds to a row in the Dataset. The key of each pair is the value of the specified key column in the row. The value of each pair is the value of the specified value columns in the row.
      * @throws IllegalArgumentException if a named column does not exist, valueColumnNames is null, repeats a name, or is empty while the Dataset has
      *         columns, rowType is null or unsupported, or a required bean property or value conversion is invalid, or supplier is null, or the
@@ -6168,9 +6206,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into a ListMultimap, where each entry in the map corresponds to a row in the Dataset.
-     * <br />
+     * <br>
      * The key of each entry is the value of the specified key column in the row. The values of each entry are the values of the specified value columns in the row.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a range of data in the Dataset to a ListMultimap, where each key-value pair in the map corresponds to a row in the Dataset.
      * The resulting ListMultimap preserves first encounter order of keys and encounter order of values within each key (it is backed by a {@code LinkedHashMap}).
      *
@@ -6205,9 +6243,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into a Multimap, where each entry in the map corresponds to a row in the Dataset.
-     * <br />
+     * <br>
      * The key of each entry is the value of the specified key column in the row. The values of each entry are the values of the specified value columns in the row.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a range of data in the Dataset to a Multimap, where each key-value pair in the map corresponds to a row in the Dataset.
      * The iteration order of the resulting Multimap depends on the multimap instance created by the specified supplier.
      * The Multimap is created by a provided supplier function, which allows the user to control the type of the Multimap.
@@ -6228,7 +6266,7 @@ public sealed interface Dataset permits RowDataset {
      * @param keyColumnName the name of the column in the Dataset that will be used as the keys in the resulting map.
      * @param valueColumnNames the names of the columns in the Dataset that will be used as the values in the resulting map.
      * @param rowType the class of the values in the resulting map. It must be Object[], Collection, Map, or Bean class. For a bean class, see <a href="#bean-conversion">Bean conversion</a>.
-     * @param supplier a function that generates a new Multimap. The function takes an integer argument, which is the initial map capacity.
+     * @param supplier a function that generates a new Multimap. The function takes an integer argument equal to the number of rows in the selected range (an upper bound on the expected key count).
      * @return a Multimap where each key-value pair corresponds to a row in the Dataset. The key of each pair is the value of the specified key column in the row. The value of each pair is the value of the specified value columns in the row.
      * @throws IndexOutOfBoundsException if the specified {@code fromRowIndex} or {@code toRowIndex} is out of the range of the Dataset
      * @throws IllegalArgumentException if a named column does not exist, valueColumnNames is null, repeats a name, or is empty while the Dataset has
@@ -6248,9 +6286,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a ListMultimap, where each entry in the map corresponds to a row in the Dataset.
-     * <br />
+     * <br>
      * The key of each entry is the value of the specified key column in the row. The values of each entry are the values of the specified value columns in the row.
-     * <br />
+     * <br>
      * This method is typically used when you need to export data in the Dataset to a ListMultimap, where each key-value pair in the map corresponds to a row in the Dataset.
      * The resulting ListMultimap preserves first encounter order of keys and encounter order of values within each key (it is backed by a {@code LinkedHashMap}).
      *
@@ -6266,9 +6304,11 @@ public sealed interface Dataset permits RowDataset {
      * @param <T> the type of the values in the resulting map.
      * @param keyColumnName the name of the column in the Dataset that will be used as the keys in the resulting map.
      * @param valueColumnNames the names of the columns in the Dataset that will be used as the values in the resulting map.
-     * @param rowSupplier a function that generates a new row. Its argument is the number of selected value columns. The return value created by
-     *            specified {@code rowSupplier} must be an Object[], Collection, Map, or Bean class. It is called once up front, even for an empty row range, to learn the row type (so a supplier that returns
-     *            {@code null} or an unsupported type is rejected even when no row is converted), and that first instance becomes the first row.
+     * @param rowSupplier a function that generates a new mutable row instance. Its argument is the number of selected value columns. The return value
+     *            created by {@code rowSupplier} must be an {@code Object[]}, mutable {@code Collection}, mutable {@code Map}, or mutable Bean
+     *            (immutable beans and Java {@code record}s cannot be populated in place — use a {@code Class}-based overload instead). It is called
+     *            once up front, even for an empty row range, to learn the row type (so a supplier that returns {@code null} or an unsupported type
+     *            is rejected even when no row is converted), and that first instance becomes the first row.
      * @return a ListMultimap where each key-value pair corresponds to a row in the Dataset. The key of each pair is the value of the specified key column in the row. The value of each pair is the value of the specified value columns in the row.
      * @throws IllegalArgumentException if a named column does not exist, valueColumnNames is null, repeats a name, or is empty while the Dataset has
      *         columns, rowSupplier is null or returns an unsupported representation or an array shorter than the selected column count, or a required
@@ -6276,8 +6316,9 @@ public sealed interface Dataset permits RowDataset {
      * @throws ArrayStoreException if a selected cell is incompatible with the component type of a destination object array
      * @throws NullPointerException if rowSupplier returns null, or a destination container rejects a null key or cell value
      * @throws ClassCastException if a destination rejects a key or value type, or successive supplied rows have incompatible representations
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
-     *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or Java {@code record} (checked eagerly even for an empty row range),
+     *         a selected read-only property cannot accept its value, a selected nested property has a non-bean parent, or a destination collection or map
+     *         does not support insertion
      * @throws RuntimeException if rowSupplier, row construction, bean conversion, or destination insertion fails
      */
     <K, T> ListMultimap<K, T> toMultimap(String keyColumnName, Collection<String> valueColumnNames, IntFunction<? extends T> rowSupplier)
@@ -6285,9 +6326,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a Multimap, where each entry in the map corresponds to a row in the Dataset.
-     * <br />
+     * <br>
      * The key of each entry is the value of the specified key column in the row. The values of each entry are the values of the specified value columns in the row.
-     * <br />
+     * <br>
      * This method is typically used when you need to export data in the Dataset to a Multimap, where each key-value pair in the map corresponds to a row in the Dataset.
      * The iteration order of the resulting Multimap depends on the multimap instance created by the specified supplier.
      * The Multimap is created by a provided supplier function, which allows the user to control the type of the Multimap.
@@ -6307,10 +6348,12 @@ public sealed interface Dataset permits RowDataset {
      * @param <M> the type of the Multimap to be returned.
      * @param keyColumnName the name of the column in the Dataset that will be used as the keys in the resulting map.
      * @param valueColumnNames the names of the columns in the Dataset that will be used as the values in the resulting map.
-     * @param rowSupplier a function that generates a new row. Its argument is the number of selected value columns. The return value created by
-     *            specified {@code rowSupplier} must be an Object[], Collection, Map, or Bean class. It is called once up front, even for an empty row range, to learn the row type (so a supplier that returns
-     *            {@code null} or an unsupported type is rejected even when no row is converted), and that first instance becomes the first row.
-     * @param supplier a function that generates a new Multimap. The function takes an integer argument, which is the initial map capacity.
+     * @param rowSupplier a function that generates a new mutable row instance. Its argument is the number of selected value columns. The return value
+     *            created by {@code rowSupplier} must be an {@code Object[]}, mutable {@code Collection}, mutable {@code Map}, or mutable Bean
+     *            (immutable beans and Java {@code record}s cannot be populated in place — use a {@code Class}-based overload instead). It is called
+     *            once up front, even for an empty row range, to learn the row type (so a supplier that returns {@code null} or an unsupported type
+     *            is rejected even when no row is converted), and that first instance becomes the first row.
+     * @param supplier a function that generates a new Multimap. The function takes an integer argument equal to the number of rows in the selected range (an upper bound on the expected key count).
      * @return a Multimap where each key-value pair corresponds to a row in the Dataset. The key of each pair is the value of the specified key column in the row. The value of each pair is the value of the specified value columns in the row.
      * @throws IllegalArgumentException if a named column does not exist, valueColumnNames is null, repeats a name, or is empty while the Dataset has
      *         columns, rowSupplier is null or returns an unsupported representation or an array shorter than the selected column count, or supplier
@@ -6318,8 +6361,9 @@ public sealed interface Dataset permits RowDataset {
      * @throws ArrayStoreException if a selected cell is incompatible with the component type of a destination object array
      * @throws NullPointerException if rowSupplier returns null or supplier returns null, or a destination container rejects a null key or cell value
      * @throws ClassCastException if a destination rejects a key or value type, or successive supplied rows have incompatible representations
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
-     *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or Java {@code record} (checked eagerly even for an empty row range),
+     *         a selected read-only property cannot accept its value, a selected nested property has a non-bean parent, or a destination collection or map
+     *         does not support insertion
      * @throws RuntimeException if rowSupplier, supplier, row construction, bean conversion, or destination insertion fails
      */
     <K, T, V extends Collection<T>, M extends Multimap<K, T, V>> M toMultimap(String keyColumnName, Collection<String> valueColumnNames,
@@ -6328,9 +6372,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into a ListMultimap, where each entry in the map corresponds to a row in the Dataset.
-     * <br />
+     * <br>
      * The key of each entry is the value of the specified key column in the row. The values of each entry are the values of the specified value columns in the row.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a range of data in the Dataset to a ListMultimap, where each key-value pair in the map corresponds to a row in the Dataset.
      * The resulting ListMultimap preserves first encounter order of keys and encounter order of values within each key (it is backed by a {@code LinkedHashMap}).
      *
@@ -6347,9 +6391,11 @@ public sealed interface Dataset permits RowDataset {
      * @param toRowIndex the ending index of the row range (exclusive).
      * @param keyColumnName the name of the column in the Dataset that will be used as the keys in the resulting map.
      * @param valueColumnNames the names of the columns in the Dataset that will be used as the values in the resulting map.
-     * @param rowSupplier a function that generates a new row. Its argument is the number of selected value columns. The return value created by
-     *            specified {@code rowSupplier} must be an Object[], Collection, Map, or Bean class. It is called once up front, even for an empty row range, to learn the row type (so a supplier that returns
-     *            {@code null} or an unsupported type is rejected even when no row is converted), and that first instance becomes the first row.
+     * @param rowSupplier a function that generates a new mutable row instance. Its argument is the number of selected value columns. The return value
+     *            created by {@code rowSupplier} must be an {@code Object[]}, mutable {@code Collection}, mutable {@code Map}, or mutable Bean
+     *            (immutable beans and Java {@code record}s cannot be populated in place — use a {@code Class}-based overload instead). It is called
+     *            once up front, even for an empty row range, to learn the row type (so a supplier that returns {@code null} or an unsupported type
+     *            is rejected even when no row is converted), and that first instance becomes the first row.
      * @return a ListMultimap where each key-value pair corresponds to a row in the Dataset. The key of each pair is the value of the specified key column in the row. The value of each pair is the value of the specified value columns in the row.
      * @throws IndexOutOfBoundsException if the specified {@code fromRowIndex} or {@code toRowIndex} is out of the range of the Dataset
      * @throws IllegalArgumentException if a named column does not exist, valueColumnNames is null, repeats a name, or is empty while the Dataset has
@@ -6358,8 +6404,9 @@ public sealed interface Dataset permits RowDataset {
      * @throws ArrayStoreException if a selected cell is incompatible with the component type of a destination object array
      * @throws NullPointerException if rowSupplier returns null, or a destination container rejects a null key or cell value
      * @throws ClassCastException if a destination rejects a key or value type, or successive supplied rows have incompatible representations
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
-     *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or Java {@code record} (checked eagerly even for an empty row range),
+     *         a selected read-only property cannot accept its value, a selected nested property has a non-bean parent, or a destination collection or map
+     *         does not support insertion
      * @throws RuntimeException if rowSupplier, row construction, bean conversion, or destination insertion fails
      */
     <K, T> ListMultimap<K, T> toMultimap(int fromRowIndex, int toRowIndex, String keyColumnName, Collection<String> valueColumnNames,
@@ -6368,9 +6415,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into a Multimap, where each entry in the map corresponds to a row in the Dataset.
-     * <br />
+     * <br>
      * The key of each entry is the value of the specified key column in the row. The values of each entry are the values of the specified value columns in the row.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a range of data in the Dataset to a Multimap, where each key-value pair in the map corresponds to a row in the Dataset.
      * The iteration order of the resulting Multimap depends on the multimap instance created by the specified supplier.
      * The Multimap is created by a provided supplier function, which allows the user to control the type of the Multimap.
@@ -6391,10 +6438,12 @@ public sealed interface Dataset permits RowDataset {
      * @param toRowIndex the ending index of the row range (exclusive).
      * @param keyColumnName the name of the column in the Dataset that will be used as the keys in the resulting map.
      * @param valueColumnNames the names of the columns in the Dataset that will be used as the values in the resulting map.
-     * @param rowSupplier a function that generates a new row. Its argument is the number of selected value columns. The return value created by
-     *            specified {@code rowSupplier} must be an Object[], Collection, Map, or Bean class. It is called once up front, even for an empty row range, to learn the row type (so a supplier that returns
-     *            {@code null} or an unsupported type is rejected even when no row is converted), and that first instance becomes the first row.
-     * @param supplier a function that generates a new Multimap. The function takes an integer argument, which is the initial map capacity.
+     * @param rowSupplier a function that generates a new mutable row instance. Its argument is the number of selected value columns. The return value
+     *            created by {@code rowSupplier} must be an {@code Object[]}, mutable {@code Collection}, mutable {@code Map}, or mutable Bean
+     *            (immutable beans and Java {@code record}s cannot be populated in place — use a {@code Class}-based overload instead). It is called
+     *            once up front, even for an empty row range, to learn the row type (so a supplier that returns {@code null} or an unsupported type
+     *            is rejected even when no row is converted), and that first instance becomes the first row.
+     * @param supplier a function that generates a new Multimap. The function takes an integer argument equal to the number of rows in the selected range (an upper bound on the expected key count).
      * @return a Multimap where each key-value pair corresponds to a row in the Dataset. The key of each pair is the value of the specified key column in the row. The value of each pair is the value of the specified value columns in the row.
      * @throws IndexOutOfBoundsException if the specified {@code fromRowIndex} or {@code toRowIndex} is out of the range of the Dataset
      * @throws IllegalArgumentException if a named column does not exist, valueColumnNames is null, repeats a name, or is empty while the Dataset has
@@ -6403,8 +6452,9 @@ public sealed interface Dataset permits RowDataset {
      * @throws ArrayStoreException if a selected cell is incompatible with the component type of a destination object array
      * @throws NullPointerException if rowSupplier returns null or supplier returns null, or a destination container rejects a null key or cell value
      * @throws ClassCastException if a destination rejects a key or value type, or successive supplied rows have incompatible representations
-     * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
-     *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
+     * @throws UnsupportedOperationException if a supplied row is an immutable bean or Java {@code record} (checked eagerly even for an empty row range),
+     *         a selected read-only property cannot accept its value, a selected nested property has a non-bean parent, or a destination collection or map
+     *         does not support insertion
      * @throws RuntimeException if rowSupplier, supplier, row construction, bean conversion, or destination insertion fails
      */
     <K, T, V extends Collection<T>, M extends Multimap<K, T, V>> M toMultimap(int fromRowIndex, int toRowIndex, String keyColumnName,
@@ -6413,7 +6463,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a JSON string.
-     * <br />
+     * <br>
      * This method is typically used when you need to export the data in the Dataset to a JSON format.
      * The resulting JSON string represents the entire Dataset, including all rows and columns.
      * The order of the rows in the JSON string is the same as the order of the rows in the Dataset.
@@ -6435,7 +6485,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into a JSON string.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a subset of the data in the Dataset to a JSON format.
      * The resulting JSON string represents the specified range of rows in the Dataset.
      * The order of the rows in the JSON string is the same as the order of the rows in the Dataset.
@@ -6461,7 +6511,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into a JSON string, including only the specified columns.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a subset of the data in the Dataset to a JSON format.
      * The resulting JSON string represents the specified range of rows and columns in the Dataset.
      * The order of the rows in the JSON string is the same as the order of the rows in the Dataset.
@@ -6542,7 +6592,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into a JSON string, including only the specified columns, and writes it to the provided File.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a subset of the data in the Dataset to a JSON format and write it directly to a File.
      * The resulting JSON string represents the specified range of rows and columns in the Dataset.
      * The order of the rows in the JSON string is the same as the order of the rows in the Dataset.
@@ -6617,7 +6667,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into a JSON string, including only the specified columns, and writes it to the provided OutputStream.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a subset of the data in the Dataset to a JSON format and write it directly to an OutputStream, such as a FileOutputStream for writing to a file.
      * The resulting JSON string represents the specified range of rows and columns in the Dataset.
      * The order of the rows in the JSON string is the same as the order of the rows in the Dataset.
@@ -6688,7 +6738,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into a JSON string, including only the specified columns, and writes it to the provided Writer.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a subset of the data in the Dataset to a JSON format and write it directly to a Writer, such as a FileWriter for writing to a file.
      * The resulting JSON string represents the specified range of rows and columns in the Dataset.
      * The order of the rows in the JSON string is the same as the order of the rows in the Dataset.
@@ -6735,7 +6785,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into an XML string, with each row represented as an XML element with the specified name, and returns it as a String.
-     * <br />
+     * <br>
      * This method is typically used when you need to export the data in the Dataset to an XML format.
      * The resulting XML string represents the entire Dataset.
      * Each row in the Dataset is represented as an XML element with the name specified by the {@code rowElementName} parameter.
@@ -6762,13 +6812,13 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into an XML string and returns it as a String.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a subset of the data in the Dataset to an XML format.
      * The resulting XML string represents the specified range of rows in the Dataset.
      * Each row in the Dataset is represented as an XML element named {@code row}.
      * The order of the rows in the XML string is the same as the order of the rows in the Dataset.
      * The order of the elements in each XML row element (representing a row) is the same as the order of the columns in the Dataset.
-     * <br />
+     * <br>
      * Use {@link #toXml(int, int, Collection, String)} to select columns and specify the row element name.
      *
      * <p><b>Usage Examples:</b></p>
@@ -6793,7 +6843,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into an XML string, with each row represented as an XML element with the specified name, and returns it as a String.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a subset of the data in the Dataset to an XML format.
      * The resulting XML string represents the specified range of rows in the Dataset.
      * Each row in the Dataset is represented as an XML element with the name specified by the {@code rowElementName} parameter.
@@ -6824,7 +6874,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into an XML string, with each row represented as an XML element named {@code row}, and returns it as a String.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a subset of the data in the Dataset to an XML format.
      * The resulting XML string represents the specified range of rows in the Dataset.
      * Each row in the Dataset is represented as an XML element named {@code row}.
@@ -6855,7 +6905,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into an XML string, including only the specified columns, and returns it as a String.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a subset of the data in the Dataset to an XML format.
      * The resulting XML string represents the specified range of rows and columns in the Dataset.
      * Each row in the Dataset is represented as an XML element with the name specified by the {@code rowElementName} parameter.
@@ -6887,7 +6937,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Writes the entire Dataset as an XML string to the specified File.
-     * <br />
+     * <br>
      * This method is typically used when you need to export the entire data in the Dataset to an XML format.
      * The resulting XML string represents all the rows in the Dataset.
      * Each row in the Dataset is represented as an XML element named {@code row}.
@@ -6917,7 +6967,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Writes the entire Dataset as an XML string to the specified File, with each row represented as an XML element with the specified name.
-     * <br />
+     * <br>
      * This method is typically used when you need to export the entire data in the Dataset to an XML format.
      * The resulting XML string represents all the rows in the Dataset.
      * Each row in the Dataset is represented as an XML element with the name specified by the {@code rowElementName} parameter.
@@ -6949,7 +6999,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Writes a range of rows in the Dataset as an XML string to the specified File.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a subset of the data in the Dataset to an XML format.
      * The resulting XML string represents the specified range of rows in the Dataset.
      * Each row in the Dataset is represented as an XML element named {@code row}.
@@ -6983,7 +7033,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Writes a range of rows in the Dataset as an XML string to the specified File, with each row represented as an XML element with the specified name.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a subset of the data in the Dataset to an XML format.
      * The resulting XML string represents the specified range of rows in the Dataset.
      * Each row in the Dataset is represented as an XML element with the name specified by the {@code rowElementName} parameter.
@@ -7049,7 +7099,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into an XML string, including only the specified columns, and writes it to the specified File.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a subset of the data in the Dataset to an XML format.
      * The resulting XML string represents the specified range of rows and columns in the Dataset.
      * Each row in the Dataset is represented as an XML element with the name specified by the {@code rowElementName} parameter.
@@ -7086,9 +7136,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into an XML string and writes it to the specified OutputStream.
-     * <br />
+     * <br>
      * Each row in the Dataset is represented as an XML element named {@code row}.
-     * <br />
+     * <br>
      * This method is typically used when you need to export the entire data in the Dataset to an XML format.
      * The resulting XML string represents the entire Dataset.
      * The order of the rows in the XML string is the same as the order of the rows in the Dataset.
@@ -7113,9 +7163,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into an XML string, using the specified row element name, and writes it to the specified OutputStream.
-     * <br />
+     * <br>
      * Each row in the Dataset is represented as an XML element with the name specified by the {@code rowElementName} parameter.
-     * <br />
+     * <br>
      * This method is typically used when you need to export the data in the Dataset to an XML format.
      * The resulting XML string represents the entire Dataset.
      * The order of the rows in the XML string is the same as the order of the rows in the Dataset.
@@ -7141,9 +7191,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into an XML string and writes it to the specified OutputStream.
-     * <br />
+     * <br>
      * Each row in the Dataset is represented as an XML element named {@code row}.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a subset of the data in the Dataset to an XML format.
      * The resulting XML string represents the specified range of rows in the Dataset.
      * The order of the rows in the XML string is the same as the order of the rows in the Dataset.
@@ -7171,9 +7221,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into an XML string, using the specified row element name, and writes it to the specified OutputStream.
-     * <br />
+     * <br>
      * Each row in the Dataset is represented as an XML element with the name specified by the {@code rowElementName} parameter.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a subset of the data in the Dataset to an XML format.
      * The resulting XML string represents the specified range of rows in the Dataset.
      * The order of the rows in the XML string is the same as the order of the rows in the Dataset.
@@ -7203,9 +7253,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into an XML string, including only the specified columns, and writes it to the specified OutputStream.
-     * <br />
+     * <br>
      * Each row in the Dataset is represented as an XML element named {@code row}.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a subset of the data in the Dataset to an XML format.
      * The resulting XML string represents the specified range of rows in the Dataset.
      * The order of the rows in the XML string is the same as the order of the rows in the Dataset.
@@ -7236,9 +7286,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into an XML string, including only the specified columns, and writes it to the specified OutputStream.
-     * <br />
+     * <br>
      * Each row in the Dataset is represented as an XML element with the name specified by the {@code rowElementName} parameter.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a subset of the data in the Dataset to an XML format.
      * The resulting XML string represents the specified range of rows and columns in the Dataset.
      * The order of the rows in the XML string is the same as the order of the rows in the Dataset.
@@ -7269,9 +7319,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Writes the entire Dataset as an XML string to the specified Writer.
-     * <br />
+     * <br>
      * Each row in the Dataset is represented as an XML element named {@code row}.
-     * <br />
+     * <br>
      * This method is typically used when you need to export the entire data in the Dataset to an XML format.
      * The resulting XML string represents all the rows in the Dataset.
      * The order of the rows in the XML string is the same as the order of the rows in the Dataset.
@@ -7296,9 +7346,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Writes the entire Dataset as an XML string to the specified Writer.
-     * <br />
+     * <br>
      * Each row in the Dataset is represented as an XML element with the name specified by the {@code rowElementName} parameter.
-     * <br />
+     * <br>
      * This method is typically used when you need to export the entire data in the Dataset to an XML format.
      * The resulting XML string represents all the rows in the Dataset.
      * The order of the rows in the XML string is the same as the order of the rows in the Dataset.
@@ -7324,9 +7374,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into an XML string and writes it to the specified Writer.
-     * <br />
+     * <br>
      * Each row in the Dataset is represented as an XML element named {@code row}.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a subset of the data in the Dataset to an XML format.
      * The resulting XML string represents the specified range of rows in the Dataset.
      * The order of the rows in the XML string is the same as the order of the rows in the Dataset.
@@ -7355,9 +7405,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into an XML string and writes it to the specified Writer.
-     * <br />
+     * <br>
      * Each row in the Dataset is represented as an XML element with the name specified by the {@code rowElementName} parameter.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a subset of the data in the Dataset to an XML format.
      * The resulting XML string represents the specified range of rows in the Dataset.
      * The order of the rows in the XML string is the same as the order of the rows in the Dataset.
@@ -7387,9 +7437,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into an XML string, including only the specified columns, and writes it to the specified Writer.
-     * <br />
+     * <br>
      * Each row in the Dataset is represented as an XML element named {@code row}.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a subset of the data in the Dataset to an XML format.
      * The resulting XML string represents the specified range of rows in the Dataset.
      * The order of the rows in the XML string is the same as the order of the rows in the Dataset.
@@ -7420,9 +7470,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into an XML string, including only the specified columns, and writes it to the specified Writer.
-     * <br />
+     * <br>
      * Each row in the Dataset is represented as an XML element with the name specified by the {@code rowElementName} parameter.
-     * <br />
+     * <br>
      * This method is typically used when you need to export a subset of the data in the Dataset to an XML format.
      * The resulting XML string represents the specified range of rows and columns in the Dataset.
      * The order of the rows in the XML string is the same as the order of the rows in the Dataset.
@@ -7453,7 +7503,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a CSV string.
-     * <br />
+     * <br>
      * Column names are quoted with double quotes.
      * Values are quoted with double quotes if the value type is not boolean or number and properly escaped according to CSV format rules.
      * Boolean and number values are not quoted. A {@code null} cell is written as the unquoted text {@code null}.
@@ -7485,7 +7535,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into a CSV string, including only the specified columns.
-     * <br />
+     * <br>
      * Column names are quoted with double quotes.
      * Values are quoted with double quotes if the value type is not boolean or number and properly escaped according to CSV format rules.
      * Boolean and number values are not quoted. A {@code null} cell is written as the unquoted text {@code null}.
@@ -7523,7 +7573,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a CSV string and writes it to a File.
-     * <br />
+     * <br>
      * Column names are quoted with double quotes.
      * Values are quoted with double quotes if the value type is not boolean or number and properly escaped according to CSV format rules.
      * Boolean and number values are not quoted. A {@code null} cell is written as the unquoted text {@code null}.
@@ -7561,7 +7611,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into a CSV string, including only the specified columns, and writes it to a File.
-     * <br />
+     * <br>
      * Column names are quoted with double quotes.
      * Values are quoted with double quotes if the value type is not boolean or number and properly escaped according to CSV format rules.
      * Boolean and number values are not quoted. A {@code null} cell is written as the unquoted text {@code null}.
@@ -7608,7 +7658,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a CSV string and writes it to an OutputStream.
-     * <br />
+     * <br>
      * Column names are quoted with double quotes.
      * Values are quoted with double quotes if the value type is not boolean or number and properly escaped according to CSV format rules.
      * Boolean and number values are not quoted. A {@code null} cell is written as the unquoted text {@code null}.
@@ -7644,7 +7694,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into a CSV string, including only the specified columns, and writes it to an OutputStream.
-     * <br />
+     * <br>
      * Column names are quoted with double quotes.
      * Values are quoted with double quotes if the value type is not boolean or number and properly escaped according to CSV format rules.
      * Boolean and number values are not quoted. A {@code null} cell is written as the unquoted text {@code null}.
@@ -7689,7 +7739,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts the entire Dataset into a CSV string and writes it to a Writer.
-     * <br />
+     * <br>
      * Column names are quoted with double quotes.
      * Values are quoted with double quotes if the value type is not boolean or number and properly escaped according to CSV format rules.
      * Boolean and number values are not quoted. A {@code null} cell is written as the unquoted text {@code null}.
@@ -7725,7 +7775,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Converts a range of rows in the Dataset into a CSV string, including only the specified columns, and writes it to a Writer.
-     * <br />
+     * <br>
      * Column names are quoted with double quotes.
      * Values are quoted with double quotes if the value type is not boolean or number and properly escaped according to CSV format rules.
      * Boolean and number values are not quoted. A {@code null} cell is written as the unquoted text {@code null}.
@@ -7770,9 +7820,9 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Groups the rows in the Dataset by a specified key column and applies an aggregate operation on another column.
-     * <br />
+     * <br>
      * The result of the aggregation is stored in a new column.
-     * <br />
+     * <br>
      * This method is typically used when you need to perform operations such as sum, average, count, etc., on a column's values, grouped by another column's values.
      * The resulting Dataset will have unique values of the key column, and the result of the aggregate operation on the specified column.
      *
@@ -7819,6 +7869,7 @@ public sealed interface Dataset permits RowDataset {
      * @return a new Dataset with the grouped and aggregated data - collected by the specified {@code collector}.
      * @throws IllegalArgumentException if a specified column name is null or unknown; {@code aggregateResultColumnName} is null, empty, or duplicates
      *         a key column name; {@code collector} is null.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if a collector supplier, accumulator, or finisher throws while grouping a row or producing an aggregate result.
      * @see #groupBy(Collection)
      * @see #groupBy(String, Collection, String, Collector)
@@ -7828,15 +7879,15 @@ public sealed interface Dataset permits RowDataset {
      * @see java.util.stream.Collectors
      */
     Dataset groupBy(String keyColumnName, String aggregateOnColumnName, String aggregateResultColumnName, Collector<?, ?, ?> collector)
-            throws IllegalArgumentException, RuntimeException;
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
-     * Groups the rows in the Dataset by a specified key column and applies an aggregate operation on multiple columns.
-     * <br />
-     * The result of the aggregation is stored in a new column.
-     * <br />
-     * This method is typically used when you need to perform operations such as sum, average, count, etc., on multiple columns' values, grouped by another column's values.
-     * The resulting Dataset will have unique values of the key column, and the result of the aggregate operation on the specified columns.
+     * Groups the rows in the Dataset by a specified key column and collects each group's selected column values into a {@link List} of {@code rowType} instances.
+     * <br>
+     * The resulting {@link List} for each group is stored in a new column named {@code aggregateResultColumnName}.
+     * <br>
+     * For each row in a group, the values from {@code aggregateOnColumnNames} are converted into an instance of {@code rowType} (object array, collection, map, or bean) and appended to that group's list.
+     * The resulting Dataset will have unique values of the key column and the collected list of {@code rowType} instances for each group.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7858,18 +7909,20 @@ public sealed interface Dataset permits RowDataset {
      * @throws ClassCastException if a constructed destination rejects the cell type or a registered row factory returns the wrong representation.
      * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if row construction, bean conversion, or reflective property access fails.
      * @see #groupBy(String, String, String, Collector)
      * @see #groupBy(String, Function, Collection, String, Function, Collector)
      */
     Dataset groupBy(String keyColumnName, Collection<String> aggregateOnColumnNames, String aggregateResultColumnName, Class<?> rowType)
-            throws IllegalArgumentException, ArrayStoreException, NullPointerException, ClassCastException, UnsupportedOperationException, RuntimeException;
+            throws IllegalArgumentException, ArrayStoreException, NullPointerException, ClassCastException, UnsupportedOperationException,
+            ConcurrentModificationException, RuntimeException;
 
     /**
      * Groups the rows in the Dataset by a specified key column and applies an aggregate operation on multiple columns.
-     * <br />
+     * <br>
      * The result of the aggregation is stored in a new column.
-     * <br />
+     * <br>
      * This method is typically used when you need to perform operations such as sum, average, count, etc., on multiple columns' values, grouped by another column's values.
      * The resulting Dataset will have unique values of the key column, and the result of the aggregate operation on the specified columns.
      *
@@ -7887,18 +7940,19 @@ public sealed interface Dataset permits RowDataset {
      * @throws IllegalArgumentException if a specified column name is null or unknown; a column selection contains duplicate names; {@code
      *         aggregateOnColumnNames} is null or empty; {@code aggregateResultColumnName} is null, empty, or duplicates a key column name; {@code
      *         collector} is null.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if a collector supplier, accumulator, or finisher throws while grouping a row or producing an aggregate result.
      * @see #groupBy(String, String, String, Collector)
      * @see #groupBy(String, Function, Collection, String, Function, Collector)
      */
     Dataset groupBy(String keyColumnName, Collection<String> aggregateOnColumnNames, String aggregateResultColumnName,
-            Collector<? super Object[], ?, ?> collector) throws IllegalArgumentException, RuntimeException;
+            Collector<? super Object[], ?, ?> collector) throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Groups the rows in the Dataset by a specified key column and applies an aggregate operation on multiple columns.
-     * <br />
+     * <br>
      * The result of the aggregation is stored in a new column.
-     * <br />
+     * <br>
      * This method is typically used when you need to perform operations such as sum, average, count, etc., on multiple columns' values, grouped by another column's values.
      * The resulting Dataset will have unique values of the key column, and the result of the aggregate operation on the specified columns.
      *
@@ -7919,6 +7973,7 @@ public sealed interface Dataset permits RowDataset {
      * @throws IllegalArgumentException if a specified column name is null or unknown; a column selection contains duplicate names; {@code
      *         aggregateOnColumnNames} is null or empty; {@code aggregateResultColumnName} is null, empty, or duplicates a key column name; {@code
      *         rowMapper}, {@code collector} is null.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if the rowMapper, a collector supplier, accumulator, or finisher throws while grouping a row or producing an aggregate
      *         result.
      * @see #groupBy(String, String, String, Collector)
@@ -7926,13 +7981,13 @@ public sealed interface Dataset permits RowDataset {
      */
     <T> Dataset groupBy(String keyColumnName, Collection<String> aggregateOnColumnNames, String aggregateResultColumnName,
             Function<? super DisposableObjArray, ? extends T> rowMapper, Collector<? super T, ?, ?> collector)
-            throws IllegalArgumentException, RuntimeException;
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Groups the rows in the Dataset by a specified key column and applies an aggregate operation on a specific column.
-     * <br />
+     * <br>
      * The result of the aggregation is stored in a new column.
-     * <br />
+     * <br>
      * This method is typically used when you need to perform operations such as sum, average, count, etc., on a column's values, grouped by another column's values.
      * The resulting Dataset has one row per distinct extracted key. Its key column holds the <i>first</i> original value encountered for that key, not the extracted key itself; the second column holds the result of the aggregate operation on the specified column.
      *
@@ -7951,21 +8006,22 @@ public sealed interface Dataset permits RowDataset {
      * @return a new Dataset with the grouped and aggregated data - collected by the specified {@code collector}.
      * @throws IllegalArgumentException if a specified column name is null or unknown; {@code aggregateResultColumnName} is null, empty, or duplicates
      *         a key column name; {@code keyExtractor}, {@code collector} is null.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if the keyExtractor, a collector supplier, accumulator, or finisher throws while grouping a row or producing an
      *         aggregate result.
      * @see #groupBy(String, String, String, Collector)
      * @see #groupBy(String, Function, Collection, String, Function, Collector)
      */
     Dataset groupBy(String keyColumnName, Function<?, ?> keyExtractor, String aggregateOnColumnName, String aggregateResultColumnName,
-            Collector<?, ?, ?> collector) throws IllegalArgumentException, RuntimeException;
+            Collector<?, ?, ?> collector) throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
-     * Groups the rows in the Dataset by a specified key column and applies an aggregate operation on multiple columns.
-     * <br />
-     * The result of the aggregation is stored in a new column.
-     * <br />
-     * This method is typically used when you need to perform operations such as sum, average, count, etc., on multiple columns' values, grouped by another column's values.
-     * The resulting Dataset has one row per distinct extracted key. Its key column holds the <i>first</i> original value encountered for that key, not the extracted key itself; the second column holds the result of the aggregate operation on the specified columns.
+     * Groups the rows in the Dataset by a specified key column using {@code keyExtractor} and collects each group's selected column values into a {@link List} of {@code rowType} instances.
+     * <br>
+     * The resulting {@link List} for each group is stored in a new column named {@code aggregateResultColumnName}.
+     * <br>
+     * For each row in a group, the values from {@code aggregateOnColumnNames} are converted into an instance of {@code rowType} (object array, collection, map, or bean) and appended to that group's list.
+     * The resulting Dataset has one row per distinct extracted key. Its key column holds the <i>first</i> original value encountered for that key, not the extracted key itself; the second column holds the collected list of {@code rowType} instances.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7989,20 +8045,21 @@ public sealed interface Dataset permits RowDataset {
      * @throws ClassCastException if a constructed destination rejects the cell type or a registered row factory returns the wrong representation.
      * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if row construction, bean conversion, or reflective property access fails, or key extraction fails while grouping a
      *         row.
      * @see #groupBy(String, String, String, Collector)
      * @see #groupBy(String, Function, Collection, String, Function, Collector)
      */
     Dataset groupBy(String keyColumnName, Function<?, ?> keyExtractor, Collection<String> aggregateOnColumnNames, String aggregateResultColumnName,
-            Class<?> rowType)
-            throws IllegalArgumentException, ArrayStoreException, NullPointerException, ClassCastException, UnsupportedOperationException, RuntimeException;
+            Class<?> rowType) throws IllegalArgumentException, ArrayStoreException, NullPointerException, ClassCastException, UnsupportedOperationException,
+            ConcurrentModificationException, RuntimeException;
 
     /**
      * Groups the rows in the Dataset by a specified key column and applies an aggregate operation on multiple columns.
-     * <br />
+     * <br>
      * The result of the aggregation is stored in a new column.
-     * <br />
+     * <br>
      * This method is typically used when you need to perform operations such as sum, average, count, etc., on multiple columns' values, grouped by another column's values.
      * The resulting Dataset has one row per distinct extracted key. Its key column holds the <i>first</i> original value encountered for that key, not the extracted key itself; the second column holds the result of the aggregate operation on the specified columns.
      *
@@ -8022,22 +8079,23 @@ public sealed interface Dataset permits RowDataset {
      * @throws IllegalArgumentException if a specified column name is null or unknown; a column selection contains duplicate names; {@code
      *         aggregateOnColumnNames} is null or empty; {@code aggregateResultColumnName} is null, empty, or duplicates a key column name; {@code
      *         keyExtractor}, {@code collector} is null.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if the keyExtractor, a collector supplier, accumulator, or finisher throws while grouping a row or producing an
      *         aggregate result.
      * @see #groupBy(String, String, String, Collector)
      * @see #groupBy(String, Function, Collection, String, Function, Collector)
      */
     Dataset groupBy(String keyColumnName, Function<?, ?> keyExtractor, Collection<String> aggregateOnColumnNames, String aggregateResultColumnName,
-            Collector<? super Object[], ?, ?> collector) throws IllegalArgumentException, RuntimeException;
+            Collector<? super Object[], ?, ?> collector) throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Groups the rows in the Dataset by a specified key column and applies an aggregate operation on multiple columns.
-     * <br />
+     * <br>
      * The result of the aggregation is stored in a new column.
-     * <br />
+     * <br>
      * This method is typically used when you need to perform operations such as sum, average, count, etc., on multiple columns' values, grouped by another column's values.
      * The resulting Dataset has one row per distinct extracted key. Its key column holds the <i>first</i> original value encountered for that key, not the extracted key itself; the second column holds the result of the aggregate operation on the specified columns.
-     * <br />
+     * <br>
      * The keyExtractor function allows you to transform the key column values before grouping, enabling operations like case-insensitive grouping, date truncation, or other key transformations.
      *
      * <p><b>Usage Examples:</b></p>
@@ -8087,6 +8145,7 @@ public sealed interface Dataset permits RowDataset {
      * @throws IllegalArgumentException if a specified column name is null or unknown; a column selection contains duplicate names; {@code
      *         aggregateOnColumnNames} is null or empty; {@code aggregateResultColumnName} is null, empty, or duplicates a key column name; {@code
      *         keyExtractor}, {@code rowMapper}, {@code collector} is null.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if the keyExtractor, the rowMapper, a collector supplier, accumulator, or finisher throws while grouping a row or
      *         producing an aggregate result.
      * @see #groupBy(Collection)
@@ -8100,11 +8159,11 @@ public sealed interface Dataset permits RowDataset {
      */
     <T> Dataset groupBy(String keyColumnName, Function<?, ?> keyExtractor, Collection<String> aggregateOnColumnNames, String aggregateResultColumnName,
             Function<? super DisposableObjArray, ? extends T> rowMapper, Collector<? super T, ?, ?> collector)
-            throws IllegalArgumentException, RuntimeException;
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Groups the rows in the Dataset by the specified key columns.
-     * <br />
+     * <br>
      * This method is typically used when you need to categorize data based on multiple column values.
      * The resulting Dataset will have unique combinations of the key column values, with duplicates removed.
      * Each row in the result represents a distinct combination of values from the specified key columns.
@@ -8149,6 +8208,7 @@ public sealed interface Dataset permits RowDataset {
      * @return a new Dataset containing only the specified key columns with unique combinations of their values.
      * @throws IllegalArgumentException if {@code keyColumnNames} is null or empty; a specified column name is null or unknown; a column selection
      *         contains duplicate names.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @see #groupBy(String, String, String, Collector)
      * @see #groupBy(String, Collection, String, Collector)
      * @see #groupBy(Collection, String, String, Collector)
@@ -8157,13 +8217,13 @@ public sealed interface Dataset permits RowDataset {
      * @see #pivot(String, String, String, Collector)
      * @see <a href="https://stackoverflow.com/questions/37975227">What is the difference between cube, rollup and groupBy operators?</a>
      */
-    Dataset groupBy(Collection<String> keyColumnNames) throws IllegalArgumentException;
+    Dataset groupBy(Collection<String> keyColumnNames) throws IllegalArgumentException, ConcurrentModificationException;
 
     /**
      * Groups the rows in the Dataset by the specified key columns and applies an aggregate operation on a specific column.
-     * <br />
+     * <br>
      * The result of the aggregation is stored in a new column.
-     * <br />
+     * <br>
      * This method is typically used when you need to perform operations such as sum, average, count, etc., on a column's values, grouped by other column's values.
      * The resulting Dataset will have unique combinations of the key column values, and the result of the aggregate operation on the specified column.
      *
@@ -8181,20 +8241,21 @@ public sealed interface Dataset permits RowDataset {
      * @return a new Dataset with the grouped and aggregated data - collected by the specified {@code collector}.
      * @throws IllegalArgumentException if {@code keyColumnNames} is null or empty; a specified column name is null or unknown; a column selection
      *         contains duplicate names; {@code aggregateResultColumnName} is null, empty, or duplicates a key column name; {@code collector} is null.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if a collector supplier, accumulator, or finisher throws while grouping a row or producing an aggregate result.
      * @see #groupBy(Collection)
      * @see #groupBy(Collection, Function, Collection, String, Function, Collector)
      */
     Dataset groupBy(Collection<String> keyColumnNames, String aggregateOnColumnName, String aggregateResultColumnName, Collector<?, ?, ?> collector)
-            throws IllegalArgumentException, RuntimeException;
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
-     * Groups the rows in the Dataset by the specified key columns and applies an aggregate operation on multiple columns.
-     * <br />
-     * The result of the aggregation is stored in a new column with a specified type.
-     * <br />
-     * This method is typically used when you need to perform operations such as sum, average, count, etc., on multiple columns' values, grouped by other columns' values.
-     * The resulting Dataset will have unique combinations of the key column values, and the result of the aggregate operation on the specified columns.
+     * Groups the rows in the Dataset by the specified key columns and collects each group's selected column values into a {@link List} of {@code rowType} instances.
+     * <br>
+     * The resulting {@link List} for each group is stored in a new column named {@code aggregateResultColumnName}.
+     * <br>
+     * For each row in a group, the values from {@code aggregateOnColumnNames} are converted into an instance of {@code rowType} (object array, collection, map, or bean) and appended to that group's list.
+     * The resulting Dataset will have unique combinations of the key column values and the collected list of {@code rowType} instances for each group.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8216,18 +8277,20 @@ public sealed interface Dataset permits RowDataset {
      * @throws ClassCastException if a constructed destination rejects the cell type or a registered row factory returns the wrong representation.
      * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if row construction, bean conversion, or reflective property access fails.
      * @see #groupBy(Collection)
      * @see #groupBy(Collection, Function, Collection, String, Function, Collector)
      */
     Dataset groupBy(Collection<String> keyColumnNames, Collection<String> aggregateOnColumnNames, String aggregateResultColumnName, Class<?> rowType)
-            throws IllegalArgumentException, ArrayStoreException, NullPointerException, ClassCastException, UnsupportedOperationException, RuntimeException;
+            throws IllegalArgumentException, ArrayStoreException, NullPointerException, ClassCastException, UnsupportedOperationException,
+            ConcurrentModificationException, RuntimeException;
 
     /**
      * Groups the rows in the Dataset by the specified key columns and applies an aggregate operation on multiple columns.
-     * <br />
+     * <br>
      * The result of the aggregation is stored in a new column.
-     * <br />
+     * <br>
      * This method is typically used when you need to perform operations such as sum, average, count, etc., on multiple columns' values, grouped by other columns' values.
      * The resulting Dataset will have unique combinations of the key column values, and the result of the aggregate operation on the specified columns.
      *
@@ -8245,18 +8308,19 @@ public sealed interface Dataset permits RowDataset {
      * @throws IllegalArgumentException if {@code keyColumnNames} is null or empty; a specified column name is null or unknown; a column selection
      *         contains duplicate names; {@code aggregateOnColumnNames} is null or empty; {@code aggregateResultColumnName} is null, empty, or
      *         duplicates a key column name; {@code collector} is null.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if a collector supplier, accumulator, or finisher throws while grouping a row or producing an aggregate result.
      * @see #groupBy(Collection)
      * @see #groupBy(Collection, Function, Collection, String, Function, Collector)
      */
     Dataset groupBy(Collection<String> keyColumnNames, Collection<String> aggregateOnColumnNames, String aggregateResultColumnName,
-            Collector<? super Object[], ?, ?> collector) throws IllegalArgumentException, RuntimeException;
+            Collector<? super Object[], ?, ?> collector) throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Groups the rows in the Dataset by the specified key columns and applies an aggregate operation on multiple columns.
-     * <br />
+     * <br>
      * The result of the aggregation is stored in a new column.
-     * <br />
+     * <br>
      * This method is typically used when you need to perform operations such as sum, average, count, etc., on multiple columns' values, grouped by other columns' values.
      * The resulting Dataset will have unique combinations of the key column values, and the result of the aggregate operation on the specified columns.
      *
@@ -8277,6 +8341,7 @@ public sealed interface Dataset permits RowDataset {
      * @throws IllegalArgumentException if {@code keyColumnNames} is null or empty; a specified column name is null or unknown; a column selection
      *         contains duplicate names; {@code aggregateOnColumnNames} is null or empty; {@code aggregateResultColumnName} is null, empty, or
      *         duplicates a key column name; {@code rowMapper}, {@code collector} is null.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if the rowMapper, a collector supplier, accumulator, or finisher throws while grouping a row or producing an aggregate
      *         result.
      * @see #groupBy(Collection)
@@ -8284,13 +8349,13 @@ public sealed interface Dataset permits RowDataset {
      */
     <T> Dataset groupBy(Collection<String> keyColumnNames, Collection<String> aggregateOnColumnNames, String aggregateResultColumnName,
             Function<? super DisposableObjArray, ? extends T> rowMapper, Collector<? super T, ?, ?> collector)
-            throws IllegalArgumentException, RuntimeException;
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Groups the rows in the Dataset by the specified key columns.
-     * <br />
+     * <br>
      * The keys for grouping are generated by the provided keyExtractor function.
-     * <br />
+     * <br>
      * This method is typically used when you need to group data by a complex key composed of multiple columns or computed values.
      * The resulting Dataset has one row per distinct extracted key. Its key columns hold the <i>first</i> original values encountered for that key, not the extracted key itself.
      *
@@ -8306,17 +8371,19 @@ public sealed interface Dataset permits RowDataset {
      * @return a new Dataset with the grouped data.
      * @throws IllegalArgumentException if {@code keyColumnNames} is null or empty; a specified column name is null or unknown; a column selection
      *         contains duplicate names; {@code keyExtractor} is null.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if the keyExtractor throws while grouping a row or producing an aggregate result.
      * @see #groupBy(Collection)
      * @see #groupBy(Collection, Function, Collection, String, Function, Collector)
      */
-    Dataset groupBy(Collection<String> keyColumnNames, Function<? super DisposableObjArray, ?> keyExtractor) throws IllegalArgumentException, RuntimeException;
+    Dataset groupBy(Collection<String> keyColumnNames, Function<? super DisposableObjArray, ?> keyExtractor)
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Groups the rows in the Dataset by the specified key columns and applies an aggregate operation on a specific column.
-     * <br />
+     * <br>
      * The result of the aggregation is stored in a new column.
-     * <br />
+     * <br>
      * This method is typically used when you need to perform operations such as sum, average, count, etc., on a column's values, grouped by other columns' values.
      * The resulting Dataset has one row per distinct extracted key. Its key columns hold the <i>first</i> original values encountered for that key, not the extracted key itself; the last column holds the result of the aggregate operation on the specified column.
      *
@@ -8337,21 +8404,22 @@ public sealed interface Dataset permits RowDataset {
      * @throws IllegalArgumentException if {@code keyColumnNames} is null or empty; a specified column name is null or unknown; a column selection
      *         contains duplicate names; {@code aggregateResultColumnName} is null, empty, or duplicates a key column name; {@code keyExtractor},
      *         {@code collector} is null.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if the keyExtractor, a collector supplier, accumulator, or finisher throws while grouping a row or producing an
      *         aggregate result.
      * @see #groupBy(Collection)
      * @see #groupBy(Collection, Function, Collection, String, Function, Collector)
      */
     Dataset groupBy(Collection<String> keyColumnNames, Function<? super DisposableObjArray, ?> keyExtractor, String aggregateOnColumnName,
-            String aggregateResultColumnName, Collector<?, ?, ?> collector) throws IllegalArgumentException, RuntimeException;
+            String aggregateResultColumnName, Collector<?, ?, ?> collector) throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
-     * Groups the rows in the Dataset by the specified key columns and applies an aggregate operation on specific columns.
-     * <br />
-     * The result of the aggregation is stored in a new column.
-     * <br />
-     * This method is typically used when you need to perform operations such as sum, average, count, etc., on multiple columns' values, grouped by other columns' values.
-     * The resulting Dataset has one row per distinct extracted key. Its key columns hold the <i>first</i> original values encountered for that key, not the extracted key itself; the last column holds the result of the aggregate operation on the specified columns.
+     * Groups the rows in the Dataset by the specified key columns using {@code keyExtractor} and collects each group's selected column values into a {@link List} of {@code rowType} instances.
+     * <br>
+     * The resulting {@link List} for each group is stored in a new column named {@code aggregateResultColumnName}.
+     * <br>
+     * For each row in a group, the values from {@code aggregateOnColumnNames} are converted into an instance of {@code rowType} (object array, collection, map, or bean) and appended to that group's list.
+     * The resulting Dataset has one row per distinct extracted key. Its key columns hold the <i>first</i> original values encountered for that key, not the extracted key itself; the last column holds the collected list of {@code rowType} instances.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8365,7 +8433,7 @@ public sealed interface Dataset permits RowDataset {
      *            <a href="#reused-row-arguments">Reused row arguments</a>.
      * @param aggregateOnColumnNames the names of the columns on which the aggregate operation is to be performed.
      * @param aggregateResultColumnName the name of the new column that will store the result of the aggregate operation. Must not be {@code null} or empty. It must be different from all the key column names.
-     * @param rowType the class of the row type. It must be one of the supported types - Object[], Collection, Map, or Bean class.
+     * @param rowType the class of each aggregated row collected into the list stored in the new column. It must be one of the supported types - Object[], Collection, Map, or Bean class.
      * @return a new Dataset with the grouped and aggregated data - list of type {@code rowType}.
      * @throws IllegalArgumentException if {@code keyColumnNames} is null or empty; a specified column name is null or unknown; a column selection
      *         contains duplicate names; {@code aggregateOnColumnNames} is null or empty; {@code aggregateResultColumnName} is null, empty, or
@@ -8376,20 +8444,21 @@ public sealed interface Dataset permits RowDataset {
      * @throws ClassCastException if a constructed destination rejects the cell type or a registered row factory returns the wrong representation.
      * @throws UnsupportedOperationException if a row bean has no usable builder or constructor, a selected read-only property cannot accept its value,
      *         a selected nested property has a non-bean parent, or a destination collection or map does not support insertion
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if row construction, bean conversion, or reflective property access fails, or key extraction fails while grouping a
      *         row.
      * @see #groupBy(Collection)
      * @see #groupBy(Collection, Function, Collection, String, Function, Collector)
      */
     Dataset groupBy(Collection<String> keyColumnNames, Function<? super DisposableObjArray, ?> keyExtractor, Collection<String> aggregateOnColumnNames,
-            String aggregateResultColumnName, Class<?> rowType)
-            throws IllegalArgumentException, ArrayStoreException, NullPointerException, ClassCastException, UnsupportedOperationException, RuntimeException;
+            String aggregateResultColumnName, Class<?> rowType) throws IllegalArgumentException, ArrayStoreException, NullPointerException, ClassCastException,
+            UnsupportedOperationException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Groups the rows in the Dataset by the specified key columns and applies an aggregate operation on specific columns.
-     * <br />
+     * <br>
      * The result of the aggregation is stored in a new column.
-     * <br />
+     * <br>
      * This method is typically used when you need to perform operations such as sum, average, count, etc., on multiple columns' values, grouped by other columns' values.
      * The resulting Dataset has one row per distinct extracted key. Its key columns hold the <i>first</i> original values encountered for that key, not the extracted key itself; the last column holds the result of the aggregate operation on the specified columns.
      *
@@ -8410,22 +8479,24 @@ public sealed interface Dataset permits RowDataset {
      * @throws IllegalArgumentException if {@code keyColumnNames} is null or empty; a specified column name is null or unknown; a column selection
      *         contains duplicate names; {@code aggregateOnColumnNames} is null or empty; {@code aggregateResultColumnName} is null, empty, or
      *         duplicates a key column name; {@code keyExtractor}, {@code collector} is null.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if the keyExtractor, a collector supplier, accumulator, or finisher throws while grouping a row or producing an
      *         aggregate result.
      * @see #groupBy(Collection)
      * @see #groupBy(Collection, Function, Collection, String, Function, Collector)
      */
     Dataset groupBy(Collection<String> keyColumnNames, Function<? super DisposableObjArray, ?> keyExtractor, Collection<String> aggregateOnColumnNames,
-            String aggregateResultColumnName, Collector<? super Object[], ?, ?> collector) throws IllegalArgumentException, RuntimeException;
+            String aggregateResultColumnName, Collector<? super Object[], ?, ?> collector)
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Groups the rows in the Dataset by the specified key columns and applies an aggregate operation on multiple columns.
-     * <br />
+     * <br>
      * The result of the aggregation is stored in a new column.
-     * <br />
+     * <br>
      * This method is typically used when you need to perform operations such as sum, average, count, etc., on multiple columns' values, grouped by other columns' values.
      * The resulting Dataset has one row per distinct extracted key. Its key columns hold the <i>first</i> original values encountered for that key, not the extracted key itself; the last column holds the result of the aggregate operation on the specified columns.
-     * <br />
+     * <br>
      * The keyExtractor function allows you to transform the key column values before grouping, enabling operations like creating composite keys, applying transformations, or other key processing.
      *
      * <p><b>Usage Examples:</b></p>
@@ -8480,6 +8551,7 @@ public sealed interface Dataset permits RowDataset {
      * @throws IllegalArgumentException if {@code keyColumnNames} is null or empty; a specified column name is null or unknown; a column selection
      *         contains duplicate names; {@code aggregateOnColumnNames} is null or empty; {@code aggregateResultColumnName} is null, empty, or
      *         duplicates a key column name; {@code keyExtractor}, {@code rowMapper}, {@code collector} is null.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if the keyExtractor, the rowMapper, a collector supplier, accumulator, or finisher throws while grouping a row or
      *         producing an aggregate result.
      * @see #groupBy(Collection)
@@ -8494,14 +8566,14 @@ public sealed interface Dataset permits RowDataset {
      */
     <T> Dataset groupBy(Collection<String> keyColumnNames, Function<? super DisposableObjArray, ?> keyExtractor, Collection<String> aggregateOnColumnNames,
             String aggregateResultColumnName, Function<? super DisposableObjArray, ? extends T> rowMapper, Collector<? super T, ?, ?> collector)
-            throws IllegalArgumentException, RuntimeException;
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Performs a rollup operation on the Dataset.
-     * <br />
+     * <br>
      * A rollup is a form of data summarization that aggregates data by ascending levels of granularity.
      * The rollup operation is performed on the specified columns.
-     * <br />
+     * <br>
      * This method returns a Stream of Datasets, where each Dataset represents a level of the rollup operation.
      * The rollup starts with the most detailed level (all specified columns) and progressively removes
      * the rightmost column in each subsequent level, ending with the grand total (no grouping columns).
@@ -8564,12 +8636,11 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * <p>Column selections are snapshotted when this method is called, and aggregation reads Dataset values
-     * lazily as each level is requested. The Stream is fail-fast, like {@link #split(int)},
-     * {@link #stream(String)} and {@link #paginate(int)}: a structural change to this Dataset (adding, removing,
-     * moving, swapping or sorting rows or columns, or renaming a column) between the call and the consumption throws
-     * {@link java.util.ConcurrentModificationException} rather than yielding levels computed from different data.
+     * lazily as each level is requested. This Dataset must not be structurally modified (adding, removing,
+     * moving, swapping or sorting rows or columns, or renaming a column) between the call and the consumption: that is not
+     * checked, and a level consumed after such a change may be computed from different data or fail unexpectedly.
      * Cell-value writes such as {@link #set(int, int, Object)} or {@link #updateColumn(String, Function)} are not
-     * structural and are not detected: a level consumed after such a write reflects it, so it may not reconcile
+     * structural and are allowed: a level consumed after such a write reflects it, so it may not reconcile
      * with a level consumed before it.</p>
      *
      * <p>On an empty Dataset every level is empty except the grand total, which - like the empty grouping set of SQL's
@@ -8592,11 +8663,11 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs a rollup operation on the Dataset using the specified columns with aggregation.
-     * <br />
+     * <br>
      * A rollup is a form of data summarization that aggregates data by ascending levels of granularity.
      * The rollup operation is performed on the specified columns, and an aggregation operation is applied
      * to the specified aggregate column using the provided collector.
-     * <br />
+     * <br>
      * This method returns a Stream of Datasets, where each Dataset represents a level of the rollup operation.
      * The rollup starts with the most detailed level (all specified columns) and progressively removes
      * the rightmost column in each subsequent level, ending with the grand total (no grouping columns).
@@ -8662,12 +8733,11 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * <p>Column selections are snapshotted when this method is called, and aggregation reads Dataset values
-     * lazily as each level is requested. The Stream is fail-fast, like {@link #split(int)},
-     * {@link #stream(String)} and {@link #paginate(int)}: a structural change to this Dataset (adding, removing,
-     * moving, swapping or sorting rows or columns, or renaming a column) between the call and the consumption throws
-     * {@link java.util.ConcurrentModificationException} rather than yielding levels computed from different data.
+     * lazily as each level is requested. This Dataset must not be structurally modified (adding, removing,
+     * moving, swapping or sorting rows or columns, or renaming a column) between the call and the consumption: that is not
+     * checked, and a level consumed after such a change may be computed from different data or fail unexpectedly.
      * Cell-value writes such as {@link #set(int, int, Object)} or {@link #updateColumn(String, Function)} are not
-     * structural and are not detected: a level consumed after such a write reflects it, so it may not reconcile
+     * structural and are allowed: a level consumed after such a write reflects it, so it may not reconcile
      * with a level consumed before it.</p>
      *
      * <p>On an empty Dataset every level is empty except the grand total, which - like the empty grouping set of SQL's
@@ -8697,11 +8767,11 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs a rollup operation on the Dataset using the specified columns with aggregation on multiple columns.
-     * <br />
+     * <br>
      * A rollup is a form of data summarization that aggregates data by ascending levels of granularity.
      * The rollup operation is performed on the specified columns, and an aggregation operation is applied
      * to the specified aggregate columns. The rows are converted to the specified row type before aggregation.
-     * <br />
+     * <br>
      * This method returns a Stream of Datasets, where each Dataset represents a level of the rollup operation.
      * The rollup starts with the most detailed level (all specified columns) and progressively removes
      * the rightmost column in each subsequent level, ending with the grand total (no grouping columns).
@@ -8766,13 +8836,14 @@ public sealed interface Dataset permits RowDataset {
      * // +-----------------------------------------------+
      * }</pre>
      *
-     * <p>Column selections are snapshotted when this method is called, and aggregation reads Dataset values
-     * lazily as each level is requested. The Stream is fail-fast, like {@link #split(int)},
-     * {@link #stream(String)} and {@link #paginate(int)}: a structural change to this Dataset (adding, removing,
-     * moving, swapping or sorting rows or columns, or renaming a column) between the call and the consumption throws
-     * {@link java.util.ConcurrentModificationException} rather than yielding levels computed from different data.
+     * <p>Key column combinations are snapshotted when this method is called, whereas {@code aggregateOnColumnNames}
+     * and Dataset values are read lazily as each level is requested. Neither {@code aggregateOnColumnNames} nor
+     * this Dataset may be structurally modified (adding, removing, moving, swapping or sorting rows or columns,
+     * or renaming a column) between the call and consumption (see
+     * <a href="#no-modification-during-calls">No modification during a call</a>): that is not checked, and a level
+     * consumed after such a change may be computed from different data or fail unexpectedly.
      * Cell-value writes such as {@link #set(int, int, Object)} or {@link #updateColumn(String, Function)} are not
-     * structural and are not detected: a level consumed after such a write reflects it, so it may not reconcile
+     * structural and are allowed: a level consumed after such a write reflects it, so it may not reconcile
      * with a level consumed before it.</p>
      *
      * <p>On an empty Dataset every level is empty except the grand total, which - like the empty grouping set of SQL's
@@ -8805,11 +8876,11 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs a rollup operation on the Dataset using the specified columns with aggregation on multiple columns.
-     * <br />
+     * <br>
      * A rollup is a form of data summarization that aggregates data by ascending levels of granularity.
      * The rollup operation is performed on the specified columns, and an aggregation operation is applied
      * to the specified aggregate columns using the provided collector.
-     * <br />
+     * <br>
      * This method returns a Stream of Datasets, where each Dataset represents a level of the rollup operation.
      * The rollup starts with the most detailed level (all specified columns) and progressively removes
      * the rightmost column in each subsequent level, ending with the grand total (no grouping columns).
@@ -8876,13 +8947,14 @@ public sealed interface Dataset permits RowDataset {
      * // +-----------------+
      * }</pre>
      *
-     * <p>Column selections are snapshotted when this method is called, and aggregation reads Dataset values
-     * lazily as each level is requested. The Stream is fail-fast, like {@link #split(int)},
-     * {@link #stream(String)} and {@link #paginate(int)}: a structural change to this Dataset (adding, removing,
-     * moving, swapping or sorting rows or columns, or renaming a column) between the call and the consumption throws
-     * {@link java.util.ConcurrentModificationException} rather than yielding levels computed from different data.
+     * <p>Key column combinations are snapshotted when this method is called, whereas {@code aggregateOnColumnNames}
+     * and Dataset values are read lazily as each level is requested. Neither {@code aggregateOnColumnNames} nor
+     * this Dataset may be structurally modified (adding, removing, moving, swapping or sorting rows or columns,
+     * or renaming a column) between the call and consumption (see
+     * <a href="#no-modification-during-calls">No modification during a call</a>): that is not checked, and a level
+     * consumed after such a change may be computed from different data or fail unexpectedly.
      * Cell-value writes such as {@link #set(int, int, Object)} or {@link #updateColumn(String, Function)} are not
-     * structural and are not detected: a level consumed after such a write reflects it, so it may not reconcile
+     * structural and are allowed: a level consumed after such a write reflects it, so it may not reconcile
      * with a level consumed before it.</p>
      *
      * <p>On an empty Dataset every level is empty except the grand total, which - like the empty grouping set of SQL's
@@ -8915,11 +8987,11 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs a rollup operation on the Dataset using the specified columns with aggregation on multiple columns using a custom row mapper.
-     * <br />
+     * <br>
      * A rollup is a form of data summarization that aggregates data by ascending levels of granularity.
      * The rollup operation is performed on the specified columns, and an aggregation operation is applied
      * to the specified aggregate columns using the provided row mapper and collector.
-     * <br />
+     * <br>
      * This method returns a Stream of Datasets, where each Dataset represents a level of the rollup operation.
      * The rollup starts with the most detailed level (all specified columns) and progressively removes
      * the rightmost column in each subsequent level, ending with the grand total (no grouping columns).
@@ -8986,13 +9058,14 @@ public sealed interface Dataset permits RowDataset {
      * // +-----------------+
      * }</pre>
      *
-     * <p>Column selections are snapshotted when this method is called, and aggregation reads Dataset values
-     * lazily as each level is requested. The Stream is fail-fast, like {@link #split(int)},
-     * {@link #stream(String)} and {@link #paginate(int)}: a structural change to this Dataset (adding, removing,
-     * moving, swapping or sorting rows or columns, or renaming a column) between the call and the consumption throws
-     * {@link java.util.ConcurrentModificationException} rather than yielding levels computed from different data.
+     * <p>Key column combinations are snapshotted when this method is called, whereas {@code aggregateOnColumnNames}
+     * and Dataset values are read lazily as each level is requested. Neither {@code aggregateOnColumnNames} nor
+     * this Dataset may be structurally modified (adding, removing, moving, swapping or sorting rows or columns,
+     * or renaming a column) between the call and consumption (see
+     * <a href="#no-modification-during-calls">No modification during a call</a>): that is not checked, and a level
+     * consumed after such a change may be computed from different data or fail unexpectedly.
      * Cell-value writes such as {@link #set(int, int, Object)} or {@link #updateColumn(String, Function)} are not
-     * structural and are not detected: a level consumed after such a write reflects it, so it may not reconcile
+     * structural and are allowed: a level consumed after such a write reflects it, so it may not reconcile
      * with a level consumed before it.</p>
      *
      * <p>On an empty Dataset every level is empty except the grand total, which - like the empty grouping set of SQL's
@@ -9028,11 +9101,11 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs a rollup operation on the Dataset using the specified columns with a custom key extractor function.
-     * <br />
+     * <br>
      * A rollup is a form of data summarization that aggregates data by ascending levels of granularity.
      * The rollup operation is performed on the specified columns, and the key extractor function is used
      * to transform the DisposableObjArray to a custom key for grouping purposes.
-     * <br />
+     * <br>
      * This method returns a Stream of Datasets, where each Dataset represents a level of the rollup operation.
      * The rollup starts with the most detailed level (all specified columns) and progressively removes
      * the rightmost column in each subsequent level, ending with the grand total (no grouping columns).
@@ -9099,12 +9172,11 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * <p>Column selections are snapshotted when this method is called, and aggregation reads Dataset values
-     * lazily as each level is requested. The Stream is fail-fast, like {@link #split(int)},
-     * {@link #stream(String)} and {@link #paginate(int)}: a structural change to this Dataset (adding, removing,
-     * moving, swapping or sorting rows or columns, or renaming a column) between the call and the consumption throws
-     * {@link java.util.ConcurrentModificationException} rather than yielding levels computed from different data.
+     * lazily as each level is requested. This Dataset must not be structurally modified (adding, removing,
+     * moving, swapping or sorting rows or columns, or renaming a column) between the call and the consumption: that is not
+     * checked, and a level consumed after such a change may be computed from different data or fail unexpectedly.
      * Cell-value writes such as {@link #set(int, int, Object)} or {@link #updateColumn(String, Function)} are not
-     * structural and are not detected: a level consumed after such a write reflects it, so it may not reconcile
+     * structural and are allowed: a level consumed after such a write reflects it, so it may not reconcile
      * with a level consumed before it.</p>
      *
      * <p>On an empty Dataset every level is empty except the grand total, which - like the empty grouping set of SQL's
@@ -9135,11 +9207,11 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs a rollup operation on the Dataset using the specified columns with a key extractor function and aggregation on a single column.
-     * <br />
+     * <br>
      * A rollup is a form of data summarization that aggregates data by ascending levels of granularity.
      * The rollup operation is performed on the specified columns, and the key extractor function is used
      * to transform the DisposableObjArray to a custom key for grouping purposes.
-     * <br />
+     * <br>
      * This method returns a Stream of Datasets, where each Dataset represents a level of the rollup operation.
      * The rollup starts with the most detailed level (all specified columns) and progressively removes
      * the rightmost column in each subsequent level, ending with the grand total (no grouping columns).
@@ -9208,12 +9280,11 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * <p>Column selections are snapshotted when this method is called, and aggregation reads Dataset values
-     * lazily as each level is requested. The Stream is fail-fast, like {@link #split(int)},
-     * {@link #stream(String)} and {@link #paginate(int)}: a structural change to this Dataset (adding, removing,
-     * moving, swapping or sorting rows or columns, or renaming a column) between the call and the consumption throws
-     * {@link java.util.ConcurrentModificationException} rather than yielding levels computed from different data.
+     * lazily as each level is requested. This Dataset must not be structurally modified (adding, removing,
+     * moving, swapping or sorting rows or columns, or renaming a column) between the call and the consumption: that is not
+     * checked, and a level consumed after such a change may be computed from different data or fail unexpectedly.
      * Cell-value writes such as {@link #set(int, int, Object)} or {@link #updateColumn(String, Function)} are not
-     * structural and are not detected: a level consumed after such a write reflects it, so it may not reconcile
+     * structural and are allowed: a level consumed after such a write reflects it, so it may not reconcile
      * with a level consumed before it.</p>
      *
      * <p>On an empty Dataset every level is empty except the grand total, which - like the empty grouping set of SQL's
@@ -9252,11 +9323,11 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs a rollup operation on the Dataset using the specified columns with a key extractor function and aggregation on multiple columns.
-     * <br />
+     * <br>
      * A rollup is a form of data summarization that aggregates data by ascending levels of granularity.
      * The rollup operation is performed on the specified columns, and the key extractor function is used
      * to transform the DisposableObjArray to a custom key for grouping purposes.
-     * <br />
+     * <br>
      * This method returns a Stream of Datasets, where each Dataset represents a level of the rollup operation.
      * The rollup starts with the most detailed level (all specified columns) and progressively removes
      * the rightmost column in each subsequent level, ending with the grand total (no grouping columns).
@@ -9325,13 +9396,14 @@ public sealed interface Dataset permits RowDataset {
      * // +-----------------------------------------------+
      * }</pre>
      *
-     * <p>Column selections are snapshotted when this method is called, and aggregation reads Dataset values
-     * lazily as each level is requested. The Stream is fail-fast, like {@link #split(int)},
-     * {@link #stream(String)} and {@link #paginate(int)}: a structural change to this Dataset (adding, removing,
-     * moving, swapping or sorting rows or columns, or renaming a column) between the call and the consumption throws
-     * {@link java.util.ConcurrentModificationException} rather than yielding levels computed from different data.
+     * <p>Key column combinations are snapshotted when this method is called, whereas {@code aggregateOnColumnNames}
+     * and Dataset values are read lazily as each level is requested. Neither {@code aggregateOnColumnNames} nor
+     * this Dataset may be structurally modified (adding, removing, moving, swapping or sorting rows or columns,
+     * or renaming a column) between the call and consumption (see
+     * <a href="#no-modification-during-calls">No modification during a call</a>): that is not checked, and a level
+     * consumed after such a change may be computed from different data or fail unexpectedly.
      * Cell-value writes such as {@link #set(int, int, Object)} or {@link #updateColumn(String, Function)} are not
-     * structural and are not detected: a level consumed after such a write reflects it, so it may not reconcile
+     * structural and are allowed: a level consumed after such a write reflects it, so it may not reconcile
      * with a level consumed before it.</p>
      *
      * <p>On an empty Dataset every level is empty except the grand total, which - like the empty grouping set of SQL's
@@ -9373,11 +9445,11 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs a rollup operation on the Dataset using the specified columns with a key extractor function and aggregation on multiple columns with a custom collector.
-     * <br />
+     * <br>
      * A rollup is a form of data summarization that aggregates data by ascending levels of granularity.
      * The rollup operation is performed on the specified columns, and the key extractor function is used
      * to transform the DisposableObjArray to a custom key for grouping purposes.
-     * <br />
+     * <br>
      * This method returns a Stream of Datasets, where each Dataset represents a level of the rollup operation.
      * The rollup starts with the most detailed level (all specified columns) and progressively removes
      * the rightmost column in each subsequent level, ending with the grand total (no grouping columns).
@@ -9448,13 +9520,14 @@ public sealed interface Dataset permits RowDataset {
      * // +-----------------+
      * }</pre>
      *
-     * <p>Column selections are snapshotted when this method is called, and aggregation reads Dataset values
-     * lazily as each level is requested. The Stream is fail-fast, like {@link #split(int)},
-     * {@link #stream(String)} and {@link #paginate(int)}: a structural change to this Dataset (adding, removing,
-     * moving, swapping or sorting rows or columns, or renaming a column) between the call and the consumption throws
-     * {@link java.util.ConcurrentModificationException} rather than yielding levels computed from different data.
+     * <p>Key column combinations are snapshotted when this method is called, whereas {@code aggregateOnColumnNames}
+     * and Dataset values are read lazily as each level is requested. Neither {@code aggregateOnColumnNames} nor
+     * this Dataset may be structurally modified (adding, removing, moving, swapping or sorting rows or columns,
+     * or renaming a column) between the call and consumption (see
+     * <a href="#no-modification-during-calls">No modification during a call</a>): that is not checked, and a level
+     * consumed after such a change may be computed from different data or fail unexpectedly.
      * Cell-value writes such as {@link #set(int, int, Object)} or {@link #updateColumn(String, Function)} are not
-     * structural and are not detected: a level consumed after such a write reflects it, so it may not reconcile
+     * structural and are allowed: a level consumed after such a write reflects it, so it may not reconcile
      * with a level consumed before it.</p>
      *
      * <p>On an empty Dataset every level is empty except the grand total, which - like the empty grouping set of SQL's
@@ -9495,11 +9568,11 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs a rollup operation on the Dataset using the specified columns, custom key extractor, row mapper function, and a collector for aggregate operations.
-     * <br />
+     * <br>
      * A rollup is a form of data summarization that aggregates data by ascending levels of granularity.
      * The rollup operation is performed on the specified columns, and the key extractor function is used to transform
      * the DisposableObjArray to a custom key for grouping.
-     * <br />
+     * <br>
      * This method returns a Stream of Datasets, where each Dataset represents a level of the rollup operation.
      * The rollup starts with the most detailed level (all specified columns) and progressively removes
      * the rightmost column in each subsequent level, ending with the grand total (no grouping columns).
@@ -9569,13 +9642,14 @@ public sealed interface Dataset permits RowDataset {
      * // +-----------------+
      * }</pre>
      *
-     * <p>Column selections are snapshotted when this method is called, and aggregation reads Dataset values
-     * lazily as each level is requested. The Stream is fail-fast, like {@link #split(int)},
-     * {@link #stream(String)} and {@link #paginate(int)}: a structural change to this Dataset (adding, removing,
-     * moving, swapping or sorting rows or columns, or renaming a column) between the call and the consumption throws
-     * {@link java.util.ConcurrentModificationException} rather than yielding levels computed from different data.
+     * <p>Key column combinations are snapshotted when this method is called, whereas {@code aggregateOnColumnNames}
+     * and Dataset values are read lazily as each level is requested. Neither {@code aggregateOnColumnNames} nor
+     * this Dataset may be structurally modified (adding, removing, moving, swapping or sorting rows or columns,
+     * or renaming a column) between the call and consumption (see
+     * <a href="#no-modification-during-calls">No modification during a call</a>): that is not checked, and a level
+     * consumed after such a change may be computed from different data or fail unexpectedly.
      * Cell-value writes such as {@link #set(int, int, Object)} or {@link #updateColumn(String, Function)} are not
-     * structural and are not detected: a level consumed after such a write reflects it, so it may not reconcile
+     * structural and are allowed: a level consumed after such a write reflects it, so it may not reconcile
      * with a level consumed before it.</p>
      *
      * <p>On an empty Dataset every level is empty except the grand total, which - like the empty grouping set of SQL's
@@ -9613,10 +9687,10 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs a cube operation on the Dataset using the specified columns.
-     * <br />
+     * <br>
      * A cube operation is a form of data summarization that aggregates data by all possible combinations of the specified columns.
      * Unlike rollup which creates hierarchical subtotals, cube creates subtotals for every possible combination of the grouping columns.
-     * <br />
+     * <br>
      * This method returns a Stream of Datasets, where each Dataset represents a level of the cube operation.
      * The cube operation generates 2^n datasets where n is the number of key columns, representing all possible
      * combinations of grouping columns including the grand total (no grouping columns).
@@ -9678,12 +9752,11 @@ public sealed interface Dataset permits RowDataset {
      * The iterator retains O(keyCount) state; requesting every result still produces 2^keyCount grouping sets. At most 30 keys are supported.</p>
      *
      * <p>Column selections are snapshotted when this method is called, and aggregation reads Dataset values
-     * lazily as each level is requested. The Stream is fail-fast, like {@link #split(int)},
-     * {@link #stream(String)} and {@link #paginate(int)}: a structural change to this Dataset (adding, removing,
-     * moving, swapping or sorting rows or columns, or renaming a column) between the call and the consumption throws
-     * {@link java.util.ConcurrentModificationException} rather than yielding levels computed from different data.
+     * lazily as each level is requested. This Dataset must not be structurally modified (adding, removing,
+     * moving, swapping or sorting rows or columns, or renaming a column) between the call and the consumption: that is not
+     * checked, and a level consumed after such a change may be computed from different data or fail unexpectedly.
      * Cell-value writes such as {@link #set(int, int, Object)} or {@link #updateColumn(String, Function)} are not
-     * structural and are not detected: a level consumed after such a write reflects it, so it may not reconcile
+     * structural and are allowed: a level consumed after such a write reflects it, so it may not reconcile
      * with a level consumed before it.</p>
      *
      * <p>On an empty Dataset every level is empty except the grand total, which - like the empty grouping set of SQL's
@@ -9706,10 +9779,10 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs a cube operation on the Dataset using the specified columns and an aggregate operation.
-     * <br />
+     * <br>
      * A cube operation is a form of data summarization that aggregates data by all possible combinations of the specified columns.
      * The cube operation is performed on the specified columns.
-     * <br />
+     * <br>
      * This method returns a Stream of Datasets, where each Dataset represents a level of the cube operation.
      * The results of the aggregation are stored in a new column in each of these Datasets.
      * The aggregation operation is defined by the provided collector.
@@ -9725,12 +9798,11 @@ public sealed interface Dataset permits RowDataset {
      * The iterator retains O(keyCount) state; requesting every result still produces 2^keyCount grouping sets. At most 30 keys are supported.</p>
      *
      * <p>Column selections are snapshotted when this method is called, and aggregation reads Dataset values
-     * lazily as each level is requested. The Stream is fail-fast, like {@link #split(int)},
-     * {@link #stream(String)} and {@link #paginate(int)}: a structural change to this Dataset (adding, removing,
-     * moving, swapping or sorting rows or columns, or renaming a column) between the call and the consumption throws
-     * {@link java.util.ConcurrentModificationException} rather than yielding levels computed from different data.
+     * lazily as each level is requested. This Dataset must not be structurally modified (adding, removing,
+     * moving, swapping or sorting rows or columns, or renaming a column) between the call and the consumption: that is not
+     * checked, and a level consumed after such a change may be computed from different data or fail unexpectedly.
      * Cell-value writes such as {@link #set(int, int, Object)} or {@link #updateColumn(String, Function)} are not
-     * structural and are not detected: a level consumed after such a write reflects it, so it may not reconcile
+     * structural and are allowed: a level consumed after such a write reflects it, so it may not reconcile
      * with a level consumed before it.</p>
      *
      * <p>On an empty Dataset every level is empty except the grand total, which - like the empty grouping set of SQL's
@@ -9760,10 +9832,10 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs a cube operation on the Dataset using the specified columns and an aggregate operation.
-     * <br />
+     * <br>
      * A cube operation is a form of data summarization that aggregates data by all possible combinations of the specified columns.
      * The cube operation is performed on the specified columns.
-     * <br />
+     * <br>
      * This method returns a Stream of Datasets, where each Dataset represents a level of the cube operation.
      * The results of the aggregation are stored in a new column in each of these Datasets.
      * Each cell in the new column holds a list of aggregated rows of the provided row type.
@@ -9778,13 +9850,14 @@ public sealed interface Dataset permits RowDataset {
      * from last to first in ascending order, using the supplied column order.
      * The iterator retains O(keyCount) state; requesting every result still produces 2^keyCount grouping sets. At most 30 keys are supported.</p>
      *
-     * <p>Column selections are snapshotted when this method is called, and aggregation reads Dataset values
-     * lazily as each level is requested. The Stream is fail-fast, like {@link #split(int)},
-     * {@link #stream(String)} and {@link #paginate(int)}: a structural change to this Dataset (adding, removing,
-     * moving, swapping or sorting rows or columns, or renaming a column) between the call and the consumption throws
-     * {@link java.util.ConcurrentModificationException} rather than yielding levels computed from different data.
+     * <p>Key column combinations are snapshotted when this method is called, whereas {@code aggregateOnColumnNames}
+     * and Dataset values are read lazily as each level is requested. Neither {@code aggregateOnColumnNames} nor
+     * this Dataset may be structurally modified (adding, removing, moving, swapping or sorting rows or columns,
+     * or renaming a column) between the call and consumption (see
+     * <a href="#no-modification-during-calls">No modification during a call</a>): that is not checked, and a level
+     * consumed after such a change may be computed from different data or fail unexpectedly.
      * Cell-value writes such as {@link #set(int, int, Object)} or {@link #updateColumn(String, Function)} are not
-     * structural and are not detected: a level consumed after such a write reflects it, so it may not reconcile
+     * structural and are allowed: a level consumed after such a write reflects it, so it may not reconcile
      * with a level consumed before it.</p>
      *
      * <p>On an empty Dataset every level is empty except the grand total, which - like the empty grouping set of SQL's
@@ -9816,10 +9889,10 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs a cube operation on the Dataset using the specified columns and an aggregate operation.
-     * <br />
+     * <br>
      * A cube operation is a form of data summarization that aggregates data by all possible combinations of the specified columns.
      * The cube operation is performed on the specified columns.
-     * <br />
+     * <br>
      * This method returns a Stream of Datasets, where each Dataset represents a level of the cube operation.
      * The results of the aggregation are stored in a new column in each of these Datasets.
      * The aggregation operation is defined by the provided collector.
@@ -9834,13 +9907,14 @@ public sealed interface Dataset permits RowDataset {
      * from last to first in ascending order, using the supplied column order.
      * The iterator retains O(keyCount) state; requesting every result still produces 2^keyCount grouping sets. At most 30 keys are supported.</p>
      *
-     * <p>Column selections are snapshotted when this method is called, and aggregation reads Dataset values
-     * lazily as each level is requested. The Stream is fail-fast, like {@link #split(int)},
-     * {@link #stream(String)} and {@link #paginate(int)}: a structural change to this Dataset (adding, removing,
-     * moving, swapping or sorting rows or columns, or renaming a column) between the call and the consumption throws
-     * {@link java.util.ConcurrentModificationException} rather than yielding levels computed from different data.
+     * <p>Key column combinations are snapshotted when this method is called, whereas {@code aggregateOnColumnNames}
+     * and Dataset values are read lazily as each level is requested. Neither {@code aggregateOnColumnNames} nor
+     * this Dataset may be structurally modified (adding, removing, moving, swapping or sorting rows or columns,
+     * or renaming a column) between the call and consumption (see
+     * <a href="#no-modification-during-calls">No modification during a call</a>): that is not checked, and a level
+     * consumed after such a change may be computed from different data or fail unexpectedly.
      * Cell-value writes such as {@link #set(int, int, Object)} or {@link #updateColumn(String, Function)} are not
-     * structural and are not detected: a level consumed after such a write reflects it, so it may not reconcile
+     * structural and are allowed: a level consumed after such a write reflects it, so it may not reconcile
      * with a level consumed before it.</p>
      *
      * <p>On an empty Dataset every level is empty except the grand total, which - like the empty grouping set of SQL's
@@ -9870,10 +9944,10 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs a cube operation on the Dataset using the specified columns and an aggregate operation.
-     * <br />
+     * <br>
      * A cube operation is a form of data summarization that aggregates data by all possible combinations of the specified columns.
      * The cube operation is performed on the specified columns.
-     * <br />
+     * <br>
      * This method returns a Stream of Datasets, where each Dataset represents a level of the cube operation.
      * The results of the aggregation are stored in a new column in each of these Datasets.
      * The aggregation operation is defined by the provided collector.
@@ -9890,13 +9964,14 @@ public sealed interface Dataset permits RowDataset {
      * from last to first in ascending order, using the supplied column order.
      * The iterator retains O(keyCount) state; requesting every result still produces 2^keyCount grouping sets. At most 30 keys are supported.</p>
      *
-     * <p>Column selections are snapshotted when this method is called, and aggregation reads Dataset values
-     * lazily as each level is requested. The Stream is fail-fast, like {@link #split(int)},
-     * {@link #stream(String)} and {@link #paginate(int)}: a structural change to this Dataset (adding, removing,
-     * moving, swapping or sorting rows or columns, or renaming a column) between the call and the consumption throws
-     * {@link java.util.ConcurrentModificationException} rather than yielding levels computed from different data.
+     * <p>Key column combinations are snapshotted when this method is called, whereas {@code aggregateOnColumnNames}
+     * and Dataset values are read lazily as each level is requested. Neither {@code aggregateOnColumnNames} nor
+     * this Dataset may be structurally modified (adding, removing, moving, swapping or sorting rows or columns,
+     * or renaming a column) between the call and consumption (see
+     * <a href="#no-modification-during-calls">No modification during a call</a>): that is not checked, and a level
+     * consumed after such a change may be computed from different data or fail unexpectedly.
      * Cell-value writes such as {@link #set(int, int, Object)} or {@link #updateColumn(String, Function)} are not
-     * structural and are not detected: a level consumed after such a write reflects it, so it may not reconcile
+     * structural and are allowed: a level consumed after such a write reflects it, so it may not reconcile
      * with a level consumed before it.</p>
      *
      * <p>On an empty Dataset every level is empty except the grand total, which - like the empty grouping set of SQL's
@@ -9928,10 +10003,10 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs a cube operation on the Dataset using the specified columns and a key mapper function.
-     * <br />
+     * <br>
      * A cube operation is a form of data summarization that aggregates data by all possible combinations of the specified columns.
      * The cube operation is performed on the specified columns.
-     * <br />
+     * <br>
      * This method returns a Stream of Datasets, where each Dataset represents a level of the cube operation.
      * The keyExtractor function is used to transform the DisposableObjArray to a key before the cube operation.
      * Since no aggregate operation is specified, each level contains its grouping key columns plus a {@code "count"} column holding the number of rows in each group.
@@ -9948,12 +10023,11 @@ public sealed interface Dataset permits RowDataset {
      * The iterator retains O(keyCount) state; requesting every result still produces 2^keyCount grouping sets. At most 30 keys are supported.</p>
      *
      * <p>Column selections are snapshotted when this method is called, and aggregation reads Dataset values
-     * lazily as each level is requested. The Stream is fail-fast, like {@link #split(int)},
-     * {@link #stream(String)} and {@link #paginate(int)}: a structural change to this Dataset (adding, removing,
-     * moving, swapping or sorting rows or columns, or renaming a column) between the call and the consumption throws
-     * {@link java.util.ConcurrentModificationException} rather than yielding levels computed from different data.
+     * lazily as each level is requested. This Dataset must not be structurally modified (adding, removing,
+     * moving, swapping or sorting rows or columns, or renaming a column) between the call and the consumption: that is not
+     * checked, and a level consumed after such a change may be computed from different data or fail unexpectedly.
      * Cell-value writes such as {@link #set(int, int, Object)} or {@link #updateColumn(String, Function)} are not
-     * structural and are not detected: a level consumed after such a write reflects it, so it may not reconcile
+     * structural and are allowed: a level consumed after such a write reflects it, so it may not reconcile
      * with a level consumed before it.</p>
      *
      * <p>On an empty Dataset every level is empty except the grand total, which - like the empty grouping set of SQL's
@@ -9979,10 +10053,10 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs a cube operation on the Dataset using the specified columns, a key mapper function, and an aggregate operation.
-     * <br />
+     * <br>
      * A cube operation is a form of data summarization that aggregates data by all possible combinations of the specified columns.
      * The cube operation is performed on the specified columns.
-     * <br />
+     * <br>
      * This method returns a Stream of Datasets, where each Dataset represents a level of the cube operation.
      * The keyExtractor function is used to transform the DisposableObjArray to a key before the cube operation.
      * The results of the aggregation are stored in a new column in the Dataset.
@@ -10000,12 +10074,11 @@ public sealed interface Dataset permits RowDataset {
      * The iterator retains O(keyCount) state; requesting every result still produces 2^keyCount grouping sets. At most 30 keys are supported.</p>
      *
      * <p>Column selections are snapshotted when this method is called, and aggregation reads Dataset values
-     * lazily as each level is requested. The Stream is fail-fast, like {@link #split(int)},
-     * {@link #stream(String)} and {@link #paginate(int)}: a structural change to this Dataset (adding, removing,
-     * moving, swapping or sorting rows or columns, or renaming a column) between the call and the consumption throws
-     * {@link java.util.ConcurrentModificationException} rather than yielding levels computed from different data.
+     * lazily as each level is requested. This Dataset must not be structurally modified (adding, removing,
+     * moving, swapping or sorting rows or columns, or renaming a column) between the call and the consumption: that is not
+     * checked, and a level consumed after such a change may be computed from different data or fail unexpectedly.
      * Cell-value writes such as {@link #set(int, int, Object)} or {@link #updateColumn(String, Function)} are not
-     * structural and are not detected: a level consumed after such a write reflects it, so it may not reconcile
+     * structural and are allowed: a level consumed after such a write reflects it, so it may not reconcile
      * with a level consumed before it.</p>
      *
      * <p>On an empty Dataset every level is empty except the grand total, which - like the empty grouping set of SQL's
@@ -10038,10 +10111,10 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs a cube operation on the Dataset using the specified columns, a key mapper function, and a row type.
-     * <br />
+     * <br>
      * A cube operation is a form of data summarization that aggregates data by all possible combinations of the specified columns.
      * The cube operation is performed on the specified columns.
-     * <br />
+     * <br>
      * This method returns a Stream of Datasets, where each Dataset represents a level of the cube operation.
      * The keyExtractor function is used to transform the DisposableObjArray to a key before the cube operation.
      * The results of the aggregation are stored in a new column in the Dataset.
@@ -10058,13 +10131,14 @@ public sealed interface Dataset permits RowDataset {
      * from last to first in ascending order, using the supplied column order.
      * The iterator retains O(keyCount) state; requesting every result still produces 2^keyCount grouping sets. At most 30 keys are supported.</p>
      *
-     * <p>Column selections are snapshotted when this method is called, and aggregation reads Dataset values
-     * lazily as each level is requested. The Stream is fail-fast, like {@link #split(int)},
-     * {@link #stream(String)} and {@link #paginate(int)}: a structural change to this Dataset (adding, removing,
-     * moving, swapping or sorting rows or columns, or renaming a column) between the call and the consumption throws
-     * {@link java.util.ConcurrentModificationException} rather than yielding levels computed from different data.
+     * <p>Key column combinations are snapshotted when this method is called, whereas {@code aggregateOnColumnNames}
+     * and Dataset values are read lazily as each level is requested. Neither {@code aggregateOnColumnNames} nor
+     * this Dataset may be structurally modified (adding, removing, moving, swapping or sorting rows or columns,
+     * or renaming a column) between the call and consumption (see
+     * <a href="#no-modification-during-calls">No modification during a call</a>): that is not checked, and a level
+     * consumed after such a change may be computed from different data or fail unexpectedly.
      * Cell-value writes such as {@link #set(int, int, Object)} or {@link #updateColumn(String, Function)} are not
-     * structural and are not detected: a level consumed after such a write reflects it, so it may not reconcile
+     * structural and are allowed: a level consumed after such a write reflects it, so it may not reconcile
      * with a level consumed before it.</p>
      *
      * <p>On an empty Dataset every level is empty except the grand total, which - like the empty grouping set of SQL's
@@ -10099,10 +10173,10 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs a cube operation on the Dataset using the specified columns, a key mapper function, and a collector.
-     * <br />
+     * <br>
      * A cube operation is a form of data summarization that aggregates data by all possible combinations of the specified columns.
      * The cube operation is performed on the specified columns.
-     * <br />
+     * <br>
      * This method returns a Stream of Datasets, where each Dataset represents a level of the cube operation.
      * The keyExtractor function is used to transform the DisposableObjArray to a key before the cube operation.
      * The results of the aggregation are stored in a new column in the Dataset.
@@ -10119,13 +10193,14 @@ public sealed interface Dataset permits RowDataset {
      * from last to first in ascending order, using the supplied column order.
      * The iterator retains O(keyCount) state; requesting every result still produces 2^keyCount grouping sets. At most 30 keys are supported.</p>
      *
-     * <p>Column selections are snapshotted when this method is called, and aggregation reads Dataset values
-     * lazily as each level is requested. The Stream is fail-fast, like {@link #split(int)},
-     * {@link #stream(String)} and {@link #paginate(int)}: a structural change to this Dataset (adding, removing,
-     * moving, swapping or sorting rows or columns, or renaming a column) between the call and the consumption throws
-     * {@link java.util.ConcurrentModificationException} rather than yielding levels computed from different data.
+     * <p>Key column combinations are snapshotted when this method is called, whereas {@code aggregateOnColumnNames}
+     * and Dataset values are read lazily as each level is requested. Neither {@code aggregateOnColumnNames} nor
+     * this Dataset may be structurally modified (adding, removing, moving, swapping or sorting rows or columns,
+     * or renaming a column) between the call and consumption (see
+     * <a href="#no-modification-during-calls">No modification during a call</a>): that is not checked, and a level
+     * consumed after such a change may be computed from different data or fail unexpectedly.
      * Cell-value writes such as {@link #set(int, int, Object)} or {@link #updateColumn(String, Function)} are not
-     * structural and are not detected: a level consumed after such a write reflects it, so it may not reconcile
+     * structural and are allowed: a level consumed after such a write reflects it, so it may not reconcile
      * with a level consumed before it.</p>
      *
      * <p>On an empty Dataset every level is empty except the grand total, which - like the empty grouping set of SQL's
@@ -10158,10 +10233,10 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs a cube operation on the Dataset using the specified columns with a key extractor function, row mapper function, and aggregation on multiple columns with a custom collector.
-     * <br />
+     * <br>
      * A cube operation is a form of data summarization that aggregates data by all possible combinations of the specified columns.
      * Unlike rollup which creates hierarchical subtotals, cube creates subtotals for every possible combination of the grouping columns.
-     * <br />
+     * <br>
      * This method returns a Stream of Datasets, where each Dataset represents a level of the cube operation.
      * The cube operation generates 2^n datasets where n is the number of key columns, representing all possible
      * combinations of grouping columns including the grand total (no grouping columns).
@@ -10232,13 +10307,14 @@ public sealed interface Dataset permits RowDataset {
      * from last to first in ascending order, using the supplied column order.
      * The iterator retains O(keyCount) state; requesting every result still produces 2^keyCount grouping sets. At most 30 keys are supported.</p>
      *
-     * <p>Column selections are snapshotted when this method is called, and aggregation reads Dataset values
-     * lazily as each level is requested. The Stream is fail-fast, like {@link #split(int)},
-     * {@link #stream(String)} and {@link #paginate(int)}: a structural change to this Dataset (adding, removing,
-     * moving, swapping or sorting rows or columns, or renaming a column) between the call and the consumption throws
-     * {@link java.util.ConcurrentModificationException} rather than yielding levels computed from different data.
+     * <p>Key column combinations are snapshotted when this method is called, whereas {@code aggregateOnColumnNames}
+     * and Dataset values are read lazily as each level is requested. Neither {@code aggregateOnColumnNames} nor
+     * this Dataset may be structurally modified (adding, removing, moving, swapping or sorting rows or columns,
+     * or renaming a column) between the call and consumption (see
+     * <a href="#no-modification-during-calls">No modification during a call</a>): that is not checked, and a level
+     * consumed after such a change may be computed from different data or fail unexpectedly.
      * Cell-value writes such as {@link #set(int, int, Object)} or {@link #updateColumn(String, Function)} are not
-     * structural and are not detected: a level consumed after such a write reflects it, so it may not reconcile
+     * structural and are allowed: a level consumed after such a write reflects it, so it may not reconcile
      * with a level consumed before it.</p>
      *
      * <p>On an empty Dataset every level is empty except the grand total, which - like the empty grouping set of SQL's
@@ -10274,16 +10350,16 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs a pivot operation on the Dataset using the specified key column, aggregate column, pivot column, and a collector.
-     * <br />
+     * <br>
      * A pivot operation is a form of data summarization that rotates the data from a state of rows to a state of columns,
      * providing a multidimensional analysis.
-     * <br />
+     * <br>
      * This method returns a Sheet, where each cell represents an aggregation result.
      * Grouping compares array keys by content and retains the first original key of each group. The returned
      * Sheet uses standard Java key equality, so raw array keys match by identity. Obtain those retained keys
      * from {@link Sheet#rowKeySet()} and {@link Sheet#columnKeySet()}, or supply {@link Wrapper#of(Object)}
      * keys in this Dataset when content-based lookup is required on the result.
-     * <br />
+     * <br>
      * The keyColumnName is used as the row identifier in the resulting Sheet.
      * The pivotColumnName is used as the column identifier in the resulting Sheet.
      * The aggregateOnColumnName is the name of the column on which the aggregate operation is to be performed.
@@ -10334,6 +10410,7 @@ public sealed interface Dataset permits RowDataset {
      *         the aggregate of no rows.
      * @throws IllegalArgumentException if a specified column name is null or unknown; {@code collector} is null; the key and pivot column names are
      *         equal, or either selected key column contains a null value.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if a collector supplier, accumulator, or finisher throws while grouping a row or producing an aggregate result.
      * @see #groupBy(Collection)
      * @see #rollup(Collection)
@@ -10342,20 +10419,20 @@ public sealed interface Dataset permits RowDataset {
      */
     @Beta
     <R, C, T> Sheet<R, C, T> pivot(String keyColumnName, String pivotColumnName, String aggregateOnColumnName, Collector<?, ?, ? extends T> collector)
-            throws IllegalArgumentException, RuntimeException;
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Performs a pivot operation on the Dataset using the specified key column, aggregate columns, pivot column, and a collector.
-     * <br />
+     * <br>
      * A pivot operation is a form of data summarization that rotates the data from a state of rows to a state of columns,
      * providing a multidimensional analysis.
-     * <br />
+     * <br>
      * This method returns a Sheet, where each cell represents an aggregation result.
      * Grouping compares array keys by content and retains the first original key of each group. The returned
      * Sheet uses standard Java key equality, so raw array keys match by identity. Obtain those retained keys
      * from {@link Sheet#rowKeySet()} and {@link Sheet#columnKeySet()}, or supply {@link Wrapper#of(Object)}
      * keys in this Dataset when content-based lookup is required on the result.
-     * <br />
+     * <br>
      * The keyColumnName is used as the row identifier in the resulting Sheet.
      * The pivotColumnName is used as the column identifier in the resulting Sheet.
      * The aggregateOnColumnNames are the columns on which the aggregate operation is to be performed.
@@ -10407,6 +10484,7 @@ public sealed interface Dataset permits RowDataset {
      * @throws IllegalArgumentException if a specified column name is null or unknown; a column selection contains duplicate names; {@code
      *         aggregateOnColumnNames} is null or empty; {@code collector} is null; the key and pivot column names are equal, or either selected key
      *         column contains a null value.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if a collector supplier, accumulator, or finisher throws while grouping a row or producing an aggregate result.
      * @see #pivot(String, String, String, Collector)
      * @see #groupBy(Collection)
@@ -10416,20 +10494,20 @@ public sealed interface Dataset permits RowDataset {
      */
     @Beta
     <R, C, T> Sheet<R, C, T> pivot(String keyColumnName, String pivotColumnName, Collection<String> aggregateOnColumnNames,
-            Collector<? super Object[], ?, ? extends T> collector) throws IllegalArgumentException, RuntimeException;
+            Collector<? super Object[], ?, ? extends T> collector) throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Performs a pivot operation on the Dataset using the specified key column, aggregate columns, pivot column, a row mapper, and a collector.
-     * <br />
+     * <br>
      * A pivot operation is a form of data summarization that rotates the data from a state of rows to a state of columns,
      * providing a multidimensional analysis.
-     * <br />
+     * <br>
      * This method returns a Sheet, where each cell represents an aggregation result.
      * Grouping compares array keys by content and retains the first original key of each group. The returned
      * Sheet uses standard Java key equality, so raw array keys match by identity. Obtain those retained keys
      * from {@link Sheet#rowKeySet()} and {@link Sheet#columnKeySet()}, or supply {@link Wrapper#of(Object)}
      * keys in this Dataset when content-based lookup is required on the result.
-     * <br />
+     * <br>
      * The keyColumnName is used as the row identifier in the resulting Sheet.
      * The pivotColumnName is used as the column identifier in the resulting Sheet.
      * The aggregateOnColumnNames are the columns on which the aggregate operation is to be performed.
@@ -10485,6 +10563,7 @@ public sealed interface Dataset permits RowDataset {
      * @throws IllegalArgumentException if a specified column name is null or unknown; a column selection contains duplicate names; {@code
      *         aggregateOnColumnNames} is null or empty; {@code rowMapper}, {@code collector} is null; the key and pivot column names are equal, or
      *         either selected key column contains a null value.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if the rowMapper, a collector supplier, accumulator, or finisher throws while grouping a row or producing an aggregate
      *         result.
      * @see #pivot(String, String, String, Collector)
@@ -10497,14 +10576,14 @@ public sealed interface Dataset permits RowDataset {
     @Beta
     <R, C, U, T> Sheet<R, C, T> pivot(String keyColumnName, String pivotColumnName, Collection<String> aggregateOnColumnNames,
             Function<? super DisposableObjArray, ? extends U> rowMapper, Collector<? super U, ?, ? extends T> collector)
-            throws IllegalArgumentException, RuntimeException;
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Sorts the Dataset based on the specified column name.
-     * <br />
+     * <br>
      * The sorting is done in ascending order; a {@code null} value sorts before every non-{@code null} value.
      *
-     * <br />
+     * <br>
      * The sort is <i>stable</i>: rows that compare equal keep their relative order, so sorting by one column
      * and then by another produces a composite ordering.
      * <p><b>Usage Examples:</b></p>
@@ -10523,10 +10602,10 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Sorts the Dataset based on the specified column name using the provided Comparator.
-     * <br />
+     * <br>
      * The Comparator determines the order of the elements.
      *
-     * <br />
+     * <br>
      * The sort is <i>stable</i>: rows that compare equal keep their relative order, so sorting by one column
      * and then by another produces a composite ordering.
      * <p><b>Usage Examples:</b></p>
@@ -10542,8 +10621,6 @@ public sealed interface Dataset permits RowDataset {
      *         that violates the comparator contract.
      * @throws ClassCastException if compared non-null cell values or extracted keys are not mutually comparable under the selected ordering.
      * @throws NullPointerException if a comparison is reached with a null value and the supplied comparator does not support it.
-     * @throws ConcurrentModificationException if {@code comparator} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column)
      * @throws RuntimeException if the supplied comparator throws when invoked to determine row order.
      */
     void sortBy(String columnName, Comparator<?> comparator)
@@ -10551,10 +10628,10 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Sorts the Dataset based on the specified collection of column names.
-     * <br />
+     * <br>
      * The sorting is done in ascending order for each column in the order they appear in the collection; a {@code null} value sorts before every non-{@code null} value.
      *
-     * <br />
+     * <br>
      * The sort is <i>stable</i>: rows that compare equal keep their relative order, so sorting by one column
      * and then by another produces a composite ordering.
      * <p><b>Usage Examples:</b></p>
@@ -10573,11 +10650,11 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Sorts the Dataset based on the specified collection of column names using the provided Comparator.
-     * <br />
+     * <br>
      * The Comparator determines the order of the elements for each row, which is an Object array.
      * This method modifies the Dataset in place.
      *
-     * <br />
+     * <br>
      * The sort is <i>stable</i>: rows that compare equal keep their relative order, so sorting by one column
      * and then by another produces a composite ordering.
      * <p><b>Usage Examples:</b></p>
@@ -10596,8 +10673,6 @@ public sealed interface Dataset permits RowDataset {
      *         contract.
      * @throws ClassCastException if compared non-null cell values or extracted keys are not mutually comparable under the selected ordering.
      * @throws NullPointerException if a comparison is reached with a null value and the supplied comparator does not support it.
-     * @throws ConcurrentModificationException if {@code comparator} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column)
      * @throws RuntimeException if the supplied comparator throws when invoked to determine row order.
      */
     void sortBy(Collection<String> columnNames, Comparator<? super Object[]> comparator)
@@ -10605,12 +10680,13 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Sorts the Dataset based on the specified column names and a key mapper function.
-     * <br />
-     * The key mapper function is applied to each row of the Dataset, and the resulting Comparable objects are used for sorting.
+     * <br>
+     * The key mapper function is applied to each row of the Dataset, and the resulting Comparable objects are used for sorting in ascending order;
+     * a {@code null} extracted key sorts before every non-{@code null} key.
      * The column names determine the order of the elements in the DisposableObjArray passed to the key mapper function.
      * This method modifies the Dataset in place.
      *
-     * <br />
+     * <br>
      * The sort is <i>stable</i>: rows that compare equal keep their relative order, so sorting by one column
      * and then by another produces a composite ordering.
      * <p><b>Usage Examples:</b></p>
@@ -10627,14 +10703,12 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * @param columnNames the names of the columns to be used for sorting. The order of the column names determines the order of the elements in the DisposableObjArray passed to the key mapper function.
-     * @param keyExtractor a function that takes a DisposableObjArray representing a row of the Dataset and returns a Comparable object that is used for sorting.
+     * @param keyExtractor a function that takes a DisposableObjArray representing a row of the Dataset and returns a Comparable object that is used for sorting ({@code null} keys are allowed and sort first).
      * @throws IllegalStateException if the dataset is frozen.
      * @throws IllegalArgumentException if a specified column name is null or unknown; {@code columnNames} is null, contains duplicate names, or is
      *         empty while the dataset has columns; {@code keyExtractor} is null; the sorting algorithm detects an ordering that violates the
      *         comparator contract.
      * @throws ClassCastException if compared non-null cell values or extracted keys are not mutually comparable under the selected ordering.
-     * @throws ConcurrentModificationException if {@code keyExtractor} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column)
      * @throws RuntimeException if the supplied key extractor throws when invoked to determine row order.
      */
     @SuppressWarnings("rawtypes")
@@ -10643,10 +10717,10 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Sorts the Dataset with multi-threads based on the specified column name.
-     * <br />
+     * <br>
      * The sorting is done in ascending order; a {@code null} value sorts before every non-{@code null} value.
      *
-     * <br />
+     * <br>
      * The sort is <i>stable</i>: rows that compare equal keep their relative order, so sorting by one column
      * and then by another produces a composite ordering.
      * <p><b>Usage Examples:</b></p>
@@ -10665,10 +10739,10 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Sorts the Dataset with multi-threads based on the specified column name using the provided Comparator.
-     * <br />
+     * <br>
      * The Comparator determines the order of the elements.
      *
-     * <br />
+     * <br>
      * The sort is <i>stable</i>: rows that compare equal keep their relative order, so sorting by one column
      * and then by another produces a composite ordering.
      * <p><b>Usage Examples:</b></p>
@@ -10684,8 +10758,6 @@ public sealed interface Dataset permits RowDataset {
      *         that violates the comparator contract.
      * @throws ClassCastException if compared non-null cell values or extracted keys are not mutually comparable under the selected ordering.
      * @throws NullPointerException if a comparison is reached with a null value and the supplied comparator does not support it.
-     * @throws ConcurrentModificationException if {@code comparator} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column)
      * @throws RuntimeException if the supplied comparator throws when invoked to determine row order.
      */
     void parallelSortBy(String columnName, Comparator<?> comparator)
@@ -10693,10 +10765,10 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Sorts the Dataset with multi-threads based on the specified collection of column names.
-     * <br />
+     * <br>
      * The sorting is done in ascending order for each column; a {@code null} value sorts before every non-{@code null} value.
      *
-     * <br />
+     * <br>
      * The sort is <i>stable</i>: rows that compare equal keep their relative order, so sorting by one column
      * and then by another produces a composite ordering.
      * <p><b>Usage Examples:</b></p>
@@ -10715,10 +10787,10 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Sorts the Dataset with multi-threads based on the specified collection of column names using the provided Comparator.
-     * <br />
+     * <br>
      * The Comparator determines the order of the elements for each row, which is an Object array.
      *
-     * <br />
+     * <br>
      * The sort is <i>stable</i>: rows that compare equal keep their relative order, so sorting by one column
      * and then by another produces a composite ordering.
      * <p><b>Usage Examples:</b></p>
@@ -10737,8 +10809,6 @@ public sealed interface Dataset permits RowDataset {
      *         contract.
      * @throws ClassCastException if compared non-null cell values or extracted keys are not mutually comparable under the selected ordering.
      * @throws NullPointerException if a comparison is reached with a null value and the supplied comparator does not support it.
-     * @throws ConcurrentModificationException if {@code comparator} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column)
      * @throws RuntimeException if the supplied comparator throws when invoked to determine row order.
      */
     void parallelSortBy(Collection<String> columnNames, Comparator<? super Object[]> comparator)
@@ -10746,13 +10816,14 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Sorts the Dataset with multi-threads based on the specified column names and a key mapper function.
-     * <br />
-     * The key mapper function is applied to each row of the Dataset, and the resulting Comparable objects are used for sorting.
+     * <br>
+     * The key mapper function is applied to each row of the Dataset, and the resulting Comparable objects are used for sorting in ascending order;
+     * a {@code null} extracted key sorts before every non-{@code null} key.
      * The column names determine the order of the elements in the DisposableObjArray passed to the key mapper function.
      * This method is designed for large datasets where parallel sorting can provide a performance improvement.
      * This method modifies the Dataset in place.
      *
-     * <br />
+     * <br>
      * The sort is <i>stable</i>: rows that compare equal keep their relative order, so sorting by one column
      * and then by another produces a composite ordering.
      * <p><b>Usage Examples:</b></p>
@@ -10765,14 +10836,12 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * @param columnNames the names of the columns to be used for sorting. The order of the column names determines the order of the elements in the DisposableObjArray passed to the key mapper function.
-     * @param keyExtractor a function that takes a DisposableObjArray representing a row of the Dataset and returns a Comparable object that is used for sorting.
+     * @param keyExtractor a function that takes a DisposableObjArray representing a row of the Dataset and returns a Comparable object that is used for sorting ({@code null} keys are allowed and sort first).
      * @throws IllegalStateException if the dataset is frozen.
      * @throws IllegalArgumentException if a specified column name is null or unknown; {@code columnNames} is null, contains duplicate names, or is
      *         empty while the dataset has columns; {@code keyExtractor} is null; the sorting algorithm detects an ordering that violates the
      *         comparator contract.
      * @throws ClassCastException if compared non-null cell values or extracted keys are not mutually comparable under the selected ordering.
-     * @throws ConcurrentModificationException if {@code keyExtractor} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column)
      * @throws RuntimeException if the supplied key extractor throws when invoked to determine row order.
      */
     @SuppressWarnings("rawtypes")
@@ -10781,12 +10850,12 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Returns the top <i>n</i> rows from the Dataset based on the values in the specified column.
-     * <br />
+     * <br>
      * The rows with the largest values in the specified column (according to natural ordering, with {@code null} values treated as smallest) are selected.
      * The selected rows are returned in their original order within the Dataset, not sorted by the column value.
      * If the Dataset contains fewer than <i>n</i> rows, all rows are returned.
      *
-     * <br />
+     * <br>
      * When more rows tie at the cut-off than there is room for, the earliest of them are kept.
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -10800,17 +10869,18 @@ public sealed interface Dataset permits RowDataset {
      * @throws IllegalArgumentException if a specified column name is null or unknown; {@code n < 1}.
      * @throws ClassCastException if compared non-null cell values or extracted keys are not mutually comparable under the selected ordering and
      *         {@code n < size()}.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      */
-    Dataset topBy(String columnName, int n) throws IllegalArgumentException, ClassCastException;
+    Dataset topBy(String columnName, int n) throws IllegalArgumentException, ClassCastException, ConcurrentModificationException;
 
     /**
      * Returns the top <i>n</i> rows from the Dataset based on the values in the specified column, as ranked by the provided Comparator.
-     * <br />
+     * <br>
      * The rows whose column values are the greatest according to the provided Comparator are selected.
      * The selected rows are returned in their original order within the Dataset, not sorted by the column value.
      * If the Dataset contains fewer than <i>n</i> rows, all rows are returned.
      *
-     * <br />
+     * <br>
      * When more rows tie at the cut-off than there is room for, the earliest of them are kept.
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -10827,19 +10897,21 @@ public sealed interface Dataset permits RowDataset {
      * @throws ClassCastException if compared non-null cell values or extracted keys are not mutually comparable under the selected ordering and
      *         {@code n < size()}.
      * @throws NullPointerException if a comparison is reached with a null value and the supplied comparator does not support it.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if the supplied comparator throws when invoked to select the top rows.
      */
     Dataset topBy(String columnName, int n, Comparator<?> comparator)
-            throws IllegalArgumentException, ClassCastException, NullPointerException, RuntimeException;
+            throws IllegalArgumentException, ClassCastException, NullPointerException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Returns the top <i>n</i> rows from the Dataset based on the values in the specified columns.
-     * <br />
-     * The rows with the largest values across the specified columns (compared as Object arrays in natural order) are selected.
+     * <br>
+     * The rows with the largest values across the specified columns (compared lexicographically in natural order across the selected columns,
+     * with {@code null} cell values treated as smallest) are selected.
      * The selected rows are returned in their original order within the Dataset, not sorted by the column values.
      * If the Dataset contains fewer than <i>n</i> rows, all rows are returned.
      *
-     * <br />
+     * <br>
      * When more rows tie at the cut-off than there is room for, the earliest of them are kept.
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -10854,17 +10926,18 @@ public sealed interface Dataset permits RowDataset {
      *         empty while the dataset has columns; {@code n < 1}.
      * @throws ClassCastException if compared non-null cell values or extracted keys are not mutually comparable under the selected ordering and
      *         {@code n < size()}.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      */
-    Dataset topBy(Collection<String> columnNames, int n) throws IllegalArgumentException, ClassCastException;
+    Dataset topBy(Collection<String> columnNames, int n) throws IllegalArgumentException, ClassCastException, ConcurrentModificationException;
 
     /**
      * Returns the top <i>n</i> rows from the Dataset based on the values in the specified columns, as ranked by the provided Comparator.
-     * <br />
+     * <br>
      * The rows whose values are the greatest according to the provided Comparator are selected.
      * The selected rows are returned in their original order within the Dataset, not sorted by the Comparator.
      * If the Dataset contains fewer than <i>n</i> rows, all rows are returned.
      *
-     * <br />
+     * <br>
      * When more rows tie at the cut-off than there is room for, the earliest of them are kept.
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -10883,19 +10956,21 @@ public sealed interface Dataset permits RowDataset {
      * @throws ClassCastException if compared non-null cell values or extracted keys are not mutually comparable under the selected ordering and
      *         {@code n < size()}.
      * @throws NullPointerException if a comparison is reached with a null value and the supplied comparator does not support it.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if the supplied comparator throws when invoked to select the top rows.
      */
     Dataset topBy(Collection<String> columnNames, int n, Comparator<? super Object[]> comparator)
-            throws IllegalArgumentException, ClassCastException, NullPointerException, RuntimeException;
+            throws IllegalArgumentException, ClassCastException, NullPointerException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Returns the top <i>n</i> rows from the Dataset based on the Comparable keys derived from the specified columns by the provided keyExtractor function.
-     * <br />
-     * The keyExtractor is applied to each row (restricted to the specified columns) to produce a Comparable key, and the rows with the greatest keys are selected.
+     * <br>
+     * The keyExtractor is applied to each row (restricted to the specified columns) to produce a Comparable key, and the rows with the greatest keys
+     * (according to natural ordering, with {@code null} keys treated as smallest) are selected.
      * The selected rows are returned in their original order within the Dataset, not sorted by the extracted key.
      * If the Dataset contains fewer than <i>n</i> rows, all rows are returned.
      *
-     * <br />
+     * <br>
      * When more rows tie at the cut-off than there is room for, the earliest of them are kept.
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -10913,15 +10988,16 @@ public sealed interface Dataset permits RowDataset {
      *         empty while the dataset has columns; {@code keyExtractor} is null; {@code n < 1}.
      * @throws ClassCastException if compared non-null cell values or extracted keys are not mutually comparable under the selected ordering and
      *         {@code n < size()}.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if the supplied key extractor throws when invoked to select the top rows.
      */
     @SuppressWarnings("rawtypes")
     Dataset topBy(Collection<String> columnNames, int n, Function<? super DisposableObjArray, ? extends Comparable> keyExtractor)
-            throws IllegalArgumentException, ClassCastException, RuntimeException;
+            throws IllegalArgumentException, ClassCastException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Returns a new Dataset containing only the distinct rows from the original Dataset.
-     * <br />
+     * <br>
      * Corresponding cell values use object equality, except that arrays use deep content equality; null values match other null values.
      * The first row for each distinct combination is retained in encounter order.
      *
@@ -10932,17 +11008,18 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * @return a new Dataset containing only distinct rows.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @see #distinctBy(String)
      * @see #distinctBy(Collection)
      * @see #removeDuplicateRowsBy(String)
      * @see #removeDuplicateRowsBy(Collection)
      */
     @Beta
-    Dataset distinct();
+    Dataset distinct() throws ConcurrentModificationException;
 
     /**
      * Returns a new Dataset containing only the distinct rows based on the specified column from the original Dataset.
-     * <br />
+     * <br>
      * Column values use object equality, except that arrays use deep content equality; null values match other null values.
      * The first row for each distinct value is retained in encounter order.
      *
@@ -10956,14 +11033,15 @@ public sealed interface Dataset permits RowDataset {
      * @param columnName the name of the column to be used for determining distinctness.
      * @return a new Dataset containing only distinct rows based on the specified column.
      * @throws IllegalArgumentException if a specified column name is null or unknown.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @see #removeDuplicateRowsBy(String)
      * @see #removeDuplicateRowsBy(Collection)
      */
-    Dataset distinctBy(String columnName) throws IllegalArgumentException;
+    Dataset distinctBy(String columnName) throws IllegalArgumentException, ConcurrentModificationException;
 
     /**
      * Returns a new Dataset containing only the distinct rows based on the specified column from the original Dataset.
-     * <br />
+     * <br>
      * Extracted keys use object equality, except that arrays use deep content equality; null keys match other null keys.
      * The first row for each distinct key is retained in encounter order.
      * The keyExtractor is applied to each column value before comparing for distinctness.
@@ -10985,8 +11063,7 @@ public sealed interface Dataset permits RowDataset {
      * @param keyExtractor a function to process the column values before determining distinctness.
      * @return a new Dataset containing only distinct rows based on the specified column and keyExtractor function.
      * @throws IllegalArgumentException if a specified column name is null or unknown; {@code keyExtractor} is null.
-     * @throws ConcurrentModificationException if {@code keyExtractor} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column)
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code keyExtractor} throws while computing a row key.
      * @see #removeDuplicateRowsBy(String, Function)
      * @see #removeDuplicateRowsBy(Collection, Function)
@@ -10995,7 +11072,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Returns a new Dataset containing only the distinct rows based on the specified columns from the original Dataset.
-     * <br />
+     * <br>
      * Corresponding selected values use object equality, except that arrays use deep content equality; null values match other null values.
      * The first row for each distinct combination is retained in encounter order.
      *
@@ -11009,15 +11086,16 @@ public sealed interface Dataset permits RowDataset {
      * @return a new Dataset containing only distinct rows based on the specified columns.
      * @throws IllegalArgumentException if a specified column name is null or unknown; {@code columnNames} is null, contains duplicate names, or is
      *         empty while the dataset has columns.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @see #distinctBy(Collection, Function)
      * @see #removeDuplicateRowsBy(Collection)
      * @see #removeDuplicateRowsBy(Collection, Function)
      */
-    Dataset distinctBy(Collection<String> columnNames) throws IllegalArgumentException;
+    Dataset distinctBy(Collection<String> columnNames) throws IllegalArgumentException, ConcurrentModificationException;
 
     /**
      * Returns a new Dataset containing only the distinct rows based on the specified columns from the original Dataset.
-     * <br />
+     * <br>
      * Extracted keys use object equality, except that arrays use deep content equality; null keys match other null keys.
      * The first row for each distinct key is retained in encounter order.
      * The keyExtractor is applied to the combined values of the specified columns before comparing for distinctness.
@@ -11042,8 +11120,7 @@ public sealed interface Dataset permits RowDataset {
      * @return a new Dataset containing only distinct rows based on the specified columns and keyExtractor function.
      * @throws IllegalArgumentException if a specified column name is null or unknown; {@code columnNames} is null, contains duplicate names, or is
      *         empty while the dataset has columns; {@code keyExtractor} is null.
-     * @throws ConcurrentModificationException if {@code keyExtractor} structurally modifies this Dataset (adds, removes, moves, swaps or
-     *         sorts rows or columns, or renames a column)
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code keyExtractor} throws while computing a row key.
      * @see #removeDuplicateRowsBy(String, Function)
      * @see #removeDuplicateRowsBy(Collection, Function)
@@ -11053,7 +11130,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Filters the rows of the Dataset based on the provided predicate.
-     * <br />
+     * <br>
      * The predicate is applied to each row, and only rows that satisfy the predicate (i.e., predicate returns true) are included in the returned Dataset.
      *
      * <p><b>Usage Examples:</b></p>
@@ -11072,13 +11149,14 @@ public sealed interface Dataset permits RowDataset {
      * @param filter the predicate to apply to each row. It takes an instance of DisposableObjArray, which represents a row in the Dataset.
      * @return a new Dataset containing only the rows that satisfy the provided predicate.
      * @throws IllegalArgumentException if {@code filter} is {@code null}.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code filter} throws an unchecked exception while evaluating a row.
      */
-    Dataset filter(Predicate<? super DisposableObjArray> filter) throws IllegalArgumentException, RuntimeException;
+    Dataset filter(Predicate<? super DisposableObjArray> filter) throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Filters the rows of the Dataset based on the provided predicate and limits the number of results.
-     * <br />
+     * <br>
      * The predicate is applied to each row, and only rows that satisfy the predicate (i.e., predicate returns true) are included in the returned Dataset.
      * The operation stops once the number of satisfied rows reaches the specified maximum limit.
      *
@@ -11093,13 +11171,14 @@ public sealed interface Dataset permits RowDataset {
      * @param max the maximum number of rows to include in the returned Dataset.
      * @return a new Dataset containing only the rows that satisfy the provided predicate, up to the specified maximum limit.
      * @throws IllegalArgumentException if {@code filter} is {@code null}, or {@code max < 0}.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code filter} throws an unchecked exception while evaluating a row.
      */
-    Dataset filter(Predicate<? super DisposableObjArray> filter, int max) throws IllegalArgumentException, RuntimeException;
+    Dataset filter(Predicate<? super DisposableObjArray> filter, int max) throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Filters the rows of the Dataset based on the provided predicate and within the specified row index range.
-     * <br />
+     * <br>
      * The predicate is applied to each row within the range, and only rows that satisfy the predicate (i.e., predicate returns true) are included in the returned Dataset.
      *
      * <p><b>Usage Examples:</b></p>
@@ -11115,14 +11194,15 @@ public sealed interface Dataset permits RowDataset {
      * @return a new Dataset containing only the rows within the specified range that satisfy the provided predicate.
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code fromRowIndex > toRowIndex}, or {@code toRowIndex > size()}.
      * @throws IllegalArgumentException if {@code filter} is {@code null}.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code filter} throws an unchecked exception while evaluating a row.
      */
     Dataset filter(int fromRowIndex, int toRowIndex, Predicate<? super DisposableObjArray> filter)
-            throws IndexOutOfBoundsException, IllegalArgumentException, RuntimeException;
+            throws IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Filters the rows of the Dataset based on the provided predicate, within the specified row index range, and limits the number of results.
-     * <br />
+     * <br>
      * The predicate is applied to each row within the range, and only rows that satisfy the predicate (i.e., predicate returns true) are included in the returned Dataset.
      * The operation stops once the number of satisfied rows reaches the specified maximum limit.
      *
@@ -11140,14 +11220,15 @@ public sealed interface Dataset permits RowDataset {
      * @return a new Dataset containing only the rows within the specified range that satisfy the provided predicate, up to the specified maximum limit.
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code fromRowIndex > toRowIndex}, or {@code toRowIndex > size()}.
      * @throws IllegalArgumentException if {@code filter} is {@code null}, or {@code max < 0}.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code filter} throws an unchecked exception while evaluating a row.
      */
     Dataset filter(int fromRowIndex, int toRowIndex, Predicate<? super DisposableObjArray> filter, int max)
-            throws IndexOutOfBoundsException, IllegalArgumentException, RuntimeException;
+            throws IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Filters the rows of the Dataset based on the provided BiPredicate and the specified column names.
-     * <br />
+     * <br>
      * The BiPredicate is applied to each pair of values from the specified columns, and only rows where the BiPredicate returns {@code true} are included in the returned Dataset.
      *
      * <p><b>Usage Examples:</b></p>
@@ -11161,13 +11242,15 @@ public sealed interface Dataset permits RowDataset {
      * @param filter the BiPredicate to apply to each pair of values from the specified columns. It takes two instances of Objects, which represent the values in the Dataset's row for the specified columns.
      * @return a new Dataset containing only the rows where the provided BiPredicate returns {@code true} for the pair of values from the specified columns.
      * @throws IllegalArgumentException if {@code filter} is {@code null}, {@code columnNames} is {@code null}, or a selected column does not exist.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code filter} throws an unchecked exception while evaluating a row.
      */
-    Dataset filter(Tuple2<String, String> columnNames, BiPredicate<?, ?> filter) throws IllegalArgumentException, RuntimeException;
+    Dataset filter(Tuple2<String, String> columnNames, BiPredicate<?, ?> filter)
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Filters the rows of the Dataset based on the provided BiPredicate and the specified column names, and limits the number of results.
-     * <br />
+     * <br>
      * The BiPredicate is applied to each pair of values from the specified columns, and only rows where the BiPredicate returns {@code true} are included in the returned Dataset.
      * The operation stops once the number of satisfied rows reaches the specified maximum limit.
      *
@@ -11184,13 +11267,15 @@ public sealed interface Dataset permits RowDataset {
      * @return a new Dataset containing only the rows where the provided BiPredicate returns {@code true} for the pair of values from the specified columns, up to the specified maximum limit.
      * @throws IllegalArgumentException if {@code filter} is {@code null}, {@code columnNames} is {@code null}, or a selected column does not exist,
      *         or {@code max < 0}.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code filter} throws an unchecked exception while evaluating a row.
      */
-    Dataset filter(Tuple2<String, String> columnNames, BiPredicate<?, ?> filter, int max) throws IllegalArgumentException, RuntimeException;
+    Dataset filter(Tuple2<String, String> columnNames, BiPredicate<?, ?> filter, int max)
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Filters the rows of the Dataset based on the provided BiPredicate and the specified column names, within the given row index range.
-     * <br />
+     * <br>
      * The BiPredicate is applied to each pair of values from the specified columns, and only rows where the BiPredicate returns {@code true} are included in the returned Dataset.
      * The operation is performed only on the rows within the specified index range.
      *
@@ -11208,14 +11293,15 @@ public sealed interface Dataset permits RowDataset {
      * @return a new Dataset containing only the rows where the provided BiPredicate returns {@code true} for the pair of values from the specified columns, within the specified row index range.
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code fromRowIndex > toRowIndex}, or {@code toRowIndex > size()}.
      * @throws IllegalArgumentException if {@code filter} is {@code null}, {@code columnNames} is {@code null}, or a selected column does not exist.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code filter} throws an unchecked exception while evaluating a row.
      */
     Dataset filter(int fromRowIndex, int toRowIndex, Tuple2<String, String> columnNames, BiPredicate<?, ?> filter)
-            throws IndexOutOfBoundsException, IllegalArgumentException, RuntimeException;
+            throws IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Filters the rows of the Dataset based on the provided BiPredicate and the specified column names, within the given row index range and limits the number of results.
-     * <br />
+     * <br>
      * The BiPredicate is applied to each pair of values from the specified columns, and only rows where the BiPredicate returns {@code true} are included in the returned Dataset.
      * The operation is performed only on the rows within the specified index range and stops once the number of satisfied rows reaches the specified maximum limit.
      *
@@ -11235,14 +11321,15 @@ public sealed interface Dataset permits RowDataset {
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code fromRowIndex > toRowIndex}, or {@code toRowIndex > size()}.
      * @throws IllegalArgumentException if {@code filter} is {@code null}, {@code columnNames} is {@code null}, or a selected column does not exist,
      *         or {@code max < 0}.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code filter} throws an unchecked exception while evaluating a row.
      */
     Dataset filter(int fromRowIndex, int toRowIndex, Tuple2<String, String> columnNames, BiPredicate<?, ?> filter, int max)
-            throws IndexOutOfBoundsException, IllegalArgumentException, RuntimeException;
+            throws IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Filters the rows of the Dataset based on a provided TriPredicate and the specified column names.
-     * <br />
+     * <br>
      * The TriPredicate is applied to each triplet of values from the specified columns, and only rows where the TriPredicate returns {@code true} are included in the returned Dataset.
      *
      * <p><b>Usage Examples:</b></p>
@@ -11256,13 +11343,15 @@ public sealed interface Dataset permits RowDataset {
      * @param filter the TriPredicate to apply to each triplet of values from the specified columns. It takes three instances of Objects, which represent the values in the Dataset's row for the specified columns.
      * @return a new Dataset containing only the rows where the provided TriPredicate returns {@code true} for the triplet of values from the specified columns.
      * @throws IllegalArgumentException if {@code filter} is {@code null}, {@code columnNames} is {@code null}, or a selected column does not exist.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code filter} throws an unchecked exception while evaluating a row.
      */
-    Dataset filter(Tuple3<String, String, String> columnNames, TriPredicate<?, ?, ?> filter) throws IllegalArgumentException, RuntimeException;
+    Dataset filter(Tuple3<String, String, String> columnNames, TriPredicate<?, ?, ?> filter)
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Filters the rows of the Dataset based on a provided TriPredicate and the specified column names, within a limit.
-     * <br />
+     * <br>
      * The TriPredicate is applied to each triplet of values from the specified columns, and only rows where the TriPredicate returns {@code true} are included in the returned Dataset.
      * The operation stops once the number of satisfied rows reaches the specified maximum limit.
      *
@@ -11279,13 +11368,15 @@ public sealed interface Dataset permits RowDataset {
      * @return a new Dataset containing only the rows where the provided TriPredicate returns {@code true} for the triplet of values from the specified columns, up to the specified maximum limit.
      * @throws IllegalArgumentException if {@code filter} is {@code null}, {@code columnNames} is {@code null}, or a selected column does not exist,
      *         or {@code max < 0}.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code filter} throws an unchecked exception while evaluating a row.
      */
-    Dataset filter(Tuple3<String, String, String> columnNames, TriPredicate<?, ?, ?> filter, int max) throws IllegalArgumentException, RuntimeException;
+    Dataset filter(Tuple3<String, String, String> columnNames, TriPredicate<?, ?, ?> filter, int max)
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Filters the rows of the Dataset based on a provided TriPredicate and the specified column names, within a specified row index range.
-     * <br />
+     * <br>
      * The TriPredicate is applied to each triplet of values from the specified columns, and only rows where the TriPredicate returns {@code true} are included in the returned Dataset.
      * The operation is performed only on the rows within the specified index range.
      *
@@ -11303,14 +11394,15 @@ public sealed interface Dataset permits RowDataset {
      * @return a new Dataset containing only the rows where the provided TriPredicate returns {@code true} for the triplet of values from the specified columns, within the specified row index range.
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code fromRowIndex > toRowIndex}, or {@code toRowIndex > size()}.
      * @throws IllegalArgumentException if {@code filter} is {@code null}, {@code columnNames} is {@code null}, or a selected column does not exist.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code filter} throws an unchecked exception while evaluating a row.
      */
     Dataset filter(int fromRowIndex, int toRowIndex, Tuple3<String, String, String> columnNames, TriPredicate<?, ?, ?> filter)
-            throws IndexOutOfBoundsException, IllegalArgumentException, RuntimeException;
+            throws IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Filters the rows of the Dataset based on a provided TriPredicate and the specified column names, within a specified row index range and a maximum limit.
-     * <br />
+     * <br>
      * The TriPredicate is applied to each triplet of values from the specified columns, and only rows where the TriPredicate returns {@code true} are included in the returned Dataset.
      * The operation is performed only on the rows within the specified index range and stops once the number of satisfied rows reaches the specified maximum limit.
      *
@@ -11330,14 +11422,15 @@ public sealed interface Dataset permits RowDataset {
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code fromRowIndex > toRowIndex}, or {@code toRowIndex > size()}.
      * @throws IllegalArgumentException if {@code filter} is {@code null}, {@code columnNames} is {@code null}, or a selected column does not exist,
      *         or {@code max < 0}.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code filter} throws an unchecked exception while evaluating a row.
      */
     Dataset filter(int fromRowIndex, int toRowIndex, Tuple3<String, String, String> columnNames, TriPredicate<?, ?, ?> filter, int max)
-            throws IndexOutOfBoundsException, IllegalArgumentException, RuntimeException;
+            throws IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Filters the rows of the Dataset based on a provided Predicate and the specified column name.
-     * <br />
+     * <br>
      * The Predicate is applied to each value from the specified column, and only rows where the Predicate returns {@code true} are included in the returned Dataset.
      *
      * <p><b>Usage Examples:</b></p>
@@ -11350,13 +11443,14 @@ public sealed interface Dataset permits RowDataset {
      * @param filter the Predicate to apply to each value from the specified column. It takes an instance of Object, which represents the value in the Dataset's row for the specified column.
      * @return a new Dataset containing only the rows where the provided Predicate returns {@code true} for the value from the specified column.
      * @throws IllegalArgumentException if {@code filter} is {@code null}, or {@code columnName} does not exist.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code filter} throws an unchecked exception while evaluating a row.
      */
-    Dataset filter(String columnName, Predicate<?> filter) throws IllegalArgumentException, RuntimeException;
+    Dataset filter(String columnName, Predicate<?> filter) throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Filters the rows of the Dataset based on a provided Predicate and the specified column name, with a maximum limit.
-     * <br />
+     * <br>
      * The Predicate is applied to each value from the specified column, and only rows where the Predicate returns {@code true} are included in the returned Dataset.
      * The operation stops once the number of satisfied rows reaches the specified maximum limit.
      *
@@ -11371,13 +11465,14 @@ public sealed interface Dataset permits RowDataset {
      * @param max the maximum number of rows to include in the returned Dataset.
      * @return a new Dataset containing only the rows where the provided Predicate returns {@code true} for the value from the specified column, up to the specified maximum limit.
      * @throws IllegalArgumentException if {@code filter} is {@code null}, or {@code columnName} does not exist, or {@code max < 0}.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code filter} throws an unchecked exception while evaluating a row.
      */
-    Dataset filter(String columnName, Predicate<?> filter, int max) throws IllegalArgumentException, RuntimeException;
+    Dataset filter(String columnName, Predicate<?> filter, int max) throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Filters the rows of the Dataset based on a provided Predicate and the specified column name, within a given row index range.
-     * <br />
+     * <br>
      * The Predicate is applied to each value from the specified column within the given range, and only rows where the Predicate returns {@code true} are included in the returned Dataset.
      *
      * <p><b>Usage Examples:</b></p>
@@ -11393,14 +11488,15 @@ public sealed interface Dataset permits RowDataset {
      * @return a new Dataset containing only the rows within the specified range where the provided Predicate returns {@code true} for the value from the specified column.
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code fromRowIndex > toRowIndex}, or {@code toRowIndex > size()}.
      * @throws IllegalArgumentException if {@code filter} is {@code null}, or {@code columnName} does not exist.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code filter} throws an unchecked exception while evaluating a row.
      */
     Dataset filter(int fromRowIndex, int toRowIndex, String columnName, Predicate<?> filter)
-            throws IndexOutOfBoundsException, IllegalArgumentException, RuntimeException;
+            throws IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Filters the rows of the Dataset based on a provided predicate function.
-     * <br />
+     * <br>
      * The function is applied to the values of the specified column in each row.
      * Only the rows that satisfy the predicate (i.e., the function returns true) are included in the resulting Dataset.
      * The operation is performed on the rows within the specified range and until the number of rows in the resulting Dataset reaches the specified maximum limit.
@@ -11419,14 +11515,15 @@ public sealed interface Dataset permits RowDataset {
      * @return a new Dataset containing only the rows that satisfy the predicate, up to the specified maximum limit.
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code fromRowIndex > toRowIndex}, or {@code toRowIndex > size()}.
      * @throws IllegalArgumentException if {@code filter} is {@code null}, or {@code columnName} does not exist, or {@code max < 0}.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code filter} throws an unchecked exception while evaluating a row.
      */
     Dataset filter(int fromRowIndex, int toRowIndex, String columnName, Predicate<?> filter, int max)
-            throws IndexOutOfBoundsException, IllegalArgumentException, RuntimeException;
+            throws IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Filters the rows of the Dataset based on a provided predicate function.
-     * <br />
+     * <br>
      * The function is applied to the values of the specified columns in each row.
      * Only the rows that satisfy the predicate (i.e., the function returns true) are included in the resulting Dataset.
      *
@@ -11442,13 +11539,15 @@ public sealed interface Dataset permits RowDataset {
      * @return a new Dataset containing only the rows that satisfy the predicate.
      * @throws IllegalArgumentException if {@code filter} is {@code null}, or {@code columnNames} is {@code null}, is empty while this Dataset has
      *         columns, contains an unknown column name, or selects the same column more than once.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code filter} throws an unchecked exception while evaluating a row.
      */
-    Dataset filter(Collection<String> columnNames, Predicate<? super DisposableObjArray> filter) throws IllegalArgumentException, RuntimeException;
+    Dataset filter(Collection<String> columnNames, Predicate<? super DisposableObjArray> filter)
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Filters the rows of the Dataset based on a provided predicate function.
-     * <br />
+     * <br>
      * The function is applied to the values of the specified columns in each row.
      * Only the rows that satisfy the predicate (i.e., the function returns true) are included in the resulting Dataset.
      * The operation is performed until the number of rows in the resulting Dataset reaches the specified maximum limit.
@@ -11466,13 +11565,15 @@ public sealed interface Dataset permits RowDataset {
      * @return a new Dataset containing only the rows that satisfy the predicate, up to the specified maximum limit.
      * @throws IllegalArgumentException if {@code filter} is {@code null}, or {@code columnNames} is {@code null}, is empty while this Dataset has
      *         columns, contains an unknown column name, or selects the same column more than once, or {@code max < 0}.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code filter} throws an unchecked exception while evaluating a row.
      */
-    Dataset filter(Collection<String> columnNames, Predicate<? super DisposableObjArray> filter, int max) throws IllegalArgumentException, RuntimeException;
+    Dataset filter(Collection<String> columnNames, Predicate<? super DisposableObjArray> filter, int max)
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Filters the rows of the Dataset based on a provided predicate function.
-     * <br />
+     * <br>
      * The function is applied to the values of the specified columns in each row.
      * Only the rows that satisfy the predicate (i.e., the function returns true) are included in the resulting Dataset.
      * The operation is performed on a range of rows specified by the fromRowIndex and toRowIndex parameters.
@@ -11492,14 +11593,15 @@ public sealed interface Dataset permits RowDataset {
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code fromRowIndex > toRowIndex}, or {@code toRowIndex > size()}.
      * @throws IllegalArgumentException if {@code filter} is {@code null}, or {@code columnNames} is {@code null}, is empty while this Dataset has
      *         columns, contains an unknown column name, or selects the same column more than once.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code filter} throws an unchecked exception while evaluating a row.
      */
     Dataset filter(int fromRowIndex, int toRowIndex, Collection<String> columnNames, Predicate<? super DisposableObjArray> filter)
-            throws IndexOutOfBoundsException, IllegalArgumentException, RuntimeException;
+            throws IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Filters the rows of the Dataset based on the provided Predicate and the specified column names, within the given row index range and limits the number of results.
-     * <br />
+     * <br>
      * The Predicate is applied to each DisposableObjArray (which represents a row in the Dataset) from the specified columns, and only rows where the Predicate returns {@code true} are included in the returned Dataset.
      * The operation is performed only on the rows within the specified index range and stops once the number of satisfied rows reaches the specified maximum limit.
      *
@@ -11519,14 +11621,15 @@ public sealed interface Dataset permits RowDataset {
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code fromRowIndex > toRowIndex}, or {@code toRowIndex > size()}.
      * @throws IllegalArgumentException if {@code filter} is {@code null}, or {@code columnNames} is {@code null}, is empty while this Dataset has
      *         columns, contains an unknown column name, or selects the same column more than once, or {@code max < 0}.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code filter} throws an unchecked exception while evaluating a row.
      */
     Dataset filter(int fromRowIndex, int toRowIndex, Collection<String> columnNames, Predicate<? super DisposableObjArray> filter, int max)
-            throws IndexOutOfBoundsException, IllegalArgumentException, RuntimeException;
+            throws IndexOutOfBoundsException, IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Transforms the Dataset by applying a mapping function to the specified column and creating a new column with the results.
-     * <br />
+     * <br>
      * The returned Dataset contains the copied column followed by the new mapped column. The {@code fromColumnName} column itself is not included in the result unless it is also listed in {@code copyingColumnName}.
      *
      * <p><b>Usage Examples:</b></p>
@@ -11543,19 +11646,20 @@ public sealed interface Dataset permits RowDataset {
      * @return a new Dataset with the new column added and the specified column copied.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}, {@code newColumnName} is null or empty, the new name duplicates a copied
      *         column, or a source or copied column does not exist.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code mapper} throws an unchecked exception while mapping a row.
      */
     Dataset mapColumn(String fromColumnName, String newColumnName, String copyingColumnName, Function<?, ?> mapper)
-            throws IllegalArgumentException, RuntimeException;
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Transforms the Dataset by applying a mapping function to the specified column and creating a new column with the results.
-     * <br />
+     * <br>
      * The returned Dataset contains the copied columns followed by the new mapped column. The {@code fromColumnName} column itself is not included in the result unless it is also listed in {@code copyingColumnNames}.
      *
      * <p>Copied column names are snapshotted before validation and mapping. Changes to the supplied
      * name collection during a callback do not change the result schema. The mapper must not modify
-     * this Dataset.
+     * this Dataset.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -11571,19 +11675,20 @@ public sealed interface Dataset permits RowDataset {
      * @return a new Dataset with the new column added and the specified columns copied.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}, {@code newColumnName} is null or empty, the new name duplicates a copied
      *         column, or a source or copied column does not exist, or {@code copyingColumnNames} selects the same column more than once.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code mapper} throws an unchecked exception while mapping a row.
      */
     Dataset mapColumn(String fromColumnName, String newColumnName, Collection<String> copyingColumnNames, Function<?, ?> mapper)
-            throws IllegalArgumentException, RuntimeException;
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Transforms the Dataset by applying a mapping function to the specified pair of columns and creating a new column with the results.
-     * <br />
+     * <br>
      * The returned Dataset contains the copied columns followed by the new mapped column. The {@code fromColumnNames} columns themselves are not included in the result unless they are also listed in {@code copyingColumnNames}.
      *
      * <p>Copied column names are snapshotted before validation and mapping. Changes to the supplied
      * name collection during a callback do not change the result schema. The mapper must not modify
-     * this Dataset.
+     * this Dataset.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -11601,19 +11706,20 @@ public sealed interface Dataset permits RowDataset {
      * @throws IllegalArgumentException if {@code mapper} is {@code null}, {@code newColumnName} is null or empty, the new name duplicates a copied
      *         column, or a source or copied column does not exist, or {@code fromColumnNames} is {@code null}, or {@code copyingColumnNames} selects
      *         the same column more than once.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code mapper} throws an unchecked exception while mapping a row.
      */
     Dataset mapColumns(Tuple2<String, String> fromColumnNames, String newColumnName, Collection<String> copyingColumnNames, BiFunction<?, ?, ?> mapper)
-            throws IllegalArgumentException, RuntimeException;
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Transforms the Dataset by applying a mapping function to the specified columns and creating a new column with the results.
-     * <br />
+     * <br>
      * The returned Dataset contains the copied columns followed by the new mapped column. The {@code fromColumnNames} columns themselves are not included in the result unless they are also listed in {@code copyingColumnNames}.
      *
      * <p>Copied column names are snapshotted before validation and mapping. Changes to the supplied
      * name collection during a callback do not change the result schema. The mapper must not modify
-     * this Dataset.
+     * this Dataset.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -11631,19 +11737,20 @@ public sealed interface Dataset permits RowDataset {
      * @throws IllegalArgumentException if {@code mapper} is {@code null}, {@code newColumnName} is null or empty, the new name duplicates a copied
      *         column, or a source or copied column does not exist, or {@code fromColumnNames} is {@code null}, or {@code copyingColumnNames} selects
      *         the same column more than once.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code mapper} throws an unchecked exception while mapping a row.
      */
     Dataset mapColumns(Tuple3<String, String, String> fromColumnNames, String newColumnName, Collection<String> copyingColumnNames,
-            TriFunction<?, ?, ?, ?> mapper) throws IllegalArgumentException, RuntimeException;
+            TriFunction<?, ?, ?, ?> mapper) throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Transforms the Dataset by applying a mapping function to the specified columns and creating a new column with the results.
-     * <br />
+     * <br>
      * The returned Dataset contains the copied columns followed by the new mapped column. The {@code fromColumnNames} columns themselves are not included in the result unless they are also listed in {@code copyingColumnNames}.
      *
      * <p>Copied column names are snapshotted before validation and mapping. Changes to the supplied
      * name collection during a callback do not change the result schema. The mapper must not modify
-     * this Dataset.
+     * this Dataset.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -11662,14 +11769,15 @@ public sealed interface Dataset permits RowDataset {
      *         column, or a source or copied column does not exist, or {@code fromColumnNames} is {@code null}, is empty while this Dataset has
      *         columns, contains an unknown column name, or selects the same column more than once, or {@code copyingColumnNames} selects the same
      *         column more than once.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code mapper} throws an unchecked exception while mapping a row.
      */
     Dataset mapColumns(Collection<String> fromColumnNames, String newColumnName, Collection<String> copyingColumnNames,
-            Function<? super DisposableObjArray, ?> mapper) throws IllegalArgumentException, RuntimeException;
+            Function<? super DisposableObjArray, ?> mapper) throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Transforms the Dataset by applying a mapping function to the specified column and creating new rows with the results.
-     * <br />
+     * <br>
      * The returned Dataset contains the copied column followed by the new mapped column. The {@code fromColumnName} column itself is not included in the result unless it is also listed in {@code copyingColumnName}.
      *
      * <p><b>Usage Examples:</b></p>
@@ -11686,14 +11794,15 @@ public sealed interface Dataset permits RowDataset {
      * @return a new Dataset with the new rows added and the specified column copied.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}, {@code newColumnName} is null or empty, the new name duplicates a copied
      *         column, or a source or copied column does not exist.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code mapper} throws an unchecked exception while mapping a row.
      */
     Dataset flatMapColumn(String fromColumnName, String newColumnName, String copyingColumnName, Function<?, ? extends Collection<?>> mapper)
-            throws IllegalArgumentException, RuntimeException;
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Transforms the Dataset by applying a mapping function to the specified column and creating new rows with the results.
-     * <br />
+     * <br>
      * The returned Dataset contains the copied columns followed by the new mapped column. The {@code fromColumnName} column itself is not included in the result unless it is also listed in {@code copyingColumnNames}.
      *
      * <p><b>Usage Examples:</b></p>
@@ -11711,14 +11820,15 @@ public sealed interface Dataset permits RowDataset {
      * @return a new Dataset with the new rows added and the specified columns copied.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}, {@code newColumnName} is null or empty, the new name duplicates a copied
      *         column, or a source or copied column does not exist, or {@code copyingColumnNames} selects the same column more than once.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code mapper} throws an unchecked exception while mapping a row.
      */
     Dataset flatMapColumn(String fromColumnName, String newColumnName, Collection<String> copyingColumnNames, Function<?, ? extends Collection<?>> mapper)
-            throws IllegalArgumentException, RuntimeException;
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Transforms the Dataset by applying a mapping function to the specified pair of columns and creating new rows with the results.
-     * <br />
+     * <br>
      * The returned Dataset contains the copied columns followed by the new mapped column. The {@code fromColumnNames} columns themselves are not included in the result unless they are also listed in {@code copyingColumnNames}.
      *
      * <p><b>Usage Examples:</b></p>
@@ -11737,14 +11847,15 @@ public sealed interface Dataset permits RowDataset {
      * @throws IllegalArgumentException if {@code mapper} is {@code null}, {@code newColumnName} is null or empty, the new name duplicates a copied
      *         column, or a source or copied column does not exist, or {@code fromColumnNames} is {@code null}, or {@code copyingColumnNames} selects
      *         the same column more than once.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code mapper} throws an unchecked exception while mapping a row.
      */
     Dataset flatMapColumns(Tuple2<String, String> fromColumnNames, String newColumnName, Collection<String> copyingColumnNames,
-            BiFunction<?, ?, ? extends Collection<?>> mapper) throws IllegalArgumentException, RuntimeException;
+            BiFunction<?, ?, ? extends Collection<?>> mapper) throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Transforms the Dataset by applying a mapping function to the specified columns and creating new rows with the results.
-     * <br />
+     * <br>
      * The returned Dataset contains the copied columns followed by the new mapped column. The {@code fromColumnNames} columns themselves are not included in the result unless they are also listed in {@code copyingColumnNames}.
      *
      * <p><b>Usage Examples:</b></p>
@@ -11763,14 +11874,15 @@ public sealed interface Dataset permits RowDataset {
      * @throws IllegalArgumentException if {@code mapper} is {@code null}, {@code newColumnName} is null or empty, the new name duplicates a copied
      *         column, or a source or copied column does not exist, or {@code fromColumnNames} is {@code null}, or {@code copyingColumnNames} selects
      *         the same column more than once.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code mapper} throws an unchecked exception while mapping a row.
      */
     Dataset flatMapColumns(Tuple3<String, String, String> fromColumnNames, String newColumnName, Collection<String> copyingColumnNames,
-            TriFunction<?, ?, ?, ? extends Collection<?>> mapper) throws IllegalArgumentException, RuntimeException;
+            TriFunction<?, ?, ?, ? extends Collection<?>> mapper) throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Transforms the Dataset by applying a mapping function to the specified columns and creating new rows with the results.
-     * <br />
+     * <br>
      * The returned Dataset contains the copied columns followed by the new mapped column. The {@code fromColumnNames} columns themselves are not included in the result unless they are also listed in {@code copyingColumnNames}.
      *
      * <p><b>Usage Examples:</b></p>
@@ -11790,14 +11902,16 @@ public sealed interface Dataset permits RowDataset {
      *         column, or a source or copied column does not exist, or {@code fromColumnNames} is {@code null}, is empty while this Dataset has
      *         columns, contains an unknown column name, or selects the same column more than once, or {@code copyingColumnNames} selects the same
      *         column more than once.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws RuntimeException if {@code mapper} throws an unchecked exception while mapping a row.
      */
     Dataset flatMapColumns(Collection<String> fromColumnNames, String newColumnName, Collection<String> copyingColumnNames,
-            Function<? super DisposableObjArray, ? extends Collection<?>> mapper) throws IllegalArgumentException, RuntimeException;
+            Function<? super DisposableObjArray, ? extends Collection<?>> mapper)
+            throws IllegalArgumentException, ConcurrentModificationException, RuntimeException;
 
     /**
      * Performs an inner join operation between this Dataset and another Dataset based on the specified column names.
-     * <br />
+     * <br>
      * The inner join operation combines rows from two Datasets based on a related column between them.
      * Only rows that have matching values in both Datasets will be included in the resulting Dataset.
      *
@@ -11819,7 +11933,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs an inner join operation between this Dataset and another Dataset based on the specified column names.
-     * <br />
+     * <br>
      * The inner join operation combines rows from two Datasets based on related columns between them.
      * Only rows that have matching values in both Datasets will be included in the resulting Dataset.
      *
@@ -11841,7 +11955,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs an inner join operation between this Dataset and another Dataset based on the specified column names.
-     * <br />
+     * <br>
      * The inner join operation combines rows from two Datasets based on related columns between them.
      * Only rows that have matching values in both Datasets will be included in the resulting Dataset.
      * Additionally, a new column of the specified type is added to the resulting Dataset and populated with values from the right Dataset.
@@ -11872,7 +11986,9 @@ public sealed interface Dataset permits RowDataset {
      * Performs an inner join operation between this Dataset and another Dataset based on the specified column names.
      * The inner join operation combines rows from two Datasets based on related columns between them.
      * Only rows that have matching values in both Datasets will be included in the resulting Dataset.
-     * Additionally, a new column of the specified type is added to the resulting Dataset and populated with values from the right Dataset.
+     * Additionally, a new column named {@code newColumnName} is added to the resulting Dataset, holding a
+     * {@code Collection} produced by {@code collectionSupplier} containing each matching right-hand row converted
+     * to {@code newColumnType}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -11902,7 +12018,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs a left join operation between this Dataset and another Dataset based on the specified column names.
-     * <br />
+     * <br>
      * The left join operation combines rows from two Datasets based on related columns between them.
      * All rows from the left Dataset and the matched rows from the right Dataset will be included in the resulting Dataset.
      * If there is no match, the result is {@code null} on the right side.
@@ -11925,7 +12041,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs a left join operation between this Dataset and another Dataset based on the specified column names.
-     * <br />
+     * <br>
      * The left join operation combines rows from two Datasets based on related columns between them.
      * All rows from the left Dataset and the matched rows from the right Dataset will be included in the resulting Dataset.
      * If there is no match, the result is {@code null} on the right side.
@@ -11948,7 +12064,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs a left join operation between this Dataset and another Dataset based on the specified column names.
-     * <br />
+     * <br>
      * The left join operation combines rows from two Datasets based on related columns between them.
      * All rows from the left Dataset and the matched rows from the right Dataset will be included in the resulting Dataset.
      * If there is no match, the result is {@code null} on the right side.
@@ -11980,9 +12096,9 @@ public sealed interface Dataset permits RowDataset {
      * Performs a left join operation between this Dataset and another Dataset based on the specified column names.
      * The left join operation combines rows from two Datasets based on related columns between them.
      * All rows from the left Dataset and the matched rows from the right Dataset will be included in the resulting Dataset.
-     * If there is no match, the result is {@code null} on the right side.
-     * Additionally, a new column is added to the resulting Dataset, with its type specified.
-     * A custom collection supplier can be provided to control the type of collection used in the join operation.
+     * Additionally, a new column named {@code newColumnName} is added to the resulting Dataset, holding a
+     * {@code Collection} produced by {@code collectionSupplier} containing each matching right-hand row converted
+     * to {@code newColumnType} (or {@code null} for unmatched left rows).
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -12012,7 +12128,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs a right join operation between this Dataset and another Dataset based on the specified column names.
-     * <br />
+     * <br>
      * The right join operation combines rows from two Datasets based on related columns between them.
      * All rows from the right Dataset and the matched rows from the left Dataset will be included in the resulting Dataset.
      * If there is no match, the result is {@code null} on the left side.
@@ -12035,7 +12151,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs a right join operation between this Dataset and another Dataset based on the specified column names.
-     * <br />
+     * <br>
      * The right join operation combines rows from two Datasets based on related columns between them.
      * All rows from the right Dataset and the matched rows from the left Dataset will be included in the resulting Dataset.
      * If there is no match, the result is {@code null} on the left side.
@@ -12058,7 +12174,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs a right join operation between this Dataset and another Dataset based on the specified column names.
-     * <br />
+     * <br>
      * The right join operation combines rows from two Datasets based on related columns between them.
      * All rows from the right Dataset and the matched rows from the left Dataset will be included in the resulting Dataset.
      * If there is no match, the result is {@code null} on the left side.
@@ -12091,7 +12207,9 @@ public sealed interface Dataset permits RowDataset {
      * The right join operation combines rows from two Datasets based on related columns between them.
      * All rows from the right Dataset and the matched rows from the left Dataset will be included in the resulting Dataset.
      * If there is no match, the result is {@code null} on the left side.
-     * Additionally, a new column is added to the resulting Dataset, with its type specified by the user.
+     * Matching right-hand rows are grouped per distinct right join key into a {@code Collection} produced by
+     * {@code collectionSupplier} whose elements are converted to {@code newColumnType} and stored in a new column
+     * named {@code newColumnName}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -12099,10 +12217,10 @@ public sealed interface Dataset permits RowDataset {
      * Dataset right = Dataset.rows(Arrays.asList("id", "score"), new Object[][] {{1, 95}, {1, 88}, {2, 85}});
      * Dataset joined = left.rightJoin(right, N.asMap("id", "id"), "scores", Map.class, size -> new ArrayList<>(size));
      * // Three result rows. One per matching left row, each holding a List of the matching RIGHT rows:
-     * //   {1, "Alice",  [{id=1, score=95}, {id=1, score=88}]}
-     * //   {1, "Alicia", [{id=1, score=95}, {id=1, score=88}]}
+     * //   {1, "Alice",  [{score=95, id=1}, {score=88, id=1}]}
+     * //   {1, "Alicia", [{score=95, id=1}, {score=88, id=1}]}
      * // and, for the right key with no left match, a row whose left columns are null:
-     * //   {null, null,  [{id=2, score=85}]}
+     * //   {null, null,  [{score=85, id=2}]}
      * }</pre>
      *
      * @param right the other Dataset to join with.
@@ -12125,7 +12243,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs a full join operation between this Dataset and another Dataset based on the specified column names.
-     * <br />
+     * <br>
      * The full join operation combines rows from two Datasets based on related columns between them.
      * All rows from both Datasets will be included in the resulting Dataset.
      * If there is no match, the result is {@code null} on the side of the Dataset that does not have a match.
@@ -12148,7 +12266,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs a full join operation between this Dataset and another Dataset based on the specified column names.
-     * <br />
+     * <br>
      * The full join operation combines rows from two Datasets based on related columns between them.
      * All rows from both Datasets will be included in the resulting Dataset.
      * If there is no match, the result is {@code null} on the side of the Dataset that does not have a match.
@@ -12171,17 +12289,18 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs a full join operation between this Dataset and another Dataset based on the specified column names.
-     * <br />
+     * <br>
      * The full join operation combines rows from two Datasets based on related columns between them.
-     * All rows from both Datasets will be included in the resulting Dataset.
-     * If there is no match, the result is {@code null} on the side of the Dataset that does not have a match.
+     * The returned Dataset has {@code this} Dataset's columns followed by {@code newColumnName}.
+     * Unmatched left rows have {@code null} in {@code newColumnName}; unmatched right rows have {@code null} in all
+     * left columns and the converted right row in {@code newColumnName}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Dataset left = Dataset.rows(Arrays.asList("id", "name"), new Object[][] {{1, "Alice"}, {2, "Bob"}});
      * Dataset right = Dataset.rows(Arrays.asList("id", "score"), new Object[][] {{1, 95}, {3, 85}});
      * Dataset joined = left.fullJoin(right, N.asMap("id", "id"), "joinData", Map.class);
-     * // Result includes all rows from both datasets with joined data in joinData column
+     * // Result rows: {1, "Alice", {score=95, id=1}}, {2, "Bob", null}, {null, null, {score=85, id=3}}
      * }</pre>
      *
      * @param right the other Dataset to join with.
@@ -12201,15 +12320,16 @@ public sealed interface Dataset permits RowDataset {
     /**
      * Performs a full join operation between this Dataset and another Dataset based on the specified column names.
      * The full join operation combines rows from two Datasets based on related columns between them.
-     * All rows from both Datasets will be included in the resulting Dataset.
-     * If there is no match, the result is {@code null} on the side of the Dataset that does not have a match.
+     * The returned Dataset has {@code this} Dataset's columns followed by {@code newColumnName}.
+     * Unmatched left rows have {@code null} in {@code newColumnName}; each distinct unmatched right key produces a row
+     * with {@code null} in all left columns and a collection of its matching right rows in {@code newColumnName}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Dataset left = Dataset.rows(Arrays.asList("id", "name"), new Object[][] {{1, "Alice"}, {2, "Bob"}});
      * Dataset right = Dataset.rows(Arrays.asList("id", "score"), new Object[][] {{1, 95}, {1, 88}, {3, 70}});
      * Dataset joined = left.fullJoin(right, N.asMap("id", "id"), "scores", Map.class, size -> new ArrayList<>(size));
-     * // The "scores" cell of the id = 1 row holds a List with both matching right rows; ids 2 and 3 are kept with nulls
+     * // Result rows: {1, "Alice", [{score=95, id=1}, {score=88, id=1}]}, {2, "Bob", null}, {null, null, [{score=70, id=3}]}
      * }</pre>
      *
      * @param right the other Dataset to join with.
@@ -12352,7 +12472,7 @@ public sealed interface Dataset permits RowDataset {
     /**
      * Concatenates both Datasets, preserving every occurrence.
      * <p>Both operands must have the same column names; column order may differ.
-     * Output columns retain left order followed by right-only columns; missing cells are null. Inputs are not mutated.</p>
+     * Output columns retain left order. Inputs are not mutated.</p>
      *
      * @param other the non-null right operand
      * @return an independent Dataset with shallowly shared cell values
@@ -12620,11 +12740,11 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs a cartesian product operation with this Dataset and another Dataset.
-     * <br />
+     * <br>
      * The cartesian product operation combines each row from this Dataset with each row from the other Dataset.
      * The resulting Dataset will have the combined columns of both Datasets, so the two Datasets must not share any column names.
      * The total number of rows in the resulting Dataset will be the product of the number of rows in both Datasets.
-     * <br />
+     * <br>
      * For example, if this Dataset has 3 rows and the other Dataset has 2 rows, the resulting Dataset will have 6 rows (3 × 2).
      *
      * <p><b>Usage Examples:</b></p>
@@ -12659,7 +12779,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Splits this Dataset into multiple Datasets, each containing a maximum of <i>chunkSize</i> rows.
-     * <br />
+     * <br>
      * The split operation divides the Dataset into smaller Datasets, each of which contains <i>chunkSize</i> rows, except possibly for the last one, which may be smaller.
      * The resulting Datasets will have the same columns as the original Dataset.
      * The rows in the resulting Datasets will be in the same order as in the original Dataset.
@@ -12670,8 +12790,8 @@ public sealed interface Dataset permits RowDataset {
      * Stream<Dataset> parts = dataset.split(2);
      * }</pre>
      *
-     * <p>The stream is lazy: each chunk is built when it is pulled, and pulling one after a structural modification of
-     * this Dataset throws {@link java.util.ConcurrentModificationException}. Each chunk is an independent, mutable copy
+     * <p>The stream is lazy: each chunk is built when it is pulled, so this Dataset must not be structurally modified
+     * until the stream is consumed (that is not checked). Each chunk is an independent, mutable copy
      * of its rows (the cell values themselves are shared, not deep-copied), so later changes to either side are not
      * visible to the other.</p>
      *
@@ -12683,7 +12803,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Splits this Dataset into multiple Datasets, each containing a maximum of <i>chunkSize</i> rows.
-     * <br />
+     * <br>
      * The split operation divides the Dataset into smaller Datasets, each of which contains <i>chunkSize</i> rows, except possibly for the last one, which may be smaller.
      * The resulting Datasets will have the same columns as specified in the <i>columnNames</i> collection.
      * The rows in the resulting Datasets will be in the same order as in the original Dataset.
@@ -12694,8 +12814,8 @@ public sealed interface Dataset permits RowDataset {
      * Stream<Dataset> parts = dataset.split(2, Arrays.asList("id"));
      * }</pre>
      *
-     * <p>The stream is lazy: each chunk is built when it is pulled, and pulling one after a structural modification of
-     * this Dataset throws {@link java.util.ConcurrentModificationException}. Each chunk is an independent, mutable copy
+     * <p>The stream is lazy: each chunk is built when it is pulled, so this Dataset must not be structurally modified
+     * until the stream is consumed (that is not checked). Each chunk is an independent, mutable copy
      * of its rows (the cell values themselves are shared, not deep-copied), so later changes to either side are not
      * visible to the other.</p>
      *
@@ -12709,7 +12829,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Splits this Dataset into multiple Datasets, each containing a maximum of <i>chunkSize</i> rows.
-     * <br />
+     * <br>
      * The split operation divides the Dataset into smaller Datasets, each of which contains <i>chunkSize</i> rows, except possibly for the last one, which may be smaller.
      * The resulting Datasets will have the same columns as the original Dataset.
      * The rows in the resulting Datasets will be in the same order as in the original Dataset.
@@ -12731,7 +12851,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Splits this Dataset into multiple Datasets, each containing a maximum of <i>chunkSize</i> rows.
-     * <br />
+     * <br>
      * The split operation divides the Dataset into smaller Datasets, each of which contains <i>chunkSize</i> rows, except possibly for the last one, which may be smaller.
      * The resulting Datasets will have the same columns as specified in the <i>columnNames</i> collection.
      * The rows in the resulting Datasets will be in the same order as in the original Dataset.
@@ -12755,11 +12875,11 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Returns an immutable slice of this Dataset from the specified <i>fromRowIndex</i> to <i>toRowIndex</i>.
-     * <br />
+     * <br>
      * The slice operation creates a new Dataset that includes rows from the original Dataset starting from <i>fromRowIndex</i> and ending at <i>toRowIndex</i>.
      * The resulting Dataset will have the same columns as the original Dataset.
      * The rows in the resulting Dataset will be in the same order as in the original Dataset.
-     * <br />
+     * <br>
      * The returned Dataset is frozen (read-only), but it is a <i>view</i>, not a snapshot: like
      * {@link List#subList(int, int)} it is backed by this Dataset's data rather than holding an independent
      * copy. Value updates made through this Dataset are visible through the slice, and inserting, removing or reordering
@@ -12786,10 +12906,10 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Returns an immutable slice of this Dataset that includes only the columns specified in the <i>columnNames</i> collection from the original Dataset.
-     * <br />
+     * <br>
      * The resulting Dataset will have the same rows as the original Dataset, but only the columns specified in the <i>columnNames</i> collection.
      * The rows in the resulting Dataset will be in the same order as in the original Dataset.
-     * <br />
+     * <br>
      * The returned Dataset is frozen (read-only), but it is a <i>view</i>, not a snapshot: like
      * {@link List#subList(int, int)} it is backed by this Dataset's data rather than holding an independent
      * copy. Value updates made through this Dataset are visible through the slice, and inserting, removing or reordering
@@ -12817,10 +12937,10 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Returns an immutable slice of this Dataset from the specified <i>fromRowIndex</i> to <i>toRowIndex</i> and only includes the columns specified in the <i>columnNames</i> collection.
-     * <br />
-     * The resulting Dataset will have the same rows as the original Dataset, but only the columns specified in the <i>columnNames</i> collection.
+     * <br>
+     * The resulting Dataset will contain the rows from <i>fromRowIndex</i> (inclusive) to <i>toRowIndex</i> (exclusive), and only the columns specified in the <i>columnNames</i> collection.
      * The rows in the resulting Dataset will be in the same order as in the original Dataset.
-     * <br />
+     * <br>
      * The returned Dataset is frozen (read-only), but it is a <i>view</i>, not a snapshot: like
      * {@link List#subList(int, int)} it is backed by this Dataset's data rather than holding an independent
      * copy. Value updates made through this Dataset are visible through the slice, and inserting, removing or reordering
@@ -12850,7 +12970,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a new Dataset that is a copy of the current Dataset.
-     * <br />
+     * <br>
      * The rows and columns in the resulting Dataset will be in the same order as in the original Dataset.
      * The copy has independent table storage but shallowly shares cell values and property values with the original.
      * The frozen status of the copy will always be {@code false}, even if the original {@code Dataset} is frozen.
@@ -12867,7 +12987,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a new Dataset that is a copy of the current Dataset from the specified <i>fromRowIndex</i> to <i>toRowIndex</i>.
-     * <br />
+     * <br>
      * The rows and columns in the resulting Dataset will be in the same order as in the original Dataset.
      * The copy has independent table storage but shallowly shares cell values and property values with the original.
      * The frozen status of the copy will always be {@code false}, even if the original {@code Dataset} is frozen.
@@ -12887,7 +13007,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a new Dataset that is a copy of the current Dataset with only the columns specified in the <i>columnNames</i> collection.
-     * <br />
+     * <br>
      * The rows in the resulting Dataset will be in the same order as in the original Dataset.
      * The copy has independent table storage but shallowly shares cell values and property values with the original.
      * The frozen status of the copy will always be {@code false}, even if the original {@code Dataset} is frozen.
@@ -12907,7 +13027,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a new Dataset that is a copy of the current Dataset from the specified <i>fromRowIndex</i> to <i>toRowIndex</i> with only the columns specified in the <i>columnNames</i> collection.
-     * <br />
+     * <br>
      * The rows in the resulting Dataset will be in the same order as in the original Dataset.
      * The copy has independent table storage but shallowly shares cell values and property values with the original.
      * The frozen status of the copy will always be {@code false}, even if the original {@code Dataset} is frozen.
@@ -12930,7 +13050,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a deep copy of the current Dataset using Kryo serialization.
-     * <br />
+     * <br>
      * Logical rows and metadata are copied in one graph, preserving cycles and shared references within
      * the copy. Slices, including nested slices, become independent tables. Cell and metadata types must
      * be supported by Kryo; unsupported types can cause a runtime copy failure. Objects Kryo treats as
@@ -12954,7 +13074,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a deep copy of the current Dataset using Kryo serialization.
-     * <br />
+     * <br>
      * Logical rows and metadata are copied in one graph, preserving cycles and shared references within
      * the copy. Slices, including nested slices, become independent tables. Cell and metadata types must
      * be supported by Kryo; unsupported types can cause a runtime copy failure. Objects Kryo treats as
@@ -12977,7 +13097,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a BiIterator over the elements in the specified columns of the Dataset.
-     * <br />
+     * <br>
      * The BiIterator will iterate over pairs of elements, where each pair consists of an element from columnNameA and an element from columnNameB.
      *
      * <p><b>Usage Examples:</b></p>
@@ -12998,7 +13118,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a BiIterator over the elements in the specified columns of the Dataset.
-     * <br />
+     * <br>
      * The BiIterator will iterate over pairs of elements, where each pair consists of an element from columnNameA and an element from columnNameB.
      * The iteration starts from the row specified by fromRowIndex and ends at the row specified by toRowIndex.
      *
@@ -13023,7 +13143,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a TriIterator over the elements in the specified columns of the Dataset.
-     * <br />
+     * <br>
      * The TriIterator will iterate over triplets of elements, where each triplet consists of an element from columnNameA, an element from columnNameB, and an element from columnNameC.
      *
      * <p><b>Usage Examples:</b></p>
@@ -13045,7 +13165,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a TriIterator over the elements in the specified columns of the Dataset.
-     * <br />
+     * <br>
      * The TriIterator will iterate over triplets of elements, where each triplet consists of an element from columnNameA, an element from columnNameB, and an element from columnNameC.
      * The iteration starts from the row specified by fromRowIndex and ends at the row specified by toRowIndex.
      *
@@ -13072,7 +13192,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a Paginated&lt;Dataset&gt; object from the current Dataset.
-     * <br />
+     * <br>
      * The Paginated&lt;Dataset&gt; object will contain pages of Datasets, where each page has a maximum size specified by the pageSize parameter.
      *
      * <p><b>Usage Examples:</b></p>
@@ -13088,10 +13208,10 @@ public sealed interface Dataset permits RowDataset {
      *
      * <p>Each page is a frozen view (a {@linkplain #slice(int, int) slice}) of this Dataset's rows, not a copy: cell-value
      * changes to this Dataset are visible through it, and calling a mutator on a page throws
-     * {@link IllegalStateException}. Any structural modification of this Dataset invalidates the {@code Paginated}
-     * object (its methods then throw {@link java.util.ConcurrentModificationException}); a row change (adding, removing,
-     * moving or sorting rows) also invalidates the pages already returned, while a column change leaves them readable
-     * with the columns they captured. Call {@link #copy()} on a page to keep it.</p>
+     * {@link IllegalStateException}. This Dataset must not be structurally modified while the {@code Paginated} object is in use (that is
+     * not checked); a row change (adding, removing, moving or sorting rows) also invalidates the pages already returned (they
+     * throw {@link java.util.ConcurrentModificationException}), while a column change leaves them readable with the
+     * columns they captured. Call {@link #copy()} on a page to keep it.</p>
      *
      * @param pageSize the maximum number of rows each page can contain.
      * @return a Paginated&lt;Dataset&gt; object containing pages of Datasets.
@@ -13101,7 +13221,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a Paginated&lt;Dataset&gt; object from the current Dataset.
-     * <br />
+     * <br>
      * The Paginated&lt;Dataset&gt; object will contain pages of Datasets, where each page has a maximum size specified by the pageSize parameter.
      * Only the columns specified by the columnNames collection will be included in the paginated Dataset.
      *
@@ -13118,10 +13238,10 @@ public sealed interface Dataset permits RowDataset {
      *
      * <p>Each page is a frozen view (a {@linkplain #slice(int, int) slice}) of this Dataset's rows, not a copy: cell-value
      * changes to this Dataset are visible through it, and calling a mutator on a page throws
-     * {@link IllegalStateException}. Any structural modification of this Dataset invalidates the {@code Paginated}
-     * object (its methods then throw {@link java.util.ConcurrentModificationException}); a row change (adding, removing,
-     * moving or sorting rows) also invalidates the pages already returned, while a column change leaves them readable
-     * with the columns they captured. Call {@link #copy()} on a page to keep it.</p>
+     * {@link IllegalStateException}. This Dataset must not be structurally modified while the {@code Paginated} object is in use (that is
+     * not checked); a row change (adding, removing, moving or sorting rows) also invalidates the pages already returned (they
+     * throw {@link java.util.ConcurrentModificationException}), while a column change leaves them readable with the
+     * columns they captured. Call {@link #copy()} on a page to keep it.</p>
      *
      * @param columnNames the collection of column names to be included in the paginated Dataset.
      * @param pageSize the maximum number of rows each page can contain.
@@ -13133,7 +13253,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Returns a Stream with values from the specified column.
-     * <br />
+     * <br>
      * The values are read from the Dataset in the order they appear.
      *
      * <p><b>Usage Examples:</b></p>
@@ -13142,8 +13262,8 @@ public sealed interface Dataset permits RowDataset {
      * Stream<String> names = dataset.stream("name");
      * }</pre>
      *
-     * <p>The returned stream checks for dataset modifications during traversal and throws {@link java.util.ConcurrentModificationException} if it
-     * detects an invalidating change.</p>
+     * <p>This Dataset must not be structurally modified while the returned stream is traversed: that is not checked
+     * (only a slice invalidated by its parent throws {@link java.util.ConcurrentModificationException}).</p>
      *
      * @param <T> the type of the elements in the Stream.
      * @param columnName the name of the column in the Dataset to create the Stream from.
@@ -13154,7 +13274,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Returns a Stream with values from the specified column.
-     * <br />
+     * <br>
      * The Stream will contain all values from the specified column, starting from the row index specified by <i>fromRowIndex</i> and ending at the row index specified by <i>toRowIndex</i>.
      * The values are read from the Dataset in the order they appear.
      *
@@ -13164,8 +13284,8 @@ public sealed interface Dataset permits RowDataset {
      * Stream<String> names = dataset.stream(0, 2, "name");  // ["Alice", "Bob"]
      * }</pre>
      *
-     * <p>The returned stream checks for dataset modifications during traversal and throws {@link java.util.ConcurrentModificationException} if it
-     * detects an invalidating change.</p>
+     * <p>This Dataset must not be structurally modified while the returned stream is traversed: that is not checked
+     * (only a slice invalidated by its parent throws {@link java.util.ConcurrentModificationException}).</p>
      *
      * @param <T> the type of the elements in the Stream.
      * @param fromRowIndex the starting index of the row range (inclusive).
@@ -13179,7 +13299,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a Stream of objects of type {@code T} converted from rows in the Dataset.
-     * <br />
+     * <br>
      * The type of objects in the resulting Stream is determined by the provided rowType. For a bean class, a column
      * that has no matching property follows the configured policy (ignored by default); see <a href="#bean-conversion">Bean conversion</a>.
      *
@@ -13190,9 +13310,8 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * <p>Rows are constructed and populated when materialized from the returned stream. Exceptions from row construction, incompatible array
-     * elements, rejected collection or map insertions, bean-property access or cell conversion propagate during traversal. The returned stream checks
-     * for dataset modifications during traversal and throws {@link java.util.ConcurrentModificationException} if it detects an invalidating
-     * change.</p>
+     * elements, rejected collection or map insertions, bean-property access or cell conversion propagate during traversal. This Dataset must not be structurally modified while the returned stream is traversed: that is not checked
+     * (only a slice invalidated by its parent throws {@link java.util.ConcurrentModificationException}).</p>
      *
      * @param <T> the type of objects in the resulting Stream.
      * @param rowType the class of the objects in the resulting Stream. It must be one of the supported types - Object[], Collection, Map, or Bean class.
@@ -13204,7 +13323,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a Stream of objects of type {@code T} from a subset of rows in the Dataset.
-     * <br />
+     * <br>
      * The type of objects in the resulting Stream is determined by the provided rowType.
      * The subset of rows is determined by the provided fromRowIndex and toRowIndex.
      *
@@ -13215,9 +13334,8 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * <p>Rows are constructed and populated when materialized from the returned stream. Exceptions from row construction, incompatible array
-     * elements, rejected collection or map insertions, bean-property access or cell conversion propagate during traversal. The returned stream checks
-     * for dataset modifications during traversal and throws {@link java.util.ConcurrentModificationException} if it detects an invalidating
-     * change.</p>
+     * elements, rejected collection or map insertions, bean-property access or cell conversion propagate during traversal. This Dataset must not be structurally modified while the returned stream is traversed: that is not checked
+     * (only a slice invalidated by its parent throws {@link java.util.ConcurrentModificationException}).</p>
      *
      * @param <T> the type of objects in the resulting Stream.
      * @param fromRowIndex the starting index of the row range (inclusive).
@@ -13232,7 +13350,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a Stream of objects of type {@code T} from rows in the Dataset.
-     * <br />
+     * <br>
      * The type of objects in the resulting Stream is determined by the provided rowType.
      * Only the columns specified in the {@code columnNames} collection will be included in {@code rowType}.
      *
@@ -13243,9 +13361,8 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * <p>Rows are constructed and populated when materialized from the returned stream. Exceptions from row construction, incompatible array
-     * elements, rejected collection or map insertions, bean-property access or cell conversion propagate during traversal. The returned stream checks
-     * for dataset modifications during traversal and throws {@link java.util.ConcurrentModificationException} if it detects an invalidating
-     * change.</p>
+     * elements, rejected collection or map insertions, bean-property access or cell conversion propagate during traversal. This Dataset must not be structurally modified while the returned stream is traversed: that is not checked
+     * (only a slice invalidated by its parent throws {@link java.util.ConcurrentModificationException}).</p>
      *
      * @param <T> the type of objects in the resulting Stream.
      * @param columnNames the collection of column names to be included in the {@code rowType}.
@@ -13259,7 +13376,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a Stream of objects of type {@code T} from a subset of rows in the Dataset.
-     * <br />
+     * <br>
      * The type of objects in the resulting Stream is determined by the provided rowType.
      * Only the columns specified in the {@code columnNames} collection will be included in {@code rowType}.
      * The subset of rows is determined by the provided fromRowIndex and toRowIndex.
@@ -13271,9 +13388,8 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * <p>Rows are constructed and populated when materialized from the returned stream. Exceptions from row construction, incompatible array
-     * elements, rejected collection or map insertions, bean-property access or cell conversion propagate during traversal. The returned stream checks
-     * for dataset modifications during traversal and throws {@link java.util.ConcurrentModificationException} if it detects an invalidating
-     * change.</p>
+     * elements, rejected collection or map insertions, bean-property access or cell conversion propagate during traversal. This Dataset must not be structurally modified while the returned stream is traversed: that is not checked
+     * (only a slice invalidated by its parent throws {@link java.util.ConcurrentModificationException}).</p>
      *
      * @param <T> the type of objects in the resulting Stream.
      * @param fromRowIndex the starting index of the row range (inclusive).
@@ -13291,7 +13407,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a Stream of objects of type {@code T} from the Dataset.
-     * <br />
+     * <br>
      * The type of objects in the resulting Stream is determined by the provided rowSupplier function.
      * The rowSupplier function is responsible for creating new instances of {@code T} for each row in the Dataset.
      *
@@ -13304,24 +13420,28 @@ public sealed interface Dataset permits RowDataset {
      * <p>The row supplier is invoked once while this method creates the stream, including for an empty row range. Its first result is reused for the
      * first materialized row; further supplier calls occur while materializing subsequent rows. Exceptions from those later calls or from populating
      * a supplied row propagate during traversal, including invalid or undersized supplied rows, incompatible array elements, rejected collection or
-     * map insertions, and bean-property conversion failures. The returned stream checks for dataset modifications during traversal and throws {@link
-     * java.util.ConcurrentModificationException} if it detects an invalidating change.</p>
+     * map insertions, and bean-property conversion failures. This Dataset must not be structurally modified while the returned stream is traversed: that is not checked
+     * (only a slice invalidated by its parent throws {@link java.util.ConcurrentModificationException}).</p>
      *
      * @param <T> the type of objects in the resulting Stream.
-     * @param rowSupplier a function that creates a new instance of {@code T} for each row in the Dataset. Its argument is the number of
-     *            selected columns. It is called once when this method is called, even for an empty row range, to learn the row type, and
-     *            that first instance becomes the first row of the stream.
+     * @param rowSupplier a function that creates a new mutable instance of {@code T} ({@code Object[]}, mutable {@code Collection}, mutable
+     *            {@code Map}, or mutable Bean; immutable beans and Java {@code record}s cannot be populated in place — use a {@code Class}-based
+     *            overload instead) for each row in the Dataset. Its argument is the number of selected columns. It is called once when this method
+     *            is called, even for an empty row range, to learn the row type, and that first instance becomes the first row of the stream.
      * @return a Stream of objects of type T, created from the Dataset.
-     * @throws IllegalArgumentException if {@code rowSupplier} is null or its initial result is an object array shorter than the selected column
-     *         count.
+     * @throws IllegalArgumentException if {@code rowSupplier} is null or its initial result is an unsupported row type or an object array shorter than
+     *         the selected column count.
      * @throws NullPointerException if the initial invocation of {@code rowSupplier} returns null.
+     * @throws UnsupportedOperationException if the initial invocation of {@code rowSupplier} returns an immutable bean or Java {@code record}
+     *         (checked eagerly even for an empty row range).
      * @throws RuntimeException if the initial invocation of {@code rowSupplier}, performed while creating the stream, throws an unchecked exception.
      */
-    <T> Stream<T> stream(IntFunction<? extends T> rowSupplier) throws IllegalArgumentException, NullPointerException, RuntimeException;
+    <T> Stream<T> stream(IntFunction<? extends T> rowSupplier)
+            throws IllegalArgumentException, NullPointerException, UnsupportedOperationException, RuntimeException;
 
     /**
      * Creates a Stream of objects of type {@code T} from a subset of rows in the Dataset.
-     * <br />
+     * <br>
      * The type of objects in the resulting Stream is determined by the provided rowSupplier function.
      * The rowSupplier function is responsible for creating new instances of {@code T} for each row in the Dataset.
      * The subset of rows is determined by the provided fromRowIndex and toRowIndex.
@@ -13335,28 +13455,31 @@ public sealed interface Dataset permits RowDataset {
      * <p>The row supplier is invoked once while this method creates the stream, including for an empty row range. Its first result is reused for the
      * first materialized row; further supplier calls occur while materializing subsequent rows. Exceptions from those later calls or from populating
      * a supplied row propagate during traversal, including invalid or undersized supplied rows, incompatible array elements, rejected collection or
-     * map insertions, and bean-property conversion failures. The returned stream checks for dataset modifications during traversal and throws {@link
-     * java.util.ConcurrentModificationException} if it detects an invalidating change.</p>
+     * map insertions, and bean-property conversion failures. This Dataset must not be structurally modified while the returned stream is traversed: that is not checked
+     * (only a slice invalidated by its parent throws {@link java.util.ConcurrentModificationException}).</p>
      *
      * @param <T> the type of objects in the resulting Stream.
      * @param fromRowIndex the starting index of the row range (inclusive).
      * @param toRowIndex the ending index of the row range (exclusive).
-     * @param rowSupplier a function that creates a new instance of {@code T} for each row in the Dataset. Its argument is the number of
-     *            selected columns. It is called once when this method is called, even for an empty row range, to learn the row type, and
-     *            that first instance becomes the first row of the stream.
+     * @param rowSupplier a function that creates a new mutable instance of {@code T} ({@code Object[]}, mutable {@code Collection}, mutable
+     *            {@code Map}, or mutable Bean; immutable beans and Java {@code record}s cannot be populated in place — use a {@code Class}-based
+     *            overload instead) for each row in the Dataset. Its argument is the number of selected columns. It is called once when this method
+     *            is called, even for an empty row range, to learn the row type, and that first instance becomes the first row of the stream.
      * @return a Stream of objects of type T, created from the subset of rows in the Dataset.
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code fromRowIndex > toRowIndex}, or {@code toRowIndex > size()}.
-     * @throws IllegalArgumentException if {@code rowSupplier} is null or its initial result is an object array shorter than the selected column
-     *         count.
+     * @throws IllegalArgumentException if {@code rowSupplier} is null or its initial result is an unsupported row type or an object array shorter than
+     *         the selected column count.
      * @throws NullPointerException if the initial invocation of {@code rowSupplier} returns null.
+     * @throws UnsupportedOperationException if the initial invocation of {@code rowSupplier} returns an immutable bean or Java {@code record}
+     *         (checked eagerly even for an empty row range).
      * @throws RuntimeException if the initial invocation of {@code rowSupplier}, performed while creating the stream, throws an unchecked exception.
      */
     <T> Stream<T> stream(int fromRowIndex, int toRowIndex, IntFunction<? extends T> rowSupplier)
-            throws IndexOutOfBoundsException, IllegalArgumentException, NullPointerException, RuntimeException;
+            throws IndexOutOfBoundsException, IllegalArgumentException, NullPointerException, UnsupportedOperationException, RuntimeException;
 
     /**
      * Creates a Stream of objects of type {@code T} from the Dataset.
-     * <br />
+     * <br>
      * The type of objects in the resulting Stream is determined by the provided rowSupplier function.
      * Only the columns specified in the {@code columnNames} collection will be included in the instances created by rowSupplier.
      * The rowSupplier function is responsible for creating new instances of {@code T} for each row in the Dataset.
@@ -13370,27 +13493,30 @@ public sealed interface Dataset permits RowDataset {
      * <p>The row supplier is invoked once while this method creates the stream, including for an empty row range. Its first result is reused for the
      * first materialized row; further supplier calls occur while materializing subsequent rows. Exceptions from those later calls or from populating
      * a supplied row propagate during traversal, including invalid or undersized supplied rows, incompatible array elements, rejected collection or
-     * map insertions, and bean-property conversion failures. The returned stream checks for dataset modifications during traversal and throws {@link
-     * java.util.ConcurrentModificationException} if it detects an invalidating change.</p>
+     * map insertions, and bean-property conversion failures. This Dataset must not be structurally modified while the returned stream is traversed: that is not checked
+     * (only a slice invalidated by its parent throws {@link java.util.ConcurrentModificationException}).</p>
      *
      * @param <T> the type of objects in the resulting Stream.
      * @param columnNames the collection of column names to be included in the instances created by rowSupplier.
-     * @param rowSupplier a function that creates a new instance of {@code T} for each row in the Dataset. Its argument is the number of
-     *            selected columns. It is called once when this method is called, even for an empty row range, to learn the row type, and
-     *            that first instance becomes the first row of the stream.
+     * @param rowSupplier a function that creates a new mutable instance of {@code T} ({@code Object[]}, mutable {@code Collection}, mutable
+     *            {@code Map}, or mutable Bean; immutable beans and Java {@code record}s cannot be populated in place — use a {@code Class}-based
+     *            overload instead) for each row in the Dataset. Its argument is the number of selected columns. It is called once when this method
+     *            is called, even for an empty row range, to learn the row type, and that first instance becomes the first row of the stream.
      * @return a Stream of objects of type T, created from the Dataset.
-     * @throws IllegalArgumentException if {@code rowSupplier} is null or its initial result is an object array shorter than the selected column
-     *         count, or {@code columnNames} is {@code null}, is empty while this Dataset has columns, contains an unknown column name, or selects the
-     *         same column more than once.
+     * @throws IllegalArgumentException if {@code rowSupplier} is null or its initial result is an unsupported row type or an object array shorter than
+     *         the selected column count, or {@code columnNames} is {@code null}, is empty while this Dataset has columns, contains an unknown column
+     *         name, or selects the same column more than once.
      * @throws NullPointerException if the initial invocation of {@code rowSupplier} returns null.
+     * @throws UnsupportedOperationException if the initial invocation of {@code rowSupplier} returns an immutable bean or Java {@code record}
+     *         (checked eagerly even for an empty row range).
      * @throws RuntimeException if the initial invocation of {@code rowSupplier}, performed while creating the stream, throws an unchecked exception.
      */
     <T> Stream<T> stream(Collection<String> columnNames, IntFunction<? extends T> rowSupplier)
-            throws IllegalArgumentException, NullPointerException, RuntimeException;
+            throws IllegalArgumentException, NullPointerException, UnsupportedOperationException, RuntimeException;
 
     /**
      * Creates a Stream of objects of type {@code T} from a subset of rows in the Dataset.
-     * <br />
+     * <br>
      * The type of objects in the resulting Stream is determined by the provided rowSupplier function.
      * The rowSupplier function is responsible for creating new instances of {@code T} for each row in the Dataset.
      * Only the columns specified in the {@code columnNames} collection will be included in the instances created by rowSupplier.
@@ -13404,36 +13530,39 @@ public sealed interface Dataset permits RowDataset {
      * <p>The row supplier is invoked once while this method creates the stream, including for an empty row range. Its first result is reused for the
      * first materialized row; further supplier calls occur while materializing subsequent rows. Exceptions from those later calls or from populating
      * a supplied row propagate during traversal, including invalid or undersized supplied rows, incompatible array elements, rejected collection or
-     * map insertions, and bean-property conversion failures. The returned stream checks for dataset modifications during traversal and throws {@link
-     * java.util.ConcurrentModificationException} if it detects an invalidating change.</p>
+     * map insertions, and bean-property conversion failures. This Dataset must not be structurally modified while the returned stream is traversed: that is not checked
+     * (only a slice invalidated by its parent throws {@link java.util.ConcurrentModificationException}).</p>
      *
      * @param <T> the type of objects in the resulting Stream.
      * @param fromRowIndex the starting index of the row range (inclusive).
      * @param toRowIndex the ending index of the row range (exclusive).
      * @param columnNames the collection of column names to be included in the instances created by rowSupplier.
-     * @param rowSupplier a function that creates a new instance of {@code T} for each row in the Dataset. Its argument is the number of
-     *            selected columns. It is called once when this method is called, even for an empty row range, to learn the row type, and
-     *            that first instance becomes the first row of the stream.
+     * @param rowSupplier a function that creates a new mutable instance of {@code T} ({@code Object[]}, mutable {@code Collection}, mutable
+     *            {@code Map}, or mutable Bean; immutable beans and Java {@code record}s cannot be populated in place — use a {@code Class}-based
+     *            overload instead) for each row in the Dataset. Its argument is the number of selected columns. It is called once when this method
+     *            is called, even for an empty row range, to learn the row type, and that first instance becomes the first row of the stream.
      * @return a Stream of objects of type T, created from the subset of rows in the Dataset.
      * @throws IndexOutOfBoundsException if {@code fromRowIndex < 0}, {@code fromRowIndex > toRowIndex}, or {@code toRowIndex > size()}.
-     * @throws IllegalArgumentException if {@code rowSupplier} is null or its initial result is an object array shorter than the selected column
-     *         count, or {@code columnNames} is {@code null}, is empty while this Dataset has columns, contains an unknown column name, or selects the
-     *         same column more than once.
+     * @throws IllegalArgumentException if {@code rowSupplier} is null or its initial result is an unsupported row type or an object array shorter than
+     *         the selected column count, or {@code columnNames} is {@code null}, is empty while this Dataset has columns, contains an unknown column
+     *         name, or selects the same column more than once.
      * @throws NullPointerException if the initial invocation of {@code rowSupplier} returns null.
+     * @throws UnsupportedOperationException if the initial invocation of {@code rowSupplier} returns an immutable bean or Java {@code record}
+     *         (checked eagerly even for an empty row range).
      * @throws RuntimeException if the initial invocation of {@code rowSupplier}, performed while creating the stream, throws an unchecked exception.
      */
     <T> Stream<T> stream(int fromRowIndex, int toRowIndex, Collection<String> columnNames, IntFunction<? extends T> rowSupplier)
-            throws IndexOutOfBoundsException, IllegalArgumentException, NullPointerException, RuntimeException;
+            throws IndexOutOfBoundsException, IllegalArgumentException, NullPointerException, UnsupportedOperationException, RuntimeException;
 
     /**
      * Creates a Stream of objects of type {@code T} from the Dataset.
-     * <br />
+     * <br>
      * The type of objects in the resulting Stream is determined by the provided rowType.
      * The mapping between the Dataset's columns and the fields of the {@code rowType} is determined by the provided prefixAndFieldNameMap.
      *
      * <p>Bean rows are constructed and populated when materialized from the returned stream. Exceptions from bean construction, property access,
-     * missing-property handling or cell conversion propagate during traversal. The returned stream checks for dataset modifications during traversal
-     * and throws {@link java.util.ConcurrentModificationException} if it detects an invalidating change.</p>
+     * missing-property handling or cell conversion propagate during traversal. This Dataset must not be structurally modified while the returned stream is traversed: that is not checked
+     * (only a slice invalidated by its parent throws {@link java.util.ConcurrentModificationException}).</p>
      *
      * @param <T> the type of objects in the resulting Stream.
      * @param prefixAndFieldNameMap the map of prefixes and field names to be used for mapping Dataset's columns to the fields of the {@code rowType}.
@@ -13445,14 +13574,14 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a Stream of objects of type {@code T} from a subset of rows in the Dataset.
-     * <br />
+     * <br>
      * The type of objects in the resulting Stream is determined by the provided rowType.
      * The mapping between the Dataset's columns and the fields of the {@code rowType} is determined by the provided prefixAndFieldNameMap.
      * The subset of rows is determined by the provided fromRowIndex and toRowIndex.
      *
      * <p>Bean rows are constructed and populated when materialized from the returned stream. Exceptions from bean construction, property access,
-     * missing-property handling or cell conversion propagate during traversal. The returned stream checks for dataset modifications during traversal
-     * and throws {@link java.util.ConcurrentModificationException} if it detects an invalidating change.</p>
+     * missing-property handling or cell conversion propagate during traversal. This Dataset must not be structurally modified while the returned stream is traversed: that is not checked
+     * (only a slice invalidated by its parent throws {@link java.util.ConcurrentModificationException}).</p>
      *
      * @param <T> the type of objects in the resulting Stream.
      * @param fromRowIndex the starting index of the row range (inclusive).
@@ -13468,14 +13597,14 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a Stream of objects of type {@code T} converted from rows in the Dataset.
-     * <br />
+     * <br>
      * The type of objects in the resulting Stream is determined by the provided rowType.
      * The mapping between the Dataset's columns and the fields of the {@code rowType} is determined by the provided prefixAndFieldNameMap.
      * Only the columns specified in the {@code columnNames} collection will be included in the {@code rowType}.
      *
      * <p>Bean rows are constructed and populated when materialized from the returned stream. Exceptions from bean construction, property access,
-     * missing-property handling or cell conversion propagate during traversal. The returned stream checks for dataset modifications during traversal
-     * and throws {@link java.util.ConcurrentModificationException} if it detects an invalidating change.</p>
+     * missing-property handling or cell conversion propagate during traversal. This Dataset must not be structurally modified while the returned stream is traversed: that is not checked
+     * (only a slice invalidated by its parent throws {@link java.util.ConcurrentModificationException}).</p>
      *
      * @param <T> the type of objects in the resulting Stream.
      * @param columnNames the collection of column names to be included in the {@code rowType}.
@@ -13489,15 +13618,15 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a Stream of objects of type {@code T} converted from rows in the Dataset.
-     * <br />
+     * <br>
      * The type of objects in the resulting Stream is determined by the provided rowType.
      * The mapping between the Dataset's columns and the fields of the {@code rowType} is determined by the provided prefixAndFieldNameMap.
      * Only the columns specified in the {@code columnNames} collection will be included in the {@code rowType}.
      * The Stream is created for rows in the range from fromRowIndex (inclusive) to toRowIndex (exclusive).
      *
      * <p>Bean rows are constructed and populated when materialized from the returned stream. Exceptions from bean construction, property access,
-     * missing-property handling or cell conversion propagate during traversal. The returned stream checks for dataset modifications during traversal
-     * and throws {@link java.util.ConcurrentModificationException} if it detects an invalidating change.</p>
+     * missing-property handling or cell conversion propagate during traversal. This Dataset must not be structurally modified while the returned stream is traversed: that is not checked
+     * (only a slice invalidated by its parent throws {@link java.util.ConcurrentModificationException}).</p>
      *
      * @param <T> the type of objects in the resulting Stream.
      * @param fromRowIndex the starting index of the row range (inclusive).
@@ -13515,7 +13644,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a Stream of objects of type {@code T} by applying the provided rowMapper function to each row in the Dataset.
-     * <br />
+     * <br>
      * The rowMapper function takes two arguments: the index of the row and a DisposableObjArray representing the row itself.
      * The DisposableObjArray contains the values of the row.
      *
@@ -13528,8 +13657,8 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * <p>The row mapper is invoked when a row is materialized from the returned stream. Any exception from the mapper propagates during that
-     * traversal. The returned stream checks for dataset modifications during traversal and throws {@link java.util.ConcurrentModificationException}
-     * if it detects an invalidating change.</p>
+     * traversal. This Dataset must not be structurally modified while the returned stream is traversed: that is not checked
+     * (only a slice invalidated by its parent throws {@link java.util.ConcurrentModificationException}).</p>
      *
      * @param <T> the type of objects in the resulting Stream.
      * @param rowMapper a function that takes an integer and a DisposableObjArray as input and produces an object of type T.
@@ -13541,7 +13670,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a Stream of objects of type {@code T} by applying the provided rowMapper function to each row in the Dataset.
-     * <br />
+     * <br>
      * The rowMapper function takes two arguments: the index of the row and a DisposableObjArray representing the row itself.
      * The DisposableObjArray contains the values of the row.
      * The Stream is created for rows in the range from fromRowIndex (inclusive) to toRowIndex (exclusive).
@@ -13555,8 +13684,8 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * <p>The row mapper is invoked when a row is materialized from the returned stream. Any exception from the mapper propagates during that
-     * traversal. The returned stream checks for dataset modifications during traversal and throws {@link java.util.ConcurrentModificationException}
-     * if it detects an invalidating change.</p>
+     * traversal. This Dataset must not be structurally modified while the returned stream is traversed: that is not checked
+     * (only a slice invalidated by its parent throws {@link java.util.ConcurrentModificationException}).</p>
      *
      * @param <T> the type of objects in the resulting Stream.
      * @param fromRowIndex the starting index of the row range (inclusive).
@@ -13572,7 +13701,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a Stream of objects of type {@code T} by applying the provided rowMapper function to each row in the Dataset.
-     * <br />
+     * <br>
      * The rowMapper function takes two arguments: the index of the row and a DisposableObjArray representing the row itself.
      * The DisposableObjArray contains the values of the specified columns for that row.
      *
@@ -13585,8 +13714,8 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * <p>The row mapper is invoked when a row is materialized from the returned stream. Any exception from the mapper propagates during that
-     * traversal. The returned stream checks for dataset modifications during traversal and throws {@link java.util.ConcurrentModificationException}
-     * if it detects an invalidating change.</p>
+     * traversal. This Dataset must not be structurally modified while the returned stream is traversed: that is not checked
+     * (only a slice invalidated by its parent throws {@link java.util.ConcurrentModificationException}).</p>
      *
      * @param <T> the type of objects in the resulting Stream.
      * @param columnNames a collection of column names to be included in the DisposableObjArray passed to the rowMapper function.
@@ -13600,7 +13729,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a Stream of objects of type {@code T} by applying the provided rowMapper function to each row in the Dataset.
-     * <br />
+     * <br>
      * The rowMapper function takes two arguments: the index of the row and a DisposableObjArray representing the row itself.
      * The DisposableObjArray contains the values of the specified columns for that row.
      * The Stream is created for rows in the range from fromRowIndex (inclusive) to toRowIndex (exclusive).
@@ -13614,8 +13743,8 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * <p>The row mapper is invoked when a row is materialized from the returned stream. Any exception from the mapper propagates during that
-     * traversal. The returned stream checks for dataset modifications during traversal and throws {@link java.util.ConcurrentModificationException}
-     * if it detects an invalidating change.</p>
+     * traversal. This Dataset must not be structurally modified while the returned stream is traversed: that is not checked
+     * (only a slice invalidated by its parent throws {@link java.util.ConcurrentModificationException}).</p>
      *
      * @param <T> the type of objects in the resulting Stream.
      * @param fromRowIndex the starting index of the row range (inclusive).
@@ -13633,7 +13762,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a Stream of type T from the Dataset using the specified column names and a row mapper function.
-     * <br />
+     * <br>
      * The row mapper function is used to transform the values of the two columns into an instance of type T.
      *
      * <p><b>Usage Examples:</b></p>
@@ -13646,8 +13775,8 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * <p>The row mapper is invoked when a row is materialized from the returned stream. Any exception from the mapper propagates during that
-     * traversal. The returned stream checks for dataset modifications during traversal and throws {@link java.util.ConcurrentModificationException}
-     * if it detects an invalidating change.</p>
+     * traversal. This Dataset must not be structurally modified while the returned stream is traversed: that is not checked
+     * (only a slice invalidated by its parent throws {@link java.util.ConcurrentModificationException}).</p>
      *
      * @param <T> the type of the elements in the resulting Stream
      * @param columnNames a Tuple2 containing the names of the two columns to be used
@@ -13659,7 +13788,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a Stream of type T from the Dataset using the specified column names and a row mapper function.
-     * <br />
+     * <br>
      * The Stream will contain all values from the specified columns, starting from the row index specified by <i>fromRowIndex</i> and ending at the row index specified by <i>toRowIndex</i>.
      * The row mapper function is used to transform the values from the specified columns into an object of type T.
      *
@@ -13672,8 +13801,8 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * <p>The row mapper is invoked when a row is materialized from the returned stream. Any exception from the mapper propagates during that
-     * traversal. The returned stream checks for dataset modifications during traversal and throws {@link java.util.ConcurrentModificationException}
-     * if it detects an invalidating change.</p>
+     * traversal. This Dataset must not be structurally modified while the returned stream is traversed: that is not checked
+     * (only a slice invalidated by its parent throws {@link java.util.ConcurrentModificationException}).</p>
      *
      * @param <T> the type of the elements in the resulting Stream
      * @param fromRowIndex the starting index of the row range (inclusive).
@@ -13689,7 +13818,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a Stream of type T from the Dataset using the specified column names and a row mapper function.
-     * <br />
+     * <br>
      * The Stream will contain all values from the specified columns.
      * The row mapper function is used to transform the values from the specified columns into an object of type T.
      *
@@ -13703,8 +13832,8 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * <p>The row mapper is invoked when a row is materialized from the returned stream. Any exception from the mapper propagates during that
-     * traversal. The returned stream checks for dataset modifications during traversal and throws {@link java.util.ConcurrentModificationException}
-     * if it detects an invalidating change.</p>
+     * traversal. This Dataset must not be structurally modified while the returned stream is traversed: that is not checked
+     * (only a slice invalidated by its parent throws {@link java.util.ConcurrentModificationException}).</p>
      *
      * @param <T> the type of the elements in the Stream.
      * @param columnNames the names of the columns in the Dataset to create the Stream from.
@@ -13716,7 +13845,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Creates a Stream of type T from the Dataset using the specified column names and a row mapper function.
-     * <br />
+     * <br>
      * The Stream will contain all values from the specified columns, starting from the row index specified by <i>fromRowIndex</i> and ending at the row index specified by <i>toRowIndex</i>.
      * The row mapper function is used to transform the values from the specified columns into an object of type T.
      *
@@ -13729,8 +13858,8 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * <p>The row mapper is invoked when a row is materialized from the returned stream. Any exception from the mapper propagates during that
-     * traversal. The returned stream checks for dataset modifications during traversal and throws {@link java.util.ConcurrentModificationException}
-     * if it detects an invalidating change.</p>
+     * traversal. This Dataset must not be structurally modified while the returned stream is traversed: that is not checked
+     * (only a slice invalidated by its parent throws {@link java.util.ConcurrentModificationException}).</p>
      *
      * @param <T> the type of the elements in the Stream.
      * @param fromRowIndex the starting index of the row range (inclusive).
@@ -13746,7 +13875,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Applies the provided function to this Dataset and returns the result.
-     * <br />
+     * <br>
      * This method is useful for performing complex operations on the Dataset that are not covered by the existing methods.
      *
      * <p><b>Usage Examples:</b></p>
@@ -13766,7 +13895,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Applies the provided function to this Dataset if it is not empty and returns the result wrapped in an Optional.
-     * <br />
+     * <br>
      * This method is useful for performing complex operations on the Dataset that are not covered by the existing methods.
      * If the Dataset is empty, it returns an empty Optional.
      *
@@ -13781,15 +13910,16 @@ public sealed interface Dataset permits RowDataset {
      * @param function the function to apply to the Dataset. This function should take a Dataset as input and return a result of type R.
      * @return an Optional containing the result of applying the provided function to the Dataset, or an empty Optional if the Dataset is empty.
      * @throws IllegalArgumentException if {@code function} is {@code null}.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws E if {@code function} throws an exception when invoked for this nonempty Dataset.
      * @throws NullPointerException if {@code function} returns {@code null} for this nonempty Dataset.
      */
     <R, E extends Exception> Optional<R> applyIfNotEmpty(Throwables.Function<? super Dataset, ? extends R, E> function)
-            throws IllegalArgumentException, E, NullPointerException;
+            throws IllegalArgumentException, ConcurrentModificationException, E, NullPointerException;
 
     /**
      * Performs the provided action on this Dataset.
-     * <br />
+     * <br>
      * This method is useful for performing operations on the Dataset that do not return a result.
      *
      * <p><b>Usage Examples:</b></p>
@@ -13807,7 +13937,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Performs the provided action on this Dataset if it is not empty.
-     * <br />
+     * <br>
      * This method is useful for performing operations on the Dataset that do not return a result.
      * If the Dataset is empty, it does nothing and returns an instance of OrElse.
      *
@@ -13821,13 +13951,15 @@ public sealed interface Dataset permits RowDataset {
      * @param action the action to be performed on the Dataset. This action should take a Dataset as input.
      * @return an instance of OrElse, which can be used to perform an alternative action if the Dataset is empty.
      * @throws IllegalArgumentException if {@code action} is {@code null}.
+     * @throws ConcurrentModificationException if this Dataset is an invalidated slice
      * @throws E if {@code action} throws an exception when invoked for this nonempty Dataset.
      */
-    <E extends Exception> OrElse acceptIfNotEmpty(Throwables.Consumer<? super Dataset, E> action) throws IllegalArgumentException, E;
+    <E extends Exception> OrElse acceptIfNotEmpty(Throwables.Consumer<? super Dataset, E> action)
+            throws IllegalArgumentException, ConcurrentModificationException, E;
 
     /**
      * Freezes the Dataset to prevent further modification through its mutating API.
-     * <br />
+     * <br>
      * This method is useful when you want to ensure the Dataset remains constant after a certain point in your program.
      * This is a shallow operational guard: it does not make stored objects immutable, copy
      * externally supplied backing collections, or by itself make the Dataset thread-safe.
@@ -13856,7 +13988,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Clears the Dataset.
-     * <br />
+     * <br>
      * This method removes all rows from the Dataset, leaving it empty; the column structure (column names) is preserved.
      *
      * <p><b>Usage Examples:</b></p>
@@ -13881,16 +14013,17 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * @return {@code true} if the Dataset is empty, {@code false} otherwise.
+     * @throws ConcurrentModificationException if this Dataset is a slice invalidated by a structural row change in its parent
      */
     boolean isEmpty();
 
     /**
      * Trims the size of the Dataset to its current size.
-     * <br />
+     * <br>
      * A frozen Dataset can be trimmed too because trimming doesn't change elements held in the Dataset.
      * This method can be used to minimize the memory footprint of the Dataset by releasing any unused
      * capacity in the underlying data structures.
-     * <br />
+     * <br>
      * This operation does not modify the content or structure of the Dataset, only optimizes its
      * internal storage allocation. It is safe to call on both mutable and frozen Datasets.
      *
@@ -13920,6 +14053,7 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * @return the number of rows in the Dataset.
+     * @throws ConcurrentModificationException if this Dataset is a slice invalidated by a structural row change in its parent
      * @see #rowCount()
      */
     int size();
@@ -13936,6 +14070,7 @@ public sealed interface Dataset permits RowDataset {
      * }</pre>
      *
      * @return the number of rows in the Dataset
+     * @throws ConcurrentModificationException if this Dataset is a slice invalidated by a structural row change in its parent
      * @see #size()
      * @see #columnCount()
      */
@@ -13945,7 +14080,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Retrieves the properties of the Dataset as a Map.
-     * <br />
+     * <br>
      * The keys of the Map are the property names and the values are the property values.
      * The returned Map is a read-only <i>view</i> of the current properties map: modifying it throws
      * {@code UnsupportedOperationException}. Because it is a view, the entries {@link #append(Dataset)},
@@ -13955,7 +14090,7 @@ public sealed interface Dataset permits RowDataset {
      * the old contents: {@link #setProperties(Map)}, and the first {@code append}/{@code prepend}/{@code merge}
      * that gives properties to a Dataset which had none (the empty view stays empty). Call this method again
      * afterwards to observe the new properties. An empty Map is returned when no property has been set.
-     * <br />
+     * <br>
      * See <a href="#properties-propagation">Properties propagation</a> for which derived Datasets inherit these
      * properties.
      *
@@ -13973,7 +14108,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Sets the properties of the Dataset.
-     * <br />
+     * <br>
      * All existing properties will be replaced by the new ones.
      *
      * <p><b>Usage Examples:</b></p>
@@ -14005,7 +14140,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Prints the content of the Dataset to the standard output.
-     * <br />
+     * <br>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -14030,7 +14165,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Prints the content of the Dataset to the standard output.
-     * <br />
+     * <br>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -14056,7 +14191,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Prints a portion of the Dataset to the standard output.
-     * <br />
+     * <br>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -14075,7 +14210,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Prints a portion of the Dataset to the standard output.
-     * <br />
+     * <br>
      * Only the specified columns and rows will be printed.
      *
      * <p><b>Usage Examples:</b></p>
@@ -14097,7 +14232,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Prints the Dataset to the provided Appendable.
-     * <br />
+     * <br>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -14117,7 +14252,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Prints a portion of the Dataset to the provided Appendable.
-     * <br />
+     * <br>
      * Only the specified columns and rows will be printed to the output.
      *
      * <p><b>Usage Examples:</b></p>
@@ -14144,7 +14279,7 @@ public sealed interface Dataset permits RowDataset {
 
     /**
      * Prints a portion of the Dataset to the provided Appendable with a custom prefix.
-     * <br />
+     * <br>
      * Only the specified columns and rows will be printed to the output, with each line prefixed by the given prefix string.
      *
      * <p><b>Usage Examples:</b></p>

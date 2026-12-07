@@ -26,16 +26,16 @@ import java.util.Map;
  * factory methods for creating immutable entries. Once created, neither the key nor the
  * value can be changed. Attempts to call {@link #setValue(Object)} will throw
  * {@link UnsupportedOperationException}. The key and value references may themselves refer to
- * mutable objects; this class does not make defensive copies of them.
+ * mutable objects; this class does not make defensive copies of them.</p>
  *
- * <p>ImmutableEntry is useful when you need to:
+ * <p>ImmutableEntry is useful when you need to:</p>
  * <ul>
  *   <li>Return entries from methods without worrying about external modification</li>
  *   <li>Store entries in collections while ensuring they remain unchanged</li>
  *   <li>Create temporary key-value pairs for processing</li>
  * </ul>
  *
- * <p>This class is serializable if both the key and value are serializable.
+ * <p>This class is serializable if both the key and value are serializable.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -103,8 +103,9 @@ public final class ImmutableEntry<K, V> extends AbstractMap.SimpleImmutableEntry
      * The key and value are captured at the moment this method is called; subsequent changes to
      * the source entry's value (if it is a mutable entry) do not affect the returned copy.
      *
-     * <p>If the provided entry contains a {@code null} key or value, the returned
-     * {@code ImmutableEntry} will also contain {@code null} for those fields.
+     * <p>If the provided entry is already an {@code ImmutableEntry}, it is returned directly.
+     * If the provided entry contains a {@code null} key or value, the returned
+     * {@code ImmutableEntry} will also contain {@code null} for those fields.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -122,11 +123,17 @@ public final class ImmutableEntry<K, V> extends AbstractMap.SimpleImmutableEntry
      * @param <K> the type of the key
      * @param <V> the type of the value
      * @param entry the entry whose key and value are to be copied; must not be {@code null}
-     * @return a new {@code ImmutableEntry} with the same key and value as the provided entry
+     * @return the same instance if {@code entry} is already an {@code ImmutableEntry}, otherwise a
+     *         new {@code ImmutableEntry} with the same key and value as the provided entry
      * @throws IllegalArgumentException if {@code entry} is {@code null}
      */
+    @SuppressWarnings("unchecked")
     public static <K, V> ImmutableEntry<K, V> copyOf(final Map.Entry<? extends K, ? extends V> entry) throws IllegalArgumentException {
         N.checkArgNotNull(entry, cs.entry);
+
+        if (entry instanceof ImmutableEntry) {
+            return (ImmutableEntry<K, V>) entry;
+        }
 
         return new ImmutableEntry<>(entry.getKey(), entry.getValue());
     }
@@ -136,7 +143,7 @@ public final class ImmutableEntry<K, V> extends AbstractMap.SimpleImmutableEntry
      * Attempting to call this method will always throw an {@link UnsupportedOperationException}.
      *
      * <p>The immutability of this entry ensures that once created, the key-value
-     * pair remains constant throughout its lifetime.
+     * pair remains constant throughout its lifetime.</p>
      *
      * @param v the new value (ignored; this entry is immutable)
      * @return never returns normally

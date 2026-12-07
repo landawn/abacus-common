@@ -17,8 +17,9 @@ package com.landawn.abacus.guava.hash;
 import java.security.Key;
 import java.security.MessageDigest;
 import java.util.ArrayList;
-import java.util.Arrays;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Objects;
 import java.util.zip.Adler32;
 import java.util.zip.CRC32;
 import java.util.zip.Checksum;
@@ -208,7 +209,7 @@ public final class Hashing {
      * @see #murmur3_32(int)
      */
     public static HashFunction murmur3_32() { //NOSONAR
-        return Hash_Holder.MURMUR3_32_FIXED;
+        return Murmur3_32_Fixed_Holder.INSTANCE;
     }
 
     /**
@@ -245,7 +246,7 @@ public final class Hashing {
      * @see #murmur3_128(int)
      */
     public static HashFunction murmur3_128() { //NOSONAR
-        return Hash_Holder.MURMUR3_128;
+        return Murmur3_128_Holder.INSTANCE;
     }
 
     /**
@@ -265,7 +266,7 @@ public final class Hashing {
      * @see #sipHash24(long, long)
      */
     public static HashFunction sipHash24() {
-        return Hash_Holder.SIP_HASH_24;
+        return SipHash24_Holder.INSTANCE;
     }
 
     /**
@@ -309,7 +310,7 @@ public final class Hashing {
      */
     @Deprecated
     public static HashFunction md5() {
-        return Hash_Holder.MD5;
+        return Md5Holder.INSTANCE;
     }
 
     /**
@@ -331,7 +332,7 @@ public final class Hashing {
      */
     @Deprecated
     public static HashFunction sha1() {
-        return Hash_Holder.SHA_1;
+        return Sha1Holder.INSTANCE;
     }
 
     /**
@@ -351,7 +352,7 @@ public final class Hashing {
      * @return a hash function implementing SHA-256
      */
     public static HashFunction sha256() {
-        return Hash_Holder.SHA_256;
+        return Sha256Holder.INSTANCE;
     }
 
     /**
@@ -370,7 +371,7 @@ public final class Hashing {
      * @return a hash function implementing SHA-384
      */
     public static HashFunction sha384() {
-        return Hash_Holder.SHA_384;
+        return Sha384Holder.INSTANCE;
     }
 
     /**
@@ -389,7 +390,7 @@ public final class Hashing {
      * @return a hash function implementing SHA-512
      */
     public static HashFunction sha512() {
-        return Hash_Holder.SHA_512;
+        return Sha512Holder.INSTANCE;
     }
 
     /**
@@ -581,7 +582,7 @@ public final class Hashing {
      * @return a hash function implementing CRC32C
      */
     public static HashFunction crc32c() {
-        return Hash_Holder.CRC_32_C;
+        return Crc32cHolder.INSTANCE;
     }
 
     /**
@@ -603,7 +604,7 @@ public final class Hashing {
      * @return a hash function implementing CRC-32
      */
     public static HashFunction crc32() {
-        return Hash_Holder.CRC_32;
+        return Crc32Holder.INSTANCE;
     }
 
     /**
@@ -625,7 +626,7 @@ public final class Hashing {
      * @return a hash function implementing Adler-32
      */
     public static HashFunction adler32() {
-        return Hash_Holder.ADLER_32;
+        return Adler32Holder.INSTANCE;
     }
 
     /**
@@ -652,7 +653,7 @@ public final class Hashing {
      * @return a hash function implementing FarmHash Fingerprint64
      */
     public static HashFunction farmHashFingerprint64() {
-        return Hash_Holder.FARM_HASH_FINGERPRINT_64;
+        return FarmHashFingerprint64Holder.INSTANCE;
     }
 
     /**
@@ -681,8 +682,8 @@ public final class Hashing {
      * @param first the first hash function
      * @param second the second hash function
      * @return a hash function that concatenates the results of the two input functions
-     * @throws IllegalArgumentException if either function is {@code null} or is not a {@code HashFunction} obtained
-     *         from the factory methods of this class.
+     * @throws IllegalArgumentException if either function is {@code null}, is not a {@code HashFunction} obtained
+     *         from the factory methods of this class, or if the combined bit length exceeds {@link Integer#MAX_VALUE}.
      * @see #concatenating(Iterable)
      */
     public static HashFunction concatenating(final HashFunction first, final HashFunction second) throws IllegalArgumentException {
@@ -707,8 +708,8 @@ public final class Hashing {
      * @param second the second hash function
      * @param third the third hash function
      * @return a hash function that concatenates the results of the three input functions
-     * @throws IllegalArgumentException if any function is {@code null} or is not a {@code HashFunction} obtained
-     *         from the factory methods of this class.
+     * @throws IllegalArgumentException if any function is {@code null}, is not a {@code HashFunction} obtained
+     *         from the factory methods of this class, or if the combined bit length exceeds {@link Integer#MAX_VALUE}.
      * @see #concatenating(Iterable)
      */
     public static HashFunction concatenating(final HashFunction first, final HashFunction second, final HashFunction third) throws IllegalArgumentException {
@@ -742,14 +743,26 @@ public final class Hashing {
      * @return a hash function that concatenates the results of all input functions
      * @throws NullPointerException if {@code hashFunctions} itself is {@code null} (a {@code null} element is an
      *         {@code IllegalArgumentException}, see below)
-     * @throws IllegalArgumentException if {@code hashFunctions} is empty, or if any element is {@code null} or is not
-     *         a {@code HashFunction} obtained from the factory methods of this class.
+     * @throws IllegalArgumentException if {@code hashFunctions} is empty, if any element is {@code null} or is not
+     *         a {@code HashFunction} obtained from the factory methods of this class, or if the sum of bit lengths
+     *         exceeds {@link Integer#MAX_VALUE}.
      */
     public static HashFunction concatenating(final Iterable<HashFunction> hashFunctions) throws NullPointerException, IllegalArgumentException {
         final List<com.google.common.hash.HashFunction> guavaHashFunctions = new ArrayList<>();
+        long totalBits = 0L;
+        boolean hasByteHashFunction = false;
+        boolean allPerChar = true;
 
         for (final HashFunction hashFunction : hashFunctions) {
             if (hashFunction instanceof GuavaHashFunction guavaHashFunction) {
+                totalBits += guavaHashFunction.gHashFunction.bits();
+
+                if (totalBits > Integer.MAX_VALUE) {
+                    throw new IllegalArgumentException("Combined bit length exceeds Integer.MAX_VALUE: " + totalBits);
+                }
+
+                hasByteHashFunction |= guavaHashFunction.bulkUnencodedChars;
+                allPerChar &= guavaHashFunction.perCharArrays;
                 guavaHashFunctions.add(guavaHashFunction.gHashFunction);
             } else {
                 throw new IllegalArgumentException("Unsupported HashFunction implementation: "
@@ -757,7 +770,15 @@ public final class Hashing {
             }
         }
 
-        return GuavaHashFunction.wrap(com.google.common.hash.Hashing.concatenating(guavaHashFunctions));
+        final com.google.common.hash.HashFunction concatenated = com.google.common.hash.Hashing.concatenating(guavaHashFunctions);
+
+        if (hasByteHashFunction) {
+            return GuavaHashFunction.wrapByteHashFunction(concatenated);
+        } else if (allPerChar) {
+            return GuavaHashFunction.wrapPerCharHashFunction(concatenated);
+        }
+
+        return GuavaHashFunction.wrap(concatenated);
     }
 
     /**
@@ -781,7 +802,7 @@ public final class Hashing {
      * @see #combineOrdered(Iterable)
      */
     public static HashCode combineOrdered(final HashCode first, final HashCode second) throws NullPointerException, IllegalArgumentException {
-        return combineOrdered(Arrays.asList(first, second));
+        return combineOrdered(List.of(first, second));
     }
 
     /**
@@ -806,7 +827,7 @@ public final class Hashing {
      */
     public static HashCode combineOrdered(final HashCode first, final HashCode second, final HashCode third)
             throws NullPointerException, IllegalArgumentException {
-        return combineOrdered(Arrays.asList(first, second, third));
+        return combineOrdered(List.of(first, second, third));
     }
 
     /**
@@ -828,14 +849,14 @@ public final class Hashing {
      * HashCode combined = Hashing.combineOrdered(hashes);
      * }</pre>
      *
-     * @param hashCodes an iterable of hash codes to combine
+     * @param hashCodes an iterable of hash codes to combine, traversed once
      * @return a hash code combining all input hash codes in order
      * @throws NullPointerException if {@code hashCodes} or any of its elements is {@code null}
      * @throws IllegalArgumentException if {@code hashCodes} is empty or if the hash codes do not all have the same
      *         bit length.
      */
     public static HashCode combineOrdered(final Iterable<HashCode> hashCodes) throws NullPointerException, IllegalArgumentException {
-        return com.google.common.hash.Hashing.combineOrdered(hashCodes);
+        return combine(hashCodes, true);
     }
 
     /**
@@ -858,7 +879,7 @@ public final class Hashing {
      * @see #combineUnordered(Iterable)
      */
     public static HashCode combineUnordered(final HashCode first, final HashCode second) throws NullPointerException, IllegalArgumentException {
-        return combineUnordered(Arrays.asList(first, second));
+        return combineUnordered(List.of(first, second));
     }
 
     /**
@@ -883,7 +904,7 @@ public final class Hashing {
      */
     public static HashCode combineUnordered(final HashCode first, final HashCode second, final HashCode third)
             throws NullPointerException, IllegalArgumentException {
-        return combineUnordered(Arrays.asList(first, second, third));
+        return combineUnordered(List.of(first, second, third));
     }
 
     /**
@@ -906,14 +927,45 @@ public final class Hashing {
      * HashCode setHash = Hashing.combineUnordered(hashes);
      * }</pre>
      *
-     * @param hashCodes an iterable of hash codes to combine
+     * @param hashCodes an iterable of hash codes to combine, traversed once
      * @return a hash code combining all input hash codes without regard to order
      * @throws NullPointerException if {@code hashCodes} or any of its elements is {@code null}
      * @throws IllegalArgumentException if {@code hashCodes} is empty or if the hash codes do not all have the same
      *         bit length.
      */
     public static HashCode combineUnordered(final Iterable<HashCode> hashCodes) throws NullPointerException, IllegalArgumentException {
-        return com.google.common.hash.Hashing.combineUnordered(hashCodes);
+        return combine(hashCodes, false);
+    }
+
+    private static HashCode combine(final Iterable<HashCode> hashCodes, final boolean ordered) {
+        final Iterator<HashCode> iter = hashCodes.iterator();
+        N.checkArgument(iter.hasNext(), "Must be at least 1 hash code to combine.");
+
+        // The first hash contributes its bytes unchanged to both Guava combinations. Seed the result
+        // directly so even an iterable backed by a single cursor includes its first element.
+        final HashCode first = Objects.requireNonNull(iter.next());
+        if (!iter.hasNext()) {
+            return first;
+        }
+
+        final byte[] result = first.asBytes();
+        final byte[] nextBytes = new byte[result.length];
+        do {
+            final HashCode next = iter.next();
+            N.checkArgument(next.bits() == first.bits(), "All hashcodes must have the same bit length.");
+            next.writeBytesTo(nextBytes, 0, nextBytes.length);
+            if (ordered) {
+                for (int i = 0; i < result.length; i++) {
+                    result[i] = (byte) ((result[i] * 37) ^ nextBytes[i]);
+                }
+            } else {
+                for (int i = 0; i < result.length; i++) {
+                    result[i] += nextBytes[i];
+                }
+            }
+        } while (iter.hasNext());
+
+        return HashCode.fromBytes(result);
     }
 
     /**
@@ -981,30 +1033,55 @@ public final class Hashing {
         return com.google.common.hash.Hashing.consistentHash(input, buckets);
     }
 
-    private static final class Hash_Holder { //NOSONAR
-        static final HashFunction MURMUR3_32_FIXED = GuavaHashFunction.wrapPerCharHashFunction(com.google.common.hash.Hashing.murmur3_32_fixed());
-        static final HashFunction MURMUR3_128 = GuavaHashFunction.wrap(com.google.common.hash.Hashing.murmur3_128());
+    // Separate lazy holders mirror Guava's isolation so an unavailable deprecated MessageDigest
+    // (e.g. MD5/SHA-1 under FIPS) never breaks unrelated hash functions or triggers eager JCA init.
+    private static final class Murmur3_32_Fixed_Holder { //NOSONAR
+        static final HashFunction INSTANCE = GuavaHashFunction.wrapPerCharHashFunction(com.google.common.hash.Hashing.murmur3_32_fixed());
+    }
 
-        static final HashFunction SIP_HASH_24 = GuavaHashFunction.wrap(com.google.common.hash.Hashing.sipHash24());
+    private static final class Murmur3_128_Holder { //NOSONAR
+        static final HashFunction INSTANCE = GuavaHashFunction.wrap(com.google.common.hash.Hashing.murmur3_128());
+    }
 
+    private static final class SipHash24_Holder { //NOSONAR
+        static final HashFunction INSTANCE = GuavaHashFunction.wrap(com.google.common.hash.Hashing.sipHash24());
+    }
+
+    private static final class Md5Holder {
         @SuppressWarnings("deprecation")
-        static final HashFunction MD5 = GuavaHashFunction.wrapByteHashFunction(com.google.common.hash.Hashing.md5());
+        static final HashFunction INSTANCE = GuavaHashFunction.wrapByteHashFunction(com.google.common.hash.Hashing.md5());
+    }
 
+    private static final class Sha1Holder {
         @SuppressWarnings("deprecation")
-        static final HashFunction SHA_1 = GuavaHashFunction.wrapByteHashFunction(com.google.common.hash.Hashing.sha1());
-        static final HashFunction SHA_256 = GuavaHashFunction.wrapByteHashFunction(com.google.common.hash.Hashing.sha256());
-        static final HashFunction SHA_384 = GuavaHashFunction.wrapByteHashFunction(com.google.common.hash.Hashing.sha384());
-        static final HashFunction SHA_512 = GuavaHashFunction.wrapByteHashFunction(com.google.common.hash.Hashing.sha512());
+        static final HashFunction INSTANCE = GuavaHashFunction.wrapByteHashFunction(com.google.common.hash.Hashing.sha1());
+    }
 
-        static final HashFunction CRC_32_C = GuavaHashFunction.wrapByteHashFunction(com.google.common.hash.Hashing.crc32c());
-        static final HashFunction CRC_32 = GuavaHashFunction.wrapByteHashFunction(com.google.common.hash.Hashing.crc32());
+    private static final class Sha256Holder {
+        static final HashFunction INSTANCE = GuavaHashFunction.wrapByteHashFunction(com.google.common.hash.Hashing.sha256());
+    }
 
-        static final HashFunction ADLER_32 = GuavaHashFunction.wrapByteHashFunction(com.google.common.hash.Hashing.adler32());
+    private static final class Sha384Holder {
+        static final HashFunction INSTANCE = GuavaHashFunction.wrapByteHashFunction(com.google.common.hash.Hashing.sha384());
+    }
 
-        static final HashFunction FARM_HASH_FINGERPRINT_64 = GuavaHashFunction.wrap(com.google.common.hash.Hashing.farmHashFingerprint64());
+    private static final class Sha512Holder {
+        static final HashFunction INSTANCE = GuavaHashFunction.wrapByteHashFunction(com.google.common.hash.Hashing.sha512());
+    }
 
-        private Hash_Holder() {
-            // Utility class - prevent instantiation
-        }
+    private static final class Crc32cHolder {
+        static final HashFunction INSTANCE = GuavaHashFunction.wrapByteHashFunction(com.google.common.hash.Hashing.crc32c());
+    }
+
+    private static final class Crc32Holder {
+        static final HashFunction INSTANCE = GuavaHashFunction.wrapByteHashFunction(com.google.common.hash.Hashing.crc32());
+    }
+
+    private static final class Adler32Holder {
+        static final HashFunction INSTANCE = GuavaHashFunction.wrapByteHashFunction(com.google.common.hash.Hashing.adler32());
+    }
+
+    private static final class FarmHashFingerprint64Holder {
+        static final HashFunction INSTANCE = GuavaHashFunction.wrap(com.google.common.hash.Hashing.farmHashFingerprint64());
     }
 }

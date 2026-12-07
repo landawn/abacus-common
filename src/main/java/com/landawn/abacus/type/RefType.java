@@ -14,16 +14,21 @@
 
 package com.landawn.abacus.type;
 
+import java.io.IOException;
 import java.sql.CallableStatement;
 import java.sql.PreparedStatement;
 import java.sql.Ref;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.Objects;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.exception.UncheckedSQLException;
+import com.landawn.abacus.parser.JsonXmlSerConfig;
+import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.cs;
 
 /**
  * Type handler for {@link Ref} objects and their driver-specific implementations.
@@ -46,7 +51,7 @@ import com.landawn.abacus.util.N;
  * <ul>
  *   <li>This type is NOT serializable (isSerializable() returns false)</li>
  *   <li>stringOf() formats the referenced object; valueOf(String) throws UnsupportedOperationException</li>
- *   <li>valueOf(Object) returns an object that already is a Ref unchanged, maps null to null, and rejects
+ *   <li>valueOf(Object) returns an object that already is an instance of {@link #javaType()} unchanged, maps null to null, and rejects
  *       everything else without touching it</li>
  *   <li>Ref objects are typically obtained from database queries and represent references to structured types</li>
  * </ul>
@@ -100,9 +105,11 @@ public class RefType extends AbstractType<Ref> {
      * The class is retained as metadata; the handler name remains {@code "Ref"}.
      *
      * @param targetClass the Ref interface or implementation class managed by this handler
+     * @throws IllegalArgumentException if {@code targetClass} is {@code null}
      */
     RefType(final Class<? extends Ref> targetClass) {
         super(REF);
+        N.checkArgNotNull(targetClass, cs.targetClass);
         this.clazz = (Class<Ref>) targetClass;
     }
 
@@ -207,23 +214,24 @@ public class RefType extends AbstractType<Ref> {
     }
 
     /**
-     * Returns {@code obj} unchanged if it already is a {@link Ref}; otherwise the conversion is not supported.
+     * Returns {@code obj} unchanged if it already is an instance of the {@link Ref} class handled by this type;
+     * otherwise the conversion is not supported.
      * Unlike the inherited default, this method never serializes the value: {@code AbstractType.valueOf(Object)}
      * renders {@code obj} with the handler registered for its own runtime class and feeds that text to
      * {@link #valueOf(String)}, which always throws - so the caller's locator would be read for nothing.
      *
      * @param obj the object to convert; may be {@code null}
-     * @return the same {@link Ref} instance if {@code obj} is a {@link Ref}, or {@code null} if {@code obj} is
+     * @return the same {@link Ref} instance if {@code obj} is an instance of {@link #javaType()}, or {@code null} if {@code obj} is
      *         {@code null}
-     * @throws UnsupportedOperationException if {@code obj} is non-null and not a {@link Ref}
+     * @throws UnsupportedOperationException if {@code obj} is non-null and not an instance of {@link #javaType()}
      */
     @MayReturnNull
     @Override
     public Ref valueOf(final Object obj) throws UnsupportedOperationException {
         if (obj == null) {
             return null; // NOSONAR
-        } else if (obj instanceof Ref value) {
-            return value;
+        } else if (clazz.isInstance(obj)) {
+            return clazz.cast(obj);
         }
 
         throw new UnsupportedOperationException("Ref cannot be created from " + obj.getClass().getName());
@@ -297,7 +305,7 @@ public class RefType extends AbstractType<Ref> {
      *
      * @param statement the PreparedStatement to set the parameter on
      * @param columnIndex the 1-based index of the parameter to set
-     * @param x the Ref value to set as the parameter
+     * @param x the Ref value to set as the parameter; may be {@code null}
      * @throws NullPointerException if {@code statement} is null when the JDBC operation is invoked
      * @throws SQLException if a database access error occurs or the parameter index is invalid
      */
@@ -325,7 +333,7 @@ public class RefType extends AbstractType<Ref> {
      *
      * @param statement the CallableStatement to set the parameter on
      * @param parameterName the name of the parameter to set
-     * @param x the Ref value to set as the parameter
+     * @param x the Ref value to set as the parameter; may be {@code null}
      * @throws NullPointerException if {@code statement} is null when the JDBC operation is invoked
      * @throws SQLException if a database access error occurs or the parameter name is not found
      */
@@ -334,5 +342,74 @@ public class RefType extends AbstractType<Ref> {
         // stmt.setRef(parameterName, x);
 
         statement.setObject(parameterName, x);
+    }
+
+    /**
+     * Appends the formatted representation of a {@link Ref} to the given {@link Appendable}.
+     * Validates that {@code appendable} is non-null before dereferencing {@code x} via {@link #stringOf(Ref)},
+     * so {@link Ref#getObject()} is not invoked when {@code appendable} is {@code null}.
+     * Appends {@code "null"} when {@code x} is {@code null} or {@link #stringOf(Ref)} returns {@code null}.
+     *
+     * @param appendable the destination to append to; must not be {@code null}
+     * @param x the Ref value to format and append; may be {@code null}
+     * @throws NullPointerException if {@code appendable} is {@code null}
+     * @throws IOException if writing to {@code appendable} fails
+     * @throws UncheckedSQLException if reading the referenced object via {@link Ref#getObject()} fails
+     * @throws ParsingException if a nested value inside the referenced object cannot be formatted
+     * @throws UnsupportedOperationException if the referenced object itself cannot be formatted (for example a {@link java.sql.Blob})
+     */
+    @Override
+    public void appendTo(final Appendable appendable, final Ref x) throws NullPointerException, IOException {
+        Objects.requireNonNull(appendable);
+
+        if (x == null) {
+            appendable.append(NULL_STRING);
+        } else {
+            appendable.append(stringOf(x));
+        }
+    }
+
+    /**
+     * Writes the formatted representation of a {@link Ref} to the given {@link CharacterWriter}.
+     * Validates that {@code writer} is non-null before dereferencing {@code x} via {@link #stringOf(Ref)},
+     * and resolves {@link #stringOf(Ref)} before emitting any opening quotation character so failures do not leave
+     * a dangling quote in {@code writer}.
+     * Writes unquoted {@code null} when {@code x} is {@code null} or {@link #stringOf(Ref)} returns {@code null}
+     * (even when {@code config} specifies a string quotation). Otherwise writes the formatted text, enclosed in
+     * {@code config.getStringQuotation()} when non-zero. Because {@link #isSerializable()} returns {@code false},
+     * the written text cannot reconstruct the database reference.
+     *
+     * @param writer the destination writer; must not be {@code null}
+     * @param x the Ref value to format and write; may be {@code null}
+     * @param config the serialization configuration specifying optional string quotation; may be {@code null}
+     * @throws NullPointerException if {@code writer} is {@code null}
+     * @throws IOException if writing to {@code writer} fails
+     * @throws UncheckedSQLException if reading the referenced object via {@link Ref#getObject()} fails
+     * @throws ParsingException if a nested value inside the referenced object cannot be formatted
+     * @throws UnsupportedOperationException if the referenced object itself cannot be formatted (for example a {@link java.sql.Blob})
+     */
+    @Override
+    public void serializeTo(final CharacterWriter writer, final Ref x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
+        Objects.requireNonNull(writer);
+
+        if (x == null) {
+            writer.write(NULL_CHAR_ARRAY);
+        } else {
+            final String str = stringOf(x);
+
+            if (str == null) {
+                writer.write(NULL_CHAR_ARRAY);
+            } else {
+                final char ch = config == null ? 0 : config.getStringQuotation();
+
+                if (ch == 0) {
+                    Utils.writeStringContent(writer, str, ch);
+                } else {
+                    writer.write(ch);
+                    Utils.writeStringContent(writer, str, ch);
+                    writer.write(ch);
+                }
+            }
+        }
     }
 }

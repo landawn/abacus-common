@@ -38,6 +38,7 @@ import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.parser.JsonDeserConfig;
 import com.landawn.abacus.util.ClassUtil;
+import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.SK;
 import com.landawn.abacus.util.Strings;
 
@@ -156,6 +157,16 @@ public class GuavaMultimapType<K, V, T extends Multimap<K, V>> extends AbstractT
     }
 
     /**
+     * Indicates whether this handler represents an immutable Guava multimap type.
+     *
+     * @return {@code true} if {@link #javaType()} is assignable to {@link ImmutableMultimap}, {@code false} otherwise
+     */
+    @Override
+    public boolean isImmutable() {
+        return ImmutableMultimap.class.isAssignableFrom(typeClass);
+    }
+
+    /**
      * Serializes a multimap to its JSON string representation.
      * The multimap is serialized as a JSON object where each key maps to a collection of values,
      * using the multimap's {@code asMap()} view (e.g., {@code {"colors": [1, 2], "sizes": [10]}}).
@@ -177,6 +188,8 @@ public class GuavaMultimapType<K, V, T extends Multimap<K, V>> extends AbstractT
     public String stringOf(final T x) throws RuntimeException {
         if (x == null) {
             return null;
+        } else if (x.isEmpty()) {
+            return "{}";
         }
 
         final Map<K, Collection<V>> map = x.asMap();
@@ -208,17 +221,23 @@ public class GuavaMultimapType<K, V, T extends Multimap<K, V>> extends AbstractT
      * @throws ParsingException if {@code str} is not blank and is not a well-formed JSON object text
      * @throws IllegalArgumentException if the target is a custom multimap class with no no-arg or {@code (int, int)} constructor
      *         and no public static {@code create()} or {@code create(int, int)} factory returning it
-     * @throws NullPointerException if a JSON array contains {@code null} and the target multimap rejects {@code null}
-     *         values (the immutable multimaps and {@link TreeMultimap})
+     * @throws NullPointerException if a JSON entry has a {@code null} key or a JSON array contains {@code null} and the target
+     *         multimap rejects {@code null} keys or values (the immutable multimaps and {@link TreeMultimap})
+     * @throws ClassCastException if a sorted multimap target ({@link TreeMultimap}, {@link SortedSetMultimap}) receives keys or
+     *         values that are not mutually comparable
      * @throws RuntimeException if a selected type handler cannot convert a parsed value, or constructing the target value fails.
      * @see #valueOf(Object)
      * @see #stringOf(Multimap)
      */
     @MayReturnNull
     @Override
-    public T valueOf(final String str) throws ParsingException, IllegalArgumentException, NullPointerException, RuntimeException {
-        if (Strings.isEmpty(str) || Strings.isBlank(str)) {
+    public T valueOf(final String str) throws ParsingException, IllegalArgumentException, NullPointerException, ClassCastException, RuntimeException {
+        if (Strings.isBlank(str)) {
             return null; // NOSONAR
+        }
+
+        if ("{}".equals(str) && ImmutableMultimap.class.isAssignableFrom(typeClass)) {
+            return ImmutableSetMultimap.class.isAssignableFrom(typeClass) ? (T) ImmutableSetMultimap.of() : (T) ImmutableListMultimap.of();
         }
 
         // jdc targets a LinkedHashMap (see the constructor), so the entries below are in document order.
@@ -235,7 +254,7 @@ public class GuavaMultimapType<K, V, T extends Multimap<K, V>> extends AbstractT
                 final ImmutableSetMultimap.Builder<K, V> builder = ImmutableSetMultimap.builder();
 
                 for (final Map.Entry<K, Collection<V>> entry : map.entrySet()) {
-                    if (entry.getValue() != null) {
+                    if (N.notEmpty(entry.getValue())) {
                         builder.putAll(entry.getKey(), entry.getValue());
                     }
                 }
@@ -246,7 +265,7 @@ public class GuavaMultimapType<K, V, T extends Multimap<K, V>> extends AbstractT
                 final ImmutableListMultimap.Builder<K, V> builder = ImmutableListMultimap.builder();
 
                 for (final Map.Entry<K, Collection<V>> entry : map.entrySet()) {
-                    if (entry.getValue() != null) {
+                    if (N.notEmpty(entry.getValue())) {
                         builder.putAll(entry.getKey(), entry.getValue());
                     }
                 }
@@ -256,7 +275,7 @@ public class GuavaMultimapType<K, V, T extends Multimap<K, V>> extends AbstractT
         }
 
         int keyCount = 0;
-        int valueCount = 0;
+        long valueCount = 0;
 
         for (final Collection<V> values : map.values()) {
             if (values != null) {
@@ -265,11 +284,12 @@ public class GuavaMultimapType<K, V, T extends Multimap<K, V>> extends AbstractT
             }
         }
 
-        final T multimap = newInstance(map.size(), keyCount == 0 ? 0 : valueCount / keyCount);
+        final int avgValueSize = keyCount == 0 ? 0 : (int) Math.min(Integer.MAX_VALUE, valueCount / keyCount);
+        final T multimap = newInstance(map.size(), avgValueSize);
 
         for (final Map.Entry<K, Collection<V>> entry : map.entrySet()) {
-            // A null value ({"k": null}) drops the key, like the abacus ListMultimap/SetMultimap handlers do.
-            if (entry.getValue() != null) {
+            // A null or empty value ({"k": null}, {"k": []}) drops the key, like the abacus ListMultimap/SetMultimap handlers do.
+            if (N.notEmpty(entry.getValue())) {
                 multimap.putAll(entry.getKey(), entry.getValue());
             }
         }
@@ -318,45 +338,62 @@ public class GuavaMultimapType<K, V, T extends Multimap<K, V>> extends AbstractT
      * @throws IllegalArgumentException if no suitable constructor or factory method is found.
      */
     private T newInstance(int keySize, final int avgValueSize) throws IllegalArgumentException {
-        if (ArrayListMultimap.class.isAssignableFrom(typeClass) || ImmutableListMultimap.class.isAssignableFrom(typeClass) //
-                || Multimap.class.equals(typeClass) || ImmutableMultimap.class.equals(typeClass)
-                || (Modifier.isAbstract(typeClass.getModifiers()) && ListMultimap.class.isAssignableFrom(typeClass))) {
+        final boolean isAbstract = Modifier.isAbstract(typeClass.getModifiers());
+
+        if (ArrayListMultimap.class.isAssignableFrom(typeClass) || Multimap.class.equals(typeClass)
+                || (isAbstract && ListMultimap.class.isAssignableFrom(typeClass) && typeClass.isAssignableFrom(ArrayListMultimap.class))) {
             return (T) ArrayListMultimap.create(keySize, avgValueSize);
         } else if (LinkedListMultimap.class.isAssignableFrom(typeClass)) {
             return (T) LinkedListMultimap.create(keySize);
         } else if (TreeMultimap.class.isAssignableFrom(typeClass)
-                || (Modifier.isAbstract(typeClass.getModifiers()) && SortedSetMultimap.class.isAssignableFrom(typeClass))) {
+                || (isAbstract && SortedSetMultimap.class.isAssignableFrom(typeClass) && typeClass.isAssignableFrom(TreeMultimap.class))) {
             return (T) TreeMultimap.create();
-        } else if (HashMultimap.class.isAssignableFrom(typeClass) || ImmutableSetMultimap.class.isAssignableFrom(typeClass)
-                || (Modifier.isAbstract(typeClass.getModifiers()) && SetMultimap.class.isAssignableFrom(typeClass))) {
+        } else if (HashMultimap.class.isAssignableFrom(typeClass)
+                || (isAbstract && SetMultimap.class.isAssignableFrom(typeClass) && typeClass.isAssignableFrom(HashMultimap.class))) {
             return (T) HashMultimap.create(keySize, avgValueSize);
         } else if (LinkedHashMultimap.class.isAssignableFrom(typeClass)) {
             return (T) LinkedHashMultimap.create(keySize, avgValueSize);
         } else {
-            Constructor<T> constructor = ClassUtil.getDeclaredConstructor(typeClass);
+            // Prefer public constructors first (for concrete types), then Guava-idiomatic public static create(...)
+            // factories (which also support abstract custom subtypes), and finally non-public declared constructors.
+            final Constructor<T> noArgCtor = isAbstract ? null : ClassUtil.getDeclaredConstructor(typeClass);
 
-            if (constructor != null) {
-                return ClassUtil.invokeConstructor(constructor);
-            } else {
-                constructor = ClassUtil.getDeclaredConstructor(typeClass, int.class, int.class);
+            if (noArgCtor != null && Modifier.isPublic(noArgCtor.getModifiers())) {
+                ClassUtil.setAccessibleQuietly(noArgCtor, true);
+                return ClassUtil.invokeConstructor(noArgCtor);
+            }
 
-                if (constructor != null) {
-                    return ClassUtil.invokeConstructor(constructor, keySize, avgValueSize);
-                } else {
-                    Method method = ClassUtil.getDeclaredMethod(typeClass, "create");
+            final Constructor<T> sizedCtor = isAbstract ? null : ClassUtil.getDeclaredConstructor(typeClass, int.class, int.class);
 
-                    if (method != null && Modifier.isStatic(method.getModifiers()) && Modifier.isPublic(method.getModifiers())
-                            && typeClass.isAssignableFrom(method.getReturnType())) {
-                        return ClassUtil.invokeMethod(method);
-                    } else {
-                        method = ClassUtil.getDeclaredMethod(typeClass, "create", int.class, int.class);
+            if (sizedCtor != null && Modifier.isPublic(sizedCtor.getModifiers())) {
+                ClassUtil.setAccessibleQuietly(sizedCtor, true);
+                return ClassUtil.invokeConstructor(sizedCtor, keySize, avgValueSize);
+            }
 
-                        if (method != null && Modifier.isStatic(method.getModifiers()) && Modifier.isPublic(method.getModifiers())
-                                && typeClass.isAssignableFrom(method.getReturnType())) {
-                            return ClassUtil.invokeMethod(method, keySize, avgValueSize);
-                        }
-                    }
-                }
+            Method method = ClassUtil.getDeclaredMethod(typeClass, "create");
+
+            if (method != null && Modifier.isStatic(method.getModifiers()) && Modifier.isPublic(method.getModifiers())
+                    && typeClass.isAssignableFrom(method.getReturnType())) {
+                ClassUtil.setAccessibleQuietly(method, true);
+                return ClassUtil.invokeMethod(method);
+            }
+
+            method = ClassUtil.getDeclaredMethod(typeClass, "create", int.class, int.class);
+
+            if (method != null && Modifier.isStatic(method.getModifiers()) && Modifier.isPublic(method.getModifiers())
+                    && typeClass.isAssignableFrom(method.getReturnType())) {
+                ClassUtil.setAccessibleQuietly(method, true);
+                return ClassUtil.invokeMethod(method, keySize, avgValueSize);
+            }
+
+            if (noArgCtor != null) {
+                ClassUtil.setAccessibleQuietly(noArgCtor, true);
+                return ClassUtil.invokeConstructor(noArgCtor);
+            }
+
+            if (sizedCtor != null) {
+                ClassUtil.setAccessibleQuietly(sizedCtor, true);
+                return ClassUtil.invokeConstructor(sizedCtor, keySize, avgValueSize);
             }
 
             throw new IllegalArgumentException("Unsupported Multimap type: " + typeClass.getName() + ". No constructor or static factory method found.");

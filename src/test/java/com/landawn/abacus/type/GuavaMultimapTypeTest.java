@@ -280,4 +280,40 @@ public class GuavaMultimapTypeTest extends TestBase {
         org.junit.jupiter.api.Assertions.assertThrows(NullPointerException.class,
                 () -> TypeFactory.getType("com.google.common.collect.ImmutableListMultimap<String, Integer>").valueOf("{\"a\": [null]}"));
     }
+
+    public abstract static class AbstractCustomListMultimap<K, V> extends com.google.common.collect.ForwardingListMultimap<K, V> {
+        protected AbstractCustomListMultimap() {
+        }
+    }
+
+    public abstract static class AbstractFactoryMultimap<K, V> extends com.google.common.collect.ForwardingMultimap<K, V> {
+        private static final class Impl<K, V> extends AbstractFactoryMultimap<K, V> {
+            private final Multimap<K, V> delegate = ArrayListMultimap.create();
+
+            @Override
+            protected Multimap<K, V> delegate() {
+                return delegate;
+            }
+        }
+
+        public static <K, V> AbstractFactoryMultimap<K, V> create() {
+            return new Impl<>();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testNullKeyWithEmptyListDroppedAndAbstractSubclassHandling() {
+        final Type<Multimap<String, Integer>> immutableList = TypeFactory.getType("com.google.common.collect.ImmutableListMultimap<String, Integer>");
+        assertTrue(immutableList.valueOf("{null: []}").isEmpty());
+
+        final GuavaMultimapType<String, Integer, AbstractCustomListMultimap<String, Integer>> uninstantiable = new GuavaMultimapType<>(
+                (Class<AbstractCustomListMultimap<String, Integer>>) (Class<?>) AbstractCustomListMultimap.class, "String", "Integer");
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> uninstantiable.valueOf("{\"a\": [1]}"));
+
+        final GuavaMultimapType<String, Integer, AbstractFactoryMultimap<String, Integer>> withFactory = new GuavaMultimapType<>(
+                (Class<AbstractFactoryMultimap<String, Integer>>) (Class<?>) AbstractFactoryMultimap.class, "String", "Integer");
+        final AbstractFactoryMultimap<String, Integer> created = withFactory.valueOf("{\"a\": [1, 2]}");
+        assertEquals(java.util.Arrays.asList(1, 2), new java.util.ArrayList<>(created.get("a")));
+    }
 }

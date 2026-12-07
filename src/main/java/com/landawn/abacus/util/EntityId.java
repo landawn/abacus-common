@@ -117,7 +117,7 @@ public interface EntityId {
      * EntityId orderLineId = EntityId.of("OrderLine", "orderId", 1000, "lineNumber", 1);
      * }</pre>
      *
-     * @param entityName the name of the entity
+     * @param entityName the name of the entity; if {@code null}, an empty entity name is used
      * @param propName1 the first property name
      * @param propValue1 the first property value
      * @param propName2 the second property name
@@ -171,7 +171,7 @@ public interface EntityId {
      * );
      * }</pre>
      *
-     * @param entityName the name of the entity
+     * @param entityName the name of the entity; if {@code null}, an empty entity name is used
      * @param propName1 the first property name
      * @param propValue1 the first property value
      * @param propName2 the second property name
@@ -191,7 +191,7 @@ public interface EntityId {
     /**
      * Creates an EntityId from a map of property names to values.
      * The entity name is taken from the parent portion of the <i>first</i> property name in the map's iteration
-     * order - an empty entity name when that name has no dot, or begins with one. Only names canonical against
+     * order - an empty entity name when that name has no dot, or has only a leading dot (no dot after index 0). Only names canonical against
      * that entity name are shortened to their simple form; a dotted name belonging to a different parent is kept
      * verbatim. Pass an ordered map, or use {@link #create(String, Map)}, when the entity name matters.
      *
@@ -256,7 +256,7 @@ public interface EntityId {
      * @param entity the entity object to extract ID from; must not be {@code null}
      * @return a new EntityId instance
      * @throws IllegalArgumentException if {@code entity} is {@code null}, if the entity's class is not a bean class
-     *         (it has no property getter/setter method or public field), or if no ID property is defined in the entity class.
+     *         (see {@link Beans#isBeanClass(Class)}), or if no ID property is defined in the entity class.
      * @throws RuntimeException if entity metadata or an ID property cannot be read; reflection and getter failures are propagated as unchecked exceptions
      */
     static EntityId create(final Object entity) throws IllegalArgumentException, RuntimeException {
@@ -283,7 +283,7 @@ public interface EntityId {
      * @param idPropNames the collection of property names to use as ID
      * @return a new EntityId instance
      * @throws IllegalArgumentException if {@code entity} is {@code null}, if {@code idPropNames} is {@code null} or
-     *         empty, if the entity's class is not a bean class (it has no property getter/setter method or public field),
+     *         empty, if the entity's class is not a bean class (see {@link Beans#isBeanClass(Class)}),
      *         if {@code idPropNames} contains {@code null}, or if a named property does not exist on the entity type
      * @throws RuntimeException if entity metadata or an ID property cannot be read; reflection and getter failures are propagated as unchecked exceptions
      */
@@ -363,9 +363,10 @@ public interface EntityId {
 
     /**
      * Gets the value of a property and converts it to the specified type.
-     * If the property is absent or its value is {@code null}, the target type's
-     * default value is returned: {@code 0} for primitive types such as {@code int.class},
-     * {@code false} for {@code boolean.class}, and {@code null} for reference types
+     * If the property is absent or its value is {@code null}, the target type's default value
+     * is returned: {@code 0} for primitive types such as {@code int.class}, {@code false} for
+     * {@code boolean.class}, an empty container for optional/holder types such as {@code Optional.class},
+     * {@code Nullable.class}, or {@code Holder.class}, and {@code null} for other reference types
      * including wrapper types such as {@code Integer.class}.
      *
      * <p><b>Usage Examples:</b></p>
@@ -377,8 +378,8 @@ public interface EntityId {
      * @param <T> the target type
      * @param propName the property name
      * @param targetType the class to convert the value to
-     * @return the property value converted to the target type, or the target type's
-     *         default value (which is {@code null} for reference types) if the property
+     * @return the property value converted to the target type, or the target type's default value
+     *         (typically {@code null} for non-container reference types) if the property
      *         is absent or its value is {@code null}
      * @throws IllegalArgumentException if {@code propName} or {@code targetType} is {@code null}.
      * @throws RuntimeException if the stored value cannot be converted to the requested type; the concrete exception depends on the selected converter
@@ -491,7 +492,7 @@ public interface EntityId {
      *     .build();
      * }</pre>
      *
-     * @param entityName the name of the entity
+     * @param entityName the name of the entity; if {@code null}, an empty entity name is used
      * @return a new EntityIdBuilder instance
      */
     static EntityIdBuilder builder(final String entityName) {

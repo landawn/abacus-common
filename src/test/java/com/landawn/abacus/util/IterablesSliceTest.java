@@ -268,4 +268,35 @@ public class IterablesSliceTest extends IterablesTestSupport {
         assertEquals("[a, null]", CommonUtil.slice(set, 0, 2).toString());
     }
 
+    @Test
+    public void testSliceNonListCollectionComputesSizeOnce() {
+        final int[] sizeCalls = { 0 };
+        final Collection<String> counting = new java.util.AbstractCollection<>() {
+            private final List<String> backing = Arrays.asList("a", "b", "c", "d");
+
+            @Override
+            public Iterator<String> iterator() {
+                return backing.iterator();
+            }
+
+            @Override
+            public boolean isEmpty() {
+                return backing.isEmpty(); // O(1), as for ConcurrentLinkedQueue: not counted
+            }
+
+            @Override
+            public int size() {
+                sizeCalls[0]++;
+                return backing.size();
+            }
+        };
+
+        final ImmutableCollection<String> slice = N.slice(counting, 1, 3);
+        assertEquals(1, sizeCalls[0], "N.slice validates once and must not have the Slice constructor recompute size()");
+        assertEquals(Arrays.asList("b", "c"), new ArrayList<>(slice));
+
+        sizeCalls[0] = 0;
+        assertThrows(IndexOutOfBoundsException.class, () -> N.slice(counting, 1, 5));
+        assertEquals(1, sizeCalls[0]);
+    }
 }

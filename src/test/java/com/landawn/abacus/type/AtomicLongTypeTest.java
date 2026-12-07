@@ -152,4 +152,18 @@ public class AtomicLongTypeTest extends TestBase {
         org.junit.jupiter.api.Assertions.assertThrows(NumberFormatException.class, () -> type.valueOf("1.5"));
         org.junit.jupiter.api.Assertions.assertThrows(ArithmeticException.class, () -> type.valueOf("9223372036854775808"));
     }
+
+    @Test
+    public void testValueOfObjectDirectConversions() {
+        final Type<java.util.concurrent.atomic.AtomicLong> type = Type.of(java.util.concurrent.atomic.AtomicLong.class);
+        org.junit.jupiter.api.Assertions.assertNull(type.valueOf((Object) null));
+        final java.util.concurrent.atomic.AtomicLong src = new java.util.concurrent.atomic.AtomicLong(99L);
+        final java.util.concurrent.atomic.AtomicLong copy = type.valueOf((Object) src);
+        org.junit.jupiter.api.Assertions.assertNotSame(src, copy);
+        org.junit.jupiter.api.Assertions.assertEquals(99L, copy.get());
+        org.junit.jupiter.api.Assertions.assertEquals(123L, type.valueOf((Object) 123L).get());
+        org.junit.jupiter.api.Assertions.assertEquals(45L, type.valueOf((Object) 45).get());
+        org.junit.jupiter.api.Assertions.assertEquals(-12L, type.valueOf((Object) (short) -12).get());
+        org.junit.jupiter.api.Assertions.assertEquals(7L, type.valueOf((Object) (byte) 7).get());
+    }
 }

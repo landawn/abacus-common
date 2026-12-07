@@ -3,6 +3,7 @@ package com.landawn.abacus.util;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.Test;
@@ -173,5 +174,20 @@ public class MutableIntTest extends TestBase {
         assertEquals("-100", MutableInt.of(-100).toString());
         assertEquals(String.valueOf(Integer.MAX_VALUE), MutableInt.of(Integer.MAX_VALUE).toString());
         assertEquals(String.valueOf(Integer.MIN_VALUE), MutableInt.of(Integer.MIN_VALUE).toString());
+    }
+
+    @Test
+    public void testSetIfNullExceptionAndNarrowingConversions() {
+        assertEquals((byte) 200, MutableInt.of(200).byteValue());
+        assertEquals((short) 70000, MutableInt.of(70000).shortValue());
+
+        final MutableInt num = MutableInt.of(10);
+        assertThrows(IllegalArgumentException.class, () -> num.setIf(null, 20));
+        assertEquals(10, num.value());
+        assertThrows(IllegalStateException.class, () -> num.setIf(v -> {
+            throw new IllegalStateException("boom");
+        }, 20));
+        assertEquals(10, num.value());
+        assertThrows(NullPointerException.class, () -> num.compareTo(null));
     }
 }

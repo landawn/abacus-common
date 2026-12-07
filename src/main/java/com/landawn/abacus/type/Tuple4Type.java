@@ -45,11 +45,17 @@ public class Tuple4Type<T1, T2, T3, T4> extends AbstractTupleType<Tuple4<T1, T2,
      * @param t4TypeName the name of the fourth element type
      * @throws IllegalArgumentException if a supplied type name is {@code null}, blank, or structurally invalid.
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     Tuple4Type(final String t1TypeName, final String t2TypeName, final String t3TypeName, final String t4TypeName) throws IllegalArgumentException {
-        super(getTypeName(t1TypeName, t2TypeName, t3TypeName, t4TypeName, false), getTypeName(t1TypeName, t2TypeName, t3TypeName, t4TypeName, true),
-                (Class) Tuple4.class,
-                List.of(TypeFactory.getType(t1TypeName), TypeFactory.getType(t2TypeName), TypeFactory.getType(t3TypeName), TypeFactory.getType(t4TypeName)));
+        this(TypeFactory.getType(t1TypeName), TypeFactory.getType(t2TypeName), TypeFactory.getType(t3TypeName), TypeFactory.getType(t4TypeName));
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private Tuple4Type(final Type<T1> t1Type, final Type<T2> t2Type, final Type<T3> t3Type, final Type<T4> t4Type) {
+        super(ClassUtil.getCanonicalClassName(Tuple4.class) + SK.LESS_THAN + t1Type.name() + SK.COMMA_SPACE + t2Type.name() + SK.COMMA_SPACE + t3Type.name()
+                + SK.COMMA_SPACE + t4Type.name() + SK.GREATER_THAN,
+                ClassUtil.getSimpleClassName(Tuple4.class) + SK.LESS_THAN + t1Type.declaringName() + SK.COMMA_SPACE + t2Type.declaringName() + SK.COMMA_SPACE
+                        + t3Type.declaringName() + SK.COMMA_SPACE + t4Type.declaringName() + SK.GREATER_THAN,
+                (Class) Tuple4.class, List.of(t1Type, t2Type, t3Type, t4Type));
     }
 
     /**
@@ -74,8 +80,8 @@ public class Tuple4Type<T1, T2, T3, T4> extends AbstractTupleType<Tuple4<T1, T2,
      * @param t2TypeName the type name of the second element
      * @param t3TypeName the type name of the third element
      * @param t4TypeName the type name of the fourth element
-     * @param isDeclaringName if {@code true}, returns the declaring name (simple class names);
-     *                        if {@code false}, returns the full canonical name
+     * @param isDeclaringName if {@code true}, formats {@code Tuple4<t1Type.declaringName(), ...>};
+     *                        if {@code false}, formats {@code com.landawn.abacus.util.Tuple.Tuple4<t1Type.name(), ...>}
      * @return the formatted type name string
      * @throws IllegalArgumentException if a supplied type name is {@code null}, blank, or structurally invalid.
      */

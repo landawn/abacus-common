@@ -17,10 +17,12 @@ package com.landawn.abacus.http;
 import java.io.ByteArrayInputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.Charset;
+import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.EnumMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -28,6 +30,7 @@ import java.util.Map;
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.type.Type;
+import com.landawn.abacus.util.InternalUtil;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.URLEncodedUtil;
 import com.landawn.abacus.util.cs;
@@ -160,8 +163,9 @@ public class HttpResponse {
      * String url = response.requestUrl();  // e.g. "http://localhost:18080/users"
      * }</pre>
      *
-     * @return The request URL as a string
+     * @return The request URL as a string, or {@code null} if none was supplied
      */
+    @MayReturnNull
     public String requestUrl() {
         return requestUrl;
     }
@@ -233,8 +237,9 @@ public class HttpResponse {
      * String message = response.message();  // e.g. "OK" for status 200, "Not Found" for 404
      * }</pre>
      *
-     * @return The status message
+     * @return The status message, or {@code null} if none was supplied (for example on HTTP/2 responses)
      */
+    @MayReturnNull
     public String message() {
         return message;
     }
@@ -291,6 +296,10 @@ public class HttpResponse {
      *       {@link N#convert(Object, Class)} is attempted before falling through to the JSON parser, except for
      *       array and {@link java.util.Collection} targets, which always go to the JSON parser (as {@link HttpClient}
      *       does), so a JSON array body served as {@code text/plain} still yields its elements.</li>
+     *   <li>{@code Object.class} with an unknown/{@code NONE} content format - a body whose text (ignoring surrounding
+     *       whitespace) starts with <code>{</code> or {@code [} and is well-formed JSON is parsed into a
+     *       {@link java.util.Map} or {@link java.util.List}; any other body (plain text, a JSON scalar such as
+     *       {@code 123}, malformed JSON, or an empty body) is returned unchanged as the decoded {@code String}.</li>
      * </ul>
      *
      * <p><b>Usage Examples:</b></p>
@@ -307,9 +316,10 @@ public class HttpResponse {
      *
      * @param <T> The type to deserialize to
      * @param resultClass The class of the expected response object. Must not be {@code null}.
-     * @return The deserialized response body. A response returned by {@link HttpClient} always holds a body, empty when the
-     *         server sent none (for example a 204 or HEAD response), so a missing body is not reported as {@code null}: it yields
-     *         {@code ""} for {@code String.class}, an empty array for {@code byte[].class}, and for other types whatever
+     * @return The deserialized response body, or {@code null} if {@code resultClass} is {@code Void.class} or {@code void.class},
+     *         or if this {@code HttpResponse} was constructed with a {@code null} body. When returned by {@link HttpClient}, {@code body}
+     *         is never {@code null} (an empty response carries a zero-length byte array), which yields {@code ""} for {@code String.class},
+     *         an empty array for {@code byte[].class}, and for other types whatever
      *         decoding empty text gives (for example an empty list for {@code List.class}, {@code null} for a bean)
      * @throws IllegalArgumentException if {@code resultClass} is {@code null}, or a non-null body has to be decoded with a parser that is not
      *         available (an XML body when no XML parser is on the classpath, or a Kryo body when Kryo is not available).
@@ -319,7 +329,7 @@ public class HttpResponse {
     public <T> T body(final Class<T> resultClass) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(resultClass, cs.resultClass);
 
-        if (body == null) {
+        if (Void.class.equals(resultClass) || void.class.equals(resultClass) || body == null) {
             return null;
         }
 
@@ -329,29 +339,16 @@ public class HttpResponse {
             return (T) copyBody(body);
         } else {
             if (bodyFormat == ContentFormat.KRYO && HttpUtil.kryoParser != null) {
-                return HttpUtil.kryoParser.deserialize(new ByteArrayInputStream(body), resultClass);
+                return body.length == 0 ? N.defaultValueOf(resultClass) : HttpUtil.kryoParser.deserialize(new ByteArrayInputStream(body), resultClass);
             } else if (bodyFormat == ContentFormat.FORM_URL_ENCODED) {
                 return URLEncodedUtil.decode(new String(body, respCharset), respCharset, resultClass);
-            } else if (body.length > 0 && bodyFormat != null && bodyFormat != ContentFormat.NONE) {
+            } else if (body.length > 0 && !isUntypedFormat(bodyFormat)) {
                 // Every known format, XML included, is parsed from a Reader over the body. Note for XML: unlike
                 // deserialize(String), the Reader parse stops at the end of the root element and does not reject content
                 // after it (a second root element or trailing text), so such a malformed body is read as its first root.
                 return HttpUtil.getParser(bodyFormat).deserialize(new InputStreamReader(new ByteArrayInputStream(body), respCharset), resultClass);
             } else {
-                // For NONE / unrecognized content formats, the configured parser falls back to
-                // JSON. That works for JSON-shaped bodies but produces confusing parse errors
-                // for plain-text responses being decoded into scalar types. Try a direct String
-                // conversion first via N.convert (handles primitives, enums, dates, etc.) and
-                // fall through to the parser only when N.convert can't handle the target type.
-                final String text = new String(body, respCharset);
-                if ((bodyFormat == null || bodyFormat == ContentFormat.NONE) && !isArrayOrCollection(resultClass)) {
-                    try {
-                        return N.convert(text, resultClass);
-                    } catch (final RuntimeException ignored) {
-                        // N.convert can't handle compound types (beans, collections); fall through.
-                    }
-                }
-                return HttpUtil.getParser(bodyFormat).deserialize(text, resultClass);
+                return decodeUntypedBody(new String(body, respCharset), bodyFormat, resultClass);
             }
         }
     }
@@ -361,6 +358,14 @@ public class HttpResponse {
      * This method is useful for deserializing to generic types like {@code List<User>} or {@code Map<String, Object>}.
      * The body bytes are decoded using the charset selected by the client before parsing. The client
      * derives it from the response {@code Content-Type}, falling back to the request charset and then UTF-8.
+     *
+     * <p>For an unknown/{@code NONE} content format the rules of {@link #body(Class)} apply: a best-effort
+     * {@link N#convert(Object, Type)} is attempted before falling through to the JSON parser, except for array and
+     * {@link java.util.Collection} targets, which always go to the JSON parser. An {@code Object} target is the
+     * special case: a body whose text (ignoring surrounding whitespace) starts with <code>{</code> or {@code [} and
+     * is well-formed JSON is parsed into a {@link java.util.Map} or {@link java.util.List}; any other body (plain
+     * text, a JSON scalar such as {@code 123}, malformed JSON, or an empty body) is returned unchanged as the
+     * decoded {@code String}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -378,46 +383,65 @@ public class HttpResponse {
      *
      * @param <T> The type to deserialize to
      * @param resultType The type information including generic parameters. Must not be {@code null}.
-     * @return The deserialized response body. As with {@link #body(Class)}, a missing body is not reported as {@code null}:
-     *         a response returned by {@link HttpClient} holds an empty body then, which yields {@code ""} for a {@code String}
-     *         type, an empty array for {@code byte[]}, and for other types whatever decoding empty text gives (for example an
-     *         empty list for {@code List<String>})
+     * @return The deserialized response body, or {@code null} if {@code resultType} represents {@code Void.class} or {@code void.class},
+     *         or if this {@code HttpResponse} was constructed with a {@code null} body.
+     *         As with {@link #body(Class)}, a response returned by {@link HttpClient} holds an empty byte array when the server sent no body,
+     *         which yields {@code ""} for a {@code String} type, an empty array for {@code byte[]}, and for other types whatever decoding
+     *         empty text gives (for example an empty list for {@code List<String>})
      * @throws IllegalArgumentException if {@code resultType} is {@code null}, or a non-null body has to be decoded with a parser that is not
-     *         available (a Kryo body when Kryo is not available).
+     *         available (an XML body when no XML parser is on the classpath, or a Kryo body when Kryo is not available).
      * @throws RuntimeException if the non-null body cannot be decoded as the requested type by the selected content-format parser or converter.
      */
     @MayReturnNull
     public <T> T body(final Type<T> resultType) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(resultType, cs.resultType);
 
-        if (body == null) {
+        final Class<?> rawTarget = resultType.javaType();
+
+        if (Void.class.equals(rawTarget) || void.class.equals(rawTarget) || body == null) {
             return null;
         }
 
-        if (resultType.javaType().equals(String.class)) {
+        if (rawTarget.equals(String.class)) {
             return (T) new String(body, respCharset);
-        } else if (resultType.javaType().equals(byte[].class)) {
+        } else if (rawTarget.equals(byte[].class)) {
             return (T) copyBody(body);
         } else {
             if (bodyFormat == ContentFormat.KRYO && HttpUtil.kryoParser != null) {
-                return HttpUtil.kryoParser.deserialize(new ByteArrayInputStream(body), null, resultType);
+                return body.length == 0 ? resultType.defaultValue() : HttpUtil.kryoParser.deserialize(new ByteArrayInputStream(body), null, resultType);
             } else if (bodyFormat == ContentFormat.FORM_URL_ENCODED) {
-                return N.convert(URLEncodedUtil.decode(new String(body, respCharset), respCharset, resultType.javaType()), resultType);
+                final String text = new String(body, respCharset);
+
+                if (resultType.isMap()) {
+                    if (resultType.isImmutable() || EnumMap.class.isAssignableFrom(rawTarget) || Map.class.equals(rawTarget)
+                            || AbstractMap.class.equals(rawTarget)) {
+                        return N.convert(URLEncodedUtil.decode(text, respCharset), resultType);
+                    }
+
+                    return N.convert(URLEncodedUtil.decode(text, respCharset, rawTarget), resultType);
+                }
+
+                return (T) InternalUtil.decodeUrlQueryToBean(text, respCharset, resultType.reflectType());
             } else if (bodyFormat != null && bodyFormat.name().contains("JSON")) {
                 return body.length == 0 ? N.fromJson("", resultType)
                         : N.fromJson(new InputStreamReader(new ByteArrayInputStream(body), respCharset), resultType);
             } else if (bodyFormat != null && bodyFormat.name().contains("XML")) {
-                // Parsed from a Reader, like JSON above. Note: unlike N.fromXml(String, ...), the Reader parse stops at the end
-                // of the root element and does not reject content after it (a second root element or trailing text), so such a
-                // malformed body is read as its first root.
-                return body.length == 0 ? N.fromXml("", resultType) : N.fromXml(new InputStreamReader(new ByteArrayInputStream(body), respCharset), resultType);
-            } else if (body.length > 0 && bodyFormat != null && bodyFormat != ContentFormat.NONE) {
+                // Ensure XML parser availability is validated via getParser (throws IllegalArgumentException instead of NPE).
+                final var xmlParser = HttpUtil.getParser(bodyFormat);
+                return body.length == 0 ? xmlParser.deserialize("", resultType)
+                        : xmlParser.deserialize(new InputStreamReader(new ByteArrayInputStream(body), respCharset), resultType);
+            } else if (body.length > 0 && !isUntypedFormat(bodyFormat)) {
                 return HttpUtil.getParser(bodyFormat).deserialize(new InputStreamReader(new ByteArrayInputStream(body), respCharset), resultType);
             } else {
-                // Same defensive path as body(Class): for NONE / unknown formats, try a String
+                // Same defensive path as body(Class): for NONE / compression-only / unknown formats, try a String
                 // conversion before falling through to the JSON parser default.
                 final String text = new String(body, respCharset);
-                if ((bodyFormat == null || bodyFormat == ContentFormat.NONE) && !isArrayOrCollection(resultType.javaType())) {
+
+                if (isUntypedFormat(bodyFormat) && Object.class.equals(rawTarget)) {
+                    return (T) parseUntypedBodyOrText(text, bodyFormat);
+                }
+
+                if (isUntypedFormat(bodyFormat) && !isArrayOrCollection(rawTarget)) {
                     try {
                         return N.convert(text, resultType);
                     } catch (final RuntimeException ignored) {
@@ -429,9 +453,56 @@ public class HttpResponse {
         }
     }
 
+    static <T> T decodeUntypedBody(final String text, final ContentFormat bodyFormat, final Class<T> resultClass) {
+        if (isUntypedFormat(bodyFormat) && Object.class.equals(resultClass)) {
+            return (T) parseUntypedBodyOrText(text, bodyFormat);
+        }
+
+        if (isUntypedFormat(bodyFormat) && !isArrayOrCollection(resultClass)) {
+            try {
+                return N.convert(text, resultClass);
+            } catch (final RuntimeException ignored) {
+                // N.convert can't handle compound types (beans, collections); fall through.
+            }
+        }
+
+        return HttpUtil.getParser(bodyFormat).deserialize(text, resultClass);
+    }
+
+    /**
+     * Decodes a body with no known content format for an {@code Object} target.
+     *
+     * <p>Bug fix: a JSON object or array is parsed into a {@code Map}/{@code List}, but any other body - plain text,
+     * a JSON scalar such as {@code 123}, or an empty body - is returned as the raw text, as it always was. Routing
+     * those to the JSON parser made {@code body(Object.class)} throw for plain-text responses and return
+     * {@code null} for an empty one.</p>
+     *
+     * @param text the decoded body text
+     * @return the parsed JSON object/array, or {@code text} itself
+     */
+    private static Object parseUntypedBodyOrText(final String text, final ContentFormat bodyFormat) {
+        final String trimmed = text.strip();
+
+        if (!trimmed.isEmpty() && (trimmed.charAt(0) == '{' || trimmed.charAt(0) == '[')) {
+            try {
+                return HttpUtil.getParser(bodyFormat).deserialize(text, Object.class);
+            } catch (final RuntimeException ignored) {
+                // Not well-formed JSON: keep the raw text, as before.
+            }
+        }
+
+        return text;
+    }
+
+    // Compression-only formats (GZIP, BR, SNAPPY, LZ4) carry no media type after decompression,
+    // so they follow the same untyped/plain-text fallback as null and NONE.
+    static boolean isUntypedFormat(final ContentFormat format) {
+        return format == null || (format != ContentFormat.KRYO && format.contentType().isEmpty());
+    }
+
     // N.convert does not reject a String for these targets: it wraps it as the only element whenever the
     // element type accepts a String, so a JSON array body would come back as a one-element container.
-    private static boolean isArrayOrCollection(final Class<?> cls) {
+    static boolean isArrayOrCollection(final Class<?> cls) {
         return cls.isArray() || Collection.class.isAssignableFrom(cls);
     }
 
@@ -440,11 +511,25 @@ public class HttpResponse {
             return null;
         }
 
-        final Map<String, List<String>> copiedHeaders = new LinkedHashMap<>(headers.size());
+        if (headers.isEmpty()) {
+            return Collections.emptyMap();
+        }
+
+        final Map<String, List<String>> copiedHeaders = LinkedHashMap.newLinkedHashMap(headers.size());
 
         for (final Map.Entry<String, List<String>> entry : headers.entrySet()) {
             final List<String> values = entry.getValue();
-            copiedHeaders.put(entry.getKey(), values == null ? null : Collections.unmodifiableList(new ArrayList<>(values)));
+            final List<String> copiedValues;
+            if (values == null) {
+                copiedValues = null;
+            } else if (values.isEmpty()) {
+                copiedValues = Collections.emptyList();
+            } else if (values.size() == 1) {
+                copiedValues = Collections.singletonList(values.get(0));
+            } else {
+                copiedValues = Collections.unmodifiableList(new ArrayList<>(values));
+            }
+            copiedHeaders.put(entry.getKey(), copiedValues);
         }
 
         return Collections.unmodifiableMap(copiedHeaders);

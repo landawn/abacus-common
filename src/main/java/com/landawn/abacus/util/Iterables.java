@@ -28,7 +28,6 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.Iterator;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.ListIterator;
 import java.util.Map;
@@ -82,7 +81,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  * <p>Direct null-selection helpers such as {@link Nulls#firstNonNull(Object...)} and
  * {@link Nulls#lastNonNull(Object...)} are provided by {@link Nulls}.</p>
  *
- * <p><b>Key Features:</b>
+ * <p><b>Key Features:</b></p>
  * <ul>
  *   <li><b>Optional-Based Returns:</b> Aggregation/search methods return {@code Optional}, {@code Nullable},
  *       or primitive optionals for null-safe value handling</li>
@@ -93,7 +92,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  *   <li><b>Type Safety:</b> Generic methods with compile-time type checking</li>
  * </ul>
  *
- * <p><b>Core Categories:</b>
+ * <p><b>Core Categories:</b></p>
  * <ul>
  *   <li><b>Aggregation:</b> {@code min}, {@code max}, {@code minBy}, {@code maxBy}, {@code minInt}/{@code minLong}/{@code minDouble}
  *       (and {@code max*}), {@code minMax} for arrays, iterables, and iterators; {@code lowerMedian} and {@code kthLargest}
@@ -102,8 +101,9 @@ import com.landawn.abacus.util.u.OptionalShort;
  *       {@code sumBigInteger}, {@code sumBigDecimal}, and corresponding {@code averageInt}/{@code averageLong}/{@code averageDouble}/
  *       {@code averageBigInteger}/{@code averageBigDecimal}. The {@code sum*} family takes an {@code Iterable} only —
  *       there are no array, range or {@code Iterator} shapes; use {@link N#sum(int...)} and friends for arrays, and wrap an
- *       {@code Iterator} in a {@code Stream}. The {@code average*} family adds array and range shapes but likewise has no
- *       {@code Iterator} overload. {@code average} additionally has seven <em>primitive array</em> overloads
+ *       {@code Iterator} in a {@code Stream}. The {@code averageInt}, {@code averageLong}, and {@code averageDouble}
+ *       methods add array and range shapes (while {@code averageBigInteger} and {@code averageBigDecimal}, like
+ *       {@code sum*}, take an {@code Iterable} only), and none have an {@code Iterator} overload. {@code average} additionally has seven <em>primitive array</em> overloads
  *       ({@code char}/{@code byte}/{@code short}/{@code int}/{@code long}/{@code float}/{@code double}) that mirror
  *       {@link N#average(int...)} but report an empty array as {@code OptionalDouble.empty()} instead of {@code 0d}</li>
  *   <li><b>Search:</b> {@code indexOf}, {@code lastIndexOf}, {@code findFirstOrLast}, {@code findFirstAndLast},
@@ -119,7 +119,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  *   <li><b>Mutation Helpers:</b> {@code fill}, {@code copyInto}, {@code asReversed}</li>
  * </ul>
  *
- * <p><b>Design Philosophy:</b>
+ * <p><b>Design Philosophy:</b></p>
  * <ul>
  *   <li><b>Optional First:</b> Aggregation/search methods prefer returning {@code Optional}/{@code Nullable}
  *       over element types to handle empty results gracefully and avoid {@code null} pointer exceptions</li>
@@ -165,7 +165,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  * Iterables.SetView<Integer> union = Iterables.union(set1, set2);                // [1, 2, 3, 4]
  * }</pre>
  *
- * <p><b>Optional-Based Return Types:</b>
+ * <p><b>Optional-Based Return Types:</b></p>
  * <ul>
  *   <li><b>Primitive Optionals:</b> {@code OptionalInt}, {@code OptionalLong}, {@code OptionalDouble}</li>
  *   <li><b>Object Optional:</b> {@code Optional<T>} for object types (e.g., {@code minMax}, {@code sumBigInteger})</li>
@@ -195,14 +195,14 @@ import com.landawn.abacus.util.u.OptionalShort;
  * the natural ordering. Each of those primitive/extractor methods documents its own rule; this paragraph is the
  * rule for everything else. A caller-supplied {@code Comparator} of course decides for itself.</p>
  *
- * <p><b>Practical notes:</b>
+ * <p><b>Practical notes:</b></p>
  * <ul>
  *   <li>For {@code intersection}, pass the smaller set first: the view iterates {@code set1} and probes {@code set2}</li>
  *   <li>For functional transformations (map/filter/reduce) or for {@code Iterator} inputs, use
  *       {@link com.landawn.abacus.util.stream.Stream} or {@link Seq} rather than materialising a collection</li>
  * </ul>
  *
- * <p><b>Related Utility Classes:</b>
+ * <p><b>Related Utility Classes:</b></p>
  * <ul>
  *   <li><b>{@link com.landawn.abacus.util.N}:</b> General utility class with collection operations</li>
  *   <li><b>{@link com.landawn.abacus.util.Iterators}:</b> Iterator-specific utility operations</li>
@@ -270,7 +270,7 @@ import com.landawn.abacus.util.u.OptionalShort;
  * <p><b>{@code Iterables} vs. related APIs:</b> Most aggregation and search methods eagerly compute a result
  * from an existing collection. Set operations, reversed/subset views, and combinatorial collections may
  * instead return lazy or backed views. Pick a sibling when you need a multi-step transformation pipeline.</p>
- * <table border="1">
+ * <table>
  *   <caption>When to use Iterables versus Iterators, N, and Stream</caption>
  *   <tr>
  *     <th>API</th>
@@ -541,7 +541,7 @@ public final class Iterables {
      * @param a the array of elements to evaluate.
      * @return a {@code Nullable} containing the minimum value if the array is not {@code null} or empty, otherwise an empty {@code Nullable}.
      * @throws ClassCastException if reached elements cannot be compared using the selected ordering.
-     * @see N#min(Comparable...)
+     * @see N#min(Comparable[])
      */
     public static <T extends Comparable<? super T>> Nullable<T> min(final T[] a) throws ClassCastException {
         return N.isEmpty(a) ? Nullable.empty() : Nullable.of(N.min(a));
@@ -592,6 +592,10 @@ public final class Iterables {
         return min(c, N.NULL_MAX_COMPARATOR);
     }
 
+    private static boolean isEmptyCollectionFast(final Iterable<?> c) {
+        return c == null || (c instanceof Collection && !(c instanceof SetView) && ((Collection<?>) c).isEmpty());
+    }
+
     /**
      * Returns the minimum value from the provided iterable of elements according to the provided comparator.
      * If the iterable is {@code null} or empty, it returns an empty {@code Nullable}.
@@ -614,7 +618,17 @@ public final class Iterables {
             throws IllegalArgumentException, ClassCastException {
         N.checkArgNotNull(comparator, cs.comparator);
 
-        return c == null ? Nullable.empty() : min(c.iterator(), comparator);
+        if (isEmptyCollectionFast(c)) {
+            return Nullable.empty();
+        }
+
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final Collection<? extends T> coll = (Collection<? extends T>) c;
+            final int size = coll.size();
+            return size == 0 ? Nullable.empty() : Nullable.of(N.min(coll, 0, size, comparator));
+        }
+
+        return min(c.iterator(), comparator);
     }
 
     /**
@@ -717,14 +731,14 @@ public final class Iterables {
      * @return a {@code Nullable} containing the minimum value if the array is not {@code null} or empty, otherwise an empty {@code Nullable}.
      * @throws IllegalArgumentException if {@code keyExtractor} is {@code null}.
      * @throws ClassCastException if extracted non-null keys are not mutually comparable.
-     * @see N#min(Object[], Comparator)
+     * @see N#minBy(Object[], Function)
      */
     @SuppressWarnings("rawtypes")
     public static <T> Nullable<T> minBy(final T[] a, final Function<? super T, ? extends Comparable> keyExtractor)
             throws IllegalArgumentException, ClassCastException {
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
 
-        return N.isEmpty(a) ? Nullable.empty() : minOrMaxBy(Arrays.asList(a).iterator(), keyExtractor, false);
+        return minOrMaxBy(a, keyExtractor, false);
     }
 
     /**
@@ -746,14 +760,22 @@ public final class Iterables {
      * @return a {@code Nullable} containing the minimum value if the iterable is not {@code null} or empty, otherwise an empty {@code Nullable}.
      * @throws IllegalArgumentException if {@code keyExtractor} is {@code null}.
      * @throws ClassCastException if extracted non-null keys are not mutually comparable.
-     * @see N#min(Iterable, Comparator)
+     * @see N#minBy(Iterable, Function)
      */
     @SuppressWarnings("rawtypes")
     public static <T> Nullable<T> minBy(final Iterable<? extends T> c, final Function<? super T, ? extends Comparable> keyExtractor)
             throws IllegalArgumentException, ClassCastException {
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
 
-        return c == null ? Nullable.empty() : minOrMaxBy(c.iterator(), keyExtractor, false);
+        if (isEmptyCollectionFast(c)) {
+            return Nullable.empty();
+        }
+
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            return minOrMaxBy((List<? extends T>) c, keyExtractor, false);
+        }
+
+        return minOrMaxBy(c.iterator(), keyExtractor, false);
     }
 
     /**
@@ -775,7 +797,7 @@ public final class Iterables {
      * @return a {@code Nullable} containing the minimum value if the iterator is not {@code null} or empty, otherwise an empty {@code Nullable}.
      * @throws IllegalArgumentException if {@code keyExtractor} is {@code null}.
      * @throws ClassCastException if extracted non-null keys are not mutually comparable.
-     * @see N#min(Iterator, Comparator)
+     * @see N#minBy(Iterator, Function)
      */
     @SuppressWarnings("rawtypes")
     public static <T> Nullable<T> minBy(final Iterator<? extends T> iterator, final Function<? super T, ? extends Comparable> keyExtractor)
@@ -783,6 +805,81 @@ public final class Iterables {
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
 
         return minOrMaxBy(iterator, keyExtractor, false);
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private static <T> Nullable<T> minOrMaxBy(final T[] a, final Function<? super T, ? extends Comparable> keyExtractor, final boolean isMax) {
+        if (N.isEmpty(a)) {
+            return Nullable.empty();
+        }
+
+        T candidate = a[0];
+        final int len = a.length;
+
+        if (len == 1) {
+            return Nullable.of(candidate);
+        }
+
+        final Comparator<Comparable> keyCmp = isMax ? N.NULL_MIN_COMPARATOR : N.NULL_MAX_COMPARATOR;
+        Comparable candidateKey = null;
+        boolean candidateKeyExtracted = false;
+
+        for (int i = 1; i < len; i++) {
+            final T next = a[i];
+            final Comparable nextKey = keyExtractor.apply(next);
+
+            if (!candidateKeyExtracted) {
+                candidateKey = keyExtractor.apply(candidate);
+                candidateKeyExtracted = true;
+            }
+
+            final int cmp = keyCmp.compare(nextKey, candidateKey);
+
+            if (isMax ? cmp > 0 : cmp < 0) {
+                candidate = next;
+                candidateKey = nextKey;
+            }
+        }
+
+        return Nullable.of(candidate);
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private static <T> Nullable<T> minOrMaxBy(final List<? extends T> list, final Function<? super T, ? extends Comparable> keyExtractor, final boolean isMax) {
+        final int size = list.size();
+
+        if (size == 0) {
+            return Nullable.empty();
+        }
+
+        T candidate = list.get(0);
+
+        if (size == 1) {
+            return Nullable.of(candidate);
+        }
+
+        final Comparator<Comparable> keyCmp = isMax ? N.NULL_MIN_COMPARATOR : N.NULL_MAX_COMPARATOR;
+        Comparable candidateKey = null;
+        boolean candidateKeyExtracted = false;
+
+        for (int i = 1; i < size; i++) {
+            final T next = list.get(i);
+            final Comparable nextKey = keyExtractor.apply(next);
+
+            if (!candidateKeyExtracted) {
+                candidateKey = keyExtractor.apply(candidate);
+                candidateKeyExtracted = true;
+            }
+
+            final int cmp = keyCmp.compare(nextKey, candidateKey);
+
+            if (isMax ? cmp > 0 : cmp < 0) {
+                candidate = next;
+                candidateKey = nextKey;
+            }
+        }
+
+        return Nullable.of(candidate);
     }
 
     /**
@@ -893,8 +990,29 @@ public final class Iterables {
     public static <T> OptionalInt minInt(final Iterable<? extends T> c, final ToIntFunction<? super T> valueExtractor) throws IllegalArgumentException {
         N.checkArgNotNull(valueExtractor, cs.valueExtractor);
 
-        if (c == null) {
+        if (isEmptyCollectionFast(c)) {
             return OptionalInt.empty();
+        }
+
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<? extends T> list = (List<? extends T>) c;
+            final int size = list.size();
+
+            if (size == 0) {
+                return OptionalInt.empty();
+            }
+
+            int candidate = valueExtractor.applyAsInt(list.get(0));
+
+            for (int i = 1; i < size; i++) {
+                final int next = valueExtractor.applyAsInt(list.get(i));
+
+                if (next < candidate) {
+                    candidate = next;
+                }
+            }
+
+            return OptionalInt.of(candidate);
         }
 
         return minInt(c.iterator(), valueExtractor);
@@ -1000,8 +1118,29 @@ public final class Iterables {
     public static <T> OptionalLong minLong(final Iterable<? extends T> c, final ToLongFunction<? super T> valueExtractor) throws IllegalArgumentException {
         N.checkArgNotNull(valueExtractor, cs.valueExtractor);
 
-        if (c == null) {
+        if (isEmptyCollectionFast(c)) {
             return OptionalLong.empty();
+        }
+
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<? extends T> list = (List<? extends T>) c;
+            final int size = list.size();
+
+            if (size == 0) {
+                return OptionalLong.empty();
+            }
+
+            long candidate = valueExtractor.applyAsLong(list.get(0));
+
+            for (int i = 1; i < size; i++) {
+                final long next = valueExtractor.applyAsLong(list.get(i));
+
+                if (next < candidate) {
+                    candidate = next;
+                }
+            }
+
+            return OptionalLong.of(candidate);
         }
 
         return minLong(c.iterator(), valueExtractor);
@@ -1115,8 +1254,29 @@ public final class Iterables {
             throws IllegalArgumentException {
         N.checkArgNotNull(valueExtractor, cs.valueExtractor);
 
-        if (c == null) {
+        if (isEmptyCollectionFast(c)) {
             return OptionalDouble.empty();
+        }
+
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<? extends T> list = (List<? extends T>) c;
+            final int size = list.size();
+
+            if (size == 0) {
+                return OptionalDouble.empty();
+            }
+
+            double candidate = valueExtractor.applyAsDouble(list.get(0));
+
+            for (int i = 1; i < size; i++) {
+                final double next = valueExtractor.applyAsDouble(list.get(i));
+
+                if (N.compare(next, candidate) < 0) {
+                    candidate = next;
+                }
+            }
+
+            return OptionalDouble.of(candidate);
         }
 
         return minDouble(c.iterator(), valueExtractor);
@@ -1370,7 +1530,7 @@ public final class Iterables {
      * @param a the array of elements to evaluate.
      * @return a {@code Nullable} containing the maximum value if the array is not {@code null} or empty, otherwise an empty {@code Nullable}.
      * @throws ClassCastException if reached elements cannot be compared using the selected ordering.
-     * @see N#max(Comparable...)
+     * @see N#max(Comparable[])
      */
     public static <T extends Comparable<? super T>> Nullable<T> max(final T[] a) throws ClassCastException {
         return N.isEmpty(a) ? Nullable.empty() : Nullable.of(N.max(a));
@@ -1443,7 +1603,17 @@ public final class Iterables {
             throws IllegalArgumentException, ClassCastException {
         N.checkArgNotNull(comparator, cs.comparator);
 
-        return c == null ? Nullable.empty() : max(c.iterator(), comparator);
+        if (isEmptyCollectionFast(c)) {
+            return Nullable.empty();
+        }
+
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<T> coll = (List<T>) c;
+            final int size = coll.size();
+            return size == 0 ? Nullable.empty() : Nullable.of(N.max(coll, 0, size, comparator));
+        }
+
+        return max(c.iterator(), comparator);
     }
 
     /**
@@ -1545,14 +1715,14 @@ public final class Iterables {
      * @return a {@code Nullable} containing the maximum value if the array is not {@code null} or empty, otherwise an empty {@code Nullable}.
      * @throws IllegalArgumentException if {@code keyExtractor} is {@code null}.
      * @throws ClassCastException if extracted non-null keys are not mutually comparable.
-     * @see N#max(Object[], Comparator)
+     * @see N#maxBy(Object[], Function)
      */
     @SuppressWarnings("rawtypes")
     public static <T> Nullable<T> maxBy(final T[] a, final Function<? super T, ? extends Comparable> keyExtractor)
             throws IllegalArgumentException, ClassCastException {
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
 
-        return N.isEmpty(a) ? Nullable.empty() : minOrMaxBy(Arrays.asList(a).iterator(), keyExtractor, true);
+        return N.isEmpty(a) ? Nullable.empty() : minOrMaxBy(a, keyExtractor, true);
     }
 
     /**
@@ -1574,14 +1744,22 @@ public final class Iterables {
      * @return a {@code Nullable} containing the maximum value if the iterable is not {@code null} or empty, otherwise an empty {@code Nullable}.
      * @throws IllegalArgumentException if {@code keyExtractor} is {@code null}.
      * @throws ClassCastException if extracted non-null keys are not mutually comparable.
-     * @see N#max(Iterable, Comparator)
+     * @see N#maxBy(Iterable, Function)
      */
     @SuppressWarnings("rawtypes")
     public static <T> Nullable<T> maxBy(final Iterable<? extends T> c, final Function<? super T, ? extends Comparable> keyExtractor)
             throws IllegalArgumentException, ClassCastException {
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
 
-        return c == null ? Nullable.empty() : minOrMaxBy(c.iterator(), keyExtractor, true);
+        if (isEmptyCollectionFast(c)) {
+            return Nullable.empty();
+        }
+
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            return minOrMaxBy((List<? extends T>) c, keyExtractor, true);
+        }
+
+        return minOrMaxBy(c.iterator(), keyExtractor, true);
     }
 
     /**
@@ -1603,7 +1781,7 @@ public final class Iterables {
      * @return a {@code Nullable} containing the maximum value if the iterator is not {@code null} or empty, otherwise an empty {@code Nullable}.
      * @throws IllegalArgumentException if {@code keyExtractor} is {@code null}.
      * @throws ClassCastException if extracted non-null keys are not mutually comparable.
-     * @see N#max(Iterator, Comparator)
+     * @see N#maxBy(Iterator, Function)
      */
     @SuppressWarnings("rawtypes")
     public static <T> Nullable<T> maxBy(final Iterator<? extends T> iterator, final Function<? super T, ? extends Comparable> keyExtractor)
@@ -1674,8 +1852,29 @@ public final class Iterables {
     public static <T> OptionalInt maxInt(final Iterable<? extends T> c, final ToIntFunction<? super T> valueExtractor) throws IllegalArgumentException {
         N.checkArgNotNull(valueExtractor, cs.valueExtractor);
 
-        if (c == null) {
+        if (isEmptyCollectionFast(c)) {
             return OptionalInt.empty();
+        }
+
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<? extends T> list = (List<? extends T>) c;
+            final int size = list.size();
+
+            if (size == 0) {
+                return OptionalInt.empty();
+            }
+
+            int candidate = valueExtractor.applyAsInt(list.get(0));
+
+            for (int i = 1; i < size; i++) {
+                final int next = valueExtractor.applyAsInt(list.get(i));
+
+                if (next > candidate) {
+                    candidate = next;
+                }
+            }
+
+            return OptionalInt.of(candidate);
         }
 
         return maxInt(c.iterator(), valueExtractor);
@@ -1781,8 +1980,29 @@ public final class Iterables {
     public static <T> OptionalLong maxLong(final Iterable<? extends T> c, final ToLongFunction<? super T> valueExtractor) throws IllegalArgumentException {
         N.checkArgNotNull(valueExtractor, cs.valueExtractor);
 
-        if (c == null) {
+        if (isEmptyCollectionFast(c)) {
             return OptionalLong.empty();
+        }
+
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<? extends T> list = (List<? extends T>) c;
+            final int size = list.size();
+
+            if (size == 0) {
+                return OptionalLong.empty();
+            }
+
+            long candidate = valueExtractor.applyAsLong(list.get(0));
+
+            for (int i = 1; i < size; i++) {
+                final long next = valueExtractor.applyAsLong(list.get(i));
+
+                if (next > candidate) {
+                    candidate = next;
+                }
+            }
+
+            return OptionalLong.of(candidate);
         }
 
         return maxLong(c.iterator(), valueExtractor);
@@ -1898,8 +2118,29 @@ public final class Iterables {
             throws IllegalArgumentException {
         N.checkArgNotNull(valueExtractor, cs.valueExtractor);
 
-        if (c == null) {
+        if (isEmptyCollectionFast(c)) {
             return OptionalDouble.empty();
+        }
+
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<? extends T> list = (List<? extends T>) c;
+            final int size = list.size();
+
+            if (size == 0) {
+                return OptionalDouble.empty();
+            }
+
+            double candidate = valueExtractor.applyAsDouble(list.get(0));
+
+            for (int i = 1; i < size; i++) {
+                final double next = valueExtractor.applyAsDouble(list.get(i));
+
+                if (N.compare(next, candidate) > 0) {
+                    candidate = next;
+                }
+            }
+
+            return OptionalDouble.of(candidate);
         }
 
         return maxDouble(c.iterator(), valueExtractor);
@@ -2038,7 +2279,7 @@ public final class Iterables {
      * @see N#minMax(Iterable)
      */
     public static <T extends Comparable<? super T>> Optional<Pair<T, T>> minMax(final Iterable<? extends T> c) throws ClassCastException {
-        final Iterator<? extends T> iter = c == null ? null : c.iterator();
+        final Iterator<? extends T> iter = isEmptyCollectionFast(c) ? null : c.iterator();
 
         return iter == null || !iter.hasNext() ? Optional.empty() : Optional.of(N.minMax(iter));
     }
@@ -2071,7 +2312,7 @@ public final class Iterables {
             throws IllegalArgumentException, ClassCastException {
         N.checkArgNotNull(comparator, cs.comparator);
 
-        final Iterator<? extends T> iter = c == null ? null : c.iterator();
+        final Iterator<? extends T> iter = isEmptyCollectionFast(c) ? null : c.iterator();
 
         return iter == null || !iter.hasNext() ? Optional.empty() : Optional.of(N.minMax(iter, comparator));
     }
@@ -2188,10 +2429,11 @@ public final class Iterables {
      * <p>Only array and {@code Collection} inputs are supported because the element count is needed up front;
      * for an {@code Iterable}/{@code Iterator}, wrap it in a {@code Stream}/{@code Seq} instead.</p>
      *
-     * <p><b>{@code null} elements:</b> under a natural ordering a {@code null} sorts as the <i>minimum</i>, so a
-     * {@code null} can be returned as the result. This is the opposite of {@link #min(Comparable[])}, which treats
-     * {@code null} as the maximum; it matches {@link #max(Comparable[])}, which treats it as the minimum. The
-     * {@code Comparator} overloads instead order {@code null} however that comparator defines.</p>
+     * <p><b>{@code null} elements:</b> {@code null} elements are passed straight to {@code comparator} whenever two
+     * elements are compared, so a comparator that is not null-safe (such as {@link Comparator#naturalOrder()}) throws
+     * {@link NullPointerException}; with a null-safe comparator (for example {@link Comparators#nullsFirst(Comparator)}
+     * or {@link Comparators#nullsLast(Comparator)}), {@code null} is ordered accordingly and can be returned as the
+     * result (unlike the natural-order overload, which always treats {@code null} as the minimum).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2268,10 +2510,11 @@ public final class Iterables {
      * <p>Only array and {@code Collection} inputs are supported because the element count is needed up front;
      * for an {@code Iterable}/{@code Iterator}, wrap it in a {@code Stream}/{@code Seq} instead.</p>
      *
-     * <p><b>{@code null} elements:</b> under a natural ordering a {@code null} sorts as the <i>minimum</i>, so a
-     * {@code null} can be returned as the result. This is the opposite of {@link #min(Comparable[])}, which treats
-     * {@code null} as the maximum; it matches {@link #max(Comparable[])}, which treats it as the minimum. The
-     * {@code Comparator} overloads instead order {@code null} however that comparator defines.</p>
+     * <p><b>{@code null} elements:</b> {@code null} elements are passed straight to {@code comparator} whenever two
+     * elements are compared, so a comparator that is not null-safe (such as {@link Comparator#naturalOrder()}) throws
+     * {@link NullPointerException}; with a null-safe comparator (for example {@link Comparators#nullsFirst(Comparator)}
+     * or {@link Comparators#nullsLast(Comparator)}), {@code null} is ordered accordingly and can be returned as the
+     * result (unlike the natural-order overload, which always treats {@code null} as the minimum).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2324,7 +2567,7 @@ public final class Iterables {
      * @param <T> the type of the elements.
      * @param a the array of elements to evaluate.
      * @param k the position of the largest element to find (1-based index).
-     * @return a {@code Nullable} containing the k-th largest value if the array is not {@code null} and has at least k elements, otherwise an empty {@code Nullable}.
+     * @return a {@code Nullable} containing the <i>k-th</i> largest value if the array is not {@code null}, not empty, and has at least {@code k} elements, otherwise an empty {@code Nullable}.
      * @throws IllegalArgumentException if {@code k <= 0} and the array is neither {@code null} nor empty.
      * @throws ClassCastException if reached elements cannot be compared using the selected ordering.
      * @see N#kthLargest(Comparable[], int)
@@ -2340,10 +2583,11 @@ public final class Iterables {
      * <p>Only array and {@code Collection} inputs are supported because the element count is needed up front;
      * for an {@code Iterable}/{@code Iterator}, wrap it in a {@code Stream}/{@code Seq} instead.</p>
      *
-     * <p><b>{@code null} elements:</b> under a natural ordering a {@code null} sorts as the <i>minimum</i>, so a
-     * {@code null} can be returned as the result. This is the opposite of {@link #min(Comparable[])}, which treats
-     * {@code null} as the maximum; it matches {@link #max(Comparable[])}, which treats it as the minimum. The
-     * {@code Comparator} overloads instead order {@code null} however that comparator defines.</p>
+     * <p><b>{@code null} elements:</b> {@code null} elements are passed straight to {@code comparator} whenever two
+     * elements are compared, so a comparator that is not null-safe (such as {@link Comparator#naturalOrder()}) throws
+     * {@link NullPointerException}; with a null-safe comparator (for example {@link Comparators#nullsFirst(Comparator)}
+     * or {@link Comparators#nullsLast(Comparator)}), {@code null} is ordered accordingly and can be returned as the
+     * result (unlike the natural-order overload, which always treats {@code null} as the minimum).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2355,7 +2599,7 @@ public final class Iterables {
      * @param a the array of elements to evaluate.
      * @param k the position of the largest element to find (1-based index).
      * @param comparator the comparator to determine the order of the elements.
-     * @return a {@code Nullable} containing the k-th largest value if the array is not {@code null} and has at least k elements, otherwise an empty {@code Nullable}.
+     * @return a {@code Nullable} containing the <i>k-th</i> largest value if the array is not {@code null}, not empty, and has at least {@code k} elements, otherwise an empty {@code Nullable}.
      * @throws IllegalArgumentException if {@code k <= 0} and the array is neither {@code null} nor empty, or if
      *         {@code comparator} is {@code null}.
      * @throws ClassCastException if reached elements cannot be compared using the selected ordering.
@@ -2393,7 +2637,7 @@ public final class Iterables {
      * @param <T> the type of the elements.
      * @param c the collection of elements to evaluate.
      * @param k the position of the largest element to find (1-based index).
-     * @return a {@code Nullable} containing the k-th largest value if the collection is not {@code null} and has at least k elements, otherwise an empty {@code Nullable}.
+     * @return a {@code Nullable} containing the <i>k-th</i> largest value if the collection is not {@code null}, not empty, and has at least {@code k} elements, otherwise an empty {@code Nullable}.
      * @throws IllegalArgumentException if {@code k <= 0} and the collection is neither {@code null} nor empty.
      * @throws ClassCastException if reached elements cannot be compared using the selected ordering.
      * @see N#kthLargest(Collection, int)
@@ -2410,10 +2654,11 @@ public final class Iterables {
      * <p>Only array and {@code Collection} inputs are supported because the element count is needed up front;
      * for an {@code Iterable}/{@code Iterator}, wrap it in a {@code Stream}/{@code Seq} instead.</p>
      *
-     * <p><b>{@code null} elements:</b> under a natural ordering a {@code null} sorts as the <i>minimum</i>, so a
-     * {@code null} can be returned as the result. This is the opposite of {@link #min(Comparable[])}, which treats
-     * {@code null} as the maximum; it matches {@link #max(Comparable[])}, which treats it as the minimum. The
-     * {@code Comparator} overloads instead order {@code null} however that comparator defines.</p>
+     * <p><b>{@code null} elements:</b> {@code null} elements are passed straight to {@code comparator} whenever two
+     * elements are compared, so a comparator that is not null-safe (such as {@link Comparator#naturalOrder()}) throws
+     * {@link NullPointerException}; with a null-safe comparator (for example {@link Comparators#nullsFirst(Comparator)}
+     * or {@link Comparators#nullsLast(Comparator)}), {@code null} is ordered accordingly and can be returned as the
+     * result (unlike the natural-order overload, which always treats {@code null} as the minimum).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2425,7 +2670,7 @@ public final class Iterables {
      * @param c the collection from which to find the <i>k-th</i> largest element.
      * @param k the 1-based rank from the largest: {@code k=1} is the largest, {@code k=2} is the second-largest, and so on.
      * @param comparator the comparator used to determine the order of the collection's elements.
-     * @return a {@code Nullable} containing the <i>k-th</i> largest element if it exists, otherwise an empty {@code Nullable}.
+     * @return a {@code Nullable} containing the <i>k-th</i> largest element if the collection is not {@code null}, not empty, and has at least {@code k} elements, otherwise an empty {@code Nullable}.
      * @throws IllegalArgumentException if {@code k <= 0} and the collection is neither {@code null} nor empty, or if
      *         {@code comparator} is {@code null}.
      * @throws ClassCastException if reached elements cannot be compared using the selected ordering.
@@ -2488,7 +2733,28 @@ public final class Iterables {
             throws IllegalArgumentException, ArithmeticException {
         N.checkArgNotNull(function, cs.function);
 
-        final Iterator<? extends T> iter = c == null ? ObjIterator.empty() : c.iterator();
+        if (isEmptyCollectionFast(c)) {
+            return OptionalInt.empty();
+        }
+
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<? extends T> list = (List<? extends T>) c;
+            final int size = list.size();
+
+            if (size == 0) {
+                return OptionalInt.empty();
+            }
+
+            long sum = 0;
+
+            for (int i = 0; i < size; i++) {
+                sum += function.applyAsInt(list.get(i));
+            }
+
+            return OptionalInt.of(Numbers.toIntExact(sum));
+        }
+
+        final Iterator<? extends T> iter = c.iterator();
 
         if (!iter.hasNext()) {
             return OptionalInt.empty();
@@ -2548,7 +2814,28 @@ public final class Iterables {
     public static <T> OptionalLong sumIntToLong(final Iterable<? extends T> c, final ToIntFunction<? super T> function) throws IllegalArgumentException {
         N.checkArgNotNull(function, cs.function);
 
-        final Iterator<? extends T> iter = c == null ? ObjIterator.empty() : c.iterator();
+        if (isEmptyCollectionFast(c)) {
+            return OptionalLong.empty();
+        }
+
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<? extends T> list = (List<? extends T>) c;
+            final int size = list.size();
+
+            if (size == 0) {
+                return OptionalLong.empty();
+            }
+
+            long sum = 0;
+
+            for (int i = 0; i < size; i++) {
+                sum += function.applyAsInt(list.get(i));
+            }
+
+            return OptionalLong.of(sum);
+        }
+
+        final Iterator<? extends T> iter = c.iterator();
 
         if (!iter.hasNext()) {
             return OptionalLong.empty();
@@ -2606,7 +2893,28 @@ public final class Iterables {
     public static <T> OptionalLong sumLong(final Iterable<? extends T> c, final ToLongFunction<? super T> function) throws IllegalArgumentException {
         N.checkArgNotNull(function, cs.function);
 
-        final Iterator<? extends T> iter = c == null ? ObjIterator.empty() : c.iterator();
+        if (isEmptyCollectionFast(c)) {
+            return OptionalLong.empty();
+        }
+
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<? extends T> list = (List<? extends T>) c;
+            final int size = list.size();
+
+            if (size == 0) {
+                return OptionalLong.empty();
+            }
+
+            long sum = 0;
+
+            for (int i = 0; i < size; i++) {
+                sum += function.applyAsLong(list.get(i));
+            }
+
+            return OptionalLong.of(sum);
+        }
+
+        final Iterator<? extends T> iter = c.iterator();
 
         if (!iter.hasNext()) {
             return OptionalLong.empty();
@@ -2699,7 +3007,28 @@ public final class Iterables {
             throws IllegalArgumentException, ArithmeticException {
         N.checkArgNotNull(function, cs.function);
 
-        final Iterator<? extends T> iter = c == null ? ObjIterator.empty() : c.iterator();
+        if (isEmptyCollectionFast(c)) {
+            return OptionalDouble.empty();
+        }
+
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<? extends T> list = (List<? extends T>) c;
+            final int size = list.size();
+
+            if (size == 0) {
+                return OptionalDouble.empty();
+            }
+
+            final KahanSummation summation = new KahanSummation();
+
+            for (int i = 0; i < size; i++) {
+                summation.add(function.applyAsDouble(list.get(i)));
+            }
+
+            return OptionalDouble.of(summation.sum());
+        }
+
+        final Iterator<? extends T> iter = c.iterator();
 
         if (!iter.hasNext()) {
             return OptionalDouble.empty();
@@ -2772,7 +3101,31 @@ public final class Iterables {
             throws IllegalArgumentException, ArithmeticException {
         N.checkArgNotNull(function, cs.function);
 
-        final Iterator<? extends T> iter = c == null ? ObjIterator.empty() : c.iterator();
+        if (isEmptyCollectionFast(c)) {
+            return Optional.empty();
+        }
+
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<? extends T> list = (List<? extends T>) c;
+            final int size = list.size();
+
+            if (size == 0) {
+                return Optional.empty();
+            }
+
+            BigInteger sum = BigInteger.ZERO;
+
+            for (int i = 0; i < size; i++) {
+                final BigInteger v = function.apply(list.get(i));
+                if (v != null) {
+                    sum = sum.add(v);
+                }
+            }
+
+            return Optional.of(sum);
+        }
+
+        final Iterator<? extends T> iter = c.iterator();
 
         if (!iter.hasNext()) {
             return Optional.empty();
@@ -2843,7 +3196,31 @@ public final class Iterables {
             throws IllegalArgumentException, ArithmeticException {
         N.checkArgNotNull(function, cs.function);
 
-        final Iterator<? extends T> iter = c == null ? ObjIterator.empty() : c.iterator();
+        if (isEmptyCollectionFast(c)) {
+            return Optional.empty();
+        }
+
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<? extends T> list = (List<? extends T>) c;
+            final int size = list.size();
+
+            if (size == 0) {
+                return Optional.empty();
+            }
+
+            BigDecimal sum = BigDecimal.ZERO;
+
+            for (int i = 0; i < size; i++) {
+                final BigDecimal v = function.apply(list.get(i));
+                if (v != null) {
+                    sum = sum.add(v);
+                }
+            }
+
+            return Optional.of(sum);
+        }
+
+        final Iterator<? extends T> iter = c.iterator();
 
         if (!iter.hasNext()) {
             return Optional.empty();
@@ -3289,7 +3666,23 @@ public final class Iterables {
             return OptionalDouble.empty();
         }
 
-        return OptionalDouble.of(N.averageInt(c, fromIndex, toIndex, function));
+        final N.LongAverageAccumulator accumulator = new N.LongAverageAccumulator();
+
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<? extends T> list = (List<? extends T>) c;
+
+            for (int i = fromIndex; i < toIndex; i++) {
+                accumulator.add(function.applyAsInt(list.get(i)));
+            }
+        } else {
+            final Iterator<? extends T> iter = InternalUtil.iteratorFrom(c, fromIndex);
+
+            for (int idx = fromIndex; idx < toIndex && iter.hasNext(); idx++) {
+                accumulator.add(function.applyAsInt(iter.next()));
+            }
+        }
+
+        return accumulator.optionalAverage();
     }
 
     /**
@@ -3345,7 +3738,29 @@ public final class Iterables {
     public static <T> OptionalDouble averageInt(final Iterable<? extends T> c, final ToIntFunction<? super T> function) throws IllegalArgumentException {
         N.checkArgNotNull(function, cs.function);
 
-        final Iterator<? extends T> iter = c == null ? ObjIterator.empty() : c.iterator();
+        if (isEmptyCollectionFast(c)) {
+            return OptionalDouble.empty();
+        }
+
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<? extends T> list = (List<? extends T>) c;
+            final int size = list.size();
+
+            if (size == 0) {
+                return OptionalDouble.empty();
+            }
+
+            // At most Integer.MAX_VALUE int values are summed, which fits in a signed 64-bit long without overflow.
+            long sum = 0;
+
+            for (int i = 0; i < size; i++) {
+                sum += function.applyAsInt(list.get(i));
+            }
+
+            return OptionalDouble.of((double) sum / size);
+        }
+
+        final Iterator<? extends T> iter = c.iterator();
 
         if (!iter.hasNext()) {
             return OptionalDouble.empty();
@@ -3540,7 +3955,23 @@ public final class Iterables {
             return OptionalDouble.empty();
         }
 
-        return OptionalDouble.of(N.averageLong(c, fromIndex, toIndex, function));
+        final N.LongAverageAccumulator accumulator = new N.LongAverageAccumulator();
+
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<? extends T> list = (List<? extends T>) c;
+
+            for (int i = fromIndex; i < toIndex; i++) {
+                accumulator.add(function.applyAsLong(list.get(i)));
+            }
+        } else {
+            final Iterator<? extends T> iter = InternalUtil.iteratorFrom(c, fromIndex);
+
+            for (int idx = fromIndex; idx < toIndex && iter.hasNext(); idx++) {
+                accumulator.add(function.applyAsLong(iter.next()));
+            }
+        }
+
+        return accumulator.optionalAverage();
     }
 
     /**
@@ -3595,7 +4026,28 @@ public final class Iterables {
     public static <T> OptionalDouble averageLong(final Iterable<? extends T> c, final ToLongFunction<? super T> function) throws IllegalArgumentException {
         N.checkArgNotNull(function, cs.function);
 
-        final Iterator<? extends T> iter = c == null ? ObjIterator.empty() : c.iterator();
+        if (isEmptyCollectionFast(c)) {
+            return OptionalDouble.empty();
+        }
+
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<? extends T> list = (List<? extends T>) c;
+            final int size = list.size();
+
+            if (size == 0) {
+                return OptionalDouble.empty();
+            }
+
+            final N.LongAverageAccumulator accumulator = new N.LongAverageAccumulator();
+
+            for (int i = 0; i < size; i++) {
+                accumulator.add(function.applyAsLong(list.get(i)));
+            }
+
+            return OptionalDouble.of(accumulator.average());
+        }
+
+        final Iterator<? extends T> iter = c.iterator();
 
         if (!iter.hasNext()) {
             return OptionalDouble.empty();
@@ -3800,26 +4252,18 @@ public final class Iterables {
 
         final KahanSummation summation = new KahanSummation();
 
-        if (c instanceof List && c instanceof RandomAccess) {
-            final List<T> list = (List<T>) c;
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<? extends T> list = (List<? extends T>) c;
 
             for (int i = fromIndex; i < toIndex; i++) {
                 summation.add(function.applyAsDouble(list.get(i)));
             }
         } else {
-            int idx = 0;
+            // Positioned at fromIndex directly (see InternalUtil.iteratorFrom), not by walking over the leading elements.
+            final Iterator<? extends T> iter = InternalUtil.iteratorFrom(c, fromIndex);
 
-            for (final T e : c) {
-                if (idx < fromIndex) {
-                    idx++;
-                    continue;
-                }
-
-                summation.add(function.applyAsDouble(e));
-
-                if (++idx >= toIndex) {
-                    break;
-                }
+            for (int idx = fromIndex; idx < toIndex && iter.hasNext(); idx++) {
+                summation.add(function.applyAsDouble(iter.next()));
             }
         }
 
@@ -3880,15 +4324,38 @@ public final class Iterables {
             throws IllegalArgumentException, ArithmeticException {
         N.checkArgNotNull(function, cs.function);
 
-        if (c == null) {
+        if (isEmptyCollectionFast(c)) {
+            return OptionalDouble.empty();
+        }
+
+        if (c instanceof List && InternalUtil.isIndexReadable(c)) {
+            final List<? extends T> list = (List<? extends T>) c;
+            final int size = list.size();
+
+            if (size == 0) {
+                return OptionalDouble.empty();
+            }
+
+            final KahanSummation summation = new KahanSummation();
+
+            for (int i = 0; i < size; i++) {
+                summation.add(function.applyAsDouble(list.get(i)));
+            }
+
+            return summation.average();
+        }
+
+        final Iterator<? extends T> iter = c.iterator();
+
+        if (!iter.hasNext()) {
             return OptionalDouble.empty();
         }
 
         final KahanSummation summation = new KahanSummation();
 
-        for (final T e : c) {
-            summation.add(function.applyAsDouble(e));
-        }
+        do {
+            summation.add(function.applyAsDouble(iter.next()));
+        } while (iter.hasNext());
 
         return summation.average();
     }
@@ -3947,9 +4414,9 @@ public final class Iterables {
             throws IllegalArgumentException, ArithmeticException {
         N.checkArgNotNull(function, cs.function);
 
-        final Iterator<? extends T> iter = c == null ? ObjIterator.empty() : c.iterator();
+        final Iterator<? extends T> iter = isEmptyCollectionFast(c) ? null : c.iterator();
 
-        if (!iter.hasNext()) {
+        if (iter == null || !iter.hasNext()) {
             return Optional.empty();
         }
 
@@ -4026,9 +4493,9 @@ public final class Iterables {
             throws IllegalArgumentException, ArithmeticException {
         N.checkArgNotNull(function, cs.function);
 
-        final Iterator<? extends T> iter = c == null ? ObjIterator.empty() : c.iterator();
+        final Iterator<? extends T> iter = isEmptyCollectionFast(c) ? null : c.iterator();
 
-        if (!iter.hasNext()) {
+        if (iter == null || !iter.hasNext()) {
             return Optional.empty();
         }
 
@@ -4104,6 +4571,7 @@ public final class Iterables {
      * @param c the collection of elements to evaluate.
      * @param valueToFind the value to find in the collection.
      * @return an {@code OptionalInt} containing the index of the first occurrence of the specified value if found, otherwise an empty {@code OptionalInt}.
+     * @throws ArithmeticException if the matching element's index exceeds {@link Integer#MAX_VALUE}.
      * @see N#indexOf(Collection, Object)
      * @see Iterators#indexOf(Iterator, Object)
      * @see Index#of(Collection, Object)
@@ -4161,6 +4629,7 @@ public final class Iterables {
      * @param c the collection of elements to evaluate.
      * @param valueToFind the value to find in the collection.
      * @return an {@code OptionalInt} containing the index of the last occurrence of the specified value if found, otherwise an empty {@code OptionalInt}.
+     * @throws ArithmeticException if the matching element's index exceeds {@link Integer#MAX_VALUE}.
      * @see N#lastIndexOf(Collection, Object)
      * @see Index#last(Collection, Object)
      */
@@ -4233,7 +4702,7 @@ public final class Iterables {
         N.checkArgNotNull(predicateForFirst, cs.predicateForFirst);
         N.checkArgNotNull(predicateForLast, cs.predicateForLast);
 
-        if (N.isEmpty(c)) {
+        if (isEmptyCollectionFast(c)) {
             return Nullable.empty();
         }
 
@@ -4299,6 +4768,7 @@ public final class Iterables {
      * @param predicateForLast the predicate to test for the last element.
      * @return the index of the first element satisfying {@code predicateForFirst} if found, otherwise the index of the last element satisfying {@code predicateForLast} if found, otherwise an empty {@code OptionalInt}.
      * @throws IllegalArgumentException if any of {@code predicateForFirst}, {@code predicateForLast} is {@code null}.
+     * @throws ArithmeticException if the matching element's index exceeds {@link Integer#MAX_VALUE}.
      * @see N#findFirstIndex(Collection, Predicate)
      * @see N#findLastIndex(Collection, Predicate)
      */
@@ -4307,7 +4777,7 @@ public final class Iterables {
         N.checkArgNotNull(predicateForFirst, cs.predicateForFirst);
         N.checkArgNotNull(predicateForLast, cs.predicateForLast);
 
-        if (N.isEmpty(c)) {
+        if (isEmptyCollectionFast(c)) {
             return OptionalInt.empty();
         }
 
@@ -4341,10 +4811,21 @@ public final class Iterables {
      * @see N#findFirst(Object[], Predicate)
      * @see N#findLast(Object[], Predicate)
      */
+    @SuppressWarnings("deprecation")
     public static <T> Pair<Nullable<T>, Nullable<T>> findFirstAndLast(final T[] a, final Predicate<? super T> predicate) throws IllegalArgumentException {
         N.checkArgNotNull(predicate, cs.predicate);
 
-        return findFirstAndLast(a, predicate, predicate);
+        if (N.isEmpty(a)) {
+            return Pair.of(Nullable.empty(), Nullable.empty());
+        }
+
+        final Nullable<T> first = N.findFirst(a, predicate);
+
+        if (first.isEmpty()) {
+            return Pair.of(Nullable.empty(), Nullable.empty());
+        }
+
+        return Pair.of(first, N.findLast(a, predicate));
     }
 
     /**
@@ -4410,11 +4891,22 @@ public final class Iterables {
      * @see N#findFirst(Iterable, Predicate)
      * @see N#findLast(Iterable, Predicate)
      */
+    @SuppressWarnings("deprecation")
     public static <T> Pair<Nullable<T>, Nullable<T>> findFirstAndLast(final Collection<? extends T> c, final Predicate<? super T> predicate)
             throws IllegalArgumentException {
         N.checkArgNotNull(predicate, cs.predicate);
 
-        return findFirstAndLast(c, predicate, predicate);
+        if (isEmptyCollectionFast(c)) {
+            return Pair.of(Nullable.empty(), Nullable.empty());
+        }
+
+        final Nullable<T> first = N.findFirst(c, predicate);
+
+        if (first.isEmpty()) {
+            return Pair.of(Nullable.empty(), Nullable.empty());
+        }
+
+        return Pair.of(first, N.findLast(c, predicate));
     }
 
     /**
@@ -4448,7 +4940,7 @@ public final class Iterables {
         N.checkArgNotNull(predicateForFirst, cs.predicateForFirst);
         N.checkArgNotNull(predicateForLast, cs.predicateForLast);
 
-        if (N.isEmpty(c)) {
+        if (isEmptyCollectionFast(c)) {
             return Pair.of(Nullable.empty(), Nullable.empty());
         }
 
@@ -4483,7 +4975,21 @@ public final class Iterables {
     public static <T> Pair<OptionalInt, OptionalInt> findFirstAndLastIndex(final T[] a, final Predicate<? super T> predicate) throws IllegalArgumentException {
         N.checkArgNotNull(predicate, cs.predicate);
 
-        return findFirstAndLastIndex(a, predicate, predicate);
+        if (N.isEmpty(a)) {
+            return Pair.of(OptionalInt.empty(), OptionalInt.empty());
+        }
+
+        final OptionalInt first = N.findFirstIndex(a, predicate);
+
+        if (first.isEmpty()) {
+            return Pair.of(OptionalInt.empty(), OptionalInt.empty());
+        }
+
+        if (first.getAsInt() == a.length - 1) {
+            return Pair.of(first, first);
+        }
+
+        return Pair.of(first, N.findLastIndex(a, predicate));
     }
 
     /**
@@ -4544,6 +5050,7 @@ public final class Iterables {
      * @param predicate the predicate to test for the first and last elements.
      * @return a {@code Pair} whose first value is the index of the first element matching {@code predicate} (or empty {@code OptionalInt}) and whose second value is the index of the last element matching {@code predicate} (or empty {@code OptionalInt}).
      * @throws IllegalArgumentException if {@code predicate} is {@code null}.
+     * @throws ArithmeticException if a matching element's index exceeds {@link Integer#MAX_VALUE}.
      * @see #findFirstAndLastIndex(Collection, Predicate, Predicate)
      * @see #findFirstOrLastIndex(Collection, Predicate, Predicate)
      * @see N#findFirstIndex(Collection, Predicate)
@@ -4553,7 +5060,17 @@ public final class Iterables {
             throws IllegalArgumentException {
         N.checkArgNotNull(predicate, cs.predicate);
 
-        return findFirstAndLastIndex(c, predicate, predicate);
+        if (isEmptyCollectionFast(c)) {
+            return Pair.of(OptionalInt.empty(), OptionalInt.empty());
+        }
+
+        final OptionalInt first = N.findFirstIndex(c, predicate);
+
+        if (first.isEmpty()) {
+            return Pair.of(OptionalInt.empty(), OptionalInt.empty());
+        }
+
+        return Pair.of(first, N.findLastIndex(c, predicate));
     }
 
     /**
@@ -4577,6 +5094,7 @@ public final class Iterables {
      * @param predicateForLast the predicate to test for the last element.
      * @return a {@code Pair} whose first value is the index of the first element matching {@code predicateForFirst} (or empty {@code OptionalInt}) and whose second value is the index of the last element matching {@code predicateForLast} (or empty {@code OptionalInt}).
      * @throws IllegalArgumentException if any of {@code predicateForFirst}, {@code predicateForLast} is {@code null}.
+     * @throws ArithmeticException if a matching element's index exceeds {@link Integer#MAX_VALUE}.
      * @see #findFirstAndLastIndex(Collection, Predicate)
      * @see #findFirstOrLastIndex(Collection, Predicate, Predicate)
      * @see N#findFirstIndex(Collection, Predicate)
@@ -4587,7 +5105,7 @@ public final class Iterables {
         N.checkArgNotNull(predicateForFirst, cs.predicateForFirst);
         N.checkArgNotNull(predicateForLast, cs.predicateForLast);
 
-        if (N.isEmpty(c)) {
+        if (isEmptyCollectionFast(c)) {
             return Pair.of(OptionalInt.empty(), OptionalInt.empty());
         }
 
@@ -4625,7 +5143,7 @@ public final class Iterables {
      * @see N#fill(Object[], Object)
      * @see N#fill(Object[], int, int, Object)
      * @see Fn#s(com.landawn.abacus.util.function.Supplier)
-     * @see Fn#s(Object, com.landawn.abacus.util.function.Function)
+     * @see Fn#s(Object, java.util.function.Function)
      * @see Suppliers#of(com.landawn.abacus.util.function.Supplier)
      * @see Suppliers#of(Object, com.landawn.abacus.util.function.Function)
      */
@@ -4666,7 +5184,7 @@ public final class Iterables {
      * @see N#fill(Object[], Object)
      * @see N#fill(Object[], int, int, Object)
      * @see Fn#s(com.landawn.abacus.util.function.Supplier)
-     * @see Fn#s(Object, com.landawn.abacus.util.function.Function)
+     * @see Fn#s(Object, java.util.function.Function)
      * @see Suppliers#of(com.landawn.abacus.util.function.Supplier)
      * @see Suppliers#of(Object, com.landawn.abacus.util.function.Function)
      */
@@ -4714,7 +5232,7 @@ public final class Iterables {
      * @see N#padLeft(List, int, Object)
      * @see N#padRight(List, int, Object)
      * @see Fn#s(com.landawn.abacus.util.function.Supplier)
-     * @see Fn#s(Object, com.landawn.abacus.util.function.Function)
+     * @see Fn#s(Object, java.util.function.Function)
      * @see Suppliers#of(com.landawn.abacus.util.function.Supplier)
      * @see Suppliers#of(Object, com.landawn.abacus.util.function.Function)
      */
@@ -4773,7 +5291,7 @@ public final class Iterables {
      * @see N#padLeft(List, int, Object)
      * @see N#padRight(List, int, Object)
      * @see Fn#s(com.landawn.abacus.util.function.Supplier)
-     * @see Fn#s(Object, com.landawn.abacus.util.function.Function)
+     * @see Fn#s(Object, java.util.function.Function)
      * @see Suppliers#of(com.landawn.abacus.util.function.Supplier)
      * @see Suppliers#of(Object, com.landawn.abacus.util.function.Function)
      */
@@ -4799,19 +5317,23 @@ public final class Iterables {
                 // The in-place prefix goes through the in-range branch below (a ListIterator for a large
                 // non-RandomAccess list), not a per-index set(i, ..) loop, which is quadratic on a LinkedList.
                 fill(list, fromIndex, size, supplier);
-            } else {
-                // Pad the [size, fromIndex) gap with null to align with N.fill(List, int, int, Object);
-                // only the [fromIndex, toIndex) slots are populated from the supplier.
-                for (int i = size; i < fromIndex; i++) {
-                    list.add(null);
-                }
+            }
+
+            if (list.getClass() == ArrayList.class) {
+                ((ArrayList<?>) list).ensureCapacity(toIndex);
+            }
+
+            // Pad the [size, fromIndex) gap with null to align with N.fill(List, int, int, Object);
+            // only the [fromIndex, toIndex) slots are populated from the supplier.
+            for (int i = size; i < fromIndex; i++) {
+                list.add(null);
             }
 
             for (int i = 0, len = toIndex - list.size(); i < len; i++) {
                 list.add(supplier.get());
             }
         } else {
-            if (toIndex - fromIndex < N.FILL_THRESHOLD || list instanceof RandomAccess) {
+            if (size < N.FILL_THRESHOLD || toIndex - fromIndex <= 1 || list instanceof RandomAccess) {
                 for (int i = fromIndex; i < toIndex; i++) {
                     list.set(i, supplier.get());
                 }
@@ -4859,7 +5381,7 @@ public final class Iterables {
      * @param source the source list from which elements are to be copied. May be {@code null} or empty; in that case the method does nothing.
      * @param destination the destination list into which elements are to be copied. Must not be {@code null}, including when {@code source} is {@code null} or empty.
      * @throws IllegalArgumentException if {@code destination} is {@code null}.
-     * @throws IndexOutOfBoundsException if {@code destination.size() < src.size()} (the source does not fit in the destination).
+     * @throws IndexOutOfBoundsException if {@code destination.size() < source.size()} (the source does not fit in the destination).
      * @throws UnsupportedOperationException if at least one element is copied and the destination does not support replacing existing elements.
      * @see #copyInto(List, int, List, int, int)
      * @see java.util.Collections#copy(List, List)
@@ -4877,14 +5399,14 @@ public final class Iterables {
             throw new IndexOutOfBoundsException("Source of size " + source.size() + " does not fit in dest of size " + destination.size());
         }
 
-        Collections.copy(destination, source);
+        copyInto(source, 0, destination, 0, source.size());
     }
 
     // Moved from Class CommonUtil/N to Iterables to avoid ambiguity with N.copy(Object, Collection<String>).
     /**
-     * Copies a portion of one list into another. The portion to be copied begins at the index srcPos in the source list and spans length elements.
-     * The elements are copied into the destination list starting at position destPos. Both source and destination positions are zero-based.
-     * If {@code source} and {@code destination} are the same list <i>object</i> ({@code source == dest}) and the ranges overlap, the source
+     * Copies a portion of one list into another. The portion to be copied begins at the index {@code srcPos} in the source list and spans {@code length} elements.
+     * The elements are copied into the destination list starting at position {@code destPos}. Both source and destination positions are zero-based.
+     * If {@code source} and {@code destination} are the same list <i>object</i> ({@code source == destination}) and the ranges overlap, the source
      * elements are copied as if they were first saved to a temporary list. Like {@link System#arraycopy}, which gives this
      * guarantee only for the same array object, overlap between two <i>different</i> list objects that share storage - for
      * example two {@code subList} views of one backing list - is not detected: the elements are then copied one by one in
@@ -4912,7 +5434,7 @@ public final class Iterables {
      * @param length the number of elements to be copied. {@code 0} copies no elements, but positions are still validated;
      *               either list may be {@code null} only when its corresponding position is {@code 0}.
      * @throws IllegalArgumentException if {@code length} is negative.
-     * @throws IndexOutOfBoundsException if {@code srcPos + length > src.size()} or {@code destPos + length > dest.size()} or either position is negative.
+     * @throws IndexOutOfBoundsException if {@code srcPos + length > source.size()} or {@code destPos + length > destination.size()} or either position is negative.
      *         A {@code null} list counts as size {@code 0}, so a {@code null} {@code source} or {@code destination} with {@code length > 0} (or a non-zero position)
      *         also throws this exception.
      * @throws UnsupportedOperationException if at least one element is copied and the destination does not support replacing existing elements.
@@ -4931,35 +5453,43 @@ public final class Iterables {
             return;
         }
 
-        final List<? extends T> src;
-        final int srcFrom;
-
+        // Forward overlap on the same list: copy in reverse order to avoid overwriting unread source
+        // elements in O(1) extra space instead of materializing a snapshot list.
         if (source == destination && destPos > srcPos && destPos < srcPos + length) {
-            // Forward overlap on the same list: read from a snapshot so no element is overwritten before it is read.
-            src = new ArrayList<>(source.subList(srcPos, srcPos + length));
-            srcFrom = 0;
-        } else {
-            src = source;
-            srcFrom = srcPos;
+            if (destination instanceof RandomAccess) {
+                for (int i = length - 1; i >= 0; i--) {
+                    destination.set(destPos + i, source.get(srcPos + i));
+                }
+            } else {
+                final ListIterator<? extends T> srcIterator = source.listIterator(srcPos + length);
+                final ListIterator<? super T> destIterator = destination.listIterator(destPos + length);
+
+                for (int i = 0; i < length; i++) {
+                    destIterator.previous();
+                    destIterator.set(srcIterator.previous());
+                }
+            }
+
+            return;
         }
 
         // How to write is decided by the destination alone: a RandomAccess list that supports set(int, E) need not
         // support ListIterator.set (CopyOnWriteArrayList does not), so the source's type must not route the writes
         // through the destination's list iterator.
         if (destination instanceof RandomAccess) {
-            if (src instanceof RandomAccess) {
+            if (source instanceof RandomAccess) {
                 for (int i = 0; i < length; i++) {
-                    destination.set(destPos + i, src.get(srcFrom + i));
+                    destination.set(destPos + i, source.get(srcPos + i));
                 }
             } else {
-                final Iterator<? extends T> srcIterator = src.listIterator(srcFrom);
+                final Iterator<? extends T> srcIterator = source.listIterator(srcPos);
 
                 for (int i = 0; i < length; i++) {
                     destination.set(destPos + i, srcIterator.next());
                 }
             }
         } else {
-            final ListIterator<? extends T> srcIterator = src.listIterator(srcFrom);
+            final ListIterator<? extends T> srcIterator = source.listIterator(srcPos);
             final ListIterator<? super T> destIterator = destination.listIterator(destPos);
 
             for (int i = 0; i < length; i++) {
@@ -5277,22 +5807,88 @@ public final class Iterables {
      * @param <T> the type of the elements.
      */
     public static class SetView<T> extends AbstractSet<T> {
+        private static final Class<?> SMALL_JDK_SET = Set.of(1).getClass();
+        private static final Class<?> GENERAL_JDK_SET = Set.of().getClass();
+
         private final Set<? extends T> backingSet;
+        private final boolean distinctByEquals;
 
         /**
          * Creates a view backed by the specified set. The set is not copied, so later changes to it
          * are visible through this view.
          *
          * @param set the backing set; must not be {@code null}.
+         * @param distinctByEquals whether elements emitted by this view are unique according to equals
          * @throws IllegalArgumentException if the backing collection is {@code null}.
          */
-        SetView(final Set<? extends T> set) throws IllegalArgumentException {
+        SetView(final Set<? extends T> set, final boolean distinctByEquals) throws IllegalArgumentException {
             backingSet = N.checkArgNotNull(set, cs.set);
+            this.distinctByEquals = distinctByEquals;
+        }
+
+        private static boolean usesEquals(final Set<?> set) {
+            if (set == null || set instanceof java.util.EnumSet<?>) {
+                return true;
+            }
+            // An identity set, a comparator-based set, or an opaque wrapper around either can
+            // contain equal elements even if its own spliterator advertises DISTINCT.
+            final Class<?> type = set.getClass();
+            return type == HashSet.class || type == java.util.LinkedHashSet.class || type == SMALL_JDK_SET || type == GENERAL_JDK_SET;
         }
 
         @Override
         public ObjIterator<T> iterator() {
             return ObjIterator.of(backingSet.iterator());
+        }
+
+        /**
+         * Returns a late-binding, unsized spliterator. It reports {@link Spliterator#DISTINCT}
+         * when the contributing sets are known to enforce uniqueness by equality.
+         *
+         * <p>The underlying iterator is created on the first traversal, not when this method (or {@code stream()}) is
+         * called, so a backing-set change made between creating the stream and running its terminal operation is seen
+         * rather than failing with {@code ConcurrentModificationException}, as for a JDK collection's spliterator. The
+         * spliterator is unsized because {@link #size()} of a union, intersection or difference view walks the backing
+         * set(s); not calling it also keeps a short-circuiting traversal from probing elements it never reaches.</p>
+         *
+         * @return a late-binding spliterator over the elements of this view
+         */
+        @Override
+        public Spliterator<T> spliterator() {
+            // Review 2026-11-28: Spliterators.spliteratorUnknownSize(iterator(), ...) bound the backing iterator eagerly,
+            // so stream(), then a backing-set change, then the terminal operation threw ConcurrentModificationException.
+            return new Spliterators.AbstractSpliterator<>(Long.MAX_VALUE, distinctByEquals ? Spliterator.DISTINCT : 0) {
+                private Iterator<T> iter;
+
+                private Iterator<T> iter() {
+                    if (iter == null) {
+                        iter = iterator();
+                    }
+
+                    return iter;
+                }
+
+                @Override
+                public boolean tryAdvance(final Consumer<? super T> action) {
+                    Objects.requireNonNull(action);
+
+                    final Iterator<T> it = iter();
+
+                    if (it.hasNext()) {
+                        action.accept(it.next());
+                        return true;
+                    }
+
+                    return false;
+                }
+
+                @Override
+                public void forEachRemaining(final Consumer<? super T> action) {
+                    Objects.requireNonNull(action);
+
+                    iter().forEachRemaining(action);
+                }
+            };
         }
 
         @Override
@@ -5463,7 +6059,7 @@ public final class Iterables {
      *
      * <p>Results are undefined if {@code set1} and {@code set2} are sets based on different
      * equivalence relations (as {@link HashSet}, {@link TreeSet}, and the {@link Map#keySet} of an
-     * {@code IdentityHashMap} all are).
+     * {@code IdentityHashMap} all are).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5500,13 +6096,11 @@ public final class Iterables {
                         // elements to set2 during the first phase, and an iterator taken up front would then fail
                         // with ConcurrentModificationException (the elements it yields later are already in set2).
                         private Iterator<? extends T> iter2 = null;
-                        private final T NONE = (T) N.NULL_SENTINEL; //NOSONAR
-                        private T next = NONE;
-                        private T tmp = null;
+                        private T next = (T) N.NULL_SENTINEL; //NOSONAR
 
                         @Override
                         public boolean hasNext() {
-                            if (iter1.hasNext() || next != NONE) {
+                            if (iter1.hasNext() || next != N.NULL_SENTINEL) {
                                 return true;
                             }
 
@@ -5515,14 +6109,15 @@ public final class Iterables {
                             }
 
                             while (iter2.hasNext()) {
-                                next = iter2.next();
+                                // `next` is assigned only after the membership probe succeeds: a contains() that throws leaves no
+                                // stale cached element behind, so hasNext()/next() do not later hand out an unchecked candidate.
+                                final T candidate = iter2.next();
 
-                                if (!set1.contains(next)) {
+                                if (!set1.contains(candidate)) {
+                                    next = candidate;
                                     return true;
                                 }
                             }
-
-                            next = NONE;
 
                             return false;
                         }
@@ -5540,9 +6135,9 @@ public final class Iterables {
                             if (iter1.hasNext()) {
                                 return iter1.next();
                             } else {
-                                tmp = next;
-                                next = NONE;
-                                return tmp;
+                                final T result = next;
+                                next = (T) N.NULL_SENTINEL; //NOSONAR
+                                return result;
                             }
                         }
                     };
@@ -5579,7 +6174,7 @@ public final class Iterables {
         // destination re-does it with its OWN notion of equality, so two backing elements that set1 considers
         // equal both survive in, say, an identity-based destination - a two-element copy of a one-element view.
         // The inherited copyInto(set) drains this view instead, which is what it promises.
-        return new SetView<>(tmp);
+        return new SetView<>(tmp, SetView.usesEquals(set1) && SetView.usesEquals(set2));
     }
 
     /**
@@ -5591,20 +6186,20 @@ public final class Iterables {
      *
      * <p>Results are undefined if {@code set1} and {@code set2} are sets based on different
      * equivalence relations (as {@code HashSet}, {@code TreeSet}, and the keySet of an {@code
-     * IdentityHashMap} all are).
+     * IdentityHashMap} all are).</p>
      *
      * <p>{@link SetView#isEmpty()}, {@link SetView#size()} and {@link SetView#iterator()} all reach their
      * answer through the same {@code contains} probes, so a set whose {@code contains} rejects an element it
      * is asked about - a {@link TreeSet} asked about {@code null}, say - propagates that exception from all
      * three alike, rather than from only some of them. Each of them still stops as soon as its own answer is
      * settled, so an element past that point is probed by none of them: {@code isEmpty()} can therefore return
-     * normally where {@code size()}, which has to visit every element, throws.
+     * normally where {@code size()}, which has to visit every element, throws.</p>
      *
      * <p><b>Note:</b> The returned view performs slightly better when {@code set1} is the smaller of
      * the two sets. If you have reason to believe one of your sets will generally be smaller than the
      * other, pass it first. Unfortunately, since this method sets the generic type of the returned
      * set based on the type of the first set passed, this could in rare cases force you to make a
-     * cast.
+     * cast.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5644,25 +6239,24 @@ public final class Iterables {
                 public ObjIterator<T> iterator() {
                     return new ObjIterator<>() {
                         private final Iterator<T> iter1 = set1.iterator();
-                        private final T NONE = (T) N.NULL_SENTINEL; //NOSONAR
-                        private T next = NONE;
-                        private T tmp = null;
+                        private T next = (T) N.NULL_SENTINEL; //NOSONAR
 
                         @Override
                         public boolean hasNext() {
-                            if (next != NONE) {
+                            if (next != N.NULL_SENTINEL) {
                                 return true;
                             }
 
                             while (iter1.hasNext()) {
-                                next = iter1.next();
+                                // `next` is assigned only after the membership probe succeeds: a contains() that throws leaves no
+                                // stale cached element behind, so hasNext()/next() do not later hand out an unchecked candidate.
+                                final T candidate = iter1.next();
 
-                                if (set2.contains(next)) {
+                                if (set2.contains(candidate)) {
+                                    next = candidate;
                                     return true;
                                 }
                             }
-
-                            next = NONE;
 
                             return false;
                         }
@@ -5677,9 +6271,9 @@ public final class Iterables {
                                 throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                             }
 
-                            tmp = next;
-                            next = NONE;
-                            return tmp;
+                            final T result = next;
+                            next = (T) N.NULL_SENTINEL; //NOSONAR
+                            return result;
                         }
                     };
                 }
@@ -5696,7 +6290,7 @@ public final class Iterables {
 
                 @Override
                 public int size() {
-                    int size = 0;
+                    long size = 0;
 
                     for (final T e : set1) {
                         if (set2.contains(e)) {
@@ -5704,7 +6298,7 @@ public final class Iterables {
                         }
                     }
 
-                    return size;
+                    return Numbers.saturatedCastToInt(size);
                 }
 
                 @Override
@@ -5725,7 +6319,7 @@ public final class Iterables {
             };
         }
 
-        return new SetView<>(tmp);
+        return new SetView<>(tmp, set2 == null || SetView.usesEquals(set1));
     }
 
     /**
@@ -5753,18 +6347,18 @@ public final class Iterables {
      * <p>The iteration order of the returned set matches that of {@code set1}.
      * Elements in {@code set2} that are not present in {@code set1} are simply ignored.
      * The returned view is backed by both non-{@code null} input sets, so changes to either set are
-     * reflected in the view, including when that set was empty when this method was called.
+     * reflected in the view, including when that set was empty when this method was called.</p>
      *
      * <p>Results are undefined if {@code set1} and {@code set2} are sets based on different
      * equivalence relations (as {@link HashSet}, {@link TreeSet}, and the keySet of an
-     * {@code IdentityHashMap} all are).
+     * {@code IdentityHashMap} all are).</p>
      *
      * <p>{@link SetView#isEmpty()}, {@link SetView#size()} and {@link SetView#iterator()} all reach their
      * answer through the same {@code contains} probes, so a set whose {@code contains} rejects an element it
      * is asked about - a {@link TreeSet} asked about {@code null}, say - propagates that exception from all
      * three alike, rather than from only some of them. Each of them still stops as soon as its own answer is
      * settled, so an element past that point is probed by none of them: {@code isEmpty()} can therefore return
-     * normally where {@code size()}, which has to visit every element, throws.
+     * normally where {@code size()}, which has to visit every element, throws.</p>
      *
      * @param <T> the type of the elements.
      * @param set1 the base set whose elements may be included in the result. May be {@code null} or empty.
@@ -5793,25 +6387,24 @@ public final class Iterables {
                 public ObjIterator<T> iterator() {
                     return new ObjIterator<>() {
                         private final Iterator<T> iter1 = set1.iterator();
-                        private final T NONE = (T) N.NULL_SENTINEL; //NOSONAR
-                        private T next = NONE;
-                        private T tmp = null;
+                        private T next = (T) N.NULL_SENTINEL; //NOSONAR
 
                         @Override
                         public boolean hasNext() {
-                            if (next != NONE) {
+                            if (next != N.NULL_SENTINEL) {
                                 return true;
                             }
 
                             while (iter1.hasNext()) {
-                                next = iter1.next();
+                                // `next` is assigned only after the membership probe succeeds: a contains() that throws leaves no
+                                // stale cached element behind, so hasNext()/next() do not later hand out an unchecked candidate.
+                                final T candidate = iter1.next();
 
-                                if (!set2.contains(next)) {
+                                if (!set2.contains(candidate)) {
+                                    next = candidate;
                                     return true;
                                 }
                             }
-
-                            next = NONE;
 
                             return false;
                         }
@@ -5826,9 +6419,9 @@ public final class Iterables {
                                 throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                             }
 
-                            tmp = next;
-                            next = NONE;
-                            return tmp;
+                            final T result = next;
+                            next = (T) N.NULL_SENTINEL; //NOSONAR
+                            return result;
                         }
                     };
                 }
@@ -5840,7 +6433,7 @@ public final class Iterables {
 
                 @Override
                 public int size() {
-                    int size = 0;
+                    long size = 0;
 
                     for (final T e : set1) {
                         if (!set2.contains(e)) {
@@ -5848,7 +6441,7 @@ public final class Iterables {
                         }
                     }
 
-                    return size;
+                    return Numbers.saturatedCastToInt(size);
                 }
 
                 @Override
@@ -5869,7 +6462,7 @@ public final class Iterables {
             };
         }
 
-        return new SetView<>(tmp);
+        return new SetView<>(tmp, SetView.usesEquals(set1));
     }
 
     /**
@@ -5890,18 +6483,18 @@ public final class Iterables {
      *
      * <p>The iteration order of the returned set is undefined.
      * The returned view is backed by both non-{@code null} input sets, so changes in the original
-     * sets are reflected in the view, including when a set was empty when this method was called.
+     * sets are reflected in the view, including when a set was empty when this method was called.</p>
      *
      * <p>Results are undefined if {@code set1} and {@code set2} are sets based on different
      * equivalence relations (as {@link HashSet}, {@link TreeSet}, and the keySet of an
-     * {@code IdentityHashMap} all are).
+     * {@code IdentityHashMap} all are).</p>
      *
      * <p>{@link SetView#isEmpty()}, {@link SetView#size()} and {@link SetView#iterator()} all reach their
      * answer through the same {@code contains} probes, so a set whose {@code contains} rejects an element it
      * is asked about - a {@link TreeSet} asked about {@code null}, say - propagates that exception from all
      * three alike, rather than from only some of them. Each of them still stops as soon as its own answer is
      * settled, so an element past that point is probed by none of them: {@code isEmpty()} can therefore return
-     * normally where {@code size()}, which has to visit every element, throws.
+     * normally where {@code size()}, which has to visit every element, throws.</p>
      *
      * @param <T> the type of the elements.
      * @param set1 the first set. May be {@code null} or empty.
@@ -5931,20 +6524,21 @@ public final class Iterables {
                         // Created lazily, once set1 is exhausted - see union(): copyInto(set2) adds to set2 during
                         // the first phase, which would make an up-front set2 iterator fail fast.
                         private Iterator<? extends T> iter2 = null;
-                        private final T NONE = (T) N.NULL_SENTINEL; //NOSONAR
-                        private T next = NONE;
-                        private T tmp = null;
+                        private T next = (T) N.NULL_SENTINEL; //NOSONAR
 
                         @Override
                         public boolean hasNext() {
-                            if (next != NONE) {
+                            if (next != N.NULL_SENTINEL) {
                                 return true;
                             }
 
                             while (iter1.hasNext()) {
-                                next = iter1.next();
+                                // `next` is assigned only after the membership probe succeeds: a contains() that throws leaves no
+                                // stale cached element behind, so hasNext()/next() do not later hand out an unchecked candidate.
+                                final T candidate = iter1.next();
 
-                                if (!set2.contains(next)) {
+                                if (!set2.contains(candidate)) {
+                                    next = candidate;
                                     return true;
                                 }
                             }
@@ -5954,14 +6548,15 @@ public final class Iterables {
                             }
 
                             while (iter2.hasNext()) {
-                                next = iter2.next();
+                                // `next` is assigned only after the membership probe succeeds: a contains() that throws leaves no
+                                // stale cached element behind, so hasNext()/next() do not later hand out an unchecked candidate.
+                                final T candidate = iter2.next();
 
-                                if (!set1.contains(next)) {
+                                if (!set1.contains(candidate)) {
+                                    next = candidate;
                                     return true;
                                 }
                             }
-
-                            next = NONE;
 
                             return false;
                         }
@@ -5976,9 +6571,9 @@ public final class Iterables {
                                 throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                             }
 
-                            tmp = next;
-                            next = NONE;
-                            return tmp;
+                            final T result = next;
+                            next = (T) N.NULL_SENTINEL; //NOSONAR
+                            return result;
                         }
                     };
                 }
@@ -6031,7 +6626,7 @@ public final class Iterables {
             };
         }
 
-        return new SetView<>(tmp);
+        return new SetView<>(tmp, SetView.usesEquals(set1) && SetView.usesEquals(set2));
     }
 
     /**
@@ -6107,7 +6702,7 @@ public final class Iterables {
      * <p>Elements appear in these subsets in the same iteration order as they
      * appeared in the input set. The order in which these subsets appear in the
      * outer set is undefined. Note that the power set of the empty set is not the
-     * empty set, but a one-element set containing the empty set.
+     * empty set, but a one-element set containing the empty set.</p>
      *
      * <p>The returned set and its constituent sets use {@code equals} to decide
      * whether two elements are identical, even if the input set uses a different
@@ -6118,7 +6713,7 @@ public final class Iterables {
      * n} after collapsing equal elements is of size {@code 2^n}, its memory usage is only {@code O(n)}. When the
      * power set is constructed, the input set is merely copied. Only as the
      * power set is iterated are the individual subsets created, and these subsets
-     * themselves occupy only a small constant amount of memory.
+     * themselves occupy only a small constant amount of memory.</p>
      *
      * <p>A {@code null} set is treated as an empty set, whose power set is a one-element set containing the empty set.</p>
      *
@@ -6174,7 +6769,7 @@ public final class Iterables {
      * @return a {@code List} of {@code List}s representing the rollup of the collection, starting with an empty list and progressively including more elements; for {@code n} elements the result contains {@code n + 1} lists. Never {@code null}.
      */
     public static <T> List<List<T>> rollup(final Collection<? extends T> c) {
-        final List<List<T>> res = new ArrayList<>();
+        final List<List<T>> res = new ArrayList<>(N.isEmpty(c) ? 1 : (c.size() < Integer.MAX_VALUE ? c.size() + 1 : Integer.MAX_VALUE));
         res.add(new ArrayList<>());
 
         if (N.notEmpty(c)) {
@@ -6198,22 +6793,21 @@ public final class Iterables {
      *
      * <p><i>Notes:</i> This is an implementation of the Plain Changes algorithm
      * for permutation generation, described in Knuth's "The Art of Computer
-     * Programming", Volume 4, Chapter 7, Section 7.2.1.2.
+     * Programming", Volume 4, Chapter 7, Section 7.2.1.2.</p>
      *
      * <p>If the input collection contains equal elements, some of the generated
-     * permutations will be equal.
+     * permutations will be equal.</p>
      *
-     * <p>An empty collection has only one permutation, which is an empty list.
+     * <p>An empty collection has only one permutation, which is an empty list.</p>
      *
      * <p>Like {@link #powerSet(Set)}, {@link #rollup(Collection)} and {@link #cartesianProduct(Collection)},
      * a {@code null} input is treated as an empty collection (yielding the single empty permutation).</p>
      *
      * <p><b>Size caveat:</b> the returned collection reports {@code n!} through {@link Collection#size()}, which
      * saturates at {@link Integer#MAX_VALUE} once {@code n >= 13} (13! already exceeds the {@code int} range).
-     * Iteration still yields every permutation, but operations that rely on the reported size have limits:
-     * {@code toArray()} and array-backed copies can throw {@link OutOfMemoryError}, and
-     * {@code stream().count()} silently returns the saturated {@code Integer.MAX_VALUE} rather than the true count.
-     * For large inputs iterate the result directly, or use {@link com.landawn.abacus.util.stream.Stream}/{@link Seq}.</p>
+     * Its spliterator reports the exact count when it fits in a {@code long}, and an unknown size
+     * otherwise. Iteration still yields every permutation. Materializing them all in an array can
+     * exceed the array size limit or the available memory.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6248,18 +6842,18 @@ public final class Iterables {
      * Computer Programming", Volume 4, Chapter 7, Section 7.2.1.2. The
      * iteration order follows the lexicographical order. This means that
      * the first permutation will be in ascending order, and the last will be in
-     * descending order.
+     * descending order.</p>
      *
      * <p>Duplicate elements are considered equal. For example, the collection [1, 1]
      * will have only one permutation, instead of two. This is why the elements
-     * have to implement {@link Comparable}.
+     * have to implement {@link Comparable}.</p>
      *
      * <p>If elements compare equal but are not equal by {@code equals}, {@code contains} checks the actual
      * generated arrangements. That check can traverse every distinct permutation; when all input values that
      * compare equal are also equal by {@code equals}, membership instead compares element multiplicities by
      * {@code equals}, regardless of the candidate elements' ordering keys.</p>
      *
-     * <p>An empty collection has only one permutation, which is an empty list.
+     * <p>An empty collection has only one permutation, which is an empty list.</p>
      *
      * <p>Like {@link #powerSet(Set)}, {@link #rollup(Collection)} and {@link #cartesianProduct(Collection)},
      * a {@code null} input is treated as an empty collection (yielding the single empty permutation).</p>
@@ -6269,10 +6863,9 @@ public final class Iterables {
      * of elements that compare equal under the natural ordering - which saturates at {@link Integer#MAX_VALUE}
      * once that count exceeds the {@code int} range. It is therefore the <i>distinct</i> count that decides
      * saturation, not {@code n}: 13 distinct elements already saturate, while 20 mutually equal ones report 1.
-     * Iteration still yields every permutation, but once the size saturates, operations relying on it have limits:
-     * {@code toArray()} and array-backed copies can throw {@link OutOfMemoryError}, and
-     * {@code stream().count()} silently returns the saturated {@code Integer.MAX_VALUE} rather than the true count.
-     * For large inputs iterate the result directly, or use {@link com.landawn.abacus.util.stream.Stream}/{@link Seq}.</p>
+     * Its spliterator reports the exact count when it fits in a {@code long}, and an unknown size
+     * otherwise. Iteration still yields every permutation. Materializing them all in an array can
+     * exceed the array size limit or the available memory.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6334,17 +6927,17 @@ public final class Iterables {
      * Computer Programming", Volume 4, Chapter 7, Section 7.2.1.2. The
      * iteration order follows the lexicographical order. This means that
      * the first permutation will be in ascending order, and the last will be in
-     * descending order.
+     * descending order.</p>
      *
      * <p>Elements that compare equal are considered equal, and no new permutations
-     * are created by swapping them.
+     * are created by swapping them.</p>
      *
      * <p>If elements compare equal but are not equal by {@code equals}, {@code contains} checks the actual
      * generated arrangements. That check can traverse every distinct permutation; when all input values that
      * compare equal are also equal by {@code equals}, membership instead compares element multiplicities by
      * {@code equals}, regardless of the candidate elements' ordering keys.</p>
      *
-     * <p>An empty collection has only one permutation, which is an empty list.
+     * <p>An empty collection has only one permutation, which is an empty list.</p>
      *
      * <p>Like {@link #powerSet(Set)}, {@link #rollup(Collection)} and {@link #cartesianProduct(Collection)},
      * a {@code null} input is treated as an empty collection (yielding the single empty permutation).</p>
@@ -6354,10 +6947,9 @@ public final class Iterables {
      * of elements this {@code comparator} considers equal - which saturates at {@link Integer#MAX_VALUE} once that
      * count exceeds the {@code int} range. It is therefore the <i>distinct</i> count that decides saturation, not
      * {@code n}: 13 distinct elements already saturate, while 20 mutually equal ones report 1.
-     * Iteration still yields every permutation, but once the size saturates, operations relying on it have limits:
-     * {@code toArray()} and array-backed copies can throw {@link OutOfMemoryError}, and
-     * {@code stream().count()} silently returns the saturated {@code Integer.MAX_VALUE} rather than the true count.
-     * For large inputs iterate the result directly, or use {@link com.landawn.abacus.util.stream.Stream}/{@link Seq}.</p>
+     * Its spliterator reports the exact count when it fits in a {@code long}, and an unknown size
+     * otherwise. Iteration still yields every permutation. Materializing them all in an array can
+     * exceed the array size limit or the available memory.</p>
      *
      * <p>The returned collection is a lazy view: {@code toString()} therefore renders the <i>sorted input</i>
      * elements ({@code orderedPermutations([1, 2, 3])}) rather than materialising every permutation. Wrap it in a
@@ -6398,7 +6990,7 @@ public final class Iterables {
      * {@code get(i)} for the same index returns a fresh tuple. A returned tuple can be kept and modified directly.</p>
      *
      * <p>The result is guaranteed to be in the "traditional", lexicographical
-     * order for Cartesian products that you would get from nesting for loops:
+     * order for Cartesian products that you would get from nesting for loops:</p>
      * <pre>{@code
      * List<List<String>> lists = Arrays.asList(Arrays.asList("S", "M"), Arrays.asList("red", "blue"));
      * for (String size : lists.get(0)) {
@@ -6412,13 +7004,13 @@ public final class Iterables {
      * <p>Note that if any input list is empty, the Cartesian product will also be
      * empty. If no lists at all are provided (an empty list), the resulting
      * Cartesian product has one element, an empty list (counter-intuitive, but
-     * mathematically consistent).
+     * mathematically consistent).</p>
      *
      * <p><i>Performance notes:</i> while the cartesian product of lists of size
      * {@code m, n, p} is a list of size {@code m x n x p}, its actual memory
      * consumption is much smaller. When the cartesian product is constructed, the
      * input lists are merely copied. Only as the resulting list is iterated are
-     * the individual lists created, and these are not retained after iteration.
+     * the individual lists created, and these are not retained after iteration.</p>
      *
      * <p>The returned list is a lazy view: {@code toString()} therefore renders the axes
      * ({@code cartesianProduct([[1, 2], [A, B]])}) rather than materialising every tuple. Wrap it in a
@@ -6465,7 +7057,7 @@ public final class Iterables {
      * {@code get(i)} for the same index returns a fresh tuple. A returned tuple can be kept and modified directly.</p>
      *
      * <p>The result is guaranteed to be in the "traditional", lexicographical
-     * order for Cartesian products that you would get from nesting for loops:
+     * order for Cartesian products that you would get from nesting for loops:</p>
      * <pre>{@code
      * List<List<String>> lists = Arrays.asList(Arrays.asList("S", "M"), Arrays.asList("red", "blue"));
      * for (String size : lists.get(0)) {
@@ -6479,13 +7071,13 @@ public final class Iterables {
      * <p>Note that if any input list is empty, the Cartesian product will also be
      * empty. If no lists at all are provided (an empty list), the resulting
      * Cartesian product has one element, an empty list (counter-intuitive, but
-     * mathematically consistent).
+     * mathematically consistent).</p>
      *
      * <p><i>Performance notes:</i> while the cartesian product of lists of size
      * {@code m, n, p} is a list of size {@code m x n x p}, its actual memory
      * consumption is much smaller. When the cartesian product is constructed, the
      * input lists are merely copied. Only as the resulting list is iterated are
-     * the individual lists created, and these are not retained after iteration.
+     * the individual lists created, and these are not retained after iteration.</p>
      *
      * <p>The returned list is a lazy view: {@code toString()} therefore renders the axes
      * ({@code cartesianProduct([[1, 2], [A, B]])}) rather than materialising every tuple. Wrap it in a
@@ -6549,7 +7141,7 @@ public final class Iterables {
             }
         }
 
-        return true;
+        return counts.isEmpty();
     }
 
     /**
@@ -6666,7 +7258,7 @@ public final class Iterables {
         }
 
         private static <T> ImmutableMap<T, Integer> indexMap(final Collection<T> c) {
-            final Map<T, Integer> map = new LinkedHashMap<>();
+            final Map<T, Integer> map = N.newLinkedHashMap(c.size());
 
             for (final T e : c) {
                 // Identity/comparator sets may contain elements equal under ordinary Set equality.
@@ -6748,6 +7340,13 @@ public final class Iterables {
         }
     }
 
+    private static <T> Spliterator<List<T>> permutationSpliterator(final Collection<List<T>> permutations, final long exactSize) {
+        // A count-only stream needs no iterator or permutation work arrays.
+        final Iterator<List<T>> iterator = ObjIterator.defer(permutations::iterator);
+        return exactSize < 0 ? Spliterators.spliteratorUnknownSize(iterator, Spliterator.ORDERED)
+                : Spliterators.spliterator(iterator, exactSize, Spliterator.ORDERED);
+    }
+
     /**
      * The Class PermutationCollection.
      *
@@ -6765,6 +7364,12 @@ public final class Iterables {
         @Override
         public int size() {
             return Numbers.saturatedFactorial(inputList.size());
+        }
+
+        @Override
+        public Spliterator<List<T>> spliterator() {
+            final long size = Numbers.saturatedFactorialToLong(inputList.size());
+            return permutationSpliterator(this, size == Long.MAX_VALUE ? -1 : size);
         }
 
         @Override
@@ -6805,8 +7410,8 @@ public final class Iterables {
         /** The comparator. */
         final Comparator<? super T> comparator;
 
-        /** The size. */
-        final int size;
+        /** Exact count, or -1 when the count exceeds the long range. */
+        final long exactSize;
 
         /** Whether comparator ties distinguish values under ordinary collection equality. */
         final boolean hasUnequalTies;
@@ -6818,7 +7423,7 @@ public final class Iterables {
             inputList = new ArrayList<>(input);
             N.sort(inputList, comparator);
             this.comparator = comparator;
-            size = calculateSize(inputList, comparator);
+            exactSize = calculateSize(inputList, comparator);
 
             boolean unequalTies = false;
             for (int i = 1; i < inputList.size(); i++) {
@@ -6832,7 +7437,12 @@ public final class Iterables {
 
         @Override
         public int size() {
-            return size;
+            return exactSize < 0 ? Integer.MAX_VALUE : Numbers.saturatedCastToInt(exactSize);
+        }
+
+        @Override
+        public Spliterator<List<T>> spliterator() {
+            return permutationSpliterator(this, exactSize);
         }
 
         @Override
@@ -6906,40 +7516,34 @@ public final class Iterables {
          * @param <T> the type of the elements.
          * @param sortedInputList the sorted input list.
          * @param comparator the comparator to determine the order of the elements.
-         * @return the number of permutations, or {@code Integer.MAX_VALUE} if the number is too large.
+         * @return the exact number of permutations, or -1 if it exceeds the long range
          * @throws ClassCastException if input elements cannot be compared using the selected ordering.
          */
-        private static <T> int calculateSize(final List<T> sortedInputList, final Comparator<? super T> comparator) throws ClassCastException {
+        private static <T> long calculateSize(final List<T> sortedInputList, final Comparator<? super T> comparator) throws ClassCastException {
             long permutations = 1;
-            int n = 1;
-            int r = 1;
-            while (n < sortedInputList.size()) {
-                final int comparison = comparator.compare(sortedInputList.get(n - 1), sortedInputList.get(n));
+            int groupSize = 1;
 
-                if (comparison < 0) {
-                    // We move to the next non-repeated element.
-                    permutations *= Numbers.saturatedBinomial(n, r);
-                    r = 0;
-                    if (!isPositiveInt(permutations)) {
-                        return Integer.MAX_VALUE;
+            for (int i = 1, size = sortedInputList.size(); i < size; i++) {
+                if (comparator.compare(sortedInputList.get(i - 1), sortedInputList.get(i)) < 0) {
+                    permutations = countWithGroup(permutations, i, groupSize);
+                    if (permutations < 0) {
+                        return -1;
                     }
+                    groupSize = 0;
                 }
-
-                n++;
-                r++;
+                groupSize++;
             }
 
-            permutations *= Numbers.saturatedBinomial(n, r);
-
-            if (!isPositiveInt(permutations)) {
-                return Integer.MAX_VALUE;
-            }
-
-            return (int) permutations;
+            return sortedInputList.isEmpty() ? 1 : countWithGroup(permutations, sortedInputList.size(), groupSize);
         }
 
-        private static boolean isPositiveInt(final long n) {
-            return n >= 0 && n <= Integer.MAX_VALUE;
+        private static long countWithGroup(final long permutations, final int elements, final int groupSize) {
+            try {
+                return Math.multiplyExact(permutations, Numbers.binomialExactToLong(elements, groupSize));
+            } catch (final ArithmeticException overflow) {
+                // size() can saturate to int, but a SIZED spliterator must give a true count.
+                return -1;
+            }
         }
     }
 
@@ -7053,7 +7657,7 @@ public final class Iterables {
         }
 
         private int productIndexOf(final Object obj, final boolean last) {
-            if (!(obj instanceof final List<?> c) || (c.size() != axes.length)) {
+            if (axesSizeProduct[0] == 0 || !(obj instanceof final List<?> c) || (c.size() != axes.length)) {
                 return -1;
             }
 
@@ -7148,8 +7752,8 @@ public final class Iterables {
          * @param a the backing array.
          * @param fromIndex the start index of the slice, inclusive.
          * @param toIndex the end index of the slice, exclusive.
-         * @throws IndexOutOfBoundsException if a list-backed slice has a negative start index or an end index beyond the list size.
-         * @throws IllegalArgumentException if a list-backed slice has {@code fromIndex > toIndex}.
+         * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > a.length} (zero for a {@code null} array).
+         * @throws IllegalArgumentException if {@code fromIndex > toIndex}.
          */
         Slice(final T[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException, IllegalArgumentException {
             this(Array.asList(a), fromIndex, toIndex);
@@ -7162,8 +7766,8 @@ public final class Iterables {
          * @param c the backing list; must not be {@code null}.
          * @param fromIndex the start index of the slice, inclusive.
          * @param toIndex the end index of the slice, exclusive.
-         * @throws IllegalArgumentException if {@code c} is {@code null}, or if a list-backed slice has {@code fromIndex > toIndex}.
-         * @throws IndexOutOfBoundsException if a list-backed slice has a negative start index or an end index beyond the list size.
+         * @throws IllegalArgumentException if {@code c} is {@code null} or {@code fromIndex > toIndex}.
+         * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex > c.size()}.
          */
         Slice(final List<? extends T> c, final int fromIndex, final int toIndex) throws IllegalArgumentException, IndexOutOfBoundsException {
             super(listSliceBacking(N.checkArgNotNull(c, cs.c), fromIndex, toIndex));
@@ -7175,22 +7779,62 @@ public final class Iterables {
          * Creates a slice over the {@code [fromIndex, toIndex)} range of the specified collection.
          * The collection is wrapped, not copied, so later changes to it are visible through this slice.
          * When {@code c} is not a {@code List} the range is applied by skipping/limiting during iteration.
-         * A {@code null} collection is stored as an empty backing and yields an empty slice.
+         * A {@code null} collection is treated as size {@code 0} and yields an empty slice when {@code fromIndex == 0} and {@code toIndex == 0}.
          *
-         * @param c the backing collection; may be {@code null}, in which case the slice is empty.
+         * @param c the backing collection; may be {@code null} (treated as size {@code 0}).
          * @param fromIndex the start index of the slice, inclusive.
          * @param toIndex the end index of the slice, exclusive.
-         * @throws IndexOutOfBoundsException if a list-backed slice has a negative start index or an end index beyond the list size.
-         * @throws IllegalArgumentException if a list-backed slice has {@code fromIndex > toIndex}.
+         * @throws IndexOutOfBoundsException if {@code fromIndex < 0} or {@code toIndex} exceeds the collection size (zero for a {@code null} collection).
+         * @throws IllegalArgumentException if {@code fromIndex > toIndex}.
          */
         Slice(final Collection<? extends T> c, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException, IllegalArgumentException {
-            super(c instanceof List ? ((List<T>) c).subList(fromIndex, toIndex) : c);
+            super(collectionSliceBacking(c, fromIndex, toIndex));
             this.fromIndex = c instanceof List ? 0 : fromIndex;
             this.toIndex = c instanceof List ? toIndex - fromIndex : toIndex;
         }
 
+        /**
+         * Creates a slice over a non-{@code List} collection whose range the caller has already validated against
+         * {@code c}'s size, as {@link CommonUtil#slice(Collection, int, int)} does. It skips the constructor's own
+         * validation, which would compute the size a second time - {@code size()} is O(n) for collections such as
+         * {@link java.util.concurrent.ConcurrentLinkedQueue}.
+         *
+         * @param c the non-{@code List} backing collection; must not be {@code null}.
+         * @param fromIndex the validated start index of the slice, inclusive.
+         * @param toIndex the validated end index of the slice, exclusive.
+         * @return a slice over {@code [fromIndex, toIndex)} of {@code c}
+         */
+        static <T> Slice<T> ofValidatedRange(final Collection<? extends T> c, final int fromIndex, final int toIndex) {
+            return new Slice<>(c, fromIndex, toIndex, true);
+        }
+
+        /** Trusted constructor behind {@link #ofValidatedRange(Collection, int, int)}; the flag only selects it. */
+        private Slice(final Collection<? extends T> c, final int fromIndex, final int toIndex, @SuppressWarnings("unused") final boolean rangeValidated) {
+            super(c);
+            this.fromIndex = fromIndex;
+            this.toIndex = toIndex;
+        }
+
         private static <E> List<? extends E> listSliceBacking(final List<? extends E> c, final int fromIndex, final int toIndex) {
             return fromIndex == 0 && toIndex == c.size() ? c : c.subList(fromIndex, toIndex);
+        }
+
+        private static <E> Collection<? extends E> collectionSliceBacking(final Collection<? extends E> c, final int fromIndex, final int toIndex) {
+            if (c instanceof List) {
+                return listSliceBacking((List<? extends E>) c, fromIndex, toIndex);
+            }
+
+            final int size = N.size(c);
+
+            if (fromIndex < 0 || toIndex > size) {
+                throw new IndexOutOfBoundsException("Index range [" + fromIndex + ", " + toIndex + ") out of bounds for size " + size);
+            }
+
+            if (fromIndex > toIndex) {
+                throw new IllegalArgumentException("fromIndex(" + fromIndex + ") > toIndex(" + toIndex + ")");
+            }
+
+            return c == null ? Collections.emptyList() : c;
         }
 
         @Override
@@ -7221,6 +7865,12 @@ public final class Iterables {
 
         @Override
         public boolean isEmpty() {
+            if (fromIndex == toIndex) {
+                return true;
+            } else if (fromIndex == 0) {
+                return coll.isEmpty();
+            }
+
             return size() == 0;
         }
 
@@ -7237,7 +7887,11 @@ public final class Iterables {
          */
         @Override
         public int size() {
-            final int backingSize = coll == null ? 0 : coll.size();
+            if (fromIndex == toIndex) {
+                return 0;
+            }
+
+            final int backingSize = coll.size();
 
             return N.min(toIndex, backingSize) - N.min(fromIndex, backingSize); //NOSONAR
         }
@@ -7277,20 +7931,18 @@ public final class Iterables {
 
         @Override
         public ObjIterator<T> iterator() {
-            if (coll == null || fromIndex == toIndex) {
+            if (fromIndex == toIndex) {
                 return ObjIterator.empty();
             }
 
             final Iterator<T> iter = coll.iterator();
 
-            if (fromIndex == 0 && toIndex == coll.size()) {
-                return ObjIterator.of(iter);
-            } else if (fromIndex == 0) {
-                return Iterators.limit(iter, toIndex - fromIndex); //NOSONAR
-            } else if (toIndex == coll.size()) {
-                return Iterators.skip(iter, fromIndex);
+            if (fromIndex == 0) {
+                // Always enforce the upper bound without calling coll.size(): size() can be O(n), and a live/concurrent
+                // backing collection growing past toIndex would otherwise yield elements beyond toIndex.
+                return Iterators.limit(iter, toIndex);
             } else {
-                return Iterators.skipAndLimit(iter, fromIndex, toIndex - fromIndex); //NOSONAR
+                return Iterators.skipAndLimit(iter, fromIndex, toIndex - fromIndex);
             }
         }
 
@@ -7349,26 +8001,38 @@ public final class Iterables {
          * @throws ArrayStoreException if a slice element cannot be stored in the runtime component type of {@code a}.
          */
         @Override
-        public <A> A[] toArray(A[] a) throws NullPointerException, ArrayStoreException {
+        public <A> A[] toArray(final A[] a) throws NullPointerException, ArrayStoreException {
             final int size = size();
-
-            if (a.length < size) {
-                a = N.copyOf(a, size);
-            }
+            final A[] r = a.length >= size ? a
+                    : (a.getClass() == Object[].class ? (A[]) new Object[size] : (A[]) N.newArray(a.getClass().getComponentType(), size));
 
             final Iterator<T> iter = this.iterator();
             int i = 0;
 
             // See toArray(): hasNext() guards against the live backing collection shrinking mid-drain.
             for (; i < size && iter.hasNext(); i++) {
-                a[i] = (A) iter.next();
+                r[i] = (A) iter.next();
             }
 
-            if (a.length > i) {
-                a[i] = null;
-            }
+            if (r == a) {
+                if (a.length > i) {
+                    a[i] = null;
+                }
 
-            return a;
+                return a;
+            } else if (a.length < i) {
+                // Allocated r for initial size(), and the shrunk count still exceeds a.length: trim r to exact length.
+                return i == r.length ? r : N.copyOf(r, i);
+            } else {
+                // Backing collection shrank enough to fit in the caller's array after all.
+                System.arraycopy(r, 0, a, 0, i);
+
+                if (a.length > i) {
+                    a[i] = null;
+                }
+
+                return a;
+            }
         }
     }
 
@@ -7382,10 +8046,9 @@ public final class Iterables {
      * @throws IllegalArgumentException if the specified {@code arg} is {@code null} or empty.
      */
     static <T> Iterator<T> iterateNonEmpty(final Iterable<T> arg, final String argNameOrErrorMsg) throws IllegalArgumentException {
-        final Iterator<T> iter = arg == null ? ObjIterator.empty() : arg.iterator();
-        final boolean isNullOrEmpty = arg == null || (arg instanceof Collection ? ((Collection<T>) arg).isEmpty() : !iter.hasNext());
+        final Iterator<T> iter = isEmptyCollectionFast(arg) ? null : arg.iterator();
 
-        if (isNullOrEmpty) {
+        if (iter == null || !iter.hasNext()) {
             if (argNameOrErrorMsg.indexOf(' ') == N.INDEX_NOT_FOUND) {
                 throw new IllegalArgumentException("'" + argNameOrErrorMsg + "' cannot be null or empty");
             } else {

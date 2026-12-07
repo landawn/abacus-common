@@ -18,8 +18,8 @@ import com.landawn.abacus.util.Throwables;
 
 /**
  * Represents a task that takes no arguments and returns no result.
- * This interface extends {@link java.lang.Runnable} and is parameterized so that
- * {@link #run()} may only propagate unchecked exceptions ({@code RuntimeException}).
+ * This interface extends {@link java.lang.Runnable} and {@link Throwables.Runnable}
+ * (parameterized with {@code RuntimeException}) so that {@link #run()} may only propagate unchecked exceptions.
  * Lambdas that need to throw checked exceptions should use {@link Throwables.Runnable}
  * with an appropriate exception type instead.
  *

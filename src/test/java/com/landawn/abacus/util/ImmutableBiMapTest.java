@@ -866,4 +866,34 @@ public class ImmutableBiMapTest extends TestBase {
         assertEquals(new BiMap<String, Integer>(), fromBiMap);
     }
     // ---- deep review 2026-10-16 verify G121 end ----
+
+    @Test
+    public void testDirectBiMapSuperDelegationAndNullCheck() {
+        assertThrows(NullPointerException.class, () -> new ImmutableBiMap<String, Integer>(null));
+        assertThrows(NullPointerException.class, () -> new ImmutableBiMap<String, Integer>(null, true));
+
+        final BiMap<String, Integer> backing = BiMap.of("a", 1, "b", 2);
+        final ImmutableBiMap<String, Integer> wrapped = ImmutableBiMap.wrap(backing);
+        assertSame(backing, wrapped.map);
+        assertTrue(wrapped.containsValue(2));
+        assertFalse(wrapped.containsValue(99));
+        assertEquals(Integer.valueOf(1), wrapped.getOrDefault("a", -1));
+        assertEquals(Integer.valueOf(-1), wrapped.getOrDefault("missing", -1));
+        assertEquals(ImmutableMap.of("a", 1, "b", 2), wrapped);
+        assertEquals(wrapped, ImmutableMap.of("a", 1, "b", 2));
+    }
+
+    @Test
+    public void testBuilder_LazyDefaultStoragePreservesOrderAndOwnership() {
+        final ImmutableBiMap<String, Integer> emptyBuilt = ImmutableBiMap.<String, Integer> builder().build();
+        assertTrue(emptyBuilt.isEmpty());
+        assertTrue(emptyBuilt.keySet().spliterator().hasCharacteristics(java.util.Spliterator.ORDERED));
+        assertSame(emptyBuilt, ImmutableBiMap.copyOf((java.util.Map<String, Integer>) emptyBuilt));
+
+        final ImmutableBiMap<String, Integer> built = ImmutableBiMap.<String, Integer> builder().put("c", 3).put("a", 1).put("b", 2).build();
+        assertEquals(java.util.List.of("c", "a", "b"), new java.util.ArrayList<>(built.keySet()));
+        assertEquals(java.util.List.of(3, 1, 2), new java.util.ArrayList<>(built.values()));
+        assertEquals(java.util.List.of(3, 1, 2), new java.util.ArrayList<>(built.inverse().keySet()));
+        assertSame(built, ImmutableBiMap.copyOf((java.util.Map<String, Integer>) built));
+    }
 }

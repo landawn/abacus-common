@@ -101,6 +101,66 @@ class InputStreamTypeDispatchAuditTest extends TestBase {
         assertEquals(List.of("quotation", "quotation", "conversion", "quotation", "quotation"), calls);
     }
 
+    // Review 2026-11-28: nothing is written before the subclass conversion returns, and a null conversion result is the
+    // unquoted null literal (as AbstractType.serializeTo), for the built-in ASCII stream types' subclasses too.
+    @Test
+    void customConversionWritesNothingOnFailureAndNullResultAsUnquotedNull() throws IOException {
+        final IllegalStateException failure = new IllegalStateException("custom stream conversion failed");
+        final InputStreamType[] failing = { new InputStreamType("AuditFailingQuotedStreamText") {
+            @Override
+            public String stringOf(final InputStream input) {
+                throw failure;
+            }
+        }, new AsciiStreamType() {
+            @Override
+            public String stringOf(final InputStream input) {
+                throw failure;
+            }
+        }, new ClobAsciiStreamType() {
+            @Override
+            public String stringOf(final InputStream input) {
+                throw failure;
+            }
+        } };
+        final InputStreamType[] nullResult = { new InputStreamType("AuditNullResultStreamText") {
+            @Override
+            public String stringOf(final InputStream input) {
+                return null;
+            }
+        }, new AsciiStreamType() {
+            @Override
+            public String stringOf(final InputStream input) {
+                return null;
+            }
+        }, new ClobAsciiStreamType() {
+            @Override
+            public String stringOf(final InputStream input) {
+                return null;
+            }
+        } };
+
+        for (final char quotation : new char[] { 0, '"', '\'' }) {
+            final JsonSerConfig config = new JsonSerConfig().setStringQuotation(quotation);
+
+            for (final InputStreamType type : failing) {
+                final StringWriter output = new StringWriter();
+                final BufferedJsonWriter writer = Objectory.createBufferedJsonWriter(output);
+                try {
+                    assertSame(failure, assertThrows(IllegalStateException.class, () -> type.serializeTo(writer, new TrackingInput("raw"), config)));
+                    writer.flush();
+                    assertEquals("", output.toString(), type.getClass().getSuperclass().getSimpleName() + " quotation=" + (int) quotation);
+                } finally {
+                    Objectory.recycle(writer);
+                }
+            }
+
+            for (final InputStreamType type : nullResult) {
+                assertEquals("null", render(type, new TrackingInput("raw"), config),
+                        type.getClass().getSuperclass().getSimpleName() + " quotation=" + (int) quotation);
+            }
+        }
+    }
+
     private static <T> String render(final Type<T> type, final T value, final JsonSerConfig config) throws IOException {
         final StringWriter output = new StringWriter();
         final BufferedJsonWriter writer = Objectory.createBufferedJsonWriter(output);

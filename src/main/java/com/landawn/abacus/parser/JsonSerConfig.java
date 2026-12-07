@@ -582,19 +582,18 @@ public class JsonSerConfig extends JsonXmlSerConfig<JsonSerConfig> {
         if (obj != null && obj.getClass() == getClass()) {
             final JsonSerConfig other = (JsonSerConfig) obj;
 
-            return N.equals(getIgnoredPropNames(), other.getIgnoredPropNames()) && N.equals(getCharQuotation(), other.getCharQuotation()) //NOSONAR
-                    && N.equals(getStringQuotation(), other.getStringQuotation()) && N.equals(getDateTimeFormat(), other.getDateTimeFormat())
-                    && N.equals(getExclusion(), other.getExclusion()) && N.equals(isSkipTransientField(), other.isSkipTransientField())
-                    && N.equals(isPrettyFormat(), other.isPrettyFormat()) && N.equals(isWriteLongAsString(), other.isWriteLongAsString())
-                    && N.equals(writeNullStringAsEmpty, other.writeNullStringAsEmpty) && N.equals(writeNullNumberAsZero, other.writeNullNumberAsZero)
-                    && N.equals(writeNullBooleanAsFalse, other.writeNullBooleanAsFalse)
-                    && N.equals(isWriteBigDecimalAsPlain(), other.isWriteBigDecimalAsPlain()) && N.equals(isFailOnEmptyBean(), other.isFailOnEmptyBean())
-                    && N.equals(isCircularReferenceSupported(), other.isCircularReferenceSupported()) && N.equals(getIndentation(), other.getIndentation())
-                    && N.equals(getPropNamingPolicy(), other.getPropNamingPolicy()) && N.equals(writeNullToEmpty, other.writeNullToEmpty)
-                    && N.equals(writeDatasetAsRows, other.writeDatasetAsRows) && N.equals(writeRowColumnKeyType, other.writeRowColumnKeyType)
-                    && N.equals(writeColumnType, other.writeColumnType) && N.equals(quotePropName, other.quotePropName)
-                    && N.equals(quoteMapKey, other.quoteMapKey) && N.equals(bracketRootValue, other.bracketRootValue)
-                    && N.equals(wrapRootValue, other.wrapRootValue);
+            return getCharQuotation() == other.getCharQuotation() //NOSONAR
+                    && getStringQuotation() == other.getStringQuotation() && getDateTimeFormat() == other.getDateTimeFormat()
+                    && getExclusion() == other.getExclusion() && isSkipTransientField() == other.isSkipTransientField()
+                    && isPrettyFormat() == other.isPrettyFormat() && isWriteLongAsString() == other.isWriteLongAsString()
+                    && writeNullStringAsEmpty == other.writeNullStringAsEmpty && writeNullNumberAsZero == other.writeNullNumberAsZero
+                    && writeNullBooleanAsFalse == other.writeNullBooleanAsFalse && isWriteBigDecimalAsPlain() == other.isWriteBigDecimalAsPlain()
+                    && isFailOnEmptyBean() == other.isFailOnEmptyBean() && isCircularReferenceSupported() == other.isCircularReferenceSupported()
+                    && getPropNamingPolicy() == other.getPropNamingPolicy() && writeNullToEmpty == other.writeNullToEmpty
+                    && writeDatasetAsRows == other.writeDatasetAsRows && writeRowColumnKeyType == other.writeRowColumnKeyType
+                    && writeColumnType == other.writeColumnType && quotePropName == other.quotePropName && quoteMapKey == other.quoteMapKey
+                    && bracketRootValue == other.bracketRootValue && wrapRootValue == other.wrapRootValue && N.equals(getIndentation(), other.getIndentation())
+                    && N.equals(getIgnoredPropNames(), other.getIgnoredPropNames());
         }
 
         return false;

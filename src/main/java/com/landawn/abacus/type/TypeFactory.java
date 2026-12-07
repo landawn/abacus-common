@@ -39,6 +39,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -222,6 +225,19 @@ public final class TypeFactory {
     /** Spelling {@link #getJavaTypeName(java.lang.reflect.Type)} gives an upper-bounded wildcard argument. */
     private static final String WILDCARD_UPPER_BOUND_PREFIX = "? extends ";
 
+    private static final ThreadLocal<Set<String>> RESOLVING_FALLBACK_TYPE_NAMES = new ThreadLocal<>();
+
+    private static final class RecursiveFallbackTypeException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+        static final RecursiveFallbackTypeException INSTANCE = new RecursiveFallbackTypeException();
+
+        @SuppressWarnings("sync-override")
+        @Override
+        public Throwable fillInStackTrace() {
+            return this;
+        }
+    }
+
     static final Class<?> guavaMultisetClass; // could be null if Guava library is not in the classpath.
     static final Class<?> guavaMultimapClass; // could be null if Guava library is not in the classpath.
 
@@ -335,6 +351,7 @@ public final class TypeFactory {
             classes.add(com.landawn.abacus.type.ImmutableMapEntryType.class);
             classes.add(com.landawn.abacus.type.MapEntryType.class);
             classes.add(com.landawn.abacus.type.PairType.class);
+            classes.add(com.landawn.abacus.type.TripleType.class);
             classes.add(com.landawn.abacus.type.Tuple1Type.class);
             classes.add(com.landawn.abacus.type.Tuple2Type.class);
             classes.add(com.landawn.abacus.type.Tuple3Type.class);
@@ -402,7 +419,7 @@ public final class TypeFactory {
             classes.add(com.landawn.abacus.type.PrimitiveShortArrayType.class);
             classes.add(com.landawn.abacus.type.PrimitiveShortListType.class);
             classes.add(com.landawn.abacus.type.PrimitiveShortType.class);
-            // classes.add(com.landawn.abacus.type.RangeType.class);
+            classes.add(com.landawn.abacus.type.RangeType.class);
             classes.add(com.landawn.abacus.type.ReaderType.class);
             classes.add(com.landawn.abacus.type.RefType.class);
             classes.add(com.landawn.abacus.type.RowIdType.class);
@@ -422,11 +439,21 @@ public final class TypeFactory {
             classes.add(com.landawn.abacus.type.UUIDType.class);
             classes.add(com.landawn.abacus.type.XMLType.class);
             classes.add(com.landawn.abacus.type.MultisetType.class);
+            classes.add(com.landawn.abacus.type.ListMultimapType.class);
             classes.add(com.landawn.abacus.type.SetMultimapType.class);
             classes.add(com.landawn.abacus.type.MultimapType.class);
+            classes.add(UpperBoundedWildcardType.class);
 
             classes.add(com.landawn.abacus.type.BooleanCharType.class);
             classes.add(com.landawn.abacus.type.BooleanIntType.class);
+
+            if (guavaMultisetClass != null) {
+                classes.add(com.landawn.abacus.type.GuavaMultisetType.class);
+            }
+
+            if (guavaMultimapClass != null) {
+                classes.add(com.landawn.abacus.type.GuavaMultimapType.class);
+            }
         }
 
         // initialize external types
@@ -478,12 +505,16 @@ public final class TypeFactory {
                     final Type<?> type = (Type<?>) cls.getDeclaredConstructor().newInstance();
                     typePool.put(type.name(), type);
 
+                    // Of the several handlers for String / InputStream / Reader only the plain one owns the simple and
+                    // canonical class-name keys. Bug fix: the Reader slot named CharacterStreamType, so
+                    // getType("java.io.Reader") returned the CharacterStream handler while getType(Reader.class) returned
+                    // ReaderType; both now resolve to ReaderType.
                     if (!(type.javaType().equals(String.class) || type.javaType().equals(InputStream.class) || type.javaType().equals(Reader.class)
                             || type instanceof MillisCalendarType || type instanceof MillisDateType || type instanceof MillisTimeType
                             || type instanceof MillisTimestampType || type instanceof BytesType || type instanceof BooleanCharType
                             || type instanceof BooleanIntType)
                             || (StringType.class.equals(type.getClass()) || InputStreamType.class.equals(type.getClass())
-                                    || CharacterStreamType.class.equals(type.getClass()))) {
+                                    || ReaderType.class.equals(type.getClass()))) {
                         if (!(type instanceof JUDateType || type instanceof JdkOptionalIntType || type instanceof JdkOptionalLongType
                                 || type instanceof JdkOptionalDoubleType || type instanceof JdkOptionalType || type instanceof JdkDurationType
                                 || type.getClass().getSimpleName().startsWith("Joda"))) { // conflict with DateType.
@@ -523,22 +554,37 @@ public final class TypeFactory {
             typePool.put(PrimitiveBooleanType.BOOL, booleanType);
         }
 
+        // Bug fix: the "more than one handler per Java class" count below used to run over typePool.values(), where a
+        // handler registered under several keys (name, simple name, canonical name - almost all of them) was counted
+        // once per key and so skipped as a duplicate; javaType2TypeCache was seeded only for the builtinType classes
+        // and single-key handlers. Counting identity-distinct handlers seeds every non-parameterized built-in whose
+        // Java class has exactly one handler (Integer, Long, UUID ...), as intended.
+        final Set<Type<?>> distinctTypes = Collections.newSetFromMap(new IdentityHashMap<>(typePool.size()));
+        distinctTypes.addAll(typePool.values());
+
         final Type<?> typeType = typePool.get(TypeType.TYPE);
 
-        for (final Type<?> type : N.newHashSet(typePool.values())) {
-            typePool.put(type.getClass().getSimpleName(), typeType);
-            typePool.put(type.getClass().getCanonicalName(), typeType);
+        for (final Class<?> cls : classes) {
+            if (Type.class.isAssignableFrom(cls) && !cls.isInterface() && !Modifier.isAbstract(cls.getModifiers())) {
+                typePool.put(cls.getSimpleName(), typeType);
+
+                final String canonicalName = cls.getCanonicalName();
+
+                if (canonicalName != null) {
+                    typePool.put(canonicalName, typeType);
+                }
+            }
         }
 
         final Set<Class<?>> builtinType = N.asSet(StringType.class, PrimitiveByteArrayType.class, DateType.class, TimeType.class, TimestampType.class,
                 CalendarType.class, BooleanType.class, ReaderType.class, InputStreamType.class);
-        final Multiset<Class<?>> typeClassMultiset = N.newMultiset(typePool.size());
+        final Multiset<Class<?>> typeClassMultiset = N.newMultiset(distinctTypes.size());
 
-        for (final Type<?> type : typePool.values()) {
+        for (final Type<?> type : distinctTypes) {
             typeClassMultiset.add(type.javaType());
         }
 
-        for (final Type<?> type : typePool.values()) {
+        for (final Type<?> type : distinctTypes) {
             if (typeClassMultiset.getCount(type.javaType()) > 1 && !builtinType.contains(type.getClass())) {
                 if (type.getClass().getPackage() == null || !type.getClass().getPackageName().startsWith("com.landawn.abacus.type")) {
                     logger.info("More than one type is defined for class: " + getClassName(type.javaType()) + ". Ignore type: " + type.name());
@@ -674,20 +720,27 @@ public final class TypeFactory {
         final TypeAttrParser parsed = TypeAttrParser.parse(name);
         final String[] arguments = parsed.getTypeParameters();
         final String className = parsed.getClassName();
-        if (arguments.length > 0 && (className.equalsIgnoreCase(JSONType.JSON) || className.equalsIgnoreCase(XMLType.XML)
-                || className.equalsIgnoreCase(TypeType.TYPE) || className.equalsIgnoreCase(ClazzType.CLAZZ))) {
+        if (className.equalsIgnoreCase(JSONType.JSON) || className.equalsIgnoreCase(XMLType.XML)
+                || (arguments.length > 0 && (className.equalsIgnoreCase(TypeType.TYPE) || className.equalsIgnoreCase(ClazzType.CLAZZ)))) {
             return null;
         }
         final Type<?> rawType = getType(className);
+        if (rawType.getClass() == ObjectType.class && rawType.javaType() == Object.class && !ObjectType.OBJECT.equals(rawType.name())
+                && !Object.class.getName().equals(rawType.name())) {
+            // An unresolvable class token fabricates an ObjectType fallback over Object.class; do not rewrite it to Object.
+            return null;
+        }
         final Class<?> rawClass = rawType.javaType();
+        final boolean isTwoArgMultimap = Multimap.class.isAssignableFrom(rawClass) && rawClass.getTypeParameters().length == 3 && arguments.length == 2;
 
-        if (parsed.getParameters().length > 0 || arguments.length > 0 && arguments.length != rawClass.getTypeParameters().length) {
+        if (parsed.getParameters().length > 0 || (arguments.length > 0 && arguments.length != rawClass.getTypeParameters().length && !isTwoArgMultimap)) {
             return null;
         }
 
-        java.lang.reflect.Type owner = rawClass.getDeclaringClass();
+        final Class<?> declaringClass = rawClass.getDeclaringClass();
+        java.lang.reflect.Type owner = declaringClass;
 
-        if (owner != null) {
+        if (declaringClass != null) {
             int depth = 0;
             int ownerDelimiter = -1;
 
@@ -705,15 +758,44 @@ public final class TypeFactory {
             }
 
             if (ownerDelimiter >= 0) {
-                owner = parseBeanReflectionType(name.substring(0, ownerDelimiter));
-                if (owner == null) {
-                    return null;
+                final String ownerText = name.substring(0, ownerDelimiter);
+                if (ownerText.indexOf('<') >= 0) {
+                    final java.lang.reflect.Type parsedOwner = parseBeanReflectionType(ownerText);
+
+                    if (parsedOwner == null) {
+                        return null;
+                    } else if (parsedOwner instanceof ParameterizedType pt && pt.getRawType().equals(declaringClass)) {
+                        // Only adopt a parameterized owner matching rawClass's actual declaring class; dotted aliases
+                        // such as "Map.ImmutableEntry" must keep AbstractMap.class as owner.
+                        owner = parsedOwner;
+                    }
                 }
             }
         }
 
         if (arguments.length == 0 && !(owner instanceof ParameterizedType)) {
             return rawClass;
+        }
+
+        if (isTwoArgMultimap) {
+            // 2-argument Multimap<K, V> shorthand expands to Multimap<K, E, V> (where V is a Collection<E>).
+            final Type<?> multimapType = getType(name);
+            final java.lang.reflect.Type keyArg = parseBeanReflectionType(arguments[0]);
+            final java.lang.reflect.Type valCollArg = parseBeanReflectionType(arguments[1]);
+            if (keyArg == null || valCollArg == null) {
+                return null;
+            }
+            final java.lang.reflect.Type elemArg;
+            if (valCollArg instanceof ParameterizedType vpt && vpt.getActualTypeArguments().length == 1) {
+                elemArg = vpt.getActualTypeArguments()[0];
+            } else {
+                final Type<?> elemType = multimapType.parameterTypes().get(1).elementType();
+                elemArg = elemType == null ? Object.class : parseBeanReflectionType(elemType.name());
+                if (elemArg == null) {
+                    return null;
+                }
+            }
+            return new NamedParameterizedType(owner, rawClass, new java.lang.reflect.Type[] { keyArg, elemArg, valCollArg });
         }
 
         final java.lang.reflect.Type[] argumentTypes = new java.lang.reflect.Type[arguments.length];
@@ -727,6 +809,47 @@ public final class TypeFactory {
         return new NamedParameterizedType(owner, rawClass, argumentTypes);
     }
 
+    private static void validateRawFallbackBeanTypeArguments(final String typeName, final Class<?> targetClass, final String[] typeParameters) {
+        final Class<?> declaringClass = targetClass.getDeclaringClass();
+        if (declaringClass != null) {
+            int depth = 0;
+            int ownerDelimiter = -1;
+
+            for (int i = 0; i < typeName.length(); i++) {
+                final char ch = typeName.charAt(i);
+                if (ch == '<') {
+                    depth++;
+                } else if (ch == '>') {
+                    depth--;
+                } else if (depth == 0 && ch == '(') {
+                    break;
+                } else if (depth == 0 && (ch == '.' || ch == '$')) {
+                    ownerDelimiter = i;
+                }
+            }
+
+            if (ownerDelimiter > 0) {
+                final String ownerText = typeName.substring(0, ownerDelimiter);
+                if (ownerText.indexOf('<') >= 0) {
+                    final TypeAttrParser ownerParsed = TypeAttrParser.parse(ownerText);
+                    final String[] ownerTypeParams = ownerParsed.getTypeParameters();
+                    final int expectedOwnerParams = declaringClass.getTypeParameters().length;
+                    if (ownerTypeParams.length != expectedOwnerParams || ownerParsed.getParameters().length > 0) {
+                        throw new IllegalArgumentException("Incorrect owner type parameters: " + typeName);
+                    }
+                    getType(ownerText);
+                    for (final String ownerArg : ownerTypeParams) {
+                        getType(ownerArg);
+                    }
+                }
+            }
+        }
+
+        for (final String typeParam : typeParameters) {
+            getType(typeParam);
+        }
+    }
+
     private static final class NamedParameterizedType implements ParameterizedType {
         private final java.lang.reflect.Type ownerType;
         private final java.lang.reflect.Type rawType;
@@ -735,7 +858,7 @@ public final class TypeFactory {
         NamedParameterizedType(final java.lang.reflect.Type ownerType, final java.lang.reflect.Type rawType, final java.lang.reflect.Type[] typeArguments) {
             this.ownerType = ownerType;
             this.rawType = rawType;
-            this.typeArguments = typeArguments.clone();
+            this.typeArguments = typeArguments;
         }
 
         @Override
@@ -797,7 +920,7 @@ public final class TypeFactory {
         }
     }
 
-    private static final class NamedGenericArrayType implements GenericArrayType {
+    static final class NamedGenericArrayType implements GenericArrayType {
         private final java.lang.reflect.Type componentType;
 
         NamedGenericArrayType(final java.lang.reflect.Type componentType) {
@@ -835,8 +958,8 @@ public final class TypeFactory {
         private final java.lang.reflect.Type[] lowerBounds;
 
         NamedWildcardType(final java.lang.reflect.Type[] upperBounds, final java.lang.reflect.Type[] lowerBounds) {
-            this.upperBounds = upperBounds.clone();
-            this.lowerBounds = lowerBounds.clone();
+            this.upperBounds = upperBounds;
+            this.lowerBounds = lowerBounds;
         }
 
         @Override
@@ -1287,6 +1410,29 @@ public final class TypeFactory {
         }
     }
 
+    private static void checkNoTypeParameters(final String typeName, final String[] typeParameters, final Class<?> targetClass)
+            throws IllegalArgumentException {
+        if (typeParameters.length > 0 && targetClass.getTypeParameters().length == 0) {
+            throw new IllegalArgumentException(
+                    "Incorrect type parameters: " + typeName + ". " + ClassUtil.getSimpleClassName(targetClass) + " Type can only have zero type parameter.");
+        }
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    static Type<?> buildArrayType(final Type<?> componentType) {
+        final Class<?> componentClass = componentType.javaType();
+
+        if (componentClass.isPrimitive()) {
+            if (componentType.isPrimitive()) {
+                return getType(N.newArray(componentClass, 0).getClass());
+            }
+
+            throw new IllegalArgumentException("Cannot create array type for primitive component handler: " + componentType.name());
+        }
+
+        return new ObjectArrayType(componentType);
+    }
+
     /**
      * Mirrors the class dispatch in {@link #getType(String, Class, java.lang.reflect.Type)} WITHOUT constructing a
      * handler: tells whether that dispatch hands {@code targetClass} to a dedicated built-in handler (Map, Collection,
@@ -1395,6 +1541,10 @@ public final class TypeFactory {
                 final Type<?> publishedType = typePool.putIfAbsent(typeName, wildcardType);
                 return (Type<T>) (publishedType == null ? wildcardType : publishedType);
             } else if (typeName.equals("?") || typeName.startsWith("? super ")) {
+                if (typeName.startsWith("? super ")) {
+                    // Validate the lower bound structurally before caching the wildcard handler.
+                    getType(typeName.substring("? super ".length()));
+                }
                 // A lower bound does not restrict the values to arrays: in "? super Integer[]", the
                 // brackets belong to the bound, and the wildcard's upper bound is still Object.
                 type = new ObjectType<>(typeName, Object.class);
@@ -1407,7 +1557,7 @@ public final class TypeFactory {
                 // enforces the same grammar, including rejection of trailing constructor arguments.
                 final Type<?> componentType = javaType instanceof GenericArrayType arrayType ? getType(arrayType.getGenericComponentType())
                         : getType(typeName.substring(0, typeName.length() - 2));
-                final Type<?> arrayType = new ObjectArrayType<>(componentType);
+                final Type<?> arrayType = buildArrayType(componentType);
                 final Type<?> publishedType = typePool.putIfAbsent(typeName, arrayType);
                 return (Type<T>) (publishedType == null ? arrayType : publishedType);
             }
@@ -1483,7 +1633,9 @@ public final class TypeFactory {
                 // owner-parameterized "Outer<X>.Member" (no type parameters of its own, but a distinct
                 // reflect type) keep dispatching, else the RAW class entry would answer for them.
                 final Type registeredType = targetClass != null && typeName.indexOf('<') < 0 && parameters.length == 0
-                        && !(javaType instanceof ParameterizedType) ? javaType2TypeCache.get(targetClass) : null;
+                        && !(javaType instanceof ParameterizedType)
+                        && !(javaType == null && Type.class.isAssignableFrom(targetClass) && targetClass != Type.class) ? javaType2TypeCache.get(targetClass)
+                                : null;
 
                 if (registeredType != null) {
                     type = registeredType;
@@ -1510,6 +1662,7 @@ public final class TypeFactory {
                         type = new ObjectType<>(typeName, Object.class);
                     }
                 } else if (java.util.Date.class.isAssignableFrom(targetClass)) {
+                    checkNoTypeParameters(typeName, typeParameters, targetClass);
                     checkNoParameters(typeName, parameters, targetClass);
 
                     if (Date.class.isAssignableFrom(targetClass)) {
@@ -1522,18 +1675,23 @@ public final class TypeFactory {
                         type = getType(JUDateType.JU_DATE);
                     }
                 } else if (Calendar.class.isAssignableFrom(targetClass)) {
+                    checkNoTypeParameters(typeName, typeParameters, targetClass);
                     checkNoParameters(typeName, parameters, targetClass);
                     type = getType(CalendarType.CALENDAR);
                 } else if (XMLGregorianCalendar.class.isAssignableFrom(targetClass)) {
+                    checkNoTypeParameters(typeName, typeParameters, targetClass);
                     checkNoParameters(typeName, parameters, targetClass);
                     type = getType(XMLGregorianCalendarType.XML_GREGORIAN_CALENDAR);
                 } else if (Reader.class.isAssignableFrom(targetClass)) {
+                    checkNoTypeParameters(typeName, typeParameters, targetClass);
                     checkNoParameters(typeName, parameters, targetClass);
                     type = new ReaderType(targetClass);
                 } else if (InputStream.class.isAssignableFrom(targetClass)) {
+                    checkNoTypeParameters(typeName, typeParameters, targetClass);
                     checkNoParameters(typeName, parameters, targetClass);
                     type = new InputStreamType(targetClass);
                 } else if (ByteBuffer.class.isAssignableFrom(targetClass)) {
+                    checkNoTypeParameters(typeName, typeParameters, targetClass);
                     checkNoParameters(typeName, parameters, targetClass);
                     type = new ByteBufferType(targetClass);
                 } else if (targetClass.isEnum() || Enum.class.isAssignableFrom(targetClass)) {
@@ -1659,9 +1817,11 @@ public final class TypeFactory {
                         type = new RangeType(typeParameters[0]);
                     }
                 } else if (EntityId.class.isAssignableFrom(targetClass)) {
+                    checkNoTypeParameters(typeName, typeParameters, targetClass);
                     checkNoParameters(typeName, parameters, targetClass);
                     type = getType(EntityIdType.ENTITY_ID);
                 } else if (Dataset.class.isAssignableFrom(targetClass)) {
+                    checkNoTypeParameters(typeName, typeParameters, targetClass);
                     checkNoParameters(typeName, parameters, targetClass);
                     type = getType(DatasetType.DATASET);
                 } else if (Sheet.class.isAssignableFrom(targetClass)) {
@@ -2008,38 +2168,61 @@ public final class TypeFactory {
                         type = new MapEntryType(typeParameters[0], typeParameters[1]);
                     }
                 } else if (Number.class.isAssignableFrom(targetClass)) {
+                    checkNoTypeParameters(typeName, typeParameters, targetClass);
                     checkNoParameters(typeName, parameters, targetClass);
                     type = new NumberType(targetClass);
                 } else if (java.sql.SQLXML.class.isAssignableFrom(targetClass)) {
+                    checkNoTypeParameters(typeName, typeParameters, targetClass);
                     checkNoParameters(typeName, parameters, targetClass);
                     type = new SQLXMLType(targetClass);
                 } else if (java.sql.Array.class.isAssignableFrom(targetClass)) {
+                    checkNoTypeParameters(typeName, typeParameters, targetClass);
                     checkNoParameters(typeName, parameters, targetClass);
                     type = new SQLArrayType(targetClass);
                 } else if (java.sql.Ref.class.isAssignableFrom(targetClass)) {
+                    checkNoTypeParameters(typeName, typeParameters, targetClass);
                     checkNoParameters(typeName, parameters, targetClass);
                     type = new RefType(targetClass);
                 } else if (java.sql.RowId.class.isAssignableFrom(targetClass)) {
+                    checkNoTypeParameters(typeName, typeParameters, targetClass);
                     checkNoParameters(typeName, parameters, targetClass);
                     type = new RowIdType(targetClass);
                 } else if (java.sql.Struct.class.isAssignableFrom(targetClass)) {
+                    checkNoTypeParameters(typeName, typeParameters, targetClass);
                     checkNoParameters(typeName, parameters, targetClass);
                     type = new StructType(targetClass);
                 } else if (NClob.class.isAssignableFrom(targetClass)) {
                     // LOB handlers, like the JDBC handlers above, must precede the bean check: a Clob/Blob class with a
                     // getter/setter pair (a SerialClob subclass, a Mockito mock) was typed as a bean, so its content was
                     // dropped ("{}") or its serialization failed, while hasBuiltInType still refused registering a handler for it.
+                    checkNoTypeParameters(typeName, typeParameters, targetClass);
                     checkNoParameters(typeName, parameters, targetClass);
                     type = new NClobType(targetClass);
                 } else if (Clob.class.isAssignableFrom(targetClass)) {
+                    checkNoTypeParameters(typeName, typeParameters, targetClass);
                     checkNoParameters(typeName, parameters, targetClass);
                     type = new ClobType(targetClass);
                 } else if (Blob.class.isAssignableFrom(targetClass)) {
+                    checkNoTypeParameters(typeName, typeParameters, targetClass);
                     checkNoParameters(typeName, parameters, targetClass);
                     type = new BlobType(targetClass);
                 } else if (Beans.isBeanClass(targetClass) && !mutablePrimitiveSimpleClassName.contains(ClassUtil.getSimpleClassName(targetClass))) {
+                    if (typeParameters.length > 0) {
+                        final int declaredCount = targetClass.getTypeParameters().length;
+                        if (declaredCount == 0) {
+                            checkNoTypeParameters(typeName, typeParameters, targetClass);
+                        } else if (typeParameters.length != declaredCount) {
+                            throw new IllegalArgumentException("Incorrect type parameters: " + typeName + ". " + targetClass.getCanonicalName() + " requires "
+                                    + declaredCount + " type parameter(s), but got " + typeParameters.length + ".");
+                        }
+                    }
                     checkNoParameters(typeName, parameters, targetClass);
-                    type = new BeanType(targetClass, javaType == null && typeName.indexOf('<') >= 0 ? parseBeanReflectionType(typeName) : javaType);
+                    final java.lang.reflect.Type beanReflectType = javaType == null && typeName.indexOf('<') >= 0 ? parseBeanReflectionType(typeName)
+                            : javaType;
+                    if (javaType == null && beanReflectType == null && typeName.indexOf('<') >= 0) {
+                        validateRawFallbackBeanTypeArguments(typeName, targetClass, typeParameters);
+                    }
+                    type = new BeanType(targetClass, beanReflectType);
                 } else if (targetClass == Type.class) {
                     // The Type interface itself - "com.landawn.abacus.type.Type<X>" as reflection spells a Type<?> bean
                     // property - is the value type of TypeType like the "Type<X>" spelling above, not a handler class to
@@ -2053,51 +2236,90 @@ public final class TypeFactory {
 
                     type = new TypeType(typeName);
                 } else if (Type.class.isAssignableFrom(targetClass)) {
-                    // Handler classes take their own constructor arguments: "Factory(\"custom,argument\")".
-                    type = TypeAttrParser.newInstance(((Class<?>) targetClass).asSubclass(Type.class), typeName);
+                    if (javaType == targetClass && typeParameters.length == 0 && parameters.length == 0
+                            && (targetClass.isAnonymousClass() || targetClass.isLocalClass() || targetClass.isSynthetic())) {
+                        type = typePool.get(TypeType.TYPE);
+                    } else {
+                        // Handler classes take their own constructor arguments: "Factory(\"custom,argument\")".
+                        type = TypeAttrParser.newInstance(((Class<?>) targetClass).asSubclass(Type.class), typeName);
+                    }
                 } else if (Object[].class.isAssignableFrom(targetClass)) {
+                    checkNoTypeParameters(typeName, typeParameters, targetClass);
                     checkNoParameters(typeName, parameters, targetClass);
                     type = new ObjectArrayType(targetClass);
                 } else {
-                    Type<?> val = null;
+                    Set<String> resolvingFallbackNames = RESOLVING_FALLBACK_TYPE_NAMES.get();
+                    final boolean createdResolvingSet = resolvingFallbackNames == null;
 
-                    for (final Map.Entry<String, Type<?>> entry : typePool.entrySet()) {
-                        val = entry.getValue();
+                    if (createdResolvingSet) {
+                        resolvingFallbackNames = new HashSet<>(4);
+                        RESOLVING_FALLBACK_TYPE_NAMES.set(resolvingFallbackNames);
+                    }
 
-                        if (!(val.isObject() || val.javaType().equals(Object[].class)) && val.javaType().isAssignableFrom(targetClass)) {
-                            try {
-                                if ((val.isParameterizedType() || N.notEmpty(typeParameters) || N.notEmpty(parameters)) && Strings.isNotEmpty(typeName)) {
-                                    final Constructor<? extends Type> constructor = ClassUtil.getDeclaredConstructor(val.getClass(), String.class);
+                    if (!resolvingFallbackNames.add(typeName)) {
+                        // A pooled handler's constructor recursively called TypeFactory.getType(typeName) for the
+                        // same declaration; abort this probe so the outer loop skips it instead of recursing to SOE.
+                        throw RecursiveFallbackTypeException.INSTANCE;
+                    }
 
-                                    if (constructor != null) {
-                                        ClassUtil.setAccessibleQuietly(constructor, true);
-                                        type = ClassUtil.invokeConstructor(constructor, typeName);
-                                    } else if (parameters.length == 0) {
-                                        // With "(...)" arguments an IllegalArgumentException follows below anyway.
-                                        logger.warn(getClassName(val.getClass()) + "(String typeName) {...} should be defined");
-                                    }
-                                } else {
-                                    final Constructor<? extends Type> constructor = ClassUtil.getDeclaredConstructor(val.getClass(), Class.class);
+                    boolean matchedPooledHandler = false;
 
-                                    if (constructor != null) {
-                                        ClassUtil.setAccessibleQuietly(constructor, true);
-                                        type = ClassUtil.invokeConstructor(constructor, targetClass);
-                                    }
+                    try {
+                        Type<?> val = null;
+
+                        for (final Map.Entry<String, Type<?>> entry : typePool.entrySet()) {
+                            val = entry.getValue();
+
+                            if (isSubtypeFallbackCandidate(val) && val.javaType().isAssignableFrom(targetClass)) {
+                                if (val.getClass() != ObjectType.class) {
+                                    matchedPooledHandler = true;
                                 }
-                            } catch (final Throwable e) {
-                                // ignore.
-                                // type = val;
+
+                                try {
+                                    if ((val.isParameterizedType() || N.notEmpty(typeParameters) || N.notEmpty(parameters)) && Strings.isNotEmpty(typeName)) {
+                                        final Constructor<? extends Type> constructor = ClassUtil.getDeclaredConstructor(val.getClass(), String.class);
+
+                                        if (constructor != null) {
+                                            ClassUtil.setAccessibleQuietly(constructor, true);
+                                            type = ClassUtil.invokeConstructor(constructor, typeName);
+                                        } else if (parameters.length == 0 && (typeParameters.length == 0 || targetClass.getTypeParameters().length > 0)) {
+                                            // With "(...)" or invalid "<...>" arguments an IllegalArgumentException follows below anyway.
+                                            logger.warn(getClassName(val.getClass()) + "(String typeName) {...} should be defined");
+                                        }
+                                    } else {
+                                        final Constructor<? extends Type> constructor = ClassUtil.getDeclaredConstructor(val.getClass(), Class.class);
+
+                                        if (constructor != null) {
+                                            ClassUtil.setAccessibleQuietly(constructor, true);
+                                            type = ClassUtil.invokeConstructor(constructor, targetClass);
+                                        }
+                                    }
+                                } catch (final Exception e) {
+                                    // ignore probe failure (never swallow Error such as StackOverflowError/OutOfMemoryError).
+                                    // type = val;
+                                }
+                            }
+
+                            if (type != null) {
+                                break;
                             }
                         }
-
-                        if (type != null) {
-                            break;
+                    } finally {
+                        resolvingFallbackNames.remove(typeName);
+                        if (createdResolvingSet) {
+                            RESOLVING_FALLBACK_TYPE_NAMES.remove();
                         }
                     }
 
                     if (type == null) {
-                        // No pooled handler consumed the "(...)" arguments: "String(MD5)" / "StringBuilder(100)"
-                        // used to degrade into an ObjectType (isString() false) instead of failing fast.
+                        // Built-in / pooled non-generic types like "String<Integer>" or "int<String>" must fail fast
+                        // instead of degrading into ObjectType; unpooled marker classes may still carry spelled names.
+                        final Type<?> pooled = typePool.get(clsName);
+
+                        if (matchedPooledHandler || (pooled != null && pooled.getClass() != ObjectType.class)) {
+                            checkNoTypeParameters(typeName, typeParameters, targetClass);
+                        }
+
                         checkNoParameters(typeName, parameters, targetClass);
                         type = Strings.isEmpty(typeName) ? new ObjectType<>(targetClass) : new ObjectType<>(typeName, targetClass);
                     }
@@ -2106,9 +2328,9 @@ public final class TypeFactory {
 
             if (typeName.endsWith("[]") && !type.isArray()) {
                 // Build the array type from the COMPONENT type: pool-registered simple names like
-                // "UUID" resolve correctly there, while the full-name fallback produced a doubled
-                // name ("UUID[][]") with Object (String-deserialized) elements.
-                type = new ObjectArrayType(getType(typeName.substring(0, typeName.length() - 2)));
+                // "UUID" and primitive aliases like "bool" resolve cleanly without constructing an ObjectArrayType
+                // over a primitive array class.
+                type = buildArrayType(getType(typeName.substring(0, typeName.length() - 2)));
             }
 
             // A lookup may have raced with custom registration or another lookup. Preserve and
@@ -2126,6 +2348,20 @@ public final class TypeFactory {
         }
 
         return type;
+    }
+
+    private static boolean isSubtypeFallbackCandidate(final Type<?> val) {
+        if (val.isObject() || val.javaType().equals(Object.class) || val.javaType().equals(Object[].class)) {
+            return false;
+        }
+        // Explicit format/wrapper/encoding handlers (JSON<...>, XML<...>, Clazz<...>, Type<...>, Password(...),
+        // ? extends ..., BooleanChar/BooleanInt) expose the wrapped target class as javaType() and are dispatched
+        // exclusively by their explicit prefix/name; JodaDateTimeType/JodaMutableDateTimeType declare a (String)
+        // constructor that forwards its argument directly as the type name without validating constructor/type params.
+        final String clsName = val.getClass().getName();
+        return !(val instanceof JSONType || val instanceof XMLType || val instanceof ClazzType || val instanceof TypeType || val instanceof PasswordType
+                || val instanceof UpperBoundedWildcardType || val instanceof BooleanCharType || val instanceof BooleanIntType
+                || "com.landawn.abacus.type.JodaDateTimeType".equals(clsName) || "com.landawn.abacus.type.JodaMutableDateTimeType".equals(clsName));
     }
 
     /**
@@ -2204,7 +2440,13 @@ public final class TypeFactory {
         Type type = javaType2TypeCache.get(targetClass);
 
         if (type == null) {
-            type = getType(getClassName(targetClass), targetClass, targetClass);
+            if (Type.class.isAssignableFrom(targetClass) && targetClass != Type.class) {
+                // Any Type subclass looked up as a Java value class is handled by TypeType (caching in javaType2TypeCache
+                // only so string handler expressions like TypeFactory.getType("pkg.CustomType") still instantiate the handler).
+                type = typePool.get(TypeType.TYPE);
+            } else {
+                type = getType(getClassName(targetClass), targetClass, targetClass);
+            }
 
             if (type != null) {
                 final Type publishedType = javaType2TypeCache.putIfAbsent(targetClass, type);
@@ -2266,7 +2508,11 @@ public final class TypeFactory {
                 final Class cls = javaType instanceof Class ? (Class) javaType
                         : javaType instanceof ParameterizedType pt && pt.getRawType() instanceof Class ? (Class) pt.getRawType() : null;
 
-                result = getType(getJavaTypeName(javaType), cls, javaType);
+                if (cls != null && Type.class.isAssignableFrom(cls) && cls != Type.class) {
+                    result = typePool.get(TypeType.TYPE);
+                } else {
+                    result = getType(getJavaTypeName(javaType), cls, javaType);
+                }
             } else {
                 result = getType((Class) javaType);
             }
@@ -2399,15 +2645,17 @@ public final class TypeFactory {
      * <pre>{@code
      * TypeFactory.registerType(
      *     MyCustomClass.class,
-     *     (obj, parser) -> obj.toCustomString(),
-     *     (str, parser) -> MyCustomClass.fromString(str)
+     *     (obj, parser) -> obj == null ? null : obj.toCustomString(),
+     *     (str, parser) -> str == null ? null : MyCustomClass.fromString(str)
      * );
      * }</pre>
      *
      * @param <T> the Java type handled by the custom type registration
      * @param targetClass the class for which to register the custom type
-     * @param toStringFunction the function to convert an object of type T to a String, receives the object and a JsonParser
-     * @param fromStringFunction the function to convert a String to an object of type T, receives the string and a JsonParser
+     * @param toStringFunction the function to convert an object of type T (which may be {@code null}) to a String;
+     *        receives the object and a JsonParser ({@code null} values are passed through to this function)
+     * @param fromStringFunction the function to convert a String (which may be {@code null}) to an object of type T;
+     *        receives the string and a JsonParser ({@code null} strings are passed through to this function)
      * @throws IllegalArgumentException if {@code targetClass}, {@code toStringFunction}, or {@code fromStringFunction} is
      *         {@code null}, if {@code targetClass} has a built-in type, if a type has already been resolved and
      *         cached for it by a prior lookup by class ({@code getType(Class)}, bean introspection, serialization),
@@ -2457,15 +2705,17 @@ public final class TypeFactory {
      * <pre>{@code
      * TypeFactory.registerType(
      *     EmailAddress.class,
-     *     email -> email.getValue(),
-     *     str -> new EmailAddress(str)
+     *     email -> email == null ? null : email.getValue(),
+     *     str -> str == null ? null : new EmailAddress(str)
      * );
      * }</pre>
      *
      * @param <T> the Java type handled by the custom type registration
      * @param targetClass the class for which to register the custom type
-     * @param toStringFunction the function to convert an object of type T to a String
-     * @param fromStringFunction the function to convert a String to an object of type T
+     * @param toStringFunction the function to convert an object of type T (which may be {@code null}) to a String
+     *        ({@code null} values are passed through to this function)
+     * @param fromStringFunction the function to convert a String (which may be {@code null}) to an object of type T
+     *        ({@code null} strings are passed through to this function)
      * @throws IllegalArgumentException if {@code targetClass}, {@code toStringFunction}, or {@code fromStringFunction} is
      *         {@code null}, if {@code targetClass} has a built-in type, if a type has already been resolved and cached
      *         for it by a prior lookup by class ({@code getType(Class)}, bean introspection, serialization),
@@ -2607,16 +2857,18 @@ public final class TypeFactory {
      * TypeFactory.registerType(
      *     "CustomDate",
      *     LocalDate.class,
-     *     (date, parser) -> date.format(DateTimeFormatter.ISO_DATE),
-     *     (str, parser) -> LocalDate.parse(str, DateTimeFormatter.ISO_DATE)
+     *     (date, parser) -> date == null ? null : date.format(DateTimeFormatter.ISO_DATE),
+     *     (str, parser) -> str == null ? null : LocalDate.parse(str, DateTimeFormatter.ISO_DATE)
      * );
      * }</pre>
      *
      * @param <T> the Java type handled by the custom type registration
      * @param typeName the custom name for this type registration; surrounding whitespace is ignored
      * @param targetClass the class that this type handles
-     * @param toStringFunction the function to convert an object of type T to a String, receives the object and a JsonParser
-     * @param fromStringFunction the function to convert a String to an object of type T, receives the string and a JsonParser
+     * @param toStringFunction the function to convert an object of type T (which may be {@code null}) to a String;
+     *        receives the object and a JsonParser ({@code null} values are passed through to this function)
+     * @param fromStringFunction the function to convert a String (which may be {@code null}) to an object of type T;
+     *        receives the string and a JsonParser ({@code null} strings are passed through to this function)
      * @throws IllegalArgumentException if {@code typeName} is {@code null}, empty or blank, if it is not a
      *         well-formed type declaration (e.g. {@code "X<Y"}), if a type is already registered under that name,
      *         or if {@code targetClass}, {@code toStringFunction}, or {@code fromStringFunction} is {@code null}.
@@ -2675,16 +2927,18 @@ public final class TypeFactory {
      * TypeFactory.registerType(
      *     "ISODate",
      *     LocalDate.class,
-     *     date -> date.toString(),
-     *     LocalDate::parse
+     *     date -> date == null ? null : date.toString(),
+     *     str -> str == null ? null : LocalDate.parse(str)
      * );
      * }</pre>
      *
      * @param <T> the Java type handled by the custom type registration
      * @param typeName the custom name for this type registration; surrounding whitespace is ignored
      * @param targetClass the class that this type handles
-     * @param toStringFunction the function to convert an object of type T to a String
-     * @param fromStringFunction the function to convert a String to an object of type T
+     * @param toStringFunction the function to convert an object of type T (which may be {@code null}) to a String
+     *        ({@code null} values are passed through to this function)
+     * @param fromStringFunction the function to convert a String (which may be {@code null}) to an object of type T
+     *        ({@code null} strings are passed through to this function)
      * @throws IllegalArgumentException if {@code typeName} is {@code null}, empty or blank, if it is not a
      *         well-formed type declaration (e.g. {@code "X<Y"}), if a type is already registered under that name,
      *         or if {@code targetClass}, {@code toStringFunction}, or {@code fromStringFunction} is {@code null}.
@@ -2746,7 +3000,8 @@ public final class TypeFactory {
         final String canonicalName = getClassName(targetClass);
         final Type<?> pooledType = typePool.get(canonicalName);
 
-        if (refusesRegistrationByClass(targetClass, javaType2TypeCache.containsKey(targetClass), pooledType)) {
+        // Ignore our own freshly published entry when checking if canonicalName is already claimed.
+        if (refusesRegistrationByClass(targetClass, javaType2TypeCache.containsKey(targetClass), pooledType == type ? null : pooledType)) {
             // A built-in handler, an already resolved and cached type, or a registered canonical entry keeps the
             // class. The alias the caller published stays reachable by name; only the class binding is dropped.
             return;
@@ -2847,7 +3102,7 @@ public final class TypeFactory {
 
         try {
             registerTypeByIntrinsicName(intrinsicTypeName, type);
-        } catch (final RuntimeException e) {
+        } catch (final RuntimeException | Error e) {
             typePool.remove(typeName, type);
             throw e;
         }

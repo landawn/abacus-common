@@ -589,4 +589,38 @@ public class ConcurrentCacheMapTest extends TestBase {
         assertEquals(10, cache.get("a"));
         assertEquals(20, cache.get("b"));
     }
+
+    @Test
+    public void testGetOrDefault() {
+        ConcurrentCacheMap<String, Integer> cache = new ConcurrentCacheMap<>(8);
+        cache.put("present", 42);
+
+        assertEquals(42, cache.getOrDefault("present", -1));
+        assertEquals(-1, cache.getOrDefault("absent", -1));
+        assertEquals(-1, cache.getOrDefault(null, -1));
+        assertNull(cache.getOrDefault("absent", null));
+        assertNull(cache.getOrDefault(null, null));
+    }
+
+    @Test
+    public void testForEach() {
+        ConcurrentCacheMap<String, Integer> cache = new ConcurrentCacheMap<>(8);
+        assertThrows(NullPointerException.class, () -> cache.forEach(null));
+
+        AtomicInteger emptyCount = new AtomicInteger();
+        cache.forEach((k, v) -> emptyCount.incrementAndGet());
+        assertEquals(0, emptyCount.get());
+
+        cache.put("a", 1);
+        cache.put("b", 2);
+        cache.put("c", 3);
+
+        Map<String, Integer> visited = new HashMap<>();
+        cache.forEach(visited::put);
+        assertEquals(Map.of("a", 1, "b", 2, "c", 3), visited);
+        assertThrows(NullPointerException.class, () -> cache.forEach(null));
+
+        // equals against a SortedMap with non-comparable key types returns false instead of ClassCastException
+        assertFalse(cache.equals(new java.util.TreeMap<>(Map.of(1, 1))));
+    }
 }

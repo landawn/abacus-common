@@ -20,17 +20,18 @@ package com.landawn.abacus.util;
  * Utility class providing IEEE-754r compliant operations for floating-point numbers.
  *
  * <p>This class provides methods for finding minimum and maximum values among floating-point
- * numbers following the IEEE-754r standard. The key difference from standard Math.min/max
- * methods is the special handling of NaN (Not-a-Number) values.</p>
+ * numbers following the IEEE-754r standard. The key difference from standard {@code Math.min}/{@code Math.max}
+ * methods is the special handling of {@code NaN} (Not-a-Number) values.</p>
  *
  * <p>According to IEEE-754r:</p>
  * <ul>
- *   <li>When comparing a NaN with a non-NaN value, the non-NaN value is returned</li>
- *   <li>Only when all values are NaN is NaN returned</li>
+ *   <li>When comparing a {@code NaN} with a non-{@code NaN} value, the non-{@code NaN} value is returned</li>
+ *   <li>Only when all values are {@code NaN} is {@code NaN} returned</li>
+ *   <li>Negative zero ({@code -0.0}) is considered smaller than positive zero ({@code +0.0}), consistent with {@link Math#min} and {@link Math#max}</li>
  * </ul>
  *
- * <p>This behavior differs from {@link Math#min} and {@link Math#max}, which return NaN
- * if any argument is NaN.</p>
+ * <p>This behavior differs from {@link Math#min} and {@link Math#max}, which return {@code NaN}
+ * if any argument is {@code NaN}.</p>
  *
  * <p>The class is stateless; all operations are safe for concurrent use.</p>
  *
@@ -54,7 +55,7 @@ package com.landawn.abacus.util;
  *
  * @see Math#min(double, double)
  * @see Math#max(double, double)
- * @see <a href="http://en.wikipedia.org/wiki/IEEE_754r">IEEE 754r Wikipedia Article</a>
+ * @see <a href="https://en.wikipedia.org/wiki/IEEE_754r">IEEE 754r Wikipedia Article</a>
  */
 public final class IEEE754rUtil {
 
@@ -65,8 +66,8 @@ public final class IEEE754rUtil {
     /**
      * Returns the smaller of two float values according to IEEE-754r standard.
      *
-     * <p>If one value is NaN and the other is not, the non-NaN value is returned.
-     * If both values are NaN, NaN is returned. Otherwise, behaves like {@link Math#min}.</p>
+     * <p>If one value is {@code NaN} and the other is not, the non-{@code NaN} value is returned.
+     * If both values are {@code NaN}, {@code NaN} is returned. Otherwise, behaves like {@link Math#min(float, float)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -97,8 +98,8 @@ public final class IEEE754rUtil {
     /**
      * Returns the smallest of three float values according to IEEE-754r standard.
      *
-     * <p>If one or more values are NaN and at least one value is not NaN, the non-NaN minimum is returned.
-     * If all three values are NaN, NaN is returned. Otherwise, behaves like the minimum of three values.
+     * <p>If one or more values are {@code NaN} and at least one value is not {@code NaN}, the non-{@code NaN} minimum is returned.
+     * If all three values are {@code NaN}, {@code NaN} is returned. Otherwise, behaves like the minimum of three values.
      * This method is equivalent to calling {@code min(min(a, b), c)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -125,7 +126,7 @@ public final class IEEE754rUtil {
     /**
      * Returns the minimum value in a float array according to IEEE-754r standard.
      *
-     * <p>NaN values in the array are ignored unless all values are NaN.
+     * <p>{@code NaN} values in the array are ignored unless all values are {@code NaN}.
      * The array must not be {@code null} or empty.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -137,14 +138,16 @@ public final class IEEE754rUtil {
      * @param array the array of values, must not be {@code null} or empty
      * @return the minimum value in the array according to IEEE-754r
      * @throws IllegalArgumentException if the array is {@code null} or empty.
+     * @see #min(float, float)
+     * @see #min(float, float, float)
+     * @see #min(double...)
+     * @see #max(float...)
      */
     public static float min(final float... array) throws IllegalArgumentException {
-        // Validates input
         if (N.isEmpty(array)) {
             throw new IllegalArgumentException("Array cannot be null or empty.");
         }
 
-        // Finds and returns min
         float min = array[0];
         for (int i = 1; i < array.length; i++) {
             min = min(array[i], min);
@@ -156,8 +159,8 @@ public final class IEEE754rUtil {
     /**
      * Returns the smaller of two double values according to IEEE-754r standard.
      *
-     * <p>If one value is NaN and the other is not, the non-NaN value is returned.
-     * If both values are NaN, NaN is returned. Otherwise, behaves like {@link Math#min}.</p>
+     * <p>If one value is {@code NaN} and the other is not, the non-{@code NaN} value is returned.
+     * If both values are {@code NaN}, {@code NaN} is returned. Otherwise, behaves like {@link Math#min(double, double)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -188,8 +191,8 @@ public final class IEEE754rUtil {
     /**
      * Returns the smallest of three double values according to IEEE-754r standard.
      *
-     * <p>If one or more values are NaN and at least one value is not NaN, the non-NaN minimum is returned.
-     * If all three values are NaN, NaN is returned. Otherwise, behaves like the minimum of three values.
+     * <p>If one or more values are {@code NaN} and at least one value is not {@code NaN}, the non-{@code NaN} minimum is returned.
+     * If all three values are {@code NaN}, {@code NaN} is returned. Otherwise, behaves like the minimum of three values.
      * This method is equivalent to calling {@code min(min(a, b), c)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -216,7 +219,7 @@ public final class IEEE754rUtil {
     /**
      * Returns the minimum value in a double array according to IEEE-754r standard.
      *
-     * <p>NaN values in the array are ignored unless all values are NaN.
+     * <p>{@code NaN} values in the array are ignored unless all values are {@code NaN}.
      * The array must not be {@code null} or empty.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -228,14 +231,16 @@ public final class IEEE754rUtil {
      * @param array the array of values, must not be {@code null} or empty
      * @return the minimum value in the array according to IEEE-754r
      * @throws IllegalArgumentException if the array is {@code null} or empty.
+     * @see #min(double, double)
+     * @see #min(double, double, double)
+     * @see #min(float...)
+     * @see #max(double...)
      */
     public static double min(final double... array) throws IllegalArgumentException {
-        // Validates input
         if (N.isEmpty(array)) {
             throw new IllegalArgumentException("Array cannot be null or empty.");
         }
 
-        // Finds and returns min
         double min = array[0];
         for (int i = 1; i < array.length; i++) {
             min = min(array[i], min);
@@ -247,8 +252,8 @@ public final class IEEE754rUtil {
     /**
      * Returns the larger of two float values according to IEEE-754r standard.
      *
-     * <p>If one value is NaN and the other is not, the non-NaN value is returned.
-     * If both values are NaN, NaN is returned. Otherwise, behaves like {@link Math#max}.</p>
+     * <p>If one value is {@code NaN} and the other is not, the non-{@code NaN} value is returned.
+     * If both values are {@code NaN}, {@code NaN} is returned. Otherwise, behaves like {@link Math#max(float, float)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -279,8 +284,8 @@ public final class IEEE754rUtil {
     /**
      * Returns the largest of three float values according to IEEE-754r standard.
      *
-     * <p>If one or more values are NaN and at least one value is not NaN, the non-NaN maximum is returned.
-     * If all three values are NaN, NaN is returned. Otherwise, behaves like the maximum of three values.
+     * <p>If one or more values are {@code NaN} and at least one value is not {@code NaN}, the non-{@code NaN} maximum is returned.
+     * If all three values are {@code NaN}, {@code NaN} is returned. Otherwise, behaves like the maximum of three values.
      * This method is equivalent to calling {@code max(max(a, b), c)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -307,7 +312,7 @@ public final class IEEE754rUtil {
     /**
      * Returns the maximum value in a float array according to IEEE-754r standard.
      *
-     * <p>NaN values in the array are ignored unless all values are NaN.
+     * <p>{@code NaN} values in the array are ignored unless all values are {@code NaN}.
      * The array must not be {@code null} or empty.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -319,17 +324,19 @@ public final class IEEE754rUtil {
      * @param array the array of values, must not be {@code null} or empty
      * @return the maximum value in the array according to IEEE-754r
      * @throws IllegalArgumentException if the array is {@code null} or empty.
+     * @see #max(float, float)
+     * @see #max(float, float, float)
+     * @see #max(double...)
+     * @see #min(float...)
      */
     public static float max(final float... array) throws IllegalArgumentException {
-        // Validates input
         if (N.isEmpty(array)) {
             throw new IllegalArgumentException("Array cannot be null or empty.");
         }
 
-        // Finds and returns max
         float max = array[0];
-        for (int j = 1; j < array.length; j++) {
-            max = max(array[j], max);
+        for (int i = 1; i < array.length; i++) {
+            max = max(array[i], max);
         }
 
         return max;
@@ -338,8 +345,8 @@ public final class IEEE754rUtil {
     /**
      * Returns the larger of two double values according to IEEE-754r standard.
      *
-     * <p>If one value is NaN and the other is not, the non-NaN value is returned.
-     * If both values are NaN, NaN is returned. Otherwise, behaves like {@link Math#max}.</p>
+     * <p>If one value is {@code NaN} and the other is not, the non-{@code NaN} value is returned.
+     * If both values are {@code NaN}, {@code NaN} is returned. Otherwise, behaves like {@link Math#max(double, double)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -370,8 +377,8 @@ public final class IEEE754rUtil {
     /**
      * Returns the largest of three double values according to IEEE-754r standard.
      *
-     * <p>If one or more values are NaN and at least one value is not NaN, the non-NaN maximum is returned.
-     * If all three values are NaN, NaN is returned. Otherwise, behaves like the maximum of three values.
+     * <p>If one or more values are {@code NaN} and at least one value is not {@code NaN}, the non-{@code NaN} maximum is returned.
+     * If all three values are {@code NaN}, {@code NaN} is returned. Otherwise, behaves like the maximum of three values.
      * This method is equivalent to calling {@code max(max(a, b), c)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -398,7 +405,7 @@ public final class IEEE754rUtil {
     /**
      * Returns the maximum value in a double array according to IEEE-754r standard.
      *
-     * <p>NaN values in the array are ignored unless all values are NaN.
+     * <p>{@code NaN} values in the array are ignored unless all values are {@code NaN}.
      * The array must not be {@code null} or empty.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -410,17 +417,19 @@ public final class IEEE754rUtil {
      * @param array the array of values, must not be {@code null} or empty
      * @return the maximum value in the array according to IEEE-754r
      * @throws IllegalArgumentException if the array is {@code null} or empty.
+     * @see #max(double, double)
+     * @see #max(double, double, double)
+     * @see #max(float...)
+     * @see #min(double...)
      */
     public static double max(final double... array) throws IllegalArgumentException {
-        // Validates input
         if (N.isEmpty(array)) {
             throw new IllegalArgumentException("Array cannot be null or empty.");
         }
 
-        // Finds and returns max
         double max = array[0];
-        for (int j = 1; j < array.length; j++) {
-            max = max(array[j], max);
+        for (int i = 1; i < array.length; i++) {
+            max = max(array[i], max);
         }
 
         return max;

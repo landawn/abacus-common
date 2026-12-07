@@ -42,8 +42,8 @@ import com.landawn.abacus.annotation.SequentialOnly;
 import com.landawn.abacus.annotation.TerminalOp;
 import com.landawn.abacus.util.Array;
 import com.landawn.abacus.util.BiConsumers;
+import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.Fn.FS;
-import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.IndexedShort;
 import com.landawn.abacus.util.MergeResult;
 import com.landawn.abacus.util.N;
@@ -112,12 +112,27 @@ import com.landawn.abacus.util.function.TriFunction;
  *   <li><b>Resource Management:</b> Automatic resource cleanup and proper stream lifecycle management</li>
  * </ul>
  *
+ * <p><b>⚠️ IMPORTANT - one thread, one pipeline:</b></p>
+ * <ol>
+ *   <li><b>A stream must not be used by more than one thread.</b> {@code ShortStream} is not thread-safe: create it,
+ *       call its operations and consume it on a single thread. A parallel {@code ShortStream} ({@code parallel(..)})
+ *       runs its stages on worker threads. That concurrency is internal to the stream; it does not make the stream
+ *       itself safe to be called from several threads. The one exception is {@code close()}, which may be called from
+ *       another thread to stop a traversal under way.</li>
+ *   <li><b>A stream is a one-off data pipeline.</b> It must not be reused, and it must not be used to create more than
+ *       one downstream branch: call at most one intermediate or terminal operation on a stream, and continue with the
+ *       stream that operation returns. (Calling {@code close()} on it afterwards, as try-with-resources does, is always
+ *       allowed.) Two streams derived from the same stream share its one source, so what either of them sees is
+ *       undefined; create a new stream for each pipeline.</li>
+ * </ol>
+ *
  * <p><b>⚠️ IMPORTANT - Stream Lifecycle:</b>
  * <ul>
  *   <li>A stream can only be consumed <b>ONCE</b> - after a terminal operation, the stream is closed</li>
  *   <li>Attempting to reuse a closed stream throws {@code IllegalStateException}</li>
  *   <li>Streams are automatically closed after terminal operations complete</li>
  *   <li>Use try-with-resources for streams created from I/O sources</li>
+ *   <li>Underlying sources and input collections or arrays passed to stream operations should not be modified during stream construction or traversal; otherwise, unexpected behavior or results may occur</li>
  * </ul>
  *
  * <p><b>Common Use Cases:</b>
@@ -209,6 +224,22 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
     }
 
     /**
+     * Returns a stream consisting of the elements of this stream that match the given predicate.
+     *
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     *
+     * @param predicate a non-interfering, stateless predicate to apply to each element to determine if it should be included
+     * @return a new {@link ShortStream} consisting of the elements that match the given predicate
+     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalArgumentException if {@code predicate} is {@code null}
+     * @see Stream#filter(Predicate)
+     */
+    @ParallelSupported
+    @IntermediateOp
+    @Override
+    public abstract ShortStream filter(final ShortPredicate predicate) throws IllegalStateException, IllegalArgumentException;
+
+    /**
      * Returns a stream consisting of the longest prefix of elements from this stream
      * that satisfy the given predicate. As soon as an element fails the predicate test,
      * no further elements are processed for inclusion. This is an intermediate operation.
@@ -280,8 +311,8 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * operation that preserves encounter order in sequential streams.
      *
      * <p><b>Notes on parallel streams:</b> The initial matching prefix is determined in the order this
-     * operation's <i>immediate upstream</i> hands it elements: the predicate checks are serialized under
-     * the source iterator's lock, so exactly the leading run of that arrival order is dropped. That is
+     * operation's <i>immediate upstream</i> hands it elements: the predicate checks are serialized (made one
+     * at a time, in the order the elements are taken), so exactly the leading run of that arrival order is dropped. That is
      * source encounter order only when no parallel stage precedes this one. An upstream parallel stage
      * merges its workers' output in completion order, so the prefix dropped here can differ from the
      * source-order prefix, and elements that follow the source-order boundary can be dropped with it.
@@ -467,7 +498,8 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *
      * @param mapper a non-interfering, stateless function that transforms each element from short to ShortStream
      * @return a new {@link ShortStream} consisting of the flattened contents of the mapped streams
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns this stream or the returned stream itself.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see Stream#flatMap(Function)
      */
@@ -532,6 +564,7 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
     /**
      * Returns a stream consisting of the results of replacing each element of this stream with the contents
      * of the array produced by applying the provided mapping function to each element.
+     * A {@code null} mapped array is treated as empty.
      *
      * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
      * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
@@ -593,7 +626,8 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * @param mapper a non-interfering, stateless function to apply to each element
      *               which produces an IntStream of new values
      * @return a new {@link IntStream} consisting of the flattened contents of the mapped streams
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns the returned stream itself.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      */
     @ParallelSupported
@@ -628,7 +662,8 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * @param mapper a non-interfering, stateless function to apply to each element
      *               which produces a Stream of new values
      * @return a new object-valued {@link Stream} consisting of the flattened contents of the mapped streams
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns the returned stream itself.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      */
     @ParallelSupported
@@ -639,6 +674,7 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * Returns a stream consisting of the results of replacing each element of
      * this stream with the contents of a mapped collection produced by applying
      * the provided mapping function to each element.
+     * A {@code null} mapped collection is treated as empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -672,6 +708,7 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * Returns a stream consisting of the results of replacing each element of
      * this stream with the contents of a mapped array produced by applying
      * the provided mapping function to each element.
+     * A {@code null} mapped array is treated as empty.
      *
      * <p><b>Note:</b> This method is marked as {@code @Beta} because it provides a specialized flattening operation
      * for array-returning mappers. The API may evolve based on usage patterns and feedback. Consider using
@@ -759,7 +796,7 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Group consecutive numbers and map to range size
+     * // Group elements within 1 of each range start and map to range size
      * ShortStream.of((short) 1, (short) 2, (short) 3, (short) 10, (short) 11, (short) 20)
      *       .rangeMap((first, next) -> next - first == 1, (first, last) -> (short) (last - first + 1))
      *       .toArray();   // returns [(short) 2, (short) 1, (short) 2, (short) 1]
@@ -777,7 +814,7 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * the grouping predicate throws.</p>
      *
      * @param sameRange a predicate that determines if the next element belongs to the same range as the first element of the current range.
-     *              The first argument tested by sameRange is the first(not the last) element of the current range, and the second argument is the next element to check.
+     *              The first argument tested by sameRange is the first (not the last) element of the current range, and the second argument is the next element to check.
      *              If {@code true} is returned, the next element belongs to the same range as the first element.
      * @param mapper a function that maps a range (defined by its first and last element) to an output element
      * @return a new stream consisting of the results of applying the mapper function to each range of elements
@@ -824,7 +861,7 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *
      * @param <T> the element type of the new stream
      * @param sameRange a predicate that determines if the next element belongs to the same range as the first element of the current range.
-     *              The first argument tested by sameRange is the first(not the last) element of the current range, and the second argument is the next element to check.
+     *              The first argument tested by sameRange is the first (not the last) element of the current range, and the second argument is the next element to check.
      *              If {@code true} is returned, the next element belongs to the same range as the first element.
      * @param mapper a function that maps a range (defined by its first and last element) to an output object of type T
      * @return a new stream consisting of the results of applying the mapper function to each range of elements
@@ -921,13 +958,13 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
 
     /**
      * Collapses consecutive elements in the stream by applying a merge function when elements are collapsible.
-     * When the predicate returns {@code true} for the first element, last element, and next element of the current group, the next element is merged into the group.
+     * When the predicate returns {@code true} for the first and last elements of the current group and the next element in the stream, the next element is merged into the group.
      * The collapsible predicate takes three elements: the first and last elements of the current group, and the next element in the stream.
      *
      * <p><b>Implementation Note:</b>
-     * For example, if this stream contains elements [1, 2, 5, 6, 7, 10] and the predicate
-     * tests whether the difference between consecutive elements is less than 3,
-     * and the merge function sums the elements, the resulting stream will contain [3, 18, 10].
+     * For example, if this stream contains elements [1, 2, 4, 7, 8, 9] and the predicate
+     * tests whether the difference between the next element and the first element of the current group is less than 5,
+     * and the merge function sums the elements, the resulting stream will contain [7, 24].
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -949,13 +986,13 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * replay elements already incorporated into the unfinished group; a successfully read candidate remains cached if
      * the grouping predicate throws.</p>
      *
-     * @param collapsible a predicate that determines if the next element from this stream should be collapsed with the first and last elements of current group
-     *          The collapsible predicate takes three elements: the first and last elements of current group, and the next element to check.
+     * @param collapsible a predicate that determines if the next element from this stream should be collapsed with the first and last elements of the current group.
+     *          The collapsible predicate takes three elements: the first and last elements of the current group, and the next element to check.
      * @param mergeFunction a function to merge two collapsible elements into one
      * @return a stream of merged elements
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code collapsible}, {@code mergeFunction} is {@code null}
-     * @see Stream#collapse(TriPredicate, BinaryOperator)
+     * @see Stream#collapse(com.landawn.abacus.util.function.TriPredicate, BinaryOperator)
      */
     @SequentialOnly
     @IntermediateOp
@@ -967,10 +1004,10 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * The scan operation takes a binary operator (the accumulator) and applies it cumulatively on the stream elements,
      * successively combining each element in order from the start to produce a stream of accumulated results.
      *
-     * For example, given a stream of numbers [1, 2, 3, 4], and an accumulator that performs addition,
+     * <p>For example, given a stream of numbers [1, 2, 3, 4], and an accumulator that performs addition,
      * the output would be a stream of numbers [1, 3, 6, 10].
      *
-     * This is an intermediate operation.
+     * <p>This is an intermediate operation.
      * This operation is sequential only, even when called on a parallel stream.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1005,9 +1042,10 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * The scan operation takes an initial value and a binary operator (the accumulator) and applies it cumulatively on the stream elements,
      * successively combining each element in order from the start to produce a stream of accumulated results.
      *
-     * For example, given a stream of numbers [1, 2, 3, 4], an initial value of 10, and an accumulator that performs addition,
+     * <p>For example, given a stream of numbers [1, 2, 3, 4], an initial value of 10, and an accumulator that performs addition,
      * the output would be a stream of numbers [11, 13, 16, 20].
-     * This is an intermediate operation.
+     *
+     * <p>This is an intermediate operation.
      * This operation is sequential only, even when called on a parallel stream.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1042,7 +1080,7 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * The scan operation takes an initial value and a binary operator (the accumulator) and applies it cumulatively on the stream elements,
      * successively combining each element in order from the start to produce a stream of accumulated results.
      *
-     * This is an intermediate operation.
+     * <p>This is an intermediate operation.
      * This operation is sequential only, even when called on a parallel stream.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1085,10 +1123,10 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *     .toArray();   // returns [(short)1, (short)2, (short)3, (short)4]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly sequential} source pull in source order (preserves parallel mode for downstream stages); does not buffer elements in memory.
      *
      * @param a the elements to prepend to this stream
-     * @return a new stream with the specified elements prepended
+     * @return a stream with the specified elements prepended, or this stream itself if {@code a} is {@code null} or empty
      * @throws IllegalStateException if the stream is already closed
      */
     @SequentialOnly
@@ -1107,10 +1145,10 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *     .toArray();   // returns [(short)1, (short)2, (short)3, (short)4]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly sequential} source pull in source order (preserves parallel mode for downstream stages); does not buffer elements in memory.
      *
      * @param a the elements to append to this stream
-     * @return a new stream with the specified elements appended
+     * @return a stream with the specified elements appended, or this stream itself if {@code a} is {@code null} or empty
      * @throws IllegalStateException if the stream is already closed
      */
     @SequentialOnly
@@ -1138,7 +1176,8 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
      * @param a the elements to append if this stream is empty
-     * @return a stream containing this stream's elements if it is non-empty, otherwise the specified elements
+     * @return a stream containing this stream's elements if it is non-empty, otherwise the specified elements; this stream
+     *         itself if {@code a} is {@code null} or empty
      * @throws IllegalStateException if the stream is already closed
      */
     @SequentialOnly
@@ -1151,6 +1190,11 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * There is no guarantee on the order of the returned elements.
      *
      * <p>This method only runs sequentially, even in parallel stream.
+     *
+     * <p>For positive {@code n}, an iterator-backed stream reads all its elements when the returned stream is first
+     * traversed and is closed at that point, before the returned stream returns its first element, as by
+     * {@link #sorted()}. If that read fails, this stream is not closed then: a retried traversal resumes the read, and
+     * closing the returned stream closes this stream.
      *
      * <p>This is an intermediate operation.
      *
@@ -1179,6 +1223,11 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *
      * <p>This method only runs sequentially, even in parallel stream.
      *
+     * <p>For positive {@code n}, an iterator-backed stream reads all its elements when the returned stream is first
+     * traversed and is closed at that point, before the returned stream returns its first element, as by
+     * {@link #sorted()}. If that read fails, this stream is not closed then: a retried traversal resumes the read, and
+     * closing the returned stream closes this stream.
+     *
      * <p>This is an intermediate operation.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1189,7 +1238,9 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *       .toArray();   // returns the 3 smallest elements: [1, 2, 5] (order not guaranteed)
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; buffers up to {@code n} elements.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; buffers up to {@code n} elements,
+     * except that an unsorted array-backed stream may select the result in a copy of all its elements (for
+     * {@code Comparators.naturalOrder()} and {@code n > 64}).
      *
      * @param n the number of top elements to return
      * @param comparator a comparator to compare elements
@@ -1491,19 +1542,18 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * @param <K> the type of the keys
      * @param <D> the result type of the downstream reduction
      * @param <E> the type of exception thrown by the classification function
-     * @param keyMapper a classifier function mapping input elements to keys
+     * @param keyMapper a classifier function mapping input elements to keys; {@code null} keys are permitted
      * @param downstream a {@code Collector} implementing the downstream reduction
      * @return a {@code Map} containing the results of the group-and-reduce operation
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code keyMapper} or {@code downstream} is {@code null}
-     * @throws NullPointerException if {@code keyMapper} returns a {@code null} key
      * @throws E if the classification function throws an exception
      * @see Collectors#groupingBy(Function, Collector)
      */
     @ParallelSupported
     @TerminalOp
     public abstract <K, D, E extends Exception> Map<K, D> groupTo(Throwables.ShortFunction<? extends K, E> keyMapper,
-            final Collector<? super Short, ?, D> downstream) throws IllegalStateException, IllegalArgumentException, NullPointerException, E;
+            final Collector<? super Short, ?, D> downstream) throws IllegalStateException, IllegalArgumentException, E;
 
     /**
      * Groups the elements of this stream according to a classification function and collects the elements in each group using the specified downstream collector.
@@ -1547,13 +1597,14 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * @param <D> the result type of the downstream reduction
      * @param <M> the type of the resulting {@code Map}
      * @param <E> the type of exception thrown by the classification function
-     * @param keyMapper a classifier function mapping input elements to keys
+     * @param keyMapper a classifier function mapping input elements to keys; a {@code null} key is allowed
+     *        when the map created by {@code mapFactory} permits it
      * @param downstream a {@code Collector} implementing the downstream reduction
      * @param mapFactory a supplier providing a new empty {@code Map} into which the results will be inserted
      * @return a {@code Map} containing the results of the group-and-reduce operation
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code keyMapper}, {@code downstream}, or {@code mapFactory} is {@code null}
-     * @throws NullPointerException if {@code mapFactory} returns {@code null} or {@code keyMapper} returns a {@code null} key
+     * @throws NullPointerException if {@code mapFactory} returns {@code null}
      * @throws E if the classification function throws an exception
      * @see Collectors#groupingBy(Function, Collector, Supplier)
      */
@@ -1571,7 +1622,9 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *
      * <p>If the stream is empty, {@code identity} is returned. The {@code identity} value must be
      * an identity for the accumulator function, i.e., for all {@code t},
-     * {@code accumulator.applyAsShort(identity, t) == t}.
+     * {@code accumulator.applyAsShort(identity, t) == t} (and {@code accumulator.applyAsShort(t, identity) == t}
+     * for parallel streams), because parallel execution seeds each active worker with {@code identity}.
+     * The {@code accumulator} function must be associative (and commutative on parallel streams).</p>
      *
      * <p><b>Note:</b> Arithmetic on {@code short} is subject to overflow when the result exceeds the
      * range {@code [-32768, 32767]}. The caller is responsible for choosing an appropriate
@@ -1588,7 +1641,7 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
      * @param identity the identity value for the accumulator function, and the value returned when the stream is empty
-     * @param accumulator the function for combining the current accumulated value and the current stream element
+     * @param accumulator an associative (and, for parallel streams, commutative) function for combining the current accumulated value and the current stream element
      * @return the result of the reduction
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code accumulator} is {@code null}
@@ -1630,7 +1683,7 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
     public abstract OptionalShort reduce(ShortBinaryOperator accumulator) throws IllegalStateException, IllegalArgumentException;
 
     /**
-     * Performs a mutable reduction operation on the elements of this stream using a Collector.
+     * Performs a mutable reduction operation on the elements of this stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1685,10 +1738,9 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
             throws IllegalStateException, IllegalArgumentException, NullPointerException;
 
     /**
-     * Performs a mutable reduction operation on the elements of this stream using a Collector.
+     * Performs a mutable reduction operation on the elements of this stream.
      *
-     * <br />
-     * Only call this method when the returned type {@code R} is one of these types: {@code Collection/Map/StringBuilder/Multiset/Multimap/BooleanList/IntList/.../DoubleList}.
+     * <p>Only call this method when the returned type {@code R} is one of these types: {@code Collection/Map/StringBuilder/Multiset/Multimap/BooleanList/IntList/.../DoubleList}.
      * Otherwise, please call {@link #collect(Supplier, ObjShortConsumer, BiConsumer)}.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1806,14 +1858,16 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * @param action a non-interfering action to perform on the elements, taking both index and element
      *        &#9888;&#65039; On a parallel stream that index is an invocation counter shared by the
      *        workers, not the element's position; only sequential execution pairs an element with its
-     *        true index. It is an {@code int} and wraps past {@code Integer.MAX_VALUE}.
+     *        true index. It is an {@code int}; an {@link ArithmeticException} is thrown if it exceeds {@code Integer.MAX_VALUE}.
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code action} is {@code null}
+     * @throws ArithmeticException if the index exceeds {@code Integer.MAX_VALUE}
      * @throws E if the action throws an exception
      */
     @ParallelSupported
     @TerminalOp
-    public abstract <E extends Exception> void forEachIndexed(Throwables.IntShortConsumer<E> action) throws IllegalStateException, IllegalArgumentException, E;
+    public abstract <E extends Exception> void forEachIndexed(Throwables.IntShortConsumer<E> action)
+            throws IllegalStateException, IllegalArgumentException, ArithmeticException, E;
 
     /**
      * Returns whether any elements of this stream match the provided predicate.
@@ -1951,7 +2005,7 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * OptionalShort none = ShortStream.empty().findFirst();                               // returns OptionalShort.empty()
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential} (an alias of {@link #first()}); does not buffer elements in memory.
      *
      * @return an {@code OptionalShort} containing the first element of the stream, or an empty {@code OptionalShort} if the stream is empty
      * @throws IllegalStateException if the stream is already closed
@@ -1961,7 +2015,7 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * @see #findAny(Throwables.ShortPredicate)
      * @see #last()
      */
-    @ParallelSupported
+    @SequentialOnly
     @TerminalOp
     public OptionalShort findFirst() throws IllegalStateException {
         assertNotClosed();
@@ -1976,7 +2030,8 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *
      * <p>This method is an alias of {@link #first()} even in parallel: it reads the first element
      * from the current pipeline iterator. Sequential streams preserve encounter order; parallel
-     * intermediate operations may already have reordered the original source. The {@code findAny} name is kept to align with the standard Stream API naming conventions.</p>
+     * intermediate operations may already have reordered the original source. Use {@link #findAny(Throwables.ShortPredicate)} for an
+     * unordered parallel search. The {@code findAny} name is kept to align with the standard Stream API naming conventions.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1984,7 +2039,7 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * OptionalShort none = ShortStream.empty().findAny();                             // returns OptionalShort.empty()
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential} (an alias of {@link #first()}); does not buffer elements in memory.
      *
      * @return an {@code OptionalShort} containing the first element of the stream, or an empty {@code OptionalShort} if the stream is empty
      * @throws IllegalStateException if the stream is already closed
@@ -1994,7 +2049,7 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * @see #findAny(Throwables.ShortPredicate)
      * @see #last()
      */
-    @ParallelSupported
+    @SequentialOnly
     @TerminalOp
     public OptionalShort findAny() throws IllegalStateException {
         assertNotClosed();
@@ -2188,7 +2243,9 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; buffers up to {@code k} elements,
-     * except that an unsorted array-backed stream may sort a copy of all its elements.
+     * except that an unsorted array-backed stream may sort a copy of all its elements, and an iterator-backed stream that is
+     * unsorted (or sorted with {@code k > 262144}) with {@code k > 512} and more than 4096 elements counts the remaining
+     * elements in a fixed 65536-bin (512 KB) histogram.
      *
      * @param k the position (1-based) of the largest element to retrieve; must be positive
      * @return an {@code OptionalShort} containing the k-th largest element, or an empty {@code OptionalShort} if the stream is empty or contains fewer than {@code k} elements
@@ -2304,9 +2361,10 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
     /**
      * Returns a pair consisting of ShortSummaryStatistics for the elements of this stream,
      * and an Optional containing a map of percentiles if the stream is not empty.
-     * To calculate the percentiles of the elements in the stream, all elements will be loaded into memory and sorted if not yet.
+     * To calculate the percentiles of the elements in the stream, all elements will be loaded into memory and sorted
+     * (using parallel sort when this stream is parallel) if not already sorted.
      *
-     * <p>This is a terminal operation and can only be processed sequentially.
+     * <p>This is a terminal operation.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2316,12 +2374,12 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * Optional<Map<Percentage, Short>> percentiles = result.right();
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; buffers all elements in memory.
+     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; buffers all elements in memory.
      *
      * @return a {@code Pair} containing summary statistics and a map of percentile values
      * @throws IllegalStateException if the stream is already closed
      */
-    @SequentialOnly
+    @ParallelSupported
     @TerminalOp
     public abstract Pair<ShortSummaryStatistics, Optional<Map<Percentage, Short>>> summaryStatisticsAndPercentiles() throws IllegalStateException;
 
@@ -2329,7 +2387,7 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * Merges this stream with another stream, selecting elements based on the provided selector function.
      * The selector function determines which element to select when both streams have elements available.
      *
-     * <p>This is an intermediate operation.
+     * <p>This is an intermediate operation. The merge itself pulls elements sequentially, while preserving parallel mode if this stream is parallel.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2343,14 +2401,15 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *     .toArray();   // returns [1, 2]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; merge step is sequential, while preserving parallel mode if this stream is parallel; does not buffer elements in memory.
      *
-     * @param b the stream to merge with
+     * @param b the stream to merge with ({@code null} is treated as an empty stream); closed when the returned stream is closed
      * @param nextSelector a function to determine which element should be selected as the next element.
      *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the second parameter is selected.
      * @return the merged stream
      * @throws IllegalStateException if this stream or {@code b} is already closed
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      */
     @SequentialOnly
     @IntermediateOp
@@ -2547,6 +2606,55 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
     public abstract Stream<Short> boxed() throws IllegalStateException;
 
     /**
+     * Returns an iterator over the elements of this stream.
+     *
+     * <p><b>Warning:</b> this method does not close the stream. Close it once the iteration is done - with
+     * try-with-resources, as below - or the resources behind it may leak; a warning is logged when the stream has
+     * close handlers. Prefer an eager terminal operation such as {@link #toArray()} when lazy pulling is not needed.
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * try (ShortStream stream = ShortStream.of((short) 1, (short) 2, (short) 3)) {
+     *     ShortIterator iter = stream.iterator();
+     *
+     *     while (iter.hasNext()) {
+     *         short value = iter.nextShort();
+     *         // process value
+     *     }
+     * } // closes the stream
+     * }</pre>
+     *
+     * <p><b>Do not iterate the returned iterator after this stream is closed.</b> Closing this stream may not stop the
+     * iteration on the returned iterator, but once the stream has been closed, the iterator SHOULD NOT be iterated any
+     * further. See {@link BaseStream#iterator()} for how an iterator obtained before {@link #close()} behaves
+     * afterwards, including the known limitation behind a {@code flatMap} stage.</p>
+     *
+     * <p><b>Operation characteristics:</b> {@link SequentialOnly always sequential}; does not buffer elements in memory.
+     *
+     * @return an iterator over the elements of this stream
+     * @throws IllegalStateException if the stream is already closed
+     * @deprecated advisory only and by design, as {@link BaseStream#iterator()} - this method is fully supported and is
+     *             NOT slated for removal. The returned iterator does not auto-close the stream, so it may leak resources
+     *             if you forget to close it. Use the try-with-resources form shown above, or prefer an eager terminal
+     *             such as {@link #toArray()} when lazy pull semantics are not required. It is intentionally kept
+     *             {@code @Deprecated} to nudge callers toward auto-closing usage.
+     * @see BaseStream#iterator()
+     * @see #toArray()
+     */
+    @Deprecated
+    @SequentialOnly
+    @Override
+    public ShortIterator iterator() throws IllegalStateException {
+        assertNotClosed();
+
+        if (!isEmptyCloseHandlers(closeHandlers()) && logger.isWarnEnabled()) {
+            logger.warn("Remember to close {} after iteration because it has close handlers", ClassUtil.getSimpleClassName(getClass()));
+        }
+
+        return iteratorEx();
+    }
+
+    /**
      * @throws IllegalStateException if the stream is already closed.
      */
     abstract ShortIteratorEx iteratorEx() throws IllegalStateException;
@@ -2608,23 +2716,27 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
 
     /**
      * Returns a {@code ShortStream} that is lazily populated by an input supplier.
-     * This is a static factory method that defers stream creation until the returned stream is first traversed or closed.
+     * This is a static factory method that defers stream creation until the returned stream is first traversed.
      *
      * <p>The supplier is invoked at most once, and its outcome is memoized: a successful result is reused, and a failure
-     * is final - a later traversal rethrows it, and closing the returned stream (as a terminal operation does, even when
-     * it fails) does not invoke the supplier again. Closing the returned stream closes the stream the supplier returned,
-     * if any; a {@code null} result is treated as an empty stream. Closing the returned stream before any traversal
-     * invokes the supplier once so that the stream it supplies can be closed; a failure of that call propagates from
-     * {@code close()}.
+     * is final - a later traversal rethrows it. Closing the returned stream never invokes the supplier: it closes the
+     * stream the supplier returned, if any, and if the returned stream is closed without ever being traversed (by
+     * {@code close()}, or by a terminal operation that needs no element, such as {@code limit(0).toArray()}), the
+     * supplier is not invoked at all, so a supplier that opens a resource (a file, a JDBC cursor, &hellip;) opens nothing
+     * in that case. Once the returned stream is closed, an iterator obtained from it before reports no further
+     * elements, whether or not it had been traversed. A {@code null} result is treated as an empty stream.
+     *
+     * <p>The returned stream is sequential even when the supplied stream is parallel (the execution mode cannot be
+     * known before the supplier runs); call {@code parallel()} on the returned stream to process its elements in parallel.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Defer expensive stream creation
      * ShortStream stream = ShortStream.defer(() -> {
-     *     System.out.println("Stream created!");   // prints when stream is consumed or closed
+     *     System.out.println("Stream created!");   // prints when stream is consumed
      *     return ShortStream.range((short) 1, (short) 10);
      * });
-     * // Stream not yet created here unless closed
+     * // Stream not yet created here (closing it now would not create it either)
      * stream.forEach(System.out::println);   // "Stream created!" is printed, then numbers 1-9
      *
      * // Conditional stream creation
@@ -2647,24 +2759,31 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * @throws IllegalArgumentException if {@code supplier} is {@code null}.
      * @see Stream#defer(Supplier)
      */
-    public static ShortStream defer(final Supplier<ShortStream> supplier) throws IllegalArgumentException {
+    public static ShortStream defer(final Supplier<? extends ShortStream> supplier) throws IllegalArgumentException {
         N.checkArgNotNull(supplier, cs.supplier);
 
-        final Supplier<ShortStream> s = deferredSupplier(supplier);
-        // The returned stream: a supplier returning it would make the traversal delegate to itself forever.
-        final Holder<ShortStream> deferred = new Holder<>();
+        // deep review 2026-11-30 (round 6, primitive defer): as Stream.defer (round 5, S-11) - the close handler never
+        // invokes the supplier. Closing an untraversed deferred stream (close(), or an ordinary limit(0).toArray()) used
+        // to call the supplier only to close what it returned, and a failing supplier made close() throw.
+        final DeferredSupplier<ShortStream> deferred = deferredSupplier(supplier);
 
-        final ShortStream result = ShortStream.of(ShortIterator.defer(() -> {
-            final ShortStream source = s.get();
+        final ShortIteratorEx.DeferredIterator iter = ShortIteratorEx.deferEx(() -> {
+            final ShortStream source = deferred.get(); // null also when the deferred stream is already closed
 
-            if (source != null && source == deferred.value()) {
-                throw new IllegalStateException("Stream supplier returned the deferred stream itself");
-            }
+            return source == null ? ShortIteratorEx.empty() : source.iteratorEx();
+        });
 
-            return source == null ? ShortIterator.empty() : source.iteratorEx();
-        })).onClose(newCloseHandler(s));
+        // deep review 2026-11-30 (round 6, primitive defer): as Stream.defer (round 5, S-12) - the handler also stops the
+        // iterator, first, so that it is stopped even if closing the supplied stream fails. An iterator obtained before
+        // close() went on delivering the elements of the closed supplied stream (or, first asked after the close, failed
+        // with IllegalStateException); it now reports no further elements. Run-once: a derived stage reaches the handler
+        // both through its inherited handlers and through the deferred stream's own close().
+        final ShortStream result = ShortStream.of(iter).onClose(newCloseHandler((Runnable) () -> {
+            iter.stop();
+            deferred.closeSupplied();
+        }));
 
-        deferred.setValue(result);
+        deferred.setDeferredStream(result);
 
         return result;
     }
@@ -2720,7 +2839,8 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * ShortStream.of((short) 42).findFirst();   // returns OptionalShort[42]
      * }</pre>
      *
-     * @param a the elements of the new stream
+     * @param a the elements of the new stream; a {@code null} array gives an empty stream. The array is not copied, so
+     *        it must not be modified while the stream is in use
      * @return a new stream
      */
     public static ShortStream of(final short... a) {
@@ -2753,7 +2873,8 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * ShortStream.of(numbers, -1, 3);   // throws IndexOutOfBoundsException
      * }</pre>
      *
-     * @param a the array containing the elements
+     * @param a the array containing the elements (not copied); a {@code null} array is treated as empty, so only the
+     *        range {@code [0, 0)} is valid for it
      * @param fromIndex the starting index, inclusive
      * @param toIndex the ending index, exclusive
      * @return a ShortStream containing the specified range of elements
@@ -2786,7 +2907,7 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * @return a new stream
      */
     public static ShortStream of(final Short[] a) {
-        return Stream.of(a).mapToShort(FS.unbox());
+        return N.isEmpty(a) ? empty() : Stream.of(a).mapToShort(FS.unbox());
     }
 
     /**
@@ -2817,7 +2938,7 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *         the array length, or {@code fromIndex} is greater than {@code toIndex}
      */
     public static ShortStream of(final Short[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
-        return Stream.of(a, fromIndex, toIndex).mapToShort(FS.unbox());
+        return isEmptyRange(N.len(a), fromIndex, toIndex) ? empty() : Stream.of(a, fromIndex, toIndex).mapToShort(FS.unbox());
     }
 
     /**
@@ -2839,11 +2960,12 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * ShortStream.of((Collection<Short>) null).count();   // returns 0
      * }</pre>
      *
-     * @param c the collection of Short objects ({@code null} elements are unboxed to {@code (short) 0})
+     * @param c the collection of Short objects ({@code null} elements are unboxed to {@code (short) 0}); a {@code null}
+     *        or empty collection gives an empty stream
      * @return a new stream
      */
-    public static ShortStream of(final Collection<Short> c) {
-        return Stream.of(c).mapToShort(FS.unbox());
+    public static ShortStream of(final Collection<? extends Short> c) {
+        return N.isEmpty(c) ? empty() : Stream.of(c).mapToShort(FS.unbox());
     }
 
     /**
@@ -2862,7 +2984,7 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *     .count();   // returns 0
      * }</pre>
      *
-     * @param iterator the iterator providing the elements
+     * @param iterator the iterator providing the elements; {@code null} gives an empty stream
      * @return a new stream
      */
     public static ShortStream of(final ShortIterator iterator) {
@@ -2919,33 +3041,34 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
             return of(buf.array(), offset + buf.position(), offset + buf.limit());
         }
 
+        if (!buf.hasRemaining()) {
+            // An empty window keeps the original empty stream (its toArray() returns a new empty array) without pinning buf.
+            //noinspection resource
+            return IntStream.empty().mapToShort(i -> (short) 0);
+        }
+
         // Read through a duplicate taken now: it shares the content (so the stream stays a live view) but has its own
         // position and limit, so a later limit(n)/flip()/clear() on the caller's buffer cannot shrink the window under
         // the stream - get(int) checks the CURRENT limit and would throw mid-traversal. The array path above is immune.
         final ShortBuffer view = buf.duplicate();
 
-        if (!view.hasRemaining()) {
-            // An empty window keeps the original empty stream (its toArray() returns a new empty array).
-            //noinspection resource
-            return IntStream.range(view.position(), view.limit()).mapToShort(view::get);
-        }
-
-        // Every element it returns is read by the same get(i), in the same order, as IntStream.range(position, limit).mapToShort(view::get).
-        // count() and advance() move the cursor without reading the skipped elements (an absolute get(i) inside the fixed
-        // window has no side effect and cannot fail), and toArray()/toList() fill an exactly sized array instead of
-        // growing a list one element at a time through two iterator layers.
-        final int toIndex = view.limit();
-
-        // IntStream.range(..).mapToShort(view::get) gave its stream exactly one close handler: the run-once link to its
-        // internal range stream, whose close() releases nothing. Keep that shape (one run-once no-op handler, not
-        // EMPTY_CLOSE_HANDLER, which counts as none) so that iterator()'s close warning and the onClose()/close()
-        // behaviour stay as they were.
+        // Keep one run-once no-op close handler (not EMPTY_CLOSE_HANDLER, which counts as none) so iterator()'s close
+        // warning and onClose()/close() behaviour stay consistent with the original range().map*(view::get) shape.
         final Collection<LocalRunnable> closeHandlers = mergeCloseHandlers(() -> {
             // the internal range stream's close(): nothing to release
         }, null);
 
-        return new IteratorShortStream(new ShortIteratorEx() {
-            private int cursor = view.position();
+        // Local class avoids capturing view/buf in synthetic final fields so the buffer is released on exhaustion.
+        final class BufferIterator extends ShortIteratorEx {
+            private ShortBuffer buffer;
+            private int cursor;
+            private final int toIndex;
+
+            BufferIterator(final ShortBuffer buffer) {
+                this.buffer = buffer;
+                this.cursor = buffer.position();
+                this.toIndex = buffer.limit();
+            }
 
             @Override
             public boolean hasNext() {
@@ -2958,7 +3081,13 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return view.get(cursor++);
+                final short ret = buffer.get(cursor++);
+
+                if (cursor == toIndex) {
+                    buffer = null;
+                }
+
+                return ret;
             }
 
             @Override
@@ -2973,12 +3102,17 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
                 }
 
                 cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
+
+                if (cursor == toIndex) {
+                    buffer = null;
+                }
             }
 
             @Override
             public long count() {
                 final long ret = toIndex - cursor;
                 cursor = toIndex;
+                buffer = null;
                 return ret;
             }
 
@@ -2989,11 +3123,9 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
                 }
 
                 final short[] result = new short[toIndex - cursor];
-
-                for (int i = 0; i < result.length; i++) {
-                    result[i] = view.get(cursor++);
-                }
-
+                buffer.get(cursor, result);
+                cursor = toIndex;
+                buffer = null;
                 return result;
             }
 
@@ -3001,10 +3133,10 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
             public ShortList toList() {
                 return ShortList.of(toArray());
             }
-        }, closeHandlers);
-    }
+        }
 
-    private static final Function<short[], ShortStream> flatMapper = ShortStream::of;
+        return new IteratorShortStream(new BufferIterator(view), closeHandlers);
+    }
 
     private static final Function<short[][], ShortStream> flattMapper = ShortStream::flatten;
 
@@ -3028,11 +3160,15 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *     .count();   // returns 0
      * }</pre>
      *
-     * @param a the two-dimensional array to flatten
+     * @param a the two-dimensional array to flatten; may be {@code null} or empty, and {@code null} rows are treated as empty
      * @return a new stream containing all elements from the input arrays
      */
     public static ShortStream flatten(final short[][] a) {
-        return N.isEmpty(a) ? empty() : Stream.of(a).flatMapToShort(flatMapper);
+        if (N.isEmpty(a)) {
+            return empty();
+        }
+
+        return concat(a);
     }
 
     /**
@@ -3061,28 +3197,35 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *     .toArray();   // returns [1, 4, 6, 2, 5, 3]
      * }</pre>
      *
-     * @param a the two-dimensional array to flatten
+     * @param a the two-dimensional array to flatten; may be {@code null} or empty, and {@code null} rows are treated as empty
      * @param vertically if {@code true}, reads elements column by column; if {@code false}, reads row by row
      * @return a new stream containing all elements from the input array
      */
     public static ShortStream flatten(final short[][] a, final boolean vertically) {
         if (N.isEmpty(a)) {
             return empty();
-        } else if (a.length == 1) {
-            return of(a[0]);
         } else if (!vertically) {
-            return Stream.of(a).flatMapToShort(flatMapper);
+            return concat(a);
+        } else if (a.length == 1) {
+            // The vertical walk below sizes itself from the rows at this call, so a single row is taken here too: a row
+            // replaced before traversal could otherwise disagree with that size (wrong output, or a walk that never ends).
+            return of(a[0]);
         }
 
         long n = 0;
         int maxLen = 0;
+        int nonEmptyRows = 0;
 
         for (final short[] e : a) {
             final int len = N.len(e);
-            n += len;
 
-            if (len > maxLen) {
-                maxLen = len;
+            if (len > 0) {
+                n += len;
+                nonEmptyRows++;
+
+                if (len > maxLen) {
+                    maxLen = len;
+                }
             }
         }
 
@@ -3090,14 +3233,17 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
             return empty();
         }
 
+        // No of(row) shortcut for a single non-empty row (review 2026-11-26): the walks below read the rows when they
+        // are traversed, as in r148, so a row replaced in the outer array before traversal is the one returned.
+
         final int rows = N.len(a);
         final long count = n;
 
         // The walk below checks about rows * maxLen positions, rescanning null or too short rows in every later column.
         // It is the fastest per element, so it is kept unless most of those positions are empty (jagged input such as
         // one long row among many short ones), where it would be up to 'rows' times slower than the elements it returns.
-        if ((long) rows * maxLen > 4 * n) {
-            return of(flattenJaggedVertically(a, count));
+        if (((long) rows * maxLen) >>> 2 > n) {
+            return of(flattenJaggedVertically(a, count, nonEmptyRows));
         }
 
         final ShortIterator iter = new ShortIteratorEx() {
@@ -3112,9 +3258,11 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
 
             @Override
             public short nextShort() throws NoSuchElementException {
-                if (cnt++ >= count) {
+                if (cnt >= count) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+
+                cnt++;
 
                 if (rowNum == rows) {
                     rowNum = 0;
@@ -3133,14 +3281,25 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
                 return a[rowNum++][colNum];
             }
 
+            @Override
+            public long count() {
+                final long ret = count - cnt;
+                cnt = count;
+                return ret;
+            }
+
             // The remaining size is known: fill an exactly sized list with the same nextShort() calls instead of growing
             // one element by element. The inherited toArray() uses this, and its trimToSize() then copies nothing.
             @Override
             public ShortList toList() {
                 final long remaining = count - cnt;
 
-                if (remaining <= 0 || remaining > Integer.MAX_VALUE - 8) {
-                    return super.toList();
+                if (remaining <= 0) {
+                    return new ShortList();
+                }
+
+                if (remaining > Integer.MAX_VALUE - 8) {
+                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + remaining);
                 }
 
                 final short[] result = new short[(int) remaining];
@@ -3162,7 +3321,7 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * current column. A row that is too short for one column is too short for every later one, so it is dropped once
      * instead of being rescanned for every column: O(count + rows) in total instead of O(rows * longest row).
      */
-    private static ShortIterator flattenJaggedVertically(final short[][] a, final long count) {
+    private static ShortIterator flattenJaggedVertically(final short[][] a, final long count, final int nonEmptyRows) {
         return new ShortIteratorEx() {
             private int[] activeRows = null;
             private int activeCount = 0;
@@ -3177,24 +3336,36 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
 
             @Override
             public short nextShort() throws NoSuchElementException {
-                if (cnt++ >= count) {
+                if (cnt >= count) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+
+                cnt++;
 
                 if (activeIndex == activeCount) {
                     nextColumn();
                 }
 
-                return a[activeRows[activeIndex++]][colNum];
+                final short ret = a[activeRows[activeIndex++]][colNum];
+
+                if (cnt == count) {
+                    activeRows = null;
+                }
+
+                return ret;
             }
 
             // Moves to the next column (the first one on the first call), keeping only the rows that have an element in it.
             private void nextColumn() {
                 if (activeRows == null) {
-                    activeRows = new int[a.length];
+                    activeRows = new int[nonEmptyRows];
 
                     for (int rowNum = 0; rowNum < a.length; rowNum++) {
                         if (a[rowNum] != null && a[rowNum].length > 0) {
+                            if (activeCount == activeRows.length) {
+                                activeRows = Arrays.copyOf(activeRows, Math.max(activeRows.length * 2, 16));
+                            }
+
                             activeRows[activeCount++] = rowNum;
                         }
                     }
@@ -3215,14 +3386,26 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
                 activeIndex = 0;
             }
 
+            @Override
+            public long count() {
+                final long ret = count - cnt;
+                cnt = count;
+                activeRows = null;
+                return ret;
+            }
+
             // The remaining size is known: fill an exactly sized list with the same nextShort() calls instead of growing
             // one element by element. The inherited toArray() uses this, and its trimToSize() then copies nothing.
             @Override
             public ShortList toList() {
                 final long remaining = count - cnt;
 
-                if (remaining <= 0 || remaining > Integer.MAX_VALUE - 8) {
-                    return super.toList();
+                if (remaining <= 0) {
+                    return new ShortList();
+                }
+
+                if (remaining > Integer.MAX_VALUE - 8) {
+                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + remaining);
                 }
 
                 final short[] result = new short[(int) remaining];
@@ -3260,7 +3443,9 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *     .toArray();   // returns [10, 20, 99, 99, 30, 40, 50, 60]
      * }</pre>
      *
-     * @param a the two-dimensional array to flatten
+     * @param a the two-dimensional array to flatten; may be {@code null} or empty (an empty stream is returned, as it is
+     *        when no row has an element), and a {@code null} row is treated as an empty row, so it is filled entirely
+     *        with {@code valueForAlignment}
      * @param valueForAlignment the element to append so each row/column has the same number of elements
      * @param vertically if {@code true}, reads elements column by column; if {@code false}, reads row by row
      * @return a new stream containing all elements from the input array
@@ -3269,6 +3454,7 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
         if (N.isEmpty(a)) {
             return empty();
         } else if (a.length == 1) {
+            // Sized from the rows at this call, like the vertical walk: a single row is taken here, as is.
             return of(a[0]);
         }
 
@@ -3302,9 +3488,11 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
 
                 @Override
                 public short nextShort() throws NoSuchElementException {
-                    if (cnt++ >= count) {
+                    if (cnt >= count) {
                         throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                     }
+
+                    cnt++;
 
                     if (rowNum == rows) {
                         rowNum = 0;
@@ -3319,14 +3507,45 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
                     }
                 }
 
+                @Override
+                boolean supportsFailureAtomicAdvance() {
+                    return true;
+                }
+
+                @Override
+                public void advance(final long n) {
+                    if (n <= 0 || cnt >= count) {
+                        return;
+                    }
+
+                    if (n >= count - cnt) {
+                        cnt = count;
+                    } else {
+                        cnt += n;
+                        colNum = (int) (cnt / rows);
+                        rowNum = (int) (cnt % rows);
+                    }
+                }
+
+                @Override
+                public long count() {
+                    final long ret = count - cnt;
+                    cnt = count;
+                    return ret;
+                }
+
                 // The remaining size is known: fill an exactly sized list with the same nextShort() calls instead of
                 // growing one element by element. The inherited toArray() uses this, and its trimToSize() then copies nothing.
                 @Override
                 public ShortList toList() {
                     final long remaining = count - cnt;
 
-                    if (remaining <= 0 || remaining > Integer.MAX_VALUE - 8) {
-                        return super.toList();
+                    if (remaining <= 0) {
+                        return new ShortList();
+                    }
+
+                    if (remaining > Integer.MAX_VALUE - 8) {
+                        throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + remaining);
                     }
 
                     final short[] result = new short[(int) remaining];
@@ -3352,9 +3571,11 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
 
                 @Override
                 public short nextShort() throws NoSuchElementException {
-                    if (cnt++ >= count) {
+                    if (cnt >= count) {
                         throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                     }
+
+                    cnt++;
 
                     if (colNum >= cols) {
                         colNum = 0;
@@ -3369,21 +3590,85 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
                     }
                 }
 
-                // The remaining size is known: fill an exactly sized list with the same nextShort() calls instead of
+                @Override
+                boolean supportsFailureAtomicAdvance() {
+                    return true;
+                }
+
+                @Override
+                public void advance(final long n) {
+                    if (n <= 0 || cnt >= count) {
+                        return;
+                    }
+
+                    if (n >= count - cnt) {
+                        cnt = count;
+                    } else {
+                        cnt += n;
+                        rowNum = (int) (cnt / cols);
+                        colNum = (int) (cnt % cols);
+                    }
+                }
+
+                @Override
+                public long count() {
+                    final long ret = count - cnt;
+                    cnt = count;
+                    return ret;
+                }
+
+                // The remaining size is known: fill row-by-row with System.arraycopy and Arrays.fill instead of
                 // growing one element by element. The inherited toArray() uses this, and its trimToSize() then copies nothing.
                 @Override
                 public ShortList toList() {
                     final long remaining = count - cnt;
 
-                    if (remaining <= 0 || remaining > Integer.MAX_VALUE - 8) {
-                        return super.toList();
+                    if (remaining <= 0) {
+                        return new ShortList();
+                    }
+
+                    if (remaining > Integer.MAX_VALUE - 8) {
+                        throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + remaining);
                     }
 
                     final short[] result = new short[(int) remaining];
+                    final boolean fillPadding = valueForAlignment != 0;
 
-                    for (int i = 0; i < result.length; i++) {
-                        result[i] = nextShort();
+                    if (colNum >= cols) {
+                        colNum = 0;
+                        rowNum++;
                     }
+
+                    int pos = 0;
+                    int r = rowNum;
+                    int startCol = colNum;
+
+                    while (r < rows) {
+                        final short[] row = a[r++];
+                        final int rowLen = N.len(row);
+                        final int copyLen = rowLen > startCol ? Math.min(rowLen, cols) - startCol : 0;
+
+                        if (copyLen > 0) {
+                            System.arraycopy(row, startCol, result, pos, copyLen);
+                            pos += copyLen;
+                        }
+
+                        final int padLen = cols - startCol - copyLen;
+
+                        if (padLen > 0) {
+                            if (fillPadding) {
+                                Arrays.fill(result, pos, pos + padLen, valueForAlignment);
+                            }
+
+                            pos += padLen;
+                        }
+
+                        startCol = 0;
+                    }
+
+                    cnt = count;
+                    rowNum = rows;
+                    colNum = 0;
 
                     return ShortList.of(result);
                 }
@@ -3412,7 +3697,8 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *     .sum();   // returns 36
      * }</pre>
      *
-     * @param a the three-dimensional short array to flatten
+     * @param a the three-dimensional short array to flatten; may be {@code null} or empty, and {@code null} sub-arrays
+     *        (at either level) are treated as empty
      * @return a ShortStream containing all short values from the input array
      */
     public static ShortStream flatten(final short[][][] a) {
@@ -3454,8 +3740,8 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
             return empty();
         }
 
-        // Flagged sorted (strictly ascending, distinct), like IntStream.range: sorted()/distinct()/min()/top() take
-        // their sorted fast paths.
+        // Flagged sorted (strictly ascending, distinct), like IntStream.range: sorted()/distinct()/min()/max()/kthLargest()/top()
+        // take their sorted fast paths.
         return new IteratorShortStream(new ShortIteratorEx() {
             private short next = startInclusive;
             private int cnt = endExclusive - startInclusive;
@@ -3511,11 +3797,11 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
             }
 
             // toShortList() reads this: wrap the exactly sized toArray() result instead of growing a list element by element.
-            // An empty or over-limit remainder keeps the inherited path (and its result/exception for that case).
+            // An empty remainder returns an empty list (cnt is at most 65536 here, so there is no size-limit case).
             @Override
             public ShortList toList() {
-                if (cnt <= 0 || cnt > Integer.MAX_VALUE - 8) {
-                    return super.toList();
+                if (cnt <= 0) {
+                    return new ShortList();
                 }
 
                 return ShortList.of(toArray());
@@ -3549,8 +3835,8 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * see {@link #range(short, short)}.
      *
      * @param startInclusive the (inclusive) initial value
-     * @param endExclusive the exclusive upper bound
-     * @param by the amount to increment by at each step (can be negative)
+     * @param endExclusive the exclusive end value (an upper bound for a positive {@code by}, a lower bound for a negative one)
+     * @param by the amount to increment by at each step (can be negative for a descending sequence; must not be zero)
      * @return a sequential ShortStream for the range of short elements
      * @throws IllegalArgumentException if {@code by} is zero.
      */
@@ -3626,11 +3912,11 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
             }
 
             // toShortList() reads this: wrap the exactly sized toArray() result instead of growing a list element by element.
-            // An empty or over-limit remainder keeps the inherited path (and its result/exception for that case).
+            // An empty remainder returns an empty list (cnt is at most 65536 here, so there is no size-limit case).
             @Override
             public ShortList toList() {
-                if (cnt <= 0 || cnt > Integer.MAX_VALUE - 8) {
-                    return super.toList();
+                if (cnt <= 0) {
+                    return new ShortList();
                 }
 
                 return ShortList.of(toArray());
@@ -3675,8 +3961,8 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
             return new ArrayShortStream(new short[] { startInclusive }, true, null); // one element: trivially sorted
         }
 
-        // Flagged sorted (strictly ascending, distinct), like IntStream.range: sorted()/distinct()/min()/top() take
-        // their sorted fast paths.
+        // Flagged sorted (strictly ascending, distinct), like IntStream.range: sorted()/distinct()/min()/max()/kthLargest()/top()
+        // take their sorted fast paths.
         return new IteratorShortStream(new ShortIteratorEx() {
             private short next = startInclusive;
             private int cnt = endInclusive - startInclusive + 1;
@@ -3732,11 +4018,11 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
             }
 
             // toShortList() reads this: wrap the exactly sized toArray() result instead of growing a list element by element.
-            // An empty or over-limit remainder keeps the inherited path (and its result/exception for that case).
+            // An empty remainder returns an empty list (cnt is at most 65536 here, so there is no size-limit case).
             @Override
             public ShortList toList() {
-                if (cnt <= 0 || cnt > Integer.MAX_VALUE - 8) {
-                    return super.toList();
+                if (cnt <= 0) {
+                    return new ShortList();
                 }
 
                 return ShortList.of(toArray());
@@ -3746,7 +4032,7 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
 
     /**
      * Returns a ShortStream from startInclusive (inclusive) to endInclusive (inclusive) by the specified incremental step.
-     * If startInclusive equals endInclusive, a stream containing only that value is returned.
+     * If startInclusive equals endInclusive, a stream containing only that value is returned, whatever the sign of {@code by}.
      * If the step direction doesn't match the range direction, an empty stream is returned.
      *
      * <p><b>Usage Examples:</b></p>
@@ -3763,6 +4049,10 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * ShortStream.rangeClosed((short) 0, (short) 20, (short) 5)
      *     .toArray();   // returns [0, 5, 10, 15, 20]
      *
+     * // The end value is included only when a whole number of steps reaches it
+     * ShortStream.rangeClosed((short) 0, (short) 10, (short) 3)
+     *     .toArray();   // returns [0, 3, 6, 9]
+     *
      * // Zero step throws IllegalArgumentException
      * ShortStream.rangeClosed((short) 1, (short) 10, (short) 0);   // throws IllegalArgumentException
      * }</pre>
@@ -3771,8 +4061,8 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * see {@link #range(short, short)}.
      *
      * @param startInclusive the (inclusive) initial value
-     * @param endInclusive the inclusive upper bound
-     * @param by the amount to increment by at each step (can be negative)
+     * @param endInclusive the inclusive end value (an upper bound for a positive {@code by}, a lower bound for a negative one)
+     * @param by the amount to increment by at each step (can be negative for a descending sequence; must not be zero)
      * @return a sequential ShortStream for the range of short elements
      * @throws IllegalArgumentException if {@code by} is zero.
      */
@@ -3850,11 +4140,11 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
             }
 
             // toShortList() reads this: wrap the exactly sized toArray() result instead of growing a list element by element.
-            // An empty or over-limit remainder keeps the inherited path (and its result/exception for that case).
+            // An empty remainder returns an empty list (cnt is at most 65536 here, so there is no size-limit case).
             @Override
             public ShortList toList() {
-                if (cnt <= 0 || cnt > Integer.MAX_VALUE - 8) {
-                    return super.toList();
+                if (cnt <= 0) {
+                    return new ShortList();
                 }
 
                 return ShortList.of(toArray());
@@ -3897,7 +4187,7 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
         if (n == 0) {
             return empty();
         } else if (n < 10) {
-            return of(Array.repeat(element, (int) n));
+            return new ArrayShortStream(Array.repeat(element, (int) n), true, null);
         }
 
         return new IteratorShortStream(new ShortIteratorEx() {
@@ -3940,23 +4230,38 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
             }
 
             /**
-             * @throws IllegalStateException if the number of remaining elements exceeds {@link Integer#MAX_VALUE}.
+             * @throws IllegalStateException if the number of remaining elements exceeds {@code Integer.MAX_VALUE - 8} ({@code MAX_ARRAY_SIZE}).
              */
             @Override
             public short[] toArray() throws IllegalStateException {
-                if (cnt > Integer.MAX_VALUE) {
-                    throw new IllegalStateException("Cannot create array larger than Integer.MAX_VALUE: " + cnt);
+                if (cnt == 0) {
+                    return N.EMPTY_SHORT_ARRAY;
+                }
+
+                if (cnt > Integer.MAX_VALUE - 8) {
+                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + cnt);
                 }
 
                 final short[] result = new short[(int) cnt];
 
-                Arrays.fill(result, element);
+                if (element != 0) {
+                    Arrays.fill(result, element);
+                }
 
                 cnt = 0;
 
                 return result;
             }
-        });
+
+            /**
+             * @throws IllegalStateException if the number of remaining elements exceeds {@code Integer.MAX_VALUE - 8} ({@code MAX_ARRAY_SIZE}).
+             */
+            @Override
+            public ShortList toList() throws IllegalStateException {
+                // toArray() makes the MAX_ARRAY_SIZE check before allocating.
+                return cnt <= 0 ? new ShortList() : ShortList.of(toArray());
+            }
+        }, true, null);
     }
 
     /**
@@ -4129,6 +4434,8 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
     /**
      * Creates a ShortStream that starts with an initial value and iterates by applying a function to generate subsequent values.
      * The stream continues as long as the generated values satisfy the given predicate.
+     * After the {@code hasNext} predicate first returns {@code false}, the stream remains exhausted
+     * and neither {@code hasNext} nor {@code f} is invoked again.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4325,17 +4632,126 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * ShortStream.concat(new short[0][0]).count();   // returns 0
      * }</pre>
      *
-     * @param a the arrays of shorts to concatenate
+     * @param a the arrays of shorts to concatenate; may be {@code null} or empty, and {@code null} arrays are skipped.
+     *        The arrays are not copied: each one is read when the traversal reaches it
      * @return a ShortStream containing all the shorts from the input arrays
      * @see Stream#concat(Object[][])
      */
     @SafeVarargs
     public static ShortStream concat(final short[]... a) {
+        // No of(a[0]) shortcut for a single row (review 2026-11-26): rows are read when they are traversed, as in
+        // r148, so a row replaced in the outer array before traversal is the one returned.
         if (N.isEmpty(a)) {
             return empty();
         }
 
-        return concat(Arrays.asList(a));
+        return of(new ShortIteratorEx() {
+            private int rowIndex = 0;
+            private short[] cur = null;
+            private int cursor = 0;
+
+            @Override
+            public boolean hasNext() {
+                while (cur == null || cursor >= cur.length) {
+                    if (rowIndex >= a.length) {
+                        cur = null;
+                        cursor = 0;
+                        return false;
+                    }
+
+                    cur = a[rowIndex++];
+                    cursor = 0;
+                }
+
+                return true;
+            }
+
+            @Override
+            public short nextShort() throws NoSuchElementException {
+                if ((cur == null || cursor >= cur.length) && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                return cur[cursor++];
+            }
+
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
+            }
+
+            @Override
+            public void advance(final long n) {
+                long remaining = n;
+
+                while (remaining > 0 && hasNext()) {
+                    final int step = (int) Math.min(remaining, cur.length - cursor);
+                    cursor += step;
+                    remaining -= step;
+                }
+            }
+
+            @Override
+            public long count() {
+                long result = cur == null ? 0 : cur.length - cursor;
+                cur = null;
+                cursor = 0;
+
+                while (rowIndex < a.length) {
+                    result += N.len(a[rowIndex++]);
+                }
+
+                return result;
+            }
+
+            @Override
+            public short[] toArray() {
+                long total = cur == null ? 0 : cur.length - cursor;
+
+                for (int i = rowIndex; i < a.length; i++) {
+                    total += N.len(a[i]);
+                }
+
+                if (total == 0) {
+                    cur = null;
+                    cursor = 0;
+                    rowIndex = a.length;
+                    return N.EMPTY_SHORT_ARRAY;
+                }
+
+                if (total > Integer.MAX_VALUE - 8) {
+                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + total);
+                }
+
+                final short[] result = new short[(int) total];
+                int pos = 0;
+
+                if (cur != null && cursor < cur.length) {
+                    final int len = cur.length - cursor;
+                    System.arraycopy(cur, cursor, result, 0, len);
+                    pos = len;
+                }
+
+                while (rowIndex < a.length) {
+                    final short[] row = a[rowIndex++];
+                    final int len = N.len(row);
+
+                    if (len > 0) {
+                        System.arraycopy(row, 0, result, pos, len);
+                        pos += len;
+                    }
+                }
+
+                cur = null;
+                cursor = 0;
+                return result;
+            }
+
+            @Override
+            public ShortList toList() {
+                return ShortList.of(toArray());
+            }
+        });
     }
 
     /**
@@ -4351,7 +4767,7 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *     .toArray();   // returns [1, 2, 3, 4]
      * }</pre>
      *
-     * @param a the ShortIterators to concatenate
+     * @param a the ShortIterators to concatenate; may be {@code null} or empty, and {@code null} iterators are skipped
      * @return a ShortStream containing all the shorts from the input iterators in order
      * @see Stream#concat(Iterator[])
      */
@@ -4370,9 +4786,9 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *
      * <p>The resulting stream will automatically close all input streams when it is closed.
      * As each input stream is exhausted during iteration, it is immediately closed before moving to the next stream
-     * (the last one is closed when the resulting stream is closed). A failure thrown while closing an exhausted input
-     * therefore ends the traversal: it is thrown by the resulting stream's iteration, and the elements of the remaining
-     * inputs are not delivered.
+     * (the last one included). A failure thrown while closing an exhausted input
+     * is thrown by the resulting stream's iteration, so a terminal operation ends there; a manual traversal that
+     * catches it and continues goes on with the next input.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4390,7 +4806,9 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * ).toArray();   // returns [1, 2, 3, 10, 11, 12]
      * }</pre>
      *
-     * @param a the ShortStreams to concatenate
+     * @param a the ShortStreams to concatenate; may be {@code null} or empty, and {@code null} streams are treated as empty.
+     *        An input is opened only when the traversal reaches it, so an input that is already closed is reported then,
+     *        with an {@code IllegalStateException}, not by this method
      * @return a ShortStream containing all the shorts from the input streams in order
      * @see Stream#concat(Stream[])
      */
@@ -4422,7 +4840,12 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *     .sum();   // returns 36
      * }</pre>
      *
-     * @param c the list of short arrays to concatenate
+     * @param c the list of short arrays to concatenate; may be {@code null} or empty, and {@code null} arrays are skipped.
+     *        The list is not copied (unlike the collections of {@link #concat(Collection)} and
+     *        {@link #concatIterators(Collection)}): its iterator is taken when this method is called, so the list must
+     *        not be structurally modified until the returned stream has been traversed (a change may fail the traversal
+     *        with {@code ConcurrentModificationException}, or be seen by it: an {@code ArrayList} cleared before the
+     *        traversal gives an empty stream)
      * @return a ShortStream containing all the shorts from the input arrays
      * @see Stream#concat(Object[][])
      */
@@ -4439,12 +4862,18 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
 
             @Override
             public boolean hasNext() {
-                while ((N.isEmpty(cur) || cursor >= cur.length) && iter.hasNext()) {
-                    cur = iter.next();
+                while (N.isEmpty(cur) || cursor >= cur.length) {
+                    cur = null;
                     cursor = 0;
+
+                    if (!iter.hasNext()) {
+                        return false;
+                    }
+
+                    cur = iter.next();
                 }
 
-                return cur != null && cursor < cur.length;
+                return true;
             }
 
             @Override
@@ -4456,55 +4885,71 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
                 return cur[cursor++];
             }
 
-            /*
-             * count() and toList() (which the inherited toArray() uses) read the remaining array segments directly
-             * instead of pulling every element through hasNext()/nextShort(). The list iterator is consumed in the
-             * same order and no caller-supplied code runs per element, so the results are identical. Short segments,
-             * and any segment that would push the list past the maximum array size, are still added element by element
-             * (bulk copying does not pay off for a few elements; the size limit keeps the same OutOfMemoryError).
-             */
+            // Do not override supportsFailureAtomicAdvance(): c.iterator() is caller-supplied and may throw
+            // on a later chunk after earlier chunks have already been consumed.
+            @Override
+            public void advance(final long n) {
+                long remaining = n;
+
+                while (remaining > 0 && hasNext()) {
+                    final int step = (int) Math.min(remaining, cur.length - cursor);
+                    cursor += step;
+                    remaining -= step;
+                }
+            }
+
             @Override
             public long count() {
                 long result = cur == null ? 0 : cur.length - cursor;
+                cur = null;
+                cursor = 0;
 
                 while (iter.hasNext()) {
-                    cur = iter.next();
-                    result += N.len(cur);
+                    result += N.len(iter.next());
                 }
-
-                cursor = N.len(cur);
 
                 return result;
             }
 
             @Override
             public ShortList toList() {
-                final ShortList result = new ShortList();
+                ShortList result = null;
 
                 while (true) {
                     final int len = N.len(cur);
 
                     if (cursor < len) {
-                        if (len - cursor < 16 || len - cursor > Integer.MAX_VALUE - 8 - result.size()) {
-                            for (int i = cursor; i < len; i++) {
-                                result.add(cur[i]);
-                            }
+                        if (result == null && cursor > 0 && len - cursor >= 16 && len - cursor <= Integer.MAX_VALUE - 8) {
+                            result = ShortList.of(N.copyOfRange(cur, cursor, len));
                         } else {
-                            result.addAll(cursor == 0 ? cur : N.copyOfRange(cur, cursor, len));
+                            if (result == null) {
+                                result = new ShortList();
+                            }
+
+                            if (len - cursor < 16 || len - cursor > Integer.MAX_VALUE - 8 - result.size()) {
+                                for (int i = cursor; i < len; i++) {
+                                    result.add(cur[i]);
+                                }
+                            } else {
+                                result.addAll(cur);
+                            }
                         }
 
                         cursor = len;
                     }
 
                     if (!iter.hasNext()) {
+                        cur = null;
+                        cursor = 0;
                         break;
                     }
 
-                    cur = iter.next();
+                    cur = null;
                     cursor = 0;
+                    cur = iter.next();
                 }
 
-                return result;
+                return result == null ? new ShortList() : result;
             }
         });
     }
@@ -4516,9 +4961,9 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * The collection's membership and encounter order are snapshotted when this method is called.
      *
      * <p>As each input stream is exhausted during iteration, it is immediately closed before moving to the next stream
-     * (the last one is closed when the resulting stream is closed). A failure thrown while closing an exhausted input
-     * therefore ends the traversal: it is thrown by the resulting stream's iteration, and the elements of the remaining
-     * inputs are not delivered.
+     * (the last one included). A failure thrown while closing an exhausted input
+     * is thrown by the resulting stream's iteration, so a terminal operation ends there; a manual traversal that
+     * catches it and continues goes on with the next input.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4540,7 +4985,9 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *     .toArray();   // returns [10, 11, 12, 20]
      * }</pre>
      *
-     * @param streams the collection of ShortStreams to concatenate; {@code null} elements are treated as empty streams
+     * @param streams the collection of ShortStreams to concatenate; may be {@code null} or empty, and {@code null} elements
+     *        are treated as empty streams. An input is opened only when the traversal reaches it, so an input that is
+     *        already closed is reported then, with an {@code IllegalStateException}, not by this method
      * @return a ShortStream containing all the shorts from the input streams
      * @see Stream#concat(Collection)
      */
@@ -4551,45 +4998,150 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
 
         final List<? extends ShortStream> sources = new ArrayList<>(streams);
 
-        return new IteratorShortStream(new ShortIteratorEx() { //NOSONAR
+        // deep review 2026-11-30 G38: a named local class instead of an anonymous one, so that count()/toList() below can
+        // recognize the iterator of a nested concat (a.append(b).append(c) is concat(concat(a, b), c)).
+        final class ConcatIterator extends ShortIteratorEx {
             private final ListIterator<? extends ShortStream> iterators = sources.listIterator();
             private ShortStream cur;
             private ShortIterator iter;
+            private boolean hasNextVal = false;
+            // Set by closeResource(), first among the close handlers: once the combined stream is closed - also from a callback
+            // of one of its inputs - this iterator reports no further elements instead of opening the next, already closed,
+            // input (previously IllegalStateException "already terminated"; review 2026-11-26 #15). A plain field, as in the
+            // other closed flags: a close() from another thread is seen on a best-effort basis.
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() {
-                while ((iter == null || !iter.hasNext()) && iterators.hasNext()) {
+                if (closed) {
+                    return false;
+                }
+
+                // Cache availability so nested concat/append chains probe each child once (O(d), not O(2^d)).
+                while (!hasNextVal && (iter == null || !iter.hasNext())) {
+                    if (closed) {
+                        return false; // closed by a callback of the input just polled
+                    }
+
                     if (cur != null) {
-                        // The slot is taken before close(): a close handler that re-enters this iterator moves it on.
+                        // deep review 2026-11-30 (round 12, D4a): the last input is closed when it is exhausted too, as the
+                        // earlier ones are (and as Seq.concat does), not only when this stream is closed; the loop then
+                        // finds no further input and returns false.
+
+                        // Clear cur/iter and snapshot slot before close(): a close handler that re-enters this
+                        // iterator may advance iterators onto a later stream, which the loop must re-check.
                         final int index = iterators.previousIndex();
-                        cur.close();
+                        final ShortStream toClose = cur;
+                        cur = null;
+                        iter = null;
                         // Drop the closed input from the private snapshot (the close handler skips a closed stream anyway):
                         // otherwise it keeps whatever the exhausted input still references, such as the array of a
                         // sorted() input, reachable until this stream itself is unreachable.
                         sources.set(index, null);
+                        toClose.close();
+                        continue;
+                    }
+
+                    if (!iterators.hasNext()) {
+                        return false;
                     }
 
                     cur = iterators.next();
                     iter = cur == null ? null : cur.iteratorEx();
                 }
 
-                return iter != null && iter.hasNext();
+                if (closed) {
+                    return false; // closed by the callback that produced this element
+                }
+
+                hasNextVal = true;
+                return true;
             }
 
             @Override
             public short nextShort() throws NoSuchElementException {
-                if ((iter == null || !iter.hasNext()) && !hasNext()) {
+                if (closed || (!hasNextVal && !hasNext())) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
+                hasNextVal = false;
                 return iter.nextShort();
             }
-        }).onClose(newCloseHandler(sources));
+
+            // deep review 2026-11-30 G38: count() and toList() (which the inherited toArray() uses) take the rest of an
+            // array-backed input in one step - an O(1) count or one array copy - instead of one hasNext()/nextShort() pair
+            // per element (measured, two arrays of 500,000 elements: of(a).append(b).toArray() about 7 ms -> 0.6 ms,
+            // count() 4-12 ms -> about 4 us). Only two kinds of input are taken that way, because for them the result is
+            // exactly the element-wise one: an array-backed stream, whose iterator runs no callback (so nothing can close
+            // this stream in the middle of the step), and a nested concat without further stages, whose own
+            // count()/toList() follow this same rule and which is closed, and so stopped, together with this stream.
+            // Every other input is still read element by element, with the same hasNext()/nextShort() calls as the
+            // inherited implementations (an input whose callback closes the result still ends the walk at that element).
+            private boolean isBulkInput() {
+                return cur instanceof ArrayShortStream || iter instanceof ConcatIterator;
+            }
+
+            @Override
+            public long count() {
+                long result = 0;
+
+                while (hasNext()) {
+                    if (isBulkInput()) {
+                        hasNextVal = false;
+                        result += iter.count();
+                    } else {
+                        nextShort();
+                        result++;
+                    }
+                }
+
+                return result;
+            }
+
+            @Override
+            public ShortList toList() {
+                ShortList result = null;
+
+                while (hasNext()) {
+                    if (isBulkInput()) {
+                        hasNextVal = false;
+                        final short[] part = iter.toArray(); // a copy owned by this call
+
+                        if (result == null) {
+                            result = ShortList.of(part);
+                        } else {
+                            result.addAll(part);
+                        }
+                    } else {
+                        if (result == null) {
+                            result = new ShortList();
+                        }
+
+                        result.add(nextShort());
+                    }
+                }
+
+                return result == null ? new ShortList() : result;
+            }
+
+            @Override
+            public void closeResource() {
+                closed = true;
+            }
+        }
+
+        final ConcatIterator concatIter = new ConcatIterator();
+
+        return new IteratorShortStream(concatIter).onClose(concatIter::closeResource).onClose(newCloseHandler(sources));
     }
 
     /**
      * Concatenates a collection of ShortIterators into a single ShortStream.
      * The elements are concatenated in the order they appear in the input iterators.
+     *
+     * <p>The collection's membership and encounter order are snapshotted when this method is called, so later
+     * changes to the collection are not seen by the returned stream. Snapshotting does not traverse the supplied
+     * iterators or modify the supplied collection.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4607,7 +5159,8 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *     .toArray();   // returns [1, 2, 3, 4, 5, 6, 7]
      * }</pre>
      *
-     * @param shortIterators the collection of ShortIterators to concatenate
+     * @param shortIterators the collection of ShortIterators to concatenate; may be {@code null} or empty, and {@code null}
+     *        iterators are skipped
      * @return a ShortStream containing all the shorts from the input iterators
      * @see Stream#concatIterators(Collection)
      */
@@ -4617,25 +5170,46 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
             return empty();
         }
 
+        // Snapshot the collection now: it used to be iterated lazily, so a later change by the caller either
+        // leaked into the stream or raised ConcurrentModificationException during traversal.
+        final List<ShortIterator> sources = new ArrayList<>(shortIterators);
+
+        if (sources.isEmpty()) {
+            return empty();
+        }
+
         return new IteratorShortStream(new ShortIteratorEx() {
-            private final Iterator<? extends ShortIterator> iter = shortIterators.iterator();
+            private final ListIterator<ShortIterator> iter = sources.listIterator();
             private ShortIterator cur;
+            private boolean hasNext;
 
             @Override
             public boolean hasNext() {
-                while ((cur == null || !cur.hasNext()) && iter.hasNext()) {
-                    cur = iter.next();
+                if (hasNext) {
+                    return true;
                 }
 
-                return cur != null && cur.hasNext();
+                while (cur == null || !cur.hasNext()) {
+                    if (!iter.hasNext()) {
+                        cur = null;
+                        return false;
+                    }
+
+                    cur = iter.next();
+                    iter.set(null);
+                }
+
+                hasNext = true;
+                return true;
             }
 
             @Override
             public short nextShort() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
+                if (!hasNext && !hasNext()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
+                hasNext = false;
                 return cur.nextShort();
             }
         });
@@ -4811,14 +5385,26 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
         return new IteratorShortStream(new ShortIteratorEx() {
             private final ShortIterator iterA = a == null ? ShortIterator.empty() : a;
             private final ShortIterator iterB = b == null ? ShortIterator.empty() : b;
+            // Cache the hasNext() result and guard nextShort() with it: without the guard, nextShort() on an exhausted
+            // zip consumed an element of the longer iterator before the shorter one threw NoSuchElementException.
+            private boolean hasNext = false;
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() && iterB.hasNext();
+                if (!hasNext) {
+                    hasNext = iterA.hasNext() && iterB.hasNext();
+                }
+
+                return hasNext;
             }
 
             @Override
             public short nextShort() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 return zipFunction.applyAsShort(iterA.nextShort(), iterB.nextShort());
             }
         });
@@ -4854,14 +5440,26 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
             private final ShortIterator iterA = a == null ? ShortIterator.empty() : a;
             private final ShortIterator iterB = b == null ? ShortIterator.empty() : b;
             private final ShortIterator iterC = c == null ? ShortIterator.empty() : c;
+            // Cache the hasNext() result and guard nextShort() with it: without the guard, nextShort() on an exhausted
+            // zip consumed an element of the longer iterator before the shorter one threw NoSuchElementException.
+            private boolean hasNext = false;
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() && iterB.hasNext() && iterC.hasNext();
+                if (!hasNext) {
+                    hasNext = iterA.hasNext() && iterB.hasNext() && iterC.hasNext();
+                }
+
+                return hasNext;
             }
 
             @Override
             public short nextShort() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 return zipFunction.applyAsShort(iterA.nextShort(), iterB.nextShort(), iterC.nextShort());
             }
         });
@@ -4918,6 +5516,7 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
+     *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      * @see Stream#zip(Stream, Stream, Stream, TriFunction)
      */
     public static ShortStream zip(final ShortStream a, final ShortStream b, final ShortStream c, final ShortTernaryOperator zipFunction)
@@ -4949,7 +5548,8 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws NullPointerException if {@code zipFunction} returns {@code null} (thrown lazily, when that element is reached).
      * @throws IllegalStateException if any stream in {@code streams} is already closed
-     * @see Stream#zip(Collection, Function)
+     *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
+     * @see Stream#zip(Collection, ShortNFunction)
      */
     public static ShortStream zip(final Collection<? extends ShortStream> streams, final ShortNFunction<Short> zipFunction)
             throws IllegalArgumentException, NullPointerException, IllegalStateException {
@@ -4973,6 +5573,8 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *         .toShortList();   // returns [11, 22, 3]
      * }</pre>
      *
+     * <p>A pair on which {@code zipFunction} throws is consumed: a retried {@code next()} returns the following pair.
+     *
      * @param a the first short array; {@code null} is treated as empty
      * @param b the second short array; {@code null} is treated as empty
      * @param valueForNoneA the default value to use if the first array is shorter
@@ -4993,7 +5595,6 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
         return new IteratorShortStream(new ShortIteratorEx() {
             private final int aLen = N.len(a), bLen = N.len(b), len = N.max(aLen, bLen);
             private int cursor = 0;
-            private short ret = 0;
 
             @Override
             public boolean hasNext() {
@@ -5006,9 +5607,11 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                ret = zipFunction.applyAsShort(cursor < aLen ? a[cursor] : valueForNoneA, cursor < bLen ? b[cursor] : valueForNoneB);
-                cursor++;
-                return ret;
+                // deep review 2026-12-04 coordinator (from G21): the cursor moves first, so a pair on which zipFunction
+                // throws is dropped, as in every other zip of Stream and Seq (it used to be retried by the next call).
+                final int idx = cursor++;
+
+                return zipFunction.applyAsShort(idx < aLen ? a[idx] : valueForNoneA, idx < bLen ? b[idx] : valueForNoneB);
             }
 
             // The remaining size is known: fill an exactly sized list with the same hasNext()/nextShort() calls instead of
@@ -5052,6 +5655,8 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *         .toShortList();   // returns [111, 22, 3]
      * }</pre>
      *
+     * <p>A triple on which {@code zipFunction} throws is consumed: a retried {@code next()} returns the following triple.
+     *
      * @param a the first short array; {@code null} is treated as empty
      * @param b the second short array; {@code null} is treated as empty
      * @param c the third short array; {@code null} is treated as empty
@@ -5074,7 +5679,6 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
         return new IteratorShortStream(new ShortIteratorEx() {
             private final int aLen = N.len(a), bLen = N.len(b), cLen = N.len(c), len = N.max(aLen, bLen, cLen);
             private int cursor = 0;
-            private short ret = 0;
 
             @Override
             public boolean hasNext() {
@@ -5087,10 +5691,11 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                ret = zipFunction.applyAsShort(cursor < aLen ? a[cursor] : valueForNoneA, cursor < bLen ? b[cursor] : valueForNoneB,
-                        cursor < cLen ? c[cursor] : valueForNoneC);
-                cursor++;
-                return ret;
+                // deep review 2026-12-04 coordinator (from G21): the cursor moves first, so a triple on which zipFunction
+                // throws is dropped, as in every other zip of Stream and Seq (it used to be retried by the next call).
+                final int idx = cursor++;
+
+                return zipFunction.applyAsShort(idx < aLen ? a[idx] : valueForNoneA, idx < bLen ? b[idx] : valueForNoneB, idx < cLen ? c[idx] : valueForNoneC);
             }
 
             // The remaining size is known: fill an exactly sized list with the same hasNext()/nextShort() calls instead of
@@ -5133,6 +5738,10 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *         .toShortList();   // returns [11, 22, 3]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current pair are kept: the next call completes that pair from the failed input on,
+     * so no element is lost and the later pairs are not shifted.</p>
+     *
      * @param a the first ShortIterator; {@code null} is treated as empty
      * @param b the second ShortIterator; {@code null} is treated as empty
      * @param valueForNoneA the default value to use if the first iterator is shorter
@@ -5147,7 +5756,7 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
         return new IteratorShortStream(new ShortIteratorEx() {
-            private final ShortIterator iterA = a == null ? ShortIterator.empty() : a;
+            private ShortIterator iterA = a == null ? ShortIterator.empty() : a; // not final: see pushBackA
             private final ShortIterator iterB = b == null ? ShortIterator.empty() : b;
 
             @Override
@@ -5157,11 +5766,52 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
 
             @Override
             public short nextShort() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order (iterA, then
+                // iterB). If iterB fails after iterA was read, that element is pushed back in front of iterA
+                // (pushBackA) and the exception is passed on: the next call reads it again, asks iterB again and so
+                // completes the interrupted pair, so no element is lost and the later pairs are not shifted (the result
+                // after a retry is that of Seq.zip). The normal path is the r169 code: a try/catch costs nothing until
+                // something throws, whereas a per-tuple test of an "interrupted" field measured up to +20% per tuple in
+                // the N-ary zip. An element whose next() failed counts as not read, and the number of hasNext() calls
+                // is unchanged.
                 if (iterA.hasNext()) {
-                    return zipFunction.applyAsShort(iterA.nextShort(), iterB.hasNext() ? iterB.nextShort() : valueForNoneB);
-                } else {
+                    final short nextA = iterA.nextShort();
+                    final short nextB;
+
+                    try {
+                        nextB = iterB.hasNext() ? iterB.nextShort() : valueForNoneB;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        throw e;
+                    }
+
+                    return zipFunction.applyAsShort(nextA, nextB);
+                } else if (iterB.hasNext()) {
                     return zipFunction.applyAsShort(valueForNoneA, iterB.nextShort());
+                } else {
+                    // All inputs exhausted: this branch used to delegate to the last iterator's nextShort(), so the
+                    // outcome depended on that iterator instead of always being NoSuchElementException.
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+            }
+
+            // Puts the element read from iterA for a pair that a failure of iterB interrupted back in front of iterA:
+            // the next call reads it again.
+            private void pushBackA(final short element) {
+                final ShortIterator input = iterA;
+
+                iterA = new ShortIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public short nextShort() {
+                        iterA = input;
+                        return element;
+                    }
+                };
             }
         });
     }
@@ -5181,6 +5831,10 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *         .toShortList();   // returns [111, 22, 3]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current triple are kept: the next call completes that triple from the failed input
+     * on, so no element is lost and the later triples are not shifted.</p>
+     *
      * @param a the first ShortIterator; {@code null} is treated as empty
      * @param b the second ShortIterator; {@code null} is treated as empty
      * @param c the third ShortIterator; {@code null} is treated as empty
@@ -5197,8 +5851,8 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
         return new IteratorShortStream(new ShortIteratorEx() {
-            private final ShortIterator iterA = a == null ? ShortIterator.empty() : a;
-            private final ShortIterator iterB = b == null ? ShortIterator.empty() : b;
+            private ShortIterator iterA = a == null ? ShortIterator.empty() : a; // not final: see pushBackA
+            private ShortIterator iterB = b == null ? ShortIterator.empty() : b; // not final: see pushBackB
             private final ShortIterator iterC = c == null ? ShortIterator.empty() : c;
 
             @Override
@@ -5208,14 +5862,93 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
 
             @Override
             public short nextShort() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order (iterA, iterB,
+                // iterC). If a later input fails after earlier ones were read, their elements are pushed back in front
+                // of their inputs (pushBackA, pushBackB) and the exception is passed on: the next call reads them
+                // again, asks the failed input again and so completes the interrupted triple, so no element is lost and
+                // the later triples are not shifted (the result after a retry is that of Seq.zip). The normal path is
+                // the r169 code: a try/catch costs nothing until something throws, whereas a per-tuple test of an
+                // "interrupted" field measured up to +20% per tuple in the N-ary zip. An element whose next() failed
+                // counts as not read, and the number of hasNext() calls is unchanged.
                 if (iterA.hasNext()) {
-                    return zipFunction.applyAsShort(iterA.nextShort(), iterB.hasNext() ? iterB.nextShort() : valueForNoneB,
-                            iterC.hasNext() ? iterC.nextShort() : valueForNoneC);
+                    final short nextA = iterA.nextShort();
+                    final short nextB;
+
+                    try {
+                        nextB = iterB.hasNext() ? iterB.nextShort() : valueForNoneB;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        throw e;
+                    }
+
+                    final short nextC;
+
+                    try {
+                        nextC = iterC.hasNext() ? iterC.nextShort() : valueForNoneC;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        pushBackB(nextB);
+                        throw e;
+                    }
+
+                    return zipFunction.applyAsShort(nextA, nextB, nextC);
                 } else if (iterB.hasNext()) {
-                    return zipFunction.applyAsShort(valueForNoneA, iterB.nextShort(), iterC.hasNext() ? iterC.nextShort() : valueForNoneC);
-                } else {
+                    final short nextB = iterB.nextShort();
+                    final short nextC;
+
+                    try {
+                        nextC = iterC.hasNext() ? iterC.nextShort() : valueForNoneC;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackB(nextB);
+                        throw e;
+                    }
+
+                    return zipFunction.applyAsShort(valueForNoneA, nextB, nextC);
+                } else if (iterC.hasNext()) {
                     return zipFunction.applyAsShort(valueForNoneA, valueForNoneB, iterC.nextShort());
+                } else {
+                    // All inputs exhausted: this branch used to delegate to the last iterator's nextShort(), so the
+                    // outcome depended on that iterator instead of always being NoSuchElementException.
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+            }
+
+            // Puts the element read from iterA for a triple that a failure of iterB or iterC interrupted back in front of iterA:
+            // the next call reads it again.
+            private void pushBackA(final short element) {
+                final ShortIterator input = iterA;
+
+                iterA = new ShortIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public short nextShort() {
+                        iterA = input;
+                        return element;
+                    }
+                };
+            }
+
+            // Puts the element read from iterB for a triple that a failure of iterC interrupted back in front of iterB:
+            // the next call reads it again.
+            private void pushBackB(final short element) {
+                final ShortIterator input = iterB;
+
+                iterB = new ShortIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public short nextShort() {
+                        iterB = input;
+                        return element;
+                    }
+                };
             }
         });
     }
@@ -5234,6 +5967,10 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * ShortStream.zip(a, b, (short) 0, (short) 0, (x, y) -> (short) (x + y))
      *         .toShortList();   // returns [11, 22, 3]
      * }</pre>
+     *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current pair are kept: the next call completes that pair from the failed input on,
+     * so no element is lost and the later pairs are not shifted.</p>
      *
      * @param a the first ShortStream; {@code null} is treated as empty
      * @param b the second ShortStream; {@code null} is treated as empty
@@ -5269,6 +6006,10 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *         .toShortList();   // returns [111, 22, 3]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current triple are kept: the next call completes that triple from the failed input
+     * on, so no element is lost and the later triples are not shifted.</p>
+     *
      * @param a the first ShortStream; {@code null} is treated as empty
      * @param b the second ShortStream; {@code null} is treated as empty
      * @param c the third ShortStream; {@code null} is treated as empty
@@ -5279,6 +6020,7 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
+     *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      * @see Stream#zip(Stream, Stream, Stream, Object, Object, Object, TriFunction)
      */
     public static ShortStream zip(final ShortStream a, final ShortStream b, final ShortStream c, final short valueForNoneA, final short valueForNoneB,
@@ -5306,15 +6048,20 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *         .toShortList();   // returns [111, 22, 3]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current tuple are kept: the next call completes that tuple from the failed input
+     * on, so no element is lost and the later tuples are not shifted.</p>
+     *
      * @param streams the collection of ShortStreams to zip; its contents are snapshotted, and {@code null} streams are treated as empty
-     * @param valuesForNone the array of default values to use for streams that run out of values. Must be non-null
+     * @param valuesForNone the array of default values to use for streams that run out of values; must have the same length as {@code streams} (a {@code null} array is treated as length 0). The array is copied when this method is called so later changes are not seen
      * @param zipFunction the function to combine elements from all the streams; must not return {@code null}
      * @return a stream of combined values
      * @throws IllegalArgumentException if the size of {@code valuesForNone} doesn't match the size of the streams
      *         collection, or if {@code zipFunction} is {@code null}.
      * @throws NullPointerException if {@code zipFunction} returns {@code null} (thrown lazily, when that element is reached).
      * @throws IllegalStateException if any stream in {@code streams} is already closed
-     * @see Stream#zip(Collection, List, Function)
+     *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
+     * @see Stream#zip(Collection, short[], ShortNFunction)
      */
     public static ShortStream zip(final Collection<? extends ShortStream> streams, final short[] valuesForNone, final ShortNFunction<Short> zipFunction)
             throws IllegalArgumentException, NullPointerException, IllegalStateException {
@@ -5341,12 +6088,13 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *     .toArray();   // returns [1, 3, 5, 2, 4, 6]
      * }</pre>
      *
-     * @param a the first short array
-     * @param b the second short array
+     * @param a the first short array ({@code null} is treated as empty)
+     * @param b the second short array ({@code null} is treated as empty)
      * @param nextSelector a function to determine which element should be selected as the next element.
      *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the second parameter is selected.
      * @return a ShortStream containing the merged elements from the two input arrays
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Object[], Object[], BiFunction)
      */
     public static ShortStream merge(final short[] a, final short[] b, final ShortBiFunction<MergeResult> nextSelector) throws IllegalArgumentException {
@@ -5372,10 +6120,18 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
             @Override
             public short nextShort() throws NoSuchElementException {
                 if (cursorA < lenA) {
-                    if ((cursorB >= lenB) || (nextSelector.apply(a[cursorA], b[cursorB]) == MergeResult.TAKE_FIRST)) {
+                    if (cursorB >= lenB) {
                         return a[cursorA++];
+                    }
+
+                    final short aVal = a[cursorA];
+                    final short bVal = b[cursorB];
+
+                    // Re-check bounds after nextSelector.apply(...), which may re-entrantly advance or drain this iterator.
+                    if (N.requireNonNull(nextSelector.apply(aVal, bVal), "nextSelector returned null") == MergeResult.TAKE_FIRST) {
+                        return cursorA < lenA ? a[cursorA++] : aVal;
                     } else {
-                        return b[cursorB++];
+                        return cursorB < lenB ? b[cursorB++] : bVal;
                     }
                 } else if (cursorB < lenB) {
                     return b[cursorB++];
@@ -5424,13 +6180,14 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *     .toArray();   // returns [1, 2, 3, 4, 5, 6, 7, 8, 9]
      * }</pre>
      *
-     * @param a the first short array
-     * @param b the second short array
-     * @param c the third short array
+     * @param a the first short array ({@code null} is treated as empty)
+     * @param b the second short array ({@code null} is treated as empty)
+     * @param c the third short array ({@code null} is treated as empty)
      * @param nextSelector a function to determine which element should be selected as the next element.
      *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the second parameter is selected.
      * @return a ShortStream containing the merged elements from the three input arrays
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Object[], Object[], Object[], BiFunction)
      */
     public static ShortStream merge(final short[] a, final short[] b, final short[] c, final ShortBiFunction<MergeResult> nextSelector)
@@ -5438,7 +6195,7 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
         N.checkArgNotNull(nextSelector, cs.nextSelector);
 
         //noinspection resource
-        return merge(merge(a, b, nextSelector).iteratorEx(), ShortStream.of(c).iteratorEx(), nextSelector);
+        return merge(merge(a, b, nextSelector).iteratorEx(), ShortIteratorEx.of(c), nextSelector);
     }
 
     /**
@@ -5454,45 +6211,82 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *     .toArray();   // returns [1, 2, 3, 4, 5, 6]
      * }</pre>
      *
-     * @param a the first ShortIterator
-     * @param b the second ShortIterator
+     * @param a the first ShortIterator ({@code null} is treated as empty)
+     * @param b the second ShortIterator ({@code null} is treated as empty)
      * @param nextSelector a function to determine which element should be selected as the next element.
      *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the second parameter is selected.
      * @return a ShortStream containing the merged elements from the two input iterators
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Iterator, Iterator, BiFunction)
      */
     public static ShortStream merge(final ShortIterator a, final ShortIterator b, final ShortBiFunction<MergeResult> nextSelector)
             throws IllegalArgumentException {
         N.checkArgNotNull(nextSelector, cs.nextSelector);
 
-        return new IteratorShortStream(new ShortIteratorEx() {
-            private final ShortIterator iterA = a == null ? ShortIterator.empty() : a;
-            private final ShortIterator iterB = b == null ? ShortIterator.empty() : b;
+        // Local class avoids capturing a/b in synthetic final fields so exhausted subtrees can be collected and pruned in O(1).
+        final class MergeIterator extends ShortIteratorEx {
+            private ShortIterator iterA;
+            private ShortIterator iterB;
             private short nextA = 0;
             private short nextB = 0;
             private boolean hasNextA = false;
             private boolean hasNextB = false;
 
+            MergeIterator(final ShortIterator iterA, final ShortIterator iterB) {
+                this.iterA = iterA;
+                this.iterB = iterB;
+            }
+
             @Override
             public boolean hasNext() {
-                // A buffered head already proves availability; probing its source can evaluate an unneeded tail.
-                return hasNextA || hasNextB || iterA.hasNext() || iterB.hasNext();
+                // A buffered head already proves availability; latch exhausted inputs to prune subtrees in k-way merge.
+                if (hasNextA || hasNextB) {
+                    return true;
+                }
+
+                if (iterA != null) {
+                    if (iterA.hasNext()) {
+                        return true;
+                    }
+
+                    iterA = null;
+                }
+
+                if (iterB != null) {
+                    if (iterB.hasNext()) {
+                        return true;
+                    }
+
+                    iterB = null;
+                }
+
+                return false;
             }
 
             @Override
             public short nextShort() throws NoSuchElementException {
-                if (!hasNextA && iterA.hasNext()) {
-                    nextA = iterA.nextShort();
-                    hasNextA = true;
+                // Peek both heads before calling the selector so a throwing selector retries the same values.
+                if (!hasNextA && iterA != null) {
+                    if (iterA.hasNext()) {
+                        nextA = iterA.nextShort();
+                        hasNextA = true;
+                    } else {
+                        iterA = null;
+                    }
                 }
-                if (!hasNextB && iterB.hasNext()) {
-                    nextB = iterB.nextShort();
-                    hasNextB = true;
+
+                if (!hasNextB && iterB != null) {
+                    if (iterB.hasNext()) {
+                        nextB = iterB.nextShort();
+                        hasNextB = true;
+                    } else {
+                        iterB = null;
+                    }
                 }
 
                 if (hasNextA && hasNextB) {
-                    if (nextSelector.apply(nextA, nextB) == MergeResult.TAKE_FIRST) {
+                    if (N.requireNonNull(nextSelector.apply(nextA, nextB), "nextSelector returned null") == MergeResult.TAKE_FIRST) {
                         hasNextA = false;
                         return nextA;
                     } else {
@@ -5509,7 +6303,9 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
             }
-        });
+        }
+
+        return new IteratorShortStream(new MergeIterator(a, b));
     }
 
     /**
@@ -5526,13 +6322,14 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *     .toArray();   // returns [1, 2, 3, 4, 5, 6]
      * }</pre>
      *
-     * @param a the first ShortIterator
-     * @param b the second ShortIterator
-     * @param c the third ShortIterator
+     * @param a the first ShortIterator ({@code null} is treated as empty)
+     * @param b the second ShortIterator ({@code null} is treated as empty)
+     * @param c the third ShortIterator ({@code null} is treated as empty)
      * @param nextSelector a function to determine which element should be selected as the next element.
      *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the second parameter is selected.
      * @return a ShortStream containing the merged elements from the three input iterators
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Iterator, Iterator, Iterator, BiFunction)
      */
     public static ShortStream merge(final ShortIterator a, final ShortIterator b, final ShortIterator c, final ShortBiFunction<MergeResult> nextSelector)
@@ -5563,13 +6360,14 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *     .toArray();   // returns [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
      * }</pre>
      *
-     * @param a the first ShortStream
-     * @param b the second ShortStream
+     * @param a the first ShortStream ({@code null} is treated as an empty stream)
+     * @param b the second ShortStream ({@code null} is treated as an empty stream)
      * @param nextSelector a function to determine which element should be selected as the next element.
      *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the second parameter is selected.
      * @return a ShortStream containing the merged elements from the two input streams
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Stream, Stream, BiFunction)
      */
     public static ShortStream merge(final ShortStream a, final ShortStream b, final ShortBiFunction<MergeResult> nextSelector)
@@ -5594,14 +6392,16 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      *     .toArray();   // returns [1, 2, 3, 4, 5, 6, 7, 8, 9]
      * }</pre>
      *
-     * @param a the first ShortStream
-     * @param b the second ShortStream
-     * @param c the third ShortStream
+     * @param a the first ShortStream ({@code null} is treated as an empty stream)
+     * @param b the second ShortStream ({@code null} is treated as an empty stream)
+     * @param c the third ShortStream ({@code null} is treated as an empty stream)
      * @param nextSelector a function to determine which element should be selected as the next element.
      *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the second parameter is selected.
      * @return a ShortStream containing the merged elements from the three input streams
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
+     *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Stream, Stream, Stream, BiFunction)
      */
     public static ShortStream merge(final ShortStream a, final ShortStream b, final ShortStream c, final ShortBiFunction<MergeResult> nextSelector)
@@ -5616,8 +6416,9 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * The nextSelector function determines which element to take next from the streams.
      *
      * <p>The streams are merged lazily as a balanced tree of pairwise merges of <i>adjacent</i> streams, so each
-     * element passes through about {@code log2(k)} selector calls for {@code k} streams (the tree is built, and every
-     * stream is opened, when this method is called). All streams should provide elements in pre-sorted order
+     * element passes through about {@code log2(k)} selector calls for {@code k} streams (when more than one stream is
+     * supplied, the tree is built and every stream is opened when this method is called; a single stream is returned as-is).
+     * All streams should provide elements in pre-sorted order
      * according to the same ordering that the nextSelector function expects; for a {@code nextSelector} that returns
      * {@code TAKE_FIRST} on ties, elements it treats as equal keep their source order, and the result is the same as
      * merging the streams one after another from left to right.
@@ -5644,6 +6445,7 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
      * @return a ShortStream containing the merged elements from the input streams
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
      * @throws IllegalStateException if {@code streams} contains more than one stream and any of them is already closed
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Collection, BiFunction)
      */
     public static ShortStream merge(final Collection<? extends ShortStream> streams, final ShortBiFunction<MergeResult> nextSelector)
@@ -5652,12 +6454,28 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
 
         if (N.isEmpty(streams)) {
             return empty();
-        } else if (streams.size() == 1) {
-            final ShortStream stream = streams.iterator().next();
+        }
+
+        // The pairs are taken straight from the collection's iterator - no up-front copy: the collection must not
+        // change during this call.
+        Iterator<? extends ShortStream> iter = streams.iterator();
+        int size = streams.size();
+
+        if (size == 1) {
+            final ShortStream stream = iter.next();
             return stream == null ? empty() : stream;
-        } else if (streams.size() == 2) {
-            final Iterator<? extends ShortStream> iter = streams.iterator();
-            return merge(iter.next(), iter.next(), nextSelector);
+        } else if (size == 2) {
+            final ShortStream a = iter.next();
+            final ShortStream b;
+
+            try {
+                b = iter.next();
+            } catch (final RuntimeException | Error e) {
+                closeOpenedSource(a, e);
+                throw e;
+            }
+
+            return merge(a, b, nextSelector);
         }
 
         // Merge adjacent pairs level by level - a balanced tree, as Stream.merge(Collection) does (C-104) - instead of
@@ -5666,25 +6484,34 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
         // recursed through all levels (StackOverflowError, with sources left open, at about 2,000 sources). The tree is
         // ceil(log2(k)) deep. Merging adjacent runs keeps elements that a TAKE_FIRST-on-ties selector treats as equal in
         // source order, so for such a selector the result is exactly the left fold's.
-        List<ShortStream> level = new ArrayList<>(streams);
-        final List<ShortStream> created = new ArrayList<>(level.size() - 1);
+        final List<ShortStream> created = new ArrayList<>(size - 1);
 
         try {
-            while (level.size() > 1) {
-                final int size = level.size();
+            while (size > 1) {
                 final List<ShortStream> nextLevel = new ArrayList<>((size + 1) / 2);
 
                 for (int i = 0; i + 1 < size; i += 2) {
-                    final ShortStream merged = merge(level.get(i), level.get(i + 1), nextSelector);
+                    final ShortStream a = iter.next();
+                    final ShortStream b;
+
+                    try {
+                        b = iter.next();
+                    } catch (final RuntimeException | Error e) {
+                        closeOpenedSource(a, e);
+                        throw e;
+                    }
+
+                    final ShortStream merged = merge(a, b, nextSelector);
                     created.add(merged);
                     nextLevel.add(merged);
                 }
 
                 if (size % 2 == 1) {
-                    nextLevel.add(level.get(size - 1));
+                    nextLevel.add(iter.next());
                 }
 
-                level = nextLevel;
+                iter = nextLevel.iterator();
+                size = nextLevel.size();
             }
         } catch (final RuntimeException | Error e) {
             // As in each pairwise merge, close only what has been opened: every merge created so far (which closes
@@ -5696,16 +6523,14 @@ public abstract class ShortStream extends StreamBase<Short, short[], ShortPredic
             throw e;
         }
 
-        return level.get(0);
+        return iter.next();
     }
 
     /**
-     * An abstract extension class for internal ShortStream implementations.
+     * Abstract extension of {@code ShortStream}, reserved for internal use by the stream framework.
      *
-     * <p>Its private constructor prevents subclassing outside {@code ShortStream}. Internal subclasses
-     * provide specialized short stream implementations
-     * while maintaining the core stream behavior and characteristics such as sorting state
-     * and close handlers.
+     * <p>Its only constructor is private, so it cannot be subclassed outside {@code ShortStream}; it currently has no
+     * subclasses (the internal implementations extend {@code ShortStream} through {@code AbstractShortStream}).
      */
     public abstract static class ShortStreamEx extends ShortStream {
         /**

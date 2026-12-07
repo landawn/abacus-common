@@ -27,11 +27,11 @@ import java.util.NoSuchElementException;
  * of {@link #set(Object)}, {@link #add(Object)} and the inherited {@link #remove()} throw
  * {@link UnsupportedOperationException}. Because the class is extensible these methods are not
  * {@code final}, so a subclass can re-enable them; code that needs a guaranteed read-only list iterator
- * must pass an untrusted instance through {@link #of(ListIterator)}, which re-wraps it.
+ * must pass an untrusted instance through {@link #of(ListIterator)}, which re-wraps it.</p>
  *
  * <p>ImmutableListIterator is particularly useful when you need to provide iteration
  * capabilities over a list while ensuring the underlying data cannot be modified
- * through the iterator.
+ * through the iterator.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -107,7 +107,7 @@ public abstract class ImmutableListIterator<T> extends ObjIterator<T> implements
      * Returns an empty ImmutableListIterator. This iterator has no elements,
      * so {@link #hasNext()} and {@link #hasPrevious()} always return {@code false}.
      *
-     * <p>The returned iterator is a singleton instance and can be safely shared.
+     * <p>The returned iterator is a singleton instance and can be safely shared.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -131,11 +131,11 @@ public abstract class ImmutableListIterator<T> extends ObjIterator<T> implements
      * <p>If the provided iterator is {@code null} — or is the shared instance returned by
      * {@link #empty()} — an empty ImmutableListIterator is returned. Otherwise, a new read-only
      * wrapper is returned; even an {@code ImmutableListIterator} argument is re-wrapped, so a
-     * mutable subclass cannot expose modification operations through the returned iterator.
+     * mutable subclass cannot expose modification operations through the returned iterator.</p>
      *
      * <p>The returned iterator reflects the current state of the provided iterator,
      * including its current position. Modifications to the underlying collection
-     * after creating the immutable iterator may lead to undefined behavior.
+     * after creating the immutable iterator may lead to undefined behavior.</p>
      *
      * <p>Exhaustion is deliberately <b>not</b> normalised: {@code next()} and {@code previous()} delegate
      * straight to the wrapped list iterator, so whatever it raises at either end reaches the caller unchanged.
@@ -231,7 +231,7 @@ public abstract class ImmutableListIterator<T> extends ObjIterator<T> implements
      * This operation is not supported by {@code ImmutableListIterator}.
      * Attempting to call this method will always throw {@link UnsupportedOperationException}.
      *
-     * <p>Use a mutable {@link ListIterator} if you need to modify elements during iteration.
+     * <p>Use a mutable {@link ListIterator} if you need to modify elements during iteration.</p>
      *
      * @param e the element with which to replace the last element returned by {@link #next()} or {@link #previous()}
      * @throws UnsupportedOperationException always, as this is an immutable iterator
@@ -247,7 +247,7 @@ public abstract class ImmutableListIterator<T> extends ObjIterator<T> implements
      * This operation is not supported by {@code ImmutableListIterator}.
      * Attempting to call this method will always throw {@link UnsupportedOperationException}.
      *
-     * <p>Use a mutable {@link ListIterator} if you need to add elements during iteration.
+     * <p>Use a mutable {@link ListIterator} if you need to add elements during iteration.</p>
      *
      * @param e the element to insert
      * @throws UnsupportedOperationException always, as this is an immutable iterator

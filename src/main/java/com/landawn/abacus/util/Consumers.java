@@ -43,8 +43,9 @@ public final class Consumers {
 
     /**
      * Returns a stateful Consumer that accepts elements based on their index position.
-     * The consumer maintains an internal counter that increments with each accept call.
-     * This method is marked as Beta, SequentialOnly, and Stateful, indicating it should not be saved, cached for reuse, or used in parallel streams.
+     * The consumer maintains an internal counter that increments with each accept call, starting from 0.
+     * This method is marked as {@code @Beta}, {@code @SequentialOnly}, and {@code @Stateful}, indicating it should not be saved, cached for reuse, or used in parallel streams.
+     * Each invocation creates a new instance with its own independent counter starting at 0.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -63,7 +64,7 @@ public final class Consumers {
     @Beta
     @SequentialOnly
     @Stateful
-    public static <T> Consumer<T> indexed(final IntObjConsumer<T> action) throws IllegalArgumentException {
+    public static <T> Consumer<T> indexed(final IntObjConsumer<? super T> action) throws IllegalArgumentException {
         N.checkArgNotNull(action, cs.action);
 
         return new Consumer<>() {

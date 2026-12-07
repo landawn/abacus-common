@@ -19,6 +19,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 
+import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Strings;
 
 /**
@@ -91,11 +92,11 @@ public class BytesType extends AbstractType<byte[]> {
      * Uses {@link com.landawn.abacus.util.Strings#base64Decode(String)} internally.
      *
      * <p>This method is intended as the inverse of {@code stringOf}: it parses the type-defined string form back into
-     * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
-     * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
+     * a value of this type ({@code null} returns {@code null}, while {@code ""} decodes to an empty {@code byte[0]}).
+     * Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
-     * @param str the Base64-encoded string to decode; may be {@code null}
-     * @return the decoded byte array, or {@code null} if {@code str} is {@code null}
+     * @param str the Base64-encoded string to decode; may be {@code null} or empty
+     * @return the decoded byte array (an empty {@code byte[0]} if {@code str} is empty), or {@code null} if {@code str} is {@code null}
      * @throws IllegalArgumentException if {@code str} is not valid Base64 (a character outside the
      *         Base64 alphabet, or malformed padding such as {@code "AQID="})
      * @see #valueOf(Object)
@@ -186,5 +187,28 @@ public class BytesType extends AbstractType<byte[]> {
     @Override
     public void set(final CallableStatement statement, final String parameterName, final byte[] x) throws NullPointerException, SQLException {
         statement.setBytes(parameterName, x);
+    }
+
+    /**
+     * Computes a content-based hash code for the given {@code byte[]} value.
+     *
+     * @param x the byte array to hash; may be {@code null}
+     * @return the content-based hash code of {@code x}
+     */
+    @Override
+    public int hashCode(final byte[] x) {
+        return N.hashCode(x);
+    }
+
+    /**
+     * Compares two {@code byte[]} values for content equality.
+     *
+     * @param x the first byte array; may be {@code null}
+     * @param y the second byte array; may be {@code null}
+     * @return {@code true} if both arrays are {@code null} or have equal length and elements
+     */
+    @Override
+    public boolean equals(final byte[] x, final byte[] y) {
+        return N.equals(x, y);
     }
 }

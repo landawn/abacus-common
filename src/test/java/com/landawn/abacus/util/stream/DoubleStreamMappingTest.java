@@ -289,7 +289,12 @@ public class DoubleStreamMappingTest extends DoubleStreamTestSupport {
         List<Integer> callOrder = new ArrayList<>();
         DoubleStream stream = createDoubleStream(1, 2, 3).onClose(() -> callOrder.add(1)).onClose(() -> callOrder.add(2)).onClose(() -> callOrder.add(3));
 
-        DoubleStream.defer(() -> stream).close();
+        // deep review 2026-11-30 (round 6, primitive defer): closing an untraversed deferred stream no longer calls the
+        // supplier, as Stream.defer, so it would not reach `stream`; the traversal is started first, and the supplied
+        // stream is then closed with the deferred one as before.
+        final DoubleStream deferred = DoubleStream.defer(() -> stream);
+        Assertions.assertTrue(deferred.iterator().hasNext());
+        deferred.close();
 
         Assertions.assertEquals(Arrays.asList(1, 2, 3), callOrder);
     }

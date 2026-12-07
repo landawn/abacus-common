@@ -120,10 +120,14 @@ public class ReaderType extends AbstractType<Reader> {
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}.
      */
     ReaderType(final Class<Reader> targetClass) throws IllegalArgumentException {
-        super(ClassUtil.getSimpleClassName(targetClass));
+        super(resolveTypeName(targetClass));
 
         typeClass = targetClass;
+    }
 
+    private static String resolveTypeName(final Class<Reader> targetClass) {
+        final String simpleName = ClassUtil.getSimpleClassName(targetClass);
+        return simpleName.isEmpty() ? ClassUtil.getCanonicalClassName(targetClass) : simpleName;
     }
 
     /**
@@ -359,6 +363,14 @@ public class ReaderType extends AbstractType<Reader> {
 
             return opened == null ? null : asHandledClass(opened);
         } else if (obj instanceof char[] chars) {
+            if (!isTextConstructible()) {
+                throw unsupportedReaderClass();
+            }
+
+            if (typeClass == (Class<?>) CharArrayReader.class) {
+                return new CharArrayReader(chars.clone());
+            }
+
             // The string route would render the array as its list text ("['a', 'b']").
             return valueOf(new String(chars));
         } else if (obj instanceof Reader || obj instanceof java.io.InputStream) {
@@ -436,15 +448,16 @@ public class ReaderType extends AbstractType<Reader> {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Type<Reader> type = TypeFactory.getType(Reader.class);
-     * PreparedStatement stmt = Mockito.mock(PreparedStatement.class);
-     * Reader reader = new StringReader("Large text content");
-     * type.set(stmt, 1, reader);
-     * stmt.executeUpdate();
+     * try (PreparedStatement stmt = conn.prepareStatement("INSERT INTO docs (content) VALUES (?)")) {
+     *     Reader reader = new StringReader("Large text content");
+     *     type.set(stmt, 1, reader);
+     *     stmt.executeUpdate();
+     * }
      * }</pre>
      *
      * @param statement the PreparedStatement to set the parameter on
      * @param columnIndex the 1-based index of the parameter to set
-     * @param x the Reader to set as the parameter value
+     * @param x the Reader to set as the parameter value; may be {@code null}
      * @throws NullPointerException if {@code statement} is null when the JDBC operation is invoked
      * @throws SQLException if a database access error occurs or the parameter index is invalid
      */
@@ -460,15 +473,16 @@ public class ReaderType extends AbstractType<Reader> {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Type<Reader> type = TypeFactory.getType(Reader.class);
-     * CallableStatement stmt = Mockito.mock(CallableStatement.class);
-     * Reader reader = new StringReader("Updated content");
-     * type.set(stmt, "content", reader);
-     * stmt.execute();
+     * try (CallableStatement stmt = conn.prepareCall("{call update_doc(?)}")) {
+     *     Reader reader = new StringReader("Updated content");
+     *     type.set(stmt, "content", reader);
+     *     stmt.execute();
+     * }
      * }</pre>
      *
      * @param statement the CallableStatement to set the parameter on
      * @param parameterName the name of the parameter to set
-     * @param x the Reader to set as the parameter value
+     * @param x the Reader to set as the parameter value; may be {@code null}
      * @throws NullPointerException if {@code statement} is null when the JDBC operation is invoked
      * @throws SQLException if a database access error occurs or the parameter name is not found
      */
@@ -484,16 +498,17 @@ public class ReaderType extends AbstractType<Reader> {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Type<Reader> type = TypeFactory.getType(Reader.class);
-     * PreparedStatement stmt = Mockito.mock(PreparedStatement.class);
-     * String text = "Fixed length content";
-     * Reader reader = new StringReader(text);
-     * type.set(stmt, 1, reader, text.length());
-     * stmt.executeUpdate();
+     * try (PreparedStatement stmt = conn.prepareStatement("INSERT INTO docs (content) VALUES (?)")) {
+     *     String text = "Fixed length content";
+     *     Reader reader = new StringReader(text);
+     *     type.set(stmt, 1, reader, text.length());
+     *     stmt.executeUpdate();
+     * }
      * }</pre>
      *
      * @param statement the PreparedStatement to set the parameter on
      * @param columnIndex the 1-based index of the parameter to set
-     * @param x the Reader to set as the parameter value
+     * @param x the Reader to set as the parameter value; may be {@code null}
      * @param sqlTypeOrLength the length of the stream in characters
      * @throws NullPointerException if {@code statement} is null when the JDBC operation is invoked
      * @throws SQLException if a database access error occurs or the parameter index is invalid
@@ -511,16 +526,17 @@ public class ReaderType extends AbstractType<Reader> {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Type<Reader> type = TypeFactory.getType(Reader.class);
-     * CallableStatement stmt = Mockito.mock(CallableStatement.class);
-     * String text = "Content with known length";
-     * Reader reader = new StringReader(text);
-     * type.set(stmt, "content", reader, text.length());
-     * stmt.execute();
+     * try (CallableStatement stmt = conn.prepareCall("{call update_doc(?)}")) {
+     *     String text = "Content with known length";
+     *     Reader reader = new StringReader(text);
+     *     type.set(stmt, "content", reader, text.length());
+     *     stmt.execute();
+     * }
      * }</pre>
      *
      * @param statement the CallableStatement to set the parameter on
      * @param parameterName the name of the parameter to set
-     * @param x the Reader to set as the parameter value
+     * @param x the Reader to set as the parameter value; may be {@code null}
      * @param sqlTypeOrLength the length of the stream in characters
      * @throws NullPointerException if {@code statement} is null when the JDBC operation is invoked
      * @throws SQLException if a database access error occurs or the parameter name is not found
@@ -604,7 +620,16 @@ public class ReaderType extends AbstractType<Reader> {
                             break;
                         }
 
-                        appendable.append(new String(buf, 0, count));
+                        if (appendable instanceof StringBuilder sb) {
+                            sb.append(buf, 0, count);
+                        } else if (appendable instanceof StringBuffer sbuf) {
+                            sbuf.append(buf, 0, count);
+                        } else {
+                            // Bug fix: hand a custom Appendable its own copy. CharBuffer.wrap exposed the pooled buffer, which
+                            // is refilled by the next read and recycled afterwards, so an Appendable that keeps the
+                            // CharSequence instead of copying it saw its text overwritten.
+                            appendable.append(new String(buf, 0, count));
+                        }
                     }
                 } finally {
                     Objectory.recycle(buf);
@@ -660,11 +685,21 @@ public class ReaderType extends AbstractType<Reader> {
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final Reader x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
+        Objects.requireNonNull(writer);
+
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
         } else {
-            if ((config != null) && (config.getStringQuotation() != 0)) {
-                writer.write(config.getStringQuotation());
+            if (getClass() != ReaderType.class && getClass() != CharacterStreamType.class && getClass() != NCharacterStreamType.class
+                    && getClass() != ClobReaderType.class && getClass() != NClobReaderType.class) {
+                super.serializeTo(writer, x, config);
+                return;
+            }
+
+            final char quotation = config == null ? 0 : config.getStringQuotation();
+
+            if (quotation != 0) {
+                writer.write(quotation);
             }
 
             final char[] buf = Objectory.createCharArrayBuffer();
@@ -679,7 +714,7 @@ public class ReaderType extends AbstractType<Reader> {
                     // readAllToString and appendTo do, instead of looping forever on such a Reader.
                     if (count <= 0) {
                         if (carried > 0) {
-                            Utils.writeStringContent(writer, buf, 0, carried, config == null ? 0 : config.getStringQuotation());
+                            Utils.writeStringContent(writer, buf, 0, carried, quotation);
                         }
                         break;
                     }
@@ -687,7 +722,7 @@ public class ReaderType extends AbstractType<Reader> {
                     final int available = carried + count;
                     // A pair crossing the buffer boundary must reach the writer together; otherwise each half is escaped.
                     carried = Character.isHighSurrogate(buf[available - 1]) ? 1 : 0;
-                    Utils.writeStringContent(writer, buf, 0, available - carried, config == null ? 0 : config.getStringQuotation());
+                    Utils.writeStringContent(writer, buf, 0, available - carried, quotation);
 
                     if (carried > 0) {
                         buf[0] = buf[available - 1];
@@ -697,8 +732,8 @@ public class ReaderType extends AbstractType<Reader> {
                 Objectory.recycle(buf);
             }
 
-            if ((config != null) && (config.getStringQuotation() != 0)) {
-                writer.write(config.getStringQuotation());
+            if (quotation != 0) {
+                writer.write(quotation);
             }
         }
     }

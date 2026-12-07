@@ -78,7 +78,7 @@ public final class PrimitiveFloatArrayType extends AbstractPrimitiveArrayType<fl
      * // Returns: Type instance for float
      * }</pre>
      *
-     * @return the Type object representing Float/float elements
+     * @return the Type object representing primitive {@code float} elements
      */
     @Override
     public Type<Float> elementType() {
@@ -88,7 +88,7 @@ public final class PrimitiveFloatArrayType extends AbstractPrimitiveArrayType<fl
     /**
      * Returns the parameter types associated with this array type.
      *
-     * @return an immutable list containing the Float Type that describes the elements of this array type
+     * @return an immutable list containing the primitive {@code float} Type that describes the elements of this array type
      * @see #elementType()
      */
     @Override
@@ -168,7 +168,8 @@ public final class PrimitiveFloatArrayType extends AbstractPrimitiveArrayType<fl
      * @param str the string to parse
      * @return the parsed float array; {@code null} if input is {@code null}, empty, or blank;
      *         or an empty array if input is {@code "[]"}
-     * @throws IllegalArgumentException if an unquoted element is empty or whitespace-only.
+     * @throws IllegalArgumentException if an unquoted element is empty or whitespace-only, or a quoted element
+     *         contains a malformed Unicode escape.
      * @throws NumberFormatException if an element, read by its content when quoted, cannot be parsed as a float (an
      *         empty quoted element included)
      * @see #valueOf(Object)
@@ -191,17 +192,38 @@ public final class PrimitiveFloatArrayType extends AbstractPrimitiveArrayType<fl
 
         final String[] strs = split(str);
         final int len = strs.length;
+
+        if (len == 0) {
+            return N.EMPTY_FLOAT_ARRAY;
+        }
+
         final float[] a = new float[len];
 
-        if (len > 0) {
-            for (int i = 0; i < len; i++) {
-                // Compact JSON text form: quoted numbers, escapes and null defaults come through
-                // jsonElementContent (split preserves quotes), as PrimitiveLongArrayType already did by hand.
-                a[i] = elementType.valueOf(jsonElementContent(strs[i]));
-            }
+        for (int i = 0; i < len; i++) {
+            // Compact JSON text form: quoted numbers, escapes and null defaults come through
+            // jsonElementContent (split preserves quotes), as PrimitiveLongArrayType already did by hand.
+            a[i] = elementType.valueOf(jsonElementContent(strs[i]));
         }
 
         return a;
+    }
+
+    /**
+     * Converts an object to a primitive {@code float[]}, cloning an existing {@code float[]} directly.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return a cloned {@code float[]} if {@code obj} is already a {@code float[]}, the parsed array otherwise, or {@code null} if {@code obj} is {@code null}
+     */
+    @MayReturnNull
+    @Override
+    public float[] valueOf(final Object obj) {
+        if (obj == null) {
+            return null; // NOSONAR
+        } else if (obj instanceof float[] floats) {
+            return floats.clone();
+        }
+
+        return super.valueOf(obj);
     }
 
     /**
@@ -219,10 +241,8 @@ public final class PrimitiveFloatArrayType extends AbstractPrimitiveArrayType<fl
      * }</pre>
      *
      * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} produces the JSON/XML
-     * serialized form (applying string quotation and character escaping per the serialization config) and is used by the
-     * JSON/XML serializers.
+     * <b>appendTo vs. serializeTo:</b> both methods use the same bracket-enclosed scalar-element syntax for
+     * {@code float[]} values; {@code serializeTo} writes to a {@code CharacterWriter} for serializer pipelines.
      *
      * @param appendable the Appendable to write to
      * @param x the float array to append
@@ -242,6 +262,32 @@ public final class PrimitiveFloatArrayType extends AbstractPrimitiveArrayType<fl
     public void appendTo(final Appendable appendable, final float[] x) throws NullPointerException, IOException {
         if (x == null) {
             appendable.append(NULL_STRING);
+        } else if (appendable instanceof StringBuilder sb) {
+            sb.append(SK._BRACKET_L);
+
+            for (int i = 0, len = x.length; i < len; i++) {
+                if (i > 0) {
+                    sb.append(ELEMENT_SEPARATOR);
+                }
+
+                sb.append(x[i]);
+            }
+
+            sb.append(SK._BRACKET_R);
+        } else if (appendable instanceof StringBuffer sb) {
+            sb.append(SK._BRACKET_L);
+
+            for (int i = 0, len = x.length; i < len; i++) {
+                if (i > 0) {
+                    sb.append(ELEMENT_SEPARATOR);
+                }
+
+                sb.append(x[i]);
+            }
+
+            sb.append(SK._BRACKET_R);
+        } else if (appendable instanceof CharacterWriter writer) {
+            serializeTo(writer, x, null);
         } else {
             appendable.append(SK._BRACKET_L);
 
@@ -276,14 +322,11 @@ public final class PrimitiveFloatArrayType extends AbstractPrimitiveArrayType<fl
      * }</pre>
      *
      * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
-     * {@code CharacterWriter}, applying string quotation and character escaping according to the supplied serialization
-     * config (a {@code null} config means no surrounding quotation). It is the streaming counterpart of {@code stringOf}
-     * and is invoked by the JSON/XML serializers.
+     * This method is specifically designed for JSON/XML serialization: it writes numeric literals directly to the
+     * {@code CharacterWriter}.
      * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and escaped),
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
+     * <b>serializeTo vs. appendTo:</b> both methods use the same bracket-enclosed scalar-element syntax for
+     * {@code float[]} values; {@code serializeTo} writes to a {@code CharacterWriter} for serializer pipelines.
      *
      * @param writer the CharacterWriter to write to
      * @param x the float array to write
@@ -334,6 +377,8 @@ public final class PrimitiveFloatArrayType extends AbstractPrimitiveArrayType<fl
     public float[] collectionToArray(final Collection<?> c) throws ClassCastException, NullPointerException, ArrayIndexOutOfBoundsException {
         if (c == null) {
             return null; // NOSONAR
+        } else if (c.isEmpty()) {
+            return N.EMPTY_FLOAT_ARRAY;
         }
 
         final float[] a = new float[c.size()];

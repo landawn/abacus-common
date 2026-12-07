@@ -23,30 +23,30 @@ import com.landawn.abacus.util.u.OptionalDouble;
 
 /**
  * Implementation of compensated (Kahan) summation for improved numerical precision.
- * <p>
- * Compensated summation significantly reduces the numerical error in the total obtained by adding
+ *
+ * <p>Compensated summation significantly reduces the numerical error in the total obtained by adding
  * a sequence of finite-precision floating-point numbers, compared to the obvious approach. This
  * class uses Neumaier's variant (the Kahan-Babuska algorithm), which captures the rounding error
  * of every addition exactly, including an addition whose operand is larger in magnitude than the
- * running sum, where classic Kahan summation loses the smaller term.
- * <p>
- * Results are overflow-aware. Once any finite value, or the running total, reaches {@code 2^960} in
+ * running sum, where classic Kahan summation loses the smaller term.</p>
+ *
+ * <p>Results are overflow-aware. Once any finite value, or the running total, reaches {@code 2^960} in
  * magnitude, well before the {@code double} range can be exceeded, the values are also accumulated
  * exactly from then on, and the total is rounded once, so
  * {@code KahanSummation.of(1e308, 1e308, -1e308, -1e308, 5).sum()} is {@code 5.0}. If any value is
  * infinite or {@code NaN}, the non-finite values alone decide the result, because finite values
  * cannot change an infinite or {@code NaN} total: {@code (MAX_VALUE, MAX_VALUE, -Infinity)} gives
- * {@code -Infinity} in any order, while {@code (Infinity, -Infinity)} gives {@code NaN}.
- * <p>
- * The exact accumulation uses {@code BigDecimal} arithmetic and is roughly a hundred times slower per value
+ * {@code -Infinity} in any order, while {@code (Infinity, -Infinity)} gives {@code NaN}.</p>
+ *
+ * <p>The exact accumulation uses {@code BigDecimal} arithmetic and is roughly a hundred times slower per value
  * than the compensated {@code double} path, but it runs only when a value or the running total reaches
  * {@code 2^960} (about {@code 9.75e288}). Real data essentially never does, apart from a
  * {@code Double.MAX_VALUE} sentinel (used as "infinity" or "not set") leaking into a sum; if it does,
- * the result is still correct, just slower. Ordinary sums pay only a magnitude check per value.
- * <p>
- * This is particularly useful when summing many numbers where intermediate results may
+ * the result is still correct, just slower. Ordinary sums pay only a magnitude check per value.</p>
+ *
+ * <p>This is particularly useful when summing many numbers where intermediate results may
  * lose precision due to floating-point arithmetic limitations.
- * Instances are mutable and are not safe for concurrent updates without external synchronization.
+ * Instances are mutable and are not safe for concurrent updates without external synchronization.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -143,8 +143,8 @@ public final class KahanSummation { // NOSONAR
 
     /**
      * Adds a single value to the summation using compensated (Kahan-Babuska) summation.
-     * <p>
-     * The algorithm maintains a running compensation (correction) for the low-order bits that each addition loses.
+     *
+     * <p>The algorithm maintains a running compensation (correction) for the low-order bits that each addition loses.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -261,10 +261,10 @@ public final class KahanSummation { // NOSONAR
 
     /**
      * Combines this summation with another KahanSummation instance.
-     * <p>
-     * This method properly combines both the sum and the correction term from the other instance.
+     *
+     * <p>This method properly combines both the sum and the correction term from the other instance.
      * The operation is alias-safe: passing {@code this} doubles the represented observations in
-     * the same way as combining two independently accumulated instances with identical state.
+     * the same way as combining two independently accumulated instances with identical state.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -320,7 +320,9 @@ public final class KahanSummation { // NOSONAR
                             : exactCompensatedSum(otherSum, otherCorrection, otherSimpleSum);
                     activateOverflowSafeSum(previousCount, previousSum, previousCorrection, previousSimpleSum, otherAggregate);
                 }
-            } else if (otherCount > 0 || otherSimpleSum != 0d) {
+            } else if (!otherFiniteValuesOnly) {
+                // Propagate invalidation even when otherCount == 0 and otherSimpleSum cancelled to 0.0
+                // while otherCorrection still holds a non-zero compensated residual.
                 invalidateOverflowSafeSum();
             }
         }
@@ -456,8 +458,8 @@ public final class KahanSummation { // NOSONAR
 
     /**
      * Returns a string representation of this KahanSummation.
-     * <p>
-     * The format is: {@code {count=<count>, sum=<sum>, average=<average>}}
+     *
+     * <p>The format is: {@code {count=<count>, sum=<sum>, average=<average>}}</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

@@ -51,26 +51,27 @@ final class ASMUtil {
         boolean asmAvailable = false;
 
         try {
+            // Probe ReflectASM functionally without requiring unshaded org.objectweb.asm.ClassWriter:
+            // ReflectASM 1.11.8+ shades ASM under com.esotericsoftware.asm, while older unshaded versions
+            // missing ASM still fail inside MethodAccess.get(...) below.
             Class.forName("com.esotericsoftware.reflectasm.MethodAccess");
-            Class.forName("org.objectweb.asm.ClassWriter");
 
             final Method getMethod = TestBeanA.class.getMethod("getName");
             final Method setMethod = TestBeanA.class.getMethod("setName", String.class);
             final Field field = TestBeanA.class.getDeclaredField("name");
 
-            final var getMethodAccess = com.esotericsoftware.reflectasm.MethodAccess.get(getMethod.getDeclaringClass());
-            final var setMethodAccess = com.esotericsoftware.reflectasm.MethodAccess.get(setMethod.getDeclaringClass());
+            final var methodAccess = com.esotericsoftware.reflectasm.MethodAccess.get(TestBeanA.class);
             final var fieldAccess = com.esotericsoftware.reflectasm.FieldAccess.get(field.getDeclaringClass());
 
-            final int getMethodAccessIndex = getMethodAccess.getIndex(getMethod.getName(), 0);
-            final int setMethodAccessIndex = setMethodAccess.getIndex(setMethod.getName(), setMethod.getParameterTypes());
+            final int getMethodAccessIndex = methodAccess.getIndex(getMethod.getName(), 0);
+            final int setMethodAccessIndex = methodAccess.getIndex(setMethod.getName(), setMethod.getParameterTypes());
             final int fieldAccessIndex = (Modifier.isPrivate(field.getModifiers()) || Modifier.isFinal(field.getModifiers())) ? -1
                     : fieldAccess.getIndex(field.getName());
 
             final TestBeanA bean = new TestBeanA();
 
-            setMethodAccess.invoke(bean, setMethodAccessIndex, "Tom");
-            asmAvailable = Objects.equals(fieldAccess.get(bean, fieldAccessIndex), getMethodAccess.invoke(bean, getMethodAccessIndex));
+            methodAccess.invoke(bean, setMethodAccessIndex, "Tom");
+            asmAvailable = Objects.equals(fieldAccess.get(bean, fieldAccessIndex), methodAccess.invoke(bean, getMethodAccessIndex));
 
         } catch (final Throwable e) { // NOSONAR
             // ignore: reflectasm is an optional dependency. The availability is reported via the info log below.

@@ -36,15 +36,14 @@ import java.util.List;
 import java.util.ListIterator;
 import java.util.Map;
 import java.util.NoSuchElementException;
-import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.FutureTask;
-import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -90,6 +89,7 @@ import com.landawn.abacus.util.BufferedCsvWriter;
 import com.landawn.abacus.util.ByteIterator;
 import com.landawn.abacus.util.CharIterator;
 import com.landawn.abacus.util.Charsets;
+import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.Comparators;
 import com.landawn.abacus.util.ContinuableFuture;
 import com.landawn.abacus.util.CsvUtil;
@@ -97,7 +97,6 @@ import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.Difference;
 import com.landawn.abacus.util.DoubleIterator;
 import com.landawn.abacus.util.Duration;
-import com.landawn.abacus.util.ExceptionUtil;
 import com.landawn.abacus.util.FloatIterator;
 import com.landawn.abacus.util.Fn;
 import com.landawn.abacus.util.Holder;
@@ -108,14 +107,12 @@ import com.landawn.abacus.util.IntIterator;
 import com.landawn.abacus.util.InternalUtil;
 import com.landawn.abacus.util.Iterables;
 import com.landawn.abacus.util.Iterators;
-import com.landawn.abacus.util.LineIterator;
 import com.landawn.abacus.util.ListMultimap;
 import com.landawn.abacus.util.LongIterator;
 import com.landawn.abacus.util.LongSuppliers;
 import com.landawn.abacus.util.MergeResult;
 import com.landawn.abacus.util.Multimap;
 import com.landawn.abacus.util.MutableBoolean;
-import com.landawn.abacus.util.MutableInt;
 import com.landawn.abacus.util.MutableLong;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.NoCachingNoUpdating;
@@ -186,13 +183,50 @@ import com.landawn.abacus.util.stream.ObjIteratorEx.BufferedIterator;
  *   <li><b>Expressive API:</b> More intuitive and expressive method names and operation chaining</li>
  * </ul>
  *
+ * <p><b>⚠️ IMPORTANT - one thread, one pipeline:</b></p>
+ * <ol>
+ *   <li><b>A stream must not be used by more than one thread.</b> {@code Stream} is not thread-safe: create it, call
+ *       its operations and consume it on a single thread. A parallel {@code Stream} ({@code parallel(..)}) runs its
+ *       stages on worker threads, and {@code buffered(..)} reads ahead on a background thread. That concurrency is
+ *       internal to the stream; it does not make the stream itself safe to be called from several threads. The one
+ *       exception is {@code close()}, which may be called from another thread to stop a traversal under way.</li>
+ *   <li><b>A stream is a one-off data pipeline.</b> It must not be reused, and it must not be used to create more than
+ *       one downstream branch: call at most one intermediate or terminal operation on a stream, and continue with the
+ *       stream that operation returns. (Calling {@code close()} on it afterwards, as try-with-resources does, is always
+ *       allowed.) Two streams derived from the same stream share its one source, so what either of them sees is
+ *       undefined; create a new stream for each pipeline.</li>
+ * </ol>
+ *
  * <p><b>⚠️ IMPORTANT - Stream Lifecycle:</b>
  * <ul>
  *   <li>A stream can only be consumed <b>ONCE</b> - after a terminal operation, the stream is closed</li>
  *   <li>Attempting to reuse a closed stream throws {@code IllegalStateException}</li>
  *   <li>Create a new stream for each sequence of operations</li>
- *   <li>Streams are automatically closed after terminal operations complete</li>
+ *   <li>Streams are automatically closed after terminal operations complete, whether normally or exceptionally</li>
+ *   <li>A stream is a stateful, single-use cursor rather than an immutable value: traversal and closing change its
+ *       lifecycle state, and instances are not safe for concurrent use unless an operation explicitly documents
+ *       otherwise</li>
+ *   <li>Unless an operation documents a snapshot, keep its source and input collections, arrays, and iterables
+ *       unchanged from the time the operation is called until traversal finishes or the stream is closed.
+ *       This includes the interval before a terminal operation starts.</li>
  * </ul>
+ *
+ * <p><b>Closing a derived stream closes the one it came from.</b> An intermediate operation links the stream it
+ * returns back to its source, so a terminal operation anywhere in a pipeline releases the whole chain and marks each
+ * link closed. Reaching back to an earlier stream afterwards therefore fails loudly instead of quietly traversing an
+ * exhausted source:</p>
+ * <pre>{@code
+ * Stream<Integer> stream = Stream.of(1, 2, 3);
+ * stream.map(i -> i).toList();  // [1, 2, 3]
+ * stream.toList();              // throws IllegalStateException: closed by the terminal operation above
+ * }</pre>
+ * <p>{@link #onClose(Runnable)} registers its handler on this stream and returns this stream instead of deriving a new
+ * one.</p>
+ *
+ * <p>The check is a lifecycle check, not a fork check: two streams derived from the same stream <i>before</i> either
+ * is consumed both look open, and the second one then reads whatever the first left behind - nothing for an iterator
+ * source, the whole array again for an array-backed stream. Branching a stream is never supported (the same holds for
+ * {@link com.landawn.abacus.util.Seq Seq}); derive once, or build a fresh stream per branch.</p>
  *
  * <p><b>Closing a stream does not release all of its object references.</b> {@code close()} invokes the
  * close handlers and releases resources owned by the stream, but it does not clear every field of the
@@ -343,7 +377,11 @@ import com.landawn.abacus.util.stream.ObjIteratorEx.BufferedIterator;
  *     </tr>
  *     <tr>
  *       <td>{@code min}/{@code max}/{@code reduce}/{@code findFirst}/{@code findAny}</td>
- *       <td><b><i>abacus</i></b>: returns its own {@code u.Optional<T>} &middot; &#9888;&#65039; <b><i>JDK</i></b>: returns {@code java.util.Optional<T>}</td>
+ *       <td><b><i>abacus</i></b>: returns its own {@code u.Optional<T>}, which cannot hold {@code null}: these and the other
+ *           terminal operations that return a single element ({@code first}, {@code last}, {@code elementAt},
+ *           {@code onlyOne}, {@code findLast}, {@code kthLargest}, &hellip;) throw {@link NullPointerException} when the
+ *           selected element is {@code null} ({@link com.landawn.abacus.util.Seq Seq} returns {@code u.Nullable} instead)
+ *           &middot; &#9888;&#65039; <b><i>JDK</i></b>: returns {@code java.util.Optional<T>}</td>
  *     </tr>
  *     <tr>
  *       <td><b>null function arguments</b> to stream operations</td>
@@ -352,11 +390,15 @@ import com.landawn.abacus.util.stream.ObjIteratorEx.BufferedIterator;
  *           <b><i>JDK</i></b>: throws {@link NullPointerException} and leaves the stream open.
  *           This applies throughout: a {@code null} mapper, predicate, comparator, collector,
  *           supplier or action is rejected with {@code IllegalArgumentException} naming the
- *           parameter, whether or not the individual method's javadoc repeats it.</td>
+ *           parameter, whether or not the individual method's javadoc repeats it.
+ *           A {@code Collector} without {@code IDENTITY_FINISH} whose {@code finisher()} returns {@code null} makes the
+ *           operation that finishes with it ({@code collect(Collector)}, {@code groupTo} downstreams, collector-based
+ *           {@code split}, {@code sliding} and {@code collapse}) throw {@link NullPointerException}, as
+ *           {@code java.util.stream} does; the raw accumulation container is never returned in its place.</td>
  *     </tr>
  *     <tr>
  *       <td>{@code count()}</td>
- *       <td><b><i>abacus</i></b>: traverses the pipeline, so an upstream {@code peek}/{@code filter} still runs. The one exception is a stream created by {@code from(java.util.stream.*)} with no abacus operation after it: that delegates {@code count()} straight to the wrapped JDK stream, which may skip its own {@code peek} &middot; &#9888;&#65039; <b><i>JDK</i></b> (9+): may return the count without traversal when the element count is already known</td>
+ *       <td><b><i>abacus</i></b>: traverses the pipeline, so an upstream {@code peek}/{@code filter} still runs. The one exception is a stream created by {@code from(java.util.stream.*)} with no abacus operation after it other than {@code skip}: that delegates {@code count()} (after the skip) straight to the wrapped JDK stream, which may skip its own {@code peek} &middot; &#9888;&#65039; <b><i>JDK</i></b> (9+): may return the count without traversal when the element count is already known</td>
  *     </tr>
  *     <tr>
  *       <td>{@code sum()} on the narrow primitive streams</td>
@@ -375,7 +417,7 @@ import com.landawn.abacus.util.stream.ObjIteratorEx.BufferedIterator;
  *     </tr>
  *     <tr>
  *       <td>{@code iterator()}</td>
- *       <td><b><i>abacus</i></b>: returns an extended {@code ObjIterator<T>} (and is deprecated) that does not auto-close the stream &middot; &#9888;&#65039; <b><i>JDK</i></b>: returns a plain {@code java.util.Iterator<T>}</td>
+ *       <td><b><i>abacus</i></b>: returns an extended {@code ObjIterator<T>} and is marked {@code @Deprecated} (advisory only - it nudges callers toward auto-closing usage) &middot; &#9888;&#65039; <b><i>JDK</i></b>: returns a plain {@code java.util.Iterator<T>}. In neither library does iterating to the end close the stream - close it yourself, e.g. with try-with-resources.</td>
  *     </tr>
  *     <tr>
  *       <td>{@code toList()}</td>
@@ -461,8 +503,9 @@ import com.landawn.abacus.util.stream.ObjIteratorEx.BufferedIterator;
  *   <li>The per-element work can throw <i>checked</i> exceptions &mdash; file/stream I/O, JDBC, parsing,
  *       network or reflection calls &mdash; and you want them to propagate naturally instead of being
  *       caught-and-wrapped in every lambda.</li>
- *   <li>The source is a resource (file, reader, JDBC result) that should be released when the pipeline
- *       finishes; a {@code Seq} closes it automatically after the terminal operation.</li>
+ *   <li>The source is a resource (file, reader, JDBC result) whose ownership is transferred to the
+ *       sequence; terminal operations release resources owned by the sequence. Check the source
+ *       factory's closing policy, since caller-supplied resources can remain caller-owned.</li>
  *   <li>Processing is naturally sequential or order-sensitive, so parallelism is not needed.</li>
  * </ul>
  *
@@ -549,10 +592,7 @@ import com.landawn.abacus.util.stream.ObjIteratorEx.BufferedIterator;
  * and {@link #hasMatchCountBetween hasMatchCountBetween} (count of matches in an inclusive range).
  * Prefer the {@code has*} form for “does the match count fall in a range?” — not {@code isMatchCountBetween}.</p>
  *
- * <br />
- * Note: This class includes code copied from StreamEx: <a href="https://github.com/amaembo/streamex">StreamEx</a> under Apache License, version 2.0.
- * <br />
- * <br />
+ * <p>Note: This class includes code copied from StreamEx: <a href="https://github.com/amaembo/streamex">StreamEx</a> under Apache License, version 2.0.</p>
  *
  * @param <T> the type of elements in this stream
  * @see com.landawn.abacus.util.stream.BaseStream
@@ -725,12 +765,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>During manual sequential iteration, a source or predicate failure does not by itself end
      * the dropping phase. Elements already consumed from an iterator source are not replayed on retry.
      *
-     * <p><b>Notes on parallel streams:</b> predicate checks are serialized under the source iterator's
-     * lock, so exactly the leading run of the order this operation's <i>immediate upstream</i> hands it is
-     * dropped. That is source encounter order only when no parallel stage precedes this one: an upstream
-     * parallel stage merges its workers' output in completion order, so the prefix dropped here can differ
-     * from the source-order prefix, and elements that follow the source-order boundary can be dropped
-     * with it.
+     * <p><b>Notes on parallel streams:</b> the predicate checks of the leading run are serialized (one element at
+     * a time, under a lock private to this operation, not the source iterator's lock), so exactly the leading run of
+     * the order this operation's <i>immediate upstream</i> hands it is dropped. That is source encounter order only
+     * when no parallel stage precedes this one: an upstream parallel stage merges its workers' output in completion
+     * order, so the prefix dropped here can differ from the source-order prefix, and elements that follow the
+     * source-order boundary can be dropped with it.
      * After the first non-matching element, all remaining elements are retained. Parallel downstream
      * processing may reorder them.</p>
      *
@@ -776,12 +816,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * returns {@code false}, effectively performing a "drop while condition is true"
      * operation that preserves encounter order in sequential streams.
      *
-     * <p><b>Notes on parallel streams:</b> predicate checks are serialized under the source iterator's
-     * lock, so exactly the leading run of the order this operation's <i>immediate upstream</i> hands it is
-     * dropped. That is source encounter order only when no parallel stage precedes this one: an upstream
-     * parallel stage merges its workers' output in completion order, so the prefix dropped here can differ
-     * from the source-order prefix, and elements that follow the source-order boundary can be dropped
-     * with it.
+     * <p><b>Notes on parallel streams:</b> the predicate checks of the leading run are serialized (one element at
+     * a time, under a lock private to this operation, not the source iterator's lock), so exactly the leading run of
+     * the order this operation's <i>immediate upstream</i> hands it is dropped. That is source encounter order only
+     * when no parallel stage precedes this one: an upstream parallel stage merges its workers' output in completion
+     * order, so the prefix dropped here can differ from the source-order prefix, and elements that follow the
+     * source-order boundary can be dropped with it.
      * After the first non-matching element, all remaining elements are retained. Parallel downstream
      * processing may reorder them.</p>
      *
@@ -823,12 +863,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * element satisfies the predicate, that element and all subsequent elements are
      * included without further predicate checks. This is an intermediate operation.
      *
-     * <p><b>Notes on parallel streams:</b> predicate checks are serialized under the source iterator's
-     * lock, so exactly the leading run of the order this operation's <i>immediate upstream</i> hands it is
-     * dropped. That is source encounter order only when no parallel stage precedes this one: an upstream
-     * parallel stage merges its workers' output in completion order, so the prefix dropped here can differ
-     * from the source-order prefix, and elements that follow the source-order boundary can be dropped
-     * with it.
+     * <p><b>Notes on parallel streams:</b> the predicate checks of the leading run are serialized (one element at
+     * a time, under a lock private to this operation, not the source iterator's lock), so exactly the leading run of
+     * the order this operation's <i>immediate upstream</i> hands it is dropped. That is source encounter order only
+     * when no parallel stage precedes this one: an upstream parallel stage merges its workers' output in completion
+     * order, so the prefix dropped here can differ from the source-order prefix, and elements that follow the
+     * source-order boundary can be dropped with it.
      * The first matching element and all subsequent elements are retained. Parallel downstream
      * processing may reorder the retained elements.</p>
      *
@@ -969,8 +1009,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * Transforms the elements in the stream by applying a function to each element if it's not {@code null}, otherwise skips it.
      * This is an intermediate operation that combines null-checking with mapping.
      *
-     * <p>This operation is equivalent to {@code skipNulls().map(mapper)} but provides a more convenient
-     * and potentially more efficient way to map {@code non-null} elements.
+     * <p>This operation is a shorthand for {@code skipNulls().map(mapper)}: {@code null} elements are dropped
+     * without calling {@code mapper}, and a {@code null} returned by {@code mapper} is kept in the result.
      *
      * <p>This operation can be parallelized if the stream supports parallel processing.
      * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
@@ -1026,6 +1066,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; buffers up to two elements for pair formation.
      *
+     * <p>Closing an iterator-backed sequential stream stops a traversal in progress: its iterator then reports no further
+     * pair and releases the buffered elements (the iterator of an array-backed stream is not stopped).</p>
+     *
      * @param <R> the element type of the new stream
      * @param mapper a non-interfering, stateless function that transforms each adjacent pair of this stream's elements
      * @return a new stream consisting of the results of applying the mapper function to each adjacent pair of elements in this stream
@@ -1046,6 +1089,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * If this stream contains elements [a, b, c, d, e] and increment=2, the resulting stream will contain [f(a,b), f(c,d), f(e,null)].
      * The increment determines how many elements to advance for the next pair, not the distance between elements within a pair.
      *
+     * <p>This is {@link #slidingMap(int, boolean, BiFunction) slidingMap(increment, false, mapper)}: after the first pair,
+     * a partial pair is emitted only if it introduces an element that the preceding pair did not contain. So with
+     * increment=1, [a, b, c] gives [f(a,b), f(b,c)], without a trailing f(c,null).
+     *
      * <p>This operation can be parallelized if the stream supports parallel processing.
      * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
      *
@@ -1063,7 +1110,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; buffers up to two elements for pair formation.
      *
      * <p>During manual iteration of a sequential stream, if {@code hasNext()} or {@code next()} encounters a
-     * source failure while skipping the gap between windows, the next such call resumes the unfinished gap.</p>
+     * source failure while skipping the gap between windows, the next such call resumes the unfinished gap. Closing an
+     * iterator-backed stream stops that traversal: its iterator then reports no further window and releases the
+     * buffered elements (the iterator of an array-backed stream is not stopped).</p>
      *
      * @param <R> the element type of the new stream
      * @param increment the distance between the first elements of each pair. Must be positive.
@@ -1122,7 +1171,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; buffers up to two elements for pair formation.
      *
      * <p>During manual iteration of a sequential stream, if {@code hasNext()} or {@code next()} encounters a
-     * source failure while skipping the gap between windows, the next such call resumes the unfinished gap.</p>
+     * source failure while skipping the gap between windows, the next such call resumes the unfinished gap. Closing an
+     * iterator-backed stream stops that traversal: its iterator then reports no further window and releases the
+     * buffered elements (the iterator of an array-backed stream is not stopped).</p>
      *
      * @param <R> the element type of the new stream
      * @param increment the distance between the first elements of each pair. Must be positive.
@@ -1166,6 +1217,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; buffers up to three elements for triple formation.
      *
+     * <p>Closing an iterator-backed sequential stream stops a traversal in progress: its iterator then reports no further
+     * triple and releases the buffered elements (the iterator of an array-backed stream is not stopped).</p>
+     *
      * @param <R> the element type of the new stream
      * @param mapper a non-interfering, stateless function that transforms each adjacent triple of this stream's elements
      * @return a new stream consisting of the results of applying the mapper function to each adjacent triple of elements in this stream
@@ -1186,6 +1240,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>For example, if this stream contains elements [a, b, c, d, e, f] and increment=3, the resulting stream will contain [f(a,b,c), f(d,e,f)].
      * If this stream contains elements [a, b, c, d, e, f, g, h] and increment=3, the resulting stream will contain [f(a,b,c), f(d,e,f), f(g,h,null)].
      *
+     * <p>This is {@link #slidingMap(int, boolean, TriFunction) slidingMap(increment, false, mapper)}: after the first
+     * triple, a partial triple is emitted only if it introduces an element that the preceding triple did not contain.
+     * So with increment=2, [a, b, c, d, e] gives [f(a,b,c), f(c,d,e)], without a trailing f(e,null,null).
+     *
      * <p>This operation can be parallelized if the stream supports parallel processing.
      * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
      *
@@ -1199,7 +1257,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; buffers up to three elements for triple formation.
      *
      * <p>During manual iteration of a sequential stream, if {@code hasNext()} or {@code next()} encounters a
-     * source failure while skipping the gap between windows, the next such call resumes the unfinished gap.</p>
+     * source failure while skipping the gap between windows, the next such call resumes the unfinished gap. Closing an
+     * iterator-backed stream stops that traversal: its iterator then reports no further window and releases the
+     * buffered elements (the iterator of an array-backed stream is not stopped).</p>
      *
      * @param <R> the element type of the new stream
      * @param increment the distance between the first elements of each triple. Must be positive.
@@ -1262,7 +1322,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; buffers up to three elements for triple formation.
      *
      * <p>During manual iteration of a sequential stream, if {@code hasNext()} or {@code next()} encounters a
-     * source failure while skipping the gap between windows, the next such call resumes the unfinished gap.</p>
+     * source failure while skipping the gap between windows, the next such call resumes the unfinished gap. Closing an
+     * iterator-backed stream stops that traversal: its iterator then reports no further window and releases the
+     * buffered elements (the iterator of an array-backed stream is not stopped).</p>
      *
      * @param <R> the element type of the new stream
      * @param increment the distance between the first elements of each triple. Must be positive.
@@ -1365,11 +1427,14 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p>This operation can be parallelized if the stream supports parallel processing.
      * It applies different transformation functions to the first element and all subsequent elements.
-     * With an iterator-backed parallel stream, this method may obtain the first source element
-     * before returning; the mapping functions are still invoked when the returned stream is consumed.
+     * No source element is read before the returned stream is traversed.
      *
      * <p>For example, if this stream contains elements [a, b, c, d], the resulting stream will contain [f(a), g(b), g(c), g(d)],
      * where f is the mapperForFirst function and g is the mapperForElse function.
+     *
+     * <p><b>Notes on parallel streams:</b> {@code mapperForFirst} is applied to the first element this operation takes
+     * from its <i>immediate upstream</i>, which is the source's first element only when no parallel stage precedes this
+     * one. As with every parallel stage, its mapped value can appear at any position of the output.
      *
      * <p><b>Parameter Ordering Convention:</b> The "special" mapper (for the first element) comes first in the parameter list.
      * This is consistent with {@link #mapLastOrElse(Function, Function)}, where the "special" mapper (for the last element)
@@ -1386,8 +1451,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .toList();   // returns [10, 4, 6, 8]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation with lazy mapping and possible eager retrieval of the first source element;
-     * {@link ParallelSupported parallel-supported}; parallel processing may buffer elements.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
      * @param <R> the type of the result elements
      * @param mapperForFirst a non-interfering, stateless function to apply to the first element of this stream.
@@ -1445,6 +1509,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p>For example, if this stream contains elements [a, b, c, d], the resulting stream will contain [g(a), g(b), g(c), f(d)],
      * where f is the mapperForLast function and g is the mapperForElse function.
+     *
+     * <p><b>Notes on parallel streams:</b> {@code mapperForLast} is applied to the last element this operation takes
+     * from its <i>immediate upstream</i>, which is the source's last element only when no parallel stage precedes this
+     * one. As with every parallel stage, its mapped value can appear at any position of the output.
      *
      * <p><b>Parameter Ordering Convention:</b> The "special" mapper (for the last element) comes first in the parameter list.
      * This is consistent with {@link #mapFirstOrElse(Function, Function)}, where the "special" mapper (for the first element)
@@ -1795,7 +1863,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param mapper a non-interfering, stateless function that transforms each element
      * @return a new Stream consisting of the elements obtained by replacing each element of this stream
      *         with the contents of a mapped stream produced by applying the provided mapping function to each element.
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns this stream or the returned stream itself.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatmap(Function)
      * @see #map(Function)
@@ -1965,6 +2034,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a new {@link Stream} consisting of the flattened contents of the mapped JDK streams
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}.
+     * @see #flattMap(Function)
      */
     @Beta
     @ParallelSupported
@@ -2001,7 +2071,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param mapper a non-interfering, stateless function that transforms each element
      * @return a new CharStream consisting of the elements obtained by replacing each element of this stream
      *         with the contents of a mapped CharStream produced by applying the provided mapping function to each element.
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns the returned stream itself.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMapToInt(Function)
      * @see #flatMapToLong(Function)
@@ -2098,7 +2169,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param mapper a non-interfering, stateless function that transforms each element
      * @return a new ByteStream consisting of the elements obtained by replacing each element of this stream
      *         with the contents of a mapped ByteStream produced by applying the provided mapping function to each element.
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns the returned stream itself.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMapToInt(Function)
      * @see #flatMapToLong(Function)
@@ -2194,7 +2266,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param mapper a non-interfering, stateless function that transforms each element
      * @return a new ShortStream consisting of the elements obtained by replacing each element of this stream
      *         with the contents of a mapped ShortStream produced by applying the provided mapping function to each element.
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns the returned stream itself.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMapToInt(Function)
      * @see #flatMapToLong(Function)
@@ -2290,7 +2363,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param mapper a non-interfering, stateless function that transforms each element
      * @return a new IntStream consisting of the elements obtained by replacing each element of this stream
      *         with the contents of a mapped IntStream produced by applying the provided mapping function to each element.
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns the returned stream itself.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMapToLong(Function)
      * @see #flatMapToDouble(Function)
@@ -2386,7 +2460,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param mapper a non-interfering, stateless function that transforms each element
      * @return a new LongStream consisting of the elements obtained by replacing each element of this stream
      *         with the contents of a mapped LongStream produced by applying the provided mapping function to each element.
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns the returned stream itself.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMapToInt(Function)
      * @see #flatMapToDouble(Function)
@@ -2482,7 +2557,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param mapper a non-interfering, stateless function that transforms each element
      * @return a new FloatStream consisting of the elements obtained by replacing each element of this stream
      *         with the contents of a mapped FloatStream produced by applying the provided mapping function to each element.
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns the returned stream itself.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMapToDouble(Function)
      * @see #mapToFloat(ToFloatFunction)
@@ -2577,7 +2653,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param mapper a non-interfering, stateless function that transforms each element
      * @return a new DoubleStream consisting of the elements obtained by replacing each element of this stream
      *         with the contents of a mapped DoubleStream produced by applying the provided mapping function to each element.
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns the returned stream itself.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMapToInt(Function)
      * @see #flatMapToLong(Function)
@@ -2684,7 +2761,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param <V> The type of the value in the Map.Entry.
      * @param mapper a non-interfering, stateless function that transforms each element into a stream of entries
      * @return a new EntryStream consisting of Map.Entry instances obtained by applying the mapper function to the elements of this stream.
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns this stream or the {@link EntryStream#entries() entries()}
+     *         of the returned stream.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatmapToEntry(Function)
      * @see #flattMapToEntry(Function)
@@ -2767,7 +2846,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param mapper a non-interfering, stateless function that transforms each element into an EntryStream
      * @return a new EntryStream consisting of key-value pairs obtained by transforming each element of this stream
      *         into an EntryStream and then flattening these EntryStreams into a single EntryStream.
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns the returned stream itself.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMapToEntry(Function)
      * @see #flatmapToEntry(Function)
@@ -2876,7 +2956,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * <p>The consumer handed to {@code mapper} is valid only during that call; keeping it and calling it later is not
-     * supported. If {@code mapper} throws, none of the values it emitted during that call reach the result.</p>
+     * supported. If {@code mapper} throws, none of the values it emitted during that call reach the result. Values emitted
+     * after the stream has been closed are discarded.</p>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; buffers all values emitted for one input element before exposing them downstream.
      *
@@ -2917,7 +2998,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * <p>The consumer handed to {@code mapper} is valid only during that call; keeping it and calling it later is not
-     * supported. If {@code mapper} throws, none of the values it emitted during that call reach the result.</p>
+     * supported. If {@code mapper} throws, none of the values it emitted during that call reach the result. Values emitted
+     * after the stream has been closed are discarded.</p>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; buffers all values emitted for one input element before exposing them downstream.
      *
@@ -2959,7 +3041,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * <p>The consumer handed to {@code mapper} is valid only during that call; keeping it and calling it later is not
-     * supported. If {@code mapper} throws, none of the values it emitted during that call reach the result.</p>
+     * supported. If {@code mapper} throws, none of the values it emitted during that call reach the result. Values emitted
+     * after the stream has been closed are discarded.</p>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; buffers all values emitted for one input element before exposing them downstream.
      *
@@ -2998,7 +3081,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * <p>The consumer handed to {@code mapper} is valid only during that call; keeping it and calling it later is not
-     * supported. If {@code mapper} throws, none of the values it emitted during that call reach the result.</p>
+     * supported. If {@code mapper} throws, none of the values it emitted during that call reach the result. Values emitted
+     * after the stream has been closed are discarded.</p>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; buffers all values emitted for one input element before exposing them downstream.
      *
@@ -3362,9 +3446,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>This operation can be parallelized if the stream supports parallel processing.
      * The keyMapper function should be non-interfering and stateless for correct behavior in parallel streams.
      *
-     * <p>A {@code null} key is rejected: if {@code keyMapper} returns {@code null} for any element the
-     * operation throws {@code NullPointerException("element cannot be mapped to a null key")}
-     * on traversal. Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>{@code null} keys are permitted: the elements for which {@code keyMapper} returns {@code null} form the
+     * group of the {@code null} key.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3406,9 +3489,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * this overload and {@link #groupBy(Function, Function)} and reports
      * {@code reference to groupBy is ambiguous}.
      *
-     * <p>A {@code null} key is rejected: if {@code keyMapper} returns {@code null} for any element the
-     * operation throws {@code NullPointerException("element cannot be mapped to a null key")}
-     * on traversal. Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>A {@code null} key is allowed when the map created by {@code mapFactory} permits it: the elements for
+     * which {@code keyMapper} returns {@code null} form the group of the {@code null} key. A map that cannot hold
+     * a {@code null} key (a {@code TreeMap} with natural ordering, a {@code ConcurrentHashMap}) fails with its own
+     * exception when the grouping runs.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3425,6 +3509,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a new Stream consisting of entries where the key is the group identifier and the value is a list of elements belonging to that group.
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code keyMapper}, {@code mapFactory} is {@code null}
+     * @throws NullPointerException if {@code mapFactory} returns {@code null}; thrown lazily, by the traversal of the returned stream (also when this stream is empty)
      * @see #groupBy(Function)
      * @see #groupBy(Function, Function, Supplier)
      */
@@ -3443,9 +3528,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>This operation can be parallelized if the stream supports parallel processing.
      * Both mapper functions should be non-interfering and stateless for correct behavior in parallel streams.
      *
-     * <p>A {@code null} key is rejected: if {@code keyMapper} returns {@code null} for any element the
-     * operation throws {@code NullPointerException("element cannot be mapped to a null key")}
-     * on traversal. Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>{@code null} keys are permitted: the elements for which {@code keyMapper} returns {@code null} form the
+     * group of the {@code null} key.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3488,9 +3572,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * {@code LinkedHashMap::new} is <i>inexact</i>, so the compiler cannot choose between this overload and
      * {@link #groupBy(Function, Function, BinaryOperator)} and reports {@code reference to groupBy is ambiguous}.
      *
-     * <p>A {@code null} key is rejected: if {@code keyMapper} returns {@code null} for any element the
-     * operation throws {@code NullPointerException("element cannot be mapped to a null key")}
-     * on traversal. Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>A {@code null} key is allowed when the map created by {@code mapFactory} permits it: the elements for
+     * which {@code keyMapper} returns {@code null} form the group of the {@code null} key. A map that cannot hold
+     * a {@code null} key (a {@code TreeMap} with natural ordering, a {@code ConcurrentHashMap}) fails with its own
+     * exception when the grouping runs.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3509,6 +3594,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a new Stream consisting of entries where the key is the group identifier and the value is a list of elements that mapped to the corresponding key.
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code keyMapper}, {@code valueMapper}, {@code mapFactory} is {@code null}
+     * @throws NullPointerException if {@code mapFactory} returns {@code null}; thrown lazily, by the traversal of the returned stream (also when this stream is empty)
      * @see #groupBy(Function, Function)
      * @see Collectors#toMultimap(Function, Function, Supplier)
      */
@@ -3525,9 +3611,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>This operation can be parallelized if the stream supports parallel processing.
      * The keyMapper function should be non-interfering and stateless for correct behavior in parallel streams.
      *
-     * <p>A {@code null} key is rejected: if {@code keyMapper} returns {@code null} for any element the
-     * operation throws {@code NullPointerException("element cannot be mapped to a null key")}
-     * on traversal. Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>{@code null} keys are permitted: the elements for which {@code keyMapper} returns {@code null} form the
+     * group of the {@code null} key.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3563,9 +3648,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>This operation can be parallelized if the stream supports parallel processing.
      * The keyMapper function should be non-interfering and stateless for correct behavior in parallel streams.
      *
-     * <p>A {@code null} key is rejected: if {@code keyMapper} returns {@code null} for any element the
-     * operation throws {@code NullPointerException("element cannot be mapped to a null key")}
-     * on traversal. Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>A {@code null} key is allowed when the map created by {@code mapFactory} permits it: the elements for
+     * which {@code keyMapper} returns {@code null} form the group of the {@code null} key. A map that cannot hold
+     * a {@code null} key (a {@code TreeMap} with natural ordering, a {@code ConcurrentHashMap}) fails with its own
+     * exception when the grouping runs.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3584,6 +3670,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a new Stream consisting of Map.Entry instances where the key is the group identifier and the value is the result of applying the Collector to the elements of the group.
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code keyMapper}, {@code downstream}, {@code mapFactory} is {@code null}
+     * @throws NullPointerException if {@code mapFactory} returns {@code null}; thrown lazily, by the traversal of the returned stream (also when this stream is empty)
      * @see #groupBy(Function, Collector)
      * @see Collectors#groupingBy(Function, Collector, Supplier)
      */
@@ -3601,9 +3688,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>This operation can be parallelized if the stream supports parallel processing.
      * Both mapper functions should be non-interfering and stateless for correct behavior in parallel streams.
      *
-     * <p>A {@code null} key is rejected: if {@code keyMapper} returns {@code null} for any element the
-     * operation throws {@code NullPointerException("element cannot be mapped to a null key")}
-     * on traversal. Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>{@code null} keys are permitted: the elements for which {@code keyMapper} returns {@code null} form the
+     * group of the {@code null} key.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3643,9 +3729,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>This operation can be parallelized if the stream supports parallel processing.
      * Both mapper functions should be non-interfering and stateless for correct behavior in parallel streams.
      *
-     * <p>A {@code null} key is rejected: if {@code keyMapper} returns {@code null} for any element the
-     * operation throws {@code NullPointerException("element cannot be mapped to a null key")}
-     * on traversal. Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>A {@code null} key is allowed when the map created by {@code mapFactory} permits it: the elements for
+     * which {@code keyMapper} returns {@code null} form the group of the {@code null} key. A map that cannot hold
+     * a {@code null} key (a {@code TreeMap} with natural ordering, a {@code ConcurrentHashMap}) fails with its own
+     * exception when the grouping runs.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3666,6 +3753,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a new Stream consisting of Map.Entry instances where the key is the group identifier and the value is the result of applying the Collector to the values of the group.
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code keyMapper}, {@code valueMapper}, {@code downstream}, {@code mapFactory} is {@code null}
+     * @throws NullPointerException if {@code mapFactory} returns {@code null}; thrown lazily, by the traversal of the returned stream (also when this stream is empty)
      * @see #groupBy(Function, Function, Collector)
      * @see Collectors#groupingBy(Function, Collector, Supplier)
      */
@@ -3682,12 +3770,14 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p>This operation can be parallelized if the stream supports parallel processing.
      * Both mapper functions and the merge function should be non-interfering and stateless for correct behavior in parallel streams.
+     * On a parallel stream {@code mergeFunction} should also be associative and commutative: each worker may merge an
+     * interleaved subset of the values of a key.
      *
      * <p>Unlike the other {@code groupBy}/{@code groupByToEntry} overloads, this one is backed by
      * {@link #toMap(Throwables.Function, Throwables.Function, BinaryOperator, Supplier) toMap} and follows its rules:
-     * a {@code null} key is accepted (if the map allows it) and forms its own group; {@code mergeFunction} is called
-     * whenever the key is already present, even if its current value is {@code null}; and a {@code null} merge result
-     * removes the key, so a later element with that key starts a new group.
+     * {@code mergeFunction} is called whenever the key is already present, even if its current value is {@code null};
+     * and a {@code null} merge result removes the key, so a later element with that key starts a new group. As in the
+     * other overloads, a {@code null} key is accepted (if the map allows it) and forms its own group.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3721,13 +3811,14 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * This is an intermediate operation.
      *
      * <p>This operation triggers terminal operation processing internally.
-     * In parallel streams, the merge function must be associative and stateless.
+     * On a parallel stream {@code mergeFunction} should be associative, commutative and stateless: each worker may merge
+     * an interleaved subset of the values of a key.
      *
      * <p>Unlike the other {@code groupBy}/{@code groupByToEntry} overloads, this one is backed by
      * {@link #toMap(Throwables.Function, Throwables.Function, BinaryOperator, Supplier) toMap} and follows its rules:
-     * a {@code null} key is accepted (if the map allows it) and forms its own group; {@code mergeFunction} is called
-     * whenever the key is already present, even if its current value is {@code null}; and a {@code null} merge result
-     * removes the key, so a later element with that key starts a new group.
+     * {@code mergeFunction} is called whenever the key is already present, even if its current value is {@code null};
+     * and a {@code null} merge result removes the key, so a later element with that key starts a new group. As in the
+     * other overloads, a {@code null} key is accepted (if the map allows it) and forms its own group.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3751,6 +3842,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a new Stream consisting of Map.Entry instances where the key is the group identifier and the value is the result of applying the value mapping function to the elements of the group and merging them using the merge function
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code keyMapper}, {@code valueMapper}, {@code mergeFunction}, {@code mapFactory} is {@code null}
+     * @throws NullPointerException if {@code mapFactory} returns {@code null}; thrown lazily, by the traversal of the returned stream (also when this stream is empty)
      * @see #groupByToEntry(Function, Function, BinaryOperator, Supplier)
      * @see #toMap(Throwables.Function, Throwables.Function, BinaryOperator, Supplier)
      */
@@ -3767,9 +3859,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * This is an intermediate operation.
      *
      * <p>This operation triggers terminal operation processing internally.
-     * A {@code null} key is rejected: if {@code keyMapper} returns {@code null} for any element the
-     * operation throws {@code NullPointerException("element cannot be mapped to a null key")}
-     * on traversal. Map the missing case to a sentinel key if you need to keep those elements.
+     * {@code null} keys are permitted: the elements for which {@code keyMapper} returns {@code null} form the
+     * group of the {@code null} key.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3809,9 +3900,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * overload and {@link #groupByToEntry(Function, Function)} and reports
      * {@code reference to groupByToEntry is ambiguous}.
      *
-     * <p>A {@code null} key is rejected: if {@code keyMapper} returns {@code null} for any element the
-     * operation throws {@code NullPointerException("element cannot be mapped to a null key")}
-     * on traversal. Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>A {@code null} key is allowed when the map created by {@code mapFactory} permits it: the elements for
+     * which {@code keyMapper} returns {@code null} form the group of the {@code null} key. A map that cannot hold
+     * a {@code null} key (a {@code TreeMap} with natural ordering, a {@code ConcurrentHashMap}) fails with its own
+     * exception when the grouping runs.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3829,6 +3921,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a new EntryStream consisting of entries where the key is the group identifier and the value is a list of elements belonging to that group
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code keyMapper}, {@code mapFactory} is {@code null}
+     * @throws NullPointerException if {@code mapFactory} returns {@code null}; thrown lazily, by the traversal of the returned stream (also when this stream is empty)
      * @see #groupByToEntry(Function)
      * @see #groupTo(Throwables.Function, Supplier)
      */
@@ -3847,9 +3940,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>This operation triggers terminal operation processing internally.
      * The value mapper allows transformation of elements before grouping.
      *
-     * <p>A {@code null} key is rejected: if {@code keyMapper} returns {@code null} for any element the
-     * operation throws {@code NullPointerException("element cannot be mapped to a null key")}
-     * on traversal. Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>{@code null} keys are permitted: the elements for which {@code keyMapper} returns {@code null} form the
+     * group of the {@code null} key.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3891,9 +3983,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * this overload and {@link #groupByToEntry(Function, Function, BinaryOperator)} and reports
      * {@code reference to groupByToEntry is ambiguous}.
      *
-     * <p>A {@code null} key is rejected: if {@code keyMapper} returns {@code null} for any element the
-     * operation throws {@code NullPointerException("element cannot be mapped to a null key")}
-     * on traversal. Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>A {@code null} key is allowed when the map created by {@code mapFactory} permits it: the elements for
+     * which {@code keyMapper} returns {@code null} form the group of the {@code null} key. A map that cannot hold
+     * a {@code null} key (a {@code TreeMap} with natural ordering, a {@code ConcurrentHashMap}) fails with its own
+     * exception when the grouping runs.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3915,6 +4008,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a new EntryStream consisting of entries where the key is the group identifier and the value is a list of elements that were mapped to that key
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code keyMapper}, {@code valueMapper}, {@code mapFactory} is {@code null}
+     * @throws NullPointerException if {@code mapFactory} returns {@code null}; thrown lazily, by the traversal of the returned stream (also when this stream is empty)
      * @see #groupByToEntry(Function, Function)
      * @see #groupTo(Throwables.Function, Throwables.Function, Supplier)
      */
@@ -3933,9 +4027,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>This operation triggers terminal operation processing internally.
      * The downstream collector allows flexible aggregation of grouped elements.
      *
-     * <p>A {@code null} key is rejected: if {@code keyMapper} returns {@code null} for any element the
-     * operation throws {@code NullPointerException("element cannot be mapped to a null key")}
-     * on traversal. Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>{@code null} keys are permitted: the elements for which {@code keyMapper} returns {@code null} form the
+     * group of the {@code null} key.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3972,9 +4065,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>This operation triggers terminal operation processing internally.
      * The provided mapFactory allows customization of the underlying map implementation.
      *
-     * <p>A {@code null} key is rejected: if {@code keyMapper} returns {@code null} for any element the
-     * operation throws {@code NullPointerException("element cannot be mapped to a null key")}
-     * on traversal. Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>A {@code null} key is allowed when the map created by {@code mapFactory} permits it: the elements for
+     * which {@code keyMapper} returns {@code null} form the group of the {@code null} key. A map that cannot hold
+     * a {@code null} key (a {@code TreeMap} with natural ordering, a {@code ConcurrentHashMap}) fails with its own
+     * exception when the grouping runs.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3996,6 +4090,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a new EntryStream consisting of entries where the key is the group identifier and the value is the result of applying the Collector to the elements of the group
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code keyMapper}, {@code downstream}, {@code mapFactory} is {@code null}
+     * @throws NullPointerException if {@code mapFactory} returns {@code null}; thrown lazily, by the traversal of the returned stream (also when this stream is empty)
      * @see #groupByToEntry(Function, Collector)
      * @see #groupTo(Throwables.Function, Collector, Supplier)
      */
@@ -4014,9 +4109,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>This operation triggers terminal operation processing internally.
      * Elements are first transformed by the value mapper, then collected by the downstream collector.
      *
-     * <p>A {@code null} key is rejected: if {@code keyMapper} returns {@code null} for any element the
-     * operation throws {@code NullPointerException("element cannot be mapped to a null key")}
-     * on traversal. Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>{@code null} keys are permitted: the elements for which {@code keyMapper} returns {@code null} form the
+     * group of the {@code null} key.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4057,9 +4151,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>This operation triggers terminal operation processing internally.
      * The provided mapFactory allows customization of the underlying map implementation.
      *
-     * <p>A {@code null} key is rejected: if {@code keyMapper} returns {@code null} for any element the
-     * operation throws {@code NullPointerException("element cannot be mapped to a null key")}
-     * on traversal. Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>A {@code null} key is allowed when the map created by {@code mapFactory} permits it: the elements for
+     * which {@code keyMapper} returns {@code null} form the group of the {@code null} key. A map that cannot hold
+     * a {@code null} key (a {@code TreeMap} with natural ordering, a {@code ConcurrentHashMap}) fails with its own
+     * exception when the grouping runs.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4084,6 +4179,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a new EntryStream consisting of entries where the key is the group identifier and the value is the result of applying the Collector to the values of the group
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code keyMapper}, {@code valueMapper}, {@code downstream}, {@code mapFactory} is {@code null}
+     * @throws NullPointerException if {@code mapFactory} returns {@code null}; thrown lazily, by the traversal of the returned stream (also when this stream is empty)
      * @see #groupByToEntry(Function, Function, Collector)
      * @see #groupTo(Throwables.Function, Throwables.Function, Collector, Supplier)
      */
@@ -4100,13 +4196,14 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * This is an intermediate operation.
      *
      * <p>This operation triggers terminal operation processing internally.
-     * The merge function is used to combine values that map to the same key.
+     * The merge function is used to combine values that map to the same key. On a parallel stream it should be
+     * associative and commutative: each worker may merge an interleaved subset of the values of a key.
      *
      * <p>Unlike the other {@code groupBy}/{@code groupByToEntry} overloads, this one is backed by
      * {@link #toMap(Throwables.Function, Throwables.Function, BinaryOperator, Supplier) toMap} and follows its rules:
-     * a {@code null} key is accepted (if the map allows it) and forms its own group; {@code mergeFunction} is called
-     * whenever the key is already present, even if its current value is {@code null}; and a {@code null} merge result
-     * removes the key, so a later element with that key starts a new group.
+     * {@code mergeFunction} is called whenever the key is already present, even if its current value is {@code null};
+     * and a {@code null} merge result removes the key, so a later element with that key starts a new group. As in the
+     * other overloads, a {@code null} key is accepted (if the map allows it) and forms its own group.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4145,12 +4242,14 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p>This operation triggers terminal operation processing internally.
      * The provided mapFactory allows customization of the underlying map implementation.
+     * On a parallel stream {@code mergeFunction} should be associative and commutative: each worker may merge an
+     * interleaved subset of the values of a key.
      *
      * <p>Unlike the other {@code groupBy}/{@code groupByToEntry} overloads, this one is backed by
      * {@link #toMap(Throwables.Function, Throwables.Function, BinaryOperator, Supplier) toMap} and follows its rules:
-     * a {@code null} key is accepted (if the map allows it) and forms its own group; {@code mergeFunction} is called
-     * whenever the key is already present, even if its current value is {@code null}; and a {@code null} merge result
-     * removes the key, so a later element with that key starts a new group.
+     * {@code mergeFunction} is called whenever the key is already present, even if its current value is {@code null};
+     * and a {@code null} merge result removes the key, so a later element with that key starts a new group. As in the
+     * other overloads, a {@code null} key is accepted (if the map allows it) and forms its own group.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4174,6 +4273,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a new EntryStream consisting of entries where the key is the group identifier and the value is the result of applying the value mapping function to the elements of the group and merging them using the merge function
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code keyMapper}, {@code valueMapper}, {@code mergeFunction}, {@code mapFactory} is {@code null}
+     * @throws NullPointerException if {@code mapFactory} returns {@code null}; thrown lazily, by the traversal of the returned stream (also when this stream is empty)
      * @see #groupByToEntry(Function, Function, BinaryOperator)
      * @see #groupBy(Function, Function, BinaryOperator, Supplier)
      * @see #toMap(Throwables.Function, Throwables.Function, BinaryOperator, Supplier)
@@ -4330,11 +4430,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * Counts the elements of the stream according to a Function that maps elements to keys.
      * The result is a Stream of Map.Entry where the key is the mapped key and the value is the count of elements that were mapped to this key.
      * This is an intermediate operation and can be processed in parallel.
+     * Each count is an {@code int}, as {@link Collectors#countingToInt()} computes it, so it wraps around for a group of
+     * more than {@code Integer.MAX_VALUE} elements.
      *
      * <p>This operation triggers terminal operation processing internally.
-     * A {@code null} key is rejected: if {@code keyMapper} returns {@code null} for any element the
-     * operation throws {@code NullPointerException("element cannot be mapped to a null key")}
-     * on traversal. Map the missing case to a sentinel key if you need to count those elements.
+     * {@code null} keys are permitted: the elements for which {@code keyMapper} returns {@code null} are
+     * counted under the {@code null} key.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4369,13 +4470,16 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * Counts the elements of the stream according to a Function that maps elements to keys.
      * The result is a Stream of Map.Entry where the key is the mapped key and the value is the count of elements that were mapped to this key.
      * This is an intermediate operation and can be processed in parallel.
+     * Each count is an {@code int}, as {@link Collectors#countingToInt()} computes it, so it wraps around for a group of
+     * more than {@code Integer.MAX_VALUE} elements.
      *
      * <p>This operation triggers terminal operation processing internally.
      * The provided mapFactory allows customization of the underlying map implementation.
      *
-     * <p>A {@code null} key is rejected: if {@code keyMapper} returns {@code null} for any element the
-     * operation throws {@code NullPointerException("element cannot be mapped to a null key")}
-     * on traversal. Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>A {@code null} key is allowed when the map created by {@code mapFactory} permits it: the elements for
+     * which {@code keyMapper} returns {@code null} are counted under the {@code null} key. A map that cannot hold
+     * a {@code null} key (a {@code TreeMap} with natural ordering, a {@code ConcurrentHashMap}) fails with its own
+     * exception when the grouping runs.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4393,6 +4497,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a new Stream consisting of Map.Entry where the key is the mapped key and the value is the count of elements that were mapped to this key
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code keyMapper} or {@code mapFactory} is {@code null}.
+     * @throws NullPointerException if {@code mapFactory} returns {@code null}; thrown lazily, by the traversal of the returned stream (also when this stream is empty)
      * @see #countByToEntry(Function, Supplier)
      * @see #groupBy(Function, Collector, Supplier)
      */
@@ -4413,11 +4518,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * Counts the elements of the stream according to a Function that maps elements to keys.
      * The result is an EntryStream where the key is the mapped key and the value is the count of elements that were mapped to this key.
      * This is an intermediate operation and can be processed in parallel.
+     * Each count is an {@code int}, as {@link Collectors#countingToInt()} computes it, so it wraps around for a group of
+     * more than {@code Integer.MAX_VALUE} elements.
      *
      * <p>This operation triggers terminal operation processing internally.
-     * A {@code null} key is rejected: if {@code keyMapper} returns {@code null} for any element the
-     * operation throws {@code NullPointerException("element cannot be mapped to a null key")}
-     * on traversal. Map the missing case to a sentinel key if you need to count those elements.
+     * {@code null} keys are permitted: the elements for which {@code keyMapper} returns {@code null} are
+     * counted under the {@code null} key.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4452,13 +4558,16 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * Counts the elements of the stream according to a Function that maps elements to keys.
      * The result is an EntryStream where the key is the mapped key and the value is the count of elements that were mapped to this key.
      * This is an intermediate operation and can be processed in parallel.
+     * Each count is an {@code int}, as {@link Collectors#countingToInt()} computes it, so it wraps around for a group of
+     * more than {@code Integer.MAX_VALUE} elements.
      *
      * <p>This operation triggers terminal operation processing internally.
      * The provided mapFactory allows customization of the underlying map implementation.
      *
-     * <p>A {@code null} key is rejected: if {@code keyMapper} returns {@code null} for any element the
-     * operation throws {@code NullPointerException("element cannot be mapped to a null key")}
-     * on traversal. Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>A {@code null} key is allowed when the map created by {@code mapFactory} permits it: the elements for
+     * which {@code keyMapper} returns {@code null} are counted under the {@code null} key. A map that cannot hold
+     * a {@code null} key (a {@code TreeMap} with natural ordering, a {@code ConcurrentHashMap}) fails with its own
+     * exception when the grouping runs.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4476,6 +4585,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a new EntryStream consisting of entries where the key is the mapped key and the value is the count of elements that were mapped to this key
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code keyMapper} or {@code mapFactory} is {@code null}.
+     * @throws NullPointerException if {@code mapFactory} returns {@code null}; thrown lazily, by the traversal of the returned stream (also when this stream is empty)
      * @see #countBy(Function, Supplier)
      * @see #groupByToEntry(Function, Collector, Supplier)
      */
@@ -4713,8 +4823,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * replay elements already incorporated into the unfinished group; a successfully read candidate remains cached if
      * the grouping predicate throws.</p>
      *
-     * @param collapsible a predicate that determines if the next element from this stream should be collapsed with the first and last elements of current group
-     *          The collapsible predicate takes three elements: the first and last elements of current group, and the next element to check.
+     * @param collapsible a predicate that determines if the next element from this stream should be collapsed with the first and last elements of the current group.
+     *          The collapsible predicate takes three elements: the first and last elements of the current group, and the next element to check.
      * @return a stream of lists, each containing a sequence of consecutive elements that are collapsible with each other
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code collapsible} is {@code null}
@@ -4737,6 +4847,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>This operation will be processed sequentially, even in a parallel stream.
      * A new collection starts when the predicate returns {@code false}.
      *
+     * <p><b>Note:</b> a constructor reference works as {@code supplier} only if the class has no two-argument
+     * constructor, as {@code TreeSet::new} in the example below. One such as {@code LinkedHashSet::new} or
+     * {@code HashSet::new} (both have an {@code (int, float)} constructor) is <i>inexact</i>, so the compiler cannot
+     * choose between this overload and {@link #collapse(TriPredicate, BinaryOperator)} and reports
+     * {@code reference to collapse is ambiguous}; supply a lambda instead.
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Stream.of(1, 3, 6, 10, 15, 16)
@@ -4753,8 +4869,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * the grouping predicate throws.</p>
      *
      * @param <C> the type of collection to hold the collapsed elements
-     * @param collapsible a predicate that determines if the next element from this stream should be collapsed with the first and last elements of current group
-     *          The collapsible predicate takes three elements: the first and last elements of current group, and the next element to check.
+     * @param collapsible a predicate that determines if the next element from this stream should be collapsed with the first and last elements of the current group.
+     *          The collapsible predicate takes three elements: the first and last elements of the current group, and the next element to check.
      * @param supplier a factory to create new collection instances for each group.
      * @return a stream of collections, each containing a sequence of consecutive elements that are collapsible with each other
      * @throws IllegalStateException if the stream is already closed
@@ -4793,8 +4909,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * replay elements already incorporated into the unfinished group; a successfully read candidate remains cached if
      * the grouping predicate throws.</p>
      *
-     * @param collapsible a predicate that determines if the next element from this stream should be collapsed with the first and last elements of current group
-     *          The collapsible predicate takes three elements: the first and last elements of current group, and the next element to check.
+     * @param collapsible a predicate that determines if the next element from this stream should be collapsed with the first and last elements of the current group.
+     *          The collapsible predicate takes three elements: the first and last elements of the current group, and the next element to check.
      * @param mergeFunction a function to merge two collapsible elements into one.
      * @return a stream of merged elements
      * @throws IllegalStateException if the stream is already closed
@@ -4835,8 +4951,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * the grouping predicate throws.</p>
      *
      * @param <U> the type of the accumulated result
-     * @param collapsible a predicate that determines if the next element from this stream should be collapsed with the first and last elements of current group
-     *          The collapsible predicate takes three elements: the first and last elements of current group, and the next element to check.
+     * @param collapsible a predicate that determines if the next element from this stream should be collapsed with the first and last elements of the current group.
+     *          The collapsible predicate takes three elements: the first and last elements of the current group, and the next element to check.
      * @param init the initial value for each accumulation
      * @param mergeFunction a function to incorporate an element into an accumulated result.
      * @return a stream of accumulated values
@@ -4880,8 +4996,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * failures are suppressed on it. Element processing remains lazy.</p>
      *
      * @param <R> the type of the collected result
-     * @param collapsible a predicate that determines if the next element from this stream should be collapsed with the first and last elements of current group
-     *          The collapsible predicate takes three elements: the first and last elements of current group, and the next element to check.
+     * @param collapsible a predicate that determines if the next element from this stream should be collapsed with the first and last elements of the current group.
+     *          The collapsible predicate takes three elements: the first and last elements of the current group, and the next element to check.
      * @param collector a collector to accumulate elements into a result.
      * @return a stream of collected results
      * @throws IllegalStateException if the stream is already closed
@@ -4916,7 +5032,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @param accumulator a BiFunction that takes two parameters: the current accumulated value and the current stream element, and returns a new accumulated value.
+     * @param accumulator a BinaryOperator that takes two parameters: the current accumulated value and the current stream element, and returns a new accumulated value.
      * @return a new Stream consisting of the results of the scan operation on the elements of the original stream
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code accumulator} is {@code null}
@@ -5020,6 +5136,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; buffers up to {@code chunkSize} elements per chunk.
      *
+     * <p>On an iterator-backed stream, closing the stream stops a traversal in progress: an iterator obtained before
+     * {@code close()} then reports no further chunk and releases the elements it holds. The iterator of an
+     * array-backed stream is not stopped.</p>
+     *
      * @param chunkSize the desired size of each chunk (the last chunk may be smaller). Must be positive.
      * @return a Stream of Lists, each containing a chunk of elements from the original stream
      * @throws IllegalStateException if the stream is already closed
@@ -5047,6 +5167,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; buffers up to {@code chunkSize} elements per chunk.
+     *
+     * <p>On an iterator-backed stream, closing the stream stops a traversal in progress: an iterator obtained before
+     * {@code close()} then reports no further chunk and releases the elements it holds. The iterator of an
+     * array-backed stream is not stopped.</p>
      *
      * @param <C> the type of the Collection to be returned
      * @param chunkSize the desired size of each chunk (the last chunk may be smaller). Must be positive.
@@ -5085,6 +5209,15 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * If an accessor throws, this stream is closed before the original failure is rethrown; distinct close
      * failures are suppressed on it. Element processing remains lazy.</p>
      *
+     * <p>On an iterator-backed stream, closing the stream stops a traversal in progress: an iterator obtained before
+     * {@code close()} then reports no further chunk and releases the elements it holds. The iterator of an
+     * array-backed stream is not stopped.</p>
+     *
+     * <p>If the accumulator throws during manual iteration, the next call to {@code next()} on an array-backed
+     * stream restarts the current chunk from its first element with a fresh accumulation container. On an
+     * iterator-backed stream, the partial result is discarded and the next chunk starts after the element passed
+     * to the failing accumulator. If the finisher throws, both implementations have consumed the completed chunk.</p>
+     *
      * @param <R> The type of the result produced by the collector
      * @param chunkSize the desired size of each sub stream (the last may be smaller). Must be positive.
      * @param collector the collector to be used for collecting elements of each sub stream
@@ -5105,7 +5238,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p>This operation is sequential only and cannot be parallelized, even in parallel streams.
      * Elements with the same predicate result are grouped together in the same sub-stream.
-     * The predicate is evaluated exactly once per element, in encounter order.
+     * The predicate is evaluated once per element, in encounter order; only after a failure - of the predicate, or of
+     * adding the element to its group - may a retried {@code next()} test that element again.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5114,6 +5248,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; buffers the current partition in memory.
+     *
+     * <p>On an iterator-backed stream, closing the stream stops a traversal in progress: an iterator obtained before
+     * {@code close()} then reports no further group and releases the elements it holds. The iterator of an
+     * array-backed stream is not stopped.</p>
      *
      * @param predicate the condition to be used for splitting the stream into sub-streams
      * @return a new Stream consisting of Lists of elements from the original Stream
@@ -5133,7 +5271,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p>This operation is sequential only and cannot be parallelized, even in parallel streams.
      * Elements with the same predicate result are grouped together in the same collection.
-     * The predicate is evaluated exactly once per element, in encounter order.
+     * The predicate is evaluated once per element, in encounter order; only after a failure - of the predicate, or of
+     * adding the element to its group - may a retried {@code next()} test that element again.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5143,6 +5282,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; buffers the current partition in memory.
+     *
+     * <p>On an iterator-backed stream, closing the stream stops a traversal in progress: an iterator obtained before
+     * {@code close()} then reports no further group and releases the elements it holds. The iterator of an
+     * array-backed stream is not stopped.</p>
      *
      * @param <C> The type of the collection to be used for collecting elements of each sub stream
      * @param predicate the condition to be used for splitting the stream into collections
@@ -5166,7 +5309,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p>This operation is sequential only and cannot be parallelized, even in parallel streams.
      * Elements with the same predicate result are grouped together and processed by the collector.
-     * The predicate is evaluated exactly once per element, in encounter order.
+     * The predicate is evaluated once per element, in encounter order; only after a failure - of the predicate, or of
+     * adding the element to its group - may a retried {@code next()} test that element again.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5180,6 +5324,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>The collector's supplier, accumulator, and finisher accessors are read when this stage is created.
      * If an accessor throws, this stream is closed before the original failure is rethrown; distinct close
      * failures are suppressed on it. Element processing remains lazy.</p>
+     *
+     * <p>On an iterator-backed stream, closing the stream stops a traversal in progress: an iterator obtained before
+     * {@code close()} then reports no further group and releases the elements it holds. The iterator of an
+     * array-backed stream is not stopped.</p>
      *
      * @param <R> The type of the result produced by the collector
      * @param predicate the condition to be used for splitting the stream
@@ -5198,18 +5346,27 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     /**
      * Splits the stream into two parts at the specified index.
      * The element at the specified index will be the first element of the second part.
-     * The first part will be loaded into memory and wrapped in a Stream.
+     * For an iterator-backed stream the first part is read into memory when it is pulled from the returned stream;
+     * an array-backed stream returns views of its array instead. The second part reads the remaining elements lazily.
      * This is an intermediate operation that creates a stream of two sub-streams.
      *
      * <p>This operation is sequential only and cannot be parallelized, even in parallel streams.
      * If the index is greater than the number of elements, the second stream will be empty.
+     * The second part may take over this stream's close handlers when it is pulled: close it (any terminal operation
+     * on it does) to release the source.
+     * On an iterator-backed stream, closing the returned stream stops its own iterator (a second part that has not been
+     * emitted yet is then not emitted), but not the second part itself, and neither does closing that part: it is the
+     * rest of the source and goes on as far as the source does.
+     * For an iterator-backed stream, {@code count()} or skipping the second part on the returned stream reads and
+     * discards the rest of the source (it does not return for an infinite source), and skipping only the first part reads
+     * and discards the elements of that part.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Stream.range(0, 7).splitAt(3).toList();   // returns [Stream.of(0, 1, 2), Stream.of(3, 4, 5, 6)]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; buffers the first part in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; buffers the first part in memory (an array-backed stream uses a view of its array).
      *
      * @param position the index at which to split the stream. Must be non-negative.
      * @return a new Stream consisting of two sub-streams split at the given index
@@ -5243,7 +5400,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .toList();   // returns [{0, 1, 2}, {3, 4, 5, 6}]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; accumulates the first part in the collector's result container.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; as in {@link #splitAt(int)}, the first part of an iterator-backed stream is read into memory before it is collected (an array-backed stream collects a view of its array); the second part is collected as it is read.
      *
      * @param <R> The type of the result produced by the collector
      * @param position the index at which to split the stream. The element at this index will be the first element of the second part
@@ -5267,6 +5424,14 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p>This operation is sequential only and cannot be parallelized, even in parallel streams.
      * If no element satisfies the predicate, the second stream will be empty.
+     * The second part reads the remaining elements lazily and may take over this stream's close handlers when it is
+     * pulled: close it (any terminal operation on it does) to release the source.
+     * On an iterator-backed stream, closing the returned stream stops its own iterator (a second part that has not been
+     * emitted yet is then not emitted), but not the second part itself, and neither does closing that part: it is the
+     * rest of the source and goes on as far as the source does.
+     * For an iterator-backed stream, {@code count()} or skipping the second part on the returned stream reads and
+     * discards the rest of the source (it does not return for an infinite source), and skipping only the first part reads
+     * and discards the elements of that part.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5308,7 +5473,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .toList();   // returns [6, 15] (sum of [0,1,2,3] and sum of [4,5,6])
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; accumulates the first part in the collector's result container.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; as in {@link #splitAt(Predicate)}, the first part is read into memory before it is collected; the second part is collected as it is read.
      *
      * @param <R> The type of the result produced by the collector
      * @param where the condition at which to split the stream
@@ -5331,6 +5496,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p>This operation is sequential only and cannot be parallelized, even in parallel streams.
      * Windows overlap by (windowSize - 1) elements.
+     * A stream with fewer than {@code windowSize} elements (but at least one) yields a single window holding all of them.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5360,6 +5526,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p>This operation is sequential only and cannot be parallelized, even in parallel streams.
      * Windows overlap by (windowSize - 1) elements.
+     * A stream with fewer than {@code windowSize} elements (but at least one) yields a single window holding all of them.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5395,6 +5562,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p>This operation is sequential only and cannot be parallelized, even in parallel streams.
      * The collector is applied independently to each window.
+     * A stream with fewer than {@code windowSize} elements (but at least one) yields a single window holding all of them.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5447,7 +5615,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; buffers up to {@code windowSize} elements per window.
      *
      * <p>During manual iteration of a sequential stream, if {@code hasNext()} or {@code next()} encounters a
-     * source failure while skipping the gap between windows, the next such call resumes the unfinished gap.</p>
+     * source failure while skipping the gap between windows, the next such call resumes the unfinished gap. Closing an
+     * iterator-backed stream stops that traversal: its iterator then reports no further window and releases the
+     * buffered elements (the iterator of an array-backed stream is not stopped).</p>
+     *
+     * <p>A gap between two windows ({@code increment > windowSize}) that runs into the end of the source ends the
+     * stream: the source is not asked again, and the iterator of the stream stays ended.</p>
      *
      * @param windowSize the size of the window to be used for sliding over the Stream elements. Must be positive.
      * @param increment the number of elements to move the window by each time. Must be positive.
@@ -5483,7 +5656,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; buffers up to {@code windowSize} elements per window.
      *
      * <p>During manual iteration of a sequential stream, if {@code hasNext()} or {@code next()} encounters a
-     * source failure while skipping the gap between windows, the next such call resumes the unfinished gap.</p>
+     * source failure while skipping the gap between windows, the next such call resumes the unfinished gap. Closing an
+     * iterator-backed stream stops that traversal: its iterator then reports no further window and releases the
+     * buffered elements (the iterator of an array-backed stream is not stopped).</p>
+     *
+     * <p>A gap between two windows ({@code increment > windowSize}) that runs into the end of the source ends the
+     * stream: the source is not asked again, and the iterator of the stream stays ended.</p>
      *
      * @param <C> The type of collection for each window
      * @param windowSize the size of the window to be used for sliding over the Stream elements. Must be positive.
@@ -5525,11 +5703,16 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; accumulates up to {@code windowSize} elements in each collector result container.
      *
      * <p>During manual iteration of a sequential stream, if {@code hasNext()} or {@code next()} encounters a
-     * source failure while skipping the gap between windows, the next such call resumes the unfinished gap.</p>
+     * source failure while skipping the gap between windows, the next such call resumes the unfinished gap. Closing an
+     * iterator-backed stream stops that traversal: its iterator then reports no further window and releases the
+     * buffered elements (the iterator of an array-backed stream is not stopped).</p>
      *
      * <p>The collector's supplier, accumulator, and finisher accessors are read when this stage is created.
      * If an accessor throws, this stream is closed before the original failure is rethrown; distinct close
      * failures are suppressed on it. Element processing remains lazy.</p>
+     *
+     * <p>A gap between two windows ({@code increment > windowSize}) that runs into the end of the source ends the
+     * stream: the source is not asked again, and the iterator of the stream stays ended.</p>
      *
      * @param <R> The type of result produced by the collector
      * @param windowSize the size of the window to be used for sliding over the Stream elements. Must be positive.
@@ -5562,7 +5745,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @param delimiter the element to be inserted between each element of the stream
+     * @param delimiter the element to be inserted between each element of the stream; may be {@code null}
      * @return a new Stream with the delimiter interspersed between each element
      * @throws IllegalStateException if the stream is already closed
      * @see #prepend(Object[])
@@ -5575,19 +5758,22 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     /**
      * Returns a stream consisting of the distinct elements of this stream,
      * where duplicates are merged using the provided merge function.
-     * Equality follows the grouping map's ordinary key equality, so array keys use identity equality.
+     * Duplicates are decided the way {@link #distinct()} decides them: by {@code equals}/{@code hashCode}, except that
+     * array elements are compared by deep contents.
      * This is an intermediate operation that removes duplicates by merging them.
      *
      * <p>This operation may need to process the entire input before producing a result.
      * It can be parallelized if the stream supports parallel processing.
-     * The merge function should be associative for correct behavior in parallel streams.
+     * The merge function should be associative, and on a parallel stream also commutative: each worker may merge an
+     * interleaved subset of the duplicates, so an order-dependent merger such as {@code (first, duplicate) -> first}
+     * may keep any of them. A parallel result is in no particular order.
      *
      * <p>Duplicates are merged into a map keyed by the element itself, so {@code null} elements are allowed and a
      * group whose current value is {@code null} is still passed to {@code mergeFunction}. A {@code null} merge result
      * removes the group, as {@link Map#merge(Object, Object, BiFunction)} does; a later duplicate then starts a new
-     * group, placed after the groups already present. So a {@code null} result drops an element only if no further
-     * duplicate of it follows: {@code Stream.of(null, 1, null, null).distinct((a, b) -> a)} yields {@code [1, null]}
-     * (the second {@code null} removes the group and the third re-creates it), and
+     * group, placed after the groups already present. So, sequentially, a {@code null} result drops an element only if
+     * no further duplicate of it follows: {@code Stream.of(null, 1, null, null).distinct((a, b) -> a)} yields
+     * {@code [1, null]} (the second {@code null} removes the group and the third re-creates it), and
      * {@code Stream.of("a", "b", "a", "a").distinct((x, y) -> null)} yields {@code ["b", "a"]}.
      *
      * <p><b>Usage Examples:</b></p>
@@ -5614,23 +5800,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
         checkArgNotNull(mergeFunction, cs.mergeFunction);
 
-        // ConcurrentHashMap is not required for parallel stream and it doesn't support null key.
-        // final Supplier<? extends Map<T, T>> supplier = isParallel() ? Suppliers.<T, T> ofConcurrentHashMap() : Suppliers.<T, T> ofLinkedHashMap();
-
-        if (isParallel()) {
-            final Supplier<? extends Map<T, T>> supplier = Suppliers.ofMap();
-
-            //noinspection resource
-            return groupBy(Fn.identity(), Fn.identity(), mergeFunction, supplier) //
-                    .sequential()
-                    .map(Fn.value())
-                    .parallel(maxThreadNum(), splitStrategy(), asyncExecutor(), cancelUncompletedThreads());
-        } else {
-            final Supplier<? extends Map<T, T>> supplier = Suppliers.ofLinkedHashMap();
-
-            //noinspection resource
-            return groupBy(Fn.identity(), Fn.identity(), mergeFunction, supplier).map(Fn.value());
-        }
+        return distinctBy(Fn.identity(), mergeFunction);
     }
 
     /**
@@ -5667,19 +5837,22 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * Returns a stream consisting of the distinct elements of this stream,
      * where the distinctness is determined by the value mapped from the given key mapper function.
      * Duplicates are merged using the provided merge function.
-     * Equality follows the grouping map's ordinary key equality, so array keys use identity equality.
+     * Keys are compared the way {@link #distinctBy(Function)} compares them: array keys by deep contents, other keys
+     * by ordinary equality.
      * This is an intermediate operation that removes elements with duplicate keys by merging them.
      *
      * <p>This operation may need to process the entire input before producing a result.
      * It can be parallelized if the stream supports parallel processing.
-     * The merge function should be associative for correct behavior in parallel streams.
+     * The merge function should be associative, and on a parallel stream also commutative: each worker may merge an
+     * interleaved subset of the elements of a key, so an order-dependent merger such as {@code (first, duplicate) -> first}
+     * may keep any of them. A parallel result is in no particular order.
      *
      * <p>{@code null} keys (and {@code null} elements) are allowed, and a group whose current value is {@code null} is
      * still passed to {@code mergeFunction}. A {@code null} merge result removes the group, as
      * {@link Map#merge(Object, Object, BiFunction)} does; a later element with the same key then starts a new group,
-     * placed after the groups already present. So a {@code null} result drops a key's group only if no further element
-     * with that key follows: with {@code (x, y) -> null}, a key that occurs twice disappears but a key that occurs three
-     * times survives, holding its last element, in the position of that last occurrence.
+     * placed after the groups already present. So, sequentially, a {@code null} result drops a key's group only if no
+     * further element with that key follows: with {@code (x, y) -> null}, a key that occurs twice disappears but a key
+     * that occurs three times survives, holding its last element, in the position of that last occurrence.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5708,14 +5881,18 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         checkArgNotNull(keyMapper, cs.keyMapper);
         checkArgNotNull(mergeFunction, cs.mergeFunction);
 
-        // ConcurrentHashMap is not required for parallel stream and it doesn't support null key.
-        // final Supplier<? extends Map<K, T>> supplier = isParallel() ? Suppliers.<K, T> ofConcurrentHashMap() : Suppliers.<K, T> ofLinkedHashMap();
+        // deep review 2026-11-30 (round 2): hashKey(..) is the normalization that distinct(), distinctBy(keyMapper) and
+        // Seq.distinctBy(keyMapper, mergeFunction) apply, so an array key compares by content here too and the merge
+        // overloads cannot disagree with them about what a duplicate is (they used identity for arrays).
+        final Function<? super T, ?> normalizedKeyMapper = t -> hashKey(keyMapper.apply(t));
 
+        // No ConcurrentHashMap for a parallel stream: the parallel toMap merges per-worker maps, and a ConcurrentHashMap
+        // would reject null keys. The sequential LinkedHashMap keeps the first-occurrence order of the groups.
         if (isParallel()) {
             final Supplier<? extends Map<Object, T>> supplier = Suppliers.ofMap();
 
             //noinspection resource
-            return groupBy(keyMapper, Fn.identity(), mergeFunction, supplier) //
+            return groupBy(normalizedKeyMapper, Fn.identity(), mergeFunction, supplier) //
                     .sequential()
                     .map(Fn.value())
                     .parallel(maxThreadNum(), splitStrategy(), asyncExecutor(), cancelUncompletedThreads());
@@ -5723,7 +5900,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             final Supplier<? extends Map<Object, T>> supplier = Suppliers.ofLinkedHashMap();
 
             //noinspection resource
-            return groupBy(keyMapper, Fn.identity(), mergeFunction, supplier).map(Fn.value());
+            return groupBy(normalizedKeyMapper, Fn.identity(), mergeFunction, supplier).map(Fn.value());
         }
     }
 
@@ -6039,12 +6216,17 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * There is no guarantee on the order of the returned elements.
      *
      * <p>This operation is sequential only and cannot be parallelized, even in parallel streams.
-     * Elements must be Comparable. If there are fewer than n elements, all elements are returned.
+     * Elements must be Comparable.
      * {@code null} elements are allowed and are treated as smaller than any non-null element, so they are selected
      * only when fewer than {@code n} non-null elements exist.
      * The operation uses a heap-based algorithm for efficiency.
      * For array-backed streams, a failed comparison during manual iteration does not finish
      * selection; the next access retries the selection.
+     *
+     * <p>For positive {@code n}, an iterator-backed stream reads all its elements when the returned stream is first
+     * traversed and is closed at that point, before the returned stream returns its first element, as by
+     * {@link #sorted()}. If that read fails, this stream is not closed then: a retried traversal resumes the read, and
+     * closing the returned stream closes this stream.
      *
      * <p>If elements that compare as equal compete for the last selected places, which of them are selected is
      * unspecified (it can differ between array-backed and iterator-backed streams, and after a {@code sorted()}).
@@ -6062,7 +6244,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a new stream that contains the top (largest) n elements of the original stream, according to the natural order of the elements.
      *            There is no guarantee on the order of the returned elements.
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if n is less than zero.
+     * @throws IllegalArgumentException if {@code n} is negative.
      * @see #top(int, Comparator)
      * @see #kthLargest(int, Comparator)
      */
@@ -6076,8 +6258,14 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * There is no guarantee on the order of the returned elements.
      *
      * <p>This operation is sequential only and cannot be parallelized, even in parallel streams.
-     * If there are fewer than n elements, all elements are returned.
      * The operation uses a heap-based algorithm for efficiency.
+     * For array-backed streams, a failed comparison during manual iteration does not finish
+     * selection; the next access retries the selection.
+     *
+     * <p>For positive {@code n}, an iterator-backed stream reads all its elements when the returned stream is first
+     * traversed and is closed at that point, before the returned stream returns its first element, as by
+     * {@link #sorted(Comparator)}. If that read fails, this stream is not closed then: a retried traversal resumes the
+     * read, and closing the returned stream closes this stream.
      *
      * <p>If elements that compare as equal compete for the last selected places, which of them are selected is
      * unspecified (it can differ between array-backed and iterator-backed streams, and after a {@code sorted()}).
@@ -6113,6 +6301,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * If startInclusive equals endExclusive, no elements are skipped.
      * Positions advance only after successful source reads. If iteration is retried after a
      * source failure, any unfinished portion of the skipped range is still skipped.
+     * If the source ends inside the range, the stream ends there and the source is not asked again; closing the
+     * stream stops an element-by-element skip of the range within 1,024 elements.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6127,7 +6317,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param endExclusive the last position in the range to skip, exclusive. Must be &gt;= startInclusive.
      * @return a new stream that skips the specified range of the original stream
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if startInclusive is negative or endExclusive &lt; startInclusive.
+     * @throws IllegalArgumentException if {@code startInclusive} is negative or {@code endExclusive} &lt; {@code startInclusive}.
      * @see #skip(long)
      * @see #limit(long)
      */
@@ -6140,7 +6330,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * This is an intermediate operation that filters out {@code null} values.
      *
      * <p>This operation is sequential only and cannot be parallelized, even in parallel streams.
-     * It is equivalent to filter(Objects::nonNull) but may be more efficient.
+     * It is equivalent to {@code filter(Objects::nonNull)}, except that on a parallel stream the null check runs
+     * sequentially and the parallel settings are restored for the downstream operations.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6181,7 +6372,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param n the number of elements from the end of the stream to skip. Must be non-negative.
      * @return a new stream that excludes the last n elements of the original stream
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if n is negative.
+     * @throws IllegalArgumentException if {@code n} is negative.
      * @see #takeLast(int)
      * @see #skip(long)
      */
@@ -6198,6 +6389,11 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * {@code n} elements; array-backed streams may access the suffix directly. A zero limit does not
      * traverse the source. The stream is closed after a terminal operation completes.
      *
+     * <p>For positive {@code n}, an iterator-backed stream reads all its elements when the returned stream is first
+     * traversed and is closed at that point, before the returned stream returns its first element, as by
+     * {@link #sorted()}. If that read fails, this stream is not closed then: a retried traversal resumes the read, and
+     * closing the returned stream closes this stream.
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Stream.of(1, 2, 3, 4, 5)
@@ -6210,7 +6406,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param n the number of elements from the end of the stream to include. Must be non-negative.
      * @return a new stream that includes the last n elements of the original stream
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if n is negative.
+     * @throws IllegalArgumentException if {@code n} is negative.
      * @deprecated Use {@link #takeLast(int)} instead
      * @see #takeLast(int)
      */
@@ -6233,6 +6429,11 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * {@code n} elements; array-backed streams may access the suffix directly. A zero limit does not
      * traverse the source. The stream is closed after a terminal operation completes.
      *
+     * <p>For positive {@code n}, an iterator-backed stream reads all its elements when the returned stream is first
+     * traversed and is closed at that point, before the returned stream returns its first element, as by
+     * {@link #sorted()}. If that read fails, this stream is not closed then: a retried traversal resumes the read, and
+     * closing the returned stream closes this stream.
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Stream.of(1, 2, 3, 4, 5)
@@ -6245,7 +6446,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param n the number of elements from the end of the stream to include. Must be non-negative.
      * @return a new stream that includes the last n elements of the original stream
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if n is negative.
+     * @throws IllegalArgumentException if {@code n} is negative.
      * @see #skipLast(int)
      * @see #limit(long)
      */
@@ -6385,6 +6586,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p>This operation is sequential only and cannot be parallelized, even in parallel streams.
      * The action is performed only once, on the first element encountered.
+     * If the stream is empty, the action is not performed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6420,6 +6622,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p>This operation is sequential only and cannot be parallelized, even in parallel streams.
      * The action is performed only once, on the last element encountered.
+     * If the stream is empty, the action is not performed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6649,7 +6852,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * This is a terminal operation that flattens and processes elements.
      *
      * <p>This operation can be parallelized if the stream supports parallel processing.
-     * The flatMapper should produce finite iterables for each element.
+     * The flatMapper should produce finite iterables for each element. A {@code null} Iterable returned by
+     * {@code flatMapper} is treated as empty: the action is not invoked for that element.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6685,7 +6889,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * This is a terminal operation that performs nested flattening and processing.
      *
      * <p>This operation can be parallelized if the stream supports parallel processing.
-     * Both flatMappers should produce finite iterables for each element.
+     * Both flatMappers should produce finite iterables for each element. A {@code null} Iterable returned by
+     * {@code flatMapper} or {@code flatMapper2} is treated as empty: the action is not invoked for it.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6733,7 +6938,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * element is paired with the order in which it happened to be processed — not with where it sat
      * in the source. A sequential stream pairs each element with its index in the current pipeline order. Use
      * {@code indexed()} (which forces sequential execution) when the position itself matters.
-     * The index is also an {@code int} and wraps silently past {@code Integer.MAX_VALUE}.
+     * The index is an {@code int}; an {@link ArithmeticException} is thrown if it exceeds {@code Integer.MAX_VALUE}.
      *
      * <p>The behavior of this operation is explicitly nondeterministic for parallel streams.
      * For parallel stream pipelines, this operation does not guarantee to respect the encounter
@@ -6755,6 +6960,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param action the action to be performed for each element
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code action} is {@code null}
+     * @throws ArithmeticException if the element index exceeds {@code Integer.MAX_VALUE}
      * @throws E if the action throws an exception
      * @see com.landawn.abacus.util.Throwables.IntObjConsumer
      */
@@ -6762,7 +6968,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     @ParallelSupported
     @TerminalOp
     public abstract <E extends Exception> void forEachIndexed(Throwables.IntObjConsumer<? super T, E> action)
-            throws IllegalStateException, IllegalArgumentException, E;
+            throws IllegalStateException, IllegalArgumentException, ArithmeticException, E;
 
     /**
      * Performs the provided action for each element of the Stream until the action sets the MutableBoolean to {@code true}.
@@ -6774,7 +6980,6 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * In parallel, other workers may have elements in flight and may continue briefly after the flag is set.
      *
      * <p>This operation can be parallelized if the stream supports parallel processing.
-     * In parallel execution, other threads may continue processing briefly after the flag is set.
      *
      * <p>The behavior of this operation is explicitly nondeterministic for parallel streams.
      * For parallel stream pipelines, this operation does not guarantee to respect the encounter
@@ -6865,7 +7070,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * // Prints: a-b, b-c, c-d
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; buffers up to two elements for pair formation.
+     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; holds at most two elements (the current pair) when sequential and a few per worker thread when parallel, so it does not buffer the stream in memory.
      *
      * @param <E> type of exception that might be thrown from the action
      * @param action a non-interfering action to perform on each adjacent pair of elements
@@ -6885,7 +7090,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * This is a terminal operation that processes element pairs with custom spacing.
      *
      * <p>This operation can be parallelized if the stream supports parallel processing.
-     * The increment determines how many positions to advance for the next pair.
+     * The increment determines how many positions to advance for the next pair; with an increment greater than 2 the
+     * elements between two pairs are skipped. The pairs are the windows of {@link #sliding(int, int) sliding(2, increment)}:
+     * if the last window holds a single element, the action is still invoked for it, with {@code null} as the missing
+     * second element.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6898,7 +7106,13 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * // Prints: a-b, c-d, e-f
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; buffers up to two elements for pair formation.
+     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; holds at most two elements (the current pair) when sequential and a few per worker thread when parallel, so it does not buffer the stream in memory.
+     *
+     * <p>A pair padded with {@code null} is the last one, and once the source has reported its end - within a pair,
+     * or in the gap skipped between two pairs ({@code increment > 2}), also through an upstream stage that passes
+     * that skip on, such as {@code mapFirst}, {@code limit} or {@code skip} - it is not asked for further elements,
+     * sequential or parallel. (An upstream stage whose own skip cannot tell where the source ended may still ask it
+     * once more.)</p>
      *
      * @param <E> type of exception that might be thrown from the action
      * @param increment the distance between the first elements of each pair. Must be positive.
@@ -6932,7 +7146,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * // Prints: 1,2,3  2,3,4  3,4,5
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; buffers up to three elements for triple formation.
+     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; holds at most three elements (the current triple) when sequential and a few per worker thread when parallel, so it does not buffer the stream in memory.
      *
      * @param <E> type of exception that might be thrown from the action
      * @param action a non-interfering action to perform on each adjacent triple of elements
@@ -6952,7 +7166,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * This is a terminal operation that processes element triples with custom spacing.
      *
      * <p>This operation can be parallelized if the stream supports parallel processing.
-     * The increment determines how many positions to advance for the next triple.
+     * The increment determines how many positions to advance for the next triple; with an increment greater than 3 the
+     * elements between two triples are skipped. The triples are the windows of
+     * {@link #sliding(int, int) sliding(3, increment)}: if the last window holds fewer than three elements, the action is
+     * still invoked for it, with {@code null} for each missing element.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6965,7 +7182,13 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * // Prints: 1,2,3  4,5,6  7,8,9
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; buffers up to three elements for triple formation.
+     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; holds at most three elements (the current triple) when sequential and a few per worker thread when parallel, so it does not buffer the stream in memory.
+     *
+     * <p>A triple padded with {@code null} is the last one, and once the source has reported its end - within a
+     * triple, or in the gap skipped between two triples ({@code increment > 3}), also through an upstream stage that
+     * passes that skip on, such as {@code mapFirst}, {@code limit} or {@code skip} - it is not asked for further
+     * elements, sequential or parallel. (An upstream stage whose own skip cannot tell where the source ended may
+     * still ask it once more.)</p>
      *
      * @param <E> type of exception that might be thrown from the action
      * @param increment the distance between the first elements of each triple. Must be positive.
@@ -7129,7 +7352,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * Optional<Integer> none = Stream.<Integer>empty().findFirst();    // returns Optional.empty()
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
      * @return an {@code Optional} containing the first element of the stream, or an empty {@code Optional} if the stream is empty
      * @throws IllegalStateException if the stream is already closed
@@ -7142,7 +7365,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @see com.landawn.abacus.util.Seq#findFirst()
      * @see <a href="#element-access-naming">element-access naming glossary</a>
      */
-    @ParallelSupported
+    @SequentialOnly
     @TerminalOp
     public Optional<T> findFirst() throws IllegalStateException, NullPointerException {
         assertNotClosed();
@@ -7170,7 +7393,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * Optional<Integer> none = Stream.<Integer>empty().findAny();  // returns Optional.empty()
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
      * @return an {@code Optional} containing the first element of the stream, or an empty {@code Optional} if the stream is empty
      * @throws IllegalStateException if the stream is already closed
@@ -7183,7 +7406,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @see com.landawn.abacus.util.Seq#findAny()
      * @see <a href="#element-access-naming">element-access naming glossary</a>
      */
-    @ParallelSupported
+    @SequentialOnly
     @TerminalOp
     public Optional<T> findAny() throws IllegalStateException, NullPointerException {
         assertNotClosed();
@@ -7798,9 +8021,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * original stream. On a parallel stream it is not: partial maps are built per worker thread and
      * merged, so the per-key lists hold an unspecified permutation.
      *
-     * <p>A {@code null} key is rejected: if {@code keyMapper} returns {@code null} for any element the
-     * operation throws {@code NullPointerException("element cannot be mapped to a null key")}.
-     * Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>{@code null} keys are permitted: the elements for which {@code keyMapper} returns {@code null} form the
+     * group of the {@code null} key.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7817,7 +8039,6 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a map containing the elements of this stream grouped by the keys produced by the keyMapper function
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code keyMapper} is {@code null}
-     * @throws NullPointerException if {@code keyMapper} returns a {@code null} key
      * @throws E if the keyMapper function throws an exception
      * @see #toMultimap(Throwables.Function)
      * @see #groupTo(Throwables.Function, Supplier)
@@ -7825,7 +8046,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     @ParallelSupported
     @TerminalOp
     public abstract <K, E extends Exception> Map<K, List<T>> groupTo(Throwables.Function<? super T, ? extends K, E> keyMapper)
-            throws IllegalStateException, IllegalArgumentException, NullPointerException, E;
+            throws IllegalStateException, IllegalArgumentException, E;
 
     /**
      * Groups the elements of this stream by a key produced by the provided keyMapper function.
@@ -7843,9 +8064,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * overload and {@link #groupTo(Throwables.Function, Throwables.Function)} and reports
      * {@code reference to groupTo is ambiguous}.
      *
-     * <p>A {@code null} key is rejected: if {@code keyMapper} returns {@code null} for any element the
-     * operation throws {@code NullPointerException("element cannot be mapped to a null key")}.
-     * Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>A {@code null} key is allowed when the map created by {@code mapFactory} permits it: the elements for
+     * which {@code keyMapper} returns {@code null} form the group of the {@code null} key. A map that cannot hold
+     * a {@code null} key (a {@code TreeMap} with natural ordering, a {@code ConcurrentHashMap}) fails with its own
+     * exception.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7864,7 +8086,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a map containing the elements of this stream grouped by the keys produced by the keyMapper function
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code keyMapper}, {@code mapFactory} is {@code null}
-     * @throws NullPointerException if {@code keyMapper} returns a {@code null} key or if {@code mapFactory} returns {@code null}
+     * @throws NullPointerException if {@code mapFactory} returns {@code null}
      * @throws E if the keyMapper function throws an exception
      * @see #toMultimap(Throwables.Function, Supplier)
      * @see #groupTo(Throwables.Function)
@@ -7885,9 +8107,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * original stream. On a parallel stream it is not: partial maps are built per worker thread and
      * merged, so the per-key lists hold an unspecified permutation.
      *
-     * <p>A {@code null} key is rejected: if {@code keyMapper} returns {@code null} for any element the
-     * operation throws {@code NullPointerException("element cannot be mapped to a null key")}.
-     * Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>{@code null} keys are permitted: the elements for which {@code keyMapper} returns {@code null} form the
+     * group of the {@code null} key.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7910,7 +8131,6 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a map containing the elements of this stream grouped by the keys produced by the keyMapper function
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code keyMapper}, {@code valueMapper} is {@code null}
-     * @throws NullPointerException if {@code keyMapper} returns a {@code null} key
      * @throws E if the keyMapper function throws an exception
      * @throws E2 if the valueMapper function throws an exception
      * @see #toMultimap(Throwables.Function, Throwables.Function)
@@ -7919,7 +8139,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     @ParallelSupported
     @TerminalOp
     public abstract <K, V, E extends Exception, E2 extends Exception> Map<K, List<V>> groupTo(Throwables.Function<? super T, ? extends K, E> keyMapper,
-            Throwables.Function<? super T, ? extends V, E2> valueMapper) throws IllegalStateException, IllegalArgumentException, NullPointerException, E, E2;
+            Throwables.Function<? super T, ? extends V, E2> valueMapper) throws IllegalStateException, IllegalArgumentException, E, E2;
 
     /**
      * Groups the elements of this stream by a key produced by the provided keyMapper function.
@@ -7933,9 +8153,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * original stream. On a parallel stream it is not: partial maps are built per worker thread and
      * merged, so the per-key lists hold an unspecified permutation.
      *
-     * <p>A {@code null} key is rejected: if {@code keyMapper} returns {@code null} for any element the
-     * operation throws {@code NullPointerException("element cannot be mapped to a null key")}.
-     * Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>A {@code null} key is allowed when the map created by {@code mapFactory} permits it: the elements for
+     * which {@code keyMapper} returns {@code null} form the group of the {@code null} key. A map that cannot hold
+     * a {@code null} key (a {@code TreeMap} with natural ordering, a {@code ConcurrentHashMap}) fails with its own
+     * exception.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7961,7 +8182,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a map containing the elements of this stream grouped by the keys produced by the keyMapper function
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code keyMapper}, {@code valueMapper}, {@code mapFactory} is {@code null}
-     * @throws NullPointerException if {@code keyMapper} returns a {@code null} key or if {@code mapFactory} returns {@code null}
+     * @throws NullPointerException if {@code mapFactory} returns {@code null}
      * @throws E if the keyMapper function throws an exception
      * @throws E2 if the valueMapper function throws an exception
      * @see #toMultimap(Throwables.Function, Throwables.Function, Supplier)
@@ -7981,10 +8202,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p>This operation can be parallelized if the stream supports parallel processing.
      * The downstream collector is applied to each group independently.
+     * Under the default {@link BaseStream.SplitStrategy#ITERATOR} split each worker thread accumulates an interleaved
+     * subset of the elements, so the downstream collector does not receive the elements of a key in encounter order:
+     * an order-sensitive downstream (for example {@code toList()}) yields an unspecified permutation.
      *
-     * <p>A {@code null} key is rejected: if {@code keyMapper} returns {@code null} for any element the
-     * operation throws {@code NullPointerException("element cannot be mapped to a null key")}.
-     * Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>{@code null} keys are permitted: the elements for which {@code keyMapper} returns {@code null} form the
+     * group of the {@code null} key.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8006,7 +8229,6 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a map containing the elements of this stream grouped by the keys produced by the keyMapper function
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code keyMapper} or {@code downstream} is {@code null}
-     * @throws NullPointerException if {@code keyMapper} returns a {@code null} key
      * @throws E if the keyMapper function throws an exception
      * @see Collectors#groupingBy(Function, Collector)
      * @see #groupTo(Throwables.Function, Collector, Supplier)
@@ -8014,7 +8236,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     @ParallelSupported
     @TerminalOp
     public abstract <K, D, E extends Exception> Map<K, D> groupTo(Throwables.Function<? super T, ? extends K, E> keyMapper,
-            final Collector<? super T, ?, D> downstream) throws IllegalStateException, IllegalArgumentException, NullPointerException, E;
+            final Collector<? super T, ?, D> downstream) throws IllegalStateException, IllegalArgumentException, E;
 
     /**
      * Groups the elements of this stream by a key produced by the provided keyMapper function.
@@ -8026,10 +8248,14 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>This operation can be parallelized if the stream supports parallel processing.
      * Non-concurrent collectors are supported; parallel execution combines per-thread partial results
      * using the collector's combiner.
+     * Under the default {@link BaseStream.SplitStrategy#ITERATOR} split each worker thread accumulates an interleaved
+     * subset of the elements, so the downstream collector does not receive the elements of a key in encounter order:
+     * an order-sensitive downstream (for example {@code toList()}) yields an unspecified permutation.
      *
-     * <p>A {@code null} key is rejected: if {@code keyMapper} returns {@code null} for any element the
-     * operation throws {@code NullPointerException("element cannot be mapped to a null key")}.
-     * Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>A {@code null} key is allowed when the map created by {@code mapFactory} permits it: the elements for
+     * which {@code keyMapper} returns {@code null} form the group of the {@code null} key. A map that cannot hold
+     * a {@code null} key (a {@code TreeMap} with natural ordering, a {@code ConcurrentHashMap}) fails with its own
+     * exception.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8050,7 +8276,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a map containing the elements of this stream grouped by the keys produced by the keyMapper function
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code keyMapper}, {@code downstream} or {@code mapFactory} is {@code null}
-     * @throws NullPointerException if {@code keyMapper} returns a {@code null} key or if {@code mapFactory} returns {@code null}
+     * @throws NullPointerException if {@code mapFactory} returns {@code null}
      * @throws E if the keyMapper function throws an exception
      * @see Collectors#groupingBy(Function, Collector, Supplier)
      */
@@ -8069,10 +8295,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>This operation can be parallelized if the stream supports parallel processing.
      * Non-concurrent collectors are supported; parallel execution combines per-thread partial results
      * using the collector's combiner.
+     * Under the default {@link BaseStream.SplitStrategy#ITERATOR} split each worker thread accumulates an interleaved
+     * subset of the elements, so the downstream collector does not receive the values of a key in encounter order:
+     * an order-sensitive downstream (for example {@code toList()}) yields an unspecified permutation.
      *
-     * <p>A {@code null} key is rejected: if {@code keyMapper} returns {@code null} for any element the
-     * operation throws {@code NullPointerException("element cannot be mapped to a null key")}.
-     * Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>{@code null} keys are permitted: the elements for which {@code keyMapper} returns {@code null} form the
+     * group of the {@code null} key.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8096,7 +8324,6 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a map containing the elements of this stream grouped by the keys produced by the keyMapper function
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code keyMapper}, {@code valueMapper} or {@code downstream} is {@code null}
-     * @throws NullPointerException if {@code keyMapper} returns a {@code null} key
      * @throws E if the keyMapper function throws an exception
      * @throws E2 if the valueMapper function throws an exception
      * @see Collectors#groupingBy(Function, Collector)
@@ -8105,7 +8332,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     @TerminalOp
     public abstract <K, V, D, E extends Exception, E2 extends Exception> Map<K, D> groupTo(Throwables.Function<? super T, ? extends K, E> keyMapper,
             Throwables.Function<? super T, ? extends V, E2> valueMapper, final Collector<? super V, ?, D> downstream)
-            throws IllegalStateException, IllegalArgumentException, NullPointerException, E, E2;
+            throws IllegalStateException, IllegalArgumentException, E, E2;
 
     /**
      * Groups the elements of this stream by a key produced by the provided keyMapper function.
@@ -8117,10 +8344,14 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>This operation can be parallelized if the stream supports parallel processing.
      * Non-concurrent collectors are supported; parallel execution combines per-thread partial results
      * using the collector's combiner.
+     * Under the default {@link BaseStream.SplitStrategy#ITERATOR} split each worker thread accumulates an interleaved
+     * subset of the elements, so the downstream collector does not receive the values of a key in encounter order:
+     * an order-sensitive downstream (for example {@code toList()}) yields an unspecified permutation.
      *
-     * <p>A {@code null} key is rejected: if {@code keyMapper} returns {@code null} for any element the
-     * operation throws {@code NullPointerException("element cannot be mapped to a null key")}.
-     * Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>A {@code null} key is allowed when the map created by {@code mapFactory} permits it: the elements for
+     * which {@code keyMapper} returns {@code null} form the group of the {@code null} key. A map that cannot hold
+     * a {@code null} key (a {@code TreeMap} with natural ordering, a {@code ConcurrentHashMap}) fails with its own
+     * exception.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8147,7 +8378,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a map containing the elements of this stream grouped by the keys produced by the keyMapper function
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code keyMapper}, {@code valueMapper}, {@code downstream} or {@code mapFactory} is {@code null}
-     * @throws NullPointerException if {@code keyMapper} returns a {@code null} key or if {@code mapFactory} returns {@code null}
+     * @throws NullPointerException if {@code mapFactory} returns {@code null}
      * @throws E if the keyMapper function throws an exception
      * @throws E2 if the valueMapper function throws an exception
      * @see Collectors#groupingBy(Function, Collector, Supplier)
@@ -8167,10 +8398,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * This is a terminal operation.
      *
      * <p>This operation can be parallelized if the stream supports parallel processing.
+     * On a sequential stream the order of elements in each list is the encounter order of the
+     * original stream. On a parallel stream it is not: partial maps are built per worker thread and
+     * merged, so the per-key lists hold an unspecified permutation.
      *
-     * <p>A {@code null} key collection is treated as empty, but a {@code null} key inside a key collection is
-     * rejected: the operation throws {@code NullPointerException("element cannot be mapped to a null key")}.
-     * Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>A {@code null} key collection is treated as empty. {@code null} keys inside a key collection are permitted:
+     * the elements whose key collection contains {@code null} form the group of the {@code null} key.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8191,13 +8424,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a Map where each key is associated with a List of elements that were mapped to it
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code flatKeyExtractor} is {@code null}
-     * @throws NullPointerException if {@code flatKeyExtractor} returns a collection containing a {@code null} key
      * @throws E Exception thrown by the key mapping function
      */
     @ParallelSupported
     @TerminalOp
     public abstract <K, E extends Exception> Map<K, List<T>> flatGroupTo(Throwables.Function<? super T, ? extends Collection<? extends K>, E> flatKeyExtractor)
-            throws IllegalStateException, IllegalArgumentException, NullPointerException, E;
+            throws IllegalStateException, IllegalArgumentException, E;
 
     /**
      * Groups the elements of the Stream into a Map according to a function that maps each element to multiple keys.
@@ -8208,10 +8440,14 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * This is a terminal operation.
      *
      * <p>This operation can be parallelized if the stream supports parallel processing.
+     * On a sequential stream the order of elements in each list is the encounter order of the
+     * original stream. On a parallel stream it is not: partial maps are built per worker thread and
+     * merged, so the per-key lists hold an unspecified permutation.
      *
-     * <p>A {@code null} key collection is treated as empty, but a {@code null} key inside a key collection is
-     * rejected: the operation throws {@code NullPointerException("element cannot be mapped to a null key")}.
-     * Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>A {@code null} key collection is treated as empty. A {@code null} key inside a key collection is allowed
+     * when the map created by {@code mapFactory} permits it: the elements whose key collection contains {@code null}
+     * form the group of the {@code null} key. A map that cannot hold a {@code null} key (a {@code TreeMap} with
+     * natural ordering, a {@code ConcurrentHashMap}) fails with its own exception.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8232,8 +8468,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a Map where each key is associated with a List of elements that were mapped to it
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code flatKeyExtractor}, {@code mapFactory} is {@code null}
-     * @throws NullPointerException if {@code flatKeyExtractor} returns a collection containing a {@code null} key or if {@code mapFactory} returns
-     *         {@code null}
+     * @throws NullPointerException if {@code mapFactory} returns {@code null}
      * @throws E Exception thrown by the key mapping function
      */
     @ParallelSupported
@@ -8251,10 +8486,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * This is a terminal operation.
      *
      * <p>This operation can be parallelized if the stream supports parallel processing.
+     * On a sequential stream the order of values in each list is the encounter order of the
+     * original stream. On a parallel stream it is not: partial maps are built per worker thread and
+     * merged, so the per-key lists hold an unspecified permutation.
      *
-     * <p>A {@code null} key collection is treated as empty, but a {@code null} key inside a key collection is
-     * rejected: the operation throws {@code NullPointerException("element cannot be mapped to a null key")}.
-     * Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>A {@code null} key collection is treated as empty. {@code null} keys inside a key collection are permitted:
+     * the elements whose key collection contains {@code null} form the group of the {@code null} key.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8279,7 +8516,6 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a Map where each key is associated with a List of values that were mapped to it
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code flatKeyExtractor}, {@code valueMapper} is {@code null}
-     * @throws NullPointerException if {@code flatKeyExtractor} returns a collection containing a {@code null} key
      * @throws E Exception thrown by the key mapping function
      * @throws E2 Exception thrown by the value mapping function
      */
@@ -8287,8 +8523,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     @TerminalOp
     public abstract <K, V, E extends Exception, E2 extends Exception> Map<K, List<V>> flatGroupTo(
             Throwables.Function<? super T, ? extends Collection<? extends K>, E> flatKeyExtractor,
-            Throwables.BiFunction<? super K, ? super T, ? extends V, E2> valueMapper)
-            throws IllegalStateException, IllegalArgumentException, NullPointerException, E, E2;
+            Throwables.BiFunction<? super K, ? super T, ? extends V, E2> valueMapper) throws IllegalStateException, IllegalArgumentException, E, E2;
 
     /**
      * Groups the elements of the Stream into a Map according to a function that maps each element to multiple keys.
@@ -8300,10 +8535,14 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * This is a terminal operation.
      *
      * <p>This operation can be parallelized if the stream supports parallel processing.
+     * On a sequential stream the order of values in each list is the encounter order of the
+     * original stream. On a parallel stream it is not: partial maps are built per worker thread and
+     * merged, so the per-key lists hold an unspecified permutation.
      *
-     * <p>A {@code null} key collection is treated as empty, but a {@code null} key inside a key collection is
-     * rejected: the operation throws {@code NullPointerException("element cannot be mapped to a null key")}.
-     * Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>A {@code null} key collection is treated as empty. A {@code null} key inside a key collection is allowed
+     * when the map created by {@code mapFactory} permits it: the elements whose key collection contains {@code null}
+     * form the group of the {@code null} key. A map that cannot hold a {@code null} key (a {@code TreeMap} with
+     * natural ordering, a {@code ConcurrentHashMap}) fails with its own exception.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8331,8 +8570,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a Map where each key is associated with a List of values that were mapped to it
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code flatKeyExtractor}, {@code valueMapper}, {@code mapFactory} is {@code null}
-     * @throws NullPointerException if {@code flatKeyExtractor} returns a collection containing a {@code null} key or if {@code mapFactory} returns
-     *         {@code null}
+     * @throws NullPointerException if {@code mapFactory} returns {@code null}
      * @throws E Exception thrown by the key mapping function
      * @throws E2 Exception thrown by the value mapping function
      */
@@ -8353,10 +8591,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>This operation can be parallelized if the stream supports parallel processing.
      * The downstream collector need not be concurrent; parallel execution combines per-thread partial
      * results using its combiner.
+     * Under the default {@link BaseStream.SplitStrategy#ITERATOR} split each worker thread accumulates an interleaved
+     * subset of the elements, so the downstream collector does not receive the elements of a key in encounter order:
+     * an order-sensitive downstream (for example {@code toList()}) yields an unspecified permutation.
      *
-     * <p>A {@code null} key collection is treated as empty, but a {@code null} key inside a key collection is
-     * rejected: the operation throws {@code NullPointerException("element cannot be mapped to a null key")}.
-     * Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>A {@code null} key collection is treated as empty. {@code null} keys inside a key collection are permitted:
+     * the elements whose key collection contains {@code null} form the group of the {@code null} key.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8376,13 +8616,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a Map where each key is associated with the result of the downstream collector
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code flatKeyExtractor}, {@code downstream} is {@code null}
-     * @throws NullPointerException if {@code flatKeyExtractor} returns a collection containing a {@code null} key
      * @throws E Exception thrown by the key mapping function
      */
     @ParallelSupported
     @TerminalOp
     public abstract <K, D, E extends Exception> Map<K, D> flatGroupTo(Throwables.Function<? super T, ? extends Collection<? extends K>, E> flatKeyExtractor,
-            Collector<? super T, ?, D> downstream) throws IllegalStateException, IllegalArgumentException, NullPointerException, E;
+            Collector<? super T, ?, D> downstream) throws IllegalStateException, IllegalArgumentException, E;
 
     /**
      * Groups the elements of the Stream into a Map according to a function that maps each element to multiple keys.
@@ -8395,10 +8634,14 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>This operation can be parallelized if the stream supports parallel processing.
      * The downstream collector need not be concurrent; parallel execution combines per-thread partial
      * results using its combiner.
+     * Under the default {@link BaseStream.SplitStrategy#ITERATOR} split each worker thread accumulates an interleaved
+     * subset of the elements, so the downstream collector does not receive the elements of a key in encounter order:
+     * an order-sensitive downstream (for example {@code toList()}) yields an unspecified permutation.
      *
-     * <p>A {@code null} key collection is treated as empty, but a {@code null} key inside a key collection is
-     * rejected: the operation throws {@code NullPointerException("element cannot be mapped to a null key")}.
-     * Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>A {@code null} key collection is treated as empty. A {@code null} key inside a key collection is allowed
+     * when the map created by {@code mapFactory} permits it: the elements whose key collection contains {@code null}
+     * form the group of the {@code null} key. A map that cannot hold a {@code null} key (a {@code TreeMap} with
+     * natural ordering, a {@code ConcurrentHashMap}) fails with its own exception.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8422,8 +8665,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a Map where each key is associated with the result of the downstream collector
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code flatKeyExtractor}, {@code downstream}, {@code mapFactory} is {@code null}
-     * @throws NullPointerException if {@code flatKeyExtractor} returns a collection containing a {@code null} key or if {@code mapFactory} returns
-     *         {@code null}
+     * @throws NullPointerException if {@code mapFactory} returns {@code null}
      * @throws E Exception thrown by the key mapping function
      */
     @ParallelSupported
@@ -8446,9 +8688,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * key in encounter order: an order-sensitive downstream (for example {@code toList()}) yields an unspecified
      * permutation.
      *
-     * <p>A {@code null} key collection is treated as empty, but a {@code null} key inside a key collection is
-     * rejected: the operation throws {@code NullPointerException("element cannot be mapped to a null key")}.
-     * Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>A {@code null} key collection is treated as empty. {@code null} keys inside a key collection are permitted:
+     * the elements whose key collection contains {@code null} form the group of the {@code null} key.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8476,7 +8717,6 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a Map where each key is associated with the result of applying the downstream collector to the values mapped to it
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code flatKeyExtractor}, {@code valueMapper}, {@code downstream} is {@code null}
-     * @throws NullPointerException if {@code flatKeyExtractor} returns a collection containing a {@code null} key
      * @throws E Exception thrown by the key mapping function
      * @throws E2 Exception thrown by the value mapping function
      */
@@ -8485,7 +8725,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     public abstract <K, V, D, E extends Exception, E2 extends Exception> Map<K, D> flatGroupTo(
             Throwables.Function<? super T, ? extends Collection<? extends K>, E> flatKeyExtractor,
             Throwables.BiFunction<? super K, ? super T, ? extends V, E2> valueMapper, Collector<? super V, ?, D> downstream)
-            throws IllegalStateException, IllegalArgumentException, NullPointerException, E, E2;
+            throws IllegalStateException, IllegalArgumentException, E, E2;
 
     /**
      * Groups the elements of the Stream into a Map according to a function that maps each element to multiple keys.
@@ -8502,9 +8742,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * key in encounter order: an order-sensitive downstream (for example {@code toList()}) yields an unspecified
      * permutation.
      *
-     * <p>A {@code null} key collection is treated as empty, but a {@code null} key inside a key collection is
-     * rejected: the operation throws {@code NullPointerException("element cannot be mapped to a null key")}.
-     * Map the missing case to a sentinel key if you need to keep those elements.
+     * <p>A {@code null} key collection is treated as empty. A {@code null} key inside a key collection is allowed
+     * when the map created by {@code mapFactory} permits it: the elements whose key collection contains {@code null}
+     * form the group of the {@code null} key. A map that cannot hold a {@code null} key (a {@code TreeMap} with
+     * natural ordering, a {@code ConcurrentHashMap}) fails with its own exception.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8532,8 +8773,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code flatKeyExtractor}, {@code valueMapper}, {@code downstream}, {@code mapFactory} is {@code
      *         null}
-     * @throws NullPointerException if {@code flatKeyExtractor} returns a collection containing a {@code null} key or if {@code mapFactory} returns
-     *         {@code null}
+     * @throws NullPointerException if {@code mapFactory} returns {@code null}
      * @throws E Exception thrown by the key mapping function
      * @throws E2 Exception thrown by the value mapping function
      */
@@ -8631,6 +8871,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * not guaranteed: partial multimaps are built per worker thread and merged, so an ordered value collection (for
      * example the {@code List} of a {@code ListMultimap}) may hold a permutation of its values.
      *
+     * <p>As in {@link #groupTo(Throwables.Function) groupTo}, a {@code null} key is not rejected: the elements that
+     * {@code keyMapper} maps to {@code null} are collected under the {@code null} key.
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Stream.of("apple", "apricot", "banana", "avocado")
@@ -8664,6 +8907,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * On a sequential stream the values of each key are added in encounter order. On a parallel stream that order is
      * not guaranteed: partial multimaps are built per worker thread and merged, so an ordered value collection (for
      * example the {@code List} of a {@code ListMultimap}) may hold a permutation of its values.
+     *
+     * <p>As in {@link #groupTo(Throwables.Function, Supplier) groupTo}, a {@code null} key is not rejected: it is
+     * passed on to the multimap created by {@code mapFactory}, which decides whether to accept it.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8704,6 +8950,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * not guaranteed: partial multimaps are built per worker thread and merged, so an ordered value collection (for
      * example the {@code List} of a {@code ListMultimap}) may hold a permutation of its values.
      *
+     * <p>As in {@link #groupTo(Throwables.Function, Throwables.Function) groupTo}, a {@code null} key is not rejected:
+     * the values of the elements that {@code keyMapper} maps to {@code null} are collected under the {@code null} key.
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Stream.of("apple", "apricot", "banana")
@@ -8742,6 +8991,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * On a sequential stream the values of each key are added in encounter order. On a parallel stream that order is
      * not guaranteed: partial multimaps are built per worker thread and merged, so an ordered value collection (for
      * example the {@code List} of a {@code ListMultimap}) may hold a permutation of its values.
+     *
+     * <p>As in {@link #groupTo(Throwables.Function, Throwables.Function, Supplier) groupTo}, a {@code null} key is not
+     * rejected: it is passed on to the multimap created by {@code mapFactory}, which decides whether to accept it.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8994,8 +9246,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p><b>{@code identity} must be a true identity for {@code accumulator}</b>, i.e.
      * {@code accumulator.apply(identity, t)} must equal {@code t} for every {@code t}. On a parallel
      * stream each worker seeds its own partial result with {@code identity}, so a non-identity seed is
-     * folded in <i>once per thread</i> rather than once overall: {@code reduce(10, Integer::sum)} over
-     * 4000 ones returns 4040 on a 4-thread stream, not 4010. For the same reason {@code identity} must
+     * folded in <i>once per worker that receives elements</i> rather than once overall: {@code reduce(10, Integer::sum)}
+     * over 4000 ones on a 4-thread stream typically returns 4040 (anything from 4010 to 4040, depending on how many
+     * workers took elements), not 4010. For the same reason {@code identity} must
      * not be a shared mutable object &mdash; every worker would accumulate into the same instance.
      *
      * <p><b>Usage Examples:</b></p>
@@ -9038,7 +9291,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p><b>{@code identity} must be a true identity for {@code combiner}</b>, i.e.
      * {@code combiner.apply(identity, u)} must equal {@code u} for every {@code u}. On a parallel
      * stream each worker seeds its own partial result with {@code identity}, so a non-identity seed is
-     * folded in <i>once per thread</i> rather than once overall. For the same reason {@code identity}
+     * folded in <i>once per worker that receives elements</i> rather than once overall. For the same reason {@code identity}
      * must not be a shared mutable object &mdash; every worker would accumulate into the same instance.
      * Use {@link #collect(Supplier, BiConsumer, BiConsumer)} for a mutable container.
      *
@@ -9140,7 +9393,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; memory use is determined by the supplied result container or collector.
      *
-     * @param <R> The type of the result. It must be  {@code Collection/Map/StringBuilder/Multiset/Multimap/BooleanList/IntList/.../DoubleList}.
+     * @param <R> The type of the result. It must be {@code Collection/Map/StringBuilder/Multiset/Multimap/BooleanList/IntList/.../DoubleList}.
      * @param supplier a function that creates a new result container. For a parallel execution, this function may be called multiple times and must return a fresh value each time.
      * @param accumulator an associative, non-interfering, stateless function for incorporating an additional element into a result.
      * @return the result of the reduction
@@ -9217,16 +9470,16 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param <R> The type of the intermediate result produced by the Collector.
      * @param <RR> The type of the final result after applying the function.
      * @param <E> The type of exception that may be thrown by {@code function}.
-     * @param downstream the Collector to perform the reduction operation on the elements of this stream.
+     * @param collector the Collector to perform the reduction operation on the elements of this stream.
      * @param function the function to apply to the result of the collection.
      * @return the final result after applying the function to the collected elements.
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if any of {@code downstream}, {@code function} is {@code null}
+     * @throws IllegalArgumentException if any of {@code collector}, {@code function} is {@code null}
      * @throws E if {@code function} throws while processing the collected result
      */
     @ParallelSupported
     @TerminalOp
-    public abstract <R, RR, E extends Exception> RR collectThenApply(Collector<? super T, ?, R> downstream,
+    public abstract <R, RR, E extends Exception> RR collectThenApply(Collector<? super T, ?, R> collector,
             Throwables.Function<? super R, ? extends RR, E> function) throws IllegalStateException, IllegalArgumentException, E;
 
     /**
@@ -9250,15 +9503,15 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * @param <R> The type of the intermediate result produced by the Collector.
      * @param <E> The type of exception that may be thrown by {@code consumer}.
-     * @param downstream the Collector to perform the reduction operation on the elements of this stream.
+     * @param collector the Collector to perform the reduction operation on the elements of this stream.
      * @param consumer the consumer to apply to the result of the collection.
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if any of {@code downstream}, {@code consumer} is {@code null}
+     * @throws IllegalArgumentException if any of {@code collector}, {@code consumer} is {@code null}
      * @throws E if {@code consumer} throws while processing the collected result
      */
     @ParallelSupported
     @TerminalOp
-    public abstract <R, E extends Exception> void collectThenAccept(Collector<? super T, ?, R> downstream, Throwables.Consumer<? super R, E> consumer)
+    public abstract <R, E extends Exception> void collectThenAccept(Collector<? super T, ?, R> collector, Throwables.Consumer<? super R, E> consumer)
             throws IllegalStateException, IllegalArgumentException, E;
 
     /**
@@ -9390,12 +9643,13 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return the result produced by applying the function to the collection of elements.
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code supplier}, {@code function} is {@code null}
+     * @throws NullPointerException if {@code supplier} returns {@code null} (checked before any element is added, so an empty stream is rejected too)
      * @throws E if {@code function} throws while processing the collected result
      */
     @SequentialOnly
     @TerminalOp
     public abstract <R, C extends Collection<T>, E extends Exception> R toCollectionThenApply(Supplier<? extends C> supplier,
-            Throwables.Function<? super C, ? extends R, E> function) throws IllegalStateException, IllegalArgumentException, E;
+            Throwables.Function<? super C, ? extends R, E> function) throws IllegalStateException, IllegalArgumentException, NullPointerException, E;
 
     /**
      * Applies the provided consumer to a collection of elements collected from this stream.
@@ -9417,12 +9671,13 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param consumer the consumer to apply to the collection of elements.
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code supplier}, {@code consumer} is {@code null}
+     * @throws NullPointerException if {@code supplier} returns {@code null} (checked before any element is added, so an empty stream is rejected too)
      * @throws E if {@code consumer} throws while processing the collected result
      */
     @SequentialOnly
     @TerminalOp
     public abstract <C extends Collection<T>, E extends Exception> void toCollectionThenAccept(Supplier<? extends C> supplier,
-            Throwables.Consumer<? super C, E> consumer) throws IllegalStateException, IllegalArgumentException, E;
+            Throwables.Consumer<? super C, E> consumer) throws IllegalStateException, IllegalArgumentException, NullPointerException, E;
 
     /**
      * Returns an <i>Optional</i> describing the minimum element of this stream according to the provided comparator.
@@ -9440,6 +9695,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .min(Comparator.comparing(String::length));   // returns Optional.empty()
      * }</pre>
      *
+     * <p>If several elements are minimal (compare as equal), the first of them in encounter order is returned on a
+     * sequential stream, as {@link java.util.stream.Stream#min(Comparator)} and {@code Collections.min} do; on a
+     * parallel stream, which of them is returned is unspecified.
+     *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
      * @param comparator the comparator to compare elements of this stream.
@@ -9454,7 +9713,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
     /**
      * Returns an <i>Optional</i> describing the minimum element of this stream according to the natural order of the keys produced by the provided keyMapper function.
-     * Elements with {@code null} keys are considered larger than elements with {@code non-null} keys and are selected as the minimum only when all extracted keys are {@code null}.
+     * Elements with {@code null} keys are considered larger than elements with non-{@code null} keys and are selected as the minimum only when all extracted keys are {@code null}.
      * This is a terminal operation.
      *
      * <p>This operation can be parallelized if the stream supports parallel processing.
@@ -9466,10 +9725,14 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .get();   // returns "apple"
      * }</pre>
      *
-     * <p>{@code keyMapper} is applied to <i>every</i> element, {@code null} ones included, so it must
-     * tolerate {@code null} whenever the stream may contain one. {@code minBy(Person::getAge)} over a
-     * stream holding a {@code null} element throws a {@link NullPointerException} from the extractor
-     * itself, even when that {@code null} element is not the minimum.</p>
+     * <p>If several elements are minimal (compare as equal), the first of them in encounter order is returned on a
+     * sequential stream; on a parallel stream, which of them is returned is unspecified.
+     *
+     * <p>{@code keyMapper} is applied to <i>every</i> element of a stream with two or more elements, {@code null}
+     * ones included, so it must tolerate {@code null} whenever the stream may contain one. {@code minBy(Person::getAge)}
+     * over a stream holding a {@code null} element throws a {@link NullPointerException} from the extractor
+     * itself, even when that {@code null} element is not the minimum. On a sequential stream each element's key is
+     * extracted once; a parallel stream may extract a key once per comparison.</p>
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
@@ -9488,9 +9751,13 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
         checkArgNotNull(keyMapper, cs.keyMapper);
 
-        final Comparator<? super T> comparator = Comparators.nullsLastBy(keyMapper);
+        if (isParallel()) {
+            final Comparator<? super T> comparator = Comparators.nullsLastBy(keyMapper);
 
-        return min(comparator);
+            return min(comparator);
+        }
+
+        return minOrMaxBySequentially(keyMapper, false);
     }
 
     /**
@@ -9552,7 +9819,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
     /**
      * Returns an <i>Optional</i> describing the maximum element of this stream according to the natural order of the keys produced by the provided keyMapper function.
-     * Elements with {@code null} keys are considered smaller than elements with {@code non-null} keys and are selected as the maximum only when all extracted keys are {@code null}.
+     * Elements with {@code null} keys are considered smaller than elements with non-{@code null} keys and are selected as the maximum only when all extracted keys are {@code null}.
      * This is a terminal operation.
      *
      * <p>This operation can be parallelized if the stream supports parallel processing.
@@ -9568,10 +9835,11 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * sequential stream, as {@link java.util.stream.Stream#max(Comparator)} and {@code Collections.max} do; on a
      * parallel stream, which of them is returned is unspecified.
      *
-     * <p>{@code keyMapper} is applied to <i>every</i> element, {@code null} ones included, so it must
-     * tolerate {@code null} whenever the stream may contain one. {@code maxBy(Person::getAge)} over a
-     * stream holding a {@code null} element throws a {@link NullPointerException} from the extractor
-     * itself, even when that {@code null} element is not the maximum.</p>
+     * <p>{@code keyMapper} is applied to <i>every</i> element of a stream with two or more elements, {@code null}
+     * ones included, so it must tolerate {@code null} whenever the stream may contain one. {@code maxBy(Person::getAge)}
+     * over a stream holding a {@code null} element throws a {@link NullPointerException} from the extractor
+     * itself, even when that {@code null} element is not the maximum. On a sequential stream each element's key is
+     * extracted once; a parallel stream may extract a key once per comparison.</p>
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
@@ -9590,9 +9858,74 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
         checkArgNotNull(keyMapper, cs.keyMapper);
 
-        final Comparator<? super T> comparator = Comparators.nullsFirstBy(keyMapper);
+        if (isParallel()) {
+            final Comparator<? super T> comparator = Comparators.nullsFirstBy(keyMapper);
 
-        return max(comparator);
+            return max(comparator);
+        }
+
+        return minOrMaxBySequentially(keyMapper, true);
+    }
+
+    /**
+     * Sequential {@link #minBy(Function)} / {@link #maxBy(Function)}: one pass that keeps the current candidate's key.
+     *
+     * <p>deep review 2026-11-27 G02: {@code min(Comparators.nullsLastBy(keyMapper))} extracted two keys per comparison
+     * (about {@code 2 * (n - 1)} {@code keyMapper} calls); this loop extracts each key once, as {@code Seq.minBy}/{@code
+     * Seq.maxBy} do. The result is unchanged: {@code null} keys are largest for min and smallest for max, ties resolve to
+     * the first element, the first comparison extracts the later element's key before the candidate's (as the
+     * comparator did), and a single-element stream does not call {@code keyMapper}.
+     */
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private Optional<T> minOrMaxBySequentially(final Function<? super T, ? extends Comparable> keyMapper, final boolean isMax) {
+        try {
+            final ObjIteratorEx<T> iter = iteratorEx();
+
+            if (!iter.hasNext()) {
+                return Optional.empty();
+            }
+
+            T candidate = iter.next();
+
+            if (iter.hasNext()) {
+                // Not a conditional expression: ECJ mistranslates the generic calls in "isMax ? nullsFirst() : nullsLast()"
+                // ("Inappropriate operand stack size", as reported for Seq.minOrMaxBy).
+                final Comparator<Comparable> keyCmp;
+
+                if (isMax) {
+                    keyCmp = Comparators.nullsFirst();
+                } else {
+                    keyCmp = Comparators.nullsLast();
+                }
+                Comparable candidateKey = null;
+                boolean candidateKeyExtracted = false;
+
+                do {
+                    final T next = iter.next();
+                    final Comparable nextKey = keyMapper.apply(next);
+
+                    if (!candidateKeyExtracted) {
+                        candidateKey = keyMapper.apply(candidate);
+                        candidateKeyExtracted = true;
+                    }
+
+                    final int cmp = keyCmp.compare(nextKey, candidateKey);
+
+                    // A strictly better key replaces the candidate (cmp > 0 for max, cmp < 0 for min): ties keep the first.
+                    if (cmp != 0 && (cmp > 0) == isMax) {
+                        candidate = next;
+                        candidateKey = nextKey;
+                    }
+                } while (iter.hasNext());
+            }
+
+            return Optional.of(candidate);
+        } catch (final Throwable e) {
+            closeAfterFailure(e);
+            throw e;
+        } finally {
+            close();
+        }
     }
 
     /**
@@ -9834,7 +10167,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * All elements will be loaded into memory and sorted if not yet.
      * The returned map contains the percentile values as keys and the corresponding elements as values.
      *
-     * <p>This is a terminal operation and can only be processed sequentially.
+     * <p>This is a terminal operation; the elements are sorted in parallel when the stream is parallel.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9843,16 +10176,16 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .get();   // returns map keyed by the Percentage constants (0.0001% .. 99.9999%)
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; buffers all elements in memory.
+     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported} (sorts in parallel when the stream is parallel); buffers all elements in memory.
      *
      * @param comparator a comparator to determine the order of the elements.
      * @return an {@code Optional} containing a Map where the keys are the percentiles and the values are the corresponding elements.
      *         If the stream is empty, an empty {@code Optional} is returned.
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code comparator} is {@code null}
-     * @see N#percentilesOfSorted(int[])
+     * @see N#percentilesOfSorted(Object[])
      */
-    @SequentialOnly
+    @ParallelSupported
     @TerminalOp
     public abstract Optional<Map<Percentage, T>> percentiles(Comparator<? super T> comparator) throws IllegalStateException, IllegalArgumentException;
 
@@ -9885,10 +10218,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     /**
      * Generates all possible combinations of the elements in this stream.
      * This is an intermediate operation and can only be processed sequentially.
-     * The operation is stateful. Without repetition, iterator-backed input is materialized during this call and
+     * The operation is stateful. Iterator-backed input is materialized during this call and
      * this stream is closed only when the returned stream is closed (not during this call); array-backed input may
-     * be accessed directly. With repetition, input is materialized on first traversal. Results are generated from
-     * the retained input.
+     * be accessed directly. Results are generated from the retained input.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9918,10 +10250,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     /**
      * Generates all possible combinations of the elements in this stream of the specified length.
      * This is an intermediate operation and can only be processed sequentially.
-     * The operation is stateful. Without repetition, iterator-backed input is materialized during this call and
+     * The operation is stateful. Iterator-backed input is materialized during this call and
      * this stream is closed only when the returned stream is closed (not during this call); array-backed input may
-     * be accessed directly. With repetition, input is materialized on first traversal. Results are generated from
-     * the retained input.
+     * be accessed directly. Results are generated from the retained input.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9993,7 +10324,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
     /**
      * Generates all permutations of the elements in the stream.
-     * This operation runs sequentially and materializes and closes this stream during the call.
+     * This operation runs sequentially and materializes the elements of this stream during the call; the close
+     * handlers of this stream run when the returned stream is closed.
      * The returned stream generates permutations from that retained input.
      * As a result, for infinite input streams, this operation may never complete.
      *
@@ -10020,9 +10352,11 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     public abstract Stream<List<T>> permutations() throws IllegalStateException;
 
     /**
-     * Generates all ordered permutations of the elements in the stream.
+     * Generates all ordered permutations of the elements in the stream according to their natural order
+     * (with {@code null} elements ordered first).
      *
-     * This operation runs sequentially and materializes and closes this stream during the call.
+     * <p>This operation runs sequentially and materializes the elements of this stream during the call; the close
+     * handlers of this stream run when the returned stream is closed.
      * The returned stream generates permutations from that retained input.
      * As a result, for infinite input streams, this operation may never complete.
      *
@@ -10042,6 +10376,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * @return a new Stream consisting of all the ordered permutations of the elements in the original Stream.
      * @throws IllegalStateException if the stream is already closed
+     * @throws ClassCastException if the non-null elements are not mutually {@link Comparable}
      * @see Iterables#orderedPermutations(Collection)
      */
     @SequentialOnly
@@ -10051,7 +10386,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     /**
      * Generates all ordered permutations of the elements in the stream, according to the specified comparator.
      *
-     * This operation runs sequentially and materializes and closes this stream during the call.
+     * <p>This operation runs sequentially and materializes the elements of this stream during the call; the close
+     * handlers of this stream run when the returned stream is closed.
      * The returned stream generates permutations from that retained input.
      * As a result, for infinite input streams, this operation may never complete.
      *
@@ -10087,7 +10423,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * The Cartesian product is a mathematical operation that returns a set from multiple sets.
      * Each member of the Cartesian product is an ordered tuple consisting of one member from each of the given sets.
      *
-     * This operation runs sequentially and materializes and closes this stream during the call.
+     * <p>This operation runs sequentially and materializes the elements of this stream during the call; the close
+     * handlers of this stream run when the returned stream is closed.
      * The supplied collections are copied when the returned stream is first traversed; tuples are generated on demand.
      * As a result, for infinite input streams, this operation may never complete.
      *
@@ -10113,9 +10450,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p>Traversing the returned stream throws {@link IllegalArgumentException} if the Cartesian product exceeds {@code Integer.MAX_VALUE} tuples.</p>
      *
-     * <p>A {@code null} (or empty) collection among {@code cs} is an empty factor, so the whole product is empty.</p>
+     * <p>A {@code null} (or empty) collection among {@code cs} is an empty factor, so the whole product is empty.
+     * A {@code null} or empty {@code cs} array itself adds no factor: each element of this stream becomes a one-element
+     * tuple ({@code [1], [2], [3]} for the stream above), whereas {@link #cartesianProduct(Collection)} rejects a
+     * {@code null} collection of collections.</p>
      *
-     * @param cs the collections to generate the Cartesian product from.
+     * @param cs the collections to generate the Cartesian product from; {@code null} is treated as an empty array.
      * @return a new Stream consisting of all the ordered tuples in the Cartesian product of the elements in this stream and the specified collections.
      * @throws IllegalStateException if the stream is already closed
      * @see #cartesianProduct(Collection)
@@ -10135,7 +10475,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * The Cartesian product is a mathematical operation that returns a set from multiple sets.
      * Each member of the Cartesian product is an ordered tuple consisting of one member from each of the given sets.
      *
-     * This operation runs sequentially and materializes and closes this stream during the call.
+     * <p>This operation runs sequentially and materializes the elements of this stream during the call; the close
+     * handlers of this stream run when the returned stream is closed.
      * The supplied collections are copied when the returned stream is first traversed; tuples are generated on demand.
      * As a result, for infinite input streams, this operation may never complete.
      *
@@ -10177,10 +10518,11 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * Generates a rollup of the elements in the stream.
      * A rollup is a form of data summarization that aggregates data by ascending levels of hierarchy.
      *
-     * This operation is only applicable to sequential streams. The operation is stateful and may need to process the entire input
+     * <p>This operation always runs sequentially, even on a parallel stream. The operation is stateful and may need to process the entire input
      * before producing a result. For example, one cannot generate a rollup until one has seen all elements.
      * As a result, for infinite input streams, this operation may never complete.
      * The operation is terminal-operation-triggered, meaning it consumes the entire upstream before emitting any result.
+     * The emitted lists are unmodifiable prefix views of one snapshot of the elements; no list is copied per prefix.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -10237,7 +10579,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * @param <U> the type of elements in the collection and the type of mapped stream elements
      * @param mapper a function that transforms stream elements into a form that can be compared with collection elements.
-     * @param c the collection to find common elements with.
+     * @param c the collection to find common elements with; a {@code null} collection is treated as empty
      * @return a new Stream containing elements whose mapped values are present in the collection
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
@@ -10282,7 +10624,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * @param <U> the type of the values being compared
      * @param mapper a function that transforms stream elements into values for comparison.
-     * @param c the collection of values to exclude from the stream.
+     * @param c the collection of values to exclude from the stream; a {@code null} collection is treated as empty
      * @return a new stream containing elements whose mapped values have more occurrences in this stream than in the collection
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
@@ -10309,8 +10651,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @param a the elements to prepend to the stream
-     * @return a new stream with the specified elements prepended
+     * @param a the elements to prepend to the stream; {@code null} or empty prepends nothing
+     * @return a stream with the specified elements prepended, or this stream itself if {@code a} is {@code null} or empty
      * @throws IllegalStateException if the stream is already closed
      */
     @SequentialOnly
@@ -10335,8 +10677,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @param c the collection of elements to prepend to the stream.
-     * @return a new stream with the specified collection of elements prepended
+     * @param c the collection of elements to prepend to the stream; {@code null} is treated as an empty collection.
+     * @return a stream with the specified collection of elements prepended, or this stream itself if {@code c} is {@code null} or empty
      * @throws IllegalStateException if the stream is already closed
      */
     @SequentialOnly
@@ -10356,8 +10698,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @param a the elements to append to the stream
-     * @return a new stream with the specified elements appended
+     * @param a the elements to append to the stream; {@code null} or empty appends nothing
+     * @return a stream with the specified elements appended, or this stream itself if {@code a} is {@code null} or empty
      * @throws IllegalStateException if the stream is already closed
      */
     @SequentialOnly
@@ -10382,8 +10724,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @param c the collection of elements to append to the stream.
-     * @return a new stream with the specified collection of elements appended
+     * @param c the collection of elements to append to the stream; {@code null} is treated as an empty collection.
+     * @return a stream with the specified collection of elements appended, or this stream itself if {@code c} is {@code null} or empty
      * @throws IllegalStateException if the stream is already closed
      */
     @SequentialOnly
@@ -10407,7 +10749,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @param a the elements to append to the stream
+     * @param a the elements to append to the stream if it is empty; {@code null} or empty appends nothing
      * @return a stream containing the specified elements if this stream is empty, otherwise this stream's elements
      * @throws IllegalStateException if the stream is already closed
      */
@@ -10437,7 +10779,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @param c the collection of elements to append to the stream.
+     * @param c the collection of elements to append to the stream if it is empty; {@code null} is treated as an empty collection.
      * @return a stream containing the specified collection if this stream is empty, otherwise this stream's elements
      * @throws IllegalStateException if the stream is already closed
      */
@@ -10538,11 +10880,13 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; buffers up to {@code bufferSize} elements.
      *
-     * @param bufferSize the maximum number of elements buffered ahead of the consumer. Must be positive. A large value (even
-     *                   {@code Integer.MAX_VALUE}) is allowed: the buffer storage is not allocated up front.
+     * @param bufferSize the maximum number of elements buffered ahead of the consumer. Must be positive. Unless the stream
+     *                   is array-backed, a bound of up to 65,536 is allocated in full (a queue with that many slots) when
+     *                   this method is called; a larger bound is only a limit, so a very large value (even
+     *                   {@code Integer.MAX_VALUE}) is allowed and does not reserve memory for that many elements.
      * @return a new Stream&lt;T&gt; that is buffered
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if bufferSize is non-positive.
+     * @throws IllegalArgumentException if {@code bufferSize} is not positive.
      */
     @SequentialOnly
     @IntermediateOp
@@ -10573,7 +10917,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param queueToBuffer the queue to be used for buffering the Stream. It must be empty.
      * @return a new Stream&lt;T&gt; that is buffered
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if queueToBuffer is null or not empty.
+     * @throws IllegalArgumentException if {@code queueToBuffer} is {@code null} or not empty.
      */
     @SequentialOnly
     @IntermediateOp
@@ -10602,6 +10946,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a new Stream that is the result of merging the current Stream with the given Collection
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      */
     @SequentialOnly
     @IntermediateOp
@@ -10631,6 +10976,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a new Stream that is the result of merging the current Stream with the given Stream
      * @throws IllegalStateException if this stream or {@code b} is already closed
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      */
     @SequentialOnly
     @IntermediateOp
@@ -10657,7 +11003,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * @param <T2> the type of elements in the given Collection
      * @param <R> the type of elements in the resulting Stream
-     * @param b the Collection to be combined with the current Stream.
+     * @param b the Collection to be combined with the current Stream. {@code null} is treated as an empty collection.
      * @param zipFunction a BiFunction that determines the combination of elements in the combined Stream.
      * @return a new Stream that is the result of combining the current Stream with the given Collection
      * @throws IllegalStateException if the stream is already closed
@@ -10692,7 +11038,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * @param <T2> the type of elements in the given Collection
      * @param <R> the type of elements in the resulting Stream
-     * @param b the Collection to be combined with the current Stream.
+     * @param b the Collection to be combined with the current Stream. {@code null} is treated as an empty collection.
      * @param valueForNoneA the default value to use for the current Stream when it runs out of elements
      * @param valueForNoneB the default value to use for the Collection when it runs out of elements
      * @param zipFunction a BiFunction that determines the combination of elements in the combined Stream.
@@ -10728,8 +11074,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param <T2> the type of elements in the first given Collection
      * @param <T3> the type of elements in the second given Collection
      * @param <R> the type of elements in the resulting Stream
-     * @param b the first Collection to be combined with the current Stream.
-     * @param c the second Collection to be combined with the current Stream.
+     * @param b the first Collection to be combined with the current Stream. {@code null} is treated as an empty collection.
+     * @param c the second Collection to be combined with the current Stream. {@code null} is treated as an empty collection.
      * @param zipFunction a TriFunction that determines the combination of elements in the combined Stream.
      * @return a new Stream that is the result of combining the current Stream with the given Collections
      * @throws IllegalStateException if the stream is already closed
@@ -10766,8 +11112,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param <T2> the type of elements in the first given Collection
      * @param <T3> the type of elements in the second given Collection
      * @param <R> the type of elements in the resulting Stream
-     * @param b the first Collection to be combined with the current Stream.
-     * @param c the second Collection to be combined with the current Stream.
+     * @param b the first Collection to be combined with the current Stream. {@code null} is treated as an empty collection.
+     * @param c the second Collection to be combined with the current Stream. {@code null} is treated as an empty collection.
      * @param valueForNoneA the default value to use for the current Stream when it runs out of elements
      * @param valueForNoneB the default value to use for the first Collection when it runs out of elements
      * @param valueForNoneC the default value to use for the second Collection when it runs out of elements
@@ -10983,7 +11329,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * {@link IllegalArgumentException}. Opening or writing the file, flushing buffered content, or closing
      * the owned file writer can throw {@link UncheckedIOException} during consumption or stream closure.</p>
      *
-     * @param toLine the function to convert each element to a string.
+     * @param toLine the function to convert each element to a string; a {@code null} result is written as {@code "null"}.
      * @param output the file to save each element to.
      * @return a new stream with the same elements as this stream; writing occurs as a side effect when elements are pulled
      * @throws IllegalStateException if the stream is already closed
@@ -11023,7 +11369,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p>Consuming or closing the returned stream can throw {@link UncheckedIOException} if writing an element or flushing the output fails.</p>
      *
-     * @param toLine the function to convert each element to a string.
+     * @param toLine the function to convert each element to a string; a {@code null} result is written as {@code "null"}.
      * @param output the output stream to save each element to.
      * @return a new stream with the same elements as this stream; writing occurs as a side effect when elements are pulled
      * @throws IllegalStateException if the stream is already closed
@@ -11063,7 +11409,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p>Consuming or closing the returned stream can throw {@link UncheckedIOException} if writing an element or flushing the output fails.</p>
      *
-     * @param toLine the function to convert each element to a string.
+     * @param toLine the function to convert each element to a string; a {@code null} result is written as {@code "null"}.
      * @param output the writer to save each element to.
      * @return a new stream with the same elements as this stream; writing occurs as a side effect when elements are pulled
      * @throws IllegalStateException if the stream is already closed
@@ -11099,6 +11445,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * stream that is never traversed leaves the file untouched. At that point, a null output or a directory causes
      * {@link IllegalArgumentException}. Opening or writing the file, flushing buffered content, or closing
      * the owned file writer can throw {@link UncheckedIOException} during consumption or stream closure.</p>
+     *
+     * <p>The {@code write} callback runs while this stream holds the lock that protects the output from a concurrent
+     * {@code close()}; it must not wait for this stream (or its upstream) to be closed.
      *
      * @param write the function to write each element as a separate line to the file. The line separator is automatically added after each write.
      * @param output the file to save each element to.
@@ -11141,6 +11490,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p>Consuming or closing the returned stream can throw {@link UncheckedIOException} if writing an element or flushing the output fails.</p>
      *
+     * <p>The {@code write} callback runs while this stream holds the lock that protects the output from a concurrent
+     * {@code close()}; it must not wait for this stream (or its upstream) to be closed.
+     *
      * @param write the function to write each element as a separate line to the writer.
      * @param output the writer to save each element to.
      * @return a new stream with the same elements as this stream; writing occurs as a side effect when elements are pulled
@@ -11175,6 +11527,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
      * <p>Consuming or closing the returned stream can throw {@link UncheckedSQLException} if setting statement parameters or executing an individual statement or batch fails.</p>
+     *
+     * <p>Closing from another thread waits for the current element. The setter must therefore avoid waiting for that
+     * closer. If the setter itself calls {@code close()}, or a waiting closer is interrupted, the current element
+     * finishes before the pending batch is flushed and later close handlers run. A cleanup failure propagates
+     * from the in-flight iterator call or from a concurrent closer that runs the handlers first.
+     * An interrupted closer retains its interrupt status.</p>
      *
      * @param statement the prepared statement used to save each element.
      * @param stmtSetter the function to set each element to the prepared statement.
@@ -11217,6 +11575,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p>Consuming or closing the returned stream can throw {@link UncheckedSQLException} if setting statement parameters or executing an individual statement or batch fails.</p>
      *
+     * <p>Closing from another thread waits for the current element. The setter must therefore avoid waiting for that
+     * closer. If the setter itself calls {@code close()}, or a waiting closer is interrupted, the current element
+     * finishes before the pending batch is flushed and later close handlers run. A cleanup failure propagates
+     * from the in-flight iterator call or from a concurrent closer that runs the handlers first.
+     * An interrupted closer retains its interrupt status.</p>
+     *
      * @param statement the prepared statement used to save each element.
      * @param batchSize the number of elements to include in each batch. If less than 2, batch update won't be used.
      * @param batchIntervalInMillis the delay in milliseconds after each full batch; does not schedule partial-batch flushes
@@ -11254,6 +11618,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
      * <p>Consuming or closing the returned stream can throw {@link UncheckedSQLException} if preparing a statement, setting its parameters, or executing an individual statement or batch fails.</p>
+     *
+     * <p>Closing from another thread waits for the current element. The setter must therefore avoid waiting for that
+     * closer. If the setter itself calls {@code close()}, or a waiting closer is interrupted, the current element
+     * finishes before the pending batch is flushed and later close handlers run. A cleanup failure propagates
+     * from the in-flight iterator call or from a concurrent closer that runs the handlers first.
+     * An interrupted closer retains its interrupt status.</p>
      *
      * @param connection the connection used to save each element.
      * @param insertSQL the SQL insert script used to prepare the statement.
@@ -11297,6 +11667,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p>Consuming or closing the returned stream can throw {@link UncheckedSQLException} if preparing a statement, setting its parameters, or executing an individual statement or batch fails.</p>
      *
+     * <p>Closing from another thread waits for the current element. The setter must therefore avoid waiting for that
+     * closer. If the setter itself calls {@code close()}, or a waiting closer is interrupted, the current element
+     * finishes before the pending batch is flushed and later close handlers run. A cleanup failure propagates
+     * from the in-flight iterator call or from a concurrent closer that runs the handlers first.
+     * An interrupted closer retains its interrupt status.</p>
+     *
      * @param connection the connection used to save each element.
      * @param insertSQL the SQL insert script used to prepare the statement.
      * @param batchSize the number of elements to include in each batch. If less than 2, batch update won't be used.
@@ -11335,6 +11711,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p>Consuming or closing the returned stream can throw {@link UncheckedSQLException} if obtaining a connection, preparing a statement, setting its parameters, or executing an individual statement or batch fails.</p>
      *
+     * <p>Closing from another thread waits for the current element. The setter must therefore avoid waiting for that
+     * closer. If the setter itself calls {@code close()}, or a waiting closer is interrupted, the current element
+     * finishes before the pending batch is flushed and later close handlers run. A cleanup failure propagates
+     * from the in-flight iterator call or from a concurrent closer that runs the handlers first.
+     * An interrupted closer retains its interrupt status.</p>
+     *
      * @param dataSource the data source used to save each element.
      * @param insertSQL the SQL insert script used to prepare the statement.
      * @param stmtSetter the function to set each element to the prepared statement.
@@ -11372,6 +11754,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; the JDBC driver may retain parameters for the current batch.
      *
      * <p>Consuming or closing the returned stream can throw {@link UncheckedSQLException} if obtaining a connection, preparing a statement, setting its parameters, or executing an individual statement or batch fails.</p>
+     *
+     * <p>Closing from another thread waits for the current element. The setter must therefore avoid waiting for that
+     * closer. If the setter itself calls {@code close()}, or a waiting closer is interrupted, the current element
+     * finishes before the pending batch is flushed and later close handlers run. A cleanup failure propagates
+     * from the in-flight iterator call or from a concurrent closer that runs the handlers first.
+     * An interrupted closer retains its interrupt status.</p>
      *
      * @param dataSource the data source used to save each element.
      * @param insertSQL the SQL insert script used to prepare the statement.
@@ -11473,7 +11861,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @param toLine the function to convert each element to a string.
+     * @param toLine the function to convert each element to a string; a {@code null} result is written as {@code "null"}.
      * @param output the file to persist the stream to.
      * @return the number of elements persisted
      * @throws IllegalStateException if the stream is already closed
@@ -11508,7 +11896,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * @param header the header line to be written at the beginning of the file. Can be {@code null}.
      * @param tail the tail line to be written at the end of the file. Can be {@code null}.
-     * @param toLine the function to convert each element to a string.
+     * @param toLine the function to convert each element to a string; a {@code null} result is written as {@code "null"}.
      * @param output the file to persist the stream to.
      * @return the number of elements persisted (excluding header and tail)
      * @throws IllegalStateException if the stream is already closed
@@ -11543,7 +11931,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @param toLine the function to convert each element to a string.
+     * @param toLine the function to convert each element to a string; a {@code null} result is written as {@code "null"}.
      * @param output the output stream to persist the stream to.
      * @return the number of elements persisted
      * @throws IllegalStateException if the stream is already closed
@@ -11578,7 +11966,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * @param header the header line to be written at the beginning. Can be {@code null}.
      * @param tail the tail line to be written at the end. Can be {@code null}.
-     * @param toLine the function to convert each element to a string.
+     * @param toLine the function to convert each element to a string; a {@code null} result is written as {@code "null"}.
      * @param output the output stream to persist the stream to.
      * @return the number of elements persisted (excluding header and tail)
      * @throws IllegalStateException if the stream is already closed
@@ -11611,7 +11999,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
-     * @param toLine the function to convert each element to a string.
+     * @param toLine the function to convert each element to a string; a {@code null} result is written as {@code "null"}.
      * @param output the writer to persist the stream to.
      * @return the number of elements persisted
      * @throws IllegalStateException if the stream is already closed
@@ -11645,7 +12033,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * @param header the header line to be written at the beginning. Can be {@code null}.
      * @param tail the tail line to be written at the end. Can be {@code null}.
-     * @param toLine the function to convert each element to a string.
+     * @param toLine the function to convert each element to a string; a {@code null} result is written as {@code "null"}.
      * @param output the writer to persist the stream to.
      * @return the number of elements persisted (excluding header and tail)
      * @throws IllegalStateException if the stream is already closed
@@ -11792,7 +12180,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * Persists the stream to the database using the provided prepared statement and statement setter with batch processing.
      * This is a terminal operation that consumes all elements and saves them to the database.
      *
-     * <p>Elements are executed in batches of the specified size, with a pause after each full batch.
+     * <p>Elements are executed in batches of the specified size, with a pause between full batches: there is no pause
+     * after a full batch that turns out to be the last one, and the time spent waiting for the element that follows a
+     * full batch counts towards the pause.
      * The interval is a delay, not a timer that flushes a partially filled batch.
      * The prepared statement should be ready for execution. Batch updates are used if batchSize &gt;= 2.
      * Note: The prepared statement is not closed by this operation.
@@ -11817,7 +12207,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * @param statement the prepared statement used to persist the stream.
      * @param batchSize the number of elements to include in each batch. If less than 2, batch update won't be used.
-     * @param batchIntervalInMillis the delay in milliseconds after each full batch; does not schedule partial-batch flushes
+     * @param batchIntervalInMillis the delay in milliseconds after each full batch that is followed by further elements; does not
+     *            schedule partial-batch flushes
      * @param stmtSetter the function to set each element to the prepared statement.
      * @return the number of elements persisted
      * @throws IllegalStateException if the stream is already closed
@@ -11853,7 +12244,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param connection the connection used to persist the stream.
      * @param insertSQL the SQL insert script used to prepare the statement.
      * @param batchSize the number of elements to include in each batch. If less than 2, batch update won't be used.
-     * @param batchIntervalInMillis the delay in milliseconds after each full batch; does not schedule partial-batch flushes
+     * @param batchIntervalInMillis the delay in milliseconds after each full batch that is followed by further elements; does not
+     *            schedule partial-batch flushes
      * @param stmtSetter the function to set each element to the prepared statement.
      * @return the number of elements persisted
      * @throws IllegalStateException if the stream is already closed
@@ -11872,7 +12264,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p>A connection is obtained from the data source and elements are batched for efficient database operations.
      * Batch updates are used if batchSize &gt;= 2.
-     * The connection and prepared statement are properly managed and closed after the operation.
+     * After the operation the prepared statement is closed and the connection is released with
+     * {@link com.landawn.abacus.util.DataSourceUtil#releaseConnection(Connection, javax.sql.DataSource)} (returned to a Spring-managed
+     * transaction if one is active, closed otherwise), also when the operation fails.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -11894,7 +12288,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param dataSource the data source used to persist the stream.
      * @param insertSQL the SQL insert script used to prepare the statement.
      * @param batchSize the number of elements to include in each batch. If less than 2, batch update won't be used.
-     * @param batchIntervalInMillis the delay in milliseconds after each full batch; does not schedule partial-batch flushes
+     * @param batchIntervalInMillis the delay in milliseconds after each full batch that is followed by further elements; does not
+     *            schedule partial-batch flushes
      * @param stmtSetter the function to set each element to the prepared statement.
      * @return the number of elements persisted
      * @throws IllegalStateException if the stream is already closed
@@ -11914,6 +12309,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>The first element is used to determine field names: if it's a bean or map, the property/key names become
      * headers. Array/collection elements are only supported by the overloads that take explicit {@code csvHeaders};
      * otherwise an {@code IllegalArgumentException} is thrown.
+     * An empty stream writes nothing, not even a header line, and returns {@code 0}.
      * Each line in the output file is formatted as CSV with proper escaping.
      *
      * <p>Every row is checked against the header: a row after the first must be non-null and of the same kind as the
@@ -11958,6 +12354,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p>The provided headers are written as the first line of the CSV file.
      * Each subsequent line contains the element data formatted as CSV with proper escaping.
+     * An empty stream writes only the header line and returns {@code 0}.
      *
      * <p>Every row is checked against the header: a row after the first must be non-null and of the same kind as the
      * first row (a bean that has every header property - it may be of another class than the first row, e.g. a
@@ -12005,6 +12402,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>The first element is used to determine field names: if it's a bean or map, the property/key names become
      * headers. Array/collection elements are only supported by the overloads that take explicit {@code csvHeaders};
      * otherwise an {@code IllegalArgumentException} is thrown.
+     * An empty stream writes nothing, not even a header line, and returns {@code 0}.
      * Note: The output stream is not closed by this operation.
      *
      * <p>Every row is checked against the header: a row after the first must be non-null and of the same kind as the
@@ -12050,6 +12448,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p>The provided headers are written as the first line.
      * Each subsequent line contains the element data formatted as CSV with proper escaping.
+     * An empty stream writes only the header line and returns {@code 0}.
      * Note: The output stream is not closed by this operation.
      *
      * <p>Every row is checked against the header: a row after the first must be non-null and of the same kind as the
@@ -12096,6 +12495,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>The first element is used to determine field names: if it's a bean or map, the property/key names become
      * headers. Array/collection elements are only supported by the overloads that take explicit {@code csvHeaders};
      * otherwise an {@code IllegalArgumentException} is thrown.
+     * An empty stream writes nothing, not even a header line, and returns {@code 0}.
      * Note: The writer is not closed by this operation.
      *
      * <p>Every row is checked against the header: a row after the first must be non-null and of the same kind as the
@@ -12137,12 +12537,15 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     /**
      * Persists the stream with CSV format to the specified writer with the specified headers.
      * This is a terminal operation that writes the stream elements as CSV data and closes this stream.
+     * Note: The writer is not closed by this operation.
      *
      * <p>The CSV output follows these rules:
-     * - Each element is written as a row in CSV format
-     * - Headers are written as the first row
-     * - Fields are properly escaped according to CSV standards
-     * - The operation is sequential and cannot be parallelized
+     * <ul>
+     * <li>Headers are written as the first row, also when the stream is empty</li>
+     * <li>Each element is written as a row in CSV format</li>
+     * <li>Fields are properly escaped according to CSV standards</li>
+     * <li>The operation is sequential and cannot be parallelized</li>
+     * </ul>
      *
      * <p>Every row is checked against the header: a row after the first must be non-null and of the same kind as the
      * first row (a bean that has every header property - it may be of another class than the first row, e.g. a
@@ -12285,8 +12688,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * The returned stream is parallel if this stream is parallel; it preserves the current pipeline
      * iterator order, which upstream parallel operations may already have changed. JDK terminal
      * operations do not close the JDK stream; close it explicitly to run required close handlers.
-     * If this stream has close handlers, closing the returned JDK stream closes this stream and
-     * invokes those handlers exactly once, even if this stream is subsequently closed again.
+     * Closing the returned JDK stream closes this stream (even when it has no close handlers) and
+     * invokes its close handlers exactly once, even if this stream is subsequently closed again.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -12315,7 +12718,17 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>This operation allows you to leverage JDK stream operations while maintaining
      * the current Stream API. The transformation is not deferred by default.
      * The function receives a JDK stream with this stream's current execution mode. The returned stream adopts the parallel
-     * or sequential mode of the JDK stream returned by the function.
+     * or sequential mode of the JDK stream returned by the function; when both this stream and that JDK stream are
+     * parallel, it also keeps this stream's parallel settings (maximum thread count, split strategy and executor).
+     * Closing the returned stream also closes this stream, and if {@code transfer} throws, this stream is closed before
+     * the exception propagates. If it returns {@code null}, this stream is closed and {@code NullPointerException} is
+     * thrown.
+     *
+     * <p>The JDK pipeline returned by {@code transfer} is never traversed in parallel, not even when it is parallel: the
+     * result is built with {@link #from(java.util.stream.Stream)}, which switches a parallel JDK pipeline to sequential,
+     * so its stages (for example a {@code map} added by {@code transfer}) run one element at a time, on whichever thread
+     * pulls the next element of the result, never in the JDK common pool. Only the operations added to the result
+     * afterwards run in parallel.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -12330,17 +12743,18 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * invoked immediately, while elements are consumed lazily. Buffering depends on the returned JDK pipeline.
      *
      * @param <U> The type of elements in the returned stream
-     * @param transfer the function to be applied on the current stream to produce a new stream; a {@code null} result is treated as an empty stream.
+     * @param transfer the function to be applied on the current stream to produce a new stream.
      * @return a new Stream transformed by the provided function
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code transfer} is {@code null}.
+     * @throws NullPointerException if {@code transfer} returns {@code null}; this stream is closed
      * @see #toJdkStream()
      */
     @Beta
     @ParallelSupported
     @IntermediateOp
     public <U> Stream<U> transformViaJdkStream(final Function<? super java.util.stream.Stream<T>, ? extends java.util.stream.Stream<? extends U>> transfer)
-            throws IllegalStateException, IllegalArgumentException {
+            throws IllegalStateException, IllegalArgumentException, NullPointerException {
         assertNotClosed();
 
         checkArgNotNull(transfer, cs.transfer);
@@ -12352,12 +12766,21 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * Transforms the current Stream into another Stream by applying the provided function.
      * The function takes a JDK Stream as input and returns a new JDK Stream.
      * The returned JDK Stream is then wrapped back into a Stream of this class.
-     * The transformation can be deferred until traversal or closure initializes the wrapped stream.
+     * The transformation can be deferred until traversal initializes the wrapped stream.
      *
-     * <p>When deferred is {@code true}, the transformation is invoked when traversal or closure initializes the wrapped stream.
+     * <p>When deferred is {@code true}, the transformation is invoked when traversal initializes the wrapped stream;
+     * closing the returned stream before traversal closes this stream without invoking {@code transfer}.
      * When {@code false}, the transformation is applied immediately. The function receives a JDK stream with this stream's
      * current execution mode and may return a sequential or parallel JDK pipeline. Without deferral,
-     * the returned stream adopts that pipeline's mode; with deferral, the outer stream starts sequential.
+     * the returned stream adopts that pipeline's mode, and when both this stream and that pipeline are parallel it also
+     * keeps this stream's parallel settings (maximum thread count, split strategy and executor); with deferral, the outer
+     * stream starts sequential. Closing the returned stream also closes this stream. If {@code transfer} throws, this
+     * stream is closed before the exception propagates: at this call when {@code deferred == false}, or at the first
+     * traversal of the returned stream when {@code deferred == true}. A {@code null} result of {@code transfer} fails the
+     * same way, with {@code NullPointerException}.
+     *
+     * <p>In both modes the JDK pipeline returned by {@code transfer} is traversed sequentially, one element at a time, never
+     * in the JDK common pool (see {@link #transformViaJdkStream(Function)}).
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -12374,36 +12797,177 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * consumed lazily. Function invocation depends on {@code deferred}, and buffering depends on the returned JDK pipeline.
      *
      * @param <U> The type of elements in the returned stream
-     * @param transfer the function to be applied on the current stream to produce a new stream; a {@code null} result is treated as an empty stream.
-     * @param deferred if {@code true}, the transformation is deferred until traversal or closure initializes the wrapped stream
+     * @param transfer the function to be applied on the current stream to produce a new stream.
+     * @param deferred if {@code true}, the transformation is deferred until traversal initializes the wrapped stream
      * @return a new Stream transformed by the provided function
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code transfer} is {@code null}.
+     * @throws NullPointerException if {@code transfer} returns {@code null}; this stream is closed. With
+     *         {@code deferred == true} it is thrown by the first traversal of the returned stream, not by this call
      * @see #toJdkStream()
      */
     @Beta
     @ParallelSupported
     @IntermediateOp
     public <U> Stream<U> transformViaJdkStream(final Function<? super java.util.stream.Stream<T>, ? extends java.util.stream.Stream<? extends U>> transfer,
-            final boolean deferred) throws IllegalStateException, IllegalArgumentException {
+            final boolean deferred) throws IllegalStateException, IllegalArgumentException, NullPointerException {
         assertNotClosed();
 
         checkArgNotNull(transfer, cs.transfer);
 
         if (deferred) {
-            final Supplier<Stream<U>> delayInitializer = () -> Stream.from(transfer.apply(this.toJdkStream()));
-            return Stream.defer(delayInitializer).onClose(this::close);
+            final Object lock = new Object();
+            @SuppressWarnings("unchecked")
+            final Stream<U>[] initialized = new Stream[1];
+            final boolean[] closed = { false };
+
+            // Pre-traversal close must release this stream without invoking transfer (or failing if this stream was closed first).
+            @SuppressWarnings("resource") // the stream taken from initialized[0] is closed here
+            final Runnable closeInitialized = () -> {
+                final Stream<U> s;
+
+                synchronized (lock) {
+                    closed[0] = true;
+                    s = initialized[0];
+                    initialized[0] = null;
+                }
+
+                if (s != null) {
+                    s.close();
+                }
+            };
+
+            @SuppressWarnings("resource") // the transferred stream is published to initialized[0] (closed by closeInitialized) or closed here
+            final ObjIteratorEx<U> iter = ObjIteratorEx.defer(() -> {
+                synchronized (lock) {
+                    if (closed[0]) {
+                        return ObjIteratorEx.empty();
+                    }
+                }
+
+                Stream<U> s = null;
+                final ObjIteratorEx<U> resultIter;
+
+                try {
+                    // deep review 2026-11-30 (round 12, D3): a null result is a NullPointerException (this stream is closed
+                    // below, as on any failure of transfer), as Stream.transform. It used to be an empty stream.
+                    s = fromJdkStreamClosingOnFailure(N.requireNonNull(transfer.apply(this.toJdkStream()), "transfer returned null"));
+                    resultIter = s.iteratorEx();
+                } catch (final Throwable e) { // NOSONAR
+                    closeOpenedSource(s, e);
+                    closeAfterFailure(e);
+                    throw e;
+                }
+
+                final boolean closeNow;
+
+                synchronized (lock) {
+                    if (closed[0]) {
+                        closeNow = true;
+                    } else {
+                        initialized[0] = s;
+                        closeNow = false;
+                    }
+                }
+
+                if (closeNow) {
+                    s.close();
+                    return ObjIteratorEx.empty();
+                }
+
+                return resultIter;
+            });
+
+            return new IteratorStream<>(iter, false, null, mergeCloseHandlers(closeInitialized, closeHandlersForNewStream(), true));
         } else {
             // The transfer runs eagerly here, so if it throws there is no result stream to own this one:
             // linkCloseToThisAfter closes this stream on that failure (as transform/sps/psp do) and otherwise
             // registers this stream's close() on the result.
-            final Supplier<Stream<U>> op = () -> Stream.from(transfer.apply(this.toJdkStream()));
+            final Supplier<Stream<U>> op = () -> {
+                // deep review 2026-11-30 (round 12, D3): a null result is a NullPointerException; see the deferred branch.
+                final Stream<U> result = fromJdkStreamClosingOnFailure(N.requireNonNull(transfer.apply(this.toJdkStream()), "transfer returned null"));
+
+                // deep review 2026-11-27 G03: from(jdk) switches to parallel() with the DEFAULT settings when the JDK pipeline
+                // is parallel. Carry this stream's maxThreadNum/splitStrategy/executor/cancel flag over instead, as
+                // Int/Long/DoubleStream.transformViaJdkStream do, so a bounded or custom-executor pipeline is not silently
+                // moved to the shared default pool.
+                return isParallel() && result.isParallel() ? result.parallel(maxThreadNum(), splitStrategy(), asyncExecutor(), cancelUncompletedThreads())
+                        : result;
+            };
 
             return linkCloseToThisAfter(op);
         }
     }
 
+    private static <U> Stream<U> fromJdkStreamClosingOnFailure(final java.util.stream.Stream<? extends U> jdkResult) {
+        try {
+            return Stream.from(jdkResult);
+        } catch (final Throwable e) { // NOSONAR
+            if (jdkResult != null) {
+                closeOpenedSource(jdkResult, e);
+            }
+
+            throw e;
+        }
+    }
+
     /**
+     * Returns an iterator over the elements of this stream.
+     *
+     * <p><b>Warning:</b> this method does not close the stream. Close it once the iteration is done - with
+     * try-with-resources, as below - or the resources behind it may leak; a warning is logged when the stream has
+     * close handlers. Prefer an eager terminal operation such as {@link #toList()} when lazy pulling is not needed.
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * try (Stream<String> stream = Stream.of("a", "b", "c")) {
+     *     ObjIterator<String> iter = stream.iterator();
+     *
+     *     while (iter.hasNext()) {
+     *         String value = iter.next();
+     *         // process value
+     *     }
+     * } // closes the stream
+     * }</pre>
+     *
+     * <p><b>Do not iterate the returned iterator after this stream is closed.</b> Closing this stream may not stop the
+     * iteration on the returned iterator, but once the stream has been closed, the iterator SHOULD NOT be iterated any
+     * further. See {@link BaseStream#iterator()} for how an iterator obtained before {@link #close()} behaves
+     * afterwards, including the known limitation behind a {@code flatMap} stage.</p>
+     *
+     * <p><b>Operation characteristics:</b> {@link SequentialOnly always sequential}; does not buffer elements in memory.
+     *
+     * @return an iterator over the elements of this stream
+     * @throws IllegalStateException if the stream is already closed
+     * @deprecated advisory only and by design, as {@link BaseStream#iterator()} - this method is fully supported and is
+     *             NOT slated for removal. The returned iterator does not auto-close the stream, so it may leak resources
+     *             if you forget to close it. Use the try-with-resources form shown above, or prefer an eager terminal
+     *             such as {@link #toList()} when lazy pull semantics are not required. It is intentionally kept
+     *             {@code @Deprecated} to nudge callers toward auto-closing usage.
+     * @see BaseStream#iterator()
+     * @see #toList()
+     */
+    @Deprecated
+    @SequentialOnly
+    @Override
+    public ObjIterator<T> iterator() throws IllegalStateException {
+        assertNotClosed();
+
+        if (!isEmptyCloseHandlers(closeHandlers()) && logger.isWarnEnabled()) {
+            logger.warn("Remember to close {} after iteration because it has close handlers", ClassUtil.getSimpleClassName(getClass()));
+        }
+
+        return iteratorEx();
+    }
+
+    /**
+     * Returns the extended element iterator of this stream, the one the intermediate and terminal operations of this
+     * package traverse. Unlike {@link #iterator()} it never logs the "remember to close" warning. It does not mark
+     * this stream as closed either, so the caller stays responsible for closing the stream. An array-backed stream
+     * returns a new iterator over its whole range on every call; an iterator-backed stream always returns its one
+     * underlying iterator.
+     *
+     * @return the extended element iterator of this stream
      * @throws IllegalStateException if the stream is already closed.
      */
     abstract ObjIteratorEx<T> iteratorEx() throws IllegalStateException;
@@ -12456,7 +13020,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *         .filter(x -> x > 0));
      * }</pre>
      *
-     * <p><b>Implementation Note:</b> on a sequential stream it's equivalent to: {@code split(chunkSize).parallel(maxThreadNum).flatMap(op::apply).sequential()};
+     * <p><b>Implementation Note:</b> on a sequential stream it's equivalent to: {@code split(chunkSize).parallel(maxThreadNum).flatMap(operator::apply).sequential()};
      * a stream that is already parallel keeps its own split strategy and executor.
      *
      * <p><b>&#9888;&#65039; Output order is not guaranteed to be the source order.</b> Because the work is done on a
@@ -12487,13 +13051,13 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         checkArgPositive(chunkSize, cs.chunkSize);
         checkArgNotNull(operator, cs.operator);
 
-        if (isParallel() && maxThreadNum == maxThreadNum()) {
+        final AsyncExecutor asyncExecutor = asyncExecutor();
+        final int checkedMaxThreadNum = checkMaxThreadNum(maxThreadNum, asyncExecutor);
+
+        if (isParallel() && checkedMaxThreadNum == maxThreadNum()) {
             //noinspection resource
             return split(chunkSize).flatMap(operator::apply).sequential();
         } else {
-            final AsyncExecutor asyncExecutor = asyncExecutor();
-            final int checkedMaxThreadNum = checkMaxThreadNum(maxThreadNum, asyncExecutor);
-
             //noinspection resource
             return split(chunkSize).parallel(checkedMaxThreadNum, splitStrategy(), asyncExecutor, cancelUncompletedThreads())
                     .flatMap(operator::apply)
@@ -12524,7 +13088,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * .spsMap(x -> x * 2)} can return {@code [4, 2, 6, 8]}. Sort the result, or keep the pipeline
      * sequential, if order matters.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer chunks while parallel tasks are in flight.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer elements while parallel tasks are in flight.
      *
      * @param predicate the predicate to be used for the filter operation on the stream.
      * @return a new Stream that has been filtered in parallel using the provided predicate
@@ -12565,7 +13129,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * .spsMap(x -> x * 2)} can return {@code [4, 2, 6, 8]}. Sort the result, or keep the pipeline
      * sequential, if order matters.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer chunks while parallel tasks are in flight.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer elements while parallel tasks are in flight.
      *
      * @param <R> The type of the elements in the returned stream
      * @param mapper the mapping function to apply to each element.
@@ -12607,7 +13171,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * .spsMap(x -> x * 2)} can return {@code [4, 2, 6, 8]}. Sort the result, or keep the pipeline
      * sequential, if order matters.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer chunks while parallel tasks are in flight.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer elements while parallel tasks are in flight.
      *
      * @param <R> The type of the elements in the returned stream
      * @param mapper the mapping function to apply to each element, which produces a stream of new values.
@@ -12649,7 +13213,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * .spsMap(x -> x * 2)} can return {@code [4, 2, 6, 8]}. Sort the result, or keep the pipeline
      * sequential, if order matters.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer chunks while parallel tasks are in flight.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer elements while parallel tasks are in flight.
      *
      * @param <R> The type of the elements in the returned stream
      * @param mapper the mapping function to apply to each element, which produces a collection of new values.
@@ -12692,7 +13256,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * .spsMap(x -> x * 2)} can return {@code [4, 2, 6, 8]}. Sort the result, or keep the pipeline
      * sequential, if order matters.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer chunks while parallel tasks are in flight.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer elements while parallel tasks are in flight.
      *
      * @param maxThreadNum the maximum number of threads to be used for parallel execution. Must be non-negative; zero selects the default parallelism.
      * @param predicate the predicate to apply to each element to determine if it should be included.
@@ -12735,7 +13299,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * .spsMap(x -> x * 2)} can return {@code [4, 2, 6, 8]}. Sort the result, or keep the pipeline
      * sequential, if order matters.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer chunks while parallel tasks are in flight.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer elements while parallel tasks are in flight.
      *
      * @param <R> The type of the elements in the returned stream
      * @param maxThreadNum the maximum number of threads to be used for parallel execution. Must be non-negative; zero selects the default parallelism.
@@ -12779,7 +13343,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * .spsMap(x -> x * 2)} can return {@code [4, 2, 6, 8]}. Sort the result, or keep the pipeline
      * sequential, if order matters.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer chunks while parallel tasks are in flight.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer elements while parallel tasks are in flight.
      *
      * @param <R> The type of the elements in the returned stream
      * @param maxThreadNum the maximum number of threads to be used for parallel execution. Must be non-negative; zero selects the default parallelism.
@@ -12824,7 +13388,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * .spsMap(x -> x * 2)} can return {@code [4, 2, 6, 8]}. Sort the result, or keep the pipeline
      * sequential, if order matters.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer chunks while parallel tasks are in flight.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer elements while parallel tasks are in flight.
      *
      * @param <R> The type of the elements in the returned stream
      * @param maxThreadNum the maximum number of threads to be used for parallel execution. Must be non-negative; zero selects the default parallelism.
@@ -13061,7 +13625,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * .spsMap(x -> x * 2)} can return {@code [4, 2, 6, 8]}. Sort the result, or keep the pipeline
      * sequential, if order matters.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer chunks while parallel tasks are in flight.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer elements while parallel tasks are in flight.
      *
      * @param predicate the predicate to be used for the filter operation on the stream.
      * @return a new Stream that has been filtered in parallel using the provided predicate
@@ -13104,7 +13668,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * .spsMap(x -> x * 2)} can return {@code [4, 2, 6, 8]}. Sort the result, or keep the pipeline
      * sequential, if order matters.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer chunks while parallel tasks are in flight.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer elements while parallel tasks are in flight.
      *
      * @param <R> The type of the elements in the returned stream
      * @param mapper the mapping function to apply to each element.
@@ -13149,7 +13713,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * .spsMap(x -> x * 2)} can return {@code [4, 2, 6, 8]}. Sort the result, or keep the pipeline
      * sequential, if order matters.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer chunks while parallel tasks are in flight.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer elements while parallel tasks are in flight.
      *
      * @param <R> The type of the elements in the returned stream
      * @param mapper the mapping function to apply to each element, which produces a stream of new values.
@@ -13194,7 +13758,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * .spsMap(x -> x * 2)} can return {@code [4, 2, 6, 8]}. Sort the result, or keep the pipeline
      * sequential, if order matters.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer chunks while parallel tasks are in flight.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer elements while parallel tasks are in flight.
      *
      * @param <R> The type of the elements in the returned stream
      * @param mapper the mapping function to apply to each element, which produces a collection of new values.
@@ -13239,7 +13803,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * .spsMap(x -> x * 2)} can return {@code [4, 2, 6, 8]}. Sort the result, or keep the pipeline
      * sequential, if order matters.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer chunks while parallel tasks are in flight.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer elements while parallel tasks are in flight.
      *
      * @param maxThreadNum the maximum number of threads to be used for parallel execution. Must be non-negative; zero selects the default parallelism.
      * @param predicate the predicate to be used for the filter operation on the stream.
@@ -13285,7 +13849,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * .spsMap(x -> x * 2)} can return {@code [4, 2, 6, 8]}. Sort the result, or keep the pipeline
      * sequential, if order matters.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer chunks while parallel tasks are in flight.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer elements while parallel tasks are in flight.
      *
      * @param <R> The type of the elements in the returned stream
      * @param maxThreadNum the maximum number of threads to be used for parallel execution. Must be non-negative; zero selects the default parallelism.
@@ -13332,7 +13896,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * .spsMap(x -> x * 2)} can return {@code [4, 2, 6, 8]}. Sort the result, or keep the pipeline
      * sequential, if order matters.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer chunks while parallel tasks are in flight.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer elements while parallel tasks are in flight.
      *
      * @param <R> The type of the elements in the returned stream
      * @param maxThreadNum the maximum number of threads to be used for parallel execution. Must be non-negative; zero selects the default parallelism.
@@ -13379,7 +13943,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * .spsMap(x -> x * 2)} can return {@code [4, 2, 6, 8]}. Sort the result, or keep the pipeline
      * sequential, if order matters.
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer chunks while parallel tasks are in flight.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; may buffer elements while parallel tasks are in flight.
      *
      * @param <R> The type of the elements in the returned stream
      * @param maxThreadNum the maximum number of threads to be used for parallel execution. Must be non-negative; zero selects the default parallelism.
@@ -13422,43 +13986,46 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p><b>Implementation Note:</b> It's equivalent to: {@code toJdkStream().parallel().op(map/filter/...).sequential()}
      *
-     * <p><b>&#9888;&#65039; Whether {@code operator} actually runs in parallel depends on the terminal operation
-     * you finish with.</b> The result is consumed through {@code Stream.from(jdkStream)}, which pulls via
-     * {@code jdkStream.iterator()} &mdash; and a JDK stream consumed through its iterator evaluates
-     * stateless stages such as {@code map}/{@code filter} on the <i>calling</i> thread. Only terminals
-     * that short-circuit to a real JDK terminal (for example {@code count()} and {@code toArray()})
-     * may execute the JDK pipeline in parallel. A JDK count optimization may also avoid evaluating mapped elements. Measured on a 500-element source: the same
-     * {@code sjps(js -> js.map(...))} pipeline ran the mapper on 1 thread when finished with
-     * {@code toList()} and on 9 threads when finished with {@code count()}. Do not rely on this method
-     * for parallelism; use {@link #parallel()} or {@link #sps(Function)} instead.
+     * <p><b>&#9888;&#65039; {@code operator} does not execute in parallel when consumed through the returned stream.</b>
+     * The result is adapted back through {@link #from(java.util.stream.Stream)}, which immediately switches
+     * a parallel JDK stream back to sequential at call time so its underlying operations (including terminal
+     * short-circuits such as {@code count()}, {@code toArray()}, and {@code toList()}, which delegates to
+     * {@code toArray()}) run sequentially on the consuming thread. A JDK {@code count()} optimization may also
+     * avoid evaluating mapped elements. Do not rely on this method for parallelism; use {@link #parallel()} or
+     * {@link #sps(Function)} instead.
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation; the function is invoked immediately, and buffering depends on the returned JDK pipeline.
      *
      * @param <R> The type of the elements in the resulting stream
-     * @param operator the function to be applied to the JDK parallel stream; a {@code null} result is treated as an empty stream.
-     * @return a new Stream wrapping the transformed JDK pipeline; actual parallel execution depends on how it is consumed
+     * @param operator the function to be applied to the JDK parallel stream.
+     * @return a new sequential Stream wrapping the transformed JDK pipeline
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code operator} is {@code null}.
+     * @throws NullPointerException if {@code operator} returns {@code null}; this stream is closed
      */
     @Beta
     @IntermediateOp
     public <R> Stream<R> sjps(final Function<? super java.util.stream.Stream<T>, ? extends java.util.stream.Stream<? extends R>> operator)
-            throws IllegalStateException, IllegalArgumentException {
+            throws IllegalStateException, IllegalArgumentException, NullPointerException {
         assertNotClosed();
 
         checkArgNotNull(operator, cs.operator);
 
         // op runs eagerly: linkCloseToThisAfter closes this stream if it throws (as transform/sps/psp do).
+        // deep review 2026-11-30 (round 12, D3): a null result is a NullPointerException thrown inside op, so this stream is
+        // closed first, as Stream.transform. It used to be an empty stream.
         if (isParallel()) {
             //noinspection resource
-            final Supplier<Stream<R>> transfer = () -> newStream(Stream.from(((java.util.stream.Stream<R>) operator.apply(this.toJdkStream()))), false, null)
-                    .sequential(); //NOSONAR
+            final Supplier<Stream<R>> transfer = () -> newStream(
+                    Stream.<R> fromJdkStreamClosingOnFailure(N.requireNonNull(operator.apply(this.toJdkStream()), "operator returned null")), false, null)
+                            .sequential(); //NOSONAR
 
             return linkCloseToThisAfter(transfer);
         } else {
             // A sequential stream will be returned by newStream if this stream is a sequential stream
-            final Supplier<Stream<R>> transfer = () -> newStream(Stream.from(((java.util.stream.Stream<R>) operator.apply(this.toJdkStream().parallel()))),
-                    false, null);
+            final Supplier<Stream<R>> transfer = () -> newStream(
+                    Stream.<R> fromJdkStreamClosingOnFailure(N.requireNonNull(operator.apply(this.toJdkStream().parallel()), "operator returned null")), false,
+                    null);
 
             return linkCloseToThisAfter(transfer);
         }
@@ -13742,8 +14309,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param b the stream to cross join with; will be loaded into memory and closed automatically; must not be null
      * @param function the function to apply to each pair of elements
      * @return a new Stream containing the results of applying the function to all combinations
-     * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if any of {@code b}, {@code function} is {@code null}
+     * @throws IllegalStateException if this stream or {@code b} is already closed
+     * @throws IllegalArgumentException if any of {@code b}, {@code function} is {@code null},
+     *         or if {@code b} is this stream (a parallel stream and its {@code sequential()} view count as the same stream)
      * @see #crossJoin(Collection, BiFunction)
      * @see <a href="https://stackoverflow.com/questions/38549">What is the difference between "INNER JOIN" and "OUTER JOIN"</a>
      */
@@ -14000,8 +14568,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param rightKeyExtractor function to extract keys from elements of the second stream
      * @param function the function to apply to matched pairs to produce result elements
      * @return a new Stream consisting of the results of applying the function to matched pairs
-     * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if any of {@code b}, {@code leftKeyExtractor}, {@code rightKeyExtractor}, {@code function} is {@code null}
+     * @throws IllegalStateException if this stream or {@code b} is already closed
+     * @throws IllegalArgumentException if any of {@code b}, {@code leftKeyExtractor}, {@code rightKeyExtractor}, {@code function} is {@code null},
+     *         or if {@code b} is this stream (a parallel stream and its {@code sequential()} view count as the same stream)
      * @see #innerJoin(Collection, Function, Function, BiFunction)
      * @see <a href="https://stackoverflow.com/questions/38549">What is the difference between "INNER JOIN" and "OUTER JOIN"</a>
      */
@@ -14396,8 +14965,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param rightKeyExtractor function to extract keys from elements of the second stream
      * @param function the function to apply to pairs; must handle {@code null} values
      * @return a new Stream consisting of the results of applying the function to all pairs
-     * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if any of {@code b}, {@code leftKeyExtractor}, {@code rightKeyExtractor}, {@code function} is {@code null}
+     * @throws IllegalStateException if this stream or {@code b} is already closed
+     * @throws IllegalArgumentException if any of {@code b}, {@code leftKeyExtractor}, {@code rightKeyExtractor}, {@code function} is {@code null},
+     *         or if {@code b} is this stream (a parallel stream and its {@code sequential()} view count as the same stream)
      * @see #fullJoin(Collection, Function, Function, BiFunction)
      * @see <a href="https://stackoverflow.com/questions/38549">What is the difference between "INNER JOIN" and "OUTER JOIN"</a>
      */
@@ -14784,8 +15354,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param rightKeyExtractor function to extract keys from elements of the second stream
      * @param function the function to apply to pairs; must handle {@code null} right values
      * @return a new Stream consisting of the results of applying the function to all left elements with their matches
-     * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if any of {@code b}, {@code leftKeyExtractor}, {@code rightKeyExtractor}, {@code function} is {@code null}
+     * @throws IllegalStateException if this stream or {@code b} is already closed
+     * @throws IllegalArgumentException if any of {@code b}, {@code leftKeyExtractor}, {@code rightKeyExtractor}, {@code function} is {@code null},
+     *         or if {@code b} is this stream (a parallel stream and its {@code sequential()} view count as the same stream)
      * @see #leftJoin(Collection, Function, Function, BiFunction)
      * @see <a href="https://stackoverflow.com/questions/38549">What is the difference between "INNER JOIN" and "OUTER JOIN"</a>
      */
@@ -15091,8 +15662,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param rightKeyExtractor function to extract keys from elements of the second stream.
      * @param function the function to apply to pairs to produce result elements. Must handle {@code null} left values.
      * @return a new Stream consisting of the results of applying the function to all right elements with their matches
-     * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if any of {@code b}, {@code leftKeyExtractor}, {@code rightKeyExtractor}, {@code function} is {@code null}
+     * @throws IllegalStateException if this stream or {@code b} is already closed
+     * @throws IllegalArgumentException if any of {@code b}, {@code leftKeyExtractor}, {@code rightKeyExtractor}, {@code function} is {@code null},
+     *         or if {@code b} is this stream (a parallel stream and its {@code sequential()} view count as the same stream)
      * @see #rightJoin(Collection, Function, Function, BiFunction)
      * @see <a href="https://stackoverflow.com/questions/38549">What is the difference between "INNER JOIN" and "OUTER JOIN"</a>
      */
@@ -15407,8 +15979,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param rightKeyExtractor function to extract keys from elements of the second stream.
      * @param function the function to apply to element-list pairs to produce result elements.
      * @return a new Stream consisting of the results of applying the function to grouped pairs
-     * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if any of {@code b}, {@code leftKeyExtractor}, {@code rightKeyExtractor}, {@code function} is {@code null}
+     * @throws IllegalStateException if this stream or {@code b} is already closed
+     * @throws IllegalArgumentException if any of {@code b}, {@code leftKeyExtractor}, {@code rightKeyExtractor}, {@code function} is {@code null},
+     *         or if {@code b} is this stream (a parallel stream and its {@code sequential()} view count as the same stream)
      * @see #groupJoin(Collection, Function, Function, BiFunction)
      */
     @ParallelSupported
@@ -15551,8 +16124,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param mergeFunction binary operator to merge multiple matching elements into one.
      * @param function the function to apply to paired elements to produce result elements; receives {@code null} for the right value when no match is found.
      * @return a new Stream consisting of the results of applying the function to merged pairs
-     * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if any of {@code b}, {@code leftKeyExtractor}, {@code rightKeyExtractor}, {@code mergeFunction}, {@code function} is {@code null}
+     * @throws IllegalStateException if this stream or {@code b} is already closed
+     * @throws IllegalArgumentException if any of {@code b}, {@code leftKeyExtractor}, {@code rightKeyExtractor}, {@code mergeFunction}, {@code function} is {@code null},
+     *         or if {@code b} is this stream (a parallel stream and its {@code sequential()} view count as the same stream)
      * @see #groupJoin(Collection, Function, Function, BinaryOperator, BiFunction)
      */
     @ParallelSupported
@@ -15793,8 +16367,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param downstream collector to aggregate matching elements.
      * @param function the function to apply to paired results to produce final elements.
      * @return a new Stream consisting of the results of applying the function to collected pairs
-     * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if any of {@code b}, {@code leftKeyExtractor}, {@code rightKeyExtractor}, {@code downstream}, {@code function} is {@code null}
+     * @throws IllegalStateException if this stream or {@code b} is already closed
+     * @throws IllegalArgumentException if any of {@code b}, {@code leftKeyExtractor}, {@code rightKeyExtractor}, {@code downstream}, {@code function} is {@code null},
+     *         or if {@code b} is this stream (a parallel stream and its {@code sequential()} view count as the same stream)
      * @see #groupJoin(Collection, Function, Function, Collector, BiFunction)
      */
     @ParallelSupported
@@ -16048,7 +16623,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param predicate the condition to test if elements can be joined.
      * @return a new Stream of Pair objects containing stream elements paired with lists of matching elements
      * @throws IllegalStateException if this stream or {@code b} is already closed
-     * @throws IllegalArgumentException if any of {@code b}, {@code predicate} is {@code null}
+     * @throws IllegalArgumentException if any of {@code b}, {@code predicate} is {@code null},
+     *         or if {@code b} is this stream (a parallel stream and its {@code sequential()} view count as the same stream)
      * @see #joinByRange(Stream, BiPredicate, Collector)
      */
     @Beta
@@ -16089,7 +16665,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>After argument validation succeeds, a construction failure, including failure to obtain {@code b}'s
      * iterator or read the collector accessors, closes both input streams. The original failure is rethrown
      * with distinct close failures suppressed on it. A null-argument validation failure closes this stream
-     * without obtaining its iterator or explicitly closing {@code b}.</p>
+     * without obtaining {@code b}'s iterator or explicitly closing {@code b}.</p>
      *
      * @param <U> the type of elements in the stream to join with
      * @param <R> the result type of the collector
@@ -16098,7 +16674,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param collector the collector to aggregate matching elements.
      * @return a new Stream of Pair objects containing stream elements paired with collected results
      * @throws IllegalStateException if this stream or {@code b} is already closed
-     * @throws IllegalArgumentException if {@code b}, {@code predicate}, or {@code collector} is {@code null}
+     * @throws IllegalArgumentException if {@code b}, {@code predicate}, or {@code collector} is {@code null},
+     *         or if {@code b} is this stream (a parallel stream and its {@code sequential()} view count as the same stream)
      * @see #joinByRange(Stream, BiPredicate)
      */
     @Beta
@@ -16141,7 +16718,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>After argument validation succeeds, a construction failure, including failure to obtain {@code b}'s
      * iterator or read the collector accessors, closes both input streams. The original failure is rethrown
      * with distinct close failures suppressed on it. A null-argument validation failure closes this stream
-     * without obtaining its iterator or explicitly closing {@code b}.</p>
+     * without obtaining {@code b}'s iterator or explicitly closing {@code b}.</p>
      *
      * @param <U> the type of elements in the stream to join with
      * @param <D> the result type of the collector
@@ -16152,7 +16729,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param function the function to apply to paired results to produce final elements.
      * @return a new Stream consisting of the results of applying the function to collected pairs
      * @throws IllegalStateException if this stream or {@code b} is already closed
-     * @throws IllegalArgumentException if any of {@code b}, {@code predicate}, {@code collector}, {@code function} is {@code null}
+     * @throws IllegalArgumentException if any of {@code b}, {@code predicate}, {@code collector}, {@code function} is {@code null},
+     *         or if {@code b} is this stream (a parallel stream and its {@code sequential()} view count as the same stream)
      * @see #joinByRange(Stream, BiPredicate, Collector)
      */
     @Beta
@@ -16202,7 +16780,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>After argument validation succeeds, a construction failure, including failure to obtain {@code b}'s
      * iterator or read the collector accessors, closes both input streams. The original failure is rethrown
      * with distinct close failures suppressed on it. A null-argument validation failure closes this stream
-     * without obtaining its iterator or explicitly closing {@code b}.</p>
+     * without obtaining {@code b}'s iterator or explicitly closing {@code b}.</p>
      *
      * @param <U> the type of elements in the stream to join with
      * @param <D> the result type of the collector
@@ -16215,7 +16793,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *        there are any and traversal reaches them, and a {@code null} result is treated as an empty stream.
      * @return a new Stream consisting of joined results followed by mapped unjoined elements
      * @throws IllegalStateException if this stream or {@code b} is already closed
-     * @throws IllegalArgumentException if any of {@code b}, {@code predicate}, {@code collector}, {@code function}, {@code mapperForUnJoinedElements} is {@code null}
+     * @throws IllegalArgumentException if any of {@code b}, {@code predicate}, {@code collector}, {@code function}, {@code mapperForUnJoinedElements} is {@code null},
+     *         or if {@code b} is this stream (a parallel stream and its {@code sequential()} view count as the same stream)
      * @see #joinByRange(Stream, BiPredicate, Collector, BiFunction)
      */
     @Beta
@@ -16234,6 +16813,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * It does not schedule downstream processing at fixed intervals: downstream work, callback execution,
      * and thread scheduling can delay output. It terminates when the source is exhausted.
      *
+     * <p>The returned stream is sequential, even when this stream is parallel. An array-backed stream (for example
+     * {@code Stream.of(a, b, c)} with no intermediate operation before {@code maxWait}) is read directly, without a
+     * background reader: its elements are always available, so the default value is never emitted for it.
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Wait up to 5 seconds per request, using 0 while the source is inactive
@@ -16247,14 +16830,14 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *            .forEach(this::processEvent);
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; buffers elements in a queue of the default capacity (64).
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; buffers elements in a queue of the default capacity (64) for non-array sources.
      *
      * @param duration the maximum duration to wait for an element before emitting the default value; must be at least one millisecond
      * @param defaultValue the value to emit if no element occurs within the specified duration; can be null
      * @return a new Stream that emits elements from the original stream or the default value if no element
      *         occurs within the duration
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if duration is {@code null} or is not positive.
+     * @throws IllegalArgumentException if {@code duration} is {@code null} or is not positive.
      * @see #maxWait(Duration, Supplier)
      * @see #window(Duration)
      */
@@ -16265,70 +16848,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         assertNotClosed();
 
         checkArgNotNull(duration, cs.duration);
-
         checkArgPositive(duration.toMillis(), "duration.toMillis()");
 
-        // checkArgNotNull(defaultValue, "defaultValue");
-
-        final ArrayBlockingQueue<T> queueToBuffer = new ArrayBlockingQueue<>(DEFAULT_BUFFERED_SIZE_PER_ITERATOR);
-        final MutableBoolean hasMore = MutableBoolean.of(true);
-
-        final Supplier<ObjIteratorEx<T>> supplier = () -> buffered(iteratorEx(), queueToBuffer, hasMore, true);
-
-        //noinspection resource
-        return Stream.just(supplier) //
-                .map(Supplier::get)
-                .<T> flatMap(iter -> newStream(new ObjIteratorEx<>() {
-                    private final long durationInMillis = duration.toMillis();
-                    private final T none = (T) NONE;
-                    private final T defaultVal = defaultValue == null ? none : defaultValue;
-                    private T next = null;
-
-                    @Override
-                    public boolean hasNext() {
-                        if ((next == null) && (hasMore.isTrue() || queueToBuffer.size() > 0)) {
-                            try {
-                                next = queueToBuffer.poll(durationInMillis, TimeUnit.MILLISECONDS);
-                            } catch (final InterruptedException e) {
-                                throw toRuntimeException(e);
-                            }
-
-                            if (next == null) {
-                                if (queueToBuffer.size() > 0) {
-                                    next = queueToBuffer.poll();
-                                } else if (hasMore.isTrue()) {
-                                    next = defaultVal;
-                                }
-                            }
-                        }
-
-                        if (next == null && iter.hasNext()) {
-                            // The buffer thread is done here (hasMore == false): propagate the exception thrown in the buffer thread, if any,
-                            // instead of silently truncating the stream, and consume any element enqueued by a racing buffer thread.
-                            next = iter.next();
-
-                            if (next == null) {
-                                next = none;
-                            }
-                        }
-
-                        return next != null;
-                    }
-
-                    @Override
-                    public T next() throws NoSuchElementException {
-                        if (!hasNext()) {
-                            throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                        }
-
-                        final T ret = next == NONE ? null : next;
-
-                        next = null;
-
-                        return ret;
-                    }
-                }, false, null, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)))
-                .onClose(this::close);
+        return maxWait(duration, defaultValue, null);
     }
 
     /**
@@ -16342,6 +16864,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * random values, or values that depend on external state. The supplier is invoked each time a timeout occurs,
      * producing a fresh default for that request. Downstream work and thread scheduling can delay output;
      * this method does not establish a fixed output frequency and stops when the source is exhausted.
+     *
+     * <p>The returned stream is sequential, even when this stream is parallel. An array-backed stream (for example
+     * {@code Stream.of(a, b, c)} with no intermediate operation before {@code maxWait}) is read directly, without a
+     * background reader: its elements are always available, so the supplier is never called for it.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -16357,7 +16883,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *             .forEach(reading -> updateDisplay(reading));
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; buffers elements in a queue of the default capacity (64).
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; buffers elements in a queue of the default capacity (64) for non-array sources.
      *
      * @param duration the maximum duration to wait for an element before emitting a value from the supplier;
      *                 must be at least one millisecond
@@ -16366,7 +16892,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a new Stream that emits elements from the original stream or values from the supplier if no element
      *         occurs within the duration
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if duration is {@code null} or is not positive, or if
+     * @throws IllegalArgumentException if {@code duration} is {@code null} or is not positive, or if
      *         {@code supplierForDefaultValue} is {@code null}.
      * @see #maxWait(Duration, Object)
      * @see #window(Duration)
@@ -16382,69 +16908,224 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         checkArgPositive(duration.toMillis(), "duration.toMillis()");
         checkArgNotNull(supplierForDefaultValue, cs.supplierForDefaultValue);
 
-        final ArrayBlockingQueue<T> queueToBuffer = new ArrayBlockingQueue<>(DEFAULT_BUFFERED_SIZE_PER_ITERATOR);
-        final MutableBoolean hasMore = MutableBoolean.of(true);
+        return maxWait(duration, null, supplierForDefaultValue);
+    }
 
-        final Supplier<ObjIteratorEx<T>> supplier = () -> buffered(iteratorEx(), queueToBuffer, hasMore, true);
+    private Stream<T> maxWait(final Duration duration, final T defaultValue, final Supplier<? extends T> supplierForDefaultValue) {
+        final ArrayBlockingQueue<T> queueToBuffer = this instanceof ArrayStream ? null : new ArrayBlockingQueue<>(DEFAULT_BUFFERED_SIZE_PER_ITERATOR);
+        final MutableBoolean hasMore = queueToBuffer == null ? null : MutableBoolean.of(true);
 
-        //noinspection resource
-        return Stream.just(supplier) //
-                .map(Supplier::get)
-                .<T> flatMap(iter -> newStream(new ObjIteratorEx<>() {
-                    private final long durationInMillis = duration.toMillis();
-                    private final T none = (T) NONE;
-                    private T next = null;
+        final ObjIteratorEx<T> maxWaitIter = new ObjIteratorEx<>() { //NOSONAR
+            private final long durationInNanos = TimeUnit.MILLISECONDS.toNanos(duration.toMillis());
+            private final long maxPollWaitNanos = TimeUnit.MILLISECONDS.toNanos(MAX_WAIT_TIME_FOR_QUEUE_POLL);
+            private final T none = (T) NONE;
+            private final T defaultVal = supplierForDefaultValue == null ? (defaultValue == null ? none : defaultValue) : null;
+            private final AtomicBoolean bufferReleased = new AtomicBoolean();
+            private final AtomicInteger waiters = new AtomicInteger();
 
-                    @Override
-                    public boolean hasNext() {
-                        if ((next == null) && (hasMore.isTrue() || queueToBuffer.size() > 0)) {
-                            try {
-                                next = queueToBuffer.poll(durationInMillis, TimeUnit.MILLISECONDS);
-                            } catch (final InterruptedException e) {
-                                throw toRuntimeException(e);
-                            }
+            private volatile ObjIteratorEx<T> iter;
+            private volatile boolean closed;
+            // A private lock, not this iterator's monitor: a parallel stream built on this iterator (.parallel(..) after
+            // maxWait(..)) holds that monitor while a worker waits in hasNext(), so close() would wait for it.
+            private final Object lock = new Object();
+            // Set (on the consuming thread) once the upstream failure has been rethrown: like r156, the failure is reported once
+            // and the stream then reports exhaustion. Without it, the next hasNext() would build a second buffered reader over the
+            // partly consumed upstream that close() could no longer stop (review 2026-11-27).
+            private boolean failed;
+            private T next;
 
-                            if (next == null) {
-                                if (queueToBuffer.size() > 0) {
-                                    next = queueToBuffer.poll();
-                                } else if (hasMore.isTrue()) {
-                                    next = supplierForDefaultValue.get();
+            private ObjIteratorEx<T> init() {
+                ObjIteratorEx<T> current = iter;
 
-                                    if (next == null) {
-                                        next = none;
+                if (current != null) {
+                    return current;
+                }
+
+                synchronized (lock) {
+                    if (closed) {
+                        return ObjIteratorEx.empty();
+                    }
+
+                    current = iter;
+
+                    if (current == null) {
+                        //noinspection resource
+                        // cancelUncompletedThreads = false (as in r156): close() wakes the reader through the queue and must not
+                        // interrupt the thread that runs the upstream pipeline.
+                        current = queueToBuffer == null ? iteratorEx()
+                                : buffered(Arrays.<Iterator<? extends T>> asList(iteratorEx()), 1, queueToBuffer, false, null, hasMore, true);
+                        iter = current;
+                    }
+                }
+
+                // Reclaim a late-published buffer if close raced construction.
+                if (closed) {
+                    releaseBuffer();
+                    return ObjIteratorEx.empty();
+                }
+
+                return current;
+            }
+
+            @Override
+            public boolean hasNext() {
+                if (closed || failed) {
+                    next = null;
+                    return false;
+                }
+
+                if (next != null) {
+                    return true;
+                }
+
+                final ObjIteratorEx<T> current = init();
+
+                if (closed) {
+                    next = null;
+                    return false;
+                }
+
+                if (queueToBuffer != null) {
+                    next = queueToBuffer.poll();
+
+                    if (next == null && (hasMore.isTrue() || !queueToBuffer.isEmpty())) {
+                        final long startNanos = System.nanoTime();
+
+                        try {
+                            while (next == null && !closed && (hasMore.isTrue() || !queueToBuffer.isEmpty())) {
+                                final long remainingNanos = durationInNanos - (System.nanoTime() - startNanos);
+
+                                if (remainingNanos <= 0) {
+                                    break;
+                                }
+
+                                // Poll in short slices and register waiters so upstream completion, failure, or close wakes promptly.
+                                final long sliceNanos = Math.min(remainingNanos, maxPollWaitNanos);
+                                waiters.incrementAndGet();
+
+                                try {
+                                    if (closed) {
+                                        break;
+                                    }
+
+                                    next = queueToBuffer.poll(sliceNanos, TimeUnit.NANOSECONDS);
+                                } finally {
+                                    waiters.decrementAndGet();
+
+                                    if (closed) {
+                                        queueToBuffer.clear();
                                     }
                                 }
                             }
+                        } catch (final InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw toRuntimeException(e);
                         }
 
-                        if (next == null && iter.hasNext()) {
-                            // The buffer thread is done here (hasMore == false): propagate the exception thrown in the buffer thread, if any,
-                            // instead of silently truncating the stream, and consume any element enqueued by a racing buffer thread.
-                            next = iter.next();
+                        if (closed) {
+                            next = null;
+                            return false;
+                        }
 
-                            if (next == null) {
-                                next = none;
+                        if (next == null && (next = queueToBuffer.poll()) == null && hasMore.isTrue() && !closed) {
+                            if (supplierForDefaultValue == null) {
+                                next = defaultVal;
+                            } else {
+                                final T supplied = supplierForDefaultValue.get();
+
+                                if (closed) {
+                                    next = null;
+                                    return false;
+                                }
+
+                                next = supplied == null ? none : supplied;
                             }
                         }
-
-                        return next != null;
                     }
+                }
 
-                    @Override
-                    public T next() throws NoSuchElementException {
-                        if (!hasNext()) {
-                            throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                if (closed) {
+                    next = null;
+                    return false;
+                }
+
+                if (next == null) {
+                    try {
+                        if (current.hasNext()) {
+                            // On the buffered path, the buffer thread is done here (hasMore == false): propagate any exception
+                            // thrown in the buffer thread instead of truncating, and consume any element queued before completion.
+                            final T val = current.next();
+
+                            if (closed) {
+                                next = null;
+                                return false;
+                            }
+
+                            next = val == null ? none : val;
                         }
-
-                        final T ret = next == NONE ? null : next;
-
-                        next = null;
-
-                        return ret;
+                    } catch (final Throwable e) { // NOSONAR
+                        failed = true;
+                        releaseBuffer();
+                        throw e;
                     }
-                }, false, null, mergeCloseHandlers(iter::closeResource, closeHandlers(), true)))
-                .onClose(this::close);
+                }
 
+                if (next != null) {
+                    return true;
+                }
+
+                // Release internal buffer and close upstream on exhaustion without marking the outer maxWait stream closed.
+                closeResource();
+                Stream.this.close();
+                return false;
+            }
+
+            @Override
+            public T next() throws NoSuchElementException {
+                if (closed) {
+                    next = null;
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                T result = next;
+
+                if (result == null) {
+                    if (!hasNext() || (result = next) == null) {
+                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                    }
+                }
+
+                next = null;
+                return result == none ? null : result;
+            }
+
+            private void releaseBuffer() {
+                final ObjIteratorEx<T> current;
+
+                synchronized (lock) {
+                    current = iter;
+                    iter = null;
+                }
+
+                if (queueToBuffer != null && current != null && bufferReleased.compareAndSet(false, true)) {
+                    current.closeResource();
+                }
+            }
+
+            @Override
+            public void closeResource() {
+                closed = true;
+                next = null;
+                releaseBuffer();
+
+                if (queueToBuffer != null && waiters.get() > 0) {
+                    queueToBuffer.offer(none);
+                }
+            }
+        };
+
+        // @SequentialOnly: the result stays sequential even when this stream is parallel (as in r156).
+        return new IteratorStream<>(maxWaitIter, false, null, mergeCloseHandlers(maxWaitIter::closeResource, closeHandlersForNewStream(), true));
     }
 
     // #######################################9X9#######################################
@@ -16568,7 +17249,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * This method provides fine-grained control over window timing by allowing specification of
      * the exact start time for the first window. Subsequent windows follow consecutively.
      *
-     * <p>The start time supplier is called once to determine when windowing begins. This is useful
+     * <p>The start time supplier is called once, when the returned stream is first traversed (not when this
+     * method is called), to determine when windowing begins. This is useful
      * for aligning windows to specific time boundaries (e.g., minute boundaries, hour boundaries)
      * or synchronizing windows across multiple streams.
      *
@@ -16746,7 +17428,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>Each window starts at increments of the specified increment duration. When increment
      * is less than duration, windows overlap, allowing elements to appear in multiple windows.
      * When increment equals duration, windows are adjacent (tumbling windows). When increment
-     * exceeds duration, there are gaps between windows.
+     * exceeds duration, there are gaps between windows, and an element that arrives in a gap belongs to
+     * no window: it is dropped without notice.
      *
      * <p>Elements are timestamped when the window iterator processes them using the system clock.
      * To assign windows from timestamps carried by the elements, use an overload with
@@ -16940,7 +17623,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param async {@code true} to enable asynchronous element pulling, {@code false} for synchronous
      * @return a new Stream where each element is a collection from a sliding window
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code duration} is {@code null} or is not positive, {@code increment} is {@code null} or is not positive, or {@code collectionSupplier} is {@code null}
+     * @throws IllegalArgumentException if {@code duration} is {@code null} or is not positive, {@code increment} is {@code null} or is not positive,
+     *         {@code startTimeSupplier} is {@code null}, or {@code collectionSupplier} is {@code null}
      */
     @Beta
     @SequentialOnly
@@ -16953,6 +17637,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         checkArgPositive(duration.toMillis(), "duration.toMillis()");
         checkArgNotNull(increment, cs.increment);
         checkArgPositive(increment.toMillis(), "increment.toMillis()");
+        checkArgNotNull(startTimeSupplier, cs.startTimeSupplier);
+        checkArgNotNull(collectionSupplier, cs.collectionSupplier);
 
         return window(duration, increment, startTimeSupplier, null, Collectors.toCollection(collectionSupplier), async);
     }
@@ -17165,8 +17851,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * the range of a {@code long} timestamp.</p>
      *
      * @param <R> the type of the result
-     * @param duration the duration for each window
-     * @param increment the increment duration for window starts
+     * @param duration the duration for each window; must be at least one millisecond
+     * @param increment the increment duration for window starts; must be at least one millisecond
      * @param startTimeSupplier the supplier for the first window's start time
      *            (an element whose processing or event time is before that start is dropped without notice)
      * @param windowHandler handler for late data and custom operations
@@ -17175,6 +17861,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a new Stream with aggregated sliding window results
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code duration} is {@code null} or is not positive, {@code increment} is {@code null} or is not positive,
+     *         {@code startTimeSupplier} is {@code null},
      *         a non-null {@code windowHandler} reports a non-positive cache size for late data, or {@code collector} is {@code null}
      */
     @Beta
@@ -17188,20 +17875,44 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         checkArgNotNull(increment, cs.increment);
         checkArgPositive(increment.toMillis(), "increment.toMillis()");
 
+        final int configuredCacheSize;
         if (windowHandler != null) {
-            checkArgPositive(windowHandler.cacheSizeForLateData(), "windowHandler.cacheSizeForLateData()");
+            try {
+                configuredCacheSize = windowHandler.cacheSizeForLateData();
+            } catch (final Throwable e) {
+                closeAfterFailure(e);
+                throw e;
+            }
+            checkArgPositive(configuredCacheSize, "windowHandler.cacheSizeForLateData()");
+        } else {
+            configuredCacheSize = 0;
         }
 
+        checkArgNotNull(startTimeSupplier, cs.startTimeSupplier);
         checkArgNotNull(collector, cs.collector);
 
-        final boolean isActionOnLateDataNotNull = windowHandler != null && windowHandler.onLateDataAction() != null;
-        final boolean isEventTimeExtractorNull = windowHandler == null || windowHandler.timeExtractor() == null;
-        final boolean delayForLateData = isActionOnLateDataNotNull && windowHandler.delayForLateData();
-        final int windowResultCacheSize = isActionOnLateDataNotNull ? windowHandler.cacheSizeForLateData() : 0;
+        final WindowHandler.OnLateDataAction<T, R> actionOnLateData;
+        final ToLongFunction<T> rawTimeExtractor;
+        final boolean isActionOnLateDataNotNull;
+        final boolean isEventTimeExtractorNull;
+        final boolean delayForLateData;
+        final int windowResultCacheSize;
+        final ObjLongFunction<? super T, Timed<T>> timedMapper;
 
-        final WindowHandler.OnLateDataAction<T, R> actionOnLateData = isActionOnLateDataNotNull ? windowHandler.onLateDataAction() : null;
-        final ToLongFunction<T> timeExtractor = isEventTimeExtractorNull ? e -> System.currentTimeMillis() : windowHandler.timeExtractor();
-        final ObjLongFunction<? super T, Timed<T>> timedMapper = timedMapper(windowHandler);
+        try {
+            actionOnLateData = windowHandler == null ? null : windowHandler.onLateDataAction();
+            rawTimeExtractor = windowHandler == null ? null : windowHandler.timeExtractor();
+            isActionOnLateDataNotNull = actionOnLateData != null;
+            isEventTimeExtractorNull = rawTimeExtractor == null;
+            delayForLateData = isActionOnLateDataNotNull && windowHandler.delayForLateData();
+            windowResultCacheSize = isActionOnLateDataNotNull ? configuredCacheSize : 0;
+            timedMapper = timedMapper(windowHandler);
+        } catch (final Throwable e) {
+            closeAfterFailure(e);
+            throw e;
+        }
+
+        final ToLongFunction<T> timeExtractor = isEventTimeExtractorNull ? e -> System.currentTimeMillis() : rawTimeExtractor;
 
         final ArrayBlockingQueue<T> queueToBuffer = !async || this instanceof ArrayStream ? null : new ArrayBlockingQueue<>(DEFAULT_BUFFERED_SIZE_PER_ITERATOR);
         final MutableBoolean hasMore = MutableBoolean.of(true); // cleared by the buffering thread once the source is exhausted
@@ -17215,18 +17926,16 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             // Not pre-sized: cacheSizeForLateData may be huge ("keep everything"); the deque grows with the windows produced.
             private final Deque<Tuple2<long[], R>> windowResultCacheForLateData = isActionOnLateDataNotNull ? new ArrayDeque<>() : null;
 
-            private Iterator<Timed<T>> queueIter;
-
             private Supplier<Object> supplier;
             private BiConsumer<Object, ? super T> accumulator;
             private Function<Object, R> finisher;
+            private boolean identityFinish;
 
             private volatile ObjIteratorEx<T> iter;
             private volatile boolean closed;
             private Timed<T> timedNext = null;
             private T next = null;
 
-            private long startTime;
             private long fromTime;
             private long endTime;
             private long prevEndTime;
@@ -17252,8 +17961,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 if (useQueue && queue.size() > 0) {
                     // The overlap queue is in ARRIVAL order, which for out-of-order event times is not timestamp
                     // order: the last queued element need not carry the greatest timestamp, so look for any queued
-                    // element that still belongs to a window at or after fromTime (checking only the last one
-                    // silently skipped windows made up of earlier-queued, later-stamped elements).
+                    // element that still belongs to a window at or after fromTime.
                     for (final Timed<T> queued : queue) {
                         if (queued.timestamp() >= fromTime) {
                             return true;
@@ -17267,10 +17975,11 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 }
 
                 if (timedNext == null || timedNext.timestamp() < fromTime) {
+                    timedNext = null;
+
                     while (!closed && iter.hasNext()) {
                         next = iter.next();
-                        now = System.currentTimeMillis();
-                        eventTime = isEventTimeExtractorNull ? now : timeExtractor.applyAsLong(next);
+                        eventTime = isEventTimeExtractorNull ? (now = System.currentTimeMillis()) : timeExtractor.applyAsLong(next);
 
                         if (isActionOnLateDataNotNull && eventTime < prevEndTime) {
                             dispatchLateData(windowResultCacheForLateData, 1, eventTime, next, actionOnLateData);
@@ -17287,6 +17996,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                             break;
                         }
                     }
+
+                    next = null;
                 }
 
                 if (timedNext == null) {
@@ -17305,7 +18016,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 final Object container = supplier.get();
 
                 if (useQueue && queue.size() > 0) {
-                    queueIter = queue.iterator();
+                    final Iterator<Timed<T>> queueIter = queue.iterator();
                     Timed<T> e = null;
 
                     while (queueIter.hasNext()) {
@@ -17321,7 +18032,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                     }
                 }
 
-                final long nextStartTime = Math.addExact(fromTime, incrementInMillis);
+                // Only needed when useQueue is true (incrementInMillis < durationInMillis), where fromTime + incrementInMillis < endTime <= Long.MAX_VALUE.
+                final long nextStartTime = useQueue ? fromTime + incrementInMillis : 0L;
 
                 if (timedNext != null && timedNext.timestamp() >= fromTime && timedNext.timestamp() < endTime) {
                     accumulator.accept(container, timedNext.value());
@@ -17349,8 +18061,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                     if (queueToBuffer == null || eventTimeOnly) {
                         while (!closed && (eventTimeOnly || (now = System.currentTimeMillis()) < endTime) && iter.hasNext()) {
                             next = iter.next();
-                            now = System.currentTimeMillis();
-                            eventTime = isEventTimeExtractorNull ? now : timeExtractor.applyAsLong(next);
+                            eventTime = isEventTimeExtractorNull ? (now = System.currentTimeMillis()) : timeExtractor.applyAsLong(next);
 
                             if (isActionOnLateDataNotNull && eventTime < prevEndTime) {
                                 dispatchLateData(windowResultCacheForLateData, 1, eventTime, next, actionOnLateData);
@@ -17374,22 +18085,34 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                     } else {
                         try {
                             while (!closed && (now = System.currentTimeMillis()) < endTime) {
-                                // Poll in short slices so that an exhausted source (hasMore false, queue drained) closes
-                                // the window at once instead of after the full remaining wall-clock duration.
-                                next = queueToBuffer.poll(Math.min(endTime - now, MAX_WAIT_TIME_FOR_QUEUE_POLL), TimeUnit.MILLISECONDS);
+                                // Poll non-blockingly first, and only block when the producer is still active so trailing
+                                // overlapping windows do not sleep after the source is exhausted.
+                                next = queueToBuffer.poll();
+
+                                if (next == null) {
+                                    if (hasMore.isTrue()) {
+                                        next = queueToBuffer.poll(Math.min(endTime - now, MAX_WAIT_TIME_FOR_QUEUE_POLL), TimeUnit.MILLISECONDS);
+                                    } else {
+                                        next = queueToBuffer.poll();
+                                    }
+                                }
 
                                 if (next == null) {
                                     if (hasMore.isFalse() && queueToBuffer.isEmpty()) {
-                                        break;
-                                    }
+                                        // Check iter.hasNext() so any worker failure in eHolder propagates immediately instead of emitting a truncated window.
+                                        if (!iter.hasNext()) {
+                                            break;
+                                        }
 
-                                    continue;
+                                        next = iter.next();
+                                    } else {
+                                        continue;
+                                    }
                                 } else if (next == NONE) { // refer to Stream.parallelConcatIterators
                                     next = null;
                                 }
 
-                                now = System.currentTimeMillis();
-                                eventTime = isEventTimeExtractorNull ? now : timeExtractor.applyAsLong(next);
+                                eventTime = isEventTimeExtractorNull ? (now = System.currentTimeMillis()) : timeExtractor.applyAsLong(next);
 
                                 if (isActionOnLateDataNotNull && eventTime < prevEndTime) {
                                     dispatchLateData(windowResultCacheForLateData, 1, eventTime, next, actionOnLateData);
@@ -17411,12 +18134,15 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                                 }
                             }
                         } catch (final InterruptedException e) {
+                            Thread.currentThread().interrupt();
                             throw toRuntimeException(e);
                         }
                     }
                 }
 
-                final R ret = finisher.apply(container);
+                // A non-identity collector whose finisher() returned null must fail when applied (NPE, as in groupTo
+                // and java.util.stream), not silently return the raw container: test the characteristic.
+                final R ret = identityFinish ? (R) container : finisher.apply(container);
 
                 if (windowResultCacheForLateData != null) {
                     if (windowResultCacheForLateData.size() >= windowResultCacheSize) {
@@ -17451,15 +18177,24 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             private void init() {
                 if (!initialized) {
-                    initialized = true;
-
                     supplier = (Supplier<Object>) collector.supplier();
                     accumulator = (BiConsumer<Object, ? super T>) collector.accumulator();
-                    finisher = (Function<Object, R>) collector.finisher();
+                    identityFinish = isIdentityFinish(collector);
+                    finisher = identityFinish ? null : (Function<Object, R>) collector.finisher();
 
                     if (closed) {
                         return;
                     }
+
+                    final long initialStartTime = startTimeSupplier.getAsLong();
+                    final long initialEndTime = Math.addExact(initialStartTime, durationInMillis);
+
+                    if (closed) {
+                        return;
+                    }
+
+                    fromTime = initialStartTime;
+                    endTime = initialEndTime;
 
                     if (queueToBuffer == null) {
                         iter = iteratorEx();
@@ -17474,15 +18209,13 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                         return;
                     }
 
-                    startTime = startTimeSupplier.getAsLong();
-                    fromTime = startTime;
-                    endTime = Math.addExact(fromTime, durationInMillis);
+                    initialized = true;
                 }
             }
         };
 
         final ObjIteratorEx<R> resultIter = delayForLateData ? releaseOnEviction(windowIter, windowResultCacheSize) : new WindowIterator<>(windowIter);
-        return newStream(resultIter, false, null, mergeCloseHandlers(resultIter::closeResource, closeHandlers()));
+        return newStream(resultIter, false, null, mergeCloseHandlers(resultIter::closeResource, closeHandlers(), true));
     }
 
     /**
@@ -17644,8 +18377,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * {@code maxWindowSize} is followed by one that starts at the current time.
      *
      * @param <C> the type of the collection
-     * @param maxDuration the maximum duration for each window
-     * @param maxWindowSize the maximum number of elements
+     * @param maxDuration the maximum duration for each window; must be at least one millisecond
+     * @param maxWindowSize the maximum number of elements for each window; must be positive
      * @param startTimeSupplier the supplier for start time in milliseconds
      *            (an element whose processing or event time is before that start is dropped without notice)
      * @param collectionSupplier the supplier for collection instances
@@ -17687,15 +18420,16 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * the range of a {@code long} timestamp.</p>
      *
      * @param <C> the type of the collection
-     * @param maxDuration the maximum duration for each window
-     * @param maxWindowSize the maximum number of elements
+     * @param maxDuration the maximum duration for each window; must be at least one millisecond
+     * @param maxWindowSize the maximum number of elements for each window; must be positive
      * @param startTimeSupplier the supplier for start time
      *            (an element whose processing or event time is before that start is dropped without notice)
      * @param collectionSupplier the supplier for collections
      * @param async {@code true} for asynchronous element pulling
      * @return a new Stream where each element is a bounded collection
      * @throws IllegalStateException if the stream is already closed
-     * @throws IllegalArgumentException if {@code maxDuration} is {@code null} or is not positive, {@code maxWindowSize} is non-positive, or {@code collectionSupplier} is {@code null}
+     * @throws IllegalArgumentException if {@code maxDuration} is {@code null} or is not positive, {@code maxWindowSize} is non-positive,
+     *         {@code startTimeSupplier} is {@code null}, or {@code collectionSupplier} is {@code null}
      */
     @Beta
     @SequentialOnly
@@ -17707,6 +18441,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         checkArgNotNull(maxDuration, cs.maxDuration);
         checkArgPositive(maxDuration.toMillis(), "maxDuration.toMillis()");
         checkArgPositive(maxWindowSize, cs.maxWindowSize);
+        checkArgNotNull(startTimeSupplier, cs.startTimeSupplier);
+        checkArgNotNull(collectionSupplier, cs.collectionSupplier);
 
         return window(maxDuration, maxWindowSize, startTimeSupplier, null, Collectors.toCollection(collectionSupplier), async);
     }
@@ -17751,8 +18487,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * {@code maxWindowSize} is followed by one that starts at the current time.
      *
      * @param <R> the type of the result
-     * @param maxDuration the maximum duration for each window
-     * @param maxWindowSize the maximum number of elements
+     * @param maxDuration the maximum duration for each window; must be at least one millisecond
+     * @param maxWindowSize the maximum number of elements for each window; must be positive
      * @param collector a Collector to aggregate window elements
      * @return a new Stream where each element is an aggregation result
      * @throws IllegalStateException if the stream is already closed
@@ -17808,8 +18544,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * {@code maxWindowSize} is followed by one that starts at the current time.
      *
      * @param <R> the type of the result
-     * @param maxDuration the maximum duration for each window
-     * @param maxWindowSize the maximum number of elements
+     * @param maxDuration the maximum duration for each window; must be at least one millisecond
+     * @param maxWindowSize the maximum number of elements for each window; must be positive
      * @param startTimeSupplier the supplier for start time in milliseconds
      *            (an element whose processing or event time is before that start is dropped without notice)
      * @param collector a Collector to aggregate window elements
@@ -17844,7 +18580,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <ul>
      * <li>Event-time based bounded windows</li>
      * <li>Late data detection in bounded batches</li>
-     * <li>Watermark processing with size limits</li>
+     * <li>Replay of historical event-time data with size limits</li>
      * <li>Result updates for late arrivals</li>
      * </ul>
      *
@@ -17883,8 +18619,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * the range of a {@code long} timestamp.</p>
      *
      * @param <R> the type of the result
-     * @param maxDuration the maximum duration for each window
-     * @param maxWindowSize the maximum number of elements
+     * @param maxDuration the maximum duration for each window; must be at least one millisecond
+     * @param maxWindowSize the maximum number of elements for each window; must be positive
      * @param startTimeSupplier the supplier for start time
      *            (an element whose processing or event time is before that start is dropped without notice)
      * @param windowHandler handler for late data and custom operations; may be null. When it supplies a
@@ -17929,8 +18665,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * the range of a {@code long} timestamp.</p>
      *
      * @param <R> the type of the result
-     * @param maxDuration the maximum duration for each window
-     * @param maxWindowSize the maximum number of elements
+     * @param maxDuration the maximum duration for each window; must be at least one millisecond
+     * @param maxWindowSize the maximum number of elements for each window; must be positive
      * @param startTimeSupplier the supplier for start time
      *            (an element whose processing or event time is before that start is dropped without notice)
      * @param windowHandler handler for late data and custom operations
@@ -17939,6 +18675,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a new Stream where each element is an aggregation result
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code maxDuration} is {@code null} or is not positive, {@code maxWindowSize} is non-positive,
+     *         {@code startTimeSupplier} is {@code null},
      *         a non-null {@code windowHandler} reports a non-positive cache size for late data, or {@code collector} is {@code null}
      */
     @Beta
@@ -17951,20 +18688,44 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         checkArgPositive(maxDuration.toMillis(), "maxDuration.toMillis()");
         checkArgPositive(maxWindowSize, cs.maxWindowSize);
 
+        final int configuredCacheSize;
         if (windowHandler != null) {
-            checkArgPositive(windowHandler.cacheSizeForLateData(), "windowHandler.cacheSizeForLateData()");
+            try {
+                configuredCacheSize = windowHandler.cacheSizeForLateData();
+            } catch (final Throwable e) {
+                closeAfterFailure(e);
+                throw e;
+            }
+            checkArgPositive(configuredCacheSize, "windowHandler.cacheSizeForLateData()");
+        } else {
+            configuredCacheSize = 0;
         }
 
+        checkArgNotNull(startTimeSupplier, cs.startTimeSupplier);
         checkArgNotNull(collector, cs.collector);
 
-        final boolean isActionOnLateDataNotNull = windowHandler != null && windowHandler.onLateDataAction() != null;
-        final boolean isEventTimeExtractorNull = windowHandler == null || windowHandler.timeExtractor() == null;
-        final boolean delayForLateData = isActionOnLateDataNotNull && windowHandler.delayForLateData();
-        final int windowResultCacheSize = isActionOnLateDataNotNull ? windowHandler.cacheSizeForLateData() : 0;
+        final WindowHandler.OnLateDataAction<T, R> actionOnLateData;
+        final ToLongFunction<T> rawTimeExtractor;
+        final boolean isActionOnLateDataNotNull;
+        final boolean isEventTimeExtractorNull;
+        final boolean delayForLateData;
+        final int windowResultCacheSize;
+        final ObjLongFunction<? super T, Timed<T>> timedMapper;
 
-        final WindowHandler.OnLateDataAction<T, R> actionOnLateData = isActionOnLateDataNotNull ? windowHandler.onLateDataAction() : null;
-        final ToLongFunction<T> timeExtractor = isEventTimeExtractorNull ? e -> System.currentTimeMillis() : windowHandler.timeExtractor();
-        final ObjLongFunction<? super T, Timed<T>> timedMapper = timedMapper(windowHandler);
+        try {
+            actionOnLateData = windowHandler == null ? null : windowHandler.onLateDataAction();
+            rawTimeExtractor = windowHandler == null ? null : windowHandler.timeExtractor();
+            isActionOnLateDataNotNull = actionOnLateData != null;
+            isEventTimeExtractorNull = rawTimeExtractor == null;
+            delayForLateData = isActionOnLateDataNotNull && windowHandler.delayForLateData();
+            windowResultCacheSize = isActionOnLateDataNotNull ? configuredCacheSize : 0;
+            timedMapper = timedMapper(windowHandler);
+        } catch (final Throwable e) {
+            closeAfterFailure(e);
+            throw e;
+        }
+
+        final ToLongFunction<T> timeExtractor = isEventTimeExtractorNull ? e -> System.currentTimeMillis() : rawTimeExtractor;
 
         final ArrayBlockingQueue<T> queueToBuffer = !async || this instanceof ArrayStream ? null : new ArrayBlockingQueue<>(DEFAULT_BUFFERED_SIZE_PER_ITERATOR);
         final MutableBoolean hasMore = MutableBoolean.of(true); // cleared by the buffering thread once the source is exhausted
@@ -17978,13 +18739,13 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             private Supplier<Object> supplier = null;
             private BiConsumer<Object, ? super T> accumulator = null;
             private Function<Object, R> finisher = null;
+            private boolean identityFinish = false;
 
             private volatile ObjIteratorEx<T> iter;
             private volatile boolean closed;
             private Timed<T> timedNext = null;
             private T next = null;
 
-            private long startTime;
             private long fromTime;
             private long endTime;
             private long prevEndTime;
@@ -18013,10 +18774,11 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 }
 
                 if (timedNext == null || timedNext.timestamp() < fromTime) {
+                    timedNext = null;
+
                     while (!closed && iter.hasNext()) {
                         next = iter.next();
-                        now = System.currentTimeMillis();
-                        eventTime = isEventTimeExtractorNull ? now : timeExtractor.applyAsLong(next);
+                        eventTime = isEventTimeExtractorNull ? (now = System.currentTimeMillis()) : timeExtractor.applyAsLong(next);
 
                         if (isActionOnLateDataNotNull && eventTime < prevEndTime) {
                             dispatchLateData(windowResultCacheForLateData, 2, eventTime, next, actionOnLateData);
@@ -18033,6 +18795,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                             break;
                         }
                     }
+
+                    next = null;
                 }
 
                 if (timedNext == null) {
@@ -18069,8 +18833,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                     if (queueToBuffer == null || eventTimeOnly) {
                         while (!closed && cnt < maxWindowSize && (eventTimeOnly || (now = System.currentTimeMillis()) < endTime) && iter.hasNext()) {
                             next = iter.next();
-                            now = System.currentTimeMillis();
-                            eventTime = isEventTimeExtractorNull ? now : timeExtractor.applyAsLong(next);
+                            eventTime = isEventTimeExtractorNull ? (now = System.currentTimeMillis()) : timeExtractor.applyAsLong(next);
 
                             if (isActionOnLateDataNotNull && eventTime < prevEndTime) {
                                 dispatchLateData(windowResultCacheForLateData, 2, eventTime, next, actionOnLateData);
@@ -18092,22 +18855,32 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                     } else {
                         try {
                             while (!closed && cnt < maxWindowSize && (now = System.currentTimeMillis()) < endTime) {
-                                // Poll in short slices so that an exhausted source (hasMore false, queue drained) closes
-                                // the window at once instead of after the full remaining wall-clock duration.
-                                next = queueToBuffer.poll(Math.min(endTime - now, MAX_WAIT_TIME_FOR_QUEUE_POLL), TimeUnit.MILLISECONDS);
+                                next = queueToBuffer.poll();
+
+                                if (next == null) {
+                                    if (hasMore.isTrue()) {
+                                        next = queueToBuffer.poll(Math.min(endTime - now, MAX_WAIT_TIME_FOR_QUEUE_POLL), TimeUnit.MILLISECONDS);
+                                    } else {
+                                        next = queueToBuffer.poll();
+                                    }
+                                }
 
                                 if (next == null) {
                                     if (hasMore.isFalse() && queueToBuffer.isEmpty()) {
-                                        break;
-                                    }
+                                        // Check iter.hasNext() so any worker failure in eHolder propagates immediately instead of emitting a truncated window.
+                                        if (!iter.hasNext()) {
+                                            break;
+                                        }
 
-                                    continue;
+                                        next = iter.next();
+                                    } else {
+                                        continue;
+                                    }
                                 } else if (next == NONE) { // refer to Stream.parallelConcatIterators
                                     next = null;
                                 }
 
-                                now = System.currentTimeMillis();
-                                eventTime = isEventTimeExtractorNull ? now : timeExtractor.applyAsLong(next);
+                                eventTime = isEventTimeExtractorNull ? (now = System.currentTimeMillis()) : timeExtractor.applyAsLong(next);
 
                                 if (isActionOnLateDataNotNull && eventTime < prevEndTime) {
                                     dispatchLateData(windowResultCacheForLateData, 2, eventTime, next, actionOnLateData);
@@ -18127,29 +18900,30 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                                 }
                             }
                         } catch (final InterruptedException e) {
+                            Thread.currentThread().interrupt();
                             throw toRuntimeException(e);
                         }
                     }
                 }
 
-                final R ret = finisher.apply(container);
+                // A non-identity collector whose finisher() returned null must fail when applied (NPE, as in groupTo
+                // and java.util.stream), not silently return the raw container: test the characteristic.
+                final R ret = identityFinish ? (R) container : finisher.apply(container);
 
                 // Where the next window starts:
                 //  - an element at/after endTime is pending (the window closed on event time): endTime;
-                //  - processing time: min(endTime, now), real-time anchoring (a count close restarts at the wall clock);
-                //  - event time, closed early on element count: the last ACCUMULATED event time, so already-buffered
-                //    earlier events are not dropped (never the time of an element that was ignored as late);
-                //  - event time, closed on the wall clock or at the end of the source: endTime. Restarting at the last
-                //    pulled element's time instead made consecutive windows overlap, absorbed truly late elements
-                //    silently (onLateData never fired), and after an ignored late element reopened the range just emitted.
+                //  - processing time: the wall clock, at most endTime (as in r156: not clamped to fromTime, so a backward clock
+                //    step does not make the next window drop the elements stamped with the earlier time - review 2026-11-27);
+                //  - event time, closed early on element count: the last accumulated event time in [fromTime, endTime);
+                //  - event time, closed on the wall clock or at the end of the source: endTime.
                 final long nextFromTime;
 
                 if (timedNext != null) {
-                    nextFromTime = N.min(endTime, timedNext.timestamp());
+                    nextFromTime = Math.min(endTime, timedNext.timestamp());
                 } else if (isEventTimeExtractorNull) {
-                    nextFromTime = N.min(endTime, System.currentTimeMillis());
+                    nextFromTime = Math.min(endTime, System.currentTimeMillis());
                 } else if (cnt >= maxWindowSize) {
-                    nextFromTime = N.min(endTime, N.max(lastAccumulatedEventTime, fromTime));
+                    nextFromTime = Math.min(endTime, lastAccumulatedEventTime);
                 } else {
                     nextFromTime = endTime;
                 }
@@ -18191,15 +18965,24 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             private void init() {
                 if (!initialized) {
-                    initialized = true;
-
                     supplier = (Supplier<Object>) collector.supplier();
                     accumulator = (BiConsumer<Object, ? super T>) collector.accumulator();
-                    finisher = (Function<Object, R>) collector.finisher();
+                    identityFinish = isIdentityFinish(collector);
+                    finisher = identityFinish ? null : (Function<Object, R>) collector.finisher();
 
                     if (closed) {
                         return;
                     }
+
+                    final long initialStartTime = startTimeSupplier.getAsLong();
+                    final long initialEndTime = Math.addExact(initialStartTime, maxDurationInMillis);
+
+                    if (closed) {
+                        return;
+                    }
+
+                    fromTime = initialStartTime;
+                    endTime = initialEndTime;
 
                     if (queueToBuffer == null) {
                         iter = iteratorEx();
@@ -18214,15 +18997,13 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                         return;
                     }
 
-                    startTime = startTimeSupplier.getAsLong();
-                    fromTime = startTime;
-                    endTime = Math.addExact(fromTime, maxDurationInMillis);
+                    initialized = true;
                 }
             }
         };
 
         final ObjIteratorEx<R> resultIter = delayForLateData ? releaseOnEviction(windowIter, windowResultCacheSize) : new WindowIterator<>(windowIter);
-        return newStream(resultIter, false, null, mergeCloseHandlers(resultIter::closeResource, closeHandlers()));
+        return newStream(resultIter, false, null, mergeCloseHandlers(resultIter::closeResource, closeHandlers(), true));
     }
 
     /**
@@ -18293,8 +19074,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * @param windowResultCache the cached {@code (range, result)} pairs, oldest first; a range is
      *            {@code {start, nominalEnd[, effectiveEnd]}}
-     * @param rangeEndIndex the index in a range of the (exclusive) end used for matching: {@code 1} for the nominal end,
-     *            {@code 2} for the effective end of a bounded window that closed early on count
+     * @param rangeEndIndex the index in a range of the (exclusive) end used for matching: {@code 1} for the nominal end
+     *            (sliding windows), {@code 2} for the effective end of a bounded window, i.e. where the next window starts
+     *            (before the nominal end when the window closed early on count)
      * @param eventTime the late element's event time
      * @param element the late element
      * @param action the late-data action; receives the range start and the nominal end
@@ -18365,6 +19147,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     // Detach all window-owned caches on close without clearing state an in-flight read is still using.
     private static final class WindowIterator<R> extends ObjIteratorEx<R> {
         private volatile ObjIteratorEx<R> delegate;
+        // A private lock, not this iterator's monitor: a parallel stream built on this iterator holds that monitor while
+        // a worker waits in hasNext() for the source, so close() would wait for the source's next element (or forever).
+        private final Object lock = new Object();
 
         private WindowIterator(final ObjIteratorEx<R> delegate) {
             this.delegate = delegate;
@@ -18389,7 +19174,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         @Override
         public void closeResource() {
             final ObjIteratorEx<R> current;
-            synchronized (this) {
+            synchronized (lock) {
                 current = delegate;
                 delegate = null;
             }
@@ -18566,9 +19351,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * use cases like session detection, pattern matching, or business
      * rule-based aggregation.
      *
-     * <p>For handling late data and watermarking in custom windows,
-     * implement caching of previous window results and handle late
-     * data in the collector or use a WindowHandler.
+     * <p>Custom windows have no late-data support: every element is stamped with the wall clock when it is received,
+     * and no {@link WindowHandler} can be supplied. To handle late data, cache previous window results and update them
+     * yourself, or use a duration-based overload that takes a {@code WindowHandler}, such as
+     * {@link #window(Duration, int, LongSupplier, WindowHandler, Collector)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -18663,6 +19449,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             private Supplier<Object> supplier;
             private BiConsumer<Object, ? super T> accumulator;
             private Function<Object, R> finisher;
+            private boolean identityFinish;
 
             private ObjIteratorEx<T> iter;
             private volatile boolean closed;
@@ -18698,6 +19485,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                             break;
                         }
                     }
+
+                    // review 2026-11-26 nit I4g: drop the last element read here (a rejected one, or the one now held by
+                    // timedFirst); next() reassigns `next` before reading it, so it need not stay reachable from this field.
+                    next = null;
                 }
 
                 return timedFirst.value() != none;
@@ -18741,7 +19532,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                     timedLast.set(none, 0);
                 }
 
-                return finisher.apply(container);
+                timedNext.set(none, 0);
+                next = null;
+
+                // review 2026-11-26: a non-identity collector whose finisher() returned null must fail when applied (NPE, as
+                // in groupTo and java.util.stream), not silently return the raw container: test the characteristic.
+                return identityFinish ? (R) container : finisher.apply(container);
             }
 
             @Override
@@ -18751,24 +19547,28 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             private void init() {
                 if (!initialized) {
-                    initialized = true;
-
                     supplier = (Supplier<Object>) collector.supplier();
                     accumulator = (BiConsumer<Object, ? super T>) collector.accumulator();
-                    finisher = (Function<Object, R>) collector.finisher();
+                    identityFinish = isIdentityFinish(collector);
+                    finisher = identityFinish ? null : (Function<Object, R>) collector.finisher();
+
+                    if (closed) {
+                        return;
+                    }
+
+                    startTime = startTimeSupplier.getAsLong();
 
                     if (closed) {
                         return;
                     }
 
                     iter = iteratorEx();
-
-                    startTime = startTimeSupplier.getAsLong();
+                    initialized = true;
                 }
             }
         });
 
-        return newStream(resultIter, false, null, mergeCloseHandlers(resultIter::closeResource, closeHandlers()));
+        return newStream(resultIter, false, null, mergeCloseHandlers(resultIter::closeResource, closeHandlers(), true));
     }
 
     /**
@@ -18903,6 +19703,11 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *     .forEach(window -> processAdaptiveWindow(window));
      * }</pre>
      *
+     * <p>For an in-memory array-backed stream every element is available immediately, so no timeout can elapse:
+     * the elements are read directly, windows are determined by {@code windowSplitter} alone, and
+     * {@code maxWaitForNextInMillis} is not invoked (do not rely on its side effects). For other sources a timeout
+     * of zero or less closes the window on whatever has already been read ahead, which depends on thread timing.
+     *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; buffers elements in the current window or active windows.
      *
      * @param <C> the type of the collection
@@ -18949,7 +19754,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * stream.window(
      *     (first, current, count) -> 5000 - Math.min(4000, count * 100),
      *     (first, current, next, count) ->
-     *         next.value().getSessionId() == current.value().getSessionId(),
+     *         next.value().getSessionId().equals(current.value().getSessionId()),
      *     Collectors.summarizingDouble(Event::getScore))
      *     .forEach(stats -> recordSessionStatistics(stats));
      * }</pre>
@@ -19053,10 +19858,14 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             private final T none = (T) NONE;
             private final TimedS<T> timedFirst = TimedS.of(none, 0);
 
-            /** Wall-clock instant until which the next element is awaited; saturates instead of overflowing. */
+            /** Wall-clock instant until which the next element is awaited; saturates instead of overflowing or underflowing. */
             private long deadlineForNext(final int cnt) {
                 final long wait = maxWaitForNextInMillis.applyAsLong(timedFirst, timedLast, cnt);
                 final long now = System.currentTimeMillis();
+
+                if (wait <= 0) {
+                    return now;
+                }
 
                 return wait > Long.MAX_VALUE - now ? Long.MAX_VALUE : now + wait;
             }
@@ -19067,6 +19876,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             private Supplier<Object> supplier;
             private BiConsumer<Object, ? super T> accumulator;
             private Function<Object, R> finisher;
+            private boolean identityFinish;
 
             private volatile ObjIteratorEx<T> iter;
             private volatile boolean closed;
@@ -19102,6 +19912,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                             break;
                         }
                     }
+
+                    // review 2026-11-26 nit I4g: drop the last element read here (a rejected one, or the one now held by
+                    // timedFirst); next() reassigns `next` before reading it, so it need not stay reachable from this field.
+                    next = null;
                 }
 
                 if (timedFirst.value() == none) {
@@ -19127,22 +19941,35 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                     long deadline = deadlineForNext(cnt);
 
                     while (!closed) {
-                        final long remaining = deadline - System.currentTimeMillis();
+                        final long cur = System.currentTimeMillis();
+                        final long remaining = cur >= deadline ? 0 : deadline - cur;
 
-                        // Poll in short slices so that an exhausted source (hasMore false, queue drained) ends the wait
-                        // at once instead of after the full maxWaitForNextInMillis.
-                        next = remaining <= 0 ? queueToBuffer.poll()
-                                : queueToBuffer.poll(Math.min(remaining, MAX_WAIT_TIME_FOR_QUEUE_POLL), TimeUnit.MILLISECONDS);
+                        next = queueToBuffer.poll();
+
+                        if (next == null && remaining > 0) {
+                            if (hasMore.isTrue()) {
+                                next = queueToBuffer.poll(Math.min(remaining, MAX_WAIT_TIME_FOR_QUEUE_POLL), TimeUnit.MILLISECONDS);
+                            } else {
+                                next = queueToBuffer.poll();
+                            }
+                        }
 
                         if (next == null) {
-                            if (remaining <= 0 || (hasMore.isFalse() && queueToBuffer.isEmpty())) {
+                            if (remaining <= 0) {
                                 break;
                             }
 
-                            continue;
-                        }
+                            if (hasMore.isFalse() && queueToBuffer.isEmpty()) {
+                                // Check iter.hasNext() so any worker failure in eHolder propagates immediately instead of emitting a truncated window.
+                                if (!iter.hasNext()) {
+                                    break;
+                                }
 
-                        if (next == NONE) { // refer to Stream.parallelConcatIterators
+                                next = iter.next();
+                            } else {
+                                continue;
+                            }
+                        } else if (next == NONE) { // refer to Stream.parallelConcatIterators
                             next = null;
                         }
 
@@ -19162,6 +19989,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                         }
                     }
                 } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
                     throw toRuntimeException(e);
                 }
 
@@ -19172,15 +20000,23 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                     timedLast.set(none, 0);
                 }
 
-                return finisher.apply(container);
+                timedNext.set(none, 0);
+                next = null;
+
+                // review 2026-11-26: a non-identity collector whose finisher() returned null must fail when applied (NPE, as
+                // in groupTo and java.util.stream), not silently return the raw container: test the characteristic.
+                return identityFinish ? (R) container : finisher.apply(container);
             }
 
             private final AtomicBoolean bufferReleased = new AtomicBoolean();
 
-            /** Stops the buffering thread and releases a temporary executor, once; a no-op on the synchronous path. */
+            /**
+             * Stops the buffering thread and releases a temporary executor, once. This window always buffers (an array
+             * source is handled by the splitter-only overload), so there is no synchronous path to exempt.
+             */
             private void releaseBuffer() {
                 final ObjIteratorEx<T> current = iter;
-                if (queueToBuffer != null && current != null && bufferReleased.compareAndSet(false, true)) {
+                if (current != null && bufferReleased.compareAndSet(false, true)) {
                     current.closeResource();
                 }
             }
@@ -19193,11 +20029,16 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             private void init() {
                 if (!initialized) {
-                    initialized = true;
-
                     supplier = (Supplier<Object>) collector.supplier();
                     accumulator = (BiConsumer<Object, ? super T>) collector.accumulator();
-                    finisher = (Function<Object, R>) collector.finisher();
+                    identityFinish = isIdentityFinish(collector);
+                    finisher = identityFinish ? null : (Function<Object, R>) collector.finisher();
+
+                    if (closed) {
+                        return;
+                    }
+
+                    startTime = startTimeSupplier.getAsLong();
 
                     if (closed) {
                         return;
@@ -19212,13 +20053,13 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                         return;
                     }
 
-                    startTime = startTimeSupplier.getAsLong();
+                    initialized = true;
                 }
             }
         };
 
         final ObjIteratorEx<R> resultIter = new WindowIterator<>(windowIter);
-        return newStream(resultIter, false, null, mergeCloseHandlers(resultIter::closeResource, closeHandlers()));
+        return newStream(resultIter, false, null, mergeCloseHandlers(resultIter::closeResource, closeHandlers(), true));
     }
 
     /**
@@ -19296,6 +20137,11 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * throws such an independent failure of the attached stream.
      * If interruption prevents delivery to the subscriber queue, the caller retains its interrupt status.
      *
+     * <p><b>Warning:</b> close this stream from the thread that traverses it, or after its traversal has stopped:
+     * closing hands the upstream over to the attached stream, so a {@code close()} from another thread while the main
+     * stream is still being traversed can let both read the upstream at the same time, or end {@code close()} with an
+     * {@code IllegalStateException}.
+     *
      * <p><b>Warning:</b> because the main stream waits for the terminal operation of the attached stream on close, a
      * short-circuiting terminal operation on the main stream (for example {@code limit(n).toList()} or
      * {@code findFirst()}) does <b>not</b> stop the subscriber: the subscriber keeps pulling until upstream is
@@ -19353,6 +20199,17 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * throws such an independent failure of the attached stream.
      * If interruption prevents delivery to the subscriber queue, the caller retains its interrupt status.
      *
+     * <p><b>Warning:</b> close this stream from the thread that traverses it, or after its traversal has stopped:
+     * closing hands the upstream over to the attached stream, so a {@code close()} from another thread while the main
+     * stream is still being traversed can let both read the upstream at the same time, or end {@code close()} with an
+     * {@code IllegalStateException}.
+     *
+     * <p><b>Warning:</b> because the main stream waits for the terminal operation of the attached stream on close, a
+     * short-circuiting terminal operation on the main stream (for example {@code limit(n).toList()} or
+     * {@code findFirst()}) does <b>not</b> stop the subscriber: the subscriber keeps pulling until upstream is
+     * exhausted, and the terminal operation of the main stream only returns after that. On an unbounded upstream
+     * the main stream therefore never returns unless the pipeline of the subscriber short-circuits by itself.
+     *
      * <p>To get the return value of the attached stream, an output parameter can be used:
      *
      * <p><b>Usage Examples:</b></p>
@@ -19396,14 +20253,21 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
     private Stream<T> addSubscriberForAll(final Throwables.Consumer<? super Stream<T>, ? extends Exception> consumerForNewStreamWithTerminalAction,
             final int queueSize, final long maxWaitForAddingElementToQueue, final Executor executor) {
-        final BlockingQueue<T> queue = newBoundedQueue(queueSize <= 0 ? DEFAULT_BUFFERED_SIZE_PER_ITERATOR : queueSize);
+        final BlockingQueue<T> queue = newBoundedQueue(queueSize);
         final ObjIterator<T> elements = iteratorEx();
         final T none = (T) NONE;
 
-        final MutableBoolean isMainStreamCompleted = MutableBoolean.of(false);
-        final MutableBoolean isSubscriberStreamCompleted = MutableBoolean.of(false);
-        final MutableBoolean isFailedToOfferToQueue = MutableBoolean.of(false);
-        final MutableInt nextCallCount = MutableInt.of(0); // it should end with 0 if there is no exception happening during hasNext()/next() call.
+        // deep review 2026-11-27 G04: AtomicBoolean (was MutableBoolean) for the flags one thread sets and the other reads.
+        // Once the subscriber sees isMainStreamCompleted it pulls the shared upstream itself, so that flag must publish the
+        // main thread's last upstream reads to it (volatile release/acquire), as isTakeCompletedInMainStream does in
+        // takeWhileAddSubscriber; a plain field gave no such guarantee. The same in the other three subscriber variants.
+        final AtomicBoolean isMainStreamCompleted = new AtomicBoolean(false);
+        final AtomicBoolean isUpstreamExhausted = new AtomicBoolean(false);
+        final AtomicBoolean isSubscriberStreamCompleted = new AtomicBoolean(false);
+        final AtomicBoolean isFailedToOfferToQueue = new AtomicBoolean(false);
+        // AtomicInteger (was MutableInt): incremented/decremented by the main-stream thread and read by the subscriber
+        // thread, which acts on its exact value, so the read needs a cross-thread visibility guarantee.
+        final AtomicInteger nextCallCount = new AtomicInteger(0); // it should end with 0 if there is no exception happening during hasNext()/next() call.
         // The main stream's own failure. The subscriber-side "main stream failed" signal carries it as its cause, and
         // closing the main stream never lets that derived signal replace it (see awaitSubscriber).
         final AtomicReference<Throwable> mainFailure = new AtomicReference<>();
@@ -19414,27 +20278,39 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public boolean hasNext() {
-                if ((next == null) && ((isFailedToOfferToQueue.isFalse() && isMainStreamCompleted.isFalse()) || queue.size() > 0)) {
+                if ((next == null) && ((!isFailedToOfferToQueue.get() && !isMainStreamCompleted.get()) || queue.size() > 0)) {
                     try {
                         do {
                             next = queue.poll(MAX_WAIT_TIME_FOR_QUEUE_POLL, TimeUnit.MILLISECONDS);
 
                             checkNextCallCountInMainStream(nextCallCount, isMainStreamCompleted, isExceptionThrown, mainFailure);
-                        } while (next == null && ((isFailedToOfferToQueue.isFalse() && isMainStreamCompleted.isFalse()) || queue.size() > 0));
+                        } while (next == null && ((!isFailedToOfferToQueue.get() && !isMainStreamCompleted.get()) || queue.size() > 0));
                     } catch (final InterruptedException e) {
+                        Thread.currentThread().interrupt();
                         throw toRuntimeException(e);
                     }
                 }
 
                 checkExceptionsForSubscriber(isFailedToOfferToQueue, nextCallCount, isMainStreamCompleted, queueSize, isExceptionThrown, mainFailure);
 
-                if (next == null && isMainStreamCompleted.isTrue()) {
+                if (next == null && !isFailedToOfferToQueue.get() && isMainStreamCompleted.get()) {
                     // Also after the subscriber caught the signal above and called hasNext() again (checkExceptionsForSubscriber
-                    // raises it only once): never pull from an upstream that has failed.
+                    // raises it only once): never pull from an upstream that has failed or lost queue delivery.
                     checkMainFailureBeforeUpstreamPull(isExceptionThrown, mainFailure);
+
+                    if (isUpstreamExhausted.get()) {
+                        return false;
+                    }
+
+                    if (elements.hasNext()) {
+                        return true;
+                    }
+
+                    isUpstreamExhausted.set(true);
+                    return false;
                 }
 
-                return next != null || (isMainStreamCompleted.isTrue() && elements.hasNext());
+                return next != null;
             }
 
             @Override
@@ -19450,7 +20326,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public void closeResource() {
-                isSubscriberStreamCompleted.setTrue();
+                isSubscriberStreamCompleted.set(true);
                 queue.clear();
 
                 // Once the main stream's own failure is recorded, raise nothing more here: runAsync closes this stream
@@ -19472,18 +20348,23 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             @Override
             public boolean hasNext() {
                 if (!hasNext) {
-                    nextCallCount.increment();
+                    nextCallCount.incrementAndGet();
 
                     try {
-                        hasNext = elements.hasNext();
+                        if (!isUpstreamExhausted.get()) {
+                            hasNext = elements.hasNext();
+                            if (!hasNext) {
+                                isUpstreamExhausted.set(true);
+                            }
+                        }
 
-                        nextCallCount.decrement();
+                        nextCallCount.decrementAndGet();
                     } catch (final Throwable t) {
                         mainFailure.compareAndSet(null, t);
                         throw t;
                     } finally {
-                        if (nextCallCount.value() > 0) { // exception happened. set nextCallCount to 2.
-                            nextCallCount.increment();
+                        if (nextCallCount.get() > 0) { // exception happened. set nextCallCount to 2.
+                            nextCallCount.incrementAndGet();
                         }
                     }
                 }
@@ -19493,20 +20374,24 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public T next() throws NoSuchElementException {
-                nextCallCount.increment();
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                nextCallCount.incrementAndGet();
 
                 try {
                     next = elements.next();
 
-                    nextCallCount.decrement();
+                    nextCallCount.decrementAndGet();
                 } catch (final Throwable t) {
                     mainFailure.compareAndSet(null, t);
                     throw t;
                 } finally {
                     hasNext = false;
 
-                    if (nextCallCount.value() > 0) { // exception happened. set nextCallCount to 2.
-                        nextCallCount.increment();
+                    if (nextCallCount.get() > 0) { // exception happened. set nextCallCount to 2.
+                        nextCallCount.incrementAndGet();
                     }
                 }
 
@@ -19514,30 +20399,14 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                     startNewStream();
                 }
 
-                if (isFailedToOfferToQueue.isFalse() && isSubscriberStreamCompleted.isFalse()) {
-                    // Offer the next element to the queue for subscriber stream to consume.
-                    // logger.debug("Adding element to queue for subscriber stream to consume: {}", next);
-                    try {
-                        if (!queue.offer(next == null ? none : next, maxWaitForAddingElementToQueue, TimeUnit.MILLISECONDS)
-                                && isSubscriberStreamCompleted.isFalse()) {
-                            isFailedToOfferToQueue.setTrue();
-                        }
-                    } catch (final Exception e) {
-                        // Subscriber delivery failure is isolated, but caller interruption must remain visible.
-                        if (e instanceof InterruptedException) {
-                            Thread.currentThread().interrupt();
-                        }
-                        logger.error(e, "Failed to add element to queue for subscriber stream to consume");
-                        isFailedToOfferToQueue.setTrue();
-                    }
-                }
+                offerToSubscriber(queue, next, maxWaitForAddingElementToQueue, isFailedToOfferToQueue, isSubscriberStreamCompleted);
 
                 return next;
             }
 
             @Override
             public void closeResource() {
-                isMainStreamCompleted.setTrue();
+                isMainStreamCompleted.set(true);
 
                 if (!isNewStreamStarted) {
                     startNewStream();
@@ -19549,15 +20418,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             private void startNewStream() {
                 isNewStreamStarted = true;
 
-                if (executor == null) {
-                    futureForNewStream = Stream.of(iterForSubscriberStream)
-                            .onClose(iterForSubscriberStream::closeResource)
-                            .runAsync(consumerForNewStreamWithTerminalAction);
-                } else {
-                    futureForNewStream = Stream.of(iterForSubscriberStream)
-                            .onClose(iterForSubscriberStream::closeResource)
-                            .runAsync(consumerForNewStreamWithTerminalAction, executor);
-                }
+                futureForNewStream = startSubscriber(iterForSubscriberStream, consumerForNewStreamWithTerminalAction, executor);
             }
         };
 
@@ -19585,6 +20446,17 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * (for example one thrown by {@code iterator().next()}) and then closes the main stream, {@code close()} still
      * throws such an independent failure of the attached stream.
      * If interruption prevents delivery to the subscriber queue, the caller retains its interrupt status.
+     *
+     * <p><b>Warning:</b> close this stream from the thread that traverses it, or after its traversal has stopped:
+     * closing hands the upstream over to the attached stream, so a {@code close()} from another thread while the main
+     * stream is still being traversed can let both read the upstream at the same time, or end {@code close()} with an
+     * {@code IllegalStateException}.
+     *
+     * <p><b>Warning:</b> as with {@link #addSubscriber(Throwables.Consumer)}, a short-circuiting terminal operation on
+     * the main stream (for example {@code limit(n).toList()}) does <b>not</b> stop the subscriber: on close, the main
+     * stream waits for the subscriber, which keeps pulling (and filtering) the upstream until it is exhausted. On an
+     * unbounded upstream the main stream therefore never returns unless the pipeline of the subscriber short-circuits by
+     * itself.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -19644,6 +20516,17 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * throws such an independent failure of the attached stream.
      * If interruption prevents delivery to the subscriber queue, the caller retains its interrupt status.
      *
+     * <p><b>Warning:</b> close this stream from the thread that traverses it, or after its traversal has stopped:
+     * closing hands the upstream over to the attached stream, so a {@code close()} from another thread while the main
+     * stream is still being traversed can let both read the upstream at the same time, or end {@code close()} with an
+     * {@code IllegalStateException}.
+     *
+     * <p><b>Warning:</b> as with {@link #addSubscriber(Throwables.Consumer)}, a short-circuiting terminal operation on
+     * the main stream (for example {@code limit(n).toList()}) does <b>not</b> stop the subscriber: on close, the main
+     * stream waits for the subscriber, which keeps pulling (and filtering) the upstream until it is exhausted. On an
+     * unbounded upstream the main stream therefore never returns unless the pipeline of the subscriber short-circuits by
+     * itself.
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Stream.of(1, 2, 3, 4, 5)
@@ -19691,14 +20574,17 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     private Stream<T> addSubscriberForFilter(final Predicate<? super T> predicate,
             final Throwables.Consumer<? super Stream<T>, ? extends Exception> consumerForNewStreamWithTerminalAction, final int queueSize,
             final long maxWaitForAddingElementToQueue, final Executor executor) {
-        final BlockingQueue<T> queue = newBoundedQueue(queueSize <= 0 ? DEFAULT_BUFFERED_SIZE_PER_ITERATOR : queueSize);
+        final BlockingQueue<T> queue = newBoundedQueue(queueSize);
         final ObjIterator<T> elements = iteratorEx();
         final T none = (T) NONE;
 
-        final MutableBoolean isMainStreamCompleted = MutableBoolean.of(false);
-        final MutableBoolean isSubscriberStreamCompleted = MutableBoolean.of(false);
-        final MutableBoolean isFailedToOfferToQueue = MutableBoolean.of(false);
-        final MutableInt nextCallCount = MutableInt.of(0); // it should end with 0 if there is no exception happening during hasNext()/next() call.
+        final AtomicBoolean isMainStreamCompleted = new AtomicBoolean(false);
+        final AtomicBoolean isUpstreamExhausted = new AtomicBoolean(false);
+        final AtomicBoolean isSubscriberStreamCompleted = new AtomicBoolean(false);
+        final AtomicBoolean isFailedToOfferToQueue = new AtomicBoolean(false);
+        // AtomicInteger (was MutableInt): incremented/decremented by the main-stream thread and read by the subscriber
+        // thread, which acts on its exact value, so the read needs a cross-thread visibility guarantee.
+        final AtomicInteger nextCallCount = new AtomicInteger(0); // it should end with 0 if there is no exception happening during hasNext()/next() call.
         // The main stream's own failure. The subscriber-side "main stream failed" signal carries it as its cause, and
         // closing the main stream never lets that derived signal replace it (see awaitSubscriber).
         final AtomicReference<Throwable> mainFailure = new AtomicReference<>();
@@ -19709,14 +20595,15 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public boolean hasNext() {
-                if ((next == null) && ((isFailedToOfferToQueue.isFalse() && isMainStreamCompleted.isFalse()) || queue.size() > 0)) {
+                if ((next == null) && ((!isFailedToOfferToQueue.get() && !isMainStreamCompleted.get()) || queue.size() > 0)) {
                     try {
                         do {
                             next = queue.poll(MAX_WAIT_TIME_FOR_QUEUE_POLL, TimeUnit.MILLISECONDS);
 
                             checkNextCallCountInMainStream(nextCallCount, isMainStreamCompleted, isExceptionThrown, mainFailure);
-                        } while (next == null && ((isFailedToOfferToQueue.isFalse() && isMainStreamCompleted.isFalse()) || queue.size() > 0));
+                        } while (next == null && ((!isFailedToOfferToQueue.get() && !isMainStreamCompleted.get()) || queue.size() > 0));
                     } catch (final InterruptedException e) {
+                        Thread.currentThread().interrupt();
                         throw toRuntimeException(e);
                     }
                 }
@@ -19726,17 +20613,24 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 // before the failure reached anyone.
                 checkExceptionsForSubscriber(isFailedToOfferToQueue, nextCallCount, isMainStreamCompleted, queueSize, isExceptionThrown, mainFailure);
 
-                if (next == null && isFailedToOfferToQueue.isFalse() && isMainStreamCompleted.isTrue()) {
+                if (next == null && !isFailedToOfferToQueue.get() && isMainStreamCompleted.get()) {
                     checkMainFailureBeforeUpstreamPull(isExceptionThrown, mainFailure);
 
-                    while (elements.hasNext()) {
-                        next = elements.next();
+                    if (!isUpstreamExhausted.get()) {
+                        while (true) {
+                            if (!elements.hasNext()) {
+                                isUpstreamExhausted.set(true);
+                                break;
+                            }
 
-                        if (!predicate.test(next)) {
-                            next = next == null ? none : next;
-                            break;
-                        } else {
-                            next = null;
+                            next = elements.next();
+
+                            if (!predicate.test(next)) {
+                                next = next == null ? none : next;
+                                break;
+                            } else {
+                                next = null;
+                            }
                         }
                     }
                 }
@@ -19757,7 +20651,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public void closeResource() {
-                isSubscriberStreamCompleted.setTrue();
+                isSubscriberStreamCompleted.set(true);
                 queue.clear();
 
                 // Once the main stream's own failure is recorded, raise nothing more here: runAsync closes this stream
@@ -19779,10 +20673,18 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             @Override
             public boolean hasNext() {
                 if (!hasNext) {
-                    nextCallCount.increment();
+                    // A failure to start the subscriber task is not a failure of the main stream (as in addSubscriber and
+                    // takeWhileAddSubscriber, review 2026-11-27): it leaves nextCallCount balanced and is not recorded.
+                    Throwable startFailure = null;
+                    nextCallCount.incrementAndGet();
 
                     try {
-                        while (elements.hasNext()) {
+                        while (!isUpstreamExhausted.get()) {
+                            if (!elements.hasNext()) {
+                                isUpstreamExhausted.set(true);
+                                break;
+                            }
+
                             next = elements.next();
 
                             if (predicate.test(next)) {
@@ -19790,34 +20692,29 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                                 break;
                             } else {
                                 if (!isNewStreamStarted) {
-                                    startNewStream();
-                                }
-
-                                if (isFailedToOfferToQueue.isFalse() && isSubscriberStreamCompleted.isFalse()) {
                                     try {
-                                        if (!queue.offer(next == null ? none : next, maxWaitForAddingElementToQueue, TimeUnit.MILLISECONDS)
-                                                && isSubscriberStreamCompleted.isFalse()) {
-                                            isFailedToOfferToQueue.setTrue();
-                                        }
-                                    } catch (final Exception e) {
-                                        // Subscriber delivery failure is isolated, but caller interruption must remain visible.
-                                        if (e instanceof InterruptedException) {
-                                            Thread.currentThread().interrupt();
-                                        }
-                                        logger.error(e, "Failed to add element to queue for subscriber stream to consume");
-                                        isFailedToOfferToQueue.setTrue();
+                                        startNewStream();
+                                    } catch (final Throwable t) {
+                                        nextCallCount.decrementAndGet();
+                                        startFailure = t;
+                                        throw t;
                                     }
                                 }
+
+                                offerToSubscriber(queue, next, maxWaitForAddingElementToQueue, isFailedToOfferToQueue, isSubscriberStreamCompleted);
                             }
                         }
 
-                        nextCallCount.decrement();
+                        nextCallCount.decrementAndGet();
                     } catch (final Throwable t) {
-                        mainFailure.compareAndSet(null, t);
+                        if (t != startFailure) {
+                            mainFailure.compareAndSet(null, t);
+                        }
+
                         throw t;
                     } finally {
-                        if (nextCallCount.value() > 0) { // exception happened. set nextCallCount to 2.
-                            nextCallCount.increment();
+                        if (nextCallCount.get() > 0) { // exception happened. set nextCallCount to 2.
+                            nextCallCount.incrementAndGet();
                         }
                     }
                 }
@@ -19838,7 +20735,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public void closeResource() {
-                isMainStreamCompleted.setTrue();
+                isMainStreamCompleted.set(true);
 
                 if (!isNewStreamStarted) {
                     startNewStream();
@@ -19850,15 +20747,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             private void startNewStream() {
                 isNewStreamStarted = true;
 
-                if (executor == null) {
-                    futureForNewStream = Stream.of(iterForSubscriberStream)
-                            .onClose(iterForSubscriberStream::closeResource)
-                            .runAsync(consumerForNewStreamWithTerminalAction);
-                } else {
-                    futureForNewStream = Stream.of(iterForSubscriberStream)
-                            .onClose(iterForSubscriberStream::closeResource)
-                            .runAsync(consumerForNewStreamWithTerminalAction, executor);
-                }
+                futureForNewStream = startSubscriber(iterForSubscriberStream, consumerForNewStreamWithTerminalAction, executor);
             }
         };
 
@@ -19885,6 +20774,17 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * (for example one thrown by {@code iterator().next()}) and then closes the main stream, {@code close()} still
      * throws such an independent failure of the attached stream.
      * If interruption prevents delivery to the subscriber queue, the caller retains its interrupt status.
+     *
+     * <p><b>Warning:</b> close this stream from the thread that traverses it, or after its traversal has stopped:
+     * closing hands the upstream over to the attached stream, so a {@code close()} from another thread while the main
+     * stream is still being traversed can let both read the upstream at the same time, or end {@code close()} with an
+     * {@code IllegalStateException}.
+     *
+     * <p><b>Warning:</b> as with {@link #addSubscriber(Throwables.Consumer)}, a short-circuiting terminal operation on
+     * the main stream (for example {@code limit(n).toList()}) does <b>not</b> stop the subscriber: on close, the main
+     * stream waits for the subscriber, which skips what is left of the taken prefix and then pulls the rest of the
+     * upstream until it is exhausted. On an unbounded upstream the main stream therefore never returns unless the
+     * pipeline of the subscriber short-circuits by itself.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -19942,6 +20842,17 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * throws such an independent failure of the attached stream.
      * If interruption prevents delivery to the subscriber queue, the caller retains its interrupt status.
      *
+     * <p><b>Warning:</b> close this stream from the thread that traverses it, or after its traversal has stopped:
+     * closing hands the upstream over to the attached stream, so a {@code close()} from another thread while the main
+     * stream is still being traversed can let both read the upstream at the same time, or end {@code close()} with an
+     * {@code IllegalStateException}.
+     *
+     * <p><b>Warning:</b> as with {@link #addSubscriber(Throwables.Consumer)}, a short-circuiting terminal operation on
+     * the main stream (for example {@code limit(n).toList()}) does <b>not</b> stop the subscriber: on close, the main
+     * stream waits for the subscriber, which skips what is left of the taken prefix and then pulls the rest of the
+     * upstream until it is exhausted. On an unbounded upstream the main stream therefore never returns unless the
+     * pipeline of the subscriber short-circuits by itself.
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Stream.of(1, 2, 3, 4, 5)
@@ -19976,22 +20887,25 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         checkArgNotNull(executor, cs.executor);
 
         // At most one element is queued at the beginning of takeWhile. The queue is not used after the first element.
-        return addSubscriberForTakeWhile(predicate, consumerForNewStreamWithTerminalAction, DEFAULT_BUFFERED_SIZE_PER_ITERATOR,
-                MAX_WAIT_TIME_FOR_QUEUE_OFFER_FOR_ADD_SUBSCRIBER, executor);
+        return addSubscriberForTakeWhile(predicate, consumerForNewStreamWithTerminalAction, 1, MAX_WAIT_TIME_FOR_QUEUE_OFFER_FOR_ADD_SUBSCRIBER, executor);
     }
 
     private Stream<T> addSubscriberForTakeWhile(final Predicate<? super T> predicate,
             final Throwables.Consumer<? super Stream<T>, ? extends Exception> consumerForNewStreamWithTerminalAction, final int queueSize,
             final long maxWaitForAddingElementToQueue, final Executor executor) {
-        final BlockingQueue<T> queue = newBoundedQueue(queueSize <= 0 ? DEFAULT_BUFFERED_SIZE_PER_ITERATOR : queueSize);
+        final BlockingQueue<T> queue = newBoundedQueue(queueSize);
         final ObjIterator<T> elements = iteratorEx();
         final T none = (T) NONE;
 
-        final MutableBoolean isMainStreamCompleted = MutableBoolean.of(false);
-        final MutableBoolean isTakeCompletedInMainStream = MutableBoolean.of(false);
-        final MutableBoolean isSubscriberStreamCompleted = MutableBoolean.of(false);
-        final MutableBoolean isFailedToOfferToQueue = MutableBoolean.of(false);
-        final MutableInt nextCallCount = MutableInt.of(0); // it should end with 0 if there is no exception happening during hasNext()/next() call.
+        final AtomicBoolean isMainStreamCompleted = new AtomicBoolean(false);
+        final AtomicBoolean isTakeCompletedInMainStream = new AtomicBoolean(false);
+        // Set (before isTakeCompletedInMainStream) once the main stream or the subscriber has seen elements.hasNext() == false.
+        final AtomicBoolean isUpstreamExhausted = new AtomicBoolean(false);
+        final AtomicBoolean isSubscriberStreamCompleted = new AtomicBoolean(false);
+        final AtomicBoolean isFailedToOfferToQueue = new AtomicBoolean(false);
+        // AtomicInteger (was MutableInt): incremented/decremented by the main-stream thread and read by the subscriber
+        // thread, which acts on its exact value, so the read needs a cross-thread visibility guarantee.
+        final AtomicInteger nextCallCount = new AtomicInteger(0); // it should end with 0 if there is no exception happening during hasNext()/next() call.
         // The main stream's own failure. The subscriber-side "main stream failed" signal carries it as its cause, and
         // closing the main stream never lets that derived signal replace it (see awaitSubscriber).
         final AtomicReference<Throwable> mainFailure = new AtomicReference<>();
@@ -20002,16 +20916,17 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public boolean hasNext() {
-                if (next == null && ((isFailedToOfferToQueue.isFalse() && isTakeCompletedInMainStream.isFalse() && isMainStreamCompleted.isFalse())
-                        || queue.size() > 0)) {
+                if (next == null
+                        && ((!isFailedToOfferToQueue.get() && !isTakeCompletedInMainStream.get() && !isMainStreamCompleted.get()) || queue.size() > 0)) {
                     try {
                         do {
                             next = queue.poll(MAX_WAIT_TIME_FOR_QUEUE_POLL, TimeUnit.MILLISECONDS);
 
                             checkNextCallCountInMainStream(nextCallCount, isMainStreamCompleted, isExceptionThrown, mainFailure);
-                        } while (next == null && ((isFailedToOfferToQueue.isFalse() && isTakeCompletedInMainStream.isFalse() && isMainStreamCompleted.isFalse())
-                                || queue.size() > 0));
+                        } while (next == null
+                                && ((!isFailedToOfferToQueue.get() && !isTakeCompletedInMainStream.get() && !isMainStreamCompleted.get()) || queue.size() > 0));
                     } catch (final InterruptedException e) {
+                        Thread.currentThread().interrupt();
                         throw toRuntimeException(e);
                     }
                 }
@@ -20021,25 +20936,49 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 // before the failure reached anyone.
                 checkExceptionsForSubscriber(isFailedToOfferToQueue, nextCallCount, isMainStreamCompleted, queueSize, isExceptionThrown, mainFailure);
 
-                if (next == null && isFailedToOfferToQueue.isFalse() && isTakeCompletedInMainStream.isFalse()) { // it also means isMainStreamCompleted.isTrue()
+                if (next == null && !isFailedToOfferToQueue.get() && (isTakeCompletedInMainStream.get() || isMainStreamCompleted.get())) {
                     checkMainFailureBeforeUpstreamPull(isExceptionThrown, mainFailure);
 
-                    while (elements.hasNext()) {
-                        next = elements.next();
+                    if (!isTakeCompletedInMainStream.get()) {
+                        while (true) {
+                            if (!elements.hasNext()) {
+                                isUpstreamExhausted.set(true);
+                                break;
+                            }
 
-                        if (!predicate.test(next)) {
-                            next = next == null ? none : next;
+                            next = elements.next();
 
-                            break;
-                        } else {
-                            next = null;
+                            if (!predicate.test(next)) {
+                                next = next == null ? none : next;
+
+                                break;
+                            } else {
+                                next = null;
+                            }
                         }
+
+                        isTakeCompletedInMainStream.set(true);
                     }
 
-                    isTakeCompletedInMainStream.setTrue();
+                    // Review 2026-11-28: once either stream has seen the upstream end it is not asked again (an iterator may
+                    // fail on a hasNext() after its end, e.g. one that closes its Scanner there).
+                    if (next != null) {
+                        return true;
+                    }
+
+                    if (isUpstreamExhausted.get()) {
+                        return false;
+                    }
+
+                    if (elements.hasNext()) {
+                        return true;
+                    }
+
+                    isUpstreamExhausted.set(true);
+                    return false;
                 }
 
-                return next != null || elements.hasNext();
+                return next != null;
             }
 
             @Override
@@ -20055,7 +20994,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public void closeResource() {
-                isSubscriberStreamCompleted.setTrue();
+                isSubscriberStreamCompleted.set(true);
                 queue.clear();
 
                 // Once the main stream's own failure is recorded, raise nothing more here: runAsync closes this stream
@@ -20078,7 +21017,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             @Override
             public boolean hasNext() {
                 if (!hasNext && hasMore) {
-                    nextCallCount.increment();
+                    boolean takeCompleted = false;
+                    boolean upstreamExhausted = false;
+                    nextCallCount.incrementAndGet();
 
                     try {
                         if (elements.hasNext()) {
@@ -20088,39 +21029,35 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                                 hasNext = true;
                             } else {
                                 hasMore = false;
-
-                                if (!isNewStreamStarted) {
-                                    startNewStream();
-                                }
-
-                                if (isFailedToOfferToQueue.isFalse() && isSubscriberStreamCompleted.isFalse()) {
-                                    try {
-                                        if (!queue.offer(next == null ? none : next, maxWaitForAddingElementToQueue, TimeUnit.MILLISECONDS)
-                                                && isSubscriberStreamCompleted.isFalse()) {
-                                            isFailedToOfferToQueue.setTrue();
-                                        }
-                                    } catch (final Exception e) {
-                                        // Subscriber delivery failure is isolated, but caller interruption must remain visible.
-                                        if (e instanceof InterruptedException) {
-                                            Thread.currentThread().interrupt();
-                                        }
-                                        logger.error(e, "Failed to add element to queue for subscriber stream to consume");
-                                        isFailedToOfferToQueue.setTrue();
-                                    }
-                                }
-
-                                isTakeCompletedInMainStream.setTrue();
+                                takeCompleted = true;
                             }
+                        } else {
+                            hasMore = false;
+                            upstreamExhausted = true;
                         }
 
-                        nextCallCount.decrement();
+                        nextCallCount.decrementAndGet();
                     } catch (final Throwable t) {
                         mainFailure.compareAndSet(null, t);
                         throw t;
                     } finally {
-                        if (nextCallCount.value() > 0) { // exception happened. set nextCallCount to 2.
-                            nextCallCount.increment();
+                        if (nextCallCount.get() > 0) { // exception happened. set nextCallCount to 2.
+                            nextCallCount.incrementAndGet();
                         }
+                    }
+
+                    if (upstreamExhausted) {
+                        isUpstreamExhausted.set(true);
+                        isTakeCompletedInMainStream.set(true);
+                    } else if (takeCompleted) {
+                        if (!isNewStreamStarted) {
+                            startNewStream();
+                        }
+
+                        offerToSubscriber(queue, next, maxWaitForAddingElementToQueue, isFailedToOfferToQueue, isSubscriberStreamCompleted);
+
+                        // Publish upstream hand-off and any offer failure with volatile release semantics after offering the first non-taken element.
+                        isTakeCompletedInMainStream.set(true);
                     }
                 }
 
@@ -20140,7 +21077,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public void closeResource() {
-                isMainStreamCompleted.setTrue();
+                isMainStreamCompleted.set(true);
 
                 if (!isNewStreamStarted) {
                     startNewStream();
@@ -20152,15 +21089,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             private void startNewStream() {
                 isNewStreamStarted = true;
 
-                if (executor == null) {
-                    futureForNewStream = Stream.of(iterForSubscriberStream)
-                            .onClose(iterForSubscriberStream::closeResource)
-                            .runAsync(consumerForNewStreamWithTerminalAction);
-                } else {
-                    futureForNewStream = Stream.of(iterForSubscriberStream)
-                            .onClose(iterForSubscriberStream::closeResource)
-                            .runAsync(consumerForNewStreamWithTerminalAction, executor);
-                }
+                futureForNewStream = startSubscriber(iterForSubscriberStream, consumerForNewStreamWithTerminalAction, executor);
             }
         };
 
@@ -20187,6 +21116,11 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * (for example one thrown by {@code iterator().next()}) and then closes the main stream, {@code close()} still
      * throws such an independent failure of the attached stream.
      * If interruption prevents delivery to the subscriber queue, the caller retains its interrupt status.
+     *
+     * <p><b>Warning:</b> close this stream from the thread that traverses it, or after its traversal has stopped:
+     * closing hands the upstream over to the attached stream, so a {@code close()} from another thread while the main
+     * stream is still being traversed can let both read the upstream at the same time, or end {@code close()} with an
+     * {@code IllegalStateException}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -20246,6 +21180,11 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * throws such an independent failure of the attached stream.
      * If interruption prevents delivery to the subscriber queue, the caller retains its interrupt status.
      *
+     * <p><b>Warning:</b> close this stream from the thread that traverses it, or after its traversal has stopped:
+     * closing hands the upstream over to the attached stream, so a {@code close()} from another thread while the main
+     * stream is still being traversed can let both read the upstream at the same time, or end {@code close()} with an
+     * {@code IllegalStateException}.
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Stream.of(1, 2, 3, 4, 5)
@@ -20293,15 +21232,17 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     private Stream<T> addSubscriberForDropWhile(final Predicate<? super T> predicate,
             final Throwables.Consumer<? super Stream<T>, ? extends Exception> consumerForNewStreamWithTerminalAction, final int queueSize,
             final long maxWaitForAddingElementToQueue, final Executor executor) {
-        final BlockingQueue<T> queue = newBoundedQueue(queueSize <= 0 ? DEFAULT_BUFFERED_SIZE_PER_ITERATOR : queueSize);
+        final BlockingQueue<T> queue = newBoundedQueue(queueSize);
         final ObjIteratorEx<T> elements = iteratorEx();
         final T none = (T) NONE;
 
-        final MutableBoolean isMainStreamCompleted = MutableBoolean.of(false);
-        final MutableBoolean isDropCompletedInMainStream = MutableBoolean.of(false);
-        final MutableBoolean isSubscriberStreamCompleted = MutableBoolean.of(false);
-        final MutableBoolean isFailedToOfferToQueue = MutableBoolean.of(false);
-        final MutableInt nextCallCount = MutableInt.of(0); // it should end with 0 if there is no exception happening during hasNext()/next() call.
+        final AtomicBoolean isMainStreamCompleted = new AtomicBoolean(false);
+        final AtomicBoolean isDropCompletedInMainStream = new AtomicBoolean(false);
+        final AtomicBoolean isSubscriberStreamCompleted = new AtomicBoolean(false);
+        final AtomicBoolean isFailedToOfferToQueue = new AtomicBoolean(false);
+        // AtomicInteger (was MutableInt): incremented/decremented by the main-stream thread and read by the subscriber
+        // thread, which acts on its exact value, so the read needs a cross-thread visibility guarantee.
+        final AtomicInteger nextCallCount = new AtomicInteger(0); // it should end with 0 if there is no exception happening during hasNext()/next() call.
         // The main stream's own failure. The subscriber-side "main stream failed" signal carries it as its cause, and
         // closing the main stream never lets that derived signal replace it (see awaitSubscriber).
         final AtomicReference<Throwable> mainFailure = new AtomicReference<>();
@@ -20312,16 +21253,17 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public boolean hasNext() {
-                if (next == null && ((isFailedToOfferToQueue.isFalse() && isDropCompletedInMainStream.isFalse() && isMainStreamCompleted.isFalse())
-                        || queue.size() > 0)) {
+                if (next == null
+                        && ((!isFailedToOfferToQueue.get() && !isDropCompletedInMainStream.get() && !isMainStreamCompleted.get()) || queue.size() > 0)) {
                     try {
                         do {
                             next = queue.poll(MAX_WAIT_TIME_FOR_QUEUE_POLL, TimeUnit.MILLISECONDS);
 
                             checkNextCallCountInMainStream(nextCallCount, isMainStreamCompleted, isExceptionThrown, mainFailure);
-                        } while (next == null && ((isFailedToOfferToQueue.isFalse() && isDropCompletedInMainStream.isFalse() && isMainStreamCompleted.isFalse())
-                                || queue.size() > 0));
+                        } while (next == null
+                                && ((!isFailedToOfferToQueue.get() && !isDropCompletedInMainStream.get() && !isMainStreamCompleted.get()) || queue.size() > 0));
                     } catch (final InterruptedException e) {
+                        Thread.currentThread().interrupt();
                         throw toRuntimeException(e);
                     }
                 }
@@ -20331,7 +21273,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 // before the failure reached anyone.
                 checkExceptionsForSubscriber(isFailedToOfferToQueue, nextCallCount, isMainStreamCompleted, queueSize, isExceptionThrown, mainFailure);
 
-                if (next == null && isFailedToOfferToQueue.isFalse() && isDropCompletedInMainStream.isFalse()) { // it also means isMainStreamCompleted.isTrue()
+                if (next == null && !isFailedToOfferToQueue.get() && !isDropCompletedInMainStream.get()) { // it also means the main stream has completed
                     checkMainFailureBeforeUpstreamPull(isExceptionThrown, mainFailure);
 
                     if (elements.hasNext()) {
@@ -20341,8 +21283,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                             next = next == null ? none : next;
                         } else {
                             next = null;
-                            isDropCompletedInMainStream.setTrue();
+                            isDropCompletedInMainStream.set(true);
                         }
+                    } else {
+                        isDropCompletedInMainStream.set(true);
                     }
                 }
 
@@ -20362,7 +21306,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public void closeResource() {
-                isSubscriberStreamCompleted.setTrue();
+                isSubscriberStreamCompleted.set(true);
                 queue.clear();
 
                 // Once the main stream's own failure is recorded, raise nothing more here: runAsync closes this stream
@@ -20381,6 +21325,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             private boolean hasNext = false;
             private T next = null;
             private boolean dropped = false;
+            // Review 2026-11-28: set once elements.hasNext() has answered false, so the upstream is not asked again (an
+            // iterator may fail on a hasNext() after its end, e.g. one that closes its Scanner there), as in takeWhile.
+            private boolean upstreamExhausted = false;
 
             @Override
             public boolean hasNext() {
@@ -20388,53 +21335,59 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                     if (!dropped) {
                         dropped = true;
 
-                        nextCallCount.increment();
+                        // A failure to start the subscriber task is not a failure of the main stream (as in addSubscriber and
+                        // takeWhileAddSubscriber, review 2026-11-27): it leaves nextCallCount balanced and is not recorded.
+                        Throwable startFailure = null;
+                        nextCallCount.incrementAndGet();
 
                         try {
-                            while (elements.hasNext()) {
+                            while (true) {
+                                if (!elements.hasNext()) {
+                                    upstreamExhausted = true;
+                                    break;
+                                }
+
                                 next = elements.next();
 
                                 if (!predicate.test(next)) {
-                                    isDropCompletedInMainStream.setTrue();
                                     hasNext = true;
                                     break;
                                 } else {
                                     if (!isNewStreamStarted) {
-                                        startNewStream();
-                                    }
-
-                                    if (isFailedToOfferToQueue.isFalse() && isSubscriberStreamCompleted.isFalse()) {
                                         try {
-                                            if (!queue.offer(next == null ? none : next, maxWaitForAddingElementToQueue, TimeUnit.MILLISECONDS)
-                                                    && isSubscriberStreamCompleted.isFalse()) {
-                                                isFailedToOfferToQueue.setTrue();
-                                            }
-                                        } catch (final Exception e) {
-                                            // Subscriber delivery failure is isolated, but caller interruption must remain visible.
-                                            if (e instanceof InterruptedException) {
-                                                Thread.currentThread().interrupt();
-                                            }
-                                            logger.error(e, "Failed to add element to queue for subscriber stream to consume");
-                                            isFailedToOfferToQueue.setTrue();
+                                            startNewStream();
+                                        } catch (final Throwable t) {
+                                            nextCallCount.decrementAndGet();
+                                            startFailure = t;
+                                            throw t;
                                         }
                                     }
+
+                                    offerToSubscriber(queue, next, maxWaitForAddingElementToQueue, isFailedToOfferToQueue, isSubscriberStreamCompleted);
                                 }
                             }
 
-                            nextCallCount.decrement();
+                            nextCallCount.decrementAndGet();
+                            // Signal drop completion on every non-throwing exit (including full-stream exhaustion) after balancing nextCallCount.
+                            isDropCompletedInMainStream.set(true);
                         } catch (final Throwable t) {
-                            mainFailure.compareAndSet(null, t);
+                            if (t != startFailure) {
+                                mainFailure.compareAndSet(null, t);
+                            }
+
                             throw t;
                         } finally {
-                            if (nextCallCount.value() > 0) { // exception happened. set nextCallCount to 2.
-                                nextCallCount.increment();
+                            if (nextCallCount.get() > 0) { // exception happened. set nextCallCount to 2.
+                                nextCallCount.incrementAndGet();
                             }
                         }
-                    } else {
+                    } else if (!upstreamExhausted) {
                         try {
                             if (elements.hasNext()) {
                                 next = elements.next();
                                 hasNext = true;
+                            } else {
+                                upstreamExhausted = true;
                             }
                         } catch (final Throwable t) {
                             // Past the dropping phase no derived signal is raised, but record the failure anyway so that
@@ -20461,7 +21414,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public void closeResource() {
-                isMainStreamCompleted.setTrue();
+                isMainStreamCompleted.set(true);
 
                 if (!isNewStreamStarted) {
                     startNewStream();
@@ -20473,15 +21426,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             private void startNewStream() {
                 isNewStreamStarted = true;
 
-                if (executor == null) {
-                    futureForNewStream = Stream.of(iterForSubscriberStream)
-                            .onClose(iterForSubscriberStream::closeResource)
-                            .runAsync(consumerForNewStreamWithTerminalAction);
-                } else {
-                    futureForNewStream = Stream.of(iterForSubscriberStream)
-                            .onClose(iterForSubscriberStream::closeResource)
-                            .runAsync(consumerForNewStreamWithTerminalAction, executor);
-                }
+                futureForNewStream = startSubscriber(iterForSubscriberStream, consumerForNewStreamWithTerminalAction, executor);
             }
         };
 
@@ -20494,9 +21439,14 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @throws IllegalStateException if more than one main-stream pull is outstanding, or the main stream
      *         has completed while a pull remains outstanding; its cause is the main stream's failure, when recorded
      */
-    private static void checkNextCallCountInMainStream(final MutableInt nextCallCount, final MutableBoolean isMainStreamCompleted,
+    private static void checkNextCallCountInMainStream(final AtomicInteger nextCallCount, final AtomicBoolean isMainStreamCompleted,
             final MutableBoolean isExceptionThrown, final AtomicReference<Throwable> mainFailure) throws IllegalStateException {
-        if (nextCallCount.value() > 1 || (isMainStreamCompleted.isTrue() && nextCallCount.value() > 0)) {
+        // Read isMainStreamCompleted before nextCallCount so volatile release/acquire ordering guarantees count == 0
+        // whenever completed == true after an exception-free main stream pull.
+        final boolean completed = isMainStreamCompleted.get();
+        final int count = nextCallCount.get();
+
+        if (count > 1 || (completed && count > 0)) {
             isExceptionThrown.setTrue();
 
             throw new IllegalStateException(ERROR_MSG_MAIN_STREAM_FAILED, mainFailure.get());
@@ -20552,7 +21502,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 return;
             }
 
-            throw ExceptionUtil.toRuntimeException(e, true);
+            throw toRuntimeException(e, true);
         }
     }
 
@@ -20580,11 +21530,11 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *         for the subscriber, more than one main-stream pull is outstanding, or the main stream has completed
      *         while a pull remains outstanding
      */
-    private static void checkExceptionsForSubscriber(final MutableBoolean isFailedToOfferToQueue, final MutableInt nextCallCount,
-            final MutableBoolean isMainStreamCompleted, final int queueSize, final MutableBoolean isExceptionThrown,
+    private static void checkExceptionsForSubscriber(final AtomicBoolean isFailedToOfferToQueue, final AtomicInteger nextCallCount,
+            final AtomicBoolean isMainStreamCompleted, final int queueSize, final MutableBoolean isExceptionThrown,
             final AtomicReference<Throwable> mainFailure) throws IllegalStateException {
         if (isExceptionThrown.isFalse()) {
-            if (isFailedToOfferToQueue.isTrue()) {
+            if (isFailedToOfferToQueue.get()) {
                 isExceptionThrown.setTrue();
 
                 throw new IllegalStateException("Failed to add element to the queue (size = " + queueSize
@@ -20592,6 +21542,51 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             }
 
             checkNextCallCountInMainStream(nextCallCount, isMainStreamCompleted, isExceptionThrown, mainFailure);
+        }
+    }
+
+    /**
+     * Starts the subscriber task of an {@code addSubscriber} variant: {@code terminalAction} runs on {@code executor}
+     * over a stream of {@code iterForSubscriberStream}, which that stream closes when it is closed.
+     *
+     * @return the subscriber task
+     */
+    private static <T> ContinuableFuture<Void> startSubscriber(final ObjIteratorEx<T> iterForSubscriberStream,
+            final Throwables.Consumer<? super Stream<T>, ? extends Exception> terminalAction, final Executor executor) {
+        // deep review 2026-11-27 G04: shared by the four addSubscriber variants; executor is never null here (the public
+        // overloads validate it or pass StreamBase.executor()), so the former runAsync(terminalAction) branch was dead.
+        return Stream.of(iterForSubscriberStream).onClose(iterForSubscriberStream::closeResource).runAsync(terminalAction, executor);
+    }
+
+    /**
+     * Hands {@code element} ({@code null} as {@code NONE}) to the subscriber queue, waiting at most
+     * {@code maxWaitForAddingElementToQueue} milliseconds. Nothing is offered once a delivery failure has been recorded or
+     * the subscriber has completed. A timeout, or an interruption (the caller keeps its interrupt status), is recorded in
+     * {@code isFailedToOfferToQueue} unless the subscriber has completed meanwhile; it is reported in the subscriber
+     * stream, not in the main stream.
+     */
+    private static <T> void offerToSubscriber(final BlockingQueue<T> queue, final T element, final long maxWaitForAddingElementToQueue,
+            final AtomicBoolean isFailedToOfferToQueue, final AtomicBoolean isSubscriberStreamCompleted) {
+        if (isFailedToOfferToQueue.get() || isSubscriberStreamCompleted.get()) {
+            return;
+        }
+
+        try {
+            if (!queue.offer(element == null ? (T) NONE : element, maxWaitForAddingElementToQueue, TimeUnit.MILLISECONDS)
+                    && !isSubscriberStreamCompleted.get()) {
+                isFailedToOfferToQueue.set(true);
+            }
+        } catch (final Exception e) {
+            // Subscriber delivery failure is isolated, but caller interruption must remain visible.
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+
+            logger.error(e, "Failed to add element to queue for subscriber stream to consume");
+
+            if (!isSubscriberStreamCompleted.get()) {
+                isFailedToOfferToQueue.set(true);
+            }
         }
     }
 
@@ -20621,7 +21616,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * @param terminalAction the terminal operation to be executed on this Stream.
      * @return a ContinuableFuture representing the result of the asynchronous computation
-     * @throws IllegalStateException if the stream is already closed, or the shared default executor has already been shut down
+     * @throws IllegalStateException if the stream is already closed, or the shared default executor has already been shut down (this stream is then still closed)
      * @throws IllegalArgumentException if {@code terminalAction} is {@code null}.
      * @throws RejectedExecutionException if the shared default executor rejects the task; this stream is still closed
      */
@@ -20710,7 +21705,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param <R> the type of the result of the terminal operation
      * @param terminalAction the terminal operation to be executed on this Stream.
      * @return a ContinuableFuture representing the result of the asynchronous computation
-     * @throws IllegalStateException if the stream is already closed, or the shared default executor has already been shut down
+     * @throws IllegalStateException if the stream is already closed, or the shared default executor has already been shut down (this stream is then still closed)
      * @throws IllegalArgumentException if {@code terminalAction} is {@code null}.
      * @throws RejectedExecutionException if the shared default executor rejects the task; this stream is still closed
      */
@@ -20807,17 +21802,16 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         };
 
         try {
+            // Create the ContinuableFuture wrapper before submitting task execution so a custom executor never touches
+            // the default pool and any pre-submission failure closes this stream without racing a running task.
             if (executor == null) {
-                // Submitted through ContinuableFuture so that the shared default executor (and its shut-down check)
-                // is the one used before; the future handed out is the task's own, so that cancel() reaches done().
+                final ContinuableFuture<R> result = ContinuableFuture.wrap(task);
                 ContinuableFuture.run(task::run);
-
-                return ContinuableFuture.wrap(task);
+                return result;
             } else {
+                final ContinuableFuture<R> result = InternalUtil.newContinuableFuture(task, executor);
                 executor.execute(task);
-
-                // thenUse keeps the executor for the dependent stages, as ContinuableFuture.run(action, executor) does.
-                return ContinuableFuture.wrap(task).thenUse(executor);
+                return result;
             }
         } catch (final RuntimeException | Error e) {
             closeAfterSchedulingFailure(e);
@@ -20869,13 +21863,15 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
     /**
      * Returns a Stream that is lazily populated by an input supplier.
-     * This is a static factory method that defers stream creation until the returned stream is first traversed or closed.
+     * This is a static factory method that defers stream creation until the returned stream is first traversed.
      *
      * <p>The supplier is invoked at most once, and its outcome is memoized: a successful result is reused, and a failure
-     * is final - a later traversal rethrows it, and closing the returned stream (as a terminal operation does, even when
-     * it fails) does not invoke the supplier again. Closing the returned stream closes the stream the supplier returned,
-     * if any. Closing the returned stream before any traversal invokes the supplier once so that the stream it supplies
-     * can be closed; a failure of that call propagates from {@code close()}.
+     * is final - a later traversal rethrows it. Closing the returned stream never invokes the supplier: it closes the
+     * stream the supplier returned, if any, and if the returned stream is closed without ever being traversed (by
+     * {@code close()}, or by a terminal operation that needs no element, such as {@code limit(0).toList()}), the
+     * supplier is not invoked at all, so a supplier that opens a resource (a file, a JDBC cursor, &hellip;) opens nothing
+     * in that case. Once the returned stream is closed, an iterator obtained from it before reports no further
+     * elements, whether or not it had been traversed.
      *
      * <p><b>Implementation Note:</b> the traversal is deferred via {@code ObjIteratorEx.defer}; a {@code null}
      * supplier result yields an empty stream, and recursive initialization - including a supplier that returns the
@@ -20886,7 +21882,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <pre>{@code
      * Stream<Integer> deferredStream = Stream.defer(() ->
      *     Stream.of(System.currentTimeMillis()).map(Long::intValue));
-     * // The supplier is not invoked until the stream is consumed or closed
+     * // The supplier is not invoked until the stream is consumed
      * deferredStream.forEach(System.out::println);
      * }</pre>
      *
@@ -20898,21 +21894,28 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     public static <T> Stream<T> defer(final Supplier<? extends Stream<? extends T>> supplier) throws IllegalArgumentException {
         N.checkArgNotNull(supplier, cs.supplier);
 
-        final Supplier<? extends Stream<? extends T>> s = deferredSupplier(supplier);
-        // The returned stream: a supplier returning it would make the traversal delegate to itself forever.
-        final Holder<Stream<T>> deferred = new Holder<>();
+        // deep review 2026-11-30 (round 5, S-11): the close handler never invokes the supplier, as Seq.defer.
+        // Closing an untraversed deferred stream (close(), or an ordinary limit(0).toList()) used to call the supplier
+        // only to close what it returned, and a failing supplier made close() throw.
+        final DeferredSupplier<Stream<? extends T>> deferred = deferredSupplier(supplier);
 
-        final Stream<T> result = Stream.<T> of(ObjIteratorEx.defer(() -> {
-            final Stream<? extends T> source = s.get();
-
-            if (source != null && source == deferred.value()) {
-                throw new IllegalStateException("Stream supplier returned the deferred stream itself");
-            }
+        final ObjIteratorEx.DeferredIterator<T> iter = ObjIteratorEx.deferEx(() -> {
+            final Stream<? extends T> source = deferred.get(); // null also when the deferred stream is already closed
 
             return source == null ? ObjIteratorEx.empty() : source.iteratorEx();
-        })).onClose(newCloseHandler(s));
+        });
 
-        deferred.setValue(result);
+        // deep review 2026-11-30 (round 5, S-12): the handler also stops the iterator - first, so that it is stopped even
+        // if closing the supplied stream fails. An iterator obtained before close() went on delivering the elements of
+        // the closed supplied stream (or, first asked after the close, failed with IllegalStateException); it now
+        // reports no further elements, as Seq.defer's does. Run-once: a derived stage reaches it both through its
+        // inherited handlers and through the deferred stream's own close().
+        final Stream<T> result = Stream.<T> of(iter).onClose(newCloseHandler((Runnable) () -> {
+            iter.stop();
+            deferred.closeSupplied();
+        }));
+
+        deferred.setDeferredStream(result);
 
         return result;
     }
@@ -20924,6 +21927,11 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>The returned Stream will be sequential or parallel based on the provided java.util.stream.Stream.
      * The provided stream will be closed once one of the terminal operations in the returned stream is executed
      * or the returned stream is closed.
+     *
+     * <p>If the provided java.util.stream.Stream is parallel, it is switched to sequential when this method is called
+     * (the caller's JDK stream is modified at call time, even if the returned Stream is never consumed). The stages
+     * already attached to the JDK pipeline therefore run on the thread that consumes the returned Stream, not in the
+     * JDK common pool; only the stages added to the returned Stream afterwards are executed in parallel.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -20941,9 +21949,35 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             return empty();
         }
 
+        final boolean isParallel = stream.isParallel();
+        // Force sequential evaluation on the JDK stream before calling iterator() or skip(n).iterator()
+        // so parallel JDK spliterators are not eagerly buffered when converted into an Abacus Stream.
+        final java.util.stream.Stream<? extends T> seqStream = isParallel ? stream.sequential() : stream;
+
         return of(new ObjIteratorEx<T>() {
+            private java.util.stream.Stream<? extends T> curStream = seqStream;
+            private long pendingSkip = 0;
             private Iterator<? extends T> iter = null;
             private boolean exhausted = false;
+
+            private java.util.stream.Stream<? extends T> consumeStreamForTerminal() {
+                // The field is kept (as before pendingSkip existed): a retry after a failing terminal call, e.g. on a JDK
+                // stream already operated upon, fails again with IllegalStateException instead of NullPointerException.
+                if (pendingSkip > 0) {
+                    curStream = curStream.skip(pendingSkip);
+                    pendingSkip = 0;
+                }
+
+                return curStream;
+            }
+
+            private Iterator<? extends T> ensureIter() {
+                if (iter == null) {
+                    iter = consumeStreamForTerminal().iterator();
+                }
+
+                return iter;
+            }
 
             @Override
             public boolean hasNext() {
@@ -20951,11 +21985,13 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                     return false;
                 }
 
-                if (iter == null) {
-                    iter = stream.iterator();
+                if (ensureIter().hasNext()) {
+                    return true;
                 }
 
-                return iter.hasNext();
+                exhausted = true;
+                iter = null;
+                return false;
             }
 
             @Override
@@ -20964,11 +22000,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                if (iter == null) {
-                    iter = stream.iterator();
-                }
-
-                return iter.next();
+                return ensureIter().next();
             }
 
             @Override
@@ -20976,12 +22008,23 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 if (exhausted) {
                     return 0;
                 } else if (iter == null) {
-                    final long result = stream.count();
+                    // exhausted only once the JDK call returns: a retry after it failed fails again instead of reporting 0.
+                    final long result = consumeStreamForTerminal().count();
                     exhausted = true;
                     return result;
                 }
 
-                return super.count();
+                final long result = super.count();
+                exhausted = true;
+                iter = null;
+                return result;
+            }
+
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                // Before iter is materialized, advance(n) only adds to pendingSkip (or chains a lazy JDK skip) and consumes
+                // nothing, so skip(n) can use it instead of pulling elements one by one (as Int/Long/DoubleStream.from do).
+                return iter == null;
             }
 
             @Override
@@ -20991,7 +22034,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 }
 
                 if (iter == null) {
-                    iter = stream.skip(n).iterator();
+                    if (Long.MAX_VALUE - pendingSkip < n) {
+                        curStream = curStream.skip(pendingSkip);
+                        pendingSkip = n;
+                    } else {
+                        pendingSkip += n;
+                    }
                 } else {
                     super.advance(n);
                 }
@@ -21002,20 +22050,25 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 if (exhausted) {
                     return N.EMPTY_OBJECT_ARRAY;
                 } else if (iter == null) {
-                    final Object[] result = stream.toArray();
+                    final Object[] result = consumeStreamForTerminal().toArray();
                     exhausted = true;
                     return result;
                 }
 
-                return super.toArray();
+                final Object[] result = super.toArray();
+                exhausted = true;
+                iter = null;
+                return result;
             }
 
             @Override
             public <A> A[] toArray(final A[] a) {
+                N.requireNonNull(a, cs.a);
+
                 if (exhausted) {
                     return nullTerminate(a, 0);
                 } else if (iter == null) {
-                    final A[] result = stream.toArray(len -> Array.newInstance(a.getClass().getComponentType(), len));
+                    final A[] result = consumeStreamForTerminal().toArray(len -> Array.newInstance(a.getClass().getComponentType(), len));
                     exhausted = true;
 
                     if (a.length < result.length) {
@@ -21026,9 +22079,29 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                     return nullTerminate(a, result.length);
                 }
 
-                return super.toArray(a);
+                final A[] result = super.toArray(a);
+                exhausted = true;
+                iter = null;
+                return result;
             }
-        }).transform(s -> stream.isParallel() ? s.parallel() : s.sequential()).onClose(stream::close);
+
+            @Override
+            public List<T> toList() {
+                if (exhausted) {
+                    return new ArrayList<>(0);
+                } else if (iter == null) {
+                    final List<T> result = (List<T>) N.toList(consumeStreamForTerminal().toArray());
+                    exhausted = true;
+                    return result;
+                }
+
+                final List<T> result = super.toList();
+                exhausted = true;
+                iter = null;
+                return result;
+            }
+
+        }).transform(s -> isParallel ? s.parallel() : s.sequential()).onClose(seqStream::close);
     }
 
     private static <A> A[] nullTerminate(final A[] a, final int length) {
@@ -21162,7 +22235,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream containing the specified elements from the collection
      */
     public static <T> Stream<T> of(final Collection<? extends T> c) {
-        return N.isEmpty(c) ? (Stream<T>) empty() : of(c, 0, c.size());
+        return N.isEmpty(c) ? (Stream<T>) empty() : of(ObjIteratorEx.of(c));
     }
 
     /**
@@ -21190,9 +22263,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *         of the input, or {@code fromIndex > toIndex}
      */
     public static <T> Stream<T> of(final Collection<? extends T> c, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
-        N.checkFromToIndex(fromIndex, toIndex, N.size(c));
+        final int size = N.size(c);
+        N.checkFromToIndex(fromIndex, toIndex, size);
 
-        if (N.isEmpty(c) && (fromIndex == 0 && toIndex == 0)) {
+        if (fromIndex == toIndex) {
             return empty();
         }
 
@@ -21201,7 +22275,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         // before the terminal op yielded [null, null, ...] and a remove() shifted elements under the stream, with no
         // ConcurrentModificationException. Every collection now goes through its own iterator, so structural
         // modification during traversal fails the way the iterator of that collection defines it.
-        if (fromIndex == 0 && toIndex == c.size()) {
+        if (fromIndex == 0 && toIndex == size) {
             // return (c.size() > 10 && (c.size() < 1000 || (c.size() < 100000 && c instanceof ArrayList))) ? streamOf((T[]) c.toArray()) : c.stream();
             return of(ObjIteratorEx.of(c));
         } else if (c instanceof List) {
@@ -21231,7 +22305,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * @param <K> the type of the keys
      * @param <V> the type of the values
-     * @param map the map from which entries are to be included in the stream
+     * @param map the map from which entries are to be included in the stream; may be {@code null} (an empty stream)
      * @return a stream containing the specified entries from the map
      */
     public static <K, V> Stream<Map.Entry<K, V>> of(final Map<? extends K, ? extends V> map) {
@@ -21260,7 +22334,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <T> the type of the elements
-     * @param iterable the iterable whose elements are to be included in the stream
+     * @param iterable the iterable whose elements are to be included in the stream; may be {@code null} (an empty stream)
      * @return a stream containing the elements of the specified iterable
      */
     public static <T> Stream<T> of(final Iterable<? extends T> iterable) {
@@ -21290,7 +22364,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <T> the type of the elements
-     * @param iterator the iterator whose elements are to be included in the stream
+     * @param iterator the iterator whose elements are to be included in the stream; may be {@code null} (an empty stream)
      * @return a stream containing the elements of the specified iterator
      */
     public static <T> Stream<T> of(final Iterator<? extends T> iterator) {
@@ -21309,7 +22383,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * This method is useful when you need to process only a portion of an iterator's elements.
      *
      * @param <T> the type of the elements
-     * @param iterator the iterator whose elements are to be included in the stream
+     * @param iterator the iterator whose elements are to be included in the stream; may be {@code null} (an empty stream)
      * @param fromIndex the starting index (inclusive) of the iterator
      * @param toIndex the ending index (exclusive) of the iterator
      * @return a stream containing the specified elements from the iterator
@@ -21342,7 +22416,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <T> the type of the elements
-     * @param enumeration the enumeration whose elements are to be included in the stream
+     * @param enumeration the enumeration whose elements are to be included in the stream; may be {@code null} (an empty stream)
      * @return a stream containing the elements of the specified enumeration
      */
     public static <T> Stream<T> of(final Enumeration<? extends T> enumeration) {
@@ -21417,7 +22491,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     public static Stream<Boolean> of(final boolean[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         N.checkFromToIndex(fromIndex, toIndex, N.len(a));
 
-        if (N.isEmpty(a)) {
+        if (N.isEmpty(a) || fromIndex == toIndex) {
             return empty();
         }
 
@@ -21460,6 +22534,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public <A> A[] toArray(A[] a2) {
+                N.requireNonNull(a2, cs.a);
+
                 final int len = toIndex - cursor;
                 a2 = a2.length >= len ? a2 : (A[]) N.newArray(a2.getClass().getComponentType(), len);
 
@@ -21468,6 +22544,18 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 }
 
                 return nullTerminate(a2, len);
+            }
+
+            @Override
+            public List<Boolean> toList() {
+                final int len = toIndex - cursor;
+                final List<Boolean> list = new ArrayList<>(len);
+
+                while (cursor < toIndex) {
+                    list.add(a[cursor++]);
+                }
+
+                return list;
             }
         });
     }
@@ -21526,7 +22614,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     public static Stream<Character> of(final char[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         N.checkFromToIndex(fromIndex, toIndex, N.len(a));
 
-        if (N.isEmpty(a)) {
+        if (N.isEmpty(a) || fromIndex == toIndex) {
             return empty();
         }
 
@@ -21570,6 +22658,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public <A> A[] toArray(A[] a2) {
+                N.requireNonNull(a2, cs.a);
+
                 final int len = toIndex - cursor;
                 a2 = a2.length >= len ? a2 : (A[]) N.newArray(a2.getClass().getComponentType(), len);
 
@@ -21578,6 +22668,18 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 }
 
                 return nullTerminate(a2, len);
+            }
+
+            @Override
+            public List<Character> toList() {
+                final int len = toIndex - cursor;
+                final List<Character> list = new ArrayList<>(len);
+
+                while (cursor < toIndex) {
+                    list.add(a[cursor++]);
+                }
+
+                return list;
             }
         });
     }
@@ -21636,7 +22738,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     public static Stream<Byte> of(final byte[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         N.checkFromToIndex(fromIndex, toIndex, N.len(a));
 
-        if (N.isEmpty(a)) {
+        if (N.isEmpty(a) || fromIndex == toIndex) {
             return empty();
         }
 
@@ -21680,6 +22782,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public <A> A[] toArray(A[] a2) {
+                N.requireNonNull(a2, cs.a);
+
                 final int len = toIndex - cursor;
                 a2 = a2.length >= len ? a2 : (A[]) N.newArray(a2.getClass().getComponentType(), len);
 
@@ -21688,6 +22792,18 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 }
 
                 return nullTerminate(a2, len);
+            }
+
+            @Override
+            public List<Byte> toList() {
+                final int len = toIndex - cursor;
+                final List<Byte> list = new ArrayList<>(len);
+
+                while (cursor < toIndex) {
+                    list.add(a[cursor++]);
+                }
+
+                return list;
             }
         });
     }
@@ -21746,7 +22862,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     public static Stream<Short> of(final short[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         N.checkFromToIndex(fromIndex, toIndex, N.len(a));
 
-        if (N.isEmpty(a)) {
+        if (N.isEmpty(a) || fromIndex == toIndex) {
             return empty();
         }
 
@@ -21790,6 +22906,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public <A> A[] toArray(A[] a2) {
+                N.requireNonNull(a2, cs.a);
+
                 final int len = toIndex - cursor;
                 a2 = a2.length >= len ? a2 : (A[]) N.newArray(a2.getClass().getComponentType(), len);
 
@@ -21798,6 +22916,18 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 }
 
                 return nullTerminate(a2, len);
+            }
+
+            @Override
+            public List<Short> toList() {
+                final int len = toIndex - cursor;
+                final List<Short> list = new ArrayList<>(len);
+
+                while (cursor < toIndex) {
+                    list.add(a[cursor++]);
+                }
+
+                return list;
             }
         });
     }
@@ -21856,7 +22986,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     public static Stream<Integer> of(final int[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         N.checkFromToIndex(fromIndex, toIndex, N.len(a));
 
-        if (N.isEmpty(a)) {
+        if (N.isEmpty(a) || fromIndex == toIndex) {
             return empty();
         }
 
@@ -21900,6 +23030,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public <A> A[] toArray(A[] a2) {
+                N.requireNonNull(a2, cs.a);
+
                 final int len = toIndex - cursor;
                 a2 = a2.length >= len ? a2 : (A[]) N.newArray(a2.getClass().getComponentType(), len);
 
@@ -21908,6 +23040,18 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 }
 
                 return nullTerminate(a2, len);
+            }
+
+            @Override
+            public List<Integer> toList() {
+                final int len = toIndex - cursor;
+                final List<Integer> list = new ArrayList<>(len);
+
+                while (cursor < toIndex) {
+                    list.add(a[cursor++]);
+                }
+
+                return list;
             }
         });
     }
@@ -21966,7 +23110,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     public static Stream<Long> of(final long[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         N.checkFromToIndex(fromIndex, toIndex, N.len(a));
 
-        if (N.isEmpty(a)) {
+        if (N.isEmpty(a) || fromIndex == toIndex) {
             return empty();
         }
 
@@ -22010,6 +23154,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public <A> A[] toArray(A[] a2) {
+                N.requireNonNull(a2, cs.a);
+
                 final int len = toIndex - cursor;
                 a2 = a2.length >= len ? a2 : (A[]) N.newArray(a2.getClass().getComponentType(), len);
 
@@ -22018,6 +23164,18 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 }
 
                 return nullTerminate(a2, len);
+            }
+
+            @Override
+            public List<Long> toList() {
+                final int len = toIndex - cursor;
+                final List<Long> list = new ArrayList<>(len);
+
+                while (cursor < toIndex) {
+                    list.add(a[cursor++]);
+                }
+
+                return list;
             }
         });
     }
@@ -22076,7 +23234,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     public static Stream<Float> of(final float[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         N.checkFromToIndex(fromIndex, toIndex, N.len(a));
 
-        if (N.isEmpty(a)) {
+        if (N.isEmpty(a) || fromIndex == toIndex) {
             return empty();
         }
 
@@ -22120,6 +23278,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public <A> A[] toArray(A[] a2) {
+                N.requireNonNull(a2, cs.a);
+
                 final int len = toIndex - cursor;
                 a2 = a2.length >= len ? a2 : (A[]) N.newArray(a2.getClass().getComponentType(), len);
 
@@ -22128,6 +23288,18 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 }
 
                 return nullTerminate(a2, len);
+            }
+
+            @Override
+            public List<Float> toList() {
+                final int len = toIndex - cursor;
+                final List<Float> list = new ArrayList<>(len);
+
+                while (cursor < toIndex) {
+                    list.add(a[cursor++]);
+                }
+
+                return list;
             }
         });
     }
@@ -22186,7 +23358,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     public static Stream<Double> of(final double[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
         N.checkFromToIndex(fromIndex, toIndex, N.len(a));
 
-        if (N.isEmpty(a)) {
+        if (N.isEmpty(a) || fromIndex == toIndex) {
             return empty();
         }
 
@@ -22230,6 +23402,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public <A> A[] toArray(A[] a2) {
+                N.requireNonNull(a2, cs.a);
+
                 final int len = toIndex - cursor;
                 a2 = a2.length >= len ? a2 : (A[]) N.newArray(a2.getClass().getComponentType(), len);
 
@@ -22238,6 +23412,18 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 }
 
                 return nullTerminate(a2, len);
+            }
+
+            @Override
+            public List<Double> toList() {
+                final int len = toIndex - cursor;
+                final List<Double> list = new ArrayList<>(len);
+
+                while (cursor < toIndex) {
+                    list.add(a[cursor++]);
+                }
+
+                return list;
             }
         });
     }
@@ -22281,11 +23467,11 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <T> the type of the element
-     * @param operator the Optional whose element is to be included in the stream
+     * @param optional the Optional whose element is to be included in the stream
      * @return a stream containing the element of the specified Optional if it is present, otherwise an empty stream
      */
-    public static <T> Stream<T> of(final java.util.Optional<T> operator) {
-        return operator == null || operator.isEmpty() ? Stream.empty() : Stream.of(operator.get()); //NOSONAR
+    public static <T> Stream<T> of(final java.util.Optional<T> optional) {
+        return optional == null || optional.isEmpty() ? Stream.empty() : Stream.of(optional.get()); //NOSONAR
     }
 
     /**
@@ -22304,7 +23490,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <K> the type of the keys in the map
-     * @param map the map whose keys are to be included in the stream
+     * @param map the map whose keys are to be included in the stream; may be {@code null} (an empty stream)
      * @return a stream containing the keys of the specified map
      */
     public static <K> Stream<K> ofKeys(final Map<? extends K, ?> map) {
@@ -22333,7 +23519,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * @param <K> the type of the keys in the map
      * @param <V> the type of the values in the map
-     * @param map the map whose keys are to be included in the stream
+     * @param map the map whose keys are to be included in the stream; may be {@code null} (an empty stream)
      * @param valueFilter the predicate to filter the values
      * @return a stream containing the keys of the specified map whose values match the given predicate
      * @throws IllegalArgumentException if {@code valueFilter} is {@code null}.
@@ -22367,7 +23553,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * @param <K> the type of the keys in the map
      * @param <V> the type of the values in the map
-     * @param map the map whose keys are to be included in the stream
+     * @param map the map whose keys are to be included in the stream; may be {@code null} (an empty stream)
      * @param filter the bi-predicate to filter the entries
      * @return a stream containing the keys of the specified map whose entries match the given bi-predicate
      * @throws IllegalArgumentException if {@code filter} is {@code null}.
@@ -22400,7 +23586,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <V> the type of the values in the map
-     * @param map the map whose values are to be included in the stream
+     * @param map the map whose values are to be included in the stream; may be {@code null} (an empty stream)
      * @return a stream containing the values of the specified map
      */
     public static <V> Stream<V> ofValues(final Map<?, ? extends V> map) {
@@ -22429,7 +23615,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * @param <K> the type of the keys in the map
      * @param <V> the type of the values in the map
-     * @param map the map whose values are to be included in the stream
+     * @param map the map whose values are to be included in the stream; may be {@code null} (an empty stream)
      * @param keyFilter the predicate to filter the keys
      * @return a stream containing the values of the specified map whose keys match the given predicate
      * @throws IllegalArgumentException if {@code keyFilter} is {@code null}.
@@ -22463,7 +23649,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * @param <K> the type of the keys in the map
      * @param <V> the type of the values in the map
-     * @param map the map whose values are to be included in the stream
+     * @param map the map whose values are to be included in the stream; may be {@code null} (an empty stream)
      * @param filter the bi-predicate to filter the entries
      * @return a stream containing the values of the specified map whose entries match the given bi-predicate
      * @throws IllegalArgumentException if {@code filter} is {@code null}.
@@ -22485,6 +23671,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * This is a static factory method that creates a stream with elements in reverse order.
      *
      * <p>The stream iterates through the array from the last element to the first element.
+     * The backing array is not copied. Changes to its elements before they are read can be observed
+     * by the stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -22494,14 +23682,107 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <T> the type of the elements in the array
-     * @param array the array whose elements are to be included in the stream in reverse order
+     * @param array the array whose elements are to be included in the stream in reverse order; may be {@code null} (an empty stream)
      * @return a stream containing the elements of the specified array in reverse order
      */
     public static <T> Stream<T> ofReversed(final T[] array) {
-        final int len = N.len(array);
+        if (N.isEmpty(array)) {
+            return empty();
+        }
 
-        //noinspection resource
-        return IntStream.range(0, len).mapToObj(idx -> array[len - idx - 1]);
+        return of(new ObjIteratorEx<T>() {
+            private int cursor = array.length - 1;
+
+            @Override
+            public boolean hasNext() {
+                return cursor >= 0;
+            }
+
+            @Override
+            public T next() throws NoSuchElementException {
+                if (cursor < 0) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                return array[cursor--];
+            }
+
+            @Override
+            public long count() {
+                final long ret = cursor + 1L;
+                cursor = -1;
+                return ret;
+            }
+
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
+            }
+
+            @Override
+            public void advance(final long n) {
+                if (n <= 0 || cursor < 0) {
+                    return;
+                }
+
+                cursor = n <= cursor ? cursor - (int) n : -1;
+            }
+
+            @Override
+            public Object[] toArray() {
+                final int len = cursor + 1;
+
+                if (len <= 0) {
+                    return N.EMPTY_OBJECT_ARRAY;
+                }
+
+                final Object[] res = new Object[len];
+
+                for (int i = 0; i < len; i++) {
+                    res[i] = array[cursor--];
+                }
+
+                return res;
+            }
+
+            @Override
+            public <A> A[] toArray(A[] a2) {
+                N.requireNonNull(a2, cs.a);
+
+                final int len = cursor + 1;
+                a2 = a2.length >= len ? a2 : (A[]) N.newArray(a2.getClass().getComponentType(), len);
+
+                if (a2 == array) {
+                    // The destination is the source array itself: copying front to back would overwrite elements the
+                    // reverse cursor still has to read, so reverse the remaining prefix in place instead.
+                    for (int i = 0, j = len - 1; i < j; i++, j--) {
+                        final A tmp = a2[i];
+                        a2[i] = a2[j];
+                        a2[j] = tmp;
+                    }
+
+                    cursor = -1;
+                } else {
+                    for (int i = 0; i < len; i++) {
+                        a2[i] = (A) array[cursor--];
+                    }
+                }
+
+                return nullTerminate(a2, len);
+            }
+
+            @Override
+            public List<T> toList() {
+                final int len = cursor + 1;
+                final List<T> list = new ArrayList<>(len);
+
+                while (cursor >= 0) {
+                    list.add(array[cursor--]);
+                }
+
+                return list;
+            }
+        });
     }
 
     /**
@@ -22635,6 +23916,23 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 return remaining;
             }
 
+            @Override
+            public List<T> toList() {
+                restoreCursorIfNeeded();
+
+                // deep review 2026-11-30 G04: the list iterator knows how many elements are left (nextIndex()), so size
+                // the result once instead of growing it (the inherited toList() and toArray(..), which IteratorStream's
+                // toList()/toArray() use, started from an empty ArrayList). Only a capacity hint: the elements are still
+                // read one by one through the list's own iterator, with its fail-fast checks.
+                final List<T> result = new ArrayList<>(iter.nextIndex());
+
+                while (iter.hasPrevious()) {
+                    result.add(iter.previous());
+                }
+
+                return result;
+            }
+
             private void restoreCursorIfNeeded() {
                 if (needsCursorRestore) {
                     // Re-read through the original iterator to preserve live updates and its fail-fast checks.
@@ -22714,7 +24012,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param startInclusive the starting value (inclusive)
      * @param endExclusive the ending value (exclusive)
      * @param by the step to increment (if positive) or decrement (if negative) for each subsequent integer
-     * @return a stream of integers from startInclusive (inclusive) to endExclusive (exclusive) with the specified step
+     * @return a stream of integers from startInclusive (inclusive) to endExclusive (exclusive) with the specified step;
+     *         empty if {@code startInclusive == endExclusive} or {@code by} points away from {@code endExclusive}
      * @throws IllegalArgumentException if {@code by} is zero
      */
     public static Stream<Integer> range(final int startInclusive, final int endExclusive, final int by) throws IllegalArgumentException {
@@ -22760,7 +24059,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param startInclusive the starting value (inclusive)
      * @param endExclusive the ending value (exclusive)
      * @param by the step to increment (if positive) or decrement (if negative) for each subsequent long
-     * @return a stream of longs from startInclusive (inclusive) to endExclusive (exclusive) with the specified step
+     * @return a stream of longs from startInclusive (inclusive) to endExclusive (exclusive) with the specified step;
+     *         empty if {@code startInclusive == endExclusive} or {@code by} points away from {@code endExclusive}
      * @throws IllegalArgumentException if {@code by} is zero
      */
     public static Stream<Long> range(final long startInclusive, final long endExclusive, final long by) throws IllegalArgumentException {
@@ -22806,7 +24106,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param startInclusive the starting value (inclusive)
      * @param endInclusive the ending value (inclusive)
      * @param by the step to increment (if positive) or decrement (if negative) for each subsequent integer
-     * @return a stream of integers from startInclusive (inclusive) to endInclusive (inclusive) with the specified step
+     * @return a stream of integers from startInclusive (inclusive) to endInclusive (inclusive) with the specified step;
+     *         empty if {@code by} points away from {@code endInclusive}
      * @throws IllegalArgumentException if {@code by} is zero
      */
     public static Stream<Integer> rangeClosed(final int startInclusive, final int endInclusive, final int by) throws IllegalArgumentException {
@@ -22852,7 +24153,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param startInclusive the starting value (inclusive)
      * @param endInclusive the ending value (inclusive)
      * @param by the step to increment (if positive) or decrement (if negative) for each subsequent long
-     * @return a stream of longs from startInclusive (inclusive) to endInclusive (inclusive) with the specified step
+     * @return a stream of longs from startInclusive (inclusive) to endInclusive (inclusive) with the specified step;
+     *         empty if {@code by} points away from {@code endInclusive}
      * @throws IllegalArgumentException if {@code by} is zero
      */
     public static Stream<Long> rangeClosed(final long startInclusive, final long endInclusive, final long by) throws IllegalArgumentException {
@@ -23049,6 +24351,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>The size of the chunks can be either smaller or larger first based on the flag.
      * The length of returned Stream may be less than the specified maxChunkCount if the input totalSize is less than maxChunkCount.
      *
+     * <p>The mapper is invoked lazily, once for each chunk that is actually read. Chunks passed over by a
+     * {@code skip(n)} applied directly to the returned stream, or by {@code count()}, are not mapped: the mapper is
+     * neither called nor able to throw for them, and the skip takes constant time.
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * final int[] a = Array.rangeClosed(1, 7);
@@ -23181,6 +24487,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p>All elements from all inner collections are combined into a single flat stream.
      * The order of elements follows the iteration order of the outer collection and then the inner collections.
+     * A {@code null} outer collection and {@code null} inner collections are treated as empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -23205,7 +24512,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * This is a static factory method that creates a stream from a two-dimensional array.
      *
      * <p>All elements from all inner arrays are combined into a single flat stream.
-     * The elements are traversed row by row (horizontally).
+     * The elements are traversed row by row (horizontally). A {@code null} array and {@code null} rows are treated as empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -23228,6 +24535,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p>All elements from all inner arrays are combined into a single flat stream.
      * The traversal order can be either horizontal (row by row) or vertical (column by column).
+     * Rows may have different lengths: vertically, column {@code j} holds the {@code j}-th element of every row that
+     * has one, in row order. A {@code null} array and {@code null} rows are treated as empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -23289,12 +24598,22 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public T next() throws NoSuchElementException {
-                if (cnt++ >= count) {
+                // Check before incrementing: the old 'cnt++ >= count' kept growing cnt on every next() call after
+                // exhaustion, and count()/advance() compute the remaining size as 'count - cnt'.
+                if (cnt >= count) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
+                cnt++;
+
                 if (activeRows != null) {
-                    return nextFromActiveRows();
+                    final T ret = nextFromActiveRows();
+
+                    if (cnt == count) {
+                        activeRows = null;
+                    }
+
+                    return ret;
                 }
 
                 if (rowNum == rows) {
@@ -23305,7 +24624,13 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 while (a[rowNum] == null || colNum >= a[rowNum].length) {
                     if ((long) colNum * rows + rowNum > 2 * cnt + rows) {
                         switchToActiveRows();
-                        return nextFromActiveRows();
+                        final T ret = nextFromActiveRows();
+
+                        if (cnt == count) {
+                            activeRows = null;
+                        }
+
+                        return ret;
                     }
 
                     if (rowNum < rows - 1) {
@@ -23317,6 +24642,35 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 }
 
                 return a[rowNum++][colNum];
+            }
+
+            @Override
+            public long count() {
+                final long ret = count - cnt;
+                cnt = count;
+                activeRows = null;
+                return ret;
+            }
+
+            // review 2026-11-26 nit I4g: the remaining size is known, so fill an exactly sized list with the same next()
+            // calls instead of growing one element by element (as the primitive flatten iterators do). Stream.toArray()
+            // goes through toList() too. Above MAX_ARRAY_SIZE (Integer.MAX_VALUE - 8) the inherited loop is kept, so the
+            // failure stays the same (no fail-fast IllegalStateException here, unlike the primitive versions).
+            @Override
+            public List<T> toList() {
+                final long remaining = count - cnt;
+
+                if (remaining <= 0 || remaining > Integer.MAX_VALUE - 8) {
+                    return super.toList();
+                }
+
+                final List<T> list = new ArrayList<>((int) remaining);
+
+                for (long i = 0; i < remaining; i++) {
+                    list.add(next());
+                }
+
+                return list;
             }
 
             // Called at a skipped row (rowNum) of column colNum: keeps every row with an element at colNum, and positions
@@ -23385,12 +24739,16 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>All elements from all inner arrays are combined into a single flat stream.
      * If arrays have different lengths, the valueForAlignment is used to pad shorter arrays.
      * The traversal order can be either horizontal (row by row) or vertical (column by column).
+     * Every row is padded to the length of the longest row; a {@code null} row is padded entirely. A {@code null} array,
+     * or one whose rows are all empty or {@code null}, yields an empty stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Integer[][] array2D = {{1, 2, 3}, {4, 5}, {6}};
      * Stream<Integer> aligned = Stream.flatten(array2D, 0, false);
      * aligned.toList();   // returns [1, 2, 3, 4, 5, 0, 6, 0, 0]
+     *
+     * Stream.flatten(array2D, 0, true).toList();   // returns [1, 4, 6, 2, 5, 0, 3, 0, 0]
      * }</pre>
      *
      * @param <T> the type of elements in the array
@@ -23436,9 +24794,13 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
                 @Override
                 public T next() throws NoSuchElementException {
-                    if (cnt++ >= count) {
+                    // Check before incrementing: the old 'cnt++ >= count' kept growing cnt on every next() call after
+                    // exhaustion, and count()/advance() compute the remaining size as 'count - cnt'.
+                    if (cnt >= count) {
                         throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                     }
+
+                    cnt++;
 
                     if (rowNum == rows) {
                         rowNum = 0;
@@ -23451,6 +24813,56 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                     } else {
                         return a[rowNum++][colNum];
                     }
+                }
+
+                @Override
+                boolean supportsFailureAtomicAdvance() {
+                    return true;
+                }
+
+                @Override
+                public void advance(final long n) {
+                    if (n <= 0 || cnt >= count) {
+                        return;
+                    }
+
+                    final long remaining = count - cnt;
+
+                    if (n >= remaining) {
+                        cnt = count;
+                    } else {
+                        cnt += n;
+                        colNum = (int) (cnt / rows);
+                        rowNum = (int) (cnt % rows);
+                    }
+                }
+
+                @Override
+                public long count() {
+                    final long ret = count - cnt;
+                    cnt = count;
+                    return ret;
+                }
+
+                // review 2026-11-26 nit I4g: the remaining size is known, so fill an exactly sized list with the same
+                // next() calls instead of growing one element by element (as the primitive flatten iterators do).
+                // Stream.toArray() goes through toList() too. Above MAX_ARRAY_SIZE (Integer.MAX_VALUE - 8) the inherited
+                // loop is kept, so the failure stays the same (no fail-fast IllegalStateException, unlike the primitives).
+                @Override
+                public List<T> toList() {
+                    final long remaining = count - cnt;
+
+                    if (remaining <= 0 || remaining > Integer.MAX_VALUE - 8) {
+                        return super.toList();
+                    }
+
+                    final List<T> list = new ArrayList<>((int) remaining);
+
+                    for (long i = 0; i < remaining; i++) {
+                        list.add(next());
+                    }
+
+                    return list;
                 }
             };
         } else {
@@ -23467,9 +24879,13 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
                 @Override
                 public T next() throws NoSuchElementException {
-                    if (cnt++ >= count) {
+                    // Check before incrementing: the old 'cnt++ >= count' kept growing cnt on every next() call after
+                    // exhaustion, and count()/advance() compute the remaining size as 'count - cnt'.
+                    if (cnt >= count) {
                         throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                     }
+
+                    cnt++;
 
                     if (colNum >= cols) {
                         colNum = 0;
@@ -23484,6 +24900,79 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                     }
                 }
 
+                @Override
+                boolean supportsFailureAtomicAdvance() {
+                    return true;
+                }
+
+                @Override
+                public void advance(final long n) {
+                    if (n <= 0 || cnt >= count) {
+                        return;
+                    }
+
+                    final long remaining = count - cnt;
+
+                    if (n >= remaining) {
+                        cnt = count;
+                    } else {
+                        cnt += n;
+                        rowNum = (int) (cnt / cols);
+                        colNum = (int) (cnt % cols);
+                    }
+                }
+
+                @Override
+                public long count() {
+                    final long ret = count - cnt;
+                    cnt = count;
+                    return ret;
+                }
+
+                // review 2026-11-26 nit I4g: the remaining size is known, so fill an exactly sized list row by row
+                // (elements, then the alignment padding) instead of growing one element by element through next(), as
+                // the primitive flatten iterators do. Same elements in the same order; Stream.toArray() goes through
+                // toList() too. Above MAX_ARRAY_SIZE (Integer.MAX_VALUE - 8) the inherited loop is kept, so the failure
+                // stays the same (no fail-fast IllegalStateException, unlike the primitive versions).
+                @Override
+                public List<T> toList() {
+                    final long remaining = count - cnt;
+
+                    if (remaining <= 0 || remaining > Integer.MAX_VALUE - 8) {
+                        return super.toList();
+                    }
+
+                    final List<T> list = new ArrayList<>((int) remaining);
+
+                    if (colNum >= cols) {
+                        colNum = 0;
+                        rowNum++;
+                    }
+
+                    int r = rowNum;
+                    int startCol = colNum;
+
+                    while (r < rows) {
+                        final T[] row = a[r++];
+                        final int copyEnd = Math.min(N.len(row), cols);
+
+                        for (int j = startCol; j < copyEnd; j++) {
+                            list.add(row[j]);
+                        }
+
+                        for (int j = Math.max(startCol, copyEnd); j < cols; j++) {
+                            list.add(valueForAlignment);
+                        }
+
+                        startCol = 0;
+                    }
+
+                    cnt = count;
+                    rowNum = rows;
+                    colNum = 0;
+
+                    return list;
+                }
             };
         }
 
@@ -23495,7 +24984,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * This is a static factory method that creates a stream from a three-dimensional array.
      *
      * <p>All elements from all inner arrays are combined into a single flat stream.
-     * The elements are traversed in the natural order of the array indices.
+     * The elements are traversed in the natural order of the array indices. {@code null} arrays at any level are
+     * treated as empty.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -23563,12 +25053,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             }
 
             @Override
-            public void advance(final long n) {
-                if (n <= 0) {
+            public void advance(final long toSkip) { // not `n`: that names the repeat count captured above (as Seq.repeat)
+                if (toSkip <= 0) {
                     return;
                 }
 
-                cnt = n >= cnt ? 0 : cnt - n;
+                cnt = toSkip >= cnt ? 0 : cnt - toSkip;
             }
 
             @Override
@@ -23579,24 +25069,42 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             }
 
             /**
-             * @throws IllegalStateException if the number of remaining elements exceeds {@link Integer#MAX_VALUE}.
+             * @throws IllegalStateException if the number of remaining elements exceeds {@code Integer.MAX_VALUE - 8} (MAX_ARRAY_SIZE).
              */
             @Override
             public <A> A[] toArray(A[] a) throws IllegalStateException {
-                if (cnt > Integer.MAX_VALUE) {
-                    throw new IllegalStateException("Cannot create array larger than Integer.MAX_VALUE: " + cnt);
+                N.requireNonNull(a, cs.a);
+
+                // MAX_ARRAY_SIZE, as range(..).toArray() and the other sized toArray()/toList(): a count in (MAX_ARRAY_SIZE,
+                // Integer.MAX_VALUE] used to attempt the allocation and fail with OutOfMemoryError (review 2026-11-26).
+                if (cnt > Integer.MAX_VALUE - 8) {
+                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + cnt);
                 }
 
                 final int len = (int) cnt;
-                a = a.length >= len ? a : N.copyOf(a, len);
-
-                for (int i = 0; i < len; i++) {
-                    a[i] = (A) element;
-                }
-
+                a = a.length >= len ? a : (A[]) N.newArray(a.getClass().getComponentType(), len);
+                Arrays.fill(a, 0, len, element);
                 cnt = 0;
 
                 return nullTerminate(a, len);
+            }
+
+            @Override
+            public List<T> toList() throws IllegalStateException {
+                // MAX_ARRAY_SIZE, as toArray(A[]) above (review 2026-11-26).
+                if (cnt > Integer.MAX_VALUE - 8) {
+                    throw new IllegalStateException("Cannot create list larger than MAX_ARRAY_SIZE: " + cnt);
+                }
+
+                final int len = (int) cnt;
+                final List<T> list = new ArrayList<>(len);
+
+                for (int i = 0; i < len; i++) {
+                    list.add(element);
+                }
+
+                cnt = 0;
+                return list;
             }
         });
     }
@@ -23699,6 +25207,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
                     if (!hasNextVal) {
                         hasMore = false;
+                        cur = null;
                     }
                 }
 
@@ -23723,6 +25232,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p>The iteration continues as long as the predicate is satisfied. The predicate is tested on the
      * value that would be returned, so the first element is init (if it satisfies the predicate).
+     * After the predicate first returns {@code false}, the stream remains exhausted
+     * and neither the predicate nor {@code f} is invoked again.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -23774,6 +25285,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
                     if (!hasNextVal) {
                         hasMore = false;
+                        cur = null;
+                        pending = null;
                     }
                 }
 
@@ -23848,7 +25361,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a Stream generated by the given supplier
      * @throws IllegalArgumentException if {@code supplier} is {@code null}.
      */
-    public static <T> Stream<T> generate(final Supplier<T> supplier) throws IllegalArgumentException {
+    public static <T> Stream<T> generate(final Supplier<? extends T> supplier) throws IllegalArgumentException {
         N.checkArgNotNull(supplier, cs.supplier);
 
         return of(new ObjIteratorEx<>() {
@@ -23869,10 +25382,15 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * This is a static factory method that creates a stream by reading a file line by line.
      *
      * <p>The file is read lazily - lines are read as the stream is consumed, decoded as UTF-8.
-     * The underlying file resources are automatically closed when the stream is closed.
+     * The underlying file resources are automatically closed when the stream is closed, and already when a traversal
+     * reaches the end of the file.
      * The file is opened on first traversal, not by this method, so a missing or unreadable file is reported only then,
      * as a {@link com.landawn.abacus.exception.UncheckedIOException}. A directory is rejected there too, but with an
      * {@link IllegalArgumentException}, not an {@code UncheckedIOException}.
+     *
+     * <p>A failed read is reported as a {@link com.landawn.abacus.exception.UncheckedIOException} and is not taken for the
+     * end of the input: when the stream is traversed through its {@code iterator()}, a {@code hasNext()} that is called
+     * again after the failure reads on instead of reporting a clean end.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -23894,10 +25412,15 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * This is a static factory method that creates a stream by reading a file line by line with a specified charset.
      *
      * <p>The file is read lazily - lines are read as the stream is consumed.
-     * The underlying file resources are automatically closed when the stream is closed.
+     * The underlying file resources are automatically closed when the stream is closed, and already when a traversal
+     * reaches the end of the file.
      * The file is opened on first traversal, not by this method, so a missing or unreadable file is reported only then,
      * as a {@link com.landawn.abacus.exception.UncheckedIOException}. A directory is rejected there too, but with an
      * {@link IllegalArgumentException}, not an {@code UncheckedIOException}.
+     *
+     * <p>A failed read is reported as a {@link com.landawn.abacus.exception.UncheckedIOException} and is not taken for the
+     * end of the input: when the stream is traversed through its {@code iterator()}, a {@code hasNext()} that is called
+     * again after the failure reads on instead of reporting a clean end.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -23915,9 +25438,13 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     public static Stream<String> ofLines(final File file, final Charset charset) throws IllegalArgumentException {
         N.checkArgNotNull(file, cs.file);
 
-        final ObjIteratorEx<String> iter = createLazyLineIterator(file, null, charset, null, true);
+        final AtomicBoolean closed = new AtomicBoolean();
+        final ObjIteratorEx<String> iter = createLazyLineIterator(file, null, charset, null, true, closed);
 
-        return of(iter).onClose(iter::closeResource); //NOSONAR
+        return of(iter).onClose(() -> { //NOSONAR
+            closed.set(true); // before closeResource(): see createLazyLineIterator
+            iter.closeResource();
+        });
     }
 
     /**
@@ -23925,10 +25452,15 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * This is a static factory method that creates a stream by reading a file line by line.
      *
      * <p>The file is read lazily - lines are read as the stream is consumed, decoded as UTF-8.
-     * The underlying file resources are automatically closed when the stream is closed.
+     * The underlying file resources are automatically closed when the stream is closed, and already when a traversal
+     * reaches the end of the file.
      * The file is opened on first traversal, not by this method, so a missing or unreadable file is reported only then,
      * as a {@link com.landawn.abacus.exception.UncheckedIOException}. A directory is rejected there too, but with an
      * {@link IllegalArgumentException}, not an {@code UncheckedIOException}.
+     *
+     * <p>A failed read is reported as a {@link com.landawn.abacus.exception.UncheckedIOException} and is not taken for the
+     * end of the input: when the stream is traversed through its {@code iterator()}, a {@code hasNext()} that is called
+     * again after the failure reads on instead of reporting a clean end.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -23951,10 +25483,15 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * This is a static factory method that creates a stream by reading a file line by line with a specified charset.
      *
      * <p>The file is read lazily - lines are read as the stream is consumed.
-     * The underlying file resources are automatically closed when the stream is closed.
+     * The underlying file resources are automatically closed when the stream is closed, and already when a traversal
+     * reaches the end of the file.
      * The file is opened on first traversal, not by this method, so a missing or unreadable file is reported only then,
      * as a {@link com.landawn.abacus.exception.UncheckedIOException}. A directory is rejected there too, but with an
      * {@link IllegalArgumentException}, not an {@code UncheckedIOException}.
+     *
+     * <p>A failed read is reported as a {@link com.landawn.abacus.exception.UncheckedIOException} and is not taken for the
+     * end of the input: when the stream is traversed through its {@code iterator()}, a {@code hasNext()} that is called
+     * again after the failure reads on instead of reporting a clean end.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -23973,9 +25510,13 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     public static Stream<String> ofLines(final Path path, final Charset charset) throws IllegalArgumentException {
         N.checkArgNotNull(path, cs.path);
 
-        final ObjIteratorEx<String> iter = createLazyLineIterator(null, path, charset, null, true);
+        final AtomicBoolean closed = new AtomicBoolean();
+        final ObjIteratorEx<String> iter = createLazyLineIterator(null, path, charset, null, true, closed);
 
-        return of(iter).onClose(iter::closeResource); //NOSONAR
+        return of(iter).onClose(() -> { //NOSONAR
+            closed.set(true); // before closeResource(): see createLazyLineIterator
+            iter.closeResource();
+        });
     }
 
     /**
@@ -23983,7 +25524,14 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * This is a static factory method that creates a stream by reading lines from a Reader.
      *
      * <p>The Reader is read lazily - lines are read as the stream is consumed.
-     * It's the user's responsibility to close the input reader after the stream is completed.
+     * It's the user's responsibility to close the input reader after the stream is completed: neither reaching the end
+     * of the input nor closing the stream closes it.
+     * Unless it already is a {@link BufferedReader}, the Reader is wrapped in one, which reads ahead: after a partial
+     * traversal the Reader may have been read past the last line the stream delivered.
+     *
+     * <p>A failed read is reported as a {@link com.landawn.abacus.exception.UncheckedIOException} and is not taken for the
+     * end of the input: when the stream is traversed through its {@code iterator()}, a {@code hasNext()} that is called
+     * again after the failure reads on instead of reporting a clean end.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -24006,7 +25554,16 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * This is a static factory method that creates a stream by reading lines from a Reader with optional auto-closing.
      *
      * <p>The Reader is read lazily - lines are read as the stream is consumed.
-     * If closeReaderWhenStreamIsClosed is {@code true}, the Reader will be automatically closed when the stream is closed.
+     * If closeReaderWhenStreamIsClosed is {@code true}, the Reader will be automatically closed when the stream is closed;
+     * reaching the end of the input does not close it.
+     * If it is {@code false}, closing the stream leaves the Reader open but still ends the traversal: an iterator obtained
+     * from the stream before reports no further lines.
+     * Unless it already is a {@link BufferedReader}, the Reader is wrapped in one, which reads ahead: after a partial
+     * traversal the Reader may have been read past the last line the stream delivered.
+     *
+     * <p>A failed read is reported as a {@link com.landawn.abacus.exception.UncheckedIOException} and is not taken for the
+     * end of the input: when the stream is traversed through its {@code iterator()}, a {@code hasNext()} that is called
+     * again after the failure reads on instead of reporting a clean end.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -24018,9 +25575,11 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * @param reader the Reader to read lines from
      * @param closeReaderWhenStreamIsClosed if {@code true}, the input Reader will be closed when the stream is
-     *        closed, whether or not the stream was ever traversed
+     *        closed, whether or not the stream was ever traversed. An exception thrown by that {@code Reader.close()}
+     *        is logged and not thrown (as by {@code Seq.ofLines(Reader, boolean)}), so it cannot replace the result of
+     *        the terminal operation that closes the stream; an {@code Error} propagates.
      * @return a Stream of lines read from the Reader
-     * @throws IllegalArgumentException if the reader is null.
+     * @throws IllegalArgumentException if the reader is {@code null}.
      */
     public static Stream<String> ofLines(final Reader reader, final boolean closeReaderWhenStreamIsClosed) throws IllegalArgumentException {
         N.checkArgNotNull(reader, cs.reader);
@@ -24031,10 +25590,13 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         // closed without pulling an element (`close()` on an untraversed stream, or an ordinary `limit(0).toList()`).
         // The File/Path overloads keep the iterator as owner because the reader they close is one they opened
         // themselves. Single ownership also keeps a traversed stream from closing the Reader twice.
-        final ObjIteratorEx<String> iter = createLazyLineIterator(null, null, Charsets.UTF_8, reader, false);
+        final AtomicBoolean closed = new AtomicBoolean();
+        final ObjIteratorEx<String> iter = createLazyLineIterator(null, null, Charsets.UTF_8, reader, false, closed);
 
         if (closeReaderWhenStreamIsClosed) {
             return of(iter).onClose(() -> { //NOSONAR
+                closed.set(true); // before closeResource(): see createLazyLineIterator
+
                 try {
                     iter.closeResource();
                 } finally {
@@ -24042,53 +25604,97 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 }
             });
         } else {
-            return of(iter); //NOSONAR
+            // deep review 2026-11-30 (round 5, S-5): the flag-setting handler also when the caller keeps the Reader, as
+            // Seq.ofLines and ofLines(reader, true) have it. Without it nothing told the line iterator that the stream
+            // was closed, so an iterator obtained before close() went on reading the caller's Reader after it. The
+            // Reader itself is NOT closed here: closeResource() only ends the traversal (closeReader is false).
+            return of(iter).onClose(() -> { //NOSONAR
+                closed.set(true); // before closeResource(): see createLazyLineIterator
+                iter.closeResource();
+            });
         }
     }
 
     private static ObjIteratorEx<String> createLazyLineIterator(final File file, final Path path, final Charset charset, final Reader reader,
-            final boolean closeReader) {
-        return ObjIteratorEx.defer(new Supplier<ObjIteratorEx<String>>() {
-            private ObjIteratorEx<String> lazyIter = null;
+            final boolean closeReader, final AtomicBoolean closed) {
+        // ObjIteratorEx.defer calls the supplier at most once and caches the result (or its failure), so the supplier
+        // needs no cache or lock of its own (deep review 2026-11-27 G05: a synchronized cache used to duplicate that).
+        //
+        // deep review 2026-11-30 G05: `closed` is set by the stream's close handler before it calls closeResource().
+        // Closing a deferred iterator that has not been initialized is a no-op, so a first read that arrived after the
+        // close - from the thread that pulls this iterator on behalf of buffered(), a parallel stream or parallelConcat,
+        // while another thread closes the stream - used to open the file then, and nothing closed it any more (a
+        // caller-supplied Reader was read after it had been closed). The supplier now yields no lines once the stream is
+        // closed, as Seq.ofLines does. A close that arrives while the supplier runs is handled by defer itself.
+        return ObjIteratorEx.defer(() -> closed.get() ? ObjIteratorEx.<String> empty() : new ObjIteratorEx<String>() {
+            private final BufferedReader bufferedReader;
+            private String cachedLine;
+            private boolean finished = false;
+
+            { //NOSONAR
+                if (reader != null) {
+                    bufferedReader = reader instanceof BufferedReader br ? br : new BufferedReader(reader);
+                } else if (file != null) {
+                    bufferedReader = IOUtil.newBufferedReader(file, charset == null ? Charsets.UTF_8 : charset);
+                } else {
+                    bufferedReader = IOUtil.newBufferedReader(path, charset == null ? Charsets.UTF_8 : charset);
+                }
+            }
 
             @Override
-            public synchronized ObjIteratorEx<String> get() {
-                if (lazyIter == null) {
-                    lazyIter = new ObjIteratorEx<>() {
-                        private final BufferedReader bufferedReader;
+            public boolean hasNext() {
+                if (cachedLine != null) {
+                    return true;
+                } else if (finished) {
+                    return false;
+                } else {
+                    try {
+                        cachedLine = bufferedReader.readLine();
 
-                        { //NOSONAR
-                            if (reader != null) {
-                                bufferedReader = reader instanceof BufferedReader ? ((BufferedReader) reader) : new BufferedReader(reader);
-                            } else if (file != null) {
-                                bufferedReader = IOUtil.newBufferedReader(file, charset == null ? Charsets.UTF_8 : charset);
-                            } else {
-                                bufferedReader = IOUtil.newBufferedReader(path, charset == null ? Charsets.UTF_8 : charset);
-                            }
-                        }
+                        if (cachedLine == null) {
+                            finished = true;
 
-                        private final LineIterator lineIterator = new LineIterator(bufferedReader);
-
-                        @Override
-                        public boolean hasNext() {
-                            return lineIterator.hasNext();
-                        }
-
-                        @Override
-                        public String next() throws NoSuchElementException {
-                            return lineIterator.next();
-                        }
-
-                        @Override
-                        public void closeResource() {
+                            // Only close when this iterator owns the reader (File/Path); caller-owned Readers
+                            // from ofLines(reader, false) must stay open on EOF or read error.
                             if (closeReader) {
                                 IOUtil.closeQuietly(bufferedReader);
                             }
+
+                            return false;
+                        } else {
+                            return true;
                         }
-                    };
+                    } catch (final IOException e) {
+                        // deep review 2026-11-30 (round 5, S-4): a failed read is not the end of the input, as in
+                        // Seq.ofLines. `finished` used to be latched here (and a File/Path reader closed), so a caller
+                        // who caught the exception and asked again was told that the input had ended cleanly: a silently
+                        // truncated file. Now the retry reads on - and fails again if the reader is still broken. The
+                        // reader is closed by the stream's close handler (closeResource() below), which a failing
+                        // terminal operation runs anyway, and at end of file as before.
+                        throw new UncheckedIOException(e);
+                    }
+                }
+            }
+
+            @Override
+            public String next() throws NoSuchElementException {
+                if (!hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return lazyIter;
+                final String line = cachedLine;
+                cachedLine = null;
+                return line;
+            }
+
+            @Override
+            public void closeResource() {
+                finished = true;
+                cachedLine = null;
+
+                if (closeReader) {
+                    IOUtil.closeQuietly(bufferedReader);
+                }
             }
         });
     }
@@ -24097,8 +25703,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * Lists the files in the specified parent directory.
      * This is a static factory method that creates a stream of files from a directory.
      *
-     * <p>Returns all files and subdirectories in the specified directory.
-     * If the directory doesn't exist, an empty stream is returned.
+     * <p>Returns all files and subdirectories in the specified directory, in {@link File#listFiles()} order.
+     * If {@code parentPath} doesn't exist, is not a directory, or cannot be listed, an empty stream is returned.
+     * The directory is listed when the stream is first traversed, not by this method, so an entry created between
+     * building the stream and consuming it is seen (as by {@link IOUtil#walk(File, boolean, boolean)}).
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -24112,13 +25720,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @throws IllegalArgumentException if parentPath is {@code null}.
      */
     public static Stream<File> listFiles(final File parentPath) throws IllegalArgumentException {
-        N.checkArgNotNull(parentPath, cs.parentPath);
-
-        if (!parentPath.exists()) {
-            return empty();
-        }
-
-        return of(parentPath.listFiles());
+        return listFiles(parentPath, false);
     }
 
     /**
@@ -24126,7 +25728,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * This is a static factory method that creates a stream of files from a directory with optional recursive traversal.
      *
      * <p>If recursively is {@code false}, returns only direct children of the directory.
-     * If recursively is {@code true}, returns all files and directories in the entire directory tree.
+     * If recursively is {@code true}, returns all files and directories in the entire directory tree, breadth-first
+     * (see {@link #listFiles(File, boolean, boolean)} for the order).
+     * If {@code parentPath} doesn't exist, is not a directory, or cannot be listed, an empty stream is returned.
+     * Each directory is listed when the traversal reaches it, not by this method.
      *
      * <p>A symbolic link to a directory is reported as an element but is never descended into, matching
      * {@link IOUtil#listFiles(File, boolean, boolean)}. A link is therefore never followed out of the tree,
@@ -24148,24 +25753,29 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     public static Stream<File> listFiles(final File parentPath, final boolean recursively) throws IllegalArgumentException {
         N.checkArgNotNull(parentPath, cs.parentPath);
 
-        if (!parentPath.exists()) {
-            return empty();
-        } else if (!recursively) {
-            return of(parentPath.listFiles());
+        if (!recursively) {
+            // deep review 2026-11-27 G05: list on first traversal, like the recursive branch below and IOUtil.walk; the
+            // listing used to be taken here, at construction. ObjIteratorEx.of(null) - not a directory, or an I/O error
+            // - is empty.
+            return of(ObjIteratorEx.defer(() -> ObjIteratorEx.of(parentPath.listFiles())));
         }
 
         final ObjIterator<File> iter = new ObjIterator<>() {
-            private final Queue<File> paths = N.toLinkedList(parentPath);
+            private final Deque<File> paths = new ArrayDeque<>();
             private File[] subFiles = null;
             private int cursor = 0;
 
+            {
+                paths.add(parentPath);
+            }
+
             @Override
             public boolean hasNext() {
-                if ((subFiles == null || cursor >= subFiles.length) && paths.size() > 0) {
+                if ((subFiles == null || cursor >= subFiles.length) && !paths.isEmpty()) {
                     cursor = 0;
                     subFiles = null;
 
-                    while (paths.size() > 0) {
+                    while (!paths.isEmpty()) {
                         subFiles = paths.poll().listFiles();
 
                         if (N.notEmpty(subFiles)) {
@@ -24174,7 +25784,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                     }
                 }
 
-                return subFiles != null && cursor < subFiles.length;
+                if (subFiles != null && cursor < subFiles.length) {
+                    return true;
+                }
+
+                subFiles = null;
+                return false;
             }
 
             @Override
@@ -24204,12 +25819,16 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>If recursively is {@code true}, traverses the entire directory tree.
      * If excludeDirectory is {@code true}, only regular files are included (directories are excluded).
      *
-     * <p>As in {@link #listFiles(File, boolean)}, a symbolic link to a directory is reported but never
-     * descended into, so the traversal cannot follow a link out of the tree or loop on a cyclic one.
+     * <p>As in {@link #listFiles(File, boolean)}, a symbolic link to a directory is never descended into, so the
+     * traversal cannot follow a link out of the tree or loop on a cyclic one. Such a link is reported only when
+     * {@code excludeDirectory} is {@code false}; when {@code excludeDirectory} is {@code true}, entries are filtered
+     * with {@link File#isFile()}, which excludes symbolic links to directories, dangling links, and non-regular files.
      *
      * <p><b>Order:</b> breadth-first. {@link com.landawn.abacus.util.IOUtil#walk(File, boolean, boolean)} and
-     * {@link com.landawn.abacus.util.IOUtil#listFiles(File, boolean, boolean)} select the same entries
-     * depth-first, pre-order; use those when a directory should be followed immediately by its own contents.
+     * {@link com.landawn.abacus.util.IOUtil#listFiles(File, boolean, boolean)} traverse depth-first, pre-order,
+     * reject an existing non-directory {@code parentPath} with {@link IllegalArgumentException}, and exclude
+     * directories via {@code !File.isDirectory()} rather than keeping only {@link File#isFile()}; use those when a
+     * directory should be followed immediately by its own contents.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -24244,9 +25863,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p><b>The wait is uninterruptible.</b> The wait until each scheduled time uses
      * {@link N#sleepUninterruptibly(long)}: an interrupt of the consuming thread does not end the wait or the
      * traversal (the interrupt status is restored once the wait is over), so {@code Future.cancel(true)} or
-     * {@code ExecutorService.shutdownNow()} alone does not stop a consumer. Calling {@code close()} from another
-     * thread while the stream is being traversed is outside the contract (a stream is not thread-safe). To let an
-     * interrupt stop the consumer (at the next scheduled element), bound the stream explicitly, for example
+     * {@code ExecutorService.shutdownNow()} alone does not stop a consumer. Neither does {@code close()} called from
+     * another thread while the stream is being traversed (as for {@link LongStream#interval(long, long, TimeUnit)}). To
+     * let an interrupt stop the consumer (at the next scheduled element), bound the stream explicitly, for example
      * {@code .takeWhile(x -> !Thread.currentThread().isInterrupted())}.
      *
      * <p>Callbacks run only when the stream is traversed. The schedule begins when this factory
@@ -24265,7 +25884,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream that generates elements at the specified interval
      * @throws IllegalArgumentException if {@code intervalInMillis} is not positive or {@code s} is {@code null}
      */
-    public static <T> Stream<T> interval(final long intervalInMillis, final Supplier<T> s) throws IllegalArgumentException {
+    public static <T> Stream<T> interval(final long intervalInMillis, final Supplier<? extends T> s) throws IllegalArgumentException {
         return interval(0, intervalInMillis, s);
     }
 
@@ -24280,9 +25899,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p><b>The wait is uninterruptible.</b> The wait until each scheduled time uses
      * {@link N#sleepUninterruptibly(long)}: an interrupt of the consuming thread does not end the wait or the
      * traversal (the interrupt status is restored once the wait is over), so {@code Future.cancel(true)} or
-     * {@code ExecutorService.shutdownNow()} alone does not stop a consumer. Calling {@code close()} from another
-     * thread while the stream is being traversed is outside the contract (a stream is not thread-safe). To let an
-     * interrupt stop the consumer (at the next scheduled element), bound the stream explicitly, for example
+     * {@code ExecutorService.shutdownNow()} alone does not stop a consumer. Neither does {@code close()} called from
+     * another thread while the stream is being traversed (as for {@link LongStream#interval(long, long, TimeUnit)}). To
+     * let an interrupt stop the consumer (at the next scheduled element), bound the stream explicitly, for example
      * {@code .takeWhile(x -> !Thread.currentThread().isInterrupted())}.
      *
      * <p>Callbacks run only when the stream is traversed. The schedule begins when this factory
@@ -24303,7 +25922,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream that generates elements at the specified interval after the initial delay
      * @throws IllegalArgumentException if {@code delayInMillis} is negative, {@code intervalInMillis} is not positive, or {@code s} is {@code null}
      */
-    public static <T> Stream<T> interval(final long delayInMillis, final long intervalInMillis, final Supplier<T> s) throws IllegalArgumentException {
+    public static <T> Stream<T> interval(final long delayInMillis, final long intervalInMillis, final Supplier<? extends T> s) throws IllegalArgumentException {
         return interval(delayInMillis, intervalInMillis, TimeUnit.MILLISECONDS, s);
     }
 
@@ -24318,9 +25937,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p><b>The wait is uninterruptible.</b> The wait until each scheduled time uses
      * {@link N#sleepUninterruptibly(long)}: an interrupt of the consuming thread does not end the wait or the
      * traversal (the interrupt status is restored once the wait is over), so {@code Future.cancel(true)} or
-     * {@code ExecutorService.shutdownNow()} alone does not stop a consumer. Calling {@code close()} from another
-     * thread while the stream is being traversed is outside the contract (a stream is not thread-safe). To let an
-     * interrupt stop the consumer (at the next scheduled element), bound the stream explicitly, for example
+     * {@code ExecutorService.shutdownNow()} alone does not stop a consumer. Neither does {@code close()} called from
+     * another thread while the stream is being traversed (as for {@link LongStream#interval(long, long, TimeUnit)}). To
+     * let an interrupt stop the consumer (at the next scheduled element), bound the stream explicitly, for example
      * {@code .takeWhile(x -> !Thread.currentThread().isInterrupted())}.
      *
      * <p>Callbacks run only when the stream is traversed. The schedule begins when this factory
@@ -24344,11 +25963,16 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *         {@code interval} converts to zero milliseconds, or {@code s} is {@code null}
      * @see LongStream#interval(long, long, TimeUnit)
      */
-    public static <T> Stream<T> interval(final long delay, final long interval, final TimeUnit unit, final Supplier<T> s) throws IllegalArgumentException {
+    public static <T> Stream<T> interval(final long delay, final long interval, final TimeUnit unit, final Supplier<? extends T> s)
+            throws IllegalArgumentException {
         N.checkArgNotNegative(delay, cs.delay);
         N.checkArgPositive(interval, cs.interval);
         N.checkArgNotNull(unit, cs.unit);
-        N.checkArgPositive(unit.toMillis(interval), "interval in milliseconds");
+
+        if (unit.toMillis(interval) <= 0) {
+            throw new IllegalArgumentException("'interval' converts to zero milliseconds: " + interval + " " + unit);
+        }
+
         N.checkArgNotNull(s, cs.s);
 
         //noinspection resource
@@ -24370,9 +25994,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p><b>The wait is uninterruptible.</b> The wait until each scheduled time uses
      * {@link N#sleepUninterruptibly(long)}: an interrupt of the consuming thread does not end the wait or the
      * traversal (the interrupt status is restored once the wait is over), so {@code Future.cancel(true)} or
-     * {@code ExecutorService.shutdownNow()} alone does not stop a consumer. Calling {@code close()} from another
-     * thread while the stream is being traversed is outside the contract (a stream is not thread-safe). To let an
-     * interrupt stop the consumer (at the next scheduled element), bound the stream explicitly, for example
+     * {@code ExecutorService.shutdownNow()} alone does not stop a consumer. Neither does {@code close()} called from
+     * another thread while the stream is being traversed (as for {@link LongStream#interval(long, long, TimeUnit)}). To
+     * let an interrupt stop the consumer (at the next scheduled element), bound the stream explicitly, for example
      * {@code .takeWhile(x -> !Thread.currentThread().isInterrupted())}.
      *
      * <p>Callbacks run only when the stream is traversed. The schedule begins when this factory
@@ -24411,9 +26035,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p><b>The wait is uninterruptible.</b> The wait until each scheduled time uses
      * {@link N#sleepUninterruptibly(long)}: an interrupt of the consuming thread does not end the wait or the
      * traversal (the interrupt status is restored once the wait is over), so {@code Future.cancel(true)} or
-     * {@code ExecutorService.shutdownNow()} alone does not stop a consumer. Calling {@code close()} from another
-     * thread while the stream is being traversed is outside the contract (a stream is not thread-safe). To let an
-     * interrupt stop the consumer (at the next scheduled element), bound the stream explicitly, for example
+     * {@code ExecutorService.shutdownNow()} alone does not stop a consumer. Neither does {@code close()} called from
+     * another thread while the stream is being traversed (as for {@link LongStream#interval(long, long, TimeUnit)}). To
+     * let an interrupt stop the consumer (at the next scheduled element), bound the stream explicitly, for example
      * {@code .takeWhile(x -> !Thread.currentThread().isInterrupted())}.
      *
      * <p>Callbacks run only when the stream is traversed. The schedule begins when this factory
@@ -24455,9 +26079,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p><b>The wait is uninterruptible.</b> The wait until each scheduled time uses
      * {@link N#sleepUninterruptibly(long)}: an interrupt of the consuming thread does not end the wait or the
      * traversal (the interrupt status is restored once the wait is over), so {@code Future.cancel(true)} or
-     * {@code ExecutorService.shutdownNow()} alone does not stop a consumer. Calling {@code close()} from another
-     * thread while the stream is being traversed is outside the contract (a stream is not thread-safe). To let an
-     * interrupt stop the consumer (at the next scheduled element), bound the stream explicitly, for example
+     * {@code ExecutorService.shutdownNow()} alone does not stop a consumer. Neither does {@code close()} called from
+     * another thread while the stream is being traversed (as for {@link LongStream#interval(long, long, TimeUnit)}). To
+     * let an interrupt stop the consumer (at the next scheduled element), bound the stream explicitly, for example
      * {@code .takeWhile(x -> !Thread.currentThread().isInterrupted())}.
      *
      * <p>Callbacks run only when the stream is traversed. The schedule begins when this factory
@@ -24487,7 +26111,11 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         N.checkArgNotNegative(delay, cs.delay);
         N.checkArgPositive(interval, cs.interval);
         N.checkArgNotNull(unit, cs.unit);
-        N.checkArgPositive(unit.toMillis(interval), "interval in milliseconds");
+
+        if (unit.toMillis(interval) <= 0) {
+            throw new IllegalArgumentException("'interval' converts to zero milliseconds: " + interval + " " + unit);
+        }
+
         N.checkArgNotNull(s, cs.s);
 
         //noinspection resource
@@ -24501,10 +26129,19 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>The stream will poll elements from the queue until the duration expires. Elements are retrieved
      * as they become available. This is useful for processing elements from concurrent producers.
      *
-     * <p>The observation deadline is calculated when this factory is called, not on first traversal.
-     * A negative duration yields no elements; a zero duration allows only an immediate poll if traversal
-     * still occurs at the deadline. A duration too long to add to the current time observes without a deadline.
+     * <p>The observation window starts when this factory is called, not on first traversal, and is measured as
+     * elapsed time ({@code System.nanoTime()}), so wall-clock adjustments do not shorten or extend it.
+     * A negative duration yields no elements. A zero duration never waits: each {@code hasNext()} made within
+     * 1 millisecond of this factory call does one non-blocking poll, and nothing is returned after that.
+     * A duration of {@code Long.MAX_VALUE / 1_000_000} milliseconds or more (about 292 years, the longest span
+     * that can be measured in nanoseconds) observes without a deadline and blocks until an element is available.
      * Downstream work does not extend the deadline.
+     *
+     * <p>Closing the stream ends the observation. A thread that is still waiting for an element when the stream is
+     * closed by another thread (the reader thread of {@code buffered()}, or a worker of a parallel stream, after the
+     * consumer has finished early) finishes its current wait, at most about 100 milliseconds, and then leaves the
+     * queue alone. What such a thread has taken from the queue up to then is discarded, as for any buffered or
+     * parallel stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -24531,23 +26168,66 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         N.checkArgNotNull(queue, cs.queue);
         N.checkArgNotNull(duration, cs.duration);
 
-        final long now = System.currentTimeMillis();
-        final long endTime = duration.toMillis() >= Long.MAX_VALUE - now ? Long.MAX_VALUE : now + duration.toMillis();
+        if (duration.isNegative()) {
+            return empty();
+        }
 
-        final Iterator<T> iter = new ObjIterator<>() {
+        // The deadline used to be a wall-clock instant (currentTimeMillis() + duration), so a system clock adjustment
+        // shortened or extended the observation. Elapsed nanoTime is monotonic; durations that do not fit in
+        // nanoseconds are treated as unbounded, and a zero duration keeps a 1 ms grace for an immediate poll
+        // (the old same-millisecond 'curTime <= endTime' check).
+        final long durationMillis = duration.toMillis();
+        final boolean unbounded = durationMillis >= Long.MAX_VALUE / 1_000_000L;
+        final long startNanos = System.nanoTime();
+        final long durationNanos = unbounded ? Long.MAX_VALUE : durationMillis * 1_000_000L;
+        // The longest single wait for an element: a close of the stream is noticed between two waits.
+        final long maxWaitNanos = 100_000_000L;
+
+        final ObjIteratorEx<T> iter = new ObjIteratorEx<>() {
             private T next = null;
+            // deep review 2026-11-30 G05: set by closeResource(), the stream's close handler. The thread waiting below is
+            // not always the one that closes the stream: the reader thread of buffered() and the workers of a parallel
+            // stream wait here while the consumer closes it. Such a thread used to stay in the wait (until the deadline,
+            // or forever when unbounded) and to take, and then drop, the next element put into the queue after the stream
+            // had been closed. Hence volatile, and the wait is cut into slices of at most maxWaitNanos.
+            private volatile boolean closed = false;
 
             @Override
             public boolean hasNext() {
-                if (next == null) {
-                    final long curTime = System.currentTimeMillis();
+                if (next == null && !closed) {
+                    try {
+                        if (unbounded) {
+                            next = queue.poll();
 
-                    if (curTime <= endTime) {
-                        try {
-                            next = queue.poll(endTime - curTime, TimeUnit.MILLISECONDS);
-                        } catch (final InterruptedException e) {
-                            throw toRuntimeException(e);
+                            while (next == null && !closed) {
+                                next = queue.poll(maxWaitNanos, TimeUnit.NANOSECONDS);
+                            }
+                        } else {
+                            final long elapsedNanos = System.nanoTime() - startNanos;
+
+                            if (elapsedNanos <= durationNanos) {
+                                next = queue.poll();
+
+                                if (next == null && elapsedNanos < durationNanos) {
+                                    long remainingNanos = durationNanos - (System.nanoTime() - startNanos);
+
+                                    while (remainingNanos > 0 && !closed) {
+                                        next = queue.poll(Math.min(remainingNanos, maxWaitNanos), TimeUnit.NANOSECONDS);
+
+                                        if (next != null) {
+                                            break;
+                                        }
+
+                                        remainingNanos = durationNanos - (System.nanoTime() - startNanos);
+                                    }
+                                }
+                            } else if (durationNanos == 0 && elapsedNanos < 1_000_000L) {
+                                next = queue.poll();
+                            }
                         }
+                    } catch (final InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw toRuntimeException(e);
                     }
                 }
 
@@ -24564,9 +26244,14 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 next = null;
                 return res;
             }
+
+            @Override
+            public void closeResource() {
+                closed = true;
+            }
         };
 
-        return of(iter);
+        return of(iter).onClose(iter::closeResource);
     }
 
     /**
@@ -24575,6 +26260,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>Each poll returns as soon as an element is available. Empty polls are retried while
      * {@code hasMore} is true, and queued elements are drained after it becomes false. The wait
      * parameter controls how often an empty queue is checked for completion, not the output frequency.
+     *
+     * <p>Closing the stream ends the observation. A thread that is still waiting for an element when the stream is
+     * closed by another thread (the reader thread of {@code buffered()}, or a worker of a parallel stream, after the
+     * consumer has finished early) finishes its current wait, at most {@code maxWaitIntervalInMillis}, and then leaves
+     * the queue alone, without consulting {@code hasMore} again. What such a thread has taken from the queue up to then
+     * is discarded, as for any buffered or parallel stream.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -24603,17 +26294,25 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         N.checkArgNotNull(hasMore, cs.hasMore);
         N.checkArgPositive(maxWaitIntervalInMillis, cs.maxWaitIntervalInMillis);
 
-        final Iterator<T> iter = new ObjIterator<>() {
+        final ObjIteratorEx<T> iter = new ObjIteratorEx<>() {
             private T next = null;
+            // deep review 2026-11-30 G05: set by closeResource(), the stream's close handler; volatile because the thread
+            // polling below (the reader thread of buffered(), a worker of a parallel stream) is not always the one that
+            // closes the stream. It used to keep polling after the close, until hasMore turned false, and to take, and
+            // then drop, the next element put into the queue.
+            private volatile boolean closed = false;
 
             @Override
             public boolean hasNext() {
-                if (next == null && (hasMore.getAsBoolean() || queue.size() > 0)) {
+                if (next == null && !closed && (hasMore.getAsBoolean() || !queue.isEmpty())) {
+                    // Always the timed poll, never a non-blocking poll() first: the timed poll throws for an interrupted
+                    // consumer instead of taking (and losing to it) an element that is already queued.
                     try {
                         do {
                             next = queue.poll(maxWaitIntervalInMillis, TimeUnit.MILLISECONDS);
-                        } while (next == null && (hasMore.getAsBoolean() || queue.size() > 0));
+                        } while (next == null && !closed && (hasMore.getAsBoolean() || !queue.isEmpty()));
                     } catch (final InterruptedException e) {
+                        Thread.currentThread().interrupt();
                         throw toRuntimeException(e);
                     }
                 }
@@ -24631,9 +26330,14 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 next = null;
                 return res;
             }
+
+            @Override
+            public void closeResource() {
+                closed = true;
+            }
         };
 
-        return of(iter);
+        return of(iter).onClose(iter::closeResource);
     }
 
     /**
@@ -24739,9 +26443,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * and the order of streams as provided. If no streams are provided, an empty stream is returned.
      * The resulting stream will automatically close all input streams when it is closed.
      * As each input stream is exhausted during iteration, it is immediately closed before moving to the next stream
-     * (the last one is closed when the resulting stream is closed). A failure thrown while closing an exhausted input
-     * therefore ends the traversal: it is thrown by the resulting stream's iteration, and the elements of the remaining
-     * inputs are not delivered.
+     * (the last one included). A failure thrown while closing an exhausted input
+     * is thrown by the resulting stream's iteration, so a terminal operation ends there; a manual traversal that
+     * catches it and continues goes on with the next input.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -24777,9 +26481,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * membership and encounter order are snapshotted when this method is called, so later structural
      * changes to the caller's collection do not change traversal or resource closing.
      * As each input stream is exhausted during iteration, it is immediately closed before moving to the next stream
-     * (the last one is closed when the resulting stream is closed). A failure thrown while closing an exhausted input
-     * therefore ends the traversal: it is thrown by the resulting stream's iteration, and the elements of the remaining
-     * inputs are not delivered.
+     * (the last one included). A failure thrown while closing an exhausted input
+     * is thrown by the resulting stream's iteration, so a terminal operation ends there; a manual traversal that
+     * catches it and continues goes on with the next input.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -24806,22 +26510,53 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
         final List<? extends Stream<? extends T>> sources = new ArrayList<>(streams);
 
-        return of(new ObjIteratorEx<T>() {
+        // deep review 2026-11-30 G05: a named local class instead of an anonymous one, so that count()/toList() below can
+        // recognize the iterator of a nested concat (a.append(b).append(c) is concat(concat(a, b), c)).
+        final class ConcatIterator extends ObjIteratorEx<T> {
             private final ListIterator<? extends Stream<? extends T>> iterators = sources.listIterator();
             private Stream<? extends T> cur;
-            private Iterator<? extends T> iter;
+            private ObjIteratorEx<? extends T> iter;
+            private boolean hasNextVal = false;
+            // Set by closeResource(), first among the close handlers: once the combined stream is closed - also from a callback
+            // of one of its inputs - this iterator reports no further elements instead of opening the next, already closed,
+            // input (previously IllegalStateException "already terminated"; review 2026-11-26 #15). A plain field, as in the
+            // other closed flags: a close() from another thread is seen on a best-effort basis.
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() {
-                while ((iter == null || !iter.hasNext()) && iterators.hasNext()) {
+                if (closed) {
+                    return false;
+                }
+
+                // Cache availability so nested concat/append chains probe each child once per element (O(d), not
+                // O(2^d)): hasNext() and next() each re-probed iter.hasNext(), doubling the work at every nesting level.
+                while (!hasNextVal && (iter == null || !iter.hasNext())) {
+                    if (closed) {
+                        return false; // closed by a callback of the input just polled
+                    }
+
                     if (cur != null) {
-                        // The slot is taken before close(): a close handler that re-enters this iterator moves it on.
+                        // deep review 2026-11-30 (round 12, D4a): the last input is closed when it is exhausted too, as the
+                        // earlier ones are (and as Seq.concat does), not only when this stream is closed; the loop then
+                        // finds no further input and returns false.
+
+                        // Clear cur/iter and drop the snapshot slot before close() so a re-entrant close handler
+                        // calling hasNext() neither re-closes cur nor has its newly opened stream overwritten on return.
                         final int index = iterators.previousIndex();
-                        cur.close();
+                        final Stream<? extends T> toClose = cur;
+                        cur = null;
+                        iter = null;
                         // Drop the closed input from the private snapshot (the close handler skips a closed stream anyway):
                         // otherwise it keeps whatever the exhausted input still references, such as the array of a
                         // sorted() input, reachable until this stream itself is unreachable.
                         sources.set(index, null);
+                        toClose.close();
+                        continue;
+                    }
+
+                    if (!iterators.hasNext()) {
+                        return false;
                     }
 
                     cur = iterators.next();
@@ -24829,18 +26564,90 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                     iter = cur == null ? null : cur.iteratorEx();
                 }
 
-                return iter != null && iter.hasNext();
+                if (closed) {
+                    return false; // closed by the callback that produced this element
+                }
+
+                hasNextVal = true;
+                return true;
             }
 
             @Override
             public T next() throws NoSuchElementException {
-                if ((iter == null || !iter.hasNext()) && !hasNext()) {
+                if (closed || (!hasNextVal && !hasNext())) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
+                hasNextVal = false;
                 return iter.next();
             }
-        }).onClose(newCloseHandler(sources));
+
+            // deep review 2026-11-30 G05: count() and toList() (which the inherited toArray() and toArray(A[]) use) take
+            // the rest of an array-backed input in one step - an O(1) count or one array copy - instead of one
+            // hasNext()/next() pair per element. Only two kinds of input are taken that way, because for them the result
+            // is exactly the element-wise one: an array-backed stream, whose iterator runs no callback (so nothing can
+            // close this stream in the middle of the step), and a nested concat without further stages, whose own
+            // count()/toList() follow this same rule and which is closed, and so stopped, together with this stream.
+            // Every other input is still read element by element, with the same hasNext()/next() calls as the inherited
+            // implementations, so an input whose callback closes this stream still ends it at that element.
+            private boolean isBulkInput() {
+                return cur instanceof ArrayStream || iter instanceof ConcatIterator;
+            }
+
+            @Override
+            public long count() {
+                long result = 0;
+
+                while (hasNext()) {
+                    if (isBulkInput()) {
+                        hasNextVal = false;
+                        result += iter.count();
+                    } else {
+                        next();
+                        result++;
+                    }
+                }
+
+                return result;
+            }
+
+            @SuppressWarnings("unchecked")
+            @Override
+            public List<T> toList() {
+                List<T> result = null;
+
+                while (hasNext()) {
+                    if (isBulkInput()) {
+                        hasNextVal = false;
+                        // A new, mutable list that nothing else references (the array iterator copies its range).
+                        final List<T> part = (List<T>) iter.toList();
+
+                        if (result == null) {
+                            result = part;
+                        } else {
+                            result.addAll(part);
+                        }
+                    } else {
+                        if (result == null) {
+                            result = new ArrayList<>();
+                        }
+
+                        result.add(next());
+                    }
+                }
+
+                return result == null ? new ArrayList<>() : result;
+            }
+
+            @Override
+            public void closeResource() {
+                closed = true;
+            }
+        }
+
+        final ConcatIterator concatIter = new ConcatIterator();
+
+        return of(concatIter).onClose(concatIter::closeResource).onClose(newCloseHandler(sources));
     }
 
     /**
@@ -24879,9 +26686,14 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         return of(new ObjIteratorEx<>() {
             private final ListIterator<? extends Iterable<? extends T>> iterators = sources.listIterator();
             private Iterator<? extends T> cur;
+            private boolean hasNextVal;
 
             @Override
             public boolean hasNext() {
+                if (hasNextVal) {
+                    return true;
+                }
+
                 while (cur == null || !cur.hasNext()) {
                     cur = null;
 
@@ -24895,15 +26707,17 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                     cur = coll == null ? null : coll.iterator();
                 }
 
+                hasNextVal = true;
                 return true;
             }
 
             @Override
             public T next() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
+                if (!hasNextVal && !hasNext()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
+                hasNextVal = false;
                 return cur.next();
             }
         });
@@ -24940,14 +26754,21 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             return empty();
         }
 
+        // Snapshot the collection now: it used to be iterated lazily, so a later change by the caller either
+        // leaked into the stream or raised ConcurrentModificationException during traversal.
         final List<? extends Iterator<? extends T>> sources = new ArrayList<>(c);
 
         return of(new ObjIteratorEx<>() {
             private final ListIterator<? extends Iterator<? extends T>> iterators = sources.listIterator();
             private Iterator<? extends T> cur;
+            private boolean hasNextVal;
 
             @Override
             public boolean hasNext() {
+                if (hasNextVal) {
+                    return true;
+                }
+
                 while (cur == null || !cur.hasNext()) {
                     cur = null;
 
@@ -24960,15 +26781,17 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                     iterators.set(null);
                 }
 
+                hasNextVal = true;
                 return true;
             }
 
             @Override
             public T next() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
+                if (!hasNextVal && !hasNext()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
+                hasNextVal = false;
                 return cur.next();
             }
         });
@@ -25026,6 +26849,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * handlers may run while a worker is still inside that stream's {@code hasNext()}/{@code next()}, and whatever
      * the workers read before they observe the stop flag (a bounded number of elements or tuples per worker) is
      * discarded. The input streams must therefore tolerate being closed concurrently with a read.
+     * An input stream that a worker has read to the end is closed right away, on that worker thread; a failure thrown by
+     * that close ends the traversal like a read failure.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -25036,7 +26861,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <T> the type of elements in the streams
-     * @param a the streams to be concatenated in parallel; a {@code null} or empty array produces an empty stream
+     * @param a the streams to be concatenated in parallel; a {@code null} or empty array produces an empty stream;
+     *          {@code null} streams are treated as empty sources, while {@code null} elements are retained
      * @return a stream containing all elements from the provided streams
      * @see #concat(Stream...)
      * @see #parallelConcat(Collection, int, int)
@@ -25067,6 +26893,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * handlers may run while a worker is still inside that stream's {@code hasNext()}/{@code next()}, and whatever
      * the workers read before they observe the stop flag (a bounded number of elements or tuples per worker) is
      * discarded. The input streams must therefore tolerate being closed concurrently with a read.
+     * An input stream that a worker has read to the end is closed right away, on that worker thread; a failure thrown by
+     * that close ends the traversal like a read failure.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -25076,7 +26904,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <T> the type of elements in the streams
-     * @param streams the collection of streams to be concatenated in parallel
+     * @param streams the collection of streams to be concatenated in parallel; {@code null} streams are treated as empty sources, while
+     *                {@code null} elements are retained
      * @return a stream containing all elements from the provided streams
      * @see #concat(Collection)
      * @see #parallelConcat(Collection, int)
@@ -25101,6 +26930,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * handlers may run while a worker is still inside that stream's {@code hasNext()}/{@code next()}, and whatever
      * the workers read before they observe the stop flag (a bounded number of elements or tuples per worker) is
      * discarded. The input streams must therefore tolerate being closed concurrently with a read.
+     * An input stream that a worker has read to the end is closed right away, on that worker thread; a failure thrown by
+     * that close ends the traversal like a read failure.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -25110,8 +26941,11 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <T> the type of elements in the streams
-     * @param streams the collection of streams to be concatenated in parallel
-     * @param readThreadNum the number of threads used to read elements from streams; must be positive
+     * @param streams the collection of streams to be concatenated in parallel; {@code null} streams are treated as empty sources, while
+     *                {@code null} elements are retained
+     * @param readThreadNum the number of threads used to read elements from streams; must be positive.
+     *            A value bigger than the maximum allowed thread number per operation (see {@link BaseStream#parallel(int)}) is
+     *            reduced to that maximum.
      * @return a stream containing all elements from the provided streams
      * @throws IllegalArgumentException if {@code readThreadNum} is not positive.
      * @see #parallelConcat(Collection)
@@ -25144,6 +26978,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * handlers may run while a worker is still inside that stream's {@code hasNext()}/{@code next()}, and whatever
      * the workers read before they observe the stop flag (a bounded number of elements or tuples per worker) is
      * discarded. The input streams must therefore tolerate being closed concurrently with a read.
+     * An input stream that a worker has read to the end is closed right away, on that worker thread; a failure thrown by
+     * that close ends the traversal like a read failure.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -25153,8 +26989,11 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <T> the type of elements in the streams
-     * @param streams the collection of streams to be concatenated in parallel
-     * @param readThreadNum the number of threads used to read elements from streams; must be positive
+     * @param streams the collection of streams to be concatenated in parallel; {@code null} streams are treated as empty sources, while
+     *                {@code null} elements are retained
+     * @param readThreadNum the number of threads used to read elements from streams; must be positive.
+     *            A value bigger than the maximum allowed thread number per operation (see {@link BaseStream#parallel(int)}) is
+     *            reduced to that maximum.
      * @param bufferSize the maximum number of elements buffered between the reading threads and the returned stream; a large
      *                   value (even {@code Integer.MAX_VALUE}) is allowed: the buffer storage is not allocated up front
      * @return a stream containing all elements from the provided streams
@@ -25172,18 +27011,21 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
         final List<? extends Stream<? extends T>> sources = new ArrayList<>(streams);
         final MutableBoolean onGoing = MutableBoolean.of(true);
-        final int threadNum = Math.min(sources.size(), readThreadNum);
-        final List<ContinuableFuture<Void>> futureList = new ArrayList<>(threadNum);
+        // deep review 2026-11-30 (round 2): capped like parallelZip(..)/parallel(int).
+        final int threadNum = Math.min(sources.size(), checkMaxThreadNum(readThreadNum, DEFAULT_ASYNC_EXECUTOR));
 
+        @SuppressWarnings("resource")
         final Supplier<BufferedIterator<T>> supplier = () -> {
+            final List<ContinuableFuture<Void>> futureList = new ArrayList<>(threadNum);
             final BlockingQueue<T> queue = newBoundedQueue(bufferSize);
             final Holder<Throwable> eHolder = new Holder<>();
             // A worker failure stops production too, but its queued prefix must still be delivered.
             final AtomicBoolean closed = new AtomicBoolean();
 
-            final Iterator<? extends Stream<? extends T>> iterators = sources.iterator();
+            final AtomicInteger sourceIndex = new AtomicInteger(0);
             final AtomicInteger threadCounter = new AtomicInteger(threadNum);
             boolean noException = false;
+            Throwable submissionFailure = null;
 
             AsyncExecutor asyncExecutorToUse = checkAsyncExecutor(DEFAULT_ASYNC_EXECUTOR, threadNum);
 
@@ -25194,19 +27036,20 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 for (int i = 0; i < threadNum; i++) {
                     asyncExecutorToUse = execute(asyncExecutorToUse, threadNum, i, futureList, () -> {
                         try {
-                            Stream<? extends T> s = null;
-                            Iterator<? extends T> iter = null;
+                            // !closed: see below (deep review 2026-11-30, round 17)
+                            while (onGoing.value() && !closed.get()) {
+                                final int idx = sourceIndex.getAndIncrement();
+                                final Stream<? extends T> s;
 
-                            while (onGoing.value()) {
-                                synchronized (iterators) {
-                                    if (iterators.hasNext()) {
-                                        s = iterators.next();
-                                        iter = s == null ? ObjIterator.empty() : iterate(s);
-                                    } else {
-                                        break;
+                                if (idx < sources.size()) {
+                                    synchronized (sources) {
+                                        s = sources.get(idx);
                                     }
+                                } else {
+                                    break;
                                 }
 
+                                final Iterator<? extends T> iter = s == null ? ObjIterator.empty() : iterate(s);
                                 T next = null;
 
                                 while (onGoing.value() && iter.hasNext()) {
@@ -25219,32 +27062,48 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                                     }
 
                                     if (!queue.offer(next)) {
-                                        // int cnt = 0;
-
                                         while (onGoing.value()) {
                                             if (queue.offer(next, MAX_WAIT_TIME_FOR_QUEUE_OFFER, TimeUnit.MILLISECONDS)) {
                                                 break;
                                             }
-
-                                            //    if (MAX_WAIT_TIME_FOR_QUEUE_OFFER * cnt >= MAX_WAIT_TO_BREAK_FOR_DEAD_LOCK) {
-                                            //        throw new RuntimeException("Wait too long(" + MAX_WAIT_TIME_FOR_QUEUE_OFFER * cnt
-                                            //                + " milliseconds) to add the next element to queue. Break for potential dead lock");
-                                            //    }
                                         }
                                     }
 
                                     if (closed.get()) {
                                         // Closing can unblock a timed offer, or race a worker returning from next().
                                         queue.clear();
+
+                                        // deep review 2026-11-30 (round 17): and stop here. close() sets closed before
+                                        // it clears onGoing, so onGoing may still read true; a producer that went on
+                                        // cleared the queue it fills and so read its source on without bound, until
+                                        // close() got to onGoing.
+                                        break;
                                     }
                                 }
 
-                                if (s != null) {
+                                // A source left part-way by a close() is closed by closeSources, as when onGoing is false
+                                // (deep review 2026-11-30, round 17: !closed).
+                                if (s != null && onGoing.value() && !closed.get()) {
+                                    // deep review 2026-11-30 (round 16): closed first, then cleared from
+                                    // sources. A close of the result (closeSources) that comes meanwhile still
+                                    // finds the source and closes it too: StreamBase.close() makes that second
+                                    // close wait until this one has run the source's handlers (once). With the
+                                    // slot cleared first, closeSources skipped the source, and the result's
+                                    // close() could return while its handlers were still running here.
                                     s.close();
+
+                                    synchronized (sources) {
+                                        sources.set(idx, null);
+                                    }
                                 }
                             }
                         } catch (final Throwable e) { // NOSONAR: an Error (e.g. AssertionError) from a worker must be propagated via eHolder, not swallowed (which would silently truncate the stream); matches parallelMerge.
-                            setError(eHolder, e, onGoing);
+                            if (e instanceof InterruptedException) {
+                                Thread.currentThread().interrupt();
+                                setError(eHolder, new ExecutionException(e), onGoing);
+                            } else {
+                                setError(eHolder, e, onGoing);
+                            }
                         } finally {
                             if (closed.get()) {
                                 queue.clear();
@@ -25255,6 +27114,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 }
 
                 noException = true;
+            } catch (final Throwable e) {
+                submissionFailure = e;
+                throw e;
             } finally {
                 if (!noException) {
                     closed.set(true);
@@ -25262,6 +27124,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                     queue.clear();
                     // No child iterator exists to own the executor when worker submission fails.
                     shutdownTempExecutor(asyncExecutorToUse);
+                    throwWorkerFailureRecordedBeforeSubmissionFailure(eHolder, submissionFailure);
                 }
             }
 
@@ -25279,20 +27142,16 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
                     try {
                         if (next == null && (next = queue.poll()) == null) {
-                            // int cnt = 0;
-
                             while (onGoing.value() && (threadCounter.get() > 0 || queue.size() > 0)) { // (queue.size() > 0 || counter.get() > 0) is wrong. has to check counter first
                                 if ((next = queue.poll(MAX_WAIT_TIME_FOR_QUEUE_POLL, TimeUnit.MILLISECONDS)) != null) {
                                     break;
                                 }
-
-                                //    if (MAX_WAIT_TIME_FOR_QUEUE_POLL * cnt >= MAX_WAIT_TO_BREAK_FOR_DEAD_LOCK) {
-                                //        throw new RuntimeException("Wait too long(" + MAX_WAIT_TIME_FOR_QUEUE_POLL * cnt
-                                //                + " milliseconds) to poll the next element from queue. Break for potential dead lock");
-                                //    }
                             }
                         }
                     } catch (final Exception e) {
+                        if (e instanceof InterruptedException) {
+                            Thread.currentThread().interrupt();
+                        }
                         setError(eHolder, e, onGoing);
                     }
 
@@ -25346,13 +27205,49 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             };
         };
 
+        // Stop workers before closing remaining input streams, and snapshot under synchronized (sources) to avoid
+        // racing worker writes while letting StreamBase.close() serialize with any in-flight exhaustion close: a worker
+        // clears a source's slot only after it has closed the source (round 16), so a source still being closed is in
+        // the snapshot, and its close() here waits for the worker's.
+        final Runnable closeSources = () -> {
+            final List<Stream<? extends T>> remaining;
+
+            synchronized (sources) {
+                remaining = new ArrayList<>(sources.size());
+
+                for (int i = 0, len = sources.size(); i < len; i++) {
+                    final Stream<? extends T> s = sources.get(i);
+
+                    if (s != null) {
+                        remaining.add(s);
+                        sources.set(i, null);
+                    }
+                }
+            }
+
+            Throwable failure = null;
+
+            for (final Stream<? extends T> s : remaining) {
+                try {
+                    s.close();
+                } catch (final Throwable e) { // NOSONAR
+                    if (failure == null) {
+                        failure = e;
+                    } else {
+                        addSuppressedIfDistinct(failure, e);
+                    }
+                }
+            }
+
+            if (failure != null) {
+                throw toRuntimeException(failure);
+            }
+        };
+
         // The child owns the temporary executor. flatMap closes it on exhaustion or pipeline closure, including
         // when a buffered consumer cancels while the supplier is still starting workers and returns a late child.
         //noinspection resource
-        return just(supplier).map(Supplier::get)
-                .flatMap(it -> Stream.of(it).onClose(it::closeResource))
-                .onClose(newCloseHandler(sources))
-                .onClose(onGoing::setFalse);
+        return just(supplier).map(Supplier::get).flatMap(it -> Stream.of(it).onClose(it::closeResource)).onClose(onGoing::setFalse).onClose(closeSources);
     }
 
     /**
@@ -25413,7 +27308,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param <T> the type of elements in the iterators
      * @param iterators the collection of iterators to be concatenated in parallel; {@code null} iterators are treated as empty sources,
      *                  while {@code null} elements are retained
-     * @param readThreadNum the number of threads used to read elements from iterators; must be positive
+     * @param readThreadNum the number of threads used to read elements from iterators; must be positive.
+     *            A value bigger than the maximum allowed thread number per operation (see {@link BaseStream#parallel(int)}) is
+     *            reduced to that maximum.
      * @return a stream containing all elements from the provided iterators
      * @throws IllegalArgumentException if {@code readThreadNum} is not positive.
      * @see #parallelConcatIterators(Collection)
@@ -25427,7 +27324,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             return Stream.empty();
         }
 
-        return parallelConcatIterators(iterators, readThreadNum, false, null);
+        // deep review 2026-11-30 (round 2): the thread count is capped like parallelZip(..)/parallel(int); the buffer size
+        // still follows the requested number.
+        return parallelConcatIterators(iterators, checkMaxThreadNum(readThreadNum, DEFAULT_ASYNC_EXECUTOR),
+                calculateBufferedSize(iterators.size(), readThreadNum), false, null);
     }
 
     /**
@@ -25455,7 +27355,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param <T> the type of elements in the iterators
      * @param iterators the collection of iterators to be concatenated in parallel; {@code null} iterators are treated as empty sources,
      *                  while {@code null} elements are retained
-     * @param readThreadNum the number of threads used to read elements from iterators; must be positive
+     * @param readThreadNum the number of threads used to read elements from iterators; must be positive.
+     *            A value bigger than the maximum allowed thread number per operation (see {@link BaseStream#parallel(int)}) is
+     *            reduced to that maximum.
      * @param bufferSize the maximum number of elements buffered between the reading threads and the returned stream; a large
      *                   value (even {@code Integer.MAX_VALUE}) is allowed: the buffer storage is not allocated up front
      * @return a stream containing all elements from the provided iterators
@@ -25471,9 +27373,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             return Stream.empty();
         }
 
-        final BlockingQueue<T> queue = newBoundedQueue(bufferSize);
-
-        return parallelConcatIterators(iterators, readThreadNum, queue, false, null, true);
+        return parallelConcatIterators(iterators, checkMaxThreadNum(readThreadNum, DEFAULT_ASYNC_EXECUTOR), bufferSize, false, null);
     }
 
     static <T> Stream<T> parallelConcatIterators(final Collection<? extends Iterator<? extends T>> iterators, final int readThreadNum,
@@ -25488,19 +27388,14 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             return Stream.empty();
         }
 
-        final BlockingQueue<T> queue = newBoundedQueue(bufferSize);
+        final List<Iterator<? extends T>> sources = new ArrayList<>(iterators);
 
-        return parallelConcatIterators(iterators, readThreadNum, queue, cancelUncompletedThreads, asyncExecutor, true);
-    }
-
-    private static <T> Stream<T> parallelConcatIterators(final Collection<? extends Iterator<? extends T>> iterators, final int readThreadNum,
-            final BlockingQueue<T> queue, final boolean cancelUncompletedThreads, final AsyncExecutor asyncExecutor, final boolean ownsQueue) {
-        if (N.isEmpty(iterators)) {
+        if (sources.isEmpty()) {
             return Stream.empty();
         }
 
-        final List<? extends Iterator<? extends T>> sources = new ArrayList<>(iterators);
-        final Supplier<BufferedIterator<T>> supplier = () -> buffered(sources, readThreadNum, queue, cancelUncompletedThreads, asyncExecutor, null, ownsQueue);
+        final Supplier<BufferedIterator<T>> supplier = () -> buffered(sources, readThreadNum, newBoundedQueue(bufferSize), cancelUncompletedThreads,
+                asyncExecutor, null, true);
 
         //noinspection resource
         return just(supplier).map(Supplier::get).flatMap(it -> Stream.of(it).onClose(it::closeResource));
@@ -25511,8 +27406,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * <p>{@link ArrayBlockingQueue} allocates its whole capacity up front, so a large caller-supplied bound (for example
      * {@code Integer.MAX_VALUE}, meaning "let the producer run ahead") would fail with {@code OutOfMemoryError} before
-     * a single element is read, leaving the source open. Up to {@code MAX_BUFFERED_SIZE} (the largest size the
-     * default sizing ever picks) the array-backed queue is kept; above it a {@link LinkedBlockingQueue} with the same
+     * a single element is read, leaving the source open. Up to {@code MAX_ARRAY_BLOCKING_QUEUE_CAPACITY} (65,536, as
+     * {@code buffered(int)} and {@code Seq.buffered(int)}; it was {@code MAX_BUFFERED_SIZE}, 10,240, before deep review
+     * 2026-11-30 round 12, D7) the array-backed queue is kept; above it a {@link LinkedBlockingQueue} with the same
      * capacity provides the same bounded, blocking hand-off while allocating storage only as elements arrive.
      *
      * @param <T> the element type
@@ -25520,7 +27416,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a new, empty bounded queue
      */
     static <T> BlockingQueue<T> newBoundedQueue(final int capacity) {
-        return capacity <= MAX_BUFFERED_SIZE ? new ArrayBlockingQueue<>(capacity) : new LinkedBlockingQueue<>(capacity);
+        return capacity <= MAX_ARRAY_BLOCKING_QUEUE_CAPACITY ? new ArrayBlockingQueue<>(capacity) : new LinkedBlockingQueue<>(capacity);
     }
 
     static <T> BufferedIterator<T> buffered(final Iterator<? extends T> iterator) {
@@ -25547,13 +27443,63 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      */
     static <T> BufferedIterator<T> buffered(final Iterator<? extends T> iterator, final BlockingQueue<T> queue, final MutableBoolean hasMore,
             final boolean ownsQueue) {
-        return buffered(N.asList(iterator), 1, queue, false, null, hasMore, ownsQueue);
+        return buffered(Arrays.<Iterator<? extends T>> asList(iterator), 1, queue, false, null, hasMore, ownsQueue);
     }
 
-    private static <T> BufferedIterator<T> buffered(final Collection<? extends Iterator<? extends T>> iterators, final int readThreadNum,
-            final BlockingQueue<T> queue, final boolean cancelUncompletedThreads, final AsyncExecutor asyncExecutor, final MutableBoolean hasMore,
-            final boolean ownsQueue) {
+    /**
+     * Called by the startup cleanup of a parallel object stage whose worker submission failed (for example a
+     * {@code RejectedExecutionException} of the executor), after the workers have been told to stop: a failure that an
+     * already submitted worker recorded before is thrown instead, as {@link StreamBase#workerFailureToThrow(Throwable)}
+     * rethrows it (a checked exception thrown without being declared as it is), with the submission failure suppressed.
+     * Returns normally if no worker failure was recorded or the submission failure is an {@code Error}.
+     *
+     * @param eHolder the stage's worker-failure holder
+     * @param submissionFailure the failure of the submission, or {@code null}
+     */
+    private static void throwWorkerFailureRecordedBeforeSubmissionFailure(final Holder<Throwable> eHolder, final Throwable submissionFailure) {
+        // deep review 2026-12-04 coordinator (round 2, R4): the object counterpart of ParallelPrimitiveBuffer's start()
+        // failure path (T8). The first recorded failure is primary, as everywhere else in the parallel code
+        // (StreamBase.setError); the caller used to get only the RejectedExecutionException, and the worker's failure
+        // was lost.
+        if (!(submissionFailure instanceof Exception)) {
+            return;
+        }
+
+        final Throwable workerFailure;
+
+        //noinspection SynchronizationOnLocalVariableOrMethodParameter
+        synchronized (eHolder) { //NOSONAR
+            workerFailure = eHolder.getAndSet(null);
+        }
+
+        if (workerFailure != null) {
+            addSuppressedIfDistinct(workerFailure, submissionFailure);
+            throw workerFailureToThrow(workerFailure);
+        }
+    }
+
+    // Hand-off cost (deep review 2026-11-30, measured 2026-12-04 on 16 cores; a possible change, NOT applied - the
+    // owner may ask for it later): this buffer moves one element per lock on each side (queue.offer in the workers,
+    // queue.poll in hasNext()) through a queue of calculateBufferedSize(..) slots - 64 per source - as
+    // ParallelPrimitiveBuffer.PrimitiveRing does, and costs about as much per element, plus boxing where the values are
+    // primitive. 2,000,000 elements, 4 workers: Stream.of(Integer[]).parallel(4, ARRAY).map(x -> x + 1), read
+    // sequentially, 254 ns per element (33.5 MB allocated). The route the primitive streams used before
+    // ParallelPrimitiveBuffer, IntStream.of(a).parallel(4).boxed().map(x -> x + 1).sequential().mapToInt(x -> x).sum(),
+    // 241 ns (65.5 MB) against 189-203 ns (1.3 MB) through the ring; boxed filter 167 ns (32.9 MB) against 94-109;
+    // boxed double map 272 ns (97.7 MB) against 192-212; Stream.parallelZip of two boxed IntStreams 333 ns against 212
+    // for IntStream.zipWith.
+    //
+    // The ring prototype described in PrimitiveRing (1,024 slots per worker and a reader that takes runs: 3.4-4.7x
+    // faster) would apply here as a larger queue plus queue.drainTo(a reader-local buffer, 1024) in hasNext(), with
+    // this buffer's own NONE / closed / inline-worker handling; not prototyped. The writers would stay one element per
+    // offer, for the same reason as there (a following callback may wait for its consumer).
+    private static <T> BufferedIterator<T> buffered(final List<Iterator<? extends T>> iterators, final int readThreadNum, final BlockingQueue<T> queue,
+            final boolean cancelUncompletedThreads, final AsyncExecutor asyncExecutor, final MutableBoolean hasMore, final boolean ownsQueue) {
         if (N.isEmpty(iterators)) {
+            if (hasMore != null) {
+                hasMore.setFalse();
+            }
+
             return BufferedIterator.empty();
         }
 
@@ -25562,13 +27508,29 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         // A producer failure also stops onGoing, but its queued prefix must remain readable until explicitly closed.
         final AtomicBoolean closed = new AtomicBoolean();
         final int threadNum = Math.min(iterators.size(), readThreadNum);
+        // deep review 2026-11-30 (round 12, D9): a single reader (readThreadNum == 1, as buffered(), maxWait and the timed
+        // window paths always use) gets the message of Seq.buffered(..), which names the construct that cannot hold a
+        // recycled value; several reader threads (parallelConcatIterators) keep the parallel wording.
+        final String recycledValueMessage = readThreadNum == 1 ? "Can't buffer NoCachingNoUpdating objects: the value is recycled before the consumer reads it"
+                : "Can't run NoCachingNoUpdating Objects in parallel Stream or Queue";
         final Holder<AsyncExecutor> holderForAsyncExecutorUsed = new Holder<>();
         final T none = (T) NONE;
         final Holder<Throwable> eHolder = new Holder<>();
         final List<ContinuableFuture<Void>> futureList = cancelUncompletedThreads ? new ArrayList<>(threadNum) : null;
-        final Iterator<? extends Iterator<? extends T>> iters = iterators.iterator();
+        final ListIterator<Iterator<? extends T>> iters = iterators.listIterator();
         final AtomicInteger threadCounter = new AtomicInteger(threadNum);
+        // Workers the executor ran inline on the starting thread (Runnable::run, CallerRunsPolicy on a saturated pool),
+        // as in ParallelPrimitiveBuffer.PrimitiveRing. Such a worker filling the bounded queue would block forever:
+        // the consumer that must drain the queue is the very thread it runs on. It registers here and returns instead,
+        // and the consumer pulls from the shared sources itself, one element at a time, whenever the queue is empty.
+        // Each one stays counted in threadCounter until the consumer has finished its share (see finishInlineWorkers).
+        final AtomicInteger inlineWorkers = new AtomicInteger();
+        final Thread startingThread = Thread.currentThread();
+        // True only while the loop below submits the workers. Read only by a worker on the starting thread, i.e. only
+        // by the thread that writes it.
+        final boolean[] starting = { true };
         boolean noException = false;
+        Throwable submissionFailure = null;
 
         AsyncExecutor asyncExecutorToUse = checkAsyncExecutor(asyncExecutor, threadNum);
 
@@ -25578,13 +27540,22 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         try {
             for (int i = 0; i < threadNum; i++) {
                 asyncExecutorToUse = execute(asyncExecutorToUse, threadNum, i, futureList, () -> {
+                    // Thread check first, so starting[0] (a plain, non-volatile field) is read only on the starting
+                    // thread that writes it, as the comment on starting says (and as ParallelPrimitiveBuffer.PrimitiveRing does).
+                    if (Thread.currentThread() == startingThread && starting[0]) {
+                        inlineWorkers.incrementAndGet();
+                        return;
+                    }
+
                     try {
-                        while (onGoing.value()) {
+                        // !closed: see below (deep review 2026-11-30, round 17)
+                        while (onGoing.value() && !closed.get()) {
                             Iterator<? extends T> iter = null;
 
                             synchronized (iters) {
                                 if (iters.hasNext()) {
                                     iter = iters.next();
+                                    iters.set(null);
                                 } else {
                                     break;
                                 }
@@ -25603,7 +27574,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                                 if (next == null) {
                                     next = none;
                                 } else if (next instanceof NoCachingNoUpdating) {
-                                    throw new IllegalStateException("Can't run NoCachingNoUpdating Objects in parallel Stream or Queue");
+                                    throw new IllegalStateException(recycledValueMessage);
                                 }
 
                                 if (!queue.offer(next)) {
@@ -25621,14 +27592,27 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                                     }
                                 }
 
-                                if (ownsQueue && closed.get()) {
+                                if (closed.get()) {
                                     // close may race an offer (including a timed offer that close's clear unblocks).
-                                    queue.clear();
+                                    if (ownsQueue) {
+                                        queue.clear();
+                                    }
+
+                                    // deep review 2026-11-30 (round 17): and stop here. close() sets closed before it
+                                    // clears onGoing, so onGoing may still read true; a producer that went on cleared
+                                    // the queue it fills and so read its source on without bound, until close() got to
+                                    // onGoing.
+                                    break;
                                 }
                             }
                         }
                     } catch (final Throwable e) { // NOSONAR: an Error (e.g. AssertionError) from a worker must be propagated via eHolder, not swallowed (which would silently truncate the stream); matches parallelMerge.
-                        setError(eHolder, e, onGoing);
+                        if (e instanceof InterruptedException) {
+                            Thread.currentThread().interrupt();
+                            setError(eHolder, new ExecutionException(e), onGoing);
+                        } else {
+                            setError(eHolder, e, onGoing);
+                        }
                     } finally {
                         if (ownsQueue && closed.get()) {
                             queue.clear();
@@ -25642,18 +27626,41 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             }
 
             noException = true;
+        } catch (final Throwable e) {
+            submissionFailure = e;
+            throw e;
         } finally {
+            starting[0] = false;
+
             if (!noException) {
                 closed.set(true);
                 onGoing.setFalse();
 
-                if (ownsQueue) {
-                    queue.clear();
+                try {
+                    if (ownsQueue) {
+                        queue.clear();
+                    }
+
+                    if (hasMore != null) {
+                        hasMore.setFalse();
+                    }
+
+                    if (cancelUncompletedThreads && N.notEmpty(futureList)) {
+                        for (final ContinuableFuture<Void> future : futureList) {
+                            if (!future.isDone()) {
+                                try {
+                                    future.cancelAll(true);
+                                } catch (final Exception e) {
+                                    // ignore cancellation failure during startup cleanup
+                                }
+                            }
+                        }
+                    }
+                } finally {
+                    shutdownTempExecutor(asyncExecutorToUse, asyncExecutor);
                 }
 
-                if (hasMore != null) {
-                    hasMore.setFalse();
-                }
+                throwWorkerFailureRecordedBeforeSubmissionFailure(eHolder, submissionFailure);
             }
         }
 
@@ -25661,18 +27668,94 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
         return new BufferedIterator<>(bufferSize) {
             private T next = null;
+            // The source the consumer is reading on behalf of the inline workers (see inlineWorkers).
+            private volatile Iterator<? extends T> inlineIter = null;
+
+            /**
+             * Reads the next element for the inline workers on the consumer's thread, or returns {@code null} once
+             * they have nothing more to read: every source has been handed out, publication stopped (close or a
+             * worker failure), or a source failed (recorded like a pool worker's failure). Elements are mapped like a
+             * pool worker maps them before queuing ({@code null} to {@code NONE}).
+             */
+            private T pullInline() {
+                try {
+                    while (onGoing.value()) {
+                        Iterator<? extends T> iter = inlineIter;
+
+                        if (iter == null) {
+                            synchronized (iters) {
+                                if (!onGoing.value() || !iters.hasNext()) {
+                                    break;
+                                }
+
+                                iter = iters.next();
+                                iters.set(null);
+                            }
+
+                            // A null iterator is an empty source, as for a pool worker.
+                            if (iter == null) {
+                                continue;
+                            }
+
+                            inlineIter = iter;
+
+                            if (closed.get()) {
+                                inlineIter = null;
+                                break;
+                            }
+                        }
+
+                        if (iter.hasNext()) {
+                            T e = iter.next();
+
+                            if (e == null) {
+                                e = none;
+                            } else if (e instanceof NoCachingNoUpdating) {
+                                throw new IllegalStateException(recycledValueMessage);
+                            }
+
+                            // Like a pool worker: an element read while the stream was being stopped is not handed out.
+                            if (onGoing.value()) {
+                                return e;
+                            }
+
+                            break;
+                        }
+
+                        inlineIter = null;
+                    }
+                } catch (final Throwable e) { // NOSONAR: same handling as a failing pool worker.
+                    setError(eHolder, e, onGoing);
+                }
+
+                finishInlineWorkers();
+                return null;
+            }
+
+            private void finishInlineWorkers() {
+                inlineIter = null;
+                final int n = inlineWorkers.getAndSet(0);
+
+                if (n > 0 && threadCounter.addAndGet(-n) == 0 && hasMore != null) {
+                    hasMore.setFalse();
+                }
+            }
 
             @Override
             public boolean hasNext() {
                 if (closed.get()) {
                     next = null;
+                    inlineIter = null;
                     return false;
                 }
 
                 try {
-                    if (next == null && (next = queue.poll()) == null) {
-                        // int cnt = 0;
+                    // Pool workers' queued elements first; when the queue is empty, do the inline workers' reading here.
+                    if (next == null && (next = queue.poll()) == null && inlineWorkers.get() > 0) {
+                        next = pullInline();
+                    }
 
+                    if (next == null) {
                         // Dead lock or endless loop here for virtual thread executor.
                         // Maybe the root cause is ForkJoinPool is used for virtual thread execution.
                         // Test: StreamTest.test_virtual_threads
@@ -25680,14 +27763,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                             if ((next = queue.poll(MAX_WAIT_TIME_FOR_QUEUE_POLL, TimeUnit.MILLISECONDS)) != null) {
                                 break;
                             }
-
-                            //    if (MAX_WAIT_TIME_FOR_QUEUE_POLL * cnt >= MAX_WAIT_TO_BREAK_FOR_DEAD_LOCK) {
-                            //        throw new RuntimeException("Wait too long(" + MAX_WAIT_TIME_FOR_QUEUE_POLL * cnt
-                            //                + " milliseconds) to poll the next element from queue. Break for potential dead lock");
-                            //    }
                         }
                     }
                 } catch (final Exception e) {
+                    if (e instanceof InterruptedException) {
+                        Thread.currentThread().interrupt();
+                    }
                     setError(eHolder, e, onGoing);
                 }
 
@@ -25735,6 +27816,14 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
                 onGoing.setFalse();
                 next = null;
+                finishInlineWorkers();
+
+                synchronized (iters) {
+                    while (iters.hasNext()) {
+                        iters.next();
+                        iters.set(null);
+                    }
+                }
 
                 if (ownsQueue) {
                     queue.clear();
@@ -25780,8 +27869,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <R> the type of the result elements
-     * @param a the first char array
-     * @param b the second char array
+     * @param a the first char array, may be {@code null} (treated as empty)
+     * @param b the second char array, may be {@code null} (treated as empty)
      * @param zipFunction the function to combine elements from the two arrays
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
@@ -25810,9 +27899,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <R> the type of the result elements
-     * @param a the first char array
-     * @param b the second char array
-     * @param c the third char array
+     * @param a the first char array, may be {@code null} (treated as empty)
+     * @param b the second char array, may be {@code null} (treated as empty)
+     * @param c the third char array, may be {@code null} (treated as empty)
      * @param zipFunction the function to combine elements from the three arrays
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
@@ -25861,14 +27950,24 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         return new IteratorStream<>(new ObjIteratorEx<>() {
             private final CharIterator iterA = a == null ? CharIterator.empty() : a;
             private final CharIterator iterB = b == null ? CharIterator.empty() : b;
+            private boolean hasNext = false;
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() && iterB.hasNext();
+                if (!hasNext) {
+                    hasNext = iterA.hasNext() && iterB.hasNext();
+                }
+
+                return hasNext;
             }
 
             @Override
             public R next() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 return zipFunction.apply(iterA.nextChar(), iterB.nextChar());
             }
         });
@@ -25912,14 +28011,24 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             private final CharIterator iterA = a == null ? CharIterator.empty() : a;
             private final CharIterator iterB = b == null ? CharIterator.empty() : b;
             private final CharIterator iterC = c == null ? CharIterator.empty() : c;
+            private boolean hasNext = false;
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() && iterB.hasNext() && iterC.hasNext();
+                if (!hasNext) {
+                    hasNext = iterA.hasNext() && iterB.hasNext() && iterC.hasNext();
+                }
+
+                return hasNext;
             }
 
             @Override
             public R next() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 return zipFunction.apply(iterA.nextChar(), iterB.nextChar(), iterC.nextChar());
             }
         });
@@ -25942,12 +28051,13 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <R> the type of the result elements
-     * @param a the first CharStream
-     * @param b the second CharStream
+     * @param a the first CharStream, may be {@code null} (treated as empty)
+     * @param b the second CharStream, may be {@code null} (treated as empty)
      * @param zipFunction the function to combine elements from the two streams
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
+     *         (if {@code b} is the closed one, {@code a} is closed as well)
      */
     public static <R> Stream<R> zip(final CharStream a, final CharStream b, final CharBiFunction<? extends R> zipFunction)
             throws IllegalArgumentException, IllegalStateException {
@@ -25975,13 +28085,14 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <R> the type of the result elements
-     * @param a the first CharStream
-     * @param b the second CharStream
-     * @param c the third CharStream
+     * @param a the first CharStream, may be {@code null} (treated as empty)
+     * @param b the second CharStream, may be {@code null} (treated as empty)
+     * @param c the third CharStream, may be {@code null} (treated as empty)
      * @param zipFunction the function to combine elements from the three streams
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
+     *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      */
     public static <R> Stream<R> zip(final CharStream a, final CharStream b, final CharStream c, final CharTriFunction<? extends R> zipFunction)
             throws IllegalArgumentException, IllegalStateException {
@@ -26017,6 +28128,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream of combined values. Empty if the collection is empty
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if any stream in {@code c} is already closed
+     *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
      */
     public static <R> Stream<R> zip(final Collection<? extends CharStream> c, final CharNFunction<? extends R> zipFunction)
             throws IllegalArgumentException, IllegalStateException {
@@ -26028,22 +28140,38 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
         final List<CharStream> sources = new ArrayList<>(c);
         final int len = sources.size();
+
+        if (len == 0) {
+            return Stream.empty();
+        }
+
         final CharIterator[] iters = iterateAll(sources, new CharIterator[len], source -> iterate(source));
 
         return new IteratorStream<>(new ObjIteratorEx<R>() {
+            private boolean hasNext = false;
+
             @Override
             public boolean hasNext() {
-                for (int i = 0; i < len; i++) {
-                    if (!iters[i].hasNext()) {
-                        return false;
+                if (!hasNext) {
+                    for (int i = 0; i < len; i++) {
+                        if (!iters[i].hasNext()) {
+                            return false;
+                        }
                     }
+
+                    hasNext = true;
                 }
 
-                return true;
+                return hasNext;
             }
 
             @Override
             public R next() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 final char[] args = new char[len];
 
                 for (int i = 0; i < len; i++) {
@@ -26071,8 +28199,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <R> the type of the result elements
-     * @param a the first character array
-     * @param b the second character array
+     * @param a the first character array, may be {@code null} (treated as empty)
+     * @param b the second character array, may be {@code null} (treated as empty)
      * @param valueForNoneA the default value to use when the first array runs out of values
      * @param valueForNoneB the default value to use when the second array runs out of values
      * @param zipFunction the function to combine pairs of values from the arrays.
@@ -26104,9 +28232,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <R> the type of the result elements
-     * @param a the first character array
-     * @param b the second character array
-     * @param c the third character array
+     * @param a the first character array, may be {@code null} (treated as empty)
+     * @param b the second character array, may be {@code null} (treated as empty)
+     * @param c the third character array, may be {@code null} (treated as empty)
      * @param valueForNoneA the default value to use when the first array runs out of values
      * @param valueForNoneB the default value to use when the second array runs out of values
      * @param valueForNoneC the default value to use when the third array runs out of values
@@ -26137,6 +28265,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .toList();   // returns ["ax", "by", "c1"]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current pair are kept: the next call completes that pair from the failed input on,
+     * so no element is lost and the later pairs are not shifted.</p>
+     *
      * @param <R> the type of the result elements
      * @param a the first character iterator, may be {@code null} (treated as empty)
      * @param b the second character iterator, may be {@code null} (treated as empty)
@@ -26151,7 +28283,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
         return new IteratorStream<>(new ObjIteratorEx<>() {
-            private final CharIterator iterA = a == null ? CharIterator.empty() : a;
+            private CharIterator iterA = a == null ? CharIterator.empty() : a; // not final: see pushBackA
             private final CharIterator iterB = b == null ? CharIterator.empty() : b;
 
             @Override
@@ -26161,11 +28293,50 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public R next() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order (iterA, then
+                // iterB). If iterB fails after iterA was read, that element is pushed back in front of iterA
+                // (pushBackA) and the exception is passed on: the next call reads it again, asks iterB again and so
+                // completes the interrupted pair, so no element is lost and the later pairs are not shifted (the result
+                // after a retry is that of Seq.zip). The normal path is the r169 code: a try/catch costs nothing until
+                // something throws, whereas a per-tuple test of an "interrupted" field measured up to +20% per tuple in
+                // the N-ary zip. An element whose next() failed counts as not read, and the number of hasNext() calls
+                // is unchanged.
                 if (iterA.hasNext()) {
-                    return zipFunction.apply(iterA.nextChar(), iterB.hasNext() ? iterB.nextChar() : valueForNoneB);
-                } else {
+                    final char nextA = iterA.nextChar();
+                    final char nextB;
+
+                    try {
+                        nextB = iterB.hasNext() ? iterB.nextChar() : valueForNoneB;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        throw e;
+                    }
+
+                    return zipFunction.apply(nextA, nextB);
+                } else if (iterB.hasNext()) {
                     return zipFunction.apply(valueForNoneA, iterB.nextChar());
+                } else {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+            }
+
+            // Puts the element read from iterA for a pair that a failure of iterB interrupted back in front of iterA:
+            // the next call reads it again.
+            private void pushBackA(final char element) {
+                final CharIterator input = iterA;
+
+                iterA = new CharIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public char nextChar() {
+                        iterA = input;
+                        return element;
+                    }
+                };
             }
         });
     }
@@ -26187,6 +28358,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .toList();   // returns ["ax1", "by0", "0z0"]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current triple are kept: the next call completes that triple from the failed input
+     * on, so no element is lost and the later triples are not shifted.</p>
+     *
      * @param <R> the type of the result elements
      * @param a the first character iterator, may be {@code null} (treated as empty)
      * @param b the second character iterator, may be {@code null} (treated as empty)
@@ -26203,8 +28378,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
         return new IteratorStream<>(new ObjIteratorEx<>() {
-            private final CharIterator iterA = a == null ? CharIterator.empty() : a;
-            private final CharIterator iterB = b == null ? CharIterator.empty() : b;
+            private CharIterator iterA = a == null ? CharIterator.empty() : a; // not final: see pushBackA
+            private CharIterator iterB = b == null ? CharIterator.empty() : b; // not final: see pushBackB
             private final CharIterator iterC = c == null ? CharIterator.empty() : c;
 
             @Override
@@ -26214,14 +28389,91 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public R next() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order (iterA, iterB,
+                // iterC). If a later input fails after earlier ones were read, their elements are pushed back in front
+                // of their inputs (pushBackA, pushBackB) and the exception is passed on: the next call reads them
+                // again, asks the failed input again and so completes the interrupted triple, so no element is lost and
+                // the later triples are not shifted (the result after a retry is that of Seq.zip). The normal path is
+                // the r169 code: a try/catch costs nothing until something throws, whereas a per-tuple test of an
+                // "interrupted" field measured up to +20% per tuple in the N-ary zip. An element whose next() failed
+                // counts as not read, and the number of hasNext() calls is unchanged.
                 if (iterA.hasNext()) {
-                    return zipFunction.apply(iterA.nextChar(), iterB.hasNext() ? iterB.nextChar() : valueForNoneB,
-                            iterC.hasNext() ? iterC.nextChar() : valueForNoneC);
+                    final char nextA = iterA.nextChar();
+                    final char nextB;
+
+                    try {
+                        nextB = iterB.hasNext() ? iterB.nextChar() : valueForNoneB;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        throw e;
+                    }
+
+                    final char nextC;
+
+                    try {
+                        nextC = iterC.hasNext() ? iterC.nextChar() : valueForNoneC;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        pushBackB(nextB);
+                        throw e;
+                    }
+
+                    return zipFunction.apply(nextA, nextB, nextC);
                 } else if (iterB.hasNext()) {
-                    return zipFunction.apply(valueForNoneA, iterB.nextChar(), iterC.hasNext() ? iterC.nextChar() : valueForNoneC);
-                } else {
+                    final char nextB = iterB.nextChar();
+                    final char nextC;
+
+                    try {
+                        nextC = iterC.hasNext() ? iterC.nextChar() : valueForNoneC;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackB(nextB);
+                        throw e;
+                    }
+
+                    return zipFunction.apply(valueForNoneA, nextB, nextC);
+                } else if (iterC.hasNext()) {
                     return zipFunction.apply(valueForNoneA, valueForNoneB, iterC.nextChar());
+                } else {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+            }
+
+            // Puts the element read from iterA for a triple that a failure of iterB or iterC interrupted back in front of iterA:
+            // the next call reads it again.
+            private void pushBackA(final char element) {
+                final CharIterator input = iterA;
+
+                iterA = new CharIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public char nextChar() {
+                        iterA = input;
+                        return element;
+                    }
+                };
+            }
+
+            // Puts the element read from iterB for a triple that a failure of iterC interrupted back in front of iterB:
+            // the next call reads it again.
+            private void pushBackB(final char element) {
+                final CharIterator input = iterB;
+
+                iterB = new CharIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public char nextChar() {
+                        iterB = input;
+                        return element;
+                    }
+                };
             }
         });
     }
@@ -26242,15 +28494,20 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .toList();   // returns ["ax", "by", "c1"]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current pair are kept: the next call completes that pair from the failed input on,
+     * so no element is lost and the later pairs are not shifted.</p>
+     *
      * @param <R> the type of the result elements
-     * @param a the first character stream
-     * @param b the second character stream
+     * @param a the first character stream, may be {@code null} (treated as empty)
+     * @param b the second character stream, may be {@code null} (treated as empty)
      * @param valueForNoneA the default value to use when the first stream runs out of values
      * @param valueForNoneB the default value to use when the second stream runs out of values
      * @param zipFunction the function to combine pairs of values from the streams.
      * @return a stream of combined values that will close the input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
+     *         (if {@code b} is the closed one, {@code a} is closed as well)
      */
     public static <R> Stream<R> zip(final CharStream a, final CharStream b, final char valueForNoneA, final char valueForNoneB,
             final CharBiFunction<? extends R> zipFunction) throws IllegalArgumentException, IllegalStateException {
@@ -26277,10 +28534,14 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .toList();   // returns ["ax1", "by0", "0z0"]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current triple are kept: the next call completes that triple from the failed input
+     * on, so no element is lost and the later triples are not shifted.</p>
+     *
      * @param <R> the type of the result elements
-     * @param a the first character stream
-     * @param b the second character stream
-     * @param c the third character stream
+     * @param a the first character stream, may be {@code null} (treated as empty)
+     * @param b the second character stream, may be {@code null} (treated as empty)
+     * @param c the third character stream, may be {@code null} (treated as empty)
      * @param valueForNoneA the default value to use when the first stream runs out of values
      * @param valueForNoneB the default value to use when the second stream runs out of values
      * @param valueForNoneC the default value to use when the third stream runs out of values
@@ -26288,6 +28549,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream of combined values that will close the input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
+     *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      */
     public static <R> Stream<R> zip(final CharStream a, final CharStream b, final CharStream c, final char valueForNoneA, final char valueForNoneB,
             final char valueForNoneC, final CharTriFunction<? extends R> zipFunction) throws IllegalArgumentException, IllegalStateException {
@@ -26319,6 +28581,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .toList();   // returns ["ax1", "by0", "0z0"]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current tuple are kept: the next call completes that tuple from the failed input
+     * on, so no element is lost and the later tuples are not shifted.</p>
+     *
      * @param <R> the type of the result elements
      * @param c the collection of character streams to zip; its contents are snapshotted when this method is called, and {@code null} streams are treated as empty
      * @param valuesForNone array of default values, must have same size as streams collection.
@@ -26328,24 +28594,25 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @throws IllegalArgumentException if the size of valuesForNone doesn't match the size of streams collection, or
      *         if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if any stream in {@code c} is already closed
+     *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
      */
     public static <R> Stream<R> zip(final Collection<? extends CharStream> c, final char[] valuesForNone, final CharNFunction<? extends R> zipFunction)
             throws IllegalArgumentException, IllegalStateException {
-        if (N.size(c) != N.len(valuesForNone)) {
+        final List<CharStream> sources = N.isEmpty(c) ? N.emptyList() : new ArrayList<>(c);
+        final int len = sources.size();
+
+        if (len != N.len(valuesForNone)) {
             throw new IllegalArgumentException("The size of 'valuesForNone' must match the size of the input collection");
         }
 
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        if (N.isEmpty(c)) {
+        if (len == 0) {
             return Stream.empty();
         }
 
         // Copy the defaults now: the size check above is eager, so their values are bound now too (as for the object zips).
         final char[] defaults = valuesForNone.clone();
-
-        final List<CharStream> sources = new ArrayList<>(c);
-        final int len = sources.size();
 
         final CharIterator[] iters = iterateAll(sources, new CharIterator[len], source -> iterate(source));
 
@@ -26367,16 +28634,34 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public R next() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order. If an input
+                // fails after earlier ones were read, their elements are pushed back in front of their inputs
+                // (pushBack) and the exception is passed on: the next call reads them again, asks the failed input
+                // again and so completes the interrupted tuple, so no element is lost and the later tuples are not
+                // shifted. The normal path is the r169 code: a try/catch costs nothing until something throws, whereas
+                // a per-tuple test of an "interrupted" field measured up to +20% per tuple in the N-ary zip. An element
+                // whose next() failed counts as not read, and the number of hasNext() calls is unchanged.
                 final char[] args = new char[len];
                 boolean hasNext = false;
+                int i = 0;
 
-                for (int i = 0; i < len; i++) {
-                    if (iters[i] != null && iters[i].hasNext()) {
-                        hasNext = true;
-                        args[i] = iters[i].nextChar();
-                    } else {
-                        args[i] = defaults[i];
+                try {
+                    for (; i < len; i++) {
+                        if (iters[i] != null) {
+                            if (iters[i].hasNext()) {
+                                hasNext = true;
+                                args[i] = iters[i].nextChar();
+                            } else {
+                                iters[i] = null;
+                                args[i] = defaults[i];
+                            }
+                        } else {
+                            args[i] = defaults[i];
+                        }
                     }
+                } catch (final Throwable e) { // NOSONAR
+                    pushBack(args, i);
+                    throw e;
                 }
 
                 if (!hasNext) {
@@ -26384,6 +28669,33 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 }
 
                 return zipFunction.apply(args);
+            }
+
+            // Puts the elements read for a tuple that a failure of input k interrupted back in front of their inputs (the
+            // inputs before k that are still present were read): the next call reads them again.
+            private void pushBack(final char[] args, final int k) {
+                for (int j = 0; j < k; j++) {
+                    if (iters[j] != null) {
+                        final int index = j;
+                        final char element = args[j];
+                        final CharIterator input = iters[j];
+
+                        final CharIterator pushed = new CharIterator() {
+                            @Override
+                            public boolean hasNext() {
+                                return true;
+                            }
+
+                            @Override
+                            public char nextChar() {
+                                iters[index] = input;
+                                return element;
+                            }
+                        };
+
+                        iters[j] = pushed;
+                    }
+                }
             }
         }).onClose(newCloseHandler(sources));
     }
@@ -26404,8 +28716,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <R> the type of the result elements
-     * @param a the first byte array
-     * @param b the second byte array
+     * @param a the first byte array, may be {@code null} (treated as empty)
+     * @param b the second byte array, may be {@code null} (treated as empty)
      * @param zipFunction the function to combine pairs of values from the arrays.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
@@ -26434,9 +28746,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <R> the type of the result elements
-     * @param a the first byte array
-     * @param b the second byte array
-     * @param c the third byte array
+     * @param a the first byte array, may be {@code null} (treated as empty)
+     * @param b the second byte array, may be {@code null} (treated as empty)
+     * @param c the third byte array, may be {@code null} (treated as empty)
      * @param zipFunction the function to combine triples of values from the arrays.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
@@ -26483,14 +28795,24 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         return new IteratorStream<>(new ObjIteratorEx<>() {
             private final ByteIterator iterA = a == null ? ByteIterator.empty() : a;
             private final ByteIterator iterB = b == null ? ByteIterator.empty() : b;
+            private boolean hasNext = false;
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() && iterB.hasNext();
+                if (!hasNext) {
+                    hasNext = iterA.hasNext() && iterB.hasNext();
+                }
+
+                return hasNext;
             }
 
             @Override
             public R next() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 return zipFunction.apply(iterA.nextByte(), iterB.nextByte());
             }
         });
@@ -26533,14 +28855,24 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             private final ByteIterator iterA = a == null ? ByteIterator.empty() : a;
             private final ByteIterator iterB = b == null ? ByteIterator.empty() : b;
             private final ByteIterator iterC = c == null ? ByteIterator.empty() : c;
+            private boolean hasNext = false;
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() && iterB.hasNext() && iterC.hasNext();
+                if (!hasNext) {
+                    hasNext = iterA.hasNext() && iterB.hasNext() && iterC.hasNext();
+                }
+
+                return hasNext;
             }
 
             @Override
             public R next() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 return zipFunction.apply(iterA.nextByte(), iterB.nextByte(), iterC.nextByte());
             }
         });
@@ -26562,12 +28894,13 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <R> the type of the result elements
-     * @param a the first byte stream
-     * @param b the second byte stream
+     * @param a the first byte stream, may be {@code null} (treated as empty)
+     * @param b the second byte stream, may be {@code null} (treated as empty)
      * @param zipFunction the function to combine pairs of values from the streams.
      * @return a stream of combined values that will close the input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
+     *         (if {@code b} is the closed one, {@code a} is closed as well)
      */
     public static <R> Stream<R> zip(final ByteStream a, final ByteStream b, final ByteBiFunction<? extends R> zipFunction)
             throws IllegalArgumentException, IllegalStateException {
@@ -26594,13 +28927,14 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <R> the type of the result elements
-     * @param a the first byte stream
-     * @param b the second byte stream
-     * @param c the third byte stream
+     * @param a the first byte stream, may be {@code null} (treated as empty)
+     * @param b the second byte stream, may be {@code null} (treated as empty)
+     * @param c the third byte stream, may be {@code null} (treated as empty)
      * @param zipFunction the function to combine triples of values from the streams.
      * @return a stream of combined values that will close the input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
+     *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      */
     public static <R> Stream<R> zip(final ByteStream a, final ByteStream b, final ByteStream c, final ByteTriFunction<? extends R> zipFunction)
             throws IllegalArgumentException, IllegalStateException {
@@ -26634,6 +28968,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream of combined values that will close all input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if any stream in {@code c} is already closed
+     *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
      */
     public static <R> Stream<R> zip(final Collection<? extends ByteStream> c, final ByteNFunction<? extends R> zipFunction)
             throws IllegalArgumentException, IllegalStateException {
@@ -26645,22 +28980,38 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
         final List<ByteStream> sources = new ArrayList<>(c);
         final int len = sources.size();
+
+        if (len == 0) {
+            return Stream.empty();
+        }
+
         final ByteIterator[] iters = iterateAll(sources, new ByteIterator[len], source -> iterate(source));
 
         return new IteratorStream<>(new ObjIteratorEx<R>() {
+            private boolean hasNext = false;
+
             @Override
             public boolean hasNext() {
-                for (int i = 0; i < len; i++) {
-                    if (!iters[i].hasNext()) {
-                        return false;
+                if (!hasNext) {
+                    for (int i = 0; i < len; i++) {
+                        if (!iters[i].hasNext()) {
+                            return false;
+                        }
                     }
+
+                    hasNext = true;
                 }
 
-                return true;
+                return hasNext;
             }
 
             @Override
             public R next() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 final byte[] args = new byte[len];
 
                 for (int i = 0; i < len; i++) {
@@ -26688,8 +29039,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <R> the type of the result elements
-     * @param a the first byte array
-     * @param b the second byte array
+     * @param a the first byte array, may be {@code null} (treated as empty)
+     * @param b the second byte array, may be {@code null} (treated as empty)
      * @param valueForNoneA the default value to use when the first array runs out of values
      * @param valueForNoneB the default value to use when the second array runs out of values
      * @param zipFunction the function to combine pairs of values from the arrays.
@@ -26720,9 +29071,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <R> the type of the result elements
-     * @param a the first byte array
-     * @param b the second byte array
-     * @param c the third byte array
+     * @param a the first byte array, may be {@code null} (treated as empty)
+     * @param b the second byte array, may be {@code null} (treated as empty)
+     * @param c the third byte array, may be {@code null} (treated as empty)
      * @param valueForNoneA the default value to use when the first array runs out of values
      * @param valueForNoneB the default value to use when the second array runs out of values
      * @param valueForNoneC the default value to use when the third array runs out of values
@@ -26753,6 +29104,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .toList();   // returns [11, 22, 103]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current pair are kept: the next call completes that pair from the failed input on,
+     * so no element is lost and the later pairs are not shifted.</p>
+     *
      * @param <R> the type of the result elements
      * @param a the first byte iterator, may be {@code null} (treated as empty)
      * @param b the second byte iterator, may be {@code null} (treated as empty)
@@ -26767,7 +29122,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
         return new IteratorStream<>(new ObjIteratorEx<>() {
-            private final ByteIterator iterA = a == null ? ByteIterator.empty() : a;
+            private ByteIterator iterA = a == null ? ByteIterator.empty() : a; // not final: see pushBackA
             private final ByteIterator iterB = b == null ? ByteIterator.empty() : b;
 
             @Override
@@ -26777,11 +29132,50 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public R next() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order (iterA, then
+                // iterB). If iterB fails after iterA was read, that element is pushed back in front of iterA
+                // (pushBackA) and the exception is passed on: the next call reads it again, asks iterB again and so
+                // completes the interrupted pair, so no element is lost and the later pairs are not shifted (the result
+                // after a retry is that of Seq.zip). The normal path is the r169 code: a try/catch costs nothing until
+                // something throws, whereas a per-tuple test of an "interrupted" field measured up to +20% per tuple in
+                // the N-ary zip. An element whose next() failed counts as not read, and the number of hasNext() calls
+                // is unchanged.
                 if (iterA.hasNext()) {
-                    return zipFunction.apply(iterA.nextByte(), iterB.hasNext() ? iterB.nextByte() : valueForNoneB);
-                } else {
+                    final byte nextA = iterA.nextByte();
+                    final byte nextB;
+
+                    try {
+                        nextB = iterB.hasNext() ? iterB.nextByte() : valueForNoneB;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        throw e;
+                    }
+
+                    return zipFunction.apply(nextA, nextB);
+                } else if (iterB.hasNext()) {
                     return zipFunction.apply(valueForNoneA, iterB.nextByte());
+                } else {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+            }
+
+            // Puts the element read from iterA for a pair that a failure of iterB interrupted back in front of iterA:
+            // the next call reads it again.
+            private void pushBackA(final byte element) {
+                final ByteIterator input = iterA;
+
+                iterA = new ByteIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public byte nextByte() {
+                        iterA = input;
+                        return element;
+                    }
+                };
             }
         });
     }
@@ -26803,6 +29197,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .toList();   // returns [111, 24, 32]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current triple are kept: the next call completes that triple from the failed input
+     * on, so no element is lost and the later triples are not shifted.</p>
+     *
      * @param <R> the type of the result elements
      * @param a the first byte iterator, may be {@code null} (treated as empty)
      * @param b the second byte iterator, may be {@code null} (treated as empty)
@@ -26819,8 +29217,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
         return new IteratorStream<>(new ObjIteratorEx<>() {
-            private final ByteIterator iterA = a == null ? ByteIterator.empty() : a;
-            private final ByteIterator iterB = b == null ? ByteIterator.empty() : b;
+            private ByteIterator iterA = a == null ? ByteIterator.empty() : a; // not final: see pushBackA
+            private ByteIterator iterB = b == null ? ByteIterator.empty() : b; // not final: see pushBackB
             private final ByteIterator iterC = c == null ? ByteIterator.empty() : c;
 
             @Override
@@ -26830,14 +29228,91 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public R next() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order (iterA, iterB,
+                // iterC). If a later input fails after earlier ones were read, their elements are pushed back in front
+                // of their inputs (pushBackA, pushBackB) and the exception is passed on: the next call reads them
+                // again, asks the failed input again and so completes the interrupted triple, so no element is lost and
+                // the later triples are not shifted (the result after a retry is that of Seq.zip). The normal path is
+                // the r169 code: a try/catch costs nothing until something throws, whereas a per-tuple test of an
+                // "interrupted" field measured up to +20% per tuple in the N-ary zip. An element whose next() failed
+                // counts as not read, and the number of hasNext() calls is unchanged.
                 if (iterA.hasNext()) {
-                    return zipFunction.apply(iterA.nextByte(), iterB.hasNext() ? iterB.nextByte() : valueForNoneB,
-                            iterC.hasNext() ? iterC.nextByte() : valueForNoneC);
+                    final byte nextA = iterA.nextByte();
+                    final byte nextB;
+
+                    try {
+                        nextB = iterB.hasNext() ? iterB.nextByte() : valueForNoneB;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        throw e;
+                    }
+
+                    final byte nextC;
+
+                    try {
+                        nextC = iterC.hasNext() ? iterC.nextByte() : valueForNoneC;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        pushBackB(nextB);
+                        throw e;
+                    }
+
+                    return zipFunction.apply(nextA, nextB, nextC);
                 } else if (iterB.hasNext()) {
-                    return zipFunction.apply(valueForNoneA, iterB.nextByte(), iterC.hasNext() ? iterC.nextByte() : valueForNoneC);
-                } else {
+                    final byte nextB = iterB.nextByte();
+                    final byte nextC;
+
+                    try {
+                        nextC = iterC.hasNext() ? iterC.nextByte() : valueForNoneC;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackB(nextB);
+                        throw e;
+                    }
+
+                    return zipFunction.apply(valueForNoneA, nextB, nextC);
+                } else if (iterC.hasNext()) {
                     return zipFunction.apply(valueForNoneA, valueForNoneB, iterC.nextByte());
+                } else {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+            }
+
+            // Puts the element read from iterA for a triple that a failure of iterB or iterC interrupted back in front of iterA:
+            // the next call reads it again.
+            private void pushBackA(final byte element) {
+                final ByteIterator input = iterA;
+
+                iterA = new ByteIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public byte nextByte() {
+                        iterA = input;
+                        return element;
+                    }
+                };
+            }
+
+            // Puts the element read from iterB for a triple that a failure of iterC interrupted back in front of iterB:
+            // the next call reads it again.
+            private void pushBackB(final byte element) {
+                final ByteIterator input = iterB;
+
+                iterB = new ByteIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public byte nextByte() {
+                        iterB = input;
+                        return element;
+                    }
+                };
             }
         });
     }
@@ -26858,15 +29333,20 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .toList();   // returns [11, 22, 103]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current pair are kept: the next call completes that pair from the failed input on,
+     * so no element is lost and the later pairs are not shifted.</p>
+     *
      * @param <R> the type of the result elements
-     * @param a the first byte stream
-     * @param b the second byte stream
+     * @param a the first byte stream, may be {@code null} (treated as empty)
+     * @param b the second byte stream, may be {@code null} (treated as empty)
      * @param valueForNoneA the default value to use when the first stream runs out of values
      * @param valueForNoneB the default value to use when the second stream runs out of values
      * @param zipFunction the function to combine pairs of values from the streams.
      * @return a stream of combined values that will close the input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
+     *         (if {@code b} is the closed one, {@code a} is closed as well)
      */
     public static <R> Stream<R> zip(final ByteStream a, final ByteStream b, final byte valueForNoneA, final byte valueForNoneB,
             final ByteBiFunction<? extends R> zipFunction) throws IllegalArgumentException, IllegalStateException {
@@ -26893,10 +29373,14 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .toList();   // returns [111, 24, 32]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current triple are kept: the next call completes that triple from the failed input
+     * on, so no element is lost and the later triples are not shifted.</p>
+     *
      * @param <R> the type of the result elements
-     * @param a the first byte stream
-     * @param b the second byte stream
-     * @param c the third byte stream
+     * @param a the first byte stream, may be {@code null} (treated as empty)
+     * @param b the second byte stream, may be {@code null} (treated as empty)
+     * @param c the third byte stream, may be {@code null} (treated as empty)
      * @param valueForNoneA the default value to use when the first stream runs out of values
      * @param valueForNoneB the default value to use when the second stream runs out of values
      * @param valueForNoneC the default value to use when the third stream runs out of values
@@ -26904,6 +29388,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream of combined values that will close the input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
+     *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      */
     public static <R> Stream<R> zip(final ByteStream a, final ByteStream b, final ByteStream c, final byte valueForNoneA, final byte valueForNoneB,
             final byte valueForNoneC, final ByteTriFunction<? extends R> zipFunction) throws IllegalArgumentException, IllegalStateException {
@@ -26935,6 +29420,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .toList();   // returns [111, 24, 32]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current tuple are kept: the next call completes that tuple from the failed input
+     * on, so no element is lost and the later tuples are not shifted.</p>
+     *
      * @param <R> the type of the result elements
      * @param c the collection of byte streams to zip; its contents are snapshotted when this method is called, and {@code null} streams are treated as empty
      * @param valuesForNone array of default values, must have same size as streams collection.
@@ -26944,24 +29433,25 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @throws IllegalArgumentException if the size of valuesForNone doesn't match the size of streams collection, or
      *         if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if any stream in {@code c} is already closed
+     *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
      */
     public static <R> Stream<R> zip(final Collection<? extends ByteStream> c, final byte[] valuesForNone, final ByteNFunction<? extends R> zipFunction)
             throws IllegalArgumentException, IllegalStateException {
-        if (N.size(c) != N.len(valuesForNone)) {
+        final List<ByteStream> sources = N.isEmpty(c) ? N.emptyList() : new ArrayList<>(c);
+        final int len = sources.size();
+
+        if (len != N.len(valuesForNone)) {
             throw new IllegalArgumentException("The size of 'valuesForNone' must match the size of the input collection");
         }
 
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        if (N.isEmpty(c)) {
+        if (len == 0) {
             return Stream.empty();
         }
 
         // Copy the defaults now: the size check above is eager, so their values are bound now too (as for the object zips).
         final byte[] defaults = valuesForNone.clone();
-
-        final List<ByteStream> sources = new ArrayList<>(c);
-        final int len = sources.size();
 
         final ByteIterator[] iters = iterateAll(sources, new ByteIterator[len], source -> iterate(source));
 
@@ -26983,16 +29473,34 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public R next() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order. If an input
+                // fails after earlier ones were read, their elements are pushed back in front of their inputs
+                // (pushBack) and the exception is passed on: the next call reads them again, asks the failed input
+                // again and so completes the interrupted tuple, so no element is lost and the later tuples are not
+                // shifted. The normal path is the r169 code: a try/catch costs nothing until something throws, whereas
+                // a per-tuple test of an "interrupted" field measured up to +20% per tuple in the N-ary zip. An element
+                // whose next() failed counts as not read, and the number of hasNext() calls is unchanged.
                 final byte[] args = new byte[len];
                 boolean hasNext = false;
+                int i = 0;
 
-                for (int i = 0; i < len; i++) {
-                    if (iters[i] != null && iters[i].hasNext()) {
-                        hasNext = true;
-                        args[i] = iters[i].nextByte();
-                    } else {
-                        args[i] = defaults[i];
+                try {
+                    for (; i < len; i++) {
+                        if (iters[i] != null) {
+                            if (iters[i].hasNext()) {
+                                hasNext = true;
+                                args[i] = iters[i].nextByte();
+                            } else {
+                                iters[i] = null;
+                                args[i] = defaults[i];
+                            }
+                        } else {
+                            args[i] = defaults[i];
+                        }
                     }
+                } catch (final Throwable e) { // NOSONAR
+                    pushBack(args, i);
+                    throw e;
                 }
 
                 if (!hasNext) {
@@ -27000,6 +29508,33 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 }
 
                 return zipFunction.apply(args);
+            }
+
+            // Puts the elements read for a tuple that a failure of input k interrupted back in front of their inputs (the
+            // inputs before k that are still present were read): the next call reads them again.
+            private void pushBack(final byte[] args, final int k) {
+                for (int j = 0; j < k; j++) {
+                    if (iters[j] != null) {
+                        final int index = j;
+                        final byte element = args[j];
+                        final ByteIterator input = iters[j];
+
+                        final ByteIterator pushed = new ByteIterator() {
+                            @Override
+                            public boolean hasNext() {
+                                return true;
+                            }
+
+                            @Override
+                            public byte nextByte() {
+                                iters[index] = input;
+                                return element;
+                            }
+                        };
+
+                        iters[j] = pushed;
+                    }
+                }
             }
         }).onClose(newCloseHandler(sources));
     }
@@ -27020,8 +29555,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <R> the type of the result elements
-     * @param a the first short array
-     * @param b the second short array
+     * @param a the first short array, may be {@code null} (treated as empty)
+     * @param b the second short array, may be {@code null} (treated as empty)
      * @param zipFunction the function to combine pairs of values from the arrays.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
@@ -27050,9 +29585,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <R> the type of the result elements
-     * @param a the first short array
-     * @param b the second short array
-     * @param c the third short array
+     * @param a the first short array, may be {@code null} (treated as empty)
+     * @param b the second short array, may be {@code null} (treated as empty)
+     * @param c the third short array, may be {@code null} (treated as empty)
      * @param zipFunction the function to combine triples of values from the arrays.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
@@ -27100,14 +29635,24 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         return new IteratorStream<>(new ObjIteratorEx<>() {
             private final ShortIterator iterA = a == null ? ShortIterator.empty() : a;
             private final ShortIterator iterB = b == null ? ShortIterator.empty() : b;
+            private boolean hasNext = false;
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() && iterB.hasNext();
+                if (!hasNext) {
+                    hasNext = iterA.hasNext() && iterB.hasNext();
+                }
+
+                return hasNext;
             }
 
             @Override
             public R next() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 return zipFunction.apply(iterA.nextShort(), iterB.nextShort());
             }
         });
@@ -27150,14 +29695,24 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             private final ShortIterator iterA = a == null ? ShortIterator.empty() : a;
             private final ShortIterator iterB = b == null ? ShortIterator.empty() : b;
             private final ShortIterator iterC = c == null ? ShortIterator.empty() : c;
+            private boolean hasNext = false;
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() && iterB.hasNext() && iterC.hasNext();
+                if (!hasNext) {
+                    hasNext = iterA.hasNext() && iterB.hasNext() && iterC.hasNext();
+                }
+
+                return hasNext;
             }
 
             @Override
             public R next() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 return zipFunction.apply(iterA.nextShort(), iterB.nextShort(), iterC.nextShort());
             }
         });
@@ -27179,12 +29734,13 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <R> the type of the result elements
-     * @param a the first short stream
-     * @param b the second short stream
+     * @param a the first short stream, may be {@code null} (treated as empty)
+     * @param b the second short stream, may be {@code null} (treated as empty)
      * @param zipFunction the function to combine pairs of values from the streams.
      * @return a stream of combined values that will close the input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
+     *         (if {@code b} is the closed one, {@code a} is closed as well)
      */
     public static <R> Stream<R> zip(final ShortStream a, final ShortStream b, final ShortBiFunction<? extends R> zipFunction)
             throws IllegalArgumentException, IllegalStateException {
@@ -27211,13 +29767,14 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <R> the type of the result elements
-     * @param a the first short stream
-     * @param b the second short stream
-     * @param c the third short stream
+     * @param a the first short stream, may be {@code null} (treated as empty)
+     * @param b the second short stream, may be {@code null} (treated as empty)
+     * @param c the third short stream, may be {@code null} (treated as empty)
      * @param zipFunction the function to combine triples of values from the streams.
      * @return a stream of combined values that will close the input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
+     *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      */
     public static <R> Stream<R> zip(final ShortStream a, final ShortStream b, final ShortStream c, final ShortTriFunction<? extends R> zipFunction)
             throws IllegalArgumentException, IllegalStateException {
@@ -27251,6 +29808,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream of combined values that will close all input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if any stream in {@code c} is already closed
+     *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
      */
     public static <R> Stream<R> zip(final Collection<? extends ShortStream> c, final ShortNFunction<? extends R> zipFunction)
             throws IllegalArgumentException, IllegalStateException {
@@ -27262,22 +29820,38 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
         final List<ShortStream> sources = new ArrayList<>(c);
         final int len = sources.size();
+
+        if (len == 0) {
+            return Stream.empty();
+        }
+
         final ShortIterator[] iters = iterateAll(sources, new ShortIterator[len], source -> iterate(source));
 
         return new IteratorStream<>(new ObjIteratorEx<R>() {
+            private boolean hasNext = false;
+
             @Override
             public boolean hasNext() {
-                for (int i = 0; i < len; i++) {
-                    if (!iters[i].hasNext()) {
-                        return false;
+                if (!hasNext) {
+                    for (int i = 0; i < len; i++) {
+                        if (!iters[i].hasNext()) {
+                            return false;
+                        }
                     }
+
+                    hasNext = true;
                 }
 
-                return true;
+                return hasNext;
             }
 
             @Override
             public R next() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 final short[] args = new short[len];
 
                 for (int i = 0; i < len; i++) {
@@ -27305,8 +29879,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <R> the type of the result elements
-     * @param a the first short array
-     * @param b the second short array
+     * @param a the first short array, may be {@code null} (treated as empty)
+     * @param b the second short array, may be {@code null} (treated as empty)
      * @param valueForNoneA the default value to use when the first array runs out of values
      * @param valueForNoneB the default value to use when the second array runs out of values
      * @param zipFunction the function to combine pairs of values from the arrays.
@@ -27337,9 +29911,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <R> the type of the result elements
-     * @param a the first short array
-     * @param b the second short array
-     * @param c the third short array
+     * @param a the first short array, may be {@code null} (treated as empty)
+     * @param b the second short array, may be {@code null} (treated as empty)
+     * @param c the third short array, may be {@code null} (treated as empty)
      * @param valueForNoneA the default value to use when the first array runs out of values
      * @param valueForNoneB the default value to use when the second array runs out of values
      * @param valueForNoneC the default value to use when the third array runs out of values
@@ -27371,6 +29945,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * // Result: ["1+10", "2+20", "0+30"]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current pair are kept: the next call completes that pair from the failed input on,
+     * so no element is lost and the later pairs are not shifted.</p>
+     *
      * @param <R> the type of the result
      * @param a the first short iterator. Can be {@code null} (treated as empty iterator).
      * @param b the second short iterator. Can be {@code null} (treated as empty iterator).
@@ -27385,7 +29963,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
         return new IteratorStream<>(new ObjIteratorEx<>() {
-            private final ShortIterator iterA = a == null ? ShortIterator.empty() : a;
+            private ShortIterator iterA = a == null ? ShortIterator.empty() : a; // not final: see pushBackA
             private final ShortIterator iterB = b == null ? ShortIterator.empty() : b;
 
             @Override
@@ -27395,11 +29973,50 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public R next() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order (iterA, then
+                // iterB). If iterB fails after iterA was read, that element is pushed back in front of iterA
+                // (pushBackA) and the exception is passed on: the next call reads it again, asks iterB again and so
+                // completes the interrupted pair, so no element is lost and the later pairs are not shifted (the result
+                // after a retry is that of Seq.zip). The normal path is the r169 code: a try/catch costs nothing until
+                // something throws, whereas a per-tuple test of an "interrupted" field measured up to +20% per tuple in
+                // the N-ary zip. An element whose next() failed counts as not read, and the number of hasNext() calls
+                // is unchanged.
                 if (iterA.hasNext()) {
-                    return zipFunction.apply(iterA.nextShort(), iterB.hasNext() ? iterB.nextShort() : valueForNoneB);
-                } else {
+                    final short nextA = iterA.nextShort();
+                    final short nextB;
+
+                    try {
+                        nextB = iterB.hasNext() ? iterB.nextShort() : valueForNoneB;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        throw e;
+                    }
+
+                    return zipFunction.apply(nextA, nextB);
+                } else if (iterB.hasNext()) {
                     return zipFunction.apply(valueForNoneA, iterB.nextShort());
+                } else {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+            }
+
+            // Puts the element read from iterA for a pair that a failure of iterB interrupted back in front of iterA:
+            // the next call reads it again.
+            private void pushBackA(final short element) {
+                final ShortIterator input = iterA;
+
+                iterA = new ShortIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public short nextShort() {
+                        iterA = input;
+                        return element;
+                    }
+                };
             }
         });
     }
@@ -27422,6 +30039,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * // Result: ["1+10+100", "2+20+0"]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current triple are kept: the next call completes that triple from the failed input
+     * on, so no element is lost and the later triples are not shifted.</p>
+     *
      * @param <R> the type of the result
      * @param a the first short iterator. Can be {@code null} (treated as empty iterator).
      * @param b the second short iterator. Can be {@code null} (treated as empty iterator).
@@ -27438,8 +30059,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
         return new IteratorStream<>(new ObjIteratorEx<>() {
-            private final ShortIterator iterA = a == null ? ShortIterator.empty() : a;
-            private final ShortIterator iterB = b == null ? ShortIterator.empty() : b;
+            private ShortIterator iterA = a == null ? ShortIterator.empty() : a; // not final: see pushBackA
+            private ShortIterator iterB = b == null ? ShortIterator.empty() : b; // not final: see pushBackB
             private final ShortIterator iterC = c == null ? ShortIterator.empty() : c;
 
             @Override
@@ -27449,14 +30070,91 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public R next() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order (iterA, iterB,
+                // iterC). If a later input fails after earlier ones were read, their elements are pushed back in front
+                // of their inputs (pushBackA, pushBackB) and the exception is passed on: the next call reads them
+                // again, asks the failed input again and so completes the interrupted triple, so no element is lost and
+                // the later triples are not shifted (the result after a retry is that of Seq.zip). The normal path is
+                // the r169 code: a try/catch costs nothing until something throws, whereas a per-tuple test of an
+                // "interrupted" field measured up to +20% per tuple in the N-ary zip. An element whose next() failed
+                // counts as not read, and the number of hasNext() calls is unchanged.
                 if (iterA.hasNext()) {
-                    return zipFunction.apply(iterA.nextShort(), iterB.hasNext() ? iterB.nextShort() : valueForNoneB,
-                            iterC.hasNext() ? iterC.nextShort() : valueForNoneC);
+                    final short nextA = iterA.nextShort();
+                    final short nextB;
+
+                    try {
+                        nextB = iterB.hasNext() ? iterB.nextShort() : valueForNoneB;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        throw e;
+                    }
+
+                    final short nextC;
+
+                    try {
+                        nextC = iterC.hasNext() ? iterC.nextShort() : valueForNoneC;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        pushBackB(nextB);
+                        throw e;
+                    }
+
+                    return zipFunction.apply(nextA, nextB, nextC);
                 } else if (iterB.hasNext()) {
-                    return zipFunction.apply(valueForNoneA, iterB.nextShort(), iterC.hasNext() ? iterC.nextShort() : valueForNoneC);
-                } else {
+                    final short nextB = iterB.nextShort();
+                    final short nextC;
+
+                    try {
+                        nextC = iterC.hasNext() ? iterC.nextShort() : valueForNoneC;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackB(nextB);
+                        throw e;
+                    }
+
+                    return zipFunction.apply(valueForNoneA, nextB, nextC);
+                } else if (iterC.hasNext()) {
                     return zipFunction.apply(valueForNoneA, valueForNoneB, iterC.nextShort());
+                } else {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+            }
+
+            // Puts the element read from iterA for a triple that a failure of iterB or iterC interrupted back in front of iterA:
+            // the next call reads it again.
+            private void pushBackA(final short element) {
+                final ShortIterator input = iterA;
+
+                iterA = new ShortIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public short nextShort() {
+                        iterA = input;
+                        return element;
+                    }
+                };
+            }
+
+            // Puts the element read from iterB for a triple that a failure of iterC interrupted back in front of iterB:
+            // the next call reads it again.
+            private void pushBackB(final short element) {
+                final ShortIterator input = iterB;
+
+                iterB = new ShortIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public short nextShort() {
+                        iterB = input;
+                        return element;
+                    }
+                };
             }
         });
     }
@@ -27479,6 +30177,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * // Result: ["1+10", "2+20", "0+30"]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current pair are kept: the next call completes that pair from the failed input on,
+     * so no element is lost and the later pairs are not shifted.</p>
+     *
      * @param <R> the type of the result
      * @param a the first short stream. Can be {@code null} (treated as empty stream).
      * @param b the second short stream. Can be {@code null} (treated as empty stream).
@@ -27488,6 +30190,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream of combined values that will close the input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
+     *         (if {@code b} is the closed one, {@code a} is closed as well)
      */
     public static <R> Stream<R> zip(final ShortStream a, final ShortStream b, final short valueForNoneA, final short valueForNoneB,
             final ShortBiFunction<? extends R> zipFunction) throws IllegalArgumentException, IllegalStateException {
@@ -27516,6 +30219,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * // Result: ["1+10+100", "2+20+0"]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current triple are kept: the next call completes that triple from the failed input
+     * on, so no element is lost and the later triples are not shifted.</p>
+     *
      * @param <R> the type of the result
      * @param a the first short stream. Can be {@code null} (treated as empty stream).
      * @param b the second short stream. Can be {@code null} (treated as empty stream).
@@ -27527,6 +30234,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream of combined values that will close the input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
+     *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      */
     public static <R> Stream<R> zip(final ShortStream a, final ShortStream b, final ShortStream c, final short valueForNoneA, final short valueForNoneB,
             final short valueForNoneC, final ShortTriFunction<? extends R> zipFunction) throws IllegalArgumentException, IllegalStateException {
@@ -27558,6 +30266,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * // Result: ["[1, 10, 100]", "[2, 20, 2]", "[0, 30, 2]"]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current tuple are kept: the next call completes that tuple from the failed input
+     * on, so no element is lost and the later tuples are not shifted.</p>
+     *
      * @param <R> the type of the result
      * @param c the collection of short streams; its contents are snapshotted when this method is called, and {@code null} streams are treated as empty
      * @param valuesForNone the array of default values to use when streams run out of values. Must have the same length as the collection.
@@ -27567,24 +30279,25 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @throws IllegalArgumentException if the size of valuesForNone doesn't match the size of the collection, or if
      *         {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if any stream in {@code c} is already closed
+     *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
      */
     public static <R> Stream<R> zip(final Collection<? extends ShortStream> c, final short[] valuesForNone, final ShortNFunction<? extends R> zipFunction)
             throws IllegalArgumentException, IllegalStateException {
-        if (N.size(c) != N.len(valuesForNone)) {
+        final List<ShortStream> sources = N.isEmpty(c) ? N.emptyList() : new ArrayList<>(c);
+        final int len = sources.size();
+
+        if (len != N.len(valuesForNone)) {
             throw new IllegalArgumentException("The size of 'valuesForNone' must match the size of the input collection");
         }
 
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        if (N.isEmpty(c)) {
+        if (len == 0) {
             return Stream.empty();
         }
 
         // Copy the defaults now: the size check above is eager, so their values are bound now too (as for the object zips).
         final short[] defaults = valuesForNone.clone();
-
-        final List<ShortStream> sources = new ArrayList<>(c);
-        final int len = sources.size();
 
         final ShortIterator[] iters = iterateAll(sources, new ShortIterator[len], source -> iterate(source));
 
@@ -27606,16 +30319,34 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public R next() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order. If an input
+                // fails after earlier ones were read, their elements are pushed back in front of their inputs
+                // (pushBack) and the exception is passed on: the next call reads them again, asks the failed input
+                // again and so completes the interrupted tuple, so no element is lost and the later tuples are not
+                // shifted. The normal path is the r169 code: a try/catch costs nothing until something throws, whereas
+                // a per-tuple test of an "interrupted" field measured up to +20% per tuple in the N-ary zip. An element
+                // whose next() failed counts as not read, and the number of hasNext() calls is unchanged.
                 final short[] args = new short[len];
                 boolean hasNext = false;
+                int i = 0;
 
-                for (int i = 0; i < len; i++) {
-                    if (iters[i] != null && iters[i].hasNext()) {
-                        hasNext = true;
-                        args[i] = iters[i].nextShort();
-                    } else {
-                        args[i] = defaults[i];
+                try {
+                    for (; i < len; i++) {
+                        if (iters[i] != null) {
+                            if (iters[i].hasNext()) {
+                                hasNext = true;
+                                args[i] = iters[i].nextShort();
+                            } else {
+                                iters[i] = null;
+                                args[i] = defaults[i];
+                            }
+                        } else {
+                            args[i] = defaults[i];
+                        }
                     }
+                } catch (final Throwable e) { // NOSONAR
+                    pushBack(args, i);
+                    throw e;
                 }
 
                 if (!hasNext) {
@@ -27623,6 +30354,33 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 }
 
                 return zipFunction.apply(args);
+            }
+
+            // Puts the elements read for a tuple that a failure of input k interrupted back in front of their inputs (the
+            // inputs before k that are still present were read): the next call reads them again.
+            private void pushBack(final short[] args, final int k) {
+                for (int j = 0; j < k; j++) {
+                    if (iters[j] != null) {
+                        final int index = j;
+                        final short element = args[j];
+                        final ShortIterator input = iters[j];
+
+                        final ShortIterator pushed = new ShortIterator() {
+                            @Override
+                            public boolean hasNext() {
+                                return true;
+                            }
+
+                            @Override
+                            public short nextShort() {
+                                iters[index] = input;
+                                return element;
+                            }
+                        };
+
+                        iters[j] = pushed;
+                    }
+                }
             }
         }).onClose(newCloseHandler(sources));
     }
@@ -27725,14 +30483,24 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         return new IteratorStream<>(new ObjIteratorEx<>() {
             private final IntIterator iterA = a == null ? IntIterator.empty() : a;
             private final IntIterator iterB = b == null ? IntIterator.empty() : b;
+            private boolean hasNext = false;
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() && iterB.hasNext();
+                if (!hasNext) {
+                    hasNext = iterA.hasNext() && iterB.hasNext();
+                }
+
+                return hasNext;
             }
 
             @Override
             public R next() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 return zipFunction.apply(iterA.nextInt(), iterB.nextInt());
             }
         });
@@ -27777,14 +30545,24 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             private final IntIterator iterA = a == null ? IntIterator.empty() : a;
             private final IntIterator iterB = b == null ? IntIterator.empty() : b;
             private final IntIterator iterC = c == null ? IntIterator.empty() : c;
+            private boolean hasNext = false;
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() && iterB.hasNext() && iterC.hasNext();
+                if (!hasNext) {
+                    hasNext = iterA.hasNext() && iterB.hasNext() && iterC.hasNext();
+                }
+
+                return hasNext;
             }
 
             @Override
             public R next() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 return zipFunction.apply(iterA.nextInt(), iterB.nextInt(), iterC.nextInt());
             }
         });
@@ -27814,6 +30592,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream of combined values that will close the input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
+     *         (if {@code b} is the closed one, {@code a} is closed as well)
      */
     public static <R> Stream<R> zip(final IntStream a, final IntStream b, final IntBiFunction<? extends R> zipFunction)
             throws IllegalArgumentException, IllegalStateException {
@@ -27850,6 +30629,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream of combined values that will close the input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
+     *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      */
     public static <R> Stream<R> zip(final IntStream a, final IntStream b, final IntStream c, final IntTriFunction<? extends R> zipFunction)
             throws IllegalArgumentException, IllegalStateException {
@@ -27885,6 +30665,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream of combined values that will close all input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if any stream in {@code c} is already closed
+     *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
      */
     public static <R> Stream<R> zip(final Collection<? extends IntStream> c, final IntNFunction<? extends R> zipFunction)
             throws IllegalArgumentException, IllegalStateException {
@@ -27896,22 +30677,38 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
         final List<IntStream> sources = new ArrayList<>(c);
         final int len = sources.size();
+
+        if (len == 0) {
+            return Stream.empty();
+        }
+
         final IntIterator[] iters = iterateAll(sources, new IntIterator[len], source -> iterate(source));
 
         return new IteratorStream<>(new ObjIteratorEx<R>() {
+            private boolean hasNext = false;
+
             @Override
             public boolean hasNext() {
-                for (int i = 0; i < len; i++) {
-                    if (!iters[i].hasNext()) {
-                        return false;
+                if (!hasNext) {
+                    for (int i = 0; i < len; i++) {
+                        if (!iters[i].hasNext()) {
+                            return false;
+                        }
                     }
+
+                    hasNext = true;
                 }
 
-                return true;
+                return hasNext;
             }
 
             @Override
             public R next() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 final int[] args = new int[len];
 
                 for (int i = 0; i < len; i++) {
@@ -28007,6 +30804,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * // Result: ["1+10", "2+20", "0+30"]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current pair are kept: the next call completes that pair from the failed input on,
+     * so no element is lost and the later pairs are not shifted.</p>
+     *
      * @param <R> the type of the result
      * @param a the first int iterator. Can be {@code null} (treated as empty iterator).
      * @param b the second int iterator. Can be {@code null} (treated as empty iterator).
@@ -28021,7 +30822,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
         return new IteratorStream<>(new ObjIteratorEx<>() {
-            private final IntIterator iterA = a == null ? IntIterator.empty() : a;
+            private IntIterator iterA = a == null ? IntIterator.empty() : a; // not final: see pushBackA
             private final IntIterator iterB = b == null ? IntIterator.empty() : b;
 
             @Override
@@ -28031,11 +30832,50 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public R next() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order (iterA, then
+                // iterB). If iterB fails after iterA was read, that element is pushed back in front of iterA
+                // (pushBackA) and the exception is passed on: the next call reads it again, asks iterB again and so
+                // completes the interrupted pair, so no element is lost and the later pairs are not shifted (the result
+                // after a retry is that of Seq.zip). The normal path is the r169 code: a try/catch costs nothing until
+                // something throws, whereas a per-tuple test of an "interrupted" field measured up to +20% per tuple in
+                // the N-ary zip. An element whose next() failed counts as not read, and the number of hasNext() calls
+                // is unchanged.
                 if (iterA.hasNext()) {
-                    return zipFunction.apply(iterA.nextInt(), iterB.hasNext() ? iterB.nextInt() : valueForNoneB);
-                } else {
+                    final int nextA = iterA.nextInt();
+                    final int nextB;
+
+                    try {
+                        nextB = iterB.hasNext() ? iterB.nextInt() : valueForNoneB;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        throw e;
+                    }
+
+                    return zipFunction.apply(nextA, nextB);
+                } else if (iterB.hasNext()) {
                     return zipFunction.apply(valueForNoneA, iterB.nextInt());
+                } else {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+            }
+
+            // Puts the element read from iterA for a pair that a failure of iterB interrupted back in front of iterA:
+            // the next call reads it again.
+            private void pushBackA(final int element) {
+                final IntIterator input = iterA;
+
+                iterA = new IntIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public int nextInt() {
+                        iterA = input;
+                        return element;
+                    }
+                };
             }
         });
     }
@@ -28058,6 +30898,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * // Result: ["1+10+100", "2+20+0", "0+30+0"]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current triple are kept: the next call completes that triple from the failed input
+     * on, so no element is lost and the later triples are not shifted.</p>
+     *
      * @param <R> the type of the result
      * @param a the first int iterator. Can be {@code null} (treated as empty iterator).
      * @param b the second int iterator. Can be {@code null} (treated as empty iterator).
@@ -28074,8 +30918,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
         return new IteratorStream<>(new ObjIteratorEx<>() {
-            private final IntIterator iterA = a == null ? IntIterator.empty() : a;
-            private final IntIterator iterB = b == null ? IntIterator.empty() : b;
+            private IntIterator iterA = a == null ? IntIterator.empty() : a; // not final: see pushBackA
+            private IntIterator iterB = b == null ? IntIterator.empty() : b; // not final: see pushBackB
             private final IntIterator iterC = c == null ? IntIterator.empty() : c;
 
             @Override
@@ -28085,14 +30929,91 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public R next() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order (iterA, iterB,
+                // iterC). If a later input fails after earlier ones were read, their elements are pushed back in front
+                // of their inputs (pushBackA, pushBackB) and the exception is passed on: the next call reads them
+                // again, asks the failed input again and so completes the interrupted triple, so no element is lost and
+                // the later triples are not shifted (the result after a retry is that of Seq.zip). The normal path is
+                // the r169 code: a try/catch costs nothing until something throws, whereas a per-tuple test of an
+                // "interrupted" field measured up to +20% per tuple in the N-ary zip. An element whose next() failed
+                // counts as not read, and the number of hasNext() calls is unchanged.
                 if (iterA.hasNext()) {
-                    return zipFunction.apply(iterA.nextInt(), iterB.hasNext() ? iterB.nextInt() : valueForNoneB,
-                            iterC.hasNext() ? iterC.nextInt() : valueForNoneC);
+                    final int nextA = iterA.nextInt();
+                    final int nextB;
+
+                    try {
+                        nextB = iterB.hasNext() ? iterB.nextInt() : valueForNoneB;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        throw e;
+                    }
+
+                    final int nextC;
+
+                    try {
+                        nextC = iterC.hasNext() ? iterC.nextInt() : valueForNoneC;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        pushBackB(nextB);
+                        throw e;
+                    }
+
+                    return zipFunction.apply(nextA, nextB, nextC);
                 } else if (iterB.hasNext()) {
-                    return zipFunction.apply(valueForNoneA, iterB.nextInt(), iterC.hasNext() ? iterC.nextInt() : valueForNoneC);
-                } else {
+                    final int nextB = iterB.nextInt();
+                    final int nextC;
+
+                    try {
+                        nextC = iterC.hasNext() ? iterC.nextInt() : valueForNoneC;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackB(nextB);
+                        throw e;
+                    }
+
+                    return zipFunction.apply(valueForNoneA, nextB, nextC);
+                } else if (iterC.hasNext()) {
                     return zipFunction.apply(valueForNoneA, valueForNoneB, iterC.nextInt());
+                } else {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+            }
+
+            // Puts the element read from iterA for a triple that a failure of iterB or iterC interrupted back in front of iterA:
+            // the next call reads it again.
+            private void pushBackA(final int element) {
+                final IntIterator input = iterA;
+
+                iterA = new IntIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public int nextInt() {
+                        iterA = input;
+                        return element;
+                    }
+                };
+            }
+
+            // Puts the element read from iterB for a triple that a failure of iterC interrupted back in front of iterB:
+            // the next call reads it again.
+            private void pushBackB(final int element) {
+                final IntIterator input = iterB;
+
+                iterB = new IntIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public int nextInt() {
+                        iterB = input;
+                        return element;
+                    }
+                };
             }
         });
     }
@@ -28114,6 +31035,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * // Result: ["1+10", "2+20", "0+30"]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current pair are kept: the next call completes that pair from the failed input on,
+     * so no element is lost and the later pairs are not shifted.</p>
+     *
      * @param <R> the type of the result
      * @param a the first int stream. Can be {@code null} (treated as empty stream).
      * @param b the second int stream. Can be {@code null} (treated as empty stream).
@@ -28123,6 +31048,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream of combined values that will close the input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
+     *         (if {@code b} is the closed one, {@code a} is closed as well)
      */
     public static <R> Stream<R> zip(final IntStream a, final IntStream b, final int valueForNoneA, final int valueForNoneB,
             final IntBiFunction<? extends R> zipFunction) throws IllegalArgumentException, IllegalStateException {
@@ -28151,6 +31077,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * // Result: ["1+10+100", "2+20+0", "0+30+0"]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current triple are kept: the next call completes that triple from the failed input
+     * on, so no element is lost and the later triples are not shifted.</p>
+     *
      * @param <R> the type of the result
      * @param a the first int stream. Can be {@code null} (treated as empty stream).
      * @param b the second int stream. Can be {@code null} (treated as empty stream).
@@ -28162,6 +31092,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream of combined values that will close the input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
+     *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      */
     public static <R> Stream<R> zip(final IntStream a, final IntStream b, final IntStream c, final int valueForNoneA, final int valueForNoneB,
             final int valueForNoneC, final IntTriFunction<? extends R> zipFunction) throws IllegalArgumentException, IllegalStateException {
@@ -28193,6 +31124,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * // Result: ["[1, 10, 100]", "[2, 20, 0]", "[0, 30, 0]"]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current tuple are kept: the next call completes that tuple from the failed input
+     * on, so no element is lost and the later tuples are not shifted.</p>
+     *
      * @param <R> the type of the result
      * @param c the collection of int streams; its contents are snapshotted when this method is called, and {@code null} streams are treated as empty
      * @param valuesForNone the array of default values to use when streams run out of values. Must have the same length as the collection.
@@ -28202,24 +31137,25 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @throws IllegalArgumentException if the size of valuesForNone doesn't match the size of the collection, or if
      *         {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if any stream in {@code c} is already closed
+     *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
      */
     public static <R> Stream<R> zip(final Collection<? extends IntStream> c, final int[] valuesForNone, final IntNFunction<? extends R> zipFunction)
             throws IllegalArgumentException, IllegalStateException {
-        if (N.size(c) != N.len(valuesForNone)) {
+        final List<IntStream> sources = N.isEmpty(c) ? N.emptyList() : new ArrayList<>(c);
+        final int len = sources.size();
+
+        if (len != N.len(valuesForNone)) {
             throw new IllegalArgumentException("The size of 'valuesForNone' must match the size of the input collection");
         }
 
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        if (N.isEmpty(c)) {
+        if (len == 0) {
             return Stream.empty();
         }
 
         // Copy the defaults now: the size check above is eager, so their values are bound now too (as for the object zips).
         final int[] defaults = valuesForNone.clone();
-
-        final List<IntStream> sources = new ArrayList<>(c);
-        final int len = sources.size();
 
         final IntIterator[] iters = iterateAll(sources, new IntIterator[len], source -> iterate(source));
 
@@ -28241,16 +31177,34 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public R next() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order. If an input
+                // fails after earlier ones were read, their elements are pushed back in front of their inputs
+                // (pushBack) and the exception is passed on: the next call reads them again, asks the failed input
+                // again and so completes the interrupted tuple, so no element is lost and the later tuples are not
+                // shifted. The normal path is the r169 code: a try/catch costs nothing until something throws, whereas
+                // a per-tuple test of an "interrupted" field measured up to +20% per tuple in the N-ary zip. An element
+                // whose next() failed counts as not read, and the number of hasNext() calls is unchanged.
                 final int[] args = new int[len];
                 boolean hasNext = false;
+                int i = 0;
 
-                for (int i = 0; i < len; i++) {
-                    if (iters[i] != null && iters[i].hasNext()) {
-                        hasNext = true;
-                        args[i] = iters[i].nextInt();
-                    } else {
-                        args[i] = defaults[i];
+                try {
+                    for (; i < len; i++) {
+                        if (iters[i] != null) {
+                            if (iters[i].hasNext()) {
+                                hasNext = true;
+                                args[i] = iters[i].nextInt();
+                            } else {
+                                iters[i] = null;
+                                args[i] = defaults[i];
+                            }
+                        } else {
+                            args[i] = defaults[i];
+                        }
                     }
+                } catch (final Throwable e) { // NOSONAR
+                    pushBack(args, i);
+                    throw e;
                 }
 
                 if (!hasNext) {
@@ -28258,6 +31212,33 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 }
 
                 return zipFunction.apply(args);
+            }
+
+            // Puts the elements read for a tuple that a failure of input k interrupted back in front of their inputs (the
+            // inputs before k that are still present were read): the next call reads them again.
+            private void pushBack(final int[] args, final int k) {
+                for (int j = 0; j < k; j++) {
+                    if (iters[j] != null) {
+                        final int index = j;
+                        final int element = args[j];
+                        final IntIterator input = iters[j];
+
+                        final IntIterator pushed = new IntIterator() {
+                            @Override
+                            public boolean hasNext() {
+                                return true;
+                            }
+
+                            @Override
+                            public int nextInt() {
+                                iters[index] = input;
+                                return element;
+                            }
+                        };
+
+                        iters[j] = pushed;
+                    }
+                }
             }
         }).onClose(newCloseHandler(sources));
     }
@@ -28340,6 +31321,13 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * // Result: ["1+10", "2+20"]
      * }</pre>
      *
+     * <p><b>Note:</b> write {@code zipFunction} as an <i>explicitly typed</i> lambda, as above.
+     * {@link LongIterator} implements {@code Iterator<Long>}, so an implicitly typed lambda
+     * ({@code (a, b) -> ...}) leaves this overload and
+     * {@link #zip(Iterator, Iterator, BiFunction)} equally applicable and the compiler reports
+     * {@code reference to zip is ambiguous}. Naming the {@code long} parameter types selects this
+     * overload and avoids boxing.
+     *
      * @param <R> the type of the result
      * @param a the first long iterator. Can be {@code null} (treated as empty iterator).
      * @param b the second long iterator. Can be {@code null} (treated as empty iterator).
@@ -28353,14 +31341,24 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         return new IteratorStream<>(new ObjIteratorEx<>() {
             private final LongIterator iterA = a == null ? LongIterator.empty() : a;
             private final LongIterator iterB = b == null ? LongIterator.empty() : b;
+            private boolean hasNext = false;
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() && iterB.hasNext();
+                if (!hasNext) {
+                    hasNext = iterA.hasNext() && iterB.hasNext();
+                }
+
+                return hasNext;
             }
 
             @Override
             public R next() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 return zipFunction.apply(iterA.nextLong(), iterB.nextLong());
             }
         });
@@ -28384,6 +31382,11 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * // Result: ["1+10+100", "2+20+200"]
      * }</pre>
      *
+     * <p><b>Note:</b> write {@code zipFunction} as an <i>explicitly typed</i> lambda, as above.
+     * {@link LongIterator} implements {@code Iterator<Long>}, so an implicitly typed lambda leaves
+     * this overload and {@link #zip(Iterator, Iterator, Iterator, TriFunction)} equally applicable
+     * and the compiler reports {@code reference to zip is ambiguous}.
+     *
      * @param <R> the type of the result
      * @param a the first long iterator. Can be {@code null} (treated as empty iterator).
      * @param b the second long iterator. Can be {@code null} (treated as empty iterator).
@@ -28400,14 +31403,24 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             private final LongIterator iterA = a == null ? LongIterator.empty() : a;
             private final LongIterator iterB = b == null ? LongIterator.empty() : b;
             private final LongIterator iterC = c == null ? LongIterator.empty() : c;
+            private boolean hasNext = false;
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() && iterB.hasNext() && iterC.hasNext();
+                if (!hasNext) {
+                    hasNext = iterA.hasNext() && iterB.hasNext() && iterC.hasNext();
+                }
+
+                return hasNext;
             }
 
             @Override
             public R next() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 return zipFunction.apply(iterA.nextLong(), iterB.nextLong(), iterC.nextLong());
             }
         });
@@ -28437,6 +31450,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream of combined values that will close the input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
+     *         (if {@code b} is the closed one, {@code a} is closed as well)
      */
     public static <R> Stream<R> zip(final LongStream a, final LongStream b, final LongBiFunction<? extends R> zipFunction)
             throws IllegalArgumentException, IllegalStateException {
@@ -28473,6 +31487,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream of combined values that will close the input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
+     *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      */
     public static <R> Stream<R> zip(final LongStream a, final LongStream b, final LongStream c, final LongTriFunction<? extends R> zipFunction)
             throws IllegalArgumentException, IllegalStateException {
@@ -28508,6 +31523,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream of combined values that will close all input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if any stream in {@code c} is already closed
+     *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
      */
     public static <R> Stream<R> zip(final Collection<? extends LongStream> c, final LongNFunction<? extends R> zipFunction)
             throws IllegalArgumentException, IllegalStateException {
@@ -28519,22 +31535,38 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
         final List<LongStream> sources = new ArrayList<>(c);
         final int len = sources.size();
+
+        if (len == 0) {
+            return Stream.empty();
+        }
+
         final LongIterator[] iters = iterateAll(sources, new LongIterator[len], source -> iterate(source));
 
         return new IteratorStream<>(new ObjIteratorEx<R>() {
+            private boolean hasNext = false;
+
             @Override
             public boolean hasNext() {
-                for (int i = 0; i < len; i++) {
-                    if (!iters[i].hasNext()) {
-                        return false;
+                if (!hasNext) {
+                    for (int i = 0; i < len; i++) {
+                        if (!iters[i].hasNext()) {
+                            return false;
+                        }
                     }
+
+                    hasNext = true;
                 }
 
-                return true;
+                return hasNext;
             }
 
             @Override
             public R next() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 final long[] args = new long[len];
 
                 for (int i = 0; i < len; i++) {
@@ -28629,6 +31661,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .toList();   // returns [5L, 7L, 3L]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current pair are kept: the next call completes that pair from the failed input on,
+     * so no element is lost and the later pairs are not shifted.</p>
+     *
      * @param <R> the type of the result
      * @param a the first long iterator, may be {@code null} (treated as empty)
      * @param b the second long iterator, may be {@code null} (treated as empty)
@@ -28643,7 +31679,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
         return new IteratorStream<>(new ObjIteratorEx<>() {
-            private final LongIterator iterA = a == null ? LongIterator.empty() : a;
+            private LongIterator iterA = a == null ? LongIterator.empty() : a; // not final: see pushBackA
             private final LongIterator iterB = b == null ? LongIterator.empty() : b;
 
             @Override
@@ -28653,11 +31689,50 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public R next() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order (iterA, then
+                // iterB). If iterB fails after iterA was read, that element is pushed back in front of iterA
+                // (pushBackA) and the exception is passed on: the next call reads it again, asks iterB again and so
+                // completes the interrupted pair, so no element is lost and the later pairs are not shifted (the result
+                // after a retry is that of Seq.zip). The normal path is the r169 code: a try/catch costs nothing until
+                // something throws, whereas a per-tuple test of an "interrupted" field measured up to +20% per tuple in
+                // the N-ary zip. An element whose next() failed counts as not read, and the number of hasNext() calls
+                // is unchanged.
                 if (iterA.hasNext()) {
-                    return zipFunction.apply(iterA.nextLong(), iterB.hasNext() ? iterB.nextLong() : valueForNoneB);
-                } else {
+                    final long nextA = iterA.nextLong();
+                    final long nextB;
+
+                    try {
+                        nextB = iterB.hasNext() ? iterB.nextLong() : valueForNoneB;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        throw e;
+                    }
+
+                    return zipFunction.apply(nextA, nextB);
+                } else if (iterB.hasNext()) {
                     return zipFunction.apply(valueForNoneA, iterB.nextLong());
+                } else {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+            }
+
+            // Puts the element read from iterA for a pair that a failure of iterB interrupted back in front of iterA:
+            // the next call reads it again.
+            private void pushBackA(final long element) {
+                final LongIterator input = iterA;
+
+                iterA = new LongIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public long nextLong() {
+                        iterA = input;
+                        return element;
+                    }
+                };
             }
         });
     }
@@ -28679,6 +31754,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .toList();   // returns [10L, 6L, 5L]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current triple are kept: the next call completes that triple from the failed input
+     * on, so no element is lost and the later triples are not shifted.</p>
+     *
      * @param <R> the type of the result
      * @param a the first long iterator, may be {@code null} (treated as empty)
      * @param b the second long iterator, may be {@code null} (treated as empty)
@@ -28695,8 +31774,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
         return new IteratorStream<>(new ObjIteratorEx<>() {
-            private final LongIterator iterA = a == null ? LongIterator.empty() : a;
-            private final LongIterator iterB = b == null ? LongIterator.empty() : b;
+            private LongIterator iterA = a == null ? LongIterator.empty() : a; // not final: see pushBackA
+            private LongIterator iterB = b == null ? LongIterator.empty() : b; // not final: see pushBackB
             private final LongIterator iterC = c == null ? LongIterator.empty() : c;
 
             @Override
@@ -28706,14 +31785,91 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public R next() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order (iterA, iterB,
+                // iterC). If a later input fails after earlier ones were read, their elements are pushed back in front
+                // of their inputs (pushBackA, pushBackB) and the exception is passed on: the next call reads them
+                // again, asks the failed input again and so completes the interrupted triple, so no element is lost and
+                // the later triples are not shifted (the result after a retry is that of Seq.zip). The normal path is
+                // the r169 code: a try/catch costs nothing until something throws, whereas a per-tuple test of an
+                // "interrupted" field measured up to +20% per tuple in the N-ary zip. An element whose next() failed
+                // counts as not read, and the number of hasNext() calls is unchanged.
                 if (iterA.hasNext()) {
-                    return zipFunction.apply(iterA.nextLong(), iterB.hasNext() ? iterB.nextLong() : valueForNoneB,
-                            iterC.hasNext() ? iterC.nextLong() : valueForNoneC);
+                    final long nextA = iterA.nextLong();
+                    final long nextB;
+
+                    try {
+                        nextB = iterB.hasNext() ? iterB.nextLong() : valueForNoneB;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        throw e;
+                    }
+
+                    final long nextC;
+
+                    try {
+                        nextC = iterC.hasNext() ? iterC.nextLong() : valueForNoneC;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        pushBackB(nextB);
+                        throw e;
+                    }
+
+                    return zipFunction.apply(nextA, nextB, nextC);
                 } else if (iterB.hasNext()) {
-                    return zipFunction.apply(valueForNoneA, iterB.nextLong(), iterC.hasNext() ? iterC.nextLong() : valueForNoneC);
-                } else {
+                    final long nextB = iterB.nextLong();
+                    final long nextC;
+
+                    try {
+                        nextC = iterC.hasNext() ? iterC.nextLong() : valueForNoneC;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackB(nextB);
+                        throw e;
+                    }
+
+                    return zipFunction.apply(valueForNoneA, nextB, nextC);
+                } else if (iterC.hasNext()) {
                     return zipFunction.apply(valueForNoneA, valueForNoneB, iterC.nextLong());
+                } else {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+            }
+
+            // Puts the element read from iterA for a triple that a failure of iterB or iterC interrupted back in front of iterA:
+            // the next call reads it again.
+            private void pushBackA(final long element) {
+                final LongIterator input = iterA;
+
+                iterA = new LongIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public long nextLong() {
+                        iterA = input;
+                        return element;
+                    }
+                };
+            }
+
+            // Puts the element read from iterB for a triple that a failure of iterC interrupted back in front of iterB:
+            // the next call reads it again.
+            private void pushBackB(final long element) {
+                final LongIterator input = iterB;
+
+                iterB = new LongIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public long nextLong() {
+                        iterB = input;
+                        return element;
+                    }
+                };
             }
         });
     }
@@ -28735,6 +31891,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .toList();   // returns [5L, 7L, 3L]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current pair are kept: the next call completes that pair from the failed input on,
+     * so no element is lost and the later pairs are not shifted.</p>
+     *
      * @param <R> the type of the result
      * @param a the first long stream. Can be {@code null} (treated as empty stream).
      * @param b the second long stream. Can be {@code null} (treated as empty stream).
@@ -28744,6 +31904,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream of combined values that will close the input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
+     *         (if {@code b} is the closed one, {@code a} is closed as well)
      */
     public static <R> Stream<R> zip(final LongStream a, final LongStream b, final long valueForNoneA, final long valueForNoneB,
             final LongBiFunction<? extends R> zipFunction) throws IllegalArgumentException, IllegalStateException {
@@ -28771,6 +31932,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .toList();   // returns [10L, 6L, 5L]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current triple are kept: the next call completes that triple from the failed input
+     * on, so no element is lost and the later triples are not shifted.</p>
+     *
      * @param <R> the type of the result
      * @param a the first long stream. Can be {@code null} (treated as empty stream).
      * @param b the second long stream. Can be {@code null} (treated as empty stream).
@@ -28782,6 +31947,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream of combined values that will close the input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
+     *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      */
     public static <R> Stream<R> zip(final LongStream a, final LongStream b, final LongStream c, final long valueForNoneA, final long valueForNoneB,
             final long valueForNoneC, final LongTriFunction<? extends R> zipFunction) throws IllegalArgumentException, IllegalStateException {
@@ -28812,6 +31978,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .toList();   // returns [10L, 6L, 5L]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current tuple are kept: the next call completes that tuple from the failed input
+     * on, so no element is lost and the later tuples are not shifted.</p>
+     *
      * @param <R> the type of the result
      * @param c the collection of long streams; its contents are snapshotted when this method is called, and {@code null} streams are treated as empty
      * @param valuesForNone the values to use if the streams run out of values. Must have the same size as the collection.
@@ -28821,24 +31991,25 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @throws IllegalArgumentException if the size of valuesForNone doesn't match the size of the collection, or if
      *         {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if any stream in {@code c} is already closed
+     *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
      */
     public static <R> Stream<R> zip(final Collection<? extends LongStream> c, final long[] valuesForNone, final LongNFunction<? extends R> zipFunction)
             throws IllegalArgumentException, IllegalStateException {
-        if (N.size(c) != N.len(valuesForNone)) {
+        final List<LongStream> sources = N.isEmpty(c) ? N.emptyList() : new ArrayList<>(c);
+        final int len = sources.size();
+
+        if (len != N.len(valuesForNone)) {
             throw new IllegalArgumentException("The size of 'valuesForNone' must match the size of the input collection");
         }
 
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        if (N.isEmpty(c)) {
+        if (len == 0) {
             return Stream.empty();
         }
 
         // Copy the defaults now: the size check above is eager, so their values are bound now too (as for the object zips).
         final long[] defaults = valuesForNone.clone();
-
-        final List<LongStream> sources = new ArrayList<>(c);
-        final int len = sources.size();
 
         final LongIterator[] iters = iterateAll(sources, new LongIterator[len], source -> iterate(source));
 
@@ -28860,16 +32031,34 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public R next() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order. If an input
+                // fails after earlier ones were read, their elements are pushed back in front of their inputs
+                // (pushBack) and the exception is passed on: the next call reads them again, asks the failed input
+                // again and so completes the interrupted tuple, so no element is lost and the later tuples are not
+                // shifted. The normal path is the r169 code: a try/catch costs nothing until something throws, whereas
+                // a per-tuple test of an "interrupted" field measured up to +20% per tuple in the N-ary zip. An element
+                // whose next() failed counts as not read, and the number of hasNext() calls is unchanged.
                 final long[] args = new long[len];
                 boolean hasNext = false;
+                int i = 0;
 
-                for (int i = 0; i < len; i++) {
-                    if (iters[i] != null && iters[i].hasNext()) {
-                        hasNext = true;
-                        args[i] = iters[i].nextLong();
-                    } else {
-                        args[i] = defaults[i];
+                try {
+                    for (; i < len; i++) {
+                        if (iters[i] != null) {
+                            if (iters[i].hasNext()) {
+                                hasNext = true;
+                                args[i] = iters[i].nextLong();
+                            } else {
+                                iters[i] = null;
+                                args[i] = defaults[i];
+                            }
+                        } else {
+                            args[i] = defaults[i];
+                        }
                     }
+                } catch (final Throwable e) { // NOSONAR
+                    pushBack(args, i);
+                    throw e;
                 }
 
                 if (!hasNext) {
@@ -28877,6 +32066,33 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 }
 
                 return zipFunction.apply(args);
+            }
+
+            // Puts the elements read for a tuple that a failure of input k interrupted back in front of their inputs (the
+            // inputs before k that are still present were read): the next call reads them again.
+            private void pushBack(final long[] args, final int k) {
+                for (int j = 0; j < k; j++) {
+                    if (iters[j] != null) {
+                        final int index = j;
+                        final long element = args[j];
+                        final LongIterator input = iters[j];
+
+                        final LongIterator pushed = new LongIterator() {
+                            @Override
+                            public boolean hasNext() {
+                                return true;
+                            }
+
+                            @Override
+                            public long nextLong() {
+                                iters[index] = input;
+                                return element;
+                            }
+                        };
+
+                        iters[j] = pushed;
+                    }
+                }
             }
         }).onClose(newCloseHandler(sources));
     }
@@ -28952,6 +32168,13 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .toList();   // returns [5.0f, 7.0f]
      * }</pre>
      *
+     * <p><b>Note:</b> write {@code zipFunction} as an <i>explicitly typed</i> lambda, as above.
+     * {@link FloatIterator} implements {@code Iterator<Float>}, so an implicitly typed lambda
+     * ({@code (x, y) -> ...}) leaves this overload and
+     * {@link #zip(Iterator, Iterator, BiFunction)} equally applicable and the compiler reports
+     * {@code reference to zip is ambiguous}. Naming the {@code float} parameter types selects this
+     * overload and avoids boxing.
+     *
      * @param <R> the type of the result
      * @param a the first float iterator, may be {@code null} (treated as empty)
      * @param b the second float iterator, may be {@code null} (treated as empty)
@@ -28966,14 +32189,24 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         return new IteratorStream<>(new ObjIteratorEx<>() {
             private final FloatIterator iterA = a == null ? FloatIterator.empty() : a;
             private final FloatIterator iterB = b == null ? FloatIterator.empty() : b;
+            private boolean hasNext = false;
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() && iterB.hasNext();
+                if (!hasNext) {
+                    hasNext = iterA.hasNext() && iterB.hasNext();
+                }
+
+                return hasNext;
             }
 
             @Override
             public R next() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 return zipFunction.apply(iterA.nextFloat(), iterB.nextFloat());
             }
         });
@@ -28994,6 +32227,11 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .toList();   // returns [10.0f, 13.0f]
      * }</pre>
      *
+     * <p><b>Note:</b> write {@code zipFunction} as an <i>explicitly typed</i> lambda, as above.
+     * {@link FloatIterator} implements {@code Iterator<Float>}, so an implicitly typed lambda leaves
+     * this overload and {@link #zip(Iterator, Iterator, Iterator, TriFunction)} equally applicable
+     * and the compiler reports {@code reference to zip is ambiguous}.
+     *
      * @param <R> the type of the result
      * @param a the first float iterator, may be {@code null} (treated as empty)
      * @param b the second float iterator, may be {@code null} (treated as empty)
@@ -29010,14 +32248,24 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             private final FloatIterator iterA = a == null ? FloatIterator.empty() : a;
             private final FloatIterator iterB = b == null ? FloatIterator.empty() : b;
             private final FloatIterator iterC = c == null ? FloatIterator.empty() : c;
+            private boolean hasNext = false;
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() && iterB.hasNext() && iterC.hasNext();
+                if (!hasNext) {
+                    hasNext = iterA.hasNext() && iterB.hasNext() && iterC.hasNext();
+                }
+
+                return hasNext;
             }
 
             @Override
             public R next() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 return zipFunction.apply(iterA.nextFloat(), iterB.nextFloat(), iterC.nextFloat());
             }
         });
@@ -29045,6 +32293,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream of combined values that will close the input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
+     *         (if {@code b} is the closed one, {@code a} is closed as well)
      */
     public static <R> Stream<R> zip(final FloatStream a, final FloatStream b, final FloatBiFunction<? extends R> zipFunction)
             throws IllegalArgumentException, IllegalStateException {
@@ -29078,6 +32327,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream of combined values that will close the input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
+     *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      */
     public static <R> Stream<R> zip(final FloatStream a, final FloatStream b, final FloatStream c, final FloatTriFunction<? extends R> zipFunction)
             throws IllegalArgumentException, IllegalStateException {
@@ -29111,6 +32361,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream of combined values that will close all input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if any stream in {@code c} is already closed
+     *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
      */
     public static <R> Stream<R> zip(final Collection<? extends FloatStream> c, final FloatNFunction<? extends R> zipFunction)
             throws IllegalArgumentException, IllegalStateException {
@@ -29122,22 +32373,38 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
         final List<FloatStream> sources = new ArrayList<>(c);
         final int len = sources.size();
+
+        if (len == 0) {
+            return Stream.empty();
+        }
+
         final FloatIterator[] iters = iterateAll(sources, new FloatIterator[len], source -> iterate(source));
 
         return new IteratorStream<>(new ObjIteratorEx<R>() {
+            private boolean hasNext = false;
+
             @Override
             public boolean hasNext() {
-                for (int i = 0; i < len; i++) {
-                    if (!iters[i].hasNext()) {
-                        return false;
+                if (!hasNext) {
+                    for (int i = 0; i < len; i++) {
+                        if (!iters[i].hasNext()) {
+                            return false;
+                        }
                     }
+
+                    hasNext = true;
                 }
 
-                return true;
+                return hasNext;
             }
 
             @Override
             public R next() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 final float[] args = new float[len];
 
                 for (int i = 0; i < len; i++) {
@@ -29232,6 +32499,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .toList();   // returns [5.0f, 7.0f, 3.0f]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current pair are kept: the next call completes that pair from the failed input on,
+     * so no element is lost and the later pairs are not shifted.</p>
+     *
      * @param <R> the type of the result
      * @param a the first float iterator, may be {@code null} (treated as empty)
      * @param b the second float iterator, may be {@code null} (treated as empty)
@@ -29246,7 +32517,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
         return new IteratorStream<>(new ObjIteratorEx<>() {
-            private final FloatIterator iterA = a == null ? FloatIterator.empty() : a;
+            private FloatIterator iterA = a == null ? FloatIterator.empty() : a; // not final: see pushBackA
             private final FloatIterator iterB = b == null ? FloatIterator.empty() : b;
 
             @Override
@@ -29256,11 +32527,50 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public R next() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order (iterA, then
+                // iterB). If iterB fails after iterA was read, that element is pushed back in front of iterA
+                // (pushBackA) and the exception is passed on: the next call reads it again, asks iterB again and so
+                // completes the interrupted pair, so no element is lost and the later pairs are not shifted (the result
+                // after a retry is that of Seq.zip). The normal path is the r169 code: a try/catch costs nothing until
+                // something throws, whereas a per-tuple test of an "interrupted" field measured up to +20% per tuple in
+                // the N-ary zip. An element whose next() failed counts as not read, and the number of hasNext() calls
+                // is unchanged.
                 if (iterA.hasNext()) {
-                    return zipFunction.apply(iterA.nextFloat(), iterB.hasNext() ? iterB.nextFloat() : valueForNoneB);
-                } else {
+                    final float nextA = iterA.nextFloat();
+                    final float nextB;
+
+                    try {
+                        nextB = iterB.hasNext() ? iterB.nextFloat() : valueForNoneB;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        throw e;
+                    }
+
+                    return zipFunction.apply(nextA, nextB);
+                } else if (iterB.hasNext()) {
                     return zipFunction.apply(valueForNoneA, iterB.nextFloat());
+                } else {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+            }
+
+            // Puts the element read from iterA for a pair that a failure of iterB interrupted back in front of iterA:
+            // the next call reads it again.
+            private void pushBackA(final float element) {
+                final FloatIterator input = iterA;
+
+                iterA = new FloatIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public float nextFloat() {
+                        iterA = input;
+                        return element;
+                    }
+                };
             }
         });
     }
@@ -29282,6 +32592,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .toList();   // returns [10.0f, 6.0f, 5.0f]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current triple are kept: the next call completes that triple from the failed input
+     * on, so no element is lost and the later triples are not shifted.</p>
+     *
      * @param <R> the type of the result
      * @param a the first float iterator, may be {@code null} (treated as empty)
      * @param b the second float iterator, may be {@code null} (treated as empty)
@@ -29298,8 +32612,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
         return new IteratorStream<>(new ObjIteratorEx<>() {
-            private final FloatIterator iterA = a == null ? FloatIterator.empty() : a;
-            private final FloatIterator iterB = b == null ? FloatIterator.empty() : b;
+            private FloatIterator iterA = a == null ? FloatIterator.empty() : a; // not final: see pushBackA
+            private FloatIterator iterB = b == null ? FloatIterator.empty() : b; // not final: see pushBackB
             private final FloatIterator iterC = c == null ? FloatIterator.empty() : c;
 
             @Override
@@ -29309,14 +32623,91 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public R next() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order (iterA, iterB,
+                // iterC). If a later input fails after earlier ones were read, their elements are pushed back in front
+                // of their inputs (pushBackA, pushBackB) and the exception is passed on: the next call reads them
+                // again, asks the failed input again and so completes the interrupted triple, so no element is lost and
+                // the later triples are not shifted (the result after a retry is that of Seq.zip). The normal path is
+                // the r169 code: a try/catch costs nothing until something throws, whereas a per-tuple test of an
+                // "interrupted" field measured up to +20% per tuple in the N-ary zip. An element whose next() failed
+                // counts as not read, and the number of hasNext() calls is unchanged.
                 if (iterA.hasNext()) {
-                    return zipFunction.apply(iterA.nextFloat(), iterB.hasNext() ? iterB.nextFloat() : valueForNoneB,
-                            iterC.hasNext() ? iterC.nextFloat() : valueForNoneC);
+                    final float nextA = iterA.nextFloat();
+                    final float nextB;
+
+                    try {
+                        nextB = iterB.hasNext() ? iterB.nextFloat() : valueForNoneB;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        throw e;
+                    }
+
+                    final float nextC;
+
+                    try {
+                        nextC = iterC.hasNext() ? iterC.nextFloat() : valueForNoneC;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        pushBackB(nextB);
+                        throw e;
+                    }
+
+                    return zipFunction.apply(nextA, nextB, nextC);
                 } else if (iterB.hasNext()) {
-                    return zipFunction.apply(valueForNoneA, iterB.nextFloat(), iterC.hasNext() ? iterC.nextFloat() : valueForNoneC);
-                } else {
+                    final float nextB = iterB.nextFloat();
+                    final float nextC;
+
+                    try {
+                        nextC = iterC.hasNext() ? iterC.nextFloat() : valueForNoneC;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackB(nextB);
+                        throw e;
+                    }
+
+                    return zipFunction.apply(valueForNoneA, nextB, nextC);
+                } else if (iterC.hasNext()) {
                     return zipFunction.apply(valueForNoneA, valueForNoneB, iterC.nextFloat());
+                } else {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+            }
+
+            // Puts the element read from iterA for a triple that a failure of iterB or iterC interrupted back in front of iterA:
+            // the next call reads it again.
+            private void pushBackA(final float element) {
+                final FloatIterator input = iterA;
+
+                iterA = new FloatIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public float nextFloat() {
+                        iterA = input;
+                        return element;
+                    }
+                };
+            }
+
+            // Puts the element read from iterB for a triple that a failure of iterC interrupted back in front of iterB:
+            // the next call reads it again.
+            private void pushBackB(final float element) {
+                final FloatIterator input = iterB;
+
+                iterB = new FloatIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public float nextFloat() {
+                        iterB = input;
+                        return element;
+                    }
+                };
             }
         });
     }
@@ -29338,6 +32729,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .toList();   // returns [5.0f, 7.0f, 3.0f]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current pair are kept: the next call completes that pair from the failed input on,
+     * so no element is lost and the later pairs are not shifted.</p>
+     *
      * @param <R> the type of the result
      * @param a the first float stream. Can be {@code null} (treated as empty stream).
      * @param b the second float stream. Can be {@code null} (treated as empty stream).
@@ -29347,6 +32742,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream of combined values that will close the input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
+     *         (if {@code b} is the closed one, {@code a} is closed as well)
      */
     public static <R> Stream<R> zip(final FloatStream a, final FloatStream b, final float valueForNoneA, final float valueForNoneB,
             final FloatBiFunction<? extends R> zipFunction) throws IllegalArgumentException, IllegalStateException {
@@ -29374,6 +32770,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .toList();   // returns [10.0f, 6.0f, 5.0f]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current triple are kept: the next call completes that triple from the failed input
+     * on, so no element is lost and the later triples are not shifted.</p>
+     *
      * @param <R> the type of the result
      * @param a the first float stream. Can be {@code null} (treated as empty stream).
      * @param b the second float stream. Can be {@code null} (treated as empty stream).
@@ -29385,6 +32785,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream of combined values that will close the input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
+     *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      */
     public static <R> Stream<R> zip(final FloatStream a, final FloatStream b, final FloatStream c, final float valueForNoneA, final float valueForNoneB,
             final float valueForNoneC, final FloatTriFunction<? extends R> zipFunction) throws IllegalArgumentException, IllegalStateException {
@@ -29415,6 +32816,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .toList();   // returns [10.0f, 6.0f, 5.0f]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current tuple are kept: the next call completes that tuple from the failed input
+     * on, so no element is lost and the later tuples are not shifted.</p>
+     *
      * @param <R> the type of the result
      * @param c the collection of float streams; its contents are snapshotted when this method is called, and {@code null} streams are treated as empty
      * @param valuesForNone the values to use if the streams run out of values. Must have the same size as the collection.
@@ -29424,24 +32829,25 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @throws IllegalArgumentException if the size of valuesForNone doesn't match the size of the collection, or if
      *         {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if any stream in {@code c} is already closed
+     *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
      */
     public static <R> Stream<R> zip(final Collection<? extends FloatStream> c, final float[] valuesForNone, final FloatNFunction<? extends R> zipFunction)
             throws IllegalArgumentException, IllegalStateException {
-        if (N.size(c) != N.len(valuesForNone)) {
+        final List<FloatStream> sources = N.isEmpty(c) ? N.emptyList() : new ArrayList<>(c);
+        final int len = sources.size();
+
+        if (len != N.len(valuesForNone)) {
             throw new IllegalArgumentException("The size of 'valuesForNone' must match the size of the input collection");
         }
 
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        if (N.isEmpty(c)) {
+        if (len == 0) {
             return Stream.empty();
         }
 
         // Copy the defaults now: the size check above is eager, so their values are bound now too (as for the object zips).
         final float[] defaults = valuesForNone.clone();
-
-        final List<FloatStream> sources = new ArrayList<>(c);
-        final int len = sources.size();
 
         final FloatIterator[] iters = iterateAll(sources, new FloatIterator[len], source -> iterate(source));
 
@@ -29463,16 +32869,34 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public R next() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order. If an input
+                // fails after earlier ones were read, their elements are pushed back in front of their inputs
+                // (pushBack) and the exception is passed on: the next call reads them again, asks the failed input
+                // again and so completes the interrupted tuple, so no element is lost and the later tuples are not
+                // shifted. The normal path is the r169 code: a try/catch costs nothing until something throws, whereas
+                // a per-tuple test of an "interrupted" field measured up to +20% per tuple in the N-ary zip. An element
+                // whose next() failed counts as not read, and the number of hasNext() calls is unchanged.
                 final float[] args = new float[len];
                 boolean hasNext = false;
+                int i = 0;
 
-                for (int i = 0; i < len; i++) {
-                    if (iters[i] != null && iters[i].hasNext()) {
-                        hasNext = true;
-                        args[i] = iters[i].nextFloat();
-                    } else {
-                        args[i] = defaults[i];
+                try {
+                    for (; i < len; i++) {
+                        if (iters[i] != null) {
+                            if (iters[i].hasNext()) {
+                                hasNext = true;
+                                args[i] = iters[i].nextFloat();
+                            } else {
+                                iters[i] = null;
+                                args[i] = defaults[i];
+                            }
+                        } else {
+                            args[i] = defaults[i];
+                        }
                     }
+                } catch (final Throwable e) { // NOSONAR
+                    pushBack(args, i);
+                    throw e;
                 }
 
                 if (!hasNext) {
@@ -29480,6 +32904,33 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 }
 
                 return zipFunction.apply(args);
+            }
+
+            // Puts the elements read for a tuple that a failure of input k interrupted back in front of their inputs (the
+            // inputs before k that are still present were read): the next call reads them again.
+            private void pushBack(final float[] args, final int k) {
+                for (int j = 0; j < k; j++) {
+                    if (iters[j] != null) {
+                        final int index = j;
+                        final float element = args[j];
+                        final FloatIterator input = iters[j];
+
+                        final FloatIterator pushed = new FloatIterator() {
+                            @Override
+                            public boolean hasNext() {
+                                return true;
+                            }
+
+                            @Override
+                            public float nextFloat() {
+                                iters[index] = input;
+                                return element;
+                            }
+                        };
+
+                        iters[j] = pushed;
+                    }
+                }
             }
         }).onClose(newCloseHandler(sources));
     }
@@ -29555,6 +33006,13 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .toList();   // returns [5.0, 7.0]
      * }</pre>
      *
+     * <p><b>Note:</b> write {@code zipFunction} as an <i>explicitly typed</i> lambda, as above.
+     * {@link DoubleIterator} implements {@code Iterator<Double>}, so an implicitly typed lambda
+     * ({@code (x, y) -> ...}) leaves this overload and
+     * {@link #zip(Iterator, Iterator, BiFunction)} equally applicable and the compiler reports
+     * {@code reference to zip is ambiguous}. Naming the {@code double} parameter types selects this
+     * overload and avoids boxing.
+     *
      * @param <R> the type of the result
      * @param a the first double iterator, may be {@code null} (treated as empty)
      * @param b the second double iterator, may be {@code null} (treated as empty)
@@ -29569,14 +33027,24 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         return new IteratorStream<>(new ObjIteratorEx<>() {
             private final DoubleIterator iterA = a == null ? DoubleIterator.empty() : a;
             private final DoubleIterator iterB = b == null ? DoubleIterator.empty() : b;
+            private boolean hasNext = false;
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() && iterB.hasNext();
+                if (!hasNext) {
+                    hasNext = iterA.hasNext() && iterB.hasNext();
+                }
+
+                return hasNext;
             }
 
             @Override
             public R next() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 return zipFunction.apply(iterA.nextDouble(), iterB.nextDouble());
             }
         });
@@ -29597,6 +33065,11 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .toList();   // returns [10.0, 13.0]
      * }</pre>
      *
+     * <p><b>Note:</b> write {@code zipFunction} as an <i>explicitly typed</i> lambda, as above.
+     * {@link DoubleIterator} implements {@code Iterator<Double>}, so an implicitly typed lambda leaves
+     * this overload and {@link #zip(Iterator, Iterator, Iterator, TriFunction)} equally applicable
+     * and the compiler reports {@code reference to zip is ambiguous}.
+     *
      * @param <R> the type of the result
      * @param a the first double iterator, may be {@code null} (treated as empty)
      * @param b the second double iterator, may be {@code null} (treated as empty)
@@ -29613,14 +33086,24 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             private final DoubleIterator iterA = a == null ? DoubleIterator.empty() : a;
             private final DoubleIterator iterB = b == null ? DoubleIterator.empty() : b;
             private final DoubleIterator iterC = c == null ? DoubleIterator.empty() : c;
+            private boolean hasNext = false;
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() && iterB.hasNext() && iterC.hasNext();
+                if (!hasNext) {
+                    hasNext = iterA.hasNext() && iterB.hasNext() && iterC.hasNext();
+                }
+
+                return hasNext;
             }
 
             @Override
             public R next() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 return zipFunction.apply(iterA.nextDouble(), iterB.nextDouble(), iterC.nextDouble());
             }
         });
@@ -29648,6 +33131,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream of combined values that will close the input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
+     *         (if {@code b} is the closed one, {@code a} is closed as well)
      */
     public static <R> Stream<R> zip(final DoubleStream a, final DoubleStream b, final DoubleBiFunction<? extends R> zipFunction)
             throws IllegalArgumentException, IllegalStateException {
@@ -29681,6 +33165,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream of combined values that will close the input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
+     *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      */
     public static <R> Stream<R> zip(final DoubleStream a, final DoubleStream b, final DoubleStream c, final DoubleTriFunction<? extends R> zipFunction)
             throws IllegalArgumentException, IllegalStateException {
@@ -29714,6 +33199,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream of combined values that will close all input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if any stream in {@code c} is already closed
+     *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
      */
     public static <R> Stream<R> zip(final Collection<? extends DoubleStream> c, final DoubleNFunction<? extends R> zipFunction)
             throws IllegalArgumentException, IllegalStateException {
@@ -29725,22 +33211,38 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
         final List<DoubleStream> sources = new ArrayList<>(c);
         final int len = sources.size();
+
+        if (len == 0) {
+            return Stream.empty();
+        }
+
         final DoubleIterator[] iters = iterateAll(sources, new DoubleIterator[len], source -> iterate(source));
 
         return new IteratorStream<>(new ObjIteratorEx<R>() {
+            private boolean hasNext = false;
+
             @Override
             public boolean hasNext() {
-                for (int i = 0; i < len; i++) {
-                    if (!iters[i].hasNext()) {
-                        return false;
+                if (!hasNext) {
+                    for (int i = 0; i < len; i++) {
+                        if (!iters[i].hasNext()) {
+                            return false;
+                        }
                     }
+
+                    hasNext = true;
                 }
 
-                return true;
+                return hasNext;
             }
 
             @Override
             public R next() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 final double[] args = new double[len];
 
                 for (int i = 0; i < len; i++) {
@@ -29839,6 +33341,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * // Returns [5.0, 7.0, 3.0]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current pair are kept: the next call completes that pair from the failed input on,
+     * so no element is lost and the later pairs are not shifted.</p>
+     *
      * @param <R> the type of the result
      * @param a the first double iterator, may be {@code null} (treated as empty)
      * @param b the second double iterator, may be {@code null} (treated as empty)
@@ -29855,7 +33361,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
         return new IteratorStream<>(new ObjIteratorEx<>() {
-            private final DoubleIterator iterA = a == null ? DoubleIterator.empty() : a;
+            private DoubleIterator iterA = a == null ? DoubleIterator.empty() : a; // not final: see pushBackA
             private final DoubleIterator iterB = b == null ? DoubleIterator.empty() : b;
 
             @Override
@@ -29865,11 +33371,50 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public R next() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order (iterA, then
+                // iterB). If iterB fails after iterA was read, that element is pushed back in front of iterA
+                // (pushBackA) and the exception is passed on: the next call reads it again, asks iterB again and so
+                // completes the interrupted pair, so no element is lost and the later pairs are not shifted (the result
+                // after a retry is that of Seq.zip). The normal path is the r169 code: a try/catch costs nothing until
+                // something throws, whereas a per-tuple test of an "interrupted" field measured up to +20% per tuple in
+                // the N-ary zip. An element whose next() failed counts as not read, and the number of hasNext() calls
+                // is unchanged.
                 if (iterA.hasNext()) {
-                    return zipFunction.apply(iterA.nextDouble(), iterB.hasNext() ? iterB.nextDouble() : valueForNoneB);
-                } else {
+                    final double nextA = iterA.nextDouble();
+                    final double nextB;
+
+                    try {
+                        nextB = iterB.hasNext() ? iterB.nextDouble() : valueForNoneB;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        throw e;
+                    }
+
+                    return zipFunction.apply(nextA, nextB);
+                } else if (iterB.hasNext()) {
                     return zipFunction.apply(valueForNoneA, iterB.nextDouble());
+                } else {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+            }
+
+            // Puts the element read from iterA for a pair that a failure of iterB interrupted back in front of iterA:
+            // the next call reads it again.
+            private void pushBackA(final double element) {
+                final DoubleIterator input = iterA;
+
+                iterA = new DoubleIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public double nextDouble() {
+                        iterA = input;
+                        return element;
+                    }
+                };
             }
         });
     }
@@ -29892,6 +33437,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * // Returns [10.0, 6.0, 5.0]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current triple are kept: the next call completes that triple from the failed input
+     * on, so no element is lost and the later triples are not shifted.</p>
+     *
      * @param <R> the type of the result
      * @param a the first double iterator, may be {@code null} (treated as empty)
      * @param b the second double iterator, may be {@code null} (treated as empty)
@@ -29910,8 +33459,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
         return new IteratorStream<>(new ObjIteratorEx<>() {
-            private final DoubleIterator iterA = a == null ? DoubleIterator.empty() : a;
-            private final DoubleIterator iterB = b == null ? DoubleIterator.empty() : b;
+            private DoubleIterator iterA = a == null ? DoubleIterator.empty() : a; // not final: see pushBackA
+            private DoubleIterator iterB = b == null ? DoubleIterator.empty() : b; // not final: see pushBackB
             private final DoubleIterator iterC = c == null ? DoubleIterator.empty() : c;
 
             @Override
@@ -29921,14 +33470,91 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public R next() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order (iterA, iterB,
+                // iterC). If a later input fails after earlier ones were read, their elements are pushed back in front
+                // of their inputs (pushBackA, pushBackB) and the exception is passed on: the next call reads them
+                // again, asks the failed input again and so completes the interrupted triple, so no element is lost and
+                // the later triples are not shifted (the result after a retry is that of Seq.zip). The normal path is
+                // the r169 code: a try/catch costs nothing until something throws, whereas a per-tuple test of an
+                // "interrupted" field measured up to +20% per tuple in the N-ary zip. An element whose next() failed
+                // counts as not read, and the number of hasNext() calls is unchanged.
                 if (iterA.hasNext()) {
-                    return zipFunction.apply(iterA.nextDouble(), iterB.hasNext() ? iterB.nextDouble() : valueForNoneB,
-                            iterC.hasNext() ? iterC.nextDouble() : valueForNoneC);
+                    final double nextA = iterA.nextDouble();
+                    final double nextB;
+
+                    try {
+                        nextB = iterB.hasNext() ? iterB.nextDouble() : valueForNoneB;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        throw e;
+                    }
+
+                    final double nextC;
+
+                    try {
+                        nextC = iterC.hasNext() ? iterC.nextDouble() : valueForNoneC;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        pushBackB(nextB);
+                        throw e;
+                    }
+
+                    return zipFunction.apply(nextA, nextB, nextC);
                 } else if (iterB.hasNext()) {
-                    return zipFunction.apply(valueForNoneA, iterB.nextDouble(), iterC.hasNext() ? iterC.nextDouble() : valueForNoneC);
-                } else {
+                    final double nextB = iterB.nextDouble();
+                    final double nextC;
+
+                    try {
+                        nextC = iterC.hasNext() ? iterC.nextDouble() : valueForNoneC;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackB(nextB);
+                        throw e;
+                    }
+
+                    return zipFunction.apply(valueForNoneA, nextB, nextC);
+                } else if (iterC.hasNext()) {
                     return zipFunction.apply(valueForNoneA, valueForNoneB, iterC.nextDouble());
+                } else {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+            }
+
+            // Puts the element read from iterA for a triple that a failure of iterB or iterC interrupted back in front of iterA:
+            // the next call reads it again.
+            private void pushBackA(final double element) {
+                final DoubleIterator input = iterA;
+
+                iterA = new DoubleIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public double nextDouble() {
+                        iterA = input;
+                        return element;
+                    }
+                };
+            }
+
+            // Puts the element read from iterB for a triple that a failure of iterC interrupted back in front of iterB:
+            // the next call reads it again.
+            private void pushBackB(final double element) {
+                final DoubleIterator input = iterB;
+
+                iterB = new DoubleIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public double nextDouble() {
+                        iterB = input;
+                        return element;
+                    }
+                };
             }
         });
     }
@@ -29951,6 +33577,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * // Returns ["1.0+4.0", "2.0+5.0", "3.0+0.0"]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current pair are kept: the next call completes that pair from the failed input on,
+     * so no element is lost and the later pairs are not shifted.</p>
+     *
      * @param <R> the type of the result
      * @param a the first double stream. Can be {@code null} (treated as empty stream).
      * @param b the second double stream. Can be {@code null} (treated as empty stream).
@@ -29960,6 +33590,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream of combined values that will close the input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
+     *         (if {@code b} is the closed one, {@code a} is closed as well)
      * @see #zip(DoubleIterator, DoubleIterator, double, double, DoubleBiFunction)
      * @see #zip(DoubleStream, DoubleStream, DoubleStream, double, double, double, DoubleTriFunction)
      */
@@ -29990,6 +33621,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * // Returns [18.0, 0.0, 0.0]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current triple are kept: the next call completes that triple from the failed input
+     * on, so no element is lost and the later triples are not shifted.</p>
+     *
      * @param <R> the type of the result
      * @param a the first double stream. Can be {@code null} (treated as empty stream).
      * @param b the second double stream. Can be {@code null} (treated as empty stream).
@@ -30001,6 +33636,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream of combined values that will close the input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
+     *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      * @see #zip(DoubleStream, DoubleStream, double, double, DoubleBiFunction)
      * @see #zip(Collection, double[], DoubleNFunction)
      */
@@ -30035,6 +33671,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * // Returns [10.0, 6.0, 5.0]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current tuple are kept: the next call completes that tuple from the failed input
+     * on, so no element is lost and the later tuples are not shifted.</p>
+     *
      * @param <R> the type of the result
      * @param c the collection of double streams; its contents are snapshotted when this method is called, and {@code null} streams are treated as empty
      * @param valuesForNone the values to use if the streams run out of values. Size must match the collection size.
@@ -30044,25 +33684,26 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @throws IllegalArgumentException if the size of valuesForNone doesn't match the collection size, or if
      *         {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if any stream in {@code c} is already closed
+     *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
      * @see #zip(DoubleStream, DoubleStream, DoubleStream, double, double, double, DoubleTriFunction)
      */
     public static <R> Stream<R> zip(final Collection<? extends DoubleStream> c, final double[] valuesForNone, final DoubleNFunction<? extends R> zipFunction)
             throws IllegalArgumentException, IllegalStateException {
-        if (N.size(c) != N.len(valuesForNone)) {
+        final List<DoubleStream> sources = N.isEmpty(c) ? N.emptyList() : new ArrayList<>(c);
+        final int len = sources.size();
+
+        if (len != N.len(valuesForNone)) {
             throw new IllegalArgumentException("The size of 'valuesForNone' must match the size of the input collection");
         }
 
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        if (N.isEmpty(c)) {
+        if (len == 0) {
             return Stream.empty();
         }
 
         // Copy the defaults now: the size check above is eager, so their values are bound now too (as for the object zips).
         final double[] defaults = valuesForNone.clone();
-
-        final List<DoubleStream> sources = new ArrayList<>(c);
-        final int len = sources.size();
 
         final DoubleIterator[] iters = iterateAll(sources, new DoubleIterator[len], source -> iterate(source));
 
@@ -30084,16 +33725,34 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public R next() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order. If an input
+                // fails after earlier ones were read, their elements are pushed back in front of their inputs
+                // (pushBack) and the exception is passed on: the next call reads them again, asks the failed input
+                // again and so completes the interrupted tuple, so no element is lost and the later tuples are not
+                // shifted. The normal path is the r169 code: a try/catch costs nothing until something throws, whereas
+                // a per-tuple test of an "interrupted" field measured up to +20% per tuple in the N-ary zip. An element
+                // whose next() failed counts as not read, and the number of hasNext() calls is unchanged.
                 final double[] args = new double[len];
                 boolean hasNext = false;
+                int i = 0;
 
-                for (int i = 0; i < len; i++) {
-                    if (iters[i] != null && iters[i].hasNext()) {
-                        hasNext = true;
-                        args[i] = iters[i].nextDouble();
-                    } else {
-                        args[i] = defaults[i];
+                try {
+                    for (; i < len; i++) {
+                        if (iters[i] != null) {
+                            if (iters[i].hasNext()) {
+                                hasNext = true;
+                                args[i] = iters[i].nextDouble();
+                            } else {
+                                iters[i] = null;
+                                args[i] = defaults[i];
+                            }
+                        } else {
+                            args[i] = defaults[i];
+                        }
                     }
+                } catch (final Throwable e) { // NOSONAR
+                    pushBack(args, i);
+                    throw e;
                 }
 
                 if (!hasNext) {
@@ -30101,6 +33760,33 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 }
 
                 return zipFunction.apply(args);
+            }
+
+            // Puts the elements read for a tuple that a failure of input k interrupted back in front of their inputs (the
+            // inputs before k that are still present were read): the next call reads them again.
+            private void pushBack(final double[] args, final int k) {
+                for (int j = 0; j < k; j++) {
+                    if (iters[j] != null) {
+                        final int index = j;
+                        final double element = args[j];
+                        final DoubleIterator input = iters[j];
+
+                        final DoubleIterator pushed = new DoubleIterator() {
+                            @Override
+                            public boolean hasNext() {
+                                return true;
+                            }
+
+                            @Override
+                            public double nextDouble() {
+                                iters[index] = input;
+                                return element;
+                            }
+                        };
+
+                        iters[j] = pushed;
+                    }
+                }
             }
         }).onClose(newCloseHandler(sources));
     }
@@ -30125,8 +33811,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param <A> the type of the elements in the first array
      * @param <B> the type of the elements in the second array
      * @param <R> the type of the result
-     * @param a the first array
-     * @param b the second array
+     * @param a the first array. Can be {@code null} or empty.
+     * @param b the second array. Can be {@code null} or empty.
      * @param zipFunction the function to combine pairs of values from the arrays.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
@@ -30164,9 +33850,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param <B> the type of the elements in the second array
      * @param <C> the type of the elements in the third array
      * @param <R> the type of the result
-     * @param a the first array
-     * @param b the second array
-     * @param c the third array
+     * @param a the first array. Can be {@code null} or empty.
+     * @param b the second array. Can be {@code null} or empty.
+     * @param c the third array. Can be {@code null} or empty.
      * @param zipFunction the function to combine triples of values from the arrays.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
@@ -30202,8 +33888,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param <A> the type of the elements in the first iterable
      * @param <B> the type of the elements in the second iterable
      * @param <R> the type of the result
-     * @param a the first iterable
-     * @param b the second iterable
+     * @param a the first iterable. Can be {@code null} (treated as empty).
+     * @param b the second iterable. Can be {@code null} (treated as empty).
      * @param zipFunction the function to combine pairs of values from the iterables.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
@@ -30241,9 +33927,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param <B> the type of the elements in the second iterable
      * @param <C> the type of the elements in the third iterable
      * @param <R> the type of the result
-     * @param a the first iterable
-     * @param b the second iterable
-     * @param c the third iterable
+     * @param a the first iterable. Can be {@code null} (treated as empty).
+     * @param b the second iterable. Can be {@code null} (treated as empty).
+     * @param c the third iterable. Can be {@code null} (treated as empty).
      * @param zipFunction the function to combine triples of values from the iterables.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
@@ -30279,8 +33965,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param <A> the type of the elements in the first iterator
      * @param <B> the type of the elements in the second iterator
      * @param <R> the type of the result
-     * @param a the first iterator
-     * @param b the second iterator
+     * @param a the first iterator. Can be {@code null} (treated as empty).
+     * @param b the second iterator. Can be {@code null} (treated as empty).
      * @param zipFunction the function to combine pairs of values from the iterators.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
@@ -30296,14 +33982,24 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         return new IteratorStream<>(new ObjIteratorEx<>() {
             private final Iterator<A> iterA = a == null ? ObjIterator.<A> empty() : (Iterator<A>) a;
             private final Iterator<B> iterB = b == null ? ObjIterator.<B> empty() : (Iterator<B>) b;
+            private boolean hasNext = false;
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() && iterB.hasNext();
+                if (!hasNext) {
+                    hasNext = iterA.hasNext() && iterB.hasNext();
+                }
+
+                return hasNext;
             }
 
             @Override
             public R next() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 return zipFunction.apply(iterA.next(), iterB.next());
             }
         });
@@ -30331,9 +34027,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param <B> the type of the elements in the second iterator
      * @param <C> the type of the elements in the third iterator
      * @param <R> the type of the result
-     * @param a the first iterator
-     * @param b the second iterator
-     * @param c the third iterator
+     * @param a the first iterator. Can be {@code null} (treated as empty).
+     * @param b the second iterator. Can be {@code null} (treated as empty).
+     * @param c the third iterator. Can be {@code null} (treated as empty).
      * @param zipFunction the function to combine triples of values from the iterators.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
@@ -30350,14 +34046,24 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             private final Iterator<A> iterA = a == null ? ObjIterator.<A> empty() : (Iterator<A>) a;
             private final Iterator<B> iterB = b == null ? ObjIterator.<B> empty() : (Iterator<B>) b;
             private final Iterator<C> iterC = c == null ? ObjIterator.<C> empty() : (Iterator<C>) c;
+            private boolean hasNext = false;
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() && iterB.hasNext() && iterC.hasNext();
+                if (!hasNext) {
+                    hasNext = iterA.hasNext() && iterB.hasNext() && iterC.hasNext();
+                }
+
+                return hasNext;
             }
 
             @Override
             public R next() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 return zipFunction.apply(iterA.next(), iterB.next(), iterC.next());
             }
         });
@@ -30383,12 +34089,13 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param <A> the type of the elements in the first stream
      * @param <B> the type of the elements in the second stream
      * @param <R> the type of the result
-     * @param a the first stream
-     * @param b the second stream
+     * @param a the first stream. Can be {@code null} (treated as empty stream).
+     * @param b the second stream. Can be {@code null} (treated as empty stream).
      * @param zipFunction the function to combine pairs of values from the streams.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
+     *         (if {@code b} is the closed one, {@code a} is closed as well)
      * @see N#zip(Iterable, Iterable, BiFunction)
      * @see Fn#pair()
      * @see Fn#tuple2()
@@ -30424,13 +34131,14 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param <B> the type of the elements in the second stream
      * @param <C> the type of the elements in the third stream
      * @param <R> the type of the result
-     * @param a the first stream
-     * @param b the second stream
-     * @param c the third stream
+     * @param a the first stream. Can be {@code null} (treated as empty stream).
+     * @param b the second stream. Can be {@code null} (treated as empty stream).
+     * @param c the third stream. Can be {@code null} (treated as empty stream).
      * @param zipFunction the function to combine triplets of values from the streams.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
+     *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      * @see N#zip(Iterable, Iterable, Iterable, TriFunction)
      * @see Fn#triple()
      * @see Fn#tuple3()
@@ -30468,11 +34176,13 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * @param <T> the type of the elements in the streams
      * @param <R> the type of the result
-     * @param streams the collection of streams to be zipped. Can be {@code null} or empty (returns an empty stream).
+     * @param streams the collection of streams to be zipped. Can be {@code null} or empty (returns an empty stream), and {@code null}
+     *            streams are treated as empty.
      * @param zipFunction the function to combine lists of values from the streams.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if any stream in {@code streams} is already closed
+     *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
      * @see #zip(Collection, List, Function)
      * @see #zipIterables(Collection, Function)
      */
@@ -30508,7 +34218,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * @param <T> the type of the elements in the iterables
      * @param <R> the type of the result
-     * @param iterables the collection of iterables to be zipped
+     * @param iterables the collection of iterables to be zipped. Can be {@code null} or empty (returns an empty stream), and
+     *            {@code null} iterables are treated as empty.
      * @param zipFunction the function to combine lists of values from the iterables.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
@@ -30559,6 +34270,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             return Stream.empty();
         }
 
+        // toArray is the only snapshot needed: the collection must not change during this call.
         final int len = iterators.size();
         final Iterator<? extends T>[] iters = iterators.toArray(new Iterator[len]);
 
@@ -30569,19 +34281,30 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         }
 
         return new IteratorStream<>(new ObjIteratorEx<>() {
+            private boolean hasNext = false;
+
             @Override
             public boolean hasNext() {
-                for (int i = 0; i < len; i++) {
-                    if (!iters[i].hasNext()) {
-                        return false;
+                if (!hasNext) {
+                    for (int i = 0; i < len; i++) {
+                        if (!iters[i].hasNext()) {
+                            return false;
+                        }
                     }
+
+                    hasNext = true;
                 }
 
-                return true;
+                return hasNext;
             }
 
             @Override
             public R next() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 final Object[] args = new Object[len];
 
                 for (int i = 0; i < len; i++) {
@@ -30613,8 +34336,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param <A> the type of the elements in the first array
      * @param <B> the type of the elements in the second array
      * @param <R> the type of the result
-     * @param a the first array
-     * @param b the second array
+     * @param a the first array. Can be {@code null} or empty.
+     * @param b the second array. Can be {@code null} or empty.
      * @param valueForNoneA the value to use if the first array runs out of values
      * @param valueForNoneB the value to use if the second array runs out of values
      * @param zipFunction the function to combine pairs of values from the arrays.
@@ -30655,9 +34378,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param <B> the type of the elements in the second array
      * @param <C> the type of the elements in the third array
      * @param <R> the type of the result
-     * @param a the first array
-     * @param b the second array
-     * @param c the third array
+     * @param a the first array. Can be {@code null} or empty.
+     * @param b the second array. Can be {@code null} or empty.
+     * @param c the third array. Can be {@code null} or empty.
      * @param valueForNoneA the value to use if the first array runs out of values
      * @param valueForNoneB the value to use if the second array runs out of values
      * @param valueForNoneC the value to use if the third array runs out of values
@@ -30691,11 +34414,15 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * // Returns ["A1", "B2", "Z3"]
      * }</pre>
      *
+     * <p>If an input fails (its iterator's {@code hasNext()} or {@code next()} throws), the exception is passed on and
+     * the elements already read for the current pair are kept: the next call completes that pair from the failed input
+     * on, so no element is lost and the later pairs are not shifted.</p>
+     *
      * @param <A> the type of the elements in the first iterable
      * @param <B> the type of the elements in the second iterable
      * @param <R> the type of the result
-     * @param a the first iterable
-     * @param b the second iterable
+     * @param a the first iterable. Can be {@code null} (treated as empty).
+     * @param b the second iterable. Can be {@code null} (treated as empty).
      * @param valueForNoneA the value to use if the first iterable runs out of values
      * @param valueForNoneB the value to use if the second iterable runs out of values
      * @param zipFunction the function to combine pairs of values from the iterables.
@@ -30730,13 +34457,17 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * // Returns ["Red-S x10", "Blue-M x0", "None-L x0"]
      * }</pre>
      *
+     * <p>If an input fails (its iterator's {@code hasNext()} or {@code next()} throws), the exception is passed on and
+     * the elements already read for the current triple are kept: the next call completes that triple from the failed
+     * input on, so no element is lost and the later triples are not shifted.</p>
+     *
      * @param <A> the type of the elements in the first iterable
      * @param <B> the type of the elements in the second iterable
      * @param <C> the type of the elements in the third iterable
      * @param <R> the type of the result
-     * @param a the first iterable
-     * @param b the second iterable
-     * @param c the third iterable
+     * @param a the first iterable. Can be {@code null} (treated as empty).
+     * @param b the second iterable. Can be {@code null} (treated as empty).
+     * @param c the third iterable. Can be {@code null} (treated as empty).
      * @param valueForNoneA the value to use if the first iterable runs out of values
      * @param valueForNoneB the value to use if the second iterable runs out of values
      * @param valueForNoneC the value to use if the third iterable runs out of values
@@ -30771,11 +34502,15 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * // Returns ["One=1", "Two=2", "None=3"]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current pair are kept: the next call completes that pair from the failed input on,
+     * so no element is lost and the later pairs are not shifted.</p>
+     *
      * @param <A> the type of the elements in the first iterator
      * @param <B> the type of the elements in the second iterator
      * @param <R> the type of the result
-     * @param a the first iterator
-     * @param b the second iterator
+     * @param a the first iterator. Can be {@code null} (treated as empty).
+     * @param b the second iterator. Can be {@code null} (treated as empty).
      * @param valueForNoneA the value to use if the first iterator runs out of values
      * @param valueForNoneB the value to use if the second iterator runs out of values
      * @param zipFunction the function to combine pairs of values from the iterators.
@@ -30789,7 +34524,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
         return new IteratorStream<>(new ObjIteratorEx<>() {
-            private final Iterator<A> iterA = a == null ? ObjIterator.<A> empty() : (Iterator<A>) a;
+            private Iterator<A> iterA = a == null ? ObjIterator.<A> empty() : (Iterator<A>) a; // not final: see pushBackA
             private final Iterator<B> iterB = b == null ? ObjIterator.<B> empty() : (Iterator<B>) b;
 
             @Override
@@ -30799,11 +34534,51 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public R next() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order (iterA, then
+                // iterB). If iterB fails after iterA was read, that element is pushed back in front of iterA
+                // (pushBackA) and the exception is passed on: the next call reads it again, asks iterB again and so
+                // completes the interrupted pair, so no element is lost and the later pairs are not shifted (the result
+                // after a retry is that of Seq.zip). The normal path is the r169 code: a try/catch costs nothing until
+                // something throws, whereas a per-tuple test of an "interrupted" field measured up to +20% per tuple in
+                // the N-ary zip. An element whose next() failed counts as not read, and the number of hasNext() calls
+                // is unchanged. Round 5 asked every input for a next element before it read any (as Seq.zip does),
+                // which gave the same result after a retry but cost up to +10% per element; this replaces it.
                 if (iterA.hasNext()) {
-                    return zipFunction.apply(iterA.next(), iterB.hasNext() ? iterB.next() : valueForNoneB);
-                } else {
+                    final A nextA = iterA.next();
+                    final B nextB;
+
+                    try {
+                        nextB = iterB.hasNext() ? iterB.next() : valueForNoneB;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        throw e;
+                    }
+
+                    return zipFunction.apply(nextA, nextB);
+                } else if (iterB.hasNext()) {
                     return zipFunction.apply(valueForNoneA, iterB.next());
+                } else {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+            }
+
+            // Puts the element read from iterA for a pair that a failure of iterB interrupted back in front of iterA:
+            // the next call reads it again.
+            private void pushBackA(final A element) {
+                final Iterator<A> input = iterA;
+
+                iterA = new ObjIterator<>() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public A next() {
+                        iterA = input;
+                        return element;
+                    }
+                };
             }
         });
     }
@@ -30826,13 +34601,17 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * // Returns ["A1X", "-2Y", "--Z"]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current triple are kept: the next call completes that triple from the failed input
+     * on, so no element is lost and the later triples are not shifted.</p>
+     *
      * @param <A> the type of the elements in the first iterator
      * @param <B> the type of the elements in the second iterator
      * @param <C> the type of the elements in the third iterator
      * @param <R> the type of the result
-     * @param a the first iterator
-     * @param b the second iterator
-     * @param c the third iterator
+     * @param a the first iterator. Can be {@code null} (treated as empty).
+     * @param b the second iterator. Can be {@code null} (treated as empty).
+     * @param c the third iterator. Can be {@code null} (treated as empty).
      * @param valueForNoneA the value to use if the first iterator runs out of values
      * @param valueForNoneB the value to use if the second iterator runs out of values
      * @param valueForNoneC the value to use if the third iterator runs out of values
@@ -30848,8 +34627,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
         return new IteratorStream<>(new ObjIteratorEx<>() {
-            private final Iterator<A> iterA = a == null ? ObjIterator.<A> empty() : (Iterator<A>) a;
-            private final Iterator<B> iterB = b == null ? ObjIterator.<B> empty() : (Iterator<B>) b;
+            private Iterator<A> iterA = a == null ? ObjIterator.<A> empty() : (Iterator<A>) a; // not final: see pushBackA
+            private Iterator<B> iterB = b == null ? ObjIterator.<B> empty() : (Iterator<B>) b; // not final: see pushBackB
             private final Iterator<C> iterC = c == null ? ObjIterator.<C> empty() : (Iterator<C>) c;
 
             @Override
@@ -30859,13 +34638,93 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public R next() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order (iterA, iterB,
+                // iterC). If a later input fails after earlier ones were read, their elements are pushed back in front
+                // of their inputs (pushBackA, pushBackB) and the exception is passed on: the next call reads them
+                // again, asks the failed input again and so completes the interrupted triple, so no element is lost and
+                // the later triples are not shifted (the result after a retry is that of Seq.zip). The normal path is
+                // the r169 code: a try/catch costs nothing until something throws, whereas a per-tuple test of an
+                // "interrupted" field measured up to +20% per tuple in the N-ary zip. An element whose next() failed
+                // counts as not read, and the number of hasNext() calls is unchanged. Round 5 asked every input for a
+                // next element before it read any (as Seq.zip does), which gave the same result after a retry but cost
+                // up to +10% per element; this replaces it.
                 if (iterA.hasNext()) {
-                    return zipFunction.apply(iterA.next(), iterB.hasNext() ? iterB.next() : valueForNoneB, iterC.hasNext() ? iterC.next() : valueForNoneC);
+                    final A nextA = iterA.next();
+                    final B nextB;
+
+                    try {
+                        nextB = iterB.hasNext() ? iterB.next() : valueForNoneB;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        throw e;
+                    }
+
+                    final C nextC;
+
+                    try {
+                        nextC = iterC.hasNext() ? iterC.next() : valueForNoneC;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        pushBackB(nextB);
+                        throw e;
+                    }
+
+                    return zipFunction.apply(nextA, nextB, nextC);
                 } else if (iterB.hasNext()) {
-                    return zipFunction.apply(valueForNoneA, iterB.next(), iterC.hasNext() ? iterC.next() : valueForNoneC);
-                } else {
+                    final B nextB = iterB.next();
+                    final C nextC;
+
+                    try {
+                        nextC = iterC.hasNext() ? iterC.next() : valueForNoneC;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackB(nextB);
+                        throw e;
+                    }
+
+                    return zipFunction.apply(valueForNoneA, nextB, nextC);
+                } else if (iterC.hasNext()) {
                     return zipFunction.apply(valueForNoneA, valueForNoneB, iterC.next());
+                } else {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+            }
+
+            // Puts the element read from iterA for a triple that a failure of iterB or iterC interrupted back in front of iterA:
+            // the next call reads it again.
+            private void pushBackA(final A element) {
+                final Iterator<A> input = iterA;
+
+                iterA = new ObjIterator<>() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public A next() {
+                        iterA = input;
+                        return element;
+                    }
+                };
+            }
+
+            // Puts the element read from iterB for a triple that a failure of iterC interrupted back in front of iterB:
+            // the next call reads it again.
+            private void pushBackB(final B element) {
+                final Iterator<B> input = iterB;
+
+                iterB = new ObjIterator<>() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public B next() {
+                        iterB = input;
+                        return element;
+                    }
+                };
             }
         });
     }
@@ -30888,17 +34747,22 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * // Returns ["First (1st)", "Second (2nd)", "N/A (3rd)"]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current pair are kept: the next call completes that pair from the failed input on,
+     * so no element is lost and the later pairs are not shifted.</p>
+     *
      * @param <A> the type of the elements in the first stream
      * @param <B> the type of the elements in the second stream
      * @param <R> the type of the result
-     * @param a the first stream
-     * @param b the second stream
+     * @param a the first stream. Can be {@code null} (treated as empty stream).
+     * @param b the second stream. Can be {@code null} (treated as empty stream).
      * @param valueForNoneA the value to use if the first stream runs out of values
      * @param valueForNoneB the value to use if the second stream runs out of values
      * @param zipFunction the function to combine pairs of values from the streams.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
+     *         (if {@code b} is the closed one, {@code a} is closed as well)
      * @see N#zip(Iterable, Iterable, Object, Object, BiFunction)
      * @see #zip(Stream, Stream, BiFunction)
      */
@@ -30929,13 +34793,17 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .toList();   // returns ["1a1.0", "2b0.0", "0c0.0"]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current triple are kept: the next call completes that triple from the failed input
+     * on, so no element is lost and the later triples are not shifted.</p>
+     *
      * @param <A> the type of the elements in the first stream
      * @param <B> the type of the elements in the second stream
      * @param <C> the type of the elements in the third stream
      * @param <R> the type of the result
-     * @param a the first stream
-     * @param b the second stream
-     * @param c the third stream
+     * @param a the first stream. Can be {@code null} (treated as empty stream).
+     * @param b the second stream. Can be {@code null} (treated as empty stream).
+     * @param c the third stream. Can be {@code null} (treated as empty stream).
      * @param valueForNoneA the value to use if the first stream runs out of values
      * @param valueForNoneB the value to use if the second stream runs out of values
      * @param valueForNoneC the value to use if the third stream runs out of values
@@ -30943,6 +34811,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
+     *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      * @see N#zip(Iterable, Iterable, Iterable, Object, Object, Object, TriFunction)
      */
     public static <A, B, C, R> Stream<R> zip(final Stream<? extends A> a, final Stream<? extends B> b, final Stream<? extends C> c, final A valueForNoneA,
@@ -30963,7 +34832,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * The resulting stream will have a length equal to the longest of the input streams.
      * The size of valuesForNone must match the size of the streams collection.
      * The returned stream will automatically close all input streams when it is closed.
-     * The collection's membership and encounter order are snapshotted when this method is called.
+     * The collection's membership and encounter order, and the contents of {@code valuesForNone}, are snapshotted
+     * when this method is called.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -30982,15 +34852,21 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * suppressed on it. Argument validation does not close the inputs; iterator acquisition failure closes only
      * the successfully opened prefix.</p>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current tuple are kept: the next call completes that tuple from the failed input
+     * on, so no element is lost and the later tuples are not shifted.</p>
+     *
      * @param <T> the type of the elements in the streams
      * @param <R> the type of the result
-     * @param streams the collection of streams to be zipped; {@code null} is treated as empty, in which case {@code valuesForNone} must also be empty
+     * @param streams the collection of streams to be zipped; {@code null} is treated as empty, in which case {@code valuesForNone} must also be empty.
+     *            {@code null} streams are treated as empty.
      * @param valuesForNone the values to use if any stream runs out of values. Size must match streams size.
      * @param zipFunction the function to combine lists of values from the streams.
      * @return a stream of combined values
      * @throws IllegalArgumentException if the size of valuesForNone doesn't match the size of streams, or if
      *         {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if any stream in {@code streams} is already closed
+     *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
      */
     public static <T, R> Stream<R> zip(final Collection<? extends Stream<? extends T>> streams, final List<? extends T> valuesForNone,
             final Function<? super List<T>, ? extends R> zipFunction) throws IllegalArgumentException, IllegalStateException {
@@ -31023,6 +34899,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * <p>This operation processes elements from all iterables in lockstep.
      * The resulting stream will have a length equal to the longest of the input iterables.
      * The size of valuesForNone must match the size of the iterables collection.
+     * An iterator is obtained from each iterable, and the contents of {@code valuesForNone} are snapshotted, when this
+     * method is called.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -31036,17 +34914,28 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .toList();   // returns ["a1x", "b2-", "-3-"]
      * }</pre>
      *
+     * <p>If an input fails (its iterator's {@code hasNext()} or {@code next()} throws), the exception is passed on and
+     * the elements already read for the current tuple are kept: the next call completes that tuple from the failed input
+     * on, so no element is lost and the later tuples are not shifted.</p>
+     *
      * @param <T> the type of the elements in the iterables
      * @param <R> the type of the result
-     * @param iterables the collection of iterables to be zipped; {@code null} is treated as empty, in which case {@code valuesForNone} must also be empty
+     * @param iterables the collection of iterables to be zipped; {@code null} is treated as empty, in which case {@code valuesForNone} must also be empty.
+     *            {@code null} iterables are treated as empty.
      * @param valuesForNone the values to use if an iterable runs out of values. Size must match iterables size.
      * @param zipFunction the function to combine lists of values from the iterables.
      * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}, or if the size of {@code valuesForNone}
-     *         doesn't match the size of {@code iterables}.
+     * @throws IllegalArgumentException if the size of {@code valuesForNone} doesn't match the size of {@code iterables}, or if
+     *         {@code zipFunction} is {@code null}.
      */
     public static <T, R> Stream<R> zipIterables(final Collection<? extends Iterable<? extends T>> iterables, final List<? extends T> valuesForNone,
             final Function<? super List<T>, ? extends R> zipFunction) throws IllegalArgumentException {
+        // No copies here: zipIterators snapshots the iterators and valuesForNone, and the inputs must not change
+        // during this call. The checks run in the order of zipIterators and zip(Collection, List, Function).
+        if (N.size(iterables) != N.size(valuesForNone)) {
+            throw new IllegalArgumentException("The size of 'valuesForNone' must match the size of the input collection");
+        }
+
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
         return zipIterators(N.iterateEach(iterables), valuesForNone, zipFunction);
@@ -31075,6 +34964,10 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *       .toList();   // returns [111, 22, 30]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current tuple are kept: the next call completes that tuple from the failed input
+     * on, so no element is lost and the later tuples are not shifted.</p>
+     *
      * @param <T> the type of the elements in the iterators
      * @param <R> the type of the result
      * @param iterators the collection of iterators to be zipped; {@code null} is treated as empty, in which case {@code valuesForNone} must also be empty.
@@ -31087,21 +34980,22 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      */
     public static <T, R> Stream<R> zipIterators(final Collection<? extends Iterator<? extends T>> iterators, final List<? extends T> valuesForNone,
             final Function<? super List<T>, ? extends R> zipFunction) throws IllegalArgumentException {
-        if (N.size(iterators) != N.size(valuesForNone)) {
+        // Snapshot valuesForNone: the returned stream reads the defaults lazily.
+        final Object[] defaults = valuesForNone == null ? N.EMPTY_OBJECT_ARRAY : valuesForNone.toArray();
+        final int len = N.size(iterators);
+
+        if (len != defaults.length) {
             throw new IllegalArgumentException("The size of 'valuesForNone' must match the size of the input collection");
         }
 
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
-        if (N.isEmpty(iterators)) {
+        if (len == 0) {
             return Stream.empty();
         }
 
-        final int len = iterators.size();
-
+        // toArray is the only snapshot of the iterators needed: the collection must not change during this call.
         final Iterator<? extends T>[] iters = iterators.toArray(new Iterator[len]);
-        // Snapshotted with the iterators: the size check above is eager, so the values must be read eagerly too.
-        final Object[] defaults = valuesForNone.toArray();
 
         return new IteratorStream<>(new ObjIteratorEx<>() {
             @Override
@@ -31121,16 +35015,34 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
             @Override
             public R next() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order. If an input
+                // fails after earlier ones were read, their elements are pushed back in front of their inputs
+                // (pushBack) and the exception is passed on: the next call reads them again, asks the failed input
+                // again and so completes the interrupted tuple, so no element is lost and the later tuples are not
+                // shifted. The normal path is the r169 code: a try/catch costs nothing until something throws, whereas
+                // a per-tuple test of an "interrupted" field measured up to +20% per tuple in the N-ary zip. An element
+                // whose next() failed counts as not read, and the number of hasNext() calls is unchanged.
                 final Object[] args = new Object[len];
                 boolean hasNext = false;
+                int i = 0;
 
-                for (int i = 0; i < len; i++) {
-                    if (iters[i] != null && iters[i].hasNext()) {
-                        hasNext = true;
-                        args[i] = iters[i].next();
-                    } else {
-                        args[i] = defaults[i];
+                try {
+                    for (; i < len; i++) {
+                        if (iters[i] != null) {
+                            if (iters[i].hasNext()) {
+                                hasNext = true;
+                                args[i] = iters[i].next();
+                            } else {
+                                iters[i] = null;
+                                args[i] = defaults[i];
+                            }
+                        } else {
+                            args[i] = defaults[i];
+                        }
                     }
+                } catch (final Throwable e) { // NOSONAR
+                    pushBack(args, i);
+                    throw e;
                 }
 
                 if (!hasNext) {
@@ -31138,6 +35050,33 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                 }
 
                 return zipFunction.apply(Arrays.asList((T[]) args));
+            }
+
+            // Puts the elements read for a tuple that a failure of input k interrupted back in front of their inputs (the
+            // inputs before k that are still present were read): the next call reads them again.
+            private void pushBack(final Object[] args, final int k) {
+                for (int j = 0; j < k; j++) {
+                    if (iters[j] != null) {
+                        final int index = j;
+                        final T element = (T) args[j];
+                        final Iterator<? extends T> input = iters[j];
+
+                        final ObjIterator<T> pushed = new ObjIterator<>() {
+                            @Override
+                            public boolean hasNext() {
+                                return true;
+                            }
+
+                            @Override
+                            public T next() {
+                                iters[index] = input;
+                                return element;
+                            }
+                        };
+
+                        iters[j] = pushed;
+                    }
+                }
             }
         });
     }
@@ -31167,6 +35106,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param b the second iterable. Can be {@code null} (treated as empty).
      * @param zipFunction the function to combine pairs of values from the iterables.
      * @param maxThreadNumForZipFunction the max thread number for executing the zipFunction. Must be positive.
+     *            A value bigger than the maximum allowed thread number per operation (see {@link BaseStream#parallel(int)}) is
+     *            reduced to that maximum.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}, or if {@code maxThreadNumForZipFunction}
      *         is not positive.
@@ -31174,6 +35115,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     public static <A, B, R> Stream<R> parallelZip(final Iterable<? extends A> a, final Iterable<? extends B> b,
             final BiFunction<? super A, ? super B, ? extends R> zipFunction, final int maxThreadNumForZipFunction) throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
+        N.checkArgPositive(maxThreadNumForZipFunction, cs.maxThreadNumForZipFunction);
 
         return parallelZip(N.iterate(a), N.iterate(b), zipFunction, maxThreadNumForZipFunction);
     }
@@ -31205,6 +35147,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param b the second iterator. Can be {@code null} (treated as empty).
      * @param zipFunction the function to combine pairs of values from the iterators.
      * @param maxThreadNumForZipFunction the max thread number for executing the zipFunction. Must be positive.
+     *            A value bigger than the maximum allowed thread number per operation (see {@link BaseStream#parallel(int)}) is
+     *            reduced to that maximum.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}, or if {@code maxThreadNumForZipFunction}
      *         is not positive.
@@ -31217,6 +35161,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     static <A, B, R> Stream<R> parallelZip(final Iterator<? extends A> a, final Iterator<? extends B> b,
             final BiFunction<? super A, ? super B, ? extends R> zipFunction, final int maxThreadNumForZipFunction, final AsyncExecutor asyncExecutor)
             throws IllegalArgumentException {
+        return parallelZip(a, b, zipFunction, maxThreadNumForZipFunction, false, asyncExecutor);
+    }
+
+    static <A, B, R> Stream<R> parallelZip(final Iterator<? extends A> a, final Iterator<? extends B> b,
+            final BiFunction<? super A, ? super B, ? extends R> zipFunction, final int maxThreadNumForZipFunction, final boolean cancelUncompletedThreads,
+            final AsyncExecutor asyncExecutor) throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
         N.checkArgPositive(maxThreadNumForZipFunction, cs.maxThreadNumForZipFunction);
 
@@ -31241,14 +35191,23 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                     public boolean hasNext() {
                         if (!hasNext && onGoing.isTrue()) {
                             synchronized (iters) {
-                                // Check every source before advancing any of them. Otherwise, when a later
-                                // source is exhausted, elements already pulled from earlier sources are lost.
-                                if (iterA.hasNext() && iterB.hasNext()) {
-                                    nextA = iterA.next();
-                                    nextB = iterB.next();
-                                } else {
-                                    onGoing.setFalse();
+                                if (!onGoing.isTrue()) {
                                     return false;
+                                }
+
+                                try {
+                                    // Check every source before advancing any of them. Otherwise, when a later
+                                    // source is exhausted, elements already pulled from earlier sources are lost.
+                                    if (iterA.hasNext() && iterB.hasNext()) {
+                                        nextA = iterA.next();
+                                        nextB = iterB.next();
+                                    } else {
+                                        onGoing.setFalse();
+                                        return false;
+                                    }
+                                } catch (final Throwable e) { // NOSONAR
+                                    onGoing.setFalse();
+                                    throw e;
                                 }
 
                                 hasNext = true;
@@ -31264,15 +35223,19 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                             throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                         }
 
+                        final A curA = nextA;
+                        final B curB = nextB;
+                        nextA = null;
+                        nextB = null;
                         hasNext = false;
-                        return zipFunction.apply(nextA, nextB);
+                        return zipFunction.apply(curA, curB);
                     }
                 };
 
                 iters.add(iter);
             }
 
-            return new IteratorStream<>(parallelConcatIterators(iters, iters.size(), false, asyncExecutor), false, null, null);
+            return parallelConcatIterators(iters, iters.size(), cancelUncompletedThreads, asyncExecutor);
         };
 
         //noinspection resource
@@ -31311,10 +35274,13 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param b the second stream. Can be {@code null} (treated as empty stream).
      * @param zipFunction the function to combine pairs of values from the streams.
      * @param maxThreadNumForZipFunction the max thread number for executing the zipFunction. Must be positive.
+     *            A value bigger than the maximum allowed thread number per operation (see {@link BaseStream#parallel(int)}) is
+     *            reduced to that maximum.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}, or if {@code maxThreadNumForZipFunction}
      *         is not positive.
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
+     *         (if {@code b} is the closed one, {@code a} is closed as well)
      * @see Stream#buffered()
      * @see Stream#buffered(int)
      */
@@ -31327,12 +35293,19 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     static <A, B, R> Stream<R> parallelZip(final Stream<? extends A> a, final Stream<? extends B> b,
             final BiFunction<? super A, ? super B, ? extends R> zipFunction, final int maxThreadNumForZipFunction, final AsyncExecutor asyncExecutor)
             throws IllegalArgumentException, IllegalStateException {
+        return parallelZip(a, b, zipFunction, maxThreadNumForZipFunction, false, asyncExecutor);
+    }
+
+    static <A, B, R> Stream<R> parallelZip(final Stream<? extends A> a, final Stream<? extends B> b,
+            final BiFunction<? super A, ? super B, ? extends R> zipFunction, final int maxThreadNumForZipFunction, final boolean cancelUncompletedThreads,
+            final AsyncExecutor asyncExecutor) throws IllegalArgumentException, IllegalStateException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
         // Validate before any source is opened, so an invalid thread count leaves the caller's streams open and usable.
         N.checkArgPositive(maxThreadNumForZipFunction, cs.maxThreadNumForZipFunction);
 
         return closingOpenedSources(a, b, () -> iterate(a), () -> iterate(b),
-                (ia, ib) -> ((Stream<R>) parallelZip(ia, ib, zipFunction, maxThreadNumForZipFunction, asyncExecutor)).onClose(newCloseHandler(a, b)));
+                (ia, ib) -> ((Stream<R>) parallelZip(ia, ib, zipFunction, maxThreadNumForZipFunction, cancelUncompletedThreads, asyncExecutor))
+                        .onClose(newCloseHandler(a, b)));
     }
 
     /**
@@ -31363,6 +35336,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param c the third iterable. Can be {@code null} (treated as empty).
      * @param zipFunction the function to combine triplets of values from the iterables.
      * @param maxThreadNumForZipFunction the max thread number for executing the zipFunction. Must be positive.
+     *            A value bigger than the maximum allowed thread number per operation (see {@link BaseStream#parallel(int)}) is
+     *            reduced to that maximum.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}, or if {@code maxThreadNumForZipFunction}
      *         is not positive.
@@ -31370,6 +35345,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     public static <A, B, C, R> Stream<R> parallelZip(final Iterable<? extends A> a, final Iterable<? extends B> b, final Iterable<? extends C> c,
             final TriFunction<? super A, ? super B, ? super C, ? extends R> zipFunction, final int maxThreadNumForZipFunction) throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
+        N.checkArgPositive(maxThreadNumForZipFunction, cs.maxThreadNumForZipFunction);
 
         return parallelZip(N.iterate(a), N.iterate(b), N.iterate(c), zipFunction, maxThreadNumForZipFunction);
     }
@@ -31404,6 +35380,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param c the third iterator. Can be {@code null} (treated as empty).
      * @param zipFunction the function to combine triplets of values from the iterators.
      * @param maxThreadNumForZipFunction the max thread number for executing the zipFunction. Must be positive.
+     *            A value bigger than the maximum allowed thread number per operation (see {@link BaseStream#parallel(int)}) is
+     *            reduced to that maximum.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}, or if {@code maxThreadNumForZipFunction}
      *         is not positive.
@@ -31416,6 +35394,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     static <A, B, C, R> Stream<R> parallelZip(final Iterator<? extends A> a, final Iterator<? extends B> b, final Iterator<? extends C> c,
             final TriFunction<? super A, ? super B, ? super C, ? extends R> zipFunction, final int maxThreadNumForZipFunction,
             final AsyncExecutor asyncExecutor) throws IllegalArgumentException {
+        return parallelZip(a, b, c, zipFunction, maxThreadNumForZipFunction, false, asyncExecutor);
+    }
+
+    static <A, B, C, R> Stream<R> parallelZip(final Iterator<? extends A> a, final Iterator<? extends B> b, final Iterator<? extends C> c,
+            final TriFunction<? super A, ? super B, ? super C, ? extends R> zipFunction, final int maxThreadNumForZipFunction,
+            final boolean cancelUncompletedThreads, final AsyncExecutor asyncExecutor) throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
         N.checkArgPositive(maxThreadNumForZipFunction, cs.maxThreadNumForZipFunction);
 
@@ -31442,15 +35426,24 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                     public boolean hasNext() {
                         if (!hasNext && onGoing.isTrue()) {
                             synchronized (iters) {
-                                // Check every source before advancing any of them. Otherwise, when a later
-                                // source is exhausted, elements already pulled from earlier sources are lost.
-                                if (iterA.hasNext() && iterB.hasNext() && iterC.hasNext()) {
-                                    nextA = iterA.next();
-                                    nextB = iterB.next();
-                                    nextC = iterC.next();
-                                } else {
-                                    onGoing.setFalse();
+                                if (!onGoing.isTrue()) {
                                     return false;
+                                }
+
+                                try {
+                                    // Check every source before advancing any of them. Otherwise, when a later
+                                    // source is exhausted, elements already pulled from earlier sources are lost.
+                                    if (iterA.hasNext() && iterB.hasNext() && iterC.hasNext()) {
+                                        nextA = iterA.next();
+                                        nextB = iterB.next();
+                                        nextC = iterC.next();
+                                    } else {
+                                        onGoing.setFalse();
+                                        return false;
+                                    }
+                                } catch (final Throwable e) { // NOSONAR
+                                    onGoing.setFalse();
+                                    throw e;
                                 }
 
                                 hasNext = true;
@@ -31466,15 +35459,21 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                             throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                         }
 
+                        final A curA = nextA;
+                        final B curB = nextB;
+                        final C curC = nextC;
+                        nextA = null;
+                        nextB = null;
+                        nextC = null;
                         hasNext = false;
-                        return zipFunction.apply(nextA, nextB, nextC);
+                        return zipFunction.apply(curA, curB, curC);
                     }
                 };
 
                 iters.add(iter);
             }
 
-            return new IteratorStream<>(parallelConcatIterators(iters, iters.size(), false, asyncExecutor), false, null, null);
+            return parallelConcatIterators(iters, iters.size(), cancelUncompletedThreads, asyncExecutor);
         };
 
         //noinspection resource
@@ -31516,10 +35515,13 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param c the third stream. Can be {@code null} (treated as empty stream).
      * @param zipFunction the function to combine triplets of values from the streams.
      * @param maxThreadNumForZipFunction the max thread number for executing the zipFunction. Must be positive.
+     *            A value bigger than the maximum allowed thread number per operation (see {@link BaseStream#parallel(int)}) is
+     *            reduced to that maximum.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}, or if {@code maxThreadNumForZipFunction}
      *         is not positive.
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
+     *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      * @see Stream#buffered()
      * @see Stream#buffered(int)
      */
@@ -31532,12 +35534,18 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     static <A, B, C, R> Stream<R> parallelZip(final Stream<? extends A> a, final Stream<? extends B> b, final Stream<? extends C> c,
             final TriFunction<? super A, ? super B, ? super C, ? extends R> zipFunction, final int maxThreadNumForZipFunction,
             final AsyncExecutor asyncExecutor) throws IllegalArgumentException, IllegalStateException {
+        return parallelZip(a, b, c, zipFunction, maxThreadNumForZipFunction, false, asyncExecutor);
+    }
+
+    static <A, B, C, R> Stream<R> parallelZip(final Stream<? extends A> a, final Stream<? extends B> b, final Stream<? extends C> c,
+            final TriFunction<? super A, ? super B, ? super C, ? extends R> zipFunction, final int maxThreadNumForZipFunction,
+            final boolean cancelUncompletedThreads, final AsyncExecutor asyncExecutor) throws IllegalArgumentException, IllegalStateException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
         // Validate before any source is opened, so an invalid thread count leaves the caller's streams open and usable.
         N.checkArgPositive(maxThreadNumForZipFunction, cs.maxThreadNumForZipFunction);
 
         return closingOpenedSources(a, b, c, () -> iterate(a), () -> iterate(b), () -> iterate(c),
-                (ia, ib, ic) -> ((Stream<R>) parallelZip(ia, ib, ic, zipFunction, maxThreadNumForZipFunction, asyncExecutor))
+                (ia, ib, ic) -> ((Stream<R>) parallelZip(ia, ib, ic, zipFunction, maxThreadNumForZipFunction, cancelUncompletedThreads, asyncExecutor))
                         .onClose(newCloseHandler(Array.asList(a, b, c))));
     }
 
@@ -31569,6 +35577,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param valueForNoneB the value to use if the second iterable runs out of values
      * @param zipFunction the function to combine pairs of values from the iterables.
      * @param maxThreadNumForZipFunction the max thread number for executing the zipFunction. Must be positive.
+     *            A value bigger than the maximum allowed thread number per operation (see {@link BaseStream#parallel(int)}) is
+     *            reduced to that maximum.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}, or if {@code maxThreadNumForZipFunction}
      *         is not positive.
@@ -31576,6 +35586,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     public static <A, B, R> Stream<R> parallelZip(final Iterable<? extends A> a, final Iterable<? extends B> b, final A valueForNoneA, final B valueForNoneB,
             final BiFunction<? super A, ? super B, ? extends R> zipFunction, final int maxThreadNumForZipFunction) throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
+        N.checkArgPositive(maxThreadNumForZipFunction, cs.maxThreadNumForZipFunction);
 
         return parallelZip(N.iterate(a), N.iterate(b), valueForNoneA, valueForNoneB, zipFunction, maxThreadNumForZipFunction);
     }
@@ -31609,6 +35620,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param valueForNoneB the value to use if the second iterator runs out of values
      * @param zipFunction the function to combine pairs of values from the iterators.
      * @param maxThreadNumForZipFunction the max thread number for executing the zipFunction. Must be positive.
+     *            A value bigger than the maximum allowed thread number per operation (see {@link BaseStream#parallel(int)}) is
+     *            reduced to that maximum.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}, or if {@code maxThreadNumForZipFunction}
      *         is not positive.
@@ -31621,6 +35634,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     static <A, B, R> Stream<R> parallelZip(final Iterator<? extends A> a, final Iterator<? extends B> b, final A valueForNoneA, final B valueForNoneB,
             final BiFunction<? super A, ? super B, ? extends R> zipFunction, final int maxThreadNumForZipFunction, final AsyncExecutor asyncExecutor)
             throws IllegalArgumentException {
+        return parallelZip(a, b, valueForNoneA, valueForNoneB, zipFunction, maxThreadNumForZipFunction, false, asyncExecutor);
+    }
+
+    static <A, B, R> Stream<R> parallelZip(final Iterator<? extends A> a, final Iterator<? extends B> b, final A valueForNoneA, final B valueForNoneB,
+            final BiFunction<? super A, ? super B, ? extends R> zipFunction, final int maxThreadNumForZipFunction, final boolean cancelUncompletedThreads,
+            final AsyncExecutor asyncExecutor) throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
         N.checkArgPositive(maxThreadNumForZipFunction, cs.maxThreadNumForZipFunction);
 
@@ -31645,23 +35664,37 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                     public boolean hasNext() {
                         if (!hasNext && onGoing.isTrue()) {
                             synchronized (iters) {
-                                if (iterA.hasNext()) {
-                                    nextA = iterA.next();
-                                    hasNext = true;
-                                } else {
-                                    nextA = valueForNoneA;
+                                if (!onGoing.isTrue()) {
+                                    return false;
                                 }
 
-                                if (iterB.hasNext()) {
-                                    nextB = iterB.next();
-                                    hasNext = true;
-                                } else {
-                                    nextB = valueForNoneB;
-                                }
+                                boolean found = false;
 
-                                if (!hasNext) {
+                                try {
+                                    if (iterA.hasNext()) {
+                                        nextA = iterA.next();
+                                        found = true;
+                                    } else {
+                                        nextA = valueForNoneA;
+                                    }
+
+                                    if (iterB.hasNext()) {
+                                        nextB = iterB.next();
+                                        found = true;
+                                    } else {
+                                        nextB = valueForNoneB;
+                                    }
+                                } catch (final Throwable e) { // NOSONAR
                                     onGoing.setFalse();
+                                    throw e;
                                 }
+
+                                if (!found) {
+                                    onGoing.setFalse();
+                                    return false;
+                                }
+
+                                hasNext = true;
                             }
                         }
 
@@ -31674,15 +35707,19 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                             throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                         }
 
+                        final A curA = nextA;
+                        final B curB = nextB;
+                        nextA = null;
+                        nextB = null;
                         hasNext = false;
-                        return zipFunction.apply(nextA, nextB);
+                        return zipFunction.apply(curA, curB);
                     }
                 };
 
                 iters.add(iter);
             }
 
-            return new IteratorStream<>(parallelConcatIterators(iters, iters.size(), false, asyncExecutor), false, null, null);
+            return parallelConcatIterators(iters, iters.size(), cancelUncompletedThreads, asyncExecutor);
         };
 
         //noinspection resource
@@ -31724,10 +35761,13 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param valueForNoneB the value to use if the second stream runs out of values
      * @param zipFunction the function to combine pairs of values from the streams.
      * @param maxThreadNumForZipFunction the max thread number for executing the zipFunction. Must be positive.
+     *            A value bigger than the maximum allowed thread number per operation (see {@link BaseStream#parallel(int)}) is
+     *            reduced to that maximum.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}, or if {@code maxThreadNumForZipFunction}
      *         is not positive.
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
+     *         (if {@code b} is the closed one, {@code a} is closed as well)
      * @see Stream#buffered()
      * @see Stream#buffered(int)
      */
@@ -31740,13 +35780,18 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     static <A, B, R> Stream<R> parallelZip(final Stream<? extends A> a, final Stream<? extends B> b, final A valueForNoneA, final B valueForNoneB,
             final BiFunction<? super A, ? super B, ? extends R> zipFunction, final int maxThreadNumForZipFunction, final AsyncExecutor asyncExecutor)
             throws IllegalArgumentException, IllegalStateException {
+        return parallelZip(a, b, valueForNoneA, valueForNoneB, zipFunction, maxThreadNumForZipFunction, false, asyncExecutor);
+    }
+
+    static <A, B, R> Stream<R> parallelZip(final Stream<? extends A> a, final Stream<? extends B> b, final A valueForNoneA, final B valueForNoneB,
+            final BiFunction<? super A, ? super B, ? extends R> zipFunction, final int maxThreadNumForZipFunction, final boolean cancelUncompletedThreads,
+            final AsyncExecutor asyncExecutor) throws IllegalArgumentException, IllegalStateException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
         // Validate before any source is opened, so an invalid thread count leaves the caller's streams open and usable.
         N.checkArgPositive(maxThreadNumForZipFunction, cs.maxThreadNumForZipFunction);
 
-        return closingOpenedSources(a, b, () -> iterate(a), () -> iterate(b),
-                (ia, ib) -> ((Stream<R>) parallelZip(ia, ib, valueForNoneA, valueForNoneB, zipFunction, maxThreadNumForZipFunction, asyncExecutor))
-                        .onClose(newCloseHandler(a, b)));
+        return closingOpenedSources(a, b, () -> iterate(a), () -> iterate(b), (ia, ib) -> ((Stream<R>) parallelZip(ia, ib, valueForNoneA, valueForNoneB,
+                zipFunction, maxThreadNumForZipFunction, cancelUncompletedThreads, asyncExecutor)).onClose(newCloseHandler(a, b)));
     }
 
     /**
@@ -31782,6 +35827,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param valueForNoneC the value to use if the third iterable runs out of values
      * @param zipFunction the function to combine triplets of values from the iterables.
      * @param maxThreadNumForZipFunction the max thread number for executing the zipFunction. Must be positive.
+     *            A value bigger than the maximum allowed thread number per operation (see {@link BaseStream#parallel(int)}) is
+     *            reduced to that maximum.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}, or if {@code maxThreadNumForZipFunction}
      *         is not positive.
@@ -31790,6 +35837,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             final A valueForNoneA, final B valueForNoneB, final C valueForNoneC, final TriFunction<? super A, ? super B, ? super C, ? extends R> zipFunction,
             final int maxThreadNumForZipFunction) throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
+        N.checkArgPositive(maxThreadNumForZipFunction, cs.maxThreadNumForZipFunction);
 
         return parallelZip(N.iterate(a), N.iterate(b), N.iterate(c), valueForNoneA, valueForNoneB, valueForNoneC, zipFunction, maxThreadNumForZipFunction);
     }
@@ -31828,6 +35876,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param valueForNoneC the value to use if the third iterator runs out of values
      * @param zipFunction the function to combine triplets of values from the iterators.
      * @param maxThreadNumForZipFunction the max thread number for executing the zipFunction. Must be positive.
+     *            A value bigger than the maximum allowed thread number per operation (see {@link BaseStream#parallel(int)}) is
+     *            reduced to that maximum.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}, or if {@code maxThreadNumForZipFunction}
      *         is not positive.
@@ -31841,6 +35891,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     static <A, B, C, R> Stream<R> parallelZip(final Iterator<? extends A> a, final Iterator<? extends B> b, final Iterator<? extends C> c,
             final A valueForNoneA, final B valueForNoneB, final C valueForNoneC, final TriFunction<? super A, ? super B, ? super C, ? extends R> zipFunction,
             final int maxThreadNumForZipFunction, final AsyncExecutor asyncExecutor) throws IllegalArgumentException {
+        return parallelZip(a, b, c, valueForNoneA, valueForNoneB, valueForNoneC, zipFunction, maxThreadNumForZipFunction, false, asyncExecutor);
+    }
+
+    static <A, B, C, R> Stream<R> parallelZip(final Iterator<? extends A> a, final Iterator<? extends B> b, final Iterator<? extends C> c,
+            final A valueForNoneA, final B valueForNoneB, final C valueForNoneC, final TriFunction<? super A, ? super B, ? super C, ? extends R> zipFunction,
+            final int maxThreadNumForZipFunction, final boolean cancelUncompletedThreads, final AsyncExecutor asyncExecutor) throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
         N.checkArgPositive(maxThreadNumForZipFunction, cs.maxThreadNumForZipFunction);
 
@@ -31867,30 +35923,44 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                     public boolean hasNext() {
                         if (!hasNext && onGoing.isTrue()) {
                             synchronized (iters) {
-                                if (iterA.hasNext()) {
-                                    nextA = iterA.next();
-                                    hasNext = true;
-                                } else {
-                                    nextA = valueForNoneA;
+                                if (!onGoing.isTrue()) {
+                                    return false;
                                 }
 
-                                if (iterB.hasNext()) {
-                                    nextB = iterB.next();
-                                    hasNext = true;
-                                } else {
-                                    nextB = valueForNoneB;
-                                }
+                                boolean found = false;
 
-                                if (iterC.hasNext()) {
-                                    nextC = iterC.next();
-                                    hasNext = true;
-                                } else {
-                                    nextC = valueForNoneC;
-                                }
+                                try {
+                                    if (iterA.hasNext()) {
+                                        nextA = iterA.next();
+                                        found = true;
+                                    } else {
+                                        nextA = valueForNoneA;
+                                    }
 
-                                if (!hasNext) {
+                                    if (iterB.hasNext()) {
+                                        nextB = iterB.next();
+                                        found = true;
+                                    } else {
+                                        nextB = valueForNoneB;
+                                    }
+
+                                    if (iterC.hasNext()) {
+                                        nextC = iterC.next();
+                                        found = true;
+                                    } else {
+                                        nextC = valueForNoneC;
+                                    }
+                                } catch (final Throwable e) { // NOSONAR
                                     onGoing.setFalse();
+                                    throw e;
                                 }
+
+                                if (!found) {
+                                    onGoing.setFalse();
+                                    return false;
+                                }
+
+                                hasNext = true;
                             }
                         }
 
@@ -31903,15 +35973,21 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                             throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                         }
 
+                        final A curA = nextA;
+                        final B curB = nextB;
+                        final C curC = nextC;
+                        nextA = null;
+                        nextB = null;
+                        nextC = null;
                         hasNext = false;
-                        return zipFunction.apply(nextA, nextB, nextC);
+                        return zipFunction.apply(curA, curB, curC);
                     }
                 };
 
                 iters.add(iter);
             }
 
-            return new IteratorStream<>(parallelConcatIterators(iters, iters.size(), false, asyncExecutor), false, null, null);
+            return parallelConcatIterators(iters, iters.size(), cancelUncompletedThreads, asyncExecutor);
         };
 
         //noinspection resource
@@ -31958,10 +36034,13 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param valueForNoneC the value to use if the third stream runs out of values
      * @param zipFunction the function to combine triplets of values from the streams.
      * @param maxThreadNumForZipFunction the max thread number for executing the zipFunction. Must be positive.
+     *            A value bigger than the maximum allowed thread number per operation (see {@link BaseStream#parallel(int)}) is
+     *            reduced to that maximum.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}, or if {@code maxThreadNumForZipFunction}
      *         is not positive.
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
+     *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      * @see Stream#buffered()
      * @see Stream#buffered(int)
      */
@@ -31974,13 +36053,20 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     static <A, B, C, R> Stream<R> parallelZip(final Stream<? extends A> a, final Stream<? extends B> b, final Stream<? extends C> c, final A valueForNoneA,
             final B valueForNoneB, final C valueForNoneC, final TriFunction<? super A, ? super B, ? super C, ? extends R> zipFunction,
             final int maxThreadNumForZipFunction, final AsyncExecutor asyncExecutor) throws IllegalArgumentException, IllegalStateException {
+        return parallelZip(a, b, c, valueForNoneA, valueForNoneB, valueForNoneC, zipFunction, maxThreadNumForZipFunction, false, asyncExecutor);
+    }
+
+    static <A, B, C, R> Stream<R> parallelZip(final Stream<? extends A> a, final Stream<? extends B> b, final Stream<? extends C> c, final A valueForNoneA,
+            final B valueForNoneB, final C valueForNoneC, final TriFunction<? super A, ? super B, ? super C, ? extends R> zipFunction,
+            final int maxThreadNumForZipFunction, final boolean cancelUncompletedThreads, final AsyncExecutor asyncExecutor)
+            throws IllegalArgumentException, IllegalStateException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
         // Validate before any source is opened, so an invalid thread count leaves the caller's streams open and usable.
         N.checkArgPositive(maxThreadNumForZipFunction, cs.maxThreadNumForZipFunction);
 
         return closingOpenedSources(a, b, c, () -> iterate(a), () -> iterate(b), () -> iterate(c),
                 (ia, ib, ic) -> ((Stream<R>) parallelZip(ia, ib, ic, valueForNoneA, valueForNoneB, valueForNoneC, zipFunction, maxThreadNumForZipFunction,
-                        asyncExecutor)).onClose(newCloseHandler(Array.asList(a, b, c))));
+                        cancelUncompletedThreads, asyncExecutor)).onClose(newCloseHandler(Array.asList(a, b, c))));
     }
 
     /**
@@ -32014,13 +36100,17 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * @param <T> the type of the elements in the streams
      * @param <R> the type of the result
-     * @param streams the collection of streams. Can be {@code null} or empty (returns an empty stream).
+     * @param streams the collection of streams. Can be {@code null} or empty (returns an empty stream), and {@code null} streams are
+     *            treated as empty.
      * @param zipFunction the function to combine lists of values from the streams.
      * @param maxThreadNumForZipFunction the max thread number for executing the zipFunction. Must be positive.
+     *            A value bigger than the maximum allowed thread number per operation (see {@link BaseStream#parallel(int)}) is
+     *            reduced to that maximum.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}, or if {@code maxThreadNumForZipFunction}
      *         is not positive.
      * @throws IllegalStateException if any stream in {@code streams} is already closed
+     *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
      * @see Stream#buffered()
      * @see Stream#buffered(int)
      */
@@ -32049,7 +36139,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * The size of valuesForNone must match the size of the streams collection.
      * For better performance with large streams, consider using buffered() on the input streams.
      * The returned stream will automatically close all input streams when it is closed.
-     * The collection's membership and encounter order are snapshotted when this method is called.
+     * The collection's membership and encounter order, and the contents of {@code valuesForNone}, are snapshotted
+     * when this method is called.
      *
      * <p><b>Closing:</b> closing the returned stream does not wait for the worker threads. An input stream's close
      * handlers may run while a worker is still inside that stream's {@code hasNext()}/{@code next()}, and whatever
@@ -32076,14 +36167,18 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * @param <T> the type of the elements in the streams
      * @param <R> the type of the result
-     * @param streams the collection of streams; {@code null} is treated as empty, in which case {@code valuesForNone} must also be empty
+     * @param streams the collection of streams; {@code null} is treated as empty, in which case {@code valuesForNone} must also be empty.
+     *            {@code null} streams are treated as empty.
      * @param valuesForNone the values to use if any stream runs out of values. Size must match streams size.
      * @param zipFunction the function to combine lists of values from the streams.
      * @param maxThreadNumForZipFunction the max thread number for executing the zipFunction. Must be positive.
+     *            A value bigger than the maximum allowed thread number per operation (see {@link BaseStream#parallel(int)}) is
+     *            reduced to that maximum.
      * @return a stream of combined values
      * @throws IllegalArgumentException if the size of {@code valuesForNone} doesn't match the size of {@code streams}, or if
      *         {@code zipFunction} is {@code null}, or if {@code maxThreadNumForZipFunction} is not positive.
      * @throws IllegalStateException if any stream in {@code streams} is already closed
+     *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
      * @see Stream#buffered()
      * @see Stream#buffered(int)
      */
@@ -32135,9 +36230,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * @param <T> the type of the elements in the iterables
      * @param <R> the type of the result
-     * @param iterables the collection of iterables. Can be {@code null} or empty (returns an empty stream).
+     * @param iterables the collection of iterables. Can be {@code null} or empty (returns an empty stream), and {@code null} iterables
+     *            are treated as empty.
      * @param zipFunction the function to combine lists of values from the iterables.
      * @param maxThreadNumForZipFunction the max thread number for executing the zipFunction. Must be positive.
+     *            A value bigger than the maximum allowed thread number per operation (see {@link BaseStream#parallel(int)}) is
+     *            reduced to that maximum.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}, or if {@code maxThreadNumForZipFunction}
      *         is not positive.
@@ -32146,6 +36244,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     public static <T, R> Stream<R> parallelZipIterables(final Collection<? extends Iterable<? extends T>> iterables,
             final Function<? super List<T>, ? extends R> zipFunction, final int maxThreadNumForZipFunction) throws IllegalArgumentException {
         N.checkArgNotNull(zipFunction, cs.zipFunction);
+        N.checkArgPositive(maxThreadNumForZipFunction, cs.maxThreadNumForZipFunction);
 
         return parallelZipIterators(N.iterateEach(iterables), zipFunction, maxThreadNumForZipFunction);
     }
@@ -32161,6 +36260,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * (or use the sequential {@code zip(...)}) if the original positional order must be preserved.
      * The resulting stream will have a length equal to the longest of the input iterables.
      * The size of valuesForNone must match the size of the iterables collection.
+     * An iterator is obtained from each iterable, and the contents of {@code valuesForNone} are snapshotted, when this
+     * method is called.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -32177,18 +36278,28 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *
      * @param <T> the type of the elements in the iterables
      * @param <R> the type of the result
-     * @param iterables the collection of iterables; {@code null} is treated as empty, in which case {@code valuesForNone} must also be empty
+     * @param iterables the collection of iterables; {@code null} is treated as empty, in which case {@code valuesForNone} must also be empty.
+     *            {@code null} iterables are treated as empty.
      * @param valuesForNone the values to use if any iterable runs out of values. Size must match iterables size.
      * @param zipFunction the function to combine lists of values from the iterables.
      * @param maxThreadNumForZipFunction the max thread number for executing the zipFunction. Must be positive.
+     *            A value bigger than the maximum allowed thread number per operation (see {@link BaseStream#parallel(int)}) is
+     *            reduced to that maximum.
      * @return a stream of combined values
-     * @throws IllegalArgumentException if {@code zipFunction} is {@code null}, or if the size of {@code valuesForNone}
-     *         doesn't match the size of {@code iterables}, or if {@code maxThreadNumForZipFunction} is not positive.
+     * @throws IllegalArgumentException if the size of {@code valuesForNone} doesn't match the size of {@code iterables}, or if
+     *         {@code zipFunction} is {@code null}, or if {@code maxThreadNumForZipFunction} is not positive.
      * @see N#iterateEach(Collection)
      */
     public static <T, R> Stream<R> parallelZipIterables(final Collection<? extends Iterable<? extends T>> iterables, final List<? extends T> valuesForNone,
             final Function<? super List<T>, ? extends R> zipFunction, final int maxThreadNumForZipFunction) throws IllegalArgumentException {
+        // No copies here: parallelZipIterators snapshots the iterators and valuesForNone, and the inputs must not
+        // change during this call. The checks run in the order of parallelZipIterators and parallelZip(Collection, List, Function, int).
+        if (N.size(iterables) != N.size(valuesForNone)) {
+            throw new IllegalArgumentException("The size of 'valuesForNone' must match the size of the input collection");
+        }
+
         N.checkArgNotNull(zipFunction, cs.zipFunction);
+        N.checkArgPositive(maxThreadNumForZipFunction, cs.maxThreadNumForZipFunction);
 
         return parallelZipIterators(N.iterateEach(iterables), valuesForNone, zipFunction, maxThreadNumForZipFunction);
     }
@@ -32226,6 +36337,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *            and {@code null} iterators are treated as empty.
      * @param zipFunction the function to combine lists of values from the iterators.
      * @param maxThreadNumForZipFunction the maximum number of threads for executing the zipFunction. Must be positive.
+     *            A value bigger than the maximum allowed thread number per operation (see {@link BaseStream#parallel(int)}) is
+     *            reduced to that maximum.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}, or if {@code maxThreadNumForZipFunction}
      *         is not positive.
@@ -32238,13 +36351,13 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
         if (N.isEmpty(iterators)) {
             return Stream.empty();
-        } else if (maxThreadNumForZipFunction == 1) {
+        }
+
+        if (maxThreadNumForZipFunction == 1) {
             return zipIterators(iterators, zipFunction);
         }
 
-        // Snapshot the collection now, like zipIterators and parallelMergeIterators do. Reading it lazily inside the
-        // supplier let a later clear() turn this into an infinite stream (no source => never exhausted) and let a
-        // later add() change the tuples.
+        // toArray is the only snapshot needed: the collection must not change during this call.
         final int len = iterators.size();
         final Iterator<? extends T>[] iterArray = iterators.toArray(new Iterator[len]);
 
@@ -32268,21 +36381,33 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                     public boolean hasNext() {
                         if (!hasNext && onGoing.isTrue()) {
                             synchronized (iters) {
-                                // Check every source before advancing any of them. Otherwise, when a later
-                                // source is exhausted, elements already pulled from earlier sources are lost.
-                                for (int i = 0; i < len; i++) {
-                                    if (!iterArray[i].hasNext()) {
-                                        onGoing.setFalse();
-                                        return false;
+                                if (!onGoing.isTrue()) {
+                                    return false;
+                                }
+
+                                final Object[] tuple;
+
+                                try {
+                                    // Check every source before advancing any of them. Otherwise, when a later
+                                    // source is exhausted, elements already pulled from earlier sources are lost.
+                                    for (int i = 0; i < len; i++) {
+                                        if (!iterArray[i].hasNext()) {
+                                            onGoing.setFalse();
+                                            return false;
+                                        }
                                     }
+
+                                    tuple = new Object[len];
+
+                                    for (int i = 0; i < len; i++) {
+                                        tuple[i] = iterArray[i].next();
+                                    }
+                                } catch (final Throwable e) { // NOSONAR
+                                    onGoing.setFalse();
+                                    throw e;
                                 }
 
-                                next = new Object[len];
-
-                                for (int i = 0; i < len; i++) {
-                                    next[i] = iterArray[i].next();
-                                }
-
+                                next = tuple;
                                 hasNext = true;
                             }
                         }
@@ -32296,15 +36421,17 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                             throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                         }
 
+                        final Object[] cur = next;
+                        next = null;
                         hasNext = false;
-                        return zipFunction.apply(Arrays.asList((T[]) next));
+                        return zipFunction.apply(Arrays.asList((T[]) cur));
                     }
                 };
 
                 iters.add(iter);
             }
 
-            return new IteratorStream<>(parallelConcatIterators(iters, iters.size(), false, DEFAULT_ASYNC_EXECUTOR), false, null, null);
+            return parallelConcatIterators(iters, iters.size(), false, DEFAULT_ASYNC_EXECUTOR);
         };
 
         //noinspection resource
@@ -32346,6 +36473,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param valuesForNone the default values to use when an iterator runs out of values. Must have same size as iterators.
      * @param zipFunction the function to combine lists of values from the iterators.
      * @param maxThreadNumForZipFunction the maximum number of threads for executing the zipFunction. Must be positive.
+     *            A value bigger than the maximum allowed thread number per operation (see {@link BaseStream#parallel(int)}) is
+     *            reduced to that maximum.
      * @return a stream of combined values
      * @throws IllegalArgumentException if the size of {@code valuesForNone} doesn't match the size of {@code iterators}, or if
      *         {@code zipFunction} is {@code null}, or if {@code maxThreadNumForZipFunction} is not positive.
@@ -32353,30 +36482,28 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      */
     public static <T, R> Stream<R> parallelZipIterators(final Collection<? extends Iterator<? extends T>> iterators, final List<? extends T> valuesForNone,
             final Function<? super List<T>, ? extends R> zipFunction, final int maxThreadNumForZipFunction) throws IllegalArgumentException {
-        if (N.size(iterators) != N.size(valuesForNone)) {
+        if (maxThreadNumForZipFunction == 1) {
+            // zipIterators runs the same checks in the same order and takes its own snapshots.
+            return zipIterators(iterators, valuesForNone, zipFunction);
+        }
+
+        // Snapshot valuesForNone: the returned stream reads the defaults lazily.
+        final Object[] defaults = valuesForNone == null ? N.EMPTY_OBJECT_ARRAY : valuesForNone.toArray();
+        final int len = N.size(iterators);
+
+        if (len != defaults.length) {
             throw new IllegalArgumentException("The size of 'valuesForNone' must match the size of the input collection");
         }
 
         N.checkArgNotNull(zipFunction, cs.zipFunction);
         N.checkArgPositive(maxThreadNumForZipFunction, cs.maxThreadNumForZipFunction);
 
-        if (N.isEmpty(iterators)) {
+        if (len == 0) {
             return Stream.empty();
-        } else if (maxThreadNumForZipFunction == 1) {
-            return zipIterators(iterators, valuesForNone, zipFunction);
         }
 
-        // Snapshot the collection and the defaults now (their sizes were checked now): reading them lazily inside the
-        // supplier let a later clear()/add() change the tuples or make valuesForNone.get(i) fail.
-        final int len = iterators.size();
+        // toArray is the only snapshot of the iterators needed: the collection must not change during this call.
         final Iterator<? extends T>[] iterArray = iterators.toArray(new Iterator[len]);
-        final Object[] defaults = valuesForNone.toArray();
-
-        for (int i = 0; i < len; i++) {
-            if (iterArray[i] == null) {
-                iterArray[i] = ObjIterator.empty();
-            }
-        }
 
         final Supplier<Stream<R>> supplier = () -> {
             final int maxThreadNum = checkMaxThreadNum(maxThreadNumForZipFunction, DEFAULT_ASYNC_EXECUTOR);
@@ -32392,20 +36519,39 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                     public boolean hasNext() {
                         if (!hasNext && onGoing.isTrue()) {
                             synchronized (iters) {
-                                next = new Object[len];
+                                if (!onGoing.isTrue()) {
+                                    return false;
+                                }
 
-                                for (int i = 0; i < len; i++) {
-                                    if (iterArray[i].hasNext()) {
-                                        next[i] = iterArray[i].next();
-                                        hasNext = true;
-                                    } else {
-                                        next[i] = defaults[i];
+                                final Object[] tuple = new Object[len];
+                                boolean found = false;
+
+                                try {
+                                    for (int i = 0; i < len; i++) {
+                                        if (iterArray[i] != null) {
+                                            if (iterArray[i].hasNext()) {
+                                                tuple[i] = iterArray[i].next();
+                                                found = true;
+                                            } else {
+                                                iterArray[i] = null;
+                                                tuple[i] = defaults[i];
+                                            }
+                                        } else {
+                                            tuple[i] = defaults[i];
+                                        }
                                     }
+                                } catch (final Throwable e) { // NOSONAR
+                                    onGoing.setFalse();
+                                    throw e;
                                 }
 
-                                if (!hasNext) {
+                                if (!found) {
                                     onGoing.setFalse();
+                                    return false;
                                 }
+
+                                next = tuple;
+                                hasNext = true;
                             }
                         }
 
@@ -32418,15 +36564,17 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                             throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                         }
 
+                        final Object[] cur = next;
+                        next = null;
                         hasNext = false;
-                        return zipFunction.apply(Arrays.asList((T[]) next));
+                        return zipFunction.apply(Arrays.asList((T[]) cur));
                     }
                 };
 
                 iters.add(iter);
             }
 
-            return new IteratorStream<>(parallelConcatIterators(iters, iters.size(), false, DEFAULT_ASYNC_EXECUTOR), false, null, null);
+            return parallelConcatIterators(iters, iters.size(), false, DEFAULT_ASYNC_EXECUTOR);
         };
 
         //noinspection resource
@@ -32455,6 +36603,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *                     Returns TAKE_FIRST to select from the first array, TAKE_SECOND for the second.
      * @return a stream containing the merged elements from the two arrays
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see N#merge(Object[], Object[], BiFunction)
      */
     public static <T> Stream<T> merge(final T[] a, final T[] b, final BiFunction<? super T, ? super T, MergeResult> nextSelector)
@@ -32481,16 +36630,50 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             @Override
             public T next() throws NoSuchElementException {
                 if (cursorA < lenA) {
-                    if ((cursorB >= lenB) || (nextSelector.apply(a[cursorA], b[cursorB]) == MergeResult.TAKE_FIRST)) {
+                    if (cursorB >= lenB) {
                         return a[cursorA++];
+                    }
+
+                    final T headA = a[cursorA];
+                    final T headB = b[cursorB];
+
+                    if (N.requireNonNull(nextSelector.apply(headA, headB), "nextSelector returned null") == MergeResult.TAKE_FIRST) {
+                        if (cursorA < lenA) {
+                            cursorA++;
+                        }
+                        return headA;
                     } else {
-                        return b[cursorB++];
+                        if (cursorB < lenB) {
+                            cursorB++;
+                        }
+                        return headB;
                     }
                 } else if (cursorB < lenB) {
                     return b[cursorB++];
                 } else {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+            }
+
+            // deep review 2026-11-27 G06: the remaining size is known, so presize the list instead of growing it element by
+            // element (as the primitive merge(xxx[], xxx[], ..) do); toArray() and the stream's toArray()/toList() use this.
+            // The same hasNext()/next() calls are made, so a selector that consumes this iterator re-entrantly still ends
+            // the walk early.
+            @Override
+            public List<T> toList() {
+                final long remaining = (long) (lenA - cursorA) + (lenB - cursorB);
+
+                if (remaining <= 0 || remaining > Integer.MAX_VALUE - 8) {
+                    return super.toList();
+                }
+
+                final List<T> result = new ArrayList<>((int) remaining);
+
+                while (hasNext()) {
+                    result.add(next());
+                }
+
+                return result;
             }
         });
     }
@@ -32518,6 +36701,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param nextSelector a function that determines which element to select next.
      * @return a stream containing the merged elements from the three arrays
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see N#merge(Object[], Object[], BiFunction)
      */
     public static <T> Stream<T> merge(final T[] a, final T[] b, final T[] c, final BiFunction<? super T, ? super T, MergeResult> nextSelector)
@@ -32525,7 +36709,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         N.checkArgNotNull(nextSelector, cs.nextSelector);
 
         //noinspection resource
-        return merge(merge(a, b, nextSelector).iteratorEx(), N.iterate(c), nextSelector);
+        return merge(merge(a, b, nextSelector).iteratorEx(), ObjIteratorEx.of(c), nextSelector);
     }
 
     /**
@@ -32549,6 +36733,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param nextSelector a function that determines which element to select next.
      * @return a stream containing the merged elements from the two iterables
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see N#merge(Iterable, Iterable, BiFunction)
      */
     public static <T> Stream<T> merge(final Iterable<? extends T> a, final Iterable<? extends T> b,
@@ -32581,6 +36766,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param nextSelector a function that determines which element to select next.
      * @return a stream containing the merged elements from the three iterables
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see N#merge(Iterable, Iterable, BiFunction)
      */
     public static <T> Stream<T> merge(final Iterable<? extends T> a, final Iterable<? extends T> b, final Iterable<? extends T> c,
@@ -32611,40 +36797,78 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param nextSelector a function that determines which element to select next.
      * @return a stream containing the merged elements from the two iterators
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see N#merge(Iterable, Iterable, BiFunction)
      */
     public static <T> Stream<T> merge(final Iterator<? extends T> a, final Iterator<? extends T> b,
             final BiFunction<? super T, ? super T, MergeResult> nextSelector) throws IllegalArgumentException {
         N.checkArgNotNull(nextSelector, cs.nextSelector);
 
-        return new IteratorStream<>(new ObjIteratorEx<>() {
-            private final Iterator<T> iterA = a == null ? ObjIterator.<T> empty() : (Iterator<T>) a;
-            private final Iterator<T> iterB = b == null ? ObjIterator.<T> empty() : (Iterator<T>) b;
+        // A local class (as in the primitive merges) avoids capturing a/b in synthetic final fields, so an exhausted
+        // input is latched to null: a k-way merge prunes finished subtrees in O(1) and they become collectable.
+        final class MergeIterator extends ObjIteratorEx<T> {
+            private Iterator<T> iterA;
+            private Iterator<T> iterB;
 
             private T nextA = null;
             private T nextB = null;
             private boolean hasNextA = false;
             private boolean hasNextB = false;
 
+            MergeIterator(final Iterator<T> iterA, final Iterator<T> iterB) {
+                this.iterA = iterA;
+                this.iterB = iterB;
+            }
+
             @Override
             public boolean hasNext() {
-                return hasNextA || hasNextB || iterA.hasNext() || iterB.hasNext();
+                // A buffered head already proves availability.
+                if (hasNextA || hasNextB) {
+                    return true;
+                }
+
+                if (iterA != null) {
+                    if (iterA.hasNext()) {
+                        return true;
+                    }
+
+                    iterA = null;
+                }
+
+                if (iterB != null) {
+                    if (iterB.hasNext()) {
+                        return true;
+                    }
+
+                    iterB = null;
+                }
+
+                return false;
             }
 
             @Override
             public T next() throws NoSuchElementException {
                 // Peek both heads before calling the selector so a throwing selector retries the same values.
-                if (!hasNextA && iterA.hasNext()) {
-                    nextA = iterA.next();
-                    hasNextA = true;
+                if (!hasNextA && iterA != null) {
+                    if (iterA.hasNext()) {
+                        nextA = iterA.next();
+                        hasNextA = true;
+                    } else {
+                        iterA = null;
+                    }
                 }
-                if (!hasNextB && iterB.hasNext()) {
-                    nextB = iterB.next();
-                    hasNextB = true;
+
+                if (!hasNextB && iterB != null) {
+                    if (iterB.hasNext()) {
+                        nextB = iterB.next();
+                        hasNextB = true;
+                    } else {
+                        iterB = null;
+                    }
                 }
 
                 if (hasNextA && hasNextB) {
-                    if (nextSelector.apply(nextA, nextB) == MergeResult.TAKE_FIRST) {
+                    if (N.requireNonNull(nextSelector.apply(nextA, nextB), "nextSelector returned null") == MergeResult.TAKE_FIRST) {
                         hasNextA = false;
                         final T result = nextA;
                         nextA = null;
@@ -32669,7 +36893,9 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
             }
-        });
+        }
+
+        return new IteratorStream<>(new MergeIterator((Iterator<T>) a, (Iterator<T>) b));
     }
 
     /**
@@ -32695,6 +36921,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @param nextSelector a function that determines which element to select next.
      * @return a stream containing the merged elements from the three iterators
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see N#merge(Iterable, Iterable, BiFunction)
      */
     public static <T> Stream<T> merge(final Iterator<? extends T> a, final Iterator<? extends T> b, final Iterator<? extends T> c,
@@ -32728,6 +36955,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream containing the merged elements from the two streams
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
+     *         (if {@code b} is the closed one, {@code a} is closed as well)
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      */
     public static <T> Stream<T> merge(final Stream<? extends T> a, final Stream<? extends T> b,
             final BiFunction<? super T, ? super T, MergeResult> nextSelector) throws IllegalArgumentException, IllegalStateException {
@@ -32761,6 +36990,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream containing the merged elements from the three streams
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
+     *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      */
     public static <T> Stream<T> merge(final Stream<? extends T> a, final Stream<? extends T> b, final Stream<? extends T> c,
             final BiFunction<? super T, ? super T, MergeResult> nextSelector) throws IllegalArgumentException, IllegalStateException {
@@ -32804,6 +37035,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @return a stream containing the merged elements from all streams in the collection
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
      * @throws IllegalStateException if {@code streams} contains more than one stream and any of them is already closed
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      */
     public static <T> Stream<T> merge(final Collection<? extends Stream<? extends T>> streams, final BiFunction<? super T, ? super T, MergeResult> nextSelector)
             throws IllegalArgumentException, IllegalStateException {
@@ -32811,12 +37043,28 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
         if (N.isEmpty(streams)) {
             return empty();
-        } else if (streams.size() == 1) {
-            final Stream<? extends T> source = streams.iterator().next();
+        }
+
+        // The pairs are taken straight from the collection's iterator - no up-front copy: the collection must not
+        // change during this call.
+        Iterator<? extends Stream<? extends T>> iter = streams.iterator();
+        int size = streams.size();
+
+        if (size == 1) {
+            final Stream<? extends T> source = iter.next();
             return source == null ? empty() : (Stream<T>) source;
-        } else if (streams.size() == 2) {
-            final Iterator<? extends Stream<? extends T>> iter = streams.iterator();
-            return merge(iter.next(), iter.next(), nextSelector);
+        } else if (size == 2) {
+            final Stream<? extends T> a = iter.next();
+            final Stream<? extends T> b;
+
+            try {
+                b = iter.next();
+            } catch (final RuntimeException | Error e) {
+                closeOpenedSource(a, e);
+                throw e;
+            }
+
+            return merge(a, b, nextSelector);
         }
 
         // Merge adjacent pairs level by level - a balanced tree - instead of folding left. The left fold
@@ -32826,25 +37074,34 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         // Merging adjacent runs keeps elements that a TAKE_FIRST-on-ties selector treats as equal in source order,
         // so for such a selector the result is exactly the left fold's (the same argument as parallelMerge's
         // AdjacentPairMerger).
-        List<Stream<? extends T>> level = new ArrayList<>(streams);
-        final List<Stream<T>> created = new ArrayList<>(level.size() - 1);
+        final List<Stream<T>> created = new ArrayList<>(size - 1);
 
         try {
-            while (level.size() > 1) {
-                final int size = level.size();
+            while (size > 1) {
                 final List<Stream<? extends T>> nextLevel = new ArrayList<>((size + 1) / 2);
 
                 for (int i = 0; i + 1 < size; i += 2) {
-                    final Stream<T> merged = merge(level.get(i), level.get(i + 1), nextSelector);
+                    final Stream<? extends T> a = iter.next();
+                    final Stream<? extends T> b;
+
+                    try {
+                        b = iter.next();
+                    } catch (final RuntimeException | Error e) {
+                        closeOpenedSource(a, e);
+                        throw e;
+                    }
+
+                    final Stream<T> merged = merge(a, b, nextSelector);
                     created.add(merged);
                     nextLevel.add(merged);
                 }
 
                 if (size % 2 == 1) {
-                    nextLevel.add(level.get(size - 1));
+                    nextLevel.add(iter.next());
                 }
 
-                level = nextLevel;
+                iter = nextLevel.iterator();
+                size = nextLevel.size();
             }
         } catch (final RuntimeException | Error e) {
             // As in each pairwise merge, close only what has been opened: every merge created so far (which closes
@@ -32856,7 +37113,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             throw e;
         }
 
-        return (Stream<T>) level.get(0);
+        return (Stream<T>) iter.next();
     }
 
     /**
@@ -32879,10 +37136,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <T> the type of the elements in the iterables
-     * @param iterables the collection of iterables to be merged. Each iterable should be ordered. Can be {@code null} or empty.
+     * @param iterables the collection of iterables to be merged. Each iterable should be ordered. Can be {@code null} or empty, and
+     *            {@code null} iterables are treated as empty.
      * @param nextSelector a function that determines which element to select next.
      * @return a stream containing the merged elements from all iterables in the collection
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      */
     public static <T> Stream<T> mergeIterables(final Collection<? extends Iterable<? extends T>> iterables,
             final BiFunction<? super T, ? super T, MergeResult> nextSelector) throws IllegalArgumentException {
@@ -32917,10 +37176,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <T> the type of the elements in the iterators
-     * @param iterators the collection of iterators to be merged. Each iterator should be ordered. Can be {@code null} or empty.
+     * @param iterators the collection of iterators to be merged. Each iterator should be ordered. Can be {@code null} or empty, and
+     *            {@code null} iterators are treated as empty.
      * @param nextSelector a function that determines which element to select next.
      * @return a stream containing the merged elements from all iterators in the collection
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      */
     public static <T> Stream<T> mergeIterators(final Collection<? extends Iterator<? extends T>> iterators,
             final BiFunction<? super T, ? super T, MergeResult> nextSelector) throws IllegalArgumentException {
@@ -32928,39 +37189,43 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
 
         if (N.isEmpty(iterators)) {
             return empty();
-        } else if (iterators.size() == 1) {
-            return of(iterators.iterator().next());
-        } else if (iterators.size() == 2) {
-            final Iterator<? extends Iterator<? extends T>> iter = iterators.iterator();
+        }
+
+        // The pairs are taken straight from the collection's iterator - no up-front copy: the collection must not
+        // change during this call.
+        Iterator<? extends Iterator<? extends T>> iter = iterators.iterator();
+        int size = iterators.size();
+
+        if (size == 1) {
+            return of(iter.next());
+        } else if (size == 2) {
             return merge(iter.next(), iter.next(), nextSelector);
         }
 
         // Balanced tree of adjacent pairs instead of a left fold - see merge(Collection, BiFunction): O(log k) depth
         // and selector calls per element instead of O(k), the same result for a TAKE_FIRST-on-ties selector.
-        List<Iterator<? extends T>> level = new ArrayList<>(iterators);
-
-        while (level.size() > 2) {
-            final int size = level.size();
+        while (size > 2) {
             final List<Iterator<? extends T>> nextLevel = new ArrayList<>((size + 1) / 2);
 
             for (int i = 0; i + 1 < size; i += 2) {
-                nextLevel.add(merge(level.get(i), level.get(i + 1), nextSelector).iteratorEx());
+                nextLevel.add(merge(iter.next(), iter.next(), nextSelector).iteratorEx());
             }
 
             if (size % 2 == 1) {
-                nextLevel.add(level.get(size - 1));
+                nextLevel.add(iter.next());
             }
 
-            level = nextLevel;
+            iter = nextLevel.iterator();
+            size = nextLevel.size();
         }
 
-        return merge(level.get(0), level.get(1), nextSelector);
+        return merge(iter.next(), iter.next(), nextSelector);
     }
 
     /**
      * Merges a collection of streams into a single stream in parallel using the default maximum thread number.
      * For more than three sources and more than one worker, traversal first materializes
-     * intermediate pairwise merges in arrays, until only two or three sources remain to merge lazily.
+     * intermediate pairwise merges in arrays, until only three sources remain to merge lazily.
      * A single worker uses the sequential merge; smaller source collections do not need those arrays.
      * The pairwise merges combine <i>adjacent</i> sources by position, in rounds, so the result never depends on
      * thread timing: for a {@code nextSelector} that returns {@code TAKE_FIRST} on ties, elements it treats as equal
@@ -32971,6 +37236,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * elements materialized in intermediate arrays. Consider using {@link #merge(Collection, BiFunction)}
      * for incremental element consumption.
      * The returned stream will automatically close all input streams when it is closed.
+     * With more than three streams and more than one worker, an input stream that is already closed is detected only when
+     * the returned stream is traversed: the traversal fails with {@code IllegalStateException} and every input stream is closed.
      * The collection's membership and encounter order are snapshotted when this method is called.
      *
      * <p><b>Usage Examples:</b></p>
@@ -32992,6 +37259,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
      * @throws IllegalStateException if {@code streams} contains two or three streams (or more than one stream when the default maximum thread
      *         number is 1) and any of them is already closed
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see #merge(Collection, BiFunction)
      * @see #parallelMerge(Collection, BiFunction, int)
      */
@@ -33005,7 +37273,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     /**
      * Merges a collection of streams into a single stream in parallel with the specified maximum thread number.
      * For more than three sources and more than one worker, traversal first materializes
-     * intermediate pairwise merges in arrays, until only two or three sources remain to merge lazily.
+     * intermediate pairwise merges in arrays, until only three sources remain to merge lazily.
      * A single worker uses the sequential merge; smaller source collections do not need those arrays.
      * The pairwise merges combine <i>adjacent</i> sources by position, in rounds, so the result never depends on
      * thread timing: for a {@code nextSelector} that returns {@code TAKE_FIRST} on ties, elements it treats as equal
@@ -33016,6 +37284,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * elements materialized in intermediate arrays. Consider using {@link #merge(Collection, BiFunction)}
      * for incremental element consumption.
      * The returned stream will automatically close all input streams when it is closed.
+     * With more than three streams and more than one worker, an input stream that is already closed is detected only when
+     * the returned stream is traversed: the traversal fails with {@code IllegalStateException} and every input stream is closed.
      * The collection's membership and encounter order are snapshotted when this method is called.
      *
      * <p><b>Usage Examples:</b></p>
@@ -33034,18 +37304,21 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      *            and {@code null} elements are treated as empty streams.
      * @param nextSelector a function that determines which element to select next.
      * @param maxThreadNum the maximum number of threads for the parallel merge. Must be positive.
+     *            A value bigger than the maximum allowed thread number per operation (see {@link BaseStream#parallel(int)}) is
+     *            reduced to that maximum.
      * @return a stream containing the merged elements from all streams in the collection
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}, or if {@code maxThreadNum} is not
      *         positive.
      * @throws IllegalStateException if {@code streams} contains two or three streams (or more than one stream when {@code maxThreadNum} is 1)
      *         and any of them is already closed
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see #merge(Collection, BiFunction)
      */
     public static <T> Stream<T> parallelMerge(final Collection<? extends Stream<? extends T>> streams,
             final BiFunction<? super T, ? super T, MergeResult> nextSelector, final int maxThreadNum) throws IllegalArgumentException, IllegalStateException {
         N.checkArgNotNull(nextSelector, cs.nextSelector);
 
-        N.checkArgument(maxThreadNum > 0, "'maxThreadNum' must not be less than 1");
+        N.checkArgPositive(maxThreadNum, cs.maxThreadNum);
 
         final List<? extends Stream<? extends T>> sources = N.isEmpty(streams) ? new ArrayList<>(0) : new ArrayList<>(streams);
 
@@ -33054,50 +37327,44 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         } else if (sources.isEmpty()) {
             return empty();
         } else if (sources.size() == 1) {
-            final Stream<? extends T> source = sources.iterator().next();
+            final Stream<? extends T> source = sources.get(0);
             return source == null ? empty() : (Stream<T>) source;
         } else if (sources.size() == 2) {
-            final Iterator<? extends Stream<? extends T>> iter = sources.iterator();
-            return merge(iter.next(), iter.next(), nextSelector);
+            return merge(sources.get(0), sources.get(1), nextSelector);
         } else if (sources.size() == 3) {
-            final Iterator<? extends Stream<? extends T>> iter2 = sources.iterator();
             //noinspection resource
-            return merge(merge(iter2.next(), iter2.next(), nextSelector).buffered(), iter2.next(), nextSelector);
+            return merge(merge(sources.get(0), sources.get(1), nextSelector).buffered(), sources.get(2), nextSelector);
         }
 
         final Supplier<Stream<T>> supplier = () -> {
-            final Holder<Throwable> eHolder = new Holder<>();
-            final AdjacentPairMerger<Stream<T>> pairMerger = new AdjacentPairMerger<>((List<Stream<T>>) sources,
-                    (a, b) -> Stream.of((T[]) merge(a, b, nextSelector).toArray()), eHolder);
-            final int threadNum = N.min(maxThreadNum, pairMerger.pairCountOfFirstRound());
-            final List<ContinuableFuture<Void>> futureList = new ArrayList<>(threadNum);
+            // Keep materialized intermediate runs as Object[] so rounds >= 2 merge exact-sized arrays directly.
+            final AdjacentPairMerger<Object> pairMerger = new AdjacentPairMerger<>((List<Object>) (List<?>) sources, (a, b) -> {
+                if (a instanceof Object[] arrA && b instanceof Object[] arrB) {
+                    return mergeArrays(arrA, arrB, nextSelector);
+                }
 
-            AsyncExecutor asyncExecutorToUse = checkAsyncExecutor(DEFAULT_ASYNC_EXECUTOR, threadNum);
+                final Stream<T> sa = a instanceof Object[] arrA ? Stream.of((T[]) arrA) : (Stream<T>) a;
+                final Stream<T> sb = b instanceof Object[] arrB ? Stream.of((T[]) arrB) : (Stream<T>) b;
+                return merge(sa, sb, nextSelector).toArray();
+            });
+            // deep review 2026-11-30 G06: the worker phase is shared with parallelMergeIterators (it was duplicated), and
+            // it always leaves exactly three runs, so the unreachable two-run branch is gone.
+            final List<Object> runs = pairMerger.mergeToThreeRuns(maxThreadNum, sources);
 
-            // execute(...) can provision additional capacity when nested parallel pipelines would
-            // otherwise exhaust the shared executor.
+            // Building the final lazy merge can fail (for example on an input stream that is already closed): close every
+            // input then, as the worker phase does on failure, so a caller that only iterates leaves none of them open
+            // (external review 2026-11-27).
+            try {
+                final Stream<T> first = runs.get(0) instanceof Object[] arr ? Stream.of((T[]) arr) : (Stream<T>) runs.get(0);
+                final Stream<T> second = runs.get(1) instanceof Object[] arr ? Stream.of((T[]) arr) : (Stream<T>) runs.get(1);
+                final Stream<T> third = runs.get(2) instanceof Object[] arr ? Stream.of((T[]) arr) : (Stream<T>) runs.get(2);
+                return merge(merge(first, second, nextSelector).buffered(), third, nextSelector);
+            } catch (final Throwable e) { // NOSONAR: close the inputs, then rethrow the original failure
+                for (final Stream<? extends T> source : sources) {
+                    closeOpenedSource(source, e);
+                }
 
-            for (int i = 0; i < threadNum; i++) {
-                asyncExecutorToUse = execute(asyncExecutorToUse, threadNum, i, futureList, () -> {
-                    try {
-                        pairMerger.work();
-                    } catch (final Throwable e) { // NOSONAR
-                        setError(eHolder, e);
-                        pairMerger.wakeUpWaitingWorkers();
-                    }
-                });
-            }
-
-            completeAndShutdownTempExecutor(futureList, eHolder, sources, asyncExecutorToUse);
-
-            final List<Stream<T>> runs = pairMerger.remainingRuns();
-
-            if (runs.size() == 2) {
-                return merge(runs.get(0), runs.get(1), nextSelector);
-            } else if (runs.size() == 3) {
-                return merge(merge(runs.get(0), runs.get(1), nextSelector).buffered(), runs.get(2), nextSelector);
-            } else {
-                throw new IllegalStateException("Remaining source count should be 2 or 3 but it's " + runs.size());
+                throw e;
             }
         };
 
@@ -33108,7 +37375,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     /**
      * Merges a collection of iterables into a single stream in parallel using the default maximum thread number.
      * For more than three sources and more than one worker, traversal first materializes
-     * intermediate pairwise merges in arrays, until only two or three sources remain to merge lazily.
+     * intermediate pairwise merges in arrays, until only three sources remain to merge lazily.
      * A single worker uses the sequential merge; smaller source collections do not need those arrays.
      * The pairwise merges combine <i>adjacent</i> sources by position, in rounds, so the result never depends on
      * thread timing: for a {@code nextSelector} that returns {@code TAKE_FIRST} on ties, elements it treats as equal
@@ -33132,10 +37399,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <T> the type of the elements in the iterables
-     * @param iterables the collection of iterables to be merged. Each iterable should be ordered. Can be {@code null} or empty.
+     * @param iterables the collection of iterables to be merged. Each iterable should be ordered. Can be {@code null} or empty, and
+     *            {@code null} iterables are treated as empty.
      * @param nextSelector a function that determines which element to select next.
      * @return a stream containing the merged elements from all iterables in the collection
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see #mergeIterables(Collection, BiFunction)
      * @see #parallelMergeIterables(Collection, BiFunction, int)
      */
@@ -33149,7 +37418,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     /**
      * Merges a collection of iterables into a single stream in parallel with the specified maximum thread number.
      * For more than three sources and more than one worker, traversal first materializes
-     * intermediate pairwise merges in arrays, until only two or three sources remain to merge lazily.
+     * intermediate pairwise merges in arrays, until only three sources remain to merge lazily.
      * A single worker uses the sequential merge; smaller source collections do not need those arrays.
      * The pairwise merges combine <i>adjacent</i> sources by position, in rounds, so the result never depends on
      * thread timing: for a {@code nextSelector} that returns {@code TAKE_FIRST} on ties, elements it treats as equal
@@ -33173,19 +37442,23 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <T> the type of the elements in the iterables
-     * @param iterables the collection of iterables to be merged. Each iterable should be ordered. Can be {@code null} or empty.
+     * @param iterables the collection of iterables to be merged. Each iterable should be ordered. Can be {@code null} or empty, and
+     *            {@code null} iterables are treated as empty.
      * @param nextSelector a function that determines which element to select next.
      * @param maxThreadNum the maximum number of threads for the parallel merge. Must be positive.
+     *            A value bigger than the maximum allowed thread number per operation (see {@link BaseStream#parallel(int)}) is
+     *            reduced to that maximum.
      * @return a stream containing the merged elements from all iterables in the collection
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}, or if {@code maxThreadNum} is not
      *         positive.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see #mergeIterables(Collection, BiFunction)
      */
     public static <T> Stream<T> parallelMergeIterables(final Collection<? extends Iterable<? extends T>> iterables,
             final BiFunction<? super T, ? super T, MergeResult> nextSelector, final int maxThreadNum) throws IllegalArgumentException {
         N.checkArgNotNull(nextSelector, cs.nextSelector);
 
-        N.checkArgument(maxThreadNum > 0, "'maxThreadNum' must not be less than 1");
+        N.checkArgPositive(maxThreadNum, cs.maxThreadNum);
 
         return parallelMergeIterators(N.iterateEach(iterables), nextSelector, maxThreadNum);
     }
@@ -33193,7 +37466,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     /**
      * Merges a collection of iterators into a single stream in parallel using the default maximum thread number.
      * For more than three sources and more than one worker, traversal first materializes
-     * intermediate pairwise merges in arrays, until only two or three sources remain to merge lazily.
+     * intermediate pairwise merges in arrays, until only three sources remain to merge lazily.
      * A single worker uses the sequential merge; smaller source collections do not need those arrays.
      * The pairwise merges combine <i>adjacent</i> sources by position, in rounds, so the result never depends on
      * thread timing: for a {@code nextSelector} that returns {@code TAKE_FIRST} on ties, elements it treats as equal
@@ -33217,10 +37490,12 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <T> the type of the elements in the iterators
-     * @param iterators the collection of iterators to be merged. Each iterator should be ordered. Can be {@code null} or empty.
+     * @param iterators the collection of iterators to be merged. Each iterator should be ordered. Can be {@code null} or empty, and
+     *            {@code null} iterators are treated as empty.
      * @param nextSelector a function that determines which element to select next.
      * @return a stream containing the merged elements from all iterators in the collection
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see #mergeIterators(Collection, BiFunction)
      * @see #parallelMergeIterators(Collection, BiFunction, int)
      */
@@ -33234,7 +37509,7 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
     /**
      * Merges a collection of iterators into a single stream in parallel with the specified maximum thread number.
      * For more than three sources and more than one worker, traversal first materializes
-     * intermediate pairwise merges in arrays, until only two or three sources remain to merge lazily.
+     * intermediate pairwise merges in arrays, until only three sources remain to merge lazily.
      * A single worker uses the sequential merge; smaller source collections do not need those arrays.
      * The pairwise merges combine <i>adjacent</i> sources by position, in rounds, so the result never depends on
      * thread timing: for a {@code nextSelector} that returns {@code TAKE_FIRST} on ties, elements it treats as equal
@@ -33258,19 +37533,23 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      * }</pre>
      *
      * @param <T> the type of the elements in the iterators
-     * @param iterators the collection of iterators to be merged. Each iterator should be ordered. Can be {@code null} or empty.
+     * @param iterators the collection of iterators to be merged. Each iterator should be ordered. Can be {@code null} or empty, and
+     *            {@code null} iterators are treated as empty.
      * @param nextSelector a function that determines which element to select next.
      * @param maxThreadNum the maximum number of threads for the parallel merge. Must be positive.
+     *            A value bigger than the maximum allowed thread number per operation (see {@link BaseStream#parallel(int)}) is
+     *            reduced to that maximum.
      * @return a stream containing the merged elements from all iterators in the collection
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}, or if {@code maxThreadNum} is not
      *         positive.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see #mergeIterators(Collection, BiFunction)
      */
     public static <T> Stream<T> parallelMergeIterators(final Collection<? extends Iterator<? extends T>> iterators,
             final BiFunction<? super T, ? super T, MergeResult> nextSelector, final int maxThreadNum) throws IllegalArgumentException {
         N.checkArgNotNull(nextSelector, cs.nextSelector);
 
-        N.checkArgument(maxThreadNum > 0, "'maxThreadNum' must not be less than 1");
+        N.checkArgPositive(maxThreadNum, cs.maxThreadNum);
 
         final List<? extends Iterator<? extends T>> sources = N.isEmpty(iterators) ? new ArrayList<>(0) : new ArrayList<>(iterators);
 
@@ -33279,69 +37558,87 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         } else if (sources.isEmpty()) {
             return empty();
         } else if (sources.size() == 1) {
-            return of(sources.iterator().next());
+            return of(sources.get(0));
         } else if (sources.size() == 2) {
-            final Iterator<? extends Iterator<? extends T>> iter = sources.iterator();
-            return merge(iter.next(), iter.next(), nextSelector);
+            return merge(sources.get(0), sources.get(1), nextSelector);
         } else if (sources.size() == 3) {
-            final Iterator<? extends Iterator<? extends T>> iter2 = sources.iterator();
             //noinspection resource
-            final Stream<T> buffered = merge(iter2.next(), iter2.next(), nextSelector).buffered();
+            final Stream<T> buffered = merge(sources.get(0), sources.get(1), nextSelector).buffered();
 
             // Keep the buffered stream's close handler reachable: iteratorEx() alone would drop it,
             // leaving the background buffering thread spinning forever after the result is closed.
-            return merge(buffered.iteratorEx(), iter2.next(), nextSelector).onClose(buffered::close);
+            return merge(buffered.iteratorEx(), sources.get(2), nextSelector).onClose(buffered::close);
         }
 
+        // Release the captured sources list once Round 1 begins so exhausted input iterators are not pinned by the supplier.
+        // No re-copy: sources is already this method's own snapshot, and AdjacentPairMerger copies it again before
+        // clearing claimed slots.
+        final Holder<List<Object>> sourcesHolder = Holder.of((List<Object>) (List<?>) sources);
+
         final Supplier<Stream<T>> supplier = () -> {
-            final Holder<Throwable> eHolder = new Holder<>();
+            final List<Object> initialSources = sourcesHolder.getAndSet(null);
             //noinspection resource
-            final AdjacentPairMerger<Iterator<? extends T>> pairMerger = new AdjacentPairMerger<>((List<Iterator<? extends T>>) sources,
-                    (a, b) -> ObjIteratorEx.of((T[]) merge(a, b, nextSelector).toArray()), eHolder);
-            final int threadNum = N.min(maxThreadNum, pairMerger.pairCountOfFirstRound());
-            final List<ContinuableFuture<Void>> futureList = new ArrayList<>(threadNum);
+            final AdjacentPairMerger<Object> pairMerger = new AdjacentPairMerger<>(initialSources, (a, b) -> {
+                if (a instanceof Object[] arrA && b instanceof Object[] arrB) {
+                    return mergeArrays(arrA, arrB, nextSelector);
+                }
 
-            AsyncExecutor asyncExecutorToUse = checkAsyncExecutor(DEFAULT_ASYNC_EXECUTOR, threadNum);
+                final Iterator<? extends T> ia = a instanceof Object[] arrA ? ObjIteratorEx.of((T[]) arrA) : (Iterator<? extends T>) a;
+                final Iterator<? extends T> ib = b instanceof Object[] arrB ? ObjIteratorEx.of((T[]) arrB) : (Iterator<? extends T>) b;
+                return merge(ia, ib, nextSelector).toArray();
+            });
+            final List<Object> runs = pairMerger.mergeToThreeRuns(maxThreadNum, null);
 
-            // execute(...) can provision additional capacity when nested parallel pipelines would
-            // otherwise exhaust the shared executor.
+            final Iterator<? extends T> first = runs.get(0) instanceof Object[] arr ? ObjIteratorEx.of((T[]) arr) : (Iterator<? extends T>) runs.get(0);
+            final Iterator<? extends T> second = runs.get(1) instanceof Object[] arr ? ObjIteratorEx.of((T[]) arr) : (Iterator<? extends T>) runs.get(1);
+            final Iterator<? extends T> third = runs.get(2) instanceof Object[] arr ? ObjIteratorEx.of((T[]) arr) : (Iterator<? extends T>) runs.get(2);
+            //noinspection resource
+            final Stream<T> buffered = merge(first, second, nextSelector).buffered();
 
-            for (int i = 0; i < threadNum; i++) {
-                asyncExecutorToUse = execute(asyncExecutorToUse, threadNum, i, futureList, () -> {
-                    try {
-                        pairMerger.work();
-                    } catch (final Throwable e) { // NOSONAR
-                        setError(eHolder, e);
-                        pairMerger.wakeUpWaitingWorkers();
-                    }
-                });
-            }
-
-            completeAndShutdownTempExecutor(futureList, eHolder, null, asyncExecutorToUse);
-
-            final List<Iterator<? extends T>> runs = pairMerger.remainingRuns();
-
-            if (runs.size() == 2) {
-                return merge(runs.get(0), runs.get(1), nextSelector);
-            } else if (runs.size() == 3) {
-                //noinspection resource
-                final Stream<T> buffered = merge(runs.get(0), runs.get(1), nextSelector).buffered();
-
-                // Keep the buffered stream's close handler reachable: iteratorEx() alone would drop it,
-                // leaving the background buffering thread spinning forever after the result is closed.
-                return merge(buffered.iteratorEx(), runs.get(2), nextSelector).onClose(buffered::close);
-            } else {
-                throw new IllegalStateException("Remaining source count should be 2 or 3 but it's " + runs.size());
-            }
+            // Keep the buffered stream's close handler reachable: iteratorEx() alone would drop it,
+            // leaving the background buffering thread spinning forever after the result is closed.
+            return merge(buffered.iteratorEx(), third, nextSelector).onClose(buffered::close);
         };
 
         //noinspection resource
         return Stream.just(supplier).flatMap(Supplier::get);
     }
 
+    private static <T> Object[] mergeArrays(final Object[] a, final Object[] b, final BiFunction<? super T, ? super T, MergeResult> nextSelector) {
+        final int lenA = a.length;
+        final int lenB = b.length;
+
+        if (lenA == 0) {
+            return b;
+        } else if (lenB == 0) {
+            return a;
+        }
+
+        final Object[] merged = new Object[Math.addExact(lenA, lenB)];
+        int i = 0;
+        int j = 0;
+        int k = 0;
+
+        while (i < lenA && j < lenB) {
+            if (N.requireNonNull(nextSelector.apply((T) a[i], (T) b[j]), "nextSelector returned null") == MergeResult.TAKE_FIRST) {
+                merged[k++] = a[i++];
+            } else {
+                merged[k++] = b[j++];
+            }
+        }
+
+        if (i < lenA) {
+            System.arraycopy(a, i, merged, k, lenA - i);
+        } else if (j < lenB) {
+            System.arraycopy(b, j, merged, k, lenB - j);
+        }
+
+        return merged;
+    }
+
     /**
-     * Pre-merges the sources of {@code parallelMerge}/{@code parallelMergeIterators} on several workers until two or
-     * three runs remain.
+     * Pre-merges the sources of {@code parallelMerge}/{@code parallelMergeIterators} on several workers until three
+     * runs remain (it is only used for more than three sources, and never merges below three).
      *
      * <p>It works in rounds. A round merges the adjacent pairs {@code (0, 1), (2, 3), ...} of the current runs (only as
      * many pairs as are needed to leave at least three runs, so no more is materialized than necessary), and the next
@@ -33354,7 +37651,8 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
      */
     private static final class AdjacentPairMerger<S> {
         private final BinaryOperator<S> pairMerger;
-        private final Holder<Throwable> eHolder;
+        // The first failure of a worker (or of submitting one); the others are attached to it as suppressed.
+        private final Holder<Throwable> eHolder = new Holder<>();
         private final int pairCountOfFirstRound;
 
         // All guarded by 'this'.
@@ -33364,11 +37662,11 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
         private int nextPair;
         private int mergedPairCount;
 
-        AdjacentPairMerger(final List<S> sources, final BinaryOperator<S> pairMerger, final Holder<Throwable> eHolder) {
+        AdjacentPairMerger(final List<S> sources, final BinaryOperator<S> pairMerger) {
             this.pairMerger = pairMerger;
-            this.eHolder = eHolder;
 
-            startRound(sources);
+            // Copy sources so clearing claimed slots never mutates a caller-shared list (e.g. close handlers).
+            startRound(new ArrayList<>(sources));
 
             pairCountOfFirstRound = pairCount;
         }
@@ -33381,11 +37679,60 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             mergedPairCount = 0;
         }
 
-        int pairCountOfFirstRound() {
-            return pairCountOfFirstRound;
+        /**
+         * Runs the rounds on up to {@code maxThreadNum} workers (never more than the first round has pairs), waits for
+         * all of them, and returns the three runs that are left.
+         *
+         * @param maxThreadNum the maximum number of workers; positive
+         * @param streamsToCloseOnFailure the streams to close when a worker or its submission fails, or {@code null}
+         * @return the three remaining runs, in source order
+         */
+        List<S> mergeToThreeRuns(final int maxThreadNum, @SuppressWarnings("rawtypes") final Collection<? extends BaseStream> streamsToCloseOnFailure) {
+            // deep review 2026-11-30 (round 2): capped like parallelZip(..)/parallel(int); a large maxThreadNum used to
+            // start one thread per pair of the first round (481 threads for 1,200 streams and maxThreadNum = 500).
+            final int threadNum = N.min(checkMaxThreadNum(maxThreadNum, DEFAULT_ASYNC_EXECUTOR), pairCountOfFirstRound);
+            final List<ContinuableFuture<Void>> futureList = new ArrayList<>(threadNum);
+
+            AsyncExecutor asyncExecutorToUse = checkAsyncExecutor(DEFAULT_ASYNC_EXECUTOR, threadNum);
+
+            // execute(...) can provision additional capacity when nested parallel pipelines would
+            // otherwise exhaust the shared executor; notify already-submitted workers on submission failure.
+            try {
+                for (int i = 0; i < threadNum; i++) {
+                    asyncExecutorToUse = execute(asyncExecutorToUse, threadNum, i, futureList, () -> {
+                        try {
+                            work();
+                        } catch (final Throwable e) { // NOSONAR
+                            if (e instanceof InterruptedException) {
+                                // As in parallelConcat/buffered: keep the worker's interrupt flag and wrap the exception
+                                // so the consumer thread does not interrupt itself when the failure is rethrown.
+                                Thread.currentThread().interrupt();
+                                setError(eHolder, new ExecutionException(e));
+                            } else {
+                                setError(eHolder, e);
+                            }
+
+                            wakeUpWaitingWorkers();
+                        }
+                    });
+                }
+            } catch (final Throwable e) { // NOSONAR
+                setError(eHolder, e);
+                wakeUpWaitingWorkers();
+            }
+
+            completeAndShutdownTempExecutor(futureList, eHolder, streamsToCloseOnFailure, asyncExecutorToUse);
+
+            final List<S> remaining = remainingRuns();
+
+            if (remaining.size() != 3) {
+                throw new IllegalStateException("Remaining source count should be 3 but it's " + remaining.size());
+            }
+
+            return remaining;
         }
 
-        void work() throws InterruptedException {
+        private void work() throws InterruptedException {
             while (true) {
                 final int pair;
                 final S a;
@@ -33401,8 +37748,11 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
                     }
 
                     pair = nextPair++;
-                    a = runs.get(2 * pair);
-                    b = runs.get(2 * pair + 1);
+                    final int first = 2 * pair;
+                    a = runs.get(first);
+                    b = runs.get(first + 1);
+                    runs.set(first, null);
+                    runs.set(first + 1, null);
                 }
 
                 final S merged = pairMerger.apply(a, b);
@@ -33427,11 +37777,11 @@ public abstract class Stream<T> extends StreamBase<T, Object[], Predicate<? supe
             }
         }
 
-        synchronized void wakeUpWaitingWorkers() {
+        private synchronized void wakeUpWaitingWorkers() {
             notifyAll();
         }
 
-        synchronized List<S> remainingRuns() {
+        private synchronized List<S> remainingRuns() {
             return runs;
         }
     }

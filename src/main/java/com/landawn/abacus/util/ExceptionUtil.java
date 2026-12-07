@@ -31,8 +31,8 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
 
-import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.annotation.Beta;
+import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.UncheckedException;
 import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.exception.UncheckedInterruptedException;
@@ -107,6 +107,17 @@ public final class ExceptionUtil {
 
     private static final Function<Throwable, RuntimeException> CHECKED_FUNC = UncheckedException::new;
 
+    private static final Map<Function<Throwable, RuntimeException>, Boolean> BUILTIN_MAPPERS = new IdentityHashMap<>();
+
+    static {
+        for (final Function<Throwable, RuntimeException> mapper : toRuntimeExceptionFuncMap.values()) {
+            BUILTIN_MAPPERS.put(mapper, Boolean.TRUE);
+        }
+
+        BUILTIN_MAPPERS.put(RUNTIME_FUNC, Boolean.TRUE);
+        BUILTIN_MAPPERS.put(CHECKED_FUNC, Boolean.TRUE);
+    }
+
     // Resolution cache for converters derived via the superclass scan. Kept SEPARATE from the
     // registration map: caching derived results there would block registerRuntimeExceptionMapper
     // ("already registered") and let stale derived entries out-rank later-registered mappers.
@@ -161,6 +172,7 @@ public final class ExceptionUtil {
      * @param exceptionClass the class of the exception to map; must not be {@code null} and must not be a built-in class
      * @param runtimeExceptionMapper the function that converts the exception to RuntimeException; must not be {@code null}
      * @throws IllegalArgumentException if {@code exceptionClass} or {@code runtimeExceptionMapper} is {@code null},
+     *         if {@code exceptionClass} is not assignable to {@link Throwable},
      *         if {@code exceptionClass} is a built-in class (package starting with {@code "java."}, {@code "javax."}
      *         or {@code "com.landawn.abacus."}, or a class of a JDK module such as {@code java.base} or {@code jdk.unsupported}),
      *         or if a mapper is already registered for {@code exceptionClass}.
@@ -200,6 +212,7 @@ public final class ExceptionUtil {
      * @param force if {@code true}, overwrites an existing mapper; if {@code false}, throws if a mapper already exists.
      *              The check-and-register operation is atomic for concurrent registrations of the same class.
      * @throws IllegalArgumentException if {@code exceptionClass} or {@code runtimeExceptionMapper} is {@code null},
+     *         if {@code exceptionClass} is not assignable to {@link Throwable},
      *         if {@code exceptionClass} is a built-in class (package starting with {@code "java."}, {@code "javax."}
      *         or {@code "com.landawn.abacus."}, or a class of a JDK module such as {@code java.base} or {@code jdk.unsupported}),
      *         or if {@code force} is {@code false} and a mapper is already
@@ -214,7 +227,11 @@ public final class ExceptionUtil {
         if (N.isBuiltinClass(exceptionClass)) {
             throw new IllegalArgumentException(
                     "Can't register built-in Exception class (a JDK module class, or a package starting with \"java.\", \"javax.\", \"com.landawn.abacus\"): "
-                            + exceptionClass.getPackage().getName());
+                            + ClassUtil.getCanonicalClassName(exceptionClass));
+        }
+
+        if (!Throwable.class.isAssignableFrom(exceptionClass)) {
+            throw new IllegalArgumentException("Exception class must be assignable to Throwable: " + ClassUtil.getCanonicalClassName(exceptionClass));
         }
 
         final Function<Throwable, RuntimeException> mapper = (Function) runtimeExceptionMapper;
@@ -233,7 +250,8 @@ public final class ExceptionUtil {
     }
 
     /**
-     * Converts the specified Exception to a RuntimeException if it's a checked exception.
+     * Converts the specified Exception to a RuntimeException, returning it as-is if it is already an unmapped
+     * RuntimeException (other than an {@link UndeclaredThrowableException} with a cause).
      * Recognized wrapper exceptions are unwrapped before conversion; see {@link #toRuntimeException(Throwable, boolean, boolean)}.
      *
      * <p><b>Usage Examples:</b></p>
@@ -249,6 +267,7 @@ public final class ExceptionUtil {
      * @param e the exception to convert; must not be {@code null}
      * @return the converted runtime exception after wrapper unwrapping and mapper selection
      * @throws IllegalArgumentException if {@code e} is {@code null}
+     * @throws NullPointerException if a registered exception mapper invoked for {@code e} returns {@code null}
      * @see #toRuntimeException(Throwable, boolean, boolean)
      */
     public static RuntimeException toRuntimeException(final Exception e) throws IllegalArgumentException {
@@ -275,6 +294,7 @@ public final class ExceptionUtil {
      *        thread and never interrupts this one, whatever this flag says
      * @return the converted runtime exception after wrapper unwrapping and mapper selection
      * @throws IllegalArgumentException if {@code e} is {@code null}
+     * @throws NullPointerException if a registered exception mapper invoked for {@code e} returns {@code null}
      * @see #toRuntimeException(Throwable, boolean, boolean)
      */
     public static RuntimeException toRuntimeException(final Exception e, final boolean callInterrupt) throws IllegalArgumentException {
@@ -282,7 +302,9 @@ public final class ExceptionUtil {
     }
 
     /**
-     * Converts the specified Throwable to a RuntimeException if it's a checked exception.
+     * Converts the specified Throwable to a RuntimeException, returning it as-is if it is already an unmapped
+     * RuntimeException (other than an {@link UndeclaredThrowableException} with a cause) and wrapping an {@link Error}
+     * in a {@link RuntimeException}.
      * Recognized wrapper exceptions are unwrapped before conversion; see {@link #toRuntimeException(Throwable, boolean, boolean)}.
      *
      * <p><b>Usage Examples:</b></p>
@@ -294,6 +316,7 @@ public final class ExceptionUtil {
      * @param e the throwable to convert; must not be {@code null}
      * @return the converted runtime exception after wrapper unwrapping and mapper selection
      * @throws IllegalArgumentException if {@code e} is {@code null}
+     * @throws NullPointerException if a registered exception mapper invoked for {@code e} returns {@code null}
      * @see #toRuntimeException(Throwable, boolean, boolean)
      */
     public static RuntimeException toRuntimeException(final Throwable e) throws IllegalArgumentException {
@@ -317,6 +340,7 @@ public final class ExceptionUtil {
      *        thread and never interrupts this one, whatever this flag says
      * @return the converted runtime exception after wrapper unwrapping and mapper selection
      * @throws IllegalArgumentException if {@code e} is {@code null}
+     * @throws NullPointerException if a registered exception mapper invoked for {@code e} returns {@code null}
      * @see #toRuntimeException(Throwable, boolean, boolean)
      */
     public static RuntimeException toRuntimeException(final Throwable e, final boolean callInterrupt) throws IllegalArgumentException {
@@ -347,6 +371,7 @@ public final class ExceptionUtil {
      * @param throwIfItIsError whether to throw the throwable if it is an {@code Error}
      * @return the selected mapper's result for the unwrapped throwable, or a direct wrapper when the unwrapping depth limit is reached
      * @throws IllegalArgumentException if {@code e} is {@code null}
+     * @throws NullPointerException if a registered exception mapper invoked for {@code e} returns {@code null}
      * @throws Error if {@code throwIfItIsError} is true and the exception remaining after unwrapping execution, invocation, or undeclared-throwable wrappers is an {@code Error}
      */
     public static RuntimeException toRuntimeException(Throwable e, final boolean callInterrupt, final boolean throwIfItIsError)
@@ -388,7 +413,7 @@ public final class ExceptionUtil {
             func = resolvedToRuntimeExceptionFuncCache.get(cls);
         }
 
-        return func.apply(e);
+        return N.requireNonNull(func.apply(e), "runtimeExceptionMapper returned null");
     }
 
     /**
@@ -445,13 +470,14 @@ public final class ExceptionUtil {
             return e;
         }
 
-        if (e instanceof RuntimeException && e.getCause() instanceof Exception && !(e.getCause() instanceof RuntimeException)) {
+        final Throwable cause = e.getCause();
+
+        if (e instanceof RuntimeException && cause instanceof Exception && !(cause instanceof RuntimeException)) {
             if (e instanceof UncheckedException //
                     || (uncheckedExceptionNameTester.test(ClassUtil.getSimpleClassName(e.getClass())))) {
-                return (Exception) e.getCause();
+                return (Exception) cause;
             }
 
-            final Throwable cause = e.getCause();
             Function<Throwable, RuntimeException> mapper = toRuntimeExceptionFuncMap.get(cause.getClass());
 
             if (mapper == null) {
@@ -460,13 +486,14 @@ public final class ExceptionUtil {
             }
 
             // A mapper may choose different wrapper classes for different causes or change its own state.
-            // A cached class pair would bypass that decision, so recognize the actual cause on every call.
-            // The default wrapper was already handled above; constructing it here cannot establish a match.
-            if (mapper != CHECKED_FUNC && mapper.apply(cause).getClass().equals(e.getClass())) {
+            // Built-in mappers either return UncheckedException subclasses (already handled above) or unwrap
+            // ExecutionException/InvocationTargetException causes rather than wrapping them; skipping them
+            // prevents false unwrapping and avoids throwaway Unchecked*Exception stack-trace allocations.
+            if (!BUILTIN_MAPPERS.containsKey(mapper) && mapper.apply(cause).getClass().equals(e.getClass())) {
                 return (Exception) cause;
             }
-        } else if (e.getCause() instanceof Exception && (e instanceof InvocationTargetException || e instanceof ExecutionException)) {
-            return tryToGetOriginalCheckedException((Exception) e.getCause(), --loopCount);
+        } else if (cause instanceof Exception && (e instanceof InvocationTargetException || e instanceof ExecutionException)) {
+            return tryToGetOriginalCheckedException((Exception) cause, --loopCount);
         }
 
         return e;
@@ -494,10 +521,32 @@ public final class ExceptionUtil {
             return false;
         }
 
+        if (targetExceptionType.isAssignableFrom(e.getClass())) {
+            return true;
+        }
+
+        Throwable cause = e.getCause();
+
+        if (cause == null || cause == e) {
+            return false;
+        }
+
+        if (targetExceptionType.isAssignableFrom(cause.getClass())) {
+            return true;
+        }
+
+        final Throwable next = cause.getCause();
+
+        if (next == null || next == e || next == cause) {
+            return false;
+        }
+
         // Use identity-based cycle detection (not a fixed depth cap) so arbitrarily deep but acyclic
         // cause chains are fully traversed while cyclic chains still terminate.
         final Set<Throwable> seen = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
-        Throwable cause = e;
+        seen.add(e);
+        seen.add(cause);
+        cause = next;
 
         while (cause != null && seen.add(cause)) {
             if (targetExceptionType.isAssignableFrom(cause.getClass())) {
@@ -533,10 +582,32 @@ public final class ExceptionUtil {
             return false;
         }
 
+        if (targetExceptionTester.test(e)) {
+            return true;
+        }
+
+        Throwable cause = e.getCause();
+
+        if (cause == null || cause == e) {
+            return false;
+        }
+
+        if (targetExceptionTester.test(cause)) {
+            return true;
+        }
+
+        final Throwable next = cause.getCause();
+
+        if (next == null || next == e || next == cause) {
+            return false;
+        }
+
         // Use identity-based cycle detection (not a fixed depth cap) so arbitrarily deep but acyclic
         // cause chains are fully traversed while cyclic chains still terminate.
         final Set<Throwable> seen = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
-        Throwable cause = e;
+        seen.add(e);
+        seen.add(cause);
+        cause = next;
 
         while (cause != null && seen.add(cause)) {
             if (targetExceptionTester.test(cause)) {
@@ -566,13 +637,35 @@ public final class ExceptionUtil {
             return false;
         }
 
+        if (isSQLRelated(e)) {
+            return true;
+        }
+
+        Throwable cause = e.getCause();
+
+        if (cause == null || cause == e) {
+            return false;
+        }
+
+        if (isSQLRelated(cause)) {
+            return true;
+        }
+
+        final Throwable next = cause.getCause();
+
+        if (next == null || next == e || next == cause) {
+            return false;
+        }
+
         // Use identity-based cycle detection (not a fixed depth cap) so arbitrarily deep but acyclic
         // cause chains are fully traversed while cyclic chains still terminate.
         final Set<Throwable> seen = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
-        Throwable cause = e;
+        seen.add(e);
+        seen.add(cause);
+        cause = next;
 
         while (cause != null && seen.add(cause)) {
-            if (cause instanceof SQLException || UncheckedSQLExceptionClassName.equals(cause.getClass().getSimpleName())) {
+            if (isSQLRelated(cause)) {
                 return true;
             }
 
@@ -580,6 +673,15 @@ public final class ExceptionUtil {
         }
 
         return false;
+    }
+
+    private static boolean isSQLRelated(final Throwable cause) {
+        // The instanceof check on UncheckedSQLException is needed next to the simple-name comparison: the name test
+        // alone (the previous shape) only matches a class literally named "UncheckedSQLException", so a subclass with
+        // another name was missed whenever its getCause() does not expose the wrapped SQLException (overridden
+        // getCause(), or a cause cycle). The name test stays for same-named wrappers of other libraries.
+        return cause instanceof SQLException || cause instanceof UncheckedSQLException
+                || UncheckedSQLExceptionClassName.equals(cause.getClass().getSimpleName());
     }
 
     /**
@@ -599,13 +701,35 @@ public final class ExceptionUtil {
             return false;
         }
 
+        if (isIORelated(e)) {
+            return true;
+        }
+
+        Throwable cause = e.getCause();
+
+        if (cause == null || cause == e) {
+            return false;
+        }
+
+        if (isIORelated(cause)) {
+            return true;
+        }
+
+        final Throwable next = cause.getCause();
+
+        if (next == null || next == e || next == cause) {
+            return false;
+        }
+
         // Use identity-based cycle detection (not a fixed depth cap) so arbitrarily deep but acyclic
         // cause chains are fully traversed while cyclic chains still terminate.
         final Set<Throwable> seen = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
-        Throwable cause = e;
+        seen.add(e);
+        seen.add(cause);
+        cause = next;
 
         while (cause != null && seen.add(cause)) {
-            if (cause instanceof IOException || UncheckedIOExceptionClassName.equals(cause.getClass().getSimpleName())) {
+            if (isIORelated(cause)) {
                 return true;
             }
 
@@ -613,6 +737,15 @@ public final class ExceptionUtil {
         }
 
         return false;
+    }
+
+    private static boolean isIORelated(final Throwable cause) {
+        // The instanceof checks on both UncheckedIOException types are needed next to the simple-name comparison: the
+        // name test alone (the previous shape) only matches a class literally named "UncheckedIOException", so a
+        // subclass with another name was missed whenever its getCause() does not expose the wrapped IOException
+        // (overridden getCause(), or a cause cycle). The name test stays for same-named wrappers of other libraries.
+        return cause instanceof IOException || cause instanceof UncheckedIOException || cause instanceof java.io.UncheckedIOException
+                || UncheckedIOExceptionClassName.equals(cause.getClass().getSimpleName());
     }
 
     /**
@@ -656,13 +789,34 @@ public final class ExceptionUtil {
      *         Cycles in the chain are detected via reference identity to prevent infinite loops.
      */
     public static List<Throwable> listCauses(final Throwable e) {
-        final List<Throwable> list = new ArrayList<>();
         if (e == null) {
+            return new ArrayList<>(0);
+        }
+
+        Throwable cause = e.getCause();
+
+        if (cause == null || cause == e) {
+            final List<Throwable> list = new ArrayList<>(1);
+            list.add(e);
             return list;
         }
 
+        final Throwable next = cause.getCause();
+
+        if (next == null || next == e || next == cause) {
+            final List<Throwable> list = new ArrayList<>(2);
+            list.add(e);
+            list.add(cause);
+            return list;
+        }
+
+        final List<Throwable> list = new ArrayList<>();
         final Set<Throwable> seen = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
-        Throwable cause = e;
+        seen.add(e);
+        seen.add(cause);
+        list.add(e);
+        list.add(cause);
+        cause = next;
 
         while (cause != null && seen.add(cause)) {
             list.add(cause);
@@ -693,10 +847,24 @@ public final class ExceptionUtil {
             return null;
         }
 
+        Throwable cause = e.getCause();
+
+        if (cause == null || cause == e) {
+            return e;
+        }
+
+        final Throwable next = cause.getCause();
+
+        if (next == null || next == e || next == cause) {
+            return cause;
+        }
+
         final Set<Throwable> seen = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
         seen.add(e);
-        Throwable cause = e;
-        Throwable result = e;
+        seen.add(cause);
+        seen.add(next);
+        Throwable result = next;
+        cause = next;
 
         while ((cause = cause.getCause()) != null && seen.add(cause)) {
             result = cause;
@@ -730,10 +898,32 @@ public final class ExceptionUtil {
             return Optional.empty();
         }
 
+        if (targetExceptionType.isAssignableFrom(e.getClass())) {
+            return Optional.of((E) e);
+        }
+
+        Throwable cause = e.getCause();
+
+        if (cause == null || cause == e) {
+            return Optional.empty();
+        }
+
+        if (targetExceptionType.isAssignableFrom(cause.getClass())) {
+            return Optional.of((E) cause);
+        }
+
+        final Throwable next = cause.getCause();
+
+        if (next == null || next == e || next == cause) {
+            return Optional.empty();
+        }
+
         // Use identity-based cycle detection (not a fixed depth cap) so arbitrarily deep but acyclic
         // cause chains are fully traversed while cyclic chains still terminate.
         final Set<Throwable> seen = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
-        Throwable cause = e;
+        seen.add(e);
+        seen.add(cause);
+        cause = next;
 
         while (cause != null && seen.add(cause)) {
             if (targetExceptionType.isAssignableFrom(cause.getClass())) {
@@ -776,10 +966,32 @@ public final class ExceptionUtil {
             return Optional.empty();
         }
 
+        if (targetExceptionTester.test(e)) {
+            return Optional.of(e);
+        }
+
+        Throwable cause = e.getCause();
+
+        if (cause == null || cause == e) {
+            return Optional.empty();
+        }
+
+        if (targetExceptionTester.test(cause)) {
+            return Optional.of(cause);
+        }
+
+        final Throwable next = cause.getCause();
+
+        if (next == null || next == e || next == cause) {
+            return Optional.empty();
+        }
+
         // Use identity-based cycle detection (not a fixed depth cap) so arbitrarily deep but acyclic
         // cause chains are fully traversed while cyclic chains still terminate.
         final Set<Throwable> seen = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
-        Throwable cause = e;
+        seen.add(e);
+        seen.add(cause);
+        cause = next;
 
         while (cause != null && seen.add(cause)) {
             if (targetExceptionTester.test(cause)) {
@@ -815,8 +1027,10 @@ public final class ExceptionUtil {
         if (throwable == null) {
             return Strings.EMPTY;
         }
-        final StringWriter sw = new StringWriter();
-        throwable.printStackTrace(new PrintWriter(sw, true));
+        final StringWriter sw = new StringWriter(256);
+        final PrintWriter pw = new PrintWriter(sw);
+        throwable.printStackTrace(pw);
+        pw.flush();
         return sw.toString();
     }
 
@@ -831,8 +1045,9 @@ public final class ExceptionUtil {
      * }</pre>
      *
      * @param e the exception, which may be {@code null}
-     * @return the error message; if no message is available anywhere in the cause chain, the canonical class name of {@code e};
-     *         an empty string if {@code e} is {@code null}. For a {@code SQLException}, the SQL error code is prefixed (e.g. {@code "1054|message"})
+     * @return the error message; if no message is available anywhere in the cause chain, the canonical class name of {@code e}
+     *         (or its binary name if anonymous or local); an empty string if {@code e} is {@code null}.
+     *         For a {@code SQLException}, the SQL error code is prefixed (e.g. {@code "1054|message"})
      * @see #getErrorMessage(Throwable, boolean)
      */
     public static String getErrorMessage(final Throwable e) {
@@ -852,7 +1067,8 @@ public final class ExceptionUtil {
      *
      * @param e the exception, which may be {@code null}
      * @param withExceptionClassName if {@code true}, prefixes the message with the exception's simple class name
-     * @return the formatted error message (for a {@code SQLException} the SQL error code is also included);
+     * @return the formatted error message (falling back to the canonical or binary class name of {@code e} if no message
+     *         is available in the cause chain, and including the SQL error code for a {@code SQLException});
      *         an empty string if {@code e} is {@code null}
      * @see #getErrorMessage(Throwable)
      */
@@ -863,20 +1079,34 @@ public final class ExceptionUtil {
 
         String msg = e.getMessage();
 
-        if (Strings.isEmpty(msg) && e.getCause() != null) {
-            // Use identity-based cycle detection (not a fixed depth cap) so arbitrarily deep but acyclic
-            // cause chains are fully traversed while cyclic chains still terminate.
-            final Set<Throwable> seen = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
-            Throwable cause = e;
+        if (Strings.isEmpty(msg)) {
+            Throwable cause = e.getCause();
 
-            while (cause != null && seen.add(cause)) {
+            if (cause != null && cause != e) {
                 msg = cause.getMessage();
 
-                if (Strings.isNotEmpty(msg)) {
-                    break;
-                }
+                if (Strings.isEmpty(msg)) {
+                    final Throwable next = cause.getCause();
 
-                cause = cause.getCause();
+                    if (next != null && next != e && next != cause) {
+                        // Use identity-based cycle detection (not a fixed depth cap) so arbitrarily deep but acyclic
+                        // cause chains are fully traversed while cyclic chains still terminate.
+                        final Set<Throwable> seen = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+                        seen.add(e);
+                        seen.add(cause);
+                        cause = next;
+
+                        while (cause != null && seen.add(cause)) {
+                            msg = cause.getMessage();
+
+                            if (Strings.isNotEmpty(msg)) {
+                                break;
+                            }
+
+                            cause = cause.getCause();
+                        }
+                    }
+                }
             }
         }
 

@@ -33,6 +33,24 @@ import com.landawn.abacus.util.cs;
 @FunctionalInterface
 public interface Function<T, R> extends Throwables.Function<T, R, RuntimeException>, java.util.function.Function<T, R> { //NOSONAR
     /**
+     * Applies this function to the given argument.
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * Function<String, Integer> length = String::length;
+     * Integer result = length.apply("hello");   // Returns 5
+     *
+     * Function<Integer, Integer> square = n -> n * n;
+     * Integer squared = square.apply(4);   // Returns 16
+     * }</pre>
+     *
+     * @param t the function argument
+     * @return the function result
+     */
+    @Override
+    R apply(T t);
+
+    /**
      * Returns a function that always returns its input argument unchanged.
      *
      * <p><b>Usage Examples:</b></p>

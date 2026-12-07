@@ -1,7 +1,11 @@
 package com.landawn.abacus.util;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.function.BiFunction;
 
@@ -68,4 +72,37 @@ public class ConvertersTest extends TestBase {
         }
     }
     // ---- deep review 2026-11-02 G034 end ----
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testRegister_builtinClassesAndIdempotency() throws Exception {
+        final BiFunction<Object, Class<?>, Object> noop = (v, t) -> v;
+
+        assertThrows(IllegalArgumentException.class, () -> Converters.register(int.class, noop));
+        assertThrows(IllegalArgumentException.class, () -> Converters.register(String.class, noop));
+        assertThrows(IllegalArgumentException.class, () -> Converters.register(int[].class, noop));
+        assertThrows(IllegalArgumentException.class, () -> Converters.register(Pair.class, noop));
+
+        final java.lang.reflect.Field field = Converters.class.getDeclaredField("converterMap");
+        field.setAccessible(true);
+        final java.util.Map<Class<?>, BiFunction<Object, Class<?>, Object>> map = (java.util.Map<Class<?>, BiFunction<Object, Class<?>, Object>>) field
+                .get(null);
+        final java.util.Map<Class<?>, BiFunction<Object, Class<?>, Object>> saved = new java.util.HashMap<>(map);
+
+        try {
+            map.clear();
+
+            final BiFunction<testfixtures.ConvertHierarchy.Base, Class<?>, Object> first = (v, t) -> "first";
+            final BiFunction<testfixtures.ConvertHierarchy.Base, Class<?>, Object> second = (v, t) -> "second";
+
+            assertTrue(Converters.register(testfixtures.ConvertHierarchy.Base.class, first));
+            assertFalse(Converters.register(testfixtures.ConvertHierarchy.Base.class, second));
+            assertSame(first, Converters.getConverter(testfixtures.ConvertHierarchy.Base.class));
+            assertSame(first, Converters.getConverter(testfixtures.ConvertHierarchy.Child.class));
+            assertNull(Converters.getConverter(Cloneable.class));
+        } finally {
+            map.clear();
+            map.putAll(saved);
+        }
+    }
 }

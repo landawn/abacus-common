@@ -17,6 +17,7 @@ package com.landawn.abacus.type;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -137,5 +138,25 @@ public class PrimitiveBooleanArrayTypeTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> type.valueOf("[\"yes\"]"));
         assertThrows(IllegalArgumentException.class, () -> type.valueOf("[\"\\\\u0031\"]"));
         assertThrows(IllegalArgumentException.class, () -> type.valueOf("[\"1']"));
+    }
+
+    @Test
+    public void testValueOfObjectClonesBooleanArrayAndHandlesNull() {
+        assertNull(type.valueOf((Object) null));
+
+        final boolean[] source = new boolean[] { true, false, true };
+        final boolean[] cloned = type.valueOf((Object) source);
+        assertArrayEquals(source, cloned);
+        assertNotSame(source, cloned);
+
+        source[0] = false;
+        assertTrue(cloned[0]);
+
+        final boolean[] empty = new boolean[0];
+        final boolean[] emptyClone = type.valueOf((Object) empty);
+        assertArrayEquals(empty, emptyClone);
+        assertNotSame(empty, emptyClone);
+
+        assertArrayEquals(new boolean[] { true, false }, type.valueOf((Object) "[true, false]"));
     }
 }

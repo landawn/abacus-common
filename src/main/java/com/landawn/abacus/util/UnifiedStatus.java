@@ -22,16 +22,22 @@ import com.landawn.abacus.annotation.MayReturnNull;
  *
  * <p>This enum provides a comprehensive set of status values commonly used in applications:</p>
  * <ul>
- *   <li>General account/service/object statuses (ACTIVE, SUSPENDED, EXPIRED, etc.)</li>
+ *   <li>General account/service/object statuses (BLANK, ACTIVE, SUSPENDED, EXPIRED, CANCELED, etc.)</li>
+ *   <li>Termination statuses (CONCLUDED, REVOKED, TERMINATED, RETIRED, DESTROYED)</li>
  *   <li>Running statuses (STARTED, RUNNING, PAUSED, STOPPED)</li>
- *   <li>Order/process statuses (PREPARING, PROCESSING, PENDING, etc.)</li>
- *   <li>Development statuses (DEVELOPING, TESTING, RELEASED, DEPLOYED)</li>
+ *   <li>Process and approval statuses (PREPARING, PROCESSING, PROCESSED, PENDING, APPROVED, REJECTED)</li>
+ *   <li>Order statuses (PLACED, SHIPPED, DELIVERED, ACCEPTED, RETURNED)</li>
+ *   <li>Development statuses (DEVELOPING, TESTING, RELEASED, DEPLOYED, VERIFIED)</li>
  *   <li>Privilege statuses (READ_ONLY, UPDATABLE, INSERTABLE, WRITABLE)</li>
- *   <li>State statuses (FROZEN, LOCKED, AVAILABLE, DISABLED, etc.)</li>
+ *   <li>State statuses (FROZEN, FINALIZED, LOCKED, UNLOCKED, AVAILABLE, UNAVAILABLE, ENABLED, DISABLED)</li>
  * </ul>
  *
  * <p>The status codes are designed to be stored efficiently in databases and provide
- * fast lookups through the {@link #fromCode(int)} method.</p>
+ * fast lookups through the {@link #fromCode(int)} and {@link #fromCodeOrNull(int)} methods.
+ * Note that only the codes {@code 0}&ndash;{@code 2} ({@link #BLANK}, {@link #ACTIVE}, {@link #SUSPENDED}) mean the same
+ * in {@code UnifiedStatus}, {@link AccountStatus} and {@link ServiceStatus}; code {@code 3} ({@link #EXPIRED}) is also
+ * {@code EXPIRED} in {@link ServiceStatus} but {@code RETIRED} in {@link AccountStatus}. All other codes are specific to
+ * {@code UnifiedStatus} and are not interchangeable with those of the other two enums.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -49,6 +55,8 @@ import com.landawn.abacus.annotation.MayReturnNull;
  * }
  * }</pre>
  *
+ * @see AccountStatus
+ * @see ServiceStatus
  */
 public enum UnifiedStatus {
 
@@ -381,9 +389,13 @@ public enum UnifiedStatus {
     private static final UnifiedStatus[] cache = new UnifiedStatus[MAX_CODE];
 
     static {
-        for (UnifiedStatus v : UnifiedStatus.values()) {
+        for (final UnifiedStatus v : UnifiedStatus.values()) {
+            if (v.code < 0 || v.code >= MAX_CODE) {
+                throw new IllegalStateException("Status code out of range [0, " + MAX_CODE + "): " + v + "(" + v.code + ")");
+            }
+
             if (cache[v.code] != null) {
-                throw new RuntimeException("Duplicate code: " + v.code + " found with values: " + cache[v.code] + ", " + v);
+                throw new IllegalStateException("Duplicate code: " + v.code + " found with values: " + cache[v.code] + ", " + v);
             }
 
             cache[v.code] = v;
@@ -424,14 +436,21 @@ public enum UnifiedStatus {
     }
 
     /**
-     * Returns the UnifiedStatus for {@code code}, or {@code null} if none is mapped.
+     * Returns the {@code UnifiedStatus} for {@code code}, or {@code null} if none is mapped.
      *
      * <p>Negative codes, codes {@code >= 128}, and unused slots in {@code [0, 128)}
      * (for example {@code 10}) return {@code null}.</p>
      *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * UnifiedStatus active = UnifiedStatus.fromCodeOrNull(1);    // returns ACTIVE
+     * UnifiedStatus unmapped = UnifiedStatus.fromCodeOrNull(10); // returns null
+     * }</pre>
+     *
      * @param code the numeric code to look up
      * @return the {@code UnifiedStatus} associated with the code, or {@code null}
      * @see #fromCode(int)
+     * @see #code()
      */
     @MayReturnNull
     public static UnifiedStatus fromCodeOrNull(final int code) {

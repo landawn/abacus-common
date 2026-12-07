@@ -29,6 +29,7 @@ import java.sql.CallableStatement;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.Objects;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.annotation.SuppressFBWarnings;
@@ -100,10 +101,17 @@ public class InputStreamType extends AbstractType<InputStream> {
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}.
      */
     InputStreamType(final Class<InputStream> targetClass) throws IllegalArgumentException {
-        super(ClassUtil.getSimpleClassName(targetClass));
+        super(resolveTypeName(targetClass));
 
         typeClass = targetClass;
         charset = Charsets.UTF_8;
+    }
+
+    // Fix (review 2026-11-26): an anonymous subclass has an empty simple name, which gave this handler an empty name();
+    // fall back to the class name, as ReaderType does.
+    private static String resolveTypeName(final Class<InputStream> targetClass) {
+        final String simpleName = ClassUtil.getSimpleClassName(targetClass);
+        return simpleName.isEmpty() ? ClassUtil.getCanonicalClassName(targetClass) : simpleName;
     }
 
     /**
@@ -419,7 +427,7 @@ public class InputStreamType extends AbstractType<InputStream> {
     /**
      * Appends the content of an {@link InputStream} to an {@link Appendable}.
      * If the target is a {@link java.io.Writer}, the stream is copied directly using character encoding;
-     * otherwise the stream is read to a string first.
+     * otherwise the stream is decoded and appended in bounded chunks.
      * Note that this operation consumes the stream.
      * <p>
      * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
@@ -445,13 +453,45 @@ public class InputStreamType extends AbstractType<InputStream> {
      */
     @Override
     public void appendTo(final Appendable appendable, final InputStream x) throws NullPointerException, IOException, UncheckedIOException {
+        Objects.requireNonNull(appendable);
+
         if (x == null) {
             appendable.append(NULL_STRING);
         } else {
             if (appendable instanceof Writer writer) {
                 IOUtil.write(IOUtil.newInputStreamReader(x, charset), writer);
             } else {
-                appendable.append(IOUtil.readAllToString(x, charset));
+                final Reader reader = IOUtil.newInputStreamReader(x, charset);
+                final char[] buf = Objectory.createCharArrayBuffer();
+
+                try {
+                    while (true) {
+                        final int count;
+
+                        try {
+                            count = IOUtil.read(reader, buf, 0, buf.length);
+                        } catch (final IOException e) {
+                            throw new UncheckedIOException(e);
+                        }
+
+                        if (count <= 0) {
+                            break;
+                        }
+
+                        if (appendable instanceof StringBuilder sb) {
+                            sb.append(buf, 0, count);
+                        } else if (appendable instanceof StringBuffer sbuf) {
+                            sbuf.append(buf, 0, count);
+                        } else {
+                            // Bug fix: hand a custom Appendable its own copy. CharBuffer.wrap exposed the pooled buffer, which
+                            // is refilled by the next read and recycled afterwards, so an Appendable that keeps the
+                            // CharSequence instead of copying it saw its text overwritten.
+                            appendable.append(new String(buf, 0, count));
+                        }
+                    }
+                } finally {
+                    Objectory.recycle(buf);
+                }
             }
         }
     }
@@ -460,7 +500,8 @@ public class InputStreamType extends AbstractType<InputStream> {
      * Writes the string content of an {@link InputStream} to a {@link CharacterWriter}.
      * The built-in handler fully consumes the stream using a bounded character buffer.
      * Subclasses inheriting this method retain their {@link #stringOf(InputStream)} conversion,
-     * including any custom consumption behavior, before its returned text is escaped.
+     * including any custom consumption behavior, before its returned text is escaped; nothing is written before that
+     * conversion returns, and a {@code null} result is written as the unquoted {@code null} literal.
      * If {@code config} specifies a string quotation character, the output is quoted.
      * The built-in path writes content as it is read and does not close the stream. If reading fails part way,
      * the opening quotation and the content read before the failure have already been written, so the output is incomplete.
@@ -484,19 +525,37 @@ public class InputStreamType extends AbstractType<InputStream> {
     @Override
     public void serializeTo(final CharacterWriter writer, final InputStream x, final JsonXmlSerConfig<?> config)
             throws NullPointerException, IOException, UncheckedIOException {
+        Objects.requireNonNull(writer);
+
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
         } else {
-            if (getClass() != InputStreamType.class) {
+            if (getClass() != InputStreamType.class && getClass() != BinaryStreamType.class && getClass() != BlobInputStreamType.class) {
                 // Streaming the raw bytes would bypass a subclass's stringOf conversion and its
                 // consumption/failure contract. Retain config reads around that callback as well:
                 // a custom conversion may change the quotation used for its returned content.
+                // Review 2026-11-28: the opening quotation is read before the callback (as before) but written only
+                // after it returns, so a failing stringOf leaves no dangling quotation; a null result is written as
+                // the unquoted null literal, as AbstractType.serializeTo does.
                 if (config == null || config.getStringQuotation() == 0) {
-                    writer.writeCharacter(stringOf(x));
+                    final String str = stringOf(x);
+
+                    if (str == null) {
+                        writer.write(NULL_CHAR_ARRAY);
+                    } else {
+                        writer.writeCharacter(str);
+                    }
                 } else {
-                    writer.write(config.getStringQuotation());
-                    Utils.writeStringContent(writer, stringOf(x), config.getStringQuotation());
-                    writer.write(config.getStringQuotation());
+                    final char openingQuotation = config.getStringQuotation();
+                    final String str = stringOf(x);
+
+                    if (str == null) {
+                        writer.write(NULL_CHAR_ARRAY);
+                    } else {
+                        writer.write(openingQuotation);
+                        Utils.writeStringContent(writer, str, config.getStringQuotation());
+                        writer.write(config.getStringQuotation());
+                    }
                 }
                 return;
             }
@@ -523,7 +582,7 @@ public class InputStreamType extends AbstractType<InputStream> {
                         throw new UncheckedIOException(e);
                     }
 
-                    if (count == IOUtil.EOF) {
+                    if (count <= 0) {
                         if (carried > 0) {
                             // A lone trailing high surrogate is escaped exactly as it was when the whole value was written at once.
                             Utils.writeStringContent(writer, buf, 0, carried, quotation);

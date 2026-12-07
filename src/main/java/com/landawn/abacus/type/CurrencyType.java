@@ -100,4 +100,17 @@ public class CurrencyType extends AbstractType<Currency> {
     public Currency valueOf(final String str) throws IllegalArgumentException {
         return Strings.isEmpty(str) ? null : Currency.getInstance(str);
     }
+
+    /**
+     * Converts an object to a {@link Currency}, returning an existing {@code Currency} instance unchanged.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return the same {@code Currency} if {@code obj} is already a {@code Currency}, a resolved {@code Currency} otherwise,
+     *         or {@code null} if {@code obj} is {@code null} or converts to an empty string
+     * @throws IllegalArgumentException if the string representation is not a supported ISO 4217 currency code
+     */
+    @Override
+    public Currency valueOf(final Object obj) throws IllegalArgumentException {
+        return obj instanceof Currency currency ? currency : super.valueOf(obj);
+    }
 }

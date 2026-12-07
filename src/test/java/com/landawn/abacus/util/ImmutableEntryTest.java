@@ -183,4 +183,13 @@ public class ImmutableEntryTest extends TestBase {
         assertEquals(3, e.getValue());
         assertThrows(UnsupportedOperationException.class, () -> e.setValue(4));
     }
+
+    @Test
+    public void testCopyOf_ReturnsSameInstanceWhenAlreadyImmutableEntry() {
+        final ImmutableEntry<String, Integer> nonNull = ImmutableEntry.of("k", 7);
+        Assertions.assertSame(nonNull, ImmutableEntry.copyOf(nonNull));
+
+        final ImmutableEntry<String, Integer> withNulls = ImmutableEntry.of(null, null);
+        Assertions.assertSame(withNulls, ImmutableEntry.copyOf(withNulls));
+    }
 }

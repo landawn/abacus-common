@@ -1897,11 +1897,10 @@ public class RegExUtilTest extends AbstractTest {
         assertTrue(withCode.reads > linearBudget,
                 "PHONE_NUMBER_WITH_CODE_FINDER is no longer superlinear (" + withCode.reads + " reads): drop its Performance warning");
 
-        // the second shape: [\d\s]+ and [\d\s]{10,} draw from the same class, so a failing whole-string match
-        // has to try every split of the run between them
+        // the rewritten consuming tail avoids splitting [\d\s]+ vs [\d\s]{10,}, so whole-string matching is now linear
         final CountingCharSequence split = new CountingCharSequence("1".repeat(n) + "x");
         assertFalse(RegExUtil.PHONE_NUMBER_WITH_CODE_MATCHER.matcher(split).matches());
-        assertTrue(split.reads > linearBudget, "PHONE_NUMBER_WITH_CODE_MATCHER no longer retries every split (" + split.reads + " reads)");
+        assertTrue(split.reads <= linearBudget, "PHONE_NUMBER_WITH_CODE_MATCHER read " + split.reads + " characters");
 
         // control: the anchored PHONE_NUMBER_MATCHER has one start position and IS linear, as documented
         final CountingCharSequence anchored = new CountingCharSequence("1".repeat(n) + "x");
@@ -2046,5 +2045,32 @@ public class RegExUtilTest extends AbstractTest {
     @Test
     public void testRegExUtilFindAllWithStringRegex() {
         assertEquals(Arrays.asList("12", "345"), RegExUtil.findAll("a12b345", "\\d+"));
+    }
+
+    @Test
+    public void testReplaceFirstFunctionalEdgeCasesAndNullStringReplacements() {
+        final Pattern digits = Pattern.compile("\\d+");
+        final String noDigits = new String("abcdef");
+
+        assertTrue(noDigits == RegExUtil.replaceFirst(noDigits, digits, match -> {
+            throw new AssertionError("replacer must not be called when there is no match");
+        }));
+        assertTrue(noDigits == RegExUtil.replaceFirst(noDigits, digits, (start, end) -> {
+            throw new AssertionError("replacer must not be called when there is no match");
+        }));
+
+        final Pattern zeroWidth = Pattern.compile("a*");
+        assertEquals("$1\\x", RegExUtil.replaceFirst("", zeroWidth, match -> "$1\\x"));
+        assertEquals("0:0:$1\\", RegExUtil.replaceFirst("", zeroWidth, (start, end) -> start + ":" + end + ":$1\\"));
+
+        assertEquals("[12]b34", RegExUtil.replaceFirst("12b34", digits, match -> "[" + match + "]"));
+        assertEquals("a[12]", RegExUtil.replaceFirst("a12", digits, match -> "[" + match + "]"));
+        assertEquals("[0,2]b34", RegExUtil.replaceFirst("12b34", digits, (s, e) -> "[" + s + "," + e + "]"));
+        assertEquals("a[1,3]", RegExUtil.replaceFirst("a12", digits, (s, e) -> "[" + s + "," + e + "]"));
+
+        assertEquals("HelloWorld456", RegExUtil.replaceFirst("Hello123World456", "\\d+", (String) null));
+        assertEquals("HelloWorld456", RegExUtil.replaceFirst("Hello123World456", digits, (String) null));
+        assertEquals("Hello123World", RegExUtil.replaceLast("Hello123World456", "\\d+", (String) null));
+        assertEquals("Hello123World", RegExUtil.replaceLast("Hello123World456", digits, (String) null));
     }
 }

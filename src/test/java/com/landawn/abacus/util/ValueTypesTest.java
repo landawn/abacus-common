@@ -53,8 +53,7 @@ public class ValueTypesTest extends TestBase {
         }
 
         @Test
-        public void isAlwaysTheNearestFloatToDoubleValue() {
-            // This is the contract the javadoc now states, and it holds by construction.
+        public void roundsRandomFractionsToNearestFloat() {
             final Random rnd = new Random(20260831L);
 
             for (int i = 0; i < 20_000; i++) {
@@ -62,23 +61,21 @@ public class ValueTypesTest extends TestBase {
                 final int d = rnd.nextInt(Integer.MAX_VALUE) + 1;
                 final Fraction f = Fraction.of(n, d);
 
-                assertEquals(Float.floatToIntBits((float) f.doubleValue()), Float.floatToIntBits(f.floatValue()),
-                        () -> "floatValue() must equal (float) doubleValue() for " + f);
+                final float expected = BigDecimal.valueOf(n).divide(BigDecimal.valueOf(d), java.math.MathContext.DECIMAL128).floatValue();
+                assertEquals(expected, f.floatValue(), f::toString);
             }
         }
 
         @Test
-        public void documentedDoubleRoundingCaveatIsReal() {
-            // The javadoc explicitly does NOT promise the nearest float to the exact rational.
-            // 2125113837/2125114027 is such a case: the exact value rounds to 0x3f7fffff, but the
-            // double quotient sits on the other side of the float midpoint and narrows to 0x3f7ffffe.
-            // Pinned so that anyone "fixing" this reads the javadoc first.
-            final Fraction f = Fraction.of(2125113837, 2125114027);
-
-            assertEquals(0x3f7ffffe, Float.floatToIntBits(f.floatValue()));
-            assertEquals(0x3f7fffff,
-                    Float.floatToIntBits(new BigDecimal(2125113837).divide(new BigDecimal(2125114027), java.math.MathContext.DECIMAL128).floatValue()),
-                    "the exactly-rounded value differs by one ULP");
+        public void distinguishesRoundedMidpointsFromExactTies() {
+            for (int sign : new int[] { 1, -1 }) {
+                // The double quotients round to midpoints; the exact values lie on opposite sides.
+                assertEquals(sign * Float.intBitsToFloat(0x3f7fffff), Fraction.of(sign * 2125113837, 2125114027).floatValue());
+                assertEquals(sign * Float.intBitsToFloat(0x3f000001), Fraction.of(sign * 685069776, 1370139307).floatValue());
+                // Exact midpoints round to the even significand on either side.
+                assertEquals(sign * 1.0f, Fraction.of(sign * 16777217, 16777216).floatValue());
+                assertEquals(sign * Float.intBitsToFloat(0x3f800002), Fraction.of(sign * 16777219, 16777216).floatValue());
+            }
         }
 
         @Test

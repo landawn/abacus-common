@@ -204,7 +204,8 @@ public class FloatStreamPerformanceMemoryTest extends TestBase {
 
             // retry: `a` is closed already (no second close call); the next input is closed and is rejected when reached
             final IllegalStateException rejected = assertThrows(IllegalStateException.class, iter::hasNext);
-            assertEquals("This stream is already terminated.", rejected.getMessage());
+            // deep review 2026-11-30 (round 11, E4): the message was "This stream is already terminated."
+            assertEquals("This stream is already closed.", rejected.getMessage());
             assertEquals(Arrays.asList("closeA"), log);
 
             // retry again: traversal continues with the input after the rejected one
@@ -220,7 +221,8 @@ public class FloatStreamPerformanceMemoryTest extends TestBase {
             final FloatStream twice = FloatStream.of(1f, 2f);
             final List<Float> collected = new ArrayList<>();
             final IllegalStateException repeated = assertThrows(IllegalStateException.class, () -> FloatStream.concat(twice, twice).forEach(collected::add));
-            assertEquals("This stream is already terminated.", repeated.getMessage());
+            // deep review 2026-11-30 (round 11, E4): the message was "This stream is already terminated."
+            assertEquals("This stream is already closed.", repeated.getMessage());
             assertEquals(Arrays.asList(1f, 2f), collected);
 
             // a terminal operation that fails on a closed input closes every other input

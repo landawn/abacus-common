@@ -3,6 +3,7 @@ package com.landawn.abacus.util;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.Test;
@@ -195,5 +196,32 @@ public class MutableDoubleTest extends TestBase {
         assertTrue(MutableDouble.of(0.0).toString().contains("0"));
         assertTrue(MutableDouble.of(Double.NaN).toString().contains("NaN"));
         assertTrue(MutableDouble.of(Double.POSITIVE_INFINITY).toString().contains("Infinity"));
+    }
+
+    @Test
+    public void testNaNPayloadsSignedZeroAndEdgeConversions() {
+        final MutableDouble canonicalNaN = MutableDouble.of(Double.NaN);
+        final MutableDouble payloadNaN = MutableDouble.of(Double.longBitsToDouble(0x7ff8000000000001L));
+        assertEquals(canonicalNaN, payloadNaN);
+        assertEquals(canonicalNaN.hashCode(), payloadNaN.hashCode());
+        assertEquals(0, canonicalNaN.compareTo(payloadNaN));
+        assertEquals(0, canonicalNaN.intValue());
+        assertEquals(0L, canonicalNaN.longValue());
+        assertEquals((byte) 0, canonicalNaN.byteValue());
+        assertEquals((short) 0, canonicalNaN.shortValue());
+
+        assertEquals(Integer.MAX_VALUE, MutableDouble.of(Double.POSITIVE_INFINITY).intValue());
+        assertEquals(Integer.MIN_VALUE, MutableDouble.of(Double.NEGATIVE_INFINITY).intValue());
+        assertEquals(Long.MAX_VALUE, MutableDouble.of(Double.POSITIVE_INFINITY).longValue());
+        assertEquals(Long.MIN_VALUE, MutableDouble.of(Double.NEGATIVE_INFINITY).longValue());
+
+        final MutableDouble md = MutableDouble.of(10.5);
+        assertThrows(IllegalArgumentException.class, () -> md.setIf(null, 20.0));
+        assertEquals(10.5, md.value(), DELTA);
+        assertThrows(IllegalStateException.class, () -> md.setIf(v -> {
+            throw new IllegalStateException("boom");
+        }, 20.0));
+        assertEquals(10.5, md.value(), DELTA);
+        assertThrows(NullPointerException.class, () -> md.compareTo(null));
     }
 }

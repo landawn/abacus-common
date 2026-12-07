@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.IOException;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
+import java.util.AbstractCollection;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -22,6 +23,8 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -1499,6 +1502,9 @@ public class StreamBaseTest extends TestBase {
         Assertions.assertTrue(StreamBase.isEmptyCloseHandlers(supplied.closeHandlers()));
 
         final Stream<Integer> deferred = Stream.defer(() -> supplied);
+        // deep review 2026-11-30 (round 5, S-11): closing an untraversed deferred stream no longer calls the supplier, so
+        // the traversal is started first; the supplied stream is then closed with the deferred one as before.
+        Assertions.assertTrue(deferred.iterator().hasNext());
         deferred.close();
 
         Assertions.assertEquals(1, closeCalls.get());
@@ -3366,9 +3372,10 @@ public class StreamBaseTest extends TestBase {
         final AtomicInteger closeCount = new AtomicInteger();
         final Stream<Integer> upstream = Stream.of(1, 2, 3).onClose(closeCount::incrementAndGet);
 
-        final Stream<Integer> result = upstream.transform(s -> null);
+        // deep review 2026-11-30 (round 12, D3): a null result is a NullPointerException, the upstream closed first (it used to return null)
+        final NullPointerException e = Assertions.assertThrows(NullPointerException.class, () -> upstream.transform(s -> null));
 
-        Assertions.assertNull(result);
+        Assertions.assertEquals("transfer returned null", e.getMessage());
         Assertions.assertEquals(1, closeCount.get());
         Assertions.assertThrows(IllegalStateException.class, upstream::count);
     }
@@ -3442,9 +3449,11 @@ public class StreamBaseTest extends TestBase {
             throw new IllegalStateException("supplier failure " + calls.incrementAndGet());
         };
 
-        final IllegalStateException closeFailure = Assertions.assertThrows(IllegalStateException.class, () -> Stream.defer(failing).map(x -> x).close());
-        Assertions.assertEquals(1, calls.get());
-        Assertions.assertEquals(0, closeFailure.getSuppressed().length);
+        // deep review 2026-11-30 (round 5, S-11): the close of a never-started Stream.defer stage no longer calls the
+        // supplier at all, as Seq.defer (it was called once and its failure thrown by close()). The IntStream case below
+        // shows the same for the primitive factories (round 6, primitive defer).
+        Assertions.assertDoesNotThrow(() -> Stream.defer(failing).map(x -> x).close());
+        Assertions.assertEquals(0, calls.get());
 
         // The failed traversal invokes it once; the terminal operation's close no longer invokes it again (2026-10-27 G137,
         // owner decision G035-02: a failed supplier outcome is memoized) - as on the deferred stream itself.
@@ -3460,21 +3469,52 @@ public class StreamBaseTest extends TestBase {
         final IntStream derived = IntStream.defer(() -> {
             throw new IllegalStateException("int supplier failure " + intCalls.incrementAndGet());
         }).map(x -> x);
-        Assertions.assertThrows(IllegalStateException.class, derived::close);
+        // deep review 2026-11-30 (round 6, primitive defer): as Stream.defer above - the supplier is not called and
+        // close() does not fail (it was called once and its failure thrown by close()).
+        Assertions.assertDoesNotThrow(() -> derived.close());
+        Assertions.assertEquals(0, intCalls.get());
+
+        // A failed traversal invokes it once; the terminal operation's close does not invoke it again.
+        Assertions.assertThrows(IllegalStateException.class, () -> IntStream.defer(() -> {
+            throw new IllegalStateException("int supplier failure " + intCalls.incrementAndGet());
+        }).map(x -> x).filter(x -> true).count());
         Assertions.assertEquals(1, intCalls.get());
     }
 
     // G117-01: the supplier-based close handler runs at most once, like every handler created by LocalRunnable.wrap.
+    // deep review 2026-11-30 (round 6, primitive defer): StreamBase.newCloseHandler(Supplier) was removed with its last
+    // callers, the primitive defer factories. Every defer factory now runs DeferredSupplier.closeSupplied() from a
+    // run-once handler of its own; that handler closes the supplied stream once and never invokes the supplier.
     @Test
     public void testNewCloseHandlerSupplier_runsAtMostOnce() {
         final AtomicInteger calls = new AtomicInteger();
-        final LocalRunnable handler = StreamBase.newCloseHandler((java.util.function.Supplier<Stream<Integer>>) () -> {
-            throw new IllegalStateException("supplier failure " + calls.incrementAndGet());
+        final AtomicInteger closes = new AtomicInteger();
+        final StreamBase.DeferredSupplier<Stream<Integer>> deferred = StreamBase.deferredSupplier(() -> {
+            calls.incrementAndGet();
+            return Stream.of(1).onClose(closes::incrementAndGet);
         });
+        final LocalRunnable handler = StreamBase.newCloseHandler((Runnable) deferred::closeSupplied);
 
-        Assertions.assertThrows(IllegalStateException.class, handler::run);
+        Assertions.assertNotNull(deferred.get());
+        handler.run();
         handler.run();
         Assertions.assertEquals(1, calls.get());
+        Assertions.assertEquals(1, closes.get());
+        Assertions.assertNull(deferred.get()); // closed: no stream any more, and the supplier is not invoked again
+        Assertions.assertEquals(1, calls.get());
+
+        // A supplier that has never been called is not invoked by the handler (it was, once, and its failure thrown by
+        // the first run), nor by a traversal that comes after the close.
+        final AtomicInteger failingCalls = new AtomicInteger();
+        final StreamBase.DeferredSupplier<Stream<Integer>> neverCalled = StreamBase.deferredSupplier(() -> {
+            throw new IllegalStateException("supplier failure " + failingCalls.incrementAndGet());
+        });
+        final LocalRunnable neverCalledHandler = StreamBase.newCloseHandler((Runnable) neverCalled::closeSupplied);
+
+        Assertions.assertDoesNotThrow(neverCalledHandler::run);
+        neverCalledHandler.run();
+        Assertions.assertNull(neverCalled.get());
+        Assertions.assertEquals(0, failingCalls.get());
     }
 
     // ---- deep review 2026-10-26 G117 end ----
@@ -3490,18 +3530,27 @@ public class StreamBaseTest extends TestBase {
             throw new IllegalStateException("supplier failure " + calls.incrementAndGet());
         };
 
+        // deep review 2026-11-30 (round 5, S-11): a never-traversed Stream.defer / EntryStream.defer no longer calls its
+        // supplier when it is closed (as Seq.defer), so these closes neither fail nor run it: 0 calls where there was 1.
         final Stream<Integer> parent = Stream.defer(failing);
         final Stream<Integer> derived = parent.map(x -> x);
-        Assertions.assertThrows(IllegalStateException.class, parent::close);
+        Assertions.assertDoesNotThrow(() -> parent.close());
         derived.close();
+        Assertions.assertEquals(0, calls.get());
+
+        // The scenario of G117-01 with the supplier run (and failed) by a traversal: neither close runs it again.
+        final Stream<Integer> failedParent = Stream.defer(failing);
+        final Stream<Integer> failedDerived = failedParent.map(x -> x);
+        Assertions.assertThrows(IllegalStateException.class, () -> failedParent.iterator().hasNext());
+        failedParent.close();
+        failedDerived.close();
         Assertions.assertEquals(1, calls.get());
 
         calls.set(0);
-        final IllegalStateException entryFailure = Assertions.assertThrows(IllegalStateException.class, () -> EntryStream.<String, Integer> defer(() -> {
+        Assertions.assertDoesNotThrow(() -> EntryStream.<String, Integer> defer(() -> {
             throw new IllegalStateException("entry supplier failure " + calls.incrementAndGet());
         }).filter((k, v) -> true).close());
-        Assertions.assertEquals(1, calls.get());
-        Assertions.assertEquals(0, entryFailure.getSuppressed().length);
+        Assertions.assertEquals(0, calls.get());
 
         // Fails on the first call only: closing the never-started derived stage must not open a source just to close it.
         final AtomicInteger transientCalls = new AtomicInteger();
@@ -3513,8 +3562,8 @@ public class StreamBaseTest extends TestBase {
 
             return Stream.of(1, 2).onClose(suppliedCloses::incrementAndGet);
         }).map(x -> x);
-        Assertions.assertThrows(IllegalStateException.class, transientDerived::close);
-        Assertions.assertEquals(1, transientCalls.get());
+        Assertions.assertDoesNotThrow(() -> transientDerived.close()); // round 5, S-11: the supplier is not called at all (was once)
+        Assertions.assertEquals(0, transientCalls.get());
         Assertions.assertEquals(0, suppliedCloses.get());
     }
 
@@ -3529,15 +3578,25 @@ public class StreamBaseTest extends TestBase {
             return Stream.of(1, 2, 3).onClose(() -> events.add("supplied"));
         };
 
+        // deep review 2026-11-30 (round 5, S-11): a never-started deferred stream no longer calls its supplier at close (as
+        // Seq.defer), so nothing is supplied - 0 calls and no "supplied" event where there was one; the other handlers run
+        // as before.
         Stream.defer(ok).onClose(() -> events.add("a")).map(x -> x).onClose(() -> events.add("b")).filter(x -> true).close();
-        Assertions.assertEquals(1, calls.get());
-        Assertions.assertEquals(Arrays.asList("supplied", "a", "b"), events);
+        Assertions.assertEquals(0, calls.get());
+        Assertions.assertEquals(Arrays.asList("a", "b"), events);
 
         calls.set(0);
         events.clear();
         Stream.defer(ok).map(x -> x).close();
+        Assertions.assertEquals(0, calls.get());
+        Assertions.assertEquals(Arrays.asList(), events);
+
+        // The handler order when a traversal has supplied a stream is unchanged: the supplied stream is closed first.
+        calls.set(0);
+        events.clear();
+        Assertions.assertEquals(3, Stream.defer(ok).onClose(() -> events.add("a")).map(x -> x).onClose(() -> events.add("b")).filter(x -> true).count());
         Assertions.assertEquals(1, calls.get());
-        Assertions.assertEquals(Arrays.asList("supplied"), events);
+        Assertions.assertEquals(Arrays.asList("supplied", "a", "b"), events);
 
         calls.set(0);
         events.clear();
@@ -3545,19 +3604,36 @@ public class StreamBaseTest extends TestBase {
         Assertions.assertEquals(1, calls.get());
         Assertions.assertEquals(Arrays.asList("supplied"), events);
 
+        // round 5, S-11: the failing supplier is not called by the close of the never-started stream, so the first failing
+        // handler is the primary failure (it used to be suppressed on the supplier's failure) ...
         final AtomicInteger failingCalls = new AtomicInteger();
-        final IllegalStateException failure = Assertions.assertThrows(IllegalStateException.class, () -> Stream.<Integer> defer(() -> {
+        final IllegalArgumentException failure = Assertions.assertThrows(IllegalArgumentException.class, () -> Stream.<Integer> defer(() -> {
             throw new IllegalStateException("supplier failure " + failingCalls.incrementAndGet());
         }).onClose(() -> {
             throw new IllegalArgumentException("handler a");
         }).map(x -> x).onClose(() -> {
             throw new UnsupportedOperationException("handler b");
         }).close());
-        Assertions.assertEquals("supplier failure 1", failure.getMessage());
+        Assertions.assertEquals("handler a", failure.getMessage());
+        Assertions.assertEquals(0, failingCalls.get());
+        Assertions.assertEquals(1, failure.getSuppressed().length);
+        Assertions.assertEquals("handler b", failure.getSuppressed()[0].getMessage());
+
+        // ... and when a terminal operation ran the supplier, its failure is the primary one, as before: the failure of the
+        // close (the first failing handler, with the later one suppressed on it) is suppressed on it.
+        final IllegalStateException traversalFailure = Assertions.assertThrows(IllegalStateException.class, () -> Stream.<Integer> defer(() -> {
+            throw new IllegalStateException("supplier failure " + failingCalls.incrementAndGet());
+        }).onClose(() -> {
+            throw new IllegalArgumentException("handler a");
+        }).map(x -> x).onClose(() -> {
+            throw new UnsupportedOperationException("handler b");
+        }).count());
+        Assertions.assertEquals("supplier failure 1", traversalFailure.getMessage());
         Assertions.assertEquals(1, failingCalls.get());
-        Assertions.assertEquals(2, failure.getSuppressed().length);
-        Assertions.assertEquals("handler a", failure.getSuppressed()[0].getMessage());
-        Assertions.assertEquals("handler b", failure.getSuppressed()[1].getMessage());
+        Assertions.assertEquals(1, traversalFailure.getSuppressed().length);
+        Assertions.assertEquals("handler a", traversalFailure.getSuppressed()[0].getMessage());
+        Assertions.assertEquals(1, traversalFailure.getSuppressed()[0].getSuppressed().length);
+        Assertions.assertEquals("handler b", traversalFailure.getSuppressed()[0].getSuppressed()[0].getMessage());
     }
 
     // ---- deep review 2026-10-26 verify G124 end ----
@@ -3661,15 +3737,18 @@ public class StreamBaseTest extends TestBase {
     @Test
     public void testDefer_successfulSupplierIsCalledOnceAndItsStreamClosedOnce() {
         for (final String variant : DEFER_VARIANTS) {
-            // Never traversed: closing invokes the supplier once, so that the supplied stream can be closed.
+            // Never traversed: closing does not invoke the supplier, so nothing is supplied and nothing is closed.
             final AtomicInteger calls = new AtomicInteger();
             final AtomicInteger closes = new AtomicInteger();
             final BaseStream<?, ?, ?, ?, ?, ?, ?, ?> neverTraversed = deferredOf(variant, calls, null, closes);
             Assertions.assertEquals(0, calls.get(), variant);
             neverTraversed.close();
             neverTraversed.close();
-            Assertions.assertEquals(1, calls.get(), variant);
-            Assertions.assertEquals(1, closes.get(), variant);
+            // deep review 2026-11-30 (round 5, S-11): Stream.defer and EntryStream.defer (built on it) no longer call the
+            // supplier here, as Seq.defer: nothing is supplied, so nothing is closed. Round 6 (primitive defer): the same
+            // for the primitive factories, which until then invoked it once so that the supplied stream could be closed.
+            Assertions.assertEquals(0, calls.get(), variant);
+            Assertions.assertEquals(0, closes.get(), variant);
 
             // Traversed by a terminal operation, then closed again: one call in total.
             calls.set(0);
@@ -3698,9 +3777,12 @@ public class StreamBaseTest extends TestBase {
             final AtomicInteger calls = new AtomicInteger();
             final BaseStream<?, ?, ?, ?, ?, ?, ?, ?> stream = deferredOf(variant, calls, failure, new AtomicInteger());
 
-            Assertions.assertSame(failure, Assertions.assertThrows(IllegalStateException.class, stream::close), variant);
+            // deep review 2026-11-30 (round 5, S-11): Stream.defer and EntryStream.defer (built on it) no longer call the
+            // supplier when a never-traversed stream is closed, as Seq.defer. Round 6 (primitive defer): nor do the
+            // primitive factories (their first close() threw the supplier's failure, after one call).
+            Assertions.assertDoesNotThrow(stream::close, variant);
             stream.close();
-            Assertions.assertEquals(1, calls.get(), variant);
+            Assertions.assertEquals(0, calls.get(), variant);
         }
     }
 
@@ -4031,7 +4113,13 @@ public class StreamBaseTest extends TestBase {
     public void testNewCloseHandlerNulls() {
         assertSame(StreamBase.EMPTY_CLOSE_HANDLER, StreamBase.newCloseHandler((StreamBase) null));
 
-        final Runnable r = StreamBase.newCloseHandler((Supplier<? extends StreamBase>) null);
+        // deep review 2026-11-30 (round 6, primitive defer): newCloseHandler(Supplier) was removed with its last callers,
+        // the primitive defer factories. What every defer factory uses now - DeferredSupplier.closeSupplied() in a
+        // run-once handler - does not invoke a supplier that was never called.
+        final Supplier<Stream<Integer>> neverCalled = () -> {
+            throw new AssertionError("must not be called");
+        };
+        final Runnable r = StreamBase.newCloseHandler((Runnable) StreamBase.deferredSupplier(neverCalled)::closeSupplied);
         r.run(); // nothing supplied: must be a harmless no-op
         r.run();
     }
@@ -4196,5 +4284,361 @@ public class StreamBaseTest extends TestBase {
         assertEquals(1, ex.getSuppressed().length);
         assertTrue(ex.getSuppressed()[0] instanceof IllegalStateException);
         assertEquals(List.of("close"), calls);
+    }
+
+    @Test
+    public void testDefaultAsyncExecutorCancelWhileRunningPreservesActiveThreadCount() throws Exception {
+        final java.lang.reflect.Field field = StreamBase.class.getDeclaredField("ACTIVE_THREAD_NUM");
+        field.setAccessible(true);
+        final AtomicInteger activeThreadNum = (AtomicInteger) field.get(null);
+
+        // Allow any stray background task from an earlier test to finish unwinding before sampling baseline
+        final long settleDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
+        while (activeThreadNum.get() > 0 && System.nanoTime() < settleDeadline) {
+            Thread.yield();
+        }
+
+        // Case 1: Throwables.Runnable task cancelled with cancel(false) while actively running
+        {
+            final CountDownLatch started = new CountDownLatch(1);
+            final CountDownLatch release = new CountDownLatch(1);
+            final CountDownLatch finished = new CountDownLatch(1);
+            final int before = activeThreadNum.get();
+
+            final ContinuableFuture<Void> future = StreamBase.DEFAULT_ASYNC_EXECUTOR.execute((Throwables.Runnable<Exception>) () -> {
+                started.countDown();
+                try {
+                    release.await(5, TimeUnit.SECONDS);
+                } finally {
+                    finished.countDown();
+                }
+            });
+
+            try {
+                assertTrue(started.await(5, TimeUnit.SECONDS));
+                assertTrue(activeThreadNum.get() >= before + 1);
+                assertTrue(future.cancel(false));
+                // Must still count the occupied worker thread until the task actually exits
+                assertTrue(activeThreadNum.get() >= before + 1);
+            } finally {
+                release.countDown();
+            }
+
+            assertTrue(finished.await(5, TimeUnit.SECONDS));
+            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (activeThreadNum.get() > before && System.nanoTime() < deadline) {
+                Thread.yield();
+            }
+            assertTrue(activeThreadNum.get() <= before);
+        }
+
+        // Case 2: Callable task cancelled with cancel(true) while delaying exit after interrupt
+        {
+            final CountDownLatch started = new CountDownLatch(1);
+            final CountDownLatch interrupted = new CountDownLatch(1);
+            final CountDownLatch release = new CountDownLatch(1);
+            final CountDownLatch finished = new CountDownLatch(1);
+            final int before = activeThreadNum.get();
+
+            final ContinuableFuture<String> future = StreamBase.DEFAULT_ASYNC_EXECUTOR.execute((Callable<String>) () -> {
+                started.countDown();
+                try {
+                    try {
+                        release.await(5, TimeUnit.SECONDS);
+                    } catch (final InterruptedException e) {
+                        interrupted.countDown();
+                        release.await(5, TimeUnit.SECONDS);
+                    }
+                    return "done";
+                } finally {
+                    finished.countDown();
+                }
+            });
+
+            try {
+                assertTrue(started.await(5, TimeUnit.SECONDS));
+                assertTrue(activeThreadNum.get() >= before + 1);
+                assertTrue(future.cancel(true));
+                assertTrue(interrupted.await(5, TimeUnit.SECONDS));
+                // Worker is still running past the interrupt; ACTIVE_THREAD_NUM must not have been decremented yet
+                assertTrue(activeThreadNum.get() >= before + 1);
+            } finally {
+                release.countDown();
+            }
+
+            assertTrue(finished.await(5, TimeUnit.SECONDS));
+            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (activeThreadNum.get() > before && System.nanoTime() < deadline) {
+                Thread.yield();
+            }
+            assertTrue(activeThreadNum.get() <= before);
+        }
+    }
+
+    @Test
+    public void testIterateClosingOnFailureUsesPolymorphicIsClosed() {
+        final AtomicInteger closeCalls = new AtomicInteger();
+        final AtomicInteger handlerCalls = new AtomicInteger();
+
+        // Subclass reports isClosed() == true while StreamBase.isClosed field remains false
+        final IteratorStream<String> alreadyClosedByOverride = new IteratorStream<String>(Collections.emptyIterator()) {
+            @Override
+            protected boolean isClosed() {
+                return true;
+            }
+
+            @Override
+            ObjIteratorEx<String> iteratorEx() {
+                throw new IllegalStateException("iter failure");
+            }
+
+            @Override
+            public void close() {
+                closeCalls.incrementAndGet();
+            }
+        };
+
+        final IllegalStateException ex1 = assertThrows(IllegalStateException.class,
+                () -> StreamBase.iterateClosingOnFailure(alreadyClosedByOverride, Collections.singletonList(handlerCalls::incrementAndGet)));
+        assertEquals("iter failure", ex1.getMessage());
+        assertEquals(0, closeCalls.get(), "polymorphic isClosed() == true must skip closing the source");
+        assertEquals(1, handlerCalls.get());
+
+        // Subclass reports isClosed() == false: close() must be invoked and its failure suppressed
+        final IteratorStream<String> openFailing = new IteratorStream<String>(Collections.emptyIterator()) {
+            @Override
+            ObjIteratorEx<String> iteratorEx() {
+                throw new IllegalStateException("open iter failure");
+            }
+
+            @Override
+            public void close() {
+                closeCalls.incrementAndGet();
+                throw new IllegalArgumentException("close failure");
+            }
+        };
+
+        final IllegalStateException ex2 = assertThrows(IllegalStateException.class,
+                () -> StreamBase.iterateClosingOnFailure(openFailing, Collections.singletonList(handlerCalls::incrementAndGet)));
+        assertEquals("open iter failure", ex2.getMessage());
+        assertEquals(1, closeCalls.get());
+        assertEquals(2, handlerCalls.get());
+        assertEquals(1, ex2.getSuppressed().length);
+        assertTrue(ex2.getSuppressed()[0] instanceof IllegalArgumentException);
+    }
+
+    @Test
+    public void testCompleteAndShutdownTempExecutorCollectionOverloadFailureCleanupAndSuppression() {
+        // Case 1: future.get() fails with ExecutionException while eHolder is null -> closes all streams and suppresses close failure
+        {
+            final ExecutorService raw = Executors.newSingleThreadExecutor();
+            final AsyncExecutor tempExecutor = new AsyncExecutor(raw);
+            final AtomicBoolean s1Closed = new AtomicBoolean(false);
+            final AtomicBoolean s2Closed = new AtomicBoolean(false);
+            final Stream<Integer> s1 = Stream.of(1).onClose(() -> s1Closed.set(true));
+            final Stream<Integer> s2 = Stream.of(2).onClose(() -> {
+                s2Closed.set(true);
+                throw new IllegalArgumentException("s2 close failed");
+            });
+
+            final List<ContinuableFuture<Void>> futures = Collections.singletonList(tempExecutor.execute((Throwables.Runnable<Exception>) () -> {
+                throw new IllegalStateException("task boom");
+            }));
+
+            try {
+                final RuntimeException ex = assertThrows(RuntimeException.class,
+                        () -> StreamBase.completeAndShutdownTempExecutor(futures, Holder.of(null), Arrays.asList(s1, s2), tempExecutor));
+                assertTrue(s1Closed.get());
+                assertTrue(s2Closed.get());
+                assertEquals(1, ex.getSuppressed().length);
+                assertTrue(ex.getSuppressed()[0] instanceof IllegalArgumentException);
+                // tempExecutor was shut down (rejects new submissions)
+                assertThrows(IllegalStateException.class, () -> tempExecutor.execute((Throwables.Runnable<Exception>) () -> {
+                }));
+            } finally {
+                raw.shutdownNow();
+            }
+        }
+
+        // Case 2: cancelled future while eHolder is null -> closes streams and suppresses close failure
+        {
+            final ExecutorService raw = Executors.newSingleThreadExecutor();
+            final AsyncExecutor tempExecutor = new AsyncExecutor(raw);
+            final CountDownLatch gate = new CountDownLatch(1);
+            final AtomicBoolean streamClosed = new AtomicBoolean(false);
+            final Stream<Integer> s = Stream.of(1).onClose(() -> {
+                streamClosed.set(true);
+                throw new IllegalArgumentException("cancel close failed");
+            });
+
+            // Occupy the single worker so the second task stays queued and can be cancelled cleanly
+            final ContinuableFuture<Void> blocker = tempExecutor.execute((Throwables.Runnable<Exception>) () -> gate.await(5, TimeUnit.SECONDS));
+            final ContinuableFuture<Void> cancelled = tempExecutor.execute((Throwables.Runnable<Exception>) () -> {
+            });
+            assertTrue(cancelled.cancel(false));
+
+            try {
+                final CancellationException ex = assertThrows(CancellationException.class, () -> StreamBase
+                        .completeAndShutdownTempExecutor(Collections.singletonList(cancelled), Holder.of(null), Collections.singletonList(s), tempExecutor));
+                assertTrue(streamClosed.get());
+                assertEquals(1, ex.getSuppressed().length);
+                assertTrue(ex.getSuppressed()[0] instanceof IllegalArgumentException);
+            } finally {
+                gate.countDown();
+                blocker.cancel(true);
+                raw.shutdownNow();
+            }
+        }
+
+        // Case 3: eHolder failure takes precedence and attaches stream close failure as suppressed
+        {
+            final ExecutorService raw = Executors.newSingleThreadExecutor();
+            final AsyncExecutor tempExecutor = new AsyncExecutor(raw);
+            final AtomicBoolean streamClosed = new AtomicBoolean(false);
+            final Stream<Integer> s = Stream.of(1).onClose(() -> {
+                streamClosed.set(true);
+                throw new IllegalArgumentException("eHolder close failed");
+            });
+            final Holder<Throwable> eHolder = Holder.of(new IllegalStateException("worker boom"));
+            final List<ContinuableFuture<Void>> futures = Collections.singletonList(tempExecutor.execute((Throwables.Runnable<Exception>) () -> {
+            }));
+
+            try {
+                final IllegalStateException ex = assertThrows(IllegalStateException.class,
+                        () -> StreamBase.completeAndShutdownTempExecutor(futures, eHolder, Collections.singletonList(s), tempExecutor));
+                assertEquals("worker boom", ex.getMessage());
+                assertTrue(streamClosed.get());
+                assertEquals(1, ex.getSuppressed().length);
+                assertTrue(ex.getSuppressed()[0] instanceof IllegalArgumentException);
+            } finally {
+                raw.shutdownNow();
+            }
+        }
+
+        // Case 4: success path leaves streams open
+        {
+            final ExecutorService raw = Executors.newSingleThreadExecutor();
+            final AsyncExecutor tempExecutor = new AsyncExecutor(raw);
+            final AtomicBoolean streamClosed = new AtomicBoolean(false);
+            final Stream<Integer> s = Stream.of(1).onClose(() -> streamClosed.set(true));
+            final List<ContinuableFuture<Void>> futures = Collections.singletonList(tempExecutor.execute((Throwables.Runnable<Exception>) () -> {
+            }));
+
+            try {
+                StreamBase.completeAndShutdownTempExecutor(futures, Holder.of(null), Collections.singletonList(s), tempExecutor);
+                assertFalse(streamClosed.get());
+                s.close();
+                assertTrue(streamClosed.get());
+            } finally {
+                raw.shutdownNow();
+            }
+        }
+    }
+
+    @Test
+    public void testCreateMultisetClosesStreamAndSuppressesCloseFailureOnException() {
+        final Collection<String> failingCollection = new AbstractCollection<>() {
+            @Override
+            public Iterator<String> iterator() {
+                throw new IllegalStateException("collection iterator boom");
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+        };
+
+        // intersection closes stream when Multiset.create(c) throws
+        final AtomicBoolean closed1 = new AtomicBoolean(false);
+        final IllegalStateException ex1 = assertThrows(IllegalStateException.class,
+                () -> Stream.of("a", "b").onClose(() -> closed1.set(true)).intersection(failingCollection));
+        assertEquals("collection iterator boom", ex1.getMessage());
+        assertTrue(closed1.get());
+
+        // difference closes stream and attaches close failure as suppressed exception
+        final AtomicBoolean closed2 = new AtomicBoolean(false);
+        final IllegalStateException ex2 = assertThrows(IllegalStateException.class, () -> Stream.of("a", "b").onClose(() -> {
+            closed2.set(true);
+            throw new IllegalArgumentException("close boom");
+        }).difference(failingCollection));
+        assertEquals("collection iterator boom", ex2.getMessage());
+        assertTrue(closed2.get());
+        assertEquals(1, ex2.getSuppressed().length);
+        assertTrue(ex2.getSuppressed()[0] instanceof IllegalArgumentException);
+
+        // symmetricDifference also closes stream on failure
+        final AtomicBoolean closed3 = new AtomicBoolean(false);
+        assertThrows(IllegalStateException.class, () -> Stream.of("a", "b").onClose(() -> closed3.set(true)).symmetricDifference(failingCollection));
+        assertTrue(closed3.get());
+    }
+
+    @Test
+    public void testWave6SumFloatToRuntimeExceptionCloseOpenedSourceAndDeferredSupplier() {
+        // sum(float[], int, int) widens to double to avoid float overflow and precision loss
+        assertEquals(2.0 * Float.MAX_VALUE, StreamBase.sum(new float[] { Float.MAX_VALUE, Float.MAX_VALUE }, 0, 2));
+        assertEquals(16777217.0, StreamBase.sum(new float[] { 16777216.0f, 1.0f }, 0, 2));
+
+        // toRuntimeException(Exception) rethrows Error causes and preserves suppressed exceptions from wrappers
+        final AssertionError err = new AssertionError("wrapped error");
+        final java.util.concurrent.ExecutionException execWithErr = new java.util.concurrent.ExecutionException(err);
+        final IllegalStateException suppressedOnWrapper = new IllegalStateException("wrapper suppressed");
+        execWithErr.addSuppressed(suppressedOnWrapper);
+        final AssertionError thrownErr = assertThrows(AssertionError.class, () -> StreamBase.toRuntimeException(execWithErr));
+        assertSame(err, thrownErr);
+        assertEquals(1, thrownErr.getSuppressed().length);
+        assertSame(suppressedOnWrapper, thrownErr.getSuppressed()[0]);
+
+        final IllegalArgumentException cause = new IllegalArgumentException("inner cause");
+        final java.util.concurrent.ExecutionException execWithRuntime = new java.util.concurrent.ExecutionException(cause);
+        final IllegalStateException suppressed2 = new IllegalStateException("suppressed2");
+        execWithRuntime.addSuppressed(suppressed2);
+        final RuntimeException unwrapped = StreamBase.toRuntimeException(execWithRuntime);
+        assertSame(cause, unwrapped);
+        assertEquals(1, unwrapped.getSuppressed().length);
+        assertSame(suppressed2, unwrapped.getSuppressed()[0]);
+
+        // closeOpenedSource restores interrupt status if close throws InterruptedException
+        final RuntimeException primary = new RuntimeException("primary");
+        try {
+            StreamBase.closeOpenedSource(() -> {
+                throw new InterruptedException("close interrupted");
+            }, primary);
+            assertTrue(Thread.currentThread().isInterrupted());
+            assertEquals(1, primary.getSuppressed().length);
+            assertTrue(primary.getSuppressed()[0] instanceof InterruptedException);
+        } finally {
+            Thread.interrupted();
+        }
+
+        // DeferredSupplier closes the stream its supplier still returned after it caught the re-entry failure.
+        // deep review 2026-11-30 (round 6, primitive defer): closeSupplied() no longer invokes a supplier that has never
+        // been called (this test let it run the supplier and fail), so the call now comes from a traversal, get(): it
+        // fails with the recursion failure, and closeSupplied() then closes the stream the supplier returned.
+        final AtomicBoolean returnedClosed = new AtomicBoolean(false);
+        final AtomicReference<StreamBase.DeferredSupplier<Stream<Integer>>> ref = new AtomicReference<>();
+        final StreamBase.DeferredSupplier<Stream<Integer>> deferred = new StreamBase.DeferredSupplier<>(() -> {
+            try {
+                ref.get().get();
+            } catch (final IllegalStateException expected) {
+                // Caught recursive re-entry, still returns a freshly opened stream
+            }
+            return Stream.of(1, 2).onClose(() -> returnedClosed.set(true));
+        });
+        ref.set(deferred);
+        assertThrows(IllegalStateException.class, deferred::get);
+        assertFalse(returnedClosed.get());
+        deferred.closeSupplied();
+        assertTrue(returnedClosed.get());
+
+        // closeSupplied() before any call: the supplier is not invoked, and a later get() gets no stream
+        final AtomicInteger neverCalled = new AtomicInteger();
+        final StreamBase.DeferredSupplier<Stream<Integer>> closedFirst = new StreamBase.DeferredSupplier<>(() -> {
+            neverCalled.incrementAndGet();
+            return Stream.of(1);
+        });
+        closedFirst.closeSupplied();
+        assertNull(closedFirst.get());
+        assertEquals(0, neverCalled.get());
     }
 }

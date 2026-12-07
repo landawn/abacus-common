@@ -11,23 +11,35 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.sql.Timestamp;
+import java.time.LocalDate;
+import java.util.AbstractCollection;
 import java.util.AbstractList;
+import java.util.AbstractSequentialList;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.ConcurrentModificationException;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.LinkedList;
 import java.util.List;
+import java.util.ListIterator;
 import java.util.Map;
 import java.util.NavigableMap;
 import java.util.NavigableSet;
+import java.util.Objects;
 import java.util.Random;
 import java.util.Set;
 import java.util.SortedMap;
@@ -214,7 +226,8 @@ public class CommonUtilTest extends CommonUtilTestSupport {
     }
 
     @Test
-    public void testCollectionReorderingPreservesRepeatedFailure() {
+    public void testCollectionReorderingPropagatesFailureWithoutRestore() {
+        // replaceElements has no rollback since 2026-11-27: the failure propagates as is and the collection stays empty.
         final List<java.util.function.Consumer<Collection<Integer>>> reorderings = Arrays.asList(N::reverse, c -> CommonUtil.rotate(c, 1), N::shuffle,
                 c -> CommonUtil.shuffle(c, new Random(1)));
         for (final java.util.function.Consumer<Collection<Integer>> reordering : reorderings) {
@@ -233,7 +246,7 @@ public class CommonUtilTest extends CommonUtilTestSupport {
                 values.add(1);
                 values.add(2);
                 assertSame(failure, assertThrows(Throwable.class, () -> reordering.accept(values)));
-                assertEquals(2, attempts[0], "repopulation and restoration must both be attempted");
+                assertEquals(1, attempts[0], "only the repopulation is attempted");
                 assertEquals(0, failure.getSuppressed().length);
                 assertTrue(values.isEmpty());
             }
@@ -962,6 +975,59 @@ public class CommonUtilTest extends CommonUtilTestSupport {
         assertEquals(Arrays.asList(1, 2, 3, 1, 2), CommonUtil.cycleToSize(Arrays.asList(1, 2, 3), 5));
         assertEquals(6, CommonUtil.cycleToSize(Arrays.asList(1, 2), 6).size());
         assertEquals(0, CommonUtil.cycleToSize(Arrays.asList(1, 2), 0).size());
+    }
+
+    @Test
+    public void testPadRightBulkAppendsCopyOnWritePadding() {
+        class CountingList extends java.util.concurrent.CopyOnWriteArrayList<String> {
+            private static final long serialVersionUID = 1L;
+
+            int appends;
+            int bulkAppends;
+
+            @Override
+            public boolean add(final String value) {
+                appends++;
+                return super.add(value);
+            }
+
+            @Override
+            public boolean addAll(final Collection<? extends String> values) {
+                bulkAppends++;
+                return super.addAll(values);
+            }
+        }
+
+        final CountingList list = new CountingList();
+        list.add("first");
+        assertTrue(N.padRight(list, 4, null));
+        assertEquals(Arrays.asList("first", null, null, null), list);
+        assertFalse(N.padRight(list, 4, "unused"));
+        assertEquals(1, list.appends);
+        assertEquals(1, list.bulkAppends);
+    }
+
+    @Test
+    public void testGetElementUsesIndexesBelowSaturatedListSize() {
+        final List<Integer> list = new AbstractList<>() {
+            @Override
+            public int size() {
+                return Integer.MAX_VALUE;
+            }
+
+            @Override
+            public Integer get(final int index) {
+                return index;
+            }
+
+            @Override
+            public Iterator<Integer> iterator() {
+                throw new AssertionError("A known-valid list index needs no traversal");
+            }
+        };
+
+        assertEquals(Integer.MAX_VALUE - 1, N.getElement(list, Integer.MAX_VALUE - 1).intValue());
+        assertEquals(Integer.MAX_VALUE - 1, N.getElement(list, Integer.MAX_VALUE - 1L).intValue());
     }
 
     @Test
@@ -1914,5 +1980,1539 @@ public class CommonUtilTest extends CommonUtilTestSupport {
         assertSame("x", n.get());
         final Optional<String> o = CommonUtil.findFirstNonNull(Arrays.asList(null, "x"), s -> true);
         assertEquals("x", o.get());
+    }
+
+    public interface ProxyChildInterface {
+        String ping();
+    }
+
+    public static class WideBean1 {
+        private int p0, p1, p2, p3, p4, p5, p6, p7, p8, p9;
+
+        public int getP0() {
+            return p0;
+        }
+
+        public void setP0(final int p0) {
+            this.p0 = p0;
+        }
+
+        public int getP1() {
+            return p1;
+        }
+
+        public void setP1(final int p1) {
+            this.p1 = p1;
+        }
+
+        public int getP2() {
+            return p2;
+        }
+
+        public void setP2(final int p2) {
+            this.p2 = p2;
+        }
+
+        public int getP3() {
+            return p3;
+        }
+
+        public void setP3(final int p3) {
+            this.p3 = p3;
+        }
+
+        public int getP4() {
+            return p4;
+        }
+
+        public void setP4(final int p4) {
+            this.p4 = p4;
+        }
+
+        public int getP5() {
+            return p5;
+        }
+
+        public void setP5(final int p5) {
+            this.p5 = p5;
+        }
+
+        public int getP6() {
+            return p6;
+        }
+
+        public void setP6(final int p6) {
+            this.p6 = p6;
+        }
+
+        public int getP7() {
+            return p7;
+        }
+
+        public void setP7(final int p7) {
+            this.p7 = p7;
+        }
+
+        public int getP8() {
+            return p8;
+        }
+
+        public void setP8(final int p8) {
+            this.p8 = p8;
+        }
+
+        public int getP9() {
+            return p9;
+        }
+
+        public void setP9(final int p9) {
+            this.p9 = p9;
+        }
+    }
+
+    public static class WideBean2 {
+        private int p0, p1, p2, p3, p4, p5, p6, p7, p8, extra;
+
+        public int getP0() {
+            return p0;
+        }
+
+        public void setP0(final int p0) {
+            this.p0 = p0;
+        }
+
+        public int getP1() {
+            return p1;
+        }
+
+        public void setP1(final int p1) {
+            this.p1 = p1;
+        }
+
+        public int getP2() {
+            return p2;
+        }
+
+        public void setP2(final int p2) {
+            this.p2 = p2;
+        }
+
+        public int getP3() {
+            return p3;
+        }
+
+        public void setP3(final int p3) {
+            this.p3 = p3;
+        }
+
+        public int getP4() {
+            return p4;
+        }
+
+        public void setP4(final int p4) {
+            this.p4 = p4;
+        }
+
+        public int getP5() {
+            return p5;
+        }
+
+        public void setP5(final int p5) {
+            this.p5 = p5;
+        }
+
+        public int getP6() {
+            return p6;
+        }
+
+        public void setP6(final int p6) {
+            this.p6 = p6;
+        }
+
+        public int getP7() {
+            return p7;
+        }
+
+        public void setP7(final int p7) {
+            this.p7 = p7;
+        }
+
+        public int getP8() {
+            return p8;
+        }
+
+        public void setP8(final int p8) {
+            this.p8 = p8;
+        }
+
+        public int getExtra() {
+            return extra;
+        }
+
+        public void setExtra(final int extra) {
+            this.extra = extra;
+        }
+    }
+
+    public static class DualIterableBean implements Iterable<Integer> {
+        private int id;
+
+        public DualIterableBean() {
+        }
+
+        public DualIterableBean(final int id) {
+            this.id = id;
+        }
+
+        public int getId() {
+            return id;
+        }
+
+        public void setId(final int id) {
+            this.id = id;
+        }
+
+        @Override
+        public Iterator<Integer> iterator() {
+            return Collections.singletonList(id).iterator();
+        }
+    }
+
+    public static class NonBeanRegistered {
+        private int id;
+
+        public NonBeanRegistered(final int id) {
+            this.id = id;
+        }
+
+        public int getId() {
+            return id;
+        }
+
+        public void setId(final int id) {
+            this.id = id;
+        }
+    }
+
+    @Test
+    public void testEqualsByCommonPropsSameAndCrossClass() {
+        final BeanA a1 = new BeanA();
+        a1.setId(7);
+        a1.setName("alpha");
+        final BeanA a2 = new BeanA();
+        a2.setId(7);
+        a2.setName("alpha");
+        assertTrue(CommonUtil.equalsByCommonProps(a1, a2));
+        a2.setName("beta");
+        assertFalse(CommonUtil.equalsByCommonProps(a1, a2));
+
+        final WideBean1 w1 = new WideBean1();
+        w1.setP4(42);
+        w1.setP9(99);
+        final WideBean2 w2 = new WideBean2();
+        w2.setP4(42);
+        w2.setExtra(123);
+        assertTrue(CommonUtil.equalsByCommonProps(w1, w2));
+        w2.setP4(43);
+        assertFalse(CommonUtil.equalsByCommonProps(w1, w2));
+    }
+
+    @Test
+    public void testEqualsEverythingSymmetryTransitivityAndNonBean() {
+        final DualIterableBean dual = new DualIterableBean(5);
+        final List<Integer> list = Collections.singletonList(5);
+        final BeanB plainBean = new BeanB();
+        plainBean.setId(5);
+
+        assertTrue(CommonUtil.equalsEverything(dual, list));
+        assertTrue(CommonUtil.equalsEverything(list, dual));
+        assertEquals(CommonUtil.hashCodeEverything(dual), CommonUtil.hashCodeEverything(list));
+
+        assertFalse(CommonUtil.equalsEverything(dual, plainBean));
+        assertFalse(CommonUtil.equalsEverything(plainBean, dual));
+
+        final Path p1 = Paths.get("a", "b");
+        final Path p2 = Paths.get("a", "b");
+        final Path p3 = Paths.get("a", "c");
+        final List<Path> pathSegments = Arrays.asList(Paths.get("a"), Paths.get("b"));
+        assertTrue(CommonUtil.equalsEverything(p1, p2));
+        assertEquals(CommonUtil.hashCodeEverything(p1), CommonUtil.hashCodeEverything(p2));
+        assertFalse(CommonUtil.equalsEverything(p1, p3));
+        assertFalse(CommonUtil.equalsEverything(p1, pathSegments));
+        assertFalse(CommonUtil.equalsEverything(pathSegments, p1));
+
+        Beans.registerNonBeanClass(NonBeanRegistered.class);
+        final NonBeanRegistered nonBean1 = new NonBeanRegistered(5);
+        final NonBeanRegistered nonBean2 = new NonBeanRegistered(5);
+        assertFalse(CommonUtil.equalsEverything(nonBean1, plainBean));
+        assertFalse(CommonUtil.equalsEverything(plainBean, nonBean1));
+        assertFalse(CommonUtil.equalsEverything(nonBean1, nonBean2));
+    }
+
+    @Test
+    public void testToStringAndDeepToStringEmptyNonZeroSubrange() {
+        assertEquals("[]", CommonUtil.toString(new boolean[] { true, false }, 1, 1));
+        assertEquals("[]", CommonUtil.toString(new char[] { 'a', 'b' }, 1, 1));
+        assertEquals("[]", CommonUtil.toString(new byte[] { 1, 2 }, 1, 1));
+        assertEquals("[]", CommonUtil.toString(new short[] { 1, 2 }, 1, 1));
+        assertEquals("[]", CommonUtil.toString(new int[] { 1, 2 }, 1, 1));
+        assertEquals("[]", CommonUtil.toString(new long[] { 1L, 2L }, 1, 1));
+        assertEquals("[]", CommonUtil.toString(new float[] { 1f, 2f }, 1, 1));
+        assertEquals("[]", CommonUtil.toString(new double[] { 1d, 2d }, 1, 1));
+        assertEquals("[]", CommonUtil.toString(new Object[] { "a", "b" }, 1, 1));
+        assertEquals("[]", CommonUtil.deepToString(new Object[] { new int[] { 1 }, "b" }, 1, 1));
+    }
+
+    @Test
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    public void testNullToEmptyRejectsNonReferenceArrayClass() {
+        assertEquals(0, CommonUtil.nullToEmpty((String[]) null, String[].class).length);
+        assertThrows(IllegalArgumentException.class, () -> CommonUtil.nullToEmpty((String[]) null, (Class) String.class));
+        assertThrows(IllegalArgumentException.class, () -> CommonUtil.nullToEmpty(new String[] { "a" }, (Class) String.class));
+        assertThrows(IllegalArgumentException.class, () -> CommonUtil.nullToEmpty((Object[]) null, (Class) int[].class));
+        assertThrows(IllegalArgumentException.class, () -> CommonUtil.nullToEmpty(new Object[] { 1 }, (Class) int[].class));
+    }
+
+    @Test
+    public void testCastIfAssignableVoidTypes() {
+        assertFalse(CommonUtil.castIfAssignable(null, void.class).isPresent());
+        assertFalse(CommonUtil.castIfAssignable("x", void.class).isPresent());
+        assertFalse(CommonUtil.castIfAssignable(null, Type.of(void.class)).isPresent());
+        assertFalse(CommonUtil.castIfAssignable("x", Type.of(void.class)).isPresent());
+        assertTrue(CommonUtil.castIfAssignable(null, Void.class).isPresent());
+        assertNull(CommonUtil.castIfAssignable(null, Void.class).get());
+        assertTrue(CommonUtil.castIfAssignable(null, Type.of(Void.class)).isPresent());
+    }
+
+    @Test
+    public void testNewProxyInstanceSelectsMostSpecificClassLoaderAndRejectsNull() throws Exception {
+        final String childIntfName = ProxyChildInterface.class.getName();
+        final String resourcePath = childIntfName.replace('.', '/') + ".class";
+        final byte[] classBytes;
+        try (InputStream in = CommonUtilTest.class.getClassLoader().getResourceAsStream(resourcePath)) {
+            assertNotNull(in);
+            classBytes = in.readAllBytes();
+        } catch (final IOException e) {
+            throw new RuntimeException(e);
+        }
+
+        final ClassLoader childLoader = new ClassLoader(CommonUtilTest.class.getClassLoader()) {
+            @Override
+            protected Class<?> loadClass(final String name, final boolean resolve) throws ClassNotFoundException {
+                if (childIntfName.equals(name)) {
+                    Class<?> loaded = findLoadedClass(name);
+                    if (loaded == null) {
+                        loaded = defineClass(name, classBytes, 0, classBytes.length);
+                    }
+                    if (resolve) {
+                        resolveClass(loaded);
+                    }
+                    return loaded;
+                }
+                return super.loadClass(name, resolve);
+            }
+        };
+
+        final Class<?> childIntf = childLoader.loadClass(childIntfName);
+        assertSame(childLoader, childIntf.getClassLoader());
+
+        final Object proxyBootstrapFirst = CommonUtil.newProxyInstance(new Class<?>[] { Runnable.class, childIntf },
+                (proxy, method, args) -> "ping".equals(method.getName()) ? "pong" : null);
+        assertTrue(childIntf.isInstance(proxyBootstrapFirst));
+        assertEquals("pong", childIntf.getMethod("ping").invoke(proxyBootstrapFirst));
+
+        final Object proxyParentFirst = CommonUtil.newProxyInstance(new Class<?>[] { Immutable.class, childIntf },
+                (proxy, method, args) -> "ping".equals(method.getName()) ? "pong2" : null);
+        assertTrue(proxyParentFirst instanceof Immutable);
+        assertTrue(childIntf.isInstance(proxyParentFirst));
+        assertEquals("pong2", childIntf.getMethod("ping").invoke(proxyParentFirst));
+
+        final Object proxyChildFirst = CommonUtil.newProxyInstance(new Class<?>[] { childIntf, Immutable.class },
+                (proxy, method, args) -> "ping".equals(method.getName()) ? "pong3" : null);
+        assertTrue(proxyChildFirst instanceof Immutable);
+        assertTrue(childIntf.isInstance(proxyChildFirst));
+
+        assertThrows(NullPointerException.class, () -> CommonUtil.newProxyInstance(new Class<?>[] { Runnable.class, null }, (proxy, method, args) -> null));
+    }
+
+    @Test
+    public void testNewDatasetUpfrontColumnValidationAndMapEntryPass() {
+        assertThrows(IllegalArgumentException.class, () -> CommonUtil.newDataset(Arrays.asList("a", null), Collections.singletonList(Map.of("a", 1)), null));
+        assertThrows(IllegalArgumentException.class, () -> CommonUtil.newDataset(Arrays.asList("a", ""), Collections.singletonList(Map.of("a", 1)), null));
+        assertThrows(IllegalArgumentException.class, () -> CommonUtil.newDataset(Arrays.asList("a", "a"), Collections.singletonList(Map.of("a", 1)), null));
+
+        final Map<String, List<Integer>> cols = new LinkedHashMap<>();
+        cols.put("first", Arrays.asList(1, 2));
+        cols.put("second", Arrays.asList(10, 20));
+        final Dataset ds = CommonUtil.newDataset(cols);
+        assertEquals(Arrays.asList("first", "second"), ds.columnNames());
+        assertEquals(2, ds.size());
+
+        cols.put("shorter", Collections.singletonList(99));
+        final Dataset padded = CommonUtil.newDataset(cols);
+        assertEquals(Arrays.asList(99, null), padded.getColumn("shorter"));
+
+        cols.put("", Collections.singletonList(1));
+        assertThrows(IllegalArgumentException.class, () -> CommonUtil.newDataset(cols));
+    }
+
+    @Test
+    public void testMergeDatasetConsistencyOverflowAndPropertyOrder() {
+        final Map<String, Object> p1 = new LinkedHashMap<>();
+        p1.put("k1", 1);
+        final Map<String, Object> p2 = new LinkedHashMap<>();
+        p2.put("k2", 2);
+        final Map<String, Object> p3 = new LinkedHashMap<>();
+        p3.put("k3", 3);
+
+        final Dataset d1 = CommonUtil.newDataset(Arrays.asList("id", "extra"), Collections.singletonList(new Object[] { 10, "x" }), p1)
+                .withMissingPropertyPolicy(Dataset.MissingPropertyPolicy.ERROR);
+        final Dataset d2 = CommonUtil.newDataset(Arrays.asList("id", "extra"), Collections.singletonList(new Object[] { 20, "y" }), p2)
+                .withMissingPropertyPolicy(Dataset.MissingPropertyPolicy.ERROR);
+        final Dataset d3 = CommonUtil.newDataset(Arrays.asList("id", "extra"), Collections.singletonList(new Object[] { 30, "z" }), p3);
+
+        assertThrows(IllegalArgumentException.class, () -> d1.toList(BeanB.class));
+
+        final Dataset merged1 = CommonUtil.merge(Collections.singletonList(d1));
+        assertEquals(1, merged1.toList(BeanB.class).size());
+        assertEquals(10, merged1.toList(BeanB.class).get(0).getId());
+
+        final Dataset merged2 = CommonUtil.merge(d1, d2);
+        assertEquals(2, merged2.toList(BeanB.class).size());
+
+        final Dataset merged3 = CommonUtil.merge(d1, d2, d3);
+        assertEquals(3, merged3.toList(BeanB.class).size());
+        assertEquals(Arrays.asList("k1", "k2", "k3"), new ArrayList<>(merged3.getProperties().keySet()));
+
+        final Dataset huge = RowDataset.fromOwnedColumns(new ArrayList<>(Collections.singletonList("id")),
+                new ArrayList<>(Collections.singletonList(Collections.nCopies(Integer.MAX_VALUE, null))));
+        assertThrows(IllegalArgumentException.class, () -> CommonUtil.merge(huge, huge));
+        assertThrows(IllegalArgumentException.class, () -> CommonUtil.merge(huge, huge, huge));
+
+        final Dataset sourceZeroCol = CommonUtil.newEmptyDataset();
+        final Dataset sliceZeroCol = sourceZeroCol.slice(0, 0);
+        sourceZeroCol.addColumn("added", Collections.singletonList(1));
+        assertThrows(ConcurrentModificationException.class, () -> CommonUtil.merge(Collections.singletonList(sliceZeroCol)));
+    }
+
+    // merge(a, b) / merge(singleton) used to be a.copy()-based and kept the kind of a's properties map; the rewritten
+    // mergeDatasets collected the properties in a LinkedHashMap and lost a SortedMap's comparator.
+    @Test
+    public void testMergeDatasetKeepsFirstPropertiesMapKind() {
+        final Map<String, Object> p1 = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        p1.put("zeta", 1);
+        p1.put("key", 2);
+        final Map<String, Object> p2 = new LinkedHashMap<>();
+        p2.put("KEY", 20);
+        p2.put("Alpha", 30);
+        final Map<String, Object> p3 = new LinkedHashMap<>();
+        p3.put("kEy", 200);
+
+        final Dataset d1 = CommonUtil.newDataset(Arrays.asList("id", "extra"), Collections.singletonList(new Object[] { 10, "x" }), p1);
+        final Dataset d2 = CommonUtil.newDataset(Arrays.asList("other", "id"), Collections.singletonList(new Object[] { "y", 20 }), p2);
+        final Dataset d3 = CommonUtil.newDataset(Arrays.asList("id"), Collections.singletonList(new Object[] { 30 }), p3);
+
+        // 1-dataset overload
+        final Dataset merged1 = CommonUtil.merge(Collections.singletonList(d1));
+        assertEquals(2, merged1.getProperties().get("KEY"));
+        assertEquals(1, merged1.getProperties().get("ZETA"));
+        assertEquals(Arrays.asList("key", "zeta"), new ArrayList<>(merged1.getProperties().keySet()));
+        assertEquals(Arrays.asList("id", "extra"), merged1.columnNames());
+        assertEquals(1, merged1.size());
+        assertEquals(Arrays.asList(10), merged1.getColumn("id"));
+
+        // 2-dataset overload: case-variant keys of the later dataset collapse onto the first dataset's keys, later value wins
+        final Dataset merged2 = CommonUtil.merge(d1, d2);
+        assertEquals(3, merged2.getProperties().size());
+        assertEquals(Arrays.asList("Alpha", "key", "zeta"), new ArrayList<>(merged2.getProperties().keySet()));
+        assertEquals(20, merged2.getProperties().get("key"));
+        assertEquals(20, merged2.getProperties().get("Key"));
+        assertEquals(30, merged2.getProperties().get("ALPHA"));
+        assertEquals(Arrays.asList("id", "extra", "other"), merged2.columnNames());
+        assertEquals(Arrays.asList(10, 20), merged2.getColumn("id"));
+        assertEquals(Arrays.asList("x", null), merged2.getColumn("extra"));
+        assertEquals(Arrays.asList(null, "y"), merged2.getColumn("other"));
+
+        // 3-dataset and collection overloads follow the same rule; properties are applied in dataset order
+        final Dataset merged3 = CommonUtil.merge(d1, d2, d3);
+        assertEquals(Arrays.asList("Alpha", "key", "zeta"), new ArrayList<>(merged3.getProperties().keySet()));
+        assertEquals(200, merged3.getProperties().get("KEY"));
+        assertEquals(Arrays.asList(10, 20, 30), merged3.getColumn("id"));
+        assertEquals(CommonUtil.merge(d1, d2, d3), CommonUtil.merge(Arrays.asList(d1, d2, d3), false));
+
+        // the first dataset WITH properties decides, not necessarily the first dataset
+        final Dataset noProps = CommonUtil.newDataset(Arrays.asList("id"), Collections.singletonList(new Object[] { 1 }));
+        final Dataset merged4 = CommonUtil.merge(noProps, d1);
+        assertEquals(2, merged4.getProperties().get("KEY"));
+        assertEquals(Arrays.asList("id", "extra"), merged4.columnNames());
+        assertEquals(Arrays.asList(1, 10), merged4.getColumn("id"));
+        assertEquals(Arrays.asList(null, "x"), merged4.getColumn("extra"));
+
+        // the result is independent of the inputs: new, modifiable, and the inputs are untouched
+        merged2.setProperties(new HashMap<>());
+        merged2.addColumn("added", Arrays.asList(1, 2));
+        assertEquals(2, d1.getProperties().size());
+        assertEquals(2, d1.getProperties().get("key"));
+        assertEquals(Arrays.asList("id", "extra"), d1.columnNames());
+        assertEquals(1, d1.size());
+
+        // frozen input with properties, zero rows and zero-column datasets
+        final Dataset frozen = CommonUtil.newDataset(Arrays.asList("id"), Collections.singletonList(new Object[] { 7 }), p1);
+        frozen.freeze();
+        final Dataset merged5 = CommonUtil.merge(frozen, CommonUtil.newEmptyDataset());
+        assertFalse(merged5.isFrozen());
+        assertEquals(2, merged5.getProperties().get("KEY"));
+        assertEquals(Arrays.asList(7), merged5.getColumn("id"));
+
+        final Dataset emptyWithProps = CommonUtil.newEmptyDataset();
+        emptyWithProps.setProperties(p1);
+        final Dataset merged6 = CommonUtil.merge(Collections.singletonList(emptyWithProps));
+        assertEquals(0, merged6.columnCount());
+        assertEquals(0, merged6.size());
+        assertEquals(1, merged6.getProperties().get("ZETA"));
+    }
+
+    @Test
+    public void testContainsSameElementsLargeDistinctArrays() {
+        final int len = 5000;
+        final Object[] a = new Object[len];
+        final Object[] b = new Object[len];
+
+        for (int i = 0; i < len; i++) {
+            a[i] = i;
+            b[len - 1 - i] = i;
+        }
+
+        assertTrue(CommonUtil.containsSameElements(a, b));
+
+        b[0] = -1;
+        assertFalse(CommonUtil.containsSameElements(a, b));
+
+        assertTrue(CommonUtil.containsSameElements(new Object[] { "a", "a", null }, new Object[] { null, "a", "a" }));
+        assertFalse(CommonUtil.containsSameElements(new Object[] { "a", "a", "b" }, new Object[] { "a", "b", "b" }));
+    }
+
+    @Test
+    public void testToArrayEmptySubrangeDoesNotIterateAndNullTerminates() {
+        final Collection<String> nonIterating = new AbstractCollection<>() {
+            @Override
+            public Iterator<String> iterator() {
+                throw new AssertionError("iterator() should not be called for empty subrange");
+            }
+
+            @Override
+            public int size() {
+                return 3;
+            }
+        };
+
+        assertSame(CommonUtil.EMPTY_OBJECT_ARRAY, CommonUtil.toArray(nonIterating, 2, 2));
+        assertEquals(0, CommonUtil.toArray(nonIterating, 2, 2, String[].class).length);
+        assertEquals(0, CommonUtil.toArray(nonIterating, 2, 2, String[]::new).length);
+
+        final String[] target = { "keep0", "keep1" };
+        assertSame(target, CommonUtil.toArray(nonIterating, 2, 2, target));
+        assertNull(target[0]);
+        assertEquals("keep1", target[1]);
+    }
+
+    @Test
+    public void testToSetAndToMapSmallOverloads() {
+        assertEquals(new HashSet<>(Arrays.asList("a", "b")), CommonUtil.toSet("a", "b", "a"));
+        assertEquals(Arrays.asList("b", "a"), new ArrayList<>(CommonUtil.toLinkedHashSet("b", "a", "b")));
+
+        final Map<String, Integer> m1 = CommonUtil.toMap("k1", 1);
+        assertEquals(1, m1.size());
+        assertEquals(1, m1.get("k1"));
+
+        final Map<String, Integer> m2 = CommonUtil.toMap("k1", 1, "k2", 2);
+        assertEquals(2, m2.size());
+
+        final Map<String, Integer> m3 = CommonUtil.toMap("k1", 1, "k2", 2, "k3", 3);
+        assertEquals(3, m3.size());
+
+        final Map<String, Integer> lm3 = CommonUtil.toLinkedHashMap("k1", 1, "k2", 2, "k3", 3);
+        assertEquals(Arrays.asList("k1", "k2", "k3"), new ArrayList<>(lm3.keySet()));
+    }
+
+    @Test
+    public void testMultiPairCompareSupertypeComparable() {
+        final LocalDate d1 = LocalDate.of(2025, 1, 1);
+        final LocalDate d2 = LocalDate.of(2025, 1, 2);
+        final Timestamp t1 = new Timestamp(1000L);
+        final Timestamp t2 = new Timestamp(2000L);
+
+        assertTrue(CommonUtil.compare(d1, d1, t1, t2) < 0);
+        assertTrue(CommonUtil.compare(d1, d1, t1, t1, d2, d1) > 0);
+        assertTrue(CommonUtil.compare(d1, d1, t1, t1, d1, d1, t1, t2) < 0);
+        assertTrue(CommonUtil.compare(d1, d1, t1, t1, d1, d1, t1, t1, d2, d1) > 0);
+        assertTrue(CommonUtil.compare(d1, d1, t1, t1, d1, d1, t1, t1, d1, d1, t1, t2) < 0);
+        assertEquals(0, CommonUtil.compare(d1, d1, t1, t1, d1, d1, t1, t1, d1, d1, t1, t1, d2, d2));
+    }
+
+    @Test
+    public void testCompareCollectionSubrangeAndCompareByProps() {
+        final List<Integer> raList = Arrays.asList(9, 1, 2, 3, 8);
+        final List<Integer> linkedList = new LinkedList<>(Arrays.asList(0, 1, 2, 4));
+        final Set<Integer> set = new LinkedHashSet<>(Arrays.asList(7, 1, 2, 3));
+
+        assertEquals(0, CommonUtil.compare(raList, 1, set, 1, 3, Comparator.naturalOrder()));
+        assertTrue(CommonUtil.compare(raList, 1, linkedList, 1, 3, Comparator.naturalOrder()) < 0);
+
+        final BeanA a1 = new BeanA();
+        a1.setId(1);
+        a1.setName("b");
+        final BeanA a2 = new BeanA();
+        a2.setId(1);
+        a2.setName("c");
+        assertTrue(CommonUtil.compareByProps(a1, a2, Arrays.asList("id", "name")) < 0);
+
+        final BeanB b1 = new BeanB();
+        b1.setId(2);
+        assertTrue(CommonUtil.compareByProps(a1, b1, Collections.singletonList("id")) < 0);
+    }
+
+    @Test
+    public void testGetOnlyElementShrinkingCollectionAndLastElementSequentialList() {
+        final Collection<String> shrinksToOne = new AbstractCollection<>() {
+            @Override
+            public Iterator<String> iterator() {
+                return Collections.singletonList("sole").iterator();
+            }
+
+            @Override
+            public int size() {
+                return 2;
+            }
+        };
+        assertEquals("sole", CommonUtil.getOnlyElement(shrinksToOne).get());
+
+        final Collection<String> shrinksToZero = new AbstractCollection<>() {
+            @Override
+            public Iterator<String> iterator() {
+                return Collections.emptyIterator();
+            }
+
+            @Override
+            public int size() {
+                return 2;
+            }
+        };
+        assertFalse(CommonUtil.getOnlyElement(shrinksToZero).isPresent());
+
+        final List<String> backing = Arrays.asList("first", "mid", "lastNonNull", null);
+        final List<String> sequentialOnlyFromTail = new AbstractSequentialList<>() {
+            @Override
+            public ListIterator<String> listIterator(final int index) {
+                if (index == 0) {
+                    throw new AssertionError("Should traverse backward from listIterator(size()), not forward from index 0");
+                }
+                return backing.listIterator(index);
+            }
+
+            @Override
+            public int size() {
+                return backing.size();
+            }
+        };
+
+        assertTrue(CommonUtil.lastElement(sequentialOnlyFromTail).isPresent());
+        assertNull(CommonUtil.lastElement(sequentialOnlyFromTail).orElse("nonNull"));
+        assertEquals("lastNonNull", CommonUtil.lastNonNull(sequentialOnlyFromTail).get());
+        assertNull(CommonUtil.lastOrDefaultIfEmpty(sequentialOnlyFromTail, "fallback"));
+    }
+
+    @Test
+    public void testFindLastShrinkingCollectionDoesNotSeePhantomNull() {
+        final Collection<String> shrinking = new AbstractCollection<>() {
+            @Override
+            public Iterator<String> iterator() {
+                return Arrays.asList("a", "b").iterator();
+            }
+
+            @Override
+            public int size() {
+                return 4;
+            }
+        };
+        assertFalse(CommonUtil.findLast(shrinking, Objects::isNull).isPresent());
+        assertEquals("b", CommonUtil.findLast(shrinking, s -> true).get());
+    }
+
+    @Test
+    public void testContainsSameElementsSaturatedMultisetAndOverReportingCollection() {
+        final Multiset<String> ms1 = new Multiset<>();
+        ms1.setCount("a", Integer.MAX_VALUE);
+        ms1.setCount("b", 5);
+
+        final Multiset<String> ms2 = new Multiset<>();
+        ms2.setCount("a", Integer.MAX_VALUE);
+        ms2.setCount("b", 6);
+
+        final Multiset<String> ms1Copy = new Multiset<>();
+        ms1Copy.setCount("a", Integer.MAX_VALUE);
+        ms1Copy.setCount("b", 5);
+
+        assertEquals(Integer.MAX_VALUE, ms1.size());
+        assertEquals(Integer.MAX_VALUE, ms2.size());
+        assertFalse(CommonUtil.containsSameElements(ms1, ms2));
+        assertTrue(CommonUtil.containsSameElements(ms1, ms1Copy));
+
+        final Collection<String> overReporting = new AbstractCollection<>() {
+            @Override
+            public Iterator<String> iterator() {
+                return Arrays.asList("a", "b", "c").iterator();
+            }
+
+            @Override
+            public int size() {
+                return 2;
+            }
+        };
+        assertFalse(CommonUtil.containsSameElements(overReporting, Arrays.asList("a", "b")));
+    }
+
+    // A collection of 2^31 copies of one element: size() is saturated at Integer.MAX_VALUE, the iterator is lazy.
+    private static Collection<String> twoToThe31CopiesOf(final String element, final long[] steps) {
+        return new AbstractCollection<>() {
+            @Override
+            public Iterator<String> iterator() {
+                return new Iterator<>() {
+                    private long remaining = 1L << 31;
+
+                    @Override
+                    public boolean hasNext() {
+                        return remaining > 0;
+                    }
+
+                    @Override
+                    public String next() {
+                        remaining--;
+                        steps[0]++;
+                        return element;
+                    }
+                };
+            }
+
+            @Override
+            public int size() {
+                return Integer.MAX_VALUE;
+            }
+        };
+    }
+
+    @Test
+    public void testContainsSameElements_saturatedSizeIsOnlyALowerBound() {
+        final long[] steps = { 0 };
+        final Collection<String> huge = twoToThe31CopiesOf("a", steps);
+
+        // An exact total below 2^31-1 can never match a saturated size: decided without iterating the huge side.
+        final Multiset<String> small = new Multiset<>();
+        small.setCount("a", 1000);
+        assertFalse(CommonUtil.containsSameElements(small, huge));
+        assertFalse(CommonUtil.containsSameElements(huge, small));
+        assertFalse(CommonUtil.containsSameElements(Arrays.asList("a", "a"), huge));
+        assertFalse(CommonUtil.containsSameElements(huge, Arrays.asList("a", "a")));
+        assertEquals(0, steps[0]);
+
+        // An exact total of 2^31 or more is compared by occurrences; the huge side is abandoned at the first
+        // element the other side cannot match.
+        final Multiset<String> other = new Multiset<>();
+        other.setCount("b", Integer.MAX_VALUE);
+        other.setCount("c", 1);
+        assertEquals(1L << 31, other.sumOfOccurrences());
+        assertFalse(CommonUtil.containsSameElements(other, huge));
+        assertFalse(CommonUtil.containsSameElements(huge, other));
+        assertEquals(2, steps[0]);
+
+        final Multiset<String> fewer = new Multiset<>();
+        fewer.setCount("a", 3);
+        fewer.setCount("b", Integer.MAX_VALUE);
+        assertFalse(CommonUtil.containsSameElements(fewer, huge));
+        assertEquals(2 + 4, steps[0]);
+    }
+
+    // Iterates 2^31 elements per comparison (tens of seconds), so it stays out of the unit suite.
+    @Test
+    @org.junit.jupiter.api.Tag("slow-test")
+    public void testContainsSameElements_exactTotalAgainstSaturatedSize() {
+        final Multiset<String> abacus = new Multiset<>();
+        abacus.setCount("a", Integer.MAX_VALUE);
+        abacus.add("b");
+
+        final com.google.common.collect.Multiset<String> guava = com.google.common.collect.HashMultiset.create();
+        guava.add("a", Integer.MAX_VALUE);
+        guava.add("b");
+
+        assertEquals(1L << 31, abacus.sumOfOccurrences());
+        assertEquals(Integer.MAX_VALUE, guava.size());
+        assertTrue(CommonUtil.containsSameElements(abacus, guava));
+        assertTrue(CommonUtil.containsSameElements(guava, abacus));
+
+        // 2^31 occurrences on one side, 2^31-1 of them on the other: both sizes are saturated, the contents differ.
+        guava.remove("b");
+        assertFalse(CommonUtil.containsSameElements(abacus, guava));
+        assertFalse(CommonUtil.containsSameElements(guava, abacus));
+
+        // One element occurring 2^31 times does not overflow the comparison.
+        final long[] steps = { 0 };
+        assertTrue(CommonUtil.containsSameElements(twoToThe31CopiesOf("a", steps), twoToThe31CopiesOf("a", steps)));
+        assertEquals(1L << 32, steps[0]);
+    }
+
+    @Test
+    public void testMismatchObjectArraySubrangeAndCollectionRandomAccess() {
+        assertEquals(-1, CommonUtil.mismatch(new Object[] { "x", null, "z" }, 1, new Object[] { "y", null, "z" }, 1, 2));
+        assertEquals(1, CommonUtil.mismatch(new Object[] { "x", null, "z" }, 1, new Object[] { "y", null, "w" }, 1, 2));
+
+        final List<String> ra1 = Arrays.asList("p", "aa", "bbb", "cccc");
+        final List<String> ra2 = Arrays.asList("q", "xx", "yyy", "z");
+        assertEquals(2, CommonUtil.mismatch(ra1, 1, ra2, 1, 3, String::length));
+        assertEquals(-1, CommonUtil.mismatch(ra1, 1, ra2, 1, 2, String::length));
+    }
+
+    @Test
+    public void testRotateShrinkingCollectionDoesNotDivideByZero() {
+        final Collection<String> shrinking = new AbstractCollection<>() {
+            private int sizeCalls = 0;
+
+            @Override
+            public Iterator<String> iterator() {
+                return Collections.emptyIterator();
+            }
+
+            @Override
+            public int size() {
+                // 2, 2, 0, 0, ...: the emptiness check and the size check both still see two elements, and the
+                // snapshot taken after them is empty. r141 then ran `distance % 0` (ArithmeticException). A
+                // collection that already reports 0 on the second call never got that far, on r141 either.
+                return sizeCalls++ < 2 ? 2 : 0;
+            }
+        };
+        assertDoesNotThrow(() -> CommonUtil.rotate(shrinking, 1));
+    }
+
+    @Test
+    public void testShuffleArraysMatchListRngConsumption() {
+        final long seed = 20261115L;
+
+        final Random rInt = new Random(seed);
+        final Random rList = new Random(seed);
+        final int[] ints = { 10, 20, 30, 40, 50 };
+        final List<Integer> list = new ArrayList<>(Arrays.asList(10, 20, 30, 40, 50));
+        CommonUtil.shuffle(ints, rInt);
+        CommonUtil.shuffle(list, rList);
+        assertEquals(list, IntList.of(ints).boxed());
+        assertEquals(rList.nextLong(), rInt.nextLong());
+
+        final Random rBool = new Random(seed);
+        final Random rChar = new Random(seed);
+        final Random rByte = new Random(seed);
+        final Random rShort = new Random(seed);
+        final Random rLong = new Random(seed);
+        final Random rFloat = new Random(seed);
+        final Random rDouble = new Random(seed);
+        final Random rObj = new Random(seed);
+        final Random rExpected = new Random(seed);
+        CommonUtil.shuffle(new boolean[] { true, false, true, false }, rBool);
+        CommonUtil.shuffle(new char[] { 'a', 'b', 'c', 'd' }, rChar);
+        CommonUtil.shuffle(new byte[] { 1, 2, 3, 4 }, rByte);
+        CommonUtil.shuffle(new short[] { 1, 2, 3, 4 }, rShort);
+        CommonUtil.shuffle(new long[] { 1L, 2L, 3L, 4L }, rLong);
+        CommonUtil.shuffle(new float[] { 1f, 2f, 3f, 4f }, rFloat);
+        CommonUtil.shuffle(new double[] { 1d, 2d, 3d, 4d }, rDouble);
+        CommonUtil.shuffle(new String[] { "a", "b", "c", "d" }, rObj);
+        CommonUtil.shuffle(new ArrayList<>(Arrays.asList("a", "b", "c", "d")), rExpected);
+        final long expectedNext = rExpected.nextLong();
+        assertEquals(expectedNext, rBool.nextLong());
+        assertEquals(expectedNext, rChar.nextLong());
+        assertEquals(expectedNext, rByte.nextLong());
+        assertEquals(expectedNext, rShort.nextLong());
+        assertEquals(expectedNext, rLong.nextLong());
+        assertEquals(expectedNext, rFloat.nextLong());
+        assertEquals(expectedNext, rDouble.nextLong());
+        assertEquals(expectedNext, rObj.nextLong());
+    }
+
+    @Test
+    public void testRepeatRepeatElementsAndCycleOverflow() {
+        final List<String> repeated = CommonUtil.repeat("x", 3);
+        assertEquals(Arrays.asList("x", "x", "x"), repeated);
+        repeated.add("y");
+        assertEquals(4, repeated.size());
+        assertEquals(Arrays.asList(null, null), CommonUtil.repeat((String) null, 2));
+        assertTrue(CommonUtil.repeat("x", 0).isEmpty());
+
+        assertThrows(IllegalArgumentException.class, () -> CommonUtil.repeatElements(Arrays.asList(1, 2), Integer.MAX_VALUE));
+        assertThrows(IllegalArgumentException.class, () -> CommonUtil.cycle(Arrays.asList(1, 2), Integer.MAX_VALUE));
+    }
+
+    @Test
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    public void testCopyOfAndCopyOfRangeRejectNonReferenceArrayNewType() {
+        for (final Class rawType : Arrays.asList(String.class, int[].class)) {
+            assertTrue(assertThrows(IllegalArgumentException.class, () -> CommonUtil.copyOf(new Object[] { "a" }, 1, rawType)).getMessage()
+                    .contains("'newType' must be an array class"));
+            assertTrue(assertThrows(IllegalArgumentException.class, () -> CommonUtil.copyOfRange(new Object[] { "a" }, 0, 1, rawType)).getMessage()
+                    .contains("'newType' must be an array class"));
+            assertTrue(assertThrows(IllegalArgumentException.class, () -> CommonUtil.copyOfRange(new Object[] { "a" }, 0, 1, 1, rawType)).getMessage()
+                    .contains("'newType' must be an array class"));
+        }
+    }
+
+    @Test
+    public void testFindLastIndexAndLastIndexOfConcurrentGrowthAndShrink() {
+        final Deque<String> growingDeque = new ArrayDeque<>(Arrays.asList("extraOldest", "mid", "tail")) {
+            @Override
+            public int size() {
+                return 2;
+            }
+        };
+        assertEquals(-1, CommonUtil.lastIndexOf(growingDeque, "extraOldest", 5));
+        assertFalse(CommonUtil.findLastIndex(growingDeque, "extraOldest"::equals).isPresent());
+        assertEquals(1, CommonUtil.findLastIndex(growingDeque, "tail"::equals).getAsInt());
+
+        // An ArrayDeque iterator stops after size() elements by itself, so the deque above never reaches the
+        // `i >= 0` guard. A ConcurrentLinkedDeque iterator walks every node: r141 returned -2 / OptionalInt[-1] /
+        // OptionalInt[-2] for the three "not found" cases below.
+        final Deque<String> growingLinkedDeque = new java.util.concurrent.ConcurrentLinkedDeque<>(Arrays.asList("x0", "x1", "mid", "tail")) {
+            @Override
+            public int size() {
+                return 2;
+            }
+        };
+        assertEquals(-1, CommonUtil.lastIndexOf(growingLinkedDeque, "x0", 5));
+        assertFalse(CommonUtil.findLastIndex(growingLinkedDeque, "x1"::equals).isPresent());
+        assertFalse(CommonUtil.findLastIndex(growingLinkedDeque, "x0"::equals).isPresent());
+        assertEquals(0, CommonUtil.lastIndexOf(growingLinkedDeque, "mid", 5));
+        assertEquals(1, CommonUtil.findLastIndex(growingLinkedDeque, "tail"::equals).getAsInt());
+
+        final Collection<String> shrinking = new AbstractCollection<>() {
+            @Override
+            public Iterator<String> iterator() {
+                return Arrays.asList("a", "b").iterator();
+            }
+
+            @Override
+            public int size() {
+                return 4;
+            }
+        };
+        assertFalse(CommonUtil.findLastIndex(shrinking, Objects::isNull).isPresent());
+        assertFalse(CommonUtil.findLastIndex(shrinking, "u", (e, u) -> e == null).isPresent());
+        assertEquals(1, CommonUtil.findLastIndex(shrinking, "b"::equals).getAsInt());
+    }
+
+    @Test
+    public void testIndicesOfMinAndMaxTieTransitions() {
+        assertArrayEquals(new int[] { 0 }, CommonUtil.indicesOfMin(new Integer[] { 42 }));
+        assertArrayEquals(new int[] { 0 }, CommonUtil.indicesOfMax(new Integer[] { 42 }));
+        assertArrayEquals(new int[] { 1 }, CommonUtil.indicesOfMin(new Integer[] { 3, 1, 4, 2 }));
+        assertArrayEquals(new int[] { 2 }, CommonUtil.indicesOfMax(new Integer[] { 3, 1, 4, 2 }));
+        assertArrayEquals(new int[] { 2 }, CommonUtil.indicesOfMin(new Integer[] { 3, 3, 1, 4 }));
+        assertArrayEquals(new int[] { 2 }, CommonUtil.indicesOfMax(new Integer[] { 2, 2, 5, 1 }));
+        assertArrayEquals(new int[] { 2, 4 }, CommonUtil.indicesOfMin(new Integer[] { 3, 3, 1, 4, 1 }));
+        assertArrayEquals(new int[] { 2, 4 }, CommonUtil.indicesOfMax(new Integer[] { 2, 2, 5, 1, 5 }));
+
+        assertArrayEquals(new int[] { 0 }, CommonUtil.indicesOfMin(Collections.singletonList(42)));
+        assertArrayEquals(new int[] { 0 }, CommonUtil.indicesOfMax(Collections.singletonList(42)));
+        assertArrayEquals(new int[] { 2 }, CommonUtil.indicesOfMin(Arrays.asList(3, 3, 1, 4)));
+        assertArrayEquals(new int[] { 2 }, CommonUtil.indicesOfMax(Arrays.asList(2, 2, 5, 1)));
+        assertArrayEquals(new int[] { 2, 4 }, CommonUtil.indicesOfMin(Arrays.asList(3, 3, 1, 4, 1)));
+        assertArrayEquals(new int[] { 2, 4 }, CommonUtil.indicesOfMax(Arrays.asList(2, 2, 5, 1, 5)));
+
+        final Collection<Integer> emptyOnIter = new AbstractCollection<>() {
+            @Override
+            public Iterator<Integer> iterator() {
+                return Collections.emptyIterator();
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+        };
+        assertEquals(0, CommonUtil.indicesOfMin(emptyOnIter).length);
+        assertEquals(0, CommonUtil.indicesOfMax(emptyOnIter).length);
+    }
+
+    private static final class Wave10ComparableMap extends TreeMap<String, Integer> implements Comparable<Wave10ComparableMap> {
+        private static final long serialVersionUID = 1L;
+        private final int id;
+
+        Wave10ComparableMap(final int id, final Comparator<String> comparator) {
+            super(comparator);
+            this.id = id;
+        }
+
+        @Override
+        public int compareTo(final Wave10ComparableMap other) {
+            return Integer.compare(this.id, other.id);
+        }
+    }
+
+    private static final class Wave10OuterWithSideEffect {
+        static final java.util.concurrent.atomic.AtomicInteger outerConstructCount = new java.util.concurrent.atomic.AtomicInteger();
+
+        Wave10OuterWithSideEffect() {
+            outerConstructCount.incrementAndGet();
+        }
+
+        final class InnerWithoutNoArgCtor {
+            InnerWithoutNoArgCtor(final int x) {
+                Objects.requireNonNull(x);
+            }
+        }
+    }
+
+    public interface Wave10PublicDescendingIterable<T> extends Iterable<T> {
+        Iterator<T> descendingIterator();
+    }
+
+    private static final class Wave10PrivateDescendingList<T> implements Wave10PublicDescendingIterable<T> {
+        private final List<T> data;
+
+        Wave10PrivateDescendingList(final List<T> data) {
+            this.data = data;
+        }
+
+        @Override
+        public Iterator<T> iterator() {
+            return data.iterator();
+        }
+
+        @Override
+        public Iterator<T> descendingIterator() {
+            final List<T> reversed = new ArrayList<>(data);
+            Collections.reverse(reversed);
+            return reversed.iterator();
+        }
+    }
+
+    private static final class Wave10StaticDescendingIterable implements Iterable<String> {
+        public static Iterator<String> descendingIterator() {
+            throw new AssertionError("static descendingIterator must not be invoked");
+        }
+
+        @Override
+        public Iterator<String> iterator() {
+            return Arrays.asList("a", "b").iterator();
+        }
+    }
+
+    @Test
+    public void testWave10_formatEnumPoolsAndTypeToString() {
+        final Object nullStr = new Object() {
+            @Override
+            public String toString() {
+                return null;
+            }
+        };
+        assertEquals("v=null", CommonUtil.format("v={}", nullStr));
+        assertEquals("v=null", CommonUtil.format("v=%s", nullStr));
+        assertEquals("v=null", CommonUtil.format("v={}", (Object[]) null));
+        assertEquals("plain: [null]", CommonUtil.format("plain", (Object[]) null));
+        assertEquals("plain", CommonUtil.format("plain", new Object[0]));
+
+        final ImmutableList<TimeUnit> enumList = CommonUtil.enumListOf(TimeUnit.class);
+        final ImmutableSet<TimeUnit> enumSet = CommonUtil.enumSetOf(TimeUnit.class);
+        final ImmutableBiMap<TimeUnit, String> enumMap = CommonUtil.enumNameMap(TimeUnit.class);
+        assertSame(enumList, ImmutableList.copyOf(enumList));
+        assertSame(enumSet, ImmutableSet.copyOf(enumSet));
+        assertSame(enumMap, ImmutableBiMap.copyOf(enumMap));
+        assertEquals(TimeUnit.SECONDS, enumMap.getByValue("SECONDS"));
+        assertEquals(TimeUnit.SECONDS, enumMap.inverse().get("SECONDS"));
+
+        final Type<?>[] types = { CommonUtil.typeOf(int.class), CommonUtil.typeOf(String.class) };
+        final String rendered = CommonUtil.toString(types);
+        assertTrue(rendered.contains("int"));
+        assertTrue(rendered.contains("String"));
+    }
+
+    @Test
+    public void testWave10_equalsEverythingAndConvertFixes() {
+        final Map<String, Object> m1 = new LinkedHashMap<>();
+        m1.put("a", new int[] { 1, 2 });
+        m1.put("b", Arrays.asList("x", "y"));
+        final Map<String, Object> m2 = new LinkedHashMap<>();
+        m2.put("a", new int[] { 1, 2 });
+        m2.put("b", Arrays.asList("x", "y"));
+        assertTrue(CommonUtil.equalsEverything(m1, m2));
+        assertEquals(CommonUtil.hashCodeEverything(m1), CommonUtil.hashCodeEverything(m2));
+        assertTrue(CommonUtil.equalsInOrder((Map<?, ?>) null, Collections.emptyMap()));
+        assertTrue(CommonUtil.equalsInOrder((Collection<?>) null, Collections.emptyList()));
+
+        // conformingComparator must not steal a SortedMap's key comparator for a Set target.
+        final Wave10ComparableMap mapWithCustomKeyCmp = new Wave10ComparableMap(1, Comparator.comparingInt(String::length));
+        mapWithCustomKeyCmp.put("hello", 5);
+        final TreeSet<Wave10ComparableMap> setTarget = CommonUtil.convert(mapWithCustomKeyCmp, new TypeReference<TreeSet<Wave10ComparableMap>>() {
+        }.type());
+        assertEquals(1, setTarget.size());
+        assertSame(mapWithCustomKeyCmp, setTarget.first());
+
+        // JSON<List<Integer>> and JSON<Map<String, Integer>> must normalize elements/values.
+        final List<Integer> normalizedList = CommonUtil.convert(Arrays.asList("1", "2"), com.landawn.abacus.type.TypeFactory.getType("JSON<List<Integer>>"));
+        assertEquals(Arrays.asList(1, 2), normalizedList);
+        assertEquals(Integer.class, normalizedList.get(0).getClass());
+
+        final Map<String, Integer> normalizedMap = CommonUtil.convert(Collections.singletonMap("k", "7"),
+                com.landawn.abacus.type.TypeFactory.getType("JSON<Map<String, Integer>>"));
+        assertEquals(Integer.valueOf(7), normalizedMap.get("k"));
+
+        // Optional<Blob> target must not close an unconsumed InputStream when rejecting conversion.
+        final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final InputStream trackingStream = new java.io.ByteArrayInputStream(new byte[] { 1, 2, 3 }) {
+            @Override
+            public void close() throws IOException {
+                closed.set(true);
+                super.close();
+            }
+        };
+        assertThrows(RuntimeException.class, () -> CommonUtil.convert(trackingStream, com.landawn.abacus.type.TypeFactory.getType("Optional<Blob>")));
+        assertFalse(closed.get());
+
+        // MutableDouble(0x1p63) is out of long range and must take the textual path (NumberFormatException), not saturate to Long.MAX_VALUE.
+        assertThrows(NumberFormatException.class, () -> CommonUtil.convert(MutableDouble.of(0x1p63), char.class));
+    }
+
+    @Test
+    public void testWave10_newInstanceDatasetMultisetAndListUtilities() {
+        // newInstance must resolve all required constructors before invoking outer constructors.
+        Wave10OuterWithSideEffect.outerConstructCount.set(0);
+        assertThrows(RuntimeException.class, () -> CommonUtil.newInstance(Wave10OuterWithSideEffect.InnerWithoutNoArgCtor.class));
+        assertEquals(0, Wave10OuterWithSideEffect.outerConstructCount.get());
+
+        // Holder is not a bean per Type.isBean(), so single-arg newDataset rejects it consistently.
+        assertThrows(IllegalArgumentException.class, () -> CommonUtil.newDataset(Collections.singletonList(Holder.of("hello"))));
+
+        // Multiset getElement(long) with saturated int size.
+        final Multiset<String> bigMs = new Multiset<>();
+        bigMs.add("a", Integer.MAX_VALUE);
+        bigMs.add("b", 1);
+        assertEquals("b", CommonUtil.getElement(bigMs, (long) Integer.MAX_VALUE));
+
+        // containsSameElements with IdentityHashMap-backed Multiset merges equal keys cleanly.
+        final Multiset<String> identityMs = new Multiset<>(new java.util.IdentityHashMap<>());
+        identityMs.add(new String("x"), 1);
+        identityMs.add(new String("x"), 1);
+        assertTrue(CommonUtil.containsSameElements(identityMs, Arrays.asList("x", "x")));
+
+        // Empty slice and empty fill range.
+        assertTrue(CommonUtil.slice(Arrays.asList(1, 2, 3), 2, 2).isEmpty());
+        final List<Integer> fillList = new ArrayList<>(Arrays.asList(1, 2, 3, 4, 5));
+        CommonUtil.fill(fillList, 5, 5, 99);
+        assertEquals(Arrays.asList(1, 2, 3, 4, 5), fillList);
+
+        // Partial sort via subList.sort sorts in range and detects concurrent structural modification during comparison.
+        final List<Integer> sortList = new ArrayList<>(Arrays.asList(10, 4, 2, 3, 0));
+        CommonUtil.sort(sortList, 1, 4, Comparator.naturalOrder());
+        assertEquals(Arrays.asList(10, 2, 3, 4, 0), sortList);
+
+        final List<Integer> cowSortList = new java.util.concurrent.CopyOnWriteArrayList<>(Arrays.asList(10, 4, 2, 3, 0));
+        CommonUtil.sort(cowSortList, 1, 4, Comparator.naturalOrder());
+        assertEquals(Arrays.asList(10, 2, 3, 4, 0), cowSortList);
+
+        final List<Integer> mutatingDuringSort = new ArrayList<>(Arrays.asList(10, 4, 2, 3, 0));
+        assertThrows(ConcurrentModificationException.class, () -> CommonUtil.sort(mutatingDuringSort, 1, 4, (a, b) -> {
+            if (mutatingDuringSort.size() == 5) {
+                mutatingDuringSort.add(99);
+            }
+            return Integer.compare(a, b);
+        }));
+
+        assertEquals(Arrays.asList("a", "b", "a", "b", "a"), CommonUtil.cycleToSize(Arrays.asList("a", "b"), 5));
+        assertTrue(CommonUtil.cycleToSize(Arrays.asList("a", "b"), 0).isEmpty());
+
+        assertEquals(Arrays.asList(2, 3), CommonUtil.copyOfRange(new ArrayList<>(Arrays.asList(1, 2, 3, 4)), 1, 3));
+        assertTrue(CommonUtil.copyOfRange(new LinkedList<>(Arrays.asList(1, 2, 3)), 2, 2).isEmpty());
+
+        final LinkedHashMap<String, Integer> orderedMap = new LinkedHashMap<>();
+        orderedMap.put("first", 1);
+        orderedMap.put("last", 2);
+        assertEquals("first", CommonUtil.firstEntry(orderedMap).get().getKey());
+        assertEquals("last", CommonUtil.lastEntry(orderedMap).get().getKey());
+
+        // Static descendingIterator must be ignored; public interface method on private class must work.
+        assertNull(CommonUtil.getDescendingIteratorIfPossible(new Wave10StaticDescendingIterable()));
+        final Iterator<String> descIter = CommonUtil.getDescendingIteratorIfPossible(new Wave10PrivateDescendingList<>(Arrays.asList("a", "b", "c")));
+        assertNotNull(descIter);
+        final List<String> reversed = new ArrayList<>();
+        descIter.forEachRemaining(reversed::add);
+        assertEquals(Arrays.asList("c", "b", "a"), reversed);
+    }
+
+    public interface Wave4BListSource extends List<Object> {
+    }
+
+    public interface Wave4BItemSource {
+    }
+
+    @Test
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public void testConvert_rawContainerDescriptorStillConsultsRegisteredConverter() {
+        // Owner decision 2026-11-28 (r162 behaviour): only a descriptor with no parameter types at all skips a registered
+        // source converter for a value that already matches it. typeOf(List.class) carries a default element type, so the
+        // converter is consulted (also for a List subinterface); typeOf(Object.class) has none, so it is not.
+        final List<Object> backing = new ArrayList<>(Collections.singletonList("elem"));
+        // A proxy class of its own (a fresh defining loader), so the global converter registration is new on every run of
+        // this test in the same JVM.
+        final ClassLoader proxyLoader = new ClassLoader(Wave4BListSource.class.getClassLoader()) {
+        };
+        final Wave4BListSource src = (Wave4BListSource) java.lang.reflect.Proxy.newProxyInstance(proxyLoader, new Class<?>[] { Wave4BListSource.class }, (p, m,
+                args) -> "equals".equals(m.getName()) ? p == args[0] : "hashCode".equals(m.getName()) ? System.identityHashCode(p) : m.invoke(backing, args));
+        final List<Class<?>> converterTargets = new ArrayList<>();
+        assertTrue(N.registerConverter((Class) src.getClass(), (v, cls) -> {
+            converterTargets.add((Class<?>) cls);
+            return cls == String.class ? "custom-list" : v;
+        }));
+
+        assertSame(src, CommonUtil.convert(src, CommonUtil.typeOf(Object.class)));
+        assertTrue(converterTargets.isEmpty());
+
+        assertSame(src, CommonUtil.convert(src, CommonUtil.typeOf(List.class)));
+        assertSame(src, CommonUtil.convert(src, CommonUtil.typeOf(Wave4BListSource.class)));
+        assertEquals(List.of(List.class, Wave4BListSource.class), converterTargets);
+
+        assertEquals("custom-list", CommonUtil.convert(src, CommonUtil.typeOf(String.class)));
+    }
+
+    @Test
+    public void testConvert_immutableStandInsOwnBackingAndReturnEmptySingletons() {
+        assertSame(ImmutableList.empty(), CommonUtil.convert(Collections.emptyList(), new TypeReference<ImmutableList<Integer>>() {
+        }.type()));
+        assertSame(ImmutableSet.empty(), CommonUtil.convert(Collections.emptyList(), new TypeReference<ImmutableSet<Integer>>() {
+        }.type()));
+        assertSame(ImmutableMap.empty(), CommonUtil.convert(Collections.emptyMap(), new TypeReference<ImmutableMap<String, Integer>>() {
+        }.type()));
+        assertSame(ImmutableBiMap.empty(), CommonUtil.convert(Collections.emptyMap(), new TypeReference<ImmutableBiMap<String, Integer>>() {
+        }.type()));
+        assertSame(ImmutableSortedSet.empty(), CommonUtil.convert(Collections.emptyList(), new TypeReference<ImmutableSortedSet<Integer>>() {
+        }.type()));
+        assertSame(ImmutableNavigableSet.empty(), CommonUtil.convert(Collections.emptyList(), new TypeReference<ImmutableNavigableSet<Integer>>() {
+        }.type()));
+        assertSame(ImmutableSortedMap.empty(), CommonUtil.convert(Collections.emptyMap(), new TypeReference<ImmutableSortedMap<String, Integer>>() {
+        }.type()));
+        assertSame(ImmutableNavigableMap.empty(), CommonUtil.convert(Collections.emptyMap(), new TypeReference<ImmutableNavigableMap<String, Integer>>() {
+        }.type()));
+
+        final TreeSet<String> customCmpEmptySet = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        final ImmutableSortedSet<String> convertedCmpSet = CommonUtil.convert(customCmpEmptySet, new TypeReference<ImmutableSortedSet<String>>() {
+        }.type());
+        assertSame(String.CASE_INSENSITIVE_ORDER, convertedCmpSet.comparator());
+
+        final ImmutableList<Integer> immList = CommonUtil.convert(Arrays.asList("1", "2"), new TypeReference<ImmutableList<Integer>>() {
+        }.type());
+        assertSame(immList, ImmutableList.copyOf(immList));
+
+        final ImmutableSet<Integer> immSet = CommonUtil.convert(Arrays.asList("1", "2"), new TypeReference<ImmutableSet<Integer>>() {
+        }.type());
+        assertSame(immSet, ImmutableSet.copyOf(immSet));
+
+        final ImmutableMap<String, Integer> immMap = CommonUtil.convert(Collections.singletonMap("a", "1"), new TypeReference<ImmutableMap<String, Integer>>() {
+        }.type());
+        assertSame(immMap, ImmutableMap.copyOf(immMap));
+
+        final ImmutableBiMap<String, Integer> immBiMap = CommonUtil.convert(Collections.singletonMap("a", "1"),
+                new TypeReference<ImmutableBiMap<String, Integer>>() {
+                }.type());
+        assertSame(immBiMap, ImmutableBiMap.copyOf(immBiMap));
+
+        final ImmutableSortedSet<Integer> immSortedSet = CommonUtil.convert(Arrays.asList("2", "1"), new TypeReference<ImmutableSortedSet<Integer>>() {
+        }.type());
+        assertSame(immSortedSet, ImmutableSortedSet.copyOf(immSortedSet));
+
+        final ImmutableNavigableSet<Integer> immNavSet = CommonUtil.convert(Arrays.asList("2", "1"), new TypeReference<ImmutableNavigableSet<Integer>>() {
+        }.type());
+        assertSame(immNavSet, ImmutableNavigableSet.copyOf(immNavSet));
+
+        final ImmutableSortedMap<String, Integer> immSortedMap = CommonUtil.convert(Collections.singletonMap("a", "1"),
+                new TypeReference<ImmutableSortedMap<String, Integer>>() {
+                }.type());
+        assertSame(immSortedMap, ImmutableSortedMap.copyOf(immSortedMap));
+
+        final ImmutableNavigableMap<String, Integer> immNavMap = CommonUtil.convert(Collections.singletonMap("a", "1"),
+                new TypeReference<ImmutableNavigableMap<String, Integer>>() {
+                }.type());
+        assertSame(immNavMap, ImmutableNavigableMap.copyOf(immNavMap));
+    }
+
+    @Test
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public void testAnnotationsToArrayPrimitiveArraysToMapEmptyStreamAndLastNonNull() throws Exception {
+        assertTrue(CommonUtil.class.getMethod("toString", Object.class, String.class).isAnnotationPresent(com.landawn.abacus.annotation.MayReturnNull.class));
+        assertTrue(CommonUtil.class.getMethod("deepToString", Object[].class, String.class)
+                .isAnnotationPresent(com.landawn.abacus.annotation.MayReturnNull.class));
+        assertTrue(CommonUtil.class.getMethod("defaultValueOf", Class.class).isAnnotationPresent(com.landawn.abacus.annotation.MayReturnNull.class));
+        assertTrue(CommonUtil.class.getMethod("defaultValueOf", Class.class, boolean.class)
+                .isAnnotationPresent(com.landawn.abacus.annotation.MayReturnNull.class));
+
+        assertThrows(IllegalArgumentException.class, () -> CommonUtil.toArray(Collections.singletonList(1), (Class) int[].class));
+        assertThrows(IllegalArgumentException.class, () -> CommonUtil.toArray(Collections.emptyList(), (Class) int[].class));
+        assertThrows(IllegalArgumentException.class, () -> CommonUtil.toArray(Collections.singletonList(1), 0, 1, (Class) int[].class));
+        assertThrows(IllegalArgumentException.class, () -> CommonUtil.toArray(Collections.singletonList("a"), (Class) String.class));
+
+        // toCollection(Iterable, IntFunction) must validate supplier result before opening c.iterator().
+        final java.util.concurrent.atomic.AtomicInteger iterOpened = new java.util.concurrent.atomic.AtomicInteger();
+        final Iterable<String> singleShot = () -> {
+            iterOpened.incrementAndGet();
+            return Collections.singletonList("x").iterator();
+        };
+        assertThrows(NullPointerException.class, () -> CommonUtil.toCollection(singleShot, n -> null));
+        assertEquals(0, iterOpened.get());
+
+        // toMap(Iterator, ...) fast path, null values, null merge removal, and extractor evaluation order.
+        final Map<String, String> merged = CommonUtil.toMap(Arrays.asList("a1", "b1", "a2").iterator(), s -> s.substring(0, 1), s -> s,
+                (v1, v2) -> v1 + "+" + v2, LinkedHashMap::new);
+        assertEquals("a1+a2", merged.get("a"));
+        assertEquals("b1", merged.get("b"));
+
+        final Map<String, String> withNullAndRemoval = CommonUtil.toMap(Arrays.asList("k:null", "k:val", "r:1", "r:2").iterator(), s -> s.substring(0, 1),
+                s -> s.endsWith("null") ? null : s, (v1, v2) -> "r:2".equals(v2) ? null : String.valueOf(v1) + "," + v2, LinkedHashMap::new);
+        assertEquals("null,k:val", withNullAndRemoval.get("k"));
+        assertFalse(withNullAndRemoval.containsKey("r"));
+
+        final java.util.concurrent.atomic.AtomicBoolean valueExtracted = new java.util.concurrent.atomic.AtomicBoolean(false);
+        assertThrows(NullPointerException.class, () -> CommonUtil.toMap(Collections.singletonList("x").iterator(), s -> (String) null, s -> {
+            valueExtracted.set(true);
+            return s;
+        }, (a, b) -> a, java.util.TreeMap::new));
+        assertTrue(valueExtracted.get());
+
+        // EMPTY_INPUT_STREAM readNBytes
+        assertSame(CommonUtil.EMPTY_BYTE_ARRAY, CommonUtil.emptyInputStream().readNBytes(0));
+        assertSame(CommonUtil.EMPTY_BYTE_ARRAY, CommonUtil.emptyInputStream().readNBytes(8192));
+        assertThrows(IllegalArgumentException.class, () -> CommonUtil.emptyInputStream().readNBytes(-1));
+        assertEquals(0, CommonUtil.emptyInputStream().readNBytes(new byte[4], 1, 2));
+        assertThrows(IndexOutOfBoundsException.class, () -> CommonUtil.emptyInputStream().readNBytes(new byte[4], 3, 2));
+
+        // lastNonNullOrDefault(Iterable, T) uses tail ListIterator rather than scanning from index 0.
+        final List<String> tailOnlyList = new java.util.AbstractSequentialList<>() {
+            private final List<String> backing = Arrays.asList("first", "second", null);
+
+            @Override
+            public int size() {
+                return backing.size();
+            }
+
+            @Override
+            public java.util.ListIterator<String> listIterator(final int index) {
+                if (index == 0) {
+                    throw new AssertionError("Should position at list.size(), not 0");
+                }
+                return backing.listIterator(index);
+            }
+        };
+        assertEquals("second", CommonUtil.lastNonNullOrDefault(Collections.unmodifiableList(tailOnlyList), "fallback"));
+    }
+
+    @Test
+    public void testParallelSortAndMismatchFixes() {
+        // Small subrange parallelSort sorts in place without array-copy + replaceAll overhead.
+        final List<Integer> small = new ArrayList<>(Arrays.asList(9, 4, 1, 3, 0));
+        CommonUtil.parallelSort(small, 1, 4, Comparator.naturalOrder());
+        assertEquals(Arrays.asList(9, 1, 3, 4, 0), small);
+
+        // Large ArrayList parallelSort increments modCount (never mutates elementData behind ArrayList's back).
+        final List<Integer> big = new ArrayList<>(5000);
+        for (int i = 5000; i > 0; i--) {
+            big.add(i);
+        }
+        final Iterator<Integer> bigIt = big.iterator();
+        CommonUtil.parallelSort(big, 0, big.size(), Comparator.naturalOrder());
+        assertEquals(Integer.valueOf(1), big.get(0));
+        assertEquals(Integer.valueOf(5000), big.get(4999));
+        assertThrows(ConcurrentModificationException.class, bigIt::next);
+
+        // mismatch producer wildcards
+        final List<Integer> ints = Arrays.asList(1, 2);
+        final List<Long> longs = Arrays.asList(1L, 2L);
+        assertEquals(0, CommonUtil.mismatch(ints, longs));
+        assertEquals(-1, CommonUtil.mismatch(ints, longs, Number::longValue));
+        assertEquals(-1, CommonUtil.mismatch(ints, 0, longs, 0, 2, Number::longValue));
+        assertEquals(-1, CommonUtil.mismatch(ints.iterator(), longs.iterator(), Number::longValue));
+    }
+
+    @Test
+    public void testIndexOfAndIndicesOfAllFromIndexBoundariesAcrossCollectionKinds() {
+        final List<String> arrayList = new ArrayList<>(Arrays.asList("a", "b", null, "a", "c"));
+        final List<String> linkedList = new java.util.LinkedList<>(arrayList);
+        final java.util.Set<String> linkedSet = new java.util.LinkedHashSet<>(Arrays.asList("a", "b", null, "c"));
+
+        for (final java.util.Collection<String> c : java.util.List.<java.util.Collection<String>> of(arrayList, linkedList)) {
+            assertEquals(0, CommonUtil.indexOf(c, "a", -5));
+            assertEquals(3, CommonUtil.indexOf(c, "a", 1));
+            assertEquals(2, CommonUtil.indexOf(c, null, 0));
+            assertEquals(-1, CommonUtil.indexOf(c, "a", 4));
+            assertEquals(-1, CommonUtil.indexOf(c, "a", 5));
+            assertEquals(-1, CommonUtil.indexOf(c, "a", Integer.MAX_VALUE));
+            assertEquals(-1, CommonUtil.indexOf(c, "zz", 0));
+            assertArrayEquals(new int[] { 0, 3 }, CommonUtil.indicesOfAll(c, "a", -1));
+            assertArrayEquals(new int[] { 3 }, CommonUtil.indicesOfAll(c, "a", 1));
+            assertArrayEquals(new int[0], CommonUtil.indicesOfAll(c, "a", 5));
+            assertArrayEquals(new int[] { 2 }, CommonUtil.indicesOfAll(c, (String s) -> s == null, 0));
+        }
+
+        assertEquals(3, CommonUtil.indexOf(linkedSet, "c", 0));
+        assertEquals(-1, CommonUtil.indexOf(linkedSet, "a", 1));
+        assertEquals(2, CommonUtil.indexOf(linkedSet, null, -1));
+        assertArrayEquals(new int[] { 3 }, CommonUtil.indicesOfAll(linkedSet, "c", 2));
+        assertArrayEquals(new int[0], CommonUtil.indicesOfAll(linkedSet, "c", 4));
+        assertEquals(-1, CommonUtil.indexOf((java.util.Collection<String>) null, "a", 0));
+        assertArrayEquals(new int[0], CommonUtil.indicesOfAll((java.util.Collection<String>) null, "a", 0));
+    }
+
+    /** A RandomAccess list whose size() saturates at Integer.MAX_VALUE; only the iterator reaches its three elements. */
+    private static final class SaturatedRandomAccessList extends java.util.AbstractList<String> implements java.util.RandomAccess {
+        private final List<String> elements = java.util.Arrays.asList("a", "b", "a");
+
+        @Override
+        public int size() {
+            return Integer.MAX_VALUE;
+        }
+
+        @Override
+        public String get(final int index) {
+            if (index >= elements.size()) {
+                throw new IndexOutOfBoundsException("index " + index + " not addressable");
+            }
+
+            return elements.get(index);
+        }
+
+        @Override
+        public java.util.Iterator<String> iterator() {
+            return elements.iterator();
+        }
+    }
+
+    @Test
+    public void testIndicesOfAllOnSaturatedSizeUsesTheIteratorAndNoEarlyExit() {
+        // size() == Integer.MAX_VALUE may stand for a larger collection: neither the size() early exit nor the indexed
+        // loop applies (as in indexOf), so the elements are found through the iterator.
+        final SaturatedRandomAccessList list = new SaturatedRandomAccessList();
+        assertArrayEquals(new int[] { 0, 2 }, CommonUtil.indicesOfAll(list, "a", 0));
+        assertArrayEquals(new int[] { 2 }, CommonUtil.indicesOfAll(list, "a", 1));
+        assertArrayEquals(new int[] { 0, 2 }, CommonUtil.indicesOfAll(list, (String s) -> "a".equals(s), 0));
+        assertArrayEquals(new int[] { 1 }, CommonUtil.indicesOfAll(list, (String s) -> "b".equals(s), 1));
+        assertArrayEquals(new int[0], CommonUtil.indicesOfAll(list, "a", Integer.MAX_VALUE));
+        assertEquals(0, CommonUtil.indexOf(list, "a", 0));
+    }
+
+    private enum EmptyReviewEnum {
+    }
+
+    @Test
+    public void testEnumNameMapInverseOrderAndEqualsByKeysWildcards() {
+        final ImmutableBiMap<java.time.DayOfWeek, String> dowMap = N.enumNameMap(java.time.DayOfWeek.class);
+        final List<java.time.DayOfWeek> expectedDays = Arrays.asList(java.time.DayOfWeek.values());
+        final List<String> expectedNames = N.map(expectedDays, Enum::name);
+        assertEquals(expectedNames, new ArrayList<>(dowMap.inverse().keySet()));
+        assertEquals(expectedDays, new ArrayList<>(dowMap.inverse().values()));
+        assertTrue(dowMap.inverse().entrySet().spliterator().hasCharacteristics(java.util.Spliterator.ORDERED));
+
+        assertSame(ImmutableBiMap.empty(), N.enumNameMap(EmptyReviewEnum.class));
+        assertSame(ImmutableBiMap.empty(), N.enumNameMap(EmptyReviewEnum.class).inverse());
+
+        final Map<Object, Integer> m1 = Map.of("id", 1, "extra", 2);
+        final Map<Object, Integer> m2 = Map.of("id", 1, "extra", 9);
+        final List<String> keys = List.of("id");
+        final Collection<? extends String> wildcardKeys = keys;
+        assertTrue(N.equalsByKeys(m1, m2, keys));
+        assertTrue(N.equalsByKeys(m1, m2, wildcardKeys));
+    }
+
+    @Test
+    public void testConvertQueueStandInsAndOrderedImmutableBiMap() {
+        assertTrue(N.convert(List.of(), java.util.PriorityQueue.class).isEmpty());
+        assertTrue(N.convert(new int[0], java.util.PriorityQueue.class).isEmpty());
+        assertTrue(N.convert(List.of(), java.util.concurrent.PriorityBlockingQueue.class).isEmpty());
+        assertTrue(N.convert(List.of(), java.util.concurrent.BlockingQueue.class).isEmpty());
+        assertTrue(N.convert(List.of(), java.util.concurrent.LinkedBlockingQueue.class).isEmpty());
+        assertTrue(N.convert(List.of(), java.util.concurrent.BlockingDeque.class).isEmpty());
+        assertTrue(N.convert(List.of(), java.util.concurrent.LinkedBlockingDeque.class).isEmpty());
+        final ArrayBlockingQueue<?> emptyAbq = N.convert(List.of(), ArrayBlockingQueue.class);
+        assertTrue(emptyAbq.isEmpty());
+        assertEquals(1, emptyAbq.remainingCapacity());
+
+        final java.util.concurrent.LinkedBlockingQueue<Integer> lbq = N.convert(List.of("1", "2"),
+                new TypeReference<java.util.concurrent.LinkedBlockingQueue<Integer>>() {
+                }.type());
+        assertEquals(List.of(1, 2), new ArrayList<>(lbq));
+        assertEquals(Integer.MAX_VALUE - 2, lbq.remainingCapacity());
+        assertTrue(lbq.add(3));
+
+        final java.util.concurrent.BlockingDeque<Integer> lbd = N.convert("7", new TypeReference<java.util.concurrent.BlockingDeque<Integer>>() {
+        }.type());
+        assertEquals(List.of(7), new ArrayList<>(lbd));
+        assertEquals(Integer.MAX_VALUE - 1, lbd.remainingCapacity());
+
+        final LinkedHashMap<String, String> srcMap = new LinkedHashMap<>();
+        srcMap.put("z1", "50");
+        srcMap.put("a2", "10");
+        srcMap.put("m3", "30");
+        srcMap.put("b4", "20");
+        srcMap.put("q5", "40");
+        final ImmutableBiMap<String, Integer> biMap = N.convert(srcMap, new TypeReference<ImmutableBiMap<String, Integer>>() {
+        }.type());
+        assertEquals(Arrays.asList("z1", "a2", "m3", "b4", "q5"), new ArrayList<>(biMap.keySet()));
+        assertEquals(Arrays.asList(50, 10, 30, 20, 40), new ArrayList<>(biMap.values()));
+        assertEquals(Arrays.asList(50, 10, 30, 20, 40), new ArrayList<>(biMap.inverse().keySet()));
+        assertTrue(biMap.entrySet().spliterator().hasCharacteristics(java.util.Spliterator.ORDERED));
+    }
+
+    @Test
+    public void testCompareWildcardsAndSaturatedSizeIndexLookups() {
+        final List<Integer> ints = List.of(1, 2);
+        final List<Long> longs = List.of(1L, 3L);
+        final Comparator<Number> numCmp = Comparator.comparingLong(Number::longValue);
+        assertTrue(N.compare(ints, longs, numCmp) < 0);
+        assertTrue(N.compare(ints, 0, longs, 0, 2, numCmp) < 0);
+        assertTrue(N.compare(ints.iterator(), longs.iterator(), numCmp) < 0);
+
+        final List<java.sql.Date> sqlDates = List.of(new java.sql.Date(1000L));
+        final List<java.util.Date> utilDates = List.of(new java.util.Date(2000L));
+        assertTrue(N.compare(sqlDates, utilDates) < 0);
+        assertTrue(N.compare(sqlDates, 0, utilDates, 0, 1) < 0);
+        assertTrue(N.compare(sqlDates.iterator(), utilDates.iterator()) < 0);
+
+        final SaturatedRandomAccessList list = new SaturatedRandomAccessList();
+        assertEquals("a", N.getElement(list, 0));
+        assertEquals("a", N.getElement(list, 2));
+        assertEquals("a", N.getElement(list, 2L));
+        assertThrows(IndexOutOfBoundsException.class, () -> N.getElement(list, 3));
+        assertThrows(IndexOutOfBoundsException.class, () -> N.getElement(list, 3L));
+
+        assertEquals(-1, CommonUtil.indexOf(list, "z", 0));
+        assertEquals(-1, CommonUtil.indexOf(list, "b", 2));
+        assertEquals(-1, CommonUtil.indexOf(list, "a", 3));
+
+        assertEquals(2, CommonUtil.lastIndexOf(list, "a"));
+        assertEquals(0, CommonUtil.lastIndexOf(list, "a", 1));
+        assertEquals(-1, CommonUtil.lastIndexOf(list, "z"));
+        assertEquals(-1, CommonUtil.lastIndexOf(list, "z", 2));
+
+        assertEquals(OptionalInt.of(2), CommonUtil.findLastIndex(list, "a"::equals));
+        assertEquals(OptionalInt.empty(), CommonUtil.findLastIndex(list, "z"::equals));
+
+        final Collection<String> saturatedNoToArray = new AbstractCollection<>() {
+            @Override
+            public Iterator<String> iterator() {
+                return Arrays.asList("x", "y", "x").iterator();
+            }
+
+            @Override
+            public int size() {
+                return Integer.MAX_VALUE;
+            }
+
+            @Override
+            public Object[] toArray() {
+                throw new AssertionError("toArray() must not be called when size() == Integer.MAX_VALUE");
+            }
+        };
+        assertEquals(2, CommonUtil.lastIndexOf(saturatedNoToArray, "x"));
+        assertEquals(0, CommonUtil.lastIndexOf(saturatedNoToArray, "x", 1));
+        assertEquals(OptionalInt.of(2), CommonUtil.findLastIndex(saturatedNoToArray, "x"::equals));
+        assertEquals(OptionalInt.empty(), CommonUtil.findLastIndex(saturatedNoToArray, "w"::equals));
     }
 }

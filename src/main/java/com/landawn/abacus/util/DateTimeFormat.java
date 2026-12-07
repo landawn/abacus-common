@@ -24,20 +24,22 @@ package com.landawn.abacus.util;
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * // Using with a formatter
  * DateTimeFormat format = DateTimeFormat.ISO_8601_DATE_TIME;
  *
- * // Converting based on format type
- * switch (format) {
- *     case LONG:
- *         return System.currentTimeMillis();
- *     case ISO_8601_DATE_TIME:
- *         return "2023-12-25T10:30:45Z";
- *     case ISO_8601_TIMESTAMP:
- *         return "2023-12-25T10:30:45.123Z";
- * }
+ * // Configure date/time serialization format
+ * JsonSerConfig config = new JsonSerConfig().setDateTimeFormat(format);
+ *
+ * // Dispatching based on format type (the two predefined ISO 8601 patterns always render in UTC)
+ * java.util.Date date = new java.util.Date(1703500245123L);
+ * Object formatted = switch (format) {
+ *     case LONG -> date.getTime();                                                       // 1703500245123L
+ *     case ISO_8601_DATE_TIME -> Dates.format(date, Dates.ISO_8601_DATE_TIME_FORMAT);    // "2023-12-25T10:30:45Z"
+ *     case ISO_8601_TIMESTAMP -> Dates.format(date, Dates.ISO_8601_TIMESTAMP_FORMAT);    // "2023-12-25T10:30:45.123Z"
+ * };
  * }</pre>
  *
+ * @see Dates
+ * @see com.landawn.abacus.parser.JsonXmlSerConfig#setDateTimeFormat(DateTimeFormat)
  * @see java.time.format.DateTimeFormatter
  * @see java.text.SimpleDateFormat
  */

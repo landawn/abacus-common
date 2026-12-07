@@ -56,8 +56,8 @@ import com.landawn.abacus.annotation.SequentialOnly;
 import com.landawn.abacus.annotation.TerminalOp;
 import com.landawn.abacus.util.Array;
 import com.landawn.abacus.util.BiConsumers;
+import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.Fn.FL;
-import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.IndexedLong;
 import com.landawn.abacus.util.LongIterator;
 import com.landawn.abacus.util.LongList;
@@ -98,12 +98,27 @@ import com.landawn.abacus.util.function.ToLongFunction;
  *   <li><b>Resource Management:</b> Automatic resource cleanup and proper stream lifecycle management</li>
  * </ul>
  *
+ * <p><b>IMPORTANT - one thread, one pipeline:</b></p>
+ * <ol>
+ *   <li><b>A stream must not be used by more than one thread.</b> {@code LongStream} is not thread-safe: create it,
+ *       call its operations and consume it on a single thread. A parallel {@code LongStream} ({@code parallel(..)})
+ *       runs its stages on worker threads. That concurrency is internal to the stream; it does not make the stream
+ *       itself safe to be called from several threads. The one exception is {@code close()}, which may be called from
+ *       another thread to stop a traversal under way.</li>
+ *   <li><b>A stream is a one-off data pipeline.</b> It must not be reused, and it must not be used to create more than
+ *       one downstream branch: call at most one intermediate or terminal operation on a stream, and continue with the
+ *       stream that operation returns. (Calling {@code close()} on it afterwards, as try-with-resources does, is always
+ *       allowed.) Two streams derived from the same stream share its one source, so what either of them sees is
+ *       undefined; create a new stream for each pipeline.</li>
+ * </ol>
+ *
  * <p><b>IMPORTANT - Stream Lifecycle:</b>
  * <ul>
  *   <li>A stream can only be consumed <b>ONCE</b> - after a terminal operation, the stream is closed</li>
  *   <li>Attempting to reuse a closed stream throws {@code IllegalStateException}</li>
  *   <li>Streams are automatically closed after terminal operations complete</li>
  *   <li>Use try-with-resources for streams created from I/O sources</li>
+ *   <li>Underlying sources and input collections or arrays passed to stream operations should not be modified during stream construction or traversal; otherwise, unexpected behavior or results may occur</li>
  * </ul>
  *
  * <p><b>Common Use Cases:</b>
@@ -232,8 +247,15 @@ import com.landawn.abacus.util.function.ToLongFunction;
  *           order for such operations.</td>
  *     </tr>
  *     <tr>
+ *       <td>{@code average()}</td>
+ *       <td><b><i>abacus</i></b>: computes the mean from the exact total, so a sum outside the {@code long} range does not
+ *           wrap: {@code LongStream.of(Long.MAX_VALUE, Long.MAX_VALUE).average()} returns {@code 9.223372036854776E18}
+ *           &middot; &#9888;&#65039; <b><i>JDK</i></b>: sums in a {@code long} that wraps silently and returns {@code -1.0}
+ *           for the same input. {@code sum()} wraps in both.</td>
+ *     </tr>
+ *     <tr>
  *       <td>{@code count()}</td>
- *       <td><b><i>abacus</i></b>: traverses the pipeline, so an upstream {@code peek}/{@code filter} still runs. The one exception is a stream created by {@code from(java.util.stream.*)} with no abacus operation after it: that delegates {@code count()} straight to the wrapped JDK stream, which may skip its own {@code peek} &middot; &#9888;&#65039; <b><i>JDK</i></b> (9+): may return the count without traversal when the element count is already known</td>
+ *       <td><b><i>abacus</i></b>: traverses the pipeline, so an upstream {@code peek}/{@code filter} still runs. The one exception is a stream created by {@code from(java.util.stream.*)} with no abacus operation after it other than {@code skip}: that delegates {@code count()} (after the skip) straight to the wrapped JDK stream, which may skip its own {@code peek} &middot; &#9888;&#65039; <b><i>JDK</i></b> (9+): may return the count without traversal when the element count is already known</td>
  *     </tr>
  *     <tr>
  *       <td>{@code peek}/{@code onEach}</td>
@@ -386,8 +408,8 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * operation that preserves encounter order in sequential streams.
      *
      * <p><b>Notes on parallel streams:</b> The initial matching prefix is determined in the order this
-     * operation's <i>immediate upstream</i> hands it elements: the predicate checks are serialized under
-     * the source iterator's lock, so exactly the leading run of that arrival order is dropped. That is
+     * operation's <i>immediate upstream</i> hands it elements: the predicate checks are serialized (made one
+     * at a time, in the order the elements are taken), so exactly the leading run of that arrival order is dropped. That is
      * source encounter order only when no parallel stage precedes this one. An upstream parallel stage
      * merges its workers' output in completion order, so the prefix dropped here can differ from the
      * source-order prefix, and elements that follow the source-order boundary can be dropped with it.
@@ -626,7 +648,8 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *
      * @param mapper a non-interfering, stateless function that transforms each element from long to LongStream
      * @return a new {@link LongStream} consisting of the flattened contents of the mapped streams
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns this stream or the returned stream itself.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see Stream#flatMap(Function)
      */
@@ -691,6 +714,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
     /**
      * Returns a stream consisting of the results of replacing each element of this stream with the contents
      * of the array produced by applying the provided mapping function to each element.
+     * A {@code null} mapped array is treated as empty.
      *
      * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
      * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
@@ -749,7 +773,10 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
             throws IllegalStateException, UnsupportedOperationException { // NOSONAR
         assertNotClosed();
 
-        throw new UnsupportedOperationException("Method 'flattmap' is deprecated and unsupported; use 'flatmap' or 'flatMap' instead");
+        final UnsupportedOperationException ex = new UnsupportedOperationException(
+                "Method 'flattmap' is deprecated and unsupported; use 'flatmap' or 'flatMap' instead");
+        closeAfterFailure(ex);
+        throw ex;
     }
 
     /**
@@ -854,7 +881,8 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *
      * @param mapper a non-interfering, stateless function that transforms each element from long to IntStream
      * @return a new {@link IntStream} consisting of the flattened contents of the mapped streams
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns the returned stream itself.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      */
     @ParallelSupported
@@ -887,7 +915,8 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *
      * @param mapper a non-interfering, stateless function that transforms each element from long to FloatStream
      * @return a new {@link FloatStream} consisting of the flattened contents of the mapped streams
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns the returned stream itself.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      */
     @ParallelSupported
@@ -920,7 +949,8 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *
      * @param mapper a non-interfering, stateless function that transforms each element from long to DoubleStream
      * @return a new {@link DoubleStream} consisting of the flattened contents of the mapped streams
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns the returned stream itself.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      */
     @ParallelSupported
@@ -956,7 +986,8 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * @param <T> the element type of the new stream
      * @param mapper a non-interfering, stateless function that transforms each element from long to Stream of T
      * @return a new object-valued {@link Stream} consisting of the flattened contents of the mapped streams
-     * @throws IllegalStateException if the stream is already closed
+     * @throws IllegalStateException if the stream is already closed. Also thrown lazily, by the traversal of the
+     *         returned stream, when {@code mapper} returns the returned stream itself.
      * @throws IllegalArgumentException if {@code mapper} is {@code null}
      * @see #flatMap(LongFunction)
      * @see #flatmapToObj(LongFunction)
@@ -968,6 +999,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
     /**
      * Returns an object-valued Stream consisting of the results of replacing each element of this stream
      * with the contents of a collection produced by applying the provided mapping function to each element.
+     * A {@code null} mapped collection is treated as empty.
      *
      * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
      * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
@@ -1004,6 +1036,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
     /**
      * Returns an object-valued Stream consisting of the results of replacing each element of this stream
      * with the contents of an array produced by applying the provided mapping function to each element.
+     * A {@code null} mapped array is treated as empty.
      *
      * <p>This operation is stateless and can be parallelized if the stream supports parallel processing.
      * The mapper function should be non-interfering and stateless for correct behavior in parallel streams.
@@ -1179,7 +1212,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * the grouping predicate throws.</p>
      *
      * @param sameRange a predicate that determines if the next element belongs to the same range as the first element of the current range.
-     *              The first argument tested by sameRange is the first(not the last) element of the current range, and the second argument is the next element to check.
+     *              The first argument tested by sameRange is the first (not the last) element of the current range, and the second argument is the next element to check.
      *              If {@code true} is returned, the next element belongs to the same range as the first element.
      * @param mapper a function that maps a range (defined by its first and last element) to an output element
      * @return a new stream consisting of the results of applying the mapper function to each range of elements
@@ -1226,7 +1259,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *
      * @param <T> the element type of the new stream
      * @param sameRange a predicate that determines if the next element belongs to the same range as the first element of the current range.
-     *              The first argument tested by sameRange is the first(not the last) element of the current range, and the second argument is the next element to check.
+     *              The first argument tested by sameRange is the first (not the last) element of the current range, and the second argument is the next element to check.
      *              If {@code true} is returned, the next element belongs to the same range as the first element.
      * @param mapper a function that maps a range (defined by its first and last element) to an output object of type T
      * @return a new stream consisting of the results of applying the mapper function to each range of elements
@@ -1357,7 +1390,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * @return a stream of merged elements
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if any of {@code collapsible}, {@code mergeFunction} is {@code null}
-     * @see Stream#collapse(TriPredicate, BinaryOperator)
+     * @see Stream#collapse(com.landawn.abacus.util.function.TriPredicate, BinaryOperator)
      */
     @SequentialOnly
     @IntermediateOp
@@ -1498,10 +1531,10 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *       .toArray();   // returns [0L, 100L, 200L]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly sequential} source pull (preserves parallel mode for downstream stages); does not buffer elements in memory.
      *
      * @param a the elements to prepend to this stream
-     * @return a new stream with the specified elements prepended
+     * @return a stream with the specified elements prepended, or this stream itself if {@code a} is {@code null} or empty
      * @throws IllegalStateException if the stream is already closed
      */
     @SequentialOnly
@@ -1511,7 +1544,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
     /**
      * Returns a stream consisting of the elements of this stream with the specified elements appended.
      *
-     * <p>This is an intermediate operation.
+     * <p>This is an intermediate operation. Source pull is sequential, while preserving parallel mode if this stream is parallel.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1526,10 +1559,10 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *       .toArray();   // returns [100L, 200L, -1L]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly sequential} source pull (preserves parallel mode for downstream stages); does not buffer elements in memory.
      *
      * @param a the elements to append to this stream
-     * @return a new stream with the specified elements appended
+     * @return a stream with the specified elements appended, or this stream itself if {@code a} is {@code null} or empty
      * @throws IllegalStateException if the stream is already closed
      */
     @SequentialOnly
@@ -1557,7 +1590,8 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
      * @param a the elements to append if this stream is empty
-     * @return a stream containing this stream's elements if it is non-empty, otherwise the specified elements
+     * @return a stream containing this stream's elements if it is non-empty, otherwise the specified elements;
+     *         this stream itself if {@code a} is {@code null} or empty
      * @throws IllegalStateException if the stream is already closed
      */
     @SequentialOnly
@@ -1570,6 +1604,11 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * There is no guarantee on the order of the returned elements.
      *
      * <p>This method only runs sequentially, even in parallel stream.
+     *
+     * <p>For positive {@code n}, an iterator-backed stream reads all its elements when the returned stream is first
+     * traversed and is closed at that point, before the returned stream returns its first element, as by
+     * {@link #sorted()}. If that read fails, this stream is not closed then: a retried traversal resumes the read, and
+     * closing the returned stream closes this stream.
      *
      * <p>This is an intermediate operation.
      *
@@ -1605,6 +1644,11 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *
      * <p>This method only runs sequentially, even in parallel stream.
      *
+     * <p>For positive {@code n}, an iterator-backed stream reads all its elements when the returned stream is first
+     * traversed and is closed at that point, before the returned stream returns its first element, as by
+     * {@link #sorted()}. If that read fails, this stream is not closed then: a retried traversal resumes the read, and
+     * closing the returned stream closes this stream.
+     *
      * <p>This is an intermediate operation.
      *
      * <p><b>Usage Examples:</b></p>
@@ -1621,7 +1665,9 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *       .toArray();   // returns [-100L, -75L] or similar
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; buffers up to {@code n} elements.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; buffers up to {@code n} elements,
+     * except that an unsorted array-backed stream may select the result in a copy of all its elements (for
+     * {@code Comparators.naturalOrder()} and {@code n > 64}).
      *
      * @param n the number of elements to select
      * @param comparator a non-interfering, stateless comparator to be used to compare stream elements
@@ -1835,19 +1881,18 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * @param <K> the type of the keys
      * @param <D> the result type of the downstream reduction
      * @param <E> the type of exception thrown by the classification function
-     * @param keyMapper a classifier function mapping input elements to keys
+     * @param keyMapper a classifier function mapping input elements to keys; {@code null} keys are permitted
      * @param downstream a {@code Collector} implementing the downstream reduction
      * @return a {@code Map} containing the results of the reduction operation on the values associated with each key
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code keyMapper} or {@code downstream} is {@code null}
-     * @throws NullPointerException if {@code keyMapper} returns a {@code null} key
      * @throws E if the classification function throws an exception
      * @see Collectors#groupingBy(Function, Collector)
      */
     @ParallelSupported
     @TerminalOp
     public abstract <K, D, E extends Exception> Map<K, D> groupTo(Throwables.LongFunction<? extends K, E> keyMapper,
-            final Collector<? super Long, ?, D> downstream) throws IllegalStateException, IllegalArgumentException, NullPointerException, E;
+            final Collector<? super Long, ?, D> downstream) throws IllegalStateException, IllegalArgumentException, E;
 
     /**
      * Groups the elements of this stream according to a classification function, and performs a reduction operation on the values associated with each key.
@@ -1872,13 +1917,14 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * @param <D> the result type of the downstream reduction
      * @param <M> the type of the resulting {@code Map}
      * @param <E> the type of exception thrown by the classification function
-     * @param keyMapper a classifier function mapping input elements to keys
+     * @param keyMapper a classifier function mapping input elements to keys; a {@code null} key is allowed
+     *        when the map created by {@code mapFactory} permits it
      * @param downstream a {@code Collector} implementing the downstream reduction
      * @param mapFactory a supplier providing a new empty {@code Map} into which the results will be inserted
      * @return a {@code Map} containing the results of the reduction operation on the values associated with each key
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code keyMapper}, {@code downstream}, or {@code mapFactory} is {@code null}
-     * @throws NullPointerException if {@code mapFactory} returns {@code null}, or if {@code keyMapper} returns a {@code null} key
+     * @throws NullPointerException if {@code mapFactory} returns {@code null}
      * @throws E if the classification function throws an exception
      * @see Collectors#groupingBy(Function, Collector, Supplier)
      */
@@ -1890,7 +1936,12 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
 
     /**
      * Performs a reduction on the elements of this stream, using the provided identity value and an associative accumulation function, and returns the reduced value.
-     * This is a terminal operation.
+     *
+     * <p>The {@code identity} value must be an identity for the {@code accumulator} function, meaning that for all
+     * {@code x}, {@code accumulator.applyAsLong(identity, x) == x} (and {@code accumulator.applyAsLong(x, identity) == x}
+     * for parallel streams), because parallel execution seeds each active worker with {@code identity} (and returns
+     * {@code identity} when the stream is empty). The {@code accumulator} function must be associative (and commutative
+     * on parallel streams).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1909,8 +1960,8 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * @param identity the identity value for the accumulating function
-     * @param accumulator an associative, non-interfering, stateless function for combining two values
+     * @param identity the identity value for the accumulating function (and the value returned when the stream is empty)
+     * @param accumulator an associative (and, for parallel streams, commutative), non-interfering, stateless function for combining two values
      * @return the result of the reduction
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code accumulator} is {@code null}
@@ -1994,8 +2045,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * A mutable reduction is one in which the reduced value is a mutable result container, such as an {@code ArrayList}.
      * This is a terminal operation.
      *
-     * <br />
-     * Only call this method when the returned type {@code R} is one of these types: {@code Collection/Map/StringBuilder/Multiset/Multimap/BooleanList/IntList/.../DoubleList}.
+     * <p>Only call this method when the returned type {@code R} is one of these types: {@code Collection/Map/StringBuilder/Multiset/Multimap/BooleanList/IntList/.../DoubleList}.
      * Otherwise, please call {@link #collect(Supplier, ObjLongConsumer, BiConsumer)}.
      *
      * <p><b>Usage Examples:</b></p>
@@ -2122,14 +2172,16 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * @param action a non-interfering action to perform on the elements, where the first parameter is the element index and the second is the element value
      *        &#9888;&#65039; On a parallel stream that index is an invocation counter shared by the
      *        workers, not the element's position; only sequential execution pairs an element with its
-     *        true index. It is an {@code int} and wraps past {@code Integer.MAX_VALUE}.
+     *        true index. It is an {@code int}; an {@link ArithmeticException} is thrown if it exceeds {@code Integer.MAX_VALUE}.
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code action} is {@code null}
+     * @throws ArithmeticException if the element index exceeds {@code Integer.MAX_VALUE}
      * @throws E if the action throws an exception
      */
     @ParallelSupported
     @TerminalOp
-    public abstract <E extends Exception> void forEachIndexed(Throwables.IntLongConsumer<E> action) throws IllegalStateException, IllegalArgumentException, E;
+    public abstract <E extends Exception> void forEachIndexed(Throwables.IntLongConsumer<E> action)
+            throws IllegalStateException, IllegalArgumentException, ArithmeticException, E;
 
     /**
      * Returns whether any elements of this stream match the provided predicate.
@@ -2245,7 +2297,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * OptionalLong none = LongStream.empty().findFirst();             // returns OptionalLong.empty()
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential} (an alias of {@link #first()}); does not buffer elements in memory.
      *
      * @return an {@code OptionalLong} containing the first element of the stream, or an empty {@code OptionalLong} if the stream is empty
      * @throws IllegalStateException if the stream is already closed
@@ -2255,7 +2307,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * @see #findAny(Throwables.LongPredicate)
      * @see #last()
      */
-    @ParallelSupported
+    @SequentialOnly
     @TerminalOp
     public OptionalLong findFirst() throws IllegalStateException {
         assertNotClosed();
@@ -2270,7 +2322,8 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *
      * <p>This method is an alias of {@link #first()} even in parallel: it reads the first element
      * from the current pipeline iterator. Sequential streams preserve encounter order; parallel
-     * intermediate operations may already have reordered the original source. The {@code findAny} name is kept to align with the standard Stream API naming conventions.</p>
+     * intermediate operations may already have reordered the original source. Use {@link #findAny(Throwables.LongPredicate)} for an
+     * unordered parallel search. The {@code findAny} name is kept to align with the standard Stream API naming conventions.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2278,7 +2331,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * OptionalLong none = LongStream.empty().findAny();           // returns OptionalLong.empty()
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential} (an alias of {@link #first()}); does not buffer elements in memory.
      *
      * @return an {@code OptionalLong} containing the first element of the stream, or an empty {@code OptionalLong} if the stream is empty
      * @throws IllegalStateException if the stream is already closed
@@ -2288,7 +2341,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * @see #findAny(Throwables.LongPredicate)
      * @see #last()
      */
-    @ParallelSupported
+    @SequentialOnly
     @TerminalOp
     public OptionalLong findAny() throws IllegalStateException {
         assertNotClosed();
@@ -2482,23 +2535,24 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *
      * <p>The sum is computed by adding all elements sequentially. For empty streams, returns 0.
      *
-     * <p><b>Note on overflow:</b> The sum may overflow if the result exceeds {@code Long.MAX_VALUE}
-     * or is less than {@code Long.MIN_VALUE}. For extremely large datasets or when overflow is a concern,
-     * consider using {@link #mapToObj(LongFunction)} to convert to {@link java.math.BigInteger}.
+     * <p><b>Note on overflow:</b> the sum is accumulated in a {@code long} and, as in
+     * {@code java.util.stream.LongStream.sum()}, silently wraps around when the true total is outside the {@code long}
+     * range: no {@link ArithmeticException} is thrown, unlike {@link IntStream#sum()}. Because {@code long} addition is
+     * modular, intermediate wrap-arounds cancel out, so a true total that fits in a {@code long} is returned exactly
+     * ({@code LongStream.of(Long.MAX_VALUE, 1L, -1L).sum()} is {@code Long.MAX_VALUE}). When the total may exceed the
+     * {@code long} range, add {@link BigInteger}s as shown below; {@link #average()} computes its mean from the exact total.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * long total = LongStream.of(1L, 2L, 3L, 4L, 5L).sum();   // returns 15L
      *
+     * long wrapped = LongStream.of(Long.MAX_VALUE, 1L).sum();   // returns Long.MIN_VALUE (wrapped)
+     *
      * // Handling potential overflow with BigInteger
      * BigInteger safeSum = LongStream.of(Long.MAX_VALUE, 1L)
      *     .mapToObj(BigInteger::valueOf)
-     *     .reduce(BigInteger.ZERO, BigInteger::add);
+     *     .reduce(BigInteger.ZERO, BigInteger::add);   // returns 9223372036854775808
      * }</pre>
-     *
-     * <p>Note: the sum is accumulated in a {@code long}. Unlike {@link IntStream#sum()} (which accumulates
-     * in a wider type and throws {@link ArithmeticException} on overflow), if the true sum exceeds
-     * {@link Long#MAX_VALUE} this silently wraps around.
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
@@ -2529,9 +2583,13 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * double avg = LongStream.of(100L, 200L).average().orElse(0.0);   // returns 150.0
      * }</pre>
      *
-     * <p>The integral sum is accumulated exactly, switching to {@link BigInteger} if a running {@code long}
-     * total would overflow. Converting the exact sum and mean to {@code double} can still round values that
-     * are not exactly representable in binary floating point.
+     * <p>The integral sum is accumulated exactly, also when a running {@code long} total overflows (unlike
+     * {@code java.util.stream.LongStream.average()}, whose {@code long} sum wraps: for
+     * {@code LongStream.of(Long.MAX_VALUE, Long.MAX_VALUE)} it returns {@code -1.0}, this method {@code 9.223372036854776E18}).
+     * While no running total overflows, the {@code long} total is converted to {@code double} before the division, so a
+     * total above 2<sup>53</sup> in magnitude can make the mean differ from the correctly rounded value by one ulp; after
+     * an overflow the exact total is divided and the quotient is rounded once. Array- and iterator-backed streams return
+     * the same mean for the same elements.
      *
      * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; does not buffer elements in memory.
      *
@@ -2576,9 +2634,9 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
     /**
      * Returns a pair consisting of LongSummaryStatistics for the elements of this stream,
      * and an Optional containing a map of percentiles if the stream is not empty.
-     * To calculate the percentiles of the elements in the stream, all elements will be loaded into memory and sorted if not yet.
+     * To calculate the percentiles of the elements in the stream, all elements will be loaded into memory and sorted (using parallel sort when this stream is parallel) if not already sorted.
      *
-     * <p>This is a terminal operation and can only be processed sequentially.
+     * <p>This is a terminal operation.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2600,19 +2658,19 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * {@code getAverage()} silently wrap when the true sum is outside the {@code long} range; use {@link #average()}
      * for an exact mean.
      *
-     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link SequentialOnly always sequential}; buffers all elements in memory.
+     * <p><b>Operation characteristics:</b> {@link TerminalOp Terminal} operation; {@link ParallelSupported parallel-supported}; buffers all elements in memory.
      *
      * @return a {@code Pair} containing a {@code LongSummaryStatistics} describing various summary data about the elements of this stream,
      *         and an {@code Optional} containing a map of percentile values
      * @throws IllegalStateException if the stream is already closed
      */
-    @SequentialOnly
+    @ParallelSupported
     @TerminalOp
     public abstract Pair<LongSummaryStatistics, Optional<Map<Percentage, Long>>> summaryStatisticsAndPercentiles() throws IllegalStateException;
 
     /**
      * Merges this stream with another stream, selecting elements based on the given selector function.
-     * This is an intermediate operation.
+     * This is an intermediate operation. The merge itself pulls elements sequentially, while preserving parallel mode if this stream is parallel.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2629,14 +2687,15 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *     .toArray();   // returns [10L, 15L, 20L, 25L, 30L, 35L]
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link SequentialOnly always sequential}; does not buffer elements in memory.
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; merge step is sequential, while preserving parallel mode if this stream is parallel; does not buffer elements in memory.
      *
-     * @param b the stream to merge with
+     * @param b the stream to merge with ({@code null} is treated as an empty stream); closed when the returned stream is closed
      * @param nextSelector a function to determine which element should be selected as the next element.
      *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the second parameter is selected.
      * @return the new merged stream
      * @throws IllegalStateException if this stream or {@code b} is already closed
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      */
     @SequentialOnly
     @IntermediateOp
@@ -2903,8 +2962,8 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *
      * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation, evaluated lazily; {@link ParallelSupported parallel-supported}; does not buffer elements in memory.
      *
-     * <p>If this stream has close handlers, closing the returned JDK stream closes this stream and
-     * invokes those handlers exactly once.</p>
+     * <p>Closing the returned JDK stream closes this stream (even when it has no close handlers) and invokes its close
+     * handlers exactly once.</p>
      *
      * <p>JDK terminal operations never close a stream, so the abacus "closed after a terminal operation" guarantee
      * does not carry over: when this stream holds resources (files, readers, close handlers), close the returned
@@ -2931,6 +2990,13 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * parallel, the result also keeps this stream's parallel settings (maximum thread count, split strategy and
      * executor). Closing the result also closes this stream.
      * If the transfer function throws, this stream is closed before the exception propagates.
+     * If it returns {@code null}, this stream is closed and {@code NullPointerException} is thrown.
+     *
+     * <p>The JDK pipeline returned by {@code transfer} is never traversed in parallel, not even when it is parallel: the
+     * result is built with {@link #from(java.util.stream.LongStream)}, which switches a parallel JDK pipeline to sequential,
+     * so its stages (for example a {@code map} added by {@code transfer}) run one element at a time, on whichever thread
+     * pulls the next element of the result, never in the JDK common pool. Only the operations added to the result
+     * afterwards run in parallel.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2946,6 +3012,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * @return a new {@code LongStream} that is the result of applying the transfer function
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code transfer} is {@code null}.
+     * @throws NullPointerException if {@code transfer} returns {@code null}; this stream is closed
      * @see #transformViaJdkStream(Function, boolean)
      * @see #toJdkStream()
      */
@@ -2953,7 +3020,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
     @ParallelSupported
     @IntermediateOp
     public LongStream transformViaJdkStream(final Function<? super java.util.stream.LongStream, ? extends java.util.stream.LongStream> transfer)
-            throws IllegalStateException, IllegalArgumentException {
+            throws IllegalStateException, IllegalArgumentException, NullPointerException {
         assertNotClosed();
 
         checkArgNotNull(transfer, cs.transfer);
@@ -2965,15 +3032,20 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * Transforms this stream using the provided transfer function, with an option to defer the transformation.
      * This is an intermediate operation that allows integration with JDK stream operations.
      *
-     * <p>When {@code deferred} is {@code true}, the transformation is not applied until the returned stream is first traversed or closed,
+     * <p>When {@code deferred} is {@code true}, the transformation is not applied until the returned stream is first traversed,
      * allowing for lazy initialization and dynamic stream generation based on runtime conditions.
      *
      * <p>The function receives a JDK stream with this stream's current execution mode. Without deferral,
      * the result adopts the returned JDK pipeline's mode, and when both this stream and that pipeline are parallel
      * it also keeps this stream's parallel settings (maximum thread count, split strategy and executor); with
      * deferral, the outer stream starts sequential.
-     * Closing the result also closes this stream. If the transfer function throws while applied immediately
-     * ({@code deferred == false}), this stream is closed before the exception propagates.
+     * Closing the result also closes this stream. If the transfer function throws, this stream is closed before the
+     * exception propagates: at this call when {@code deferred == false}, or at the first traversal of the result when
+     * {@code deferred == true}. A {@code null} result of the transfer function fails the same way, with
+     * {@code NullPointerException}.
+     *
+     * <p>In both modes the JDK pipeline returned by {@code transfer} is traversed sequentially, one element at a time, never
+     * in the JDK common pool (see {@link #transformViaJdkStream(Function)}).
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2982,14 +3054,15 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *     .toArray();   // transforms only when toArray() is called
      * }</pre>
      *
-     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation. The transfer function is invoked on first traversal or closure when
+     * <p><b>Operation characteristics:</b> {@link IntermediateOp Intermediate} operation. The transfer function is invoked on first traversal (never by a close before it) when
      * {@code deferred} is {@code true}, and immediately otherwise; buffering and traversal behavior depend on the returned JDK pipeline.
      *
      * @param transfer a function that transforms a {@code java.util.stream.LongStream} to another {@code java.util.stream.LongStream}
-     * @param deferred if {@code true}, the transformation is deferred until the returned stream is first traversed or closed
+     * @param deferred if {@code true}, the transformation is deferred until the returned stream is first traversed (closing it before that closes this stream without invoking {@code transfer})
      * @return a new {@code LongStream} that is the result of applying the transfer function
      * @throws IllegalStateException if the stream is already closed
      * @throws IllegalArgumentException if {@code transfer} is {@code null}.
+     * @throws NullPointerException if {@code transfer} returns {@code null}; this stream is closed
      * @see #transformViaJdkStream(Function)
      * @see #defer(Supplier)
      */
@@ -2997,19 +3070,83 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
     @ParallelSupported
     @IntermediateOp
     public LongStream transformViaJdkStream(final Function<? super java.util.stream.LongStream, ? extends java.util.stream.LongStream> transfer,
-            final boolean deferred) throws IllegalStateException, IllegalArgumentException {
+            final boolean deferred) throws IllegalStateException, IllegalArgumentException, NullPointerException {
         assertNotClosed();
 
         checkArgNotNull(transfer, cs.transfer);
 
         if (deferred) {
-            final Supplier<LongStream> delayInitializer = () -> LongStream.from(transfer.apply(toJdkStream()));
-            return LongStream.defer(delayInitializer).onClose(this::close);
+            final Object lock = new Object();
+            final LongStream[] initialized = new LongStream[1];
+            final boolean[] closed = { false };
+
+            // As Stream.transformViaJdkStream (review 2026-11-27): closing the result before it is traversed closes this stream
+            // without invoking transfer, which would also fail if this stream had been closed first.
+            @SuppressWarnings("resource") // the stream taken from initialized[0] is closed here
+            final Runnable closeInitialized = () -> {
+                final LongStream s;
+
+                synchronized (lock) {
+                    closed[0] = true;
+                    s = initialized[0];
+                    initialized[0] = null;
+                }
+
+                if (s != null) {
+                    s.close();
+                }
+            };
+
+            @SuppressWarnings("resource") // the transferred stream is published to initialized[0] (closed by closeInitialized) or closed here
+            final LongIteratorEx iter = LongIteratorEx.deferEx(() -> {
+                synchronized (lock) {
+                    if (closed[0]) {
+                        return LongIteratorEx.empty();
+                    }
+                }
+
+                java.util.stream.LongStream jdkResult = null;
+                LongStream s = null;
+                final LongIteratorEx resultIter;
+
+                try {
+                    // deep review 2026-11-30 (round 12, D3): a null result is a NullPointerException (this stream is
+                    // closed below, as on any failure of transfer), as Stream.transform. It used to be an empty stream.
+                    jdkResult = N.requireNonNull(transfer.apply(toJdkStream()), "transfer returned null");
+                    s = LongStream.from(jdkResult);
+                    resultIter = s.iteratorEx();
+                } catch (final Throwable e) { // NOSONAR
+                    closeOpenedSource(s != null ? s : jdkResult, e);
+                    closeAfterFailure(e);
+                    throw e;
+                }
+
+                final boolean closeNow;
+
+                synchronized (lock) {
+                    if (closed[0]) {
+                        closeNow = true;
+                    } else {
+                        initialized[0] = s;
+                        closeNow = false;
+                    }
+                }
+
+                if (closeNow) {
+                    s.close();
+                    return LongIteratorEx.empty();
+                }
+
+                return resultIter;
+            });
+
+            return new IteratorLongStream(iter, false, mergeCloseHandlers(closeInitialized, closeHandlersForNewStream(), true));
         } else {
             // The transfer runs eagerly here, so a failure must close this stream (and its source) before propagating,
             // like transform/sps/psp; linkCloseToThisAfter does that and then links close on success.
             return linkCloseToThisAfter(() -> {
-                final LongStream result = LongStream.from(transfer.apply(toJdkStream()));
+                // deep review 2026-11-30 (round 12, D3): a null result is a NullPointerException; see the deferred branch.
+                final LongStream result = LongStream.from(N.requireNonNull(transfer.apply(toJdkStream()), "transfer returned null"));
 
                 // from(jdk) switches to parallel() with the DEFAULT settings when the JDK stream is parallel. Carry this
                 // stream's maxThreadNum/splitStrategy/executor/cancel flag over instead, as every other conversion does,
@@ -3018,6 +3155,55 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
                         : result;
             });
         }
+    }
+
+    /**
+     * Returns an iterator over the elements of this stream.
+     *
+     * <p><b>Warning:</b> this method does not close the stream. Close it once the iteration is done - with
+     * try-with-resources, as below - or the resources behind it may leak; a warning is logged when the stream has
+     * close handlers. Prefer an eager terminal operation such as {@link #toArray()} when lazy pulling is not needed.
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * try (LongStream stream = LongStream.of(1L, 2L, 3L)) {
+     *     LongIterator iter = stream.iterator();
+     *
+     *     while (iter.hasNext()) {
+     *         long value = iter.nextLong();
+     *         // process value
+     *     }
+     * } // closes the stream
+     * }</pre>
+     *
+     * <p><b>Do not iterate the returned iterator after this stream is closed.</b> Closing this stream may not stop the
+     * iteration on the returned iterator, but once the stream has been closed, the iterator SHOULD NOT be iterated any
+     * further. See {@link BaseStream#iterator()} for how an iterator obtained before {@link #close()} behaves
+     * afterwards, including the known limitation behind a {@code flatMap} stage.</p>
+     *
+     * <p><b>Operation characteristics:</b> {@link SequentialOnly always sequential}; does not buffer elements in memory.
+     *
+     * @return an iterator over the elements of this stream
+     * @throws IllegalStateException if the stream is already closed
+     * @deprecated advisory only and by design, as {@link BaseStream#iterator()} - this method is fully supported and is
+     *             NOT slated for removal. The returned iterator does not auto-close the stream, so it may leak resources
+     *             if you forget to close it. Use the try-with-resources form shown above, or prefer an eager terminal
+     *             such as {@link #toArray()} when lazy pull semantics are not required. It is intentionally kept
+     *             {@code @Deprecated} to nudge callers toward auto-closing usage.
+     * @see BaseStream#iterator()
+     * @see #toArray()
+     */
+    @Deprecated
+    @SequentialOnly
+    @Override
+    public LongIterator iterator() throws IllegalStateException {
+        assertNotClosed();
+
+        if (!isEmptyCloseHandlers(closeHandlers()) && logger.isWarnEnabled()) {
+            logger.warn("Remember to close {} after iteration because it has close handlers", ClassUtil.getSimpleClassName(getClass()));
+        }
+
+        return iteratorEx();
     }
 
     /**
@@ -3065,14 +3251,15 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
 
     /**
      * Returns a LongStream that is lazily populated by an input supplier.
-     * This is a static factory method that defers stream creation until the returned stream is first traversed or closed.
+     * This is a static factory method that defers stream creation until the returned stream is first traversed.
      *
      * <p>The supplier is invoked at most once, and its outcome is memoized: a successful result is reused, and a failure
-     * is final - a later traversal rethrows it, and closing the returned stream (as a terminal operation does, even when
-     * it fails) does not invoke the supplier again. Closing the returned stream closes the stream the supplier returned,
-     * if any; a {@code null} result is treated as an empty stream. Closing the returned stream before any traversal
-     * invokes the supplier once so that the stream it supplies can be closed; a failure of that call propagates from
-     * {@code close()}.
+     * is final - a later traversal rethrows it. Closing the returned stream never invokes the supplier: it closes the
+     * stream the supplier returned, if any, and if the returned stream is closed without ever being traversed (by
+     * {@code close()}, or by a terminal operation that needs no element, such as {@code limit(0).toArray()}), the
+     * supplier is not invoked at all, so a supplier that opens a resource (a file, a JDBC cursor, &hellip;) opens nothing
+     * in that case. Once the returned stream is closed, an iterator obtained from it before reports no further
+     * elements, whether or not it had been traversed. A {@code null} result is treated as an empty stream.
      *
      * <p><b>Implementation Note:</b> a supplier that returns the deferred stream itself fails with {@code IllegalStateException}
      * instead of {@code StackOverflowError}; a stream derived from the deferred stream (for example {@code self.map(f)}) is
@@ -3080,7 +3267,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Lazy stream creation - supplier called when stream is consumed or closed
+     * // Lazy stream creation - supplier called when stream is consumed
      * LongStream stream = LongStream.defer(() -> LongStream.of(1L, 2L, 3L));
      * stream.toArray();   // returns [1L, 2L, 3L]
      *
@@ -3089,7 +3276,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *     long[] data = computeExpensiveData();
      *     return LongStream.of(data);
      * });
-     * // computeExpensiveData() is NOT called until the stream is consumed or closed
+     * // computeExpensiveData() is NOT called until the stream is consumed (closing it unused does not call it)
      * expensiveStream.count();   // invokes computeExpensiveData() now
      *
      * // Empty stream from defer
@@ -3108,30 +3295,47 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * @throws IllegalArgumentException if {@code supplier} is {@code null}.
      * @see Stream#defer(Supplier)
      */
-    public static LongStream defer(final Supplier<LongStream> supplier) throws IllegalArgumentException {
+    public static LongStream defer(final Supplier<? extends LongStream> supplier) throws IllegalArgumentException {
         N.checkArgNotNull(supplier, cs.supplier);
 
-        final Supplier<LongStream> s = deferredSupplier(supplier);
-        // The returned stream: a supplier returning it would make the traversal delegate to itself forever.
-        final Holder<LongStream> deferred = new Holder<>();
+        // deep review 2026-11-30 (round 6, primitive defer): as Stream.defer (round 5, S-11) - the close handler never
+        // invokes the supplier. Closing an untraversed deferred stream (close(), or an ordinary limit(0).toArray()) used
+        // to call the supplier only to close what it returned, and a failing supplier made close() throw.
+        final DeferredSupplier<LongStream> deferred = deferredSupplier(supplier);
 
-        final LongStream result = LongStream.of(LongIterator.defer(() -> {
-            final LongStream source = s.get();
+        final LongIteratorEx.DeferredIterator iter = LongIteratorEx.deferEx(() -> {
+            final LongStream source = deferred.get(); // null also when the deferred stream is already closed
 
-            if (source != null && source == deferred.value()) {
-                throw new IllegalStateException("Stream supplier returned the deferred stream itself");
-            }
+            return source == null ? LongIteratorEx.empty() : source.iteratorEx();
+        });
 
-            return source == null ? LongIterator.empty() : source.iteratorEx();
-        })).onClose(newCloseHandler(s));
+        // deep review 2026-11-30 (round 6, primitive defer): as Stream.defer (round 5, S-12) - the handler also stops the
+        // iterator, first, so that it is stopped even if closing the supplied stream fails. An iterator obtained before
+        // close() went on delivering the elements of the closed supplied stream (or, first asked after the close, failed
+        // with IllegalStateException); it now reports no further elements. Run-once: a derived stage reaches the handler
+        // both through its inherited handlers and through the deferred stream's own close().
+        final LongStream result = LongStream.of(iter).onClose(newCloseHandler((Runnable) () -> {
+            iter.stop();
+            deferred.closeSupplied();
+        }));
 
-        deferred.setValue(result);
+        deferred.setDeferredStream(result);
 
         return result;
     }
 
     /**
      * Creates a LongStream from a java.util.stream.LongStream.
+     *
+     * <p>The returned LongStream is parallel if the provided java.util.stream.LongStream is parallel. A parallel JDK
+     * stream is switched to sequential when this method is called (the caller's JDK stream is modified at call time,
+     * even if the returned LongStream is never consumed). The stages already attached to the JDK pipeline therefore
+     * run one element at a time on whichever thread pulls the next element of the returned LongStream (the caller, or a
+     * worker of a parallel stage added afterwards), not in the JDK common pool; only the stages added to the returned
+     * LongStream afterwards are executed in parallel.
+     *
+     * <p>The provided JDK stream is closed when the returned LongStream is closed, which a terminal operation of the
+     * returned LongStream does automatically.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3161,77 +3365,151 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
             return empty();
         }
 
-        return of(new LongIteratorEx() {
-            private PrimitiveIterator.OfLong iter = null;
-            private boolean exhausted = false;
+        try {
+            final boolean isParallel = stream.isParallel();
+            // Force the backing JDK pipeline to sequential so .sequential(), count(), and toArray() never evaluate
+            // upstream stages on ForkJoinPool.commonPool(); ParallelIteratorLongStream handles parallel dispatch.
+            final java.util.stream.LongStream initialSeqStream = isParallel ? stream.sequential() : stream;
 
-            @Override
-            public boolean hasNext() {
-                if (exhausted) {
+            final LongIteratorEx iterEx = new LongIteratorEx() {
+                private java.util.stream.LongStream seqStream = initialSeqStream;
+                private long pendingSkip = 0;
+                private PrimitiveIterator.OfLong iter = null;
+                private boolean exhausted = false;
+
+                private java.util.stream.LongStream consumeStreamForTerminal() {
+                    // The field is kept (as before pendingSkip existed): a retry after a failing terminal call, e.g. on a JDK
+                    // stream already operated upon, fails again with IllegalStateException instead of NullPointerException.
+                    if (pendingSkip > 0) {
+                        seqStream = seqStream.skip(pendingSkip);
+                        pendingSkip = 0;
+                    }
+
+                    return seqStream;
+                }
+
+                @Override
+                public boolean hasNext() {
+                    if (exhausted) {
+                        return false;
+                    }
+
+                    if (iter == null) {
+                        iter = consumeStreamForTerminal().iterator();
+                    }
+
+                    if (iter.hasNext()) {
+                        return true;
+                    }
+
+                    exhausted = true;
+                    iter = null;
                     return false;
                 }
 
-                if (iter == null) {
-                    iter = stream.iterator();
+                @Override
+                public long nextLong() throws NoSuchElementException {
+                    if (exhausted) {
+                        throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                    }
+
+                    if (iter == null) {
+                        iter = consumeStreamForTerminal().iterator();
+                    }
+
+                    return iter.nextLong();
                 }
 
-                return iter.hasNext();
-            }
+                @Override
+                public long count() {
+                    if (exhausted) {
+                        return 0;
+                    }
 
-            @Override
-            public long nextLong() throws NoSuchElementException {
-                if (exhausted) {
-                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
-                }
+                    if (iter == null) {
+                        // deep review 2026-11-30 G26: exhausted only once the JDK call returns, as Stream.from does: a retry
+                        // after it failed fails again (as hasNext() does) instead of reporting 0.
+                        final long ret = consumeStreamForTerminal().count();
+                        exhausted = true;
+                        return ret;
+                    }
 
-                if (iter == null) {
-                    iter = stream.iterator();
-                }
-
-                return iter.nextLong();
-            }
-
-            @Override
-            public long count() {
-                if (exhausted) {
-                    return 0;
-                }
-
-                if (iter == null) {
+                    final long ret = super.count();
                     exhausted = true;
-                    return stream.count();
+                    iter = null;
+                    return ret;
                 }
 
-                return super.count();
-            }
-
-            @Override
-            public void advance(final long n) {
-                if (n <= 0 || exhausted) {
-                    return;
+                @Override
+                boolean supportsFailureAtomicAdvance() {
+                    // Before iter is materialized, advance(n) only adds to pendingSkip and consumes nothing.
+                    return iter == null;
                 }
 
-                if (iter == null) {
-                    iter = stream.skip(n).iterator();
-                } else {
-                    super.advance(n);
-                }
-            }
+                @Override
+                public void advance(final long n) {
+                    if (n <= 0 || exhausted) {
+                        return;
+                    }
 
-            @Override
-            public long[] toArray() {
-                if (exhausted) {
-                    return new long[0];
+                    if (iter == null) {
+                        if (Long.MAX_VALUE - pendingSkip < n) {
+                            seqStream = seqStream.skip(pendingSkip);
+                            pendingSkip = n;
+                        } else {
+                            pendingSkip += n;
+                        }
+                    } else {
+                        super.advance(n);
+                    }
                 }
 
-                if (iter == null) {
+                @Override
+                public long[] toArray() {
+                    if (exhausted) {
+                        return N.EMPTY_LONG_ARRAY;
+                    }
+
+                    if (iter == null) {
+                        // deep review 2026-11-30 G26: exhausted only once the JDK call returns (see count()).
+                        final long[] ret = consumeStreamForTerminal().toArray();
+                        exhausted = true;
+                        return ret;
+                    }
+
+                    final long[] ret = super.toArray();
                     exhausted = true;
-                    return stream.toArray();
+                    iter = null;
+                    return ret;
                 }
 
-                return super.toArray();
-            }
-        }).transform(s -> stream.isParallel() ? s.parallel() : s.sequential()).onClose(stream::close);
+                @Override
+                public LongList toList() {
+                    if (exhausted) {
+                        return new LongList();
+                    }
+
+                    if (iter == null) {
+                        return LongList.of(toArray());
+                    }
+
+                    final LongList ret = super.toList();
+                    exhausted = true;
+                    iter = null;
+                    return ret;
+                }
+            };
+
+            final Collection<LocalRunnable> closeHandlers = mergeCloseHandlers(initialSeqStream::close, null);
+
+            return isParallel
+                    ? new ParallelIteratorLongStream(iterEx, false, checkMaxThreadNum(DEFAULT_MAX_THREAD_NUM, DEFAULT_ASYNC_EXECUTOR), DEFAULT_SPLIT_STRATEGY,
+                            DEFAULT_ASYNC_EXECUTOR, false, closeHandlers)
+                    : new IteratorLongStream(iterEx, false, closeHandlers);
+        } catch (final Throwable e) {
+            closeOpenedSource(stream, e);
+            throw e;
+        }
     }
 
     /**
@@ -3443,7 +3721,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * @see #of(Collection)
      */
     public static LongStream of(final Long[] a) {
-        return Stream.of(a).mapToLong(FL.unbox());
+        return N.isEmpty(a) ? empty() : Stream.of(a).mapToLong(FL.unbox());
     }
 
     /**
@@ -3487,7 +3765,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * @see #of(long[], int, int)
      */
     public static LongStream of(final Long[] a, final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
-        return Stream.of(a, fromIndex, toIndex).mapToLong(FL.unbox());
+        return isEmptyRange(N.len(a), fromIndex, toIndex) ? empty() : Stream.of(a, fromIndex, toIndex).mapToLong(FL.unbox());
     }
 
     /**
@@ -3536,8 +3814,8 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * @see #of(LongIterator)
      * @see Stream#of(Collection)
      */
-    public static LongStream of(final Collection<Long> c) {
-        return Stream.of(c).mapToLong(FL.unbox());
+    public static LongStream of(final Collection<? extends Long> c) {
+        return N.isEmpty(c) ? empty() : Stream.of(c).mapToLong(FL.unbox());
     }
 
     /**
@@ -3651,33 +3929,34 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
             return of(buf.array(), offset + buf.position(), offset + buf.limit());
         }
 
+        if (!buf.hasRemaining()) {
+            // An empty window keeps the original empty stream (its toArray() returns a new empty array) without pinning buf.
+            //noinspection resource
+            return IntStream.empty().mapToLong(i -> 0L);
+        }
+
         // Read through a duplicate taken now: it shares the content (so the stream stays a live view) but has its own
         // position and limit, so a later limit(n)/flip()/clear() on the caller's buffer cannot shrink the window under
         // the stream - get(int) checks the CURRENT limit and would throw mid-traversal. The array path above is immune.
         final LongBuffer view = buf.duplicate();
 
-        if (!view.hasRemaining()) {
-            // An empty window keeps the original empty stream (its toArray() returns a new empty array).
-            //noinspection resource
-            return IntStream.range(view.position(), view.limit()).mapToLong(view::get);
-        }
-
-        // Every element it returns is read by the same get(i), in the same order, as IntStream.range(position, limit).mapToLong(view::get).
-        // count() and advance() move the cursor without reading the skipped elements (an absolute get(i) inside the fixed
-        // window has no side effect and cannot fail), and toArray()/toList() fill an exactly sized array instead of
-        // growing a list one element at a time through two iterator layers.
-        final int toIndex = view.limit();
-
-        // IntStream.range(..).mapToLong(view::get) gave its stream exactly one close handler: the run-once link to its
-        // internal range stream, whose close() releases nothing. Keep that shape (one run-once no-op handler, not
-        // EMPTY_CLOSE_HANDLER, which counts as none) so that iterator()'s close warning, toJdkStream()'s close link and
-        // the onClose()/close() behaviour stay as they were.
+        // Keep one run-once no-op close handler (not EMPTY_CLOSE_HANDLER, which counts as none) so iterator()'s close
+        // warning and onClose()/close() behaviour stay consistent with the original range().map*(view::get) shape.
         final Collection<LocalRunnable> closeHandlers = mergeCloseHandlers(() -> {
             // the internal range stream's close(): nothing to release
         }, null);
 
-        return new IteratorLongStream(new LongIteratorEx() {
-            private int cursor = view.position();
+        // Local class avoids capturing view/buf in synthetic final fields so the buffer is released on exhaustion.
+        final class BufferIterator extends LongIteratorEx {
+            private LongBuffer buffer;
+            private int cursor;
+            private final int toIndex;
+
+            BufferIterator(final LongBuffer buffer) {
+                this.buffer = buffer;
+                this.cursor = buffer.position();
+                this.toIndex = buffer.limit();
+            }
 
             @Override
             public boolean hasNext() {
@@ -3690,7 +3969,13 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return view.get(cursor++);
+                final long ret = buffer.get(cursor++);
+
+                if (cursor == toIndex) {
+                    buffer = null;
+                }
+
+                return ret;
             }
 
             @Override
@@ -3705,12 +3990,17 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
                 }
 
                 cursor = n < toIndex - cursor ? cursor + (int) n : toIndex;
+
+                if (cursor == toIndex) {
+                    buffer = null;
+                }
             }
 
             @Override
             public long count() {
                 final long ret = toIndex - cursor;
                 cursor = toIndex;
+                buffer = null;
                 return ret;
             }
 
@@ -3721,11 +4011,9 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
                 }
 
                 final long[] result = new long[toIndex - cursor];
-
-                for (int i = 0; i < result.length; i++) {
-                    result[i] = view.get(cursor++);
-                }
-
+                buffer.get(cursor, result);
+                cursor = toIndex;
+                buffer = null;
                 return result;
             }
 
@@ -3733,7 +4021,9 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
             public LongList toList() {
                 return LongList.of(toArray());
             }
-        }, closeHandlers);
+        }
+
+        return new IteratorLongStream(new BufferIterator(view), closeHandlers);
     }
 
     /**
@@ -3824,17 +4114,15 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *     .count();   // returns 0
      * }</pre>
      *
-     * @param operator the java.util.OptionalLong to convert; may be {@code null} or empty
+     * @param optional the {@link java.util.OptionalLong} to convert; may be {@code null} or empty
      * @return a LongStream containing the value if present, otherwise an empty stream
      * @see #of(OptionalLong)
      * @see #ofNullable(Long)
      * @see java.util.OptionalLong
      */
-    public static LongStream of(final java.util.OptionalLong operator) {
-        return operator == null || operator.isEmpty() ? LongStream.empty() : LongStream.of(operator.getAsLong());
+    public static LongStream of(final java.util.OptionalLong optional) {
+        return optional == null || optional.isEmpty() ? LongStream.empty() : LongStream.of(optional.getAsLong());
     }
-
-    private static final Function<long[], LongStream> flatMapper = LongStream::of;
 
     private static final Function<long[][], LongStream> flattMapper = LongStream::flatten;
 
@@ -3885,7 +4173,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * @see #flatten(long[][][])
      */
     public static LongStream flatten(final long[][] a) {
-        return N.isEmpty(a) ? empty() : Stream.of(a).flatMapToLong(flatMapper);
+        return N.isEmpty(a) ? empty() : concat(a);
     }
 
     /**
@@ -3921,9 +4209,12 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * LongStream.flatten(jagged, true)
      *     .toArray();   // returns [1L, 4L, 6L, 2L, 5L, 7L, 3L, 8L, 9L]
      *
-     * // Sum columns separately using vertical flattening
+     * // Sum each column: vertical flattening of a rectangular array lists the columns one after another
      * long[][] data = {{10L, 20L}, {30L, 40L}, {50L, 60L}};
-     * // Column sums would be calculated by grouping vertically flattened elements
+     * LongStream.flatten(data, true)
+     *     .boxed()
+     *     .split(data.length, Collectors.summingLong(e -> e))
+     *     .toList();   // returns [90, 120]
      * }</pre>
      *
      * @param a the two-dimensional array to flatten; may be {@code null}, empty, or contain null/jagged rows
@@ -3937,21 +4228,28 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
     public static LongStream flatten(final long[][] a, final boolean vertically) {
         if (N.isEmpty(a)) {
             return empty();
-        } else if (a.length == 1) {
-            return of(a[0]);
         } else if (!vertically) {
-            return Stream.of(a).flatMapToLong(flatMapper);
+            return concat(a);
+        } else if (a.length == 1) {
+            // The vertical walk below sizes itself from the rows at this call, so a single row is taken here too: a row
+            // replaced before traversal could otherwise disagree with that size (wrong output, or a walk that never ends).
+            return of(a[0]);
         }
 
         long n = 0;
         int maxLen = 0;
+        int nonEmptyRows = 0;
 
         for (final long[] e : a) {
             final int len = N.len(e);
-            n += len;
 
-            if (len > maxLen) {
-                maxLen = len;
+            if (len > 0) {
+                n += len;
+                nonEmptyRows++;
+
+                if (len > maxLen) {
+                    maxLen = len;
+                }
             }
         }
 
@@ -3959,14 +4257,17 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
             return empty();
         }
 
+        // No of(row) shortcut for a single non-empty row (review 2026-11-26): the walks below read the rows when they
+        // are traversed, as in r148, so a row replaced in the outer array before traversal is the one returned.
+
         final int rows = N.len(a);
         final long count = n;
 
         // The walk below checks about rows * maxLen positions, rescanning null or too short rows in every later column.
         // It is the fastest per element, so it is kept unless most of those positions are empty (jagged input such as
         // one long row among many short ones), where it would be up to 'rows' times slower than the elements it returns.
-        if ((long) rows * maxLen > 4 * n) {
-            return of(flattenJaggedVertically(a, count));
+        if (((long) rows * maxLen) >>> 2 > n) {
+            return of(flattenJaggedVertically(a, count, nonEmptyRows));
         }
 
         final LongIterator iter = new LongIteratorEx() {
@@ -3981,9 +4282,11 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
 
             @Override
             public long nextLong() throws NoSuchElementException {
-                if (cnt++ >= count) {
+                if (cnt >= count) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+
+                cnt++;
 
                 if (rowNum == rows) {
                     rowNum = 0;
@@ -4002,14 +4305,25 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
                 return a[rowNum++][colNum];
             }
 
+            @Override
+            public long count() {
+                final long ret = count - cnt;
+                cnt = count;
+                return ret;
+            }
+
             // The remaining size is known: fill an exactly sized list with the same nextLong() calls instead of growing
             // one element by element. The inherited toArray() uses this, and its trimToSize() then copies nothing.
             @Override
             public LongList toList() {
                 final long remaining = count - cnt;
 
-                if (remaining <= 0 || remaining > Integer.MAX_VALUE - 8) {
-                    return super.toList();
+                if (remaining <= 0) {
+                    return new LongList();
+                }
+
+                if (remaining > Integer.MAX_VALUE - 8) {
+                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + remaining);
                 }
 
                 final long[] result = new long[(int) remaining];
@@ -4031,7 +4345,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * current column. A row that is too short for one column is too short for every later one, so it is dropped once
      * instead of being rescanned for every column: O(count + rows) in total instead of O(rows * longest row).
      */
-    private static LongIterator flattenJaggedVertically(final long[][] a, final long count) {
+    private static LongIterator flattenJaggedVertically(final long[][] a, final long count, final int nonEmptyRows) {
         return new LongIteratorEx() {
             private int[] activeRows = null;
             private int activeCount = 0;
@@ -4046,24 +4360,36 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
 
             @Override
             public long nextLong() throws NoSuchElementException {
-                if (cnt++ >= count) {
+                if (cnt >= count) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+
+                cnt++;
 
                 if (activeIndex == activeCount) {
                     nextColumn();
                 }
 
-                return a[activeRows[activeIndex++]][colNum];
+                final long ret = a[activeRows[activeIndex++]][colNum];
+
+                if (cnt == count) {
+                    activeRows = null;
+                }
+
+                return ret;
             }
 
             // Moves to the next column (the first one on the first call), keeping only the rows that have an element in it.
             private void nextColumn() {
                 if (activeRows == null) {
-                    activeRows = new int[a.length];
+                    activeRows = new int[nonEmptyRows];
 
                     for (int rowNum = 0; rowNum < a.length; rowNum++) {
                         if (a[rowNum] != null && a[rowNum].length > 0) {
+                            if (activeCount == activeRows.length) {
+                                activeRows = Arrays.copyOf(activeRows, Math.max(activeRows.length * 2, 16));
+                            }
+
                             activeRows[activeCount++] = rowNum;
                         }
                     }
@@ -4084,14 +4410,26 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
                 activeIndex = 0;
             }
 
+            @Override
+            public long count() {
+                final long ret = count - cnt;
+                cnt = count;
+                activeRows = null;
+                return ret;
+            }
+
             // The remaining size is known: fill an exactly sized list with the same nextLong() calls instead of growing
             // one element by element. The inherited toArray() uses this, and its trimToSize() then copies nothing.
             @Override
             public LongList toList() {
                 final long remaining = count - cnt;
 
-                if (remaining <= 0 || remaining > Integer.MAX_VALUE - 8) {
-                    return super.toList();
+                if (remaining <= 0) {
+                    return new LongList();
+                }
+
+                if (remaining > Integer.MAX_VALUE - 8) {
+                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + remaining);
                 }
 
                 final long[] result = new long[(int) remaining];
@@ -4141,12 +4479,16 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * long[] normalized = LongStream.flatten(dataTable, 0L, false)
      *     .toArray();   // returns [100L, 200L, 300L, 400L, 0L, 0L, 500L, 600L, 0L]
      *
-     * // Sum columns with padding
+     * // Sum each column of a jagged array: padding with 0 gives every column one value per row
      * long[][] matrix = {{1L, 2L}, {3L, 4L, 5L}, {6L}};
-     * // When flattened vertically with 0 padding, columns can be summed consistently
+     * LongStream.flatten(matrix, 0L, true)
+     *     .boxed()
+     *     .split(matrix.length, Collectors.summingLong(e -> e))
+     *     .toList();   // returns [10, 6, 5]
      * }</pre>
      *
      * @param a the two-dimensional array to flatten; may be {@code null}, empty, or contain rows of different lengths
+     *          (a {@code null} row is treated as an empty row, so it is padded entirely)
      * @param valueForAlignment the value to use for padding shorter rows to match the longest row length
      * @param vertically if {@code true}, elements are read column by column with vertical padding;
      *                   if {@code false}, row by row with horizontal padding
@@ -4159,6 +4501,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
         if (N.isEmpty(a)) {
             return empty();
         } else if (a.length == 1) {
+            // Sized from the rows at this call, like the vertical walk: a single row is taken here, as is.
             return of(a[0]);
         }
 
@@ -4192,9 +4535,11 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
 
                 @Override
                 public long nextLong() throws NoSuchElementException {
-                    if (cnt++ >= count) {
+                    if (cnt >= count) {
                         throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                     }
+
+                    cnt++;
 
                     if (rowNum == rows) {
                         rowNum = 0;
@@ -4209,14 +4554,46 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
                     }
                 }
 
+                @Override
+                boolean supportsFailureAtomicAdvance() {
+                    return true;
+                }
+
+                @Override
+                public void advance(final long n) {
+                    if (n <= 0) {
+                        return;
+                    }
+
+                    if (n >= count - cnt) {
+                        cnt = count;
+                        return;
+                    }
+
+                    cnt += n;
+                    colNum = (int) (cnt / rows);
+                    rowNum = (int) (cnt % rows);
+                }
+
+                @Override
+                public long count() {
+                    final long ret = count - cnt;
+                    cnt = count;
+                    return ret;
+                }
+
                 // The remaining size is known: fill an exactly sized list with the same nextLong() calls instead of
                 // growing one element by element. The inherited toArray() uses this, and its trimToSize() then copies nothing.
                 @Override
                 public LongList toList() {
                     final long remaining = count - cnt;
 
-                    if (remaining <= 0 || remaining > Integer.MAX_VALUE - 8) {
-                        return super.toList();
+                    if (remaining <= 0) {
+                        return new LongList();
+                    }
+
+                    if (remaining > Integer.MAX_VALUE - 8) {
+                        throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + remaining);
                     }
 
                     final long[] result = new long[(int) remaining];
@@ -4242,9 +4619,11 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
 
                 @Override
                 public long nextLong() throws NoSuchElementException {
-                    if (cnt++ >= count) {
+                    if (cnt >= count) {
                         throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                     }
+
+                    cnt++;
 
                     if (colNum >= cols) {
                         colNum = 0;
@@ -4259,21 +4638,86 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
                     }
                 }
 
-                // The remaining size is known: fill an exactly sized list with the same nextLong() calls instead of
+                @Override
+                boolean supportsFailureAtomicAdvance() {
+                    return true;
+                }
+
+                @Override
+                public void advance(final long n) {
+                    if (n <= 0) {
+                        return;
+                    }
+
+                    if (n >= count - cnt) {
+                        cnt = count;
+                        return;
+                    }
+
+                    cnt += n;
+                    rowNum = (int) (cnt / cols);
+                    colNum = (int) (cnt % cols);
+                }
+
+                @Override
+                public long count() {
+                    final long ret = count - cnt;
+                    cnt = count;
+                    return ret;
+                }
+
+                // The remaining size is known: fill row-by-row with System.arraycopy and Arrays.fill instead of
                 // growing one element by element. The inherited toArray() uses this, and its trimToSize() then copies nothing.
                 @Override
                 public LongList toList() {
                     final long remaining = count - cnt;
 
-                    if (remaining <= 0 || remaining > Integer.MAX_VALUE - 8) {
-                        return super.toList();
+                    if (remaining <= 0) {
+                        return new LongList();
+                    }
+
+                    if (remaining > Integer.MAX_VALUE - 8) {
+                        throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + remaining);
                     }
 
                     final long[] result = new long[(int) remaining];
+                    final boolean fillPadding = valueForAlignment != 0L;
 
-                    for (int i = 0; i < result.length; i++) {
-                        result[i] = nextLong();
+                    if (colNum >= cols) {
+                        colNum = 0;
+                        rowNum++;
                     }
+
+                    int pos = 0;
+                    int r = rowNum;
+                    int startCol = colNum;
+
+                    while (r < rows) {
+                        final long[] row = a[r++];
+                        final int rowLen = N.len(row);
+                        final int copyLen = rowLen > startCol ? Math.min(rowLen, cols) - startCol : 0;
+
+                        if (copyLen > 0) {
+                            System.arraycopy(row, startCol, result, pos, copyLen);
+                            pos += copyLen;
+                        }
+
+                        final int padLen = cols - startCol - copyLen;
+
+                        if (padLen > 0) {
+                            if (fillPadding) {
+                                Arrays.fill(result, pos, pos + padLen, valueForAlignment);
+                            }
+
+                            pos += padLen;
+                        }
+
+                        startCol = 0;
+                    }
+
+                    cnt = count;
+                    rowNum = rows;
+                    colNum = 0;
 
                     return LongList.of(result);
                 }
@@ -4348,7 +4792,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * <p>Spans of more than {@link Long#MAX_VALUE} elements are supported for traversal, {@code skip} and {@code limit}, but
      * {@code count()} on such a stream throws {@link ArithmeticException}, and operations that build an array
      * ({@code toArray()}, {@code sorted()} on a descending range, {@code reversed()}, ...) throw {@link IllegalStateException}
-     * when more than {@link Integer#MAX_VALUE} elements remain.
+     * when more than {@code Integer.MAX_VALUE - 8} (the maximum array size) elements remain.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4386,7 +4830,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * <p>Spans of more than {@link Long#MAX_VALUE} elements are supported for traversal, {@code skip} and {@code limit}, but
      * {@code count()} on such a stream throws {@link ArithmeticException}, and operations that build an array
      * ({@code toArray()}, {@code sorted()} on a descending range, {@code reversed()}, ...) throw {@link IllegalStateException}
-     * when more than {@link Integer#MAX_VALUE} elements remain.
+     * when more than {@code Integer.MAX_VALUE - 8} (the maximum array size) elements remain.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4431,7 +4875,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * {@code rangeClosed(Long.MIN_VALUE, Long.MAX_VALUE)}) are supported for traversal, {@code skip} and {@code limit}, but
      * {@code count()} on such a stream throws {@link ArithmeticException}, and operations that build an array
      * ({@code toArray()}, {@code sorted()} on a descending range, {@code reversed()}, ...) throw {@link IllegalStateException}
-     * when more than {@link Integer#MAX_VALUE} elements remain.
+     * when more than {@code Integer.MAX_VALUE - 8} (the maximum array size) elements remain.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4464,7 +4908,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * <p>Spans of more than {@link Long#MAX_VALUE} elements are supported for traversal, {@code skip} and {@code limit}, but
      * {@code count()} on such a stream throws {@link ArithmeticException}, and operations that build an array
      * ({@code toArray()}, {@code sorted()} on a descending range, {@code reversed()}, ...) throw {@link IllegalStateException}
-     * when more than {@link Integer#MAX_VALUE} elements remain.
+     * when more than {@code Integer.MAX_VALUE - 8} (the maximum array size) elements remain.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4589,13 +5033,15 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
             }
 
             /**
-             * @throws IllegalStateException if the number of remaining elements exceeds {@link Integer#MAX_VALUE}.
+             * @throws IllegalStateException if the number of remaining elements exceeds {@code Integer.MAX_VALUE - 8} (MAX_ARRAY_SIZE).
              */
             @Override
             public long[] toArray() throws IllegalStateException {
-                // remaining = cnt (unsigned) + (extra ? 1 : 0) must fit an int array
-                if (Long.compareUnsigned(cnt, extra ? Integer.MAX_VALUE - 1 : Integer.MAX_VALUE) > 0) {
-                    throw new IllegalStateException("Cannot create array larger than Integer.MAX_VALUE: " + Long.toUnsignedString(cnt) + (extra ? " + 1" : ""));
+                // remaining = cnt (unsigned) + (extra ? 1 : 0) must not exceed MAX_ARRAY_SIZE, the limit toList() and every other
+                // sized toArray() use: a remainder in (MAX_ARRAY_SIZE, Integer.MAX_VALUE] used to attempt the allocation and fail
+                // with OutOfMemoryError (review 2026-11-26 nit I4g).
+                if (Long.compareUnsigned(cnt, extra ? Integer.MAX_VALUE - 9 : Integer.MAX_VALUE - 8) > 0) {
+                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + Long.toUnsignedString(cnt) + (extra ? " + 1" : ""));
                 }
 
                 final long[] result = new long[(int) cnt + (extra ? 1 : 0)];
@@ -4611,14 +5057,18 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
             }
 
             // The remaining size is known: wrap the exactly sized array of toArray() (same elements, same end state)
-            // instead of growing a list one element by element. An empty or oversized remainder keeps the inherited loop.
+            // instead of growing a list one element by element. An empty remainder returns an empty list, and an oversized remainder throws IllegalStateException immediately.
             @Override
-            public LongList toList() {
+            public LongList toList() throws IllegalStateException {
                 // remaining = cnt (unsigned) + (extra ? 1 : 0); a cnt outside [0, Integer.MAX_VALUE] is too large anyway
                 final long remaining = cnt < 0 || cnt > Integer.MAX_VALUE ? Long.MAX_VALUE : cnt + (extra ? 1 : 0);
 
-                if (remaining <= 0 || remaining > Integer.MAX_VALUE - 8) {
-                    return super.toList();
+                if (remaining <= 0) {
+                    return new LongList();
+                }
+
+                if (remaining > Integer.MAX_VALUE - 8) {
+                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + Long.toUnsignedString(cnt) + (extra ? " + 1" : ""));
                 }
 
                 return LongList.of(toArray());
@@ -4680,7 +5130,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
         if (n == 0) {
             return empty();
         } else if (n < 10) {
-            return of(Array.repeat(element, (int) n));
+            return new ArrayLongStream(Array.repeat(element, (int) n), true, null);
         }
 
         return new IteratorLongStream(new LongIteratorEx() {
@@ -4723,23 +5173,38 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
             }
 
             /**
-             * @throws IllegalStateException if the number of remaining elements exceeds {@link Integer#MAX_VALUE}.
+             * @throws IllegalStateException if the number of remaining elements exceeds {@code Integer.MAX_VALUE - 8}.
              */
             @Override
             public long[] toArray() throws IllegalStateException {
-                if (cnt > Integer.MAX_VALUE) {
-                    throw new IllegalStateException("Cannot create array larger than Integer.MAX_VALUE: " + cnt);
+                if (cnt == 0) {
+                    return N.EMPTY_LONG_ARRAY;
+                }
+
+                if (cnt > Integer.MAX_VALUE - 8) {
+                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + cnt);
                 }
 
                 final long[] result = new long[(int) cnt];
 
-                Arrays.fill(result, element);
+                if (element != 0L) {
+                    Arrays.fill(result, element);
+                }
 
                 cnt = 0;
 
                 return result;
             }
-        });
+
+            @Override
+            public LongList toList() throws IllegalStateException {
+                if (cnt <= 0) {
+                    return new LongList();
+                }
+
+                return LongList.of(toArray());
+            }
+        }, true, null);
     }
 
     /**
@@ -4975,14 +5440,18 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
         N.checkArgNotNull(unit, cs.unit);
 
         final long intervalInMillis = unit.toMillis(interval);
-        N.checkArgPositive(intervalInMillis, "interval in milliseconds");
+
+        if (intervalInMillis <= 0) {
+            // deep review 2026-11-30 G26: checkArgPositive(x, "interval in milliseconds") took the text (it has spaces) for a
+            // complete message, so the exception said only "interval in milliseconds".
+            throw new IllegalArgumentException("'interval' converts to zero milliseconds: " + interval + " " + unit);
+        }
 
         final long delayInMillis = unit.toMillis(delay);
 
         return of(new LongIteratorEx() {
             private final long startTime = System.currentTimeMillis();
             private long nextTime = startTime > Long.MAX_VALUE - delayInMillis ? Long.MAX_VALUE : startTime + delayInMillis;
-            private long ret = 0;
 
             @Override
             public boolean hasNext() {
@@ -4997,7 +5466,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
                     N.sleepUninterruptibly(nextTime - now);
                 }
 
-                ret = nextTime;
+                final long ret = nextTime;
 
                 nextTime = nextTime > Long.MAX_VALUE - intervalInMillis ? Long.MAX_VALUE : nextTime + intervalInMillis;
 
@@ -5520,11 +5989,119 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      */
     @SafeVarargs
     public static LongStream concat(final long[]... a) {
+        // No of(a[0]) shortcut for a single row (review 2026-11-26): rows are read when they are traversed, as in
+        // r148, so a row replaced in the outer array before traversal is the one returned.
         if (N.isEmpty(a)) {
             return empty();
         }
 
-        return concat(Arrays.asList(a));
+        return of(new LongIteratorEx() {
+            private int rowIndex = 0;
+            private long[] cur = null;
+            private int cursor = 0;
+
+            @Override
+            public boolean hasNext() {
+                while (cur == null || cursor >= cur.length) {
+                    if (rowIndex >= a.length) {
+                        cur = null;
+                        cursor = 0;
+                        return false;
+                    }
+
+                    cur = a[rowIndex++];
+                    cursor = 0;
+                }
+
+                return true;
+            }
+
+            @Override
+            public long nextLong() throws NoSuchElementException {
+                if ((cur == null || cursor >= cur.length) && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                return cur[cursor++];
+            }
+
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
+            }
+
+            @Override
+            public void advance(final long n) {
+                long remaining = n;
+
+                while (remaining > 0 && hasNext()) {
+                    final int step = (int) Math.min(remaining, cur.length - cursor);
+                    cursor += step;
+                    remaining -= step;
+                }
+            }
+
+            @Override
+            public long count() {
+                long result = cur == null ? 0 : cur.length - cursor;
+                cur = null;
+                cursor = 0;
+
+                while (rowIndex < a.length) {
+                    result += N.len(a[rowIndex++]);
+                }
+
+                return result;
+            }
+
+            @Override
+            public long[] toArray() {
+                long total = cur == null ? 0 : cur.length - cursor;
+
+                for (int i = rowIndex; i < a.length; i++) {
+                    total += N.len(a[i]);
+                }
+
+                if (total == 0) {
+                    cur = null;
+                    cursor = 0;
+                    rowIndex = a.length;
+                    return N.EMPTY_LONG_ARRAY;
+                }
+
+                if (total > Integer.MAX_VALUE - 8) {
+                    throw new IllegalStateException("Cannot create array larger than MAX_ARRAY_SIZE: " + total);
+                }
+
+                final long[] result = new long[(int) total];
+                int pos = 0;
+
+                if (cur != null && cursor < cur.length) {
+                    final int len = cur.length - cursor;
+                    System.arraycopy(cur, cursor, result, 0, len);
+                    pos = len;
+                }
+
+                while (rowIndex < a.length) {
+                    final long[] row = a[rowIndex++];
+                    final int len = N.len(row);
+
+                    if (len > 0) {
+                        System.arraycopy(row, 0, result, pos, len);
+                        pos += len;
+                    }
+                }
+
+                cur = null;
+                cursor = 0;
+                return result;
+            }
+
+            @Override
+            public LongList toList() {
+                return LongList.of(toArray());
+            }
+        });
     }
 
     /**
@@ -5546,7 +6123,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *     .toArray();   // returns [7L]
      * }</pre>
      *
-     * @param a the LongIterators to concatenate
+     * @param a the LongIterators to concatenate ({@code null} iterators are treated as empty)
      * @return a LongStream containing all the longs from the input iterators in order
      * @see Stream#concat(Iterator[])
      */
@@ -5564,9 +6141,9 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *
      * <p>The resulting stream will automatically close all input streams when it is closed.
      * As each input stream is exhausted during iteration, it is immediately closed before moving to the next stream
-     * (the last one is closed when the resulting stream is closed). A failure thrown while closing an exhausted input
-     * therefore ends the traversal: it is thrown by the resulting stream's iteration, and the elements of the remaining
-     * inputs are not delivered.
+     * (the last one included). A failure thrown while closing an exhausted input
+     * is thrown by the resulting stream's iteration, so a terminal operation ends there; a manual traversal that
+     * catches it and continues goes on with the next input.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5584,7 +6161,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *     .toArray();   // returns [5L]
      * }</pre>
      *
-     * @param a the LongStreams to concatenate
+     * @param a the LongStreams to concatenate ({@code null} streams are treated as empty)
      * @return a LongStream containing all the longs from the input streams in order
      * @see Stream#concat(Stream[])
      */
@@ -5599,6 +6176,11 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
 
     /**
      * Concatenates a list of long arrays into a single LongStream.
+     *
+     * <p>The list is not copied: it is read, while the stream is traversed, through an iterator obtained when this
+     * method is called. It must therefore not be structurally modified between this call and the end of the traversal
+     * (a change in between may fail the traversal with {@code ConcurrentModificationException}, or be seen by it: an
+     * {@code ArrayList} cleared before the traversal gives an empty stream).
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5616,7 +6198,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *     .toArray();   // returns [1L, 2L]
      * }</pre>
      *
-     * @param c the list of long arrays to concatenate
+     * @param c the list of long arrays to concatenate ({@code null} arrays are treated as empty)
      * @return a LongStream containing all the longs from the input arrays in order
      * @see #concat(long[]...)
      */
@@ -5633,12 +6215,18 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
 
             @Override
             public boolean hasNext() {
-                while ((N.isEmpty(cur) || cursor >= cur.length) && iter.hasNext()) {
-                    cur = iter.next();
+                while (N.isEmpty(cur) || cursor >= cur.length) {
+                    cur = null;
                     cursor = 0;
+
+                    if (!iter.hasNext()) {
+                        return false;
+                    }
+
+                    cur = iter.next();
                 }
 
-                return cur != null && cursor < cur.length;
+                return true;
             }
 
             @Override
@@ -5650,55 +6238,71 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
                 return cur[cursor++];
             }
 
-            /*
-             * count() and toList() (which the inherited toArray() uses) read the remaining array segments directly
-             * instead of pulling every element through hasNext()/nextLong(). The list iterator is consumed in the
-             * same order and no caller-supplied code runs per element, so the results are identical. Short segments,
-             * and any segment that would push the list past the maximum array size, are still added element by element
-             * (bulk copying does not pay off for a few elements; the size limit keeps the same OutOfMemoryError).
-             */
+            // Do not override supportsFailureAtomicAdvance(): c.iterator() is caller-supplied and may throw
+            // on a later chunk after earlier chunks have already been consumed.
+            @Override
+            public void advance(final long n) {
+                long remaining = n;
+
+                while (remaining > 0 && hasNext()) {
+                    final int step = (int) Math.min(remaining, cur.length - cursor);
+                    cursor += step;
+                    remaining -= step;
+                }
+            }
+
             @Override
             public long count() {
                 long result = cur == null ? 0 : cur.length - cursor;
+                cur = null;
+                cursor = 0;
 
                 while (iter.hasNext()) {
-                    cur = iter.next();
-                    result += N.len(cur);
+                    result += N.len(iter.next());
                 }
-
-                cursor = N.len(cur);
 
                 return result;
             }
 
             @Override
             public LongList toList() {
-                final LongList result = new LongList();
+                LongList result = null;
 
                 while (true) {
                     final int len = N.len(cur);
 
                     if (cursor < len) {
-                        if (len - cursor < 16 || len - cursor > Integer.MAX_VALUE - 8 - result.size()) {
-                            for (int i = cursor; i < len; i++) {
-                                result.add(cur[i]);
-                            }
+                        if (result == null && cursor > 0 && len - cursor >= 16 && len - cursor <= Integer.MAX_VALUE - 8) {
+                            result = LongList.of(N.copyOfRange(cur, cursor, len));
                         } else {
-                            result.addAll(cursor == 0 ? cur : N.copyOfRange(cur, cursor, len));
+                            if (result == null) {
+                                result = new LongList();
+                            }
+
+                            if (len - cursor < 16 || len - cursor > Integer.MAX_VALUE - 8 - result.size()) {
+                                for (int i = cursor; i < len; i++) {
+                                    result.add(cur[i]);
+                                }
+                            } else {
+                                result.addAll(cur);
+                            }
                         }
 
                         cursor = len;
                     }
 
                     if (!iter.hasNext()) {
+                        cur = null;
+                        cursor = 0;
                         break;
                     }
 
-                    cur = iter.next();
+                    cur = null;
                     cursor = 0;
+                    cur = iter.next();
                 }
 
-                return result;
+                return result == null ? new LongList() : result;
             }
         });
     }
@@ -5709,9 +6313,9 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * Closing the returned stream closes every snapshotted input stream.
      *
      * <p>As each input stream is exhausted during iteration, it is immediately closed before moving to the next stream
-     * (the last one is closed when the resulting stream is closed). A failure thrown while closing an exhausted input
-     * therefore ends the traversal: it is thrown by the resulting stream's iteration, and the elements of the remaining
-     * inputs are not delivered.
+     * (the last one included). A failure thrown while closing an exhausted input
+     * is thrown by the resulting stream's iteration, so a terminal operation ends there; a manual traversal that
+     * catches it and continues goes on with the next input.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5744,44 +6348,147 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
 
         final List<? extends LongStream> sources = new ArrayList<>(streams);
 
-        return new IteratorLongStream(new LongIteratorEx() { //NOSONAR
+        // deep review 2026-11-30 G26: a named local class instead of an anonymous one, so that count()/toList() below can
+        // recognize the iterator of a nested concat (a.append(b).append(c) is concat(concat(a, b), c)).
+        final class ConcatIterator extends LongIteratorEx {
             private final ListIterator<? extends LongStream> iterators = sources.listIterator();
             private LongStream cur;
             private LongIterator iter;
+            private boolean hasNextVal = false;
+            // Set by closeResource(), first among the close handlers: once the combined stream is closed - also from a callback
+            // of one of its inputs - this iterator reports no further elements instead of opening the next, already closed,
+            // input (previously IllegalStateException "already terminated"; review 2026-11-26 #15). A plain field, as in the
+            // other closed flags: a close() from another thread is seen on a best-effort basis.
+            private boolean closed = false;
 
             @Override
             public boolean hasNext() {
-                while ((iter == null || !iter.hasNext()) && iterators.hasNext()) {
+                if (closed) {
+                    return false;
+                }
+
+                // Cache availability so nested concat/append chains probe each child once (O(d), not O(2^d)).
+                while (!hasNextVal && (iter == null || !iter.hasNext())) {
+                    if (closed) {
+                        return false; // closed by a callback of the input just polled
+                    }
+
                     if (cur != null) {
-                        // The slot is taken before close(): a close handler that re-enters this iterator moves it on.
+                        // deep review 2026-11-30 (round 12, D4a): the last input is closed when it is exhausted too, as the
+                        // earlier ones are (and as Seq.concat does), not only when this stream is closed; the loop then
+                        // finds no further input and returns false.
+
+                        // Clear cur/iter and snapshot slot before close(): a close handler that re-enters this
+                        // iterator may advance iterators onto a later stream, which the loop must re-check.
                         final int index = iterators.previousIndex();
-                        cur.close();
+                        final LongStream toClose = cur;
+                        cur = null;
+                        iter = null;
                         // Drop the closed input from the private snapshot (the close handler skips a closed stream anyway):
                         // otherwise it keeps whatever the exhausted input still references, such as the array of a
                         // sorted() input, reachable until this stream itself is unreachable.
                         sources.set(index, null);
+                        toClose.close();
+                        continue;
+                    }
+
+                    if (!iterators.hasNext()) {
+                        return false;
                     }
 
                     cur = iterators.next();
                     iter = cur == null ? null : cur.iteratorEx();
                 }
 
-                return iter != null && iter.hasNext();
+                if (closed) {
+                    return false; // closed by the callback that produced this element
+                }
+
+                hasNextVal = true;
+                return true;
             }
 
             @Override
             public long nextLong() throws NoSuchElementException {
-                if ((iter == null || !iter.hasNext()) && !hasNext()) {
+                if (closed || (!hasNextVal && !hasNext())) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
+                hasNextVal = false;
                 return iter.nextLong();
             }
-        }).onClose(newCloseHandler(sources));
+
+            // deep review 2026-11-30 G26 (as IntStream.concat): count() and toList() (which the inherited toArray() uses) take
+            // the rest of an array-backed input in one step - an O(1) count or one array copy - instead of one
+            // hasNext()/nextLong() pair per element. Only two kinds of input are taken that way, because for them the result
+            // is exactly the element-wise one: an array-backed stream, whose iterator runs no callback (so nothing can close
+            // this stream in the middle of the step), and a nested concat without further stages, whose own count()/toList()
+            // follow this same rule and which is closed, and so stopped, together with this stream. Every other input is
+            // still read element by element, with the same hasNext()/nextLong() calls as the inherited implementations.
+            private boolean isBulkInput() {
+                return cur instanceof ArrayLongStream || iter instanceof ConcatIterator;
+            }
+
+            @Override
+            public long count() {
+                long result = 0;
+
+                while (hasNext()) {
+                    if (isBulkInput()) {
+                        hasNextVal = false;
+                        result += iter.count();
+                    } else {
+                        nextLong();
+                        result++;
+                    }
+                }
+
+                return result;
+            }
+
+            @Override
+            public LongList toList() {
+                LongList result = null;
+
+                while (hasNext()) {
+                    if (isBulkInput()) {
+                        hasNextVal = false;
+                        final long[] part = iter.toArray();
+
+                        if (result == null) {
+                            result = LongList.of(part);
+                        } else {
+                            result.addAll(part);
+                        }
+                    } else {
+                        if (result == null) {
+                            result = new LongList();
+                        }
+
+                        result.add(nextLong());
+                    }
+                }
+
+                return result == null ? new LongList() : result;
+            }
+
+            @Override
+            public void closeResource() {
+                closed = true;
+            }
+        }
+
+        final ConcatIterator concatIter = new ConcatIterator();
+
+        return new IteratorLongStream(concatIter).onClose(concatIter::closeResource).onClose(newCloseHandler(sources));
     }
 
     /**
      * Concatenates a collection of LongIterators into a single LongStream.
+     *
+     * <p>The collection's membership and encounter order are snapshotted when this method is called, so later
+     * changes to the collection are not seen by the returned stream. Snapshotting does not traverse the supplied
+     * iterators or modify the supplied collection.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5802,7 +6509,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *     .toArray();   // returns [5L]
      * }</pre>
      *
-     * @param longIterators the collection of LongIterators to concatenate
+     * @param longIterators the collection of LongIterators to concatenate ({@code null} iterators are treated as empty)
      * @return a LongStream containing all the longs from the input iterators in order
      * @see Stream#concatIterators(Collection)
      */
@@ -5812,25 +6519,46 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
             return empty();
         }
 
+        // Snapshot the collection now: it used to be iterated lazily, so a later change by the caller either
+        // leaked into the stream or raised ConcurrentModificationException during traversal.
+        final List<LongIterator> sources = new ArrayList<>(longIterators);
+
+        if (sources.isEmpty()) {
+            return empty();
+        }
+
         return new IteratorLongStream(new LongIteratorEx() {
-            private final Iterator<? extends LongIterator> iter = longIterators.iterator();
+            private final ListIterator<LongIterator> iter = sources.listIterator();
             private LongIterator cur;
+            private boolean hasNext;
 
             @Override
             public boolean hasNext() {
-                while ((cur == null || !cur.hasNext()) && iter.hasNext()) {
-                    cur = iter.next();
+                if (hasNext) {
+                    return true;
                 }
 
-                return cur != null && cur.hasNext();
+                while (cur == null || !cur.hasNext()) {
+                    if (!iter.hasNext()) {
+                        cur = null;
+                        return false;
+                    }
+
+                    cur = iter.next();
+                    iter.set(null);
+                }
+
+                hasNext = true;
+                return true;
             }
 
             @Override
             public long nextLong() throws NoSuchElementException {
-                if ((cur == null || !cur.hasNext()) && !hasNext()) {
+                if (!hasNext && !hasNext()) {
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
+                hasNext = false;
                 return cur.nextLong();
             }
         });
@@ -5851,8 +6579,8 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *       .toLongList();   // returns [5L, 7L]
      * }</pre>
      *
-     * @param a the first long array
-     * @param b the second long array
+     * @param a the first long array ({@code null} is treated as empty)
+     * @param b the second long array ({@code null} is treated as empty)
      * @param zipFunction the function to combine pairs of values from the arrays.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
@@ -5925,9 +6653,9 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *       .toLongList();   // returns [12L, 15L]
      * }</pre>
      *
-     * @param a the first long array
-     * @param b the second long array
-     * @param c the third long array
+     * @param a the first long array ({@code null} is treated as empty)
+     * @param b the second long array ({@code null} is treated as empty)
+     * @param c the third long array ({@code null} is treated as empty)
      * @param zipFunction the function to combine triples of values from the arrays.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
@@ -6011,14 +6739,26 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
         return new IteratorLongStream(new LongIteratorEx() {
             private final LongIterator iterA = a == null ? LongIterator.empty() : a;
             private final LongIterator iterB = b == null ? LongIterator.empty() : b;
+            // Cache the hasNext() result and guard nextLong() with it: without the guard, nextLong() on an exhausted
+            // zip consumed an element of the longer iterator before the shorter one threw NoSuchElementException.
+            private boolean hasNext = false;
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() && iterB.hasNext();
+                if (!hasNext) {
+                    hasNext = iterA.hasNext() && iterB.hasNext();
+                }
+
+                return hasNext;
             }
 
             @Override
             public long nextLong() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 return zipFunction.applyAsLong(iterA.nextLong(), iterB.nextLong());
             }
         });
@@ -6055,14 +6795,26 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
             private final LongIterator iterA = a == null ? LongIterator.empty() : a;
             private final LongIterator iterB = b == null ? LongIterator.empty() : b;
             private final LongIterator iterC = c == null ? LongIterator.empty() : c;
+            // Cache the hasNext() result and guard nextLong() with it: without the guard, nextLong() on an exhausted
+            // zip consumed an element of the longer iterator before the shorter one threw NoSuchElementException.
+            private boolean hasNext = false;
 
             @Override
             public boolean hasNext() {
-                return iterA.hasNext() && iterB.hasNext() && iterC.hasNext();
+                if (!hasNext) {
+                    hasNext = iterA.hasNext() && iterB.hasNext() && iterC.hasNext();
+                }
+
+                return hasNext;
             }
 
             @Override
             public long nextLong() throws NoSuchElementException {
+                if (!hasNext && !hasNext()) {
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                hasNext = false;
                 return zipFunction.applyAsLong(iterA.nextLong(), iterB.nextLong(), iterC.nextLong());
             }
         });
@@ -6083,8 +6835,8 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *       .toLongList();   // returns [11L, 22L]
      * }</pre>
      *
-     * @param a the first LongStream
-     * @param b the second LongStream
+     * @param a the first LongStream ({@code null} is treated as an empty stream)
+     * @param b the second LongStream ({@code null} is treated as an empty stream)
      * @param zipFunction the function to combine pairs of values from the streams.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
@@ -6113,13 +6865,14 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *       .toLongList();   // returns [28L, 80L]
      * }</pre>
      *
-     * @param a the first LongStream
-     * @param b the second LongStream
-     * @param c the third LongStream
+     * @param a the first LongStream ({@code null} is treated as an empty stream)
+     * @param b the second LongStream ({@code null} is treated as an empty stream)
+     * @param c the third LongStream ({@code null} is treated as an empty stream)
      * @param zipFunction the function to combine triples of values from the streams.
      * @return a stream of combined values
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
+     *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      */
     public static LongStream zip(final LongStream a, final LongStream b, final LongStream c, final LongTernaryOperator zipFunction)
             throws IllegalArgumentException, IllegalStateException {
@@ -6159,6 +6912,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws NullPointerException if {@code zipFunction} returns {@code null} (thrown lazily, when that element is reached).
      * @throws IllegalStateException if any stream in {@code streams} is already closed
+     *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
      */
     public static LongStream zip(final Collection<? extends LongStream> streams, final LongNFunction<Long> zipFunction)
             throws IllegalArgumentException, NullPointerException, IllegalStateException {
@@ -6183,8 +6937,10 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *       .toLongList();   // returns [5L, 7L, 13L]
      * }</pre>
      *
-     * @param a the first long array
-     * @param b the second long array
+     * <p>A pair on which {@code zipFunction} throws is consumed: a retried {@code next()} returns the following pair.
+     *
+     * @param a the first long array ({@code null} is treated as empty)
+     * @param b the second long array ({@code null} is treated as empty)
      * @param valueForNoneA the default value to use when the first array runs out of values
      * @param valueForNoneB the default value to use when the second array runs out of values
      * @param zipFunction the function to combine pairs of values from the arrays.
@@ -6202,7 +6958,6 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
         return new IteratorLongStream(new LongIteratorEx() {
             private final int aLen = N.len(a), bLen = N.len(b), len = N.max(aLen, bLen);
             private int cursor = 0;
-            private long ret = 0;
 
             @Override
             public boolean hasNext() {
@@ -6215,9 +6970,11 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                ret = zipFunction.applyAsLong(cursor < aLen ? a[cursor] : valueForNoneA, cursor < bLen ? b[cursor] : valueForNoneB);
-                cursor++;
-                return ret;
+                // deep review 2026-12-04 coordinator (from G21): the cursor moves first, so a pair on which zipFunction
+                // throws is dropped, as in every other zip of Stream and Seq (it used to be retried by the next call).
+                final int idx = cursor++;
+
+                return zipFunction.applyAsLong(idx < aLen ? a[idx] : valueForNoneA, idx < bLen ? b[idx] : valueForNoneB);
             }
 
             // The remaining size is known: fill an exactly sized list with the same hasNext()/nextLong() calls instead of
@@ -6262,9 +7019,11 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *       .toLongList();   // returns [12L, 27L, 33L]
      * }</pre>
      *
-     * @param a the first long array
-     * @param b the second long array
-     * @param c the third long array
+     * <p>A triple on which {@code zipFunction} throws is consumed: a retried {@code next()} returns the following triple.
+     *
+     * @param a the first long array ({@code null} is treated as empty)
+     * @param b the second long array ({@code null} is treated as empty)
+     * @param c the third long array ({@code null} is treated as empty)
      * @param valueForNoneA the default value to use when the first array runs out of values
      * @param valueForNoneB the default value to use when the second array runs out of values
      * @param valueForNoneC the default value to use when the third array runs out of values
@@ -6283,7 +7042,6 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
         return new IteratorLongStream(new LongIteratorEx() {
             private final int aLen = N.len(a), bLen = N.len(b), cLen = N.len(c), len = N.max(aLen, bLen, cLen);
             private int cursor = 0;
-            private long ret = 0;
 
             @Override
             public boolean hasNext() {
@@ -6296,10 +7054,11 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                ret = zipFunction.applyAsLong(cursor < aLen ? a[cursor] : valueForNoneA, cursor < bLen ? b[cursor] : valueForNoneB,
-                        cursor < cLen ? c[cursor] : valueForNoneC);
-                cursor++;
-                return ret;
+                // deep review 2026-12-04 coordinator (from G21): the cursor moves first, so a triple on which zipFunction
+                // throws is dropped, as in every other zip of Stream and Seq (it used to be retried by the next call).
+                final int idx = cursor++;
+
+                return zipFunction.applyAsLong(idx < aLen ? a[idx] : valueForNoneA, idx < bLen ? b[idx] : valueForNoneB, idx < cLen ? c[idx] : valueForNoneC);
             }
 
             // The remaining size is known: fill an exactly sized list with the same hasNext()/nextLong() calls instead of
@@ -6344,6 +7103,10 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *       .toLongList();   // returns [5L, 7L, 13L]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current pair are kept: the next call completes that pair from the failed input on,
+     * so no element is lost and the later pairs are not shifted.</p>
+     *
      * @param a the first long iterator, may be {@code null} (treated as empty)
      * @param b the second long iterator, may be {@code null} (treated as empty)
      * @param valueForNoneA the default value to use when the first iterator runs out of values
@@ -6357,7 +7120,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
         return new IteratorLongStream(new LongIteratorEx() {
-            private final LongIterator iterA = a == null ? LongIterator.empty() : a;
+            private LongIterator iterA = a == null ? LongIterator.empty() : a; // not final: see pushBackA
             private final LongIterator iterB = b == null ? LongIterator.empty() : b;
 
             @Override
@@ -6367,11 +7130,52 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
 
             @Override
             public long nextLong() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order (iterA, then
+                // iterB). If iterB fails after iterA was read, that element is pushed back in front of iterA
+                // (pushBackA) and the exception is passed on: the next call reads it again, asks iterB again and so
+                // completes the interrupted pair, so no element is lost and the later pairs are not shifted (the result
+                // after a retry is that of Seq.zip). The normal path is the r169 code: a try/catch costs nothing until
+                // something throws, whereas a per-tuple test of an "interrupted" field measured up to +20% per tuple in
+                // the N-ary zip. An element whose next() failed counts as not read, and the number of hasNext() calls
+                // is unchanged.
                 if (iterA.hasNext()) {
-                    return zipFunction.applyAsLong(iterA.nextLong(), iterB.hasNext() ? iterB.nextLong() : valueForNoneB);
-                } else {
+                    final long nextA = iterA.nextLong();
+                    final long nextB;
+
+                    try {
+                        nextB = iterB.hasNext() ? iterB.nextLong() : valueForNoneB;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        throw e;
+                    }
+
+                    return zipFunction.applyAsLong(nextA, nextB);
+                } else if (iterB.hasNext()) {
                     return zipFunction.applyAsLong(valueForNoneA, iterB.nextLong());
+                } else {
+                    // All inputs exhausted: this branch used to delegate to the last iterator's nextLong(), so the
+                    // outcome depended on that iterator instead of always being NoSuchElementException.
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+            }
+
+            // Puts the element read from iterA for a pair that a failure of iterB interrupted back in front of iterA:
+            // the next call reads it again.
+            private void pushBackA(final long element) {
+                final LongIterator input = iterA;
+
+                iterA = new LongIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public long nextLong() {
+                        iterA = input;
+                        return element;
+                    }
+                };
             }
         });
     }
@@ -6393,6 +7197,10 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *       .toLongList();   // returns [12L, 27L, 33L]
      * }</pre>
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current triple are kept: the next call completes that triple from the failed input
+     * on, so no element is lost and the later triples are not shifted.</p>
+     *
      * @param a the first long iterator, may be {@code null} (treated as empty)
      * @param b the second long iterator, may be {@code null} (treated as empty)
      * @param c the third long iterator, may be {@code null} (treated as empty)
@@ -6408,8 +7216,8 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
         N.checkArgNotNull(zipFunction, cs.zipFunction);
 
         return new IteratorLongStream(new LongIteratorEx() {
-            private final LongIterator iterA = a == null ? LongIterator.empty() : a;
-            private final LongIterator iterB = b == null ? LongIterator.empty() : b;
+            private LongIterator iterA = a == null ? LongIterator.empty() : a; // not final: see pushBackA
+            private LongIterator iterB = b == null ? LongIterator.empty() : b; // not final: see pushBackB
             private final LongIterator iterC = c == null ? LongIterator.empty() : c;
 
             @Override
@@ -6419,14 +7227,93 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
 
             @Override
             public long nextLong() throws NoSuchElementException {
+                // deep review 2026-11-30 (round 8, Z-1): the inputs are asked and read in the r169 order (iterA, iterB,
+                // iterC). If a later input fails after earlier ones were read, their elements are pushed back in front
+                // of their inputs (pushBackA, pushBackB) and the exception is passed on: the next call reads them
+                // again, asks the failed input again and so completes the interrupted triple, so no element is lost and
+                // the later triples are not shifted (the result after a retry is that of Seq.zip). The normal path is
+                // the r169 code: a try/catch costs nothing until something throws, whereas a per-tuple test of an
+                // "interrupted" field measured up to +20% per tuple in the N-ary zip. An element whose next() failed
+                // counts as not read, and the number of hasNext() calls is unchanged.
                 if (iterA.hasNext()) {
-                    return zipFunction.applyAsLong(iterA.nextLong(), iterB.hasNext() ? iterB.nextLong() : valueForNoneB,
-                            iterC.hasNext() ? iterC.nextLong() : valueForNoneC);
+                    final long nextA = iterA.nextLong();
+                    final long nextB;
+
+                    try {
+                        nextB = iterB.hasNext() ? iterB.nextLong() : valueForNoneB;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        throw e;
+                    }
+
+                    final long nextC;
+
+                    try {
+                        nextC = iterC.hasNext() ? iterC.nextLong() : valueForNoneC;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackA(nextA);
+                        pushBackB(nextB);
+                        throw e;
+                    }
+
+                    return zipFunction.applyAsLong(nextA, nextB, nextC);
                 } else if (iterB.hasNext()) {
-                    return zipFunction.applyAsLong(valueForNoneA, iterB.nextLong(), iterC.hasNext() ? iterC.nextLong() : valueForNoneC);
-                } else {
+                    final long nextB = iterB.nextLong();
+                    final long nextC;
+
+                    try {
+                        nextC = iterC.hasNext() ? iterC.nextLong() : valueForNoneC;
+                    } catch (final Throwable e) { // NOSONAR
+                        pushBackB(nextB);
+                        throw e;
+                    }
+
+                    return zipFunction.applyAsLong(valueForNoneA, nextB, nextC);
+                } else if (iterC.hasNext()) {
                     return zipFunction.applyAsLong(valueForNoneA, valueForNoneB, iterC.nextLong());
+                } else {
+                    // All inputs exhausted: this branch used to delegate to the last iterator's nextLong(), so the
+                    // outcome depended on that iterator instead of always being NoSuchElementException.
+                    throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
+            }
+
+            // Puts the element read from iterA for a triple that a failure of iterB or iterC interrupted back in front of iterA:
+            // the next call reads it again.
+            private void pushBackA(final long element) {
+                final LongIterator input = iterA;
+
+                iterA = new LongIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public long nextLong() {
+                        iterA = input;
+                        return element;
+                    }
+                };
+            }
+
+            // Puts the element read from iterB for a triple that a failure of iterC interrupted back in front of iterB:
+            // the next call reads it again.
+            private void pushBackB(final long element) {
+                final LongIterator input = iterB;
+
+                iterB = new LongIterator() {
+                    @Override
+                    public boolean hasNext() {
+                        return true;
+                    }
+
+                    @Override
+                    public long nextLong() {
+                        iterB = input;
+                        return element;
+                    }
+                };
             }
         });
     }
@@ -6447,8 +7334,12 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *       .toLongList();   // returns [5L, 7L, 13L]
      * }</pre>
      *
-     * @param a the first long stream
-     * @param b the second long stream
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current pair are kept: the next call completes that pair from the failed input on,
+     * so no element is lost and the later pairs are not shifted.</p>
+     *
+     * @param a the first long stream ({@code null} is treated as an empty stream)
+     * @param b the second long stream ({@code null} is treated as an empty stream)
      * @param valueForNoneA the default value to use when the first stream runs out of values
      * @param valueForNoneB the default value to use when the second stream runs out of values
      * @param zipFunction the function to combine pairs of values from the streams.
@@ -6481,9 +7372,13 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *       .toLongList();   // returns [12L, 27L, 33L]
      * }</pre>
      *
-     * @param a the first long stream
-     * @param b the second long stream
-     * @param c the third long stream
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current triple are kept: the next call completes that triple from the failed input
+     * on, so no element is lost and the later triples are not shifted.</p>
+     *
+     * @param a the first long stream ({@code null} is treated as an empty stream)
+     * @param b the second long stream ({@code null} is treated as an empty stream)
+     * @param c the third long stream ({@code null} is treated as an empty stream)
      * @param valueForNoneA the default value to use when the first stream runs out of values
      * @param valueForNoneB the default value to use when the second stream runs out of values
      * @param valueForNoneC the default value to use when the third stream runs out of values
@@ -6491,6 +7386,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * @return a stream of combined values that will close the input streams when closed
      * @throws IllegalArgumentException if {@code zipFunction} is {@code null}.
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
+     *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
      */
     public static LongStream zip(final LongStream a, final LongStream b, final LongStream c, final long valueForNoneA, final long valueForNoneB,
             final long valueForNoneC, final LongTernaryOperator zipFunction) throws IllegalArgumentException, IllegalStateException {
@@ -6526,14 +7422,20 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * the typed two-stream / three-stream overloads (which use {@link LongBinaryOperator} /
      * {@link LongTernaryOperator} and avoid boxing).
      *
+     * <p>If an input fails (its {@code hasNext()} or {@code next()} throws), the exception is passed on and the
+     * elements already read for the current tuple are kept: the next call completes that tuple from the failed input
+     * on, so no element is lost and the later tuples are not shifted.</p>
+     *
      * @param streams the collection of long streams to zip; its contents are snapshotted, and {@code null} streams are treated as empty
-     * @param valuesForNone array of default values, must have same size as streams collection
+     * @param valuesForNone array of default values, must have same size as streams collection.
+     *        It is copied when this method is called; later changes to it are not seen
      * @param zipFunction the function to combine arrays of values from the streams; it must not return {@code null}
      * @return a stream of combined values that will close all input streams when closed
      * @throws IllegalArgumentException if the size of valuesForNone doesn't match the size of streams collection, or if
      *         {@code zipFunction} is {@code null}.
      * @throws NullPointerException if {@code zipFunction} returns {@code null} (thrown lazily, when that element is reached).
      * @throws IllegalStateException if any stream in {@code streams} is already closed
+     *         (the streams that precede it in the collection are closed as well; the ones after it are left untouched)
      */
     public static LongStream zip(final Collection<? extends LongStream> streams, final long[] valuesForNone, final LongNFunction<Long> zipFunction)
             throws IllegalArgumentException, NullPointerException, IllegalStateException {
@@ -6569,12 +7471,13 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *     .toArray();   // returns [5L, 10L]
      * }</pre>
      *
-     * @param a the first long array
-     * @param b the second long array
+     * @param a the first long array ({@code null} is treated as empty)
+     * @param b the second long array ({@code null} is treated as empty)
      * @param nextSelector a function to determine which element should be selected next.
      *                     Returns MergeResult.TAKE_FIRST to select from the first array, otherwise from the second
      * @return a LongStream containing the merged elements from the two input arrays
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Object[], Object[], BiFunction)
      */
     public static LongStream merge(final long[] a, final long[] b, final LongBiFunction<MergeResult> nextSelector) throws IllegalArgumentException {
@@ -6600,10 +7503,18 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
             @Override
             public long nextLong() throws NoSuchElementException {
                 if (cursorA < lenA) {
-                    if ((cursorB >= lenB) || (nextSelector.apply(a[cursorA], b[cursorB]) == MergeResult.TAKE_FIRST)) {
+                    if (cursorB >= lenB) {
                         return a[cursorA++];
+                    }
+
+                    final long aVal = a[cursorA];
+                    final long bVal = b[cursorB];
+
+                    // Re-check bounds after nextSelector.apply(...), which may re-entrantly advance or drain this iterator.
+                    if (N.requireNonNull(nextSelector.apply(aVal, bVal), "nextSelector returned null") == MergeResult.TAKE_FIRST) {
+                        return cursorA < lenA ? a[cursorA++] : aVal;
                     } else {
-                        return b[cursorB++];
+                        return cursorB < lenB ? b[cursorB++] : bVal;
                     }
                 } else if (cursorB < lenB) {
                     return b[cursorB++];
@@ -6656,13 +7567,14 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *     .count();   // returns 2
      * }</pre>
      *
-     * @param a the first long array
-     * @param b the second long array
-     * @param c the third long array
-     * @param nextSelector a function to determine which element should be selected next.
-     *                     Returns MergeResult.TAKE_FIRST to select from the first array, otherwise from the second
+     * @param a the first long array ({@code null} is treated as empty)
+     * @param b the second long array ({@code null} is treated as empty)
+     * @param c the third long array ({@code null} is treated as empty)
+     * @param nextSelector a function to determine which element should be selected as the next element.
+     *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the second parameter is selected
      * @return a LongStream containing the merged elements from the three input arrays
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Object[], Object[], Object[], BiFunction)
      */
     public static LongStream merge(final long[] a, final long[] b, final long[] c, final LongBiFunction<MergeResult> nextSelector)
@@ -6670,7 +7582,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
         N.checkArgNotNull(nextSelector, cs.nextSelector);
 
         //noinspection resource
-        return merge(merge(a, b, nextSelector).iteratorEx(), LongStream.of(c).iteratorEx(), nextSelector);
+        return merge(merge(a, b, nextSelector).iteratorEx(), LongIteratorEx.of(c), nextSelector);
     }
 
     /**
@@ -6690,44 +7602,81 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *     .toArray();   // returns [10L, 20L]
      * }</pre>
      *
-     * @param a the first LongIterator
-     * @param b the second LongIterator
+     * @param a the first LongIterator ({@code null} is treated as an empty iterator)
+     * @param b the second LongIterator ({@code null} is treated as an empty iterator)
      * @param nextSelector a function to determine which element should be selected as the next element.
      *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the second parameter is selected.
      * @return a LongStream containing the merged elements from the two input iterators
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Iterator, Iterator, BiFunction)
      */
     public static LongStream merge(final LongIterator a, final LongIterator b, final LongBiFunction<MergeResult> nextSelector) throws IllegalArgumentException {
         N.checkArgNotNull(nextSelector, cs.nextSelector);
 
-        return new IteratorLongStream(new LongIteratorEx() {
-            private final LongIterator iterA = a == null ? LongIterator.empty() : a;
-            private final LongIterator iterB = b == null ? LongIterator.empty() : b;
+        // Local class avoids capturing a/b in synthetic final fields so exhausted subtrees can be collected and pruned in O(1).
+        final class MergeIterator extends LongIteratorEx {
+            private LongIterator iterA;
+            private LongIterator iterB;
             private long nextA = 0;
             private long nextB = 0;
             private boolean hasNextA = false;
             private boolean hasNextB = false;
 
+            MergeIterator(final LongIterator iterA, final LongIterator iterB) {
+                this.iterA = iterA;
+                this.iterB = iterB;
+            }
+
             @Override
             public boolean hasNext() {
-                // A buffered head already proves availability; probing its source can evaluate an unneeded tail.
-                return hasNextA || hasNextB || iterA.hasNext() || iterB.hasNext();
+                // A buffered head already proves availability; latch exhausted inputs to prune subtrees in k-way merge.
+                if (hasNextA || hasNextB) {
+                    return true;
+                }
+
+                if (iterA != null) {
+                    if (iterA.hasNext()) {
+                        return true;
+                    }
+
+                    iterA = null;
+                }
+
+                if (iterB != null) {
+                    if (iterB.hasNext()) {
+                        return true;
+                    }
+
+                    iterB = null;
+                }
+
+                return false;
             }
 
             @Override
             public long nextLong() throws NoSuchElementException {
-                if (!hasNextA && iterA.hasNext()) {
-                    nextA = iterA.nextLong();
-                    hasNextA = true;
+                // Peek both heads before calling the selector so a throwing selector retries the same values.
+                if (!hasNextA && iterA != null) {
+                    if (iterA.hasNext()) {
+                        nextA = iterA.nextLong();
+                        hasNextA = true;
+                    } else {
+                        iterA = null;
+                    }
                 }
-                if (!hasNextB && iterB.hasNext()) {
-                    nextB = iterB.nextLong();
-                    hasNextB = true;
+
+                if (!hasNextB && iterB != null) {
+                    if (iterB.hasNext()) {
+                        nextB = iterB.nextLong();
+                        hasNextB = true;
+                    } else {
+                        iterB = null;
+                    }
                 }
 
                 if (hasNextA && hasNextB) {
-                    if (nextSelector.apply(nextA, nextB) == MergeResult.TAKE_FIRST) {
+                    if (N.requireNonNull(nextSelector.apply(nextA, nextB), "nextSelector returned null") == MergeResult.TAKE_FIRST) {
                         hasNextA = false;
                         return nextA;
                     } else {
@@ -6744,7 +7693,9 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
                     throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
                 }
             }
-        });
+        }
+
+        return new IteratorLongStream(new MergeIterator(a, b));
     }
 
     /**
@@ -6760,13 +7711,14 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *     .toArray();   // returns [1L, 2L, 3L, 4L, 5L, 6L]
      * }</pre>
      *
-     * @param a the first LongIterator
-     * @param b the second LongIterator
-     * @param c the third LongIterator
+     * @param a the first LongIterator ({@code null} is treated as an empty iterator)
+     * @param b the second LongIterator ({@code null} is treated as an empty iterator)
+     * @param c the third LongIterator ({@code null} is treated as an empty iterator)
      * @param nextSelector a function to determine which element should be selected as the next element.
      *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the second parameter is selected.
      * @return a LongStream containing the merged elements from the three input iterators
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Iterator, Iterator, Iterator, BiFunction)
      */
     public static LongStream merge(final LongIterator a, final LongIterator b, final LongIterator c, final LongBiFunction<MergeResult> nextSelector)
@@ -6780,6 +7732,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
     /**
      * Merges two LongStreams into a single LongStream based on the provided nextSelector function.
      * The nextSelector function determines which element to take next from the two streams.
+     * The input streams will be closed when the returned stream is closed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6794,13 +7747,14 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *     .toArray();   // returns [20L, 10L]
      * }</pre>
      *
-     * @param a the first LongStream
-     * @param b the second LongStream
+     * @param a the first LongStream ({@code null} is treated as an empty stream)
+     * @param b the second LongStream ({@code null} is treated as an empty stream)
      * @param nextSelector a function to determine which element should be selected as the next element.
      *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the second parameter is selected.
      * @return a LongStream containing the merged elements from the two input streams
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
      * @throws IllegalStateException if {@code a} or {@code b} is already closed
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Stream, Stream, BiFunction)
      */
     public static LongStream merge(final LongStream a, final LongStream b, final LongBiFunction<MergeResult> nextSelector)
@@ -6813,6 +7767,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
     /**
      * Merges three LongStreams into a single LongStream based on the provided nextSelector function.
      * The nextSelector function determines which element to take next from the three streams.
+     * The input streams will be closed when the returned stream is closed.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6823,14 +7778,16 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      *     .toArray();   // returns [1L, 2L, 3L, 5L, 6L, 7L, 9L, 10L, 11L]
      * }</pre>
      *
-     * @param a the first LongStream
-     * @param b the second LongStream
-     * @param c the third LongStream
+     * @param a the first LongStream ({@code null} is treated as an empty stream)
+     * @param b the second LongStream ({@code null} is treated as an empty stream)
+     * @param c the third LongStream ({@code null} is treated as an empty stream)
      * @param nextSelector a function to determine which element should be selected as the next element.
      *                     The first parameter is selected if {@code MergeResult.TAKE_FIRST} is returned, otherwise the second parameter is selected.
      * @return a LongStream containing the merged elements from the three input streams
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
      * @throws IllegalStateException if {@code a}, {@code b}, or {@code c} is already closed
+     *         (the streams that precede the closed one in the argument list are closed as well; the ones after it are left untouched)
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Stream, Stream, Stream, BiFunction)
      */
     public static LongStream merge(final LongStream a, final LongStream b, final LongStream c, final LongBiFunction<MergeResult> nextSelector)
@@ -6845,8 +7802,9 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * The nextSelector function determines which element to take next from the multiple streams.
      *
      * <p>The streams are merged lazily as a balanced tree of pairwise merges of <i>adjacent</i> streams, so each
-     * element passes through about {@code log2(k)} selector calls for {@code k} streams (the tree is built, and every
-     * stream is opened, when this method is called). All streams should provide elements in pre-sorted order
+     * element passes through about {@code log2(k)} selector calls for {@code k} streams (when more than one stream is
+     * supplied, the tree is built and every stream is opened when this method is called; a single stream is returned as-is).
+     * All streams should provide elements in pre-sorted order
      * according to the same ordering that the nextSelector function expects; for a {@code nextSelector} that returns
      * {@code TAKE_FIRST} on ties, elements it treats as equal keep their source order, and the result is the same as
      * merging the streams one after another from left to right.
@@ -6876,6 +7834,7 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
      * @return a LongStream containing the merged elements from the input LongStreams
      * @throws IllegalArgumentException if {@code nextSelector} is {@code null}.
      * @throws IllegalStateException if {@code streams} contains more than one stream and any of them is already closed
+     * @throws NullPointerException if {@code nextSelector} returns {@code null} (thrown lazily, when the two elements are compared)
      * @see Stream#merge(Collection, BiFunction)
      */
     public static LongStream merge(final Collection<? extends LongStream> streams, final LongBiFunction<MergeResult> nextSelector)
@@ -6884,12 +7843,28 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
 
         if (N.isEmpty(streams)) {
             return empty();
-        } else if (streams.size() == 1) {
-            final LongStream stream = streams.iterator().next();
+        }
+
+        // The pairs are taken straight from the collection's iterator - no up-front copy: the collection must not
+        // change during this call.
+        Iterator<? extends LongStream> iter = streams.iterator();
+        int size = streams.size();
+
+        if (size == 1) {
+            final LongStream stream = iter.next();
             return stream == null ? empty() : stream;
-        } else if (streams.size() == 2) {
-            final Iterator<? extends LongStream> iter = streams.iterator();
-            return merge(iter.next(), iter.next(), nextSelector);
+        } else if (size == 2) {
+            final LongStream a = iter.next();
+            final LongStream b;
+
+            try {
+                b = iter.next();
+            } catch (final RuntimeException | Error e) {
+                closeOpenedSource(a, e);
+                throw e;
+            }
+
+            return merge(a, b, nextSelector);
         }
 
         // Merge adjacent pairs level by level - a balanced tree, as Stream.merge(Collection) does (C-104) - instead of
@@ -6898,25 +7873,34 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
         // recursed through all levels (StackOverflowError, with sources left open, at about 2,000 sources). The tree is
         // ceil(log2(k)) deep. Merging adjacent runs keeps elements that a TAKE_FIRST-on-ties selector treats as equal in
         // source order, so for such a selector the result is exactly the left fold's.
-        List<LongStream> level = new ArrayList<>(streams);
-        final List<LongStream> created = new ArrayList<>(level.size() - 1);
+        final List<LongStream> created = new ArrayList<>(size - 1);
 
         try {
-            while (level.size() > 1) {
-                final int size = level.size();
+            while (size > 1) {
                 final List<LongStream> nextLevel = new ArrayList<>((size + 1) / 2);
 
                 for (int i = 0; i + 1 < size; i += 2) {
-                    final LongStream merged = merge(level.get(i), level.get(i + 1), nextSelector);
+                    final LongStream a = iter.next();
+                    final LongStream b;
+
+                    try {
+                        b = iter.next();
+                    } catch (final RuntimeException | Error e) {
+                        closeOpenedSource(a, e);
+                        throw e;
+                    }
+
+                    final LongStream merged = merge(a, b, nextSelector);
                     created.add(merged);
                     nextLevel.add(merged);
                 }
 
                 if (size % 2 == 1) {
-                    nextLevel.add(level.get(size - 1));
+                    nextLevel.add(iter.next());
                 }
 
-                level = nextLevel;
+                iter = nextLevel.iterator();
+                size = nextLevel.size();
             }
         } catch (final RuntimeException | Error e) {
             // As in each pairwise merge, close only what has been opened: every merge created so far (which closes
@@ -6928,12 +7912,14 @@ public abstract class LongStream extends StreamBase<Long, long[], LongPredicate,
             throw e;
         }
 
-        return level.get(0);
+        return iter.next();
     }
 
     /**
-     * Extended LongStream class for providing additional functionality.
-     * This is an abstract base class for extended long stream operations.
+     * Abstract extension of {@code LongStream}, reserved for internal use by the stream framework.
+     *
+     * <p>Its only constructor is private, so it cannot be subclassed outside {@code LongStream}; it currently has no
+     * subclasses (the internal implementations extend {@code LongStream} through {@code AbstractLongStream}).
      */
     public abstract static class LongStreamEx extends LongStream {
         private LongStreamEx(final boolean sorted, final Collection<LocalRunnable> closeHandlers) { //NOSONAR

@@ -1780,4 +1780,184 @@ public class ListMultimapTest extends TestBase {
         Assertions.assertEquals(2, copied.keyCount());
     }
     // ---- deep review 2026-10-26 verify G123 end ----
+
+    @Test
+    public void testMerge_collectionSkipsLeadingNullMapsAndMirrorsFirstNonNullMap() {
+        final TreeMap<String, Integer> sorted = new TreeMap<>(Comparator.reverseOrder());
+        sorted.put("a", 1);
+        final ListMultimap<String, Integer> fromSorted = ListMultimap.merge(Arrays.asList(null, sorted, null, Map.of("c", 3), Map.of("b", 2, "a", 4)));
+        Assertions.assertEquals(TreeMap.class, fromSorted.backingMap.getClass());
+        Assertions.assertEquals(Arrays.asList("c", "b", "a"), new ArrayList<>(fromSorted.keySet()));
+        Assertions.assertEquals(Arrays.asList(1, 4), fromSorted.get("a"));
+
+        final G055LruMap<String, Integer> lru = new G055LruMap<>(100);
+        lru.put("a", 1);
+        final ListMultimap<String, Integer> fromLru = ListMultimap.merge(Arrays.asList(null, lru, Map.of("b", 2), Map.of("c", 3)));
+        Assertions.assertEquals(G055LruMap.class, fromLru.backingMap.getClass());
+        Assertions.assertEquals(3, fromLru.keyCount());
+        Assertions.assertEquals(Arrays.asList(1), fromLru.get("a"));
+        Assertions.assertEquals(Arrays.asList(3), fromLru.get("c"));
+
+        final ListMultimap<String, Integer> allNulls = ListMultimap.merge(Arrays.<Map<String, Integer>> asList(null, null));
+        Assertions.assertTrue(allNulls.isEmpty());
+    }
+
+    @Test
+    public void testToImmutableMap_rejectsNullStoredValueListAndPreservesEmptyValueList() {
+        final Map<String, List<Integer>> backing = new LinkedHashMap<>();
+        backing.put("a", new ArrayList<>(Arrays.asList(1, 2)));
+        backing.put("b", new ArrayList<>(Arrays.asList(3)));
+        final ListMultimap<String, Integer> multimap = ListMultimap.wrap(backing);
+
+        multimap.get("b").clear();
+        final ImmutableMap<String, ImmutableList<Integer>> withEmpty = multimap.toImmutableMap();
+        Assertions.assertEquals(2, withEmpty.size());
+        Assertions.assertEquals(ImmutableList.of(1, 2), withEmpty.get("a"));
+        Assertions.assertTrue(withEmpty.containsKey("b"));
+        Assertions.assertEquals(ImmutableList.empty(), withEmpty.get("b"));
+
+        final ImmutableMap<String, ImmutableList<Integer>> withEmptySupplied = multimap.toImmutableMap(LinkedHashMap::new);
+        Assertions.assertTrue(withEmptySupplied.containsKey("b"));
+        Assertions.assertEquals(ImmutableList.empty(), withEmptySupplied.get("b"));
+
+        backing.put("corrupt", null);
+        Assertions.assertThrows(IllegalArgumentException.class, multimap::toImmutableMap);
+        Assertions.assertThrows(IllegalArgumentException.class, () -> multimap.toImmutableMap(LinkedHashMap::new));
+    }
+
+    @Test
+    public void testWrap_anonymousListSubclassFallsBackToArrayList() {
+        final Map<String, List<Integer>> backing = new LinkedHashMap<>();
+        backing.put("a", new ArrayList<>() {
+            private static final long serialVersionUID = 1L;
+            {
+                add(1);
+            }
+        });
+
+        final ListMultimap<String, Integer> wrapped = ListMultimap.wrap(backing);
+        wrapped.put("b", 2);
+        Assertions.assertEquals(Arrays.asList(1), wrapped.get("a"));
+        Assertions.assertEquals(Arrays.asList(2), wrapped.get("b"));
+        Assertions.assertEquals(ArrayList.class, wrapped.get("b").getClass());
+
+        final ListMultimap<String, Integer> copied = wrapped.copy();
+        Assertions.assertEquals(wrapped, copied);
+    }
+
+    static final class ReadOnlySeqList<E> extends java.util.AbstractSequentialList<E> {
+        private final List<E> data = List.of();
+
+        @Override
+        public java.util.ListIterator<E> listIterator(final int index) {
+            return data.listIterator(index);
+        }
+
+        @Override
+        public int size() {
+            return data.size();
+        }
+    }
+
+    static final class NullRejectingSeqList<E> extends java.util.AbstractSequentialList<E> {
+        private final java.util.LinkedList<E> data = new java.util.LinkedList<>();
+
+        @Override
+        public java.util.ListIterator<E> listIterator(final int index) {
+            final java.util.ListIterator<E> it = data.listIterator(index);
+            return new java.util.ListIterator<>() {
+                @Override
+                public boolean hasNext() {
+                    return it.hasNext();
+                }
+
+                @Override
+                public E next() {
+                    return it.next();
+                }
+
+                @Override
+                public boolean hasPrevious() {
+                    return it.hasPrevious();
+                }
+
+                @Override
+                public E previous() {
+                    return it.previous();
+                }
+
+                @Override
+                public int nextIndex() {
+                    return it.nextIndex();
+                }
+
+                @Override
+                public int previousIndex() {
+                    return it.previousIndex();
+                }
+
+                @Override
+                public void remove() {
+                    it.remove();
+                }
+
+                @Override
+                public void set(final E e) {
+                    java.util.Objects.requireNonNull(e);
+                    it.set(e);
+                }
+
+                @Override
+                public void add(final E e) {
+                    java.util.Objects.requireNonNull(e);
+                    it.add(e);
+                }
+            };
+        }
+
+        @Override
+        public int size() {
+            return data.size();
+        }
+    }
+
+    @Test
+    public void testSupportsAddOnAbstractSequentialListAndCopyOnBiMapWithEqualValueLists() {
+        final Map<String, List<String>> roBacking = new LinkedHashMap<>();
+        roBacking.put("a", new ReadOnlySeqList<>());
+        Assertions.assertThrows(IllegalArgumentException.class, () -> ListMultimap.wrap(roBacking));
+
+        final Map<String, List<String>> mutableNullRejectingBacking = new LinkedHashMap<>();
+        final NullRejectingSeqList<String> seq = new NullRejectingSeqList<>();
+        seq.add("v1");
+        mutableNullRejectingBacking.put("a", seq);
+        final ListMultimap<String, String> wrappedSeq = ListMultimap.wrap(mutableNullRejectingBacking);
+        wrappedSeq.put("b", "v2");
+        Assertions.assertEquals(List.of("v2"), wrappedSeq.get("b"));
+
+        final BiMap<String, List<Integer>> biBacking = new BiMap<>();
+        final List<Integer> l1 = new ArrayList<>(List.of(1));
+        final List<Integer> l2 = new ArrayList<>(List.of(2));
+        biBacking.put("k1", l1);
+        biBacking.put("k2", l2);
+        final ListMultimap<String, Integer> wrappedBi = ListMultimap.wrap(biBacking);
+        l2.set(0, 1); // k1 and k2 now hold equal lists
+        final ListMultimap<String, Integer> copiedBi = wrappedBi.copy();
+        Assertions.assertEquals(List.of(1), copiedBi.get("k1"));
+        Assertions.assertEquals(List.of(1), copiedBi.get("k2"));
+    }
+
+    @Test
+    public void testWildcardGetFirstAndWidenedRemoveEntries() {
+        final ListMultimap<? extends CharSequence, Integer> wildcardMm = ListMultimap.of("a", 10, "a", 20);
+        Assertions.assertEquals(10, wildcardMm.getFirst("a"));
+        Assertions.assertEquals(99, wildcardMm.getFirstOrDefault("missing", 99));
+
+        final ListMultimap<String, Integer> mm = ListMultimap.of("a", 1, "a", 2, "b", 3);
+        Assertions.assertTrue(mm.removeEntries(Map.<Object, Object> of("a", 1, "x", "y")));
+        Assertions.assertTrue(mm.removeEntriesIf(k -> k.equals("a"), (Object) 2));
+        Assertions.assertFalse(mm.containsKey("a"));
+        Assertions.assertTrue(mm.removeEntriesIf((k, v) -> k.equals("b"), (Object) 3));
+        Assertions.assertTrue(mm.isEmpty());
+    }
 }

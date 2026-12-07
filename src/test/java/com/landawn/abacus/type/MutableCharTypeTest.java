@@ -175,4 +175,32 @@ public class MutableCharTypeTest extends TestBase {
         Mockito.verify(characterWriter).write('\\');
         Mockito.verify(characterWriter).writeCharacter('\'');
     }
+
+    // Fix: MutableChar converts an object exactly as the Character type does; valueOf((Object) 5) gave '5'
+    // (through the text) while Character gives U+0005.
+    @Test
+    public void testValueOfObject_agreesWithCharacterType() {
+        final com.landawn.abacus.type.Type<MutableChar> mutableCharType = TypeFactory.getType(MutableChar.class);
+        final com.landawn.abacus.type.Type<Character> characterType = TypeFactory.getType(Character.class);
+
+        for (final Object in : new Object[] { 5, 65L, (short) 66, 67.0d, java.math.BigInteger.valueOf(68), new java.math.BigDecimal("69.000"), 'z', "x" }) {
+            assertEquals(characterType.valueOf(in).charValue(), mutableCharType.valueOf(in).value(), String.valueOf(in));
+        }
+
+        assertEquals('\u0005', mutableCharType.valueOf((Object) 5).value());
+        assertEquals('A', mutableCharType.valueOf((Object) 65.0d).value());
+
+        // A fractional or out-of-range number fails as it does for Character.
+        Assertions.assertThrows(NumberFormatException.class, () -> mutableCharType.valueOf((Object) 65.9d));
+        Assertions.assertThrows(NumberFormatException.class, () -> characterType.valueOf((Object) 65.9d));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> mutableCharType.valueOf((Object) 70000));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> characterType.valueOf((Object) 70000));
+
+        // null stays null, and a MutableChar is copied, not shared.
+        Assertions.assertNull(mutableCharType.valueOf((Object) null));
+        final MutableChar original = MutableChar.of('q');
+        final MutableChar copy = mutableCharType.valueOf((Object) original);
+        assertEquals('q', copy.value());
+        Assertions.assertNotSame(original, copy);
+    }
 }

@@ -275,9 +275,10 @@ public interface ObjectPool<E extends Poolable> extends Pool {
 
     /**
      * Checks if the specified object is currently in the pool.
-     * This method uses object equality (equals method) for comparison.
+     * This method uses object equality ({@code equals}) for comparison. A {@code null} element returns
+     * {@code false}. Expired elements that have not yet been evicted are still matched.
      *
-     * @param element the object to search for in the pool
+     * @param element the object to search for in the pool; may be {@code null} (returns {@code false})
      * @return {@code true} if the pool contains the specified object, {@code false} otherwise
      * @throws IllegalStateException if the pool has been closed
      */

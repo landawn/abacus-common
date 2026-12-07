@@ -23,7 +23,6 @@ import java.util.Arrays;
 import java.util.BitSet;
 import java.util.EnumSet;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
@@ -38,7 +37,7 @@ import com.landawn.abacus.annotation.MayReturnNull;
  * <p><b>Attribution:</b>
  * This class includes code adapted from Apache Commons Lang, Google Guava, and other
  * open source projects under the Apache License 2.0. Methods from these libraries may have been
- * modified for consistency, performance optimization, and null-safety enhancement.
+ * modified for consistency, performance optimization, and null-safety enhancement.</p>
  */
 @SuppressWarnings({ "java:S100", "java:S3878", "UnnecessaryUnicodeEscape", "SpellCheckingInspection" })
 public final class EscapeUtil {
@@ -63,95 +62,95 @@ public final class EscapeUtil {
     /**
      * Translator object for escaping Java.
      *
-     * While {@link #escapeJava(String)} is the expected method of use, this
+     * <p>While {@link #escapeJava(String)} is the expected method of use, this
      * object allows the Java escaping functionality to be used
-     * as the foundation for a custom translator.
+     * as the foundation for a custom translator.</p>
      */
-    public static final CharSequenceTranslator ESCAPE_JAVA = new LookupTranslator(new String[][] { { "\"", "\\\"" }, { "\\", "\\\\" }, })
-            .with(new LookupTranslator(EntityArrays.javaCtrlCharsEscape()))
-            .with(JavaUnicodeEscaper.outsideOf(32, 0x7f));
+    public static final CharSequenceTranslator ESCAPE_JAVA = new AggregateTranslator(
+            new LookupTranslator(mergeTables(new String[][] { { "\"", "\\\"" }, { "\\", "\\\\" } }, EntityArrays.javaCtrlCharsEscape())),
+            JavaUnicodeEscaper.outsideOf(32, 0x7f));
 
     /**
      * Translator object for escaping EcmaScript/JavaScript.
      *
-     * While {@link #escapeEcmaScript(String)} is the expected method of use, this
+     * <p>While {@link #escapeEcmaScript(String)} is the expected method of use, this
      * object allows the EcmaScript escaping functionality to be used
-     * as the foundation for a custom translator.
+     * as the foundation for a custom translator.</p>
      */
     public static final CharSequenceTranslator ESCAPE_ECMASCRIPT = new AggregateTranslator(
-            new LookupTranslator(new String[][] { { "'", "\\'" }, { "\"", "\\\"" }, { "\\", "\\\\" }, { "/", "\\/" } }),
-            new LookupTranslator(EntityArrays.javaCtrlCharsEscape()), JavaUnicodeEscaper.outsideOf(32, 0x7f));
+            new LookupTranslator(
+                    mergeTables(new String[][] { { "'", "\\'" }, { "\"", "\\\"" }, { "\\", "\\\\" }, { "/", "\\/" } }, EntityArrays.javaCtrlCharsEscape())),
+            JavaUnicodeEscaper.outsideOf(32, 0x7f));
 
     /**
      * Translator object for escaping JSON.
      *
-     * While {@link #escapeJson(String)} is the expected method of use, this
+     * <p>While {@link #escapeJson(String)} is the expected method of use, this
      * object allows the JSON escaping functionality to be used
-     * as the foundation for a custom translator.
+     * as the foundation for a custom translator.</p>
      */
     public static final CharSequenceTranslator ESCAPE_JSON = new AggregateTranslator(
-            new LookupTranslator(new String[][] { { "\"", "\\\"" }, { "\\", "\\\\" }, { "/", "\\/" } }),
-            new LookupTranslator(EntityArrays.javaCtrlCharsEscape()), JavaUnicodeEscaper.outsideOf(32, 0x7f));
+            new LookupTranslator(mergeTables(new String[][] { { "\"", "\\\"" }, { "\\", "\\\\" }, { "/", "\\/" } }, EntityArrays.javaCtrlCharsEscape())),
+            JavaUnicodeEscaper.outsideOf(32, 0x7f));
 
     /**
      * Translator object for escaping XML 1.0.
      *
-     * While {@link #escapeXml10(String)} is the expected method of use, this
+     * <p>While {@link #escapeXml10(String)} is the expected method of use, this
      * object allows the XML escaping functionality to be used
-     * as the foundation for a custom translator.
+     * as the foundation for a custom translator.</p>
      */
-    public static final CharSequenceTranslator ESCAPE_XML10 = new AggregateTranslator(new LookupTranslator(EntityArrays.basicEscape()),
-            new LookupTranslator(EntityArrays.aposEscape()),
-            new LookupTranslator(new String[][] { { "\u0000", Strings.EMPTY }, { "\u0001", Strings.EMPTY }, { "\u0002", Strings.EMPTY },
-                    { "\u0003", Strings.EMPTY }, { "\u0004", Strings.EMPTY }, { "\u0005", Strings.EMPTY }, { "\u0006", Strings.EMPTY },
-                    { "\u0007", Strings.EMPTY }, { "\u0008", Strings.EMPTY }, { "\u000b", Strings.EMPTY }, { "\u000c", Strings.EMPTY },
-                    { "\u000e", Strings.EMPTY }, { "\u000f", Strings.EMPTY }, { "\u0010", Strings.EMPTY }, { "\u0011", Strings.EMPTY },
-                    { "\u0012", Strings.EMPTY }, { "\u0013", Strings.EMPTY }, { "\u0014", Strings.EMPTY }, { "\u0015", Strings.EMPTY },
-                    { "\u0016", Strings.EMPTY }, { "\u0017", Strings.EMPTY }, { "\u0018", Strings.EMPTY }, { "\u0019", Strings.EMPTY },
-                    { "\u001a", Strings.EMPTY }, { "\u001b", Strings.EMPTY }, { "\u001c", Strings.EMPTY }, { "\u001d", Strings.EMPTY },
-                    { "\u001e", Strings.EMPTY }, { "\u001f", Strings.EMPTY }, { "\ufffe", Strings.EMPTY }, { "\uffff", Strings.EMPTY } }),
+    public static final CharSequenceTranslator ESCAPE_XML10 = new AggregateTranslator(
+            new LookupTranslator(mergeTables(EntityArrays.basicEscape(), EntityArrays.aposEscape(),
+                    new String[][] { { "\u0000", Strings.EMPTY }, { "\u0001", Strings.EMPTY }, { "\u0002", Strings.EMPTY }, { "\u0003", Strings.EMPTY },
+                            { "\u0004", Strings.EMPTY }, { "\u0005", Strings.EMPTY }, { "\u0006", Strings.EMPTY }, { "\u0007", Strings.EMPTY },
+                            { "\u0008", Strings.EMPTY }, { "\u000b", Strings.EMPTY }, { "\u000c", Strings.EMPTY }, { "\u000e", Strings.EMPTY },
+                            { "\u000f", Strings.EMPTY }, { "\u0010", Strings.EMPTY }, { "\u0011", Strings.EMPTY }, { "\u0012", Strings.EMPTY },
+                            { "\u0013", Strings.EMPTY }, { "\u0014", Strings.EMPTY }, { "\u0015", Strings.EMPTY }, { "\u0016", Strings.EMPTY },
+                            { "\u0017", Strings.EMPTY }, { "\u0018", Strings.EMPTY }, { "\u0019", Strings.EMPTY }, { "\u001a", Strings.EMPTY },
+                            { "\u001b", Strings.EMPTY }, { "\u001c", Strings.EMPTY }, { "\u001d", Strings.EMPTY }, { "\u001e", Strings.EMPTY },
+                            { "\u001f", Strings.EMPTY }, { "\ufffe", Strings.EMPTY }, { "\uffff", Strings.EMPTY } })),
             NumericEntityEscaper.between(0x7f, 0x84), NumericEntityEscaper.between(0x86, 0x9f), new UnicodeUnpairedSurrogateRemover());
 
     /**
      * Translator object for escaping XML 1.1.
      *
-     * While {@link #escapeXml11(String)} is the expected method of use, this
+     * <p>While {@link #escapeXml11(String)} is the expected method of use, this
      * object allows the XML escaping functionality to be used
-     * as the foundation for a custom translator.
+     * as the foundation for a custom translator.</p>
      */
-    public static final CharSequenceTranslator ESCAPE_XML11 = new AggregateTranslator(new LookupTranslator(EntityArrays.basicEscape()),
-            new LookupTranslator(EntityArrays.aposEscape()),
-            new LookupTranslator(new String[][] { { "\u0000", Strings.EMPTY }, { "\u000b", "&#11;" }, { "\u000c", "&#12;" }, { "\ufffe", Strings.EMPTY },
-                    { "\uffff", Strings.EMPTY } }),
+    public static final CharSequenceTranslator ESCAPE_XML11 = new AggregateTranslator(
+            new LookupTranslator(mergeTables(EntityArrays.basicEscape(), EntityArrays.aposEscape(),
+                    new String[][] { { "\u0000", Strings.EMPTY }, { "\u000b", "&#11;" }, { "\u000c", "&#12;" }, { "\ufffe", Strings.EMPTY },
+                            { "\uffff", Strings.EMPTY } })),
             NumericEntityEscaper.between(0x1, 0x8), NumericEntityEscaper.between(0xe, 0x1f), NumericEntityEscaper.between(0x7f, 0x84),
             NumericEntityEscaper.between(0x86, 0x9f), new UnicodeUnpairedSurrogateRemover());
 
     /**
      * Translator object for escaping HTML version 3.0.
      *
-     * While {@link #escapeHtml3(String)} is the expected method of use, this
+     * <p>While {@link #escapeHtml3(String)} is the expected method of use, this
      * object allows the HTML escaping functionality to be used
-     * as the foundation for a custom translator.
+     * as the foundation for a custom translator.</p>
      */
-    public static final CharSequenceTranslator ESCAPE_HTML3 = new AggregateTranslator(new LookupTranslator(EntityArrays.basicEscape()),
-            new LookupTranslator(EntityArrays.iso8859_1Escape()));
+    public static final CharSequenceTranslator ESCAPE_HTML3 = new LookupTranslator(mergeTables(EntityArrays.basicEscape(), EntityArrays.iso8859_1Escape()));
 
     /**
      * Translator object for escaping HTML version 4.0.
      *
-     * While {@link #escapeHtml4(String)} is the expected method of use, this
+     * <p>While {@link #escapeHtml4(String)} is the expected method of use, this
      * object allows the HTML escaping functionality to be used
-     * as the foundation for a custom translator.
+     * as the foundation for a custom translator.</p>
      */
-    public static final CharSequenceTranslator ESCAPE_HTML4 = new AggregateTranslator(new LookupTranslator(EntityArrays.basicEscape()),
-            new LookupTranslator(EntityArrays.iso8859_1Escape()), new LookupTranslator(EntityArrays.html40ExtendedEscape()));
+    public static final CharSequenceTranslator ESCAPE_HTML4 = new LookupTranslator(
+            mergeTables(EntityArrays.basicEscape(), EntityArrays.iso8859_1Escape(), EntityArrays.html40ExtendedEscape()));
 
     /**
      * Translator object for escaping individual Comma Separated Values.
      *
-     * While {@link #escapeCsv(String)} is the expected method of use, this
+     * <p>While {@link #escapeCsv(String)} is the expected method of use, this
      * object allows the CSV escaping functionality to be used
-     * as the foundation for a custom translator.
+     * as the foundation for a custom translator.</p>
      */
     public static final CharSequenceTranslator ESCAPE_CSV = new CsvEscaper();
 
@@ -160,69 +159,70 @@ public final class EscapeUtil {
     /**
      * Translator object for unescaping escaped Java.
      *
-     * While {@link #unescapeJava(String)} is the expected method of use, this
+     * <p>While {@link #unescapeJava(String)} is the expected method of use, this
      * object allows the Java unescaping functionality to be used
-     * as the foundation for a custom translator.
+     * as the foundation for a custom translator.</p>
      */
     // TODO: throw "illegal character: \92" as an Exception if a \ on the end of the Java (as per the compiler)?
     public static final CharSequenceTranslator UNESCAPE_JAVA = new AggregateTranslator(new OctalUnescaper(), // .between('\1', '\377'),
-            new UnicodeUnescaper(), new LookupTranslator(EntityArrays.javaCtrlCharsUnescape()),
-            new LookupTranslator(new String[][] { { "\\\\", "\\" }, { "\\\"", "\"" }, { "\\'", "'" }, { "\\", "" } }));
+            new UnicodeUnescaper(), new LookupTranslator(
+                    mergeTables(EntityArrays.javaCtrlCharsUnescape(), new String[][] { { "\\\\", "\\" }, { "\\\"", "\"" }, { "\\'", "'" }, { "\\", "" } })));
 
     /**
      * Translator object for unescaping escaped EcmaScript.
      *
-     * While {@link #unescapeEcmaScript(String)} is the expected method of use, this
+     * <p>While {@link #unescapeEcmaScript(String)} is the expected method of use, this
      * object allows the EcmaScript unescaping functionality to be used
-     * as the foundation for a custom translator.
+     * as the foundation for a custom translator.</p>
      */
     public static final CharSequenceTranslator UNESCAPE_ECMASCRIPT = UNESCAPE_JAVA;
 
     /**
      * Translator object for unescaping escaped JSON.
      *
-     * While {@link #unescapeJson(String)} is the expected method of use, this
+     * <p>While {@link #unescapeJson(String)} is the expected method of use, this
      * object allows the JSON unescaping functionality to be used
-     * as the foundation for a custom translator.
+     * as the foundation for a custom translator.</p>
      */
     public static final CharSequenceTranslator UNESCAPE_JSON = UNESCAPE_JAVA;
 
     /**
      * Translator object for unescaping escaped HTML 3.0.
      *
-     * While {@link #unescapeHtml3(String)} is the expected method of use, this
+     * <p>While {@link #unescapeHtml3(String)} is the expected method of use, this
      * object allows the HTML unescaping functionality to be used
-     * as the foundation for a custom translator.
+     * as the foundation for a custom translator.</p>
      */
-    public static final CharSequenceTranslator UNESCAPE_HTML3 = new AggregateTranslator(new LookupTranslator(EntityArrays.basicUnescape()),
-            new LookupTranslator(EntityArrays.iso8859_1Unescape()), new NumericEntityUnescaper());
+    public static final CharSequenceTranslator UNESCAPE_HTML3 = new AggregateTranslator(
+            new LookupTranslator(mergeTables(EntityArrays.basicUnescape(), EntityArrays.iso8859_1Unescape())), new NumericEntityUnescaper());
 
     /**
      * Translator object for unescaping escaped HTML 4.0.
      *
-     * While {@link #unescapeHtml4(String)} is the expected method of use, this
+     * <p>While {@link #unescapeHtml4(String)} is the expected method of use, this
      * object allows the HTML unescaping functionality to be used
-     * as the foundation for a custom translator.
+     * as the foundation for a custom translator.</p>
      */
-    public static final CharSequenceTranslator UNESCAPE_HTML4 = new AggregateTranslator(new LookupTranslator(EntityArrays.basicUnescape()),
-            new LookupTranslator(EntityArrays.iso8859_1Unescape()), new LookupTranslator(EntityArrays.html40ExtendedUnescape()), new NumericEntityUnescaper());
+    public static final CharSequenceTranslator UNESCAPE_HTML4 = new AggregateTranslator(
+            new LookupTranslator(mergeTables(EntityArrays.basicUnescape(), EntityArrays.iso8859_1Unescape(), EntityArrays.html40ExtendedUnescape())),
+            new NumericEntityUnescaper());
 
     /**
      * Translator object for unescaping escaped XML.
      *
-     * While {@link #unescapeXml(String)} is the expected method of use, this
+     * <p>While {@link #unescapeXml(String)} is the expected method of use, this
      * object allows the XML unescaping functionality to be used
-     * as the foundation for a custom translator.
+     * as the foundation for a custom translator.</p>
      */
-    public static final CharSequenceTranslator UNESCAPE_XML = new AggregateTranslator(new LookupTranslator(EntityArrays.basicUnescape()),
-            new LookupTranslator(EntityArrays.aposUnescape()), new NumericEntityUnescaper());
+    public static final CharSequenceTranslator UNESCAPE_XML = new AggregateTranslator(
+            new LookupTranslator(mergeTables(EntityArrays.basicUnescape(), EntityArrays.aposUnescape())), new NumericEntityUnescaper());
 
     /**
      * Translator object for unescaping escaped Comma Separated Value entries.
      *
-     * While {@link #unescapeCsv(String)} is the expected method of use, this
+     * <p>While {@link #unescapeCsv(String)} is the expected method of use, this
      * object allows the CSV unescaping functionality to be used
-     * as the foundation for a custom translator.
+     * as the foundation for a custom translator.</p>
      */
     public static final CharSequenceTranslator UNESCAPE_CSV = new CsvUnescaper();
 
@@ -244,7 +244,7 @@ public final class EscapeUtil {
      *
      * <p>This method properly handles quotes and control characters including tab, backslash, carriage return,
      * form feed, and others. Characters outside the ASCII range U+0020 through U+007F are converted to
-     * Unicode escape sequences ({@code \\uXXXX}).</p>
+     * Unicode escape sequences (<code>&#92;uXXXX</code>).</p>
      *
      * <p>The resulting string can be safely embedded in Java source code as a string literal.</p>
      *
@@ -261,7 +261,12 @@ public final class EscapeUtil {
      * @see #unescapeJava(String)
      * @see #escapeEcmaScript(String)
      */
+    @MayReturnNull
     public static String escapeJava(final String input) {
+        if (input != null && !input.isEmpty() && isUnchangedByJavaStyleEscaper(input, false, false)) {
+            return new String(input);
+        }
+
         return ESCAPE_JAVA.translate(input);
     }
 
@@ -290,8 +295,9 @@ public final class EscapeUtil {
      * @see #unescapeEcmaScript(String)
      * @see #escapeJava(String)
      */
+    @MayReturnNull
     public static String escapeEcmaScript(final String input) {
-        if (input != null && !input.isEmpty() && isUnchangedByJsonStyleEscaper(input, true)) {
+        if (input != null && !input.isEmpty() && isUnchangedByJavaStyleEscaper(input, true, true)) {
             // Same result as the translator path below, which copies such an input char by char into a fresh String;
             // new String(String) is that fresh instance without the copy (it shares the immutable contents).
             return new String(input);
@@ -324,8 +330,9 @@ public final class EscapeUtil {
      * @see <a href="http://www.ietf.org/rfc/rfc4627.txt">RFC 4627 - JSON</a>
      * @see #unescapeJson(String)
      */
+    @MayReturnNull
     public static String escapeJson(final String input) {
-        if (input != null && !input.isEmpty() && isUnchangedByJsonStyleEscaper(input, false)) {
+        if (input != null && !input.isEmpty() && isUnchangedByJavaStyleEscaper(input, true, false)) {
             // Same result as the translator path below, which copies such an input char by char into a fresh String;
             // new String(String) is that fresh instance without the copy (it shares the immutable contents).
             return new String(input);
@@ -334,15 +341,15 @@ public final class EscapeUtil {
         return ESCAPE_JSON.translate(input);
     }
 
-    // True if ESCAPE_JSON (or, with ecmaScript, ESCAPE_ECMASCRIPT) leaves every char of input unchanged. Both pass a
-    // char through exactly when it lies in [0x20, 0x7F] and is not '"', '\\', '/' (or '\'' for EcmaScript): their lookup
-    // tables hold only those one-char keys plus control chars below 0x20, and their JavaUnicodeEscaper escapes every
-    // code point outside [0x20, 0x7F]. Keep this in step with those translator definitions.
-    private static boolean isUnchangedByJsonStyleEscaper(final String input, final boolean ecmaScript) {
+    // True if ESCAPE_JAVA, ESCAPE_JSON (escapeSlash), or ESCAPE_ECMASCRIPT (escapeSlash && escapeSingleQuote) leaves
+    // every char of input unchanged. All three pass a char through exactly when it lies in [0x20, 0x7F] and is not
+    // '"', '\\' (or '/' / '\'' when enabled): their lookup tables hold only those one-char keys plus control chars
+    // below 0x20, and their JavaUnicodeEscaper escapes every code point outside [0x20, 0x7F].
+    private static boolean isUnchangedByJavaStyleEscaper(final String input, final boolean escapeSlash, final boolean escapeSingleQuote) {
         for (int i = 0, len = input.length(); i < len; i++) {
             final char ch = input.charAt(i);
 
-            if (ch < 0x20 || ch > 0x7F || ch == '"' || ch == '\\' || ch == '/' || (ecmaScript && ch == '\'')) {
+            if (ch < 0x20 || ch > 0x7F || ch == '"' || ch == '\\' || (escapeSlash && ch == '/') || (escapeSingleQuote && ch == '\'')) {
                 return false;
             }
         }
@@ -357,7 +364,7 @@ public final class EscapeUtil {
      * <p>This method reverses the escaping performed by {@link #escapeJava(String)}. It processes
      * standard Java escape sequences including {@code \t}, {@code \n}, {@code \r}, {@code \f},
      * {@code \\}, {@code \"}, {@code \'}, octal sequences ({@code \0} to {@code \377}), and
-     * Unicode sequences ({@code \\uXXXX}).</p>
+     * Unicode sequences (<code>&#92;uXXXX</code>).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -373,6 +380,7 @@ public final class EscapeUtil {
      *         non-hex digits, after <code>&#92;u</code>).
      * @see #escapeJava(String)
      */
+    @MayReturnNull
     public static String unescapeJava(final String input) throws IllegalArgumentException {
         if (isUnchangedByJavaStyleUnescaper(input)) {
             return new String(input); // the same fresh String the translator path would build, without the char-by-char copy
@@ -411,6 +419,7 @@ public final class EscapeUtil {
      * @see #escapeEcmaScript(String)
      * @see #unescapeJava(String)
      */
+    @MayReturnNull
     public static String unescapeEcmaScript(final String input) throws IllegalArgumentException {
         if (isUnchangedByJavaStyleUnescaper(input)) {
             return new String(input); // the same fresh String the translator path would build, without the char-by-char copy
@@ -425,7 +434,7 @@ public final class EscapeUtil {
      * <p>This method reverses the escaping performed by {@link #escapeJson(String)}.
      * It processes JSON escape sequences including {@code \"}, {@code \/}, {@code \\},
      * {@code \b}, {@code \f}, {@code \n}, {@code \r}, {@code \t}, and Unicode sequences
-     * ({@code \\uXXXX}). For compatibility this method shares the Java unescaper, so it is
+     * (<code>&#92;uXXXX</code>). For compatibility this method shares the Java unescaper, so it is
      * deliberately permissive and also accepts forms (including octal escapes and {@code \'})
      * that strict JSON syntax rejects. It is a text transformation, not a JSON validator.</p>
      *
@@ -444,6 +453,7 @@ public final class EscapeUtil {
      * @see #escapeJson(String)
      * @see #unescapeJava(String)
      */
+    @MayReturnNull
     public static String unescapeJson(final String input) throws IllegalArgumentException {
         if (isUnchangedByJavaStyleUnescaper(input)) {
             return new String(input); // the same fresh String the translator path would build, without the char-by-char copy
@@ -488,7 +498,12 @@ public final class EscapeUtil {
      * @see #unescapeHtml4(String)
      * @see #escapeHtml3(String)
      */
+    @MayReturnNull
     public static String escapeHtml4(final String input) {
+        if (input != null && !input.isEmpty() && isUnchangedByHtmlEscaper(input)) {
+            return new String(input);
+        }
+
         return ESCAPE_HTML4.translate(input);
     }
 
@@ -512,8 +527,27 @@ public final class EscapeUtil {
      * @see #unescapeHtml3(String)
      * @see #escapeHtml4(String)
      */
+    @MayReturnNull
     public static String escapeHtml3(final String input) {
+        if (input != null && !input.isEmpty() && isUnchangedByHtmlEscaper(input)) {
+            return new String(input);
+        }
+
         return ESCAPE_HTML3.translate(input);
+    }
+
+    // Every key in basicEscape is '"', '&', '<', or '>', and every key in iso8859_1Escape and html40ExtendedEscape
+    // has char value >= 0xA0. Keep in step with ESCAPE_HTML3 and ESCAPE_HTML4.
+    private static boolean isUnchangedByHtmlEscaper(final String input) {
+        for (int i = 0, len = input.length(); i < len; i++) {
+            final char ch = input.charAt(i);
+
+            if (ch >= 0xA0 || ch == '"' || ch == '&' || ch == '<' || ch == '>') {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     //-----------------------------------------------------------------------
@@ -550,7 +584,12 @@ public final class EscapeUtil {
      *         strict encoders reject.
      * @see #escapeHtml4(String)
      */
+    @MayReturnNull
     public static String unescapeHtml4(final String input) throws IllegalArgumentException {
+        if (isUnchangedByEntityUnescaper(input)) {
+            return new String(input);
+        }
+
         return UNESCAPE_HTML4.translate(input);
     }
 
@@ -582,8 +621,18 @@ public final class EscapeUtil {
      * @see #escapeHtml3(String)
      * @see #unescapeHtml4(String)
      */
+    @MayReturnNull
     public static String unescapeHtml3(final String input) throws IllegalArgumentException {
+        if (isUnchangedByEntityUnescaper(input)) {
+            return new String(input);
+        }
+
         return UNESCAPE_HTML3.translate(input);
+    }
+
+    // All named and numeric character references in UNESCAPE_HTML3, UNESCAPE_HTML4, and UNESCAPE_XML start with '&'.
+    private static boolean isUnchangedByEntityUnescaper(final String input) {
+        return input != null && !input.isEmpty() && input.indexOf('&') < 0;
     }
 
     /**
@@ -615,7 +664,12 @@ public final class EscapeUtil {
      * @see #unescapeXml(String)
      * @see #escapeXml11(String)
      */
+    @MayReturnNull
     public static String escapeXml10(final String input) {
+        if (input != null && !input.isEmpty() && isUnchangedByXmlEscaper(input)) {
+            return new String(input);
+        }
+
         return ESCAPE_XML10.translate(input);
     }
 
@@ -630,7 +684,7 @@ public final class EscapeUtil {
      * <p>XML 1.1 allows more control characters than XML 1.0 but still cannot represent
      * the {@code null} byte ({@code #x0}) or unpaired Unicode surrogate codepoints. This method:</p>
      * <ul>
-     * <li>Removes invalid characters: {@code #x0}, unpaired surrogates</li>
+     * <li>Removes invalid characters: {@code #x0}, {@code #xFFFE}, {@code #xFFFF}, and unpaired surrogates</li>
      * <li>Valid range: {@code [#x1-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]}</li>
      * <li>Escapes control characters: {@code [#x1-#x8] | [#xB-#xC] | [#xE-#x1F] | [#x7F-#x84] | [#x86-#x9F]}</li>
      * </ul>
@@ -649,8 +703,26 @@ public final class EscapeUtil {
      * @see #unescapeXml(String)
      * @see #escapeXml10(String)
      */
+    @MayReturnNull
     public static String escapeXml11(final String input) {
+        if (input != null && !input.isEmpty() && isUnchangedByXmlEscaper(input)) {
+            return new String(input);
+        }
+
         return ESCAPE_XML11.translate(input);
+    }
+
+    // Printable ASCII below DEL (0x20..0x7E) excluding the five XML special chars passes through both XML 1.0 and 1.1.
+    private static boolean isUnchangedByXmlEscaper(final String input) {
+        for (int i = 0, len = input.length(); i < len; i++) {
+            final char ch = input.charAt(i);
+
+            if (ch < 0x20 || ch >= 0x7F || ch == '"' || ch == '&' || ch == '\'' || ch == '<' || ch == '>') {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     //-----------------------------------------------------------------------
@@ -692,7 +764,12 @@ public final class EscapeUtil {
      * @see #escapeXml10(String)
      * @see #escapeXml11(String)
      */
+    @MayReturnNull
     public static String unescapeXml(final String input) throws IllegalArgumentException {
+        if (isUnchangedByEntityUnescaper(input)) {
+            return new String(input);
+        }
+
         return UNESCAPE_XML.translate(input);
     }
 
@@ -723,8 +800,21 @@ public final class EscapeUtil {
      * @see <a href="http://en.wikipedia.org/wiki/Comma-separated_values">CSV on Wikipedia</a>
      * @see #unescapeCsv(String)
      */
+    @MayReturnNull
     public static String escapeCsv(final String input) {
-        return ESCAPE_CSV.translate(input);
+        if (input == null) {
+            return null;
+        }
+
+        if (input.isEmpty()) {
+            return Strings.EMPTY;
+        }
+
+        if (Strings.containsNone(input, CsvEscaper.CSV_SEARCH_CHARS)) {
+            return new String(input);
+        }
+
+        return CsvEscaper.CSV_QUOTE + Strings.replaceAll(input, CsvEscaper.CSV_QUOTE_STR, CsvEscaper.CSV_ESCAPED_QUOTE_STR) + CsvEscaper.CSV_QUOTE;
     }
 
     /**
@@ -755,8 +845,41 @@ public final class EscapeUtil {
      * @see <a href="http://en.wikipedia.org/wiki/Comma-separated_values">CSV on Wikipedia</a>
      * @see #escapeCsv(String)
      */
+    @MayReturnNull
     public static String unescapeCsv(final String input) {
-        return UNESCAPE_CSV.translate(input);
+        if (input == null) {
+            return null;
+        }
+
+        if (input.isEmpty()) {
+            return Strings.EMPTY;
+        }
+
+        if (input.length() < 2 || input.charAt(0) != CsvUnescaper.CSV_QUOTE || input.charAt(input.length() - 1) != CsvUnescaper.CSV_QUOTE) {
+            return new String(input);
+        }
+
+        return Strings.replaceAll(input.substring(1, input.length() - 1), CsvUnescaper.CSV_ESCAPED_QUOTE_STR, CsvUnescaper.CSV_QUOTE_STR);
+    }
+
+    // Concatenates lookup tables in reverse order so earlier tables retain precedence if any key ever overlaps.
+    private static String[][] mergeTables(final String[][]... tables) {
+        int totalLength = 0;
+
+        for (final String[][] table : tables) {
+            totalLength += table.length;
+        }
+
+        final String[][] merged = new String[totalLength][];
+        int offset = 0;
+
+        for (int i = tables.length - 1; i >= 0; i--) {
+            final String[][] table = tables[i];
+            System.arraycopy(table, 0, merged, offset, table.length);
+            offset += table.length;
+        }
+
+        return merged;
     }
 
     /**
@@ -831,6 +954,9 @@ public final class EscapeUtil {
         public final String translate(final CharSequence input) throws RuntimeException {
             if (input == null) {
                 return null;
+            }
+            if (input.isEmpty()) {
+                return Strings.EMPTY;
             }
             try {
                 // length() may be up to Integer.MAX_VALUE, where length() * 2 overflows to a negative capacity
@@ -1185,7 +1311,7 @@ public final class EscapeUtil {
         }
 
         /**
-         * {@inheritDoc}.
+         * {@inheritDoc}
          *
          * @param codepoint the Unicode code point to evaluate and optionally escape
          * @param out the destination writer for escaped output
@@ -1232,16 +1358,16 @@ public final class EscapeUtil {
     }
 
     /**
-     * Translates escaped Unicode values of the form {@code \\u+\d\d\d\d} back to Unicode.
+     * Translates escaped Unicode values of the form <code>&#92;u+\d\d\d\d</code> back to Unicode.
      * It supports multiple {@code 'u'} characters and will work with or without the {@code +}.
      *
      * <p>Only ASCII hex digits ({@code 0}-{@code 9}, {@code A}-{@code F}, {@code a}-{@code f}) are accepted,
-     * matching the Java Language Specification's own {@code \\u} escape.</p>
+     * matching the Java Language Specification's own <code>&#92;u</code> escape.</p>
      */
     static class UnicodeUnescaper extends CharSequenceTranslator {
 
         /**
-         * {@inheritDoc}.
+         * {@inheritDoc}
          *
          * @param input the character sequence to translate
          * @param index the current index in the input sequence
@@ -1249,7 +1375,7 @@ public final class EscapeUtil {
          * @return the number of consumed characters for a recognized unicode escape, or {@code 0} if no escape is found
          * @throws NullPointerException if {@code input} is null, or {@code out} is null when this translator writes output
          * @throws IndexOutOfBoundsException if {@code index} is outside the input character range
-         * @throws IllegalArgumentException if a {@code \\u} prefix is found but is not followed by four valid hex
+         * @throws IllegalArgumentException if a <code>&#92;u</code> prefix is found but is not followed by four valid hex
          *         digits, or if the sequence ends prematurely.
          * @throws IOException if writing translated output fails
          */
@@ -1388,12 +1514,12 @@ public final class EscapeUtil {
         }
 
         /**
-         * {@inheritDoc}.
+         * {@inheritDoc}
          *
          * @param codepoint the Unicode code point to evaluate and optionally escape
          * @param out the destination writer for escaped output
          * @return {@code true} if the code point is escaped; otherwise {@code false}
-         * @throws IllegalArgumentException if the code point is selected for escaping and exceeds the maximum Unicode code point
+         * @throws IllegalArgumentException if the code point is selected for escaping and is negative or exceeds the maximum Unicode code point
          * @throws NullPointerException if {@code out} is null and the code point is selected for escaping
          * @throws IOException if writing escaped output fails
          */
@@ -1410,7 +1536,7 @@ public final class EscapeUtil {
             }
 
             // TODO: Handle potential + sign per various Unicode escape implementations
-            if (codepoint > 0xffff) {
+            if (codepoint < 0 || codepoint > 0xffff) {
                 out.write(toUtf16Escape(codepoint));
             } else {
                 out.write("\\u");
@@ -1456,7 +1582,7 @@ public final class EscapeUtil {
     static class OctalUnescaper extends CharSequenceTranslator {
 
         /**
-         * {@inheritDoc}.
+         * {@inheritDoc}
          *
          * @param input the character sequence to translate
          * @param index the current index in the input sequence
@@ -1568,7 +1694,7 @@ public final class EscapeUtil {
             if (options.length > 0) {
                 this.options = EnumSet.copyOf(Arrays.asList(options));
             } else {
-                this.options = EnumSet.copyOf(List.of(OPTION.semiColonRequired));
+                this.options = EnumSet.of(OPTION.semiColonRequired);
             }
         }
 
@@ -1583,7 +1709,7 @@ public final class EscapeUtil {
         }
 
         /**
-         * {@inheritDoc}.
+         * {@inheritDoc}
          *
          * @param input the character sequence to translate
          * @param index the current index in the input sequence
@@ -1621,6 +1747,11 @@ public final class EscapeUtil {
                     end++;
                 }
 
+                // Zero digits after &# or &#x is not a numeric entity (e.g., "&#foo" or "&#;").
+                if (end == start) {
+                    return 0;
+                }
+
                 final boolean semiNext = end != seqEnd && input.charAt(end) == ';';
 
                 if (!semiNext) {
@@ -1633,11 +1764,7 @@ public final class EscapeUtil {
 
                 int entityValue;
                 try {
-                    if (isHex) {
-                        entityValue = Integer.parseInt(input.subSequence(start, end).toString(), 16);
-                    } else {
-                        entityValue = Integer.parseInt(input.subSequence(start, end).toString(), 10);
-                    }
+                    entityValue = Integer.parseInt(input, start, end, isHex ? 16 : 10);
                 } catch (final NumberFormatException nfe) {
                     return 0;
                 }
@@ -1706,14 +1833,14 @@ public final class EscapeUtil {
          */
         @SafeVarargs
         public LookupTranslator(final CharSequence[]... lookup) throws NullPointerException, IndexOutOfBoundsException {
-            lookupMap = new HashMap<>();
+            final HashMap<String, String> map = lookup == null || lookup.length == 0 ? new HashMap<>(0) : HashMap.newHashMap(lookup.length);
             prefixSet = new BitSet();
             final BitSet suffixes = new BitSet();
             int _shortest = Integer.MAX_VALUE; // NOSONAR
             int _longest = 0; // NOSONAR
             if (lookup != null) {
                 for (final CharSequence[] seq : lookup) {
-                    lookupMap.put(seq[0].toString(), seq[1].toString());
+                    map.put(seq[0].toString(), seq[1].toString());
                     prefixSet.set(seq[0].charAt(0));
                     final int sz = seq[0].length();
                     suffixes.set(seq[0].charAt(sz - 1));
@@ -1733,11 +1860,11 @@ public final class EscapeUtil {
             if (_longest == 1) {
                 // Every key is one char long (all the escape tables): keep the keys sorted, with each replacement at the
                 // position of its key, so that translate finds a match by binary search instead of building a one-char
-                // String per escaped char just to probe lookupMap.
-                final char[] keys = new char[lookupMap.size()];
+                // String per escaped char just to probe lookupMap, and release lookupMap instead of pinning a dead table.
+                final char[] keys = new char[map.size()];
                 int count = 0;
 
-                for (final Map.Entry<String, String> entry : lookupMap.entrySet()) {
+                for (final Map.Entry<String, String> entry : map.entrySet()) {
                     if (entry.getKey().length() == 1 && entry.getValue() != null) {
                         keys[count++] = entry.getKey().charAt(0);
                     }
@@ -1748,16 +1875,19 @@ public final class EscapeUtil {
                 singleCharValues = new String[count];
 
                 for (int i = 0; i < count; i++) {
-                    singleCharValues[i] = lookupMap.get(String.valueOf(singleCharKeys[i]));
+                    singleCharValues[i] = map.get(String.valueOf(singleCharKeys[i]));
                 }
+
+                lookupMap = null;
             } else {
                 singleCharKeys = null;
                 singleCharValues = null;
+                lookupMap = map;
             }
         }
 
         /**
-         * {@inheritDoc}.
+         * {@inheritDoc}
          *
          * @param input the character sequence to translate
          * @param index the current index in the input sequence
@@ -1774,13 +1904,15 @@ public final class EscapeUtil {
             // check if translation exists for the input at position index
             if (prefixSet.get(first)) {
                 if (singleCharKeys != null) {
-                    // One-char keys only: the greedy loop below could only match the key equal to 'first'.
+                    // One-char keys only: no longer key exists, so a miss here is final.
                     final int keyIndex = Arrays.binarySearch(singleCharKeys, first);
 
                     if (keyIndex >= 0) {
                         out.write(singleCharValues[keyIndex]);
                         return 1; // one char, hence one code point
                     }
+
+                    return 0;
                 }
 
                 final int max = Math.min(longest, input.length() - index);
@@ -1862,13 +1994,16 @@ public final class EscapeUtil {
         private static final char CSV_DELIMITER = ',';
 
         /** The Constant CSV_QUOTE. */
-        private static final char CSV_QUOTE = '"';
+        static final char CSV_QUOTE = '"';
 
         /** The Constant CSV_QUOTE_STR. */
-        private static final String CSV_QUOTE_STR = N.stringOf(CSV_QUOTE);
+        static final String CSV_QUOTE_STR = "\"";
+
+        /** The Constant CSV_ESCAPED_QUOTE_STR. */
+        static final String CSV_ESCAPED_QUOTE_STR = "\"\"";
 
         /** The Constant CSV_SEARCH_CHARS. */
-        private static final char[] CSV_SEARCH_CHARS = { CSV_DELIMITER, CSV_QUOTE, CR, LF };
+        static final char[] CSV_SEARCH_CHARS = { CSV_DELIMITER, CSV_QUOTE, CR, LF };
 
         /**
          * Translates the entire input as a single CSV field, enclosing it in double quotes
@@ -1891,11 +2026,13 @@ public final class EscapeUtil {
                 throw new IllegalStateException("CsvEscaper should never reach the [1] index");
             }
 
-            if (Strings.containsNone(input.toString(), CSV_SEARCH_CHARS)) {
-                out.write(input.toString());
+            final String str = input.toString();
+
+            if (Strings.containsNone(str, CSV_SEARCH_CHARS)) {
+                out.write(str);
             } else {
                 out.write(CSV_QUOTE);
-                out.write(Strings.replaceAll(input.toString(), CSV_QUOTE_STR, CSV_QUOTE_STR + CSV_QUOTE_STR));
+                out.write(Strings.replaceAll(str, CSV_QUOTE_STR, CSV_ESCAPED_QUOTE_STR));
                 out.write(CSV_QUOTE);
             }
             return Character.codePointCount(input, 0, input.length());
@@ -1911,10 +2048,13 @@ public final class EscapeUtil {
     static class CsvUnescaper extends CharSequenceTranslator {
 
         /** The Constant CSV_QUOTE. */
-        private static final char CSV_QUOTE = '"';
+        static final char CSV_QUOTE = '"';
 
         /** The Constant CSV_QUOTE_STR. */
-        private static final String CSV_QUOTE_STR = N.stringOf(CSV_QUOTE);
+        static final String CSV_QUOTE_STR = "\"";
+
+        /** The Constant CSV_ESCAPED_QUOTE_STR. */
+        static final String CSV_ESCAPED_QUOTE_STR = "\"\"";
 
         /**
          * Translates the entire input as a single CSV field, stripping surrounding double quotes
@@ -1949,7 +2089,7 @@ public final class EscapeUtil {
             final String quoteless = input.subSequence(1, input.length() - 1).toString();
 
             // CSV permits optional quoting even when the field contains no delimiter or escape.
-            out.write(Strings.replaceAll(quoteless, CSV_QUOTE_STR + CSV_QUOTE_STR, CSV_QUOTE_STR));
+            out.write(Strings.replaceAll(quoteless, CSV_ESCAPED_QUOTE_STR, CSV_QUOTE_STR));
             return Character.codePointCount(input, 0, input.length());
         }
     }

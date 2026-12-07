@@ -252,4 +252,11 @@ public class MultimapTypeTest extends TestBase {
         final ListMultimap<String, Integer> m = (ListMultimap<String, Integer>) type.valueOf("{\"a\":[1,2]}");
         assertEquals(2, m.get("a").size());
     }
+
+    @Test
+    public void testRejectsImmutableConcreteValueCollectionTypes() {
+        assertThrows(IllegalArgumentException.class, () -> TypeFactory.getType("Multimap<String, Integer, ImmutableList<Integer>>"));
+        assertThrows(IllegalArgumentException.class, () -> TypeFactory.getType("Multimap<String, Integer, ImmutableSet<Integer>>"));
+        assertThrows(IllegalArgumentException.class, () -> TypeFactory.getType("Multimap<String, Integer, com.google.common.collect.ImmutableList<Integer>>"));
+    }
 }

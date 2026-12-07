@@ -321,4 +321,41 @@ public class BigIntegerSummaryStatisticsTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> new BigIntegerSummaryStatistics(1, BigInteger.ONE, null, BigInteger.ONE));
         assertThrows(IllegalArgumentException.class, () -> new BigIntegerSummaryStatistics(2, BigInteger.TEN, BigInteger.ONE, BigInteger.TEN));
     }
+
+    @Test
+    public void testCombineEdgeCasesAndSelfCombine() {
+        final BigIntegerSummaryStatistics empty1 = new BigIntegerSummaryStatistics();
+        final BigIntegerSummaryStatistics empty2 = new BigIntegerSummaryStatistics();
+        assertThrows(IllegalArgumentException.class, () -> empty1.combine(null));
+
+        empty1.combine(empty2);
+        assertEquals(0L, empty1.getCount());
+        assertEquals(BigInteger.ZERO, empty1.getSum());
+        assertNull(empty1.getMin());
+        assertNull(empty1.getMax());
+
+        final BigIntegerSummaryStatistics nonEmpty = new BigIntegerSummaryStatistics();
+        nonEmpty.accept(new BigInteger("15"));
+        empty1.combine(nonEmpty);
+        assertEquals(1L, empty1.getCount());
+        assertEquals(new BigInteger("15"), empty1.getSum());
+        assertEquals(new BigInteger("15"), empty1.getMin());
+        assertEquals(new BigInteger("15"), empty1.getMax());
+
+        empty1.combine(empty2);
+        assertEquals(1L, empty1.getCount());
+        assertEquals(new BigInteger("15"), empty1.getSum());
+
+        empty1.combine(empty1);
+        assertEquals(2L, empty1.getCount());
+        assertEquals(new BigInteger("30"), empty1.getSum());
+        assertEquals(new BigInteger("15"), empty1.getMin());
+        assertEquals(new BigInteger("15"), empty1.getMax());
+    }
+
+    @Test
+    public void testToStringEmptyState() {
+        final BigIntegerSummaryStatistics empty = new BigIntegerSummaryStatistics();
+        assertEquals("{min=null, max=null, count=0, sum=0, average=0}", empty.toString());
+    }
 }

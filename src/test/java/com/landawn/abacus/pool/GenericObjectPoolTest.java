@@ -11,23 +11,29 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InvalidObjectException;
 import java.io.NotSerializableException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.Serializable;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Date;
+import java.util.Deque;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
@@ -1589,5 +1595,423 @@ public class GenericObjectPoolTest extends TestBase {
         d.updateLastAccessTime();
         d.updateAccessCount();
         assertFalse(p.equals(d));
+    }
+
+    private static final class SerializablePoolable implements Poolable, Serializable {
+        private static final long serialVersionUID = 1L;
+        private final ActivityPrint activityPrint = new ActivityPrint(Long.MAX_VALUE, Long.MAX_VALUE);
+        private final long bytes;
+
+        SerializablePoolable(final long bytes) {
+            this.bytes = bytes;
+        }
+
+        long bytes() {
+            return bytes;
+        }
+
+        @Override
+        public ActivityPrint activityPrint() {
+            return activityPrint;
+        }
+
+        @Override
+        public void destroy(final Caller caller) {
+        }
+    }
+
+    private static void assertInvalidDeserializationWithField(final GenericObjectPool<?> target, final Class<?> owner, final String fieldName,
+            final Object badValue) throws Exception {
+        final Field field = owner.getDeclaredField(fieldName);
+        field.setAccessible(true);
+        final Object saved = field.get(target);
+        final byte[] bytes;
+        field.set(target, badValue);
+        try {
+            bytes = serialize(target);
+        } finally {
+            field.set(target, saved);
+        }
+        assertThrows(InvalidObjectException.class, () -> deserialize(bytes), owner.getSimpleName() + "." + fieldName + "=" + badValue);
+    }
+
+    @Test
+    public void testDeserializationRejectsInvalidBaseStateStructuralNullChargeAndMemoryCapInvariants() throws Exception {
+        final ObjectPool.MemoryMeasure<SerializablePoolable> measure = (ObjectPool.MemoryMeasure<SerializablePoolable> & Serializable) SerializablePoolable::bytes;
+
+        try (GenericObjectPool<SerializablePoolable> validPool = new GenericObjectPool<>(4, 0, EvictionPolicy.FIFO, false, 0.5f, 100, measure)) {
+            final SerializablePoolable first = new SerializablePoolable(10);
+            final SerializablePoolable second = new SerializablePoolable(20);
+            assertTrue(validPool.add(first));
+            assertTrue(validPool.add(second));
+
+            // Baseline valid round-trip succeeds.
+            final GenericObjectPool<SerializablePoolable> copy = deserialize(serialize(validPool));
+            try {
+                assertEquals(2, copy.size());
+                assertEquals(30, copy.stats().dataSize());
+            } finally {
+                copy.close();
+            }
+
+            // validateDeserializedBaseState() checks:
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "capacity", -1);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "evictDelayInMillis", -1L);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "maxMemorySize", -1L);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "balanceFactor", Float.NaN);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "balanceFactor", Float.POSITIVE_INFINITY);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "balanceFactor", Float.NEGATIVE_INFINITY);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "balanceFactor", 0f);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "balanceFactor", -0.1f);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "balanceFactor", 1.1f);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "evictionPolicy", null);
+            assertInvalidDeserializationWithField(validPool, GenericObjectPool.class, "memoryMeasure", null);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "putCount", null);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "hitCount", null);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "missCount", null);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "evictionCount", null);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "totalDataSize", null);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "putCount", new AtomicLong(-1));
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "hitCount", new AtomicLong(-1));
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "missCount", new AtomicLong(-1));
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "evictionCount", new AtomicLong(-1));
+
+            // restoreMemoryAccounting() structural checks:
+            assertInvalidDeserializationWithField(validPool, GenericObjectPool.class, "pool", null);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "capacity", 1);
+
+            // Null element in pool (LinkedList permits null and implements Deque + Serializable):
+            final Deque<SerializablePoolable> poolWithNull = new LinkedList<>();
+            poolWithNull.add(first);
+            poolWithNull.add(null);
+            assertInvalidDeserializationWithField(validPool, GenericObjectPool.class, "pool", poolWithNull);
+
+            // Null boxed charge inside Deque<Long> in memoryCharges:
+            final IdentityHashMap<SerializablePoolable, Deque<Long>> chargesWithNull = new IdentityHashMap<>();
+            final Deque<Long> nullChargeDeque = new LinkedList<>();
+            nullChargeDeque.add(null);
+            final Deque<Long> secondDeque = new ArrayDeque<>();
+            secondDeque.add(20L);
+            chargesWithNull.put(first, nullChargeDeque);
+            chargesWithNull.put(second, secondDeque);
+            assertInvalidDeserializationWithField(validPool, GenericObjectPool.class, "memoryCharges", chargesWithNull);
+
+            // Empty Deque<Long> in memoryCharges:
+            final IdentityHashMap<SerializablePoolable, Deque<Long>> chargesWithEmptyDeque = new IdentityHashMap<>();
+            chargesWithEmptyDeque.put(first, new ArrayDeque<>());
+            chargesWithEmptyDeque.put(second, secondDeque);
+            assertInvalidDeserializationWithField(validPool, GenericObjectPool.class, "memoryCharges", chargesWithEmptyDeque);
+
+            // C059: total serialized charges exceed positive maxMemorySize (30 > 25):
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "maxMemorySize", 25L);
+
+            // Tampered charges exceeding maxMemorySize (101 > 100):
+            final IdentityHashMap<SerializablePoolable, Deque<Long>> chargesExceedingCap = new IdentityHashMap<>();
+            final Deque<Long> oversizedDeque = new ArrayDeque<>();
+            oversizedDeque.add(81L);
+            chargesExceedingCap.put(first, oversizedDeque);
+            chargesExceedingCap.put(second, secondDeque);
+            assertInvalidDeserializationWithField(validPool, GenericObjectPool.class, "memoryCharges", chargesExceedingCap);
+
+            // Negative charge:
+            final IdentityHashMap<SerializablePoolable, Deque<Long>> negativeCharges = new IdentityHashMap<>();
+            final Deque<Long> negativeDeque = new ArrayDeque<>();
+            negativeDeque.add(-1L);
+            negativeCharges.put(first, negativeDeque);
+            negativeCharges.put(second, secondDeque);
+            assertInvalidDeserializationWithField(validPool, GenericObjectPool.class, "memoryCharges", negativeCharges);
+        }
+
+        // Total charge long overflow (when maxMemorySize == 0):
+        try (GenericObjectPool<SerializablePoolable> unlimitedMeasured = new GenericObjectPool<>(4, 0, EvictionPolicy.FIFO, false, 0.5f, 0, measure)) {
+            final SerializablePoolable first = new SerializablePoolable(10);
+            final SerializablePoolable second = new SerializablePoolable(20);
+            assertTrue(unlimitedMeasured.add(first));
+            assertTrue(unlimitedMeasured.add(second));
+
+            final IdentityHashMap<SerializablePoolable, Deque<Long>> overflowCharges = new IdentityHashMap<>();
+            final Deque<Long> maxDeque = new ArrayDeque<>();
+            maxDeque.add(Long.MAX_VALUE);
+            final Deque<Long> oneDeque = new ArrayDeque<>();
+            oneDeque.add(1L);
+            overflowCharges.put(first, maxDeque);
+            overflowCharges.put(second, oneDeque);
+            assertInvalidDeserializationWithField(unlimitedMeasured, GenericObjectPool.class, "memoryCharges", overflowCharges);
+        }
+
+        // Unmeasured pool containing non-empty memoryCharges:
+        try (GenericObjectPool<SerializablePoolable> unmeasured = new GenericObjectPool<>(4, 0, EvictionPolicy.FIFO, false, 0.5f)) {
+            final SerializablePoolable first = new SerializablePoolable(10);
+            assertTrue(unmeasured.add(first));
+            final IdentityHashMap<SerializablePoolable, Deque<Long>> spuriousCharges = new IdentityHashMap<>();
+            final Deque<Long> chargeDeque = new ArrayDeque<>();
+            chargeDeque.add(10L);
+            spuriousCharges.put(first, chargeDeque);
+            assertInvalidDeserializationWithField(unmeasured, GenericObjectPool.class, "memoryCharges", spuriousCharges);
+        }
+    }
+
+    @Test
+    public void testDeserializationRejectsNullChargeKeyOrNullChargeList() throws Exception {
+        final ObjectPool.MemoryMeasure<SerializablePoolable> measure = (ObjectPool.MemoryMeasure<SerializablePoolable> & Serializable) SerializablePoolable::bytes;
+
+        try (GenericObjectPool<SerializablePoolable> pool = new GenericObjectPool<>(4, 0, EvictionPolicy.FIFO, false, 0.5f, 100, measure)) {
+            final SerializablePoolable first = new SerializablePoolable(10);
+            final SerializablePoolable second = new SerializablePoolable(20);
+            assertTrue(pool.add(first));
+            assertTrue(pool.add(second));
+
+            final Deque<Long> firstCharge = new ArrayDeque<>(List.of(10L));
+            final Deque<Long> secondCharge = new ArrayDeque<>(List.of(20L));
+
+            final IdentityHashMap<SerializablePoolable, Deque<Long>> nullKey = new IdentityHashMap<>();
+            nullKey.put(null, firstCharge);
+            nullKey.put(second, secondCharge);
+            assertInvalidDeserializationWithField(pool, GenericObjectPool.class, "memoryCharges", nullKey);
+
+            final IdentityHashMap<SerializablePoolable, Deque<Long>> nullList = new IdentityHashMap<>();
+            nullList.put(first, null);
+            nullList.put(second, secondCharge);
+            assertInvalidDeserializationWithField(pool, GenericObjectPool.class, "memoryCharges", nullList);
+        }
+    }
+
+    // Fix: deserialization accepted hit and miss counts whose sum overflows, after which every stats() call threw.
+    @Test
+    public void testDeserializationRejectsOverflowingHitPlusMissCount() throws Exception {
+        try (GenericObjectPool<SerializablePoolable> pool = new GenericObjectPool<>(4, 0, EvictionPolicy.FIFO, false, 0.5f)) {
+            assertTrue(pool.add(new SerializablePoolable(1)));
+            final long savedHits = pool.hitCount.get();
+            final long savedMisses = pool.missCount.get();
+
+            pool.hitCount.set(Long.MAX_VALUE - 1);
+            pool.missCount.set(1);
+            final GenericObjectPool<SerializablePoolable> atLimit = deserialize(serialize(pool));
+            try {
+                assertEquals(Long.MAX_VALUE, atLimit.stats().getCount());
+            } finally {
+                atLimit.close();
+            }
+
+            pool.hitCount.set(Long.MAX_VALUE);
+            final byte[] overflowing;
+            try {
+                overflowing = serialize(pool);
+            } finally {
+                pool.hitCount.set(savedHits);
+                pool.missCount.set(savedMisses);
+            }
+            assertThrows(InvalidObjectException.class, () -> deserialize(overflowing));
+        }
+    }
+
+    @Test
+    public void testDeserializationRejectsClosedNonEmptyPool() throws Exception {
+        try (GenericObjectPool<SerializablePoolable> pool = new GenericObjectPool<>(4, 0, EvictionPolicy.FIFO, false, 0.5f)) {
+            assertTrue(pool.add(new SerializablePoolable(1)));
+            assertInvalidDeserializationWithField(pool, AbstractPool.class, "isClosed", true);
+        }
+    }
+
+    // With DEBUG logging, the destroy callback's log line reads activityPrint() too: it must not throw before destroy(). A
+    // poll() no longer destroys such an element (see below), so the element is destroyed through clear() here.
+    @Test
+    public void testDropsElementWhoseActivityPrintThrowsWithDebugLogging() throws Exception {
+        final String loggerName = AbstractPool.class.getName();
+        final org.apache.logging.log4j.Level previous = org.apache.logging.log4j.LogManager.getLogger(loggerName).getLevel();
+        org.apache.logging.log4j.core.config.Configurator.setLevel(loggerName, org.apache.logging.log4j.Level.DEBUG);
+
+        try {
+            assertTrue(AbstractPool.logger.isDebugEnabled(), "DEBUG logging could not be enabled for " + loggerName);
+
+            final RuntimeException boom = new IllegalStateException("activityPrint boom");
+            final boolean[] shouldFail = { false };
+            final Poolable.Caller[] destroyedBy = { null };
+            final Poolable faulty = new Poolable() {
+                private final ActivityPrint ap = new ActivityPrint(Long.MAX_VALUE, Long.MAX_VALUE);
+
+                @Override
+                public ActivityPrint activityPrint() {
+                    if (shouldFail[0]) {
+                        throw boom;
+                    }
+                    return ap;
+                }
+
+                @Override
+                public void destroy(final Caller caller) {
+                    destroyedBy[0] = caller;
+                }
+            };
+
+            try (GenericObjectPool<Poolable> p = new GenericObjectPool<>(4, 0, EvictionPolicy.FIFO, false, 0.5f, 100, e -> 25)) {
+                assertTrue(p.add(faulty));
+                shouldFail[0] = true;
+
+                p.clear();
+                assertNotNull(destroyedBy[0]);
+                assertEquals(0, p.size());
+                assertEquals(0, p.stats().dataSize());
+            }
+        } finally {
+            org.apache.logging.log4j.core.config.Configurator.setLevel(loggerName, previous);
+        }
+    }
+
+    // An element whose activityPrint() throws is removed (its memory charge released) and the failure is reported; it must
+    // not stay at the head of the pool, where every later poll/take would fail on it. It is not destroyed, as in r148: the
+    // pool cannot tell whether the same instance is still in use elsewhere.
+    @Test
+    public void testPollDropsElementWhoseActivityPrintThrows() throws Exception {
+        final RuntimeException boom = new IllegalStateException("activityPrint boom");
+
+        for (final boolean timed : new boolean[] { false, true }) {
+            final boolean[] shouldFail = { false };
+            final Poolable.Caller[] destroyedBy = { null };
+            final Poolable faulty = new Poolable() {
+                private final ActivityPrint ap = new ActivityPrint(Long.MAX_VALUE, Long.MAX_VALUE);
+
+                @Override
+                public ActivityPrint activityPrint() {
+                    if (shouldFail[0]) {
+                        throw boom;
+                    }
+                    return ap;
+                }
+
+                @Override
+                public void destroy(final Caller caller) {
+                    destroyedBy[0] = caller;
+                }
+            };
+            final TestPoolable healthy = new TestPoolable("healthy");
+
+            try (GenericObjectPool<Poolable> p = new GenericObjectPool<>(4, 0, EvictionPolicy.FIFO, false, 0.5f, 100, e -> 25)) {
+                assertTrue(p.add(healthy));
+                assertTrue(p.add(faulty)); // the head: polled first
+                shouldFail[0] = true;
+
+                if (timed) {
+                    assertSame(boom, assertThrows(IllegalStateException.class, () -> p.poll(10, TimeUnit.MILLISECONDS)));
+                } else {
+                    assertSame(boom, assertThrows(IllegalStateException.class, p::poll));
+                }
+
+                assertEquals(1, p.size(), "timed=" + timed);
+                assertEquals(25, p.stats().dataSize(), "timed=" + timed);
+                assertNull(destroyedBy[0], "timed=" + timed);
+
+                assertSame(healthy, timed ? p.poll(10, TimeUnit.MILLISECONDS) : p.poll());
+                assertEquals(0, p.size());
+                assertEquals(0, p.stats().dataSize());
+            }
+        }
+    }
+
+    @Test
+    public void testAddExpiredDuringMeasurementDoesNotVacateLiveEntries() throws Exception {
+        final TestPoolable resident = new TestPoolable("resident");
+        final TestPoolable expiring = new TestPoolable("expiring");
+        final ObjectPool.MemoryMeasure<TestPoolable> expiringMeasure = e -> {
+            if (e == expiring) {
+                e.activityPrint().setCreatedTime(Long.MIN_VALUE);
+            }
+            return 10;
+        };
+
+        try (GenericObjectPool<TestPoolable> p = new GenericObjectPool<>(1, 0, EvictionPolicy.FIFO, true, 1.0f, 100, expiringMeasure)) {
+            assertTrue(p.add(resident));
+            assertFalse(p.add(expiring));
+            assertFalse(p.add(expiring, 5, TimeUnit.MILLISECONDS));
+            assertEquals(1, p.size());
+            assertEquals(0, p.stats().evictionCount());
+            assertFalse(resident.isDestroyed());
+            assertSame(resident, p.poll());
+        }
+    }
+
+    @Test
+    public void testRemoveExpiredCleansAlreadyDetachedEntriesWhenMidScanThrows() {
+        final TestPoolable exp1 = new TestPoolable("exp1");
+        final TestPoolable exp2 = new TestPoolable("exp2");
+        final boolean[] failNow = { false };
+        final IllegalStateException boom = new IllegalStateException("activityPrint failed");
+        final Poolable faulty = new AbstractPoolable(10_000, 10_000) {
+            @Override
+            public ActivityPrint activityPrint() {
+                if (failNow[0]) {
+                    throw boom;
+                }
+                return super.activityPrint();
+            }
+
+            @Override
+            public void destroy(final Caller caller) {
+            }
+        };
+
+        try (GenericObjectPool<Poolable> p = new GenericObjectPool<>(4, 0, EvictionPolicy.FIFO, false, 0.5f, 100, e -> 10)) {
+            assertTrue(p.add(faulty));
+            assertTrue(p.add(exp1));
+            assertTrue(p.add(exp2));
+            exp1.activityPrint().setCreatedTime(Long.MIN_VALUE);
+            exp2.activityPrint().setCreatedTime(Long.MIN_VALUE);
+            failNow[0] = true;
+
+            assertSame(boom, assertThrows(IllegalStateException.class, p::removeExpired));
+            assertEquals(1, p.size());
+            assertEquals(10, p.stats().dataSize());
+            assertEquals(2, p.stats().evictionCount());
+            assertTrue(exp1.isDestroyed());
+            assertTrue(exp2.isDestroyed());
+        }
+    }
+
+    @Test
+    public void testDestroyNullDoesNotInflateEvictionCountAndClearLeavesTakeWaitersParked() throws Exception {
+        try (GenericObjectPool<TestPoolable> p = new GenericObjectPool<>(2, 0, EvictionPolicy.FIFO)) {
+            p.destroy(null, Poolable.Caller.EVICT);
+            assertEquals(0, p.stats().evictionCount());
+
+            final AtomicBoolean takeFinishedEarly = new AtomicBoolean(false);
+            final Thread taker = new Thread(() -> {
+                try {
+                    if (p.poll(300, TimeUnit.MILLISECONDS) != null) {
+                        takeFinishedEarly.set(true);
+                    }
+                } catch (final InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            taker.start();
+
+            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (System.nanoTime() < deadline) {
+                p.lock.lock();
+                try {
+                    if (p.lock.hasWaiters(p.notEmpty)) {
+                        break;
+                    }
+                } finally {
+                    p.lock.unlock();
+                }
+                Thread.sleep(5);
+            }
+
+            // clear() under the (reentrant) pool lock: a notEmpty signal would move the parked taker off the condition
+            // queue, and it cannot re-park until the lock is released, so hasWaiters tells whether clear() signalled.
+            p.lock.lock();
+            try {
+                assertTrue(p.lock.hasWaiters(p.notEmpty), "the taker never parked on notEmpty");
+                p.clear();
+                assertTrue(p.lock.hasWaiters(p.notEmpty), "clear() signalled notEmpty");
+            } finally {
+                p.lock.unlock();
+            }
+
+            taker.join(2_000);
+            assertFalse(taker.isAlive());
+            assertFalse(takeFinishedEarly.get());
+        }
     }
 }

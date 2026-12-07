@@ -55,7 +55,8 @@ import java.lang.annotation.Target;
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * class User {
+ * @Data
+ * public class User {
  *     private Long id;
  *     private String username;
  *     private String email;

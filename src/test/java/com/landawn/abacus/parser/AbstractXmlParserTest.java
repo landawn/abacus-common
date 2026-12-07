@@ -257,4 +257,162 @@ public abstract class AbstractXmlParserTest extends AbstractParserTest {
             }
         }
     }
+
+    public enum CodedEnumForXmlType {
+        LOW(10), HIGH(20);
+
+        private final int code;
+
+        CodedEnumForXmlType(final int code) {
+            this.code = code;
+        }
+
+        public int code() {
+            return code;
+        }
+    }
+
+    public static class OwnerGenericType<T> {
+        public class PlainInner {
+        }
+
+        public class ParamInner<U> {
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test
+    public void testResolveTypeAttributeAcceptsEnumCodeParameter() {
+        final AbstractXmlParser enumResolver = new XmlParserImpl(XmlParserType.StAX, null, null, java.util.Set.of(CodedEnumForXmlType.class));
+        final String enumName = CodedEnumForXmlType.class.getCanonicalName();
+
+        final Type<CodedEnumForXmlType> codeType = (Type<CodedEnumForXmlType>) enumResolver.resolveTypeAttribute(enumName + "(CODE)");
+        org.junit.jupiter.api.Assertions.assertNotNull(codeType);
+        assertSame(CodedEnumForXmlType.class, codeType.javaType());
+        assertEquals(CodedEnumForXmlType.HIGH, codeType.valueOf("20"));
+        assertEquals("LOW", codeType.stringOf(CodedEnumForXmlType.LOW));
+        final com.landawn.abacus.util.BufferedJsonWriter codeWriter = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            codeType.serializeTo(codeWriter, CodedEnumForXmlType.LOW, null);
+            assertEquals("10", codeWriter.toString());
+        } catch (final java.io.IOException e) {
+            throw new RuntimeException(e);
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(codeWriter);
+        }
+
+        final Type<?> nameType = enumResolver.resolveTypeAttribute(enumName + "(NAME)");
+        org.junit.jupiter.api.Assertions.assertNotNull(nameType);
+        assertSame(CodedEnumForXmlType.class, nameType.javaType());
+
+        final Type<?> ordinalType = enumResolver.resolveTypeAttribute(enumName + "(ORDINAL)");
+        org.junit.jupiter.api.Assertions.assertNotNull(ordinalType);
+        assertSame(CodedEnumForXmlType.class, ordinalType.javaType());
+
+        assertNull(enumResolver.resolveTypeAttribute(enumName + "(INVALID)"));
+        assertNull(enumResolver.resolveTypeAttribute("String(CODE)"));
+    }
+
+    @Test
+    public void testElementOverrideSupportsLocalCollectionSubclass() {
+        class LocalCollection<E> extends ArrayList<E> {
+            private static final long serialVersionUID = 1L;
+        }
+
+        assertNull(LocalCollection.class.getCanonicalName());
+        final Type<?> overridden = AbstractXmlParser.elementOverride(java.util.Map.class, Type.of(LocalCollection.class), Type.of(String.class));
+        org.junit.jupiter.api.Assertions.assertNotNull(overridden);
+        assertSame(LocalCollection.class, overridden.javaType());
+        assertSame(String.class, overridden.elementType().javaType());
+    }
+
+    @Test
+    public void testResolveTypeAttributeOwnerGenericNormalizationAndAstBudget() {
+        final AbstractXmlParser ownerResolver = new XmlParserImpl(XmlParserType.StAX, null, null,
+                java.util.Set.of(OwnerGenericType.class, OwnerGenericType.PlainInner.class, OwnerGenericType.ParamInner.class));
+        final String ownerName = OwnerGenericType.class.getCanonicalName();
+
+        final Type<?> plainInner = ownerResolver.resolveTypeAttribute(ownerName + "< String >.PlainInner");
+        org.junit.jupiter.api.Assertions.assertNotNull(plainInner);
+        assertSame(OwnerGenericType.PlainInner.class, plainInner.javaType());
+
+        final Type<?> paramInner = ownerResolver.resolveTypeAttribute(ownerName + "< String >.ParamInner< Integer >");
+        org.junit.jupiter.api.Assertions.assertNotNull(paramInner);
+        assertSame(OwnerGenericType.ParamInner.class, paramInner.javaType());
+
+        // Unapproved type argument inside owner generic clause must still be rejected.
+        assertNull(ownerResolver.resolveTypeAttribute(ownerName + "<" + PersonType.class.getCanonicalName() + ">.PlainInner"));
+
+        // Chained owner generic clauses exceeding MAX_XML_TYPE_AST_NODES (32) must be rejected in linear time.
+        final StringBuilder deepOwner = new StringBuilder(ownerName).append("<String>");
+        for (int i = 0; i < 20; i++) {
+            deepOwner.append(".ParamInner<String>");
+        }
+        assertNull(ownerResolver.resolveTypeAttribute(deepOwner.toString()));
+    }
+
+    @Test
+    public void testResolveTypeAttributeArraySuffixValidationAndDimensionCap() {
+        // Whitespace inside or immediately before "[]" brackets and bare "[]" must be rejected.
+        assertNull(resolver.resolveTypeAttribute("String[ ]"));
+        assertNull(resolver.resolveTypeAttribute("String []"));
+        assertNull(resolver.resolveTypeAttribute("[]"));
+        assertNull(resolver.resolveTypeAttribute("   []"));
+        assertNull(resolver.resolveTypeAttribute("List<String[ ]>"));
+        assertNull(resolver.resolveTypeAttribute("List<String []>"));
+
+        // Contiguous "[]" suffixes up to MAX_XML_TYPE_ARRAY_DIMENSIONS (16) resolve; >16 are rejected.
+        final Type<?> maxDim = resolver.resolveTypeAttribute("String" + "[]".repeat(16));
+        org.junit.jupiter.api.Assertions.assertNotNull(maxDim);
+        Class<?> cls = maxDim.javaType();
+        int dims = 0;
+        while (cls.isArray()) {
+            dims++;
+            cls = cls.getComponentType();
+        }
+        assertEquals(16, dims);
+        assertSame(String.class, cls);
+
+        assertNull(resolver.resolveTypeAttribute("String" + "[]".repeat(17)));
+    }
+
+    @Test
+    public void testNormalizeAndValidateXmlTypeAttribute_rejectsEmptyParentheses() {
+        assertNull(resolver.resolveTypeAttribute("String()"));
+        assertNull(resolver.resolveTypeAttribute("List<String>()"));
+        assertNull(resolver.resolveTypeAttribute("Integer( )"));
+        assertThrows(ParsingException.class, () -> resolver.resolvePresentTypeAttribute("String()"));
+    }
+
+    @Test
+    public void testCompactJsonConfigForwardsUnmatchedAndIgnoredProps() {
+        final XmlDeserConfig xdc = XmlDeserConfig.create().setIgnoreUnmatchedProperty(false).setIgnoredPropNames(PersonType.class, java.util.Set.of("name"));
+        final JsonDeserConfig jdc = AbstractXmlParser.compactJsonConfig(xdc);
+        org.junit.jupiter.api.Assertions.assertFalse(jdc.isIgnoreUnmatchedProperty());
+        assertEquals(java.util.Set.of("name"), jdc.getIgnoredPropNames(PersonType.class));
+    }
+
+    @Test
+    public void testScalarOverridesHandlesNullKey() {
+        final XmlDeserConfig xdc = XmlDeserConfig.create().setValueType("a", Integer.class);
+        final var fn = AbstractXmlParser.scalarOverrides(xdc);
+        org.junit.jupiter.api.Assertions.assertNotNull(fn);
+        assertNull(fn.apply(null));
+        assertEquals(Type.of(Integer.class), fn.apply("a"));
+    }
+
+    @Test
+    public void testWriteXmlScalarUnwrapsHolderAndValidatesMutableChar() {
+        final XmlParser stax = ParserFactory.createXmlParser();
+        final com.landawn.abacus.util.Holder<String> badHolder = com.landawn.abacus.util.Holder.of("bad\u0001char");
+        assertThrows(ParsingException.class, () -> stax.serialize(badHolder));
+
+        final com.landawn.abacus.util.MutableChar badChar = com.landawn.abacus.util.MutableChar.of('\u0001');
+        assertThrows(ParsingException.class, () -> stax.serialize(badChar));
+
+        // Self-referential Holder cycle must not StackOverflowError.
+        final com.landawn.abacus.util.Holder<Object> cyclicHolder = new com.landawn.abacus.util.Holder<>();
+        cyclicHolder.setValue(cyclicHolder);
+        assertThrows(ParsingException.class, () -> stax.serialize(cyclicHolder));
+    }
 }

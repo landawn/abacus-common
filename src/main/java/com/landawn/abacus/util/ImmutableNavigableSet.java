@@ -14,9 +14,7 @@
 
 package com.landawn.abacus.util;
 
-import java.util.Arrays;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.NavigableSet;
 import java.util.Set;
 import java.util.SortedSet;
@@ -134,7 +132,9 @@ public final class ImmutableNavigableSet<E> extends ImmutableSortedSet<E> implem
      * @see #of(Comparable, Comparable)
      */
     public static <E extends Comparable<? super E>> ImmutableNavigableSet<E> of(final E e1) throws NullPointerException, ClassCastException {
-        return new ImmutableNavigableSet<>(new TreeSet<>(Collections.singletonList(e1)), true);
+        final NavigableSet<E> set = new TreeSet<>();
+        set.add(e1);
+        return new ImmutableNavigableSet<>(set, true);
     }
 
     /**
@@ -156,7 +156,10 @@ public final class ImmutableNavigableSet<E> extends ImmutableSortedSet<E> implem
      * @throws ClassCastException if the elements are not mutually comparable
      */
     public static <E extends Comparable<? super E>> ImmutableNavigableSet<E> of(final E e1, final E e2) throws NullPointerException, ClassCastException {
-        return new ImmutableNavigableSet<>(new TreeSet<>(Arrays.asList(e1, e2)), true);
+        final NavigableSet<E> set = new TreeSet<>();
+        set.add(e1);
+        set.add(e2);
+        return new ImmutableNavigableSet<>(set, true);
     }
 
     /**
@@ -182,7 +185,11 @@ public final class ImmutableNavigableSet<E> extends ImmutableSortedSet<E> implem
      */
     public static <E extends Comparable<? super E>> ImmutableNavigableSet<E> of(final E e1, final E e2, final E e3)
             throws NullPointerException, ClassCastException {
-        return new ImmutableNavigableSet<>(new TreeSet<>(Arrays.asList(e1, e2, e3)), true);
+        final NavigableSet<E> set = new TreeSet<>();
+        set.add(e1);
+        set.add(e2);
+        set.add(e3);
+        return new ImmutableNavigableSet<>(set, true);
     }
 
     /**
@@ -209,7 +216,12 @@ public final class ImmutableNavigableSet<E> extends ImmutableSortedSet<E> implem
      */
     public static <E extends Comparable<? super E>> ImmutableNavigableSet<E> of(final E e1, final E e2, final E e3, final E e4)
             throws NullPointerException, ClassCastException {
-        return new ImmutableNavigableSet<>(new TreeSet<>(Arrays.asList(e1, e2, e3, e4)), true);
+        final NavigableSet<E> set = new TreeSet<>();
+        set.add(e1);
+        set.add(e2);
+        set.add(e3);
+        set.add(e4);
+        return new ImmutableNavigableSet<>(set, true);
     }
 
     /**
@@ -237,7 +249,13 @@ public final class ImmutableNavigableSet<E> extends ImmutableSortedSet<E> implem
      */
     public static <E extends Comparable<? super E>> ImmutableNavigableSet<E> of(final E e1, final E e2, final E e3, final E e4, final E e5)
             throws NullPointerException, ClassCastException {
-        return new ImmutableNavigableSet<>(new TreeSet<>(Arrays.asList(e1, e2, e3, e4, e5)), true);
+        final NavigableSet<E> set = new TreeSet<>();
+        set.add(e1);
+        set.add(e2);
+        set.add(e3);
+        set.add(e4);
+        set.add(e5);
+        return new ImmutableNavigableSet<>(set, true);
     }
 
     /**
@@ -266,7 +284,14 @@ public final class ImmutableNavigableSet<E> extends ImmutableSortedSet<E> implem
      */
     public static <E extends Comparable<? super E>> ImmutableNavigableSet<E> of(final E e1, final E e2, final E e3, final E e4, final E e5, final E e6)
             throws NullPointerException, ClassCastException {
-        return new ImmutableNavigableSet<>(new TreeSet<>(Arrays.asList(e1, e2, e3, e4, e5, e6)), true);
+        final NavigableSet<E> set = new TreeSet<>();
+        set.add(e1);
+        set.add(e2);
+        set.add(e3);
+        set.add(e4);
+        set.add(e5);
+        set.add(e6);
+        return new ImmutableNavigableSet<>(set, true);
     }
 
     /**
@@ -296,7 +321,15 @@ public final class ImmutableNavigableSet<E> extends ImmutableSortedSet<E> implem
      */
     public static <E extends Comparable<? super E>> ImmutableNavigableSet<E> of(final E e1, final E e2, final E e3, final E e4, final E e5, final E e6,
             final E e7) throws NullPointerException, ClassCastException {
-        return new ImmutableNavigableSet<>(new TreeSet<>(Arrays.asList(e1, e2, e3, e4, e5, e6, e7)), true);
+        final NavigableSet<E> set = new TreeSet<>();
+        set.add(e1);
+        set.add(e2);
+        set.add(e3);
+        set.add(e4);
+        set.add(e5);
+        set.add(e6);
+        set.add(e7);
+        return new ImmutableNavigableSet<>(set, true);
     }
 
     /**
@@ -327,7 +360,16 @@ public final class ImmutableNavigableSet<E> extends ImmutableSortedSet<E> implem
      */
     public static <E extends Comparable<? super E>> ImmutableNavigableSet<E> of(final E e1, final E e2, final E e3, final E e4, final E e5, final E e6,
             final E e7, final E e8) throws NullPointerException, ClassCastException {
-        return new ImmutableNavigableSet<>(new TreeSet<>(Arrays.asList(e1, e2, e3, e4, e5, e6, e7, e8)), true);
+        final NavigableSet<E> set = new TreeSet<>();
+        set.add(e1);
+        set.add(e2);
+        set.add(e3);
+        set.add(e4);
+        set.add(e5);
+        set.add(e6);
+        set.add(e7);
+        set.add(e8);
+        return new ImmutableNavigableSet<>(set, true);
     }
 
     /**
@@ -359,7 +401,17 @@ public final class ImmutableNavigableSet<E> extends ImmutableSortedSet<E> implem
      */
     public static <E extends Comparable<? super E>> ImmutableNavigableSet<E> of(final E e1, final E e2, final E e3, final E e4, final E e5, final E e6,
             final E e7, final E e8, final E e9) throws NullPointerException, ClassCastException {
-        return new ImmutableNavigableSet<>(new TreeSet<>(Arrays.asList(e1, e2, e3, e4, e5, e6, e7, e8, e9)), true);
+        final NavigableSet<E> set = new TreeSet<>();
+        set.add(e1);
+        set.add(e2);
+        set.add(e3);
+        set.add(e4);
+        set.add(e5);
+        set.add(e6);
+        set.add(e7);
+        set.add(e8);
+        set.add(e9);
+        return new ImmutableNavigableSet<>(set, true);
     }
 
     /**
@@ -392,7 +444,18 @@ public final class ImmutableNavigableSet<E> extends ImmutableSortedSet<E> implem
      */
     public static <E extends Comparable<? super E>> ImmutableNavigableSet<E> of(final E e1, final E e2, final E e3, final E e4, final E e5, final E e6,
             final E e7, final E e8, final E e9, final E e10) throws NullPointerException, ClassCastException {
-        return new ImmutableNavigableSet<>(new TreeSet<>(Arrays.asList(e1, e2, e3, e4, e5, e6, e7, e8, e9, e10)), true);
+        final NavigableSet<E> set = new TreeSet<>();
+        set.add(e1);
+        set.add(e2);
+        set.add(e3);
+        set.add(e4);
+        set.add(e5);
+        set.add(e6);
+        set.add(e7);
+        set.add(e8);
+        set.add(e9);
+        set.add(e10);
+        return new ImmutableNavigableSet<>(set, true);
     }
 
     /**
@@ -466,7 +529,17 @@ public final class ImmutableNavigableSet<E> extends ImmutableSortedSet<E> implem
      * @see #copyOf(Collection)
      */
     public static <E> ImmutableNavigableSet<E> copyOf(final E[] a) throws NullPointerException, ClassCastException {
-        return N.isEmpty(a) ? empty() : new ImmutableNavigableSet<>(new TreeSet<>(Arrays.asList(a)), true);
+        if (N.isEmpty(a)) {
+            return empty();
+        }
+
+        final NavigableSet<E> set = new TreeSet<>();
+
+        for (final E e : a) {
+            set.add(e);
+        }
+
+        return new ImmutableNavigableSet<>(set, true);
     }
 
     /**
@@ -501,8 +574,8 @@ public final class ImmutableNavigableSet<E> extends ImmutableSortedSet<E> implem
      * @param c the collection whose elements are to be placed into this set
      * @return an {@code ImmutableNavigableSet} containing the elements of the specified collection, or the same instance
      *         if it is already an {@code ImmutableNavigableSet} that owns its backing storage. The comparator of a
-     *         {@code SortedSet} source is retained even when the source is empty; a {@code null} or empty
-     *         non-sorted source returns the shared empty instance.
+     *         {@code SortedSet} source is retained even when the source is empty; a {@code null} source, an empty
+     *         non-sorted source, or an empty natural-order {@code SortedSet} returns the shared empty instance.
      * @throws NullPointerException if the collection contains a {@code null} element and natural ordering is used
      * @throws ClassCastException if the elements are not mutually comparable (when the source collection is not a {@code SortedSet})
      * @see #wrap(NavigableSet)
@@ -511,7 +584,7 @@ public final class ImmutableNavigableSet<E> extends ImmutableSortedSet<E> implem
         if (c instanceof ImmutableNavigableSet && ((ImmutableNavigableSet<E>) c).ownsBacking) {
             return (ImmutableNavigableSet<E>) c;
         } else if (c instanceof SortedSet sortedSet) {
-            return new ImmutableNavigableSet<>(new TreeSet<>(sortedSet), true);
+            return sortedSet.isEmpty() && sortedSet.comparator() == null ? empty() : new ImmutableNavigableSet<>(new TreeSet<>(sortedSet), true);
         } else if (N.isEmpty(c)) {
             return empty();
         } else {

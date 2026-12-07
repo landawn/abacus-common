@@ -1139,6 +1139,58 @@ public class HttpUtilTest extends TestBase {
         assertEquals("Test exception", ex.getSuppressed()[0].getMessage());
     }
 
+    // A stream whose first read fails with a LinkageError: the GZIP decoder reads its header while it is being
+    // constructed, so wrapInputStream fails with an Error (as it does when an optional codec jar is absent)
+    // instead of the UncheckedIOException a malformed body produces.
+    private static final class LinkageErrorInputStream extends InputStream {
+        final NoClassDefFoundError error = new NoClassDefFoundError("simulated missing codec class");
+        volatile boolean closed;
+
+        @Override
+        public int read() {
+            throw error;
+        }
+
+        @Override
+        public int read(final byte[] b, final int off, final int len) {
+            throw error;
+        }
+
+        @Override
+        public void close() {
+            closed = true;
+        }
+    }
+
+    @Test
+    public void testGetInputStreamClosesRawStreamWhenWrapThrowsError() throws IOException {
+        final MockHttpURLConnection connection = new MockHttpURLConnection();
+        final LinkageErrorInputStream raw = new LinkageErrorInputStream();
+        connection.setInputStream(raw);
+
+        final LinkageError thrown = assertThrows(LinkageError.class, () -> HttpUtil.getInputStream(connection, ContentFormat.JSON_GZIP));
+
+        assertSame(raw.error, thrown, "the Error must propagate unchanged");
+        assertTrue(raw.closed, "the successfully opened raw stream must be closed when building the decoder fails with an Error");
+        assertEquals(0, thrown.getSuppressed().length);
+    }
+
+    @Test
+    public void testGetInputStreamClosesErrorStreamWhenWrapThrowsError() throws IOException {
+        final MockHttpURLConnection connection = new MockHttpURLConnection();
+        connection.setThrowOnGetInputStream(true);
+        final LinkageErrorInputStream errorStream = new LinkageErrorInputStream();
+        connection.setErrorStream(errorStream);
+
+        final LinkageError thrown = assertThrows(LinkageError.class, () -> HttpUtil.getInputStream(connection, ContentFormat.JSON_GZIP));
+
+        assertSame(errorStream.error, thrown, "the Error must propagate unchanged");
+        assertTrue(errorStream.closed, "the error stream must be closed when building its decoder fails with an Error");
+        assertEquals(1, thrown.getSuppressed().length, "the original IOException must travel as a suppressed exception");
+        assertTrue(thrown.getSuppressed()[0] instanceof IOException, String.valueOf(thrown.getSuppressed()[0]));
+        assertEquals("Test exception", thrown.getSuppressed()[0].getMessage());
+    }
+
     @Test
     public void testGetInputStreamWithNoneReturnsRawStreamUnchangedAndOpen() throws IOException {
         final MockHttpURLConnection connection = new MockHttpURLConnection();
@@ -1475,5 +1527,71 @@ public class HttpUtilTest extends TestBase {
         final List<Object> list = new ArrayList<>();
         list.add(wrapped.hashCode());
         assertEquals("x".hashCode(), list.get(0));
+    }
+
+    @Test
+    public void testGetCharsetRespectsQuotedSemicolonsAndLeadingEquals() {
+        assertEquals(StandardCharsets.ISO_8859_1, HttpUtil.getCharset("text/plain; boundary=\"a;charset=UTF-16\"; charset=ISO-8859-1"));
+        assertEquals(HttpUtil.DEFAULT_CHARSET, HttpUtil.getCharset("=charset=ISO-8859-1"));
+    }
+
+    @Test
+    public void testHttpDateParseRejectsOutOfRangeCalendarFields() {
+        // Out-of-range dates rejected by STANDARD_DATE_FORMAT must not silently roll over in browser-compatible fallbacks.
+        assertNull(HttpUtil.HttpDate.parse("Mon, 32 Jan 2020 00:00:00 GMT"));
+        assertNull(HttpUtil.HttpDate.parse("Sun, 30 Feb 2020 00:00:00 GMT"));
+        assertNull(HttpUtil.HttpDate.parse("Wed, 21 Oct 2015 25:00:00 GMT"));
+        assertNull(HttpUtil.HttpDate.parse("Sunday, 32-Nov-94 08:49:37 GMT"));
+        assertNull(HttpUtil.HttpDate.parse("Sun Feb 30 08:49:37 1994"));
+        assertNull(HttpUtil.HttpDate.parse("Mon, 32-Jan-2020 00:00:00 GMT"));
+        assertNull(HttpUtil.HttpDate.parse("Mon, 15-13-2020 00:00:00 GMT"));
+
+        // Valid dates in browser-compatible formats still parse normally.
+        assertNotNull(HttpUtil.HttpDate.parse("Wed, 21 Oct 2015 07:28:00 UTC"));
+        assertNotNull(HttpUtil.HttpDate.parse("Sunday, 06-Nov-94 08:49:37 GMT"));
+        assertNotNull(HttpUtil.HttpDate.parse("Sun Nov  6 08:49:37 1994"));
+    }
+
+    // Servers often send a day-of-week name that does not match the date. The non-lenient fallbacks must still accept such a
+    // value (the date fields decide), while out-of-range fields stay rejected.
+    @Test
+    public void testHttpDateParseAcceptsMismatchedWeekdayButStillRejectsInvalidDates() {
+        final java.util.Date expected = HttpUtil.HttpDate.parse("Sun, 06 Nov 1994 08:49:37 GMT");
+        assertNotNull(expected);
+
+        // 6 Nov 1994 was a Sunday.
+        assertEquals(expected, HttpUtil.HttpDate.parse("Mon, 06 Nov 1994 08:49:37 GMT"));
+        assertEquals(expected, HttpUtil.HttpDate.parse("Monday, 06-Nov-94 08:49:37 GMT"));
+        assertEquals(expected, HttpUtil.HttpDate.parse("Mon Nov  6 08:49:37 1994"));
+        assertEquals(expected, HttpUtil.HttpDate.parse("mon, 06 Nov 1994 08:49:37 GMT"));
+
+        assertNull(HttpUtil.HttpDate.parse("Mon, 30 Feb 2020 00:00:00 GMT"));
+        assertNull(HttpUtil.HttpDate.parse("Mon, 06 Nov 1994 25:49:37 GMT"));
+        assertNull(HttpUtil.HttpDate.parse("Monday, 32-Nov-94 08:49:37 GMT"));
+        assertNull(HttpUtil.HttpDate.parse("Xyz, 06 Nov 1994 08:49:37 GMT"));
+    }
+
+    @Test
+    public void testHttpDateParseTwoDigitYearAndStrictWeekdaySeparators() {
+        final java.util.Date expected1994 = HttpUtil.HttpDate.parse("Sun, 06 Nov 1994 08:49:37 GMT");
+        final java.util.Date expected2025 = HttpUtil.HttpDate.parse("Tue, 21 Oct 2025 07:28:00 GMT");
+        assertNotNull(expected1994);
+        assertNotNull(expected2025);
+
+        // Two-digit years must be parsed as 19xx/20xx, not 0094/0025 AD via early weekday-stripped fallback or yyyy.
+        assertEquals(expected1994, HttpUtil.HttpDate.parse("Sun, 06 Nov 94 08:49:37 GMT"));
+        assertEquals(expected1994, HttpUtil.HttpDate.parse("Mon, 06 Nov 94 08:49:37 GMT"));
+        assertEquals(expected1994, HttpUtil.HttpDate.parse("Thu, 06 Nov 94 08:49:37 GMT"));
+        assertEquals(expected2025, HttpUtil.HttpDate.parse("Tue, 21 Oct 25 07:28:00 GMT"));
+        assertEquals(expected2025, HttpUtil.HttpDate.parse("Wed, 21 Oct 25 07:28:00 GMT"));
+
+        // A missing separator or a repeated comma after the weekday is rejected.
+        assertNull(HttpUtil.HttpDate.parse("Mon06 Nov 1994 08:49:37 GMT"));
+        assertNull(HttpUtil.HttpDate.parse("Mon,,,06 Nov 1994 08:49:37 GMT"));
+        assertNull(HttpUtil.HttpDate.parse("Mon,, 06 Nov 1994 08:49:37 GMT"));
+        // One comma with any spacing is accepted, as in r148 (the weekday name itself is not validated).
+        assertEquals(expected1994, HttpUtil.HttpDate.parse("Sun,06 Nov 1994 08:49:37 GMT"));
+        assertEquals(expected1994, HttpUtil.HttpDate.parse("Mon,06 Nov 1994 08:49:37 GMT"));
+        assertEquals(expected1994, HttpUtil.HttpDate.parse("Sun,  06 Nov 1994 08:49:37 GMT"));
     }
 }

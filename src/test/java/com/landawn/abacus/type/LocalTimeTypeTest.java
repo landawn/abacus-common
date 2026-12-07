@@ -460,4 +460,13 @@ public class LocalTimeTypeTest extends TestBase {
         }
     }
     // ---- deep review 2026-11-02b G017 end ----
+
+    @Test
+    public void testValueOfCharArrayBoundsValidation() {
+        final char[] chars = "10:30:45".toCharArray();
+        assertThrows(IndexOutOfBoundsException.class, () -> localTimeType.valueOf(chars, -1, 8));
+        assertThrows(IndexOutOfBoundsException.class, () -> localTimeType.valueOf(chars, 0, -1));
+        assertThrows(IndexOutOfBoundsException.class, () -> localTimeType.valueOf(chars, 4, 8));
+        assertThrows(IndexOutOfBoundsException.class, () -> localTimeType.valueOf(chars, 2, Integer.MAX_VALUE));
+    }
 }

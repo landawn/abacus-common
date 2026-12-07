@@ -253,4 +253,24 @@ public class PrimitiveByteListTypeTest extends TestBase {
         org.junit.jupiter.api.Assertions.assertTrue(type.valueOf("[ ]").isEmpty());
     }
 
+    @Test
+    public void testAppendToFastPathTargets() throws IOException {
+        final ByteList list = ByteList.of((byte) 1, (byte) -2, (byte) 3);
+        final StringBuilder sb = new StringBuilder();
+        type.appendTo(sb, list);
+        assertEquals("[1, -2, 3]", sb.toString());
+
+        final StringBuffer sbuf = new StringBuffer();
+        type.appendTo(sbuf, list);
+        assertEquals("[1, -2, 3]", sbuf.toString());
+
+        final com.landawn.abacus.util.BufferedJsonWriter bw = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            type.appendTo(bw, list);
+            assertEquals("[1, -2, 3]", bw.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(bw);
+        }
+    }
+
 }

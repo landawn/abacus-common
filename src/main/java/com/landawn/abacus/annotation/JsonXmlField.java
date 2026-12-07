@@ -67,8 +67,8 @@ import com.landawn.abacus.util.EnumType;
 public @interface JsonXmlField {
 
     /**
-     * Specifies the field name to use in JSON/XML serialization.
-     * If not specified (empty string), the Java field name is used.
+     * Specifies the field name to use in JSON/XML serialization and deserialization.
+     * If not specified (empty string), the Java field name (transformed by any active {@link com.landawn.abacus.util.NamingPolicy}) is used.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -76,7 +76,7 @@ public @interface JsonXmlField {
      * private Long id;  // maps to "user_id" instead of "id"
      * }</pre>
      *
-     * @return the field name for serialization, or an empty string for the default Java field name
+     * @return the field name for serialization and deserialization, or an empty string to use the default (naming-policy-adjusted) Java field name
      */
     String name() default "";
 
@@ -111,12 +111,13 @@ public @interface JsonXmlField {
 
     /**
      * Specifies the date format pattern for date/time field serialization and deserialization.
-     * Legacy {@link java.util.Date}, {@link java.util.Calendar}, and {@code java.sql} date/time
-     * fields use {@link java.text.SimpleDateFormat} pattern syntax. {@code java.time.LocalDateTime},
-     * {@code LocalDate}, {@code LocalTime}, and {@code ZonedDateTime} fields use
-     * {@link java.time.format.DateTimeFormatter} pattern syntax. When Joda-Time is present,
+     * Legacy {@link java.util.Date}, {@link java.util.Calendar}, and {@link java.sql.Timestamp}
+     * fields use {@link java.text.SimpleDateFormat} pattern syntax, while {@link java.sql.Date},
+     * {@link java.sql.Time}, {@code java.time.LocalDateTime}, {@code LocalDate}, {@code LocalTime},
+     * and {@code ZonedDateTime} fields use {@link java.time.format.DateTimeFormatter} pattern syntax.
+     * When Joda-Time is present,
      * {@code DateTime} and {@code MutableDateTime} fields use its {@code DateTimeFormat} syntax.
-     * {@code java.time.Instant} is not supported by this format option.
+     * {@code java.time.Instant} and {@code java.time.OffsetDateTime} are not supported by this format option.
      * Formatted text uses normal string escaping when JSON string quotation is enabled,
      * including literal quotation marks, backslashes and control characters in the pattern.
      *
@@ -139,7 +140,7 @@ public @interface JsonXmlField {
     String dateFormat() default "";
 
     /**
-     * Specifies the time zone for date/time field serialization.
+     * Specifies the time zone for date/time field serialization and deserialization.
      *
      * <p>The ID is trimmed and resolved with {@link java.util.TimeZone#getTimeZone(String)} when the bean
      * is first introspected. <b>An unrecognised ID (a typo such as {@code "America/New York"} or
@@ -159,8 +160,8 @@ public @interface JsonXmlField {
     String timeZone() default "";
 
     /**
-     * Specifies the number format pattern for numeric field serialization.
-     * Uses {@link DecimalFormat} pattern syntax.
+     * Specifies the number format pattern for numeric field serialization and deserialization.
+     * Uses {@link DecimalFormat} pattern syntax with {@link java.util.Locale#ROOT} decimal symbols.
      * Formatted values that are not valid JSON number tokens (for example, grouped numbers or
      * currency amounts) use JSON string quotation and escaping according to the serialization
      * configuration. Valid numeric tokens remain numbers. XML retains formatted text.

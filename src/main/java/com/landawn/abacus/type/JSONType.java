@@ -26,8 +26,9 @@ import com.landawn.abacus.util.Strings;
  * It is primarily used when a field or column should be stored as a JSON string in the database
  * rather than as its native type representation.
  *
- * <p>Special handling is provided for {@code "Map"} and {@code "List"} as short aliases
- * for {@code java.util.Map} and {@code java.util.List} respectively.</p>
+ * <p>Any type expression accepted by {@link TypeFactory#getType(String)} may be wrapped, including
+ * short aliases (e.g., {@code "Map"}, {@code "List"}, {@code "UUID"}), fully qualified class names,
+ * and parameterized type declarations (e.g., {@code "List<Long>"}, {@code "Map<String, Object>"}).</p>
  *
  * @param <T> the type of object this JSON handler wraps and serializes
  */
@@ -45,25 +46,22 @@ public class JSONType<T> extends AbstractType<T> {
 
     /**
      * Package-private constructor for JSONType.
-     * Creates a JSONType that wraps the specified class for JSON serialization and deserialization.
-     * The short aliases {@code "Map"} and {@code "List"} are recognized as
-     * {@link java.util.Map} and {@link java.util.List} respectively; all other names must be
-     * type names resolvable by {@link TypeFactory} — fully qualified class names or pool-registered
-     * simple names such as {@code "UUID"}.
+     * Creates a JSONType that wraps the specified target type expression for JSON serialization and deserialization.
      *
-     * @param className the class name or short alias ({@code "Map"}, {@code "List"}) for which
-     *                to create the JSON type handler
-     * @throws IllegalArgumentException if a supplied type name is {@code null}, blank, or structurally invalid.
+     * @param className any type expression accepted by {@link TypeFactory#getType(String)}
+     * @throws IllegalArgumentException if {@code className} is {@code null}, blank, or structurally invalid.
      */
-    @SuppressWarnings({ "unchecked", "cast" })
+    @SuppressWarnings("unchecked")
     JSONType(final String className) throws IllegalArgumentException {
-        super(JSON + SK.LESS_THAN + TypeFactory.getType(className).name() + SK.GREATER_THAN);
+        this((Type<T>) TypeFactory.getType(className));
+    }
 
-        targetType = (Type<T>) TypeFactory.getType(className);
+    private JSONType(final Type<T> targetType) {
+        super(JSON + SK.LESS_THAN + targetType.name() + SK.GREATER_THAN);
+
+        this.targetType = targetType;
         declaringName = JSON + SK.LESS_THAN + targetType.declaringName() + SK.GREATER_THAN;
-        // Resolve through TypeFactory (like the name built above): pool-registered simple names
-        // such as "UUID" are valid type names that ClassUtil.forName cannot resolve.
-        typeClass = (Class<T>) targetType.javaType();
+        typeClass = targetType.javaType();
         parameterTypes = List.of(targetType);
     }
 

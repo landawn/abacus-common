@@ -16,6 +16,7 @@
 package com.landawn.abacus.util;
 
 import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Modifier;
 import java.util.AbstractCollection;
 import java.util.AbstractList;
@@ -205,13 +206,17 @@ public final class IntFunctions {
     @SuppressWarnings("rawtypes")
     private static final IntFunction<? super TreeSet> TREE_SET_FACTORY = len -> new TreeSet<>();
 
+    /** Shared factory function that creates a new {@link ConcurrentSkipListSet} (capacity parameter is ignored). */
+    @SuppressWarnings("rawtypes")
+    private static final IntFunction<? super ConcurrentSkipListSet> CONCURRENT_SKIP_LIST_SET_FACTORY = len -> new ConcurrentSkipListSet<>();
+
     /** Shared factory function that creates a new {@link LinkedList} as a {@link java.util.Queue} (capacity parameter is ignored). */
     @SuppressWarnings("rawtypes")
-    private static final IntFunction<? super Queue> QUEUE_FACTORY = len -> new LinkedList();
+    private static final IntFunction<? super Queue> QUEUE_FACTORY = len -> new LinkedList<>();
 
     /** Shared factory function that creates a new {@link LinkedList} as a {@link java.util.Deque} (capacity parameter is ignored). */
     @SuppressWarnings("rawtypes")
-    private static final IntFunction<? super Deque> DEQUE_FACTORY = len -> new LinkedList();
+    private static final IntFunction<? super Deque> DEQUE_FACTORY = len -> new LinkedList<>();
 
     /** Shared factory function that creates a new {@link ArrayDeque} with the given initial capacity. */
     @SuppressWarnings("rawtypes")
@@ -231,7 +236,7 @@ public final class IntFunctions {
 
     /** Shared factory function that creates a new {@link java.util.concurrent.ConcurrentLinkedQueue} (capacity parameter is ignored). */
     @SuppressWarnings("rawtypes")
-    private static final IntFunction<? super ConcurrentLinkedQueue> CONCURRENT_LINKED_QUEUE_FACTORY = capacity -> new ConcurrentLinkedQueue();
+    private static final IntFunction<? super ConcurrentLinkedQueue> CONCURRENT_LINKED_QUEUE_FACTORY = capacity -> new ConcurrentLinkedQueue<>();
 
     /** Shared factory function that creates a new {@link java.util.PriorityQueue} with the given initial capacity. */
     @SuppressWarnings("rawtypes")
@@ -252,6 +257,10 @@ public final class IntFunctions {
     /** Shared factory function that creates a new {@link TreeMap} (capacity parameter is ignored). */
     @SuppressWarnings("rawtypes")
     private static final IntFunction<? super TreeMap> TREE_MAP_FACTORY = len -> N.newTreeMap();
+
+    /** Shared factory function that creates a new {@link ConcurrentSkipListMap} (capacity parameter is ignored). */
+    @SuppressWarnings("rawtypes")
+    private static final IntFunction<? super ConcurrentSkipListMap> CONCURRENT_SKIP_LIST_MAP_FACTORY = len -> new ConcurrentSkipListMap<>();
 
     /** Shared factory function that creates a new {@link java.util.concurrent.ConcurrentHashMap} with the given initial capacity. */
     @SuppressWarnings("rawtypes")
@@ -1417,13 +1426,15 @@ public final class IntFunctions {
      *   <li>{@code Set}, {@code HashSet}, {@code AbstractSet} - a {@code HashSet} creator</li>
      *   <li>{@code LinkedHashSet} - a {@code LinkedHashSet} creator</li>
      *   <li>{@code ConcurrentSkipListSet} - a {@code ConcurrentSkipListSet} creator</li>
-     *   <li>{@code SortedSet}, {@code NavigableSet} interfaces - a {@code TreeSet} creator; a concrete sorted-set subtype is created as its own runtime type</li>
+     *   <li>{@code SortedSet}, {@code NavigableSet}, {@code TreeSet} - a {@code TreeSet} creator; any other concrete sorted-set subtype is created as its own runtime type</li>
      *   <li>{@code Queue}, {@code Deque}, {@code AbstractQueue} - a {@code LinkedList} creator (as {@code Deque})</li>
+     *   <li>{@code ArrayDeque} - an {@code ArrayDeque} creator</li>
      *   <li>{@code BlockingQueue}, {@code LinkedBlockingQueue} - a {@code LinkedBlockingQueue} creator</li>
      *   <li>{@code ArrayBlockingQueue} - an {@code ArrayBlockingQueue} creator</li>
      *   <li>{@code BlockingDeque}, {@code LinkedBlockingDeque} - a {@code LinkedBlockingDeque} creator</li>
      *   <li>{@code ConcurrentLinkedQueue} - a {@code ConcurrentLinkedQueue} creator</li>
      *   <li>{@code PriorityQueue} - a {@code PriorityQueue} creator</li>
+     *   <li>{@code Multiset} - a {@code Multiset} creator</li>
      *   <li>{@code ImmutableList} (and subtypes) - an {@code ArrayList} creator</li>
      *   <li>{@code ImmutableSortedSet}, {@code ImmutableNavigableSet} (and subtypes) - a {@code TreeSet} creator, so the ordering they guarantee is not dropped</li>
      *   <li>{@code ImmutableSet} (and other subtypes) - a {@code HashSet} creator</li>
@@ -1497,13 +1508,15 @@ public final class IntFunctions {
             } else if (ConcurrentSkipListSet.class.equals(targetType)) {
                 // Must precede the SortedSet branch (like Suppliers.ofCollection):
                 // downgrading to TreeSet would silently lose thread-safety.
-                ret = size -> new ConcurrentSkipListSet<>();
-            } else if (SortedSet.class.equals(targetType) || NavigableSet.class.equals(targetType)) {
+                ret = CONCURRENT_SKIP_LIST_SET_FACTORY;
+            } else if (SortedSet.class.equals(targetType) || NavigableSet.class.equals(targetType) || TreeSet.class.equals(targetType)) {
                 // The JDK sorted-set interfaces have TreeSet as their documented default implementation.
                 // An arbitrary abstract subtype is not interchangeable with TreeSet and must fail below.
                 ret = ofSortedSet();
             } else if (Queue.class.equals(targetType) || AbstractQueue.class.equals(targetType) || Deque.class.equals(targetType)) {
                 ret = ofDeque();
+            } else if (ArrayDeque.class.equals(targetType)) {
+                ret = ofArrayDeque();
             } else if (BlockingQueue.class.equals(targetType) || LinkedBlockingQueue.class.equals(targetType)) {
                 ret = ofLinkedBlockingQueue();
             } else if (ArrayBlockingQueue.class.equals(targetType)) {
@@ -1514,6 +1527,8 @@ public final class IntFunctions {
                 ret = ofConcurrentLinkedQueue();
             } else if (PriorityQueue.class.equals(targetType)) {
                 ret = ofPriorityQueue();
+            } else if (Multiset.class.equals(targetType)) {
+                ret = ofMultiset();
             } else if (ImmutableList.class.isAssignableFrom(targetType)) {
                 ret = ofList();
             } else if (ImmutableSortedSet.class.isAssignableFrom(targetType)) {
@@ -1535,12 +1550,18 @@ public final class IntFunctions {
                         ret = size -> {
                             try {
                                 return (Collection<T>) N.invoke(constructor, size);
-                            } catch (final Throwable e) { // NOSONAR
+                            } catch (final InvocationTargetException e) {
+                                final Throwable cause = e.getCause();
+                                if (cause instanceof Error err) {
+                                    throw err;
+                                }
+                                throw new IllegalArgumentException("Not able to create instance for collection: " + targetType, cause != null ? cause : e);
+                            } catch (final Exception e) {
                                 throw new IllegalArgumentException("Not able to create instance for collection: " + targetType, e);
                             }
                         };
                     }
-                } catch (final Throwable e) { // NOSONAR
+                } catch (final Exception e) {
                     // ignore
                 }
 
@@ -1556,27 +1577,21 @@ public final class IntFunctions {
                             } catch (final IllegalArgumentException e) {
                                 // Keep newInstance's reason (an anonymous container, a missing constructor) as the message.
                                 throw e;
-                            } catch (final Throwable e) { // NOSONAR
+                            } catch (final Exception e) {
+                                if ((e.getClass() == RuntimeException.class || e instanceof com.landawn.abacus.exception.UncheckedException)
+                                        && e.getCause() instanceof Error err) {
+                                    throw err;
+                                }
                                 throw new IllegalArgumentException("Not able to create instance for collection: " + targetType, e);
                             }
                         };
                     }
-                } catch (final Throwable e) { // NOSONAR
+                } catch (final Exception e) {
                     // ignore
                 }
 
                 if (ret == null) {
-                    if (targetType.isAssignableFrom(LinkedHashSet.class)) {
-                        ret = ofLinkedHashSet();
-                    } else if (targetType.isAssignableFrom(HashSet.class)) {
-                        ret = ofSet();
-                    } else if (targetType.isAssignableFrom(LinkedList.class)) {
-                        ret = ofLinkedList();
-                    } else if (targetType.isAssignableFrom(ArrayList.class)) {
-                        ret = ofList();
-                    } else {
-                        throw new IllegalArgumentException("Not able to create instance for collection: " + targetType);
-                    }
+                    throw new IllegalArgumentException("Not able to create instance for collection: " + targetType);
                 }
             }
 
@@ -1647,6 +1662,27 @@ public final class IntFunctions {
      * {@code IllegalArgumentException} from {@link N#newInstance(Class)} (the path of a class whose {@code (int)}
      * constructor is absent or not used), including one thrown by the constructor itself, is rethrown unchanged.</p>
      *
+     * <p>Supported target types and the creator each one selects:</p>
+     * <ul>
+     *   <li>{@code Map}, {@code HashMap}, {@code AbstractMap}, {@code EnumMap} - a {@code HashMap} creator</li>
+     *   <li>{@code LinkedHashMap} - a {@code LinkedHashMap} creator</li>
+     *   <li>{@code ConcurrentNavigableMap}, {@code ConcurrentSkipListMap} - a {@code ConcurrentSkipListMap} creator</li>
+     *   <li>{@code SortedMap}, {@code NavigableMap}, {@code TreeMap} - a {@code TreeMap} creator; any other concrete sorted-map subtype is created as its own runtime type</li>
+     *   <li>{@code IdentityHashMap} - an {@code IdentityHashMap} creator</li>
+     *   <li>{@code ConcurrentMap}, {@code ConcurrentHashMap} - a {@code ConcurrentHashMap} creator</li>
+     *   <li>{@code BiMap} - a {@code BiMap} creator</li>
+     *   <li>{@code ImmutableSortedMap}, {@code ImmutableNavigableMap} (and subtypes) - a {@code TreeMap} creator, so the ordering they guarantee is not dropped</li>
+     *   <li>{@code ImmutableMap} (and other subtypes) - a {@code HashMap} creator</li>
+     * </ul>
+     * <p>The created map is therefore not always an instance of {@code targetType}: an {@code EnumMap} target yields
+     * a {@code HashMap}, which does not extend {@code EnumMap}, and each {@code Immutable*} target listed above yields
+     * a plain mutable {@code HashMap} or {@code TreeMap}, meant to be populated and then wrapped - casting such a
+     * result to {@code EnumMap} or to the requested {@code Immutable*} type throws a {@link ClassCastException}.
+     * Types outside the families listed above have no fallback either: {@code ImmutableBiMap} (which does not extend
+     * {@code ImmutableMap}) and unlisted JDK map interfaces (for example {@code SequencedMap}) are rejected with an
+     * {@code IllegalArgumentException}, and because they are built-in classes they cannot be registered via
+     * {@link #registerForMap(Class, java.util.function.IntFunction)}.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * IntFunction<? extends Map<String, Integer>> func = IntFunctions.ofMap(HashMap.class);
@@ -1655,9 +1691,13 @@ public final class IntFunctions {
      * IntFunction<? extends Map<String, Integer>> treeFunc = IntFunctions.ofMap(TreeMap.class);
      * Map<String, Integer> tree = treeFunc.apply(50);   // returns TreeMap (capacity ignored)
      *
+     * Map<String, Integer> notImmutable = IntFunctions.<String, Integer> ofMap(ImmutableMap.class).apply(10);
+     * // notImmutable is a MUTABLE java.util.HashMap; casting it to ImmutableMap throws ClassCastException
+     *
      * // Only Map classes are accepted, so a non-Map argument is a compile error; the
      * // "not a Map" check below guards raw-typed calls. An abstract Map with no usable
      * // constructor (e.g. a custom abstract Map subclass) throws IllegalArgumentException.
+     * IntFunctions.ofMap(ImmutableBiMap.class);         // throws IllegalArgumentException (no built-in creator)
      * IntFunctions.ofMap(null);                         // throws IllegalArgumentException
      * }</pre>
      *
@@ -1702,8 +1742,8 @@ public final class IntFunctions {
             } else if (ConcurrentNavigableMap.class.equals(targetType) || ConcurrentSkipListMap.class.equals(targetType)) {
                 // Must precede the SortedMap branch (like Suppliers.ofMap):
                 // downgrading to TreeMap would silently lose thread-safety.
-                ret = size -> new ConcurrentSkipListMap<>();
-            } else if (SortedMap.class.equals(targetType) || NavigableMap.class.equals(targetType)) {
+                ret = CONCURRENT_SKIP_LIST_MAP_FACTORY;
+            } else if (SortedMap.class.equals(targetType) || NavigableMap.class.equals(targetType) || TreeMap.class.equals(targetType)) {
                 // The JDK sorted-map interfaces have TreeMap as their documented default implementation.
                 // An arbitrary abstract subtype is not interchangeable with TreeMap and must fail below.
                 ret = ofSortedMap();
@@ -1732,12 +1772,18 @@ public final class IntFunctions {
                         ret = size -> {
                             try {
                                 return (Map<K, V>) N.invoke(constructor, size);
-                            } catch (final Throwable e) { // NOSONAR
+                            } catch (final InvocationTargetException e) {
+                                final Throwable cause = e.getCause();
+                                if (cause instanceof Error err) {
+                                    throw err;
+                                }
+                                throw new IllegalArgumentException("Not able to create instance for Map: " + targetType, cause != null ? cause : e);
+                            } catch (final Exception e) {
                                 throw new IllegalArgumentException("Not able to create instance for Map: " + targetType, e);
                             }
                         };
                     }
-                } catch (final Throwable e) { // NOSONAR
+                } catch (final Exception e) {
                     // ignore
                 }
 
@@ -1753,25 +1799,21 @@ public final class IntFunctions {
                             } catch (final IllegalArgumentException e) {
                                 // Keep newInstance's reason (an anonymous container, a missing constructor) as the message.
                                 throw e;
-                            } catch (final Throwable e) { // NOSONAR
+                            } catch (final Exception e) {
+                                if ((e.getClass() == RuntimeException.class || e instanceof com.landawn.abacus.exception.UncheckedException)
+                                        && e.getCause() instanceof Error err) {
+                                    throw err;
+                                }
                                 throw new IllegalArgumentException("Not able to create instance for Map: " + targetType, e);
                             }
                         };
                     }
-                } catch (final Throwable e) { // NOSONAR
+                } catch (final Exception e) {
                     // ignore
                 }
 
                 if (ret == null) {
-                    if (targetType.isAssignableFrom(TreeMap.class)) {
-                        ret = ofTreeMap();
-                    } else if (targetType.isAssignableFrom(LinkedHashMap.class)) {
-                        ret = ofLinkedHashMap();
-                    } else if (targetType.isAssignableFrom(HashMap.class)) {
-                        ret = ofMap();
-                    } else {
-                        throw new IllegalArgumentException("Not able to create instance for Map: " + targetType);
-                    }
+                    throw new IllegalArgumentException("Not able to create instance for Map: " + targetType);
                 }
             }
 
@@ -1786,15 +1828,17 @@ public final class IntFunctions {
 
     /**
      * Wraps a caller-registered creator so a {@code null} result fails at the factory with a
-     * {@code NullPointerException}, the same rule as {@code Suppliers}' registered suppliers, instead of
+     * {@code NullPointerException} and a result not assignable to {@code targetClass} fails with a
+     * {@code ClassCastException}, matching {@code Suppliers}' registered suppliers, instead of
      * surfacing later as an unrelated error in whichever caller consumed the container.
      *
      * @param <T> the created type
+     * @param targetClass the registered target class, not {@code null}
      * @param creator the registered creator, not {@code null}
-     * @return a creator that rejects a {@code null} result
+     * @return a creator that rejects {@code null} or incompatible results
      */
-    private static <T> IntFunction<T> registeredCreator(final java.util.function.IntFunction<T> creator) {
-        return size -> N.requireNonNull(creator.apply(size), "The registered creator returned null");
+    private static <T> IntFunction<T> registeredCreator(final Class<T> targetClass, final java.util.function.IntFunction<? extends T> creator) {
+        return size -> targetClass.cast(N.requireNonNull(creator.apply(size), "The registered creator returned null"));
     }
 
     /**
@@ -1825,7 +1869,8 @@ public final class IntFunctions {
      * @throws IllegalArgumentException if {@code targetClass} or {@code creator} is {@code null}, if {@code targetClass}
      *         is not a {@code Collection} class, or if {@code targetClass} is a built-in class.
      *         A {@code null} result of {@code creator} is reported later, when the registered creator is used, as a
-     *         {@code NullPointerException} ("The registered creator returned null").
+     *         {@code NullPointerException} ("The registered creator returned null"), and a result that is not an
+     *         instance of {@code targetClass} is reported as a {@code ClassCastException}.
      */
     @SuppressWarnings("rawtypes")
     public static <T extends Collection> boolean registerForCollection(final Class<T> targetClass, final java.util.function.IntFunction<T> creator)
@@ -1840,7 +1885,7 @@ public final class IntFunctions {
 
         // Atomic publication: a check-then-put pair could overwrite a concurrent registration while still
         // reporting failure. Matches the hardened Suppliers.registerForCollection.
-        return collectionCreatorPool.get(targetClass).compareAndSet(null, registeredCreator(creator));
+        return collectionCreatorPool.get(targetClass).compareAndSet(null, registeredCreator(targetClass, creator));
     }
 
     /**
@@ -1871,7 +1916,8 @@ public final class IntFunctions {
      * @throws IllegalArgumentException if {@code targetClass} or {@code creator} is {@code null}, if {@code targetClass}
      *         is not a {@code Map} class, or if {@code targetClass} is a built-in class.
      *         A {@code null} result of {@code creator} is reported later, when the registered creator is used, as a
-     *         {@code NullPointerException} ("The registered creator returned null").
+     *         {@code NullPointerException} ("The registered creator returned null"), and a result that is not an
+     *         instance of {@code targetClass} is reported as a {@code ClassCastException}.
      */
     @SuppressWarnings("rawtypes")
     public static <T extends Map> boolean registerForMap(final Class<T> targetClass, final java.util.function.IntFunction<T> creator)
@@ -1886,7 +1932,7 @@ public final class IntFunctions {
 
         // Atomic publication: a check-then-put pair could overwrite a concurrent registration while still
         // reporting failure. Matches the hardened Suppliers.registerForMap.
-        return mapCreatorPool.get(targetClass).compareAndSet(null, registeredCreator(creator));
+        return mapCreatorPool.get(targetClass).compareAndSet(null, registeredCreator(targetClass, creator));
     }
 
     /**
@@ -1901,11 +1947,11 @@ public final class IntFunctions {
      *
      * @return never returns normally
      * @throws UnsupportedOperationException always
-     * @deprecated unsupported operation
+     * @deprecated unsupported operation. An {@link ImmutableList} is immutable and cannot be populated through a pre-sized empty factory; there is no replacement.
      */
     @Deprecated
     public static IntFunction<ImmutableList<?>> ofImmutableList() throws UnsupportedOperationException {
-        throw new UnsupportedOperationException();
+        throw new UnsupportedOperationException("ImmutableList cannot be created as an empty, subsequently populated result");
     }
 
     /**
@@ -1920,11 +1966,11 @@ public final class IntFunctions {
      *
      * @return never returns normally
      * @throws UnsupportedOperationException always
-     * @deprecated unsupported operation
+     * @deprecated unsupported operation. An {@link ImmutableSet} is immutable and cannot be populated through a pre-sized empty factory; there is no replacement.
      */
     @Deprecated
     public static IntFunction<ImmutableSet<?>> ofImmutableSet() throws UnsupportedOperationException {
-        throw new UnsupportedOperationException();
+        throw new UnsupportedOperationException("ImmutableSet cannot be created as an empty, subsequently populated result");
     }
 
     /**
@@ -1939,11 +1985,11 @@ public final class IntFunctions {
      *
      * @return never returns normally
      * @throws UnsupportedOperationException always
-     * @deprecated unsupported operation
+     * @deprecated unsupported operation. An {@link ImmutableMap} is immutable and cannot be populated through a pre-sized empty factory; there is no replacement.
      */
     @Deprecated
     public static IntFunction<ImmutableMap<?, ?>> ofImmutableMap() throws UnsupportedOperationException {
-        throw new UnsupportedOperationException();
+        throw new UnsupportedOperationException("ImmutableMap cannot be created as an empty, subsequently populated result");
     }
 
 }

@@ -18,14 +18,16 @@ import java.io.BufferedWriter;
 import java.io.IOException;
 import java.io.Writer;
 import java.util.List;
+import java.util.Objects;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.ParsingException;
+import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
+import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.IOUtil;
-import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Objectory;
 import com.landawn.abacus.util.Pair;
 import com.landawn.abacus.util.SK;
@@ -57,9 +59,6 @@ public class PairType<L, R> extends AbstractType<Pair<L, R>> {
 
     private final String declaringName;
 
-    @SuppressWarnings("rawtypes")
-    private final Class<Pair<L, R>> typeClass = (Class) Pair.class; //NOSONAR
-
     private final Type<L> leftType;
 
     private final Type<R> rightType;
@@ -75,11 +74,16 @@ public class PairType<L, R> extends AbstractType<Pair<L, R>> {
      * @throws IllegalArgumentException if a supplied type name is {@code null}, blank, or structurally invalid.
      */
     PairType(final String leftTypeName, final String rightTypeName) throws IllegalArgumentException {
-        super(getTypeName(leftTypeName, rightTypeName, false));
+        this(TypeFactory.getType(leftTypeName), TypeFactory.getType(rightTypeName));
+    }
 
-        declaringName = getTypeName(leftTypeName, rightTypeName, true);
-        leftType = TypeFactory.getType(leftTypeName);
-        rightType = TypeFactory.getType(rightTypeName);
+    private PairType(final Type<L> leftType, final Type<R> rightType) {
+        super(ClassUtil.getCanonicalClassName(Pair.class) + SK.LESS_THAN + leftType.name() + SK.COMMA_SPACE + rightType.name() + SK.GREATER_THAN);
+
+        declaringName = ClassUtil.getSimpleClassName(Pair.class) + SK.LESS_THAN + leftType.declaringName() + SK.COMMA_SPACE + rightType.declaringName()
+                + SK.GREATER_THAN;
+        this.leftType = leftType;
+        this.rightType = rightType;
         parameterTypes = List.of(leftType, rightType);
     }
 
@@ -99,9 +103,10 @@ public class PairType<L, R> extends AbstractType<Pair<L, R>> {
      *
      * @return the Class object for Pair
      */
+    @SuppressWarnings({ "rawtypes", "unchecked" })
     @Override
     public Class<Pair<L, R>> javaType() {
-        return typeClass;
+        return (Class) Pair.class;
     }
 
     /**
@@ -129,6 +134,10 @@ public class PairType<L, R> extends AbstractType<Pair<L, R>> {
     /**
      * Converts a Pair object to its string representation using JSON format.
      * The pair is serialized as a JSON array with two elements: [leftValue, rightValue].
+     * Each element is serialized by its declared element type handler from {@link #parameterTypes()}
+     * (or the element's runtime type handler when the declared element type is {@code Object}),
+     * delegating to {@link #serializeTo(CharacterWriter, Pair, JsonXmlSerConfig)}; a
+     * {@code Pair<BooleanInt, String>} holding {@code (true, "ok")} is therefore {@code ["1", "ok"]}.
      * Returns {@code null} if the input pair is {@code null}.
      *
      * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
@@ -145,7 +154,29 @@ public class PairType<L, R> extends AbstractType<Pair<L, R>> {
      */
     @Override
     public String stringOf(final Pair<L, R> x) throws RuntimeException {
-        return (x == null) ? null : Utils.jsonParser.serialize(N.asArray(x.left(), x.right()), Utils.jsc);
+        if (x == null) {
+            return null;
+        }
+
+        final BufferedJsonWriter bw = Objectory.createBufferedJsonWriter();
+        Throwable failure = null;
+
+        try {
+            // Behaviour change (kept by owner decision): this used to serialize N.asArray(left, right) with the JSON
+            // parser, i.e. each slot by the handler of its runtime class. serializeTo writes each slot with its declared
+            // handler (runtime class only for an Object slot), so stringOf agrees with serializeTo and valueOf(String).
+            serializeTo(bw, x, Utils.jsc);
+
+            return bw.toString();
+        } catch (final IOException e) {
+            failure = e;
+            throw new UncheckedIOException(e);
+        } catch (final RuntimeException | Error e) {
+            failure = e;
+            throw e;
+        } finally {
+            Utils.recycle(bw, failure);
+        }
     }
 
     /**
@@ -221,42 +252,50 @@ public class PairType<L, R> extends AbstractType<Pair<L, R>> {
      */
     @Override
     public void appendTo(final Appendable appendable, final Pair<L, R> x) throws NullPointerException, IOException, RuntimeException {
+        Objects.requireNonNull(appendable);
+
         if (x == null) {
             appendable.append(NULL_STRING);
         } else {
-            if (appendable instanceof Writer writer) {
-                final boolean isBufferedWriter = IOUtil.isBufferedWriter(writer);
-                final Writer bw = isBufferedWriter ? writer : Objectory.createBufferedWriter(writer); //NOSONAR
-                Throwable failure = null;
+            AbstractTupleType.enterAppendContainer(x);
 
-                try {
-                    bw.write(SK._BRACKET_L);
+            try {
+                if (appendable instanceof Writer writer) {
+                    final boolean isBufferedWriter = IOUtil.isBufferedWriter(writer);
+                    final Writer bw = isBufferedWriter ? writer : Objectory.createBufferedWriter(writer); //NOSONAR
+                    Throwable failure = null;
 
-                    AbstractTupleType.appendElement(bw, leftType, x.left());
-                    bw.write(ELEMENT_SEPARATOR_CHAR_ARRAY);
-                    AbstractTupleType.appendElement(bw, rightType, x.right());
+                    try {
+                        bw.write(SK._BRACKET_L);
 
-                    bw.write(SK._BRACKET_R);
+                        AbstractTupleType.appendElement(bw, leftType, x.left());
+                        bw.write(ELEMENT_SEPARATOR_CHAR_ARRAY);
+                        AbstractTupleType.appendElement(bw, rightType, x.right());
 
-                    if (!isBufferedWriter) {
-                        bw.flush();
+                        bw.write(SK._BRACKET_R);
+
+                        if (!isBufferedWriter) {
+                            bw.flush();
+                        }
+                    } catch (final IOException | RuntimeException | Error e) {
+                        failure = e;
+                        throw e;
+                    } finally {
+                        if (!isBufferedWriter) {
+                            Utils.recycle((BufferedWriter) bw, failure);
+                        }
                     }
-                } catch (final IOException | RuntimeException | Error e) {
-                    failure = e;
-                    throw e;
-                } finally {
-                    if (!isBufferedWriter) {
-                        Utils.recycle((BufferedWriter) bw, failure);
-                    }
+                } else {
+                    appendable.append(SK._BRACKET_L);
+
+                    AbstractTupleType.appendElement(appendable, leftType, x.left());
+                    appendable.append(ELEMENT_SEPARATOR);
+                    AbstractTupleType.appendElement(appendable, rightType, x.right());
+
+                    appendable.append(SK._BRACKET_R);
                 }
-            } else {
-                appendable.append(SK._BRACKET_L);
-
-                AbstractTupleType.appendElement(appendable, leftType, x.left());
-                appendable.append(ELEMENT_SEPARATOR);
-                AbstractTupleType.appendElement(appendable, rightType, x.right());
-
-                appendable.append(SK._BRACKET_R);
+            } finally {
+                AbstractTupleType.exitAppendContainer(x);
             }
         }
     }
@@ -274,9 +313,14 @@ public class PairType<L, R> extends AbstractType<Pair<L, R>> {
      * Each element is written by its declared element type handler. When the declared element type is {@code Object}
      * the handler of the element's runtime class is used instead, so a {@code Pair<Object, Object>} holding {@code 1}
      * and {@code "a"} is written as {@code [1, "a"]} rather than {@code ["1", "a"]}. An element whose (declared or
-     * runtime) handler is not {@linkplain Type#isSerializable() serializable} - a bean, a map, a {@code List<Object>} -
-     * is written as embedded JSON (not as a quoted JSON string) when {@code config} is a {@code JsonSerConfig}; under any
-     * other config its {@code stringOf} text is written with the writer's character escaping. A {@code null} element is
+     * runtime) handler is not {@linkplain Type#isSerializable() serializable} delegates via
+     * {@code AbstractTupleType.serializeSlot(CharacterWriter, Type, Object, JsonXmlSerConfig)}: structured handlers
+     * (beans, maps, {@code List<Object>}, i.e., {@link SerializationType} other than {@link SerializationType#UNKNOWN})
+     * write compact embedded JSON directly to a {@link com.landawn.abacus.util.BufferedJsonWriter} (or character-escaped
+     * to other writers) under {@code JsonSerConfig}, write character-escaped embedded JSON using XML defaults (rejecting
+     * nested present-null {@code Nullable} values with {@link com.landawn.abacus.exception.ParsingException}) under
+     * {@code XmlSerConfig}, and fall back to escaped {@code stringOf} text under other or {@code null} configs;
+     * {@link SerializationType#UNKNOWN} handlers keep their own {@code serializeTo} form. A {@code null} element is
      * written by its declared handler, so that handler's null-substitution flags apply. The representation depends on the supplied configuration;
      * quotation, date formats, and null substitution can differ from {@link #stringOf(Pair)}.
      * <p>
@@ -294,16 +338,22 @@ public class PairType<L, R> extends AbstractType<Pair<L, R>> {
     @Override
     public void serializeTo(final CharacterWriter writer, final Pair<L, R> x, final JsonXmlSerConfig<?> config)
             throws NullPointerException, IOException, RuntimeException {
-        if (x == null) {
+        Objects.requireNonNull(writer);
+
+        if (x == null || !AbstractTupleType.enterMutableContainer(x, config)) {
             writer.write(NULL_CHAR_ARRAY);
         } else {
-            writer.write(SK._BRACKET_L);
+            try {
+                writer.write(SK._BRACKET_L);
 
-            AbstractTupleType.serializeSlot(writer, leftType, x.left(), config);
-            writer.write(ELEMENT_SEPARATOR_CHAR_ARRAY);
-            AbstractTupleType.serializeSlot(writer, rightType, x.right(), config);
+                AbstractTupleType.serializeSlot(writer, leftType, x.left(), config);
+                writer.write(ELEMENT_SEPARATOR_CHAR_ARRAY);
+                AbstractTupleType.serializeSlot(writer, rightType, x.right(), config);
 
-            writer.write(SK._BRACKET_R);
+                writer.write(SK._BRACKET_R);
+            } finally {
+                AbstractTupleType.exitMutableContainer(x);
+            }
         }
     }
 
@@ -312,7 +362,8 @@ public class PairType<L, R> extends AbstractType<Pair<L, R>> {
      *
      * @param leftTypeName the name of the left type
      * @param rightTypeName the name of the right type
-     * @param isDeclaringName if {@code true}, uses simple class names; if {@code false}, uses canonical class names
+     * @param isDeclaringName if {@code true}, formats {@code Pair<leftType.declaringName(), rightType.declaringName()>};
+     *                        if {@code false}, formats {@code com.landawn.abacus.util.Pair<leftType.name(), rightType.name()>}
      * @return the generated type name string
      * @throws IllegalArgumentException if a supplied type name is {@code null}, blank, or structurally invalid.
      */

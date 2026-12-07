@@ -195,9 +195,10 @@ public class SeqRateTest extends SeqTestSupport {
             return i;
         });
 
-        final RuntimeException thrown = assertThrows(RuntimeException.class, () -> seq.buffered(1).toList());
-        assertTrue(thrown.getCause() instanceof AssertionError);
-        assertEquals("boom", thrown.getCause().getMessage());
+        // 2026-11-29 alignment with Stream: the producer's Error reaches the caller as that Error (r168: wrapped in a
+        // RuntimeException).
+        final AssertionError thrown = assertThrows(AssertionError.class, () -> seq.buffered(1).toList());
+        assertEquals("boom", thrown.getMessage());
     }
 
     @Test
@@ -524,7 +525,9 @@ public class SeqRateTest extends SeqTestSupport {
         assertEquals(Arrays.asList(1, 2, 3), Seq.<Number, RuntimeException> of(Arrays.asList(1, 2, 3)).cast().toList());
         assertEquals(Arrays.asList(1, 2, 3), Seq.of(1, 2, 3).stream().toList());
         assertEquals(new HashSet<>(Arrays.asList(2, 4, 6)), new HashSet<>(Seq.of(1, 2, 3).sps(s -> s.map(x -> x * 2)).toList()));
-        assertThrows(IllegalArgumentException.class, () -> Seq.of(1).sps(0, s -> s));
+        // 2026-11-29 alignment with Stream: 0 means the default thread count (r168: IllegalArgumentException).
+        assertEquals(Arrays.asList(1), Seq.of(1).sps(0, s -> s).toList());
+        assertThrows(IllegalArgumentException.class, () -> Seq.of(1).sps(-1, s -> s));
     }
 
     @Test

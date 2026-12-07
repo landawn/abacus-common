@@ -118,8 +118,8 @@ public interface Parser<SC extends SerializationConfig<?>, DC extends Deserializ
      * }</pre>
      *
      * @param obj the object to serialize (may be {@code null})
-     * @param output the output file to write to (must not be {@code null})
-     * @throws IllegalArgumentException if {@code output} is {@code null}.
+     * @param output the output file to write to (must not be {@code null} or a directory)
+     * @throws IllegalArgumentException if {@code output} is {@code null} or refers to a directory
      * @throws UncheckedIOException if creating or opening the destination file, writing the serialized data, or finishing its output
      *         fails
      * @throws RuntimeException if the selected parser or a value/property type handler cannot serialize the supplied object.
@@ -141,8 +141,8 @@ public interface Parser<SC extends SerializationConfig<?>, DC extends Deserializ
      *
      * @param obj the object to serialize (may be {@code null})
      * @param config the serialization configuration to use (may be {@code null} for default behavior)
-     * @param output the output file to write to (must not be {@code null})
-     * @throws IllegalArgumentException if {@code output} is {@code null}.
+     * @param output the output file to write to (must not be {@code null} or a directory)
+     * @throws IllegalArgumentException if {@code output} is {@code null} or refers to a directory
      * @throws UncheckedIOException if creating or opening the destination file, writing the serialized data, or finishing its output
      *         fails
      * @throws RuntimeException if the selected parser or a value/property type handler cannot serialize the supplied object.
@@ -261,10 +261,10 @@ public interface Parser<SC extends SerializationConfig<?>, DC extends Deserializ
      * }</pre>
      *
      * @param <T> the target type
-     * @param source the source string to deserialize from; a {@code null} source typically yields the target type's default value
+     * @param source the source string to deserialize from; a {@code null} source typically yields the target type's default value (except on the Avro and Kryo parsers, which reject {@code null})
      * @param targetType the type of the object to create (must not be {@code null})
      * @return the deserialized object instance; empty-input handling is defined by the concrete parser
-     * @throws IllegalArgumentException if {@code targetType} is {@code null}
+     * @throws IllegalArgumentException if {@code targetType} is {@code null}, or if {@code source} is {@code null} on the Avro or Kryo parser
      * @throws RuntimeException if the input cannot be decoded as the requested type by the selected parser or its value converters.
      */
     <T> T deserialize(String source, Type<? extends T> targetType) throws IllegalArgumentException, RuntimeException;
@@ -283,12 +283,12 @@ public interface Parser<SC extends SerializationConfig<?>, DC extends Deserializ
      * }</pre>
      *
      * @param <T> the target type
-     * @param source the source string to deserialize from; a {@code null} source typically yields the target type's default value
+     * @param source the source string to deserialize from; a {@code null} source typically yields the target type's default value (except on the Avro and Kryo parsers, which reject {@code null})
      * @param targetType the class of the object to create (must not be {@code null}, except on the Kryo parser, which reads
      *        class-and-object data for a {@code null} class)
      * @return the deserialized object instance; empty-input handling is defined by the concrete parser
      * @throws IllegalArgumentException if {@code targetType} is {@code null} (except on the Kryo parser, which reads class-and-object data
-     *         for a {@code null} class)
+     *         for a {@code null} class), or if {@code source} is {@code null} on the Avro or Kryo parser
      * @throws RuntimeException if the input cannot be decoded as the requested type by the selected parser or its value converters.
      */
     <T> T deserialize(String source, Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException;
@@ -309,11 +309,11 @@ public interface Parser<SC extends SerializationConfig<?>, DC extends Deserializ
      * }</pre>
      *
      * @param <T> the target type
-     * @param source the source string to deserialize from; a {@code null} source typically yields the target type's default value
+     * @param source the source string to deserialize from; a {@code null} source typically yields the target type's default value (except on the Avro and Kryo parsers, which reject {@code null})
      * @param config the deserialization configuration to use (may be {@code null} for default behavior)
      * @param targetType the type of the object to create (must not be {@code null})
      * @return the deserialized object instance; empty-input handling is defined by the concrete parser
-     * @throws IllegalArgumentException if {@code targetType} is {@code null}
+     * @throws IllegalArgumentException if {@code targetType} is {@code null}, or if {@code source} is {@code null} on the Avro or Kryo parser
      * @throws RuntimeException if the input cannot be decoded as the requested type by the selected parser or its value converters.
      */
     <T> T deserialize(String source, DC config, Type<? extends T> targetType) throws IllegalArgumentException, RuntimeException;
@@ -334,13 +334,13 @@ public interface Parser<SC extends SerializationConfig<?>, DC extends Deserializ
      * }</pre>
      *
      * @param <T> the target type
-     * @param source the source string to deserialize from; a {@code null} source typically yields the target type's default value
+     * @param source the source string to deserialize from; a {@code null} source typically yields the target type's default value (except on the Avro and Kryo parsers, which reject {@code null})
      * @param config the deserialization configuration to use (may be {@code null} for default behavior)
      * @param targetType the class of the object to create (must not be {@code null}, except on the Kryo parser, which reads
      *        class-and-object data for a {@code null} class)
      * @return the deserialized object instance; empty-input handling is defined by the concrete parser
      * @throws IllegalArgumentException if {@code targetType} is {@code null} (except on the Kryo parser, which reads class-and-object data
-     *         for a {@code null} class)
+     *         for a {@code null} class), or if {@code source} is {@code null} on the Avro or Kryo parser
      * @throws RuntimeException if the input cannot be decoded as the requested type by the selected parser or its value converters.
      */
     <T> T deserialize(String source, DC config, Class<? extends T> targetType) throws IllegalArgumentException, RuntimeException;
@@ -359,10 +359,10 @@ public interface Parser<SC extends SerializationConfig<?>, DC extends Deserializ
      * }</pre>
      *
      * @param <T> the target type
-     * @param source the source file to read from (must not be {@code null} and must exist)
+     * @param source the source file to read from (must not be {@code null} or a directory, and must exist)
      * @param targetType the type of the object to create (must not be {@code null})
      * @return the deserialized object instance; empty-input handling is defined by the concrete parser
-     * @throws IllegalArgumentException if {@code source} or {@code targetType} is {@code null}
+     * @throws IllegalArgumentException if {@code source} is {@code null} or refers to a directory, or if {@code targetType} is {@code null}
      * @throws UncheckedIOException if opening or reading {@code source} fails, including a missing file, or an implementation cannot
      *         close its owned file resource
      * @throws RuntimeException if the input cannot be decoded as the requested type by the selected parser or its value converters.
@@ -382,12 +382,12 @@ public interface Parser<SC extends SerializationConfig<?>, DC extends Deserializ
      * }</pre>
      *
      * @param <T> the target type
-     * @param source the source file to read from (must not be {@code null} and must exist)
+     * @param source the source file to read from (must not be {@code null} or a directory, and must exist)
      * @param targetType the class of the object to create (must not be {@code null}, except on the Kryo parser, which reads
      *        class-and-object data for a {@code null} class)
      * @return the deserialized object instance; empty-input handling is defined by the concrete parser
-     * @throws IllegalArgumentException if {@code source} or {@code targetType} is {@code null} (a {@code null} class is accepted by the Kryo parser,
-     *         which then reads class-and-object data)
+     * @throws IllegalArgumentException if {@code source} is {@code null} or refers to a directory, or if {@code targetType} is {@code null}
+     *         (a {@code null} class is accepted by the Kryo parser, which then reads class-and-object data)
      * @throws UncheckedIOException if opening or reading {@code source} fails, including a missing file, or an implementation cannot
      *         close its owned file resource
      * @throws RuntimeException if the input cannot be decoded as the requested type by the selected parser or its value converters.
@@ -410,11 +410,11 @@ public interface Parser<SC extends SerializationConfig<?>, DC extends Deserializ
      * }</pre>
      *
      * @param <T> the target type
-     * @param source the source file to read from (must not be {@code null} and must exist)
+     * @param source the source file to read from (must not be {@code null} or a directory, and must exist)
      * @param config the deserialization configuration to use (may be {@code null} for default behavior)
      * @param targetType the type of the object to create (must not be {@code null})
      * @return the deserialized object instance; empty-input handling is defined by the concrete parser
-     * @throws IllegalArgumentException if {@code source} or {@code targetType} is {@code null}
+     * @throws IllegalArgumentException if {@code source} is {@code null} or refers to a directory, or if {@code targetType} is {@code null}
      * @throws UncheckedIOException if opening or reading {@code source} fails, including a missing file, or an implementation cannot
      *         close its owned file resource
      * @throws RuntimeException if the input cannot be decoded as the requested type by the selected parser or its value converters.
@@ -437,13 +437,13 @@ public interface Parser<SC extends SerializationConfig<?>, DC extends Deserializ
      * }</pre>
      *
      * @param <T> the target type
-     * @param source the source file to read from (must not be {@code null} and must exist)
+     * @param source the source file to read from (must not be {@code null} or a directory, and must exist)
      * @param config the deserialization configuration to use (may be {@code null} for default behavior)
      * @param targetType the class of the object to create (must not be {@code null}, except on the Kryo parser, which reads
      *        class-and-object data for a {@code null} class)
      * @return the deserialized object instance; empty-input handling is defined by the concrete parser
-     * @throws IllegalArgumentException if {@code source} or {@code targetType} is {@code null} (a {@code null} class is accepted by the Kryo parser,
-     *         which then reads class-and-object data)
+     * @throws IllegalArgumentException if {@code source} is {@code null} or refers to a directory, or if {@code targetType} is {@code null}
+     *         (a {@code null} class is accepted by the Kryo parser, which then reads class-and-object data)
      * @throws UncheckedIOException if opening or reading {@code source} fails, including a missing file, or an implementation cannot
      *         close its owned file resource
      * @throws RuntimeException if the input cannot be decoded as the requested type by the selected parser or its value converters.

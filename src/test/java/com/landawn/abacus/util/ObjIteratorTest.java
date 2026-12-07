@@ -582,4 +582,377 @@ public class ObjIteratorTest extends TestBase {
         assertFalse(it.hasNext());
         assertThrows(NoSuchElementException.class, it::next);
     }
+
+    @Test
+    public void testEmptyAndArraySliceAndDeferFastPaths() {
+        final ObjIterator<String> empty = ObjIterator.empty();
+        assertSame(N.EMPTY_OBJECT_ARRAY, empty.toArray());
+        final String[] padded = { "a", "b" };
+        assertSame(padded, empty.toArray(padded));
+        assertNull(padded[0]);
+        assertEquals("b", padded[1]);
+        assertEquals(0, empty.count());
+        assertSame(empty, empty.skip(3));
+        assertSame(empty, empty.limit(3));
+        assertSame(empty, empty.filter(x -> true));
+        assertSame(empty, empty.map(x -> x));
+        assertSame(empty, empty.distinct());
+        assertSame(empty, empty.distinctBy(x -> x));
+
+        final ObjIterator<String> single = ObjIterator.just("only");
+        assertEquals(1, single.count());
+        assertFalse(single.hasNext());
+        assertEquals(0, single.count());
+
+        final String[] src = { "x", "a", "b", "c", "y" };
+        final ObjIterator<String> slice = ObjIterator.of(src, 1, 4);
+        assertEquals("a", slice.next());
+        assertEquals(2, slice.count());
+        assertFalse(slice.hasNext());
+        assertSame(N.EMPTY_OBJECT_ARRAY, slice.toArray());
+        final String[] out = { "keep", "tail" };
+        assertSame(out, slice.toArray(out));
+        assertNull(out[0]);
+        assertEquals("tail", out[1]);
+        assertTrue(slice.toList().isEmpty());
+        assertEquals(0, slice.count());
+
+        assertArrayEquals(new Object[] { "a", "b", "c" }, ObjIterator.of(src, 1, 4).toArray());
+
+        final AtomicInteger deferCalls = new AtomicInteger();
+        final ObjIterator<String> deferredNullGuard = ObjIterator.defer(() -> {
+            deferCalls.incrementAndGet();
+            return ObjIterator.of("a", "b");
+        });
+        assertEquals("'a' cannot be null", assertThrows(NullPointerException.class, () -> deferredNullGuard.toArray((String[]) null)).getMessage());
+        assertEquals(0, deferCalls.get());
+        assertEquals(2, deferredNullGuard.count());
+        assertEquals(1, deferCalls.get());
+
+        assertArrayEquals(new Object[] { "a", "b" }, ObjIterator.defer(() -> ObjIterator.of("a", "b")).toArray());
+        assertArrayEquals(new String[] { "a", "b" }, ObjIterator.defer(() -> ObjIterator.of("a", "b")).toArray(new String[0]));
+        assertEquals(List.of("a", "b"), ObjIterator.defer(() -> ObjIterator.of("a", "b")).toList());
+    }
+
+    @Test
+    public void testFilterAndDistinctLatchExhaustion() {
+        final Supplier<ObjIterator<String>> nonLatchingFactory = () -> new ObjIterator<>() {
+            private int calls = 0;
+
+            @Override
+            public boolean hasNext() {
+                calls++;
+                // First element available, second poll exhausted, later polls would revive if unlatched!
+                return calls != 2;
+            }
+
+            @Override
+            public String next() {
+                return "v" + calls;
+            }
+        };
+
+        final ObjIterator<String> filtered = nonLatchingFactory.get().filter(s -> true);
+        assertTrue(filtered.hasNext());
+        assertEquals("v1", filtered.next());
+        assertFalse(filtered.hasNext());
+        assertFalse(filtered.hasNext());
+        assertThrows(NoSuchElementException.class, filtered::next);
+
+        final ObjIterator<String> nonNulls = nonLatchingFactory.get().skipNulls();
+        assertEquals("v1", nonNulls.next());
+        assertFalse(nonNulls.hasNext());
+        assertFalse(nonNulls.hasNext());
+
+        final ObjIterator<String> distinct = nonLatchingFactory.get().distinct();
+        assertEquals("v1", distinct.next());
+        assertFalse(distinct.hasNext());
+        assertFalse(distinct.hasNext());
+
+        final ObjIterator<String> distinctBy = nonLatchingFactory.get().distinctBy(String::length);
+        assertEquals("v1", distinctBy.next());
+        assertFalse(distinctBy.hasNext());
+        assertFalse(distinctBy.hasNext());
+    }
+
+    @Test
+    public void testGenerateConditionalSupplierFailurePreservesHasNext() {
+        // A supplier failure must neither discard the approved slot nor re-run the stateful hasNext supplier.
+        final AtomicInteger hasNextCalls = new AtomicInteger();
+        final AtomicBoolean failOnce = new AtomicBoolean(true);
+        final ObjIterator<String> gen = ObjIterator.generate(() -> hasNextCalls.incrementAndGet() <= 2, () -> {
+            if (failOnce.getAndSet(false)) {
+                throw new IllegalStateException("transient supplier failure");
+            }
+            return "v" + hasNextCalls.get();
+        });
+
+        assertThrows(IllegalStateException.class, gen::next);
+        assertEquals(1, hasNextCalls.get());
+        assertTrue(gen.hasNext());
+        assertEquals(1, hasNextCalls.get());
+        assertEquals("v1", gen.next());
+        assertEquals("v2", gen.next());
+        assertFalse(gen.hasNext());
+        assertEquals(3, hasNextCalls.get());
+        assertThrows(NoSuchElementException.class, gen::next);
+    }
+
+    @Test
+    public void testGenerateWithStateSupplierFailurePreservesHasNext() {
+        // generate(init, Predicate, Function): same rule - the approved slot survives a supplier failure.
+        final AtomicInteger hasNextCalls = new AtomicInteger();
+        final AtomicBoolean failOnce = new AtomicBoolean(true);
+        final ObjIterator<String> gen = ObjIterator.generate("s", state -> hasNextCalls.incrementAndGet() <= 2, state -> {
+            if (failOnce.getAndSet(false)) {
+                throw new IllegalStateException("transient supplier failure");
+            }
+            return state + hasNextCalls.get();
+        });
+
+        assertThrows(IllegalStateException.class, gen::next);
+        assertEquals(1, hasNextCalls.get());
+        assertTrue(gen.hasNext());
+        assertEquals(1, hasNextCalls.get());
+        assertEquals("s1", gen.next());
+        assertEquals("s2", gen.next());
+        assertFalse(gen.hasNext());
+        assertEquals(3, hasNextCalls.get());
+    }
+
+    @Test
+    public void testGenerateWithStateAndPrevSupplierFailurePreservesHasNext() {
+        // generate(init, BiPredicate, BiFunction): the approved slot and 'prev' both survive a supplier failure.
+        final AtomicInteger hasNextCalls = new AtomicInteger();
+        final AtomicBoolean failNext = new AtomicBoolean(false);
+        final List<String> prevSeenByPredicate = new ArrayList<>();
+        final ObjIterator<String> gen = ObjIterator.generate("s", (final String state, final String prev) -> {
+            prevSeenByPredicate.add(prev);
+            return hasNextCalls.incrementAndGet() <= 2;
+        }, (final String state, final String prev) -> {
+            if (failNext.getAndSet(false)) {
+                throw new IllegalStateException("transient supplier failure");
+            }
+            return prev == null ? state : prev + state;
+        });
+
+        assertEquals("s", gen.next());
+        failNext.set(true);
+        assertThrows(IllegalStateException.class, gen::next);
+        assertEquals(2, hasNextCalls.get());
+        assertTrue(gen.hasNext());
+        assertEquals(2, hasNextCalls.get());
+        assertEquals("ss", gen.next());
+        assertFalse(gen.hasNext());
+        assertEquals(3, hasNextCalls.get());
+        assertEquals(Arrays.asList(null, "s", "ss"), prevSeenByPredicate);
+    }
+
+    @Test
+    public void testArrayAndSingletonIteratorsReleaseSourceOnExhaustion() throws Exception {
+        // of(T[], from, to) and just(T) null their reference once exhausted. The anonymous classes used to keep
+        // a second, synthetic copy of the captured parameter (val$a / val$value), so nothing was released.
+        // Reachability is checked deterministically through the iterator's own fields instead of System.gc().
+        final String[] array = { "a", "b", "c" };
+
+        final ObjIterator<String> byNext = ObjIterator.of(array, 1, 3);
+        assertTrue(referencesFromFields(byNext, array));
+        assertEquals("b", byNext.next());
+        assertTrue(referencesFromFields(byNext, array));
+        assertEquals("c", byNext.next());
+        assertFalse(referencesFromFields(byNext, array));
+        assertFalse(byNext.hasNext());
+        assertThrows(NoSuchElementException.class, byNext::next);
+
+        final ObjIterator<String> byToList = ObjIterator.of(array);
+        assertEquals(Arrays.asList("a", "b", "c"), byToList.toList());
+        assertFalse(referencesFromFields(byToList, array));
+        assertEquals(0, byToList.toList().size());
+
+        final ObjIterator<String> byToArray = ObjIterator.of(array);
+        assertArrayEquals(new Object[] { "a", "b", "c" }, byToArray.toArray());
+        assertFalse(referencesFromFields(byToArray, array));
+
+        final ObjIterator<String> byTypedToArray = ObjIterator.of(array);
+        assertArrayEquals(array, byTypedToArray.toArray(new String[0]));
+        assertFalse(referencesFromFields(byTypedToArray, array));
+
+        final ObjIterator<String> byCount = ObjIterator.of(array);
+        assertEquals(3L, byCount.count());
+        assertFalse(referencesFromFields(byCount, array));
+        assertEquals(0L, byCount.count());
+
+        final Object value = new Object();
+
+        final ObjIterator<Object> single = ObjIterator.just(value);
+        assertTrue(referencesFromFields(single, value));
+        assertSame(value, single.next());
+        assertFalse(referencesFromFields(single, value));
+        assertFalse(single.hasNext());
+
+        final ObjIterator<Object> singleCounted = ObjIterator.just(value);
+        assertEquals(1L, singleCounted.count());
+        assertFalse(referencesFromFields(singleCounted, value));
+        assertEquals(0L, singleCounted.count());
+    }
+
+    private static boolean referencesFromFields(final Object holder, final Object target) throws IllegalAccessException {
+        for (Class<?> cls = holder.getClass(); cls != null && cls != Object.class; cls = cls.getSuperclass()) {
+            for (java.lang.reflect.Field field : cls.getDeclaredFields()) {
+                if (field.getType().isPrimitive() || java.lang.reflect.Modifier.isStatic(field.getModifiers())) {
+                    continue;
+                }
+
+                field.setAccessible(true);
+
+                if (field.get(holder) == target) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    @Test
+    public void testOfArrayRangeToArrayTypedArrayStoreExceptionPreservesCursor() {
+        final ObjIterator<Object> iter = ObjIterator.of(new Object[] { "ok", 42, "tail" }, 0, 3);
+        assertEquals("ok", iter.next());
+        assertThrows(ArrayStoreException.class, () -> iter.toArray(new String[0]));
+        // Cursor and backing array must remain intact after ArrayStoreException
+        assertTrue(iter.hasNext());
+        assertEquals(42, iter.next());
+        assertEquals("tail", iter.next());
+        assertFalse(iter.hasNext());
+    }
+
+    @Test
+    public void testSkipFastPathBulkDelegationAndGeneratorLimitFieldRelease() throws Exception {
+        final String[] backing = { "a", "b", "c", "d", "e" };
+
+        final ObjIterator<String> arrBase = ObjIterator.of(backing, 1, 5);
+        final ObjIterator<String> arrSkipped = arrBase.skip(2);
+        assertTrue(referencesFromFields(arrBase, backing));
+        assertThrows(NullPointerException.class, () -> arrSkipped.toArray((String[]) null));
+        assertThrows(IllegalArgumentException.class, () -> arrSkipped.foreachRemaining(null));
+        assertThrows(IllegalArgumentException.class, () -> arrSkipped.foreachIndexed(null));
+        assertEquals(2L, arrSkipped.count());
+        assertFalse(referencesFromFields(arrBase, backing));
+
+        assertArrayEquals(new Object[] { "c", "d" }, ObjIterator.of(backing, 1, 4).skip(1).toArray());
+        assertArrayEquals(new String[] { "c", "d" }, ObjIterator.of(backing, 1, 4).skip(1).toArray(new String[0]));
+        assertEquals(List.of("c", "d"), ObjIterator.of(backing, 1, 4).skip(1).toList());
+
+        final List<String> indexed = new ArrayList<>();
+        ObjIterator.of(backing, 0, 4).skip(2).foreachIndexed((idx, v) -> indexed.add(idx + ":" + v));
+        assertEquals(List.of("0:c", "1:d"), indexed);
+
+        // Non-array skip bulk terminals and null pre-checks
+        assertSame(ObjIterator.empty(), ObjIterator.empty().skip(5));
+        final AtomicInteger pulled = new AtomicInteger();
+        final ObjIterator<String> nonArrSkipped = ObjIterator.of(new Iterator<String>() {
+            private final Iterator<String> delegate = List.of("x", "y", "z").iterator();
+
+            @Override
+            public boolean hasNext() {
+                return delegate.hasNext();
+            }
+
+            @Override
+            public String next() {
+                pulled.incrementAndGet();
+                return delegate.next();
+            }
+        }).skip(1);
+        assertThrows(NullPointerException.class, () -> nonArrSkipped.toArray((String[]) null));
+        assertThrows(IllegalArgumentException.class, () -> nonArrSkipped.foreachRemaining(null));
+        assertThrows(IllegalArgumentException.class, () -> nonArrSkipped.foreachIndexed(null));
+        assertEquals(0, pulled.get());
+        assertArrayEquals(new String[] { "y", "z" }, nonArrSkipped.toArray(new String[0]));
+        assertEquals(3, pulled.get());
+
+        // Conditional generate (3 overloads) & limit(long) clear captured references upon exhaustion
+        final java.util.function.BooleanSupplier condHasNext = new java.util.function.BooleanSupplier() {
+            private boolean once = true;
+
+            @Override
+            public boolean getAsBoolean() {
+                final boolean r = once;
+                once = false;
+                return r;
+            }
+        };
+        final Supplier<String> condSup = () -> new String("v");
+        final ObjIterator<String> gen1 = ObjIterator.generate(condHasNext, condSup);
+        assertTrue(referencesFromFields(gen1, condHasNext));
+        assertEquals("v", gen1.next());
+        assertFalse(gen1.hasNext());
+        assertFalse(referencesFromFields(gen1, condHasNext));
+        assertFalse(referencesFromFields(gen1, condSup));
+
+        final Object seed = new Object();
+        final java.util.function.Predicate<Object> statePred = new java.util.function.Predicate<>() {
+            private boolean once = true;
+
+            @Override
+            public boolean test(final Object s) {
+                final boolean r = once;
+                once = false;
+                return r;
+            }
+        };
+        final java.util.function.Function<Object, String> stateFn = s -> "ok";
+        final ObjIterator<String> gen2 = ObjIterator.generate(seed, statePred, stateFn);
+        assertTrue(referencesFromFields(gen2, seed));
+        assertEquals("ok", gen2.next());
+        assertFalse(gen2.hasNext());
+        assertFalse(referencesFromFields(gen2, seed));
+        assertFalse(referencesFromFields(gen2, statePred));
+        assertFalse(referencesFromFields(gen2, stateFn));
+
+        final Object biSeed = new Object();
+        final String produced = new String("gen3");
+        final java.util.function.BiPredicate<Object, String> biPred = (s, p) -> p == null;
+        final java.util.function.BiFunction<Object, String, String> biFn = (s, p) -> produced;
+        final ObjIterator<String> gen3 = ObjIterator.generate(biSeed, biPred, biFn);
+        assertEquals(produced, gen3.next());
+        assertFalse(gen3.hasNext());
+        assertFalse(referencesFromFields(gen3, biSeed));
+        assertFalse(referencesFromFields(gen3, produced));
+        assertFalse(referencesFromFields(gen3, biPred));
+        assertFalse(referencesFromFields(gen3, biFn));
+
+        final ObjIterator<String> upstream = ObjIterator.of("a", "b", "c");
+        final ObjIterator<String> limited = upstream.limit(1);
+        assertTrue(referencesFromFields(limited, upstream));
+        assertEquals("a", limited.next());
+        assertFalse(referencesFromFields(limited, upstream));
+        assertFalse(limited.hasNext());
+
+        assertSame(ObjIterator.empty(), ObjIterator.empty().skipAndLimit(2, 3));
+        assertSame(ObjIterator.empty(), ObjIterator.empty().indexed());
+        assertSame(ObjIterator.empty(), IntIterator.EMPTY.indexed());
+        assertSame(ObjIterator.empty(), LongIterator.EMPTY.indexed(5));
+        assertSame(ObjIterator.empty(), DoubleIterator.EMPTY.indexed());
+        assertThrows(IllegalArgumentException.class, () -> IntIterator.EMPTY.indexed(-1));
+
+        final ObjIterator<String> filterSrc = ObjIterator.of("a", "b");
+        final java.util.function.Predicate<String> filterPred = s -> s.equals("a");
+        final ObjIterator<String> filtered = filterSrc.filter(filterPred);
+        assertEquals(List.of("a"), filtered.toList());
+        assertFalse(referencesFromFields(filtered, filterSrc));
+        assertFalse(referencesFromFields(filtered, filterPred));
+
+        final ObjIterator<String> distSrc = ObjIterator.of("a", "a");
+        final ObjIterator<String> dist = distSrc.distinct();
+        assertEquals(List.of("a"), dist.toList());
+        assertFalse(referencesFromFields(dist, distSrc));
+
+        final ObjIterator<String> distBySrc = ObjIterator.of("a", "A");
+        final java.util.function.Function<String, String> keyFn = String::toLowerCase;
+        final ObjIterator<String> distBy = distBySrc.distinctBy(keyFn);
+        assertEquals(List.of("a"), distBy.toList());
+        assertFalse(referencesFromFields(distBy, distBySrc));
+        assertFalse(referencesFromFields(distBy, keyFn));
+    }
 }

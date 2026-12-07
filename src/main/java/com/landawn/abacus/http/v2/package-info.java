@@ -13,7 +13,7 @@
  */
 
 /**
- * Fluent HTTP request support built on the Java 11 {@link java.net.http.HttpClient}.
+ * Fluent HTTP request support built on the Java 11+ {@link java.net.http.HttpClient}.
  *
  * <p>{@link HttpRequest} constructs headers, query parameters, bodies, authentication, and timeouts,
  * then executes the request synchronously or as a {@link java.util.concurrent.CompletableFuture}.

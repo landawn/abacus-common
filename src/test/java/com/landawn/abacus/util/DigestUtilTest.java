@@ -1241,4 +1241,37 @@ public class DigestUtilTest extends TestBase {
         assertTrue(DigestUtil.getDigest(null, fallback) == fallback);
         assertFalse(DigestUtil.isAvailable(null));
     }
+
+    @Test
+    public void testMultiChunkFileAndPathDigest() throws IOException {
+        final byte[] multiChunkData = new byte[DigestUtil.BUFFER_SIZE * 3 + 357];
+        for (int i = 0; i < multiChunkData.length; i++) {
+            multiChunkData[i] = (byte) (i * 31 + 17);
+        }
+        try (FileOutputStream fos = new FileOutputStream(tempFile)) {
+            fos.write(multiChunkData);
+        }
+
+        final byte[] expected = DigestUtil.sha256(multiChunkData);
+        assertArrayEquals(expected, DigestUtil.digest(DigestUtil.getSha256Digest(), tempFile));
+        assertArrayEquals(expected, DigestUtil.digest(DigestUtil.getSha256Digest(), tempPath, StandardOpenOption.READ));
+    }
+
+    @Test
+    public void testUtf8ChunkEndNearMaxStringLength() {
+        final int length = Integer.MAX_VALUE - 8;
+        final int chunk = DigestUtil.utf8ChunkEnd(0, length);
+        assertEquals(length, DigestUtil.utf8ChunkEnd(length - 1, length));
+        assertEquals(length, DigestUtil.utf8ChunkEnd(length - chunk, length));
+        assertEquals(length - 1, DigestUtil.utf8ChunkEnd(length - chunk - 1, length));
+    }
+
+    @Test
+    public void testUnpairedSurrogateRejectedInStringDigests() {
+        final String loneHighSurrogate = "abc\uD800def";
+        final String loneLowSurrogate = "abc\uDC00def";
+        assertThrows(IllegalArgumentException.class, () -> DigestUtil.md5(loneHighSurrogate));
+        assertThrows(IllegalArgumentException.class, () -> DigestUtil.sha256Hex(loneLowSurrogate));
+        assertThrows(IllegalArgumentException.class, () -> DigestUtil.updateDigest(DigestUtil.getSha256Digest(), loneHighSurrogate));
+    }
 }

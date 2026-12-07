@@ -19,6 +19,8 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 
+import com.landawn.abacus.annotation.MayReturnNull;
+
 /**
  * A generic Properties class that implements the Map interface.
  * This class provides a generic wrapper around a Map with additional convenience methods
@@ -171,6 +173,7 @@ public class Properties<K, V> implements Map<K, V> {
      * @see #getOrDefault(Object, Object)
      * @see #getOrDefault(Object, Object, Class)
      */
+    @MayReturnNull
     public <T> T get(final Object propName, final Class<? extends T> targetType)
             throws IllegalArgumentException, NumberFormatException, ArithmeticException, RuntimeException {
         N.checkArgNotNull(targetType, cs.targetType);
@@ -236,6 +239,7 @@ public class Properties<K, V> implements Map<K, V> {
      * @see #get(Object, Class)
      * @see #getOrDefault(Object, Object)
      */
+    @MayReturnNull
     public <T> T getOrDefault(final Object propName, final T defaultValue, final Class<? extends T> targetType)
             throws IllegalArgumentException, NumberFormatException, ArithmeticException, RuntimeException {
         N.checkArgNotNull(targetType, cs.targetType);
@@ -471,7 +475,10 @@ public class Properties<K, V> implements Map<K, V> {
 
     /**
      * Returns a Set view of the keys contained in this map.
-     * The set is backed by the map, so changes to the map are reflected in the set, and vice-versa.
+     * The set is backed by the current underlying map, so ordinary map modifications are reflected
+     * in the set, and vice-versa. If the backing map reference is atomically replaced (for example,
+     * during an auto-refresh reload by {@link PropertiesUtil}), previously obtained views continue
+     * to refer to the prior map snapshot.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -490,7 +497,10 @@ public class Properties<K, V> implements Map<K, V> {
 
     /**
      * Returns a Collection view of the values contained in this map.
-     * The collection is backed by the map, so changes to the map are reflected in the collection, and vice-versa.
+     * The collection is backed by the current underlying map, so ordinary map modifications are reflected
+     * in the collection, and vice-versa. If the backing map reference is atomically replaced (for example,
+     * during an auto-refresh reload by {@link PropertiesUtil}), previously obtained views continue
+     * to refer to the prior map snapshot.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -509,7 +519,10 @@ public class Properties<K, V> implements Map<K, V> {
 
     /**
      * Returns a Set view of the mappings contained in this map.
-     * The set is backed by the map, so changes to the map are reflected in the set, and vice-versa.
+     * The set is backed by the current underlying map, so ordinary map modifications are reflected
+     * in the set, and vice-versa. If the backing map reference is atomically replaced (for example,
+     * during an auto-refresh reload by {@link PropertiesUtil}), previously obtained views continue
+     * to refer to the prior map snapshot.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -576,7 +589,6 @@ public class Properties<K, V> implements Map<K, V> {
      * props.clear();
      * boolean empty = props.isEmpty();   // returns true
      * }</pre>
-     *
      */
     @Override
     public void clear() {
@@ -605,11 +617,7 @@ public class Properties<K, V> implements Map<K, V> {
      * @return a new Properties instance containing a shallow copy of this instance's mappings
      */
     public Properties<K, V> copy() {
-        final Properties<K, V> copy = new Properties<>();
-
-        copy.values.putAll(values);
-
-        return copy;
+        return new Properties<>(new LinkedHashMap<>(values));
     }
 
     /**
@@ -669,19 +677,34 @@ public class Properties<K, V> implements Map<K, V> {
      */
     @Override
     public String toString() {
-        final StringBuilder text = new StringBuilder("{");
-        final var entries = values.entrySet().iterator();
-        while (entries.hasNext()) {
-            final var entry = entries.next();
-            // The backing map cannot recognize a reference to its public wrapper as self-reference.
-            text.append(entry.getKey() == this ? "(this Map)" : entry.getKey());
-            text.append('=');
-            text.append(entry.getValue() == this ? "(this Map)" : entry.getValue());
-            if (entries.hasNext()) {
-                text.append(", ");
-            }
+        final Map<K, V> map = values;
+
+        if (map.isEmpty()) {
+            return "{}";
         }
-        return text.append('}').toString();
+
+        final StringBuilder text = Objectory.createStringBuilder();
+
+        try {
+            text.append('{');
+            final var entries = map.entrySet().iterator();
+
+            while (entries.hasNext()) {
+                final var entry = entries.next();
+                // The backing map cannot recognize a reference to its public wrapper as self-reference.
+                text.append(entry.getKey() == this ? "(this Map)" : entry.getKey());
+                text.append('=');
+                text.append(entry.getValue() == this ? "(this Map)" : entry.getValue());
+
+                if (entries.hasNext()) {
+                    text.append(", ");
+                }
+            }
+
+            return text.append('}').toString();
+        } finally {
+            Objectory.recycle(text);
+        }
     }
 
     /**

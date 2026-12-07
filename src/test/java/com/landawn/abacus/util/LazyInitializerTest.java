@@ -228,4 +228,9 @@ public class LazyInitializerTest extends TestBase {
         final IllegalStateException first = assertThrows(IllegalStateException.class, lazy::get);
         assertTrue(first.getMessage().contains("Recursive"));
     }
+
+    @Test
+    public void testConstructorRejectsNullSupplier() {
+        assertThrows(IllegalArgumentException.class, () -> new LazyInitializer<>(null));
+    }
 }

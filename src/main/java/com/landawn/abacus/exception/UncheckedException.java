@@ -14,6 +14,9 @@
 
 package com.landawn.abacus.exception;
 
+import java.io.IOException;
+import java.io.InvalidObjectException;
+import java.io.ObjectInputStream;
 import java.io.Serial;
 
 import com.landawn.abacus.util.N;
@@ -152,6 +155,23 @@ public class UncheckedException extends RuntimeException {
             for (final Throwable suppressedException : suppressedExceptions) {
                 this.addSuppressed(suppressedException);
             }
+        }
+    }
+
+    /**
+     * Deserializes this exception and validates that its wrapped cause is non-null.
+     *
+     * @param in the stream from which to read this exception
+     * @throws IOException if an I/O error occurs or the deserialized cause is {@code null}
+     * @throws ClassNotFoundException if the class of a serialized object cannot be found
+     */
+    @Serial
+    private void readObject(final ObjectInputStream in) throws IOException, ClassNotFoundException {
+        in.defaultReadObject();
+
+        // Use super.getCause() rather than getCause() so subclass covariant overrides do not cast before their own readObject runs.
+        if (super.getCause() == null) {
+            throw new InvalidObjectException("Cause must not be null");
         }
     }
 

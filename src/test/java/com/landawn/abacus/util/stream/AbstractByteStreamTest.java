@@ -2287,4 +2287,156 @@ public class AbstractByteStreamTest extends TestBase {
         }
     }
     // ---- deep review 2026-11-02b G123 end ----
+
+    @Test
+    public void testCycledRoundsEndsOnFinalElement() {
+        final ByteIterator iter = ByteStream.of(ByteIterator.of((byte) 1, (byte) 2)).cycled(2).iterator();
+
+        assertEquals((byte) 1, iter.nextByte());
+        assertEquals((byte) 2, iter.nextByte());
+        assertEquals((byte) 1, iter.nextByte());
+        assertEquals((byte) 2, iter.nextByte());
+
+        assertFalse(iter.hasNext());
+        assertThrows(NoSuchElementException.class, iter::nextByte);
+
+        final ByteIterator emptyIter = ByteStream.of(ByteIterator.of(new byte[0])).cycled(3).iterator();
+        assertFalse(emptyIter.hasNext());
+    }
+
+    @Test
+    public void testSetOpsCloseStreamOnFailingCollection() {
+        final RuntimeException boom = new RuntimeException("collection boom");
+        final Collection<Byte> failing = new java.util.AbstractCollection<>() {
+            @Override
+            public java.util.Iterator<Byte> iterator() {
+                throw boom;
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+        };
+
+        final java.util.concurrent.atomic.AtomicBoolean closed1 = new java.util.concurrent.atomic.AtomicBoolean();
+        final ByteStream s1 = createByteStream((byte) 1, (byte) 2).onClose(() -> closed1.set(true));
+        org.junit.jupiter.api.Assertions.assertSame(boom, assertThrows(RuntimeException.class, () -> s1.intersection(failing)));
+        assertTrue(closed1.get());
+        assertTrue(s1.isClosed());
+
+        final java.util.concurrent.atomic.AtomicBoolean closed2 = new java.util.concurrent.atomic.AtomicBoolean();
+        final ByteStream s2 = createByteStream((byte) 1, (byte) 2).onClose(() -> closed2.set(true));
+        org.junit.jupiter.api.Assertions.assertSame(boom, assertThrows(RuntimeException.class, () -> s2.difference(failing)));
+        assertTrue(closed2.get());
+        assertTrue(s2.isClosed());
+
+        final java.util.concurrent.atomic.AtomicBoolean closed3 = new java.util.concurrent.atomic.AtomicBoolean();
+        final ByteStream s3 = createByteStream((byte) 1, (byte) 2).onClose(() -> closed3.set(true));
+        org.junit.jupiter.api.Assertions.assertSame(boom, assertThrows(RuntimeException.class, () -> s3.symmetricDifference(failing)));
+        assertTrue(closed3.get());
+        assertTrue(s3.isClosed());
+    }
+
+    @Test
+    public void testWave6DelayRotatedFlatMapArraySetOpsAndReverseSorted() {
+        final ByteStream base = createByteStream((byte) 1, (byte) 2, (byte) 3);
+        org.junit.jupiter.api.Assertions.assertSame(base, base.delay(Duration.ZERO));
+        org.junit.jupiter.api.Assertions.assertSame(base, base.rotated(0));
+        assertArrayEquals(new byte[] { 1, 2, 3 }, base.toArray());
+
+        // flatMapArray stops immediately after close
+        try (ByteStream s = ByteStream.of(ByteIterator.of((byte) 1, (byte) 2)).flatMapArray(b -> new byte[] { b, (byte) (b + 10) })) {
+            final ByteIteratorEx it = s.iteratorEx();
+            assertEquals((byte) 1, it.nextByte());
+            s.close();
+            assertFalse(it.hasNext());
+            assertThrows(NoSuchElementException.class, it::nextByte);
+        }
+
+        // flatMapArrayToObj stops immediately after close too (owner lifted the V6 exemption on 2026-11-26; before, an
+        // iterator taken before close() continued with the next source element).
+        try (Stream<String> s = ByteStream.of(ByteIterator.of((byte) 1, (byte) 2)).flatMapArrayToObj(b -> new String[] { "a" + b, "b" + b })) {
+            final ObjIteratorEx<String> it = s.iteratorEx();
+            assertEquals("a1", it.next());
+            s.close();
+            assertFalse(it.hasNext());
+            assertThrows(NoSuchElementException.class, it::next);
+        }
+
+        // intersection with empty collection still drains upstream; negative bytes + null in c does not match primitive 0
+        final AtomicInteger drained = new AtomicInteger(0);
+        assertArrayEquals(new byte[0],
+                createByteStream((byte) 1, (byte) 2).peek(x -> drained.incrementAndGet()).intersection(Collections.emptyList()).toArray());
+        assertEquals(2, drained.get());
+
+        assertArrayEquals(new byte[] { Byte.MIN_VALUE, Byte.MAX_VALUE },
+                createByteStream(Byte.MIN_VALUE, (byte) -1, (byte) 0, Byte.MAX_VALUE).intersection(Arrays.asList(Byte.MIN_VALUE, null, Byte.MAX_VALUE))
+                        .toArray());
+        assertArrayEquals(new byte[] { (byte) -1, (byte) 0 },
+                createByteStream(Byte.MIN_VALUE, (byte) -1, (byte) 0).difference(Arrays.asList(Byte.MIN_VALUE, null)).toArray());
+
+        // symmetricDifference does not close parent stream mid-iteration and unboxes unmatched null via UNBOX
+        final List<Byte> right = Arrays.asList((byte) 2, null, (byte) 4);
+        final java.util.concurrent.atomic.AtomicBoolean parentClosed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        try (ByteStream sym = createByteStream((byte) 1, (byte) 2, (byte) 0).onClose(() -> parentClosed.set(true)).symmetricDifference(right)) {
+            final ByteIteratorEx it = sym.iteratorEx();
+            assertEquals((byte) 1, it.nextByte());
+            assertEquals((byte) 0, it.nextByte());
+            assertFalse(parentClosed.get());
+            assertEquals((byte) 0, it.nextByte());
+            assertEquals((byte) 4, it.nextByte());
+            assertFalse(it.hasNext());
+        }
+        assertTrue(parentClosed.get());
+
+        // reverseSorted full & partial toArray()
+        assertArrayEquals(new byte[] { 3, 2, 1 }, createByteStream((byte) 2, (byte) 1, (byte) 3).reverseSorted().toArray());
+        try (ByteStream rs = createByteStream((byte) 2, (byte) 1, (byte) 3).reverseSorted()) {
+            final ByteIteratorEx it = rs.iteratorEx();
+            assertEquals((byte) 3, it.nextByte());
+            assertArrayEquals(new byte[] { 2, 1 }, it.toArray());
+            assertArrayEquals(new byte[0], it.toArray());
+        }
+    }
+
+    @Test
+    public void testEmptyVarargsPrependAppendAndStaticSetOpIterators() {
+        final ByteStream sorted = createByteStream((byte) 1, (byte) 2, (byte) 3).sorted();
+        org.junit.jupiter.api.Assertions.assertSame(sorted, sorted.prepend());
+        org.junit.jupiter.api.Assertions.assertSame(sorted, sorted.prepend((byte[]) null));
+        org.junit.jupiter.api.Assertions.assertSame(sorted, sorted.append());
+        org.junit.jupiter.api.Assertions.assertSame(sorted, sorted.append((byte[]) null));
+        org.junit.jupiter.api.Assertions.assertSame(sorted, sorted.appendIfEmpty());
+        org.junit.jupiter.api.Assertions.assertSame(sorted, sorted.appendIfEmpty((byte[]) null));
+        org.junit.jupiter.api.Assertions.assertSame(sorted, sorted.sorted());
+        assertArrayEquals(new byte[] { 1, 2, 3 }, sorted.toArray());
+
+        try (ByteStream par = createByteStream((byte) 1, (byte) 2).parallel(2)) {
+            org.junit.jupiter.api.Assertions.assertSame(par, par.prepend());
+            org.junit.jupiter.api.Assertions.assertSame(par, par.append());
+            org.junit.jupiter.api.Assertions.assertSame(par, par.appendIfEmpty());
+            assertTrue(par.isParallel());
+        }
+
+        final ByteStream closed = createByteStream((byte) 1);
+        closed.close();
+        assertThrows(IllegalStateException.class, () -> closed.prepend());
+        assertThrows(IllegalStateException.class, () -> closed.append());
+        assertThrows(IllegalStateException.class, () -> closed.appendIfEmpty());
+
+        final AtomicInteger seen = new AtomicInteger();
+        final ByteIteratorEx interIt = createByteStream((byte) 1, (byte) 2, (byte) 2, (byte) 3).peek(v -> seen.incrementAndGet())
+                .intersection(Arrays.asList((byte) 2, "ignored", 999))
+                .iteratorEx();
+        assertEquals((byte) 2, interIt.nextByte());
+        assertFalse(interIt.hasNext());
+        assertEquals(4, seen.get());
+        assertThrows(NoSuchElementException.class, interIt::nextByte);
+
+        final ByteIteratorEx diffIt = createByteStream((byte) 1, (byte) 2, (byte) 2, (byte) 3).difference(Arrays.asList((byte) 2, "ignored", null))
+                .iteratorEx();
+        assertArrayEquals(new byte[] { 1, 2, 3 }, diffIt.toArray());
+        assertFalse(diffIt.hasNext());
+    }
 }

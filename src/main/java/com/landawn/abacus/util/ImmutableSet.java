@@ -14,7 +14,6 @@
 
 package com.landawn.abacus.util;
 
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
@@ -31,7 +30,7 @@ import com.landawn.abacus.annotation.Beta;
  * <p>Note: instances created via {@link #wrap(Set)} delegate to the supplied backing set; the immutability
  * guarantee then depends on that backing set not being modified externally.</p>
  *
- * <p>This class provides several static factory methods for creating instances:
+ * <p>This class provides several static factory methods for creating instances:</p>
  * <ul>
  *   <li>{@link #empty()} - returns an empty set</li>
  *   <li>{@link #of(Object)} (and arity-overloads up to ten elements) - creates sets with specific elements</li>
@@ -148,7 +147,7 @@ public class ImmutableSet<E> extends ImmutableCollection<E> implements Set<E> {
      * @return an ImmutableSet containing only the specified element.
      */
     public static <E> ImmutableSet<E> of(final E e1) {
-        final Set<E> set = N.newLinkedHashSet(1);
+        final Set<E> set = LinkedHashSet.newLinkedHashSet(1);
 
         set.add(e1);
 
@@ -176,7 +175,7 @@ public class ImmutableSet<E> extends ImmutableCollection<E> implements Set<E> {
      * @return an ImmutableSet containing the specified distinct elements.
      */
     public static <E> ImmutableSet<E> of(final E e1, final E e2) {
-        final Set<E> set = N.newLinkedHashSet(2);
+        final Set<E> set = LinkedHashSet.newLinkedHashSet(2);
 
         set.add(e1);
         set.add(e2);
@@ -202,7 +201,7 @@ public class ImmutableSet<E> extends ImmutableCollection<E> implements Set<E> {
      * @return an ImmutableSet containing the specified distinct elements.
      */
     public static <E> ImmutableSet<E> of(final E e1, final E e2, final E e3) {
-        final Set<E> set = N.newLinkedHashSet(3);
+        final Set<E> set = LinkedHashSet.newLinkedHashSet(3);
 
         set.add(e1);
         set.add(e2);
@@ -230,7 +229,7 @@ public class ImmutableSet<E> extends ImmutableCollection<E> implements Set<E> {
      * @return an ImmutableSet containing the specified distinct elements.
      */
     public static <E> ImmutableSet<E> of(final E e1, final E e2, final E e3, final E e4) {
-        final Set<E> set = N.newLinkedHashSet(4);
+        final Set<E> set = LinkedHashSet.newLinkedHashSet(4);
 
         set.add(e1);
         set.add(e2);
@@ -260,7 +259,7 @@ public class ImmutableSet<E> extends ImmutableCollection<E> implements Set<E> {
      * @return an ImmutableSet containing the specified distinct elements.
      */
     public static <E> ImmutableSet<E> of(final E e1, final E e2, final E e3, final E e4, final E e5) {
-        final Set<E> set = N.newLinkedHashSet(5);
+        final Set<E> set = LinkedHashSet.newLinkedHashSet(5);
 
         set.add(e1);
         set.add(e2);
@@ -292,7 +291,7 @@ public class ImmutableSet<E> extends ImmutableCollection<E> implements Set<E> {
      * @return an ImmutableSet containing the specified distinct elements.
      */
     public static <E> ImmutableSet<E> of(final E e1, final E e2, final E e3, final E e4, final E e5, final E e6) {
-        final Set<E> set = N.newLinkedHashSet(6);
+        final Set<E> set = LinkedHashSet.newLinkedHashSet(6);
 
         set.add(e1);
         set.add(e2);
@@ -326,7 +325,7 @@ public class ImmutableSet<E> extends ImmutableCollection<E> implements Set<E> {
      * @return an ImmutableSet containing the specified distinct elements.
      */
     public static <E> ImmutableSet<E> of(final E e1, final E e2, final E e3, final E e4, final E e5, final E e6, final E e7) {
-        final Set<E> set = N.newLinkedHashSet(7);
+        final Set<E> set = LinkedHashSet.newLinkedHashSet(7);
 
         set.add(e1);
         set.add(e2);
@@ -362,7 +361,7 @@ public class ImmutableSet<E> extends ImmutableCollection<E> implements Set<E> {
      * @return an ImmutableSet containing the specified distinct elements.
      */
     public static <E> ImmutableSet<E> of(final E e1, final E e2, final E e3, final E e4, final E e5, final E e6, final E e7, final E e8) {
-        final Set<E> set = N.newLinkedHashSet(8);
+        final Set<E> set = LinkedHashSet.newLinkedHashSet(8);
 
         set.add(e1);
         set.add(e2);
@@ -400,7 +399,7 @@ public class ImmutableSet<E> extends ImmutableCollection<E> implements Set<E> {
      * @return an ImmutableSet containing the specified distinct elements.
      */
     public static <E> ImmutableSet<E> of(final E e1, final E e2, final E e3, final E e4, final E e5, final E e6, final E e7, final E e8, final E e9) {
-        final Set<E> set = N.newLinkedHashSet(9);
+        final Set<E> set = LinkedHashSet.newLinkedHashSet(9);
 
         set.add(e1);
         set.add(e2);
@@ -441,7 +440,7 @@ public class ImmutableSet<E> extends ImmutableCollection<E> implements Set<E> {
      */
     public static <E> ImmutableSet<E> of(final E e1, final E e2, final E e3, final E e4, final E e5, final E e6, final E e7, final E e8, final E e9,
             final E e10) {
-        final Set<E> set = N.newLinkedHashSet(10);
+        final Set<E> set = LinkedHashSet.newLinkedHashSet(10);
 
         set.add(e1);
         set.add(e2);
@@ -492,7 +491,7 @@ public class ImmutableSet<E> extends ImmutableCollection<E> implements Set<E> {
         } else {
             // Fill the LinkedHashSet straight from the array; routing through copyOf(Collection) would build
             // an intermediate ArrayList first and then copy that into the set.
-            final Set<E> set = N.newLinkedHashSet(elements.length);
+            final Set<E> set = LinkedHashSet.newLinkedHashSet(elements.length);
 
             for (final E e : elements) {
                 set.add(e);
@@ -769,7 +768,9 @@ public class ImmutableSet<E> extends ImmutableCollection<E> implements Set<E> {
             assertNotBuilt();
 
             if (N.notEmpty(elements)) {
-                set.addAll(Arrays.asList(elements));
+                for (final E e : elements) {
+                    set.add(e);
+                }
             }
 
             return this;

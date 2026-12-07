@@ -637,4 +637,222 @@ public class ExceptionUtilTest extends TestBase {
         // Within the budget the original checked exception is found.
         assertSame(root, ExceptionUtil.tryToGetOriginalCheckedException(chain[5]));
     }
+
+    private static final class NonThrowableSample {
+    }
+
+    @Test
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public void testRegisterRuntimeExceptionMapperRejectsInvalidClasses() {
+        final Function mapper = e -> new RuntimeException();
+
+        // Primitive and array classes have getPackage() == null and must throw IllegalArgumentException, not NPE.
+        assertThrows(IllegalArgumentException.class, () -> ExceptionUtil.registerRuntimeExceptionMapper((Class) int.class, mapper));
+        assertThrows(IllegalArgumentException.class, () -> ExceptionUtil.registerRuntimeExceptionMapper((Class) int.class, mapper, true));
+        assertThrows(IllegalArgumentException.class, () -> ExceptionUtil.registerRuntimeExceptionMapper((Class) IOException[].class, mapper, true));
+
+        // Built-in classes (including java.* and com.landawn.abacus.*) are rejected by the built-in class check.
+        final IllegalArgumentException objEx = assertThrows(IllegalArgumentException.class,
+                () -> ExceptionUtil.registerRuntimeExceptionMapper((Class) Object.class, mapper, true));
+        assertTrue(objEx.getMessage().contains("built-in"), objEx.getMessage());
+
+        final IllegalArgumentException abacusSampleEx = assertThrows(IllegalArgumentException.class,
+                () -> ExceptionUtil.registerRuntimeExceptionMapper((Class) NonThrowableSample.class, mapper, true));
+        assertTrue(abacusSampleEx.getMessage().contains("built-in"), abacusSampleEx.getMessage());
+
+        // Raw non-Throwable classes outside built-in packages must reach and fail the Throwable assignability check.
+        assertFalse(N.isBuiltinClass(Test.class));
+        assertFalse(N.isBuiltinClass(org.junit.jupiter.api.Assertions.class));
+
+        final IllegalArgumentException nonThrowableEx1 = assertThrows(IllegalArgumentException.class,
+                () -> ExceptionUtil.registerRuntimeExceptionMapper((Class) Test.class, mapper));
+        assertTrue(nonThrowableEx1.getMessage().contains("must be assignable to Throwable"), nonThrowableEx1.getMessage());
+
+        final IllegalArgumentException nonThrowableEx2 = assertThrows(IllegalArgumentException.class,
+                () -> ExceptionUtil.registerRuntimeExceptionMapper((Class) org.junit.jupiter.api.Assertions.class, mapper, true));
+        assertTrue(nonThrowableEx2.getMessage().contains("must be assignable to Throwable"), nonThrowableEx2.getMessage());
+    }
+
+    @Test
+    public void testHasSQLCauseAndHasIOCauseRecognizeUncheckedSubclasses() {
+        final RuntimeException sqlSub = new UncheckedSQLException("sql wrapper", new SQLException("inner")) {
+            private static final long serialVersionUID = 1L;
+        };
+        assertTrue(ExceptionUtil.hasSQLCause(sqlSub));
+        assertTrue(ExceptionUtil.hasSQLCause(new RuntimeException("outer", sqlSub)));
+        assertTrue(ExceptionUtil.hasSQLCause(new RuntimeException("outer2", new RuntimeException("outer1", sqlSub))));
+
+        final RuntimeException abacusIoSub = new UncheckedIOException("io wrapper", new IOException("disk")) {
+            private static final long serialVersionUID = 1L;
+        };
+        assertTrue(ExceptionUtil.hasIOCause(abacusIoSub));
+        assertTrue(ExceptionUtil.hasIOCause(new RuntimeException("outer", abacusIoSub)));
+
+        final RuntimeException jdkIoSub = new java.io.UncheckedIOException("jdk io wrapper", new IOException("net")) {
+            private static final long serialVersionUID = 1L;
+        };
+        assertTrue(ExceptionUtil.hasIOCause(jdkIoSub));
+        assertTrue(ExceptionUtil.hasIOCause(new RuntimeException("outer", jdkIoSub)));
+    }
+
+    // Isolates the instanceof checks in isSQLRelated/isIORelated: these subclasses hide the wrapped
+    // SQLException/IOException (getCause() returns null) and their simple names differ from the wrapper names,
+    // so neither the cause-chain walk nor the simple-name comparison can recognise them.
+    @Test
+    public void testHasSQLCauseAndHasIOCauseRecognizeUncheckedSubclassesHidingTheirCause() {
+        class HiddenCauseSqlFailure extends UncheckedSQLException {
+            private static final long serialVersionUID = 1L;
+
+            HiddenCauseSqlFailure() {
+                super("sql wrapper", new SQLException("inner"));
+            }
+
+            @Override
+            public synchronized SQLException getCause() {
+                return null;
+            }
+        }
+
+        class HiddenCauseIoFailure extends UncheckedIOException {
+            private static final long serialVersionUID = 1L;
+
+            HiddenCauseIoFailure() {
+                super("io wrapper", new IOException("disk"));
+            }
+
+            @Override
+            public synchronized IOException getCause() {
+                return null;
+            }
+        }
+
+        class HiddenCauseJdkIoFailure extends java.io.UncheckedIOException {
+            private static final long serialVersionUID = 1L;
+
+            HiddenCauseJdkIoFailure() {
+                super("jdk io wrapper", new IOException("net"));
+            }
+
+            @Override
+            public synchronized IOException getCause() {
+                return null;
+            }
+        }
+
+        final RuntimeException sqlSub = new HiddenCauseSqlFailure();
+        assertNull(sqlSub.getCause());
+        assertFalse("UncheckedSQLException".equals(sqlSub.getClass().getSimpleName()));
+        assertTrue(ExceptionUtil.hasSQLCause(sqlSub));
+        assertTrue(ExceptionUtil.hasSQLCause(new RuntimeException("outer", sqlSub)));
+        assertTrue(ExceptionUtil.hasSQLCause(new RuntimeException("outer2", new RuntimeException("outer1", sqlSub))));
+        assertTrue(ExceptionUtil.hasSQLCause(new RuntimeException("outer3", new RuntimeException("outer2", new RuntimeException("outer1", sqlSub)))));
+        assertFalse(ExceptionUtil.hasIOCause(sqlSub));
+
+        final RuntimeException abacusIoSub = new HiddenCauseIoFailure();
+        assertNull(abacusIoSub.getCause());
+        assertFalse("UncheckedIOException".equals(abacusIoSub.getClass().getSimpleName()));
+        assertTrue(ExceptionUtil.hasIOCause(abacusIoSub));
+        assertTrue(ExceptionUtil.hasIOCause(new RuntimeException("outer", abacusIoSub)));
+        assertTrue(ExceptionUtil.hasIOCause(new RuntimeException("outer2", new RuntimeException("outer1", abacusIoSub))));
+        assertTrue(ExceptionUtil.hasIOCause(new RuntimeException("outer3", new RuntimeException("outer2", new RuntimeException("outer1", abacusIoSub)))));
+        assertFalse(ExceptionUtil.hasSQLCause(abacusIoSub));
+
+        final RuntimeException jdkIoSub = new HiddenCauseJdkIoFailure();
+        assertNull(jdkIoSub.getCause());
+        assertFalse("UncheckedIOException".equals(jdkIoSub.getClass().getSimpleName()));
+        assertTrue(ExceptionUtil.hasIOCause(jdkIoSub));
+        assertTrue(ExceptionUtil.hasIOCause(new RuntimeException("outer", jdkIoSub)));
+        assertTrue(ExceptionUtil.hasIOCause(new RuntimeException("outer2", new RuntimeException("outer1", jdkIoSub))));
+        assertTrue(ExceptionUtil.hasIOCause(new RuntimeException("outer3", new RuntimeException("outer2", new RuntimeException("outer1", jdkIoSub)))));
+        assertFalse(ExceptionUtil.hasSQLCause(jdkIoSub));
+    }
+
+    @Test
+    public void testCauseChainFastPathsHandleSelfAndMutualCycles() {
+        final Exception selfCycle = new Exception((String) null) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public synchronized Throwable getCause() {
+                return this;
+            }
+        };
+
+        assertFalse(ExceptionUtil.hasCause(selfCycle, IOException.class));
+        assertTrue(ExceptionUtil.hasCause(selfCycle, Exception.class));
+        assertFalse(ExceptionUtil.hasCause(selfCycle, t -> t instanceof IOException));
+        assertFalse(ExceptionUtil.hasSQLCause(selfCycle));
+        assertFalse(ExceptionUtil.hasIOCause(selfCycle));
+        assertEquals(List.of(selfCycle), ExceptionUtil.listCauses(selfCycle));
+        assertSame(selfCycle, ExceptionUtil.getRootCause(selfCycle));
+        assertEquals(Optional.empty(), ExceptionUtil.findCause(selfCycle, IOException.class));
+        assertEquals(selfCycle.getClass().getName(), ExceptionUtil.getErrorMessage(selfCycle));
+
+        final RuntimeException nodeA = new RuntimeException((String) null);
+        final IllegalStateException nodeB = new IllegalStateException((String) null, nodeA);
+        nodeA.initCause(nodeB);
+
+        assertTrue(ExceptionUtil.hasCause(nodeA, IllegalStateException.class));
+        assertFalse(ExceptionUtil.hasCause(nodeA, SQLException.class));
+        assertTrue(ExceptionUtil.hasCause(nodeA, t -> t instanceof IllegalStateException));
+        assertFalse(ExceptionUtil.hasSQLCause(nodeA));
+        assertFalse(ExceptionUtil.hasIOCause(nodeA));
+        assertEquals(List.of(nodeA, nodeB), ExceptionUtil.listCauses(nodeA));
+        assertSame(nodeB, ExceptionUtil.getRootCause(nodeA));
+        assertSame(nodeB, ExceptionUtil.findCause(nodeA, IllegalStateException.class).orElseNull());
+        assertEquals(Optional.empty(), ExceptionUtil.findCause(nodeA, IOException.class));
+        assertEquals("java.lang.RuntimeException", ExceptionUtil.getErrorMessage(nodeA));
+        assertEquals("RuntimeException|java.lang.RuntimeException", ExceptionUtil.getErrorMessage(nodeA, true));
+    }
+
+    @Test
+    public void testTryToGetOriginalCheckedExceptionSkipsBuiltinWrappersForPlainRuntimeExceptions() {
+        final IllegalStateException wrappedExec = new IllegalStateException(
+                new java.util.concurrent.ExecutionException(new IllegalArgumentException("unchecked")));
+        assertSame(wrappedExec, ExceptionUtil.tryToGetOriginalCheckedException(wrappedExec));
+
+        final RuntimeException wrappedInvoke = new RuntimeException(new java.lang.reflect.InvocationTargetException(new IllegalStateException("unchecked")));
+        assertSame(wrappedInvoke, ExceptionUtil.tryToGetOriginalCheckedException(wrappedInvoke));
+
+        final IOException io = new IOException("disk");
+        assertSame(io, ExceptionUtil.tryToGetOriginalCheckedException(new com.landawn.abacus.exception.UncheckedIOException(io)));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testToRuntimeExceptionRejectsNullReturnedByRegisteredMapper() throws Exception {
+        final Field registryField = ExceptionUtil.class.getDeclaredField("toRuntimeExceptionFuncMap");
+        final Field resolvedCacheField = ExceptionUtil.class.getDeclaredField("resolvedToRuntimeExceptionFuncCache");
+        final Field lockField = ExceptionUtil.class.getDeclaredField("runtimeExceptionMapperLock");
+        registryField.setAccessible(true);
+        resolvedCacheField.setAccessible(true);
+        lockField.setAccessible(true);
+
+        final Map<Class<? extends Throwable>, Function<Throwable, RuntimeException>> registry = (Map<Class<? extends Throwable>, Function<Throwable, RuntimeException>>) registryField
+                .get(null);
+        final Object mapperLock = lockField.get(null);
+        final Function<Throwable, RuntimeException> previousRegistration;
+
+        synchronized (mapperLock) {
+            previousRegistration = registry.remove(MockitoException.class);
+            ((ClassValue<?>) resolvedCacheField.get(null)).remove(MissingMethodInvocationException.class);
+        }
+
+        try {
+            ExceptionUtil.registerRuntimeExceptionMapper(MockitoException.class, e -> null, true);
+
+            final NullPointerException ex = assertThrows(NullPointerException.class,
+                    () -> ExceptionUtil.toRuntimeException(new MissingMethodInvocationException("null-mapper")));
+            assertTrue(ex.getMessage().contains("runtimeExceptionMapper"), ex.getMessage());
+        } finally {
+            synchronized (mapperLock) {
+                if (previousRegistration == null) {
+                    registry.remove(MockitoException.class);
+                } else {
+                    registry.put(MockitoException.class, previousRegistration);
+                }
+                ((ClassValue<?>) resolvedCacheField.get(null)).remove(MissingMethodInvocationException.class);
+            }
+        }
+    }
 }

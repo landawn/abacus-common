@@ -150,11 +150,82 @@ public class InternalUtilTest extends TestBase {
     }
 
     @Test
+    public void testGetInternalArray_NonArrayListReturnsNull() {
+        assertNull(InternalUtil.getInternalArray(List.of("a", "b")));
+        assertNull(InternalUtil.getInternalArray(new java.util.LinkedList<>(List.of("a"))));
+    }
+
+    @Test
+    public void testCalculatePoolSize_MemoryScalingAndOverflow() {
+        final long unit = 256L * 1024 * 1024;
+        assertEquals(1000, InternalUtil.calculatePoolSize(-1L));
+        assertEquals(1000, InternalUtil.calculatePoolSize(0L));
+        assertEquals(1000, InternalUtil.calculatePoolSize(unit));
+        assertEquals(2000, InternalUtil.calculatePoolSize(2 * unit));
+        assertEquals(8000, InternalUtil.calculatePoolSize(8 * unit));
+        assertEquals(8192, InternalUtil.calculatePoolSize(9 * unit));
+        assertEquals(8192, InternalUtil.calculatePoolSize(600L * 1024 * 1024 * 1024 * 1024));
+        assertEquals(8192, InternalUtil.calculatePoolSize(Long.MAX_VALUE));
+    }
+
+    @Test
     public void testCreateListWithNoElements() {
         final List<String> list = InternalUtil.createList();
         assertTrue(list.isEmpty());
         assertTrue(list instanceof ArrayList);
         list.add("x");
         assertEquals(1, list.size());
+    }
+
+    @Test
+    public void testCreateList_NullAndNonEmptyIndependentCopy() {
+        final List<String> fromNull = InternalUtil.createList((String[]) null);
+        assertTrue(fromNull.isEmpty());
+        assertTrue(fromNull instanceof ArrayList);
+
+        final String[] array = { "a", "b", "c" };
+        final List<String> list = InternalUtil.createList(array);
+        assertEquals(List.of("a", "b", "c"), list);
+        array[0] = "mutated";
+        assertEquals("a", list.get(0));
+        list.add("d");
+        assertEquals(4, list.size());
+    }
+
+    @Test
+    public void testIsIndexReadable() {
+        // Exactly ArrayList, Arrays.asList(..) and List.of(..): reading these by index equals iterating them.
+        assertTrue(InternalUtil.isIndexReadable(new ArrayList<>()));
+        assertTrue(InternalUtil.isIndexReadable(new ArrayList<>(List.of(1, 2))));
+        assertTrue(InternalUtil.isIndexReadable(java.util.Arrays.asList()));
+        assertTrue(InternalUtil.isIndexReadable(java.util.Arrays.asList(1, null)));
+        assertTrue(InternalUtil.isIndexReadable(List.of()));
+        assertTrue(InternalUtil.isIndexReadable(List.of(1)));
+        assertTrue(InternalUtil.isIndexReadable(List.of(1, 2)));
+        assertTrue(InternalUtil.isIndexReadable(List.of(1, 2, 3)));
+        assertTrue(InternalUtil.isIndexReadable(List.of(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)));
+
+        // Not a subclass: it may override iterator() or get(int).
+        assertTrue(!InternalUtil.isIndexReadable(new ArrayList<Integer>() {
+            private static final long serialVersionUID = 1L;
+        }));
+
+        // RandomAccess is not enough: only the iterator of a CopyOnWriteArrayList is a consistent snapshot, and a
+        // wrapper around one cannot be seen through.
+        final List<Integer> cow = new java.util.concurrent.CopyOnWriteArrayList<>(List.of(1, 2));
+        assertTrue(!InternalUtil.isIndexReadable(cow));
+        assertTrue(!InternalUtil.isIndexReadable(java.util.Collections.synchronizedList(cow)));
+        assertTrue(!InternalUtil.isIndexReadable(java.util.Collections.unmodifiableList(cow)));
+        assertTrue(!InternalUtil.isIndexReadable(java.util.Collections.unmodifiableList(new ArrayList<>(cow))));
+        assertTrue(!InternalUtil.isIndexReadable(new java.util.Vector<>(cow)));
+        assertTrue(!InternalUtil.isIndexReadable(new java.util.LinkedList<>(cow)));
+        assertTrue(!InternalUtil.isIndexReadable(new ArrayList<>(cow).subList(0, 1)));
+        assertTrue(!InternalUtil.isIndexReadable(java.util.Collections.emptyList()));
+        assertTrue(!InternalUtil.isIndexReadable(java.util.Collections.singletonList(1)));
+
+        assertTrue(!InternalUtil.isIndexReadable(new java.util.HashSet<>(cow)));
+        assertTrue(!InternalUtil.isIndexReadable(new Object[0]));
+        assertTrue(!InternalUtil.isIndexReadable("abc"));
+        assertTrue(!InternalUtil.isIndexReadable(null));
     }
 }

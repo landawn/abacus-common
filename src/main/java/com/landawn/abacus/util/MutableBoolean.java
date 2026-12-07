@@ -27,11 +27,16 @@ import java.io.Serializable;
  * negate flags in lambda expressions, or store changing boolean values in collections
  * without creating new Boolean objects.</p>
  *
- * <p><strong>Note: This class is NOT thread-safe.</strong> If multiple threads access a
- * MutableBoolean instance concurrently, and at least one thread modifies it, external
- * synchronization is required.</p>
+ * <p><strong>Thread Safety:</strong> The internal {@code boolean} field is declared {@code volatile}
+ * so that individual reads ({@link #value()}, {@link #isTrue()}, {@link #isFalse()}) and writes
+ * ({@link #setValue(boolean)}, {@link #setTrue()}, {@link #setFalse()}) are immediately visible across
+ * threads (for example, when used as a shared flag in parallel stream operations). However, compound
+ * operations such as {@link #getAndSet(boolean)}, {@link #getAndNegate()}, {@link #negateAndGet()},
+ * {@link #negate()}, and {@link #setIf(Throwables.BooleanPredicate, boolean)} are <strong>NOT atomic</strong>.
+ * If multiple threads perform concurrent compound updates, external synchronization or
+ * {@link java.util.concurrent.atomic.AtomicBoolean} is required.</p>
  *
- * <p><strong>Note:</strong> this class has value-based {@code equals}/{@code hashCode} but is
+ * <p><strong>Note:</strong> This class has value-based {@code equals}/{@code hashCode} but is
  * mutable. Do not mutate an instance while it is in use as a key in a hash-based collection or as
  * an element of a hash set; changing the value can make the entry unreachable in its current
  * bucket.</p>
@@ -52,7 +57,6 @@ import java.io.Serializable;
  *
  * <p>Note: This class is adapted from Apache Commons Lang.</p>
  *
- * @version $Id: MutableBoolean.java 1669791 2015-03-28 15:22:59Z britter $
  * @see Boolean
  * @see Serializable
  * @see Comparable
@@ -203,7 +207,7 @@ public final class MutableBoolean implements Mutable, Serializable, Comparable<M
      */
     public boolean setAndGet(final boolean newValue) {
         this.value = newValue;
-        return this.value;
+        return newValue;
     }
 
     /**
@@ -219,7 +223,7 @@ public final class MutableBoolean implements Mutable, Serializable, Comparable<M
      */
     public boolean getAndNegate() { // NOSONAR
         final boolean result = value;
-        value = !value;
+        value = !result;
         return result;
     }
 
@@ -235,8 +239,9 @@ public final class MutableBoolean implements Mutable, Serializable, Comparable<M
      * @return the value after negating
      */
     public boolean negateAndGet() {
-        value = !value;
-        return value;
+        final boolean next = !value;
+        value = next;
+        return next;
     }
 
     /**
@@ -366,7 +371,7 @@ public final class MutableBoolean implements Mutable, Serializable, Comparable<M
      */
     @Override
     public int compareTo(final MutableBoolean other) throws NullPointerException {
-        return (value == other.value) ? 0 : (value ? 1 : -1);
+        return Boolean.compare(value, other.value);
     }
 
     //-----------------------------------------------------------------------
@@ -388,17 +393,14 @@ public final class MutableBoolean implements Mutable, Serializable, Comparable<M
      */
     @Override
     public boolean equals(final Object obj) {
-        if (obj instanceof MutableBoolean) {
-            return value == ((MutableBoolean) obj).value;
-        }
-        return false;
+        return obj instanceof MutableBoolean other && value == other.value;
     }
 
     /**
      * Returns a hash code for this MutableBoolean.
-     * The hash code is the same as {@code Boolean.TRUE.hashCode()} for {@code true} values
-     * and {@code Boolean.FALSE.hashCode()} for {@code false} values, ensuring consistency
-     * with the standard Boolean class.
+     * The hash code is computed using {@link Boolean#hashCode(boolean)} ({@code 1231} for {@code true}
+     * and {@code 1237} for {@code false}), matching {@code Boolean.TRUE.hashCode()} and
+     * {@code Boolean.FALSE.hashCode()}.
      *
      * <p>Note, however, that the value is mutable: do not mutate an instance while it is in use as a
      * key in a hash-based collection, because changing the value can make the entry unreachable in
@@ -407,14 +409,14 @@ public final class MutableBoolean implements Mutable, Serializable, Comparable<M
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MutableBoolean flag = MutableBoolean.of(true);
-     * int hash = flag.hashCode();   // returns same as Boolean.TRUE.hashCode()
+     * int hash = flag.hashCode();   // returns Boolean.hashCode(true)
      * }</pre>
      *
      * @return a suitable hash code
      */
     @Override
     public int hashCode() {
-        return value ? Boolean.TRUE.hashCode() : Boolean.FALSE.hashCode();
+        return Boolean.hashCode(value);
     }
 
     //-----------------------------------------------------------------------

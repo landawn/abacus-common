@@ -132,4 +132,64 @@ public class ArrayRepeatTest extends ArrayTestSupport {
         assertThrows(IllegalArgumentException.class, () -> Array.repeatNonNull("x", -1));
     }
 
+    @Test
+    public void testRepeat_ZeroCountAndDefaultValues() {
+        assertSame(N.EMPTY_BOOLEAN_ARRAY, Array.repeat(true, 0));
+        assertSame(N.EMPTY_CHAR_ARRAY, Array.repeat('a', 0));
+        assertSame(N.EMPTY_BYTE_ARRAY, Array.repeat((byte) 1, 0));
+        assertSame(N.EMPTY_SHORT_ARRAY, Array.repeat((short) 1, 0));
+        assertSame(N.EMPTY_INT_ARRAY, Array.repeat(1, 0));
+        assertSame(N.EMPTY_LONG_ARRAY, Array.repeat(1L, 0));
+        assertSame(N.EMPTY_FLOAT_ARRAY, Array.repeat(1.0f, 0));
+        assertSame(N.EMPTY_DOUBLE_ARRAY, Array.repeat(1.0d, 0));
+        assertSame(N.EMPTY_STRING_ARRAY, Array.repeat("a", 0));
+
+        assertSame(N.EMPTY_BOOLEAN_ARRAY, Array.repeat(new boolean[] { true }, 0));
+        assertSame(N.EMPTY_CHAR_ARRAY, Array.repeat(new char[] { 'a' }, 0));
+        assertSame(N.EMPTY_BYTE_ARRAY, Array.repeat(new byte[] { 1 }, 0));
+        assertSame(N.EMPTY_SHORT_ARRAY, Array.repeat(new short[] { 1 }, 0));
+        assertSame(N.EMPTY_INT_ARRAY, Array.repeat(new int[] { 1 }, 0));
+        assertSame(N.EMPTY_LONG_ARRAY, Array.repeat(new long[] { 1L }, 0));
+        assertSame(N.EMPTY_FLOAT_ARRAY, Array.repeat(new float[] { 1.0f }, 0));
+        assertSame(N.EMPTY_DOUBLE_ARRAY, Array.repeat(new double[] { 1.0d }, 0));
+        assertSame(N.EMPTY_STRING_ARRAY, Array.repeat(new String[] { "a" }, 0));
+        assertEquals(0, Array.repeat(new Integer[] { 1, 2 }, 0).length);
+
+        assertArrayEquals(new boolean[] { false, false, false }, Array.repeat(false, 3));
+        assertArrayEquals(new char[] { 0, 0, 0 }, Array.repeat((char) 0, 3));
+        assertArrayEquals(new byte[] { 0, 0, 0 }, Array.repeat((byte) 0, 3));
+        assertArrayEquals(new short[] { 0, 0, 0 }, Array.repeat((short) 0, 3));
+        assertArrayEquals(new int[] { 0, 0, 0 }, Array.repeat(0, 3));
+        assertArrayEquals(new long[] { 0L, 0L, 0L }, Array.repeat(0L, 3));
+        assertArrayEquals(new float[] { 0.0f, 0.0f, 0.0f }, Array.repeat(0.0f, 3));
+        assertArrayEquals(new double[] { 0.0d, 0.0d, 0.0d }, Array.repeat(0.0d, 3));
+        assertArrayEquals(new String[] { null, null, null }, Array.repeat((String) null, 3));
+        assertArrayEquals(new String[] { null, null, null }, Array.repeat((String) null, 3, String.class));
+    }
+
+    @Test
+    public void testRepeat_NegativeZeroBitPreservation() {
+        final float[] negZeroFloats = Array.repeat(-0.0f, 3);
+        assertEquals(3, negZeroFloats.length);
+        for (final float v : negZeroFloats) {
+            assertEquals(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(v));
+        }
+
+        final float[] posZeroFloats = Array.repeat(0.0f, 3);
+        for (final float v : posZeroFloats) {
+            assertEquals(0, Float.floatToRawIntBits(v));
+        }
+
+        final double[] negZeroDoubles = Array.repeat(-0.0d, 3);
+        assertEquals(3, negZeroDoubles.length);
+        for (final double v : negZeroDoubles) {
+            assertEquals(Double.doubleToRawLongBits(-0.0d), Double.doubleToRawLongBits(v));
+        }
+
+        final double[] posZeroDoubles = Array.repeat(0.0d, 3);
+        for (final double v : posZeroDoubles) {
+            assertEquals(0L, Double.doubleToRawLongBits(v));
+        }
+    }
+
 }

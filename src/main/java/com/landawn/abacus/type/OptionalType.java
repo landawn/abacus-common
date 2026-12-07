@@ -13,6 +13,7 @@ import java.util.List;
 
 import com.landawn.abacus.parser.JsonXmlSerConfig;
 import com.landawn.abacus.util.CharacterWriter;
+import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.SK;
 import com.landawn.abacus.util.u.Optional;
@@ -55,6 +56,23 @@ public class OptionalType<T> extends AbstractOptionalType<Optional<T>> {
 
     private final Type<T> elementType;
 
+    private final Class<?> boxedElementClass;
+
+    /**
+     * Whether a value that is already an instance of {@link #boxedElementClass} can be returned without conversion.
+     * Bug fix: also {@code false} for a generic-component array such as {@code List<Integer>[]}: its raw class
+     * {@code List[]} matches any {@code List[]}, and array handlers report {@code isParameterizedType() == false}, so a
+     * {@code List<String>[]} passed through unconverted and later failed with {@code ClassCastException}.
+     */
+    private final boolean elementInstancesPassThrough;
+
+    /**
+     * Whether {@link #valueOf(Object)} also opens the wrapper kinds other than this handler's own (see
+     * {@link Utils#unwrapValue(Object)}). It is {@code false} when the element type is itself a wrapper class, so such an
+     * input is converted as the element instead of being opened.
+     */
+    private final boolean unwrapsOtherWrappers;
+
     /**
      * Constructs a new OptionalType with the specified parameter type.
      * This constructor is protected to allow subclassing while maintaining controlled instantiation
@@ -64,11 +82,18 @@ public class OptionalType<T> extends AbstractOptionalType<Optional<T>> {
      * @throws IllegalArgumentException if a supplied type name is {@code null}, blank, or structurally invalid.
      */
     protected OptionalType(final String parameterTypeName) throws IllegalArgumentException {
-        super(OPTIONAL + SK.LESS_THAN + TypeFactory.getType(parameterTypeName).name() + SK.GREATER_THAN);
+        this(TypeFactory.getType(parameterTypeName));
+    }
 
-        declaringName = OPTIONAL + SK.LESS_THAN + TypeFactory.getType(parameterTypeName).declaringName() + SK.GREATER_THAN;
-        elementType = TypeFactory.getType(parameterTypeName);
+    private OptionalType(final Type<T> elementType) {
+        super(OPTIONAL + SK.LESS_THAN + elementType.name() + SK.GREATER_THAN);
+
+        declaringName = OPTIONAL + SK.LESS_THAN + elementType.declaringName() + SK.GREATER_THAN;
+        this.elementType = elementType;
         parameterTypes = List.of(elementType);
+        boxedElementClass = elementType.javaType().isPrimitive() ? ClassUtil.wrap(elementType.javaType()) : elementType.javaType();
+        elementInstancesPassThrough = !elementType.isParameterizedType() && elementType.reflectType() instanceof Class;
+        unwrapsOtherWrappers = !Utils.isWrapperClass(boxedElementClass);
     }
 
     /**
@@ -135,6 +160,17 @@ public class OptionalType<T> extends AbstractOptionalType<Optional<T>> {
     @Override
     public boolean isParameterizedType() {
         return true;
+    }
+
+    /**
+     * Indicates whether values of this optional type require quoting in CSV format,
+     * delegating to the declared {@linkplain #elementType() element type}.
+     *
+     * @return {@code true} if the wrapped element type requires CSV quoting, {@code false} otherwise
+     */
+    @Override
+    public boolean isCsvQuoteRequired() {
+        return elementType.isCsvQuoteRequired();
     }
 
     /**
@@ -219,6 +255,50 @@ public class OptionalType<T> extends AbstractOptionalType<Optional<T>> {
     }
 
     /**
+     * Converts an arbitrary object to an {@link Optional} instance.
+     *
+     * <p>A {@code u.Optional}, {@code java.util.Optional}, {@code u.Nullable}, {@code Holder}, or primitive optional
+     * ({@code u.OptionalBoolean..u.OptionalDouble}, {@code java.util.OptionalInt/Long/Double}) input is opened and its
+     * value converted by the element type exactly like a bare value; an empty wrapper (or a held {@code null}) gives an empty {@code Optional}.
+     * A wrapper of another kind than this one ({@code java.util.Optional} included) is kept as the element instead when the element
+     * type is itself one of these wrapper classes.</p>
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return an {@code Optional} wrapping the converted value, or {@link Optional#empty()} if {@code obj} is {@code null}, empty, or converts to {@code null}
+     * @throws RuntimeException if the declared element type rejects the non-null input during conversion
+     */
+    @SuppressWarnings("unchecked")
+    @Override
+    public Optional<T> valueOf(final Object obj) throws RuntimeException {
+        if (obj == null) {
+            return (Optional<T>) Optional.empty();
+        }
+
+        // Bug fix: open every wrapper kind (u.Optional, java.util.Optional, Nullable, Holder), not only this handler's
+        // own, so Optional<Object>.valueOf(Nullable.of(42)) holds 42 instead of the Nullable; other kinds (the other Optional
+        // class included) stay the element when the element type is itself a wrapper. A wrapped value is converted like a bare one (elementType.valueOf):
+        // N.convert read a Character as its UTF-16 code unit (Optional.of('7') became 55 for an Integer element).
+        final Object val = (obj instanceof Optional || unwrapsOtherWrappers) ? Utils.unwrapValue(obj) : Utils.NOT_A_WRAPPER;
+        final Object unwrapped;
+
+        if (val == Utils.NOT_A_WRAPPER) {
+            unwrapped = obj;
+        } else if (val == Utils.EMPTY_WRAPPER || val == null) {
+            return (Optional<T>) Optional.empty();
+        } else {
+            unwrapped = val;
+        }
+
+        if (unwrapped instanceof String str) {
+            return valueOf(str);
+        } else if (boxedElementClass.isInstance(unwrapped) && elementInstancesPassThrough) {
+            return Optional.of((T) unwrapped);
+        }
+
+        return Optional.ofNullable(elementType.valueOf(unwrapped));
+    }
+
+    /**
      * Retrieves a value from a ResultSet at the specified column index and wraps it in an {@link Optional}.
      * The method attempts to convert the retrieved value to the element type if necessary.
      *
@@ -249,7 +329,7 @@ public class OptionalType<T> extends AbstractOptionalType<Optional<T>> {
         final T result = elementType.get(rs, columnIndex);
 
         return result == null || rs.wasNull() ? (Optional<T>) Optional.empty()
-                : Optional.of(elementType.javaType().isAssignableFrom(result.getClass()) ? result : N.convert(result, elementType));
+                : Optional.of(boxedElementClass.isInstance(result) ? result : N.convert(result, elementType));
     }
 
     /**
@@ -270,7 +350,7 @@ public class OptionalType<T> extends AbstractOptionalType<Optional<T>> {
         final T result = elementType.get(rs, columnName);
 
         return result == null || rs.wasNull() ? (Optional<T>) Optional.empty()
-                : Optional.of(elementType.javaType().isAssignableFrom(result.getClass()) ? result : N.convert(result, elementType));
+                : Optional.of(boxedElementClass.isInstance(result) ? result : N.convert(result, elementType));
     }
 
     /**
@@ -308,6 +388,42 @@ public class OptionalType<T> extends AbstractOptionalType<Optional<T>> {
     public void set(final CallableStatement statement, final String parameterName, final Optional<T> x)
             throws NullPointerException, SQLException, RuntimeException {
         elementType.set(statement, parameterName, (x == null || x.isEmpty()) ? null : x.get());
+    }
+
+    /**
+     * Sets a parameter in a PreparedStatement to the value contained in an {@link Optional}, forwarding
+     * {@code sqlTypeOrLength} to the declared element type handler.
+     *
+     * @param statement the PreparedStatement to set the parameter on
+     * @param columnIndex the parameter index (1-based) to set
+     * @param x the Optional value to set
+     * @param sqlTypeOrLength the SQL type code or stream/character length forwarded to the element handler
+     * @throws NullPointerException if {@code statement} is {@code null} and the selected type handler accesses it.
+     * @throws SQLException if the statement is closed, the parameter is invalid, or the JDBC bind fails.
+     * @throws RuntimeException if the declared element type rejects or cannot convert the contained value for JDBC binding.
+     */
+    @Override
+    public void set(final PreparedStatement statement, final int columnIndex, final Optional<T> x, final int sqlTypeOrLength)
+            throws NullPointerException, SQLException, RuntimeException {
+        elementType.set(statement, columnIndex, (x == null || x.isEmpty()) ? null : x.get(), sqlTypeOrLength);
+    }
+
+    /**
+     * Sets a named parameter in a CallableStatement to the value contained in an {@link Optional}, forwarding
+     * {@code sqlTypeOrLength} to the declared element type handler.
+     *
+     * @param statement the CallableStatement to set the parameter on
+     * @param parameterName the name of the parameter to set
+     * @param x the Optional value to set
+     * @param sqlTypeOrLength the SQL type code or stream/character length forwarded to the element handler
+     * @throws NullPointerException if {@code statement} is {@code null} and the selected type handler accesses it.
+     * @throws SQLException if the statement is closed, the parameter is invalid, or the JDBC bind fails.
+     * @throws RuntimeException if the declared element type rejects or cannot convert the contained value for JDBC binding.
+     */
+    @Override
+    public void set(final CallableStatement statement, final String parameterName, final Optional<T> x, final int sqlTypeOrLength)
+            throws NullPointerException, SQLException, RuntimeException {
+        elementType.set(statement, parameterName, (x == null || x.isEmpty()) ? null : x.get(), sqlTypeOrLength);
     }
 
     /**
@@ -368,9 +484,14 @@ public class OptionalType<T> extends AbstractOptionalType<Optional<T>> {
      * A present value is written by the declared element type handler. When the declared element type is
      * {@code Object} (an optional inside a {@code List<Object>}, {@code Map<String, Object>} or {@code Object} field) the
      * handler of the value's runtime class is used instead, so {@code Optional.of(1)} is written as {@code 1}, not
-     * {@code "1"}. A value whose handler is not {@linkplain Type#isSerializable() serializable} - a bean, a map, a
-     * {@code List<Object>} - is written as embedded JSON ({@code {"k": 1}}, not the quoted string) when
-     * {@code config} is a {@code JsonSerConfig}, and as its escaped {@code stringOf} text under any other config.
+     * {@code "1"}. A value whose handler is not {@linkplain Type#isSerializable() serializable} delegates via
+     * {@code AbstractTupleType.serializeSlot(CharacterWriter, Type, Object, JsonXmlSerConfig)}: structured handlers
+     * (beans, maps, {@code List<Object>}, i.e., {@link SerializationType} other than {@link SerializationType#UNKNOWN})
+     * write compact embedded JSON directly to a {@link com.landawn.abacus.util.BufferedJsonWriter} (or character-escaped
+     * to other writers) under {@code JsonSerConfig}, write character-escaped embedded JSON using XML defaults (rejecting
+     * nested present-null {@code Nullable} values with {@link com.landawn.abacus.exception.ParsingException}) under
+     * {@code XmlSerConfig}, and fall back to escaped {@code stringOf} text under other or {@code null} configs;
+     * {@link SerializationType#UNKNOWN} handlers keep their own {@code serializeTo} form.
      * The output therefore matches what the JSON serializer writes for the bare value.
      * <p>
      * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML using the element

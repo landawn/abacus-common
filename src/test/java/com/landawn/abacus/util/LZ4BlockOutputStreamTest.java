@@ -261,4 +261,19 @@ public class LZ4BlockOutputStreamTest extends TestBase {
         assertEquals("Stream Closed", assertThrows(IOException.class, realistic::close).getMessage());
         assertDoesNotThrow(() -> realistic.write(7));
     }
+
+    @Test
+    public void testWriteNullBufferAndInvalidBlockSize() throws IOException {
+        final ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        assertThrows(IllegalArgumentException.class, () -> new LZ4BlockOutputStream(null, 64));
+        assertThrows(IllegalArgumentException.class, () -> new LZ4BlockOutputStream(baos, 63));
+        assertThrows(IllegalArgumentException.class, () -> new LZ4BlockOutputStream(baos, (1 << 25) + 1));
+
+        try (LZ4BlockOutputStream out = new LZ4BlockOutputStream(baos)) {
+            assertThrows(NullPointerException.class, () -> out.write(null));
+            assertThrows(NullPointerException.class, () -> out.write(null, 0, 1));
+            assertThrows(NullPointerException.class, () -> out.write(null, -1, 1));
+            assertThrows(NullPointerException.class, () -> out.write(null, 0, -1));
+        }
+    }
 }

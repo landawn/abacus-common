@@ -2,15 +2,22 @@ package com.landawn.abacus.util;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.AbstractCollection;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.RandomAccess;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 
 import org.junit.jupiter.api.Tag;
@@ -68,7 +75,8 @@ public class IndexTest extends IndexTestSupport {
     public void testLast_CollectionCopiesWithoutDescendingIterator() {
         final ReviewFixes20260906CountingCollection<String> forLast = new ReviewFixes20260906CountingCollection<>(Arrays.asList("a", "b", "c"));
         assertEquals(OptionalInt.of(1), Index.last(forLast, "b"));
-        assertEquals(1, forLast.toArrayCalls);
+        // CommonUtil.lastIndexOf scans forward in O(1) extra memory when no descendingIterator() is available, without copying via toArray().
+        assertEquals(0, forLast.toArrayCalls);
 
         final ReviewFixes20260906CountingCollection<String> forOf = new ReviewFixes20260906CountingCollection<>(Arrays.asList("a", "b", "c"));
         assertEquals(OptionalInt.of(1), Index.of(forOf, "b"));
@@ -520,4 +528,345 @@ public class IndexTest extends IndexTestSupport {
     }
 
     // ---- perf review 2026-09-26 G046 end ----
+
+    @Test
+    public void testAllOf_SequentialCollectionAvoidsSizeAndFindsElementsBeyondReportedSize() {
+        final AtomicInteger sizeCalls = new AtomicInteger();
+        final List<String> backing = Arrays.asList("a", "b", "c", "b", "d");
+        final Collection<String> sequential = new AbstractCollection<>() {
+            @Override
+            public boolean isEmpty() {
+                return backing.isEmpty();
+            }
+
+            @Override
+            public Iterator<String> iterator() {
+                return backing.iterator();
+            }
+
+            @Override
+            public int size() {
+                sizeCalls.incrementAndGet();
+                return 1; // Deliberately stale/under-reported size
+            }
+        };
+
+        final BitSet expectedAll = new BitSet();
+        expectedAll.set(1);
+        expectedAll.set(3);
+
+        final BitSet expectedFrom2 = new BitSet();
+        expectedFrom2.set(3);
+
+        assertEquals(expectedAll, Index.allOf(sequential, "b"));
+        assertEquals(expectedFrom2, Index.allOf(sequential, "b", 2));
+        assertEquals(new BitSet(), Index.allOf(sequential, "missing"));
+        assertEquals(new BitSet(), Index.allOf(sequential, "b", 10));
+
+        assertEquals(expectedAll, Index.allOf(sequential, "b"::equals));
+        assertEquals(expectedFrom2, Index.allOf(sequential, "b"::equals, 2));
+        assertEquals(new BitSet(), Index.allOf(sequential, "missing"::equals));
+        assertEquals(new BitSet(), Index.allOf(sequential, "b"::equals, 10));
+
+        assertEquals(0, sizeCalls.get());
+    }
+
+    @Test
+    public void testAllOf_RandomAccessListSaturatedAtIntegerMaxValueUsesIteratorFallback() {
+        final List<String> backing = Arrays.asList("a", "target", "b");
+        class SaturatedRandomAccessList extends AbstractList<String> implements RandomAccess {
+            @Override
+            public boolean isEmpty() {
+                return false;
+            }
+
+            @Override
+            public String get(final int index) {
+                throw new AssertionError("Indexed loop should not be used when size() == Integer.MAX_VALUE");
+            }
+
+            @Override
+            public Iterator<String> iterator() {
+                return backing.iterator();
+            }
+
+            @Override
+            public int size() {
+                return Integer.MAX_VALUE;
+            }
+        }
+
+        final List<String> saturated = new SaturatedRandomAccessList();
+        final BitSet expected = new BitSet();
+        expected.set(1);
+
+        assertEquals(expected, Index.allOf(saturated, "target"));
+        assertEquals(expected, Index.allOf(saturated, "target", 1));
+        assertEquals(new BitSet(), Index.allOf(saturated, "target", 2));
+        assertEquals(expected, Index.allOf(saturated, "target"::equals));
+        assertEquals(expected, Index.allOf(saturated, "target"::equals, 1));
+        assertEquals(new BitSet(), Index.allOf(saturated, "target"::equals, 2));
+    }
+
+    @Test
+    @Tag("slow-test")
+    public void testAllOf_CollectionPastIntegerMaxValue() {
+        final Collection<Object> huge = new AbstractCollection<>() {
+            @Override
+            public boolean isEmpty() {
+                return false;
+            }
+
+            @Override
+            public Iterator<Object> iterator() {
+                return reviewFixes20260906TargetAfter(Integer.MAX_VALUE + 1L);
+            }
+
+            @Override
+            public int size() {
+                return Integer.MAX_VALUE;
+            }
+        };
+
+        assertThrows(ArithmeticException.class, () -> Index.allOf(huge, "target"));
+        assertThrows(ArithmeticException.class, () -> Index.allOf(huge, "target", Integer.MAX_VALUE));
+        assertThrows(ArithmeticException.class, () -> Index.allOf(huge, "target"::equals));
+        assertThrows(ArithmeticException.class, () -> Index.allOf(huge, "target"::equals, Integer.MAX_VALUE));
+    }
+
+    @Test
+    public void testAllOf_PrimitiveArraysMultiWordBitSetAndMutateEmpty() {
+        final int len = 200;
+        final int[] matchPositions = { 0, 63, 64, 127, 128, 199 };
+
+        final boolean[] booleans = new boolean[len];
+        final byte[] bytes = new byte[len];
+        final char[] chars = new char[len];
+        final short[] shorts = new short[len];
+        final int[] ints = new int[len];
+        final long[] longs = new long[len];
+        final float[] floats = new float[len];
+        final double[] doubles = new double[len];
+
+        for (final int pos : matchPositions) {
+            booleans[pos] = true;
+            bytes[pos] = 7;
+            chars[pos] = 'Z';
+            shorts[pos] = 77;
+            ints[pos] = 777;
+            longs[pos] = 7777L;
+            floats[pos] = 10.05f;
+            doubles[pos] = 10.05d;
+        }
+
+        final BitSet expectedAll = new BitSet();
+        for (final int pos : matchPositions) {
+            expectedAll.set(pos);
+        }
+
+        assertEquals(expectedAll, Index.allOf(booleans, true, -5));
+        assertEquals(expectedAll, Index.allOf(bytes, (byte) 7, 0));
+        assertEquals(expectedAll, Index.allOf(chars, 'Z', 0));
+        assertEquals(expectedAll, Index.allOf(shorts, (short) 77, 0));
+        assertEquals(expectedAll, Index.allOf(ints, 777, 0));
+        assertEquals(expectedAll, Index.allOf(longs, 7777L, 0));
+        assertEquals(expectedAll, Index.allOf(floats, 10.05f, 0));
+        assertEquals(expectedAll, Index.allOf(floats, 10.0f, 0, 0.1f));
+        assertEquals(expectedAll, Index.allOf(doubles, 10.05d, 0));
+        assertEquals(expectedAll, Index.allOf(doubles, 10.0d, 0, 0.1d));
+
+        final BitSet expectedFrom64 = new BitSet();
+        expectedFrom64.set(64);
+        expectedFrom64.set(127);
+        expectedFrom64.set(128);
+        expectedFrom64.set(199);
+
+        assertEquals(expectedFrom64, Index.allOf(booleans, true, 64));
+        assertEquals(expectedFrom64, Index.allOf(bytes, (byte) 7, 64));
+        assertEquals(expectedFrom64, Index.allOf(chars, 'Z', 64));
+        assertEquals(expectedFrom64, Index.allOf(shorts, (short) 77, 64));
+        assertEquals(expectedFrom64, Index.allOf(ints, 777, 64));
+        assertEquals(expectedFrom64, Index.allOf(longs, 7777L, 64));
+        assertEquals(expectedFrom64, Index.allOf(floats, 10.05f, 64));
+        assertEquals(expectedFrom64, Index.allOf(floats, 10.0f, 64, 0.1f));
+        assertEquals(expectedFrom64, Index.allOf(doubles, 10.05d, 64));
+        assertEquals(expectedFrom64, Index.allOf(doubles, 10.0d, 64, 0.1d));
+
+        final BitSet empty1 = Index.allOf(ints, -1, 0);
+        final BitSet empty2 = Index.allOf(ints, 777, len);
+        assertNotSame(empty1, empty2);
+        empty1.set(130);
+        assertTrue(empty1.get(130));
+        assertTrue(empty2.isEmpty());
+    }
+
+    @Test
+    public void testOfSubListAndLastOfSubList_AllFourRandomAccessMatrixEqualsSequence() {
+        final List<String> calls = new ArrayList<>();
+        final class TraceElem {
+            private final String id;
+
+            TraceElem(final String id) {
+                this.id = id;
+            }
+
+            @Override
+            public boolean equals(final Object obj) {
+                calls.add(id + "=" + (obj instanceof TraceElem other ? other.id : String.valueOf(obj)));
+                return obj instanceof TraceElem other && id.charAt(0) == other.id.charAt(0);
+            }
+
+            @Override
+            public int hashCode() {
+                return id.charAt(0);
+            }
+        }
+
+        final TraceElem[] srcArr = { new TraceElem("a0"), new TraceElem("b1"), new TraceElem("a2"), new TraceElem("b3"), new TraceElem("c4"),
+                new TraceElem("a5"), new TraceElem("b6"), new TraceElem("c7") };
+        final TraceElem[] patArr = { new TraceElem("x_"), new TraceElem("a_"), new TraceElem("b_"), new TraceElem("c_") };
+
+        final List<List<TraceElem>> sources = Arrays.asList(new ArrayList<>(Arrays.asList(srcArr)), new LinkedList<>(Arrays.asList(srcArr)));
+        final List<List<TraceElem>> patterns = Arrays.asList(new ArrayList<>(Arrays.asList(patArr)), new LinkedList<>(Arrays.asList(patArr)));
+
+        for (final int[] slice : new int[][] { { 1, 3 }, { 1, 2 }, { 2, 1 }, { 0, 4 } }) {
+            final int start = slice[0];
+            final int size = slice[1];
+
+            for (int from = -1; from <= srcArr.length + 1; from++) {
+                calls.clear();
+                final OptionalInt expectedFwd = Index.ofSubArray(srcArr, from, patArr, start, size);
+                final List<String> expectedFwdCalls = new ArrayList<>(calls);
+
+                calls.clear();
+                final OptionalInt expectedBwd = Index.lastOfSubArray(srcArr, from, patArr, start, size);
+                final List<String> expectedBwdCalls = new ArrayList<>(calls);
+
+                for (final List<TraceElem> src : sources) {
+                    for (final List<TraceElem> pat : patterns) {
+                        calls.clear();
+                        assertEquals(expectedFwd, Index.ofSubList(src, from, pat, start, size));
+                        assertEquals(expectedFwdCalls, calls);
+
+                        calls.clear();
+                        assertEquals(expectedBwd, Index.lastOfSubList(src, from, pat, start, size));
+                        assertEquals(expectedBwdCalls, calls);
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testTolerance_PositiveInfinityMatchesOppositeInfinitiesAndRejectsNaN() {
+        final float[] fArr = { Float.NaN, Float.NEGATIVE_INFINITY, -10.0f, Float.POSITIVE_INFINITY };
+        assertEquals(OptionalInt.of(1), Index.of(fArr, Float.POSITIVE_INFINITY, 0, Float.POSITIVE_INFINITY));
+        assertEquals(OptionalInt.of(3), Index.last(fArr, Float.NEGATIVE_INFINITY, 3, Float.POSITIVE_INFINITY));
+        final BitSet expectedFloat = new BitSet();
+        expectedFloat.set(1);
+        expectedFloat.set(2);
+        expectedFloat.set(3);
+        assertEquals(expectedFloat, Index.allOf(fArr, Float.POSITIVE_INFINITY, 0, Float.POSITIVE_INFINITY));
+
+        final BitSet expectedFloatNaN = new BitSet();
+        expectedFloatNaN.set(0);
+        assertEquals(expectedFloatNaN, Index.allOf(fArr, Float.NaN, 0, Float.POSITIVE_INFINITY));
+
+        final double[] dArr = { Double.NaN, Double.NEGATIVE_INFINITY, -10.0d, Double.POSITIVE_INFINITY };
+        assertEquals(OptionalInt.of(1), Index.of(dArr, Double.POSITIVE_INFINITY, 0, Double.POSITIVE_INFINITY));
+        assertEquals(OptionalInt.of(3), Index.last(dArr, Double.NEGATIVE_INFINITY, 3, Double.POSITIVE_INFINITY));
+        final BitSet expectedDouble = new BitSet();
+        expectedDouble.set(1);
+        expectedDouble.set(2);
+        expectedDouble.set(3);
+        assertEquals(expectedDouble, Index.allOf(dArr, Double.POSITIVE_INFINITY, 0, Double.POSITIVE_INFINITY));
+
+        final BitSet expectedDoubleNaN = new BitSet();
+        expectedDoubleNaN.set(0);
+        assertEquals(expectedDoubleNaN, Index.allOf(dArr, Double.NaN, 0, Double.POSITIVE_INFINITY));
+    }
+
+    @Test
+    public void testOfSubList_SingleElementFastPathAvoidsToArrayOnSequentialList() {
+        final class NoCopySequentialList<E> extends java.util.AbstractSequentialList<E> {
+            private final List<E> backing;
+            int toArrayCalls;
+
+            NoCopySequentialList(final List<E> backing) {
+                this.backing = backing;
+            }
+
+            @Override
+            public java.util.ListIterator<E> listIterator(final int index) {
+                return backing.listIterator(index);
+            }
+
+            @Override
+            public int size() {
+                return backing.size();
+            }
+
+            @Override
+            public Object[] toArray() {
+                toArrayCalls++;
+                return super.toArray();
+            }
+
+            @Override
+            public <T> T[] toArray(final T[] a) {
+                toArrayCalls++;
+                return super.toArray(a);
+            }
+        }
+
+        final NoCopySequentialList<String> src = new NoCopySequentialList<>(Arrays.asList("a", "b", "c", "b", "d"));
+        final NoCopySequentialList<String> singleNeedle = new NoCopySequentialList<>(Arrays.asList("b"));
+
+        assertEquals(OptionalInt.of(1), Index.ofSubList(src, singleNeedle));
+        assertEquals(OptionalInt.of(1), Index.ofSubList(src, 0, singleNeedle));
+        assertEquals(OptionalInt.of(3), Index.ofSubList(src, 2, singleNeedle));
+        assertEquals(OptionalInt.empty(), Index.ofSubList(src, 4, singleNeedle));
+        assertEquals(0, src.toArrayCalls);
+        assertEquals(0, singleNeedle.toArrayCalls);
+
+        assertEquals(OptionalInt.of(3), Index.lastOfSubList(src, singleNeedle));
+        assertEquals(OptionalInt.of(1), Index.lastOfSubList(src, 2, singleNeedle));
+        assertEquals(OptionalInt.empty(), Index.lastOfSubList(src, 0, singleNeedle));
+        assertEquals(0, src.toArrayCalls);
+        assertEquals(0, singleNeedle.toArrayCalls);
+    }
+
+    @Test
+    @Tag("slow-test")
+    public void testOfAndLastPastIntegerMaxValueOccurrencesOverflowProtection() {
+        // Scans more than 2^31 occurrences (~30 s), so it stays out of the default unit run.
+        final Multiset<String> ms = new Multiset<>(java.util.LinkedHashMap.class);
+        ms.add("a", Integer.MAX_VALUE);
+        ms.add("c", 1);
+        ms.add("b", 1);
+
+        assertEquals(OptionalInt.of(0), Index.of(ms, "a"));
+        assertThrows(ArithmeticException.class, () -> Index.of(ms, "b"));
+        assertThrows(ArithmeticException.class, () -> Index.last(ms, "b"));
+        assertEquals(OptionalInt.of(5), Index.last(ms, "a", 5));
+        assertEquals(OptionalInt.empty(), Index.last(ms, "b", 5));
+    }
+
+    @Test
+    public void testOfAndLastCollectionSaturatedSizeOverflowProtection() {
+        // Saturated Collection whose size() caps at Integer.MAX_VALUE must not shift indices in last(...)
+        final java.util.Collection<String> saturatedColl = new java.util.AbstractCollection<>() {
+            @Override
+            public java.util.Iterator<String> iterator() {
+                return Arrays.asList("x", "y", "z").iterator();
+            }
+
+            @Override
+            public int size() {
+                return Integer.MAX_VALUE;
+            }
+        };
+        assertEquals(OptionalInt.of(1), Index.last(saturatedColl, "y", 2));
+        assertEquals(OptionalInt.of(1), Index.last(saturatedColl, "y"));
+    }
 }

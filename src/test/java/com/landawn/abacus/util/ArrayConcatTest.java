@@ -207,4 +207,67 @@ public class ArrayConcatTest extends ArrayTestSupport {
         assertEquals("a", result[0][0][0]);
     }
 
+    @Test
+    public void testConcat_Primitive3D_SingleSideLayerNullRowNormalization() {
+        assertArrayEquals(new boolean[][][] { { { true }, {} }, {} }, Array.concat(new boolean[][][] { { { true }, null }, null }, (boolean[][][]) null));
+        assertArrayEquals(new boolean[][][] { { { true }, {} }, {} }, Array.concat((boolean[][][]) null, new boolean[][][] { { { true }, null }, null }));
+
+        assertArrayEquals(new char[][][] { { { 'a' }, {} } }, Array.concat(new char[][][] { { { 'a' }, null } }, new char[0][][]));
+        assertArrayEquals(new byte[][][] { { { 1 }, {} } }, Array.concat(new byte[0][][], new byte[][][] { { { 1 }, null } }));
+        assertArrayEquals(new short[][][] { { { 1 }, {} } }, Array.concat(new short[][][] { { { 1 }, null } }, (short[][][]) null));
+        assertArrayEquals(new int[][][] { { { 1 }, {} } }, Array.concat((int[][][]) null, new int[][][] { { { 1 }, null } }));
+        assertArrayEquals(new long[][][] { { { 1L }, {} } }, Array.concat(new long[][][] { { { 1L }, null } }, new long[0][][]));
+        assertArrayEquals(new float[][][] { { { 1.0f }, {} } }, Array.concat(new float[0][][], new float[][][] { { { 1.0f }, null } }));
+        assertArrayEquals(new double[][][] { { { 1.0d }, {} } }, Array.concat(new double[][][] { { { 1.0d }, null } }, (double[][][]) null));
+    }
+
+    enum BodyEnum {
+        PLUS {
+            @Override
+            int apply(final int x) {
+                return x;
+            }
+        },
+        MINUS {
+            @Override
+            int apply(final int x) {
+                return -x;
+            }
+        };
+
+        abstract int apply(int x);
+    }
+
+    @Test
+    public void testConcat2DAnd3DSubtypeRowsAndBodyEnumsPreserveOuterComponentHierarchy() {
+        final Number[][] numA = { new Integer[] { 1, 2 } };
+        final Number[][] numB = { new Double[] { 3.5 } };
+        final Number[][] merged2D = Array.concat2D(numA, numB);
+        assertEquals(Number[].class, merged2D.getClass().getComponentType());
+        assertEquals(Number.class, merged2D[0].getClass().getComponentType());
+        assertArrayEquals(new Number[] { 1, 2, 3.5 }, merged2D[0]);
+
+        final Object[][] widened = Array.concat2D(new Object[][] { new String[] { "a" } }, new Object[0][]);
+        assertEquals(Object.class, widened[0].getClass().getComponentType());
+        widened[0][0] = 123;
+        assertEquals(123, widened[0][0]);
+
+        final Number[][] fromNumberIntoInteger = Array.concat2D(new Integer[0][], new Number[][] { { 3 } });
+        assertEquals(Integer[].class, fromNumberIntoInteger.getClass().getComponentType());
+        assertEquals(Integer.class, fromNumberIntoInteger[0].getClass().getComponentType());
+        assertArrayEquals(new Integer[] { 3 }, fromNumberIntoInteger[0]);
+
+        final BodyEnum[][] enumA = { Array.repeatNonNull(BodyEnum.PLUS, 1) };
+        final BodyEnum[][] enumB = { Array.repeatNonNull(BodyEnum.MINUS, 1) };
+        assertArrayEquals(new BodyEnum[][] { { BodyEnum.PLUS, BodyEnum.MINUS } }, Array.concat2D(enumA, enumB));
+
+        final Number[][][] num3DA = { { new Integer[] { 1 } } };
+        final Number[][][] num3DB = { { new Double[] { 2.5 } } };
+        final Number[][][] merged3D = Array.concat3D(num3DA, num3DB);
+        assertEquals(Number[][].class, merged3D.getClass().getComponentType());
+        assertEquals(Number[].class, merged3D[0].getClass().getComponentType());
+        assertEquals(Number.class, merged3D[0][0].getClass().getComponentType());
+        assertArrayEquals(new Number[] { 1, 2.5 }, merged3D[0][0]);
+    }
+
 }

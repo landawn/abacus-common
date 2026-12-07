@@ -57,8 +57,6 @@ public class GuavaMultisetType<E, T extends Multiset<E>> extends AbstractType<T>
 
     private final Type<E> elementType;
 
-    private final boolean isOrdered;
-
     private final JsonDeserConfig jdc;
 
     /**
@@ -77,10 +75,6 @@ public class GuavaMultisetType<E, T extends Multiset<E>> extends AbstractType<T>
         declaringName = getTypeName(typeClass, parameterTypeName, true);
         elementType = TypeFactory.getType(parameterTypeName);
         parameterTypes = List.of(elementType);
-        // ImmutableMultiset iterates in first-insertion order, and valueOf builds it in document order: keep that
-        // order when writing it back, as for LinkedHashMultiset.
-        isOrdered = LinkedHashMultiset.class.isAssignableFrom(typeClass) || SortedMultiset.class.isAssignableFrom(typeClass)
-                || ImmutableMultiset.class.isAssignableFrom(typeClass);
 
         // Linked/immutable targets can only keep the order they are given: the intermediate map must be linked too.
         jdc = JsonDeserConfig.create()
@@ -163,11 +157,24 @@ public class GuavaMultisetType<E, T extends Multiset<E>> extends AbstractType<T>
     }
 
     /**
+     * Indicates whether this handler represents an immutable Guava multiset type.
+     *
+     * @return {@code true} if {@link #javaType()} is assignable to {@link ImmutableMultiset}, {@code false} otherwise
+     */
+    @Override
+    public boolean isImmutable() {
+        return ImmutableMultiset.class.isAssignableFrom(typeClass);
+    }
+
+    /**
      * Serializes a multiset to its JSON string representation.
      * The multiset is serialized as a JSON object where each element maps to its count
      * (e.g., {@code {"apple": 3, "banana": 2}}).
-     * For ordered multisets ({@link LinkedHashMultiset}, {@link ImmutableMultiset} and {@link SortedMultiset} implementations), insertion or
-     * sort order is preserved.
+     * The entries are always written in the value's own {@code entrySet()} iteration order, whatever this handler's
+     * declared multiset class: an ordered multiset ({@link LinkedHashMultiset}, {@link ImmutableMultiset} and
+     * {@link SortedMultiset} implementations) keeps its insertion or sort order, also when it is held by a handler for an
+     * unordered type such as {@link Multiset} or {@link HashMultiset}, and an unordered multiset is written in its own
+     * (unspecified) iteration order.
      *
      * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
      * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
@@ -186,10 +193,12 @@ public class GuavaMultisetType<E, T extends Multiset<E>> extends AbstractType<T>
     public String stringOf(final T x) throws RuntimeException {
         if (x == null) {
             return null;
+        } else if (x.isEmpty()) {
+            return "{}";
         }
 
         final int distinctElementCount = x.elementSet().size();
-        final Map<E, Integer> map = isOrdered ? N.newLinkedHashMap(distinctElementCount) : N.newHashMap(distinctElementCount);
+        final Map<E, Integer> map = N.newLinkedHashMap(distinctElementCount);
 
         for (final Multiset.Entry<E> entry : x.entrySet()) {
             map.put(entry.getElement(), entry.getCount());
@@ -224,6 +233,10 @@ public class GuavaMultisetType<E, T extends Multiset<E>> extends AbstractType<T>
      * @throws NumberFormatException if a count cannot be converted to an integer; unquoted fractional numbers
      *         follow the JSON parser's truncation rules, while quoted fractions are rejected
      * @throws ArithmeticException if a count does not fit in an {@code int}
+     * @throws NullPointerException if a JSON entry has a {@code null} element key and the target multiset rejects {@code null}
+     *         elements ({@link ImmutableMultiset}, {@link ImmutableSortedMultiset}, {@link TreeMultiset}, {@code ConcurrentHashMultiset})
+     * @throws ClassCastException if a sorted multiset target ({@link TreeMultiset}, {@link SortedMultiset},
+     *         {@link ImmutableSortedMultiset}) receives elements that are not mutually comparable
      * @throws RuntimeException if a selected type handler cannot convert a parsed value, or constructing the target value fails.
      * @see #valueOf(Object)
      * @see #stringOf(Multiset)
@@ -231,9 +244,14 @@ public class GuavaMultisetType<E, T extends Multiset<E>> extends AbstractType<T>
     @MayReturnNull
     @SuppressWarnings({ "rawtypes", "unchecked" })
     @Override
-    public T valueOf(final String str) throws ParsingException, IllegalArgumentException, NumberFormatException, ArithmeticException, RuntimeException {
-        if (Strings.isEmpty(str) || Strings.isBlank(str)) {
+    public T valueOf(final String str) throws ParsingException, IllegalArgumentException, NumberFormatException, ArithmeticException, NullPointerException,
+            ClassCastException, RuntimeException {
+        if (Strings.isBlank(str)) {
             return null; // NOSONAR
+        }
+
+        if ("{}".equals(str) && ImmutableMultiset.class.isAssignableFrom(typeClass)) {
+            return ImmutableSortedMultiset.class.isAssignableFrom(typeClass) ? (T) ImmutableSortedMultiset.of() : (T) ImmutableMultiset.of();
         }
 
         // jdc targets a LinkedHashMap (see the constructor), so the entries below are in document order.
@@ -243,14 +261,27 @@ public class GuavaMultisetType<E, T extends Multiset<E>> extends AbstractType<T>
             return null;
         }
 
-        if (ImmutableMultiset.class.isAssignableFrom(typeClass) && !ImmutableSortedMultiset.class.isAssignableFrom(typeClass)) {
+        if (ImmutableSortedMultiset.class.isAssignableFrom(typeClass)) {
+            final ImmutableSortedMultiset.Builder builder = ImmutableSortedMultiset.naturalOrder();
+
+            for (final Map.Entry<E, Integer> entry : map.entrySet()) {
+                // Bug fix: skip a 0 count before the builder sees the element. The builder checks the element for null
+                // before the count, so {null: 0} threw NullPointerException although a 0 count adds nothing (the
+                // TreeMultiset path used before returned an empty multiset). A negative count still fails.
+                if (isAddedCount(entry.getValue())) {
+                    builder.addCopies(entry.getKey(), entry.getValue());
+                }
+            }
+
+            return (T) builder.build();
+        } else if (ImmutableMultiset.class.isAssignableFrom(typeClass)) {
             // Build the immutable result straight from the ordered map: the builder keeps put order,
             // whereas the HashMultiset temporary newInstance() would return scrambles it.
             final ImmutableMultiset.Builder<E> builder = ImmutableMultiset.builder();
 
             for (final Map.Entry<E, Integer> entry : map.entrySet()) {
-                // A null count ({"a": null}) adds nothing, like a 0 count.
-                if (entry.getValue() != null) {
+                // A null or 0 count ({"a": null}, {"a": 0}) adds nothing; skipping it also keeps {null: 0} from failing.
+                if (isAddedCount(entry.getValue())) {
                     builder.addCopies(entry.getKey(), entry.getValue());
                 }
             }
@@ -261,30 +292,24 @@ public class GuavaMultisetType<E, T extends Multiset<E>> extends AbstractType<T>
         final T multiset = newInstance(map.size());
 
         for (final Map.Entry<E, Integer> entry : map.entrySet()) {
-            // A null count ({"a": null}) adds nothing, like a 0 count.
-            if (entry.getValue() != null) {
+            // A null or 0 count ({"a": null}, {"a": 0}) adds nothing.
+            if (isAddedCount(entry.getValue())) {
                 multiset.add(entry.getKey(), entry.getValue());
             }
         }
 
-        // ImmutableSortedMultiset is abstract, so newInstance() built a mutable (Tree) multiset: convert it.
-        // copyOfSorted/addCopies copy the ENTRIES; ImmutableSortedMultiset.copyOf(Iterable) would expand every
-        // occurrence into a temporary list -- O(sum of counts), OutOfMemoryError for a large count.
-        if (ImmutableSortedMultiset.class.isAssignableFrom(typeClass)) {
-            if (multiset instanceof SortedMultiset) {
-                return (T) ImmutableSortedMultiset.copyOfSorted((SortedMultiset) multiset);
-            }
-
-            final ImmutableSortedMultiset.Builder builder = ImmutableSortedMultiset.naturalOrder();
-
-            for (final Multiset.Entry<E> entry : multiset.entrySet()) {
-                builder.addCopies(entry.getElement(), entry.getCount());
-            }
-
-            return (T) builder.build();
-        }
-
         return multiset;
+    }
+
+    /**
+     * Tells whether a parsed count adds occurrences: {@code null} and {@code 0} add nothing and are skipped, while a
+     * negative count is passed on so the multiset rejects it with {@link IllegalArgumentException}.
+     *
+     * @param count the parsed count; may be {@code null}
+     * @return {@code true} if {@code count} is non-null and not {@code 0}
+     */
+    private static boolean isAddedCount(final Integer count) {
+        return count != null && count != 0;
     }
 
     /**
@@ -312,52 +337,66 @@ public class GuavaMultisetType<E, T extends Multiset<E>> extends AbstractType<T>
      * Creates a new instance of the appropriate multiset implementation.
      * Selects the concrete implementation based on the type class:
      * <ul>
-     *   <li>{@link TreeMultiset} for sorted multisets, including abstract {@link SortedMultiset} subtypes</li>
-     *   <li>{@link LinkedHashMultiset} for ordered multisets</li>
-     *   <li>{@link HashMultiset} for unordered multisets and other abstract types</li>
+     *   <li>{@link TreeMultiset} for sorted multisets assignable from {@link TreeMultiset} (including {@link SortedMultiset})</li>
+     *   <li>{@link LinkedHashMultiset} for {@link LinkedHashMultiset} types</li>
+     *   <li>{@link HashMultiset} for types assignable from {@link HashMultiset} (including {@link Multiset})</li>
      * </ul>
-     * Falls back to reflection-based instantiation for custom implementations.
+     * Falls back to reflection-based instantiation (constructors for concrete classes and public static {@code create}
+     * factory methods) for custom implementations.
      *
      * @param size the expected number of distinct elements
      * @return a new multiset instance
      * @throws IllegalArgumentException if no suitable constructor or factory method is found.
      */
     protected T newInstance(int size) throws IllegalArgumentException {
-        if (TreeMultiset.class.isAssignableFrom(typeClass)
-                || (Modifier.isAbstract(typeClass.getModifiers()) && SortedMultiset.class.isAssignableFrom(typeClass))) {
-            // Mirrors GuavaMultimapType.newInstance: scope the abstract-type fallback to the sorted
-            // family first, so an abstract SortedMultiset request (e.g. ImmutableSortedMultiset,
-            // which is abstract) doesn't fall through to the unordered HashMultiset default below.
+        if (SortedMultiset.class.isAssignableFrom(typeClass) && typeClass.isAssignableFrom(TreeMultiset.class)) {
             return (T) TreeMultiset.create();
         } else if (LinkedHashMultiset.class.isAssignableFrom(typeClass)) {
             return (T) LinkedHashMultiset.create(size);
-        } else if (HashMultiset.class.isAssignableFrom(typeClass) || Modifier.isAbstract(typeClass.getModifiers())) {
+        } else if (typeClass.isAssignableFrom(HashMultiset.class)) {
             return (T) HashMultiset.create(size);
         } else {
-            Constructor<T> constructor = ClassUtil.getDeclaredConstructor(typeClass);
+            final boolean isAbstract = Modifier.isAbstract(typeClass.getModifiers());
+            // Prefer public constructors first (for concrete types), then Guava-idiomatic public static create(...)
+            // factories (which also support abstract custom subtypes), and finally non-public declared constructors.
+            final Constructor<T> noArgCtor = isAbstract ? null : ClassUtil.getDeclaredConstructor(typeClass);
 
-            if (constructor != null) {
-                return ClassUtil.invokeConstructor(constructor);
-            } else {
-                constructor = ClassUtil.getDeclaredConstructor(typeClass, int.class);
+            if (noArgCtor != null && Modifier.isPublic(noArgCtor.getModifiers())) {
+                ClassUtil.setAccessibleQuietly(noArgCtor, true);
+                return ClassUtil.invokeConstructor(noArgCtor);
+            }
 
-                if (constructor != null) {
-                    return ClassUtil.invokeConstructor(constructor, size);
-                } else {
-                    Method method = ClassUtil.getDeclaredMethod(typeClass, "create");
+            final Constructor<T> sizedCtor = isAbstract ? null : ClassUtil.getDeclaredConstructor(typeClass, int.class);
 
-                    if (method != null && Modifier.isStatic(method.getModifiers()) && Modifier.isPublic(method.getModifiers())
-                            && typeClass.isAssignableFrom(method.getReturnType())) {
-                        return ClassUtil.invokeMethod(method);
-                    } else {
-                        method = ClassUtil.getDeclaredMethod(typeClass, "create", int.class);
+            if (sizedCtor != null && Modifier.isPublic(sizedCtor.getModifiers())) {
+                ClassUtil.setAccessibleQuietly(sizedCtor, true);
+                return ClassUtil.invokeConstructor(sizedCtor, size);
+            }
 
-                        if (method != null && Modifier.isStatic(method.getModifiers()) && Modifier.isPublic(method.getModifiers())
-                                && typeClass.isAssignableFrom(method.getReturnType())) {
-                            return ClassUtil.invokeMethod(method, size);
-                        }
-                    }
-                }
+            Method method = ClassUtil.getDeclaredMethod(typeClass, "create");
+
+            if (method != null && Modifier.isStatic(method.getModifiers()) && Modifier.isPublic(method.getModifiers())
+                    && typeClass.isAssignableFrom(method.getReturnType())) {
+                ClassUtil.setAccessibleQuietly(method, true);
+                return ClassUtil.invokeMethod(method);
+            }
+
+            method = ClassUtil.getDeclaredMethod(typeClass, "create", int.class);
+
+            if (method != null && Modifier.isStatic(method.getModifiers()) && Modifier.isPublic(method.getModifiers())
+                    && typeClass.isAssignableFrom(method.getReturnType())) {
+                ClassUtil.setAccessibleQuietly(method, true);
+                return ClassUtil.invokeMethod(method, size);
+            }
+
+            if (noArgCtor != null) {
+                ClassUtil.setAccessibleQuietly(noArgCtor, true);
+                return ClassUtil.invokeConstructor(noArgCtor);
+            }
+
+            if (sizedCtor != null) {
+                ClassUtil.setAccessibleQuietly(sizedCtor, true);
+                return ClassUtil.invokeConstructor(sizedCtor, size);
             }
 
             throw new IllegalArgumentException("Unsupported Multiset type: " + typeClass.getName() + ". No constructor or static factory method found.");

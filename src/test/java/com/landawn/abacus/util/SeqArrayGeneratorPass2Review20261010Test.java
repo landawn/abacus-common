@@ -48,7 +48,9 @@ class SeqArrayGeneratorPass2Review20261010Test extends TestBase {
             return supplied;
         });
 
-        final Integer[] expected = requestedSize > 3 ? new Integer[] { 1, null, 3, null, -1, -1 } : new Integer[] { 1, null, 3 };
+        // 2026-11-29 alignment with Stream.toArray(IntFunction): a longer array is returned with its tail untouched
+        // (r168: the slot after the last element was set to null).
+        final Integer[] expected = requestedSize > 3 ? new Integer[] { 1, null, 3, -1, -1, -1 } : new Integer[] { 1, null, 3 };
         assertArrayEquals(expected, result);
         if (requestedSize >= 3) {
             assertSame(supplied, result);

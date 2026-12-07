@@ -411,5 +411,12 @@ public class OffsetDateTimeTypeTest extends TestBase {
         final Type<OffsetDateTime> type = Type.of(OffsetDateTime.class);
         final String text = "2020-01-02T03:04:05Z";
         assertEquals(type.valueOf(text), type.valueOf((Object) new StringBuilder(text)));
+
+        final Instant instant = Instant.ofEpochSecond(1700000000L, 123456789L);
+        // An Instant converts with offset Z (UTC), the same value and offset as converting instant.toString() (r162).
+        assertEquals(OffsetDateTime.ofInstant(instant, java.time.ZoneOffset.UTC), type.valueOf((Object) instant));
+        assertEquals(java.time.ZoneOffset.UTC, ((OffsetDateTime) type.valueOf((Object) instant)).getOffset());
+        assertEquals(type.valueOf(instant.toString()), type.valueOf((Object) instant));
+        assertThrows(java.time.DateTimeException.class, () -> type.valueOf((Object) Instant.MAX));
     }
 }

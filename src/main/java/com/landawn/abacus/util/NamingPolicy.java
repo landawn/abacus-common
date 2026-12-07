@@ -17,6 +17,7 @@ package com.landawn.abacus.util;
 import java.util.function.Function;
 
 import com.landawn.abacus.annotation.Beta;
+import com.landawn.abacus.annotation.MayReturnNull;
 
 /**
  * An enumeration of naming conventions used to transform identifier strings.
@@ -240,6 +241,7 @@ public enum NamingPolicy {
      * @see Strings#toSnakeCase(String)
      * @see Strings#toKebabCase(String)
      */
+    @MayReturnNull
     public String convert(final String str) {
         return converter.apply(str);
     }

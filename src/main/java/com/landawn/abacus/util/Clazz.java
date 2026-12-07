@@ -48,7 +48,7 @@ import com.landawn.abacus.annotation.MayReturnNull;
  * <i>is</i> {@code List.class}; nothing about {@code String} survives to runtime, and the {@code eleCls}/{@code keyCls}/
  * {@code valueCls} arguments are read by nobody - they are there so the compiler can infer the type argument, and may
  * be {@code null}. When a framework must actually know the element type at runtime, use
- * {@link com.landawn.abacus.type.Type} or {@link TypeReference} instead; they retain it.
+ * {@link com.landawn.abacus.type.Type} or {@link TypeReference} instead; they retain it.</p>
  *
  * <p><b>Interface factories vs. implementation factories.</b> {@link #ofList()} and {@link #ofMap()} return the
  * <i>interface</i>'s {@code Class}, typed {@code Class<List<T>>} / {@code Class<Map<K, V>>}. {@link #ofLinkedList()},
@@ -58,12 +58,12 @@ import com.landawn.abacus.annotation.MayReturnNull;
  * accept any {@code List} and then reject an {@code ArrayList} at runtime. The predefined constants follow the same
  * rule: {@link #MAP} is a {@code Class<Map<String, Object>>} because it holds {@code Map.class}, while
  * {@link #PROPS_MAP} and {@link #LINKED_HASH_MAP} are {@code Class<LinkedHashMap<String, Object>>} because they
- * hold {@code LinkedHashMap.class}.
+ * hold {@code LinkedHashMap.class}.</p>
  *
  * <p>{@link #of(Class)} is the one method that behaves differently from all the others: it returns the argument you
- * gave it, {@code null} included, retyped. It is also deliberately unsound - see its own documentation.
+ * gave it, {@code null} included, retyped. It is also deliberately unsound - see its own documentation.</p>
  *
- * <p><b>Usage Examples:</b>
+ * <p><b>Usage Examples:</b></p>
  * <pre>{@code
  * // Interface types
  * Class<List<String>> stringListType = Clazz.ofList(String.class);
@@ -82,7 +82,7 @@ import com.landawn.abacus.annotation.MayReturnNull;
  * assert stringListType == (Class<?>) List.class;
  * }</pre>
  *
- * <p>All methods are static, allocate nothing, and are safe to call concurrently. None of them throws.
+ * <p>All methods are static, allocate nothing, and are safe to call concurrently. None of them throws.</p>
  *
  * @see com.landawn.abacus.type.Type
  * @see TypeReference
@@ -297,7 +297,7 @@ public final class Clazz {
      * @param <T> the element type of the list.
      * @param eleCls the class of elements (used only for type inference, not retained at runtime).
      * @return the Class object representing the {@code List} interface.
-     * @see #ofLinkedList(Class) for a specific List implementation
+     * @see #ofLinkedList(Class)
      * @see TypeReference#type()
      * @see com.landawn.abacus.type.Type#of(String)
      * @see com.landawn.abacus.type.Type#ofList(Class)
@@ -1382,7 +1382,7 @@ public final class Clazz {
      * BiMap will throw an {@code IllegalArgumentException}. Use {@code forcePut()} to replace
      * both the existing key-value and value-key mappings.</p>
      *
-     * <p><b>Use Cases:</b> Ideal for scenarios requiring bidirectional lookup, such as:
+     * <p><b>Use Cases:</b> Ideal for scenarios requiring bidirectional lookup, such as:</p>
      * <ul>
      *   <li>ID to name mappings (and vice versa)</li>
      *   <li>Code to description dictionaries</li>
@@ -1449,15 +1449,15 @@ public final class Clazz {
      * each element appears. Unlike {@code List}, the order of elements is not significant, and
      * unlike {@code Set}, duplicates are allowed and counted.</p>
      *
-     * <p><b>Key Features:</b>
+     * <p><b>Key Features:</b></p>
      * <ul>
      *   <li>Tracks element occurrences/counts</li>
-     *   <li>Efficient count queries: {@code count(element)}</li>
+     *   <li>Efficient count queries: {@code getCount(element)}</li>
      *   <li>Add/remove operations update occurrence counts</li>
      *   <li>Order-independent equality</li>
      * </ul>
      *
-     * <p><b>Use Cases:</b> Ideal for scenarios requiring frequency counting, such as:
+     * <p><b>Use Cases:</b> Ideal for scenarios requiring frequency counting, such as:</p>
      * <ul>
      *   <li>Word frequency counting in text analysis</li>
      *   <li>Histogram data structures</li>
@@ -1478,7 +1478,7 @@ public final class Clazz {
      * words.add("apple");
      * words.add("banana");
      * words.add("apple");
-     * int count = words.count("apple");   // returns 2
+     * int count = words.getCount("apple");   // returns 2
      * }</pre>
      *
      * @param <T> the element type of the multiset.

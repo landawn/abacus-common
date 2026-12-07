@@ -15,6 +15,7 @@
  */
 package com.landawn.abacus.util;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
@@ -26,6 +27,7 @@ import java.util.function.Consumer;
 import java.util.function.IntFunction;
 import java.util.function.Supplier;
 
+import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.util.function.IntObjConsumer;
 import com.landawn.abacus.util.function.TriConsumer;
 import com.landawn.abacus.util.function.TriFunction;
@@ -43,7 +45,7 @@ import com.landawn.abacus.util.stream.Stream;
  * directly, avoiding the creation of intermediate {@code Triple} objects.</p>
  *
  * <p>Static factory methods support creation from arrays, iterables, and generator functions.
- * Transformation methods such as {@link #skip(long)}, {@link #limit(long)}, and
+ * Transformation methods such as {@link #skip(long)}, {@link #limit(long)}, {@link #filter(TriPredicate)}, and
  * {@link #map(TriFunction)} are provided for common pipeline operations. Materialization
  * methods such as {@link #unzipToLists(Supplier)}, {@link #unzipToSets(Supplier)}, and
  * {@link #unzipToCollections(Supplier, Supplier, Supplier)} consume the remaining triples
@@ -65,6 +67,7 @@ import com.landawn.abacus.util.stream.Stream;
  * @param <C> the third type of elements returned by this iterator
  *
  * @see Triple
+ * @see BiIterator
  * @see com.landawn.abacus.util.Iterators
  * @see com.landawn.abacus.util.Enumerations
  */
@@ -155,6 +158,38 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
 
             return ObjIterator.empty();
         }
+
+        @Override
+        public long count() {
+            return 0;
+        }
+
+        @Override
+        public Stream stream() {
+            return Stream.empty();
+        }
+
+        @Override
+        public Triple[] toArray() {
+            return Triple.emptyArray();
+        }
+
+        @Deprecated
+        @Override
+        public Object[] toArray(final Object[] a) {
+            N.requireNonNull(a, cs.a);
+
+            if (a.length > 0) {
+                a[0] = null;
+            }
+
+            return a;
+        }
+
+        @Override
+        public List toList() {
+            return new ArrayList<>(0);
+        }
     };
 
     /**
@@ -182,7 +217,7 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
 
     /**
      * Generates an infinite {@code TriIterator} instance with the provided output Consumer.
-     * The output Consumer is responsible for producing the next Triple&lt;A, B, C&gt; on each iteration.
+     * The output Consumer is responsible for producing the next {@code Triple<A, B, C>} on each iteration.
      *
      * <p><strong>Warning:</strong> This method creates an infinite iterator. Always use with
      * {@link #limit(long)} or other terminating operations to avoid infinite loops.</p>
@@ -226,7 +261,7 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
     /**
      * Generates a TriIterator instance with the provided hasNext BooleanSupplier and output Consumer.
      * The hasNext BooleanSupplier is used to determine if the iterator has more elements.
-     * The output Consumer is responsible for producing the next Triple&lt;A, B, C&gt; on each iteration.
+     * The output Consumer is responsible for producing the next {@code Triple<A, B, C>} on each iteration.
      *
      * <p>This method allows creating custom iterators with controlled termination logic.
      * The output consumer should populate the provided Triple object with new values on each call.
@@ -236,8 +271,11 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
      * is permanently exhausted.</p>
      *
      * <p>Invoking {@code output} consumes the cached positive availability result even if the
-     * consumer throws. External state changes and partial source consumption performed by a
-     * failing consumer cannot be rolled back.</p>
+     * consumer throws, so the next call asks {@code hasNext} again. Unlike
+     * {@link #generate(int, int, IntObjConsumer)}, which retries a failed index, the failed slot is not
+     * re-run: {@code output} typically advances a source of its own, as {@link #unzip(Iterator, BiConsumer)}
+     * does, so running it again would not reproduce the failed element. External state changes and partial
+     * source consumption performed by a failing consumer cannot be rolled back.</p>
      *
      * <p>The holder is cleared before calling {@code output}; it is not cleared after consumption.
      * It may retain the most recently generated values, including values written before an exception,
@@ -335,13 +373,15 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
             public void forEachRemaining(final TriConsumer<? super A, ? super B, ? super C> action) throws IllegalArgumentException {
                 N.checkArgNotNull(action, cs.action);
 
-                while (hasNextFlag || hasNext()) {
+                while (hasNextFlag || (!exhausted && hasNext.getAsBoolean())) {
                     hasNextFlag = false;
                     clearOutput(tmp);
                     output.accept(tmp);
 
                     action.accept(tmp.left(), tmp.middle(), tmp.right());
                 }
+
+                exhausted = true;
             }
 
             /**
@@ -353,13 +393,15 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
                     throws IllegalArgumentException, E {
                 N.checkArgNotNull(action, cs.action);
 
-                while (hasNextFlag || hasNext()) {
+                while (hasNextFlag || (!exhausted && hasNext.getAsBoolean())) {
                     hasNextFlag = false;
                     clearOutput(tmp);
                     output.accept(tmp);
 
                     action.accept(tmp.left(), tmp.middle(), tmp.right());
                 }
+
+                exhausted = true;
             }
 
             /**
@@ -407,7 +449,7 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
     /**
      * Generates a TriIterator instance with the provided fromIndex, toIndex, and output IntObjConsumer.
      * The fromIndex and toIndex define the range and size of the returned iterator.
-     * The output IntObjConsumer is responsible for producing the next Triple&lt;A, B, C&gt; on each iteration,
+     * The output IntObjConsumer is responsible for producing the next {@code Triple<A, B, C>} on each iteration,
      * receiving the current index and a Triple to populate.
      *
      * <p>This is useful for generating indexed sequences where each triple depends on its position.</p>
@@ -455,6 +497,10 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
         }
 
         N.checkArgNotNull(output, cs.output);
+
+        if (fromIndex == toIndex) {
+            return empty();
+        }
 
         return new TriIterator<>() {
             private int cursor = fromIndex;
@@ -579,8 +625,8 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
      * Zips three arrays into a TriIterator.
      * The resulting TriIterator will iterate over triples of elements from the three arrays.
      * If the arrays have different lengths, the resulting TriIterator will have the length of the shortest array.
-     * If any of the arrays is {@code null}, returns an empty TriIterator.
-     * Array elements are read lazily through live list views, so changes made to an array before
+     * If any of the arrays is {@code null} or empty, returns an empty TriIterator.
+     * Array elements are read lazily as the iterator advances, so changes made to an array before
      * its position is consumed are visible to the iterator.
      *
      * <p><b>Usage Examples:</b></p>
@@ -599,10 +645,231 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
      * @param a the first array, may be {@code null}
      * @param b the second array, may be {@code null}
      * @param c the third array, may be {@code null}
-     * @return a TriIterator that combines elements at corresponding positions of the three arrays
+     * @return a TriIterator that combines elements at corresponding positions of the three arrays, or an empty TriIterator if any array is {@code null} or empty
      */
     public static <A, B, C> TriIterator<A, B, C> zip(final A[] a, final B[] b, final C[] c) {
-        return zip(Array.asList(a), Array.asList(b), Array.asList(c));
+        if (N.isEmpty(a) || N.isEmpty(b) || N.isEmpty(c)) {
+            return empty();
+        }
+
+        final int len = Math.min(Math.min(a.length, b.length), c.length);
+
+        // Local class avoids synthetic final captures so all three backing arrays can be released on exhaustion.
+        final class ArrayZipIterator extends TriIterator<A, B, C> {
+            private A[] arrA;
+            private B[] arrB;
+            private C[] arrC;
+            private final int length;
+            private int cursor = 0;
+
+            ArrayZipIterator(final A[] arrA, final B[] arrB, final C[] arrC, final int length) {
+                this.arrA = arrA;
+                this.arrB = arrB;
+                this.arrC = arrC;
+                this.length = length;
+            }
+
+            private void release() {
+                arrA = null;
+                arrB = null;
+                arrC = null;
+            }
+
+            @Override
+            public boolean hasNext() {
+                return cursor < length;
+            }
+
+            /**
+             * {@inheritDoc}
+             * @throws NoSuchElementException if this iterator has no remaining element
+             */
+            @Override
+            public Triple<A, B, C> next() throws NoSuchElementException {
+                if (cursor >= length) {
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                final int idx = cursor++;
+                final A left = arrA[idx];
+                final B middle = arrB[idx];
+                final C right = arrC[idx];
+
+                if (cursor >= length) {
+                    release();
+                }
+
+                return Triple.of(left, middle, right);
+            }
+
+            /**
+             * @throws IllegalArgumentException if {@code action} is {@code null}
+             * @throws NoSuchElementException if no triple remains
+             * @throws E if action throws while consuming the next triple
+             */
+            @Override
+            protected <E extends Exception> void next(final Throwables.TriConsumer<? super A, ? super B, ? super C, E> action)
+                    throws IllegalArgumentException, NoSuchElementException, E {
+                N.checkArgNotNull(action, cs.action);
+
+                if (cursor >= length) {
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                final int idx = cursor++;
+                final A left = arrA[idx];
+                final B middle = arrB[idx];
+                final C right = arrC[idx];
+
+                if (cursor >= length) {
+                    release();
+                }
+
+                action.accept(left, middle, right);
+            }
+
+            /**
+             * @throws IllegalArgumentException if {@code action} is {@code null}.
+             */
+            @Override
+            public void forEachRemaining(final TriConsumer<? super A, ? super B, ? super C> action) throws IllegalArgumentException {
+                N.checkArgNotNull(action, cs.action);
+
+                while (cursor < length) {
+                    final int idx = cursor++;
+                    final A left = arrA[idx];
+                    final B middle = arrB[idx];
+                    final C right = arrC[idx];
+
+                    if (cursor >= length) {
+                        release();
+                    }
+
+                    action.accept(left, middle, right);
+                }
+            }
+
+            /**
+             * @throws IllegalArgumentException if {@code action} is {@code null}.
+             * @throws E if {@code action} throws while consuming a triple
+             */
+            @Override
+            public <E extends Exception> void foreachRemaining(final Throwables.TriConsumer<? super A, ? super B, ? super C, E> action)
+                    throws IllegalArgumentException, E {
+                N.checkArgNotNull(action, cs.action);
+
+                while (cursor < length) {
+                    final int idx = cursor++;
+                    final A left = arrA[idx];
+                    final B middle = arrB[idx];
+                    final C right = arrC[idx];
+
+                    if (cursor >= length) {
+                        release();
+                    }
+
+                    action.accept(left, middle, right);
+                }
+            }
+
+            /**
+             * @throws IllegalArgumentException if {@code mapper} is {@code null}.
+             */
+            @Override
+            public <R> ObjIterator<R> map(final TriFunction<? super A, ? super B, ? super C, ? extends R> mapper) throws IllegalArgumentException {
+                N.checkArgNotNull(mapper, cs.mapper);
+
+                return new ObjIterator<>() {
+                    @Override
+                    public boolean hasNext() {
+                        return cursor < length;
+                    }
+
+                    /**
+                     * {@inheritDoc}
+                     * @throws NoSuchElementException if this iterator has no remaining element
+                     */
+                    @Override
+                    public R next() throws NoSuchElementException {
+                        if (cursor >= length) {
+                            throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                        }
+
+                        final int idx = cursor++;
+                        final A left = arrA[idx];
+                        final B middle = arrB[idx];
+                        final C right = arrC[idx];
+
+                        if (cursor >= length) {
+                            release();
+                        }
+
+                        return mapper.apply(left, middle, right);
+                    }
+                };
+            }
+
+            @Override
+            public long count() {
+                final int remaining = length - cursor;
+
+                if (remaining <= 0) {
+                    return 0;
+                }
+
+                cursor = length;
+                release();
+                return remaining;
+            }
+
+            @SuppressWarnings("unchecked")
+            @Override
+            public Triple<A, B, C>[] toArray() {
+                final int remaining = length - cursor;
+
+                if (remaining <= 0) {
+                    return Triple.emptyArray();
+                }
+
+                final Triple<A, B, C>[] result = new Triple[remaining];
+                final A[] localA = arrA;
+                final B[] localB = arrB;
+                final C[] localC = arrC;
+                int i = 0;
+
+                while (cursor < length) {
+                    final int idx = cursor++;
+                    result[i++] = Triple.of(localA[idx], localB[idx], localC[idx]);
+                }
+
+                release();
+                return result;
+            }
+
+            @Override
+            public List<Triple<A, B, C>> toList() {
+                final int remaining = length - cursor;
+
+                if (remaining <= 0) {
+                    return new ArrayList<>(0);
+                }
+
+                final List<Triple<A, B, C>> result = new ArrayList<>(remaining);
+                final A[] localA = arrA;
+                final B[] localB = arrB;
+                final C[] localC = arrC;
+
+                while (cursor < length) {
+                    final int idx = cursor++;
+                    result.add(Triple.of(localA[idx], localB[idx], localC[idx]));
+                }
+
+                release();
+                return result;
+            }
+        }
+
+        return new ArrayZipIterator(a, b, c, len);
     }
 
     /**
@@ -610,8 +877,8 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
      * The resulting TriIterator will iterate over triples of elements from the three arrays.
      * If the arrays have different lengths, the resulting TriIterator will continue with the default values
      * for the shorter array until the longest array is exhausted.
-     * A {@code null} array is treated as empty. Array elements are read lazily, so changes made
-     * before a position is consumed are visible to the iterator.
+     * A {@code null} array is treated as empty; if all three arrays are {@code null} or empty, returns an empty TriIterator.
+     * Array elements are read lazily, so changes made before a position is consumed are visible to the iterator.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -641,14 +908,256 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
      */
     public static <A, B, C> TriIterator<A, B, C> zip(final A[] a, final B[] b, final C[] c, final A valueForNoneA, final B valueForNoneB,
             final C valueForNoneC) {
-        return zip(Array.asList(a), Array.asList(b), Array.asList(c), valueForNoneA, valueForNoneB, valueForNoneC);
+        if (N.isEmpty(a) && N.isEmpty(b) && N.isEmpty(c)) {
+            return empty();
+        }
+
+        final int lenA = a == null ? 0 : a.length;
+        final int lenB = b == null ? 0 : b.length;
+        final int lenC = c == null ? 0 : c.length;
+        final int len = Math.max(Math.max(lenA, lenB), lenC);
+
+        // Local class avoids synthetic final captures so shorter arrays are released once passed and all state on exhaustion.
+        final class DefaultArrayZipIterator extends TriIterator<A, B, C> {
+            private A[] arrA;
+            private B[] arrB;
+            private C[] arrC;
+            private A defaultA;
+            private B defaultB;
+            private C defaultC;
+            private final int lengthA;
+            private final int lengthB;
+            private final int lengthC;
+            private final int length;
+            private int cursor = 0;
+
+            DefaultArrayZipIterator(final A[] arrA, final B[] arrB, final C[] arrC, final A defaultA, final B defaultB, final C defaultC, final int lengthA,
+                    final int lengthB, final int lengthC, final int length) {
+                this.arrA = lengthA > 0 ? arrA : null;
+                this.arrB = lengthB > 0 ? arrB : null;
+                this.arrC = lengthC > 0 ? arrC : null;
+                this.defaultA = defaultA;
+                this.defaultB = defaultB;
+                this.defaultC = defaultC;
+                this.lengthA = lengthA;
+                this.lengthB = lengthB;
+                this.lengthC = lengthC;
+                this.length = length;
+            }
+
+            private void releaseAll() {
+                arrA = null;
+                arrB = null;
+                arrC = null;
+                defaultA = null;
+                defaultB = null;
+                defaultC = null;
+            }
+
+            private void releaseExhausted() {
+                if (cursor >= length) {
+                    releaseAll();
+                } else {
+                    if (cursor >= lengthA) {
+                        arrA = null;
+                    }
+                    if (cursor >= lengthB) {
+                        arrB = null;
+                    }
+                    if (cursor >= lengthC) {
+                        arrC = null;
+                    }
+                }
+            }
+
+            @Override
+            public boolean hasNext() {
+                return cursor < length;
+            }
+
+            /**
+             * {@inheritDoc}
+             * @throws NoSuchElementException if this iterator has no remaining element
+             */
+            @Override
+            public Triple<A, B, C> next() throws NoSuchElementException {
+                if (cursor >= length) {
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                final int idx = cursor++;
+                final A left = idx < lengthA ? arrA[idx] : defaultA;
+                final B middle = idx < lengthB ? arrB[idx] : defaultB;
+                final C right = idx < lengthC ? arrC[idx] : defaultC;
+                releaseExhausted();
+                return Triple.of(left, middle, right);
+            }
+
+            /**
+             * @throws IllegalArgumentException if {@code action} is {@code null}
+             * @throws NoSuchElementException if no triple remains
+             * @throws E if action throws while consuming the next triple
+             */
+            @Override
+            protected <E extends Exception> void next(final Throwables.TriConsumer<? super A, ? super B, ? super C, E> action)
+                    throws IllegalArgumentException, NoSuchElementException, E {
+                N.checkArgNotNull(action, cs.action);
+
+                if (cursor >= length) {
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                }
+
+                final int idx = cursor++;
+                final A left = idx < lengthA ? arrA[idx] : defaultA;
+                final B middle = idx < lengthB ? arrB[idx] : defaultB;
+                final C right = idx < lengthC ? arrC[idx] : defaultC;
+                releaseExhausted();
+                action.accept(left, middle, right);
+            }
+
+            /**
+             * @throws IllegalArgumentException if {@code action} is {@code null}.
+             */
+            @Override
+            public void forEachRemaining(final TriConsumer<? super A, ? super B, ? super C> action) throws IllegalArgumentException {
+                N.checkArgNotNull(action, cs.action);
+
+                while (cursor < length) {
+                    final int idx = cursor++;
+                    final A left = idx < lengthA ? arrA[idx] : defaultA;
+                    final B middle = idx < lengthB ? arrB[idx] : defaultB;
+                    final C right = idx < lengthC ? arrC[idx] : defaultC;
+                    releaseExhausted();
+                    action.accept(left, middle, right);
+                }
+            }
+
+            /**
+             * @throws IllegalArgumentException if {@code action} is {@code null}.
+             * @throws E if {@code action} throws while consuming a triple
+             */
+            @Override
+            public <E extends Exception> void foreachRemaining(final Throwables.TriConsumer<? super A, ? super B, ? super C, E> action)
+                    throws IllegalArgumentException, E {
+                N.checkArgNotNull(action, cs.action);
+
+                while (cursor < length) {
+                    final int idx = cursor++;
+                    final A left = idx < lengthA ? arrA[idx] : defaultA;
+                    final B middle = idx < lengthB ? arrB[idx] : defaultB;
+                    final C right = idx < lengthC ? arrC[idx] : defaultC;
+                    releaseExhausted();
+                    action.accept(left, middle, right);
+                }
+            }
+
+            /**
+             * @throws IllegalArgumentException if {@code mapper} is {@code null}.
+             */
+            @Override
+            public <R> ObjIterator<R> map(final TriFunction<? super A, ? super B, ? super C, ? extends R> mapper) throws IllegalArgumentException {
+                N.checkArgNotNull(mapper, cs.mapper);
+
+                return new ObjIterator<>() {
+                    @Override
+                    public boolean hasNext() {
+                        return cursor < length;
+                    }
+
+                    /**
+                     * {@inheritDoc}
+                     * @throws NoSuchElementException if this iterator has no remaining element
+                     */
+                    @Override
+                    public R next() throws NoSuchElementException {
+                        if (cursor >= length) {
+                            throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+                        }
+
+                        final int idx = cursor++;
+                        final A left = idx < lengthA ? arrA[idx] : defaultA;
+                        final B middle = idx < lengthB ? arrB[idx] : defaultB;
+                        final C right = idx < lengthC ? arrC[idx] : defaultC;
+                        releaseExhausted();
+                        return mapper.apply(left, middle, right);
+                    }
+                };
+            }
+
+            @Override
+            public long count() {
+                final int remaining = length - cursor;
+
+                if (remaining <= 0) {
+                    return 0;
+                }
+
+                cursor = length;
+                releaseAll();
+                return remaining;
+            }
+
+            @SuppressWarnings("unchecked")
+            @Override
+            public Triple<A, B, C>[] toArray() {
+                final int remaining = length - cursor;
+
+                if (remaining <= 0) {
+                    return Triple.emptyArray();
+                }
+
+                final Triple<A, B, C>[] result = new Triple[remaining];
+                final A[] localA = arrA;
+                final B[] localB = arrB;
+                final C[] localC = arrC;
+                final A defA = defaultA;
+                final B defB = defaultB;
+                final C defC = defaultC;
+                int i = 0;
+
+                while (cursor < length) {
+                    final int idx = cursor++;
+                    result[i++] = Triple.of(idx < lengthA ? localA[idx] : defA, idx < lengthB ? localB[idx] : defB, idx < lengthC ? localC[idx] : defC);
+                }
+
+                releaseAll();
+                return result;
+            }
+
+            @Override
+            public List<Triple<A, B, C>> toList() {
+                final int remaining = length - cursor;
+
+                if (remaining <= 0) {
+                    return new ArrayList<>(0);
+                }
+
+                final List<Triple<A, B, C>> result = new ArrayList<>(remaining);
+                final A[] localA = arrA;
+                final B[] localB = arrB;
+                final C[] localC = arrC;
+                final A defA = defaultA;
+                final B defB = defaultB;
+                final C defC = defaultC;
+
+                while (cursor < length) {
+                    final int idx = cursor++;
+                    result.add(Triple.of(idx < lengthA ? localA[idx] : defA, idx < lengthB ? localB[idx] : defB, idx < lengthC ? localC[idx] : defC));
+                }
+
+                releaseAll();
+                return result;
+            }
+        }
+
+        return new DefaultArrayZipIterator(a, b, c, valueForNoneA, valueForNoneB, valueForNoneC, lenA, lenB, lenC, len);
     }
 
     /**
      * Zips three iterables into a TriIterator.
      * The resulting TriIterator will iterate over triples of elements from the three iterables.
      * If the iterables have different lengths, the resulting TriIterator will have the length of the shortest iterable.
-     * If any of the iterables is {@code null}, returns an empty TriIterator.
+     * If any of the iterables is {@code null}, returns an empty TriIterator without acquiring iterators from the others.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -671,8 +1180,12 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
      * @param c the third iterable, may be {@code null}
      * @return a TriIterator that combines elements at corresponding positions of the three iterables
      */
-    public static <A, B, C> TriIterator<A, B, C> zip(final Iterable<A> a, final Iterable<B> b, final Iterable<C> c) {
-        return zip(a == null ? null : a.iterator(), b == null ? null : b.iterator(), c == null ? null : c.iterator());
+    public static <A, B, C> TriIterator<A, B, C> zip(final Iterable<? extends A> a, final Iterable<? extends B> b, final Iterable<? extends C> c) {
+        if (a == null || b == null || c == null) {
+            return empty();
+        }
+
+        return zip(a.iterator(), b.iterator(), c.iterator());
     }
 
     /**
@@ -680,7 +1193,7 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
      * The resulting TriIterator will iterate over triples of elements from the three iterables.
      * If the iterables have different lengths, the resulting TriIterator will continue with the default values
      * for the shorter iterable until the longest iterable is exhausted.
-     * A {@code null} iterable is treated as empty.
+     * A {@code null} iterable is treated as empty; if all three iterables are {@code null}, returns an empty TriIterator.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -697,6 +1210,9 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
      * // Unknown, 35, false (defaults for name and active)
      * }</pre>
      *
+     * <p>Inputs are read from left to right. If an input throws, the exception is propagated. Earlier inputs may
+     * already have advanced, so subsequent reads may pair elements from different positions.</p>
+     *
      * @param <A> the type of elements in the first iterable
      * @param <B> the type of elements in the second iterable
      * @param <C> the type of elements in the third iterable
@@ -708,8 +1224,12 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
      * @param valueForNoneC the default value for missing elements in the third iterable
      * @return a TriIterator that combines elements at corresponding positions of the three iterables, using default values for missing elements
      */
-    public static <A, B, C> TriIterator<A, B, C> zip(final Iterable<A> a, final Iterable<B> b, final Iterable<C> c, final A valueForNoneA,
-            final B valueForNoneB, final C valueForNoneC) {
+    public static <A, B, C> TriIterator<A, B, C> zip(final Iterable<? extends A> a, final Iterable<? extends B> b, final Iterable<? extends C> c,
+            final A valueForNoneA, final B valueForNoneB, final C valueForNoneC) {
+        if (a == null && b == null && c == null) {
+            return empty();
+        }
+
         return zip(a == null ? null : a.iterator(), b == null ? null : b.iterator(), c == null ? null : c.iterator(), valueForNoneA, valueForNoneB,
                 valueForNoneC);
     }
@@ -743,7 +1263,7 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
      * @param iterC the third iterator, may be {@code null}
      * @return a TriIterator that combines elements at corresponding positions of the three iterators
      */
-    public static <A, B, C> TriIterator<A, B, C> zip(final Iterator<A> iterA, final Iterator<B> iterB, final Iterator<C> iterC) {
+    public static <A, B, C> TriIterator<A, B, C> zip(final Iterator<? extends A> iterA, final Iterator<? extends B> iterB, final Iterator<? extends C> iterC) {
         if (iterA == null || iterB == null || iterC == null) {
             return empty();
         }
@@ -892,9 +1412,8 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
      * // Unknown, 35, N/A   (defaults for name and city)
      * }</pre>
      *
-     * <p><b>API Note:</b> the three sources are pulled left-to-right within one step. If pulling the
-     * second or third source throws, the elements already taken from the earlier source(s) are lost -
-     * the iterators are left out of step and cannot be resynchronised.</p>
+     * <p>Inputs are read from left to right. If an input throws, the exception is propagated. Earlier inputs may
+     * already have advanced, so subsequent reads may pair elements from different positions.</p>
      *
      * @param <A> the type of elements in the first iterator
      * @param <B> the type of elements in the second iterator
@@ -907,27 +1426,93 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
      * @param valueForNoneC the default value for missing elements in the third iterator
      * @return a TriIterator that combines elements at corresponding positions of the three iterators, using default values for missing elements
      */
-    public static <A, B, C> TriIterator<A, B, C> zip(final Iterator<A> iterA, final Iterator<B> iterB, final Iterator<C> iterC, final A valueForNoneA,
-            final B valueForNoneB, final C valueForNoneC) {
-        final Iterator<A> iter1 = iterA == null ? ObjIterator.empty() : iterA;
-        final Iterator<B> iter2 = iterB == null ? ObjIterator.empty() : iterB;
-        final Iterator<C> iter3 = iterC == null ? ObjIterator.empty() : iterC;
+    public static <A, B, C> TriIterator<A, B, C> zip(final Iterator<? extends A> iterA, final Iterator<? extends B> iterB, final Iterator<? extends C> iterC,
+            final A valueForNoneA, final B valueForNoneB, final C valueForNoneC) {
+        if (iterA == null && iterB == null && iterC == null) {
+            return empty();
+        }
+
+        final Iterator<? extends A> iter1 = iterA == null ? ObjIterator.empty() : iterA;
+        final Iterator<? extends B> iter2 = iterB == null ? ObjIterator.empty() : iterB;
+        final Iterator<? extends C> iter3 = iterC == null ? ObjIterator.empty() : iterC;
 
         return new TriIterator<>() {
-            private boolean hasNextFlag = false;
-            private boolean exhausted = false;
+            private boolean hasNext1 = false;
+            // Latch each source independently once it runs dry so shorter iterators are never
+            // re-probed on subsequent elements of longer iterators, and each source's hasNext()
+            // is called at most once per step.
+            private boolean exhausted1 = iterA == null;
+            private boolean hasNext2 = false;
+            private boolean exhausted2 = iterB == null;
+            private boolean hasNext3 = false;
+            private boolean exhausted3 = iterC == null;
 
-            @Override
-            public boolean hasNext() {
-                if (!hasNextFlag && !exhausted) {
-                    if (iter1.hasNext() || iter2.hasNext() || iter3.hasNext()) {
-                        hasNextFlag = true;
+            private boolean probe1() {
+                if (!hasNext1 && !exhausted1) {
+                    if (iter1.hasNext()) {
+                        hasNext1 = true;
                     } else {
-                        exhausted = true;
+                        exhausted1 = true;
                     }
                 }
 
-                return hasNextFlag;
+                return hasNext1;
+            }
+
+            private boolean probe2() {
+                if (!hasNext2 && !exhausted2) {
+                    if (iter2.hasNext()) {
+                        hasNext2 = true;
+                    } else {
+                        exhausted2 = true;
+                    }
+                }
+
+                return hasNext2;
+            }
+
+            private boolean probe3() {
+                if (!hasNext3 && !exhausted3) {
+                    if (iter3.hasNext()) {
+                        hasNext3 = true;
+                    } else {
+                        exhausted3 = true;
+                    }
+                }
+
+                return hasNext3;
+            }
+
+            private A next1() {
+                if (probe1()) {
+                    hasNext1 = false;
+                    return iter1.next();
+                }
+
+                return valueForNoneA;
+            }
+
+            private B next2() {
+                if (probe2()) {
+                    hasNext2 = false;
+                    return iter2.next();
+                }
+
+                return valueForNoneB;
+            }
+
+            private C next3() {
+                if (probe3()) {
+                    hasNext3 = false;
+                    return iter3.next();
+                }
+
+                return valueForNoneC;
+            }
+
+            @Override
+            public boolean hasNext() {
+                return probe1() || probe2() || probe3();
             }
 
             /**
@@ -936,14 +1521,11 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
              */
             @Override
             public Triple<A, B, C> next() throws NoSuchElementException {
-                if (!(hasNextFlag || hasNext())) {
+                if (!hasNext()) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                hasNextFlag = false; // Reset for the next call
-
-                return Triple.of(iter1.hasNext() ? iter1.next() : valueForNoneA, iter2.hasNext() ? iter2.next() : valueForNoneB,
-                        iter3.hasNext() ? iter3.next() : valueForNoneC);
+                return Triple.of(next1(), next2(), next3());
             }
 
             /**
@@ -956,14 +1538,11 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
                     throws IllegalArgumentException, NoSuchElementException, E {
                 N.checkArgNotNull(action, cs.action);
 
-                if (!(hasNextFlag || hasNext())) {
+                if (!hasNext()) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                hasNextFlag = false; // Reset for the next call
-
-                action.accept(iter1.hasNext() ? iter1.next() : valueForNoneA, iter2.hasNext() ? iter2.next() : valueForNoneB,
-                        iter3.hasNext() ? iter3.next() : valueForNoneC);
+                action.accept(next1(), next2(), next3());
             }
 
             /**
@@ -974,10 +1553,7 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
                 N.checkArgNotNull(action, cs.action);
 
                 while (hasNext()) {
-                    hasNextFlag = false; // Reset for the next call
-
-                    action.accept(iter1.hasNext() ? iter1.next() : valueForNoneA, iter2.hasNext() ? iter2.next() : valueForNoneB,
-                            iter3.hasNext() ? iter3.next() : valueForNoneC);
+                    action.accept(next1(), next2(), next3());
                 }
             }
 
@@ -991,10 +1567,7 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
                 N.checkArgNotNull(action, cs.action);
 
                 while (hasNext()) {
-                    hasNextFlag = false; // Reset for the next call
-
-                    action.accept(iter1.hasNext() ? iter1.next() : valueForNoneA, iter2.hasNext() ? iter2.next() : valueForNoneB,
-                            iter3.hasNext() ? iter3.next() : valueForNoneC);
+                    action.accept(next1(), next2(), next3());
                 }
             }
 
@@ -1008,15 +1581,7 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
                 return new ObjIterator<>() {
                     @Override
                     public boolean hasNext() {
-                        if (!hasNextFlag && !exhausted) {
-                            if (iter1.hasNext() || iter2.hasNext() || iter3.hasNext()) {
-                                hasNextFlag = true;
-                            } else {
-                                exhausted = true;
-                            }
-                        }
-
-                        return hasNextFlag;
+                        return probe1() || probe2() || probe3();
                     }
 
                     /**
@@ -1025,14 +1590,11 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
                      */
                     @Override
                     public R next() throws NoSuchElementException {
-                        if (!(hasNextFlag || hasNext())) {
+                        if (!hasNext()) {
                             throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                         }
 
-                        hasNextFlag = false; // Reset for the next call
-
-                        return mapper.apply(iter1.hasNext() ? iter1.next() : valueForNoneA, iter2.hasNext() ? iter2.next() : valueForNoneB,
-                                iter3.hasNext() ? iter3.next() : valueForNoneC);
+                        return mapper.apply(next1(), next2(), next3());
                     }
                 };
             }
@@ -1063,7 +1625,7 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
      * @param <B> the type of elements in the second component of the triple
      * @param <C> the type of elements in the third component of the triple
      * @param iterator the input iterator, may be {@code null}; returns an empty {@code TriIterator} when {@code null}
-     * @param unzipFunction a BiConsumer that accepts an element of type T and a Triple&lt;A, B, C&gt; and populates the triple with the unzipped values
+     * @param unzipFunction a BiConsumer that accepts an element of type T and a {@code Triple<A, B, C>} and populates the triple with the unzipped values
      * @return a TriIterator that iterates over the unzipped elements
      * @throws IllegalArgumentException if {@code unzipFunction} is {@code null}.
      */
@@ -1162,12 +1724,7 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
             final Iterator<? extends T> iterator, final BiConsumer<? super T, Triple<A, B, C>> unzipFunction, final IntFunction<? extends LC> leftSupplier,
             final IntFunction<? extends MC> middleSupplier, final IntFunction<? extends RC> rightSupplier)
             throws IllegalArgumentException, NullPointerException, UnsupportedOperationException {
-        N.checkArgNotNull(unzipFunction, cs.unzipFunction);
-        N.checkArgNotNull(leftSupplier, cs.leftSupplier);
-        N.checkArgNotNull(middleSupplier, cs.middleSupplier);
-        N.checkArgNotNull(rightSupplier, cs.rightSupplier);
-
-        return unzip(iterator, unzipFunction).unzipToCollections(() -> leftSupplier.apply(0), () -> middleSupplier.apply(0), () -> rightSupplier.apply(0));
+        return unzipToCollections(iterator, unzipFunction, leftSupplier, middleSupplier, rightSupplier, 0);
     }
 
     /**
@@ -1211,9 +1768,54 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
         N.checkArgNotNull(rightSupplier, cs.rightSupplier);
 
         final int len = iterable instanceof Collection ? ((Collection<?>) iterable).size() : 0;
+        final LC collectionA = N.requireNonNull(leftSupplier.apply(len), "leftSupplier.apply(...)");
+        final MC collectionB = N.requireNonNull(middleSupplier.apply(len), "middleSupplier.apply(...)");
+        final RC collectionC = N.requireNonNull(rightSupplier.apply(len), "rightSupplier.apply(...)");
+        N.checkArgument(collectionA != collectionB && collectionA != collectionC && collectionB != collectionC,
+                "Output collections must be distinct instances");
 
-        return unzip(iterable, unzipFunction).unzipToCollections(() -> leftSupplier.apply(len), () -> middleSupplier.apply(len),
-                () -> rightSupplier.apply(len));
+        if (iterable != null) {
+            drainUnzipped(iterable.iterator(), unzipFunction, collectionA, collectionB, collectionC);
+        }
+
+        return Triple.of(collectionA, collectionB, collectionC);
+    }
+
+    private static <T, A, B, C, LC extends Collection<A>, MC extends Collection<B>, RC extends Collection<C>> Triple<LC, MC, RC> unzipToCollections(
+            final Iterator<? extends T> iterator, final BiConsumer<? super T, Triple<A, B, C>> unzipFunction, final IntFunction<? extends LC> leftSupplier,
+            final IntFunction<? extends MC> middleSupplier, final IntFunction<? extends RC> rightSupplier, final int sizeHint)
+            throws IllegalArgumentException, NullPointerException, UnsupportedOperationException {
+        N.checkArgNotNull(unzipFunction, cs.unzipFunction);
+        N.checkArgNotNull(leftSupplier, cs.leftSupplier);
+        N.checkArgNotNull(middleSupplier, cs.middleSupplier);
+        N.checkArgNotNull(rightSupplier, cs.rightSupplier);
+
+        final LC collectionA = N.requireNonNull(leftSupplier.apply(sizeHint), "leftSupplier.apply(...)");
+        final MC collectionB = N.requireNonNull(middleSupplier.apply(sizeHint), "middleSupplier.apply(...)");
+        final RC collectionC = N.requireNonNull(rightSupplier.apply(sizeHint), "rightSupplier.apply(...)");
+        N.checkArgument(collectionA != collectionB && collectionA != collectionC && collectionB != collectionC,
+                "Output collections must be distinct instances");
+
+        if (iterator != null) {
+            drainUnzipped(iterator, unzipFunction, collectionA, collectionB, collectionC);
+        }
+
+        return Triple.of(collectionA, collectionB, collectionC);
+    }
+
+    private static <T, A, B, C> void drainUnzipped(final Iterator<? extends T> iterator, final BiConsumer<? super T, Triple<A, B, C>> unzipFunction,
+            final Collection<A> collectionA, final Collection<B> collectionB, final Collection<C> collectionC) {
+        if (iterator != null && iterator.hasNext()) {
+            final Triple<A, B, C> tmp = new Triple<>();
+
+            do {
+                clearOutput(tmp);
+                unzipFunction.accept(iterator.next(), tmp);
+                collectionA.add(tmp.left());
+                collectionB.add(tmp.middle());
+                collectionC.add(tmp.right());
+            } while (iterator.hasNext());
+        }
     }
 
     /**
@@ -1281,7 +1883,7 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
     public void forEachRemaining(final TriConsumer<? super A, ? super B, ? super C> action) throws IllegalArgumentException {
         N.checkArgNotNull(action, cs.action);
 
-        foreachRemaining((Throwables.TriConsumer<A, B, C, RuntimeException>) action::accept);
+        foreachRemaining(action);
     }
 
     /**
@@ -1351,7 +1953,9 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
     public TriIterator<A, B, C> skip(final long n) throws IllegalArgumentException {
         N.checkArgNotNegative(n, cs.n);
 
-        if (n <= 0) {
+        // review 2026-11-26 nit I5e: as in BiIterator.skip, skipping the shared empty iterator returns it as is
+        // instead of allocating a wrapper that can only ever be empty.
+        if (n <= 0 || this == EMPTY) {
             return this;
         }
 
@@ -1393,8 +1997,8 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
                     throws IllegalArgumentException, NoSuchElementException, E {
                 N.checkArgNotNull(action, cs.action);
 
-                if (!skipped) {
-                    skip();
+                if (!hasNext()) {
+                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
                 iter.next(action);
@@ -1430,6 +2034,33 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
                 iter.foreachRemaining(action);
             }
 
+            @Override
+            public long count() {
+                if (!skipped) {
+                    skip();
+                }
+
+                return iter.count();
+            }
+
+            @Override
+            public Triple<A, B, C>[] toArray() {
+                if (!skipped) {
+                    skip();
+                }
+
+                return iter.toArray();
+            }
+
+            @Override
+            public List<Triple<A, B, C>> toList() {
+                if (!skipped) {
+                    skip();
+                }
+
+                return iter.toList();
+            }
+
             // No map(..) override: the inherited default routes through this iterator's next(action)
             // and hasNext(), which keeps the pending skip lazy instead of performing it when map() is
             // called. (An override that skipped here would consume `n` source triples at composition time.)
@@ -1462,15 +2093,12 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
      * // Output: (0,0,0), (1,2,3), (2,4,6), (3,6,9), (4,8,12)
      * }</pre>
      *
-     * <p><b>API Note:</b> A failure while producing an element does not consume the limit quota.
-     * Once an element has been produced, however, it consumes one slot even if a downstream
-     * mapper or action subsequently throws.</p>
-     *
      * <p><b>API Note:</b> the remaining quota is decremented only once the source has actually
      * produced a triple. A source that fails while producing does not consume quota, so a retry can
-     * still yield the full {@code count} triples. The quota is shared with every view derived from
-     * the returned iterator (notably {@link #map(TriFunction)}), so all of them together yield at
-     * most {@code count} triples.</p>
+     * still yield the full {@code count} triples; once a triple has been produced, however, it consumes
+     * one slot even if a downstream mapper or action subsequently throws. The quota is shared with every
+     * view derived from the returned iterator (notably {@link #map(TriFunction)}), so all of them together
+     * yield at most {@code count} triples.</p>
      *
      * @param count the maximum number of triples to include, must be non-negative
      * @return a new TriIterator limited to {@code count} triples, or an empty iterator if {@code count} is 0
@@ -1479,7 +2107,9 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
     public TriIterator<A, B, C> limit(final long count) throws IllegalArgumentException {
         N.checkArgNotNegative(count, cs.count);
 
-        if (count == 0) {
+        // review 2026-11-26 nit I5e: as in BiIterator.limit, limiting the shared empty iterator returns it as is
+        // instead of allocating a wrapper that can only ever be empty.
+        if (count == 0 || this == EMPTY) {
             return TriIterator.empty();
         }
 
@@ -1593,6 +2223,12 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
      */
     public TriIterator<A, B, C> filter(final TriPredicate<? super A, ? super B, ? super C> predicate) throws IllegalArgumentException {
         N.checkArgNotNull(predicate, cs.predicate);
+
+        // review 2026-11-26 nit I5e: as in BiIterator.filter, filtering the shared empty iterator returns it as is
+        // instead of allocating a wrapper (and its Triple buffer) that can only ever be empty.
+        if (this == EMPTY) {
+            return empty();
+        }
 
         final TriIterator<A, B, C> iter = this;
 
@@ -1743,6 +2379,32 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
     }
 
     /**
+     * Returns the number of remaining element triples in this iterator.
+     * This method consumes all remaining triples without allocating intermediate {@link Triple} objects.
+     *
+     * <p><b>Warning:</b> This method consumes the iterator. After calling this method,
+     * the iterator will be exhausted and {@link #hasNext()} will return {@code false}.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * TriIterator<String, Integer, Boolean> iter = TriIterator.zip(
+     *     new String[] {"a", "b", "c"}, new Integer[] {1, 2, 3}, new Boolean[] {true, false, true});
+     * iter.next();   // skips first triple
+     * long remaining = iter.count();       // 2
+     * boolean more = iter.hasNext();       // false
+     * }</pre>
+     *
+     * @return the number of remaining triples; {@code 0} if the iterator is already exhausted
+     */
+    @Beta
+    @Override
+    public long count() {
+        final long[] count = { 0 };
+        forEachRemaining((a, b, c) -> count[0]++);
+        return count[0];
+    }
+
+    /**
      * Converts this {@code TriIterator} into a {@link Stream} of {@link Triple}s for further stream processing.
      * The resulting stream will contain all remaining triples from this iterator.
      *
@@ -1764,7 +2426,7 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
      * @see #stream(TriFunction)
      */
     public Stream<Triple<A, B, C>> stream() {
-        return stream(Triple::of);
+        return Stream.of(this);
     }
 
     /**
@@ -1825,10 +2487,11 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
      * }</pre>
      *
      * <p><b>API Note:</b> one supplier produces all three lists, so its element type cannot be checked
-     * against {@code A}, {@code B} and {@code C} - the parameter is deliberately raw. Passing, say,
-     * {@code () -> new ArrayList<Double>()} compiles without a warning and hands back a list that is
-     * declared {@code List<Double>} but holds {@code A} values, so the failure surfaces later as a
-     * {@link ClassCastException} somewhere else. Use
+     * against {@code A}, {@code B} and {@code C} - the parameter is deliberately raw. Passing a supplier
+     * that returns pre-populated lists of an incompatible type (for example,
+     * {@code () -> new ArrayList<>(List.of(1.0))}), externally referenced typed lists, or runtime-checked
+     * lists ({@link java.util.Collections#checkedList(List, Class)}) compiles without a warning and can
+     * fail with a {@link ClassCastException} when incompatible elements are added or later read. Use
      * {@link #unzipToCollections(Supplier, Supplier, Supplier)}, whose per-component suppliers are fully
      * type-checked, whenever the supplier is anything other than a plain constructor reference such as
      * {@code ArrayList::new}.</p>
@@ -1994,9 +2657,9 @@ public abstract class TriIterator<A, B, C> extends ImmutableIterator<Triple<A, B
      *
      * @return an array containing all remaining triples from this TriIterator
      */
-    @SuppressWarnings({ "deprecation", "unchecked" })
+    @SuppressWarnings("deprecation")
     public Triple<A, B, C>[] toArray() {
-        return toArray(new Triple[0]);
+        return toArray(Triple.emptyArray());
     }
 
     /**

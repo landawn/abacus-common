@@ -609,4 +609,38 @@ public class ImmutableNavigableSetTest extends TestBase {
         final ImmutableNavigableSet<Integer> descendingKeys = map.descendingKeySet();
         Assertions.assertSame(descendingKeys, ImmutableNavigableSet.copyOf(descendingKeys));
     }
+
+    @Test
+    public void testOfAllAritiesCopyOfArrayAndSequencedMutators() {
+        Assertions.assertEquals(Arrays.asList(1), new ArrayList<>(ImmutableNavigableSet.of(1)));
+        Assertions.assertEquals(Arrays.asList(1, 2), new ArrayList<>(ImmutableNavigableSet.of(2, 1)));
+        Assertions.assertEquals(Arrays.asList(1), new ArrayList<>(ImmutableNavigableSet.of(1, 1)));
+        Assertions.assertEquals(Arrays.asList(1, 2, 3), new ArrayList<>(ImmutableNavigableSet.of(3, 1, 2)));
+        Assertions.assertEquals(Arrays.asList(1, 2, 3, 4), new ArrayList<>(ImmutableNavigableSet.of(4, 2, 3, 1)));
+        Assertions.assertEquals(Arrays.asList(1, 2, 3, 4, 5), new ArrayList<>(ImmutableNavigableSet.of(5, 3, 1, 4, 2)));
+        Assertions.assertEquals(Arrays.asList(1, 2, 3, 4, 5, 6), new ArrayList<>(ImmutableNavigableSet.of(6, 4, 2, 5, 3, 1)));
+        Assertions.assertEquals(Arrays.asList(1, 2, 3, 4, 5, 6, 7), new ArrayList<>(ImmutableNavigableSet.of(7, 5, 3, 1, 6, 4, 2)));
+        Assertions.assertEquals(Arrays.asList(1, 2, 3, 4, 5, 6, 7, 8), new ArrayList<>(ImmutableNavigableSet.of(8, 6, 4, 2, 7, 5, 3, 1)));
+        Assertions.assertEquals(Arrays.asList(1, 2, 3, 4, 5, 6, 7, 8, 9), new ArrayList<>(ImmutableNavigableSet.of(9, 7, 5, 3, 1, 8, 6, 4, 2)));
+        Assertions.assertEquals(Arrays.asList(1, 2, 3, 4, 5, 6, 7, 8, 9, 10), new ArrayList<>(ImmutableNavigableSet.of(10, 8, 6, 4, 2, 9, 7, 5, 3, 1)));
+        Assertions.assertEquals(Arrays.asList(1, 2), new ArrayList<>(ImmutableNavigableSet.of(2, 1, 2, 1, 2, 1, 2, 1, 2, 1)));
+
+        Assertions.assertThrows(NullPointerException.class, () -> ImmutableNavigableSet.of((Integer) null));
+        Assertions.assertThrows(NullPointerException.class, () -> ImmutableNavigableSet.of(1, null));
+
+        Assertions.assertSame(ImmutableNavigableSet.empty(), ImmutableNavigableSet.copyOf((Integer[]) null));
+        Assertions.assertSame(ImmutableNavigableSet.empty(), ImmutableNavigableSet.copyOf(new Integer[0]));
+        Assertions.assertEquals(Arrays.asList(1, 2, 3), new ArrayList<>(ImmutableNavigableSet.copyOf(new Integer[] { 3, 1, 2, 1, 3 })));
+        Assertions.assertThrows(NullPointerException.class, () -> ImmutableNavigableSet.copyOf(new Integer[] { 1, null, 2 }));
+
+        final ImmutableNavigableSet<Integer> empty = ImmutableNavigableSet.empty();
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> empty.addFirst(1));
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> empty.addLast(1));
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> empty.removeFirst());
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> empty.removeLast());
+
+        final ImmutableNavigableSet<Integer> filled = ImmutableNavigableSet.of(1, 2, 3);
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> filled.addFirst(0));
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> filled.addLast(4));
+    }
 }

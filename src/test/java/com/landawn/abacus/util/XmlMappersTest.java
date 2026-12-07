@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -687,5 +688,327 @@ public class XmlMappersTest extends TestBase {
         assertTrue(e2.getMessage().contains("targetType"), e2.getMessage());
         final IllegalArgumentException e3 = assertThrows(IllegalArgumentException.class, () -> XmlMappers.wrap(new XmlMapper()).fromXml(missing, missingType));
         assertTrue(e3.getMessage().contains("targetType"), e3.getMessage());
+    }
+
+    @Test
+    public void testNullElementsInFeatureVarargsThrowIllegalArgumentException() {
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.toXml(new Person(), (SerializationFeature) null, new SerializationFeature[0]));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.toXml(new Person(), SerializationFeature.INDENT_OUTPUT, (SerializationFeature[]) null));
+        assertThrows(IllegalArgumentException.class,
+                () -> XmlMappers.toXml(new Person(), SerializationFeature.INDENT_OUTPUT, new SerializationFeature[] { null }));
+
+        final String xml = "<Person><name>John</name><age>30</age></Person>";
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml(xml, Person.class, (DeserializationFeature) null, new DeserializationFeature[0]));
+        assertThrows(IllegalArgumentException.class,
+                () -> XmlMappers.fromXml(xml, Person.class, DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, (DeserializationFeature[]) null));
+        assertThrows(IllegalArgumentException.class,
+                () -> XmlMappers.fromXml(xml, Person.class, DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, new DeserializationFeature[] { null }));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml((String) null, Person.class, DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES));
+
+        final TypeReference<Person> typeRef = new TypeReference<>() {
+        };
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml(xml, typeRef, (DeserializationFeature) null, new DeserializationFeature[0]));
+        assertThrows(IllegalArgumentException.class,
+                () -> XmlMappers.fromXml(xml, typeRef, DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, (DeserializationFeature[]) null));
+        assertThrows(IllegalArgumentException.class,
+                () -> XmlMappers.fromXml(xml, typeRef, DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, new DeserializationFeature[] { null }));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml((String) null, typeRef, DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES));
+
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.wrap(null));
+    }
+
+    @Test
+    public void testFromXmlNullClassTargetTypeDoesNotConsumeSourcesAndReportsTargetType() {
+        final String xml = "<Person><name>Ada</name><age>37</age></Person>";
+        final byte[] bytes = xml.getBytes(StandardCharsets.UTF_8);
+        final DeserializationConfig config = XmlMappers.createDeserializationConfig();
+        final XmlMappers.One wrapper = one();
+
+        final ByteArrayInputStream bais1 = new ByteArrayInputStream(bytes);
+        assertEquals("'targetType' cannot be null",
+                assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml(bais1, (Class<?>) null)).getMessage());
+        assertEquals(bytes.length, bais1.available());
+
+        final ByteArrayInputStream bais2 = new ByteArrayInputStream(bytes);
+        assertEquals("'targetType' cannot be null",
+                assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml(bais2, (Class<?>) null, config)).getMessage());
+        assertEquals(bytes.length, bais2.available());
+
+        final ByteArrayInputStream bais3 = new ByteArrayInputStream(bytes);
+        assertEquals("'targetType' cannot be null", assertThrows(IllegalArgumentException.class, () -> wrapper.fromXml(bais3, (Class<?>) null)).getMessage());
+        assertEquals(bytes.length, bais3.available());
+
+        final DataInput di1 = new DataInputStream(new ByteArrayInputStream(bytes));
+        assertEquals("'targetType' cannot be null", assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml(di1, (Class<?>) null)).getMessage());
+        final DataInput di2 = new DataInputStream(new ByteArrayInputStream(bytes));
+        assertEquals("'targetType' cannot be null",
+                assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml(di2, (Class<?>) null, config)).getMessage());
+        final DataInput di3 = new DataInputStream(new ByteArrayInputStream(bytes));
+        assertEquals("'targetType' cannot be null", assertThrows(IllegalArgumentException.class, () -> wrapper.fromXml(di3, (Class<?>) null)).getMessage());
+
+        assertEquals("'targetType' cannot be null",
+                assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml(bytes, (Class<?>) null)).getMessage());
+        assertEquals("'targetType' cannot be null",
+                assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml(bytes, 0, bytes.length, (Class<?>) null)).getMessage());
+        assertEquals("'targetType' cannot be null", assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml(xml, (Class<?>) null)).getMessage());
+        assertEquals("'targetType' cannot be null",
+                assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml(xml, (Class<?>) null, config)).getMessage());
+        assertEquals("'targetType' cannot be null",
+                assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml(new StringReader(xml), (Class<?>) null)).getMessage());
+        assertEquals("'targetType' cannot be null",
+                assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml(new StringReader(xml), (Class<?>) null, config)).getMessage());
+
+        assertEquals("'targetType' cannot be null", assertThrows(IllegalArgumentException.class, () -> wrapper.fromXml(bytes, (Class<?>) null)).getMessage());
+        assertEquals("'targetType' cannot be null",
+                assertThrows(IllegalArgumentException.class, () -> wrapper.fromXml(bytes, 0, bytes.length, (Class<?>) null)).getMessage());
+        assertEquals("'targetType' cannot be null", assertThrows(IllegalArgumentException.class, () -> wrapper.fromXml(xml, (Class<?>) null)).getMessage());
+        assertEquals("'targetType' cannot be null",
+                assertThrows(IllegalArgumentException.class, () -> wrapper.fromXml(new StringReader(xml), (Class<?>) null)).getMessage());
+    }
+
+    @Test
+    public void testNullOutputAndNullXmlArgumentsThrowIllegalArgumentException() {
+        final Person person = new Person("Ada", 37);
+        final SerializationConfig serConfig = XmlMappers.createSerializationConfig();
+        final DeserializationConfig deserConfig = XmlMappers.createDeserializationConfig();
+        final TypeReference<Person> typeRef = new TypeReference<>() {
+        };
+        final XmlMappers.One wrapper = one();
+
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.toXml(person, (File) null));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.toXml(person, (File) null, serConfig));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.toXml(person, (java.io.OutputStream) null));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.toXml(person, (java.io.OutputStream) null, serConfig));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.toXml(person, (java.io.Writer) null));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.toXml(person, (java.io.Writer) null, serConfig));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.toXml(person, (DataOutput) null));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.toXml(person, (DataOutput) null, serConfig));
+
+        assertThrows(IllegalArgumentException.class, () -> wrapper.toXml(person, (File) null));
+        assertThrows(IllegalArgumentException.class, () -> wrapper.toXml(person, (java.io.OutputStream) null));
+        assertThrows(IllegalArgumentException.class, () -> wrapper.toXml(person, (java.io.Writer) null));
+        assertThrows(IllegalArgumentException.class, () -> wrapper.toXml(person, (DataOutput) null));
+
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml((byte[]) null, Person.class));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml((String) null, Person.class));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml((String) null, Person.class, deserConfig));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml((File) null, Person.class));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml((File) null, Person.class, deserConfig));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml((java.io.InputStream) null, Person.class));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml((java.io.InputStream) null, Person.class, deserConfig));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml((java.io.Reader) null, Person.class));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml((java.io.Reader) null, Person.class, deserConfig));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml((URL) null, Person.class));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml((URL) null, Person.class, deserConfig));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml((DataInput) null, Person.class));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml((DataInput) null, Person.class, deserConfig));
+
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml((byte[]) null, typeRef));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml((String) null, typeRef));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml((String) null, typeRef, deserConfig));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml((File) null, typeRef));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml((File) null, typeRef, deserConfig));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml((java.io.InputStream) null, typeRef));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml((java.io.InputStream) null, typeRef, deserConfig));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml((java.io.Reader) null, typeRef));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml((java.io.Reader) null, typeRef, deserConfig));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml((URL) null, typeRef));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml((URL) null, typeRef, deserConfig));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml((DataInput) null, typeRef));
+        assertThrows(IllegalArgumentException.class, () -> XmlMappers.fromXml((DataInput) null, typeRef, deserConfig));
+
+        assertThrows(IllegalArgumentException.class, () -> wrapper.fromXml((byte[]) null, Person.class));
+        assertThrows(IllegalArgumentException.class, () -> wrapper.fromXml((String) null, Person.class));
+        assertThrows(IllegalArgumentException.class, () -> wrapper.fromXml((File) null, Person.class));
+        assertThrows(IllegalArgumentException.class, () -> wrapper.fromXml((java.io.InputStream) null, Person.class));
+        assertThrows(IllegalArgumentException.class, () -> wrapper.fromXml((java.io.Reader) null, Person.class));
+        assertThrows(IllegalArgumentException.class, () -> wrapper.fromXml((URL) null, Person.class));
+        assertThrows(IllegalArgumentException.class, () -> wrapper.fromXml((DataInput) null, Person.class));
+
+        assertThrows(IllegalArgumentException.class, () -> wrapper.fromXml((byte[]) null, typeRef));
+        assertThrows(IllegalArgumentException.class, () -> wrapper.fromXml((String) null, typeRef));
+        assertThrows(IllegalArgumentException.class, () -> wrapper.fromXml((File) null, typeRef));
+        assertThrows(IllegalArgumentException.class, () -> wrapper.fromXml((java.io.InputStream) null, typeRef));
+        assertThrows(IllegalArgumentException.class, () -> wrapper.fromXml((java.io.Reader) null, typeRef));
+        assertThrows(IllegalArgumentException.class, () -> wrapper.fromXml((URL) null, typeRef));
+        assertThrows(IllegalArgumentException.class, () -> wrapper.fromXml((DataInput) null, typeRef));
+    }
+
+    private static class StubXmlInputFactory extends XMLInputFactory {
+        final Map<String, Object> props = new HashMap<>();
+        javax.xml.stream.XMLResolver resolver;
+        boolean ignoreResolver;
+        RuntimeException resolverFailure;
+        String ignoredProperty;
+        RuntimeException propertyFailure;
+
+        @Override
+        public javax.xml.stream.XMLStreamReader createXMLStreamReader(final java.io.Reader reader) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public javax.xml.stream.XMLStreamReader createXMLStreamReader(final javax.xml.transform.Source source) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public javax.xml.stream.XMLStreamReader createXMLStreamReader(final java.io.InputStream stream) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public javax.xml.stream.XMLStreamReader createXMLStreamReader(final java.io.InputStream stream, final String encoding) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public javax.xml.stream.XMLStreamReader createXMLStreamReader(final String systemId, final java.io.InputStream stream) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public javax.xml.stream.XMLStreamReader createXMLStreamReader(final String systemId, final java.io.Reader reader) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public javax.xml.stream.XMLEventReader createXMLEventReader(final java.io.Reader reader) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public javax.xml.stream.XMLEventReader createXMLEventReader(final String systemId, final java.io.Reader reader) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public javax.xml.stream.XMLEventReader createXMLEventReader(final javax.xml.stream.XMLStreamReader reader) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public javax.xml.stream.XMLEventReader createXMLEventReader(final javax.xml.transform.Source source) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public javax.xml.stream.XMLEventReader createXMLEventReader(final java.io.InputStream stream) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public javax.xml.stream.XMLEventReader createXMLEventReader(final java.io.InputStream stream, final String encoding) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public javax.xml.stream.XMLEventReader createXMLEventReader(final String systemId, final java.io.InputStream stream) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public javax.xml.stream.XMLStreamReader createFilteredReader(final javax.xml.stream.XMLStreamReader reader,
+                final javax.xml.stream.StreamFilter filter) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public javax.xml.stream.XMLEventReader createFilteredReader(final javax.xml.stream.XMLEventReader reader, final javax.xml.stream.EventFilter filter) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public javax.xml.stream.XMLResolver getXMLResolver() {
+            return resolver;
+        }
+
+        @Override
+        public void setXMLResolver(final javax.xml.stream.XMLResolver resolver) {
+            if (resolverFailure != null) {
+                throw resolverFailure;
+            }
+            if (!ignoreResolver) {
+                this.resolver = resolver;
+            }
+        }
+
+        @Override
+        public javax.xml.stream.XMLReporter getXMLReporter() {
+            return null;
+        }
+
+        @Override
+        public void setXMLReporter(final javax.xml.stream.XMLReporter reporter) {
+        }
+
+        @Override
+        public void setProperty(final String name, final Object value) {
+            if (propertyFailure != null) {
+                throw propertyFailure;
+            }
+            if (!name.equals(ignoredProperty)) {
+                props.put(name, value);
+            }
+        }
+
+        @Override
+        public Object getProperty(final String name) {
+            return name.equals(ignoredProperty) ? Boolean.TRUE : props.get(name);
+        }
+
+        @Override
+        public boolean isPropertySupported(final String name) {
+            return true;
+        }
+
+        @Override
+        public void setEventAllocator(final javax.xml.stream.util.XMLEventAllocator allocator) {
+        }
+
+        @Override
+        public javax.xml.stream.util.XMLEventAllocator getEventAllocator() {
+            return null;
+        }
+    }
+
+    @Test
+    public void testConfigureSecureXmlInputFactoryReportsIgnoredResolverAndPropertyWithoutDoubleWrapping() {
+        final StubXmlInputFactory ignoredResolverFactory = new StubXmlInputFactory();
+        ignoredResolverFactory.ignoreResolver = true;
+        final IllegalStateException ignoredResolverEx = assertThrows(IllegalStateException.class,
+                () -> XmlMappers.configureSecureXmlInputFactory(ignoredResolverFactory));
+        assertEquals("XMLInputFactory ignored required XMLResolver", ignoredResolverEx.getMessage());
+        assertNull(ignoredResolverEx.getCause());
+
+        final StubXmlInputFactory failingResolverFactory = new StubXmlInputFactory();
+        final UnsupportedOperationException resolverCause = new UnsupportedOperationException("no resolver");
+        failingResolverFactory.resolverFailure = resolverCause;
+        final IllegalStateException failingResolverEx = assertThrows(IllegalStateException.class,
+                () -> XmlMappers.configureSecureXmlInputFactory(failingResolverFactory));
+        assertEquals("The XMLInputFactory does not support a rejecting XMLResolver", failingResolverEx.getMessage());
+        assertSame(resolverCause, failingResolverEx.getCause());
+
+        final StubXmlInputFactory ignoredPropFactory = new StubXmlInputFactory();
+        ignoredPropFactory.ignoredProperty = XMLInputFactory.SUPPORT_DTD;
+        final IllegalStateException ignoredPropEx = assertThrows(IllegalStateException.class,
+                () -> XmlMappers.configureSecureXmlInputFactory(ignoredPropFactory));
+        assertEquals("XMLInputFactory ignored required security property: " + XMLInputFactory.SUPPORT_DTD, ignoredPropEx.getMessage());
+        assertNull(ignoredPropEx.getCause());
+
+        final StubXmlInputFactory failingPropFactory = new StubXmlInputFactory();
+        final IllegalArgumentException propCause = new IllegalArgumentException("unsupported prop");
+        failingPropFactory.propertyFailure = propCause;
+        final IllegalStateException failingPropEx = assertThrows(IllegalStateException.class,
+                () -> XmlMappers.configureSecureXmlInputFactory(failingPropFactory));
+        assertEquals("Failed to configure required XMLInputFactory security property: " + XMLInputFactory.SUPPORT_DTD, failingPropEx.getMessage());
+        assertSame(propCause, failingPropEx.getCause());
+    }
+
+    @Test
+    public void testFromXmlMayReturnNull() throws Exception {
+        assertNull(XmlMappers.fromXml("<Integer xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:nil=\"true\"/>", Integer.class));
+        assertTrue(XmlMappers.class.getMethod("fromXml", String.class, Class.class).isAnnotationPresent(com.landawn.abacus.annotation.MayReturnNull.class));
+        assertTrue(XmlMappers.One.class.getMethod("fromXml", String.class, Class.class).isAnnotationPresent(com.landawn.abacus.annotation.MayReturnNull.class));
     }
 }

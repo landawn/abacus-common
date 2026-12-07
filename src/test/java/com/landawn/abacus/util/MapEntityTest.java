@@ -574,10 +574,16 @@ public class MapEntityTest extends TestBase {
         Assertions.assertThrows(IllegalArgumentException.class, () -> entity.get("k", java.util.Date.class));
         Assertions.assertThrows(IllegalArgumentException.class, () -> entity.get("k", java.time.DayOfWeek.class));
 
-        // An absent property yields the target type's default, which is null for reference types.
+        // An absent property yields the target type's default (0/false for primitives, empty for Optional/Nullable/Holder, null otherwise).
         assertEquals(0, (int) new MapEntity("U").get("absent", int.class));
         assertNull(new MapEntity("U").get("absent", Integer.class));
         assertNull(new MapEntity("U").get("absent", String.class));
+        assertEquals(java.util.Optional.empty(), new MapEntity("U").get("absent", java.util.Optional.class));
+        assertEquals(com.landawn.abacus.util.u.Optional.empty(), new MapEntity("U").get("absent", com.landawn.abacus.util.u.Optional.class));
+        assertEquals(com.landawn.abacus.util.u.Nullable.empty(), new MapEntity("U").get("absent", com.landawn.abacus.util.u.Nullable.class));
+        final Holder<?> absentHolder = new MapEntity("U").get("absent", Holder.class);
+        Assertions.assertNotNull(absentHolder);
+        assertNull(absentHolder.value());
     }
 
     @Test
@@ -603,5 +609,64 @@ public class MapEntityTest extends TestBase {
     public void testMutableCharNoArgConstructor() {
         final MutableChar ch = new MutableChar();
         assertEquals((char) 0, ch.value());
+    }
+
+    @Test
+    public void testSetAcceptsOwnPropsLiveMapAndNullPropertiesRejected() {
+        Assertions.assertThrows(IllegalArgumentException.class, () -> new MapEntity("User", null));
+
+        final MapEntity entity = new MapEntity("User");
+        entity.props().put("User.email", "john@example.com");
+        entity.props().put("age", 30);
+
+        entity.set(entity.props());
+        assertEquals("john@example.com", entity.get("email"));
+        assertEquals(Integer.valueOf(30), entity.get("age"));
+    }
+
+    @Test
+    public void testEmptyEntityNameShortensLeadingDotSingleSegmentName() {
+        for (final MapEntity entity : new MapEntity[] { new MapEntity(""), new MapEntity((String) null) }) {
+            entity.set(".x", 1);
+
+            assertEquals(1, (Integer) entity.get("x"));
+            assertEquals(1, (Integer) entity.get(".x"));
+            assertTrue(entity.containsKey("x"));
+            assertTrue(entity.containsKey(".x"));
+            assertTrue(entity.keySet().contains("x"));
+            assertFalse(entity.keySet().contains(".x"));
+
+            // Multi-segment and undotted names are stored as they are.
+            entity.set(".a.b", 2);
+            entity.set("User.id", 3);
+            assertEquals(2, (Integer) entity.get(".a.b"));
+            assertEquals(3, (Integer) entity.get("User.id"));
+            assertFalse(entity.containsKey("id"));
+
+            assertEquals(1, (Integer) entity.remove(".x"));
+            assertFalse(entity.containsKey("x"));
+        }
+
+        // A named entity is unchanged: its own qualifier is stripped, others are kept.
+        final MapEntity account = new MapEntity("Account");
+        account.set("Account.id", 7);
+        account.set(".x", 8);
+        assertEquals(7, (Integer) account.get("id"));
+        assertTrue(account.containsKey(".x"));
+        assertFalse(account.containsKey("x"));
+    }
+
+    @Test
+    public void testBuilderBuildReturnsIndependentSnapshot() {
+        final MapEntity.MapEntityBuilder builder = MapEntity.builder("User").put("name", "Alice");
+        final MapEntity first = builder.build();
+        builder.put("age", 30).put("name", "Bob");
+        final MapEntity second = builder.build();
+
+        org.junit.jupiter.api.Assertions.assertNotSame(first, second);
+        assertEquals("Alice", first.get("name"));
+        assertFalse(first.containsKey("age"));
+        assertEquals("Bob", second.get("name"));
+        assertEquals(30, (Integer) second.get("age"));
     }
 }

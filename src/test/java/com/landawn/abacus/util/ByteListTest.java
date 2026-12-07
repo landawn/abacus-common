@@ -524,6 +524,30 @@ public class ByteListTest extends ByteListTestSupport {
     }
 
     @Test
+    public void testIntList_EmptyReturnsFreshListOnSharedEmptyArray() {
+        // The empty early return hands out a new IntList backed by the shared empty array, like the sibling
+        // conversions; r141 allocated a zero-length array for it.
+        final IntList fromEmpty = new ByteList().toIntList();
+        assertEquals(0, fromEmpty.size());
+        assertSame(N.EMPTY_INT_ARRAY, fromEmpty.internalArray());
+
+        final ByteList withSpareCapacity = new ByteList(16);
+        final IntList fromSpare = withSpareCapacity.toIntList();
+        assertEquals(0, fromSpare.size());
+        assertSame(N.EMPTY_INT_ARRAY, fromSpare.internalArray());
+
+        // each call returns its own list, and growing one leaves the shared array and the other list alone
+        assertNotSame(fromEmpty, fromSpare);
+        fromEmpty.add(7);
+        fromEmpty.add(8);
+        assertEquals(IntList.of(7, 8), fromEmpty);
+        assertEquals(0, fromSpare.size());
+        assertEquals(0, N.EMPTY_INT_ARRAY.length);
+        assertEquals(0, withSpareCapacity.size());
+        assertEquals(0, new ByteList().toIntList().size());
+    }
+
+    @Test
     public void testConversionSuppliersMustProduceCollectionsForEmptyRanges() {
         assertThrows(IllegalArgumentException.class, () -> list.toCollection(0, 0, null));
         assertThrows(NullPointerException.class, () -> list.toCollection(0, 0, ignored -> null));
@@ -2581,5 +2605,299 @@ public class ByteListTest extends ByteListTestSupport {
     @Test
     public void testContainsAllOnEmptyList() {
         assertFalse(new ByteList().containsAll(new byte[] { 1 }));
+    }
+
+    @Test
+    public void testDisjointAsymmetricSizes() {
+        final ByteList large = ByteList.repeat((byte) 1, 500);
+        large.set(250, (byte) 42);
+
+        final ByteList smallBelowThresholdDisjoint = ByteList.of((byte) 2, (byte) 3);
+        final ByteList smallBelowThresholdOverlap = ByteList.of((byte) 2, (byte) 42);
+        assertTrue(large.disjoint(smallBelowThresholdDisjoint));
+        assertTrue(smallBelowThresholdDisjoint.disjoint(large));
+        assertFalse(large.disjoint(smallBelowThresholdOverlap));
+        assertFalse(smallBelowThresholdOverlap.disjoint(large));
+
+        final ByteList smallAboveThresholdDisjoint = ByteList.of((byte) 2, (byte) 3, (byte) 4, (byte) 5, (byte) 6);
+        final ByteList smallAboveThresholdOverlap = ByteList.of((byte) 2, (byte) 3, (byte) 4, (byte) 42, (byte) 6);
+        assertTrue(large.disjoint(smallAboveThresholdDisjoint));
+        assertTrue(smallAboveThresholdDisjoint.disjoint(large));
+        assertFalse(large.disjoint(smallAboveThresholdOverlap));
+        assertFalse(smallAboveThresholdOverlap.disjoint(large));
+    }
+
+    @Test
+    public void testRemoveDuplicatesAndPresenceTableFullByteRange() {
+        // 256 distinct byte values in descending (unsorted) order: removeDuplicates() must return false.
+        final byte[] allDescending = new byte[256];
+        for (int i = 0; i < 256; i++) {
+            allDescending[i] = (byte) (Byte.MAX_VALUE - i);
+        }
+        final ByteList perm = ByteList.copyOf(allDescending);
+        assertFalse(perm.removeDuplicates());
+        assertEquals(256, perm.size());
+        assertArrayEquals(allDescending, perm.toArray());
+
+        // >256 elements containing all 256 byte values plus extra duplicates: early stop at BOUND (256).
+        final ByteList overFull = ByteList.copyOf(allDescending);
+        overFull.addAll(allDescending);
+        assertEquals(512, overFull.size());
+        assertTrue(overFull.containsAll(ByteList.of((byte) -128, (byte) -1, (byte) 0, (byte) 1, (byte) 127)));
+        assertTrue(overFull.removeDuplicates());
+        assertEquals(256, overFull.size());
+        assertArrayEquals(allDescending, overFull.toArray());
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testReplaceAllSameValueSwapAndCanonicalEmpty() throws Exception {
+        assertSame(N.EMPTY_BYTE_ARRAY, ByteList.random(0).internalArray());
+
+        final ByteList list = ByteList.of((byte) 5, (byte) 2, (byte) 5, (byte) 9);
+        assertEquals(2, list.replaceAll((byte) 5, (byte) 5));
+        assertEquals(0, list.replaceAll((byte) 7, (byte) 7));
+        assertArrayEquals(new byte[] { 5, 2, 5, 9 }, list.toArray());
+
+        list.swap(1, 1);
+        assertArrayEquals(new byte[] { 5, 2, 5, 9 }, list.toArray());
+        assertThrows(IndexOutOfBoundsException.class, () -> list.swap(-1, -1));
+        assertThrows(IndexOutOfBoundsException.class, () -> list.swap(4, 4));
+
+        final java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+        try (java.io.ObjectOutputStream oos = new java.io.ObjectOutputStream(bos)) {
+            oos.writeObject(new ByteList());
+        }
+        final ByteList restored;
+        try (java.io.ObjectInputStream ois = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(bos.toByteArray()))) {
+            restored = (ByteList) ois.readObject();
+        }
+        assertSame(N.EMPTY_BYTE_ARRAY, restored.internalArray());
+        assertEquals(0, restored.size());
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testTrimToSizeEmptyReusesSharedEmptyArray() {
+        final ByteList trimmedEmpty = new ByteList(8);
+        assertSame(trimmedEmpty, trimmedEmpty.trimToSize());
+        assertTrue(trimmedEmpty.isEmpty());
+        assertSame(N.EMPTY_BYTE_ARRAY, trimmedEmpty.internalArray());
+
+        // Still usable after trimming to the shared empty array, which must stay untouched.
+        trimmedEmpty.add((byte) 7);
+        assertArrayEquals(new byte[] { 7 }, trimmedEmpty.toArray());
+        assertEquals(0, N.EMPTY_BYTE_ARRAY.length);
+
+        final ByteList cleared = ByteList.of((byte) 1, (byte) 2, (byte) 3);
+        cleared.clear();
+        cleared.trimToSize();
+        assertSame(N.EMPTY_BYTE_ARRAY, cleared.internalArray());
+
+        final ByteList nonEmpty = new ByteList(16);
+        nonEmpty.add((byte) 1);
+        nonEmpty.add((byte) 2);
+        nonEmpty.trimToSize();
+        assertEquals(2, nonEmpty.internalArray().length);
+        assertArrayEquals(new byte[] { 1, 2 }, nonEmpty.toArray());
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testRemoveLastClearsVacatedSlot() {
+        final ByteList list = ByteList.of((byte) 4, (byte) 5, (byte) 6);
+        final byte[] raw = list.internalArray();
+        assertEquals((byte) 6, list.removeLast());
+        assertEquals(2, list.size());
+        assertEquals((byte) 0, raw[2]);
+        assertSame(raw, list.internalArray());
+
+        assertEquals((byte) 5, list.removeLast());
+        assertEquals((byte) 4, list.removeLast());
+        assertTrue(list.isEmpty());
+        assertThrows(NoSuchElementException.class, list::removeLast);
+    }
+
+    @Test
+    public void testRemoveAllAndRetainAll_EmptyReceiverOrArgumentEarlyExit() {
+        // Empty receiver with a non-empty argument: batchRemove returns 0 before looking at the argument.
+        final ByteList empty = new ByteList();
+        assertFalse(empty.removeAll(ByteList.of((byte) 1, (byte) 2)));
+        assertFalse(empty.retainAll(ByteList.of((byte) 1, (byte) 2)));
+        assertFalse(empty.removeAll(new byte[] { (byte) 1, (byte) 2 }));
+        assertFalse(empty.retainAll(new byte[] { (byte) 1, (byte) 2 }));
+        assertFalse(empty.removeAll(empty));
+        assertFalse(empty.retainAll(empty));
+        assertFalse(empty.removeAll((ByteList) null));
+        assertFalse(empty.retainAll((ByteList) null));
+        assertFalse(empty.removeAll((byte[]) null));
+        assertFalse(empty.retainAll((byte[]) null));
+        assertTrue(empty.isEmpty());
+        empty.add((byte) 1);
+        assertArrayEquals(new byte[] { (byte) 1 }, empty.toArray());
+
+        // Empty or null argument: removeAll leaves the list unchanged; retainAll removes every element.
+        final ByteList list = ByteList.of((byte) 1, (byte) 2, (byte) 2);
+        assertFalse(list.removeAll(new ByteList()));
+        assertFalse(list.removeAll((ByteList) null));
+        assertFalse(list.removeAll(new byte[0]));
+        assertFalse(list.removeAll((byte[]) null));
+        assertArrayEquals(new byte[] { (byte) 1, (byte) 2, (byte) 2 }, list.toArray());
+
+        assertTrue(list.retainAll(new ByteList()));
+        assertTrue(list.isEmpty());
+        assertFalse(list.retainAll(new ByteList()));
+
+        assertTrue(ByteList.of((byte) 1, (byte) 2).retainAll((ByteList) null));
+        assertTrue(ByteList.of((byte) 1, (byte) 2).retainAll(new byte[0]));
+        assertTrue(ByteList.of((byte) 1, (byte) 2).retainAll((byte[]) null));
+
+        final ByteList cleared = ByteList.of((byte) 1, (byte) 2);
+        assertTrue(cleared.retainAll(new byte[0]));
+        assertEquals(0, cleared.size());
+        cleared.add((byte) 2);
+        assertArrayEquals(new byte[] { (byte) 2 }, cleared.toArray());
+    }
+
+    @Test
+    public void testRemoveAllOccurrences_EarlyExitEdgeCases() {
+        final ByteList absent = ByteList.of((byte) 1, (byte) 1, (byte) 1);
+        assertFalse(absent.removeAllOccurrences((byte) 2));
+        assertArrayEquals(new byte[] { (byte) 1, (byte) 1, (byte) 1 }, absent.toArray());
+
+        final ByteList prefixKept = ByteList.of((byte) 1, (byte) 1, (byte) 2, (byte) 3, (byte) 2);
+        assertTrue(prefixKept.removeAllOccurrences((byte) 2));
+        assertArrayEquals(new byte[] { (byte) 1, (byte) 1, (byte) 3 }, prefixKept.toArray());
+
+        final ByteList allRemoved = ByteList.of((byte) 2, (byte) 2);
+        assertTrue(allRemoved.removeAllOccurrences((byte) 2));
+        assertTrue(allRemoved.isEmpty());
+
+        assertFalse(new ByteList().removeAllOccurrences((byte) 2));
+    }
+
+    @Test
+    public void testLowerMedianCountingPathToSetAndToMultisetSubrangeOrder() {
+        for (final int len : new int[] { 63, 64, 65, 300 }) {
+            final byte[] raw = new byte[len + 4];
+            raw[0] = Byte.MAX_VALUE;
+            raw[1] = Byte.MAX_VALUE;
+            raw[len + 2] = Byte.MIN_VALUE;
+            raw[len + 3] = Byte.MIN_VALUE;
+            final byte[] slice = new byte[len];
+            for (int i = 0; i < len; i++) {
+                final byte v = (byte) ((i * 37) - 100);
+                raw[i + 2] = v;
+                slice[i] = v;
+            }
+            java.util.Arrays.sort(slice);
+            final byte expectedMedian = slice[(len - 1) / 2];
+
+            final ByteList full = ByteList.of(java.util.Arrays.copyOfRange(raw, 2, 2 + len));
+            assertEquals(expectedMedian, full.lowerMedian().orElseThrow());
+
+            final ByteList padded = ByteList.of(raw);
+            assertEquals(expectedMedian, padded.lowerMedian(2, 2 + len).orElseThrow());
+        }
+
+        final ByteList extremes = new ByteList(128);
+        for (int i = 0; i < 64; i++) {
+            extremes.add(Byte.MIN_VALUE);
+        }
+        for (int i = 0; i < 64; i++) {
+            extremes.add(Byte.MAX_VALUE);
+        }
+        assertEquals(Byte.MIN_VALUE, extremes.lowerMedian().orElseThrow());
+
+        // toSet: len <= 32, len > 32, subrange, and all 256 byte values
+        final ByteList small = ByteList.of((byte) 9, (byte) -1, (byte) 3, (byte) -1, (byte) 0, (byte) 8);
+        assertEquals(java.util.Set.of((byte) -1, (byte) 3, (byte) 0), small.toSet(1, 5));
+
+        final ByteList medium = new ByteList(80);
+        for (int i = 0; i < 80; i++) {
+            medium.add((byte) (i % 40 - 20));
+        }
+        assertEquals(40, medium.toSet().size());
+        assertEquals(10, medium.toSet(5, 15).size());
+
+        final ByteList all256 = new ByteList(300);
+        for (int i = 0; i < 300; i++) {
+            all256.add((byte) (i - 128));
+        }
+        assertEquals(256, all256.toSet().size());
+
+        // toMultiset: len > 64 subrange preserving first-seen encounter order
+        final ByteList msSource = new ByteList(90);
+        msSource.add((byte) 99);
+        msSource.add((byte) 98);
+        for (int i = 0; i < 70; i++) {
+            msSource.add(i % 2 == 0 ? (byte) 10 : (byte) -5);
+        }
+        msSource.add((byte) 0);
+        msSource.add((byte) 77);
+        final Multiset<Byte> ms = msSource.toMultiset(2, 73, cap -> new Multiset<>(new java.util.LinkedHashMap<>(cap)));
+        assertEquals(List.of((byte) 10, (byte) -5, (byte) 0), new java.util.ArrayList<>(ms.elementSet()));
+        assertEquals(35, ms.getCount((byte) 10));
+        assertEquals(35, ms.getCount((byte) -5));
+        assertEquals(1, ms.getCount((byte) 0));
+        assertEquals(0, ms.getCount((byte) 99));
+        assertEquals(0, ms.getCount((byte) 77));
+    }
+
+    @Test
+    public void testSelfReferenceBatchContainsAndDisjoint() {
+        final ByteList nonEmpty = ByteList.of((byte) -10, (byte) 0, (byte) 42, (byte) -10);
+        assertTrue(nonEmpty.containsAll(nonEmpty));
+        assertTrue(nonEmpty.containsAny(nonEmpty));
+        assertFalse(nonEmpty.disjoint(nonEmpty));
+        assertFalse(nonEmpty.retainAll(nonEmpty));
+        assertArrayEquals(new byte[] { -10, 0, 42, -10 }, nonEmpty.toArray());
+
+        assertTrue(nonEmpty.removeAll(nonEmpty));
+        assertTrue(nonEmpty.isEmpty());
+        assertFalse(nonEmpty.removeAll(nonEmpty));
+        assertFalse(nonEmpty.retainAll(nonEmpty));
+        assertTrue(nonEmpty.containsAll(nonEmpty));
+        assertFalse(nonEmpty.containsAny(nonEmpty));
+        assertTrue(nonEmpty.disjoint(nonEmpty));
+    }
+
+    @Test
+    public void testAddAllReplaceRangeGrowthAndSinglePassSplit() {
+        final ByteList grownViaList = new ByteList(2);
+        grownViaList.add((byte) 1);
+        grownViaList.add((byte) 9);
+        assertTrue(grownViaList.addAll(1, ByteList.of((byte) 2, (byte) 3, (byte) 4, (byte) 5)));
+        assertArrayEquals(new byte[] { 1, 2, 3, 4, 5, 9 }, grownViaList.toArray());
+
+        final ByteList grownViaArray = new ByteList(2);
+        grownViaArray.add((byte) 10);
+        grownViaArray.add((byte) 50);
+        assertTrue(grownViaArray.addAll(1, new byte[] { 20, 30, 40 }));
+        assertArrayEquals(new byte[] { 10, 20, 30, 40, 50 }, grownViaArray.toArray());
+
+        final ByteList replacedList = new ByteList(3);
+        replacedList.add((byte) 1);
+        replacedList.add((byte) 2);
+        replacedList.add((byte) 3);
+        replacedList.replaceRange(1, 2, ByteList.of((byte) 11, (byte) 12, (byte) 13, (byte) 14, (byte) 15));
+        assertArrayEquals(new byte[] { 1, 11, 12, 13, 14, 15, 3 }, replacedList.toArray());
+
+        final ByteList replacedArray = new ByteList(3);
+        replacedArray.add((byte) 7);
+        replacedArray.add((byte) 8);
+        replacedArray.add((byte) 9);
+        replacedArray.replaceRange(0, 2, new byte[] { -1, -2, -3, -4, -5, -6 });
+        assertArrayEquals(new byte[] { -1, -2, -3, -4, -5, -6, 9 }, replacedArray.toArray());
+
+        final ByteList toSplit = ByteList.of((byte) 1, (byte) 2, (byte) 3, (byte) 4, (byte) 5, (byte) 6, (byte) 7);
+        assertThrows(IllegalArgumentException.class, () -> toSplit.split(0, 5, 0));
+        assertTrue(toSplit.split(2, 2, 3).isEmpty());
+
+        final List<ByteList> chunks = toSplit.split(1, 6, 2);
+        assertEquals(3, chunks.size());
+        assertArrayEquals(new byte[] { 2, 3 }, chunks.get(0).toArray());
+        assertArrayEquals(new byte[] { 4, 5 }, chunks.get(1).toArray());
+        assertArrayEquals(new byte[] { 6 }, chunks.get(2).toArray());
     }
 }

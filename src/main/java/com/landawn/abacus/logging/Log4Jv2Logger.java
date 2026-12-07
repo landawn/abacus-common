@@ -15,7 +15,9 @@
 package com.landawn.abacus.logging;
 
 import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.simple.SimpleLoggerContextFactory;
 import org.apache.logging.log4j.spi.ExtendedLogger;
+import org.apache.logging.log4j.util.ProviderUtil;
 
 /**
  * Logger implementation that delegates to Apache Log4j 2.
@@ -90,7 +92,11 @@ class Log4Jv2Logger extends AbstractLogger {
      *
      * <p>This constructor obtains a Log4j 2 logger instance from the {@code LogManager}
      * and casts it to {@link ExtendedLogger} for access to advanced features.
-     * {@link Logger#ROOT_LOGGER_NAME} selects Log4j's native root logger.</p>
+     * {@link Logger#ROOT_LOGGER_NAME} selects Log4j's native root logger (whose Log4j logger
+     * name on emitted events is {@code ""}, while {@link #getName()} returns {@code "ROOT"}).
+     * If {@code log4j-api} is on the classpath without any Log4j 2 logging provider (falling back
+     * to {@link SimpleLoggerContextFactory}), a {@link RuntimeException} is thrown so
+     * {@link LoggerFactory} can fall back to {@link JdkLogger}.</p>
      *
      * <p><b>Note:</b> The enclosing class is package-private, so this constructor cannot be invoked
      * from outside the {@code com.landawn.abacus.logging} package. Use
@@ -104,10 +110,21 @@ class Log4Jv2Logger extends AbstractLogger {
      * logger.info("Log4j 2 logger initialized");
      * }</pre>
      *
-     * @param name the name of the logger
+     * @param name the name of the logger; must not be {@code null}
+     * @throws IllegalArgumentException if {@code name} is {@code null}
+     * @throws RuntimeException if no Log4j 2 logging provider is bound and {@code LogManager} falls back
+     *         to {@link SimpleLoggerContextFactory}
      */
     public Log4Jv2Logger(final String name) {
         super(name);
+
+        // Reject API-only log4j-api (no log4j-core or bridge provider) unless a custom factory was installed,
+        // matching SLF4JLogger's NOPLoggerFactory check so LoggerFactory falls back to JdkLogger instead of
+        // silently dropping INFO/WARN logs under Log4j's default ERROR-only SimpleLogger.
+        if (!ProviderUtil.hasProviders() && org.apache.logging.log4j.LogManager.getFactory() instanceof SimpleLoggerContextFactory) {
+            throw new RuntimeException("Failed to initialize Log4j 2 Logger Factory: no logging provider found");
+        }
+
         loggerImpl = (ExtendedLogger) (Logger.ROOT_LOGGER_NAME.equals(name) ? org.apache.logging.log4j.LogManager.getRootLogger()
                 : org.apache.logging.log4j.LogManager.getLogger(name));
     }

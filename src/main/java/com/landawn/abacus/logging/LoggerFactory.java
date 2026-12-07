@@ -14,14 +14,14 @@
 
 package com.landawn.abacus.logging;
 
+import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
+import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 import com.landawn.abacus.annotation.SuppressFBWarnings;
-import com.landawn.abacus.util.N;
-import com.landawn.abacus.util.cs;
 
 /**
  * A factory for creating Logger objects with automatic detection of the logging framework.
@@ -68,13 +68,30 @@ public final class LoggerFactory {
     private static final boolean IS_ANDROID_PLATFORM = (JAVA_VENDOR != null && JAVA_VENDOR.toUpperCase(Locale.ROOT).contains("ANDROID"))
             || (JAVA_VM_VENDOR != null && JAVA_VM_VENDOR.toUpperCase(Locale.ROOT).contains("ANDROID"));
 
-    private static final Logger jdkLogger = new JdkLogger(LoggerFactory.class.getName());
-
+    // Declared before jdkLogger so any re-entrant class-init call to getLogger(...) sees non-null maps.
     private static final Map<String, Logger> namedLoggers = new ConcurrentHashMap<>();
 
     private static volatile int logType = 0;
 
     private static volatile boolean initialized = false;
+
+    // Guards against re-entrant getLogger(...) calls triggered from inside a logging handler/appender
+    // while the first-use initialization banner is being emitted on the current thread. Loggers created
+    // during banner emission are staged in pendingLoggers and committed to namedLoggers only if the
+    // backend's banner succeeds (or discarded if the candidate fails and falls back).
+    // initializingLogType tracks the active candidate backend index so re-entrant lookups during a
+    // fallback banner use that active candidate rather than the stale pre-fallback logType.
+    private static boolean initializing = false;
+
+    private static int initializingLogType = 0;
+
+    private static final Map<String, Logger> pendingLoggers = new HashMap<>();
+
+    // Lazily initialized under LoggerFactory.class inside initialization so <clinit> never triggers
+    // JUL LogManager initialization or hits a null jdkLogger during re-entrant getLogger(...) calls.
+    private static Logger jdkLogger;
+
+    private static Constructor<?> androidLoggerConstructor;
 
     private LoggerFactory() {
         // Utility class - prevent instantiation
@@ -102,7 +119,11 @@ public final class LoggerFactory {
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}
      */
     public static Logger getLogger(final Class<?> targetClass) throws IllegalArgumentException {
-        N.checkArgNotNull(targetClass, cs.targetClass);
+        // Avoid N.checkArgNotNull here: CommonUtil.<clinit> -> ClassUtil.<clinit> calls LoggerFactory.getLogger,
+        // which would cause a static-initialization cycle when LoggerFactory is loaded before CommonUtil.
+        if (targetClass == null) {
+            throw new IllegalArgumentException("'targetClass' cannot be null");
+        }
 
         return getLogger(targetClass.getName());
     }
@@ -115,7 +136,9 @@ public final class LoggerFactory {
      * If that backend fails to initialize the new logger, selection continues to the next fallback.</p>
      *
      * <p>Cache hits are lock-free. Creation of a missing logger uses double-checked locking
-     * so concurrent callers do not serialize on the common (already-cached) path.</p>
+     * so concurrent callers do not serialize on the common (already-cached) path. Created loggers
+     * are cached by name for the lifetime of the classloader; prefer static or bounded logger names
+     * rather than unbounded per-request identifiers.</p>
      *
      * <p>The logging framework detection order is:</p>
      * <ol>
@@ -138,7 +161,9 @@ public final class LoggerFactory {
     @SuppressFBWarnings("SF_SWITCH_FALLTHROUGH")
     @SuppressWarnings("fallthrough")
     public static Logger getLogger(final String name) throws IllegalArgumentException {
-        N.checkArgNotNull(name, cs.name);
+        if (name == null) {
+            throw new IllegalArgumentException("'name' cannot be null");
+        }
 
         Logger logger = namedLoggers.get(name);
 
@@ -153,25 +178,25 @@ public final class LoggerFactory {
                 return logger;
             }
 
-            // Keep optional candidates separate until their initialization messages succeed;
+            if (initializing) {
+                logger = pendingLoggers.get(name);
+
+                if (logger != null) {
+                    return logger;
+                }
+            }
+
+            // Keep optional candidates separate until their construction and initialization banners succeed;
             // a failed candidate must leave logger null so discovery can try the next backend.
-            switch (logType) {
+            // Guard BOTH backend construction and banner emission with 'initializing' and 'initializingLogType'
+            // when !initialized && !initializing so a re-entrant getLogger(...) triggered by a provider/appender
+            // during construction or banner logging stages into pendingLoggers instead of prematurely caching
+            // a SubstituteLogger or suppressing fallback banners on failure.
+            switch (initializing ? initializingLogType : logType) {
                 case 0:
                     if (IS_ANDROID_PLATFORM) {
                         try {
-                            final Logger candidate = (Logger) Class.forName("com.landawn.abacus.logging.AndroidLogger")
-                                    .getDeclaredConstructor(String.class)
-                                    .newInstance(name);
-
-                            if (!initialized) {
-                                jdkLogger.info("Initialized with Android Logger");
-                                candidate.info("Initialized with Android Logger");
-                            }
-
-                            logger = candidate;
-                            logType = 0;
-                            initialized = true;
-
+                            logger = createOrInitializeBackend(0, name, "Initialized with Android Logger", false);
                             break;
                         } catch (final Throwable e) {
                             rethrowIfFatal(e);
@@ -181,17 +206,7 @@ public final class LoggerFactory {
                 case 1:
                     if (logger == null) {
                         try {
-                            final Logger candidate = new SLF4JLogger(name);
-
-                            if (!initialized) {
-                                jdkLogger.info("Initialized with SLF4J Logger");
-                                candidate.info("Initialized with SLF4J Logger");
-                            }
-
-                            logger = candidate;
-                            logType = 1;
-                            initialized = true;
-
+                            logger = createOrInitializeBackend(1, name, "Initialized with SLF4J Logger", false);
                             break;
                         } catch (final Throwable e) {
                             rethrowIfFatal(e);
@@ -201,17 +216,7 @@ public final class LoggerFactory {
                 case 2:
                     if (logger == null) {
                         try {
-                            final Logger candidate = new Log4Jv2Logger(name);
-
-                            if (!initialized) {
-                                jdkLogger.info("Initialized with Log4j v2 Logger");
-                                candidate.info("Initialized with Log4j v2 Logger");
-                            }
-
-                            logger = candidate;
-                            logType = 2;
-                            initialized = true;
-
+                            logger = createOrInitializeBackend(2, name, "Initialized with Log4j v2 Logger", false);
                             break;
                         } catch (final Throwable e) {
                             rethrowIfFatal(e);
@@ -221,29 +226,94 @@ public final class LoggerFactory {
                 case 3:
                 default:
                     if (logger == null) {
-                        logger = new JdkLogger(name);
-
-                        if (!initialized) {
-                            // The terminal fallback cannot fall back any further: a banner failure (a throwing JUL
-                            // handler, say) must not become a caller-side exception from a static initializer.
-                            try {
-                                jdkLogger.info("Initialized with JDK Logger");
-                                logger.info("Initialized with JDK Logger");
-                            } catch (final Throwable e) {
-                                rethrowIfFatal(e);
-                            }
+                        // The terminal fallback cannot fall back any further: a banner failure (a throwing JUL
+                        // handler, say) must not become a caller-side exception from a static initializer.
+                        try {
+                            logger = createOrInitializeBackend(3, name, "Initialized with JDK Logger", true);
+                        } catch (final Throwable e) {
+                            rethrowIfFatal(e);
+                            logger = new JdkLogger(name);
                         }
-
-                        logType = 3;
-                        initialized = true;
-
                         break;
                     }
+            }
+
+            if (initializing) {
+                pendingLoggers.put(name, logger);
+                return logger;
             }
 
             namedLoggers.put(name, logger);
             return logger;
         }
+    }
+
+    private static Logger createOrInitializeBackend(final int candidateLogType, final String name, final String banner, final boolean swallowNonFatal)
+            throws Throwable {
+        if (initialized || initializing) {
+            final Logger candidate = instantiateBackend(candidateLogType, name);
+            if (initialized) {
+                logType = candidateLogType;
+            }
+            return candidate;
+        }
+
+        initializing = true;
+        initializingLogType = candidateLogType;
+        boolean succeeded = false;
+
+        try {
+            final Logger instantiated = instantiateBackend(candidateLogType, name);
+            // review 2026-11-26: a backend that asks for the same name while it is being built has already staged
+            // a Logger for it (and handed it to that re-entrant caller); keep that one so both callers - and the
+            // committed cache - share one instance. put(..) replaced it, so the re-entrant caller kept an orphan.
+            final Logger staged = pendingLoggers.putIfAbsent(name, instantiated);
+            final Logger candidate = staged == null ? instantiated : staged;
+
+            try {
+                if (jdkLogger == null) {
+                    jdkLogger = new JdkLogger(LoggerFactory.class.getName());
+                }
+                jdkLogger.info(banner);
+                candidate.info(banner);
+                succeeded = true;
+            } catch (final Throwable e) {
+                rethrowIfFatal(e);
+
+                if (!swallowNonFatal) {
+                    throw e;
+                }
+
+                succeeded = true;
+            }
+
+            initialized = true;
+            logType = candidateLogType;
+            return candidate;
+        } finally {
+            initializing = false;
+            initializingLogType = 0;
+
+            if (succeeded) {
+                namedLoggers.putAll(pendingLoggers);
+            }
+
+            pendingLoggers.clear();
+        }
+    }
+
+    private static Logger instantiateBackend(final int candidateLogType, final String name) throws Throwable {
+        return switch (candidateLogType) {
+            case 0 -> {
+                if (androidLoggerConstructor == null) {
+                    androidLoggerConstructor = Class.forName("com.landawn.abacus.logging.AndroidLogger").getDeclaredConstructor(String.class);
+                }
+                yield (Logger) androidLoggerConstructor.newInstance(name);
+            }
+            case 1 -> new SLF4JLogger(name);
+            case 2 -> new Log4Jv2Logger(name);
+            default -> new JdkLogger(name);
+        };
     }
 
     /** Propagates fatal errors, unwrapping failures from reflective backend construction. */

@@ -15,6 +15,7 @@
 package com.landawn.abacus.util.stream;
 
 import static com.landawn.abacus.util.stream.StreamBase.ERROR_MSG_FOR_NO_SUCH_EX;
+import static com.landawn.abacus.util.stream.StreamBase.MAX_ELEMENT_LENGTH_IN_ERROR_MSG;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -83,12 +84,12 @@ import com.landawn.abacus.util.ListMultimap;
 import com.landawn.abacus.util.LongList;
 import com.landawn.abacus.util.Multimap;
 import com.landawn.abacus.util.Multiset;
-import com.landawn.abacus.util.MutableBoolean;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.ObjIterator;
 import com.landawn.abacus.util.Pair;
 import com.landawn.abacus.util.ShortList;
 import com.landawn.abacus.util.ShortSummaryStatistics;
+import com.landawn.abacus.util.Strings;
 import com.landawn.abacus.util.Suppliers;
 import com.landawn.abacus.util.Tuple;
 import com.landawn.abacus.util.Tuple.Tuple2;
@@ -156,7 +157,7 @@ import com.landawn.abacus.util.function.TriFunction;
  * BiMap<String, Integer> userIds = users.stream()
  *     .collect(Collectors.toBiMap(User::getName, User::getId));
  *
- * // Multimap grouping with value transformation
+ * // Multimap grouping: all employees of each department
  * ListMultimap<Department, Employee> byDept = employees.stream()
  *     .collect(Collectors.toMultimap(Employee::getDepartment));
  *
@@ -170,7 +171,7 @@ import com.landawn.abacus.util.function.TriFunction;
  * DoubleSummaryStatistics stats = values.stream()
  *     .collect(Collectors.summarizingDouble(Double::doubleValue));
  *
- * // Teeing for parallel collection
+ * // Teeing: two downstream collectors fed in a single pass
  * Pair<Long, Double> countAndAvg = numbers.stream()
  *     .boxed()
  *     .collect(Collectors.teeing(
@@ -254,7 +255,7 @@ import com.landawn.abacus.util.function.TriFunction;
  * <ul>
  *   <li><b>Primitive Statistics:</b> int, long, double with count, sum, min, max, average</li>
  *   <li><b>BigDecimal/BigInteger:</b> Arbitrary-precision sums and decimal averages</li>
- *   <li><b>Custom Numeric Types:</b> byte, short, float with specialized summary statistics</li>
+ *   <li><b>Custom Numeric Types:</b> char, byte, short, float with specialized summary statistics</li>
  *   <li><b>Kahan Summation:</b> Improved accuracy for floating-point summation</li>
  * </ul>
  *
@@ -352,21 +353,29 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
 
     static final Characteristics[] CH_UNORDERED_ID = { Characteristics.UNORDERED, Characteristics.IDENTITY_FINISH };
 
-    /**
-     * @deprecated This field is not intended to be used.
-     */
-    @Deprecated
     static final Characteristics[] CH_CONCURRENT_NOID = { Characteristics.CONCURRENT, Characteristics.UNORDERED };
 
     static final Characteristics[] CH_CONCURRENT_ID = { Characteristics.CONCURRENT, Characteristics.UNORDERED, Characteristics.IDENTITY_FINISH };
 
+    // deep review 2026-11-30 G07: every subset of Characteristics as one shared immutable set, indexed by the bit mask of the
+    // ordinals of its members. create(..) hands these to the collectors it builds instead of having Collector.of allocate an
+    // EnumSet and an unmodifiable wrapper for each collector (80 -> 32 bytes per collector). Keep this ahead of the static
+    // state below: a static field built with create(..) must find it initialized.
+    private static final Set<Characteristics>[] SHARED_CHARACTERISTICS = newSharedCharacteristics();
+
+    private static final int IDENTITY_FINISH_MASK = 1 << Characteristics.IDENTITY_FINISH.ordinal();
+
+    private static final Function<Object, Object> IDENTITY_FINISHER = a -> a;
+
     // ============================================================================================================
 
-    private static final Function<List<Object>, ImmutableList<Object>> ImmutableList_Finisher = ImmutableList::wrap;
+    private static final Function<List<Object>, ImmutableList<Object>> ImmutableList_Finisher = c -> c.isEmpty() ? ImmutableList.empty()
+            : ImmutableList.wrap(c);
 
-    private static final Function<Set<Object>, ImmutableSet<Object>> ImmutableSet_Finisher = ImmutableSet::wrap;
+    private static final Function<Set<Object>, ImmutableSet<Object>> ImmutableSet_Finisher = c -> c.isEmpty() ? ImmutableSet.empty() : ImmutableSet.wrap(c);
 
-    private static final Function<Map<Object, Object>, ImmutableMap<Object, Object>> ImmutableMap_Finisher = ImmutableMap::wrap;
+    private static final Function<Map<Object, Object>, ImmutableMap<Object, Object>> ImmutableMap_Finisher = m -> m.isEmpty() ? ImmutableMap.empty()
+            : ImmutableMap.wrap(m);
 
     private static final BiConsumer<Multiset<Object>, Object> Multiset_Accumulator = Multiset::add;
 
@@ -457,14 +466,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
 
     private static final BiConsumer<Joiner, Object> Joiner_Accumulator = Joiner::append;
 
-    private static final BinaryOperator<Joiner> Joiner_Combiner = (a, b) -> {
-        try {
-            a.merge(b);
-            return a;
-        } finally {
-            b.close();
-        }
-    };
+    private static final BinaryOperator<Joiner> Joiner_Combiner = Joiner::merge;
 
     private static final Function<Joiner, String> Joiner_Finisher = Joiner::toString;
 
@@ -627,8 +629,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
     private static final Function<BigDecimal[], Tuple3<BigDecimal, BigDecimal, BigDecimal>> SummingBigDecimal_Finisher_3 = a -> Tuple.of(a[0], a[1], a[2]);
 
     private static final Supplier<long[]> AveragingInt_Supplier = () -> new long[2];
-    private static final Supplier<Pair<long[], long[]>> AveragingInt_Supplier_2 = () -> Pair.of(new long[2], new long[1]); // one shared count for all columns
-    private static final Supplier<Pair<long[], long[]>> AveragingInt_Supplier_3 = () -> Pair.of(new long[3], new long[1]); // one shared count for all columns
+    private static final Supplier<long[]> AveragingInt_Supplier_2 = () -> new long[3]; // sums at [0..1], shared count at [2]
+    private static final Supplier<long[]> AveragingInt_Supplier_3 = () -> new long[4]; // sums at [0..2], shared count at [3]
 
     private static final BinaryOperator<long[]> AveragingInt_Combiner = (a, b) -> {
         a[0] += b[0];
@@ -636,18 +638,18 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
         return a;
     };
 
-    private static final BinaryOperator<Pair<long[], long[]>> AveragingInt_Combiner_2 = (a, b) -> {
-        a.left()[0] += b.left()[0];
-        a.left()[1] += b.left()[1];
-        a.right()[0] += b.right()[0];
+    private static final BinaryOperator<long[]> AveragingInt_Combiner_2 = (a, b) -> {
+        a[0] += b[0];
+        a[1] += b[1];
+        a[2] += b[2];
         return a;
     };
 
-    private static final BinaryOperator<Pair<long[], long[]>> AveragingInt_Combiner_3 = (a, b) -> {
-        a.left()[0] += b.left()[0];
-        a.left()[1] += b.left()[1];
-        a.left()[2] += b.left()[2];
-        a.right()[0] += b.right()[0];
+    private static final BinaryOperator<long[]> AveragingInt_Combiner_3 = (a, b) -> {
+        a[0] += b[0];
+        a[1] += b[1];
+        a[2] += b[2];
+        a[3] += b[3];
         return a;
     };
 
@@ -667,16 +669,15 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
         return ((double) a[0]) / a[1];
     };
 
-    private static final Function<Pair<long[], long[]>, Tuple2<Double, Double>> AveragingInt_Finisher_2 = a -> Tuple
-            .of(a.right()[0] == 0 ? 0.0d : ((double) a.left()[0]) / a.right()[0], a.right()[0] == 0 ? 0.0d : ((double) a.left()[1]) / a.right()[0]);
+    private static final Function<long[], Tuple2<Double, Double>> AveragingInt_Finisher_2 = a -> Tuple.of(a[2] == 0 ? 0.0d : ((double) a[0]) / a[2],
+            a[2] == 0 ? 0.0d : ((double) a[1]) / a[2]);
 
-    private static final Function<Pair<long[], long[]>, Tuple3<Double, Double, Double>> AveragingInt_Finisher_3 = a -> Tuple.of(
-            a.right()[0] == 0 ? 0.0d : ((double) a.left()[0]) / a.right()[0], a.right()[0] == 0 ? 0.0d : ((double) a.left()[1]) / a.right()[0],
-            a.right()[0] == 0 ? 0.0d : ((double) a.left()[2]) / a.right()[0]);
+    private static final Function<long[], Tuple3<Double, Double, Double>> AveragingInt_Finisher_3 = a -> Tuple.of(a[3] == 0 ? 0.0d : ((double) a[0]) / a[3],
+            a[3] == 0 ? 0.0d : ((double) a[1]) / a[3], a[3] == 0 ? 0.0d : ((double) a[2]) / a[3]);
 
     private static final Supplier<long[]> AveragingLong_Supplier = () -> new long[2];
-    private static final Supplier<Pair<long[], long[]>> AveragingLong_Supplier_2 = () -> Pair.of(new long[2], new long[1]); // one shared count for all columns
-    private static final Supplier<Pair<long[], long[]>> AveragingLong_Supplier_3 = () -> Pair.of(new long[3], new long[1]); // one shared count for all columns
+    private static final Supplier<long[]> AveragingLong_Supplier_2 = () -> new long[3]; // sums at [0..1], shared count at [2]
+    private static final Supplier<long[]> AveragingLong_Supplier_3 = () -> new long[4]; // sums at [0..2], shared count at [3]
 
     private static final BinaryOperator<long[]> AveragingLong_Combiner = (a, b) -> {
         a[0] += b[0];
@@ -684,18 +685,18 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
         return a;
     };
 
-    private static final BinaryOperator<Pair<long[], long[]>> AveragingLong_Combiner_2 = (a, b) -> {
-        a.left()[0] += b.left()[0];
-        a.left()[1] += b.left()[1];
-        a.right()[0] += b.right()[0];
+    private static final BinaryOperator<long[]> AveragingLong_Combiner_2 = (a, b) -> {
+        a[0] += b[0];
+        a[1] += b[1];
+        a[2] += b[2];
         return a;
     };
 
-    private static final BinaryOperator<Pair<long[], long[]>> AveragingLong_Combiner_3 = (a, b) -> {
-        a.left()[0] += b.left()[0];
-        a.left()[1] += b.left()[1];
-        a.left()[2] += b.left()[2];
-        a.right()[0] += b.right()[0];
+    private static final BinaryOperator<long[]> AveragingLong_Combiner_3 = (a, b) -> {
+        a[0] += b[0];
+        a[1] += b[1];
+        a[2] += b[2];
+        a[3] += b[3];
         return a;
     };
 
@@ -715,12 +716,11 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
         return ((double) a[0]) / a[1];
     };
 
-    private static final Function<Pair<long[], long[]>, Tuple2<Double, Double>> AveragingLong_Finisher_2 = a -> Tuple
-            .of(a.right()[0] == 0 ? 0.0d : ((double) a.left()[0]) / a.right()[0], a.right()[0] == 0 ? 0.0d : ((double) a.left()[1]) / a.right()[0]);
+    private static final Function<long[], Tuple2<Double, Double>> AveragingLong_Finisher_2 = a -> Tuple.of(a[2] == 0 ? 0.0d : ((double) a[0]) / a[2],
+            a[2] == 0 ? 0.0d : ((double) a[1]) / a[2]);
 
-    private static final Function<Pair<long[], long[]>, Tuple3<Double, Double, Double>> AveragingLong_Finisher_3 = a -> Tuple.of(
-            a.right()[0] == 0 ? 0.0d : ((double) a.left()[0]) / a.right()[0], a.right()[0] == 0 ? 0.0d : ((double) a.left()[1]) / a.right()[0],
-            a.right()[0] == 0 ? 0.0d : ((double) a.left()[2]) / a.right()[0]);
+    private static final Function<long[], Tuple3<Double, Double, Double>> AveragingLong_Finisher_3 = a -> Tuple.of(a[3] == 0 ? 0.0d : ((double) a[0]) / a[3],
+            a[3] == 0 ? 0.0d : ((double) a[1]) / a[3], a[3] == 0 ? 0.0d : ((double) a[2]) / a[3]);
 
     private static final Supplier<KahanSummation> AveragingDouble_Supplier = KahanSummation::new;
     private static final Supplier<KahanSummation[]> AveragingDouble_Supplier_2 = () -> new KahanSummation[] { new KahanSummation(), new KahanSummation() };
@@ -757,115 +757,140 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
         return a.average().get();
     };
 
-    private static final Function<KahanSummation[], Tuple2<Double, Double>> AveragingDouble_Finisher_2 = a -> Tuple
-            .of(a[0].count() == 0 ? 0.0d : a[0].average().get(), a[1].count() == 0 ? 0.0d : a[1].average().get());
+    // average() is empty exactly when count() == 0.
+    private static final Function<KahanSummation[], Tuple2<Double, Double>> AveragingDouble_Finisher_2 = a -> Tuple.of(a[0].average().orElseZero(),
+            a[1].average().orElseZero());
 
-    private static final Function<KahanSummation[], Tuple3<Double, Double, Double>> AveragingDouble_Finisher_3 = a -> Tuple.of(
-            a[0].count() == 0 ? 0.0d : a[0].average().get(), a[1].count() == 0 ? 0.0d : a[1].average().get(), a[2].count() == 0 ? 0.0d : a[2].average().get());
+    private static final Function<KahanSummation[], Tuple3<Double, Double, Double>> AveragingDouble_Finisher_3 = a -> Tuple.of(a[0].average().orElseZero(),
+            a[1].average().orElseZero(), a[2].average().orElseZero());
 
-    private static final Supplier<Pair<BigInteger, long[]>> AveragingBigInteger_Supplier = () -> Pair.of(BigInteger.ZERO, new long[1]);
+    private static final Supplier<BigIntegerAverageHolder> AveragingBigInteger_Supplier = BigIntegerAverageHolder::new;
 
-    private static final Supplier<Pair<BigInteger[], long[]>> AveragingBigInteger_Supplier_2 = () -> Pair
-            .of(new BigInteger[] { BigInteger.ZERO, BigInteger.ZERO }, new long[1]);
+    private static final Supplier<BigIntegerAverageHolder2> AveragingBigInteger_Supplier_2 = BigIntegerAverageHolder2::new;
 
-    private static final Supplier<Pair<BigInteger[], long[]>> AveragingBigInteger_Supplier_3 = () -> Pair
-            .of(new BigInteger[] { BigInteger.ZERO, BigInteger.ZERO, BigInteger.ZERO }, new long[1]);
+    private static final Supplier<BigIntegerAverageHolder3> AveragingBigInteger_Supplier_3 = BigIntegerAverageHolder3::new;
 
-    private static final BinaryOperator<Pair<BigInteger, long[]>> AveragingBigInteger_Combiner = (a, b) -> {
-        a.setLeft(a.left().add(b.left()));
-        a.right()[0] += b.right()[0];
+    private static final BinaryOperator<BigIntegerAverageHolder> AveragingBigInteger_Combiner = (a, b) -> {
+        a.sum = a.sum.add(b.sum);
+        a.count += b.count;
         return a;
     };
 
-    private static final BinaryOperator<Pair<BigInteger[], long[]>> AveragingBigInteger_Combiner_2 = (a, b) -> {
-        a.left()[0] = a.left()[0].add(b.left()[0]);
-        a.left()[1] = a.left()[1].add(b.left()[1]);
-        a.right()[0] += b.right()[0];
+    private static final BinaryOperator<BigIntegerAverageHolder2> AveragingBigInteger_Combiner_2 = (a, b) -> {
+        a.sum1 = a.sum1.add(b.sum1);
+        a.sum2 = a.sum2.add(b.sum2);
+        a.count += b.count;
         return a;
     };
 
-    private static final BinaryOperator<Pair<BigInteger[], long[]>> AveragingBigInteger_Combiner_3 = (a, b) -> {
-        a.left()[0] = a.left()[0].add(b.left()[0]);
-        a.left()[1] = a.left()[1].add(b.left()[1]);
-        a.left()[2] = a.left()[2].add(b.left()[2]);
-        a.right()[0] += b.right()[0];
+    private static final BinaryOperator<BigIntegerAverageHolder3> AveragingBigInteger_Combiner_3 = (a, b) -> {
+        a.sum1 = a.sum1.add(b.sum1);
+        a.sum2 = a.sum2.add(b.sum2);
+        a.sum3 = a.sum3.add(b.sum3);
+        a.count += b.count;
         return a;
     };
 
-    private static final Function<Pair<BigInteger, long[]>, BigDecimal> AveragingBigInteger_Finisher = a -> a.right()[0] == 0 ? BigDecimal.ZERO
-            : new BigDecimal(a.left()).divide(new BigDecimal(a.right()[0]), MathContext.DECIMAL128);
+    private static final Function<BigIntegerAverageHolder, BigDecimal> AveragingBigInteger_Finisher = a -> a.count == 0 ? BigDecimal.ZERO
+            : new BigDecimal(a.sum).divide(BigDecimal.valueOf(a.count), MathContext.DECIMAL128);
 
-    private static final Function<Pair<BigInteger, long[]>, Optional<BigDecimal>> AveragingBigInteger_Finisher_op = a -> a.right()[0] == 0 ? Optional.empty()
-            : Optional.of(new BigDecimal(a.left()).divide(new BigDecimal(a.right()[0]), MathContext.DECIMAL128));
+    private static final Function<BigIntegerAverageHolder, Optional<BigDecimal>> AveragingBigInteger_Finisher_op = a -> a.count == 0 ? Optional.empty()
+            : Optional.of(new BigDecimal(a.sum).divide(BigDecimal.valueOf(a.count), MathContext.DECIMAL128));
 
-    private static final Function<Pair<BigInteger, long[]>, BigDecimal> AveragingBigInteger_Finisher_orElseThrow = a -> {
-        if (a.right()[0] == 0) {
+    private static final Function<BigIntegerAverageHolder, BigDecimal> AveragingBigInteger_Finisher_orElseThrow = a -> {
+        if (a.count == 0) {
             throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
         }
 
-        return new BigDecimal(a.left()).divide(new BigDecimal(a.right()[0]), MathContext.DECIMAL128);
+        return new BigDecimal(a.sum).divide(BigDecimal.valueOf(a.count), MathContext.DECIMAL128);
     };
 
-    private static final Function<Pair<BigInteger[], long[]>, Tuple2<BigDecimal, BigDecimal>> AveragingBigInteger_Finisher_2 = a -> Tuple.of(
-            a.right()[0] == 0 ? BigDecimal.ZERO : new BigDecimal(a.left()[0]).divide(new BigDecimal(a.right()[0]), MathContext.DECIMAL128),
-            a.right()[0] == 0 ? BigDecimal.ZERO : new BigDecimal(a.left()[1]).divide(new BigDecimal(a.right()[0]), MathContext.DECIMAL128));
+    private static final Function<BigIntegerAverageHolder2, Tuple2<BigDecimal, BigDecimal>> AveragingBigInteger_Finisher_2 = a -> {
+        final long count = a.count;
 
-    private static final Function<Pair<BigInteger[], long[]>, Tuple3<BigDecimal, BigDecimal, BigDecimal>> AveragingBigInteger_Finisher_3 = a -> Tuple.of(
-            a.right()[0] == 0 ? BigDecimal.ZERO : new BigDecimal(a.left()[0]).divide(new BigDecimal(a.right()[0]), MathContext.DECIMAL128),
-            a.right()[0] == 0 ? BigDecimal.ZERO : new BigDecimal(a.left()[1]).divide(new BigDecimal(a.right()[0]), MathContext.DECIMAL128),
-            a.right()[0] == 0 ? BigDecimal.ZERO : new BigDecimal(a.left()[2]).divide(new BigDecimal(a.right()[0]), MathContext.DECIMAL128));
+        if (count == 0) {
+            return Tuple.of(BigDecimal.ZERO, BigDecimal.ZERO);
+        }
 
-    private static final Supplier<Pair<BigDecimal, long[]>> AveragingBigDecimal_Supplier = () -> Pair.of(BigDecimal.ZERO, new long[1]);
+        final BigDecimal divisor = BigDecimal.valueOf(count);
+        return Tuple.of(new BigDecimal(a.sum1).divide(divisor, MathContext.DECIMAL128), new BigDecimal(a.sum2).divide(divisor, MathContext.DECIMAL128));
+    };
 
-    private static final Supplier<Pair<BigDecimal[], long[]>> AveragingBigDecimal_Supplier_2 = () -> Pair
-            .of(new BigDecimal[] { BigDecimal.ZERO, BigDecimal.ZERO }, new long[1]);
+    private static final Function<BigIntegerAverageHolder3, Tuple3<BigDecimal, BigDecimal, BigDecimal>> AveragingBigInteger_Finisher_3 = a -> {
+        final long count = a.count;
 
-    private static final Supplier<Pair<BigDecimal[], long[]>> AveragingBigDecimal_Supplier_3 = () -> Pair
-            .of(new BigDecimal[] { BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO }, new long[1]);
+        if (count == 0) {
+            return Tuple.of(BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO);
+        }
 
-    private static final BinaryOperator<Pair<BigDecimal, long[]>> AveragingBigDecimal_Combiner = (a, b) -> {
-        a.setLeft(a.left().add(b.left()));
-        a.right()[0] += b.right()[0];
+        final BigDecimal divisor = BigDecimal.valueOf(count);
+        return Tuple.of(new BigDecimal(a.sum1).divide(divisor, MathContext.DECIMAL128), new BigDecimal(a.sum2).divide(divisor, MathContext.DECIMAL128),
+                new BigDecimal(a.sum3).divide(divisor, MathContext.DECIMAL128));
+    };
+
+    private static final Supplier<BigDecimalAverageHolder> AveragingBigDecimal_Supplier = BigDecimalAverageHolder::new;
+
+    private static final Supplier<BigDecimalAverageHolder2> AveragingBigDecimal_Supplier_2 = BigDecimalAverageHolder2::new;
+
+    private static final Supplier<BigDecimalAverageHolder3> AveragingBigDecimal_Supplier_3 = BigDecimalAverageHolder3::new;
+
+    private static final BinaryOperator<BigDecimalAverageHolder> AveragingBigDecimal_Combiner = (a, b) -> {
+        a.sum = a.sum.add(b.sum);
+        a.count += b.count;
         return a;
     };
 
-    private static final BinaryOperator<Pair<BigDecimal[], long[]>> AveragingBigDecimal_Combiner_2 = (a, b) -> {
-        a.left()[0] = a.left()[0].add(b.left()[0]);
-        a.left()[1] = a.left()[1].add(b.left()[1]);
-        a.right()[0] += b.right()[0];
+    private static final BinaryOperator<BigDecimalAverageHolder2> AveragingBigDecimal_Combiner_2 = (a, b) -> {
+        a.sum1 = a.sum1.add(b.sum1);
+        a.sum2 = a.sum2.add(b.sum2);
+        a.count += b.count;
         return a;
     };
 
-    private static final BinaryOperator<Pair<BigDecimal[], long[]>> AveragingBigDecimal_Combiner_3 = (a, b) -> {
-        a.left()[0] = a.left()[0].add(b.left()[0]);
-        a.left()[1] = a.left()[1].add(b.left()[1]);
-        a.left()[2] = a.left()[2].add(b.left()[2]);
-        a.right()[0] += b.right()[0];
+    private static final BinaryOperator<BigDecimalAverageHolder3> AveragingBigDecimal_Combiner_3 = (a, b) -> {
+        a.sum1 = a.sum1.add(b.sum1);
+        a.sum2 = a.sum2.add(b.sum2);
+        a.sum3 = a.sum3.add(b.sum3);
+        a.count += b.count;
         return a;
     };
 
-    private static final Function<Pair<BigDecimal, long[]>, BigDecimal> AveragingBigDecimal_Finisher = a -> a.right()[0] == 0 ? BigDecimal.ZERO
-            : a.left().divide(new BigDecimal(a.right()[0]), MathContext.DECIMAL128);
+    private static final Function<BigDecimalAverageHolder, BigDecimal> AveragingBigDecimal_Finisher = a -> a.count == 0 ? BigDecimal.ZERO
+            : a.sum.divide(BigDecimal.valueOf(a.count), MathContext.DECIMAL128);
 
-    private static final Function<Pair<BigDecimal, long[]>, Optional<BigDecimal>> AveragingBigDecimal_Finisher_op = a -> a.right()[0] == 0 ? Optional.empty()
-            : Optional.of(a.left().divide(new BigDecimal(a.right()[0]), MathContext.DECIMAL128));
+    private static final Function<BigDecimalAverageHolder, Optional<BigDecimal>> AveragingBigDecimal_Finisher_op = a -> a.count == 0 ? Optional.empty()
+            : Optional.of(a.sum.divide(BigDecimal.valueOf(a.count), MathContext.DECIMAL128));
 
-    private static final Function<Pair<BigDecimal, long[]>, BigDecimal> AveragingBigDecimal_Finisher_orElseThrow = a -> {
-        if (a.right()[0] == 0) {
+    private static final Function<BigDecimalAverageHolder, BigDecimal> AveragingBigDecimal_Finisher_orElseThrow = a -> {
+        if (a.count == 0) {
             throw new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
         }
 
-        return a.left().divide(new BigDecimal(a.right()[0]), MathContext.DECIMAL128);
+        return a.sum.divide(BigDecimal.valueOf(a.count), MathContext.DECIMAL128);
     };
 
-    private static final Function<Pair<BigDecimal[], long[]>, Tuple2<BigDecimal, BigDecimal>> AveragingBigDecimal_Finisher_2 = a -> Tuple.of(
-            a.right()[0] == 0 ? BigDecimal.ZERO : a.left()[0].divide(new BigDecimal(a.right()[0]), MathContext.DECIMAL128),
-            a.right()[0] == 0 ? BigDecimal.ZERO : a.left()[1].divide(new BigDecimal(a.right()[0]), MathContext.DECIMAL128));
+    private static final Function<BigDecimalAverageHolder2, Tuple2<BigDecimal, BigDecimal>> AveragingBigDecimal_Finisher_2 = a -> {
+        final long count = a.count;
 
-    private static final Function<Pair<BigDecimal[], long[]>, Tuple3<BigDecimal, BigDecimal, BigDecimal>> AveragingBigDecimal_Finisher_3 = a -> Tuple.of(
-            a.right()[0] == 0 ? BigDecimal.ZERO : a.left()[0].divide(new BigDecimal(a.right()[0]), MathContext.DECIMAL128),
-            a.right()[0] == 0 ? BigDecimal.ZERO : a.left()[1].divide(new BigDecimal(a.right()[0]), MathContext.DECIMAL128),
-            a.right()[0] == 0 ? BigDecimal.ZERO : a.left()[2].divide(new BigDecimal(a.right()[0]), MathContext.DECIMAL128));
+        if (count == 0) {
+            return Tuple.of(BigDecimal.ZERO, BigDecimal.ZERO);
+        }
+
+        final BigDecimal divisor = BigDecimal.valueOf(count);
+        return Tuple.of(a.sum1.divide(divisor, MathContext.DECIMAL128), a.sum2.divide(divisor, MathContext.DECIMAL128));
+    };
+
+    private static final Function<BigDecimalAverageHolder3, Tuple3<BigDecimal, BigDecimal, BigDecimal>> AveragingBigDecimal_Finisher_3 = a -> {
+        final long count = a.count;
+
+        if (count == 0) {
+            return Tuple.of(BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO);
+        }
+
+        final BigDecimal divisor = BigDecimal.valueOf(count);
+        return Tuple.of(a.sum1.divide(divisor, MathContext.DECIMAL128), a.sum2.divide(divisor, MathContext.DECIMAL128),
+                a.sum3.divide(divisor, MathContext.DECIMAL128));
+    };
 
     private static final Supplier<CharSummaryStatistics> SummarizingChar_Supplier = CharSummaryStatistics::new;
 
@@ -930,8 +955,6 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
         return a;
     };
 
-    private static final Function<Holder<Object>, Object> Reducing_Finisher_0 = Holder::value;
-
     private static final BiConsumer<OptHolder<Object>, Object> Reducing_Accumulator = OptHolder::accept;
 
     private static final BinaryOperator<OptHolder<Object>> Reducing_Combiner = (a, b) -> {
@@ -968,27 +991,74 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
     Collectors() {
     }
 
-    /**
-     * Converts the specified {@code characteristics} collection into the array expected by
-     * {@link Collector#of(Supplier, BiConsumer, BinaryOperator, Characteristics...)}.
-     *
-     * <p>A {@code null} element is rejected here with an {@link IllegalArgumentException} naming its position,
-     * rather than being allowed to surface later as a bare {@link NullPointerException} thrown from inside
-     * {@code EnumSet} while {@code Collector.of} builds its characteristics set.
-     *
-     * @param characteristics the characteristics to convert; may be {@code null} or empty
-     * @return {@link #CH_NOID} if {@code characteristics} is {@code null} or empty, otherwise its elements as an array
-     * @throws IllegalArgumentException if {@code characteristics} contains a {@code null} element
-     */
-    private static Characteristics[] toCharacteristicsArray(final Collection<Characteristics> characteristics) throws IllegalArgumentException {
-        if (N.isEmpty(characteristics)) {
-            return CH_NOID;
+    @SuppressWarnings("unchecked")
+    private static Set<Characteristics>[] newSharedCharacteristics() {
+        final Characteristics[] values = Characteristics.values();
+        final Set<Characteristics>[] sets = new Set[1 << values.length];
+
+        for (int mask = 0; mask < sets.length; mask++) {
+            final EnumSet<Characteristics> set = EnumSet.noneOf(Characteristics.class);
+
+            for (final Characteristics value : values) {
+                if ((mask & (1 << value.ordinal())) != 0) {
+                    set.add(value);
+                }
+            }
+
+            // The kinds of set Collector.of builds: the empty set, or an unmodifiable view of an EnumSet.
+            sets[mask] = set.isEmpty() ? Collections.emptySet() : Collections.unmodifiableSet(set);
         }
 
-        final Characteristics[] a = characteristics.toArray(Characteristics[]::new);
-        checkCharacteristics(a);
+        return sets;
+    }
 
-        return a;
+    /**
+     * Returns the shared immutable set holding the specified {@code characteristics} plus the members of
+     * {@code impliedMask} ({@link #IDENTITY_FINISH_MASK} for a collector without a finisher, otherwise {@code 0}).
+     *
+     * @throws IllegalArgumentException if {@code characteristics} or any of its elements is {@code null}.
+     */
+    private static Set<Characteristics> sharedCharacteristics(final Characteristics[] characteristics, final int impliedMask) throws IllegalArgumentException {
+        checkCharacteristics(characteristics);
+
+        int mask = impliedMask;
+
+        for (final Characteristics characteristic : characteristics) {
+            mask |= 1 << characteristic.ordinal();
+        }
+
+        return SHARED_CHARACTERISTICS[mask];
+    }
+
+    /**
+     * Returns the shared immutable set holding the elements of the specified {@code characteristics} collection plus the
+     * members of {@code impliedMask} ({@link #IDENTITY_FINISH_MASK} for a collector without a finisher, otherwise {@code 0}).
+     *
+     * <p>A {@code null} element is rejected with an {@link IllegalArgumentException} naming its position in iteration
+     * order, as {@link #checkCharacteristics(Characteristics[])} does for an array.
+     *
+     * @param characteristics the characteristics to convert; may be {@code null} or empty
+     * @throws IllegalArgumentException if {@code characteristics} contains a {@code null} element
+     */
+    private static Set<Characteristics> sharedCharacteristics(final Collection<Characteristics> characteristics, final int impliedMask)
+            throws IllegalArgumentException {
+        int mask = impliedMask;
+
+        if (N.notEmpty(characteristics)) {
+            int i = 0;
+
+            for (final Characteristics characteristic : characteristics) {
+                if (characteristic == null) {
+                    // Runs for every collector construction: build the indexed message only for a failing element.
+                    N.checkArgNotNull(characteristic, "characteristics[" + i + "]");
+                }
+
+                mask |= 1 << characteristic.ordinal();
+                i++;
+            }
+        }
+
+        return SHARED_CHARACTERISTICS[mask];
     }
 
     /**
@@ -1006,23 +1076,67 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
     }
 
     /**
-     * Wraps {@code keyMapper} so that a {@code null} key is rejected with a {@link NullPointerException}
-     * ("element cannot be mapped to a null key"), the same exception and message that
-     * {@code java.util.stream.Collectors.groupingBy} raises.
-     *
-     * <p>This keeps the grouping collectors aligned with the rest of this library &mdash; notably
-     * {@link com.landawn.abacus.util.stream.Stream#groupTo(com.landawn.abacus.util.Throwables.Function) Stream.groupTo},
-     * which throws {@code NullPointerException} with the same message &mdash; and with this library's
-     * rule that a {@code null} returned by a caller-supplied function is a {@code NullPointerException},
-     * while a {@code null} argument is an {@code IllegalArgumentException}.
-     *
-     * @param <T> the type of input elements
-     * @param <K> the type of keys
-     * @param keyMapper the classifier function to wrap
-     * @return a classifier function that behaves like {@code keyMapper} but rejects {@code null} keys
+     * The collector every {@code create(..)} overload returns: the components as given and one of the
+     * {@link #SHARED_CHARACTERISTICS} sets. A record like the collector {@code Collector.of} returns, so two collectors
+     * with the same components are still {@code equals}.
      */
-    private static <T, K> Function<? super T, ? extends K> rejectNullKey(final Function<? super T, ? extends K> keyMapper) {
-        return t -> N.requireNonNull(keyMapper.apply(t), "element cannot be mapped to a null key");
+    private record CollectorImpl<T, A, R>(Supplier<A> supplier, BiConsumer<A, T> accumulator, BinaryOperator<A> combiner, Function<A, R> finisher,
+            Set<Characteristics> characteristics) implements Collector<T, A, R> {
+    }
+
+    private static Set<Characteristics> characteristicsOrEmpty(final Collector<?, ?, ?> collector) {
+        final Set<Characteristics> characteristics = collector.characteristics();
+
+        return characteristics == null ? Collections.emptySet() : characteristics;
+    }
+
+    private static <A, R> Function<A, R> downstreamFinisher(final Collector<?, A, R> collector) {
+        return downstreamFinisher(collector, StreamBase.isIdentityFinish(collector));
+    }
+
+    private static <A, R> Function<A, R> downstreamFinisher(final Collector<?, A, R> collector, final Set<Characteristics> characteristics) {
+        return downstreamFinisher(collector, characteristics.contains(Characteristics.IDENTITY_FINISH));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <A, R> Function<A, R> downstreamFinisher(final Collector<?, A, R> collector, final boolean isIdentityFinish) {
+        if (isIdentityFinish) {
+            return a -> (R) a;
+        }
+
+        // A non-identity collector whose finisher() returns null keeps the r156 outcome of each caller: a composing collector
+        // that passes it to create(...) (filtering, mapping, flatMapping, flatmapping) rejects it at construction with
+        // IllegalArgumentException, and one that applies it while finishing fails there with NullPointerException.
+        return collector.finisher();
+    }
+
+    private static <R> Supplier<R> nonNullFactory(final Supplier<? extends R> factory, final String message) {
+        return () -> N.requireNonNull(factory.get(), message);
+    }
+
+    private static void checkDownstreamComponents(final Supplier<?> supplier, final BiConsumer<?, ?> accumulator, final BinaryOperator<?> combiner)
+            throws IllegalArgumentException {
+        N.checkArgNotNull(supplier, cs.supplier);
+        N.checkArgNotNull(accumulator, cs.accumulator);
+        N.checkArgNotNull(combiner, cs.combiner);
+    }
+
+    /**
+     * Returns a collector that keeps {@code downstream}'s supplier, combiner, finisher and characteristics but accumulates
+     * with {@code accumulator}: the common tail of {@code filtering}, {@code mapping}, {@code flatMapping} and
+     * {@code flatmapping}. An {@code IDENTITY_FINISH} downstream's {@code finisher()} is never called.
+     */
+    @SuppressWarnings("unchecked")
+    private static <T, A, R> Collector<T, ?, R> withAccumulator(final Collector<?, A, R> downstream, final BiConsumer<A, T> accumulator) {
+        N.checkArgNotNull(downstream.accumulator(), cs.accumulator);
+
+        final Set<Characteristics> characteristics = characteristicsOrEmpty(downstream);
+
+        if (characteristics.contains(Characteristics.IDENTITY_FINISH)) {
+            return (Collector<T, ?, R>) create(downstream.supplier(), accumulator, downstream.combiner(), characteristics);
+        }
+
+        return create(downstream.supplier(), accumulator, downstream.combiner(), downstreamFinisher(downstream, characteristics), characteristics);
     }
 
     /**
@@ -1030,6 +1144,10 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      *
      * <p>This is a factory method for creating custom collectors. The type parameter indicates
      * that the intermediate accumulation type is the same as the final result type.</p>
+     *
+     * <p>As with {@link Collector#of(Supplier, BiConsumer, BinaryOperator, Characteristics...)}, the returned
+     * collector always has the {@link Characteristics#IDENTITY_FINISH IDENTITY_FINISH} characteristic, whether or
+     * not {@code characteristics} lists it.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1059,9 +1177,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
         N.checkArgNotNull(accumulator, cs.accumulator);
         N.checkArgNotNull(combiner, cs.combiner);
 
-        checkCharacteristics(characteristics);
-
-        return Collector.of((Supplier<R>) supplier, (BiConsumer<R, T>) accumulator, combiner, characteristics);
+        return new CollectorImpl<>((Supplier<R>) supplier, (BiConsumer<R, T>) accumulator, combiner, (Function<R, R>) IDENTITY_FINISHER,
+                sharedCharacteristics(characteristics, IDENTITY_FINISH_MASK));
     }
 
     /**
@@ -1070,6 +1187,10 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * <p>This is a factory method for creating custom collectors. The type parameter indicates
      * that the intermediate accumulation type is the same as the final result type. This variant
      * accepts characteristics as a Collection rather than varargs.</p>
+     *
+     * <p>As with {@link Collector#of(Supplier, BiConsumer, BinaryOperator, Characteristics...)}, the returned
+     * collector always has the {@link Characteristics#IDENTITY_FINISH IDENTITY_FINISH} characteristic, whether or
+     * not {@code characteristics} contains it.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1101,7 +1222,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
         N.checkArgNotNull(accumulator, cs.accumulator);
         N.checkArgNotNull(combiner, cs.combiner);
 
-        return Collector.of((Supplier<R>) supplier, (BiConsumer<R, T>) accumulator, combiner, toCharacteristicsArray(characteristics));
+        return new CollectorImpl<>((Supplier<R>) supplier, (BiConsumer<R, T>) accumulator, combiner, (Function<R, R>) IDENTITY_FINISHER,
+                sharedCharacteristics(characteristics, IDENTITY_FINISH_MASK));
     }
 
     /**
@@ -1144,9 +1266,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
         N.checkArgNotNull(combiner, cs.combiner);
         N.checkArgNotNull(finisher, cs.finisher);
 
-        checkCharacteristics(characteristics);
-
-        return Collector.of((Supplier<A>) supplier, (BiConsumer<A, T>) accumulator, combiner, (Function<A, R>) finisher, characteristics);
+        return new CollectorImpl<>((Supplier<A>) supplier, (BiConsumer<A, T>) accumulator, combiner, (Function<A, R>) finisher,
+                sharedCharacteristics(characteristics, 0));
     }
 
     /**
@@ -1192,8 +1313,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
         N.checkArgNotNull(combiner, cs.combiner);
         N.checkArgNotNull(finisher, cs.finisher);
 
-        return Collector.of((Supplier<A>) supplier, (BiConsumer<A, T>) accumulator, combiner, (Function<A, R>) finisher,
-                toCharacteristicsArray(characteristics));
+        return new CollectorImpl<>((Supplier<A>) supplier, (BiConsumer<A, T>) accumulator, combiner, (Function<A, R>) finisher,
+                sharedCharacteristics(characteristics, 0));
     }
 
     /**
@@ -1221,6 +1342,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      *     .collect(Collectors.toCollection(LinkedList::new));
      * }</pre>
      *
+     * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code collectionFactory} returns {@code null}, also for an empty stream.</p>
+     *
      * @param <T> the type of input elements
      * @param <C> the type of the resulting collection
      * @param collectionFactory a supplier providing a new empty collection into which
@@ -1240,7 +1363,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
         // breaking the documented encounter order.
         final BinaryOperator<C> combiner = BinaryOperators.ofAddAllToFirst();
 
-        return create(collectionFactory, accumulator, combiner, CH_ID);
+        return create(nonNullFactory(collectionFactory, "collectionFactory returned null"), accumulator, combiner, CH_ID);
     }
 
     /**
@@ -1273,11 +1396,13 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * // Result will contain only [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
      * }</pre>
      *
+     * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code collectionFactory} returns {@code null}, also for an empty stream.</p>
+     *
      * @param <T> the type of input elements
      * @param <C> the type of the resulting collection
      * @param atMostSize the maximum number of elements to collect. &#9888;&#65039; On a parallel
      *        stream these are an <i>arbitrary</i> {@code atMostSize} elements, not the first ones:
-     *        workers are fed interleaved elements and share the cursor. Use {@link #first(int)},
+     *        workers are fed interleaved elements and share the cursor. Use {@link #first(int)}
      *        on a sequential stream when you need the first {@code n}
      * @param collectionFactory a supplier providing a new empty collection into which
      *                         the results will be inserted
@@ -1322,7 +1447,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
             return a;
         };
 
-        return create(collectionFactory, accumulator, combiner, CH_ID);
+        return create(nonNullFactory(collectionFactory, "collectionFactory returned null"), accumulator, combiner, CH_ID);
     }
 
     /**
@@ -1351,6 +1476,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * // returns [2, 4, 6]
      * }</pre>
      *
+     * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code supplier} returns {@code null}, also for an empty stream.</p>
+     *
      * @param <T> the type of input elements
      * @param <C> the type of the resulting collection
      * @param supplier a supplier providing a new empty collection into which
@@ -1362,8 +1489,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @see #toCollection(Supplier, BiConsumer, BinaryOperator)
      * @see #toCollection(Supplier)
      */
-    public static <T, C extends Collection<T>> Collector<T, ?, C> toCollection(final Supplier<? extends C> supplier, final BiConsumer<C, T> accumulator)
-            throws IllegalArgumentException {
+    public static <T, C extends Collection<T>> Collector<T, ?, C> toCollection(final Supplier<? extends C> supplier,
+            final BiConsumer<? super C, ? super T> accumulator) throws IllegalArgumentException {
         N.checkArgNotNull(supplier, cs.supplier);
         N.checkArgNotNull(accumulator, cs.accumulator);
 
@@ -1387,8 +1514,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * essential for parallel stream processing.</p>
      *
      * <p><b>Null Handling:</b> Null handling depends on the custom accumulator and combiner
-     * implementations. These functions are responsible for handling {@code null} elements and null
-     * collections appropriately.</p>
+     * implementations. These functions are responsible for handling {@code null} elements
+     * appropriately; a {@code null} collection from {@code supplier} fails as described below.</p>
      *
      * <p><b>Parallel Stream Support:</b> This collector supports parallel streams with
      * the provided custom combiner function for merging partial results.</p>
@@ -1405,6 +1532,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * // returns ["c", "b", "a"]
      * }</pre>
      *
+     * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code supplier} returns {@code null}, also for an empty stream.</p>
+     *
      * @param <T> the type of input elements
      * @param <C> the type of the resulting collection
      * @param supplier a supplier providing a new empty collection into which
@@ -1419,8 +1548,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @see #toCollection(Supplier)
      * @see #create(Supplier, BiConsumer, BinaryOperator, Characteristics...)
      */
-    public static <T, C extends Collection<T>> Collector<T, ?, C> toCollection(final Supplier<? extends C> supplier, final BiConsumer<C, T> accumulator,
-            final BinaryOperator<C> combiner) throws IllegalArgumentException {
+    public static <T, C extends Collection<T>> Collector<T, ?, C> toCollection(final Supplier<? extends C> supplier,
+            final BiConsumer<? super C, ? super T> accumulator, final BinaryOperator<C> combiner) throws IllegalArgumentException {
         N.checkArgNotNull(supplier, cs.supplier);
         N.checkArgNotNull(accumulator, cs.accumulator);
         N.checkArgNotNull(combiner, cs.combiner);
@@ -1449,9 +1578,12 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @see #create(Supplier, BiConsumer, BinaryOperator, Characteristics...)
      * @see #toCollection(Supplier, BiConsumer, BinaryOperator)
      */
-    static <T, C extends Collection<T>> Collector<T, ?, C> toCollection(final Supplier<? extends C> supplier, final BiConsumer<C, T> accumulator,
-            final BinaryOperator<C> combiner, final Characteristics... characteristics) throws IllegalArgumentException {
-        return create(supplier, accumulator, combiner, characteristics);
+    static <T, C extends Collection<T>> Collector<T, ?, C> toCollection(final Supplier<? extends C> supplier,
+            final BiConsumer<? super C, ? super T> accumulator, final BinaryOperator<C> combiner, final Characteristics... characteristics)
+            throws IllegalArgumentException {
+        N.checkArgNotNull(supplier, cs.supplier);
+
+        return create(nonNullFactory(supplier, "supplier returned null"), accumulator, combiner, characteristics);
     }
 
     /**
@@ -1495,8 +1627,13 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      */
     public static <T> Collector<T, ?, List<T>> toList() {
         final Supplier<List<T>> supplier = Suppliers.ofList();
+        final BiConsumer<List<T>, T> accumulator = BiConsumers.ofAdd();
+        final BinaryOperator<List<T>> combiner = BinaryOperators.ofAddAllToFirst();
 
-        return toCollection(supplier);
+        // deep review 2026-11-30 G07: built directly, as toSet() is, instead of through toCollection(Supplier): the
+        // library's own supplier never returns null, so the null-checking wrapper toCollection puts around a caller's
+        // factory (one more object per collector, one more call per container) is not needed.
+        return create(supplier, accumulator, combiner, CH_ID);
     }
 
     /**
@@ -1534,8 +1671,12 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      */
     public static <T> Collector<T, ?, LinkedList<T>> toLinkedList() {
         final Supplier<LinkedList<T>> supplier = Suppliers.ofLinkedList();
+        final BiConsumer<LinkedList<T>, T> accumulator = BiConsumers.ofAdd();
+        final BinaryOperator<LinkedList<T>> combiner = BinaryOperators.ofAddAllToFirst();
 
-        return toCollection(supplier);
+        // deep review 2026-12-04 G07: built directly, as toList() is: the library's own supplier never returns null, so the
+        // null-checking wrapper toCollection(Supplier) puts around a caller's factory is not needed. Same for toQueue/toDeque.
+        return create(supplier, accumulator, combiner, CH_ID);
     }
 
     /**
@@ -1575,11 +1716,15 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @see #toImmutableSet()
      */
     public static <T> Collector<T, ?, ImmutableList<T>> toImmutableList() {
-        final Collector<T, ?, List<T>> downstream = toList();
+        final Supplier<List<T>> supplier = Suppliers.ofList();
+        final BiConsumer<List<T>, T> accumulator = BiConsumers.ofAdd();
+        final BinaryOperator<List<T>> combiner = BinaryOperators.ofAddAllToFirst();
         @SuppressWarnings("rawtypes")
         final Function<List<T>, ImmutableList<T>> finisher = (Function) ImmutableList_Finisher;
 
-        return collectingAndThen(downstream, finisher);
+        // deep review 2026-11-30 G07: the components and characteristics of collectingAndThen(toList(), finisher), built
+        // directly: no intermediate toList() collector and composed finisher per call.
+        return create(supplier, accumulator, combiner, finisher, CH_NOID);
     }
 
     /**
@@ -1730,11 +1875,15 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @return a {@code Collector} which collects all input elements into an {@code ImmutableSet}
      */
     public static <T> Collector<T, ?, ImmutableSet<T>> toImmutableSet() {
-        final Collector<T, ?, Set<T>> downstream = toSet();
+        final Supplier<Set<T>> supplier = Suppliers.ofSet();
+        final BiConsumer<Set<T>, T> accumulator = BiConsumers.ofAdd();
+        final BinaryOperator<Set<T>> combiner = BinaryOperators.ofAddAllToBigger();
         @SuppressWarnings("rawtypes")
         final Function<Set<T>, ImmutableSet<T>> finisher = (Function) ImmutableSet_Finisher;
 
-        return collectingAndThen(downstream, finisher);
+        // deep review 2026-11-30 G07: the components and characteristics of collectingAndThen(toSet(), finisher), built
+        // directly: no intermediate toSet() collector and composed finisher per call.
+        return create(supplier, accumulator, combiner, finisher, CH_UNORDERED_NOID);
     }
 
     /**
@@ -1807,8 +1956,10 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      */
     public static <T> Collector<T, ?, Queue<T>> toQueue() {
         final Supplier<Queue<T>> supplier = Suppliers.ofQueue();
+        final BiConsumer<Queue<T>, T> accumulator = BiConsumers.ofAdd();
+        final BinaryOperator<Queue<T>> combiner = BinaryOperators.ofAddAllToFirst();
 
-        return toCollection(supplier);
+        return create(supplier, accumulator, combiner, CH_ID);
     }
 
     /**
@@ -1843,8 +1994,10 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      */
     public static <T> Collector<T, ?, Deque<T>> toDeque() {
         final Supplier<Deque<T>> supplier = Suppliers.ofDeque();
+        final BiConsumer<Deque<T>, T> accumulator = BiConsumers.ofAdd();
+        final BinaryOperator<Deque<T>> combiner = BinaryOperators.ofAddAllToFirst();
 
-        return toCollection(supplier);
+        return create(supplier, accumulator, combiner, CH_ID);
     }
 
     /**
@@ -1855,8 +2008,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * into a list. Once the list reaches the specified size limit, subsequent elements are
      * ignored. This is more efficient than collecting all elements and then truncating.</p>
      *
-     * <p>The initial capacity of the list is optimized based on the {@code atMostSize}
-     * parameter to avoid unnecessary resizing. Elements are collected in encounter order.</p>
+     * <p>Each list starts with a capacity of {@code min(16, atMostSize)} and grows as needed, so a
+     * large limit does not pre-allocate a large array. Elements are collected in encounter order.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1874,14 +2027,14 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @param <T> the type of input elements
      * @param atMostSize the maximum number of elements to collect. &#9888;&#65039; On a parallel
      *        stream these are an <i>arbitrary</i> {@code atMostSize} elements, not the first ones:
-     *        workers are fed interleaved elements and share the cursor. Use {@link #first(int)},
+     *        workers are fed interleaved elements and share the cursor. Use {@link #first(int)}
      *        on a sequential stream when you need the first {@code n}
      * @return a {@code Collector} which collects at most the specified number of input
      *         elements into a {@code List}, in encounter order
      * @throws IllegalArgumentException if {@code atMostSize} is negative.
      */
     public static <T> Collector<T, ?, List<T>> toList(final int atMostSize) throws IllegalArgumentException {
-        final Supplier<List<T>> supplier = () -> new ArrayList<>(N.min(256, atMostSize));
+        final Supplier<List<T>> supplier = () -> new ArrayList<>(Math.min(16, atMostSize));
 
         return toCollection(atMostSize, supplier);
     }
@@ -1894,8 +2047,9 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * elements into a set. Once the set reaches the specified size limit, subsequent elements
      * are ignored. Duplicates are automatically handled by the set semantics.</p>
      *
-     * <p>Note that due to the nature of sets removing duplicates, the final size may be
-     * less than {@code atMostSize} if the stream contains duplicate elements.</p>
+     * <p>Note that if the stream contains fewer than {@code atMostSize} unique elements, the final
+     * size will be the number of unique elements in the stream; duplicates encountered before the set
+     * reaches {@code atMostSize} do not count toward the limit.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1909,14 +2063,14 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @param <T> the type of input elements
      * @param atMostSize the maximum number of elements to collect. &#9888;&#65039; On a parallel
      *        stream these are an <i>arbitrary</i> {@code atMostSize} elements, not the first ones:
-     *        workers are fed interleaved elements and share the cursor. Use {@link #first(int)},
+     *        workers are fed interleaved elements and share the cursor. Use {@link #first(int)}
      *        on a sequential stream when you need the first {@code n}
      * @return a {@code Collector} which collects at most the specified number of unique
      *         input elements into a {@code Set}
      * @throws IllegalArgumentException if {@code atMostSize} is negative.
      */
     public static <T> Collector<T, ?, Set<T>> toSet(final int atMostSize) throws IllegalArgumentException {
-        final Supplier<Set<T>> supplier = () -> N.newHashSet(N.min(256, atMostSize));
+        final Supplier<Set<T>> supplier = () -> N.newHashSet(Math.min(16, atMostSize));
 
         return toCollection(atMostSize, supplier);
     }
@@ -1946,32 +2100,38 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @return a {@code Collector} which collects all input elements into a {@code Multiset},
      *         maintaining counts of duplicate elements
      */
+    @SuppressWarnings("rawtypes")
     public static <T> Collector<T, ?, Multiset<T>> toMultiset() {
         final Supplier<Multiset<T>> supplier = Suppliers.ofMultiset();
+        final BiConsumer<Multiset<T>, T> accumulator = (BiConsumer) Multiset_Accumulator;
+        final BinaryOperator<Multiset<T>> combiner = (BinaryOperator) Multiset_Combiner;
 
-        return toMultiset(supplier);
+        return create(supplier, accumulator, combiner, CH_UNORDERED_ID);
     }
 
     /**
      * Returns a {@code Collector} that accumulates the input elements into a {@code Multiset}
      * created by the provided factory function.
      *
-     * <p>This collector allows you to specify the exact type of {@code Multiset} implementation
-     * to use. The multiset will maintain counts of duplicate elements as they are collected.</p>
+     * <p>This collector allows you to configure the {@code Multiset} instance to use (for example,
+     * selecting its backing {@code Map} implementation such as {@code LinkedHashMap} or {@code TreeMap},
+     * or specifying an initial capacity). The multiset will maintain counts of duplicate elements as they are collected.</p>
      *
      * <p>The collector handles merging of multisets correctly in parallel operations,
      * combining the counts of elements from different segments of the stream.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Use a custom Multiset implementation
+     * // Configure a Multiset backed by LinkedHashMap to preserve insertion order
      * Multiset<Integer> counts = Stream.of(1, 2, 2, 3, 3, 3)
-     *     .collect(Collectors.toMultiset(Multiset::new)); // returns a Multiset; count(3) is 3
+     *     .collect(Collectors.toMultiset(() -> new Multiset<>(LinkedHashMap.class))); // count(3) is 3
      *
      * // Collect empty stream with custom supplier
      * Multiset<Integer> empty = Stream.<Integer>empty()
      *     .collect(Collectors.toMultiset(Multiset::new)); // returns empty Multiset
      * }</pre>
+     *
+     * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code supplier} returns {@code null}, also for an empty stream.</p>
      *
      * @param <T> the type of input elements
      * @param supplier a supplier providing a new empty {@code Multiset} into which
@@ -1980,13 +2140,14 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @throws IllegalArgumentException if {@code supplier} is {@code null}.
      */
     @SuppressWarnings("rawtypes")
-    public static <T> Collector<T, ?, Multiset<T>> toMultiset(final Supplier<Multiset<T>> supplier) throws IllegalArgumentException {
+    public static <T> Collector<T, ?, Multiset<T>> toMultiset(final Supplier<? extends Multiset<T>> supplier) throws IllegalArgumentException {
         N.checkArgNotNull(supplier, cs.supplier);
 
         final BiConsumer<Multiset<T>, T> accumulator = (BiConsumer) Multiset_Accumulator;
         final BinaryOperator<Multiset<T>> combiner = (BinaryOperator) Multiset_Combiner;
 
-        return create(supplier, accumulator, combiner, CH_UNORDERED_ID);
+        // Supplier may return an insertion-ordered or sorted Multiset (e.g. LinkedHashMap/TreeMap), so omit UNORDERED.
+        return create(nonNullFactory(supplier, "supplier returned null"), accumulator, combiner, CH_ID);
     }
 
     /**
@@ -2014,8 +2175,13 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @return a {@code Collector} which collects all input elements into an {@code Object[]},
      *         in encounter order
      */
+    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> Collector<T, ?, Object[]> toArray() {
-        return toArray(Suppliers.ofEmptyObjectArray());
+        final Supplier<List<T>> supplier = Suppliers.ofList();
+        final BiConsumer<List<T>, T> accumulator = (BiConsumer) BiConsumers.ofAdd();
+        final BinaryOperator<List<T>> combiner = BinaryOperators.ofAddAllToFirst();
+
+        return create(supplier, accumulator, combiner, List::toArray, CH_NOID);
     }
 
     /**
@@ -2062,15 +2228,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
         // Left-preserving: a bigger-wins combiner reorders segments under JDK parallel streams,
         // breaking the documented encounter order.
         final BinaryOperator<List<A>> combiner = BinaryOperators.ofAddAllToFirst();
-        final Function<List<A>, A[]> finisher = t -> {
-            final A[] a = arraySupplier.get();
-
-            if (a.length >= t.size()) {
-                return t.toArray(a);
-            } else {
-                return t.toArray((A[]) Array.newInstance(a.getClass().getComponentType(), t.size()));
-            }
-        };
+        final Function<List<A>, A[]> finisher = t -> t.toArray(N.requireNonNull(arraySupplier.get(), "arraySupplier returned null"));
 
         return create(supplier, accumulator, combiner, finisher, CH_NOID);
     }
@@ -2118,7 +2276,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
         // Left-preserving: a bigger-wins combiner reorders segments under JDK parallel streams,
         // breaking the documented encounter order.
         final BinaryOperator<List<A>> combiner = BinaryOperators.ofAddAllToFirst();
-        final Function<List<A>, A[]> finisher = t -> t.toArray(arraySupplier.apply(t.size()));
+        final Function<List<A>, A[]> finisher = t -> t.toArray(N.requireNonNull(arraySupplier.apply(t.size()), "arraySupplier returned null"));
 
         return create(supplier, accumulator, combiner, finisher, CH_NOID);
     }
@@ -2688,7 +2846,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
 
     private static final BiConsumer<Holder<Object>, Object> onlyOne_accumulator = (holder, val) -> {
         if (holder.value() != NONE) {
-            throw new TooManyElementsException("More than one element");
+            throw onlyOneTooManyElements(holder.value(), val);
         }
 
         holder.setValue(val);
@@ -2696,11 +2854,32 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
 
     private static final BinaryOperator<Holder<Object>> onlyOne_combiner = (t, u) -> {
         if (t.value() != NONE && u.value() != NONE) {
-            throw new TooManyElementsException("More than one element");
+            throw onlyOneTooManyElements(t.value(), u.value());
         }
 
         return t.value() != NONE ? t : u;
     };
+
+    // deep review 2026-12-04 G07: the message of Stream.onlyOne / Seq.onlyOne, each element's string form abbreviated to
+    // MAX_ELEMENT_LENGTH_IN_ERROR_MSG characters (an element's toString() is arbitrary user data and may be huge or
+    // multi-line); r175 said only "More than one element".
+    private static TooManyElementsException onlyOneTooManyElements(final Object first, final Object second) {
+        return new TooManyElementsException("There are at least two elements: " + onlyOneElementInMessage(first) + ", " + onlyOneElementInMessage(second));
+    }
+
+    @SuppressWarnings("removal")
+    private static String onlyOneElementInMessage(final Object element) {
+        String description;
+        try {
+            description = N.toString(element);
+        } catch (final ThreadDeath | VirtualMachineError fatal) {
+            throw fatal;
+        } catch (final Throwable e) { // NOSONAR: user formatting can throw an AssertionError while reporting a duplicate
+            description = Objects.toIdentityString(element);
+        }
+
+        return Strings.abbreviate(description, MAX_ELEMENT_LENGTH_IN_ERROR_MSG);
+    }
 
     private static final Function<Holder<Object>, Optional<Object>> onlyOne_finisher = h -> h.value() == NONE ? Optional.empty() : Optional.of(h.value());
 
@@ -2733,7 +2912,9 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * Stream.of(1, 2, 3).collect(Collectors.onlyOne()); // throws TooManyElementsException
      * }</pre>
      *
-     * <p>During reduction, the returned collector throws {@link TooManyElementsException} if more than one element is collected.</p>
+     * <p>During reduction, the returned collector throws {@link TooManyElementsException} if more than one element is collected.
+     * Its message names two elements, using the class name and identity hash code for an element whose formatting
+     * fails with a nonfatal throwable. Each description is abbreviated to at most 128 characters.</p>
      *
      * @param <T> the type of input elements
      * @return a {@code Collector} which collects the single element into an {@code Optional}
@@ -2768,7 +2949,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * // returns Optional[4]
      * }</pre>
      *
-     * <p>During reduction, the returned collector throws {@link TooManyElementsException} if more than one element matches the predicate.</p>
+     * <p>During reduction, the returned collector throws {@link TooManyElementsException} if more than one element matches the predicate.
+     * The two matching elements are described as in {@link #onlyOne()}, including the 128-character limit per element.</p>
      *
      * @param <T> the type of input elements
      * @param predicate a predicate to apply to elements
@@ -2909,7 +3091,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
     public static <T> Collector<T, ?, List<T>> first(final int n) throws IllegalArgumentException {
         N.checkArgNotNegative(n, cs.n);
 
-        final Supplier<List<T>> supplier = () -> new ArrayList<>(N.min(256, n));
+        final Supplier<List<T>> supplier = () -> new ArrayList<>(Math.min(16, n));
 
         final BiConsumer<List<T>, T> accumulator = (c, t) -> {
             if (c.size() < n) {
@@ -2933,9 +3115,10 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * into a {@code List}.
      *
      * <p>This collector maintains a sliding window of the last n elements encountered.
-     * It uses a bounded circular buffer internally for efficient addition
-     * and removal of elements at both ends, which also allows {@code null} elements to be
-     * collected.</p>
+     * It keeps them in a circular buffer of at most {@code n} slots that grows as elements
+     * arrive (a large {@code n} does not pre-allocate a large array) and overwrites the oldest
+     * element once full; {@code null} elements are collected like any other. The result is a
+     * new {@code List} holding the retained elements in encounter order.</p>
      *
      * <p>This collector is designed for sequential streams only. Its combiner throws an
      * {@code UnsupportedOperationException} when two nonempty partial results are combined,
@@ -2990,9 +3173,10 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * // returns "Hello"
      * }</pre>
      *
+     * @param <T> the type of input elements
      * @return a {@code Collector} which concatenates input elements into a {@code String}
      */
-    public static Collector<Object, ?, String> joining() {
+    public static <T> Collector<T, ?, String> joining() {
         return joining("", "", "");
     }
 
@@ -3016,12 +3200,13 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * // returns "apple, banana, orange"
      * }</pre>
      *
+     * @param <T> the type of input elements
      * @param delimiter the delimiter to be used between each element
      * @return a {@code Collector} which concatenates input elements, separated by the
      *         specified delimiter, into a {@code String}
      * @throws IllegalArgumentException if {@code delimiter} is {@code null}.
      */
-    public static Collector<Object, ?, String> joining(final CharSequence delimiter) throws IllegalArgumentException {
+    public static <T> Collector<T, ?, String> joining(final CharSequence delimiter) throws IllegalArgumentException {
         return joining(delimiter, "", "");
     }
 
@@ -3033,8 +3218,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * are joined with the delimiter between each element, and the entire result is
      * wrapped with the specified prefix and suffix.</p>
      *
-     * <p>The collector uses an efficient {@code Joiner} implementation that reuses
-     * internal buffers for better performance. Elements are converted to strings by
+     * <p>The collector uses a {@code Joiner} internally. Elements are converted to strings by
      * {@link N#toString(Object)}: an array is rendered by its contents (e.g. {@code [1, 2]})
      * and {@code null} as {@code "null"}.</p>
      *
@@ -3050,6 +3234,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * // returns "[apple, banana, orange]"
      * }</pre>
      *
+     * @param <T> the type of input elements
      * @param delimiter the delimiter to be used between each element
      * @param prefix the sequence of characters to be used at the beginning
      * @param suffix the sequence of characters to be used at the end
@@ -3058,7 +3243,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @throws IllegalArgumentException if {@code delimiter}, {@code prefix}, or {@code suffix} is {@code null}.
      */
     @SuppressWarnings("UnnecessaryLocalVariable")
-    public static Collector<Object, ?, String> joining(final CharSequence delimiter, final CharSequence prefix, final CharSequence suffix)
+    public static <T> Collector<T, ?, String> joining(final CharSequence delimiter, final CharSequence prefix, final CharSequence suffix)
             throws IllegalArgumentException {
         N.checkArgNotNull(delimiter, cs.delimiter);
         N.checkArgNotNull(prefix, cs.prefix);
@@ -3071,7 +3256,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
         final String suffixString = suffix.toString();
 
         @SuppressWarnings("resource")
-        final Supplier<Joiner> supplier = () -> Joiner.with(delimiterString, prefixString, suffixString).reuseBuffer();
+        final Supplier<Joiner> supplier = () -> Joiner.with(delimiterString, prefixString, suffixString);
 
         final BiConsumer<Joiner, Object> accumulator = Joiner_Accumulator;
         final BinaryOperator<Joiner> combiner = Joiner_Combiner;
@@ -3085,8 +3270,10 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * downstream collector which match the given predicate.
      *
      * <p>This collector acts as a filter in the collection process. Only elements that
-     * satisfy the predicate are passed to the downstream collector. This is useful for
-     * conditional collection and can be more efficient than filtering the stream first.</p>
+     * satisfy the predicate are passed to the downstream collector. It is most useful as a
+     * downstream collector: unlike filtering the stream first, a {@code groupingBy} group whose
+     * elements are all rejected still appears in the result, mapped to the downstream collector's
+     * empty result.</p>
      *
      * <p>The characteristics of the returned collector are inherited from the downstream
      * collector. This behaves like the JDK 9+ {@code filtering} collector.</p>
@@ -3106,7 +3293,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @param downstream a collector which will accept filtered values
      * @return a collector which applies the predicate to the input elements and provides
      *         the elements for which predicate returned {@code true} to the downstream collector
-     * @throws IllegalArgumentException if {@code predicate} or {@code downstream} is {@code null}.
+     * @throws IllegalArgumentException if {@code predicate} or {@code downstream} is {@code null}, or if the supplier, accumulator or combiner of {@code downstream} (or its finisher, unless {@code downstream} has the {@code IDENTITY_FINISH} characteristic) is {@code null}.
      * @see #filteringToList(Predicate)
      */
     public static <T, A, R> Collector<T, ?, R> filtering(final Predicate<? super T> predicate, final Collector<? super T, A, R> downstream)
@@ -3122,7 +3309,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
             }
         };
 
-        return create(downstream.supplier(), accumulator, downstream.combiner(), downstream.finisher(), downstream.characteristics());
+        return withAccumulator(downstream, accumulator);
     }
 
     /**
@@ -3168,8 +3355,10 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * passing it to the downstream collector. This is useful for transforming elements
      * during the collection process without modifying the original stream.</p>
      *
-     * <p>The mapping is done lazily during accumulation, which can be more efficient
-     * than mapping the entire stream first.</p>
+     * <p>The mapper is applied to each element as it is accumulated. On a whole stream this is
+     * equivalent to mapping the stream first; the collector form is most useful as a downstream
+     * collector of a multi-level reduction such as {@code groupingBy} or {@code partitioningBy}.
+     * The characteristics of the returned collector are inherited from the downstream collector.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3187,7 +3376,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @param downstream a collector which will accept mapped values
      * @return a collector which applies the mapping function to the input elements and
      *         provides the mapped results to the downstream collector
-     * @throws IllegalArgumentException if {@code mapper} or {@code downstream} is {@code null}.
+     * @throws IllegalArgumentException if {@code mapper} or {@code downstream} is {@code null}, or if the supplier, accumulator or combiner of {@code downstream} (or its finisher, unless {@code downstream} has the {@code IDENTITY_FINISH} characteristic) is {@code null}.
      * @see #mappingToList(Function)
      */
     public static <T, U, A, R> Collector<T, ?, R> mapping(final Function<? super T, ? extends U> mapper, final Collector<? super U, A, R> downstream)
@@ -3199,7 +3388,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
 
         final BiConsumer<A, T> accumulator = (a, t) -> downstreamAccumulator.accept(a, mapper.apply(t));
 
-        return create(downstream.supplier(), accumulator, downstream.combiner(), downstream.finisher(), downstream.characteristics());
+        return withAccumulator(downstream, accumulator);
     }
 
     /**
@@ -3265,7 +3454,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @param downstream a collector which will accept elements of the streams returned by mapper
      * @return a collector which applies the flat mapping function to the input elements and
      *         provides the elements of the resulting streams to the downstream collector
-     * @throws IllegalArgumentException if {@code mapper} or {@code downstream} is {@code null}.
+     * @throws IllegalArgumentException if {@code mapper} or {@code downstream} is {@code null}, or if the supplier, accumulator or combiner of {@code downstream} (or its finisher, unless {@code downstream} has the {@code IDENTITY_FINISH} characteristic) is {@code null}.
      * @see #flatMappingToList(Function)
      */
     public static <T, U, A, R> Collector<T, ?, R> flatMapping(final Function<? super T, ? extends Stream<? extends U>> mapper,
@@ -3299,7 +3488,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
             }
         };
 
-        return create(downstream.supplier(), accumulator, downstream.combiner(), downstream.finisher(), downstream.characteristics());
+        return withAccumulator(downstream, accumulator);
     }
 
     /**
@@ -3369,7 +3558,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      *                   by mapper
      * @return a collector which applies the flat mapping function to the input elements and
      *         provides the elements of the resulting collections to the downstream collector
-     * @throws IllegalArgumentException if {@code mapper} or {@code downstream} is {@code null}.
+     * @throws IllegalArgumentException if {@code mapper} or {@code downstream} is {@code null}, or if the supplier, accumulator or combiner of {@code downstream} (or its finisher, unless {@code downstream} has the {@code IDENTITY_FINISH} characteristic) is {@code null}.
      * @see #flatmappingToList(Function)
      */
     public static <T, U, A, R> Collector<T, ?, R> flatmapping(final Function<? super T, ? extends Collection<? extends U>> mapper, // NOSONAR
@@ -3389,7 +3578,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
             }
         };
 
-        return create(downstream.supplier(), accumulator, downstream.combiner(), downstream.finisher(), downstream.characteristics());
+        return withAccumulator(downstream, accumulator);
     }
 
     /**
@@ -3459,23 +3648,22 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @param finisher a function to be applied to the final result of the downstream collector
      * @return a collector which performs the action of the downstream collector, followed by
      *         an additional finishing step
-     * @throws IllegalArgumentException if {@code downstream} or {@code finisher} is {@code null}.
+     * @throws IllegalArgumentException if {@code downstream} or {@code finisher} is {@code null}, or if the supplier, accumulator or combiner of {@code downstream} is {@code null}.
      */
-    public static <T, A, R, RR> Collector<T, A, RR> collectingAndThen(final Collector<T, A, R> downstream, final Function<? super R, RR> finisher)
-            throws IllegalArgumentException {
+    public static <T, A, R, RR> Collector<T, A, RR> collectingAndThen(final Collector<? super T, A, R> downstream,
+            final Function<? super R, ? extends RR> finisher) throws IllegalArgumentException {
         N.checkArgNotNull(downstream, cs.downstream);
         N.checkArgNotNull(finisher, cs.finisher);
 
-        final Function<A, R> downstreamFinisher = downstream.finisher();
+        Set<Characteristics> characteristics = characteristicsOrEmpty(downstream);
+        final Function<A, R> downstreamFinisher = downstreamFinisher(downstream, characteristics);
 
         final Function<A, RR> thenFinisher = t -> finisher.apply(downstreamFinisher.apply(t));
 
-        Set<Characteristics> characteristics = downstream.characteristics();
-
         if (characteristics.contains(Characteristics.IDENTITY_FINISH)) {
+            // A private copy that create(..) only reads (it builds the collector's own set from it).
             characteristics = EnumSet.copyOf(characteristics);
             characteristics.remove(Characteristics.IDENTITY_FINISH);
-            characteristics = characteristics.isEmpty() ? N.emptySet() : Collections.unmodifiableSet(characteristics);
         }
 
         return create(downstream.supplier(), downstream.accumulator(), downstream.combiner(), thenFinisher, characteristics);
@@ -3520,47 +3708,13 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @param collector the downstream collector
      * @return a collector which returns an {@code Optional} of the collected result,
      *         or empty if no elements were collected
-     * @throws IllegalArgumentException if {@code collector} is {@code null}.
+     * @throws IllegalArgumentException if {@code collector} is {@code null}, or if its supplier, accumulator or combiner is {@code null}.
      */
     @Beta
-    public static <T, A, R> Collector<T, ?, Optional<R>> collectingOrEmpty(final Collector<T, A, R> collector) throws IllegalArgumentException {
+    public static <T, A, R> Collector<T, ?, Optional<R>> collectingOrEmpty(final Collector<? super T, A, R> collector) throws IllegalArgumentException {
         N.checkArgNotNull(collector, cs.collector);
 
-        final Supplier<A> downstreamSupplier = collector.supplier();
-        final BiConsumer<A, T> downstreamAccumulator = collector.accumulator();
-        final BinaryOperator<A> downstreamCombiner = collector.combiner();
-        final Function<A, R> downstreamFinisher = collector.finisher();
-
-        // The accumulated-flag must live in the accumulation container, not in the collector:
-        // a collector can be reused, and groupingBy creates one container per group.
-        final Supplier<Pair<A, MutableBoolean>> supplier = () -> Pair.of(downstreamSupplier.get(), MutableBoolean.of(false));
-
-        final BiConsumer<Pair<A, MutableBoolean>, T> newAccumulator = (a, t) -> {
-            downstreamAccumulator.accept(a.left(), t);
-            a.right().setTrue();
-        };
-
-        final BinaryOperator<Pair<A, MutableBoolean>> newCombiner = (a, b) -> Pair.of(downstreamCombiner.apply(a.left(), b.left()),
-                MutableBoolean.of(a.right().isTrue() || b.right().isTrue()));
-
-        final Function<Pair<A, MutableBoolean>, Optional<R>> newFinisher = a -> {
-            if (a.right().isTrue()) {
-                return Optional.of(downstreamFinisher.apply(a.left()));
-            } else {
-                return Optional.empty();
-            }
-        };
-
-        Set<Characteristics> characteristics = collector.characteristics();
-
-        if (characteristics.contains(Characteristics.IDENTITY_FINISH) || characteristics.contains(Characteristics.CONCURRENT)) {
-            characteristics = EnumSet.copyOf(characteristics);
-            characteristics.remove(Characteristics.IDENTITY_FINISH);
-            characteristics.remove(Characteristics.CONCURRENT);
-            characteristics = characteristics.isEmpty() ? N.emptySet() : Collections.unmodifiableSet(characteristics);
-        }
-
-        return create(supplier, newAccumulator, newCombiner, newFinisher, characteristics);
+        return collectingWithPresence(collector, Optional::of, Optional::empty);
     }
 
     /**
@@ -3592,10 +3746,10 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @param defaultForEmpty the default value to return if no elements are collected
      * @return a collector which returns the collected result, or the default value if
      *         no elements were collected
-     * @throws IllegalArgumentException if {@code collector} is {@code null}.
+     * @throws IllegalArgumentException if {@code collector} is {@code null}, or if its supplier, accumulator or combiner is {@code null}.
      */
     @Beta
-    public static <T, A, R> Collector<T, ?, R> collectingOrDefaultIfEmpty(final Collector<T, A, R> collector, final R defaultForEmpty)
+    public static <T, A, R> Collector<T, ?, R> collectingOrDefaultIfEmpty(final Collector<? super T, A, R> collector, final R defaultForEmpty)
             throws IllegalArgumentException {
         return collectingOrElseGetIfEmpty(collector, () -> defaultForEmpty);
     }
@@ -3631,46 +3785,63 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @param defaultForEmpty a supplier for the default value if no elements are collected
      * @return a collector which returns the collected result, or the supplied default value
      *         if no elements were collected
-     * @throws IllegalArgumentException if {@code collector} or {@code defaultForEmpty} is {@code null}.
+     * @throws IllegalArgumentException if {@code collector} or {@code defaultForEmpty} is {@code null}, or if the supplier, accumulator or combiner of {@code collector} is {@code null}.
      */
     @Beta
-    public static <T, A, R> Collector<T, ?, R> collectingOrElseGetIfEmpty(final Collector<T, A, R> collector, final Supplier<? extends R> defaultForEmpty)
-            throws IllegalArgumentException {
+    public static <T, A, R> Collector<T, ?, R> collectingOrElseGetIfEmpty(final Collector<? super T, A, R> collector,
+            final Supplier<? extends R> defaultForEmpty) throws IllegalArgumentException {
         N.checkArgNotNull(collector, cs.collector);
         N.checkArgNotNull(defaultForEmpty, cs.defaultForEmpty);
 
+        return collectingWithPresence(collector, Fn.<R> identity(), defaultForEmpty);
+    }
+
+    /**
+     * The common body of {@link #collectingOrEmpty(Collector)} and {@link #collectingOrElseGetIfEmpty(Collector, Supplier)}:
+     * wraps each accumulation container of {@code collector} with a flag recording whether an element was accumulated
+     * into it, then finishes with {@code presentFinisher} applied to the downstream result, or with {@code absentResult}
+     * when no element was accumulated. {@code IDENTITY_FINISH} and {@code CONCURRENT} are removed from the downstream
+     * characteristics.
+     */
+    private static <T, A, R, RR> Collector<T, ?, RR> collectingWithPresence(final Collector<? super T, A, R> collector,
+            final Function<? super R, ? extends RR> presentFinisher, final Supplier<? extends RR> absentResult) {
         final Supplier<A> downstreamSupplier = collector.supplier();
-        final BiConsumer<A, T> downstreamAccumulator = collector.accumulator();
+        final BiConsumer<A, ? super T> downstreamAccumulator = collector.accumulator();
         final BinaryOperator<A> downstreamCombiner = collector.combiner();
-        final Function<A, R> downstreamFinisher = collector.finisher();
+        checkDownstreamComponents(downstreamSupplier, downstreamAccumulator, downstreamCombiner);
+        Set<Characteristics> characteristics = characteristicsOrEmpty(collector);
+        final Function<A, R> downstreamFinisher = downstreamFinisher(collector, characteristics);
 
         // The accumulated-flag must live in the accumulation container, not in the collector:
         // a collector can be reused, and groupingBy creates one container per group.
-        final Supplier<Pair<A, MutableBoolean>> supplier = () -> Pair.of(downstreamSupplier.get(), MutableBoolean.of(false));
+        final Supplier<PresenceHolder<A>> supplier = () -> new PresenceHolder<>(downstreamSupplier.get());
 
-        final BiConsumer<Pair<A, MutableBoolean>, T> newAccumulator = (a, t) -> {
-            downstreamAccumulator.accept(a.left(), t);
-            a.right().setTrue();
+        final BiConsumer<PresenceHolder<A>, T> newAccumulator = (a, t) -> {
+            downstreamAccumulator.accept(a.value, t);
+            a.present = true;
         };
 
-        final BinaryOperator<Pair<A, MutableBoolean>> newCombiner = (a, b) -> Pair.of(downstreamCombiner.apply(a.left(), b.left()),
-                MutableBoolean.of(a.right().isTrue() || b.right().isTrue()));
+        final BinaryOperator<PresenceHolder<A>> newCombiner = (a, b) -> {
+            a.value = downstreamCombiner.apply(a.value, b.value);
+            if (b.present) {
+                a.present = true;
+            }
+            return a;
+        };
 
-        final Function<Pair<A, MutableBoolean>, R> newFinisher = a -> {
-            if (a.right().isTrue()) {
-                return downstreamFinisher.apply(a.left());
+        final Function<PresenceHolder<A>, RR> newFinisher = a -> {
+            if (a.present) {
+                return presentFinisher.apply(downstreamFinisher.apply(a.value));
             } else {
-                return defaultForEmpty.get();
+                return absentResult.get();
             }
         };
 
-        Set<Characteristics> characteristics = collector.characteristics();
-
         if (characteristics.contains(Characteristics.IDENTITY_FINISH) || characteristics.contains(Characteristics.CONCURRENT)) {
+            // A private copy that create(..) only reads (it builds the collector's own set from it).
             characteristics = EnumSet.copyOf(characteristics);
             characteristics.remove(Characteristics.IDENTITY_FINISH);
             characteristics.remove(Characteristics.CONCURRENT);
-            characteristics = characteristics.isEmpty() ? N.emptySet() : Collections.unmodifiableSet(characteristics);
         }
 
         return create(supplier, newAccumulator, newCombiner, newFinisher, characteristics);
@@ -3706,10 +3877,10 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @param collector the downstream collector
      * @return a collector which returns the collected result, or throws if no elements
      *         were collected
-     * @throws IllegalArgumentException if {@code collector} is {@code null}.
+     * @throws IllegalArgumentException if {@code collector} is {@code null}, or if its supplier, accumulator or combiner is {@code null}.
      */
     @Beta
-    public static <T, A, R> Collector<T, ?, R> collectingOrElseThrowIfEmpty(final Collector<T, A, R> collector) throws IllegalArgumentException {
+    public static <T, A, R> Collector<T, ?, R> collectingOrElseThrowIfEmpty(final Collector<? super T, A, R> collector) throws IllegalArgumentException {
         return collectingOrElseGetIfEmpty(collector, () -> {
             throw noSuchElementExceptionSupplier.get();
         });
@@ -3746,10 +3917,10 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @param exceptionSupplier supplier for the exception to throw if no elements are collected
      * @return a collector which returns the collected result, or throws if no elements
      *         were collected
-     * @throws IllegalArgumentException if {@code collector} or {@code exceptionSupplier} is {@code null}.
+     * @throws IllegalArgumentException if {@code collector} or {@code exceptionSupplier} is {@code null}, or if the supplier, accumulator or combiner of {@code collector} is {@code null}.
      */
     @Beta
-    public static <T, A, R> Collector<T, ?, R> collectingOrElseThrowIfEmpty(final Collector<T, A, R> collector,
+    public static <T, A, R> Collector<T, ?, R> collectingOrElseThrowIfEmpty(final Collector<? super T, A, R> collector,
             final Supplier<? extends RuntimeException> exceptionSupplier) throws IllegalArgumentException {
         N.checkArgNotNull(collector, cs.collector);
         N.checkArgNotNull(exceptionSupplier, cs.exceptionSupplier);
@@ -3766,7 +3937,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * <p>This collector maintains the first occurrence of each distinct key. Elements
      * are considered distinct if their extracted keys are equal according to
      * {@code Object.equals()}. For ordered streams, the first element with each distinct
-     * key is preserved.</p>
+     * key is preserved. Array keys therefore use identity equality, unlike the deep array
+     * equality of abacus {@link Stream#distinctBy(Function)}.</p>
      *
      * <p>This operation is equivalent to mapping elements to their keys, deduplicating,
      * then collecting the corresponding elements to a list, but is implemented as a
@@ -3788,7 +3960,31 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
     public static <T> Collector<T, ?, List<T>> distinctByToList(final Function<? super T, ?> keyMapper) throws IllegalArgumentException {
         N.checkArgNotNull(keyMapper, cs.keyMapper);
 
-        return distinctByToCollection(keyMapper, Suppliers.ofList());
+        final Supplier<Map<Object, Object>> mapSupplier = Suppliers.ofLinkedHashMap();
+
+        // Store NONE for null elements so putIfAbsent distinguishes a stored null element from an absent key in a single lookup.
+        final BiConsumer<Map<Object, Object>, T> accumulator = (map, t) -> map.putIfAbsent(keyMapper.apply(t), t == null ? NONE : t);
+
+        final BinaryOperator<Map<Object, Object>> combiner = (a, b) -> {
+            for (final Map.Entry<Object, Object> entry : b.entrySet()) {
+                a.putIfAbsent(entry.getKey(), entry.getValue());
+            }
+
+            return a;
+        };
+
+        @SuppressWarnings("unchecked")
+        final Function<Map<Object, Object>, List<T>> finisher = map -> {
+            final List<T> result = new ArrayList<>(map.size());
+
+            for (final Object v : map.values()) {
+                result.add(v == NONE ? null : (T) v);
+            }
+
+            return result;
+        };
+
+        return create(mapSupplier, accumulator, combiner, finisher, CH_NOID);
     }
 
     /**
@@ -3797,7 +3993,9 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      *
      * <p>This collector maintains the first occurrence of each distinct key. Elements
      * are added to the supplied collection type. The collector uses a {@code LinkedHashMap}
-     * internally to maintain insertion order while checking for duplicates.</p>
+     * internally to maintain insertion order while checking for duplicates, so keys are compared
+     * with {@code Object.equals()}: array keys use identity equality, unlike the deep array
+     * equality of abacus {@link Stream#distinctBy(Function)}.</p>
      *
      * <p>For ordered streams, the first occurrence for each key is passed to the supplied
      * collection in encounter order. The final iteration order and any additional duplicate
@@ -3813,6 +4011,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      *         TreeSet::new));
      * }</pre>
      *
+     * <p>During reduction, the returned collector's finisher throws {@link NullPointerException} if {@code supplier} returns {@code null}, also for an empty stream.</p>
+     *
      * @param <T> the type of the input elements
      * @param <C> the type of the resulting collection
      * @param keyMapper a function which classifies input elements
@@ -3826,35 +4026,32 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
         N.checkArgNotNull(keyMapper, cs.keyMapper);
         N.checkArgNotNull(supplier, cs.supplier);
 
-        final Supplier<Map<Object, T>> mappSupplier = Suppliers.ofLinkedHashMap();
+        final Supplier<Map<Object, Object>> mapSupplier = Suppliers.ofLinkedHashMap();
 
-        final BiConsumer<Map<Object, T>, T> accumulator = (map, t) -> {
-            final Object key = keyMapper.apply(t);
+        final BiConsumer<Map<Object, Object>, T> accumulator = (map, t) -> map.putIfAbsent(keyMapper.apply(t), t == null ? NONE : t);
 
-            if (!map.containsKey(key)) {
-                map.put(key, t);
-            }
-        };
-
-        final BinaryOperator<Map<Object, T>> combiner = (a, b) -> {
-            for (final Map.Entry<Object, T> entry : b.entrySet()) {
-                if (!a.containsKey(entry.getKey())) {
-                    a.put(entry.getKey(), entry.getValue());
-                }
+        final BinaryOperator<Map<Object, Object>> combiner = (a, b) -> {
+            for (final Map.Entry<Object, Object> entry : b.entrySet()) {
+                a.putIfAbsent(entry.getKey(), entry.getValue());
             }
 
             return a;
         };
 
-        final Function<Map<Object, T>, C> finisher = map -> {
-            final C c = supplier.get();
-            c.addAll(map.values());
+        @SuppressWarnings("unchecked")
+        final Function<Map<Object, Object>, C> finisher = map -> {
+            final C c = N.requireNonNull(supplier.get(), "supplier returned null");
+
+            for (final Object v : map.values()) {
+                c.add(v == NONE ? null : (T) v);
+            }
+
             return c;
         };
 
         // Keeps the FIRST occurrence per key in encounter order (LinkedHashMap + left-preserving
         // combiner) — must NOT be UNORDERED, matching the documented first-occurrence contract.
-        return create(mappSupplier, accumulator, combiner, finisher, CH_NOID);
+        return create(mapSupplier, accumulator, combiner, finisher, CH_NOID);
     }
 
     /**
@@ -4031,6 +4228,10 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * If the stream is empty, it returns the specified default value instead of
      * an empty {@code Optional}. This is useful when you always need a value.</p>
      *
+     * <p>The returned collector handles {@code null} values by placing them last in the
+     * ordering (nulls are considered greater than {@code non-null} values), so a stream holding only {@code null}
+     * elements gives {@code null}: {@code defaultForEmpty} is returned only for an empty stream.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Find minimum with default
@@ -4088,7 +4289,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * with an empty {@code Optional}. The elements must be {@code Comparable}.</p>
      *
      * <p>The returned collector handles {@code null} values by placing them last in the
-     * ordering (nulls are considered greater than {@code non-null} values).</p>
+     * ordering (nulls are considered greater than {@code non-null} values), so a stream holding only {@code null}
+     * elements gives {@code null}: {@code supplierForEmpty} is called only for an empty stream.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4157,7 +4359,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * an exceptional condition. The elements must be {@code Comparable}.</p>
      *
      * <p>The returned collector handles {@code null} values by placing them last in the
-     * ordering (nulls are considered greater than {@code non-null} values).</p>
+     * ordering (nulls are considered greater than {@code non-null} values), so a stream holding only {@code null}
+     * elements gives {@code null}: the exception is thrown only for an empty stream.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4222,6 +4425,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      *         () -> new IllegalStateException("No people found")));
      * }</pre>
      *
+     * <p>During reduction, the returned collector throws the exception provided by {@code exceptionSupplier} if no elements are present. If {@code exceptionSupplier} returns {@code null}, throwing it causes {@link NullPointerException}.</p>
+     *
      * @param <T> the type of input elements
      * @param comparator a {@code Comparator} for comparing elements
      * @param exceptionSupplier a supplier providing the exception to throw if no elements are present
@@ -4238,7 +4443,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
         return reducingOrElseThrow(op, exceptionSupplier);
     }
 
-    private static final Supplier<NoSuchElementException> noSuchElementExceptionSupplier = NoSuchElementException::new;
+    private static final Supplier<NoSuchElementException> noSuchElementExceptionSupplier = () -> new NoSuchElementException(ERROR_MSG_FOR_NO_SUCH_EX);
 
     /**
      * Returns a {@code Collector} that finds the minimum element by extracting a
@@ -4255,10 +4460,12 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * causes a {@link NullPointerException} during collection. A non-null element whose
      * extracted key is {@code null} can still be returned.</p>
      *
-     * <p>{@code keyMapper} is applied to <i>every</i> element, {@code null} ones included, so it must
-     * tolerate {@code null} whenever the stream may contain one. {@code minBy(Person::getAge)} over a
-     * stream holding a {@code null} element throws a {@link NullPointerException} from the extractor
-     * itself, even when that {@code null} element is not the minimum.</p>
+     * <p>{@code keyMapper} is applied exactly once to each element of a stream with two or more elements (the
+     * key of the first element is extracted when the second one arrives, and the key of the current minimum is
+     * kept, not re-extracted for every comparison); a single-element stream does not invoke {@code keyMapper}.
+     * It must therefore tolerate {@code null} whenever a stream of two or more elements may contain one.
+     * {@code minBy(Person::getAge)} over a multi-element stream holding a {@code null} element throws a
+     * {@link NullPointerException} from the extractor itself, even when that {@code null} element is not the minimum.</p>
      *
      * <p><b>Note:</b> the argument is a sort-<i>key extractor</i> ({@link Function}), not a
      * {@link java.util.Comparator}. This differs from {@link java.util.stream.Collectors#minBy(java.util.Comparator)},
@@ -4281,7 +4488,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
     public static <T> Collector<T, ?, Optional<T>> minBy(final Function<? super T, ? extends Comparable> keyMapper) throws IllegalArgumentException {
         N.checkArgNotNull(keyMapper, cs.keyMapper);
 
-        return min(Comparators.nullsLastBy(keyMapper));
+        return keyedExtreme(keyMapper, false, KeyedExtremeHolder::toOptional);
     }
 
     /**
@@ -4313,7 +4520,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
         N.checkArgNotNull(keyMapper, cs.keyMapper);
         N.checkArgNotNull(supplierForEmpty, cs.supplierForEmpty);
 
-        return minOrElseGet(Comparators.nullsLastBy(keyMapper), supplierForEmpty);
+        return keyedExtreme(keyMapper, false, h -> h.present ? h.value : supplierForEmpty.get());
     }
 
     /**
@@ -4340,7 +4547,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
     public static <T> Collector<T, ?, T> minByOrElseThrow(final Function<? super T, ? extends Comparable> keyMapper) throws IllegalArgumentException {
         N.checkArgNotNull(keyMapper, cs.keyMapper);
 
-        return minOrElseThrow(Comparators.nullsLastBy(keyMapper));
+        return minByOrElseThrow(keyMapper, noSuchElementExceptionSupplier);
     }
 
     /**
@@ -4360,6 +4567,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      *         () -> new ProductNotFoundException("No products available")));
      * }</pre>
      *
+     * <p>During reduction, the returned collector throws the exception provided by {@code exceptionSupplier} if no elements are present. If {@code exceptionSupplier} returns {@code null}, throwing it causes {@link NullPointerException}.</p>
+     *
      * @param <T> the type of input elements
      * @param keyMapper a function extracting a {@code Comparable} key from each element
      * @param exceptionSupplier a supplier providing the exception to throw if no elements are present
@@ -4372,7 +4581,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
         N.checkArgNotNull(keyMapper, cs.keyMapper);
         N.checkArgNotNull(exceptionSupplier, cs.exceptionSupplier);
 
-        return minOrElseThrow(Comparators.nullsLastBy(keyMapper), exceptionSupplier);
+        return keyedExtreme(keyMapper, false, h -> h.valueOrElseThrow(exceptionSupplier));
     }
 
     /**
@@ -4440,6 +4649,10 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * <p>This collector is a convenience method that provides a default value
      * directly instead of using a supplier.</p>
      *
+     * <p>The returned collector handles {@code null} values by placing them first in the
+     * ordering (nulls are considered less than {@code non-null} values), so a stream holding only {@code null}
+     * elements gives {@code null}: {@code defaultForEmpty} is returned only for an empty stream.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Find maximum with default value
@@ -4499,7 +4712,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * with an empty {@code Optional}. The elements must be {@code Comparable}.</p>
      *
      * <p>The returned collector handles {@code null} values by placing them first in the
-     * ordering (nulls are considered less than {@code non-null} values).</p>
+     * ordering (nulls are considered less than {@code non-null} values), so a stream holding only {@code null}
+     * elements gives {@code null}: {@code supplierForEmpty} is called only for an empty stream.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4562,7 +4776,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * an exceptional condition. The elements must be {@code Comparable}.</p>
      *
      * <p>The returned collector handles {@code null} values by placing them first in the
-     * ordering (nulls are considered less than {@code non-null} values).</p>
+     * ordering (nulls are considered less than {@code non-null} values), so a stream holding only {@code null}
+     * elements gives {@code null}: the exception is thrown only for an empty stream.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4627,6 +4842,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      *         () -> new ProductNotFoundException("No products found")));
      * }</pre>
      *
+     * <p>During reduction, the returned collector throws the exception provided by {@code exceptionSupplier} if no elements are present. If {@code exceptionSupplier} returns {@code null}, throwing it causes {@link NullPointerException}.</p>
+     *
      * @param <T> the type of input elements
      * @param comparator a {@code Comparator} for comparing elements
      * @param exceptionSupplier a supplier providing the exception to throw if no elements are present
@@ -4658,10 +4875,12 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * causes a {@link NullPointerException} during collection. A non-null element whose
      * extracted key is {@code null} can still be returned.</p>
      *
-     * <p>{@code keyMapper} is applied to <i>every</i> element, {@code null} ones included, so it must
-     * tolerate {@code null} whenever the stream may contain one. {@code maxBy(Person::getAge)} over a
-     * stream holding a {@code null} element throws a {@link NullPointerException} from the extractor
-     * itself, even when that {@code null} element is not the maximum.</p>
+     * <p>{@code keyMapper} is applied exactly once to each element of a stream with two or more elements (the
+     * key of the first element is extracted when the second one arrives, and the key of the current maximum is
+     * kept, not re-extracted for every comparison); a single-element stream does not invoke {@code keyMapper}.
+     * It must therefore tolerate {@code null} whenever a stream of two or more elements may contain one.
+     * {@code maxBy(Person::getAge)} over a multi-element stream holding a {@code null} element throws a
+     * {@link NullPointerException} from the extractor itself, even when that {@code null} element is not the maximum.</p>
      *
      * <p><b>Note:</b> the argument is a sort-<i>key extractor</i> ({@link Function}), not a
      * {@link java.util.Comparator}. This differs from {@link java.util.stream.Collectors#maxBy(java.util.Comparator)},
@@ -4684,7 +4903,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
     public static <T> Collector<T, ?, Optional<T>> maxBy(final Function<? super T, ? extends Comparable> keyMapper) throws IllegalArgumentException {
         N.checkArgNotNull(keyMapper, cs.keyMapper);
 
-        return max(Comparators.nullsFirstBy(keyMapper));
+        return keyedExtreme(keyMapper, true, KeyedExtremeHolder::toOptional);
     }
 
     /**
@@ -4716,7 +4935,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
         N.checkArgNotNull(keyMapper, cs.keyMapper);
         N.checkArgNotNull(supplierForEmpty, cs.supplierForEmpty);
 
-        return maxOrElseGet(Comparators.nullsFirstBy(keyMapper), supplierForEmpty);
+        return keyedExtreme(keyMapper, true, h -> h.present ? h.value : supplierForEmpty.get());
     }
 
     /**
@@ -4743,7 +4962,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
     public static <T> Collector<T, ?, T> maxByOrElseThrow(final Function<? super T, ? extends Comparable> keyMapper) throws IllegalArgumentException {
         N.checkArgNotNull(keyMapper, cs.keyMapper);
 
-        return maxOrElseThrow(Comparators.nullsFirstBy(keyMapper));
+        return maxByOrElseThrow(keyMapper, noSuchElementExceptionSupplier);
     }
 
     /**
@@ -4763,6 +4982,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      *         () -> new ProductNotFoundException("No products available")));
      * }</pre>
      *
+     * <p>During reduction, the returned collector throws the exception provided by {@code exceptionSupplier} if no elements are present. If {@code exceptionSupplier} returns {@code null}, throwing it causes {@link NullPointerException}.</p>
+     *
      * @param <T> the type of input elements
      * @param keyMapper a function extracting a {@code Comparable} key from each element
      * @param exceptionSupplier a supplier providing the exception to throw if no elements are present
@@ -4775,16 +4996,117 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
         N.checkArgNotNull(keyMapper, cs.keyMapper);
         N.checkArgNotNull(exceptionSupplier, cs.exceptionSupplier);
 
-        return maxOrElseThrow(Comparators.nullsFirstBy(keyMapper), exceptionSupplier);
+        return keyedExtreme(keyMapper, true, h -> h.valueOrElseThrow(exceptionSupplier));
     }
 
     /**
-     * It's copied from StreamEx: <a href="https://github.com/amaembo/streamex">StreamEx</a> under Apache License v2 and may be modified.
-     * <br />
-     *
+     * The common implementation of the {@code minBy}/{@code maxBy} families: the same comparisons, in the same argument
+     * order and with the same first-encountered tie-breaking, as {@code min(Comparators.nullsLastBy(keyMapper))} and
+     * {@code max(Comparators.nullsFirstBy(keyMapper))}, which they replace.
+     */
+    @SuppressWarnings("rawtypes")
+    private static <T, R> Collector<T, ?, R> keyedExtreme(final Function<? super T, ? extends Comparable> keyMapper, final boolean max,
+            final Function<KeyedExtremeHolder<T>, R> finisher) {
+        final Supplier<KeyedExtremeHolder<T>> supplier = () -> new KeyedExtremeHolder<>(keyMapper, max);
+
+        // must NOT be UNORDERED: first-encountered tie-breaking (as reducing(BinaryOperator), CH_NOID).
+        return create(supplier, KeyedExtremeHolder::accept, KeyedExtremeHolder::combine, finisher, CH_NOID);
+    }
+
+    /**
+     * Accumulation container of {@link #keyedExtreme(Function, boolean, Function)}: the extreme element seen so far and
+     * its key.
+     */
+    @SuppressWarnings("rawtypes")
+    private static final class KeyedExtremeHolder<T> {
+        /** The key order of {@link Comparators#nullsFirstBy(Function)} (maxBy). */
+        @SuppressWarnings("unchecked")
+        private static final Comparator<Comparable> NULLS_FIRST_KEY_ORDER = Comparators.<Comparable> nullsFirst();
+
+        /** The key order of {@link Comparators#nullsLastBy(Function)} (minBy). */
+        @SuppressWarnings("unchecked")
+        private static final Comparator<Comparable> NULLS_LAST_KEY_ORDER = Comparators.<Comparable> nullsLast();
+
+        private final Function<? super T, ? extends Comparable> keyMapper;
+        private final Comparator<Comparable> keyComparator;
+        private final boolean max;
+        private T value;
+        private Comparable key;
+        private boolean keyed;
+        private boolean present;
+
+        KeyedExtremeHolder(final Function<? super T, ? extends Comparable> keyMapper, final boolean max) {
+            this.keyMapper = keyMapper;
+            this.keyComparator = max ? NULLS_FIRST_KEY_ORDER : NULLS_LAST_KEY_ORDER;
+            this.max = max;
+        }
+
+        void accept(final T t) {
+            if (!present) {
+                // deep review 2026-11-27 G07: the first element's key is extracted only when a second element arrives, so
+                // a single-element stream never invokes keyMapper (as with the comparator form). The kept key of the
+                // current extreme replaces the two extractions per comparison of nullsLastBy/nullsFirstBy.
+                value = t;
+                present = true;
+                return;
+            }
+
+            final Comparable currentKey = key(); // extracted before the new key: the comparator form's order
+            final Comparable newKey = keyMapper.apply(t);
+
+            if (isReplacedBy(currentKey, newKey)) {
+                value = t;
+                key = newKey;
+            }
+        }
+
+        KeyedExtremeHolder<T> combine(final KeyedExtremeHolder<T> other) {
+            if (!other.present) {
+                return this;
+            } else if (!present) {
+                return other;
+            }
+
+            // Keep this (the earlier) value on ties.
+            return isReplacedBy(key(), other.key()) ? other : this;
+        }
+
+        private boolean isReplacedBy(final Comparable currentKey, final Comparable newKey) {
+            final int cmp = keyComparator.compare(currentKey, newKey);
+
+            return max ? cmp < 0 : cmp > 0;
+        }
+
+        private Comparable key() {
+            if (!keyed) {
+                key = keyMapper.apply(value);
+                keyed = true;
+            }
+
+            return key;
+        }
+
+        Optional<T> toOptional() {
+            return present ? Optional.of(value) : Optional.empty();
+        }
+
+        T valueOrElseThrow(final Supplier<? extends RuntimeException> exceptionSupplier) {
+            if (present) {
+                return value;
+            }
+
+            throw exceptionSupplier.get();
+        }
+    }
+
+    /**
      * Returns a {@code Collector} which finds all the elements which are equal
      * to each other and smaller than any other element according to the natural
-     * order. The found elements are collected to {@link List}.
+     * order. The found elements are collected to {@link List}. {@code null} elements
+     * are placed last in the ordering (so {@code null} elements are returned only when
+     * all stream elements are {@code null}).
+     *
+     * <p>Copied from <a href="https://github.com/amaembo/streamex">StreamEx</a> under Apache License v2 and may be modified.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4810,13 +5132,12 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
     }
 
     /**
-     * It's copied from StreamEx: <a href="https://github.com/amaembo/streamex">StreamEx</a> under Apache License v2 and may be modified.
-     * <br />
-     *
      * Returns a {@code Collector} which finds all the elements which are equal
      * to each other and smaller than any other element according to the
      * specified {@link Comparator}. The found elements are collected to
      * {@link List}.
+     *
+     * <p>Copied from <a href="https://github.com/amaembo/streamex">StreamEx</a> under Apache License v2 and may be modified.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4852,7 +5173,9 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * <p>This collector is useful when you want to find all minimal elements but
      * limit the result size for memory efficiency.</p>
      *
-     * <p>Comparator-equal elements are retained in encounter order. Consequently, the returned
+     * <p>Comparator-equal elements are retained in encounter order: when there are more than {@code atMostSize}
+     * minimal elements, the first {@code atMostSize} of them are collected (an {@code atMostSize} of {@code 0}
+     * always gives an empty list). Consequently, the returned
      * collector does not have the {@link Characteristics#UNORDERED UNORDERED} characteristic.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -4876,13 +5199,12 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
     }
 
     /**
-     * It's copied from StreamEx: <a href="https://github.com/amaembo/streamex">StreamEx</a> under Apache License v2 and may be modified.
-     * <br />
-     *
      * Returns a {@code Collector} which finds all the elements which are equal
      * to each other and smaller than any other element according to the natural
      * order. The found elements are reduced using the specified downstream
-     * {@code Collector}.
+     * {@code Collector}. {@code null} elements are placed last in the ordering.
+     *
+     * <p>Copied from <a href="https://github.com/amaembo/streamex">StreamEx</a> under Apache License v2 and may be modified.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4902,24 +5224,22 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @param downstream a {@code Collector} implementing the downstream
      *        reduction
      * @return a {@code Collector} which finds all the minimal elements.
-     * @throws IllegalArgumentException if {@code downstream} is {@code null}
+     * @throws IllegalArgumentException if {@code downstream} is {@code null}, or if the supplier, accumulator or combiner of {@code downstream} is {@code null}.
      * @see #minAll(Comparator, Collector)
      * @see #minAll(Comparator)
      * @see #minAll()
      */
-    @SuppressWarnings("rawtypes")
-    public static <T extends Comparable, R> Collector<T, ?, R> minAll(final Collector<? super T, ?, R> downstream) throws IllegalArgumentException {
-        return minAll(Comparators.<T> nullsLast((a, b) -> a.compareTo(b)), downstream);
+    public static <T extends Comparable<? super T>, R> Collector<T, ?, R> minAll(final Collector<? super T, ?, R> downstream) throws IllegalArgumentException {
+        return minAll(Comparators.<T> nullsLast(), downstream);
     }
 
     /**
-     * It's copied from StreamEx: <a href="https://github.com/amaembo/streamex">StreamEx</a> under Apache License v2 and may be modified.
-     * <br />
-     *
      * Returns a {@code Collector} which finds all the elements which are equal
      * to each other and smaller than any other element according to the
      * specified {@link Comparator}. The found elements are reduced using the
      * specified downstream {@code Collector}.
+     *
+     * <p>Copied from <a href="https://github.com/amaembo/streamex">StreamEx</a> under Apache License v2 and may be modified.</p>
      *
      * <p>The returned collector is unordered only when the downstream collector is unordered;
      * otherwise comparator-equal elements retain the downstream collector's encounter-order requirements.</p>
@@ -4949,7 +5269,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @param downstream a {@code Collector} implementing the downstream
      *        reduction
      * @return a {@code Collector} which finds all the minimal elements.
-     * @throws IllegalArgumentException if {@code comparator} or {@code downstream} is {@code null}.
+     * @throws IllegalArgumentException if {@code comparator} or {@code downstream} is {@code null}, or if the supplier, accumulator or combiner of {@code downstream} is {@code null}.
      * @see #minAll(Comparator)
      * @see #minAll(Collector)
      * @see #minAll()
@@ -4965,7 +5285,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * Returns a {@code Collector} which finds all the elements which are equal
      * to each other and smaller than any other element according to the natural
      * order, returning an {@code Optional} containing the minimum element and the
-     * result of the downstream collector.
+     * result of the downstream collector. {@code null} elements are placed last in the ordering.
      *
      * <p>This collector is useful when you need both the minimum element and
      * some aggregation of all minimum elements.</p>
@@ -4975,18 +5295,17 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * // Find minimum value and count of occurrences
      * Optional<Pair<Integer, Long>> result = Stream.of(1, 3, 1, 5, 1)
      *     .collect(Collectors.minAllWith(Collectors.counting()));
-     * // returns Optional[Pair(1, 3)]
+     * // returns Optional[(1, 3)]
      * }</pre>
      *
      * @param <T> the type of the input elements
      * @param <R> the result type of the downstream reduction
      * @param downstream a {@code Collector} implementing the downstream reduction
      * @return a {@code Collector} which finds the minimum element and applies downstream
-     * @throws IllegalArgumentException if {@code downstream} is {@code null}
+     * @throws IllegalArgumentException if {@code downstream} is {@code null}, or if the supplier, accumulator or combiner of {@code downstream} is {@code null}.
      */
     @Beta
-    @SuppressWarnings("rawtypes")
-    public static <T extends Comparable, R> Collector<T, ?, Optional<Pair<T, R>>> minAllWith(final Collector<? super T, ?, R> downstream)
+    public static <T extends Comparable<? super T>, R> Collector<T, ?, Optional<Pair<T, R>>> minAllWith(final Collector<? super T, ?, R> downstream)
             throws IllegalArgumentException {
         return minAllWith(Comparators.<T> nullsLast(), downstream);
     }
@@ -5007,7 +5326,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      *     .collect(Collectors.minAllWith(
      *         Comparator.comparingInt(String::length),
      *         Collectors.joining(",")));
-     * // returns Optional[Pair("a", "a,a")]
+     * // returns Optional[(a, a,a)]
      * }</pre>
      *
      * @param <T> the type of the input elements
@@ -5015,7 +5334,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @param comparator a {@code Comparator} to compare the elements
      * @param downstream a {@code Collector} implementing the downstream reduction
      * @return a {@code Collector} which finds the minimum element and applies downstream
-     * @throws IllegalArgumentException if {@code comparator} or {@code downstream} is {@code null}.
+     * @throws IllegalArgumentException if {@code comparator} or {@code downstream} is {@code null}, or if the supplier, accumulator or combiner of {@code downstream} is {@code null}.
      */
     @Beta
     public static <T, R> Collector<T, ?, Optional<Pair<T, R>>> minAllWith(final Comparator<? super T> comparator, final Collector<? super T, ?, R> downstream)
@@ -5038,6 +5357,10 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * Consequently, the returned collector does not have the
      * {@link Characteristics#UNORDERED UNORDERED} characteristic.</p>
      *
+     * <p>Whenever a strictly smaller element is encountered, a fresh downstream accumulation
+     * container is obtained from the downstream supplier. This permits downstream collectors
+     * whose accumulation state cannot be reset by clearing collection or map elements.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Find minimum and format result
@@ -5057,23 +5380,24 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @param downstream a {@code Collector} implementing the downstream reduction
      * @param finisher a function to apply to the final result
      * @return a {@code Collector} which finds the minimum and transforms the result
-     * @throws IllegalArgumentException if {@code comparator}, {@code downstream}, or {@code finisher} is {@code null}.
+     * @throws IllegalArgumentException if {@code comparator}, {@code downstream}, or {@code finisher} is {@code null}, or if the supplier, accumulator or combiner of {@code downstream} is {@code null}.
      */
     @Beta
     public static <T, R, RR> Collector<T, ?, RR> minAllWith(final Comparator<? super T> comparator, final Collector<? super T, ?, R> downstream,
-            final Function<Optional<Pair<T, R>>, RR> finisher) throws IllegalArgumentException {
+            final Function<? super Optional<Pair<T, R>>, ? extends RR> finisher) throws IllegalArgumentException {
         N.checkArgNotNull(comparator, cs.comparator);
 
         return maxAllWith(Comparators.reverseOrder(comparator), downstream, finisher);
     }
 
     /**
-     * It's copied from StreamEx: <a href="https://github.com/amaembo/streamex">StreamEx</a> under Apache License v2 and may be modified.
-     * <br />
-     *
      * Returns a {@code Collector} which finds all the elements which are equal
      * to each other and bigger than any other element according to the natural
-     * order. The found elements are collected to {@link List}.
+     * order. The found elements are collected to {@link List}. {@code null} elements
+     * are placed first in the ordering (so {@code null} elements are returned only when
+     * all stream elements are {@code null}).
+     *
+     * <p>Copied from <a href="https://github.com/amaembo/streamex">StreamEx</a> under Apache License v2 and may be modified.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5099,13 +5423,12 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
     }
 
     /**
-     * It's copied from StreamEx: <a href="https://github.com/amaembo/streamex">StreamEx</a> under Apache License v2 and may be modified.
-     * <br />
-     *
      * Returns a {@code Collector} which finds all the elements which are equal
      * to each other and bigger than any other element according to the
      * specified {@link Comparator}. The found elements are collected to
      * {@link List}.
+     *
+     * <p>Copied from <a href="https://github.com/amaembo/streamex">StreamEx</a> under Apache License v2 and may be modified.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5141,7 +5464,9 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * <p>This collector is useful when you want to find all maximal elements but
      * limit the result size for memory efficiency.</p>
      *
-     * <p>Comparator-equal elements are retained in encounter order. Consequently, the returned
+     * <p>Comparator-equal elements are retained in encounter order: when there are more than {@code atMostSize}
+     * maximal elements, the first {@code atMostSize} of them are collected (an {@code atMostSize} of {@code 0}
+     * always gives an empty list). Consequently, the returned
      * collector does not have the {@link Characteristics#UNORDERED UNORDERED} characteristic.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -5227,13 +5552,12 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
     }
 
     /**
-     * It's copied from StreamEx: <a href="https://github.com/amaembo/streamex">StreamEx</a> under Apache License v2 and may be modified.
-     * <br />
-     *
      * Returns a {@code Collector} which finds all the elements which are equal
      * to each other and bigger than any other element according to the natural
      * order. The found elements are reduced using the specified downstream
-     * {@code Collector}.
+     * {@code Collector}. {@code null} elements are placed first in the ordering.
+     *
+     * <p>Copied from <a href="https://github.com/amaembo/streamex">StreamEx</a> under Apache License v2 and may be modified.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5253,24 +5577,22 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @param downstream a {@code Collector} implementing the downstream
      *        reduction
      * @return a {@code Collector} which finds all the maximal elements.
-     * @throws IllegalArgumentException if {@code downstream} is {@code null}
+     * @throws IllegalArgumentException if {@code downstream} is {@code null}, or if the supplier, accumulator or combiner of {@code downstream} is {@code null}.
      * @see #maxAll(Comparator, Collector)
      * @see #maxAll(Comparator)
      * @see #maxAll()
      */
-    @SuppressWarnings("rawtypes")
-    public static <T extends Comparable, R> Collector<T, ?, R> maxAll(final Collector<? super T, ?, R> downstream) throws IllegalArgumentException {
+    public static <T extends Comparable<? super T>, R> Collector<T, ?, R> maxAll(final Collector<? super T, ?, R> downstream) throws IllegalArgumentException {
         return maxAll(Comparators.<T> nullsFirst(), downstream);
     }
 
     /**
-     * It's copied from StreamEx: <a href="https://github.com/amaembo/streamex">StreamEx</a> under Apache License v2 and may be modified.
-     * <br />
-     *
      * Returns a {@code Collector} which finds all the elements which are equal
      * to each other and bigger than any other element according to the
      * specified {@link Comparator}. The found elements are reduced using the
      * specified downstream {@code Collector}.
+     *
+     * <p>Copied from <a href="https://github.com/amaembo/streamex">StreamEx</a> under Apache License v2 and may be modified.</p>
      *
      * <p>The returned collector is unordered only when the downstream collector is unordered;
      * otherwise comparator-equal elements retain the downstream collector's encounter-order requirements.</p>
@@ -5300,7 +5622,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @param downstream a {@code Collector} implementing the downstream
      *        reduction
      * @return a {@code Collector} which finds all the maximal elements.
-     * @throws IllegalArgumentException if {@code comparator} or {@code downstream} is {@code null}.
+     * @throws IllegalArgumentException if {@code comparator} or {@code downstream} is {@code null}, or if the supplier, accumulator or combiner of {@code downstream} is {@code null}.
      * @see #maxAll(Comparator)
      * @see #maxAll(Collector)
      * @see #maxAll()
@@ -5310,10 +5632,12 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
         N.checkArgNotNull(comparator, cs.comparator);
         N.checkArgNotNull(downstream, cs.downstream);
 
+        final Set<Characteristics> downstreamCharacteristics = characteristicsOrEmpty(downstream);
         final Supplier<Object> downstreamSupplier = (Supplier<Object>) downstream.supplier();
         final BiConsumer<Object, ? super T> downstreamAccumulator = (BiConsumer<Object, ? super T>) downstream.accumulator();
         final BinaryOperator<Object> downstreamCombiner = (BinaryOperator<Object>) downstream.combiner();
-        final Function<Object, R> downstreamFinisher = (Function<Object, R>) downstream.finisher();
+        checkDownstreamComponents(downstreamSupplier, downstreamAccumulator, downstreamCombiner);
+        final Function<Object, R> downstreamFinisher = downstreamFinisher((Collector<? super T, Object, R>) downstream, downstreamCharacteristics);
         final Supplier<Pair<T, Object>> supplier = () -> Pair.of((T) none(), downstreamSupplier.get());
 
         final BiConsumer<Pair<T, Object>, T> accumulator = (a, t) -> {
@@ -5360,7 +5684,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
 
         // Selecting the maximum is order-insensitive, but accumulating comparator-equal
         // elements is only unordered when the downstream collector is unordered.
-        final Characteristics[] characteristics = downstream.characteristics().contains(Characteristics.UNORDERED) ? CH_UNORDERED_NOID : CH_NOID;
+        final Characteristics[] characteristics = downstreamCharacteristics.contains(Characteristics.UNORDERED) ? CH_UNORDERED_NOID : CH_NOID;
         return create(supplier, accumulator, combiner, finisher, characteristics);
     }
 
@@ -5368,7 +5692,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * Returns a {@code Collector} which finds all the elements which are equal
      * to each other and bigger than any other element according to the natural
      * order, returning an {@code Optional} containing the maximum element and the
-     * result of the downstream collector.
+     * result of the downstream collector. {@code null} elements are placed first in the ordering.
      *
      * <p>This collector is useful when you need both the maximum element and
      * some aggregation of all maximum elements.</p>
@@ -5378,20 +5702,19 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * // Find maximum value and sum of all maximums
      * Optional<Pair<Integer, Integer>> result = Stream.of(5, 3, 5, 1, 5)
      *     .collect(Collectors.maxAllWith(Collectors.summingInt(i -> i)));
-     * // returns Optional[Pair(5, 15)]
+     * // returns Optional[(5, 15)]
      * }</pre>
      *
      * @param <T> the type of the input elements
      * @param <R> the result type of the downstream reduction
      * @param downstream a {@code Collector} implementing the downstream reduction
      * @return a {@code Collector} which finds the maximum element and applies downstream
-     * @throws IllegalArgumentException if {@code downstream} is {@code null}
+     * @throws IllegalArgumentException if {@code downstream} is {@code null}, or if the supplier, accumulator or combiner of {@code downstream} is {@code null}.
      */
     @Beta
-    @SuppressWarnings("rawtypes")
-    public static <T extends Comparable, R> Collector<T, ?, Optional<Pair<T, R>>> maxAllWith(final Collector<? super T, ?, R> downstream)
+    public static <T extends Comparable<? super T>, R> Collector<T, ?, Optional<Pair<T, R>>> maxAllWith(final Collector<? super T, ?, R> downstream)
             throws IllegalArgumentException {
-        return maxAllWith(Comparators.<T> nullsFirst((a, b) -> a.compareTo(b)), downstream);
+        return maxAllWith(Comparators.<T> nullsFirst(), downstream);
     }
 
     /**
@@ -5410,7 +5733,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      *     .collect(Collectors.maxAllWith(
      *         Comparator.comparingInt(String::length),
      *         Collectors.joining("-")));
-     * // returns Optional[Pair("abc", "abc-def")]
+     * // returns Optional[(abc, abc-def)]
      * }</pre>
      *
      * @param <T> the type of the input elements
@@ -5418,7 +5741,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @param comparator a {@code Comparator} to compare the elements
      * @param downstream a {@code Collector} implementing the downstream reduction
      * @return a {@code Collector} which finds the maximum element and applies downstream
-     * @throws IllegalArgumentException if {@code comparator} or {@code downstream} is {@code null}.
+     * @throws IllegalArgumentException if {@code comparator} or {@code downstream} is {@code null}, or if the supplier, accumulator or combiner of {@code downstream} is {@code null}.
      */
     @Beta
     public static <T, R> Collector<T, ?, Optional<Pair<T, R>>> maxAllWith(final Comparator<? super T> comparator, final Collector<? super T, ?, R> downstream)
@@ -5463,11 +5786,11 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @param downstream a {@code Collector} implementing the downstream reduction
      * @param finisher a function to apply to the final result
      * @return a {@code Collector} which finds the maximum and transforms the result
-     * @throws IllegalArgumentException if {@code comparator}, {@code downstream}, or {@code finisher} is {@code null}.
+     * @throws IllegalArgumentException if {@code comparator}, {@code downstream}, or {@code finisher} is {@code null}, or if the supplier, accumulator or combiner of {@code downstream} is {@code null}.
      */
     @Beta
     public static <T, R, RR> Collector<T, ?, RR> maxAllWith(final Comparator<? super T> comparator, final Collector<? super T, ?, R> downstream,
-            final Function<Optional<Pair<T, R>>, RR> finisher) throws IllegalArgumentException {
+            final Function<? super Optional<Pair<T, R>>, ? extends RR> finisher) throws IllegalArgumentException {
         N.checkArgNotNull(comparator, cs.comparator);
         N.checkArgNotNull(downstream, cs.downstream);
         N.checkArgNotNull(finisher, cs.finisher);
@@ -5475,7 +5798,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
         final Supplier<Object> downstreamSupplier = (Supplier<Object>) downstream.supplier();
         final BiConsumer<Object, ? super T> downstreamAccumulator = (BiConsumer<Object, ? super T>) downstream.accumulator();
         final BinaryOperator<Object> downstreamCombiner = (BinaryOperator<Object>) downstream.combiner();
-        final Function<Object, R> downstreamFinisher = (Function<Object, R>) downstream.finisher();
+        checkDownstreamComponents(downstreamSupplier, downstreamAccumulator, downstreamCombiner);
+        final Function<Object, R> downstreamFinisher = downstreamFinisher((Collector<? super T, Object, R>) downstream);
         final Supplier<Pair<T, Object>> supplier = () -> Pair.of((T) none(), downstreamSupplier.get());
 
         final BiConsumer<Pair<T, Object>, T> accumulator = (a, t) -> {
@@ -5545,7 +5869,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * // Find min and max from a stream of integers
      * Optional<Pair<Integer, Integer>> result = Stream.of(5, 2, 8, 1, 9)
      *     .collect(Collectors.minMax());
-     * // returns Optional[Pair(1, 9)]
+     * // returns Optional[(1, 9)]
      * }</pre>
      *
      * @param <T> the type of input elements, must be Comparable
@@ -5574,7 +5898,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * // Find shortest and longest strings
      * Optional<Pair<String, String>> result = Stream.of("a", "abc", "ab", "abcd")
      *     .collect(Collectors.minMax(Comparator.comparing(String::length)));
-     * // returns Optional[Pair(a, abcd)]
+     * // returns Optional[(a, abcd)]
      * }</pre>
      *
      * @param <T> the type of input elements
@@ -5640,10 +5964,13 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * and maximum values based on a specific property. The key mapper function extracts
      * a {@code Comparable} value from each element for comparison.</p>
      *
-     * <p>Keys are compared with {@link Comparators#comparingBy(Function)}, which orders a {@code null}
-     * key <i>before</i> every non-null key. An element whose key is {@code null} is therefore selected as
-     * the minimum, unlike {@link #minBy(Function)}, which orders {@code null} keys last. {@code keyMapper}
-     * is applied to every element, so it must tolerate {@code null} elements if the stream may contain them.</p>
+     * <p>{@code null} keys are ordered as by {@link #minBy(Function)} and {@link #maxBy(Function)}: last for the minimum
+     * and first for the maximum, so an element whose key is {@code null} is selected only when every key is {@code null}
+     * (then the first element is both the minimum and the maximum). The result is the pair of the elements
+     * {@code minBy(keyMapper)} and {@code maxBy(keyMapper)} select. {@code keyMapper}
+     * is applied exactly once to each element of a stream with two or more elements (the keys of the current
+     * minimum and maximum are kept, not re-extracted for every comparison); a single-element stream does not
+     * invoke {@code keyMapper}. It must tolerate {@code null} elements if a multi-element stream may contain them.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5663,7 +5990,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
             throws IllegalArgumentException {
         N.checkArgNotNull(keyMapper, cs.keyMapper);
 
-        return minMax(Comparators.comparingBy(keyMapper));
+        return keyedMinMax(keyMapper, a -> a.present ? Optional.of(Pair.of(a.min, a.max)) : Optional.empty());
     }
 
     /**
@@ -5673,10 +6000,12 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      *
      * <p>This collector combines the functionality of finding min/max by a key with
      * a custom finisher operation. The finisher is only called if the stream contains
-     * at least one element.</p>
+     * at least one element, and its result is wrapped into the {@code Optional}: a {@code null}
+     * finisher result causes a {@link NullPointerException} during collection.</p>
      *
-     * <p>As in {@link #minMaxBy(Function)}, a {@code null} key orders before every non-null key, so an
-     * element whose key is {@code null} is passed to the finisher as the minimum.</p>
+     * <p>As in {@link #minMaxBy(Function)}, {@code null} keys are ordered as by {@link #minBy(Function)} and
+     * {@link #maxBy(Function)}: an element whose key is {@code null} is passed to the finisher only when every key is
+     * {@code null}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5701,7 +6030,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
         N.checkArgNotNull(keyMapper, cs.keyMapper);
         N.checkArgNotNull(finisher, cs.finisher);
 
-        return minMax(Comparators.comparingBy(keyMapper), finisher);
+        return keyedMinMax(keyMapper, a -> a.present ? Optional.of((R) finisher.apply(a.min, a.max)) : Optional.empty());
     }
 
     /**
@@ -5712,6 +6041,9 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * {@code Optional}, it returns the result of the supplier function when the stream
      * is empty. Null values are ignored if the stream contains any {@code non-null} element. If
      * all elements are {@code null}, {@code Pair.of(null, null)} is returned.</p>
+     *
+     * <p>For an empty stream the result is a new {@code Pair} holding the two elements of the pair obtained from
+     * {@code supplierForEmpty} (not that pair itself), or {@code null} if the supplier returns {@code null}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5727,11 +6059,18 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      *         or returns the supplied default if stream is empty
      * @throws IllegalArgumentException if {@code supplierForEmpty} is {@code null}.
      */
-    public static <T extends Comparable<? super T>> Collector<T, ?, Pair<T, T>> minMaxOrElseGet(final Supplier<Pair<? extends T, ? extends T>> supplierForEmpty)
-            throws IllegalArgumentException {
+    public static <T extends Comparable<? super T>> Collector<T, ?, Pair<T, T>> minMaxOrElseGet(
+            final Supplier<? extends Pair<? extends T, ? extends T>> supplierForEmpty) throws IllegalArgumentException {
         N.checkArgNotNull(supplierForEmpty, cs.supplierForEmpty);
 
-        return naturalMinMax(a -> a.present ? Pair.of(a.min, a.max) : (Pair<T, T>) supplierForEmpty.get());
+        return naturalMinMax(a -> {
+            if (a.present) {
+                return Pair.of(a.min, a.max);
+            }
+            // Copy into a fresh Pair<T, T> instead of unchecked-casting mutable Pair<? extends T, ? extends T>.
+            final Pair<? extends T, ? extends T> fallback = supplierForEmpty.get();
+            return fallback == null ? null : Pair.of(fallback.left(), fallback.right());
+        });
     }
 
     /**
@@ -5742,6 +6081,9 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * If the stream is empty, the supplier function is called to provide a default result.
      * Null input elements are passed to the comparator, so a null-aware comparator can select
      * {@code null} as a legitimate minimum or maximum without invoking the fallback.</p>
+     *
+     * <p>For an empty stream the result is a new {@code Pair} holding the two elements of the pair obtained from
+     * {@code supplierForEmpty} (not that pair itself), or {@code null} if the supplier returns {@code null}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5761,11 +6103,17 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @throws IllegalArgumentException if {@code comparator} or {@code supplierForEmpty} is {@code null}.
      */
     public static <T> Collector<T, ?, Pair<T, T>> minMaxOrElseGet(final Comparator<? super T> comparator,
-            final Supplier<Pair<? extends T, ? extends T>> supplierForEmpty) throws IllegalArgumentException {
+            final Supplier<? extends Pair<? extends T, ? extends T>> supplierForEmpty) throws IllegalArgumentException {
         N.checkArgNotNull(comparator, cs.comparator);
         N.checkArgNotNull(supplierForEmpty, cs.supplierForEmpty);
 
-        return minMax(comparator, a -> a.present ? Pair.of(a.min, a.max) : (Pair<T, T>) supplierForEmpty.get());
+        return minMax(comparator, a -> {
+            if (a.present) {
+                return Pair.of(a.min, a.max);
+            }
+            final Pair<? extends T, ? extends T> fallback = supplierForEmpty.get();
+            return fallback == null ? null : Pair.of(fallback.left(), fallback.right());
+        });
     }
 
     /**
@@ -5856,6 +6204,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
 
         void accept(final T value) {
             if (!present) {
+                // No comparator call for the first element (as in r156 and in min/max/reducing): a singleton stream is its own
+                // minimum and maximum, and a key-extracting comparator is never invoked for it.
                 min = value;
                 max = value;
                 present = true;
@@ -5864,9 +6214,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
 
             if (comparator.compare(value, min) < 0) {
                 min = value;
-            }
-
-            if (comparator.compare(value, max) > 0) {
+            } else if (comparator.compare(value, max) > 0) {
                 max = value;
             }
         }
@@ -5891,6 +6239,135 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
             }
 
             return this;
+        }
+    }
+
+    /**
+     * The implementation of the {@code minMaxBy} overloads: the minimum as {@code minBy(keyMapper)} and the maximum as
+     * {@code maxBy(keyMapper)} select them ({@code null} keys last for the minimum and first for the maximum), with the
+     * same first-encountered tie-breaking.
+     */
+    @SuppressWarnings("rawtypes")
+    private static <T, R> Collector<T, ?, R> keyedMinMax(final Function<? super T, ? extends Comparable> keyMapper,
+            final Function<KeyedMinMaxHolder<T>, R> finisher) {
+        final Supplier<KeyedMinMaxHolder<T>> supplier = () -> new KeyedMinMaxHolder<>(keyMapper);
+
+        return create(supplier, KeyedMinMaxHolder::accept, KeyedMinMaxHolder::combine, finisher, CH_NOID);
+    }
+
+    /**
+     * Accumulation container of {@link #keyedMinMax(Function, Function)}: the minimum and maximum elements seen so far
+     * and their keys.
+     */
+    @SuppressWarnings("rawtypes")
+    private static final class KeyedMinMaxHolder<T> {
+        // deep review 2026-11-27 (owner decision): the key orders of minBy (null keys last) and maxBy (null keys first);
+        // minMaxBy used Comparators.comparingBy (null keys first) for both, so a null key was always the minimum.
+        /** The key order of {@link Comparators#nullsLastBy(Function)} (minBy), used for the minimum. */
+        @SuppressWarnings("unchecked")
+        private static final Comparator<Comparable> MIN_KEY_ORDER = Comparators.<Comparable> nullsLast();
+
+        /** The key order of {@link Comparators#nullsFirstBy(Function)} (maxBy), used for the maximum. */
+        @SuppressWarnings("unchecked")
+        private static final Comparator<Comparable> MAX_KEY_ORDER = Comparators.<Comparable> nullsFirst();
+
+        private final Function<? super T, ? extends Comparable> keyMapper;
+        private T min;
+        private T max;
+        private Comparable minKey;
+        private Comparable maxKey;
+        private boolean minKeyed;
+        private boolean maxKeyed;
+        private boolean present;
+
+        KeyedMinMaxHolder(final Function<? super T, ? extends Comparable> keyMapper) {
+            this.keyMapper = keyMapper;
+        }
+
+        void accept(final T value) {
+            if (!present) {
+                // deep review 2026-11-27 G07: keys are extracted once per element and kept for the current minimum and
+                // maximum (the comparator form extracted both keys in every comparison: up to four extractions per
+                // element). The first element's key is extracted only when a second element arrives, so a
+                // single-element stream still never invokes keyMapper.
+                min = value;
+                max = value;
+                present = true;
+                return;
+            }
+
+            // Evaluate the incoming element's key first (matching comparingBy(keyMapper).compare(value, min)),
+            // while caching minKey/maxKey so keyMapper runs at most once per element.
+            final Comparable key = keyMapper.apply(value);
+
+            // Two independent checks: with different null orders a non-null key can replace both a null minimum key and a
+            // null maximum key (the first element's key was null).
+            if (MIN_KEY_ORDER.compare(key, minKey()) < 0) {
+                min = value;
+                minKey = key;
+                minKeyed = true;
+            }
+
+            if (MAX_KEY_ORDER.compare(key, maxKey()) > 0) {
+                max = value;
+                maxKey = key;
+                maxKeyed = true;
+            }
+        }
+
+        KeyedMinMaxHolder<T> combine(final KeyedMinMaxHolder<T> other) {
+            if (!other.present) {
+                return this;
+            } else if (!present) {
+                return other;
+            }
+
+            final Comparable curMinKey = minKey();
+            final Comparable curMaxKey = maxKey();
+
+            // Keep the left (earlier) value on ties to preserve encounter-order stability.
+            if (MIN_KEY_ORDER.compare(other.minKey(), curMinKey) < 0) {
+                min = other.min;
+                minKey = other.minKey;
+                minKeyed = true;
+            }
+
+            if (MAX_KEY_ORDER.compare(other.maxKey(), curMaxKey) > 0) {
+                max = other.max;
+                maxKey = other.maxKey;
+                maxKeyed = true;
+            }
+
+            return this;
+        }
+
+        // A minimum or maximum whose key was never extracted is still the first element; when both are, they share its key.
+        private Comparable minKey() {
+            if (!minKeyed) {
+                minKey = keyMapper.apply(min);
+                minKeyed = true;
+
+                if (!maxKeyed) {
+                    maxKey = minKey;
+                    maxKeyed = true;
+                }
+            }
+
+            return minKey;
+        }
+
+        private Comparable maxKey() {
+            if (!maxKeyed) {
+                maxKey = keyMapper.apply(max);
+                maxKeyed = true;
+
+                if (!minKeyed) {
+                    minKey = maxKey;
+                    minKeyed = true;
+                }
+            }
+
+            return maxKey;
         }
     }
 
@@ -6023,7 +6500,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      *
      * <p>This collector is useful for summing very large integer values that exceed
      * the range of primitive types. If no elements are present, the result is
-     * {@code BigInteger.ZERO}.</p>
+     * {@code BigInteger.ZERO}. A {@code null} value returned by {@code mapper} causes a
+     * {@link NullPointerException} during reduction.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6041,7 +6519,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
     public static <T> Collector<T, ?, BigInteger> summingBigInteger(final Function<? super T, BigInteger> mapper) throws IllegalArgumentException {
         N.checkArgNotNull(mapper, cs.mapper);
 
-        final BiConsumer<BigInteger[], T> accumulator = (a, t) -> a[0] = a[0].add(mapper.apply(t));
+        final BiConsumer<BigInteger[], T> accumulator = (a, t) -> a[0] = a[0].add(Objects.requireNonNull(mapper.apply(t), "mapper returned null"));
 
         return create(SummingBigInteger_Supplier, accumulator, SummingBigInteger_Combiner, SummingBigInteger_Finisher, CH_UNORDERED_NOID);
     }
@@ -6052,7 +6530,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      *
      * <p>This collector is useful for precise decimal arithmetic, especially for
      * financial calculations. If no elements are present, the result is
-     * {@code BigDecimal.ZERO}.</p>
+     * {@code BigDecimal.ZERO}. A {@code null} value returned by {@code mapper} causes a
+     * {@link NullPointerException} during reduction.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6069,7 +6548,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
     public static <T> Collector<T, ?, BigDecimal> summingBigDecimal(final Function<? super T, BigDecimal> mapper) throws IllegalArgumentException {
         N.checkArgNotNull(mapper, cs.mapper);
 
-        final BiConsumer<BigDecimal[], T> accumulator = (a, t) -> a[0] = a[0].add(mapper.apply(t));
+        final BiConsumer<BigDecimal[], T> accumulator = (a, t) -> a[0] = a[0].add(Objects.requireNonNull(mapper.apply(t), "mapper returned null"));
 
         return create(SummingBigDecimal_Supplier, accumulator, SummingBigDecimal_Combiner, SummingBigDecimal_Finisher, CH_UNORDERED_NOID);
     }
@@ -6138,7 +6617,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * and the absence of elements.</p>
      *
      * <p>The average is computed and returned as a double-precision floating-point value
-     * to preserve fractional precision.</p>
+     * to preserve fractional precision. The running sum and element count use {@code long}
+     * arithmetic and wrap on overflow.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6193,7 +6673,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * a default value.</p>
      *
      * <p>The average is computed and returned as a double-precision floating-point value
-     * to preserve fractional precision.</p>
+     * to preserve fractional precision. The running sum and element count use {@code long}
+     * arithmetic and wrap on overflow.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6645,9 +7126,9 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
     public static <T> Collector<T, ?, BigDecimal> averagingBigInteger(final Function<? super T, BigInteger> mapper) throws IllegalArgumentException {
         N.checkArgNotNull(mapper, cs.mapper);
 
-        final BiConsumer<Pair<BigInteger, long[]>, T> accumulator = (a, t) -> {
-            a.setLeft(a.left().add(mapper.apply(t)));
-            a.right()[0] += 1;
+        final BiConsumer<BigIntegerAverageHolder, T> accumulator = (a, t) -> {
+            a.sum = a.sum.add(Objects.requireNonNull(mapper.apply(t), "mapper returned null"));
+            a.count++;
         };
 
         return create(AveragingBigInteger_Supplier, accumulator, AveragingBigInteger_Combiner, AveragingBigInteger_Finisher, CH_UNORDERED_NOID);
@@ -6702,9 +7183,9 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
             throws IllegalArgumentException {
         N.checkArgNotNull(mapper, cs.mapper);
 
-        final BiConsumer<Pair<BigInteger, long[]>, T> accumulator = (a, t) -> {
-            a.setLeft(a.left().add(mapper.apply(t)));
-            a.right()[0] += 1;
+        final BiConsumer<BigIntegerAverageHolder, T> accumulator = (a, t) -> {
+            a.sum = a.sum.add(Objects.requireNonNull(mapper.apply(t), "mapper returned null"));
+            a.count++;
         };
 
         return create(AveragingBigInteger_Supplier, accumulator, AveragingBigInteger_Combiner, AveragingBigInteger_Finisher_op, CH_UNORDERED_NOID);
@@ -6760,9 +7241,9 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
     public static <T> Collector<T, ?, BigDecimal> averagingBigIntegerOrElseThrow(final Function<? super T, BigInteger> mapper) throws IllegalArgumentException {
         N.checkArgNotNull(mapper, cs.mapper);
 
-        final BiConsumer<Pair<BigInteger, long[]>, T> accumulator = (a, t) -> {
-            a.setLeft(a.left().add(mapper.apply(t)));
-            a.right()[0] += 1;
+        final BiConsumer<BigIntegerAverageHolder, T> accumulator = (a, t) -> {
+            a.sum = a.sum.add(Objects.requireNonNull(mapper.apply(t), "mapper returned null"));
+            a.count++;
         };
 
         return create(AveragingBigInteger_Supplier, accumulator, AveragingBigInteger_Combiner, AveragingBigInteger_Finisher_orElseThrow, CH_UNORDERED_NOID);
@@ -6823,9 +7304,9 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
     public static <T> Collector<T, ?, BigDecimal> averagingBigDecimal(final Function<? super T, BigDecimal> mapper) throws IllegalArgumentException {
         N.checkArgNotNull(mapper, cs.mapper);
 
-        final BiConsumer<Pair<BigDecimal, long[]>, T> accumulator = (a, t) -> {
-            a.setLeft(a.left().add(mapper.apply(t)));
-            a.right()[0] += 1;
+        final BiConsumer<BigDecimalAverageHolder, T> accumulator = (a, t) -> {
+            a.sum = a.sum.add(Objects.requireNonNull(mapper.apply(t), "mapper returned null"));
+            a.count++;
         };
 
         return create(AveragingBigDecimal_Supplier, accumulator, AveragingBigDecimal_Combiner, AveragingBigDecimal_Finisher, CH_UNORDERED_NOID);
@@ -6843,7 +7324,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * of elements.</p>
      *
      * <p>This collector is particularly useful for precise decimal arithmetic in scenarios where
-     * empty inputs are valid and need to be handled distinctly.</p>
+     * empty inputs are valid and need to be handled distinctly. Division is performed with
+     * {@link MathContext#DECIMAL128} precision.</p>
      *
      * <p>The element count is stored in a {@code long} and can wrap on overflow. A wrapped
      * nonzero count is used as the divisor; zero is treated like an empty input.</p>
@@ -6883,9 +7365,9 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
             throws IllegalArgumentException {
         N.checkArgNotNull(mapper, cs.mapper);
 
-        final BiConsumer<Pair<BigDecimal, long[]>, T> accumulator = (a, t) -> {
-            a.setLeft(a.left().add(mapper.apply(t)));
-            a.right()[0] += 1;
+        final BiConsumer<BigDecimalAverageHolder, T> accumulator = (a, t) -> {
+            a.sum = a.sum.add(Objects.requireNonNull(mapper.apply(t), "mapper returned null"));
+            a.count++;
         };
 
         return create(AveragingBigDecimal_Supplier, accumulator, AveragingBigDecimal_Combiner, AveragingBigDecimal_Finisher_op, CH_UNORDERED_NOID);
@@ -6903,7 +7385,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * stream represents an error condition and you want to fail fast rather than return a default value.</p>
      *
      * <p>This collector is particularly useful for precise decimal arithmetic in scenarios where
-     * the presence of data is a precondition.</p>
+     * the presence of data is a precondition. Division is performed with
+     * {@link MathContext#DECIMAL128} precision.</p>
      *
      * <p>The element count is stored in a {@code long} and can wrap on overflow. A wrapped
      * nonzero count is used as the divisor; zero is treated like an empty input.</p>
@@ -6941,9 +7424,9 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
     public static <T> Collector<T, ?, BigDecimal> averagingBigDecimalOrElseThrow(final Function<? super T, BigDecimal> mapper) throws IllegalArgumentException {
         N.checkArgNotNull(mapper, cs.mapper);
 
-        final BiConsumer<Pair<BigDecimal, long[]>, T> accumulator = (a, t) -> {
-            a.setLeft(a.left().add(mapper.apply(t)));
-            a.right()[0] += 1;
+        final BiConsumer<BigDecimalAverageHolder, T> accumulator = (a, t) -> {
+            a.sum = a.sum.add(Objects.requireNonNull(mapper.apply(t), "mapper returned null"));
+            a.count++;
         };
 
         return create(AveragingBigDecimal_Supplier, accumulator, AveragingBigDecimal_Combiner, AveragingBigDecimal_Finisher_orElseThrow, CH_UNORDERED_NOID);
@@ -7269,6 +7752,12 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * order-sensitive. It therefore retains encounter-order requirements and does not have
      * the {@link Characteristics#UNORDERED UNORDERED} characteristic.</p>
      *
+     * <p>The result is a JDK {@link DoubleSummaryStatistics}: its sum is compensated, but with the JDK's own algorithm
+     * and without the overflow-safe and non-finite handling of {@link #summingDouble(ToDoubleFunction)} and
+     * {@link #averagingDouble(ToDoubleFunction)}, so for the values {@code Double.MAX_VALUE, Double.MAX_VALUE} its
+     * {@code getAverage()} returns {@code Infinity} while {@code averagingDouble} returns {@code Double.MAX_VALUE}
+     * (as {@link DoubleStream#summaryStatistics()} differs from {@link DoubleStream#average()}).</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Get statistics of product prices
@@ -7320,7 +7809,9 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * capacity of primitive types and obtaining multiple statistical measures in a single, efficient pass
      * through the stream.</p>
      *
-     * <p>The collector is unordered and can be used efficiently in parallel streams.</p>
+     * <p>The collector is unordered and can be used efficiently in parallel streams. During reduction,
+     * a {@code null} value returned by {@code mapper} throws {@link NullPointerException}, and exceeding
+     * {@link Long#MAX_VALUE} elements throws {@link ArithmeticException}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7357,7 +7848,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
 
         final Supplier<BigIntegerSummaryStatistics> supplier = SummarizingBigInteger_Supplier;
 
-        final BiConsumer<BigIntegerSummaryStatistics, T> accumulator = (a, t) -> a.accept(mapper.apply(t));
+        final BiConsumer<BigIntegerSummaryStatistics, T> accumulator = (a, t) -> a.accept(Objects.requireNonNull(mapper.apply(t), "mapper returned null"));
 
         final BinaryOperator<BigIntegerSummaryStatistics> combiner = SummarizingBigInteger_Combiner;
 
@@ -7374,7 +7865,9 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * This is particularly useful for precise decimal arithmetic, especially in financial calculations, and
      * for obtaining multiple statistical measures in a single, efficient pass through the stream.</p>
      *
-     * <p>The collector is unordered and can be used efficiently in parallel streams.</p>
+     * <p>The collector is unordered and can be used efficiently in parallel streams. During reduction,
+     * a {@code null} value returned by {@code mapper} throws {@link NullPointerException}, and exceeding
+     * {@link Long#MAX_VALUE} elements throws {@link ArithmeticException}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7411,7 +7904,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
 
         final Supplier<BigDecimalSummaryStatistics> supplier = SummarizingBigDecimal_Supplier;
 
-        final BiConsumer<BigDecimalSummaryStatistics, T> accumulator = (a, t) -> a.accept(mapper.apply(t));
+        final BiConsumer<BigDecimalSummaryStatistics, T> accumulator = (a, t) -> a.accept(Objects.requireNonNull(mapper.apply(t), "mapper returned null"));
 
         final BinaryOperator<BigDecimalSummaryStatistics> combiner = SummarizingBigDecimal_Combiner;
 
@@ -7425,13 +7918,13 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * <p>This collector accumulates elements by repeatedly applying the binary operator,
      * starting with the identity value. The identity value serves as both the initial accumulation
      * value and the result when no elements are present. The identity must be an identity for
-     * the combiner function, meaning {@code operator.apply(identity, x)} must equal {@code x} for any value {@code x}.</p>
+     * {@code operator}, meaning {@code operator.apply(identity, x)} must equal {@code x} for any value {@code x}.</p>
      *
      * <p>The reduction operation is equivalent to:</p>
      * <pre>{@code
      *     T result = identity;
      *     for (T element : stream)
-     *         result = op.apply(result, element);
+     *         result = operator.apply(result, element);
      *     return result;
      * }</pre>
      *
@@ -7480,17 +7973,17 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
     public static <T> Collector<T, ?, T> reducing(final T identity, final BinaryOperator<T> operator) throws IllegalArgumentException {
         N.checkArgNotNull(operator, cs.operator);
 
-        final BiConsumer<Holder<T>, T> accumulator = (a, t) -> a.setValue(operator.apply(a.value(), t));
+        final BiConsumer<ValueBox<T>, T> accumulator = (a, t) -> a.value = operator.apply(a.value, t);
 
-        final BinaryOperator<Holder<T>> combiner = (a, b) -> {
-            a.setValue(operator.apply(a.value(), b.value()));
+        final BinaryOperator<ValueBox<T>> combiner = (a, b) -> {
+            a.value = operator.apply(a.value, b.value);
             return a;
         };
 
         @SuppressWarnings("rawtypes")
-        final Function<Holder<T>, T> finisher = (Function) Reducing_Finisher_0;
+        final Function<ValueBox<T>, T> finisher = (Function) ValueBox_Finisher;
 
-        return create(holderSupplier(identity), accumulator, combiner, finisher, CH_NOID);
+        return create(() -> new ValueBox<>(identity), accumulator, combiner, finisher, CH_NOID);
     }
 
     /**
@@ -7751,18 +8244,18 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
         N.checkArgNotNull(mapper, cs.mapper);
         N.checkArgNotNull(operator, cs.operator);
 
-        final BiConsumer<Holder<R>, T> accumulator = (a, t) -> a.setValue(operator.apply(a.value(), mapper.apply(t)));
+        final BiConsumer<ValueBox<R>, T> accumulator = (a, t) -> a.value = operator.apply(a.value, mapper.apply(t));
 
-        final BinaryOperator<Holder<R>> combiner = (a, b) -> {
-            a.setValue(operator.apply(a.value(), b.value()));
+        final BinaryOperator<ValueBox<R>> combiner = (a, b) -> {
+            a.value = operator.apply(a.value, b.value);
 
             return a;
         };
 
         @SuppressWarnings("rawtypes")
-        final Function<Holder<R>, R> finisher = (Function) Reducing_Finisher_0;
+        final Function<ValueBox<R>, R> finisher = (Function) ValueBox_Finisher;
 
-        return create(holderSupplier(identity), accumulator, combiner, finisher, CH_NOID);
+        return create(() -> new ValueBox<>(identity), accumulator, combiner, finisher, CH_NOID);
     }
 
     /**
@@ -7827,12 +8320,63 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
         return create(supplier, accumulator, combiner, finisher, CH_NOID);
     }
 
-    private static <T> Supplier<Holder<T>> holderSupplier(final T identity) {
-        return () -> Holder.of(identity);
+    private static final class BigIntegerAverageHolder {
+        BigInteger sum = BigInteger.ZERO;
+        long count;
+    }
+
+    private static final class BigIntegerAverageHolder2 {
+        BigInteger sum1 = BigInteger.ZERO;
+        BigInteger sum2 = BigInteger.ZERO;
+        long count;
+    }
+
+    private static final class BigIntegerAverageHolder3 {
+        BigInteger sum1 = BigInteger.ZERO;
+        BigInteger sum2 = BigInteger.ZERO;
+        BigInteger sum3 = BigInteger.ZERO;
+        long count;
+    }
+
+    private static final class BigDecimalAverageHolder {
+        BigDecimal sum = BigDecimal.ZERO;
+        long count;
+    }
+
+    private static final class BigDecimalAverageHolder2 {
+        BigDecimal sum1 = BigDecimal.ZERO;
+        BigDecimal sum2 = BigDecimal.ZERO;
+        long count;
+    }
+
+    private static final class BigDecimalAverageHolder3 {
+        BigDecimal sum1 = BigDecimal.ZERO;
+        BigDecimal sum2 = BigDecimal.ZERO;
+        BigDecimal sum3 = BigDecimal.ZERO;
+        long count;
+    }
+
+    private static final Function<ValueBox<Object>, Object> ValueBox_Finisher = a -> a.value;
+
+    private static final class ValueBox<T> {
+        T value;
+
+        ValueBox(final T value) {
+            this.value = value;
+        }
+    }
+
+    private static final class PresenceHolder<A> {
+        A value;
+        boolean present;
+
+        PresenceHolder(final A value) {
+            this.value = value;
+        }
     }
 
     private static class OptHolder<T> implements Consumer<T> {
-        BinaryOperator<T> op = null;
+        final BinaryOperator<T> op;
         T value = null;
         boolean present = false;
 
@@ -7884,8 +8428,19 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
             present = true;
 
             if (other.hasNonNull) {
-                acceptNonNull(other.min);
-                acceptNonNull(other.max);
+                if (!hasNonNull) {
+                    min = other.min;
+                    max = other.max;
+                    hasNonNull = true;
+                } else {
+                    if (other.min.compareTo(min) < 0) {
+                        min = other.min;
+                    }
+
+                    if (other.max.compareTo(max) > 0) {
+                        max = other.max;
+                    }
+                }
             }
 
             return this;
@@ -8104,7 +8659,13 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * does not split a valid Unicode surrogate pair at the end of the common prefix.</p>
      *
      * <p>Once the common prefix has been reduced to empty, subsequent elements no longer
-     * affect the result, though the stream is still fully traversed.</p>
+     * affect the result, though the stream is still fully traversed. A {@code null} or empty
+     * element reduces the common prefix to {@code ""}.</p>
+     *
+     * <p>The elements are not copied: each one is compared with an earlier element that the collector still
+     * references, and the result is read from such an element when the collection finishes. A mutable
+     * {@code CharSequence} (a {@code StringBuilder}, say) must therefore not be modified, or reused for a later
+     * element, after it has been passed to the collector.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8167,7 +8728,13 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * does not split a valid Unicode surrogate pair at the start of the common suffix.</p>
      *
      * <p>Once the common suffix has been reduced to empty, subsequent elements no longer
-     * affect the result, though the stream is still fully traversed.</p>
+     * affect the result, though the stream is still fully traversed. A {@code null} or empty
+     * element reduces the common suffix to {@code ""}.</p>
+     *
+     * <p>The elements are not copied: each one is compared with an earlier element that the collector still
+     * references, and the result is read from such an element when the collection finishes. A mutable
+     * {@code CharSequence} (a {@code StringBuilder}, say) must therefore not be modified, or reused for a later
+     * element, after it has been passed to the collector.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -8320,9 +8887,10 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * <p><b>Null keys:</b> the classifier must not map an element to a {@code null} key. Like
      * {@link java.util.stream.Collectors#groupingBy(Function) the JDK}, this collector rejects a
      * {@code null} key with a {@link NullPointerException} ("element cannot be mapped to a null key"),
-     * matching
+     * as all the grouping collectors of this class ({@code groupingBy}, {@code groupingByConcurrent}, {@code countingBy},
+     * {@code countingToIntBy}) do; {@code toMap}, {@code toMultimap} and
      * {@link com.landawn.abacus.util.stream.Stream#groupTo(com.landawn.abacus.util.Throwables.Function) Stream.groupTo}
-     * and the rest of this class.
+     * accept a {@code null} key (when the map permits one).
      *
      * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code keyMapper} maps an element to a {@code null} key.</p>
      *
@@ -8366,11 +8934,12 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * <p><b>Null keys:</b> the classifier must not map an element to a {@code null} key. Like
      * {@link java.util.stream.Collectors#groupingBy(Function) the JDK}, this collector rejects a
      * {@code null} key with a {@link NullPointerException} ("element cannot be mapped to a null key"),
-     * matching
+     * as all the grouping collectors of this class ({@code groupingBy}, {@code groupingByConcurrent}, {@code countingBy},
+     * {@code countingToIntBy}) do; {@code toMap}, {@code toMultimap} and
      * {@link com.landawn.abacus.util.stream.Stream#groupTo(com.landawn.abacus.util.Throwables.Function) Stream.groupTo}
-     * and the rest of this class.
+     * accept a {@code null} key (when the map permits one).
      *
-     * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code keyMapper} maps an element to a {@code null} key.</p>
+     * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code keyMapper} maps an element to a {@code null} key or if {@code mapFactory} returns {@code null}.</p>
      *
      * @param <T> the type of input elements
      * @param <K> the type of keys
@@ -8417,9 +8986,10 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * <p><b>Null keys:</b> the classifier must not map an element to a {@code null} key. Like
      * {@link java.util.stream.Collectors#groupingBy(Function) the JDK}, this collector rejects a
      * {@code null} key with a {@link NullPointerException} ("element cannot be mapped to a null key"),
-     * matching
+     * as all the grouping collectors of this class ({@code groupingBy}, {@code groupingByConcurrent}, {@code countingBy},
+     * {@code countingToIntBy}) do; {@code toMap}, {@code toMultimap} and
      * {@link com.landawn.abacus.util.stream.Stream#groupTo(com.landawn.abacus.util.Throwables.Function) Stream.groupTo}
-     * and the rest of this class.
+     * accept a {@code null} key (when the map permits one).
      *
      * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code keyMapper} maps an element to a {@code null} key.</p>
      *
@@ -8430,7 +9000,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @param keyMapper a classifier function mapping input elements to keys
      * @param downstream a collector implementing the downstream reduction
      * @return a {@code Collector} implementing the cascaded group-by operation
-     * @throws IllegalArgumentException if {@code keyMapper} or {@code downstream} is {@code null}.
+     * @throws IllegalArgumentException if {@code keyMapper} or {@code downstream} is {@code null}, or if the supplier, accumulator or combiner of {@code downstream} is {@code null}.
      */
     public static <T, K, A, D> Collector<T, ?, Map<K, D>> groupingBy(final Function<? super T, ? extends K> keyMapper,
             final Collector<? super T, A, D> downstream) throws IllegalArgumentException {
@@ -8468,11 +9038,12 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * <p><b>Null keys:</b> the classifier must not map an element to a {@code null} key. Like
      * {@link java.util.stream.Collectors#groupingBy(Function) the JDK}, this collector rejects a
      * {@code null} key with a {@link NullPointerException} ("element cannot be mapped to a null key"),
-     * matching
+     * as all the grouping collectors of this class ({@code groupingBy}, {@code groupingByConcurrent}, {@code countingBy},
+     * {@code countingToIntBy}) do; {@code toMap}, {@code toMultimap} and
      * {@link com.landawn.abacus.util.stream.Stream#groupTo(com.landawn.abacus.util.Throwables.Function) Stream.groupTo}
-     * and the rest of this class.
+     * accept a {@code null} key (when the map permits one).
      *
-     * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code keyMapper} maps an element to a {@code null} key.</p>
+     * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code keyMapper} maps an element to a {@code null} key or if {@code mapFactory} returns {@code null}.</p>
      *
      * @param <T> the type of input elements
      * @param <K> the type of keys
@@ -8483,7 +9054,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @param downstream a collector implementing the downstream reduction
      * @param mapFactory a supplier providing a new empty map into which the results will be inserted
      * @return a {@code Collector} implementing the cascaded group-by operation
-     * @throws IllegalArgumentException if any of {@code keyMapper}, {@code downstream}, {@code mapFactory} is {@code null}.
+     * @throws IllegalArgumentException if any of {@code keyMapper}, {@code downstream}, {@code mapFactory} is {@code null}, or if the supplier, accumulator or combiner of {@code downstream} is {@code null}.
      * @see java.util.stream.Collectors#groupingBy(Function, Supplier, Collector)
      */
     public static <T, K, A, D, M extends Map<K, D>> Collector<T, ?, M> groupingBy(final Function<? super T, ? extends K> keyMapper,
@@ -8492,9 +9063,90 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
         N.checkArgNotNull(downstream, cs.downstream);
         N.checkArgNotNull(mapFactory, cs.mapFactory);
 
-        final Supplier<M> mapSupplier = (Supplier<M>) mapFactory;
+        final Supplier<A> downstreamSupplier = downstream.supplier();
+        final BiConsumer<A, ? super T> downstreamAccumulator = downstream.accumulator();
+        final BinaryOperator<A> downstreamCombiner = downstream.combiner();
+        checkDownstreamComponents(downstreamSupplier, downstreamAccumulator, downstreamCombiner);
+        final Set<Characteristics> downstreamCharacteristics = characteristicsOrEmpty(downstream);
 
-        return java.util.stream.Collectors.groupingBy(rejectNullKey(keyMapper), mapSupplier, downstream);
+        @SuppressWarnings("unchecked")
+        final Supplier<Map<K, A>> mangledFactory = () -> (Map<K, A>) N.requireNonNull(mapFactory.get(), "mapFactory returned null");
+
+        // Latch whether any group container is null so normal non-null downstreams pay only one computeIfAbsent per element,
+        // while null-container downstreams invoke downstreamSupplier.get() once per distinct key instead of on every element.
+        final boolean[] mayContainNull = { false };
+        final Function<K, A> newContainer = k -> {
+            final A c = downstreamSupplier.get();
+
+            if (c == null) {
+                mayContainNull[0] = true;
+            }
+
+            return c;
+        };
+
+        final BiConsumer<Map<K, A>, T> accumulator = (m, t) -> {
+            final K key = N.requireNonNull(keyMapper.apply(t), "element cannot be mapped to a null key");
+            A container;
+
+            if (mayContainNull[0]) {
+                container = m.get(key);
+
+                if (container == null && !m.containsKey(key)) {
+                    container = downstreamSupplier.get();
+                    m.put(key, container);
+                }
+            } else {
+                container = m.computeIfAbsent(key, newContainer);
+
+                if (container == null) {
+                    m.put(key, null);
+                }
+            }
+
+            downstreamAccumulator.accept(container, t);
+        };
+
+        final BinaryOperator<Map<K, A>> combiner = (m1, m2) -> {
+            for (final Map.Entry<K, A> e : m2.entrySet()) {
+                final K key = e.getKey();
+                final A v2 = e.getValue();
+                final A v1 = m1.get(key);
+
+                if (v1 == null && !m1.containsKey(key)) {
+                    if (v2 == null) {
+                        mayContainNull[0] = true;
+                    }
+
+                    m1.put(key, v2);
+                } else {
+                    final A merged = downstreamCombiner.apply(v1, v2);
+
+                    if (merged == null) {
+                        mayContainNull[0] = true;
+                    }
+
+                    m1.put(key, merged);
+                }
+            }
+
+            return m1;
+        };
+
+        if (downstreamCharacteristics.contains(Characteristics.IDENTITY_FINISH)) {
+            @SuppressWarnings("unchecked")
+            final Collector<T, ?, M> result = (Collector<T, ?, M>) create(mangledFactory, accumulator, combiner, CH_ID);
+            return result;
+        }
+
+        final Function<A, D> downstreamFinisher = downstreamFinisher(downstream, downstreamCharacteristics);
+        @SuppressWarnings("unchecked")
+        final Function<Map<K, A>, M> finisher = intermediate -> {
+            replaceAll((Map<K, Object>) intermediate, (k, v) -> downstreamFinisher.apply((A) v));
+            return (M) intermediate;
+        };
+
+        return create(mangledFactory, accumulator, combiner, finisher, CH_NOID);
     }
 
     /**
@@ -8519,9 +9171,10 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * <p><b>Null keys:</b> the classifier must not map an element to a {@code null} key. Like
      * {@link java.util.stream.Collectors#groupingBy(Function) the JDK}, this collector rejects a
      * {@code null} key with a {@link NullPointerException} ("element cannot be mapped to a null key"),
-     * matching
+     * as all the grouping collectors of this class ({@code groupingBy}, {@code groupingByConcurrent}, {@code countingBy},
+     * {@code countingToIntBy}) do; {@code toMap}, {@code toMultimap} and
      * {@link com.landawn.abacus.util.stream.Stream#groupTo(com.landawn.abacus.util.Throwables.Function) Stream.groupTo}
-     * and the rest of this class.
+     * accept a {@code null} key (when the map permits one).
      *
      * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code keyMapper} maps an element to a {@code null} key.</p>
      *
@@ -8565,11 +9218,12 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * <p><b>Null keys:</b> the classifier must not map an element to a {@code null} key. Like
      * {@link java.util.stream.Collectors#groupingBy(Function) the JDK}, this collector rejects a
      * {@code null} key with a {@link NullPointerException} ("element cannot be mapped to a null key"),
-     * matching
+     * as all the grouping collectors of this class ({@code groupingBy}, {@code groupingByConcurrent}, {@code countingBy},
+     * {@code countingToIntBy}) do; {@code toMap}, {@code toMultimap} and
      * {@link com.landawn.abacus.util.stream.Stream#groupTo(com.landawn.abacus.util.Throwables.Function) Stream.groupTo}
-     * and the rest of this class.
+     * accept a {@code null} key (when the map permits one).
      *
-     * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code keyMapper} maps an element to a {@code null} key.</p>
+     * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code keyMapper} maps an element to a {@code null} key or if {@code mapFactory} returns {@code null}.</p>
      *
      * @param <T> the type of input elements
      * @param <K> the type of keys
@@ -8615,11 +9269,16 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * <p><b>Null keys:</b> the classifier must not map an element to a {@code null} key. Like
      * {@link java.util.stream.Collectors#groupingBy(Function) the JDK}, this collector rejects a
      * {@code null} key with a {@link NullPointerException} ("element cannot be mapped to a null key"),
-     * matching
+     * as all the grouping collectors of this class ({@code groupingBy}, {@code groupingByConcurrent}, {@code countingBy},
+     * {@code countingToIntBy}) do; {@code toMap}, {@code toMultimap} and
      * {@link com.landawn.abacus.util.stream.Stream#groupTo(com.landawn.abacus.util.Throwables.Function) Stream.groupTo}
-     * and the rest of this class.
+     * accept a {@code null} key (when the map permits one).
      *
      * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code keyMapper} maps an element to a {@code null} key.</p>
+     *
+     * <p><b>Null group results:</b> a group whose downstream result is {@code null} cannot be stored in a
+     * {@code ConcurrentMap}: the reduction fails with a {@link NullPointerException}, as described for
+     * {@link #groupingByConcurrent(Function, Collector, Supplier)}.</p>
      *
      * @param <T> the type of input elements
      * @param <K> the type of keys
@@ -8628,7 +9287,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @param keyMapper a classifier function mapping input elements to keys
      * @param downstream a collector implementing the downstream reduction
      * @return a concurrent {@code Collector} implementing the cascaded group-by operation
-     * @throws IllegalArgumentException if {@code keyMapper} or {@code downstream} is {@code null}.
+     * @throws IllegalArgumentException if {@code keyMapper} or {@code downstream} is {@code null}, or if the supplier, accumulator or combiner of {@code downstream} is {@code null}.
      */
     public static <T, K, A, D> Collector<T, ?, ConcurrentMap<K, D>> groupingByConcurrent(final Function<? super T, ? extends K> keyMapper,
             final Collector<? super T, A, D> downstream) throws IllegalArgumentException {
@@ -8666,11 +9325,18 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * <p><b>Null keys:</b> the classifier must not map an element to a {@code null} key. Like
      * {@link java.util.stream.Collectors#groupingBy(Function) the JDK}, this collector rejects a
      * {@code null} key with a {@link NullPointerException} ("element cannot be mapped to a null key"),
-     * matching
+     * as all the grouping collectors of this class ({@code groupingBy}, {@code groupingByConcurrent}, {@code countingBy},
+     * {@code countingToIntBy}) do; {@code toMap}, {@code toMultimap} and
      * {@link com.landawn.abacus.util.stream.Stream#groupTo(com.landawn.abacus.util.Throwables.Function) Stream.groupTo}
-     * and the rest of this class.
+     * accept a {@code null} key (when the map permits one).
      *
-     * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code keyMapper} maps an element to a {@code null} key.</p>
+     * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code keyMapper} maps an element to a {@code null} key or if {@code mapFactory} returns {@code null}.</p>
+     *
+     * <p><b>Null group results:</b> unlike {@link #groupingBy(Function, Collector, Supplier)}, which keeps a group whose
+     * downstream result is {@code null}, this collector cannot store one: the JDK's {@code ConcurrentMap} implementations
+     * hold no {@code null} values, so the reduction fails with a {@link NullPointerException} when the downstream finisher
+     * returns {@code null} for a group, or when the supplier or the combiner of an {@code IDENTITY_FINISH} downstream returns
+     * {@code null} ("downstream supplier returned null", "downstream combiner returned null").</p>
      *
      * @param <T> the type of input elements
      * @param <K> the type of keys
@@ -8681,7 +9347,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @param downstream a collector implementing the downstream reduction
      * @param mapFactory a supplier providing a new empty concurrent map into which the results will be inserted
      * @return a concurrent {@code Collector} implementing the cascaded group-by operation
-     * @throws IllegalArgumentException if any of {@code keyMapper}, {@code downstream}, {@code mapFactory} is {@code null}.
+     * @throws IllegalArgumentException if any of {@code keyMapper}, {@code downstream}, {@code mapFactory} is {@code null}, or if the supplier, accumulator or combiner of {@code downstream} is {@code null}.
      * @see java.util.stream.Collectors#groupingByConcurrent(Function, Supplier, Collector)
      */
     public static <T, K, A, D, M extends ConcurrentMap<K, D>> Collector<T, ?, M> groupingByConcurrent(final Function<? super T, ? extends K> keyMapper,
@@ -8690,9 +9356,104 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
         N.checkArgNotNull(downstream, cs.downstream);
         N.checkArgNotNull(mapFactory, cs.mapFactory);
 
-        final Supplier<M> mapSupplier = (Supplier<M>) mapFactory;
+        final Supplier<A> downstreamSupplier = downstream.supplier();
+        final BiConsumer<A, ? super T> downstreamAccumulator = downstream.accumulator();
+        final BinaryOperator<A> downstreamCombiner = downstream.combiner();
+        checkDownstreamComponents(downstreamSupplier, downstreamAccumulator, downstreamCombiner);
+        final Set<Characteristics> downstreamCharacteristics = characteristicsOrEmpty(downstream);
+        final boolean isConcurrent = downstreamCharacteristics.contains(Characteristics.CONCURRENT);
 
-        return java.util.stream.Collectors.groupingByConcurrent(rejectNullKey(keyMapper), mapSupplier, downstream);
+        if (downstreamCharacteristics.contains(Characteristics.IDENTITY_FINISH)) {
+            @SuppressWarnings("unchecked")
+            final Supplier<ConcurrentMap<K, A>> mangledFactory = () -> (ConcurrentMap<K, A>) N.requireNonNull(mapFactory.get(), "mapFactory returned null");
+            final BiConsumer<ConcurrentMap<K, A>, T> accumulator;
+            // deep review 2026-11-27 G08: one mapping function for every element, as in the non-identity path below, instead
+            // of a capturing lambda allocated per accumulated element.
+            final Function<K, A> newContainer = k -> Objects.requireNonNull(downstreamSupplier.get(), "downstream supplier returned null");
+
+            if (isConcurrent) {
+                accumulator = (m, t) -> {
+                    final K key = N.requireNonNull(keyMapper.apply(t), "element cannot be mapped to a null key");
+                    final A resultContainer = m.computeIfAbsent(key, newContainer);
+                    downstreamAccumulator.accept(resultContainer, t);
+                };
+            } else {
+                accumulator = (m, t) -> {
+                    final K key = N.requireNonNull(keyMapper.apply(t), "element cannot be mapped to a null key");
+                    final A resultContainer = m.computeIfAbsent(key, newContainer);
+
+                    synchronized (resultContainer) {
+                        downstreamAccumulator.accept(resultContainer, t);
+                    }
+                };
+            }
+
+            // deep review 2026-12-04 G09: ConcurrentMap.merge removes the key when the remapping function returns null, which
+            // silently dropped a group whose combined container was null. The map cannot hold that group's result, so fail as
+            // for a null container from the downstream supplier (the non-IDENTITY_FINISH path below keeps such a container).
+            final BiFunction<A, A, A> nonNullCombiner = (a, b) -> Objects.requireNonNull(downstreamCombiner.apply(a, b), "downstream combiner returned null");
+
+            final BinaryOperator<ConcurrentMap<K, A>> combiner = (m1, m2) -> {
+                for (final Map.Entry<K, A> e : m2.entrySet()) {
+                    m1.merge(e.getKey(), e.getValue(), nonNullCombiner);
+                }
+
+                return m1;
+            };
+
+            @SuppressWarnings("unchecked")
+            final Collector<T, ?, M> result = (Collector<T, ?, M>) create(mangledFactory, accumulator, combiner, CH_CONCURRENT_ID);
+            return result;
+        }
+
+        final Function<A, D> downstreamFinisher = downstreamFinisher(downstream, downstreamCharacteristics);
+        @SuppressWarnings("unchecked")
+        final Supplier<ConcurrentMap<K, ValueBox<A>>> mangledFactory = () -> (ConcurrentMap<K, ValueBox<A>>) N.requireNonNull(mapFactory.get(),
+                "mapFactory returned null");
+        final BiConsumer<ConcurrentMap<K, ValueBox<A>>, T> accumulator;
+
+        // Wrap each group's accumulator in a non-null ValueBox so ConcurrentMap.computeIfAbsent and per-key synchronization
+        // work even when downstreamSupplier.get() or downstreamCombiner.apply(...) returns null.
+        // One mapping function for every element instead of a capturing lambda allocated per element (review 2026-11-27).
+        final Function<K, ValueBox<A>> newBox = k -> new ValueBox<>(downstreamSupplier.get());
+
+        if (isConcurrent) {
+            accumulator = (m, t) -> {
+                final K key = N.requireNonNull(keyMapper.apply(t), "element cannot be mapped to a null key");
+                final ValueBox<A> box = m.computeIfAbsent(key, newBox);
+                downstreamAccumulator.accept(box.value, t);
+            };
+        } else {
+            accumulator = (m, t) -> {
+                final K key = N.requireNonNull(keyMapper.apply(t), "element cannot be mapped to a null key");
+                final ValueBox<A> box = m.computeIfAbsent(key, newBox);
+
+                synchronized (box) {
+                    downstreamAccumulator.accept(box.value, t);
+                }
+            };
+        }
+
+        final BinaryOperator<ValueBox<A>> boxCombiner = (b1, b2) -> {
+            b1.value = downstreamCombiner.apply(b1.value, b2.value);
+            return b1;
+        };
+
+        final BinaryOperator<ConcurrentMap<K, ValueBox<A>>> combiner = (m1, m2) -> {
+            for (final Map.Entry<K, ValueBox<A>> e : m2.entrySet()) {
+                m1.merge(e.getKey(), e.getValue(), boxCombiner);
+            }
+
+            return m1;
+        };
+
+        @SuppressWarnings("unchecked")
+        final Function<ConcurrentMap<K, ValueBox<A>>, M> finisher = intermediate -> {
+            replaceAll((Map<K, Object>) (Map<?, ?>) intermediate, (k, v) -> downstreamFinisher.apply(((ValueBox<A>) v).value));
+            return (M) intermediate;
+        };
+
+        return create(mangledFactory, accumulator, combiner, finisher, CH_CONCURRENT_NOID);
     }
 
     /**
@@ -8760,45 +9521,38 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @param predicate a predicate used for classifying input elements
      * @param downstream a collector implementing the downstream reduction
      * @return a {@code Collector} implementing the cascaded partitioning operation
-     * @throws IllegalArgumentException if {@code predicate} or {@code downstream} is {@code null}.
+     * @throws IllegalArgumentException if {@code predicate} or {@code downstream} is {@code null}, or if the supplier, accumulator or combiner of {@code downstream} is {@code null}.
      */
     public static <T, A, D> Collector<T, ?, Map<Boolean, D>> partitioningBy(final Predicate<? super T> predicate, final Collector<? super T, A, D> downstream)
             throws IllegalArgumentException {
         N.checkArgNotNull(predicate, cs.predicate);
         N.checkArgNotNull(downstream, cs.downstream);
 
+        final Set<Characteristics> downstreamCharacteristics = characteristicsOrEmpty(downstream);
         final Supplier<A> downstreamSupplier = downstream.supplier();
         final BiConsumer<A, ? super T> downstreamAccumulator = downstream.accumulator();
         final BinaryOperator<A> op = downstream.combiner();
-        final Function<A, D> downstreamFinisher = downstream.finisher();
+        checkDownstreamComponents(downstreamSupplier, downstreamAccumulator, op);
+        final Function<A, D> downstreamFinisher = downstreamFinisher(downstream, downstreamCharacteristics);
 
-        final Supplier<Map<Boolean, A>> supplier = () -> {
-            final Map<Boolean, A> map = N.newHashMap(2);
-            map.put(true, downstreamSupplier.get());
-            map.put(false, downstreamSupplier.get());
-            return map;
-        };
+        final Supplier<Pair<A, A>> supplier = () -> Pair.of(downstreamSupplier.get(), downstreamSupplier.get());
 
-        final BiConsumer<Map<Boolean, A>, T> accumulator = (a, t) -> downstreamAccumulator
-                .accept(predicate.test(t) ? a.get(Boolean.TRUE) : a.get(Boolean.FALSE), t);
+        final BiConsumer<Pair<A, A>, T> accumulator = (a, t) -> downstreamAccumulator.accept(predicate.test(t) ? a.left() : a.right(), t);
 
-        final BinaryOperator<Map<Boolean, A>> combiner = (a, b) -> {
-            a.put(Boolean.TRUE, op.apply(a.get(Boolean.TRUE), b.get(Boolean.TRUE)));
-            a.put(Boolean.FALSE, op.apply(a.get(Boolean.FALSE), b.get(Boolean.FALSE)));
+        final BinaryOperator<Pair<A, A>> combiner = (a, b) -> {
+            a.setLeft(op.apply(a.left(), b.left()));
+            a.setRight(op.apply(a.right(), b.right()));
             return a;
         };
 
-        final Function<Map<Boolean, A>, Map<Boolean, D>> finisher = a -> {
-            @SuppressWarnings("rawtypes")
-            final Map<Boolean, D> result = (Map) a;
-
-            result.put(Boolean.TRUE, downstreamFinisher.apply(a.get(Boolean.TRUE)));
-            result.put(Boolean.FALSE, downstreamFinisher.apply(a.get(Boolean.FALSE)));
-
+        final Function<Pair<A, A>, Map<Boolean, D>> finisher = a -> {
+            final Map<Boolean, D> result = N.newHashMap(2);
+            result.put(Boolean.TRUE, downstreamFinisher.apply(a.left()));
+            result.put(Boolean.FALSE, downstreamFinisher.apply(a.right()));
             return result;
         };
 
-        final Characteristics[] characteristics = downstream.characteristics().contains(Characteristics.UNORDERED) ? CH_UNORDERED_NOID : CH_NOID;
+        final Characteristics[] characteristics = downstreamCharacteristics.contains(Characteristics.UNORDERED) ? CH_UNORDERED_NOID : CH_NOID;
         return create(supplier, accumulator, combiner, finisher, characteristics);
     }
 
@@ -8824,9 +9578,10 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * <p><b>Null keys:</b> the classifier must not map an element to a {@code null} key. Like
      * {@link java.util.stream.Collectors#groupingBy(Function) the JDK}, this collector rejects a
      * {@code null} key with a {@link NullPointerException} ("element cannot be mapped to a null key"),
-     * matching
+     * as all the grouping collectors of this class ({@code groupingBy}, {@code groupingByConcurrent}, {@code countingBy},
+     * {@code countingToIntBy}) do; {@code toMap}, {@code toMultimap} and
      * {@link com.landawn.abacus.util.stream.Stream#groupTo(com.landawn.abacus.util.Throwables.Function) Stream.groupTo}
-     * and the rest of this class.
+     * accept a {@code null} key (when the map permits one).
      *
      * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code keyMapper} maps an element to a {@code null} key.</p>
      *
@@ -8869,11 +9624,12 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * <p><b>Null keys:</b> the classifier must not map an element to a {@code null} key. Like
      * {@link java.util.stream.Collectors#groupingBy(Function) the JDK}, this collector rejects a
      * {@code null} key with a {@link NullPointerException} ("element cannot be mapped to a null key"),
-     * matching
+     * as all the grouping collectors of this class ({@code groupingBy}, {@code groupingByConcurrent}, {@code countingBy},
+     * {@code countingToIntBy}) do; {@code toMap}, {@code toMultimap} and
      * {@link com.landawn.abacus.util.stream.Stream#groupTo(com.landawn.abacus.util.Throwables.Function) Stream.groupTo}
-     * and the rest of this class.
+     * accept a {@code null} key (when the map permits one).
      *
-     * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code keyMapper} maps an element to a {@code null} key.</p>
+     * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code keyMapper} maps an element to a {@code null} key or if {@code mapFactory} returns {@code null}.</p>
      *
      * @param <T> the type of input elements
      * @param <K> the type of keys
@@ -8915,9 +9671,10 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * <p><b>Null keys:</b> the classifier must not map an element to a {@code null} key. Like
      * {@link java.util.stream.Collectors#groupingBy(Function) the JDK}, this collector rejects a
      * {@code null} key with a {@link NullPointerException} ("element cannot be mapped to a null key"),
-     * matching
+     * as all the grouping collectors of this class ({@code groupingBy}, {@code groupingByConcurrent}, {@code countingBy},
+     * {@code countingToIntBy}) do; {@code toMap}, {@code toMultimap} and
      * {@link com.landawn.abacus.util.stream.Stream#groupTo(com.landawn.abacus.util.Throwables.Function) Stream.groupTo}
-     * and the rest of this class.
+     * accept a {@code null} key (when the map permits one).
      *
      * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code keyMapper} maps an element to a {@code null} key.</p>
      *
@@ -8959,11 +9716,12 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * <p><b>Null keys:</b> the classifier must not map an element to a {@code null} key. Like
      * {@link java.util.stream.Collectors#groupingBy(Function) the JDK}, this collector rejects a
      * {@code null} key with a {@link NullPointerException} ("element cannot be mapped to a null key"),
-     * matching
+     * as all the grouping collectors of this class ({@code groupingBy}, {@code groupingByConcurrent}, {@code countingBy},
+     * {@code countingToIntBy}) do; {@code toMap}, {@code toMultimap} and
      * {@link com.landawn.abacus.util.stream.Stream#groupTo(com.landawn.abacus.util.Throwables.Function) Stream.groupTo}
-     * and the rest of this class.
+     * accept a {@code null} key (when the map permits one).
      *
-     * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code keyMapper} maps an element to a {@code null} key.</p>
+     * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code keyMapper} maps an element to a {@code null} key or if {@code mapFactory} returns {@code null}.</p>
      *
      * @param <T> the type of input elements
      * @param <K> the type of keys
@@ -9075,7 +9833,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      *     .collect(Collectors.toMap(Suppliers.ofTreeMap()));
      * }</pre>
      *
-     * <p>During reduction, the returned collector throws {@link IllegalStateException} if duplicate keys are encountered.</p>
+     * <p>During reduction, the returned collector throws {@link IllegalStateException} if duplicate keys are encountered,
+     * and {@link NullPointerException} if {@code mapFactory} returns {@code null}, also for an empty stream.</p>
      *
      * @param <K> the type of keys
      * @param <V> the type of values
@@ -9113,6 +9872,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * LinkedHashMap<String, Integer> summedMap = entries.stream()
      *     .collect(Collectors.toMap(Integer::sum, () -> new LinkedHashMap<String, Integer>()));
      * }</pre>
+     *
+     * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code mapFactory} returns {@code null}, also for an empty stream.</p>
      *
      * @param <K> the type of keys
      * @param <V> the type of values
@@ -9263,7 +10024,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * // returns {apple=5, banana=6, cherry=6} (sorted by key)
      * }</pre>
      *
-     * <p>During reduction, the returned collector throws {@link IllegalStateException} if duplicate keys are encountered.</p>
+     * <p>During reduction, the returned collector throws {@link IllegalStateException} if duplicate keys are encountered,
+     * and {@link NullPointerException} if {@code mapFactory} returns {@code null}, also for an empty stream.</p>
      *
      * @param <T> the type of input elements
      * @param <K> the output type of the key mapping function
@@ -9327,6 +10089,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * // returns {a=1,3, b=2} (maintains insertion order)
      * }</pre>
      *
+     * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code mapFactory} returns {@code null}, also for an empty stream.</p>
+     *
      * @param <T> the type of input elements
      * @param <K> the output type of the key mapping function
      * @param <V> the output type of the value mapping function
@@ -9364,7 +10128,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
 
         final BinaryOperator<M> combiner = mapMerger(mergeFunction);
 
-        return create(mapFactory, accumulator, combiner, CH_ID);
+        return create(nonNullFactory(mapFactory, "mapFactory returned null"), accumulator, combiner, CH_ID);
     }
 
     /**
@@ -9548,7 +10312,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      *         String::length));
      * }</pre>
      *
-     * <p>During reduction, the returned collector throws {@link IllegalStateException} if duplicate keys are encountered.</p>
+     * <p>During reduction, the returned collector throws {@link IllegalStateException} if duplicate keys are encountered,
+     * and {@link NullPointerException} if a mapped key or value is {@code null}.</p>
      *
      * @param <T> the type of input elements
      * @param <K> the output type of the key mapping function
@@ -9585,6 +10350,9 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      *         Item::getValue,
      *         Integer::sum));
      * }</pre>
+     *
+     * <p>During reduction, the returned collector throws {@link NullPointerException} if a mapped key or value is
+     * {@code null}.</p>
      *
      * @param <T> the type of input elements
      * @param <K> the output type of the key mapping function
@@ -9714,7 +10482,10 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      *         String::length));
      * }</pre>
      *
-     * <p>During reduction, the returned collector throws {@link IllegalStateException} if duplicate keys are encountered.</p>
+     * <p>During reduction, the returned collector throws {@link IllegalStateException} if duplicate keys are encountered,
+     * and {@link NullPointerException} if a mapped key or value is {@code null}: unlike {@link #toMap(Function, Function)},
+     * the {@code ConcurrentHashMap} it fills holds neither (see
+     * {@link #toConcurrentMap(Function, Function, BinaryOperator, Supplier)}).</p>
      *
      * @param <T> the type of input elements
      * @param <K> the output type of the key mapping function
@@ -9752,7 +10523,10 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      *         ConcurrentSkipListMap::new));
      * }</pre>
      *
-     * <p>During reduction, the returned collector throws {@link IllegalStateException} if duplicate keys are encountered.</p>
+     * <p>During reduction, the returned collector throws {@link IllegalStateException} if duplicate keys are encountered,
+     * and {@link NullPointerException} if a mapped value is {@code null}, if a mapped key is {@code null} and the map
+     * rejects {@code null} keys (see {@link #toConcurrentMap(Function, Function, BinaryOperator, Supplier)}), or if
+     * {@code mapFactory} returns {@code null}.</p>
      *
      * @param <T> the type of input elements
      * @param <K> the output type of the key mapping function
@@ -9796,6 +10570,10 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      *         Integer::sum));
      * }</pre>
      *
+     * <p>During reduction, the returned collector throws {@link NullPointerException} if a mapped key or value is
+     * {@code null}: unlike {@link #toMap(Function, Function, BinaryOperator)}, the {@code ConcurrentHashMap} it fills holds
+     * neither (see {@link #toConcurrentMap(Function, Function, BinaryOperator, Supplier)}).</p>
+     *
      * @param <T> the type of input elements
      * @param <K> the output type of the key mapping function
      * @param <V> the output type of the value mapping function
@@ -9832,7 +10610,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * this collector does <i>not</i> perform null-safe merging. It applies the {@code null} policy of
      * {@link ConcurrentMap#merge(Object, Object, BiFunction)}: a {@code null} value is rejected with a
      * {@code NullPointerException} and the map implementation's null-key policy applies. With the default
-     * {@link Fn#throwingMerger()} (what the two- and three-argument overloads pass) the insert is done with
+     * {@link Fn#throwingMerger()} (what {@link #toConcurrentMap(Function, Function)} and
+     * {@link #toConcurrentMap(Function, Function, Supplier)} pass) the insert is done with
      * {@code putIfAbsent}, so that the duplicate-key message can name the key; any other merge function goes through
      * {@code merge}. The default
      * {@link java.util.concurrent.ConcurrentHashMap} (and most {@link ConcurrentMap} implementations)
@@ -9842,6 +10621,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      *
      * <p>As with {@code ConcurrentMap.merge}, if the merge function returns {@code null} for a
      * duplicate key, that key is removed from the result.</p>
+     *
+     * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code mapFactory} returns {@code null}, also for an empty stream.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -9889,7 +10670,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
 
         final BinaryOperator<M> combiner = concurrentMapMerger(mergeFunction);
 
-        return create(mapFactory, accumulator, combiner, CH_CONCURRENT_ID);
+        return create(nonNullFactory(mapFactory, "mapFactory returned null"), accumulator, combiner, CH_CONCURRENT_ID);
     }
 
     /**
@@ -9911,7 +10692,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * }</pre>
      *
      * <p>During reduction, the returned collector throws {@link IllegalStateException} if duplicate keys are encountered.
-     * During reduction, the returned collector throws {@link IllegalArgumentException} if inserting a new mapping would use a null key or value, or a value for a new key or a merged value is already bound to a different key.</p>
+     * During reduction, the returned collector throws {@link IllegalArgumentException} if the key or mapped value is {@code null}, or if a value is already bound to a different key.</p>
      *
      * @param <T> the type of input elements
      * @param <K> the output type of the key mapping function
@@ -9957,7 +10738,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * {@code reference to toBiMap is ambiguous}.
      *
      * <p>During reduction, the returned collector throws {@link IllegalStateException} if duplicate keys are encountered.
-     * During reduction, the returned collector throws {@link IllegalArgumentException} if inserting a new mapping would use a null key or value, or a value for a new key or a merged value is already bound to a different key.</p>
+     * During reduction, the returned collector throws {@link IllegalArgumentException} if the key or mapped value is {@code null}, or if a value is already bound to a different key.
+     * During reduction, the returned collector throws {@link NullPointerException} if {@code mapFactory} returns {@code null}, also for an empty stream.</p>
      *
      * @param <T> the type of input elements
      * @param <K> the output type of the key mapping function
@@ -9970,7 +10752,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @throws IllegalArgumentException if any of {@code keyMapper}, {@code valueMapper}, or {@code mapFactory} is {@code null}.
      */
     public static <T, K, V> Collector<T, ?, BiMap<K, V>> toBiMap(final Function<? super T, ? extends K> keyMapper,
-            final Function<? super T, ? extends V> valueMapper, final Supplier<BiMap<K, V>> mapFactory) throws IllegalArgumentException {
+            final Function<? super T, ? extends V> valueMapper, final Supplier<? extends BiMap<K, V>> mapFactory) throws IllegalArgumentException {
         N.checkArgNotNull(keyMapper, cs.keyMapper);
         N.checkArgNotNull(valueMapper, cs.valueMapper);
         N.checkArgNotNull(mapFactory, cs.mapFactory);
@@ -10002,7 +10784,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * // returns {a=13, b=2}
      * }</pre>
      *
-     * <p>During reduction, the returned collector throws {@link IllegalArgumentException} if inserting a new mapping would use a null key or value, or a value for a new key or a merged value is already bound to a different key.</p>
+     * <p>During reduction, the returned collector throws {@link IllegalArgumentException} if the key or mapped value is {@code null}, or if a value for a new key or a merged value is already bound to a different key.</p>
      *
      * @param <T> the type of input elements
      * @param <K> the output type of the key mapping function
@@ -10045,7 +10827,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      *         Suppliers.ofBiMap()));
      * }</pre>
      *
-     * <p>During reduction, the returned collector throws {@link IllegalArgumentException} if inserting a new mapping would use a null key or value, or a value for a new key or a merged value is already bound to a different key.</p>
+     * <p>During reduction, the returned collector throws {@link IllegalArgumentException} if the key or mapped value is {@code null}, or if a value for a new key or a merged value is already bound to a different key.
+     * During reduction, the returned collector throws {@link NullPointerException} if {@code mapFactory} returns {@code null}, also for an empty stream.</p>
      *
      * @param <T> the type of input elements
      * @param <K> the output type of the key mapping function
@@ -10062,7 +10845,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      *         {@code null}.
      */
     public static <T, K, V> Collector<T, ?, BiMap<K, V>> toBiMap(final Function<? super T, ? extends K> keyMapper,
-            final Function<? super T, ? extends V> valueMapper, final BinaryOperator<V> mergeFunction, final Supplier<BiMap<K, V>> mapFactory)
+            final Function<? super T, ? extends V> valueMapper, final BinaryOperator<V> mergeFunction, final Supplier<? extends BiMap<K, V>> mapFactory)
             throws IllegalArgumentException {
         N.checkArgNotNull(keyMapper, cs.keyMapper);
         N.checkArgNotNull(valueMapper, cs.valueMapper);
@@ -10073,7 +10856,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
 
         final BinaryOperator<BiMap<K, V>> combiner = biMapMerger(mergeFunction);
 
-        return create(mapFactory, accumulator, combiner, CH_ID);
+        return create(nonNullFactory(mapFactory, "mapFactory returned null"), accumulator, combiner, CH_ID);
     }
 
     /**
@@ -10089,15 +10872,18 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @param key the key to associate the value with
      * @param value the value to insert or merge
      * @param remappingFunction applied to the existing and the new value when the key is already present
-     * @throws IllegalArgumentException if the key or the value to store is {@code null}, or if the value to store is already
+     * @throws IllegalArgumentException if {@code key} or {@code value} is {@code null}, or if the value to store is already
      *         bound to a different key in {@code biMap}
      */
     static <K, V> void merge(final BiMap<K, V> biMap, final K key, final V value, final BiFunction<? super V, ? super V, ? extends V> remappingFunction)
             throws IllegalArgumentException {
+        if (key == null || value == null) {
+            throw new IllegalArgumentException("Key and value cannot be null");
+        }
 
         final V oldValue = biMap.get(key);
 
-        if (oldValue == null && !biMap.containsKey(key)) {
+        if (oldValue == null) {
             biMap.put(key, value);
         } else {
             final V newValue = mergeValues(key, oldValue, value, remappingFunction);
@@ -10150,12 +10936,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @param <V> the type of map values
      * @return a {@code Collector} which collects {@code Map.Entry} elements into a {@code ListMultimap}
      */
-    @SuppressWarnings("rawtypes")
     public static <K, V> Collector<Map.Entry<K, V>, ?, ListMultimap<K, V>> toMultimap() {
-        final Function<Map.Entry<? extends K, ? extends V>, ? extends K> keyMapper = (Function) Fn.key();
-        final Function<Map.Entry<? extends K, ? extends V>, ? extends V> valueMapper = (Function) Fn.value();
-
-        return toMultimap(keyMapper, valueMapper);
+        return toMultimap(Fn.key(), Fn.value());
     }
 
     /**
@@ -10179,6 +10961,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * overloads), so the compiler cannot choose between this overload and
      * {@link #toMultimap(Function)} and reports {@code reference to toMultimap is ambiguous}.
      *
+     * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code mapFactory} returns {@code null}, also for an empty stream.</p>
+     *
      * @param <K> the type of map keys
      * @param <V> the type of map values
      * @param <C> the type of collection used to store values
@@ -10188,15 +10972,11 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @return a {@code Collector} which collects {@code Map.Entry} elements into a {@code Multimap}
      * @throws IllegalArgumentException if {@code mapFactory} is {@code null}.
      */
-    @SuppressWarnings("rawtypes")
     public static <K, V, C extends Collection<V>, M extends Multimap<K, V, C>> Collector<Map.Entry<K, V>, ?, M> toMultimap(
             final Supplier<? extends M> mapFactory) throws IllegalArgumentException {
         N.checkArgNotNull(mapFactory, cs.mapFactory);
 
-        final Function<Map.Entry<? extends K, ? extends V>, ? extends K> keyMapper = (Function) Fn.key();
-        final Function<Map.Entry<? extends K, ? extends V>, ? extends V> valueMapper = (Function) Fn.value();
-
-        return toMultimap(keyMapper, valueMapper, mapFactory);
+        return toMultimap(Fn.key(), Fn.value(), mapFactory);
     }
 
     /**
@@ -10250,6 +11030,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * <i>inexact</i> method reference, so the compiler cannot choose between this overload and
      * {@link #toMultimap(Function, Function)} and reports
      * {@code reference to toMultimap is ambiguous}.
+     *
+     * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code mapFactory} returns {@code null}, also for an empty stream.</p>
      *
      * @param <T> the type of input elements
      * @param <K> the output type of the key mapping function
@@ -10326,6 +11108,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * // Keys are sorted
      * }</pre>
      *
+     * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code mapFactory} returns {@code null}, also for an empty stream.</p>
+     *
      * @param <T> the type of input elements
      * @param <K> the output type of the key mapping function
      * @param <V> the output type of the value mapping function
@@ -10352,7 +11136,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
 
         // Values per key are documented to be collected in encounter order (ListMultimap by default),
         // so this collector must NOT be UNORDERED.
-        return create(mapFactory, accumulator, combiner, CH_ID);
+        return create(nonNullFactory(mapFactory, "mapFactory returned null"), accumulator, combiner, CH_ID);
     }
 
     /**
@@ -10417,6 +11201,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * // Tags are deduplicated within each category
      * }</pre>
      *
+     * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code mapFactory} returns {@code null}, also for an empty stream.</p>
+     *
      * @param <T> the type of input elements
      * @param <K> the output type of the key mapping function
      * @param <V> the type of values in the resulting multimap
@@ -10440,14 +11226,24 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
 
         final BiConsumer<M, T> accumulator = (map, element) -> {
             final K key = keyMapper.apply(element);
+            @SuppressWarnings("resource")
+            final Stream<? extends V> stream = flatValueExtractor.apply(element);
 
-            try (Stream<? extends V> stream = flatValueExtractor.apply(element)) {
+            try {
+                final ObjIterator<? extends V> iter = StreamBase.iterate(stream);
+
+                while (iter.hasNext()) {
+                    map.put(key, iter.next());
+                }
+            } catch (final Throwable e) {
                 if (stream != null) {
-                    if (stream.isParallel()) {
-                        stream.sequential().forEach(value -> map.put(key, value));
-                    } else {
-                        stream.forEach(value -> map.put(key, value));
-                    }
+                    stream.closeAfterFailure(e);
+                }
+
+                throw e;
+            } finally {
+                if (stream != null) {
+                    stream.close();
                 }
             }
         };
@@ -10455,7 +11251,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
         final BinaryOperator<M> combiner = Collectors.multimapMerger();
 
         // Per-key values follow encounter order; keep ordered (no UNORDERED); see toMultimap.
-        return create(mapFactory, accumulator, combiner, CH_ID);
+        return create(nonNullFactory(mapFactory, "mapFactory returned null"), accumulator, combiner, CH_ID);
     }
 
     /**
@@ -10465,7 +11261,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      *
      * <p>This collector is similar to {@link #flatMappingValueToMultimap(Function, Function)} but works with
      * collections instead of streams. Each input element is mapped to a collection of values
-     * that are all associated with the same key.</p>
+     * that are all associated with the same key. A {@code null} or empty collection contributes no values.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -10500,7 +11296,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * a collection of values for each input element, using the specified map factory.
      *
      * <p>This collector allows you to specify the exact type of {@code Multimap} to use
-     * while flat mapping collections of values.</p>
+     * while flat mapping collections of values. A {@code null} or empty collection contributes no values.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -10512,6 +11308,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      *         Suppliers.ofListMultimap(TreeMap.class)));
      * // Category keys are sorted; values retain encounter order
      * }</pre>
+     *
+     * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code mapFactory} returns {@code null}, also for an empty stream.</p>
      *
      * @param <T> the type of input elements
      * @param <K> the output type of the key mapping function
@@ -10538,17 +11336,13 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
             final K key = keyMapper.apply(element);
             final Collection<? extends V> values = flatValueExtractor.apply(element);
 
-            if (N.notEmpty(values)) {
-                for (final V value : values) {
-                    map.put(key, value);
-                }
-            }
+            map.putValues(key, values);
         };
 
         final BinaryOperator<M> combiner = Collectors.multimapMerger();
 
         // Per-key values follow encounter order; keep ordered (no UNORDERED); see toMultimap.
-        return create(mapFactory, accumulator, combiner, CH_ID);
+        return create(nonNullFactory(mapFactory, "mapFactory returned null"), accumulator, combiner, CH_ID);
     }
 
     /**
@@ -10590,8 +11384,9 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @throws IllegalArgumentException if {@code flatKeyExtractor} or {@code valueMapper} is {@code null}.
      * @see Collectors#toMultimap(Function, Function)
      */
-    public static <T, K, V> Collector<T, ?, ListMultimap<K, V>> flatMappingKeyToMultimap(final Function<? super T, Stream<? extends K>> flatKeyExtractor,
-            final Function<? super T, ? extends V> valueMapper) throws IllegalArgumentException {
+    public static <T, K, V> Collector<T, ?, ListMultimap<K, V>> flatMappingKeyToMultimap(
+            final Function<? super T, ? extends Stream<? extends K>> flatKeyExtractor, final Function<? super T, ? extends V> valueMapper)
+            throws IllegalArgumentException {
         N.checkArgNotNull(flatKeyExtractor, cs.flatKeyExtractor);
         N.checkArgNotNull(valueMapper, cs.valueMapper);
 
@@ -10626,6 +11421,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      *     ));
      * }</pre>
      *
+     * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code mapFactory} returns {@code null}, also for an empty stream.</p>
+     *
      * @param <T> the type of input elements
      * @param <K> the type of keys in the multimap
      * @param <V> the type of values in the multimap
@@ -10642,7 +11439,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @see Collectors#toMultimap(Function, Function, Supplier)
      */
     public static <T, K, V, C extends Collection<V>, M extends Multimap<K, V, C>> Collector<T, ?, M> flatMappingKeyToMultimap(
-            final Function<? super T, Stream<? extends K>> flatKeyExtractor, final Function<? super T, ? extends V> valueMapper,
+            final Function<? super T, ? extends Stream<? extends K>> flatKeyExtractor, final Function<? super T, ? extends V> valueMapper,
             final Supplier<? extends M> mapFactory) throws IllegalArgumentException {
         N.checkArgNotNull(flatKeyExtractor, cs.flatKeyExtractor);
         N.checkArgNotNull(valueMapper, cs.valueMapper);
@@ -10650,14 +11447,24 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
 
         final BiConsumer<M, T> accumulator = (map, element) -> {
             final V value = valueMapper.apply(element);
+            @SuppressWarnings("resource")
+            final Stream<? extends K> stream = flatKeyExtractor.apply(element);
 
-            try (Stream<? extends K> stream = flatKeyExtractor.apply(element)) {
+            try {
+                final ObjIterator<? extends K> iter = StreamBase.iterate(stream);
+
+                while (iter.hasNext()) {
+                    map.put(iter.next(), value);
+                }
+            } catch (final Throwable e) {
                 if (stream != null) {
-                    if (stream.isParallel()) {
-                        stream.sequential().forEach(key -> map.put(key, value));
-                    } else {
-                        stream.forEach(key -> map.put(key, value));
-                    }
+                    stream.closeAfterFailure(e);
+                }
+
+                throw e;
+            } finally {
+                if (stream != null) {
+                    stream.close();
                 }
             }
         };
@@ -10665,7 +11472,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
         final BinaryOperator<M> combiner = Collectors.multimapMerger();
 
         // Per-key values follow encounter order; keep ordered (no UNORDERED); see toMultimap.
-        return create(mapFactory, accumulator, combiner, CH_ID);
+        return create(nonNullFactory(mapFactory, "mapFactory returned null"), accumulator, combiner, CH_ID);
     }
 
     /**
@@ -10677,7 +11484,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * can be more convenient when the keys are already available as a collection. Each
      * key from the collection is associated with the value extracted by the value mapper.</p>
      *
-     * <p>The method handles empty key collections gracefully by not adding any entries
+     * <p>The method handles {@code null} or empty key collections gracefully by not adding any entries
      * to the multimap for such elements. The resulting multimap allows duplicate key-value
      * pairs and preserves the encounter order of values for each key.</p>
      *
@@ -10720,7 +11527,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * each element, and the value mapper extracts the value to be associated with those keys.
      * Each key from the collection is paired with the extracted value and added to the multimap.</p>
      *
-     * <p>The method handles empty key collections gracefully by not adding any entries
+     * <p>The method handles {@code null} or empty key collections gracefully by not adding any entries
      * to the multimap for such elements. The behavior of the resulting multimap (such as
      * whether it allows duplicate key-value pairs) depends on the implementation provided
      * by the map factory.</p>
@@ -10735,6 +11542,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      *         Suppliers.ofSetMultimap()
      *     ));
      * }</pre>
+     *
+     * <p>During reduction, the returned collector throws {@link NullPointerException} if {@code mapFactory} returns {@code null}, also for an empty stream.</p>
      *
      * @param <T> the type of input elements
      * @param <K> the type of keys in the multimap
@@ -10772,13 +11581,16 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
         final BinaryOperator<M> combiner = Collectors.multimapMerger();
 
         // Per-key values follow encounter order; keep ordered (no UNORDERED); see toMultimap.
-        return create(mapFactory, accumulator, combiner, CH_ID);
+        return create(nonNullFactory(mapFactory, "mapFactory returned null"), accumulator, combiner, CH_ID);
     }
 
     /**
      * Replaces each value of {@code map} in place with the result of applying {@code function} to that
      * entry's key and value, using the map's replacement operation so maps with immutable entry views
-     * are supported. Exceptions from {@code function} are propagated unchanged.
+     * are supported. If that operation rejects writing back the first result with
+     * {@link UnsupportedOperationException} (an entry set without {@code Entry.setValue}), the values are
+     * replaced with {@code put} instead, reusing that first result; any other {@code UnsupportedOperationException}
+     * is rethrown. Exceptions from {@code function} are propagated unchanged.
      *
      * @param <K> the key type of the map
      * @param <V> the value type of the map
@@ -10787,10 +11599,87 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @throws ConcurrentModificationException if the backing map detects concurrent structural modification while replacing its entries
      */
     static <K, V> void replaceAll(final Map<K, V> map, final BiFunction<? super K, ? super V, ? extends V> function) throws ConcurrentModificationException {
-
         if (!map.isEmpty()) {
-            map.replaceAll(function);
+            // deep review 2026-11-27 G08: typed fields instead of an Object[] whose call counter boxed a new Integer per
+            // entry once past the Integer cache; the counter saturates at 2 because only "exactly one call" matters.
+            final ReplaceAllProgress<K, V> progress = new ReplaceAllProgress<>();
+
+            try {
+                map.replaceAll((k, v) -> {
+                    progress.inProgress = true;
+                    final V newValue = function.apply(k, v);
+                    progress.inProgress = false;
+                    progress.lastKey = k;
+                    progress.lastValue = newValue;
+
+                    if (progress.completedCalls < 2) {
+                        progress.completedCalls++;
+                    }
+
+                    return newValue;
+                });
+            } catch (final UnsupportedOperationException e) {
+                // Fall back only when exactly one call completed and nothing else ran: the map rejected writing back the
+                // first result (an entrySet() without Entry.setValue). With more completed calls the map may already hold
+                // finished values (it commits entry by entry) or would get every function call twice (it computes all
+                // values first), so the failure is rethrown instead of applying the function again (review 2026-11-27).
+                if (progress.inProgress || progress.completedCalls != 1) {
+                    throw e;
+                }
+
+                // Fallback for mutable maps whose entrySet() does not implement Entry.setValue, reusing the first computed value.
+                final K firstKey = progress.lastKey;
+                final V firstVal = progress.lastValue;
+                final List<Map.Entry<K, V>> entries = new ArrayList<>(map.entrySet());
+                // The entry whose value was already computed: the same key instance if the map still holds it (a map with
+                // identity or custom key equivalence may hold several keys that are equal() to it), else the equal() one.
+                int firstIndex = -1;
+
+                for (int i = 0, size = entries.size(); i < size; i++) {
+                    if (entries.get(i).getKey() == firstKey) {
+                        firstIndex = i;
+                        break;
+                    }
+                }
+
+                if (firstIndex < 0) {
+                    for (int i = 0, size = entries.size(); i < size; i++) {
+                        if (Objects.equals(entries.get(i).getKey(), firstKey)) {
+                            firstIndex = i;
+                            break;
+                        }
+                    }
+                }
+
+                try {
+                    for (int i = 0, size = entries.size(); i < size; i++) {
+                        final Map.Entry<K, V> entry = entries.get(i);
+                        final K k = entry.getKey();
+
+                        if (i == firstIndex) {
+                            map.put(k, firstVal);
+                        } else {
+                            map.put(k, function.apply(k, entry.getValue()));
+                        }
+                    }
+                } catch (final Throwable fallbackFailure) { // NOSONAR
+                    StreamBase.addSuppressedIfDistinct(fallbackFailure, e);
+                    throw fallbackFailure;
+                }
+            }
         }
+    }
+
+    /** Progress of the function calls made by {@link #replaceAll(Map, BiFunction)}, read by its fallback path. */
+    private static final class ReplaceAllProgress<K, V> {
+        /** Key of the last completed call. */
+        K lastKey;
+        /** Result of the last completed call. */
+        V lastValue;
+        /** {@code true} while a call is running (so a failure came from the function itself). */
+        boolean inProgress;
+        /** Number of completed calls, saturating at 2. */
+        int completedCalls;
     }
 
     private static <K, V, M extends Map<K, V>> BinaryOperator<M> mapMerger(final BinaryOperator<V> mergeFunction) {
@@ -10847,22 +11736,7 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
 
     private static <K, U, V extends Collection<U>, M extends Multimap<K, U, V>> BinaryOperator<M> multimapMerger() {
         return (m1, m2) -> {
-            K key = null;
-            V value = null;
-            for (final Map.Entry<K, V> e : m2) {
-                key = e.getKey();
-                value = N.requireNonNull(e.getValue(), "Multimap value cannot be null");
-
-                if (N.notEmpty(value)) {
-                    final V oldValue = m1.get(key);
-
-                    if (oldValue == null) {
-                        m1.putValues(key, value);
-                    } else {
-                        oldValue.addAll(value);
-                    }
-                }
-            }
+            m1.putValues(m2);
             return m1;
         };
     }
@@ -10883,6 +11757,44 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      * @param remappingFunction applied to the existing and the new value when the key is already present
      */
     static <K, V> void merge(final Map<K, V> map, final K key, final V value, final BiFunction<? super V, ? super V, ? extends V> remappingFunction) {
+        final Class<?> mapClass = map.getClass();
+
+        if (mapClass == java.util.HashMap.class || mapClass == java.util.LinkedHashMap.class || mapClass == java.util.TreeMap.class) {
+            // deep review 2026-11-27 G08: one hash lookup instead of two for a new key, the common case of every toMap
+            // collector and terminal operation. Only the exact JDK classes: their putIfAbsent stores value for an absent
+            // key (size grows) or for a key mapped to null (size unchanged), and leaves a non-null mapping alone.
+            // deep review 2026-11-30 G09: TreeMap.putIfAbsent has the same contract, so a new key costs one tree descent
+            // instead of two (throwing merger: containsKey + put) or three (merge function: get + containsKey + put).
+            final int sizeBefore = map.size();
+            final V oldValue = map.putIfAbsent(key, value);
+
+            if (oldValue != null) {
+                final V newValue = mergeValues(key, oldValue, value, remappingFunction);
+
+                if (newValue == null) {
+                    map.remove(key);
+                } else {
+                    map.put(key, newValue);
+                }
+
+                return;
+            } else if (map.size() != sizeBefore) {
+                return;
+            }
+
+            // The key was mapped to null and putIfAbsent overwrote that null: restore it so the general path below sees
+            // (and, if it throws, leaves) the map exactly as it was.
+            map.put(key, null);
+        }
+
+        if (remappingFunction == Fn.throwingMerger()) {
+            if (map.containsKey(key)) {
+                throw duplicateKeyException(key, map.get(key), value);
+            }
+
+            map.put(key, value);
+            return;
+        }
 
         final V oldValue = map.get(key);
 
@@ -10964,6 +11876,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
      *         under the two downstream collectors and merges the results
      * @throws IllegalArgumentException if any of {@code downstream1}, {@code downstream2}, or {@code merger} is
      *         {@code null}.
+     * @throws NullPointerException if a downstream collector's supplier, accumulator or combiner, or the finisher of one without
+     *         {@code IDENTITY_FINISH}, is {@code null}
      */
     public static <T, R1, R2, R> Collector<T, ?, R> teeing(final Collector<? super T, ?, R1> downstream1, final Collector<? super T, ?, R2> downstream2,
             final BiFunction<? super R1, ? super R2, R> merger) throws IllegalArgumentException {
@@ -10971,7 +11885,20 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
         N.checkArgNotNull(downstream2, cs.downstream2);
         N.checkArgNotNull(merger, cs.merger);
 
-        return java.util.stream.Collectors.teeing(downstream1, downstream2, merger);
+        // r156 delegated to java.util.stream.Collectors.teeing, which rejects null collector components at construction
+        // with NullPointerException ("downstream1 supplier", ...): MoreCollectors.combine does the same (the finisher of
+        // an IDENTITY_FINISH collector is not consulted).
+        return MoreCollectors.combine(downstream1, downstream2, merger);
+    }
+
+    private static void requireNonNullComponents(final Collector<?, ?, ?> collector, final String name) {
+        Objects.requireNonNull(collector.supplier(), name + " supplier");
+        Objects.requireNonNull(collector.accumulator(), name + " accumulator");
+        Objects.requireNonNull(collector.combiner(), name + " combiner");
+
+        if (!StreamBase.isIdentityFinish(collector)) {
+            Objects.requireNonNull(collector.finisher(), name + " finisher");
+        }
     }
 
     /**
@@ -11408,8 +12335,10 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
             N.checkArgNotNull(secondMapper, cs.secondMapper);
 
             final BiConsumer<BigInteger[], T> accumulator = (a, t) -> {
-                a[0] = a[0].add(firstMapper.apply(t));
-                a[1] = a[1].add(secondMapper.apply(t));
+                final BigInteger v1 = Objects.requireNonNull(firstMapper.apply(t), "firstMapper returned null");
+                final BigInteger v2 = Objects.requireNonNull(secondMapper.apply(t), "secondMapper returned null");
+                a[0] = a[0].add(v1);
+                a[1] = a[1].add(v2);
             };
 
             return create(SummingBigInteger_Supplier_2, accumulator, SummingBigInteger_Combiner_2, SummingBigInteger_Finisher_2, CH_UNORDERED_NOID);
@@ -11453,9 +12382,12 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
             N.checkArgNotNull(thirdMapper, cs.thirdMapper);
 
             final BiConsumer<BigInteger[], T> accumulator = (a, t) -> {
-                a[0] = a[0].add(firstMapper.apply(t));
-                a[1] = a[1].add(secondMapper.apply(t));
-                a[2] = a[2].add(thirdMapper.apply(t));
+                final BigInteger v1 = Objects.requireNonNull(firstMapper.apply(t), "firstMapper returned null");
+                final BigInteger v2 = Objects.requireNonNull(secondMapper.apply(t), "secondMapper returned null");
+                final BigInteger v3 = Objects.requireNonNull(thirdMapper.apply(t), "thirdMapper returned null");
+                a[0] = a[0].add(v1);
+                a[1] = a[1].add(v2);
+                a[2] = a[2].add(v3);
             };
 
             return create(SummingBigInteger_Supplier_3, accumulator, SummingBigInteger_Combiner_3, SummingBigInteger_Finisher_3, CH_UNORDERED_NOID);
@@ -11495,8 +12427,10 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
             N.checkArgNotNull(secondMapper, cs.secondMapper);
 
             final BiConsumer<BigDecimal[], T> accumulator = (a, t) -> {
-                a[0] = a[0].add(firstMapper.apply(t));
-                a[1] = a[1].add(secondMapper.apply(t));
+                final BigDecimal v1 = Objects.requireNonNull(firstMapper.apply(t), "firstMapper returned null");
+                final BigDecimal v2 = Objects.requireNonNull(secondMapper.apply(t), "secondMapper returned null");
+                a[0] = a[0].add(v1);
+                a[1] = a[1].add(v2);
             };
 
             return create(SummingBigDecimal_Supplier_2, accumulator, SummingBigDecimal_Combiner_2, SummingBigDecimal_Finisher_2, CH_UNORDERED_NOID);
@@ -11541,9 +12475,12 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
             N.checkArgNotNull(thirdMapper, cs.thirdMapper);
 
             final BiConsumer<BigDecimal[], T> accumulator = (a, t) -> {
-                a[0] = a[0].add(firstMapper.apply(t));
-                a[1] = a[1].add(secondMapper.apply(t));
-                a[2] = a[2].add(thirdMapper.apply(t));
+                final BigDecimal v1 = Objects.requireNonNull(firstMapper.apply(t), "firstMapper returned null");
+                final BigDecimal v2 = Objects.requireNonNull(secondMapper.apply(t), "secondMapper returned null");
+                final BigDecimal v3 = Objects.requireNonNull(thirdMapper.apply(t), "thirdMapper returned null");
+                a[0] = a[0].add(v1);
+                a[1] = a[1].add(v2);
+                a[2] = a[2].add(v3);
             };
 
             return create(SummingBigDecimal_Supplier_3, accumulator, SummingBigDecimal_Combiner_3, SummingBigDecimal_Finisher_3, CH_UNORDERED_NOID);
@@ -11584,10 +12521,10 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
             N.checkArgNotNull(firstMapper, cs.firstMapper);
             N.checkArgNotNull(secondMapper, cs.secondMapper);
 
-            final BiConsumer<Pair<long[], long[]>, T> accumulator = (a, t) -> {
-                a.left()[0] += firstMapper.applyAsInt(t);
-                a.left()[1] += secondMapper.applyAsInt(t);
-                a.right()[0] += 1;
+            final BiConsumer<long[], T> accumulator = (a, t) -> {
+                a[0] += firstMapper.applyAsInt(t);
+                a[1] += secondMapper.applyAsInt(t);
+                a[2] += 1;
             };
 
             return create(AveragingInt_Supplier_2, accumulator, AveragingInt_Combiner_2, AveragingInt_Finisher_2, CH_UNORDERED_NOID);
@@ -11632,11 +12569,11 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
             N.checkArgNotNull(secondMapper, cs.secondMapper);
             N.checkArgNotNull(thirdMapper, cs.thirdMapper);
 
-            final BiConsumer<Pair<long[], long[]>, T> accumulator = (a, t) -> {
-                a.left()[0] += firstMapper.applyAsInt(t);
-                a.left()[1] += secondMapper.applyAsInt(t);
-                a.left()[2] += thirdMapper.applyAsInt(t);
-                a.right()[0] += 1;
+            final BiConsumer<long[], T> accumulator = (a, t) -> {
+                a[0] += firstMapper.applyAsInt(t);
+                a[1] += secondMapper.applyAsInt(t);
+                a[2] += thirdMapper.applyAsInt(t);
+                a[3] += 1;
             };
 
             return create(AveragingInt_Supplier_3, accumulator, AveragingInt_Combiner_3, AveragingInt_Finisher_3, CH_UNORDERED_NOID);
@@ -11681,10 +12618,10 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
             N.checkArgNotNull(firstMapper, cs.firstMapper);
             N.checkArgNotNull(secondMapper, cs.secondMapper);
 
-            final BiConsumer<Pair<long[], long[]>, T> accumulator = (a, t) -> {
-                a.left()[0] += firstMapper.applyAsLong(t);
-                a.left()[1] += secondMapper.applyAsLong(t);
-                a.right()[0] += 1;
+            final BiConsumer<long[], T> accumulator = (a, t) -> {
+                a[0] += firstMapper.applyAsLong(t);
+                a[1] += secondMapper.applyAsLong(t);
+                a[2] += 1;
             };
 
             return create(AveragingLong_Supplier_2, accumulator, AveragingLong_Combiner_2, AveragingLong_Finisher_2, CH_UNORDERED_NOID);
@@ -11733,11 +12670,11 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
             N.checkArgNotNull(secondMapper, cs.secondMapper);
             N.checkArgNotNull(thirdMapper, cs.thirdMapper);
 
-            final BiConsumer<Pair<long[], long[]>, T> accumulator = (a, t) -> {
-                a.left()[0] += firstMapper.applyAsLong(t);
-                a.left()[1] += secondMapper.applyAsLong(t);
-                a.left()[2] += thirdMapper.applyAsLong(t);
-                a.right()[0] += 1;
+            final BiConsumer<long[], T> accumulator = (a, t) -> {
+                a[0] += firstMapper.applyAsLong(t);
+                a[1] += secondMapper.applyAsLong(t);
+                a[2] += thirdMapper.applyAsLong(t);
+                a[3] += 1;
             };
 
             return create(AveragingLong_Supplier_3, accumulator, AveragingLong_Combiner_3, AveragingLong_Finisher_3, CH_UNORDERED_NOID);
@@ -11874,10 +12811,12 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
             N.checkArgNotNull(firstMapper, cs.firstMapper);
             N.checkArgNotNull(secondMapper, cs.secondMapper);
 
-            final BiConsumer<Pair<BigInteger[], long[]>, T> accumulator = (a, t) -> {
-                a.left()[0] = a.left()[0].add(firstMapper.apply(t));
-                a.left()[1] = a.left()[1].add(secondMapper.apply(t));
-                a.right()[0] += 1;
+            final BiConsumer<BigIntegerAverageHolder2, T> accumulator = (a, t) -> {
+                final BigInteger v1 = Objects.requireNonNull(firstMapper.apply(t), "firstMapper returned null");
+                final BigInteger v2 = Objects.requireNonNull(secondMapper.apply(t), "secondMapper returned null");
+                a.sum1 = a.sum1.add(v1);
+                a.sum2 = a.sum2.add(v2);
+                a.count++;
             };
 
             return create(AveragingBigInteger_Supplier_2, accumulator, AveragingBigInteger_Combiner_2, AveragingBigInteger_Finisher_2, CH_UNORDERED_NOID);
@@ -11927,11 +12866,14 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
             N.checkArgNotNull(secondMapper, cs.secondMapper);
             N.checkArgNotNull(thirdMapper, cs.thirdMapper);
 
-            final BiConsumer<Pair<BigInteger[], long[]>, T> accumulator = (a, t) -> {
-                a.left()[0] = a.left()[0].add(firstMapper.apply(t));
-                a.left()[1] = a.left()[1].add(secondMapper.apply(t));
-                a.left()[2] = a.left()[2].add(thirdMapper.apply(t));
-                a.right()[0] += 1;
+            final BiConsumer<BigIntegerAverageHolder3, T> accumulator = (a, t) -> {
+                final BigInteger v1 = Objects.requireNonNull(firstMapper.apply(t), "firstMapper returned null");
+                final BigInteger v2 = Objects.requireNonNull(secondMapper.apply(t), "secondMapper returned null");
+                final BigInteger v3 = Objects.requireNonNull(thirdMapper.apply(t), "thirdMapper returned null");
+                a.sum1 = a.sum1.add(v1);
+                a.sum2 = a.sum2.add(v2);
+                a.sum3 = a.sum3.add(v3);
+                a.count++;
             };
 
             return create(AveragingBigInteger_Supplier_3, accumulator, AveragingBigInteger_Combiner_3, AveragingBigInteger_Finisher_3, CH_UNORDERED_NOID);
@@ -11977,10 +12919,12 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
             N.checkArgNotNull(firstMapper, cs.firstMapper);
             N.checkArgNotNull(secondMapper, cs.secondMapper);
 
-            final BiConsumer<Pair<BigDecimal[], long[]>, T> accumulator = (a, t) -> {
-                a.left()[0] = a.left()[0].add(firstMapper.apply(t));
-                a.left()[1] = a.left()[1].add(secondMapper.apply(t));
-                a.right()[0] += 1;
+            final BiConsumer<BigDecimalAverageHolder2, T> accumulator = (a, t) -> {
+                final BigDecimal v1 = Objects.requireNonNull(firstMapper.apply(t), "firstMapper returned null");
+                final BigDecimal v2 = Objects.requireNonNull(secondMapper.apply(t), "secondMapper returned null");
+                a.sum1 = a.sum1.add(v1);
+                a.sum2 = a.sum2.add(v2);
+                a.count++;
             };
 
             return create(AveragingBigDecimal_Supplier_2, accumulator, AveragingBigDecimal_Combiner_2, AveragingBigDecimal_Finisher_2, CH_UNORDERED_NOID);
@@ -12030,11 +12974,14 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
             N.checkArgNotNull(secondMapper, cs.secondMapper);
             N.checkArgNotNull(thirdMapper, cs.thirdMapper);
 
-            final BiConsumer<Pair<BigDecimal[], long[]>, T> accumulator = (a, t) -> {
-                a.left()[0] = a.left()[0].add(firstMapper.apply(t));
-                a.left()[1] = a.left()[1].add(secondMapper.apply(t));
-                a.left()[2] = a.left()[2].add(thirdMapper.apply(t));
-                a.right()[0] += 1;
+            final BiConsumer<BigDecimalAverageHolder3, T> accumulator = (a, t) -> {
+                final BigDecimal v1 = Objects.requireNonNull(firstMapper.apply(t), "firstMapper returned null");
+                final BigDecimal v2 = Objects.requireNonNull(secondMapper.apply(t), "secondMapper returned null");
+                final BigDecimal v3 = Objects.requireNonNull(thirdMapper.apply(t), "thirdMapper returned null");
+                a.sum1 = a.sum1.add(v1);
+                a.sum2 = a.sum2.add(v2);
+                a.sum3 = a.sum3.add(v3);
+                a.count++;
             };
 
             return create(AveragingBigDecimal_Supplier_3, accumulator, AveragingBigDecimal_Combiner_3, AveragingBigDecimal_Finisher_3, CH_UNORDERED_NOID);
@@ -12073,6 +13020,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
          * @return a {@code Collector} which combines the results of two component collectors
          *         into a {@code Tuple2<R1, R2>}
          * @throws IllegalArgumentException if {@code downstream1} or {@code downstream2} is {@code null}.
+         * @throws NullPointerException if a downstream collector's supplier, accumulator or combiner, or the finisher of one without
+         *         {@code IDENTITY_FINISH}, is {@code null}
          */
         public static <T, R1, R2> Collector<T, ?, Tuple2<R1, R2>> combine(final Collector<? super T, ?, R1> downstream1,
                 final Collector<? super T, ?, R2> downstream2) throws IllegalArgumentException {
@@ -12114,6 +13063,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
          * @return a {@code Collector} which combines the results of three component collectors
          *         into a {@code Tuple3<R1, R2, R3>}
          * @throws IllegalArgumentException if any of {@code downstream1}, {@code downstream2}, or {@code downstream3} is {@code null}.
+         * @throws NullPointerException if a downstream collector's supplier, accumulator or combiner, or the finisher of one without
+         *         {@code IDENTITY_FINISH}, is {@code null}
          */
         public static <T, R1, R2, R3> Collector<T, ?, Tuple3<R1, R2, R3>> combine(final Collector<? super T, ?, R1> downstream1,
                 final Collector<? super T, ?, R2> downstream2, final Collector<? super T, ?, R3> downstream3) throws IllegalArgumentException {
@@ -12160,6 +13111,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
          *         into a {@code Tuple4<R1, R2, R3, R4>}
          * @throws IllegalArgumentException if any of {@code downstream1}, {@code downstream2}, {@code downstream3}, or
          *         {@code downstream4} is {@code null}.
+         * @throws NullPointerException if a downstream collector's supplier, accumulator or combiner, or the finisher of one without
+         *         {@code IDENTITY_FINISH}, is {@code null}
          */
         public static <T, R1, R2, R3, R4> Collector<T, ?, Tuple4<R1, R2, R3, R4>> combine(final Collector<? super T, ?, R1> downstream1,
                 final Collector<? super T, ?, R2> downstream2, final Collector<? super T, ?, R3> downstream3, final Collector<? super T, ?, R4> downstream4)
@@ -12210,6 +13163,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
          *         into a {@code Tuple5<R1, R2, R3, R4, R5>}
          * @throws IllegalArgumentException if any of {@code downstream1}, {@code downstream2}, {@code downstream3}, {@code downstream4}, or
          *         {@code downstream5} is {@code null}.
+         * @throws NullPointerException if a downstream collector's supplier, accumulator or combiner, or the finisher of one without
+         *         {@code IDENTITY_FINISH}, is {@code null}
          */
         public static <T, R1, R2, R3, R4, R5> Collector<T, ?, Tuple5<R1, R2, R3, R4, R5>> combine(final Collector<? super T, ?, R1> downstream1,
                 final Collector<? super T, ?, R2> downstream2, final Collector<? super T, ?, R3> downstream3, final Collector<? super T, ?, R4> downstream4,
@@ -12273,6 +13228,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
          *         into a {@code Tuple6<R1, R2, R3, R4, R5, R6>}
          * @throws IllegalArgumentException if any of {@code downstream1}, {@code downstream2}, {@code downstream3}, {@code downstream4},
          *         {@code downstream5}, or {@code downstream6} is {@code null}.
+         * @throws NullPointerException if a downstream collector's supplier, accumulator or combiner, or the finisher of one without
+         *         {@code IDENTITY_FINISH}, is {@code null}
          */
         public static <T, R1, R2, R3, R4, R5, R6> Collector<T, ?, Tuple6<R1, R2, R3, R4, R5, R6>> combine(final Collector<? super T, ?, R1> downstream1,
                 final Collector<? super T, ?, R2> downstream2, final Collector<? super T, ?, R3> downstream3, final Collector<? super T, ?, R4> downstream4,
@@ -12346,6 +13303,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
          *         into a {@code Tuple7<R1, R2, R3, R4, R5, R6, R7>}
          * @throws IllegalArgumentException if any of {@code downstream1}, {@code downstream2}, {@code downstream3}, {@code downstream4},
          *         {@code downstream5}, {@code downstream6}, or {@code downstream7} is {@code null}.
+         * @throws NullPointerException if a downstream collector's supplier, accumulator or combiner, or the finisher of one without
+         *         {@code IDENTITY_FINISH}, is {@code null}
          */
         public static <T, R1, R2, R3, R4, R5, R6, R7> Collector<T, ?, Tuple7<R1, R2, R3, R4, R5, R6, R7>> combine(final Collector<? super T, ?, R1> downstream1,
                 final Collector<? super T, ?, R2> downstream2, final Collector<? super T, ?, R3> downstream3, final Collector<? super T, ?, R4> downstream4,
@@ -12405,24 +13364,29 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
          *         using the merger function
          * @throws IllegalArgumentException if any of {@code downstream1}, {@code downstream2}, or
          *         {@code merger} is {@code null}.
+         * @throws NullPointerException if a downstream collector's supplier, accumulator or combiner, or the finisher of one without
+         *         {@code IDENTITY_FINISH}, is {@code null}
          */
-        @SuppressWarnings("rawtypes")
+        @SuppressWarnings({ "rawtypes", "unchecked" })
         public static <T, R1, R2, R> Collector<T, ?, R> combine(final Collector<? super T, ?, R1> downstream1, final Collector<? super T, ?, R2> downstream2,
                 final BiFunction<? super R1, ? super R2, R> merger) throws IllegalArgumentException {
             N.checkArgNotNull(downstream1, cs.downstream1);
             N.checkArgNotNull(downstream2, cs.downstream2);
             N.checkArgNotNull(merger, cs.merger);
+            // deep review 2026-11-27 (owner decision): reject null components now, as teeing does (was: NPE on first use).
+            requireNonNullComponents(downstream1, "downstream1");
+            requireNonNullComponents(downstream2, "downstream2");
 
-            //NOSONAR
-
+            final Set<Characteristics> c1Ch = characteristicsOrEmpty(downstream1);
+            final Set<Characteristics> c2Ch = characteristicsOrEmpty(downstream2);
             final Supplier<Object> c1supplier = (Supplier) downstream1.supplier();
             final Supplier<Object> c2Supplier = (Supplier) downstream2.supplier();
             final BiConsumer<Object, ? super T> c1Accumulator = (BiConsumer) downstream1.accumulator();
             final BiConsumer<Object, ? super T> c2Accumulator = (BiConsumer) downstream2.accumulator();
             final BinaryOperator<Object> c1Combiner = (BinaryOperator) downstream1.combiner();
             final BinaryOperator<Object> c2Combiner = (BinaryOperator) downstream2.combiner();
-            final Function<Object, R1> c1Finisher = (Function) downstream1.finisher();
-            final Function<Object, R2> c2Finisher = (Function) downstream2.finisher();
+            final Function<Object, R1> c1Finisher = downstreamFinisher((Collector<? super T, Object, R1>) downstream1, c1Ch);
+            final Function<Object, R2> c2Finisher = downstreamFinisher((Collector<? super T, Object, R2>) downstream2, c2Ch);
 
             final Supplier<Tuple2<Object, Object>> supplier = () -> Tuple.of(c1supplier.get(), c2Supplier.get());
 
@@ -12431,13 +13395,23 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
                 c2Accumulator.accept(acct._2, e);
             };
 
-            final BinaryOperator<Tuple2<Object, Object>> combiner = (t, u) -> Tuple.of(c1Combiner.apply(t._1, u._1), c2Combiner.apply(t._2, u._2));
+            final BinaryOperator<Tuple2<Object, Object>> combiner = (t, u) -> {
+                final Object r1 = c1Combiner.apply(t._1, u._1);
+                final Object r2 = c2Combiner.apply(t._2, u._2);
+                return r1 == t._1 && r2 == t._2 ? t : Tuple.of(r1, r2);
+            };
 
             final Function<Tuple2<Object, Object>, R> finisher = t -> merger.apply(c1Finisher.apply(t._1), c2Finisher.apply(t._2));
 
-            final List<Characteristics> common = N.intersection(downstream1.characteristics(), downstream2.characteristics());
-            common.remove(Characteristics.IDENTITY_FINISH);
-            final Set<Characteristics> characteristics = N.isEmpty(common) ? N.emptySet() : N.newHashSet(common);
+            Set<Characteristics> characteristics = N.emptySet();
+            if (!c1Ch.isEmpty() && !c2Ch.isEmpty()) {
+                final EnumSet<Characteristics> common = EnumSet.copyOf(c1Ch);
+                common.retainAll(c2Ch);
+                common.remove(Characteristics.IDENTITY_FINISH);
+                if (!common.isEmpty()) {
+                    characteristics = Collections.unmodifiableSet(common);
+                }
+            }
 
             return create(supplier, accumulator, combiner, finisher, characteristics);
         }
@@ -12481,8 +13455,10 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
          *         using the merger function
          * @throws IllegalArgumentException if any of {@code downstream1}, {@code downstream2},
          *         {@code downstream3}, or {@code merger} is {@code null}.
+         * @throws NullPointerException if a downstream collector's supplier, accumulator or combiner, or the finisher of one without
+         *         {@code IDENTITY_FINISH}, is {@code null}
          */
-        @SuppressWarnings("rawtypes")
+        @SuppressWarnings({ "rawtypes", "unchecked" })
         public static <T, R1, R2, R3, R> Collector<T, ?, R> combine(final Collector<? super T, ?, R1> downstream1,
                 final Collector<? super T, ?, R2> downstream2, final Collector<? super T, ?, R3> downstream3,
                 final TriFunction<? super R1, ? super R2, ? super R3, R> merger) throws IllegalArgumentException {
@@ -12490,7 +13466,14 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
             N.checkArgNotNull(downstream2, cs.downstream2);
             N.checkArgNotNull(downstream3, cs.downstream3);
             N.checkArgNotNull(merger, cs.merger);
+            // deep review 2026-11-27 (owner decision): reject null components now, as teeing does (was: NPE on first use).
+            requireNonNullComponents(downstream1, "downstream1");
+            requireNonNullComponents(downstream2, "downstream2");
+            requireNonNullComponents(downstream3, "downstream3");
 
+            final Set<Characteristics> c1Ch = characteristicsOrEmpty(downstream1);
+            final Set<Characteristics> c2Ch = characteristicsOrEmpty(downstream2);
+            final Set<Characteristics> c3Ch = characteristicsOrEmpty(downstream3);
             final Supplier<Object> c1supplier = (Supplier) downstream1.supplier();
             final Supplier<Object> c2Supplier = (Supplier) downstream2.supplier();
             final Supplier<Object> c3Supplier = (Supplier) downstream3.supplier();
@@ -12500,9 +13483,9 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
             final BinaryOperator<Object> c1Combiner = (BinaryOperator) downstream1.combiner();
             final BinaryOperator<Object> c2Combiner = (BinaryOperator) downstream2.combiner();
             final BinaryOperator<Object> c3Combiner = (BinaryOperator) downstream3.combiner();
-            final Function<Object, R1> c1Finisher = (Function) downstream1.finisher();
-            final Function<Object, R2> c2Finisher = (Function) downstream2.finisher();
-            final Function<Object, R3> c3Finisher = (Function) downstream3.finisher();
+            final Function<Object, R1> c1Finisher = downstreamFinisher((Collector<? super T, Object, R1>) downstream1, c1Ch);
+            final Function<Object, R2> c2Finisher = downstreamFinisher((Collector<? super T, Object, R2>) downstream2, c2Ch);
+            final Function<Object, R3> c3Finisher = downstreamFinisher((Collector<? super T, Object, R3>) downstream3, c3Ch);
 
             final Supplier<Tuple3<Object, Object, Object>> supplier = () -> Tuple.of(c1supplier.get(), c2Supplier.get(), c3Supplier.get());
 
@@ -12512,16 +13495,26 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
                 c3Accumulator.accept(acct._3, e);
             };
 
-            final BinaryOperator<Tuple3<Object, Object, Object>> combiner = (t, u) -> Tuple.of(c1Combiner.apply(t._1, u._1), c2Combiner.apply(t._2, u._2),
-                    c3Combiner.apply(t._3, u._3));
+            final BinaryOperator<Tuple3<Object, Object, Object>> combiner = (t, u) -> {
+                final Object r1 = c1Combiner.apply(t._1, u._1);
+                final Object r2 = c2Combiner.apply(t._2, u._2);
+                final Object r3 = c3Combiner.apply(t._3, u._3);
+                return r1 == t._1 && r2 == t._2 && r3 == t._3 ? t : Tuple.of(r1, r2, r3);
+            };
 
             final Function<Tuple3<Object, Object, Object>, R> finisher = t -> merger.apply(c1Finisher.apply(t._1), c2Finisher.apply(t._2),
                     c3Finisher.apply(t._3));
 
-            final List<Characteristics> common = N
-                    .intersection(N.asList(downstream1.characteristics(), downstream2.characteristics(), downstream3.characteristics()));
-            common.remove(Characteristics.IDENTITY_FINISH);
-            final Set<Characteristics> characteristics = N.isEmpty(common) ? N.emptySet() : N.newHashSet(common);
+            Set<Characteristics> characteristics = N.emptySet();
+            if (!c1Ch.isEmpty() && !c2Ch.isEmpty() && !c3Ch.isEmpty()) {
+                final EnumSet<Characteristics> common = EnumSet.copyOf(c1Ch);
+                common.retainAll(c2Ch);
+                common.retainAll(c3Ch);
+                common.remove(Characteristics.IDENTITY_FINISH);
+                if (!common.isEmpty()) {
+                    characteristics = Collections.unmodifiableSet(common);
+                }
+            }
 
             return create(supplier, accumulator, combiner, finisher, characteristics);
         }
@@ -12570,6 +13563,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
          *         using the merger function
          * @throws IllegalArgumentException if any of {@code downstream1}, {@code downstream2},
          *         {@code downstream3}, {@code downstream4}, or {@code merger} is {@code null}.
+         * @throws NullPointerException if a downstream collector's supplier, accumulator or combiner, or the finisher of one without
+         *         {@code IDENTITY_FINISH}, is {@code null}
          */
         public static <T, R1, R2, R3, R4, R> Collector<T, ?, R> combine(final Collector<? super T, ?, R1> downstream1,
                 final Collector<? super T, ?, R2> downstream2, final Collector<? super T, ?, R3> downstream3, final Collector<? super T, ?, R4> downstream4,
@@ -12634,27 +13629,61 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
          *         using the merger function
          * @throws IllegalArgumentException if {@code downstreams} is {@code null} or empty, if it
          *         contains a {@code null} collector, or if {@code merger} is {@code null}.
+         * @throws NullPointerException if a downstream collector's supplier, accumulator or combiner, or the finisher of one without
+         *         {@code IDENTITY_FINISH}, is {@code null}
          */
-        public static <T, R> Collector<T, ?, R> combine(final Collection<? extends Collector<? super T, ?, ?>> downstreams, final Function<Object[], R> merger)
-                throws IllegalArgumentException {
+        public static <T, R> Collector<T, ?, R> combine(final Collection<? extends Collector<? super T, ?, ?>> downstreams,
+                final Function<? super Object[], ? extends R> merger) throws IllegalArgumentException {
             //NOSONAR
             N.checkArgument(N.notEmpty(downstreams), "The specified 'downstreams' cannot be null or empty");
 
             final List<Collector<? super T, ?, ?>> downstreamList = new ArrayList<>(downstreams.size());
             int downstreamIndex = 0;
             for (final Collector<? super T, ?, ?> downstream : downstreams) {
-                N.checkArgNotNull(downstream, "downstreams[" + downstreamIndex++ + "]");
+                if (downstream == null) {
+                    // Build the indexed message only for a failing element, as checkCharacteristics does.
+                    N.checkArgNotNull(downstream, "downstreams[" + downstreamIndex + "]");
+                }
 
                 downstreamList.add(downstream);
+                downstreamIndex++;
             }
 
             N.checkArgNotNull(merger, cs.merger);
 
             final int size = downstreamList.size();
-            final Supplier<Object>[] suppliers = downstreamList.stream().map(Collector::supplier).toArray(i -> new Supplier[size]);
-            final BiConsumer<Object, ? super T>[] accumulators = downstreamList.stream().map(Collector::accumulator).toArray(i -> new BiConsumer[size]);
-            final BinaryOperator<Object>[] combiners = downstreamList.stream().map(Collector::combiner).toArray(i -> new BinaryOperator[size]);
-            final Function<Object, Object>[] finishers = downstreamList.stream().map(Collector::finisher).toArray(i -> new Function[size]);
+            @SuppressWarnings("unchecked")
+            final Supplier<Object>[] suppliers = new Supplier[size];
+            @SuppressWarnings("unchecked")
+            final BiConsumer<Object, ? super T>[] accumulators = new BiConsumer[size];
+            @SuppressWarnings("unchecked")
+            final BinaryOperator<Object>[] combiners = new BinaryOperator[size];
+            @SuppressWarnings("unchecked")
+            final Function<Object, Object>[] finishers = new Function[size];
+            EnumSet<Characteristics> common = null;
+
+            for (int i = 0; i < size; i++) {
+                final Collector<? super T, Object, Object> ds = (Collector<? super T, Object, Object>) downstreamList.get(i);
+                final Set<Characteristics> dsCh = characteristicsOrEmpty(ds);
+                // deep review 2026-11-27 (owner decision): reject null components now, as teeing does (was: NPE on first use).
+                requireNonNullComponents(ds, "downstreams[" + i + "]");
+                suppliers[i] = ds.supplier();
+                accumulators[i] = ds.accumulator();
+                combiners[i] = ds.combiner();
+                finishers[i] = downstreamFinisher(ds, dsCh);
+
+                // Must intersect ALL downstreams' characteristics, including empty sets.
+                if (i == 0) {
+                    common = dsCh.isEmpty() ? EnumSet.noneOf(Characteristics.class) : EnumSet.copyOf(dsCh);
+                    common.remove(Characteristics.IDENTITY_FINISH);
+                } else if (!common.isEmpty()) {
+                    if (dsCh.isEmpty()) {
+                        common.clear();
+                    } else {
+                        common.retainAll(dsCh);
+                    }
+                }
+            }
 
             final Supplier<Object[]> supplier = () -> {
                 final Object[] a = new Object[size];
@@ -12681,21 +13710,16 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
             };
 
             final Function<Object[], R> finisher = a -> {
+                final Object[] results = new Object[size];
+
                 for (int i = 0; i < size; i++) {
-                    a[i] = finishers[i].apply(a[i]);
+                    results[i] = finishers[i].apply(a[i]);
                 }
 
-                return merger.apply(a);
+                return merger.apply(results);
             };
 
-            // Must intersect ALL downstreams' characteristics, including empty sets. Filtering
-            // out empty sets would silently advertise characteristics that one of the underlying
-            // collectors does not have (e.g., UNORDERED when one downstream is ordered).
-            final Collection<Characteristics> common = N.intersection(downstreamList.stream().map(Collector::characteristics).toList());
-
-            common.remove(Characteristics.IDENTITY_FINISH);
-
-            final Set<Characteristics> characteristics = N.isEmpty(common) ? N.emptySet() : N.newHashSet(common);
+            final Set<Characteristics> characteristics = common.isEmpty() ? N.emptySet() : Collections.unmodifiableSet(common);
 
             return create(supplier, accumulator, combiner, finisher, characteristics);
         }
@@ -12772,7 +13796,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
          *        The list is copied when this method is called; later changes to it do not affect the collector.
          * @return a {@code Collector} which collects all input elements into a {@code Dataset}
          *         with the specified column names
-         * @throws IllegalArgumentException if {@code columnNames} is {@code null} or empty.
+         * @throws IllegalArgumentException if {@code columnNames} is {@code null} or empty, or contains a {@code null} or
+         *         empty name or a duplicate name.
          */
         public static <T> Collector<T, ?, Dataset> toDataset(final List<String> columnNames) throws IllegalArgumentException {
             N.checkArgNotEmpty(columnNames, cs.columnNames);
@@ -12780,6 +13805,8 @@ public abstract sealed class Collectors permits Collectors.MoreCollectors { // N
             // Snapshot: a reusable collector must not change schema (or bypass the emptiness check above) when the
             // caller later mutates its list - the same rule combine(Collection, ..) follows for its downstreams.
             final List<String> columnNameList = new ArrayList<>(columnNames);
+            N.checkArgument(!N.anyEmpty(columnNameList), "Empty column name found in: {}", columnNameList);
+            N.checkArgument(!N.containsDuplicates(columnNameList), "Duplicated column names found in: {}", columnNameList);
 
             @SuppressWarnings("rawtypes")
             final Collector<T, List<T>, List<T>> collector = (Collector) Collectors.toList();

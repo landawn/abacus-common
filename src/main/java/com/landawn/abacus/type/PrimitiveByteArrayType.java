@@ -75,7 +75,7 @@ public final class PrimitiveByteArrayType extends AbstractPrimitiveArrayType<byt
     /**
      * Returns the Type object for the byte element type.
      *
-     * @return the Type object representing Byte/byte elements
+     * @return the Type object representing primitive {@code byte} elements
      */
     @Override
     public Type<Byte> elementType() {
@@ -85,7 +85,7 @@ public final class PrimitiveByteArrayType extends AbstractPrimitiveArrayType<byt
     /**
      * Returns the parameter types associated with this array type.
      *
-     * @return an immutable list containing the Byte Type that describes the elements of this array type
+     * @return an immutable list containing the primitive {@code byte} Type that describes the elements of this array type
      * @see #elementType()
      */
     @Override
@@ -149,7 +149,8 @@ public final class PrimitiveByteArrayType extends AbstractPrimitiveArrayType<byt
      * @param str the string to parse
      * @return the parsed byte array; {@code null} if input is {@code null}, empty, or blank;
      *         or an empty array if input is {@code "[]"}
-     * @throws IllegalArgumentException if an unquoted element is empty or whitespace-only.
+     * @throws IllegalArgumentException if an unquoted element is empty or whitespace-only, or a quoted element
+     *         contains a malformed Unicode escape.
      * @throws NumberFormatException if an element, read by its content when quoted, is not a valid integer literal (an
      *         empty quoted element included)
      * @throws ArithmeticException if an element is outside the {@code byte} range
@@ -173,14 +174,17 @@ public final class PrimitiveByteArrayType extends AbstractPrimitiveArrayType<byt
 
         final String[] strs = split(str);
         final int len = strs.length;
+
+        if (len == 0) {
+            return N.EMPTY_BYTE_ARRAY;
+        }
+
         final byte[] a = new byte[len];
 
-        if (len > 0) {
-            for (int i = 0; i < len; i++) {
-                // Compact JSON text form: quoted numbers, escapes and null defaults come through
-                // jsonElementContent (split preserves quotes), as PrimitiveLongArrayType already did by hand.
-                a[i] = elementType.valueOf(jsonElementContent(strs[i]));
-            }
+        for (int i = 0; i < len; i++) {
+            // Compact JSON text form: quoted numbers, escapes and null defaults come through
+            // jsonElementContent (split preserves quotes), as PrimitiveLongArrayType already did by hand.
+            a[i] = elementType.valueOf(jsonElementContent(strs[i]));
         }
 
         return a;
@@ -200,8 +204,8 @@ public final class PrimitiveByteArrayType extends AbstractPrimitiveArrayType<byt
      * @throws UncheckedSQLException if a database access error occurs while reading or freeing a Blob
      * @throws UnsupportedOperationException if the input is a {@link Blob} whose length exceeds {@link Integer#MAX_VALUE}
      * @throws IllegalArgumentException if {@code obj} is neither a {@code byte[]}, an {@link InputStream}, nor a
-     *         {@link Blob}, and its string representation contains an unquoted element that is empty or whitespace-only
-     *         (see {@link #valueOf(String)})
+     *         {@link Blob}, and its string representation contains an unquoted element that is empty or whitespace-only,
+     *         or a quoted element contains a malformed Unicode escape (see {@link #valueOf(String)})
      * @throws NumberFormatException if {@code obj} is neither a {@code byte[]}, an {@link InputStream}, nor a
      *         {@link Blob}, and an element of its string representation is not a valid integer literal
      * @throws ArithmeticException if {@code obj} is neither a {@code byte[]}, an {@link InputStream}, nor a
@@ -224,6 +228,10 @@ public final class PrimitiveByteArrayType extends AbstractPrimitiveArrayType<byt
 
             try {
                 final long len = blob.length();
+
+                if (len < 0) {
+                    throw new SQLException("Negative Blob length: " + len);
+                }
 
                 if (len > Integer.MAX_VALUE) {
                     throw new UnsupportedOperationException("Blob too large to convert to byte[]: " + len + " bytes");
@@ -266,7 +274,7 @@ public final class PrimitiveByteArrayType extends AbstractPrimitiveArrayType<byt
      *
      * @param rs the ResultSet to read from
      * @param columnIndex the column index (1-based)
-     * @return the byte array from the database
+     * @return the byte array from the database, or {@code null} if the column value is SQL {@code NULL}
      * @throws NullPointerException if {@code rs} is {@code null}.
      * @throws SQLException if the result set is closed, the requested column is invalid, or the JDBC read fails.
      */
@@ -280,7 +288,7 @@ public final class PrimitiveByteArrayType extends AbstractPrimitiveArrayType<byt
      *
      * @param rs the ResultSet to read from
      * @param columnName the column label/name
-     * @return the byte array from the database
+     * @return the byte array from the database, or {@code null} if the column value is SQL {@code NULL}
      * @throws NullPointerException if {@code rs} is {@code null}.
      * @throws SQLException if the result set is closed, the requested column is invalid, or the JDBC read fails.
      */
@@ -356,10 +364,8 @@ public final class PrimitiveByteArrayType extends AbstractPrimitiveArrayType<byt
      * The format is: [1, 2, 3] with proper element separation.
      * Appends "null" if the array is {@code null}.
      * <p>
-     * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
-     * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} produces the JSON/XML
-     * serialized form (applying string quotation and character escaping per the serialization config) and is used by the
-     * JSON/XML serializers.
+     * <b>appendTo vs. serializeTo:</b> both methods use the same bracket-enclosed scalar-element syntax for
+     * {@code byte[]} values; {@code serializeTo} writes to a {@code CharacterWriter} for serializer pipelines.
      *
      * @param appendable the Appendable to write to
      * @param x the byte array to append
@@ -379,6 +385,32 @@ public final class PrimitiveByteArrayType extends AbstractPrimitiveArrayType<byt
     public void appendTo(final Appendable appendable, final byte[] x) throws NullPointerException, IOException {
         if (x == null) {
             appendable.append(NULL_STRING);
+        } else if (appendable instanceof StringBuilder sb) {
+            sb.append(SK._BRACKET_L);
+
+            for (int i = 0, len = x.length; i < len; i++) {
+                if (i > 0) {
+                    sb.append(ELEMENT_SEPARATOR);
+                }
+
+                sb.append(x[i]);
+            }
+
+            sb.append(SK._BRACKET_R);
+        } else if (appendable instanceof StringBuffer sb) {
+            sb.append(SK._BRACKET_L);
+
+            for (int i = 0, len = x.length; i < len; i++) {
+                if (i > 0) {
+                    sb.append(ELEMENT_SEPARATOR);
+                }
+
+                sb.append(x[i]);
+            }
+
+            sb.append(SK._BRACKET_R);
+        } else if (appendable instanceof CharacterWriter writer) {
+            serializeTo(writer, x, null);
         } else {
             appendable.append(SK._BRACKET_L);
 
@@ -399,14 +431,11 @@ public final class PrimitiveByteArrayType extends AbstractPrimitiveArrayType<byt
      * Uses optimized write methods for better performance.
      * Writes "null" if the array is {@code null}.
      * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
-     * {@code CharacterWriter}, applying string quotation and character escaping according to the supplied serialization
-     * config (a {@code null} config means no surrounding quotation). It is the streaming counterpart of {@code stringOf}
-     * and is invoked by the JSON/XML serializers.
+     * This method is specifically designed for JSON/XML serialization: it writes numeric literals directly to the
+     * {@code CharacterWriter}.
      * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and escaped),
-     * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
-     * quoting or escaping.
+     * <b>serializeTo vs. appendTo:</b> both methods use the same bracket-enclosed scalar-element syntax for
+     * {@code byte[]} values; {@code serializeTo} writes to a {@code CharacterWriter} for serializer pipelines.
      *
      * @param writer the CharacterWriter to write to
      * @param x the byte array to write
@@ -449,6 +478,8 @@ public final class PrimitiveByteArrayType extends AbstractPrimitiveArrayType<byt
     public byte[] collectionToArray(final Collection<?> c) throws ClassCastException, NullPointerException, ArrayIndexOutOfBoundsException {
         if (c == null) {
             return null; // NOSONAR
+        } else if (c.isEmpty()) {
+            return N.EMPTY_BYTE_ARRAY;
         }
 
         final byte[] a = new byte[c.size()];

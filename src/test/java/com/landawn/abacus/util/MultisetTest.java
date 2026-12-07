@@ -475,4 +475,210 @@ public class MultisetTest extends MultisetTestSupport {
         assertFalse(entries.contains(new Multiset.ImmutableEntry<>("missing", 1)));
         assertFalse(entries.contains("a"));
     }
+
+    @Test
+    public void testPackagePrivateMapConstructor_rejectsBiMap() {
+        final java.util.Map<String, MutableInt> biMap = new BiMap<>();
+        assertThrows(IllegalArgumentException.class, () -> new Multiset<>(biMap));
+        assertThrows(NullPointerException.class, () -> new Multiset<>((java.util.Map<String, MutableInt>) null));
+    }
+
+    @Test
+    public void testEntrySetContains_nonPositiveAndZeroCountEntries() {
+        final java.util.Map<String, MutableInt> backing = new HashMap<>();
+        backing.put("zero", MutableInt.of(0));
+        backing.put("pos", MutableInt.of(3));
+        final Multiset<String> ms = new Multiset<>(backing);
+
+        assertFalse(ms.entrySet().isEmpty());
+        assertFalse(ms.entrySet().contains(new Multiset.ImmutableEntry<>("zero", 0)));
+        assertFalse(ms.entrySet().contains(new Multiset.ImmutableEntry<>("pos", -1)));
+        assertTrue(ms.entrySet().contains(new Multiset.ImmutableEntry<>("pos", 3)));
+        assertTrue(new Multiset<String>().entrySet().isEmpty());
+    }
+
+    @Test
+    public void testAddAllMultiset_skipsNonPositiveBackingEntry() {
+        final java.util.Map<String, MutableInt> backing = new LinkedHashMap<>();
+        backing.put("zero", MutableInt.of(0));
+        backing.put("two", MutableInt.of(2));
+        final Multiset<String> src = new Multiset<>(backing);
+
+        final Multiset<String> dst = new Multiset<>();
+        assertTrue(dst.addAll(src));
+        assertFalse(dst.contains("zero"));
+        assertEquals(0, dst.getCount("zero"));
+        assertEquals(2, dst.getCount("two"));
+        assertEquals(1, dst.countOfDistinctElements());
+    }
+
+    @Test
+    public void testAllMinAndMaxOccurrences_singlePassTiesAndUpdates() {
+        final Multiset<String> ordered = new Multiset<>(LinkedHashMap.class);
+        ordered.add("first", 5);
+        ordered.add("second", 2);
+        ordered.add("third", 8);
+        ordered.add("fourth", 1);
+        ordered.add("fifth", 8);
+        ordered.add("sixth", 1);
+
+        final Pair<Integer, List<String>> min = ordered.allMinOccurrences().get();
+        assertEquals(1, min.left().intValue());
+        assertEquals(java.util.Arrays.asList("fourth", "sixth"), min.right());
+
+        final Pair<Integer, List<String>> max = ordered.allMaxOccurrences().get();
+        assertEquals(8, max.left().intValue());
+        assertEquals(java.util.Arrays.asList("third", "fifth"), max.right());
+    }
+
+    @Test
+    public void testForEachConsumer_countsOrderAndNullAction() {
+        final Multiset<String> ordered = new Multiset<>(LinkedHashMap.class);
+        ordered.add("a", 2);
+        ordered.add(null, 1);
+        ordered.add("b", 3);
+
+        assertThrows(NullPointerException.class, () -> ordered.forEach((java.util.function.Consumer<String>) null));
+
+        final List<String> visited = new ArrayList<>();
+        ordered.forEach((java.util.function.Consumer<String>) visited::add);
+        assertEquals(java.util.Arrays.asList("a", "a", null, "b", "b", "b"), visited);
+    }
+
+    @Test
+    public void testComputeAndMerge_absentAndPresentPaths() {
+        final Multiset<String> ms = new Multiset<>();
+        ms.updateAllOccurrences((e, c) -> c + 1);
+        assertTrue(ms.isEmpty());
+
+        assertEquals(0, ms.computeIfAbsent("none", k -> 0));
+        assertFalse(ms.contains("none"));
+        assertEquals(4, ms.computeIfAbsent("a", k -> 4));
+        assertEquals(4, ms.computeIfAbsent("a", k -> 99));
+
+        assertEquals(0, ms.merge("zeroAbsent", 0, (oldC, val) -> {
+            throw new AssertionError("remappingFunction should not be called for absent key");
+        }));
+        assertFalse(ms.contains("zeroAbsent"));
+
+        assertEquals(3, ms.merge("b", 3, Integer::sum));
+        assertEquals(5, ms.merge("b", 2, Integer::sum));
+        assertEquals(0, ms.merge("b", 1, (oldC, val) -> null));
+        assertFalse(ms.contains("b"));
+
+        assertEquals(2, ms.compute("c", (k, oldC) -> oldC + 2));
+        assertEquals(5, ms.compute("c", (k, oldC) -> oldC + 3));
+        assertEquals(0, ms.compute("c", (k, oldC) -> 0));
+        assertFalse(ms.contains("c"));
+    }
+
+    @Test
+    public void testAddAllMultiset_returnsFalseWhenNoElementsAdded() {
+        final java.util.Map<String, MutableInt> nonPositiveBacking = new LinkedHashMap<>();
+        nonPositiveBacking.put("zero", MutableInt.of(0));
+        nonPositiveBacking.put("neg", MutableInt.of(-3));
+        final Multiset<String> nonPositiveSrc = new Multiset<>(nonPositiveBacking);
+
+        final Multiset<String> dst = new Multiset<>();
+        assertFalse(dst.addAll(nonPositiveSrc));
+        assertFalse(dst.addAll(nonPositiveSrc, 4));
+        assertTrue(dst.isEmpty());
+
+        dst.add("existing", 2);
+        assertFalse(dst.addAll(nonPositiveSrc));
+        assertEquals(2, dst.getCount("existing"));
+        assertEquals(1, dst.countOfDistinctElements());
+
+        final java.util.Collection<String> emptyIteratorCollection = new java.util.AbstractCollection<>() {
+            @Override
+            public java.util.Iterator<String> iterator() {
+                return java.util.Collections.emptyIterator();
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+        };
+        assertFalse(dst.addAll(emptyIteratorCollection));
+        assertFalse(dst.addAll(emptyIteratorCollection, 2));
+        assertEquals(2, dst.getCount("existing"));
+    }
+
+    @Test
+    public void testIteratorCountSkipLargeOccurrencesElementReleaseAndRemappedCountWritten() throws Exception {
+        final Multiset<String> huge = new Multiset<>(LinkedHashMap.class);
+        huge.add("a", Integer.MAX_VALUE);
+        huge.add("b", 5);
+
+        assertEquals((long) Integer.MAX_VALUE + 5L, huge.iterator().count());
+        assertEquals(7L, huge.iterator().skip((long) Integer.MAX_VALUE - 2L).count());
+        assertEquals(java.util.Arrays.asList("a", "b", "b", "b", "b", "b"), huge.iterator().skip((long) Integer.MAX_VALUE - 1L).toList());
+        assertEquals(7L, huge.elements().skip((long) Integer.MAX_VALUE - 2L).count());
+
+        final String last = new String("ephemeral");
+        final Multiset<String> single = Multiset.of(last);
+        final ObjIterator<String> it = single.iterator();
+        assertEquals("ephemeral", it.next());
+        final java.lang.reflect.Field elemField = it.getClass().getDeclaredField("element");
+        elemField.setAccessible(true);
+        org.junit.jupiter.api.Assertions.assertNull(elemField.get(it));
+        assertFalse(it.hasNext());
+
+        // compute, computeIfPresent and merge cost the same number of backing-map lookups for an existing element
+        // (comparator calls on a TreeMap-backed multiset), and all three write the remapped count.
+        final java.util.concurrent.atomic.AtomicInteger cmpCalls = new java.util.concurrent.atomic.AtomicInteger();
+        final Multiset<String> sorted = new Multiset<>(() -> new TreeMap<>((x, y) -> {
+            cmpCalls.incrementAndGet();
+            return x.compareTo(y);
+        }));
+        sorted.add("a", 2);
+        sorted.add("b", 3);
+        sorted.add("c", 4);
+
+        cmpCalls.set(0);
+        assertEquals(5, sorted.computeIfPresent("b", (k, v) -> v + 2));
+        final int callsComputeIfPresent = cmpCalls.get();
+
+        cmpCalls.set(0);
+        assertEquals(8, sorted.compute("b", (k, v) -> v + 3));
+        assertEquals(callsComputeIfPresent, cmpCalls.get());
+
+        cmpCalls.set(0);
+        assertEquals(10, sorted.merge("b", 2, Integer::sum));
+        assertEquals(callsComputeIfPresent, cmpCalls.get());
+        assertEquals(10, sorted.getCount("b"));
+
+        // The count the function returns is written over whatever the function did (documented on all three), so a
+        // function that removes its own element still leaves the returned count in the multiset.
+        final Multiset<String> selfModifying = Multiset.of("a", "a", "b");
+        assertEquals(5, selfModifying.computeIfPresent("a", (k, v) -> {
+            selfModifying.removeAllOccurrencesOf(k);
+            return 5;
+        }));
+        assertEquals(5, selfModifying.getCount("a"));
+        assertEquals(6, selfModifying.compute("a", (k, v) -> {
+            selfModifying.removeAllOccurrencesOf(k);
+            return 6;
+        }));
+        assertEquals(6, selfModifying.getCount("a"));
+        assertEquals(7, selfModifying.merge("a", 1, (oldCount, value) -> {
+            selfModifying.removeAllOccurrencesOf("a");
+            return 7;
+        }));
+        assertEquals(7, selfModifying.getCount("a"));
+        assertEquals(1, selfModifying.getCount("b"));
+    }
+
+    @Test
+    public void testChainedIteratorSkipRunsInDistinctElementTime() {
+        final Multiset<String> ms = new Multiset<>(() -> new java.util.LinkedHashMap<>());
+        ms.setCount("a", Integer.MAX_VALUE);
+        ms.setCount("b", 2);
+
+        final ObjIterator<String> base = ms.iterator();
+        final ObjIterator<String> unused = base.skip(100);
+        org.junit.jupiter.api.Assertions.assertNotNull(unused);
+        assertEquals(List.of("a", "b", "b"), ms.iterator().skip(1).skip(Integer.MAX_VALUE - 2L).toList());
+    }
 }

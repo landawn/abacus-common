@@ -61,7 +61,7 @@ import com.landawn.abacus.util.stream.Stream;
  * modern functional programming paradigms, enabling elegant composition of exception-prone operations
  * within functional pipelines and stream processing.</p>
  *
- * <p><b>Key Features:</b>
+ * <p><b>Key Features:</b></p>
  * <ul>
  *   <li><b>Exception-Safe Functional Interfaces:</b> Complete set of throwable versions of standard functional interfaces</li>
  *   <li><b>Memoization Support:</b> Result caching, supplier expiration, and thread-safe access</li>
@@ -73,7 +73,7 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li><b>Tuple Creation:</b> Factory methods for creating pairs and tuples from function results</li>
  * </ul>
  *
- * <p><b>Common Use Cases:</b>
+ * <p><b>Common Use Cases:</b></p>
  * <ul>
  *   <li><b>Exception Handling:</b> Wrapping checked exceptions in functional programming contexts</li>
  *   <li><b>Stream Processing:</b> Using exception-throwing functions in stream operations</li>
@@ -117,7 +117,7 @@ import com.landawn.abacus.util.stream.Stream;
  * {@code Fnn} is {@link Fn} for {@link Throwables} interfaces: most factories here mirror the {@code Fn} factory of
  * the same name, but produce (and accept) the exception-declaring {@code Throwables.*} variant instead of the
  * unchecked {@code com.landawn.abacus.util.function.*} one. Use {@code Fn} with
- * {@link com.landawn.abacus.util.stream.Stream} and {@code Fnn} with {@link Seq}.
+ * {@link com.landawn.abacus.util.stream.Stream} and {@code Fnn} with {@link Seq}.</p>
  *
  * <p>The double-letter adapters {@code pp()}, {@code cc()}, {@code ff()} and {@code rr()} (including
  * {@code cc(Callable)}) are the exception: they go the <i>opposite</i> way. {@code Fn.pp}/{@code cc}/{@code ff}/{@code rr}
@@ -127,9 +127,9 @@ import com.landawn.abacus.util.stream.Stream;
  * So a lambda that throws a checked exception can be passed to {@code Fn.pp(..)} but not to {@code Fnn.pp(..)}; use
  * {@link #p(Throwables.Predicate)}, {@link #c(Throwables.Consumer)}, {@link #f(Throwables.Function)} or
  * {@link #r(Throwables.Runnable)} for that. {@code r2jr()}, {@code c2jc()} and {@code throwIOException()} have no
- * {@code Fn} counterpart.
+ * {@code Fn} counterpart.</p>
  *
- * <p><b>Method Categories:</b>
+ * <p><b>Method Categories:</b></p>
  * <ul>
  *   <li><b>Memoization:</b> {@code memoize(Supplier)}, {@code memoize(Function)}, {@code memoizeWithExpiration()}</li>
  *   <li><b>Standard Functional:</b> {@code identity()}, {@code alwaysTrue()}, {@code alwaysFalse()}</li>
@@ -198,7 +198,7 @@ import com.landawn.abacus.util.stream.Stream;
  *   </tr>
  * </table>
  *
- * <p><b>Memoization Features:</b>
+ * <p><b>Memoization Features:</b></p>
  * <ul>
  *   <li><b>Simple Memoization:</b> Cache single result with lazy initialization</li>
  *   <li><b>Expiration Support:</b> Time-based cache invalidation with configurable duration</li>
@@ -206,7 +206,7 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li><b>Thread Safety:</b> Concurrent access protection for memoized operations</li>
  * </ul>
  *
- * <p><b>Exception Handling Strategy:</b>
+ * <p><b>Exception Handling Strategy:</b></p>
  * <ul>
  *   <li><b>Checked Exception Propagation:</b> All Throwables interfaces can throw checked exceptions</li>
  *   <li><b>Type Safety:</b> Generic exception types provide compile-time safety</li>
@@ -214,7 +214,7 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li><b>Error Context:</b> Preserve original exception information through functional chains</li>
  * </ul>
  *
- * <p><b>Performance Characteristics:</b>
+ * <p><b>Performance Characteristics:</b></p>
  * <ul>
  *   <li>Memoization: O(1) lookup after initial computation, configurable cache overhead</li>
  *   <li>Synchronization: Minimal overhead using efficient locking strategies</li>
@@ -222,7 +222,7 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li>Rate limiting: O(1) permit acquisition, excluding any blocking wait</li>
  * </ul>
  *
- * <p><b>Thread Safety:</b>
+ * <p><b>Thread Safety:</b></p>
  * <ul>
  *   <li>Static methods have no shared mutable state</li>
  *   <li>Adapters that invoke a caller-supplied delegate inherit that delegate's thread-safety</li>
@@ -231,14 +231,14 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li>{@link Stateful} indicates retained state; consult each method for its concurrency policy</li>
  * </ul>
  *
- * <p><b>Integration with Standard APIs:</b>
+ * <p><b>Integration with Standard APIs:</b></p>
  * <ul>
  *   <li><b>Seq API:</b> Throwables functional interfaces work directly with {@link Seq}; JDK streams require adaptation</li>
  *   <li><b>Collections:</b> Safe operations on collections with exception-throwing predicates</li>
  *   <li><b>Standard Functions:</b> Adapters convert between JDK and throwable functional interfaces</li>
  * </ul>
  *
- * <p><b>Rate Limiting Implementation:</b>
+ * <p><b>Rate Limiting Implementation:</b></p>
  * <ul>
  *   <li><b>Default Policy:</b> {@link #rateLimiter(double)} uses the smooth-bursty policy created by {@link RateLimiter#create(double)}</li>
  *   <li><b>Permit Use:</b> Each invocation acquires one permit and ignores the accepted value</li>
@@ -246,7 +246,7 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li><b>Thread Safety:</b> Concurrent rate limiting across multiple threads</li>
  * </ul>
  *
- * <p><b>Null Safety Utilities:</b>
+ * <p><b>Null Safety Utilities:</b></p>
  * <ul>
  *   <li><b>Comprehensive Checking:</b> Null, empty, and blank string detection</li>
  *   <li><b>Collection Support:</b> Empty collection and array checking</li>
@@ -254,7 +254,7 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li><b>Predicate Chaining:</b> Composable null-safe predicates for complex conditions</li>
  * </ul>
  *
- * <p><b>Map Entry Operations:</b>
+ * <p><b>Map Entry Operations:</b></p>
  * <ul>
  *   <li><b>Key/Value Extraction:</b> Direct extraction of map entry components</li>
  *   <li><b>Entry Transformation:</b> Convert between different map entry types</li>
@@ -263,7 +263,7 @@ import com.landawn.abacus.util.stream.Stream;
  * </ul>
  *
  * <p><b>Functional Interface Conversions:</b>
- * The class provides comprehensive conversion utilities:
+ * The class provides comprehensive conversion utilities:</p>
  * <ul>
  *   <li><b>Consumer ↔ Function:</b> Convert consumers to functions returning {@code null} or specific values</li>
  *   <li><b>Runnable ↔ Callable:</b> Convert between runnable and callable interfaces</li>
@@ -271,7 +271,7 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li><b>Arity Conversion:</b> Convert between different parameter counts (unary, binary, ternary)</li>
  * </ul>
  *
- * <p><b>Error Handling:</b>
+ * <p><b>Error Handling:</b></p>
  * <ul>
  *   <li>Required parameters are validated as documented by each factory method</li>
  *   <li>Preserves original exception types and stack traces through functional chains</li>
@@ -279,7 +279,7 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li>Handles edge cases gracefully with documented behavior</li>
  * </ul>
  *
- * <p><b>Best Practices:</b>
+ * <p><b>Best Practices:</b></p>
  * <ul>
  *   <li>Use appropriate memoization strategies based on access patterns and memory constraints</li>
  *   <li>Prefer specific exception types over generic Exception for better error handling</li>
@@ -288,7 +288,7 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li>Choose appropriate rate limiting strategies based on throughput requirements</li>
  * </ul>
  *
- * <p><b>Memory Management:</b>
+ * <p><b>Memory Management:</b></p>
  * <ul>
  *   <li>Memoized functions hold strong references to every cached result; none of them supports weak or soft values,
  *       so use an external cache with weak/soft values when large results must remain collectable</li>
@@ -304,20 +304,20 @@ import com.landawn.abacus.util.stream.Stream;
  * {@code identity()}, {@code alwaysTrue()}/{@code alwaysFalse()}, {@code isNull()}/{@code notNull()},
  * {@code isEmpty*()}/{@code notEmpty*()}, {@code isBlank()}/{@code notBlank()}, {@code toStr()},
  * {@code key()}/{@code value()}/{@code entry()}/{@code pair()}/{@code triple()}/{@code tuple1()}..{@code tuple3()},
- * {@code invert()}, {@code doNothing()}, {@code emptyAction()}, {@code println()}, {@code sleep(..)},
+ * {@code invert()}, {@code doNothing()}, {@code emptyAction()}, {@code println(..)}, {@code sleep(..)},
  * {@code sleepUninterruptibly(..)}, {@code rateLimiter(..)}, {@code throwException(Supplier)},
- * {@code closeQuietly(..)} and the three {@code *Merger()} factories.
+ * {@code closeQuietly()} and the three {@code *Merger()} factories.</p>
  *
- * <p>The exceptions are eight constant binary operators that are declared {@code <E extends Throwable>}:
+ * <p>The exceptions are {@code atMost(int)} and eight constant binary operators that are declared {@code <E extends Throwable>}:
  * {@code selectFirst()}, {@code selectSecond()}, {@code min()}, {@code max()}, {@code minByKey()},
  * {@code minByValue()}, {@code maxByKey()} and {@code maxByValue()}. Note that {@code selectFirst()} behaves like
  * {@code ignoringMerger()} and {@code selectSecond()} like {@code replacingMerger()}, but only the {@code select*}
- * spelling can be used where a {@code Throwable}-bounded operator is expected.
+ * spelling can be used where a {@code Throwable}-bounded operator is expected.</p>
  *
  * <p>Passing one of the {@code Exception}-bounded factories where a {@code Throwable}-bounded function is
  * expected does <b>not</b> compile - {@code javac} reports
  * {@code inference variable E has incompatible bounds}. Write the lambda directly, or route it through one
- * of the {@code Throwable}-bounded adapters:
+ * of the {@code Throwable}-bounded adapters:</p>
  * <pre>{@code
  * Throwables.Iterator<String, Throwable> it = Throwables.Iterator.of(N.asList("a", "b"));
  * it.map(v -> v);         // ok - a lambda infers E from the target
@@ -332,15 +332,15 @@ import com.landawn.abacus.util.stream.Stream;
  * {@code Exception}, {@link #throwIOException(String)} is {@code IOException}, and
  * {@link #throwRuntimeException(String)} is {@code RuntimeException}. These are likewise unusable in a
  * {@code Throwable}-bounded pipeline, but because there is no inference variable to bound, {@code javac}
- * reports a plain {@code incompatible types: ... conforms to ...} mismatch instead of the message above.
+ * reports a plain {@code incompatible types: ... conforms to ...} mismatch instead of the message above.</p>
  *
  * <p>The narrower bound is deliberate and is <b>not</b> widened to {@code Throwable}. Wherever such a call
  * has no target type - a factory used as the receiver of a chained call, as in
  * {@code Fnn.doNothing().accept(x)} - {@code E} is inferred from the bound alone, so widening it makes that
  * expression throw {@code Throwable} and every existing caller that declares {@code throws Exception} stops
- * compiling. {@link Throwables.Iterator} records the same divergence for the same reason.
+ * compiling. {@link Throwables.Iterator} records the same divergence for the same reason.</p>
  *
- * <p><b>Comparison with Related Classes:</b>
+ * <p><b>Comparison with Related Classes:</b></p>
  * <ul>
  *   <li><b>vs {@link Fn}:</b> Fnn handles checked exceptions while Fn works with standard interfaces</li>
  *   <li><b>vs {@link Throwables}:</b> Fnn provides factory methods while Throwables defines interface types</li>
@@ -408,12 +408,14 @@ public final class Fnn {
      * @return a memoized version of the supplier that caches the result after the first successful call
      * @throws IllegalArgumentException if {@code supplier} is {@code null}.
      * @see #memoizeWithExpiration(Throwables.Supplier, long, TimeUnit)
-     * @see Throwables.LazyInitializer#of(Throwables.Supplier)
+     * @see N#lazyInitChecked(Throwables.Supplier)
      */
-    public static <T, E extends Throwable> Throwables.Supplier<T, E> memoize(final Throwables.Supplier<T, E> supplier) throws IllegalArgumentException {
+    @SuppressWarnings("unchecked")
+    public static <T, E extends Throwable> Throwables.Supplier<T, E> memoize(final Throwables.Supplier<? extends T, E> supplier)
+            throws IllegalArgumentException {
         N.checkArgNotNull(supplier, cs.supplier);
 
-        return Throwables.LazyInitializer.of(supplier);
+        return Throwables.LazyInitializer.of((Throwables.Supplier<T, E>) supplier);
     }
 
     /**
@@ -463,14 +465,14 @@ public final class Fnn {
      * @see TimeUnit
      * @see <a href="http://en.wikipedia.org/wiki/Memoization">Memoization on Wikipedia</a>
      */
-    public static <T, E extends Throwable> Throwables.Supplier<T, E> memoizeWithExpiration(final Throwables.Supplier<T, E> supplier, final long duration,
-            final TimeUnit unit) throws IllegalArgumentException {
+    public static <T, E extends Throwable> Throwables.Supplier<T, E> memoizeWithExpiration(final Throwables.Supplier<? extends T, E> supplier,
+            final long duration, final TimeUnit unit) throws IllegalArgumentException {
         N.checkArgNotNull(supplier, cs.supplier);
         N.checkArgPositive(duration, cs.duration);
         N.checkArgNotNull(unit, cs.unit);
 
         return new Throwables.Supplier<>() {
-            private final Throwables.Supplier<T, E> delegate = supplier;
+            private final Throwables.Supplier<? extends T, E> delegate = supplier;
             private final long durationNanos = unit.toNanos(duration);
             // A private monitor rather than `this`: the returned supplier is handed to the caller, and a caller
             // doing `synchronized (memoizedSupplier) { ... }` does not acquire the monitor used for a
@@ -491,8 +493,7 @@ public final class Fnn {
                 // the extra memory consumption and indirection are more
                 // expensive than the extra volatile reads.
                 long nanos = expirationNanos;
-                final long now = System.nanoTime();
-                if (nanos == 0 || now - nanos >= 0) {
+                if (nanos == 0 || System.nanoTime() - nanos >= 0) {
                     synchronized (lock) {
                         if (nanos == expirationNanos) { // recheck for lost race
                             if (computing) {
@@ -504,6 +505,8 @@ public final class Fnn {
                             }
 
                             computing = true;
+                            // Capture refresh start after acquiring lock so threads waiting behind a failed refresh get the full TTL.
+                            final long refreshStartNanos = System.nanoTime();
 
                             try {
                                 final T t = delegate.get();
@@ -515,7 +518,7 @@ public final class Fnn {
                                 }
 
                                 value = t;
-                                nanos = now + durationNanos;
+                                nanos = refreshStartNanos + durationNanos;
                                 // In the very unlikely event that nanos is 0, set it to 1;
                                 // no one will notice 1 ns of tardiness.
                                 expirationNanos = (nanos == 0) ? 1 : nanos;
@@ -561,8 +564,8 @@ public final class Fnn {
      * @see Duration
      * @see Fn#memoizeWithExpiration(java.util.function.Supplier, Duration)
      */
-    public static <T, E extends Throwable> Throwables.Supplier<T, E> memoizeWithExpiration(final Throwables.Supplier<T, E> supplier, final Duration duration)
-            throws IllegalArgumentException {
+    public static <T, E extends Throwable> Throwables.Supplier<T, E> memoizeWithExpiration(final Throwables.Supplier<? extends T, E> supplier,
+            final Duration duration) throws IllegalArgumentException {
         N.checkArgNotNull(supplier, cs.supplier);
         N.checkArgNotNull(duration, cs.duration);
 
@@ -643,10 +646,16 @@ public final class Fnn {
             // publishing each key exactly once. The price is that cache misses do not run concurrently.
             private final Object resultMapLock = new Object();
             private volatile R resultForNull = none; //NOSONAR
-            private final ThreadLocal<Set<T>> keysInProgress = new ThreadLocal<>();
-            // Poisoned inputs of the computations this thread is currently running, keyed by input:
+            // Guarded by resultMapLock (all misses are serialized on it, so no ThreadLocals are needed).
+            // Depth-1 misses use activeKey directly with zero auxiliary allocations; nested distinct-key
+            // recursion promotes lazily to nestedKeysInProgress.
+            private boolean hasActiveKey = false;
+            private T activeKey = null;
+            private int activeKeyHash = 0;
+            private Set<T> nestedKeysInProgress = null;
+            // Poisoned inputs of the computations currently running under resultMapLock, keyed by input:
             // a recursion on one input must not fail an unrelated input computed by the same delegate.
-            private final ThreadLocal<Map<T, IllegalStateException>> recursiveFailures = new ThreadLocal<>();
+            private Map<T, IllegalStateException> recursiveFailures = null;
 
             @SuppressFBWarnings("NP_LOAD_OF_KNOWN_NULL_VALUE")
             @Override
@@ -659,7 +668,6 @@ public final class Fnn {
                     if (result == none) {
                         synchronized (resultMapLock) {
                             if (resultForNull == none) {
-                                failIfRecursive(null);
                                 resultForNull = compute(null);
                             }
 
@@ -670,8 +678,6 @@ public final class Fnn {
                     result = resultMap.get(t);
 
                     if (result == null) {
-                        failIfRecursive(t);
-
                         synchronized (resultMapLock) {
                             result = resultMap.get(t);
                             if (result == null) {
@@ -690,21 +696,28 @@ public final class Fnn {
              * @throws E if the memoized function throws while computing {@code key}
              */
             private R compute(final T key) throws IllegalStateException, E {
-                Set<T> keys = keysInProgress.get();
-
-                if (keys == null) {
-                    keys = new HashSet<>();
-                    keysInProgress.set(keys);
+                if (isActiveKey(key) || (nestedKeysInProgress != null && nestedKeysInProgress.contains(key))) {
+                    throw recordRecursiveFailure(key);
                 }
 
-                if (!keys.add(key)) {
-                    failIfRecursive(key);
+                final boolean isRootKey = !hasActiveKey;
+
+                if (isRootKey) {
+                    // Cache hashCode once on root entry to match HashSet.add/contains semantics in isActiveKey.
+                    activeKeyHash = key == null ? 0 : key.hashCode();
+                    activeKey = key;
+                    hasActiveKey = true;
+                } else {
+                    if (nestedKeysInProgress == null) {
+                        nestedKeysInProgress = new HashSet<>();
+                    }
+
+                    nestedKeysInProgress.add(key);
                 }
 
                 try {
                     final R computed = function.apply(key);
-                    final Map<T, IllegalStateException> failures = recursiveFailures.get();
-                    final IllegalStateException failure = failures == null ? null : failures.get(key);
+                    final IllegalStateException failure = recursiveFailures == null ? null : recursiveFailures.get(key);
 
                     if (failure != null) {
                         throw failure;
@@ -712,47 +725,57 @@ public final class Fnn {
 
                     return computed;
                 } finally {
-                    keys.remove(key);
+                    if (isRootKey) {
+                        hasActiveKey = false;
+                        activeKey = null;
+                        activeKeyHash = 0;
+                    } else {
+                        nestedKeysInProgress.remove(key);
 
-                    final Map<T, IllegalStateException> failures = recursiveFailures.get();
-
-                    if (failures != null) {
-                        failures.remove(key);
-
-                        if (failures.isEmpty()) {
-                            recursiveFailures.remove();
+                        if (nestedKeysInProgress.isEmpty()) {
+                            nestedKeysInProgress = null;
                         }
                     }
 
-                    if (keys.isEmpty()) {
-                        keysInProgress.remove();
+                    if (recursiveFailures != null) {
+                        recursiveFailures.remove(key);
+
+                        if (recursiveFailures.isEmpty()) {
+                            recursiveFailures = null;
+                        }
                     }
                 }
             }
 
             /**
-             * @throws IllegalStateException if {@code key} is already being computed by this thread
+             * Matches {@code HashSet.contains(key)} against the single-element set {@code {activeKey}}
+             * (same cached hash check and {@code key.equals(activeKey)} direction as {@code Fn.memoize(Function)}),
+             * keeping recursion detection consistent with {@code recursiveFailures} lookups even for keys with
+             * asymmetric {@code equals} or inconsistent {@code hashCode}.
              */
-            private void failIfRecursive(final T key) throws IllegalStateException {
-                final Set<T> keys = keysInProgress.get();
-
-                if (keys != null && keys.contains(key)) {
-                    Map<T, IllegalStateException> failures = recursiveFailures.get();
-
-                    if (failures == null) {
-                        failures = new HashMap<>();
-                        recursiveFailures.set(failures);
-                    }
-
-                    IllegalStateException failure = failures.get(key);
-
-                    if (failure == null) {
-                        failure = new IllegalStateException("Recursive computation of memoized value");
-                        failures.put(key, failure);
-                    }
-
-                    throw failure;
+            private boolean isActiveKey(final T key) {
+                if (!hasActiveKey) {
+                    return false;
                 }
+
+                final int keyHash = key == null ? 0 : key.hashCode();
+
+                return keyHash == activeKeyHash && (activeKey == key || (key != null && key.equals(activeKey)));
+            }
+
+            private IllegalStateException recordRecursiveFailure(final T key) {
+                if (recursiveFailures == null) {
+                    recursiveFailures = new HashMap<>();
+                }
+
+                IllegalStateException failure = recursiveFailures.get(key);
+
+                if (failure == null) {
+                    failure = new IllegalStateException("Recursive computation of memoized value");
+                    recursiveFailures.put(key, failure);
+                }
+
+                return failure;
             }
         };
     }
@@ -1167,8 +1190,9 @@ public final class Fnn {
      * Throwables.Consumer<String, IOException> processor =
      *     enableProcessing ? Fnn.cc(actualProcessor) : Fnn.doNothing();
      *
-     * // No-op in stream operations
-     * stream.forEach(Fnn.doNothing());
+     * // No-op in Seq operations (Fnn is meant for Seq; use Fn with Stream)
+     * Seq<String, IOException> seq = Seq.of("a", "b");
+     * seq.forEach(Fnn.doNothing());
      * }</pre>
      *
      * <p>Note the asymmetry with {@link Fn}: {@code Fn.doNothing()} is deprecated in favour of
@@ -1192,8 +1216,9 @@ public final class Fnn {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Fail on unexpected elements in a stream
-     * stream.forEach(Fnn.<String>throwRuntimeException("Unexpected element encountered"));
+     * // Fail on unexpected elements in a Seq
+     * Seq<String, RuntimeException> seq = Seq.empty();
+     * seq.forEach(Fnn.throwRuntimeException("Unexpected element encountered"));
      *
      * // Use as a fallback consumer
      * Throwables.Consumer<String, RuntimeException> handler = condition ? normalHandler : Fnn.throwRuntimeException("Not supported");
@@ -1447,8 +1472,9 @@ public final class Fnn {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Debug: print each element in a stream
-     * stream.forEach(Fnn.println());
+     * // Debug: print each element in a Seq (Fnn is meant for Seq; use Fn with Stream)
+     * Seq<String, IOException> seq = Seq.of("a", "b");
+     * seq.forEach(Fnn.println());
      * }</pre>
      *
      * @param <T> the type of the input to the consumer
@@ -1583,9 +1609,9 @@ public final class Fnn {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Fnn.<Collection, Exception>isEmptyCollection().test(new ArrayList<>());  // returns true
-     * Fnn.<Collection, Exception>isEmptyCollection().test(null);               // returns true
-     * Fnn.<Collection, Exception>isEmptyCollection().test(List.of("a"));       // returns false
+     * Fnn.<Collection<?>, Exception>isEmptyCollection().test(new ArrayList<>());  // returns true
+     * Fnn.<Collection<?>, Exception>isEmptyCollection().test(null);               // returns true
+     * Fnn.<Collection<?>, Exception>isEmptyCollection().test(List.of("a"));       // returns false
      * }</pre>
      *
      * @param <T> the type of Collection
@@ -1605,9 +1631,9 @@ public final class Fnn {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Fnn.<Map, Exception>isEmptyMap().test(new HashMap<>());  // returns true
-     * Fnn.<Map, Exception>isEmptyMap().test(null);             // returns true
-     * Fnn.<Map, Exception>isEmptyMap().test(Map.of("a", 1));   // returns false
+     * Fnn.<Map<?, ?>, Exception>isEmptyMap().test(new HashMap<>());  // returns true
+     * Fnn.<Map<?, ?>, Exception>isEmptyMap().test(null);             // returns true
+     * Fnn.<Map<?, ?>, Exception>isEmptyMap().test(Map.of("a", 1));   // returns false
      * }</pre>
      *
      * @param <T> the type of Map
@@ -1717,9 +1743,9 @@ public final class Fnn {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Fnn.<Collection, Exception>notEmptyCollection().test(List.of("a"));       // returns true
-     * Fnn.<Collection, Exception>notEmptyCollection().test(new ArrayList<>());  // returns false
-     * Fnn.<Collection, Exception>notEmptyCollection().test(null);               // returns false
+     * Fnn.<Collection<?>, Exception>notEmptyCollection().test(List.of("a"));       // returns true
+     * Fnn.<Collection<?>, Exception>notEmptyCollection().test(new ArrayList<>());  // returns false
+     * Fnn.<Collection<?>, Exception>notEmptyCollection().test(null);               // returns false
      * }</pre>
      *
      * @param <T> the type of the Collection to test
@@ -1740,9 +1766,9 @@ public final class Fnn {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Fnn.<Map, Exception>notEmptyMap().test(Map.of("a", 1));   // returns true
-     * Fnn.<Map, Exception>notEmptyMap().test(new HashMap<>());  // returns false
-     * Fnn.<Map, Exception>notEmptyMap().test(null);             // returns false
+     * Fnn.<Map<?, ?>, Exception>notEmptyMap().test(Map.of("a", 1));   // returns true
+     * Fnn.<Map<?, ?>, Exception>notEmptyMap().test(new HashMap<>());  // returns false
+     * Fnn.<Map<?, ?>, Exception>notEmptyMap().test(null);             // returns false
      * }</pre>
      *
      * @param <T> the type of the Map to test
@@ -2033,7 +2059,7 @@ public final class Fnn {
      * The comparison is performed using the natural ordering of the Comparable type.
      *
      * <p>Null values are considered greater than {@code non-null} values, so a {@code non-null} value
-     * will always be chosen over {@code null} when comparing.
+     * will always be chosen over {@code null} when comparing. If the values are equal, the first value is returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2078,8 +2104,8 @@ public final class Fnn {
      * Returns a BinaryOperator that returns the minimum of two values by comparing the results of applying a key extractor function.
      * The key extractor function is applied to both operands and the resulting Comparable values are compared.
      *
-     * <p>Null keys are considered greater than {@code non-null} keys, so the operand with a non-null
-     * key will always be chosen over one with a {@code null} key.
+     * <p>Null keys are considered greater than {@code non-null} keys, so the operand with a {@code non-null}
+     * key will always be chosen over one with a {@code null} key. If the extracted keys are equal, the first operand is returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2094,14 +2120,12 @@ public final class Fnn {
      * @throws IllegalArgumentException if {@code keyExtractor} is {@code null}.
      * @see Comparable#compareTo(Object)
      */
-    @SuppressWarnings("rawtypes")
-    public static <T, E extends Throwable> Throwables.BinaryOperator<T, E> minBy(
-            final java.util.function.Function<? super T, ? extends Comparable> keyExtractor) throws IllegalArgumentException {
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public static <T, E extends Throwable> Throwables.BinaryOperator<T, E> minBy(final Throwables.Function<? super T, ? extends Comparable, E> keyExtractor)
+            throws IllegalArgumentException {
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
 
-        final Comparator<? super T> comparator = Comparators.nullsLastBy(keyExtractor);
-
-        return (t, u) -> comparator.compare(t, u) <= 0 ? t : u;
+        return (t, u) -> Comparators.NULL_LAST_COMPARATOR.compare(keyExtractor.apply(t), keyExtractor.apply(u)) <= 0 ? t : u;
     }
 
     /** The Constant MIN_BY_KEY. */
@@ -2113,8 +2137,8 @@ public final class Fnn {
      * Returns a BinaryOperator that returns the minimum of two Map.Entry objects by comparing their keys.
      * The keys must be Comparable and are compared using their natural ordering.
      *
-     * <p>Null keys are considered greater than {@code non-null} keys, so the entry with a non-null
-     * key will always be chosen over one with a {@code null} key.
+     * <p>Null keys are considered greater than {@code non-null} keys, so the entry with a {@code non-null}
+     * key will always be chosen over one with a {@code null} key. If the keys are equal, the first entry is returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2144,8 +2168,8 @@ public final class Fnn {
      * Returns a BinaryOperator that returns the minimum of two Map.Entry objects by comparing their values.
      * The values must be Comparable and are compared using their natural ordering.
      *
-     * <p>Null values are considered greater than {@code non-null} values, so the entry with a non-null
-     * value will always be chosen over one with a {@code null} value.
+     * <p>Null values are considered greater than {@code non-null} values, so the entry with a {@code non-null}
+     * value will always be chosen over one with a {@code null} value. If the values are equal, the first entry is returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2175,7 +2199,7 @@ public final class Fnn {
      * The comparison is performed using the natural ordering of the Comparable type.
      *
      * <p>Null values are considered less than {@code non-null} values, so a {@code non-null} value
-     * will always be chosen over {@code null} when comparing.
+     * will always be chosen over {@code null} when comparing. If the values are equal, the first value is returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2220,8 +2244,8 @@ public final class Fnn {
      * Returns a BinaryOperator that returns the maximum of two values by comparing the results of applying a key extractor function.
      * The key extractor function is applied to both operands and the resulting Comparable values are compared.
      *
-     * <p>Null keys are considered less than {@code non-null} keys, so the operand with a non-null
-     * key will always be chosen over one with a {@code null} key.
+     * <p>Null keys are considered less than {@code non-null} keys, so the operand with a {@code non-null}
+     * key will always be chosen over one with a {@code null} key. If the extracted keys are equal, the first operand is returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2237,8 +2261,8 @@ public final class Fnn {
      * @see Comparable#compareTo(Object)
      */
     @SuppressWarnings("rawtypes")
-    public static <T, E extends Throwable> Throwables.BinaryOperator<T, E> maxBy(
-            final java.util.function.Function<? super T, ? extends Comparable> keyExtractor) throws IllegalArgumentException {
+    public static <T, E extends Throwable> Throwables.BinaryOperator<T, E> maxBy(final Throwables.Function<? super T, ? extends Comparable, E> keyExtractor)
+            throws IllegalArgumentException {
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
 
         return (t, u) -> N.compare(keyExtractor.apply(t), keyExtractor.apply(u)) >= 0 ? t : u;
@@ -2253,8 +2277,8 @@ public final class Fnn {
      * Returns a BinaryOperator that returns the maximum of two Map.Entry objects by comparing their keys.
      * The keys must be Comparable and are compared using their natural ordering.
      *
-     * <p>Null keys are considered less than {@code non-null} keys, so the entry with a non-null
-     * key will always be chosen over one with a {@code null} key.
+     * <p>Null keys are considered less than {@code non-null} keys, so the entry with a {@code non-null}
+     * key will always be chosen over one with a {@code null} key. If the keys are equal, the first entry is returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2283,8 +2307,8 @@ public final class Fnn {
      * Returns a BinaryOperator that returns the maximum of two Map.Entry objects by comparing their values.
      * The values must be Comparable and are compared using their natural ordering.
      *
-     * <p>Null values are considered less than {@code non-null} values, so the entry with a non-null
-     * value will always be chosen over one with a {@code null} value.
+     * <p>Null values are considered less than {@code non-null} values, so the entry with a {@code non-null}
+     * value will always be chosen over one with a {@code null} value. If the values are equal, the first entry is returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2438,8 +2462,9 @@ public final class Fnn {
      * @see java.util.function.Supplier
      */
     @Beta
-    @SuppressWarnings("rawtypes")
-    public static <T, E extends Throwable> Throwables.Supplier<T, E> from(final java.util.function.Supplier<T> supplier) throws IllegalArgumentException {
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public static <T, E extends Throwable> Throwables.Supplier<T, E> from(final java.util.function.Supplier<? extends T> supplier)
+            throws IllegalArgumentException {
         N.checkArgNotNull(supplier, cs.supplier);
 
         return supplier instanceof Throwables.Supplier ? ((Throwables.Supplier) supplier) : supplier::get;
@@ -2491,8 +2516,9 @@ public final class Fnn {
      * @see java.util.function.Predicate
      */
     @Beta
-    @SuppressWarnings("rawtypes")
-    public static <T, E extends Throwable> Throwables.Predicate<T, E> from(final java.util.function.Predicate<T> predicate) throws IllegalArgumentException {
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public static <T, E extends Throwable> Throwables.Predicate<T, E> from(final java.util.function.Predicate<? super T> predicate)
+            throws IllegalArgumentException {
         N.checkArgNotNull(predicate, cs.predicate);
 
         return predicate instanceof Throwables.Predicate ? ((Throwables.Predicate) predicate) : predicate::test;
@@ -2518,8 +2544,8 @@ public final class Fnn {
      * @see java.util.function.BiPredicate
      */
     @Beta
-    @SuppressWarnings("rawtypes")
-    public static <T, U, E extends Throwable> Throwables.BiPredicate<T, U, E> from(final java.util.function.BiPredicate<T, U> predicate)
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public static <T, U, E extends Throwable> Throwables.BiPredicate<T, U, E> from(final java.util.function.BiPredicate<? super T, ? super U> predicate)
             throws IllegalArgumentException {
         N.checkArgNotNull(predicate, cs.predicate);
 
@@ -2545,8 +2571,9 @@ public final class Fnn {
      * @see java.util.function.Consumer
      */
     @Beta
-    @SuppressWarnings("rawtypes")
-    public static <T, E extends Throwable> Throwables.Consumer<T, E> from(final java.util.function.Consumer<T> consumer) throws IllegalArgumentException {
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public static <T, E extends Throwable> Throwables.Consumer<T, E> from(final java.util.function.Consumer<? super T> consumer)
+            throws IllegalArgumentException {
         N.checkArgNotNull(consumer, cs.consumer);
 
         return consumer instanceof Throwables.Consumer ? ((Throwables.Consumer) consumer) : consumer::accept;
@@ -2572,8 +2599,8 @@ public final class Fnn {
      * @see java.util.function.BiConsumer
      */
     @Beta
-    @SuppressWarnings("rawtypes")
-    public static <T, U, E extends Throwable> Throwables.BiConsumer<T, U, E> from(final java.util.function.BiConsumer<T, U> consumer)
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public static <T, U, E extends Throwable> Throwables.BiConsumer<T, U, E> from(final java.util.function.BiConsumer<? super T, ? super U> consumer)
             throws IllegalArgumentException {
         N.checkArgNotNull(consumer, cs.consumer);
 
@@ -2600,8 +2627,8 @@ public final class Fnn {
      * @see java.util.function.Function
      */
     @Beta
-    @SuppressWarnings("rawtypes")
-    public static <T, R, E extends Throwable> Throwables.Function<T, R, E> from(final java.util.function.Function<T, ? extends R> function)
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public static <T, R, E extends Throwable> Throwables.Function<T, R, E> from(final java.util.function.Function<? super T, ? extends R> function)
             throws IllegalArgumentException {
         N.checkArgNotNull(function, cs.function);
 
@@ -2629,9 +2656,9 @@ public final class Fnn {
      * @see java.util.function.BiFunction
      */
     @Beta
-    @SuppressWarnings("rawtypes")
-    public static <T, U, R, E extends Throwable> Throwables.BiFunction<T, U, R, E> from(final java.util.function.BiFunction<T, U, ? extends R> function)
-            throws IllegalArgumentException {
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public static <T, U, R, E extends Throwable> Throwables.BiFunction<T, U, R, E> from(
+            final java.util.function.BiFunction<? super T, ? super U, ? extends R> function) throws IllegalArgumentException {
         N.checkArgNotNull(function, cs.function);
 
         return function instanceof Throwables.BiFunction ? ((Throwables.BiFunction) function) : function::apply;
@@ -2785,7 +2812,7 @@ public final class Fnn {
      * @throws IllegalArgumentException if {@code biPredicate} is {@code null}.
      */
     @Beta
-    public static <A, T, E extends Throwable> Throwables.Predicate<T, E> p(final A a, final Throwables.BiPredicate<A, T, E> biPredicate)
+    public static <A, T, E extends Throwable> Throwables.Predicate<T, E> p(final A a, final Throwables.BiPredicate<? super A, ? super T, E> biPredicate)
             throws IllegalArgumentException {
         N.checkArgNotNull(biPredicate, cs.biPredicate);
 
@@ -2814,8 +2841,8 @@ public final class Fnn {
      * @throws IllegalArgumentException if {@code triPredicate} is {@code null}.
      */
     @Beta
-    public static <A, B, T, E extends Throwable> Throwables.Predicate<T, E> p(final A a, final B b, final Throwables.TriPredicate<A, B, T, E> triPredicate)
-            throws IllegalArgumentException {
+    public static <A, B, T, E extends Throwable> Throwables.Predicate<T, E> p(final A a, final B b,
+            final Throwables.TriPredicate<? super A, ? super B, ? super T, E> triPredicate) throws IllegalArgumentException {
         N.checkArgNotNull(triPredicate, cs.triPredicate);
 
         return t -> triPredicate.test(a, b, t);
@@ -2868,8 +2895,8 @@ public final class Fnn {
      * @throws IllegalArgumentException if {@code triPredicate} is {@code null}.
      */
     @Beta
-    public static <A, T, U, E extends Throwable> Throwables.BiPredicate<T, U, E> p(final A a, final Throwables.TriPredicate<A, T, U, E> triPredicate)
-            throws IllegalArgumentException {
+    public static <A, T, U, E extends Throwable> Throwables.BiPredicate<T, U, E> p(final A a,
+            final Throwables.TriPredicate<? super A, ? super T, ? super U, E> triPredicate) throws IllegalArgumentException {
         N.checkArgNotNull(triPredicate, cs.triPredicate);
 
         return (t, u) -> triPredicate.test(a, t, u);
@@ -2945,7 +2972,7 @@ public final class Fnn {
      * @throws IllegalArgumentException if {@code biConsumer} is {@code null}.
      */
     @Beta
-    public static <A, T, E extends Throwable> Throwables.Consumer<T, E> c(final A a, final Throwables.BiConsumer<A, T, E> biConsumer)
+    public static <A, T, E extends Throwable> Throwables.Consumer<T, E> c(final A a, final Throwables.BiConsumer<? super A, ? super T, E> biConsumer)
             throws IllegalArgumentException {
         N.checkArgNotNull(biConsumer, cs.biConsumer);
 
@@ -2974,8 +3001,8 @@ public final class Fnn {
      * @throws IllegalArgumentException if {@code triConsumer} is {@code null}.
      */
     @Beta
-    public static <A, B, T, E extends Throwable> Throwables.Consumer<T, E> c(final A a, final B b, final Throwables.TriConsumer<A, B, T, E> triConsumer)
-            throws IllegalArgumentException {
+    public static <A, B, T, E extends Throwable> Throwables.Consumer<T, E> c(final A a, final B b,
+            final Throwables.TriConsumer<? super A, ? super B, ? super T, E> triConsumer) throws IllegalArgumentException {
         N.checkArgNotNull(triConsumer, cs.triConsumer);
 
         return t -> triConsumer.accept(a, b, t);
@@ -3028,8 +3055,8 @@ public final class Fnn {
      * @throws IllegalArgumentException if {@code triConsumer} is {@code null}.
      */
     @Beta
-    public static <A, T, U, E extends Throwable> Throwables.BiConsumer<T, U, E> c(final A a, final Throwables.TriConsumer<A, T, U, E> triConsumer)
-            throws IllegalArgumentException {
+    public static <A, T, U, E extends Throwable> Throwables.BiConsumer<T, U, E> c(final A a,
+            final Throwables.TriConsumer<? super A, ? super T, ? super U, E> triConsumer) throws IllegalArgumentException {
         N.checkArgNotNull(triConsumer, cs.triConsumer);
 
         return (t, u) -> triConsumer.accept(a, t, u);
@@ -3107,8 +3134,8 @@ public final class Fnn {
      * @throws IllegalArgumentException if {@code biFunction} is {@code null}.
      */
     @Beta
-    public static <A, T, R, E extends Throwable> Throwables.Function<T, R, E> f(final A a, final Throwables.BiFunction<A, T, R, E> biFunction)
-            throws IllegalArgumentException {
+    public static <A, T, R, E extends Throwable> Throwables.Function<T, R, E> f(final A a,
+            final Throwables.BiFunction<? super A, ? super T, ? extends R, E> biFunction) throws IllegalArgumentException {
         N.checkArgNotNull(biFunction, cs.biFunction);
 
         return t -> biFunction.apply(a, t);
@@ -3138,7 +3165,7 @@ public final class Fnn {
      */
     @Beta
     public static <A, B, T, R, E extends Throwable> Throwables.Function<T, R, E> f(final A a, final B b,
-            final Throwables.TriFunction<A, B, T, R, E> triFunction) throws IllegalArgumentException {
+            final Throwables.TriFunction<? super A, ? super B, ? super T, ? extends R, E> triFunction) throws IllegalArgumentException {
         N.checkArgNotNull(triFunction, cs.triFunction);
 
         return t -> triFunction.apply(a, b, t);
@@ -3193,8 +3220,8 @@ public final class Fnn {
      * @throws IllegalArgumentException if {@code triFunction} is {@code null}.
      */
     @Beta
-    public static <A, T, U, R, E extends Throwable> Throwables.BiFunction<T, U, R, E> f(final A a, final Throwables.TriFunction<A, T, U, R, E> triFunction)
-            throws IllegalArgumentException {
+    public static <A, T, U, R, E extends Throwable> Throwables.BiFunction<T, U, R, E> f(final A a,
+            final Throwables.TriFunction<? super A, ? super T, ? super U, ? extends R, E> triFunction) throws IllegalArgumentException {
         N.checkArgNotNull(triFunction, cs.triFunction);
 
         return (t, u) -> triFunction.apply(a, t, u);
@@ -3367,9 +3394,9 @@ public final class Fnn {
     }
 
     /**
-     * Creates a Throwables.Predicate by partially applying a TriPredicate to fixed first and second arguments.
+     * Creates a Throwables.Predicate by partially applying a {@link TriPredicate} to fixed first and second arguments.
      * The returned predicate will invoke the tri-predicate with the fixed arguments and the test input.
-     * This enables converting standard TriPredicates into single-argument predicates.
+     * This enables converting a three-argument {@code TriPredicate} into a single-argument predicate.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

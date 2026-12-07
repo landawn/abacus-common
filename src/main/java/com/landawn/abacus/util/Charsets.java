@@ -206,14 +206,26 @@ public final class Charsets {
     public static Charset get(final String charsetName) throws IllegalArgumentException, IllegalCharsetNameException, UnsupportedCharsetException {
         N.checkArgNotNull(charsetName, cs.charsetName);
 
+        boolean hasLower = false;
+
         // Validate before Unicode uppercasing can turn an illegal name into a cached ASCII alias.
-        for (int i = 0; i < charsetName.length(); i++) {
-            if (charsetName.charAt(i) > 0x7f) {
+        for (int i = 0, len = charsetName.length(); i < len; i++) {
+            final char ch = charsetName.charAt(i);
+            if (ch > 0x7f) {
                 throw new IllegalCharsetNameException(charsetName);
+            }
+            if (ch >= 'a' && ch <= 'z') {
+                hasLower = true;
             }
         }
 
         // ASCII case folding shares cache entries without changing the original name's validity.
-        return charsetPool.computeIfAbsent(charsetName.toUpperCase(Locale.ROOT), name -> Charset.forName(charsetName));
+        final String key = hasLower ? charsetName.toUpperCase(Locale.ROOT) : charsetName;
+        final Charset cached = charsetPool.get(key);
+        if (cached != null) {
+            return cached;
+        }
+
+        return charsetPool.computeIfAbsent(key, name -> Charset.forName(charsetName));
     }
 }

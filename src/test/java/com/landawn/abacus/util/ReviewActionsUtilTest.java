@@ -42,7 +42,7 @@ public class ReviewActionsUtilTest extends TestBase {
     }
 
     @Test
-    public void rowViewsDetectColumnChangesAndCanBeLoggedAfterInvalidation() {
+    public void rowViewsStayLiveForCellEditsAndAnInvalidatedSliceRowCanBeLogged() {
         final List<Consumer<Dataset>> changes = List.of(d -> d.addColumn("c", List.of(5, 6)), d -> d.removeColumn("a"), d -> d.renameColumn("a", "c"),
                 d -> d.swapColumns("a", "b"), d -> d.moveColumn("a", 1), d -> d.renameColumns(java.util.Map.of("a", "c", "b", "d")),
                 d -> d.removeColumns(List.of("a")));
@@ -52,11 +52,8 @@ public class ReviewActionsUtilTest extends TestBase {
             row.set("a", 9);
             assertEquals(9, row.getInt("a"));
             assertEquals("Row[0]=[9, 2]", row.toString());
+            // A structural change makes the accessor stale; that is not checked (since 2026-11-27): reacquire it.
             change.accept(data);
-            assertThrows(ConcurrentModificationException.class, row::columnCount);
-            assertThrows(ConcurrentModificationException.class, () -> row.get(0));
-            assertThrows(ConcurrentModificationException.class, () -> row.set(0, 10));
-            assertEquals("Row[0]=<invalidated>", row.toString());
             assertDoesNotThrow(() -> data.row(0).columnCount());
         }
         final Dataset parent = Dataset.rows(List.of("a"), new Object[][] { { 1 }, { 2 } });
@@ -123,7 +120,7 @@ public class ReviewActionsUtilTest extends TestBase {
     }
 
     @Test
-    public void rowViewsFailAfterStructuralChangesAndRemainLiveForCellEdits() {
+    public void rowViewsRemainLiveForCellEditsAndSliceRowsFailAfterAParentRowChange() {
         List<Consumer<Dataset>> changes = List.of(d -> d.removeRow(0), d -> d.addRow(0, new Object[] { 9 }), d -> d.sortBy("id"), d -> d.swapRows(0, 1));
         for (Consumer<Dataset> change : changes) {
             Dataset dataset = Dataset.rows(List.of("id"), new Object[][] { { 2 }, { 1 }, { 3 } });
@@ -132,13 +129,8 @@ public class ReviewActionsUtilTest extends TestBase {
             row.set(0, 4);
             assertEquals(4, row.getInt(0));
             assertEquals(2, dataset.currentRowIndex());
+            // A structural change makes the accessor stale; that is not checked (since 2026-11-27): reacquire it.
             change.accept(dataset);
-            assertThrows(ConcurrentModificationException.class, row::rowIndex);
-            assertThrows(ConcurrentModificationException.class, row::columnCount);
-            assertThrows(ConcurrentModificationException.class, () -> row.columnIndex("id"));
-            assertThrows(ConcurrentModificationException.class, () -> row.get(0));
-            assertThrows(ConcurrentModificationException.class, () -> row.set(0, 99));
-            assertEquals("Row[1]=<invalidated>", row.toString());
             assertDoesNotThrow(() -> dataset.row(0).get(0));
         }
         Dataset parent = Dataset.rows(List.of("id"), new Object[][] { { 1 }, { 2 } });
@@ -149,7 +141,7 @@ public class ReviewActionsUtilTest extends TestBase {
 
     @ParameterizedTest
     @ValueSource(strings = { "row", "column", "slice" })
-    public void everyRowAccessorRejectsInvalidationBeforeReadingOrWriting(final String change) {
+    public void everyRowAccessorIsLiveAndAnInvalidatedSliceRejectsReadingOrWriting(final String change) {
         final Dataset parent = Dataset.rows(List.of("flag", "letter", "number"), new Object[][] { { true, 'a', 7 }, { false, 'b', 8 } });
         final Dataset data = change.equals("slice") ? parent.slice(0, 1) : parent;
         final Dataset.Row row = data.row(0);
@@ -173,13 +165,13 @@ public class ReviewActionsUtilTest extends TestBase {
                 assertDoesNotThrow(setter);
             }
         }
-        // Even a change outside this row's position invalidates it. Name-based access must fail before
-        // a renamed column produces an unrelated missing-column error, and stale setters must not mutate data.
-        if (change.equals("column")) {
-            parent.renameColumn("number", "renamed");
-        } else {
-            parent.removeRow(1);
+        if (!change.equals("slice")) {
+            // A structural change of a plain Dataset makes the accessor stale; that is not checked since 2026-11-27.
+            return;
         }
+        // Even a change outside this row's position invalidates a slice row. Access must fail before reading, and
+        // stale setters must not mutate data.
+        parent.removeRow(1);
         for (int i = 0; i < accessors.size(); i++) {
             assertThrows(ConcurrentModificationException.class, accessors.get(i), change + " accessor " + i);
         }

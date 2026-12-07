@@ -170,30 +170,30 @@ abstract class SmoothRateLimiter extends RateLimiter {
      *          0 thresholdPermits maxPermits
      * }</pre>
      *
-     * Before going into the details of this particular function, let's keep in mind the basics:
+     * <p>Before going into the details of this particular function, let's keep in mind the basics:</p>
      *
      * <ol>
-     *   <li>The state of the RateLimiter (storedPermits) is a vertical line in this figure.
-     *   <li>When the RateLimiter is not used, this goes right (up to maxPermits)
+     *   <li>The state of the RateLimiter (storedPermits) is a vertical line in this figure.</li>
+     *   <li>When the RateLimiter is not used, this goes right (up to maxPermits).</li>
      *   <li>When the RateLimiter is used, this goes left (down to zero), since if we have
-     *       storedPermits, we serve from those first
+     *       storedPermits, we serve from those first.</li>
      *   <li>When _unused_, we go right at a constant rate! The rate at which we move to the right is
      *       chosen as maxPermits / warmupPeriod. This ensures that the time it takes to go from 0 to
-     *       maxPermits is equal to warmupPeriod.
+     *       maxPermits is equal to warmupPeriod.</li>
      *   <li>When _used_, the time it takes, as explained in the introductory class note, is equal to
      *       the integral of our function, between X permits and X-K permits, assuming we want to
-     *       spend K saved permits.
+     *       spend K saved permits.</li>
      * </ol>
      *
      * <p>In summary, the time it takes to move to the left (spend K permits), is equal to the area of
-     * the function of width == K.
+     * the function of width == K.</p>
      *
      * <p>Assuming we have saturated demand, the time to go from maxPermits to thresholdPermits is
      * equal to warmupPeriod. And the time to go from thresholdPermits to 0 is warmupPeriod/2. (The
      * reason that this is warmupPeriod/2 is to maintain the behavior of the original implementation
-     * where coldFactor was hard coded as 3.)
+     * where coldFactor was hard coded as 3.)</p>
      *
-     * <p>It remains to calculate thresholdPermits and maxPermits.
+     * <p>It remains to calculate thresholdPermits and maxPermits.</p>
      *
      * <ul>
      *   <li>The time to go from thresholdPermits to 0 is equal to the integral of the function
@@ -202,7 +202,7 @@ abstract class SmoothRateLimiter extends RateLimiter {
      *       <blockquote>
      *       thresholdPermits = 0.5 * warmupPeriod / stableInterval
      *       </blockquote>
-     *
+     *   </li>
      *   <li>The time to go from maxPermits to thresholdPermits is equal to the integral of the
      *       function between thresholdPermits and maxPermits. This is the area of the pictured
      *       trapezoid, and it is equal to 0.5 * (stableInterval + coldInterval) * (maxPermits -
@@ -210,6 +210,7 @@ abstract class SmoothRateLimiter extends RateLimiter {
      *       <blockquote>
      *       maxPermits = thresholdPermits + 2 * warmupPeriod / (stableInterval + coldInterval)
      *       </blockquote>
+     *   </li>
      * </ul>
      */
     static final class SmoothWarmingUp extends SmoothRateLimiter {
@@ -219,6 +220,9 @@ abstract class SmoothRateLimiter extends RateLimiter {
 
         /** The slope of the line from the stable interval at thresholdPermits to the cold interval at maxPermits. */
         private double slope;
+
+        /** The cold interval in microseconds corresponding to the current rate. */
+        private double coldIntervalMicros;
 
         /** The threshold permits. */
         private double thresholdPermits;
@@ -230,15 +234,18 @@ abstract class SmoothRateLimiter extends RateLimiter {
          * Constructs a {@code SmoothWarmingUp} rate limiter.
          *
          * @param stopwatch     the stopwatch used to measure elapsed time
-         * @param warmupPeriod  the duration of the warmup period
-         * @param timeUnit      the time unit of {@code warmupPeriod}
-         * @param coldFactor    the ratio of the cold interval to the stable interval; must be &gt; 1.0
-         * @throws IllegalArgumentException if {@code stopwatch} or {@code timeUnit} is {@code null}.
+         * @param warmupPeriod  the duration of the warmup period; must be non-negative
+         * @param timeUnit      the time unit of {@code warmupPeriod}; must not be {@code null}
+         * @param coldFactor    the ratio of the cold interval to the stable interval; must be positive and finite
+         * @throws IllegalArgumentException if {@code stopwatch} or {@code timeUnit} is {@code null},
+         *         if {@code warmupPeriod} is negative, or if {@code coldFactor} is not positive and finite
          */
         SmoothWarmingUp(final SleepingStopwatch stopwatch, final long warmupPeriod, final TimeUnit timeUnit, final double coldFactor)
                 throws IllegalArgumentException {
             super(stopwatch);
+            N.checkArgument(warmupPeriod >= 0, "warmupPeriod must not be negative: %s", warmupPeriod);
             N.checkArgNotNull(timeUnit, cs.timeUnit);
+            N.checkArgument(coldFactor > 0.0 && Double.isFinite(coldFactor), "coldFactor must be positive and finite: %s", coldFactor);
             warmupPeriodMicros = timeUnit.toMicros(warmupPeriod);
             this.coldFactor = coldFactor;
         }
@@ -254,9 +261,25 @@ abstract class SmoothRateLimiter extends RateLimiter {
         void doSetRate(final double permitsPerSecond, final double stableIntervalMicros) {
             final double oldMaxPermits = maxPermits;
             final double coldIntervalMicros = stableIntervalMicros * coldFactor;
-            thresholdPermits = 0.5 * warmupPeriodMicros / stableIntervalMicros;
-            maxPermits = thresholdPermits + 2.0 * warmupPeriodMicros / (stableIntervalMicros + coldIntervalMicros);
-            slope = (coldIntervalMicros - stableIntervalMicros) / (maxPermits - thresholdPermits);
+            this.coldIntervalMicros = coldIntervalMicros;
+            if (warmupPeriodMicros == 0L) {
+                // Avoid 0.0 / 0.0 == NaN when permitsPerSecond is Double.POSITIVE_INFINITY (stableIntervalMicros == 0.0).
+                thresholdPermits = 0.0;
+                maxPermits = 0.0;
+            } else {
+                thresholdPermits = 0.5 * warmupPeriodMicros / stableIntervalMicros;
+                final double intervalSum = stableIntervalMicros + coldIntervalMicros;
+                // Avoid premature overflow to +Infinity when two large finite intervals sum past Double.MAX_VALUE.
+                final double rampDelta = (Double.isInfinite(intervalSum) && Double.isFinite(stableIntervalMicros) && Double.isFinite(coldIntervalMicros))
+                        ? (warmupPeriodMicros / (0.5 * stableIntervalMicros + 0.5 * coldIntervalMicros))
+                        : (2.0 * warmupPeriodMicros / intervalSum);
+                maxPermits = thresholdPermits + rampDelta;
+            }
+            final double rampPermits = maxPermits - thresholdPermits;
+            // Avoid 0.0 / 0.0 (e.g., warmupPeriodMicros == 0 or coldFactor == 1.0 with infinite interval) and NaN / 0.0.
+            slope = (rampPermits > 0.0 && Double.isFinite(rampPermits) && Double.isFinite(coldIntervalMicros))
+                    ? (coldIntervalMicros - stableIntervalMicros) / rampPermits
+                    : 0.0;
             if (oldMaxPermits == Double.POSITIVE_INFINITY) { // NOSONAR
                 // if we don't special-case this, we would get storedPermits == NaN, below
                 storedPermits = 0.0;
@@ -280,10 +303,12 @@ abstract class SmoothRateLimiter extends RateLimiter {
             // measuring the integral on the right part of the function (the climbing line)
             if (availablePermitsAboveThreshold > 0.0) {
                 final double permitsAboveThresholdToTake = min(availablePermitsAboveThreshold, permitsToTake);
-                // TODO(cpovirk): Figure out a good name for this variable.
-                final double length = permitsToTime(availablePermitsAboveThreshold)
-                        + permitsToTime(availablePermitsAboveThreshold - permitsAboveThresholdToTake);
-                addWaitMicros(permitsAboveThresholdToTake * length / 2.0);
+                final double highInterval = permitsToTime(availablePermitsAboveThreshold);
+                final double lowInterval = permitsToTime(availablePermitsAboveThreshold - permitsAboveThresholdToTake);
+                final double length = highInterval + lowInterval;
+                // Halve before summing only if the sum of two finite endpoint intervals overflows Double.MAX_VALUE.
+                final double meanInterval = Double.isInfinite(length) ? (0.5 * highInterval + 0.5 * lowInterval) : (length / 2.0);
+                addWaitMicros(permitsAboveThresholdToTake * meanInterval);
                 permitsToTake -= permitsAboveThresholdToTake;
             }
             // measuring the integral on the left part of the function (the horizontal line)
@@ -300,6 +325,16 @@ abstract class SmoothRateLimiter extends RateLimiter {
          * @return the throttling interval in microseconds per permit at that point on the ramp
          */
         private double permitsToTime(final double permits) {
+            final double rampPermits = maxPermits - thresholdPermits;
+            if (permits == 0.0 || coldIntervalMicros == stableIntervalMicros || !(rampPermits > 0.0 && Double.isFinite(rampPermits))) { // NOSONAR
+                return stableIntervalMicros;
+            }
+            final double absSlope = Math.abs(slope);
+            if (!(absSlope >= Double.MIN_NORMAL && absSlope <= Double.MAX_VALUE)) {
+                // When slope overflows Double.MAX_VALUE or underflows below Double.MIN_NORMAL,
+                // ratio interpolation stays well-conditioned and avoids 0*Inf or lost warmup ramp.
+                return stableIntervalMicros + (permits / rampPermits) * (coldIntervalMicros - stableIntervalMicros);
+            }
             return stableIntervalMicros + permits * slope;
         }
 
@@ -312,7 +347,7 @@ abstract class SmoothRateLimiter extends RateLimiter {
          */
         @Override
         double coolDownIntervalMicros() {
-            return warmupPeriodMicros / maxPermits;
+            return warmupPeriodMicros == 0L ? stableIntervalMicros : warmupPeriodMicros / maxPermits;
         }
     }
 
@@ -333,10 +368,11 @@ abstract class SmoothRateLimiter extends RateLimiter {
          * @param stopwatch       the stopwatch used to measure elapsed time
          * @param maxBurstSeconds the maximum number of seconds' worth of permits that can be saved
          *                        while the limiter is idle; must be &gt;= 0.0
-         * @throws IllegalArgumentException if {@code stopwatch} is {@code null}
+         * @throws IllegalArgumentException if {@code stopwatch} is {@code null}, or if {@code maxBurstSeconds} is negative or NaN
          */
         SmoothBursty(final SleepingStopwatch stopwatch, final double maxBurstSeconds) throws IllegalArgumentException {
             super(stopwatch);
+            N.checkArgument(maxBurstSeconds >= 0.0, "maxBurstSeconds must not be negative: %s", maxBurstSeconds);
             this.maxBurstSeconds = maxBurstSeconds;
         }
 
@@ -350,7 +386,7 @@ abstract class SmoothRateLimiter extends RateLimiter {
         @Override
         void doSetRate(final double permitsPerSecond, final double stableIntervalMicros) {
             final double oldMaxPermits = maxPermits;
-            maxPermits = maxBurstSeconds * permitsPerSecond;
+            maxPermits = maxBurstSeconds == 0.0 ? 0.0 : maxBurstSeconds * permitsPerSecond; // NOSONAR - avoid 0.0 * Infinity == NaN
             if (oldMaxPermits == Double.POSITIVE_INFINITY) { // NOSONAR
                 // if we don't special-case this, we would get storedPermits == NaN, below
                 storedPermits = maxPermits;
@@ -394,6 +430,10 @@ abstract class SmoothRateLimiter extends RateLimiter {
      * @return the store scaled to the new capacity
      */
     private static double rescaleStoredPermits(final double storedPermits, final double oldMaxPermits, final double maxPermits) {
+        if (storedPermits == 0.0 || maxPermits == 0.0) { // NOSONAR - avoid 0.0 * Infinity == NaN
+            return 0.0;
+        }
+
         final double product = storedPermits * maxPermits;
 
         if ((product < Double.MIN_NORMAL || product == Double.POSITIVE_INFINITY) && storedPermits > 0 && Double.isFinite(storedPermits) && oldMaxPermits > 0
@@ -515,7 +555,7 @@ abstract class SmoothRateLimiter extends RateLimiter {
      * retaining fractional microseconds. Conceptually, this evaluates the integral of the underlying function we
      * use, for the range of [(storedPermits - permitsToTake), storedPermits].
      *
-     * <p>This always holds: {@code 0 <= permitsToTake <= storedPermits}
+     * <p>This always holds: {@code 0 <= permitsToTake <= storedPermits}</p>
      *
      * @param storedPermits the number of stored permits
      * @param permitsToTake the number of permits to take

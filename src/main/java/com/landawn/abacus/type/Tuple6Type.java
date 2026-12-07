@@ -49,13 +49,21 @@ public class Tuple6Type<T1, T2, T3, T4, T5, T6> extends AbstractTupleType<Tuple6
      * @param t6TypeName the name of the sixth element type
      * @throws IllegalArgumentException if a supplied type name is {@code null}, blank, or structurally invalid.
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     Tuple6Type(final String t1TypeName, final String t2TypeName, final String t3TypeName, final String t4TypeName, final String t5TypeName,
             final String t6TypeName) throws IllegalArgumentException {
-        super(getTypeName(t1TypeName, t2TypeName, t3TypeName, t4TypeName, t5TypeName, t6TypeName, false),
-                getTypeName(t1TypeName, t2TypeName, t3TypeName, t4TypeName, t5TypeName, t6TypeName, true), (Class) Tuple6.class,
-                List.of(TypeFactory.getType(t1TypeName), TypeFactory.getType(t2TypeName), TypeFactory.getType(t3TypeName), TypeFactory.getType(t4TypeName),
-                        TypeFactory.getType(t5TypeName), TypeFactory.getType(t6TypeName)));
+        this(TypeFactory.getType(t1TypeName), TypeFactory.getType(t2TypeName), TypeFactory.getType(t3TypeName), TypeFactory.getType(t4TypeName),
+                TypeFactory.getType(t5TypeName), TypeFactory.getType(t6TypeName));
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private Tuple6Type(final Type<T1> t1Type, final Type<T2> t2Type, final Type<T3> t3Type, final Type<T4> t4Type, final Type<T5> t5Type,
+            final Type<T6> t6Type) {
+        super(ClassUtil.getCanonicalClassName(Tuple6.class) + SK.LESS_THAN + t1Type.name() + SK.COMMA_SPACE + t2Type.name() + SK.COMMA_SPACE + t3Type.name()
+                + SK.COMMA_SPACE + t4Type.name() + SK.COMMA_SPACE + t5Type.name() + SK.COMMA_SPACE + t6Type.name() + SK.GREATER_THAN,
+                ClassUtil.getSimpleClassName(Tuple6.class) + SK.LESS_THAN + t1Type.declaringName() + SK.COMMA_SPACE + t2Type.declaringName() + SK.COMMA_SPACE
+                        + t3Type.declaringName() + SK.COMMA_SPACE + t4Type.declaringName() + SK.COMMA_SPACE + t5Type.declaringName() + SK.COMMA_SPACE
+                        + t6Type.declaringName() + SK.GREATER_THAN,
+                (Class) Tuple6.class, List.of(t1Type, t2Type, t3Type, t4Type, t5Type, t6Type));
     }
 
     /**
@@ -82,8 +90,8 @@ public class Tuple6Type<T1, T2, T3, T4, T5, T6> extends AbstractTupleType<Tuple6
      * @param t4TypeName the type name of the fourth element
      * @param t5TypeName the type name of the fifth element
      * @param t6TypeName the type name of the sixth element
-     * @param isDeclaringName if {@code true}, returns the declaring name (simple class names);
-     *                        if {@code false}, returns the full canonical name
+     * @param isDeclaringName if {@code true}, formats {@code Tuple6<t1Type.declaringName(), ...>};
+     *                        if {@code false}, formats {@code com.landawn.abacus.util.Tuple.Tuple6<t1Type.name(), ...>}
      * @return the formatted type name string
      * @throws IllegalArgumentException if a supplied type name is {@code null}, blank, or structurally invalid.
      */

@@ -34,7 +34,7 @@ import com.landawn.abacus.exception.UncheckedIOException;
  * operations using Alibaba's FastJSON2 library. This class serves as a simplified facade for common
  * JSON operations, offering various serialization formats and deserialization options.
  *
- * <p>This utility class supports:
+ * <p>This utility class supports:</p>
  * <ul>
  * <li>Object to JSON string conversion with optional pretty formatting</li>
  * <li>JSON serialization to files, streams, and writers</li>
@@ -59,8 +59,8 @@ import com.landawn.abacus.exception.UncheckedIOException;
  * <p><b>Argument validation:</b> every method rejects a {@code null} {@code targetType},
  * {@code typeReference}, {@code context}, {@code features} array or {@code output} target with an
  * {@link IllegalArgumentException}; the {@code Reader} and byte-array-range overloads reject a
- * {@code null} source the same way. A {@code null} JSON {@code String} is a legal input and yields
- * {@code null}. Individual methods also document their argument-validation exceptions.</p>
+ * {@code null} source the same way. A {@code null} JSON {@code String} or un-ranged {@code byte[]} is a legal input
+ * and yields {@code null}. Individual methods also document their argument-validation exceptions.</p>
  *
  * <p><b>Parse failures:</b> a {@code fromJson} method normally throws
  * {@link com.alibaba.fastjson2.JSONException} (an unchecked exception) when the input is not well-formed
@@ -239,12 +239,12 @@ public final class FastJson {
      * @param features variable number of JSONWriter features to control serialization behavior
      * @return the JSON string representation of the object with the specified features applied,
      *         or the literal string {@code "null"} if {@code obj} is {@code null}
-     * @throws IllegalArgumentException if {@code features} is {@code null}
+     * @throws IllegalArgumentException if {@code features} is {@code null} or contains a {@code null} element
      * @throws JSONException if FastJSON2 cannot serialize {@code obj} using the selected configuration
      */
     @SafeVarargs
     public static String toJson(final Object obj, final JSONWriter.Feature... features) throws IllegalArgumentException, JSONException {
-        N.checkArgNotNull(features, cs.features);
+        checkFeatures(features);
 
         return JSON.toJSONString(obj, features);
     }
@@ -314,7 +314,7 @@ public final class FastJson {
      * @param obj the object to be serialized to JSON
      * @param output the file where the JSON will be written
      * @param features variable number of JSONWriter features to control serialization behavior
-     * @throws IllegalArgumentException if {@code output} or {@code features} is {@code null}, or if {@code output} is a directory
+     * @throws IllegalArgumentException if {@code output} or {@code features} is {@code null}, {@code features} contains a {@code null} element, or {@code output} is a directory
      * @throws UncheckedIOException if opening or closing the output file fails
      * @throws JSONException if FastJSON2 cannot serialize {@code obj} using the selected configuration,
      *         or writing the JSON to the file fails
@@ -323,7 +323,7 @@ public final class FastJson {
     public static void toJson(final Object obj, final File output, final JSONWriter.Feature... features)
             throws IllegalArgumentException, UncheckedIOException, JSONException {
         N.checkArgNotNull(output, cs.output);
-        N.checkArgNotNull(features, cs.features);
+        checkFeatures(features);
 
         try (OutputStream out = IOUtil.newFileOutputStream(output)) {
             JSON.writeTo(out, obj, features);
@@ -400,7 +400,7 @@ public final class FastJson {
      * @param obj the object to be serialized to JSON
      * @param output the OutputStream where the JSON will be written
      * @param features variable number of JSONWriter features to control serialization behavior
-     * @throws IllegalArgumentException if {@code output} or {@code features} is {@code null}
+     * @throws IllegalArgumentException if {@code output} or {@code features} is {@code null}, or {@code features} contains a {@code null} element
      * @throws JSONException if FastJSON2 cannot serialize {@code obj} using the selected configuration
      *         or writing JSON to {@code output} fails
      */
@@ -408,7 +408,7 @@ public final class FastJson {
     public static void toJson(final Object obj, final OutputStream output, final JSONWriter.Feature... features)
             throws IllegalArgumentException, JSONException {
         N.checkArgNotNull(output, cs.output);
-        N.checkArgNotNull(features, cs.features);
+        checkFeatures(features);
 
         JSON.writeTo(output, obj, features);
     }
@@ -454,9 +454,9 @@ public final class FastJson {
      * @param output the Writer where the JSON will be written
      * @throws IllegalArgumentException if {@code output} is {@code null}
      * @throws JSONException if FastJSON2 cannot serialize {@code obj} using the selected configuration
-     * @throws RuntimeException if writing the serialized JSON to {@code output} fails
+     * @throws UncheckedIOException if writing the serialized JSON to {@code output} fails
      */
-    public static void toJson(final Object obj, final Writer output) throws IllegalArgumentException, JSONException, RuntimeException {
+    public static void toJson(final Object obj, final Writer output) throws IllegalArgumentException, UncheckedIOException, JSONException {
         N.checkArgNotNull(output, cs.output);
 
         final String json = JSON.toJSONString(obj);
@@ -481,15 +481,15 @@ public final class FastJson {
      * @param obj the object to be serialized to JSON
      * @param output the Writer where the JSON will be written
      * @param features variable number of JSONWriter features to control serialization behavior
-     * @throws IllegalArgumentException if {@code output} or {@code features} is {@code null}
+     * @throws IllegalArgumentException if {@code output} or {@code features} is {@code null}, or {@code features} contains a {@code null} element
      * @throws JSONException if FastJSON2 cannot serialize {@code obj} using the selected configuration
-     * @throws RuntimeException if writing the serialized JSON to {@code output} fails
+     * @throws UncheckedIOException if writing the serialized JSON to {@code output} fails
      */
     @SafeVarargs
     public static void toJson(final Object obj, final Writer output, final JSONWriter.Feature... features)
-            throws IllegalArgumentException, JSONException, RuntimeException {
+            throws IllegalArgumentException, UncheckedIOException, JSONException {
         N.checkArgNotNull(output, cs.output);
-        N.checkArgNotNull(features, cs.features);
+        checkFeatures(features);
 
         final String json = JSON.toJSONString(obj, features);
 
@@ -515,10 +515,10 @@ public final class FastJson {
      * @param context the JSONWriter context containing serialization configuration
      * @throws IllegalArgumentException if {@code output} or {@code context} is {@code null}
      * @throws JSONException if FastJSON2 cannot serialize {@code obj} using the selected configuration
-     * @throws RuntimeException if writing the serialized JSON to {@code output} fails
+     * @throws UncheckedIOException if writing the serialized JSON to {@code output} fails
      */
     public static void toJson(final Object obj, final Writer output, final JSONWriter.Context context)
-            throws IllegalArgumentException, JSONException, RuntimeException {
+            throws IllegalArgumentException, UncheckedIOException, JSONException {
         N.checkArgNotNull(output, cs.output);
         N.checkArgNotNull(context, cs.context);
 
@@ -543,9 +543,9 @@ public final class FastJson {
      * }</pre>
      *
      * @param <T> the type of the target object
-     * @param json the byte array containing JSON data
+     * @param json the UTF-8 byte array containing JSON data; may be {@code null}
      * @param targetType the Class object representing the target type
-     * @return the deserialized object of type T, or {@code null} if the JSON represents null
+     * @return the deserialized object of type T, or {@code null} if {@code json} is {@code null}, empty, or represents JSON {@code null}
      * @throws IllegalArgumentException if {@code targetType} is {@code null}
      * @throws JSONException if the JSON is malformed or cannot be bound to the requested type
      */
@@ -568,11 +568,11 @@ public final class FastJson {
      * }</pre>
      *
      * @param <T> the type of the target object
-     * @param json the byte array containing JSON data
+     * @param json the UTF-8 byte array containing JSON data
      * @param offset the starting position in the byte array
      * @param length the number of bytes to read from the starting position
      * @param targetType the Class object representing the target type
-     * @return the deserialized object of type T, or {@code null} if the JSON represents null
+     * @return the deserialized object of type T, or {@code null} if {@code length} is {@code 0} or the JSON segment represents {@code null}
      * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}, or {@code length} is negative
      * @throws IndexOutOfBoundsException if {@code offset} is negative, or if {@code offset + length}
      *         is greater than {@code json.length}
@@ -598,9 +598,9 @@ public final class FastJson {
      * }</pre>
      *
      * @param <T> the type of the target object
-     * @param json the JSON string to be deserialized
+     * @param json the JSON string to be deserialized; may be {@code null}
      * @param targetType the Class object representing the target type
-     * @return the deserialized object of type T, or {@code null} if the JSON represents null
+     * @return the deserialized object of type T, or {@code null} if {@code json} is {@code null}, empty, or represents JSON {@code null}
      * @throws IllegalArgumentException if {@code targetType} is {@code null}
      * @throws JSONException if the JSON is malformed or cannot be bound to the requested type
      */
@@ -622,11 +622,11 @@ public final class FastJson {
      * }</pre>
      *
      * @param <T> the type of the target object
-     * @param json the JSON string to be deserialized
+     * @param json the JSON string to be deserialized; may be {@code null}
      * @param targetType the Class object representing the target type
      * @param features variable number of JSONReader features to control deserialization behavior
-     * @return the deserialized object of type T, or {@code null} if the JSON represents null
-     * @throws IllegalArgumentException if {@code targetType} or {@code features} is {@code null}
+     * @return the deserialized object of type T, or {@code null} if {@code json} is {@code null}, empty, or represents JSON {@code null}
+     * @throws IllegalArgumentException if {@code targetType} or {@code features} is {@code null}, or {@code features} contains a {@code null} element
      * @throws JSONException if the JSON is malformed or cannot be bound to the requested type
      */
     @MayReturnNull
@@ -634,7 +634,7 @@ public final class FastJson {
     public static <T> T fromJson(final String json, final Class<? extends T> targetType, final JSONReader.Feature... features)
             throws IllegalArgumentException, JSONException {
         N.checkArgNotNull(targetType, cs.targetType);
-        N.checkArgNotNull(features, cs.features);
+        checkFeatures(features);
 
         return JSON.parseObject(json, targetType, features);
     }
@@ -651,10 +651,10 @@ public final class FastJson {
      * }</pre>
      *
      * @param <T> the type of the target object
-     * @param json the JSON string to be deserialized
+     * @param json the JSON string to be deserialized; may be {@code null}
      * @param targetType the Class object representing the target type
      * @param context the JSONReader context containing deserialization configuration
-     * @return the deserialized object of type T, or {@code null} if the JSON represents null
+     * @return the deserialized object of type T, or {@code null} if {@code json} is {@code null}, empty, or represents JSON {@code null}
      * @throws IllegalArgumentException if {@code targetType} or {@code context} is {@code null}
      * @throws JSONException if the JSON is malformed or cannot be bound to the requested type
      */
@@ -680,9 +680,9 @@ public final class FastJson {
      * }</pre>
      *
      * @param <T> the type of the target object
-     * @param json the JSON string to be deserialized
+     * @param json the JSON string to be deserialized; may be {@code null}
      * @param targetType the Type object representing the target type
-     * @return the deserialized object of type T, or {@code null} if the JSON represents null
+     * @return the deserialized object of type T, or {@code null} if {@code json} is {@code null}, empty, or represents JSON {@code null}
      * @throws IllegalArgumentException if {@code targetType} is {@code null}
      * @throws JSONException if the JSON is malformed or cannot be bound to the requested type
      */
@@ -704,11 +704,11 @@ public final class FastJson {
      * }</pre>
      *
      * @param <T> the type of the target object
-     * @param json the JSON string to be deserialized
+     * @param json the JSON string to be deserialized; may be {@code null}
      * @param targetType the Type object representing the target type
      * @param features variable number of JSONReader features to control deserialization behavior
-     * @return the deserialized object of type T, or {@code null} if the JSON represents null
-     * @throws IllegalArgumentException if {@code targetType} or {@code features} is {@code null}
+     * @return the deserialized object of type T, or {@code null} if {@code json} is {@code null}, empty, or represents JSON {@code null}
+     * @throws IllegalArgumentException if {@code targetType} or {@code features} is {@code null}, or {@code features} contains a {@code null} element
      * @throws JSONException if the JSON is malformed or cannot be bound to the requested type
      */
     @MayReturnNull
@@ -716,7 +716,7 @@ public final class FastJson {
     public static <T> T fromJson(final String json, final Type targetType, final JSONReader.Feature... features)
             throws IllegalArgumentException, JSONException {
         N.checkArgNotNull(targetType, cs.targetType);
-        N.checkArgNotNull(features, cs.features);
+        checkFeatures(features);
 
         return JSON.parseObject(json, targetType, features);
     }
@@ -733,10 +733,10 @@ public final class FastJson {
      * }</pre>
      *
      * @param <T> the type of the target object
-     * @param json the JSON string to be deserialized
+     * @param json the JSON string to be deserialized; may be {@code null}
      * @param targetType the Type object representing the target type
      * @param context the JSONReader context containing deserialization configuration
-     * @return the deserialized object of type T, or {@code null} if the JSON represents null
+     * @return the deserialized object of type T, or {@code null} if {@code json} is {@code null}, empty, or represents JSON {@code null}
      * @throws IllegalArgumentException if {@code targetType} or {@code context} is {@code null}
      * @throws JSONException if the JSON is malformed or cannot be bound to the requested type
      */
@@ -760,9 +760,9 @@ public final class FastJson {
      * }</pre>
      *
      * @param <T> the type of the target object
-     * @param json the JSON string to be deserialized
+     * @param json the JSON string to be deserialized; may be {@code null}
      * @param typeReference the TypeReference object containing type information
-     * @return the deserialized object of type T, or {@code null} if the JSON represents null
+     * @return the deserialized object of type T, or {@code null} if {@code json} is {@code null}, empty, or represents JSON {@code null}
      * @throws IllegalArgumentException if {@code typeReference} is {@code null}
      * @throws JSONException if the JSON is malformed or cannot be bound to the requested type
      */
@@ -784,11 +784,11 @@ public final class FastJson {
      * }</pre>
      *
      * @param <T> the type of the target object
-     * @param json the JSON string to be deserialized
+     * @param json the JSON string to be deserialized; may be {@code null}
      * @param typeReference the TypeReference object containing type information
      * @param features variable number of JSONReader features to control deserialization behavior
-     * @return the deserialized object of type T, or {@code null} if the JSON represents null
-     * @throws IllegalArgumentException if {@code typeReference} or {@code features} is {@code null}
+     * @return the deserialized object of type T, or {@code null} if {@code json} is {@code null}, empty, or represents JSON {@code null}
+     * @throws IllegalArgumentException if {@code typeReference} or {@code features} is {@code null}, or {@code features} contains a {@code null} element
      * @throws JSONException if the JSON is malformed or cannot be bound to the requested type
      */
     @MayReturnNull
@@ -796,7 +796,7 @@ public final class FastJson {
     public static <T> T fromJson(final String json, final TypeReference<T> typeReference, final JSONReader.Feature... features)
             throws IllegalArgumentException, JSONException {
         N.checkArgNotNull(typeReference, cs.typeReference);
-        N.checkArgNotNull(features, cs.features);
+        checkFeatures(features);
 
         return JSON.parseObject(json, typeReference, features);
     }
@@ -812,10 +812,10 @@ public final class FastJson {
      * }</pre>
      *
      * @param <T> the type of the target object
-     * @param json the JSON string to be deserialized
+     * @param json the JSON string to be deserialized; may be {@code null}
      * @param typeReference the TypeReference object containing type information
      * @param context the JSONReader context containing deserialization configuration
-     * @return the deserialized object of type T, or {@code null} if the JSON represents null
+     * @return the deserialized object of type T, or {@code null} if {@code json} is {@code null}, empty, or represents JSON {@code null}
      * @throws IllegalArgumentException if {@code typeReference} or {@code context} is {@code null}
      * @throws JSONException if the JSON is malformed or cannot be bound to the requested type
      */
@@ -843,7 +843,7 @@ public final class FastJson {
      * @param <T> the type of the target object
      * @param json the caller-owned Reader containing JSON data; this method never closes it
      * @param targetType the Class object representing the target type
-     * @return the deserialized object of type T, or {@code null} if the JSON represents null
+     * @return the deserialized object of type T, or {@code null} if {@code json} is empty or represents JSON {@code null}
      * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}
      * @throws JSONException if reading {@code json} fails, the JSON is malformed, or it cannot be bound to the requested type
      */
@@ -870,8 +870,8 @@ public final class FastJson {
      * @param json the caller-owned Reader containing JSON data; this method never closes it
      * @param targetType the Class object representing the target type
      * @param features variable number of JSONReader features to control deserialization behavior
-     * @return the deserialized object of type T, or {@code null} if the JSON represents null
-     * @throws IllegalArgumentException if {@code json}, {@code targetType}, or {@code features} is {@code null}
+     * @return the deserialized object of type T, or {@code null} if {@code json} is empty or represents JSON {@code null}
+     * @throws IllegalArgumentException if {@code json}, {@code targetType}, or {@code features} is {@code null}, or {@code features} contains a {@code null} element
      * @throws JSONException if reading {@code json} fails, the JSON is malformed, or it cannot be bound to the requested type
      */
     @MayReturnNull
@@ -880,7 +880,7 @@ public final class FastJson {
             throws IllegalArgumentException, JSONException {
         N.checkArgNotNull(json, cs.json);
         N.checkArgNotNull(targetType, cs.targetType);
-        N.checkArgNotNull(features, cs.features);
+        checkFeatures(features);
 
         return JSON.parseObject(nonClosingReader(json), targetType, features);
     }
@@ -903,7 +903,7 @@ public final class FastJson {
      * @param json the caller-owned Reader containing JSON data; this method never closes it; its full content is read into memory
      * @param targetType the Class object representing the target type
      * @param context the JSONReader context containing deserialization configuration
-     * @return the deserialized object of type T, or {@code null} if the JSON represents null
+     * @return the deserialized object of type T, or {@code null} if {@code json} is empty or represents JSON {@code null}
      * @throws IllegalArgumentException if {@code json}, {@code targetType}, or {@code context} is {@code null}
      * @throws UncheckedIOException if reading the JSON text from {@code json} fails
      * @throws JSONException if the buffered JSON is malformed or cannot be bound to the requested type
@@ -935,7 +935,7 @@ public final class FastJson {
      * @param <T> the type of the target object
      * @param json the caller-owned Reader containing JSON data; this method never closes it
      * @param targetType the Type object representing the target type
-     * @return the deserialized object of type T, or {@code null} if the JSON represents null
+     * @return the deserialized object of type T, or {@code null} if {@code json} is empty or represents JSON {@code null}
      * @throws IllegalArgumentException if {@code json} or {@code targetType} is {@code null}
      * @throws JSONException if reading {@code json} fails, the JSON is malformed, or it cannot be bound to the requested type
      */
@@ -964,8 +964,8 @@ public final class FastJson {
      * @param json the caller-owned Reader containing JSON data; this method never closes it
      * @param targetType the Type object representing the target type
      * @param features variable number of JSONReader features to control deserialization behavior
-     * @return the deserialized object of type T, or {@code null} if the JSON represents null
-     * @throws IllegalArgumentException if {@code json}, {@code targetType}, or {@code features} is {@code null}
+     * @return the deserialized object of type T, or {@code null} if {@code json} is empty or represents JSON {@code null}
+     * @throws IllegalArgumentException if {@code json}, {@code targetType}, or {@code features} is {@code null}, or {@code features} contains a {@code null} element
      * @throws JSONException if reading {@code json} fails, the JSON is malformed, or it cannot be bound to the requested type
      */
     @MayReturnNull
@@ -974,9 +974,19 @@ public final class FastJson {
             throws IllegalArgumentException, JSONException {
         N.checkArgNotNull(json, cs.json);
         N.checkArgNotNull(targetType, cs.targetType);
-        N.checkArgNotNull(features, cs.features);
+        checkFeatures(features);
 
         return JSON.parseObject(nonClosingReader(json), targetType, features);
+    }
+
+    private static void checkFeatures(final Object[] features) throws IllegalArgumentException {
+        N.checkArgNotNull(features, cs.features);
+
+        for (int i = 0; i < features.length; i++) {
+            if (features[i] == null) {
+                throw new IllegalArgumentException("features[" + i + "] cannot be null");
+            }
+        }
     }
 
     /**
@@ -998,7 +1008,7 @@ public final class FastJson {
      * @param json the caller-owned Reader containing JSON data; this method never closes it; its full content is read into memory
      * @param targetType the Type object representing the target type
      * @param context the JSONReader context containing deserialization configuration
-     * @return the deserialized object of type T, or {@code null} if the JSON represents null
+     * @return the deserialized object of type T, or {@code null} if {@code json} is empty or represents JSON {@code null}
      * @throws IllegalArgumentException if {@code json}, {@code targetType}, or {@code context} is {@code null}
      * @throws UncheckedIOException if reading the JSON text from {@code json} fails
      * @throws JSONException if the buffered JSON is malformed or cannot be bound to the requested type

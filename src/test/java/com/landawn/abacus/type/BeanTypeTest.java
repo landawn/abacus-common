@@ -12,6 +12,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.annotation.JsonXmlValue;
 import com.landawn.abacus.type.Type.SerializationType;
 import com.landawn.abacus.util.TypeReference;
 
@@ -137,5 +138,117 @@ public class BeanTypeTest extends TestBase {
         assertEquals("Example", bean.getName());
 
         assertThrows(Exception.class, () -> beanType.valueOf("{invalid json}"));
+    }
+
+    public static class UncachedStaticOuter {
+        public static class NestedGenericBean<T> {
+            private T value;
+
+            public T getValue() {
+                return value;
+            }
+
+            public void setValue(final T value) {
+                this.value = value;
+            }
+        }
+    }
+
+    public static class InvalidMetadataOuter {
+        // @JsonXmlValue without @JsonXmlCreator causes TypeFactory.getType(InvalidMetadataOuter.class) to fail
+        @JsonXmlValue
+        public String rawValue() {
+            return "invalid";
+        }
+
+        public static class NestedGenericBean<T> {
+            private T value;
+
+            public T getValue() {
+                return value;
+            }
+
+            public void setValue(final T value) {
+                this.value = value;
+            }
+        }
+    }
+
+    public static class ParameterizedOuter<T> {
+        public class InnerBean {
+            private T value;
+
+            public T getValue() {
+                return value;
+            }
+
+            public void setValue(final T value) {
+                this.value = value;
+            }
+        }
+    }
+
+    @SuppressWarnings("unused")
+    private UncachedStaticOuter.NestedGenericBean<String> uncachedNestedField;
+
+    @SuppressWarnings("unused")
+    private InvalidMetadataOuter.NestedGenericBean<Integer> invalidOuterNestedField;
+
+    @SuppressWarnings("unused")
+    private ParameterizedOuter<InvalidMetadataOuter>.InnerBean badOwnerInnerField;
+
+    @Test
+    public void testNullTargetClassRejectedEvenWithNonNullJavaType() {
+        assertThrows(IllegalArgumentException.class, () -> new BeanType<>(null, TestBean.class));
+        assertThrows(IllegalArgumentException.class, () -> new BeanType<>(null, new TypeReference<GenericBean<String>>() {
+        }.javaType()));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testStaticNestedGenericBeanDoesNotResolveOrCachePlainClassOwner() throws NoSuchFieldException {
+        assertNull(TypeFactory.getTypeIfPresent(UncachedStaticOuter.class.getCanonicalName()));
+
+        final java.lang.reflect.Type nestedReflectType = BeanTypeTest.class.getDeclaredField("uncachedNestedField").getGenericType();
+        final BeanType<UncachedStaticOuter.NestedGenericBean<String>> nestedBeanType = new BeanType<>(
+                (Class<UncachedStaticOuter.NestedGenericBean<String>>) (Class<?>) UncachedStaticOuter.NestedGenericBean.class, nestedReflectType);
+
+        assertTrue(nestedBeanType.isParameterizedType());
+        assertEquals(1, nestedBeanType.parameterTypes().size());
+        assertEquals(String.class, nestedBeanType.parameterTypes().get(0).javaType());
+        // Plain Class<?> owner must not be resolved or cached in TypeFactory
+        assertNull(TypeFactory.getTypeIfPresent(UncachedStaticOuter.class.getCanonicalName()));
+
+        // Enclosing outer class with invalid @JsonXmlValue metadata must fail if looked up directly,
+        // yet its static nested generic bean must construct cleanly
+        assertThrows(IllegalArgumentException.class, () -> TypeFactory.getType(InvalidMetadataOuter.class));
+        final java.lang.reflect.Type validNestedType = BeanTypeTest.class.getDeclaredField("invalidOuterNestedField").getGenericType();
+        final Type<InvalidMetadataOuter.NestedGenericBean<Integer>> resolved = TypeFactory.getType(validNestedType);
+        assertTrue(resolved.isParameterizedType());
+        assertEquals(Integer.class, resolved.parameterTypes().get(0).javaType());
+
+        // S11-02: String lookup of static nested generic bean also avoids resolving/caching plain Class<?> owner
+        final Type<?> byStringUncached = TypeFactory.getType(UncachedStaticOuter.NestedGenericBean.class.getCanonicalName() + "<String>");
+        assertTrue(byStringUncached.isParameterizedType());
+        assertNull(TypeFactory.getTypeIfPresent(UncachedStaticOuter.class.getCanonicalName()));
+
+        final Type<?> byStringInvalidOuter = TypeFactory.getType(InvalidMetadataOuter.NestedGenericBean.class.getCanonicalName() + "<Integer>");
+        assertEquals(resolved, byStringInvalidOuter);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testOwnerParameterizedInnerBean_isParameterizedTypeAndValidatesOwner() throws NoSuchFieldException {
+        final Type<ParameterizedOuter<String>.InnerBean> innerType = createType(new TypeReference<ParameterizedOuter<String>.InnerBean>() {
+        });
+
+        assertTrue(innerType.isParameterizedType());
+        assertTrue(innerType.parameterTypes().isEmpty());
+
+        // A ParameterizedType owner with an invalid type argument must still be validated and rejected
+        final java.lang.reflect.Type badOwnerInnerType = BeanTypeTest.class.getDeclaredField("badOwnerInnerField").getGenericType();
+        assertThrows(IllegalArgumentException.class,
+                () -> new BeanType<>((Class<ParameterizedOuter<InvalidMetadataOuter>.InnerBean>) (Class<?>) ParameterizedOuter.InnerBean.class,
+                        badOwnerInnerType));
     }
 }

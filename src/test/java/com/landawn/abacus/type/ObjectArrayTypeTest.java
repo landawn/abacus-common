@@ -19,6 +19,8 @@ import static org.mockito.Mockito.verify;
 import java.io.IOException;
 import java.io.StringWriter;
 import java.io.Writer;
+import java.lang.reflect.GenericArrayType;
+import java.lang.reflect.ParameterizedType;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -39,10 +41,17 @@ import com.landawn.abacus.parser.XmlSerConfig;
 import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.BufferedXmlWriter;
 import com.landawn.abacus.util.CharacterWriter;
+import com.landawn.abacus.util.Holder;
+import com.landawn.abacus.util.ListMultimap;
+import com.landawn.abacus.util.Multimap;
+import com.landawn.abacus.util.Multiset;
 import com.landawn.abacus.util.Objectory;
 import com.landawn.abacus.util.Pair;
+import com.landawn.abacus.util.Range;
+import com.landawn.abacus.util.Triple;
 import com.landawn.abacus.util.Tuple;
 import com.landawn.abacus.util.Tuple.Tuple2;
+import com.landawn.abacus.util.u.Nullable;
 import com.landawn.abacus.util.u.Optional;
 
 public class ObjectArrayTypeTest extends TestBase {
@@ -706,5 +715,126 @@ public class ObjectArrayTypeTest extends TestBase {
 
         final Type<ReviewBean[]> beanArrayType = TypeFactory.getType(ReviewBean[].class);
         assertEquals("[{\"name\": \"q\", \"age\": 1}, null]", serializeToJsonWriter(beanArrayType, new ReviewBean[] { new ReviewBean("q", 1), null }, pretty));
+    }
+
+    public static class NonGenericStringList extends ArrayList<String> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public static class ParameterizedArrayFields {
+        public List<String>[] listArray;
+        public Map<String, Integer>[] mapArray;
+        public Optional<String>[] optionalArray;
+        public java.util.Optional<String>[] jdkOptionalArray;
+        public Nullable<String>[] nullableArray;
+        public Holder<String>[] holderArray;
+        public Pair<String, Integer>[] pairArray;
+        public Triple<String, Integer, Long>[] tripleArray;
+        public Tuple2<String, Integer>[] tuple2Array;
+        public Map.Entry<String, Integer>[] mapEntryArray;
+        public Range<Integer>[] rangeArray;
+        public Multiset<String>[] multisetArray;
+        public ListMultimap<String, Integer>[] listMultimapArray;
+        public Multimap<String, Integer, List<Integer>>[] multimapArray;
+        public List<String>[][] nestedListArray;
+        public List<Map<String, Integer>>[] nestedMapListArray;
+        public List<?>[] unboundedWildcardArray;
+        public List<? extends Number>[] upperWildcardArray;
+        public List<? super Integer>[] lowerWildcardArray;
+    }
+
+    @Test
+    public void testReflectType_preservesGenericArrayTypeForNonBeanParameterizedComponents() throws Exception {
+        final String[] fieldNames = { "listArray", "mapArray", "optionalArray", "jdkOptionalArray", "nullableArray", "holderArray", "pairArray", "tripleArray",
+                "tuple2Array", "mapEntryArray", "rangeArray", "multisetArray", "listMultimapArray", "multimapArray", "nestedListArray", "nestedMapListArray",
+                "unboundedWildcardArray", "upperWildcardArray", "lowerWildcardArray" };
+
+        for (final String fieldName : fieldNames) {
+            final java.lang.reflect.Type reflected = ParameterizedArrayFields.class.getField(fieldName).getGenericType();
+            final Type<?> fromReflection = Type.of(reflected);
+            final Type<?> fromJavaTypeName = Type.of(TypeFactory.getJavaTypeName(reflected));
+
+            assertSame(fromReflection, fromJavaTypeName, fieldName);
+            assertTrue(fromReflection.reflectType() instanceof GenericArrayType, fieldName);
+            assertEquals(reflected, fromReflection.reflectType(), fieldName);
+            assertEquals(fromReflection.reflectType(), reflected, fieldName);
+            assertEquals(reflected.hashCode(), fromReflection.reflectType().hashCode(), fieldName);
+            assertEquals(reflected.getTypeName(), fromReflection.reflectType().getTypeName(), fieldName);
+            assertSame(fromReflection, Type.of(fromReflection.reflectType()), fieldName);
+        }
+
+        // Also verify short-name string lookups match the JDK reflection types
+        assertEquals(ParameterizedArrayFields.class.getField("listArray").getGenericType(), Type.of("List<String>[]").reflectType());
+        assertEquals(ParameterizedArrayFields.class.getField("mapArray").getGenericType(), Type.of("Map<String, Integer>[]").reflectType());
+        assertEquals(ParameterizedArrayFields.class.getField("optionalArray").getGenericType(), Type.of("Optional<String>[]").reflectType());
+        assertEquals(ParameterizedArrayFields.class.getField("jdkOptionalArray").getGenericType(), Type.of("JdkOptional<String>[]").reflectType());
+        assertEquals(ParameterizedArrayFields.class.getField("nullableArray").getGenericType(), Type.of("Nullable<String>[]").reflectType());
+        assertEquals(ParameterizedArrayFields.class.getField("holderArray").getGenericType(), Type.of("Holder<String>[]").reflectType());
+        assertEquals(ParameterizedArrayFields.class.getField("tuple2Array").getGenericType(), Type.of("Tuple2<String, Integer>[]").reflectType());
+        assertEquals(ParameterizedArrayFields.class.getField("mapEntryArray").getGenericType(), Type.of("Map.Entry<String, Integer>[]").reflectType());
+        assertEquals(ParameterizedArrayFields.class.getField("multimapArray").getGenericType(), Type.of("Multimap<String, List<Integer>>[]").reflectType());
+
+        // Format wrapper handlers delegate to their target type's reflection type
+        assertEquals(String[].class, Type.of("JSON<String>[]").reflectType());
+        final java.lang.reflect.Type jsonListArrReflect = Type.of("JSON<List<String>>[]").reflectType();
+        assertTrue(jsonListArrReflect instanceof GenericArrayType);
+        final ParameterizedType jsonListComponent = (ParameterizedType) ((GenericArrayType) jsonListArrReflect).getGenericComponentType();
+        assertEquals(List.class, jsonListComponent.getRawType());
+        assertArrayEquals(new java.lang.reflect.Type[] { String.class }, jsonListComponent.getActualTypeArguments());
+
+        // Non-parameterized and raw array types keep returning Class
+        assertEquals(String[].class, Type.of(String[].class).reflectType());
+        assertEquals(List[].class, Type.of(List[].class).reflectType());
+        assertEquals(List[].class, Type.of("List[]").reflectType());
+        assertEquals(NonGenericStringList[].class, new ObjectArrayType<>(Type.of(NonGenericStringList.class)).reflectType());
+    }
+
+    public static class MultiValueMapArrayFields {
+        public org.springframework.util.MultiValueMap<String, Integer>[] multiValueMapArray;
+        public org.springframework.util.LinkedMultiValueMap<String, Integer>[] linkedMultiValueMapArray;
+        public List<org.springframework.util.MultiValueMap<String, Integer>>[] nestedMultiValueMapArray;
+    }
+
+    // MapType stores a MultiValueMap<K, V>'s value type as List<V>; the reconstructed array type must still declare <K, V>,
+    // not MultiValueMap<K, List<V>>.
+    @Test
+    public void testReflectType_springMultiValueMapArrayKeepsDeclaredTypeArguments() throws Exception {
+        assertEquals(MultiValueMapArrayFields.class.getField("multiValueMapArray").getGenericType(),
+                Type.of("org.springframework.util.MultiValueMap<String, Integer>[]").reflectType());
+        assertEquals(MultiValueMapArrayFields.class.getField("linkedMultiValueMapArray").getGenericType(),
+                Type.of("org.springframework.util.LinkedMultiValueMap<String, Integer>[]").reflectType());
+        assertEquals(MultiValueMapArrayFields.class.getField("nestedMultiValueMapArray").getGenericType(),
+                Type.of("List<org.springframework.util.MultiValueMap<String, Integer>>[]").reflectType());
+        assertEquals("org.springframework.util.MultiValueMap<java.lang.String, java.lang.Integer>[]",
+                Type.of("org.springframework.util.MultiValueMap<String, Integer>[]").reflectType().getTypeName());
+    }
+
+    @Test
+    public void testCyclicToStringAndInvalidReflectTypeFallbacks() {
+        // S13-01: Dedicated Object[] handler renders cyclic arrays safely via "[...]" instead of StackOverflowError
+        final Object[] direct = new Object[1];
+        direct[0] = direct;
+        assertEquals("[[...]]", Type.of(Object[].class).toString(direct));
+        assertEquals(Type.of(Object.class).toString(direct), Type.of(Object[].class).toString(direct));
+
+        final Object[] a = new Object[1];
+        final Object[] b = new Object[1];
+        a[0] = b;
+        b[0] = a;
+        assertEquals("[[[...]]]", Type.of(Object[].class).toString(a));
+        assertNull(Type.of(Object[].class).toString(null));
+        assertEquals("[]", Type.of(Object[].class).toString(new Object[0]));
+
+        // S13-02: Wildcard array components, ClazzType, and primitive type arguments fall back cleanly in reflectType()
+        assertEquals(Object[].class, Type.of("?[]").reflectType());
+        assertEquals(Class[].class, Type.of("Clazz<String>[]").reflectType());
+        assertEquals(Class[].class, Type.of("Clazz<int>[]").reflectType());
+        assertEquals(Type[].class, Type.of("com.landawn.abacus.type.Type<int>[]").reflectType());
+        assertTrue(Type.of("com.landawn.abacus.type.Type<String>[]").reflectType() instanceof GenericArrayType);
+
+        final java.lang.reflect.Type listClazzIntArr = Type.of("List<Clazz<int>>[]").reflectType();
+        assertTrue(listClazzIntArr instanceof GenericArrayType);
+        final ParameterizedType pt = (ParameterizedType) ((GenericArrayType) listClazzIntArr).getGenericComponentType();
+        assertEquals(Class.class, pt.getActualTypeArguments()[0]);
     }
 }

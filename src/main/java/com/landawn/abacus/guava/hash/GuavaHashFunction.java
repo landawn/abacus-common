@@ -264,8 +264,10 @@ final class GuavaHashFunction implements HashFunction {
         if (bulkUnencodedChars && (length = input.length()) >= GuavaHasher.BULK_CHARS_THRESHOLD) {
             // The same steps as Guava's AbstractHashFunction.hashUnencodedChars (which these functions inherit),
             // including newHasher(length * 2) and its IllegalArgumentException when that overflows, but the chars
-            // go through GuavaHasher's bulk path instead of one engine update per char.
-            return new GuavaHasher.ByteHasher(gHashFunction.newHasher(length * 2)).put(input).hash();
+            // go through GuavaHasher's bulk path directly without allocating a ByteHasher wrapper.
+            final com.google.common.hash.Hasher guavaHasher = gHashFunction.newHasher(length * 2);
+            GuavaHasher.putInBulk(guavaHasher, input, length);
+            return guavaHasher.hash();
         }
 
         return gHashFunction.hashUnencodedChars(input);

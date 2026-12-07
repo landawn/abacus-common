@@ -136,7 +136,7 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
     BufferedWriter() {
         super(DUMMY_WRITER, 1);
         value = Objectory.createCharArrayBuffer();
-        lock = value;
+        lock = this;
     }
 
     /**
@@ -397,10 +397,10 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
     }
 
     /**
-     * Writes a {@link Date} using the default ISO-8601 date format
-     * ({@code yyyy-MM-dd'T'HH:mm:ss'Z'}, or {@code yyyy-MM-dd'T'HH:mm:ss.SSS'Z'} when the argument
-     * is a {@code java.sql.Timestamp}). If {@code date} is {@code null},
-     * the string {@code "null"} is written.
+     * Writes a {@link Date} using the default ISO-8601 UTC date format
+     * ({@code yyyy-MM-dd'T'HH:mm:ss.SSS'Z'} when the argument is a {@code java.sql.Date},
+     * {@code java.sql.Time}, or {@code java.sql.Timestamp}; {@code yyyy-MM-dd'T'HH:mm:ss'Z'}
+     * otherwise). If {@code date} is {@code null}, the string {@code "null"} is written.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -491,7 +491,7 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
             destinationDirty = true;
         } else {
             if (count == value.length) {
-                expandCapacity(count + 64);
+                expandCapacity(count <= Integer.MAX_VALUE - 64 ? count + 64 : count + 1);
             }
 
             value[count++] = c;
@@ -629,6 +629,10 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
 
         final int len = cbuf.length;
 
+        if (len == 0) {
+            return;
+        }
+
         if (value == null) {
             if (len > (Objectory.BUFFER_SIZE - nextChar)) {
                 if (nextChar > 0) {
@@ -751,7 +755,17 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
     public Writer append(final CharSequence csq) throws IOException { //NOSONAR
         ensureOpen();
 
-        return super.append(csq);
+        if (csq == null) {
+            write(Strings.NULL_CHAR_ARRAY);
+        } else if (csq instanceof String str) {
+            writeNonNull(str);
+        } else if (csq instanceof StringBuilder sb) {
+            appendStringBuilder(sb, 0, sb.length());
+        } else {
+            writeNonNull(csq.toString());
+        }
+
+        return this;
     }
 
     /**
@@ -777,7 +791,61 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
     public Writer append(final CharSequence csq, final int start, final int end) throws IOException, IndexOutOfBoundsException { //NOSONAR
         ensureOpen();
 
+        if (csq == null) {
+            if ((start < 0) || (end < 0) || (start > end) || (end > 4)) {
+                throw new IndexOutOfBoundsException();
+            }
+
+            write(Strings.NULL_CHAR_ARRAY, start, end - start);
+            return this;
+        }
+
+        if (csq instanceof String str) {
+            if ((start < 0) || (end < 0) || (start > end) || (end > str.length())) {
+                throw new IndexOutOfBoundsException();
+            }
+
+            writeNonNull(str, start, end - start);
+            return this;
+        }
+
+        if (csq instanceof StringBuilder sb) {
+            if ((start < 0) || (end < 0) || (start > end) || (end > sb.length())) {
+                throw new IndexOutOfBoundsException();
+            }
+
+            appendStringBuilder(sb, start, end);
+            return this;
+        }
+
         return super.append(csq, start, end);
+    }
+
+    private void appendStringBuilder(final StringBuilder sb, final int start, final int end) throws IOException {
+        final int len = end - start;
+
+        if (len == 0) {
+            return;
+        }
+
+        if (value != null) {
+            if (len > (value.length - count)) {
+                expandCapacity(count + len);
+            }
+
+            sb.getChars(start, end, value, count);
+            count += len;
+        } else if (len <= (Objectory.BUFFER_SIZE - nextChar)) {
+            if (_cbuf == null) {
+                _cbuf = Objectory.createCharArrayBuffer();
+            }
+
+            sb.getChars(start, end, _cbuf, nextChar);
+            nextChar += len;
+            destinationDirty = true;
+        } else {
+            writeNonNull(sb.substring(start, end));
+        }
     }
 
     /**
@@ -794,7 +862,9 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
      */
     @Override
     public Writer append(final char c) throws IOException { //NOSONAR
-        return super.append(c);
+        write(c);
+
+        return this;
     }
 
     /**
@@ -858,7 +928,7 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
 
         flushBufferToWriter();
 
-        if (value == null) {
+        if (value == null && out != null) {
             out.flush();
             destinationDirty = false;
         }
@@ -1012,7 +1082,7 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
         value = Objectory.createCharArrayBuffer();
         count = 0;
         out = null;
-        lock = value;
+        lock = this;
     }
 
     /**
@@ -1067,23 +1137,28 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
      * }</pre>
      *
      * @param writer the new Writer to write to; must not be {@code null}
+     * @throws NullPointerException if {@code writer} is {@code null}
      */
-    void reinit(final Writer writer) {
+    void reinit(final Writer writer) throws NullPointerException {
+        N.requireNonNull(writer, cs.writer);
+
         isClosed = false;
+        Objectory.recycle(_cbuf);
+        _cbuf = null;
+        nextChar = 0;
+        destinationDirty = false;
+
         Objectory.recycle(value);
         value = null;
         count = 0;
-        nextChar = 0;
-        destinationDirty = false;
         out = writer;
         lock = writer;
     }
 
     /**
-     * Releases and recycles both the internal buffer and the transient flush buffer and clears
-     * all writer state, leaving this instance with no destination. Nothing is flushed and no
-     * underlying writer is closed. Called from {@link #close()} before the writer is marked
-     * closed; the instance can be made usable again with one of the {@code reinit} methods.
+     * Releases and recycles both the internal buffer and the transient flush buffer, clears
+     * all writer state, and marks this writer closed until reinitialized via one of the
+     * {@code reinit} methods. Nothing is flushed and no underlying writer is closed.
      */
     void _reset() { //NOSONAR
         Objectory.recycle(_cbuf);
@@ -1097,6 +1172,7 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
 
         out = null;
         lock = null;
+        isClosed = true;
     }
 
     /**
@@ -1108,21 +1184,23 @@ sealed class BufferedWriter extends java.io.BufferedWriter permits CharacterWrit
      *         {@code int}, or if the new buffer cannot be allocated
      */
     void expandCapacity(final int minimumCapacity) throws OutOfMemoryError {
-        int newCapacity = (value.length * 2) + 2;
+        if (minimumCapacity < 0) { // overflow
+            throw new OutOfMemoryError();
+        }
 
-        if ((newCapacity - minimumCapacity) < 0) {
+        final int maxArraySize = Integer.MAX_VALUE - 8;
+        // Use long arithmetic so doubling a buffer > Integer.MAX_VALUE / 2 cannot wrap signed int subtraction.
+        long newCapacity = ((long) value.length << 1) + 2;
+
+        if (newCapacity < minimumCapacity) {
             newCapacity = minimumCapacity;
         }
 
-        if (newCapacity < 0) {
-            if (minimumCapacity < 0) { // overflow
-                throw new OutOfMemoryError();
-            }
-
-            newCapacity = Integer.MAX_VALUE;
+        if (newCapacity > maxArraySize) {
+            newCapacity = minimumCapacity > maxArraySize ? minimumCapacity : maxArraySize;
         }
 
-        final char[] tmp = Arrays.copyOf(value, newCapacity);
+        final char[] tmp = Arrays.copyOf(value, (int) newCapacity);
 
         Objectory.recycle(value);
 

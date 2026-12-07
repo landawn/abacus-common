@@ -591,11 +591,12 @@ public class SeqRegressionTest extends TestBase {
         final Seq<Integer, Exception> c = assertDoesNotThrowChecked(() -> Seq.of(1, 2, 3).sorted());
         assertNotSame(c, assertDoesNotThrowChecked(c::sorted));
 
+        // deep review 2026-11-30 (round 12, D2): append/prepend with nothing to add return the receiver, as Stream's do.
         final Seq<Integer, Exception> d = Seq.of(1, 2, 3);
-        assertNotSame(d, assertDoesNotThrowChecked(() -> d.append(u.Optional.<Integer> empty())));
+        org.junit.jupiter.api.Assertions.assertSame(d, assertDoesNotThrowChecked(() -> d.append(u.Optional.<Integer> empty())));
 
         final Seq<Integer, Exception> e = Seq.of(1, 2, 3);
-        assertNotSame(e, assertDoesNotThrowChecked(() -> e.prepend(u.Optional.<Integer> empty())));
+        org.junit.jupiter.api.Assertions.assertSame(e, assertDoesNotThrowChecked(() -> e.prepend(u.Optional.<Integer> empty())));
 
         final Seq<Integer, Exception> f = Seq.of(1, 2, 3);
         assertNotSame(f, assertDoesNotThrowChecked(f::cast));
@@ -1100,6 +1101,11 @@ public class SeqRegressionTest extends TestBase {
         }).takeLast(2).stream().iterator();
 
         assertEquals("source boom", assertThrows(IllegalStateException.class, takeLastIter::hasNext).getMessage());
+        // deep review 2026-11-30 (round 9, B4): as Stream.takeLast, the retry resumes the fill with the window kept (it
+        // used to degrade to an empty iterator): 1 was read, 2 failed in map (consumed), 3 follows.
+        assertTrue(takeLastIter.hasNext());
+        assertEquals(1, takeLastIter.next());
+        assertEquals(3, takeLastIter.next());
         assertFalse(takeLastIter.hasNext());
 
         final Iterator<Integer> lastIter = Seq.<Integer, Exception> of(1, 2, 3).map(x -> {
@@ -1110,6 +1116,10 @@ public class SeqRegressionTest extends TestBase {
         }).last(2).stream().iterator();
 
         assertEquals("source boom", assertThrows(IllegalStateException.class, lastIter::hasNext).getMessage());
+        // deep review 2026-11-30 (round 9, B4): resumed as for takeLast above
+        assertTrue(lastIter.hasNext());
+        assertEquals(1, lastIter.next());
+        assertEquals(3, lastIter.next());
         assertFalse(lastIter.hasNext());
 
         // The success path is unchanged.

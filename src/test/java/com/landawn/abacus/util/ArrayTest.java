@@ -335,4 +335,21 @@ public class ArrayTest extends ArrayTestSupport {
         assertNull(Array.unbox((Float[][][]) null, 0f));
         assertNull(Array.unbox((Double[][][]) null, 0d));
     }
+
+    // A matrix whose only row is null is rejected like any other null row (same result as r141): the single-row
+    // case never reaches the row-comparison loop, so it is pinned separately from the multi-row tests.
+    @Test
+    public void testTransposeSingleNullRow() {
+        final String message = "Sub-array at index 0 must not be null";
+
+        assertEquals(message, assertThrows(IllegalArgumentException.class, () -> Array.transpose(new boolean[][] { null })).getMessage());
+        assertEquals(message, assertThrows(IllegalArgumentException.class, () -> Array.transpose(new char[][] { null })).getMessage());
+        assertEquals(message, assertThrows(IllegalArgumentException.class, () -> Array.transpose(new byte[][] { null })).getMessage());
+        assertEquals(message, assertThrows(IllegalArgumentException.class, () -> Array.transpose(new short[][] { null })).getMessage());
+        assertEquals(message, assertThrows(IllegalArgumentException.class, () -> Array.transpose(new int[][] { null })).getMessage());
+        assertEquals(message, assertThrows(IllegalArgumentException.class, () -> Array.transpose(new long[][] { null })).getMessage());
+        assertEquals(message, assertThrows(IllegalArgumentException.class, () -> Array.transpose(new float[][] { null })).getMessage());
+        assertEquals(message, assertThrows(IllegalArgumentException.class, () -> Array.transpose(new double[][] { null })).getMessage());
+        assertEquals(message, assertThrows(IllegalArgumentException.class, () -> Array.transpose(new String[][] { null })).getMessage());
+    }
 }

@@ -364,4 +364,26 @@ public class GuavaHasherTest extends TestBase {
         }
     }
     // ---- deep review 2026-11-02b G002 end ----
+
+    @Test
+    public void testByteHasherReusesAndClearsCharBufferAcrossRepeatedBulkPuts() throws Exception {
+        final String part1 = "A".repeat(600);
+        final String part2 = "B\u03bb\uD83D\uDE00".repeat(300);
+        final char[] part3 = "C".repeat(700).toCharArray();
+
+        final Hasher hasher = Hashing.sha256().newHasher();
+        hasher.put(part1).put(new StringBuilder(part2)).put(part3, 10, 650);
+
+        final com.google.common.hash.HashCode expected = com.google.common.hash.Hashing.sha256()
+                .newHasher()
+                .putUnencodedChars(part1)
+                .putUnencodedChars(part2)
+                .putUnencodedChars(new String(part3, 10, 650))
+                .hash();
+        assertEquals(expected, hasher.hash());
+
+        final java.lang.reflect.Field bufField = hasher.getClass().getDeclaredField("charBuffer");
+        bufField.setAccessible(true);
+        assertEquals(null, bufField.get(hasher), "charBuffer must be cleared on hash()");
+    }
 }

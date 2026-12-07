@@ -249,4 +249,84 @@ public class PoolFailedAdmissionOwnershipTest extends TestBase {
             assertSame(value, pool.poll());
         }
     }
+
+    @Test
+    public void autoDestroyFailureIsSuppressedInsteadOfMaskingPrimaryException() throws Exception {
+        for (final boolean withKeys : new boolean[] { false, true }) {
+            // 1. IllegalArgumentException (null TimeUnit) + throwing destroy(PUT_ADD_FAILURE)
+            try (Scenario scenario = new Scenario(withKeys, 1, value -> 7)) {
+                final Value failingCandidate = new Value(OUTER);
+                final RuntimeException cleanupBoom = new IllegalStateException("destroy boom");
+                failingCandidate.onDestroy = () -> {
+                    throw cleanupBoom;
+                };
+                final IllegalArgumentException iae = assertThrows(IllegalArgumentException.class, () -> {
+                    if (withKeys) {
+                        scenario.keyed.put(OUTER, failingCandidate, 0, null, true);
+                    } else {
+                        scenario.objects.add(failingCandidate, 0, null, true);
+                    }
+                });
+                assertEquals(1, failingCandidate.destroys);
+                assertEquals(1, iae.getSuppressed().length);
+                assertSame(cleanupBoom, iae.getSuppressed()[0]);
+            }
+
+            // 2. IllegalStateException (closed pool) + throwing destroy(PUT_ADD_FAILURE)
+            for (final boolean timed : new boolean[] { false, true }) {
+                final Scenario closedScenario = new Scenario(withKeys, 1, value -> 7);
+                closedScenario.close();
+                final Value failingCandidate = new Value(OUTER);
+                final RuntimeException cleanupBoom = new IllegalStateException("destroy boom on closed");
+                failingCandidate.onDestroy = () -> {
+                    throw cleanupBoom;
+                };
+                final IllegalStateException ise = assertThrows(IllegalStateException.class, () -> closedScenario.admit(OUTER, failingCandidate, timed, true));
+                assertEquals(1, failingCandidate.destroys);
+                assertEquals(1, ise.getSuppressed().length);
+                assertSame(cleanupBoom, ise.getSuppressed()[0]);
+            }
+
+            // 3. InterruptedException + throwing destroy(PUT_ADD_FAILURE)
+            try (Scenario scenario = new Scenario(withKeys, 1, value -> 7)) {
+                final Value failingCandidate = new Value(OUTER);
+                final RuntimeException cleanupBoom = new IllegalStateException("destroy boom on interrupt");
+                failingCandidate.onDestroy = () -> {
+                    throw cleanupBoom;
+                };
+                Thread.currentThread().interrupt();
+                try {
+                    final InterruptedException ie = assertThrows(InterruptedException.class, () -> scenario.admit(OUTER, failingCandidate, true, true));
+                    assertEquals(1, failingCandidate.destroys);
+                    assertEquals(1, ie.getSuppressed().length);
+                    assertSame(cleanupBoom, ie.getSuppressed()[0]);
+                } finally {
+                    Thread.interrupted();
+                }
+            }
+        }
+    }
+
+    // When put/add just returns false (no primary exception), an exception from destroy(PUT_ADD_FAILURE) is thrown.
+    @Test
+    public void autoDestroyFailureOnPlainRejectionIsThrown() throws Exception {
+        for (final boolean withKeys : new boolean[] { false, true }) {
+            for (final boolean timed : new boolean[] { false, true }) {
+                try (Scenario scenario = new Scenario(withKeys, 1, value -> 7)) {
+                    assertTrue(scenario.admit(INNER, new Value(INNER), false, false)); // fills the only slot
+
+                    final Value rejected = new Value(OUTER);
+                    final RuntimeException cleanupBoom = new IllegalStateException("destroy boom on rejection");
+                    rejected.onDestroy = () -> {
+                        throw cleanupBoom;
+                    };
+
+                    final IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> scenario.admit(OUTER, rejected, timed, true));
+                    assertSame(cleanupBoom, thrown);
+                    assertEquals(1, rejected.destroys);
+                    assertEquals(1, scenario.pool().size());
+                }
+            }
+        }
+    }
 }

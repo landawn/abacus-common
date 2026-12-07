@@ -120,6 +120,7 @@ public final class BiFunctions {
      * @param <U> the type of the second argument
      * @return a BiFunction that returns the first argument
      */
+    @SuppressWarnings("unchecked")
     public static <T, U> BiFunction<T, U, T> selectFirst() {
         return (BiFunction<T, U, T>) RETURN_FIRST;
     }
@@ -137,13 +138,14 @@ public final class BiFunctions {
      * @param <U> the type of the second argument and result
      * @return a BiFunction that returns the second argument
      */
+    @SuppressWarnings("unchecked")
     public static <T, U> BiFunction<T, U, U> selectSecond() {
         return (BiFunction<T, U, U>) RETURN_SECOND;
     }
 
     /**
      * Returns a BiFunction that adds an element to a collection and returns the collection.
-     * The BiFunction calls Collection.add(element) and returns the modified collection.
+     * The BiFunction calls {@link Collection#add(Object)} and returns the modified collection.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -154,13 +156,14 @@ public final class BiFunctions {
      * @param <C> the type of collection
      * @return a BiFunction that adds the second argument to the first argument collection and returns the collection
      */
+    @SuppressWarnings("unchecked")
     public static <T, C extends Collection<? super T>> BiFunction<C, T, C> ofAdd() {
         return (BiFunction<C, T, C>) ADD;
     }
 
     /**
      * Returns a BiFunction that adds all elements from one collection to another and returns the target collection.
-     * The BiFunction calls Collection.addAll(collection) and returns the modified collection.
+     * The BiFunction calls {@link Collection#addAll(Collection)} and returns the modified collection.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -171,13 +174,14 @@ public final class BiFunctions {
      * @param <C> the type of collection
      * @return a BiFunction that adds all elements from the second collection to the first and returns the first collection
      */
+    @SuppressWarnings("unchecked")
     public static <T, C extends Collection<T>> BiFunction<C, C, C> ofAddAll() {
         return (BiFunction<C, C, C>) ADD_ALL;
     }
 
     /**
      * Returns a BiFunction that removes an element from a collection and returns the collection.
-     * The BiFunction calls Collection.remove(element) and returns the modified collection.
+     * The BiFunction calls {@link Collection#remove(Object)} and returns the modified collection.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -188,13 +192,14 @@ public final class BiFunctions {
      * @param <C> the type of collection
      * @return a BiFunction that removes the second argument from the first argument collection and returns the collection
      */
+    @SuppressWarnings("unchecked")
     public static <T, C extends Collection<? super T>> BiFunction<C, T, C> ofRemove() {
         return (BiFunction<C, T, C>) REMOVE;
     }
 
     /**
      * Returns a BiFunction that removes all elements of one collection from another and returns the target collection.
-     * The BiFunction calls Collection.removeAll(collection) and returns the modified collection.
+     * The BiFunction calls {@link Collection#removeAll(Collection)} and returns the modified collection.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -205,13 +210,14 @@ public final class BiFunctions {
      * @param <C> the type of collection
      * @return a BiFunction that removes all elements in the second collection from the first and returns the first collection
      */
+    @SuppressWarnings("unchecked")
     public static <T, C extends Collection<T>> BiFunction<C, C, C> ofRemoveAll() {
         return (BiFunction<C, C, C>) REMOVE_ALL;
     }
 
     /**
-     * Returns a BiFunction that puts a Map.Entry into a Map and returns the map.
-     * The BiFunction extracts the key and value from the entry, puts them into the map, and returns the map.
+     * Returns a BiFunction that puts a {@link Map.Entry} into a {@link Map} and returns the map.
+     * The BiFunction extracts the key and value from the entry, puts them into the map via {@link Map#put(Object, Object)}, and returns the map.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -224,13 +230,14 @@ public final class BiFunctions {
      * @param <E> the type of map entry
      * @return a BiFunction that puts the entry into the map and returns the map
      */
+    @SuppressWarnings("unchecked")
     public static <K, V, M extends Map<K, V>, E extends Map.Entry<K, V>> BiFunction<M, E, M> ofPut() {
         return (BiFunction<M, E, M>) PUT;
     }
 
     /**
      * Returns a BiFunction that puts all entries from one map into another and returns the target map.
-     * The BiFunction calls Map.putAll(map) and returns the modified map.
+     * The BiFunction calls {@link Map#putAll(Map)} and returns the modified map.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -242,13 +249,14 @@ public final class BiFunctions {
      * @param <M> the type of map
      * @return a BiFunction that puts all entries from the second map into the first and returns the first map
      */
+    @SuppressWarnings("unchecked")
     public static <K, V, M extends Map<K, V>> BiFunction<M, M, M> ofPutAll() {
         return (BiFunction<M, M, M>) PUT_ALL;
     }
 
     /**
      * Returns a BiFunction that removes an entry from a map by key and returns the map.
-     * The BiFunction calls Map.remove(key) and returns the modified map.
+     * The BiFunction calls {@link Map#remove(Object)} and returns the modified map.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -260,13 +268,14 @@ public final class BiFunctions {
      * @param <M> the type of map
      * @return a BiFunction that removes the entry with the given key from the map and returns the map
      */
+    @SuppressWarnings("unchecked")
     public static <K, V, M extends Map<K, V>> BiFunction<M, K, M> ofRemoveByKey() {
         return (BiFunction<M, K, M>) REMOVE_BY_KEY;
     }
 
     /**
      * Returns a BiFunction that merges two Joiner instances and returns the result.
-     * The BiFunction calls Joiner.merge(joiner) and returns the merged Joiner.
+     * The BiFunction calls {@link Joiner#merge(Joiner)} and returns the merged Joiner.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -281,7 +290,7 @@ public final class BiFunctions {
 
     /**
      * Returns a BiFunction that appends an object to a StringBuilder and returns the StringBuilder.
-     * The BiFunction calls StringBuilder.append(object) and returns the modified StringBuilder.
+     * The BiFunction calls {@link StringBuilder#append(Object)} and returns the modified StringBuilder.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -291,6 +300,7 @@ public final class BiFunctions {
      * @param <T> the type of object to append
      * @return a BiFunction that appends the second argument to the first argument StringBuilder and returns the StringBuilder
      */
+    @SuppressWarnings("unchecked")
     public static <T> BiFunction<StringBuilder, T, StringBuilder> ofAppend() {
         return (BiFunction<StringBuilder, T, StringBuilder>) APPEND;
     }
@@ -301,7 +311,7 @@ public final class BiFunctions {
      *
      * <p><b>Important:</b> This method is marked as {@code @Beta}, {@code @SequentialOnly}, and {@code @Stateful},
      * indicating it should not be saved, cached for reuse, or used in parallel streams. Each invocation
-     * creates a new instance with its own independent counter starting at 0.
+     * creates a new instance with its own independent counter starting at 0.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -334,7 +344,7 @@ public final class BiFunctions {
     @Beta
     @SequentialOnly
     @Stateful
-    public static <T, U, R> BiFunction<T, U, R> indexed(final IntBiObjFunction<T, U, ? extends R> function) throws IllegalArgumentException {
+    public static <T, U, R> BiFunction<T, U, R> indexed(final IntBiObjFunction<? super T, ? super U, ? extends R> function) throws IllegalArgumentException {
         N.checkArgNotNull(function, cs.function);
 
         return new BiFunction<>() {

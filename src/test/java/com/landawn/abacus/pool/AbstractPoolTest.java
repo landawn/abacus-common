@@ -5,12 +5,15 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
+import java.lang.reflect.Field;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -424,5 +427,64 @@ public class AbstractPoolTest extends TestBase {
         TestAbstractPool memPool = new TestAbstractPool(10, 0, EvictionPolicy.LAST_ACCESS_TIME, true, 0.2f, 1024);
         assertEquals(1024, memPool.maxMemorySize);
         memPool.close();
+    }
+
+    @Test
+    public void testStatsOnClosedPoolThrowsIllegalStateException() {
+        pool.close();
+        assertThrows(IllegalStateException.class, () -> pool.stats());
+    }
+
+    // The shutdown hook is created when it is registered, not in every AbstractPool constructor.
+    @Test
+    public void testShutdownHookIsCreatedOnRegistrationAndRemovedOnRemoval() throws Exception {
+        final Field hookField = AbstractPool.class.getDeclaredField("shutdownHook");
+        hookField.setAccessible(true);
+        final TestAbstractPool hookPool = new TestAbstractPool(10, 0, EvictionPolicy.LAST_ACCESS_TIME, false, 0.2f, 0);
+
+        try {
+            assertNull(hookField.get(hookPool), "no hook before registration");
+
+            hookPool.registerShutdownHook();
+            final Thread hook = (Thread) hookField.get(hookPool);
+            assertNotNull(hook);
+            // Registered with the JVM: adding the same hook again is rejected.
+            assertThrows(IllegalArgumentException.class, () -> Runtime.getRuntime().addShutdownHook(hook));
+
+            hookPool.removeShutdownHook();
+            assertNull(hookField.get(hookPool));
+            assertFalse(Runtime.getRuntime().removeShutdownHook(hook), "hook should no longer be registered");
+        } finally {
+            hookPool.removeShutdownHook();
+            hookPool.close();
+        }
+    }
+
+    @Test
+    public void testFailedSubclassConstructionCreatesNoShutdownHook() throws Exception {
+        final Field hookField = AbstractPool.class.getDeclaredField("shutdownHook");
+        hookField.setAccessible(true);
+        final AtomicReference<AbstractPool> leaked = new AtomicReference<>();
+
+        assertThrows(IllegalStateException.class, () -> new FailingConstructionPool(leaked));
+
+        assertNotNull(leaked.get());
+        assertNull(hookField.get(leaked.get()), "a pool whose constructor failed must not hold a hook thread");
+    }
+
+    @Test
+    public void testSubtractElapsedNanosHandlesNonPositiveWithoutUnderflow() {
+        final long before = System.nanoTime() - 1_000_000L;
+        assertEquals(0L, AbstractPool.subtractElapsedNanos(Long.MIN_VALUE, before));
+        assertEquals(0L, AbstractPool.subtractElapsedNanos(-1L, before));
+        assertEquals(0L, AbstractPool.subtractElapsedNanos(0L, before));
+    }
+
+    private static final class FailingConstructionPool extends TestAbstractPool {
+        FailingConstructionPool(final AtomicReference<AbstractPool> leaked) {
+            super(10, 0, EvictionPolicy.LAST_ACCESS_TIME, false, 0.2f, 0);
+            leaked.set(this);
+            throw new IllegalStateException("subclass initialization failed");
+        }
     }
 }

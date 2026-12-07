@@ -534,9 +534,11 @@ public class DatasetSheetIterativeRegressionCTest extends TestBase {
         assertThrows(IndexOutOfBoundsException.class, () -> empty.get(origin));
     }
 
+    // Only a slice invalidated by its parent is detected; a structural change of a plain (root) Dataset while a lazy
+    // source is outstanding is unsupported and not checked since 2026-11-27.
     @ParameterizedTest
-    @ValueSource(strings = { "root", "slice", "nested", "empty" })
-    void lazyTraversalsRejectInvalidatedDatasetsOnEveryControlPath(final String shape) {
+    @ValueSource(strings = { "slice", "nested", "empty" })
+    void lazyTraversalsRejectInvalidatedSlicesOnEveryControlPath(final String shape) {
         for (String mutation : List.of("swap", "add", "remove")) {
             final Dataset root = Dataset.rows(List.of("a", "b", "\uD83D\uDE00"), new Object[][] { { 1, null, 3 }, { 4, 5, 6 } });
             final Dataset view = switch (shape) {

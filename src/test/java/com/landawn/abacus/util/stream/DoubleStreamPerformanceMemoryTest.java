@@ -163,7 +163,8 @@ public class DoubleStreamPerformanceMemoryTest extends TestBase {
         }
 
         // G095-01/03: a failing zipFunction or nextSelector inside toArray()/toList() leaves the iterator exactly where element-by-element
-        // traversal leaves it (zip(a, b)/zip(a, b, c) advance before the call, the padded zips and merge do not), and the stream rethrows it
+        // traversal leaves it (zip(a, b)/zip(a, b, c) and, since deep review 2026-12-04, the padded zips advance before the call, so the
+        // failed tuple is dropped; merge does not), and the stream rethrows it
         @Test
         public void testZipAndMergeArrays_failingCallbackKeepsIteratorState() {
             final double[] a = { 1, 2, 3, 4, 5 };
@@ -210,8 +211,8 @@ public class DoubleStreamPerformanceMemoryTest extends TestBase {
                 }).iterator();
                 final com.landawn.abacus.util.DoubleIterator pad2 = iter;
                 assertEquals("pad2", assertThrows(IllegalStateException.class, () -> bulk(pad2, useList)).getMessage());
-                assertArrayEquals(new double[] { 33, 44, 55, 60.5 }, drain(iter));
-                assertEquals(7, calls[0]);
+                assertArrayEquals(new double[] { 44, 55, 60.5 }, drain(iter));
+                assertEquals(6, calls[0]);
 
                 calls[0] = 0;
                 iter = DoubleStream.zip(a, b, c, 0.5, 0.25, 0.125, (x, y, z) -> {
@@ -223,8 +224,8 @@ public class DoubleStreamPerformanceMemoryTest extends TestBase {
                 }).iterator();
                 final com.landawn.abacus.util.DoubleIterator pad3 = iter;
                 assertEquals("pad3", assertThrows(IllegalStateException.class, () -> bulk(pad3, useList)).getMessage());
-                assertArrayEquals(new double[] { 660.5, 700.75 }, drain(iter));
-                assertEquals(8, calls[0]);
+                assertArrayEquals(new double[] { 700.75 }, drain(iter));
+                assertEquals(7, calls[0]);
 
                 calls[0] = 0;
                 iter = DoubleStream.merge(new double[] { 1, 3, 5 }, new double[] { 2, 4, 6 }, (x, y) -> {
@@ -584,7 +585,8 @@ public class DoubleStreamPerformanceMemoryTest extends TestBase {
 
             // retry: `a` is closed already (no second close call); the next input is closed and is rejected when reached
             final IllegalStateException rejected = assertThrows(IllegalStateException.class, iter::hasNext);
-            assertEquals("This stream is already terminated.", rejected.getMessage());
+            // deep review 2026-11-30 (round 11, E4): the message was "This stream is already terminated."
+            assertEquals("This stream is already closed.", rejected.getMessage());
             assertEquals(Arrays.asList("closeA"), log);
 
             // retry again: traversal continues with the input after the rejected one
@@ -600,7 +602,8 @@ public class DoubleStreamPerformanceMemoryTest extends TestBase {
             final DoubleStream twice = DoubleStream.of(1, 2);
             final List<Double> collected = new ArrayList<>();
             final IllegalStateException repeated = assertThrows(IllegalStateException.class, () -> DoubleStream.concat(twice, twice).forEach(collected::add));
-            assertEquals("This stream is already terminated.", repeated.getMessage());
+            // deep review 2026-11-30 (round 11, E4): the message was "This stream is already terminated."
+            assertEquals("This stream is already closed.", repeated.getMessage());
             assertEquals(Arrays.asList(1.0, 2.0), collected);
 
             // a terminal operation that fails on a closed input closes every other input

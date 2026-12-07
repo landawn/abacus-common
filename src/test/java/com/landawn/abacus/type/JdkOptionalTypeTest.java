@@ -3,6 +3,7 @@ package com.landawn.abacus.type;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -11,11 +12,14 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.sql.CallableStatement;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Types;
 import java.util.List;
 import java.util.Optional;
 
@@ -370,5 +374,116 @@ public class JdkOptionalTypeTest extends TestBase {
         final StringBuilder sb = new StringBuilder();
         type.appendTo(sb, value);
         return sb.toString();
+    }
+
+    @Test
+    public void testValueOfObject_allBranches() {
+        final Type<Optional<Long>> longOptType = Type.of("JdkOptional<Long>");
+        final Type<Optional<List<Integer>>> listOptType = Type.of("JdkOptional<List<Integer>>");
+        final JdkOptionalType<Integer> primitiveIntOptType = new JdkOptionalType<>("int");
+
+        // null -> Optional.empty()
+        assertTrue(optionalIntegerType.valueOf((Object) null).isEmpty());
+
+        // java.util.Optional<?> unwrapping: empty, matching, non-matching conversion, parameterized conversion
+        assertTrue(optionalIntegerType.valueOf((Object) Optional.empty()).isEmpty());
+        assertEquals(Optional.of(42), optionalIntegerType.valueOf((Object) Optional.of(42)));
+        assertEquals(Optional.of(42), optionalIntegerType.valueOf((Object) Optional.of("42")));
+        assertEquals(Optional.of(7L), longOptType.valueOf((Object) Optional.of(7)));
+        assertEquals(Optional.of(List.of(1, 2)), listOptType.valueOf((Object) Optional.of(List.of("1", "2"))));
+
+        // com.landawn.abacus.util.u.Optional<?> unwrapping/conversion
+        assertTrue(optionalIntegerType.valueOf((Object) com.landawn.abacus.util.u.Optional.empty()).isEmpty());
+        assertEquals(Optional.of(42), optionalIntegerType.valueOf((Object) com.landawn.abacus.util.u.Optional.of(42)));
+        assertEquals(Optional.of(42), optionalIntegerType.valueOf((Object) com.landawn.abacus.util.u.Optional.of("42")));
+        assertEquals(Optional.of(List.of(3, 4)), listOptType.valueOf((Object) com.landawn.abacus.util.u.Optional.of(List.of("3", "4"))));
+
+        // String delegation
+        assertEquals(Optional.of(42), optionalIntegerType.valueOf((Object) "42"));
+        assertTrue(optionalIntegerType.valueOf((Object) "").isEmpty());
+        assertEquals(Optional.of(""), optionalStringType.valueOf((Object) ""));
+        assertThrows(NumberFormatException.class, () -> optionalIntegerType.valueOf((Object) "bad"));
+
+        // Direct instance & primitive element type (boxedElementClass = Integer.class)
+        assertEquals(Optional.of(42), optionalIntegerType.valueOf((Object) 42));
+        assertTrue(primitiveIntOptType.valueOf((Object) null).isEmpty());
+        assertEquals(Optional.of(7), primitiveIntOptType.valueOf((Object) 7));
+        assertEquals(Optional.of(7), primitiveIntOptType.valueOf((Object) Optional.of(7)));
+        assertEquals(Optional.of(9), primitiveIntOptType.valueOf((Object) com.landawn.abacus.util.u.Optional.of("9")));
+        assertEquals(Optional.of(11), primitiveIntOptType.valueOf((Object) 11L));
+
+        // Fallback elementType.valueOf(obj)
+        assertEquals(Optional.of(42L), longOptType.valueOf((Object) 42));
+        assertEquals(Optional.of(List.of(5, 6)), listOptType.valueOf((Object) List.of("5", "6")));
+    }
+
+    @Test
+    public void testSetWithSqlTypeOrLength_forwardsToElementHandler() throws SQLException {
+        final Type<Optional<InputStream>> streamOptType = Type.of("JdkOptional<InputStream>");
+        final Type<Optional<Object>> objectOptType = Type.of("JdkOptional<Object>");
+        final InputStream stream = new ByteArrayInputStream(new byte[] { 1, 2, 3, 4, 5 });
+
+        final PreparedStatement ps = mock(PreparedStatement.class);
+        streamOptType.set(ps, 1, Optional.of(stream), 5);
+        streamOptType.set(ps, 2, Optional.empty(), 5);
+        streamOptType.set(ps, 3, null, 5);
+        verify(ps).setBinaryStream(1, stream, 5);
+        verify(ps).setBinaryStream(2, null, 5);
+        verify(ps).setBinaryStream(3, null, 5);
+
+        objectOptType.set(ps, 4, Optional.of("abc"), Types.VARCHAR);
+        objectOptType.set(ps, 5, Optional.empty(), Types.VARCHAR);
+        objectOptType.set(ps, 6, null, Types.VARCHAR);
+        verify(ps).setObject(4, "abc", Types.VARCHAR);
+        verify(ps).setObject(5, null, Types.VARCHAR);
+        verify(ps).setObject(6, null, Types.VARCHAR);
+
+        final CallableStatement cs = mock(CallableStatement.class);
+        streamOptType.set(cs, "s1", Optional.of(stream), 5);
+        streamOptType.set(cs, "s2", Optional.empty(), 5);
+        streamOptType.set(cs, "s3", null, 5);
+        verify(cs).setBinaryStream("s1", stream, 5);
+        verify(cs).setBinaryStream("s2", null, 5);
+        verify(cs).setBinaryStream("s3", null, 5);
+
+        objectOptType.set(cs, "o1", Optional.of("abc"), Types.VARCHAR);
+        objectOptType.set(cs, "o2", Optional.empty(), Types.VARCHAR);
+        objectOptType.set(cs, "o3", null, Types.VARCHAR);
+        verify(cs).setObject("o1", "abc", Types.VARCHAR);
+        verify(cs).setObject("o2", null, Types.VARCHAR);
+        verify(cs).setObject("o3", null, Types.VARCHAR);
+    }
+
+    // A generic-component array element (List<Integer>[]) must be converted, not passed through because its raw class
+    // List[] matches: the String "7" used to survive and fail later with ClassCastException. Same for the abacus wrappers.
+    @Test
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    public void testValueOf_GenericComponentArrayElementIsConvertedNotPassedThrough() {
+        final List[] raw = { new java.util.ArrayList<>(List.of("7")) };
+
+        final Optional<List<Integer>[]> jdk = ((Type<Optional<List<Integer>[]>>) (Type) TypeFactory.getType("JdkOptional<List<Integer>[]>"))
+                .valueOf((Object) raw);
+        assertEquals(Integer.valueOf(7), jdk.get()[0].get(0));
+        assertEquals(Integer.valueOf(7),
+                ((Type<Optional<List<Integer>[]>>) (Type) TypeFactory.getType("JdkOptional<List<Integer>[]>")).valueOf((Object) Optional.of(raw)).get()[0]
+                        .get(0));
+
+        final com.landawn.abacus.util.u.Optional<List<Integer>[]> abacusOpt = ((Type<com.landawn.abacus.util.u.Optional<List<Integer>[]>>) (Type) TypeFactory
+                .getType("Optional<List<Integer>[]>")).valueOf((Object) raw);
+        assertEquals(Integer.valueOf(7), abacusOpt.get()[0].get(0));
+
+        final com.landawn.abacus.util.u.Nullable<List<Integer>[]> nullable = ((Type<com.landawn.abacus.util.u.Nullable<List<Integer>[]>>) (Type) TypeFactory
+                .getType("Nullable<List<Integer>[]>")).valueOf((Object) raw);
+        assertEquals(Integer.valueOf(7), nullable.get()[0].get(0));
+
+        final com.landawn.abacus.util.Holder<List<Integer>[]> holder = ((Type<com.landawn.abacus.util.Holder<List<Integer>[]>>) (Type) TypeFactory
+                .getType("Holder<List<Integer>[]>")).valueOf((Object) raw);
+        assertEquals(Integer.valueOf(7), holder.value()[0].get(0));
+
+        // A non-generic element instance (including a non-generic array) is still returned as-is.
+        final String[] strings = { "a" };
+        assertTrue(strings == ((Type<Optional<String[]>>) (Type) TypeFactory.getType("JdkOptional<String[]>")).valueOf((Object) strings).get());
+        final String str = new String("x");
+        assertTrue(str == ((Type<Optional<String>>) (Type) TypeFactory.getType("JdkOptional<String>")).valueOf((Object) str).get());
     }
 }

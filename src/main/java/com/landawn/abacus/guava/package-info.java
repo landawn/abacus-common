@@ -18,7 +18,8 @@
  * <ul>
  *   <li>{@link Files} wraps Guava {@code com.google.common.io.Files} / {@code MoreFiles} and
  *       {@code java.nio.file.Files} for reading, writing, copying, deleting, memory-mapping, and
- *       ByteSource/ByteSink/CharSource/CharSink access. No method accepts a {@code null} argument.</li>
+ *       ByteSource/ByteSink/CharSource/CharSink access. Required arguments reject {@code null} with
+ *       {@link NullPointerException} (see individual methods for optional varargs parameters).</li>
  *   <li>{@link Traverser} wraps Guava graph traversal and returns
  *       {@link com.landawn.abacus.util.stream.Stream} sequences. Use {@link Traverser#forTree}
  *       for trees and {@link Traverser#forGraph} for general graphs; {@link Traverser#FILES} and

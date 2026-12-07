@@ -286,4 +286,16 @@ public class CharsetsTest extends AbstractTest {
         Assertions.assertSame(lower, mixed);
         Assertions.assertSame(lower, Charsets.get("iso-8859-15"));
     }
+
+    @Test
+    public void testGetRejectsNonAsciiNamesAndCachesMixedAsciiCase() {
+        // U+017F (Latin Small Letter Long S) folds to ASCII 'S' under Unicode toUpperCase,
+        // so ASCII validation must reject it before case folding.
+        Assertions.assertThrows(IllegalCharsetNameException.class, () -> Charsets.get("U\u017F-ASCII"));
+        Assertions.assertThrows(IllegalCharsetNameException.class, () -> Charsets.get("UTF-8\u00E9"));
+
+        final Charset canonical = Charsets.get("UTF-8");
+        Assertions.assertSame(canonical, Charsets.get("utf-8"));
+        Assertions.assertSame(canonical, Charsets.get("Utf-8"));
+    }
 }

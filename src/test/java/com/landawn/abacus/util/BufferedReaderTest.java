@@ -527,4 +527,137 @@ public class BufferedReaderTest extends AbstractTest {
         assertThrows(UnsupportedOperationException.class, () -> dummy.read(new char[1], 0, 1));
         assertThrows(UnsupportedOperationException.class, dummy::close);
     }
+
+    @Test
+    public void testReinitWithNullStringPreservesPreviousState() throws IOException {
+        final BufferedReader br = new BufferedReader(new StringReader("StillReadable"));
+        assertThrows(NullPointerException.class, () -> br.reinit((String) null));
+        assertEquals("StillReadable", br.readLine());
+        br.close();
+    }
+
+    @Test
+    public void testReinitWithNullReaderThrowsNpe() throws IOException {
+        final BufferedReader br = new BufferedReader("StillReadable");
+        assertThrows(NullPointerException.class, () -> br.reinit((Reader) null));
+        assertEquals("StillReadable", br.readLine());
+        br.close();
+    }
+
+    @Test
+    public void testReinitWithStringRecyclesInternalBuffer() throws IOException {
+        final BufferedReader br = new BufferedReader(new StringReader("ReaderMode"));
+        assertEquals('R', br.read());
+        assertTrue(br._cbuf != null);
+
+        br.reinit("StringMode");
+        assertNull(br._cbuf);
+        assertEquals("StringMode", br.readLine());
+    }
+
+    @Test
+    public void testResetMarksReaderClosed() throws IOException {
+        final BufferedReader br = new BufferedReader(new StringReader("Hello"));
+        assertEquals('H', br.read());
+
+        br._reset();
+        assertThrows(IOException.class, br::read);
+        assertThrows(IOException.class, br::readLine);
+        assertThrows(IOException.class, () -> br.skip(1));
+        assertThrows(IOException.class, br::ready);
+        assertDoesNotThrow(br::close);
+    }
+
+    @Test
+    public void testReadLineEndingWithCrLfAtBufferBoundary() throws IOException {
+        final Reader chunkedCrLfReader = new Reader() {
+            private int step;
+
+            @Override
+            public int read(final char[] cbuf, final int off, final int len) {
+                if (step == 0) {
+                    step = 1;
+                    cbuf[off] = 'a';
+                    cbuf[off + 1] = '\r';
+                    return 2;
+                } else if (step == 1) {
+                    step = 2;
+                    cbuf[off] = '\n';
+                    return 1;
+                }
+                return -1;
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        try (BufferedReader br = new BufferedReader(chunkedCrLfReader)) {
+            assertEquals("a", br.readLine());
+            assertNull(br.readLine());
+        }
+    }
+
+    @Test
+    public void testReadLineIgnoreLfInStringMode() throws IOException {
+        try (BufferedReader br = new BufferedReader("\nSecond")) {
+            assertEquals("Second", br.readLine(true));
+            assertNull(br.readLine(true));
+        }
+
+        try (BufferedReader br = new BufferedReader("\n")) {
+            assertNull(br.readLine(true));
+        }
+    }
+
+    @Test
+    public void testLargeDirectReadRetriesSingleZeroAndTreatsSecondZeroAsEof() throws IOException {
+        final java.util.concurrent.atomic.AtomicInteger step = new java.util.concurrent.atomic.AtomicInteger();
+        final java.io.Reader zeroOnceReader = new java.io.Reader() {
+            @Override
+            public int read(final char[] cbuf, final int off, final int len) {
+                final int s = step.getAndIncrement();
+                if (s == 0) {
+                    return 0;
+                }
+                if (s == 1) {
+                    cbuf[off] = 'x';
+                    cbuf[off + 1] = 'y';
+                    cbuf[off + 2] = 'z';
+                    return 3;
+                }
+                return -1;
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        final char[] largeBuf = new char[Objectory.BUFFER_SIZE];
+        try (BufferedReader br = new BufferedReader(zeroOnceReader)) {
+            assertEquals(3, br.read(largeBuf, 0, largeBuf.length));
+            assertEquals("xyz", new String(largeBuf, 0, 3));
+            assertEquals(-1, br.read(largeBuf, 0, largeBuf.length));
+        }
+
+        final java.util.concurrent.atomic.AtomicInteger zeroCalls = new java.util.concurrent.atomic.AtomicInteger();
+        final java.io.Reader alwaysZeroReader = new java.io.Reader() {
+            @Override
+            public int read(final char[] cbuf, final int off, final int len) {
+                zeroCalls.incrementAndGet();
+                return 0;
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        try (BufferedReader br = new BufferedReader(alwaysZeroReader)) {
+            assertEquals(-1, br.read(largeBuf, 0, largeBuf.length));
+            assertEquals(2, zeroCalls.get());
+        }
+    }
 }

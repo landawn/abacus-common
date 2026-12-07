@@ -122,7 +122,7 @@ import com.landawn.abacus.util.cs;
  *   <li><b>Primitive Types:</b> {@code int}, {@code long}, {@code double}, etc.</li>
  *   <li><b>Wrapper Types:</b> {@code Integer}, {@code Long}, {@code Double}, etc.</li>
  *   <li><b>String Types:</b> {@code String}, {@code CharSequence} implementations</li>
- *   <li><b>Date/Time Types:</b> {@code Date}, {@code Calendar}, Joda DateTime</li>
+ *   <li><b>Date/Time Types:</b> {@code Date}, {@code Calendar}, {@code java.time} temporal types ({@code LocalDate}, {@code LocalDateTime}, {@code Instant}, etc.), Joda DateTime</li>
  *   <li><b>Collection Types:</b> {@code List}, {@code Set}, {@code Queue}, etc.</li>
  *   <li><b>Map Types:</b> {@code Map}, {@code SortedMap}, {@code ConcurrentMap}, etc.</li>
  *   <li><b>Array Types:</b> Primitive and object arrays</li>
@@ -144,9 +144,14 @@ import com.landawn.abacus.util.cs;
  * <ul>
  *   <li>{@code SERIALIZABLE} - Direct string conversion (primitives, dates)</li>
  *   <li>{@code ENTITY} - Bean/POJO types with properties</li>
- *   <li>{@code COLLECTION} - Collection types requiring element processing</li>
  *   <li>{@code MAP} - Map types requiring key-value processing</li>
  *   <li>{@code ARRAY} - Array types with element processing</li>
+ *   <li>{@code COLLECTION} - Collection types requiring element processing</li>
+ *   <li>{@code MAP_ENTITY} - {@code MapEntity} dynamic entity types</li>
+ *   <li>{@code ENTITY_ID} - {@code EntityId} composite key types</li>
+ *   <li>{@code DATASET} - Tabular {@code Dataset} types</li>
+ *   <li>{@code SHEET} - Two-dimensional {@code Sheet} types</li>
+ *   <li>{@code UNKNOWN} - Types without built-in structural serialization</li>
  * </ul>
  *
  * @param <T> the Java type that this Type represents
@@ -971,12 +976,13 @@ public interface Type<T> {
     /**
      * Returns the declaring (source-declaration form) name of this type.
      * <p>
-     * It is identical to {@link #name()} except that a concrete collection or map implementation is
-     * replaced by the interface it would be declared as, e.g. {@code "ArrayList<String>"} becomes
-     * {@code "List<String>"} and {@code "HashMap<String, Integer>"} becomes {@code "Map<String, Integer>"}.
-     * Element names follow the same package-prefix rule as {@link #name()} (they are not shortened
-     * to simple names): {@code Type.ofMap(String.class, Person.class).declaringName()} is
-     * {@code "Map<String, com.example.Person>"}.
+     * In addition to replacing a concrete collection or map implementation with the interface it would be declared as
+     * (applied recursively to type arguments, e.g. {@code "ArrayList<String>"} becomes {@code "List<String>"} and
+     * {@code "HashMap<String, Integer>"} becomes {@code "Map<String, Integer>"}), certain types emit their Java
+     * source or simple declaration form rather than their internal or canonical {@link #name()} (for example,
+     * {@code java.util.Date} has {@link #name()} {@code "JUDate"} but {@code declaringName()} {@code "java.util.Date"},
+     * and {@code Indexed}/{@code Timed} use {@code "Indexed<...>"} / {@code "Timed<...>"}). User classes outside
+     * well-known packages retain their package prefix (e.g. {@code "Map<String, com.example.Person>"}).
      * </p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -1009,7 +1015,13 @@ public interface Type<T> {
 
     /**
      * Returns the Java reflection Type representing this type.
-     * This may be a Class, ParameterizedType, GenericArrayType, etc.
+     * <p>
+     * The default {@link AbstractType} implementation returns the raw {@link #javaType()} {@link Class} for most
+     * types (including parameterized collections, maps, optionals, and tuples). A {@link java.lang.reflect.ParameterizedType}
+     * or {@link java.lang.reflect.GenericArrayType} is returned only by handlers that preserve full reflection metadata
+     * (such as parameterized {@code BeanType} and generic-component {@code ObjectArrayType}). Callers that need type
+     * arguments of general parameterized types should use {@link #parameterTypes()} or {@link TypeReference#reflectType()}.
+     * </p>
      *
      * @return the Java reflection type
      */
@@ -1357,14 +1369,15 @@ public interface Type<T> {
     /**
      * Checks whether serializers can write this type through its direct value handler.
      * Primitive types, wrappers, dates, and other scalar types are typically serializable.
-     * Object arrays, beans, maps, and similar structured types typically report {@code false}
-     * here. Collection/array container types may return {@code true} only when their element
-     * type is itself serializable.
+     * Beans, maps, and similar structured types override this to return {@code false} so serializers
+     * select their structural handling. Collection and object-array container types delegate to their
+     * element type, returning {@code true} when the element type is serializable (e.g. {@code String[]},
+     * {@code List<Integer>}) and {@code false} when it is not (e.g. {@code Object[]}, {@code Bean[]},
+     * {@code List<Map<String, Object>>}).
      *
      * <p>The default implementation returns {@code true} (the common case for the value/scalar
-     * types that dominate the type system). Structured types such as object arrays, beans and maps override this to
-     * return {@code false} so serializers select their structural handling. This flag does not determine
-     * whether {@link #stringOf(Object)} is supported: structured handlers can still expose an explicit JSON string conversion.</p>
+     * types that dominate the type system). This flag does not determine whether {@link #stringOf(Object)}
+     * is supported: structured handlers can still expose an explicit JSON string conversion.</p>
      *
      * @return {@code true} if serializers can use the direct value handler, {@code false} otherwise
      */
@@ -1425,8 +1438,11 @@ public interface Type<T> {
     Type<?> elementType(); //NOSONAR
 
     /**
-     * Returns the generic parameter types for this type declaration.
+     * Returns the parameter types for this type declaration.
      * For example, {@code Map<K, V>} returns parameter types for {@code K} and {@code V}.
+     * Array types and primitive list types (e.g. {@code int[]}, {@code String[]}, {@code IntList}) also return
+     * a single-element immutable list containing their component/element type even though
+     * {@link #isParameterizedType()} returns {@code false} for them.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1434,7 +1450,8 @@ public interface Type<T> {
      * List<Type<?>> parameterTypes = mapType.parameterTypes();
      * }</pre>
      *
-     * @return an immutable list of parameter types, or an empty list if this type is not parameterized
+     * @return an immutable list of parameter types (or a single-element list of the component/element type for arrays
+     *         and primitive lists), or an empty list for other non-parameterized types
      */
     List<Type<?>> parameterTypes();
 
@@ -1522,8 +1539,8 @@ public interface Type<T> {
      *
      * @param obj the object to convert; may be {@code null}
      * @return the converted value, or the result of {@code valueOf((String) null)} when {@code obj} is
-     *         {@code null}: {@code null} for reference types, the type's default ({@code 0} / {@code false})
-     *         for primitive types
+     *         {@code null}: typically {@code null} for reference types, the type's default ({@code 0} / {@code false})
+     *         for primitive types, or an empty/default container for optional, nullable, and holder types
      * @see #valueOf(String)
      * @see #stringOf(Object)
      */
@@ -1539,8 +1556,9 @@ public interface Type<T> {
      * @param offset the starting position within {@code cbuf}
      * @param length the number of characters to parse from {@code offset}
      * @return the parsed value, or the result of {@code valueOf((String) null)} when {@code cbuf} is
-     *         {@code null} ({@code null} for reference types, the type's default for primitive types;
-     *         typically the same when {@code length == 0}, depending on the concrete implementation)
+     *         {@code null} (typically {@code null} for reference types, the type's default for primitive types, or an
+     *         empty/default container for optional, nullable, and holder types; typically the same when {@code length == 0})
+     * @throws IndexOutOfBoundsException if {@code cbuf} is non-null, {@code length} is non-zero, and the region lies outside {@code cbuf}
      * @see #valueOf(String)
      * @see #stringOf(Object)
      */
@@ -1551,7 +1569,8 @@ public interface Type<T> {
      *
      * @param rs the ResultSet
      * @param columnIndex the column index (1-based)
-     * @return the retrieved value
+     * @return the retrieved value, or typically {@code null} (this type's default for primitive types, or an
+     *         empty/default container for optional, nullable, and holder types) when the column is SQL {@code NULL}
      * @throws NullPointerException if {@code rs} is {@code null}
      * @throws SQLException if a database access error occurs
      */
@@ -1562,7 +1581,8 @@ public interface Type<T> {
      *
      * @param rs the ResultSet
      * @param columnName the column label
-     * @return the retrieved value
+     * @return the retrieved value, or typically {@code null} (this type's default for primitive types, or an
+     *         empty/default container for optional, nullable, and holder types) when the column is SQL {@code NULL}
      * @throws NullPointerException if {@code rs} is {@code null}
      * @throws SQLException if a database access error occurs
      */
@@ -1575,7 +1595,7 @@ public interface Type<T> {
      * @param columnIndex the parameter index (1-based); named {@code columnIndex} for historical API
      *                    compatibility, but this is a {@link PreparedStatement} parameter index, not a
      *                    {@link ResultSet} column index
-     * @param x the value to set
+     * @param x the value to set, may be {@code null} for nullable SQL columns
      * @throws NullPointerException if {@code statement} is {@code null}
      * @throws SQLException if a database access error occurs
      */
@@ -1586,7 +1606,7 @@ public interface Type<T> {
      *
      * @param statement the CallableStatement
      * @param parameterName the parameter name
-     * @param x the value to set
+     * @param x the value to set, may be {@code null} for nullable SQL parameters
      * @throws NullPointerException if {@code statement} is {@code null}
      * @throws SQLException if a database access error occurs
      */
@@ -1599,7 +1619,7 @@ public interface Type<T> {
      * @param columnIndex the parameter index (1-based); named {@code columnIndex} for historical API
      *                    compatibility, but this is a {@link PreparedStatement} parameter index, not a
      *                    {@link ResultSet} column index
-     * @param x the value to set
+     * @param x the value to set, may be {@code null} for nullable SQL columns
      * @param sqlTypeOrLength the SQL type constant or length hint
      * @throws NullPointerException if {@code statement} is {@code null}
      * @throws SQLException if a database access error occurs
@@ -1611,7 +1631,7 @@ public interface Type<T> {
      *
      * @param statement the CallableStatement
      * @param parameterName the parameter name
-     * @param x the value to set
+     * @param x the value to set, may be {@code null} for nullable SQL parameters
      * @param sqlTypeOrLength the SQL type constant or length hint
      * @throws NullPointerException if {@code statement} is {@code null}
      * @throws SQLException if a database access error occurs
@@ -1665,8 +1685,8 @@ public interface Type<T> {
      * Converts a collection to an array of this type.
      * Only supported for array types.
      *
-     * @param c the collection to convert
-     * @return the array representation
+     * @param c the collection to convert; may be {@code null}
+     * @return the array representation, or {@code null} if {@code c} is {@code null}
      * @throws UnsupportedOperationException if not an array type
      */
     T collectionToArray(Collection<?> c) throws UnsupportedOperationException;
@@ -1676,18 +1696,18 @@ public interface Type<T> {
      * Only supported for array types.
      *
      * @param <E> the element type
-     * @param x the array to convert
+     * @param x the array to convert; may be {@code null}
      * @param collClass the collection class to create
-     * @return the created collection containing array elements
+     * @return the created collection containing array elements, or {@code null} if {@code x} is {@code null}
      * @throws UnsupportedOperationException if not an array type
      */
     <E> Collection<E> arrayToCollection(T x, Class<?> collClass) throws UnsupportedOperationException;
 
     /**
      * Converts an array to a collection by adding elements to the output collection.
-     * Only supported for array types.
+     * Only supported for array types. Does nothing if {@code x} is {@code null} or empty.
      *
-     * @param x the array to convert
+     * @param x the array to convert; may be {@code null}
      * @param output the collection to add elements to
      * @throws UnsupportedOperationException if not an array type
      */
@@ -1745,8 +1765,9 @@ public interface Type<T> {
      * Converts a value to its string representation.
      * May include type information or formatting.
      *
-     * @param x the value
-     * @return the string representation
+     * @param x the value; may be {@code null}
+     * @return the string representation; implementations typically return {@code "null"} when {@code x} is {@code null}
+     *         (object-array handlers return {@code null})
      */
     String toString(T x);
 
@@ -1754,8 +1775,9 @@ public interface Type<T> {
      * Converts a value to its deep string representation.
      * Nested arrays are rendered recursively; other values use their own string representation.
      *
-     * @param x the value
-     * @return the deep string representation
+     * @param x the value; may be {@code null}
+     * @return the deep string representation; implementations typically return {@code "null"} when {@code x} is {@code null}
+     *         (object-array handlers return {@code null})
      */
     String deepToString(T x);
 

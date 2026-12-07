@@ -176,6 +176,24 @@ public class HttpSettingsTest extends TestBase {
         assertNotNull(format);
     }
 
+    // A compression-only format combines with the Content-Type header, so client defaults of GZIP + XML serialize as XML.
+    @Test
+    public void testGetContentFormat_compressionOnlyFormatCombinesWithContentTypeHeader() {
+        assertEquals(ContentFormat.XML_GZIP, HttpSettings.create().setContentFormat(ContentFormat.GZIP).setContentType("application/xml").getContentFormat());
+        assertEquals(ContentFormat.XML_GZIP, HttpSettings.create().setContentType("application/xml").setContentFormat(ContentFormat.GZIP).getContentFormat());
+        assertEquals(ContentFormat.JSON_GZIP,
+                HttpSettings.create().setContentFormat(ContentFormat.GZIP).setContentType("application/json; charset=UTF-8").getContentFormat());
+
+        // No Content-Type header, or a media type with no serializer: the configured format is returned unchanged.
+        assertEquals(ContentFormat.GZIP, HttpSettings.create().setContentFormat(ContentFormat.GZIP).getContentFormat());
+        assertEquals(ContentFormat.GZIP, HttpSettings.create().setContentFormat(ContentFormat.GZIP).setContentType("text/plain").getContentFormat());
+
+        // A format that already names a media type is never overridden by the header.
+        assertEquals(ContentFormat.JSON_GZIP,
+                HttpSettings.create().setContentFormat(ContentFormat.JSON_GZIP).setContentType("application/xml").getContentFormat());
+        assertEquals(ContentFormat.JSON, HttpSettings.create().setContentFormat(ContentFormat.JSON).setContentType("application/xml").getContentFormat());
+    }
+
     @Test
     public void testGetContentFormat() {
         HttpSettings settings = new HttpSettings();
@@ -693,5 +711,40 @@ public class HttpSettingsTest extends TestBase {
         assertEquals(moved, new ArrayList<>(settings.copy().headers().headerNames()));
         assertEquals(moved, new ArrayList<>(HttpSettings.create().setHeaders(settings.headers()).headers().headerNames()));
         assertEquals(moved, new ArrayList<>(HttpSettings.create().header("Accept", "first").setHeaders(settings.headers()).headers().headerNames()));
+    }
+
+    @Test
+    public void testSetHeadersRejectsWrappedNullKeyWithoutClearingExistingHeaders() {
+        final HttpSettings settings = HttpSettings.create().header("Accept", "application/json");
+        final Map<String, Object> raw = new java.util.LinkedHashMap<>();
+        raw.put("X-New", "1");
+        raw.put(null, "HTTP/1.1 200 OK");
+        final HttpHeaders wrappedWithNullKey = HttpHeaders.wrap(raw);
+
+        assertThrows(IllegalArgumentException.class, () -> settings.setHeaders(wrappedWithNullKey));
+        assertEquals("application/json", settings.headers().get("Accept"));
+        assertNull(settings.headers().get("X-New"));
+    }
+
+    @Test
+    public void testInvalidHeaderAndHeadersLeaveHeadersMaterializationUntouched() {
+        final HttpSettings s1 = HttpSettings.create();
+        assertThrows(IllegalArgumentException.class, () -> s1.header(null, "v"));
+        assertNull(s1.headersOrNull());
+        assertNull(s1.getContentFormat());
+
+        final HttpSettings s2 = HttpSettings.create();
+        final Map<String, Object> badMap = new java.util.LinkedHashMap<>();
+        badMap.put("X-Good", "1");
+        badMap.put(null, "2");
+        assertThrows(IllegalArgumentException.class, () -> s2.headers(badMap));
+        assertNull(s2.headersOrNull());
+        assertNull(s2.getContentFormat());
+    }
+
+    @Test
+    public void testKryoContentFormatIsNotTreatedAsCompressionOnlyWhenContentTypeHeaderIsPresent() {
+        final HttpSettings settings = HttpSettings.create().setContentFormat(ContentFormat.KRYO).setContentType("application/json");
+        assertEquals(ContentFormat.KRYO, settings.getContentFormat());
     }
 }

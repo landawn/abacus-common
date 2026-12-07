@@ -19,8 +19,10 @@ import java.util.List;
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.HBaseColumn;
+import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.SK;
 import com.landawn.abacus.util.Strings;
+import com.landawn.abacus.util.cs;
 
 /**
  * Type handler for {@link HBaseColumn} objects.
@@ -67,7 +69,7 @@ public class HBaseColumnType<T> extends AbstractType<HBaseColumn<T>> {
      *
      * @param typeClass the Class object for HBaseColumn
      * @param parameterTypeName the name of the type for values stored in the HBaseColumn
-     * @throws IllegalArgumentException if a supplied type name is {@code null}, blank, or structurally invalid.
+     * @throws IllegalArgumentException if {@code typeClass} is {@code null}, or a supplied type name is {@code null}, blank, or structurally invalid.
      */
     HBaseColumnType(final Class<HBaseColumn<T>> typeClass, final String parameterTypeName) throws IllegalArgumentException {
         super(getTypeName(typeClass, parameterTypeName, false));
@@ -238,16 +240,16 @@ public class HBaseColumnType<T> extends AbstractType<HBaseColumn<T>> {
      * Note: the {@code typeClass} parameter is accepted for API consistency but is unused;
      * the type name is always based on {@link com.landawn.abacus.util.HBaseColumn}.
      *
-     * @param typeClass accepted for API consistency but not used; the name is always based on {@code HBaseColumn}
+     * @param typeClass the HBaseColumn class; must not be {@code null} (the formatted name is always based on {@code HBaseColumn})
      * @param parameterTypeName the name of the value type stored in the HBaseColumn
      * @param isDeclaringName {@code true} to generate a simplified name (e.g., {@code "HBaseColumn<String>"}),
      *                        {@code false} for a fully qualified name
      * @return the formatted type name
-     * @throws IllegalArgumentException if a supplied type name is {@code null}, blank, or structurally invalid.
+     * @throws IllegalArgumentException if {@code typeClass} is {@code null}, or a supplied type name is {@code null}, blank, or structurally invalid.
      */
-    @SuppressWarnings("unused")
     protected static String getTypeName(final Class<?> typeClass, final String parameterTypeName, final boolean isDeclaringName)
             throws IllegalArgumentException {
+        N.checkArgNotNull(typeClass, cs.typeClass);
         if (isDeclaringName) {
             return ClassUtil.getSimpleClassName(HBaseColumn.class) + SK.LESS_THAN + TypeFactory.getType(parameterTypeName).declaringName() + SK.GREATER_THAN;
         } else {

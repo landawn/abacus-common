@@ -1,5 +1,6 @@
 package com.landawn.abacus.util;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -11,9 +12,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import java.io.IOException;
+import java.io.Reader;
+import java.io.StringReader;
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.NoSuchElementException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -1418,11 +1423,23 @@ public class ThrowablesTest extends ThrowablesTestSupport {
             throw new java.util.concurrent.ExecutionException(new java.lang.reflect.InvocationTargetException(io));
         })).getCause());
 
-        // Control 1 - a wrapper with no cause has nothing to peel, so it is wrapped like any checked exception.
+        // Control 1 - a wrapper with no cause has nothing to peel, so checked wrappers are wrapped while
+        // UndeclaredThrowableException (already a RuntimeException) is rethrown as-is.
         final java.util.concurrent.ExecutionException causeless = new java.util.concurrent.ExecutionException("nocause", null);
         assertSame(causeless, assertThrows(RuntimeException.class, () -> Throwables.run(() -> {
             throw causeless;
         })).getCause());
+        final java.lang.reflect.InvocationTargetException causelessIte = new java.lang.reflect.InvocationTargetException(null);
+        assertSame(causelessIte, assertThrows(RuntimeException.class, () -> Throwables.call(() -> {
+            throw causelessIte;
+        })).getCause());
+        final java.lang.reflect.UndeclaredThrowableException causelessUte = new java.lang.reflect.UndeclaredThrowableException((Throwable) null);
+        assertSame(causelessUte, assertThrows(java.lang.reflect.UndeclaredThrowableException.class, () -> Throwables.run(() -> {
+            throw causelessUte;
+        })));
+        assertSame(causelessUte, assertThrows(java.lang.reflect.UndeclaredThrowableException.class, () -> Throwables.call(() -> {
+            throw causelessUte;
+        })));
 
         // Control 2 - a NON-wrapper checked exception is still wrapped, and a runtime exception still rethrown.
         assertSame(io, assertThrows(RuntimeException.class, () -> Throwables.run(() -> {
@@ -1891,6 +1908,12 @@ public class ThrowablesTest extends ThrowablesTestSupport {
         final Throwables.BiConsumer<String, String, Exception> biConsumer = (t, u) -> {
             throw boom;
         };
+        final Throwables.UnaryOperator<String, Exception> unaryOperator = t -> {
+            throw boom;
+        };
+        final Throwables.BinaryOperator<String, Exception> binaryOperator = (t, u) -> {
+            throw boom;
+        };
 
         assertUncheckedWrapsError(boom, runnable.unchecked()::run);
         assertUncheckedWrapsError(boom, () -> callable.unchecked().call());
@@ -1901,6 +1924,252 @@ public class ThrowablesTest extends ThrowablesTestSupport {
         assertUncheckedWrapsError(boom, () -> biFunction.unchecked().apply("a", "b"));
         assertUncheckedWrapsError(boom, () -> consumer.unchecked().accept("a"));
         assertUncheckedWrapsError(boom, () -> biConsumer.unchecked().accept("a", "b"));
+        assertUncheckedWrapsError(boom, () -> unaryOperator.unchecked().apply("a"));
+        assertUncheckedWrapsError(boom, () -> binaryOperator.unchecked().apply("a", "b"));
+    }
+
+    @Test
+    public void testIteratorMap_SourceNextClosesWrapperReentrantly() throws Exception {
+        final AtomicReference<Throwables.Iterator<String, RuntimeException>> mappedRef = new AtomicReference<>();
+        final AtomicInteger mapperCalls = new AtomicInteger();
+        final AtomicInteger sourceCloses = new AtomicInteger();
+        final Throwables.Iterator<String, RuntimeException> source = new Throwables.Iterator<>() {
+            private boolean hasItem = true;
+
+            @Override
+            public boolean hasNext() {
+                return hasItem;
+            }
+
+            @Override
+            public String next() {
+                if (!hasItem) {
+                    throw new NoSuchElementException();
+                }
+                hasItem = false;
+                mappedRef.get().closeResource();
+                return "x";
+            }
+
+            @Override
+            protected void closeResourceInternal() {
+                sourceCloses.incrementAndGet();
+            }
+        };
+
+        final Throwables.Iterator<String, RuntimeException> mapped = source.map(v -> {
+            mapperCalls.incrementAndGet();
+            return v.toUpperCase();
+        });
+        mappedRef.set(mapped);
+
+        assertTrue(mapped.hasNext());
+        assertThrows(NoSuchElementException.class, mapped::next);
+        assertEquals(0, mapperCalls.get(), "mapper must not be invoked after source.next() closed the MappingIterator");
+        assertEquals(1, sourceCloses.get());
+        assertFalse(mapped.hasNext());
+        assertThrows(NoSuchElementException.class, mapped::next);
+        assertNoNonNullReferenceFields(mapped);
+
+        // Contrast: when the mapper itself closes the returned iterator, its return value stands for that call.
+        final AtomicReference<Throwables.Iterator<String, RuntimeException>> selfClosingRef = new AtomicReference<>();
+        final Throwables.Iterator<String, RuntimeException> selfClosing = Throwables.Iterator.<String, RuntimeException> of("a", "b").map(v -> {
+            selfClosingRef.get().closeResource();
+            return v + "!";
+        });
+        selfClosingRef.set(selfClosing);
+
+        assertEquals("a!", selfClosing.next());
+        assertFalse(selfClosing.hasNext());
+        assertThrows(NoSuchElementException.class, selfClosing::next);
+        assertNoNonNullReferenceFields(selfClosing);
+    }
+
+    @Test
+    public void testIteratorFilter_CloseCallbackSeesExhaustionEvenAfterPrefetch() throws Exception {
+        final AtomicReference<Throwables.Iterator<String, RuntimeException>> filteredRef = new AtomicReference<>();
+        final AtomicInteger sourceCloses = new AtomicInteger();
+        final java.util.Iterator<String> backing = Arrays.asList("first", "second").iterator();
+        final Throwables.Iterator<String, RuntimeException> source = new Throwables.Iterator<>() {
+            @Override
+            public boolean hasNext() {
+                return backing.hasNext();
+            }
+
+            @Override
+            public String next() {
+                return backing.next();
+            }
+
+            @Override
+            protected void closeResourceInternal() {
+                sourceCloses.incrementAndGet();
+                assertFalse(filteredRef.get().hasNext(), "Prefetched element must not remain visible during closeResource()");
+                assertThrows(NoSuchElementException.class, filteredRef.get()::next);
+            }
+        };
+
+        final Throwables.Iterator<String, RuntimeException> filtered = source.filter(s -> true);
+        filteredRef.set(filtered);
+
+        assertTrue(filtered.hasNext()); // prefetches "first"
+        filtered.closeResource();
+        assertEquals(1, sourceCloses.get());
+        assertFalse(filtered.hasNext());
+        assertThrows(NoSuchElementException.class, filtered::next);
+        assertNoNonNullReferenceFields(filtered);
+    }
+
+    @Test
+    public void testIteratorOfRange_BulkToArrayAndToList() throws Exception {
+        assertSame(N.EMPTY_OBJECT_ARRAY, Throwables.Iterator.<String, RuntimeException> empty().toArray());
+        assertEquals(0L, Throwables.Iterator.<String, RuntimeException> empty().count());
+        Throwables.Iterator.<String, RuntimeException> empty().advance(5);
+
+        final String[] data = { "zero", "one", "two", "three", "four" };
+
+        // toArray() after partial consumption
+        final Throwables.Iterator<String, RuntimeException> iter1 = Throwables.Iterator.of(data, 1, 4);
+        assertEquals("one", iter1.next());
+        final Object[] objArr = iter1.toArray();
+        assertEquals(Object[].class, objArr.getClass());
+        assertArrayEquals(new Object[] { "two", "three" }, objArr);
+        assertFalse(iter1.hasNext());
+        assertSame(N.EMPTY_OBJECT_ARRAY, iter1.toArray());
+        assertNoNonNullReferenceFields(iter1);
+
+        // toArray(A[]): null validation happens before consuming elements
+        final Throwables.Iterator<String, RuntimeException> iter2 = Throwables.Iterator.of(data, 1, 4);
+        assertThrows(IllegalArgumentException.class, () -> iter2.toArray(null));
+        assertEquals("one", iter2.next());
+        final String[] grown = iter2.toArray(new String[0]);
+        assertEquals(String[].class, grown.getClass());
+        assertArrayEquals(new String[] { "two", "three" }, grown);
+        assertFalse(iter2.hasNext());
+
+        // toArray(A[]) with larger destination array & exhausted destination array
+        final String[] larger = { "x", "x", "x", "keep" };
+        final Throwables.Iterator<String, RuntimeException> iter3 = Throwables.Iterator.of(data, 1, 3);
+        assertSame(larger, iter3.toArray(larger));
+        assertArrayEquals(new String[] { "one", "two", null, "keep" }, larger);
+        final String[] afterExhausted = { "stale", "keep" };
+        assertSame(afterExhausted, iter3.toArray(afterExhausted));
+        assertArrayEquals(new String[] { null, "keep" }, afterExhausted);
+
+        // toArray(A[]) ArrayStoreException exhausts iterator
+        final Object[] mixed = { "ok", Integer.valueOf(7) };
+        final Throwables.Iterator<Object, RuntimeException> iterBad1 = Throwables.Iterator.of(mixed, 0, 2);
+        assertThrows(ArrayStoreException.class, () -> iterBad1.toArray(new String[0]));
+        assertFalse(iterBad1.hasNext());
+        final Throwables.Iterator<Object, RuntimeException> iterBad2 = Throwables.Iterator.of(mixed, 0, 2);
+        assertThrows(ArrayStoreException.class, () -> iterBad2.toArray(new String[4]));
+        assertFalse(iterBad2.hasNext());
+
+        // toList() returns mutable list of remaining slice and exhausts iterator
+        final Throwables.Iterator<String, RuntimeException> iter4 = Throwables.Iterator.of(data, 1, 4);
+        assertEquals("one", iter4.next());
+        final List<String> list = iter4.toList();
+        assertEquals(Arrays.asList("two", "three"), list);
+        list.add("extra");
+        assertEquals(3, list.size());
+        assertFalse(iter4.hasNext());
+        assertTrue(iter4.toList().isEmpty());
+        assertNoNonNullReferenceFields(iter4);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testIteratorConcat_VarargsAndCollectionReleaseReferencesOnClose() throws Exception {
+        assertSame(Throwables.Iterator.empty(), Throwables.Iterator.concat());
+        assertSame(Throwables.Iterator.empty(), Throwables.Iterator.concat((Throwables.Iterator<String, Exception>[]) null));
+
+        final AtomicInteger closes = new AtomicInteger();
+        final Throwables.Iterator<String, RuntimeException> first = new Throwables.Iterator<>() {
+            private boolean done;
+
+            @Override
+            public boolean hasNext() {
+                return !done;
+            }
+
+            @Override
+            public String next() {
+                if (done) {
+                    throw new NoSuchElementException();
+                }
+                done = true;
+                return "a";
+            }
+
+            @Override
+            protected void closeResourceInternal() {
+                closes.incrementAndGet();
+            }
+        };
+        final Throwables.Iterator<String, RuntimeException> second = new Throwables.Iterator<>() {
+            @Override
+            public boolean hasNext() {
+                return true;
+            }
+
+            @Override
+            public String next() {
+                return "b";
+            }
+
+            @Override
+            protected void closeResourceInternal() {
+                closes.incrementAndGet();
+            }
+        };
+
+        final Throwables.Iterator<String, RuntimeException> concat = Throwables.Iterator.concat(first, null, second);
+        assertEquals("a", concat.next());
+        assertTrue(concat.hasNext());
+        concat.closeResource();
+        assertEquals(2, closes.get());
+        assertFalse(concat.hasNext());
+        assertThrows(NoSuchElementException.class, concat::next);
+        assertNoNonNullReferenceFields(concat);
+    }
+
+    @Test
+    public void testIteratorOfLines_ClosesAfterEofAndReleasesReaderOnClose() throws Exception {
+        final AtomicInteger closes = new AtomicInteger();
+        final Reader customReader = new Reader() {
+            private final StringReader delegate = new StringReader("alpha\nbeta");
+
+            @Override
+            public int read(final char[] cbuf, final int off, final int len) throws IOException {
+                return delegate.read(cbuf, off, len);
+            }
+
+            @Override
+            public void close() {
+                closes.incrementAndGet();
+                delegate.close();
+            }
+        };
+
+        final Throwables.Iterator<String, IOException> lines = Throwables.Iterator.ofLines(customReader);
+        assertEquals(Arrays.asList("alpha", "beta"), lines.toList());
+        assertFalse(lines.hasNext());
+        assertEquals(0, closes.get(), "Reading to EOF must not auto-close the underlying Reader");
+
+        lines.closeResource();
+        lines.closeResource();
+        assertEquals(1, closes.get(), "closeResource() after EOF must still close the underlying Reader once");
+        assertNoNonNullReferenceFields(lines);
+    }
+
+    private static void assertNoNonNullReferenceFields(final Object target) throws IllegalAccessException {
+        for (final Field field : target.getClass().getDeclaredFields()) {
+            assertFalse(field.isSynthetic(), "Lifecycle/static iterator wrapper must not retain synthetic outer captures: " + field);
+            if (!field.getType().isPrimitive()) {
+                field.setAccessible(true);
+                assertNull(field.get(target), "Field should be released (null): " + field);
+            }
+        }
     }
 
     /**
@@ -1934,6 +2203,51 @@ public class ThrowablesTest extends ThrowablesTestSupport {
         // assertThrows fails outright if the Error itself escapes, because an AssertionError is not a RuntimeException.
         final RuntimeException wrapper = assertThrows(RuntimeException.class, invocation);
         assertSame(expected, wrapper.getCause());
+    }
+
+    @Test
+    public void testWave9Regression_concatIteratorClosePreservesUndeclaredAndLazyInitRejectsNull() {
+        assertThrows(IllegalArgumentException.class, () -> new LazyInitializer<>(null));
+
+        final java.lang.reflect.UndeclaredThrowableException primary = new java.lang.reflect.UndeclaredThrowableException(new IOException("primary"));
+        final RuntimeException secondary = new IllegalStateException("secondary");
+        final Throwables.Iterator<String, RuntimeException> iter1 = new Throwables.Iterator<>() {
+            @Override
+            public boolean hasNext() {
+                return false;
+            }
+
+            @Override
+            public String next() {
+                throw new NoSuchElementException();
+            }
+
+            @Override
+            protected void closeResourceInternal() {
+                throw primary;
+            }
+        };
+        final Throwables.Iterator<String, RuntimeException> iter2 = new Throwables.Iterator<>() {
+            @Override
+            public boolean hasNext() {
+                return false;
+            }
+
+            @Override
+            public String next() {
+                throw new NoSuchElementException();
+            }
+
+            @Override
+            protected void closeResourceInternal() {
+                throw secondary;
+            }
+        };
+        final Throwables.Iterator<String, RuntimeException> concat = Throwables.Iterator.concat(Arrays.asList(iter1, iter2));
+        final java.lang.reflect.UndeclaredThrowableException thrown = assertThrows(java.lang.reflect.UndeclaredThrowableException.class, concat::closeResource);
+        assertSame(primary, thrown);
+        assertEquals(1, thrown.getSuppressed().length);
+        assertSame(secondary, thrown.getSuppressed()[0]);
     }
 
 }

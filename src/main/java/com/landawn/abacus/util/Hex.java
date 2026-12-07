@@ -17,6 +17,7 @@
 
 package com.landawn.abacus.util;
 
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.Locale;
 
@@ -60,6 +61,25 @@ public final class Hex {
     /** Upper-case formatter backing {@link #encodeToString(byte[], boolean)}. */
     private static final HexFormat UPPER_CASE_FORMAT = HexFormat.of().withUpperCase();
 
+    /** ASCII lookup table mapping hex digit characters to 0..15, or -1 for invalid characters. */
+    private static final byte[] HEX_DIGITS = new byte[128];
+
+    static {
+        Arrays.fill(HEX_DIGITS, (byte) -1);
+
+        for (int i = '0'; i <= '9'; i++) {
+            HEX_DIGITS[i] = (byte) (i - '0');
+        }
+
+        for (int i = 'A'; i <= 'F'; i++) {
+            HEX_DIGITS[i] = (byte) (i - 'A' + 10);
+        }
+
+        for (int i = 'a'; i <= 'f'; i++) {
+            HEX_DIGITS[i] = (byte) (i - 'a' + 10);
+        }
+    }
+
     private Hex() {
         // Utility class - prevent instantiation
     }
@@ -80,7 +100,7 @@ public final class Hex {
      * @param data the byte array to convert to hexadecimal characters.
      * @return a char array containing lowercase hexadecimal characters representing the input bytes;
      *         exactly twice the length of {@code data}.
-     * @throws IllegalArgumentException if {@code data} is {@code null}.
+     * @throws IllegalArgumentException if {@code data} is {@code null} or its length exceeds {@code Integer.MAX_VALUE / 2}.
      * @see #encode(byte[], boolean)
      * @see #encodeToString(byte[])
      * @see #decode(char[])
@@ -106,7 +126,7 @@ public final class Hex {
      * @param toLowerCase if {@code true}, returns lowercase hex digits; if {@code false}, returns uppercase.
      * @return a char array containing hexadecimal characters representing the input bytes;
      *         exactly twice the length of {@code data}.
-     * @throws IllegalArgumentException if {@code data} is {@code null}.
+     * @throws IllegalArgumentException if {@code data} is {@code null} or its length exceeds {@code Integer.MAX_VALUE / 2}.
      * @see #encode(byte[])
      * @see #encodeToString(byte[], boolean)
      */
@@ -133,7 +153,7 @@ public final class Hex {
      * @param data the byte array to convert to a hexadecimal string.
      * @return a string containing lowercase hexadecimal characters representing the input bytes;
      *         exactly twice the length of {@code data}.
-     * @throws IllegalArgumentException if {@code data} is {@code null}.
+     * @throws IllegalArgumentException if {@code data} is {@code null} or its length exceeds {@code Integer.MAX_VALUE / 2}.
      * @see #encode(byte[])
      * @see #encodeToString(byte[], boolean)
      * @see #decode(String)
@@ -160,13 +180,16 @@ public final class Hex {
      * @param toLowerCase if {@code true}, returns lowercase hex digits; if {@code false}, returns uppercase.
      * @return a string containing hexadecimal characters representing the input bytes;
      *         exactly twice the length of {@code data}.
-     * @throws IllegalArgumentException if {@code data} is {@code null}.
+     * @throws IllegalArgumentException if {@code data} is {@code null} or its length exceeds {@code Integer.MAX_VALUE / 2}.
      * @see #encodeToString(byte[])
      * @see #encode(byte[], boolean)
      */
     public static String encodeToString(final byte[] data, final boolean toLowerCase) throws IllegalArgumentException {
         if (data == null) {
             throw new IllegalArgumentException("Data array cannot be null");
+        }
+        if (data.length > (Integer.MAX_VALUE >> 1)) {
+            throw new IllegalArgumentException("Data array too large to hex-encode: " + data.length);
         }
 
         // HexFormat writes straight into the String's own byte array. The previous route built a char[]
@@ -183,9 +206,17 @@ public final class Hex {
      * @param toDigits the 16-character output digit alphabet to use, indexed by nibble value.
      * @return a char array containing hexadecimal characters; exactly twice the length of {@code data}.
      * @throws NullPointerException if {@code data} is {@code null}.
+     * @throws IllegalArgumentException if {@code data.length > Integer.MAX_VALUE / 2}.
      */
-    private static char[] encode(final byte[] data, final char[] toDigits) throws NullPointerException {
+    private static char[] encode(final byte[] data, final char[] toDigits) throws NullPointerException, IllegalArgumentException {
         final int l = data.length;
+        if (l == 0) {
+            return N.EMPTY_CHAR_ARRAY;
+        }
+        if (l > (Integer.MAX_VALUE >> 1)) {
+            throw new IllegalArgumentException("Data array too large to hex-encode: " + l);
+        }
+
         final char[] out = new char[l << 1];
         // two characters form the hex value.
         for (int i = 0, j = 0; i < l; i++) {
@@ -221,6 +252,9 @@ public final class Hex {
         }
         final int len = data.length();
 
+        if (len == 0) {
+            return N.EMPTY_BYTE_ARRAY;
+        }
         if ((len & 0x01) != 0) {
             throw new IllegalArgumentException("Odd number of characters: " + len);
         }
@@ -228,7 +262,16 @@ public final class Hex {
         final byte[] out = new byte[len >> 1];
 
         for (int i = 0, j = 0; j < len; i++, j += 2) {
-            out[i] = (byte) ((toDigit(data.charAt(j), j) << 4) | toDigit(data.charAt(j + 1), j + 1));
+            final char c1 = data.charAt(j);
+            final char c2 = data.charAt(j + 1);
+            final int hi = c1 < 128 ? HEX_DIGITS[c1] : -1;
+            final int lo = c2 < 128 ? HEX_DIGITS[c2] : -1;
+
+            if ((hi | lo) < 0) {
+                throw invalidHexChar(hi < 0 ? c1 : c2, hi < 0 ? j : j + 1);
+            }
+
+            out[i] = (byte) ((hi << 4) | lo);
         }
 
         return out;
@@ -270,6 +313,9 @@ public final class Hex {
 
         final int len = data.length;
 
+        if (len == 0) {
+            return N.EMPTY_BYTE_ARRAY;
+        }
         if ((len & 0x01) != 0) {
             throw new IllegalArgumentException("Odd number of characters: " + len);
         }
@@ -277,53 +323,37 @@ public final class Hex {
         final byte[] out = new byte[len >> 1];
 
         // two characters form the hex value.
-        for (int i = 0, j = 0; j < len; i++) {
-            int f = toDigit(data[j], j) << 4;
-            j++;
-            f = f | toDigit(data[j], j);
-            j++;
-            out[i] = (byte) (f & 0xFF);
+        for (int i = 0, j = 0; j < len; i++, j += 2) {
+            final char c1 = data[j];
+            final char c2 = data[j + 1];
+            final int hi = c1 < 128 ? HEX_DIGITS[c1] : -1;
+            final int lo = c2 < 128 ? HEX_DIGITS[c2] : -1;
+
+            if ((hi | lo) < 0) {
+                throw invalidHexChar(hi < 0 ? c1 : c2, hi < 0 ? j : j + 1);
+            }
+
+            out[i] = (byte) ((hi << 4) | lo);
         }
 
         return out;
     }
 
     /**
-     * Converts a hexadecimal character to its integer value (0-15).
+     * Builds an {@link IllegalArgumentException} describing an invalid hexadecimal character and its position.
      *
-     * <p>This method validates that the character is a valid hexadecimal digit and converts it
-     * to its corresponding integer value. Valid characters are {@code '0'}-{@code '9'},
-     * {@code 'A'}-{@code 'F'}, and {@code 'a'}-{@code 'f'}.</p>
-     *
-     * <p>For example {@code '5'} maps to 5, {@code 'A'} to 10, and {@code 'f'} to 15.</p>
-     *
-     * @param ch the hexadecimal character to convert; must be one of {@code '0'}-{@code '9'},
-     *           {@code 'A'}-{@code 'F'}, or {@code 'a'}-{@code 'f'}.
-     * @param index the zero-based position of the character in the source array or string,
-     *              used solely for constructing the error message if the character is invalid.
-     * @return the integer value ({@code 0} to {@code 15}) represented by the hexadecimal character.
-     * @throws IllegalArgumentException if {@code ch} is not a valid hexadecimal digit.
+     * @param ch the invalid character.
+     * @param index the zero-based position of the character in the source array or string.
+     * @return the exception to throw.
      */
-    private static int toDigit(final char ch, final int index) throws IllegalArgumentException {
-        if (ch >= '0' && ch <= '9') {
-            return ch - '0';
-        }
-
-        if (ch >= 'A' && ch <= 'F') {
-            return ch - 'A' + 10;
-        }
-
-        if (ch >= 'a' && ch <= 'f') {
-            return ch - 'a' + 10;
-        }
-
+    private static IllegalArgumentException invalidHexChar(final char ch, final int index) {
         // The character is also reported as a fixed-width code point: a control or non-printable character
         // rendered on its own produced messages such as "Illegal hexadecimal character  at index 1", which
         // named neither the character nor anything usable to identify it. Padded by hand rather than through
         // Strings/String.format so that this class stays free of dependencies on an error path.
         final String codePoint = Integer.toHexString(ch).toUpperCase(Locale.ROOT);
 
-        throw new IllegalArgumentException(
+        return new IllegalArgumentException(
                 "Illegal hexadecimal character '" + ch + "' (U+" + "0".repeat(Math.max(0, 4 - codePoint.length())) + codePoint + ") at index " + index);
     }
 }

@@ -124,7 +124,8 @@ import com.landawn.abacus.util.stream.Stream;
 
 /**
  * A comprehensive factory utility class providing static methods for creating and manipulating
- * standard Java functional interfaces. This final class serves as the primary toolkit for
+ * unchecked functional interfaces in {@link com.landawn.abacus.util.function} (most of which extend
+ * their {@link java.util.function} counterparts). This final class serves as the primary toolkit for
  * functional programming constructs, offering extensive utilities for predicates, functions,
  * consumers, suppliers, and operators with sophisticated {@code null} handling, type conversions,
  * and specialized operations for collections, maps, and primitive types.
@@ -412,7 +413,7 @@ import com.landawn.abacus.util.stream.Stream;
  *
  * <p><b>Comparison with Related Classes:</b>
  * <ul>
- *   <li><b>vs {@link Fnn}:</b> Fn works with standard Java interfaces while Fnn handles checked exceptions</li>
+ *   <li><b>vs {@link Fnn}:</b> {@code Fn} returns unchecked {@link com.landawn.abacus.util.function} interfaces while {@link Fnn} returns {@link Throwables} interfaces that allow checked exceptions</li>
  *   <li><b>vs Standard Java:</b> Enhanced with {@code null} safety, default values, and convenience operations</li>
  *   <li><b>vs Guava:</b> Similar functionality with different API design and additional features</li>
  * </ul>
@@ -685,10 +686,11 @@ public final class Fn {
      * @return a memoized Supplier that caches the first successful result, including {@code null}
      * @throws IllegalArgumentException if {@code supplier} is {@code null}.
      */
-    public static <T> Supplier<T> memoize(final java.util.function.Supplier<T> supplier) throws IllegalArgumentException {
+    @SuppressWarnings("unchecked")
+    public static <T> Supplier<T> memoize(final java.util.function.Supplier<? extends T> supplier) throws IllegalArgumentException {
         N.checkArgNotNull(supplier, cs.supplier);
 
-        return LazyInitializer.of(supplier);
+        return LazyInitializer.of((java.util.function.Supplier<T>) supplier);
     }
 
     /**
@@ -762,14 +764,14 @@ public final class Fn {
      * @throws IllegalArgumentException if {@code supplier} is {@code null}, {@code duration} is not positive,
      *         or {@code unit} is {@code null}.
      */
-    public static <T> Supplier<T> memoizeWithExpiration(final java.util.function.Supplier<T> supplier, final long duration, final TimeUnit unit)
+    public static <T> Supplier<T> memoizeWithExpiration(final java.util.function.Supplier<? extends T> supplier, final long duration, final TimeUnit unit)
             throws IllegalArgumentException {
         N.checkArgNotNull(supplier, cs.supplier);
         N.checkArgPositive(duration, cs.duration);
         N.checkArgNotNull(unit, cs.unit);
 
         return new Supplier<>() {
-            private final java.util.function.Supplier<T> delegate = supplier;
+            private final java.util.function.Supplier<? extends T> delegate = supplier;
             private final long durationNanos = unit.toNanos(duration);
             // A private monitor rather than `this`: the returned supplier is handed to the caller, and a caller
             // doing `synchronized (memoizedSupplier) { ... }` does not acquire the monitor used for a
@@ -790,8 +792,7 @@ public final class Fn {
                 // the extra memory consumption and indirection are more
                 // expensive than the extra volatile reads.
                 long nanos = expirationNanos;
-                final long now = System.nanoTime();
-                if (nanos == 0 || now - nanos >= 0) {
+                if (nanos == 0 || System.nanoTime() - nanos >= 0) {
                     synchronized (lock) {
                         if (nanos == expirationNanos) { // recheck for lost race
                             if (computing) {
@@ -805,6 +806,9 @@ public final class Fn {
                             computing = true;
 
                             try {
+                                // Capture the refresh start timestamp inside the lock so waiting
+                                // behind a failed concurrent refresh does not eat into this window.
+                                final long refreshStartNanos = System.nanoTime();
                                 final T t = delegate.get();
 
                                 // A delegate may catch the recursive-access exception. Do not cache
@@ -814,7 +818,7 @@ public final class Fn {
                                 }
 
                                 value = t;
-                                nanos = now + durationNanos;
+                                nanos = refreshStartNanos + durationNanos;
                                 // In the very unlikely event that nanos is 0, set it to 1;
                                 // no one will notice 1 ns of tardiness.
                                 expirationNanos = (nanos == 0) ? 1 : nanos;
@@ -875,7 +879,7 @@ public final class Fn {
      * @see #memoizeWithExpiration(java.util.function.Supplier, long, TimeUnit)
      * @see Duration
      */
-    public static <T> Supplier<T> memoizeWithExpiration(final java.util.function.Supplier<T> supplier, final Duration duration)
+    public static <T> Supplier<T> memoizeWithExpiration(final java.util.function.Supplier<? extends T> supplier, final Duration duration)
             throws IllegalArgumentException {
         N.checkArgNotNull(supplier, cs.supplier);
         N.checkArgNotNull(duration, cs.duration);
@@ -955,10 +959,18 @@ public final class Fn {
             private final Map<T, R> resultMap = new ConcurrentHashMap<>();
             private final Object resultMapLock = new Object();
             private volatile R resultForNull = none; //NOSONAR
-            private final ThreadLocal<Set<T>> keysInProgress = new ThreadLocal<>();
-            // Poisoned inputs of the computations this thread is currently running, keyed by input:
+            // Guarded by resultMapLock; only one thread computes at a time, avoiding ThreadLocalMap leaks.
+            // Review 2026-11-26 nit E3: the outermost key in progress is held in activeKey (with the hash a HashSet
+            // would have cached for it), so a top-level miss allocates nothing; only a nested distinct-key recursion
+            // allocates nestedKeysInProgress. Before, every top-level miss allocated a new HashSet (it is nulled when
+            // empty). Same depth-1 fast path as Fnn.memoize(Throwables.Function).
+            private boolean hasActiveKey = false;
+            private T activeKey = null;
+            private int activeKeyHash = 0;
+            private Set<T> nestedKeysInProgress = null;
+            // Poisoned inputs of the computations currently running under resultMapLock, keyed by input:
             // a recursion on one input must not fail an unrelated input computed by the same delegate.
-            private final ThreadLocal<Map<T, IllegalStateException>> recursiveFailures = new ThreadLocal<>();
+            private Map<T, IllegalStateException> recursiveFailures = null;
 
             @SuppressFBWarnings("NP_LOAD_OF_KNOWN_NULL_VALUE")
             @Override
@@ -971,7 +983,6 @@ public final class Fn {
                     if (result == none) {
                         synchronized (resultMapLock) {
                             if (resultForNull == none) {
-                                failIfRecursive(null);
                                 resultForNull = compute(null);
                             }
 
@@ -982,8 +993,6 @@ public final class Fn {
                     result = resultMap.get(t);
 
                     if (result == null) {
-                        failIfRecursive(t);
-
                         // Avoid ConcurrentHashMap.computeIfAbsent here: a recursive computation of
                         // a distinct key sharing the same hash bin is rejected as a "Recursive update".
                         // The reentrant lock preserves once-per-key publication while allowing valid
@@ -1007,21 +1016,28 @@ public final class Fn {
              * @throws RuntimeException if the memoized function throws while computing {@code key}
              */
             private R compute(final T key) throws IllegalStateException, RuntimeException {
-                Set<T> keys = keysInProgress.get();
-
-                if (keys == null) {
-                    keys = new HashSet<>();
-                    keysInProgress.set(keys);
+                if (isActiveKey(key) || (nestedKeysInProgress != null && nestedKeysInProgress.contains(key))) {
+                    throw recordRecursiveFailure(key);
                 }
 
-                if (!keys.add(key)) {
-                    failIfRecursive(key);
+                final boolean isRootKey = !hasActiveKey;
+
+                if (isRootKey) {
+                    // The hash a HashSet.add(key) would have cached for the entry (hashCode called once, as add did).
+                    activeKeyHash = key == null ? 0 : key.hashCode();
+                    activeKey = key;
+                    hasActiveKey = true;
+                } else {
+                    if (nestedKeysInProgress == null) {
+                        nestedKeysInProgress = new HashSet<>();
+                    }
+
+                    nestedKeysInProgress.add(key);
                 }
 
                 try {
                     final R computed = function.apply(key);
-                    final Map<T, IllegalStateException> failures = recursiveFailures.get();
-                    final IllegalStateException failure = failures == null ? null : failures.get(key);
+                    final IllegalStateException failure = recursiveFailures == null ? null : recursiveFailures.get(key);
 
                     if (failure != null) {
                         throw failure;
@@ -1029,47 +1045,58 @@ public final class Fn {
 
                     return computed;
                 } finally {
-                    keys.remove(key);
+                    if (isRootKey) {
+                        hasActiveKey = false;
+                        activeKey = null;
+                        activeKeyHash = 0;
+                    } else {
+                        nestedKeysInProgress.remove(key);
 
-                    final Map<T, IllegalStateException> failures = recursiveFailures.get();
-
-                    if (failures != null) {
-                        failures.remove(key);
-
-                        if (failures.isEmpty()) {
-                            recursiveFailures.remove();
+                        if (nestedKeysInProgress.isEmpty()) {
+                            nestedKeysInProgress = null;
                         }
                     }
 
-                    if (keys.isEmpty()) {
-                        keysInProgress.remove();
+                    if (recursiveFailures != null) {
+                        recursiveFailures.remove(key);
+
+                        if (recursiveFailures.isEmpty()) {
+                            recursiveFailures = null;
+                        }
                     }
                 }
             }
 
             /**
-             * @throws IllegalStateException if {@code key} is already being computed by this thread
+             * Exactly the test {@code HashSet.contains(key)} made against the one-element set {@code {activeKey}}
+             * (HashMap.getNode: the cached hash must equal {@code key}'s hash, then {@code ==} or
+             * {@code key.equals(activeKey)}), so recursion detection is unchanged even for a key whose
+             * {@code equals} is asymmetric or inconsistent with {@code hashCode}.
              */
-            private void failIfRecursive(final T key) throws IllegalStateException {
-                final Set<T> keys = keysInProgress.get();
-
-                if (keys != null && keys.contains(key)) {
-                    Map<T, IllegalStateException> failures = recursiveFailures.get();
-
-                    if (failures == null) {
-                        failures = new HashMap<>();
-                        recursiveFailures.set(failures);
-                    }
-
-                    IllegalStateException failure = failures.get(key);
-
-                    if (failure == null) {
-                        failure = new IllegalStateException("Recursive computation of memoized value");
-                        failures.put(key, failure);
-                    }
-
-                    throw failure;
+            private boolean isActiveKey(final T key) {
+                if (!hasActiveKey) {
+                    return false;
                 }
+
+                // HashMap compares spread hashes (h ^ h >>> 16); spreading is a bijection, so raw hashes compare the same.
+                final int keyHash = key == null ? 0 : key.hashCode();
+
+                return keyHash == activeKeyHash && (activeKey == key || (key != null && key.equals(activeKey)));
+            }
+
+            private IllegalStateException recordRecursiveFailure(final T key) {
+                if (recursiveFailures == null) {
+                    recursiveFailures = new HashMap<>();
+                }
+
+                IllegalStateException failure = recursiveFailures.get(key);
+
+                if (failure == null) {
+                    failure = new IllegalStateException("Recursive computation of memoized value");
+                    recursiveFailures.put(key, failure);
+                }
+
+                return failure;
             }
         };
     }
@@ -1134,33 +1161,7 @@ public final class Fn {
      * @see IOUtil#close(AutoCloseable)
      */
     public static Runnable close(final AutoCloseable closeable) {
-        return new Runnable() {
-            // A private monitor rather than `this`: the returned runnable is handed to the caller, and the
-            // monitor is held across the caller's own close() code, so a caller doing
-            // `synchronized (closer) { ... }` must not be able to block - or invert lock order against - a
-            // close in flight. Same reason memoizeWithExpiration and memoize(Function) use their own locks.
-            private final Object lock = new Object();
-            private volatile boolean isClosed = false;
-
-            @Override
-            public void run() {
-                // No unsynchronized fast path: it let a concurrent second caller return while the close
-                // was still in flight, because isClosed means "someone has STARTED closing". Entering the
-                // monitor makes that caller wait until the closing attempt finishes - the guarantee
-                // Fn.shutdown(ExecutorService) has always given by acting inside the lock. isClosed is
-                // still flipped before the close so a RE-ENTRANT call (a close handler that runs this same
-                // runnable) short-circuits on the reentrant monitor instead of closing twice.
-                synchronized (lock) {
-                    if (isClosed) {
-                        return;
-                    }
-
-                    isClosed = true;
-
-                    IOUtil.close(closeable);
-                }
-            }
-        };
+        return new CloseableOnceRunnable(closeable, false);
     }
 
     /**
@@ -1184,33 +1185,7 @@ public final class Fn {
      */
     @SafeVarargs
     public static Runnable closeAll(final AutoCloseable... a) {
-        return new Runnable() {
-            // A private monitor rather than `this`: the returned runnable is handed to the caller, and the
-            // monitor is held across the caller's own close() code, so a caller doing
-            // `synchronized (closer) { ... }` must not be able to block - or invert lock order against - a
-            // close in flight. Same reason memoizeWithExpiration and memoize(Function) use their own locks.
-            private final Object lock = new Object();
-            private volatile boolean isClosed = false;
-
-            @Override
-            public void run() {
-                // No unsynchronized fast path: it let a concurrent second caller return while the close
-                // was still in flight, because isClosed means "someone has STARTED closing". Entering the
-                // monitor makes that caller wait until the closing attempt finishes - the guarantee
-                // Fn.shutdown(ExecutorService) has always given by acting inside the lock. isClosed is
-                // still flipped before the close so a RE-ENTRANT call (a close handler that runs this same
-                // runnable) short-circuits on the reentrant monitor instead of closing twice.
-                synchronized (lock) {
-                    if (isClosed) {
-                        return;
-                    }
-
-                    isClosed = true;
-
-                    IOUtil.closeAll(a);
-                }
-            }
-        };
+        return new CloseableArrayOnceRunnable(a, false);
     }
 
     /**
@@ -1233,33 +1208,7 @@ public final class Fn {
      * @see IOUtil#closeAll(Iterable)
      */
     public static Runnable closeAll(final Collection<? extends AutoCloseable> c) {
-        return new Runnable() {
-            // A private monitor rather than `this`: the returned runnable is handed to the caller, and the
-            // monitor is held across the caller's own close() code, so a caller doing
-            // `synchronized (closer) { ... }` must not be able to block - or invert lock order against - a
-            // close in flight. Same reason memoizeWithExpiration and memoize(Function) use their own locks.
-            private final Object lock = new Object();
-            private volatile boolean isClosed = false;
-
-            @Override
-            public void run() {
-                // No unsynchronized fast path: it let a concurrent second caller return while the close
-                // was still in flight, because isClosed means "someone has STARTED closing". Entering the
-                // monitor makes that caller wait until the closing attempt finishes - the guarantee
-                // Fn.shutdown(ExecutorService) has always given by acting inside the lock. isClosed is
-                // still flipped before the close so a RE-ENTRANT call (a close handler that runs this same
-                // runnable) short-circuits on the reentrant monitor instead of closing twice.
-                synchronized (lock) {
-                    if (isClosed) {
-                        return;
-                    }
-
-                    isClosed = true;
-
-                    IOUtil.closeAll(c);
-                }
-            }
-        };
+        return new CloseableCollectionOnceRunnable(c, false);
     }
 
     /**
@@ -1277,33 +1226,7 @@ public final class Fn {
      * @see IOUtil#closeQuietly(AutoCloseable)
      */
     public static Runnable closeQuietly(final AutoCloseable closeable) {
-        return new Runnable() {
-            // A private monitor rather than `this`: the returned runnable is handed to the caller, and the
-            // monitor is held across the caller's own close() code, so a caller doing
-            // `synchronized (closer) { ... }` must not be able to block - or invert lock order against - a
-            // close in flight. Same reason memoizeWithExpiration and memoize(Function) use their own locks.
-            private final Object lock = new Object();
-            private volatile boolean isClosed = false;
-
-            @Override
-            public void run() {
-                // No unsynchronized fast path: it let a concurrent second caller return while the close
-                // was still in flight, because isClosed means "someone has STARTED closing". Entering the
-                // monitor makes that caller wait until the closing attempt finishes - the guarantee
-                // Fn.shutdown(ExecutorService) has always given by acting inside the lock. isClosed is
-                // still flipped before the close so a RE-ENTRANT call (a close handler that runs this same
-                // runnable) short-circuits on the reentrant monitor instead of closing twice.
-                synchronized (lock) {
-                    if (isClosed) {
-                        return;
-                    }
-
-                    isClosed = true;
-
-                    IOUtil.closeQuietly(closeable);
-                }
-            }
-        };
+        return new CloseableOnceRunnable(closeable, true);
     }
 
     /**
@@ -1328,33 +1251,7 @@ public final class Fn {
      */
     @SafeVarargs
     public static Runnable closeAllQuietly(final AutoCloseable... a) {
-        return new Runnable() {
-            // A private monitor rather than `this`: the returned runnable is handed to the caller, and the
-            // monitor is held across the caller's own close() code, so a caller doing
-            // `synchronized (closer) { ... }` must not be able to block - or invert lock order against - a
-            // close in flight. Same reason memoizeWithExpiration and memoize(Function) use their own locks.
-            private final Object lock = new Object();
-            private volatile boolean isClosed = false;
-
-            @Override
-            public void run() {
-                // No unsynchronized fast path: it let a concurrent second caller return while the close
-                // was still in flight, because isClosed means "someone has STARTED closing". Entering the
-                // monitor makes that caller wait until the closing attempt finishes - the guarantee
-                // Fn.shutdown(ExecutorService) has always given by acting inside the lock. isClosed is
-                // still flipped before the close so a RE-ENTRANT call (a close handler that runs this same
-                // runnable) short-circuits on the reentrant monitor instead of closing twice.
-                synchronized (lock) {
-                    if (isClosed) {
-                        return;
-                    }
-
-                    isClosed = true;
-
-                    IOUtil.closeAllQuietly(a);
-                }
-            }
-        };
+        return new CloseableArrayOnceRunnable(a, true);
     }
 
     /**
@@ -1378,33 +1275,7 @@ public final class Fn {
      * @see IOUtil#closeAllQuietly(Iterable)
      */
     public static Runnable closeAllQuietly(final Collection<? extends AutoCloseable> c) {
-        return new Runnable() {
-            // A private monitor rather than `this`: the returned runnable is handed to the caller, and the
-            // monitor is held across the caller's own close() code, so a caller doing
-            // `synchronized (closer) { ... }` must not be able to block - or invert lock order against - a
-            // close in flight. Same reason memoizeWithExpiration and memoize(Function) use their own locks.
-            private final Object lock = new Object();
-            private volatile boolean isClosed = false;
-
-            @Override
-            public void run() {
-                // No unsynchronized fast path: it let a concurrent second caller return while the close
-                // was still in flight, because isClosed means "someone has STARTED closing". Entering the
-                // monitor makes that caller wait until the closing attempt finishes - the guarantee
-                // Fn.shutdown(ExecutorService) has always given by acting inside the lock. isClosed is
-                // still flipped before the close so a RE-ENTRANT call (a close handler that runs this same
-                // runnable) short-circuits on the reentrant monitor instead of closing twice.
-                synchronized (lock) {
-                    if (isClosed) {
-                        return;
-                    }
-
-                    isClosed = true;
-
-                    IOUtil.closeAllQuietly(c);
-                }
-            }
-        };
+        return new CloseableCollectionOnceRunnable(c, true);
     }
 
     /**
@@ -1444,37 +1315,7 @@ public final class Fn {
     public static Runnable shutdown(final ExecutorService service) throws IllegalArgumentException {
         N.checkArgNotNull(service, cs.service);
 
-        return new Runnable() {
-            // A private monitor rather than `this`: the returned runnable is handed to the caller, so a caller
-            // doing `synchronized (shutdownTask) { ... }` must not be able to block a shutdown in flight.
-            // Same reason memoizeWithExpiration and memoize(Function) use their own locks.
-            private final Object lock = new Object();
-            private volatile boolean isClosed = false;
-            private boolean shuttingDown = false;
-
-            @Override
-            public void run() {
-                if (isClosed) {
-                    return;
-                }
-
-                synchronized (lock) {
-                    if (isClosed || shuttingDown) {
-                        return;
-                    }
-
-                    // A termination hook can reenter this runnable before shutdown returns. Keep the
-                    // in-progress guard separate so a failed shutdown remains retryable.
-                    shuttingDown = true;
-                    try {
-                        service.shutdown();
-                        isClosed = true;
-                    } finally {
-                        shuttingDown = false;
-                    }
-                }
-            }
-        };
+        return new ShutdownOnceRunnable(service, false, 0L, null);
     }
 
     /**
@@ -1511,44 +1352,157 @@ public final class Fn {
         N.checkArgNotNegative(terminationTimeout, cs.terminationTimeout);
         N.checkArgNotNull(timeUnit, cs.timeUnit);
 
-        return new Runnable() {
-            // A private monitor rather than `this`: the returned runnable is handed to the caller, so a caller
-            // doing `synchronized (shutdownTask) { ... }` must not be able to block a shutdown in flight.
-            // Same reason memoizeWithExpiration and memoize(Function) use their own locks.
-            private final Object lock = new Object();
-            private volatile boolean isClosed = false;
-            private boolean shuttingDown = false;
+        return new ShutdownOnceRunnable(service, true, terminationTimeout, timeUnit);
+    }
 
-            @Override
-            public void run() {
+    // Named static classes avoid synthetic parameter captures so closed resources can be released for GC.
+    private static final class CloseableOnceRunnable implements Runnable {
+        private final Object lock = new Object();
+        private final boolean quietly;
+        private boolean isClosed = false;
+        private AutoCloseable resource;
+
+        private CloseableOnceRunnable(final AutoCloseable resource, final boolean quietly) {
+            this.resource = resource;
+            this.quietly = quietly;
+        }
+
+        @Override
+        public void run() {
+            // No unsynchronized fast path: a concurrent caller must wait until an in-flight close finishes,
+            // while a re-entrant call short-circuits on the reentrant monitor because isClosed is set first.
+            synchronized (lock) {
                 if (isClosed) {
                     return;
                 }
 
-                synchronized (lock) {
-                    if (isClosed || shuttingDown) {
-                        return;
-                    }
+                isClosed = true;
+                final AutoCloseable target = resource;
+                resource = null;
 
-                    // Reentrant hooks must not shut down or await their own termination again.
-                    shuttingDown = true;
-                    try {
-                        service.shutdown();
-                        isClosed = true;
-                    } finally {
-                        shuttingDown = false;
-                    }
+                if (quietly) {
+                    IOUtil.closeQuietly(target);
+                } else {
+                    IOUtil.close(target);
+                }
+            }
+        }
+    }
+
+    private static final class CloseableArrayOnceRunnable implements Runnable {
+        private final Object lock = new Object();
+        private final boolean quietly;
+        private boolean isClosed = false;
+        private AutoCloseable[] resources;
+
+        private CloseableArrayOnceRunnable(final AutoCloseable[] resources, final boolean quietly) {
+            this.resources = resources;
+            this.quietly = quietly;
+        }
+
+        @Override
+        public void run() {
+            synchronized (lock) {
+                if (isClosed) {
+                    return;
                 }
 
+                isClosed = true;
+                final AutoCloseable[] targets = resources;
+                resources = null;
+
+                if (quietly) {
+                    IOUtil.closeAllQuietly(targets);
+                } else {
+                    IOUtil.closeAll(targets);
+                }
+            }
+        }
+    }
+
+    private static final class CloseableCollectionOnceRunnable implements Runnable {
+        private final Object lock = new Object();
+        private final boolean quietly;
+        private boolean isClosed = false;
+        private Collection<? extends AutoCloseable> resources;
+
+        private CloseableCollectionOnceRunnable(final Collection<? extends AutoCloseable> resources, final boolean quietly) {
+            this.resources = resources;
+            this.quietly = quietly;
+        }
+
+        @Override
+        public void run() {
+            synchronized (lock) {
+                if (isClosed) {
+                    return;
+                }
+
+                isClosed = true;
+                final Collection<? extends AutoCloseable> targets = resources;
+                resources = null;
+
+                if (quietly) {
+                    IOUtil.closeAllQuietly(targets);
+                } else {
+                    IOUtil.closeAll(targets);
+                }
+            }
+        }
+    }
+
+    private static final class ShutdownOnceRunnable implements Runnable {
+        private final Object lock = new Object();
+        private final boolean awaitTermination;
+        private final long terminationTimeout;
+        private final TimeUnit timeUnit;
+        private volatile boolean isClosed = false;
+        private boolean shuttingDown = false;
+        private ExecutorService service;
+
+        private ShutdownOnceRunnable(final ExecutorService service, final boolean awaitTermination, final long terminationTimeout, final TimeUnit timeUnit) {
+            this.service = service;
+            this.awaitTermination = awaitTermination;
+            this.terminationTimeout = terminationTimeout;
+            this.timeUnit = timeUnit;
+        }
+
+        @Override
+        public void run() {
+            if (isClosed) {
+                return;
+            }
+
+            final ExecutorService target;
+
+            synchronized (lock) {
+                if (isClosed || shuttingDown) {
+                    return;
+                }
+
+                // Reentrant hooks must not shut down or await their own termination again;
+                // keep service intact if shutdown() throws so the next run() can retry.
+                shuttingDown = true;
+                target = service;
+                try {
+                    target.shutdown();
+                    service = null;
+                    isClosed = true;
+                } finally {
+                    shuttingDown = false;
+                }
+            }
+
+            if (awaitTermination) {
                 try {
                     //noinspection ResultOfMethodCallIgnored
-                    service.awaitTermination(terminationTimeout, timeUnit);
+                    target.awaitTermination(terminationTimeout, timeUnit);
                 } catch (final InterruptedException e) {
                     Thread.currentThread().interrupt(); // Restore interrupt status
                     // Shutdown already initiated, so we can safely ignore the interruption
                 }
             }
-        };
+        }
     }
 
     /**
@@ -1606,6 +1560,7 @@ public final class Fn {
 
     /**
      * Returns a Consumer that throws a RuntimeException created by the specified supplier.
+     * If {@code exceptionSupplier} returns {@code null}, invoking the returned consumer throws a {@link NullPointerException}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1614,7 +1569,7 @@ public final class Fn {
      *
      * @param <T> the type of the input to the consumer
      * @param exceptionSupplier the supplier that creates the exception to throw
-     * @return a Consumer that throws the supplied exception when invoked
+     * @return a Consumer that throws the supplied exception when invoked, or throws {@link NullPointerException} if the supplier returns {@code null}
      * @throws IllegalArgumentException if {@code exceptionSupplier} is {@code null}.
      */
     public static <T> Consumer<T> throwException(final java.util.function.Supplier<? extends RuntimeException> exceptionSupplier)
@@ -1647,7 +1602,12 @@ public final class Fn {
     }
 
     /**
-     * Returns a Consumer that closes AutoCloseable resources.
+     * Returns a Consumer that closes AutoCloseable resources via {@link IOUtil#close(AutoCloseable)}.
+     *
+     * <p>Passing {@code null} to the returned consumer is a no-op. Any checked {@link Exception} thrown
+     * while closing is converted to a {@link RuntimeException} via
+     * {@link ExceptionUtil#toRuntimeException(Throwable, boolean)} (restoring the interrupt flag on
+     * {@link InterruptedException}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1655,8 +1615,8 @@ public final class Fn {
      * }</pre>
      *
      * @param <T> the type of AutoCloseable
-     * @return a Consumer that closes AutoCloseable resources
-     * @see AutoCloseable#close()
+     * @return a Consumer that closes AutoCloseable resources (ignoring {@code null})
+     * @see IOUtil#close(AutoCloseable)
      */
     public static <T extends AutoCloseable> Consumer<T> close() {
         return (Consumer<T>) CLOSE;
@@ -1997,7 +1957,8 @@ public final class Fn {
      * @throws IllegalArgumentException if {@code keyExtractor} is {@code null}.
      * @see Keyed#of(Object, Object)
      */
-    public static <K, T> Function<T, Keyed<K, T>> keyed(final java.util.function.Function<? super T, K> keyExtractor) throws IllegalArgumentException {
+    public static <K, T> Function<T, Keyed<K, T>> keyed(final java.util.function.Function<? super T, ? extends K> keyExtractor)
+            throws IllegalArgumentException {
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
 
         return t -> Keyed.of(keyExtractor.apply(t), t);
@@ -2255,7 +2216,8 @@ public final class Fn {
      * @see #entryByKeyMapper(java.util.function.Function)
      */
     @Deprecated
-    public static <K, V> Function<V, Map.Entry<K, V>> entry(final java.util.function.Function<? super V, K> keyExtractor) throws IllegalArgumentException {
+    public static <K, V> Function<V, Map.Entry<K, V>> entry(final java.util.function.Function<? super V, ? extends K> keyExtractor)
+            throws IllegalArgumentException {
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
 
         return entryByKeyMapper(keyExtractor);
@@ -2292,7 +2254,7 @@ public final class Fn {
      * @return a Function that creates Map.Entry objects
      * @throws IllegalArgumentException if {@code keyExtractor} is {@code null}.
      */
-    public static <K, V> Function<V, Map.Entry<K, V>> entryByKeyMapper(final java.util.function.Function<? super V, K> keyExtractor)
+    public static <K, V> Function<V, Map.Entry<K, V>> entryByKeyMapper(final java.util.function.Function<? super V, ? extends K> keyExtractor)
             throws IllegalArgumentException {
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
 
@@ -2330,7 +2292,7 @@ public final class Fn {
      * @return a Function that creates Map.Entry objects
      * @throws IllegalArgumentException if {@code valueExtractor} is {@code null}.
      */
-    public static <K, V> Function<K, Map.Entry<K, V>> entryByValueMapper(final java.util.function.Function<? super K, V> valueExtractor)
+    public static <K, V> Function<K, Map.Entry<K, V>> entryByValueMapper(final java.util.function.Function<? super K, ? extends V> valueExtractor)
             throws IllegalArgumentException {
         N.checkArgNotNull(valueExtractor, cs.valueExtractor);
 
@@ -2380,12 +2342,13 @@ public final class Fn {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Fn.tuple1().apply("hello");                                // returns Tuple1.of("hello")
+     * Fn.tuple1().apply("hello");                                // returns Tuple.of("hello")
      * }</pre>
      *
      * @param <T> the element type
      * @return a Function that creates Tuple1 objects
-     * @see Tuple1#of(Object)
+     * @see Tuple#of(Object)
+     * @see Tuple1
      */
     @SuppressWarnings("rawtypes")
     public static <T> Function<T, Tuple1<T>> tuple1() {
@@ -2397,13 +2360,14 @@ public final class Fn {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Fn.tuple2().apply("a",1);                                  // returns Tuple2.of("a",1)
+     * Fn.tuple2().apply("a", 1);                                 // returns Tuple.of("a", 1)
      * }</pre>
      *
      * @param <T> the first element type
      * @param <U> the second element type
      * @return a BiFunction that creates Tuple2 objects
-     * @see Tuple2#of(Object, Object)
+     * @see Tuple#of(Object, Object)
+     * @see Tuple2
      */
     @SuppressWarnings("rawtypes")
     public static <T, U> BiFunction<T, U, Tuple2<T, U>> tuple2() {
@@ -2415,14 +2379,15 @@ public final class Fn {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Fn.tuple3().apply("a",1,true);                             // returns Tuple3.of("a",1,true)
+     * Fn.tuple3().apply("a", 1, true);                           // returns Tuple.of("a", 1, true)
      * }</pre>
      *
      * @param <A> the first element type
      * @param <B> the second element type
      * @param <C> the third element type
      * @return a TriFunction that creates Tuple3 objects
-     * @see Tuple3#of(Object, Object, Object)
+     * @see Tuple#of(Object, Object, Object)
+     * @see Tuple3
      */
     @SuppressWarnings("rawtypes")
     public static <A, B, C> TriFunction<A, B, C, Tuple3<A, B, C>> tuple3() {
@@ -2434,7 +2399,7 @@ public final class Fn {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Fn.tuple4().apply("a",1,true,3.14);                        // returns Tuple4.of("a",1,true,3.14)
+     * Fn.tuple4().apply("a", 1, true, 3.14);                     // returns Tuple.of("a", 1, true, 3.14)
      * }</pre>
      *
      * @param <A> the first element type
@@ -2442,7 +2407,8 @@ public final class Fn {
      * @param <C> the third element type
      * @param <D> the fourth element type
      * @return a QuadFunction that creates Tuple4 objects
-     * @see Tuple4#of(Object, Object, Object, Object)
+     * @see Tuple#of(Object, Object, Object, Object)
+     * @see Tuple4
      */
     @SuppressWarnings("rawtypes")
     public static <A, B, C, D> QuadFunction<A, B, C, D, Tuple4<A, B, C, D>> tuple4() {
@@ -3519,8 +3485,8 @@ public final class Fn {
      * }</pre>
      *
      * @param <T> the type of the input to the predicate
-     * @param targetClass the class to test instance membership
-     * @return a Predicate that tests if objects are instances of clazz
+     * @param targetClass the class or interface to test instance membership against
+     * @return a Predicate that tests if objects are instances of {@code targetClass}
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}.
      * @see Class#isInstance(Object)
      */
@@ -3531,7 +3497,7 @@ public final class Fn {
     }
 
     /**
-     * Returns a Predicate that tests if a Class is a subtype of the specified class.
+     * Returns a Predicate that tests if a Class is assignable to the specified class or interface.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3545,8 +3511,8 @@ public final class Fn {
      * predicate throws a {@link NullPointerException} for a {@code null} input - that is what
      * {@link Class#isAssignableFrom(Class)} does with a {@code null} argument.</p>
      *
-     * @param targetClass the superclass to test against
-     * @return a Predicate that tests if classes are subtypes of clazz
+     * @param targetClass the superclass or superinterface to test against
+     * @return a Predicate that tests if classes are assignable to {@code targetClass} (including {@code targetClass} itself)
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}.
      * @see Class#isAssignableFrom(Class)
      * @see #instanceOf(Class)
@@ -4012,11 +3978,12 @@ public final class Fn {
      * @return a Predicate that returns {@code true} only if all predicates return true
      * @throws IllegalArgumentException if the collection is {@code null} or empty, or contains a {@code null} element.
      */
+    @SuppressWarnings("unchecked")
     public static <T> Predicate<T> and(final Collection<? extends java.util.function.Predicate<? super T>> c) throws IllegalArgumentException {
         N.checkArgNotEmpty(c, cs.c);
 
-        final List<? extends java.util.function.Predicate<? super T>> predicates = new ArrayList<>(c);
-
+        final java.util.function.Predicate<? super T>[] predicates = c.toArray(new java.util.function.Predicate[0]);
+        N.checkArgNotEmpty(predicates, cs.c);
         N.checkElementNotNull(predicates, cs.c);
 
         return t -> {
@@ -4106,11 +4073,12 @@ public final class Fn {
      * @return a BiPredicate that returns {@code true} only if all bi-predicates return true
      * @throws IllegalArgumentException if the list is {@code null} or empty, or contains a {@code null} element.
      */
+    @SuppressWarnings("unchecked")
     public static <T, U> BiPredicate<T, U> and(final List<? extends java.util.function.BiPredicate<? super T, ? super U>> c) throws IllegalArgumentException {
         N.checkArgNotEmpty(c, cs.c);
 
-        final List<? extends java.util.function.BiPredicate<? super T, ? super U>> predicates = new ArrayList<>(c);
-
+        final java.util.function.BiPredicate<? super T, ? super U>[] predicates = c.toArray(new java.util.function.BiPredicate[0]);
+        N.checkArgNotEmpty(predicates, cs.c);
         N.checkElementNotNull(predicates, cs.c);
 
         return (t, u) -> {
@@ -4237,11 +4205,12 @@ public final class Fn {
      * @return a Predicate that returns {@code true} if any predicate returns true
      * @throws IllegalArgumentException if the collection is {@code null} or empty, or contains a {@code null} element.
      */
+    @SuppressWarnings("unchecked")
     public static <T> Predicate<T> or(final Collection<? extends java.util.function.Predicate<? super T>> c) throws IllegalArgumentException {
         N.checkArgNotEmpty(c, cs.c);
 
-        final List<? extends java.util.function.Predicate<? super T>> predicates = new ArrayList<>(c);
-
+        final java.util.function.Predicate<? super T>[] predicates = c.toArray(new java.util.function.Predicate[0]);
+        N.checkArgNotEmpty(predicates, cs.c);
         N.checkElementNotNull(predicates, cs.c);
 
         return t -> {
@@ -4331,11 +4300,12 @@ public final class Fn {
      * @return a BiPredicate that returns {@code true} if any bi-predicate returns true
      * @throws IllegalArgumentException if the list is {@code null} or empty, or contains a {@code null} element.
      */
+    @SuppressWarnings("unchecked")
     public static <T, U> BiPredicate<T, U> or(final List<? extends java.util.function.BiPredicate<? super T, ? super U>> c) throws IllegalArgumentException {
         N.checkArgNotEmpty(c, cs.c);
 
-        final List<? extends java.util.function.BiPredicate<? super T, ? super U>> predicates = new ArrayList<>(c);
-
+        final java.util.function.BiPredicate<? super T, ? super U>[] predicates = c.toArray(new java.util.function.BiPredicate[0]);
+        N.checkArgNotEmpty(predicates, cs.c);
         N.checkElementNotNull(predicates, cs.c);
 
         return (t, u) -> {
@@ -5175,17 +5145,20 @@ public final class Fn {
     }
 
     /**
-     * Returns a Function that transposes a Map with Collection values into a List of Maps.
-     * Each output Map contains, for every key, the element at the same index in that key's
-     * collection: the first map holds the first elements of all collections, the second map
-     * holds the second elements, and so on.
+     * Returns a Function that transposes a Map with Collection values into a List of Maps
+     * via {@link Maps#transpose(Map)}.
+     *
+     * <p>The {@code i}-th output Map contains, for each key whose collection has more than {@code i}
+     * elements, that collection's {@code i}-th element; keys with shorter, {@code null}, or empty
+     * collections are omitted from later output maps. Applying the returned function to a {@code null}
+     * or empty map returns an empty {@code List}.</p>
      *
      * <p>This transformation is useful for converting columnar data (where each key maps to a collection
-     * of values) into row-based data (where each map represents a row with values from the same index).
+     * of values) into row-based data (where each map represents a row with values from the same index).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Map<String, List<Integer>> columnar = Map.of(
+     * Map<String, List<Integer>> columnar = N.asMap(
      *     "a", Arrays.asList(1, 2, 3),
      *     "b", Arrays.asList(4, 5, 6),
      *     "c", Arrays.asList(7, 8));
@@ -5196,7 +5169,7 @@ public final class Fn {
      *
      * @param <K> the key type
      * @param <V> the value type
-     * @return a Function that transposes Maps with Collection values
+     * @return a Function that transposes Maps with Collection values (returning an empty {@code List} for {@code null} or empty input)
      * @see Maps#transpose(Map)
      */
     @Beta
@@ -5415,11 +5388,13 @@ public final class Fn {
     }
 
     /**
-     * Returns a Function that creates Number objects from Strings.
-     * Returns {@code null} for {@code null} or empty strings. The type of Number returned depends on the string format.
+     * Returns a Function that creates Number objects from Strings via {@link Numbers#createNumber(String)}.
+     * Returns {@code null} for {@code null} or empty strings; a blank string (such as {@code " "}) or any other
+     * malformed numeric string makes the returned function throw {@link NumberFormatException}.
+     * The type of Number returned depends on the string format.
      *
      * <p>This method automatically detects the appropriate numeric type (Integer, Long, Float, Double, etc.)
-     * based on the string representation. It's useful when the numeric type is not known in advance.
+     * based on the string representation. It's useful when the numeric type is not known in advance.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5430,7 +5405,8 @@ public final class Fn {
      * // Result: [42 (Integer), 3.14 (Double), 1000000 (Long), 2.5 (Float)]
      * }</pre>
      *
-     * @return a Function that creates Number objects from string representations
+     * @return a Function that creates Number objects from string representations; its {@code apply} returns {@code null}
+     *         for {@code null} or empty strings and throws {@link NumberFormatException} for blank or malformed strings
      * @see Numbers#createNumber(String)
      * @see #parseInt()
      * @see #parseLong()
@@ -5589,48 +5565,24 @@ public final class Fn {
     private static final BinaryOperator<Comparable> MIN = (a, b) -> Comparators.NULL_LAST_COMPARATOR.compare(a, b) <= 0 ? a : b;
 
     @SuppressWarnings("rawtypes")
-    private static final BinaryOperator<Map.Entry<Comparable, Object>> MIN_BY_KEY = new BinaryOperator<>() {
-        private final Comparator<Comparable> cmp = Comparators.NULL_LAST_COMPARATOR;
-
-        @Override
-        public Entry<Comparable, Object> apply(final Entry<Comparable, Object> a, final Entry<Comparable, Object> b) {
-            return cmp.compare(a.getKey(), b.getKey()) <= 0 ? a : b;
-        }
-    };
+    private static final BinaryOperator<Map.Entry<Comparable, Object>> MIN_BY_KEY = (a,
+            b) -> Comparators.NULL_LAST_COMPARATOR.compare(a.getKey(), b.getKey()) <= 0 ? a : b;
 
     @SuppressWarnings("rawtypes")
-    private static final BinaryOperator<Map.Entry<Object, Comparable>> MIN_BY_VALUE = new BinaryOperator<>() {
-        private final Comparator<Comparable> cmp = Comparators.NULL_LAST_COMPARATOR;
-
-        @Override
-        public Entry<Object, Comparable> apply(final Entry<Object, Comparable> a, final Entry<Object, Comparable> b) {
-            return cmp.compare(a.getValue(), b.getValue()) <= 0 ? a : b;
-        }
-    };
+    private static final BinaryOperator<Map.Entry<Object, Comparable>> MIN_BY_VALUE = (a,
+            b) -> Comparators.NULL_LAST_COMPARATOR.compare(a.getValue(), b.getValue()) <= 0 ? a : b;
 
     /** The Constant MAX. */
     @SuppressWarnings("rawtypes")
     private static final BinaryOperator<Comparable> MAX = (a, b) -> Comparators.NULL_FIRST_COMPARATOR.compare(a, b) >= 0 ? a : b;
 
     @SuppressWarnings("rawtypes")
-    private static final BinaryOperator<Map.Entry<Comparable, Object>> MAX_BY_KEY = new BinaryOperator<>() {
-        private final Comparator<Comparable> cmp = Comparators.NULL_FIRST_COMPARATOR;
-
-        @Override
-        public Entry<Comparable, Object> apply(final Entry<Comparable, Object> a, final Entry<Comparable, Object> b) {
-            return cmp.compare(a.getKey(), b.getKey()) >= 0 ? a : b;
-        }
-    };
+    private static final BinaryOperator<Map.Entry<Comparable, Object>> MAX_BY_KEY = (a,
+            b) -> Comparators.NULL_FIRST_COMPARATOR.compare(a.getKey(), b.getKey()) >= 0 ? a : b;
 
     @SuppressWarnings("rawtypes")
-    private static final BinaryOperator<Map.Entry<Object, Comparable>> MAX_BY_VALUE = new BinaryOperator<>() {
-        private final Comparator<Comparable> cmp = Comparators.NULL_FIRST_COMPARATOR;
-
-        @Override
-        public Entry<Object, Comparable> apply(final Entry<Object, Comparable> a, final Entry<Object, Comparable> b) {
-            return cmp.compare(a.getValue(), b.getValue()) >= 0 ? a : b;
-        }
-    };
+    private static final BinaryOperator<Map.Entry<Object, Comparable>> MAX_BY_VALUE = (a,
+            b) -> Comparators.NULL_FIRST_COMPARATOR.compare(a.getValue(), b.getValue()) >= 0 ? a : b;
 
     private static final Function<Future<Object>, Object> FUTURE_GETTER = f -> {
         try {
@@ -5912,7 +5864,8 @@ public final class Fn {
      * Returns a stateful {@code Function}. Don't save or cache for reuse or use it in parallel stream.
      *
      * <p>The function wraps each element with its index, starting from 0.
-     * This is useful for tracking the position of elements during stream operations.
+     * After index {@link Long#MAX_VALUE}, every subsequent invocation throws {@link ArithmeticException}.
+     * This is useful for tracking the position of elements during stream operations.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5927,11 +5880,15 @@ public final class Fn {
     @Stateful
     public static <T> Function<T, Indexed<T>> indexed() {
         return new Function<>() {
-            private final MutableLong idx = new MutableLong(0);
+            private long idx = 0;
 
             @Override
             public Indexed<T> apply(final T t) {
-                return Indexed.of(t, idx.getAndIncrement());
+                if (idx < 0) {
+                    throw new ArithmeticException("Index exceeds Long.MAX_VALUE");
+                }
+
+                return Indexed.of(t, idx++);
             }
         };
     }
@@ -5957,13 +5914,10 @@ public final class Fn {
     @Beta
     @SequentialOnly
     @Stateful
-    @SuppressWarnings("unchecked")
     public static <T> Predicate<T> indexed(final IntObjPredicate<? super T> predicate) throws IllegalArgumentException {
         N.checkArgNotNull(predicate, cs.predicate);
 
-        // Safe: the predicate only consumes T values, so an IntObjPredicate<? super T> can stand in for an
-        // IntObjPredicate<T>; Predicates.indexed keeps its exact signature.
-        return Predicates.indexed((IntObjPredicate<T>) predicate);
+        return Predicates.indexed(predicate);
     }
 
     /**
@@ -6105,13 +6059,11 @@ public final class Fn {
      * @see #maxBy(java.util.function.Function)
      * @see #min(Comparator)
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> BinaryOperator<T> minBy(final java.util.function.Function<? super T, ? extends Comparable> keyExtractor) throws IllegalArgumentException {
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
 
-        final Comparator<? super T> comparator = Comparators.nullsLastBy(keyExtractor);
-
-        return (a, b) -> comparator.compare(a, b) <= 0 ? a : b;
+        return (a, b) -> Comparators.NULL_LAST_COMPARATOR.compare(keyExtractor.apply(a), keyExtractor.apply(b)) <= 0 ? a : b;
     }
 
     /**
@@ -6230,13 +6182,11 @@ public final class Fn {
      * @see #minBy(java.util.function.Function)
      * @see #max(Comparator)
      */
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> BinaryOperator<T> maxBy(final java.util.function.Function<? super T, ? extends Comparable> keyExtractor) throws IllegalArgumentException {
         N.checkArgNotNull(keyExtractor, cs.keyExtractor);
 
-        final Comparator<? super T> comparator = Comparators.nullsFirstBy(keyExtractor);
-
-        return (a, b) -> comparator.compare(a, b) >= 0 ? a : b;
+        return (a, b) -> Comparators.NULL_FIRST_COMPARATOR.compare(keyExtractor.apply(a), keyExtractor.apply(b)) >= 0 ? a : b;
     }
 
     /**
@@ -6431,9 +6381,17 @@ public final class Fn {
                 Thread.currentThread().interrupt();
                 return defaultValue;
             } catch (ExecutionException e) {
-                // A task that died with an Error (OOM, StackOverflowError, AssertionError, ...) is not an ordinary
-                // "failed" result: surface it the same way futureGet() does instead of hiding it behind defaultValue.
-                if (e.getCause() instanceof Error) {
+                // Unwrap nested ExecutionExceptions so an Error thrown by a chained/nested Future task is surfaced
+                // rather than hidden behind defaultValue, while task-thrown Exception wrappers (such as
+                // InvocationTargetException / UndeclaredThrowableException) still yield defaultValue.
+                Throwable cause = e.getCause();
+                int unwrapDepth = 0;
+
+                while (cause instanceof ExecutionException && cause.getCause() != null && unwrapDepth++ < 100) {
+                    cause = cause.getCause();
+                }
+
+                if (cause instanceof Error) {
                     throw ExceptionUtil.toRuntimeException(e, true);
                 }
 
@@ -6482,8 +6440,8 @@ public final class Fn {
      * @throws IllegalArgumentException if {@code supplier} is {@code null}.
      */
     @Beta
-    @SuppressWarnings("rawtypes")
-    public static <T> Supplier<T> from(final java.util.function.Supplier<T> supplier) throws IllegalArgumentException {
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public static <T> Supplier<T> from(final java.util.function.Supplier<? extends T> supplier) throws IllegalArgumentException {
         N.checkArgNotNull(supplier, cs.supplier);
 
         return supplier instanceof Supplier ? ((Supplier) supplier) : supplier::get;
@@ -6505,7 +6463,7 @@ public final class Fn {
      * @throws IllegalArgumentException if {@code function} is {@code null}.
      */
     @Beta
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <T> IntFunction<T> from(final java.util.function.IntFunction<? extends T> function) throws IllegalArgumentException {
         N.checkArgNotNull(function, cs.function);
 
@@ -6528,8 +6486,8 @@ public final class Fn {
      * @throws IllegalArgumentException if {@code predicate} is {@code null}.
      */
     @Beta
-    @SuppressWarnings("rawtypes")
-    public static <T> Predicate<T> from(final java.util.function.Predicate<T> predicate) throws IllegalArgumentException {
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public static <T> Predicate<T> from(final java.util.function.Predicate<? super T> predicate) throws IllegalArgumentException {
         N.checkArgNotNull(predicate, cs.predicate);
 
         return predicate instanceof Predicate ? ((Predicate) predicate) : predicate::test;
@@ -6552,8 +6510,8 @@ public final class Fn {
      * @throws IllegalArgumentException if {@code predicate} is {@code null}.
      */
     @Beta
-    @SuppressWarnings("rawtypes")
-    public static <T, U> BiPredicate<T, U> from(final java.util.function.BiPredicate<T, U> predicate) throws IllegalArgumentException {
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public static <T, U> BiPredicate<T, U> from(final java.util.function.BiPredicate<? super T, ? super U> predicate) throws IllegalArgumentException {
         N.checkArgNotNull(predicate, cs.predicate);
 
         return predicate instanceof BiPredicate ? ((BiPredicate) predicate) : predicate::test;
@@ -6575,8 +6533,8 @@ public final class Fn {
      * @throws IllegalArgumentException if {@code consumer} is {@code null}.
      */
     @Beta
-    @SuppressWarnings("rawtypes")
-    public static <T> Consumer<T> from(final java.util.function.Consumer<T> consumer) throws IllegalArgumentException {
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public static <T> Consumer<T> from(final java.util.function.Consumer<? super T> consumer) throws IllegalArgumentException {
         N.checkArgNotNull(consumer, cs.consumer);
 
         return consumer instanceof Consumer ? ((Consumer) consumer) : consumer::accept;
@@ -6599,8 +6557,8 @@ public final class Fn {
      * @throws IllegalArgumentException if {@code consumer} is {@code null}.
      */
     @Beta
-    @SuppressWarnings("rawtypes")
-    public static <T, U> BiConsumer<T, U> from(final java.util.function.BiConsumer<T, U> consumer) throws IllegalArgumentException {
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public static <T, U> BiConsumer<T, U> from(final java.util.function.BiConsumer<? super T, ? super U> consumer) throws IllegalArgumentException {
         N.checkArgNotNull(consumer, cs.consumer);
 
         return consumer instanceof BiConsumer ? ((BiConsumer) consumer) : consumer::accept;
@@ -6623,8 +6581,8 @@ public final class Fn {
      * @throws IllegalArgumentException if {@code function} is {@code null}.
      */
     @Beta
-    @SuppressWarnings("rawtypes")
-    public static <T, R> Function<T, R> from(final java.util.function.Function<T, ? extends R> function) throws IllegalArgumentException {
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public static <T, R> Function<T, R> from(final java.util.function.Function<? super T, ? extends R> function) throws IllegalArgumentException {
         N.checkArgNotNull(function, cs.function);
 
         return function instanceof Function ? ((Function) function) : function::apply;
@@ -6648,8 +6606,9 @@ public final class Fn {
      * @throws IllegalArgumentException if {@code function} is {@code null}.
      */
     @Beta
-    @SuppressWarnings("rawtypes")
-    public static <T, U, R> BiFunction<T, U, R> from(final java.util.function.BiFunction<T, U, ? extends R> function) throws IllegalArgumentException {
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public static <T, U, R> BiFunction<T, U, R> from(final java.util.function.BiFunction<? super T, ? super U, ? extends R> function)
+            throws IllegalArgumentException {
         N.checkArgNotNull(function, cs.function);
 
         return function instanceof BiFunction ? ((BiFunction) function) : function::apply;
@@ -6720,7 +6679,7 @@ public final class Fn {
      * @param supplier the supplier to return
      * @return the supplier unchanged
      * @throws IllegalArgumentException if {@code supplier} is {@code null}.
-     * @see #s(Object, Function)
+     * @see #s(Object, java.util.function.Function)
      * @see #ss(com.landawn.abacus.util.Throwables.Supplier)
      * @see #ss(Object, com.landawn.abacus.util.Throwables.Function)
      * @see Suppliers#of(Supplier)
@@ -6760,7 +6719,7 @@ public final class Fn {
      * @see IntFunctions#of(IntFunction)
      */
     @Beta
-    public static <A, T> Supplier<T> s(final A a, final Function<? super A, ? extends T> function) throws IllegalArgumentException {
+    public static <A, T> Supplier<T> s(final A a, final java.util.function.Function<? super A, ? extends T> function) throws IllegalArgumentException {
         N.checkArgNotNull(function, cs.function);
 
         return () -> function.apply(a);
@@ -6838,7 +6797,7 @@ public final class Fn {
      * @see #p(Predicate)
      */
     @Beta
-    public static <A, T> Predicate<T> p(final A a, final java.util.function.BiPredicate<A, T> biPredicate) throws IllegalArgumentException {
+    public static <A, T> Predicate<T> p(final A a, final java.util.function.BiPredicate<? super A, ? super T> biPredicate) throws IllegalArgumentException {
         N.checkArgNotNull(biPredicate, cs.biPredicate);
 
         return t -> biPredicate.test(a, t);
@@ -6872,7 +6831,8 @@ public final class Fn {
      * @throws IllegalArgumentException if {@code triPredicate} is {@code null}.
      */
     @Beta
-    public static <A, B, T> Predicate<T> p(final A a, final B b, final TriPredicate<A, B, T> triPredicate) throws IllegalArgumentException {
+    public static <A, B, T> Predicate<T> p(final A a, final B b, final TriPredicate<? super A, ? super B, ? super T> triPredicate)
+            throws IllegalArgumentException {
         N.checkArgNotNull(triPredicate, cs.triPredicate);
 
         return t -> triPredicate.test(a, b, t);
@@ -6937,7 +6897,7 @@ public final class Fn {
      * @see #p(Object, java.util.function.BiPredicate)
      */
     @Beta
-    public static <A, T, U> BiPredicate<T, U> p(final A a, final TriPredicate<A, T, U> triPredicate) throws IllegalArgumentException {
+    public static <A, T, U> BiPredicate<T, U> p(final A a, final TriPredicate<? super A, ? super T, ? super U> triPredicate) throws IllegalArgumentException {
         N.checkArgNotNull(triPredicate, cs.triPredicate);
 
         return (t, u) -> triPredicate.test(a, t, u);
@@ -7033,7 +6993,7 @@ public final class Fn {
      * @see #p(Object, java.util.function.BiPredicate)
      */
     @Beta
-    public static <A, T> Consumer<T> c(final A a, final java.util.function.BiConsumer<A, T> biConsumer) throws IllegalArgumentException {
+    public static <A, T> Consumer<T> c(final A a, final java.util.function.BiConsumer<? super A, ? super T> biConsumer) throws IllegalArgumentException {
         N.checkArgNotNull(biConsumer, cs.biConsumer);
 
         return t -> biConsumer.accept(a, t);
@@ -7067,7 +7027,8 @@ public final class Fn {
      * @throws IllegalArgumentException if {@code triConsumer} is {@code null}.
      */
     @Beta
-    public static <A, B, T> Consumer<T> c(final A a, final B b, final TriConsumer<A, B, T> triConsumer) throws IllegalArgumentException {
+    public static <A, B, T> Consumer<T> c(final A a, final B b, final TriConsumer<? super A, ? super B, ? super T> triConsumer)
+            throws IllegalArgumentException {
         N.checkArgNotNull(triConsumer, cs.triConsumer);
 
         return t -> triConsumer.accept(a, b, t);
@@ -7128,7 +7089,7 @@ public final class Fn {
      * @see #c(TriConsumer)
      */
     @Beta
-    public static <A, T, U> BiConsumer<T, U> c(final A a, final TriConsumer<A, T, U> triConsumer) throws IllegalArgumentException {
+    public static <A, T, U> BiConsumer<T, U> c(final A a, final TriConsumer<? super A, ? super T, ? super U> triConsumer) throws IllegalArgumentException {
         N.checkArgNotNull(triConsumer, cs.triConsumer);
 
         return (t, u) -> triConsumer.accept(a, t, u);
@@ -7212,7 +7173,8 @@ public final class Fn {
      * @see #f(Object, Object, TriFunction)
      */
     @Beta
-    public static <A, T, R> Function<T, R> f(final A a, final java.util.function.BiFunction<A, T, R> biFunction) throws IllegalArgumentException {
+    public static <A, T, R> Function<T, R> f(final A a, final java.util.function.BiFunction<? super A, ? super T, ? extends R> biFunction)
+            throws IllegalArgumentException {
         N.checkArgNotNull(biFunction, cs.biFunction);
 
         return t -> biFunction.apply(a, t);
@@ -7243,7 +7205,8 @@ public final class Fn {
      * @see #f(Object, java.util.function.BiFunction)
      */
     @Beta
-    public static <A, B, T, R> Function<T, R> f(final A a, final B b, final TriFunction<A, B, T, R> triFunction) throws IllegalArgumentException {
+    public static <A, B, T, R> Function<T, R> f(final A a, final B b, final TriFunction<? super A, ? super B, ? super T, ? extends R> triFunction)
+            throws IllegalArgumentException {
         N.checkArgNotNull(triFunction, cs.triFunction);
 
         return t -> triFunction.apply(a, b, t);
@@ -7301,7 +7264,8 @@ public final class Fn {
      * @see #f(TriFunction)
      */
     @Beta
-    public static <A, T, U, R> BiFunction<T, U, R> f(final A a, final TriFunction<A, T, U, R> triFunction) throws IllegalArgumentException {
+    public static <A, T, U, R> BiFunction<T, U, R> f(final A a, final TriFunction<? super A, ? super T, ? super U, ? extends R> triFunction)
+            throws IllegalArgumentException {
         N.checkArgNotNull(triFunction, cs.triFunction);
 
         return (t, u) -> triFunction.apply(a, t, u);
@@ -9556,11 +9520,13 @@ public final class Fn {
     @Stateful
     public static <T> BiFunction<T, T, MergeResult> alternate() {
         return new BiFunction<>() {
-            private final MutableBoolean flag = MutableBoolean.of(true);
+            private boolean nextIsFirst = true;
 
             @Override
             public MergeResult apply(final T t, final T u) {
-                return flag.getAndNegate() ? MergeResult.TAKE_FIRST : MergeResult.TAKE_SECOND;
+                final boolean takeFirst = nextIsFirst;
+                nextIsFirst = !takeFirst;
+                return takeFirst ? MergeResult.TAKE_FIRST : MergeResult.TAKE_SECOND;
             }
         };
     }
@@ -9824,12 +9790,22 @@ public final class Fn {
     public static final class Pairs {
 
         /** The Constant PAIR_TO_LIST. */
-        @SuppressWarnings("rawtypes")
-        private static final Function<Pair, List> PAIR_TO_LIST = t -> N.toList(t.left(), t.right());
+        @SuppressWarnings({ "rawtypes", "unchecked" })
+        private static final Function<Pair, List> PAIR_TO_LIST = t -> {
+            final List result = new ArrayList<>(2);
+            result.add(t.left());
+            result.add(t.right());
+            return result;
+        };
 
         /** The Constant PAIR_TO_SET. */
-        @SuppressWarnings("rawtypes")
-        private static final Function<Pair, Set> PAIR_TO_SET = t -> N.toSet(t.left(), t.right());
+        @SuppressWarnings({ "rawtypes", "unchecked" })
+        private static final Function<Pair, Set> PAIR_TO_SET = t -> {
+            final Set result = N.newHashSet(2);
+            result.add(t.left());
+            result.add(t.right());
+            return result;
+        };
 
         private Pairs() {
         }
@@ -9877,12 +9853,24 @@ public final class Fn {
     public static final class Triples {
 
         /** The Constant TRIPLE_TO_LIST. */
-        @SuppressWarnings("rawtypes")
-        private static final Function<Triple, List> TRIPLE_TO_LIST = t -> N.toList(t.left(), t.middle(), t.right());
+        @SuppressWarnings({ "rawtypes", "unchecked" })
+        private static final Function<Triple, List> TRIPLE_TO_LIST = t -> {
+            final List result = new ArrayList<>(3);
+            result.add(t.left());
+            result.add(t.middle());
+            result.add(t.right());
+            return result;
+        };
 
         /** The Constant TRIPLE_TO_SET. */
-        @SuppressWarnings("rawtypes")
-        private static final Function<Triple, Set> TRIPLE_TO_SET = t -> N.toSet(t.left(), t.middle(), t.right());
+        @SuppressWarnings({ "rawtypes", "unchecked" })
+        private static final Function<Triple, Set> TRIPLE_TO_SET = t -> {
+            final Set result = N.newHashSet(3);
+            result.add(t.left());
+            result.add(t.middle());
+            result.add(t.right());
+            return result;
+        };
 
         private Triples() {
         }
@@ -9941,11 +9929,12 @@ public final class Fn {
 
         /**
          * Returns a Function that creates a copy of a DisposableArray's underlying array.
-         * The returned function calls DisposableArray.copy() to create a defensive copy.
+         * The returned function calls {@link DisposableArray#copy()} to create a defensive copy.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
-         * Disposables.cloneArray().apply(disposableArray);           // returns cloned array
+         * Function<DisposableArray<String>, String[]> cloner = Disposables.cloneArray();
+         * String[] copy = cloner.apply(disposableArray);             // returns cloned array
          * }</pre>
          *
          * @param <T> the component type of the array
@@ -9959,7 +9948,7 @@ public final class Fn {
 
         /**
          * Returns a Function that converts a DisposableArray to its string representation.
-         * The returned function calls DisposableArray.toString() for the conversion.
+         * The returned function calls {@link DisposableArray#toString()} for the conversion.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -9970,13 +9959,14 @@ public final class Fn {
          * @return a Function that converts a DisposableArray to String
          */
         @SuppressWarnings("rawtypes")
-        public static <A extends DisposableArray> Function<A, String> toStr() {
+        public static <A extends DisposableArray<?>> Function<A, String> toStr() {
             return (Function) TO_STRING;
         }
 
         /**
          * Returns a Function that joins the elements of a DisposableArray with the specified delimiter.
-         * The returned function calls DisposableArray.join(delimiter) for the concatenation.
+         * The returned function calls {@link DisposableArray#join(String)} for the concatenation;
+         * a {@code null} delimiter is treated as an empty string {@code ""}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -9984,11 +9974,10 @@ public final class Fn {
          * }</pre>
          *
          * @param <A> the type of DisposableArray
-         * @param delimiter the delimiter to be used between each element
+         * @param delimiter the delimiter to be used between each element (if {@code null}, treated as {@code ""})
          * @return a Function that joins the DisposableArray elements with the delimiter
          */
-        @SuppressWarnings("rawtypes")
-        public static <A extends DisposableArray> Function<A, String> join(final String delimiter) {
+        public static <A extends DisposableArray<?>> Function<A, String> join(final String delimiter) {
             return t -> t.join(delimiter);
         }
     }
@@ -10269,11 +10258,13 @@ public final class Fn {
         @Stateful
         public static CharBiFunction<MergeResult> alternate() {
             return new CharBiFunction<>() {
-                private final MutableBoolean flag = MutableBoolean.of(true);
+                private boolean nextIsFirst = true;
 
                 @Override
                 public MergeResult apply(final char t, final char u) {
-                    return flag.getAndNegate() ? MergeResult.TAKE_FIRST : MergeResult.TAKE_SECOND;
+                    final boolean takeFirst = nextIsFirst;
+                    nextIsFirst = !takeFirst;
+                    return takeFirst ? MergeResult.TAKE_FIRST : MergeResult.TAKE_SECOND;
                 }
             };
         }
@@ -10616,11 +10607,13 @@ public final class Fn {
         @Stateful
         public static ByteBiFunction<MergeResult> alternate() {
             return new ByteBiFunction<>() {
-                private final MutableBoolean flag = MutableBoolean.of(true);
+                private boolean nextIsFirst = true;
 
                 @Override
                 public MergeResult apply(final byte t, final byte u) {
-                    return flag.getAndNegate() ? MergeResult.TAKE_FIRST : MergeResult.TAKE_SECOND;
+                    final boolean takeFirst = nextIsFirst;
+                    nextIsFirst = !takeFirst;
+                    return takeFirst ? MergeResult.TAKE_FIRST : MergeResult.TAKE_SECOND;
                 }
             };
         }
@@ -10965,11 +10958,13 @@ public final class Fn {
         @Stateful
         public static ShortBiFunction<MergeResult> alternate() {
             return new ShortBiFunction<>() {
-                private final MutableBoolean flag = MutableBoolean.of(true);
+                private boolean nextIsFirst = true;
 
                 @Override
                 public MergeResult apply(final short t, final short u) {
-                    return flag.getAndNegate() ? MergeResult.TAKE_FIRST : MergeResult.TAKE_SECOND;
+                    final boolean takeFirst = nextIsFirst;
+                    nextIsFirst = !takeFirst;
+                    return takeFirst ? MergeResult.TAKE_FIRST : MergeResult.TAKE_SECOND;
                 }
             };
         }
@@ -11315,11 +11310,13 @@ public final class Fn {
         @Stateful
         public static IntBiFunction<MergeResult> alternate() {
             return new IntBiFunction<>() {
-                private final MutableBoolean flag = MutableBoolean.of(true);
+                private boolean nextIsFirst = true;
 
                 @Override
                 public MergeResult apply(final int t, final int u) {
-                    return flag.getAndNegate() ? MergeResult.TAKE_FIRST : MergeResult.TAKE_SECOND;
+                    final boolean takeFirst = nextIsFirst;
+                    nextIsFirst = !takeFirst;
+                    return takeFirst ? MergeResult.TAKE_FIRST : MergeResult.TAKE_SECOND;
                 }
             };
         }
@@ -11663,11 +11660,13 @@ public final class Fn {
         @Stateful
         public static LongBiFunction<MergeResult> alternate() {
             return new LongBiFunction<>() {
-                private final MutableBoolean flag = MutableBoolean.of(true);
+                private boolean nextIsFirst = true;
 
                 @Override
                 public MergeResult apply(final long t, final long u) {
-                    return flag.getAndNegate() ? MergeResult.TAKE_FIRST : MergeResult.TAKE_SECOND;
+                    final boolean takeFirst = nextIsFirst;
+                    nextIsFirst = !takeFirst;
+                    return takeFirst ? MergeResult.TAKE_FIRST : MergeResult.TAKE_SECOND;
                 }
             };
         }
@@ -11696,22 +11695,22 @@ public final class Fn {
      * Utility class for FloatPredicate/Function/Consumer operations.
      * This class provides common float predicates, functions, and binary operators.
      *
-     * <p><b>How {@code NaN} and {@code -0.0} are treated</b> &mdash; this class deliberately mixes three
+     * <p><b>How {@code NaN} and {@code -0.0f} are treated</b> &mdash; this class deliberately mixes three
      * conventional policies, so two spellings of what looks like the same test can disagree:</p>
      * <ul>
      *   <li>{@link #positive()} and {@link #notNegative()} use the primitive {@code >} / {@code >=} operators:
-     *       every comparison against {@code NaN} is {@code false}, and {@code -0.0} counts as not negative.</li>
+     *       every comparison against {@code NaN} is {@code false}, and {@code -0.0f} counts as not negative.</li>
      *   <li>{@link #equal()}, {@link #notEqual()}, {@link #greaterThan()}, {@link #greaterThanOrEqual()},
      *       {@link #lessThan()} and {@link #lessThanOrEqual()} use {@code N.compare} / {@code N.equals}, that is
      *       the {@link Float#compare(float, float)} total order: {@code NaN} sorts above every other value and equals
-     *       itself, and {@code -0.0} sorts strictly below {@code 0.0}.</li>
+     *       itself, and {@code -0.0f} sorts strictly below {@code 0.0f}.</li>
      *   <li>{@link FloatBinaryOperators#MIN} and {@link FloatBinaryOperators#MAX} use {@link Math} {@code min}/{@code max},
-     *       which propagate {@code NaN} and also distinguish {@code -0.0} from {@code 0.0}.</li>
+     *       which propagate {@code NaN} and also distinguish {@code -0.0f} from {@code 0.0f}.</li>
      * </ul>
-     * <p>Concretely: {@code FF.positive().test(NaN)} is {@code false} while {@code FF.greaterThan().test(NaN, 0)}
-     * is {@code true}, and {@code FF.notNegative().test(-0.0)} is {@code true} while
-     * {@code FF.greaterThanOrEqual().test(-0.0, 0.0)} is {@code false}. Pick the family whose ordering you need
-     * rather than assuming they agree.</p>
+     * <p>Concretely: {@code FF.positive().test(Float.NaN)} is {@code false} while
+     * {@code FF.greaterThan().test(Float.NaN, 0.0f)} is {@code true}, and {@code FF.notNegative().test(-0.0f)} is
+     * {@code true} while {@code FF.greaterThanOrEqual().test(-0.0f, 0.0f)} is {@code false}. Pick the family whose
+     * ordering you need rather than assuming they agree.</p>
      */
     public static final class FF {
 
@@ -11765,8 +11764,8 @@ public final class Fn {
 
         /**
          * Returns a FloatPredicate that tests if a float value is not negative (greater than or equal to zero).
-         * Uses the primitive {@code >=} operator, returning {@code true} for {@code -0.0} and {@code false} for unordered {@code NaN}, unlike
-         * {@link #greaterThanOrEqual()}, which orders {@code -0.0} strictly below {@code 0.0}.
+         * Uses the primitive {@code >=} operator, returning {@code true} for {@code -0.0f} and {@code false} for unordered {@code NaN}, unlike
+         * {@link #greaterThanOrEqual()}, which orders {@code -0.0f} strictly below {@code 0.0f}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -11784,7 +11783,7 @@ public final class Fn {
         /**
          * Returns a FloatBiPredicate that tests if two float values are equal.
          * Uses {@code N.equals}, that is the {@link Float#compare(float, float)} total order: {@code NaN} equals itself and
-         * {@code 0.0} does <i>not</i> equal {@code -0.0}.
+         * {@code 0.0f} does <i>not</i> equal {@code -0.0f}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -11802,7 +11801,7 @@ public final class Fn {
         /**
          * Returns a FloatBiPredicate that tests if two float values are not equal.
          * Uses {@code N.compare}, that is the {@link Float#compare(float, float)} total order: {@code NaN} sorts above
-         * every other value and {@code -0.0} sorts strictly below {@code 0.0}.
+         * every other value and {@code -0.0f} sorts strictly below {@code 0.0f}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -11820,7 +11819,7 @@ public final class Fn {
         /**
          * Returns a FloatBiPredicate that tests if the first float is greater than the second.
          * Uses {@code N.compare}, that is the {@link Float#compare(float, float)} total order: {@code NaN} sorts above
-         * every other value and {@code -0.0} sorts strictly below {@code 0.0}.
+         * every other value and {@code -0.0f} sorts strictly below {@code 0.0f}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -11838,7 +11837,7 @@ public final class Fn {
         /**
          * Returns a FloatBiPredicate that tests if the first float is greater than or equal to the second.
          * Uses {@code N.compare}, that is the {@link Float#compare(float, float)} total order: {@code NaN} sorts above
-         * every other value and {@code -0.0} sorts strictly below {@code 0.0}.
+         * every other value and {@code -0.0f} sorts strictly below {@code 0.0f}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -11856,7 +11855,7 @@ public final class Fn {
         /**
          * Returns a FloatBiPredicate that tests if the first float is less than the second.
          * Uses {@code N.compare}, that is the {@link Float#compare(float, float)} total order: {@code NaN} sorts above
-         * every other value and {@code -0.0} sorts strictly below {@code 0.0}.
+         * every other value and {@code -0.0f} sorts strictly below {@code 0.0f}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -11874,7 +11873,7 @@ public final class Fn {
         /**
          * Returns a FloatBiPredicate that tests if the first float is less than or equal to the second.
          * Uses {@code N.compare}, that is the {@link Float#compare(float, float)} total order: {@code NaN} sorts above
-         * every other value and {@code -0.0} sorts strictly below {@code 0.0}.
+         * every other value and {@code -0.0f} sorts strictly below {@code 0.0f}.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -12043,11 +12042,13 @@ public final class Fn {
         @Stateful
         public static FloatBiFunction<MergeResult> alternate() {
             return new FloatBiFunction<>() {
-                private final MutableBoolean flag = MutableBoolean.of(true);
+                private boolean nextIsFirst = true;
 
                 @Override
                 public MergeResult apply(final float t, final float u) {
-                    return flag.getAndNegate() ? MergeResult.TAKE_FIRST : MergeResult.TAKE_SECOND;
+                    final boolean takeFirst = nextIsFirst;
+                    nextIsFirst = !takeFirst;
+                    return takeFirst ? MergeResult.TAKE_FIRST : MergeResult.TAKE_SECOND;
                 }
             };
         }
@@ -12394,9 +12395,10 @@ public final class Fn {
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
-         * FB.average().apply(new byte[]{1,2,3});  // returns 2.0
-         * FI.average().apply(new int[]{1,2});     // returns 1.5
-         * FD.average().apply(new double[]{});     // returns 0.0
+         * FD.average().apply(new double[]{1,2,3});  // returns 2.0
+         * FB.average().apply(new byte[]{1,2,3});    // returns 2.0
+         * FI.average().apply(new int[]{1,2});       // returns 1.5
+         * FD.average().apply(new double[]{});       // returns 0.0
          * }</pre>
          *
          * @return a Function that returns the average of double array elements
@@ -12422,11 +12424,13 @@ public final class Fn {
         @Stateful
         public static DoubleBiFunction<MergeResult> alternate() {
             return new DoubleBiFunction<>() {
-                private final MutableBoolean flag = MutableBoolean.of(true);
+                private boolean nextIsFirst = true;
 
                 @Override
                 public MergeResult apply(final double t, final double u) {
-                    return flag.getAndNegate() ? MergeResult.TAKE_FIRST : MergeResult.TAKE_SECOND;
+                    final boolean takeFirst = nextIsFirst;
+                    nextIsFirst = !takeFirst;
+                    return takeFirst ? MergeResult.TAKE_FIRST : MergeResult.TAKE_SECOND;
                 }
             };
         }

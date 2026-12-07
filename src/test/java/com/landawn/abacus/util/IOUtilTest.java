@@ -24,8 +24,11 @@ import java.io.Reader;
 import java.io.StringReader;
 import java.io.StringWriter;
 import java.io.Writer;
+import java.nio.ByteBuffer;
 import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.channels.ReadableByteChannel;
+import java.nio.channels.WritableByteChannel;
 import java.nio.charset.Charset;
 import java.nio.charset.CharsetDecoder;
 import java.nio.charset.CharsetEncoder;
@@ -3805,5 +3808,1108 @@ public class IOUtilTest extends IOUtilTestSupport {
     public void testCheckFileExistsRejectsDirectory() {
         final File dir = tempDir.toFile();
         assertThrows(IllegalArgumentException.class, () -> IOUtil.checkFileExists(dir, false, "file"));
+    }
+
+    @Test
+    public void testReadAllBytesOfOpenedFile_UnderReportedLengthAndZeroMaxLengthShortCircuits() throws Exception {
+        final File backing = Files.write(tempDir.resolve("growing.bin"), "abcdefg".getBytes(StandardCharsets.UTF_8)).toFile();
+        final File underReporting = new File(backing.getPath()) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public long length() {
+                return 3L;
+            }
+        };
+        assertArrayEquals("abcdefg".getBytes(StandardCharsets.UTF_8), IOUtil.readAllBytes(underReporting));
+
+        final InputStream untouched = new InputStream() {
+            @Override
+            public int read() {
+                throw new AssertionError("InputStream must not be read when maxLength/count is 0");
+            }
+
+            @Override
+            public int read(final byte[] b, final int off, final int len) {
+                throw new AssertionError("InputStream must not be read when maxLength/count is 0");
+            }
+        };
+        assertEquals(0, IOUtil.readChars(untouched, StandardCharsets.UTF_8, 50L, 0).length);
+        assertEquals("", IOUtil.readToString(untouched, StandardCharsets.UTF_8, 50L, 0));
+        assertTrue(IOUtil.readLines(untouched, StandardCharsets.UTF_8, 50, 0).isEmpty());
+
+        final char[] buf = new char[4];
+        assertEquals(0, IOUtil.read(backing, StandardCharsets.UTF_8, buf, 0, 0));
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.read(tempDir.toFile(), StandardCharsets.UTF_8, buf, 0, 0));
+        assertThrows(IOException.class, () -> IOUtil.read(tempDir.resolve("absent.txt").toFile(), StandardCharsets.UTF_8, buf, 0, 0));
+    }
+
+    @Test
+    public void testExactLineReader_SkipLineAndTrailingCrAtEofWithoutReset() throws IOException {
+        final String content = "l0\nl1\r\nl2\r";
+
+        final Reader strictMarkReader = new Reader() {
+            private int pos;
+            private int markPos = -1;
+
+            @Override
+            public int read(final char[] cbuf, final int off, final int len) {
+                if (len == 0) {
+                    return 0;
+                }
+                if (pos >= content.length()) {
+                    return -1;
+                }
+                cbuf[off] = content.charAt(pos++);
+                return 1;
+            }
+
+            @Override
+            public boolean markSupported() {
+                return true;
+            }
+
+            @Override
+            public void mark(final int readAheadLimit) {
+                markPos = pos;
+            }
+
+            @Override
+            public void reset() throws IOException {
+                if (pos >= content.length()) {
+                    throw new IOException("reset() must not be called at EOF");
+                }
+                pos = markPos;
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        assertEquals(Arrays.asList("l1", "l2"), IOUtil.readLines(strictMarkReader, 1, 5));
+
+        final Reader unbufferedReader = new Reader() {
+            private final String text = "a\r\nb\rc\n\nd";
+            private int pos;
+
+            @Override
+            public int read(final char[] cbuf, final int off, final int len) {
+                if (len == 0) {
+                    return 0;
+                }
+                if (pos >= text.length()) {
+                    return -1;
+                }
+                cbuf[off] = text.charAt(pos++);
+                return 1;
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        assertEquals(Arrays.asList("b", "c", ""), IOUtil.readLines(unbufferedReader, 1, 3));
+        final char[] rest = new char[4];
+        assertEquals(1, unbufferedReader.read(rest, 0, 4));
+        assertEquals('d', rest[0]);
+
+        assertEquals("l2", IOUtil.readLine(new StringReader(content), 2));
+        assertNull(IOUtil.readLine(new StringReader(content), 5));
+    }
+
+    @Test
+    public void testWriteCharSequence_EmptyWritesNothingAndDoesNotCallAppend() throws IOException {
+        final java.util.concurrent.atomic.AtomicInteger streamFlushes = new java.util.concurrent.atomic.AtomicInteger();
+        final ByteArrayOutputStream baos = new ByteArrayOutputStream() {
+            @Override
+            public void flush() {
+                streamFlushes.incrementAndGet();
+            }
+        };
+
+        IOUtil.write("", StandardCharsets.UTF_16, baos, false);
+        assertEquals(0, baos.size(), "Empty CharSequence with UTF-16 must write no bytes");
+        assertEquals(0, streamFlushes.get());
+
+        IOUtil.write("", StandardCharsets.UTF_16, baos, true);
+        assertEquals(0, baos.size());
+        assertEquals(1, streamFlushes.get());
+
+        IOUtil.write((CharSequence) null, StandardCharsets.UTF_8, baos, false);
+        assertEquals("null", baos.toString(StandardCharsets.UTF_8));
+
+        if (Charset.isSupported("ISO-2022-CN")) {
+            final Charset decodeOnly = Charset.forName("ISO-2022-CN");
+            if (!decodeOnly.canEncode()) {
+                assertThrows(UnsupportedOperationException.class, () -> IOUtil.write("", decodeOnly, new ByteArrayOutputStream(), false));
+            }
+        }
+
+        final java.util.concurrent.atomic.AtomicInteger writerFlushes = new java.util.concurrent.atomic.AtomicInteger();
+        final Writer strictEmptyWriter = new Writer() {
+            @Override
+            public void write(final char[] cbuf, final int off, final int len) {
+                throw new AssertionError("write() must not be called for empty CharSequence");
+            }
+
+            @Override
+            public Writer append(final CharSequence csq) {
+                throw new AssertionError("append() must not be called for empty CharSequence");
+            }
+
+            @Override
+            public void flush() {
+                writerFlushes.incrementAndGet();
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        IOUtil.write("", strictEmptyWriter, false);
+        assertEquals(0, writerFlushes.get());
+        IOUtil.write("", strictEmptyWriter, true);
+        assertEquals(1, writerFlushes.get());
+
+        final StringWriter sw = new StringWriter();
+        IOUtil.write((CharSequence) null, sw, false);
+        assertEquals("null", sw.toString());
+
+        final File utf16File = tempDir.resolve("empty-utf16.txt").toFile();
+        IOUtil.write("", StandardCharsets.UTF_16, utf16File);
+        assertEquals(0L, utf16File.length());
+        IOUtil.append("", StandardCharsets.UTF_16, utf16File);
+        assertEquals(0L, utf16File.length());
+    }
+
+    @Test
+    public void testAppendLines_IteratorRejectsDirectoryAndDotSegmentBeforePolling() {
+        final Iterator<String> failingIterator = new Iterator<>() {
+            @Override
+            public boolean hasNext() {
+                throw new AssertionError("Iterator must not be polled when targetFile is invalid");
+            }
+
+            @Override
+            public String next() {
+                throw new NoSuchElementException();
+            }
+        };
+
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.appendLines(failingIterator, StandardCharsets.UTF_8, tempDir.toFile()));
+
+        final File dotSegmentTarget = new File(tempDir.toFile(), "uncreated-dir/.");
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.appendLines(failingIterator, StandardCharsets.UTF_8, dotSegmentTarget));
+        assertFalse(new File(tempDir.toFile(), "uncreated-dir").exists());
+    }
+
+    @Test
+    public void testTransfer_RejectsSameChannelInstance() throws IOException {
+        final Path file = Files.write(tempDir.resolve("self-transfer.bin"), "hello".getBytes(StandardCharsets.UTF_8));
+
+        try (FileChannel ch = FileChannel.open(file, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+            assertThrows(IllegalArgumentException.class, () -> IOUtil.transfer(ch, ch));
+            assertEquals(0L, ch.position());
+        }
+
+        assertEquals("hello", Files.readString(file));
+    }
+
+    @Test
+    public void testTransfer_AcceptsSameNonSeekableDuplexChannelInstance() throws IOException {
+        final byte[] data = new byte[20000];
+
+        for (int i = 0; i < data.length; i++) {
+            data[i] = (byte) (i * 31 + 7);
+        }
+
+        final DuplexEchoChannel channel = new DuplexEchoChannel(data);
+
+        assertEquals(data.length, IOUtil.transfer(channel, channel));
+        assertArrayEquals(data, channel.sink.toByteArray());
+    }
+
+    /** Non-seekable duplex test double: reads come from a fixed byte source, writes go to a separate sink. */
+    private static final class DuplexEchoChannel implements ReadableByteChannel, WritableByteChannel {
+        private final ByteBuffer source;
+        private final ByteArrayOutputStream sink = new ByteArrayOutputStream();
+        private boolean open = true;
+
+        DuplexEchoChannel(final byte[] data) {
+            source = ByteBuffer.wrap(data);
+        }
+
+        @Override
+        public int read(final ByteBuffer dst) {
+            if (!source.hasRemaining()) {
+                return -1;
+            }
+
+            final int count = Math.min(dst.remaining(), source.remaining());
+            final ByteBuffer slice = source.slice();
+            slice.limit(count);
+            dst.put(slice);
+            source.position(source.position() + count);
+            return count;
+        }
+
+        @Override
+        public int write(final ByteBuffer src) {
+            final int count = src.remaining();
+            final byte[] bytes = new byte[count];
+            src.get(bytes);
+            sink.write(bytes, 0, count);
+            return count;
+        }
+
+        @Override
+        public boolean isOpen() {
+            return open;
+        }
+
+        @Override
+        public void close() {
+            open = false;
+        }
+    }
+
+    @Test
+    public void testMap_RejectsDotSegmentOnMissingDirectoryInTwoArgOverload() {
+        final File missingDot = new File(tempDir.toFile(), "missing-parent/.");
+        final File missingDotDot = new File(tempDir.toFile(), "missing-parent/..");
+
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.map(missingDot));
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.map(missingDotDot, FileChannel.MapMode.READ_WRITE));
+        assertFalse(new File(tempDir.toFile(), "missing-parent").exists());
+    }
+
+    @Test
+    public void testSimplifyPath_ExtendedUncWithDotAfterQuestionMarkPreservesRoot() {
+        assertEquals("//?/UNC/host/share/x", IOUtil.simplifyPath("//?/./UNC/host/share/../../x"));
+        assertEquals("//?/UNC/host/share", IOUtil.simplifyPath("\\\\?\\.\\UNC\\host\\share\\..\\.."));
+        assertEquals("//./UNC/x", IOUtil.simplifyPath("//./UNC/../x"));
+        assertEquals("//./UNC/x", IOUtil.simplifyPath("//./UNC/host/share/../../x"));
+    }
+
+    @Test
+    public void testCloseSuppressing_AttachesErrorAndRestoresInterruptStatus() throws Exception {
+        final java.lang.reflect.Method closeSuppressing = IOUtil.class.getDeclaredMethod("closeSuppressing", AutoCloseable.class, Throwable.class);
+        closeSuppressing.setAccessible(true);
+
+        final IOException primary1 = new IOException("primary");
+        final AssertionError cleanupError = new AssertionError("cleanup error");
+        closeSuppressing.invoke(null, (AutoCloseable) () -> {
+            throw cleanupError;
+        }, primary1);
+        assertEquals(1, primary1.getSuppressed().length);
+        assertSame(cleanupError, primary1.getSuppressed()[0]);
+
+        final IOException primary2 = new IOException("primary2");
+        final InterruptedException interrupted = new InterruptedException("close interrupted");
+        try {
+            Thread.interrupted();
+            closeSuppressing.invoke(null, (AutoCloseable) () -> {
+                throw interrupted;
+            }, primary2);
+            assertTrue(Thread.interrupted(), "Interrupt status must be restored when close() throws InterruptedException");
+            assertEquals(1, primary2.getSuppressed().length);
+            assertSame(interrupted, primary2.getSuppressed()[0]);
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    public void testCopyFile_NoFollowLinksDistinctSymlinksDanglingAndDirLinks() throws IOException {
+        final Path realFile = Files.writeString(tempDir.resolve("real.txt"), "payload");
+        final Path link1 = tempDir.resolve("link1.txt");
+        assumeTrue(trySymlink(link1, realFile), SYMLINK_UNSUPPORTED);
+
+        final Path link2 = tempDir.resolve("link2.txt");
+        Files.createSymbolicLink(link2, realFile);
+
+        IOUtil.copyFile(link1.toFile(), link2.toFile(), false, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        assertTrue(Files.isSymbolicLink(link2));
+        assertEquals(realFile, Files.readSymbolicLink(link2));
+
+        final Path dangling1 = tempDir.resolve("dangling1");
+        final Path dangling2 = tempDir.resolve("dangling2");
+        Files.createSymbolicLink(dangling1, Path.of("sub/../absent-target"));
+        Files.createSymbolicLink(dangling2, Path.of("absent-target"));
+        IOUtil.copyFile(dangling1.toFile(), dangling2.toFile(), false, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        assertEquals(Files.readSymbolicLink(dangling1), Files.readSymbolicLink(dangling2));
+
+        final Path dirA = Files.createDirectory(tempDir.resolve("dirA"));
+        final Path dirB = Files.createDirectory(tempDir.resolve("dirB"));
+        final Path dirLink1 = tempDir.resolve("dirLink1");
+        final Path dirLink2 = tempDir.resolve("dirLink2");
+        Files.createSymbolicLink(dirLink1, dirA);
+        Files.createSymbolicLink(dirLink2, dirB);
+        IOUtil.copyFile(dirLink1.toFile(), dirLink2.toFile(), false, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        assertTrue(Files.isSymbolicLink(dirLink2));
+        assertEquals(dirA, Files.readSymbolicLink(dirLink2));
+
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.copyFile(link1.toFile(), link1.toFile(), false,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+        final Path sub = Files.createDirectory(tempDir.resolve("sub"));
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.copyFile(link1.toFile(), sub.resolve("../link1.txt").toFile(), false,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.copyFile(dirLink1.toFile(), dirA.toFile(), false,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+    }
+
+    @Test
+    public void testCopyFile_NoFollowLinksLinkOntoItsOwnTargetIsRejectedAndKeepsData() throws IOException {
+        final Path realFile = Files.writeString(tempDir.resolve("real.txt"), "precious");
+        final Path absoluteLink = tempDir.resolve("abs-link.txt");
+        assumeTrue(trySymlink(absoluteLink, realFile), SYMLINK_UNSUPPORTED);
+
+        final Path relativeLink = tempDir.resolve("rel-link.txt");
+        Files.createSymbolicLink(relativeLink, Path.of("real.txt"));
+
+        final Path sub = Files.createDirectory(tempDir.resolve("other"));
+        final Path linkInOtherDir = sub.resolve("link.txt");
+        Files.createSymbolicLink(linkInOtherDir, realFile);
+
+        for (final Path link : List.of(absoluteLink, relativeLink, linkInOtherDir)) {
+            assertThrows(IllegalArgumentException.class, () -> IOUtil.copyFile(link.toFile(), realFile.toFile(), false,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.LinkOption.NOFOLLOW_LINKS), link.toString());
+
+            assertFalse(Files.isSymbolicLink(realFile), link.toString());
+            assertEquals("precious", Files.readString(realFile), link.toString());
+        }
+
+        // Not affected: a link copied onto another, unrelated file still replaces it with a link.
+        final Path unrelated = Files.writeString(tempDir.resolve("unrelated.txt"), "old");
+        IOUtil.copyFile(absoluteLink.toFile(), unrelated.toFile(), false, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        assertTrue(Files.isSymbolicLink(unrelated));
+        assertEquals("precious", Files.readString(realFile));
+    }
+
+    // A link copied as a link must not replace an entry of its own chain: link1 -> link2 -> real.txt copied onto link2
+    // would leave link2 pointing at itself, and copied onto real.txt would destroy the data.
+    @Test
+    public void testCopyFile_NoFollowLinksLinkOntoAnEntryOfItsOwnChainIsRejected() throws IOException {
+        final Path realFile = Files.writeString(tempDir.resolve("real.txt"), "precious");
+        final Path link2 = tempDir.resolve("link2.txt");
+        assumeTrue(trySymlink(link2, Path.of("real.txt")), SYMLINK_UNSUPPORTED);
+
+        final Path link1 = tempDir.resolve("link1.txt");
+        Files.createSymbolicLink(link1, link2);
+
+        final Path sub = Files.createDirectory(tempDir.resolve("other"));
+        final Path relativeLink0 = sub.resolve("link0.txt");
+        Files.createSymbolicLink(relativeLink0, Path.of("../link1.txt"));
+
+        for (final Path link : List.of(link1, relativeLink0)) {
+            for (final Path destination : List.of(link2, sub.resolve("../link2.txt"), realFile)) {
+                final String message = link + " -> " + destination;
+
+                assertThrows(IllegalArgumentException.class, () -> IOUtil.copyFile(link.toFile(), destination.toFile(), false,
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.LinkOption.NOFOLLOW_LINKS), message);
+
+                assertEquals(Path.of("real.txt"), Files.readSymbolicLink(link2), message);
+                assertFalse(Files.isSymbolicLink(realFile), message);
+                assertEquals("precious", Files.readString(realFile), message);
+            }
+        }
+
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.copyFile(relativeLink0.toFile(), link1.toFile(), false,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+        assertEquals(link2, Files.readSymbolicLink(link1));
+
+        // Not on the chain: a sibling link to the same final target, and a link that points back at the source.
+        final Path sibling = tempDir.resolve("sibling.txt");
+        Files.createSymbolicLink(sibling, realFile);
+        IOUtil.copyFile(link1.toFile(), sibling.toFile(), false, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        assertEquals(link2, Files.readSymbolicLink(sibling));
+
+        final Path pointsAtSource = tempDir.resolve("points-at-source.txt");
+        Files.createSymbolicLink(pointsAtSource, link1);
+        IOUtil.copyFile(link1.toFile(), pointsAtSource.toFile(), false, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        assertEquals(link2, Files.readSymbolicLink(pointsAtSource));
+        assertEquals("precious", Files.readString(pointsAtSource));
+    }
+
+    @Test
+    public void testCopyFile_NoFollowLinksDanglingAndLoopingChains() throws IOException {
+        final Path dangling2 = tempDir.resolve("dangling2");
+        assumeTrue(trySymlink(dangling2, Path.of("absent-target")), SYMLINK_UNSUPPORTED);
+
+        final Path dangling1 = tempDir.resolve("dangling1");
+        Files.createSymbolicLink(dangling1, Path.of("dangling2"));
+
+        // dangling1 -> dangling2 -> (nothing): the chain is still walked as far as its links exist.
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.copyFile(dangling1.toFile(), dangling2.toFile(), false,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+        assertEquals(Path.of("absent-target"), Files.readSymbolicLink(dangling2));
+
+        // A second dangling link to the same missing target is not on that chain.
+        final Path danglingSibling = tempDir.resolve("dangling-sibling");
+        Files.createSymbolicLink(danglingSibling, Path.of("absent-target"));
+        IOUtil.copyFile(dangling1.toFile(), danglingSibling.toFile(), false, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        assertEquals(Path.of("dangling2"), Files.readSymbolicLink(danglingSibling));
+
+        // A chain that loops (loopA -> loopB -> loopA) ends the walk: an entry on it is refused, any other is replaced.
+        final Path loopA = tempDir.resolve("loopA");
+        final Path loopB = tempDir.resolve("loopB");
+        final Path intoLoop = tempDir.resolve("into-loop");
+        Files.createSymbolicLink(loopA, Path.of("loopB"));
+        Files.createSymbolicLink(loopB, Path.of("loopA"));
+        Files.createSymbolicLink(intoLoop, Path.of("loopA"));
+
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.copyFile(intoLoop.toFile(), loopB.toFile(), false,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+        assertEquals(Path.of("loopA"), Files.readSymbolicLink(loopB));
+
+        final Path plain = Files.writeString(tempDir.resolve("plain.txt"), "old");
+        IOUtil.copyFile(intoLoop.toFile(), plain.toFile(), false, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        assertEquals(Path.of("loopA"), Files.readSymbolicLink(plain));
+    }
+
+    @Test
+    public void testCopyFile_NoFollowLinksLinkOntoLinkedDirectoryOfItsTargetPathIsRejected() throws IOException {
+        final Path dir = Files.createDirectory(tempDir.resolve("real-dir"));
+        final Path data = Files.writeString(dir.resolve("f.txt"), "payload");
+
+        final Path dirLink = tempDir.resolve("dir-link");
+        assumeTrue(trySymlink(dirLink, Path.of("real-dir")), SYMLINK_UNSUPPORTED);
+
+        // through -> dir-link/f.txt: dir-link is not a hop of the chain but a linked directory the target is reached
+        // through. Replacing it with a copy of the link would leave dir-link -> dir-link/f.txt, which cannot resolve.
+        final Path through = tempDir.resolve("through");
+        Files.createSymbolicLink(through, Path.of("dir-link", "f.txt"));
+
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.copyFile(through.toFile(), dirLink.toFile(), false,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+        assertEquals(Path.of("real-dir"), Files.readSymbolicLink(dirLink));
+        assertEquals("payload", Files.readString(through));
+
+        // The same when the linked directory is reached through another link (gate -> dir-link) or respelled.
+        final Path gate = tempDir.resolve("gate");
+        Files.createSymbolicLink(gate, Path.of("dir-link"));
+        final Path throughGate = tempDir.resolve("through-gate");
+        Files.createSymbolicLink(throughGate, Path.of("gate", "f.txt"));
+
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.copyFile(throughGate.toFile(), dirLink.toFile(), false,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.copyFile(throughGate.toFile(), gate.toFile(), false,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+
+        final Path throughDots = tempDir.resolve("through-dots");
+        Files.createSymbolicLink(throughDots, Path.of("real-dir", "..", "dir-link", "f.txt"));
+
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.copyFile(throughDots.toFile(), dirLink.toFile(), false,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+        assertEquals(Path.of("real-dir"), Files.readSymbolicLink(dirLink));
+        assertEquals(Path.of("dir-link"), Files.readSymbolicLink(gate));
+        assertEquals("payload", Files.readString(data));
+
+        // Another link to the same directory is not on the target's path and is still replaced.
+        final Path otherDirLink = tempDir.resolve("other-dir-link");
+        Files.createSymbolicLink(otherDirLink, Path.of("real-dir"));
+        IOUtil.copyFile(through.toFile(), otherDirLink.toFile(), false, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        assertEquals(Path.of("dir-link", "f.txt"), Files.readSymbolicLink(otherDirLink));
+        assertEquals("payload", Files.readString(otherDirLink));
+    }
+
+    // A source spelled THROUGH the destination link (ld -> real-dir, source ld/link1) cannot be read once the
+    // destination has been removed: the copy must be refused before anything is touched.
+    @Test
+    public void testCopyFile_NoFollowLinksSourceReachedThroughDestinationLinkIsRejected() throws IOException {
+        final Path dir = Files.createDirectory(tempDir.resolve("real-dir"));
+        final Path sub = Files.createDirectory(dir.resolve("sub"));
+        final Path data = Files.writeString(dir.resolve("real2.txt"), "payload");
+
+        final Path dirLink = tempDir.resolve("ld");
+        assumeTrue(trySymlink(dirLink, Path.of("real-dir")), SYMLINK_UNSUPPORTED);
+
+        Files.createSymbolicLink(dir.resolve("link1"), Path.of("real2.txt"));
+        Files.createSymbolicLink(sub.resolve("link1"), Path.of("..", "real2.txt"));
+        Files.createSymbolicLink(dir.resolve("dangling"), Path.of("nothing"));
+
+        for (final Path source : List.of(dirLink.resolve("link1"), dirLink.resolve("sub").resolve("link1"), dirLink.resolve("dangling"),
+                dir.resolve("..").resolve("ld").resolve("link1"))) {
+            assertThrows(IllegalArgumentException.class, () -> IOUtil.copyFile(source.toFile(), dirLink.toFile(), false,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.LinkOption.NOFOLLOW_LINKS), source.toString());
+
+            assertEquals(Path.of("real-dir"), Files.readSymbolicLink(dirLink), source.toString());
+            assertTrue(Files.isSymbolicLink(source), source.toString());
+            assertEquals("payload", Files.readString(data), source.toString());
+        }
+
+        // The same when the destination is only a link the source's directory points through: ld2 -> gate/sub, gate -> real-dir.
+        final Path gate = tempDir.resolve("gate");
+        Files.createSymbolicLink(gate, Path.of("real-dir"));
+        final Path dirLink2 = tempDir.resolve("ld2");
+        Files.createSymbolicLink(dirLink2, Path.of("gate", "sub"));
+
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.copyFile(dirLink2.resolve("link1").toFile(), gate.toFile(), false,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+        assertEquals(Path.of("real-dir"), Files.readSymbolicLink(gate));
+        assertEquals("payload", Files.readString(dirLink2.resolve("link1")));
+
+        // Not affected: the same link spelled through the real directory does not depend on the destination link.
+        IOUtil.copyFile(dir.resolve("link1").toFile(), dirLink.toFile(), false, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        assertEquals(Path.of("real2.txt"), Files.readSymbolicLink(dirLink));
+        assertEquals("payload", Files.readString(data));
+    }
+
+    // The copied link keeps its text, and a relative text is resolved against the DESTINATION's directory from then on.
+    // A source link that does not resolve, copied into another directory onto an entry of its chain, therefore does not
+    // end up pointing at itself and is copied, as it always was.
+    @Test
+    public void testCopyFile_NoFollowLinksRelativeLinkCopiedIntoAnotherDirectoryIsJudgedWhereItLands() throws IOException {
+        final Path a = Files.createDirectory(tempDir.resolve("a"));
+        final Path real = Files.writeString(tempDir.resolve("real.txt"), "precious");
+
+        // link1 -> a/link2 -> (nothing): copied onto a/link2 the text names a/a/link2.
+        final Path link2 = a.resolve("link2");
+        assumeTrue(trySymlink(link2, Path.of("missing")), SYMLINK_UNSUPPORTED);
+        final Path link1 = tempDir.resolve("link1");
+        Files.createSymbolicLink(link1, Path.of("a", "link2"));
+
+        IOUtil.copyFile(link1.toFile(), link2.toFile(), false, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        assertEquals(Path.of("a", "link2"), Files.readSymbolicLink(link2));
+        assertEquals(Path.of("a", "link2"), Files.readSymbolicLink(link1));
+
+        // through -> a/file-link/f with a/file-link -> ../real.txt (a file, so the source does not resolve).
+        final Path fileLink = a.resolve("file-link");
+        Files.createSymbolicLink(fileLink, Path.of("..", "real.txt"));
+        final Path through = tempDir.resolve("through");
+        Files.createSymbolicLink(through, Path.of("a", "file-link", "f"));
+
+        IOUtil.copyFile(through.toFile(), fileLink.toFile(), false, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        assertEquals(Path.of("a", "file-link", "f"), Files.readSymbolicLink(fileLink));
+        assertEquals("precious", Files.readString(real));
+
+        // into-loop -> a/loopA, a/loopA -> loopB, a/loopB -> loopA: copied onto a/loopB the text names a/a/loopA.
+        final Path loopA = a.resolve("loopA");
+        final Path loopB = a.resolve("loopB");
+        final Path intoLoop = tempDir.resolve("into-loop");
+        Files.createSymbolicLink(loopA, Path.of("loopB"));
+        Files.createSymbolicLink(loopB, Path.of("loopA"));
+        Files.createSymbolicLink(intoLoop, Path.of("a", "loopA"));
+
+        IOUtil.copyFile(intoLoop.toFile(), loopB.toFile(), false, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        assertEquals(Path.of("a", "loopA"), Files.readSymbolicLink(loopB));
+
+        // In the SAME directory the copy would name itself, and is still refused.
+        final Path sameDirLink2 = a.resolve("same-dir-link2");
+        Files.createSymbolicLink(sameDirLink2, Path.of("missing"));
+        final Path sameDirLink1 = a.resolve("same-dir-link1");
+        Files.createSymbolicLink(sameDirLink1, Path.of("same-dir-link2"));
+
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.copyFile(sameDirLink1.toFile(), sameDirLink2.toFile(), false,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+        assertEquals(Path.of("missing"), Files.readSymbolicLink(sameDirLink2));
+    }
+
+    // a/link -> x copied onto an existing b/x would replace b/x with the link b/x -> x: a link to itself, and the data gone.
+    @Test
+    public void testCopyFile_NoFollowLinksCopyThatWouldPointAtItselfIsRejectedAndKeepsData() throws IOException {
+        final Path a = Files.createDirectory(tempDir.resolve("a"));
+        final Path b = Files.createDirectory(tempDir.resolve("b"));
+        Files.writeString(a.resolve("x"), "source data");
+        final Path link = a.resolve("link");
+        assumeTrue(trySymlink(link, Path.of("x")), SYMLINK_UNSUPPORTED);
+
+        final Path data = Files.writeString(b.resolve("x"), "precious");
+
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.copyFile(link.toFile(), data.toFile(), false,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+        assertFalse(Files.isSymbolicLink(data));
+        assertEquals("precious", Files.readString(data));
+
+        // The same when the landed text only leads back to the destination: b/alias -> other, b/y -> alias, a/link-y -> y.
+        final Path other = Files.writeString(b.resolve("other"), "other data");
+        final Path alias = b.resolve("alias");
+        Files.createSymbolicLink(alias, Path.of("other"));
+        Files.createSymbolicLink(b.resolve("y"), Path.of("alias"));
+        final Path linkY = a.resolve("link-y");
+        Files.createSymbolicLink(linkY, Path.of("y"));
+
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.copyFile(linkY.toFile(), alias.toFile(), false,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+        assertEquals(Path.of("other"), Files.readSymbolicLink(alias));
+        assertEquals("other data", Files.readString(other));
+
+        // Not affected: onto another name in b the copied text names b/x and resolves.
+        final Path unrelated = Files.writeString(b.resolve("unrelated"), "old");
+        IOUtil.copyFile(link.toFile(), unrelated.toFile(), false, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        assertEquals(Path.of("x"), Files.readSymbolicLink(unrelated));
+        assertEquals("precious", Files.readString(unrelated));
+    }
+
+    @Test
+    public void testCopyURLToFile_NegativeTimeoutsRejectedBeforeOpeningConnection() throws Exception {
+        final java.net.URL url = new java.net.URL(null, "custom://test/resource", new java.net.URLStreamHandler() {
+            @Override
+            protected java.net.URLConnection openConnection(final java.net.URL u) {
+                throw new AssertionError("openConnection() must not be called when timeouts are negative");
+            }
+        });
+        final File dest = tempDir.resolve("out.bin").toFile();
+
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.copyURLToFile(url, dest, -1, 100));
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.copyURLToFile(url, dest, 100, -1));
+        assertFalse(dest.exists());
+    }
+
+    @Test
+    public void testDeleteFamily_TrailingSelfReferenceOnSymlinkAndJunctionProtectsTarget() throws Exception {
+        final Path targetDir = Files.createDirectory(tempDir.resolve("protected-target"));
+        final Path precious = Files.writeString(targetDir.resolve("precious.txt"), "keep-me");
+
+        final Path symlink = tempDir.resolve("dir-symlink");
+        if (trySymlink(symlink, targetDir)) {
+            assertFalse(IOUtil.deleteFilesFromDirectory(new File(symlink.toFile(), ".")));
+            assertTrue(Files.exists(precious));
+            assertTrue(Files.isSymbolicLink(symlink));
+
+            assertTrue(IOUtil.deleteRecursivelyIfExists(new File(symlink.toFile(), ".")));
+            assertFalse(Files.exists(symlink, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+            assertTrue(Files.isDirectory(targetDir));
+            assertEquals("keep-me", Files.readString(precious));
+
+            Files.createSymbolicLink(symlink, targetDir);
+            assertTrue(IOUtil.deleteIfExists(new File(symlink.toFile(), ".")));
+            assertFalse(Files.exists(symlink, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+            assertTrue(Files.isDirectory(targetDir));
+            assertEquals("keep-me", Files.readString(precious));
+        }
+
+        if (IOUtil.IS_OS_WINDOWS) {
+            final File junction = tempDir.resolve("dir-junction").toFile();
+            try {
+                if (createJunctionG048(junction, targetDir.toFile())) {
+                    assertFalse(IOUtil.deleteFilesFromDirectory(new File(junction, ".")));
+                    assertFalse(IOUtil.deleteFilesFromDirectory(new File(junction, "...")));
+                    assertEquals("keep-me", Files.readString(precious));
+
+                    assertTrue(IOUtil.deleteRecursivelyIfExists(new File(junction, "...")));
+                    assertFalse(Files.exists(junction.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS));
+                    assertTrue(Files.isDirectory(targetDir));
+                    assertEquals("keep-me", Files.readString(precious));
+                }
+            } finally {
+                Files.deleteIfExists(junction.toPath());
+            }
+        }
+    }
+
+    @Test
+    public void testZip_DirectoryToAbsentTargetEnforcesMaxEntryNameBytes() throws IOException {
+        final File srcDir = Files.createDirectory(tempDir.resolve("zipsrc")).toFile();
+        Files.writeString(new File(srcDir, "abcdefghijklmnopqrstuvwxyz012345.txt").toPath(), "hi");
+        final File absentZip = tempDir.resolve("absent-archive.zip").toFile();
+
+        final Charset expandingCharset = new Charset("x-expanding-zip-test", new String[0]) {
+            @Override
+            public boolean contains(final Charset cs) {
+                return cs == this;
+            }
+
+            @Override
+            public CharsetDecoder newDecoder() {
+                return StandardCharsets.UTF_8.newDecoder();
+            }
+
+            @Override
+            public CharsetEncoder newEncoder() {
+                return new CharsetEncoder(this, 2500.0f, 2500.0f) {
+                    @Override
+                    protected java.nio.charset.CoderResult encodeLoop(final java.nio.CharBuffer in, final java.nio.ByteBuffer out) {
+                        while (in.hasRemaining()) {
+                            if (out.remaining() < 2500) {
+                                return java.nio.charset.CoderResult.OVERFLOW;
+                            }
+                            in.get();
+                            for (int i = 0; i < 2500; i++) {
+                                out.put((byte) 'x');
+                            }
+                        }
+                        return java.nio.charset.CoderResult.UNDERFLOW;
+                    }
+                };
+            }
+        };
+
+        final IOException ex = assertThrows(IOException.class, () -> IOUtil.zip(srcDir, absentZip, expandingCharset));
+        assertTrue(ex.getMessage().contains("too long"), ex.getMessage());
+    }
+
+    @Test
+    public void testIsFileNewerAndOlder_EpochZeroAndMissingFileSemantics() throws IOException {
+        final File existing = Files.writeString(tempDir.resolve("stamped.txt"), "x").toFile();
+        final File missing = tempDir.resolve("never-created.txt").toFile();
+
+        assertFalse(IOUtil.isFileNewer(missing, new java.util.Date(-1000L)));
+        assertFalse(IOUtil.isFileOlder(missing, new java.util.Date(1000L)));
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.isFileNewer(existing, missing));
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.isFileOlder(existing, missing));
+
+        if (existing.setLastModified(0L) && existing.lastModified() == 0L) {
+            assertTrue(IOUtil.isFileNewer(existing, new java.util.Date(-1000L)));
+            assertFalse(IOUtil.isFileNewer(existing, new java.util.Date(0L)));
+            assertTrue(IOUtil.isFileOlder(existing, new java.util.Date(1000L)));
+            assertFalse(IOUtil.isFileOlder(existing, new java.util.Date(0L)));
+
+            final File newer = Files.writeString(tempDir.resolve("newer.txt"), "y").toFile();
+            assertTrue(newer.setLastModified(2000L));
+            assertTrue(IOUtil.isFileNewer(newer, existing));
+            assertTrue(IOUtil.isFileOlder(existing, newer));
+            assertFalse(IOUtil.isFileNewer(missing, existing));
+            assertFalse(IOUtil.isFileOlder(missing, existing));
+        }
+    }
+
+    @Test
+    public void testSplitByLine_LargeReportedLengthDoesNotOverflowCeilingDivision() throws IOException {
+        final String line = "a".repeat(450) + "\n";
+        final StringBuilder sb = new StringBuilder(10005 * 451);
+        for (int i = 0; i < 10005; i++) {
+            sb.append(line);
+        }
+        final File realSource = Files.writeString(tempDir.resolve("sample.log"), sb.toString()).toFile();
+        final File hugeReported = new File(realSource.getPath()) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public long length() {
+                return Long.MAX_VALUE;
+            }
+        };
+        final File outDir = Files.createDirectory(tempDir.resolve("split-out")).toFile();
+
+        IOUtil.splitByLine(hugeReported, 4, outDir, StandardCharsets.UTF_8);
+
+        final File[] parts = outDir.listFiles();
+        assertNotNull(parts);
+        assertEquals(1, parts.length, "Overflowing ceiling division would have clamped lineNumOfPart to 1 and produced 4 parts");
+        assertEquals(10005, IOUtil.readAllLines(parts[0]).size());
+    }
+
+    @Test
+    public void testToFile_PercentEncodedAuthoritiesAndMalformedPercentSequences() throws Exception {
+        for (final String invalid : new String[] { "file://host%3A80/share/f.txt", "file://%5B%3A%3A1%5D/share/f.txt", "file://server:/share/f.txt",
+                "file://localhost:/tmp/a.txt", "file://user%40host/share/f.txt", "file://host%2Fshare/f.txt" }) {
+            assertThrows(IllegalArgumentException.class, () -> IOUtil.toFile(new java.net.URL(invalid)), invalid);
+        }
+
+        assertEquals(IOUtil.toFile(new java.net.URL("file://localhost/tmp/a.txt")), IOUtil.toFile(new java.net.URL("file://loc%61lhost/tmp/a.txt")));
+        assertEquals(IOUtil.toFile(new java.net.URL("file://C:/tmp/a.txt")), IOUtil.toFile(new java.net.URL("file://C%3A/tmp/a.txt")));
+        assertEquals(IOUtil.toFile(new java.net.URL("file://C:/tmp/a.txt")), IOUtil.toFile(new java.net.URL("file://%43:/tmp/a.txt")));
+
+        if (IOUtil.IS_OS_WINDOWS) {
+            assertThrows(IllegalArgumentException.class, () -> IOUtil.toFile(new java.net.URL("file://C%3A")));
+            assertEquals(new File("\\\\host%41\\share\\f.txt"), IOUtil.toFile(new java.net.URL("file://host%2541/share/f.txt")));
+        }
+
+        assertTrue(IOUtil.toFile(new java.net.URL("file:///tmp/a%20b%")).getPath().endsWith("a b%"));
+        assertTrue(IOUtil.toFile(new java.net.URL("file:///tmp/a%20b%2")).getPath().endsWith("a b%2"));
+        assertTrue(IOUtil.toFile(new java.net.URL("file:///tmp/a%20b%zz")).getPath().endsWith("a b%zz"));
+        assertTrue(IOUtil.toFile(new java.net.URL("file:///tmp/a%%20b")).getPath().endsWith("a% b"));
+        assertTrue(IOUtil.toFile(new java.net.URL("file:///tmp/a%-1b")).getPath().endsWith("a%-1b"));
+    }
+
+    @Test
+    public void testMoveToDirectory_TrailingDotOnSymlinkAndJunctionMovesLinkNotTarget() throws Exception {
+        final Path targetDir = Files.createDirectory(tempDir.resolve("move-protected-target"));
+        final Path precious = Files.writeString(targetDir.resolve("precious.txt"), "keep-me");
+        final Path regularDir = Files.createDirectory(tempDir.resolve("move-regular-dir"));
+        Files.writeString(regularDir.resolve("data.txt"), "regular");
+        final Path regularDest = Files.createDirectory(tempDir.resolve("move-regular-dest"));
+
+        IOUtil.moveToDirectory(new File(new File(regularDir.toFile(), "."), "."), regularDest.toFile());
+        assertFalse(Files.exists(regularDir, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+        assertEquals("regular", Files.readString(regularDest.resolve("move-regular-dir").resolve("data.txt")));
+
+        final Path symlink = tempDir.resolve("move-dir-symlink");
+        final Path symlinkDest1 = Files.createDirectory(tempDir.resolve("move-symlink-dest1"));
+        final Path symlinkDest2 = Files.createDirectory(tempDir.resolve("move-symlink-dest2"));
+        if (trySymlink(symlink, targetDir)) {
+            final Path movedLink1 = symlinkDest1.resolve(symlink.getFileName());
+            final Path movedLink2 = symlinkDest2.resolve(symlink.getFileName());
+            try {
+                IOUtil.moveToDirectory(new File(symlink.toFile(), "."), symlinkDest1.toFile());
+                assertFalse(Files.exists(symlink, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+                assertTrue(Files.isSymbolicLink(movedLink1));
+                assertEquals(targetDir, Files.readSymbolicLink(movedLink1));
+                assertFalse(Files.exists(symlinkDest1.resolve(targetDir.getFileName()), java.nio.file.LinkOption.NOFOLLOW_LINKS));
+                assertTrue(Files.isDirectory(targetDir));
+                assertEquals("keep-me", Files.readString(precious));
+
+                IOUtil.moveToDirectory(new File(new File(movedLink1.toFile(), "."), "."), symlinkDest2.toFile());
+                assertFalse(Files.exists(movedLink1, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+                assertTrue(Files.isSymbolicLink(movedLink2));
+                assertEquals(targetDir, Files.readSymbolicLink(movedLink2));
+                assertEquals("keep-me", Files.readString(precious));
+            } finally {
+                Files.deleteIfExists(movedLink2);
+                Files.deleteIfExists(movedLink1);
+                Files.deleteIfExists(symlink);
+            }
+        }
+
+        if (IOUtil.IS_OS_WINDOWS) {
+            final File junction = tempDir.resolve("move-dir-junction").toFile();
+            final Path junctionDest = Files.createDirectory(tempDir.resolve("move-junction-dest"));
+            final Path movedJunction = junctionDest.resolve(junction.getName());
+            try {
+                if (createJunctionG048(junction, targetDir.toFile())) {
+                    IOUtil.moveToDirectory(new File(junction, "."), junctionDest.toFile());
+                    assertFalse(Files.exists(junction.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS));
+                    assertTrue(Files.exists(movedJunction, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+                    assertFalse(Files.exists(junctionDest.resolve(targetDir.getFileName()), java.nio.file.LinkOption.NOFOLLOW_LINKS));
+                    assertTrue(Files.isDirectory(targetDir));
+                    assertEquals("keep-me", Files.readString(precious));
+                }
+            } finally {
+                Files.deleteIfExists(movedJunction);
+                Files.deleteIfExists(junction.toPath());
+            }
+
+            final File windowsDotsDest = tempDir.resolve("move-windows-dots-dest").toFile();
+            final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+                    () -> IOUtil.moveToDirectory(new File(targetDir.toFile(), "..."), windowsDotsDest));
+            assertTrue(ex.getMessage().contains("has no name to be moved under"), ex.getMessage());
+            assertFalse(windowsDotsDest.exists());
+            assertEquals("keep-me", Files.readString(precious));
+        }
+    }
+
+    @Test
+    public void testWave9Regression_negativeReadNormalizeUncSimplifyEmptyFileMove(@TempDir final Path tempDir) throws Exception {
+        final java.io.InputStream negStream = new java.io.InputStream() {
+            @Override
+            public int read() {
+                return -1;
+            }
+
+            @Override
+            public int read(final byte[] b, final int off, final int len) {
+                return -2;
+            }
+        };
+        assertEquals(-1, IOUtil.read(negStream, new byte[8], 0, 8));
+
+        final java.io.Reader negReader = new java.io.Reader() {
+            @Override
+            public int read(final char[] cbuf, final int off, final int len) {
+                return -3;
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        assertEquals(-1, IOUtil.read(negReader, new char[8], 0, 8));
+
+        // 4-component //?/UNC/host/share root must stay intact when '..' precedes UNC.
+        assertEquals("//?/UNC/host/share", IOUtil.simplifyPath("//?/../UNC/host/share/.."));
+
+        // Empty-path source file must not alias CWD in moveToDirectory.
+        final File destDir = tempDir.resolve("dest").toFile();
+        assertTrue(destDir.mkdirs());
+        assertThrows(java.io.FileNotFoundException.class, () -> IOUtil.moveToDirectory(new File(""), destDir));
+    }
+
+    @Test
+    public void testProspectiveSymlinkCycleAndToFileUrlEdgeCases(@TempDir final Path tempDir) throws Exception {
+        // URL -> File edge cases: slash-less UNC share path ("file", "server", "share") and share-less mixed-slash UNC rejection on Windows.
+        if (IOUtil.IS_OS_WINDOWS) {
+            final File uncShare = IOUtil.toFile(new java.net.URL("file", "server", "share/doc.txt"));
+            assertEquals(new File("//server/share/doc.txt"), uncShare);
+            assertThrows(IllegalArgumentException.class, () -> IOUtil.toFile(new java.net.URL("file:///\\\\server")));
+        } else {
+            assertThrows(IllegalArgumentException.class, () -> IOUtil.toFile(new java.net.URL("file", "server", "share/doc.txt")));
+        }
+
+        // Symlink copy (NOFOLLOW_LINKS) where copied relative target would point to itself at a not-yet-existing destination.
+        final Path dirA = Files.createDirectory(tempDir.resolve("dirA"));
+        final Path dirB = Files.createDirectory(tempDir.resolve("dirB"));
+        final Path selfTargetLink = dirA.resolve("link");
+        boolean symlinkCreated = false;
+        try {
+            Files.createSymbolicLink(selfTargetLink, Path.of("x"));
+            symlinkCreated = true;
+        } catch (final UnsupportedOperationException | java.nio.file.FileSystemException ignored) {
+            // Unprivileged Windows without Developer Mode may disallow file symlinks.
+        }
+
+        if (symlinkCreated) {
+            final Path absentSelfDest = dirB.resolve("x");
+            assertThrows(IllegalArgumentException.class,
+                    () -> IOUtil.copyFile(selfTargetLink.toFile(), absentSelfDest.toFile(), false, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+
+            // Intermediate hop at destination is an existing regular file: link pointing to "sub/f" copied onto regular file "dirB/sub".
+            final Path nestedLink = dirA.resolve("nestedLink");
+            Files.createSymbolicLink(nestedLink, Path.of("sub/f"));
+            final Path regularSub = Files.writeString(dirB.resolve("sub"), "plain-file");
+            assertThrows(IllegalArgumentException.class,
+                    () -> IOUtil.copyFile(nestedLink.toFile(), regularSub.toFile(), false, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+            assertEquals("plain-file", Files.readString(regularSub));
+        }
+    }
+
+    @Test
+    public void testZipSymlinkDotDotTraversalAndWindowsTrailingDotSource(@TempDir final Path tempDir) throws Exception {
+        final Path realParent = Files.createDirectory(tempDir.resolve("real_parent"));
+        final Path subDir = Files.createDirectory(realParent.resolve("sub"));
+        Files.writeString(realParent.resolve("only_here.txt"), "payload");
+        Files.writeString(tempDir.resolve("outside.txt"), "outside");
+        final Path alias = tempDir.resolve("alias");
+
+        if (trySymlink(alias, subDir)) {
+            final File dotDotSource = new File(alias.toFile(), "..");
+            if (dotDotSource.toPath().toRealPath().equals(realParent.toRealPath())) {
+                final File outZip = tempDir.resolve("parent_out.zip").toFile();
+                IOUtil.zip(dotDotSource, outZip);
+                final Path extracted = Files.createDirectory(tempDir.resolve("extracted_parent"));
+                IOUtil.unzip(outZip, extracted.toFile());
+                assertTrue(Files.isRegularFile(extracted.resolve("real_parent/only_here.txt")));
+                assertFalse(Files.exists(extracted.resolve("outside.txt")));
+            }
+
+            final File dotDotTarget = new File(alias.toFile(), "../nested_out_dir/archive.zip");
+            IOUtil.zip(realParent.toFile(), dotDotTarget);
+            final Path extractedSelf = Files.createDirectory(tempDir.resolve("extracted_self"));
+            IOUtil.unzip(dotDotTarget, extractedSelf.toFile());
+            assertTrue(Files.isRegularFile(extractedSelf.resolve("real_parent/only_here.txt")));
+            assertFalse(Files.exists(extractedSelf.resolve("real_parent/nested_out_dir")));
+        }
+
+        if (IOUtil.IS_OS_WINDOWS) {
+            final Path winDir = Files.createDirectory(tempDir.resolve("win_src"));
+            final Path report = Files.writeString(winDir.resolve("report.txt"), "win-report");
+
+            final File dirZip = tempDir.resolve("win_dir.zip").toFile();
+            IOUtil.zip(new File(winDir.toFile(), "..."), dirZip);
+            final Path dirUnzip = Files.createDirectory(tempDir.resolve("win_dir_unzip"));
+            IOUtil.unzip(dirZip, dirUnzip.toFile());
+            assertEquals("win-report", Files.readString(dirUnzip.resolve("win_src/report.txt")));
+
+            final File fileZip = tempDir.resolve("win_file.zip").toFile();
+            IOUtil.zip(new File(report.toString() + "."), fileZip);
+            final Path fileUnzip = Files.createDirectory(tempDir.resolve("win_file_unzip"));
+            IOUtil.unzip(fileZip, fileUnzip.toFile());
+            assertEquals("win-report", Files.readString(fileUnzip.resolve("report.txt")));
+        }
+    }
+
+    @Test
+    public void testDeepReview20261205Fixes(@TempDir final Path tempDir) throws Exception {
+        // S33-01: broken custom Charset newDecoder()/newEncoder() does not leak file handles or truncate/create targets
+        final java.nio.charset.Charset brokenCharset = new java.nio.charset.Charset("X-Broken-Test", null) {
+            @Override
+            public boolean contains(final java.nio.charset.Charset cs) {
+                return false;
+            }
+
+            @Override
+            public java.nio.charset.CharsetDecoder newDecoder() {
+                throw new IllegalStateException("broken decoder");
+            }
+
+            @Override
+            public java.nio.charset.CharsetEncoder newEncoder() {
+                throw new IllegalStateException("broken encoder");
+            }
+        };
+        final Path existingPath = Files.writeString(tempDir.resolve("existing.txt"), "keep-me");
+        assertThrows(IllegalStateException.class, () -> IOUtil.newBufferedReader(existingPath.toFile(), brokenCharset));
+        assertThrows(IllegalStateException.class, () -> IOUtil.newBufferedReader(existingPath, brokenCharset));
+        assertThrows(IllegalStateException.class, () -> IOUtil.newFileReader(existingPath.toFile(), brokenCharset));
+        assertThrows(IllegalStateException.class, () -> IOUtil.newFileWriter(existingPath.toFile(), brokenCharset));
+        assertThrows(IllegalStateException.class, () -> IOUtil.newBufferedWriter(existingPath.toFile(), brokenCharset));
+        assertEquals("keep-me", Files.readString(existingPath));
+        Files.delete(existingPath);
+
+        final File missingOut = tempDir.resolve("missing_dir/never_created.txt").toFile();
+        assertThrows(IllegalStateException.class, () -> IOUtil.newBufferedWriter(missingOut, brokenCharset));
+        assertFalse(missingOut.getParentFile().exists());
+
+        // S33-02: appendLines(Iterator, Charset, File) opens target before polling iterator
+        final File blocker = Files.writeString(tempDir.resolve("blocker"), "file").toFile();
+        final File badChild = new File(blocker, "child.txt");
+        final java.util.concurrent.atomic.AtomicBoolean iterPolled = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.Iterator<String> guardedIter = new java.util.Iterator<>() {
+            @Override
+            public boolean hasNext() {
+                iterPolled.set(true);
+                throw new IllegalStateException("should not poll iterator before opening target");
+            }
+
+            @Override
+            public String next() {
+                throw new java.util.NoSuchElementException();
+            }
+        };
+        assertThrows(IOException.class, () -> IOUtil.appendLines(guardedIter, StandardCharsets.UTF_8, badChild));
+        assertFalse(iterPolled.get());
+
+        // S33-03: close(AutoCloseable) & closeAll rethrow unwrapped Error instead of wrapping in UncheckedException
+        assertThrows(AssertionError.class, () -> IOUtil.close(() -> {
+            throw new java.lang.reflect.InvocationTargetException(new AssertionError("close boom"));
+        }));
+        assertThrows(AssertionError.class, () -> IOUtil.closeAll((AutoCloseable) () -> {
+            throw new java.lang.reflect.InvocationTargetException(new AssertionError("closeAll boom"));
+        }));
+
+        // S34-01 & S34-03: new File("") rejected as file destination and returns false for LinkOption/link predicates
+        final File srcFile = Files.writeString(tempDir.resolve("src.txt"), "hello").toFile();
+        final java.net.URL failIfOpened = java.net.URL.of(java.net.URI.create("testnoop://example/item"), new java.net.URLStreamHandler() {
+            @Override
+            protected java.net.URLConnection openConnection(final java.net.URL u) {
+                throw new AssertionError("URLConnection must not be opened for invalid empty File destination");
+            }
+        });
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.copyURLToFile(failIfOpened, new File("")));
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.copyFile(srcFile, new File("")));
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.zip(srcFile, new File("")));
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.touch(new File("")));
+        assertFalse(IOUtil.isDirectory(new File(""), new java.nio.file.LinkOption[0]));
+        assertFalse(IOUtil.isDirectory(new File(""), java.nio.file.LinkOption.NOFOLLOW_LINKS));
+        assertFalse(IOUtil.isRegularFile(new File(""), new java.nio.file.LinkOption[0]));
+        assertFalse(IOUtil.isSymbolicLink(new File("")));
+        assertFalse(IOUtil.isSymbolicLinkOrJunction(new File("")));
+
+        // S34-02: deleteFilesFromDirectory normalizes trailing self-reference on target
+        final File subToClean = tempDir.resolve("clean_me").toFile();
+        assertTrue(subToClean.mkdirs());
+        Files.writeString(new File(subToClean, "a.txt").toPath(), "a");
+        assertTrue(IOUtil.deleteFilesFromDirectory(new File(subToClean, "."), (p, f) -> {
+            assertEquals(subToClean, p);
+            return true;
+        }));
+        assertEquals(0, subToClean.list().length);
+        if (IOUtil.IS_OS_WINDOWS) {
+            Files.writeString(new File(subToClean, "b.txt").toPath(), "b");
+            assertTrue(IOUtil.deleteFilesFromDirectory(new File(subToClean, "...")));
+            assertEquals(0, subToClean.list().length);
+        }
+
+        // S34-04: copy(Path, OutputStream) rejects directory Path with IllegalArgumentException
+        assertThrows(IllegalArgumentException.class, () -> IOUtil.copy(tempDir, new java.io.ByteArrayOutputStream()));
+
+        // S34-05: 2-arg split / splitBySize / splitByLine validate file before parent directory
+        final File rootDir = tempDir.getRoot().toFile();
+        final IllegalArgumentException splitEx = assertThrows(IllegalArgumentException.class, () -> IOUtil.split(rootDir, 2));
+        assertFalse(splitEx.getMessage().contains("destination directory"));
+        final IllegalArgumentException splitSizeEx = assertThrows(IllegalArgumentException.class, () -> IOUtil.splitBySize(rootDir, 10L));
+        assertFalse(splitSizeEx.getMessage().contains("destination directory"));
+        final IllegalArgumentException splitLineEx = assertThrows(IllegalArgumentException.class, () -> IOUtil.splitByLine(rootDir, 2));
+        assertFalse(splitLineEx.getMessage().contains("destination directory"));
     }
 }

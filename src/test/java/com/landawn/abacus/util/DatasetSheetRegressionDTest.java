@@ -14,7 +14,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.ConcurrentModificationException;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -414,28 +413,9 @@ public class DatasetSheetRegressionDTest extends TestBase {
         }
     }
 
+    // A structural change while a columns() stream is outstanding is unsupported and not checked since 2026-11-27.
     @Nested
-    public class B06_ColumnsStreamIsFailFast extends TestBase {
-
-        @Test
-        public void structuralChangeAfterCreationThrowsConcurrentModification() {
-            final Dataset ds = ab(new Object[] { 1, 2 });
-            final Stream<ImmutableList<Object>> columns = ds.columns();
-
-            ds.removeColumn("b");
-
-            assertThrows(ConcurrentModificationException.class, columns::toList);
-        }
-
-        @Test
-        public void addingARowInvalidatesToo() {
-            final Dataset ds = ab(new Object[] { 1, 2 });
-            final Stream<ImmutableList<Object>> columns = ds.columns();
-
-            ds.addRow(new Object[] { 3, 4 });
-
-            assertThrows(ConcurrentModificationException.class, columns::toList);
-        }
+    public class B06_ColumnsStreamStaysLive extends TestBase {
 
         @Test
         public void valueWritesDoNotInvalidateAndViewsStayLive() {

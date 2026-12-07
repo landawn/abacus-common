@@ -20,7 +20,9 @@ package com.landawn.abacus.util;
  * <p>This class is a specialized version of {@code Indexed<Integer>} for primitive int
  * values, providing better performance by avoiding boxing/unboxing overhead.</p>
  *
- * <p>The class is immutable and extends {@link AbstractIndexed}.</p>
+ * <p>This class is immutable. The index is stored as a {@code long}; read it as an {@code int} via
+ * {@link #index()} (which throws {@link ArithmeticException} on overflow) or as a {@code long} via
+ * {@link #longIndex()}.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -38,6 +40,7 @@ package com.landawn.abacus.util;
  * @see IndexedFloat
  * @see IndexedDouble
  */
+@com.landawn.abacus.annotation.Immutable
 public final class IndexedInt extends AbstractIndexed {
 
     /** The int value associated with the index. */
@@ -99,8 +102,8 @@ public final class IndexedInt extends AbstractIndexed {
     /**
      * Returns the int value stored in this IndexedInt instance.
      *
-     * <p>The index associated with this value can be retrieved through the {@link #index()}
-     * method inherited from {@link AbstractIndexed}.</p>
+     * <p>The index associated with this value can be retrieved through {@link #index()}
+     * or {@link #longIndex()}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -147,7 +150,7 @@ public final class IndexedInt extends AbstractIndexed {
      */
     @Override
     public boolean equals(final Object obj) {
-        return obj instanceof IndexedInt && ((IndexedInt) obj).index == index && N.equals(((IndexedInt) obj).value, value);
+        return this == obj || (obj instanceof IndexedInt other && other.index == index && other.value == value);
     }
 
     /**

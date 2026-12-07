@@ -21,7 +21,10 @@ import static org.slf4j.spi.LocationAwareLogger.TRACE_INT;
 import static org.slf4j.spi.LocationAwareLogger.WARN_INT;
 
 import org.slf4j.helpers.NOPLoggerFactory;
+import org.slf4j.helpers.SubstituteLogger;
 import org.slf4j.spi.LocationAwareLogger;
+
+import com.landawn.abacus.util.N;
 
 /**
  * Logger implementation that delegates to SLF4J (Simple Logging Facade for Java).
@@ -58,12 +61,32 @@ class SLF4JLogger extends AbstractLogger {
 
     private final LocationAwareLogger locationAwareLogger;
 
+    private final SubstituteLogger substituteLogger;
+
+    // Resolves LocationAwareLogger dynamically if this wrapper was created re-entrantly during SLF4J's
+    // ONGOING_INITIALIZATION phase (when getLogger returns a SubstituteLogger whose delegate is bound later).
+    private LocationAwareLogger resolveLocationAwareLogger() {
+        if (locationAwareLogger != null) {
+            return locationAwareLogger;
+        }
+
+        if (substituteLogger != null && !substituteLogger.isDelegateNull()) {
+            final org.slf4j.Logger delegate = substituteLogger.delegate();
+
+            if (delegate instanceof LocationAwareLogger lal) {
+                return lal;
+            }
+        }
+
+        return null;
+    }
+
     /**
      * @throws NullPointerException if {@code level} is {@code null}.
      */
     @Override
     void log(final LogLevel level, final String message) throws NullPointerException {
-        if (locationAwareLogger == null) {
+        if (resolveLocationAwareLogger() == null) {
             super.log(level, message);
         } else {
             log(level, message, null);
@@ -75,7 +98,9 @@ class SLF4JLogger extends AbstractLogger {
      */
     @Override
     void log(final LogLevel level, final String message, final Throwable throwable) throws NullPointerException {
-        if (locationAwareLogger == null) {
+        final LocationAwareLogger lal = resolveLocationAwareLogger();
+
+        if (lal == null) {
             super.log(level, message, throwable);
         } else {
             final int backendLevel = switch (level) {
@@ -85,7 +110,7 @@ class SLF4JLogger extends AbstractLogger {
                 case WARN -> WARN_INT;
                 case ERROR -> ERROR_INT;
             };
-            locationAwareLogger.log(null, AbstractLogger.class.getName(), backendLevel, message, null, throwable);
+            lal.log(null, AbstractLogger.class.getName(), backendLevel, message, null, throwable);
         }
     }
 
@@ -93,8 +118,9 @@ class SLF4JLogger extends AbstractLogger {
      * Constructs a SLF4JLogger with the specified name.
      *
      * <p>This constructor obtains a SLF4J logger instance from the SLF4J {@code LoggerFactory}.
-     * If SLF4J is not properly initialized (i.e., using {@link NOPLoggerFactory}), a
-     * {@link RuntimeException} is thrown.</p>
+     * If SLF4J resolves to {@link NOPLoggerFactory} (for example when no SLF4J provider is bound on
+     * the classpath or {@code slf4j-nop} is active), a {@link RuntimeException} is thrown so
+     * {@link LoggerFactory} can fall back to the next logging backend.</p>
      *
      * <p>If the obtained logger implements {@link LocationAwareLogger}, it will be used for
      * logging at all levels to provide accurate caller location information.</p>
@@ -111,18 +137,29 @@ class SLF4JLogger extends AbstractLogger {
      * logger.info("SLF4J logger initialized");
      * }</pre>
      *
-     * @param name the name of the logger
-     * @throws RuntimeException if no SLF4J binding is on the classpath, so
-     *         {@code org.slf4j.LoggerFactory.getILoggerFactory()} resolves to a {@code NOPLoggerFactory}
+     * @param name the name of the logger; must not be {@code null}
+     * @throws IllegalArgumentException if {@code name} is {@code null}
+     * @throws RuntimeException if {@code org.slf4j.LoggerFactory.getILoggerFactory()} resolves to
+     *         {@link NOPLoggerFactory} (no SLF4J provider bound or {@code slf4j-nop} active)
      */
     public SLF4JLogger(final String name) throws RuntimeException {
         super(name);
-        if (org.slf4j.LoggerFactory.getILoggerFactory() instanceof NOPLoggerFactory) {
+
+        final org.slf4j.ILoggerFactory factory = org.slf4j.LoggerFactory.getILoggerFactory();
+
+        if (factory instanceof NOPLoggerFactory) {
             throw new RuntimeException("Failed to initialize SLF4J Logger Factory");
         }
 
-        loggerImpl = org.slf4j.LoggerFactory.getLogger(name);
-        locationAwareLogger = loggerImpl instanceof LocationAwareLogger ? ((LocationAwareLogger) loggerImpl) : null;
+        // Do not synchronize on org.slf4j.LoggerFactory.class when SLF4J returns SubstituteLoggerFactory:
+        // SLF4J intentionally returns it lock-free during ONGOING_INITIALIZATION while holding
+        // org.slf4j.LoggerFactory.class across performInitialization(). Acquiring that monitor while
+        // com.landawn.abacus.logging.LoggerFactory.class is held would cause an AB-BA deadlock if an SLF4J
+        // provider or appender calls LoggerFactory.getLogger(...) during initialization. Once SLF4J finishes
+        // binding, resolveLocationAwareLogger() dynamically picks up any LocationAwareLogger delegate.
+        loggerImpl = factory.getLogger(name);
+        locationAwareLogger = loggerImpl instanceof LocationAwareLogger lal ? lal : null;
+        substituteLogger = loggerImpl instanceof SubstituteLogger sub ? sub : null;
     }
 
     /**
@@ -131,14 +168,17 @@ class SLF4JLogger extends AbstractLogger {
      * <p>Intended primarily for testing and advanced scenarios where a specific SLF4J logger
      * needs to be wrapped without going through {@link org.slf4j.LoggerFactory}.</p>
      *
-     * @param name the name of the logger
-     * @param loggerImpl the SLF4J logger instance to delegate to; if it implements
+     * @param name the name of the logger; must not be {@code null}
+     * @param loggerImpl the SLF4J logger instance to delegate to; must not be {@code null}; if it implements
      *                   {@link LocationAwareLogger}, location-aware logging is used
+     * @throws IllegalArgumentException if {@code name} or {@code loggerImpl} is {@code null}
      */
     SLF4JLogger(final String name, final org.slf4j.Logger loggerImpl) {
         super(name);
+        N.checkArgNotNull(loggerImpl, "loggerImpl");
         this.loggerImpl = loggerImpl;
-        locationAwareLogger = loggerImpl instanceof LocationAwareLogger ? ((LocationAwareLogger) loggerImpl) : null;
+        locationAwareLogger = loggerImpl instanceof LocationAwareLogger lal ? lal : null;
+        substituteLogger = loggerImpl instanceof SubstituteLogger sub ? sub : null;
     }
 
     /**
@@ -169,10 +209,11 @@ class SLF4JLogger extends AbstractLogger {
      */
     @Override
     public void trace(final String msg) {
-        if (locationAwareLogger == null) {
+        final LocationAwareLogger lal = resolveLocationAwareLogger();
+        if (lal == null) {
             loggerImpl.trace(msg);
         } else {
-            locationAwareLogger.log(null, FQCN, TRACE_INT, msg, null, null);
+            lal.log(null, FQCN, TRACE_INT, msg, null, null);
         }
     }
 
@@ -194,10 +235,11 @@ class SLF4JLogger extends AbstractLogger {
      */
     @Override
     public void trace(final String msg, final Throwable t) {
-        if (locationAwareLogger == null) {
+        final LocationAwareLogger lal = resolveLocationAwareLogger();
+        if (lal == null) {
             loggerImpl.trace(msg, t);
         } else {
-            locationAwareLogger.log(null, FQCN, TRACE_INT, msg, null, t);
+            lal.log(null, FQCN, TRACE_INT, msg, null, t);
         }
     }
 
@@ -229,10 +271,11 @@ class SLF4JLogger extends AbstractLogger {
      */
     @Override
     public void debug(final String msg) {
-        if (locationAwareLogger == null) {
+        final LocationAwareLogger lal = resolveLocationAwareLogger();
+        if (lal == null) {
             loggerImpl.debug(msg);
         } else {
-            locationAwareLogger.log(null, FQCN, DEBUG_INT, msg, null, null);
+            lal.log(null, FQCN, DEBUG_INT, msg, null, null);
         }
     }
 
@@ -254,10 +297,11 @@ class SLF4JLogger extends AbstractLogger {
      */
     @Override
     public void debug(final String msg, final Throwable t) {
-        if (locationAwareLogger == null) {
+        final LocationAwareLogger lal = resolveLocationAwareLogger();
+        if (lal == null) {
             loggerImpl.debug(msg, t);
         } else {
-            locationAwareLogger.log(null, FQCN, DEBUG_INT, msg, null, t);
+            lal.log(null, FQCN, DEBUG_INT, msg, null, t);
         }
     }
 
@@ -289,10 +333,11 @@ class SLF4JLogger extends AbstractLogger {
      */
     @Override
     public void info(final String msg) {
-        if (locationAwareLogger == null) {
+        final LocationAwareLogger lal = resolveLocationAwareLogger();
+        if (lal == null) {
             loggerImpl.info(msg);
         } else {
-            locationAwareLogger.log(null, FQCN, INFO_INT, msg, null, null);
+            lal.log(null, FQCN, INFO_INT, msg, null, null);
         }
     }
 
@@ -314,10 +359,11 @@ class SLF4JLogger extends AbstractLogger {
      */
     @Override
     public void info(final String msg, final Throwable t) {
-        if (locationAwareLogger == null) {
+        final LocationAwareLogger lal = resolveLocationAwareLogger();
+        if (lal == null) {
             loggerImpl.info(msg, t);
         } else {
-            locationAwareLogger.log(null, FQCN, INFO_INT, msg, null, t);
+            lal.log(null, FQCN, INFO_INT, msg, null, t);
         }
     }
 
@@ -349,10 +395,11 @@ class SLF4JLogger extends AbstractLogger {
      */
     @Override
     public void warn(final String msg) {
-        if (locationAwareLogger == null) {
+        final LocationAwareLogger lal = resolveLocationAwareLogger();
+        if (lal == null) {
             loggerImpl.warn(msg);
         } else {
-            locationAwareLogger.log(null, FQCN, WARN_INT, msg, null, null);
+            lal.log(null, FQCN, WARN_INT, msg, null, null);
         }
     }
 
@@ -374,10 +421,11 @@ class SLF4JLogger extends AbstractLogger {
      */
     @Override
     public void warn(final String msg, final Throwable t) {
-        if (locationAwareLogger == null) {
+        final LocationAwareLogger lal = resolveLocationAwareLogger();
+        if (lal == null) {
             loggerImpl.warn(msg, t);
         } else {
-            locationAwareLogger.log(null, FQCN, WARN_INT, msg, null, t);
+            lal.log(null, FQCN, WARN_INT, msg, null, t);
         }
     }
 
@@ -409,10 +457,11 @@ class SLF4JLogger extends AbstractLogger {
      */
     @Override
     public void error(final String msg) {
-        if (locationAwareLogger == null) {
+        final LocationAwareLogger lal = resolveLocationAwareLogger();
+        if (lal == null) {
             loggerImpl.error(msg);
         } else {
-            locationAwareLogger.log(null, FQCN, ERROR_INT, msg, null, null);
+            lal.log(null, FQCN, ERROR_INT, msg, null, null);
         }
     }
 
@@ -438,10 +487,11 @@ class SLF4JLogger extends AbstractLogger {
      */
     @Override
     public void error(final String msg, final Throwable t) {
-        if (locationAwareLogger == null) {
+        final LocationAwareLogger lal = resolveLocationAwareLogger();
+        if (lal == null) {
             loggerImpl.error(msg, t);
         } else {
-            locationAwareLogger.log(null, FQCN, ERROR_INT, msg, null, t);
+            lal.log(null, FQCN, ERROR_INT, msg, null, t);
         }
     }
 }

@@ -20,10 +20,13 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.RowId;
 import java.sql.SQLException;
+import java.util.Objects;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
 import com.landawn.abacus.util.CharacterWriter;
+import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.cs;
 
 /**
  * Type handler for {@link RowId} objects and their driver-specific implementations.
@@ -45,7 +48,7 @@ import com.landawn.abacus.util.CharacterWriter;
  * <ul>
  *   <li>This type is NOT serializable (isSerializable() returns false)</li>
  *   <li>valueOf(String) operation is not supported and will throw UnsupportedOperationException</li>
- *   <li>valueOf(Object) returns an object that already is a RowId unchanged, maps null to null, and rejects
+ *   <li>valueOf(Object) returns an object that already is an instance of {@link #javaType()} unchanged, maps null to null, and rejects
  *       everything else</li>
  *   <li>stringOf() is supported for display purposes but the result cannot be converted back to RowId</li>
  *   <li>RowId lifetime and validity are database-specific; query
@@ -100,9 +103,11 @@ public class RowIdType extends AbstractType<RowId> {
      * The class is retained as metadata; the handler name remains {@code "RowId"}.
      *
      * @param targetClass the RowId interface or implementation class managed by this handler
+     * @throws IllegalArgumentException if {@code targetClass} is {@code null}
      */
     RowIdType(final Class<? extends RowId> targetClass) {
         super(ROW_ID);
+        N.checkArgNotNull(targetClass, cs.targetClass);
         this.clazz = (Class<RowId>) targetClass;
     }
 
@@ -183,23 +188,24 @@ public class RowIdType extends AbstractType<RowId> {
     }
 
     /**
-     * Returns {@code obj} unchanged if it already is a {@link RowId}; otherwise the conversion is not supported.
+     * Returns {@code obj} unchanged if it already is an instance of the {@link RowId} class handled by this type;
+     * otherwise the conversion is not supported.
      * Unlike the inherited default, this method never serializes the value: {@code AbstractType.valueOf(Object)}
      * renders {@code obj} with the handler registered for its own runtime class and feeds that text to
      * {@link #valueOf(String)}, which always throws - a {@code RowId} cannot be rebuilt from text.
      *
      * @param obj the object to convert; may be {@code null}
-     * @return the same {@link RowId} instance if {@code obj} is a {@link RowId}, or {@code null} if {@code obj}
+     * @return the same {@link RowId} instance if {@code obj} is an instance of {@link #javaType()}, or {@code null} if {@code obj}
      *         is {@code null}
-     * @throws UnsupportedOperationException if {@code obj} is non-null and not a {@link RowId}
+     * @throws UnsupportedOperationException if {@code obj} is non-null and not an instance of {@link #javaType()}
      */
     @MayReturnNull
     @Override
     public RowId valueOf(final Object obj) throws UnsupportedOperationException {
         if (obj == null) {
             return null; // NOSONAR
-        } else if (obj instanceof RowId value) {
-            return value;
+        } else if (clazz.isInstance(obj)) {
+            return clazz.cast(obj);
         }
 
         throw new UnsupportedOperationException("RowId cannot be created from " + obj.getClass().getName());
@@ -268,7 +274,7 @@ public class RowIdType extends AbstractType<RowId> {
      *
      * @param statement the PreparedStatement to set the parameter on
      * @param columnIndex the 1-based index of the parameter to set
-     * @param x the RowId value to set as the parameter
+     * @param x the RowId value to set as the parameter; may be {@code null}
      * @throws NullPointerException if {@code statement} is null when the JDBC operation is invoked
      * @throws SQLException if a database access error occurs or the parameter index is invalid
      */
@@ -290,7 +296,7 @@ public class RowIdType extends AbstractType<RowId> {
      *
      * @param statement the CallableStatement to set the parameter on
      * @param parameterName the name of the parameter to set
-     * @param x the RowId value to set as the parameter
+     * @param x the RowId value to set as the parameter; may be {@code null}
      * @throws NullPointerException if {@code statement} is null when the JDBC operation is invoked
      * @throws SQLException if a database access error occurs or the parameter name is not found
      */
@@ -300,9 +306,31 @@ public class RowIdType extends AbstractType<RowId> {
     }
 
     /**
+     * Appends the display representation of a {@link RowId} to the given {@link Appendable}.
+     * Validates that {@code appendable} is non-null before invoking {@link #stringOf(RowId)}.
+     * Appends {@code "null"} when {@code x} is {@code null} or {@link RowId#toString()} returns {@code null}.
+     *
+     * @param appendable the destination to append to; must not be {@code null}
+     * @param x the RowId value to append; may be {@code null}
+     * @throws NullPointerException if {@code appendable} is {@code null}
+     * @throws IOException if writing to {@code appendable} fails
+     */
+    @Override
+    public void appendTo(final Appendable appendable, final RowId x) throws NullPointerException, IOException {
+        Objects.requireNonNull(appendable);
+
+        if (x == null) {
+            appendable.append(NULL_STRING);
+        } else {
+            appendable.append(stringOf(x));
+        }
+    }
+
+    /**
      * Writes the character representation of a RowId to the given CharacterWriter.
-     * If the RowId is {@code null}, writes "null". Otherwise, writes the string representation
-     * of the RowId obtained from its toString() method.
+     * Validates that {@code writer} is non-null before invoking {@link #stringOf(RowId)}.
+     * If the RowId is {@code null}, or if its {@code toString()} method returns {@code null}, writes "null".
+     * Otherwise, writes the string representation of the RowId obtained from its {@code toString()} method.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -325,17 +353,25 @@ public class RowIdType extends AbstractType<RowId> {
      * neither applies JSON/XML quoting or escaping.
      *
      * @param writer the CharacterWriter to write to
-     * @param x the RowId to write
+     * @param x the RowId to write; may be {@code null}
      * @param config the serialization configuration (currently unused for RowId)
      * @throws NullPointerException if {@code writer} is {@code null}.
      * @throws IOException if writing the row identifier representation or null literal to {@code writer} fails
      */
     @Override
     public void serializeTo(final CharacterWriter writer, final RowId x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
+        Objects.requireNonNull(writer);
+
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
         } else {
-            writer.write(stringOf(x));
+            final String str = stringOf(x);
+
+            if (str == null) {
+                writer.write(NULL_CHAR_ARRAY);
+            } else {
+                writer.write(str);
+            }
         }
     }
 }

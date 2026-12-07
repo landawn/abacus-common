@@ -607,4 +607,14 @@ public class TraverserTest extends TestBase {
         assertThrows(NullPointerException.class, () -> Traverser.FILES.breadthFirst((File) null));
         assertThrows(NullPointerException.class, () -> Traverser.PATHS.depthFirstPreOrder((Path) null));
     }
+
+    @Test
+    public void testForTreeAndForGraphAcceptContravariantInputAndCovariantIterable() {
+        final java.util.function.Function<Object, List<Integer>> fn = obj -> obj.equals(1) ? List.of(2, 3) : List.of();
+        final Traverser<Number> tree = Traverser.forTree(fn);
+        final Traverser<Number> graph = Traverser.forGraph(fn);
+
+        assertEquals(List.<Number> of(1, 2, 3), tree.breadthFirst(1).toList());
+        assertEquals(List.<Number> of(1, 2, 3), graph.breadthFirst(1).toList());
+    }
 }

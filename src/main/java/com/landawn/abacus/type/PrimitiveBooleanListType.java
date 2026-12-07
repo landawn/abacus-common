@@ -76,7 +76,7 @@ public final class PrimitiveBooleanListType extends AbstractPrimitiveListType<Bo
     /**
      * Returns the Type object for the boolean element type.
      *
-     * @return the Type object representing Boolean/boolean elements
+     * @return the Type object representing primitive {@code boolean} elements
      */
     @Override
     public Type<Boolean> elementType() {
@@ -86,7 +86,7 @@ public final class PrimitiveBooleanListType extends AbstractPrimitiveListType<Bo
     /**
      * Returns the parameter types associated with this list type.
      *
-     * @return an immutable list containing the Boolean Type that describes the elements of this list type
+     * @return an immutable list containing the primitive {@code boolean} Type that describes the elements of this list type
      * @see #elementType()
      */
     @Override
@@ -152,6 +152,28 @@ public final class PrimitiveBooleanListType extends AbstractPrimitiveListType<Bo
     }
 
     /**
+     * Converts an object to a {@link BooleanList}, copying an existing {@code BooleanList} or {@code boolean[]}
+     * directly when using the built-in {@code boolean[]} handler.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return the converted {@code BooleanList}, or {@code null} if {@code obj} is {@code null}
+     */
+    @MayReturnNull
+    @Override
+    public BooleanList valueOf(final Object obj) {
+        if (obj == null) {
+            return null;
+        } else if (obj instanceof BooleanList list && arrayType instanceof PrimitiveBooleanArrayType) {
+            return list.copy();
+        } else if (obj instanceof String str) {
+            return valueOf(str);
+        }
+
+        final boolean[] array = arrayType.valueOf(obj);
+        return array == null ? null : BooleanList.of(array);
+    }
+
+    /**
      * Appends the logical elements of a {@link BooleanList} to the destination using the array-type text format.
      * With the built-in handler, elements are separated by a comma and a space and enclosed in square brackets.
      * An empty list produces {@code []}; a {@code null} list produces the literal {@code "null"}.
@@ -163,10 +185,9 @@ public final class PrimitiveBooleanListType extends AbstractPrimitiveListType<Bo
      * @param x the list to append; may be {@code null}
      * @throws NullPointerException if {@code appendable} is {@code null}
      * @throws IOException if writing to the destination fails
-     * @implNote With the built-in array handler and a destination known not to invoke application callbacks,
-     * this method reads the backing array directly up to {@code x.size()}. Otherwise, it delegates to the cached
-     * array handler with a snapshot of the logical elements, taken before invoking destination or handler callbacks.
-     * Neither path trims the list or includes unused backing-array capacity.
+     * @implNote With the built-in array handler, this method reads the backing array directly up to {@code x.size()}.
+     * A custom cached array handler instead receives a copy containing only the logical elements. Neither path trims
+     * the list or includes unused backing-array capacity. The list must not be modified during this call.
      * @see #arrayType()
      * @see #serializeTo(CharacterWriter, BooleanList, JsonXmlSerConfig)
      */
@@ -175,7 +196,7 @@ public final class PrimitiveBooleanListType extends AbstractPrimitiveListType<Bo
     public void appendTo(final Appendable appendable, final BooleanList x) throws NullPointerException, IOException {
         if (x == null) {
             appendable.append(NULL_STRING);
-        } else if (arrayType instanceof PrimitiveBooleanArrayType && canWriteDirectly(appendable)) {
+        } else if (arrayType instanceof PrimitiveBooleanArrayType) {
             appendTo(appendable, x.internalArray(), x.size());
         } else {
             arrayType.appendTo(appendable, x.toArray());
@@ -195,11 +216,9 @@ public final class PrimitiveBooleanListType extends AbstractPrimitiveListType<Bo
      * @param config the serialization configuration; may be {@code null} and is passed unchanged when delegating to the array handler
      * @throws NullPointerException if {@code writer} is {@code null}
      * @throws IOException if writing to the destination fails
-     * @implNote With the built-in array handler, a writer known not to invoke application callbacks, and either
-     * a {@code null} configuration or an unextended built-in JSON/XML configuration, this method reads the backing
-     * array directly up to {@code x.size()}. Otherwise, it delegates to the cached array handler with a snapshot of
-     * the logical elements, taken before invoking writer, configuration, or handler callbacks. Neither path trims
-     * the list or includes unused backing-array capacity.
+     * @implNote With the built-in array handler, this method reads the backing array directly up to {@code x.size()}.
+     * A custom cached array handler instead receives a copy containing only the logical elements. Neither path trims
+     * the list or includes unused backing-array capacity. The list must not be modified during this call.
      * @see #arrayType()
      * @see #appendTo(Appendable, BooleanList)
      */
@@ -208,7 +227,7 @@ public final class PrimitiveBooleanListType extends AbstractPrimitiveListType<Bo
     public void serializeTo(final CharacterWriter writer, final BooleanList x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
-        } else if (arrayType instanceof PrimitiveBooleanArrayType && canWriteDirectly(writer, config)) {
+        } else if (arrayType instanceof PrimitiveBooleanArrayType) {
             serializeTo(writer, x.internalArray(), x.size());
         } else {
             arrayType.serializeTo(writer, x.toArray(), config);

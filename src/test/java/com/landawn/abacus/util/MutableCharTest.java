@@ -196,4 +196,19 @@ public class MutableCharTest extends TestBase {
         assertFalse(map.containsKey(MutableChar.of('B')));
         assertEquals(1, map.size()); // still there, just unreachable
     }
+
+    @Test
+    public void testSetIfNullAndExceptionAndDefaultConstructor() {
+        final MutableChar def = new MutableChar();
+        assertEquals('\0', def.value());
+
+        final MutableChar mc = MutableChar.of('A');
+        assertThrows(IllegalArgumentException.class, () -> mc.setIf(null, 'Z'));
+        assertEquals('A', mc.value());
+
+        assertThrows(IllegalStateException.class, () -> mc.setIf(c -> {
+            throw new IllegalStateException("boom");
+        }, 'Z'));
+        assertEquals('A', mc.value());
+    }
 }

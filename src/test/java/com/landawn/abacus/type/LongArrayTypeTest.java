@@ -18,7 +18,10 @@ import org.junit.jupiter.api.Test;
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.parser.JsonSerConfig;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
+import com.landawn.abacus.parser.XmlSerConfig;
+import com.landawn.abacus.util.BufferedCsvWriter;
 import com.landawn.abacus.util.BufferedJsonWriter;
+import com.landawn.abacus.util.BufferedXmlWriter;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.Objectory;
 
@@ -281,4 +284,81 @@ public class LongArrayTypeTest extends TestBase {
     }
 
     // ---- deep review 2026-09-25 G014 end ----
+
+    @Test
+    public void testSerializeTo_escapeQuotationOnNonJsonWriters() throws IOException {
+        final Long[] arrayWithNull = { 123L, null, -456L };
+
+        // XML writer with double-quote stringQuotation and writeLongAsString=true
+        final BufferedXmlWriter xmlDoubleQuote = Objectory.createBufferedXmlWriter();
+        try {
+            longArrayType.serializeTo(xmlDoubleQuote, arrayWithNull, XmlSerConfig.create().setWriteLongAsString(true).setStringQuotation('"'));
+            assertEquals("[&quot;123&quot;, null, &quot;-456&quot;]", xmlDoubleQuote.toString());
+        } finally {
+            Objectory.recycle(xmlDoubleQuote);
+        }
+
+        // XML writer with single-quote stringQuotation and writeNullNumberAsZero=true
+        final BufferedXmlWriter xmlSingleQuoteZero = Objectory.createBufferedXmlWriter();
+        try {
+            longArrayType.serializeTo(xmlSingleQuoteZero, arrayWithNull,
+                    XmlSerConfig.create().setWriteLongAsString(true).setStringQuotation('\'').setWriteNullNumberAsZero(true));
+            assertEquals("[&apos;123&apos;, &apos;0&apos;, &apos;-456&apos;]", xmlSingleQuoteZero.toString());
+        } finally {
+            Objectory.recycle(xmlSingleQuoteZero);
+        }
+
+        // XML writer with default stringQuotation=0 does not enter escapeQuotation branch
+        final BufferedXmlWriter xmlNoQuote = Objectory.createBufferedXmlWriter();
+        try {
+            longArrayType.serializeTo(xmlNoQuote, arrayWithNull, XmlSerConfig.create().setWriteLongAsString(true));
+            assertEquals("[123, null, -456]", xmlNoQuote.toString());
+        } finally {
+            Objectory.recycle(xmlNoQuote);
+        }
+
+        // CSV writer with writeLongAsString=true and double-quote escapes quotes as ""
+        final BufferedCsvWriter csvWriter = Objectory.createBufferedCsvWriter();
+        try {
+            longArrayType.serializeTo(csvWriter, arrayWithNull, JsonSerConfig.create().setWriteLongAsString(true).setStringQuotation('"'));
+            assertEquals("[\"\"123\"\", null, \"\"-456\"\"]", csvWriter.toString());
+        } finally {
+            Objectory.recycle(csvWriter);
+        }
+
+        // CSV writer with writeNullNumberAsZero=true
+        final BufferedCsvWriter csvZeroWriter = Objectory.createBufferedCsvWriter();
+        try {
+            longArrayType.serializeTo(csvZeroWriter, arrayWithNull,
+                    JsonSerConfig.create().setWriteLongAsString(true).setStringQuotation('"').setWriteNullNumberAsZero(true));
+            assertEquals("[\"\"123\"\", \"\"0\"\", \"\"-456\"\"]", csvZeroWriter.toString());
+        } finally {
+            Objectory.recycle(csvZeroWriter);
+        }
+
+        // JSON writer keeps raw unescaped quotes (does not enter escapeQuotation branch)
+        final BufferedJsonWriter jsonWriter = Objectory.createBufferedJsonWriter();
+        try {
+            longArrayType.serializeTo(jsonWriter, arrayWithNull, JsonSerConfig.create().setWriteLongAsString(true).setWriteNullNumberAsZero(true));
+            assertEquals("[\"123\", \"0\", \"-456\"]", jsonWriter.toString());
+        } finally {
+            Objectory.recycle(jsonWriter);
+        }
+
+        final StringBuilder sb = new StringBuilder();
+        longArrayType.appendTo(sb, arrayWithNull);
+        assertEquals("[123, null, -456]", sb.toString());
+
+        final StringBuffer sbuf = new StringBuffer();
+        longArrayType.appendTo(sbuf, arrayWithNull);
+        assertEquals("[123, null, -456]", sbuf.toString());
+
+        final BufferedJsonWriter appendJsonWriter = Objectory.createBufferedJsonWriter();
+        try {
+            longArrayType.appendTo(appendJsonWriter, arrayWithNull);
+            assertEquals("[123, null, -456]", appendJsonWriter.toString());
+        } finally {
+            Objectory.recycle(appendJsonWriter);
+        }
+    }
 }

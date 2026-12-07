@@ -90,6 +90,40 @@ public class ZonedDateTimeTypeTest extends TestBase {
         assertEquals(123456789, zonedDateTimeType.valueOf(zdt).getNano());
     }
 
+    // valueOf(Object) converts an OffsetDateTime directly (OffsetDateTime.toZonedDateTime()) instead of through its text.
+    @Test
+    public void testValueOf_Object_OffsetDateTime_wholeMinuteValue() {
+        // OffsetDateTime.toString() drops the ":00" seconds of a whole-minute value
+        final java.time.OffsetDateTime odt = java.time.OffsetDateTime.parse("2023-10-15T10:30:00+02:00");
+        assertEquals("2023-10-15T10:30+02:00", odt.toString());
+
+        final ZonedDateTime result = zonedDateTimeType.valueOf((Object) odt);
+        assertEquals(ZonedDateTime.of(2023, 10, 15, 10, 30, 0, 0, ZoneOffset.ofHours(2)), result);
+        assertEquals(odt.toInstant(), result.toInstant());
+        assertEquals(odt.toLocalDateTime(), result.toLocalDateTime());
+        assertEquals(0, result.getSecond());
+        assertEquals(0, result.getNano());
+
+        // whole-hour UTC value
+        final java.time.OffsetDateTime utc = java.time.OffsetDateTime.of(2023, 10, 15, 10, 0, 0, 0, ZoneOffset.UTC);
+        assertEquals(ZonedDateTime.of(2023, 10, 15, 10, 0, 0, 0, ZoneOffset.UTC), zonedDateTimeType.valueOf((Object) utc));
+    }
+
+    @Test
+    public void testValueOf_Object_OffsetDateTime_preservesOffsetAsZone() {
+        final java.time.OffsetDateTime odt = java.time.OffsetDateTime.of(2023, 12, 25, 10, 30, 45, 123456789, ZoneOffset.ofHoursMinutes(-5, -30));
+        final ZonedDateTime result = zonedDateTimeType.valueOf((Object) odt);
+
+        // the offset is kept (as the zone); the value is not moved to the default zone or to UTC
+        assertEquals(ZoneOffset.ofHoursMinutes(-5, -30), result.getZone());
+        assertEquals(ZoneOffset.ofHoursMinutes(-5, -30), result.getOffset());
+        assertEquals(odt.toLocalDateTime(), result.toLocalDateTime());
+        assertEquals(123456789, result.getNano());
+        assertEquals(odt.toInstant(), result.toInstant());
+        assertEquals(odt, result.toOffsetDateTime());
+        assertEquals(odt.toZonedDateTime(), result);
+    }
+
     @Test
     public void testValueOf_Object_Date_and_Calendar() {
         long millis = 1703502645123L;
@@ -510,5 +544,45 @@ public class ZonedDateTimeTypeTest extends TestBase {
 
         // A java.util.Date carries no zone, so it keeps being read in the default zone.
         assertEquals(ZoneId.systemDefault(), zonedDateTimeType.valueOf(new Date(millis)).getZone());
+    }
+
+    @Test
+    public void testReviewS14_temporalConversionsSerializeToNullCheckAndCharArrayFastPath() {
+        // S14-01: OffsetDateTime with non-zero offset seconds and year 0000/+10000 Instants convert directly without string-parse failure
+        final java.time.OffsetDateTime oddOffset = java.time.OffsetDateTime.of(2025, 1, 15, 10, 30, 0, 0, java.time.ZoneOffset.ofHoursMinutesSeconds(1, 0, 5));
+        final Instant yearZero = Instant.parse("0000-06-15T00:00:00.123456789Z");
+        final Instant yearTenK = Instant.parse("+10000-01-01T00:00:00Z");
+
+        assertEquals(oddOffset.toInstant().toEpochMilli(), Type.of(Date.class).valueOf((Object) oddOffset).getTime());
+        assertEquals(yearZero.toEpochMilli(), Type.of(java.sql.Date.class).valueOf((Object) yearZero).getTime());
+        assertEquals(yearTenK.toEpochMilli(), Type.of(java.sql.Time.class).valueOf((Object) yearTenK).getTime());
+
+        final java.sql.Timestamp ts = Type.of(java.sql.Timestamp.class).valueOf((Object) yearZero);
+        assertEquals(yearZero.toEpochMilli(), ts.getTime());
+        assertEquals(123_456_789, ts.getNanos());
+
+        assertEquals(oddOffset.toInstant().toEpochMilli(), Type.of(org.joda.time.Instant.class).valueOf((Object) oddOffset).getMillis());
+        assertEquals(yearTenK.toEpochMilli(), Type.of(org.joda.time.DateTime.class).valueOf((Object) yearTenK).getMillis());
+        assertEquals(yearTenK.toEpochMilli(), Type.of(org.joda.time.MutableDateTime.class).valueOf((Object) yearTenK).getMillis());
+        assertThrows(IllegalArgumentException.class, () -> Type.of(Date.class).valueOf((Object) Instant.MAX));
+
+        // S14-02: ZonedDateTimeType.valueOf((Object) Instant) preserves UTC and throws plain DateTimeException on Instant.MAX
+        assertEquals(ZonedDateTime.ofInstant(yearZero, java.time.ZoneOffset.UTC), zonedDateTimeType.valueOf((Object) yearZero));
+        final java.time.DateTimeException ex = assertThrows(java.time.DateTimeException.class, () -> zonedDateTimeType.valueOf((Object) Instant.MAX));
+        org.junit.jupiter.api.Assertions.assertFalse(ex instanceof DateTimeParseException);
+
+        // S14-03: serializeTo(null, ...) throws NullPointerException even when value is outside epoch-milli range
+        final com.landawn.abacus.parser.JsonSerConfig longCfg = com.landawn.abacus.parser.JsonSerConfig.create()
+                .setDateTimeFormat(com.landawn.abacus.util.DateTimeFormat.LONG);
+        assertThrows(NullPointerException.class, () -> Type.of(java.time.OffsetDateTime.class).serializeTo(null, java.time.OffsetDateTime.MAX, longCfg));
+        assertThrows(NullPointerException.class,
+                () -> zonedDateTimeType.serializeTo(null, ZonedDateTime.of(java.time.LocalDateTime.MAX, java.time.ZoneOffset.UTC), longCfg));
+        assertThrows(NullPointerException.class, () -> Type.of(org.joda.time.DateTime.class).serializeTo(null, new org.joda.time.DateTime(0L), longCfg));
+
+        // S14-05: char[] 'Z' fast path across InstantType, OffsetDateTimeType, ZonedDateTimeType
+        final char[] padded = "xx2025-03-14T15:09:26.535897932Zyy".toCharArray();
+        assertEquals(Instant.parse("2025-03-14T15:09:26.535897932Z"), Type.of(Instant.class).valueOf(padded, 2, 30));
+        assertEquals(java.time.OffsetDateTime.parse("2025-03-14T15:09:26.535897932Z"), Type.of(java.time.OffsetDateTime.class).valueOf(padded, 2, 30));
+        assertEquals(ZonedDateTime.parse("2025-03-14T15:09:26.535897932Z"), zonedDateTimeType.valueOf(padded, 2, 30));
     }
 }

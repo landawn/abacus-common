@@ -178,4 +178,15 @@ public class ClazzTest extends TestBase {
             fail("Should have a private constructor");
         }
     }
+
+    @Test
+    public void testOfNullAndNullInferenceArgs() {
+        assertEquals(null, Clazz.of(null));
+        assertEquals(List.class, Clazz.ofList((Class<String>) null));
+        assertEquals(Map.class, Clazz.ofMap((Class<String>) null, (Class<Integer>) null));
+        assertEquals(BiMap.class, Clazz.ofBiMap((Class<String>) null, (Class<Integer>) null));
+        assertEquals(Multiset.class, Clazz.ofMultiset((Class<String>) null));
+        assertEquals(ListMultimap.class, Clazz.ofListMultimap((Class<String>) null, (Class<Integer>) null));
+        assertEquals(SetMultimap.class, Clazz.ofSetMultimap((Class<String>) null, (Class<Integer>) null));
+    }
 }

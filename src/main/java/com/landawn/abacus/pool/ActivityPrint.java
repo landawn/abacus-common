@@ -14,6 +14,9 @@
 
 package com.landawn.abacus.pool;
 
+import java.io.IOException;
+import java.io.InvalidObjectException;
+import java.io.ObjectInputStream;
 import java.io.Serial;
 import java.io.Serializable;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
@@ -274,14 +277,15 @@ public final class ActivityPrint implements Cloneable, Serializable {
 
     /**
      * Updates the last access time to the current system time.
-     * This method should be called whenever the associated object is accessed from the pool.
+     *
+     * <p>Standard {@link ObjectPool} and {@link KeyedObjectPool} implementations invoke this method
+     * automatically when an object is retrieved; call it directly only when implementing a custom
+     * {@link Pool} or recording additional activity while an object is checked out.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * E pooledObject = pool.poll();
-     * if (pooledObject != null) {
-     *     pooledObject.activityPrint().updateLastAccessTime();
-     * }
+     * ActivityPrint activity = new ActivityPrint(3600000, 600000);
+     * activity.updateLastAccessTime();
      * }</pre>
      *
      */
@@ -310,11 +314,15 @@ public final class ActivityPrint implements Cloneable, Serializable {
      * Increments the access count by one, saturating at {@link Integer#MAX_VALUE}. Saturation keeps
      * long-lived objects from wrapping to a negative count and being misclassified by
      * {@link EvictionPolicy#ACCESS_COUNT}.
-     * This method should be called whenever the associated object is accessed from the pool.
+     *
+     * <p>Standard {@link ObjectPool} and {@link KeyedObjectPool} implementations invoke this method
+     * automatically when an object is retrieved; call it directly only when implementing a custom
+     * {@link Pool} or recording additional activity while an object is checked out.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * pooledObject.activityPrint().updateAccessCount();
+     * ActivityPrint activity = new ActivityPrint(3600000, 600000);
+     * activity.updateAccessCount();
      * }</pre>
      *
      */
@@ -456,5 +464,27 @@ public final class ActivityPrint implements Cloneable, Serializable {
     public String toString() {
         return "{createdTime=" + createdTime + ", maxLiveTime=" + liveTime + ", maxIdleTime=" + maxIdleTime + ", lastAccessTime=" + lastAccessTime
                 + ", accessCount=" + accessCount + "}";
+    }
+
+    /**
+     * Deserializes this {@code ActivityPrint} instance and validates invariants on its fields.
+     *
+     * @param is the object input stream to read from
+     * @throws IOException if an I/O error occurs or if any deserialized field violates invariants
+     * @throws ClassNotFoundException if the class of a serialized object cannot be found
+     */
+    @Serial
+    private void readObject(final ObjectInputStream is) throws IOException, ClassNotFoundException {
+        is.defaultReadObject();
+
+        if (liveTime <= 0) {
+            throw new InvalidObjectException("Invalid maxLiveTime: " + liveTime);
+        }
+        if (maxIdleTime <= 0) {
+            throw new InvalidObjectException("Invalid maxIdleTime: " + maxIdleTime);
+        }
+        if (accessCount < 0) {
+            throw new InvalidObjectException("Invalid accessCount: " + accessCount);
+        }
     }
 }

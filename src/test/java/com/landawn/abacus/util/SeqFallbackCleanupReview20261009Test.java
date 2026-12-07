@@ -86,13 +86,18 @@ class SeqFallbackCleanupReview20261009Test extends TestBase {
         source.close();
 
         assertFalse(iterator.hasNext());
-        assertEquals(1, childCloses.get());
+        // deep review 2026-11-30 (round 9, B2): after close() the supplier is not invoked at all (as Stream.appendIfEmpty),
+        // so no fallback is created to be closed. A fallback supplied late by a supplier that was already running is
+        // still closed at once: DeepReview20261130SeqAfterCloseTest.testB2_appendIfEmptySupplier_fallbackSuppliedAfterCloseIsClosedAtOnce.
+        assertEquals(0, childCloses.get());
         source.close();
-        assertEquals(1, childCloses.get());
+        assertEquals(0, childCloses.get());
     }
 
+    // 2026-11-29 alignment with Stream.appendIfEmpty: the supplier is invoked at most once and its failure is rethrown by
+    // every later traversal call (r168 asked the supplier again on the next call).
     @Test
-    void supplierFailureIsRetriedByTheNextTraversalCall() {
+    void supplierFailureIsCachedAndRethrownByLaterTraversalCalls() {
         final AtomicInteger supplierCalls = new AtomicInteger();
         final IllegalStateException failure = new IllegalStateException("transient");
         final Seq<Integer, RuntimeException> source = Seq.<Integer, RuntimeException> empty().appendIfEmpty(() -> {
@@ -105,11 +110,9 @@ class SeqFallbackCleanupReview20261009Test extends TestBase {
         final Throwables.Iterator<Integer, RuntimeException> iterator = source.iteratorEx();
 
         assertSame(failure, assertThrows(IllegalStateException.class, iterator::hasNext));
-        assertTrue(iterator.hasNext());
-        assertEquals(7, iterator.next());
-        assertEquals(8, iterator.next());
-        assertFalse(iterator.hasNext());
-        assertEquals(2, supplierCalls.get());
+        assertSame(failure, assertThrows(IllegalStateException.class, iterator::hasNext));
+        assertSame(failure, assertThrows(IllegalStateException.class, iterator::next));
+        assertEquals(1, supplierCalls.get());
     }
 
     @Test

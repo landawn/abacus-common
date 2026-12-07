@@ -1,5 +1,6 @@
 package com.landawn.abacus.pool;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -11,14 +12,18 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InvalidObjectException;
 import java.io.NotSerializableException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.io.Serializable;
 import java.lang.reflect.Field;
 import java.util.AbstractMap;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -26,6 +31,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
@@ -1787,4 +1793,865 @@ public class GenericKeyedObjectPoolTest extends TestBase {
         }
     }
     // ---- deep review 2026-09-25 G011 end ----
+
+    private static final class SerializablePoolable implements Poolable, Serializable {
+        private static final long serialVersionUID = 1L;
+        private final ActivityPrint activityPrint = new ActivityPrint(Long.MAX_VALUE, Long.MAX_VALUE);
+        private final long bytes;
+        private int destroyCount;
+        private Caller destroyedByCaller;
+
+        SerializablePoolable(final long bytes) {
+            this.bytes = bytes;
+        }
+
+        long bytes() {
+            return bytes;
+        }
+
+        @Override
+        public ActivityPrint activityPrint() {
+            return activityPrint;
+        }
+
+        @Override
+        public void destroy(final Caller caller) {
+            destroyCount++;
+            destroyedByCaller = caller;
+        }
+    }
+
+    private static final class MutableCollidingKey implements Serializable {
+        private static final long serialVersionUID = 1L;
+        private int id;
+        private boolean failHash;
+
+        MutableCollidingKey(final int id) {
+            this.id = id;
+        }
+
+        @Override
+        public int hashCode() {
+            if (failHash) {
+                throw new IllegalStateException("Key hashCode disabled");
+            }
+            return Integer.hashCode(id);
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            if (failHash) {
+                throw new IllegalStateException("Key equals disabled");
+            }
+            return obj instanceof MutableCollidingKey other && this.id == other.id;
+        }
+    }
+
+    private static final class FaultyActivityPoolable implements Poolable {
+        private final ActivityPrint normalActivityPrint = new ActivityPrint(Long.MAX_VALUE, Long.MAX_VALUE);
+        private final RuntimeException errorToThrow;
+        private boolean failActivityPrint;
+        private boolean destroyed;
+
+        FaultyActivityPoolable(final RuntimeException errorToThrow) {
+            this.errorToThrow = errorToThrow;
+        }
+
+        @Override
+        public ActivityPrint activityPrint() {
+            if (failActivityPrint) {
+                if (errorToThrow != null) {
+                    throw errorToThrow;
+                }
+                return null;
+            }
+            return normalActivityPrint;
+        }
+
+        @Override
+        public void destroy(final Caller caller) {
+            destroyed = true;
+        }
+    }
+
+    private static void assertInvalidDeserializationWithField(final GenericKeyedObjectPool<?, ?> target, final Class<?> owner, final String fieldName,
+            final Object badValue) throws Exception {
+        final Field field = owner.getDeclaredField(fieldName);
+        field.setAccessible(true);
+        final Object saved = field.get(target);
+        final byte[] bytes;
+        field.set(target, badValue);
+        try {
+            bytes = serialize(target);
+        } finally {
+            field.set(target, saved);
+        }
+        assertThrows(InvalidObjectException.class, () -> deserialize(bytes), owner.getSimpleName() + "." + fieldName + "=" + badValue);
+    }
+
+    @Test
+    public void testRemoveExpired_mutatedKeyCollidingWithLiveKeyPreservesLiveCharge() throws Exception {
+        final KeyedObjectPool.MemoryMeasure<MutableCollidingKey, SerializablePoolable> measure = (KeyedObjectPool.MemoryMeasure<MutableCollidingKey, SerializablePoolable> & Serializable) (
+                k, v) -> v.bytes();
+        try (GenericKeyedObjectPool<MutableCollidingKey, SerializablePoolable> measuredPool = new GenericKeyedObjectPool<>(4, 0,
+                EvictionPolicy.LAST_ACCESS_TIME, false, 0.5f, 100, measure)) {
+            final MutableCollidingKey k1 = new MutableCollidingKey(1);
+            final MutableCollidingKey k2 = new MutableCollidingKey(2);
+            final SerializablePoolable v1 = new SerializablePoolable(10);
+            final SerializablePoolable v2 = new SerializablePoolable(50);
+
+            assertTrue(measuredPool.put(k1, v1));
+            assertTrue(measuredPool.put(k2, v2));
+            assertEquals(60, measuredPool.stats().dataSize());
+
+            v1.activityPrint().setCreatedTime(Long.MIN_VALUE);
+            // Mutate k1 so its hashCode/equals now collides with live key k2.
+            k1.id = 2;
+
+            assertDoesNotThrow(measuredPool::removeExpired);
+            assertEquals(1, measuredPool.size());
+            assertEquals(1, measuredPool.stats().evictionCount());
+            assertEquals(50, measuredPool.stats().dataSize());
+            assertEquals(1, v1.destroyCount);
+            assertSame(Poolable.Caller.EVICT, v1.destroyedByCaller);
+            assertEquals(0, v2.destroyCount);
+            assertSame(v2, measuredPool.get(k2));
+
+            // Serialization/deserialization verifies memoryCharges.keySet() still matches pool.keySet().
+            final GenericKeyedObjectPool<MutableCollidingKey, SerializablePoolable> restored = deserialize(serialize(measuredPool));
+            try {
+                assertEquals(1, restored.size());
+                assertEquals(50, restored.stats().dataSize());
+            } finally {
+                restored.close();
+            }
+
+            assertSame(v2, measuredPool.remove(k2));
+            assertEquals(0, measuredPool.stats().dataSize());
+            assertEquals(0, measuredPool.size());
+        }
+    }
+
+    @Test
+    public void testEvict_singleVictimFastPathHandlesMutatedAndCollidingKeys() throws Exception {
+        final KeyedObjectPool.MemoryMeasure<MutableCollidingKey, SerializablePoolable> measure = (KeyedObjectPool.MemoryMeasure<MutableCollidingKey, SerializablePoolable> & Serializable) (
+                k, v) -> v.bytes();
+
+        // 3 * 0.34f = 1 victim -> exercises the numberToEvict == 1 fast path (removeEntryByKeyIdentity).
+        try (GenericKeyedObjectPool<MutableCollidingKey, SerializablePoolable> measuredPool = new GenericKeyedObjectPool<>(4, 0, EvictionPolicy.EXPIRATION_TIME,
+                false, 0.34f, 100, measure)) {
+            final MutableCollidingKey k1 = new MutableCollidingKey(1);
+            final MutableCollidingKey k2 = new MutableCollidingKey(2);
+            final MutableCollidingKey k3 = new MutableCollidingKey(3);
+            final SerializablePoolable v1 = new SerializablePoolable(10);
+            final SerializablePoolable v2 = new SerializablePoolable(50);
+            final SerializablePoolable v3 = new SerializablePoolable(30);
+            v1.activityPrint().setCreatedTime(10);
+            v2.activityPrint().setCreatedTime(20);
+            v3.activityPrint().setCreatedTime(30);
+
+            assertTrue(measuredPool.put(k1, v1));
+            assertTrue(measuredPool.put(k2, v2));
+            assertTrue(measuredPool.put(k3, v3));
+            assertEquals(90, measuredPool.stats().dataSize());
+
+            // Mutate victim k1 to collide with live key k2.
+            k1.id = 2;
+
+            assertDoesNotThrow(measuredPool::evict);
+            assertEquals(2, measuredPool.size());
+            assertEquals(1, measuredPool.stats().evictionCount());
+            assertEquals(80, measuredPool.stats().dataSize());
+            assertEquals(1, v1.destroyCount);
+            assertSame(Poolable.Caller.VACATE, v1.destroyedByCaller);
+            assertEquals(0, v2.destroyCount);
+            assertEquals(0, v3.destroyCount);
+            assertSame(v2, measuredPool.get(k2));
+            assertSame(v3, measuredPool.get(k3));
+
+            final GenericKeyedObjectPool<MutableCollidingKey, SerializablePoolable> restored = deserialize(serialize(measuredPool));
+            try {
+                assertEquals(2, restored.size());
+                assertEquals(80, restored.stats().dataSize());
+            } finally {
+                restored.close();
+            }
+
+            assertSame(v2, measuredPool.remove(k2));
+            assertSame(v3, measuredPool.remove(k3));
+            assertEquals(0, measuredPool.stats().dataSize());
+        }
+
+        // Also cover failHash=true on the numberToEvict == 1 fast path.
+        try (GenericKeyedObjectPool<MutableCollidingKey, SerializablePoolable> measuredPool = new GenericKeyedObjectPool<>(4, 0, EvictionPolicy.EXPIRATION_TIME,
+                false, 0.34f, 100, measure)) {
+            final MutableCollidingKey k1 = new MutableCollidingKey(1);
+            final MutableCollidingKey k2 = new MutableCollidingKey(2);
+            final MutableCollidingKey k3 = new MutableCollidingKey(3);
+            final SerializablePoolable v1 = new SerializablePoolable(10);
+            final SerializablePoolable v2 = new SerializablePoolable(50);
+            final SerializablePoolable v3 = new SerializablePoolable(30);
+            v1.activityPrint().setCreatedTime(10);
+            v2.activityPrint().setCreatedTime(20);
+            v3.activityPrint().setCreatedTime(30);
+
+            assertTrue(measuredPool.put(k1, v1));
+            assertTrue(measuredPool.put(k2, v2));
+            assertTrue(measuredPool.put(k3, v3));
+
+            k1.id = 999;
+            k1.failHash = true;
+
+            assertDoesNotThrow(measuredPool::evict);
+            assertEquals(2, measuredPool.size());
+            assertEquals(1, measuredPool.stats().evictionCount());
+            assertEquals(80, measuredPool.stats().dataSize());
+            assertEquals(1, v1.destroyCount);
+            assertSame(Poolable.Caller.VACATE, v1.destroyedByCaller);
+        }
+    }
+
+    @Test
+    public void testEvict_fifoAndHeapPathsWithCollidingMutatedKeysPreserveLiveCharge() {
+        final KeyedObjectPool.MemoryMeasure<MutableCollidingKey, SerializablePoolable> measure = (k, v) -> v.bytes();
+
+        // FIFO path with mutated victim colliding with surviving live key.
+        try (GenericKeyedObjectPool<MutableCollidingKey, SerializablePoolable> fifoPool = new GenericKeyedObjectPool<>(4, 0, EvictionPolicy.FIFO, false, 0.5f,
+                100, measure)) {
+            final MutableCollidingKey k1 = new MutableCollidingKey(1);
+            final MutableCollidingKey k2 = new MutableCollidingKey(2);
+            final SerializablePoolable v1 = new SerializablePoolable(10);
+            final SerializablePoolable v2 = new SerializablePoolable(50);
+
+            assertTrue(fifoPool.put(k1, v1));
+            assertTrue(fifoPool.put(k2, v2));
+            k1.id = 2;
+
+            assertDoesNotThrow(fifoPool::evict);
+            assertEquals(1, fifoPool.size());
+            assertEquals(1, fifoPool.stats().evictionCount());
+            assertEquals(50, fifoPool.stats().dataSize());
+            assertEquals(1, v1.destroyCount);
+            assertSame(Poolable.Caller.VACATE, v1.destroyedByCaller);
+            assertSame(v2, fifoPool.remove(k2));
+            assertEquals(0, fifoPool.stats().dataSize());
+        }
+
+        // Heap path (2 victims) with both mutated victims colliding with the surviving live key.
+        try (GenericKeyedObjectPool<MutableCollidingKey, SerializablePoolable> heapPool = new GenericKeyedObjectPool<>(4, 0, EvictionPolicy.EXPIRATION_TIME,
+                false, 0.67f, 100, measure)) {
+            final MutableCollidingKey k1 = new MutableCollidingKey(1);
+            final MutableCollidingKey k2 = new MutableCollidingKey(2);
+            final MutableCollidingKey k3 = new MutableCollidingKey(3);
+            final SerializablePoolable v1 = new SerializablePoolable(10);
+            final SerializablePoolable v2 = new SerializablePoolable(20);
+            final SerializablePoolable v3 = new SerializablePoolable(50);
+            v1.activityPrint().setCreatedTime(10);
+            v2.activityPrint().setCreatedTime(20);
+            v3.activityPrint().setCreatedTime(30);
+
+            assertTrue(heapPool.put(k1, v1));
+            assertTrue(heapPool.put(k2, v2));
+            assertTrue(heapPool.put(k3, v3));
+
+            k1.id = 3;
+            k2.id = 3;
+
+            assertDoesNotThrow(heapPool::evict);
+            assertEquals(1, heapPool.size());
+            assertEquals(2, heapPool.stats().evictionCount());
+            assertEquals(50, heapPool.stats().dataSize());
+            assertEquals(1, v1.destroyCount);
+            assertEquals(1, v2.destroyCount);
+            assertEquals(0, v3.destroyCount);
+            assertSame(v3, heapPool.remove(k3));
+            assertEquals(0, heapPool.stats().dataSize());
+        }
+    }
+
+    @Test
+    public void testRemoveExpired_partialScanFailureDestroysDetachedEntriesAndSignalsNotFull() throws Exception {
+        for (final boolean returnNullActivityPrint : new boolean[] { false, true }) {
+            try (GenericKeyedObjectPool<String, Poolable> measuredPool = new GenericKeyedObjectPool<>(2, 0, EvictionPolicy.LAST_ACCESS_TIME, false, 0.5f, 100,
+                    (k, v) -> 10)) {
+                final TestPoolable expired = new TestPoolable("expired");
+                final FaultyActivityPoolable faulty = new FaultyActivityPoolable(returnNullActivityPrint ? null : new IllegalStateException("broken print"));
+                final TestPoolable fresh = new TestPoolable("fresh");
+
+                assertTrue(measuredPool.put("k1", expired));
+                assertTrue(measuredPool.put("k2", faulty));
+                assertEquals(20, measuredPool.stats().dataSize());
+
+                expired.activityPrint().setCreatedTime(Long.MIN_VALUE);
+                faulty.failActivityPrint = true;
+
+                final AtomicBoolean waiterAdmitted = new AtomicBoolean(false);
+                final AtomicReference<Throwable> waiterError = new AtomicReference<>();
+                final Thread waiter = new Thread(() -> {
+                    try {
+                        waiterAdmitted.set(measuredPool.put("k3", fresh, 3, TimeUnit.SECONDS));
+                    } catch (final Throwable t) {
+                        waiterError.set(t);
+                    }
+                }, "removeExpired-notFull-waiter");
+                waiter.start();
+
+                final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                boolean parked = false;
+                while (System.nanoTime() < deadline) {
+                    measuredPool.lock.lock();
+                    try {
+                        if (measuredPool.lock.hasWaiters(measuredPool.notFull)) {
+                            parked = true;
+                            break;
+                        }
+                    } finally {
+                        measuredPool.lock.unlock();
+                    }
+                    Thread.sleep(5);
+                }
+                assertTrue(parked, "waiter thread should be parked on notFull");
+
+                final Class<? extends RuntimeException> expectedException = returnNullActivityPrint ? NullPointerException.class : IllegalStateException.class;
+                assertThrows(expectedException, measuredPool::removeExpired);
+                faulty.failActivityPrint = false;
+
+                waiter.join(3_000);
+                assertFalse(waiter.isAlive(), "waiter should have been signaled by notFull.signalAll()");
+                assertNull(waiterError.get());
+                assertTrue(waiterAdmitted.get(), "waiter should succeed after expired entry freed a slot");
+                assertTrue(expired.isDestroyed(), "already-detached expired entry must be destroyed");
+                assertSame(Poolable.Caller.EVICT, expired.getDestroyedByCaller());
+                assertFalse(faulty.destroyed);
+                assertEquals(1, measuredPool.stats().evictionCount());
+                assertEquals(2, measuredPool.size());
+                assertEquals(20, measuredPool.stats().dataSize());
+                assertFalse(measuredPool.containsKey("k1"));
+                assertSame(fresh, measuredPool.get("k3"));
+            }
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testDeserializationRejectsInvalidBaseStateStructuralAndMemoryCapInvariants() throws Exception {
+        final KeyedObjectPool.MemoryMeasure<String, SerializablePoolable> measure = (KeyedObjectPool.MemoryMeasure<String, SerializablePoolable> & Serializable) (
+                k, v) -> v.bytes();
+
+        try (GenericKeyedObjectPool<String, SerializablePoolable> validPool = new GenericKeyedObjectPool<>(4, 0, EvictionPolicy.FIFO, false, 0.5f, 100,
+                measure)) {
+            assertTrue(validPool.put("a", new SerializablePoolable(10)));
+            assertTrue(validPool.put("b", new SerializablePoolable(20)));
+
+            // Baseline valid round-trip succeeds.
+            final GenericKeyedObjectPool<String, SerializablePoolable> copy = deserialize(serialize(validPool));
+            try {
+                assertEquals(2, copy.size());
+                assertEquals(30, copy.stats().dataSize());
+            } finally {
+                copy.close();
+            }
+
+            // validateDeserializedBaseState() checks:
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "capacity", -1);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "evictDelayInMillis", -1L);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "maxMemorySize", -1L);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "balanceFactor", Float.NaN);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "balanceFactor", Float.POSITIVE_INFINITY);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "balanceFactor", Float.NEGATIVE_INFINITY);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "balanceFactor", 0f);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "balanceFactor", -0.1f);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "balanceFactor", 1.1f);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "evictionPolicy", null);
+            assertInvalidDeserializationWithField(validPool, GenericKeyedObjectPool.class, "memoryMeasure", null);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "putCount", null);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "hitCount", null);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "missCount", null);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "evictionCount", null);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "totalDataSize", null);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "putCount", new AtomicLong(-1));
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "hitCount", new AtomicLong(-1));
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "missCount", new AtomicLong(-1));
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "evictionCount", new AtomicLong(-1));
+
+            // restoreMemoryAccounting() structural checks:
+            assertInvalidDeserializationWithField(validPool, GenericKeyedObjectPool.class, "pool", null);
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "capacity", 1);
+
+            // Null key in pool:
+            validPool.pool.put(null, new SerializablePoolable(5));
+            final byte[] nullKeyBytes;
+            try {
+                nullKeyBytes = serialize(validPool);
+            } finally {
+                validPool.pool.remove(null);
+            }
+            assertThrows(InvalidObjectException.class, () -> deserialize(nullKeyBytes));
+
+            // Null value in pool:
+            validPool.pool.put("nullVal", null);
+            final byte[] nullValBytes;
+            try {
+                nullValBytes = serialize(validPool);
+            } finally {
+                validPool.pool.remove("nullVal");
+            }
+            assertThrows(InvalidObjectException.class, () -> deserialize(nullValBytes));
+
+            // C058: total serialized charges exceed positive maxMemorySize (30 > 25):
+            assertInvalidDeserializationWithField(validPool, AbstractPool.class, "maxMemorySize", 25L);
+
+            // Charges map tampering: exceeding maxMemorySize (101 > 100), negative charge, and key mismatch:
+            final Field chargesField = GenericKeyedObjectPool.class.getDeclaredField("memoryCharges");
+            chargesField.setAccessible(true);
+            final Map<String, Long> charges = (Map<String, Long>) chargesField.get(validPool);
+
+            charges.put("a", 81L);
+            final byte[] exceedsCapBytes;
+            try {
+                exceedsCapBytes = serialize(validPool);
+            } finally {
+                charges.put("a", 10L);
+            }
+            assertThrows(InvalidObjectException.class, () -> deserialize(exceedsCapBytes));
+
+            charges.put("a", -1L);
+            final byte[] negativeChargeBytes;
+            try {
+                negativeChargeBytes = serialize(validPool);
+            } finally {
+                charges.put("a", 10L);
+            }
+            assertThrows(InvalidObjectException.class, () -> deserialize(negativeChargeBytes));
+
+            final Map<String, Long> mismatchedCharges = new HashMap<>();
+            mismatchedCharges.put("a", 10L);
+            mismatchedCharges.put("other", 20L);
+            assertInvalidDeserializationWithField(validPool, GenericKeyedObjectPool.class, "memoryCharges", mismatchedCharges);
+        }
+
+        // Total charge long overflow (when maxMemorySize == 0):
+        try (GenericKeyedObjectPool<String, SerializablePoolable> unlimitedMeasured = new GenericKeyedObjectPool<>(4, 0, EvictionPolicy.FIFO, false, 0.5f, 0,
+                measure)) {
+            assertTrue(unlimitedMeasured.put("a", new SerializablePoolable(10)));
+            assertTrue(unlimitedMeasured.put("b", new SerializablePoolable(20)));
+            final Map<String, Long> overflowCharges = new HashMap<>();
+            overflowCharges.put("a", Long.MAX_VALUE);
+            overflowCharges.put("b", 1L);
+            assertInvalidDeserializationWithField(unlimitedMeasured, GenericKeyedObjectPool.class, "memoryCharges", overflowCharges);
+        }
+
+        // Unmeasured pool containing non-empty memoryCharges:
+        try (GenericKeyedObjectPool<String, SerializablePoolable> unmeasured = new GenericKeyedObjectPool<>(4, 0, EvictionPolicy.FIFO, false, 0.5f)) {
+            assertTrue(unmeasured.put("a", new SerializablePoolable(10)));
+            final Map<String, Long> spuriousCharges = new HashMap<>();
+            spuriousCharges.put("a", 10L);
+            assertInvalidDeserializationWithField(unmeasured, GenericKeyedObjectPool.class, "memoryCharges", spuriousCharges);
+        }
+    }
+
+    @Test
+    public void testFifoAutoBalance_throwingRetainedKeyEqualsAfterFirstCandidateDoesNotLeakVictimOrCharge() {
+        final class ThrowingCompareKey {
+            final String id;
+            boolean throwOnTarget;
+            String targetId;
+
+            ThrowingCompareKey(final String id) {
+                this.id = id;
+            }
+
+            @Override
+            public int hashCode() {
+                return id.hashCode();
+            }
+
+            @Override
+            public boolean equals(final Object obj) {
+                if (this == obj) {
+                    return true;
+                }
+                if (!(obj instanceof ThrowingCompareKey other)) {
+                    return false;
+                }
+                if (throwOnTarget && other.id.equals(targetId)) {
+                    throw new IllegalStateException("equals boom on " + other.id);
+                }
+                return id.equals(other.id);
+            }
+        }
+
+        final AtomicLong k4Size = new AtomicLong(1L);
+        final KeyedObjectPool.MemoryMeasure<ThrowingCompareKey, TestPoolable> measure = (k, e) -> "k4".equals(k.id) ? k4Size.get() : 1L;
+        final List<TestPoolable> values = new ArrayList<>();
+
+        try (GenericKeyedObjectPool<ThrowingCompareKey, TestPoolable> measuredPool = new GenericKeyedObjectPool<>(4, 0, EvictionPolicy.FIFO, true, 0.75f, 4L,
+                measure)) {
+            final ThrowingCompareKey k1 = new ThrowingCompareKey("k1");
+            final ThrowingCompareKey k2 = new ThrowingCompareKey("k2");
+            final ThrowingCompareKey k3 = new ThrowingCompareKey("k3");
+            final ThrowingCompareKey k4 = new ThrowingCompareKey("k4");
+            final TestPoolable v1 = new TestPoolable("v1");
+            final TestPoolable v2 = new TestPoolable("v2");
+            final TestPoolable v3 = new TestPoolable("v3");
+            final TestPoolable v4 = new TestPoolable("v4");
+            values.addAll(Arrays.asList(v1, v2, v3, v4));
+
+            assertTrue(measuredPool.put(k1, v1));
+            assertTrue(measuredPool.put(k2, v2));
+            assertTrue(measuredPool.put(k3, v3));
+            assertTrue(measuredPool.put(k4, v4));
+            assertEquals(4, measuredPool.size());
+            assertEquals(4L, measuredPool.stats().dataSize());
+
+            // Re-putting the same instance for k4 with a larger measured size (2L -> 4 - 1 + 2 > 4) triggers FIFO
+            // auto-balance (numberToEvict=2) with retainedKey=k4. k1 is inspected first (not equal), then k4.equals(k2) throws.
+            k4Size.set(2L);
+            k4.throwOnTarget = true;
+            k4.targetId = "k2";
+            assertThrows(IllegalStateException.class, () -> measuredPool.put(k4, v4));
+            k4.throwOnTarget = false;
+
+            // Neither k1 nor its memory charge may be leaked or detached without destroy().
+            assertEquals(4, measuredPool.size());
+            assertEquals(4L, measuredPool.stats().dataSize());
+            assertEquals(0, measuredPool.stats().evictionCount());
+            assertFalse(v1.isDestroyed());
+            assertTrue(measuredPool.containsKey(k1));
+        }
+
+        // Closing the pool must destroy all four live entries (including v1).
+        for (final TestPoolable v : values) {
+            assertTrue(v.isDestroyed(), "Expected value to be destroyed on pool close: " + v.getValue());
+        }
+    }
+
+    // Fix: deserialization accepted hit and miss counts whose sum overflows, after which every stats() call threw.
+    @Test
+    public void testDeserializationRejectsOverflowingHitPlusMissCount() throws Exception {
+        try (GenericKeyedObjectPool<String, SerializablePoolable> pool = new GenericKeyedObjectPool<>(4, 0, EvictionPolicy.FIFO, false, 0.5f)) {
+            assertTrue(pool.put("a", new SerializablePoolable(1)));
+            final long savedHits = pool.hitCount.get();
+            final long savedMisses = pool.missCount.get();
+
+            pool.hitCount.set(Long.MAX_VALUE - 1);
+            pool.missCount.set(1);
+            final GenericKeyedObjectPool<String, SerializablePoolable> atLimit = deserialize(serialize(pool));
+            try {
+                assertEquals(Long.MAX_VALUE, atLimit.stats().getCount());
+            } finally {
+                atLimit.close();
+            }
+
+            pool.hitCount.set(Long.MAX_VALUE);
+            final byte[] overflowing;
+            try {
+                overflowing = serialize(pool);
+            } finally {
+                pool.hitCount.set(savedHits);
+                pool.missCount.set(savedMisses);
+            }
+            assertThrows(InvalidObjectException.class, () -> deserialize(overflowing));
+        }
+    }
+
+    private static final AtomicLong K1_SIZE_OVERRIDE = new AtomicLong();
+
+    // A rejected same-instance re-put under an equal but distinct key restores the charge under the caller's key
+    // instance while the pool keeps its own. FIFO vacate must still release that charge (identity scan misses, the
+    // equals fallback finds it), and deserialization must rebuild the charges in pool order under the pool's keys.
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testRejectedRePutWithDistinctEqualKeyKeepsChargesConsistent() throws Exception {
+        final KeyedObjectPool.MemoryMeasure<MutableCollidingKey, SerializablePoolable> measure = (KeyedObjectPool.MemoryMeasure<MutableCollidingKey, SerializablePoolable> & Serializable) (
+                k, v) -> k.id == 1 && K1_SIZE_OVERRIDE.get() > 0 ? K1_SIZE_OVERRIDE.get() : v.bytes();
+        final Field chargesField = GenericKeyedObjectPool.class.getDeclaredField("memoryCharges");
+        chargesField.setAccessible(true);
+
+        K1_SIZE_OVERRIDE.set(0);
+        try (GenericKeyedObjectPool<MutableCollidingKey, SerializablePoolable> pool = new GenericKeyedObjectPool<>(4, 0, EvictionPolicy.FIFO, false, 0.5f, 100,
+                measure)) {
+            final MutableCollidingKey poolKey = new MutableCollidingKey(1);
+            final MutableCollidingKey callerKey = new MutableCollidingKey(1); // equal, distinct instance
+            final MutableCollidingKey otherKey = new MutableCollidingKey(2);
+            final SerializablePoolable v1 = new SerializablePoolable(10);
+            final SerializablePoolable v2 = new SerializablePoolable(20);
+
+            assertTrue(pool.put(poolKey, v1));
+            assertTrue(pool.put(otherKey, v2));
+
+            K1_SIZE_OVERRIDE.set(200); // larger than maxMemorySize: the same-instance re-put is rejected
+            assertFalse(pool.put(callerKey, v1));
+            K1_SIZE_OVERRIDE.set(0);
+
+            final Map<MutableCollidingKey, Long> charges = (Map<MutableCollidingKey, Long>) chargesField.get(pool);
+            final List<MutableCollidingKey> chargeKeys = new ArrayList<>(charges.keySet());
+            assertSame(poolKey, chargeKeys.get(0));
+            assertSame(otherKey, chargeKeys.get(1));
+            assertEquals(30, pool.stats().dataSize());
+
+            // Deserialization rebuilds the charges in pool order under the pool's own key instances.
+            final GenericKeyedObjectPool<MutableCollidingKey, SerializablePoolable> restored = deserialize(serialize(pool));
+            try {
+                final List<MutableCollidingKey> restoredPoolKeys = new ArrayList<>(restored.pool.keySet());
+                final List<MutableCollidingKey> restoredChargeKeys = new ArrayList<>(((Map<MutableCollidingKey, Long>) chargesField.get(restored)).keySet());
+                assertEquals(2, restoredChargeKeys.size());
+                assertSame(restoredPoolKeys.get(0), restoredChargeKeys.get(0));
+                assertSame(restoredPoolKeys.get(1), restoredChargeKeys.get(1));
+                assertEquals(30, restored.stats().dataSize());
+            } finally {
+                restored.close();
+            }
+
+            pool.evict(); // FIFO, 2 * 0.5 = 1 victim: poolKey, whose charge is stored under callerKey
+
+            assertEquals(1, pool.size());
+            assertEquals(20, pool.stats().dataSize());
+            assertEquals(1, v1.destroyCount);
+            assertSame(Poolable.Caller.VACATE, v1.destroyedByCaller);
+            assertEquals(List.of(otherKey), new ArrayList<>(charges.keySet()));
+        } finally {
+            K1_SIZE_OVERRIDE.set(0);
+        }
+    }
+
+    // Same setup through the non-FIFO one-victim path, which removes a single charge with removeMemoryChargeByKeyIdentity:
+    // its identity scan misses the charge stored under the caller's key, and the equals fallback must release exactly it.
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testRejectedRePutWithDistinctEqualKeyReleasesChargeOnSingleVictimVacate() throws Exception {
+        final KeyedObjectPool.MemoryMeasure<MutableCollidingKey, SerializablePoolable> measure = (k,
+                v) -> k.id == 1 && K1_SIZE_OVERRIDE.get() > 0 ? K1_SIZE_OVERRIDE.get() : v.bytes();
+        final Field chargesField = GenericKeyedObjectPool.class.getDeclaredField("memoryCharges");
+        chargesField.setAccessible(true);
+
+        K1_SIZE_OVERRIDE.set(0);
+        try (GenericKeyedObjectPool<MutableCollidingKey, SerializablePoolable> pool = new GenericKeyedObjectPool<>(4, 0, EvictionPolicy.CREATED_TIME, false,
+                0.5f, 100, measure)) {
+            final MutableCollidingKey poolKey = new MutableCollidingKey(1);
+            final MutableCollidingKey callerKey = new MutableCollidingKey(1); // equal, distinct instance
+            final MutableCollidingKey otherKey = new MutableCollidingKey(2);
+            final SerializablePoolable v1 = new SerializablePoolable(10);
+            final SerializablePoolable v2 = new SerializablePoolable(20);
+
+            assertTrue(pool.put(poolKey, v1));
+            assertTrue(pool.put(otherKey, v2));
+
+            K1_SIZE_OVERRIDE.set(200); // larger than maxMemorySize: the same-instance re-put is rejected
+            assertFalse(pool.put(callerKey, v1));
+            K1_SIZE_OVERRIDE.set(0);
+
+            final Map<MutableCollidingKey, Long> charges = (Map<MutableCollidingKey, Long>) chargesField.get(pool);
+            assertSame(poolKey, new ArrayList<>(charges.keySet()).get(0));
+            assertEquals(30, pool.stats().dataSize());
+
+            // v1 is the oldest, so the one victim (2 * 0.5 = 1) chosen by CREATED_TIME is the poolKey mapping.
+            v1.activityPrint().setCreatedTime(1000);
+            v2.activityPrint().setCreatedTime(2000);
+            pool.evict();
+
+            assertEquals(1, pool.size());
+            assertSame(v2, pool.peek(otherKey));
+            assertEquals(1, v1.destroyCount);
+            assertSame(Poolable.Caller.VACATE, v1.destroyedByCaller);
+            assertEquals(0, v2.destroyCount);
+            assertEquals(1, pool.stats().evictionCount());
+            assertEquals(20, pool.stats().dataSize());
+            assertEquals(List.of(otherKey), new ArrayList<>(charges.keySet()));
+        } finally {
+            K1_SIZE_OVERRIDE.set(0);
+        }
+    }
+
+    @Test
+    public void testDeserializationRejectsClosedNonEmptyKeyedPool() throws Exception {
+        try (GenericKeyedObjectPool<String, SerializablePoolable> p = new GenericKeyedObjectPool<>(4, 0, EvictionPolicy.FIFO, false, 0.5f)) {
+            assertTrue(p.put("a", new SerializablePoolable(1)));
+            assertInvalidDeserializationWithField(p, AbstractPool.class, "isClosed", true);
+        }
+    }
+
+    @Test
+    public void testRemoveUpdatesMemoryAccountingAndWakesWaiterEvenWhenActivityPrintThrows() throws Exception {
+        try (GenericKeyedObjectPool<String, Poolable> p = new GenericKeyedObjectPool<>(1, 0, EvictionPolicy.FIFO, false, 0.5f, 100, (k, v) -> 40)) {
+            final FaultyActivityPoolable faulty = new FaultyActivityPoolable(new IllegalStateException("activityPrint failed"));
+            final TestPoolable fresh = new TestPoolable("fresh");
+            assertTrue(p.put("k1", faulty));
+            assertEquals(40, p.stats().dataSize());
+
+            final AtomicBoolean waiterAdmitted = new AtomicBoolean(false);
+            final AtomicReference<Throwable> waiterError = new AtomicReference<>();
+            final Thread waiter = new Thread(() -> {
+                try {
+                    waiterAdmitted.set(p.put("k2", fresh, 3, TimeUnit.SECONDS));
+                } catch (final Throwable t) {
+                    waiterError.set(t);
+                }
+            });
+            waiter.start();
+
+            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            boolean parked = false;
+            while (System.nanoTime() < deadline) {
+                p.lock.lock();
+                try {
+                    if (p.lock.hasWaiters(p.notFull)) {
+                        parked = true;
+                        break;
+                    }
+                } finally {
+                    p.lock.unlock();
+                }
+                Thread.sleep(5);
+            }
+            assertTrue(parked, "waiter should be parked on notFull");
+
+            faulty.failActivityPrint = true;
+            assertThrows(IllegalStateException.class, () -> p.remove("k1"));
+            faulty.failActivityPrint = false;
+
+            waiter.join(3_000);
+            assertFalse(waiter.isAlive());
+            assertNull(waiterError.get());
+            assertTrue(waiterAdmitted.get(), "parked put waiter must be signaled even if removed element's activityPrint throws");
+            assertEquals(1, p.size());
+            assertEquals(40, p.stats().dataSize());
+            assertSame(fresh, p.get("k2"));
+        }
+    }
+
+    @Test
+    public void testPutExpiredDuringMeasurementDoesNotVacateLiveEntries() throws Exception {
+        final TestPoolable resident = new TestPoolable("resident");
+        final TestPoolable expiring = new TestPoolable("expiring");
+        final KeyedObjectPool.MemoryMeasure<String, TestPoolable> expiringMeasure = (k, v) -> {
+            if (v == expiring) {
+                v.activityPrint().setCreatedTime(Long.MIN_VALUE);
+            }
+            return 10;
+        };
+
+        try (GenericKeyedObjectPool<String, TestPoolable> p = new GenericKeyedObjectPool<>(1, 0, EvictionPolicy.FIFO, true, 1.0f, 100, expiringMeasure)) {
+            assertTrue(p.put("r", resident));
+            assertFalse(p.put("e", expiring));
+            assertFalse(p.put("e", expiring, 5, TimeUnit.MILLISECONDS));
+            assertEquals(1, p.size());
+            assertEquals(0, p.stats().evictionCount());
+            assertFalse(resident.isDestroyed());
+            assertSame(resident, p.get("r"));
+        }
+    }
+
+    private static final class MutablePoolKey implements Serializable {
+        private static final long serialVersionUID = 1L;
+        String id;
+
+        MutablePoolKey(final String id) {
+            this.id = id;
+        }
+
+        @Override
+        public int hashCode() {
+            return id.hashCode();
+        }
+
+        @Override
+        public boolean equals(final Object o) {
+            return o instanceof MutablePoolKey other && java.util.Objects.equals(id, other.id);
+        }
+    }
+
+    @Test
+    public void testRejectedSameInstancePutPreservesResidentKeyIdentityOrderAndSerialization() throws Exception {
+        final AtomicLong rePoolBytes = new AtomicLong(-1L);
+        final KeyedObjectPool.MemoryMeasure<MutablePoolKey, SerializablePoolable> measure = (KeyedObjectPool.MemoryMeasure<MutablePoolKey, SerializablePoolable> & Serializable) (
+                k, v) -> rePoolBytes.get() > 0 ? rePoolBytes.get() : v.bytes();
+
+        try (GenericKeyedObjectPool<MutablePoolKey, SerializablePoolable> p = new GenericKeyedObjectPool<>(4, 0, EvictionPolicy.FIFO, false, 0.5f, 50,
+                measure)) {
+            final MutablePoolKey k1 = new MutablePoolKey("k1");
+            final MutablePoolKey k2 = new MutablePoolKey("k2");
+            final SerializablePoolable v1 = new SerializablePoolable(15);
+            final SerializablePoolable v2 = new SerializablePoolable(25);
+
+            assertTrue(p.put(k1, v1));
+            assertTrue(p.put(k2, v2));
+
+            rePoolBytes.set(30L); // 25 + 30 = 55 > maxMemorySize(50) -> rejected same-instance re-pool
+            final MutablePoolKey scratchKey = new MutablePoolKey("k1");
+            assertFalse(p.put(scratchKey, v1));
+            rePoolBytes.set(-1L);
+            scratchKey.id = "mutated";
+
+            assertEquals(40, p.stats().dataSize());
+
+            // Serialization must remain valid because memoryCharges still references k1, not mutated scratchKey.
+            final GenericKeyedObjectPool<MutablePoolKey, SerializablePoolable> restored = deserialize(serialize(p));
+            try {
+                assertEquals(2, restored.size());
+                assertEquals(40, restored.stats().dataSize());
+            } finally {
+                restored.close();
+            }
+
+            // FIFO eviction must still treat k1 as older than k2 (rejected same-instance put must not move k1 to tail).
+            p.vacate(1);
+            assertNull(p.peek(k1));
+            assertSame(v2, p.peek(k2));
+            assertEquals(25, p.stats().dataSize());
+            assertSame(v2, p.remove(k2));
+            assertEquals(0, p.stats().dataSize());
+        }
+    }
+
+    @Test
+    public void testDestroyNullDoesNotInflateEvictionCountAndClearDoesNotSignalEmptyWaiters() throws Exception {
+        try (GenericKeyedObjectPool<String, TestPoolable> p = new GenericKeyedObjectPool<>(2, 0, EvictionPolicy.FIFO)) {
+            p.destroy("k", null, Poolable.Caller.EVICT);
+            assertEquals(0, p.stats().evictionCount());
+
+            assertTrue(p.put("k1", new TestPoolable("v1")));
+
+            final java.util.concurrent.atomic.AtomicBoolean getFinishedEarly = new java.util.concurrent.atomic.AtomicBoolean(false);
+            final Thread getter = new Thread(() -> {
+                try {
+                    if (p.get("k2", 300, java.util.concurrent.TimeUnit.MILLISECONDS) != null) {
+                        getFinishedEarly.set(true);
+                    }
+                } catch (final InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            getter.start();
+
+            final long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(2);
+            while (System.nanoTime() < deadline) {
+                p.lock.lock();
+                try {
+                    if (p.lock.hasWaiters(p.notEmpty)) {
+                        break;
+                    }
+                } finally {
+                    p.lock.unlock();
+                }
+                Thread.sleep(5);
+            }
+
+            // clear() under the (reentrant) pool lock: a notEmpty signal would move the parked getter off the condition
+            // queue, and it cannot re-park until the lock is released, so hasWaiters tells whether clear() signalled.
+            p.lock.lock();
+            try {
+                assertTrue(p.lock.hasWaiters(p.notEmpty), "the getter never parked on notEmpty");
+                p.clear();
+                assertTrue(p.lock.hasWaiters(p.notEmpty), "clear() signalled notEmpty");
+            } finally {
+                p.lock.unlock();
+            }
+
+            assertEquals(0, p.size());
+            getter.join(2_000);
+            assertFalse(getter.isAlive());
+            assertFalse(getFinishedEarly.get());
+        }
+    }
 }

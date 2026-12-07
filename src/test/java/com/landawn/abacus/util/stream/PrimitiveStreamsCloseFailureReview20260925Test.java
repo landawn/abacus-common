@@ -293,7 +293,8 @@ public class PrimitiveStreamsCloseFailureReview20260925Test extends TestBase {
                     }
                 }, label);
                 // the ISE of the closed argument is the primary; the receiver's close failure is suppressed onto it
-                assertEquals("This stream is already terminated.", e.getMessage(), label);
+                // deep review 2026-11-30 (round 11, E4): the message was "This stream is already terminated."
+                assertEquals("This stream is already closed.", e.getMessage(), label);
                 assertEquals(1, e.getSuppressed().length, label + ": suppressed " + Arrays.toString(e.getSuppressed()));
                 assertSame(closeFailure, e.getSuppressed()[0], label);
                 assertEquals(1, aClosed.get(), label + ": receiver close handler runs once");
@@ -489,7 +490,8 @@ public class PrimitiveStreamsCloseFailureReview20260925Test extends TestBase {
                     }
                 }, label);
                 // the ISE of the closed argument is the primary; the receiver's close failure is suppressed onto it
-                assertEquals("This stream is already terminated.", e.getMessage(), label);
+                // deep review 2026-11-30 (round 11, E4): the message was "This stream is already terminated."
+                assertEquals("This stream is already closed.", e.getMessage(), label);
                 assertEquals(1, e.getSuppressed().length, label + ": suppressed " + Arrays.toString(e.getSuppressed()));
                 assertSame(closeFailure, e.getSuppressed()[0], label);
                 assertEquals(1, aClosed.get(), label + ": receiver close handler runs once");
@@ -687,7 +689,8 @@ public class PrimitiveStreamsCloseFailureReview20260925Test extends TestBase {
                     }
                 }, label);
                 // the ISE of the closed argument is the primary; the receiver's close failure is suppressed onto it
-                assertEquals("This stream is already terminated.", e.getMessage(), label);
+                // deep review 2026-11-30 (round 11, E4): the message was "This stream is already terminated."
+                assertEquals("This stream is already closed.", e.getMessage(), label);
                 assertEquals(1, e.getSuppressed().length, label + ": suppressed " + Arrays.toString(e.getSuppressed()));
                 assertSame(closeFailure, e.getSuppressed()[0], label);
                 assertEquals(1, aClosed.get(), label + ": receiver close handler runs once");
@@ -881,7 +884,8 @@ public class PrimitiveStreamsCloseFailureReview20260925Test extends TestBase {
                     }
                 }, label);
                 // the ISE of the closed argument is the primary; the receiver's close failure is suppressed onto it
-                assertEquals("This stream is already terminated.", e.getMessage(), label);
+                // deep review 2026-11-30 (round 11, E4): the message was "This stream is already terminated."
+                assertEquals("This stream is already closed.", e.getMessage(), label);
                 assertEquals(1, e.getSuppressed().length, label + ": suppressed " + Arrays.toString(e.getSuppressed()));
                 assertSame(closeFailure, e.getSuppressed()[0], label);
                 assertEquals(1, aClosed.get(), label + ": receiver close handler runs once");
@@ -1075,7 +1079,8 @@ public class PrimitiveStreamsCloseFailureReview20260925Test extends TestBase {
                     }
                 }, label);
                 // the ISE of the closed argument is the primary; the receiver's close failure is suppressed onto it
-                assertEquals("This stream is already terminated.", e.getMessage(), label);
+                // deep review 2026-11-30 (round 11, E4): the message was "This stream is already terminated."
+                assertEquals("This stream is already closed.", e.getMessage(), label);
                 assertEquals(1, e.getSuppressed().length, label + ": suppressed " + Arrays.toString(e.getSuppressed()));
                 assertSame(closeFailure, e.getSuppressed()[0], label);
                 assertEquals(1, aClosed.get(), label + ": receiver close handler runs once");
@@ -1273,7 +1278,8 @@ public class PrimitiveStreamsCloseFailureReview20260925Test extends TestBase {
                     }
                 }, label);
                 // the ISE of the closed argument is the primary; the receiver's close failure is suppressed onto it
-                assertEquals("This stream is already terminated.", e.getMessage(), label);
+                // deep review 2026-11-30 (round 11, E4): the message was "This stream is already terminated."
+                assertEquals("This stream is already closed.", e.getMessage(), label);
                 assertEquals(1, e.getSuppressed().length, label + ": suppressed " + Arrays.toString(e.getSuppressed()));
                 assertSame(closeFailure, e.getSuppressed()[0], label);
                 assertEquals(1, aClosed.get(), label + ": receiver close handler runs once");
@@ -1473,7 +1479,8 @@ public class PrimitiveStreamsCloseFailureReview20260925Test extends TestBase {
                     }
                 }, label);
                 // the ISE of the closed argument is the primary; the receiver's close failure is suppressed onto it
-                assertEquals("This stream is already terminated.", e.getMessage(), label);
+                // deep review 2026-11-30 (round 11, E4): the message was "This stream is already terminated."
+                assertEquals("This stream is already closed.", e.getMessage(), label);
                 assertEquals(1, e.getSuppressed().length, label + ": suppressed " + Arrays.toString(e.getSuppressed()));
                 assertSame(closeFailure, e.getSuppressed()[0], label);
                 assertEquals(1, aClosed.get(), label + ": receiver close handler runs once");

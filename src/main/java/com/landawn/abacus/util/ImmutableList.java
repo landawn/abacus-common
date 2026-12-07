@@ -38,14 +38,15 @@ import com.landawn.abacus.annotation.SuppressFBWarnings;
  * All mutating operations (add, remove, set, sort, etc.) will throw {@link UnsupportedOperationException}.
  *
  * <p>Instances that own their backing storage - those from {@link #of(Object)}, {@link #copyOf(Collection)},
- * {@link #copyOf(Object[])}, {@link #empty()}, a consumed no-argument {@link #builder()} and
+ * {@link #copyOf(Object[])}, {@link #empty()}, a consumed no-argument {@link #builder()},
+ * {@link ImmutableArray#asList()} on an owning {@code ImmutableArray}, and
  * {@code toImmutableList()} on an {@link ObjIterator} (or on any other iterator type in this package), plus
  * the {@link #subList(int, int)} and {@link #reversed()} views of such a list - are immutable and thread-safe. Instances created by
  * {@link #wrap(List)} or by a {@link Builder} over a caller-supplied holder are read-only <i>views</i>: they
  * reflect external changes to the backing list and have that list's thread-safety characteristics. {@link #copyOf(Collection)} always
- * returns an owning instance, so it turns a view into an independent value.
+ * returns an owning instance, so it turns a view into an independent value.</p>
  *
- * <p>This class provides several static factory methods for creating instances:
+ * <p>This class provides several static factory methods for creating instances:</p>
  * <ul>
  *   <li>{@link #empty()} - returns an empty list</li>
  *   <li>{@link #of(Object)} (and arity-overloads up to ten elements) - creates lists with specific elements</li>
@@ -55,9 +56,9 @@ import com.landawn.abacus.annotation.SuppressFBWarnings;
  * </ul>
  *
  * <p>The implementation maintains the iteration order of elements as they were added.
- * All elements (including null) are supported.
+ * All elements (including null) are supported.</p>
  *
- * <p>Additional features:
+ * <p>Additional features:</p>
  * <ul>
  *   <li>{@link #reversed()} - returns a reversed view of the list</li>
  *   <li>{@link #subList(int, int)} - returns an immutable view of a portion of the list</li>
@@ -461,7 +462,8 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
      *
      * <p>The copy is skipped only when {@code c} is an {@code ImmutableList} that already owns its
      * backing storage - that is, one produced by {@code of(...)}, {@code copyOf(...)}, {@link #empty()},
-     * by a consumed no-argument {@link #builder()}, by {@code toImmutableList()} on an {@link ObjIterator}
+     * by a consumed no-argument {@link #builder()}, by {@link ImmutableArray#asList()} on an owning
+     * {@code ImmutableArray}, by {@code toImmutableList()} on an {@link ObjIterator}
      * (or on any other iterator type in this package), or by {@link #subList(int, int)} or
      * {@link #reversed()} over such a list. An {@code ImmutableList} produced by
      * {@link #wrap(List)} or {@link #builder(List)} is a live view over
@@ -683,14 +685,14 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
      * and does not support any modification operations.
      *
      * <p>The semantics of the sublist are consistent with List.subList(), including
-     * the behavior when fromIndex equals toIndex (returns an empty list).
+     * the behavior when fromIndex equals toIndex (returns an empty list).</p>
      *
      * <p><b>Note:</b> like every {@code List} sub-view, the returned list is only valid while the list it
      * was taken from is not structurally modified through any other route. That cannot happen for a list
      * that owns its backing storage, but a {@link #wrap(List)}-backed list can be resized by whoever still
      * holds the wrapped list, and the sublist's behaviour is then undefined - the usual {@code ArrayList}
      * backing raises {@link java.util.ConcurrentModificationException} on the next access. Take the sublist
-     * of a {@link #copyOf(Collection)} when the source may still change.
+     * of a {@link #copyOf(Collection)} when the source may still change.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -718,7 +720,8 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
 
         // A sub-view is a window onto this list's own backing storage, so it is exactly as stable as this
         // list is: an owning parent yields an owning sublist, a wrap()-backed parent yields a live one.
-        return create(list.subList(fromIndex, toIndex), false, ownsBacking);
+        // this.list is already unmodifiable, so list.subList(...) is unmodifiable too.
+        return create(list.subList(fromIndex, toIndex), true, ownsBacking);
     }
 
     /**
@@ -916,12 +919,13 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
      * snapshot iteration). Traversal uses a backing list iterator and is linear for linked lists.
      *
      * <p>If this list owns its backing storage (it came from {@code of(...)}, {@code copyOf(...)},
-     * {@link #empty()}, a consumed no-argument {@link #builder()}, {@code toImmutableList()} on an
-     * {@link ObjIterator}, or {@link #subList(int, int)} over such a list) and has one or zero elements,
+     * {@link #empty()}, a consumed no-argument {@link #builder()}, {@link ImmutableArray#asList()} on an
+     * owning {@code ImmutableArray}, {@code toImmutableList()} on an {@link ObjIterator}, or
+     * {@link #subList(int, int)} over such a list) and has one or zero elements,
      * this same instance is returned, because such a
      * list can never differ from its own reverse. A {@link #wrap(List)}-backed list always gets a real
      * reversed view, since its backing list may still grow.
-     * Calling reversed() on an already reversed list returns the original list.
+     * Calling reversed() on an already reversed list returns the original list.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -981,6 +985,17 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
         }
 
         /**
+         * Returns {@code true} if this list contains no elements,
+         * delegating the check to the forward list.
+         *
+         * @return {@code true} if this list contains no elements
+         */
+        @Override
+        public boolean isEmpty() {
+            return forwardList.isEmpty();
+        }
+
+        /**
          * Returns {@code true} if this list contains the specified element,
          * delegating the check to the forward list.
          *
@@ -990,6 +1005,19 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
         @Override
         public boolean contains(final Object object) {
             return forwardList.contains(object);
+        }
+
+        /**
+         * Returns {@code true} if this list contains all of the elements in the specified collection,
+         * delegating the check to the forward list (containment does not depend on element order).
+         *
+         * @param c the collection to be checked for containment in this list
+         * @return {@code true} if this list contains all of the elements in {@code c}
+         * @throws NullPointerException if {@code c} is {@code null}
+         */
+        @Override
+        public boolean containsAll(final Collection<?> c) {
+            return forwardList.containsAll(c);
         }
 
         /**
@@ -1120,9 +1148,9 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
                 throw new IndexOutOfBoundsException("Index: " + index + ", Size: " + size);
             }
 
-            final ImmutableListIterator<E> forward = forwardList.listIterator(reversePosition(index, size));
+            final java.util.ListIterator<E> forward = list.listIterator(reversePosition(index, size));
 
-            return ImmutableListIterator.of(new java.util.ListIterator<>() {
+            return new ImmutableListIterator<>() {
                 @Override
                 public boolean hasNext() {
                     return forward.hasPrevious();
@@ -1160,34 +1188,7 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
                 public int previousIndex() {
                     return nextIndex() - 1;
                 }
-
-                /**
-                 * {@inheritDoc}
-                 * @throws UnsupportedOperationException always, because this object does not support this mutation
-                 */
-                @Override
-                public void remove() throws UnsupportedOperationException {
-                    throw new UnsupportedOperationException();
-                }
-
-                /**
-                 * {@inheritDoc}
-                 * @throws UnsupportedOperationException always, because this object does not support this mutation
-                 */
-                @Override
-                public void set(final E e) throws UnsupportedOperationException {
-                    throw new UnsupportedOperationException();
-                }
-
-                /**
-                 * {@inheritDoc}
-                 * @throws UnsupportedOperationException always, because this object does not support this mutation
-                 */
-                @Override
-                public void add(final E e) throws UnsupportedOperationException {
-                    throw new UnsupportedOperationException();
-                }
-            });
+            };
         }
 
         /**
@@ -1215,7 +1216,13 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
             // Same reason as spliterator(): the inherited implementation would traverse the forward list.
             Objects.requireNonNull(action);
 
-            iterator().forEachRemaining(action);
+            if (ownsBacking && forwardList instanceof RandomAccess) {
+                for (int i = forwardList.size() - 1; i >= 0; i--) {
+                    action.accept(forwardList.get(i));
+                }
+            } else {
+                iterator().forEachRemaining(action);
+            }
         }
 
         /**
@@ -1225,12 +1232,31 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
          */
         @Override
         public Object[] toArray() {
-            final int size = size();
-            final Object[] result = new Object[size];
-            final Iterator<E> iter = iterator();
+            if (ownsBacking && forwardList instanceof RandomAccess) {
+                final int size = forwardList.size();
+                final Object[] result = new Object[size];
 
-            for (int i = 0; i < size; i++) {
-                result[i] = iter.next();
+                for (int i = 0; i < size; i++) {
+                    result[i] = forwardList.get(reverseIndex(i, size));
+                }
+
+                return result;
+            }
+
+            final Object[] snapshot = forwardList.toArray();
+            final int len = snapshot.length;
+            final Object[] result = snapshot.getClass() == Object[].class ? snapshot : new Object[len];
+
+            if (result == snapshot) {
+                for (int i = 0, j = len - 1; i < j; i++, j--) {
+                    final Object tmp = result[i];
+                    result[i] = result[j];
+                    result[j] = tmp;
+                }
+            } else {
+                for (int i = 0; i < len; i++) {
+                    result[i] = snapshot[reverseIndex(i, len)];
+                }
             }
 
             return result;
@@ -1254,12 +1280,29 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
         @SuppressWarnings("unchecked")
         @Override
         public <T> T[] toArray(final T[] a) throws NullPointerException, ArrayStoreException {
-            final int size = size();
+            Objects.requireNonNull(a);
+
+            if (ownsBacking && forwardList instanceof RandomAccess) {
+                final int size = forwardList.size();
+                final T[] result = a.length >= size ? a : (T[]) java.lang.reflect.Array.newInstance(a.getClass().getComponentType(), size);
+
+                for (int i = 0; i < size; i++) {
+                    result[i] = (T) forwardList.get(reverseIndex(i, size));
+                }
+
+                if (result.length > size) {
+                    result[size] = null;
+                }
+
+                return result;
+            }
+
+            final Object[] snapshot = forwardList.toArray();
+            final int size = snapshot.length;
             final T[] result = a.length >= size ? a : (T[]) java.lang.reflect.Array.newInstance(a.getClass().getComponentType(), size);
-            final Iterator<E> iter = iterator();
 
             for (int i = 0; i < size; i++) {
-                result[i] = (T) iter.next();
+                result[i] = (T) snapshot[reverseIndex(i, size)];
             }
 
             if (result.length > size) {
@@ -1283,6 +1326,10 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
                 return true;
             }
 
+            if (obj instanceof ReverseImmutableList<?> otherRev) {
+                return forwardList.equals(otherRev.forwardList);
+            }
+
             if (!(obj instanceof java.util.List<?> other)) {
                 return false;
             }
@@ -1293,16 +1340,28 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
                 return false;
             }
 
+            if (ownsBacking && forwardList instanceof RandomAccess && other instanceof RandomAccessImmutableList<?> otherImm && otherImm.ownsBacking) {
+                for (int i = 0; i < size; i++) {
+                    if (!N.equals(forwardList.get(reverseIndex(i, size)), otherImm.get(i))) {
+                        return false;
+                    }
+                }
+
+                return true;
+            }
+
             final Iterator<?> otherItr = other.iterator();
             final Iterator<E> iter = iterator();
 
-            for (int i = 0; i < size; i++) {
+            // Guard both iterators via hasNext() rather than iterating `size` times so concurrent
+            // resize of a non-owning or external List never throws NoSuchElementException or ignores trailing items.
+            while (iter.hasNext() && otherItr.hasNext()) {
                 if (!N.equals(iter.next(), otherItr.next())) {
                     return false;
                 }
             }
 
-            return true;
+            return !(iter.hasNext() || otherItr.hasNext());
         }
 
         /**
@@ -1314,6 +1373,14 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
         @Override
         public int hashCode() {
             int hashCode = 1;
+
+            if (ownsBacking && forwardList instanceof RandomAccess) {
+                for (int i = forwardList.size() - 1; i >= 0; i--) {
+                    hashCode = 31 * hashCode + N.hashCode(forwardList.get(i));
+                }
+
+                return hashCode;
+            }
 
             for (final E element : this) {
                 hashCode = 31 * hashCode + N.hashCode(element);
@@ -1587,7 +1654,7 @@ public sealed class ImmutableList<E> extends ImmutableCollection<E> implements L
          * for any modification attempts. When the builder was created by {@link ImmutableList#builder()}
          * its storage is private and the result is an independent value; when it was created by
          * {@link ImmutableList#builder(List)} the caller can still modify the holder it supplied, so the
-         * result stays a live view and {@link ImmutableList#copyOf(Collection)} will copy it.
+         * result stays a live view and {@link ImmutableList#copyOf(Collection)} will copy it.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code

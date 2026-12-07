@@ -161,7 +161,8 @@ public class EntryStreamPerformanceMemoryTest extends TestBase {
             }
         }
 
-        // G096-01: a short-circuit closes only the inner stream that was opened, exactly once
+        // G096-01: a short-circuit closes only the inner stream that was opened, exactly once - child first, before the outer
+        // onClose, since 2026-11-26 (owner decision: flatMap closes the open mapped stream before the upstream handlers)
         @Test
         public void testFlatMapKeyValue_shortCircuitClosesOpenedInnerStreamOnce() {
             final List<String> log = new ArrayList<>();
@@ -169,14 +170,14 @@ public class EntryStreamPerformanceMemoryTest extends TestBase {
                 log.add("map:" + k);
                 return Stream.of(k + "1", k + "2").onClose(() -> log.add("close:" + k));
             }).first().get());
-            assertEquals(Arrays.asList("map:a", "outer-close", "close:a"), log);
+            assertEquals(Arrays.asList("map:a", "close:a", "outer-close"), log);
 
             log.clear();
             assertEquals(Arrays.asList(entry("a", 10)), EntryStream.of(source()).onClose(() -> log.add("outer-close")).flatMapValue((k, v) -> {
                 log.add("map:" + k);
                 return Stream.of(v * 10, v * 10 + 1).onClose(() -> log.add("close:" + k));
             }).limit(1).toList());
-            assertEquals(Arrays.asList("map:a", "outer-close", "close:a"), log);
+            assertEquals(Arrays.asList("map:a", "close:a", "outer-close"), log);
 
             // closing the returned EntryStream while an inner stream is being consumed closes that inner stream once
             log.clear();
@@ -230,7 +231,8 @@ public class EntryStreamPerformanceMemoryTest extends TestBase {
             final AtomicInteger outerClosed = new AtomicInteger();
             final IllegalStateException e1 = assertThrows(IllegalStateException.class,
                     () -> EntryStream.of(source()).onClose(outerClosed::incrementAndGet).flatMapKey(k -> closedStream).toList());
-            assertEquals("This stream is already terminated.", e1.getMessage());
+            // deep review 2026-11-30 (round 11, E4): the message was "This stream is already terminated."
+            assertEquals("This stream is already closed.", e1.getMessage());
             assertEquals(1, outerClosed.get());
 
             final Stream<Integer> shared = Stream.of(7, 8);
@@ -238,7 +240,8 @@ public class EntryStreamPerformanceMemoryTest extends TestBase {
             final AtomicInteger outerClosed2 = new AtomicInteger();
             final IllegalStateException e2 = assertThrows(IllegalStateException.class,
                     () -> EntryStream.of(source()).onClose(outerClosed2::incrementAndGet).flatMapValue((k, v) -> shared).forEach(e -> seen.add(e)));
-            assertEquals("This stream is already terminated.", e2.getMessage());
+            // deep review 2026-11-30 (round 11, E4): the message was "This stream is already terminated."
+            assertEquals("This stream is already closed.", e2.getMessage());
             assertEquals(Arrays.asList(entry("a", 7), entry("a", 8)), seen);
             assertEquals(1, outerClosed2.get());
         }

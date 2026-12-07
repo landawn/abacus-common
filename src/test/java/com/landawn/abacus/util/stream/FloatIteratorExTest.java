@@ -470,4 +470,46 @@ public class FloatIteratorExTest extends TestBase {
         iter.closeResource();
         assertTrue(src.closed.get());
     }
+
+    @Test
+    public void testOfFloatIteratorDelegatesCount() {
+        final int[] countCalls = { 0 };
+        final int[] nextCalls = { 0 };
+        final FloatIterator delegate = new FloatIterator() {
+            private int remaining = 5;
+
+            @Override
+            public boolean hasNext() {
+                return remaining > 0;
+            }
+
+            @Override
+            public float nextFloat() {
+                nextCalls[0]++;
+                remaining--;
+                return remaining;
+            }
+
+            @Override
+            public long count() {
+                countCalls[0]++;
+                final long r = remaining;
+                remaining = 0;
+                return r;
+            }
+        };
+
+        final FloatIteratorEx wrapped = FloatIteratorEx.of(delegate);
+        assertEquals(5L, wrapped.count());
+        assertEquals(1, countCalls[0]);
+        assertEquals(0, nextCalls[0]);
+        assertFalse(wrapped.hasNext());
+        assertEquals(0L, wrapped.count());
+
+        final FloatIterator arrayIter = FloatIterator.of(1.0f, 2.0f, 3.0f, 4.0f);
+        final FloatIteratorEx fromWrapped = FloatIteratorEx.from(arrayIter);
+        assertEquals(1.0f, fromWrapped.nextFloat());
+        assertEquals(3L, fromWrapped.count());
+        assertFalse(fromWrapped.hasNext());
+    }
 }

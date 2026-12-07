@@ -238,4 +238,14 @@ public class ClazzTypeTest extends TestBase {
         assertEquals(java.util.List.class, ((ClazzType) createType("Clazz<List<String>>")).parameterClass());
         assertEquals(String.class, type.parameterClass());
     }
+
+    @Test
+    public void testUnresolvedTypeInGenericBeanOrOwnerIsRejected() {
+        assertThrows(IllegalArgumentException.class,
+                () -> TypeFactory.getType("Clazz<" + BeanTypeTest.GenericBean.class.getCanonicalName() + "<com.nosuch.Missing>>"));
+        assertThrows(IllegalArgumentException.class,
+                () -> TypeFactory.getType("Clazz<" + BeanTypeTest.GenericBean.class.getCanonicalName() + "<JSON<com.nosuch.Missing>>>"));
+        assertThrows(IllegalArgumentException.class,
+                () -> TypeFactory.getType("Clazz<" + BeanTypeTest.ParameterizedOuter.class.getCanonicalName() + "<com.nosuch.Missing>.InnerBean>"));
+    }
 }

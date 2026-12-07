@@ -40,7 +40,7 @@ import com.landawn.abacus.type.TypeFactory;
  * subclasses, allowing frameworks to access complete type information including
  * generic parameters. Named intermediate subclasses are supported: type-variable
  * substitutions are resolved while walking the superclass hierarchy, including type arguments
- * declared by parameterized enclosing classes of member superclasses.
+ * declared by parameterized enclosing classes of member superclasses.</p>
  *
  * <p><b>To use this class, create an anonymous subclass with the desired generic type:</b></p>
  * <pre>{@code
@@ -57,9 +57,9 @@ import com.landawn.abacus.type.TypeFactory;
  * <p>Note: The generic type parameter {@code T} must be concrete; it cannot itself be
  * a bare type variable or wildcard, and a raw {@code new TypeReference() {}} without type
  * information will fail. Type arguments nested inside {@code T}, such as the bounded
- * wildcard in {@code List<? extends CharSequence>}, are captured and resolved without issue.
+ * wildcard in {@code List<? extends CharSequence>}, are captured and resolved without issue.</p>
  *
- * <p>Common use cases include:
+ * <p>Common use cases include:</p>
  * <ul>
  *   <li>JSON/XML deserialization with generic types</li>
  *   <li>Dependency injection frameworks</li>
@@ -73,6 +73,8 @@ import com.landawn.abacus.type.TypeFactory;
  */
 @SuppressWarnings("java:S1694")
 public abstract class TypeReference<T> {
+
+    private static final TypeVariable<?> TYPE_PARAMETER = TypeReference.class.getTypeParameters()[0];
 
     /**
      * The raw java.lang.reflect.Type instance representing the captured generic type information.
@@ -95,9 +97,9 @@ public abstract class TypeReference<T> {
      *
      * <p>This constructor must be called from a concrete subclass that specifies
      * the generic type parameter. Direct instantiation of TypeReference is not
-     * possible as it is abstract.
+     * possible as it is abstract.</p>
      *
-     * <p>The constructor performs several validation steps:
+     * <p>The constructor performs several validation steps:</p>
      * <ol>
      *   <li>Rejects a raw superclass that loses the required type information</li>
      *   <li>Resolves type variables through any named intermediate subclasses</li>
@@ -146,23 +148,44 @@ public abstract class TypeReference<T> {
      *         unsupported generic superclass representation, or contains a cyclic type-variable substitution
      */
     private static java.lang.reflect.Type captureTypeArgument(final Class<?> concreteClass) throws IllegalArgumentException {
+        final java.lang.reflect.Type directSuperClass = concreteClass.getGenericSuperclass();
+
+        // Fast path for the common anonymous-subclass case (`new TypeReference<...>() {}` or `new TypeToken<...>() {}`):
+        // neither TypeReference nor static TypeToken has a parameterized owner, so no type-variable bindings exist yet.
+        if (directSuperClass instanceof ParameterizedType directParameterizedSuperClass) {
+            final java.lang.reflect.Type rawSuperType = directParameterizedSuperClass.getRawType();
+
+            if (rawSuperType == TypeReference.class || rawSuperType == TypeToken.class) {
+                final java.lang.reflect.Type result = directParameterizedSuperClass.getActualTypeArguments()[0];
+
+                if (result == null || containsTypeVariable(result)) {
+                    throw new IllegalArgumentException("TypeReference constructed without concrete type information: " + result);
+                }
+
+                return result;
+            }
+        }
+
         final Map<TypeVariable<?>, java.lang.reflect.Type> resolvedVariables = new HashMap<>();
         Class<?> currentClass = concreteClass;
 
         while (currentClass != Object.class) {
-            final java.lang.reflect.Type genericSuperClass = currentClass.getGenericSuperclass();
+            final java.lang.reflect.Type genericSuperClass = currentClass == concreteClass ? directSuperClass : currentClass.getGenericSuperclass();
 
             if (genericSuperClass instanceof ParameterizedType parameterizedSuperClass) {
                 if (!(parameterizedSuperClass.getRawType() instanceof Class<?> rawSuperClass)) {
                     throw new IllegalArgumentException("Unsupported generic superclass for TypeReference: " + parameterizedSuperClass);
                 }
 
-                // Resolve the whole edge before publishing bindings: an owner can reorder its own
-                // type variables in a member superclass without changing the meaning of later arguments.
-                recordTypeArguments((ParameterizedType) resolveType(parameterizedSuperClass, resolvedVariables), resolvedVariables);
+                // Resolve the whole edge before replacing bindings: an owner can reorder its own
+                // type variables in a member superclass without changing the meaning of later arguments,
+                // and clearing previous-hop bindings prevents stale variables from leaking across hops.
+                final ParameterizedType resolvedSuperClass = (ParameterizedType) resolveType(parameterizedSuperClass, resolvedVariables);
+                resolvedVariables.clear();
+                recordTypeArguments(resolvedSuperClass, resolvedVariables);
 
                 if (rawSuperClass == TypeReference.class) {
-                    final java.lang.reflect.Type result = resolvedVariables.get(TypeReference.class.getTypeParameters()[0]);
+                    final java.lang.reflect.Type result = resolvedVariables.get(TYPE_PARAMETER);
 
                     if (result == null || containsTypeVariable(result)) {
                         throw new IllegalArgumentException("TypeReference constructed without concrete type information: " + result);
@@ -177,6 +200,7 @@ public abstract class TypeReference<T> {
                     throw new IllegalArgumentException("TypeReference constructed without actual type information");
                 }
 
+                resolvedVariables.clear();
                 currentClass = rawSuperClass;
             } else {
                 throw new IllegalArgumentException("Unsupported generic superclass for TypeReference: " + genericSuperClass);
@@ -240,7 +264,7 @@ public abstract class TypeReference<T> {
      */
     private static java.lang.reflect.Type resolveType(final java.lang.reflect.Type source, final Map<TypeVariable<?>, java.lang.reflect.Type> resolvedVariables)
             throws IllegalArgumentException {
-        return resolveType(source, resolvedVariables, new HashSet<>());
+        return resolvedVariables.isEmpty() ? source : resolveType(source, resolvedVariables, new HashSet<>());
     }
 
     /**
@@ -331,7 +355,7 @@ public abstract class TypeReference<T> {
         ResolvedParameterizedType(final java.lang.reflect.Type ownerType, final java.lang.reflect.Type rawType, final java.lang.reflect.Type[] typeArguments) {
             this.ownerType = ownerType;
             this.rawType = rawType;
-            this.typeArguments = typeArguments.clone();
+            this.typeArguments = typeArguments;
         }
 
         @Override
@@ -436,8 +460,8 @@ public abstract class TypeReference<T> {
         private final java.lang.reflect.Type[] lowerBounds;
 
         ResolvedWildcardType(final java.lang.reflect.Type[] upperBounds, final java.lang.reflect.Type[] lowerBounds) {
-            this.upperBounds = upperBounds.clone();
-            this.lowerBounds = lowerBounds.clone();
+            this.upperBounds = upperBounds;
+            this.lowerBounds = lowerBounds;
         }
 
         @Override
@@ -490,10 +514,10 @@ public abstract class TypeReference<T> {
      *   <li>A {@link ParameterizedType} for generic types (e.g., {@code List<String>})</li>
      *   <li>A {@link GenericArrayType} for arrays of parameterized components (e.g., {@code List<String>[]})</li>
      * </ul>
-     * Wildcards can occur inside a returned parameterized type, such as the type argument in
+     * <p>Wildcards can occur inside a returned parameterized type, such as the type argument in
      * {@code List<? extends Number>}. An unresolved {@link java.lang.reflect.TypeVariable} is
      * rejected by the constructor rather than returned from this method. An array of a non-generic component
-     * is returned as the corresponding array {@link Class} ({@code String[].class}), not as a {@code GenericArrayType}.
+     * is returned as the corresponding array {@link Class} ({@code String[].class}), not as a {@code GenericArrayType}.</p>
      *
      * <p>This raw Type representation is particularly useful when working with reflection-based
      * frameworks, serialization libraries, or any code that needs to introspect generic types
@@ -722,7 +746,7 @@ public abstract class TypeReference<T> {
          *
          * <p>This constructor must be called from a concrete subclass that specifies
          * the generic type parameter. Direct instantiation of TypeToken is not
-         * possible as it is abstract.
+         * possible as it is abstract.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code

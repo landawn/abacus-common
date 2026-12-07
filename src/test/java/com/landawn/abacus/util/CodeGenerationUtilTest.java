@@ -1093,6 +1093,204 @@ public class CodeGenerationUtilTest extends TestBase {
         assertFalse(updated.contains("String old"));
         assertTrue(updated.contains("char c = '\\'';"));
     }
+
+    public static class _1 {
+        private String first;
+        private String second;
+
+        public String getFirst() {
+            return first;
+        }
+
+        public void setFirst(final String first) {
+            this.first = first;
+        }
+
+        public String getSecond() {
+            return second;
+        }
+
+        public void setSecond(final String second) {
+            this.second = second;
+        }
+    }
+
+    @Test
+    public void testWriteBackAllowsEscapedBackslashBeforeUnicodeHexLiteral() throws Exception {
+        final String contentWithEscapedBackslashes = HEADER + " String twoBackslashes = \"\\\\u0020\";\n" + " String fourBackslashes = \"\\\\\\\\u007d\";\n}\n";
+        final Path file = writeEntitySource(contentWithEscapedBackslashes);
+        final String generated = CodeGenerationUtil.generatePropNameTableClass(CguGapEntity.class, "Props", tempDir2.getAbsolutePath());
+        assertTrue(generated.contains("String value = \"value\";"), generated);
+        final String updated = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
+        assertTrue(updated.contains("String twoBackslashes = \"\\\\u0020\";"), updated);
+        assertTrue(updated.contains("String fourBackslashes = \"\\\\\\\\u007d\";"), updated);
+        assertTrue(updated.contains("public interface Props"), updated);
+
+        assertRejected(HEADER + " String oddBackslashes = \"\\\\\\u007d\";\n}\n");
+    }
+
+    @Test
+    public void testGenerateClassPropNameListLeadingUnderscoreDigitClassNameAndDeduplicatedProps() throws IOException {
+        final String code = CodeGenerationUtil.generatePropNameTableClasses(PropNameTableCodeConfig.builder()
+                .entityClasses(Arrays.asList(_1.class))
+                .className("Props")
+                .propNameConverter((cls, prop) -> "merged")
+                .generateClassPropNameList(true)
+                .generateSnakeCase(true)
+                .generateScreamingSnakeCase(true)
+                .build());
+
+        assertTrue(code.contains("List<String> _1PropNameList = List.of(merged);"), code);
+        assertFalse(code.contains(" 1PropNameList ="), "Identifier must not start with a digit: " + code);
+        assertFalse(code.contains("List.of(merged, merged)"), "Merged property must not appear twice in class list: " + code);
+        assertCompiles("Props", code);
+
+        final String repeatedClasses = CodeGenerationUtil.generatePropNameTableClasses(PropNameTableCodeConfig.builder()
+                .entityClasses(Arrays.asList(Acct.class, Acct.class))
+                .className("RepeatedProps")
+                .generateSnakeCase(true)
+                .generateScreamingSnakeCase(true)
+                .generateFunctionPropName(true)
+                .propFunctions(Map.of("min", CodeGenerationUtil.MIN_FUNC))
+                .build());
+        assertFalse(repeatedClasses.contains("[Acct, Acct]"), repeatedClasses);
+        assertCompiles("RepeatedProps", repeatedClasses);
+    }
+
+    @Test
+    public void testEscapeJavadocInlineTagInCustomConverters() throws IOException {
+        final String code = CodeGenerationUtil.generatePropNameTableClasses(PropNameTableCodeConfig.builder()
+                .entityClasses(Arrays.asList(Acct.class))
+                .className("EscapedDocProps")
+                .generateSnakeCase(true)
+                .propNameConverterForSnakeCase((cls, prop) -> "col_{@link Foo}_" + prop)
+                .generateFunctionPropName(true)
+                .propFunctions(Map.of("fn", (cls, type, prop) -> "fn({@code " + prop + "})"))
+                .build());
+
+        assertTrue(code.contains("&#123;@link Foo}"), code);
+        assertTrue(code.contains("&#123;@code id}"), code);
+        assertTrue(code.contains("= \"col_{@link Foo}_id\";"), code);
+        assertTrue(code.contains("= \"fn({@code id})\";"), code);
+        assertCompiles("EscapedDocProps", code);
+    }
+
+    public static class DupSimpleNameHolderA {
+        public static class Foo {
+            private String id;
+
+            public String getId() {
+                return id;
+            }
+
+            public void setId(final String id) {
+                this.id = id;
+            }
+        }
+    }
+
+    public static class DupSimpleNameHolderB {
+        public static class Foo {
+            private String code;
+
+            public String getCode() {
+                return code;
+            }
+
+            public void setCode(final String code) {
+                this.code = code;
+            }
+        }
+    }
+
+    // The entity classes are de-duplicated by identity, so the SAME class passed twice is accepted with
+    // generateClassPropNameList; two DIFFERENT classes that share a simple name are still rejected.
+    @Test
+    public void testGenerateClassPropNameList_sameClassTwiceAcceptedButDistinctClassesWithSameSimpleNameRejected() throws IOException {
+        final String code = CodeGenerationUtil.generatePropNameTableClasses(PropNameTableCodeConfig.builder()
+                .entityClasses(Arrays.asList(DupSimpleNameHolderA.Foo.class, DupSimpleNameHolderA.Foo.class))
+                .className("SameClassTwiceProps")
+                .generateClassPropNameList(true)
+                .build());
+        assertTrue(code.contains("List<String> fooPropNameList = List.of(id);"), code);
+        assertCompiles("SameClassTwiceProps", code);
+
+        final IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                () -> CodeGenerationUtil.generatePropNameTableClasses(PropNameTableCodeConfig.builder()
+                        .entityClasses(Arrays.asList(DupSimpleNameHolderA.Foo.class, DupSimpleNameHolderB.Foo.class))
+                        .className("DupSimpleNameProps")
+                        .generateClassPropNameList(true)
+                        .build()));
+        assertTrue(e.getMessage().contains("Duplicate simple class names found: [Foo, Foo]"), e.getMessage());
+    }
+
+    @Test
+    public void testPreserveHandWrittenInterfaceRejectUnnamedExtendedInterfaceAndQualifyShadowedTypes(@TempDir final Path tempDir) throws Exception {
+        // 1. Hand-written nested interface 'x' with non-String / method members must NOT be clobbered on write-back.
+        final Path pkgDir = Files.createDirectories(tempDir.resolve("com/landawn/abacus/util"));
+        final Path entitySource = pkgDir.resolve("CguGapEntity.java");
+        final String originalSource = """
+                package com.landawn.abacus.util;
+
+                class CguGapEntity {
+                    private String value;
+
+                    public String getValue() {
+                        return value;
+                    }
+
+                    public void setValue(final String value) {
+                        this.value = value;
+                    }
+
+                    public interface x {
+                        int CUSTOM_ID = 42;
+                        default String helper() { return "keep"; }
+                    }
+                }
+                """;
+        Files.writeString(entitySource, originalSource, StandardCharsets.UTF_8);
+
+        assertThrows(IllegalStateException.class, () -> CodeGenerationUtil.generatePropNameTableClass(CguGapEntity.class, "x", tempDir.toString()));
+        assertEquals(originalSource, Files.readString(entitySource, StandardCharsets.UTF_8));
+
+        // 2. Unnamed-package extended interface must be rejected when generating into a named package.
+        final JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+        assertNotNull(compiler);
+        final Path unnamedOut = Files.createDirectories(tempDir.resolve("unnamed-classes"));
+        try (StandardJavaFileManager fm = compiler.getStandardFileManager(null, null, StandardCharsets.UTF_8)) {
+            final JavaFileObject src = new SimpleJavaFileObject(URI.create("string:///UnnamedMarkerIntf.java"), JavaFileObject.Kind.SOURCE) {
+                @Override
+                public CharSequence getCharContent(final boolean ignoreEncodingErrors) {
+                    return "public interface UnnamedMarkerIntf {}\n";
+                }
+            };
+            assertTrue(Boolean.TRUE.equals(
+                    compiler.getTask(new StringWriter(), fm, null, Arrays.asList("-proc:none", "-d", unnamedOut.toString()), null, List.of(src)).call()));
+        }
+        try (URLClassLoader loader = new URLClassLoader(new java.net.URL[] { unnamedOut.toUri().toURL() }, null)) {
+            final Class<?> unnamedIntf = Class.forName("UnnamedMarkerIntf", true, loader);
+            final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+                    () -> CodeGenerationUtil.generatePropNameTableClasses(PropNameTableCodeConfig.builder()
+                            .entityClasses(List.of(User.class))
+                            .packageName("com.example.generated")
+                            .className("GeneratedProps")
+                            .extendedInterfaces(List.of(unnamedIntf))
+                            .build()));
+            assertTrue(ex.getMessage().contains("Unnamed-package interface cannot be extended"), ex.getMessage());
+        }
+
+        // 3. Inherited/member types shadowing String and List force java.lang.String and java.util.List qualification.
+        final String qualifiedCode = CodeGenerationUtil.generatePropNameTableClasses(PropNameTableCodeConfig.builder()
+                .entityClasses(List.of(User.class))
+                .className("ShadowSafeProps")
+                .extendedInterfaces(List.of(TwiceInheritedMemberTypes.class))
+                .generateClassPropNameList(true)
+                .build());
+        assertTrue(qualifiedCode.contains("java.lang.String id = \"id\";"), qualifiedCode);
+        assertTrue(qualifiedCode.contains("java.util.List<java.lang.String> userPropNameList"), qualifiedCode);
+        assertCompiles("ShadowSafeProps", qualifiedCode);
+    }
 }
 
 class CguGapEntity {

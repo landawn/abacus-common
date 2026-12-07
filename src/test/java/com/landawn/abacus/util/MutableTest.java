@@ -36,4 +36,16 @@ public class MutableTest extends TestBase {
     public void testInterfaceHasNoMethods() {
         assertEquals(0, Mutable.class.getDeclaredMethods().length);
     }
+
+    @Test
+    public void testAllMutableImplementations() {
+        assertTrue(MutableBoolean.of(false) instanceof Mutable);
+        assertTrue(MutableByte.of((byte) 0) instanceof Mutable);
+        assertTrue(MutableChar.of('a') instanceof Mutable);
+        assertTrue(MutableShort.of((short) 0) instanceof Mutable);
+        assertTrue(MutableFloat.of(0.0f) instanceof Mutable);
+        assertTrue(Holder.of("x") instanceof Mutable);
+        assertTrue(Pair.of("a", 1) instanceof Mutable);
+        assertTrue(Triple.of("a", 1, true) instanceof Mutable);
+    }
 }

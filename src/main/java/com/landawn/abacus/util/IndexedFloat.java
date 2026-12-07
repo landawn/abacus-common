@@ -20,7 +20,9 @@ package com.landawn.abacus.util;
  * <p>This class is a specialized version of {@code Indexed<Float>} for primitive float
  * values, providing better performance by avoiding boxing/unboxing overhead.</p>
  *
- * <p>The class is immutable and extends {@link AbstractIndexed}.</p>
+ * <p>This class is immutable. The index is stored as a {@code long}; read it as an {@code int} via
+ * {@link #index()} (which throws {@link ArithmeticException} on overflow) or as a {@code long} via
+ * {@link #longIndex()}.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -38,6 +40,7 @@ package com.landawn.abacus.util;
  * @see IndexedLong
  * @see IndexedDouble
  */
+@com.landawn.abacus.annotation.Immutable
 public final class IndexedFloat extends AbstractIndexed {
 
     /** The float value associated with the index. */
@@ -99,8 +102,8 @@ public final class IndexedFloat extends AbstractIndexed {
     /**
      * Returns the float value stored in this IndexedFloat instance.
      *
-     * <p>The index associated with this value can be retrieved through the {@link #index()}
-     * method inherited from {@link AbstractIndexed}.</p>
+     * <p>The index associated with this value can be retrieved through {@link #index()}
+     * or {@link #longIndex()}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -131,7 +134,9 @@ public final class IndexedFloat extends AbstractIndexed {
      * Checks if this {@code IndexedFloat} instance is equal to another object.
      *
      * <p>Two {@code IndexedFloat} instances are equal if they have the same index and value.
-     * Float comparison is delegated to {@link N#equals(float, float)}.</p>
+     * Float comparison is delegated to {@link N#equals(float, float)} ({@link Float#compare(float, float)}),
+     * which treats {@code NaN} as equal to {@code NaN} and distinguishes {@code 0.0f} from {@code -0.0f},
+     * consistent with {@link #hashCode()}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -149,7 +154,7 @@ public final class IndexedFloat extends AbstractIndexed {
      */
     @Override
     public boolean equals(final Object obj) {
-        return obj instanceof IndexedFloat && ((IndexedFloat) obj).index == index && N.equals(((IndexedFloat) obj).value, value);
+        return this == obj || (obj instanceof IndexedFloat other && other.index == index && N.equals(other.value, value));
     }
 
     /**

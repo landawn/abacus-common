@@ -15,7 +15,6 @@
  */
 package com.landawn.abacus.util;
 
-import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
@@ -1595,29 +1594,18 @@ public abstract sealed class Array permits Array.ArrayUtil {
             return N.EMPTY_LONG_ARRAY;
         }
 
-        long len = 0;
+        // Exact unsigned 64-bit span in [1, 2^64 - 1] and step magnitude in [1, 2^63] (including -Long.MIN_VALUE == 2^63 unsigned).
+        final long diff = by > 0 ? endExclusive - startInclusive : startInclusive - endExclusive;
+        final long step = by > 0 ? by : -by;
+        final long q = Long.divideUnsigned(diff, step);
+        final long extra = Long.remainderUnsigned(diff, step) == 0 ? 0 : 1;
 
-        if ((by > 0 && endExclusive - startInclusive < 0) || (by < 0 && startInclusive - endExclusive < 0)) {
-            final BigInteger m = BigInteger.valueOf(endExclusive).subtract(BigInteger.valueOf(startInclusive)).divide(BigInteger.valueOf(by));
-            // The element count is m, or m + 1 when the last step stops short of endExclusive. Check and report
-            // that exact count - reporting m understated the requested length by one.
-            final BigInteger count = m.multiply(BigInteger.valueOf(by)).add(BigInteger.valueOf(startInclusive)).equals(BigInteger.valueOf(endExclusive)) ? m
-                    : m.add(BigInteger.ONE);
-
-            if (count.compareTo(BigInteger.valueOf(Integer.MAX_VALUE)) > 0) {
-                throw new IllegalArgumentException("Overflow. Array size is too large to allocate: " + count);
-            }
-
-            len = count.longValue();
-        } else {
-            len = (endExclusive - startInclusive) / by + ((endExclusive - startInclusive) % by == 0 ? 0 : 1);
+        if (Long.compareUnsigned(q, Integer.MAX_VALUE - extra) > 0) {
+            throw new IllegalArgumentException("Overflow. Array size is too large to allocate: " + Long.toUnsignedString(q + extra));
         }
 
-        if (len > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException("Overflow. Array size is too large to allocate: " + len);
-        }
-
-        final long[] a = new long[(int) len];
+        final int len = (int) (q + extra);
+        final long[] a = new long[len];
 
         for (int i = 0; i < len; i++, startInclusive += by) {
             a[i] = startInclusive;
@@ -2032,27 +2020,18 @@ public abstract sealed class Array permits Array.ArrayUtil {
             return N.EMPTY_LONG_ARRAY;
         }
 
-        long len = 0;
+        // Exact unsigned 64-bit span in [1, 2^64 - 1] and step magnitude in [1, 2^63] (including -Long.MIN_VALUE == 2^63 unsigned).
+        final long diff = by > 0 ? endInclusive - startInclusive : startInclusive - endInclusive;
+        final long step = by > 0 ? by : -by;
+        final long q = Long.divideUnsigned(diff, step);
 
-        if ((by > 0 && endInclusive - startInclusive < 0) || (by < 0 && startInclusive - endInclusive < 0) || ((endInclusive - startInclusive) / by + 1 <= 0)) {
-            final BigInteger m = BigInteger.valueOf(endInclusive).subtract(BigInteger.valueOf(startInclusive)).divide(BigInteger.valueOf(by));
-            // A closed range holds m + 1 elements; check and report that count, not the quotient m.
-            final BigInteger count = m.add(BigInteger.ONE);
-
-            if (count.compareTo(BigInteger.valueOf(Integer.MAX_VALUE)) > 0) {
-                throw new IllegalArgumentException("Overflow. Array size is too large to allocate: " + count);
-            }
-
-            len = count.longValue();
-        } else {
-            len = (endInclusive - startInclusive) / by + 1;
+        if (Long.compareUnsigned(q, Integer.MAX_VALUE - 1) > 0) {
+            final String countStr = q == -1L ? "18446744073709551616" : Long.toUnsignedString(q + 1);
+            throw new IllegalArgumentException("Overflow. Array size is too large to allocate: " + countStr);
         }
 
-        if (len > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException("Overflow. Array size is too large to allocate: " + len);
-        }
-
-        final long[] a = new long[(int) len];
+        final int len = (int) (q + 1);
+        final long[] a = new long[len];
 
         for (int i = 0; i < len; i++, startInclusive += by) {
             a[i] = startInclusive;
@@ -2080,8 +2059,16 @@ public abstract sealed class Array permits Array.ArrayUtil {
     public static boolean[] repeat(final boolean element, final int n) throws IllegalArgumentException {
         N.checkArgNotNegative(n, cs.n);
 
+        if (n == 0) {
+            return N.EMPTY_BOOLEAN_ARRAY;
+        }
+
         final boolean[] a = new boolean[n];
-        N.fill(a, element);
+
+        if (element) {
+            N.fill(a, true);
+        }
+
         return a;
     }
 
@@ -2120,7 +2107,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
     public static boolean[] repeat(final boolean[] a, final int n) throws IllegalArgumentException {
         N.checkArgNotNegative(n, cs.n);
 
-        if (N.isEmpty(a)) {
+        if (N.isEmpty(a) || n == 0) {
             return N.EMPTY_BOOLEAN_ARRAY;
         }
 
@@ -2157,8 +2144,16 @@ public abstract sealed class Array permits Array.ArrayUtil {
     public static char[] repeat(final char element, final int n) throws IllegalArgumentException {
         N.checkArgNotNegative(n, cs.n);
 
+        if (n == 0) {
+            return N.EMPTY_CHAR_ARRAY;
+        }
+
         final char[] a = new char[n];
-        N.fill(a, element);
+
+        if (element != 0) {
+            N.fill(a, element);
+        }
+
         return a;
     }
 
@@ -2196,7 +2191,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
     public static char[] repeat(final char[] a, final int n) throws IllegalArgumentException {
         N.checkArgNotNegative(n, cs.n);
 
-        if (N.isEmpty(a)) {
+        if (N.isEmpty(a) || n == 0) {
             return N.EMPTY_CHAR_ARRAY;
         }
 
@@ -2233,8 +2228,16 @@ public abstract sealed class Array permits Array.ArrayUtil {
     public static byte[] repeat(final byte element, final int n) throws IllegalArgumentException {
         N.checkArgNotNegative(n, cs.n);
 
+        if (n == 0) {
+            return N.EMPTY_BYTE_ARRAY;
+        }
+
         final byte[] a = new byte[n];
-        N.fill(a, element);
+
+        if (element != 0) {
+            N.fill(a, element);
+        }
+
         return a;
     }
 
@@ -2272,7 +2275,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
     public static byte[] repeat(final byte[] a, final int n) throws IllegalArgumentException {
         N.checkArgNotNegative(n, cs.n);
 
-        if (N.isEmpty(a)) {
+        if (N.isEmpty(a) || n == 0) {
             return N.EMPTY_BYTE_ARRAY;
         }
 
@@ -2309,8 +2312,16 @@ public abstract sealed class Array permits Array.ArrayUtil {
     public static short[] repeat(final short element, final int n) throws IllegalArgumentException {
         N.checkArgNotNegative(n, cs.n);
 
+        if (n == 0) {
+            return N.EMPTY_SHORT_ARRAY;
+        }
+
         final short[] a = new short[n];
-        N.fill(a, element);
+
+        if (element != 0) {
+            N.fill(a, element);
+        }
+
         return a;
     }
 
@@ -2348,7 +2359,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
     public static short[] repeat(final short[] a, final int n) throws IllegalArgumentException {
         N.checkArgNotNegative(n, cs.n);
 
-        if (N.isEmpty(a)) {
+        if (N.isEmpty(a) || n == 0) {
             return N.EMPTY_SHORT_ARRAY;
         }
 
@@ -2385,8 +2396,16 @@ public abstract sealed class Array permits Array.ArrayUtil {
     public static int[] repeat(final int element, final int n) throws IllegalArgumentException {
         N.checkArgNotNegative(n, cs.n);
 
+        if (n == 0) {
+            return N.EMPTY_INT_ARRAY;
+        }
+
         final int[] a = new int[n];
-        N.fill(a, element);
+
+        if (element != 0) {
+            N.fill(a, element);
+        }
+
         return a;
     }
 
@@ -2424,7 +2443,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
     public static int[] repeat(final int[] a, final int n) throws IllegalArgumentException {
         N.checkArgNotNegative(n, cs.n);
 
-        if (N.isEmpty(a)) {
+        if (N.isEmpty(a) || n == 0) {
             return N.EMPTY_INT_ARRAY;
         }
 
@@ -2461,8 +2480,16 @@ public abstract sealed class Array permits Array.ArrayUtil {
     public static long[] repeat(final long element, final int n) throws IllegalArgumentException {
         N.checkArgNotNegative(n, cs.n);
 
+        if (n == 0) {
+            return N.EMPTY_LONG_ARRAY;
+        }
+
         final long[] a = new long[n];
-        N.fill(a, element);
+
+        if (element != 0L) {
+            N.fill(a, element);
+        }
+
         return a;
     }
 
@@ -2500,7 +2527,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
     public static long[] repeat(final long[] a, final int n) throws IllegalArgumentException {
         N.checkArgNotNegative(n, cs.n);
 
-        if (N.isEmpty(a)) {
+        if (N.isEmpty(a) || n == 0) {
             return N.EMPTY_LONG_ARRAY;
         }
 
@@ -2537,8 +2564,17 @@ public abstract sealed class Array permits Array.ArrayUtil {
     public static float[] repeat(final float element, final int n) throws IllegalArgumentException {
         N.checkArgNotNegative(n, cs.n);
 
+        if (n == 0) {
+            return N.EMPTY_FLOAT_ARRAY;
+        }
+
         final float[] a = new float[n];
-        N.fill(a, element);
+
+        // Compare raw bits so -0.0f (0x80000000) is still filled instead of left as +0.0f.
+        if (Float.floatToRawIntBits(element) != 0) {
+            N.fill(a, element);
+        }
+
         return a;
     }
 
@@ -2576,7 +2612,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
     public static float[] repeat(final float[] a, final int n) throws IllegalArgumentException {
         N.checkArgNotNegative(n, cs.n);
 
-        if (N.isEmpty(a)) {
+        if (N.isEmpty(a) || n == 0) {
             return N.EMPTY_FLOAT_ARRAY;
         }
 
@@ -2613,8 +2649,17 @@ public abstract sealed class Array permits Array.ArrayUtil {
     public static double[] repeat(final double element, final int n) throws IllegalArgumentException {
         N.checkArgNotNegative(n, cs.n);
 
+        if (n == 0) {
+            return N.EMPTY_DOUBLE_ARRAY;
+        }
+
         final double[] a = new double[n];
-        N.fill(a, element);
+
+        // Compare raw bits so -0.0d (0x8000000000000000L) is still filled instead of left as +0.0d.
+        if (Double.doubleToRawLongBits(element) != 0L) {
+            N.fill(a, element);
+        }
+
         return a;
     }
 
@@ -2652,7 +2697,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
     public static double[] repeat(final double[] a, final int n) throws IllegalArgumentException {
         N.checkArgNotNegative(n, cs.n);
 
-        if (N.isEmpty(a)) {
+        if (N.isEmpty(a) || n == 0) {
             return N.EMPTY_DOUBLE_ARRAY;
         }
 
@@ -2689,8 +2734,16 @@ public abstract sealed class Array permits Array.ArrayUtil {
     public static String[] repeat(final String element, final int n) throws IllegalArgumentException {
         N.checkArgNotNegative(n, cs.n);
 
+        if (n == 0) {
+            return N.EMPTY_STRING_ARRAY;
+        }
+
         final String[] a = new String[n];
-        N.fill(a, element);
+
+        if (element != null) {
+            N.fill(a, element);
+        }
+
         return a;
     }
 
@@ -2728,7 +2781,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
     public static String[] repeat(final String[] a, final int n) throws IllegalArgumentException {
         N.checkArgNotNegative(n, cs.n);
 
-        if (N.isEmpty(a)) {
+        if (N.isEmpty(a) || n == 0) {
             return N.EMPTY_STRING_ARRAY;
         }
 
@@ -2783,7 +2836,11 @@ public abstract sealed class Array permits Array.ArrayUtil {
         N.checkArgNotNegative(n, cs.n);
 
         final T[] a = N.newArray(element.getClass(), n);
-        N.fill(a, element);
+
+        if (n > 0) {
+            N.fill(a, element);
+        }
+
         return a;
     }
 
@@ -2812,9 +2869,9 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * @return an array of type 'T' and length <i>n</i> with all elements set to <i>element</i>.
      * @throws IllegalArgumentException if {@code n} is negative, {@code elementClass} is {@code null} or a primitive
      *         type (including {@link Void#TYPE}; an {@code int[]} cannot be returned as a {@code T[]}), or the resulting
-     *         array length or dimension count exceeds the supported limit ({@code n} at or just below
-     *         {@code Integer.MAX_VALUE} passes this check but can still fail with {@link OutOfMemoryError}).
-     * @throws ArrayStoreException if at least one value is copied and it is not assignable to the result array component type.
+     *         array would exceed 255 dimensions ({@code n} at or just below {@code Integer.MAX_VALUE} passes this check
+     *         but can still fail with {@link OutOfMemoryError}).
+     * @throws ArrayStoreException if {@code n > 0} and {@code element} is non-{@code null} and not assignable to {@code elementClass}.
      * @see #repeatNonNull(Object, int)
      * @see N#repeat(Object, int)
      */
@@ -2824,7 +2881,11 @@ public abstract sealed class Array permits Array.ArrayUtil {
         checkReferenceElementClass(elementClass);
 
         final T[] a = N.newArray(elementClass, n);
-        N.fill(a, element);
+
+        if (n > 0 && element != null) {
+            N.fill(a, element);
+        }
+
         return a;
     }
 
@@ -2869,7 +2930,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
         N.checkArgNotNull(elementClass, cs.elementClass);
         checkReferenceElementClass(elementClass);
 
-        if (N.isEmpty(a)) {
+        if (N.isEmpty(a) || n == 0) {
             return Array.newInstance(elementClass, 0);
         }
 
@@ -2975,7 +3036,11 @@ public abstract sealed class Array permits Array.ArrayUtil {
         N.checkArgNotNegative(n, cs.n);
 
         final T[] a = N.newArray(element.getClass(), n);
-        N.fill(a, element);
+
+        if (n > 0) {
+            N.fill(a, element);
+        }
+
         return a;
     }
 
@@ -3091,9 +3156,9 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p>This method performs element-wise concatenation by merging rows at the same index position from both input arrays.
      * The resulting array's length equals the maximum length of the two input arrays. For each row index:
      * <ul>
-     *   <li>If both arrays have a row at that index, the rows are concatenated together</li>
-     *   <li>If only one array has a row at that index, a copy of that row is used in the result</li>
-     *   <li>If neither array has a row at that index (both are null), the result row is an empty array</li>
+     *   <li>If both arrays have a non-{@code null} row at that index, the rows are concatenated together</li>
+     *   <li>If only one array has a non-{@code null} row at that index, a copy of that row is used in the result</li>
+     *   <li>If neither array has a non-{@code null} row at that index, the result row is an empty array</li>
      * </ul>
      *
      * <p>A {@code null} row inside either input is therefore treated as an empty row: the returned array never
@@ -3106,26 +3171,26 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Example 1: Basic concatenation of two two-dimensional arrays
-     * boolean[][] a = {{true, false}, {true}};
-     * boolean[][] b = {{false}, {true, true}};
-     * boolean[][] result = Array.concat(a, b);
-     * // result = {{true, false, false}, {true, true, true}}
+     * boolean[][] a1 = {{true, false}, {true}};
+     * boolean[][] b1 = {{false}, {true, true}};
+     * boolean[][] result1 = Array.concat(a1, b1);
+     * // result1 = {{true, false, false}, {true, true, true}}
      *
      * // Example 2: Arrays with different lengths
-     * boolean[][] a = {{true, false}, {true}};
-     * boolean[][] b = {{false}};
-     * boolean[][] result = Array.concat(a, b);
-     * // result = {{true, false, false}, {true}}
+     * boolean[][] a2 = {{true, false}, {true}};
+     * boolean[][] b2 = {{false}};
+     * boolean[][] result2 = Array.concat(a2, b2);
+     * // result2 = {{true, false, false}, {true}}
      *
      * // Example 3: Concatenation with empty array
-     * boolean[][] a = {{true, false}};
-     * boolean[][] b = new boolean[0][];
-     * boolean[][] result = Array.concat(a, b);
-     * // result = {{true, false}} (a row-wise copy of a)
+     * boolean[][] a3 = {{true, false}};
+     * boolean[][] b3 = new boolean[0][];
+     * boolean[][] result3 = Array.concat(a3, b3);
+     * // result3 = {{true, false}} (a row-wise copy of a3)
      *
      * // Example 4: Both arrays are null/empty
-     * boolean[][] result = Array.concat((boolean[][]) null, null);
-     * // result = new boolean[0][]
+     * boolean[][] result4 = Array.concat((boolean[][]) null, null);
+     * // result4 = new boolean[0][]
      * }</pre>
      *
      * @param a the first two-dimensional boolean array to concatenate. Can be {@code null} or empty, in which case the result is a row-wise copy of {@code b}
@@ -3167,14 +3232,14 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p>This method performs element-wise concatenation by recursively merging two-dimensional layers at the same index position from both input arrays.
      * The resulting array's length equals the maximum length of the two input arrays. For each layer index:
      * <ul>
-     *   <li>If both arrays have a layer at that index, the layers are concatenated using the two-dimensional concat method</li>
-     *   <li>If only one array has a layer at that index, a copy of that layer is used in the result</li>
-     *   <li>If neither array has a layer at that index (both are null), the result layer is an empty two-dimensional array</li>
+     *   <li>If both arrays have a non-{@code null} layer at that index, the layers are concatenated using the two-dimensional concat method</li>
+     *   <li>If only one array has a non-{@code null} layer at that index, a row-wise copy of that layer (with any {@code null} rows normalized to empty rows) is used in the result</li>
+     *   <li>If neither array has a non-{@code null} layer at that index, the result layer is an empty two-dimensional array</li>
      * </ul>
      *
-     * <p>A {@code null} layer inside either input is therefore treated as an empty layer: the returned array
-     * never contains a {@code null} layer, whatever the other argument is. This differs from the generic
-     * {@link #concat3D(Object[][][], Object[][][])}, which propagates a {@code null} layer.
+     * <p>A {@code null} layer or row inside either input is therefore treated as an empty array at that level:
+     * the returned array never contains a {@code null} layer or a {@code null} row, whatever the other argument is.
+     * This differs from the generic {@link #concat3D(Object[][][], Object[][][])}, which propagates {@code null} layers and rows.
      *
      * <p>The operation creates a new array and does not modify the input arrays. Both input arrays can be {@code null} or empty,
      * which will be handled gracefully.
@@ -3182,26 +3247,26 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Example 1: Basic concatenation of two three-dimensional arrays
-     * boolean[][][] a = {{{true, false}}, {{true}}};
-     * boolean[][][] b = {{{false}}, {{true, true}}};
-     * boolean[][][] result = Array.concat(a, b);
-     * // result = {{{true, false, false}}, {{true, true, true}}}
+     * boolean[][][] a1 = {{{true, false}}, {{true}}};
+     * boolean[][][] b1 = {{{false}}, {{true, true}}};
+     * boolean[][][] result1 = Array.concat(a1, b1);
+     * // result1 = {{{true, false, false}}, {{true, true, true}}}
      *
      * // Example 2: Arrays with different lengths
-     * boolean[][][] a = {{{true, false}}, {{true}}};
-     * boolean[][][] b = {{{false}}};
-     * boolean[][][] result = Array.concat(a, b);
-     * // result = {{{true, false, false}}, {{true}}}
+     * boolean[][][] a2 = {{{true, false}}, {{true}}};
+     * boolean[][][] b2 = {{{false}}};
+     * boolean[][][] result2 = Array.concat(a2, b2);
+     * // result2 = {{{true, false, false}}, {{true}}}
      *
      * // Example 3: Concatenation with empty array
-     * boolean[][][] a = {{{true, false}}};
-     * boolean[][][] b = new boolean[0][][];
-     * boolean[][][] result = Array.concat(a, b);
-     * // result = {{{true, false}}} (a layer-wise copy of a)
+     * boolean[][][] a3 = {{{true, false}}};
+     * boolean[][][] b3 = new boolean[0][][];
+     * boolean[][][] result3 = Array.concat(a3, b3);
+     * // result3 = {{{true, false}}} (a layer-wise copy of a3)
      *
      * // Example 4: Both arrays are null/empty
-     * boolean[][][] result = Array.concat((boolean[][][]) null, null);
-     * // result = new boolean[0][][]
+     * boolean[][][] result4 = Array.concat((boolean[][][]) null, null);
+     * // result4 = new boolean[0][][]
      * }</pre>
      *
      * @param a the first three-dimensional boolean array to concatenate. Can be {@code null} or empty, in which case the result is a layer-wise copy of {@code b}
@@ -3244,9 +3309,9 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p>This method performs element-wise concatenation by merging rows at the same index position from both input arrays.
      * The resulting array's length equals the maximum length of the two input arrays. For each row index:
      * <ul>
-     *   <li>If both arrays have a row at that index, the rows are concatenated together</li>
-     *   <li>If only one array has a row at that index, a copy of that row is used in the result</li>
-     *   <li>If neither array has a row at that index (both are null), the result row is an empty array</li>
+     *   <li>If both arrays have a non-{@code null} row at that index, the rows are concatenated together</li>
+     *   <li>If only one array has a non-{@code null} row at that index, a copy of that row is used in the result</li>
+     *   <li>If neither array has a non-{@code null} row at that index, the result row is an empty array</li>
      * </ul>
      *
      * <p>A {@code null} row inside either input is therefore treated as an empty row: the returned array never
@@ -3259,26 +3324,26 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Example 1: Basic concatenation of two two-dimensional arrays
-     * char[][] a = {{'a', 'b'}, {'c'}};
-     * char[][] b = {{'d'}, {'e', 'f'}};
-     * char[][] result = Array.concat(a, b);
-     * // result = {{'a', 'b', 'd'}, {'c', 'e', 'f'}}
+     * char[][] a1 = {{'a', 'b'}, {'c'}};
+     * char[][] b1 = {{'d'}, {'e', 'f'}};
+     * char[][] result1 = Array.concat(a1, b1);
+     * // result1 = {{'a', 'b', 'd'}, {'c', 'e', 'f'}}
      *
      * // Example 2: Arrays with different lengths
-     * char[][] a = {{'a', 'b'}, {'c'}};
-     * char[][] b = {{'d'}};
-     * char[][] result = Array.concat(a, b);
-     * // result = {{'a', 'b', 'd'}, {'c'}}
+     * char[][] a2 = {{'a', 'b'}, {'c'}};
+     * char[][] b2 = {{'d'}};
+     * char[][] result2 = Array.concat(a2, b2);
+     * // result2 = {{'a', 'b', 'd'}, {'c'}}
      *
      * // Example 3: Concatenation with empty array
-     * char[][] a = {{'a', 'b'}};
-     * char[][] b = new char[0][];
-     * char[][] result = Array.concat(a, b);
-     * // result = {{'a', 'b'}} (a row-wise copy of a)
+     * char[][] a3 = {{'a', 'b'}};
+     * char[][] b3 = new char[0][];
+     * char[][] result3 = Array.concat(a3, b3);
+     * // result3 = {{'a', 'b'}} (a row-wise copy of a3)
      *
      * // Example 4: Both arrays are null/empty
-     * char[][] result = Array.concat((char[][]) null, null);
-     * // result = new char[0][]
+     * char[][] result4 = Array.concat((char[][]) null, null);
+     * // result4 = new char[0][]
      * }</pre>
      *
      * @param a the first two-dimensional char array to concatenate. Can be {@code null} or empty, in which case the result is a row-wise copy of {@code b}
@@ -3320,14 +3385,14 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p>This method performs element-wise concatenation by recursively merging two-dimensional layers at the same index position from both input arrays.
      * The resulting array's length equals the maximum length of the two input arrays. For each layer index:
      * <ul>
-     *   <li>If both arrays have a layer at that index, the layers are concatenated using the two-dimensional concat method</li>
-     *   <li>If only one array has a layer at that index, a copy of that layer is used in the result</li>
-     *   <li>If neither array has a layer at that index (both are null), the result layer is an empty two-dimensional array</li>
+     *   <li>If both arrays have a non-{@code null} layer at that index, the layers are concatenated using the two-dimensional concat method</li>
+     *   <li>If only one array has a non-{@code null} layer at that index, a row-wise copy of that layer (with any {@code null} rows normalized to empty rows) is used in the result</li>
+     *   <li>If neither array has a non-{@code null} layer at that index, the result layer is an empty two-dimensional array</li>
      * </ul>
      *
-     * <p>A {@code null} layer inside either input is therefore treated as an empty layer: the returned array
-     * never contains a {@code null} layer, whatever the other argument is. This differs from the generic
-     * {@link #concat3D(Object[][][], Object[][][])}, which propagates a {@code null} layer.
+     * <p>A {@code null} layer or row inside either input is therefore treated as an empty array at that level:
+     * the returned array never contains a {@code null} layer or a {@code null} row, whatever the other argument is.
+     * This differs from the generic {@link #concat3D(Object[][][], Object[][][])}, which propagates {@code null} layers and rows.
      *
      * <p>The operation creates a new array and does not modify the input arrays. Both input arrays can be {@code null} or empty,
      * which will be handled gracefully.
@@ -3335,26 +3400,26 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Example 1: Basic concatenation of two three-dimensional arrays
-     * char[][][] a = {{{'a', 'b'}}, {{'c'}}};
-     * char[][][] b = {{{'d'}}, {{'e', 'f'}}};
-     * char[][][] result = Array.concat(a, b);
-     * // result = {{{'a', 'b', 'd'}}, {{'c', 'e', 'f'}}}
+     * char[][][] a1 = {{{'a', 'b'}}, {{'c'}}};
+     * char[][][] b1 = {{{'d'}}, {{'e', 'f'}}};
+     * char[][][] result1 = Array.concat(a1, b1);
+     * // result1 = {{{'a', 'b', 'd'}}, {{'c', 'e', 'f'}}}
      *
      * // Example 2: Arrays with different lengths
-     * char[][][] a = {{{'a', 'b'}}, {{'c'}}};
-     * char[][][] b = {{{'d'}}};
-     * char[][][] result = Array.concat(a, b);
-     * // result = {{{'a', 'b', 'd'}}, {{'c'}}}
+     * char[][][] a2 = {{{'a', 'b'}}, {{'c'}}};
+     * char[][][] b2 = {{{'d'}}};
+     * char[][][] result2 = Array.concat(a2, b2);
+     * // result2 = {{{'a', 'b', 'd'}}, {{'c'}}}
      *
      * // Example 3: Concatenation with empty array
-     * char[][][] a = {{{'a', 'b'}}};
-     * char[][][] b = new char[0][][];
-     * char[][][] result = Array.concat(a, b);
-     * // result = {{{'a', 'b'}}} (a layer-wise copy of a)
+     * char[][][] a3 = {{{'a', 'b'}}};
+     * char[][][] b3 = new char[0][][];
+     * char[][][] result3 = Array.concat(a3, b3);
+     * // result3 = {{{'a', 'b'}}} (a layer-wise copy of a3)
      *
      * // Example 4: Both arrays are null/empty
-     * char[][][] result = Array.concat((char[][][]) null, null);
-     * // result = new char[0][][]
+     * char[][][] result4 = Array.concat((char[][][]) null, null);
+     * // result4 = new char[0][][]
      * }</pre>
      *
      * @param a the first three-dimensional char array to concatenate. Can be {@code null} or empty, in which case the result is a layer-wise copy of {@code b}
@@ -3397,9 +3462,9 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p>This method performs element-wise concatenation by merging rows at the same index position from both input arrays.
      * The resulting array's length equals the maximum length of the two input arrays. For each row index:
      * <ul>
-     *   <li>If both arrays have a row at that index, the rows are concatenated together</li>
-     *   <li>If only one array has a row at that index, a copy of that row is used in the result</li>
-     *   <li>If neither array has a row at that index (both are null), the result row is an empty array</li>
+     *   <li>If both arrays have a non-{@code null} row at that index, the rows are concatenated together</li>
+     *   <li>If only one array has a non-{@code null} row at that index, a copy of that row is used in the result</li>
+     *   <li>If neither array has a non-{@code null} row at that index, the result row is an empty array</li>
      * </ul>
      *
      * <p>A {@code null} row inside either input is therefore treated as an empty row: the returned array never
@@ -3412,26 +3477,26 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Example 1: Basic concatenation of two two-dimensional arrays
-     * byte[][] a = {{1, 2}, {3}};
-     * byte[][] b = {{4}, {5, 6}};
-     * byte[][] result = Array.concat(a, b);
-     * // result = {{1, 2, 4}, {3, 5, 6}}
+     * byte[][] a1 = {{1, 2}, {3}};
+     * byte[][] b1 = {{4}, {5, 6}};
+     * byte[][] result1 = Array.concat(a1, b1);
+     * // result1 = {{1, 2, 4}, {3, 5, 6}}
      *
      * // Example 2: Arrays with different lengths
-     * byte[][] a = {{1, 2}, {3}};
-     * byte[][] b = {{4}};
-     * byte[][] result = Array.concat(a, b);
-     * // result = {{1, 2, 4}, {3}}
+     * byte[][] a2 = {{1, 2}, {3}};
+     * byte[][] b2 = {{4}};
+     * byte[][] result2 = Array.concat(a2, b2);
+     * // result2 = {{1, 2, 4}, {3}}
      *
      * // Example 3: Concatenation with empty array
-     * byte[][] a = {{1, 2}};
-     * byte[][] b = new byte[0][];
-     * byte[][] result = Array.concat(a, b);
-     * // result = {{1, 2}} (a row-wise copy of a)
+     * byte[][] a3 = {{1, 2}};
+     * byte[][] b3 = new byte[0][];
+     * byte[][] result3 = Array.concat(a3, b3);
+     * // result3 = {{1, 2}} (a row-wise copy of a3)
      *
      * // Example 4: Both arrays are null/empty
-     * byte[][] result = Array.concat((byte[][]) null, null);
-     * // result = new byte[0][]
+     * byte[][] result4 = Array.concat((byte[][]) null, null);
+     * // result4 = new byte[0][]
      * }</pre>
      *
      * @param a the first two-dimensional byte array to concatenate. Can be {@code null} or empty, in which case the result is a row-wise copy of {@code b}
@@ -3473,14 +3538,14 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p>This method performs element-wise concatenation by recursively merging two-dimensional layers at the same index position from both input arrays.
      * The resulting array's length equals the maximum length of the two input arrays. For each layer index:
      * <ul>
-     *   <li>If both arrays have a layer at that index, the layers are concatenated using the two-dimensional concat method</li>
-     *   <li>If only one array has a layer at that index, a copy of that layer is used in the result</li>
-     *   <li>If neither array has a layer at that index (both are null), the result layer is an empty two-dimensional array</li>
+     *   <li>If both arrays have a non-{@code null} layer at that index, the layers are concatenated using the two-dimensional concat method</li>
+     *   <li>If only one array has a non-{@code null} layer at that index, a row-wise copy of that layer (with any {@code null} rows normalized to empty rows) is used in the result</li>
+     *   <li>If neither array has a non-{@code null} layer at that index, the result layer is an empty two-dimensional array</li>
      * </ul>
      *
-     * <p>A {@code null} layer inside either input is therefore treated as an empty layer: the returned array
-     * never contains a {@code null} layer, whatever the other argument is. This differs from the generic
-     * {@link #concat3D(Object[][][], Object[][][])}, which propagates a {@code null} layer.
+     * <p>A {@code null} layer or row inside either input is therefore treated as an empty array at that level:
+     * the returned array never contains a {@code null} layer or a {@code null} row, whatever the other argument is.
+     * This differs from the generic {@link #concat3D(Object[][][], Object[][][])}, which propagates {@code null} layers and rows.
      *
      * <p>The operation creates a new array and does not modify the input arrays. Both input arrays can be {@code null} or empty,
      * which will be handled gracefully.
@@ -3488,26 +3553,26 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Example 1: Basic concatenation of two three-dimensional arrays
-     * byte[][][] a = {{{1, 2}}, {{3}}};
-     * byte[][][] b = {{{4}}, {{5, 6}}};
-     * byte[][][] result = Array.concat(a, b);
-     * // result = {{{1, 2, 4}}, {{3, 5, 6}}}
+     * byte[][][] a1 = {{{1, 2}}, {{3}}};
+     * byte[][][] b1 = {{{4}}, {{5, 6}}};
+     * byte[][][] result1 = Array.concat(a1, b1);
+     * // result1 = {{{1, 2, 4}}, {{3, 5, 6}}}
      *
      * // Example 2: Arrays with different lengths
-     * byte[][][] a = {{{1, 2}}, {{3}}};
-     * byte[][][] b = {{{4}}};
-     * byte[][][] result = Array.concat(a, b);
-     * // result = {{{1, 2, 4}}, {{3}}}
+     * byte[][][] a2 = {{{1, 2}}, {{3}}};
+     * byte[][][] b2 = {{{4}}};
+     * byte[][][] result2 = Array.concat(a2, b2);
+     * // result2 = {{{1, 2, 4}}, {{3}}}
      *
      * // Example 3: Concatenation with empty array
-     * byte[][][] a = {{{1, 2}}};
-     * byte[][][] b = new byte[0][][];
-     * byte[][][] result = Array.concat(a, b);
-     * // result = {{{1, 2}}} (a layer-wise copy of a)
+     * byte[][][] a3 = {{{1, 2}}};
+     * byte[][][] b3 = new byte[0][][];
+     * byte[][][] result3 = Array.concat(a3, b3);
+     * // result3 = {{{1, 2}}} (a layer-wise copy of a3)
      *
      * // Example 4: Both arrays are null/empty
-     * byte[][][] result = Array.concat((byte[][][]) null, null);
-     * // result = new byte[0][][]
+     * byte[][][] result4 = Array.concat((byte[][][]) null, null);
+     * // result4 = new byte[0][][]
      * }</pre>
      *
      * @param a the first three-dimensional byte array to concatenate. Can be {@code null} or empty, in which case the result is a layer-wise copy of {@code b}
@@ -3550,9 +3615,9 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p>This method performs element-wise concatenation by merging rows at the same index position from both input arrays.
      * The resulting array's length equals the maximum length of the two input arrays. For each row index:
      * <ul>
-     *   <li>If both arrays have a row at that index, the rows are concatenated together</li>
-     *   <li>If only one array has a row at that index, a copy of that row is used in the result</li>
-     *   <li>If neither array has a row at that index (both are null), the result row is an empty array</li>
+     *   <li>If both arrays have a non-{@code null} row at that index, the rows are concatenated together</li>
+     *   <li>If only one array has a non-{@code null} row at that index, a copy of that row is used in the result</li>
+     *   <li>If neither array has a non-{@code null} row at that index, the result row is an empty array</li>
      * </ul>
      *
      * <p>A {@code null} row inside either input is therefore treated as an empty row: the returned array never
@@ -3565,26 +3630,26 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Example 1: Basic concatenation of two two-dimensional arrays
-     * short[][] a = {{1, 2}, {3}};
-     * short[][] b = {{4}, {5, 6}};
-     * short[][] result = Array.concat(a, b);
-     * // result = {{1, 2, 4}, {3, 5, 6}}
+     * short[][] a1 = {{1, 2}, {3}};
+     * short[][] b1 = {{4}, {5, 6}};
+     * short[][] result1 = Array.concat(a1, b1);
+     * // result1 = {{1, 2, 4}, {3, 5, 6}}
      *
      * // Example 2: Arrays with different lengths
-     * short[][] a = {{1, 2}, {3}};
-     * short[][] b = {{4}};
-     * short[][] result = Array.concat(a, b);
-     * // result = {{1, 2, 4}, {3}}
+     * short[][] a2 = {{1, 2}, {3}};
+     * short[][] b2 = {{4}};
+     * short[][] result2 = Array.concat(a2, b2);
+     * // result2 = {{1, 2, 4}, {3}}
      *
      * // Example 3: Concatenation with empty array
-     * short[][] a = {{1, 2}};
-     * short[][] b = new short[0][];
-     * short[][] result = Array.concat(a, b);
-     * // result = {{1, 2}} (a row-wise copy of a)
+     * short[][] a3 = {{1, 2}};
+     * short[][] b3 = new short[0][];
+     * short[][] result3 = Array.concat(a3, b3);
+     * // result3 = {{1, 2}} (a row-wise copy of a3)
      *
      * // Example 4: Both arrays are null/empty
-     * short[][] result = Array.concat((short[][]) null, null);
-     * // result = new short[0][]
+     * short[][] result4 = Array.concat((short[][]) null, null);
+     * // result4 = new short[0][]
      * }</pre>
      *
      * @param a the first two-dimensional short array to concatenate. Can be {@code null} or empty, in which case the result is a row-wise copy of {@code b}
@@ -3626,14 +3691,14 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p>This method performs element-wise concatenation by recursively merging two-dimensional layers at the same index position from both input arrays.
      * The resulting array's length equals the maximum length of the two input arrays. For each layer index:
      * <ul>
-     *   <li>If both arrays have a layer at that index, the layers are concatenated using the two-dimensional concat method</li>
-     *   <li>If only one array has a layer at that index, a copy of that layer is used in the result</li>
-     *   <li>If neither array has a layer at that index (both are null), the result layer is an empty two-dimensional array</li>
+     *   <li>If both arrays have a non-{@code null} layer at that index, the layers are concatenated using the two-dimensional concat method</li>
+     *   <li>If only one array has a non-{@code null} layer at that index, a row-wise copy of that layer (with any {@code null} rows normalized to empty rows) is used in the result</li>
+     *   <li>If neither array has a non-{@code null} layer at that index, the result layer is an empty two-dimensional array</li>
      * </ul>
      *
-     * <p>A {@code null} layer inside either input is therefore treated as an empty layer: the returned array
-     * never contains a {@code null} layer, whatever the other argument is. This differs from the generic
-     * {@link #concat3D(Object[][][], Object[][][])}, which propagates a {@code null} layer.
+     * <p>A {@code null} layer or row inside either input is therefore treated as an empty array at that level:
+     * the returned array never contains a {@code null} layer or a {@code null} row, whatever the other argument is.
+     * This differs from the generic {@link #concat3D(Object[][][], Object[][][])}, which propagates {@code null} layers and rows.
      *
      * <p>The operation creates a new array and does not modify the input arrays. Both input arrays can be {@code null} or empty,
      * which will be handled gracefully.
@@ -3641,26 +3706,26 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Example 1: Basic concatenation of two three-dimensional arrays
-     * short[][][] a = {{{1, 2}}, {{3}}};
-     * short[][][] b = {{{4}}, {{5, 6}}};
-     * short[][][] result = Array.concat(a, b);
-     * // result = {{{1, 2, 4}}, {{3, 5, 6}}}
+     * short[][][] a1 = {{{1, 2}}, {{3}}};
+     * short[][][] b1 = {{{4}}, {{5, 6}}};
+     * short[][][] result1 = Array.concat(a1, b1);
+     * // result1 = {{{1, 2, 4}}, {{3, 5, 6}}}
      *
      * // Example 2: Arrays with different lengths
-     * short[][][] a = {{{1, 2}}, {{3}}};
-     * short[][][] b = {{{4}}};
-     * short[][][] result = Array.concat(a, b);
-     * // result = {{{1, 2, 4}}, {{3}}}
+     * short[][][] a2 = {{{1, 2}}, {{3}}};
+     * short[][][] b2 = {{{4}}};
+     * short[][][] result2 = Array.concat(a2, b2);
+     * // result2 = {{{1, 2, 4}}, {{3}}}
      *
      * // Example 3: Concatenation with empty array
-     * short[][][] a = {{{1, 2}}};
-     * short[][][] b = new short[0][][];
-     * short[][][] result = Array.concat(a, b);
-     * // result = {{{1, 2}}} (a layer-wise copy of a)
+     * short[][][] a3 = {{{1, 2}}};
+     * short[][][] b3 = new short[0][][];
+     * short[][][] result3 = Array.concat(a3, b3);
+     * // result3 = {{{1, 2}}} (a layer-wise copy of a3)
      *
      * // Example 4: Both arrays are null/empty
-     * short[][][] result = Array.concat((short[][][]) null, null);
-     * // result = new short[0][][]
+     * short[][][] result4 = Array.concat((short[][][]) null, null);
+     * // result4 = new short[0][][]
      * }</pre>
      *
      * @param a the first three-dimensional short array to concatenate. Can be {@code null} or empty, in which case the result is a layer-wise copy of {@code b}
@@ -3703,9 +3768,9 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p>This method performs element-wise concatenation by merging rows at the same index position from both input arrays.
      * The resulting array's length equals the maximum length of the two input arrays. For each row index:
      * <ul>
-     *   <li>If both arrays have a row at that index, the rows are concatenated together</li>
-     *   <li>If only one array has a row at that index, a copy of that row is used in the result</li>
-     *   <li>If neither array has a row at that index (both are null), the result row is an empty array</li>
+     *   <li>If both arrays have a non-{@code null} row at that index, the rows are concatenated together</li>
+     *   <li>If only one array has a non-{@code null} row at that index, a copy of that row is used in the result</li>
+     *   <li>If neither array has a non-{@code null} row at that index, the result row is an empty array</li>
      * </ul>
      *
      * <p>A {@code null} row inside either input is therefore treated as an empty row: the returned array never
@@ -3718,26 +3783,26 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Example 1: Basic concatenation of two two-dimensional arrays
-     * int[][] a = {{1, 2}, {3}};
-     * int[][] b = {{4}, {5, 6}};
-     * int[][] result = Array.concat(a, b);
-     * // result = {{1, 2, 4}, {3, 5, 6}}
+     * int[][] a1 = {{1, 2}, {3}};
+     * int[][] b1 = {{4}, {5, 6}};
+     * int[][] result1 = Array.concat(a1, b1);
+     * // result1 = {{1, 2, 4}, {3, 5, 6}}
      *
      * // Example 2: Arrays with different lengths
-     * int[][] a = {{1, 2}, {3}};
-     * int[][] b = {{4}};
-     * int[][] result = Array.concat(a, b);
-     * // result = {{1, 2, 4}, {3}}
+     * int[][] a2 = {{1, 2}, {3}};
+     * int[][] b2 = {{4}};
+     * int[][] result2 = Array.concat(a2, b2);
+     * // result2 = {{1, 2, 4}, {3}}
      *
      * // Example 3: Concatenation with empty array
-     * int[][] a = {{1, 2}};
-     * int[][] b = new int[0][];
-     * int[][] result = Array.concat(a, b);
-     * // result = {{1, 2}} (a row-wise copy of a)
+     * int[][] a3 = {{1, 2}};
+     * int[][] b3 = new int[0][];
+     * int[][] result3 = Array.concat(a3, b3);
+     * // result3 = {{1, 2}} (a row-wise copy of a3)
      *
      * // Example 4: Both arrays are null/empty
-     * int[][] result = Array.concat((int[][]) null, null);
-     * // result = new int[0][]
+     * int[][] result4 = Array.concat((int[][]) null, null);
+     * // result4 = new int[0][]
      * }</pre>
      *
      * @param a the first two-dimensional int array to concatenate. Can be {@code null} or empty, in which case the result is a row-wise copy of {@code b}
@@ -3779,14 +3844,14 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p>This method performs element-wise concatenation by recursively merging two-dimensional layers at the same index position from both input arrays.
      * The resulting array's length equals the maximum length of the two input arrays. For each layer index:
      * <ul>
-     *   <li>If both arrays have a layer at that index, the layers are concatenated using the two-dimensional concat method</li>
-     *   <li>If only one array has a layer at that index, a copy of that layer is used in the result</li>
-     *   <li>If neither array has a layer at that index (both are null), the result layer is an empty two-dimensional array</li>
+     *   <li>If both arrays have a non-{@code null} layer at that index, the layers are concatenated using the two-dimensional concat method</li>
+     *   <li>If only one array has a non-{@code null} layer at that index, a row-wise copy of that layer (with any {@code null} rows normalized to empty rows) is used in the result</li>
+     *   <li>If neither array has a non-{@code null} layer at that index, the result layer is an empty two-dimensional array</li>
      * </ul>
      *
-     * <p>A {@code null} layer inside either input is therefore treated as an empty layer: the returned array
-     * never contains a {@code null} layer, whatever the other argument is. This differs from the generic
-     * {@link #concat3D(Object[][][], Object[][][])}, which propagates a {@code null} layer.
+     * <p>A {@code null} layer or row inside either input is therefore treated as an empty array at that level:
+     * the returned array never contains a {@code null} layer or a {@code null} row, whatever the other argument is.
+     * This differs from the generic {@link #concat3D(Object[][][], Object[][][])}, which propagates {@code null} layers and rows.
      *
      * <p>The operation creates a new array and does not modify the input arrays. Both input arrays can be {@code null} or empty,
      * which will be handled gracefully.
@@ -3794,26 +3859,26 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Example 1: Basic concatenation of two three-dimensional arrays
-     * int[][][] a = {{{1, 2}}, {{3}}};
-     * int[][][] b = {{{4}}, {{5, 6}}};
-     * int[][][] result = Array.concat(a, b);
-     * // result = {{{1, 2, 4}}, {{3, 5, 6}}}
+     * int[][][] a1 = {{{1, 2}}, {{3}}};
+     * int[][][] b1 = {{{4}}, {{5, 6}}};
+     * int[][][] result1 = Array.concat(a1, b1);
+     * // result1 = {{{1, 2, 4}}, {{3, 5, 6}}}
      *
      * // Example 2: Arrays with different lengths
-     * int[][][] a = {{{1, 2}}, {{3}}};
-     * int[][][] b = {{{4}}};
-     * int[][][] result = Array.concat(a, b);
-     * // result = {{{1, 2, 4}}, {{3}}}
+     * int[][][] a2 = {{{1, 2}}, {{3}}};
+     * int[][][] b2 = {{{4}}};
+     * int[][][] result2 = Array.concat(a2, b2);
+     * // result2 = {{{1, 2, 4}}, {{3}}}
      *
      * // Example 3: Concatenation with empty array
-     * int[][][] a = {{{1, 2}}};
-     * int[][][] b = new int[0][][];
-     * int[][][] result = Array.concat(a, b);
-     * // result = {{{1, 2}}} (a layer-wise copy of a)
+     * int[][][] a3 = {{{1, 2}}};
+     * int[][][] b3 = new int[0][][];
+     * int[][][] result3 = Array.concat(a3, b3);
+     * // result3 = {{{1, 2}}} (a layer-wise copy of a3)
      *
      * // Example 4: Both arrays are null/empty
-     * int[][][] result = Array.concat((int[][][]) null, null);
-     * // result = new int[0][][]
+     * int[][][] result4 = Array.concat((int[][][]) null, null);
+     * // result4 = new int[0][][]
      * }</pre>
      *
      * @param a the first three-dimensional int array to concatenate. Can be {@code null} or empty, in which case the result is a layer-wise copy of {@code b}
@@ -3856,9 +3921,9 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p>This method performs element-wise concatenation by merging rows at the same index position from both input arrays.
      * The resulting array's length equals the maximum length of the two input arrays. For each row index:
      * <ul>
-     *   <li>If both arrays have a row at that index, the rows are concatenated together</li>
-     *   <li>If only one array has a row at that index, a copy of that row is used in the result</li>
-     *   <li>If neither array has a row at that index (both are null), the result row is an empty array</li>
+     *   <li>If both arrays have a non-{@code null} row at that index, the rows are concatenated together</li>
+     *   <li>If only one array has a non-{@code null} row at that index, a copy of that row is used in the result</li>
+     *   <li>If neither array has a non-{@code null} row at that index, the result row is an empty array</li>
      * </ul>
      *
      * <p>A {@code null} row inside either input is therefore treated as an empty row: the returned array never
@@ -3871,26 +3936,26 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Example 1: Basic concatenation of two two-dimensional arrays
-     * long[][] a = {{1L, 2L}, {3L}};
-     * long[][] b = {{4L}, {5L, 6L}};
-     * long[][] result = Array.concat(a, b);
-     * // result = {{1L, 2L, 4L}, {3L, 5L, 6L}}
+     * long[][] a1 = {{1L, 2L}, {3L}};
+     * long[][] b1 = {{4L}, {5L, 6L}};
+     * long[][] result1 = Array.concat(a1, b1);
+     * // result1 = {{1L, 2L, 4L}, {3L, 5L, 6L}}
      *
      * // Example 2: Arrays with different lengths
-     * long[][] a = {{1L, 2L}, {3L}};
-     * long[][] b = {{4L}};
-     * long[][] result = Array.concat(a, b);
-     * // result = {{1L, 2L, 4L}, {3L}}
+     * long[][] a2 = {{1L, 2L}, {3L}};
+     * long[][] b2 = {{4L}};
+     * long[][] result2 = Array.concat(a2, b2);
+     * // result2 = {{1L, 2L, 4L}, {3L}}
      *
      * // Example 3: Concatenation with empty array
-     * long[][] a = {{1L, 2L}};
-     * long[][] b = new long[0][];
-     * long[][] result = Array.concat(a, b);
-     * // result = {{1L, 2L}} (a row-wise copy of a)
+     * long[][] a3 = {{1L, 2L}};
+     * long[][] b3 = new long[0][];
+     * long[][] result3 = Array.concat(a3, b3);
+     * // result3 = {{1L, 2L}} (a row-wise copy of a3)
      *
      * // Example 4: Both arrays are null/empty
-     * long[][] result = Array.concat((long[][]) null, null);
-     * // result = new long[0][]
+     * long[][] result4 = Array.concat((long[][]) null, null);
+     * // result4 = new long[0][]
      * }</pre>
      *
      * @param a the first two-dimensional long array to concatenate. Can be {@code null} or empty, in which case the result is a row-wise copy of {@code b}
@@ -3932,14 +3997,14 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p>This method performs element-wise concatenation by recursively merging two-dimensional layers at the same index position from both input arrays.
      * The resulting array's length equals the maximum length of the two input arrays. For each layer index:
      * <ul>
-     *   <li>If both arrays have a layer at that index, the layers are concatenated using the two-dimensional concat method</li>
-     *   <li>If only one array has a layer at that index, a copy of that layer is used in the result</li>
-     *   <li>If neither array has a layer at that index (both are null), the result layer is an empty two-dimensional array</li>
+     *   <li>If both arrays have a non-{@code null} layer at that index, the layers are concatenated using the two-dimensional concat method</li>
+     *   <li>If only one array has a non-{@code null} layer at that index, a row-wise copy of that layer (with any {@code null} rows normalized to empty rows) is used in the result</li>
+     *   <li>If neither array has a non-{@code null} layer at that index, the result layer is an empty two-dimensional array</li>
      * </ul>
      *
-     * <p>A {@code null} layer inside either input is therefore treated as an empty layer: the returned array
-     * never contains a {@code null} layer, whatever the other argument is. This differs from the generic
-     * {@link #concat3D(Object[][][], Object[][][])}, which propagates a {@code null} layer.
+     * <p>A {@code null} layer or row inside either input is therefore treated as an empty array at that level:
+     * the returned array never contains a {@code null} layer or a {@code null} row, whatever the other argument is.
+     * This differs from the generic {@link #concat3D(Object[][][], Object[][][])}, which propagates {@code null} layers and rows.
      *
      * <p>The operation creates a new array and does not modify the input arrays. Both input arrays can be {@code null} or empty,
      * which will be handled gracefully.
@@ -3947,26 +4012,26 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Example 1: Basic concatenation of two three-dimensional arrays
-     * long[][][] a = {{{1L, 2L}}, {{3L}}};
-     * long[][][] b = {{{4L}}, {{5L, 6L}}};
-     * long[][][] result = Array.concat(a, b);
-     * // result = {{{1L, 2L, 4L}}, {{3L, 5L, 6L}}}
+     * long[][][] a1 = {{{1L, 2L}}, {{3L}}};
+     * long[][][] b1 = {{{4L}}, {{5L, 6L}}};
+     * long[][][] result1 = Array.concat(a1, b1);
+     * // result1 = {{{1L, 2L, 4L}}, {{3L, 5L, 6L}}}
      *
      * // Example 2: Arrays with different lengths
-     * long[][][] a = {{{1L, 2L}}, {{3L}}};
-     * long[][][] b = {{{4L}}};
-     * long[][][] result = Array.concat(a, b);
-     * // result = {{{1L, 2L, 4L}}, {{3L}}}
+     * long[][][] a2 = {{{1L, 2L}}, {{3L}}};
+     * long[][][] b2 = {{{4L}}};
+     * long[][][] result2 = Array.concat(a2, b2);
+     * // result2 = {{{1L, 2L, 4L}}, {{3L}}}
      *
      * // Example 3: Concatenation with empty array
-     * long[][][] a = {{{1L, 2L}}};
-     * long[][][] b = new long[0][][];
-     * long[][][] result = Array.concat(a, b);
-     * // result = {{{1L, 2L}}} (a layer-wise copy of a)
+     * long[][][] a3 = {{{1L, 2L}}};
+     * long[][][] b3 = new long[0][][];
+     * long[][][] result3 = Array.concat(a3, b3);
+     * // result3 = {{{1L, 2L}}} (a layer-wise copy of a3)
      *
      * // Example 4: Both arrays are null/empty
-     * long[][][] result = Array.concat((long[][][]) null, null);
-     * // result = new long[0][][]
+     * long[][][] result4 = Array.concat((long[][][]) null, null);
+     * // result4 = new long[0][][]
      * }</pre>
      *
      * @param a the first three-dimensional long array to concatenate. Can be {@code null} or empty, in which case the result is a layer-wise copy of {@code b}
@@ -4009,9 +4074,9 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p>This method performs element-wise concatenation by merging rows at the same index position from both input arrays.
      * The resulting array's length equals the maximum length of the two input arrays. For each row index:
      * <ul>
-     *   <li>If both arrays have a row at that index, the rows are concatenated together</li>
-     *   <li>If only one array has a row at that index, a copy of that row is used in the result</li>
-     *   <li>If neither array has a row at that index (both are null), the result row is an empty array</li>
+     *   <li>If both arrays have a non-{@code null} row at that index, the rows are concatenated together</li>
+     *   <li>If only one array has a non-{@code null} row at that index, a copy of that row is used in the result</li>
+     *   <li>If neither array has a non-{@code null} row at that index, the result row is an empty array</li>
      * </ul>
      *
      * <p>A {@code null} row inside either input is therefore treated as an empty row: the returned array never
@@ -4024,26 +4089,26 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Example 1: Basic concatenation of two two-dimensional arrays
-     * float[][] a = {{1.0f, 2.0f}, {3.0f}};
-     * float[][] b = {{4.0f}, {5.0f, 6.0f}};
-     * float[][] result = Array.concat(a, b);
-     * // result = {{1.0f, 2.0f, 4.0f}, {3.0f, 5.0f, 6.0f}}
+     * float[][] a1 = {{1.0f, 2.0f}, {3.0f}};
+     * float[][] b1 = {{4.0f}, {5.0f, 6.0f}};
+     * float[][] result1 = Array.concat(a1, b1);
+     * // result1 = {{1.0f, 2.0f, 4.0f}, {3.0f, 5.0f, 6.0f}}
      *
      * // Example 2: Arrays with different lengths
-     * float[][] a = {{1.0f, 2.0f}, {3.0f}};
-     * float[][] b = {{4.0f}};
-     * float[][] result = Array.concat(a, b);
-     * // result = {{1.0f, 2.0f, 4.0f}, {3.0f}}
+     * float[][] a2 = {{1.0f, 2.0f}, {3.0f}};
+     * float[][] b2 = {{4.0f}};
+     * float[][] result2 = Array.concat(a2, b2);
+     * // result2 = {{1.0f, 2.0f, 4.0f}, {3.0f}}
      *
      * // Example 3: Concatenation with empty array
-     * float[][] a = {{1.0f, 2.0f}};
-     * float[][] b = new float[0][];
-     * float[][] result = Array.concat(a, b);
-     * // result = {{1.0f, 2.0f}} (a row-wise copy of a)
+     * float[][] a3 = {{1.0f, 2.0f}};
+     * float[][] b3 = new float[0][];
+     * float[][] result3 = Array.concat(a3, b3);
+     * // result3 = {{1.0f, 2.0f}} (a row-wise copy of a3)
      *
      * // Example 4: Both arrays are null/empty
-     * float[][] result = Array.concat((float[][]) null, null);
-     * // result = new float[0][]
+     * float[][] result4 = Array.concat((float[][]) null, null);
+     * // result4 = new float[0][]
      * }</pre>
      *
      * @param a the first two-dimensional float array to concatenate. Can be {@code null} or empty, in which case the result is a row-wise copy of {@code b}
@@ -4085,14 +4150,14 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p>This method performs element-wise concatenation by recursively merging two-dimensional layers at the same index position from both input arrays.
      * The resulting array's length equals the maximum length of the two input arrays. For each layer index:
      * <ul>
-     *   <li>If both arrays have a layer at that index, the layers are concatenated using the two-dimensional concat method</li>
-     *   <li>If only one array has a layer at that index, a copy of that layer is used in the result</li>
-     *   <li>If neither array has a layer at that index (both are null), the result layer is an empty two-dimensional array</li>
+     *   <li>If both arrays have a non-{@code null} layer at that index, the layers are concatenated using the two-dimensional concat method</li>
+     *   <li>If only one array has a non-{@code null} layer at that index, a row-wise copy of that layer (with any {@code null} rows normalized to empty rows) is used in the result</li>
+     *   <li>If neither array has a non-{@code null} layer at that index, the result layer is an empty two-dimensional array</li>
      * </ul>
      *
-     * <p>A {@code null} layer inside either input is therefore treated as an empty layer: the returned array
-     * never contains a {@code null} layer, whatever the other argument is. This differs from the generic
-     * {@link #concat3D(Object[][][], Object[][][])}, which propagates a {@code null} layer.
+     * <p>A {@code null} layer or row inside either input is therefore treated as an empty array at that level:
+     * the returned array never contains a {@code null} layer or a {@code null} row, whatever the other argument is.
+     * This differs from the generic {@link #concat3D(Object[][][], Object[][][])}, which propagates {@code null} layers and rows.
      *
      * <p>The operation creates a new array and does not modify the input arrays. Both input arrays can be {@code null} or empty,
      * which will be handled gracefully.
@@ -4100,26 +4165,26 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Example 1: Basic concatenation of two three-dimensional arrays
-     * float[][][] a = {{{1.0f, 2.0f}}, {{3.0f}}};
-     * float[][][] b = {{{4.0f}}, {{5.0f, 6.0f}}};
-     * float[][][] result = Array.concat(a, b);
-     * // result = {{{1.0f, 2.0f, 4.0f}}, {{3.0f, 5.0f, 6.0f}}}
+     * float[][][] a1 = {{{1.0f, 2.0f}}, {{3.0f}}};
+     * float[][][] b1 = {{{4.0f}}, {{5.0f, 6.0f}}};
+     * float[][][] result1 = Array.concat(a1, b1);
+     * // result1 = {{{1.0f, 2.0f, 4.0f}}, {{3.0f, 5.0f, 6.0f}}}
      *
      * // Example 2: Arrays with different lengths
-     * float[][][] a = {{{1.0f, 2.0f}}, {{3.0f}}};
-     * float[][][] b = {{{4.0f}}};
-     * float[][][] result = Array.concat(a, b);
-     * // result = {{{1.0f, 2.0f, 4.0f}}, {{3.0f}}}
+     * float[][][] a2 = {{{1.0f, 2.0f}}, {{3.0f}}};
+     * float[][][] b2 = {{{4.0f}}};
+     * float[][][] result2 = Array.concat(a2, b2);
+     * // result2 = {{{1.0f, 2.0f, 4.0f}}, {{3.0f}}}
      *
      * // Example 3: Concatenation with empty array
-     * float[][][] a = {{{1.0f, 2.0f}}};
-     * float[][][] b = new float[0][][];
-     * float[][][] result = Array.concat(a, b);
-     * // result = {{{1.0f, 2.0f}}} (a layer-wise copy of a)
+     * float[][][] a3 = {{{1.0f, 2.0f}}};
+     * float[][][] b3 = new float[0][][];
+     * float[][][] result3 = Array.concat(a3, b3);
+     * // result3 = {{{1.0f, 2.0f}}} (a layer-wise copy of a3)
      *
      * // Example 4: Both arrays are null/empty
-     * float[][][] result = Array.concat((float[][][]) null, null);
-     * // result = new float[0][][]
+     * float[][][] result4 = Array.concat((float[][][]) null, null);
+     * // result4 = new float[0][][]
      * }</pre>
      *
      * @param a the first three-dimensional float array to concatenate. Can be {@code null} or empty, in which case the result is a layer-wise copy of {@code b}
@@ -4162,9 +4227,9 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p>This method performs element-wise concatenation by merging rows at the same index position from both input arrays.
      * The resulting array's length equals the maximum length of the two input arrays. For each row index:
      * <ul>
-     *   <li>If both arrays have a row at that index, the rows are concatenated together</li>
-     *   <li>If only one array has a row at that index, a copy of that row is used in the result</li>
-     *   <li>If neither array has a row at that index (both are null), the result row is an empty array</li>
+     *   <li>If both arrays have a non-{@code null} row at that index, the rows are concatenated together</li>
+     *   <li>If only one array has a non-{@code null} row at that index, a copy of that row is used in the result</li>
+     *   <li>If neither array has a non-{@code null} row at that index, the result row is an empty array</li>
      * </ul>
      *
      * <p>A {@code null} row inside either input is therefore treated as an empty row: the returned array never
@@ -4177,26 +4242,26 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Example 1: Basic concatenation of two two-dimensional arrays
-     * double[][] a = {{1.0, 2.0}, {3.0}};
-     * double[][] b = {{4.0}, {5.0, 6.0}};
-     * double[][] result = Array.concat(a, b);
-     * // result = {{1.0, 2.0, 4.0}, {3.0, 5.0, 6.0}}
+     * double[][] a1 = {{1.0, 2.0}, {3.0}};
+     * double[][] b1 = {{4.0}, {5.0, 6.0}};
+     * double[][] result1 = Array.concat(a1, b1);
+     * // result1 = {{1.0, 2.0, 4.0}, {3.0, 5.0, 6.0}}
      *
      * // Example 2: Arrays with different lengths
-     * double[][] a = {{1.0, 2.0}, {3.0}};
-     * double[][] b = {{4.0}};
-     * double[][] result = Array.concat(a, b);
-     * // result = {{1.0, 2.0, 4.0}, {3.0}}
+     * double[][] a2 = {{1.0, 2.0}, {3.0}};
+     * double[][] b2 = {{4.0}};
+     * double[][] result2 = Array.concat(a2, b2);
+     * // result2 = {{1.0, 2.0, 4.0}, {3.0}}
      *
      * // Example 3: Concatenation with empty array
-     * double[][] a = {{1.0, 2.0}};
-     * double[][] b = new double[0][];
-     * double[][] result = Array.concat(a, b);
-     * // result = {{1.0, 2.0}} (a row-wise copy of a)
+     * double[][] a3 = {{1.0, 2.0}};
+     * double[][] b3 = new double[0][];
+     * double[][] result3 = Array.concat(a3, b3);
+     * // result3 = {{1.0, 2.0}} (a row-wise copy of a3)
      *
      * // Example 4: Both arrays are null/empty
-     * double[][] result = Array.concat((double[][]) null, null);
-     * // result = new double[0][]
+     * double[][] result4 = Array.concat((double[][]) null, null);
+     * // result4 = new double[0][]
      * }</pre>
      *
      * @param a the first two-dimensional double array to concatenate. Can be {@code null} or empty, in which case the result is a row-wise copy of {@code b}
@@ -4238,14 +4303,14 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p>This method performs element-wise concatenation by recursively merging two-dimensional layers at the same index position from both input arrays.
      * The resulting array's length equals the maximum length of the two input arrays. For each layer index:
      * <ul>
-     *   <li>If both arrays have a layer at that index, the layers are concatenated using the two-dimensional concat method</li>
-     *   <li>If only one array has a layer at that index, a copy of that layer is used in the result</li>
-     *   <li>If neither array has a layer at that index (both are null), the result layer is an empty two-dimensional array</li>
+     *   <li>If both arrays have a non-{@code null} layer at that index, the layers are concatenated using the two-dimensional concat method</li>
+     *   <li>If only one array has a non-{@code null} layer at that index, a row-wise copy of that layer (with any {@code null} rows normalized to empty rows) is used in the result</li>
+     *   <li>If neither array has a non-{@code null} layer at that index, the result layer is an empty two-dimensional array</li>
      * </ul>
      *
-     * <p>A {@code null} layer inside either input is therefore treated as an empty layer: the returned array
-     * never contains a {@code null} layer, whatever the other argument is. This differs from the generic
-     * {@link #concat3D(Object[][][], Object[][][])}, which propagates a {@code null} layer.
+     * <p>A {@code null} layer or row inside either input is therefore treated as an empty array at that level:
+     * the returned array never contains a {@code null} layer or a {@code null} row, whatever the other argument is.
+     * This differs from the generic {@link #concat3D(Object[][][], Object[][][])}, which propagates {@code null} layers and rows.
      *
      * <p>The operation creates a new array and does not modify the input arrays. Both input arrays can be {@code null} or empty,
      * which will be handled gracefully.
@@ -4253,26 +4318,26 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Example 1: Basic concatenation of two three-dimensional arrays
-     * double[][][] a = {{{1.0, 2.0}}, {{3.0}}};
-     * double[][][] b = {{{4.0}}, {{5.0, 6.0}}};
-     * double[][][] result = Array.concat(a, b);
-     * // result = {{{1.0, 2.0, 4.0}}, {{3.0, 5.0, 6.0}}}
+     * double[][][] a1 = {{{1.0, 2.0}}, {{3.0}}};
+     * double[][][] b1 = {{{4.0}}, {{5.0, 6.0}}};
+     * double[][][] result1 = Array.concat(a1, b1);
+     * // result1 = {{{1.0, 2.0, 4.0}}, {{3.0, 5.0, 6.0}}}
      *
      * // Example 2: Arrays with different lengths
-     * double[][][] a = {{{1.0, 2.0}}, {{3.0}}};
-     * double[][][] b = {{{4.0}}};
-     * double[][][] result = Array.concat(a, b);
-     * // result = {{{1.0, 2.0, 4.0}}, {{3.0}}}
+     * double[][][] a2 = {{{1.0, 2.0}}, {{3.0}}};
+     * double[][][] b2 = {{{4.0}}};
+     * double[][][] result2 = Array.concat(a2, b2);
+     * // result2 = {{{1.0, 2.0, 4.0}}, {{3.0}}}
      *
      * // Example 3: Concatenation with empty array
-     * double[][][] a = {{{1.0, 2.0}}};
-     * double[][][] b = new double[0][][];
-     * double[][][] result = Array.concat(a, b);
-     * // result = {{{1.0, 2.0}}} (a layer-wise copy of a)
+     * double[][][] a3 = {{{1.0, 2.0}}};
+     * double[][][] b3 = new double[0][][];
+     * double[][][] result3 = Array.concat(a3, b3);
+     * // result3 = {{{1.0, 2.0}}} (a layer-wise copy of a3)
      *
      * // Example 4: Both arrays are null/empty
-     * double[][][] result = Array.concat((double[][][]) null, null);
-     * // result = new double[0][][]
+     * double[][][] result4 = Array.concat((double[][][]) null, null);
+     * // result4 = new double[0][][]
      * }</pre>
      *
      * @param a the first three-dimensional double array to concatenate. Can be {@code null} or empty, in which case the result is a layer-wise copy of {@code b}
@@ -4310,9 +4375,9 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p>This method performs element-wise concatenation by merging rows at the same index position from both input arrays.
      * The resulting array's length equals the maximum length of the two input arrays. For each row index:
      * <ul>
-     *   <li>If both arrays have a row at that index, the rows are concatenated together</li>
-     *   <li>If only one array has a row at that index, a copy of that row is used in the result</li>
-     *   <li>If neither array has a row at that index (both are null), the result row is {@code null}</li>
+     *   <li>If both arrays have a non-{@code null} row at that index, the rows are concatenated together</li>
+     *   <li>If only one array has a non-{@code null} row at that index, a copy of that row is used in the result</li>
+     *   <li>If neither array has a non-{@code null} row at that index, the result row is {@code null}</li>
      * </ul>
      *
      * <p><b>Deliberate divergence from the primitive overloads.</b> {@link #concat(int[][], int[][])} and its
@@ -4348,34 +4413,34 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Example 1: Basic concatenation of two two-dimensional String arrays
-     * String[][] a = {{"a", "b"}, {"c"}};
-     * String[][] b = {{"d"}, {"e", "f"}};
-     * String[][] result = Array.concat2D(a, b);
-     * // result = {{"a", "b", "d"}, {"c", "e", "f"}}
+     * String[][] a1 = {{"a", "b"}, {"c"}};
+     * String[][] b1 = {{"d"}, {"e", "f"}};
+     * String[][] result1 = Array.concat2D(a1, b1);
+     * // result1 = {{"a", "b", "d"}, {"c", "e", "f"}}
      *
      * // Example 2: Arrays with different lengths
-     * Integer[][] a = {{1, 2}, {3}};
-     * Integer[][] b = {{4}};
-     * Integer[][] result = Array.concat2D(a, b);
-     * // result = {{1, 2, 4}, {3}}
+     * Integer[][] a2 = {{1, 2}, {3}};
+     * Integer[][] b2 = {{4}};
+     * Integer[][] result2 = Array.concat2D(a2, b2);
+     * // result2 = {{1, 2, 4}, {3}}
      *
      * // Example 3: Concatenation with empty array
-     * String[][] a = {{"hello", "world"}};
-     * String[][] b = new String[0][];
-     * String[][] result = Array.concat2D(a, b);
-     * // result = {{"hello", "world"}} (a row-wise copy of a)
+     * String[][] a3 = {{"hello", "world"}};
+     * String[][] b3 = new String[0][];
+     * String[][] result3 = Array.concat2D(a3, b3);
+     * // result3 = {{"hello", "world"}} (a row-wise copy of a3)
      *
      * // Example 4: Both arrays are null
-     * String[][] result = Array.concat2D(null, null);
-     * // result = null
+     * String[][] result4 = Array.concat2D(null, null);
+     * // result4 = null
      *
      * // Example 5: Non-null empty first array with null second array
-     * String[][] result = Array.concat2D(new String[0][], null);
-     * // result = String[0][] (non-null empty array)
+     * String[][] result5 = Array.concat2D(new String[0][], null);
+     * // result5 = String[0][] (non-null empty array)
      *
      * // Example 6: an empty first array still fixes the result's component type
      * Number[][] nums = {{2.5}, {3}};
-     * Array.concat2D(new Integer[0][], nums);   // throws ArrayStoreException - a Number[] row cannot go into an Integer[][]
+     * Array.concat2D(new Integer[0][], nums);   // throws ArrayStoreException - Double 2.5 cannot go into an Integer[] row
      * }</pre>
      *
      * @param <T> the component type of the elements in the arrays.
@@ -4390,7 +4455,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
      *         Returns {@code null} only when both {@code a} and {@code b} are {@code null}.
      * @throws IllegalArgumentException if the combined length of a corresponding row pair exceeds
      *         {@code Integer.MAX_VALUE}
-     * @throws ArrayStoreException if a copied element, row, or layer is incompatible with the runtime component type selected from the corresponding non-null input arrays.
+     * @throws ArrayStoreException if an element copied from {@code a} or {@code b} is incompatible with the runtime element component type of the winning outer array.
      *
      * @see N#concat(Object[], Object[])
      * @see #concat3D(Object[][][], Object[][][])
@@ -4401,29 +4466,52 @@ public abstract sealed class Array permits Array.ArrayUtil {
             return null;
         }
 
-        final Class<?> componentType = a != null ? a.getClass().getComponentType() : b.getClass().getComponentType();
+        final Class<?> rowType = a != null ? a.getClass().getComponentType() : b.getClass().getComponentType();
+        return concat2D(a, b, rowType, rowType.getComponentType());
+    }
 
-        // No shortcut for an empty/null side: returning N.clone(b) there gave the result *b*'s component type
-        // even though a's was available, so the runtime type of the result - and whether an element of b could
-        // be stored in it at all - depended on a's length rather than on a's type. N.concat(T[], T[]) settled
-        // that rule for the family (a's type wins whenever a is non-null); this keeps the 2-D form to it.
-        // Content and aliasing are unchanged: N.clone copies every dimension, and so does the loop below.
+    private static <T> T[][] concat2D(final T[][] a, final T[][] b, final Class<?> rowType, final Class<?> elemType) {
+        // Derive row/element component types from the winning outer array once rather than per-row via N.concat/N.clone,
+        // so subtype rows (e.g. Integer[] + Double[] inside Number[][], or enum-constant subclass arrays) merge into
+        // rows of the outer array's component type instead of failing with ArrayStoreException or leaking narrower row types.
         final int aLen = N.len(a);
         final int bLen = N.len(b);
         final int maxLen = N.max(aLen, bLen);
-        final T[][] result = newInstance(componentType, maxLen);
+        final T[][] result = newInstance(rowType, maxLen);
 
         for (int i = 0; i < maxLen; i++) {
             final T[] rowA = i < aLen ? a[i] : null;
             final T[] rowB = i < bLen ? b[i] : null;
-
-            // N.concat re-derives the row's component type reflectively on every call. When only one side has a
-            // row there is nothing to concatenate, so clone it directly: same contents, same null-in/null-out,
-            // and roughly half the cost on a matrix whose other operand is empty.
-            result[i] = rowA == null ? N.clone(rowB) : rowB == null ? N.clone(rowA) : N.concat(rowA, rowB);
+            result[i] = concatRow(rowA, rowB, elemType);
         }
 
         return result;
+    }
+
+    private static <T> T[] concatRow(final T[] rowA, final T[] rowB, final Class<?> elemType) {
+        if (rowA == null && rowB == null) {
+            return null;
+        }
+
+        final int aRowLen = N.len(rowA);
+        final int bRowLen = N.len(rowB);
+        final long newLen = (long) aRowLen + bRowLen;
+
+        if (newLen > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("Combined array length exceeds maximum array size");
+        }
+
+        final T[] row = newInstance(elemType, (int) newLen);
+
+        if (aRowLen > 0) {
+            System.arraycopy(rowA, 0, row, 0, aRowLen);
+        }
+
+        if (bRowLen > 0) {
+            System.arraycopy(rowB, 0, row, aRowLen, bRowLen);
+        }
+
+        return row;
     }
 
     /**
@@ -4436,9 +4524,9 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p>This method performs element-wise concatenation by recursively merging two-dimensional layers at the same index position from both input arrays.
      * The resulting array's length equals the maximum length of the two input arrays. For each layer index:
      * <ul>
-     *   <li>If both arrays have a layer at that index, the layers are concatenated using the two-dimensional concat2D method</li>
-     *   <li>If only one array has a layer at that index, a copy of that layer is used in the result</li>
-     *   <li>If neither array has a layer at that index (both are null), the result layer is {@code null}</li>
+     *   <li>If both arrays have a non-{@code null} layer at that index, the layers are concatenated using the two-dimensional concat2D method</li>
+     *   <li>If only one array has a non-{@code null} layer at that index, a copy of that layer is used in the result</li>
+     *   <li>If neither array has a non-{@code null} layer at that index, the result layer is {@code null}</li>
      * </ul>
      *
      * <p><b>Deliberate divergence from the primitive overloads.</b> {@link #concat(int[][][], int[][][])} and its
@@ -4460,30 +4548,30 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Example 1: Basic concatenation of two three-dimensional String arrays
-     * String[][][] a = {{{"a", "b"}}, {{"c"}}};
-     * String[][][] b = {{{"d"}}, {{"e", "f"}}};
-     * String[][][] result = Array.concat3D(a, b);
-     * // result = {{{"a", "b", "d"}}, {{"c", "e", "f"}}}
+     * String[][][] a1 = {{{"a", "b"}}, {{"c"}}};
+     * String[][][] b1 = {{{"d"}}, {{"e", "f"}}};
+     * String[][][] result1 = Array.concat3D(a1, b1);
+     * // result1 = {{{"a", "b", "d"}}, {{"c", "e", "f"}}}
      *
      * // Example 2: Arrays with different lengths
-     * Integer[][][] a = {{{1, 2}}, {{3}}};
-     * Integer[][][] b = {{{4}}};
-     * Integer[][][] result = Array.concat3D(a, b);
-     * // result = {{{1, 2, 4}}, {{3}}}
+     * Integer[][][] a2 = {{{1, 2}}, {{3}}};
+     * Integer[][][] b2 = {{{4}}};
+     * Integer[][][] result2 = Array.concat3D(a2, b2);
+     * // result2 = {{{1, 2, 4}}, {{3}}}
      *
      * // Example 3: Concatenation with empty array
-     * String[][][] a = {{{"hello", "world"}}};
-     * String[][][] b = new String[0][][];
-     * String[][][] result = Array.concat3D(a, b);
-     * // result = {{{"hello", "world"}}} (a layer-wise copy of a)
+     * String[][][] a3 = {{{"hello", "world"}}};
+     * String[][][] b3 = new String[0][][];
+     * String[][][] result3 = Array.concat3D(a3, b3);
+     * // result3 = {{{"hello", "world"}}} (a layer-wise copy of a3)
      *
      * // Example 4: Both arrays are null
-     * String[][][] result = Array.concat3D(null, null);
-     * // result = null
+     * String[][][] result4 = Array.concat3D(null, null);
+     * // result4 = null
      *
      * // Example 5: Non-null empty first array with null second array
-     * String[][][] result = Array.concat3D(new String[0][][], null);
-     * // result = String[0][][] (non-null empty array)
+     * String[][][] result5 = Array.concat3D(new String[0][][], null);
+     * // result5 = String[0][][] (non-null empty array)
      * }</pre>
      *
      * @param <T> the component type of the elements in the arrays.
@@ -4498,7 +4586,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
      *         Returns {@code null} only when both {@code a} and {@code b} are {@code null}.
      * @throws IllegalArgumentException if the combined length of a corresponding row pair (inside
      *         corresponding layers) exceeds {@code Integer.MAX_VALUE}
-     * @throws ArrayStoreException if a copied element, row, or layer is incompatible with the runtime component type selected from the corresponding non-null input arrays.
+     * @throws ArrayStoreException if an element copied from {@code a} or {@code b} is incompatible with the runtime element component type of the winning outer array.
      *
      * @see N#concat(Object[], Object[])
      * @see #concat2D(Object[][], Object[][])
@@ -4509,20 +4597,19 @@ public abstract sealed class Array permits Array.ArrayUtil {
             return null;
         }
 
-        final Class<?> componentType = a != null ? a.getClass().getComponentType() : b.getClass().getComponentType();
+        final Class<?> layerType = a != null ? a.getClass().getComponentType() : b.getClass().getComponentType();
+        final Class<?> rowType = layerType.getComponentType();
+        final Class<?> elemType = rowType.getComponentType();
 
-        // No shortcut for an empty/null side - see concat2D(Object[][], Object[][]) for why.
         final int aLen = N.len(a);
         final int bLen = N.len(b);
         final int maxLen = N.max(aLen, bLen);
-        final T[][][] result = newInstance(componentType, maxLen);
+        final T[][][] result = newInstance(layerType, maxLen);
 
         for (int i = 0; i < maxLen; i++) {
             final T[][] layerA = i < aLen ? a[i] : null;
             final T[][] layerB = i < bLen ? b[i] : null;
-
-            // As in concat2D: a layer that has no counterpart is copied rather than run through the merge.
-            result[i] = layerA == null ? N.clone(layerB) : layerB == null ? N.clone(layerA) : concat2D(layerA, layerB);
+            result[i] = layerA == null && layerB == null ? null : concat2D(layerA, layerB, rowType, elemType);
         }
 
         return result;
@@ -4577,13 +4664,15 @@ public abstract sealed class Array permits Array.ArrayUtil {
         if (a == null) {
             return null;
         }
-        N.checkFromToIndex(fromIndex, toIndex, N.len(a));
+        N.checkFromToIndex(fromIndex, toIndex, a.length);
 
-        if (toIndex - fromIndex == 0) {
+        final int len = toIndex - fromIndex;
+
+        if (len == 0) {
             return N.EMPTY_BOOLEAN_OBJ_ARRAY;
         }
 
-        final Boolean[] result = new Boolean[toIndex - fromIndex];
+        final Boolean[] result = new Boolean[len];
 
         for (int i = 0, j = fromIndex; j < toIndex; i++, j++) {
             result[i] = a[j];
@@ -4641,13 +4730,15 @@ public abstract sealed class Array permits Array.ArrayUtil {
         if (a == null) {
             return null;
         }
-        N.checkFromToIndex(fromIndex, toIndex, N.len(a));
+        N.checkFromToIndex(fromIndex, toIndex, a.length);
 
-        if (toIndex - fromIndex == 0) {
+        final int len = toIndex - fromIndex;
+
+        if (len == 0) {
             return N.EMPTY_CHAR_OBJ_ARRAY;
         }
 
-        final Character[] result = new Character[toIndex - fromIndex];
+        final Character[] result = new Character[len];
 
         for (int i = 0, j = fromIndex; j < toIndex; i++, j++) {
             result[i] = a[j];
@@ -4705,13 +4796,15 @@ public abstract sealed class Array permits Array.ArrayUtil {
         if (a == null) {
             return null;
         }
-        N.checkFromToIndex(fromIndex, toIndex, N.len(a));
+        N.checkFromToIndex(fromIndex, toIndex, a.length);
 
-        if (toIndex - fromIndex == 0) {
+        final int len = toIndex - fromIndex;
+
+        if (len == 0) {
             return N.EMPTY_BYTE_OBJ_ARRAY;
         }
 
-        final Byte[] result = new Byte[toIndex - fromIndex];
+        final Byte[] result = new Byte[len];
 
         for (int i = 0, j = fromIndex; j < toIndex; i++, j++) {
             result[i] = a[j];
@@ -4769,13 +4862,15 @@ public abstract sealed class Array permits Array.ArrayUtil {
         if (a == null) {
             return null;
         }
-        N.checkFromToIndex(fromIndex, toIndex, N.len(a));
+        N.checkFromToIndex(fromIndex, toIndex, a.length);
 
-        if (toIndex - fromIndex == 0) {
+        final int len = toIndex - fromIndex;
+
+        if (len == 0) {
             return N.EMPTY_SHORT_OBJ_ARRAY;
         }
 
-        final Short[] result = new Short[toIndex - fromIndex];
+        final Short[] result = new Short[len];
 
         for (int i = 0, j = fromIndex; j < toIndex; i++, j++) {
             result[i] = a[j];
@@ -4833,13 +4928,15 @@ public abstract sealed class Array permits Array.ArrayUtil {
         if (a == null) {
             return null;
         }
-        N.checkFromToIndex(fromIndex, toIndex, N.len(a));
+        N.checkFromToIndex(fromIndex, toIndex, a.length);
 
-        if (toIndex - fromIndex == 0) {
+        final int len = toIndex - fromIndex;
+
+        if (len == 0) {
             return N.EMPTY_INT_OBJ_ARRAY;
         }
 
-        final Integer[] result = new Integer[toIndex - fromIndex];
+        final Integer[] result = new Integer[len];
 
         for (int i = 0, j = fromIndex; j < toIndex; i++, j++) {
             result[i] = a[j];
@@ -4897,13 +4994,15 @@ public abstract sealed class Array permits Array.ArrayUtil {
         if (a == null) {
             return null;
         }
-        N.checkFromToIndex(fromIndex, toIndex, N.len(a));
+        N.checkFromToIndex(fromIndex, toIndex, a.length);
 
-        if (toIndex - fromIndex == 0) {
+        final int len = toIndex - fromIndex;
+
+        if (len == 0) {
             return N.EMPTY_LONG_OBJ_ARRAY;
         }
 
-        final Long[] result = new Long[toIndex - fromIndex];
+        final Long[] result = new Long[len];
 
         for (int i = 0, j = fromIndex; j < toIndex; i++, j++) {
             result[i] = a[j];
@@ -4961,13 +5060,15 @@ public abstract sealed class Array permits Array.ArrayUtil {
         if (a == null) {
             return null;
         }
-        N.checkFromToIndex(fromIndex, toIndex, N.len(a));
+        N.checkFromToIndex(fromIndex, toIndex, a.length);
 
-        if (toIndex - fromIndex == 0) {
+        final int len = toIndex - fromIndex;
+
+        if (len == 0) {
             return N.EMPTY_FLOAT_OBJ_ARRAY;
         }
 
-        final Float[] result = new Float[toIndex - fromIndex];
+        final Float[] result = new Float[len];
 
         for (int i = 0, j = fromIndex; j < toIndex; i++, j++) {
             result[i] = a[j];
@@ -5025,13 +5126,15 @@ public abstract sealed class Array permits Array.ArrayUtil {
         if (a == null) {
             return null;
         }
-        N.checkFromToIndex(fromIndex, toIndex, N.len(a));
+        N.checkFromToIndex(fromIndex, toIndex, a.length);
 
-        if (toIndex - fromIndex == 0) {
+        final int len = toIndex - fromIndex;
+
+        if (len == 0) {
             return N.EMPTY_DOUBLE_OBJ_ARRAY;
         }
 
-        final Double[] result = new Double[toIndex - fromIndex];
+        final Double[] result = new Double[len];
 
         for (int i = 0, j = fromIndex; j < toIndex; i++, j++) {
             result[i] = a[j];
@@ -5550,6 +5653,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * @param valueForNull the value to be used for {@code null} values in the input array.
      * @return an array of primitive booleans, or {@code null} if the input array is {@code null}.
      * @see #unbox(Boolean[], int, int, boolean)
+     * @see #unbox(Boolean...)
      */
     @MayReturnNull
     public static boolean[] unbox(final Boolean[] a, final boolean valueForNull) {
@@ -5580,6 +5684,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
      *         or fromIndex &gt; toIndex. A {@code null} {@code a} returns {@code null} without any range validation,
      *         so no index is rejected in that case.
      * @see #unbox(Boolean[], boolean)
+     * @see #unbox(Boolean...)
      */
     @MayReturnNull
     public static boolean[] unbox(final Boolean[] a, final int fromIndex, final int toIndex, final boolean valueForNull) throws IndexOutOfBoundsException {
@@ -5588,16 +5693,19 @@ public abstract sealed class Array permits Array.ArrayUtil {
         if (a == null) {
             return null;
         }
-        N.checkFromToIndex(fromIndex, toIndex, N.len(a));
+        N.checkFromToIndex(fromIndex, toIndex, a.length);
 
-        if (toIndex - fromIndex == 0) {
+        final int len = toIndex - fromIndex;
+
+        if (len == 0) {
             return N.EMPTY_BOOLEAN_ARRAY;
         }
 
-        final boolean[] result = new boolean[toIndex - fromIndex];
+        final boolean[] result = new boolean[len];
 
         for (int i = 0, j = fromIndex; j < toIndex; i++, j++) {
-            result[i] = (a[j] == null ? valueForNull : a[j]);
+            final Boolean val = a[j];
+            result[i] = val == null ? valueForNull : val;
         }
 
         return result;
@@ -5640,6 +5748,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * @param valueForNull the value to be used for {@code null} values in the input array.
      * @return an array of primitive chars, or {@code null} if the input array is {@code null}.
      * @see #unbox(Character[], int, int, char)
+     * @see #unbox(Character...)
      */
     @MayReturnNull
     public static char[] unbox(final Character[] a, final char valueForNull) {
@@ -5672,7 +5781,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
      *         or fromIndex &gt; toIndex. A {@code null} {@code a} returns {@code null} without any range validation,
      *         so no index is rejected in that case.
      * @see #unbox(Character[], char)
-     * @see #unbox(Character[])
+     * @see #unbox(Character...)
      */
     @MayReturnNull
     public static char[] unbox(final Character[] a, final int fromIndex, final int toIndex, final char valueForNull) throws IndexOutOfBoundsException {
@@ -5681,16 +5790,19 @@ public abstract sealed class Array permits Array.ArrayUtil {
         if (a == null) {
             return null;
         }
-        N.checkFromToIndex(fromIndex, toIndex, N.len(a));
+        N.checkFromToIndex(fromIndex, toIndex, a.length);
 
-        if (toIndex - fromIndex == 0) {
+        final int len = toIndex - fromIndex;
+
+        if (len == 0) {
             return N.EMPTY_CHAR_ARRAY;
         }
 
-        final char[] result = new char[toIndex - fromIndex];
+        final char[] result = new char[len];
 
         for (int i = 0, j = fromIndex; j < toIndex; i++, j++) {
-            result[i] = (a[j] == null ? valueForNull : a[j]);
+            final Character val = a[j];
+            result[i] = val == null ? valueForNull : val;
         }
 
         return result;
@@ -5732,6 +5844,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * @param valueForNull the value to be used for {@code null} values in the input array.
      * @return an array of primitive bytes, or {@code null} if the input array is {@code null}.
      * @see #unbox(Byte[], int, int, byte)
+     * @see #unbox(Byte...)
      */
     @MayReturnNull
     public static byte[] unbox(final Byte[] a, final byte valueForNull) {
@@ -5763,7 +5876,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
      *         or fromIndex &gt; toIndex. A {@code null} {@code a} returns {@code null} without any range validation,
      *         so no index is rejected in that case.
      * @see #unbox(Byte[], byte)
-     * @see #unbox(Byte[])
+     * @see #unbox(Byte...)
      */
     @MayReturnNull
     public static byte[] unbox(final Byte[] a, final int fromIndex, final int toIndex, final byte valueForNull) throws IndexOutOfBoundsException {
@@ -5772,16 +5885,19 @@ public abstract sealed class Array permits Array.ArrayUtil {
         if (a == null) {
             return null;
         }
-        N.checkFromToIndex(fromIndex, toIndex, N.len(a));
+        N.checkFromToIndex(fromIndex, toIndex, a.length);
 
-        if (toIndex - fromIndex == 0) {
+        final int len = toIndex - fromIndex;
+
+        if (len == 0) {
             return N.EMPTY_BYTE_ARRAY;
         }
 
-        final byte[] result = new byte[toIndex - fromIndex];
+        final byte[] result = new byte[len];
 
         for (int i = 0, j = fromIndex; j < toIndex; i++, j++) {
-            result[i] = (a[j] == null ? valueForNull : a[j]);
+            final Byte val = a[j];
+            result[i] = val == null ? valueForNull : val;
         }
 
         return result;
@@ -5823,6 +5939,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * @param valueForNull the value to be used for {@code null} values in the input array.
      * @return an array of primitive shorts, or {@code null} if the input array is {@code null}.
      * @see #unbox(Short[], int, int, short)
+     * @see #unbox(Short...)
      */
     @MayReturnNull
     public static short[] unbox(final Short[] a, final short valueForNull) {
@@ -5854,7 +5971,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
      *         or fromIndex &gt; toIndex. A {@code null} {@code a} returns {@code null} without any range validation,
      *         so no index is rejected in that case.
      * @see #unbox(Short[], short)
-     * @see #unbox(Short[])
+     * @see #unbox(Short...)
      */
     @MayReturnNull
     public static short[] unbox(final Short[] a, final int fromIndex, final int toIndex, final short valueForNull) throws IndexOutOfBoundsException {
@@ -5863,16 +5980,19 @@ public abstract sealed class Array permits Array.ArrayUtil {
         if (a == null) {
             return null;
         }
-        N.checkFromToIndex(fromIndex, toIndex, N.len(a));
+        N.checkFromToIndex(fromIndex, toIndex, a.length);
 
-        if (toIndex - fromIndex == 0) {
+        final int len = toIndex - fromIndex;
+
+        if (len == 0) {
             return N.EMPTY_SHORT_ARRAY;
         }
 
-        final short[] result = new short[toIndex - fromIndex];
+        final short[] result = new short[len];
 
         for (int i = 0, j = fromIndex; j < toIndex; i++, j++) {
-            result[i] = (a[j] == null ? valueForNull : a[j]);
+            final Short val = a[j];
+            result[i] = val == null ? valueForNull : val;
         }
 
         return result;
@@ -5954,16 +6074,19 @@ public abstract sealed class Array permits Array.ArrayUtil {
         if (a == null) {
             return null;
         }
-        N.checkFromToIndex(fromIndex, toIndex, N.len(a));
+        N.checkFromToIndex(fromIndex, toIndex, a.length);
 
-        if (toIndex - fromIndex == 0) {
+        final int len = toIndex - fromIndex;
+
+        if (len == 0) {
             return N.EMPTY_INT_ARRAY;
         }
 
-        final int[] result = new int[toIndex - fromIndex];
+        final int[] result = new int[len];
 
         for (int i = 0, j = fromIndex; j < toIndex; i++, j++) {
-            result[i] = (a[j] == null ? valueForNull : a[j]);
+            final Integer val = a[j];
+            result[i] = val == null ? valueForNull : val;
         }
 
         return result;
@@ -6045,16 +6168,19 @@ public abstract sealed class Array permits Array.ArrayUtil {
         if (a == null) {
             return null;
         }
-        N.checkFromToIndex(fromIndex, toIndex, N.len(a));
+        N.checkFromToIndex(fromIndex, toIndex, a.length);
 
-        if (toIndex - fromIndex == 0) {
+        final int len = toIndex - fromIndex;
+
+        if (len == 0) {
             return N.EMPTY_LONG_ARRAY;
         }
 
-        final long[] result = new long[toIndex - fromIndex];
+        final long[] result = new long[len];
 
         for (int i = 0, j = fromIndex; j < toIndex; i++, j++) {
-            result[i] = (a[j] == null ? valueForNull : a[j]);
+            final Long val = a[j];
+            result[i] = val == null ? valueForNull : val;
         }
 
         return result;
@@ -6139,16 +6265,19 @@ public abstract sealed class Array permits Array.ArrayUtil {
         if (a == null) {
             return null;
         }
-        N.checkFromToIndex(fromIndex, toIndex, N.len(a));
+        N.checkFromToIndex(fromIndex, toIndex, a.length);
 
-        if (toIndex - fromIndex == 0) {
+        final int len = toIndex - fromIndex;
+
+        if (len == 0) {
             return N.EMPTY_FLOAT_ARRAY;
         }
 
-        final float[] result = new float[toIndex - fromIndex];
+        final float[] result = new float[len];
 
         for (int i = 0, j = fromIndex; j < toIndex; i++, j++) {
-            result[i] = (a[j] == null ? valueForNull : a[j]);
+            final Float val = a[j];
+            result[i] = val == null ? valueForNull : val;
         }
 
         return result;
@@ -6230,16 +6359,19 @@ public abstract sealed class Array permits Array.ArrayUtil {
         if (a == null) {
             return null;
         }
-        N.checkFromToIndex(fromIndex, toIndex, N.len(a));
+        N.checkFromToIndex(fromIndex, toIndex, a.length);
 
-        if (toIndex - fromIndex == 0) {
+        final int len = toIndex - fromIndex;
+
+        if (len == 0) {
             return N.EMPTY_DOUBLE_ARRAY;
         }
 
-        final double[] result = new double[toIndex - fromIndex];
+        final double[] result = new double[len];
 
         for (int i = 0, j = fromIndex; j < toIndex; i++, j++) {
-            result[i] = (a[j] == null ? valueForNull : a[j]);
+            final Double val = a[j];
+            result[i] = val == null ? valueForNull : val;
         }
 
         return result;
@@ -6247,7 +6379,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a two-dimensional array of Boolean objects into a two-dimensional array of primitive booleans.
-     * If a {@code null} value is encountered in the input array, it is replaced with the default value {@code false}.
+     * {@code null} elements inside non-{@code null} rows are replaced with the default value {@code false};
+     * {@code null} rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6268,7 +6401,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a two-dimensional array of Boolean objects into a two-dimensional array of primitive booleans.
-     * If a {@code null} value is encountered in the input array, it is replaced with the specified default value.
+     * {@code null} elements inside non-{@code null} rows are replaced with {@code valueForNull};
+     * {@code null} rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6278,7 +6412,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * }</pre>
      *
      * @param a the two-dimensional array of Boolean objects to be converted. May be {@code null}.
-     * @param valueForNull the value to be used for {@code null} values in the input array.
+     * @param valueForNull the value to be used for {@code null} elements inside non-{@code null} rows.
      * @return a two-dimensional array of primitive booleans, or {@code null} if the input array is {@code null}. A {@code null} row of the input is preserved as a {@code null} row of the result; only {@code null} <i>elements</i> inside a row are replaced with the default value.
      * @see #unbox(Boolean[], boolean)
      */
@@ -6299,7 +6433,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a two-dimensional array of Character objects into a two-dimensional array of primitive chars.
-     * If a {@code null} value is encountered in the input array, it is replaced with the default value {@code (char) 0}.
+     * {@code null} elements inside non-{@code null} rows are replaced with the default value {@code (char) 0};
+     * {@code null} rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6320,7 +6455,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a two-dimensional array of Character objects into a two-dimensional array of primitive chars.
-     * If a {@code null} value is encountered in the input array, it is replaced with the specified default value.
+     * {@code null} elements inside non-{@code null} rows are replaced with {@code valueForNull};
+     * {@code null} rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6330,7 +6466,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * }</pre>
      *
      * @param a the two-dimensional array of Character objects to be converted. May be {@code null}.
-     * @param valueForNull the value to be used for {@code null} values in the input array.
+     * @param valueForNull the value to be used for {@code null} elements inside non-{@code null} rows.
      * @return a two-dimensional array of primitive chars, or {@code null} if the input array is {@code null}. A {@code null} row of the input is preserved as a {@code null} row of the result; only {@code null} <i>elements</i> inside a row are replaced with the default value.
      * @see #unbox(Character[], char)
      */
@@ -6351,7 +6487,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a two-dimensional array of Byte objects into a two-dimensional array of primitive bytes.
-     * If a {@code null} value is encountered in the input array, it is replaced with the default value {@code (byte) 0}.
+     * {@code null} elements inside non-{@code null} rows are replaced with the default value {@code (byte) 0};
+     * {@code null} rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6372,7 +6509,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a two-dimensional array of Byte objects into a two-dimensional array of primitive bytes.
-     * If a {@code null} value is encountered in the input array, it is replaced with the specified default value.
+     * {@code null} elements inside non-{@code null} rows are replaced with {@code valueForNull};
+     * {@code null} rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6382,7 +6520,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * }</pre>
      *
      * @param a the two-dimensional array of Byte objects to be converted. May be {@code null}.
-     * @param valueForNull the value to be used for {@code null} values in the input array.
+     * @param valueForNull the value to be used for {@code null} elements inside non-{@code null} rows.
      * @return a two-dimensional array of primitive bytes, or {@code null} if the input array is {@code null}. A {@code null} row of the input is preserved as a {@code null} row of the result; only {@code null} <i>elements</i> inside a row are replaced with the default value.
      * @see #unbox(Byte[], byte)
      */
@@ -6403,7 +6541,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a two-dimensional array of Short objects into a two-dimensional array of primitive shorts.
-     * If a {@code null} value is encountered in the input array, it is replaced with the default value {@code (short) 0}.
+     * {@code null} elements inside non-{@code null} rows are replaced with the default value {@code (short) 0};
+     * {@code null} rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6424,7 +6563,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a two-dimensional array of Short objects into a two-dimensional array of primitive shorts.
-     * If a {@code null} value is encountered in the input array, it is replaced with the specified default value.
+     * {@code null} elements inside non-{@code null} rows are replaced with {@code valueForNull};
+     * {@code null} rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6434,7 +6574,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * }</pre>
      *
      * @param a the two-dimensional array of Short objects to be converted. May be {@code null}.
-     * @param valueForNull the value to be used for {@code null} values in the input array.
+     * @param valueForNull the value to be used for {@code null} elements inside non-{@code null} rows.
      * @return a two-dimensional array of primitive shorts, or {@code null} if the input array is {@code null}. A {@code null} row of the input is preserved as a {@code null} row of the result; only {@code null} <i>elements</i> inside a row are replaced with the default value.
      * @see #unbox(Short[], short)
      */
@@ -6455,7 +6595,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a two-dimensional array of Integer objects into a two-dimensional array of primitive integers.
-     * If a {@code null} value is encountered in the input array, it is replaced with the default value {@code 0}.
+     * {@code null} elements inside non-{@code null} rows are replaced with the default value {@code 0};
+     * {@code null} rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6476,7 +6617,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a two-dimensional array of Integer objects into a two-dimensional array of primitive integers.
-     * If a {@code null} value is encountered in the input array, it is replaced with the specified default value.
+     * {@code null} elements inside non-{@code null} rows are replaced with {@code valueForNull};
+     * {@code null} rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6486,7 +6628,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * }</pre>
      *
      * @param a the two-dimensional array of Integer objects to be converted. May be {@code null}.
-     * @param valueForNull the value to be used for {@code null} values in the input array.
+     * @param valueForNull the value to be used for {@code null} elements inside non-{@code null} rows.
      * @return a two-dimensional array of primitive integers, or {@code null} if the input array is {@code null}. A {@code null} row of the input is preserved as a {@code null} row of the result; only {@code null} <i>elements</i> inside a row are replaced with the default value.
      * @see #unbox(Integer[], int)
      */
@@ -6507,7 +6649,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a two-dimensional array of Long objects into a two-dimensional array of primitive longs.
-     * If a {@code null} value is encountered in the input array, it is replaced with the default value {@code 0L}.
+     * {@code null} elements inside non-{@code null} rows are replaced with the default value {@code 0L};
+     * {@code null} rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6528,7 +6671,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a two-dimensional array of Long objects into a two-dimensional array of primitive longs.
-     * If a {@code null} value is encountered in the input array, it is replaced with the specified default value.
+     * {@code null} elements inside non-{@code null} rows are replaced with {@code valueForNull};
+     * {@code null} rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6538,7 +6682,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * }</pre>
      *
      * @param a the two-dimensional array of Long objects to be converted. May be {@code null}.
-     * @param valueForNull the value to be used for {@code null} values in the input array.
+     * @param valueForNull the value to be used for {@code null} elements inside non-{@code null} rows.
      * @return a two-dimensional array of primitive longs, or {@code null} if the input array is {@code null}. A {@code null} row of the input is preserved as a {@code null} row of the result; only {@code null} <i>elements</i> inside a row are replaced with the default value.
      * @see #unbox(Long[], long)
      */
@@ -6559,7 +6703,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a two-dimensional array of Float objects into a two-dimensional array of primitive floats.
-     * If a {@code null} value is encountered in the input array, it is replaced with the default value {@code 0.0f}.
+     * {@code null} elements inside non-{@code null} rows are replaced with the default value {@code 0.0f};
+     * {@code null} rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6580,7 +6725,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a two-dimensional array of Float objects into a two-dimensional array of primitive floats.
-     * If a {@code null} value is encountered in the input array, it is replaced with the specified default value.
+     * {@code null} elements inside non-{@code null} rows are replaced with {@code valueForNull};
+     * {@code null} rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6590,7 +6736,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * }</pre>
      *
      * @param a the two-dimensional array of Float objects to be converted. May be {@code null}.
-     * @param valueForNull the value to be used for {@code null} values in the input array.
+     * @param valueForNull the value to be used for {@code null} elements inside non-{@code null} rows.
      * @return a two-dimensional array of primitive floats, or {@code null} if the input array is {@code null}. A {@code null} row of the input is preserved as a {@code null} row of the result; only {@code null} <i>elements</i> inside a row are replaced with the default value.
      * @see #unbox(Float[], float)
      */
@@ -6611,7 +6757,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a two-dimensional array of Double objects into a two-dimensional array of primitive doubles.
-     * If a {@code null} value is encountered in the input array, it is replaced with the default value {@code 0.0}.
+     * {@code null} elements inside non-{@code null} rows are replaced with the default value {@code 0.0};
+     * {@code null} rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6632,7 +6779,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a two-dimensional array of Double objects into a two-dimensional array of primitive doubles.
-     * If a {@code null} value is encountered in the input array, it is replaced with the specified default value.
+     * {@code null} elements inside non-{@code null} rows are replaced with {@code valueForNull};
+     * {@code null} rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6642,7 +6790,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * }</pre>
      *
      * @param a the two-dimensional array of Double objects to be converted. May be {@code null}.
-     * @param valueForNull the value to be used for {@code null} values in the input array.
+     * @param valueForNull the value to be used for {@code null} elements inside non-{@code null} rows.
      * @return a two-dimensional array of primitive doubles, or {@code null} if the input array is {@code null}. A {@code null} row of the input is preserved as a {@code null} row of the result; only {@code null} <i>elements</i> inside a row are replaced with the default value.
      * @see #unbox(Double[], double)
      */
@@ -6663,7 +6811,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a three-dimensional array of Boolean objects into a three-dimensional array of primitive booleans.
-     * If a {@code null} value is encountered in the input array, it is replaced with the default value {@code false}.
+     * {@code null} elements inside non-{@code null} rows are replaced with the default value {@code false};
+     * {@code null} layers and rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6684,7 +6833,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a three-dimensional array of Boolean objects into a three-dimensional array of primitive booleans.
-     * If a {@code null} value is encountered in the input array, it is replaced with the specified default value.
+     * {@code null} elements inside non-{@code null} rows are replaced with {@code valueForNull};
+     * {@code null} layers and rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6694,7 +6844,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * }</pre>
      *
      * @param a the three-dimensional array of Boolean objects to be converted. May be {@code null}.
-     * @param valueForNull the value to be used for {@code null} values in the input array.
+     * @param valueForNull the value to be used for {@code null} elements inside non-{@code null} rows.
      * @return a three-dimensional array of primitive booleans, or {@code null} if the input array is {@code null}. A {@code null} layer or row of the input is preserved as {@code null} in the result; only {@code null} <i>elements</i> inside a row are replaced with the default value.
      * @see #unbox(Boolean[][], boolean)
      */
@@ -6715,7 +6865,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a three-dimensional array of Character objects into a three-dimensional array of primitive chars.
-     * If a {@code null} value is encountered in the input array, it is replaced with the default value {@code (char) 0}.
+     * {@code null} elements inside non-{@code null} rows are replaced with the default value {@code (char) 0};
+     * {@code null} layers and rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6736,7 +6887,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a three-dimensional array of Character objects into a three-dimensional array of primitive chars.
-     * If a {@code null} value is encountered in the input array, it is replaced with the specified default value.
+     * {@code null} elements inside non-{@code null} rows are replaced with {@code valueForNull};
+     * {@code null} layers and rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6746,7 +6898,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * }</pre>
      *
      * @param a the three-dimensional array of Character objects to be converted. May be {@code null}.
-     * @param valueForNull the value to be used for {@code null} values in the input array.
+     * @param valueForNull the value to be used for {@code null} elements inside non-{@code null} rows.
      * @return a three-dimensional array of primitive chars, or {@code null} if the input array is {@code null}. A {@code null} layer or row of the input is preserved as {@code null} in the result; only {@code null} <i>elements</i> inside a row are replaced with the default value.
      * @see #unbox(Character[][], char)
      */
@@ -6767,7 +6919,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a three-dimensional array of Byte objects into a three-dimensional array of primitive bytes.
-     * If a {@code null} value is encountered in the input array, it is replaced with the default value {@code (byte) 0}.
+     * {@code null} elements inside non-{@code null} rows are replaced with the default value {@code (byte) 0};
+     * {@code null} layers and rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6788,7 +6941,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a three-dimensional array of Byte objects into a three-dimensional array of primitive bytes.
-     * If a {@code null} value is encountered in the input array, it is replaced with the specified default value.
+     * {@code null} elements inside non-{@code null} rows are replaced with {@code valueForNull};
+     * {@code null} layers and rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6798,7 +6952,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * }</pre>
      *
      * @param a the three-dimensional array of Byte objects to be converted. May be {@code null}.
-     * @param valueForNull the value to be used for {@code null} values in the input array.
+     * @param valueForNull the value to be used for {@code null} elements inside non-{@code null} rows.
      * @return a three-dimensional array of primitive bytes, or {@code null} if the input array is {@code null}. A {@code null} layer or row of the input is preserved as {@code null} in the result; only {@code null} <i>elements</i> inside a row are replaced with the default value.
      * @see #unbox(Byte[][], byte)
      */
@@ -6819,7 +6973,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a three-dimensional array of Short objects into a three-dimensional array of primitive shorts.
-     * If a {@code null} value is encountered in the input array, it is replaced with the default value {@code (short) 0}.
+     * {@code null} elements inside non-{@code null} rows are replaced with the default value {@code (short) 0};
+     * {@code null} layers and rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6840,7 +6995,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a three-dimensional array of Short objects into a three-dimensional array of primitive shorts.
-     * If a {@code null} value is encountered in the input array, it is replaced with the specified default value.
+     * {@code null} elements inside non-{@code null} rows are replaced with {@code valueForNull};
+     * {@code null} layers and rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6850,7 +7006,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * }</pre>
      *
      * @param a the three-dimensional array of Short objects to be converted. May be {@code null}.
-     * @param valueForNull the value to be used for {@code null} values in the input array.
+     * @param valueForNull the value to be used for {@code null} elements inside non-{@code null} rows.
      * @return a three-dimensional array of primitive shorts, or {@code null} if the input array is {@code null}. A {@code null} layer or row of the input is preserved as {@code null} in the result; only {@code null} <i>elements</i> inside a row are replaced with the default value.
      * @see #unbox(Short[][], short)
      */
@@ -6871,7 +7027,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a three-dimensional array of Integer objects into a three-dimensional array of primitive integers.
-     * If a {@code null} value is encountered in the input array, it is replaced with the default value {@code 0}.
+     * {@code null} elements inside non-{@code null} rows are replaced with the default value {@code 0};
+     * {@code null} layers and rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6892,7 +7049,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a three-dimensional array of Integer objects into a three-dimensional array of primitive integers.
-     * If a {@code null} value is encountered in the input array, it is replaced with the specified default value.
+     * {@code null} elements inside non-{@code null} rows are replaced with {@code valueForNull};
+     * {@code null} layers and rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6902,7 +7060,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * }</pre>
      *
      * @param a the three-dimensional array of Integer objects to be converted. May be {@code null}.
-     * @param valueForNull the value to be used for {@code null} values in the input array.
+     * @param valueForNull the value to be used for {@code null} elements inside non-{@code null} rows.
      * @return a three-dimensional array of primitive integers, or {@code null} if the input array is {@code null}. A {@code null} layer or row of the input is preserved as {@code null} in the result; only {@code null} <i>elements</i> inside a row are replaced with the default value.
      * @see #unbox(Integer[][], int)
      */
@@ -6923,7 +7081,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a three-dimensional array of Long objects into a three-dimensional array of primitive longs.
-     * If a {@code null} value is encountered in the input array, it is replaced with the default value {@code 0L}.
+     * {@code null} elements inside non-{@code null} rows are replaced with the default value {@code 0L};
+     * {@code null} layers and rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6944,7 +7103,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a three-dimensional array of Long objects into a three-dimensional array of primitive longs.
-     * If a {@code null} value is encountered in the input array, it is replaced with the specified default value.
+     * {@code null} elements inside non-{@code null} rows are replaced with {@code valueForNull};
+     * {@code null} layers and rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6954,7 +7114,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * }</pre>
      *
      * @param a the three-dimensional array of Long objects to be converted. May be {@code null}.
-     * @param valueForNull the value to be used for {@code null} values in the input array.
+     * @param valueForNull the value to be used for {@code null} elements inside non-{@code null} rows.
      * @return a three-dimensional array of primitive longs, or {@code null} if the input array is {@code null}. A {@code null} layer or row of the input is preserved as {@code null} in the result; only {@code null} <i>elements</i> inside a row are replaced with the default value.
      * @see #unbox(Long[][], long)
      */
@@ -6975,7 +7135,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a three-dimensional array of Float objects into a three-dimensional array of primitive floats.
-     * If a {@code null} value is encountered in the input array, it is replaced with the default value {@code 0.0f}.
+     * {@code null} elements inside non-{@code null} rows are replaced with the default value {@code 0.0f};
+     * {@code null} layers and rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -6996,7 +7157,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a three-dimensional array of Float objects into a three-dimensional array of primitive floats.
-     * If a {@code null} value is encountered in the input array, it is replaced with the specified default value.
+     * {@code null} elements inside non-{@code null} rows are replaced with {@code valueForNull};
+     * {@code null} layers and rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7006,7 +7168,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * }</pre>
      *
      * @param a the three-dimensional array of Float objects to be converted. May be {@code null}.
-     * @param valueForNull the value to be used for {@code null} values in the input array.
+     * @param valueForNull the value to be used for {@code null} elements inside non-{@code null} rows.
      * @return a three-dimensional array of primitive floats, or {@code null} if the input array is {@code null}. A {@code null} layer or row of the input is preserved as {@code null} in the result; only {@code null} <i>elements</i> inside a row are replaced with the default value.
      * @see #unbox(Float[][], float)
      */
@@ -7027,7 +7189,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a three-dimensional array of Double objects into a three-dimensional array of primitive doubles.
-     * If a {@code null} value is encountered in the input array, it is replaced with the default value {@code 0.0}.
+     * {@code null} elements inside non-{@code null} rows are replaced with the default value {@code 0.0};
+     * {@code null} layers and rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7048,7 +7211,8 @@ public abstract sealed class Array permits Array.ArrayUtil {
 
     /**
      * Converts a three-dimensional array of Double objects into a three-dimensional array of primitive doubles.
-     * If a {@code null} value is encountered in the input array, it is replaced with the specified default value.
+     * {@code null} elements inside non-{@code null} rows are replaced with {@code valueForNull};
+     * {@code null} layers and rows are preserved as {@code null}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -7058,7 +7222,7 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * }</pre>
      *
      * @param a the three-dimensional array of Double objects to be converted. May be {@code null}.
-     * @param valueForNull the value to be used for {@code null} values in the input array.
+     * @param valueForNull the value to be used for {@code null} elements inside non-{@code null} rows.
      * @return a three-dimensional array of primitive doubles, or {@code null} if the input array is {@code null}. A {@code null} layer or row of the input is preserved as {@code null} in the result; only {@code null} <i>elements</i> inside a row are replaced with the default value.
      * @see #unbox(Double[][], double)
      */
@@ -7081,7 +7245,9 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * Transposes the input two-dimensional array.
      *
      * <p>The transpose of a matrix is obtained by moving the rows data to the column and columns data to the rows.
-     * If the input is a matrix of size m x n, then the output will be another matrix of size n x m.
+     * If the input is a matrix of size {@code m x n}, then the output will be another matrix of size {@code n x m}
+     * when both {@code m > 0} and {@code n > 0}, or an empty two-dimensional array of length {@code 0} when
+     * {@code m == 0} or {@code n == 0}.
      * The input array is not modified; a new array is returned.
      * This method will return {@code null} if the input array is {@code null}.</p>
      *
@@ -7097,37 +7263,54 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * }</pre>
      *
      * @param a the two-dimensional array to be transposed. May be {@code null}.
-     * @return the transposed two-dimensional array, or {@code null} if the input array is {@code null}.
+     * @return the transposed two-dimensional array (of length {@code 0} if {@code a} has {@code 0} rows or {@code 0}
+     *         columns), or {@code null} if the input array is {@code null}.
      * @throws IllegalArgumentException if the input array is not a valid matrix (i.e. contains a {@code null}
      *         sub-array or sub-arrays of differing lengths).
      */
     @MayReturnNull
     @Beta
     public static boolean[][] transpose(final boolean[][] a) throws IllegalArgumentException {
-        checkIfMatrixArray(a);
-
         if (a == null) {
             return null;
         } else if (a.length == 0) {
-            return a.clone();
+            return new boolean[0][];
         }
+
+        checkIfMatrixArray(a);
 
         final int rows = a.length;
         final int cols = a[0].length;
 
-        final boolean[][] c = new boolean[cols][rows];
+        if (cols == 0) {
+            return new boolean[0][];
+        }
 
-        if (rows <= cols) {
+        final boolean[][] c = new boolean[cols][];
+
+        // Tall matrices stream each input row once into cols sequential output streams;
+        // wide/square matrices stream rows input rows once into freshly allocated output rows.
+        if (rows > cols) {
+            for (int i = 0; i < cols; i++) {
+                c[i] = new boolean[rows];
+            }
+
             for (int j = 0; j < rows; j++) {
+                final boolean[] row = a[j];
+
                 for (int i = 0; i < cols; i++) {
-                    c[i][j] = a[j][i];
+                    c[i][j] = row[i];
                 }
             }
         } else {
             for (int i = 0; i < cols; i++) {
+                final boolean[] col = new boolean[rows];
+
                 for (int j = 0; j < rows; j++) {
-                    c[i][j] = a[j][i];
+                    col[j] = a[j][i];
                 }
+
+                c[i] = col;
             }
         }
 
@@ -7138,7 +7321,9 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * Transposes the input two-dimensional array.
      *
      * <p>The transpose of a matrix is obtained by moving the rows data to the column and columns data to the rows.
-     * If the input is a matrix of size m x n, then the output will be another matrix of size n x m.
+     * If the input is a matrix of size {@code m x n}, then the output will be another matrix of size {@code n x m}
+     * when both {@code m > 0} and {@code n > 0}, or an empty two-dimensional array of length {@code 0} when
+     * {@code m == 0} or {@code n == 0}.
      * The input array is not modified; a new array is returned.
      * This method will return {@code null} if the input array is {@code null}.</p>
      *
@@ -7151,37 +7336,52 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * }</pre>
      *
      * @param a the two-dimensional array to be transposed. May be {@code null}.
-     * @return the transposed two-dimensional array, or {@code null} if the input array is {@code null}.
+     * @return the transposed two-dimensional array (of length {@code 0} if {@code a} has {@code 0} rows or {@code 0}
+     *         columns), or {@code null} if the input array is {@code null}.
      * @throws IllegalArgumentException if the input array is not a valid matrix (i.e. contains a {@code null}
      *         sub-array or sub-arrays of differing lengths).
      */
     @MayReturnNull
     @Beta
     public static char[][] transpose(final char[][] a) throws IllegalArgumentException {
-        checkIfMatrixArray(a);
-
         if (a == null) {
             return null;
         } else if (a.length == 0) {
-            return a.clone();
+            return new char[0][];
         }
+
+        checkIfMatrixArray(a);
 
         final int rows = a.length;
         final int cols = a[0].length;
 
-        final char[][] c = new char[cols][rows];
+        if (cols == 0) {
+            return new char[0][];
+        }
 
-        if (rows <= cols) {
+        final char[][] c = new char[cols][];
+
+        if (rows > cols) {
+            for (int i = 0; i < cols; i++) {
+                c[i] = new char[rows];
+            }
+
             for (int j = 0; j < rows; j++) {
+                final char[] row = a[j];
+
                 for (int i = 0; i < cols; i++) {
-                    c[i][j] = a[j][i];
+                    c[i][j] = row[i];
                 }
             }
         } else {
             for (int i = 0; i < cols; i++) {
+                final char[] col = new char[rows];
+
                 for (int j = 0; j < rows; j++) {
-                    c[i][j] = a[j][i];
+                    col[j] = a[j][i];
                 }
+
+                c[i] = col;
             }
         }
 
@@ -7192,7 +7392,9 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * Transposes the input two-dimensional array.
      *
      * <p>The transpose of a matrix is obtained by moving the rows data to the column and columns data to the rows.
-     * If the input is a matrix of size m x n, then the output will be another matrix of size n x m.
+     * If the input is a matrix of size {@code m x n}, then the output will be another matrix of size {@code n x m}
+     * when both {@code m > 0} and {@code n > 0}, or an empty two-dimensional array of length {@code 0} when
+     * {@code m == 0} or {@code n == 0}.
      * The input array is not modified; a new array is returned.
      * This method will return {@code null} if the input array is {@code null}.</p>
      *
@@ -7205,37 +7407,52 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * }</pre>
      *
      * @param a the two-dimensional array to be transposed. May be {@code null}.
-     * @return the transposed two-dimensional array, or {@code null} if the input array is {@code null}.
+     * @return the transposed two-dimensional array (of length {@code 0} if {@code a} has {@code 0} rows or {@code 0}
+     *         columns), or {@code null} if the input array is {@code null}.
      * @throws IllegalArgumentException if the input array is not a valid matrix (i.e. contains a {@code null}
      *         sub-array or sub-arrays of differing lengths).
      */
     @MayReturnNull
     @Beta
     public static byte[][] transpose(final byte[][] a) throws IllegalArgumentException {
-        checkIfMatrixArray(a);
-
         if (a == null) {
             return null;
         } else if (a.length == 0) {
-            return a.clone();
+            return new byte[0][];
         }
+
+        checkIfMatrixArray(a);
 
         final int rows = a.length;
         final int cols = a[0].length;
 
-        final byte[][] c = new byte[cols][rows];
+        if (cols == 0) {
+            return new byte[0][];
+        }
 
-        if (rows <= cols) {
+        final byte[][] c = new byte[cols][];
+
+        if (rows > cols) {
+            for (int i = 0; i < cols; i++) {
+                c[i] = new byte[rows];
+            }
+
             for (int j = 0; j < rows; j++) {
+                final byte[] row = a[j];
+
                 for (int i = 0; i < cols; i++) {
-                    c[i][j] = a[j][i];
+                    c[i][j] = row[i];
                 }
             }
         } else {
             for (int i = 0; i < cols; i++) {
+                final byte[] col = new byte[rows];
+
                 for (int j = 0; j < rows; j++) {
-                    c[i][j] = a[j][i];
+                    col[j] = a[j][i];
                 }
+
+                c[i] = col;
             }
         }
 
@@ -7246,7 +7463,9 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * Transposes the input two-dimensional array.
      *
      * <p>The transpose of a matrix is obtained by moving the rows data to the column and columns data to the rows.
-     * If the input is a matrix of size m x n, then the output will be another matrix of size n x m.
+     * If the input is a matrix of size {@code m x n}, then the output will be another matrix of size {@code n x m}
+     * when both {@code m > 0} and {@code n > 0}, or an empty two-dimensional array of length {@code 0} when
+     * {@code m == 0} or {@code n == 0}.
      * The input array is not modified; a new array is returned.
      * This method will return {@code null} if the input array is {@code null}.</p>
      *
@@ -7258,37 +7477,52 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * }</pre>
      *
      * @param a the two-dimensional array to be transposed. May be {@code null}.
-     * @return the transposed two-dimensional array, or {@code null} if the input array is {@code null}.
+     * @return the transposed two-dimensional array (of length {@code 0} if {@code a} has {@code 0} rows or {@code 0}
+     *         columns), or {@code null} if the input array is {@code null}.
      * @throws IllegalArgumentException if the input array is not a valid matrix (i.e. contains a {@code null}
      *         sub-array or sub-arrays of differing lengths).
      */
     @MayReturnNull
     @Beta
     public static short[][] transpose(final short[][] a) throws IllegalArgumentException {
-        checkIfMatrixArray(a);
-
         if (a == null) {
             return null;
         } else if (a.length == 0) {
-            return a.clone();
+            return new short[0][];
         }
+
+        checkIfMatrixArray(a);
 
         final int rows = a.length;
         final int cols = a[0].length;
 
-        final short[][] c = new short[cols][rows];
+        if (cols == 0) {
+            return new short[0][];
+        }
 
-        if (rows <= cols) {
+        final short[][] c = new short[cols][];
+
+        if (rows > cols) {
+            for (int i = 0; i < cols; i++) {
+                c[i] = new short[rows];
+            }
+
             for (int j = 0; j < rows; j++) {
+                final short[] row = a[j];
+
                 for (int i = 0; i < cols; i++) {
-                    c[i][j] = a[j][i];
+                    c[i][j] = row[i];
                 }
             }
         } else {
             for (int i = 0; i < cols; i++) {
+                final short[] col = new short[rows];
+
                 for (int j = 0; j < rows; j++) {
-                    c[i][j] = a[j][i];
+                    col[j] = a[j][i];
                 }
+
+                c[i] = col;
             }
         }
 
@@ -7299,7 +7533,9 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * Transposes the input two-dimensional array.
      *
      * <p>The transpose of a matrix is obtained by moving the rows data to the column and columns data to the rows.
-     * If the input is a matrix of size m x n, then the output will be another matrix of size n x m.
+     * If the input is a matrix of size {@code m x n}, then the output will be another matrix of size {@code n x m}
+     * when both {@code m > 0} and {@code n > 0}, or an empty two-dimensional array of length {@code 0} when
+     * {@code m == 0} or {@code n == 0}.
      * The input array is not modified; a new array is returned.
      * This method will return {@code null} if the input array is {@code null}.</p>
      *
@@ -7311,37 +7547,52 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * }</pre>
      *
      * @param a the two-dimensional array to be transposed. May be {@code null}.
-     * @return the transposed two-dimensional array, or {@code null} if the input array is {@code null}.
+     * @return the transposed two-dimensional array (of length {@code 0} if {@code a} has {@code 0} rows or {@code 0}
+     *         columns), or {@code null} if the input array is {@code null}.
      * @throws IllegalArgumentException if the input array is not a valid matrix (i.e. contains a {@code null}
      *         sub-array or sub-arrays of differing lengths).
      */
     @MayReturnNull
     @Beta
     public static int[][] transpose(final int[][] a) throws IllegalArgumentException {
-        checkIfMatrixArray(a);
-
         if (a == null) {
             return null;
         } else if (a.length == 0) {
-            return a.clone();
+            return new int[0][];
         }
+
+        checkIfMatrixArray(a);
 
         final int rows = a.length;
         final int cols = a[0].length;
 
-        final int[][] c = new int[cols][rows];
+        if (cols == 0) {
+            return new int[0][];
+        }
 
-        if (rows <= cols) {
+        final int[][] c = new int[cols][];
+
+        if (rows > cols) {
+            for (int i = 0; i < cols; i++) {
+                c[i] = new int[rows];
+            }
+
             for (int j = 0; j < rows; j++) {
+                final int[] row = a[j];
+
                 for (int i = 0; i < cols; i++) {
-                    c[i][j] = a[j][i];
+                    c[i][j] = row[i];
                 }
             }
         } else {
             for (int i = 0; i < cols; i++) {
+                final int[] col = new int[rows];
+
                 for (int j = 0; j < rows; j++) {
-                    c[i][j] = a[j][i];
+                    col[j] = a[j][i];
                 }
+
+                c[i] = col;
             }
         }
 
@@ -7352,7 +7603,9 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * Transposes the input two-dimensional array.
      *
      * <p>The transpose of a matrix is obtained by moving the rows data to the column and columns data to the rows.
-     * If the input is a matrix of size m x n, then the output will be another matrix of size n x m.
+     * If the input is a matrix of size {@code m x n}, then the output will be another matrix of size {@code n x m}
+     * when both {@code m > 0} and {@code n > 0}, or an empty two-dimensional array of length {@code 0} when
+     * {@code m == 0} or {@code n == 0}.
      * The input array is not modified; a new array is returned.
      * This method will return {@code null} if the input array is {@code null}.</p>
      *
@@ -7364,37 +7617,52 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * }</pre>
      *
      * @param a the two-dimensional array to be transposed. May be {@code null}.
-     * @return the transposed two-dimensional array, or {@code null} if the input array is {@code null}.
+     * @return the transposed two-dimensional array (of length {@code 0} if {@code a} has {@code 0} rows or {@code 0}
+     *         columns), or {@code null} if the input array is {@code null}.
      * @throws IllegalArgumentException if the input array is not a valid matrix (i.e. contains a {@code null}
      *         sub-array or sub-arrays of differing lengths).
      */
     @MayReturnNull
     @Beta
     public static long[][] transpose(final long[][] a) throws IllegalArgumentException {
-        checkIfMatrixArray(a);
-
         if (a == null) {
             return null;
         } else if (a.length == 0) {
-            return a.clone();
+            return new long[0][];
         }
+
+        checkIfMatrixArray(a);
 
         final int rows = a.length;
         final int cols = a[0].length;
 
-        final long[][] c = new long[cols][rows];
+        if (cols == 0) {
+            return new long[0][];
+        }
 
-        if (rows <= cols) {
+        final long[][] c = new long[cols][];
+
+        if (rows > cols) {
+            for (int i = 0; i < cols; i++) {
+                c[i] = new long[rows];
+            }
+
             for (int j = 0; j < rows; j++) {
+                final long[] row = a[j];
+
                 for (int i = 0; i < cols; i++) {
-                    c[i][j] = a[j][i];
+                    c[i][j] = row[i];
                 }
             }
         } else {
             for (int i = 0; i < cols; i++) {
+                final long[] col = new long[rows];
+
                 for (int j = 0; j < rows; j++) {
-                    c[i][j] = a[j][i];
+                    col[j] = a[j][i];
                 }
+
+                c[i] = col;
             }
         }
 
@@ -7405,7 +7673,9 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * Transposes the input two-dimensional array.
      *
      * <p>The transpose of a matrix is obtained by moving the rows data to the column and columns data to the rows.
-     * If the input is a matrix of size m x n, then the output will be another matrix of size n x m.
+     * If the input is a matrix of size {@code m x n}, then the output will be another matrix of size {@code n x m}
+     * when both {@code m > 0} and {@code n > 0}, or an empty two-dimensional array of length {@code 0} when
+     * {@code m == 0} or {@code n == 0}.
      * The input array is not modified; a new array is returned.
      * This method will return {@code null} if the input array is {@code null}.</p>
      *
@@ -7417,37 +7687,52 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * }</pre>
      *
      * @param a the two-dimensional array to be transposed. May be {@code null}.
-     * @return the transposed two-dimensional array, or {@code null} if the input array is {@code null}.
+     * @return the transposed two-dimensional array (of length {@code 0} if {@code a} has {@code 0} rows or {@code 0}
+     *         columns), or {@code null} if the input array is {@code null}.
      * @throws IllegalArgumentException if the input array is not a valid matrix (i.e. contains a {@code null}
      *         sub-array or sub-arrays of differing lengths).
      */
     @MayReturnNull
     @Beta
     public static float[][] transpose(final float[][] a) throws IllegalArgumentException {
-        checkIfMatrixArray(a);
-
         if (a == null) {
             return null;
         } else if (a.length == 0) {
-            return a.clone();
+            return new float[0][];
         }
+
+        checkIfMatrixArray(a);
 
         final int rows = a.length;
         final int cols = a[0].length;
 
-        final float[][] c = new float[cols][rows];
+        if (cols == 0) {
+            return new float[0][];
+        }
 
-        if (rows <= cols) {
+        final float[][] c = new float[cols][];
+
+        if (rows > cols) {
+            for (int i = 0; i < cols; i++) {
+                c[i] = new float[rows];
+            }
+
             for (int j = 0; j < rows; j++) {
+                final float[] row = a[j];
+
                 for (int i = 0; i < cols; i++) {
-                    c[i][j] = a[j][i];
+                    c[i][j] = row[i];
                 }
             }
         } else {
             for (int i = 0; i < cols; i++) {
+                final float[] col = new float[rows];
+
                 for (int j = 0; j < rows; j++) {
-                    c[i][j] = a[j][i];
+                    col[j] = a[j][i];
                 }
+
+                c[i] = col;
             }
         }
 
@@ -7458,7 +7743,9 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * Transposes the input two-dimensional array.
      *
      * <p>The transpose of a matrix is obtained by moving the rows data to the column and columns data to the rows.
-     * If the input is a matrix of size m x n, then the output will be another matrix of size n x m.
+     * If the input is a matrix of size {@code m x n}, then the output will be another matrix of size {@code n x m}
+     * when both {@code m > 0} and {@code n > 0}, or an empty two-dimensional array of length {@code 0} when
+     * {@code m == 0} or {@code n == 0}.
      * The input array is not modified; a new array is returned.
      * This method will return {@code null} if the input array is {@code null}.</p>
      *
@@ -7470,37 +7757,52 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * }</pre>
      *
      * @param a the two-dimensional array to be transposed. May be {@code null}.
-     * @return the transposed two-dimensional array, or {@code null} if the input array is {@code null}.
+     * @return the transposed two-dimensional array (of length {@code 0} if {@code a} has {@code 0} rows or {@code 0}
+     *         columns), or {@code null} if the input array is {@code null}.
      * @throws IllegalArgumentException if the input array is not a valid matrix (i.e. contains a {@code null}
      *         sub-array or sub-arrays of differing lengths).
      */
     @MayReturnNull
     @Beta
     public static double[][] transpose(final double[][] a) throws IllegalArgumentException {
-        checkIfMatrixArray(a);
-
         if (a == null) {
             return null;
         } else if (a.length == 0) {
-            return a.clone();
+            return new double[0][];
         }
+
+        checkIfMatrixArray(a);
 
         final int rows = a.length;
         final int cols = a[0].length;
 
-        final double[][] c = new double[cols][rows];
+        if (cols == 0) {
+            return new double[0][];
+        }
 
-        if (rows <= cols) {
+        final double[][] c = new double[cols][];
+
+        if (rows > cols) {
+            for (int i = 0; i < cols; i++) {
+                c[i] = new double[rows];
+            }
+
             for (int j = 0; j < rows; j++) {
+                final double[] row = a[j];
+
                 for (int i = 0; i < cols; i++) {
-                    c[i][j] = a[j][i];
+                    c[i][j] = row[i];
                 }
             }
         } else {
             for (int i = 0; i < cols; i++) {
+                final double[] col = new double[rows];
+
                 for (int j = 0; j < rows; j++) {
-                    c[i][j] = a[j][i];
+                    col[j] = a[j][i];
                 }
+
+                c[i] = col;
             }
         }
 
@@ -7511,7 +7813,9 @@ public abstract sealed class Array permits Array.ArrayUtil {
      * Transposes the input two-dimensional array.
      *
      * <p>The transpose of a matrix is obtained by moving the rows data to the column and columns data to the rows.
-     * If the input is a matrix of size m x n, then the output will be another matrix of size n x m.
+     * If the input is a matrix of size {@code m x n}, then the output will be another matrix of size {@code n x m}
+     * when both {@code m > 0} and {@code n > 0}, or an empty two-dimensional array of length {@code 0} when
+     * {@code m == 0} or {@code n == 0}.
      * The input array is not modified; a new array is returned.
      * This method will return {@code null} if the input array is {@code null}.</p>
      *
@@ -7528,74 +7832,248 @@ public abstract sealed class Array permits Array.ArrayUtil {
      *
      * @param <T> the type of the elements in the two-dimensional array.
      * @param a the two-dimensional array to be transposed. May be {@code null}.
-     * @return the transposed two-dimensional array, whose runtime component type is {@code a}'s own component
-     *         type, or {@code null} if the input array is {@code null}.
+     * @return the transposed two-dimensional array (of length {@code 0} if {@code a} has {@code 0} rows or {@code 0}
+     *         columns), whose runtime component type is {@code a}'s own component type, or {@code null} if the
+     *         input array is {@code null}.
      * @throws IllegalArgumentException if the input array is not a valid matrix (i.e. contains a {@code null}
      *         sub-array or sub-arrays of differing lengths).
      */
     @MayReturnNull
     @Beta
     public static <T> T[][] transpose(final T[][] a) throws IllegalArgumentException {
-        checkIfMatrixArray(a);
-
         if (a == null) {
             return null;
         } else if (a.length == 0) {
             return a.clone();
         }
 
+        checkIfMatrixArray(a);
+
         final int rows = a.length;
         final int cols = a[0].length;
+        final Class<?> rowType = a.getClass().getComponentType();
+
+        if (cols == 0) {
+            return newInstance(rowType, 0);
+        }
 
         // Derive the element type from the matrix's own component type, not from the first row's
         // runtime class: a covariant matrix may hold rows of different subtypes (ArrayStoreException).
-        final T[][] c = newInstance(a.getClass().getComponentType().getComponentType(), cols, rows);
+        final Class<?> elemType = rowType.getComponentType();
+        final T[][] c = newInstance(rowType, cols);
 
-        if (rows <= cols) {
+        if (rows > cols) {
+            for (int i = 0; i < cols; i++) {
+                c[i] = newInstance(elemType, rows);
+            }
+
             for (int j = 0; j < rows; j++) {
+                final T[] row = a[j];
+
                 for (int i = 0; i < cols; i++) {
-                    c[i][j] = a[j][i];
+                    c[i][j] = row[i];
                 }
             }
         } else {
             for (int i = 0; i < cols; i++) {
+                final T[] col = newInstance(elemType, rows);
+
                 for (int j = 0; j < rows; j++) {
-                    c[i][j] = a[j][i];
+                    col[j] = a[j][i];
                 }
+
+                c[i] = col;
             }
         }
 
         return c;
     }
 
-    /**
-     * @throws IllegalArgumentException if a row is {@code null}, a row whose length is inspected is not an array, or row lengths differ.
-     */
-    private static void checkIfMatrixArray(final Object[] a) throws IllegalArgumentException {
-        if (a == null || a.length == 0) {
-            return;
-        }
-
+    private static void checkIfMatrixArray(final boolean[][] a) throws IllegalArgumentException {
         if (a[0] == null) {
             throw new IllegalArgumentException("Sub-array at index 0 must not be null");
         }
 
-        if (a.length == 1) {
-            return;
-        }
-
-        final int cols = getLength(a[0]);
+        final int cols = a[0].length;
 
         for (int i = 1, len = a.length; i < len; i++) {
-            if (a[i] == null) {
+            final boolean[] row = a[i];
+
+            if (row == null) {
                 throw new IllegalArgumentException("Sub-array at index " + i + " must not be null");
             }
 
-            final int colsOfRow = getLength(a[i]);
-
-            if (colsOfRow != cols) {
+            if (row.length != cols) {
                 throw new IllegalArgumentException(
-                        "Sub-array lengths must all be the same: sub-array at index " + i + " has length " + colsOfRow + ", but index 0 has length " + cols);
+                        "Sub-array lengths must all be the same: sub-array at index " + i + " has length " + row.length + ", but index 0 has length " + cols);
+            }
+        }
+    }
+
+    private static void checkIfMatrixArray(final char[][] a) throws IllegalArgumentException {
+        if (a[0] == null) {
+            throw new IllegalArgumentException("Sub-array at index 0 must not be null");
+        }
+
+        final int cols = a[0].length;
+
+        for (int i = 1, len = a.length; i < len; i++) {
+            final char[] row = a[i];
+
+            if (row == null) {
+                throw new IllegalArgumentException("Sub-array at index " + i + " must not be null");
+            }
+
+            if (row.length != cols) {
+                throw new IllegalArgumentException(
+                        "Sub-array lengths must all be the same: sub-array at index " + i + " has length " + row.length + ", but index 0 has length " + cols);
+            }
+        }
+    }
+
+    private static void checkIfMatrixArray(final byte[][] a) throws IllegalArgumentException {
+        if (a[0] == null) {
+            throw new IllegalArgumentException("Sub-array at index 0 must not be null");
+        }
+
+        final int cols = a[0].length;
+
+        for (int i = 1, len = a.length; i < len; i++) {
+            final byte[] row = a[i];
+
+            if (row == null) {
+                throw new IllegalArgumentException("Sub-array at index " + i + " must not be null");
+            }
+
+            if (row.length != cols) {
+                throw new IllegalArgumentException(
+                        "Sub-array lengths must all be the same: sub-array at index " + i + " has length " + row.length + ", but index 0 has length " + cols);
+            }
+        }
+    }
+
+    private static void checkIfMatrixArray(final short[][] a) throws IllegalArgumentException {
+        if (a[0] == null) {
+            throw new IllegalArgumentException("Sub-array at index 0 must not be null");
+        }
+
+        final int cols = a[0].length;
+
+        for (int i = 1, len = a.length; i < len; i++) {
+            final short[] row = a[i];
+
+            if (row == null) {
+                throw new IllegalArgumentException("Sub-array at index " + i + " must not be null");
+            }
+
+            if (row.length != cols) {
+                throw new IllegalArgumentException(
+                        "Sub-array lengths must all be the same: sub-array at index " + i + " has length " + row.length + ", but index 0 has length " + cols);
+            }
+        }
+    }
+
+    private static void checkIfMatrixArray(final int[][] a) throws IllegalArgumentException {
+        if (a[0] == null) {
+            throw new IllegalArgumentException("Sub-array at index 0 must not be null");
+        }
+
+        final int cols = a[0].length;
+
+        for (int i = 1, len = a.length; i < len; i++) {
+            final int[] row = a[i];
+
+            if (row == null) {
+                throw new IllegalArgumentException("Sub-array at index " + i + " must not be null");
+            }
+
+            if (row.length != cols) {
+                throw new IllegalArgumentException(
+                        "Sub-array lengths must all be the same: sub-array at index " + i + " has length " + row.length + ", but index 0 has length " + cols);
+            }
+        }
+    }
+
+    private static void checkIfMatrixArray(final long[][] a) throws IllegalArgumentException {
+        if (a[0] == null) {
+            throw new IllegalArgumentException("Sub-array at index 0 must not be null");
+        }
+
+        final int cols = a[0].length;
+
+        for (int i = 1, len = a.length; i < len; i++) {
+            final long[] row = a[i];
+
+            if (row == null) {
+                throw new IllegalArgumentException("Sub-array at index " + i + " must not be null");
+            }
+
+            if (row.length != cols) {
+                throw new IllegalArgumentException(
+                        "Sub-array lengths must all be the same: sub-array at index " + i + " has length " + row.length + ", but index 0 has length " + cols);
+            }
+        }
+    }
+
+    private static void checkIfMatrixArray(final float[][] a) throws IllegalArgumentException {
+        if (a[0] == null) {
+            throw new IllegalArgumentException("Sub-array at index 0 must not be null");
+        }
+
+        final int cols = a[0].length;
+
+        for (int i = 1, len = a.length; i < len; i++) {
+            final float[] row = a[i];
+
+            if (row == null) {
+                throw new IllegalArgumentException("Sub-array at index " + i + " must not be null");
+            }
+
+            if (row.length != cols) {
+                throw new IllegalArgumentException(
+                        "Sub-array lengths must all be the same: sub-array at index " + i + " has length " + row.length + ", but index 0 has length " + cols);
+            }
+        }
+    }
+
+    private static void checkIfMatrixArray(final double[][] a) throws IllegalArgumentException {
+        if (a[0] == null) {
+            throw new IllegalArgumentException("Sub-array at index 0 must not be null");
+        }
+
+        final int cols = a[0].length;
+
+        for (int i = 1, len = a.length; i < len; i++) {
+            final double[] row = a[i];
+
+            if (row == null) {
+                throw new IllegalArgumentException("Sub-array at index " + i + " must not be null");
+            }
+
+            if (row.length != cols) {
+                throw new IllegalArgumentException(
+                        "Sub-array lengths must all be the same: sub-array at index " + i + " has length " + row.length + ", but index 0 has length " + cols);
+            }
+        }
+    }
+
+    private static void checkIfMatrixArray(final Object[][] a) throws IllegalArgumentException {
+        if (a[0] == null) {
+            throw new IllegalArgumentException("Sub-array at index 0 must not be null");
+        }
+
+        final int cols = a[0].length;
+
+        for (int i = 1, len = a.length; i < len; i++) {
+            final Object[] row = a[i];
+
+            if (row == null) {
+                throw new IllegalArgumentException("Sub-array at index " + i + " must not be null");
+            }
+
+            if (row.length != cols) {
+                throw new IllegalArgumentException(
+                        "Sub-array lengths must all be the same: sub-array at index " + i + " has length " + row.length + ", but index 0 has length " + cols);
             }
         }
     }

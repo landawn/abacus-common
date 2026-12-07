@@ -369,7 +369,8 @@ public class StreamImplReview20260924Test extends TestBase {
 
         final AtomicInteger closed2 = new AtomicInteger();
         final IntStream is = IntStream.of(1).onClose(closed2::incrementAndGet);
-        assertThrows(ArithmeticException.class, () -> is.delay(java.time.Duration.ofSeconds(Long.MIN_VALUE)));
+        // round 12, D6: a negative duration is rejected before the conversion, as in Seq (it overflowed in toMillis())
+        assertThrows(IllegalArgumentException.class, () -> is.delay(java.time.Duration.ofSeconds(Long.MIN_VALUE)));
         assertEquals(1, closed2.get());
 
         assertEquals(Arrays.asList(1, 2), Stream.of(1, 2).delay(java.time.Duration.ofMillis(1)).toList());
@@ -389,7 +390,7 @@ public class StreamImplReview20260924Test extends TestBase {
             final AtomicInteger closed = new AtomicInteger();
             final Stream<Integer> s = Stream.of(1, 2).onClose(closed::incrementAndGet);
             final NullPointerException e = assertThrows(NullPointerException.class, () -> op.apply(s));
-            assertEquals("ops returned null", e.getMessage());
+            assertEquals("operation returned null", e.getMessage()); // (round 13, F8): was "ops returned null"
             assertEquals(1, closed.get());
         }
 
@@ -402,7 +403,9 @@ public class StreamImplReview20260924Test extends TestBase {
     @Test
     public void testC078_transformNullStillReturnsNullAndCloses() {
         final AtomicInteger closed = new AtomicInteger();
-        assertNull(Stream.of(1).onClose(closed::incrementAndGet).transform(s -> null));
+        // deep review 2026-11-30 (round 12, D3): a null result is a NullPointerException, the stream closed first (it used to return null)
+        assertEquals("transfer returned null",
+                assertThrows(NullPointerException.class, () -> Stream.of(1).onClose(closed::incrementAndGet).transform(s -> null)).getMessage());
         assertEquals(1, closed.get());
         assertEquals(Arrays.asList(2, 4), Stream.of(1, 2).sps(s -> s.map(x -> x * 2)).sorted().toList());
     }

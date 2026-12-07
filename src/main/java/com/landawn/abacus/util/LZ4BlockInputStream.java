@@ -49,6 +49,8 @@ public final class LZ4BlockInputStream extends InputStream {
 
     private final net.jpountz.lz4.LZ4BlockInputStream in;
 
+    private volatile boolean closed;
+
     /**
      * Creates a new LZ4BlockInputStream that will decompress data from the specified input stream.
      *
@@ -87,15 +89,16 @@ public final class LZ4BlockInputStream extends InputStream {
      * }</pre>
      *
      * @return the next byte of data, or -1 if the end of the stream is reached
-     * @throws IOException if the compressed input is truncated or corrupt, or reading from the underlying stream fails
+     * @throws IOException if this stream is closed, the compressed input is truncated or corrupt, or reading from the underlying stream fails
      */
     @Override
     public int read() throws IOException {
+        ensureOpen();
         return in.read();
     }
 
     /**
-     * Reads up to b.length bytes of decompressed data from the input stream
+     * Reads up to {@code b.length} bytes of decompressed data from the input stream
      * into an array of bytes.
      *
      * <p>This method blocks until some input is available, unless {@code b.length} is zero. A valid
@@ -111,20 +114,21 @@ public final class LZ4BlockInputStream extends InputStream {
      * @return the total number of bytes read into the buffer, or -1 if there is no more data
      *         because the end of the stream has been reached
      * @throws NullPointerException if {@code b} is {@code null}
-     * @throws IOException if compressed input cannot be read or contains invalid LZ4 data
+     * @throws IOException if this stream is closed, compressed input cannot be read, or it contains invalid LZ4 data
      */
     @Override
     public int read(final byte[] b) throws NullPointerException, IOException {
+        ensureOpen();
         return read(b, 0, b.length);
     }
 
     /**
-     * Reads up to len bytes of decompressed data from the input stream into
+     * Reads up to {@code length} bytes of decompressed data from the input stream into
      * an array of bytes, starting at the specified offset.
      *
      * <p>This method blocks until some input is available, unless {@code length} is zero. A valid
      * zero-length request returns zero without reading the underlying stream. The buffer and the whole
-     * {@code (off, len)} range are validated before anything is read.</p>
+     * {@code (off, length)} range are validated before anything is read.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -139,11 +143,13 @@ public final class LZ4BlockInputStream extends InputStream {
      *         because the end of the stream has been reached
      * @throws NullPointerException if {@code b} is {@code null}
      * @throws IndexOutOfBoundsException if {@code off} or {@code length} is negative,
-     *         or {@code off + len} is greater than {@code b.length}
-     * @throws IOException if the compressed input is truncated or corrupt, or reading from the underlying stream fails
+     *         or {@code length} is greater than {@code b.length - off}
+     * @throws IOException if this stream is closed, the compressed input is truncated or corrupt, or reading from the underlying stream fails
      */
     @Override
     public int read(final byte[] b, final int off, final int length) throws NullPointerException, IndexOutOfBoundsException, IOException {
+        ensureOpen();
+
         // Validate the whole range here rather than only the len == 0 branch: the delegate reports a negative
         // length as IllegalArgumentException, which contradicts the IndexOutOfBoundsException this method
         // documents (and, for a null buffer with a negative length, that IAE fired before the NPE).
@@ -179,11 +185,14 @@ public final class LZ4BlockInputStream extends InputStream {
      * @param n the number of bytes to skip
      * @return the actual number of bytes skipped; 0 if the end of the stream has already been reached
      * @throws IllegalArgumentException if {@code n} is negative.
-     * @throws IOException if the compressed input is truncated or corrupt, or reading from the underlying stream fails
+     * @throws IOException if this stream is closed, the compressed input is truncated or corrupt, or reading from the underlying stream fails
      */
     @Override
     public long skip(final long n) throws IllegalArgumentException, IOException {
+        // Owner decision 2026-11-28 (do not change): argument check before the open check, as in r162 (skip(-1) on a closed
+        // stream throws IllegalArgumentException, test-locked); reordering it to report IOException first was rolled back.
         N.checkArgNotNegative(n, cs.n);
+        ensureOpen();
 
         return in.skip(n);
     }
@@ -197,8 +206,8 @@ public final class LZ4BlockInputStream extends InputStream {
      * that can be read without blocking may be more or less than the returned value.</p>
      *
      * <p>The estimate is the number of bytes left in the current decompressed block, so it is
-     * {@code 0} on a fresh stream (nothing has been decompressed yet) and {@code 0} once the end
-     * of the stream has been reached.</p>
+     * {@code 0} on a fresh stream (nothing has been decompressed yet), {@code 0} once the end
+     * of the stream has been reached, and {@code 0} after {@link #close()}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -216,6 +225,10 @@ public final class LZ4BlockInputStream extends InputStream {
      */
     @Override
     public int available() throws IOException {
+        if (closed) {
+            return 0;
+        }
+
         // Clamp: the delegate returns its unclamped originalLen - o, and the end-of-stream marker zeroes
         // originalLen while o still holds the last block's length, so it reports -(last block size) at EOF.
         // InputStream.available() specifies 0 at end of stream, and a negative value breaks callers -
@@ -269,8 +282,8 @@ public final class LZ4BlockInputStream extends InputStream {
 
     /**
      * Closes this input stream and releases any system resources associated with the stream,
-     * including the underlying input stream. Read operations attempted after the stream has
-     * been closed typically fail with an {@link IOException}.
+     * including the underlying input stream. Read or skip operations attempted after the stream has
+     * been closed fail with an {@link IOException}.
      *
      * <p>Closing a previously closed stream has no effect.</p>
      *
@@ -288,6 +301,15 @@ public final class LZ4BlockInputStream extends InputStream {
      */
     @Override
     public void close() throws IOException {
-        in.close();
+        if (!closed) {
+            closed = true;
+            in.close();
+        }
+    }
+
+    private void ensureOpen() throws IOException {
+        if (closed) {
+            throw new IOException("Stream is closed");
+        }
     }
 }

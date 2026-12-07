@@ -32,8 +32,8 @@ import com.landawn.abacus.util.N;
  * <ul>
  *   <li>{@link Number}: interpreted as milliseconds since the Unix epoch</li>
  *   <li>{@link java.util.Date}: converted to a {@link Calendar} with the same instant</li>
- *   <li>{@link Calendar}: rebuilt as a new {@link java.util.GregorianCalendar} at the same instant and time zone
- *       (the calendar system, leniency and week rules of the source are not copied)</li>
+ *   <li>{@link Calendar}: rebuilt as a new default-locale {@link Calendar} at the same instant and time zone
+ *       via {@link com.landawn.abacus.util.Dates#createCalendar(Calendar)} (the calendar system, leniency and week rules of the source are not copied)</li>
  *   <li>{@link String}: parsed as a date-time string, or {@code "sysTime"}/{@code "SYS_TIME"} for the current time</li>
  * </ul>
  *
@@ -80,7 +80,7 @@ public class CalendarType extends AbstractCalendarType<Calendar> {
      * <ul>
      *   <li>{@link Number}: treated as milliseconds since the Unix epoch</li>
      *   <li>{@link java.util.Date}: the date's instant is used to construct a new {@link Calendar}</li>
-     *   <li>{@link Calendar}: rebuilt as a new {@link java.util.GregorianCalendar} at the same instant and time zone
+     *   <li>{@link Calendar}: rebuilt as a new default-locale {@link Calendar} at the same instant and time zone
      *       via {@link com.landawn.abacus.util.Dates#createCalendar(Calendar)}; the calendar system (for example a
      *       Buddhist or Japanese calendar), leniency and week rules of the source are not copied</li>
      *   <li>{@code null}: returns {@code null}</li>

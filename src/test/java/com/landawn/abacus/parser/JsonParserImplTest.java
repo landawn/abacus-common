@@ -6119,4 +6119,618 @@ public class JsonParserImplTest extends TestBase {
         ints.add(2);
         assertArrayEquals(new int[] { 1, 2 }, (int[]) ints.array());
     }
+
+    public static class FormattedLongPropBean {
+        @com.landawn.abacus.annotation.JsonXmlField(numberFormat = "#,##0")
+        private long amount;
+
+        @com.landawn.abacus.annotation.JsonXmlField(dateFormat = "long")
+        private long epochMillis;
+
+        public long getAmount() {
+            return amount;
+        }
+
+        public void setAmount(final long amount) {
+            this.amount = amount;
+        }
+
+        public long getEpochMillis() {
+            return epochMillis;
+        }
+
+        public void setEpochMillis(final long epochMillis) {
+            this.epochMillis = epochMillis;
+        }
+    }
+
+    public static class RawJsonPayloadBean {
+        @com.landawn.abacus.annotation.JsonXmlField(isJsonRawValue = true)
+        private String raw;
+
+        public String getRaw() {
+            return raw;
+        }
+
+        public void setRaw(final String raw) {
+            this.raw = raw;
+        }
+    }
+
+    private static Object invokeReadFormattedValue(final JsonParserImpl impl, final String jsonToken, final boolean nullToEmpty,
+            final ParserUtil.PropInfo propInfo, final Type<?> valueType) {
+        final JsonReader jr = JsonStringReader.parse(jsonToken, new char[64]);
+        try {
+            final int token = jr.nextToken(Type.of(String.class));
+            if (token == JsonReader.START_DOUBLE_QUOTE || token == JsonReader.START_SINGLE_QUOTE) {
+                jr.nextToken(Type.of(String.class));
+            }
+            return impl.readValue(jr, nullToEmpty, propInfo, valueType);
+        } finally {
+            jr.close();
+        }
+    }
+
+    @Test
+    public void testReadValue_formattedLongDateVsNumberFormatAndNullToEmpty() {
+        final JsonDeserConfig overrideToBoxedLong = JsonDeserConfig.create().setValueType("amount", Long.class);
+
+        // numberFormat on primitive long must NOT treat "" or "null" text as absent even when valueType is non-primitive
+        assertThrows(ParsingException.class, () -> parser.deserialize("{\"amount\":\"\"}", overrideToBoxedLong, FormattedLongPropBean.class));
+        assertThrows(ParsingException.class, () -> parser.deserialize("{\"amount\":\"null\"}", overrideToBoxedLong, FormattedLongPropBean.class));
+        assertEquals(1234L, parser.deserialize("{\"amount\":\"1,234\"}", overrideToBoxedLong, FormattedLongPropBean.class).getAmount());
+        assertEquals(0L, parser.deserialize("{\"amount\":null}", overrideToBoxedLong, FormattedLongPropBean.class).getAmount());
+
+        final JsonParserImpl impl = new JsonParserImpl() {
+        };
+        final ParserUtil.BeanInfo beanInfo = ParserUtil.getBeanInfo(FormattedLongPropBean.class);
+        final ParserUtil.PropInfo amountProp = beanInfo.getPropInfo("amount");
+        final ParserUtil.PropInfo dateProp = beanInfo.getPropInfo("epochMillis");
+
+        assertThrows(ParsingException.class, () -> invokeReadFormattedValue(impl, "\"\"", false, amountProp, Type.of(Long.class)));
+        assertThrows(ParsingException.class, () -> invokeReadFormattedValue(impl, "\"null\"", false, amountProp, Type.of(Long.class)));
+        assertNull(invokeReadFormattedValue(impl, "null", false, amountProp, Type.of(Long.class)));
+        assertEquals("", invokeReadFormattedValue(impl, "null", true, amountProp, Type.of(String.class)));
+
+        // dateFormat on primitive long with non-primitive valueType avoids coercing absent markers to 0L and honors nullToEmpty
+        for (final String marker : new String[] { "null", "\"\"", "\"null\"", "\"NULL\"" }) {
+            assertNull(invokeReadFormattedValue(impl, marker, false, dateProp, Type.of(Long.class)), marker);
+            assertEquals("", invokeReadFormattedValue(impl, marker, true, dateProp, Type.of(String.class)), marker);
+        }
+        assertEquals(1704067200000L, invokeReadFormattedValue(impl, "\"1704067200000\"", false, dateProp, Type.of(Long.class)));
+    }
+
+    @Test
+    public void testReadSheet_emptyColumnsAndTrailingKeyTypeProperties() {
+        // Empty columns: {} must be rejected when columnKeySet is non-empty
+        final ParsingException emptyColsEx = assertThrows(ParsingException.class,
+                () -> parser.deserialize("{\"rowKeySet\":[\"r1\"],\"columnKeySet\":[\"c1\"],\"columns\":{}}", Sheet.class));
+        assertTrue(emptyColsEx.getMessage().contains("columns"), emptyColsEx.getMessage());
+
+        // rowKeyType / columnKeyType as the last property before '}' (unquoted and quoted)
+        final Sheet<?, ?, ?> rowTypeOnlyUnquoted = parser.deserialize("{\"rowKeyType\": Integer}", Sheet.class);
+        assertTrue(rowTypeOnlyUnquoted.isEmpty());
+        final Sheet<?, ?, ?> colTypeOnlyUnquoted = parser.deserialize("{\"columnKeyType\": Long}", Sheet.class);
+        assertTrue(colTypeOnlyUnquoted.isEmpty());
+        final Sheet<?, ?, ?> rowTypeOnlyQuoted = parser.deserialize("{\"rowKeyType\": \"Integer\"}", Sheet.class);
+        assertTrue(rowTypeOnlyQuoted.isEmpty());
+        final Sheet<?, ?, ?> colTypeOnlyQuoted = parser.deserialize("{\"columnKeyType\": \"Long\"}", Sheet.class);
+        assertTrue(colTypeOnlyQuoted.isEmpty());
+
+        // Ordering violation when rowKeyType / columnKeyType appears last (unquoted) after its keySet
+        assertThrows(ParsingException.class, () -> parser.deserialize("{\"rowKeySet\":[\"r1\"],\"rowKeyType\": Integer}", Sheet.class));
+        assertThrows(ParsingException.class, () -> parser.deserialize("{\"columnKeySet\":[\"c1\"],\"columnKeyType\": Long}", Sheet.class));
+    }
+
+    @Test
+    public void testWriteUnbracketedRootCollectionAndArray_circularRefAndMaxDepth() {
+        final JsonSerConfig unbracketedStrict = JsonSerConfig.create().setBracketRootValue(false);
+        final JsonSerConfig unbracketedCircular = JsonSerConfig.create().setBracketRootValue(false).setCircularReferenceSupported(true);
+
+        // Self-referencing root Object[]
+        final Object[] cyclicArray = new Object[2];
+        cyclicArray[0] = "ok";
+        cyclicArray[1] = cyclicArray;
+        assertThrows(ParsingException.class, () -> parser.serialize(cyclicArray, unbracketedStrict));
+        assertEquals("\"ok\", null", parser.serialize(cyclicArray, unbracketedCircular));
+
+        // Self-referencing root Collection
+        final List<Object> cyclicList = new ArrayList<>();
+        cyclicList.add("ok");
+        cyclicList.add(cyclicList);
+        assertThrows(ParsingException.class, () -> parser.serialize(cyclicList, unbracketedStrict));
+        assertEquals("\"ok\", null", parser.serialize(cyclicList, unbracketedCircular));
+
+        // Non-cyclic deeply nested Object[] exceeding MAX_SERIALIZATION_DEPTH
+        Object[] deepArray = new Object[] { "leaf" };
+        for (int i = 0; i < JsonParserImpl.MAX_SERIALIZATION_DEPTH + 5; i++) {
+            deepArray = new Object[] { deepArray };
+        }
+        final Object[] rootDeepArray = deepArray;
+        assertThrows(ParsingException.class, () -> parser.serialize(rootDeepArray, unbracketedStrict));
+
+        // Non-cyclic deeply nested Collection exceeding MAX_SERIALIZATION_DEPTH
+        List<Object> deepList = new ArrayList<>();
+        deepList.add("leaf");
+        for (int i = 0; i < JsonParserImpl.MAX_SERIALIZATION_DEPTH + 5; i++) {
+            final List<Object> wrapper = new ArrayList<>(1);
+            wrapper.add(deepList);
+            deepList = wrapper;
+        }
+        final List<Object> rootDeepList = deepList;
+        assertThrows(ParsingException.class, () -> parser.serialize(rootDeepList, unbracketedStrict));
+
+        // Thread-local depth counter is cleanly restored after failure
+        assertEquals("\"a\", \"b\"", parser.serialize(new Object[] { "a", "b" }, unbracketedStrict));
+        assertEquals("\"a\", \"b\"", parser.serialize(List.of("a", "b"), unbracketedStrict));
+    }
+
+    @Test
+    public void testReadRawJsonValue_enforcesMaxNestingDepth() {
+        final int excessDepth = 300;
+        final String deepArraysJson = "{\"raw\":" + "[".repeat(excessDepth) + "]".repeat(excessDepth) + "}";
+        final ParsingException arrayDepthEx = assertThrows(ParsingException.class, () -> parser.deserialize(deepArraysJson, RawJsonPayloadBean.class));
+        assertTrue(arrayDepthEx.getMessage().contains("nesting depth"), arrayDepthEx.getMessage());
+
+        final String deepObjectsJson = "{\"raw\":" + "{\"a\":".repeat(excessDepth) + "1" + "}".repeat(excessDepth) + "}";
+        final ParsingException objDepthEx = assertThrows(ParsingException.class, () -> parser.deserialize(deepObjectsJson, RawJsonPayloadBean.class));
+        assertTrue(objDepthEx.getMessage().contains("nesting depth"), objDepthEx.getMessage());
+
+        // Shallow raw JSON still deserializes cleanly
+        final RawJsonPayloadBean shallow = parser.deserialize("{\"raw\":[1,{\"a\":2}]}", RawJsonPayloadBean.class);
+        assertEquals("[1, {\"a\": 2}]", shallow.getRaw());
+    }
+
+    public static final class MapAndSiblingBean {
+        private Map<Integer, Long> typedMap;
+        private Object openProp;
+
+        public Map<Integer, Long> getTypedMap() {
+            return typedMap;
+        }
+
+        public void setTypedMap(final Map<Integer, Long> typedMap) {
+            this.typedMap = typedMap;
+        }
+
+        public Object getOpenProp() {
+            return openProp;
+        }
+
+        public void setOpenProp(final Object openProp) {
+            this.openProp = openProp;
+        }
+    }
+
+    @Test
+    public void testIgnoredNestedContainerEnforcesNestingDepth() {
+        // A discarded container counts its own nesting level exactly like a read one: 256 nested levels below the
+        // root are accepted and 257 are rejected (MAX_NESTING_DEPTH = 256) on both paths. A far deeper input would
+        // be rejected even when the discarded container's own level went uncounted, so test the exact boundary.
+        final JsonDeserConfig cfg = JsonDeserConfig.create().setIgnoreUnmatchedProperty(true);
+        final JsonDeserConfig ignoreKeyCfg = JsonDeserConfig.create().setIgnoredPropNames(Map.class, Set.of("skip"));
+
+        for (final int depth : new int[] { 256, 257 }) {
+            final String arrays = "[".repeat(depth) + "]".repeat(depth);
+            final String objects = "{\"a\":".repeat(depth) + "1" + "}".repeat(depth);
+            final List<String> beanInputs = List.of("{\"unknown\":" + arrays + ",\"openProp\":\"ok\"}", "{\"unknown\":" + objects + ",\"openProp\":\"ok\"}",
+                    "{\"openProp\":" + arrays + "}", "{\"openProp\":" + objects + "}");
+            final List<String> mapInputs = List.of("{\"skip\":" + objects + ",\"keep\":1}", "{\"skip\":" + arrays + ",\"keep\":1}",
+                    "{\"keep\":" + objects + "}", "{\"keep\":" + arrays + "}");
+
+            for (final String json : beanInputs) {
+                if (depth == 256) {
+                    assertNotNull(parser.deserialize(json, cfg, MapAndSiblingBean.class));
+                } else {
+                    final ParsingException ex = assertThrows(ParsingException.class, () -> parser.deserialize(json, cfg, MapAndSiblingBean.class));
+                    assertTrue(ex.getMessage().contains("nesting depth"), ex.getMessage());
+                }
+            }
+
+            for (final String json : mapInputs) {
+                if (depth == 256) {
+                    assertNotNull(parser.deserialize(json, ignoreKeyCfg, Map.class));
+                } else {
+                    final ParsingException ex = assertThrows(ParsingException.class, () -> parser.deserialize(json, ignoreKeyCfg, Map.class));
+                    assertTrue(ex.getMessage().contains("nesting depth"), ex.getMessage());
+                }
+            }
+        }
+    }
+
+    public static final class MapAndSiblingHolder {
+        private Map<Integer, MapAndSiblingBean> beans;
+
+        public Map<Integer, MapAndSiblingBean> getBeans() {
+            return beans;
+        }
+
+        public void setBeans(final Map<Integer, MapAndSiblingBean> beans) {
+            this.beans = beans;
+        }
+    }
+
+    @Test
+    public void testSynthesizedMapTypesDoNotLeakToSiblingOpenProperty() {
+        final String json = "{\"typedMap\":{\"1\":10},\"openProp\":{\"k\":\"v\"}}";
+        final MapAndSiblingBean bean = parser.deserialize(json, MapAndSiblingBean.class);
+
+        assertEquals(Map.of(1, 10L), bean.getTypedMap());
+        assertTrue(bean.getOpenProp() instanceof Map);
+        @SuppressWarnings("unchecked")
+        final Map<Object, Object> openMap = (Map<Object, Object>) bean.getOpenProp();
+        assertEquals("v", openMap.get("k"));
+
+        // The plain JSON parser never applies the global map types to an Object slot, so the leak is observable
+        // only through the compact (XML-embedded) JSON parser, whose global map types fill open slots at any level.
+        // The Integer/MapAndSiblingBean types synthesized for the typed holder map must not reach the bean's open
+        // property: its map keeps String keys and String values (they used to be read as Integer and bean).
+        final JsonParser compact = new AbstractXmlParser.CompactJsonParser();
+        final MapAndSiblingHolder holder = compact.deserialize("{\"beans\":{\"7\":{\"typedMap\":{\"1\":10},\"openProp\":{\"2\":\"v\"}}}}",
+                MapAndSiblingHolder.class);
+        final MapAndSiblingBean nested = holder.getBeans().get(7);
+        assertEquals(Map.of(1, 10L), nested.getTypedMap());
+        assertEquals(Map.of("2", "v"), nested.getOpenProp());
+    }
+
+    @Test
+    public void testReadBracedValueBodyRejectsObjectForCollectionAndArray() {
+        assertThrows(ParsingException.class,
+                () -> parser.deserialize("{\"k\":{\"a\":1}}", new com.landawn.abacus.util.TypeReference<Map<String, List<String>>>() {
+                }.type()));
+        assertThrows(ParsingException.class, () -> parser.deserialize("{\"k\":{\"a\":1}}", new com.landawn.abacus.util.TypeReference<Map<String, String[]>>() {
+        }.type()));
+    }
+
+    @Test
+    public void testParseIntoMapAndCopyOnWriteCollectionPopulatesInPlace() {
+        final Map<String, Integer> mapTarget = new LinkedHashMap<>();
+        parser.parseInto("{\"a\":1,\"b\":2}", JsonDeserConfig.create().setMapValueType(Integer.class), mapTarget);
+        assertEquals(Map.of("a", 1, "b", 2), mapTarget);
+
+        // Behaviour guards (they also pass on r148): a copy-on-write output is filled in place, never replaced
+        // by a bulk-built copy.
+        final List<String> cowList = new java.util.concurrent.CopyOnWriteArrayList<>();
+        parser.parseInto("[\"x\",\"y\"]", JsonDeserConfig.create().setElementType(String.class), cowList);
+        assertEquals(List.of("x", "y"), cowList);
+
+        final Set<String> cowSet = new java.util.concurrent.CopyOnWriteArraySet<>();
+        parser.parseInto("[\"x\",\"y\",\"x\"]", JsonDeserConfig.create().setElementType(String.class), cowSet);
+        assertEquals(Set.of("x", "y"), cowSet);
+
+        // A map output is read as a plain Map target and returned as is: the creator/converter pair of the output's
+        // class is not consulted. A list-valued output used to get the compact parser's guarded pair, whose
+        // converter then cast the caller's map to the guard wrapper (ClassCastException).
+        final org.springframework.util.LinkedMultiValueMap<String, Object> multiValueTarget = new org.springframework.util.LinkedMultiValueMap<>();
+        new AbstractXmlParser.CompactJsonParser().parseInto("{\"a\":[1,2],\"b\":[\"x\"]}", JsonDeserConfig.create(), multiValueTarget);
+        assertEquals(List.of(1, 2), multiValueTarget.get("a"));
+        assertEquals(List.of("x"), multiValueTarget.get("b"));
+    }
+
+    @Test
+    public void testReadDatasetColumnAndRowOriented() {
+        final Dataset rowDs = parser.deserialize("[{\"id\":1,\"name\":\"a\"},{\"id\":2,\"name\":\"b\"}]", Dataset.class);
+        assertEquals(2, rowDs.size());
+        assertEquals(List.of("id", "name"), rowDs.columnNames());
+
+        final Dataset colDs = parser.deserialize("{\"columnNames\":[\"id\",\"name\"],\"columns\":{\"id\":[1,2],\"name\":[\"a\",\"b\"]}}", Dataset.class);
+        assertEquals(2, colDs.size());
+        assertEquals(List.of("id", "name"), colDs.columnNames());
+        assertEquals("b", colDs.get(1, 1));
+    }
+
+    @Test
+    public void testParseIntoEmptyOrNullAndReadMapUnquotedNullKeyWithConfig() {
+        final String[] zeroArr = new String[0];
+        parser.parseInto((String) null, JsonDeserConfig.create(), zeroArr);
+        parser.parseInto("", JsonDeserConfig.create(), zeroArr);
+        assertEquals(0, zeroArr.length);
+
+        final Object[] objArr = new Object[] { "keep" };
+        parser.parseInto((String) null, JsonDeserConfig.create(), objArr);
+        parser.parseInto("", JsonDeserConfig.create(), objArr);
+        assertEquals("keep", objArr[0]);
+
+        final List<String> col = new java.util.ArrayList<>();
+        parser.parseInto((String) null, JsonDeserConfig.create(), col);
+        parser.parseInto("", JsonDeserConfig.create(), col);
+        assertTrue(col.isEmpty());
+
+        // Unquoted null key in readMap with null-hostile Set.of(...) in ignoredPropNames and valueType config
+        final JsonDeserConfig cfg = JsonDeserConfig.create().setIgnoredPropNames(Map.class, Set.of("skip")).setValueType("v", Type.of(Long.class));
+        final Map<String, Object> strKeyMap = parser.deserialize("{null: 1, \"skip\": 2, \"v\": 3}", cfg,
+                new com.landawn.abacus.util.TypeReference<Map<String, Object>>() {
+                }.type());
+        assertTrue(strKeyMap.containsKey(null));
+        assertEquals(1, strKeyMap.get(null));
+        assertFalse(strKeyMap.containsKey("skip"));
+        assertEquals(3L, strKeyMap.get("v"));
+
+        final Map<Integer, Object> intKeyMap = parser.deserialize("{null: 10, 5: 20}", cfg, new com.landawn.abacus.util.TypeReference<Map<Integer, Object>>() {
+        }.type());
+        assertTrue(intKeyMap.containsKey(null));
+        assertEquals(10, intKeyMap.get(null));
+        assertEquals(20, intKeyMap.get(5));
+    }
+
+    public static class WriteNullToEmptyTypeOverrideBean {
+        @com.landawn.abacus.annotation.JsonXmlField(type = "String")
+        private Object textProp;
+
+        public Object getTextProp() {
+            return textProp;
+        }
+
+        public void setTextProp(final Object textProp) {
+            this.textProp = textProp;
+        }
+    }
+
+    @Test
+    public void testWriteBeanWriteNullToEmptyUsesJsonXmlType() {
+        final WriteNullToEmptyTypeOverrideBean bean = new WriteNullToEmptyTypeOverrideBean();
+        final String json = parser.serialize(bean, JsonSerConfig.create().setExclusion(Exclusion.NONE).setWriteNullToEmpty(true));
+        assertEquals("{\"textProp\": \"\"}", json);
+    }
+
+    @Test
+    public void testWriteNullToEmptyUsesJsonXmlTypeWhenTypeAnnotationDisagrees() {
+        // @Type says String but @JsonXmlField(type) says BigDecimal / List<String>: writeNullToEmpty follows the jsonXmlType
+        // (no empty value for a number, [] for a list), where r162 followed the String @Type and wrote "" for both.
+        final String json = parser.serialize(new ParserUtilTest.TypeAndJsonXmlTypeDisagreeBean(),
+                JsonSerConfig.create().setExclusion(Exclusion.NONE).setWriteNullToEmpty(true));
+        assertEquals("{\"amount\": null, \"names\": []}", json);
+    }
+
+    // Review 2026-11-28: a failing flush in Objectory.recycle(bw) must not mask the failure that aborted serialization.
+    @Test
+    public void testSerializeToStreamOrWriter_recycleFlushFailureIsSuppressedIntoPrimaryFailure() {
+        final Map<String, Object> map = new LinkedHashMap<>();
+        map.put("ok", "1");
+        map.put("bad", new java.util.AbstractList<Object>() {
+            @Override
+            public Object get(final int index) {
+                throw new IllegalStateException("primary");
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+        });
+
+        final java.io.OutputStream failingOut = new java.io.OutputStream() {
+            @Override
+            public void write(final int b) throws IOException {
+                throw new IOException("stream closed");
+            }
+        };
+        final Writer failingWriter = new Writer() {
+            @Override
+            public void write(final char[] cbuf, final int off, final int len) throws IOException {
+                throw new IOException("writer closed");
+            }
+
+            @Override
+            public void flush() throws IOException {
+                throw new IOException("writer closed");
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        final IllegalStateException fromStream = assertThrows(IllegalStateException.class, () -> parser.serialize(map, null, failingOut));
+        assertEquals("primary", fromStream.getMessage());
+        assertEquals(1, fromStream.getSuppressed().length);
+        Assertions.assertInstanceOf(UncheckedIOException.class, fromStream.getSuppressed()[0]);
+
+        final IllegalStateException fromWriter = assertThrows(IllegalStateException.class, () -> parser.serialize(map, null, failingWriter));
+        assertEquals("primary", fromWriter.getMessage());
+        assertEquals(1, fromWriter.getSuppressed().length);
+        Assertions.assertInstanceOf(UncheckedIOException.class, fromWriter.getSuppressed()[0]);
+
+        // Without a primary failure the flush failure itself still propagates.
+        assertThrows(UncheckedIOException.class, () -> parser.serialize(Map.of("a", "1"), null, failingOut));
+        assertThrows(UncheckedIOException.class, () -> parser.serialize(Map.of("a", "1"), null, failingWriter));
+    }
+
+    /**
+     * A direct {@link AbstractJsonParser} subclass that implements only its abstract methods (delegating to a
+     * {@link JsonParserImpl} and recording each delegated call), so the base class's own parse/deserialize overloads run -
+     * {@code JsonParserImpl} overrides {@code parse(String, JsonDeserConfig, Class)} and
+     * {@code deserialize(String, int, int, JsonDeserConfig, Class)}, so its tests never reach them.
+     */
+    static final class BaseOnlyJsonParser extends AbstractJsonParser {
+        private final JsonParserImpl impl = new JsonParserImpl();
+        final List<String> calls = new ArrayList<>();
+
+        @Override
+        public <T> T parse(final String source, final JsonDeserConfig config, final Type<? extends T> targetType) {
+            calls.add("parse(String,config,Type) " + source);
+            return impl.parse(source, config, targetType);
+        }
+
+        @Override
+        public <T> T deserialize(final String source, final JsonDeserConfig config, final Type<? extends T> targetType) {
+            calls.add("deserialize(String,config,Type) " + source);
+            return impl.deserialize(source, config, targetType);
+        }
+
+        @Override
+        public <T> T deserialize(final String source, final JsonDeserConfig config, final Class<? extends T> targetType) {
+            calls.add("deserialize(String,config,Class) " + source);
+            return impl.deserialize(source, config, targetType);
+        }
+
+        @Override
+        public <T> T deserialize(final File source, final JsonDeserConfig config, final Type<? extends T> targetType) {
+            return impl.deserialize(source, config, targetType);
+        }
+
+        @Override
+        public <T> T deserialize(final File source, final JsonDeserConfig config, final Class<? extends T> targetType) {
+            return impl.deserialize(source, config, targetType);
+        }
+
+        @Override
+        public <T> T deserialize(final InputStream source, final JsonDeserConfig config, final Type<? extends T> targetType) {
+            return impl.deserialize(source, config, targetType);
+        }
+
+        @Override
+        public <T> T deserialize(final InputStream source, final JsonDeserConfig config, final Class<? extends T> targetType) {
+            return impl.deserialize(source, config, targetType);
+        }
+
+        @Override
+        public <T> T deserialize(final Reader source, final JsonDeserConfig config, final Type<? extends T> targetType) {
+            return impl.deserialize(source, config, targetType);
+        }
+
+        @Override
+        public <T> T deserialize(final Reader source, final JsonDeserConfig config, final Class<? extends T> targetType) {
+            return impl.deserialize(source, config, targetType);
+        }
+
+        @Override
+        public <T> Stream<T> stream(final File source, final JsonDeserConfig config, final Type<? extends T> elementType) {
+            return impl.stream(source, config, elementType);
+        }
+
+        @Override
+        public <T> Stream<T> stream(final InputStream source, final boolean closeInputStreamWhenStreamIsClosed, final JsonDeserConfig config,
+                final Type<? extends T> elementType) {
+            return impl.stream(source, closeInputStreamWhenStreamIsClosed, config, elementType);
+        }
+
+        @Override
+        public <T> Stream<T> stream(final Reader source, final boolean closeReaderWhenStreamIsClosed, final JsonDeserConfig config,
+                final Type<? extends T> elementType) {
+            return impl.stream(source, closeReaderWhenStreamIsClosed, config, elementType);
+        }
+
+        @Override
+        public <T> Stream<T> stream(final String source, final JsonDeserConfig config, final Type<? extends T> elementType) {
+            return impl.stream(source, config, elementType);
+        }
+
+        @Override
+        public String serialize(final Object obj, final JsonSerConfig config) {
+            return impl.serialize(obj, config);
+        }
+
+        @Override
+        public void serialize(final Object obj, final JsonSerConfig config, final File output) {
+            impl.serialize(obj, config, output);
+        }
+
+        @Override
+        public void serialize(final Object obj, final JsonSerConfig config, final java.io.OutputStream output) {
+            impl.serialize(obj, config, output);
+        }
+
+        @Override
+        public void serialize(final Object obj, final JsonSerConfig config, final Writer output) {
+            impl.serialize(obj, config, output);
+        }
+    }
+
+    // Review 2026-11-28: AbstractJsonParser's own parse(String, config, Class) and range-deserialize overloads (JsonParserImpl
+    // overrides two of them, so the other parser tests never run the base implementations).
+    @Test
+    public void testAbstractJsonParserBaseParseAndRangeDeserializeOverloads() {
+        final BaseOnlyJsonParser base = new BaseOnlyJsonParser();
+        final JsonDeserConfig config = JsonDeserConfig.create();
+
+        // parse(String, Class) and parse(String, config, Class) resolve the class and delegate to parse(String, config, Type).
+        final Map<?, ?> parsed = base.parse("{\"name\":\"alice\"}", Map.class);
+        assertEquals("alice", parsed.get("name"));
+        assertEquals(List.of("parse(String,config,Type) {\"name\":\"alice\"}"), base.calls);
+        assertEquals(List.of(1, 2), base.parse("[1, 2]", config, List.class));
+        assertThrows(IllegalArgumentException.class, () -> base.parse("[1]", config, (Class<List<?>>) null));
+        assertThrows(IllegalArgumentException.class, () -> base.parse("[1]", (Class<List<?>>) null));
+        assertEquals(2, base.calls.size(), "a null target class is rejected before anything is delegated");
+
+        // Range overloads validate the range against N.len(source), then the target, then deserialize the substring.
+        base.calls.clear();
+        assertEquals(List.of(1, 2), base.deserialize("xx[1, 2]yy", 2, 8, List.class));
+        assertEquals(List.of(3), base.deserialize("xx[3]yy", 2, 5, config, List.class));
+        assertEquals(List.of(4L), base.deserialize("xx[4]yy", 2, 5, Type.of("List<Long>")));
+        assertEquals(List.of(5L), base.deserialize("xx[5]yy", 2, 5, config, Type.of("List<Long>")));
+        assertEquals(List.of("deserialize(String,config,Class) [1, 2]", "deserialize(String,config,Class) [3]", "deserialize(String,config,Type) [4]",
+                "deserialize(String,config,Type) [5]"), base.calls);
+
+        // A null source is an empty range: (0, 0) delegates null, anything else is out of range.
+        base.calls.clear();
+        assertNull(base.deserialize(null, 0, 0, String.class));
+        assertEquals(0, base.deserialize(null, 0, 0, config, int.class));
+        assertNull(base.deserialize(null, 0, 0, Type.of(String.class)));
+        assertEquals(List.of("deserialize(String,config,Class) null", "deserialize(String,config,Class) null", "deserialize(String,config,Type) null"),
+                base.calls);
+        assertThrows(IndexOutOfBoundsException.class, () -> base.deserialize(null, 0, 1, String.class));
+        assertThrows(IndexOutOfBoundsException.class, () -> base.deserialize("[1]", 2, 1, config, List.class));
+        assertThrows(IndexOutOfBoundsException.class, () -> base.deserialize("[1]", 0, 4, config, Type.of(List.class)));
+        assertThrows(IllegalArgumentException.class, () -> base.deserialize("[1]", 0, 3, (Class<List<?>>) null));
+        assertThrows(IllegalArgumentException.class, () -> base.deserialize("[1]", 0, 3, config, (Type<List<?>>) null));
+        // The range is checked before the target type.
+        assertThrows(IndexOutOfBoundsException.class, () -> base.deserialize(null, 0, 1, (Class<String>) null));
+        assertEquals(3, base.calls.size(), "rejected calls delegate nothing");
+    }
+
+    public enum SpecializedOpEnum {
+        PLUS {
+            @Override
+            public int eval(final int a, final int b) {
+                return a + b;
+            }
+        },
+        MINUS {
+            @Override
+            public int eval(final int a, final int b) {
+                return a - b;
+            }
+        };
+
+        public abstract int eval(int a, int b);
+    }
+
+    @Test
+    public void testSheetShortEpochKeysXmlGregorianCalendarKeysAndConstantBodyEnumColumns() throws Exception {
+        // S07-01: Sheet with short epoch-millis column keys in [-999, 9999] round-trips under default DateTimeFormat.LONG.
+        final com.landawn.abacus.util.Sheet<String, java.time.Instant, Integer> instantSheet = com.landawn.abacus.util.Sheet.rows(List.of("r1"),
+                List.of(java.time.Instant.EPOCH, java.time.Instant.ofEpochMilli(-500L), java.time.Instant.ofEpochMilli(9999L)), List.of(List.of(10, 20, 30)));
+
+        final String sheetJson = parser.serialize(instantSheet);
+        final com.landawn.abacus.util.Sheet<String, java.time.Instant, Integer> restoredInstantSheet = parser.deserialize(sheetJson,
+                new com.landawn.abacus.util.TypeReference<com.landawn.abacus.util.Sheet<String, java.time.Instant, Integer>>() {
+                }.type());
+        assertEquals(instantSheet, restoredInstantSheet);
+
+        // S07-02: XMLGregorianCalendar keys in Sheet and Map honor DateTimeFormat consistently.
+        final javax.xml.datatype.XMLGregorianCalendar xgc = javax.xml.datatype.DatatypeFactory.newInstance()
+                .newXMLGregorianCalendar("2024-01-02T05:04:05.123+02:00");
+        final com.landawn.abacus.util.Sheet<String, javax.xml.datatype.XMLGregorianCalendar, String> xgcSheet = com.landawn.abacus.util.Sheet
+                .rows(List.of("r1"), List.of(xgc), List.of(List.of("ok")));
+
+        for (final com.landawn.abacus.util.DateTimeFormat dtf : new com.landawn.abacus.util.DateTimeFormat[] { com.landawn.abacus.util.DateTimeFormat.LONG,
+                com.landawn.abacus.util.DateTimeFormat.ISO_8601_TIMESTAMP }) {
+            final String xgcSheetJson = parser.serialize(xgcSheet, JsonSerConfig.create().setDateTimeFormat(dtf));
+            final com.landawn.abacus.util.Sheet<String, javax.xml.datatype.XMLGregorianCalendar, String> xgcRestored = parser.deserialize(xgcSheetJson,
+                    new com.landawn.abacus.util.TypeReference<com.landawn.abacus.util.Sheet<String, javax.xml.datatype.XMLGregorianCalendar, String>>() {
+                    }.type());
+            assertEquals(List.of("ok"), xgcRestored.columnValues(xgcRestored.columnKeySet().iterator().next()));
+        }
+
+        final String xgcMapJson = parser.serialize(Map.of(xgc, xgc),
+                JsonSerConfig.create().setDateTimeFormat(com.landawn.abacus.util.DateTimeFormat.ISO_8601_DATE_TIME));
+        assertEquals("{\"2024-01-02T03:04:05Z\": \"2024-01-02T03:04:05Z\"}", xgcMapJson);
+
+        // S07-03: Enum constants with constant-specific class bodies resolve to their declaring enum class in Dataset/Sheet metadata.
+        final com.landawn.abacus.util.Dataset enumDs = N.newDataset(List.of("op"), List.of(List.of(SpecializedOpEnum.PLUS), List.of(SpecializedOpEnum.MINUS)));
+        final String dsJson = parser.serialize(enumDs, JsonSerConfig.create().setWriteColumnType(true));
+        final com.landawn.abacus.util.Dataset restoredDs = parser.deserialize(dsJson, com.landawn.abacus.util.Dataset.class);
+        assertEquals(List.of(SpecializedOpEnum.PLUS, SpecializedOpEnum.MINUS), restoredDs.getColumn("op"));
+    }
 }

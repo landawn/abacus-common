@@ -548,4 +548,122 @@ public class DataSourceUtilTest extends TestBase {
         assertEquals(2, closes.get());
         assertThrows(IllegalArgumentException.class, () -> DataSourceUtil.closeQuietly(rs, false, true));
     }
+
+    @Test
+    public void testCloseQuietly_LookupErrorNotMaskedByCloseError() throws SQLException {
+        final ResultSet rs1 = mock(ResultSet.class);
+        final AssertionError stmtLookupError = new AssertionError("getStatement error");
+        final AssertionError rsCloseError = new AssertionError("rs close error");
+        when(rs1.getStatement()).thenThrow(stmtLookupError);
+        doThrow(rsCloseError).when(rs1).close();
+
+        final AssertionError thrown1 = assertThrows(AssertionError.class, () -> DataSourceUtil.closeQuietly(rs1, true, false));
+        assertSame(stmtLookupError, thrown1);
+        assertEquals(1, thrown1.getSuppressed().length);
+        assertSame(rsCloseError, thrown1.getSuppressed()[0]);
+        verify(rs1).close();
+
+        final ResultSet rs2 = mock(ResultSet.class);
+        final Statement stmt2 = mock(Statement.class);
+        final AssertionError connLookupError = new AssertionError("getConnection error");
+        final AssertionError rs2CloseError = new AssertionError("rs2 close error");
+        final AssertionError stmt2CloseError = new AssertionError("stmt2 close error");
+        when(rs2.getStatement()).thenReturn(stmt2);
+        when(stmt2.getConnection()).thenThrow(connLookupError);
+        doThrow(rs2CloseError).when(rs2).close();
+        doThrow(stmt2CloseError).when(stmt2).close();
+
+        final AssertionError thrown2 = assertThrows(AssertionError.class, () -> DataSourceUtil.closeQuietly(rs2, true, true));
+        assertSame(connLookupError, thrown2);
+        assertEquals(2, thrown2.getSuppressed().length);
+        assertSame(rs2CloseError, thrown2.getSuppressed()[0]);
+        assertSame(stmt2CloseError, thrown2.getSuppressed()[1]);
+        verify(rs2).close();
+        verify(stmt2).close();
+    }
+
+    @Test
+    public void testExecuteBatch_PrimaryFailureNotMaskedByClearBatchRuntimeExceptionOrError() throws SQLException {
+        final Statement stmt1 = mock(Statement.class);
+        final SQLException execEx1 = new SQLException("executeBatch failed");
+        final IllegalStateException clearRuntimeEx = new IllegalStateException("clearBatch runtime failure");
+        when(stmt1.executeBatch()).thenThrow(execEx1);
+        doThrow(clearRuntimeEx).when(stmt1).clearBatch();
+
+        final SQLException thrown1 = assertThrows(SQLException.class, () -> DataSourceUtil.executeBatch(stmt1));
+        assertSame(execEx1, thrown1);
+        assertEquals(1, thrown1.getSuppressed().length);
+        assertSame(clearRuntimeEx, thrown1.getSuppressed()[0]);
+
+        final Statement stmt2 = mock(Statement.class);
+        final SQLException execEx2 = new SQLException("executeBatch failed 2");
+        final AssertionError clearError = new AssertionError("clearBatch error");
+        when(stmt2.executeBatch()).thenThrow(execEx2);
+        doThrow(clearError).when(stmt2).clearBatch();
+
+        final SQLException thrown2 = assertThrows(SQLException.class, () -> DataSourceUtil.executeBatch(stmt2));
+        assertSame(execEx2, thrown2);
+        assertEquals(1, thrown2.getSuppressed().length);
+        assertSame(clearError, thrown2.getSuppressed()[0]);
+
+        final Statement stmt3 = mock(Statement.class);
+        when(stmt3.executeBatch()).thenReturn(new int[] { 1 });
+        final IllegalStateException clearOnlyEx = new IllegalStateException("clearBatch only failure");
+        doThrow(clearOnlyEx).when(stmt3).clearBatch();
+
+        final IllegalStateException thrown3 = assertThrows(IllegalStateException.class, () -> DataSourceUtil.executeBatch(stmt3));
+        assertSame(clearOnlyEx, thrown3);
+    }
+
+    @Test
+    public void testReleaseConnectionSpringDelegationErrorPropagationAndLinkageFallback() throws Exception {
+        final javax.sql.DataSource ds = mock(javax.sql.DataSource.class);
+
+        // 1. Non-transactional connection is closed via DataSourceUtils.doReleaseConnection.
+        final Connection nonTxConn = mock(Connection.class);
+        DataSourceUtil.releaseConnection(nonTxConn, ds);
+        verify(nonTxConn).close();
+
+        // 2. Transaction-bound connection stays open.
+        final Connection txConn = mock(Connection.class);
+        org.springframework.transaction.support.TransactionSynchronizationManager.bindResource(ds,
+                new org.springframework.jdbc.datasource.ConnectionHolder(txConn));
+        try {
+            DataSourceUtil.releaseConnection(txConn, ds);
+            org.mockito.Mockito.verify(txConn, org.mockito.Mockito.never()).close();
+        } finally {
+            org.springframework.transaction.support.TransactionSynchronizationManager.unbindResource(ds);
+        }
+
+        // 3. SQLException on close is swallowed; non-linkage Error propagates instead of being swallowed at DEBUG.
+        final Connection sqlExConn = mock(Connection.class);
+        doThrow(new SQLException("close sql failure")).when(sqlExConn).close();
+        assertDoesNotThrow(() -> DataSourceUtil.releaseConnection(sqlExConn, ds));
+
+        final Connection errorConn = mock(Connection.class);
+        final AssertionError closeErr = new AssertionError("fatal close error");
+        doThrow(closeErr).when(errorConn).close();
+        assertSame(closeErr, assertThrows(AssertionError.class, () -> DataSourceUtil.releaseConnection(errorConn, ds)));
+
+        // 4. LinkageError during Spring delegation flips isInSpring to false and still closes the connection via closeQuietly.
+        final java.lang.reflect.Field isInSpringField = DataSourceUtil.class.getDeclaredField("isInSpring");
+        isInSpringField.setAccessible(true);
+        final boolean originalIsInSpring = (boolean) isInSpringField.get(null);
+        try {
+            final org.springframework.jdbc.datasource.SmartDataSource brokenSmartDs = (org.springframework.jdbc.datasource.SmartDataSource) Proxy
+                    .newProxyInstance(DataSourceUtilTest.class.getClassLoader(), new Class<?>[] { org.springframework.jdbc.datasource.SmartDataSource.class },
+                            (proxy, method, args) -> {
+                                if ("shouldClose".equals(method.getName())) {
+                                    throw new LinkageError("simulated missing spring-tx linkage");
+                                }
+                                throw new UnsupportedOperationException(method.getName());
+                            });
+            final Connection fallbackConn = mock(Connection.class);
+            DataSourceUtil.releaseConnection(fallbackConn, brokenSmartDs);
+            verify(fallbackConn).close();
+            org.junit.jupiter.api.Assertions.assertFalse((boolean) isInSpringField.get(null));
+        } finally {
+            isInSpringField.set(null, originalIsInSpring);
+        }
+    }
 }

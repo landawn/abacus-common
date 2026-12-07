@@ -203,4 +203,107 @@ public class LoggerInitializationTest extends TestBase {
             }
         }
     }
+
+    @Test
+    public void reentrantGetLoggerDuringInitializationBannerDoesNotRecurseOrDuplicate() throws Exception {
+        synchronized (LoggerFactory.class) {
+            final Field type = field("logType");
+            final Field initialized = field("initialized");
+            final int oldType = type.getInt(null);
+            final boolean oldInitialized = initialized.getBoolean(null);
+            final java.util.logging.Logger diagnostic = java.util.logging.Logger.getLogger(LoggerFactory.class.getName());
+            final Level oldLevel = diagnostic.getLevel();
+            final AtomicInteger bannerCount = new AtomicInteger();
+            final String name = "review.reentrant.primary." + System.nanoTime();
+            final String helperName = "review.reentrant.helper." + System.nanoTime();
+            final Logger[] observed = new Logger[2];
+            final Handler handler = new Handler() {
+                @Override
+                public void publish(final LogRecord record) {
+                    bannerCount.incrementAndGet();
+                    observed[0] = LoggerFactory.getLogger(name);
+                    observed[1] = LoggerFactory.getLogger(helperName);
+                }
+
+                @Override
+                public void flush() {
+                }
+
+                @Override
+                public void close() {
+                }
+            };
+            try {
+                type.setInt(null, 2);
+                initialized.setBoolean(null, false);
+                diagnostic.setLevel(Level.ALL);
+                diagnostic.addHandler(handler);
+
+                final Logger primary = assertDoesNotThrow(() -> LoggerFactory.getLogger(name));
+                assertEquals(1, bannerCount.get());
+                assertSame(primary, observed[0]);
+                assertSame(primary, LoggerFactory.getLogger(name));
+                assertSame(observed[1], LoggerFactory.getLogger(helperName));
+            } finally {
+                diagnostic.removeHandler(handler);
+                diagnostic.setLevel(oldLevel);
+                type.setInt(null, oldType);
+                initialized.setBoolean(null, oldInitialized);
+                final Map<?, ?> map = (Map<?, ?>) field("namedLoggers").get(null);
+                map.remove(name);
+                map.remove(helperName);
+            }
+        }
+    }
+
+    @Test
+    public void reentrantGetLoggerDuringFailedCandidateBannerIsDiscardedBeforeFallback() throws Exception {
+        synchronized (LoggerFactory.class) {
+            final Field type = field("logType");
+            final Field initialized = field("initialized");
+            final int oldType = type.getInt(null);
+            final boolean oldInitialized = initialized.getBoolean(null);
+            final java.util.logging.Logger diagnostic = java.util.logging.Logger.getLogger(LoggerFactory.class.getName());
+            final Level oldLevel = diagnostic.getLevel();
+            final AtomicInteger calls = new AtomicInteger();
+            final String name = "review.reentrant.fail.primary." + System.nanoTime();
+            final String helperName = "review.reentrant.fail.helper." + System.nanoTime();
+            final Handler handler = new Handler() {
+                @Override
+                public void publish(final LogRecord record) {
+                    if (calls.getAndIncrement() == 0) {
+                        LoggerFactory.getLogger(helperName);
+                        throw new IllegalStateException("candidate banner failed after reentrant lookup");
+                    }
+                }
+
+                @Override
+                public void flush() {
+                }
+
+                @Override
+                public void close() {
+                }
+            };
+            try {
+                type.setInt(null, 2);
+                initialized.setBoolean(null, false);
+                diagnostic.setLevel(Level.ALL);
+                diagnostic.addHandler(handler);
+
+                final Logger primary = LoggerFactory.getLogger(name);
+                assertInstanceOf(JdkLogger.class, primary);
+                final Logger helper = LoggerFactory.getLogger(helperName);
+                assertInstanceOf(JdkLogger.class, helper);
+            } finally {
+                diagnostic.removeHandler(handler);
+                diagnostic.setLevel(oldLevel);
+                type.setInt(null, oldType);
+                initialized.setBoolean(null, oldInitialized);
+                final Map<?, ?> map = (Map<?, ?>) field("namedLoggers").get(null);
+                map.remove(name);
+                map.remove(helperName);
+            }
+        }
+    }
 }

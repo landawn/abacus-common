@@ -1,4 +1,4 @@
-/**
+/*
  * Copyright (c) 2004-2011 QOS.ch
  * All rights reserved.
  *
@@ -31,7 +31,7 @@ import java.util.function.Supplier;
  *
  * <p>This interface is inspired by SLF4J but provides additional features such as:</p>
  * <ul>
- *   <li>Support for multiple parameter substitution (up to 7 parameters)</li>
+ *   <li>Support for multiple parameter substitution (fixed-arity overloads up to 7 parameters, or up to 3 with a leading {@code Throwable})</li>
  *   <li>{@link Supplier}-based lazy evaluation for expensive message construction</li>
  *   <li>Consistent method signatures across all log levels</li>
  *   <li>Both ({@code Throwable}, {@code String}) and ({@code String}, {@code Throwable}) parameter orders</li>
@@ -48,7 +48,8 @@ import java.util.function.Supplier;
  *
  * <p><b>Message formatting contract:</b> Methods that accept a {@code template} and arguments
  * substitute each {@code {}} (SLF4J style) or {@code %s} (printf style) placeholder in the template
- * with the corresponding argument, in order. The two styles cannot be mixed within the same template.
+ * with the corresponding argument, in order. The two styles cannot be mixed within the same template
+ * (if {@code {}} appears anywhere in the template, {@code {}} is used and {@code %s} is treated as literal text).
  * If there are more arguments than placeholders, the extra arguments are appended to the formatted
  * message in square brackets; if there are fewer, the unmatched placeholders are left in the output
  * verbatim. Placeholders are matched literally: {@code %s} is the only recognised printf conversion
@@ -61,10 +62,13 @@ import java.util.function.Supplier;
  * {@link ThreadDeath} and {@link VirtualMachineError}s other than {@code StackOverflowError}, which
  * propagate unchanged. Concrete formatting is performed by {@link AbstractLogger}.</p>
  *
- * <p><b>Overload capture of {@code xxx(String, Throwable)}:</b> a call such as
+ * <p><b>Overload capture of {@code xxx(String, Throwable)} and {@code Object[]} arrays:</b> a call such as
  * {@code logger.error("Failed {}", ex)} whose single argument is a {@code Throwable} binds to the more
  * specific {@code xxx(String, Throwable)} overload, so the stack trace <i>is</i> logged but the template
- * is emitted untouched, with its {@code {}} left literal.</p>
+ * is emitted untouched, with its {@code {}} left literal. Likewise, passing a single {@code Object[]}
+ * (such as {@code String[]}) as {@code logger.info("Items: {}", stringArray)} binds to the varargs
+ * {@code xxx(String, Object...)} overload and unpacks its elements; cast to {@code (Object) stringArray}
+ * to format the array as a single argument.</p>
  *
  * <p><b>Trailing {@code Throwable} caveat (differs from SLF4J):</b> unlike SLF4J, a {@code Throwable}
  * passed as the last argument to the plain {@code xxx(String, Object...)} family is <b>not</b>

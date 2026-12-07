@@ -15,12 +15,19 @@
 /**
  * Functional interfaces used throughout Abacus collections, utilities, and streams.
  *
- * <p>Object-arity types with JDK counterparts ({@link Consumer}, {@link Function}, {@link Predicate},
+ * <p>Types with JDK counterparts ({@link Consumer}, {@link Function}, {@link Predicate},
  * {@link Supplier}, {@link BiConsumer}, {@link BiFunction}, {@link BiPredicate}, {@link UnaryOperator},
- * {@link BinaryOperator}, and the {@code java.util.function} primitive specializations for
- * {@code int}/{@code long}/{@code double}, plus {@link BooleanSupplier}) extend those JDK interfaces and also extend the matching
- * {@link com.landawn.abacus.util.Throwables} nested type with {@code RuntimeException}. They can be
- * used anywhere the JDK type is required. Additional arities and primitives have no JDK counterpart.</p>
+ * {@link BinaryOperator}, the {@code java.util.function} primitive specializations for
+ * {@code int}/{@code long}/{@code double}, {@link BooleanSupplier},
+ * {@link com.landawn.abacus.util.function.Callable}, and {@link com.landawn.abacus.util.function.Runnable})
+ * extend those JDK interfaces and also extend the matching {@link com.landawn.abacus.util.Throwables}
+ * nested type with {@code RuntimeException}; {@link IntMapMultiConsumer}, {@link LongMapMultiConsumer},
+ * and {@link DoubleMapMultiConsumer} likewise extend their {@code java.util.stream} counterparts
+ * ({@link java.util.stream.IntStream.IntMapMultiConsumer},
+ * {@link java.util.stream.LongStream.LongMapMultiConsumer}, and
+ * {@link java.util.stream.DoubleStream.DoubleMapMultiConsumer}) without a {@code Throwables} counterpart.
+ * All of these can be used anywhere the corresponding JDK type is required. Additional arities and
+ * primitives have no JDK counterpart.</p>
  *
  * <h2>What this package adds</h2>
  * <ul>
@@ -33,7 +40,8 @@
  *       {@link BiIntObjPredicate}, and {@code ToXxx} conversions ({@link ToBooleanFunction},
  *       {@link ToByteFunction}, {@link ToCharFunction}, {@link ToFloatFunction}, {@link ToShortFunction}).</li>
  *   <li>{@link com.landawn.abacus.util.function.Callable} and
- *       {@link com.landawn.abacus.util.function.Runnable} that extend the matching {@code Throwables} types.</li>
+ *       {@link com.landawn.abacus.util.function.Runnable} extending {@link java.util.concurrent.Callable} /
+ *       {@link java.lang.Runnable} and the matching {@code Throwables} types.</li>
  * </ul>
  *
  * <p>Apart from a few constants declared on the interfaces themselves (for example

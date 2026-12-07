@@ -1,12 +1,18 @@
 package com.landawn.abacus.util;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.util.AbstractCollection;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -23,6 +29,9 @@ import java.util.NoSuchElementException;
 import java.util.RandomAccess;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
 
@@ -1553,9 +1562,28 @@ public class IterablesTest extends IterablesTestSupport {
         thirteen.add(12);
         assertEquals(Integer.MAX_VALUE, Iterables.permutations(thirteen).size(), "13! saturates - documented");
 
-        // stream().count() short-circuits on the SIZED spliterator, so it reports the saturated size
-        // rather than the true 6227020800 - documented on the method.
-        assertEquals(Integer.MAX_VALUE, Iterables.permutations(thirteen).stream().count());
+        assertEquals(6227020800L, Iterables.permutations(thirteen).stream().count());
+        assertEquals(6227020800L, Iterables.orderedPermutations(thirteen).parallelStream().count());
+    }
+
+    @Test
+    public void testPermutationSpliteratorsUseExactLongCardinality() {
+        for (List<Integer> input : List.of(List.<Integer> of(), List.of(7))) {
+            assertEquals(1, Iterables.permutations(input).spliterator().getExactSizeIfKnown());
+            assertEquals(1, Iterables.orderedPermutations(input).spliterator().getExactSizeIfKnown());
+        }
+
+        final List<Integer> duplicates = new ArrayList<>(Collections.nCopies(20, 1));
+        duplicates.addAll(Collections.nCopies(20, 2));
+        assertEquals(137846528820L, Iterables.orderedPermutations(duplicates).stream().count()); // 40 choose 20
+        assertEquals(1, Iterables.orderedPermutations(duplicates, (a, b) -> 0).stream().count());
+
+        final List<Integer> distinct = java.util.stream.IntStream.range(0, 21).boxed().toList();
+        for (Collection<List<Integer>> permutations : List.of(Iterables.permutations(distinct), Iterables.orderedPermutations(distinct))) {
+            assertEquals(Integer.MAX_VALUE, permutations.size());
+            assertEquals(-1, permutations.spliterator().getExactSizeIfKnown());
+            assertEquals(2, permutations.stream().limit(2).count());
+        }
     }
 
     @Test
@@ -2357,5 +2385,612 @@ public class IterablesTest extends IterablesTestSupport {
             input.add(i);
         }
         assertEquals(Integer.MAX_VALUE, Iterables.orderedPermutations(input).size());
+    }
+
+    @Test
+    public void testSliceToArrayTyped_shrinkingLiveBackingTrimsOrFillsCallerArray() {
+        // Backing collection reports 4 elements on size() (slice [1, 4) => initial size 3),
+        // then shrinks before iterator() drains it.
+        final List<String> shrunkOneElement = Collections.singletonList("b");
+        final Collection<String> shrinksToOne = new AbstractCollection<>() {
+            private boolean shrunk = false;
+
+            @Override
+            public int size() {
+                return shrunk ? 2 : 4;
+            }
+
+            @Override
+            public Iterator<String> iterator() {
+                shrunk = true;
+                return Arrays.asList("a", "b").iterator();
+            }
+        };
+
+        final Iterables.Slice<String> slice1 = new Iterables.Slice<>(shrinksToOne, 1, 4);
+        final String[] trimmed = slice1.toArray(new String[0]);
+        assertArrayEquals(shrunkOneElement.toArray(new String[0]), trimmed);
+
+        // Reset: caller passes array of length 2 while initial slice size is 3, then backing shrinks to 1 yielded element.
+        final Collection<String> shrinksToFitCaller = new AbstractCollection<>() {
+            private boolean shrunk = false;
+
+            @Override
+            public int size() {
+                return shrunk ? 2 : 4;
+            }
+
+            @Override
+            public Iterator<String> iterator() {
+                shrunk = true;
+                return Arrays.asList("a", "b").iterator();
+            }
+        };
+        final Iterables.Slice<String> slice2 = new Iterables.Slice<>(shrinksToFitCaller, 1, 4);
+        final String[] caller = { "stale0", "stale1" };
+        final String[] res2 = slice2.toArray(caller);
+        assertSame(caller, res2);
+        assertEquals("b", caller[0]);
+        assertNull(caller[1]);
+
+        // Shrinks to 0 yielded elements with a 2-element caller array: caller[0] becomes null, caller[1] is untouched,
+        // and stale elements never leak into a newly allocated array.
+        final Collection<String> shrinksToZero = new AbstractCollection<>() {
+            private boolean shrunk = false;
+
+            @Override
+            public int size() {
+                return shrunk ? 0 : 4;
+            }
+
+            @Override
+            public Iterator<String> iterator() {
+                shrunk = true;
+                return Collections.emptyIterator();
+            }
+        };
+        final Iterables.Slice<String> slice3 = new Iterables.Slice<>(shrinksToZero, 1, 4);
+        final String[] callerZero = { "stale0", "stale1" };
+        final String[] res3 = slice3.toArray(callerZero);
+        assertSame(callerZero, res3);
+        assertNull(callerZero[0]);
+        assertEquals("stale1", callerZero[1]);
+
+        // Object[].class fast-path when initial size > 0 and shrinks to 2 elements.
+        final Collection<String> shrinksToTwo = new AbstractCollection<>() {
+            private boolean shrunk = false;
+
+            @Override
+            public int size() {
+                return shrunk ? 3 : 4;
+            }
+
+            @Override
+            public Iterator<String> iterator() {
+                shrunk = true;
+                return Arrays.asList("a", "b", "c").iterator();
+            }
+        };
+        final Iterables.Slice<String> slice4 = new Iterables.Slice<>(shrinksToTwo, 1, 4);
+        final Object[] objRes = slice4.toArray(new Object[0]);
+        assertSame(Object[].class, objRes.getClass());
+        assertArrayEquals(new Object[] { "b", "c" }, objRes);
+
+        assertThrows(NullPointerException.class, () -> slice4.toArray((String[]) null));
+    }
+
+    @Test
+    public void testSliceCollectionConstructor_validatesBoundsForNonListAndNull() {
+        final Set<String> set = new LinkedHashSet<>(Arrays.asList("a", "b", "c"));
+
+        assertThrows(IndexOutOfBoundsException.class, () -> new Iterables.Slice<>(set, -1, 2));
+        assertThrows(IndexOutOfBoundsException.class, () -> new Iterables.Slice<>(set, 0, 4));
+        assertThrows(IllegalArgumentException.class, () -> new Iterables.Slice<>(set, 2, 1));
+
+        final Iterables.Slice<String> validSlice = new Iterables.Slice<>(set, 1, 3);
+        assertEquals(2, validSlice.size());
+        assertEquals(Arrays.asList("b", "c"), new ArrayList<>(validSlice));
+
+        // Null collection is treated as size 0.
+        final Iterables.Slice<String> nullEmpty = new Iterables.Slice<>((Collection<String>) null, 0, 0);
+        assertTrue(nullEmpty.isEmpty());
+        assertEquals(0, nullEmpty.size());
+        assertFalse(nullEmpty.iterator().hasNext());
+
+        assertThrows(IndexOutOfBoundsException.class, () -> new Iterables.Slice<>((Collection<String>) null, 0, 1));
+        assertThrows(IndexOutOfBoundsException.class, () -> new Iterables.Slice<>((Collection<String>) null, -1, 0));
+        assertThrows(IllegalArgumentException.class, () -> new Iterables.Slice<>((Collection<String>) null, 1, 0));
+    }
+
+    @Test
+    public void testSliceIterator_enforcesUpperBoundOnGrowingBackingWithoutCallingSize() {
+        // Non-List backing growing past toIndex for both [0, 2) and [1, 3).
+        final ConcurrentLinkedQueue<String> queue = new ConcurrentLinkedQueue<>(Arrays.asList("a", "b", "c"));
+        final Iterables.Slice<String> prefixSlice = new Iterables.Slice<>(queue, 0, 2);
+        final Iterables.Slice<String> tailSlice = new Iterables.Slice<>(queue, 1, 3);
+
+        queue.add("d");
+        queue.add("e");
+
+        assertEquals(Arrays.asList("a", "b"), new ArrayList<>(prefixSlice));
+        assertEquals(2, prefixSlice.size());
+        assertEquals(Arrays.asList("b", "c"), new ArrayList<>(tailSlice));
+        assertEquals(2, tailSlice.size());
+
+        // Full-range List-backed slice [0, size) where the backing ArrayList grows afterwards.
+        final List<String> growingList = new ArrayList<>(Arrays.asList("x", "y"));
+        final Iterables.Slice<String> fullListSlice = new Iterables.Slice<>(growingList, 0, growingList.size());
+        growingList.add("z");
+        assertEquals(2, fullListSlice.size());
+        assertEquals(Arrays.asList("x", "y"), new ArrayList<>(fullListSlice));
+
+        // Verify Slice.iterator() makes zero size() calls on the backing collection.
+        final List<Integer> items = Arrays.asList(10, 20, 30, 40);
+        final AtomicInteger sizeCalls = new AtomicInteger();
+        final Collection<Integer> counted = new AbstractCollection<>() {
+            @Override
+            public Iterator<Integer> iterator() {
+                return items.iterator();
+            }
+
+            @Override
+            public int size() {
+                sizeCalls.incrementAndGet();
+                return items.size();
+            }
+        };
+
+        final Iterables.Slice<Integer> countedSlice = new Iterables.Slice<>(counted, 1, 3);
+        sizeCalls.set(0);
+        final List<Integer> drained = new ArrayList<>();
+        countedSlice.iterator().forEachRemaining(drained::add);
+        assertEquals(Arrays.asList(20, 30), drained);
+        assertEquals(0, sizeCalls.get());
+    }
+
+    @Test
+    public void testIterateNonEmpty_skipsIteratorOnEmptyCollectionAndRejectsExhaustedConcurrentCollection() {
+        final Collection<String> emptyNeverIterated = new AbstractCollection<>() {
+            @Override
+            public boolean isEmpty() {
+                return true;
+            }
+
+            @Override
+            public Iterator<String> iterator() {
+                throw new AssertionError("iterator() should not be called when isEmpty() is true");
+            }
+
+            @Override
+            public int size() {
+                return 0;
+            }
+        };
+        assertThrows(IllegalArgumentException.class, () -> Iterables.iterateNonEmpty(emptyNeverIterated, "c"));
+
+        // Simulates a concurrent collection that reports non-empty on isEmpty() right as its iterator is exhausted.
+        final Collection<String> shrunkAfterCheck = new AbstractCollection<>() {
+            @Override
+            public boolean isEmpty() {
+                return false;
+            }
+
+            @Override
+            public Iterator<String> iterator() {
+                return Collections.emptyIterator();
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+        };
+        assertThrows(IllegalArgumentException.class, () -> Iterables.iterateNonEmpty(shrunkAfterCheck, "c"));
+
+        // SetView works for both empty and non-empty cases.
+        final Set<Integer> s1 = new LinkedHashSet<>(Arrays.asList(1, 2));
+        final Set<Integer> s2 = new LinkedHashSet<>(Arrays.asList(2, 3));
+        final Set<Integer> s3 = new LinkedHashSet<>(Arrays.asList(9));
+        assertEquals(Arrays.asList(2), CommonUtil.toList(Iterables.iterateNonEmpty(Iterables.intersection(s1, s2), "c")));
+        assertThrows(IllegalArgumentException.class, () -> Iterables.iterateNonEmpty(Iterables.intersection(s1, s3), "c"));
+    }
+
+    @Test
+    public void testMinByAndMaxBy_arrayAndRandomAccessFastPaths() {
+        // Single-element array and RandomAccess list must not invoke keyExtractor.
+        final String[] singleArr = { "only" };
+        final List<String> singleList = Collections.singletonList("only");
+        assertEquals(Nullable.of("only"), Iterables.minBy(singleArr, s -> {
+            throw new AssertionError("should not extract key for single element");
+        }));
+        assertEquals(Nullable.of("only"), Iterables.maxBy(singleArr, s -> {
+            throw new AssertionError("should not extract key for single element");
+        }));
+        assertEquals(Nullable.of("only"), Iterables.minBy(singleList, s -> {
+            throw new AssertionError("should not extract key for single element");
+        }));
+        assertEquals(Nullable.of("only"), Iterables.maxBy(singleList, s -> {
+            throw new AssertionError("should not extract key for single element");
+        }));
+
+        // Verify extraction order ([1], [0], [2], [3]), at-most-once invocation, null key ordering, and tie-breaking.
+        final String[] arr = { "pear", null, "fig", "plum" };
+        final List<String> seenArr = new ArrayList<>();
+        final Nullable<String> minArr = Iterables.minBy(arr, s -> {
+            seenArr.add(s);
+            return s == null ? null : s.length();
+        });
+        assertEquals(Nullable.of("fig"), minArr);
+        assertEquals(Arrays.asList(null, "pear", "fig", "plum"), seenArr);
+
+        final List<String> list = new ArrayList<>(Arrays.asList("pear", null, "kiwi", "fig"));
+        final List<String> seenList = new ArrayList<>();
+        final Nullable<String> maxList = Iterables.maxBy(list, s -> {
+            seenList.add(s);
+            return s == null ? null : s.length();
+        });
+        assertEquals(Nullable.of("pear"), maxList, "first encountered among equal max keys wins");
+        assertEquals(Arrays.asList(null, "pear", "kiwi", "fig"), seenList);
+    }
+
+    @Test
+    public void testAggregations_randomAccessEmptySetViewAndSingleUseIterables() {
+        final Collection<Integer> emptyNoIter = new AbstractCollection<>() {
+            @Override
+            public boolean isEmpty() {
+                return true;
+            }
+
+            @Override
+            public Iterator<Integer> iterator() {
+                throw new AssertionError("iterator() should not be allocated on empty Collection");
+            }
+
+            @Override
+            public int size() {
+                return 0;
+            }
+        };
+
+        assertTrue(Iterables.min(emptyNoIter).isEmpty());
+        assertTrue(Iterables.max(emptyNoIter).isEmpty());
+        assertTrue(Iterables.minBy(emptyNoIter, x -> x).isEmpty());
+        assertTrue(Iterables.maxBy(emptyNoIter, x -> x).isEmpty());
+        assertFalse(Iterables.minInt(emptyNoIter, Integer::intValue).isPresent());
+        assertFalse(Iterables.maxInt(emptyNoIter, Integer::intValue).isPresent());
+        assertFalse(Iterables.minLong(emptyNoIter, Integer::longValue).isPresent());
+        assertFalse(Iterables.maxLong(emptyNoIter, Integer::longValue).isPresent());
+        assertFalse(Iterables.minDouble(emptyNoIter, Integer::doubleValue).isPresent());
+        assertFalse(Iterables.maxDouble(emptyNoIter, Integer::doubleValue).isPresent());
+        assertFalse(Iterables.minMax(emptyNoIter).isPresent());
+        assertFalse(Iterables.sumInt(emptyNoIter).isPresent());
+        assertFalse(Iterables.sumIntToLong(emptyNoIter).isPresent());
+        assertFalse(Iterables.sumLong(emptyNoIter).isPresent());
+        assertFalse(Iterables.sumDouble(emptyNoIter).isPresent());
+        assertFalse(Iterables.sumBigInteger(emptyNoIter, x -> BigInteger.valueOf(x)).isPresent());
+        assertFalse(Iterables.sumBigDecimal(emptyNoIter, BigDecimal::valueOf).isPresent());
+        assertFalse(Iterables.averageInt(emptyNoIter).isPresent());
+        assertFalse(Iterables.averageLong(emptyNoIter).isPresent());
+        assertFalse(Iterables.averageDouble(emptyNoIter).isPresent());
+        assertFalse(Iterables.averageBigInteger(emptyNoIter, x -> BigInteger.valueOf(x)).isPresent());
+        assertFalse(Iterables.averageBigDecimal(emptyNoIter, BigDecimal::valueOf).isPresent());
+
+        // RandomAccess List overflow-free averageInt & aggregations parity with LinkedList and single-use Iterable.
+        final List<Integer> maxInts = new ArrayList<>(Arrays.asList(Integer.MAX_VALUE, Integer.MAX_VALUE));
+        assertEquals((double) Integer.MAX_VALUE, Iterables.averageInt(maxInts).getAsDouble());
+        final List<Integer> minInts = new ArrayList<>(Arrays.asList(Integer.MIN_VALUE, Integer.MIN_VALUE));
+        assertEquals((double) Integer.MIN_VALUE, Iterables.averageInt(minInts).getAsDouble());
+
+        final List<Integer> ra = new ArrayList<>(Arrays.asList(4, 1, 3, 2));
+        final List<Integer> seq = new LinkedList<>(ra);
+        assertEquals(Iterables.minInt(seq, x -> x), Iterables.minInt(ra, x -> x));
+        assertEquals(Iterables.maxInt(seq, x -> x), Iterables.maxInt(ra, x -> x));
+        assertEquals(Iterables.minLong(seq, Integer::longValue), Iterables.minLong(ra, Integer::longValue));
+        assertEquals(Iterables.maxLong(seq, Integer::longValue), Iterables.maxLong(ra, Integer::longValue));
+        assertEquals(Iterables.minDouble(seq, Integer::doubleValue), Iterables.minDouble(ra, Integer::doubleValue));
+        assertEquals(Iterables.maxDouble(seq, Integer::doubleValue), Iterables.maxDouble(ra, Integer::doubleValue));
+        assertEquals(Iterables.sumInt(seq), Iterables.sumInt(ra));
+        assertEquals(Iterables.sumIntToLong(seq), Iterables.sumIntToLong(ra));
+        assertEquals(Iterables.sumLong(seq), Iterables.sumLong(ra));
+        assertEquals(Iterables.sumDouble(seq), Iterables.sumDouble(ra));
+        assertEquals(Iterables.sumBigInteger(seq, x -> BigInteger.valueOf(x)), Iterables.sumBigInteger(ra, x -> BigInteger.valueOf(x)));
+        assertEquals(Iterables.sumBigDecimal(seq, BigDecimal::valueOf), Iterables.sumBigDecimal(ra, BigDecimal::valueOf));
+        assertEquals(Iterables.averageInt(seq), Iterables.averageInt(ra));
+        assertEquals(Iterables.averageLong(seq), Iterables.averageLong(ra));
+        assertEquals(Iterables.averageDouble(seq), Iterables.averageDouble(ra));
+
+        // SetView and single-use Iterable support on averageDouble and min/max/sum.
+        final Iterables.SetView<Integer> view = Iterables.intersection(new LinkedHashSet<>(ra), new LinkedHashSet<>(Arrays.asList(2, 4, 9)));
+        assertEquals(OptionalDouble.of(3.0), Iterables.averageDouble(view));
+        assertEquals(OptionalInt.of(6), Iterables.sumInt(view));
+
+        final AtomicBoolean consumed = new AtomicBoolean(false);
+        final Iterable<Integer> singleUse = () -> {
+            if (!consumed.compareAndSet(false, true)) {
+                throw new IllegalStateException("single-use Iterable traversed twice");
+            }
+            return ra.iterator();
+        };
+        assertEquals(OptionalDouble.of(2.5), Iterables.averageDouble(singleUse, Integer::doubleValue));
+    }
+
+    // Bug fix: min/max(Iterable, Comparator), minBy/maxBy, min/maxInt/Long/Double, sumInt/IntToLong/Long/Double/
+    // BigInteger/BigDecimal and averageInt/Long/Double(Iterable, ..) read by index only the lists
+    // InternalUtil.isIndexReadable allows; every other list is iterated, as in r141. Read by index, a
+    // CopyOnWriteArrayList (or a wrapper around one) shrunk during the call - here by the callback, standing in for
+    // another thread - threw ArrayIndexOutOfBoundsException instead of returning the result for the iterator's
+    // snapshot.
+    @Test
+    public void testMinMaxSumAverage_copyOnWriteArrayListShrunkDuringCallUsesIteratorSnapshot() {
+        for (final boolean wrapped : new boolean[] { false, true }) {
+            final List<Integer> cow = new java.util.concurrent.CopyOnWriteArrayList<>();
+            final List<Integer> list = wrapped ? Collections.synchronizedList(cow) : cow;
+
+            // (Re)fills the list; the last element is both the minimum and the one that gets removed.
+            final Runnable refill = () -> {
+                cow.clear();
+                cow.addAll(Arrays.asList(5, 3, 9, 7, 1));
+            };
+
+            // Removes the last element once, the first time a callback runs.
+            final java.util.function.IntUnaryOperator shrinking = v -> {
+                if (cow.size() == 5) {
+                    cow.remove(4);
+                }
+
+                return v;
+            };
+
+            refill.run();
+            assertEquals(Nullable.of(1), Iterables.min(list, (a, b) -> Integer.compare(shrinking.applyAsInt(a), b)));
+            assertEquals(4, cow.size());
+
+            refill.run();
+            assertEquals(Nullable.of(9), Iterables.max(list, (a, b) -> Integer.compare(shrinking.applyAsInt(a), b)));
+            assertEquals(4, cow.size());
+
+            refill.run();
+            assertEquals(Nullable.of(1), Iterables.minBy(list, e -> shrinking.applyAsInt(e)));
+            assertEquals(4, cow.size());
+
+            refill.run();
+            assertEquals(Nullable.of(9), Iterables.maxBy(list, e -> shrinking.applyAsInt(e)));
+
+            refill.run();
+            assertEquals(OptionalInt.of(1), Iterables.minInt(list, e -> shrinking.applyAsInt(e)));
+            assertEquals(4, cow.size());
+
+            refill.run();
+            assertEquals(OptionalLong.of(1), Iterables.minLong(list, e -> shrinking.applyAsInt(e)));
+
+            refill.run();
+            assertEquals(OptionalDouble.of(1), Iterables.minDouble(list, e -> shrinking.applyAsInt(e)));
+
+            refill.run();
+            assertEquals(OptionalInt.of(9), Iterables.maxInt(list, e -> shrinking.applyAsInt(e)));
+
+            refill.run();
+            assertEquals(OptionalLong.of(9), Iterables.maxLong(list, e -> shrinking.applyAsInt(e)));
+
+            refill.run();
+            assertEquals(OptionalDouble.of(9), Iterables.maxDouble(list, e -> shrinking.applyAsInt(e)));
+
+            refill.run();
+            assertEquals(OptionalInt.of(25), Iterables.sumInt(list, e -> shrinking.applyAsInt(e)));
+            assertEquals(4, cow.size());
+
+            refill.run();
+            assertEquals(OptionalLong.of(25), Iterables.sumIntToLong(list, e -> shrinking.applyAsInt(e)));
+
+            refill.run();
+            assertEquals(OptionalLong.of(25), Iterables.sumLong(list, e -> shrinking.applyAsInt(e)));
+            assertEquals(4, cow.size());
+
+            refill.run();
+            assertEquals(OptionalDouble.of(25), Iterables.sumDouble(list, e -> shrinking.applyAsInt(e)));
+            assertEquals(4, cow.size());
+
+            refill.run();
+            assertEquals(BigInteger.valueOf(25), Iterables.sumBigInteger(list, e -> BigInteger.valueOf(shrinking.applyAsInt(e))).get());
+
+            refill.run();
+            assertEquals(BigDecimal.valueOf(25), Iterables.sumBigDecimal(list, e -> BigDecimal.valueOf(shrinking.applyAsInt(e))).get());
+            assertEquals(4, cow.size());
+
+            refill.run();
+            assertEquals(OptionalDouble.of(5), Iterables.averageInt(list, e -> shrinking.applyAsInt(e)));
+            assertEquals(4, cow.size());
+
+            refill.run();
+            assertEquals(OptionalDouble.of(5), Iterables.averageLong(list, e -> shrinking.applyAsInt(e)));
+
+            refill.run();
+            assertEquals(OptionalDouble.of(5), Iterables.averageDouble(list, e -> shrinking.applyAsInt(e)));
+            assertEquals(4, cow.size());
+        }
+    }
+
+    // The lists on the allow-list (exact ArrayList, Arrays.asList, List.of) and an ArrayList subclass, which is
+    // iterated, all give the same results.
+    @Test
+    public void testMinMaxSumAverage_indexReadableListsAndArrayListSubclassAgree() {
+        final List<Integer> values = Arrays.asList(5, 3, 9, 7, 1);
+        final AtomicInteger iteratorCalls = new AtomicInteger();
+        final List<Integer> subclass = new ArrayList<>(values) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public Iterator<Integer> iterator() {
+                iteratorCalls.incrementAndGet();
+                return super.iterator();
+            }
+        };
+
+        for (final List<Integer> list : Arrays.asList(values, new ArrayList<>(values), List.of(5, 3, 9, 7, 1), subclass)) {
+            assertEquals(Nullable.of(1), Iterables.min(list, Comparator.naturalOrder()));
+            assertEquals(Nullable.of(9), Iterables.max(list, Comparator.naturalOrder()));
+            assertEquals(Nullable.of(1), Iterables.minBy(list, e -> e));
+            assertEquals(Nullable.of(9), Iterables.maxBy(list, e -> e));
+            assertEquals(OptionalInt.of(1), Iterables.minInt(list, e -> e));
+            assertEquals(OptionalLong.of(9), Iterables.maxLong(list, e -> e));
+            assertEquals(OptionalInt.of(25), Iterables.sumInt(list, e -> e));
+            assertEquals(OptionalLong.of(25), Iterables.sumLong(list, e -> e));
+            assertEquals(OptionalDouble.of(25), Iterables.sumDouble(list, e -> e));
+            assertEquals(OptionalDouble.of(5), Iterables.averageInt(list, e -> e));
+            assertEquals(OptionalDouble.of(5), Iterables.averageDouble(list, e -> e));
+        }
+
+        // The subclass's own iterator() was used for each of the 11 calls above.
+        assertEquals(11, iteratorCalls.get());
+    }
+
+    @Test
+    public void testWave9Regression_negativeScaleBigDecimalCopyIntoCowSetViewExceptionAndPermutations() {
+        final java.math.BigDecimal hugeNegScale = new java.math.BigDecimal("1E+100000");
+        // Value only: like N.sumBigDecimal (and r148), the sum starts from BigDecimal.ZERO, so its scale is 0, not -100000.
+        assertEquals(0, new java.math.BigDecimal("2E+100000").compareTo(Iterables.sumBigDecimal(List.of(hugeNegScale, hugeNegScale)).orElseThrow()));
+        assertEquals(0, hugeNegScale.compareTo(Iterables.averageBigDecimal(List.of(hugeNegScale, hugeNegScale)).orElseThrow()));
+
+        final java.util.LinkedList<Integer> src = new java.util.LinkedList<>(List.of(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11));
+        final java.util.concurrent.CopyOnWriteArrayList<Integer> dst = new java.util.concurrent.CopyOnWriteArrayList<>(Collections.nCopies(11, 0));
+        Iterables.copyInto(src, dst);
+        assertEquals(src, dst);
+
+        // SetView iterator must not cache an element if membership probe throws transiently.
+        final AtomicInteger probeCalls = new AtomicInteger();
+        final Set<String> flakySet = new java.util.AbstractSet<>() {
+            @Override
+            public boolean contains(final Object o) {
+                if (probeCalls.incrementAndGet() == 1) {
+                    throw new IllegalStateException("transient");
+                }
+                return "a".equals(o);
+            }
+
+            @Override
+            public Iterator<String> iterator() {
+                return List.of("a").iterator();
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+        };
+        final Iterator<String> diffIter = Iterables.difference(new LinkedHashSet<>(List.of("a", "b")), flakySet).iterator();
+        assertThrows(IllegalStateException.class, diffIter::hasNext);
+        assertTrue(diffIter.hasNext());
+        assertEquals("b", diffIter.next());
+        assertFalse(diffIter.hasNext());
+
+        // isPermutations must return false if second collection yields more elements than its reported size().
+        final List<String> lyingSize = new java.util.AbstractList<>() {
+            @Override
+            public String get(final int index) {
+                return index == 0 ? "a" : "b";
+            }
+
+            @Override
+            public Iterator<String> iterator() {
+                return List.of("a", "b").iterator();
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+        };
+        assertFalse(Iterables.permutations(List.of("a")).contains(lyingSize));
+    }
+
+    @Test
+    public void testSetViewDistinctWithIdentityEquality() {
+        final String a = new String("a");
+        final String otherA = new String("a");
+        final Set<String> both = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        both.add(a);
+        both.add(otherA);
+        final Set<String> empty = new IdentityHashSet<>();
+        for (Iterables.SetView<String> view : List.of(Iterables.union(both, empty), Iterables.intersection(both, both), Iterables.difference(both, empty),
+                Iterables.symmetricDifference(empty, both))) {
+            assertEquals(2, view.size());
+            assertEquals(1, view.stream().distinct().count());
+            assertEquals(1, Iterables.union(view, empty).parallelStream().distinct().count());
+        }
+
+        final Set<String> identityMembership = new IdentityHashSet<>(List.of(a));
+        final Iterables.SetView<String> one = Iterables.intersection(Set.of(a), identityMembership);
+        // The inner view yields unique elements, while contains() also consults its identity-based input.
+        assertFalse(one.contains(otherA));
+        assertEquals(1, Iterables.union(one, Set.of(otherA)).stream().distinct().count());
+    }
+
+    @Test
+    public void testSetViewSpliteratorUnsizedDistinctAndFillArrayListGrowth() {
+        final Iterables.SetView<Integer> unionView = Iterables.union(Set.of(1, 2), Set.of(2, 3));
+        final java.util.Spliterator<Integer> sp = unionView.spliterator();
+        assertTrue(sp.hasCharacteristics(java.util.Spliterator.DISTINCT));
+        assertFalse(sp.hasCharacteristics(java.util.Spliterator.SIZED));
+        assertFalse(sp.hasCharacteristics(java.util.Spliterator.SUBSIZED));
+
+        // Short-circuiting stream().findFirst() must not eagerly call size() (which would probe s2.contains(null) on TreeSet)
+        final Set<Integer> s1 = new LinkedHashSet<>(Arrays.asList(1, null));
+        final Set<Integer> s2 = new TreeSet<>(Arrays.asList(1));
+        assertEquals(java.util.Optional.of(1), Iterables.intersection(s1, s2).stream().findFirst());
+
+        // The spliterator is late-binding: a backing-set change between stream() and the terminal operation is seen,
+        // not reported as ConcurrentModificationException (the iterator is only created on first traversal).
+        final Set<Integer> backing = new HashSet<>(Arrays.asList(1, 2));
+        final java.util.stream.Stream<Integer> lateStream = Iterables.union(backing, Set.of(3)).stream();
+        final java.util.Spliterator<Integer> lateSpliterator = Iterables.union(backing, Set.of(3)).spliterator();
+        backing.add(4);
+        assertEquals(new HashSet<>(Arrays.asList(1, 2, 3, 4)), lateStream.collect(java.util.stream.Collectors.toSet()));
+        final List<Integer> lateItems = new ArrayList<>();
+        lateSpliterator.forEachRemaining(lateItems::add);
+        assertEquals(new HashSet<>(Arrays.asList(1, 2, 3, 4)), new HashSet<>(lateItems));
+        assertEquals(3, Iterables.difference(backing, Set.of(3)).stream().count());
+        assertThrows(NullPointerException.class, () -> Iterables.union(backing, Set.of(3)).spliterator().tryAdvance(null));
+
+        final ArrayList<String> padded = new ArrayList<>();
+        Iterables.fill(padded, 2, 5, () -> "x");
+        assertEquals(Arrays.asList(null, null, "x", "x", "x"), padded);
+
+        final ArrayList<String> extended = new ArrayList<>(Arrays.asList("a", "b"));
+        Iterables.fill(extended, 1, 5, () -> "y");
+        assertEquals(Arrays.asList("a", "y", "y", "y", "y"), extended);
+    }
+
+    @Test
+    public void testAverageIntAndAverageLongRangeSingleSizeCallAndFindFirstOrLastFastEmptyCheck() {
+        final java.util.concurrent.atomic.AtomicInteger sizeCalls = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.LinkedList<Integer> tracked = new java.util.LinkedList<>(Arrays.asList(10, 20, 30, 40, 50)) {
+            @Override
+            public int size() {
+                sizeCalls.incrementAndGet();
+                return super.size();
+            }
+        };
+
+        assertEquals(30.0, Iterables.averageInt(tracked, 1, 4, Integer::intValue).getAsDouble());
+        assertEquals(1, sizeCalls.get());
+
+        sizeCalls.set(0);
+        assertEquals(30.0, Iterables.averageLong(tracked, 1, 4, Integer::longValue).getAsDouble());
+        assertEquals(1, sizeCalls.get());
+
+        final java.util.concurrent.atomic.AtomicInteger containsProbes = new java.util.concurrent.atomic.AtomicInteger();
+        final Set<Integer> leftSet = new LinkedHashSet<>(Arrays.asList(1, 2, 3, 4));
+        final Set<Integer> rightSet = new LinkedHashSet<>(Arrays.asList(1, 2)) {
+            @Override
+            public boolean contains(final Object o) {
+                containsProbes.incrementAndGet();
+                return super.contains(o);
+            }
+        };
+        final Iterables.SetView<Integer> symDiff = Iterables.symmetricDifference(leftSet, rightSet);
+        assertEquals(u.Nullable.of(3), Iterables.findFirstOrLast(symDiff, x -> x == 3, x -> x == 4));
+        // Without isEmptyCollectionFast, SetView.isEmpty() + N.findFirst's N.isEmpty() would pre-scan 1, 2, 3 twice before traversing;
+        // Iterables itself skips the redundant SetView.isEmpty() pre-scan.
+        assertTrue(containsProbes.get() <= 6);
     }
 }

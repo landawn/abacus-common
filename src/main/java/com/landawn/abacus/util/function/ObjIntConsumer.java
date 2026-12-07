@@ -73,7 +73,7 @@ public interface ObjIntConsumer<T> extends Throwables.ObjIntConsumer<T, RuntimeE
      *         operation followed by the {@code after} operation
      * @throws IllegalArgumentException if {@code after} is {@code null}.
      */
-    default ObjIntConsumer<T> andThen(final ObjIntConsumer<? super T> after) throws IllegalArgumentException {
+    default ObjIntConsumer<T> andThen(final java.util.function.ObjIntConsumer<? super T> after) throws IllegalArgumentException {
         N.checkArgNotNull(after, cs.after);
 
         return (t, i) -> {

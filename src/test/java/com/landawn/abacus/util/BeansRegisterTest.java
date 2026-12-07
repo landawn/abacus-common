@@ -9,8 +9,14 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
 import java.lang.reflect.Method;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 import org.junit.jupiter.api.Test;
 
@@ -513,4 +519,226 @@ public class BeansRegisterTest extends BeansTestSupport {
     }
 
     // ---- deep review 2026-09-25 G020 end ----
+
+    @Test
+    public void testRegisterPropertyAccessor_BuilderClassCustomSetterAppliedAndRefreshed() throws Exception {
+        Beans.registerPropertyAccessor("code", BuilderCustomSetterPreBean.Builder.class.getMethod("setCustomCode", String.class));
+
+        assertEquals("setCustomCode", Beans.getPropSetter(BuilderCustomSetterPreBean.Builder.class, "code").getName());
+        final BuilderCustomSetterPreBean pre = Beans.mapToBean(Map.of("name", "alpha", "code", "c1"), BuilderCustomSetterPreBean.class);
+        assertEquals("alpha", pre.getName());
+        assertEquals("c1", pre.getCode());
+
+        final BuilderCustomSetterPostBean before = Beans.mapToBean(Map.of("name", "beta"), BuilderCustomSetterPostBean.class);
+        assertEquals("beta", before.getName());
+        assertNull(before.getCode());
+
+        Beans.registerPropertyAccessor("code", BuilderCustomSetterPostBean.Builder.class.getMethod("setCustomCode", String.class));
+
+        assertEquals("setCustomCode", Beans.getPropSetter(BuilderCustomSetterPostBean.Builder.class, "code").getName());
+        final BuilderCustomSetterPostBean after = Beans.mapToBean(Map.of("name", "beta", "code", "c2"), BuilderCustomSetterPostBean.class);
+        assertEquals("beta", after.getName());
+        assertEquals("c2", after.getCode());
+    }
+
+    public static final class BuilderCustomSetterPreBean {
+        private final String name;
+        private final String code;
+
+        private BuilderCustomSetterPreBean(final String name, final String code) {
+            this.name = name;
+            this.code = code;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public String getCode() {
+            return code;
+        }
+
+        public static Builder builder() {
+            return new Builder();
+        }
+
+        public static final class Builder {
+            private String name;
+            private String code;
+
+            public Builder name(final String name) {
+                this.name = name;
+                return this;
+            }
+
+            public Builder setCustomCode(final String code) {
+                this.code = code;
+                return this;
+            }
+
+            public BuilderCustomSetterPreBean build() {
+                return new BuilderCustomSetterPreBean(name, code);
+            }
+        }
+    }
+
+    public static final class BuilderCustomSetterPostBean {
+        private final String name;
+        private final String code;
+
+        private BuilderCustomSetterPostBean(final String name, final String code) {
+            this.name = name;
+            this.code = code;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public String getCode() {
+            return code;
+        }
+
+        public static Builder builder() {
+            return new Builder();
+        }
+
+        public static final class Builder {
+            private String name;
+            private String code;
+
+            public Builder name(final String name) {
+                this.name = name;
+                return this;
+            }
+
+            public Builder setCustomCode(final String code) {
+                this.code = code;
+                return this;
+            }
+
+            public BuilderCustomSetterPostBean build() {
+                return new BuilderCustomSetterPostBean(name, code);
+            }
+        }
+    }
+
+    @Test
+    public void testRegisterPropertyAccessor_PrivateNestedBeanClassAccessible() throws Exception {
+        Beans.registerPropertyAccessor("label", PrivateRegisteredAccessorBean.class.getMethod("getCustomLabel"));
+        Beans.registerPropertyAccessor("label", PrivateRegisteredAccessorBean.class.getMethod("setCustomLabel", String.class));
+
+        final PrivateRegisteredAccessorBean bean = new PrivateRegisteredAccessorBean();
+        Beans.setPropValue(bean, "label", "first");
+        assertEquals("first", Beans.getPropValue(bean, "label"));
+        assertEquals(Map.of("customLabel", "first", "label", "first"), Beans.beanToMap(bean));
+        assertEquals(Map.of("label", "first"), Beans.beanToMap(bean, N.asSet("label")));
+
+        final PrivateRegisteredAccessorBean fromMap = Beans.mapToBean(Map.of("label", "second"), PrivateRegisteredAccessorBean.class);
+        assertEquals("second", fromMap.getCustomLabel());
+    }
+
+    private static final class PrivateRegisteredAccessorBean {
+        private String rawLabel;
+
+        public PrivateRegisteredAccessorBean() {
+        }
+
+        public String getCustomLabel() {
+            return rawLabel;
+        }
+
+        public void setCustomLabel(final String label) {
+            this.rawLabel = label;
+        }
+    }
+
+    @Test
+    public void testRegisterXmlBindingClass_ConcreteBaseDemotionInvalidatesSubclass() {
+        Beans.registerXmlBindingClass(XmlDemoteBaseBean.class);
+        assertTrue(Beans.isRegisteredXmlBindingClass(XmlDemoteBaseBean.class));
+        assertTrue(Beans.isRegisteredXmlBindingClass(XmlDemoteChildBean.class));
+
+        assertTrue(Beans.getPropNameList(XmlDemoteChildBean.class).contains("items"));
+        final XmlDemoteChildBean populatedBeforeDemotion = Beans.mapToBean(Map.of("items", List.of("a", "b")), XmlDemoteChildBean.class);
+        assertEquals(List.of("a", "b"), populatedBeforeDemotion.getItems());
+
+        assertFalse(Beans.getPropNameList(XmlDemoteBaseBean.class).contains("items"));
+        assertFalse(Beans.isRegisteredXmlBindingClass(XmlDemoteBaseBean.class));
+        assertFalse(Beans.isRegisteredXmlBindingClass(XmlDemoteChildBean.class));
+        assertFalse(Beans.getPropNameList(XmlDemoteChildBean.class).contains("items"));
+        assertThrows(IllegalArgumentException.class, () -> Beans.mapToBean(Map.of("items", List.of("x")), false, XmlDemoteChildBean.class));
+    }
+
+    public static class XmlDemoteBaseBean {
+        private String title;
+        protected final List<String> items = new ArrayList<>();
+
+        public XmlDemoteBaseBean(final String title, final int unused) {
+            this.title = title;
+        }
+
+        public String getTitle() {
+            return title;
+        }
+
+        public void setTitle(final String title) {
+            this.title = title;
+        }
+
+        public List<String> getItems() {
+            return items;
+        }
+    }
+
+    public static class XmlDemoteChildBean extends XmlDemoteBaseBean {
+        public XmlDemoteChildBean() {
+            super("default", 0);
+        }
+    }
+
+    @Retention(RetentionPolicy.RUNTIME)
+    public @interface DiffIgnore {
+    }
+
+    @Test
+    public void testGetIgnoredPropNamesForDiff_RefreshedAfterNonPropertyRegistration() {
+        assertEquals(Set.of("secretA", "secretB"), Beans.getIgnoredPropNamesForDiff(DiffIgnoreRefreshBean.class));
+
+        Beans.registerNonPropertyAccessor(DiffIgnoreRefreshBean.class, "secretB");
+
+        assertEquals(Set.of("secretA"), Beans.getIgnoredPropNamesForDiff(DiffIgnoreRefreshBean.class));
+    }
+
+    public static class DiffIgnoreRefreshBean {
+        private String visible;
+        @DiffIgnore
+        private String secretA;
+        @DiffIgnore
+        private String secretB;
+
+        public String getVisible() {
+            return visible;
+        }
+
+        public void setVisible(final String visible) {
+            this.visible = visible;
+        }
+
+        public String getSecretA() {
+            return secretA;
+        }
+
+        public void setSecretA(final String secretA) {
+            this.secretA = secretA;
+        }
+
+        public String getSecretB() {
+            return secretB;
+        }
+
+        public void setSecretB(final String secretB) {
+            this.secretB = secretB;
+        }
+    }
 }

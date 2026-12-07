@@ -20,7 +20,7 @@ import java.io.Writer;
 /**
  * A specialized writer for efficient CSV output with character escaping through
  * {@link #writeCharacter(char)} and the other {@code writeCharacter(...)} overloads.
- * This class extends CharacterWriter and provides optimized writing of CSV content
+ * This class extends {@link CharacterWriter} and provides optimized writing of CSV content
  * with RFC 4180 double-quote escaping or optional backslash escaping.
  *
  * <p>The {@code writeCharacter(...)} methods handle the following CSV escaping rules:</p>
@@ -208,9 +208,10 @@ public final class BufferedCsvWriter extends CharacterWriter {
     /**
      * Checks if the writer is using backslash escaping for double quotes.
      *
-     * <p>When {@code true}, double quotes are escaped as \" (backslash-quote).
-     * When {@code false}, double quotes are escaped as "" (double-double-quote),
-     * which is the standard CSV escaping method.</p>
+     * <p>When {@code true}, double quotes are escaped as {@code \"} (backslash-quote) and
+     * backslashes are escaped as {@code \\}.
+     * When {@code false}, double quotes are escaped as {@code ""} (double-double-quote),
+     * which is the standard RFC 4180 CSV escaping method.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

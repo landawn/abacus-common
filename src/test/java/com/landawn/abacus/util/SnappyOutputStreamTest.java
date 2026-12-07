@@ -226,6 +226,21 @@ public class SnappyOutputStreamTest extends TestBase {
         }
     }
 
+    @Test
+    public void testZeroLengthWriteAndNullBufferAndOverflowBounds() throws IOException {
+        final ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        try (SnappyOutputStream out = new SnappyOutputStream(baos)) {
+            assertThrows(NullPointerException.class, () -> out.write((byte[]) null));
+            assertThrows(IndexOutOfBoundsException.class, () -> out.write(new byte[4], 1, Integer.MAX_VALUE));
+            assertThrows(IndexOutOfBoundsException.class, () -> out.write(new byte[4], 5, 0));
+
+            out.write(new byte[0]);
+            out.write(new byte[4], 4, 0);
+            out.write("abc".getBytes());
+        }
+        assertArrayEquals("abc".getBytes(), decompress(baos.toByteArray()));
+    }
+
     private static final class FailingOutputStream extends java.io.OutputStream {
         private final Throwable writeFailure;
         private final Throwable flushFailure;

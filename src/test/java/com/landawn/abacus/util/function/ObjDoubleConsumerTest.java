@@ -163,4 +163,18 @@ public class ObjDoubleConsumerTest extends TestBase {
         };
         org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> instance.andThen((ObjDoubleConsumer) null));
     }
+
+    @Test
+    public void testAndThenWithJdkObjDoubleConsumer() {
+        final List<String> log = new ArrayList<>();
+        final ObjDoubleConsumer<StringBuilder> first = StringBuilder::append;
+        final java.util.function.ObjDoubleConsumer<CharSequence> after = (cs, v) -> log.add(cs.toString() + ":" + v);
+
+        final StringBuilder sb = new StringBuilder("v=");
+        first.andThen(after).accept(sb, 2.5);
+
+        assertEquals("v=2.5", sb.toString());
+        assertEquals(1, log.size());
+        assertEquals("v=2.5:2.5", log.get(0));
+    }
 }

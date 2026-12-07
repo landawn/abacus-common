@@ -293,4 +293,16 @@ public class PasswordTest extends AbstractTest {
         assertEquals(new Password("SHA-256").getAlgorithm(), lowerCase.getAlgorithm());
     }
 
+    @Test
+    public void testUnpairedSurrogateValidationAndHashCodeValue() {
+        final Password password = new Password("SHA-256");
+        final String validDigest = password.digest("secret");
+
+        assertThrows(IllegalArgumentException.class, () -> password.digest("bad\uD800surrogate"));
+        assertThrows(IllegalArgumentException.class, () -> password.isEqual("bad\uD800surrogate", validDigest));
+        assertFalse(password.isEqual("bad\uD800surrogate", null));
+        assertFalse(password.isEqual("secret", "bad\uD800digest"));
+        assertEquals(java.util.Objects.hash(password.getAlgorithm()), password.hashCode());
+    }
+
 }

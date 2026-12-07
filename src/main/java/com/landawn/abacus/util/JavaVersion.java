@@ -387,7 +387,7 @@ public enum JavaVersion {
      * Sentinel for the current JVM and for version strings newer than the last named constant
      * ({@link #JAVA_39}).
      * <p>
-     * {@link #of(String)} / {@link #get(String)} return this constant for numeric versions
+     * {@link #of(String)} returns this constant for numeric versions
      * greater than 39. Its comparison value is at least {@code 40} so that
      * {@code JavaVersion.of("50").atLeast(JavaVersion.JAVA_39)} is {@code true} even when this
      * library is running on an older JVM. The display name ({@link #toString()}) is the current JVM's
@@ -422,16 +422,6 @@ public enum JavaVersion {
     JavaVersion(final float value, final String name) {
         this.value = value;
         this.name = name;
-    }
-
-    /**
-     * Constructs a JavaVersion enum constant whose name is derived from the float value
-     * (for example {@code 25.0f} yields the name {@code "25.0"}).
-     *
-     * @param value the float value for numerical comparisons
-     */
-    JavaVersion(final float value) {
-        this(value, Float.toString(value));
     }
 
     //-----------------------------------------------------------------------
@@ -498,8 +488,10 @@ public enum JavaVersion {
      *
      * @param nom the Java version string (e.g., "1.8", "11")
      * @return the corresponding {@code JavaVersion} enum constant, or {@link #JAVA_RECENT} for versions &gt; 39
-     * @throws IllegalArgumentException if {@code nom} is {@code null}, empty, or its recognized version prefix is
-     *         neither a known Java version nor ASCII decimal digits denoting a version number greater than 39.
+     * @throws IllegalArgumentException if {@code nom} is {@code null}, empty, has malformed dot separators (a leading
+     *         or trailing dot, or a dot that is not followed by an ASCII digit), or its
+     *         recognized version prefix is neither a known Java version nor ASCII decimal digits (without leading zeros)
+     *         denoting a version number greater than 39.
      * @see #get(String)
      */
     // helper for static importing
@@ -533,7 +525,10 @@ public enum JavaVersion {
      *
      * @param versionStr the version string to parse (e.g., "1.8", "11", "17.0.1")
      * @return the corresponding JavaVersion enum constant, or {@link #JAVA_RECENT} for versions &gt; 39
-     * @throws IllegalArgumentException if the version string is {@code null}, empty, or its recognized version prefix is neither a known Java version nor ASCII decimal digits denoting a version number greater than 39.
+     * @throws IllegalArgumentException if the version string is {@code null}, empty, has malformed dot separators
+     *         (a leading or trailing dot, or a dot that is not followed by an ASCII digit),
+     *         or its recognized version prefix is neither a known Java version nor ASCII decimal digits (without leading zeros)
+     *         denoting a version number greater than 39.
      */
     static JavaVersion get(final String versionStr) throws IllegalArgumentException {
         if (Strings.isEmpty(versionStr)) {
@@ -626,6 +621,10 @@ public enum JavaVersion {
             case "39":
                 return JAVA_39;
             default:
+                if (!hasValidDotStructure(versionStr)) {
+                    throw new IllegalArgumentException("Invalid Java version: " + versionStr);
+                }
+
                 try {
                     if ((versionStr.startsWith("1.") || versionStr.startsWith("0.")) && versionStr.indexOf('.', 2) > 0) {
                         return get(versionStr.substring(0, versionStr.indexOf('.', 2)));
@@ -637,17 +636,15 @@ public enum JavaVersion {
                     throw new IllegalArgumentException("Invalid Java version: " + versionStr); //NOSONAR
                 }
 
-                // A bare version number is a run of ASCII decimal digits. Without this guard the token below went
-                // straight into Float.parseFloat, whose grammar also accepts "Infinity", exponents ("1e9"), f/d
-                // type suffixes ("40f"), hex floats and surrounding whitespace -- every one of which then cleared
-                // the `> 39` test and resolved to JAVA_RECENT, while the very same spellings at or below 39
-                // (" 25 ", "25f") were rejected. IOUtil.JAVA_VERSION feeds `java.version` straight in here, so a
-                // vendor string like that was silently accepted instead of falling through to the next property.
-                // isAsciiNumeric rather than isNumeric: the latter tests Character.isDigit, which also accepts
-                // non-ASCII decimal digits (Arabic-Indic, Devanagari, fullwidth). Those passed this guard and were
-                // then rejected only incidentally, by the NumberFormatException that Numbers.toFloat raises and
-                // toFloatVersion rethrows as IllegalArgumentException -- never reaching the `> 39` test at all.
-                if (!Strings.isAsciiNumeric(versionStr)) {
+                // A bare version number is a run of ASCII decimal digits without leading zeros (JEP 223 $VNUM).
+                // Without this guard the token below went straight into Float.parseFloat, whose grammar also accepts
+                // "Infinity", exponents ("1e9"), f/d type suffixes ("40f"), hex floats and surrounding whitespace --
+                // every one of which then cleared the `> 39` test and resolved to JAVA_RECENT, while the very same
+                // spellings at or below 39 (" 25 ", "25f", "025") were rejected. IOUtil.JAVA_VERSION feeds
+                // `java.version` straight in here, so a vendor string like that was silently accepted instead of
+                // falling through to the next property. isAsciiNumeric rather than isNumeric: the latter tests
+                // Character.isDigit, which also accepts non-ASCII decimal digits (Arabic-Indic, Devanagari, fullwidth).
+                if (!Strings.isAsciiNumeric(versionStr) || versionStr.charAt(0) == '0') {
                     throw new IllegalArgumentException("Invalid Java version: " + versionStr);
                 }
 
@@ -695,8 +692,8 @@ public enum JavaVersion {
      * <p>Version strings resolving to a number above Java 39 return {@link #JAVA_RECENT}.
      * That constant compares as at least version 40, so {@code of("50").atLeast(JAVA_39)} is
      * {@code true} regardless of the JVM this library is running on. The version number itself must be a run of
-     * ASCII decimal digits: {@code "Infinity"}, {@code "1e9"}, {@code "40f"}, {@code " 40 "} and digits from
-     * another script are rejected rather than treated as versions above 39.</p>
+     * ASCII decimal digits without leading zeros: {@code "Infinity"}, {@code "1e9"}, {@code "40f"}, {@code " 40 "},
+     * {@code "040"} and digits from another script are rejected rather than treated as versions above 39.</p>
      *
      * @param versionStr the version string to parse (e.g., "1.8", "11", "17.0.1", "25-ea"); must not be {@code null} or empty
      * @return the corresponding JavaVersion enum constant, never {@code null}; versions above 39 yield {@link #JAVA_RECENT}
@@ -715,28 +712,24 @@ public enum JavaVersion {
         // happened to fall off in the dot truncation below.
         final String vnum = stripVersionSuffix(versionStr);
 
-        final JavaVersion result;
+        if (!hasValidDotStructure(vnum)) {
+            throw new IllegalArgumentException("Invalid Java version: " + versionStr);
+        }
 
         try {
             if (vnum.startsWith("1.") || vnum.startsWith("0.")) {
                 // Truncate at the second dot (e.g. "1.8.0_291" -> "1.8") but keep two-part versions
                 // intact so unknown ones like "1.10" reject instead of collapsing to "1.1".
                 final int secondDot = vnum.indexOf('.', 2);
-                result = get(secondDot > 0 ? vnum.substring(0, secondDot) : vnum);
+                return get(secondDot > 0 ? vnum.substring(0, secondDot) : vnum);
             } else {
                 final int idx = vnum.indexOf('.');
-                result = get(idx > 0 ? vnum.substring(0, idx) : vnum);
+                return get(idx > 0 ? vnum.substring(0, idx) : vnum);
             }
         } catch (final IllegalArgumentException e) {
             // Report the caller's original string, not the suffix-stripped one.
             throw new IllegalArgumentException("Invalid Java version: " + versionStr); //NOSONAR
         }
-
-        if (result == null) {
-            throw new IllegalArgumentException("No java version found by: " + versionStr);
-        }
-
-        return result;
     }
 
     /**
@@ -758,6 +751,29 @@ public enum JavaVersion {
         }
 
         return versionStr;
+    }
+
+    // The exact rule: no leading dot, no trailing dot, and every dot is followed by an ASCII digit ('0'..'9').
+    // It applies to every dot, not only the one after the feature number, so "1.8.0.u312" and "17..1" fail
+    // while "1.8.0_292" and "11.0.20.1" pass. A string without any dot passes. Nothing else is checked here.
+    private static boolean hasValidDotStructure(final String versionStr) {
+        final int len = versionStr.length();
+
+        if (len == 0 || versionStr.charAt(0) == '.' || versionStr.charAt(len - 1) == '.') {
+            return false;
+        }
+
+        for (int i = 1; i < len - 1; i++) {
+            if (versionStr.charAt(i) == '.') {
+                final char next = versionStr.charAt(i + 1);
+
+                if (next < '0' || next > '9') {
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 
     //-----------------------------------------------------------------------
@@ -806,10 +822,10 @@ public enum JavaVersion {
 
     /**
      * Gets the Java version from the {@code java.specification.version} system property,
-     * or {@code 99.0} if the property is not set, cannot be read, or does not parse to a positive number.
+     * or {@code 99.0} if the property is not set, cannot be read, or does not parse to a finite positive number.
      *
      * @return the float value of the {@code java.specification.version} system property,
-     *         or {@code 99.0} if it is not set, unreadable, or not a positive number.
+     *         or {@code 99.0} if it is not set, unreadable, or not a finite positive number.
      */
     private static float maxVersion() {
         final float v;
@@ -820,7 +836,7 @@ public enum JavaVersion {
             return 99f;
         }
 
-        if (v > 0) {
+        if (v > 0 && Float.isFinite(v)) {
             return v;
         }
         return 99f;

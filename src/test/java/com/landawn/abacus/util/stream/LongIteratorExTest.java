@@ -401,4 +401,46 @@ public class LongIteratorExTest extends TestBase {
         iter.closeResource();
         assertEquals(6L, iter.nextLong());
     }
+
+    @Test
+    public void testOfLongIteratorDelegatesCount() {
+        final int[] countCalls = { 0 };
+        final int[] nextCalls = { 0 };
+        final LongIterator delegate = new LongIterator() {
+            private int remaining = 5;
+
+            @Override
+            public boolean hasNext() {
+                return remaining > 0;
+            }
+
+            @Override
+            public long nextLong() {
+                nextCalls[0]++;
+                remaining--;
+                return remaining;
+            }
+
+            @Override
+            public long count() {
+                countCalls[0]++;
+                final long r = remaining;
+                remaining = 0;
+                return r;
+            }
+        };
+
+        final LongIteratorEx wrapped = LongIteratorEx.of(delegate);
+        assertEquals(5L, wrapped.count());
+        assertEquals(1, countCalls[0]);
+        assertEquals(0, nextCalls[0]);
+        assertFalse(wrapped.hasNext());
+        assertEquals(0L, wrapped.count());
+
+        final LongIterator arrayIter = LongIterator.of(1L, 2L, 3L, 4L);
+        final LongIteratorEx fromWrapped = LongIteratorEx.from(arrayIter);
+        assertEquals(1L, fromWrapped.nextLong());
+        assertEquals(3L, fromWrapped.count());
+        assertFalse(fromWrapped.hasNext());
+    }
 }

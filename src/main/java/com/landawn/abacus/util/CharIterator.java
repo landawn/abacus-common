@@ -14,6 +14,7 @@
 
 package com.landawn.abacus.util;
 
+import java.util.Arrays;
 import java.util.NoSuchElementException;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
@@ -86,6 +87,16 @@ public abstract class CharIterator extends ImmutableIterator<Character> {
         @Override
         public char nextChar() throws NoSuchElementException {
             throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+        }
+
+        @Override
+        public char[] toArray() {
+            return N.EMPTY_CHAR_ARRAY;
+        }
+
+        @Override
+        public long count() {
+            return 0;
         }
     };
 
@@ -162,12 +173,21 @@ public abstract class CharIterator extends ImmutableIterator<Character> {
             return EMPTY;
         }
 
-        return new CharIterator() {
-            private int cursor = fromIndex;
+        // Named local class with explicit constructor parameters avoids synthetic val$ capture fields, allowing cleared fields to be GC'd.
+        final class ArrayIterator extends CharIterator {
+            private char[] arr;
+            private int cursor;
+            private final int endIndex;
+
+            ArrayIterator(final char[] arr, final int startIndex, final int endIndex) {
+                this.arr = arr;
+                this.cursor = startIndex;
+                this.endIndex = endIndex;
+            }
 
             @Override
             public boolean hasNext() {
-                return cursor < toIndex;
+                return cursor < endIndex;
             }
 
             /**
@@ -176,39 +196,136 @@ public abstract class CharIterator extends ImmutableIterator<Character> {
              */
             @Override
             public char nextChar() throws NoSuchElementException {
-                if (cursor >= toIndex) {
+                if (cursor >= endIndex) {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
-                return a[cursor++];
+                final char result = arr[cursor++];
+                if (cursor >= endIndex) {
+                    arr = null;
+                }
+                return result;
+            }
+
+            @Override
+            public CharIterator skip(final long n) throws IllegalArgumentException {
+                N.checkArgNotNegative(n, cs.n);
+
+                if (n == 0) {
+                    return this;
+                }
+
+                final ArrayIterator parent = this;
+
+                return new CharIterator() {
+                    private long remaining = n;
+
+                    private void skipRemaining() {
+                        if (remaining > 0) {
+                            final int avail = parent.endIndex - parent.cursor;
+
+                            if (avail > 0) {
+                                final int toSkip = (int) Math.min(remaining, avail);
+                                parent.cursor += toSkip;
+                                remaining -= toSkip;
+
+                                if (parent.cursor >= parent.endIndex) {
+                                    parent.arr = null;
+                                }
+                            }
+                        }
+                    }
+
+                    @Override
+                    public boolean hasNext() {
+                        skipRemaining();
+                        return parent.hasNext();
+                    }
+
+                    @Override
+                    public char nextChar() throws NoSuchElementException {
+                        skipRemaining();
+                        return parent.nextChar();
+                    }
+
+                    @Override
+                    public char[] toArray() {
+                        skipRemaining();
+                        return parent.toArray();
+                    }
+
+                    @Override
+                    public CharList toList() {
+                        skipRemaining();
+                        return parent.toList();
+                    }
+
+                    @Override
+                    public long count() {
+                        skipRemaining();
+                        return parent.count();
+                    }
+
+                    @Override
+                    public <E extends Exception> void foreachRemaining(final Throwables.CharConsumer<E> action) throws IllegalArgumentException, E {
+                        N.checkArgNotNull(action, cs.action);
+                        skipRemaining();
+                        parent.foreachRemaining(action);
+                    }
+
+                    @Override
+                    public <E extends Exception> void foreachIndexed(final Throwables.IntCharConsumer<E> action)
+                            throws IllegalArgumentException, IllegalStateException, E {
+                        N.checkArgNotNull(action, cs.action);
+                        skipRemaining();
+                        parent.foreachIndexed(action);
+                    }
+                };
             }
 
             @Override
             public char[] toArray() {
-                final char[] ret = N.copyOfRange(a, cursor, toIndex);
-                cursor = toIndex; // Mark as exhausted
+                if (cursor >= endIndex) {
+                    return N.EMPTY_CHAR_ARRAY;
+                }
+
+                final char[] ret = N.copyOfRange(arr, cursor, endIndex);
+                cursor = endIndex;
+                arr = null;
                 return ret;
             }
 
             @Override
             public CharList toList() {
-                final CharList ret = CharList.of(N.copyOfRange(a, cursor, toIndex));
-                cursor = toIndex; // Mark as exhausted
+                if (cursor >= endIndex) {
+                    return new CharList();
+                }
+
+                final CharList ret = CharList.of(N.copyOfRange(arr, cursor, endIndex));
+                cursor = endIndex;
+                arr = null;
                 return ret;
             }
-        };
+
+            @Override
+            public long count() {
+                final int ret = endIndex - cursor;
+                cursor = endIndex;
+                arr = null;
+                return ret;
+            }
+        }
+
+        return new ArrayIterator(a, fromIndex, toIndex);
     }
 
     /**
      * Returns a {@code CharIterator} instance created lazily using the provided Supplier.
      *
-     * <p>The Supplier is invoked only when the first method ({@code hasNext()} or {@code nextChar()})
-     * of the returned iterator is called. This is useful for deferring expensive iterator creation
-     * until it is actually needed, or for scenarios where iterator creation depends on runtime conditions.</p>
-     *
-     * <p>The supplier is called at most once, and the resulting iterator is cached for subsequent calls.
-     * If the supplier throws a runtime exception or error, that same failure is cached and rethrown by
-     * every subsequent access attempt.</p>
+     * <p>The Supplier is invoked only on the first traversal operation (such as {@code hasNext()},
+     * {@code nextChar()}, {@code toArray()}, {@code toList()}, or {@code count()}) of the returned iterator.
+     * This is useful for deferring expensive iterator creation until it is actually needed, or for scenarios
+     * where iterator creation depends on runtime conditions.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -222,14 +339,15 @@ public abstract class CharIterator extends ImmutableIterator<Character> {
      * <p>The returned iterator initializes its source on its first traversal operation. Its access methods
      * throw {@link IllegalStateException} if the supplier returns {@code null} or recursively accesses this
      * iterator during initialization. The supplier is invoked at most once. Initialization exceptions and
-     * errors are cached and rethrown on later access, even if the supplier catches a recursive-access failure.</p>
+     * errors, including a checked exception the supplier throws without declaring it, are cached and rethrown as
+     * they are on every later access, even if the supplier catches a recursive-access failure.</p>
      *
      * <p>The supplier must return a valid source distinct from this deferred iterator and must not create
      * a cycle through other delegating iterators. Returning this iterator directly throws a cached
      * {@link IllegalStateException}; indirect delegation cycles are not detected.</p>
      *
      * @param iteratorSupplier a Supplier that provides the CharIterator when needed
-     * @return a {@code CharIterator} that is initialized on first use
+     * @return a {@code CharIterator} that is initialized on its first traversal operation
      * @throws IllegalArgumentException if {@code iteratorSupplier} is {@code null}.
      */
     public static CharIterator defer(final Supplier<? extends CharIterator> iteratorSupplier) throws IllegalArgumentException {
@@ -258,9 +376,46 @@ public abstract class CharIterator extends ImmutableIterator<Character> {
                 return iter.nextChar();
             }
 
+            @Override
+            public char[] toArray() {
+                init();
+
+                return iter.toArray();
+            }
+
+            @Override
+            public CharList toList() {
+                init();
+
+                return iter.toList();
+            }
+
+            @Override
+            public long count() {
+                init();
+
+                return iter.count();
+            }
+
+            @Override
+            public <E extends Exception> void foreachRemaining(final Throwables.CharConsumer<E> action) throws IllegalArgumentException, E {
+                N.checkArgNotNull(action, cs.action);
+                init();
+                iter.foreachRemaining(action);
+            }
+
+            @Override
+            public <E extends Exception> void foreachIndexed(final Throwables.IntCharConsumer<E> action)
+                    throws IllegalArgumentException, IllegalStateException, E {
+                N.checkArgNotNull(action, cs.action);
+                init();
+                iter.foreachIndexed(action);
+            }
+
             /**
              * @throws IllegalStateException if initialization of the deferred iterator returns {@code null} or recursively accesses this iterator
              */
+            @SuppressWarnings("removal") // ThreadDeath: a fatal error, as VirtualMachineError
             private void init() throws IllegalStateException {
                 if (!isInitialized) {
                     synchronized (this) {
@@ -285,9 +440,25 @@ public abstract class CharIterator extends ImmutableIterator<Character> {
                                 if (iter == null) {
                                     throw new IllegalStateException("Iterator supplier returned null");
                                 }
-                            } catch (RuntimeException | Error e) {
+                            } catch (final Throwable e) { // review 2026-11-26: also cache a sneaky checked exception; catching only RuntimeException|Error left iter == null with no cached failure, so a 2nd call threw NPE
                                 if (initializationFailure == null) {
                                     initializationFailure = e;
+                                } else if (e != initializationFailure) {
+                                    // The supplier caught the recursive-access failure and then failed otherwise (review
+                                    // 2026-11-27): the first failure stays the cached one, with the later one suppressed on
+                                    // it - except a fatal error, which is never buried: it is cached and thrown instead, with
+                                    // the earlier failure suppressed on it.
+                                    if (e instanceof VirtualMachineError || e instanceof ThreadDeath) {
+                                        try {
+                                            e.addSuppressed(initializationFailure);
+                                        } catch (final Throwable ignored) { //NOSONAR
+                                            // Recording context must not replace the fatal error, even if it runs out of memory.
+                                        }
+
+                                        initializationFailure = e;
+                                    } else if (!Arrays.asList(initializationFailure.getSuppressed()).contains(e)) {
+                                        initializationFailure.addSuppressed(e);
+                                    }
                                 }
                             } finally {
                                 // A supplier can catch recursive-access failure and return a source.
@@ -304,13 +475,30 @@ public abstract class CharIterator extends ImmutableIterator<Character> {
                     }
                 }
 
-                if (initializationFailure instanceof RuntimeException) {
-                    throw (RuntimeException) initializationFailure;
-                } else if (initializationFailure != null) {
-                    throw (Error) initializationFailure;
+                if (initializationFailure != null) {
+                    // review 2026-11-26: rethrow the cached failure as it is, including a sneaky checked exception.
+                    throw CharIterator.<RuntimeException> rethrowDeferredFailure(initializationFailure);
                 }
             }
         };
+    }
+
+    /**
+     * Rethrows a failure cached by a {@link #defer(Supplier)} iterator as it is: the same {@code RuntimeException},
+     * {@code Error} or checked exception (one the supplier threw without declaring it) instance.
+     *
+     * <p>The declared {@code RuntimeException} return only lets call sites write {@code throw rethrowDeferredFailure(t);};
+     * this method never returns normally.</p>
+     *
+     * @param <X> the type the caller pretends {@code failure} has; erased, so nothing is checked at run time
+     * @param failure the cached failure; must not be {@code null}
+     * @return never returns
+     * @throws X always - {@code failure} itself
+     */
+    @SuppressWarnings("unchecked")
+    private static <X extends Throwable> RuntimeException rethrowDeferredFailure(final Throwable failure) throws X {
+        // review 2026-11-26: same as StreamBase.rethrowCachedFailure (package-private in util.stream, so not reachable here).
+        throw (X) failure;
     }
 
     /**
@@ -357,9 +545,19 @@ public abstract class CharIterator extends ImmutableIterator<Character> {
      * while the {@code hasNext} condition returns {@code true}.
      *
      * <p>The {@code hasNext} supplier is called at most once per element; its result is cached
-     * until the next call to {@code nextChar()}. Once {@code hasNext} has returned {@code false} the
+     * until {@code nextChar()} produces an element. Once {@code hasNext} has returned {@code false} the
      * iterator is permanently exhausted: the condition is never re-evaluated, so the iterator does not
      * resume even if the state it inspects changes later.</p>
+     *
+     * <p><b>When {@code supplier} throws:</b> the answer of {@code hasNext} is cached until {@code nextChar()} has
+     * produced an element, so the next call asks {@code supplier} again for the same slot without consulting
+     * {@code hasNext} again. That suits a stateful {@code hasNext} combined with a supplier that fails transiently.
+     * It also means that a supplier which advances a source of its own and then throws leaves {@code hasNext()}
+     * reporting {@code true} although that source may be exhausted, and a caller that swallows the exception and
+     * loops on {@code hasNext()} may never terminate: the failure of such a supplier should not be retried. This
+     * differs from {@link BiIterator#generate(java.util.function.BooleanSupplier, java.util.function.Consumer)} and
+     * {@link TriIterator#generate(java.util.function.BooleanSupplier, java.util.function.Consumer)}, where a failing
+     * call consumes the slot and {@code hasNext} is asked again.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -380,15 +578,28 @@ public abstract class CharIterator extends ImmutableIterator<Character> {
         N.checkArgNotNull(hasNext, cs.hasNext);
         N.checkArgNotNull(supplier, cs.supplier);
 
-        return new CharIterator() {
+        // Named local class with explicit constructor parameters avoids synthetic val$ capture fields, allowing cleared fields to be GC'd.
+        final class ConditionalGeneratorIterator extends CharIterator {
+            private BooleanSupplier hasNextSupplier;
+            private CharSupplier valueSupplier;
             private boolean hasNextCached = false;
             private boolean hasNextValue = false;
+
+            ConditionalGeneratorIterator(final BooleanSupplier hasNextSupplier, final CharSupplier valueSupplier) {
+                this.hasNextSupplier = hasNextSupplier;
+                this.valueSupplier = valueSupplier;
+            }
 
             @Override
             public boolean hasNext() {
                 if (!hasNextCached) {
-                    hasNextValue = hasNext.getAsBoolean();
+                    hasNextValue = hasNextSupplier.getAsBoolean();
                     hasNextCached = true;
+
+                    if (!hasNextValue) {
+                        hasNextSupplier = null;
+                        valueSupplier = null;
+                    }
                 }
                 return hasNextValue;
             }
@@ -403,10 +614,15 @@ public abstract class CharIterator extends ImmutableIterator<Character> {
                     throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
                 }
 
+                // Clear the cached condition only after the value supplier succeeds so a transient failure
+                // does not discard an already-approved element slot or re-invoke a stateful hasNext supplier.
+                final char val = valueSupplier.getAsChar();
                 hasNextCached = false;
-                return supplier.getAsChar();
+                return val;
             }
-        };
+        }
+
+        return new ConditionalGeneratorIterator(hasNext, supplier);
     }
 
     /**
@@ -462,30 +678,41 @@ public abstract class CharIterator extends ImmutableIterator<Character> {
      * }</pre>
      *
      * @param n the number of elements to skip, must be non-negative
-     * @return this iterator unchanged if {@code n == 0}, otherwise a new {@code CharIterator}
+     * @return this iterator unchanged if {@code n == 0} or this iterator is {@link #EMPTY}, otherwise a new {@code CharIterator}
      *         with the first {@code n} elements skipped
      * @throws IllegalArgumentException if {@code n} is negative.
      */
     public CharIterator skip(final long n) throws IllegalArgumentException {
         N.checkArgNotNegative(n, cs.n);
 
-        if (n == 0) {
+        if (n == 0 || this == EMPTY) {
             return this;
         }
 
         final CharIterator iter = this;
 
         return new CharIterator() {
-            private boolean skipped = false;
             private long remaining = n;
+
+            private boolean skipRemaining() {
+                while (remaining > 0) {
+                    if (!iter.hasNext()) {
+                        // Latch the skip once the source runs out (as r148 did): a source that reports more
+                        // elements later is not skipped again. Progress made before a throwing next() is kept.
+                        remaining = 0;
+                        return false;
+                    }
+
+                    iter.nextChar();
+                    remaining--;
+                }
+
+                return true;
+            }
 
             @Override
             public boolean hasNext() {
-                if (!skipped) {
-                    skip();
-                }
-
-                return iter.hasNext();
+                return skipRemaining() && iter.hasNext();
             }
 
             /**
@@ -501,13 +728,50 @@ public abstract class CharIterator extends ImmutableIterator<Character> {
                 return iter.nextChar();
             }
 
-            private void skip() {
-                while (remaining > 0 && iter.hasNext()) {
-                    iter.nextChar();
-                    remaining--;
+            @Override
+            public char[] toArray() {
+                if (!skipRemaining()) {
+                    return N.EMPTY_CHAR_ARRAY;
                 }
 
-                skipped = true;
+                return iter.toArray();
+            }
+
+            @Override
+            public CharList toList() {
+                if (!skipRemaining()) {
+                    return new CharList();
+                }
+
+                return iter.toList();
+            }
+
+            @Override
+            public long count() {
+                if (!skipRemaining()) {
+                    return 0;
+                }
+
+                return iter.count();
+            }
+
+            @Override
+            public <E extends Exception> void foreachRemaining(final Throwables.CharConsumer<E> action) throws IllegalArgumentException, E {
+                N.checkArgNotNull(action, cs.action);
+
+                if (skipRemaining()) {
+                    iter.foreachRemaining(action);
+                }
+            }
+
+            @Override
+            public <E extends Exception> void foreachIndexed(final Throwables.IntCharConsumer<E> action)
+                    throws IllegalArgumentException, IllegalStateException, E {
+                N.checkArgNotNull(action, cs.action);
+
+                if (skipRemaining()) {
+                    iter.foreachIndexed(action);
+                }
             }
         };
     }
@@ -526,21 +790,26 @@ public abstract class CharIterator extends ImmutableIterator<Character> {
      * }</pre>
      *
      * @param count the maximum number of elements to return, must be non-negative
-     * @return an empty iterator if {@code count == 0}, otherwise a new {@code CharIterator}
+     * @return {@link #EMPTY} if {@code count == 0} or this iterator is {@link #EMPTY}, otherwise a new {@code CharIterator}
      *         limited to at most {@code count} elements
      * @throws IllegalArgumentException if {@code count} is negative.
      */
     public CharIterator limit(final long count) throws IllegalArgumentException {
         N.checkArgNotNegative(count, cs.count);
 
-        if (count == 0) {
+        if (count == 0 || this == EMPTY) {
             return CharIterator.EMPTY;
         }
 
-        final CharIterator iter = this;
+        // Named local class with explicit constructor parameters avoids synthetic val$ capture fields, allowing cleared fields to be GC'd.
+        final class LimitIterator extends CharIterator {
+            private CharIterator iter;
+            private long cnt;
 
-        return new CharIterator() {
-            private long cnt = count;
+            LimitIterator(final CharIterator iter, final long cnt) {
+                this.iter = iter;
+                this.cnt = cnt;
+            }
 
             @Override
             public boolean hasNext() {
@@ -558,10 +827,14 @@ public abstract class CharIterator extends ImmutableIterator<Character> {
                 }
 
                 final char result = iter.nextChar();
-                cnt--;
+                if (--cnt == 0) {
+                    iter = null;
+                }
                 return result;
             }
-        };
+        }
+
+        return new LimitIterator(this, count);
     }
 
     /**
@@ -569,6 +842,10 @@ public abstract class CharIterator extends ImmutableIterator<Character> {
      *
      * <p>The returned iterator applies the predicate to each element lazily as elements are requested,
      * and only returns those elements for which the predicate returns {@code true}.</p>
+     *
+     * <p>Exhaustion is latched: once {@code hasNext()} of the returned iterator has returned {@code false},
+     * it stays exhausted and this iterator is not polled again, even if this iterator would later yield
+     * more elements (for example a wrapped queue-backed iterator that is refilled after it ran dry).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -578,28 +855,46 @@ public abstract class CharIterator extends ImmutableIterator<Character> {
      * }</pre>
      *
      * @param predicate the predicate to test each element
-     * @return a new {@code CharIterator} containing only elements that match the predicate
+     * @return {@link #EMPTY} if this iterator is {@link #EMPTY}, otherwise a new {@code CharIterator} containing only elements that match the predicate
      * @throws IllegalArgumentException if {@code predicate} is {@code null}.
      */
     public CharIterator filter(final CharPredicate predicate) throws IllegalArgumentException {
         N.checkArgNotNull(predicate, cs.predicate);
 
-        final CharIterator iter = this;
+        if (this == EMPTY) {
+            return EMPTY;
+        }
 
-        return new CharIterator() {
+        // Named local class with explicit constructor parameters avoids synthetic val$ capture fields, allowing cleared fields to be GC'd.
+        final class FilterIterator extends CharIterator {
+            private CharIterator iter;
+            private CharPredicate pred;
             private boolean hasNext = false;
+            private boolean exhausted = false;
             private char next = 0;
+
+            FilterIterator(final CharIterator iter, final CharPredicate pred) {
+                this.iter = iter;
+                this.pred = pred;
+            }
 
             @Override
             public boolean hasNext() {
-                if (!hasNext) {
+                if (!hasNext && !exhausted) {
                     while (iter.hasNext()) {
                         next = iter.nextChar();
 
-                        if (predicate.test(next)) {
+                        if (pred.test(next)) {
                             hasNext = true;
                             break;
                         }
+                    }
+
+                    // Latch exhaustion and release upstream references once the source runs dry.
+                    if (!hasNext) {
+                        exhausted = true;
+                        iter = null;
+                        pred = null;
                     }
                 }
 
@@ -620,7 +915,9 @@ public abstract class CharIterator extends ImmutableIterator<Character> {
 
                 return next;
             }
-        };
+        }
+
+        return new FilterIterator(this, predicate);
     }
 
     /**
@@ -672,6 +969,35 @@ public abstract class CharIterator extends ImmutableIterator<Character> {
         }
 
         return list;
+    }
+
+    /**
+     * Returns the number of remaining elements in this iterator.
+     * This method consumes all remaining elements without boxing overhead.
+     *
+     * <p><b>Warning:</b> This method consumes the iterator. After calling this method,
+     * the iterator will be exhausted and {@link #hasNext()} will return {@code false}.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * CharIterator iter = CharIterator.of('a', 'b', 'c');
+     * iter.nextChar();                 // skips first element
+     * long remaining = iter.count();   // 2
+     * }</pre>
+     *
+     * @return the number of remaining elements; {@code 0} if the iterator is already exhausted
+     */
+    @Beta
+    @Override
+    public long count() {
+        long count = 0;
+
+        while (hasNext()) {
+            nextChar();
+            count++;
+        }
+
+        return count;
     }
 
     /**
@@ -750,6 +1076,10 @@ public abstract class CharIterator extends ImmutableIterator<Character> {
     @Beta
     public ObjIterator<IndexedChar> indexed(final long startIndex) throws IllegalArgumentException {
         N.checkArgNotNegative(startIndex, cs.startIndex);
+
+        if (this == EMPTY) {
+            return ObjIterator.empty();
+        }
 
         final CharIterator iter = this;
 

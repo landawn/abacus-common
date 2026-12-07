@@ -643,4 +643,26 @@ public class NumbersMathTest extends NumbersTestSupport {
 
         assertThrows(IllegalArgumentException.class, () -> Numbers.sqrt(-1L, RoundingMode.FLOOR));
     }
+
+    @Test
+    public void testLog10BigIntegerHalfModesAndStraddleBoundary() {
+        final BigInteger pow30 = BigInteger.TEN.pow(30);
+        final BigInteger pow30Plus1 = pow30.add(BigInteger.ONE);
+        final BigInteger pow31Minus1 = BigInteger.TEN.pow(31).subtract(BigInteger.ONE);
+        final BigInteger threePow30 = pow30.multiply(BigInteger.valueOf(3));
+        final BigInteger fourPow30 = pow30.multiply(BigInteger.valueOf(4));
+        // floor(sqrt(10 * 10^60)) is just below sqrt(10) * 10^30; +1 is just above it
+        final BigInteger belowHalfway = BigInteger.TEN.pow(61).sqrt();
+        final BigInteger aboveHalfway = belowHalfway.add(BigInteger.ONE);
+
+        for (final RoundingMode mode : new RoundingMode[] { RoundingMode.HALF_DOWN, RoundingMode.HALF_UP, RoundingMode.HALF_EVEN }) {
+            assertEquals(30, Numbers.log10(pow30, mode));
+            assertEquals(30, Numbers.log10(pow30Plus1, mode));
+            assertEquals(31, Numbers.log10(pow31Minus1, mode));
+            assertEquals(30, Numbers.log10(threePow30, mode));
+            assertEquals(31, Numbers.log10(fourPow30, mode));
+            assertEquals(30, Numbers.log10(belowHalfway, mode));
+            assertEquals(31, Numbers.log10(aboveHalfway, mode));
+        }
+    }
 }

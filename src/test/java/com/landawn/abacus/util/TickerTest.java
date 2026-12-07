@@ -48,4 +48,21 @@ public class TickerTest extends TestBase {
         Assertions.assertTrue(time2 - time1 >= 0);
     }
 
+    @Test
+    public void testReadWrapAroundSubtraction() {
+        final Ticker wrappingTicker = new Ticker() {
+            private final long[] readings = { Long.MAX_VALUE - 50L, Long.MAX_VALUE + 50L };
+            private int idx = 0;
+
+            @Override
+            public long read() {
+                return readings[idx++];
+            }
+        };
+
+        final long start = wrappingTicker.read();
+        final long end = wrappingTicker.read();
+        Assertions.assertEquals(100L, end - start);
+    }
+
 }

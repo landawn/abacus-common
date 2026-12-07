@@ -450,4 +450,13 @@ public class LocalDateTypeTest extends TestBase {
         }
     }
     // ---- deep review 2026-11-02b G017 end ----
+
+    @Test
+    public void testValueOfCharArrayBoundsValidation() {
+        final char[] chars = "2023-12-25".toCharArray();
+        assertThrows(IndexOutOfBoundsException.class, () -> localDateType.valueOf(chars, -1, 10));
+        assertThrows(IndexOutOfBoundsException.class, () -> localDateType.valueOf(chars, 0, -1));
+        assertThrows(IndexOutOfBoundsException.class, () -> localDateType.valueOf(chars, 5, 10));
+        assertThrows(IndexOutOfBoundsException.class, () -> localDateType.valueOf(chars, 2, Integer.MAX_VALUE));
+    }
 }

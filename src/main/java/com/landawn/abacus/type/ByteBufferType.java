@@ -15,6 +15,8 @@
 package com.landawn.abacus.type;
 
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.util.ClassUtil;
@@ -31,8 +33,10 @@ import com.landawn.abacus.util.cs;
  * the current {@link java.nio.ByteBuffer#position() position}. The position, limit, and mark are
  * preserved across calls to {@link #stringOf(ByteBuffer)} and {@link #byteArrayOf(ByteBuffer)}.</p>
  *
- * <p>There is no direct JDBC mapping; this type is intended for JSON/XML serialization contexts.
- * For database binary data, prefer {@link BytesType} or {@link BlobType}.</p>
+ * <p>JDBC {@code get}/{@code set} operations are inherited from {@link AbstractType} and therefore
+ * transfer the Base64 string via {@link java.sql.ResultSet#getString} /
+ * {@link java.sql.PreparedStatement#setString} ({@code VARCHAR}), rather than native binary columns.
+ * For database {@code BINARY}/{@code VARBINARY}/{@code BLOB} data, prefer {@link BytesType} or {@link BlobType}.</p>
  *
  * @see java.nio.ByteBuffer
  */
@@ -46,6 +50,8 @@ public class ByteBufferType extends AbstractType<ByteBuffer> {
     public static final String BYTE_BUFFER = "ByteBuffer";
 
     private final Class<ByteBuffer> typeClass;
+
+    private static final Class<? extends ByteBuffer> HEAP_BUFFER_CLASS = ByteBuffer.wrap(N.EMPTY_BYTE_ARRAY).getClass();
 
     /** Initialized only when a heap buffer does not satisfy the requested class. */
     private static final class DirectBufferClass {
@@ -116,7 +122,20 @@ public class ByteBufferType extends AbstractType<ByteBuffer> {
      */
     @Override
     public String stringOf(final ByteBuffer x) {
-        return x == null ? null : Strings.base64Encode(byteArrayOf(x));
+        if (x == null) {
+            return null;
+        }
+
+        final int len = x.position();
+
+        if (len == 0) {
+            return Strings.EMPTY;
+        } else if (x.hasArray() && x.arrayOffset() == 0 && len == x.array().length) {
+            return Base64.getEncoder().encodeToString(x.array());
+        } else {
+            final ByteBuffer encoded = Base64.getEncoder().encode(x.duplicate().position(0).limit(len));
+            return new String(encoded.array(), encoded.arrayOffset(), encoded.remaining(), StandardCharsets.ISO_8859_1);
+        }
     }
 
     /**
@@ -195,14 +214,21 @@ public class ByteBufferType extends AbstractType<ByteBuffer> {
 
     /**
      * Converts an arbitrary object to a {@link java.nio.ByteBuffer}.
-     * A {@code byte[]} is wrapped directly in a buffer of the handled class (sharing the array when that
-     * class is satisfied by a heap buffer, with the position at {@code bytes.length}); every other object is
-     * converted through its own type's string form and then {@link #valueOf(String)}, exactly as the
-     * inherited default does. Both routes therefore produce an instance of {@link #javaType()}.
+     * <ul>
+     *   <li>{@code null} returns {@code null}.</li>
+     *   <li>A {@code byte[]} is wrapped directly in a buffer of the handled class (sharing the array when that
+     *       class is satisfied by a heap buffer, with the position at {@code bytes.length}).</li>
+     *   <li>A {@link ByteBuffer} has its written content (bytes {@code 0..position-1}) copied directly into a
+     *       new heap or direct buffer of the handled class, positioned at {@code buf.position()}, without
+     *       modifying the source buffer's position, limit, or mark.</li>
+     *   <li>Every other object is converted through its own type's string form and then {@link #valueOf(String)},
+     *       exactly as the inherited default does.</li>
+     * </ul>
+     * All routes therefore produce an instance of {@link #javaType()}.
      *
      * @param obj the object to convert; may be {@code null}
-     * @return a buffer holding the byte array, the result of {@link #valueOf(String)} for any other
-     *         object, or {@code null} if {@code obj} is {@code null}
+     * @return a buffer holding the byte array or copied {@code ByteBuffer} content, the result of
+     *         {@link #valueOf(String)} for any other object, or {@code null} if {@code obj} is {@code null}
      * @throws IllegalArgumentException if the string form of {@code obj} is not valid Base64
      * @throws UnsupportedOperationException if content is supplied for a buffer class that neither a heap
      *         nor a direct buffer is an instance of
@@ -216,6 +242,18 @@ public class ByteBufferType extends AbstractType<ByteBuffer> {
         // Base64-decode that text.
         if (obj instanceof byte[] bytes) {
             return wrap(bytes);
+        } else if (obj instanceof ByteBuffer buf) {
+            final int len = buf.position();
+
+            if (typeClass.isAssignableFrom(HEAP_BUFFER_CLASS)) {
+                return ByteBufferType.valueOf(byteArrayOf(buf));
+            } else if (typeClass.isAssignableFrom(DirectBufferClass.TYPE)) {
+                final ByteBuffer directBuffer = ByteBuffer.allocateDirect(len);
+                directBuffer.put(buf.duplicate().position(0).limit(len));
+                return directBuffer;
+            }
+
+            throw new UnsupportedOperationException("Content construction is not supported for byte buffer class: " + typeClass.getName());
         }
 
         return super.valueOf(obj);
@@ -234,12 +272,18 @@ public class ByteBufferType extends AbstractType<ByteBuffer> {
      * }</pre>
      *
      * @param x the {@code ByteBuffer} to extract bytes from; must not be {@code null}
-     * @return a new byte array containing the buffer's written bytes (indices {@code 0..position-1})
+     * @return a byte array containing the buffer's written bytes (indices {@code 0..position-1})
      * @throws IllegalArgumentException if {@code x} is {@code null}
      */
     public static byte[] byteArrayOf(final ByteBuffer x) throws IllegalArgumentException {
         N.checkArgNotNull(x, cs.x);
-        final byte[] bytes = new byte[x.position()];
+        final int len = x.position();
+
+        if (len == 0) {
+            return N.EMPTY_BYTE_ARRAY;
+        }
+
+        final byte[] bytes = new byte[len];
 
         // Absolute bulk reads preserve position, limit and mark without allocating a duplicate buffer.
         x.get(0, bytes);

@@ -108,12 +108,13 @@ public class StreamReview20260924bTest extends TestBase {
         assertTrue(small instanceof ArrayBlockingQueue);
         assertEquals(64, small.remainingCapacity());
 
-        final BlockingQueue<Integer> atThreshold = Stream.newBoundedQueue(StreamBase.MAX_BUFFERED_SIZE);
+        // round 12, D7: the threshold is MAX_ARRAY_BLOCKING_QUEUE_CAPACITY (65,536, as in Seq), no longer MAX_BUFFERED_SIZE
+        final BlockingQueue<Integer> atThreshold = Stream.newBoundedQueue(StreamBase.MAX_ARRAY_BLOCKING_QUEUE_CAPACITY);
         assertTrue(atThreshold instanceof ArrayBlockingQueue);
 
-        final BlockingQueue<Integer> large = Stream.newBoundedQueue(StreamBase.MAX_BUFFERED_SIZE + 1);
+        final BlockingQueue<Integer> large = Stream.newBoundedQueue(StreamBase.MAX_ARRAY_BLOCKING_QUEUE_CAPACITY + 1);
         assertTrue(large instanceof LinkedBlockingQueue);
-        assertEquals(StreamBase.MAX_BUFFERED_SIZE + 1, large.remainingCapacity());
+        assertEquals(StreamBase.MAX_ARRAY_BLOCKING_QUEUE_CAPACITY + 1, large.remainingCapacity());
 
         final BlockingQueue<Integer> huge = Stream.newBoundedQueue(Integer.MAX_VALUE);
         assertEquals(Integer.MAX_VALUE, huge.remainingCapacity());

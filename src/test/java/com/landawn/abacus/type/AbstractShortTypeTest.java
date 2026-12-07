@@ -122,27 +122,27 @@ public class AbstractShortTypeTest extends TestBase {
     @Test
     public void testGetFromResultSetByIndex() throws SQLException {
         ResultSet rs = mock(ResultSet.class);
-        when(rs.getShort(1)).thenReturn((short) 123);
-        when(rs.getShort(2)).thenReturn((short) -456);
+        when(rs.getObject(1)).thenReturn((short) 123);
+        when(rs.getObject(2)).thenReturn((short) -456);
 
         assertEquals((short) 123, shortType.get(rs, 1));
         assertEquals((short) -456, shortType.get(rs, 2));
 
-        verify(rs).getShort(1);
-        verify(rs).getShort(2);
+        verify(rs).getObject(1);
+        verify(rs).getObject(2);
     }
 
     @Test
     public void testGetFromResultSetByLabel() throws SQLException {
         ResultSet rs = mock(ResultSet.class);
-        when(rs.getShort("id")).thenReturn((short) 789);
-        when(rs.getShort("count")).thenReturn((short) -100);
+        when(rs.getObject("id")).thenReturn((short) 789);
+        when(rs.getObject("count")).thenReturn((short) -100);
 
         assertEquals((short) 789, shortType.get(rs, "id"));
         assertEquals((short) -100, shortType.get(rs, "count"));
 
-        verify(rs).getShort("id");
-        verify(rs).getShort("count");
+        verify(rs).getObject("id");
+        verify(rs).getObject("count");
     }
 
     @Test

@@ -165,6 +165,22 @@ public class ExcelUtilAtomicWriteTest extends TestBase {
         assertNoTempFilesLeftBehind();
     }
 
+    @Test
+    public void testWriteRowsToSheetWithLongAndSurrogateBoundaryFileName() throws IOException {
+        // Long filename (near filesystem 255-char segment limit) with a surrogate pair straddling index 31..32
+        // must bound the sibling temp file prefix without splitting the surrogate pair or exceeding NAME_MAX.
+        final String longName = "a".repeat(31) + "\uD83D\uDE00" + "b".repeat(160) + ".xlsx";
+        final File target = tempDir.resolve(longName).toFile();
+
+        ExcelUtil.writeRowsToSheet("S", HEADERS, List.of(Arrays.asList("a", "b")), target);
+
+        assertTrue(target.length() > 0);
+        try (Workbook wb = WorkbookFactory.create(target)) {
+            assertEquals("h1", wb.getSheetAt(0).getRow(0).getCell(0).getStringCellValue());
+        }
+        assertNoTempFilesLeftBehind();
+    }
+
     private void assertNoTempFilesLeftBehind() {
         final String[] leftovers = tempDir.toFile().list((dir, name) -> name.endsWith(".tmp"));
         assertEquals(0, leftovers == null ? 0 : leftovers.length, "temporary files must be cleaned up: " + Arrays.toString(leftovers));

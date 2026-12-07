@@ -12,6 +12,8 @@ import java.io.ByteArrayInputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.UndeclaredThrowableException;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -528,5 +530,120 @@ public class TryTest extends TestBase {
         assertEquals("default", Try.call(() -> {
             throw new IOException("x");
         }, e -> true, "default"));
+    }
+
+    @Test
+    public void testUnwrappedWrapperPreservesSuppressedCloseFailure() {
+        final RuntimeException closeEx1 = new RuntimeException("close-exec");
+        final RuntimeException thrownExec = assertThrows(RuntimeException.class, () -> Try.with(new ThrowOnClose(closeEx1)).run(x -> {
+            throw new ExecutionException(new IOException("cause"));
+        }));
+        assertEquals(1, thrownExec.getSuppressed().length);
+        assertSame(closeEx1, thrownExec.getSuppressed()[0]);
+
+        final RuntimeException closeEx2 = new RuntimeException("close-ite");
+        final RuntimeException thrownIte = assertThrows(RuntimeException.class, () -> Try.with(new ThrowOnClose(closeEx2)).call(x -> {
+            throw new InvocationTargetException(new IOException("cause"));
+        }));
+        assertEquals(1, thrownIte.getSuppressed().length);
+        assertSame(closeEx2, thrownIte.getSuppressed()[0]);
+
+        final RuntimeException closeEx3 = new RuntimeException("close-ute");
+        final RuntimeException thrownUte = assertThrows(RuntimeException.class, () -> Try.with(new ThrowOnClose(closeEx3)).call(x -> {
+            throw new UndeclaredThrowableException(new IOException("cause"));
+        }, e -> false, () -> "fallback"));
+        assertEquals(1, thrownUte.getSuppressed().length);
+        assertSame(closeEx3, thrownUte.getSuppressed()[0]);
+
+        // A RuntimeException cause is thrown as it is and must not be modified (it may be shared), so the
+        // close failure suppressed on the discarded wrapper is not moved onto it.
+        final RuntimeException closeEx4 = new RuntimeException("close-pred-default");
+        final IllegalStateException cause4 = new IllegalStateException("cause");
+        final RuntimeException thrownPredDefault = assertThrows(RuntimeException.class, () -> Try.with(new ThrowOnClose(closeEx4)).call(x -> {
+            throw new ExecutionException(cause4);
+        }, e -> false, "fallback"));
+        assertSame(cause4, thrownPredDefault);
+        assertEquals(0, thrownPredDefault.getSuppressed().length);
+
+        final RuntimeException suppressedStatic = new RuntimeException("suppressed-static");
+        final ExecutionException wrappedStatic = new ExecutionException(new IOException("static-cause"));
+        wrappedStatic.addSuppressed(suppressedStatic);
+        final RuntimeException staticThrown = assertThrows(RuntimeException.class, () -> Try.call(() -> {
+            throw wrappedStatic;
+        }));
+        assertEquals(1, staticThrown.getSuppressed().length);
+        assertSame(suppressedStatic, staticThrown.getSuppressed()[0]);
+    }
+
+    @Test
+    public void testPeeledSharedFutureCauseIsNotMutatedByCloseFailures() {
+        final IllegalStateException stored = new IllegalStateException("stored in the future");
+        final java.util.concurrent.CompletableFuture<String> future = new java.util.concurrent.CompletableFuture<>();
+        future.completeExceptionally(stored);
+
+        for (int i = 0; i < 3; i++) {
+            final RuntimeException thrown = assertThrows(RuntimeException.class,
+                    () -> Try.with(new ThrowOnClose(new RuntimeException("close"))).call(x -> future.get()));
+            assertSame(stored, thrown);
+            assertEquals(0, stored.getSuppressed().length);
+
+            final RuntimeException thrownStatic = assertThrows(RuntimeException.class, () -> Try.call(() -> {
+                try (ThrowOnClose resource = new ThrowOnClose(new RuntimeException("close"))) {
+                    return future.get();
+                }
+            }));
+            assertSame(stored, thrownStatic);
+            assertEquals(0, stored.getSuppressed().length);
+        }
+
+        final ExecutionException later = assertThrows(ExecutionException.class, future::get);
+        assertSame(stored, later.getCause());
+        assertEquals(0, later.getCause().getSuppressed().length);
+    }
+
+    @Test
+    public void testLinearAndCyclicCauseChainsRestoreInterruptCleanly() {
+        Thread.interrupted();
+        try {
+            final IOException a = new IOException("cycle-a");
+            final IOException b = new IOException("cycle-b");
+            a.initCause(b);
+            b.initCause(a);
+            assertEquals("fallback", Try.call(() -> {
+                throw a;
+            }, "fallback"));
+            assertFalse(Thread.currentThread().isInterrupted());
+
+            final Exception deepInterrupted = new IOException("l1", new IllegalStateException("l2", new RuntimeException("l3", new InterruptedException())));
+            assertEquals("fallback", Try.call(() -> {
+                throw deepInterrupted;
+            }, "fallback"));
+            assertTrue(Thread.interrupted());
+
+            final Exception midSuppressed = new IllegalStateException("mid");
+            midSuppressed.addSuppressed(new InterruptedException("suppressed-mid"));
+            final Exception outerWithMidSuppressed = new IOException("outer", midSuppressed);
+            assertEquals("fallback", Try.call(() -> {
+                throw outerWithMidSuppressed;
+            }, "fallback"));
+            assertTrue(Thread.interrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    public void testCallTypedNullDefaultValueOverloads() {
+        assertNull(Try.call(() -> {
+            throw new IOException("fail");
+        }, ex -> ex instanceof IOException, (String) null));
+
+        assertNull(Try.with(new java.io.ByteArrayInputStream(new byte[0])).call(in -> {
+            throw new IOException("fail");
+        }, (String) null));
+
+        assertNull(Try.with(new java.io.ByteArrayInputStream(new byte[0])).call(in -> {
+            throw new IOException("fail");
+        }, ex -> ex instanceof IOException, (String) null));
     }
 }

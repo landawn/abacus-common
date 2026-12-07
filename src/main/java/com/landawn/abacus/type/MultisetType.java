@@ -157,7 +157,13 @@ public class MultisetType<E> extends AbstractType<Multiset<E>> {
      */
     @Override
     public String stringOf(final Multiset<E> x) throws RuntimeException {
-        return (x == null) ? null : Utils.jsonParser.serialize(x.toMap(), Utils.jsc);
+        if (x == null) {
+            return null;
+        } else if (x.isEmpty()) {
+            return "{}";
+        }
+
+        return Utils.jsonParser.serialize(x.toMap(), Utils.jsc);
     }
 
     /**
@@ -188,8 +194,10 @@ public class MultisetType<E> extends AbstractType<Multiset<E>> {
     @Override
     public Multiset<E> valueOf(final String str)
             throws ParsingException, IllegalArgumentException, NumberFormatException, ArithmeticException, RuntimeException {
-        if (Strings.isEmpty(str) || Strings.isBlank(str)) {
+        if (Strings.isBlank(str)) {
             return null; // NOSONAR
+        } else if ("{}".equals(str)) {
+            return N.newMultiset();
         }
 
         final Map<E, Integer> map = Utils.jsonParser.deserialize(str, jdc, Map.class);

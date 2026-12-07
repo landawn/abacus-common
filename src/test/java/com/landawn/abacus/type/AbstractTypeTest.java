@@ -689,4 +689,79 @@ public class AbstractTypeTest extends TestBase {
         listType.appendTo(custom, new ArrayList<>(Arrays.asList("a", null)));
         assertEquals("[a, null]", target.toString());
     }
+
+    @Test
+    public void testParseIntAndParseLong_directHexTokensWithAndWithoutLSuffix() {
+        // Direct AbstractType.parseInt hex tokens (length > 9 enters fallback path)
+        assertEquals(31, AbstractType.parseInt("0x00000001F".toCharArray(), 0, 11));
+        assertEquals(29, AbstractType.parseInt("0x00000001D".toCharArray(), 0, 11));
+        assertEquals(31, AbstractType.parseInt("0x00000001FL".toCharArray(), 0, 12));
+        assertEquals(31, AbstractType.parseInt("0x00000001fl".toCharArray(), 0, 12));
+        assertEquals(16, AbstractType.parseInt("0x000000010L".toCharArray(), 0, 12));
+        // Length 10 hex token ending in L must not decrement to length 9 and enter the decimal-only branch
+        assertEquals(1, AbstractType.parseInt("0x0000001L".toCharArray(), 0, 10));
+        assertEquals(-31, AbstractType.parseInt("-0x0000001FL".toCharArray(), 0, 12));
+        assertEquals(31, AbstractType.parseInt("+0X0000001FL".toCharArray(), 0, 12));
+        assertEquals(31, AbstractType.parseInt("#00000001FL".toCharArray(), 0, 11));
+        assertEquals(31, AbstractType.parseInt("__0x00000001FL__".toCharArray(), 2, 12));
+        assertThrows(NumberFormatException.class, () -> AbstractType.parseInt("0x00000001LL".toCharArray(), 0, 12));
+        assertThrows(NumberFormatException.class, () -> AbstractType.parseInt("0x00000001G".toCharArray(), 0, 11));
+
+        // Direct AbstractType.parseLong hex tokens (length > 18 enters fallback path)
+        assertEquals(31L, AbstractType.parseLong("0x00000000000000001F".toCharArray(), 0, 20));
+        assertEquals(29L, AbstractType.parseLong("0x00000000000000001D".toCharArray(), 0, 20));
+        assertEquals(31L, AbstractType.parseLong("0x00000000000000001FL".toCharArray(), 0, 21));
+        assertEquals(31L, AbstractType.parseLong("0x00000000000000001fl".toCharArray(), 0, 21));
+        assertEquals(16L, AbstractType.parseLong("0x000000000000000010L".toCharArray(), 0, 21));
+        // Length 19 hex token ending in L must not decrement to length 18 and enter the decimal-only branch
+        assertEquals(1L, AbstractType.parseLong("0x0000000000000001L".toCharArray(), 0, 19));
+        assertEquals(-31L, AbstractType.parseLong("-0x0000000000000001FL".toCharArray(), 0, 21));
+        assertEquals(31L, AbstractType.parseLong("+0X0000000000000001FL".toCharArray(), 0, 21));
+        assertEquals(31L, AbstractType.parseLong("#00000000000000001FL".toCharArray(), 0, 20));
+        assertEquals(31L, AbstractType.parseLong("__0x00000000000000001FL__".toCharArray(), 2, 21));
+        assertThrows(NumberFormatException.class, () -> AbstractType.parseLong("0x00000000000000001LL".toCharArray(), 0, 21));
+    }
+
+    // A radix-prefixed token short enough for the digit-only branches (length 2..9 for parseInt, 2..18 for parseLong)
+    // used to be rejected at 'x'/'#'; it is now deferred to Numbers.toInt/toLong like the long tokens above.
+    @Test
+    public void testParseIntAndParseLong_shortHexTokensWithAndWithoutLSuffix() {
+        assertEquals(31, AbstractType.parseInt("0x1F".toCharArray(), 0, 4));
+        assertEquals(31, AbstractType.parseInt("0X1f".toCharArray(), 0, 4));
+        assertEquals(31, AbstractType.parseInt("#1F".toCharArray(), 0, 3));
+        assertEquals(1, AbstractType.parseInt("#1".toCharArray(), 0, 2));
+        assertEquals(-31, AbstractType.parseInt("-0x1F".toCharArray(), 0, 5));
+        assertEquals(31, AbstractType.parseInt("+0x1F".toCharArray(), 0, 5));
+        assertEquals(31, AbstractType.parseInt("0x1FL".toCharArray(), 0, 5));
+        assertEquals(31, AbstractType.parseInt("0x1fl".toCharArray(), 0, 5));
+        assertEquals(29, AbstractType.parseInt("0x1D".toCharArray(), 0, 4));
+        assertEquals(16, AbstractType.parseInt("0x10L".toCharArray(), 0, 5));
+        assertEquals(31, AbstractType.parseInt("__0x1F__".toCharArray(), 2, 4));
+        assertEquals(Integer.MAX_VALUE, AbstractType.parseInt("0x7FFFFFFF".toCharArray(), 0, 10));
+        assertThrows(NumberFormatException.class, () -> AbstractType.parseInt("0x1G".toCharArray(), 0, 4));
+        assertThrows(NumberFormatException.class, () -> AbstractType.parseInt("0x".toCharArray(), 0, 2));
+
+        assertEquals(31L, AbstractType.parseLong("0x1F".toCharArray(), 0, 4));
+        assertEquals(31L, AbstractType.parseLong("0X1f".toCharArray(), 0, 4));
+        assertEquals(31L, AbstractType.parseLong("#1F".toCharArray(), 0, 3));
+        assertEquals(1L, AbstractType.parseLong("#1".toCharArray(), 0, 2));
+        assertEquals(-31L, AbstractType.parseLong("-0x1F".toCharArray(), 0, 5));
+        assertEquals(31L, AbstractType.parseLong("+0x1F".toCharArray(), 0, 5));
+        assertEquals(31L, AbstractType.parseLong("0x1FL".toCharArray(), 0, 5));
+        assertEquals(31L, AbstractType.parseLong("0x1fl".toCharArray(), 0, 5));
+        assertEquals(29L, AbstractType.parseLong("0x1D".toCharArray(), 0, 4));
+        assertEquals(16L, AbstractType.parseLong("0x10L".toCharArray(), 0, 5));
+        assertEquals(31L, AbstractType.parseLong("__0x1F__".toCharArray(), 2, 4));
+        assertEquals(0xFFFFFFFFFFL, AbstractType.parseLong("0xFFFFFFFFFF".toCharArray(), 0, 12));
+        assertThrows(NumberFormatException.class, () -> AbstractType.parseLong("0x1G".toCharArray(), 0, 4));
+        assertThrows(NumberFormatException.class, () -> AbstractType.parseLong("0x".toCharArray(), 0, 2));
+
+        // Non-prefixed tokens keep the digit-only fast path and its diagnostics.
+        assertEquals(12, AbstractType.parseInt("12L".toCharArray(), 0, 3));
+        assertEquals(-12L, AbstractType.parseLong("-12L".toCharArray(), 0, 4));
+        assertEquals("Invalid numeric String: \"1x2\"",
+                assertThrows(NumberFormatException.class, () -> AbstractType.parseInt("1x2".toCharArray(), 0, 3)).getMessage());
+        assertEquals("Invalid numeric String: \"1x2\"",
+                assertThrows(NumberFormatException.class, () -> AbstractType.parseLong("1x2".toCharArray(), 0, 3)).getMessage());
+    }
 }

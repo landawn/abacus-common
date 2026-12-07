@@ -92,7 +92,21 @@ public class LongStreamLifecycleTest extends LongStreamTestSupport {
             return LongStream.of(1L).onClose(closed::incrementAndGet);
         });
 
+        // deep review 2026-11-30 (round 6, primitive defer): closing an untraversed deferred stream no longer calls the
+        // supplier, as Stream.defer (it was called once so that the supplied stream could be closed: 1 and 1) ...
         stream.close();
+
+        assertEquals(0, calls.get());
+        assertEquals(0, closed.get());
+
+        // ... and once a traversal has started, the close closes the supplied stream as before.
+        final LongStream traversed = LongStream.defer(() -> {
+            calls.incrementAndGet();
+            return LongStream.of(1L).onClose(closed::incrementAndGet);
+        });
+
+        assertTrue(traversed.iterator().hasNext());
+        traversed.close();
 
         assertEquals(1, calls.get());
         assertEquals(1, closed.get());

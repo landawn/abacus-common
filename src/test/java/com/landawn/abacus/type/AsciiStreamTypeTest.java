@@ -170,4 +170,21 @@ public class AsciiStreamTypeTest extends TestBase {
         IOException actual = org.junit.jupiter.api.Assertions.assertThrows(IOException.class, () -> asciiStreamType.serializeTo(writer, failing, null));
         org.junit.jupiter.api.Assertions.assertSame(expected, actual);
     }
+
+    @Test
+    public void testSerializeTo_SubclassOverrideHonored() throws IOException {
+        final AsciiStreamType custom = new AsciiStreamType() {
+            @Override
+            public String stringOf(final InputStream x) {
+                return "CUSTOM_ASCII";
+            }
+        };
+        final com.landawn.abacus.util.BufferedJsonWriter jsonWriter = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            custom.serializeTo(jsonWriter, new ByteArrayInputStream("raw".getBytes()), com.landawn.abacus.parser.JsonSerConfig.create());
+            org.junit.jupiter.api.Assertions.assertEquals("\"CUSTOM_ASCII\"", jsonWriter.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(jsonWriter);
+        }
+    }
 }

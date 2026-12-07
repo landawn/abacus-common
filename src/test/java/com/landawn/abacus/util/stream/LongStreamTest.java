@@ -8,7 +8,10 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Iterator;
+import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -408,7 +411,8 @@ public class LongStreamTest extends LongStreamTestSupport {
     }
 
     // G121-01: a failing zipFunction or nextSelector inside toArray()/toList() leaves the iterator exactly where element-by-element
-    // traversal leaves it (zip(a, b)/zip(a, b, c) advance before the call, the padded zips and merge do not) (pin)
+    // traversal leaves it (zip(a, b)/zip(a, b, c) and, since deep review 2026-12-04, the padded zips advance before the
+    // call, so the failed tuple is dropped; merge does not) (pin)
     @org.junit.jupiter.api.Test
     public void testZipAndMergeArrays_failingCallbackKeepsIteratorState() {
         final long[] a = g121Of(1, 2, 3, 4, 5);
@@ -455,8 +459,8 @@ public class LongStreamTest extends LongStreamTestSupport {
             }).iterator();
             org.junit.jupiter.api.Assertions.assertEquals("pad2",
                     org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, () -> g121Bulk(pad2, useList)).getMessage());
-            org.junit.jupiter.api.Assertions.assertArrayEquals(g121Of(33, 44, 55, 59), g121Drain(pad2));
-            org.junit.jupiter.api.Assertions.assertEquals(7, calls[0]);
+            org.junit.jupiter.api.Assertions.assertArrayEquals(g121Of(44, 55, 59), g121Drain(pad2));
+            org.junit.jupiter.api.Assertions.assertEquals(6, calls[0]);
 
             calls[0] = 0;
             final com.landawn.abacus.util.LongIterator pad3 = LongStream.zip(a, b, c, (long) -1, (long) -2, (long) -3, (x, y, z) -> {
@@ -468,8 +472,8 @@ public class LongStreamTest extends LongStreamTestSupport {
             }).iterator();
             org.junit.jupiter.api.Assertions.assertEquals("pad3",
                     org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, () -> g121Bulk(pad3, useList)).getMessage());
-            org.junit.jupiter.api.Assertions.assertArrayEquals(g121Of(659, 697), g121Drain(pad3));
-            org.junit.jupiter.api.Assertions.assertEquals(8, calls[0]);
+            org.junit.jupiter.api.Assertions.assertArrayEquals(g121Of(697), g121Drain(pad3));
+            org.junit.jupiter.api.Assertions.assertEquals(7, calls[0]);
 
             calls[0] = 0;
             final com.landawn.abacus.util.LongIterator merge = LongStream.merge(g121Of(1, 3, 5), g121Of(2, 4, 6), (x, y) -> {
@@ -1076,5 +1080,175 @@ public class LongStreamTest extends LongStreamTestSupport {
     public void testRepeatHugeToArrayRejected() {
         final LongIteratorEx iter = LongStream.repeat(1L, Long.MAX_VALUE).iteratorEx();
         assertThrows(IllegalStateException.class, iter::toArray);
+    }
+
+    @Test
+    public void testConcatListFailureRecoveryOnSkip() {
+        final List<long[]> flaky = new ArrayList<long[]>() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public Iterator<long[]> iterator() {
+                return new Iterator<long[]>() {
+                    private int step = 0;
+                    private boolean failedOnce = false;
+
+                    @Override
+                    public boolean hasNext() {
+                        if (step == 1 && !failedOnce) {
+                            failedOnce = true;
+                            throw new IllegalStateException("chunk 2 unavailable");
+                        }
+                        return step < 2;
+                    }
+
+                    @Override
+                    public long[] next() {
+                        if (!hasNext()) {
+                            throw new NoSuchElementException();
+                        }
+                        return step++ == 0 ? new long[] { 1L, 2L } : new long[] { 3L, 4L, 5L };
+                    }
+                };
+            }
+        };
+        flaky.add(new long[] { 1L, 2L });
+        flaky.add(new long[] { 3L, 4L, 5L });
+
+        final LongIterator iter = LongStream.concat(flaky).skip(3).iterator();
+        assertThrows(IllegalStateException.class, iter::hasNext);
+        assertTrue(iter.hasNext());
+        assertEquals(4L, iter.nextLong());
+        assertEquals(5L, iter.nextLong());
+        assertFalse(iter.hasNext());
+
+        final LongIteratorEx direct = LongStream.concat(Arrays.asList(new long[] { 1L, 2L }, new long[] { 3L, 4L, 5L })).iteratorEx();
+        assertFalse(direct.supportsFailureAtomicAdvance());
+        direct.advance(3);
+        assertArrayEquals(new long[] { 4L, 5L }, direct.toArray());
+
+        // advance() itself (used by step() and by direct callers, not by skip()) consumes whole chunks: when fetching
+        // the next chunk fails, the position stays after the chunks already consumed and the next pull resumes there.
+        final LongIteratorEx flakyAdvance = LongStream.concat(flaky).iteratorEx();
+        assertThrows(IllegalStateException.class, () -> flakyAdvance.advance(3));
+        assertEquals(3L, flakyAdvance.nextLong());
+    }
+
+    // Tagged "slow-test": this is a complexity check on a timer (an element-by-element advance would need minutes
+    // and, being a CPU loop, cannot be interrupted by the timeout), so it stays out of the regular suite
+    // (AbacusCoreTestSuite excludes "slow-test"). Run it directly when changing concat(List).
+    @org.junit.jupiter.api.Tag("slow-test")
+    @Test
+    public void testConcatListBulkAdvanceSkipsWholeChunks() {
+        // advance() skips the rest of a chunk in one step instead of pulling it element by element: 10^11 elements
+        // (one shared row repeated 10^6 times) are skipped in milliseconds, while an element-by-element advance (the
+        // r144 behaviour) needs minutes. step() reaches the same advance() for its gap.
+        final long[] row = new long[100_000];
+        for (int i = 0; i < row.length; i++) {
+            row[i] = i;
+        }
+        final List<long[]> rows = java.util.Collections.nCopies(1_000_000, row);
+        final long total = (long) row.length * rows.size();
+        org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(10), () -> {
+            final LongIteratorEx bulk = LongStream.concat(rows).iteratorEx();
+            bulk.advance(total - 2);
+            assertArrayEquals(new long[] { row[row.length - 2], row[row.length - 1] }, bulk.toArray());
+            assertArrayEquals(new long[] { row[0], row[row.length - 1] }, LongStream.concat(rows).step(total - 1).toArray());
+        });
+    }
+
+    @Test
+    public void testConcatCollectionReentrantCloseWithThreeStreams() {
+        final LongIterator[] iterHolder = new LongIterator[1];
+        final AtomicInteger s1CloseCount = new AtomicInteger();
+        final AtomicInteger s2CloseCount = new AtomicInteger();
+        final AtomicInteger s3CloseCount = new AtomicInteger();
+
+        final LongStream s1 = LongStream.of(1L).onClose(() -> {
+            s1CloseCount.incrementAndGet();
+            iterHolder[0].hasNext();
+        });
+        final LongStream s2 = LongStream.of(2L, 3L).onClose(s2CloseCount::incrementAndGet);
+        final LongStream s3 = LongStream.of(4L, 5L).onClose(s3CloseCount::incrementAndGet);
+
+        try (LongStream concat = LongStream.concat(Arrays.asList(s1, s2, s3))) {
+            final LongIterator iter = concat.iterator();
+            iterHolder[0] = iter;
+
+            assertEquals(1L, iter.nextLong());
+            assertTrue(iter.hasNext());
+            assertEquals(1, s1CloseCount.get());
+            assertEquals(0, s2CloseCount.get());
+            assertEquals(2L, iter.nextLong());
+            assertEquals(3L, iter.nextLong());
+            assertTrue(iter.hasNext());
+            assertEquals(1, s2CloseCount.get());
+            assertEquals(4L, iter.nextLong());
+            assertEquals(5L, iter.nextLong());
+            assertFalse(iter.hasNext());
+        }
+        assertEquals(1, s1CloseCount.get());
+        assertEquals(1, s2CloseCount.get());
+        assertEquals(1, s3CloseCount.get());
+
+        final LongIterator[] iterHolder2 = new LongIterator[1];
+        final long[] reentrantVal = new long[1];
+        final AtomicInteger s2CloseCount2 = new AtomicInteger();
+        final LongStream a1 = LongStream.of(10L).onClose(() -> reentrantVal[0] = iterHolder2[0].nextLong());
+        final LongStream a2 = LongStream.of(20L).onClose(s2CloseCount2::incrementAndGet);
+        final LongStream a3 = LongStream.of(30L);
+
+        try (LongStream concat2 = LongStream.concat(Arrays.asList(a1, a2, a3))) {
+            final LongIterator iter2 = concat2.iterator();
+            iterHolder2[0] = iter2;
+
+            assertEquals(10L, iter2.nextLong());
+            assertTrue(iter2.hasNext());
+            assertEquals(20L, reentrantVal[0]);
+            assertEquals(1, s2CloseCount2.get());
+            assertEquals(30L, iter2.nextLong());
+            assertFalse(iter2.hasNext());
+        }
+    }
+
+    @Test
+    public void testConcatIteratorsSnapshotAndNullEntries() {
+        final List<LongIterator> mutable = new ArrayList<>();
+        mutable.add(null);
+        mutable.add(LongIterator.of(1L, 2L));
+        mutable.add(null);
+        mutable.add(LongIterator.of(3L));
+        mutable.add(null);
+
+        final LongStream stream = LongStream.concatIterators(mutable);
+        // Mutating/clearing the source collection after stream creation must not affect traversal
+        mutable.clear();
+        mutable.add(LongIterator.of(99L));
+
+        assertArrayEquals(new long[] { 1L, 2L, 3L }, stream.toArray());
+
+        // A collection containing only null iterators yields an empty stream
+        assertArrayEquals(new long[0], LongStream.concatIterators(Arrays.<LongIterator> asList(null, null)).toArray());
+    }
+
+    @Test
+    public void testRepeatSortedAndMaxArraySize() {
+        assertTrue(LongStream.repeat(5L, 0).isSorted());
+        assertTrue(LongStream.repeat(5L, 3).isSorted());
+        assertTrue(LongStream.repeat(5L, 15).isSorted());
+
+        final long[] fifteen = LongStream.repeat(7L, 15).toLongList().toArray();
+        assertEquals(15, fifteen.length);
+        for (final long e : fifteen) {
+            assertEquals(7L, e);
+        }
+
+        // Exact Integer.MAX_VALUE - 8 boundary: Integer.MAX_VALUE - 7 remaining elements must fail without allocating
+        final LongIteratorEx tooBig = LongStream.repeat(1L, Integer.MAX_VALUE - 7L).iteratorEx();
+        assertThrows(IllegalStateException.class, tooBig::toArray);
+
+        // Advancing down to a small count allows toArray() to succeed
+        tooBig.advance(Integer.MAX_VALUE - 10L);
+        assertArrayEquals(new long[] { 1L, 1L, 1L }, tooBig.toArray());
     }
 }

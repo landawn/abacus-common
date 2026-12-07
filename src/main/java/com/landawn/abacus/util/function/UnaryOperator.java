@@ -34,6 +34,24 @@ import com.landawn.abacus.util.cs;
 @FunctionalInterface
 public interface UnaryOperator<T> extends Function<T, T>, Throwables.UnaryOperator<T, RuntimeException>, java.util.function.UnaryOperator<T> { //NOSONAR
     /**
+     * Applies this operator to the given operand.
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * UnaryOperator<Integer> doubleIt = n -> n * 2;
+     * Integer result = doubleIt.apply(5);   // Returns 10
+     *
+     * UnaryOperator<String> trim = String::trim;
+     * String trimmed = trim.apply("  hello  ");   // Returns "hello"
+     * }</pre>
+     *
+     * @param t the operand
+     * @return the operator result
+     */
+    @Override
+    T apply(T t);
+
+    /**
      * Returns a composed operator that first applies the before operator to its input,
      * and then applies this operator to the result. If evaluation of either operator
      * throws an exception, it is relayed to the caller of the composed operator.
@@ -52,6 +70,11 @@ public interface UnaryOperator<T> extends Function<T, T>, Throwables.UnaryOperat
      * UnaryOperator<Integer> addTenThenDouble = doubleIt.compose(addTen);
      * Integer result2 = addTenThenDouble.apply(5);   // returns 30 ((5 + 10) * 2)
      * }</pre>
+     *
+     * <p><b>Overload note:</b> This overload is more specific than the inherited
+     * {@link Function#compose(java.util.function.Function)}. When composing with an implicitly-typed lambda or
+     * inexact method reference whose input type differs from {@code T}, supply an explicit parameter type or
+     * widen the receiver to {@code Function<T, T>}.</p>
      *
      * @param before the operator to apply before this operator is applied.
      * @return a composed operator that first applies the before operator and then applies this operator
@@ -83,6 +106,11 @@ public interface UnaryOperator<T> extends Function<T, T>, Throwables.UnaryOperat
      * UnaryOperator<Integer> doubleThenAddTen = doubleIt.andThen(addTen);
      * Integer result2 = doubleThenAddTen.apply(5);   // returns 20 ((5 * 2) + 10)
      * }</pre>
+     *
+     * <p><b>Overload note:</b> This overload is more specific than the inherited
+     * {@link Function#andThen(java.util.function.Function)}. When composing with an implicitly-typed lambda or
+     * inexact method reference whose return type differs from {@code T}, supply an explicit parameter type or
+     * widen the receiver to {@code Function<T, T>}.</p>
      *
      * @param after the operator to apply after this operator is applied.
      * @return a composed operator that first applies this operator and then applies the after operator

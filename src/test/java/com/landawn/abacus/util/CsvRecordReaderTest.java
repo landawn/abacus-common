@@ -12,6 +12,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.IOException;
 import java.io.Reader;
 import java.io.StringReader;
+import java.lang.reflect.Field;
 import java.util.List;
 import java.util.function.BiConsumer;
 
@@ -384,5 +385,29 @@ class CsvRecordReaderTest extends TestBase {
         assertEquals("b\",c", physical.nextRecordText(PHYSICAL_LINE_PARSER));
         assertNull(physical.nextRecordText(PHYSICAL_LINE_PARSER));
         assertThrows(IllegalArgumentException.class, () -> physical.nextRecordText(null));
+    }
+
+    @Test
+    void oversizedUnterminatedQuotedBuffersAreReleasedOnFailure() throws Exception {
+        final int maxRetained = 64 * 1024;
+        final String hugeUnterminated = "\"" + "x".repeat(70_000);
+
+        final CsvRecordReader framingFailure = new CsvRecordReader(new StringReader(hugeUnterminated));
+        assertThrows(ParsingException.class, () -> framingFailure.nextRecord(CsvUtil.CSV_LINE_PARSER));
+        for (final String name : new String[] { "spannedRecord", "recordChars", "recordBuilder", "fieldBuilder" }) {
+            assertTrue(capacityOf(framingFailure, name) <= maxRetained, name);
+        }
+
+        final CsvRecordReader fieldFailure = new CsvRecordReader(new StringReader(hugeUnterminated));
+        assertTrue(fieldFailure.nextRecord(PHYSICAL_LINE_PARSER));
+        assertThrows(ParsingException.class, () -> fieldFailure.parseRecordInto(CsvUtil.CSV_LINE_PARSER, new String[1]));
+        assertTrue(capacityOf(fieldFailure, "fieldBuilder") <= maxRetained);
+    }
+
+    private static int capacityOf(final Object reader, final String name) throws Exception {
+        final Field field = reader.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        final Object value = field.get(reader);
+        return value == null ? 0 : value instanceof char[] chars ? chars.length : ((StringBuilder) value).capacity();
     }
 }

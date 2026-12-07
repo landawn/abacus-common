@@ -18,11 +18,11 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.PushbackInputStream;
 import java.net.URL;
 import java.nio.charset.Charset;
 import java.time.Duration;
 import java.util.Collection;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Executor;
@@ -34,8 +34,6 @@ import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.exception.HttpResponseException;
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.exception.UncheckedIOException;
-import com.landawn.abacus.parser.KryoParser;
-import com.landawn.abacus.parser.ParserFactory;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.parser.ParserUtil.PropInfo;
@@ -121,8 +119,9 @@ public final class OkHttpRequest {
 
     private static final MediaType APPLICATION_JSON_MEDIA_TYPE = MediaType.get(HttpHeaders.Values.APPLICATION_JSON);
     private static final MediaType APPLICATION_XML_MEDIA_TYPE = MediaType.get(HttpHeaders.Values.APPLICATION_XML);
-
-    private static final KryoParser KRYO_PARSER = ParserFactory.isKryoParserAvailable() ? ParserFactory.createKryoParser() : null;
+    private static final Headers EMPTY_HEADERS = new Headers.Builder().build();
+    private static final RequestBody EMPTY_BODY = RequestBody.create(N.EMPTY_BYTE_ARRAY, null);
+    private static final FormBody EMPTY_FORM_BODY = new FormBody.Builder().build();
 
     /**
      * The client used by the {@code url(..)} factories, and the base every timeout-configured client
@@ -143,6 +142,7 @@ public final class OkHttpRequest {
 
     private final OkHttpClient httpClient;
     private OkHttpClient.Builder httpClientBuilder;
+    private OkHttpClient derivedHttpClient;
     private final Request.Builder requestBuilder;
     private RequestBody body;
 
@@ -332,6 +332,10 @@ public final class OkHttpRequest {
         N.checkArgNotNegative(connectTimeoutInMillis, cs.connectTimeoutInMillis);
         N.checkArgNotNegative(readTimeoutInMillis, cs.readTimeoutInMillis);
 
+        if (connectTimeoutInMillis == DEFAULT_CLIENT.connectTimeoutMillis() && readTimeoutInMillis == DEFAULT_CLIENT.readTimeoutMillis()) {
+            return DEFAULT_CLIENT;
+        }
+
         return DEFAULT_CLIENT.newBuilder()
                 .connectTimeout(connectTimeoutInMillis, TimeUnit.MILLISECONDS)
                 .readTimeout(readTimeoutInMillis, TimeUnit.MILLISECONDS)
@@ -401,6 +405,7 @@ public final class OkHttpRequest {
      * @return the per-request client builder
      */
     private OkHttpClient.Builder clientBuilder() {
+        derivedHttpClient = null;
         if (httpClientBuilder == null) {
             httpClientBuilder = httpClient.newBuilder();
         }
@@ -796,7 +801,7 @@ public final class OkHttpRequest {
      *     .get(String.class);
      * }</pre>
      *
-     * @param headers A map containing header names and values
+     * @param headers A map containing header names and values; {@code null} or an empty map is ignored (no-op)
      * @return This OkHttpRequest instance for method chaining
      * @throws IllegalArgumentException if a header name is {@code null} or empty, or a name or formatted value contains a character rejected by OkHttp.
      * @throws ArithmeticException if a header value is an {@link java.time.Instant} whose epoch-millisecond value overflows a {@code long}
@@ -856,36 +861,57 @@ public final class OkHttpRequest {
      * // req.get();   // returns the response when executed (network)
      * }</pre>
      *
-     * @param headers the HttpHeaders object containing all headers to set
+     * @param headers the HttpHeaders object containing all headers to set; {@code null} or empty clears all existing headers
      * @return this OkHttpRequest instance for method chaining
      * @throws ArithmeticException if a header value is an {@link java.time.Instant} whose epoch-millisecond value overflows a {@code long}
-     * @throws IllegalArgumentException if a header name in {@code headers} is empty, or a name or formatted value contains a character
+     * @throws IllegalArgumentException if a header name in {@code headers} is {@code null} or empty, or a name or formatted value contains a character
      *         rejected by OkHttp.
      * @see Request.Builder#headers(Headers)
      * @see HttpHeaders
      */
     public OkHttpRequest setHeaders(final HttpHeaders headers) throws ArithmeticException, IllegalArgumentException {
+        if (headers == null || headers.isEmpty()) {
+            return setHeaders(EMPTY_HEADERS);
+        }
+
         final Headers.Builder builder = new Headers.Builder();
 
-        if (headers != null && !headers.isEmpty()) {
-            for (final String headerName : headers.headerNames()) {
-                final Object headerValue = headers.get(headerName);
+        for (final Map.Entry<String, Object> entry : headers.map.entrySet()) {
+            final String headerName = entry.getKey();
+            N.checkArgNotNull(headerName, cs.name);
+            final Object headerValue = entry.getValue();
 
-                // A collection-valued header is emitted as repeated header lines rather than being
-                // collapsed into one comma-joined value, which reorders values when the bridge goes through
-                // a HashMap. Cookie is the exception: RFC 6265 5.4 allows a request only one Cookie line, so
-                // the field-aware HttpHeaders.valueOf(name, value) joins its cookie-pairs with "; " instead.
-                if (headerValue instanceof Collection && !HttpHeaders.Names.COOKIE.equalsIgnoreCase(headerName)) {
-                    for (final Object element : (Collection<?>) headerValue) {
+            // A collection-valued header is emitted as repeated header lines rather than being
+            // collapsed into one comma-joined value, which reorders values when the bridge goes through
+            // a HashMap. Cookie is the exception: RFC 6265 5.4 allows a request only one Cookie line, so
+            // the field-aware HttpHeaders.valueOf(name, value) joins its cookie-pairs with "; " instead.
+            if (headerValue instanceof Collection && !HttpHeaders.Names.COOKIE.equalsIgnoreCase(headerName)) {
+                final Collection<?> elements = (Collection<?>) headerValue;
+                if (elements.isEmpty()) {
+                    validateOkHttpHeaderName(headerName);
+                } else {
+                    for (final Object element : elements) {
                         builder.add(headerName, HttpHeaders.valueOf(element));
                     }
-                } else {
-                    builder.add(headerName, HttpHeaders.valueOf(headerName, headerValue));
                 }
+            } else {
+                builder.add(headerName, HttpHeaders.valueOf(headerName, headerValue));
             }
         }
 
         return setHeaders(builder.build());
+    }
+
+    private static void validateOkHttpHeaderName(final String name) {
+        if (name.isEmpty()) {
+            throw new IllegalArgumentException("name is empty");
+        }
+        for (int i = 0, len = name.length(); i < len; i++) {
+            final char c = name.charAt(i);
+            if (c <= '\u0020' || c >= '\u007f') {
+                throw new IllegalArgumentException(String.format("Unexpected char %#04x at %d in header name: %s", (int) c, i, name));
+            }
+        }
     }
 
     /**
@@ -1106,7 +1132,7 @@ public final class OkHttpRequest {
      */
     public OkHttpRequest formBody(final Map<?, ?> formBodyByMap) throws IllegalArgumentException {
         if (N.isEmpty(formBodyByMap)) {
-            body = new FormBody.Builder().build();
+            body = EMPTY_FORM_BODY;
             return this;
         }
 
@@ -1148,7 +1174,7 @@ public final class OkHttpRequest {
      */
     public OkHttpRequest formBody(final Object formBodyByBean) throws IllegalArgumentException {
         if (formBodyByBean == null) {
-            body = new FormBody.Builder().build();
+            body = EMPTY_FORM_BODY;
             return this;
         }
 
@@ -1336,7 +1362,8 @@ public final class OkHttpRequest {
      *
      * @param <T> The type of the response object
      * @param resultClass The class of the expected response object
-     * @return The deserialized response body
+     * @return The deserialized response body, {@code null} when {@code resultClass} is {@code Void.class} or {@code void.class},
+     *         or the raw {@link Response} (which the caller must close) when {@code resultClass} is {@code Response.class}
      * @throws IllegalArgumentException if {@code resultClass} is {@code null} or {@link HttpResponse}, a
      *         request body has been configured on this request (OkHttp forbids a body on GET),
      *         the request URL is not a valid HTTP or HTTPS URL, or the configured query cannot be encoded into it
@@ -1385,7 +1412,8 @@ public final class OkHttpRequest {
      *
      * @param <T> The type of the response object
      * @param resultClass The class of the expected response object
-     * @return The deserialized response body
+     * @return The deserialized response body, {@code null} when {@code resultClass} is {@code Void.class} or {@code void.class},
+     *         or the raw {@link Response} (which the caller must close) when {@code resultClass} is {@code Response.class}
      * @throws IllegalArgumentException if {@code resultClass} is {@code null} or is the abacus {@link HttpResponse} class,
      *         the request URL is not a valid HTTP or HTTPS URL, or the configured query cannot be encoded into it
      *         (for example a query {@code Map} with a {@code null} key)
@@ -1433,7 +1461,8 @@ public final class OkHttpRequest {
      *
      * @param <T> The type of the response object
      * @param resultClass The class of the expected response object
-     * @return The deserialized response body
+     * @return The deserialized response body, {@code null} when {@code resultClass} is {@code Void.class} or {@code void.class},
+     *         or the raw {@link Response} (which the caller must close) when {@code resultClass} is {@code Response.class}
      * @throws IllegalArgumentException if {@code resultClass} is {@code null} or is the abacus {@link HttpResponse} class,
      *         the request URL is not a valid HTTP or HTTPS URL, or the configured query cannot be encoded into it
      *         (for example a query {@code Map} with a {@code null} key)
@@ -1481,7 +1510,8 @@ public final class OkHttpRequest {
      *
      * @param <T> The type of the response object
      * @param resultClass The class of the expected response object
-     * @return The deserialized response body
+     * @return The deserialized response body, {@code null} when {@code resultClass} is {@code Void.class} or {@code void.class},
+     *         or the raw {@link Response} (which the caller must close) when {@code resultClass} is {@code Response.class}
      * @throws IllegalArgumentException if {@code resultClass} is {@code null} or is the abacus {@link HttpResponse} class,
      *         the request URL is not a valid HTTP or HTTPS URL, or the configured query cannot be encoded into it
      *         (for example a query {@code Map} with a {@code null} key)
@@ -1525,7 +1555,8 @@ public final class OkHttpRequest {
      *
      * @param <T> The type of the response object
      * @param resultClass The class of the expected response object
-     * @return The deserialized response body
+     * @return The deserialized response body, {@code null} when {@code resultClass} is {@code Void.class} or {@code void.class},
+     *         or the raw {@link Response} (which the caller must close) when {@code resultClass} is {@code Response.class}
      * @throws IllegalArgumentException if {@code resultClass} is {@code null} or is the abacus {@link HttpResponse} class,
      *         the request URL is not a valid HTTP or HTTPS URL, or the configured query cannot be encoded into it
      *         (for example a query {@code Map} with a {@code null} key)
@@ -1599,11 +1630,13 @@ public final class OkHttpRequest {
      * @param httpMethod The HTTP method to use (GET, POST, PUT, PATCH, DELETE, HEAD)
      * @param resultClass The class of the expected response object. Must not be {@code null}.
      *                    Use {@link Response Response.class} to receive the raw OkHttp response, or
-     *                    {@code Void.class} to discard the response body.
-     * @return the deserialized response body, or {@code null} if {@code resultClass} is {@code Void.class}.
+     *                    {@code Void.class} or {@code void.class} to discard the response body.
+     * @return the deserialized response body, or {@code null} if {@code resultClass} is {@code Void.class}
+     *         or {@code void.class}.
      *         A successful response without content (a HEAD request, or a 204 or 205 status) is not
      *         mapped to {@code null}: it is decoded from empty input, so {@code String.class} yields {@code ""}
-     *         and {@code byte[].class} an empty array. A 304 status is not 2xx, so it throws
+     *         and {@code byte[].class} an empty array; a JSON/XML type gets what the format's parser returns for
+     *         empty text (as in {@link HttpClient}), and a Kryo type its default value. A 304 status is not 2xx, so it throws
      *         {@link HttpResponseException} like any other non-2xx status. If {@code resultClass} is
      *         {@code Response.class}, the caller must close the returned response.
      * @throws IllegalArgumentException if {@code httpMethod} or {@code resultClass} is {@code null}, or
@@ -1649,27 +1682,37 @@ public final class OkHttpRequest {
                 contentType = request.body().contentType().toString();
             }
 
-            final String contentEncoding = request.header(HttpHeaders.Names.CONTENT_ENCODING);
-            final ContentFormat requestContentFormat = HttpUtil.getContentFormat(contentType, contentEncoding);
             final Charset requestCharset = HttpUtil.getCharset(contentType);
-            final Map<String, List<String>> respHeaders = resp.headers().toMultimap();
-            final Charset respCharset = HttpUtil.getResponseCharset(respHeaders, requestCharset);
-            final ContentFormat respContentFormat = HttpUtil.getResponseContentFormat(respHeaders, requestContentFormat);
+            final Headers responseHeaders = resp.headers();
+            // Content-Type is a singleton field; use the last header value (matching OkHttp) rather than comma-joining duplicates.
+            final String respContentType = responseHeaders.get(HttpHeaders.Names.CONTENT_TYPE);
+            final String respContentEncoding = headerValue(responseHeaders, HttpHeaders.Names.CONTENT_ENCODING);
+            final Charset respCharset = HttpUtil.getCharset(respContentType, requestCharset);
+            final String effectiveRespContentType = Strings.isEmpty(respContentType) ? contentType : respContentType;
+            final ContentFormat respContentFormat = HttpUtil.getContentFormat(effectiveRespContentType, respContentEncoding);
+            // As in HttpClient and http.v2.HttpRequest: media types without a compressed ContentFormat constant
+            // (FORM_URL_ENCODED, KRYO) give NONE when paired with gzip/br/snappy/lz4, so resolve the decompression
+            // (from Content-Encoding alone) and the payload format (from Content-Type alone) separately.
+            final boolean splitFormat = respContentFormat == ContentFormat.NONE && Strings.isNotEmpty(respContentEncoding);
+            final ContentFormat respDecompressionFormat = splitFormat ? HttpUtil.getContentFormat(null, respContentEncoding) : respContentFormat;
+            final ContentFormat respMediaFormat = splitFormat ? HttpUtil.getContentFormat(effectiveRespContentType, null) : respContentFormat;
             final ResponseBody respBody = resp.body();
+            final boolean hasBody = HttpUtil.hasResponseBody(httpMethod.name(), resp.code());
 
             if (!resp.isSuccessful()) {
                 // Only a bounded prefix of the error body is captured, so that an arbitrarily large
-                // error page cannot be materialized into an exception message.
-                throw new HttpResponseException(request.url().toString(), resp.code(), resp.message(), respHeaders,
-                        readBoundedErrorBody(respBody, respContentFormat, respCharset));
+                // error page cannot be materialized into an exception message. Use the final response's
+                // request URL so redirects report the failing target URL rather than the initial URL.
+                final String errorUrl = resp.request() != null ? resp.request().url().toString() : request.url().toString();
+                throw new HttpResponseException(errorUrl, resp.code(), resp.message(), responseHeaders.toMultimap(),
+                        hasBody ? readBoundedErrorBody(respBody, respDecompressionFormat, respCharset) : Strings.EMPTY);
             }
 
-            if (resultClass.equals(Void.class) || respBody == null) {
+            if (Void.class.equals(resultClass) || void.class.equals(resultClass) || respBody == null) {
                 return null;
             }
 
-            final InputStream is = HttpUtil.hasResponseBody(httpMethod.name(), resp.code()) ? HttpUtil.wrapInputStream(respBody.byteStream(), respContentFormat)
-                    : N.emptyInputStream();
+            final InputStream is = hasBody ? HttpUtil.wrapInputStream(respBody.byteStream(), respDecompressionFormat) : N.emptyInputStream();
 
             try {
                 if (resultClass.equals(String.class)) {
@@ -1677,15 +1720,40 @@ public final class OkHttpRequest {
                 } else if (byte[].class.equals(resultClass)) {
                     return (T) IOUtil.readAllBytes(is);
                 } else {
-                    if (respContentFormat == ContentFormat.KRYO && KRYO_PARSER != null) {
-                        return KRYO_PARSER.deserialize(is, resultClass);
-                    } else if (respContentFormat == ContentFormat.FORM_URL_ENCODED) {
+                    if (respMediaFormat == ContentFormat.KRYO && HttpUtil.kryoParser != null) {
+                        // Peek one byte so an empty stream (e.g. 204/205/HEAD or empty 200) returns the type's
+                        // default value instead of failing inside Kryo's stream deserializer, matching HttpClient.
+                        final PushbackInputStream pb = new PushbackInputStream(is, 1);
+                        final int firstByte = pb.read();
+
+                        if (firstByte < 0) {
+                            return N.defaultValueOf(resultClass);
+                        }
+
+                        pb.unread(firstByte);
+                        return HttpUtil.kryoParser.deserialize(pb, resultClass);
+                    } else if (respMediaFormat == ContentFormat.FORM_URL_ENCODED) {
                         return URLEncodedUtil.decode(IOUtil.readAllToString(is, respCharset), respCharset, resultClass);
+                    } else if (HttpResponse.isUntypedFormat(respMediaFormat) && !Beans.isBeanClass(resultClass) && !Map.class.isAssignableFrom(resultClass)
+                            && !HttpResponse.isArrayOrCollection(resultClass)) {
+                        return HttpResponse.decodeUntypedBody(IOUtil.readAllToString(is, respCharset), respMediaFormat, resultClass);
                     } else {
-                        final BufferedReader br = Objectory.createBufferedReader(IOUtil.newInputStreamReader(is, respCharset));
+                        final var parser = HttpUtil.getParser(respMediaFormat);
+                        // Fix (review 2026-11-26): an empty body (204/205/HEAD or empty 200) made the Reader-based XML
+                        // parser throw ParsingException ("Unexpected EOF in prolog"). Peek one byte, as HttpClient and
+                        // http.v2.HttpRequest do, and hand an empty body to deserialize("", resultClass) instead.
+                        final PushbackInputStream pb = new PushbackInputStream(is, 1);
+                        final int firstByte = pb.read();
+
+                        if (firstByte < 0) {
+                            return parser.deserialize(Strings.EMPTY, resultClass);
+                        }
+
+                        pb.unread(firstByte);
+                        final BufferedReader br = Objectory.createBufferedReader(IOUtil.newInputStreamReader(pb, respCharset));
 
                         try {
-                            return HttpUtil.getParser(respContentFormat).deserialize(br, resultClass);
+                            return parser.deserialize(br, resultClass);
                         } finally {
                             Objectory.recycle(br);
                         }
@@ -1719,10 +1787,13 @@ public final class OkHttpRequest {
             return Strings.EMPTY;
         }
 
+        // Opened inside the try: byteStream() itself can throw (a ResponseBody whose source() fails), and that must not
+        // replace the HttpResponseException either.
         InputStream errorStream = null;
 
         try {
-            errorStream = HttpUtil.wrapInputStream(respBody.byteStream(), respContentFormat);
+            errorStream = respBody.byteStream();
+            errorStream = HttpUtil.wrapInputStream(errorStream, respContentFormat);
 
             return new String(errorStream.readNBytes(MAX_ERROR_BODY_SIZE), respCharset);
         } catch (final IOException | RuntimeException e) {
@@ -1734,19 +1805,44 @@ public final class OkHttpRequest {
         }
     }
 
+    private static String headerValue(final Headers headers, final String name) {
+        String first = null;
+        StringBuilder joined = null;
+        for (int i = 0, size = headers.size(); i < size; i++) {
+            if (name.equalsIgnoreCase(headers.name(i))) {
+                final String val = headers.value(i);
+                if (first == null) {
+                    first = val;
+                } else {
+                    if (joined == null) {
+                        joined = new StringBuilder(first.length() + val.length() + 4).append(first);
+                    }
+                    joined.append(", ").append(val);
+                }
+            }
+        }
+        return joined != null ? joined.toString() : first;
+    }
+
     /**
      * @throws IOException if executing the OkHttp call fails because of a connection, timeout, cancellation, or response-read failure
      */
     private Response execute(final Request request) throws IOException {
         // A derived client shares the originating client's dispatcher and connection pool, so it
         // owns no resources of its own and there is nothing to release once the call completes.
-        return (httpClientBuilder == null ? httpClient : httpClientBuilder.build()).newCall(request).execute();
+        if (httpClientBuilder == null) {
+            return httpClient.newCall(request).execute();
+        }
+        if (derivedHttpClient == null) {
+            derivedHttpClient = httpClientBuilder.build();
+        }
+        return derivedHttpClient.newCall(request).execute();
     }
 
     private Request createRequest(final HttpMethod httpMethod) {
-        final RequestBody requestBody = body == null && requiresRequestBody(httpMethod) ? RequestBody.create(N.EMPTY_BYTE_ARRAY, null) : body;
+        final RequestBody requestBody = body == null && requiresRequestBody(httpMethod) ? EMPTY_BODY : body;
 
-        if (query == null || (query instanceof String && Strings.isEmpty((String) query))) {
+        if (query == null || (query instanceof String && Strings.isEmpty((String) query)) || (query instanceof Map<?, ?> mapQuery && mapQuery.isEmpty())) {
             if (httpUrl == null) {
                 requestBuilder.url(HttpUrl.get(url));
             } else {
@@ -2305,12 +2401,13 @@ public final class OkHttpRequest {
      * }
      * }</pre>
      *
-     * @param httpMethod The HTTP method to use (GET, POST, PUT, PATCH, DELETE, HEAD)
+     * @param httpMethod The HTTP method to use (GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS, TRACE)
      * @return a ContinuableFuture that will complete with the HTTP response; the caller must close the completed response
+     * @throws IllegalArgumentException if {@code httpMethod} is {@code null}.
      * @throws RejectedExecutionException if the default executor refuses the task, for example after it has been shut down
      */
     @Beta
-    public ContinuableFuture<Response> asyncExecute(final HttpMethod httpMethod) throws RejectedExecutionException {
+    public ContinuableFuture<Response> asyncExecute(final HttpMethod httpMethod) throws IllegalArgumentException, RejectedExecutionException {
         return asyncExecute(httpMethod, HttpUtil.DEFAULT_EXECUTOR);
     }
 
@@ -2327,15 +2424,16 @@ public final class OkHttpRequest {
      * }
      * }</pre>
      *
-     * @param httpMethod The HTTP method to use (GET, POST, PUT, PATCH, DELETE, HEAD)
+     * @param httpMethod The HTTP method to use (GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS, TRACE)
      * @param executor The executor to use for the asynchronous operation
      * @return a ContinuableFuture that will complete with the HTTP response; the caller must close the completed response
-     * @throws IllegalArgumentException if {@code executor} is {@code null}.
+     * @throws IllegalArgumentException if {@code httpMethod} or {@code executor} is {@code null}.
      * @throws RejectedExecutionException if {@code executor} refuses the task, for example a bounded executor whose queue is full
      */
     @Beta
     public ContinuableFuture<Response> asyncExecute(final HttpMethod httpMethod, final Executor executor)
             throws IllegalArgumentException, RejectedExecutionException {
+        N.checkArgNotNull(httpMethod, cs.httpMethod);
         N.checkArgNotNull(executor, cs.executor);
 
         return submitAsync(() -> execute(httpMethod), executor);
@@ -2353,13 +2451,15 @@ public final class OkHttpRequest {
      * }</pre>
      *
      * @param <T> The type of the response object
-     * @param httpMethod The HTTP method to use (GET, POST, PUT, PATCH, DELETE, HEAD)
+     * @param httpMethod The HTTP method to use (GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS, TRACE)
      * @param resultClass The class of the expected response object
      * @return A ContinuableFuture that will complete with the deserialized response body
+     * @throws IllegalArgumentException if {@code httpMethod} is {@code null}.
      * @throws RejectedExecutionException if the default executor refuses the task, for example after it has been shut down
      */
     @Beta
-    public <T> ContinuableFuture<T> asyncExecute(final HttpMethod httpMethod, final Class<T> resultClass) throws RejectedExecutionException {
+    public <T> ContinuableFuture<T> asyncExecute(final HttpMethod httpMethod, final Class<T> resultClass)
+            throws IllegalArgumentException, RejectedExecutionException {
         return asyncExecute(httpMethod, resultClass, HttpUtil.DEFAULT_EXECUTOR);
     }
 
@@ -2375,16 +2475,17 @@ public final class OkHttpRequest {
      * }</pre>
      *
      * @param <T> The type of the response object
-     * @param httpMethod The HTTP method to use (GET, POST, PUT, PATCH, DELETE, HEAD)
+     * @param httpMethod The HTTP method to use (GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS, TRACE)
      * @param resultClass The class of the expected response object
      * @param executor The executor to use for the asynchronous operation
      * @return A ContinuableFuture that will complete with the deserialized response body
-     * @throws IllegalArgumentException if {@code executor} is {@code null}.
+     * @throws IllegalArgumentException if {@code httpMethod} or {@code executor} is {@code null}.
      * @throws RejectedExecutionException if {@code executor} refuses the task, for example a bounded executor whose queue is full
      */
     @Beta
     public <T> ContinuableFuture<T> asyncExecute(final HttpMethod httpMethod, final Class<T> resultClass, final Executor executor)
             throws IllegalArgumentException, RejectedExecutionException {
+        N.checkArgNotNull(httpMethod, cs.httpMethod);
         N.checkArgNotNull(executor, cs.executor);
 
         return submitAsync(() -> execute(httpMethod, resultClass), executor);

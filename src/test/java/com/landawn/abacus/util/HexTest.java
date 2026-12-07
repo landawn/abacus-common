@@ -390,4 +390,24 @@ public class HexTest extends TestBase {
         }
     }
 
+    @Test
+    public void testEmptyInputsReuseSharedEmptyArrays() {
+        Assertions.assertSame(N.EMPTY_CHAR_ARRAY, Hex.encode(new byte[0]));
+        Assertions.assertSame(N.EMPTY_CHAR_ARRAY, Hex.encode(new byte[0], false));
+        Assertions.assertEquals("", Hex.encodeToString(new byte[0], false));
+        Assertions.assertSame(N.EMPTY_BYTE_ARRAY, Hex.decode(""));
+        Assertions.assertSame(N.EMPTY_BYTE_ARRAY, Hex.decode(new char[0]));
+    }
+
+    @Test
+    public void testDecodeCharArrayControlCharErrorMessage() {
+        IllegalArgumentException ex1 = Assertions.assertThrows(IllegalArgumentException.class, () -> Hex.decode(new char[] { '0', '\0' }));
+        Assertions.assertTrue(ex1.getMessage().contains("U+0000"));
+        Assertions.assertTrue(ex1.getMessage().contains("index 1"));
+
+        IllegalArgumentException ex2 = Assertions.assertThrows(IllegalArgumentException.class, () -> Hex.decode("0\u0007"));
+        Assertions.assertTrue(ex2.getMessage().contains("U+0007"));
+        Assertions.assertTrue(ex2.getMessage().contains("index 1"));
+    }
+
 }

@@ -65,7 +65,7 @@ public interface LongMapMultiConsumer extends java.util.stream.LongStream.LongMa
      *
      * @param value the source value to expand, transform, or suppress
      * @param consumer the downstream consumer that receives each produced value; implementations
-     *        may invoke it zero or more times for the same input value
+     *        may invoke it zero or more times during this call. Using it after this method returns has undefined behavior.
      */
     @Override
     void accept(long value, java.util.function.LongConsumer consumer);

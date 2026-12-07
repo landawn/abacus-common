@@ -124,7 +124,12 @@ public class PasswordTypeTest extends TestBase {
     @Test
     public void testConstructorWithAlgorithm() {
         assertNotNull(customPasswordType);
-        assertEquals("Password", customPasswordType.name());
+        assertEquals("Password(MD5)", customPasswordType.name());
+        assertEquals(customPasswordType, Type.of(customPasswordType.name()));
+
+        final Type<String> otherStringType = new ObjectType<>("Password", String.class);
+        assertNotEquals(passwordType, otherStringType);
+        assertNotEquals(otherStringType, passwordType);
     }
 
     @Test

@@ -244,4 +244,18 @@ public class BytesTypeTest extends TestBase {
     }
     // ---- bug review 2026-10-02 G013 end ----
 
+    @Test
+    public void testEqualsAndHashCodeContentBased() {
+        final byte[] a = { 1, 2, 3 };
+        final byte[] b = { 1, 2, 3 };
+        final byte[] c = { 1, 2, 4 };
+
+        Assertions.assertTrue(type.equals(a, b));
+        Assertions.assertFalse(type.equals(a, c));
+        Assertions.assertTrue(type.equals(null, null));
+        Assertions.assertFalse(type.equals(a, null));
+        assertEquals(type.hashCode(a), type.hashCode(b));
+        assertEquals(0, type.hashCode(null));
+    }
+
 }

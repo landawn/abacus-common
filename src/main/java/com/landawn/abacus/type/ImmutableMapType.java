@@ -14,7 +14,10 @@
 
 package com.landawn.abacus.type;
 
+import java.io.BufferedWriter;
 import java.io.IOException;
+import java.io.Writer;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -22,9 +25,11 @@ import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.parser.JsonDeserConfig;
 import com.landawn.abacus.util.ClassUtil;
+import com.landawn.abacus.util.IOUtil;
 import com.landawn.abacus.util.ImmutableMap;
 import com.landawn.abacus.util.ImmutableNavigableMap;
 import com.landawn.abacus.util.ImmutableSortedMap;
+import com.landawn.abacus.util.Objectory;
 import com.landawn.abacus.util.SK;
 import com.landawn.abacus.util.Strings;
 
@@ -229,7 +234,7 @@ public class ImmutableMapType<K, V, T extends ImmutableMap<K, V>> extends Abstra
     @MayReturnNull
     @Override
     public T valueOf(final String str) throws ParsingException, ClassCastException, NullPointerException, RuntimeException {
-        if (Strings.isEmpty(str) || Strings.isBlank(str)) {
+        if (Strings.isBlank(str)) {
             return null; // NOSONAR
         } else if ("{}".equals(str)) {
             // Sorted/navigable subclasses route here too (TypeFactory dispatches on assignability).
@@ -241,20 +246,20 @@ public class ImmutableMapType<K, V, T extends ImmutableMap<K, V>> extends Abstra
 
             return (T) ImmutableMap.empty();
         } else {
-            final ImmutableMap<K, V> map = Utils.jsonParser.deserialize(str, jdc, ImmutableMap.class);
-
-            if (map == null) {
-                return null;
-            }
-
-            // Produce the declared subtype instead of a plain ImmutableMap (ClassCastException).
+            // Dispatch sorted/navigable targets to their declared class so AbstractParser uses a TreeMap backing map,
+            // resolving compareTo-equivalent duplicate keys in document order; plain ImmutableMap deserializes via
+            // LinkedHashMap to preserve JSON entry encounter order (matching ImmutableMap.of/copyOf/builder).
             if (ImmutableNavigableMap.class.isAssignableFrom(typeClass)) {
-                return (T) ImmutableNavigableMap.copyOf(map);
+                final ImmutableNavigableMap<K, V> res = Utils.jsonParser.deserialize(str, jdc, ImmutableNavigableMap.class);
+                return res != null && res.isEmpty() ? (T) ImmutableNavigableMap.empty() : (T) res;
             } else if (ImmutableSortedMap.class.isAssignableFrom(typeClass)) {
-                return (T) ImmutableSortedMap.copyOf(map);
+                final ImmutableSortedMap<K, V> res = Utils.jsonParser.deserialize(str, jdc, ImmutableSortedMap.class);
+                return res != null && res.isEmpty() ? (T) ImmutableSortedMap.empty() : (T) res;
+            } else {
+                @SuppressWarnings("unchecked")
+                final Map<K, V> map = Utils.jsonParser.deserialize(str, jdc, LinkedHashMap.class);
+                return map == null ? null : (map.isEmpty() ? (T) ImmutableMap.empty() : (T) ImmutableMap.wrap(map));
             }
-
-            return (T) ImmutableMap.wrap(map);
         }
     }
 
@@ -296,6 +301,51 @@ public class ImmutableMapType<K, V, T extends ImmutableMap<K, V>> extends Abstra
     public void appendTo(final Appendable appendable, final T x) throws NullPointerException, IOException, RuntimeException {
         if (x == null) {
             appendable.append(NULL_STRING);
+        } else if (appendable instanceof Writer writer) {
+            final boolean isBufferedWriter = IOUtil.isBufferedWriter(writer);
+            final Writer bw = isBufferedWriter ? writer : Objectory.createBufferedWriter(writer); //NOSONAR
+            Throwable failure = null;
+
+            try {
+                final Type keyType = parameterTypes.get(0);
+                final Type valueType = parameterTypes.get(1);
+
+                bw.write(SK._BRACE_L);
+
+                int i = 0;
+                for (final Map.Entry<K, V> entry : x.entrySet()) {
+                    if (i++ > 0) {
+                        bw.write(ELEMENT_SEPARATOR_CHAR_ARRAY);
+                    }
+
+                    if (entry.getKey() == null) {
+                        bw.write(NULL_CHAR_ARRAY);
+                    } else {
+                        AbstractTupleType.appendElement(bw, keyType, entry.getKey());
+                    }
+
+                    bw.write(SK._COLON);
+
+                    if (entry.getValue() == null) {
+                        bw.write(NULL_CHAR_ARRAY);
+                    } else {
+                        AbstractTupleType.appendElement(bw, valueType, entry.getValue());
+                    }
+                }
+
+                bw.write(SK._BRACE_R);
+
+                if (!isBufferedWriter) {
+                    bw.flush();
+                }
+            } catch (final IOException | RuntimeException | Error e) {
+                failure = e;
+                throw e;
+            } finally {
+                if (!isBufferedWriter) {
+                    Utils.recycle((BufferedWriter) bw, failure);
+                }
+            }
         } else {
             final Type keyType = parameterTypes.get(0);
             final Type valueType = parameterTypes.get(1);

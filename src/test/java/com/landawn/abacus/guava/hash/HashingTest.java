@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.nio.charset.StandardCharsets;
 import java.security.Key;
 import java.util.Arrays;
+import java.util.Iterator;
 import java.util.List;
 
 import javax.crypto.spec.SecretKeySpec;
@@ -20,6 +21,18 @@ import com.landawn.abacus.TestBase;
 public class HashingTest extends TestBase {
 
     private static final byte[] DATA = "test".getBytes(StandardCharsets.UTF_8);
+
+    @Test
+    public void testCombineSinglePassIterable() {
+        final List<HashCode> hashes = List.of(HashCode.fromInt(0x89abcdef), HashCode.fromInt(23), HashCode.fromInt(-34));
+        for (int count = 1; count <= hashes.size(); count++) {
+            final List<HashCode> prefix = hashes.subList(0, count);
+            final Iterator<HashCode> ordered = prefix.iterator();
+            final Iterator<HashCode> unordered = prefix.iterator();
+            assertEquals(com.google.common.hash.Hashing.combineOrdered(prefix), Hashing.combineOrdered(() -> ordered));
+            assertEquals(com.google.common.hash.Hashing.combineUnordered(prefix), Hashing.combineUnordered(() -> unordered));
+        }
+    }
 
     @Test
     public void testGoodFastHash() {
@@ -270,5 +283,59 @@ public class HashingTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> Hashing.concatenating(null, Hashing.sha256()));
         assertThrows(IllegalArgumentException.class, () -> Hashing.concatenating(Hashing.sha256(), null));
         assertThrows(IllegalArgumentException.class, () -> Hashing.concatenating(Hashing.sha256(), Hashing.md5(), null));
+    }
+
+    @Test
+    public void testConcatenatingBitLengthOverflowThrowsIllegalArgumentException() {
+        final HashFunction large = Hashing.goodFastHash(Integer.MAX_VALUE - 127);
+        assertThrows(IllegalArgumentException.class, () -> Hashing.concatenating(large, Hashing.sha256()));
+        assertThrows(IllegalArgumentException.class, () -> Hashing.concatenating(large, Hashing.md5(), Hashing.sha256()));
+        assertThrows(IllegalArgumentException.class, () -> Hashing.concatenating(List.of(large, Hashing.sha256())));
+    }
+
+    @Test
+    public void testConcatenatingPreservesBulkAndPerCharPathsMatchingGuava() {
+        final String payload = "ab\u03bb\uD83D\uDE00".repeat(300); // > 512 chars, exercises bulk chunking
+        final char[] chars = payload.toCharArray();
+
+        // All byte-oriented -> preserves bulkUnencodedChars
+        final HashFunction byteConcat = Hashing.concatenating(Hashing.sha256(), Hashing.sha512());
+        final com.google.common.hash.HashFunction guavaByteConcat = com.google.common.hash.Hashing.concatenating(com.google.common.hash.Hashing.sha256(),
+                com.google.common.hash.Hashing.sha512());
+        assertEquals(guavaByteConcat.hashUnencodedChars(payload), byteConcat.hash(payload));
+        assertEquals(guavaByteConcat.hashUnencodedChars(payload), byteConcat.newHasher().put(payload).hash());
+        assertEquals(guavaByteConcat.hashUnencodedChars(payload), byteConcat.newHasher().put(chars).hash());
+
+        // Mixed byte-oriented + Murmur3_32 -> uses default GuavaHashFunction.wrap fallback
+        final HashFunction mixedConcat = Hashing.concatenating(Hashing.sha256(), Hashing.murmur3_32());
+        final com.google.common.hash.HashFunction guavaMixedConcat = com.google.common.hash.Hashing.concatenating(com.google.common.hash.Hashing.sha256(),
+                com.google.common.hash.Hashing.murmur3_32_fixed());
+        assertEquals(guavaMixedConcat.hashUnencodedChars(payload), mixedConcat.hash(payload));
+        assertEquals(guavaMixedConcat.hashUnencodedChars(payload), mixedConcat.newHasher().put(chars).hash());
+
+        // All per-char functions -> exercises else if (allPerChar) branch
+        final HashFunction allPerCharConcat = Hashing.concatenating(Hashing.murmur3_32(), Hashing.murmur3_32(42));
+        final com.google.common.hash.HashFunction guavaAllPerCharConcat = com.google.common.hash.Hashing
+                .concatenating(com.google.common.hash.Hashing.murmur3_32_fixed(), com.google.common.hash.Hashing.murmur3_32_fixed(42));
+        assertEquals(guavaAllPerCharConcat.hashUnencodedChars(payload), allPerCharConcat.hash(payload));
+        assertEquals(guavaAllPerCharConcat.hashUnencodedChars(payload), allPerCharConcat.newHasher().put(payload).hash());
+        assertEquals(guavaAllPerCharConcat.hashUnencodedChars(payload), allPerCharConcat.newHasher().put(chars).hash());
+
+        // Non-byte-oriented, non-per-char functions -> exercises default GuavaHashFunction.wrap branch
+        final HashFunction wrapConcat = Hashing.concatenating(Hashing.murmur3_128(), Hashing.sipHash24());
+        final com.google.common.hash.HashFunction guavaWrapConcat = com.google.common.hash.Hashing.concatenating(com.google.common.hash.Hashing.murmur3_128(),
+                com.google.common.hash.Hashing.sipHash24());
+        assertEquals(guavaWrapConcat.hashUnencodedChars(payload), wrapConcat.hash(payload));
+        assertEquals(guavaWrapConcat.hashUnencodedChars(payload), wrapConcat.newHasher().put(payload).hash());
+        assertEquals(guavaWrapConcat.hashUnencodedChars(payload), wrapConcat.newHasher().put(chars).hash());
+
+        // 3-arg and Iterable overloads
+        final HashFunction threeConcat = Hashing.concatenating(Hashing.sha256(), Hashing.crc32(), Hashing.adler32());
+        final com.google.common.hash.HashFunction guavaThree = com.google.common.hash.Hashing.concatenating(com.google.common.hash.Hashing.sha256(),
+                com.google.common.hash.Hashing.crc32(), com.google.common.hash.Hashing.adler32());
+        assertEquals(guavaThree.hashUnencodedChars(payload), threeConcat.hash(payload));
+
+        final HashFunction iterConcat = Hashing.concatenating(List.of(Hashing.sha256(), Hashing.murmur3_32()));
+        assertEquals(guavaMixedConcat.hashUnencodedChars(payload), iterConcat.newHasher().put(chars).hash());
     }
 }

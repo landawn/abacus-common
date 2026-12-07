@@ -62,7 +62,6 @@ public class FloatSummaryStatistics implements FloatConsumer {
      * <pre>{@code
      * FloatSummaryStatistics stats = new FloatSummaryStatistics();
      * }</pre>
-     *
      */
     public FloatSummaryStatistics() {
     }
@@ -170,7 +169,9 @@ public class FloatSummaryStatistics implements FloatConsumer {
      * Returns the minimum value recorded, or {@code Float.POSITIVE_INFINITY}
      * if no values have been recorded.
      *
-     * <p>Note: If any recorded value was NaN, then the result will be NaN.</p>
+     * <p>Note: If any recorded value was {@code NaN}, then the result will be {@code NaN}.
+     * Negative zero ({@code -0.0f}) is considered smaller than positive zero ({@code 0.0f}),
+     * consistent with {@link Math#min(float, float)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -190,7 +191,9 @@ public class FloatSummaryStatistics implements FloatConsumer {
      * Returns the maximum value recorded, or {@code Float.NEGATIVE_INFINITY}
      * if no values have been recorded.
      *
-     * <p>Note: If any recorded value was NaN, then the result will be NaN.</p>
+     * <p>Note: If any recorded value was {@code NaN}, then the result will be {@code NaN}.
+     * Positive zero ({@code 0.0f}) is considered greater than negative zero ({@code -0.0f}),
+     * consistent with {@link Math#max(float, float)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

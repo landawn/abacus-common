@@ -16,9 +16,14 @@ package com.landawn.abacus.type;
 
 import java.io.IOException;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Executable;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.function.Function;
 
 import com.landawn.abacus.annotation.SuppressFBWarnings;
@@ -54,14 +59,32 @@ import com.landawn.abacus.util.cs;
  * value parsed using the backing field type.
  * A factory or constructor whose parameter is {@link Number} itself is never selected, at any of these steps,
  * because its default type handler cannot construct a value from text; such a creator must not hide a usable one.
+ * Likewise a selected creator whose parameter is another {@code Number} class that cannot create a value from text
+ * (it has no creator, or its creator needs this class, as with mutually constructible classes {@code A(B)} and
+ * {@code B(A)}) gives way to a public constructor taking a standard numeric type (a primitive or wrapper,
+ * {@code BigInteger} or {@code BigDecimal}) when the class declares one; without one, a creator whose parameter class
+ * was still being resolved resolves that parameter's handler when first called.
+ * Constructors of a non-static nested, local or anonymous class whose compiled parameters include an enclosing
+ * instance or captured variables are not used.
  *
  * @param <T> the specific {@code Number} subclass this type handler manages
  */
 @SuppressWarnings("java:S2160")
 public class NumberType<T extends Number> extends AbstractPrimaryType<T> {
 
+    private static final Function<String, ?> UNSUPPORTED_NUMBER_CREATOR = str -> {
+        throw new UnsupportedOperationException("No public static method or constructor found in java.lang.Number to create a value from String");
+    };
+
     private final Class<T> typeClass;
     private final Function<String, T> creator;
+    // Whether a factory method or constructor was selected (review 2026-11-26): false means valueOf(String) of a
+    // non-empty text throws UnsupportedOperationException. Read for a plain NumberType parameter only (the built-in
+    // subclasses parse text themselves).
+    private final boolean hasCreator;
+    // The Number classes, still being resolved when this handler was built, whose handlers its creator resolves
+    // when called (review 2026-11-26): a class among them must not use this handler as its own creator parameter.
+    private final Set<Class<?>> creatorDependencies;
 
     /**
      * Constructs a {@link NumberType} with the specified type name and
@@ -102,6 +125,13 @@ public class NumberType<T extends Number> extends AbstractPrimaryType<T> {
         N.checkArgNotNull(typeClass, cs.typeClass);
 
         this.typeClass = (Class<T>) typeClass;
+
+        if (typeClass == Number.class) {
+            creator = (Function<String, T>) UNSUPPORTED_NUMBER_CREATOR;
+            hasCreator = false;
+            creatorDependencies = Set.of();
+            return;
+        }
 
         final Field[] fields = typeClass.getDeclaredFields();
 
@@ -145,7 +175,7 @@ public class NumberType<T extends Number> extends AbstractPrimaryType<T> {
                         && Modifier.isStatic(it.getModifiers()) //
                         && typeClass.isAssignableFrom(it.getReturnType()) //
                         && it.getParameterCount() == 1 //
-                        && it.getParameterTypes()[0] != typeClass //
+                        && !typeClass.isAssignableFrom(it.getParameterTypes()[0]) //
                         && it.getParameterTypes()[0] != Number.class //
                         && ClassUtil.wrap(valueType).isAssignableFrom(ClassUtil.wrap(it.getParameterTypes()[0]))).orElse(null);
 
@@ -155,8 +185,11 @@ public class NumberType<T extends Number> extends AbstractPrimaryType<T> {
         }
 
         Constructor<?> constructor = null;
+        // Fix (review 2026-11-26): the constructors of a capturing local class (or of any non-static nested class) take
+        // compiler-added parameters: a 0-arg source constructor compiled to (String val$x) is no String creator.
+        final boolean canUseConstructor = !Modifier.isAbstract(typeClass.getModifiers()) && !SingleValueType.hasCompilerAddedConstructorParameters(typeClass);
 
-        if (factoryMethod == null) {
+        if (factoryMethod == null && canUseConstructor) {
             try {
                 constructor = typeClass.getConstructor(String.class);
                 if (!Modifier.isPublic(constructor.getModifiers())) {
@@ -170,24 +203,36 @@ public class NumberType<T extends Number> extends AbstractPrimaryType<T> {
                 try {
                     final Constructor<?>[] constructors = typeClass.getDeclaredConstructors();
 
-                    constructor = N.findFirst(constructors, it -> Modifier.isPublic(it.getModifiers()) //
-                            && it.getParameterCount() == 1 //
-                            && it.getParameterTypes()[0] != typeClass //
-                            && it.getParameterTypes()[0] != Number.class //
-                            && (valueType.isAssignableFrom(it.getParameterTypes()[0])))
-                            // Primitive/wrapper equivalence, as in step 2: a Double field with (float) and (double)
-                            // constructors must pick (double) whatever the declaration order, not the first numeric one.
-                            .or(() -> N.findFirst(constructors, it -> Modifier.isPublic(it.getModifiers()) //
-                                    && it.getParameterCount() == 1 //
-                                    && it.getParameterTypes()[0] != typeClass //
-                                    && it.getParameterTypes()[0] != Number.class //
-                                    && ClassUtil.wrap(valueType) == ClassUtil.wrap(it.getParameterTypes()[0])))
-                            .or(() -> N.findFirst(constructors, it -> Modifier.isPublic(it.getModifiers()) //
-                                    && it.getParameterCount() == 1 //
-                                    && it.getParameterTypes()[0] != typeClass //
-                                    && it.getParameterTypes()[0] != Number.class //
-                                    && (Number.class.isAssignableFrom(ClassUtil.wrap(it.getParameterTypes()[0])))))
-                            .orElse(null);
+                    if (valueType != Number.class) {
+                        constructor = N.findFirst(constructors, it -> Modifier.isPublic(it.getModifiers()) //
+                                && it.getParameterCount() == 1 //
+                                && !typeClass.isAssignableFrom(it.getParameterTypes()[0]) //
+                                && it.getParameterTypes()[0] != Number.class //
+                                && valueType.isAssignableFrom(it.getParameterTypes()[0]))
+                                // Primitive/wrapper equivalence, as in step 2: a Double field with (float) and (double)
+                                // constructors must pick (double) whatever the declaration order, not the first numeric one.
+                                .or(() -> N.findFirst(constructors, it -> Modifier.isPublic(it.getModifiers()) //
+                                        && it.getParameterCount() == 1 //
+                                        && !typeClass.isAssignableFrom(it.getParameterTypes()[0]) //
+                                        && it.getParameterTypes()[0] != Number.class //
+                                        && ClassUtil.wrap(valueType) == ClassUtil.wrap(it.getParameterTypes()[0])))
+                                .orElse(null);
+                    }
+
+                    if (constructor == null) {
+                        // Prefer standard primitive/wrapper/BigInteger/BigDecimal constructors over arbitrary Number
+                        // subclasses (which may themselves not be constructible from String).
+                        constructor = N.findFirst(constructors, it -> Modifier.isPublic(it.getModifiers()) //
+                                && it.getParameterCount() == 1 //
+                                && !typeClass.isAssignableFrom(it.getParameterTypes()[0]) //
+                                && isStandardNumericType(it.getParameterTypes()[0]))
+                                .or(() -> N.findFirst(constructors, it -> Modifier.isPublic(it.getModifiers()) //
+                                        && it.getParameterCount() == 1 //
+                                        && !typeClass.isAssignableFrom(it.getParameterTypes()[0]) //
+                                        && it.getParameterTypes()[0] != Number.class //
+                                        && Number.class.isAssignableFrom(ClassUtil.wrap(it.getParameterTypes()[0]))))
+                                .orElse(null);
+                    }
                 } catch (final Exception e) {
                     // ignore
                 }
@@ -199,8 +244,8 @@ public class NumberType<T extends Number> extends AbstractPrimaryType<T> {
             // the text constructors (for example cents rather than dollars).
             for (final Method method : typeClass.getDeclaredMethods()) {
                 if (Modifier.isPublic(method.getModifiers()) && Modifier.isStatic(method.getModifiers()) && typeClass.isAssignableFrom(method.getReturnType())
-                        && method.getParameterCount() == 1 && method.getParameterTypes()[0] != typeClass && method.getParameterTypes()[0] != Number.class
-                        && Number.class.isAssignableFrom(ClassUtil.wrap(method.getParameterTypes()[0]))) {
+                        && method.getParameterCount() == 1 && !typeClass.isAssignableFrom(method.getParameterTypes()[0])
+                        && method.getParameterTypes()[0] != Number.class && Number.class.isAssignableFrom(ClassUtil.wrap(method.getParameterTypes()[0]))) {
                     if (factoryMethod != null) {
                         factoryMethod = null;
                         break;
@@ -211,22 +256,112 @@ public class NumberType<T extends Number> extends AbstractPrimaryType<T> {
             }
         }
 
-        final Method fm = factoryMethod;
-        final Constructor<?> cons = constructor;
-        final Type<?> parameterType = fm != null ? Type.of(fm.getParameterTypes()[0])
-                : (constructor != null ? Type.of(constructor.getParameterTypes()[0]) : null);
+        Method fm = factoryMethod;
+        Constructor<?> cons = constructor;
+        final Class<?> paramClass = fm != null ? fm.getParameterTypes()[0] : (cons != null ? cons.getParameterTypes()[0] : null);
+        Type<?> resolvedParamType = null;
+        boolean deferredParam = false;
+        Set<Class<?>> dependencies = Set.of();
+
+        // Track in-progress NumberType resolution to break cycles between mutually constructible Number subclasses.
+        if (paramClass != null && paramClass != String.class) {
+            Set<Class<?>> resolving = RESOLVING_NUMBER_CLASSES.get();
+            final boolean createdSet = resolving == null;
+
+            if (createdSet) {
+                resolving = new HashSet<>(4);
+                RESOLVING_NUMBER_CLASSES.set(resolving);
+            }
+
+            final boolean added = resolving.add(typeClass);
+
+            try {
+                // Fix (review 2026-11-26): a creator whose parameter class was still being resolved on this thread (a cycle
+                // such as A(B) / B(A)) was replaced by an UnsupportedOperationException creator, and that cycle-poisoned
+                // handler was cached although usable (int) constructors existed. Now an unusable parameter (in a cycle,
+                // without a creator, or itself depending on this class) falls back to a standard numeric constructor; a
+                // cyclic one without that fallback resolves its parameter type when first called instead, so no
+                // cycle-dependent result is cached.
+                // (this class itself already being resolved further up: only a built-in numeric parameter is safe to resolve)
+                final boolean cyclic = resolving.contains(paramClass) || (!added && !isStandardNumericType(paramClass));
+                boolean loopsBack = false;
+                boolean usable = !cyclic;
+
+                if (!cyclic) {
+                    resolvedParamType = Type.of(paramClass);
+
+                    if (resolvedParamType.getClass() == NumberType.class) {
+                        final NumberType<?> paramNumberType = (NumberType<?>) resolvedParamType;
+                        loopsBack = paramNumberType.creatorDependencies.contains(typeClass);
+                        usable = paramNumberType.hasCreator && !loopsBack;
+                        dependencies = paramNumberType.creatorDependencies;
+                    }
+                }
+
+                if (!usable) {
+                    final Executable unusable = fm != null ? fm : cons;
+                    final Constructor<?> fallback = !canUseConstructor ? null
+                            : N.findFirst(typeClass.getDeclaredConstructors(), it -> !it.equals(unusable) && Modifier.isPublic(it.getModifiers()) //
+                                    && it.getParameterCount() == 1 //
+                                    && !typeClass.isAssignableFrom(it.getParameterTypes()[0]) //
+                                    && isStandardNumericType(it.getParameterTypes()[0])).orElse(null);
+
+                    if (fallback != null) {
+                        fm = null;
+                        cons = fallback;
+                        resolvedParamType = Type.of(fallback.getParameterTypes()[0]);
+                        dependencies = Set.of();
+                    } else if (cyclic) {
+                        resolvedParamType = null;
+                        deferredParam = true;
+                        dependencies = Set.of(paramClass);
+                    } else if (loopsBack) {
+                        // the parameter's own creator needs this class: using it would recurse without end
+                        fm = null;
+                        cons = null;
+                        resolvedParamType = null;
+                        dependencies = Set.of();
+                    }
+                    // else: the parameter type has no creator; it reports that when called, as before
+                }
+            } finally {
+                if (added) {
+                    resolving.remove(typeClass);
+                }
+
+                if (createdSet) {
+                    RESOLVING_NUMBER_CLASSES.remove();
+                }
+            }
+        }
+
+        final Method method = fm;
+        final Constructor<?> ctor = cons;
+        final Type<?> parameterType = resolvedParamType;
+        final Function<String, Object> argumentParser = parameterType != null ? parameterType::valueOf
+                : deferredParam ? str -> Type.of(paramClass).valueOf(str) : str -> str;
 
         // The detected members are public, but a non-public declaring class (e.g. a private nested class) still
         // denies reflective access from this library, so open them (as SingleValueType does for its detected members).
-        ClassUtil.setAccessibleQuietly(fm, true);
-        ClassUtil.setAccessibleQuietly(cons, true);
+        ClassUtil.setAccessibleQuietly(method, true);
+        ClassUtil.setAccessibleQuietly(ctor, true);
 
-        creator = fm != null ? str -> (T) ClassUtil.invokeMethod(fm, parameterType == null ? str : parameterType.valueOf(str)) //
-                : (cons != null ? str -> (T) ClassUtil.invokeConstructor(cons, parameterType == null ? str : parameterType.valueOf(str)) //
+        hasCreator = method != null || ctor != null;
+        creatorDependencies = dependencies;
+        creator = method != null ? str -> (T) ClassUtil.invokeMethod(method, argumentParser.apply(str)) //
+                : (ctor != null ? str -> (T) ClassUtil.invokeConstructor(ctor, argumentParser.apply(str)) //
                         : str -> {
                             throw new UnsupportedOperationException(
                                     "No public static method or constructor found in " + typeClass.getName() + " to create a value from String");
                         });
+    }
+
+    private static final ThreadLocal<Set<Class<?>>> RESOLVING_NUMBER_CLASSES = new ThreadLocal<>();
+
+    private static boolean isStandardNumericType(final Class<?> cls) {
+        final Class<?> wrapped = cls.isPrimitive() ? ClassUtil.wrap(cls) : cls;
+        return wrapped == Byte.class || wrapped == Short.class || wrapped == Integer.class || wrapped == Long.class || wrapped == Float.class
+                || wrapped == Double.class || wrapped == BigInteger.class || wrapped == BigDecimal.class;
     }
 
     /**
@@ -295,6 +430,28 @@ public class NumberType<T extends Number> extends AbstractPrimaryType<T> {
     @Override
     public T valueOf(final String str) throws UnsupportedOperationException, NumberFormatException, RuntimeException {
         return N.isEmpty(str) ? null : creator.apply(str);
+    }
+
+    /**
+     * Converts an object to the target number type, returning already-matching instances directly when this
+     * {@code NumberType} manages {@code typeClass} itself.
+     *
+     * @param obj the object to convert, may be {@code null}
+     * @return the converted number instance, or the default value if {@code obj} is {@code null} or converts to an empty string
+     * @throws RuntimeException if conversion fails
+     */
+    @SuppressWarnings("unchecked")
+    @Override
+    public T valueOf(final Object obj) throws RuntimeException {
+        if (obj == null) {
+            return defaultValue();
+        }
+
+        if (javaType() == typeClass && ClassUtil.wrap(typeClass).isInstance(obj)) {
+            return (T) obj;
+        }
+
+        return super.valueOf(obj);
     }
 
     /**

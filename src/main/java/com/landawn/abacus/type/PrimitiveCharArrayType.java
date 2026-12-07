@@ -26,7 +26,7 @@ import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.exception.UncheckedSQLException;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
-import com.landawn.abacus.util.BufferedXmlWriter;
+import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.EscapeUtil;
 import com.landawn.abacus.util.IOUtil;
@@ -78,7 +78,7 @@ public final class PrimitiveCharArrayType extends AbstractPrimitiveArrayType<cha
     /**
      * Returns the Type object for the char element type.
      *
-     * @return the Type object representing Character/char elements
+     * @return the Type instance representing primitive {@code char} type for array elements
      */
     @Override
     public Type<Character> elementType() {
@@ -88,7 +88,7 @@ public final class PrimitiveCharArrayType extends AbstractPrimitiveArrayType<cha
     /**
      * Returns the parameter types associated with this array type.
      *
-     * @return an immutable list containing the Character Type that describes the elements of this array type
+     * @return an immutable list containing the primitive {@code char} Type that describes the elements of this array type
      * @see #elementType()
      */
     @Override
@@ -145,18 +145,45 @@ public final class PrimitiveCharArrayType extends AbstractPrimitiveArrayType<cha
                  */
                 if (ch >= ' ' && ch <= 0x7f && ch != '\'' && ch != '"' && ch != '\\' && ch != '/') {
                     sb.append(ch);
-                } else if (ch > 0x7f) {
-                    // escapeEcmaScript writes a lone char above U+007F (a surrogate half included, as each char is escaped on
-                    // its own) as a backslash, 'u' and four upper-case hex digits: build that text without the per-char
-                    // String, StringWriter and translator chain.
-                    sb.append('\\').append('u');
-
-                    for (int shift = 12; shift >= 0; shift -= 4) {
-                        final int digit = (ch >> shift) & 0xF;
-                        sb.append((char) (digit < 10 ? '0' + digit : 'A' + digit - 10));
-                    }
                 } else {
-                    sb.append(EscapeUtil.escapeEcmaScript(String.valueOf(ch)));
+                    switch (ch) {
+                        case '\'':
+                            sb.append("\\'");
+                            break;
+                        case '"':
+                            sb.append("\\\"");
+                            break;
+                        case '\\':
+                            sb.append("\\\\");
+                            break;
+                        case '/':
+                            sb.append("\\/");
+                            break;
+                        case '\b':
+                            sb.append("\\b");
+                            break;
+                        case '\n':
+                            sb.append("\\n");
+                            break;
+                        case '\t':
+                            sb.append("\\t");
+                            break;
+                        case '\f':
+                            sb.append("\\f");
+                            break;
+                        case '\r':
+                            sb.append("\\r");
+                            break;
+                        default:
+                            // C0 control characters not listed above and chars above U+007F use 4-digit uppercase Unicode escapes.
+                            sb.append('\\').append('u');
+
+                            for (int shift = 12; shift >= 0; shift -= 4) {
+                                final int digit = (ch >> shift) & 0xF;
+                                sb.append((char) (digit < 10 ? '0' + digit : 'A' + digit - 10));
+                            }
+                            break;
+                    }
                 }
 
                 sb.append(SK.SINGLE_QUOTE);
@@ -205,6 +232,11 @@ public final class PrimitiveCharArrayType extends AbstractPrimitiveArrayType<cha
 
         final String[] strs = split(str);
         final int len = strs.length;
+
+        if (len == 0) {
+            return N.EMPTY_CHAR_ARRAY;
+        }
+
         final char[] a = new char[len];
 
         // Detect quoting per element (mirroring CharacterArrayType): a single isQuoted flag derived
@@ -218,19 +250,15 @@ public final class PrimitiveCharArrayType extends AbstractPrimitiveArrayType<cha
                 continue;
             }
 
-            if (element.length() >= 2) {
-                final char quoteChar = element.charAt(0);
-
-                if ((quoteChar == SK._SINGLE_QUOTE || quoteChar == SK._DOUBLE_QUOTE) && element.charAt(element.length() - 1) == quoteChar) {
-                    if (element.length() == 3 && element.charAt(1) != '\\') {
-                        // A single quoted character other than a backslash unescapes to itself.
-                        a[i] = element.charAt(1);
-                    } else {
-                        a[i] = elementType.valueOf(EscapeUtil.unescapeEcmaScript(element.substring(1, element.length() - 1)));
-                    }
-
-                    continue;
+            if (isQuotedElement(element)) {
+                if (element.length() == 3 && element.charAt(1) != '\\') {
+                    // A single quoted character other than a backslash unescapes to itself.
+                    a[i] = element.charAt(1);
+                } else {
+                    a[i] = elementType.valueOf(EscapeUtil.unescapeEcmaScript(element.substring(1, element.length() - 1)));
                 }
+
+                continue;
             }
 
             a[i] = elementType.valueOf(element);
@@ -276,6 +304,9 @@ public final class PrimitiveCharArrayType extends AbstractPrimitiveArrayType<cha
 
             try {
                 final long len = clob.length();
+                if (len < 0) {
+                    throw new SQLException("Negative Clob length: " + len);
+                }
                 if (len > Integer.MAX_VALUE) {
                     throw new UnsupportedOperationException("Clob too large to convert to char[]: " + len + " characters");
                 }
@@ -357,24 +388,26 @@ public final class PrimitiveCharArrayType extends AbstractPrimitiveArrayType<cha
 
     /**
      * Writes the character representation of a char array to a CharacterWriter.
-     * If a character quotation is specified in the config, characters are quoted.
-     * Single quotes within characters are escaped when using single quote quotation.
-     * XML writers always use the quoted, escaped array text from {@link #stringOf(char[])},
-     * independently of {@code charQuotation}, so delimiters and XML control characters round-trip.
+     * For a {@link BufferedJsonWriter}, characters are quoted when a character quotation is specified in the config,
+     * and single quotes within characters are escaped when using single quote quotation.
+     * Non-JSON writers ({@link com.landawn.abacus.util.BufferedXmlWriter} and {@link com.landawn.abacus.util.BufferedCsvWriter};
+     * {@code CharacterWriter} is sealed to these and {@link BufferedJsonWriter}) always write the quoted,
+     * escaped array text from {@link #stringOf(char[])} via {@link CharacterWriter#writeCharacter(String)},
+     * independently of {@code config} and {@code charQuotation}, so array delimiters and control characters round-trip.
      * Writes "null" if the array is {@code null}.
      * <p>
-     * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
+     * This method is specifically designed for JSON/XML/CSV serialization: it writes the serialized form of {@code x} to the
      * {@code CharacterWriter}, applying string quotation and character escaping according to the supplied serialization
-     * config (a {@code null} config means no surrounding quotation for non-XML writers). It is the streaming counterpart of {@code stringOf}
-     * and is invoked by the JSON/XML serializers.
+     * config for {@link BufferedJsonWriter} instances (a {@code null} config means no surrounding quotation for
+     * {@link BufferedJsonWriter}). It is the streaming counterpart of {@code stringOf} and is invoked by the serializers.
      * <p>
-     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and escaped),
+     * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML/CSV (quoted and escaped),
      * whereas {@code appendTo} produces a plain, human-readable {@code toString()}-style rendering without JSON/XML
      * quoting or escaping.
      *
      * @param writer the CharacterWriter to write to
      * @param x the char array to write
-     * @param config the serialization configuration that may specify character quotation
+     * @param config the serialization configuration that may specify character quotation (used for {@link BufferedJsonWriter}; ignored for other writers)
      * @throws NullPointerException if {@code writer} is {@code null}.
      * @throws IOException if writing the representation to the destination fails.
      */
@@ -382,8 +415,8 @@ public final class PrimitiveCharArrayType extends AbstractPrimitiveArrayType<cha
     public void serializeTo(final CharacterWriter writer, final char[] x, final JsonXmlSerConfig<?> config) throws NullPointerException, IOException {
         if (x == null) {
             writer.write(NULL_CHAR_ARRAY);
-        } else if (writer instanceof BufferedXmlWriter) {
-            // XML text must preserve array delimiters and controls until valueOf decodes them.
+        } else if (!(writer instanceof BufferedJsonWriter)) {
+            // Non-JSON writers (XML, CSV) must preserve array delimiters and controls until valueOf decodes them.
             writer.writeCharacter(stringOf(x));
         } else {
             writer.write(SK._BRACKET_L);
@@ -435,6 +468,8 @@ public final class PrimitiveCharArrayType extends AbstractPrimitiveArrayType<cha
     public char[] collectionToArray(final Collection<?> c) throws ClassCastException, NullPointerException, ArrayIndexOutOfBoundsException {
         if (c == null) {
             return null; // NOSONAR
+        } else if (c.isEmpty()) {
+            return N.EMPTY_CHAR_ARRAY;
         }
 
         final char[] a = new char[c.size()];
@@ -510,6 +545,8 @@ public final class PrimitiveCharArrayType extends AbstractPrimitiveArrayType<cha
     public String toString(final char[] x) {
         if (x == null) {
             return NULL_STRING;
+        } else if (x.length == 0) {
+            return STR_FOR_EMPTY_ARRAY;
         }
 
         return Strings.join(x, 0, x.length, ELEMENT_SEPARATOR, SK.BRACKET_L, SK.BRACKET_R);

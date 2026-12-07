@@ -249,4 +249,13 @@ public class JUDateTypeTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> type.valueOf("1234"));
         assertThrows(IllegalArgumentException.class, () -> type.valueOf("99999999999999999999"));
     }
+
+    @Test
+    public void testValueOfObjectAcceptsCalendarDirectly() {
+        final java.util.Calendar cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC"));
+        cal.set(java.util.Calendar.YEAR, 12345);
+        cal.set(java.util.Calendar.MONTH, java.util.Calendar.JANUARY);
+        cal.set(java.util.Calendar.DAY_OF_MONTH, 1);
+        assertEquals(cal.getTimeInMillis(), dateType.valueOf((Object) cal).getTime());
+    }
 }

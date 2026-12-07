@@ -2534,4 +2534,247 @@ public class DoubleListTest extends DoubleListTestSupport {
             assertTrue(ex.getMessage().contains("size=99"), ex.getMessage());
         }
     }
+
+    @Test
+    public void testReplaceAllSignedZeroAndNaNBitPatterns() {
+        final DoubleList zeros = DoubleList.of(-0.0d, +0.0d, -0.0d, 1.5d);
+        assertEquals(2, zeros.replaceAll(-0.0d, +0.0d));
+        assertEquals(Double.doubleToRawLongBits(+0.0d), Double.doubleToRawLongBits(zeros.get(0)));
+        assertEquals(Double.doubleToRawLongBits(+0.0d), Double.doubleToRawLongBits(zeros.get(1)));
+        assertEquals(Double.doubleToRawLongBits(+0.0d), Double.doubleToRawLongBits(zeros.get(2)));
+        assertEquals(3, zeros.replaceAll(+0.0d, +0.0d));
+
+        final DoubleList keepNegativeZero = DoubleList.of(-0.0d, +0.0d);
+        assertEquals(1, keepNegativeZero.replaceAll(+0.0d, +0.0d));
+        assertEquals(Double.doubleToRawLongBits(-0.0d), Double.doubleToRawLongBits(keepNegativeZero.get(0)));
+
+        final long altNaNBits = 0x7ff8000000000001L;
+        final double altNaN = Double.longBitsToDouble(altNaNBits);
+        final DoubleList nans = DoubleList.of(altNaN, 2.0d, Double.NaN);
+        assertEquals(2, nans.replaceAll(Double.NaN, Double.NaN));
+        assertEquals(Double.doubleToRawLongBits(Double.NaN), Double.doubleToRawLongBits(nans.get(0)));
+        assertEquals(Double.doubleToRawLongBits(Double.NaN), Double.doubleToRawLongBits(nans.get(2)));
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testRandomZeroAndTrimAndDeserializeReuseEmptyArray() throws Exception {
+        assertSame(N.EMPTY_DOUBLE_ARRAY, DoubleList.random(0).internalArray());
+        assertThrows(NegativeArraySizeException.class, () -> DoubleList.random(-1));
+
+        final DoubleList trimmed = new DoubleList(8);
+        trimmed.trimToSize();
+        assertSame(N.EMPTY_DOUBLE_ARRAY, trimmed.internalArray());
+
+        final ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        try (ObjectOutputStream oos = new ObjectOutputStream(bos)) {
+            oos.writeObject(new DoubleList(5));
+        }
+        try (ObjectInputStream ois = new ObjectInputStream(new ByteArrayInputStream(bos.toByteArray()))) {
+            final DoubleList restored = (DoubleList) ois.readObject();
+            assertTrue(restored.isEmpty());
+            assertSame(N.EMPTY_DOUBLE_ARRAY, restored.internalArray());
+        }
+    }
+
+    @Test
+    public void testSwapSameAndDistinctIndices() {
+        final DoubleList list = DoubleList.of(1.0d, -0.0d, Double.NaN);
+        list.swap(1, 1);
+        assertEquals(Double.doubleToRawLongBits(-0.0d), Double.doubleToRawLongBits(list.get(1)));
+        list.swap(0, 2);
+        assertTrue(Double.isNaN(list.get(0)));
+        assertEquals(1.0d, list.get(2));
+        assertThrows(IndexOutOfBoundsException.class, () -> list.swap(-1, 0));
+        assertThrows(IndexOutOfBoundsException.class, () -> list.swap(0, 3));
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testRemoveLastClearsVacatedSlot() {
+        final double[] backing = { 10.5d, 20.5d, 30.5d };
+        final DoubleList list = new DoubleList(backing);
+        assertEquals(30.5d, list.removeLast());
+        assertEquals(2, list.size());
+        assertEquals(0.0d, backing[2]);
+        assertEquals(20.5d, list.removeLast());
+        assertEquals(10.5d, list.removeLast());
+        assertTrue(list.isEmpty());
+        assertThrows(NoSuchElementException.class, list::removeLast);
+    }
+
+    @Test
+    public void testDisjointLinearScanSymmetry() {
+        final DoubleList small = DoubleList.of(-0.0d, 42.0d);
+        final DoubleList largeDisjoint = DoubleList.of(+0.0d, 1d, 2d, 3d, 4d, 5d, 6d, 7d, 8d, 9d, 10d, 11d);
+        assertTrue(small.disjoint(largeDisjoint));
+        assertTrue(largeDisjoint.disjoint(small));
+
+        final DoubleList largeSharing = DoubleList.of(1d, 2d, 3d, 4d, 5d, 6d, 7d, 8d, 9d, 10d, 42.0d);
+        assertFalse(small.disjoint(largeSharing));
+        assertFalse(largeSharing.disjoint(small));
+    }
+
+    @Test
+    public void testRemoveAllOccurrences_EarlyExitEdgeCases() {
+        final DoubleList absent = DoubleList.of(1.5, 1.5, 1.5);
+        assertFalse(absent.removeAllOccurrences(2.5));
+        assertArrayEquals(new double[] { 1.5, 1.5, 1.5 }, absent.toArray());
+
+        final DoubleList prefixKept = DoubleList.of(1.5, 1.5, 2.5, 3.5, 2.5);
+        assertTrue(prefixKept.removeAllOccurrences(2.5));
+        assertArrayEquals(new double[] { 1.5, 1.5, 3.5 }, prefixKept.toArray());
+
+        final DoubleList allRemoved = DoubleList.of(2.5, 2.5);
+        assertTrue(allRemoved.removeAllOccurrences(2.5));
+        assertTrue(allRemoved.isEmpty());
+
+        assertFalse(new DoubleList().removeAllOccurrences(2.5));
+    }
+
+    @Test
+    public void testRemoveAllOccurrences_NaNAndSignedZeroUseExistingEquality() {
+        final DoubleList nan = DoubleList.of(1.5, Double.NaN, 2.5, Double.NaN);
+        assertTrue(nan.removeAllOccurrences(Double.NaN));
+        assertArrayEquals(new double[] { 1.5, 2.5 }, nan.toArray());
+
+        final DoubleList zeros = DoubleList.of(-0.0, 0.0, -0.0);
+        assertFalse(zeros.removeAllOccurrences(1.5));
+        assertTrue(zeros.removeAllOccurrences(0.0));
+        assertEquals(2, zeros.size());
+        assertEquals(Double.doubleToRawLongBits(-0.0), Double.doubleToRawLongBits(zeros.get(0)));
+        assertEquals(Double.doubleToRawLongBits(-0.0), Double.doubleToRawLongBits(zeros.get(1)));
+    }
+
+    @Test
+    public void testRemoveAllAndRetainAll_EmptyReceiverOrArgumentEarlyExit() {
+        // Empty receiver with a non-empty argument: batchRemove returns 0 before looking at the argument.
+        final DoubleList empty = new DoubleList();
+        assertFalse(empty.removeAll(DoubleList.of(1d, 2d)));
+        assertFalse(empty.retainAll(DoubleList.of(1d, 2d)));
+        assertFalse(empty.removeAll(new double[] { 1d, 2d }));
+        assertFalse(empty.retainAll(new double[] { 1d, 2d }));
+        assertFalse(empty.removeAll(empty));
+        assertFalse(empty.retainAll(empty));
+        assertFalse(empty.removeAll((DoubleList) null));
+        assertFalse(empty.retainAll((DoubleList) null));
+        assertFalse(empty.removeAll((double[]) null));
+        assertFalse(empty.retainAll((double[]) null));
+        assertTrue(empty.isEmpty());
+        empty.add(1d);
+        assertArrayEquals(new double[] { 1d }, empty.toArray());
+
+        // Empty or null argument: removeAll leaves the list unchanged; retainAll removes every element.
+        final DoubleList list = DoubleList.of(1d, 2d, 2d);
+        assertFalse(list.removeAll(new DoubleList()));
+        assertFalse(list.removeAll((DoubleList) null));
+        assertFalse(list.removeAll(new double[0]));
+        assertFalse(list.removeAll((double[]) null));
+        assertArrayEquals(new double[] { 1d, 2d, 2d }, list.toArray());
+
+        assertTrue(list.retainAll(new DoubleList()));
+        assertTrue(list.isEmpty());
+        assertFalse(list.retainAll(new DoubleList()));
+
+        assertTrue(DoubleList.of(1d, 2d).retainAll((DoubleList) null));
+        assertTrue(DoubleList.of(1d, 2d).retainAll(new double[0]));
+        assertTrue(DoubleList.of(1d, 2d).retainAll((double[]) null));
+
+        final DoubleList cleared = DoubleList.of(1d, 2d);
+        assertTrue(cleared.retainAll(new double[0]));
+        assertEquals(0, cleared.size());
+        cleared.add(2d);
+        assertArrayEquals(new double[] { 2d }, cleared.toArray());
+    }
+
+    @Test
+    public void testSmallReceiverAgainstLargerArgumentSetOps() {
+        final double nanAlt = Double.longBitsToDouble(0x7ff8000000000123L);
+        final DoubleList large = DoubleList.of(10d, 20d, 30d, 40d, 50d, 60d, 70d, 80d, +0.0d, Double.NaN, 20d, 40d);
+
+        final DoubleList disjointRem = DoubleList.of(1d, 2d, 3d, -0.0d);
+        assertFalse(disjointRem.removeAll(large));
+        assertEquals(4, disjointRem.size());
+
+        final DoubleList allRem = DoubleList.of(20d, +0.0d, nanAlt, 20d);
+        assertTrue(allRem.removeAll(large));
+        assertTrue(allRem.isEmpty());
+
+        final DoubleList partRet = DoubleList.of(-0.0d, +0.0d, nanAlt, 20d, 99d);
+        assertTrue(partRet.retainAll(large));
+        assertEquals(3, partRet.size());
+        assertEquals(Double.doubleToRawLongBits(+0.0d), Double.doubleToRawLongBits(partRet.get(0)));
+        assertTrue(Double.isNaN(partRet.get(1)));
+        assertEquals(20d, partRet.get(2));
+
+        assertArrayEquals(new double[0], DoubleList.of(1d, 2d, 3d, -0.0d).intersection(large).toArray());
+        assertEquals(4, DoubleList.of(20d, 20d, +0.0d, nanAlt).intersection(large).size());
+        assertArrayEquals(new double[] { 20d, 20d, 10d }, DoubleList.of(20d, 20d, 20d, -0.0d, 10d).intersection(large).toArray());
+
+        assertEquals(4, DoubleList.of(1d, 2d, 3d, -0.0d).difference(large).size());
+        assertEquals(0, DoubleList.of(20d, 20d, +0.0d, nanAlt).difference(large).size());
+        final DoubleList diff = DoubleList.of(20d, 20d, 20d, -0.0d, nanAlt).difference(large);
+        assertEquals(2, diff.size());
+        assertEquals(20d, diff.get(0));
+        assertEquals(Double.doubleToRawLongBits(-0.0d), Double.doubleToRawLongBits(diff.get(1)));
+    }
+
+    @Test
+    public void testPrimitiveCountMapSymmetricDifferenceLowerMedianAndSplit() {
+        final double nanAlt = Double.longBitsToDouble(0x7ff8000000000123L);
+
+        final DoubleList symSmall = DoubleList.of(+0.0d, Double.NaN, 9d).symmetricDifference(DoubleList.of(-0.0d, +0.0d, 2d, nanAlt, +0.0d));
+        assertEquals(4, symSmall.size());
+        assertEquals(9d, symSmall.get(0));
+        assertEquals(Double.doubleToRawLongBits(-0.0d), Double.doubleToRawLongBits(symSmall.get(1)));
+        assertEquals(Double.doubleToRawLongBits(+0.0d), Double.doubleToRawLongBits(symSmall.get(2)));
+        assertEquals(2d, symSmall.get(3));
+
+        assertArrayEquals(new double[] { 2d, 1d, 5d }, DoubleList.of(2d).symmetricDifference(DoubleList.of(2d, 1d, 2d, 5d)).toArray());
+        assertArrayEquals(new double[] { 1d, 2d, 3d, 4d, 5d }, DoubleList.of(1d, 2d).symmetricDifference(DoubleList.of(3d, 4d, 5d)).toArray());
+
+        final DoubleList symLarge = DoubleList.of(-0.0d, +0.0d, Double.NaN, Double.NaN, 5d).symmetricDifference(DoubleList.of(+0.0d, nanAlt, 8d));
+        assertEquals(4, symLarge.size());
+        assertEquals(Double.doubleToRawLongBits(-0.0d), Double.doubleToRawLongBits(symLarge.get(0)));
+        assertTrue(Double.isNaN(symLarge.get(1)));
+        assertEquals(5d, symLarge.get(2));
+        assertEquals(8d, symLarge.get(3));
+
+        // lowerMedian places NaN after finite values and does not mutate the list
+        final DoubleList medianSource = DoubleList.of(Double.NaN, 5d, 1d, 3d, 2d);
+        assertEquals(3d, medianSource.lowerMedian().getAsDouble());
+        assertEquals(5d, medianSource.lowerMedian(0, 2).getAsDouble());
+        assertTrue(Double.isNaN(DoubleList.of(Double.NaN, Double.NaN, 1d).lowerMedian().getAsDouble()));
+        assertTrue(Double.isNaN(medianSource.get(0)));
+        assertArrayEquals(new double[] { 5d, 1d, 3d, 2d }, medianSource.copy(1, 5).toArray());
+
+        final DoubleList toSplit = DoubleList.of(1d, 2d, 3d, 4d, 5d, 6d, 7d);
+        assertThrows(IllegalArgumentException.class, () -> toSplit.split(0, 5, 0));
+        assertTrue(toSplit.split(2, 2, 2).isEmpty());
+        final List<DoubleList> chunks = toSplit.split(1, 6, 2);
+        assertEquals(3, chunks.size());
+        assertArrayEquals(new double[] { 2d, 3d }, chunks.get(0).toArray());
+        assertArrayEquals(new double[] { 4d, 5d }, chunks.get(1).toArray());
+        assertArrayEquals(new double[] { 6d }, chunks.get(2).toArray());
+    }
+
+    @Test
+    public void testAddAllAtIndexGrowsInOnePassAndHandlesSelf() {
+        // Growth path (array full) and in-place path (spare capacity) give the same result, including inserting the list itself.
+        final DoubleList full = DoubleList.of(1d, 2d, 3d);
+        full.addAll(1, full);
+        assertEquals(DoubleList.of(1d, 1d, 2d, 3d, 2d, 3d), full);
+
+        final DoubleList roomy = new DoubleList(32);
+        roomy.addAll(DoubleList.of(1d, 2d, 3d));
+        roomy.addAll(1, roomy);
+        assertEquals(DoubleList.of(1d, 1d, 2d, 3d, 2d, 3d), roomy);
+
+        final DoubleList arr = DoubleList.of(1d, 2d);
+        arr.addAll(0, new double[] { 3d, 3d, 3d });
+        assertEquals(DoubleList.of(3d, 3d, 3d, 1d, 2d), arr);
+        arr.addAll(arr.size(), new double[] { 1d });
+        assertEquals(DoubleList.of(3d, 3d, 3d, 1d, 2d, 1d), arr);
+        assertThrows(IndexOutOfBoundsException.class, () -> arr.addAll(arr.size() + 1, new double[] { 1d }));
+    }
 }

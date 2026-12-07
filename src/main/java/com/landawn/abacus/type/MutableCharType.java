@@ -12,6 +12,7 @@ import java.sql.SQLException;
 import java.sql.Types;
 
 import com.landawn.abacus.parser.JsonXmlSerConfig;
+import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.MutableChar;
 import com.landawn.abacus.util.N;
@@ -33,6 +34,11 @@ public class MutableCharType extends AbstractType<MutableChar> {
 
     /** The type name constant for MutableChar type identification, equal to {@code "MutableChar"}. */
     public static final String MUTABLE_CHAR = MutableChar.class.getSimpleName();
+
+    // Initialization-on-demand holder breaks the circular <clinit> dependency with TypeFactory.
+    private static final class CharacterTypeHolder {
+        static final Type<Character> INSTANCE = TypeFactory.getType(Character.class);
+    }
 
     /**
      * Constructor for {@code MutableCharType}.
@@ -102,6 +108,53 @@ public class MutableCharType extends AbstractType<MutableChar> {
     @Override
     public MutableChar valueOf(final String str) throws NumberFormatException, IllegalArgumentException {
         return Strings.isEmpty(str) ? null : MutableChar.of(parseChar(str));
+    }
+
+    /**
+     * Converts an object to a new {@link MutableChar}, reading it exactly as the {@link Character} type does.
+     *
+     * <ul>
+     *   <li>{@code null}: returns {@code null}</li>
+     *   <li>a {@code MutableChar}: returns a new {@code MutableChar} holding the same character</li>
+     *   <li>a {@code String}: parsed by {@link #valueOf(String)}</li>
+     *   <li>anything else: converted by the {@code Character} type's {@code valueOf(Object)}, so an integral
+     *       {@link Number} is a UTF-16 code unit ({@code 5} becomes U+0005, {@code 65.0} becomes {@code 'A'}),
+     *       range-checked with {@link IllegalArgumentException}, and a fractional number is rejected</li>
+     * </ul>
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return a new {@code MutableChar}, or {@code null} if {@code obj} is {@code null} or converts to {@code null}
+     * @throws NumberFormatException if {@code obj} cannot be read as a character
+     * @throws IllegalArgumentException if {@code obj} is a number outside the {@code char} range
+     */
+    @Override
+    public MutableChar valueOf(final Object obj) throws NumberFormatException, IllegalArgumentException {
+        // Bug fix: MutableChar went through the value's text, so valueOf((Object) 5) gave '5' while the Character type,
+        // whose number rule was kept by owner decision, gives U+0005. Delegate to the Character type (after unwrapping
+        // optional/holder wrappers) so bare and wrapped numbers agree.
+        if (obj == null) {
+            return null;
+        } else if (obj instanceof MutableChar mutableChar) {
+            return MutableChar.of(mutableChar.value());
+        }
+
+        final Object val = Utils.unwrapValue(obj);
+
+        if (val == Utils.EMPTY_WRAPPER || val == null) {
+            return null;
+        }
+
+        final Object unwrapped = val == Utils.NOT_A_WRAPPER ? obj : val;
+
+        if (unwrapped instanceof MutableChar mutableChar) {
+            return MutableChar.of(mutableChar.value());
+        } else if (unwrapped instanceof String str) {
+            return valueOf(str);
+        }
+
+        final Character ch = CharacterTypeHolder.INSTANCE.valueOf(unwrapped);
+
+        return ch == null ? null : MutableChar.of(ch);
     }
 
     /**
@@ -187,7 +240,7 @@ public class MutableCharType extends AbstractType<MutableChar> {
      * <p>
      * <b>appendTo vs. serializeTo:</b> {@code appendTo} produces a plain, {@code toString()}-style rendering with no
      * JSON/XML quoting or escaping (for general text output), whereas {@code serializeTo} produces the JSON/XML
-     * serialized form (applying string quotation and character escaping per the serialization config) and is used by the
+     * serialized form (applying character quotation and character escaping per the serialization config) and is used by the
      * JSON/XML serializers.
      *
      * @param appendable the target to write to
@@ -218,10 +271,12 @@ public class MutableCharType extends AbstractType<MutableChar> {
      * If {@code config} specifies a character quotation character (via
      * {@link com.landawn.abacus.parser.JsonXmlSerConfig#getCharQuotation()}),
      * the character is wrapped in that quotation character; otherwise it is written unquoted.
-     * Writes {@code NULL_CHAR_ARRAY} when {@code x} is {@code null}.
+     * When the wrapped character is a single quote, the configured quotation is also a single quote, and the
+     * target is a JSON writer, an escaping backslash is emitted before it.
+     * Writes {@code "null"} when {@code x} is {@code null}.
      * <p>
      * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
-     * {@code CharacterWriter}, applying string quotation and character escaping according to the supplied serialization
+     * {@code CharacterWriter}, applying character quotation and character escaping according to the supplied serialization
      * config (a {@code null} config means no surrounding quotation). It is the streaming counterpart of {@code stringOf}
      * and is invoked by the JSON/XML serializers.
      * <p>
@@ -247,7 +302,9 @@ public class MutableCharType extends AbstractType<MutableChar> {
             } else {
                 writer.write(ch);
 
-                if (x.value() == '\'' && ch == '\'') {
+                // The backslash is a JSON escape for a single quote inside single quotes. It used to be written to
+                // every CharacterWriter, leaving a stray '\' in XML/CSV text, so it is limited to JSON writers.
+                if (x.value() == '\'' && ch == '\'' && writer instanceof BufferedJsonWriter) {
                     writer.write('\\');
                 }
 

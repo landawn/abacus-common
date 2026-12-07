@@ -20,7 +20,9 @@ package com.landawn.abacus.util;
  * <p>This class is a specialized version of {@code Indexed<Double>} for primitive double
  * values, providing better performance by avoiding boxing/unboxing overhead.</p>
  *
- * <p>The class is immutable and extends {@link AbstractIndexed}.</p>
+ * <p>This class is immutable. The index is stored as a {@code long}; read it as an {@code int} via
+ * {@link #index()} (which throws {@link ArithmeticException} on overflow) or as a {@code long} via
+ * {@link #longIndex()}.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -38,6 +40,7 @@ package com.landawn.abacus.util;
  * @see IndexedLong
  * @see IndexedFloat
  */
+@com.landawn.abacus.annotation.Immutable
 public final class IndexedDouble extends AbstractIndexed {
 
     /** The double value associated with the index. */
@@ -99,8 +102,8 @@ public final class IndexedDouble extends AbstractIndexed {
     /**
      * Returns the double value stored in this IndexedDouble instance.
      *
-     * <p>The index associated with this value can be retrieved through the {@link #index()}
-     * method inherited from {@link AbstractIndexed}.</p>
+     * <p>The index associated with this value can be retrieved through {@link #index()}
+     * or {@link #longIndex()}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -130,7 +133,9 @@ public final class IndexedDouble extends AbstractIndexed {
      * Checks if this {@code IndexedDouble} instance is equal to another object.
      *
      * <p>Two {@code IndexedDouble} instances are equal if they have the same index and value.
-     * Double comparison is delegated to {@link N#equals(double, double)}.</p>
+     * Double comparison is delegated to {@link N#equals(double, double)} ({@link Double#compare(double, double)}),
+     * which treats {@code NaN} as equal to {@code NaN} and distinguishes {@code 0.0d} from {@code -0.0d},
+     * consistent with {@link #hashCode()}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -148,7 +153,7 @@ public final class IndexedDouble extends AbstractIndexed {
      */
     @Override
     public boolean equals(final Object obj) {
-        return obj instanceof IndexedDouble && ((IndexedDouble) obj).index == index && N.equals(((IndexedDouble) obj).value, value);
+        return this == obj || (obj instanceof IndexedDouble other && other.index == index && N.equals(other.value, value));
     }
 
     /**

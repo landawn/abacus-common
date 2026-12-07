@@ -371,9 +371,10 @@ public class ThrowablesIteratorTest extends ThrowablesTestSupport {
 
     @Test
     public void testDeferRejectsRecursiveInitializationAndCanRetry() {
-        for (int scenario = 0; scenario < 4; scenario++) {
+        for (int scenario = 0; scenario < 5; scenario++) {
             final boolean catchRecursiveFailure = scenario != 0;
             final boolean returnSelf = scenario == 3;
+            final boolean returnNull = scenario == 4;
             final AssertionError closeFailure = scenario == 2 ? new AssertionError("Abandoned iterator close failed") : null;
             final AtomicInteger attempts = new AtomicInteger();
             final AtomicInteger closed = new AtomicInteger();
@@ -394,6 +395,9 @@ public class ThrowablesIteratorTest extends ThrowablesTestSupport {
                 }
                 if (returnSelf) {
                     return reference.get();
+                }
+                if (returnNull) {
+                    return null;
                 }
                 return new Iterator<String, RuntimeException>() {
                     @Override
@@ -419,12 +423,12 @@ public class ThrowablesIteratorTest extends ThrowablesTestSupport {
             final IllegalStateException failure = assertThrows(IllegalStateException.class, deferred::hasNext);
             assertSame(recursiveFailure.get(), failure);
             assertEquals(1, attempts.get());
-            assertEquals(catchRecursiveFailure && !returnSelf ? 1 : 0, closed.get());
+            assertEquals(catchRecursiveFailure && !returnSelf && !returnNull ? 1 : 0, closed.get());
             assertArrayEquals(closeFailure == null ? new Throwable[0] : new Throwable[] { closeFailure }, failure.getSuppressed());
             assertEquals("recovered", deferred.next());
             assertEquals(2, attempts.get());
             deferred.closeResource();
-            assertEquals(catchRecursiveFailure && !returnSelf ? 1 : 0, closed.get());
+            assertEquals(catchRecursiveFailure && !returnSelf && !returnNull ? 1 : 0, closed.get());
         }
     }
 
@@ -864,6 +868,42 @@ public class ThrowablesIteratorTest extends ThrowablesTestSupport {
         List<String> withNulls = Iterator.of("one", null, "three").toList();
         assertEquals(3, withNulls.size());
         assertNull(withNulls.get(1));
+    }
+
+    @Test
+    public void testDeferPropagatesAdvanceReportingEndAcrossGapSkips() throws Exception {
+        final java.util.function.Supplier<Iterator<Integer, Exception>> singleExhaustionSource = () -> new Iterator<>() {
+            private int next = 0;
+            private boolean exhausted = false;
+
+            @Override
+            public boolean hasNext() {
+                if (exhausted) {
+                    throw new AssertionError("hasNext() polled again after reporting exhaustion inside skipped gap");
+                }
+                if (next < 3) {
+                    return true;
+                }
+                exhausted = true;
+                return false;
+            }
+
+            @Override
+            public Integer next() {
+                if (!hasNext()) {
+                    throw new NoSuchElementException();
+                }
+                return next++;
+            }
+        };
+
+        final List<String> pairs = new ArrayList<>();
+        Seq.of(Iterator.defer(singleExhaustionSource::get)).forEachPair(4, (a, b) -> pairs.add(a + ":" + b));
+        assertEquals(List.of("0:1"), pairs);
+
+        final List<String> triples = new ArrayList<>();
+        Seq.of(Iterator.defer(singleExhaustionSource::get)).forEachTriple(5, (a, b, c) -> triples.add(a + ":" + b + ":" + c));
+        assertEquals(List.of("0:1:2"), triples);
     }
 
 }

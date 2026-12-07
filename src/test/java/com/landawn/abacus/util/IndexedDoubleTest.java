@@ -316,4 +316,22 @@ public class IndexedDoubleTest extends TestBase {
         assertEquals("[2]=-Infinity", negInfIndexed.toString());
     }
 
+    @Test
+    public void testIndexOverflowThrowsArithmeticException() {
+        IndexedDouble indexed = IndexedDouble.of(1.0, (long) Integer.MAX_VALUE + 1L);
+        assertThrows(ArithmeticException.class, indexed::index);
+    }
+
+    @Test
+    public void testNonCanonicalNaNEqualsAndHashCodeConsistency() {
+        double nanA = Double.longBitsToDouble(0x7ff8000000000001L);
+        double nanB = Double.longBitsToDouble(0x7ff8000000000002L);
+        IndexedDouble idxA = IndexedDouble.of(nanA, 3);
+        IndexedDouble idxB = IndexedDouble.of(nanB, 3);
+
+        assertEquals(idxA, idxB);
+        assertEquals(idxA.hashCode(), idxB.hashCode());
+        assertNotEquals(IndexedDouble.of(1.0, 3L).hashCode(), IndexedDouble.of(1.0, (1L << 32) + 3L).hashCode());
+    }
+
 }

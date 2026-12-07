@@ -178,4 +178,58 @@ public class AndroidUtilTest extends TestBase {
         Assertions.assertNotEquals(serial.group(2), pool.group(2), "distinct thread indexes expected, got " + serialName + " and " + poolName);
     }
 
+    @Test
+    public void androidPlatformWithoutAsyncTaskFallsBackToDaemonExecutors() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeFalse(IOUtil.IS_PLATFORM_ANDROID);
+
+        final String javaBin = System.getProperty("java.home") + File.separator + "bin" + File.separator + "java";
+        final Path outputFile = Files.createTempFile("android-fallback-no-asynctask-", ".log");
+        Process process = null;
+
+        try {
+            process = new ProcessBuilder(javaBin, "-Djava.vendor=Android", "-cp", System.getProperty("java.class.path"),
+                    AndroidFallbackWithoutAsyncTaskProbe.class.getName()).redirectErrorStream(true).redirectOutput(outputFile.toFile()).start();
+
+            try {
+                Assertions.assertTrue(process.waitFor(30, TimeUnit.SECONDS), "android fallback probe did not exit");
+                final String output = Files.readString(outputFile, StandardCharsets.UTF_8);
+                Assertions.assertEquals(0, process.exitValue(), output);
+                Assertions.assertTrue(output.contains("PROBE android=true serial=true pool=true distinct=true"), output);
+            } finally {
+                process.destroyForcibly();
+                process.waitFor(5, TimeUnit.SECONDS);
+            }
+        } finally {
+            if (process == null || !process.isAlive()) {
+                Files.deleteIfExists(outputFile);
+            } else {
+                outputFile.toFile().deleteOnExit();
+            }
+        }
+    }
+
+    public static final class AndroidFallbackWithoutAsyncTaskProbe {
+        public static void main(final String[] args) throws Exception {
+            // JDK 12+ ignores -Djava.vendor on the command line; set it before IOUtil initializes.
+            System.setProperty("java.vendor", "Android");
+
+            if (!IOUtil.IS_PLATFORM_ANDROID) {
+                throw new IllegalStateException("Expected IOUtil.IS_PLATFORM_ANDROID to be true with -Djava.vendor=Android");
+            }
+
+            final Executor serialExecutor = AndroidUtil.getSerialExecutor();
+            final Executor poolExecutor = AndroidUtil.getThreadPoolExecutor();
+
+            if (serialExecutor == null || poolExecutor == null) {
+                throw new IllegalStateException("Fallback executors must not be null");
+            }
+
+            final boolean serialDaemon = CompletableFuture.supplyAsync(() -> Thread.currentThread().isDaemon(), serialExecutor).get(5, TimeUnit.SECONDS);
+            final boolean poolDaemon = CompletableFuture.supplyAsync(() -> Thread.currentThread().isDaemon(), poolExecutor).get(5, TimeUnit.SECONDS);
+            final boolean distinct = serialExecutor != poolExecutor;
+
+            System.out.println("PROBE android=" + IOUtil.IS_PLATFORM_ANDROID + " serial=" + serialDaemon + " pool=" + poolDaemon + " distinct=" + distinct);
+        }
+    }
+
 }

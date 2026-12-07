@@ -85,6 +85,7 @@ public class ImmutableCollection<E> extends AbstractCollection<E> implements Imm
      * before passing it to this constructor.
      *
      * @param c the backing collection; must not be {@code null}
+     * @throws NullPointerException if {@code c} is {@code null}
      */
     protected ImmutableCollection(final Collection<? extends E> c) {
         this(c, false);
@@ -96,9 +97,10 @@ public class ImmutableCollection<E> extends AbstractCollection<E> implements Imm
      * @param c the backing collection; must not be {@code null}
      * @param ownsBacking {@code true} only if no other live reference to {@code c} (or to a collection
      *        {@code c} is a view of) can still be modified; see {@link #ownsBacking}
+     * @throws NullPointerException if {@code c} is {@code null}
      */
     ImmutableCollection(final Collection<? extends E> c, final boolean ownsBacking) {
-        coll = (Collection<E>) c;
+        coll = (Collection<E>) Objects.requireNonNull(c);
         this.ownsBacking = ownsBacking;
     }
 
@@ -250,6 +252,48 @@ public class ImmutableCollection<E> extends AbstractCollection<E> implements Imm
     @Override
     public final void clear() throws UnsupportedOperationException {
         throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Returns {@code true} if this collection contains no elements.
+     * The check is delegated to the backing collection.
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * System.out.println(ImmutableList.of("a").isEmpty());  // returns false
+     * System.out.println(ImmutableList.empty().isEmpty());  // returns true
+     * }</pre>
+     *
+     * @return {@code true} if this collection contains no elements
+     */
+    @Override
+    public boolean isEmpty() {
+        return coll.isEmpty();
+    }
+
+    /**
+     * Returns {@code true} if this collection contains all of the elements in the specified collection.
+     * The check is delegated to the backing collection, so elements are matched as its
+     * {@link #contains(Object)} matches them.
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * ImmutableCollection<String> collection = ImmutableList.of("a", "b", "c");
+     * System.out.println(collection.containsAll(List.of("a", "c")));  // returns true
+     * System.out.println(collection.containsAll(List.of("a", "d")));  // returns false
+     * }</pre>
+     *
+     * @param c the collection to be checked for containment in this collection
+     * @return {@code true} if this collection contains all of the elements in {@code c}
+     * @throws NullPointerException if {@code c} is {@code null}, or if {@code c} contains a {@code null}
+     *         element and this collection does not permit {@code null} elements (optional)
+     * @throws ClassCastException if the type of an element of {@code c} is incompatible with this collection (optional)
+     */
+    @Override
+    public boolean containsAll(final Collection<?> c) {
+        Objects.requireNonNull(c);
+
+        return coll.containsAll(c);
     }
 
     /**
@@ -484,9 +528,8 @@ public class ImmutableCollection<E> extends AbstractCollection<E> implements Imm
     }
 
     /**
-     * Returns a string representation of this collection. The string
-     * representation consists of the string representation of the underlying
-     * collection.
+     * Returns a string representation of this collection, formatted by {@link AbstractCollection#toString()}
+     * as a comma-separated list of its elements in iteration order enclosed in square brackets ({@code "[]"}).
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -494,7 +537,7 @@ public class ImmutableCollection<E> extends AbstractCollection<E> implements Imm
      * System.out.println(collection.toString());   // returns [1, 2, 3]
      * }</pre>
      *
-     * <p>Direct self-references are rendered with the standard collection/map marker; indirect cycles are not detected.</p>
+     * <p>Direct self-references are rendered with the standard collection marker; indirect cycles are not detected.</p>
      *
      * @return a string representation of this collection
      */

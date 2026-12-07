@@ -2137,4 +2137,65 @@ public class ProfilerTest extends AbstractTest {
         final IllegalArgumentException xmlEx = assertThrows(IllegalArgumentException.class, () -> stats.writeXmlResult((java.io.OutputStream) null));
         assertTrue(xmlEx.getMessage().contains("'output'"), xmlEx.getMessage());
     }
+
+    static class ExactMethodSuper {
+        int exactCalls;
+
+        protected void work() {
+            exactCalls++;
+        }
+    }
+
+    static class CaseInsensitiveSub extends ExactMethodSuper {
+        int upperCalls;
+
+        protected void WORK() {
+            upperCalls++;
+        }
+    }
+
+    @Test
+    public void testSuperclassExactMethodPrecedenceAndSingleLoopMethodNameDeduplication() {
+        final CaseInsensitiveSub target = new CaseInsensitiveSub();
+        Profiler.run(target, "work", 1, 2, 1);
+        assertEquals(2, target.exactCalls);
+        assertEquals(0, target.upperCalls);
+
+        final Profiler.SingleLoopStatistics emptyLoop = new Profiler.SingleLoopStatistics(0, 1, 0, 100, null);
+        assertTrue(emptyLoop.getMethodNameList().isEmpty());
+
+        final List<Profiler.MethodStatistics> list = java.util.Arrays.asList(new Profiler.MethodStatistics("alpha", 0, 1, 0, 10),
+                new Profiler.MethodStatistics("alpha", 1, 2, 10, 20), new Profiler.MethodStatistics("beta", 2, 3, 20, 30),
+                new Profiler.MethodStatistics("alpha", 3, 4, 30, 40), new Profiler.MethodStatistics("gamma", 4, 5, 40, 50));
+        final Profiler.SingleLoopStatistics populated = new Profiler.SingleLoopStatistics(0, 5, 0, 50, list);
+        assertEquals(List.of("alpha", "beta", "gamma"), populated.getMethodNameList());
+    }
+
+    @Test
+    public void testMultiLoopsStatisticsGetMethodInvocationCountSaturatesInsteadOfOverflowing() {
+        final Profiler.LoopStatistics highCountLoop = (Profiler.LoopStatistics) java.lang.reflect.Proxy.newProxyInstance(
+                Profiler.LoopStatistics.class.getClassLoader(), new Class<?>[] { Profiler.LoopStatistics.class },
+                (proxy, method, args) -> "getMethodInvocationCount".equals(method.getName()) ? 1_000_000_000 : 0);
+
+        final Profiler.MultiLoopsStatistics stats = new Profiler.MultiLoopsStatistics(0, 1, 0, 1_000_000L, 1,
+                List.of(highCountLoop, highCountLoop, highCountLoop));
+        assertEquals(Integer.MAX_VALUE, stats.getMethodInvocationCount("hot"));
+    }
+
+    @Test
+    public void testSuspendedRunClampsLargeThreadAndLoopCountToSingleLoop() {
+        final boolean wasSuspended = Profiler.isSuspended();
+        Profiler.suspend();
+        try {
+            final int hugeLoops = (int) Math.min(Integer.MAX_VALUE / 2L, (long) IOUtil.MAX_MEMORY_IN_MB * 1001L);
+            final java.util.concurrent.atomic.AtomicInteger invocations = new java.util.concurrent.atomic.AtomicInteger();
+            final Profiler.MultiLoopsStatistics stats = Profiler.run(4, Math.max(2, hugeLoops), 3, "suspendedLarge", invocations::incrementAndGet);
+            assertEquals(1, invocations.get());
+            assertEquals(1, stats.getLoopStatisticsList().size());
+        } finally {
+            if (!wasSuspended) {
+                Profiler.resume();
+            }
+        }
+    }
 }

@@ -30,6 +30,9 @@ import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.exception.UncheckedSQLException;
+import com.landawn.abacus.parser.JsonSerConfig;
+import com.landawn.abacus.util.BufferedJsonWriter;
+import com.landawn.abacus.util.Objectory;
 
 public class ClobTypeTest extends TestBase {
 
@@ -394,5 +397,91 @@ public class ClobTypeTest extends TestBase {
 
         final IllegalStateException ex = assertThrows(IllegalStateException.class, () -> new ClobType().stringOf(clob));
         assertEquals("free failed", ex.getMessage());
+    }
+
+    @Test
+    public void testSerializeTo_NullAndNormalValues() throws Exception {
+        // Null writer throws NPE without reading or freeing the Clob
+        final Clob untouched = mock(Clob.class);
+        assertThrows(NullPointerException.class, () -> type.serializeTo(null, untouched, JsonSerConfig.create()));
+        verify(untouched, never()).length();
+        verify(untouched, never()).free();
+
+        // Null Clob writes "null"
+        final BufferedJsonWriter nullWriter = Objectory.createBufferedJsonWriter();
+        try {
+            type.serializeTo(nullWriter, null, JsonSerConfig.create());
+            assertEquals("null", nullWriter.toString());
+        } finally {
+            Objectory.recycle(nullWriter);
+        }
+
+        // Non-null Clob unquoted (config == null)
+        final SerialClob clob1 = new SerialClob("hello".toCharArray());
+        final BufferedJsonWriter unquotedWriter = Objectory.createBufferedJsonWriter();
+        try {
+            type.serializeTo(unquotedWriter, clob1, null);
+            assertEquals("hello", unquotedWriter.toString());
+        } finally {
+            Objectory.recycle(unquotedWriter);
+        }
+
+        // Non-null Clob quoted and escaped (JsonSerConfig defaults to double-quote)
+        final SerialClob clob2 = new SerialClob("a\"b".toCharArray());
+        final BufferedJsonWriter quotedWriter = Objectory.createBufferedJsonWriter();
+        try {
+            type.serializeTo(quotedWriter, clob2, JsonSerConfig.create());
+            assertEquals("\"a\\\"b\"", quotedWriter.toString());
+        } finally {
+            Objectory.recycle(quotedWriter);
+        }
+
+        // Subclass returning null from stringOf writes "null"
+        final ClobType nullStringClobType = new ClobType() {
+            @Override
+            public String stringOf(final Clob x) {
+                return null;
+            }
+        };
+        final BufferedJsonWriter nullStrWriter = Objectory.createBufferedJsonWriter();
+        try {
+            nullStringClobType.serializeTo(nullStrWriter, mock(Clob.class), JsonSerConfig.create());
+            assertEquals("null", nullStrWriter.toString());
+        } finally {
+            Objectory.recycle(nullStrWriter);
+        }
+    }
+
+    @Test
+    public void testSerializeTo_FailingClobLeavesNoUnmatchedQuote() throws Exception {
+        final Clob failingClob = mock(Clob.class);
+        when(failingClob.length()).thenReturn(5L);
+        when(failingClob.getSubString(1, 5)).thenThrow(new SQLException("read failure"));
+
+        final BufferedJsonWriter writer = Objectory.createBufferedJsonWriter();
+        try {
+            assertThrows(UncheckedSQLException.class, () -> type.serializeTo(writer, failingClob, JsonSerConfig.create()));
+            // Must not leave an unmatched opening quotation mark in the writer
+            assertEquals("", writer.toString());
+            verify(failingClob).free();
+        } finally {
+            Objectory.recycle(writer);
+        }
+
+        final Clob negativeLenClob = mock(Clob.class);
+        when(negativeLenClob.length()).thenReturn(-2L);
+
+        final BufferedJsonWriter writer2 = Objectory.createBufferedJsonWriter();
+        try {
+            assertThrows(UncheckedSQLException.class, () -> type.serializeTo(writer2, negativeLenClob, JsonSerConfig.create()));
+            assertEquals("", writer2.toString());
+            verify(negativeLenClob).free();
+        } finally {
+            Objectory.recycle(writer2);
+        }
+
+        final Clob anonSubclass = new javax.sql.rowset.serial.SerialClob("abc".toCharArray()) {
+        };
+        assertFalse(Type.of(anonSubclass.getClass()).name().isEmpty());
     }
 }

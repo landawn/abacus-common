@@ -236,7 +236,9 @@ public final class Retry<R> {
                     retriedTimes++;
 
                     try {
-                        logger.debug("Starting retry attempt {} of {}", retriedTimes, retryTimes);
+                        if (logger.isDebugEnabled()) {
+                            logger.debug("Starting retry attempt {} of {}", retriedTimes, retryTimes);
+                        }
 
                         command.run();
                         return;
@@ -384,13 +386,16 @@ public final class Retry<R> {
      * </ul>
      *
      * <p><b>Interruption:</b> the delay between attempts is interruptible; see
-     * {@link #run(Throwables.Runnable)} for the details. The last exception thrown by
-     * {@code callable} is rethrown with the {@link InterruptedException} attached as a suppressed
-     * exception, and the thread's interrupted status is left set.</p>
+     * {@link #run(Throwables.Runnable)} for the details. If an earlier attempt threw an exception,
+     * that last exception is rethrown with the {@link InterruptedException} attached as a suppressed
+     * exception; otherwise (when earlier attempts returned rejected results without throwing) the
+     * {@link InterruptedException} itself is thrown. In both cases the thread's interrupted status is
+     * left set.</p>
      *
      * <p>If {@code retryTimes} is 0, the operation is executed exactly once without any retries,
-     * and its result is still checked by the result predicate. A rejected result throws RetryExhaustedException; an operation
-     * exception is rethrown directly without evaluating an exception predicate.</p>
+     * and its result is still checked by the result predicate. A rejected result throws
+     * {@link RetryExhaustedException}; an operation exception is rethrown directly without evaluating
+     * an exception predicate.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -441,7 +446,9 @@ public final class Retry<R> {
                     throw interrupted;
                 }
 
-                logger.debug("Starting retry attempt {} of {}", retriedTimes, retryTimes);
+                if (logger.isDebugEnabled()) {
+                    logger.debug("Starting retry attempt {} of {}", retriedTimes, retryTimes);
+                }
             }
 
             try {
@@ -488,6 +495,9 @@ public final class Retry<R> {
 
                 throw exhausted;
             }
+
+            // Release the rejected result before sleeping or invoking the next attempt so it can be reclaimed.
+            result = null;
         }
 
         throw new AssertionError("Unreachable retry state");

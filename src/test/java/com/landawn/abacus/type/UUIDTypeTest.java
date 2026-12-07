@@ -101,4 +101,12 @@ public class UUIDTypeTest extends TestBase {
     public void testUuidTypeIsComparable() {
         assertTrue(new UUIDType().isComparable());
     }
+
+    @Test
+    public void testValueOfUnicodeWhitespaceAndControlChars() {
+        assertNull(uuidType.valueOf("\u3000  \t "));
+        // trim() as in r148: Unicode spaces are not removed, leading/trailing control characters are.
+        assertThrows(IllegalArgumentException.class, () -> uuidType.valueOf("\u3000550e8400-e29b-41d4-a716-446655440000\u3000"));
+        assertEquals(testUUID, uuidType.valueOf("\u0000550e8400-e29b-41d4-a716-446655440000"));
+    }
 }

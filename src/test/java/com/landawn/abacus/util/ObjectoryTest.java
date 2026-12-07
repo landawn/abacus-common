@@ -15,6 +15,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.io.StringReader;
 import java.io.StringWriter;
+import java.io.Writer;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -559,5 +560,254 @@ public class ObjectoryTest extends TestBase {
         assertEquals("y", r2.readLine());
         Objectory.recycle(r1);
         Objectory.recycle(r2);
+    }
+
+    @Test
+    public void testRecycleWritersResetsAndPoolsEvenWhenFlushFails() throws Exception {
+        final IOException boom = new IOException("flush failed");
+        final Supplier<Writer> failingTarget = () -> new Writer() {
+            @Override
+            public void write(final char[] cbuf, final int off, final int len) throws IOException {
+                throw boom;
+            }
+
+            @Override
+            public void flush() throws IOException {
+                throw boom;
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        final Queue<Object> plainPool = privatePool("bufferedWriterPool");
+        final List<Object> savedPlain = drain(plainPool);
+        try {
+            final java.io.BufferedWriter bw = Objectory.createBufferedWriter(failingTarget.get());
+            bw.write("buffered");
+            final com.landawn.abacus.exception.UncheckedIOException ex = assertThrows(com.landawn.abacus.exception.UncheckedIOException.class,
+                    () -> Objectory.recycle(bw));
+            assertSame(boom, ex.getCause());
+            assertEquals(1, plainPool.size());
+
+            final StringWriter ok = new StringWriter();
+            final java.io.BufferedWriter reused = Objectory.createBufferedWriter(ok);
+            assertSame(bw, reused);
+            reused.write("clean");
+            Objectory.recycle(reused);
+            assertEquals("clean", ok.toString());
+        } finally {
+            plainPool.clear();
+            plainPool.addAll(savedPlain);
+        }
+
+        final Queue<Object> jsonPool = privatePool("bufferedJsonWriterPool");
+        final List<Object> savedJson = drain(jsonPool);
+        try {
+            final BufferedJsonWriter jw = Objectory.createBufferedJsonWriter(failingTarget.get());
+            jw.write("buffered");
+            assertSame(boom, assertThrows(com.landawn.abacus.exception.UncheckedIOException.class, () -> Objectory.recycle(jw)).getCause());
+            assertEquals(1, jsonPool.size());
+            final BufferedJsonWriter reused = Objectory.createBufferedJsonWriter();
+            assertSame(jw, reused);
+            reused.write("ok");
+            assertEquals("ok", reused.toString());
+            Objectory.recycle(reused);
+        } finally {
+            jsonPool.clear();
+            jsonPool.addAll(savedJson);
+        }
+
+        final Queue<Object> xmlPool = privatePool("bufferedXmlWriterPool");
+        final List<Object> savedXml = drain(xmlPool);
+        try {
+            final BufferedXmlWriter xw = Objectory.createBufferedXmlWriter(failingTarget.get());
+            xw.write("buffered");
+            assertSame(boom, assertThrows(com.landawn.abacus.exception.UncheckedIOException.class, () -> Objectory.recycle(xw)).getCause());
+            assertEquals(1, xmlPool.size());
+            final BufferedXmlWriter reused = Objectory.createBufferedXmlWriter();
+            assertSame(xw, reused);
+            reused.write("ok");
+            assertEquals("ok", reused.toString());
+            Objectory.recycle(reused);
+        } finally {
+            xmlPool.clear();
+            xmlPool.addAll(savedXml);
+        }
+
+        final Queue<Object> csvPool = privatePool("bufferedCsvWriterPool");
+        final List<Object> savedCsv = drain(csvPool);
+        try {
+            final BufferedCsvWriter cw = Objectory.createBufferedCsvWriter(failingTarget.get());
+            cw.write("buffered");
+            assertSame(boom, assertThrows(com.landawn.abacus.exception.UncheckedIOException.class, () -> Objectory.recycle(cw)).getCause());
+            final BufferedCsvWriter reused = Objectory.createBufferedCsvWriter();
+            reused.write("ok");
+            assertEquals("ok", reused.toString());
+            Objectory.recycle(reused);
+        } finally {
+            csvPool.clear();
+            csvPool.addAll(savedCsv);
+        }
+    }
+
+    /** The four pooled writer kinds, by the private pool that holds them and the factory that borrows from it. */
+    private static List<Object[]> pooledWriterKinds() {
+        final List<Object[]> kinds = new ArrayList<>();
+        kinds.add(new Object[] { "bufferedWriterPool", (java.util.function.Function<Writer, java.io.BufferedWriter>) Objectory::createBufferedWriter });
+        kinds.add(new Object[] { "bufferedJsonWriterPool", (java.util.function.Function<Writer, java.io.BufferedWriter>) Objectory::createBufferedJsonWriter });
+        kinds.add(new Object[] { "bufferedXmlWriterPool", (java.util.function.Function<Writer, java.io.BufferedWriter>) Objectory::createBufferedXmlWriter });
+        kinds.add(new Object[] { CsvUtil.isBackSlashEscapeCharForWrite() ? "backSlashBufferedCsvWriterPool" : "bufferedCsvWriterPool",
+                (java.util.function.Function<Writer, java.io.BufferedWriter>) Objectory::createBufferedCsvWriter });
+        return kinds;
+    }
+
+    private static void assertPooledWriterIsCleared(final Object pooled, final String label) {
+        final BufferedWriter bw = (BufferedWriter) pooled;
+        assertEquals(0, bw.nextChar, label);
+        assertEquals(0, bw.count, label);
+        assertNull(bw._cbuf, label);
+        assertNull(bw.value, label);
+        assertNull(bw.out, label);
+    }
+
+    @Test
+    public void testRecycleThroughTheGenericOverloadClearsAWriterWhoseDestinationFlushFails() throws Exception {
+        // Drop-on-failure policy: a writer recycled after a failed write is still pooled, so it must be cleared first.
+        // Here the buffered characters reach the destination but its flush() throws; recycled through the
+        // java.io.BufferedWriter overload, which dispatches to each kind's own pool.
+        final IOException boom = new IOException("flush failed");
+
+        for (final Object[] kind : pooledWriterKinds()) {
+            final String poolName = (String) kind[0];
+            @SuppressWarnings("unchecked")
+            final java.util.function.Function<Writer, java.io.BufferedWriter> factory = (java.util.function.Function<Writer, java.io.BufferedWriter>) kind[1];
+            final Queue<Object> pool = privatePool(poolName);
+            final List<Object> saved = drain(pool);
+
+            try {
+                final StringWriter accepted = new StringWriter();
+                final java.io.BufferedWriter bw = factory.apply(new Writer() {
+                    @Override
+                    public void write(final char[] cbuf, final int off, final int len) {
+                        accepted.write(cbuf, off, len);
+                    }
+
+                    @Override
+                    public void flush() throws IOException {
+                        throw boom;
+                    }
+
+                    @Override
+                    public void close() {
+                    }
+                });
+
+                bw.write("stale");
+                assertSame(boom, assertThrows(com.landawn.abacus.exception.UncheckedIOException.class, () -> Objectory.recycle(bw)).getCause(), poolName);
+                assertEquals("stale", accepted.toString(), poolName);
+                assertEquals(1, pool.size(), poolName);
+                assertSame(bw, pool.peek(), poolName);
+                assertPooledWriterIsCleared(bw, poolName);
+
+                final StringWriter next = new StringWriter();
+                final java.io.BufferedWriter reused = factory.apply(next);
+                assertSame(bw, reused, poolName);
+                reused.flush();
+                assertEquals("", next.toString(), poolName + ": the next borrower must start empty");
+                reused.write("clean");
+                Objectory.recycle(reused);
+                assertEquals("clean", next.toString(), poolName);
+                assertEquals("stale", accepted.toString(), poolName + ": nothing more reaches the failed destination");
+            } finally {
+                pool.clear();
+                pool.addAll(saved);
+            }
+        }
+    }
+
+    @Test
+    public void testRecycleAfterTheBorrowersOwnWriteFailedClearsTheWriter() throws Exception {
+        // The borrower's own write fails (an overflowing write flushes the buffered prefix to a destination that throws),
+        // leaving the prefix in the flush buffer. Recycling it - which retries that flush and may fail again - must still
+        // hand the next borrower an empty writer.
+        final IOException boom = new IOException("write failed");
+        final String overflow = Strings.repeat('x', Objectory.BUFFER_SIZE + 1);
+
+        for (final Object[] kind : pooledWriterKinds()) {
+            final String poolName = (String) kind[0];
+            @SuppressWarnings("unchecked")
+            final java.util.function.Function<Writer, java.io.BufferedWriter> factory = (java.util.function.Function<Writer, java.io.BufferedWriter>) kind[1];
+            final Queue<Object> pool = privatePool(poolName);
+            final List<Object> saved = drain(pool);
+
+            try {
+                final java.io.BufferedWriter bw = factory.apply(new Writer() {
+                    @Override
+                    public void write(final char[] cbuf, final int off, final int len) throws IOException {
+                        throw boom;
+                    }
+
+                    @Override
+                    public void write(final String str, final int off, final int len) throws IOException {
+                        throw boom;
+                    }
+
+                    @Override
+                    public void flush() throws IOException {
+                        throw boom;
+                    }
+
+                    @Override
+                    public void close() {
+                    }
+                });
+
+                bw.write("prefix");
+                assertSame(boom, assertThrows(IOException.class, () -> bw.write(overflow)), poolName);
+
+                try {
+                    Objectory.recycle(bw);
+                } catch (final com.landawn.abacus.exception.UncheckedIOException e) {
+                    assertSame(boom, e.getCause(), poolName);
+                }
+
+                assertEquals(1, pool.size(), poolName);
+                assertPooledWriterIsCleared(pool.peek(), poolName);
+
+                final StringWriter next = new StringWriter();
+                final java.io.BufferedWriter reused = factory.apply(next);
+                assertSame(bw, reused, poolName);
+                reused.write("clean");
+                reused.flush();
+                assertEquals("clean", next.toString(), poolName + ": nothing of the failed borrower's content leaks");
+                Objectory.recycle(reused);
+            } finally {
+                pool.clear();
+                pool.addAll(saved);
+            }
+        }
+    }
+
+    @Test
+    public void testCreateBufferedReaderFromStringUsesZeroCopyStringMode() throws Exception {
+        final java.io.BufferedReader br = Objectory.createBufferedReader("Line 1\r\nLine 2");
+        try {
+            assertEquals("Line 1", br.readLine());
+            assertEquals("Line 2", br.readLine());
+            org.junit.jupiter.api.Assertions.assertNull(br.readLine());
+            org.junit.jupiter.api.Assertions.assertNull(((BufferedReader) br)._cbuf);
+        } finally {
+            Objectory.recycle(br);
+        }
+
+        final java.io.BufferedReader reused = Objectory.createBufferedReader("Reused");
+        try {
+            assertEquals("Reused", reused.readLine());
+            org.junit.jupiter.api.Assertions.assertNull(((BufferedReader) reused)._cbuf);
+        } finally {
+            Objectory.recycle(reused);
+        }
     }
 }

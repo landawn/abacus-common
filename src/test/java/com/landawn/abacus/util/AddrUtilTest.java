@@ -274,4 +274,46 @@ public class AddrUtilTest extends TestBase {
         final URL url = new URL("jar:file:/tmp/a.jar!/b");
         assertThrows(IllegalArgumentException.class, () -> AddrUtil.getAddressFromUrl(url));
     }
+
+    @Test
+    public void testRejectsInvalidBracketedHostsAndStrayBrackets() {
+        final String[] invalidBracketed = { "[1::2::3]:8080", "[abc:def]:8080", "[localhost]:8080", "[127.0.0.1]:8080", "[::1][::2]:8080", "[fe80::1%a]b]:8080",
+                "[fe80::1%a[b]:8080", "[fe80::1%a%b]:8080", "[fe80::1%a/b]:8080", "foo[bar:8080", "foo]bar:8080", "[::1]" };
+
+        for (final String s : invalidBracketed) {
+            assertThrows(IllegalArgumentException.class, () -> AddrUtil.getAddressList(s), s);
+            assertThrows(IllegalArgumentException.class, () -> AddrUtil.getAddressList(Arrays.asList(s)), s);
+        }
+    }
+
+    @Test
+    public void testRejectsInvalidPortFormatsAndInvalidCollectionHosts() {
+        assertThrows(IllegalArgumentException.class, () -> AddrUtil.getAddressList("localhost:+8080"));
+        assertThrows(IllegalArgumentException.class, () -> AddrUtil.getAddressList("localhost:\u0668\u0660"));
+        assertThrows(IllegalArgumentException.class, () -> AddrUtil.getAddressList("localhost:65536"));
+        assertThrows(IllegalArgumentException.class, () -> AddrUtil.getAddressList("fe80::1%a%b:8080"));
+        assertThrows(IllegalArgumentException.class, () -> AddrUtil.getAddressList("fe80::1%a/b:8080"));
+
+        assertThrows(IllegalArgumentException.class, () -> AddrUtil.getAddressList(Arrays.asList("my host:8080")));
+        assertThrows(IllegalArgumentException.class, () -> AddrUtil.getAddressList(Arrays.asList("host :8080")));
+        assertThrows(IllegalArgumentException.class, () -> AddrUtil.getAddressList(Arrays.asList("host1,host2:8080")));
+        assertThrows(IllegalArgumentException.class, () -> AddrUtil.getAddressList(Arrays.asList("localhost:+80")));
+
+        assertEquals(0, AddrUtil.getAddressList("localhost:0").get(0).getPort());
+        assertEquals(65535, AddrUtil.getAddressList("localhost:65535").get(0).getPort());
+    }
+
+    @Test
+    public void testStringOverloadRejectsWhitespaceTheSeparatorDoesNotSplitOn() {
+        // U+3000 (ideographic space) is whitespace but not one of the separators the String overload splits on,
+        // so it stays inside the host token. r141 accepted "h" + U+3000 + "x:80" as one address, through either
+        // overload; any Character.isWhitespace character inside a host is now rejected.
+        assertThrows(IllegalArgumentException.class, () -> AddrUtil.getAddressList("h\u3000x:80"));
+        assertThrows(IllegalArgumentException.class, () -> AddrUtil.getAddressList("localhost:80, h\u3000x:80"));
+        assertThrows(IllegalArgumentException.class, () -> AddrUtil.getAddressList(Arrays.asList("h\u3000x:80")));
+
+        // positive control: the separators themselves still split
+        assertEquals(2, AddrUtil.getAddressList("localhost:80 localhost:81").size());
+        assertEquals(2, AddrUtil.getAddressList("localhost:80,\tlocalhost:81").size());
+    }
 }

@@ -17,10 +17,14 @@ package com.landawn.abacus.type;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 
+import com.landawn.abacus.annotation.MayReturnNull;
+import com.landawn.abacus.util.Numbers;
+
 /**
  * Type handler for the {@link Short} wrapper type.
  * This class provides functionality to handle Short objects in database operations and type conversions,
- * and distinguishes SQL NULL from the value zero by checking {@link ResultSet#wasNull()} after reading.
+ * reading JDBC columns via {@link ResultSet#getObject(int)} / {@link ResultSet#getObject(String)} and converting
+ * non-null values through {@link Numbers#toShort(Object)} / {@link Numbers#toShort(String)}.
  * It extends {@link AbstractShortType} to inherit common short type handling behavior.
  */
 public final class ShortType extends AbstractShortType {
@@ -61,9 +65,10 @@ public final class ShortType extends AbstractShortType {
     }
 
     /**
-     * Retrieves a Short value from a ResultSet at the specified column index.
-     * The value is read via {@link ResultSet#getShort(int)}; SQL NULL is distinguished from the
-     * value zero by checking {@link ResultSet#wasNull()} after the read, returning {@code null} for SQL NULL.
+     * Retrieves a {@link Short} value from a {@link ResultSet} at the specified column index.
+     * The column value is read via {@link ResultSet#getObject(int)}: if the result is
+     * a {@link Number}, it is narrowed via {@link Numbers#toShort(Object)}; for any other (non-{@link Number})
+     * value, its string representation is parsed using {@link Numbers#toShort(String)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -77,18 +82,30 @@ public final class ShortType extends AbstractShortType {
      * @return the Short value at the specified column, or {@code null} if the column value is SQL NULL
      * @throws NullPointerException if {@code rs} is {@code null}.
      * @throws SQLException if the result set is closed, the requested column is invalid, or the JDBC read fails.
+     * @throws NumberFormatException if a non-numeric string value cannot be parsed as a {@code short}
+     * @throws ArithmeticException if the numeric value is nonfinite or its integer part is out of range
      */
+    @MayReturnNull
     @Override
-    public Short get(final ResultSet rs, final int columnIndex) throws NullPointerException, SQLException {
-        final short value = rs.getShort(columnIndex);
+    public Short get(final ResultSet rs, final int columnIndex) throws NullPointerException, SQLException, NumberFormatException, ArithmeticException {
+        final Object result = rs.getObject(columnIndex);
 
-        return rs.wasNull() ? null : value;
+        if (result == null) {
+            return null; // NOSONAR
+        } else if (result instanceof Short s) {
+            return s;
+        } else if (result instanceof Number) {
+            return Numbers.toShort(result);
+        } else {
+            return Numbers.toShort(result.toString());
+        }
     }
 
     /**
-     * Retrieves a Short value from a ResultSet using the specified column label.
-     * The value is read via {@link ResultSet#getShort(String)}; SQL NULL is distinguished from the
-     * value zero by checking {@link ResultSet#wasNull()} after the read, returning {@code null} for SQL NULL.
+     * Retrieves a {@link Short} value from a {@link ResultSet} using the specified column label.
+     * The column value is read via {@link ResultSet#getObject(String)}: if the result is
+     * a {@link Number}, it is narrowed via {@link Numbers#toShort(Object)}; for any other (non-{@link Number})
+     * value, its string representation is parsed using {@link Numbers#toShort(String)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -102,11 +119,22 @@ public final class ShortType extends AbstractShortType {
      * @return the Short value in the specified column, or {@code null} if the column value is SQL NULL
      * @throws NullPointerException if {@code rs} is {@code null}.
      * @throws SQLException if the result set is closed, the requested column is invalid, or the JDBC read fails.
+     * @throws NumberFormatException if a non-numeric string value cannot be parsed as a {@code short}
+     * @throws ArithmeticException if the numeric value is nonfinite or its integer part is out of range
      */
+    @MayReturnNull
     @Override
-    public Short get(final ResultSet rs, final String columnName) throws NullPointerException, SQLException {
-        final short value = rs.getShort(columnName);
+    public Short get(final ResultSet rs, final String columnName) throws NullPointerException, SQLException, NumberFormatException, ArithmeticException {
+        final Object result = rs.getObject(columnName);
 
-        return rs.wasNull() ? null : value;
+        if (result == null) {
+            return null; // NOSONAR
+        } else if (result instanceof Short s) {
+            return s;
+        } else if (result instanceof Number) {
+            return Numbers.toShort(result);
+        } else {
+            return Numbers.toShort(result.toString());
+        }
     }
 }

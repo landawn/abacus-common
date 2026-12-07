@@ -18,19 +18,25 @@ import java.util.AbstractSet;
 import java.util.Collection;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
+import java.util.Spliterator;
+import java.util.function.Consumer;
 
 /**
- * A Set implementation that uses reference-equality (==) instead of object-equality (equals())
+ * A Set implementation that uses reference-equality ({@code ==}) instead of object-equality ({@code equals()})
  * when comparing elements. This set is backed by an {@link IdentityHashMap}, which means that
- * two elements e1 and e2 are considered equal if and only if (e1==e2).
+ * two elements {@code e1} and {@code e2} are considered equal if and only if {@code (e1 == e2)}.
  *
  * <p>This class is useful when you need to track object instances rather than logical equality.
  * For example, it can be used to detect circular references or to maintain a collection of
- * unique object instances regardless of their equals() implementation.</p>
+ * unique object instances regardless of their {@code equals()} implementation.</p>
  *
  * <p>This implementation is not synchronized. If multiple threads access an identity hash set
  * concurrently, and at least one of the threads modifies the set, it must be synchronized
- * externally.</p>
+ * externally. Likewise, input collections passed to bulk operations (such as {@link #addAll(Collection)},
+ * {@link #removeAll(Collection)}, {@link #retainAll(Collection)}, or {@link #containsAll(Collection)}) are
+ * not defensively snapshotted and should not be modified during the call (including through live views
+ * backed by this set, other than direct self-reference {@code c == this}); otherwise, unexpected behavior
+ * or results may occur.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -60,7 +66,6 @@ public final class IdentityHashSet<T> extends AbstractSet<T> {
      * <pre>{@code
      * IdentityHashSet<Object> set = new IdentityHashSet<>();
      * }</pre>
-     *
      */
     public IdentityHashSet() {
         map = new IdentityHashMap<>();
@@ -98,15 +103,18 @@ public final class IdentityHashSet<T> extends AbstractSet<T> {
      *          collection results in an empty set
      */
     public IdentityHashSet(final Collection<? extends T> c) {
-        map = N.newIdentityHashMap(N.size(c));
-
-        addAll(c); // NOSONAR
+        if (N.isEmpty(c)) {
+            map = new IdentityHashMap<>();
+        } else {
+            map = N.newIdentityHashMap(c.size());
+            addAll(c); // NOSONAR
+        }
     }
 
     /**
      * Adds the specified element to this set if it is not already present using
-     * reference-equality comparison. More formally, adds the specified element e to
-     * this set if the set contains no element e2 such that (e==e2).
+     * reference-equality comparison. More formally, adds the specified element {@code e} to
+     * this set if the set contains no element {@code e2} such that {@code (e == e2)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -126,7 +134,7 @@ public final class IdentityHashSet<T> extends AbstractSet<T> {
 
     /**
      * Removes the specified element from this set if it is present using reference-equality
-     * comparison. More formally, removes an element e such that (o==e), if this set contains
+     * comparison. More formally, removes an element {@code e} such that {@code (o == e)}, if this set contains
      * such an element.
      *
      * <p><b>Usage Examples:</b></p>
@@ -147,7 +155,7 @@ public final class IdentityHashSet<T> extends AbstractSet<T> {
 
     /**
      * Returns {@code true} if this set contains all of the elements in the specified collection.
-     * The comparison uses reference-equality (==) rather than the equals() method.
+     * The comparison uses reference-equality ({@code ==}) rather than the {@code equals()} method.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -164,17 +172,24 @@ public final class IdentityHashSet<T> extends AbstractSet<T> {
      */
     @Override
     public boolean containsAll(final Collection<?> c) {
-        if (N.isEmpty(c)) {
+        if (c == this || N.isEmpty(c)) {
             return true;
         }
 
-        return map.keySet().containsAll(c);
+        for (final Object e : c) {
+            //noinspection SuspiciousMethodCalls
+            if (!map.containsKey(e)) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**
      * Adds all of the elements in the specified collection to this set using reference-equality
-     * comparison. For each element e in the collection, it is added if the set contains no
-     * element e2 such that (e==e2).
+     * comparison. For each element {@code e} in the collection, it is added if the set contains no
+     * element {@code e2} such that {@code (e == e2)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -203,10 +218,8 @@ public final class IdentityHashSet<T> extends AbstractSet<T> {
 
     /**
      * Removes from this set all of its elements that are contained in the specified collection
-     * using reference-equality comparison. For each element e in the collection, removes from
-     * this set any element e2 such that (e==e2).
-     * The collection's elements are captured before removal, so a live view of this set can
-     * be supplied without invalidating its iterator.
+     * using reference-equality comparison. For each element {@code e} in the collection, removes from
+     * this set any element {@code e2} such that {@code (e == e2)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -222,21 +235,28 @@ public final class IdentityHashSet<T> extends AbstractSet<T> {
      */
     @Override
     public boolean removeAll(final Collection<?> c) {
-        if (c == this) {
-            if (isEmpty()) {
-                return false;
-            }
+        if (isEmpty() || N.isEmpty(c)) {
+            return false;
+        }
 
+        if (c == this) {
             clear();
             return true;
         }
 
+        if (c instanceof IdentityHashSet<?> other && other.size() > map.size()) {
+            // other uses reference equality, so keySet().removeAll's contains-based scan is exact
+            return map.keySet().removeAll(other);
+        }
+
         boolean modified = false;
 
-        if (N.notEmpty(c)) {
-            for (final Object e : c.toArray()) {
-                if (remove(e)) {
-                    modified = true;
+        for (final Object e : c) {
+            if (remove(e)) {
+                modified = true;
+
+                if (isEmpty()) {
+                    break;
                 }
             }
         }
@@ -265,25 +285,38 @@ public final class IdentityHashSet<T> extends AbstractSet<T> {
      */
     @Override
     public boolean retainAll(final Collection<?> c) {
-        if (N.isEmpty(c)) {
-            if (!map.isEmpty()) {
-                map.clear();
-                return true;
-            }
-        } else {
-            final IdentityHashSet<T> kept = new IdentityHashSet<>(N.min(c.size(), size()));
+        if (c == this || map.isEmpty()) {
+            return false;
+        }
 
-            for (final Object e : c) {
-                if (this.contains(e)) {
-                    kept.add((T) e);
+        if (N.isEmpty(c)) {
+            map.clear();
+            return true;
+        }
+
+        if (c instanceof IdentityHashSet<?> other && other.size() > map.size()) {
+            // other uses reference equality, so in-place retention avoids allocating a temporary set
+            return map.keySet().retainAll(other);
+        }
+
+        final int thisSize = map.size();
+        final IdentityHashSet<T> kept = new IdentityHashSet<>(N.min(c.size(), thisSize));
+
+        for (final Object e : c) {
+            if (contains(e)) {
+                @SuppressWarnings("unchecked")
+                final T elem = (T) e;
+
+                if (kept.add(elem) && kept.size() == thisSize) {
+                    return false;
                 }
             }
+        }
 
-            if (kept.size() < this.size()) {
-                clear();
-                addAll(kept);
-                return true;
-            }
+        if (kept.size() < thisSize) {
+            clear();
+            addAll(kept);
+            return true;
         }
 
         return false;
@@ -292,7 +325,7 @@ public final class IdentityHashSet<T> extends AbstractSet<T> {
     /**
      * Returns {@code true} if this set contains the specified element using reference-equality
      * comparison. More formally, returns {@code true} if and only if this set contains an
-     * element e such that (valueToFind==e).
+     * element {@code e} such that {@code (valueToFind == e)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -335,6 +368,46 @@ public final class IdentityHashSet<T> extends AbstractSet<T> {
     @Override
     public Iterator<T> iterator() {
         return map.keySet().iterator();
+    }
+
+    /**
+     * Returns a {@link Spliterator} over the elements in this set. Different references may
+     * compare equal, so the spliterator omits {@link Spliterator#DISTINCT}.
+     *
+     * @return a {@code Spliterator} over the elements in this set
+     */
+    @Override
+    public Spliterator<T> spliterator() {
+        return new IdentitySpliterator<>(map.keySet().spliterator());
+    }
+
+    // Keep the map's native table splitting, but let Stream.distinct() compare elements using equals.
+    private record IdentitySpliterator<T>(Spliterator<T> delegate) implements Spliterator<T> {
+        @Override
+        public boolean tryAdvance(final Consumer<? super T> action) {
+            return delegate.tryAdvance(action);
+        }
+
+        @Override
+        public void forEachRemaining(final Consumer<? super T> action) {
+            delegate.forEachRemaining(action);
+        }
+
+        @Override
+        public Spliterator<T> trySplit() {
+            final Spliterator<T> split = delegate.trySplit();
+            return split == null ? null : new IdentitySpliterator<>(split);
+        }
+
+        @Override
+        public long estimateSize() {
+            return delegate.estimateSize();
+        }
+
+        @Override
+        public int characteristics() {
+            return delegate.characteristics() & ~Spliterator.DISTINCT;
+        }
     }
 
     /**
@@ -431,7 +504,6 @@ public final class IdentityHashSet<T> extends AbstractSet<T> {
      * set.clear();
      * // set.isEmpty() == true
      * }</pre>
-     *
      */
     @Override
     public void clear() {
@@ -463,15 +535,14 @@ public final class IdentityHashSet<T> extends AbstractSet<T> {
      * @return {@code true} if {@code o} is an {@code IdentityHashSet} containing exactly the same
      *         object references as this set; {@code false} otherwise
      */
-    @SuppressWarnings("rawtypes")
     @Override
     public boolean equals(final Object o) {
         if (o == this) {
             return true;
         }
 
-        if (o instanceof IdentityHashSet) {
-            return ((IdentityHashSet) o).map.equals(map);
+        if (o instanceof IdentityHashSet<?> other) {
+            return other.map.equals(map);
         }
 
         return false;

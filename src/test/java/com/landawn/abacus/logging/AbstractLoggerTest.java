@@ -668,4 +668,65 @@ public class AbstractLoggerTest extends TestBase {
         assertEquals("Failed {}", logger.logs.get(0).message);
         assertSame(ex, logger.logs.get(0).throwable);
     }
+
+    @Test
+    public void testNullNameAndExactSinglePlaceholderFastPaths() {
+        assertThrows(IllegalArgumentException.class, () -> new TestLogger(null));
+
+        final String large = "x".repeat(4096);
+        assertSame(large, AbstractLogger.format("{}", large));
+        assertSame(large, AbstractLogger.format("%s", large));
+        assertEquals("null", AbstractLogger.format("{}", (Object) null));
+        assertEquals("prefix-" + large + "-suffix", AbstractLogger.format("prefix-{}-suffix", large));
+    }
+
+    @Test
+    public void testArgumentWithNullToStringRendersAsNullAcrossAllFormatPaths() {
+        final Object nullToString = new Object() {
+            @Override
+            public String toString() {
+                return null;
+            }
+        };
+
+        // 1-arg exact placeholder, surrounding text, and no-placeholder paths must not throw NPE or return null
+        assertEquals("null", AbstractLogger.format("{}", nullToString));
+        assertEquals("null", AbstractLogger.format("%s", nullToString));
+        assertEquals("prefix-null-suffix", AbstractLogger.format("prefix-{}-suffix", nullToString));
+        assertEquals("prefix-null-suffix", AbstractLogger.format("prefix-%s-suffix", nullToString));
+        assertEquals("no placeholder [null]", AbstractLogger.format("no placeholder", nullToString));
+
+        // Consistency with 2-arg, 3-arg, and varargs format overloads (substituted and extra arguments)
+        assertEquals("null ok", AbstractLogger.format("{} {}", nullToString, "ok"));
+        assertEquals("ok [null]", AbstractLogger.format("{}", "ok", nullToString));
+        assertEquals("null a b", AbstractLogger.format("{} {} {}", nullToString, "a", "b"));
+        assertEquals("a b [null]", AbstractLogger.format("{} {}", "a", "b", nullToString));
+        assertEquals("null a b c", AbstractLogger.format("{} {} {} {}", nullToString, "a", "b", "c"));
+        assertEquals("a b c [null]", AbstractLogger.format("{} {} {}", new Object[] { "a", "b", "c", nullToString }));
+
+        // End-to-end logging with 1-arg overload
+        assertDoesNotThrow(() -> logger.info("{}", nullToString));
+        assertDoesNotThrow(() -> logger.info("value={}", nullToString));
+        assertDoesNotThrow(() -> logger.info("no placeholder", nullToString));
+        assertEquals(3, logger.logs.size());
+        assertEquals("null", logger.logs.get(0).message);
+        assertEquals("value=null", logger.logs.get(1).message);
+        assertEquals("no placeholder [null]", logger.logs.get(2).message);
+    }
+
+    @Test
+    public void testExactSizingAndVarargsTrailingSegmentAfterLastArg() {
+        final String a = "a".repeat(120);
+        final String b = "b".repeat(150);
+        final String c = "c".repeat(180);
+        final String tail = "-tail-with-{}-and-%s-untouched";
+
+        assertEquals(a + ":" + b + tail, AbstractLogger.format("{}:{}" + tail, a, b));
+        assertEquals(a + ":" + b + ":" + c + tail, AbstractLogger.format("{}:{}:{}" + tail, a, b, c));
+        assertEquals(a + ":" + b + ":" + c + ":d" + tail, AbstractLogger.format("{}:{}:{}:{}" + tail, a, b, c, "d"));
+        assertEquals(a + " [" + b + ", " + c + "]", AbstractLogger.format("{}", a, b, c));
+        assertEquals(a + " " + b + " [" + c + "]", AbstractLogger.format("{} {}", a, b, c));
+        assertEquals("plain [" + a + ", " + b + "]", AbstractLogger.format("plain", a, b));
+        assertEquals("plain [" + a + ", " + b + ", " + c + "]", AbstractLogger.format("plain", a, b, c));
+    }
 }

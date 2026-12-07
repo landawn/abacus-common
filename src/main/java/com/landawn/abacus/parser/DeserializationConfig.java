@@ -124,7 +124,7 @@ public abstract class DeserializationConfig<C extends DeserializationConfig<C>> 
      * <p>When set to {@code false}, the parser will throw a
      * {@link com.landawn.abacus.exception.ParsingException} (e.g. {@code "Unknown property: zzz"}) when
      * encountering properties in the source data that don't have corresponding fields in the target class.
-     * This applies to the JSON parser and to both XML parsers.</p>
+     * This applies to the JSON parser, the Abacus and standard XML parsers (not JAXB), and the Avro parser.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -196,7 +196,7 @@ public abstract class DeserializationConfig<C extends DeserializationConfig<C>> 
      * config.setElementType(listType);
      * }</pre>
      *
-     * @param type the type of collection/array elements
+     * @param type the type of collection/array elements; may be {@code null} to clear the configured type
      * @return this configuration instance for method chaining
      */
     public C setElementType(final Type<?> type) {
@@ -278,7 +278,7 @@ public abstract class DeserializationConfig<C extends DeserializationConfig<C>> 
      * String name = config.getMapKeyType().name();  // returns "Long"
      * }</pre>
      *
-     * @param keyType the type of map keys
+     * @param keyType the type of map keys; may be {@code null} to clear the configured type
      * @return this configuration instance for method chaining
      */
     public C setMapKeyType(final Type<?> keyType) {
@@ -359,7 +359,7 @@ public abstract class DeserializationConfig<C extends DeserializationConfig<C>> 
      * String name = config.getMapValueType().name();  // returns "Integer"
      * }</pre>
      *
-     * @param valueType the type of map values
+     * @param valueType the type of map values; may be {@code null} to clear the configured type
      * @return this configuration instance for method chaining
      */
     public C setMapValueType(final Type<?> valueType) {
@@ -410,6 +410,11 @@ public abstract class DeserializationConfig<C extends DeserializationConfig<C>> 
      * This is used during deserialization to determine the correct type
      * for nested properties.
      *
+     * <p>An explicit entry configured via {@link #setValueType} or {@link #setValueTypes} takes precedence over
+     * property metadata configured via {@link #setValueTypesByBeanClass(java.lang.reflect.Type)}. When resolved
+     * from bean metadata, a JSON/XML-specific property type ({@code @JsonXmlField(type = ...)}) takes precedence
+     * over the property's declared Java type.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Type<Address> addressType = config.getValueType("address");
@@ -427,6 +432,11 @@ public abstract class DeserializationConfig<C extends DeserializationConfig<C>> 
     /**
      * Gets the value type for a specific property by its key name with a default type.
      * If no type is configured for the specified property, returns the default type.
+     *
+     * <p>An explicit entry configured via {@link #setValueType} or {@link #setValueTypes} takes precedence over
+     * property metadata configured via {@link #setValueTypesByBeanClass(java.lang.reflect.Type)}. When resolved
+     * from bean metadata, a JSON/XML-specific property type ({@code @JsonXmlField(type = ...)}) takes precedence
+     * over the property's declared Java type.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -456,7 +466,11 @@ public abstract class DeserializationConfig<C extends DeserializationConfig<C>> 
             final PropInfo propInfo = beanInfoForValueTypes.getPropInfo(keyName);
 
             if (propInfo != null) {
-                ret = (Type<T>) propInfo.type;
+                // Bug fix: this used to return propInfo.type, the property's general type, which ignores a type
+                // configured for JSON/XML only (@JsonXmlField(type = ...)). The readers that ask here are the JSON/XML
+                // ones, so the value was read with a different type than the property itself reads and writes with.
+                // jsonXmlType equals type when no JSON/XML-specific type is declared.
+                ret = (Type<T>) (propInfo.jsonXmlType != null ? propInfo.jsonXmlType : propInfo.type);
             }
         }
 
@@ -587,7 +601,9 @@ public abstract class DeserializationConfig<C extends DeserializationConfig<C>> 
      * <pre>{@code
      * // If Person class has properties: name (String), age (int), address (Address)
      * config.setValueTypesByBeanClass(Person.class);
-     * // Now "name", "age", and "address" properties will use their declared types
+     * // Now "name", "age", and "address" resolve to their effective JSON/XML property types
+     * // (@JsonXmlField(type = ...) when present, otherwise their declared property types),
+     * // unless overridden explicitly via setValueType / setValueTypes
      * }</pre>
      *
      * @param beanType the bean type to extract property type information from - a bean {@link Class} or a {@link ParameterizedType} whose raw type is a bean class; may be {@code null} to clear the setting
@@ -694,7 +710,9 @@ public abstract class DeserializationConfig<C extends DeserializationConfig<C>> 
 
     /**
      * Returns a string representation of this configuration object.
-     * The string contains all configuration settings in a readable format.
+     * The string contains all configuration settings in a readable format; the {@code beanInfoForValueTypes=} entry
+     * uses the backing field name while printing the registered bean {@link java.lang.reflect.Type} rather than the
+     * full {@code BeanInfo} descriptor.
      *
      * @return a string representation of this configuration
      */
@@ -702,6 +720,6 @@ public abstract class DeserializationConfig<C extends DeserializationConfig<C>> 
     public String toString() {
         return "{ignoredPropNames=" + N.toString(getIgnoredPropNames()) + ", ignoreUnmatchedProperty=" + N.toString(ignoreUnmatchedProperty) + ", elementType="
                 + N.toString(elementType) + ", mapKeyType=" + N.toString(mapKeyType) + ", mapValueType=" + N.toString(mapValueType) + ", valueTypeMap="
-                + N.toString(valueTypeMap) + ", beanInfoForValueTypes=" + N.toString(beanInfoForValueTypes) + "}";
+                + N.toString(valueTypeMap) + ", beanInfoForValueTypes=" + N.toString(beanTypeForValueTypes()) + "}";
     }
 }

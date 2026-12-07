@@ -95,6 +95,7 @@ public class JUDateType extends AbstractDateType<Date> {
      * <ul>
      *   <li>{@link Number}: treated as milliseconds since the epoch</li>
      *   <li>{@link java.util.Date}: creates a new {@link java.util.Date} instance with the same time value</li>
+     *   <li>{@link java.util.Calendar}: creates a new {@link java.util.Date} from {@link java.util.Calendar#getTimeInMillis()}</li>
      *   <li>{@code null}: returns {@code null}</li>
      *   <li>Any other type: converted to string via {@link N#stringOf(Object)} and then parsed via {@link #valueOf(String)}</li>
      * </ul>
@@ -109,6 +110,14 @@ public class JUDateType extends AbstractDateType<Date> {
             return new Date(((Number) obj).longValue());
         } else if (obj instanceof Date) {
             return new Date(((Date) obj).getTime());
+        } else if (obj instanceof java.util.Calendar cal) {
+            return new Date(cal.getTimeInMillis());
+        } else if (obj instanceof java.time.Instant instant) {
+            return new Date(Utils.toEpochMilli(instant, obj));
+        } else if (obj instanceof java.time.OffsetDateTime odt) {
+            return new Date(Utils.toEpochMilli(odt.toInstant(), obj));
+        } else if (obj instanceof java.time.ZonedDateTime zdt) {
+            return new Date(Utils.toEpochMilli(zdt.toInstant(), obj));
         }
 
         return obj == null ? null : valueOf(N.stringOf(obj));

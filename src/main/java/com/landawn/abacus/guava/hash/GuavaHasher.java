@@ -310,7 +310,7 @@ class GuavaHasher implements Hasher {
             // Every Guava hasher treats putChar(c) as the two little-endian bytes of c, and consecutive puts are not
             // delimited, so one putBytes per chunk yields the same hash while avoiding a per-char MessageDigest /
             // Checksum update (and a per-char buffer round trip in the streaming hashers).
-            final byte[] buffer = new byte[Math.min(length, BULK_CHARS_CHUNK_SIZE) * 2];
+            final byte[] buffer = getCharBuffer(length);
 
             for (int i = off, to = off + length; i < to;) {
                 final int count = Math.min(to - i, BULK_CHARS_CHUNK_SIZE);
@@ -327,6 +327,31 @@ class GuavaHasher implements Hasher {
         }
 
         return this;
+    }
+
+    byte[] getCharBuffer(final int length) {
+        return new byte[Math.min(length, BULK_CHARS_CHUNK_SIZE) * 2];
+    }
+
+    static void putInBulk(final com.google.common.hash.Hasher gHasher, final CharSequence charSequence, final int length) {
+        putInBulk(gHasher, charSequence, length, new byte[Math.min(length, BULK_CHARS_CHUNK_SIZE) * 2]);
+    }
+
+    static void putInBulk(final com.google.common.hash.Hasher gHasher, final CharSequence charSequence, final int length, final byte[] buffer) {
+        // Guava's putUnencodedChars calls putChar per char, i.e. one MessageDigest/Mac/Checksum update per char.
+        // putChar(c) is the two little-endian bytes of c and puts are not delimited, so chunked putBytes is equivalent.
+        for (int i = 0; i < length;) {
+            final int count = Math.min(length - i, BULK_CHARS_CHUNK_SIZE);
+
+            for (int k = 0, j = 0; k < count; k++) {
+                final char c = charSequence.charAt(i + k);
+                buffer[j++] = (byte) c;
+                buffer[j++] = (byte) (c >>> 8);
+            }
+
+            gHasher.putBytes(buffer, 0, count * 2);
+            i += count;
+        }
     }
 
     /**
@@ -403,6 +428,9 @@ class GuavaHasher implements Hasher {
      */
     static final class ByteHasher extends GuavaHasher {
 
+        // Reused scratch buffer for incremental bulk char/CharSequence puts (capped at 1024 bytes) and cleared in hash().
+        private byte[] charBuffer;
+
         /**
          * Constructs a new ByteHasher wrapping the specified byte-oriented Guava hasher.
          *
@@ -411,6 +439,17 @@ class GuavaHasher implements Hasher {
          */
         ByteHasher(final com.google.common.hash.Hasher guavaHasher) throws NullPointerException {
             super(guavaHasher);
+        }
+
+        @Override
+        byte[] getCharBuffer(final int length) {
+            final int needed = Math.min(length, BULK_CHARS_CHUNK_SIZE) * 2;
+
+            if (charBuffer == null || charBuffer.length < needed) {
+                charBuffer = new byte[needed];
+            }
+
+            return charBuffer;
         }
 
         /**
@@ -433,28 +472,14 @@ class GuavaHasher implements Hasher {
                 return this;
             }
 
-            return putInBulk(charSequence, length);
+            putInBulk(gHasher, charSequence, length, getCharBuffer(length));
+            return this;
         }
 
-        private Hasher putInBulk(final CharSequence charSequence, final int length) {
-            // Guava's putUnencodedChars calls putChar per char, i.e. one MessageDigest/Mac/Checksum update per char.
-            // putChar(c) is the two little-endian bytes of c and puts are not delimited, so chunked putBytes is equivalent.
-            final byte[] buffer = new byte[Math.min(length, BULK_CHARS_CHUNK_SIZE) * 2];
-
-            for (int i = 0; i < length;) {
-                final int count = Math.min(length - i, BULK_CHARS_CHUNK_SIZE);
-
-                for (int k = 0, j = 0; k < count; k++) {
-                    final char c = charSequence.charAt(i + k);
-                    buffer[j++] = (byte) c;
-                    buffer[j++] = (byte) (c >>> 8);
-                }
-
-                gHasher.putBytes(buffer, 0, count * 2);
-                i += count;
-            }
-
-            return this;
+        @Override
+        public HashCode hash() {
+            charBuffer = null;
+            return super.hash();
         }
     }
 

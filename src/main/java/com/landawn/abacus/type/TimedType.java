@@ -21,12 +21,13 @@ import java.util.List;
 
 import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.exception.ParsingException;
+import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
+import com.landawn.abacus.util.BufferedJsonWriter;
 import com.landawn.abacus.util.CharacterWriter;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.EscapeUtil;
 import com.landawn.abacus.util.IOUtil;
-import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Objectory;
 import com.landawn.abacus.util.SK;
 import com.landawn.abacus.util.Strings;
@@ -42,14 +43,17 @@ import com.landawn.abacus.util.Timed;
 @SuppressWarnings("java:S2160")
 public class TimedType<T> extends AbstractType<Timed<T>> { //NOSONAR
 
-    private final String declaringName;
+    private static final Type<Long> LONG_TYPE = TypeFactory.getType(Long.class);
 
-    @SuppressWarnings("rawtypes")
-    private final Class<Timed<T>> typeClass = (Class) Timed.class; //NOSONAR
+    private static final Type<String> STR_TYPE = TypeFactory.getType(String.class);
+
+    private final String declaringName;
 
     private final Type<T> valueType;
 
     private final List<Type<?>> parameterTypes;
+
+    private final List<Type<?>> tupleParseTypes;
 
     /**
      * Constructs a TimedType instance with the specified value type.
@@ -59,15 +63,20 @@ public class TimedType<T> extends AbstractType<Timed<T>> { //NOSONAR
      * @throws IllegalArgumentException if a supplied type name is {@code null}, blank, or structurally invalid.
      */
     TimedType(final String valueTypeName) throws IllegalArgumentException {
-        super(getTypeName(valueTypeName, false));
+        this(TypeFactory.getType(valueTypeName));
+    }
 
-        declaringName = getTypeName(valueTypeName, true);
-        valueType = TypeFactory.getType(valueTypeName);
+    private TimedType(final Type<T> valueType) {
+        super(ClassUtil.getCanonicalClassName(Timed.class) + SK.LESS_THAN + valueType.name() + SK.GREATER_THAN);
+
+        declaringName = ClassUtil.getSimpleClassName(Timed.class) + SK.LESS_THAN + valueType.declaringName() + SK.GREATER_THAN;
+        this.valueType = valueType;
         parameterTypes = List.of(valueType);
+        tupleParseTypes = List.of(STR_TYPE, valueType);
     }
 
     /**
-     * Returns the declaring name of this type, which uses simple class names.
+     * Returns the declaring name of this type, formatted as {@code Timed<valueType.declaringName()>}.
      *
      * @return the declaring name of this Timed type
      */
@@ -81,9 +90,10 @@ public class TimedType<T> extends AbstractType<Timed<T>> { //NOSONAR
      *
      * @return the Class object for Timed
      */
+    @SuppressWarnings({ "rawtypes", "unchecked" })
     @Override
     public Class<Timed<T>> javaType() {
-        return typeClass;
+        return (Class) Timed.class;
     }
 
     /**
@@ -111,6 +121,9 @@ public class TimedType<T> extends AbstractType<Timed<T>> { //NOSONAR
     /**
      * Converts a Timed object to its string representation.
      * The format is a JSON array: [timestamp, value].
+     * The value is serialized by its declared element type handler from {@link #parameterTypes()}
+     * (or the value's runtime type handler when the declared element type is {@code Object}),
+     * delegating to {@link #serializeTo(CharacterWriter, Timed, JsonXmlSerConfig)}.
      *
      * <p>The returned string is a serializable representation designed to be parsed back into an equivalent value
      * via {@link #valueOf(String)}. Non-null values of this type generally round-trip; {@code null}/empty handling is
@@ -126,7 +139,29 @@ public class TimedType<T> extends AbstractType<Timed<T>> { //NOSONAR
      */
     @Override
     public String stringOf(final Timed<T> x) throws RuntimeException {
-        return (x == null) ? null : Utils.jsonParser.serialize(N.asArray(x.timestamp(), x.value()), Utils.jsc);
+        if (x == null) {
+            return null;
+        }
+
+        final BufferedJsonWriter bw = Objectory.createBufferedJsonWriter();
+        Throwable failure = null;
+
+        try {
+            // Behaviour change (kept by owner decision): this used to serialize N.asArray(timestamp, value) with the JSON
+            // parser, i.e. the value by the handler of its runtime class. serializeTo writes the value with its declared
+            // handler (runtime class only for an Object slot), so stringOf agrees with serializeTo and valueOf(String).
+            serializeTo(bw, x, Utils.jsc);
+
+            return bw.toString();
+        } catch (final IOException e) {
+            failure = e;
+            throw new UncheckedIOException(e);
+        } catch (final RuntimeException | Error e) {
+            failure = e;
+            throw e;
+        } finally {
+            Utils.recycle(bw, failure);
+        }
     }
 
     /**
@@ -153,7 +188,7 @@ public class TimedType<T> extends AbstractType<Timed<T>> { //NOSONAR
      * @throws ParsingException if the value token is not valid JSON for the declared value type
      * @throws NumberFormatException if the timestamp slot is not an integer literal (fractional or scientific notation, or an empty or blank
      *         string), or a value token cannot be converted to the declared value type
-     * @throws ArithmeticException if the timestamp does not fit in a {@code long}
+     * @throws ArithmeticException if the timestamp does not fit in a {@code long}, or a numeric value token is outside the range accepted by the declared value type
      * @see #valueOf(Object)
      * @see #stringOf(Timed)
      */
@@ -166,14 +201,14 @@ public class TimedType<T> extends AbstractType<Timed<T>> { //NOSONAR
         }
 
         // Keep the decoded metadata text: ordinary numeric payload coercion may truncate a fraction.
-        final Object[] a = Utils.parseTupleElements(str, name(), List.of(TypeFactory.getType(String.class), valueType));
+        final Object[] a = Utils.parseTupleElements(str, name(), tupleParseTypes);
 
         // Only a JSON null timestamp means zero; the Long parser would read "" as null (blank text gets the same message here).
         if (a[0] != null && Strings.isBlank((String) a[0])) {
             throw new NumberFormatException("Timestamp of " + name() + " must be an integer, but was: \"" + EscapeUtil.escapeJava((String) a[0]) + "\"");
         }
 
-        final Long parsedTimestamp = (Long) TypeFactory.getType(Long.class).valueOf((String) a[0]);
+        final Long parsedTimestamp = LONG_TYPE.valueOf((String) a[0]);
         final long timestamp = parsedTimestamp == null ? 0 : parsedTimestamp;
         final T value = (T) a[1];
 
@@ -239,6 +274,14 @@ public class TimedType<T> extends AbstractType<Timed<T>> { //NOSONAR
                         Utils.recycle((BufferedWriter) bw, failure);
                     }
                 }
+            } else if (appendable instanceof StringBuilder sb) {
+                sb.append(SK._BRACKET_L);
+
+                sb.append(x.timestamp());
+                sb.append(ELEMENT_SEPARATOR);
+                AbstractTupleType.appendElement(sb, valueType, x.value());
+
+                sb.append(SK._BRACKET_R);
             } else {
                 appendable.append(SK._BRACKET_L);
 
@@ -265,8 +308,11 @@ public class TimedType<T> extends AbstractType<Timed<T>> { //NOSONAR
      * character ({@code ["5", "v"]}) so epoch-millisecond values beyond 2<sup>53</sup> survive JavaScript consumers;
      * {@link #valueOf(String)} accepts the quoted form. The value slot is written by its declared type handler; when
      * the declared value type is {@code Object} the handler of the value's runtime class is used instead, and a value
-     * whose handler is not {@linkplain Type#isSerializable() serializable} (bean, map, {@code List<Object>}) is written
-     * as embedded JSON under a {@code JsonSerConfig} rather than as a quoted JSON string. A {@code null} value is
+     * whose handler is not {@linkplain Type#isSerializable() serializable} delegates via
+     * {@code AbstractTupleType.serializeSlot(CharacterWriter, Type, Object, JsonXmlSerConfig)} (writing compact embedded
+     * JSON under {@code JsonSerConfig}, character-escaped embedded JSON using XML defaults under {@code XmlSerConfig},
+     * and escaped {@code stringOf} text otherwise; {@link SerializationType#UNKNOWN} handlers keep their own
+     * {@code serializeTo} form). A {@code null} value is
      * written by its declared handler, so that handler's null-substitution flags apply.
      * <p>
      * <b>serializeTo vs. appendTo:</b> {@code serializeTo} produces machine-readable JSON/XML (quoted and escaped),
@@ -310,7 +356,7 @@ public class TimedType<T> extends AbstractType<Timed<T>> { //NOSONAR
      * Generates the type name for a Timed type with the specified value type.
      *
      * @param valueTypeName the name of the value type
-     * @param isDeclaringName if {@code true}, uses simple class names; if {@code false}, uses canonical class names
+     * @param isDeclaringName if {@code true}, formats {@code Timed<valueType.declaringName()>}; if {@code false}, formats {@code com.landawn.abacus.util.Timed<valueType.name()>}
      * @return the generated type name for Timed with the specified value type
      * @throws IllegalArgumentException if a supplied type name is {@code null}, blank, or structurally invalid.
      */

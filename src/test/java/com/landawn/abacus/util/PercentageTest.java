@@ -10,6 +10,7 @@ import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Spliterator;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -130,8 +131,8 @@ public class PercentageTest extends TestBase {
     public void testRangeCachingIsAtomicUnderConcurrentFirstAccess() throws Exception {
         final Field field = Percentage.class.getDeclaredField("rangePool");
         field.setAccessible(true);
-        final Map<String, ImmutableSet<Percentage>> cache = (Map<String, ImmutableSet<Percentage>>) field.get(null);
-        final String key = "(" + Percentage._0_0001 + ", " + Percentage._99_9999 + ", " + Percentage._0_001 + ")";
+        final Map<Integer, ImmutableSet<Percentage>> cache = (Map<Integer, ImmutableSet<Percentage>>) field.get(null);
+        final Integer key = (Percentage._0_0001.ordinal() << 16) | (Percentage._99_9999.ordinal() << 8) | (Percentage._0_001.ordinal() + 1);
         cache.remove(key);
 
         final int threadCount = 32;
@@ -160,6 +161,24 @@ public class PercentageTest extends TestBase {
             start.countDown();
             executor.shutdownNow();
         }
+    }
+
+    @Test
+    public void testEquivalentRangesShareOrderedResults() {
+        final ImmutableSet<Percentage> range = Percentage.range(Percentage._40, Percentage._60);
+        Assertions.assertSame(range, Percentage.rangeClosed(Percentage._40, Percentage._55));
+        Assertions.assertSame(range, Percentage.range(Percentage._40, Percentage._60, Percentage._0_0001));
+        assertEquals(List.of(Percentage._40, Percentage._45, Percentage._50, Percentage._55), new ArrayList<>(range));
+
+        final ImmutableSet<Percentage> stepped = Percentage.range(Percentage._40, Percentage._60, Percentage._10);
+        Assertions.assertSame(stepped, Percentage.rangeClosed(Percentage._40, Percentage._55, Percentage._10));
+        assertTrue(stepped.spliterator().hasCharacteristics(Spliterator.ORDERED));
+        assertEquals(List.of(Percentage._40, Percentage._50), stepped.parallelStream().toList());
+
+        final Percentage last = Percentage._99_9999;
+        assertEquals(List.of(Percentage._99_999, last), new ArrayList<>(Percentage.rangeClosed(Percentage._99_999, last)));
+        assertEquals(List.of(last), new ArrayList<>(Percentage.rangeClosed(last, last, Percentage._50)));
+        Assertions.assertSame(Percentage.rangeClosed(last, last), Percentage.rangeClosed(last, last, Percentage._50));
     }
 
     @Test
@@ -332,6 +351,26 @@ public class PercentageTest extends TestBase {
         Percentage[] percentages = Percentage.values();
         assertNotNull(percentages);
         assertTrue(percentages.length > 0);
+    }
+
+    @Test
+    public void testInvertedRangesAndNullValidation() {
+        Assertions.assertTrue(Percentage.range(Percentage._60, Percentage._40).isEmpty());
+        Assertions.assertTrue(Percentage.range(Percentage._60, Percentage._40, Percentage._10).isEmpty());
+        Assertions.assertTrue(Percentage.rangeClosed(Percentage._60, Percentage._40).isEmpty());
+        Assertions.assertTrue(Percentage.rangeClosed(Percentage._60, Percentage._40, Percentage._10).isEmpty());
+
+        Assertions.assertThrows(IllegalArgumentException.class, () -> Percentage.range(null, Percentage._50));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> Percentage.range(Percentage._10, null));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> Percentage.range(null, Percentage._50, Percentage._10));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> Percentage.range(Percentage._10, null, Percentage._10));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> Percentage.range(Percentage._10, Percentage._50, null));
+
+        Assertions.assertThrows(IllegalArgumentException.class, () -> Percentage.rangeClosed(null, Percentage._50));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> Percentage.rangeClosed(Percentage._10, null));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> Percentage.rangeClosed(null, Percentage._50, Percentage._10));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> Percentage.rangeClosed(Percentage._10, null, Percentage._10));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> Percentage.rangeClosed(Percentage._10, Percentage._50, null));
     }
 
 }

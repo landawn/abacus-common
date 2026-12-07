@@ -17,12 +17,13 @@ package com.landawn.abacus.util;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.Writer;
+import java.util.Arrays;
 
 /**
  * A specialized writer for efficient JSON output with character escaping through the
  * {@code writeCharacter(...)} methods.
  * This class extends {@link CharacterWriter} and provides optimized writing of JSON content
- * with proper escaping of special JSON characters according to RFC 4627.
+ * with proper escaping of special JSON characters according to RFC 8259 (formerly RFC 4627).
  *
  * <p>The following characters are automatically escaped when using the
  * {@code writeCharacter} methods:</p>
@@ -105,18 +106,23 @@ public final class BufferedJsonWriter extends CharacterWriter {
      */
     static final char[][] HTML_SAFE_REPLACEMENT_CHARS;
 
+    /**
+     * Compact 128-entry ASCII escape table kept hot in L1 cache for {@code writeCharacter(...)} loops.
+     */
+    private static final char[][] ASCII_REPLACEMENT_CHARS;
+
+    private static final char[] LINE_SEPARATOR_ESCAPE = "\\u2028".toCharArray();
+
+    private static final char[] PARAGRAPH_SEPARATOR_ESCAPE = "\\u2029".toCharArray();
+
     static {
-        final int length = 10000;
+        final int length = '\u2029' + 1;
         REPLACEMENT_CHARS = new char[length][];
 
-        // for (int i = 0; i <= 0x1f; i++) {
-        // REPLACEMENT_CHARS[i] = String.format("\\u%04x", (int) i);
-        // }
-        for (int i = 0; i < length; i++) {
-            if ((i < 32) || (i == 127)) {
-                REPLACEMENT_CHARS[i] = getCharNum((char) i).toCharArray();
-            }
+        for (int i = 0; i < 32; i++) {
+            REPLACEMENT_CHARS[i] = getCharNum((char) i).toCharArray();
         }
+        REPLACEMENT_CHARS[127] = getCharNum((char) 127).toCharArray();
 
         // JSON escapes for quotes, backslashes, and ASCII control characters.
         REPLACEMENT_CHARS['"'] = "\\\"".toCharArray();
@@ -128,9 +134,11 @@ public final class BufferedJsonWriter extends CharacterWriter {
         REPLACEMENT_CHARS['\r'] = "\\r".toCharArray();
         REPLACEMENT_CHARS['\f'] = "\\f".toCharArray();
 
+        ASCII_REPLACEMENT_CHARS = Arrays.copyOf(REPLACEMENT_CHARS, 128);
+
         // Escape Unicode line and paragraph separators for JavaScript compatibility.
-        REPLACEMENT_CHARS['\u2028'] = "\\u2028".toCharArray();
-        REPLACEMENT_CHARS['\u2029'] = "\\u2029".toCharArray();
+        REPLACEMENT_CHARS['\u2028'] = LINE_SEPARATOR_ESCAPE;
+        REPLACEMENT_CHARS['\u2029'] = PARAGRAPH_SEPARATOR_ESCAPE;
         HTML_SAFE_REPLACEMENT_CHARS = REPLACEMENT_CHARS.clone();
         HTML_SAFE_REPLACEMENT_CHARS['<'] = "\\u003c".toCharArray();
         HTML_SAFE_REPLACEMENT_CHARS['>'] = "\\u003e".toCharArray();
@@ -245,10 +253,22 @@ public final class BufferedJsonWriter extends CharacterWriter {
      */
     @Override
     public void writeCharacter(final char ch) throws IOException {
-        if (Character.isSurrogate(ch)) {
+        if (ch < 128) {
+            final char[] replacement = ASCII_REPLACEMENT_CHARS[ch];
+
+            if (replacement == null) {
+                write(ch);
+            } else {
+                write(replacement);
+            }
+        } else if (ch == '\u2028') {
+            write(LINE_SEPARATOR_ESCAPE);
+        } else if (ch == '\u2029') {
+            write(PARAGRAPH_SEPARATOR_ESCAPE);
+        } else if (Character.isSurrogate(ch)) {
             writeUnicodeEscape(ch);
         } else {
-            super.writeCharacter(ch);
+            write(ch);
         }
     }
 
@@ -293,8 +313,11 @@ public final class BufferedJsonWriter extends CharacterWriter {
 
         if ((off < 0) || (length < 0) || (off > cbuf.length) || (length > cbuf.length - off)) {
             throw new IndexOutOfBoundsException();
+        } else if (length == 0) {
+            return;
         }
 
+        final char[][] asciiReplacements = ASCII_REPLACEMENT_CHARS;
         final int end = off + length;
         int from = off;
         char ch = 0;
@@ -302,18 +325,34 @@ public final class BufferedJsonWriter extends CharacterWriter {
         for (int i = off; i < end; i++) {
             ch = cbuf[i];
 
-            // The replacement table ends far below the surrogate block, so the two tests never overlap and the
-            // common (non-surrogate, non-escaped) character costs the same two comparisons as before.
-            if (ch < Character.MIN_SURROGATE) {
-                if (ch <= lengthOfReplacementsForChars && replacementsForChars[ch] != null) {
+            // Probe only the compact 128-entry ASCII table on the fast path; non-ASCII characters skip
+            // the sparse 8234-slot table and check only U+2028/U+2029 and the surrogate range.
+            if (ch < 128) {
+                final char[] replacement = asciiReplacements[ch];
+
+                if (replacement != null) {
                     if (i > from) {
                         write(cbuf, from, i - from);
                     }
 
-                    write(replacementsForChars[ch]);
+                    write(replacement);
                     from = i + 1;
                 }
-            } else if (ch <= Character.MAX_SURROGATE) {
+            } else if (ch == '\u2028') {
+                if (i > from) {
+                    write(cbuf, from, i - from);
+                }
+
+                write(LINE_SEPARATOR_ESCAPE);
+                from = i + 1;
+            } else if (ch == '\u2029') {
+                if (i > from) {
+                    write(cbuf, from, i - from);
+                }
+
+                write(PARAGRAPH_SEPARATOR_ESCAPE);
+                from = i + 1;
+            } else if (ch >= Character.MIN_SURROGATE && ch <= Character.MAX_SURROGATE) {
                 if (Character.isHighSurrogate(ch) && i + 1 < end && Character.isLowSurrogate(cbuf[i + 1])) {
                     i++; // a valid pair: copy both units through
                 } else {
@@ -381,8 +420,11 @@ public final class BufferedJsonWriter extends CharacterWriter {
 
         if (off < 0 || length < 0 || off > str.length() || length > str.length() - off) {
             throw new IndexOutOfBoundsException();
+        } else if (length == 0) {
+            return;
         }
 
+        final char[][] asciiReplacements = ASCII_REPLACEMENT_CHARS;
         final int end = off + length;
         int from = off;
         char ch = 0;
@@ -390,16 +432,32 @@ public final class BufferedJsonWriter extends CharacterWriter {
         for (int i = off; i < end; i++) {
             ch = str.charAt(i);
 
-            if (ch < Character.MIN_SURROGATE) {
-                if (ch <= lengthOfReplacementsForChars && replacementsForChars[ch] != null) {
+            if (ch < 128) {
+                final char[] replacement = asciiReplacements[ch];
+
+                if (replacement != null) {
                     if (i > from) {
                         write(str, from, i - from);
                     }
 
-                    write(replacementsForChars[ch]);
+                    write(replacement);
                     from = i + 1;
                 }
-            } else if (ch <= Character.MAX_SURROGATE) {
+            } else if (ch == '\u2028') {
+                if (i > from) {
+                    write(str, from, i - from);
+                }
+
+                write(LINE_SEPARATOR_ESCAPE);
+                from = i + 1;
+            } else if (ch == '\u2029') {
+                if (i > from) {
+                    write(str, from, i - from);
+                }
+
+                write(PARAGRAPH_SEPARATOR_ESCAPE);
+                from = i + 1;
+            } else if (ch >= Character.MIN_SURROGATE && ch <= Character.MAX_SURROGATE) {
                 if (Character.isHighSurrogate(ch) && i + 1 < end && Character.isLowSurrogate(str.charAt(i + 1))) {
                     i++; // a valid pair: copy both units through
                 } else {

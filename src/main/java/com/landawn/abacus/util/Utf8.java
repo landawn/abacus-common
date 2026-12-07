@@ -14,6 +14,7 @@
 
 package com.landawn.abacus.util;
 
+import static java.lang.Character.MAX_HIGH_SURROGATE;
 import static java.lang.Character.MAX_SURROGATE;
 import static java.lang.Character.MIN_SURROGATE;
 
@@ -139,10 +140,9 @@ public final class Utf8 {
                 utf8Length += (0x7f - c) >>> 31; // branch free!
             } else {
                 utf8Length += 2;
-                // jdk7+: if (Character.isSurrogate(c)) {
                 if (MIN_SURROGATE <= c && c <= MAX_SURROGATE) {
-                    // Check that we have a well-formed surrogate pair.
-                    if (Character.codePointAt(sequence, i) == c) {
+                    // Check that we have a well-formed surrogate pair without re-reading charAt(i) or length().
+                    if (c > MAX_HIGH_SURROGATE || i + 1 == utf16Length || !Character.isLowSurrogate(sequence.charAt(i + 1))) {
                         throw new IllegalArgumentException(unpairedSurrogateMsg(i));
                     }
                     i++;
@@ -261,8 +261,8 @@ public final class Utf8 {
                     return false;
                 }
             } else if (byte1 < (byte) 0xF0) {
-                // Three-byte form.
-                if (index + 1 >= end) {
+                // Three-byte form. Subtract from end to avoid signed overflow when end is near Integer.MAX_VALUE.
+                if (end - index < 2) {
                     return false;
                 }
                 final int byte2 = bytes[index++];
@@ -276,8 +276,8 @@ public final class Utf8 {
                     return false;
                 }
             } else {
-                // Four-byte form.
-                if (index + 2 >= end) {
+                // Four-byte form. Subtract from end to avoid signed overflow when end is near Integer.MAX_VALUE.
+                if (end - index < 3) {
                     return false;
                 }
                 final int byte2 = bytes[index++];

@@ -3,6 +3,7 @@ package com.landawn.abacus.type;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
@@ -275,6 +276,11 @@ public class BooleanIntTypeTest extends TestBase {
         type.serializeTo(mockWriter, Boolean.TRUE, null);
 
         verify(mockWriter).write("1");
+    }
+
+    @Test
+    public void testIsImmutable() {
+        assertTrue(type.isImmutable());
     }
 
 }

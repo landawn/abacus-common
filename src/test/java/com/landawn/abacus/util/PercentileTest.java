@@ -7,10 +7,15 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.AbstractList;
+import java.util.AbstractSequentialList;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedList;
 import java.util.List;
+import java.util.ListIterator;
 import java.util.Map;
+import java.util.RandomAccess;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
@@ -58,14 +63,47 @@ public class PercentileTest extends TestBase {
             assertPercentiles(length, N.percentilesOfSorted(values));
         }
         for (final int length : new int[] { 1, 90, 10000, 1000000, Integer.MAX_VALUE - 1, Integer.MAX_VALUE }) {
-            // A virtual sorted list checks large index products without allocating gigabytes.
-            final List<Integer> values = new AbstractList<>() {
+            // A virtual sorted list checks large index products without allocating gigabytes. It is RandomAccess so that
+            // the indexed path is taken: the sequential path would step an iterator through nearly every one of the
+            // (up to Integer.MAX_VALUE) elements. That path is covered by sequentialListsAreTraversedOnceToTheExactIndexes.
+            assertPercentiles(length, N.percentilesOfSorted(new VirtualSortedList(length)));
+        }
+    }
+
+    @Test
+    void sequentialListsAreTraversedOnceToTheExactIndexes() {
+        // Non-RandomAccess input: element i is 3 * i + 1, so an index can never be mistaken for a value.
+        final List<Integer> ten = new LinkedList<>();
+        for (int i = 0; i < 10; i++) {
+            ten.add(3 * i + 1);
+        }
+        final Map<Percentage, Integer> result = N.percentilesOfSorted(ten);
+        assertEquals(Arrays.asList(Percentage.values()), new ArrayList<>(result.keySet()));
+        assertEquals(1, result.get(Percentage._0_0001)); // floor(10 * 0.000001) = index 0
+        assertEquals(1, result.get(Percentage._9)); // floor(0.9) = index 0
+        assertEquals(4, result.get(Percentage._10)); // index 1
+        assertEquals(4, result.get(Percentage._15)); // floor(1.5) = index 1
+        assertEquals(7, result.get(Percentage._25)); // floor(2.5) = index 2
+        assertEquals(16, result.get(Percentage._50)); // index 5
+        assertEquals(22, result.get(Percentage._70)); // index 7
+        assertEquals(25, result.get(Percentage._85)); // floor(8.5) = index 8
+        assertEquals(28, result.get(Percentage._90)); // index 9
+        assertEquals(28, result.get(Percentage._99_9999)); // floor(9.99999) = index 9
+
+        assertEquals(Collections.nCopies(Percentage.values().length, "only"),
+                new ArrayList<>(N.percentilesOfSorted(new LinkedList<>(List.of("only"))).values()));
+
+        for (final int length : new int[] { 2, 3, 7, 90, 101, 1000, 2500 }) {
+            final int[] iteratorCalls = { 0 };
+            final List<Integer> sequential = new AbstractSequentialList<>() {
                 @Override
-                public Integer get(final int index) {
-                    if (index < 0 || index >= length) {
-                        throw new IndexOutOfBoundsException(index);
+                public ListIterator<Integer> listIterator(final int index) {
+                    iteratorCalls[0]++;
+                    final List<Integer> backing = new ArrayList<>(length);
+                    for (int i = 0; i < length; i++) {
+                        backing.add(3 * i + 1);
                     }
-                    return index;
+                    return backing.listIterator(index);
                 }
 
                 @Override
@@ -73,7 +111,12 @@ public class PercentileTest extends TestBase {
                     return length;
                 }
             };
-            assertPercentiles(length, N.percentilesOfSorted(values));
+            final Map<Percentage, Integer> actual = N.percentilesOfSorted(sequential);
+            assertEquals(Arrays.asList(Percentage.values()), new ArrayList<>(actual.keySet()));
+            for (final Percentage p : Percentage.values()) {
+                assertEquals(3 * decimalIndex(length, p) + 1, actual.get(p), () -> "length=" + length + ", percentage=" + p);
+            }
+            assertEquals(1, iteratorCalls[0], () -> "one pass expected, length=" + length);
         }
     }
 
@@ -105,6 +148,28 @@ public class PercentileTest extends TestBase {
                 () -> N.percentilesOfSorted(List.of()));
         for (final Executable invalidInput : invalidInputs) {
             assertThrows(IllegalArgumentException.class, invalidInput);
+        }
+    }
+
+    /** Sorted virtual list {@code 0, 1, .., length - 1} with constant-time {@code get}; allocates nothing per element. */
+    private static final class VirtualSortedList extends AbstractList<Integer> implements RandomAccess {
+        private final int length;
+
+        VirtualSortedList(final int length) {
+            this.length = length;
+        }
+
+        @Override
+        public Integer get(final int index) {
+            if (index < 0 || index >= length) {
+                throw new IndexOutOfBoundsException(index);
+            }
+            return index;
+        }
+
+        @Override
+        public int size() {
+            return length;
         }
     }
 

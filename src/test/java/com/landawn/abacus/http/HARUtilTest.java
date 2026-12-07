@@ -931,4 +931,82 @@ public class HARUtilTest extends TestBase {
         Files.write(file.toPath(), har2().getBytes(StandardCharsets.UTF_8));
         assertEquals("har-ok", HARUtil.sendRequest(file, url2));
     }
+
+    @Test
+    public void testSendRequestPreservesDuplicateCookieHeadersAndRejectsUnsupportedMethod() {
+        final java.util.concurrent.atomic.AtomicReference<String> receivedCookie = new java.util.concurrent.atomic.AtomicReference<>();
+        server2.createContext("/cookie-har", ex -> {
+            receivedCookie.set(ex.getRequestHeaders().getFirst("Cookie"));
+            final byte[] out = "cookie-ok".getBytes(StandardCharsets.UTF_8);
+            ex.sendResponseHeaders(200, out.length);
+            try (OutputStream os = ex.getResponseBody()) {
+                os.write(out);
+            }
+        });
+        final String cookieUrl = "http://127.0.0.1:" + server2.getAddress().getPort() + "/cookie-har";
+        final String harWithCookies = "{\"log\": {\"entries\": [{\"request\": {\"method\": \"GET\", \"url\": \"" + cookieUrl + "\","
+                + " \"headers\": [{\"name\": \"Cookie\", \"value\": \"a=1\"}, {\"name\": \"Cookie\", \"value\": \"b=2\"}]}}]}}";
+        assertEquals("cookie-ok", HARUtil.sendRequest(harWithCookies, cookieUrl));
+        assertEquals("a=1; b=2", receivedCookie.get());
+
+        final String patchHar = "{\"log\": {\"entries\": [{\"request\": {\"method\": \"PATCH\", \"url\": \"" + url2 + "\", \"headers\": []}}]}}";
+        assertThrows(UnsupportedOperationException.class, () -> HARUtil.sendRequest(patchHar, url2));
+    }
+
+    @Test
+    public void testCurlLoggingSuppressedOnRejectedEntries() {
+        final List<String> captured = new ArrayList<>();
+        HARUtil.configureCurlLoggingForCurrentThread(true, '\'', captured::add);
+
+        // Invalid URLs must fail validation before invoking the cURL logHandler.
+        for (final String invalidUrl : new String[] { "", "   ", "/relative/path", "ftp://example.com/resource", "http://[invalid" }) {
+            final Map<String, Object> entry = createRequestEntry(invalidUrl);
+            assertThrows(IllegalArgumentException.class, () -> HARUtil.sendRequestByRequestEntry(entry, String.class), invalidUrl);
+            assertTrue(captured.isEmpty(), "cURL handler should not be invoked for invalid URL: " + invalidUrl);
+        }
+
+        // Unsupported methods (PATCH and CONNECT) must also fail before invoking the cURL logHandler.
+        for (final String unsupportedMethod : new String[] { "PATCH", "CONNECT" }) {
+            final Map<String, Object> entry = createRequestEntry("http://127.0.0.1:9/items/1");
+            entry.put("method", unsupportedMethod);
+            assertThrows(UnsupportedOperationException.class, () -> HARUtil.sendRequestByRequestEntry(entry, String.class), unsupportedMethod);
+            assertTrue(captured.isEmpty(), "cURL handler should not be invoked for unsupported method: " + unsupportedMethod);
+        }
+
+        final Map<String, Object> patchWithBody = createRequestEntry("http://127.0.0.1:9/items/1");
+        patchWithBody.put("method", "PATCH");
+        patchWithBody.put("postData", Map.of("text", "{\"a\":1}", "mimeType", "application/json"));
+        assertThrows(UnsupportedOperationException.class, () -> HARUtil.sendRequestByRequestEntry(patchWithBody, String.class));
+        assertTrue(captured.isEmpty(), "cURL handler should not be invoked for PATCH entry with body");
+    }
+
+    @Test
+    public void testDisableCurlLoggingClearsThreadLocalAndSupportsLinkedListEntries() throws Exception {
+        final List<String> captured = new ArrayList<>();
+        HARUtil.configureCurlLoggingForCurrentThread(true, '\'', captured::add);
+        HARUtil.configureCurlLoggingForCurrentThread(false, '\'', captured::add);
+
+        final java.lang.reflect.Field tlField = HARUtil.class.getDeclaredField("logCurl_TL");
+        tlField.setAccessible(true);
+        final ThreadLocal<?> tl = (ThreadLocal<?>) tlField.get(null);
+        assertNull(tl.get(), "disabling cURL logging must remove ThreadLocal entry to avoid pinning logHandler");
+
+        // Non-RandomAccess LinkedList headers and postData params
+        final java.util.LinkedList<Map<String, Object>> headers = new java.util.LinkedList<>();
+        headers.add(Map.of("name", "X-Num", "value", 42));
+        headers.add(Map.of("name", "X-Bool", "value", true));
+        final java.util.LinkedList<Map<String, Object>> params = new java.util.LinkedList<>();
+        params.add(Map.of("name", "k", "value", "v"));
+
+        final Map<String, Object> entry = new HashMap<>();
+        entry.put("url", url2);
+        entry.put("method", "POST");
+        entry.put("headers", headers);
+        entry.put("postData", Map.of("mimeType", "application/x-www-form-urlencoded", "params", params));
+
+        final HttpHeaders extracted = HARUtil.getHeadersByRequestEntry(entry);
+        assertEquals("42", extracted.getAsString("X-Num"));
+        assertEquals("true", extracted.getAsString("X-Bool"));
+        assertEquals("har-ok", HARUtil.sendRequestByRequestEntry(entry, String.class));
+    }
 }

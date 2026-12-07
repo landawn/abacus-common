@@ -8,10 +8,13 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
+import java.io.Reader;
 import java.io.StringReader;
 import java.nio.CharBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Random;
@@ -20,6 +23,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
 
+import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.util.CharIterator;
 import com.landawn.abacus.util.CharList;
 import com.landawn.abacus.util.IndexedChar;
@@ -2576,7 +2580,8 @@ public class CharStreamTest extends CharStreamTestSupport {
     }
 
     // G121-01: a failing zipFunction or nextSelector inside toArray()/toList() leaves the iterator exactly where element-by-element
-    // traversal leaves it (zip(a, b)/zip(a, b, c) advance before the call, the padded zips and merge do not) (pin)
+    // traversal leaves it (zip(a, b)/zip(a, b, c) and, since deep review 2026-12-04, the padded zips advance before the
+    // call, so the failed tuple is dropped; merge does not) (pin)
     @org.junit.jupiter.api.Test
     public void testZipAndMergeArrays_failingCallbackKeepsIteratorState() {
         final char[] a = g121Of(1, 2, 3, 4, 5);
@@ -2623,8 +2628,8 @@ public class CharStreamTest extends CharStreamTestSupport {
             }).iterator();
             org.junit.jupiter.api.Assertions.assertEquals("pad2",
                     org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, () -> g121Bulk(pad2, useList)).getMessage());
-            org.junit.jupiter.api.Assertions.assertArrayEquals(g121Of(33, 44, 55, 59), g121Drain(pad2));
-            org.junit.jupiter.api.Assertions.assertEquals(7, calls[0]);
+            org.junit.jupiter.api.Assertions.assertArrayEquals(g121Of(44, 55, 59), g121Drain(pad2));
+            org.junit.jupiter.api.Assertions.assertEquals(6, calls[0]);
 
             calls[0] = 0;
             final com.landawn.abacus.util.CharIterator pad3 = CharStream.zip(a, b, c, (char) -1, (char) -2, (char) -3, (x, y, z) -> {
@@ -2636,8 +2641,8 @@ public class CharStreamTest extends CharStreamTestSupport {
             }).iterator();
             org.junit.jupiter.api.Assertions.assertEquals("pad3",
                     org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, () -> g121Bulk(pad3, useList)).getMessage());
-            org.junit.jupiter.api.Assertions.assertArrayEquals(g121Of(659, 697), g121Drain(pad3));
-            org.junit.jupiter.api.Assertions.assertEquals(8, calls[0]);
+            org.junit.jupiter.api.Assertions.assertArrayEquals(g121Of(697), g121Drain(pad3));
+            org.junit.jupiter.api.Assertions.assertEquals(7, calls[0]);
 
             calls[0] = 0;
             final com.landawn.abacus.util.CharIterator merge = CharStream.merge(g121Of(1, 3, 5), g121Of(2, 4, 6), (x, y) -> {
@@ -3221,6 +3226,26 @@ public class CharStreamTest extends CharStreamTestSupport {
     }
 
     @Test
+    public void testConcatIteratorsSnapshotAndNullEntries() {
+        final List<CharIterator> mutable = new ArrayList<>();
+        mutable.add(null);
+        mutable.add(CharIterator.of('a', 'b'));
+        mutable.add(null);
+        mutable.add(CharIterator.of('c'));
+        mutable.add(null);
+
+        final CharStream stream = CharStream.concatIterators(mutable);
+        // Mutating/clearing the source collection after stream creation must not affect traversal
+        mutable.clear();
+        mutable.add(CharIterator.of('z'));
+
+        assertArrayEquals(new char[] { 'a', 'b', 'c' }, stream.toArray());
+
+        // Collection containing only null iterators yields empty stream
+        assertArrayEquals(new char[0], CharStream.concatIterators(Arrays.<CharIterator> asList(null, null)).toArray());
+    }
+
+    @Test
     public void testMergeIteratorsExhaustedNext() {
         final CharIterator iter = CharStream
                 .merge(CharIterator.of('a', 'c'), CharIterator.of('b'), (x, y) -> x <= y ? MergeResult.TAKE_FIRST : MergeResult.TAKE_SECOND)
@@ -3240,5 +3265,192 @@ public class CharStreamTest extends CharStreamTestSupport {
                         .merge(Arrays.asList(CharStream.of('a', 'c'), CharStream.of('b', 'd')),
                                 (x, y) -> x <= y ? MergeResult.TAKE_FIRST : MergeResult.TAKE_SECOND)
                         .toArray());
+    }
+
+    @Test
+    public void testOfReaderChunkedAdvanceAndStep() {
+        final char[] data = new char[20000];
+        for (int i = 0; i < data.length; i++) {
+            data[i] = (char) ('a' + (i % 26));
+        }
+
+        // Direct iteratorEx().advance(long): non-positive, partial chunk, multi-chunk across 8192-char buffers, and past EOF
+        final CharIteratorEx iter = CharStream.of(new StringReader(new String(data)), true).iteratorEx();
+        iter.advance(0);
+        iter.advance(-5);
+        assertEquals(data[0], iter.nextChar());
+
+        iter.advance(10); // stays within first 8192-char buffer
+        assertEquals(data[11], iter.nextChar());
+
+        iter.advance(17000); // spans multiple 8192-char read(buf) chunks
+        assertEquals(data[17012], iter.nextChar());
+
+        iter.advance(100000); // past EOF
+        assertFalse(iter.hasNext());
+        assertThrows(NoSuchElementException.class, iter::nextChar);
+
+        // step() on Reader-backed CharStream
+        assertArrayEquals(new char[] { 'a', 'd', 'g' }, CharStream.of(new StringReader("abcdefg"), true).step(3).toArray());
+
+        // IOException during chunked advance() is wrapped as UncheckedIOException
+        final Reader failingReader = new Reader() {
+            private int reads = 0;
+
+            @Override
+            public int read(final char[] cbuf, final int off, final int len) throws IOException {
+                if (reads++ == 0) {
+                    cbuf[off] = 'x';
+                    cbuf[off + 1] = 'y';
+                    return 2;
+                }
+                throw new IOException("boom");
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        final CharIteratorEx failingIter = CharStream.of(failingReader, false).iteratorEx();
+        assertThrows(UncheckedIOException.class, () -> failingIter.advance(5));
+    }
+
+    @Test
+    public void testRepeatMaxArraySizeBoundary() {
+        final CharIteratorEx tooBig = CharStream.repeat('z', Integer.MAX_VALUE - 7L).iteratorEx();
+        assertThrows(IllegalStateException.class, tooBig::toArray);
+
+        tooBig.advance(Integer.MAX_VALUE - 10L);
+        assertArrayEquals(new char[] { 'z', 'z', 'z' }, tooBig.toArray());
+    }
+
+    @Test
+    public void testConcatListFailureRecoveryOnSkip() {
+        final List<char[]> flaky = new ArrayList<char[]>() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public Iterator<char[]> iterator() {
+                return new Iterator<char[]>() {
+                    private int step = 0;
+                    private boolean failedOnce = false;
+
+                    @Override
+                    public boolean hasNext() {
+                        if (step == 1 && !failedOnce) {
+                            failedOnce = true;
+                            throw new IllegalStateException("chunk 2 unavailable");
+                        }
+                        return step < 2;
+                    }
+
+                    @Override
+                    public char[] next() {
+                        if (!hasNext()) {
+                            throw new NoSuchElementException();
+                        }
+                        return step++ == 0 ? new char[] { 'a', 'b' } : new char[] { 'c', 'd', 'e' };
+                    }
+                };
+            }
+        };
+        flaky.add(new char[] { 'a', 'b' });
+        flaky.add(new char[] { 'c', 'd', 'e' });
+
+        final CharIterator iter = CharStream.concat(flaky).skip(3).iterator();
+        assertThrows(IllegalStateException.class, iter::hasNext);
+        assertTrue(iter.hasNext());
+        assertEquals('d', iter.nextChar());
+        assertEquals('e', iter.nextChar());
+        assertFalse(iter.hasNext());
+
+        final CharIteratorEx direct = CharStream.concat(Arrays.asList(new char[] { 'a', 'b' }, new char[] { 'c', 'd', 'e' })).iteratorEx();
+        assertFalse(direct.supportsFailureAtomicAdvance());
+        direct.advance(3);
+        assertArrayEquals(new char[] { 'd', 'e' }, direct.toArray());
+
+        // advance() itself (used by step() and by direct callers, not by skip()) consumes whole chunks: when fetching
+        // the next chunk fails, the position stays after the chunks already consumed and the next pull resumes there.
+        final CharIteratorEx flakyAdvance = CharStream.concat(flaky).iteratorEx();
+        assertThrows(IllegalStateException.class, () -> flakyAdvance.advance(3));
+        assertEquals('c', flakyAdvance.nextChar());
+    }
+
+    // Tagged "slow-test": this is a complexity check on a timer (an element-by-element advance would need minutes
+    // and, being a CPU loop, cannot be interrupted by the timeout), so it stays out of the regular suite
+    // (AbacusCoreTestSuite excludes "slow-test"). Run it directly when changing concat(List).
+    @org.junit.jupiter.api.Tag("slow-test")
+    @Test
+    public void testConcatListBulkAdvanceSkipsWholeChunks() {
+        // advance() skips the rest of a chunk in one step instead of pulling it element by element: 10^11 elements
+        // (one shared row repeated 10^6 times) are skipped in milliseconds, while an element-by-element advance (the
+        // r144 behaviour) needs minutes. step() reaches the same advance() for its gap.
+        final char[] row = new char[100_000];
+        for (int i = 0; i < row.length; i++) {
+            row[i] = (char) i;
+        }
+        final List<char[]> rows = java.util.Collections.nCopies(1_000_000, row);
+        final long total = (long) row.length * rows.size();
+        org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(10), () -> {
+            final CharIteratorEx bulk = CharStream.concat(rows).iteratorEx();
+            bulk.advance(total - 2);
+            assertArrayEquals(new char[] { row[row.length - 2], row[row.length - 1] }, bulk.toArray());
+            assertArrayEquals(new char[] { row[0], row[row.length - 1] }, CharStream.concat(rows).step(total - 1).toArray());
+        });
+    }
+
+    @Test
+    public void testConcatCollectionReentrantCloseWithThreeStreams() {
+        final CharIterator[] iterHolder = new CharIterator[1];
+        final AtomicInteger s1CloseCount = new AtomicInteger();
+        final AtomicInteger s2CloseCount = new AtomicInteger();
+        final AtomicInteger s3CloseCount = new AtomicInteger();
+
+        final CharStream s1 = CharStream.of('a').onClose(() -> {
+            s1CloseCount.incrementAndGet();
+            iterHolder[0].hasNext();
+        });
+        final CharStream s2 = CharStream.of('b', 'c').onClose(s2CloseCount::incrementAndGet);
+        final CharStream s3 = CharStream.of('d', 'e').onClose(s3CloseCount::incrementAndGet);
+
+        try (CharStream concat = CharStream.concat(Arrays.asList(s1, s2, s3))) {
+            final CharIterator iter = concat.iterator();
+            iterHolder[0] = iter;
+
+            assertEquals('a', iter.nextChar());
+            assertTrue(iter.hasNext());
+            assertEquals(1, s1CloseCount.get());
+            assertEquals(0, s2CloseCount.get());
+            assertEquals('b', iter.nextChar());
+            assertEquals('c', iter.nextChar());
+            assertTrue(iter.hasNext());
+            assertEquals(1, s2CloseCount.get());
+            assertEquals('d', iter.nextChar());
+            assertEquals('e', iter.nextChar());
+            assertFalse(iter.hasNext());
+        }
+        assertEquals(1, s1CloseCount.get());
+        assertEquals(1, s2CloseCount.get());
+        assertEquals(1, s3CloseCount.get());
+
+        // Re-entrant close handler that drains s2 completely before returning to outer hasNext()
+        final CharIterator[] iterHolder2 = new CharIterator[1];
+        final char[] reentrantVal = new char[1];
+        final AtomicInteger s2CloseCount2 = new AtomicInteger();
+        final CharStream a1 = CharStream.of('x').onClose(() -> reentrantVal[0] = iterHolder2[0].nextChar());
+        final CharStream a2 = CharStream.of('y').onClose(s2CloseCount2::incrementAndGet);
+        final CharStream a3 = CharStream.of('z');
+
+        try (CharStream concat2 = CharStream.concat(Arrays.asList(a1, a2, a3))) {
+            final CharIterator iter2 = concat2.iterator();
+            iterHolder2[0] = iter2;
+
+            assertEquals('x', iter2.nextChar());
+            assertTrue(iter2.hasNext());
+            assertEquals('y', reentrantVal[0]);
+            assertEquals(1, s2CloseCount2.get());
+            assertEquals('z', iter2.nextChar());
+            assertFalse(iter2.hasNext());
+        }
     }
 }

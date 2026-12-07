@@ -125,7 +125,11 @@ abstract class AbstractJsonParser extends AbstractParser<JsonSerConfig, JsonDese
      * @param targetType the type of the target object to deserialize into; must not be {@code null}
      * @return an instance of the target type populated with data from the JSON string; if the source is
      *         {@code null} or empty the target type's default value (or an empty value) is returned
-     * @throws IllegalArgumentException if {@code targetType} is {@code null}.
+     * @throws IllegalArgumentException if {@code targetType} is {@code null}, or a collection or map class to be instantiated for
+     *         the result cannot be constructed (constructor failures are unwrapped and converted to runtime exceptions)
+     * @throws UnsupportedOperationException if a bean class to be instantiated for the result cannot be: it is abstract without a
+     *         builder, has no usable no-argument constructor and no builder or constructor taking all its properties, or its
+     *         constructor fails
      * @throws ParsingException if the JSON structure is invalid or doesn't match the target type
      * @throws UncheckedIOException if a delegated value reader or converter reports an I/O failure while materializing values from the
      *         JSON text
@@ -150,35 +154,44 @@ abstract class AbstractJsonParser extends AbstractParser<JsonSerConfig, JsonDese
      * @param targetType the class of the target object to deserialize into; must not be {@code null}
      * @return an instance of the target class populated with data from the JSON string; if the source is
      *         {@code null} or empty the target type's default value (or an empty value) is returned
-     * @throws IllegalArgumentException if {@code targetType} is {@code null}.
+     * @throws IllegalArgumentException if {@code targetType} is {@code null}, or a collection or map class to be instantiated for
+     *         the result cannot be constructed (constructor failures are unwrapped and converted to runtime exceptions)
+     * @throws UnsupportedOperationException if a bean class to be instantiated for the result cannot be: it is abstract without a
+     *         builder, has no usable no-argument constructor and no builder or constructor taking all its properties, or its
+     *         constructor fails
      * @throws ParsingException if the JSON structure is invalid or doesn't match the target class
      * @throws UncheckedIOException if a delegated value reader or converter reports an I/O failure while materializing values from the
      *         JSON text
-     * @throws UnsupportedOperationException if the selected overload is not implemented by the concrete parser.
      */
     @Override
-    public <T> T parse(final String source, final Class<? extends T> targetType)
-            throws IllegalArgumentException, ParsingException, UncheckedIOException, UnsupportedOperationException {
+    public <T> T parse(final String source, final Class<? extends T> targetType) throws IllegalArgumentException, ParsingException, UncheckedIOException {
         return parse(source, null, targetType);
     }
 
     /**
      * Deserializes a JSON string into an object of the specified target class using custom deserialization configuration.
      *
-     * <p>This base-class implementation always throws {@link UnsupportedOperationException}. Concrete
-     * subclasses (for example {@link JsonParserImpl}) must override this method to provide parsing behavior.
-     * See {@link JsonParser#parse(String, JsonDeserConfig, Class)} for the public contract and usage.</p>
-     *
      * @param <T> the type of the target class
      * @param source the JSON string to deserialize; may be {@code null} or empty
      * @param config the deserialization configuration to use, or {@code null} to use default configuration
      * @param targetType the class of the target object to deserialize into; must not be {@code null}
-     * @return an instance of the target class populated with data from the JSON string
-     * @throws UnsupportedOperationException always thrown by this base-class implementation
+     * @return an instance of the target class populated with data from the JSON string; if the source is
+     *         {@code null} or empty the target type's default value (or an empty value) is returned
+     * @throws IllegalArgumentException if {@code targetType} is {@code null}, or a collection or map class to be instantiated for
+     *         the result cannot be constructed (constructor failures are unwrapped and converted to runtime exceptions)
+     * @throws UnsupportedOperationException if a bean class to be instantiated for the result cannot be: it is abstract without a
+     *         builder, has no usable no-argument constructor and no builder or constructor taking all its properties, or its
+     *         constructor fails
+     * @throws ParsingException if the JSON structure is invalid or doesn't match the target class
+     * @throws UncheckedIOException if a delegated value reader or converter reports an I/O failure while materializing values from the
+     *         JSON text
      */
     @Override
-    public <T> T parse(final String source, final JsonDeserConfig config, final Class<? extends T> targetType) throws UnsupportedOperationException {
-        throw new UnsupportedOperationException();
+    public <T> T parse(final String source, final JsonDeserConfig config, final Class<? extends T> targetType)
+            throws IllegalArgumentException, ParsingException, UncheckedIOException {
+        N.checkArgNotNull(targetType, cs.targetType);
+
+        return parse(source, config, Type.of(targetType));
     }
 
     /**
@@ -319,14 +332,18 @@ abstract class AbstractJsonParser extends AbstractParser<JsonSerConfig, JsonDese
      * }</pre>
      *
      * @param <T> the type of the target object
-     * @param source the JSON string containing the range to deserialize; the base substring implementation requires a non-null source
+     * @param source the JSON string containing the range to deserialize (may be {@code null}, treated as length {@code 0})
      * @param fromIndex the beginning index of the range, inclusive
      * @param toIndex the ending index of the range, exclusive
      * @param targetType the type of the target object to deserialize into; must not be {@code null}
-     * @return an instance of the target type populated with data from the JSON range; if the range is
-     *         empty the target type's default value (or an empty value) is returned
-     * @throws IllegalArgumentException if {@code source} is {@code null} and this base implementation performs substring extraction,
-     *         or {@code targetType} is {@code null} and the concrete parser rejects it.
+     * @return an instance of the target type populated with data from the JSON range;
+     *         an empty value of the target type if the selected range of a non-{@code null} {@code source} is empty; if
+     *         {@code source} is {@code null}, the target type's default value, or an empty value when {@code readNullToEmpty} is enabled
+     * @throws IllegalArgumentException if {@code targetType} is {@code null}, or a collection or map class to be instantiated for
+     *         the result cannot be constructed (constructor failures are unwrapped and converted to runtime exceptions)
+     * @throws UnsupportedOperationException if a bean class to be instantiated for the result cannot be: it is abstract without a
+     *         builder, has no usable no-argument constructor and no builder or constructor taking all its properties, or its
+     *         constructor fails
      * @throws IndexOutOfBoundsException if the requested range is outside the source or {@code fromIndex > toIndex}.
      * @throws ParsingException if the JSON structure is invalid or doesn't match the target type
      * @throws UncheckedIOException if a delegated value reader or converter reports an I/O failure while materializing values from the
@@ -350,14 +367,18 @@ abstract class AbstractJsonParser extends AbstractParser<JsonSerConfig, JsonDese
      * }</pre>
      *
      * @param <T> the type of the target class
-     * @param source the JSON string containing the range to deserialize; the base substring implementation requires a non-null source
+     * @param source the JSON string containing the range to deserialize (may be {@code null}, treated as length {@code 0})
      * @param fromIndex the beginning index of the range, inclusive
      * @param toIndex the ending index of the range, exclusive
      * @param targetType the class of the target object to deserialize into; must not be {@code null}
-     * @return an instance of the target class populated with data from the JSON range; if the range is
-     *         empty the target type's default value (or an empty value) is returned
-     * @throws IllegalArgumentException if {@code source} is {@code null} and this base implementation performs substring extraction,
-     *         or {@code targetType} is {@code null} and the concrete parser rejects it.
+     * @return an instance of the target class populated with data from the JSON range;
+     *         an empty value of the target type if the selected range of a non-{@code null} {@code source} is empty; if
+     *         {@code source} is {@code null}, the target type's default value, or an empty value when {@code readNullToEmpty} is enabled
+     * @throws IllegalArgumentException if {@code targetType} is {@code null}, or a collection or map class to be instantiated for
+     *         the result cannot be constructed (constructor failures are unwrapped and converted to runtime exceptions)
+     * @throws UnsupportedOperationException if a bean class to be instantiated for the result cannot be: it is abstract without a
+     *         builder, has no usable no-argument constructor and no builder or constructor taking all its properties, or its
+     *         constructor fails
      * @throws IndexOutOfBoundsException if the requested range is outside the source or {@code fromIndex > toIndex}.
      * @throws ParsingException if the JSON structure is invalid or doesn't match the target class
      * @throws UncheckedIOException if a delegated value reader or converter reports an I/O failure while materializing values from the
@@ -384,15 +405,19 @@ abstract class AbstractJsonParser extends AbstractParser<JsonSerConfig, JsonDese
      * }</pre>
      *
      * @param <T> the type of the target object
-     * @param source the JSON string containing the range to deserialize; the base substring implementation requires a non-null source
+     * @param source the JSON string containing the range to deserialize (may be {@code null}, treated as length {@code 0})
      * @param fromIndex the beginning index of the range, inclusive
      * @param toIndex the ending index of the range, exclusive
      * @param config the deserialization configuration to use, or {@code null} to use default configuration
      * @param targetType the type of the target object to deserialize into; must not be {@code null}
-     * @return an instance of the target type populated with data from the JSON range; if the range is
-     *         empty the target type's default value (or an empty value) is returned
-     * @throws IllegalArgumentException if {@code source} is {@code null} and this base implementation performs substring extraction,
-     *         or {@code targetType} is {@code null} and the concrete parser rejects it.
+     * @return an instance of the target type populated with data from the JSON range;
+     *         an empty value of the target type if the selected range of a non-{@code null} {@code source} is empty; if
+     *         {@code source} is {@code null}, the target type's default value, or an empty value when {@code readNullToEmpty} is enabled
+     * @throws IllegalArgumentException if {@code targetType} is {@code null}, or a collection or map class to be instantiated for
+     *         the result cannot be constructed (constructor failures are unwrapped and converted to runtime exceptions)
+     * @throws UnsupportedOperationException if a bean class to be instantiated for the result cannot be: it is abstract without a
+     *         builder, has no usable no-argument constructor and no builder or constructor taking all its properties, or its
+     *         constructor fails
      * @throws IndexOutOfBoundsException if the requested range is outside the source or {@code fromIndex > toIndex}.
      * @throws ParsingException if the JSON structure is invalid or doesn't match the target type
      * @throws UncheckedIOException if a delegated value reader or converter reports an I/O failure while materializing values from the
@@ -401,9 +426,10 @@ abstract class AbstractJsonParser extends AbstractParser<JsonSerConfig, JsonDese
     @Override
     public <T> T deserialize(final String source, final int fromIndex, final int toIndex, final JsonDeserConfig config, final Type<? extends T> targetType)
             throws IllegalArgumentException, IndexOutOfBoundsException, ParsingException, UncheckedIOException {
-        N.checkArgNotNull(source, cs.source);
+        N.checkFromToIndex(fromIndex, toIndex, N.len(source));
+        N.checkArgNotNull(targetType, cs.targetType);
 
-        return deserialize(source.substring(fromIndex, toIndex), config, targetType);
+        return deserialize(source == null ? null : source.substring(fromIndex, toIndex), config, targetType);
     }
 
     /**
@@ -421,15 +447,19 @@ abstract class AbstractJsonParser extends AbstractParser<JsonSerConfig, JsonDese
      * }</pre>
      *
      * @param <T> the type of the target class
-     * @param source the JSON string containing the range to deserialize; the base substring implementation requires a non-null source
+     * @param source the JSON string containing the range to deserialize (may be {@code null}, treated as length {@code 0})
      * @param fromIndex the beginning index of the range, inclusive
      * @param toIndex the ending index of the range, exclusive
      * @param config the deserialization configuration to use, or {@code null} to use default configuration
      * @param targetType the class of the target object to deserialize into; must not be {@code null}
-     * @return an instance of the target class populated with data from the JSON range; if the range is
-     *         empty the target type's default value (or an empty value) is returned
-     * @throws IllegalArgumentException if {@code source} is {@code null} and this base implementation performs substring extraction,
-     *         or {@code targetType} is {@code null} and the concrete parser rejects it.
+     * @return an instance of the target class populated with data from the JSON range;
+     *         an empty value of the target type if the selected range of a non-{@code null} {@code source} is empty; if
+     *         {@code source} is {@code null}, the target type's default value, or an empty value when {@code readNullToEmpty} is enabled
+     * @throws IllegalArgumentException if {@code targetType} is {@code null}, or a collection or map class to be instantiated for
+     *         the result cannot be constructed (constructor failures are unwrapped and converted to runtime exceptions)
+     * @throws UnsupportedOperationException if a bean class to be instantiated for the result cannot be: it is abstract without a
+     *         builder, has no usable no-argument constructor and no builder or constructor taking all its properties, or its
+     *         constructor fails
      * @throws IndexOutOfBoundsException if the requested range is outside the source or {@code fromIndex > toIndex}.
      * @throws ParsingException if the JSON structure is invalid or doesn't match the target class
      * @throws UncheckedIOException if a delegated value reader or converter reports an I/O failure while materializing values from the
@@ -438,9 +468,10 @@ abstract class AbstractJsonParser extends AbstractParser<JsonSerConfig, JsonDese
     @Override
     public <T> T deserialize(final String source, final int fromIndex, final int toIndex, final JsonDeserConfig config, final Class<? extends T> targetType)
             throws IllegalArgumentException, IndexOutOfBoundsException, ParsingException, UncheckedIOException {
-        N.checkArgNotNull(source, cs.source);
+        N.checkFromToIndex(fromIndex, toIndex, N.len(source));
+        N.checkArgNotNull(targetType, cs.targetType);
 
-        return deserialize(source.substring(fromIndex, toIndex), config, targetType);
+        return deserialize(source == null ? null : source.substring(fromIndex, toIndex), config, targetType);
     }
 
     /**
@@ -458,8 +489,8 @@ abstract class AbstractJsonParser extends AbstractParser<JsonSerConfig, JsonDese
      * @param elementType the type of elements to deserialize; must not be {@code null}
      * @return a Stream of deserialized elements; never {@code null}
      * @throws IllegalArgumentException if {@code elementType} is null or unsupported for streaming.
-     * @throws ParsingException if the root token is malformed; malformed later elements fail while consuming the returned stream.
-     * @throws UnsupportedOperationException if the root of the source is a JSON object or a quoted string
+     * @throws ParsingException if the root token is malformed or an unquoted scalar; malformed later elements fail while consuming the returned stream.
+     * @throws UnsupportedOperationException if the root of the source is a JSON object, a quoted string, or an unbracketed sequence
      */
     @Override
     public <T> Stream<T> stream(final String source, final Type<? extends T> elementType)
@@ -483,12 +514,12 @@ abstract class AbstractJsonParser extends AbstractParser<JsonSerConfig, JsonDese
      * @param source the file containing the JSON array to stream; must not be {@code null}
      * @param elementType the type of elements to deserialize; must not be {@code null}
      * @return a Stream of deserialized elements; never {@code null}
-     * @throws IllegalArgumentException if the source is null or a failed file open identifies a directory, or {@code elementType} is null or
+     * @throws IllegalArgumentException if the source is null or a directory, or {@code elementType} is null or
      *         unsupported for streaming.
      * @throws UncheckedIOException if opening or initially reading the source fails; later read failures occur while
      *         consuming the returned stream.
-     * @throws ParsingException if the root token is malformed; malformed later elements fail while consuming the returned stream.
-     * @throws UnsupportedOperationException if the root of the file content is a JSON object or a quoted string
+     * @throws ParsingException if the root token is malformed or an unquoted scalar; malformed later elements fail while consuming the returned stream.
+     * @throws UnsupportedOperationException if the root of the file content is a JSON object, a quoted string, or an unbracketed sequence
      */
     @Override
     public <T> Stream<T> stream(final File source, final Type<? extends T> elementType)
@@ -516,8 +547,8 @@ abstract class AbstractJsonParser extends AbstractParser<JsonSerConfig, JsonDese
      * @throws IllegalArgumentException if the source is null, or {@code elementType} is null or unsupported for streaming.
      * @throws UncheckedIOException if opening or initially reading the source fails; later read failures occur while
      *         consuming the returned stream.
-     * @throws ParsingException if the root token is malformed; malformed later elements fail while consuming the returned stream.
-     * @throws UnsupportedOperationException if the root of the source content is a JSON object or a quoted string
+     * @throws ParsingException if the root token is malformed or an unquoted scalar; malformed later elements fail while consuming the returned stream.
+     * @throws UnsupportedOperationException if the root of the source content is a JSON object, a quoted string, or an unbracketed sequence
      */
     @Override
     public <T> Stream<T> stream(final InputStream source, final boolean closeInputStreamWhenStreamIsClosed, final Type<? extends T> elementType)
@@ -542,11 +573,11 @@ abstract class AbstractJsonParser extends AbstractParser<JsonSerConfig, JsonDese
      * @param closeReaderWhenStreamIsClosed whether to close the reader when the stream is closed
      * @param elementType the type of elements to deserialize; must not be {@code null}
      * @return a Stream of deserialized elements; never {@code null}
-     * @throws IllegalArgumentException if the source is null, or {@code elementType} is null or unsupported for streaming.
-     * @throws UncheckedIOException if opening or initially reading the source fails; later read failures occur while
+     * @throws IllegalArgumentException if {@code reader} is null, or {@code elementType} is null or unsupported for streaming.
+     * @throws UncheckedIOException if opening or initially reading {@code reader} fails; later read failures occur while
      *         consuming the returned stream.
-     * @throws ParsingException if the root token is malformed; malformed later elements fail while consuming the returned stream.
-     * @throws UnsupportedOperationException if the root of the source content is a JSON object or a quoted string
+     * @throws ParsingException if the root token is malformed or an unquoted scalar; malformed later elements fail while consuming the returned stream.
+     * @throws UnsupportedOperationException if the root of the reader content is a JSON object, a quoted string, or an unbracketed sequence
      */
     @Override
     public <T> Stream<T> stream(final Reader reader, final boolean closeReaderWhenStreamIsClosed, final Type<? extends T> elementType)

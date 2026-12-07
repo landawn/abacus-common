@@ -412,7 +412,8 @@ public class PrimitiveStreamPerformanceMemoryTest extends TestBase {
             }
         }
 
-        // G084-01: close handlers run as before; closing mid-way drops the rest of the current mapped array.
+        // G084-01: close handlers run as before; closing mid-way stops the stream (revised 2026-11-26 by the owner, I4d):
+        // the rest of the current mapped array is dropped and an iterator taken before close() reports no further elements.
         @Test
         public void testFlatMapArrayToObj_closeHandlers() {
             for (final String kind : kinds) {
@@ -436,7 +437,7 @@ public class PrimitiveStreamPerformanceMemoryTest extends TestBase {
 
                     final List<String> rest = new ArrayList<>();
                     iter.forEachRemaining(rest::add);
-                    assertEquals(Arrays.asList("s1", "s2", "a7", "a8", "b8", "c8", "s1", "s2", "a12"), rest, label);
+                    assertEquals(Arrays.asList(), rest, label); // before 2026-11-26: [s1, s2, a7, a8, b8, c8, s1, s2, a12]
                 }
             }
         }
@@ -1896,12 +1897,11 @@ public class PrimitiveStreamPerformanceMemoryTest extends TestBase {
             }
         }
 
-        // V6 (G085-01 amendment): closing the result stream mid-way drops the rest of the current mapped array, as
-        // flatMapToObj(t -> Stream.of(mapper.apply(t))) did (its close handler closed the current mapped stream) and as
-        // the byte/char/float/double siblings (G084-01) still do. An iterator taken before close() continues with the
-        // next source element.
+        // V6 (G085-01 amendment, revised 2026-11-26 by the owner): closing the result stream mid-way stops it, as every
+        // other stream iterator obtained before close() does (I4d): the rest of the current mapped array is dropped, and
+        // an iterator taken before close() reports no further elements and calls the mapper no more.
         @Test
-        public void testFlatMapArrayToObj_closeMidwayDropsTheRestOfTheCurrentArray() {
+        public void testFlatMapArrayToObj_closeMidwayStopsTheStream() {
             for (final String kind : new String[] { "short", "int", "long", "byte" }) {
                 for (final boolean iteratorSource : new boolean[] { false, true }) {
                     final String label = kind + "/" + (iteratorSource ? "iterator" : "array");
@@ -1915,8 +1915,8 @@ public class PrimitiveStreamPerformanceMemoryTest extends TestBase {
 
                     final List<String> rest = new ArrayList<>();
                     iter.forEachRemaining(rest::add);
-                    assertEquals(Arrays.asList("a2", "b2", "a3", "b3"), rest, label);
-                    assertEquals(Arrays.asList("map1", "source", "map2", "map3"), log, label);
+                    assertEquals(Arrays.asList(), rest, label); // before 2026-11-26: [a2, b2, a3, b3]
+                    assertEquals(Arrays.asList("map1", "source"), log, label); // before: map2, map3 after close
                 }
             }
         }
@@ -1942,13 +1942,14 @@ public class PrimitiveStreamPerformanceMemoryTest extends TestBase {
             return () -> log.add(name);
         }
 
-        private List<String> expected(final String first, final String third) {
-            return Arrays.asList("closeA", "reentered", "got=[" + first + ", " + third + "]", "closeB", "closeC", "closeOuter");
+        private List<String> expected(final String first, final String second, final String third) {
+            return Arrays.asList("closeA", "reentered", "closeB", "got=[" + first + ", " + second + ", " + third + "]", "closeC", "closeOuter");
         }
 
         /**
-         * The close handler of the first input re-enters the iterator of the concatenation (hasNext() moves it on), so the second
-         * input is skipped. It must still be closed when the concatenation is closed, as before the retention fix.
+         * The close handler of the first input re-enters the iterator of the concatenation (hasNext() moves it on to the second
+         * input). No element is lost: the second input is still delivered, and it is closed as soon as it is exhausted; every
+         * input is closed exactly once.
          */
         @Test
         public void testConcat_closeHandlerReenteringIteratorStillClosesEveryInput() {
@@ -1966,7 +1967,7 @@ public class PrimitiveStreamPerformanceMemoryTest extends TestBase {
                 }
                 log.add("got=" + got);
                 s.close();
-                assertEquals(expected("1", "3"), log);
+                assertEquals(expected("1", "2", "3"), log);
             }
             {
                 log.clear();
@@ -1980,7 +1981,7 @@ public class PrimitiveStreamPerformanceMemoryTest extends TestBase {
                 }
                 log.add("got=" + got);
                 s.close();
-                assertEquals(expected("1", "3"), log);
+                assertEquals(expected("1", "2", "3"), log);
             }
             {
                 log.clear();
@@ -1994,7 +1995,7 @@ public class PrimitiveStreamPerformanceMemoryTest extends TestBase {
                 }
                 log.add("got=" + got);
                 s.close();
-                assertEquals(expected("1", "3"), log);
+                assertEquals(expected("1", "2", "3"), log);
             }
             {
                 log.clear();
@@ -2009,7 +2010,7 @@ public class PrimitiveStreamPerformanceMemoryTest extends TestBase {
                 }
                 log.add("got=" + got);
                 s.close();
-                assertEquals(expected("1", "3"), log);
+                assertEquals(expected("1", "2", "3"), log);
             }
             {
                 log.clear();
@@ -2024,7 +2025,7 @@ public class PrimitiveStreamPerformanceMemoryTest extends TestBase {
                 }
                 log.add("got=" + got);
                 s.close();
-                assertEquals(expected("1", "3"), log);
+                assertEquals(expected("1", "2", "3"), log);
             }
             {
                 log.clear();
@@ -2038,7 +2039,7 @@ public class PrimitiveStreamPerformanceMemoryTest extends TestBase {
                 }
                 log.add("got=" + got);
                 s.close();
-                assertEquals(expected("a", "c"), log);
+                assertEquals(expected("a", "b", "c"), log);
             }
             {
                 log.clear();
@@ -2052,7 +2053,7 @@ public class PrimitiveStreamPerformanceMemoryTest extends TestBase {
                 }
                 log.add("got=" + got);
                 s.close();
-                assertEquals(expected("1.0", "3.0"), log);
+                assertEquals(expected("1.0", "2.0", "3.0"), log);
             }
             {
                 log.clear();
@@ -2066,7 +2067,7 @@ public class PrimitiveStreamPerformanceMemoryTest extends TestBase {
                 }
                 log.add("got=" + got);
                 s.close();
-                assertEquals(expected("1.0", "3.0"), log);
+                assertEquals(expected("1.0", "2.0", "3.0"), log);
             }
         }
 

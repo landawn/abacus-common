@@ -17,6 +17,7 @@ import java.io.Flushable;
 import java.io.IOException;
 import java.io.Writer;
 import java.nio.CharBuffer;
+import java.util.Objects;
 
 /**
  * A {@link java.io.Writer} implementation that wraps any {@link Appendable} object.
@@ -136,6 +137,7 @@ public sealed class AppendableWriter extends Writer permits StringWriter {
     @Override
     public Writer append(final CharSequence csq, final int start, final int end) throws IOException, IndexOutOfBoundsException {
         checkNotClosed();
+        Objects.checkFromToIndex(start, end, csq == null ? 4 : csq.length());
 
         appendable.append(csq, start, end);
 
@@ -152,7 +154,7 @@ public sealed class AppendableWriter extends Writer permits StringWriter {
      * }</pre>
      *
      * @param c the int specifying a character to be written
-     * @throws IOException if this writer is closed, or appending the characters to the wrapped appendable fails
+     * @throws IOException if this writer is closed, or appending the character to the wrapped appendable fails
      */
     @Override
     public void write(final int c) throws IOException {
@@ -177,8 +179,17 @@ public sealed class AppendableWriter extends Writer permits StringWriter {
     @Override
     public void write(final char[] cbuf) throws IOException, NullPointerException {
         checkNotClosed();
+        Objects.requireNonNull(cbuf);
 
-        appendable.append(CharBuffer.wrap(cbuf));
+        if (appendable instanceof StringBuilder sb) {
+            sb.append(cbuf);
+        } else if (appendable instanceof StringBuffer sb) {
+            sb.append(cbuf);
+        } else if (appendable instanceof Writer writer) {
+            writer.write(cbuf);
+        } else {
+            appendable.append(CharBuffer.wrap(cbuf));
+        }
     }
 
     /**
@@ -195,14 +206,24 @@ public sealed class AppendableWriter extends Writer permits StringWriter {
      * @param length the number of characters to write
      * @throws IOException if this writer is closed, or appending the characters to the wrapped appendable fails
      * @throws NullPointerException if {@code cbuf} is {@code null}
-     * @throws IndexOutOfBoundsException if off is negative, or length is negative,
-     *         or off+length is greater than the length of the given array
+     * @throws IndexOutOfBoundsException if {@code off} is negative, or {@code length} is negative,
+     *         or {@code off + length} is greater than the length of the given array
      */
     @Override
     public void write(final char[] cbuf, final int off, final int length) throws IOException, NullPointerException, IndexOutOfBoundsException {
         checkNotClosed();
+        Objects.requireNonNull(cbuf);
+        Objects.checkFromIndexSize(off, length, cbuf.length);
 
-        appendable.append(CharBuffer.wrap(cbuf), off, off + length);
+        if (appendable instanceof StringBuilder sb) {
+            sb.append(cbuf, off, length);
+        } else if (appendable instanceof StringBuffer sb) {
+            sb.append(cbuf, off, length);
+        } else if (appendable instanceof Writer writer) {
+            writer.write(cbuf, off, length);
+        } else {
+            appendable.append(CharBuffer.wrap(cbuf, off, length));
+        }
     }
 
     /**
@@ -237,12 +258,13 @@ public sealed class AppendableWriter extends Writer permits StringWriter {
      * @param off the offset from which to start writing characters
      * @param length the number of characters to write
      * @throws IOException if this writer is closed, or appending the characters to the wrapped appendable fails
-     * @throws IndexOutOfBoundsException if off is negative, or length is negative,
-     *         or off+length is greater than the effective sequence length (four when {@code str} is {@code null})
+     * @throws IndexOutOfBoundsException if {@code off} is negative, or {@code length} is negative,
+     *         or {@code off + length} is greater than the effective sequence length (four when {@code str} is {@code null})
      */
     @Override
     public void write(final String str, final int off, final int length) throws IOException, IndexOutOfBoundsException {
         checkNotClosed();
+        Objects.checkFromIndexSize(off, length, str == null ? 4 : str.length());
 
         appendable.append(str, off, off + length);
     }
@@ -317,6 +339,11 @@ public sealed class AppendableWriter extends Writer permits StringWriter {
                     ((AutoCloseable) appendable).close();
                 }
             } catch (final Throwable e) {
+                // Restore thread interrupt status even when flush() already threw and e is only attached as suppressed.
+                if (e instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
+
                 if (exception == null) {
                     exception = e;
                 } else if (exception != e) {

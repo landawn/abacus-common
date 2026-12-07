@@ -91,6 +91,41 @@ public class MutableDoubleType extends NumberType<MutableDouble> {
     }
 
     /**
+     * Converts an object to a new {@link MutableDouble}.
+     *
+     * @param obj the object to convert; may be {@code null}
+     * @return a new {@code MutableDouble} containing the converted value, or {@code null} if {@code obj} is {@code null},
+     *         an empty optional/nullable, a wrapper holding {@code null}, or converts to an empty string
+     * @throws NumberFormatException if the string representation of {@code obj} cannot be parsed as a {@code double}
+     */
+    @Override
+    public MutableDouble valueOf(final Object obj) throws NumberFormatException {
+        if (obj == null) {
+            return null;
+        } else if (obj instanceof MutableDouble md) {
+            return MutableDouble.of(md.value());
+        }
+
+        final Object val = Utils.unwrapValue(obj);
+
+        if (val == Utils.EMPTY_WRAPPER || val == null) {
+            return null;
+        }
+
+        final Object unwrapped = val == Utils.NOT_A_WRAPPER ? obj : val;
+
+        if (unwrapped instanceof MutableDouble md) {
+            return MutableDouble.of(md.value());
+        } else if (unwrapped instanceof Double || unwrapped instanceof Integer || unwrapped instanceof Short || unwrapped instanceof Byte) {
+            return MutableDouble.of(((Number) unwrapped).doubleValue());
+        } else if (unwrapped instanceof String str) {
+            return valueOf(str);
+        }
+
+        return super.valueOf(unwrapped);
+    }
+
+    /**
      * Retrieves a double value from the specified column in the {@link ResultSet}
      * and wraps it in a {@link MutableDouble}.
      * Returns {@code null} if the column value is SQL {@code NULL} (detected via {@link ResultSet#wasNull()}).

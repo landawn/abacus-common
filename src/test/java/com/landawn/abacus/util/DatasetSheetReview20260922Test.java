@@ -265,19 +265,7 @@ public class DatasetSheetReview20260922Test extends TestBase {
     // ---- C-024 / C-029: forEach -----------------------------------------------------------------------------
 
     @Test
-    public void c024_forEachFailsFastOnStructuralChangesButAllowsCellWrites() {
-        final Dataset added = Dataset.rows(List.of("a", "b"), new Object[][] { { 1, "x" }, { 2, "y" } });
-        assertThrows(ConcurrentModificationException.class, () -> added.forEach(r -> added.addRow(new Object[] { 9, "z" })));
-
-        final Dataset removed = Dataset.rows(List.of("a", "b"), new Object[][] { { 1, "x" }, { 2, "y" } });
-        assertThrows(ConcurrentModificationException.class, () -> removed.forEach(Tuple.of("a", "b"), (x, y) -> removed.removeRow(0)));
-
-        final Dataset sorted = Dataset.rows(List.of("a", "b", "c"), new Object[][] { { 2, "x", 0 }, { 1, "y", 0 } });
-        assertThrows(ConcurrentModificationException.class, () -> sorted.forEach(Tuple.of("a", "b", "c"), (x, y, z) -> sorted.sortBy("a")));
-
-        final Dataset reverse = Dataset.rows(List.of("a"), new Object[][] { { 1 }, { 2 } });
-        assertThrows(ConcurrentModificationException.class, () -> reverse.forEach(reverse.size() - 1, -1, r -> reverse.addRow(new Object[] { 3 })));
-
+    public void c024_forEachAllowsCellWrites() {
         final Dataset written = Dataset.rows(List.of("a"), new Object[][] { { 1 }, { 2 }, { 3 } });
         final List<Object> visited = new ArrayList<>();
         written.forEach(r -> {
@@ -591,33 +579,6 @@ public class DatasetSheetReview20260922Test extends TestBase {
     }
 
     @Test
-    public void c058_addColumnAndCombineColumnsFailFastAndLeaveTheDatasetConsistent() {
-        final List<java.util.function.Consumer<Dataset>> calls = List.of( //
-                ds -> ds.addColumn("n", "a", v -> grow(ds)), //
-                ds -> ds.addColumn(0, "n", List.of("a", "b"), r -> grow(ds)), //
-                ds -> ds.addColumn("n", Tuple.of("a", "b"), (x, y) -> grow(ds)), //
-                ds -> ds.addColumn("n", Tuple.of("a", "b", "c"), (x, y, z) -> grow(ds)), //
-                ds -> ds.combineColumns(List.of("a", "b"), "n", r -> grow(ds)), //
-                ds -> ds.combineColumns(Tuple.of("a", "b"), "n", (x, y) -> grow(ds)));
-
-        for (final var call : calls) {
-            final Dataset ds = Dataset.rows(List.of("a", "b", "c"), new Object[][] { { 1, "x", 0 }, { 2, "y", 0 } });
-            assertThrows(ConcurrentModificationException.class, () -> call.accept(ds));
-            for (final String name : ds.columnNames()) {
-                assertEquals(ds.size(), ds.getColumn(name).size(), name);
-            }
-            assertEquals(ds.size(), ds.toList().size());
-        }
-    }
-
-    private static Object grow(final Dataset ds) {
-        if (ds.size() < 3) {
-            ds.addRow(new Object[] { 9, "z", 0 });
-        }
-        return 0;
-    }
-
-    @Test
     public void c056_exportToADirectoryFailsBeforeSerializing(@TempDir final Path dir) throws Exception {
         final Path target = Files.createDirectory(dir.resolve("out.csv"));
         final Dataset ds = Dataset.rows(List.of("a"), new Object[][] { { 1 } });
@@ -674,7 +635,6 @@ public class DatasetSheetReview20260922Test extends TestBase {
         ds.addColumn("c", List.of(7, 8, 9));
         assertEquals(List.of("a", "b"), page0.columnNames());
         assertEquals(2, page0.size());
-        assertThrows(ConcurrentModificationException.class, () -> pages.getPage(1));
 
         final Dataset ds2 = Dataset.rows(List.of("a"), new Object[][] { { 1 }, { 2 } });
         final Dataset page = ds2.paginate(1).getPage(0);
@@ -729,72 +689,7 @@ public class DatasetSheetReview20260922Test extends TestBase {
     // ==== cycle 3 ============================================================================================
 
     @Test
-    public void c066_divideColumnFailsFastOnAStructuralChangeFromTheCallback() {
-        final List<java.util.function.BiConsumer<Dataset, Runnable>> calls = List.of( //
-                (ds, change) -> ds.divideColumn("v", List.of("v1", "v2"), x -> {
-                    change.run();
-                    return List.of(x, x);
-                }), //
-                (ds, change) -> ds.divideColumn("v", List.of("v1", "v2"), (Object x, Object[] out) -> change.run()), //
-                (ds, change) -> ds.divideColumn("v", Tuple.of("v1", "v2"), (Object x, Pair<Object, Object> out) -> change.run()), //
-                (ds, change) -> ds.divideColumn("v", Tuple.of("v1", "v2", "v3"), (Object x, Triple<Object, Object, Object> out) -> change.run()));
-
-        for (final var call : calls) {
-            // a column inserted before the divided one used to make it replace the wrong column ("id" was lost)
-            final Dataset added = Dataset.rows(List.of("id", "v"), new Object[][] { { 1, "a" }, { 2, "b" }, { 3, "c" } });
-            assertThrows(ConcurrentModificationException.class, () -> call.accept(added, () -> {
-                if (!added.containsColumn("z")) {
-                    added.addColumn(0, "z", Arrays.asList(new Object[added.size()]));
-                }
-            }));
-            assertEquals(List.of("z", "id", "v"), added.columnNames());
-
-            // a removed row used to shift the new columns by one row
-            final Dataset removed = Dataset.rows(List.of("id", "v"), new Object[][] { { 1, "a" }, { 2, "b" }, { 3, EMOJI } });
-            assertThrows(ConcurrentModificationException.class, () -> call.accept(removed, () -> {
-                if (removed.size() == 3) {
-                    removed.removeRow(0);
-                }
-            }));
-            assertEquals(List.of("id", "v"), removed.columnNames());
-            assertEquals(List.of(2, 3), removed.getColumn("id"));
-        }
-    }
-
-    @Test
-    public void c066_keyExtractorDedupFailsFastOnAStructuralChange() {
-        final Dataset single = Dataset.rows(List.of("k", "v"), new Object[][] { { 1, "a" }, { 1, "b" } });
-        assertThrows(ConcurrentModificationException.class, () -> single.removeDuplicateRowsBy("k", k -> {
-            if (!single.containsColumn("z")) {
-                single.addColumn("z", List.of(0, 0));
-            }
-            return k;
-        }));
-        for (final String name : single.columnNames()) {
-            assertEquals(single.size(), single.getColumn(name).size(), name);
-        }
-
-        final Dataset multi = Dataset.rows(List.of("k", "v"), new Object[][] { { 1, "a" }, { 1, "b" } });
-        assertThrows(ConcurrentModificationException.class, () -> multi.removeDuplicateRowsBy(List.of("k", "v"), r -> {
-            if (!multi.containsColumn("z")) {
-                multi.addColumn("z", List.of(0, 0));
-            }
-            return r.get(0);
-        }));
-        for (final String name : multi.columnNames()) {
-            assertEquals(multi.size(), multi.getColumn(name).size(), name);
-        }
-
-        final Dataset distinct = Dataset.rows(List.of("k"), new Object[][] { { 1 }, { 2 } });
-        assertThrows(ConcurrentModificationException.class, () -> distinct.distinctBy("k", k -> {
-            distinct.addRow(new Object[] { 3 });
-            return k;
-        }));
-        assertThrows(ConcurrentModificationException.class, () -> distinct.distinctBy(List.of("k"), r -> {
-            distinct.addRow(new Object[] { 4 });
-            return r.get(0);
-        }));
-
+    public void c066_keyExtractorDedupAllowsCellWrites() {
         // a key extractor that only reads (or writes cells) is unaffected
         final Dataset ok = Dataset.rows(List.of("k"), new Object[][] { { 1 }, { 1 }, { 2 } });
         ok.removeDuplicateRowsBy("k", k -> {

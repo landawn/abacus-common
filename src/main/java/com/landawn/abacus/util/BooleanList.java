@@ -53,7 +53,7 @@ import com.landawn.abacus.util.stream.Stream;
  *
  * <p><b>Key Features:</b>
  * <ul>
- *   <li><b>Zero-Boxing Overhead:</b> Direct boolean primitive storage without Boolean wrapper allocation</li>
+ *   <li><b>Primitive Storage:</b> Direct boolean storage; operations returning or backed by {@link java.util.Set Set}, {@link Multiset}, or {@link java.util.Collection Collection} may box values</li>
  *   <li><b>Memory Efficiency:</b> Compact boolean array storage with minimal memory overhead</li>
  *   <li><b>High Performance:</b> Optimized algorithms for boolean-specific operations</li>
  *   <li><b>Rich Boolean API:</b> Primitive search, replacement, filtering, and occurrence-count operations</li>
@@ -530,11 +530,21 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      * @throws NegativeArraySizeException if {@code length} is negative
      */
     public static BooleanList random(final int length) throws NegativeArraySizeException {
+        if (length == 0) {
+            return new BooleanList();
+        }
+
         final boolean[] a = new boolean[length];
         final ThreadLocalRandom random = ThreadLocalRandom.current();
 
-        for (int i = 0; i < length; i++) {
-            a[i] = random.nextBoolean();
+        for (int i = 0; i < length;) {
+            long bits = random.nextLong();
+            final int chunk = Math.min(length - i, 64);
+
+            for (int b = 0; b < chunk; b++) {
+                a[i++] = (bits & 1L) != 0;
+                bits >>>= 1;
+            }
         }
 
         return of(a);
@@ -696,9 +706,16 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
 
         final int numNew = c.size();
 
-        ensureCapacity(size + numNew);
+        // Same overflow report as addAll(index, ...): the int sum would wrap negative.
+        final long newSizeLong = (long) size + numNew;
 
-        N.copy(c.internalArray(), 0, elementData, size, numNew);
+        if (newSizeLong > MAX_ARRAY_SIZE) {
+            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
+        }
+
+        ensureCapacity((int) newSizeLong);
+
+        N.copy(c.elementData, 0, elementData, size, numNew);
 
         size += numNew;
 
@@ -729,18 +746,38 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
         }
 
         final int numNew = c.size();
+        final long newSizeLong = (long) size + numNew;
 
-        ensureCapacity(size + numNew);
-
-        final int numMoved = size - index;
-
-        if (numMoved > 0) {
-            N.copy(elementData, index, elementData, index + numNew, numMoved);
+        if (newSizeLong > MAX_ARRAY_SIZE) {
+            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
         }
 
-        N.copy(c.internalArray(), 0, elementData, index, numNew);
+        final int newSize = (int) newSizeLong;
+        final int numMoved = size - index;
 
-        size += numNew;
+        if (elementData.length < newSize) {
+            final boolean[] newData = new boolean[calNewCapacity(newSize, elementData.length)];
+
+            if (index > 0) {
+                N.copy(elementData, 0, newData, 0, index);
+            }
+
+            N.copy(c.elementData, 0, newData, index, numNew);
+
+            if (numMoved > 0) {
+                N.copy(elementData, index, newData, index + numNew, numMoved);
+            }
+
+            elementData = newData;
+        } else {
+            if (numMoved > 0) {
+                N.copy(elementData, index, elementData, index + numNew, numMoved);
+            }
+
+            N.copy(c.elementData, 0, elementData, index, numNew);
+        }
+
+        size = newSize;
 
         return true;
     }
@@ -784,18 +821,38 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
         }
 
         final int numNew = a.length;
+        final long newSizeLong = (long) size + numNew;
 
-        ensureCapacity(size + numNew);
-
-        final int numMoved = size - index;
-
-        if (numMoved > 0) {
-            N.copy(elementData, index, elementData, index + numNew, numMoved);
+        if (newSizeLong > MAX_ARRAY_SIZE) {
+            throw new OutOfMemoryError("Required capacity is too large: " + newSizeLong + " > " + MAX_ARRAY_SIZE);
         }
 
-        N.copy(a, 0, elementData, index, numNew);
+        final int newSize = (int) newSizeLong;
+        final int numMoved = size - index;
 
-        size += numNew;
+        if (elementData.length < newSize) {
+            final boolean[] newData = new boolean[calNewCapacity(newSize, elementData.length)];
+
+            if (index > 0) {
+                N.copy(elementData, 0, newData, 0, index);
+            }
+
+            N.copy(a, 0, newData, index, numNew);
+
+            if (numMoved > 0) {
+                N.copy(elementData, index, newData, index + numNew, numMoved);
+            }
+
+            elementData = newData;
+        } else {
+            if (numMoved > 0) {
+                N.copy(elementData, index, elementData, index + numNew, numMoved);
+            }
+
+            N.copy(a, 0, elementData, index, numNew);
+        }
+
+        size = newSize;
 
         return true;
     }
@@ -857,23 +914,24 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      *         {@code false} otherwise
      */
     public boolean removeAllOccurrences(final boolean e) {
-        int w = 0;
+        int w = indexOf(e);
 
-        for (int i = 0; i < size; i++) {
-            if (elementData[i] != e) {
-                elementData[w++] = elementData[i];
+        if (w < 0) {
+            return false;
+        }
+
+        final boolean keep = !e;
+
+        for (int i = w + 1; i < size; i++) {
+            if (elementData[i] == keep) {
+                elementData[w++] = keep;
             }
         }
 
-        final int numRemoved = size - w;
+        N.fill(elementData, w, size, false);
+        size = w;
 
-        if (numRemoved > 0) {
-            N.fill(elementData, w, size, false);
-
-            size = w;
-        }
-
-        return numRemoved > 0;
+        return true;
     }
 
     /**
@@ -1094,31 +1152,37 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      * @return the number of elements removed
      */
     private int batchRemove(final BooleanList c, final boolean complement) {
-        final boolean[] elementData = this.elementData;//NOSONAR
+        if (size == 0) {
+            return 0;
+        }
 
-        // A boolean list holds at most two distinct values, so membership in c reduces to two flags.
-        // They are computed before any element is moved, so compaction cannot change membership when
-        // c is this list or another list wrapping the same array.
-        final boolean cContainsTrue = c.contains(true);
-        final boolean cContainsFalse = c.contains(false);
-
-        int w = 0;
-
-        for (int i = 0; i < size; i++) {
-            if ((elementData[i] ? cContainsTrue : cContainsFalse) == complement) {
-                elementData[w++] = elementData[i];
+        if (this == c) {
+            if (complement) {
+                return 0;
             }
+
+            final int removed = size;
+            clear();
+            return removed;
         }
 
-        final int numRemoved = size - w;
+        // A non-empty boolean list already contains c.elementData[0], so only the opposite value needs a scan.
+        // Membership in c is resolved before any element is moved, keeping self-aliasing and shared arrays safe.
+        final boolean first = c.elementData[0];
 
-        if (numRemoved > 0) {
-            N.fill(elementData, w, size, false);
+        if (c.indexOf(!first, 1) >= 0) {
+            if (complement) {
+                return 0;
+            }
 
-            size = w;
+            final int removed = size;
+            clear();
+            return removed;
         }
 
-        return numRemoved;
+        final int oldSize = size;
+        removeAllOccurrences(complement ? !first : first);
+        return oldSize - size;
     }
 
     /**
@@ -1294,21 +1358,33 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
         }
 
         final int newSize = (int) newSizeLong;
+        final int repLen = replacement.size();
 
         if (elementData.length < newSize) {
-            // Grow with the same amortized policy ensureCapacity uses. Sizing the array to exactly
-            // newSize would make a loop of growing replaceRange calls reallocate and copy every time.
-            elementData = N.copyOf(elementData, calNewCapacity(newSize, elementData.length));
-        }
+            // Grow with the same amortized policy ensureCapacity uses, copying prefix, replacement, and tail once.
+            final boolean[] newData = new boolean[calNewCapacity(newSize, elementData.length)];
 
-        if (toIndex - fromIndex != replacement.size() && toIndex != size) {
-            N.copy(elementData, toIndex, elementData, fromIndex + replacement.size(), size - toIndex);
-        }
+            if (fromIndex > 0) {
+                N.copy(elementData, 0, newData, 0, fromIndex);
+            }
 
-        N.copy(replacement.elementData, 0, elementData, fromIndex, replacement.size());
+            N.copy(replacement.elementData, 0, newData, fromIndex, repLen);
 
-        if (newSize < size) {
-            N.fill(elementData, newSize, size, false);
+            if (toIndex < size) {
+                N.copy(elementData, toIndex, newData, fromIndex + repLen, size - toIndex);
+            }
+
+            elementData = newData;
+        } else {
+            if (toIndex - fromIndex != repLen && toIndex != size) {
+                N.copy(elementData, toIndex, elementData, fromIndex + repLen, size - toIndex);
+            }
+
+            N.copy(replacement.elementData, 0, elementData, fromIndex, repLen);
+
+            if (newSize < size) {
+                N.fill(elementData, newSize, size, false);
+            }
         }
 
         this.size = newSize;
@@ -1345,21 +1421,33 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
         }
 
         final int newSize = (int) newSizeLong;
+        final int repLen = replacement.length;
 
         if (elementData.length < newSize) {
-            // Grow with the same amortized policy ensureCapacity uses. Sizing the array to exactly
-            // newSize would make a loop of growing replaceRange calls reallocate and copy every time.
-            elementData = N.copyOf(elementData, calNewCapacity(newSize, elementData.length));
-        }
+            // Grow with the same amortized policy ensureCapacity uses, copying prefix, replacement, and tail once.
+            final boolean[] newData = new boolean[calNewCapacity(newSize, elementData.length)];
 
-        if (toIndex - fromIndex != replacement.length && toIndex != size) {
-            N.copy(elementData, toIndex, elementData, fromIndex + replacement.length, size - toIndex);
-        }
+            if (fromIndex > 0) {
+                N.copy(elementData, 0, newData, 0, fromIndex);
+            }
 
-        N.copy(replacement, 0, elementData, fromIndex, replacement.length);
+            N.copy(replacement, 0, newData, fromIndex, repLen);
 
-        if (newSize < size) {
-            N.fill(elementData, newSize, size, false);
+            if (toIndex < size) {
+                N.copy(elementData, toIndex, newData, fromIndex + repLen, size - toIndex);
+            }
+
+            elementData = newData;
+        } else {
+            if (toIndex - fromIndex != repLen && toIndex != size) {
+                N.copy(elementData, toIndex, elementData, fromIndex + repLen, size - toIndex);
+            }
+
+            N.copy(replacement, 0, elementData, fromIndex, repLen);
+
+            if (newSize < size) {
+                N.fill(elementData, newSize, size, false);
+            }
         }
 
         this.size = newSize;
@@ -1384,6 +1472,10 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     public int replaceAll(final boolean oldVal, final boolean newVal) {
         if (size() == 0) {
             return 0;
+        }
+
+        if (oldVal == newVal) {
+            return frequency(oldVal);
         }
 
         int result = 0;
@@ -1459,7 +1551,7 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     /**
      * Replaces all elements in this list with the specified value.
      *
-     * <p>This method is equivalent to {@code fill(0, size(), val)}.</p>
+     * <p>This method is equivalent to {@code fill(0, size(), value)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1576,14 +1668,14 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      */
     @Override
     public boolean containsAll(final BooleanList c) {
-        if (N.isEmpty(c)) {
+        if (N.isEmpty(c) || c == this) {
             return true;
         } else if (isEmpty()) {
             return false;
         }
 
-        // At most two distinct values: every value present in c must also be present in this list.
-        return (!c.contains(true) || contains(true)) && (!c.contains(false) || contains(false));
+        final boolean first = c.elementData[0];
+        return contains(first) && (c.indexOf(!first, 1) < 0 || contains(!first));
     }
 
     /**
@@ -1624,8 +1716,14 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
             return true;
         }
 
-        // At most two distinct values: the lists are disjoint unless one value is present in both.
-        return !(contains(true) && c.contains(true)) && !(contains(false) && c.contains(false));
+        final boolean aFirst = elementData[0];
+        final boolean bFirst = c.elementData[0];
+
+        if (aFirst == bFirst) {
+            return false;
+        }
+
+        return indexOf(bFirst, 1) < 0 && c.indexOf(aFirst, 1) < 0;
     }
 
     /**
@@ -1670,28 +1768,47 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      */
     @Override
     public BooleanList intersection(final BooleanList b) {
-        if (isEmpty()) {
+        if (isEmpty() || N.isEmpty(b)) {
             return new BooleanList();
+        } else if (b == this) {
+            return copy();
         }
 
-        if (N.isEmpty(b)) {
+        final int aTrue = frequency(true);
+        final int aFalse = size - aTrue;
+        final int bTrue = b.frequency(true);
+        final int bFalse = b.size - bTrue;
+
+        int keepFalse = Math.min(aFalse, bFalse);
+        int keepTrue = Math.min(aTrue, bTrue);
+        final int resLen = keepFalse + keepTrue;
+
+        if (resLen == 0) {
             return new BooleanList();
+        } else if (resLen == size) {
+            return copy();
+        } else if (keepFalse == 0) {
+            return repeat(true, keepTrue);
+        } else if (keepTrue == 0) {
+            return of(new boolean[keepFalse]);
         }
 
-        final int[] bOccurrences = occurrencesOf(b);
+        final boolean[] res = new boolean[resLen];
+        int w = 0;
 
-        final BooleanList c = new BooleanList(N.min(9, size(), b.size()));
-
-        for (int i = 0, len = size(); i < len; i++) {
-            final int k = elementData[i] ? 1 : 0;
-
-            if (bOccurrences[k] > 0) {
-                bOccurrences[k]--;
-                c.add(elementData[i]);
+        for (int i = 0; w < resLen; i++) {
+            if (elementData[i]) {
+                if (keepTrue > 0) {
+                    keepTrue--;
+                    res[w++] = true;
+                }
+            } else if (keepFalse > 0) {
+                keepFalse--;
+                w++;
             }
         }
 
-        return c;
+        return of(res);
     }
 
     /**
@@ -1741,29 +1858,51 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      */
     @Override
     public BooleanList difference(final BooleanList b) {
-        if (isEmpty()) {
+        if (isEmpty() || b == this) {
             return new BooleanList();
         }
 
         if (N.isEmpty(b)) {
-            return of(N.copyOfRange(elementData, 0, size()));
+            return copy();
         }
 
-        final int[] bOccurrences = occurrencesOf(b);
+        final int aTrue = frequency(true);
+        final int aFalse = size - aTrue;
+        int skipTrue = b.frequency(true);
+        int skipFalse = b.size - skipTrue;
 
-        final BooleanList c = new BooleanList(N.min(size(), N.max(9, size() - b.size())));
+        final int remFalse = Math.max(0, aFalse - skipFalse);
+        final int remTrue = Math.max(0, aTrue - skipTrue);
+        final int resLen = remFalse + remTrue;
 
-        for (int i = 0, len = size(); i < len; i++) {
-            final int k = elementData[i] ? 1 : 0;
+        if (resLen == 0) {
+            return new BooleanList();
+        } else if (resLen == size) {
+            return copy();
+        } else if (remFalse == 0) {
+            return repeat(true, remTrue);
+        } else if (remTrue == 0) {
+            return of(new boolean[remFalse]);
+        }
 
-            if (bOccurrences[k] > 0) {
-                bOccurrences[k]--;
+        final boolean[] res = new boolean[resLen];
+        int w = 0;
+
+        for (int i = 0; i < size; i++) {
+            if (elementData[i]) {
+                if (skipTrue > 0) {
+                    skipTrue--;
+                } else {
+                    res[w++] = true;
+                }
+            } else if (skipFalse > 0) {
+                skipFalse--;
             } else {
-                c.add(elementData[i]);
+                w++;
             }
         }
 
-        return c;
+        return of(res);
     }
 
     /**
@@ -1785,7 +1924,7 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
         }
 
         if (N.isEmpty(b)) {
-            return of(N.copyOfRange(elementData, 0, size()));
+            return copy();
         }
 
         return difference(of(b));
@@ -1820,6 +1959,7 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      * @param b the BooleanList to compute symmetric difference with
      * @return a new BooleanList containing the symmetric difference of the two lists.
      *         Returns a copy of this list if {@code b} is {@code null} or empty, or a copy of {@code b} if this list is empty
+     * @throws OutOfMemoryError if the resulting list length exceeds the maximum supported array size
      * @see #symmetricDifference(boolean[])
      */
     @Override
@@ -1828,35 +1968,82 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
             return this.copy();
         } else if (isEmpty()) {
             return b.copy();
+        } else if (b == this) {
+            return new BooleanList();
         }
 
-        final int[] bOccurrences = occurrencesOf(b);
-        final BooleanList c = new BooleanList(N.max(9, Math.abs(size() - b.size())));
+        final int aTrue = frequency(true);
+        final int aFalse = size - aTrue;
+        final int bTrue = b.frequency(true);
+        final int bFalse = b.size - bTrue;
+        final int resLen = checkSymmetricDifferenceLength(aFalse, aTrue, bFalse, bTrue);
 
-        for (int i = 0, len = size(); i < len; i++) {
-            final int k = elementData[i] ? 1 : 0;
-
-            if (bOccurrences[k] > 0) {
-                bOccurrences[k]--;
-            } else {
-                c.add(elementData[i]);
-            }
+        if (resLen == 0) {
+            return new BooleanList();
         }
 
-        for (int i = 0, len = b.size(); i < len; i++) {
-            final int k = b.elementData[i] ? 1 : 0;
+        final boolean[] res = new boolean[resLen];
+        int w = 0;
+        final int remAFalse = Math.max(0, aFalse - bFalse);
+        final int remATrue = Math.max(0, aTrue - bTrue);
+        int remBFalse = Math.max(0, bFalse - aFalse);
+        int remBTrue = Math.max(0, bTrue - aTrue);
 
-            if (bOccurrences[k] > 0) {
-                bOccurrences[k]--;
-                c.add(b.elementData[i]);
-            }
+        if (remAFalse > 0 && remATrue > 0) {
+            int cancelBFalse = bFalse;
+            int cancelBTrue = bTrue;
 
-            if (bOccurrences[0] == 0 && bOccurrences[1] == 0) {
-                break;
+            for (int i = 0; i < size; i++) {
+                if (elementData[i]) {
+                    if (cancelBTrue > 0) {
+                        cancelBTrue--;
+                    } else {
+                        res[w++] = true;
+                    }
+                } else if (cancelBFalse > 0) {
+                    cancelBFalse--;
+                } else {
+                    w++;
+                }
             }
+        } else if (remATrue > 0) {
+            N.fill(res, 0, remATrue, true);
+            w = remATrue;
+        } else {
+            w = remAFalse;
         }
 
-        return c;
+        if (remBFalse > 0 && remBTrue > 0) {
+            final boolean[] bData = b.elementData;
+            final int bSize = b.size;
+
+            for (int i = 0; i < bSize && (remBFalse > 0 || remBTrue > 0); i++) {
+                if (bData[i]) {
+                    if (remBTrue > 0) {
+                        remBTrue--;
+                        res[w++] = true;
+                    }
+                } else if (remBFalse > 0) {
+                    remBFalse--;
+                    w++;
+                }
+            }
+        } else if (remBTrue > 0) {
+            N.fill(res, w, resLen, true);
+        }
+
+        return of(res);
+    }
+
+    // Widen to long before adding: each term can be up to MAX_ARRAY_SIZE, so 32-bit int addition could wrap negative.
+    static int checkSymmetricDifferenceLength(final int aFalse, final int aTrue, final int bFalse, final int bTrue) {
+        final long resLen = Math.abs((long) aFalse - bFalse) + Math.abs((long) aTrue - bTrue);
+
+        if (resLen > MAX_ARRAY_SIZE) {
+            throw new OutOfMemoryError("Required capacity is too large: " + resLen + " > " + MAX_ARRAY_SIZE);
+        }
+
+        return (int) resLen;
     }
 
     /**
@@ -1871,22 +2058,23 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      * that value's <i>earliest</i> positions in the second operand and emitted in index order. This appended
      * portion is a subsequence of the second operand by value, but the complete result is not necessarily equal to
      * {@code difference(b)}
-     * followed by {@code b.difference(this)} when the second operand holds duplicates of a partially
-     * cancelled value. For example {@code BooleanList.of(true).symmetricDifference(BooleanList.of(true, false, true))}
+     * followed by {@code BooleanList.of(b).difference(this)} when the second operand holds duplicates of a partially
+     * cancelled value. For example {@code BooleanList.of(true).symmetricDifference(new boolean[] {true, false, true})}
      * returns {@code [true, false]}, whereas concatenating the two differences would give {@code [false, true]};
      * both contain the same elements.</p>
      *
      * @param b the array to compute symmetric difference with
      * @return a new BooleanList containing the symmetric difference.
      *         Returns a copy of this list if {@code b} is {@code null} or empty, or a copy of {@code b} if this list is empty
+     * @throws OutOfMemoryError if the resulting list length exceeds the maximum supported array size
      * @see #symmetricDifference(BooleanList)
      */
     @Override
     public BooleanList symmetricDifference(final boolean[] b) {
         if (N.isEmpty(b)) {
-            return of(N.copyOfRange(elementData, 0, size()));
+            return copy();
         } else if (isEmpty()) {
-            return of(N.copyOfRange(b, 0, b.length));
+            return copyOf(b);
         }
 
         return symmetricDifference(of(b));
@@ -2224,18 +2412,17 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
             return;
         }
 
-        final int[] count = new int[2];
+        int falseCount = 0;
 
         for (int i = 0; i < size; i++) {
-            count[!elementData[i] ? 0 : 1]++;
+            if (!elementData[i]) {
+                falseCount++;
+            }
         }
 
-        if (count[0] > 0) {
-            N.fill(elementData, 0, count[0], false);
-        }
-
-        if (count[1] > 0) {
-            N.fill(elementData, count[0], count[0] + count[1], true);
+        if (falseCount > 0 && falseCount < size) {
+            N.fill(elementData, 0, falseCount, false);
+            N.fill(elementData, falseCount, size, true);
         }
     }
 
@@ -2248,9 +2435,21 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
      */
     @Override
     public void reverseSort() {
-        if (size > 1) {
-            sort();
-            reverse();
+        if (size <= 1) {
+            return;
+        }
+
+        int trueCount = 0;
+
+        for (int i = 0; i < size; i++) {
+            if (elementData[i]) {
+                trueCount++;
+            }
+        }
+
+        if (trueCount > 0 && trueCount < size) {
+            N.fill(elementData, 0, trueCount, true);
+            N.fill(elementData, trueCount, size, false);
         }
     }
 
@@ -2353,7 +2552,11 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
         rangeCheck(i);
         rangeCheck(j);
 
-        set(i, set(j, elementData[i]));
+        if (i != j) {
+            final boolean tmp = elementData[i];
+            elementData[i] = elementData[j];
+            elementData[j] = tmp;
+        }
     }
 
     /**
@@ -2439,12 +2642,20 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     @Override
     public List<BooleanList> split(final int fromIndex, final int toIndex, final int chunkSize) throws IndexOutOfBoundsException, IllegalArgumentException {
         checkFromToIndex(fromIndex, toIndex);
+        N.checkArgPositive(chunkSize, cs.chunkSize);
 
-        final List<boolean[]> arrays = N.split(elementData, fromIndex, toIndex, chunkSize);
-        final List<BooleanList> result = new ArrayList<>(arrays.size());
+        final int len = toIndex - fromIndex;
 
-        for (final boolean[] array : arrays) {
-            result.add(of(array));
+        if (len == 0) {
+            return new ArrayList<>();
+        }
+
+        final List<BooleanList> result = new ArrayList<>((len - 1) / chunkSize + 1);
+
+        for (int i = fromIndex; i < toIndex;) {
+            final int end = (toIndex - i) <= chunkSize ? toIndex : i + chunkSize;
+            result.add(of(N.copyOfRange(elementData, i, end)));
+            i = end;
         }
 
         return result;
@@ -2463,7 +2674,7 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     @Override
     public BooleanList trimToSize() {
         if (elementData.length > size) {
-            elementData = N.copyOfRange(elementData, 0, size);
+            elementData = size == 0 ? N.EMPTY_BOOLEAN_ARRAY : N.copyOfRange(elementData, 0, size);
         }
 
         return this;
@@ -2551,6 +2762,27 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
         return N.copyOfRange(elementData, 0, size);
     }
 
+    @Override
+    public Set<Boolean> toSet(final int fromIndex, final int toIndex) throws IndexOutOfBoundsException {
+        checkFromToIndex(fromIndex, toIndex);
+
+        final Set<Boolean> set = N.newHashSet(Math.min(toIndex - fromIndex, 2));
+
+        if (fromIndex < toIndex) {
+            final boolean first = elementData[fromIndex];
+            set.add(first);
+
+            for (int i = fromIndex + 1; i < toIndex; i++) {
+                if (elementData[i] != first) {
+                    set.add(!first);
+                    break;
+                }
+            }
+        }
+
+        return set;
+    }
+
     /**
      * Returns a Collection containing the elements from the specified range converted to their boxed type.
      * The type of Collection returned is determined by the provided supplier function.
@@ -2604,8 +2836,31 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
 
         final Multiset<Boolean> multiset = N.requireNonNull(supplier.apply(toIndex - fromIndex), "supplier returned null");
 
-        for (int i = fromIndex; i < toIndex; i++) {
-            multiset.add(elementData[i]);
+        if (fromIndex < toIndex) {
+            int trueCount = 0;
+
+            for (int i = fromIndex; i < toIndex; i++) {
+                if (elementData[i]) {
+                    trueCount++;
+                }
+            }
+
+            final int falseCount = (toIndex - fromIndex) - trueCount;
+
+            // Emit in first-seen order so ordered backing maps (e.g. LinkedHashMap) match element-by-element insertion.
+            if (elementData[fromIndex]) {
+                multiset.add(Boolean.TRUE, trueCount);
+
+                if (falseCount > 0) {
+                    multiset.add(Boolean.FALSE, falseCount);
+                }
+            } else {
+                multiset.add(Boolean.FALSE, falseCount);
+
+                if (trueCount > 0) {
+                    multiset.add(Boolean.TRUE, trueCount);
+                }
+            }
         }
 
         return multiset;
@@ -2821,7 +3076,9 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     public boolean removeLast() throws NoSuchElementException {
         throwNoSuchElementExceptionIfEmpty();
 
-        return removeAt(size - 1);
+        final boolean oldValue = elementData[--size];
+        elementData[size] = false;
+        return oldValue;
     }
 
     /**
@@ -2878,20 +3135,6 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
     @Override
     public String toString() {
         return size == 0 ? Strings.STR_FOR_EMPTY_ARRAY : N.toString(elementData, 0, size);
-    }
-
-    /**
-     * Counts the occurrences of the two possible values in the specified list, in place of a boxed
-     * {@code Multiset<Boolean>} for the occurrence-based set operations.
-     *
-     * @param list the list whose values are counted
-     * @return a new two-element array: index {@code 0} holds the number of {@code false} values and
-     *         index {@code 1} the number of {@code true} values
-     */
-    private static int[] occurrencesOf(final BooleanList list) {
-        final int trueCount = list.frequency(true);
-
-        return new int[] { list.size() - trueCount, trueCount };
     }
 
     /**
@@ -2956,18 +3199,8 @@ public final class BooleanList extends PrimitiveList<Boolean, boolean[], Boolean
                     "Invalid serialized BooleanList: size=" + sz + ", elementData=" + (a == null ? "null" : a.getClass().getSimpleName()));
         }
 
-        elementData = array;
+        elementData = array.length == 0 ? N.EMPTY_BOOLEAN_ARRAY : array;
         size = sz;
-    }
-
-    /**
-     * {@inheritDoc}
-     *
-     * <p>Caps the expected set size at the 2 distinct values representable by this primitive type.</p>
-     */
-    @Override
-    protected <T> IntFunction<Set<T>> createSetSupplier() {
-        return size -> N.newHashSet(Math.min(size, 2));
     }
 
     /**

@@ -90,8 +90,8 @@ import java.lang.annotation.Target;
  * @Entity
  * @ReadOnlyId({"companyId", "departmentId"})
  * public class Employee {
- *     private Long companyId;     // companyId is set once, never updated.
- *     private Long departmentId;  // departmentId is set once, never updated.
+ *     private Long companyId;     // companyId is database-generated; excluded from INSERT and UPDATE.
+ *     private Long departmentId;  // departmentId is database-generated; excluded from INSERT and UPDATE.
  *     private Long employeeNum;
  * }
  * }</pre>

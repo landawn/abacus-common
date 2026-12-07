@@ -148,7 +148,8 @@ public abstract class AbstractDateType<T extends Date> extends AbstractType<T> {
      *   <li>Default - uses the standard date format</li>
      * </ul>
      * <p>
-     * String quotation is applied based on configuration unless using {@code LONG} format.
+     * String quotation is applied based on configuration unless using {@code LONG} format. A quoted value is formatted
+     * before anything is written, so a value the format cannot represent throws without leaving a quotation mark behind.
      * </p>
      * <p>
      * This method is specifically designed for JSON/XML serialization: it writes the serialized form of {@code x} to the
@@ -164,11 +165,11 @@ public abstract class AbstractDateType<T extends Date> extends AbstractType<T> {
      * @param x the {@code Date} value to write
      * @param config the serialization configuration, may be {@code null}
      * @throws NullPointerException if {@code writer} is null when writing the null literal, a quotation mark or the LONG representation
-     * @throws IOException if directly writing the null literal, a quotation mark or the LONG representation fails
+     * @throws IOException if directly writing the null literal, a quotation mark, the quoted text or the LONG representation fails
      * @throws IllegalArgumentException if {@code writer} is null when formatting a non-null value without quotation, or the instant lies outside
      *         Common Era years 0001 through 9999 and a text format is in effect (the default
      *         or an {@code ISO_8601_*} format); {@link DateTimeFormat#LONG} writes any instant
-     * @throws UncheckedIOException if writing a non-null value through {@code Dates.formatTo} fails
+     * @throws UncheckedIOException if writing an unquoted non-null value through {@code Dates.formatTo} fails
      */
     @SuppressWarnings("null")
     @Override
@@ -180,10 +181,34 @@ public abstract class AbstractDateType<T extends Date> extends AbstractType<T> {
             final boolean isQuote = (config != null) && (config.getStringQuotation() != 0) && (config.getDateTimeFormat() != DateTimeFormat.LONG);
 
             if (isQuote) {
-                writer.write(config.getStringQuotation());
-            }
+                // Format before writing the opening quotation, as InstantType.serializeTo does: a value the text format
+                // cannot represent (e.g. a year outside 0001-9999) threw only after the quote was written, leaving an
+                // unmatched quote in the writer. The text is the same Dates.format/formatTo produce for the same arguments.
+                final String text;
 
-            if ((config == null) || (config.getDateTimeFormat() == null)) {
+                if (config.getDateTimeFormat() == null) {
+                    text = Dates.format(x);
+                } else {
+                    switch (config.getDateTimeFormat()) {
+                        case ISO_8601_DATE_TIME:
+                            text = Dates.format(x, Dates.ISO_8601_DATE_TIME_FORMAT, null);
+
+                            break;
+
+                        case ISO_8601_TIMESTAMP:
+                            text = Dates.format(x, Dates.ISO_8601_TIMESTAMP_FORMAT, null);
+
+                            break;
+
+                        default:
+                            throw new RuntimeException("Unsupported DateTimeFormat: " + config.getDateTimeFormat());
+                    }
+                }
+
+                writer.write(config.getStringQuotation());
+                writer.write(text);
+                writer.write(config.getStringQuotation());
+            } else if ((config == null) || (config.getDateTimeFormat() == null)) {
                 Dates.formatTo(x, writer);
             } else {
                 switch (config.getDateTimeFormat()) {
@@ -205,10 +230,6 @@ public abstract class AbstractDateType<T extends Date> extends AbstractType<T> {
                     default:
                         throw new RuntimeException("Unsupported DateTimeFormat: " + config.getDateTimeFormat());
                 }
-            }
-
-            if (isQuote) {
-                writer.write(config.getStringQuotation());
             }
         }
     }

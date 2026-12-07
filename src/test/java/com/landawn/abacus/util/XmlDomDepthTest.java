@@ -14,6 +14,28 @@ import com.landawn.abacus.TestBase;
 @org.junit.jupiter.api.Tag("unit")
 public class XmlDomDepthTest extends TestBase {
     @Test
+    void nameSearchStaysWithinAWideSubtreeAndKeepsPreorder() {
+        final var document = XmlUtil.createDOMParser().newDocument();
+        final var root = document.createElement("root");
+        document.appendChild(root);
+        final var branch = document.createElement("goal");
+        root.appendChild(branch);
+        root.appendChild(document.createElement("goal"));
+        final var nested = document.createElement("goal");
+        branch.appendChild(nested);
+        final var leaf = document.createElement("goal");
+        nested.appendChild(leaf);
+        for (int i = 0; i < 4096; i++) {
+            branch.appendChild(document.createElement("other"));
+        }
+        final var last = document.createElement("goal");
+        branch.appendChild(last);
+
+        assertEquals(List.of(branch, nested, leaf, last), XmlUtil.getNodesByName(branch, "goal"));
+        assertEquals(List.of(), XmlUtil.getNodesByName(branch, null));
+    }
+
+    @Test
     void allThreeHelpersHandleDeepFiniteDocuments() {
         final var document = XmlUtil.createDOMParser().newDocument();
         final var root = document.createElement("root");

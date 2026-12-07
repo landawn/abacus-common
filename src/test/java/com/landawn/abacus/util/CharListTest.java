@@ -2446,4 +2446,304 @@ public class CharListTest extends CharListTestSupport {
         list.replaceRange(0, 3, new char[] { 'z' });
         assertArrayEquals(new char[] { 'z', 'd' }, list.toArray());
     }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testRemoveLastClearsBackingSlot() {
+        final CharList list = CharList.of('a', 'b', 'c');
+        assertEquals('c', list.removeLast());
+        assertEquals(2, list.size());
+        assertEquals('\0', list.internalArray()[2]);
+        assertEquals('b', list.removeLast());
+        assertEquals('a', list.removeLast());
+        assertTrue(list.isEmpty());
+        assertThrows(NoSuchElementException.class, list::removeLast);
+    }
+
+    @Test
+    public void testSwapAdjacentAndNegativeIndices() {
+        final CharList list = CharList.of('a', 'b', 'c', 'd');
+        list.swap(1, 2);
+        assertArrayEquals(new char[] { 'a', 'c', 'b', 'd' }, list.toArray());
+        list.swap(2, 2);
+        assertArrayEquals(new char[] { 'a', 'c', 'b', 'd' }, list.toArray());
+        assertThrows(IndexOutOfBoundsException.class, () -> list.swap(-1, 0));
+        assertThrows(IndexOutOfBoundsException.class, () -> list.swap(0, -1));
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testRandomZeroAndTrimAndDeserializeReuseEmptyArray() throws Exception {
+        final CharList randomEmpty = CharList.random(0);
+        assertTrue(randomEmpty.isEmpty());
+        org.junit.jupiter.api.Assertions.assertSame(N.EMPTY_CHAR_ARRAY, randomEmpty.internalArray());
+        assertNotSame(randomEmpty, CharList.random(0));
+        assertThrows(NegativeArraySizeException.class, () -> CharList.random(-1));
+        assertEquals(5, CharList.random(5).size());
+
+        final CharList trimmedEmpty = new CharList(8);
+        org.junit.jupiter.api.Assertions.assertSame(trimmedEmpty, trimmedEmpty.trimToSize());
+        assertTrue(trimmedEmpty.isEmpty());
+        org.junit.jupiter.api.Assertions.assertSame(N.EMPTY_CHAR_ARRAY, trimmedEmpty.internalArray());
+
+        // Still usable after trimming to the shared empty array, which must stay untouched.
+        trimmedEmpty.add('x');
+        assertArrayEquals(new char[] { 'x' }, trimmedEmpty.toArray());
+        assertEquals(0, N.EMPTY_CHAR_ARRAY.length);
+
+        final CharList nonEmpty = new CharList(16);
+        nonEmpty.add('a');
+        nonEmpty.add('b');
+        nonEmpty.trimToSize();
+        assertEquals(2, nonEmpty.internalArray().length);
+        assertArrayEquals(new char[] { 'a', 'b' }, nonEmpty.toArray());
+
+        final java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+        try (java.io.ObjectOutputStream oos = new java.io.ObjectOutputStream(bos)) {
+            // Trimmed first so the serialized backing array itself has length 0.
+            oos.writeObject(new CharList(8).trimToSize());
+            oos.writeObject(CharList.of('p', 'q'));
+        }
+        try (java.io.ObjectInputStream ois = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(bos.toByteArray()))) {
+            final CharList restoredEmpty = (CharList) ois.readObject();
+            assertTrue(restoredEmpty.isEmpty());
+            org.junit.jupiter.api.Assertions.assertSame(N.EMPTY_CHAR_ARRAY, restoredEmpty.internalArray());
+
+            final CharList restored = (CharList) ois.readObject();
+            assertArrayEquals(new char[] { 'p', 'q' }, restored.toArray());
+        }
+    }
+
+    @Test
+    public void testReplaceAllSameValueCountOnly() {
+        final CharList list = CharList.of('a', 'b', 'b', 'c', 'b');
+        assertEquals(3, list.replaceAll('b', 'b'));
+        assertEquals(0, list.replaceAll('z', 'z'));
+        assertArrayEquals(new char[] { 'a', 'b', 'b', 'c', 'b' }, list.toArray());
+
+        assertEquals(3, list.replaceAll('b', 'y'));
+        assertArrayEquals(new char[] { 'a', 'y', 'y', 'c', 'y' }, list.toArray());
+        assertEquals(0, new CharList().replaceAll('a', 'a'));
+    }
+
+    @Test
+    public void testRemoveAllOccurrences_EarlyExitEdgeCases() {
+        final CharList absent = CharList.of('a', 'a', 'a');
+        assertFalse(absent.removeAllOccurrences('b'));
+        assertArrayEquals(new char[] { 'a', 'a', 'a' }, absent.toArray());
+
+        final CharList prefixKept = CharList.of('a', 'a', 'b', 'c', 'b');
+        assertTrue(prefixKept.removeAllOccurrences('b'));
+        assertArrayEquals(new char[] { 'a', 'a', 'c' }, prefixKept.toArray());
+
+        final CharList allRemoved = CharList.of('b', 'b');
+        assertTrue(allRemoved.removeAllOccurrences('b'));
+        assertTrue(allRemoved.isEmpty());
+
+        assertFalse(new CharList().removeAllOccurrences('b'));
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testRandomRangeAndCandidatesZeroLength() {
+        final CharList rangeEmpty = CharList.random('a', 'z', 0);
+        assertTrue(rangeEmpty.isEmpty());
+        org.junit.jupiter.api.Assertions.assertSame(N.EMPTY_CHAR_ARRAY, rangeEmpty.internalArray());
+        assertThrows(IllegalArgumentException.class, () -> CharList.random('z', 'a', 0));
+        assertThrows(NegativeArraySizeException.class, () -> CharList.random('a', 'z', -1));
+        assertEquals(4, CharList.random('a', 'z', 4).size());
+
+        final CharList candidatesEmpty = CharList.random(new char[] { 'p', 'q' }, 0);
+        assertTrue(candidatesEmpty.isEmpty());
+        org.junit.jupiter.api.Assertions.assertSame(N.EMPTY_CHAR_ARRAY, candidatesEmpty.internalArray());
+        assertTrue(CharList.random(new char[] { 'p' }, 0).isEmpty());
+        assertThrows(IllegalArgumentException.class, () -> CharList.random(new char[0], 0));
+        assertThrows(IllegalArgumentException.class, () -> CharList.random((char[]) null, 0));
+        assertThrows(NegativeArraySizeException.class, () -> CharList.random(new char[] { 'p', 'q' }, -1));
+        assertThrows(NegativeArraySizeException.class, () -> CharList.random(new char[] { 'p' }, -1));
+        assertEquals(3, CharList.random(new char[] { 'p', 'q' }, 3).size());
+    }
+
+    @Test
+    public void testRemoveAllAndRetainAll_EmptyReceiverOrArgumentEarlyExit() {
+        // Empty receiver with a non-empty argument: batchRemove returns 0 before looking at the argument.
+        final CharList empty = new CharList();
+        assertFalse(empty.removeAll(CharList.of('a', 'b')));
+        assertFalse(empty.retainAll(CharList.of('a', 'b')));
+        assertFalse(empty.removeAll(new char[] { 'a', 'b' }));
+        assertFalse(empty.retainAll(new char[] { 'a', 'b' }));
+        assertFalse(empty.removeAll(empty));
+        assertFalse(empty.retainAll(empty));
+        assertFalse(empty.removeAll((CharList) null));
+        assertFalse(empty.retainAll((CharList) null));
+        assertFalse(empty.removeAll((char[]) null));
+        assertFalse(empty.retainAll((char[]) null));
+        assertTrue(empty.isEmpty());
+        empty.add('a');
+        assertArrayEquals(new char[] { 'a' }, empty.toArray());
+
+        // Empty or null argument: removeAll leaves the list unchanged; retainAll removes every element.
+        final CharList list = CharList.of('a', 'b', 'b');
+        assertFalse(list.removeAll(new CharList()));
+        assertFalse(list.removeAll((CharList) null));
+        assertFalse(list.removeAll(new char[0]));
+        assertFalse(list.removeAll((char[]) null));
+        assertArrayEquals(new char[] { 'a', 'b', 'b' }, list.toArray());
+
+        assertTrue(list.retainAll(new CharList()));
+        assertTrue(list.isEmpty());
+        assertFalse(list.retainAll(new CharList()));
+
+        assertTrue(CharList.of('a', 'b').retainAll((CharList) null));
+        assertTrue(CharList.of('a', 'b').retainAll(new char[0]));
+        assertTrue(CharList.of('a', 'b').retainAll((char[]) null));
+
+        final CharList cleared = CharList.of('a', 'b');
+        assertTrue(cleared.retainAll(new char[0]));
+        assertEquals(0, cleared.size());
+        cleared.add('b');
+        assertArrayEquals(new char[] { 'b' }, cleared.toArray());
+    }
+
+    @Test
+    public void testSelfReferenceAndIntKeySetMediumPaths() {
+        final CharList self = CharList.of('a', '\u4e00', '\u03b1', 'a');
+        assertTrue(self.containsAll(self));
+        assertFalse(self.disjoint(self));
+        assertFalse(self.retainAll(self));
+        assertArrayEquals(new char[] { 'a', '\u4e00', '\u03b1', 'a' }, self.toArray());
+        assertTrue(self.removeAll(self));
+        assertTrue(self.isEmpty());
+        assertFalse(self.removeAll(self));
+        assertTrue(self.disjoint(self));
+        assertTrue(self.containsAll(self));
+
+        // Exercise medium-size unboxed N.IntKeySet path: 4 <= smaller <= 64 and 9 < larger <= 256 with non-ASCII chars.
+        final CharList larger = new CharList(24);
+        for (int i = 0; i < 20; i++) {
+            larger.add((char) ('\u4e00' + i));
+        }
+        final CharList subset = CharList.of('\u4e02', '\u4e05', '\u4e0a', '\u4e10', '\u4e13');
+        final CharList nonSubset = CharList.of('\u4e02', '\u4e05', '\u4e0a', '\u9fff');
+        final CharList disjointMedium = CharList.of('\u5001', '\u5002', '\u5003', '\u5004', '\u5005');
+
+        assertTrue(larger.containsAll(subset));
+        assertFalse(larger.containsAll(nonSubset));
+        assertFalse(larger.disjoint(subset));
+        assertFalse(subset.disjoint(larger));
+        assertTrue(larger.disjoint(disjointMedium));
+        assertTrue(disjointMedium.disjoint(larger));
+
+        final CharList toRemove = larger.copy();
+        assertTrue(toRemove.removeAll(subset));
+        assertEquals(15, toRemove.size());
+        assertTrue(toRemove.disjoint(subset));
+
+        final CharList toRetain = larger.copy();
+        assertTrue(toRetain.retainAll(subset));
+        assertArrayEquals(subset.toArray(), toRetain.toArray());
+    }
+
+    @Test
+    public void testToSetBitsetAndToMultisetCountTable() {
+        final CharList small = CharList.of('z', '\u4e2d', 'a', '\u4e2d', 'z');
+        assertEquals(java.util.Set.of('z', '\u4e2d', 'a'), small.toSet(0, small.size()));
+
+        final CharList largeForSet = new CharList(160);
+        largeForSet.add('\uffff');
+        for (int i = 0; i < 150; i++) {
+            largeForSet.add((char) ('\u0391' + (i % 7)));
+        }
+        largeForSet.add('\u0000');
+        final java.util.Set<Character> subSet = largeForSet.toSet(1, 151);
+        assertEquals(7, subSet.size());
+        assertFalse(subSet.contains('\uffff'));
+        assertFalse(subSet.contains('\u0000'));
+        for (int i = 0; i < 7; i++) {
+            assertTrue(subSet.contains((char) ('\u0391' + i)));
+        }
+
+        final char[] allChars = new char[65536];
+        for (int i = 0; i < 65536; i++) {
+            allChars[i] = (char) i;
+        }
+        final CharList fullDomain = new CharList(65540);
+        fullDomain.addAll(allChars);
+        fullDomain.add('A');
+        fullDomain.add('\uffff');
+        assertEquals(65536, fullDomain.toSet(0, fullDomain.size()).size());
+
+        // toMultiset: len > 1024 subrange preserving first-seen distinct order
+        final CharList msSource = new CharList(1100);
+        msSource.add('\u9999');
+        for (int i = 0; i < 1050; i++) {
+            final int mod = i % 3;
+            msSource.add(mod == 0 ? '\u4e2d' : (mod == 1 ? 'a' : '\uffff'));
+        }
+        msSource.add('\u0000');
+        msSource.add('\u8888');
+
+        final Multiset<Character> ms = msSource.toMultiset(1, 1052, cap -> new Multiset<>(new java.util.LinkedHashMap<>(cap)));
+        assertEquals(List.of('\u4e2d', 'a', '\uffff', '\u0000'), new ArrayList<>(ms.elementSet()));
+        assertEquals(350, ms.getCount('\u4e2d'));
+        assertEquals(350, ms.getCount('a'));
+        assertEquals(350, ms.getCount('\uffff'));
+        assertEquals(1, ms.getCount('\u0000'));
+        assertEquals(0, ms.getCount('\u9999'));
+        assertEquals(0, ms.getCount('\u8888'));
+    }
+
+    @Test
+    public void testToMultisetWithSuppliedIdentityMultisetAddsEveryElementPastTheBatchThreshold() {
+        // 777 is outside the box cache, so every element boxes to a distinct instance: an identity-keyed multiset holds one
+        // key per element whatever the length (it used to collapse into one key past 1,024 elements).
+        for (final int n : new int[] { 1024, 1025, 5000 }) {
+            final char[] a = new char[n];
+            java.util.Arrays.fill(a, (char) 777);
+            final com.landawn.abacus.util.Multiset<Character> ms = CharList.of(a)
+                    .toMultiset(len -> new com.landawn.abacus.util.Multiset<>(java.util.IdentityHashMap.class));
+            assertEquals(n, ms.countOfDistinctElements(), "n=" + n);
+            assertEquals(n, ms.size(), "n=" + n);
+        }
+
+        // The default multiset still groups by value.
+        final char[] a = new char[5000];
+        java.util.Arrays.fill(a, (char) 777);
+        assertEquals(1, CharList.of(a).toMultiset().countOfDistinctElements());
+        assertEquals(5000, CharList.of(a).toMultiset().count(Character.valueOf((char) 777)));
+    }
+
+    // Review 2026-11-28: toMultiset() and toMultiset(int, int) pass one shared default supplier, which the 3-arg overload
+    // recognises, so the batched-count path is reachable (a fresh lambda per call never matched IntFunctions.ofMultiset()).
+    @Test
+    public void testToMultisetDefaultSupplierIsSharedAndBatchedCountsMatchPerElementAdds() {
+        final CharList list = new CharList();
+        org.junit.jupiter.api.Assertions.assertTrue(CharList.isDefaultMultisetSupplier(list.createMultisetSupplier()));
+        org.junit.jupiter.api.Assertions.assertTrue(CharList.isDefaultMultisetSupplier(IntFunctions.ofMultiset()));
+        org.junit.jupiter.api.Assertions.assertFalse(CharList.isDefaultMultisetSupplier(size -> N.newMultiset(Math.min(size, 65536))));
+        org.junit.jupiter.api.Assertions.assertSame(list.createMultisetSupplier(), list.createMultisetSupplier());
+        org.junit.jupiter.api.Assertions.assertSame(list.createMultisetSupplier(), new CharList().createMultisetSupplier());
+
+        final java.util.Random random = new java.util.Random(20261128);
+        final char[] a = new char[6000];
+        for (int i = 0; i < a.length; i++) {
+            a[i] = (char) (i % 7 == 0 ? Character.MAX_VALUE - random.nextInt(3) : 'A' + random.nextInt(600));
+        }
+        a[0] = Character.MIN_VALUE;
+        a[a.length - 1] = '\uD800';
+        final CharList big = CharList.of(a);
+
+        for (final int[] range : new int[][] { { 0, a.length }, { 37, a.length - 11 }, { 100, 1125 }, { 100, 1124 } }) {
+            // Same capacity as the default supplier (HashMap-backed iteration order depends on it), but a different
+            // supplier instance, so this one takes the per-element path.
+            final Multiset<Character> perElement = big.toMultiset(range[0], range[1], size -> N.newMultiset(Math.min(size, 65536)));
+            final Multiset<Character> batched = range[0] == 0 && range[1] == a.length ? big.toMultiset() : big.toMultiset(range[0], range[1]);
+            final Multiset<Character> ofMultiset = big.toMultiset(range[0], range[1], IntFunctions.ofMultiset());
+
+            assertEquals(perElement, batched, java.util.Arrays.toString(range));
+            assertEquals(perElement, ofMultiset, java.util.Arrays.toString(range));
+            assertEquals(new java.util.ArrayList<>(perElement.elementSet()), new java.util.ArrayList<>(batched.elementSet()), "iteration order");
+            assertEquals(range[1] - range[0], batched.sumOfOccurrences());
+        }
+    }
 }

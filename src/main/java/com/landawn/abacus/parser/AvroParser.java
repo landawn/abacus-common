@@ -31,8 +31,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.apache.avro.Schema;
 import org.apache.avro.Schema.Field;
@@ -113,9 +111,10 @@ import com.landawn.abacus.util.cs;
  * value as an array of its component type, converting each item like a collection element (a null item leaves the default,
  * such as {@code 0}, in a primitive array; an Avro {@code bytes} item read into a primitive numeric
  * or wrapper component such as {@code int[]} or {@code Long[]} fails with {@code NumberFormatException}).
- * Bean properties and map keys that are not fields of the record schema are
- * rejected by default, including null-valued properties and keys; {@link AvroSerConfig#setIgnoreUnknownFields(boolean) setIgnoreUnknownFields(true)}
- * explicitly enables projection that discards those fields, including in nested records. A map key names its field by
+ * Bean properties and map keys that are not fields of the record schema (as well as excess positional elements when
+ * serializing a {@code Collection} onto a record schema) are rejected by default, including null-valued properties and
+ * keys; {@link AvroSerConfig#setIgnoreUnknownFields(boolean) setIgnoreUnknownFields(true)} explicitly enables
+ * projection that discards those unknown fields and excess positional elements, including in nested records. A map key names its field by
  * its {@code toString()} text, as Avro's own map writer writes map keys, so an Avro {@code Utf8} key or an enum constant
  * can name a field; when several keys have the same text, the value of the last one iterated is written. An enum map
  * key is thus matched by {@code toString()} while an enum value written to an {@code enum} field is converted by
@@ -158,6 +157,15 @@ import com.landawn.abacus.util.cs;
 public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserConfig> {
 
     private static final Object AVRO_CLASS_TRUST_LOCK = new Object();
+
+    // Record/enum/fixed classes referenced by each SpecificRecord class's reader schema, collected on first use by
+    // trustSpecificSchemaTypes. Values use JDK-only types and WeakReference so entries never pin classes or loaders.
+    private static final ClassValue<java.util.concurrent.atomic.AtomicReference<List<java.lang.ref.WeakReference<Class<?>>>>> SPECIFIC_SCHEMA_TYPES = new ClassValue<>() {
+        @Override
+        protected java.util.concurrent.atomic.AtomicReference<List<java.lang.ref.WeakReference<Class<?>>>> computeValue(final Class<?> type) {
+            return new java.util.concurrent.atomic.AtomicReference<>();
+        }
+    };
 
     /**
      * Constructs a new AvroParser instance.
@@ -256,20 +264,16 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
         validateSerialization(obj, config);
         N.checkArgNotNull(output, cs.output);
 
-        OutputStream os = null;
-
         try {
             createNewFileIfNotExists(output);
 
-            os = IOUtil.newFileOutputStream(output);
+            try (OutputStream os = IOUtil.newFileOutputStream(output)) {
+                serializeValidated(obj, config, os);
 
-            serialize(obj, config, os);
-
-            os.flush();
+                os.flush();
+            }
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
-        } finally {
-            IOUtil.close(os);
         }
     }
 
@@ -326,7 +330,20 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
             throws IllegalArgumentException, UncheckedIOException, ArithmeticException, NumberFormatException {
         validateSerialization(obj, config);
 
+        serializeValidated(obj, config, output);
+    }
+
+    @SuppressFBWarnings
+    private void serializeValidated(final Object obj, final AvroSerConfig config, final OutputStream output)
+            throws IllegalArgumentException, UncheckedIOException, ArithmeticException, NumberFormatException {
         if (obj == null) {
+            if (output != null) {
+                try {
+                    output.flush();
+                } catch (final IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            }
             return;
         }
 
@@ -343,7 +360,7 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
             } catch (final IOException e) {
                 throw new UncheckedIOException(e);
             }
-        } else if (type.isCollection() && !hasArraySchema(config) && ((Collection<Object>) obj).size() > 0
+        } else if (type.isCollection() && !hasArraySchema(config) && !((Collection<Object>) obj).isEmpty()
                 && ((Collection<Object>) obj).iterator().next() instanceof SpecificRecord) {
             final Collection<SpecificRecord> c = (Collection<SpecificRecord>) obj;
             final SpecificRecord specificRecord = c.iterator().next();
@@ -484,6 +501,16 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
                     }
                     return result;
                 }
+                // Object arrays (String[], bean arrays, Object[][] ...) are converted element by element here instead
+                // of through the reflective Array.get loop below, which previously handled every array and is now left
+                // for primitive arrays only. The resulting collection is the same; only the per-element access differs.
+                if (value instanceof Object[] objArray) {
+                    final Collection<Object> result = new ArrayList<>(objArray.length);
+                    for (final Object element : objArray) {
+                        result.add(toAvroDatum(element, schema.getElementType(), ignoreUnknownFields));
+                    }
+                    return result;
+                }
                 if (value.getClass().isArray()) {
                     // GenericDatumWriter requires a Collection for an array schema, so a String[]/int[] (any object or
                     // primitive array, byte[] included) bean property or map value failed the write with a ClassCastException.
@@ -620,7 +647,7 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
                     throw new IllegalArgumentException("Unknown source field '" + name + "' for Avro record " + schema.getFullName());
                 }
                 if (field != null) {
-                    localRecord.put(name, toAvroDatum(entry.getValue(), field.schema(), ignoreUnknownFields));
+                    localRecord.put(field.pos(), toAvroDatum(entry.getValue(), field.schema(), ignoreUnknownFields));
                 }
             }
 
@@ -628,11 +655,19 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
         } else if (type.isCollection()) {
             final Collection<Object> c = (Collection<Object>) obj;
             final Record localRecord = new Record(schema);
+            final List<Field> fields = schema.getFields();
 
             int index = 0;
             for (final Object e : c) {
+                if (index >= fields.size()) {
+                    if (!ignoreUnknownFields) {
+                        throw new IllegalArgumentException(
+                                "Collection size " + c.size() + " exceeds Avro record field count " + fields.size() + " for " + schema.getFullName());
+                    }
+                    break;
+                }
                 // Positional fields can themselves contain named records, so they must retain the projection policy.
-                localRecord.put(index, toAvroDatum(e, schema.getFields().get(index).schema(), ignoreUnknownFields));
+                localRecord.put(index, toAvroDatum(e, fields.get(index).schema(), ignoreUnknownFields));
                 index++;
             }
 
@@ -657,7 +692,7 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
      * String base64Data = parser.serialize(original, serConfig);
      * AvroDeserConfig config = AvroDeserConfig.create()
      *     .setSchema(User.getClassSchema());
-     * User user = parser.deserialize(base64Data, config, User.class);
+     * User user = parser.deserialize(base64Data, config, Type.of(User.class));
      * }</pre>
      *
      * @param <T> the target type
@@ -666,11 +701,14 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
      *        the default value of the target type
      * @param config the deserialization configuration to use (may be {@code null} for default behavior)
      * @param targetType the type of the object to create (must not be {@code null})
-     * @return the deserialized object instance, or the default value of {@code targetType} ({@code null} for
-     *         beans, maps and collections) if {@code source} is empty
+     * @return the deserialized object instance, the default value of {@code targetType} ({@code null} for
+     *         beans, maps and collections) if {@code source} is empty, or {@code null} for an empty Avro container
+     *         on single-datum or root {@code array}-schema targets (or for a {@code null} datum)
      * @throws IllegalArgumentException if {@code source} or {@code targetType} is {@code null}; if {@code source} is not valid Base64;
      *         or, for nonempty input, a required schema is absent or the target is neither a supported record, bean, map nor collection
-     * @throws UncheckedIOException if the nonempty Base64-decoded bytes have an invalid or truncated Avro container header or record
+     * @throws UncheckedIOException if the nonempty Base64-decoded bytes have an invalid Avro container header or a truncated
+     *         container encountered while reading (single-record targets and root {@code array}-schema reads validate through the
+     *         first datum and do not inspect unread trailing blocks; record-stream collection targets validate the entire container)
      * @throws ParsingException if a schema field has no matching bean property and
      *         {@code ignoreUnmatchedProperty} is disabled
      * @throws ArithmeticException if a decoded integral value does not fit the numeric type of its target element, property or map entry
@@ -714,11 +752,14 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
      *        the default value of the target class
      * @param config the deserialization configuration to use (may be {@code null} for default behavior)
      * @param targetClass the class of the object to create (must not be {@code null})
-     * @return the deserialized object instance, or the default value of {@code targetClass} ({@code null} for
-     *         beans, maps and collections) if {@code source} is empty
+     * @return the deserialized object instance, the default value of {@code targetClass} ({@code null} for
+     *         beans, maps and collections) if {@code source} is empty, or {@code null} for an empty Avro container
+     *         on single-datum or root {@code array}-schema targets (or for a {@code null} datum)
      * @throws IllegalArgumentException if {@code source} or {@code targetClass} is {@code null}; if {@code source} is not valid Base64;
      *         or, for nonempty input, a required schema is absent or the target is neither a supported record, bean, map nor collection
-     * @throws UncheckedIOException if the nonempty Base64-decoded bytes have an invalid or truncated Avro container header or record
+     * @throws UncheckedIOException if the nonempty Base64-decoded bytes have an invalid Avro container header or a truncated
+     *         container encountered while reading (single-record targets and root {@code array}-schema reads validate through the
+     *         first datum and do not inspect unread trailing blocks; record-stream collection targets validate the entire container)
      * @throws ParsingException if a schema field has no matching bean property and
      *         {@code ignoreUnmatchedProperty} is disabled
      * @throws ArithmeticException if a decoded integral value does not fit the numeric type of its target element, property or map entry
@@ -746,18 +787,21 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
      * <pre>{@code
      * File avroFile = new File("users.avro");
      * AvroDeserConfig config = AvroDeserConfig.create().setElementType(User.class);
-     * List<User> users = parser.deserialize(avroFile, config, List.class);
+     * List<User> users = parser.deserialize(avroFile, config, Type.of("List<User>"));
      * }</pre>
      *
      * @param <T> the target type
      * @param source the source file to read from (must not be {@code null} and must exist)
      * @param config the deserialization configuration to use (may be {@code null} for default behavior)
      * @param targetType the type of the object to create (must not be {@code null})
-     * @return the deserialized object instance
+     * @return the deserialized object instance, or {@code null} for an empty Avro container on single-datum or root
+     *         {@code array}-schema targets (or for a {@code null} datum)
      * @throws IllegalArgumentException if {@code source} or {@code targetType} is {@code null}, or {@code source} is a directory;
      *         or a required schema is absent or the target is neither a supported record, bean, map nor collection
-     * @throws UncheckedIOException if opening, reading or closing {@code source} fails, including a missing file or invalid or truncated
-     *         Avro container data
+     * @throws UncheckedIOException if opening, reading or closing {@code source} fails, including a missing file, invalid Avro
+     *         container data, or a truncated container encountered while reading (single-record targets and root {@code array}-schema
+     *         reads validate through the first datum and do not inspect unread trailing blocks; record-stream collection targets
+     *         validate the entire container)
      * @throws ParsingException if a schema field has no matching bean property and
      *         {@code ignoreUnmatchedProperty} is disabled
      * @throws ArithmeticException if a decoded integral value does not fit the numeric type of its target element, property or map entry
@@ -769,14 +813,10 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
         N.checkArgument(!source.isDirectory(), "source must not be a directory: %s", source);
         N.checkArgNotNull(targetType, cs.targetType);
 
-        InputStream is = null;
-
-        try {
-            is = IOUtil.newFileInputStream(source);
-
+        try (InputStream is = IOUtil.newFileInputStream(source)) {
             return deserialize(is, config, targetType);
-        } finally {
-            IOUtil.close(is);
+        } catch (final IOException e) {
+            throw new UncheckedIOException(e);
         }
     }
 
@@ -797,11 +837,14 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
      * @param source the source file to read from (must not be {@code null} and must exist)
      * @param config the deserialization configuration to use (may be {@code null} for default behavior)
      * @param targetClass the class of the object to create (must not be {@code null})
-     * @return the deserialized object instance
+     * @return the deserialized object instance, or {@code null} for an empty Avro container on single-datum or root
+     *         {@code array}-schema targets (or for a {@code null} datum)
      * @throws IllegalArgumentException if {@code source} or {@code targetClass} is {@code null}, or {@code source} is a directory;
      *         or a required schema is absent or the target is neither a supported record, bean, map nor collection
-     * @throws UncheckedIOException if opening, reading or closing {@code source} fails, including a missing file or invalid or truncated
-     *         Avro container data
+     * @throws UncheckedIOException if opening, reading or closing {@code source} fails, including a missing file, invalid Avro
+     *         container data, or a truncated container encountered while reading (single-record targets and root {@code array}-schema
+     *         reads validate through the first datum and do not inspect unread trailing blocks; record-stream collection targets
+     *         validate the entire container)
      * @throws ParsingException if a schema field has no matching bean property and
      *         {@code ignoreUnmatchedProperty} is disabled
      * @throws ArithmeticException if a decoded integral value does not fit the numeric type of its target element, property or map entry
@@ -813,14 +856,10 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
         N.checkArgument(!source.isDirectory(), "source must not be a directory: %s", source);
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        InputStream is = null;
-
-        try {
-            is = IOUtil.newFileInputStream(source);
-
+        try (InputStream is = IOUtil.newFileInputStream(source)) {
             return deserialize(is, config, targetClass);
-        } finally {
-            IOUtil.close(is);
+        } catch (final IOException e) {
+            throw new UncheckedIOException(e);
         }
     }
 
@@ -842,14 +881,14 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
      * <pre>{@code
      * // Deserialize to SpecificRecord
      * try (InputStream is = new FileInputStream("user.avro")) {
-     *     User user = parser.deserialize(is, null, User.class);
+     *     User user = parser.deserialize(is, null, Type.of(User.class));
      * }
      *
      * // Deserialize to regular bean with schema
      * AvroDeserConfig config = AvroDeserConfig.create()
      *     .setSchema(schema)
      *     .setElementType(Person.class);
-     * List<Person> people = parser.deserialize(inputStream, config, List.class);
+     * List<Person> people = parser.deserialize(inputStream, config, Type.of("List<Person>"));
      * }</pre>
      *
      * <p>When the target is a bean, a schema field without a matching bean property is skipped while the
@@ -861,11 +900,14 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
      *        valid Avro container
      * @param config the deserialization configuration to use (may be {@code null} for default behavior)
      * @param targetType the type of the object to create (must not be {@code null})
-     * @return the deserialized object instance
+     * @return the deserialized object instance, or {@code null} for an empty Avro container on single-datum or root
+     *         {@code array}-schema targets (or for a {@code null} datum)
      * @throws IllegalArgumentException if {@code source} or {@code targetType} is {@code null};
      *         or a required schema is absent or the target is neither a supported record, bean, map nor collection
-     * @throws UncheckedIOException if reading the Avro container header or records from {@code source} fails, including an empty,
-     *         invalid or truncated container
+     * @throws UncheckedIOException if reading the Avro container header or records from {@code source} fails, including an empty
+     *         or invalid container, or a truncated container encountered while reading (single-record targets and root {@code array}-schema
+     *         reads validate through the first datum and do not inspect unread trailing blocks; record-stream collection targets
+     *         validate the entire container)
      * @throws ParsingException if a schema field has no matching bean property and {@code ignoreUnmatchedProperty} is disabled
      * @throws ArithmeticException if a decoded integral value does not fit the numeric type of its target element, property or map entry
      */
@@ -875,24 +917,29 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
         N.checkArgNotNull(source, cs.source);
         N.checkArgNotNull(targetType, cs.targetType);
 
-        final InputStream targetInput = nonClosingInputStream(source);
+        final AvroNonClosingInputStream targetInput = nonClosingInputStream(source);
         final Class<? extends T> targetClass = targetType.javaType();
         final boolean ignoreUnmatchedProperty = config == null || config.isIgnoreUnmatchedProperty();
         final Type<Object> eleType = config == null || config.getElementType() == null
-                ? (targetType.isCollection() && !targetType.elementType().isObject() ? (Type<Object>) targetType.elementType() : null)
+                ? (targetType.isCollection() && targetType.elementType().javaType() != Object.class ? (Type<Object>) targetType.elementType() : null)
                 : config.getElementType();
 
         if (SpecificRecord.class.isAssignableFrom(targetClass)) {
             trustSpecificRecordClass(targetClass);
             final SpecificDatumReader<T> datumReader = new SpecificDatumReader<>((Class<T>) targetClass);
+            trustSpecificSchemaTypes(datumReader.getExpected(), targetClass);
             T bean = null;
 
             try (DataFileStream<T> dataFileReader = new DataFileStream<>(targetInput, datumReader)) {
                 if (dataFileReader.hasNext()) {
-                    bean = dataFileReader.next();
+                    bean = nextAvroDatum(dataFileReader, targetInput);
+                } else {
+                    targetInput.verifyCompleteContainer();
                 }
             } catch (final IOException e) {
                 throw new UncheckedIOException(e);
+            } catch (final org.apache.avro.AvroRuntimeException e) {
+                throw toAvroIoOrRuntimeException(e);
             }
 
             return bean;
@@ -900,6 +947,7 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
             final Class<Object> eleClass = eleType.javaType();
             trustSpecificRecordClass(eleClass);
             final SpecificDatumReader<Object> datumReader = new SpecificDatumReader<>(eleClass);
+            trustSpecificSchemaTypes(datumReader.getExpected(), eleClass);
 
             try (DataFileStream<Object> dataFileReader = new DataFileStream<>(targetInput, datumReader)) {
                 if (dataFileReader.getSchema().getType() == Schema.Type.ARRAY) {
@@ -910,17 +958,22 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
                             ? Schema.createUnion(Schema.create(Schema.Type.NULL), recordSchema)
                             : recordSchema;
                     datumReader.setExpected(Schema.createArray(elementSchema));
-                    return dataFileReader.hasNext()
-                            ? (T) convertAvroCollection((Collection<?>) dataFileReader.next(), targetType, eleType, ignoreUnmatchedProperty)
-                            : null;
+                    if (!dataFileReader.hasNext()) {
+                        targetInput.verifyCompleteContainer();
+                        return null;
+                    }
+                    return (T) convertAvroCollection((Collection<?>) nextAvroDatum(dataFileReader, targetInput), targetType, eleType, ignoreUnmatchedProperty);
                 }
                 final Collection<Object> c = newAvroCollection(targetType);
                 while (dataFileReader.hasNext()) {
-                    c.add(dataFileReader.next());
+                    c.add(nextAvroDatum(dataFileReader, targetInput));
                 }
+                targetInput.verifyCompleteContainer();
                 return (T) finishAvroCollection(c, targetType);
             } catch (final IOException e) {
                 throw new UncheckedIOException(e);
+            } catch (final org.apache.avro.AvroRuntimeException e) {
+                throw toAvroIoOrRuntimeException(e);
             }
         } else {
             if (config == null || config.getSchema() == null) {
@@ -932,13 +985,23 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
 
             try (DataFileStream<Object> dataFileReader = new DataFileStream<>(targetInput, datumReader)) {
                 if (GenericRecord.class.isAssignableFrom(targetClass)) {
-                    return (T) (dataFileReader.hasNext() ? dataFileReader.next() : null);
+                    if (!dataFileReader.hasNext()) {
+                        targetInput.verifyCompleteContainer();
+                        return null;
+                    }
+                    final Object datum = nextAvroDatum(dataFileReader, targetInput);
+                    if (datum != null && !targetClass.isInstance(datum)) {
+                        throw new IllegalArgumentException(
+                                "Can't convert an Avro " + dataFileReader.getSchema().getType() + " datum to target type: " + targetType.name());
+                    }
+                    return (T) datum;
                 } else if (targetType.isBean() || targetType.isMap()) {
                     if (!dataFileReader.hasNext()) {
+                        targetInput.verifyCompleteContainer();
                         return null;
                     }
 
-                    final Object datum = dataFileReader.next();
+                    final Object datum = nextAvroDatum(dataFileReader, targetInput);
 
                     if (datum instanceof GenericRecord genericRecord) {
                         return fromGenericRecord(genericRecord, targetType, ignoreUnmatchedProperty);
@@ -955,9 +1018,10 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
                     // Inspect the datum before dispatching on its requested element type.
                     final boolean arraySchema = dataFileReader.getSchema().getType() == Schema.Type.ARRAY;
                     if (!dataFileReader.hasNext()) {
+                        targetInput.verifyCompleteContainer();
                         return arraySchema ? null : (T) finishAvroCollection(newAvroCollection(targetType), targetType);
                     }
-                    final Object first = dataFileReader.next();
+                    final Object first = nextAvroDatum(dataFileReader, targetInput);
                     if (arraySchema || first instanceof Collection) {
                         return (T) convertAvroCollection((Collection<?>) first, targetType, eleType, ignoreUnmatchedProperty);
                     }
@@ -965,15 +1029,33 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
                     final Collection<Object> result = newAvroCollection(targetType);
                     result.add(convertAvroValue(first, eleType, ignoreUnmatchedProperty));
                     while (dataFileReader.hasNext()) {
-                        result.add(convertAvroValue(dataFileReader.next(), eleType, ignoreUnmatchedProperty));
+                        result.add(convertAvroValue(nextAvroDatum(dataFileReader, targetInput), eleType, ignoreUnmatchedProperty));
                     }
+                    targetInput.verifyCompleteContainer();
                     return (T) finishAvroCollection(result, targetType);
                 } else {
                     throw new IllegalArgumentException("Unsupported type: " + targetType.name());
                 }
             } catch (final IOException e) {
                 throw new UncheckedIOException(e);
+            } catch (final org.apache.avro.AvroRuntimeException e) {
+                throw toAvroIoOrRuntimeException(e);
             }
+        }
+    }
+
+    private static <D> D nextAvroDatum(final DataFileStream<D> dataFileReader, final AvroNonClosingInputStream targetInput) {
+        try {
+            return dataFileReader.next();
+        } catch (final NullPointerException e) {
+            // Avro's DataFileStream.hasNextBlock() leaves blockRemaining > 0 with datumIn == null when EOF occurs mid-block-header.
+            // Only reclassify when EOF was actually observed on targetInput so genuine NPEs on valid >8 KB streams are not masked.
+            if (targetInput.isEofSeen() && !targetInput.endsWithHeaderSync()) {
+                final java.io.EOFException eof = new java.io.EOFException("Truncated Avro data block");
+                eof.initCause(e);
+                throw new UncheckedIOException(eof);
+            }
+            throw e;
         }
     }
 
@@ -982,34 +1064,211 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
      * Trust the class the caller asked to deserialize, composing with any existing global predicate.
      */
     private static void trustSpecificRecordClass(final Class<?> targetClass) {
+        final ClassSecurityValidator.ClassSecurityPredicate global = ClassSecurityValidator.getGlobal();
+        if (global != null && global.isTrusted(targetClass)) {
+            return;
+        }
         synchronized (AVRO_CLASS_TRUST_LOCK) {
             final ClassSecurityValidator.ClassSecurityPredicate current = ClassSecurityValidator.getGlobal();
             if (current != null && current.isTrusted(targetClass)) {
                 return;
             }
             if (current instanceof SpecificRecordTrustPredicate trusted) {
-                trusted.classNames.add(targetClass.getName());
+                trusted.trust(targetClass);
             } else {
-                // Keep one flat set instead of a new recursive composite/stream pipeline for each class.
+                // Keep one flat per-Class identity set instead of a new recursive composite/stream pipeline for each class.
                 // Inspect the installed predicate each time so an application replacement remains authoritative.
                 ClassSecurityValidator.setGlobal(new SpecificRecordTrustPredicate(current, targetClass));
             }
         }
     }
 
+    /**
+     * Trusts the exact record, enum and fixed {@link Class} objects named by {@code schema} (the root record and every
+     * nested type resolved through {@code specificClass}'s class loader), so a nested SpecificRecord type is not
+     * rejected by Avro's class security validator without extending trust across class loaders by binary name alone.
+     *
+     * <p>Bug fix: a class the application's predicate already trusts is not added to the cached trust set. Adding it
+     * latched the trust: if the application's predicate later rejected the class, the cached entry still granted access,
+     * whereas an already-trusted type must stay under the application predicate's control.</p>
+     *
+     * @param schema the reader schema of {@code specificClass}; {@code null} is ignored
+     * @param specificClass the SpecificRecord class being read; its class loader is the one the reader resolves the
+     *        specific classes with
+     */
+    private static void trustSpecificSchemaTypes(final Schema schema, final Class<?> specificClass) {
+        if (schema == null) {
+            return;
+        }
+
+        final List<Class<?>> schemaTypes = resolveSpecificSchemaTypes(schema, specificClass);
+
+        if (schemaTypes.isEmpty()) {
+            return;
+        }
+
+        final ClassSecurityValidator.ClassSecurityPredicate global = ClassSecurityValidator.getGlobal();
+        if (global instanceof SpecificRecordTrustPredicate installed) {
+            if (installed.areAllLocallyTrustedOrTrustedByApplication(schemaTypes)) {
+                return;
+            }
+        } else if (areAllTrustedByApplication(global, schemaTypes)) {
+            return;
+        }
+
+        synchronized (AVRO_CLASS_TRUST_LOCK) {
+            final ClassSecurityValidator.ClassSecurityPredicate current = ClassSecurityValidator.getGlobal();
+            final ClassSecurityValidator.ClassSecurityPredicate applicationPredicate = current instanceof SpecificRecordTrustPredicate trusted
+                    ? trusted.previous
+                    : current;
+
+            final List<Class<?>> classesToTrust = new ArrayList<>(schemaTypes.size());
+            for (final Class<?> cls : schemaTypes) {
+                if (!isTrustedByApplication(applicationPredicate, cls)) {
+                    classesToTrust.add(cls);
+                }
+            }
+
+            if (classesToTrust.isEmpty()) {
+                return;
+            }
+
+            if (current instanceof SpecificRecordTrustPredicate trusted) {
+                for (final Class<?> cls : classesToTrust) {
+                    trusted.trust(cls);
+                }
+            } else {
+                final SpecificRecordTrustPredicate predicate = new SpecificRecordTrustPredicate(current, classesToTrust.get(0));
+                for (int i = 1, size = classesToTrust.size(); i < size; i++) {
+                    predicate.trust(classesToTrust.get(i));
+                }
+                ClassSecurityValidator.setGlobal(predicate);
+            }
+        }
+    }
+
+    private static boolean areAllTrustedByApplication(final ClassSecurityValidator.ClassSecurityPredicate applicationPredicate,
+            final List<Class<?>> schemaTypes) {
+        if (applicationPredicate == null) {
+            return false;
+        }
+        for (final Class<?> cls : schemaTypes) {
+            if (!isTrustedByApplication(applicationPredicate, cls)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isTrustedByApplication(final ClassSecurityValidator.ClassSecurityPredicate applicationPredicate, final Class<?> targetClass) {
+        return applicationPredicate != null && applicationPredicate.isTrusted(targetClass);
+    }
+
+    private static List<Class<?>> resolveSpecificSchemaTypes(final Schema schema, final Class<?> specificClass) {
+        final java.util.concurrent.atomic.AtomicReference<List<java.lang.ref.WeakReference<Class<?>>>> cachedRefs = SPECIFIC_SCHEMA_TYPES.get(specificClass);
+        final List<java.lang.ref.WeakReference<Class<?>>> existingRefs = cachedRefs.get();
+
+        if (existingRefs != null) {
+            final List<Class<?>> resolved = new ArrayList<>(existingRefs.size());
+            boolean allPresent = true;
+            for (final java.lang.ref.WeakReference<Class<?>> ref : existingRefs) {
+                final Class<?> cls = ref.get();
+                if (cls == null) {
+                    allPresent = false;
+                    break;
+                }
+                resolved.add(cls);
+            }
+            if (allPresent) {
+                return resolved;
+            }
+        }
+
+        final List<String> collectedNames = new ArrayList<>();
+        collectSpecificSchemaTypeNames(schema, java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()), collectedNames);
+
+        final ClassLoader classLoader = specificClass.getClassLoader();
+        final List<Class<?>> resolved = new ArrayList<>(collectedNames.size());
+        final List<java.lang.ref.WeakReference<Class<?>>> refs = new ArrayList<>(collectedNames.size());
+        for (final String name : collectedNames) {
+            try {
+                // Resolve without initializing: Avro loads the same class through the same loader when it reads the datum.
+                final Class<?> cls = Class.forName(name, false, classLoader);
+                resolved.add(cls);
+                refs.add(new java.lang.ref.WeakReference<>(cls));
+            } catch (final ClassNotFoundException | LinkageError e) {
+                // Unresolvable through specificClass's loader: Avro cannot instantiate it as a specific class anyway.
+            }
+        }
+
+        cachedRefs.set(List.copyOf(refs));
+        return resolved;
+    }
+
+    private static void collectSpecificSchemaTypeNames(final Schema schema, final Set<Schema> visited, final List<String> names) {
+        if (schema == null || !visited.add(schema)) {
+            return;
+        }
+        switch (schema.getType()) {
+            case RECORD -> {
+                final String recordName = org.apache.avro.specific.SpecificData.getClassName(schema);
+                if (recordName != null && !recordName.isEmpty()) {
+                    names.add(recordName);
+                }
+                for (final Field field : schema.getFields()) {
+                    collectSpecificSchemaTypeNames(field.schema(), visited, names);
+                }
+            }
+            case ENUM, FIXED -> {
+                final String typeName = org.apache.avro.specific.SpecificData.getClassName(schema);
+                if (typeName != null && !typeName.isEmpty()) {
+                    names.add(typeName);
+                }
+            }
+            case ARRAY -> collectSpecificSchemaTypeNames(schema.getElementType(), visited, names);
+            case MAP -> collectSpecificSchemaTypeNames(schema.getValueType(), visited, names);
+            case UNION -> {
+                for (final Schema branch : schema.getTypes()) {
+                    collectSpecificSchemaTypeNames(branch, visited, names);
+                }
+            }
+            default -> {
+            }
+        }
+    }
+
     private static final class SpecificRecordTrustPredicate implements ClassSecurityValidator.ClassSecurityPredicate {
         private final ClassSecurityValidator.ClassSecurityPredicate previous;
-        private final Set<String> classNames = ConcurrentHashMap.newKeySet();
+        // Per-Class identity trust (lock-free, GC-safe, and scoped to the exact ClassLoader that owns the Class).
+        private final ClassValue<java.util.concurrent.atomic.AtomicBoolean> trustedClasses = new ClassValue<>() {
+            @Override
+            protected java.util.concurrent.atomic.AtomicBoolean computeValue(final Class<?> type) {
+                return new java.util.concurrent.atomic.AtomicBoolean(false);
+            }
+        };
 
         private SpecificRecordTrustPredicate(final ClassSecurityValidator.ClassSecurityPredicate previous, final Class<?> targetClass) {
             this.previous = previous;
-            classNames.add(targetClass.getName());
+            trust(targetClass);
+        }
+
+        private void trust(final Class<?> targetClass) {
+            trustedClasses.get(targetClass).set(true);
+        }
+
+        private boolean areAllLocallyTrustedOrTrustedByApplication(final List<Class<?>> classes) {
+            for (final Class<?> cls : classes) {
+                if (!trustedClasses.get(cls).get() && !isTrustedByApplication(previous, cls)) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         @Override
         public boolean isTrusted(final Class<?> targetClass) {
             // Preserve the prior predicate's evaluation order, including dynamic policy and failure behavior.
-            return previous != null && previous.isTrusted(targetClass) || classNames.contains(targetClass.getName());
+            return previous != null && previous.isTrusted(targetClass) || trustedClasses.get(targetClass).get();
         }
     }
 
@@ -1030,20 +1289,215 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
     }
 
     /**
-     * Returns a view of {@code input} whose {@code close()} does nothing, because Avro's
+     * Returns a view of {@code input} whose {@code close()} does nothing (because Avro's
      * {@code DataFileStream} closes its source at end of file although the parser contract leaves the
-     * stream to the caller.
+     * stream to the caller) while tracking the trailing 16 bytes read so truncated Avro blocks (where
+     * {@code DataFileStream.hasNext()} swallows {@code EOFException} on wrapped streams) are detected.
      *
      * @param input the caller's stream
      * @return a stream over {@code input} that ignores {@code close()}
      */
-    private static InputStream nonClosingInputStream(final InputStream input) {
-        return new FilterInputStream(input) {
-            @Override
-            public void close() {
-                // no-op: caller owns the source stream lifecycle
+    private static AvroNonClosingInputStream nonClosingInputStream(final InputStream input) {
+        return new AvroNonClosingInputStream(input);
+    }
+
+    private static final class AvroNonClosingInputStream extends FilterInputStream {
+        private static final byte[] AVRO_MAGIC = { 'O', 'b', 'j', 1 };
+        private static final int STATE_MAGIC = 0;
+        private static final int STATE_MAP_COUNT = 1;
+        private static final int STATE_MAP_BYTE_SIZE = 2;
+        private static final int STATE_BYTES_LEN = 3;
+        private static final int STATE_BYTES_SKIP = 4;
+        private static final int STATE_SYNC = 5;
+        private static final int STATE_DONE = 6;
+        private static final int STATE_INVALID = 7;
+
+        private final byte[] headerSync = new byte[16];
+        private final byte[] tail = new byte[16];
+        private int tailPos;
+        private long totalRead;
+        private boolean eofSeen;
+        private int headerState = STATE_MAGIC;
+        private int syncIndex;
+        private long skipRemaining = 4;
+        private long remainingEntries;
+        private long varlongRaw;
+        private int varlongShift;
+
+        AvroNonClosingInputStream(final InputStream in) {
+            super(in);
+        }
+
+        private void observeByte(final byte b) {
+            tail[tailPos] = b;
+            tailPos = (tailPos + 1) & 15;
+            totalRead++;
+
+            if (headerState == STATE_DONE || headerState == STATE_INVALID) {
+                return;
             }
-        };
+            switch (headerState) {
+                case STATE_MAGIC -> {
+                    if (b != AVRO_MAGIC[(int) (4 - skipRemaining)]) {
+                        headerState = STATE_INVALID;
+                    } else if (--skipRemaining == 0) {
+                        headerState = STATE_MAP_COUNT;
+                    }
+                }
+                case STATE_MAP_COUNT, STATE_MAP_BYTE_SIZE, STATE_BYTES_LEN -> {
+                    // Reject malformed varlongs with >= 10 continuation bytes or invalid 10th-byte high bits
+                    // instead of wrapping shift counts mod 64 or overflowing entry counts.
+                    if (varlongShift >= 64 || (varlongShift == 63 && (b & 0xFE) != 0)) {
+                        headerState = STATE_INVALID;
+                        return;
+                    }
+                    varlongRaw |= (long) (b & 0x7F) << varlongShift;
+                    if ((b & 0x80) != 0) {
+                        varlongShift += 7;
+                    } else {
+                        final long decoded = (varlongRaw >>> 1) ^ -(varlongRaw & 1L);
+                        varlongRaw = 0;
+                        varlongShift = 0;
+                        if (headerState == STATE_MAP_COUNT) {
+                            if (decoded == 0) {
+                                headerState = STATE_SYNC;
+                            } else if (decoded < 0) {
+                                // Guard against Long.MIN_VALUE negation overflow and * 2 overflow without leaking ArithmeticException.
+                                if (decoded < -(Long.MAX_VALUE / 2L)) {
+                                    headerState = STATE_INVALID;
+                                } else {
+                                    remainingEntries = (-decoded) * 2L;
+                                    headerState = STATE_MAP_BYTE_SIZE;
+                                }
+                            } else if (decoded > Long.MAX_VALUE / 2L) {
+                                headerState = STATE_INVALID;
+                            } else {
+                                remainingEntries = decoded * 2L;
+                                headerState = STATE_BYTES_LEN;
+                            }
+                        } else if (headerState == STATE_MAP_BYTE_SIZE) {
+                            if (decoded < 0) {
+                                headerState = STATE_INVALID;
+                            } else {
+                                headerState = STATE_BYTES_LEN;
+                            }
+                        } else {
+                            if (decoded < 0) {
+                                headerState = STATE_INVALID;
+                            } else if (decoded == 0) {
+                                advanceAfterMetaItem();
+                            } else {
+                                skipRemaining = decoded;
+                                headerState = STATE_BYTES_SKIP;
+                            }
+                        }
+                    }
+                }
+                case STATE_BYTES_SKIP -> {
+                    if (--skipRemaining == 0) {
+                        advanceAfterMetaItem();
+                    }
+                }
+                case STATE_SYNC -> {
+                    headerSync[syncIndex++] = b;
+                    if (syncIndex == 16) {
+                        headerState = STATE_DONE;
+                    }
+                }
+                default -> {
+                }
+            }
+        }
+
+        private void advanceAfterMetaItem() {
+            if (--remainingEntries == 0) {
+                headerState = STATE_MAP_COUNT;
+            } else {
+                headerState = STATE_BYTES_LEN;
+            }
+        }
+
+        @Override
+        public int read() throws IOException {
+            final int b = in.read();
+            if (b >= 0) {
+                observeByte((byte) b);
+            } else {
+                eofSeen = true;
+            }
+            return b;
+        }
+
+        @Override
+        public int read(final byte[] b, final int off, final int len) throws IOException {
+            final int n = in.read(b, off, len);
+            if (n > 0) {
+                if (headerState != STATE_DONE && headerState != STATE_INVALID) {
+                    for (int i = 0; i < n; i++) {
+                        observeByte(b[off + i]);
+                    }
+                } else {
+                    if (n >= 16) {
+                        System.arraycopy(b, off + n - 16, tail, 0, 16);
+                        tailPos = 0;
+                    } else {
+                        for (int i = 0; i < n; i++) {
+                            tail[tailPos] = b[off + i];
+                            tailPos = (tailPos + 1) & 15;
+                        }
+                    }
+                    totalRead += n;
+                }
+            } else if (n < 0) {
+                eofSeen = true;
+            }
+            return n;
+        }
+
+        @Override
+        public long skip(final long n) throws IOException {
+            if (n <= 0) {
+                return 0;
+            }
+            // Route skip through read(...) so header/tail/EOF tracking is never bypassed.
+            long remaining = n;
+            final byte[] buf = new byte[(int) Math.min(remaining, 2048)];
+            while (remaining > 0) {
+                final int read = read(buf, 0, (int) Math.min(remaining, buf.length));
+                if (read <= 0) {
+                    break;
+                }
+                remaining -= read;
+            }
+            return n - remaining;
+        }
+
+        @Override
+        public void close() {
+            // no-op: caller owns the source stream lifecycle
+        }
+
+        boolean isEofSeen() {
+            return eofSeen;
+        }
+
+        boolean endsWithHeaderSync() {
+            if (headerState != STATE_DONE || totalRead < 16) {
+                return false;
+            }
+            for (int i = 0; i < 16; i++) {
+                if (tail[(tailPos + i) & 15] != headerSync[i]) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        void verifyCompleteContainer() {
+            if (!endsWithHeaderSync()) {
+                throw new UncheckedIOException(new java.io.EOFException("Truncated Avro container"));
+            }
+        }
     }
 
     /**
@@ -1083,11 +1537,14 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
      *        valid Avro container
      * @param config the deserialization configuration to use (may be {@code null} for default behavior)
      * @param targetClass the class of the object to create (must not be {@code null})
-     * @return the deserialized object instance
+     * @return the deserialized object instance, or {@code null} for an empty Avro container on single-datum or root
+     *         {@code array}-schema targets (or for a {@code null} datum)
      * @throws IllegalArgumentException if {@code source} or {@code targetClass} is {@code null};
      *         or a required schema is absent or the target is neither a supported record, bean, map nor collection
-     * @throws UncheckedIOException if reading the Avro container header or records from {@code source} fails, including an empty,
-     *         invalid or truncated container
+     * @throws UncheckedIOException if reading the Avro container header or records from {@code source} fails, including an empty
+     *         or invalid container, or a truncated container encountered while reading (single-record targets and root {@code array}-schema
+     *         reads validate through the first datum and do not inspect unread trailing blocks; record-stream collection targets
+     *         validate the entire container)
      * @throws ParsingException if a schema field has no matching bean property and
      *         {@code ignoreUnmatchedProperty} is disabled
      * @throws ArithmeticException if a decoded integral value does not fit the numeric type of its target element, property or map entry
@@ -1139,15 +1596,32 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
         throw new UnsupportedOperationException();
     }
 
+    private static RuntimeException toAvroIoOrRuntimeException(final org.apache.avro.AvroRuntimeException e) {
+        if (e.getCause() instanceof IOException ioe) {
+            return new UncheckedIOException(ioe);
+        }
+        final String msg = e.getMessage();
+        if (msg != null && (msg.contains("Invalid sync") || msg.contains("Not a data file") || msg.contains("Malformed data"))) {
+            return new UncheckedIOException(new IOException(msg, e));
+        }
+        return e;
+    }
+
     @SuppressWarnings({ "rawtypes", "unchecked" })
     private static Collection<Object> newAvroCollection(final Type<?> type) {
-        // The result is private until conversion finishes. Only the exact JDK class can bypass per-add
-        // array copies; subclasses retain registered factories, constructors and overridden insertion behavior.
-        return type.javaType() == CopyOnWriteArrayList.class ? new ArrayList<>() : N.newCollection((Class<Collection>) type.javaType());
+        final var creatorAndConverter = collectionCreatorAndConverter(type.javaType(), true);
+        if (creatorAndConverter != null) {
+            return (Collection<Object>) creatorAndConverter._1.apply(type.javaType());
+        }
+        return N.newCollection((Class<Collection>) type.javaType());
     }
 
     private static Collection<Object> finishAvroCollection(final Collection<Object> values, final Type<?> targetType) {
-        return targetType.javaType() == CopyOnWriteArrayList.class ? new CopyOnWriteArrayList<>(values) : values;
+        final var creatorAndConverter = collectionCreatorAndConverter(targetType.javaType(), true);
+        if (creatorAndConverter != null) {
+            return (Collection<Object>) creatorAndConverter._2.apply(values);
+        }
+        return values;
     }
 
     /**
@@ -1176,7 +1650,7 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
     @SuppressWarnings({ "rawtypes", "unchecked" })
     private Object convertAvroValue(final Object value, final Type<?> targetType, final boolean ignoreUnmatchedProperty)
             throws IllegalArgumentException, ParsingException, ArithmeticException {
-        if (value == null || targetType == null || targetType.isObject()) {
+        if (value == null || targetType == null || targetType.javaType() == Object.class) {
             return value;
         }
         if (targetType.isCollection()) {
@@ -1189,14 +1663,17 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
             return fromGenericRecord(record, targetType, ignoreUnmatchedProperty);
         }
         if (targetType.isMap() && value instanceof Map<?, ?> map) {
-            final Map<Object, Object> result = N.newMap((Class<Map>) targetType.javaType());
+            final Class<?> mapClass = targetType.javaType();
             final Type<?> keyType = targetType.parameterTypes().get(0);
             final Type<?> valueType = targetType.parameterTypes().get(1);
+            final var creatorAndConverter = mapOfCreatorAndConverterForTargetType.get(mapClass);
+            final Map<Object, Object> result = creatorAndConverter != null ? (Map<Object, Object>) creatorAndConverter._1.apply(mapClass)
+                    : (java.util.EnumMap.class.isAssignableFrom(mapClass) ? newEnumMap(mapClass, keyType, null) : N.newMap((Class<Map>) mapClass));
             for (final Map.Entry<?, ?> entry : map.entrySet()) {
                 result.put(convertAvroValue(entry.getKey(), keyType, ignoreUnmatchedProperty),
                         convertAvroValue(entry.getValue(), valueType, ignoreUnmatchedProperty));
             }
-            return result;
+            return creatorAndConverter != null ? creatorAndConverter._2.apply(result) : result;
         }
         // Type.isArray(), not javaType().isArray(): scalar types over byte[] (Bytes, Base64Encoded) have no element type.
         if (value instanceof Collection<?> collection && targetType.isArray()) {
@@ -1212,7 +1689,14 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
             // An Avro fixed datum: Type.valueOf(Object) would treat it as a bean and fail.
             return fixed.bytes().clone();
         }
-        return targetType.javaType().isInstance(value) ? value : targetType.valueOf(value);
+        if (targetType.javaType().isInstance(value)) {
+            return value;
+        }
+        if (targetType.isObject()) {
+            // Non-Object ObjectType<X> (e.g. GenericRecord or an interface) has no reconstructor; avoid unchecked String cast in valueOf.
+            throw new IllegalArgumentException("Can't convert " + value.getClass().getName() + " to target type: " + targetType.name());
+        }
+        return targetType.valueOf(value);
     }
 
     /**
@@ -1308,21 +1792,32 @@ public final class AvroParser extends AbstractParser<AvroSerConfig, AvroDeserCon
                     continue;
                 }
 
-                final Object value = source.get(field.name());
+                // The value is read by field position, not by name: get(String) makes the record look the name up in
+                // its schema again for every field (and answers null for a name it does not find), while the position
+                // of a field taken from source.getSchema() addresses that field's slot directly.
+                final Object value = source.get(field.pos());
                 // A schema field with a null value is present, so it must replace any constructor/builder
                 // default. PropInfo also supplies the Java default when the destination is primitive.
-                beanInfo.setPropValue(result, field.name(), convertAvroValue(value, property.jsonXmlType, ignoreUnmatchedProperty));
+                if (property.isReadOnlyProperty) {
+                    beanInfo.setPropValue(result, field.name(), convertAvroValue(value, property.jsonXmlType, ignoreUnmatchedProperty));
+                } else {
+                    property.setPropValue(result, convertAvroValue(value, property.jsonXmlType, ignoreUnmatchedProperty));
+                }
             }
             return beanInfo.finishBeanResult(result);
         } else if (targetType.isMap()) {
-            final Map<Object, Object> result = N.newMap((Class<Map>) targetType.javaType());
+            final Class<?> mapClass = targetType.javaType();
             final Type<?> keyType = targetType.parameterTypes().get(0);
             final Type<?> valueType = targetType.parameterTypes().get(1);
+            final var creatorAndConverter = mapOfCreatorAndConverterForTargetType.get(mapClass);
+            final Map<Object, Object> result = creatorAndConverter != null ? (Map<Object, Object>) creatorAndConverter._1.apply(mapClass)
+                    : (java.util.EnumMap.class.isAssignableFrom(mapClass) ? newEnumMap(mapClass, keyType, null) : N.newMap((Class<Map>) mapClass));
             for (final Field field : source.getSchema().getFields()) {
+                // Read by position rather than by name, as in the bean branch above: no per-field name lookup.
                 result.put(convertAvroValue(field.name(), keyType, ignoreUnmatchedProperty),
-                        convertAvroValue(source.get(field.name()), valueType, ignoreUnmatchedProperty));
+                        convertAvroValue(source.get(field.pos()), valueType, ignoreUnmatchedProperty));
             }
-            return (T) result;
+            return (T) (creatorAndConverter != null ? creatorAndConverter._2.apply(result) : result);
         } else {
             throw new IllegalArgumentException("Unsupported record target type: " + targetType.name());
         }

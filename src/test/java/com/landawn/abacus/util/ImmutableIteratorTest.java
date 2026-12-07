@@ -285,4 +285,18 @@ public class ImmutableIteratorTest extends TestBase {
         Assertions.assertSame(RetainingIterator.RETAINED_LIST, new RetainingIterator().toCollection(java.util.ArrayList::new));
         Assertions.assertSame(RetainingIterator.RETAINED_SET, new RetainingIterator().toSet());
     }
+
+    @Test
+    public void testToImmutableListAndSet_EmptyAndSingletonFastPaths() {
+        Assertions.assertSame(ImmutableList.empty(), ObjIterator.<String> empty().toImmutableList());
+        Assertions.assertSame(ImmutableSet.empty(), ObjIterator.<String> empty().toImmutableSet());
+
+        final ObjIterator<String> singleNull = ObjIterator.of((String) null);
+        final ImmutableList<String> singleList = singleNull.toImmutableList();
+        Assertions.assertFalse(singleNull.hasNext());
+        Assertions.assertEquals(1, singleList.size());
+        Assertions.assertNull(singleList.get(0));
+        Assertions.assertSame(singleList, ImmutableList.copyOf(singleList));
+        Assertions.assertSame(singleList, singleList.reversed());
+    }
 }

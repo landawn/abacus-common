@@ -57,9 +57,8 @@ public class AvroDeserConfig extends DeserializationConfig<AvroDeserConfig> {
 
     /**
      * Creates a new instance of {@code AvroDeserConfig} with default settings.
-     * This constructor is package-private; external callers should use the public factory method {@link #create()}.
      */
-    AvroDeserConfig() {
+    public AvroDeserConfig() {
 
     }
 
@@ -137,7 +136,9 @@ public class AvroDeserConfig extends DeserializationConfig<AvroDeserConfig> {
      * Returns a string representation of this configuration.
      *
      * <p>The string includes all configuration settings in the format:
-     * {@code {ignoredPropNames=..., ignoreUnmatchedProperty=..., elementType=..., mapKeyType=..., mapValueType=..., valueTypeMap=..., beanInfoForValueTypes=..., schema=...}}</p>
+     * {@code {ignoredPropNames=..., ignoreUnmatchedProperty=..., elementType=..., mapKeyType=..., mapValueType=..., valueTypeMap=..., beanInfoForValueTypes=..., schema=...}},
+     * where {@code beanInfoForValueTypes=} uses the backing field name and prints the registered bean
+     * {@link java.lang.reflect.Type} rather than the full {@code BeanInfo} descriptor.</p>
      *
      * @return a string representation of this configuration
      */
@@ -145,7 +146,7 @@ public class AvroDeserConfig extends DeserializationConfig<AvroDeserConfig> {
     public String toString() {
         return "{ignoredPropNames=" + N.toString(getIgnoredPropNames()) + ", ignoreUnmatchedProperty=" + N.toString(isIgnoreUnmatchedProperty())
                 + ", elementType=" + N.toString(elementType) + ", mapKeyType=" + N.toString(mapKeyType) + ", mapValueType=" + N.toString(mapValueType)
-                + ", valueTypeMap=" + N.toString(valueTypeMap) + ", beanInfoForValueTypes=" + N.toString(beanInfoForValueTypes) + ", schema="
+                + ", valueTypeMap=" + N.toString(valueTypeMap) + ", beanInfoForValueTypes=" + N.toString(beanTypeForValueTypes()) + ", schema="
                 + N.toString(schema) + "}";
     }
 

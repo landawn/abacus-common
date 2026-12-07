@@ -5,9 +5,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.AbstractSet;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -15,6 +17,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.ListIterator;
@@ -26,6 +29,8 @@ import java.util.stream.Collectors;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.util.Dataset.MissingPropertyPolicy;
 import com.landawn.abacus.util.NoCachingNoUpdating.DisposableObjArray;
@@ -40,6 +45,86 @@ import com.landawn.abacus.util.function.TriFunction;
 import com.landawn.abacus.util.stream.Stream;
 
 public class RowDatasetTest extends RowDatasetTestSupport {
+
+    private static Set<String> unorderedSelection() {
+        // Sets need not give successive iterators the same order, even when their membership never changes.
+        return new AbstractSet<>() {
+            private boolean reversed;
+
+            @Override
+            public Iterator<String> iterator() {
+                reversed = !reversed;
+                return (reversed ? List.of("id", "name") : List.of("name", "id")).iterator();
+            }
+
+            @Override
+            public int size() {
+                return 2;
+            }
+
+            @Override
+            public boolean contains(final Object name) {
+                return "id".equals(name) || "name".equals(name);
+            }
+        };
+    }
+
+    @Test
+    public void printedHeadersMatchValuesForUnorderedSelection() {
+        final StringBuilder actual = new StringBuilder();
+        final StringBuilder forward = new StringBuilder();
+        final StringBuilder backward = new StringBuilder();
+        dataset.println(0, dataset.size(), unorderedSelection(), "", actual);
+        dataset.println(0, dataset.size(), List.of("id", "name"), "", forward);
+        dataset.println(0, dataset.size(), List.of("name", "id"), "", backward);
+        assertTrue(actual.compareTo(forward) == 0 || actual.compareTo(backward) == 0, actual::toString);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "copy", "slice", "paginate", "split", "splitToList", "groupBy", "groupByCollect", "groupByRows", "groupByColumns" })
+    public void unorderedSelectionKeepsNamesPairedWithValues(final String operation) {
+        final Set<String> selection = unorderedSelection();
+        final Dataset result = switch (operation) {
+            case "copy" -> dataset.copy(selection);
+            case "slice" -> dataset.slice(selection);
+            case "paginate" -> dataset.paginate(selection, dataset.size()).getPage(0);
+            case "split" -> dataset.split(dataset.size(), selection).onlyOne().get();
+            case "splitToList" -> dataset.splitToList(dataset.size(), selection).get(0);
+            case "groupBy" -> dataset.groupBy(selection);
+            case "groupByCollect" -> dataset.groupBy(selection, "age", "ages", Collectors.toList());
+            case "groupByRows" -> dataset.groupBy(selection, List.of("age"), "ages", Object[].class);
+            case "groupByColumns" -> dataset.groupBy(selection, List.of("age"), "ages", Collectors.toList());
+            default -> throw new AssertionError(operation);
+        };
+        assertEquals(dataset.getColumn("id"), result.getColumn("id"));
+        assertEquals(dataset.getColumn("name"), result.getColumn("name"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "intersectBy", "intersectAllBy", "semiJoin", "exceptBy", "exceptAllBy", "antiJoin", "unionBy" })
+    public void unorderedCompositeKeyMatchesTheSameColumnsInBothDatasets(final String operation) {
+        // The key columns are declared in different orders, so pairing them by position would also be wrong.
+        final Dataset left = Dataset.rows(List.of("id", "name", "age"), new Object[][] { { 1, "a", 10 }, { 2, "b", 20 } });
+        final Dataset right = Dataset.rows(List.of("name", "id"), new Object[][] { { "a", 1 }, { "c", 3 } });
+        final java.util.function.Function<Collection<String>, Dataset> apply = keys -> switch (operation) {
+            case "intersectBy" -> left.intersectBy(right, keys);
+            case "intersectAllBy" -> left.intersectAllBy(right, keys);
+            case "semiJoin" -> left.semiJoin(right, keys);
+            case "exceptBy" -> left.exceptBy(right, keys);
+            case "exceptAllBy" -> left.exceptAllBy(right, keys);
+            case "antiJoin" -> left.antiJoin(right, keys);
+            default -> left.unionBy(right, keys);
+        };
+
+        final Dataset expected = apply.apply(List.of("id", "name"));
+        final Dataset actual = apply.apply(unorderedSelection());
+
+        assertEquals(operation.equals("unionBy") ? 3 : 1, expected.size());
+        assertEquals(expected.columnNames(), actual.columnNames());
+        for (final String columnName : expected.columnNames()) {
+            assertEquals(expected.getColumn(columnName), actual.getColumn(columnName), columnName);
+        }
+    }
 
     @Test
     public void testAbsolute() {
@@ -1856,24 +1941,6 @@ public class RowDatasetTest extends RowDatasetTestSupport {
         }
     }
 
-    // G066-01: parallelSortBy shares the sort path; a keyExtractor that removes a row failed with an IndexOutOfBoundsException.
-    @Test
-    public void testParallelSortBy_keyExtractorRemovingRowThrowsCme() {
-        final Dataset ds = Dataset.rows(Arrays.asList("id"), new Object[][] { { 3 }, { 1 }, { 2 } });
-        final boolean[] removed = { false };
-
-        assertThrows(java.util.ConcurrentModificationException.class, () -> ds.parallelSortBy(Arrays.asList("id"), row -> {
-            if (!removed[0]) {
-                removed[0] = true;
-                ds.removeRow(0);
-            }
-
-            return (Integer) row.get(0);
-        }));
-
-        assertEquals(Arrays.asList(1, 2), ds.copyColumn("id"));
-    }
-
     // pivot
 
     @Test
@@ -2180,30 +2247,6 @@ public class RowDatasetTest extends RowDatasetTestSupport {
         ds.replaceIf(val -> val instanceof Integer && (Integer) val > 30, 999);
         assertEquals(25, (Integer) ds.get(0, 2));
         assertEquals(999, (Integer) ds.get(2, 2));
-    }
-
-    @Test
-    public void testReplaceIfFailsFastWhenPredicateAddsRow() {
-        final Dataset ds = Dataset.rows(Arrays.asList("a", "b"), new Object[][] { { 1, "x" }, { 2, "y" }, { 3, "z" } });
-
-        assertThrows(java.util.ConcurrentModificationException.class, () -> ds.replaceIf(v -> {
-            ds.addRow(0, new Object[] { 99, "new" });
-            return true;
-        }, 0));
-
-        assertEquals(Arrays.asList(99, 1, 2, 3), ds.copyColumn("a"));
-    }
-
-    @Test
-    public void testReplaceIfIndexedFailsFastWhenPredicateAddsRow() {
-        final Dataset ds = Dataset.rows(Arrays.asList("a", "b"), new Object[][] { { 1, "x" }, { 2, "y" }, { 3, "z" } });
-
-        assertThrows(java.util.ConcurrentModificationException.class, () -> ds.replaceIf((i, c, v) -> {
-            ds.addRow(0, new Object[] { 99, "new" });
-            return true;
-        }, 0));
-
-        assertEquals(Arrays.asList(99, 1, 2, 3), ds.copyColumn("a"));
     }
 
     @Test
@@ -2535,45 +2578,6 @@ public class RowDatasetTest extends RowDatasetTestSupport {
 
     // sortBy
 
-    // G066-01: a sortBy comparator that removes a row failed part way through the row permutation with an
-    // IndexOutOfBoundsException after it had already moved rows - losing one row and duplicating another.
-    @Test
-    public void testSortBy_comparatorRemovingRowThrowsCmeWithoutScramblingRows() {
-        final Dataset ds = Dataset.rows(Arrays.asList("id"), new Object[][] { { 3 }, { 1 }, { 2 } });
-        final boolean[] removed = { false };
-
-        assertThrows(java.util.ConcurrentModificationException.class, () -> ds.sortBy("id", (Comparator<Integer>) (a, b) -> {
-            if (!removed[0]) {
-                removed[0] = true;
-                ds.removeRow(2);
-            }
-
-            return Integer.compare(a, b);
-        }));
-
-        assertEquals(Arrays.asList(3, 1), ds.copyColumn("id"));
-    }
-
-    // G066-01: a same-size structural change (a nested sortBy) from the comparator went undetected, and the stale
-    // permutation was applied to the re-ordered rows, silently leaving them in the wrong order.
-    @Test
-    public void testSortBy_comparatorResortingDatasetThrowsCme() {
-        final Dataset ds = Dataset.rows(Arrays.asList("id", "name"), new Object[][] { { 3, "c" }, { 1, "a" }, { 2, "b" } });
-        final boolean[] resorted = { false };
-
-        assertThrows(java.util.ConcurrentModificationException.class, () -> ds.sortBy(Arrays.asList("id", "name"), (a, b) -> {
-            if (!resorted[0]) {
-                resorted[0] = true;
-                ds.sortBy("name", Comparator.<String> reverseOrder());
-            }
-
-            return Integer.compare((Integer) a[0], (Integer) b[0]);
-        }));
-
-        assertEquals(Arrays.asList(3, 2, 1), ds.copyColumn("id"));
-        assertEquals(Arrays.asList("c", "b", "a"), ds.copyColumn("name"));
-    }
-
     // G066-01: writing cell values from a comparator stays allowed (not a structural modification).
     @Test
     public void testSortBy_comparatorWritingCellDoesNotThrow() {
@@ -2586,24 +2590,6 @@ public class RowDatasetTest extends RowDatasetTestSupport {
 
         assertEquals(Arrays.asList(1, 2), ds.copyColumn("id"));
         assertEquals(Arrays.asList("a", "w"), ds.copyColumn("name"));
-    }
-
-    // G066-01: a sortBy keyExtractor that adds a row failed with ArrayIndexOutOfBoundsException.
-    @Test
-    public void testSortBy_keyExtractorAddingRowThrowsCme() {
-        final Dataset ds = Dataset.rows(Arrays.asList("id"), new Object[][] { { 3 }, { 1 }, { 2 } });
-        final boolean[] added = { false };
-
-        assertThrows(java.util.ConcurrentModificationException.class, () -> ds.sortBy(Arrays.asList("id"), row -> {
-            if (!added[0]) {
-                added[0] = true;
-                ds.addRow(new Object[] { 0 });
-            }
-
-            return (Integer) row.get(0);
-        }));
-
-        assertEquals(Arrays.asList(3, 1, 2, 0), ds.copyColumn("id"));
     }
 
     @Test
@@ -2984,30 +2970,6 @@ public class RowDatasetTest extends RowDatasetTestSupport {
     }
 
     @Test
-    public void testUpdateAllFailsFastWhenFuncAddsRow() {
-        final Dataset ds = Dataset.rows(Arrays.asList("a", "b"), new Object[][] { { 1, "x" }, { 2, "y" }, { 3, "z" } });
-
-        assertThrows(java.util.ConcurrentModificationException.class, () -> ds.updateAll(v -> {
-            ds.addRow(0, new Object[] { 99, "new" });
-            return v;
-        }));
-
-        assertEquals(Arrays.asList(99, 1, 2, 3), ds.copyColumn("a"));
-    }
-
-    @Test
-    public void testUpdateAllIndexedFailsFastWhenFuncAddsRow() {
-        final Dataset ds = Dataset.rows(Arrays.asList("a", "b"), new Object[][] { { 1, "x" }, { 2, "y" }, { 3, "z" } });
-
-        assertThrows(java.util.ConcurrentModificationException.class, () -> ds.updateAll((i, c, v) -> {
-            ds.addRow(0, new Object[] { 99, "new" });
-            return v;
-        }));
-
-        assertEquals(Arrays.asList(99, 1, 2, 3), ds.copyColumn("a"));
-    }
-
-    @Test
     public void testUpdateAllWithIntBiObjFunction() {
         RowDataset ds = new RowDataset(new ArrayList<>(Arrays.asList("a", "b")),
                 new ArrayList<>(Arrays.asList(new ArrayList<>(Arrays.asList(1, 2)), new ArrayList<>(Arrays.asList(3, 4)))));
@@ -3033,23 +2995,6 @@ public class RowDatasetTest extends RowDatasetTestSupport {
         ds.updateColumn("age", (Integer age) -> age + 1);
         assertEquals(26, (Integer) ds.get(0, 2));
         assertEquals(31, (Integer) ds.get(1, 2));
-    }
-
-    @Test
-    public void testUpdateColumnFailsFastWhenFuncAddsRow() {
-        // In-place updates fail fast, like List.replaceAll, when the callback structurally modifies the Dataset:
-        // the loop otherwise wrote each result into a shifted row and left the remaining rows un-updated.
-        final Dataset ds = Dataset.rows(Arrays.asList("a", "b"), new Object[][] { { 1, "x" }, { 2, "y" }, { 3, "z" } });
-
-        assertThrows(java.util.ConcurrentModificationException.class, () -> ds.updateColumn("a", v -> {
-            if (Integer.valueOf(1).equals(v)) {
-                ds.addRow(0, new Object[] { 99, "new" });
-            }
-            return ((Integer) v) * 10;
-        }));
-
-        // The row added by the callback keeps its value instead of being overwritten by the stale result.
-        assertEquals(Arrays.asList(99, 1, 2, 3), ds.copyColumn("a"));
     }
 
     @Test
@@ -3086,20 +3031,6 @@ public class RowDatasetTest extends RowDatasetTestSupport {
     }
 
     @Test
-    public void testUpdateColumnsFailsFastWhenFuncRemovesRow() {
-        final Dataset ds = Dataset.rows(Arrays.asList("a", "b"), new Object[][] { { 1, "x" }, { 2, "y" }, { 3, "z" } });
-
-        assertThrows(java.util.ConcurrentModificationException.class, () -> ds.updateColumns(Arrays.asList("a"), (i, c, v) -> {
-            if (i == 0) {
-                ds.removeRow(0);
-            }
-            return ((Integer) v) * 10;
-        }));
-
-        assertEquals(Arrays.asList(2, 3), ds.copyColumn("a"));
-    }
-
-    @Test
     public void testUpdateRow() {
         RowDataset ds = new RowDataset(columnNames, copyColumnList());
         ds.updateRow(0, (Object val) -> {
@@ -3109,19 +3040,6 @@ public class RowDatasetTest extends RowDatasetTestSupport {
             return val;
         });
         assertEquals("ALICE", ds.get(0, 1));
-    }
-
-    @Test
-    public void testUpdateRowFailsFastWhenFuncAddsRow() {
-        final Dataset ds = Dataset.rows(Arrays.asList("a", "b"), new Object[][] { { 1, "x" }, { 2, "y" }, { 3, "z" } });
-
-        assertThrows(java.util.ConcurrentModificationException.class, () -> ds.updateRow(0, v -> {
-            ds.addRow(0, new Object[] { 99, "new" });
-            return v;
-        }));
-
-        assertEquals(4, ds.size());
-        assertEquals(99, (Integer) ds.get(0, 0));
     }
 
     // updateRows
@@ -3152,18 +3070,6 @@ public class RowDatasetTest extends RowDatasetTestSupport {
         assertEquals(100, (int) ds.get(0, 0));
         assertEquals(2, (int) ds.get(1, 0)); // row 1 untouched
         assertEquals(300, (int) ds.get(2, 0));
-    }
-
-    @Test
-    public void testUpdateRowsFailsFastWhenFuncAddsRow() {
-        final Dataset ds = Dataset.rows(Arrays.asList("a", "b"), new Object[][] { { 1, "x" }, { 2, "y" }, { 3, "z" } });
-
-        assertThrows(java.util.ConcurrentModificationException.class, () -> ds.updateRows(new int[] { 0, 1 }, (i, c, v) -> {
-            ds.addRow(0, new Object[] { 99, "new" });
-            return v;
-        }));
-
-        assertEquals(Arrays.asList(99, 1, 2, 3), ds.copyColumn("a"));
     }
 
     @Test
@@ -3716,688 +3622,8 @@ public class RowDatasetTest extends RowDatasetTestSupport {
 
     // ---- deep review 2026-11-02 G070 end ----
 
-    // ---- deep review 2026-11-02 G129 begin ----
-
-    static Dataset g129Target;
-    static int g129HookId;
-    static String g129RenameFrom;
-    static String g129RenameTo;
-
-    @com.landawn.abacus.annotation.AccessFieldByMethod
-    public static class G129Hooked {
-        private int id;
-        private String name;
-        private String extra;
-        private G070Address address;
-
-        public G129Hooked() {
-        }
-
-        G129Hooked(final int id, final String name, final String extra, final String city) {
-            this.id = id;
-            this.name = name;
-            this.extra = extra;
-
-            if (city != null) {
-                address = new G070Address();
-                address.setCity(city);
-            }
-        }
-
-        public int getId() {
-            // Renames a column of the dataset being filled while this row is read.
-            if (id == g129HookId && g129Target != null) {
-                g129Target.renameColumn(g129RenameFrom, g129RenameTo);
-            }
-
-            return id;
-        }
-
-        public void setId(final int id) {
-            this.id = id;
-        }
-
-        public String getName() {
-            return name;
-        }
-
-        public void setName(final String name) {
-            this.name = name;
-        }
-
-        public String getExtra() {
-            return extra;
-        }
-
-        public void setExtra(final String extra) {
-            this.extra = extra;
-        }
-
-        public G070Address getAddress() {
-            return address;
-        }
-
-        public void setAddress(final G070Address address) {
-            this.address = address;
-        }
-    }
-
-    private static Dataset g129Dataset(final String... columnNames) {
-        return Dataset.rows(Arrays.asList(columnNames), new ArrayList<List<Object>>());
-    }
-
-    private static void g129Hook(final Dataset target, final int hookId, final String from, final String to) {
-        g129Target = target;
-        g129HookId = hookId;
-        g129RenameFrom = from;
-        g129RenameTo = to;
-    }
-
-    private static void g129Unhook() {
-        g129Target = null;
-        g129HookId = 0;
-        g129RenameFrom = null;
-        g129RenameTo = null;
-    }
-
-    // G129-01: a getter of a later row renames a column to a name the bean lacks. Every remaining column of that row
-    // must be resolved by its current name, so addRows fails like addRow does (the cached accessor used to read the
-    // old property and commit the batch).
-    @Test
-    public void testAddRows_getterRenamesColumnToMissingProperty() {
-        try {
-            final Dataset batch = g129Dataset("id", "name");
-            g129Hook(batch, 2, "name", "zzz");
-            final IllegalArgumentException batchError = assertThrows(IllegalArgumentException.class,
-                    () -> batch.addRows(Arrays.asList(new G129Hooked(1, "a", "x1", null), new G129Hooked(2, "b", "x2", null))));
-            assertTrue(batchError.getMessage().startsWith("Column (zzz) is not found in bean"), batchError.getMessage());
-            assertEquals(0, batch.size());
-
-            final Dataset single = g129Dataset("id", "name");
-            single.addRow(new G129Hooked(1, "a", "x1", null));
-            g129Hook(single, 2, "name", "zzz");
-            final IllegalArgumentException singleError = assertThrows(IllegalArgumentException.class, () -> single.addRow(new G129Hooked(2, "b", "x2", null)));
-            assertEquals(singleError.getMessage(), batchError.getMessage());
-        } finally {
-            g129Unhook();
-        }
-    }
-
-    // G129-01: the same rename to a name the bean has - the rest of the row is read through the new column name.
-    @Test
-    public void testAddRows_getterRenamesColumnToExistingProperty() {
-        try {
-            final Dataset dataset = g129Dataset("id", "name");
-            g129Hook(dataset, 2, "name", "extra");
-            dataset.addRows(Arrays.asList(new G129Hooked(1, "a", "x1", null), new G129Hooked(2, "b", "x2", null), new G129Hooked(3, "c", "x3", null)));
-
-            assertEquals(Arrays.asList("id", "extra"), dataset.columnNames());
-            assertEquals(Arrays.asList(Arrays.asList(1, "a"), Arrays.asList(2, "x2"), Arrays.asList(3, "x3")), g070Rows(dataset));
-        } finally {
-            g129Unhook();
-        }
-    }
-
-    // G129-01: a nested-chain column renamed by a getter of a later row is resolved again as well.
-    @Test
-    public void testAddRows_getterRenamesNestedChainColumn() {
-        try {
-            final Dataset dataset = g129Dataset("id", "address.city");
-            g129Hook(dataset, 2, "address.city", "extra");
-            dataset.addRows(Arrays.asList(new G129Hooked(1, "a", "x1", "c1"), new G129Hooked(2, "b", "x2", "c2"), new G129Hooked(3, "c", "x3", "c3")));
-
-            assertEquals(Arrays.asList(Arrays.asList(1, "c1"), Arrays.asList(2, "x2"), Arrays.asList(3, "x3")), g070Rows(dataset));
-        } finally {
-            g129Unhook();
-        }
-    }
-
-    // G129-01 (pin): a rename during the first row, while the accessors are being resolved, leaves later rows reading
-    // the current columns.
-    @Test
-    public void testAddRows_getterRenamesColumnDuringFirstRow() {
-        try {
-            final Dataset dataset = g129Dataset("id", "name");
-            g129Hook(dataset, 1, "name", "extra");
-            dataset.addRows(Arrays.asList(new G129Hooked(1, "a", "x1", null), new G129Hooked(2, "b", "x2", null)));
-
-            assertEquals(Arrays.asList(Arrays.asList(1, "x1"), Arrays.asList(2, "x2")), g070Rows(dataset));
-        } finally {
-            g129Unhook();
-        }
-    }
-
-    static String g129StructuralProperty;
-    static int g129StructuralRowId;
-    static java.util.function.Consumer<Dataset> g129StructuralAction;
-
-    // A bean whose getter for g129StructuralProperty runs g129StructuralAction on g129Target while row g129StructuralRowId
-    // is read.
-    @com.landawn.abacus.annotation.AccessFieldByMethod
-    public static class G129Structural {
-        private int id;
-        private String name;
-        private String extra;
-
-        public G129Structural() {
-        }
-
-        G129Structural(final int id, final String name, final String extra) {
-            this.id = id;
-            this.name = name;
-            this.extra = extra;
-        }
-
-        private void fire(final String property) {
-            if (id == g129StructuralRowId && property.equals(g129StructuralProperty) && g129Target != null) {
-                final Dataset target = g129Target;
-                g129Target = null; // once
-                g129StructuralAction.accept(target);
-            }
-        }
-
-        public int getId() {
-            fire("id");
-            return id;
-        }
-
-        public void setId(final int id) {
-            this.id = id;
-        }
-
-        public String getName() {
-            fire("name");
-            return name;
-        }
-
-        public void setName(final String name) {
-            this.name = name;
-        }
-
-        public String getExtra() {
-            fire("extra");
-            return extra;
-        }
-
-        public void setExtra(final String extra) {
-            this.extra = extra;
-        }
-    }
-
-    private static void g129StructuralHook(final Dataset target, final int rowId, final String property, final java.util.function.Consumer<Dataset> action) {
-        g129Target = target;
-        g129StructuralRowId = rowId;
-        g129StructuralProperty = property;
-        g129StructuralAction = action;
-    }
-
-    private static Dataset g129OneRowDataset() {
-        final Dataset dataset = g129Dataset("id", "name", "extra");
-        dataset.addRow(new Object[] { 0, "n0", "e0" });
-        return dataset;
-    }
-
-    // Nothing of the failed call is in the dataset: still one row, every remaining column holds exactly that row.
-    private static void g129AssertOnlyFirstRow(final Dataset dataset) {
-        assertEquals(1, dataset.size());
-
-        for (final String columnName : dataset.columnNames()) {
-            assertEquals(1, dataset.getColumn(columnName).size(), columnName);
-        }
-    }
-
-    // G129-02: a getter that adds or removes a column while addRows / addRow reads the rows fails fast with a
-    // ConcurrentModificationException and adds nothing. addRows used to commit values under shifted columns or overflow its
-    // scratch row; addRow could add the row to some columns and then throw IndexOutOfBoundsException.
-    @Test
-    public void testAddRows_getterAddsOrRemovesColumnFailsFast() {
-        final Object[][] cases = { // property whose getter fires, row id, action
-                { "id", 2, (java.util.function.Consumer<Dataset>) ds -> ds.removeColumn("extra") }, // mid-row, a later column
-                { "extra", 2, (java.util.function.Consumer<Dataset>) ds -> ds.removeColumn("id") }, // last cell of a row
-                { "name", 1, (java.util.function.Consumer<Dataset>) ds -> ds.removeColumn("name") }, // first row
-                { "id", 2, (java.util.function.Consumer<Dataset>) ds -> ds.addColumn("added", Arrays.asList("a0")) }, // add
-                { "extra", 3, (java.util.function.Consumer<Dataset>) ds -> ds.addColumn(0, "added", Arrays.asList("a0")) } }; // last row
-
-        try {
-            for (final Object[] entry : cases) {
-                @SuppressWarnings("unchecked")
-                final java.util.function.Consumer<Dataset> action = (java.util.function.Consumer<Dataset>) entry[2];
-                final String label = entry[0] + "@" + entry[1];
-
-                final Dataset batch = g129OneRowDataset();
-                g129StructuralHook(batch, (Integer) entry[1], (String) entry[0], action);
-                final java.util.ConcurrentModificationException batchError = assertThrows(java.util.ConcurrentModificationException.class, () -> batch
-                        .addRows(Arrays.asList(new G129Structural(1, "n1", "e1"), new G129Structural(2, "n2", "e2"), new G129Structural(3, "n3", "e3"))),
-                        label);
-                assertTrue(batchError.getMessage().contains("no row was added"), batchError.getMessage());
-                g129AssertOnlyFirstRow(batch);
-
-                // The single-row path, for the rows whose getter fires.
-                final Dataset single = g129OneRowDataset();
-                g129StructuralHook(single, (Integer) entry[1], (String) entry[0], action);
-                assertThrows(java.util.ConcurrentModificationException.class, () -> single.addRow(new G129Structural((Integer) entry[1], "n", "e")), label);
-                g129AssertOnlyFirstRow(single);
-            }
-        } finally {
-            g129Unhook();
-        }
-    }
-
-    // G129-02: the rows collection's own iterator removing a column between two rows fails fast as well.
-    @Test
-    public void testAddRows_rowsIteratorChangesColumnCountFailsFast() {
-        final Dataset dataset = g129OneRowDataset();
-        final List<Object> source = Arrays.asList(new Object[] { 1, "n1", "e1" }, new Object[] { 2, "n2", "e2" });
-        final Collection<Object> rows = new java.util.AbstractCollection<>() {
-            @Override
-            public java.util.Iterator<Object> iterator() {
-                final java.util.Iterator<Object> iterator = source.iterator();
-
-                return new java.util.Iterator<>() {
-                    private int returned = 0;
-
-                    @Override
-                    public boolean hasNext() {
-                        return iterator.hasNext();
-                    }
-
-                    @Override
-                    public Object next() {
-                        if (returned++ == 1) {
-                            dataset.removeColumn("extra");
-                        }
-
-                        return iterator.next();
-                    }
-                };
-            }
-
-            @Override
-            public int size() {
-                return source.size();
-            }
-        };
-
-        assertThrows(java.util.ConcurrentModificationException.class, () -> dataset.addRows(rows));
-        g129AssertOnlyFirstRow(dataset);
-    }
-
-    // ---- deep review 2026-11-02 G129 end ----
-
-    // ---- deep review 2026-11-02b G070 begin ----
-
-    // A map row whose get(key) runs action on target the first time key is read.
-    private static Map<String, Object> g070bHookedMapRow(final Dataset target, final String key, final java.util.function.Consumer<Dataset> action) {
-        final Map<String, Object> row = new HashMap<>() {
-            private static final long serialVersionUID = 1L;
-            private boolean fired = false;
-
-            @Override
-            public Object get(final Object k) {
-                if (!fired && key.equals(k)) {
-                    fired = true;
-                    action.accept(target);
-                }
-
-                return super.get(k);
-            }
-        };
-
-        row.put("id", 1);
-        row.put("name", "n1");
-        row.put("extra", "e1");
-        return row;
-    }
-
-    // G070-01: a map row whose get() adds or removes a column fails with the documented ConcurrentModificationException and
-    // adds nothing. The map branch read the column names at shifted positions instead: IndexOutOfBoundsException for a
-    // removed column, IllegalArgumentException "Column (added) is not found in map" for a column inserted mid-row.
-    @Test
-    public void testAddRow_mapRowGetAddsOrRemovesColumnFailsFast_r116() {
-        final Object[][] cases = { // key whose get() fires, action
-                { "id", (java.util.function.Consumer<Dataset>) ds -> ds.removeColumn("extra") }, // was IndexOutOfBoundsException
-                { "id", (java.util.function.Consumer<Dataset>) ds -> ds.removeColumn("id") }, // was IndexOutOfBoundsException
-                { "name", (java.util.function.Consumer<Dataset>) ds -> ds.removeColumn("id") }, // was IndexOutOfBoundsException
-                { "id", (java.util.function.Consumer<Dataset>) ds -> ds.addColumn(1, "added", Arrays.asList("a0")) }, // was IAE
-                { "id", (java.util.function.Consumer<Dataset>) ds -> ds.addColumn("added", Arrays.asList("a0")) }, // already CME
-                { "extra", (java.util.function.Consumer<Dataset>) ds -> ds.removeColumn("name") } }; // last cell: already CME
-
-        for (final Object[] entry : cases) {
-            final String key = (String) entry[0];
-            @SuppressWarnings("unchecked")
-            final java.util.function.Consumer<Dataset> action = (java.util.function.Consumer<Dataset>) entry[1];
-
-            final Dataset single = g129OneRowDataset();
-            final java.util.ConcurrentModificationException singleError = assertThrows(java.util.ConcurrentModificationException.class,
-                    () -> single.addRow(g070bHookedMapRow(single, key, action)), key);
-            assertTrue(singleError.getMessage().contains("no row was added"), singleError.getMessage());
-            g129AssertOnlyFirstRow(single);
-
-            final Dataset batch = g129OneRowDataset();
-            assertThrows(java.util.ConcurrentModificationException.class,
-                    () -> batch.addRows(Arrays.asList(new Object[] { 2, "n2", "e2" }, g070bHookedMapRow(batch, key, action))), key);
-            g129AssertOnlyFirstRow(batch);
-        }
-    }
-
-    // G070-01 (pin): a map row whose get() renames a column (the count is unchanged) still reads the rest of the row by the
-    // current column names, and a map row that changes nothing is added as before.
-    @Test
-    public void testAddRow_mapRowGetRenamesColumnStillReadsCurrentNames_r116() {
-        final Dataset dataset = g129OneRowDataset();
-        final Map<String, Object> row = g070bHookedMapRow(dataset, "id", ds -> ds.renameColumn("name", "nm"));
-        row.put("nm", "renamed");
-        dataset.addRow(row);
-
-        assertEquals(Arrays.asList("id", "nm", "extra"), new ArrayList<>(dataset.columnNames()));
-        assertEquals(Arrays.asList(0, 1), new ArrayList<>(dataset.getColumn("id")));
-        assertEquals(Arrays.asList("n0", "renamed"), new ArrayList<>(dataset.getColumn("nm")));
-        assertEquals(Arrays.asList("e0", "e1"), new ArrayList<>(dataset.getColumn("extra")));
-
-        final Map<String, Object> plain = new HashMap<>();
-        plain.put("id", 2);
-        plain.put("nm", "n2");
-        plain.put("extra", null);
-        dataset.addRows(Arrays.asList(plain, Arrays.asList(3, "n3", "e3")));
-        assertEquals(4, dataset.size());
-        assertEquals(Arrays.asList(0, 1, 2, 3), new ArrayList<>(dataset.getColumn("id")));
-        assertNull(dataset.get(2, 2));
-    }
-
-    // G070-02: the rows iterator's final hasNext() (the call that returns false) adding or removing a column fails with
-    // ConcurrentModificationException before anything is committed. It used to commit the rows under shifted columns and
-    // throw IndexOutOfBoundsException without rowsChanged() (a removed column), or leave the columns at different lengths
-    // with no exception at all (an added column).
-    @Test
-    public void testAddRows_rowsIteratorFinalHasNextChangesColumnCountFailsFast_r116() {
-        final List<java.util.function.Consumer<Dataset>> actions = Arrays.asList(ds -> ds.removeColumn("extra"), ds -> ds.removeColumn("id"),
-                ds -> ds.addColumn("added", Arrays.asList("a0")), ds -> ds.addColumn(0, "added", Arrays.asList("a0")));
-
-        for (int i = 0; i < actions.size(); i++) {
-            final java.util.function.Consumer<Dataset> action = actions.get(i);
-            final Dataset dataset = g129OneRowDataset();
-            final List<Object> source = Arrays.asList(new Object[] { 1, "n1", "e1" }, new Object[] { 2, "n2", "e2" });
-            final Collection<Object> rows = new java.util.AbstractCollection<>() {
-                @Override
-                public java.util.Iterator<Object> iterator() {
-                    final java.util.Iterator<Object> iterator = source.iterator();
-
-                    return new java.util.Iterator<>() {
-                        private boolean fired = false;
-
-                        @Override
-                        public boolean hasNext() {
-                            final boolean hasNext = iterator.hasNext();
-
-                            if (!hasNext && !fired) {
-                                fired = true;
-                                action.accept(dataset);
-                            }
-
-                            return hasNext;
-                        }
-
-                        @Override
-                        public Object next() {
-                            return iterator.next();
-                        }
-                    };
-                }
-
-                @Override
-                public int size() {
-                    return source.size();
-                }
-            };
-
-            assertThrows(java.util.ConcurrentModificationException.class, () -> dataset.addRows(rows), "action " + i);
-            g129AssertOnlyFirstRow(dataset);
-        }
-    }
-
-    // ---- deep review 2026-11-02b G070 end ----
-
-    // ---- deep review 2026-11-03 review P2 begin ----
-
-    // Column layout changes that keep the column count (so the former count-only check let them through).
-    private static List<Object[]> p2NetZeroLayoutChanges() {
-        return Arrays.asList(new Object[] { "remove and re-add id", (java.util.function.Consumer<Dataset>) ds -> {
-            final List<Object> ids = new ArrayList<>(ds.getColumn("id"));
-            ds.removeColumn("id");
-            ds.addColumn("id", ids); // same name, same count, now the last column
-        } }, new Object[] { "move id to the end", (java.util.function.Consumer<Dataset>) ds -> ds.moveColumn("id", 2) },
-                new Object[] { "swap id and extra", (java.util.function.Consumer<Dataset>) ds -> ds.swapColumns("id", "extra") },
-                new Object[] { "replace name by another column", (java.util.function.Consumer<Dataset>) ds -> {
-                    ds.removeColumn("name");
-                    ds.addColumn(1, "other", Arrays.asList("o0"));
-                } });
-    }
-
-    // The first row is intact under every column name it still has.
-    private static void p2AssertFirstRowIntact(final Dataset dataset) {
-        g129AssertOnlyFirstRow(dataset);
-        final Map<String, Object> expected = new HashMap<>();
-        expected.put("id", 0);
-        expected.put("name", "n0");
-        expected.put("extra", "e0");
-        expected.put("other", "o0");
-
-        for (final String columnName : dataset.columnNames()) {
-            assertEquals(expected.get(columnName), dataset.getColumn(columnName).get(0), columnName);
-        }
-    }
-
-    // Review P2: a map row whose get() removes a column and adds it back (or moves, swaps or replaces one) keeps the column
-    // count, which was all the check compared: the row was committed under shifted columns (name=1 instead of "n1"), and in
-    // addRows the rows read before it were scrambled as well. It now fails with ConcurrentModificationException and adds
-    // nothing, like an added or removed column.
-    @Test
-    public void testAddRow_mapRowGetNetZeroColumnLayoutChangeFailsFast_r116() {
-        for (final Object[] change : p2NetZeroLayoutChanges()) {
-            final String label = (String) change[0];
-            @SuppressWarnings("unchecked")
-            final java.util.function.Consumer<Dataset> action = (java.util.function.Consumer<Dataset>) change[1];
-
-            for (final String key : Arrays.asList("id", "name", "extra")) {
-                final Dataset single = g129OneRowDataset();
-                final java.util.ConcurrentModificationException singleError = assertThrows(java.util.ConcurrentModificationException.class,
-                        () -> single.addRow(g070bHookedMapRow(single, key, action)), label + " @" + key);
-                assertTrue(singleError.getMessage().contains("no row was added"), singleError.getMessage());
-                p2AssertFirstRowIntact(single);
-
-                final Dataset batch = g129OneRowDataset();
-                assertThrows(java.util.ConcurrentModificationException.class,
-                        () -> batch
-                                .addRows(Arrays.asList(new Object[] { 2, "n2", "e2" }, g070bHookedMapRow(batch, key, action), new Object[] { 3, "n3", "e3" })),
-                        label + " @" + key);
-                p2AssertFirstRowIntact(batch);
-            }
-        }
-    }
-
-    // Review P2: the same for a bean row whose getter changes the column layout (single row and batch, first or later row).
-    @Test
-    public void testAddRows_getterNetZeroColumnLayoutChangeFailsFast_r116() {
-        try {
-            for (final Object[] change : p2NetZeroLayoutChanges()) {
-                final String label = (String) change[0];
-                @SuppressWarnings("unchecked")
-                final java.util.function.Consumer<Dataset> action = (java.util.function.Consumer<Dataset>) change[1];
-
-                for (final Object[] hook : new Object[][] { { "id", 1 }, { "extra", 1 }, { "name", 2 }, { "extra", 3 } }) {
-                    final String hookLabel = label + " @" + hook[0] + "#" + hook[1];
-
-                    final Dataset batch = g129OneRowDataset();
-                    g129StructuralHook(batch, (Integer) hook[1], (String) hook[0], action);
-                    assertThrows(java.util.ConcurrentModificationException.class,
-                            () -> batch.addRows(
-                                    Arrays.asList(new G129Structural(1, "n1", "e1"), new G129Structural(2, "n2", "e2"), new G129Structural(3, "n3", "e3"))),
-                            hookLabel);
-                    p2AssertFirstRowIntact(batch);
-
-                    final Dataset single = g129OneRowDataset();
-                    g129StructuralHook(single, (Integer) hook[1], (String) hook[0], action);
-                    assertThrows(java.util.ConcurrentModificationException.class, () -> single.addRow(new G129Structural((Integer) hook[1], "n", "e")),
-                            hookLabel);
-                    p2AssertFirstRowIntact(single);
-                }
-            }
-        } finally {
-            g129Unhook();
-        }
-    }
-
-    // Review P2: the rows iterator's final hasNext() making a count-preserving layout change fails before the commit too;
-    // the rows read before it were aligned to the old positions.
-    @Test
-    public void testAddRows_rowsIteratorFinalHasNextNetZeroLayoutChangeFailsFast_r116() {
-        for (final Object[] change : p2NetZeroLayoutChanges()) {
-            @SuppressWarnings("unchecked")
-            final java.util.function.Consumer<Dataset> action = (java.util.function.Consumer<Dataset>) change[1];
-            final Dataset dataset = g129OneRowDataset();
-            final List<Object> source = Arrays.asList(new Object[] { 1, "n1", "e1" }, new Object[] { 2, "n2", "e2" });
-            final Collection<Object> rows = new java.util.AbstractCollection<>() {
-                @Override
-                public java.util.Iterator<Object> iterator() {
-                    final java.util.Iterator<Object> iterator = source.iterator();
-
-                    return new java.util.Iterator<>() {
-                        private boolean fired = false;
-
-                        @Override
-                        public boolean hasNext() {
-                            final boolean hasNext = iterator.hasNext();
-
-                            if (!hasNext && !fired) {
-                                fired = true;
-                                action.accept(dataset);
-                            }
-
-                            return hasNext;
-                        }
-
-                        @Override
-                        public Object next() {
-                            return iterator.next();
-                        }
-                    };
-                }
-
-                @Override
-                public int size() {
-                    return source.size();
-                }
-            };
-
-            assertThrows(java.util.ConcurrentModificationException.class, () -> dataset.addRows(rows), (String) change[0]);
-            p2AssertFirstRowIntact(dataset);
-        }
-    }
-
-    // Review P2 (pin): a getter that renames a column keeps the layout (same storage lists), so a batch is still added and
-    // read by the current names; a column moved before the call does not matter.
-    @Test
-    public void testAddRows_renameDuringReadAndLayoutChangeBeforeCallStillAdd_r116() {
-        final Dataset dataset = g129OneRowDataset();
-        dataset.moveColumn("id", 2);
-        dataset.addRows(Arrays.asList(Map.of("id", 1, "name", "n1", "extra", "e1"), new Object[] { "n2", "e2", 2 }));
-        assertEquals(Arrays.asList(0, 1, 2), new ArrayList<>(dataset.getColumn("id")));
-        assertEquals(Arrays.asList("n0", "n1", "n2"), new ArrayList<>(dataset.getColumn("name")));
-
-        final Dataset renamed = g129OneRowDataset();
-        final Map<String, Object> row = g070bHookedMapRow(renamed, "id", ds -> ds.renameColumn("extra", "ex"));
-        row.put("ex", "renamed");
-        renamed.addRows(Arrays.asList(row, new Object[] { 2, "n2", "e2" }));
-        assertEquals(Arrays.asList("e0", "renamed", "e2"), new ArrayList<>(renamed.getColumn("ex")));
-        assertEquals(Arrays.asList("n0", "n1", "n2"), new ArrayList<>(renamed.getColumn("name")));
-    }
-
-    // A rows collection whose size() runs action on target the first time it is called. isEmpty() does not call size(), so
-    // the action runs from addRows' own rows.size() call, after its emptiness check.
-    private static Collection<Object> p2SizeHookedRows(final Dataset target, final java.util.function.Consumer<Dataset> action) {
-        final List<Object> source = Arrays.asList(new Object[] { 1, "n1", "e1" }, new Object[] { 2, "n2", "e2" });
-
-        return new java.util.AbstractCollection<>() {
-            private boolean fired = false;
-
-            @Override
-            public boolean isEmpty() {
-                return source.isEmpty();
-            }
-
-            @Override
-            public int size() {
-                if (!fired) {
-                    fired = true;
-                    action.accept(target);
-                }
-
-                return source.size();
-            }
-
-            @Override
-            public java.util.Iterator<Object> iterator() {
-                return source.iterator();
-            }
-        };
-    }
-
-    // Review P2 follow-up: the layout baseline was taken after addRows called rows.size(), so a column change made by that
-    // size() became the baseline. A column added there was then committed with only its original row (the other columns
-    // got two more), and a removed, moved or re-added column was not detected. The baseline is now taken before size():
-    // every such change fails with ConcurrentModificationException and adds nothing, at the end or at a position.
-    @Test
-    public void testAddRows_rowsSizeChangesColumnLayoutFailsFast_r116() {
-        final List<Object[]> changes = new ArrayList<>(p2NetZeroLayoutChanges());
-        changes.add(new Object[] { "add a column at the end", (java.util.function.Consumer<Dataset>) ds -> ds.addColumn("added", Arrays.asList("a0")) });
-        changes.add(new Object[] { "add a column first", (java.util.function.Consumer<Dataset>) ds -> ds.addColumn(0, "added", Arrays.asList("a0")) });
-        changes.add(new Object[] { "remove a column", (java.util.function.Consumer<Dataset>) ds -> ds.removeColumn("extra") });
-
-        for (final Object[] change : changes) {
-            @SuppressWarnings("unchecked")
-            final java.util.function.Consumer<Dataset> action = (java.util.function.Consumer<Dataset>) change[1];
-
-            for (final int position : new int[] { -1, 0, 1 }) {
-                final String label = change[0] + " / position " + position;
-                final Dataset dataset = g129OneRowDataset();
-                final Collection<Object> rows = p2SizeHookedRows(dataset, action);
-                final java.util.ConcurrentModificationException error = assertThrows(java.util.ConcurrentModificationException.class, () -> {
-                    if (position < 0) {
-                        dataset.addRows(rows);
-                    } else {
-                        dataset.addRows(position, rows);
-                    }
-                }, label);
-                assertTrue(error.getMessage().contains("no row was added"), error.getMessage());
-
-                // Still one row in every column, and the original cells are where their names say.
-                g129AssertOnlyFirstRow(dataset);
-                final Map<String, Object> expected = new HashMap<>();
-                expected.put("id", 0);
-                expected.put("name", "n0");
-                expected.put("extra", "e0");
-                expected.put("other", "o0");
-                expected.put("added", "a0");
-
-                for (final String columnName : dataset.columnNames()) {
-                    assertEquals(expected.get(columnName), dataset.getColumn(columnName).get(0), label + ": " + columnName);
-                }
-            }
-        }
-    }
-
-    // Review P2 follow-up (pin): a size() that only renames a column keeps the layout, so the rows are still added.
-    @Test
-    public void testAddRows_rowsSizeRenamesColumnStillAdds_r116() {
-        final Dataset dataset = g129OneRowDataset();
-        dataset.addRows(p2SizeHookedRows(dataset, ds -> ds.renameColumn("extra", "ex")));
-
-        assertEquals(Arrays.asList("id", "name", "ex"), new ArrayList<>(dataset.columnNames()));
-        assertEquals(Arrays.asList(0, 1, 2), new ArrayList<>(dataset.getColumn("id")));
-        assertEquals(Arrays.asList("e0", "e1", "e2"), new ArrayList<>(dataset.getColumn("ex")));
-    }
-
-    // ---- deep review 2026-11-03 review P2 end ----
+    // The deep review 2026-11-02 G129 / 2026-11-03 P2 tests modified the Dataset from a bean getter, a map row or the
+    // rows collection while addRow/addRows read it. That is unsupported and not checked since 2026-11-27.
 
     public static class Emp {
         private int id;
@@ -4787,5 +4013,1476 @@ public class RowDatasetTest extends RowDatasetTestSupport {
         final RowDataset ds3 = new RowDataset(new ArrayList<>(), new ArrayList<>());
         ds3.removeColumns(name -> true);
         assertEquals(0, ds3.columnCount());
+    }
+
+    // ---- deep review 2026-11-15 begin ----
+
+    public record ReviewImmutableRecord(int id, String name) {
+    }
+
+    public static final class RawXmlCell {
+        static {
+            com.landawn.abacus.type.TypeFactory.registerType(RawXmlCell.class, new com.landawn.abacus.type.AbstractType<RawXmlCell>("RawXmlCell") {
+                @Override
+                public Class<RawXmlCell> javaType() {
+                    return RawXmlCell.class;
+                }
+
+                @Override
+                public String stringOf(final RawXmlCell x) {
+                    return x == null ? null : x.rawXml;
+                }
+
+                @Override
+                public RawXmlCell valueOf(final String str) {
+                    return str == null ? null : new RawXmlCell(str);
+                }
+
+                @Override
+                public void serializeTo(final CharacterWriter writer, final RawXmlCell x, final com.landawn.abacus.parser.JsonXmlSerConfig<?> config)
+                        throws java.io.IOException {
+                    if (x == null) {
+                        writer.write("null");
+                    } else {
+                        writer.write(x.rawXml);
+                    }
+                }
+            });
+        }
+
+        private final String rawXml;
+
+        public RawXmlCell(final String rawXml) {
+            this.rawXml = rawXml;
+        }
+    }
+
+    @Test
+    public void testReview_cloneEmptyDatasetAndSharedEmptyListIsolation() {
+        org.junit.jupiter.api.Assumptions.assumeTrue(com.landawn.abacus.parser.ParserFactory.isKryoParserAvailable());
+
+        final Dataset emptySingleton = Dataset.empty();
+        assertTrue(emptySingleton.isFrozen());
+        assertEquals(0, emptySingleton.size());
+        assertEquals(0, emptySingleton.columnCount());
+
+        final Dataset clonedEmpty = emptySingleton.clone();
+        assertNotNull(clonedEmpty);
+        assertEquals(0, clonedEmpty.size());
+        assertEquals(0, clonedEmpty.columnCount());
+
+        final RowDataset ds = ds3(Arrays.asList("id", "payload"), new Object[] { 1, emptySingleton }, new Object[] { 2, Collections.emptyList() });
+        final Dataset copy = ds.clone();
+        assertEquals(2, copy.size());
+        assertEquals(0, ((Dataset) copy.get(0, 1)).columnCount());
+        assertEquals(Collections.emptyList(), copy.get(1, 1));
+        assertThrows(UnsupportedOperationException.class, () -> Collections.emptyList().add("x"));
+        assertEquals(0, emptySingleton.columnCount());
+        assertEquals(0, emptySingleton.size());
+
+        // The assertions above never reach the guarded branch (Dataset.empty() has no columns). A zero-row Dataset
+        // whose columns ARE the shared Collections.EMPTY_LIST does: r141 registered that JVM-wide singleton in Kryo's
+        // original-to-copy map, so every other Collections.emptyList() in the copied graph (a property value, a cell)
+        // was redirected to the clone's last, mutable column.
+        final List<List<Object>> emptyColumns = new ArrayList<>();
+        emptyColumns.add(Collections.emptyList());
+        emptyColumns.add(Collections.emptyList());
+        final Map<String, Object> properties = new HashMap<>();
+        properties.put("tags", Collections.emptyList());
+        final RowDataset zeroRows = RowDataset.fromOwnedColumns(new ArrayList<>(Arrays.asList("a", "b")), emptyColumns, properties);
+
+        final Dataset zeroRowsClone = zeroRows.clone();
+        assertEquals(Arrays.asList("a", "b"), zeroRowsClone.columnNames());
+        assertEquals(0, zeroRowsClone.size());
+        assertSame(Collections.emptyList(), zeroRowsClone.getProperties().get("tags"));
+        zeroRowsClone.addRow(new Object[] { 1, 2 });
+        assertEquals(1, zeroRowsClone.size());
+        assertEquals(Arrays.asList(1), zeroRowsClone.getColumn("a"));
+        assertEquals(Arrays.asList(2), zeroRowsClone.getColumn("b"));
+        assertEquals(Collections.emptyList(), zeroRowsClone.getProperties().get("tags"));
+        assertEquals(0, zeroRows.size());
+
+        // Same graph, nested: the empty-list cells must not become the nested clone's column.
+        final RowDataset outer = ds3(Arrays.asList("id", "payload"), new Object[] { 1, zeroRows }, new Object[] { 2, Collections.emptyList() },
+                new Object[] { 3, Collections.emptyList() });
+        final Dataset outerClone = outer.clone();
+        final Dataset nestedClone = (Dataset) outerClone.get(0, 1);
+        assertSame(Collections.emptyList(), outerClone.get(1, 1));
+        assertSame(Collections.emptyList(), outerClone.get(2, 1));
+        nestedClone.addRow(new Object[] { 7, 8 });
+        assertEquals(1, nestedClone.size());
+        assertEquals(Collections.emptyList(), outerClone.get(1, 1));
+        assertEquals(Collections.emptyList(), outerClone.get(2, 1));
+        assertEquals(0, zeroRows.size());
+    }
+
+    @Test
+    public void testReview_invalidatedSliceFailsFastAcrossRemainingAccessors() {
+        final RowDataset parent = sample();
+        final Dataset slice = parent.slice(0, 2, Arrays.asList("id", "name"));
+        final List<Object> rowView = slice.getRow(0);
+        final Dataset zeroColSlice = parent.slice(0, 0, Collections.emptyList());
+
+        parent.addRow(new Object[] { 99, "z", 99 });
+
+        assertThrows(java.util.ConcurrentModificationException.class, () -> slice.getColumn(0));
+        assertThrows(java.util.ConcurrentModificationException.class, () -> slice.getColumn(99));
+        assertThrows(java.util.ConcurrentModificationException.class, rowView::size);
+        assertThrows(java.util.ConcurrentModificationException.class, () -> rowView.get(0));
+        assertThrows(java.util.ConcurrentModificationException.class, () -> rowView.get(99));
+        assertThrows(java.util.ConcurrentModificationException.class, zeroColSlice::columnMap);
+        assertThrows(java.util.ConcurrentModificationException.class, zeroColSlice::hashCode);
+        assertThrows(java.util.ConcurrentModificationException.class, zeroColSlice::toString);
+        assertThrows(java.util.ConcurrentModificationException.class, () -> slice.toMergedEntities(Emp.class));
+        assertThrows(java.util.ConcurrentModificationException.class, () -> slice.toMergedEntities("id", Emp.class));
+        assertThrows(java.util.ConcurrentModificationException.class, () -> slice.toMergedEntities(Arrays.asList("id"), Emp.class));
+        assertThrows(java.util.ConcurrentModificationException.class, () -> slice.rollup(Arrays.asList("id")));
+        assertThrows(java.util.ConcurrentModificationException.class, () -> slice.cube(Arrays.asList("id")));
+        assertThrows(java.util.ConcurrentModificationException.class, () -> zeroColSlice.rollup(null));
+        assertThrows(java.util.ConcurrentModificationException.class, () -> zeroColSlice.cube(Collections.emptyList()));
+        assertThrows(java.util.ConcurrentModificationException.class, () -> slice.distinctBy(Arrays.asList("id")));
+    }
+
+    @Test
+    public void testReview_columnsStreamFailsFastOnInvalidatedSlice() throws Exception {
+        // Only a slice invalidated by its parent is detected; a structural change of a plain Dataset while a
+        // columns() stream is outstanding is unsupported and not checked since 2026-11-27.
+        final RowDataset parent = sample();
+        final Dataset zeroColSlice = parent.slice(0, 0, Collections.emptyList());
+        final Stream<ImmutableList<Object>> sliceStream = zeroColSlice.columns();
+        parent.removeRow(0);
+        assertThrows(java.util.ConcurrentModificationException.class, sliceStream::toList);
+    }
+
+    @Test
+    public void testReview_trailingDotColumnNamesInGetRowToListAndToMergedEntities() {
+        final RowDataset ds = ds3(Arrays.asList("id", "home."), new Object[] { 1, "notAnAddr" });
+
+        final Holder rowHolder = ds.getRow(0, Holder.class);
+        assertEquals(1, rowHolder.getId());
+        assertNull(rowHolder.getHome());
+
+        final List<Holder> listHolders = ds.toList(Holder.class);
+        assertEquals(1, listHolders.size());
+        assertEquals(1, listHolders.get(0).getId());
+        assertNull(listHolders.get(0).getHome());
+
+        final List<Holder> entityHolders = ds.toEntities(null, Holder.class);
+        assertEquals(1, entityHolders.size());
+        assertEquals(1, entityHolders.get(0).getId());
+        assertNull(entityHolders.get(0).getHome());
+
+        final List<Holder> mergedHolders = ds.toMergedEntities("id", Holder.class);
+        assertEquals(1, mergedHolders.size());
+        assertEquals(1, mergedHolders.get(0).getId());
+        assertNull(mergedHolders.get(0).getHome());
+
+        final Dataset strict = ds.withMissingPropertyPolicy(MissingPropertyPolicy.ERROR);
+        assertThrows(IllegalArgumentException.class, () -> strict.getRow(0, Holder.class));
+        assertThrows(IllegalArgumentException.class, () -> strict.toList(Holder.class));
+        assertThrows(IllegalArgumentException.class, () -> strict.toEntities(null, Holder.class));
+        assertThrows(IllegalArgumentException.class, () -> strict.toMergedEntities("id", Holder.class));
+    }
+
+    @Test
+    public void testReview_rowSupplierRejectsImmutableBeansValidatesUpFrontAndChecksIncompatibleRows() {
+        final RowDataset ds = ds3(Arrays.asList("id", "firstName"), new Object[] { 1, "a" }, new Object[] { 2, "b" });
+
+        assertThrows(UnsupportedOperationException.class, () -> ds.getRow(0, n -> new ReviewImmutableRecord(0, "")));
+        assertThrows(UnsupportedOperationException.class, () -> ds.getRow(0, n -> G120VCopyingParent.builder().id(0).build()));
+        assertThrows(UnsupportedOperationException.class, () -> ds.firstRow(n -> new ReviewImmutableRecord(0, "")));
+        assertThrows(UnsupportedOperationException.class, () -> ds.lastRow(n -> new ReviewImmutableRecord(0, "")));
+        assertThrows(UnsupportedOperationException.class, () -> ds.toList(0, 0, n -> new ReviewImmutableRecord(0, "")));
+        assertThrows(UnsupportedOperationException.class, () -> ds.toList(0, 2, n -> new ReviewImmutableRecord(0, "")));
+        assertThrows(UnsupportedOperationException.class, () -> ds.stream(0, 0, n -> new ReviewImmutableRecord(0, "")));
+        assertThrows(UnsupportedOperationException.class, () -> ds.stream(n -> new ReviewImmutableRecord(0, "")));
+
+        final boolean[] mapSupplierCalled = { false };
+        assertThrows(UnsupportedOperationException.class, () -> ds.toMap("id", Arrays.asList("id", "firstName"), n -> new ReviewImmutableRecord(0, ""), len -> {
+            mapSupplierCalled[0] = true;
+            return new LinkedHashMap<>();
+        }));
+        assertFalse(mapSupplierCalled[0]);
+
+        assertThrows(IllegalArgumentException.class, () -> ds.toMap("id", Arrays.asList("id", "firstName"), n -> "unsupported", len -> {
+            mapSupplierCalled[0] = true;
+            return new LinkedHashMap<>();
+        }));
+        assertFalse(mapSupplierCalled[0]);
+
+        assertThrows(IllegalArgumentException.class, () -> ds.toMap("id", Arrays.asList("id", "firstName"), n -> new Object[1], len -> {
+            mapSupplierCalled[0] = true;
+            return new LinkedHashMap<>();
+        }));
+        assertFalse(mapSupplierCalled[0]);
+
+        final boolean[] multimapSupplierCalled = { false };
+        assertThrows(UnsupportedOperationException.class,
+                () -> ds.toMultimap("id", Arrays.asList("id", "firstName"), n -> new ReviewImmutableRecord(0, ""), len -> {
+                    multimapSupplierCalled[0] = true;
+                    return CommonUtil.newListMultimap();
+                }));
+        assertFalse(multimapSupplierCalled[0]);
+
+        assertThrows(IllegalArgumentException.class, () -> ds.toMultimap("id", Arrays.asList("id", "firstName"), n -> "unsupported", len -> {
+            multimapSupplierCalled[0] = true;
+            return CommonUtil.newListMultimap();
+        }));
+        assertFalse(multimapSupplierCalled[0]);
+
+        assertThrows(IllegalArgumentException.class, () -> ds.toMultimap("id", Arrays.asList("id", "firstName"), n -> new Object[1], len -> {
+            multimapSupplierCalled[0] = true;
+            return CommonUtil.newListMultimap();
+        }));
+        assertFalse(multimapSupplierCalled[0]);
+
+        assertThrows(IllegalArgumentException.class, () -> ds.stream(0, 0, n -> "unsupported"));
+
+        final int[] listCalls = { 0 };
+        final java.util.function.IntFunction<Object> mixedListSupplier = n -> listCalls[0]++ == 0 ? new Emp() : new Holder();
+        assertThrows(ClassCastException.class, () -> ds.toList(0, 2, mixedListSupplier));
+
+        final int[] mapCalls = { 0 };
+        final java.util.function.IntFunction<Object> mixedMapSupplier = n -> mapCalls[0]++ == 0 ? new Emp() : new Holder();
+        assertThrows(ClassCastException.class, () -> ds.toMap("id", Arrays.asList("id", "firstName"), mixedMapSupplier));
+
+        final int[] multimapCalls = { 0 };
+        final java.util.function.IntFunction<Object> mixedMultimapSupplier = n -> multimapCalls[0]++ == 0 ? new Emp() : new Holder();
+        assertThrows(ClassCastException.class, () -> ds.toMultimap("id", Arrays.asList("id", "firstName"), mixedMultimapSupplier));
+
+        final int[] streamCalls = { 0 };
+        final java.util.function.IntFunction<Object> mixedStreamSupplier = n -> streamCalls[0]++ == 0 ? new Emp() : new Holder();
+        assertThrows(ClassCastException.class, () -> ds.stream(mixedStreamSupplier).toList());
+    }
+
+    @Test
+    public void testReview_callerCollectionMutationInCallbacks() {
+        // Mutating the caller's input collection inside callbacks must not corrupt or fail the operation:
+        final RowDataset dsCallerRename = sample();
+        final List<String> renameSel = new ArrayList<>(Arrays.asList("id", "name"));
+        dsCallerRename.renameColumns(renameSel, c -> {
+            renameSel.clear();
+            return c + "_r";
+        });
+        assertEquals(Arrays.asList("id_r", "name_r", "age"), new ArrayList<>(dsCallerRename.columnNames()));
+
+        final RowDataset dsCallerUpdate = sample();
+        final List<String> updateSel = new ArrayList<>(Arrays.asList("id", "age"));
+        dsCallerUpdate.updateColumns(updateSel, (i, c, v) -> {
+            updateSel.clear();
+            return ((Integer) v) + 1;
+        });
+        assertEquals(Arrays.asList(2, 3, 4), dsCallerUpdate.getColumn("id"));
+        assertEquals(Arrays.asList(11, 21, 31), dsCallerUpdate.getColumn("age"));
+
+        final RowDataset dsCallerFlatMap = sample();
+        final List<String> copyCols1 = new ArrayList<>(Arrays.asList("age"));
+        final Dataset flat1 = dsCallerFlatMap.flatMapColumn("id", "x", copyCols1, v -> {
+            copyCols1.clear();
+            return Arrays.asList(v, v);
+        });
+        assertEquals(Arrays.asList("age", "x"), new ArrayList<>(flat1.columnNames()));
+        assertEquals(6, flat1.size());
+
+        final List<String> copyCols2 = new ArrayList<>(Arrays.asList("age"));
+        final Dataset flat2 = dsCallerFlatMap.flatMapColumns(Arrays.asList("id", "name"), "x", copyCols2, a -> {
+            copyCols2.clear();
+            return Arrays.asList(a.get(0));
+        });
+        assertEquals(Arrays.asList("age", "x"), new ArrayList<>(flat2.columnNames()));
+        assertEquals(3, flat2.size());
+    }
+
+    @Test
+    public void testReview_tupleFilterMapFlatMapAndMultiKeyGroupByOverloads() {
+        final RowDataset dsOk = sample();
+        assertEquals(2, dsOk.filter(Tuple.of("id", "age"), (a, b) -> ((Integer) a) > 1).size());
+        assertEquals(1, dsOk.filter(Tuple.of("id", "name", "age"), (a, b, c) -> "b".equals(b)).size());
+        assertEquals(Arrays.asList(11, 22, 33),
+                dsOk.mapColumns(Tuple.of("id", "age"), "x", Arrays.asList("name"), (a, b) -> (Integer) a + (Integer) b).getColumn("x"));
+        assertEquals(6, dsOk.flatMapColumns(Tuple.of("id", "age"), "x", Arrays.asList("name"), (a, b) -> Arrays.asList(a, b)).size());
+        assertEquals(3, dsOk.size());
+
+        final List<String> keys = Arrays.asList("id", "name");
+        final Dataset grouped = dsOk.groupBy(keys, v -> v.get(0), "age", "ages", Collectors.toList());
+        assertEquals(Arrays.asList("id", "name", "ages"), new ArrayList<>(grouped.columnNames()));
+        assertEquals(Arrays.asList(Arrays.asList(10), Arrays.asList(20), Arrays.asList(30)), grouped.getColumn("ages"));
+        assertEquals(3, dsOk.size());
+    }
+
+    @Test
+    public void testReview_xmlExportCrossNestedCdataAndCommentMarkers() {
+        final RowDataset cdataWithCommentEnd = ds3(Arrays.asList("raw"), new Object[] { new RawXmlCell("<![CDATA[before --> &#0; after]]>") });
+        final String xml1 = cdataWithCommentEnd.toXml();
+        assertTrue(xml1.contains("<![CDATA[before --> &#0; after]]>"));
+
+        final RowDataset commentWithCdataEnd = ds3(Arrays.asList("raw"), new Object[] { new RawXmlCell("<!-- before ]]> &#0; after -->") });
+        final String xml2 = commentWithCdataEnd.toXml();
+        assertTrue(xml2.contains("<!-- before ]]> &#0; after -->"));
+
+        final RowDataset invalidAfterCdata = ds3(Arrays.asList("raw"), new Object[] { new RawXmlCell("<![CDATA[ok]]>&#0;") });
+        assertThrows(IllegalArgumentException.class, invalidAfterCdata::toXml);
+
+        final RowDataset invalidAfterComment = ds3(Arrays.asList("raw"), new Object[] { new RawXmlCell("<!-- ok -->&#0;") });
+        assertThrows(IllegalArgumentException.class, invalidAfterComment::toXml);
+    }
+
+    @Test
+    public void testReview_printlnAndExportWriterFailureDoesNotWritePrefixOrDoubleFlush() {
+        final Object badCell = new Object() {
+            @Override
+            public String toString() {
+                throw new IllegalStateException("cell toString failed");
+            }
+        };
+        final RowDataset badPrintDs = ds3(Arrays.asList("col"), new Object[] { badCell });
+        final java.io.StringWriter sw = new java.io.StringWriter();
+        assertThrows(IllegalStateException.class, () -> badPrintDs.println(0, badPrintDs.size(), badPrintDs.columnNames(), "PREFIX:", sw));
+        assertEquals("", sw.toString());
+
+        final RowDataset okDs = sample();
+        final java.util.function.Supplier<Tuple2<java.io.Writer, int[]>> failingWriterSupplier = () -> {
+            final int[] attempts = { 0 };
+            final java.io.Writer w = new java.io.Writer() {
+                @Override
+                public void write(final char[] cbuf, final int off, final int len) throws java.io.IOException {
+                    attempts[0]++;
+                    throw new java.io.IOException("writer failed");
+                }
+
+                @Override
+                public void flush() throws java.io.IOException {
+                    attempts[0]++;
+                    throw new java.io.IOException("flush failed");
+                }
+
+                @Override
+                public void close() {
+                }
+            };
+            return Tuple.of(w, attempts);
+        };
+
+        final Tuple2<java.io.Writer, int[]> pw = failingWriterSupplier.get();
+        assertThrows(com.landawn.abacus.exception.UncheckedIOException.class, () -> okDs.println(0, okDs.size(), okDs.columnNames(), "P:", pw._1));
+        assertEquals(1, pw._2[0]);
+
+        final Tuple2<java.io.Writer, int[]> jw = failingWriterSupplier.get();
+        assertThrows(com.landawn.abacus.exception.UncheckedIOException.class, () -> okDs.toJson(jw._1));
+        assertEquals(1, jw._2[0]);
+
+        final Tuple2<java.io.Writer, int[]> xw = failingWriterSupplier.get();
+        assertThrows(com.landawn.abacus.exception.UncheckedIOException.class, () -> okDs.toXml(xw._1));
+        assertEquals(1, xw._2[0]);
+
+        final Tuple2<java.io.Writer, int[]> cw = failingWriterSupplier.get();
+        assertThrows(com.landawn.abacus.exception.UncheckedIOException.class, () -> okDs.toCsv(cw._1));
+        assertEquals(1, cw._2[0]);
+
+        final java.util.function.Supplier<Tuple2<java.io.OutputStream, int[]>> failingStreamSupplier = () -> {
+            final int[] attempts = { 0 };
+            final java.io.OutputStream os = new java.io.OutputStream() {
+                @Override
+                public void write(final int b) throws java.io.IOException {
+                    attempts[0]++;
+                    throw new java.io.IOException("stream failed");
+                }
+
+                @Override
+                public void write(final byte[] b, final int off, final int len) throws java.io.IOException {
+                    attempts[0]++;
+                    throw new java.io.IOException("stream failed");
+                }
+
+                @Override
+                public void flush() throws java.io.IOException {
+                    attempts[0]++;
+                    throw new java.io.IOException("stream flush failed");
+                }
+            };
+            return Tuple.of(os, attempts);
+        };
+
+        final Tuple2<java.io.OutputStream, int[]> jos = failingStreamSupplier.get();
+        assertThrows(com.landawn.abacus.exception.UncheckedIOException.class, () -> okDs.toJson(jos._1));
+        assertEquals(1, jos._2[0]);
+
+        final Tuple2<java.io.OutputStream, int[]> xos = failingStreamSupplier.get();
+        assertThrows(com.landawn.abacus.exception.UncheckedIOException.class, () -> okDs.toXml(xos._1));
+        assertEquals(1, xos._2[0]);
+    }
+
+    private record ReviewImmutableRow(String a, int b) {
+    }
+
+    @Test
+    public void testReview_toListEmptyRangeValidatesRowSupplierObjectArrayCapacityUpFront() {
+        final RowDataset ds = ds3(Arrays.asList("a", "b"), new Object[] { "x", 1 }, new Object[] { "y", 2 });
+        assertThrows(IllegalArgumentException.class, () -> ds.toList(0, 0, n -> new Object[1]));
+        assertThrows(IllegalArgumentException.class, () -> ds.toList(0, 0, Arrays.asList("a", "b"), n -> new Object[1]));
+        assertTrue(ds.toList(0, 0, n -> new Object[2]).isEmpty());
+        assertTrue(ds.toList(0, 0, n -> new Object[3]).isEmpty());
+
+        final RowDataset emptyDs = new RowDataset(Arrays.asList("a", "b"), Arrays.<List<Object>> asList(new ArrayList<>(), new ArrayList<>()));
+        assertThrows(IllegalArgumentException.class, () -> emptyDs.toList(n -> new Object[1]));
+        assertTrue(emptyDs.toList(n -> new Object[2]).isEmpty());
+
+        // Stream rowSupplier overloads also fail eagerly on unsupported types and immutable records even on empty ranges.
+        assertThrows(IllegalArgumentException.class, () -> ds.stream(0, 0, n -> "unsupported"));
+        assertThrows(UnsupportedOperationException.class, () -> ds.stream(0, 0, n -> new ReviewImmutableRow("x", 1)));
+
+        // Rollup and cube fail fast with ConcurrentModificationException on invalidated slices.
+        final Dataset slice = ds.slice(0, 1);
+        ds.addRow(new Object[] { "z", 3 });
+        assertThrows(java.util.ConcurrentModificationException.class, () -> slice.rollup(Arrays.asList("a")));
+        assertThrows(java.util.ConcurrentModificationException.class, () -> slice.cube(Arrays.asList("a")));
+    }
+
+    @Test
+    public void testConvertColumns_keySetEntrySetOrderMismatch() {
+        // Map whose keySet() and entrySet() iterate in opposite orders must pair each column with its own target type.
+        final RowDataset ds = ds3(Arrays.asList("a", "b"), new Object[] { "1", "2" }, new Object[] { "3", "4" });
+        final Map<String, Class<?>> mismatchedOrderMap = new java.util.AbstractMap<>() {
+            @Override
+            public Set<String> keySet() {
+                final java.util.LinkedHashSet<String> keys = new java.util.LinkedHashSet<>();
+                keys.add("a");
+                keys.add("b");
+                return keys;
+            }
+
+            @Override
+            public Set<Entry<String, Class<?>>> entrySet() {
+                final java.util.LinkedHashSet<Entry<String, Class<?>>> entries = new java.util.LinkedHashSet<>();
+                entries.add(new SimpleImmutableEntry<>("b", Integer.class));
+                entries.add(new SimpleImmutableEntry<>("a", Long.class));
+                return entries;
+            }
+        };
+
+        ds.convertColumns(mismatchedOrderMap);
+        assertEquals(Arrays.asList(1L, 3L), ds.getColumn("a"));
+        assertEquals(Arrays.asList(2, 4), ds.getColumn("b"));
+    }
+
+    @Test
+    public void testUpdateAndReplaceCallbacksFreezingDatasetThrowIllegalStateException() {
+        final RowDataset ds1 = ds3(Arrays.asList("a"), new Object[] { 1 }, new Object[] { 2 });
+        assertThrows(IllegalStateException.class, () -> ds1.updateColumn("a", x -> {
+            ds1.freeze();
+            return 99;
+        }));
+        assertTrue(ds1.isFrozen());
+        assertEquals(Arrays.asList(1, 2), ds1.getColumn("a"));
+
+        final RowDataset ds2 = ds3(Arrays.asList("a"), new Object[] { 1 }, new Object[] { 2 });
+        assertThrows(IllegalStateException.class, () -> ds2.updateColumns(Arrays.asList("a"), (i, c, v) -> {
+            ds2.freeze();
+            return 99;
+        }));
+        assertTrue(ds2.isFrozen());
+        assertEquals(Arrays.asList(1, 2), ds2.getColumn("a"));
+
+        final RowDataset ds3a = ds3(Arrays.asList("a"), new Object[] { 1 }, new Object[] { 2 });
+        assertThrows(IllegalStateException.class, () -> ds3a.updateAll(x -> {
+            ds3a.freeze();
+            return 99;
+        }));
+        assertTrue(ds3a.isFrozen());
+        assertEquals(Arrays.asList(1, 2), ds3a.getColumn("a"));
+
+        final RowDataset ds3b = ds3(Arrays.asList("a"), new Object[] { 1 }, new Object[] { 2 });
+        assertThrows(IllegalStateException.class, () -> ds3b.updateAll((i, c, v) -> {
+            ds3b.freeze();
+            return 99;
+        }));
+        assertTrue(ds3b.isFrozen());
+        assertEquals(Arrays.asList(1, 2), ds3b.getColumn("a"));
+
+        final RowDataset ds4a = ds3(Arrays.asList("a"), new Object[] { 1 }, new Object[] { 2 });
+        assertThrows(IllegalStateException.class, () -> ds4a.replaceIf(x -> {
+            ds4a.freeze();
+            return true;
+        }, 99));
+        assertTrue(ds4a.isFrozen());
+        assertEquals(Arrays.asList(1, 2), ds4a.getColumn("a"));
+
+        final RowDataset ds4b = ds3(Arrays.asList("a"), new Object[] { 1 }, new Object[] { 2 });
+        assertThrows(IllegalStateException.class, () -> ds4b.replaceIf((i, c, v) -> {
+            ds4b.freeze();
+            return true;
+        }, 99));
+        assertTrue(ds4b.isFrozen());
+        assertEquals(Arrays.asList(1, 2), ds4b.getColumn("a"));
+    }
+
+    @Test
+    public void testToXml_processingInstructionsAndStrictCharRefValidation() throws Exception {
+        // Test checkXmlCharacters directly for processing instructions and strict XML 1.0 numeric char refs.
+        final java.lang.reflect.Method checkXml = RowDataset.class.getDeclaredMethod("checkXmlCharacters", String.class, boolean.class, int.class,
+                String.class);
+        checkXml.setAccessible(true);
+
+        // Valid processing instruction containing literal "&#0;" must be accepted (char refs are literal inside PIs).
+        checkXml.invoke(null, "<?note &#0;?>", true, 0, "c");
+
+        // Processing instruction containing "<!--" must close at "?>" so invalid "&#0;" after it is still caught.
+        final java.lang.reflect.InvocationTargetException piMaskEx = assertThrows(java.lang.reflect.InvocationTargetException.class,
+                () -> checkXml.invoke(null, "<?note <!-- ?>&#0;", true, 0, "c"));
+        org.junit.jupiter.api.Assertions.assertInstanceOf(IllegalArgumentException.class, piMaskEx.getCause());
+
+        // Strict XML 1.0 [66] CharRef: leading '+' and non-ASCII Unicode digits (e.g. Arabic-Indic '٦٥') must be rejected.
+        for (final String malformed : new String[] { "&#x+41;", "&#+65;", "&#-65;", "&#\u0666\u0665;", "&#x\u0664\u0661;", "&#;", "&#x;", "&#x110000;" }) {
+            final java.lang.reflect.InvocationTargetException ex = assertThrows(java.lang.reflect.InvocationTargetException.class,
+                    () -> checkXml.invoke(null, malformed, true, 0, "c"), "Expected rejection for: " + malformed);
+            org.junit.jupiter.api.Assertions.assertInstanceOf(IllegalArgumentException.class, ex.getCause(), malformed);
+        }
+
+        // Valid ASCII decimal and hex char references remain accepted.
+        checkXml.invoke(null, "&#65;&#x41;&#x1F600;", true, 0, "c");
+    }
+
+    // ---- deep review 2026-11-15 end ----
+
+    // ---- 2026-11-24: freezing callbacks, groupBy modification checks, pooled export writers after a failure ----
+
+    private static void assertUnchangedSample(final RowDataset ds) {
+        assertTrue(ds.isFrozen());
+        assertEquals(Arrays.asList("id", "name", "age"), ds.columnNames());
+        assertEquals(Arrays.asList(1, 2, 3), ds.getColumn("id"));
+        assertEquals(Arrays.asList("a", "b", "c"), ds.getColumn("name"));
+        assertEquals(Arrays.asList(10, 20, 30), ds.getColumn("age"));
+    }
+
+    @Test
+    public void testAddColumnCallbacksFreezingDatasetThrowIllegalStateException() {
+        // The callback runs while the Dataset is still mutable; freezing it from inside the callback must stop the
+        // operation with the frozen-state IllegalStateException before the new column is published.
+        final RowDataset ds1 = sample();
+        assertThrows(IllegalStateException.class, () -> ds1.addColumn("x", "id", v -> {
+            ds1.freeze();
+            return v;
+        }));
+        assertUnchangedSample(ds1);
+
+        final RowDataset ds1p = sample();
+        assertThrows(IllegalStateException.class, () -> ds1p.addColumn(0, "x", "id", v -> {
+            ds1p.freeze();
+            return v;
+        }));
+        assertUnchangedSample(ds1p);
+
+        final RowDataset ds2 = sample();
+        assertThrows(IllegalStateException.class, () -> ds2.addColumn("x", Arrays.asList("id", "age"), (DisposableObjArray row) -> {
+            ds2.freeze();
+            return row.get(0);
+        }));
+        assertUnchangedSample(ds2);
+
+        final RowDataset ds2p = sample();
+        assertThrows(IllegalStateException.class, () -> ds2p.addColumn(1, "x", Arrays.asList("id", "age"), (DisposableObjArray row) -> {
+            ds2p.freeze();
+            return row.get(0);
+        }));
+        assertUnchangedSample(ds2p);
+
+        final RowDataset ds3 = sample();
+        assertThrows(IllegalStateException.class, () -> ds3.addColumn("x", Tuple.of("id", "age"), (a, b) -> {
+            ds3.freeze();
+            return a;
+        }));
+        assertUnchangedSample(ds3);
+
+        final RowDataset ds3p = sample();
+        assertThrows(IllegalStateException.class, () -> ds3p.addColumn(2, "x", Tuple.of("id", "age"), (a, b) -> {
+            ds3p.freeze();
+            return a;
+        }));
+        assertUnchangedSample(ds3p);
+
+        final RowDataset ds4 = sample();
+        assertThrows(IllegalStateException.class, () -> ds4.addColumn("x", Tuple.of("id", "name", "age"), (a, b, c) -> {
+            ds4.freeze();
+            return a;
+        }));
+        assertUnchangedSample(ds4);
+
+        final RowDataset ds4p = sample();
+        assertThrows(IllegalStateException.class, () -> ds4p.addColumn(3, "x", Tuple.of("id", "name", "age"), (a, b, c) -> {
+            ds4p.freeze();
+            return a;
+        }));
+        assertUnchangedSample(ds4p);
+    }
+
+    @Test
+    public void testDivideColumnCallbacksFreezingDatasetThrowIllegalStateException() {
+        final RowDataset ds1 = sample();
+        assertThrows(IllegalStateException.class, () -> ds1.divideColumn("name", Arrays.asList("n1", "n2"), v -> {
+            ds1.freeze();
+            return Arrays.asList(v, v);
+        }));
+        assertUnchangedSample(ds1);
+
+        final RowDataset ds2 = sample();
+        assertThrows(IllegalStateException.class, () -> ds2.divideColumn("name", Arrays.asList("n1", "n2"), (Object v, Object[] output) -> {
+            ds2.freeze();
+            output[0] = v;
+            output[1] = v;
+        }));
+        assertUnchangedSample(ds2);
+
+        final RowDataset ds3 = sample();
+        assertThrows(IllegalStateException.class,
+                () -> ds3.divideColumn("name", Tuple.of("n1", "n2"), (Object v, com.landawn.abacus.util.Pair<Object, Object> output) -> {
+                    ds3.freeze();
+                    output.set(v, v);
+                }));
+        assertUnchangedSample(ds3);
+
+        final RowDataset ds4 = sample();
+        assertThrows(IllegalStateException.class,
+                () -> ds4.divideColumn("name", Tuple.of("n1", "n2", "n3"), (Object v, com.landawn.abacus.util.Triple<Object, Object, Object> output) -> {
+                    ds4.freeze();
+                    output.set(v, v, v);
+                }));
+        assertUnchangedSample(ds4);
+    }
+
+    @Test
+    public void testRenameColumnsCallbackFreezingDatasetThrowsIllegalStateException() {
+        final RowDataset ds1 = sample();
+        assertThrows(IllegalStateException.class, () -> ds1.renameColumns(Arrays.asList("id", "age"), c -> {
+            ds1.freeze();
+            return c + "_new";
+        }));
+        assertUnchangedSample(ds1);
+
+        final RowDataset ds2 = sample();
+        assertThrows(IllegalStateException.class, () -> ds2.renameColumns(c -> {
+            ds2.freeze();
+            return c + "_new";
+        }));
+        assertUnchangedSample(ds2);
+    }
+
+    @Test
+    public void testConvertColumnsFreezingDuringTheCallThrowsIllegalStateException() {
+        // 1) The caller's map freezes the Dataset while its entries are being read.
+        final RowDataset ds1 = sample();
+        final Map<String, Class<?>> freezingMap = new LinkedHashMap<>() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public Set<Map.Entry<String, Class<?>>> entrySet() {
+                ds1.freeze();
+                return super.entrySet();
+            }
+        };
+        freezingMap.put("id", String.class);
+        assertThrows(IllegalStateException.class, () -> ds1.convertColumns(freezingMap));
+        assertUnchangedSample(ds1);
+
+        // 2) A cell value freezes the Dataset while it is being converted (String conversion calls toString()).
+        final RowDataset[] ref = new RowDataset[1];
+        final Object freezingCell = new Object() {
+            @Override
+            public String toString() {
+                ref[0].freeze();
+                return "frozen";
+            }
+        };
+        final RowDataset ds2 = ds3(Arrays.asList("a", "b"), new Object[] { freezingCell, 1 }, new Object[] { 2, 3 });
+        ref[0] = ds2;
+        final Map<String, Class<?>> targets = new LinkedHashMap<>();
+        targets.put("a", String.class);
+        targets.put("b", String.class);
+        assertThrows(IllegalStateException.class, () -> ds2.convertColumns(targets));
+        assertTrue(ds2.isFrozen());
+        // Nothing is written back: every selected column keeps its original values.
+        assertTrue(ds2.getColumn("a").get(0) == freezingCell);
+        assertEquals(2, (Integer) ds2.getColumn("a").get(1));
+        assertEquals(Arrays.asList(1, 3), ds2.getColumn("b"));
+    }
+
+    /** Returns one of the private writer pools of {@code Objectory}, for a test that must control its exact contents. */
+    @SuppressWarnings("unchecked")
+    private static java.util.Queue<Object> objectoryPool(final String fieldName) throws Exception {
+        final java.lang.reflect.Field field = Objectory.class.getDeclaredField(fieldName);
+        field.setAccessible(true);
+
+        return (java.util.Queue<Object>) field.get(null);
+    }
+
+    /**
+     * Runs {@code failingExport} on a drained pool, then checks that every writer it pooled was cleared and that the next
+     * export, which borrows exactly those writers, produces {@code expected} - nothing of the failed export leaks into it.
+     */
+    private static void assertFailedExportPoolsAClearedWriter(final String poolName, final Class<? extends Throwable> expectedError,
+            final org.junit.jupiter.api.function.Executable failingExport, final java.util.function.Supplier<String> nextExport, final String expected)
+            throws Exception {
+        final java.util.Queue<Object> pool = objectoryPool(poolName);
+        final List<Object> saved = new ArrayList<>();
+
+        for (Object pooled = pool.poll(); pooled != null; pooled = pool.poll()) {
+            saved.add(pooled);
+        }
+
+        try {
+            assertThrows(expectedError, failingExport, poolName);
+            // JSON exports also borrow a scratch writer from the same pool, so one failed export can pool two writers.
+            assertTrue(pool.size() >= 1, poolName + ": the failed export's writers are reset and pooled");
+            final List<Object> failedWriters = new ArrayList<>(pool);
+
+            for (final Object pooled : failedWriters) {
+                final BufferedWriter failed = (BufferedWriter) pooled;
+                assertEquals(0, failed.nextChar, poolName);
+                assertEquals(0, failed.count, poolName);
+                assertNull(failed._cbuf, poolName);
+                assertNull(failed.value, poolName);
+                assertNull(failed.out, poolName);
+            }
+
+            assertEquals(expected, nextExport.get(), poolName + ": the next borrower must start empty");
+            // The next export borrowed (and returned) exactly the writers the failed export pooled.
+            assertEquals(failedWriters.size(), pool.size(), poolName);
+            assertTrue(failedWriters.stream().allMatch(w -> pool.stream().anyMatch(p -> p == w)), poolName);
+        } finally {
+            pool.clear();
+            pool.addAll(saved);
+        }
+    }
+
+    private static java.io.Writer exportTarget(final boolean failOnWrite, final StringBuilder accepted) {
+        return new java.io.Writer() {
+            @Override
+            public void write(final char[] cbuf, final int off, final int len) throws java.io.IOException {
+                if (failOnWrite) {
+                    throw new java.io.IOException("write failed");
+                }
+
+                accepted.append(cbuf, off, len);
+            }
+
+            @Override
+            public void flush() throws java.io.IOException {
+                throw new java.io.IOException("flush failed");
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+    }
+
+    private static java.io.OutputStream failingExportStream() {
+        return new java.io.OutputStream() {
+            @Override
+            public void write(final int b) throws java.io.IOException {
+                throw new java.io.IOException("stream failed");
+            }
+        };
+    }
+
+    @Test
+    public void testFailedExportToWriterOrStreamNeverHandsStaleContentToTheNextBorrower() throws Exception {
+        final RowDataset ds = sample();
+        final String csv = ds.toCsv();
+        final String json = ds.toJson();
+        final String xml = ds.toXml();
+        final java.io.StringWriter printed = new java.io.StringWriter();
+        ds.println(printed);
+        final String table = printed.toString();
+
+        final java.util.function.Function<java.util.function.Consumer<java.io.Writer>, java.util.function.Supplier<String>> toWriter = export -> () -> {
+            final java.io.StringWriter sw = new java.io.StringWriter();
+            export.accept(sw);
+            return sw.toString();
+        };
+        final java.util.function.Function<java.util.function.Consumer<java.io.OutputStream>, java.util.function.Supplier<String>> toStream = export -> () -> {
+            final java.io.ByteArrayOutputStream os = new java.io.ByteArrayOutputStream();
+            export.accept(os);
+            return os.toString(java.nio.charset.StandardCharsets.UTF_8);
+        };
+        final String csvPool = CsvUtil.isBackSlashEscapeCharForWrite() ? "backSlashBufferedCsvWriterPool" : "bufferedCsvWriterPool";
+        final Class<com.landawn.abacus.exception.UncheckedIOException> ioError = com.landawn.abacus.exception.UncheckedIOException.class;
+
+        for (final boolean failOnWrite : new boolean[] { true, false }) {
+            final StringBuilder accepted = new StringBuilder();
+
+            assertFailedExportPoolsAClearedWriter(csvPool, ioError, () -> ds.toCsv(exportTarget(failOnWrite, accepted)), toWriter.apply(ds::toCsv), csv);
+            assertFailedExportPoolsAClearedWriter("bufferedJsonWriterPool", ioError, () -> ds.toJson(exportTarget(failOnWrite, accepted)),
+                    toWriter.apply(ds::toJson), json);
+            assertFailedExportPoolsAClearedWriter("bufferedXmlWriterPool", ioError, () -> ds.toXml(exportTarget(failOnWrite, accepted)),
+                    toWriter.apply(ds::toXml), xml);
+            assertFailedExportPoolsAClearedWriter("bufferedWriterPool", ioError, () -> ds.println(exportTarget(failOnWrite, accepted)),
+                    toWriter.apply(ds::println), table);
+        }
+
+        assertFailedExportPoolsAClearedWriter("bufferedJsonWriterPool", ioError, () -> ds.toJson(failingExportStream()), toStream.apply(ds::toJson), json);
+        assertFailedExportPoolsAClearedWriter("bufferedXmlWriterPool", ioError, () -> ds.toXml(failingExportStream()), toStream.apply(ds::toXml), xml);
+    }
+
+    @Test
+    public void testFailedExportToStringNeverHandsStaleContentToTheNextBorrower() throws Exception {
+        // The String overloads write into an internal-buffer writer; a value rejected half-way leaves the rows before it
+        // in that buffer, and the writer is recycled in the finally block.
+        final RowDataset ok = sample();
+        final RowDataset badJson = ds3(Arrays.asList("id", "d"), new Object[] { 1, 1.5d }, new Object[] { 2, Double.NaN });
+        final RowDataset badXml = ds3(Arrays.asList("id", "s"), new Object[] { 1, "fine" }, new Object[] { 2, "bad\u0001" });
+
+        assertFailedExportPoolsAClearedWriter("bufferedJsonWriterPool", IllegalArgumentException.class, badJson::toJson, ok::toJson, ok.toJson());
+        assertFailedExportPoolsAClearedWriter("bufferedXmlWriterPool", IllegalArgumentException.class, badXml::toXml, ok::toXml, ok.toXml());
+    }
+
+    private static RowDataset unsortedWithDuplicates() {
+        return ds3(Arrays.asList("id", "name"), new Object[] { 3, "c" }, new Object[] { 1, "a" }, new Object[] { 1, "a" }, new Object[] { 2, "b" });
+    }
+
+    private static void assertFrozenAndUnchanged(final RowDataset ds) {
+        assertTrue(ds.isFrozen());
+        assertEquals(Arrays.asList("id", "name"), ds.columnNames());
+        assertEquals(Arrays.asList(3, 1, 1, 2), ds.getColumn("id"));
+        assertEquals(Arrays.asList("c", "a", "a", "b"), ds.getColumn("name"));
+    }
+
+    @Test
+    public void testUpdateRowCallbackFreezingDatasetThrowsIllegalStateException() {
+        final RowDataset ds = unsortedWithDuplicates();
+        assertThrows(IllegalStateException.class, () -> ds.updateRow(0, v -> {
+            ds.freeze();
+            return v + "!";
+        }));
+        assertFrozenAndUnchanged(ds);
+    }
+
+    @Test
+    public void testUpdateRowsCallbackFreezingDatasetThrowsIllegalStateException() {
+        final RowDataset ds = unsortedWithDuplicates();
+        assertThrows(IllegalStateException.class, () -> ds.updateRows(new int[] { 0, 1 }, (i, c, v) -> {
+            ds.freeze();
+            return v + "!";
+        }));
+        assertFrozenAndUnchanged(ds);
+    }
+
+    @Test
+    public void testRemoveDuplicateRowsByKeyExtractorFreezingDatasetThrowsIllegalStateException() {
+        final RowDataset ds = unsortedWithDuplicates();
+        assertThrows(IllegalStateException.class, () -> ds.removeDuplicateRowsBy("id", v -> {
+            ds.freeze();
+            return v;
+        }));
+        assertFrozenAndUnchanged(ds);
+    }
+
+    @Test
+    public void testRemoveDuplicateRowsByColumnsKeyExtractorFreezingDatasetThrowsIllegalStateException() {
+        final RowDataset ds = unsortedWithDuplicates();
+        assertThrows(IllegalStateException.class, () -> ds.removeDuplicateRowsBy(Arrays.asList("id", "name"), (DisposableObjArray row) -> {
+            ds.freeze();
+            return row.get(0);
+        }));
+        assertFrozenAndUnchanged(ds);
+    }
+
+    @Test
+    public void testSortByComparatorFreezingDatasetThrowsIllegalStateException() {
+        final RowDataset ds1 = unsortedWithDuplicates();
+        assertThrows(IllegalStateException.class, () -> ds1.sortBy("id", (Integer a, Integer b) -> {
+            ds1.freeze();
+            return a.compareTo(b);
+        }));
+        assertFrozenAndUnchanged(ds1);
+
+        final RowDataset ds2 = unsortedWithDuplicates();
+        assertThrows(IllegalStateException.class, () -> ds2.sortBy(Arrays.asList("id", "name"), (Object[] a, Object[] b) -> {
+            ds2.freeze();
+            return ((Integer) a[0]).compareTo((Integer) b[0]);
+        }));
+        assertFrozenAndUnchanged(ds2);
+    }
+
+    @Test
+    public void testSortByKeyExtractorFreezingDatasetThrowsIllegalStateException() {
+        final RowDataset ds = unsortedWithDuplicates();
+        assertThrows(IllegalStateException.class, () -> ds.sortBy(Arrays.asList("id", "name"), (DisposableObjArray row) -> {
+            ds.freeze();
+            return (Integer) row.get(0);
+        }));
+        assertFrozenAndUnchanged(ds);
+    }
+
+    // N.parallelSort falls back to a sequential sort for 2,000 or fewer elements, so these tests use more rows.
+    private static final int PARALLEL_SORT_ROW_COUNT = 2500;
+
+    // ids PARALLEL_SORT_ROW_COUNT..1 (descending, so every sort has to move rows), names "n" + id.
+    private static RowDataset descendingIdsForParallelSort() {
+        final List<Object> ids = new ArrayList<>(PARALLEL_SORT_ROW_COUNT);
+        final List<Object> names = new ArrayList<>(PARALLEL_SORT_ROW_COUNT);
+
+        for (int id = PARALLEL_SORT_ROW_COUNT; id >= 1; id--) {
+            ids.add(id);
+            names.add("n" + id);
+        }
+
+        final List<List<Object>> columns = new ArrayList<>();
+        columns.add(ids);
+        columns.add(names);
+
+        return new RowDataset(new ArrayList<>(Arrays.asList("id", "name")), columns);
+    }
+
+    private static void assertFrozenAndStillDescending(final RowDataset ds) {
+        assertTrue(ds.isFrozen());
+        assertEquals(PARALLEL_SORT_ROW_COUNT, ds.size());
+        assertEquals((Object) PARALLEL_SORT_ROW_COUNT, ds.get(0, 0));
+        assertEquals("n" + PARALLEL_SORT_ROW_COUNT, ds.get(0, 1));
+        assertEquals((Object) (PARALLEL_SORT_ROW_COUNT / 2), ds.get(PARALLEL_SORT_ROW_COUNT / 2, 0));
+        assertEquals((Object) 1, ds.get(PARALLEL_SORT_ROW_COUNT - 1, 0));
+        assertEquals("n1", ds.get(PARALLEL_SORT_ROW_COUNT - 1, 1));
+    }
+
+    // A sort key whose compareTo() freezes the Dataset: it runs inside the (parallel) sort itself.
+    private static final class FreezingComparableKey implements Comparable<FreezingComparableKey> {
+        private final int value;
+        private final RowDataset toFreeze;
+
+        FreezingComparableKey(final int value, final RowDataset toFreeze) {
+            this.value = value;
+            this.toFreeze = toFreeze;
+        }
+
+        @Override
+        public int compareTo(final FreezingComparableKey other) {
+            toFreeze.freeze();
+            return Integer.compare(value, other.value);
+        }
+    }
+
+    @Test
+    public void testParallelSortByComparatorFreezingDatasetThrowsIllegalStateException() {
+        final RowDataset ds1 = descendingIdsForParallelSort();
+        assertThrows(IllegalStateException.class, () -> ds1.parallelSortBy("id", (Integer a, Integer b) -> {
+            ds1.freeze();
+            return a.compareTo(b);
+        }));
+        assertFrozenAndStillDescending(ds1);
+
+        final RowDataset ds2 = descendingIdsForParallelSort();
+        assertThrows(IllegalStateException.class, () -> ds2.parallelSortBy(Arrays.asList("id", "name"), (Object[] a, Object[] b) -> {
+            ds2.freeze();
+            return ((Integer) a[0]).compareTo((Integer) b[0]);
+        }));
+        assertFrozenAndStillDescending(ds2);
+    }
+
+    @Test
+    public void testParallelSortByKeyExtractorFreezingDatasetThrowsIllegalStateException() {
+        // The keyExtractor itself freezes: detected while the keys are extracted, before the sort.
+        final RowDataset ds = descendingIdsForParallelSort();
+        assertThrows(IllegalStateException.class, () -> ds.parallelSortBy(Arrays.asList("id", "name"), (DisposableObjArray row) -> {
+            ds.freeze();
+            return (Integer) row.get(0);
+        }));
+        assertFrozenAndStillDescending(ds);
+
+        // The extracted key's compareTo() freezes: that happens inside the parallel sort.
+        final RowDataset ds2 = descendingIdsForParallelSort();
+        assertThrows(IllegalStateException.class,
+                () -> ds2.parallelSortBy(Arrays.asList("id", "name"), (DisposableObjArray row) -> new FreezingComparableKey((Integer) row.get(0), ds2)));
+        assertFrozenAndStillDescending(ds2);
+    }
+
+    // A de-duplication key whose hashCode() runs an action (freeze / structural modification) on the owning Dataset.
+    private static final class HashCallbackKey {
+        private final int value;
+        private final Runnable onHashCode;
+
+        HashCallbackKey(final int value, final Runnable onHashCode) {
+            this.value = value;
+            this.onHashCode = onHashCode;
+        }
+
+        @Override
+        public int hashCode() {
+            if (onHashCode != null) {
+                onHashCode.run();
+            }
+
+            return value;
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            return obj instanceof HashCallbackKey && ((HashCallbackKey) obj).value == value;
+        }
+    }
+
+    // Same rows as unsortedWithDuplicates(), but the id cells are keys; only the LAST row's hashCode() runs the action.
+    private static RowDataset keyCellsWithDuplicates(final java.util.function.Consumer<RowDataset> lastRowHashCodeAction) {
+        final RowDataset[] ref = new RowDataset[1];
+        final Runnable action = () -> lastRowHashCodeAction.accept(ref[0]);
+        ref[0] = ds3(Arrays.asList("id", "name"), new Object[] { new HashCallbackKey(3, null), "c" }, new Object[] { new HashCallbackKey(1, null), "a" },
+                new Object[] { new HashCallbackKey(1, null), "a" }, new Object[] { new HashCallbackKey(2, action), "b" });
+        return ref[0];
+    }
+
+    private static void assertKeyCellsUnchanged(final RowDataset ds, final int expectedSize) {
+        assertEquals(expectedSize, ds.size());
+        assertEquals(Arrays.asList("c", "a", "a", "b"), ds.getColumn("name").subList(0, 4));
+
+        for (int i = 0; i < 4; i++) {
+            assertEquals(new int[] { 3, 1, 1, 2 }[i], ((HashCallbackKey) ds.get(i, 0)).value);
+        }
+    }
+
+    @Test
+    public void testRemoveDuplicateRowsByKeyHashCodeFreezingDatasetOnLastRowThrowsIllegalStateException() {
+        // (String, Function): only the key extracted from the last row (id 2) freezes, from its hashCode().
+        final RowDataset ds1 = unsortedWithDuplicates();
+        assertThrows(IllegalStateException.class,
+                () -> ds1.removeDuplicateRowsBy("id", v -> new HashCallbackKey((Integer) v, (Integer) v == 2 ? ds1::freeze : null)));
+        assertFrozenAndUnchanged(ds1);
+
+        // (Collection, Function)
+        final RowDataset ds2 = unsortedWithDuplicates();
+        assertThrows(IllegalStateException.class, () -> ds2.removeDuplicateRowsBy(Arrays.asList("id", "name"),
+                (DisposableObjArray row) -> new HashCallbackKey((Integer) row.get(0), (Integer) row.get(0) == 2 ? ds2::freeze : null)));
+        assertFrozenAndUnchanged(ds2);
+
+        // (String): the last row's key cell freezes from its hashCode().
+        final RowDataset ds3 = keyCellsWithDuplicates(RowDataset::freeze);
+        assertThrows(IllegalStateException.class, () -> ds3.removeDuplicateRowsBy("id"));
+        assertTrue(ds3.isFrozen());
+        assertKeyCellsUnchanged(ds3, 4);
+
+        // (Collection)
+        final RowDataset ds4 = keyCellsWithDuplicates(RowDataset::freeze);
+        assertThrows(IllegalStateException.class, () -> ds4.removeDuplicateRowsBy(Arrays.asList("id", "name")));
+        assertTrue(ds4.isFrozen());
+        assertKeyCellsUnchanged(ds4, 4);
+    }
+
+    @Test
+    public void testDistinctByWithCustomKeyHashCode() {
+        // A key callback that leaves the Dataset alone is unaffected.
+        final RowDataset ds5 = keyCellsWithDuplicates(ds -> {
+        });
+        assertEquals(3, ds5.distinctBy("id").size());
+        assertEquals(3, ds5.distinctBy(Arrays.asList("id", "name")).size());
+    }
+
+    public static class NamedRow {
+        private int id;
+        private String name;
+
+        public int getId() {
+            return id;
+        }
+
+        public void setId(final int id) {
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    // "name." = a NON-bean property plus a trailing separator. r141 threw UnsupportedOperationException ("Property: name
+    // in class: ... is not a bean type") under both missing-property policies.
+    @Test
+    public void testTrailingDotColumnNameWithNonBeanPrefixIsAnUnmatchedProperty() {
+        final RowDataset ds = ds3(Arrays.asList("id", "name."), new Object[] { 1, "x" });
+
+        final NamedRow row = ds.getRow(0, NamedRow.class);
+        assertEquals(1, row.getId());
+        assertNull(row.getName());
+
+        final List<NamedRow> list = ds.toList(NamedRow.class);
+        assertEquals(1, list.size());
+        assertEquals(1, list.get(0).getId());
+        assertNull(list.get(0).getName());
+
+        final List<NamedRow> entities = ds.toEntities(null, NamedRow.class);
+        assertEquals(1, entities.size());
+        assertEquals(1, entities.get(0).getId());
+        assertNull(entities.get(0).getName());
+
+        final List<NamedRow> merged = ds.toMergedEntities("id", NamedRow.class);
+        assertEquals(1, merged.size());
+        assertEquals(1, merged.get(0).getId());
+        assertNull(merged.get(0).getName());
+
+        final Dataset strict = ds.withMissingPropertyPolicy(MissingPropertyPolicy.ERROR);
+        final String expected = "Property name. is not found in class";
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> strict.getRow(0, NamedRow.class)).getMessage().contains(expected));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> strict.toList(NamedRow.class)).getMessage().contains(expected));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> strict.toEntities(null, NamedRow.class)).getMessage().contains(expected));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> strict.toMergedEntities("id", NamedRow.class)).getMessage().contains(expected));
+    }
+
+    public record ValidatedChildItem(@com.landawn.abacus.annotation.Id long itemId, String sku) {
+        public ValidatedChildItem {
+            java.util.Objects.requireNonNull(sku, "sku must not be null");
+        }
+    }
+
+    public record ValidatedParentOrder(@com.landawn.abacus.annotation.Id long orderId, List<ValidatedChildItem> items) {
+    }
+
+    @Test
+    public void testWave9Regression_reversedColumnNamesImmutableRowsMergedEntitiesPropertiesAndDeadSlice() {
+        // columnNames().reversed() must not trigger the isColumnNameList identity fast path.
+        final Dataset ds = Dataset.rows(List.of("a", "b", "c"), new Object[][] { { 1, 2, 3 } });
+        final List<String> revCols = ds.columnNames().reversed();
+        final Dataset copiedRev = ds.copy(revCols);
+        assertEquals(List.of("c", "b", "a"), copiedRev.columnNames());
+        assertEquals(3, (int) copiedRev.get(0, 0));
+        assertEquals(1, (int) copiedRev.get(0, 2));
+
+        // Immutable* row types must return wrapped Immutable* instances, and EnumMap/AbstractQueue must be rejected.
+        final ImmutableList<?> rowList = ds.getRow(0, ImmutableList.class);
+        assertEquals(List.of(1, 2, 3), rowList);
+        final ImmutableMap<?, ?> rowMap = ds.getRow(0, ImmutableMap.class);
+        assertEquals(Map.of("a", 1, "b", 2, "c", 3), rowMap);
+        assertThrows(IllegalArgumentException.class, () -> ds.getRow(0, java.util.AbstractQueue.class));
+        assertThrows(IllegalArgumentException.class, () -> ds.getRow(0, java.util.EnumMap.class));
+
+        // toMergedEntities must skip all-null nested LEFT-JOIN rows and merge snake_case nested ID columns.
+        final Dataset joined = Dataset.rows(List.of("order_id", "items.item_id", "items.sku"),
+                new Object[][] { { 1L, null, null }, { 2L, 10L, "SKU-10" }, { 2L, 10L, "SKU-10" }, { 2L, 11L, "SKU-11" } });
+        final List<ValidatedParentOrder> orders = joined.toMergedEntities(ValidatedParentOrder.class);
+        assertEquals(2, orders.size());
+        assertTrue(orders.get(0).items() == null || orders.get(0).items().isEmpty());
+        assertEquals(2, orders.get(1).items().size());
+
+        // merge() must preserve a TreeMap(CASE_INSENSITIVE_ORDER) properties comparator.
+        final Map<String, Object> ciProps = new java.util.TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        ciProps.put("Key", "Val");
+        final Dataset emptyTarget = Dataset.rows(List.of("a"), new Object[][] {});
+        final Dataset sourceWithProps = new RowDataset(List.of("a"), List.of(new ArrayList<>(List.of(1))), ciProps);
+        emptyTarget.merge(sourceWithProps, List.of("a"));
+        assertEquals("Val", emptyTarget.getProperties().get("key"));
+
+        // stream() iterator toArray(null) must throw NPE before draining rows.
+        final var iter = ds.stream(n -> new HashMap<String, Object>()).iterator();
+        assertThrows(NullPointerException.class, () -> iter.toArray((Map[]) null));
+        assertTrue(iter.hasNext());
+
+        // cartesianProduct on an invalidated slice with overlapping column names must throw CME.
+        final Dataset parent = Dataset.rows(List.of("a"), new Object[][] { { 1 }, { 2 } });
+        final Dataset slice = parent.slice(0, 1);
+        parent.addRow(new Object[] { 3 });
+        assertThrows(java.util.ConcurrentModificationException.class, () -> slice.cartesianProduct(Dataset.rows(List.of("a"), new Object[][] { { 9 } })));
+    }
+
+    @com.landawn.abacus.annotation.AccessFieldByMethod
+    public static class RowMutatingBean {
+        private final Runnable onRead;
+        private int id;
+
+        public RowMutatingBean(final Runnable onRead) {
+            this.onRead = onRead;
+        }
+
+        public int getId() {
+            onRead.run();
+            return 99;
+        }
+
+        public void setId(final int id) {
+            this.id = id;
+        }
+    }
+
+    public static class PrefixMappedRowBean {
+        private PrefixMappedRowBean child;
+        private String k2;
+
+        public PrefixMappedRowBean getChild() {
+            return child;
+        }
+
+        public void setChild(final PrefixMappedRowBean child) {
+            this.child = child;
+        }
+
+        public String getK2() {
+            return k2;
+        }
+
+        public void setK2(final String k2) {
+            this.k2 = k2;
+        }
+    }
+
+    @Test
+    public void testZeroColumnAddColumnInvalidatesSliceAddRowGuardsImmutableRowTypesRightJoinAndPaginate() {
+        // 1. 0-column addColumn / addColumns bumps rowVersion so existing empty slices fail with CME
+        final Dataset zero1 = N.newEmptyDataset();
+        final Dataset slice1 = zero1.slice(0, 0);
+        zero1.addColumn("c1", List.of(10, 20));
+        assertThrows(java.util.ConcurrentModificationException.class, slice1::size);
+
+        final Dataset zero2 = N.newEmptyDataset();
+        final Dataset slice2 = zero2.slice(0, 0);
+        zero2.addColumns(List.of("c1"), List.of(List.of(10, 20)));
+        assertThrows(java.util.ConcurrentModificationException.class, slice2::size);
+
+        // 2. addRow / addRows: a mid-read freeze() still fails with IllegalStateException
+        final Dataset freezeGuardDs = Dataset.rows(List.of("id"), new Object[][] { { 1 } });
+        assertThrows(IllegalStateException.class, () -> freezeGuardDs.addRow(new RowMutatingBean(freezeGuardDs::freeze)));
+        assertEquals(1, freezeGuardDs.size());
+
+        final Dataset freezeGuardBatch = Dataset.rows(List.of("id"), new Object[][] { { 1 } });
+        assertThrows(IllegalStateException.class, () -> freezeGuardBatch.addRows(List.of(new RowMutatingBean(freezeGuardBatch::freeze))));
+        assertEquals(1, freezeGuardBatch.size());
+
+        // 3. Immutable* row materialization & stream(ImmutableList.class) & case-insensitive prefixAndFieldNameMap
+        final Dataset twoCol = Dataset.rows(List.of("k1", "k2"), new Object[][] { { "a", "b" }, { "c", "d" } });
+        org.junit.jupiter.api.Assertions.assertInstanceOf(ImmutableSet.class, twoCol.getRow(0, ImmutableSet.class));
+        org.junit.jupiter.api.Assertions.assertInstanceOf(ImmutableSortedSet.class, twoCol.getRow(0, ImmutableSortedSet.class));
+        org.junit.jupiter.api.Assertions.assertInstanceOf(ImmutableNavigableSet.class, twoCol.getRow(0, ImmutableNavigableSet.class));
+        org.junit.jupiter.api.Assertions.assertInstanceOf(ImmutableSortedMap.class, twoCol.getRow(0, ImmutableSortedMap.class));
+        org.junit.jupiter.api.Assertions.assertInstanceOf(ImmutableNavigableMap.class, twoCol.getRow(0, ImmutableNavigableMap.class));
+        org.junit.jupiter.api.Assertions.assertInstanceOf(ImmutableBiMap.class, twoCol.getRow(0, ImmutableBiMap.class));
+        assertThrows(IllegalArgumentException.class, () -> twoCol.getRow(0, java.util.EnumSet.class));
+
+        final List<ImmutableList> streamedImm = twoCol.stream(ImmutableList.class).toList();
+        assertEquals(2, streamedImm.size());
+        assertEquals(List.of("a", "b"), streamedImm.get(0));
+        final ImmutableList[] streamedArr = twoCol.stream(ImmutableList.class).toArray(ImmutableList[]::new);
+        assertEquals(2, streamedArr.length);
+
+        final Dataset prefixedDs = Dataset.rows(List.of("addr.k2"), new Object[][] { { "a" }, { "b" } });
+        final Map<String, String> ciPrefixMap = new java.util.TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        ciPrefixMap.put("ADDR", "child");
+        final List<PrefixMappedRowBean> mappedStreamRows = prefixedDs.stream(List.of("addr.k2"), ciPrefixMap, PrefixMappedRowBean.class).toList();
+        assertNotNull(mappedStreamRows.get(0).getChild());
+        assertEquals("a", mappedStreamRows.get(0).getChild().getK2());
+
+        // 4. Multi-key rightJoin when left dataset is empty (0 rows)
+        final Dataset emptyLeft = Dataset.rows(List.of("id1", "id2", "lval"), new Object[][] {});
+        final Dataset right = Dataset.rows(List.of("r1", "r2", "rval"), new Object[][] { { 1, 10, "x" }, { 2, 20, "y" } });
+        final Map<String, String> joinKeys = new java.util.LinkedHashMap<>();
+        joinKeys.put("id1", "r1");
+        joinKeys.put("id2", "r2");
+        final Dataset joinedFlat = emptyLeft.rightJoin(right, joinKeys);
+        assertEquals(2, joinedFlat.size());
+        assertNull(joinedFlat.get(0, 0));
+        assertEquals("x", joinedFlat.get(0, 5));
+
+        final Dataset joinedNested = emptyLeft.rightJoin(right, joinKeys, "rightRow", Map.class);
+        assertEquals(2, joinedNested.size());
+        assertEquals("y", ((Map<?, ?>) joinedNested.get(1, 3)).get("rval"));
+
+        final Dataset joinedCollected = emptyLeft.rightJoin(right, joinKeys, "rightRows", Map.class, ArrayList::new);
+        assertEquals(2, joinedCollected.size());
+        assertEquals(1, ((List<?>) joinedCollected.get(0, 3)).size());
+
+        // 5. PaginatedDataset.iterator() advance(n) and count()
+        final Dataset pagesSrc = Dataset.rows(List.of("v"), new Object[][] { { 1 }, { 2 }, { 3 }, { 4 }, { 5 } });
+        assertEquals(2L, pagesSrc.paginate(2).stream().skip(1).count());
+        assertEquals(3L, pagesSrc.paginate(2).stream().count());
+    }
+
+    @Test
+    public void testDivideColumnStreamPrefixMapLookupEmptyToMapSchemaValidationAndSliceRandomAccess() {
+        // 1. divideColumn replaces the source column with the new columns in place
+        final Dataset dsDivFn = Dataset.rows(List.of("id", "full"), new Object[][] { { 1, "a_b" } });
+        dsDivFn.divideColumn("full", List.of("c1", "c2"), (final String v) -> List.of(v.split("_")));
+        assertEquals(List.of("id", "c1", "c2"), dsDivFn.columnNames());
+        assertEquals("a", dsDivFn.get(0, 1));
+        assertEquals("b", dsDivFn.get(0, 2));
+
+        final Dataset dsDivBi = Dataset.rows(List.of("full", "id"), new Object[][] { { "x_y", 1 } });
+        dsDivBi.divideColumn("full", List.of("p1", "p2"), (final String v, final Object[] out) -> {
+            final String[] parts = v.split("_");
+            out[0] = parts[0];
+            out[1] = parts[1];
+        });
+        assertEquals(List.of("p1", "p2", "id"), dsDivBi.columnNames());
+        assertEquals("x", dsDivBi.get(0, 0));
+        assertEquals("y", dsDivBi.get(0, 1));
+
+        // 2. stream(columnNames, prefixAndFieldNameMap, beanClass) uses the caller's map as given (it is not copied into a
+        //    HashMap/TreeMap), so a map with its own key matching resolves prefixes exactly like toEntities does.
+        final Dataset streamSrc = Dataset.rows(List.of("ADDR.k2", "k2"), new Object[][] { { "valA", "valB" } });
+        final Map<String, String> caseInsensitivePrefixMap = new HashMap<>() {
+            @Override
+            public String get(final Object key) {
+                return super.get(key instanceof String str ? str.toLowerCase(java.util.Locale.ROOT) : key);
+            }
+
+            @Override
+            public boolean containsKey(final Object key) {
+                return super.containsKey(key instanceof String str ? str.toLowerCase(java.util.Locale.ROOT) : key);
+            }
+        };
+        caseInsensitivePrefixMap.put("addr", "child");
+
+        final List<PrefixMappedRowBean> streamed = streamSrc.stream(streamSrc.columnNames(), caseInsensitivePrefixMap, PrefixMappedRowBean.class).toList();
+        final List<PrefixMappedRowBean> entities = streamSrc.toEntities(caseInsensitivePrefixMap, PrefixMappedRowBean.class);
+        assertEquals(1, streamed.size());
+        assertEquals("valB", streamed.get(0).getK2());
+        assertNotNull(streamed.get(0).getChild());
+        assertEquals("valA", streamed.get(0).getChild().getK2());
+        assertEquals(entities.get(0).getChild().getK2(), streamed.get(0).getChild().getK2());
+
+        // 3. Empty-dataset toMap / toMultimap compile BeanRowPlan and reject non-bean nested parents
+        final Dataset emptyBadNested = Dataset.rows(List.of("id", "k2.nested"), new Object[0][0]);
+        assertThrows(UnsupportedOperationException.class, () -> emptyBadNested.toMap("id", List.of("k2.nested"), PrefixMappedRowBean.class));
+        assertThrows(UnsupportedOperationException.class, () -> emptyBadNested.toMultimap("id", List.of("k2.nested"), PrefixMappedRowBean.class));
+
+        // 4. getRow(int) and SliceColumn preserve RandomAccess, SliceColumn.toArray(T[]) works and checks validity,
+        //    and ImmutableList.copyOf(getRow(i)) copies rather than aliasing the live row view
+        final Dataset raDs = Dataset.rows(List.of("c1", "c2"), new Object[][] { { "r0c1", "r0c2" }, { "r1c1", "r1c2" }, { "r2c1", "r2c2" } });
+        final List<Object> rowView = raDs.getRow(0);
+        Assertions.assertInstanceOf(java.util.RandomAccess.class, rowView);
+        final ImmutableList<Object> rowCopy = ImmutableList.copyOf(rowView);
+        raDs.set(0, 0, "updated");
+        assertEquals("updated", rowView.get(0));
+        assertEquals("r0c1", rowCopy.get(0));
+
+        final Dataset raSlice = raDs.slice(1, 3);
+        final ImmutableList<Object> sliceColView = raSlice.getColumn(0);
+        Assertions.assertInstanceOf(java.util.RandomAccess.class, sliceColView);
+        Assertions.assertArrayEquals(new String[] { "r1c1", "r2c1" }, sliceColView.toArray(new String[0]));
+        Assertions.assertArrayEquals(new String[] { "r1c1", "r2c1" }, raSlice.<String> stream("c1").toArray(String[]::new));
+
+        raDs.removeRow(0);
+        assertThrows(java.util.ConcurrentModificationException.class, () -> sliceColView.toArray(new Object[0]));
+    }
+
+    @Test
+    public void testDeepReview20261206RowDatasetFixes() {
+        // 1. S37-01: columnNames().subList(...) fail-fast on removeColumn during iteration / stream / forEach
+        final Dataset dsCol = Dataset.rows(List.of("a", "b", "c"), new Object[][] { { 1, 2, 3 } });
+        Assertions.assertArrayEquals(new int[] { 0, 1 }, dsCol.getColumnIndexes(dsCol.columnNames().subList(0, 2)));
+        assertThrows(java.util.ConcurrentModificationException.class, () -> {
+            for (final String col : dsCol.columnNames().subList(0, 2)) {
+                if ("b".equals(col)) {
+                    dsCol.removeColumn("b");
+                }
+            }
+        });
+
+        final Dataset dsColStream = Dataset.rows(List.of("a", "b", "c"), new Object[][] { { 1, 2, 3 } });
+        final List<String> visitedStream = new ArrayList<>();
+        assertThrows(java.util.ConcurrentModificationException.class, () -> dsColStream.columnNames().subList(0, 2).stream().forEach(col -> {
+            visitedStream.add(col);
+            dsColStream.removeColumn("a");
+        }));
+        assertEquals(List.of("a"), visitedStream);
+
+        final Dataset dsColForEach = Dataset.rows(List.of("a", "b", "c"), new Object[][] { { 1, 2, 3 } });
+        final List<String> visitedForEach = new ArrayList<>();
+        assertThrows(java.util.ConcurrentModificationException.class, () -> dsColForEach.columnNames().subList(0, 2).forEach(col -> {
+            visitedForEach.add(col);
+            dsColForEach.removeColumn("a");
+        }));
+        assertEquals(List.of("a"), visitedForEach);
+
+        // 2. S37-02: SliceColumn.subList(...) flattens slices, uses bulk toArray, and invalidates on parent row mutation
+        final Dataset sliceParent = Dataset.rows(List.of("c1", "c2"), new Object[][] { { "a", 1 }, { "b", 2 }, { "c", 3 } });
+        final Dataset slice = sliceParent.slice(0, 2);
+        final ImmutableList<Object> colSub = slice.getColumn(0).subList(0, 1);
+        final ImmutableList<Object> colEmptySub = slice.getColumn(0).subList(1, 1);
+        assertEquals(List.of("b"), slice.getColumn(0).subList(0, 2).subList(1, 2));
+
+        final Dataset mergeDest = Dataset.rows(List.of("c1", "c2"), new Object[0][0]);
+        mergeDest.merge(slice, 0, slice.size(), slice.columnNames());
+        assertEquals(2, mergeDest.size());
+        assertEquals(List.of("a", "b"), mergeDest.getColumn(0));
+
+        sliceParent.addRow(new Object[] { "d", 4 });
+        assertThrows(java.util.ConcurrentModificationException.class, colSub::size);
+        assertThrows(java.util.ConcurrentModificationException.class, colSub::isEmpty);
+        assertThrows(java.util.ConcurrentModificationException.class, colEmptySub::size);
+        assertThrows(java.util.ConcurrentModificationException.class, colEmptySub::toArray);
+        assertThrows(java.util.ConcurrentModificationException.class, () -> colEmptySub.iterator().hasNext());
+
+        // 3. S37-03: RowListView.subList(...) detects slice invalidation and column schema changes while reflecting row reordering
+        final Dataset rowSliceParent = Dataset.rows(List.of("c1", "c2", "c3"), new Object[][] { { "x", "y", "z" }, { "a", "b", "c" } });
+        final Dataset rowSlice = rowSliceParent.slice(0, 1);
+        final ImmutableList<Object> sliceRowSub = rowSlice.getRow(0).subList(0, 2);
+        final ImmutableList<Object> sliceRowEmptySub = rowSlice.getRow(0).subList(1, 1);
+
+        final ImmutableList<Object> liveRowPrefix = rowSliceParent.getRow(0).subList(0, 2);
+        rowSliceParent.sortBy("c1");
+        assertEquals(List.of("a", "b"), liveRowPrefix);
+
+        assertThrows(java.util.ConcurrentModificationException.class, sliceRowSub::size);
+        assertThrows(java.util.ConcurrentModificationException.class, sliceRowSub::isEmpty);
+        assertThrows(java.util.ConcurrentModificationException.class, sliceRowEmptySub::size);
+        assertThrows(java.util.ConcurrentModificationException.class, sliceRowEmptySub::toArray);
+
+        final ImmutableList<Object> fullRowSub = rowSliceParent.getRow(0).subList(0, 3);
+        rowSliceParent.removeColumn("c3");
+        assertThrows(java.util.ConcurrentModificationException.class, fullRowSub::size);
+        assertThrows(java.util.ConcurrentModificationException.class, fullRowSub::toArray);
+
+        // 4. S38-01: Empty-dataset multi-key groupBy / rollup / cube validate rowType consistently with 1-key groupBy
+        final Dataset emptyStrict = Dataset.rows(List.of("k1", "k2", "id", "extra"), new Object[0][0]).withMissingPropertyPolicy(MissingPropertyPolicy.ERROR);
+        assertThrows(IllegalArgumentException.class, () -> emptyStrict.groupBy(List.of("k1", "k2"), List.of("id", "extra"), "agg", OnlyIdBean20260906.class));
+        assertThrows(IllegalArgumentException.class,
+                () -> emptyStrict.groupBy(List.of("k1"), r -> r.get(0), List.of("id", "extra"), "agg", OnlyIdBean20260906.class));
+        assertThrows(IllegalArgumentException.class,
+                () -> emptyStrict.rollup(List.of("k1", "k2"), List.of("id", "extra"), "agg", OnlyIdBean20260906.class).toList());
+        assertThrows(IllegalArgumentException.class,
+                () -> emptyStrict.cube(List.of("k1", "k2"), List.of("id", "extra"), "agg", OnlyIdBean20260906.class).toList());
+
+        final Dataset emptyNested = Dataset.rows(List.of("k1", "k2", "k2.nested"), new Object[0][0]);
+        assertThrows(UnsupportedOperationException.class,
+                () -> emptyNested.groupBy(List.of("k1", "k2"), List.of("k2.nested"), "agg", PrefixMappedRowBean.class));
+        assertThrows(UnsupportedOperationException.class,
+                () -> emptyNested.groupBy(List.of("k1"), r -> r.get(0), List.of("k2.nested"), "agg", PrefixMappedRowBean.class));
+
+        // 5. S38-02: innerJoin / leftJoin / rightJoin fail fast on invalidated slice even when the other side is empty
+        final Dataset joinParent = Dataset.rows(List.of("k1", "k2", "v"), new Object[][] { { 1, 2, "x" } });
+        final Dataset invalidSlice = joinParent.slice(0, 1);
+        joinParent.addRow(new Object[] { 3, 4, "y" });
+        final Dataset emptyJoin = Dataset.rows(List.of("k1", "k2", "rv"), new Object[0][0]);
+        final Map<String, String> oneKey = Map.of("k1", "k1");
+        final Map<String, String> twoKeys = Map.of("k1", "k1", "k2", "k2");
+
+        assertThrows(java.util.ConcurrentModificationException.class, () -> emptyJoin.innerJoin(invalidSlice, oneKey));
+        assertThrows(java.util.ConcurrentModificationException.class, () -> emptyJoin.innerJoin(invalidSlice, twoKeys));
+        assertThrows(java.util.ConcurrentModificationException.class, () -> emptyJoin.innerJoin(invalidSlice, oneKey, "m", Map.class));
+        assertThrows(java.util.ConcurrentModificationException.class, () -> emptyJoin.innerJoin(invalidSlice, twoKeys, "m", Map.class));
+        assertThrows(java.util.ConcurrentModificationException.class, () -> emptyJoin.innerJoin(invalidSlice, oneKey, "m", Map.class, ArrayList::new));
+        assertThrows(java.util.ConcurrentModificationException.class, () -> emptyJoin.innerJoin(invalidSlice, twoKeys, "m", Map.class, ArrayList::new));
+
+        assertThrows(java.util.ConcurrentModificationException.class, () -> emptyJoin.leftJoin(invalidSlice, oneKey));
+        assertThrows(java.util.ConcurrentModificationException.class, () -> emptyJoin.leftJoin(invalidSlice, twoKeys));
+        assertThrows(java.util.ConcurrentModificationException.class, () -> emptyJoin.leftJoin(invalidSlice, oneKey, "m", Map.class));
+        assertThrows(java.util.ConcurrentModificationException.class, () -> emptyJoin.leftJoin(invalidSlice, twoKeys, "m", Map.class));
+        assertThrows(java.util.ConcurrentModificationException.class, () -> emptyJoin.leftJoin(invalidSlice, oneKey, "m", Map.class, ArrayList::new));
+        assertThrows(java.util.ConcurrentModificationException.class, () -> emptyJoin.leftJoin(invalidSlice, twoKeys, "m", Map.class, ArrayList::new));
+
+        assertThrows(java.util.ConcurrentModificationException.class, () -> invalidSlice.rightJoin(emptyJoin, oneKey));
+        assertThrows(java.util.ConcurrentModificationException.class, () -> invalidSlice.rightJoin(emptyJoin, twoKeys));
+        assertThrows(java.util.ConcurrentModificationException.class, () -> invalidSlice.rightJoin(emptyJoin, oneKey, "m", Map.class));
+        assertThrows(java.util.ConcurrentModificationException.class, () -> invalidSlice.rightJoin(emptyJoin, twoKeys, "m", Map.class));
+        assertThrows(java.util.ConcurrentModificationException.class, () -> invalidSlice.rightJoin(emptyJoin, oneKey, "m", Map.class, ArrayList::new));
+        assertThrows(java.util.ConcurrentModificationException.class, () -> invalidSlice.rightJoin(emptyJoin, twoKeys, "m", Map.class, ArrayList::new));
+
+        // 6. S39-04: Row.set(String, Object) checks frozen state before unknown-column validation (after slice validity)
+        final Dataset frozenRowDs = Dataset.rows(List.of("c1"), new Object[][] { { 1 } });
+        final Dataset validSliceRowDs = frozenRowDs.slice(0, 1);
+        final Dataset.Row validSliceRow = validSliceRowDs.row(0);
+        assertThrows(IllegalStateException.class, () -> validSliceRow.set("nonexistent", "x"));
+
+        frozenRowDs.addRow(new Object[] { 2 });
+        assertThrows(java.util.ConcurrentModificationException.class, () -> validSliceRow.set("nonexistent", "x"));
+
+        frozenRowDs.freeze();
+        assertThrows(IllegalStateException.class, () -> frozenRowDs.row(0).set("nonexistent", "x"));
     }
 }

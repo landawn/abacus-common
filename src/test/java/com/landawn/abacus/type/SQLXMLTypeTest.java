@@ -172,4 +172,90 @@ public class SQLXMLTypeTest extends TestBase {
         // the String overload is unchanged
         assertThrows(UnsupportedOperationException.class, () -> sqlXMLType.valueOf("x"));
     }
+
+    private interface SqlXmlSubtypeA extends SQLXML {
+    }
+
+    private interface SqlXmlSubtypeB extends SQLXML {
+    }
+
+    @Test
+    public void testAppendToAndSerializeToSemantics() throws Exception {
+        final SQLXML untouched = mock(SQLXML.class);
+        assertThrows(NullPointerException.class, () -> sqlXMLType.appendTo(null, untouched));
+        assertThrows(NullPointerException.class, () -> sqlXMLType.serializeTo(null, untouched, null));
+        verifyNoInteractions(untouched);
+
+        final StringBuilder sb = new StringBuilder();
+        sqlXMLType.appendTo(sb, null);
+        assertEquals("null", sb.toString());
+
+        final SQLXML xmlVal = mock(SQLXML.class);
+        when(xmlVal.getString()).thenReturn("<root/>");
+        sb.setLength(0);
+        sqlXMLType.appendTo(sb, xmlVal);
+        assertEquals("<root/>", sb.toString());
+
+        final SQLXML xmlReturningNull = mock(SQLXML.class);
+        when(xmlReturningNull.getString()).thenReturn(null);
+        sb.setLength(0);
+        sqlXMLType.appendTo(sb, xmlReturningNull);
+        assertEquals("null", sb.toString());
+
+        final com.landawn.abacus.parser.JsonSerConfig doubleQuoteConfig = com.landawn.abacus.parser.JsonSerConfig.create();
+
+        final com.landawn.abacus.util.BufferedJsonWriter nullWriter = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            sqlXMLType.serializeTo(nullWriter, null, doubleQuoteConfig);
+            assertEquals("null", nullWriter.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(nullWriter);
+        }
+
+        final com.landawn.abacus.util.BufferedJsonWriter nullTextWriter = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            sqlXMLType.serializeTo(nullTextWriter, xmlReturningNull, doubleQuoteConfig);
+            assertEquals("null", nullTextWriter.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(nullTextWriter);
+        }
+
+        final com.landawn.abacus.util.BufferedJsonWriter unquotedWriter = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            sqlXMLType.serializeTo(unquotedWriter, xmlVal, null);
+            assertEquals("<root/>", unquotedWriter.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(unquotedWriter);
+        }
+
+        final com.landawn.abacus.util.BufferedJsonWriter quotedWriter = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            sqlXMLType.serializeTo(quotedWriter, xmlVal, doubleQuoteConfig);
+            assertEquals("\"<root/>\"", quotedWriter.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(quotedWriter);
+        }
+
+        final SQLXML failingXml = mock(SQLXML.class);
+        when(failingXml.getString()).thenThrow(new SQLException("boom"));
+        final com.landawn.abacus.util.BufferedJsonWriter failingWriter = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            assertThrows(UncheckedSQLException.class, () -> sqlXMLType.serializeTo(failingWriter, failingXml, doubleQuoteConfig));
+            assertEquals("", failingWriter.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(failingWriter);
+        }
+    }
+
+    @Test
+    public void testSubtypeSpecificValueOfObjectRejectsSiblingSqlXml() {
+        final Type<SqlXmlSubtypeA> typeA = TypeFactory.getType(SqlXmlSubtypeA.class);
+        final SqlXmlSubtypeA xmlA = mock(SqlXmlSubtypeA.class);
+        final SqlXmlSubtypeB xmlB = mock(SqlXmlSubtypeB.class);
+
+        assertSame(xmlA, typeA.valueOf((Object) xmlA));
+        assertNull(typeA.valueOf((Object) null));
+        assertThrows(UnsupportedOperationException.class, () -> typeA.valueOf((Object) xmlB));
+        verifyNoInteractions(xmlA, xmlB);
+    }
 }

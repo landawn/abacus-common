@@ -177,7 +177,7 @@ public class CsvParser {
      * }</pre>
      *
      * @param separator the delimiter to use for separating entries
-     * @throws UnsupportedOperationException if the separator is {@link #NULL_CHARACTER}, or any two enabled separator, quote, and escape characters are equal
+     * @throws UnsupportedOperationException if {@code separator} is {@link #NULL_CHARACTER} or {@link #DEFAULT_QUOTE_CHARACTER}
      */
     public CsvParser(final char separator) throws UnsupportedOperationException {
         this(separator, DEFAULT_QUOTE_CHARACTER, DEFAULT_ESCAPE_CHARACTER);
@@ -196,7 +196,7 @@ public class CsvParser {
      *
      * @param separator the delimiter to use for separating entries
      * @param quoteChar the character to use for quoted elements (including whitespace characters), or {@link #NULL_CHARACTER} to disable quoting
-     * @throws UnsupportedOperationException if the separator is {@link #NULL_CHARACTER}, or any two enabled separator, quote, and escape characters are equal
+     * @throws UnsupportedOperationException if {@code separator} is {@link #NULL_CHARACTER} or equal to {@code quoteChar}
      */
     public CsvParser(final char separator, final char quoteChar) throws UnsupportedOperationException {
         this(separator, quoteChar, DEFAULT_ESCAPE_CHARACTER);
@@ -466,9 +466,13 @@ public class CsvParser {
      * @see #parseLineInto(String, String[])
      */
     public String[] parseLineToArray(final String nextLine) throws ParsingException {
+        if (nextLine == null) {
+            return N.EMPTY_STRING_ARRAY;
+        }
+
         final List<String> ret = parseLine(nextLine, null);
 
-        return ret.toArray(new String[0]);
+        return ret.toArray(N.EMPTY_STRING_ARRAY);
     }
 
     /**
@@ -766,7 +770,7 @@ public class CsvParser {
     private boolean isNextCharacterEscapedQuote(final String nextLine, final boolean inQuotes, final int i) {
         return inQuotes // we are in quotes; therefore, there can be escaped quotes in here.
                 && i < nextLine.length() - 1 // there is indeed another character to check.
-                && nextLine.charAt(i + 1) == quoteChar; // the next character is a quote.;
+                && nextLine.charAt(i + 1) == quoteChar; // the next character is a quote.
     }
 
     /**

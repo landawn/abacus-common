@@ -11,9 +11,11 @@ import java.io.IOException;
 import java.io.StringReader;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
 
@@ -369,6 +371,49 @@ public class CsvUtilLoadTest extends CsvUtilTestSupport {
         assertThrows(IllegalArgumentException.class, () -> CsvUtil.load(new StringReader(testCsvContent), new HashMap<>()));
         assertThrows(IllegalArgumentException.class,
                 () -> CsvUtil.load(new StringReader(testCsvContent), null, 0, Long.MAX_VALUE, Fn.alwaysTrue(), new HashMap<>()));
+    }
+
+    @Test
+    public void testLoad_NullAndInvalidHeaderTokensFailFastBeforeReadingRows() {
+        CsvUtil.setHeaderParser(CsvUtil.CSV_HEADER_PARSER_IN_JSON);
+        CsvUtil.setLineParser(CsvUtil.CSV_LINE_PARSER_IN_JSON);
+        try {
+            final String jsonCsv = "[\"id\",null]\n[\"1\",\"2\"]\n";
+            assertThrows(IllegalArgumentException.class, () -> CsvUtil.load(new StringReader(jsonCsv), Map.of("id", Type.of(Integer.class))));
+            assertThrows(IllegalArgumentException.class, () -> CsvUtil.load(new StringReader(jsonCsv), Person.class));
+
+            final IllegalArgumentException missing = assertThrows(IllegalArgumentException.class,
+                    () -> CsvUtil.load(new StringReader(jsonCsv), Arrays.asList(null, "zzz")));
+            assertTrue(missing.getMessage().contains("zzz"), missing.getMessage());
+        } finally {
+            CsvUtil.resetHeaderParser();
+            CsvUtil.resetLineParser();
+        }
+
+        for (final String badHeaderCsv : List.of("age,age\nnot_an_int,2\n", "age,\nnot_an_int,2\n")) {
+            final AtomicInteger filterCalls = new AtomicInteger();
+            final AtomicInteger extractorCalls = new AtomicInteger();
+
+            assertThrows(IllegalArgumentException.class, () -> CsvUtil.load(new StringReader(badHeaderCsv), null, 0, Long.MAX_VALUE, row -> {
+                filterCalls.incrementAndGet();
+                return true;
+            }));
+            assertThrows(IllegalArgumentException.class, () -> CsvUtil.load(new StringReader(badHeaderCsv), null, 0, Long.MAX_VALUE, row -> {
+                filterCalls.incrementAndGet();
+                return true;
+            }, Person.class));
+            assertThrows(IllegalArgumentException.class, () -> CsvUtil.load(new StringReader(badHeaderCsv), null, 0, Long.MAX_VALUE, row -> {
+                filterCalls.incrementAndGet();
+                return true;
+            }, Map.of("age", Type.of(Integer.class))));
+            assertThrows(IllegalArgumentException.class, () -> CsvUtil.load(new StringReader(badHeaderCsv), null, 0, Long.MAX_VALUE, row -> {
+                filterCalls.incrementAndGet();
+                return true;
+            }, (cols, row, out) -> extractorCalls.incrementAndGet()));
+
+            assertEquals(0, filterCalls.get());
+            assertEquals(0, extractorCalls.get());
+        }
     }
 
 }

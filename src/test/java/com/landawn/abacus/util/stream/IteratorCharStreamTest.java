@@ -19,6 +19,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.TestBase;
@@ -1280,5 +1281,274 @@ public class IteratorCharStreamTest extends TestBase {
         empty.advance(1);
         assertFalse(empty.hasNext());
         assertEquals(1, calls.get());
+    }
+
+    @Test
+    public void testAppendIfEmptyClosedBeforeInitDoesNotPollUpstream() {
+        final AtomicInteger hasNextCalls = new AtomicInteger();
+        final AtomicInteger supplierCalls = new AtomicInteger();
+        final CharIteratorEx upstream = new CharIteratorEx() {
+            private boolean consumed = false;
+
+            @Override
+            public boolean hasNext() {
+                hasNextCalls.incrementAndGet();
+                return !consumed;
+            }
+
+            @Override
+            public char nextChar() {
+                consumed = true;
+                return 'x';
+            }
+        };
+
+        final CharStream stream = new IteratorCharStream(upstream).appendIfEmpty(() -> {
+            supplierCalls.incrementAndGet();
+            return CharStream.of('z');
+        });
+        final CharIteratorEx iter = stream.iteratorEx();
+        stream.close();
+
+        assertFalse(iter.hasNext());
+        assertThrows(java.util.NoSuchElementException.class, iter::nextChar);
+        assertArrayEquals(new char[0], iter.toArray());
+        assertEquals(0, hasNextCalls.get());
+        assertEquals(0, supplierCalls.get());
+    }
+
+    @Test
+    public void testAppendIfEmptyAndIfEmptySupportsFailureAtomicAdvanceUsesBulkAdvance() {
+        final AtomicInteger advanceCalls = new AtomicInteger();
+        final AtomicInteger nextCalls = new AtomicInteger();
+        final CharIteratorEx atomicSource = new CharIteratorEx() {
+            private final char[] data = { 'a', 'b', 'c', 'd', 'e' };
+            private int idx = 0;
+
+            @Override
+            public boolean hasNext() {
+                return idx < data.length;
+            }
+
+            @Override
+            public char nextChar() {
+                nextCalls.incrementAndGet();
+                return data[idx++];
+            }
+
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
+            }
+
+            @Override
+            public void advance(final long n) {
+                advanceCalls.incrementAndGet();
+                idx = (int) Math.min(data.length, idx + Math.max(0L, n));
+            }
+        };
+
+        // Verify skip(3) directly on a fresh, uninitialized appendIfEmpty stream uses bulk advance(3) rather than looping nextChar().
+        assertArrayEquals(new char[] { 'd', 'e' }, new IteratorCharStream(atomicSource).appendIfEmpty(() -> CharStream.of('z')).skip(3).toArray());
+        assertEquals(1, advanceCalls.get());
+        assertEquals(2, nextCalls.get());
+
+        // Also verify supportsFailureAtomicAdvance() initializes an unconsumed appendIfEmpty iterator directly.
+        assertTrue(new IteratorCharStream(CharIteratorEx.of('a', 'b')).appendIfEmpty(() -> CharStream.of('z')).iteratorEx().supportsFailureAtomicAdvance());
+
+        final AtomicInteger ifEmptyAdvanceCalls = new AtomicInteger();
+        final AtomicInteger ifEmptyNextCalls = new AtomicInteger();
+        final AtomicInteger emptyActionCalls = new AtomicInteger();
+        final CharIteratorEx atomicSource2 = new CharIteratorEx() {
+            private final char[] data = { 'v', 'w', 'x', 'y', 'z' };
+            private int idx = 0;
+
+            @Override
+            public boolean hasNext() {
+                return idx < data.length;
+            }
+
+            @Override
+            public char nextChar() {
+                ifEmptyNextCalls.incrementAndGet();
+                return data[idx++];
+            }
+
+            @Override
+            boolean supportsFailureAtomicAdvance() {
+                return true;
+            }
+
+            @Override
+            public void advance(final long n) {
+                ifEmptyAdvanceCalls.incrementAndGet();
+                idx = (int) Math.min(data.length, idx + Math.max(0L, n));
+            }
+        };
+
+        assertArrayEquals(new char[] { 'y', 'z' }, new IteratorCharStream(atomicSource2).ifEmpty(emptyActionCalls::incrementAndGet).skip(3).toArray());
+        assertEquals(1, ifEmptyAdvanceCalls.get());
+        assertEquals(2, ifEmptyNextCalls.get());
+        assertEquals(0, emptyActionCalls.get());
+
+        assertTrue(new IteratorCharStream(CharIteratorEx.of('a', 'b')).ifEmpty(emptyActionCalls::incrementAndGet).iteratorEx().supportsFailureAtomicAdvance());
+    }
+
+    @Test
+    public void testKthLargestUnsortedFastPathAndHistogramSpill() {
+        // Unsorted k == 1 fast path (single element, multiple elements, and char min/max boundaries)
+        assertEquals('m', it('m').kthLargest(1).get());
+        assertEquals('z', it('b', 'z', 'a', 'm', 'q').kthLargest(1).get());
+        assertEquals('\uFFFF', it('\u0000', 'a', '\uFFFF', 'Z').kthLargest(1).get());
+
+        // Small unsorted input, k > size
+        assertFalse(it('c', 'a', 'b').kthLargest(4).isPresent());
+
+        // Larger unsorted input (1500 elements): primitive min-heap path, including k > 512 below the 4096-element
+        // histogram spill (see testKthLargestHeapAndHistogramThresholdsMatchFullSort for the spill itself)
+        final int total = 1500;
+        final char[] data = new char[total];
+        data[0] = '\u0000';
+        data[1] = '\uFFFF';
+        data[2] = '\uFFFF';
+        data[3] = '\u0000';
+        for (int i = 4; i < total; i++) {
+            data[i] = (char) ((i * 7919) & 0xFFFF);
+        }
+        final char[] sorted = data.clone();
+        Arrays.sort(sorted);
+
+        assertEquals(sorted[total - 1], it(data).kthLargest(1).get());
+        assertEquals('\uFFFF', it(data).kthLargest(2).get());
+        assertEquals(sorted[total - 3], it(data).kthLargest(3).get());
+        assertEquals(sorted[total - 500], it(data).kthLargest(500).get());
+        assertEquals('\u0000', it(data).kthLargest(total).get());
+        assertEquals('\u0000', it(data).kthLargest(total - 1).get());
+        assertFalse(it(data).kthLargest(total + 1).isPresent());
+    }
+
+    @Test
+    public void testFlatMapArrayCloseResourceAndParallelEarlyClose() {
+        try (final CharStream stream = it('a', 'b', 'c').flatMapArray(c -> new char[] { c, Character.toUpperCase(c) })) {
+            final CharIteratorEx iter = stream.iteratorEx();
+            assertEquals('a', iter.nextChar());
+            stream.close();
+            assertFalse(iter.hasNext());
+            assertThrows(java.util.NoSuchElementException.class, iter::nextChar);
+        }
+
+        final char[] data = new char[100];
+        for (int i = 0; i < data.length; i++) {
+            data[i] = (char) ('a' + (i % 26));
+        }
+        for (int round = 0; round < 10; round++) {
+            final char[] res = it(data).flatMapArray(c -> new char[] { c, Character.toUpperCase(c), '!' }).parallel(4).filter(c -> c != '?').limit(1).toArray();
+            assertEquals(1, res.length);
+        }
+    }
+
+    /**
+     * Round 3: the unsorted {@code kthLargest} uses a primitive min-heap and switches to the 65536-bin histogram only for
+     * {@code k > 512} after 4096 elements. Every case around both thresholds must equal a full sort.
+     */
+    @Test
+    public void testKthLargestHeapAndHistogramThresholdsMatchFullSort() {
+        final java.util.Random rnd = new java.util.Random(20261124L);
+
+        for (final int n : new int[] { 511, 512, 513, 4095, 4096, 4097, 4098, 9000 }) {
+            for (final int range : new int[] { 65536, 5, 700 }) {
+                final char[] data = new char[n];
+
+                for (int i = 0; i < n; i++) {
+                    data[i] = (char) (range == 65536 ? rnd.nextInt(range) : 65535 - rnd.nextInt(range));
+                }
+
+                if (range == 700) {
+                    // ascending prefix: every element replaces the heap minimum
+                    Arrays.sort(data, 0, n / 2);
+                }
+
+                final char[] sorted = data.clone();
+                Arrays.sort(sorted);
+
+                for (final int k : new int[] { 1, 2, 10, 511, 512, 513, 514, 4095, 4096, 4097, n / 2, n - 1, n }) {
+                    if (k > n) {
+                        continue;
+                    }
+
+                    assertEquals(sorted[n - k], it(data).kthLargest(k).get(), "n=" + n + ", range=" + range + ", k=" + k);
+                }
+
+                assertFalse(it(data).kthLargest(n + 1).isPresent());
+                assertFalse(it(data).kthLargest(Integer.MAX_VALUE).isPresent());
+            }
+        }
+    }
+
+    /**
+     * Round 3: an unsorted {@code kthLargest} over a small input no longer allocates the 512 KB histogram (the
+     * pre-round-3 WC allocated it for any input above 1024 elements, e.g. kthLargest(10) of 1025 elements).
+     */
+    // Tagged "slow-test": memory-tuning regressions stay out of the regular suite (AbacusCoreTestSuite excludes
+    // "slow-test"). Run this method directly when changing kthLargest.
+    @Tag("slow-test")
+    @Test
+    public void testKthLargestSmallInputDoesNotAllocateHistogram() {
+        final java.lang.management.ThreadMXBean bean = java.lang.management.ManagementFactory.getThreadMXBean();
+        org.junit.jupiter.api.Assumptions.assumeTrue(bean instanceof com.sun.management.ThreadMXBean);
+        final com.sun.management.ThreadMXBean mx = (com.sun.management.ThreadMXBean) bean;
+        org.junit.jupiter.api.Assumptions.assumeTrue(mx.isThreadAllocatedMemorySupported() && mx.isThreadAllocatedMemoryEnabled());
+
+        final char[] small = new char[1025];
+        final char[] medium = new char[4096];
+
+        for (int i = 0; i < medium.length; i++) {
+            medium[i] = (char) (i * 7919);
+
+            if (i < small.length) {
+                small[i] = medium[i];
+            }
+        }
+
+        for (final int[] c : new int[][] { { 0, 10 }, { 0, 1000 }, { 1, 10 }, { 1, 513 }, { 1, 4096 } }) {
+            final char[] data = c[0] == 0 ? small : medium;
+            final int k = c[1];
+            final char[] sorted = data.clone();
+            Arrays.sort(sorted);
+
+            // warm up (class loading / lambda linkage allocate on the first call)
+            assertEquals(sorted[data.length - k], it(data).kthLargest(k).get());
+
+            long minAllocated = Long.MAX_VALUE;
+
+            for (int round = 0; round < 5; round++) {
+                final long before = mx.getCurrentThreadAllocatedBytes();
+                assertEquals(sorted[data.length - k], it(data).kthLargest(k).get());
+                minAllocated = Math.min(minAllocated, mx.getCurrentThreadAllocatedBytes() - before);
+            }
+
+            // the histogram alone is 512 KB; r144's boxed queue needs ~200 KB for k = 4096
+            assertTrue(minAllocated < 256 * 1024, "n=" + data.length + ", k=" + k + " allocated " + minAllocated + " bytes");
+        }
+    }
+
+    @Test
+    public void testToMultisetSortedAndHistogramSpill() {
+        final Multiset<Character> sortedMs = new IteratorCharStream(CharIterator.of('a', 'a', 'b', '\u0100', '\u0100', '\u0100', Character.MAX_VALUE), true,
+                null).toMultiset();
+        assertEquals(2, sortedMs.getCount('a'));
+        assertEquals(1, sortedMs.getCount('b'));
+        assertEquals(3, sortedMs.getCount('\u0100'));
+        assertEquals(1, sortedMs.getCount(Character.MAX_VALUE));
+
+        final char[] data = new char[6000];
+        for (int i = 0; i < data.length; i++) {
+            data[i] = i < 4096 ? (char) (200 + (i % 50)) : (char) (225 + (i % 80));
+        }
+
+        final Multiset<Character> actual = new IteratorCharStream(CharIterator.of(data), false, null).toMultiset();
+        final Multiset<Character> expected = new IteratorCharStream(CharIterator.of(data), false, null).toMultiset(Suppliers.ofMultiset());
+        assertEquals(expected, actual);
+        assertEquals(new java.util.ArrayList<>(expected.entrySet()), new java.util.ArrayList<>(actual.entrySet()));
     }
 }

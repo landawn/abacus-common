@@ -10,9 +10,12 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -20,6 +23,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
 
+import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.util.ByteIterator;
 import com.landawn.abacus.util.MergeResult;
 import com.landawn.abacus.util.function.ByteBiFunction;
@@ -454,7 +458,8 @@ public class ByteStreamTest extends ByteStreamTestSupport {
     }
 
     // G121-01: a failing zipFunction or nextSelector inside toArray()/toList() leaves the iterator exactly where element-by-element
-    // traversal leaves it (zip(a, b)/zip(a, b, c) advance before the call, the padded zips and merge do not) (pin)
+    // traversal leaves it (zip(a, b)/zip(a, b, c) and, since deep review 2026-12-04, the padded zips advance before the
+    // call, so the failed tuple is dropped; merge does not) (pin)
     @org.junit.jupiter.api.Test
     public void testZipAndMergeArrays_failingCallbackKeepsIteratorState() {
         final byte[] a = g121Of(1, 2, 3, 4, 5);
@@ -501,8 +506,8 @@ public class ByteStreamTest extends ByteStreamTestSupport {
             }).iterator();
             org.junit.jupiter.api.Assertions.assertEquals("pad2",
                     org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, () -> g121Bulk(pad2, useList)).getMessage());
-            org.junit.jupiter.api.Assertions.assertArrayEquals(g121Of(33, 44, 55, 59), g121Drain(pad2));
-            org.junit.jupiter.api.Assertions.assertEquals(7, calls[0]);
+            org.junit.jupiter.api.Assertions.assertArrayEquals(g121Of(44, 55, 59), g121Drain(pad2));
+            org.junit.jupiter.api.Assertions.assertEquals(6, calls[0]);
 
             calls[0] = 0;
             final com.landawn.abacus.util.ByteIterator pad3 = ByteStream.zip(a, b, c, (byte) -1, (byte) -2, (byte) -3, (x, y, z) -> {
@@ -514,8 +519,8 @@ public class ByteStreamTest extends ByteStreamTestSupport {
             }).iterator();
             org.junit.jupiter.api.Assertions.assertEquals("pad3",
                     org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, () -> g121Bulk(pad3, useList)).getMessage());
-            org.junit.jupiter.api.Assertions.assertArrayEquals(g121Of(659, 697), g121Drain(pad3));
-            org.junit.jupiter.api.Assertions.assertEquals(8, calls[0]);
+            org.junit.jupiter.api.Assertions.assertArrayEquals(g121Of(697), g121Drain(pad3));
+            org.junit.jupiter.api.Assertions.assertEquals(7, calls[0]);
 
             calls[0] = 0;
             final com.landawn.abacus.util.ByteIterator merge = ByteStream.merge(g121Of(1, 3, 5), g121Of(2, 4, 6), (x, y) -> {
@@ -1104,6 +1109,26 @@ public class ByteStreamTest extends ByteStreamTestSupport {
     }
 
     @Test
+    public void testConcatIteratorsSnapshotAndNullEntries() {
+        final List<ByteIterator> mutable = new ArrayList<>();
+        mutable.add(null);
+        mutable.add(ByteIterator.of((byte) 1, (byte) 2));
+        mutable.add(null);
+        mutable.add(ByteIterator.of((byte) 3));
+        mutable.add(null);
+
+        final ByteStream stream = ByteStream.concatIterators(mutable);
+        // Mutating/clearing the source collection after stream creation must not affect traversal
+        mutable.clear();
+        mutable.add(ByteIterator.of((byte) 99));
+
+        assertArrayEquals(new byte[] { 1, 2, 3 }, stream.toArray());
+
+        // Collection containing only null iterators yields empty stream
+        assertArrayEquals(new byte[0], ByteStream.concatIterators(Arrays.<ByteIterator> asList(null, null)).toArray());
+    }
+
+    @Test
     public void testMergeIteratorsNextAfterExhaustion() {
         try (ByteStream s = ByteStream.merge(ByteIterator.of((byte) 1, (byte) 4), ByteIterator.of((byte) 2), MIN_FIRST)) {
             final ByteIteratorEx iter = s.iteratorEx();
@@ -1159,5 +1184,194 @@ public class ByteStreamTest extends ByteStreamTestSupport {
         assertEquals(7, new ArrayByteStream(sorted, true, null).max().get());
         assertEquals(5, new ArrayByteStream(sorted, true, null).kthLargest(2).get());
         assertTrue(new ArrayByteStream(sorted, true, null).kthLargest(5).isEmpty());
+    }
+
+    @Test
+    public void testOfInputStreamChunkedAdvanceAndStep() {
+        final byte[] data = new byte[20000];
+        for (int i = 0; i < data.length; i++) {
+            data[i] = (byte) (i % 127);
+        }
+
+        // Direct iteratorEx().advance(long): non-positive, partial chunk, multi-chunk across 8192-byte buffers, and past EOF
+        final ByteIteratorEx iter = ByteStream.of(new ByteArrayInputStream(data), true).iteratorEx();
+        iter.advance(0);
+        iter.advance(-5);
+        assertEquals(data[0], iter.nextByte());
+
+        iter.advance(10); // stays within first 8192-byte buffer
+        assertEquals(data[11], iter.nextByte());
+
+        iter.advance(17000); // spans multiple 8192-byte read(buf) chunks
+        assertEquals(data[17012], iter.nextByte());
+
+        iter.advance(100000); // past EOF
+        assertFalse(iter.hasNext());
+        assertThrows(NoSuchElementException.class, iter::nextByte);
+
+        // step() on InputStream-backed ByteStream
+        final byte[] small = { 10, 20, 30, 40, 50, 60, 70 };
+        assertArrayEquals(new byte[] { 10, 40, 70 }, ByteStream.of(new ByteArrayInputStream(small), true).step(3).toArray());
+
+        // IOException during chunked advance() is wrapped as UncheckedIOException
+        final InputStream failingStream = new InputStream() {
+            private int reads = 0;
+
+            @Override
+            public int read() throws IOException {
+                throw new IOException("single-byte read failed");
+            }
+
+            @Override
+            public int read(final byte[] b, final int off, final int len) throws IOException {
+                if (reads++ == 0) {
+                    b[off] = 1;
+                    b[off + 1] = 2;
+                    return 2;
+                }
+                throw new IOException("boom");
+            }
+        };
+        final ByteIteratorEx failingIter = ByteStream.of(failingStream, false).iteratorEx();
+        assertThrows(UncheckedIOException.class, () -> failingIter.advance(5));
+    }
+
+    @Test
+    public void testRepeatMaxArraySizeBoundary() {
+        final ByteIteratorEx tooBig = ByteStream.repeat((byte) 1, Integer.MAX_VALUE - 7L).iteratorEx();
+        assertThrows(IllegalStateException.class, tooBig::toArray);
+
+        tooBig.advance(Integer.MAX_VALUE - 10L);
+        assertArrayEquals(new byte[] { 1, 1, 1 }, tooBig.toArray());
+    }
+
+    @Test
+    public void testConcatListFailureRecoveryOnSkip() {
+        final List<byte[]> flaky = new ArrayList<byte[]>() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public Iterator<byte[]> iterator() {
+                return new Iterator<byte[]>() {
+                    private int step = 0;
+                    private boolean failedOnce = false;
+
+                    @Override
+                    public boolean hasNext() {
+                        if (step == 1 && !failedOnce) {
+                            failedOnce = true;
+                            throw new IllegalStateException("chunk 2 unavailable");
+                        }
+                        return step < 2;
+                    }
+
+                    @Override
+                    public byte[] next() {
+                        if (!hasNext()) {
+                            throw new NoSuchElementException();
+                        }
+                        return step++ == 0 ? new byte[] { 1, 2 } : new byte[] { 3, 4, 5 };
+                    }
+                };
+            }
+        };
+        flaky.add(new byte[] { 1, 2 });
+        flaky.add(new byte[] { 3, 4, 5 });
+
+        final ByteIterator iter = ByteStream.concat(flaky).skip(3).iterator();
+        assertThrows(IllegalStateException.class, iter::hasNext);
+        assertTrue(iter.hasNext());
+        assertEquals((byte) 4, iter.nextByte());
+        assertEquals((byte) 5, iter.nextByte());
+        assertFalse(iter.hasNext());
+
+        final ByteIteratorEx direct = ByteStream.concat(Arrays.asList(new byte[] { 1, 2 }, new byte[] { 3, 4, 5 })).iteratorEx();
+        assertFalse(direct.supportsFailureAtomicAdvance());
+        direct.advance(3);
+        assertArrayEquals(new byte[] { 4, 5 }, direct.toArray());
+
+        // advance() itself (used by step() and by direct callers, not by skip()) consumes whole chunks: when fetching
+        // the next chunk fails, the position stays after the chunks already consumed and the next pull resumes there.
+        final ByteIteratorEx flakyAdvance = ByteStream.concat(flaky).iteratorEx();
+        assertThrows(IllegalStateException.class, () -> flakyAdvance.advance(3));
+        assertEquals((byte) 3, flakyAdvance.nextByte());
+    }
+
+    // Tagged "slow-test": this is a complexity check on a timer (an element-by-element advance would need minutes
+    // and, being a CPU loop, cannot be interrupted by the timeout), so it stays out of the regular suite
+    // (AbacusCoreTestSuite excludes "slow-test"). Run it directly when changing concat(List).
+    @org.junit.jupiter.api.Tag("slow-test")
+    @Test
+    public void testConcatListBulkAdvanceSkipsWholeChunks() {
+        // advance() skips the rest of a chunk in one step instead of pulling it element by element: 10^11 elements
+        // (one shared row repeated 10^6 times) are skipped in milliseconds, while an element-by-element advance (the
+        // r144 behaviour) needs minutes. step() reaches the same advance() for its gap.
+        final byte[] row = new byte[100_000];
+        for (int i = 0; i < row.length; i++) {
+            row[i] = (byte) i;
+        }
+        final List<byte[]> rows = java.util.Collections.nCopies(1_000_000, row);
+        final long total = (long) row.length * rows.size();
+        org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(10), () -> {
+            final ByteIteratorEx bulk = ByteStream.concat(rows).iteratorEx();
+            bulk.advance(total - 2);
+            assertArrayEquals(new byte[] { row[row.length - 2], row[row.length - 1] }, bulk.toArray());
+            assertArrayEquals(new byte[] { row[0], row[row.length - 1] }, ByteStream.concat(rows).step(total - 1).toArray());
+        });
+    }
+
+    @Test
+    public void testConcatCollectionReentrantCloseWithThreeStreams() {
+        final ByteIterator[] iterHolder = new ByteIterator[1];
+        final AtomicInteger s1CloseCount = new AtomicInteger();
+        final AtomicInteger s2CloseCount = new AtomicInteger();
+        final AtomicInteger s3CloseCount = new AtomicInteger();
+
+        final ByteStream s1 = ByteStream.of((byte) 1).onClose(() -> {
+            s1CloseCount.incrementAndGet();
+            iterHolder[0].hasNext();
+        });
+        final ByteStream s2 = ByteStream.of((byte) 2, (byte) 3).onClose(s2CloseCount::incrementAndGet);
+        final ByteStream s3 = ByteStream.of((byte) 4, (byte) 5).onClose(s3CloseCount::incrementAndGet);
+
+        try (ByteStream concat = ByteStream.concat(Arrays.asList(s1, s2, s3))) {
+            final ByteIterator iter = concat.iterator();
+            iterHolder[0] = iter;
+
+            assertEquals((byte) 1, iter.nextByte());
+            assertTrue(iter.hasNext());
+            assertEquals(1, s1CloseCount.get());
+            assertEquals(0, s2CloseCount.get());
+            assertEquals((byte) 2, iter.nextByte());
+            assertEquals((byte) 3, iter.nextByte());
+            assertTrue(iter.hasNext());
+            assertEquals(1, s2CloseCount.get());
+            assertEquals((byte) 4, iter.nextByte());
+            assertEquals((byte) 5, iter.nextByte());
+            assertFalse(iter.hasNext());
+        }
+        assertEquals(1, s1CloseCount.get());
+        assertEquals(1, s2CloseCount.get());
+        assertEquals(1, s3CloseCount.get());
+
+        // Re-entrant close handler that drains s2 completely before returning to outer hasNext()
+        final ByteIterator[] iterHolder2 = new ByteIterator[1];
+        final byte[] reentrantVal = new byte[1];
+        final AtomicInteger s2CloseCount2 = new AtomicInteger();
+        final ByteStream a1 = ByteStream.of((byte) 10).onClose(() -> reentrantVal[0] = iterHolder2[0].nextByte());
+        final ByteStream a2 = ByteStream.of((byte) 20).onClose(s2CloseCount2::incrementAndGet);
+        final ByteStream a3 = ByteStream.of((byte) 30);
+
+        try (ByteStream concat2 = ByteStream.concat(Arrays.asList(a1, a2, a3))) {
+            final ByteIterator iter2 = concat2.iterator();
+            iterHolder2[0] = iter2;
+
+            assertEquals((byte) 10, iter2.nextByte());
+            assertTrue(iter2.hasNext());
+            assertEquals((byte) 20, reentrantVal[0]);
+            assertEquals(1, s2CloseCount2.get());
+            assertEquals((byte) 30, iter2.nextByte());
+            assertFalse(iter2.hasNext());
+        }
     }
 }

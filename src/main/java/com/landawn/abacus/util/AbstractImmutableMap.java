@@ -52,11 +52,12 @@ import java.util.function.Function;
 abstract class AbstractImmutableMap<K, V> extends AbstractMap<K, V> implements Immutable {
 
     /**
-     * The read-only view through which all lookups and collection views ({@code keySet()},
-     * {@code values()}, {@code entrySet()}) are served, as well as {@code equals}/{@code hashCode}/
-     * {@code toString} - {@link Collections#unmodifiableMap(Map)} forwards all three to the map it wraps,
-     * so this single field is enough to compare equal to the mappings held. It is the supplied backing map
-     * itself only when that map was already declared unmodifiable at construction time.
+     * The read-only view through which all lookups, collection views ({@code keySet()}, {@code values()},
+     * {@code entrySet()}), and {@code equals}/{@code hashCode} are served — {@link Collections#unmodifiableMap(Map)}
+     * forwards {@code equals} and {@code hashCode} to the map it wraps, so this single field is enough to compare
+     * equal to the mappings held. ({@link #toString()} instead formats through {@code super.toString()} via
+     * {@code entrySet()} so direct self-references to this wrapper render with the standard marker.) It is the
+     * supplied backing map itself only when that map was already declared unmodifiable at construction time.
      */
     final Map<K, V> map;
 
@@ -344,7 +345,7 @@ abstract class AbstractImmutableMap<K, V> extends AbstractMap<K, V> implements I
 
     /**
      * Returns {@code true} if this map contains no key-value mappings.
-     * This method has the same behavior as checking if size() == 0.
+     * This method has the same behavior as checking if {@code size() == 0}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -390,7 +391,7 @@ abstract class AbstractImmutableMap<K, V> extends AbstractMap<K, V> implements I
      * Returns {@code true} if this map maps one or more keys to the specified value.
      * More formally, returns {@code true} if and only if this map contains at least one mapping
      * to a value {@code v} such that {@code (value == null ? v == null : value.equals(v))}.
-     * This operation requires linear time in the size of the map.
+     * This operation typically requires linear time in the size of the map.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -415,7 +416,7 @@ abstract class AbstractImmutableMap<K, V> extends AbstractMap<K, V> implements I
      * Returns the value to which the specified key is mapped, or {@code null} if this map contains
      * no mapping for the key. A return value of {@code null} does not necessarily indicate that the
      * map contains no mapping for the key; it's also possible that the map explicitly maps
-     * the key to {@code null}. The containsKey operation may be used to distinguish these two cases.
+     * the key to {@code null}. The {@link #containsKey(Object)} operation may be used to distinguish these two cases.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -578,7 +579,7 @@ abstract class AbstractImmutableMap<K, V> extends AbstractMap<K, V> implements I
     /**
      * Returns the hash code value for this map.
      * The hash code is computed as the sum of the hash codes of each entry in the map's entry set.
-     * This ensures that two maps that are equal (according to the equals method) will have the same hash code.
+     * This ensures that two maps that are equal (according to the {@link #equals(Object)} method) will have the same hash code.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

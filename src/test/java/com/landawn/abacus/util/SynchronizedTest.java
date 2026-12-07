@@ -4,9 +4,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -410,5 +412,51 @@ public class SynchronizedTest extends TestBase {
         }
         staticAcceptLatch.await();
         assertEquals(20, staticMap.get("counter").intValue());
+    }
+
+    @Test
+    public void testMonitorLockHeldAndCheckedExceptionAndErrorPropagation() {
+        final Object mutex = new Object();
+        final Synchronized<Object> sync = Synchronized.on(mutex);
+
+        Synchronized.run(mutex, () -> assertTrue(Thread.holdsLock(mutex)));
+        assertTrue(Synchronized.call(mutex, () -> Thread.holdsLock(mutex)));
+        assertTrue(Synchronized.test(mutex, Thread::holdsLock));
+        assertTrue(Synchronized.test(mutex, "arg", (m, u) -> Thread.holdsLock(m) && "arg".equals(u)));
+        Synchronized.accept(mutex, m -> assertTrue(Thread.holdsLock(m)));
+        Synchronized.accept(mutex, "arg", (m, u) -> {
+            assertTrue(Thread.holdsLock(m));
+            assertEquals("arg", u);
+        });
+        assertTrue(Synchronized.apply(mutex, Thread::holdsLock));
+        assertEquals("arg:true", Synchronized.apply(mutex, "arg", (m, u) -> u + ":" + Thread.holdsLock(m)));
+
+        sync.run(() -> assertTrue(Thread.holdsLock(mutex)));
+        assertTrue(sync.call(() -> Thread.holdsLock(mutex)));
+        assertTrue(sync.test(Thread::holdsLock));
+        sync.accept(m -> assertTrue(Thread.holdsLock(m)));
+        assertTrue(sync.apply(Thread::holdsLock));
+
+        final IOException checked = new IOException("checked io");
+        assertSame(checked, assertThrows(IOException.class, () -> Synchronized.run(mutex, () -> {
+            throw checked;
+        })));
+        assertSame(checked, assertThrows(IOException.class, () -> Synchronized.call(mutex, () -> {
+            throw checked;
+        })));
+        assertSame(checked, assertThrows(IOException.class, () -> sync.run(() -> {
+            throw checked;
+        })));
+        assertSame(checked, assertThrows(IOException.class, () -> sync.call(() -> {
+            throw checked;
+        })));
+
+        final AssertionError err = new AssertionError("serious error");
+        assertSame(err, assertThrows(AssertionError.class, () -> Synchronized.apply(mutex, m -> {
+            throw err;
+        })));
+        assertSame(err, assertThrows(AssertionError.class, () -> sync.apply(m -> {
+            throw err;
+        })));
     }
 }

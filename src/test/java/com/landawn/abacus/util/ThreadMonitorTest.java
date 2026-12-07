@@ -170,4 +170,44 @@ public class ThreadMonitorTest extends TestBase {
         worker.join(5_000L);
         assertTrue(interrupted.get());
     }
+
+    @Test
+    public void testStopNullAndMaxTimeoutDaemonLifecycle() throws Exception {
+        ThreadMonitor.stop(null);
+
+        final Thread monitor = ThreadMonitor.start(Long.MAX_VALUE);
+        try {
+            assertNotNull(monitor);
+            assertTrue(monitor.isDaemon());
+            ThreadMonitor.stop(monitor);
+            monitor.join(TimeUnit.SECONDS.toMillis(2));
+            assertFalse(monitor.isAlive());
+            assertFalse(Thread.currentThread().isInterrupted());
+        } finally {
+            ThreadMonitor.stop(monitor);
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    public void testStopSynchronizesWithTimeoutWithoutLateInterrupt() throws Exception {
+        for (int i = 0; i < 30; i++) {
+            final Thread monitor = ThreadMonitor.start(1L);
+            try {
+                Thread.sleep(1L);
+            } catch (final InterruptedException ignored) {
+                // Timeout may win before stop().
+            } finally {
+                ThreadMonitor.stop(monitor);
+                Thread.interrupted();
+            }
+
+            if (monitor != null) {
+                monitor.join(TimeUnit.SECONDS.toMillis(1));
+                assertFalse(monitor.isAlive());
+            }
+            // Once stop(monitor) has returned and any prior interrupt is cleared, no late interrupt may arrive.
+            assertFalse(Thread.currentThread().isInterrupted());
+        }
+    }
 }

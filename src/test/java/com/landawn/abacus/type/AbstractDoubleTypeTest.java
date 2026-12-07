@@ -240,4 +240,43 @@ public class AbstractDoubleTypeTest extends TestBase {
             type.serializeTo(writer, Double.POSITIVE_INFINITY, config);
         });
     }
+
+    @Test
+    public void testValueOf_CharArray_EdgeCases() {
+        final Type<Double> primitiveDoubleType = createType(double.class);
+
+        // Null and zero-length slices yield defaultValue()
+        assertNull(type.valueOf((char[]) null, 0, 0));
+        assertEquals(0.0d, primitiveDoubleType.valueOf((char[]) null, 0, 0));
+        assertNull(type.valueOf(new char[0], 0, 0));
+        assertEquals(0.0d, primitiveDoubleType.valueOf(new char[0], 0, 0));
+        assertNull(type.valueOf("123".toCharArray(), 2, 0));
+        assertEquals(0.0d, primitiveDoubleType.valueOf("123".toCharArray(), 2, 0));
+
+        // Padded ASCII whitespace (<= ' ') is trimmed in-place
+        final char[] padded = "xx \t\n\r12.345 \t\r\n yy".toCharArray();
+        assertEquals(12.345d, type.valueOf(padded, 2, padded.length - 4));
+        assertEquals(12.345d, primitiveDoubleType.valueOf(padded, 2, padded.length - 4));
+
+        // Control chars <= ' ' (e.g. NUL) and suffixes inside trimmed slice
+        final char[] withNulAndSuffix = "\0 42.5L \0".toCharArray();
+        assertEquals(42.5d, type.valueOf(withNulAndSuffix, 0, withNulAndSuffix.length));
+        assertEquals(Double.POSITIVE_INFINITY, type.valueOf("  Infinity  ".toCharArray(), 0, 12));
+
+        // Whitespace-only slices throw NumberFormatException("empty String")
+        final NumberFormatException nfe1 = assertThrows(NumberFormatException.class, () -> type.valueOf("   ".toCharArray(), 0, 3));
+        assertEquals("empty String", nfe1.getMessage());
+        final NumberFormatException nfe2 = assertThrows(NumberFormatException.class, () -> primitiveDoubleType.valueOf("12\t \r\n34".toCharArray(), 2, 4));
+        assertEquals("empty String", nfe2.getMessage());
+
+        // Invalid token inside padded slice
+        assertThrows(NumberFormatException.class, () -> type.valueOf(" abc ".toCharArray(), 0, 5));
+
+        // Out-of-bounds slices throw IndexOutOfBoundsException
+        final char[] buf = "1.5".toCharArray();
+        assertThrows(IndexOutOfBoundsException.class, () -> type.valueOf(buf, -1, 2));
+        assertThrows(IndexOutOfBoundsException.class, () -> type.valueOf(buf, 0, -1));
+        assertThrows(IndexOutOfBoundsException.class, () -> type.valueOf(buf, 1, 3));
+        assertThrows(IndexOutOfBoundsException.class, () -> type.valueOf(buf, 4, 1));
+    }
 }

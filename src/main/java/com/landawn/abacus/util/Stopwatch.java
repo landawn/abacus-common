@@ -27,15 +27,15 @@ import java.util.concurrent.TimeUnit;
 /**
  * <p>Note: It's copied from Google Guava under Apache License 2.0 and may be modified.</p>
  *
- * An object that measures elapsed time in nanoseconds. It is useful to measure elapsed time using
- * this class instead of direct calls to {@link System#nanoTime} for a few reasons:
+ * <p>An object that measures elapsed time in nanoseconds. It is useful to measure elapsed time using
+ * this class instead of direct calls to {@link System#nanoTime} for a few reasons:</p>
  *
  * <ul>
- *   <li>An alternate time source can be substituted, for testing or performance reasons.
+ *   <li>An alternate time source can be substituted, for testing or performance reasons.</li>
  *   <li>As documented by {@code nanoTime}, the value returned has no absolute meaning, and can only
  *       be interpreted as relative to another timestamp returned by {@code nanoTime} at a different
  *       time. {@code Stopwatch} is a more effective abstraction because it exposes only these
- *       relative values, not the absolute ones.
+ *       relative values, not the absolute ones.</li>
  * </ul>
  *
  * <p><b>Basic usage:</b></p>
@@ -50,13 +50,13 @@ import java.util.concurrent.TimeUnit;
  * }</pre>
  *
  * <p>Stopwatch methods are not idempotent; it is an error to start or stop a stopwatch that is
- * already in the desired state.
+ * already in the desired state.</p>
  *
  * <p>When testing code that uses this class, use {@link #createUnstarted(Ticker)} or {@link
  * #createStarted(Ticker)} to supply a fake or mock ticker. This allows you to simulate any valid
- * behavior of the stopwatch.
+ * behavior of the stopwatch.</p>
  *
- * <p><b>Note:</b> This class is not thread-safe.
+ * <p><b>Note:</b> This class is not thread-safe.</p>
  *
  * <p><b>⚠️ {@code elapsed()} returns {@link java.time.Duration}, not
  * {@link com.landawn.abacus.util.Duration}.</b> Both types are named {@code Duration} and this class
@@ -64,10 +64,10 @@ import java.util.concurrent.TimeUnit;
  * com.landawn.abacus.util.*;} will not compile {@code Duration d = stopwatch.elapsed();}. Either
  * import {@code java.time.Duration} explicitly, or convert with
  * {@code com.landawn.abacus.util.Duration.ofMillis(stopwatch.elapsed(TimeUnit.MILLISECONDS))} &mdash;
- * which discards the sub-millisecond part that this stopwatch measures.
+ * which discards the sub-millisecond part that this stopwatch measures.</p>
  *
  * <p><b>Warning for Android users:</b> a stopwatch with default behavior may not continue to keep
- * time while the device is asleep. Instead, create one like this:
+ * time while the device is asleep. Instead, create one like this:</p>
  *
  * <pre>{@code
  * Stopwatch.createStarted(
@@ -411,7 +411,7 @@ public final class Stopwatch {
      * {@code java.time.Duration} instance that preserves nanosecond precision.
      *
      * <p><b>Note the type:</b> this is {@code java.time.Duration}, <em>not</em> the same-named
-     * {@link com.landawn.abacus.util.Duration} declared in this package.
+     * {@link com.landawn.abacus.util.Duration} declared in this package.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -503,17 +503,17 @@ public final class Stopwatch {
 
     /**
      * Chooses the most appropriate time unit for displaying the given nanoseconds value.
-     * The unit is selected to ensure the value is at least 1 in that unit, preferring
-     * larger units when possible for better readability.
+     * The unit is selected to ensure the magnitude of the value is at least 1 in that unit,
+     * preferring larger units when possible for better readability.
      *
-     * <p>Selection logic:</p>
+     * <p>Selection logic (by magnitude):</p>
      * <ul>
-     *   <li>DAYS if ≥ 1 day</li>
-     *   <li>HOURS if ≥ 1 hour</li>
-     *   <li>MINUTES if ≥ 1 minute</li>
-     *   <li>SECONDS if ≥ 1 second</li>
-     *   <li>MILLISECONDS if ≥ 1 millisecond</li>
-     *   <li>MICROSECONDS if ≥ 1 microsecond</li>
+     *   <li>DAYS if {@code |nanos| >= 1 day}</li>
+     *   <li>HOURS if {@code |nanos| >= 1 hour}</li>
+     *   <li>MINUTES if {@code |nanos| >= 1 minute}</li>
+     *   <li>SECONDS if {@code |nanos| >= 1 second}</li>
+     *   <li>MILLISECONDS if {@code |nanos| >= 1 millisecond}</li>
+     *   <li>MICROSECONDS if {@code |nanos| >= 1 microsecond}</li>
      *   <li>NANOSECONDS otherwise</li>
      * </ul>
      *
@@ -521,22 +521,24 @@ public final class Stopwatch {
      * @return the most appropriate {@code TimeUnit} for displaying the given duration
      */
     private static TimeUnit chooseUnit(final long nanos) {
-        if (DAYS.convert(nanos, NANOSECONDS) > 0) {
+        // "!= 0" rather than "> 0": convert(..) truncates toward zero and keeps the sign, so with the previous "> 0"
+        // tests every negative elapsed value (a ticker that went backwards) fell through to NANOSECONDS regardless of magnitude.
+        if (DAYS.convert(nanos, NANOSECONDS) != 0) {
             return DAYS;
         }
-        if (HOURS.convert(nanos, NANOSECONDS) > 0) {
+        if (HOURS.convert(nanos, NANOSECONDS) != 0) {
             return HOURS;
         }
-        if (MINUTES.convert(nanos, NANOSECONDS) > 0) {
+        if (MINUTES.convert(nanos, NANOSECONDS) != 0) {
             return MINUTES;
         }
-        if (SECONDS.convert(nanos, NANOSECONDS) > 0) {
+        if (SECONDS.convert(nanos, NANOSECONDS) != 0) {
             return SECONDS;
         }
-        if (MILLISECONDS.convert(nanos, NANOSECONDS) > 0) {
+        if (MILLISECONDS.convert(nanos, NANOSECONDS) != 0) {
             return MILLISECONDS;
         }
-        if (MICROSECONDS.convert(nanos, NANOSECONDS) > 0) {
+        if (MICROSECONDS.convert(nanos, NANOSECONDS) != 0) {
             return MICROSECONDS;
         }
         return NANOSECONDS;
@@ -561,25 +563,16 @@ public final class Stopwatch {
      * @return the abbreviated string representation of the time unit
      * @throws NullPointerException if {@code unit} is {@code null}
      */
-    private static String abbreviate(final TimeUnit unit) throws NullPointerException {
-        switch (unit) {
-            case NANOSECONDS:
-                return "ns";
-            case MICROSECONDS:
-                //noinspection UnnecessaryUnicodeEscape
-                return "\u03bcs"; // μs  // NOSONAR
-            case MILLISECONDS:
-                return "ms";
-            case SECONDS:
-                return "s";
-            case MINUTES:
-                return "min";
-            case HOURS:
-                return "h";
-            case DAYS:
-                return "d";
-            default:
-                throw new AssertionError();
-        }
+    private static String abbreviate(final TimeUnit unit) {
+        return switch (unit) {
+            case NANOSECONDS -> "ns";
+            //noinspection UnnecessaryUnicodeEscape
+            case MICROSECONDS -> "\u03bcs"; // μs  // NOSONAR
+            case MILLISECONDS -> "ms";
+            case SECONDS -> "s";
+            case MINUTES -> "min";
+            case HOURS -> "h";
+            case DAYS -> "d";
+        };
     }
 }

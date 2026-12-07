@@ -535,4 +535,13 @@ public class ParserConfigTest extends TestBase {
 
     // ---- perf review 2026-10-07 G17 end ----
 
+    @Test
+    public void testIgnoredPropNamesRejectsNullTargetClassAndNullMapKeys() {
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> config.getIgnoredPropNames(null));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> config.setIgnoredPropNames(null, Set.of("a")));
+
+        final Map<Class<?>, Set<String>> mapWithNullKey = new HashMap<>();
+        mapWithNullKey.put(null, Set.of("a"));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> config.setIgnoredPropNames(mapWithNullKey));
+    }
 }

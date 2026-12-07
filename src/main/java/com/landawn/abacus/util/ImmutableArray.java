@@ -15,6 +15,8 @@
 package com.landawn.abacus.util;
 
 import java.util.Objects;
+import java.util.Spliterator;
+import java.util.Spliterators;
 import java.util.function.Consumer;
 
 import com.landawn.abacus.annotation.Beta;
@@ -53,10 +55,11 @@ import com.landawn.abacus.util.stream.Stream;
 @com.landawn.abacus.annotation.Immutable
 public final class ImmutableArray<T> implements Iterable<T>, Immutable {
     @SuppressWarnings("rawtypes")
-    private static final ImmutableArray EMPTY = new ImmutableArray(N.EMPTY_OBJECT_ARRAY);
+    private static final ImmutableArray EMPTY = new ImmutableArray(N.EMPTY_OBJECT_ARRAY, true);
 
     private final T[] elements;
     private final int length;
+    private final boolean ownsBacking;
 
     /**
      * Constructs an {@code ImmutableArray} backed directly by the given array, without copying it.
@@ -66,8 +69,13 @@ public final class ImmutableArray<T> implements Iterable<T>, Immutable {
      *        {@code Object[]} is used instead
      */
     ImmutableArray(final T[] elements) {
+        this(elements, false);
+    }
+
+    private ImmutableArray(final T[] elements, final boolean ownsBacking) {
         this.elements = elements == null ? (T[]) N.EMPTY_OBJECT_ARRAY : elements;
-        length = N.len(this.elements);
+        length = this.elements.length;
+        this.ownsBacking = ownsBacking || length == 0;
     }
 
     /**
@@ -101,7 +109,7 @@ public final class ImmutableArray<T> implements Iterable<T>, Immutable {
      * @return an {@code ImmutableArray} containing the specified element
      */
     public static <T> ImmutableArray<T> of(final T e1) {
-        return new ImmutableArray<>(N.asArray(e1));
+        return new ImmutableArray<>(N.asArray(e1), true);
     }
 
     /**
@@ -118,7 +126,7 @@ public final class ImmutableArray<T> implements Iterable<T>, Immutable {
      * @return an ImmutableArray containing the specified elements in order
      */
     public static <T> ImmutableArray<T> of(final T e1, final T e2) {
-        return new ImmutableArray<>(N.asArray(e1, e2));
+        return new ImmutableArray<>(N.asArray(e1, e2), true);
     }
 
     /**
@@ -136,7 +144,7 @@ public final class ImmutableArray<T> implements Iterable<T>, Immutable {
      * @return an ImmutableArray containing the specified elements in order
      */
     public static <T> ImmutableArray<T> of(final T e1, final T e2, final T e3) {
-        return new ImmutableArray<>(N.asArray(e1, e2, e3));
+        return new ImmutableArray<>(N.asArray(e1, e2, e3), true);
     }
 
     /**
@@ -155,7 +163,7 @@ public final class ImmutableArray<T> implements Iterable<T>, Immutable {
      * @return an ImmutableArray containing the specified elements in order
      */
     public static <T> ImmutableArray<T> of(final T e1, final T e2, final T e3, final T e4) {
-        return new ImmutableArray<>(N.asArray(e1, e2, e3, e4));
+        return new ImmutableArray<>(N.asArray(e1, e2, e3, e4), true);
     }
 
     /**
@@ -175,7 +183,7 @@ public final class ImmutableArray<T> implements Iterable<T>, Immutable {
      * @return an ImmutableArray containing the specified elements in order
      */
     public static <T> ImmutableArray<T> of(final T e1, final T e2, final T e3, final T e4, final T e5) {
-        return new ImmutableArray<>(N.asArray(e1, e2, e3, e4, e5));
+        return new ImmutableArray<>(N.asArray(e1, e2, e3, e4, e5), true);
     }
 
     /**
@@ -196,7 +204,7 @@ public final class ImmutableArray<T> implements Iterable<T>, Immutable {
      * @return an ImmutableArray containing the specified elements in order
      */
     public static <T> ImmutableArray<T> of(final T e1, final T e2, final T e3, final T e4, final T e5, final T e6) {
-        return new ImmutableArray<>(N.asArray(e1, e2, e3, e4, e5, e6));
+        return new ImmutableArray<>(N.asArray(e1, e2, e3, e4, e5, e6), true);
     }
 
     /**
@@ -218,7 +226,7 @@ public final class ImmutableArray<T> implements Iterable<T>, Immutable {
      * @return an ImmutableArray containing the specified elements in order
      */
     public static <T> ImmutableArray<T> of(final T e1, final T e2, final T e3, final T e4, final T e5, final T e6, final T e7) {
-        return new ImmutableArray<>(N.asArray(e1, e2, e3, e4, e5, e6, e7));
+        return new ImmutableArray<>(N.asArray(e1, e2, e3, e4, e5, e6, e7), true);
     }
 
     /**
@@ -241,7 +249,7 @@ public final class ImmutableArray<T> implements Iterable<T>, Immutable {
      * @return an ImmutableArray containing the specified elements in order
      */
     public static <T> ImmutableArray<T> of(final T e1, final T e2, final T e3, final T e4, final T e5, final T e6, final T e7, final T e8) {
-        return new ImmutableArray<>(N.asArray(e1, e2, e3, e4, e5, e6, e7, e8));
+        return new ImmutableArray<>(N.asArray(e1, e2, e3, e4, e5, e6, e7, e8), true);
     }
 
     /**
@@ -265,7 +273,7 @@ public final class ImmutableArray<T> implements Iterable<T>, Immutable {
      * @return an ImmutableArray containing the specified elements in order
      */
     public static <T> ImmutableArray<T> of(final T e1, final T e2, final T e3, final T e4, final T e5, final T e6, final T e7, final T e8, final T e9) {
-        return new ImmutableArray<>(N.asArray(e1, e2, e3, e4, e5, e6, e7, e8, e9));
+        return new ImmutableArray<>(N.asArray(e1, e2, e3, e4, e5, e6, e7, e8, e9), true);
     }
 
     /**
@@ -291,7 +299,7 @@ public final class ImmutableArray<T> implements Iterable<T>, Immutable {
      */
     public static <T> ImmutableArray<T> of(final T e1, final T e2, final T e3, final T e4, final T e5, final T e6, final T e7, final T e8, final T e9,
             final T e10) {
-        return new ImmutableArray<>(N.asArray(e1, e2, e3, e4, e5, e6, e7, e8, e9, e10));
+        return new ImmutableArray<>(N.asArray(e1, e2, e3, e4, e5, e6, e7, e8, e9, e10), true);
     }
 
     /**
@@ -313,7 +321,7 @@ public final class ImmutableArray<T> implements Iterable<T>, Immutable {
      *         {@code ImmutableArray} if {@code elements} is a zero-length array
      */
     public static <T> ImmutableArray<T> copyOf(final T[] elements) {
-        return elements == null ? empty() : new ImmutableArray<>(elements.clone());
+        return elements == null ? empty() : new ImmutableArray<>(elements.clone(), true);
     }
 
     /**
@@ -399,8 +407,8 @@ public final class ImmutableArray<T> implements Iterable<T>, Immutable {
 
     /**
      * Returns the index of the first occurrence of the specified element in this array,
-     * or -1 if this array does not contain the element. The comparison uses the
-     * {@code equals} method.
+     * or -1 if this array does not contain the element. Elements are compared using
+     * {@link Objects#equals(Object, Object)}, so {@code null} elements are matched safely.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -409,17 +417,17 @@ public final class ImmutableArray<T> implements Iterable<T>, Immutable {
      * int notFound = array.indexOf("d");  // returns -1
      * }</pre>
      *
-     * @param valueToFind the element to search for
+     * @param valueToFind the element to search for, may be {@code null}
      * @return the index of the first occurrence of the element, or -1 if not found
      */
-    public int indexOf(final T valueToFind) {
+    public int indexOf(final Object valueToFind) {
         return N.indexOf(elements, valueToFind);
     }
 
     /**
      * Returns the index of the last occurrence of the specified element in this array,
-     * or -1 if this array does not contain the element. The comparison uses the
-     * {@code equals} method.
+     * or -1 if this array does not contain the element. Elements are compared using
+     * {@link Objects#equals(Object, Object)}, so {@code null} elements are matched safely.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -427,16 +435,16 @@ public final class ImmutableArray<T> implements Iterable<T>, Immutable {
      * int lastIndex = array.lastIndexOf("b");   // returns 3
      * }</pre>
      *
-     * @param valueToFind the element to search for
+     * @param valueToFind the element to search for, may be {@code null}
      * @return the index of the last occurrence of the element, or -1 if not found
      */
-    public int lastIndexOf(final T valueToFind) {
+    public int lastIndexOf(final Object valueToFind) {
         return N.lastIndexOf(elements, valueToFind);
     }
 
     /**
-     * Returns {@code true} if this array contains the specified element.
-     * The comparison uses the {@code equals} method.
+     * Returns {@code true} if this array contains the specified element. Elements are compared
+     * using {@link Objects#equals(Object, Object)}, so {@code null} elements are matched safely.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -445,16 +453,18 @@ public final class ImmutableArray<T> implements Iterable<T>, Immutable {
      * boolean hasD = array.contains("d");  // returns false
      * }</pre>
      *
-     * @param valueToFind the element whose presence is to be tested
+     * @param valueToFind the element whose presence is to be tested, may be {@code null}
      * @return {@code true} if this array contains the specified element
      */
-    public boolean contains(final T valueToFind) {
+    public boolean contains(final Object valueToFind) {
         return N.contains(elements, valueToFind);
     }
 
     /**
      * Returns an immutable view of this array as a list. The returned list is backed
-     * by this array, so it reflects the array's contents but cannot be modified.
+     * by this array, so it reflects the array's contents without copying and cannot be modified
+     * through the list API. When this {@code ImmutableArray} owns its backing storage (created via
+     * {@code of(...)} or {@link #copyOf(Object[])}), the returned list inherits that ownership.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -467,7 +477,7 @@ public final class ImmutableArray<T> implements Iterable<T>, Immutable {
      */
     public ImmutableList<T> asList() {
         // A zero-length array can never gain elements, so the shared empty list is a faithful view of it.
-        return length == 0 ? ImmutableList.empty() : ImmutableList.wrap(Array.asList(elements));
+        return length == 0 ? ImmutableList.empty() : ImmutableList.create(Array.asList(elements), false, ownsBacking);
     }
 
     /**
@@ -488,6 +498,31 @@ public final class ImmutableArray<T> implements Iterable<T>, Immutable {
     @Override
     public ObjIterator<T> iterator() {
         return ObjIterator.of(elements);
+    }
+
+    /**
+     * Returns a {@link Spliterator} over the elements of this array, covering the whole array.
+     *
+     * <p>The spliterator always reports {@link Spliterator#ORDERED}, {@link Spliterator#SIZED} and
+     * {@link Spliterator#SUBSIZED}. It additionally reports {@link Spliterator#IMMUTABLE} only when this
+     * {@code ImmutableArray} owns its backing storage - that is, it was created by {@code of(...)},
+     * {@link #copyOf(Object[])} or {@link #empty()}, or it is zero-length. An instance returned by
+     * {@link #wrap(Object[])} over a non-empty array is only a read-only view, since the caller can still
+     * modify that array, so its spliterator does not report {@code IMMUTABLE}.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * ImmutableArray<String> array = ImmutableArray.of("a", "b", "c");
+     * Spliterator<String> spliterator = array.spliterator();
+     * System.out.println(spliterator.getExactSizeIfKnown());                     // prints 3
+     * System.out.println(spliterator.hasCharacteristics(Spliterator.IMMUTABLE));  // prints true
+     * }</pre>
+     *
+     * @return a {@code Spliterator} over the elements of this array
+     */
+    @Override
+    public Spliterator<T> spliterator() {
+        return Spliterators.spliterator(elements, ownsBacking ? (Spliterator.ORDERED | Spliterator.IMMUTABLE) : Spliterator.ORDERED);
     }
 
     /**
@@ -628,7 +663,7 @@ public final class ImmutableArray<T> implements Iterable<T>, Immutable {
      */
     @Override
     public boolean equals(final Object obj) {
-        return obj instanceof ImmutableArray && N.equals(elements, ((ImmutableArray<T>) obj).elements);
+        return this == obj || (obj instanceof ImmutableArray && N.equals(elements, ((ImmutableArray<T>) obj).elements));
     }
 
     /**

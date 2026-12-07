@@ -20,16 +20,16 @@ import java.io.Writer;
 /**
  * A specialized writer for efficient XML output with character escaping through the
  * {@code writeCharacter(...)} methods.
- * This class extends CharacterWriter and provides optimized writing of XML content
+ * This class extends {@link CharacterWriter} and provides optimized writing of XML content
  * with proper escaping of special XML characters.
  *
  * <p>The following characters are escaped by the {@code writeCharacter(...)} methods:</p>
  * <ul>
- *   <li>&amp; becomes &amp;amp;</li>
- *   <li>&lt; becomes &amp;lt;</li>
- *   <li>&gt; becomes &amp;gt;</li>
- *   <li>" becomes &amp;quot;</li>
- *   <li>' becomes &amp;apos;</li>
+ *   <li>{@code &} becomes {@code &amp;}</li>
+ *   <li>{@code <} becomes {@code &lt;}</li>
+ *   <li>{@code >} becomes {@code &gt;}</li>
+ *   <li>{@code "} becomes {@code &quot;}</li>
+ *   <li>{@code '} becomes {@code &apos;}</li>
  *   <li>Control characters (0x00-0x1F) and the DEL character (0x7F) are escaped as numeric character references</li>
  * </ul>
  *
@@ -85,7 +85,7 @@ public final class BufferedXmlWriter extends CharacterWriter {
      * Other control characters (U+0000 through U+001F and U+007F) are escaped as XML numeric character
      * references of the form <code>&amp;#xNN;</code> (for example U+001F becomes <code>&amp;#x1f;</code>).
      */
-    private static final char[][] REPLACEMENT_CHARS;
+    static final char[][] REPLACEMENT_CHARS;
 
     static {
         final int length = 128;

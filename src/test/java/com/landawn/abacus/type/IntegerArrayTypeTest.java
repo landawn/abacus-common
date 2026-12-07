@@ -318,4 +318,107 @@ public class IntegerArrayTypeTest extends TestBase {
     }
 
     // ---- deep review 2026-10-16 G151 end ----
+
+    @Test
+    public void testAppendToAllAppendableTargets() throws Exception {
+        final Integer[] arr = { 10, null, -20 };
+        final StringBuilder sb = new StringBuilder();
+        type.appendTo(sb, arr);
+        assertEquals("[10, null, -20]", sb.toString());
+
+        final StringBuffer sbuf = new StringBuffer();
+        type.appendTo(sbuf, arr);
+        assertEquals("[10, null, -20]", sbuf.toString());
+
+        final com.landawn.abacus.util.BufferedJsonWriter bw = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            type.appendTo(bw, arr);
+            assertEquals("[10, null, -20]", bw.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(bw);
+        }
+    }
+
+    @Test
+    public void testWrapperAndPrimitiveArrayCloneAndAppendToFastPaths() throws Exception {
+        // S13-04: Wrapper array valueOf(Object) returns detached clone preserving null, -0.0, NaN, and surrogates
+        final Boolean[] bools = { true, null, false };
+        final Boolean[] boolsClone = Type.of(Boolean[].class).valueOf((Object) bools);
+        org.junit.jupiter.api.Assertions.assertArrayEquals(bools, boolsClone);
+        org.junit.jupiter.api.Assertions.assertNotSame(bools, boolsClone);
+
+        final Byte[] bytes = { 1, null, -2 };
+        final Byte[] bytesClone = Type.of(Byte[].class).valueOf((Object) bytes);
+        org.junit.jupiter.api.Assertions.assertArrayEquals(bytes, bytesClone);
+        org.junit.jupiter.api.Assertions.assertNotSame(bytes, bytesClone);
+
+        final Character[] chars = { 'a', null, '\uD800', '\'' };
+        final Character[] charsClone = Type.of(Character[].class).valueOf((Object) chars);
+        org.junit.jupiter.api.Assertions.assertArrayEquals(chars, charsClone);
+        org.junit.jupiter.api.Assertions.assertNotSame(chars, charsClone);
+
+        final Short[] shorts = { 300, null, -400 };
+        final Short[] shortsClone = Type.of(Short[].class).valueOf((Object) shorts);
+        org.junit.jupiter.api.Assertions.assertArrayEquals(shorts, shortsClone);
+        org.junit.jupiter.api.Assertions.assertNotSame(shorts, shortsClone);
+
+        final Integer[] ints = { 1, null, 2 };
+        final Integer[] intsClone = Type.of(Integer[].class).valueOf((Object) ints);
+        org.junit.jupiter.api.Assertions.assertArrayEquals(ints, intsClone);
+        org.junit.jupiter.api.Assertions.assertNotSame(ints, intsClone);
+
+        final Long[] longs = { 1L, null, -2L };
+        final Long[] longsClone = Type.of(Long[].class).valueOf((Object) longs);
+        org.junit.jupiter.api.Assertions.assertArrayEquals(longs, longsClone);
+        org.junit.jupiter.api.Assertions.assertNotSame(longs, longsClone);
+
+        final Float[] floats = { -0.0f, null, Float.NaN, Float.POSITIVE_INFINITY };
+        final Float[] floatsClone = Type.of(Float[].class).valueOf((Object) floats);
+        assertEquals(floats.length, floatsClone.length);
+        assertEquals(Float.floatToRawIntBits(floats[0]), Float.floatToRawIntBits(floatsClone[0]));
+        org.junit.jupiter.api.Assertions.assertNull(floatsClone[1]);
+        org.junit.jupiter.api.Assertions.assertTrue(Float.isNaN(floatsClone[2]));
+        org.junit.jupiter.api.Assertions.assertNotSame(floats, floatsClone);
+
+        final Double[] doubles = { -0.0d, null, Double.NaN, Double.NEGATIVE_INFINITY };
+        final Double[] doublesClone = Type.of(Double[].class).valueOf((Object) doubles);
+        assertEquals(doubles.length, doublesClone.length);
+        assertEquals(Double.doubleToRawLongBits(doubles[0]), Double.doubleToRawLongBits(doublesClone[0]));
+        org.junit.jupiter.api.Assertions.assertNull(doublesClone[1]);
+        org.junit.jupiter.api.Assertions.assertTrue(Double.isNaN(doublesClone[2]));
+        org.junit.jupiter.api.Assertions.assertNotSame(doubles, doublesClone);
+
+        // S13-05: appendTo across StringBuilder, StringBuffer, BufferedJsonWriter, and StringWriter
+        assertAppendTargetsMatch(Type.of(Byte[].class), bytes);
+        assertAppendTargetsMatch(Type.of(Short[].class), shorts);
+        assertAppendTargetsMatch(Type.of(Float[].class), new Float[] { 1.5f, null, -0.0f, Float.NaN });
+        assertAppendTargetsMatch(Type.of(Double[].class), new Double[] { 2.5d, null, -0.0d, Double.NaN });
+        assertAppendTargetsMatch(Type.of(byte[].class), new byte[] { 1, -2, 127 });
+        assertAppendTargetsMatch(Type.of(short[].class), new short[] { 300, -400 });
+        assertAppendTargetsMatch(Type.of(int[].class), new int[] { 1000, -2000 });
+        assertAppendTargetsMatch(Type.of(long[].class), new long[] { 100000L, -200000L });
+        assertAppendTargetsMatch(Type.of(float[].class), new float[] { 1.5f, -0.0f, Float.NaN });
+    }
+
+    private static <A> void assertAppendTargetsMatch(final Type<A> arrType, final A value) throws IOException {
+        final StringBuilder sb = new StringBuilder();
+        arrType.appendTo(sb, value);
+        final String expected = sb.toString();
+
+        final StringBuffer sbuf = new StringBuffer();
+        arrType.appendTo(sbuf, value);
+        assertEquals(expected, sbuf.toString());
+
+        final java.io.StringWriter sw = new java.io.StringWriter();
+        arrType.appendTo(sw, value);
+        assertEquals(expected, sw.toString());
+
+        final com.landawn.abacus.util.BufferedJsonWriter bw = com.landawn.abacus.util.Objectory.createBufferedJsonWriter();
+        try {
+            arrType.appendTo(bw, value);
+            assertEquals(expected, bw.toString());
+        } finally {
+            com.landawn.abacus.util.Objectory.recycle(bw);
+        }
+    }
 }

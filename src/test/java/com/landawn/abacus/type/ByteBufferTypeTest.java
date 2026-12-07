@@ -353,4 +353,51 @@ public class ByteBufferTypeTest extends TestBase {
         Assertions.assertNull(readOnly.valueOf((String) null));
     }
 
+    @Test
+    public void testValueOf_Object_ByteBuffer_DirectAndUnsupportedSubclass() {
+        final ByteBufferType mappedType = new ByteBufferType(java.nio.MappedByteBuffer.class);
+
+        // Heap ByteBuffer copied into a direct MappedByteBuffer, preserving source position, limit, and mark
+        final ByteBuffer heapSource = ByteBuffer.allocate(8);
+        heapSource.put((byte) 10).put((byte) 20);
+        heapSource.mark();
+        heapSource.put((byte) 30);
+        heapSource.limit(6);
+
+        final ByteBuffer copiedFromHeap = mappedType.valueOf((Object) heapSource);
+        Assertions.assertInstanceOf(java.nio.MappedByteBuffer.class, copiedFromHeap);
+        Assertions.assertTrue(copiedFromHeap.isDirect());
+        assertEquals(3, copiedFromHeap.position());
+        assertEquals(3, copiedFromHeap.limit());
+        Assertions.assertArrayEquals(new byte[] { 10, 20, 30 }, ByteBufferType.byteArrayOf(copiedFromHeap));
+        // Source buffer state is untouched
+        assertEquals(3, heapSource.position());
+        assertEquals(6, heapSource.limit());
+        heapSource.reset();
+        assertEquals(2, heapSource.position());
+
+        // Direct ByteBuffer copied into a new direct MappedByteBuffer
+        final ByteBuffer directSource = ByteBuffer.allocateDirect(4);
+        directSource.put((byte) 7).put((byte) 8);
+        final ByteBuffer copiedFromDirect = mappedType.valueOf((Object) directSource);
+        Assertions.assertNotSame(directSource, copiedFromDirect);
+        Assertions.assertInstanceOf(java.nio.MappedByteBuffer.class, copiedFromDirect);
+        Assertions.assertTrue(copiedFromDirect.isDirect());
+        assertEquals(2, copiedFromDirect.position());
+        Assertions.assertArrayEquals(new byte[] { 7, 8 }, ByteBufferType.byteArrayOf(copiedFromDirect));
+        assertEquals(2, directSource.position());
+
+        // Empty ByteBuffer copied into an empty direct MappedByteBuffer
+        final ByteBuffer emptyCopied = mappedType.valueOf((Object) ByteBuffer.allocate(4));
+        Assertions.assertInstanceOf(java.nio.MappedByteBuffer.class, emptyCopied);
+        assertEquals(0, emptyCopied.position());
+        assertEquals(0, emptyCopied.capacity());
+
+        // Unsupported ByteBuffer subclass (e.g. HeapByteBufferR) rejects ByteBuffer inputs
+        final Class<? extends ByteBuffer> readOnlyHeap = com.landawn.abacus.util.ClassUtil.forName("java.nio.HeapByteBufferR").asSubclass(ByteBuffer.class);
+        final ByteBufferType readOnlyType = new ByteBufferType(readOnlyHeap);
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> readOnlyType.valueOf((Object) heapSource));
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> readOnlyType.valueOf((Object) directSource));
+    }
+
 }

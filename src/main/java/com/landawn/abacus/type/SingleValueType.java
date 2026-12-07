@@ -27,9 +27,9 @@ import java.sql.SQLException;
 import java.util.List;
 import java.util.function.Function;
 
-import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.annotation.JsonXmlCreator;
 import com.landawn.abacus.annotation.JsonXmlValue;
+import com.landawn.abacus.annotation.MayReturnNull;
 import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.parser.JsonSerConfig;
 import com.landawn.abacus.parser.JsonXmlSerConfig;
@@ -174,8 +174,8 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
         this.typeClass = typeClass;
 
         final TypeAttrParser attrs = TypeAttrParser.parse(typeName);
-        isGenericType = typeName.indexOf('<') > 0 && typeName.indexOf('>') > 0; //NOSONAR
         final String[] paramTypeNames = attrs.getTypeParameters();
+        isGenericType = paramTypeNames.length > 0; //NOSONAR
         final Type<?>[] paramTypeArr = new Type<?>[paramTypeNames.length];
 
         for (int i = 0, len = paramTypeArr.length; i < len; i++) {
@@ -286,6 +286,10 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
         if (hasValueMember) {
             localJsonValueType = localJsonValueMethod == null ? localJsonValueField.getType() : localJsonValueMethod.getReturnType();
             localJsonValueMetadata = localJsonValueMethod == null ? localJsonValueField.getGenericType() : localJsonValueMethod.getGenericReturnType();
+
+            if (localJsonValueType == typeClass) {
+                throw new IllegalArgumentException("The 'JsonValue' member must not return its enclosing class: " + typeClass);
+            }
         }
 
         if (localJsonCreatorMethod != null) {
@@ -399,7 +403,7 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
      * Converts an instance of type T to its string representation.
      * Uses JSON value annotations or value extractors if available; otherwise delegates to the
      * value's runtime {@link Type} (falling back to {@link Object#toString()} when that runtime
-     * type resolves to a generic {@link ObjectType}).
+     * type resolves to an unannotated {@link ObjectType}, including one with an auto-detected creator/extractor).
      *
      * <p>When an annotated or auto-detected creator/extractor pair is available, this representation is designed
      * to round-trip through {@link #valueOf(String)}. Generic object-mode values have no creator and therefore do
@@ -434,7 +438,7 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
         } else {
             final Type<Object> realType = TypeFactory.getType(x.getClass());
 
-            return realType instanceof ObjectType ? x.toString() : realType.stringOf(x);
+            return realType == this || (realType instanceof ObjectType<?> ot && ot.jsonValueType == null) ? x.toString() : realType.stringOf(x);
         }
     }
 
@@ -481,6 +485,28 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
         } else {
             return (T) str;
         }
+    }
+
+    /**
+     * Converts an object to an instance of type {@code T}.
+     * Non-parameterized instances already assignable to {@code typeClass} are returned directly;
+     * all other non-null inputs delegate to {@link AbstractType#valueOf(Object)}.
+     *
+     * @param obj the object to convert, may be {@code null}
+     * @return the converted instance of type {@code T}, or {@code null} if {@code obj} is {@code null}
+     */
+    @MayReturnNull
+    @Override
+    public T valueOf(final Object obj) {
+        if (obj == null) {
+            return null;
+        }
+
+        if (!isGenericType && typeClass.isInstance(obj)) {
+            return typeClass.cast(obj);
+        }
+
+        return super.valueOf(obj);
     }
 
     /**
@@ -707,8 +733,8 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
      * {@link com.landawn.abacus.parser.JsonSerConfig} (as escaped character content when {@code writer} is not a JSON
      * writer, e.g. an XML or CSV writer) and as escaped JSON text under an XML configuration, retaining XML's
      * rejection of present-null {@code Nullable} values at any nested depth. Other configurations use escaped
-     * {@code stringOf} text; a value whose runtime type is a plain {@link ObjectType} is written as its quoted,
-     * escaped {@code toString()}, and a
+     * {@code stringOf} text; a value whose runtime type is an unannotated {@link ObjectType} (plain or auto-detected)
+     * is written as its quoted, escaped {@code toString()}, and a
      * handler with no serialization category at all (the JDBC types Blob, Ref, RowId, SQLXML, SQL Array and Struct) writes through its
      * own {@code serializeTo}.
      * A {@code null} value writes the literal {@code null}.
@@ -757,12 +783,12 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
                 // their default Type.serializeTo would otherwise quote an entire map or bean as one string.
                 AbstractTupleType.serializeSlot(writer, valueType, valueExtractor.apply(x), config);
             } else {
-                // Object mode: dispatch on the runtime type like stringOf() does, so an Integer/Date/int[] held in an
-                // Object slot keeps its JSON shape and config. `instanceof ObjectType` (not isObject()) is the
-                // recursion guard: an object-mode runtime ObjectType would otherwise re-enter this branch forever.
+                // Object mode: dispatch on the runtime type like stringOf() does, so an Integer/Date/int[] or
+                // explicitly @JsonXmlValue/@JsonValue-annotated ObjectType held in an Object slot keeps its JSON
+                // shape and config, while plain and auto-detected ObjectTypes stay on the quoted toString() path.
                 final Type<Object> realType = TypeFactory.getType(x.getClass());
 
-                if (realType instanceof ObjectType) {
+                if (realType == this || (realType instanceof ObjectType<?> ot && ot.jsonValueType == null)) {
                     final String str = x.toString();
 
                     if (str == null) {
@@ -820,6 +846,58 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
         }
     }
 
+    private static Class<?> wrapPrimitive(final Class<?> cls) {
+        return cls.isPrimitive() ? ClassUtil.wrap(cls) : cls;
+    }
+
+    /**
+     * Whether the compiled constructors of {@code cls} may take parameters the compiler added to the source ones: the
+     * enclosing instance of a non-static member, local or anonymous class, or the local variables a local or anonymous
+     * class captures. Such a constructor's parameter list (a 0-arg source constructor compiled to {@code (String val$x)})
+     * says nothing about the wrapped value, so it must not be taken as a value creator.
+     * <p>
+     * Captured variables are recognized by their synthetic fields or, when the class file records them, by synthetic or
+     * implicit parameters; a variable used only by a constructor of a class whose compiler records neither cannot be told
+     * apart from a declared parameter.
+     * </p>
+     */
+    static boolean hasCompilerAddedConstructorParameters(final Class<?> cls) {
+        // Fix (review 2026-11-26): only non-static member classes were excluded, so a capturing local class's
+        // (String val$x) constructor was used as a String creator and valueOf("abc") silently built an instance with a
+        // null value (the text went to the captured variable).
+        if (cls.isMemberClass()) {
+            return !Modifier.isStatic(cls.getModifiers());
+        } else if ((!cls.isLocalClass() && !cls.isAnonymousClass()) || cls.isRecord() || cls.isEnum()) {
+            return false; // top-level classes; local records and enums are implicitly static and capture nothing
+        }
+
+        final Method enclosingMethod = cls.getEnclosingMethod();
+
+        if (cls.getEnclosingConstructor() != null || (enclosingMethod != null && !Modifier.isStatic(enclosingMethod.getModifiers()))) {
+            return true; // declared in an instance context: every constructor takes the enclosing instance
+        }
+
+        for (final Field field : cls.getDeclaredFields()) {
+            if (field.isSynthetic() && !Modifier.isStatic(field.getModifiers())) {
+                return true; // val$x (captured variable) or this$0 (enclosing instance of an initializer-declared class)
+            }
+        }
+
+        for (final Constructor<?> constructor : cls.getDeclaredConstructors()) {
+            if (enclosingMethod == null && constructor.getParameterCount() > 0 && constructor.getParameterTypes()[0] == cls.getEnclosingClass()) {
+                return true; // declared in an initializer, which may be an instance one: a leading enclosing-class parameter
+            }
+
+            for (final java.lang.reflect.Parameter parameter : constructor.getParameters()) {
+                if (parameter.isSynthetic() || parameter.isImplicit()) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
     private static boolean hasDeclaredNonBridgeTwin(final Method[] declaredMethods, final Method bridge) {
         for (final Method m : declaredMethods) {
             if (!m.isBridge() && m.getName().equals(bridge.getName()) && m.getParameterCount() == bridge.getParameterCount()) {
@@ -869,19 +947,25 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
         final Field[] fields = typeClass.getDeclaredFields();
         final Constructor<?>[] constructors = typeClass.getDeclaredConstructors();
         final Method[] methods = typeClass.getDeclaredMethods();
+        final boolean isAbstractClass = Modifier.isAbstract(typeClass.getModifiers());
+        // Non-static member inner classes compile a 0-arg constructor with an implicit synthetic enclosing-instance parameter;
+        // local and anonymous classes may also take captured variables (review 2026-11-26).
+        final boolean canUseConstructor = !isAbstractClass && !hasCompilerAddedConstructorParameters(typeClass);
 
         List<Field> matchedFields = null;
 
         try {
             // transient = a cache (java.util.Locale's languageTag), synthetic = compiler-owned (this$0): neither is the value.
+            // Self-typed fields and copy constructors/factories taking typeClass are excluded to avoid infinite recursion.
             matchedFields = N.filter(fields, f -> !Modifier.isStatic(f.getModifiers()) && !Modifier.isFinal(f.getModifiers())//
-                    && !Modifier.isTransient(f.getModifiers()) && !f.isSynthetic() //
-                    && (N.anyMatch(constructors, c -> Modifier.isPublic(c.getModifiers()) //
-                            && c.getParameterCount() == 1 //
-                            && ClassUtil.wrap(c.getParameterTypes()[0]).isAssignableFrom(ClassUtil.wrap(f.getType())))
+                    && !Modifier.isTransient(f.getModifiers()) && !f.isSynthetic() && f.getType() != typeClass //
+                    && ((canUseConstructor && N.anyMatch(constructors, c -> Modifier.isPublic(c.getModifiers()) //
+                            && c.getParameterCount() == 1 && c.getParameterTypes()[0] != typeClass //
+                            && wrapPrimitive(c.getParameterTypes()[0]).isAssignableFrom(wrapPrimitive(f.getType()))))
                             || N.anyMatch(methods, m -> Modifier.isPublic(m.getModifiers()) && Modifier.isStatic(m.getModifiers())//
-                                    && m.getParameterCount() == 1 //
-                                    && ClassUtil.wrap(m.getParameterTypes()[0]).isAssignableFrom(ClassUtil.wrap(f.getType())))));
+                                    && typeClass.isAssignableFrom(m.getReturnType()) //
+                                    && m.getParameterCount() == 1 && m.getParameterTypes()[0] != typeClass //
+                                    && wrapPrimitive(m.getParameterTypes()[0]).isAssignableFrom(wrapPrimitive(f.getType())))));
         } catch (final Exception e) {
             // ignore
         }
@@ -916,8 +1000,8 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
                 factoryMethod = N.findFirst(methods, it -> Modifier.isPublic(it.getModifiers()) //
                         && Modifier.isStatic(it.getModifiers()) //
                         && typeClass.isAssignableFrom(it.getReturnType()) //
-                        && it.getParameterCount() == 1 //
-                        && (ClassUtil.wrap(it.getParameterTypes()[0]).isAssignableFrom(ClassUtil.wrap(valueType)))).orElseNull();
+                        && it.getParameterCount() == 1 && it.getParameterTypes()[0] != typeClass //
+                        && wrapPrimitive(it.getParameterTypes()[0]).isAssignableFrom(wrapPrimitive(valueType))).orElseNull();
             } catch (final Exception e) {
                 // ignore
             }
@@ -925,7 +1009,7 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
 
         Constructor<?> constructor = null;
 
-        if (factoryMethod == null) {
+        if (factoryMethod == null && canUseConstructor) {
             try {
                 constructor = typeClass.getConstructor(valueType);
                 if (!Modifier.isPublic(constructor.getModifiers())) {
@@ -938,11 +1022,11 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
             if (constructor == null) {
                 try {
                     constructor = N.findFirst(constructors, it -> Modifier.isPublic(it.getModifiers()) //
-                            && it.getParameterCount() == 1 //
-                            && (it.getParameterTypes()[0].isAssignableFrom(valueType)))
+                            && it.getParameterCount() == 1 && it.getParameterTypes()[0] != typeClass //
+                            && it.getParameterTypes()[0].isAssignableFrom(valueType))
                             .or(() -> N.findFirst(constructors, it -> Modifier.isPublic(it.getModifiers()) //
-                                    && it.getParameterCount() == 1 //
-                                    && (ClassUtil.wrap(it.getParameterTypes()[0]).isAssignableFrom(ClassUtil.wrap(valueType)))))
+                                    && it.getParameterCount() == 1 && it.getParameterTypes()[0] != typeClass //
+                                    && wrapPrimitive(it.getParameterTypes()[0]).isAssignableFrom(wrapPrimitive(valueType))))
                             .orElseNull();
                 } catch (final Exception e) {
                     // ignore
@@ -950,9 +1034,10 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
             }
         }
 
-        // The matchedFields pre-filter accepts a field when ANY public static one-arg method takes the
-        // field's type, without checking that method's return type. If neither a real factory method nor
-        // a one-arg constructor exists, the object cannot be reconstructed - advertising only a value
+        // The matchedFields pre-filter applies the same tests as the lookups above (a public one-arg constructor,
+        // or a public static one-arg method returning typeClass, that takes the field's type), so this is a
+        // defensive check. If neither a factory method nor a one-arg constructor was found, the object cannot be
+        // reconstructed - advertising only a value
         // extractor would break the documented stringOf/valueOf round-trip (the value would serialize as
         // the single field but deserialize as a raw String). Treat such classes as plain object types.
         if (factoryMethod == null && constructor == null) {
@@ -966,7 +1051,7 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
                 getMethod = typeClass.getMethod(methodName);
 
                 if (Modifier.isPublic(getMethod.getModifiers()) && !Modifier.isStatic(getMethod.getModifiers())
-                        && ClassUtil.wrap(valueType).isAssignableFrom(ClassUtil.wrap(getMethod.getReturnType()))) {
+                        && ValueTypeResolver.isGetterReturnCompatible(typeClass, valueField, getMethod)) {
                     break;
                 } else {
                     getMethod = null;
@@ -988,8 +1073,8 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
                 getMethod = N.findFirst(methods, it -> Modifier.isPublic(it.getModifiers()) //
                         && !Modifier.isStatic(it.getModifiers()) //
                         && derivedNames.contains(it.getName()) //
-                        && ClassUtil.wrap(valueType).isAssignableFrom(ClassUtil.wrap(it.getReturnType())) //
-                        && it.getParameterCount() == 0).orElseNull();
+                        && it.getParameterCount() == 0 //
+                        && ValueTypeResolver.isGetterReturnCompatible(typeClass, valueField, it)).orElseNull();
             } catch (final Exception e) {
                 // ignore
             }
@@ -1001,7 +1086,14 @@ abstract class SingleValueType<T> extends AbstractType<T> { //NOSONAR
 
         final Method fm = factoryMethod;
         final Constructor<?> cons = constructor;
-        resolver.checkCreator(valueField.getGenericType(), fm != null ? fm.getGenericParameterTypes()[0] : cons.getGenericParameterTypes()[0], fm);
+        final java.lang.reflect.Type creatorParamType;
+        if (fm != null) {
+            creatorParamType = fm.getGenericParameterTypes()[0];
+        } else {
+            final java.lang.reflect.Type[] genericParams = cons.getGenericParameterTypes();
+            creatorParamType = genericParams.length == 1 ? genericParams[0] : cons.getParameterTypes()[0];
+        }
+        resolver.checkCreator(valueField.getGenericType(), creatorParamType, fm);
         // Parse the declared value before calling a potentially broader Object/Collection creator.
         final Type<Object> parameterType = resolver.valueType(valueField.getGenericType());
 

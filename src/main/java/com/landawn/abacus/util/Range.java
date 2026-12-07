@@ -70,7 +70,7 @@ import com.landawn.abacus.util.u.Optional;
  * {@code Range.just(0.0).contains(-0.0)} is {@code false}. Screen out {@code NaN} before constructing a
  * range if that is not the intent.</p>
  *
- * <p><b>Key Features:</b>
+ * <p><b>Key Features:</b></p>
  * <ul>
  *   <li><b>Immutable Design:</b> All instances are immutable, ensuring thread safety and preventing accidental modification</li>
  *   <li><b>Flexible Boundaries:</b> Support for open, closed, and mixed boundary types (open-closed, closed-open)</li>
@@ -82,7 +82,7 @@ import com.landawn.abacus.util.u.Optional;
  *   <li><b>Endpoint Mapping:</b> {@link #mapEndpoints(Function)} rebuilds a range from transformed endpoints</li>
  * </ul>
  *
- * <p><b>⚠️ IMPORTANT - Immutable Design:</b>
+ * <p><b>⚠️ IMPORTANT - Immutable Design:</b></p>
  * <ul>
  *   <li>This class implements {@link Immutable}, guaranteeing that instances cannot be modified after creation</li>
  *   <li>All endpoint values and boundary types are final and set only during construction</li>
@@ -90,7 +90,7 @@ import com.landawn.abacus.util.u.Optional;
  *   <li>Thread-safe by design due to immutability (assuming contained objects are thread-safe)</li>
  * </ul>
  *
- * <p><b>Design Philosophy:</b>
+ * <p><b>Design Philosophy:</b></p>
  * <ul>
  *   <li><b>Mathematical Precision:</b> Accurate representation of mathematical intervals with proper boundary semantics</li>
  *   <li><b>Type Safety Over Flexibility:</b> Compile-time guarantees prevent runtime errors with incomparable types</li>
@@ -99,7 +99,7 @@ import com.landawn.abacus.util.u.Optional;
  *   <li><b>Composability:</b> Range operations can be chained and combined naturally</li>
  * </ul>
  *
- * <p><b>Boundary Type System:</b>
+ * <p><b>Boundary Type System:</b></p>
  * <ul>
  *   <li><b>Closed Boundary:</b> {@code [value]} - Includes the endpoint value in the range</li>
  *   <li><b>Open Boundary:</b> {@code (value)} - Excludes the endpoint value from the range</li>
@@ -107,7 +107,7 @@ import com.landawn.abacus.util.u.Optional;
  *   <li><b>Four Combinations:</b> {@code [a,b]}, {@code (a,b)}, {@code [a,b)}, {@code (a,b]}</li>
  * </ul>
  *
- * <p><b>Generic Type Parameter:</b>
+ * <p><b>Generic Type Parameter:</b></p>
  * <ul>
  *   <li><b>{@code T extends Comparable<? super T>}:</b> The type of elements in the range</li>
  *   <li><b>Comparable Constraint:</b> Ensures elements can be ordered and compared</li>
@@ -115,7 +115,7 @@ import com.landawn.abacus.util.u.Optional;
  *   <li><b>Type Safety:</b> Prevents mixing incomparable types at compile time</li>
  * </ul>
  *
- * <p><b>Common Usage Patterns:</b>
+ * <p><b>Common Usage Patterns:</b></p>
  * <pre>{@code
  * // Creating ranges with different boundary types
  * Range<Integer> closedRange = Range.closed(1, 10);     // returns [1, 10] - includes 1 and 10
@@ -165,7 +165,7 @@ import com.landawn.abacus.util.u.Optional;
  * boolean endsAt10 = closedRange.isEndedBy(10);    // returns true for [1, 10]
  * }</pre>
  *
- * <p><b>Endpoint System Design:</b>
+ * <p><b>Endpoint System Design:</b></p>
  * <ul>
  *   <li><b>Lower endpoint:</b> the lower boundary value plus its inclusion/exclusion flag</li>
  *   <li><b>Upper endpoint:</b> the upper boundary value plus its inclusion/exclusion flag</li>
@@ -176,7 +176,7 @@ import com.landawn.abacus.util.u.Optional;
  * read the boundary values with {@link #lowerEndpoint()} / {@link #upperEndpoint()} and their
  * inclusion flags with {@link #boundType()}.</p>
  *
- * <p><b>BoundType Enumeration:</b>
+ * <p><b>BoundType Enumeration:</b></p>
  * <ul>
  *   <li><b>CLOSED_CLOSED:</b> {@code [min, max]} - Both endpoints included</li>
  *   <li><b>OPEN_OPEN:</b> {@code (min, max)} - Both endpoints excluded</li>
@@ -184,7 +184,7 @@ import com.landawn.abacus.util.u.Optional;
  *   <li><b>OPEN_CLOSED:</b> {@code (min, max]} - Lower excluded, upper included</li>
  * </ul>
  *
- * <p><b>Performance Characteristics:</b>
+ * <p><b>Performance Characteristics:</b></p>
  * <ul>
  *   <li><b>Creation Cost:</b> O(1) - Simple object allocation with boundary validation</li>
  *   <li><b>Containment Test:</b> O(1) - Direct comparison with endpoint values</li>
@@ -193,7 +193,7 @@ import com.landawn.abacus.util.u.Optional;
  *   <li><b>Memory Overhead:</b> Minimal - Two endpoint objects plus boundary type enum</li>
  * </ul>
  *
- * <p><b>Thread Safety Considerations:</b>
+ * <p><b>Thread Safety Considerations:</b></p>
  * <ul>
  *   <li><b>Immutable Structure:</b> Range itself is completely immutable after construction</li>
  *   <li><b>Element Thread Safety:</b> Thread safety depends on the thread safety of type {@code T}</li>
@@ -201,7 +201,7 @@ import com.landawn.abacus.util.u.Optional;
  *   <li><b>No Synchronization:</b> No internal synchronization needed due to immutability</li>
  * </ul>
  *
- * <p><b>Serialization Support:</b>
+ * <p><b>Serialization Support:</b></p>
  * <ul>
  *   <li><b>Serializable Implementation:</b> Implements {@code Serializable} for persistence</li>
  *   <li><b>SerialVersionUID:</b> Stable serial version UID for version compatibility</li>
@@ -209,12 +209,14 @@ import com.landawn.abacus.util.u.Optional;
  *   <li><b>Compatibility:</b> Maintains serialization compatibility across versions</li>
  * </ul>
  *
- * <p><b>Empty Ranges:</b>
+ * <p><b>Empty Ranges:</b></p>
  * <ul>
  *   <li>A range is {@linkplain #isEmpty() empty} when its endpoints are equal and at least one bound
  *       is open, e.g. {@code (5, 5)}, {@code [5, 5)}, {@code (5, 5]}</li>
- *   <li>{@link #contains} is {@code false} for every element, and {@link #overlaps} is {@code false}
- *       against every range, including itself</li>
+ *   <li>{@link #contains} is {@code false} for every element, {@link #isStartedBy} and {@link #isEndedBy}
+ *       are {@code false} for every element (including {@code [5, 5).isStartedBy(5)} and
+ *       {@code (5, 5].isEndedBy(5)}), and {@link #overlaps} is {@code false} against every range,
+ *       including itself</li>
  *   <li>{@link #containsRange} returns {@code true} for an empty argument, and {@link #span} ignores
  *       an empty operand &mdash; the empty set is a subset of every set and contributes no values</li>
  *   <li>{@link #isBefore} and {@link #isAfter} still answer from the endpoints, so away from the
@@ -238,9 +240,9 @@ import com.landawn.abacus.util.u.Optional;
  * is not {@linkplain #isEmpty() degenerate} and it {@linkplain #overlaps overlaps} itself. Every
  * relation on this class &mdash; {@link #overlaps}, {@link #intersection}, {@link #span},
  * {@link #containsRange}, {@link #isBeforeRange}, {@link #isAfterRange} &mdash; is interval algebra on
- * endpoints; only {@link #contains}, {@link #containsAll} and {@link #containsAny} test actual values.
+ * endpoints; only {@link #contains}, {@link #containsAll} and {@link #containsAny} test actual values.</p>
  *
- * <p><b>Mathematical Operations:</b>
+ * <p><b>Mathematical Operations:</b></p>
  * <ul>
  *   <li><b>Intersection:</b> Returns the overlapping portion of two ranges, or empty if no overlap</li>
  *   <li><b>Span:</b> Returns the smallest range that encompasses both input ranges</li>
@@ -248,7 +250,7 @@ import com.landawn.abacus.util.u.Optional;
  *   <li><b>Overlap:</b> Tests whether two ranges have any common elements</li>
  * </ul>
  *
- * <p><b>Null Handling:</b>
+ * <p><b>Null Handling:</b></p>
  * <ul>
  *   <li><b>Null Endpoints:</b> Endpoint values must not be {@code null}; all factory methods throw {@code IllegalArgumentException} if either endpoint is {@code null}</li>
  *   <li><b>Query Arguments:</b> Methods such as {@link #contains}, {@link #isStartedBy}, and {@link #isAfter} accept {@code null} query arguments and return {@code false} rather than throwing</li>
@@ -259,7 +261,7 @@ import com.landawn.abacus.util.u.Optional;
  *   <li><b>Range Arguments:</b> Methods such as {@link #containsRange} and {@link #overlaps} accept a {@code null} range argument and return {@code false}</li>
  * </ul>
  *
- * <p><b>Error Handling:</b>
+ * <p><b>Error Handling:</b></p>
  * <ul>
  *   <li><b>IllegalArgumentException:</b> Thrown when an endpoint is {@code null} or {@code min > max} during construction, or when {@code elementCompareTo} receives a {@code null} element</li>
  *   <li><b>IllegalArgumentException:</b> Also thrown by {@link #span(Range)} if {@code other} is {@code null}</li>
@@ -269,7 +271,7 @@ import com.landawn.abacus.util.u.Optional;
  *   <li><b>Validation:</b> Comprehensive validation of range parameters during construction</li>
  * </ul>
  *
- * <p><b>Best Practices:</b>
+ * <p><b>Best Practices:</b></p>
  * <ul>
  *   <li>Use appropriate boundary types based on the mathematical meaning of your range</li>
  *   <li>Prefer {@code closed()} for inclusive ranges and {@code open()} for exclusive ranges</li>
@@ -280,9 +282,9 @@ import com.landawn.abacus.util.u.Optional;
  *   <li>Ensure contained objects are immutable for full thread safety</li>
  * </ul>
  *
- * <p><b>Common Anti-Patterns to Avoid:</b>
+ * <p><b>Common Anti-Patterns to Avoid:</b></p>
  * <ul>
- *   <li>Creating ranges where min > max (will throw IllegalArgumentException)</li>
+ *   <li>Creating ranges where {@code min > max} (will throw {@code IllegalArgumentException})</li>
  *   <li>Using mutable objects as range elements in multi-threaded environments</li>
  *   <li>Ignoring boundary types and assuming all ranges are closed</li>
  *   <li>Using ranges for discrete values where collections would be more appropriate</li>
@@ -290,7 +292,7 @@ import com.landawn.abacus.util.u.Optional;
  *   <li>Comparing ranges without considering boundary differences</li>
  * </ul>
  *
- * <p><b>Comparison with Alternative Approaches:</b>
+ * <p><b>Comparison with Alternative Approaches:</b></p>
  * <ul>
  *   <li><b>vs. Pair&lt;T,T&gt;:</b> Range provides domain-specific operations vs. generic tuple</li>
  *   <li><b>vs. Custom Classes:</b> Range provides standard mathematical interval operations</li>
@@ -298,7 +300,7 @@ import com.landawn.abacus.util.u.Optional;
  *   <li><b>vs. Sets:</b> Range represents mathematical intervals vs. arbitrary element collections</li>
  * </ul>
  *
- * <p><b>Integration with Other Utilities:</b>
+ * <p><b>Integration with Other Utilities:</b></p>
  * <ul>
  *   <li><b>{@link Optional}:</b> Used for intersection results that may not exist</li>
  *   <li><b>{@link Function}:</b> Used for endpoint transformation via {@link #mapEndpoints(Function)}</li>
@@ -789,7 +791,8 @@ public final class Range<T extends Comparable<? super T>> implements Serializabl
 
     /**
      * Checks whether this range starts with the specified element. Returns {@code true} only if
-     * the lower endpoint is closed (inclusive) and compares equal to the specified element.
+     * this range is non-empty and its lower endpoint is closed (inclusive) and compares equal to
+     * the specified element.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -798,10 +801,13 @@ public final class Range<T extends Comparable<? super T>> implements Serializabl
      *
      * Range<Integer> range2 = Range.open(5, 10);
      * range2.isStartedBy(5);   // returns false (lower bound is exclusive)
+     *
+     * Range<Integer> empty = Range.closedOpen(5, 5);
+     * empty.isStartedBy(5);    // returns false (range is empty)
      * }</pre>
      *
      * @param element the element to check against the lower endpoint, {@code null} returns false
-     * @return {@code true} if this range has a closed lower endpoint that compares equal to the specified element
+     * @return {@code true} if this range is non-empty and has a closed lower endpoint that compares equal to the specified element
      * @see #isEndedBy(Comparable)
      * @see #lowerEndpoint()
      */
@@ -810,12 +816,13 @@ public final class Range<T extends Comparable<? super T>> implements Serializabl
             return false;
         }
 
-        return lowerEndpoint.isClosed && lowerEndpoint.compareToValue(element) == 0;
+        return lowerEndpoint.isClosed && lowerEndpoint.compareToValue(element) == 0 && !isEmpty();
     }
 
     /**
      * Checks whether this range ends with the specified element. Returns {@code true} only if
-     * the upper endpoint is closed (inclusive) and compares equal to the specified element.
+     * this range is non-empty and its upper endpoint is closed (inclusive) and compares equal to
+     * the specified element.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -824,10 +831,13 @@ public final class Range<T extends Comparable<? super T>> implements Serializabl
      *
      * Range<Integer> range2 = Range.closedOpen(5, 10);
      * range2.isEndedBy(10);   // returns false (upper bound is exclusive)
+     *
+     * Range<Integer> empty = Range.openClosed(5, 5);
+     * empty.isEndedBy(5);     // returns false (range is empty)
      * }</pre>
      *
      * @param element the element to check against the upper endpoint, {@code null} returns false
-     * @return {@code true} if this range has a closed upper endpoint that compares equal to the specified element
+     * @return {@code true} if this range is non-empty and has a closed upper endpoint that compares equal to the specified element
      * @see #isStartedBy(Comparable)
      * @see #upperEndpoint()
      */
@@ -836,7 +846,7 @@ public final class Range<T extends Comparable<? super T>> implements Serializabl
             return false;
         }
 
-        return upperEndpoint.isClosed && upperEndpoint.compareToValue(element) == 0;
+        return upperEndpoint.isClosed && upperEndpoint.compareToValue(element) == 0 && !isEmpty();
     }
 
     /**
@@ -1285,8 +1295,11 @@ public final class Range<T extends Comparable<? super T>> implements Serializabl
      *              as non-overlapping and yields {@code Optional.empty()}
      * @return an {@code Optional} containing the intersection range if the ranges overlap;
      *         {@code Optional.empty()} if they do not overlap (or {@code other} is {@code null},
-     *         or either range is empty); or an {@code Optional} containing this range if the
-     *         two ranges are equal and non-empty
+     *         or either range is empty). No new instance is created when one operand already
+     *         supplies both endpoints of the intersection: the {@code Optional} then contains this
+     *         range itself (for example when the two ranges are equal, or this range lies strictly
+     *         inside {@code other}) or {@code other} itself (for example when {@code other} lies
+     *         strictly inside this range); otherwise it contains a new {@code Range}
      * @see #overlaps(Range)
      * @see #span(Range)
      */
@@ -1297,8 +1310,35 @@ public final class Range<T extends Comparable<? super T>> implements Serializabl
             return Optional.of(this);
         }
 
-        final LowerEndpoint<T> newLowerEndpoint = lowerEndpoint.includes(other.lowerEndpoint.value) ? other.lowerEndpoint : lowerEndpoint;
-        final UpperEndpoint<T> newUpperEndpoint = upperEndpoint.includes(other.upperEndpoint.value) ? other.upperEndpoint : upperEndpoint;
+        final int lowerCmp = lowerEndpoint.value.compareTo(other.lowerEndpoint.value);
+        final LowerEndpoint<T> newLowerEndpoint;
+
+        if (lowerCmp > 0) {
+            newLowerEndpoint = lowerEndpoint;
+        } else if (lowerCmp < 0) {
+            newLowerEndpoint = other.lowerEndpoint;
+        } else {
+            // Switch to other's endpoint on a compareTo == 0 tie only when other is strictly more restrictive (open vs. closed),
+            // matching span(Range) and preserving instance reuse when this already supplies both endpoints.
+            newLowerEndpoint = (!lowerEndpoint.isClosed || other.lowerEndpoint.isClosed) ? lowerEndpoint : other.lowerEndpoint;
+        }
+
+        final int upperCmp = upperEndpoint.value.compareTo(other.upperEndpoint.value);
+        final UpperEndpoint<T> newUpperEndpoint;
+
+        if (upperCmp < 0) {
+            newUpperEndpoint = upperEndpoint;
+        } else if (upperCmp > 0) {
+            newUpperEndpoint = other.upperEndpoint;
+        } else {
+            newUpperEndpoint = (!upperEndpoint.isClosed || other.upperEndpoint.isClosed) ? upperEndpoint : other.upperEndpoint;
+        }
+
+        if (newLowerEndpoint == lowerEndpoint && newUpperEndpoint == upperEndpoint) {
+            return Optional.of(this);
+        } else if (newLowerEndpoint == other.lowerEndpoint && newUpperEndpoint == other.upperEndpoint) {
+            return Optional.of(other);
+        }
 
         final BoundType newBoundType = BoundType.of(newLowerEndpoint.isClosed, newUpperEndpoint.isClosed);
 
@@ -1315,7 +1355,8 @@ public final class Range<T extends Comparable<? super T>> implements Serializabl
      * <p>The span operation takes the minimum of the lower endpoints and the maximum of the
      * upper endpoints, preserving the most inclusive bound type at each endpoint. An empty
      * operand contributes no values, so spanning a non-empty range with an empty range returns
-     * the non-empty operand unchanged.</p>
+     * the non-empty operand unchanged; when both operands are empty, one of them is returned
+     * deterministically.</p>
      *
      * <p>This operation is commutative, associative, and idempotent <em>up to the equivalence induced by
      * {@code compareTo}</em>. When {@code T}'s {@code compareTo} is inconsistent with its {@code equals}
@@ -1323,6 +1364,12 @@ public final class Range<T extends Comparable<? super T>> implements Serializabl
      * &mdash; but numerically equal &mdash; endpoint objects, so the two results describe the same
      * interval yet are not {@link #equals(Object) equal}. See <b>Ordering vs. equality</b> in the class
      * documentation.</p>
+     *
+     * <p><b>Tie rule:</b> when the two lower (or the two upper) endpoint values compare equal, this range's
+     * (the receiver's) endpoint is kept, unless {@code other}'s endpoint is strictly more inclusive, that is
+     * {@code other}'s is closed and this range's is open; only then is {@code other}'s endpoint taken. So for
+     * two open (or two closed) endpoints with {@code compareTo}-equal values the result carries the receiver's
+     * endpoint object, and when both endpoints come from the same operand that operand itself is returned.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1335,10 +1382,23 @@ public final class Range<T extends Comparable<? super T>> implements Serializabl
      * Range<Integer> range4 = Range.open(5, 7);
      * Range<Integer> span2 = range3.span(range4);
      * // Returns Range.open(1, 7)
+     *
+     * // Tie on compareTo-equal but not equals endpoints: the receiver's endpoints are kept
+     * Range<BigDecimal> a = Range.open(new BigDecimal("1.0"), new BigDecimal("5.0"));
+     * Range<BigDecimal> b = Range.open(new BigDecimal("1.00"), new BigDecimal("5.00"));
+     * a.span(b);   // returns a itself: (1.0, 5.0)
+     * b.span(a);   // returns b itself: (1.00, 5.00)
+     *
+     * // ... unless the other endpoint is strictly more inclusive (closed vs. open)
+     * Range<BigDecimal> c = Range.openClosed(new BigDecimal("1.00"), new BigDecimal("5.00"));
+     * a.span(c);   // returns (1.0, 5.00]: lower endpoint from a (both open), upper endpoint from c (closed)
      * }</pre>
      *
      * @param other the range to span with this range, must not be {@code null}
-     * @return the minimal range that contains all values from both input ranges
+     * @return the minimal range that contains all values from both input ranges. No new instance is
+     *         created when one operand already supplies both endpoints of the span (or the other
+     *         operand is empty): this range itself or {@code other} itself is then returned;
+     *         otherwise a new {@code Range} is returned
      * @throws IllegalArgumentException if {@code other} is {@code null}
      * @see #intersection(Range)
      */
@@ -1360,7 +1420,7 @@ public final class Range<T extends Comparable<? super T>> implements Serializabl
             return this;
         }
 
-        final int lowerCmp = N.compare(lowerEndpoint.value, other.lowerEndpoint.value);
+        final int lowerCmp = lowerEndpoint.value.compareTo(other.lowerEndpoint.value);
         final LowerEndpoint<T> newLowerEndpoint;
 
         if (lowerCmp < 0) {
@@ -1368,10 +1428,11 @@ public final class Range<T extends Comparable<? super T>> implements Serializabl
         } else if (lowerCmp > 0) {
             newLowerEndpoint = other.lowerEndpoint;
         } else {
-            newLowerEndpoint = lowerEndpoint.isClosed ? lowerEndpoint : other.lowerEndpoint;
+            // Switch to other's endpoint on a tie only when other is strictly more inclusive (closed vs. open).
+            newLowerEndpoint = (lowerEndpoint.isClosed || !other.lowerEndpoint.isClosed) ? lowerEndpoint : other.lowerEndpoint;
         }
 
-        final int upperCmp = N.compare(upperEndpoint.value, other.upperEndpoint.value);
+        final int upperCmp = upperEndpoint.value.compareTo(other.upperEndpoint.value);
         final UpperEndpoint<T> newUpperEndpoint;
 
         if (upperCmp > 0) {
@@ -1379,7 +1440,13 @@ public final class Range<T extends Comparable<? super T>> implements Serializabl
         } else if (upperCmp < 0) {
             newUpperEndpoint = other.upperEndpoint;
         } else {
-            newUpperEndpoint = upperEndpoint.isClosed ? upperEndpoint : other.upperEndpoint;
+            newUpperEndpoint = (upperEndpoint.isClosed || !other.upperEndpoint.isClosed) ? upperEndpoint : other.upperEndpoint;
+        }
+
+        if (newLowerEndpoint == lowerEndpoint && newUpperEndpoint == upperEndpoint) {
+            return this;
+        } else if (newLowerEndpoint == other.lowerEndpoint && newUpperEndpoint == other.upperEndpoint) {
+            return other;
         }
 
         final BoundType newBoundType = BoundType.of(newLowerEndpoint.isClosed, newUpperEndpoint.isClosed);
@@ -1518,7 +1585,8 @@ public final class Range<T extends Comparable<? super T>> implements Serializabl
      */
     @Override
     public String toString() {
-        return lowerEndpoint.toString() + ", " + upperEndpoint.toString();
+        return (lowerEndpoint.isClosed ? "[" : "(") + N.toString(lowerEndpoint.value) + ", " + N.toString(upperEndpoint.value)
+                + (upperEndpoint.isClosed ? "]" : ")");
     }
 
     /**
@@ -1765,7 +1833,12 @@ public final class Range<T extends Comparable<? super T>> implements Serializabl
          */
         @Override
         public boolean includes(final T value) {
-            return isClosed ? N.compare(value, this.value) >= 0 : N.compare(value, this.value) > 0;
+            if (value == null) {
+                return false;
+            }
+
+            final int cmp = value.compareTo(this.value);
+            return isClosed ? cmp >= 0 : cmp > 0;
         }
 
         /**
@@ -1825,7 +1898,12 @@ public final class Range<T extends Comparable<? super T>> implements Serializabl
          */
         @Override
         public boolean includes(final T value) {
-            return isClosed ? N.compare(value, this.value) <= 0 : N.compare(value, this.value) < 0;
+            if (value == null) {
+                return false;
+            }
+
+            final int cmp = value.compareTo(this.value);
+            return isClosed ? cmp <= 0 : cmp < 0;
         }
 
         /**

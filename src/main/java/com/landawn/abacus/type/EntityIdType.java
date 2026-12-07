@@ -39,16 +39,12 @@ public class EntityIdType extends AbstractType<EntityId> {
      */
     public static final String ENTITY_ID = EntityId.class.getSimpleName();
 
-    private final Class<EntityId> typeClass;
-
     /**
      * Package-private constructor for {@code EntityIdType}.
      * Instances are created by the {@code TypeFactory}.
      */
     EntityIdType() {
         super(ENTITY_ID);
-
-        typeClass = EntityId.class;
     }
 
     /**
@@ -58,7 +54,7 @@ public class EntityIdType extends AbstractType<EntityId> {
      */
     @Override
     public Class<EntityId> javaType() {
-        return typeClass;
+        return EntityId.class;
     }
 
     /**
@@ -125,8 +121,8 @@ public class EntityIdType extends AbstractType<EntityId> {
      * a value of this type. Exact round-trip behavior is type-specific ({@code null}/empty inputs typically yield the
      * type's default). Strings produced by {@link Object#toString()} are not guaranteed to be parseable in this way.</p>
      *
-     * @param str the JSON string to parse; may be {@code null} or empty
-     * @return the deserialized {@link EntityId}, or {@code null} if {@code str} is {@code null} or empty, or if
+     * @param str the JSON string to parse; may be {@code null}, empty, or blank
+     * @return the deserialized {@link EntityId}, or {@code null} if {@code str} is {@code null}, empty, or blank, or if
      *         it is the empty object {@code "{}"} (no entity name token at all). An empty <i>quoted</i> name
      *         ({@code {"": {...}}}, the form {@link #stringOf(EntityId)} produces for an id without an entity
      *         name) yields an id whose entity name is the empty string.
@@ -138,6 +134,6 @@ public class EntityIdType extends AbstractType<EntityId> {
      */
     @Override
     public EntityId valueOf(final String str) throws ParsingException, RuntimeException {
-        return (Strings.isEmpty(str)) ? null : Utils.jsonParser.deserialize(str, typeClass);
+        return Strings.isBlank(str) ? null : Utils.jsonParser.deserialize(str, this);
     }
 }

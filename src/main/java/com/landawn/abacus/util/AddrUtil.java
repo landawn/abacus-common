@@ -1,4 +1,4 @@
-/**
+/*
  * Copyright (C) 2006-2009 Dustin Sallings
  * Copyright (C) 2009-2011 Couchbase, Inc.
  *
@@ -136,9 +136,9 @@ public final class AddrUtil {
      * @param servers the string containing server addresses to parse; must not be {@code null} or empty
      * @return a non-empty list of {@link InetSocketAddress} instances corresponding to the parsed addresses
      * @throws IllegalArgumentException if the servers string is {@code null} or empty, contains no address after
-     *         splitting and trimming, or contains invalid addresses (missing colon, an unbracketed multi-colon address
-     *         that is itself a valid IPv6 literal or whose host part is not one, invalid port number, empty host or
-     *         port, or port out of valid range 0-65535).
+     *         splitting and trimming, or contains invalid addresses (missing colon, malformed or non-IPv6 bracketed
+     *         host, an unbracketed multi-colon address that is itself a valid IPv6 literal or whose host part is not
+     *         one, invalid port number, empty host or port, or port out of valid range 0-65535).
      * @see #getAddressList(Collection)
      * @see #getServerList(String)
      */
@@ -153,7 +153,7 @@ public final class AddrUtil {
             throw new IllegalArgumentException("Invalid addresses: " + servers);
         }
 
-        final List<InetSocketAddress> addrs = new ArrayList<>();
+        final List<InetSocketAddress> addrs = new ArrayList<>(addressStrings.size());
 
         for (final String addressString : addressStrings) {
             addrs.add(parseHostPort(addressString, servers));
@@ -201,9 +201,9 @@ public final class AddrUtil {
      * @param servers a collection of server addresses where each string is in the format {@code "host:port"}; must not be {@code null}
      * @return a non-empty list of {@link InetSocketAddress} instances corresponding to the server addresses
      * @throws IllegalArgumentException if {@code servers} is {@code null} or empty, contains a {@code null}
-     *         element, or any server address is invalid (missing colon, an unbracketed multi-colon address that is
-     *         itself a valid IPv6 literal or whose host part is not one, invalid port number, empty host or port, or
-     *         port out of valid range 0-65535).
+     *         element, or any server address is invalid (missing colon, malformed or non-IPv6 bracketed host, an
+     *         unbracketed multi-colon address that is itself a valid IPv6 literal or whose host part is not one,
+     *         invalid port number, empty host or port, or port out of valid range 0-65535).
      * @see #getAddressList(String)
      * @see #getServerList(String)
      */
@@ -354,9 +354,20 @@ public final class AddrUtil {
                         "Invalid server '" + addressString + "' in list: " + listForError + ". IPv6 host has opening '[' but no matching closing ']'");
             }
             hostPart = hostPart.substring(1, hostPart.length() - 1);
+            // Bug fix: brackets are for IPv6 literals only. A bracketed non-IPv6 host such as "[localhost]:80" used to
+            // be accepted (unwrapped and resolved); it is now rejected. "[]" still falls to the empty-host check below.
+            if (!hostPart.isEmpty() && !isIPv6Literal(hostPart)) {
+                throw new IllegalArgumentException(
+                        "Invalid server '" + addressString + "' in list: " + listForError + ". Bracketed host '" + hostPart + "' is not a valid IPv6 address");
+            }
         } else if (hostPart.endsWith("]")) {
             throw new IllegalArgumentException(
                     "Invalid server '" + addressString + "' in list: " + listForError + ". IPv6 host has closing ']' but no matching opening '['");
+        } else if (hostPart.indexOf('[') >= 0 || hostPart.indexOf(']') >= 0) {
+            // Bug fix: a stray '[' or ']' inside an unbracketed host (e.g. "ho[st:80") used to be passed on as a host
+            // name; it is now rejected.
+            throw new IllegalArgumentException(
+                    "Invalid server '" + addressString + "' in list: " + listForError + ". Host '" + hostPart + "' contains unexpected '[' or ']'");
         } else if (hostPart.indexOf(':') >= 0) {
             if (isIPv6Literal(addressString)) {
                 throw new IllegalArgumentException("Invalid server '" + addressString + "' in list: " + listForError
@@ -371,6 +382,30 @@ public final class AddrUtil {
 
         if (hostPart.isEmpty() || portNum.isEmpty()) {
             throw new IllegalArgumentException("Invalid server '" + addressString + "' in list: " + listForError);
+        }
+
+        // Bug fix: any Character.isWhitespace character or ',' inside the host used to be passed on as an
+        // unresolvable host name; it is now rejected. Such a host arrives through a Collection element
+        // ("my host:80", "host1,host2:80"), and also through the String overload: its splitter breaks the text only
+        // at ',' and at the regex whitespace class (space, tab, LF, VT, FF, CR), so the other
+        // Character.isWhitespace characters - U+3000, U+2003, U+2028, U+001C..U+001F, ... - stay inside the token:
+        // getAddressList of "h" + U+3000 + "x:80" was accepted before and now throws.
+        for (int i = 0, len = hostPart.length(); i < len; i++) {
+            final char ch = hostPart.charAt(i);
+
+            if (Character.isWhitespace(ch) || ch == ',') {
+                throw new IllegalArgumentException("Invalid host '" + hostPart + "' in server: " + addressString);
+            }
+        }
+
+        // Bug fix: Integer.parseInt alone accepts a leading '+' and non-ASCII Unicode digits (Arabic-Indic, fullwidth,
+        // ...), so ports such as "+80" used to be accepted. Only ASCII digits '0'-'9' are allowed now.
+        for (int i = 0, len = portNum.length(); i < len; i++) {
+            final char ch = portNum.charAt(i);
+
+            if (ch < '0' || ch > '9') {
+                throw new IllegalArgumentException("Invalid port number '" + portNum + "' in server: " + addressString);
+            }
         }
 
         final int port;
@@ -414,15 +449,22 @@ public final class AddrUtil {
     private static boolean isIPv6Literal(final String token) {
         final int zoneIndex = token.indexOf('%');
 
-        if (zoneIndex >= 0 && (zoneIndex == 0 || zoneIndex == token.length() - 1)) {
-            return false;
-        }
+        if (zoneIndex >= 0) {
+            if (zoneIndex == 0 || zoneIndex == token.length() - 1) {
+                return false;
+            }
 
-        // A zone id cannot contain ':'. If it did, the suffix is a port (or other trailing token),
-        // not a scope — otherwise fe80::1%eth0:8080 would be judged a complete literal and rejected
-        // as ambiguous even though the only legal split is host fe80::1%eth0 port 8080.
-        if (zoneIndex >= 0 && token.indexOf(':', zoneIndex + 1) >= 0) {
-            return false;
+            // A zone id cannot contain ':', '%', '[', ']', '/', or whitespace. If ':' appears after '%',
+            // the suffix is a port (or other trailing token), not a scope — otherwise fe80::1%eth0:8080
+            // would be judged a complete literal and rejected as ambiguous even though the only legal
+            // split is host fe80::1%eth0 port 8080.
+            for (int i = zoneIndex + 1, len = token.length(); i < len; i++) {
+                final char ch = token.charAt(i);
+
+                if (ch == ':' || ch == '%' || ch == '[' || ch == ']' || ch == '/' || Character.isWhitespace(ch)) {
+                    return false;
+                }
+            }
         }
 
         final String address = zoneIndex < 0 ? token : token.substring(0, zoneIndex);

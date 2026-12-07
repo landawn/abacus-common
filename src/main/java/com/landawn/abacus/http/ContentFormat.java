@@ -106,11 +106,11 @@ public enum ContentFormat {
     }
 
     /**
-     * Returns the content encoding (compression algorithm) associated with this format.
+     * Returns the content encoding token associated with this format.
      *
-     * <p>The content encoding indicates how the content has been compressed, such as
+     * <p>The content encoding typically indicates how the content has been compressed, such as
      * {@code "gzip"} for GZIP compression, {@code "lz4"} for LZ4 compression, or {@code "br"} for Brotli compression.
-     * An empty string is returned for uncompressed formats.</p>
+     * {@link #KRYO} returns {@code "kryo"}; an empty string is returned for all other uncompressed formats.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -119,7 +119,7 @@ public enum ContentFormat {
      * String none = ContentFormat.JSON.contentEncoding();       // returns "" (no compression)
      * }</pre>
      *
-     * @return the content encoding string, or an empty string if no compression is used
+     * @return the content encoding string ({@code "kryo"} for {@link #KRYO}), or an empty string if no content encoding is used
      */
     public String contentEncoding() {
         return contentEncoding;

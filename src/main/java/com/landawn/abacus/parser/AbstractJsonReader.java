@@ -32,7 +32,6 @@ import com.landawn.abacus.util.Strings;
  *   <li><strong>Character Event Mapping:</strong> Fast lookup tables for JSON structural characters</li>
  *   <li><strong>Numeric Constants:</strong> Pre-computed powers of ten for efficient number parsing</li>
  *   <li><strong>Special Value Constants:</strong> Interned string constants for {@code null}, {@code true}, and {@code false}</li>
- *   <li><strong>Alphanumeric Support:</strong> Extended character mappings for various JSON tokens</li>
  * </ul>
  *
  * <p>The character event mapping system allows for efficient parsing by providing direct
@@ -99,36 +98,6 @@ abstract class AbstractJsonReader implements JsonReader { //NOSONAR
         charEvents['7'] = '7';
         charEvents['8'] = '8';
         charEvents['9'] = '9';
-    }
-
-    /**
-     * Copy of {@link #charEvents} extended with the extra characters that may appear inside an
-     * unquoted numeric or literal token (sign, decimal point, exponent, radix and type-suffix letters).
-     */
-    static final int[] alphanumerics = charEvents.clone();
-
-    static {
-        alphanumerics['+'] = '+';
-        alphanumerics['-'] = '-';
-        alphanumerics['.'] = '.';
-        alphanumerics['#'] = '#';
-
-        alphanumerics['x'] = 'x';
-        alphanumerics['X'] = 'X';
-
-        alphanumerics['e'] = 'e';
-        alphanumerics['E'] = 'E';
-
-        alphanumerics['a'] = 'a';
-        alphanumerics['b'] = 'b';
-        alphanumerics['c'] = 'c';
-        alphanumerics['d'] = 'd';
-        alphanumerics['f'] = 'f';
-
-        alphanumerics['l'] = 'l';
-        alphanumerics['L'] = 'L';
-        alphanumerics['F'] = 'F';
-        alphanumerics['D'] = 'D';
     }
 
     /**

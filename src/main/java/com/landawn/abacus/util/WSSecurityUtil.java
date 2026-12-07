@@ -1,4 +1,4 @@
-/**
+/*
  * Licensed to the Apache Software Foundation (ASF) under one
  * or more contributor license agreements. See the NOTICE file
  * distributed with this work for additional information
@@ -18,10 +18,11 @@
  */
 package com.landawn.abacus.util;
 
-import java.security.ProviderException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.security.ProviderException;
 import java.security.SecureRandom;
+import java.util.Arrays;
 
 /**
  * WS-Security utility methods for cryptographic operations commonly used in web service security.
@@ -110,6 +111,10 @@ public final class WSSecurityUtil {
         }
         if (length > MAX_NONCE_LENGTH) {
             throw new IllegalArgumentException("Nonce length exceeds maximum of " + MAX_NONCE_LENGTH + ": " + length);
+        }
+
+        if (length == 0) {
+            return N.EMPTY_BYTE_ARRAY;
         }
 
         final byte[] temp = new byte[length];
@@ -408,7 +413,15 @@ public final class WSSecurityUtil {
         Utf8.encodedLength(nonce);
         Utf8.encodedLength(created);
         Utf8.encodedLength(password);
-        return computePasswordDigest(nonce.getBytes(Charsets.UTF_8), created.getBytes(Charsets.UTF_8), password.getBytes(Charsets.UTF_8));
+
+        final byte[] passwordBytes = password.getBytes(Charsets.UTF_8);
+
+        try {
+            return computePasswordDigest(nonce.getBytes(Charsets.UTF_8), created.getBytes(Charsets.UTF_8), passwordBytes);
+        } finally {
+            // Wipe the temporary UTF-8 byte copy allocated by this method once digested.
+            Arrays.fill(passwordBytes, (byte) 0);
+        }
     }
 
     /**
@@ -467,6 +480,13 @@ public final class WSSecurityUtil {
         Utf8.encodedLength(nonce);
         Utf8.encodedLength(created);
         Utf8.encodedLength(password);
-        return computePasswordDigest(nonce.getBytes(Charsets.UTF_8), created.getBytes(Charsets.UTF_8), password.getBytes(Charsets.UTF_8), algorithm);
+
+        final byte[] passwordBytes = password.getBytes(Charsets.UTF_8);
+
+        try {
+            return computePasswordDigest(nonce.getBytes(Charsets.UTF_8), created.getBytes(Charsets.UTF_8), passwordBytes, algorithm);
+        } finally {
+            Arrays.fill(passwordBytes, (byte) 0);
+        }
     }
 }

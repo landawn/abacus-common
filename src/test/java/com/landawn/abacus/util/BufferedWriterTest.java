@@ -727,4 +727,100 @@ public class BufferedWriterTest extends TestBase {
         final UncheckedIOException e = assertThrows(UncheckedIOException.class, bw::toString);
         assertEquals("flush io", e.getCause().getMessage());
     }
+
+    @Test
+    public void testReinitWithNullWriterThrowsNpeAndPreservesState() throws IOException {
+        final BufferedWriter bw = new BufferedWriter();
+        bw.write("keep");
+        assertThrows(NullPointerException.class, () -> bw.reinit((Writer) null));
+        assertEquals("keep", bw.toString());
+    }
+
+    @Test
+    public void testReinitWithWriterRecyclesFlushBuffer() throws IOException {
+        final StringWriter sw1 = new StringWriter();
+        final BufferedWriter bw = new BufferedWriter(sw1);
+        bw.write('a');
+        assertTrue(bw._cbuf != null);
+        bw.flushBufferToDestination();
+
+        final StringWriter sw2 = new StringWriter();
+        bw.reinit(sw2);
+        assertTrue(bw._cbuf == null);
+        bw.write("b");
+        bw.flush();
+        assertEquals("a", sw1.toString());
+        assertEquals("b", sw2.toString());
+        bw.close();
+    }
+
+    @Test
+    public void testResetMarksWriterClosedAndCloseIsNoOp() throws IOException {
+        final StringWriter sw = new StringWriter();
+        final BufferedWriter bw = new BufferedWriter(sw);
+        bw.write("hello");
+        bw.flushBufferToDestination();
+        bw._reset();
+
+        assertDoesNotThrow(bw::close);
+        assertThrows(IOException.class, () -> bw.write("x"));
+        assertThrows(IOException.class, bw::flush);
+        assertThrows(UncheckedIOException.class, bw::toString);
+    }
+
+    @Test
+    public void testWriteEmptyCharArrayDoesNotAllocateFlushBufferOrDirtyDestination() throws IOException {
+        final int[] flushes = { 0 };
+        final StringWriter sw = new StringWriter() {
+            @Override
+            public void flush() {
+                flushes[0]++;
+            }
+        };
+        final BufferedWriter bw = new BufferedWriter(sw);
+        bw.write(new char[0]);
+        assertTrue(bw._cbuf == null);
+        bw.flushBufferToDestination();
+        assertEquals(0, flushes[0]);
+        bw.close();
+    }
+
+    @Test
+    public void testAppendStringAndStringBuilderAndNullRanges() throws IOException {
+        final BufferedWriter bw = new BufferedWriter();
+        bw.append((CharSequence) null, 1, 3);
+        bw.append("|");
+        bw.append("Hello World", 6, 11);
+        bw.append("|");
+        final StringBuilder sb = new StringBuilder("abcdef");
+        bw.append(sb);
+        bw.append("|");
+        bw.append(sb, 2, 5);
+        bw.append(sb, 2, 2);
+        assertEquals("ul|World|abcdef|cde", bw.toString());
+
+        assertThrows(IndexOutOfBoundsException.class, () -> bw.append((CharSequence) null, 0, 5));
+        assertThrows(IndexOutOfBoundsException.class, () -> bw.append("abc", 2, 1));
+        assertThrows(IndexOutOfBoundsException.class, () -> bw.append(sb, -1, 2));
+        assertThrows(IndexOutOfBoundsException.class, () -> bw.append(sb, 0, 10));
+
+        final StringWriter sw = new StringWriter();
+        try (BufferedWriter ext = new BufferedWriter(sw)) {
+            ext.append(new StringBuilder("small"));
+            final StringBuilder huge = new StringBuilder(Objectory.BUFFER_SIZE + 10);
+            for (int i = 0; i < Objectory.BUFFER_SIZE + 10; i++) {
+                huge.append('Q');
+            }
+            ext.append(huge, 0, huge.length());
+            ext.flush();
+            assertEquals(5 + huge.length(), sw.toString().length());
+            assertTrue(sw.toString().startsWith("smallQ"));
+        }
+    }
+
+    @Test
+    public void testExpandCapacityNegativeThrowsOutOfMemoryError() {
+        final BufferedWriter bw = new BufferedWriter();
+        assertThrows(OutOfMemoryError.class, () -> bw.expandCapacity(-1));
+    }
 }

@@ -301,4 +301,16 @@ public class JdkOptionalIntTypeTest extends TestBase {
         assertEquals(0, type.compare(OptionalInt.empty(), OptionalInt.empty()));
         assertTrue(type.compare(OptionalInt.of(1), OptionalInt.of(2)) < 0);
     }
+
+    @Test
+    public void testValueOfObjectDirectConversions() {
+        assertTrue(optionalIntType.valueOf((Object) null).isEmpty());
+        final OptionalInt existing = OptionalInt.of(64);
+        org.junit.jupiter.api.Assertions.assertSame(existing, optionalIntType.valueOf((Object) existing));
+        assertEquals(33, optionalIntType.valueOf((Object) com.landawn.abacus.util.u.OptionalInt.of(33)).getAsInt());
+        assertTrue(optionalIntType.valueOf((Object) com.landawn.abacus.util.u.OptionalInt.empty()).isEmpty());
+        assertEquals(101, optionalIntType.valueOf((Object) 101).getAsInt());
+        assertEquals(-8, optionalIntType.valueOf((Object) (short) -8).getAsInt());
+        assertEquals(6, optionalIntType.valueOf((Object) (byte) 6).getAsInt());
+    }
 }

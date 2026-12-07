@@ -292,6 +292,7 @@ class JsonStreamReader extends JsonStringReader {
 
         final boolean negative = firstChar == '-';
         long ret = firstChar == '-' || firstChar == '+' ? 0 : (firstChar - '0');
+        boolean hasDigit = firstChar >= '0' && firstChar <= '9';
 
         int pointPosition = -1;
         int digitCount = ret == 0 ? 0 : 1;
@@ -300,6 +301,7 @@ class JsonStreamReader extends JsonStringReader {
 
         while ((ch = nextChar()) >= 0) {
             if (ch >= '0' && ch <= '9') {
+                hasDigit = true;
                 if (digitCount < MAX_PARSABLE_NUM_LEN || (digitCount == MAX_PARSABLE_NUM_LEN && ret <= (Long.MAX_VALUE - (ch - '0')) / 10)) {
                     ret = ret * 10 + (ch - '0');
 
@@ -363,29 +365,32 @@ class JsonStreamReader extends JsonStringReader {
 
         // The decimal fast path divides (double) ret by a power of ten, which is only correctly
         // rounded when ret converts to double exactly (<= 2^53): 17+-digit mantissas (e.g.
-        // Double.toString output) would mis-parse by 1 ulp, and "-0.0" cannot survive the long
-        // negation - both must fall back to the exact parser. digitCount > 0 rejects bare "-"/"+"
-        // tokens, which previously parsed as a fabricated 0.
-        final boolean exactDecimalFastPath = ret <= (1L << 53) && !(negative && ret == 0);
+        // Double.toString output) would mis-parse by 1 ulp, and "-0"/"-0.0" cannot survive the long
+        // negation - both must fall back to the exact parser. hasDigit distinguishes real integral
+        // zeros ("0", "0L", "0f", "0d", which keep digitCount == 0) from bare "-"/"+" tokens.
+        final boolean exactDecimalFastPath = ret <= (1L << 53);
 
-        if (digitCount > 0 && digitCount <= MAX_PARSABLE_NUM_LEN + 1 && pointPosition != digitCount && (pointPosition <= 0 || exactDecimalFastPath)) {
+        if (hasDigit && digitCount >= 0 && digitCount <= MAX_PARSABLE_NUM_LEN + 1 && pointPosition != digitCount && !(negative && ret == 0)
+                && (pointPosition <= 0 || exactDecimalFastPath)) {
             if (negative) {
                 ret = -ret;
             }
 
-            if (nextTokenValueType != null && (nextTokenValueType.isNumber() || typeFlag > 0)) {
+            if ((nextTokenValueType != null && nextTokenValueType.isNumber()) || typeFlag > 0) {
                 if (pointPosition > 0) {
-                    if (nextTokenValueType.isFloat() || typeFlag == 'f' || typeFlag == 'F') {
+                    if ((nextTokenValueType != null && nextTokenValueType.isFloat()) || typeFlag == 'f' || typeFlag == 'F') {
                         // Round the exact decimal once, avoiding a double-to-float midpoint rounding error.
                         numValue = BigDecimal.valueOf(ret, digitCount - pointPosition).floatValue();
                     } else { // ignore 'l' or 'L' if it's specified.
                         numValue = ((double) ret) / POWERS_OF_TEN[digitCount - pointPosition];
                     }
-                } else if (nextTokenValueType.isFloat() || typeFlag == 'f' || typeFlag == 'F') {
+                } else if ((nextTokenValueType != null && nextTokenValueType.isFloat()) || typeFlag == 'f' || typeFlag == 'F') {
                     numValue = (float) ret;
-                } else if (nextTokenValueType.isDouble() || typeFlag == 'd' || typeFlag == 'D') {
+                } else if ((nextTokenValueType != null && nextTokenValueType.isDouble()) || typeFlag == 'd' || typeFlag == 'D') {
                     numValue = (double) ret;
-                } else { // typeFlag == 'l' or 'L'.
+                } else {
+                    // Match JsonStringReader: keep number-hinted integral tokens cached as Long so readValue(Type)
+                    // behaves identically across both readers (built-in int/Integer slots narrow in readValue).
                     numValue = ret;
                 }
             } else {

@@ -24,7 +24,7 @@ import com.landawn.abacus.util.SK;
  * <p>This class extends {@link JsonXmlSerConfig} to provide XML-specific
  * serialization options such as tag naming strategies and type information handling.</p>
  *
- * <p>{@code failOnEmptyBean(false)} writes an empty element for beans with no serializable properties
+ * <p>{@code setFailOnEmptyBean(false)} writes an empty element for beans with no serializable properties
  * and ordinary property-less classes handled as generic objects. Dedicated unsupported structured types
  * still fail. This option controls serialization only; it does not add a reader for a property-less class.</p>
  *
@@ -240,6 +240,10 @@ public class XmlSerConfig extends JsonXmlSerConfig<XmlSerConfig> {
 
     /**
      * Sets whether to include type information during XML serialization.
+     *
+     * <p>When deserializing emitted {@code type} attributes into open ({@code Object}) slots, readers still enforce
+     * their configured type allowlist and the 16-dimension array {@code type}-attribute cap; declared target types
+     * (including higher-dimensional array types) match directly.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

@@ -1305,4 +1305,126 @@ public class AbstractShortStreamTest extends TestBase {
         assertEquals(5, sp.left().getCount());
         assertEquals(N.percentilesOfSorted(arr(1, 2, 3, 4, 5)), sp.right().get());
     }
+
+    @Test
+    public void testCycledRoundsEndsOnFinalElement() {
+        final ShortIterator iter = ShortStream.of(ShortIterator.of((short) 1, (short) 2)).cycled(2).iterator();
+
+        assertEquals((short) 1, iter.nextShort());
+        assertEquals((short) 2, iter.nextShort());
+        assertEquals((short) 1, iter.nextShort());
+        assertEquals((short) 2, iter.nextShort());
+
+        assertFalse(iter.hasNext());
+        assertThrows(NoSuchElementException.class, iter::nextShort);
+
+        final ShortIterator emptyIter = ShortStream.of(ShortIterator.of(new short[0])).cycled(3).iterator();
+        assertFalse(emptyIter.hasNext());
+    }
+
+    @Test
+    public void testSetOpsCloseStreamOnFailingCollection() {
+        final RuntimeException boom = new RuntimeException("collection boom");
+        final Collection<Short> failing = new java.util.AbstractCollection<>() {
+            @Override
+            public java.util.Iterator<Short> iterator() {
+                throw boom;
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+        };
+
+        final java.util.concurrent.atomic.AtomicBoolean closed1 = new java.util.concurrent.atomic.AtomicBoolean();
+        final ShortStream s1 = createShortStream((short) 1, (short) 2).onClose(() -> closed1.set(true));
+        assertSame(boom, assertThrows(RuntimeException.class, () -> s1.intersection(failing)));
+        assertTrue(closed1.get());
+        assertTrue(s1.isClosed());
+
+        final java.util.concurrent.atomic.AtomicBoolean closed2 = new java.util.concurrent.atomic.AtomicBoolean();
+        final ShortStream s2 = createShortStream((short) 1, (short) 2).onClose(() -> closed2.set(true));
+        assertSame(boom, assertThrows(RuntimeException.class, () -> s2.difference(failing)));
+        assertTrue(closed2.get());
+        assertTrue(s2.isClosed());
+
+        final java.util.concurrent.atomic.AtomicBoolean closed3 = new java.util.concurrent.atomic.AtomicBoolean();
+        final ShortStream s3 = createShortStream((short) 1, (short) 2).onClose(() -> closed3.set(true));
+        assertSame(boom, assertThrows(RuntimeException.class, () -> s3.symmetricDifference(failing)));
+        assertTrue(closed3.get());
+        assertTrue(s3.isClosed());
+    }
+
+    @Test
+    public void testWave6DelayZeroRotatedZeroAndSymmetricDifferenceNullUnboxing() {
+        try (ShortStream s = createShortStream((short) 1, (short) 2, (short) 3)) {
+            assertSame(s, s.delay(java.time.Duration.ZERO));
+            assertSame(s, s.rotated(0));
+        }
+
+        final List<Short> right = Arrays.asList((short) 2, null, (short) 4);
+        final java.util.concurrent.atomic.AtomicBoolean parentClosed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        try (ShortStream sym = createShortStream((short) 1, (short) 2, (short) 0).onClose(() -> parentClosed.set(true)).symmetricDifference(right)) {
+            final ShortIteratorEx it = sym.iteratorEx();
+            assertEquals((short) 1, it.nextShort());
+            assertEquals((short) 0, it.nextShort());
+            assertFalse(parentClosed.get());
+            assertEquals((short) 0, it.nextShort());
+            assertEquals((short) 4, it.nextShort());
+            assertFalse(it.hasNext());
+        }
+        assertTrue(parentClosed.get());
+    }
+
+    @Test
+    public void testEmptyVarargsPrependAppendAndUnboxedShortSetOps() {
+        final ShortStream sorted = createShortStream((short) 1, (short) 2, (short) 3).sorted();
+        assertSame(sorted, sorted.prepend());
+        assertSame(sorted, sorted.prepend((short[]) null));
+        assertSame(sorted, sorted.append());
+        assertSame(sorted, sorted.append((short[]) null));
+        assertSame(sorted, sorted.appendIfEmpty());
+        assertSame(sorted, sorted.appendIfEmpty((short[]) null));
+        assertSame(sorted, sorted.sorted());
+        assertArrayEquals(new short[] { 1, 2, 3 }, sorted.toArray());
+
+        try (ShortStream par = createShortStream((short) 1, (short) 2).parallel(2)) {
+            assertSame(par, par.prepend());
+            assertSame(par, par.append());
+            assertSame(par, par.appendIfEmpty());
+            assertTrue(par.isParallel());
+        }
+
+        final ShortStream closed = createShortStream((short) 1);
+        closed.close();
+        assertThrows(IllegalStateException.class, () -> closed.prepend());
+        assertThrows(IllegalStateException.class, () -> closed.append());
+        assertThrows(IllegalStateException.class, () -> closed.appendIfEmpty());
+
+        final ShortStream diffSorted = createShortStream((short) 1, (short) 2, (short) 3).sorted().difference(Arrays.asList(null, "str", 1, 1L));
+        assertSame(diffSorted, diffSorted.sorted());
+        assertArrayEquals(new short[] { 1, 2, 3 }, diffSorted.toArray());
+
+        final java.util.concurrent.atomic.AtomicInteger drained = new java.util.concurrent.atomic.AtomicInteger();
+        assertEquals(0,
+                createShortStream((short) 1, (short) 2).sorted()
+                        .peek(v -> drained.incrementAndGet())
+                        .intersection(Arrays.asList(null, "str", 1, 1L))
+                        .toArray().length);
+        assertEquals(2, drained.get());
+
+        final com.landawn.abacus.util.Multiset<Short> ms = new com.landawn.abacus.util.Multiset<>(LinkedHashMap.class);
+        ms.add(Short.MIN_VALUE, 2);
+        ms.add((short) -1, 1);
+        ms.add(null, 2);
+        ms.add(Short.MAX_VALUE, 1);
+
+        assertArrayEquals(new short[] { Short.MIN_VALUE, (short) -1, Short.MIN_VALUE },
+                createShortStream(Short.MIN_VALUE, (short) 0, (short) -1, Short.MIN_VALUE, Short.MIN_VALUE).intersection(ms).toArray());
+        assertArrayEquals(new short[] { (short) 0, Short.MIN_VALUE },
+                createShortStream(Short.MIN_VALUE, (short) 0, (short) -1, Short.MIN_VALUE, Short.MIN_VALUE).difference(ms).toArray());
+        assertArrayEquals(new short[] { (short) 256, (short) 0, (short) 0, Short.MAX_VALUE },
+                createShortStream(Short.MIN_VALUE, (short) -1, Short.MIN_VALUE, (short) 256).symmetricDifference(ms).toArray());
+    }
 }

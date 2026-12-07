@@ -31,6 +31,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.apache.commons.lang3.StringUtils;
 import org.junit.jupiter.api.Test;
@@ -527,6 +528,7 @@ public class StringsTest extends StringsTestSupport {
         assertThrows(UnsupportedOperationException.class, () -> Strings.base64UrlEncodeString("a", cs));
         assertThrows(UnsupportedOperationException.class, () -> Strings.base64UrlEncodeStringStrict("a", cs));
         assertThrows(UnsupportedOperationException.class, () -> Strings.base64MimeEncodeString("a", cs));
+        assertThrows(UnsupportedOperationException.class, () -> Strings.encodeUrlQuery(Collections.singletonMap("k", "é"), cs));
 
         // getBytes* consult the charset for an empty (non-null) string too, exactly like String.getBytes.
         assertThrows(UnsupportedOperationException.class, () -> "".getBytes(cs));
@@ -2119,5 +2121,178 @@ public class StringsTest extends StringsTestSupport {
         assertEquals(-1, StrUtil.lastIndexOfToken("a,b", "b", ",", -1));
         assertEquals(-1, StrUtil.lastIndexOfToken("a,b", null, ",", 3));
         assertEquals(-1, StrUtil.lastIndexOfToken(null, "b", ",", 3));
+    }
+
+    @Test
+    public void testToPascalCaseWithSplitCharAndOtherSeparators() {
+        assertEquals("FirstName", Strings.toPascalCase("first-name", '.'));
+        assertEquals("FirstNameLastName", Strings.toPascalCase("first_name.last name", '.'));
+        assertNull(Strings.toPascalCase(null, '.'));
+        assertEquals("", Strings.toPascalCase("", '.'));
+    }
+
+    @Test
+    public void testCapitalizeWordsAndFullySingleWordWithExclusions() {
+        assertEquals("The", Strings.capitalizeWords("the", "::", Set.of("the")));
+        assertEquals("THE", Strings.capitalizeWords("tHE", "::", Set.of("tHE", "the")));
+        assertEquals("École", Strings.capitalizeWords("école", "::", Set.of("école")));
+        assertEquals("The", Strings.capitalizeWordsFully("THE", "::", Set.of("the")));
+        assertEquals("Hello", Strings.capitalizeWordsFully("Hello", "::", Set.of("hello")));
+        assertEquals("École", Strings.capitalizeWordsFully("ÉCOLE", "::", Set.of("école")));
+        assertEquals("The:: the::End", Strings.capitalizeWordsFully("THE:: THE::END", "::", Set.of(" the")));
+        assertEquals("The::the::End", Strings.capitalizeWordsFully("THE::THE::END", "::", Set.of("the")));
+    }
+
+    @Test
+    public void testToUnicodeEscapeCharAndCodePointBoundaries() {
+        assertEquals("\\u0000", Strings.toUnicodeEscape('\u0000'));
+        assertEquals("\\u000f", Strings.toUnicodeEscape('\u000f'));
+        assertEquals("\\u0010", Strings.toUnicodeEscape('\u0010'));
+        assertEquals("\\u00ff", Strings.toUnicodeEscape('\u00ff'));
+        assertEquals("\\u0100", Strings.toUnicodeEscape('\u0100'));
+        assertEquals("\\u0fff", Strings.toUnicodeEscape('\u0fff'));
+        assertEquals("\\u1000", Strings.toUnicodeEscape('\u1000'));
+        assertEquals("\\uffff", Strings.toUnicodeEscape('\uffff'));
+
+        assertEquals("\\u0000", Strings.toUnicodeEscape(0x0000));
+        assertEquals("\\u0041", Strings.toUnicodeEscape(0x0041));
+        assertEquals("\\ud800", Strings.toUnicodeEscape(0xD800));
+        assertEquals("\\uffff", Strings.toUnicodeEscape(0xFFFF));
+        assertEquals("\\ud800\\udc00", Strings.toUnicodeEscape(0x10000));
+        assertEquals("\\ud83d\\ude00", Strings.toUnicodeEscape(0x1F600));
+        assertEquals("\\udbff\\udfff", Strings.toUnicodeEscape(0x10FFFF));
+
+        assertThrows(IllegalArgumentException.class, () -> Strings.toUnicodeEscape(-1));
+        assertThrows(IllegalArgumentException.class, () -> Strings.toUnicodeEscape(0x110000));
+    }
+
+    @Test
+    public void testStripEachWithEmptyNullAndSurrogateStripChars() {
+        final String[] wsArr = { null, "", "  abc  ", "\tdef\n" };
+        Strings.stripEach(wsArr);
+        assertArrayEquals(new String[] { null, "", "abc", "def" }, wsArr);
+
+        final String[] unchanged = { null, "", "  abc  " };
+        Strings.stripEach(unchanged, "");
+        Strings.stripStartEach(unchanged, "");
+        Strings.stripEndEach(unchanged, "");
+        assertArrayEquals(new String[] { null, "", "  abc  " }, unchanged);
+
+        final String[] surrogateBoth = { null, "", SMILE + "abc" + SMILE, GRIN + "abc" + GRIN };
+        Strings.stripEach(surrogateBoth, SMILE);
+        assertArrayEquals(new String[] { null, "", "abc", GRIN + "abc" + GRIN }, surrogateBoth);
+
+        final String[] surrogateStart = { null, "", SMILE + "abc" + SMILE, GRIN + "abc" };
+        Strings.stripStartEach(surrogateStart, SMILE);
+        assertArrayEquals(new String[] { null, "", "abc" + SMILE, GRIN + "abc" }, surrogateStart);
+
+        final String[] surrogateEnd = { null, "", SMILE + "abc" + SMILE, "abc" + GRIN };
+        Strings.stripEndEach(surrogateEnd, SMILE);
+        assertArrayEquals(new String[] { null, "", SMILE + "abc", "abc" + GRIN }, surrogateEnd);
+    }
+
+    @Test
+    public void testAffixIfMissingCollaboratorFirstValidation() {
+        assertThrows(IllegalArgumentException.class, () -> Strings.appendIfMissing(null, null));
+        assertThrows(IllegalArgumentException.class, () -> Strings.appendIfMissing(null, ""));
+        assertThrows(IllegalArgumentException.class, () -> Strings.appendIfMissingIgnoreCase(null, null));
+        assertThrows(IllegalArgumentException.class, () -> Strings.appendIfMissingIgnoreCase(null, ""));
+        assertThrows(IllegalArgumentException.class, () -> Strings.prependIfMissing(null, null));
+        assertThrows(IllegalArgumentException.class, () -> Strings.prependIfMissing(null, ""));
+        assertThrows(IllegalArgumentException.class, () -> Strings.prependIfMissingIgnoreCase(null, null));
+        assertThrows(IllegalArgumentException.class, () -> Strings.prependIfMissingIgnoreCase(null, ""));
+        assertThrows(IllegalArgumentException.class, () -> Strings.wrap(null, null));
+        assertThrows(IllegalArgumentException.class, () -> Strings.wrap(null, ""));
+        assertThrows(IllegalArgumentException.class, () -> Strings.wrapIfMissing(null, null));
+        assertThrows(IllegalArgumentException.class, () -> Strings.wrapIfMissing(null, ""));
+        assertThrows(IllegalArgumentException.class, () -> Strings.unwrap(null, null));
+        assertThrows(IllegalArgumentException.class, () -> Strings.unwrap(null, ""));
+    }
+
+    @Test
+    public void testIndicesOfAndIgnoreCaseFastPathsAndBounds() {
+        assertArrayEquals(new int[] { 0, 1, 2 }, Strings.indicesOf("abc", "", -5).toArray());
+        assertArrayEquals(new int[] { 1, 2 }, Strings.indicesOf("abc", "", 1).toArray());
+        assertArrayEquals(new int[0], Strings.indicesOf("abc", "", 3).toArray());
+        assertArrayEquals(new int[0], Strings.indicesOf("abc", "", Integer.MAX_VALUE).toArray());
+        assertArrayEquals(new int[0], Strings.indicesOf("", "", 0).toArray());
+        assertArrayEquals(new int[0], Strings.indicesOf("abcdef", "defg", 3).toArray());
+        assertArrayEquals(new int[] { 3 }, Strings.indicesOf("abcdef", "def", 3).toArray());
+        assertArrayEquals(new int[0], Strings.indicesOf("abcdef", "def", 4).toArray());
+        assertArrayEquals(new int[0], Strings.indicesOf("abcdef", "a", Integer.MAX_VALUE).toArray());
+
+        assertArrayEquals(new int[] { 0, 1, 2 }, Strings.indicesOfIgnoreCase("aBc", "", -5).toArray());
+        assertArrayEquals(new int[] { 1, 2 }, Strings.indicesOfIgnoreCase("aBc", "", 1).toArray());
+        assertArrayEquals(new int[0], Strings.indicesOfIgnoreCase("aBc", "", 3).toArray());
+        assertArrayEquals(new int[0], Strings.indicesOfIgnoreCase("aBc", "", Integer.MAX_VALUE).toArray());
+        assertArrayEquals(new int[0], Strings.indicesOfIgnoreCase("", "", 0).toArray());
+        assertArrayEquals(new int[0], Strings.indicesOfIgnoreCase("abcdef", "DEFG", 3).toArray());
+        assertArrayEquals(new int[] { 3 }, Strings.indicesOfIgnoreCase("abcdef", "DEF", 3).toArray());
+        assertArrayEquals(new int[0], Strings.indicesOfIgnoreCase("abcdef", "DEF", 4).toArray());
+        assertArrayEquals(new int[0], Strings.indicesOfIgnoreCase("abcdef", "A", Integer.MAX_VALUE).toArray());
+    }
+
+    @Test
+    public void testRangeOperationsBoundaryAndInteriorCases() {
+        assertEquals("XYZ", Strings.replaceRange("abcdef", 0, 6, "XYZ"));
+        assertEquals("XYZabcdef", Strings.replaceRange("abcdef", 0, 0, "XYZ"));
+        assertEquals("abcdefXYZ", Strings.replaceRange("abcdef", 6, 6, "XYZ"));
+        assertEquals("XYZdef", Strings.replaceRange("abcdef", 0, 3, "XYZ"));
+        assertEquals("abcXYZ", Strings.replaceRange("abcdef", 3, 6, "XYZ"));
+        assertEquals("abXYZef", Strings.replaceRange("abcdef", 2, 4, "XYZ"));
+        assertEquals("def", Strings.replaceRange("abcdef", 0, 3, ""));
+        assertEquals("abc", Strings.replaceRange("abcdef", 3, 6, null));
+        assertEquals("", Strings.replaceRange("abcdef", 0, 6, ""));
+        assertEquals("abcdef", Strings.replaceRange("abcdef", 2, 2, null));
+        assertEquals("a" + SMILE + "b", Strings.replaceRange("axb", 1, 2, SMILE));
+
+        assertEquals("CDEABFGH", Strings.moveRange("ABCDEFGH", 2, 5, 0));
+        assertEquals("ABFGHCDE", Strings.moveRange("ABCDEFGH", 2, 5, 5));
+        assertEquals(" WorldHello", Strings.moveRange("Hello World", 0, 5, 6));
+        assertEquals(SMILE + "ab", Strings.moveRange("ab" + SMILE, 2, 4, 0));
+        assertEquals("ab" + SMILE, Strings.moveRange(SMILE + "ab", 0, 2, 2));
+
+        assertEquals("def", Strings.removeRange("abcdef", 0, 3));
+        assertEquals("abc", Strings.removeRange("abcdef", 3, 6));
+        assertEquals("abef", Strings.removeRange("abcdef", 2, 4));
+        assertEquals("", Strings.removeRange("abcdef", 0, 6));
+        assertEquals("abcdef", Strings.removeRange("abcdef", 3, 3));
+        assertEquals("ab", Strings.removeRange("a" + SMILE + "b", 1, 3));
+    }
+
+    @Test
+    public void testWave10_joinConcatNullToStringCountMatchesAndLcsSuffixArray() {
+        final Object bad = new Object() {
+            @Override
+            public String toString() {
+                return null;
+            }
+        };
+        assertEquals("null", Strings.join(new Object[] { bad }));
+        assertEquals("null", Strings.join(new Object[] { bad }, ","));
+        assertEquals("null", Strings.join(Collections.singletonList(bad), 0, 1, ","));
+
+        // concat keeps r148's rendering: a toString() returning null contributes "" (owner rolled back r149's "null", 2026-11-26).
+        assertEquals("x", Strings.concat(bad, "x"));
+        assertEquals("", Strings.concat(bad, bad));
+        assertEquals("abc", Strings.concat(bad, "a", "b", "c"));
+        assertEquals("nullx", Strings.concat((Object) null, "x")); // a null argument is still "null"
+
+        // Needle longer than haystack must short-circuit without KMP preprocessing
+        assertEquals(0, Strings.countMatchesIgnoreCase("a", "x".repeat(10_000)));
+
+        // Large-input suffix-array path in longestCommonSubstring (both repeated and all-distinct inputs)
+        final String common = "SHARED_SEGMENT_1234567890";
+        final String left = "a".repeat(600) + common + "b".repeat(600);
+        final String right = "c".repeat(600) + common + "d".repeat(600);
+        assertEquals(common, Strings.longestCommonSubstring(left, right));
+
+        final StringBuilder distinctA = new StringBuilder(1500);
+        final StringBuilder distinctB = new StringBuilder(1500);
+        for (int i = 0; i < 1500; i++) {
+            distinctA.append((char) (0x4E00 + i));
+            distinctB.append((char) (0x6000 + i));
+        }
+        assertEquals("", Strings.longestCommonSubstring(distinctA.toString(), distinctB.toString()));
     }
 }

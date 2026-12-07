@@ -36,6 +36,7 @@ import java.util.SortedSet;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.function.Function;
 
 import com.landawn.abacus.annotation.SuppressFBWarnings;
@@ -62,10 +63,10 @@ import com.landawn.abacus.util.ImmutableSortedMap;
 import com.landawn.abacus.util.ImmutableSortedSet;
 import com.landawn.abacus.util.MapEntity;
 import com.landawn.abacus.util.N;
-import com.landawn.abacus.util.cs;
 import com.landawn.abacus.util.SK;
 import com.landawn.abacus.util.Tuple;
 import com.landawn.abacus.util.Tuple.Tuple2;
+import com.landawn.abacus.util.cs;
 
 /**
  * Abstract base class providing common functionality for parser implementations.
@@ -322,7 +323,8 @@ abstract class AbstractParser<SC extends SerializationConfig<?>, DC extends Dese
      * @param keyType the resolved key type (property type, {@code Type.of("java.util.EnumMap<K, V>")} or
      *        {@code setMapKeyType} of the parser's deserialization config)
      * @param configClass the deserialization config class of the calling parser ({@code JsonDeserConfig} or
-     *        {@code XmlDeserConfig}); its simple name tells the caller where to declare the key type
+     *        {@code XmlDeserConfig}), or {@code null} when the parser does not consult {@code setMapKeyType}; when
+     *        non-{@code null}, its simple name tells the caller where to declare the key type
      * @return an empty {@code EnumMap} keyed by that enum, or a new instance of the requested subclass
      * @throws IllegalArgumentException if {@code targetClass} is an anonymous subclass or otherwise cannot be created by
      *         {@link N#newInstance(Class)}
@@ -338,8 +340,10 @@ abstract class AbstractParser<SC extends SerializationConfig<?>, DC extends Dese
         final Map<Object, Object> subclassInstance = targetClass == EnumMap.class ? null : (Map<Object, Object>) N.newInstance(targetClass);
 
         if (!keyType.javaType().isEnum()) {
-            throw new ParsingException("EnumMap requires an enum key type; declare it via the property type, Type.of(\"java.util.EnumMap<K, V>\") " + "or "
-                    + configClass.getSimpleName() + ".setMapKeyType (resolved key type: " + keyType.name() + ")");
+            throw new ParsingException("EnumMap requires an enum key type; declare it via the property type"
+                    + (configClass == null ? " or Type.of(\"java.util.EnumMap<K, V>\")"
+                            : ", Type.of(\"java.util.EnumMap<K, V>\") or " + configClass.getSimpleName() + ".setMapKeyType")
+                    + " (resolved key type: " + keyType.name() + ")");
         }
 
         if (subclassInstance == null) {
@@ -367,10 +371,42 @@ abstract class AbstractParser<SC extends SerializationConfig<?>, DC extends Dese
      * @return the declared key class, or {@code null} if it is a type variable or the superclass is raw
      */
     private static Class<?> declaredEnumMapKeyClass(final Class<?> enumMapSubclass) {
+        Map<java.lang.reflect.TypeVariable<?>, java.lang.reflect.Type> bindings = null;
         for (Class<?> cls = enumMapSubclass; cls != null && cls != EnumMap.class; cls = cls.getSuperclass()) {
+            final java.lang.reflect.Type genericSuper = cls.getGenericSuperclass();
+            if (!(genericSuper instanceof java.lang.reflect.ParameterizedType pt)) {
+                // Only bail out if EnumMap itself is extended raw; concrete intermediate subclasses
+                // (e.g., SubEnumMap extends ColorEnumMap extends EnumMap<Color, V>) must keep walking up.
+                if (cls.getSuperclass() == EnumMap.class) {
+                    return null;
+                }
+                bindings = null;
+                continue;
+            }
+            final java.lang.reflect.Type[] args = pt.getActualTypeArguments();
             if (cls.getSuperclass() == EnumMap.class) {
-                return cls.getGenericSuperclass() instanceof java.lang.reflect.ParameterizedType pt
-                        && pt.getActualTypeArguments()[0] instanceof Class<?> keyClass ? keyClass : null;
+                java.lang.reflect.Type keyArg = args[0];
+                if (keyArg instanceof java.lang.reflect.TypeVariable<?> tv && bindings != null) {
+                    keyArg = bindings.get(tv);
+                }
+                return keyArg instanceof Class<?> keyClass ? keyClass : null;
+            }
+            final java.lang.reflect.TypeVariable<?>[] superParams = cls.getSuperclass().getTypeParameters();
+            final int len = Math.min(superParams.length, args.length);
+            if (len > 0) {
+                // Build a fresh per-level binding map rather than mutating in place so an inner class
+                // extending its enclosing generic class (or swapping type variables) cannot create a self-cycle.
+                final Map<java.lang.reflect.TypeVariable<?>, java.lang.reflect.Type> nextBindings = HashMap.newHashMap(len);
+                for (int i = 0; i < len; i++) {
+                    java.lang.reflect.Type resolved = args[i];
+                    if (resolved instanceof java.lang.reflect.TypeVariable<?> tv && bindings != null && bindings.containsKey(tv)) {
+                        resolved = bindings.get(tv);
+                    }
+                    nextBindings.put(superParams[i], resolved);
+                }
+                bindings = nextBindings;
+            } else {
+                bindings = null;
             }
         }
 
@@ -421,18 +457,28 @@ abstract class AbstractParser<SC extends SerializationConfig<?>, DC extends Dese
     private static final Tuple2<Function<Class<?>, Object>, Function<Object, Object>> COPY_ON_WRITE_LIST = Tuple.of(cls -> new ArrayList<>(),
             values -> new CopyOnWriteArrayList<>((Collection<?>) values));
 
+    private static final Tuple2<Function<Class<?>, Object>, Function<Object, Object>> COPY_ON_WRITE_SET = Tuple.of(cls -> new ArrayList<>(),
+            values -> new CopyOnWriteArraySet<>((Collection<?>) values));
+
     /**
-     * Builds an exact JDK copy-on-write list in bulk when no caller observes intermediate insertions.
-     * Subclasses retain their own construction and insertion behavior; the exact JDK class cannot have a
+     * Builds an exact JDK copy-on-write list or set in bulk when no caller observes intermediate insertions.
+     * Subclasses retain their own construction and insertion behavior; the exact JDK classes cannot have a
      * registered collection factory. JSON callers must disable this path for existing output or property handlers.
      *
      * @param targetClass the requested collection class
-     * @param allowBulkCopyOnWrite whether an exact {@code CopyOnWriteArrayList} may be accumulated in a temporary list
+     * @param allowBulkCopyOnWrite whether an exact {@code CopyOnWriteArrayList} or {@code CopyOnWriteArraySet} may be accumulated in a temporary list
      * @return the creator and final converter, or {@code null} if no special construction is registered for the class
      */
     protected static Tuple2<Function<Class<?>, Object>, Function<Object, Object>> collectionCreatorAndConverter(final Class<?> targetClass,
             final boolean allowBulkCopyOnWrite) {
-        return allowBulkCopyOnWrite && targetClass == CopyOnWriteArrayList.class ? COPY_ON_WRITE_LIST : mapOfCreatorAndConverterForTargetType.get(targetClass);
+        if (allowBulkCopyOnWrite) {
+            if (targetClass == CopyOnWriteArrayList.class) {
+                return COPY_ON_WRITE_LIST;
+            } else if (targetClass == CopyOnWriteArraySet.class) {
+                return COPY_ON_WRITE_SET;
+            }
+        }
+        return mapOfCreatorAndConverterForTargetType.get(targetClass);
     }
 
     /**
@@ -575,13 +621,15 @@ abstract class AbstractParser<SC extends SerializationConfig<?>, DC extends Dese
     protected static Class<?> getConcreteClass(final Class<?> typeClass, final Class<?> targetClass) {
         if (typeClass == null) {
             return targetClass;
-        } else if ((targetClass == null) || (targetClass == typeClass || targetClass.isAssignableFrom(typeClass))) {
+        } else if (targetClass == null || targetClass == typeClass) {
+            return typeClass;
+        } else if (targetClass.isAssignableFrom(typeClass)) {
             // A container is instantiated and then filled, so a runtime class without a no-argument constructor
             // (an immutable/unmodifiable wrapper such as ImmutableMap, which the XML writer legitimately records as
             // type="ImmutableMap<...>") cannot be used: preferring it would make the parser's own output unreadable
             // with "No default constructor found". Scalars are converted from text and never instantiated this way,
             // so they keep the more specific class (Integer, Instant, ... have no no-argument constructor either).
-            if (targetClass != null && isUninstantiableContainerClass(typeClass)) {
+            if (isUninstantiableContainerClass(typeClass)) {
                 return targetClass;
             }
 
@@ -768,28 +816,31 @@ abstract class AbstractParser<SC extends SerializationConfig<?>, DC extends Dese
                 throw primitiveElementMismatch(c, targetType, e);
             }
         } else {
-            final Type<?> elementType = targetType.elementType();
-            final Class<?> componentClass = elementType.javaType();
-
-            // Object[] accepts everything; skip the scan on that hot path (Type.isObject() is also true for plain
-            // bean types, so compare the class). For any other component type a mis-typed element must fail here
-            // as a parse error, not as an ArrayStoreException from targetType.collectionToArray or a
-            // ClassCastException at the caller's assignment.
-            if (componentClass != Object.class) {
-                int index = 0;
-
-                for (final Object e : c) {
-                    if (e != null && !componentClass.isInstance(e)) {
-                        throw new ParsingException("Element at index " + index + " is a " + e.getClass().getName() + ", which cannot be stored in "
-                                + targetType.name() + " (expected " + elementType.name() + ")");
-                    }
-
-                    index++;
-                }
+            try {
+                return (T) targetType.collectionToArray(c);
+            } catch (final ArrayStoreException e) {
+                // Report a mistyped element as ParsingException on the failure path only, matching
+                // primitiveElementMismatch above so valid typed arrays avoid a redundant O(n) pre-scan.
+                throw objectElementMismatch(c, targetType, e);
             }
         }
+    }
 
-        return (T) targetType.collectionToArray(c);
+    private static RuntimeException objectElementMismatch(final Collection<?> c, final Type<?> targetType, final ArrayStoreException cause) {
+        final Type<?> elementType = targetType.elementType();
+        final Class<?> componentClass = elementType.javaType();
+        int index = 0;
+
+        for (final Object e : c) {
+            if (e != null && !componentClass.isInstance(e)) {
+                return new ParsingException("Element at index " + index + " is a " + e.getClass().getName() + ", which cannot be stored in " + targetType.name()
+                        + " (expected " + elementType.name() + ")", cause);
+            }
+
+            index++;
+        }
+
+        return cause;
     }
 
     // The ParsingException for the first non-null element of c that the primitive array targetType cannot hold (not an
@@ -831,7 +882,10 @@ abstract class AbstractParser<SC extends SerializationConfig<?>, DC extends Dese
     protected static void createNewFileIfNotExists(final File file) throws IllegalArgumentException, UncheckedIOException, IOException {
         N.checkArgNotNull(file, cs.file);
 
-        if (!file.exists() && !IOUtil.createFileIfNotExists(file)) {
+        // Bug fix: the trailing exists() re-check covers a concurrent creation. When another thread or process creates
+        // the file between the first exists() and createFileIfNotExists, the latter answers false ("not created by
+        // this call") although the file is there; that used to fail a serialize call whose target was ready.
+        if (!file.exists() && !IOUtil.createFileIfNotExists(file) && !file.exists()) {
             throw new IOException("Failed to create new file: " + file.getName());
         }
     }
@@ -867,7 +921,8 @@ abstract class AbstractParser<SC extends SerializationConfig<?>, DC extends Dese
      * method returns {@code true} so the caller can skip re-serializing the object (typically
      * by writing {@code null} in its place).</p>
      *
-     * <p>Only bean, map, collection, object-array, and {@code MapEntity} objects are tracked;
+     * <p>Only bean, map, collection, object-array, {@code MapEntity}, {@code Dataset}, {@code Sheet},
+     * and {@code EntityId} objects are tracked;
      * primitive wrappers and simple value types are never considered circular. A tracked object that is
      * not yet in {@code serializedObjects} is added to it (and {@code false} is returned), so the caller
      * must remove it again once the object is fully written; otherwise a second, non-circular reference
@@ -891,15 +946,40 @@ abstract class AbstractParser<SC extends SerializationConfig<?>, DC extends Dese
             return false;
         }
 
-        final Type<?> type = Type.of(obj.getClass());
+        return hasCircularReference(obj, Type.of(obj.getClass()), serializedObjects, config);
+    }
+
+    /**
+     * Package-private fast path of {@link #hasCircularReference(Object, IdentityHashSet, JsonXmlSerConfig, CharacterWriter)}
+     * when the caller has already resolved {@code obj}'s runtime {@link Type}.
+     *
+     * <p><b>Precondition:</b> {@code type} must classify {@code obj}'s actual runtime class (i.e., have the same
+     * bean/map/collection/object-array/{@code MapEntity}/{@code Dataset}/{@code Sheet}/{@code EntityId} classification
+     * as {@code Type.of(obj.getClass())}), not merely an erased declared slot such as {@code Object}. When {@code obj}
+     * is tracked and not yet present in {@code serializedObjects}, it is added and the caller must remove it in a
+     * {@code finally} block after writing {@code obj}.</p>
+     *
+     * @param obj the object currently being serialized; may be {@code null} (returns {@code false})
+     * @param type the resolved {@link Type} describing {@code obj}'s runtime class; must not be {@code null} when
+     *        both {@code obj} and {@code serializedObjects} are non-null
+     * @param serializedObjects the identity set of objects currently active on the serialization stack; may be {@code null}
+     * @param config the active serialization configuration; may be {@code null}
+     * @return {@code true} if {@code obj} was already active on the stack and {@code config} permits circular references,
+     *         {@code false} otherwise
+     * @throws ParsingException if a circular reference is detected and circular-reference support is not enabled
+     */
+    static boolean hasCircularReference(final Object obj, final Type<?> type, final IdentityHashSet<Object> serializedObjects, final JsonXmlSerConfig<?> config)
+            throws ParsingException {
+        if (obj == null || serializedObjects == null) {
+            return false;
+        }
 
         // add() answers false when obj is already present, sparing a separate contains() lookup.
-        if ((type.isBean() || type.isMap() || type.isCollection() || type.isObjectArray() || type.isMapEntity()) && !serializedObjects.add(obj)) {
+        if ((type.isBean() || type.isMap() || type.isCollection() || type.isObjectArray() || type.isMapEntity() || type.isDataset()
+                || type.serializationType() == Type.SerializationType.SHEET || type.isEntityId()) && !serializedObjects.add(obj)) {
             if (config == null || !config.isCircularReferenceSupported()) {
                 throw new ParsingException("Self reference found in obj: " + ClassUtil.getClassName(obj.getClass()));
             }
-
-            // bw.write("null");
 
             return true;
         }

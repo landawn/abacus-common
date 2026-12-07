@@ -18,6 +18,7 @@ import java.sql.CallableStatement;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.Objects;
 
 import com.landawn.abacus.util.Password;
 
@@ -61,7 +62,6 @@ import com.landawn.abacus.util.Password;
  * }</pre>
  *
  */
-@SuppressWarnings("java:S2160")
 public class PasswordType extends AbstractStringType {
 
     /** The type name constant for Password type identification, equal to {@code "Password"}. */
@@ -92,8 +92,16 @@ public class PasswordType extends AbstractStringType {
      * @see Password#Password(String)
      */
     protected PasswordType(final String algorithm) throws IllegalArgumentException, RuntimeException {
-        super(PASSWORD);
-        password = new Password(algorithm);
+        this(new Password(algorithm));
+    }
+
+    private PasswordType(final Password pwd) {
+        super(DEFAULT_ALGORITHM.equals(pwd.getAlgorithm()) ? PASSWORD : PASSWORD + "(" + pwd.getAlgorithm() + ")");
+        password = pwd;
+    }
+
+    String algorithm() {
+        return password.getAlgorithm();
     }
 
     /**
@@ -132,7 +140,7 @@ public class PasswordType extends AbstractStringType {
      *
      * @param statement the PreparedStatement to set the parameter on
      * @param columnIndex the parameter index (1-based)
-     * @param x the plain-text password to hash and set
+     * @param x the plain-text password to hash and set; may be {@code null} (binds SQL {@code NULL})
      * @throws IllegalArgumentException if {@code x} contains an unpaired UTF-16 surrogate.
      * @throws NullPointerException if {@code statement} is {@code null}.
      * @throws SQLException if the statement is closed, the parameter is invalid, or binding the password digest fails.
@@ -149,7 +157,7 @@ public class PasswordType extends AbstractStringType {
      *
      * @param statement the CallableStatement to set the parameter on
      * @param parameterName the name of the parameter
-     * @param x the plain-text password to hash and set
+     * @param x the plain-text password to hash and set; may be {@code null} (binds SQL {@code NULL})
      * @throws IllegalArgumentException if {@code x} contains an unpaired UTF-16 surrogate.
      * @throws NullPointerException if {@code statement} is {@code null}.
      * @throws SQLException if the statement is closed, the parameter is invalid, or binding the password digest fails.
@@ -158,5 +166,15 @@ public class PasswordType extends AbstractStringType {
     public void set(final CallableStatement statement, final String parameterName, final String x)
             throws IllegalArgumentException, NullPointerException, SQLException {
         statement.setString(parameterName, password.digest(x));
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(name(), password);
+    }
+
+    @Override
+    public boolean equals(final Object obj) {
+        return this == obj || (obj instanceof PasswordType other && Objects.equals(name(), other.name()) && Objects.equals(password, other.password));
     }
 }
